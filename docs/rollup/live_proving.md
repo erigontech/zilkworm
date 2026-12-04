@@ -1,4 +1,226 @@
-# GPU box checklist: real ZisK proofs for Gnosis mainnet
+# Runbook: prove Gnosis blocks on the LAN GPU box
+
+This runbook takes a tree snapshot to real range proofs on the LAN GPU box (two NVIDIA cards, SSH on `$BOX` port `$BOX_PORT`), through the proving API and a local SSH tunnel, then settles them on a local anvil with the real verifier. The long checklist that follows it (fresh-box install, ZisK build, measurements, estimates) is the reference for each step.
+
+| Fact | Value |
+|---|---|
+| Box | LAN GPU box, SSH `$BOX:$BOX_PORT` (see Variables), user `root`, key-only |
+| Cards | Two, shared as a pool through `/root/locks/gpu<N>.lock`; other agents use them too. Every GPU process takes a free card; none is pinned. One ZisK process holds about 41.6 GB of a 48 GB card, so two never share one |
+| Server on the box | `z6m_prove_server` on `127.0.0.1:18931` (a free loopback port; any port works if the tunnel uses it) |
+| Local side | Tunnel to that port, then `z6m_rollup --range-job` or the live loop |
+| Spend rule | GPU runs are bounded; stop the server when the run ends (step 12) |
+| Reference | `proving_api.md` (every endpoint and flag), `driver.md`, `live_loop.md` |
+
+## Variables
+
+Set these in each shell. Values in angle brackets are yours; nothing here names a key or home directory.
+
+```
+export T=<repo root of the snapshot's source tree>
+export BOX_KEY=<private key file for root@$BOX>
+export BOX_KNOWN=<known_hosts file holding the box host key>
+export BOX=<box host or IP> BOX_PORT=<box SSH port>
+export SSHB="ssh -F /dev/null -p $BOX_PORT -i $BOX_KEY -o IdentitiesOnly=yes -o UserKnownHostsFile=$BOX_KNOWN -o BatchMode=yes root@$BOX"
+export SCPB="scp -F /dev/null -P $BOX_PORT -i $BOX_KEY -o IdentitiesOnly=yes -o UserKnownHostsFile=$BOX_KNOWN -o BatchMode=yes"
+export PORT=18931                      # server port on the box and the tunnel's local port
+export RUNDIR=<local directory for logs, stores and anvil state>
+export DUMP=<node witness dump directory: index.jsonl plus <n>.mfbd, read only>
+```
+
+The ssh options keep ssh away from `~/.ssh`: `-F /dev/null`, one explicit key with `IdentitiesOnly=yes`, one explicit known-hosts file.
+
+## 1. The box is reachable and its pool is idle
+
+```
+$SSHB 'nvidia-smi --query-gpu=index,name,memory.used --format=csv,noheader; ls /root/locks'
+```
+
+Expect two cards and `gpu0.lock`, `gpu1.lock`. A card with several GB in use belongs to another job: the server waits for a free card (health `gpuPool.cards[].lastRefusal`) instead of taking it.
+
+## 2. The snapshot is a `git archive`, not a clone
+
+The box gets the tree without `.git`. The evmone submodule is archived apart because `git archive` stops at a submodule boundary.
+
+```
+cd $T
+S=$(git rev-parse --short=9 HEAD)
+git archive --format=tar.gz -o $RUNDIR/tree-$S.tar.gz HEAD
+git -C third_party/evmone archive --format=tar.gz --prefix=third_party/evmone/ -o $RUNDIR/evmone-$S.tar.gz HEAD
+$SSHB 'mkdir -p /root/z6m/xfer/lan'
+$SCPB $RUNDIR/tree-$S.tar.gz $RUNDIR/evmone-$S.tar.gz root@$BOX:/root/z6m/xfer/lan/
+$SSHB "rm -rf /root/z6m/src_lan && mkdir -p /root/z6m/src_lan && cd /root/z6m/src_lan \
+  && tar xzf /root/z6m/xfer/lan/tree-$S.tar.gz && tar xzf /root/z6m/xfer/lan/evmone-$S.tar.gz"
+```
+
+Commit or stash first: `git archive HEAD` carries only committed files. Also copy the gated block guest ELF the same way (its sha256 is the one in `keys.json` `leafElfSha256`; the Z14 release holds it) to `/root/z6m/data/lan/block_guest.elf`.
+
+## 3. The build runs on the box
+
+`z6m_prover_zisk` embeds the guest ELF at build time, so the ELF goes to `prover/guest_zisk/build/z6m_guest.elf` first. `source` the box's ZisK environment (it puts `cargo-zisk`, `cargo-zisk-dev`, `ziskemu` and the CUDA toolchain on `PATH`; `/root/z6m/scripts/env14.sh`).
+
+```
+$SSHB 'bash -s' <<'BOX'
+set -e
+source /root/z6m/scripts/env14.sh
+cd /root/z6m/src_lan
+mkdir -p prover/guest_zisk/build && cp /root/z6m/data/lan/block_guest.elf prover/guest_zisk/build/z6m_guest.elf
+cmake -S . -B build_rollup -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DZILK_ROLLUP_BACKEND=ON
+cmake --build build_rollup -j12 --target z6m_prove_server z6m_rollup_backend z6m_fake_zisk z6m_rollup z6m_fake_leaf
+export CUDA_ARCHS=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -1 | tr -d .)
+(cd prover/prover_zisk && cargo build --release --no-default-features --features gpu,resident -j12)
+BOX
+```
+
+`ZILK_ROLLUP_ZSTD` defaults to `AUTO`: the server and the client use zstd when `zstd.h` and libzstd are installed. Health `encodings` must then list `zstd` (step 7). Do not edit `src_lan` while this runs.
+
+## 4. The install check passes
+
+`gpu_preflight.sh` reads only; it installs nothing.
+
+```
+$SSHB 'source /root/z6m/scripts/env14.sh; cd /root/z6m/src_lan \
+  && rollup/scripts/gpu_preflight.sh --zisk-home "$ZISK_HOME" --elf /root/z6m/data/lan/block_guest.elf \
+       --build build_rollup --zisk-host prover/prover_zisk/target/release/z6m_prover_zisk'
+```
+
+Every check must be OK or WARN with a reason you accept. A FAIL (version line, proving key, pilfflonk key, disk) is fixed with the matching step of the reference checklist below (steps 2 to 4 there).
+
+## 5. `keys.json` exists and matches the ELF
+
+`keys.json` holds `leafProgramVK`, `leafRootC`, `recurserVK`, `leafElfSha256`, `zisk`, `hash`, `snark` and `pilfflonkVk`. The server and every client refuse to start on a mismatch. Reuse the file kept with the ELF, or cut it with `rollup/scripts/zisk_keys.sh` (reference step 9: one block proof, then `--leaf-proof` and `--aggregation-toml`).
+
+```
+$SSHB 'jq -c "{zisk, hash, snark, leafElfSha256, leafProgramVK, recurserVK}" /root/z6m/data/lan/keys.json'
+$SCPB root@$BOX:/root/z6m/data/lan/keys.json $RUNDIR/keys.json
+```
+
+## 6. The allow-list ELF is staged by the server
+
+Folds and the resident prover read the program named in `rollup/circuits/aggregations/gnosis.toml` (`z6m_gnosis_leaf`) from the cargo target dir of `rollup/circuits`, not from `--leaf-elf`. With a real ZisK tool, `--stage-leaf-elf auto` (the default) copies `--leaf-elf` there at start, keeps an equal file, and refuses to start (exit 2) when a different file sits there. Nothing to do by hand; health `allowListElf.staged` and `.sha256` confirm it in step 7.
+
+## 7. The server starts on the pool and answers health
+
+```
+$SSHB 'bash -s' <<BOX
+source /root/z6m/scripts/env14.sh
+unset CUDA_VISIBLE_DEVICES GPU_ID
+export CUDA_DEVICE_ORDER=PCI_BUS_ID ZISK_VERSION=1.4.0-alpha
+R=/root/z6m/src_lan; D=/root/z6m/data/lan; ELF=\$D/block_guest.elf
+P=\$R/prover/prover_zisk/target/release/z6m_prover_zisk
+export Z6M_ZISK_ELF=\$ELF Z6M_ZISK_ELF_SHA256=\$(sha256sum \$ELF | cut -d' ' -f1) ZISKEMU=\$(command -v ziskemu)
+mkdir -p \$D/jobs /root/z6m/logs/lan
+cd \$R/rollup/circuits
+setsid nohup \$R/build_rollup/rollup/prover_service/z6m_prove_server --jobs-dir \$D/jobs --listen 127.0.0.1:$PORT \\
+  --prover zisk --gpu-pool /root/locks --gpus 0,1 --zisk-version \$ZISK_VERSION \\
+  --leaf-cmd \$R/rollup/leaf/z6m_zisk_leaf.sh --keys-json \$D/keys.json \\
+  --zisk-cli \$(command -v cargo-zisk) --zisk-dev-cli \$(command -v cargo-zisk-dev) --zisk-host \$P \\
+  --leaf-elf \$ELF --aggregation-toml \$R/rollup/circuits/aggregations/gnosis.toml \\
+  --zisk-resident \$P --zisk-resident-idle-s 30 \\
+  >> /root/z6m/logs/lan/prove_server.log 2>&1 < /dev/null &
+echo \$! > \$D/prove_server.pid
+BOX
+$SSHB "curl -s --retry 10 --retry-connrefused --retry-delay 2 http://127.0.0.1:$PORT/v1/health \
+  | jq -c '{zisk, workers, gpuPool: .gpuPool.cards, encodings, allowListElf, leafElfSha256, warning}'"
+```
+
+| Expect | Value |
+|---|---|
+| `workers` | 2, one per pool card |
+| `allowListElf` | `staged` true or equal file, `sha256` equal to `leafElfSha256` |
+| `encodings` | contains `zstd` |
+| `warning` | absent |
+
+The server holds a card only while it has a ready job (one-shot) or while a resident prover is alive; the resident closes after 30 idle seconds and the lock goes with it.
+
+## 8. The tunnel forwards the server port
+
+```
+mkdir -p $RUNDIR/run
+setsid nohup $T/rollup/scripts/prover_tunnel.sh --host $BOX --port $BOX_PORT --identity $BOX_KEY \
+  --known-hosts $BOX_KNOWN --local-port $PORT --remote-port $PORT --log $RUNDIR/run/tunnel.log \
+  > $RUNDIR/run/tunnel.out 2>&1 < /dev/null &
+export PROVER_URL=http://127.0.0.1:$PORT
+```
+
+The `$!` of `setsid nohup ... &` is the wrapper, not the tunnel, so no pid file is kept; step 12 stops the `prover_tunnel.sh` processes by name.
+
+## 9. Health through the tunnel equals the local keys
+
+```
+curl -s --retry 10 --retry-connrefused --retry-delay 2 $PROVER_URL/v1/health \
+  | jq -c '{zisk, workers, gpus: [.gpus[].model], leafElfSha256, keys}'
+jq -c '{leafProgramVK, leafRootC, recurserVK, leafElfSha256}' $RUNDIR/keys.json
+```
+
+`keys` and `leafElfSha256` must equal the local file; the client refuses to start otherwise.
+
+## 10. A range job proves ten blocks through the API
+
+Warm the residents first: the first block proof starts them (8 to 9 s each) and they close after `--zisk-resident-idle-s` (30 s in step 7) without work. Run two single-block `--stop-after leaf` runs right before step 10 or step 11, or accept a cold first range.
+
+The local machine needs the built driver, a local `ziskemu` and the guest ELF (the client replays each block locally for the expected publics) and `z6m_prover_zisk` for the local inspect. `--witness-dir $DUMP` is the node's witness dump (the `dump` source: a directory holding `index.jsonl`); it is only read. `--node` is its fallback for blocks the dump no longer holds. Use recent blocks: the dump keeps about 1024.
+
+```
+A=<first block>; B=$((A + 9))
+export Z6M_ZISK_ELF=<guest ELF> Z6M_ZISK_ELF_SHA256=<its sha256> ZISKEMU=<ziskemu>
+$T/build-rollup/rollup/driver/z6m_rollup --chain gnosis --backend zisk --store $RUNDIR/run/store \
+  --witness-dir $DUMP --node http://127.0.0.1:28572 \
+  --leaf-cmd $T/rollup/leaf/z6m_zisk_leaf.sh --keys-json $RUNDIR/keys.json --leaf-elf $Z6M_ZISK_ELF \
+  --zisk-host <local z6m_prover_zisk> --prover-url $PROVER_URL --prover zisk --range-job \
+  --from $A --to $B > $RUNDIR/run/driver.log 2>&1
+$T/build-rollup/rollup/driver/z6m_rollup stage-report $RUNDIR/run/store > $RUNDIR/run/stage_report.md
+```
+
+Exit 0 and `calldata: .../calldata.json` in the log mean a verified range proof. The driver refuses a range proof whose publics, keys or `isAggregate` differ from its own fold, before writing calldata. In the range `done` event the `wrap` duration is the client side only (about 0.1 s); the real wrap time is in `stage-report`. Measured in this setup (two cards, residents, cold start included): a 10-block range in 75.2 s; one-shot proving on one card takes about 310 to 345 s per 10 blocks.
+
+## 11. The live loop settles on a local anvil with the real verifier
+
+```
+export ANVIL_PORT=<a free local port>
+anvil --host 127.0.0.1 --port $ANVIL_PORT > $RUNDIR/run/anvil.log 2>&1 &
+echo $! > $RUNDIR/run/anvil.pid
+until cast chain-id --rpc-url http://127.0.0.1:$ANVIL_PORT >/dev/null 2>&1; do sleep 1; done
+python3 $T/rollup/live/z6m_live.py --run-dir $RUNDIR/run/live --chain gnosis --chain-id 100 \
+  --witness-source dump --dump-dir $DUMP \
+  --driver $T/build-rollup/rollup/driver/z6m_rollup --leaf-cmd $T/rollup/leaf/z6m_zisk_leaf.sh \
+  --elf $Z6M_ZISK_ELF --elf-sha256 $Z6M_ZISK_ELF_SHA256 --ziskemu $ZISKEMU \
+  --backend zisk --keys-json $RUNDIR/keys.json --leaf-elf $Z6M_ZISK_ELF --zisk-host <local z6m_prover_zisk> \
+  --prover-url $PROVER_URL --prover zisk --range-job \
+  --anvil-rpc http://127.0.0.1:$ANVIL_PORT --deploy-verifier zisk --range-size 10 \
+  > $RUNDIR/run/live.log 2>&1 &
+echo $! > $RUNDIR/run/live.pid
+```
+
+`--deploy-verifier zisk` deploys `ZiskVerifier`, `ZiskVerifierAdapter` and `GnosisRangeVerifier` on the anvil with the keys of `keys.json`; the mock verifier is refused with `--backend zisk`. A fake or mismatched proof reverts `InvalidProof`. Watch `$RUNDIR/run/live/events.jsonl` for `leaf` (block proof) events and, per range, `fold`, `wrap`, `settle done` with `gasUsed` (about 473,500) and the contract terminal. The live loop starts a range job once the range's block proofs exist and feeds the next range while the current one wraps (`--range-job` with the dump source), so settlement keeps pace as long as block proving does. Settling on Sepolia instead is `settlement_deployments.md`.
+
+| Stop the run | Command |
+|---|---|
+| Loop | `kill $(cat $RUNDIR/run/live.pid)` |
+| Anvil | `kill $(cat $RUNDIR/run/anvil.pid)` |
+
+## 12. Stop everything and confirm the cards are free
+
+```
+pkill -f "prover_tunnel.sh.*--local-port $PORT"; sleep 1; pgrep -af prover_tunnel.sh || echo tunnel-stopped
+$SSHB 'kill -TERM $(cat /root/z6m/data/lan/prove_server.pid); sleep 5; \
+  pgrep -af "z6m_prove_server|z6m_prover_zisk" || echo none; nvidia-smi --query-compute-apps=pid,name,used_memory --format=csv'
+```
+
+The server exits within a few seconds of SIGTERM (a running job becomes `failed` with `server stopped` and is re-queued on resubmission), and its resident provers close with it. `pgrep` prints `none` and `nvidia-smi` lists no process of ours; processes of other users on the cards are not ours to stop.
+
+| If it fails | Do |
+|---|---|
+| Server exits 2 at start | Read the first stderr line: usage, a different ELF at the allow-list path, a ZisK version that differs from `--zisk-version` |
+| Health `warning` | The installed ZisK differs from the expected version: redo the install check (step 4) |
+| Resident never ready | Health `provers[].residentStartError`; jobs run one-shot meanwhile. Missing `--proving-key` default or allow-list ELF are the usual causes |
+| Every fold fails with `Failed to read ELF` | The allow-list ELF is not staged (step 6) |
+| Tunnel log repeats `ssh exited 255` | Wrong key, port or host key; it retries with backoff up to 60 s |
+| Range `failed` with `verify of ... failed` | A block proof or fold failed the server's CPU check; read `error` and `logTail` in the range status |
+| Locked card, no free card | Another job holds the pool; the worker waits (`gpuLock` in `stageMs`) |
+
+---
+
+# Reference checklist: a fresh GPU box to real ZisK proofs for Gnosis mainnet
 
 The steps below take a fresh NVIDIA box from nothing to real ZisK proofs (the pinned version, `$ZISK_VERSION`) of Gnosis mainnet (chain 100) blocks, settled on a local anvil and shown as REAL on the proving dashboard. Run them in order. ZisK 1.4.0-alpha (blake3 keys, pilfflonk SNARK) has run on the GPU box: the install, the example guests, and real leaf, fold and wrap proofs of Gnosis blocks with the Z14 gated block-proof ELF (table "Measured on the GPU box"). The driver, the server and the live loop have not yet run there with real proofs. Commands that need no GPU were run on the build machine and their real output is quoted. Numbers carry a tag:
 
@@ -11,7 +233,7 @@ The steps below take a fresh NVIDIA box from nothing to real ZisK proofs (the pi
 | Fixed input | Value |
 |---|---|
 | Source chain | Gnosis mainnet, `--chain gnosis`, chain id 100. Chiado (10200) stays only as an offline corpus; nothing here runs against a live Chiado node |
-| Leaf ELF | Z14 rollup guest for ZisK 1.4, gated block-proof ELF sha256 `69bcee2f9e4b4d4b1b791f1f89251ce13719aa71f00532c7bb3754ce1cfeb21c` (Z14 069fab081 (integration renumbering); Z14 owns the ELF). The 1.3.2 guest `2f20d4a8...` does not run under 1.4 (new memory map) |
+| Leaf ELF | Z14 rollup guest for ZisK 1.4, gated block-proof ELF sha256 `69bcee2f9e4b4d4b1b791f1f89251ce13719aa71f00532c7bb3754ce1cfeb21c` (Z14 069fab081; Z14 owns the ELF). The 1.3.2 guest `2f20d4a8...` does not run under 1.4 (new memory map) |
 | ZisK | `$ZISK_VERSION` (git tag `$ZISK_TAG`, commit `64a1f16`), blake3 keys, pilfflonk wrap (`--pilfflonk`). 1.4 ships no PLONK key and no PLONK verifier. Version-specific values: table "Version-specific facts" below |
 | GPUs | The two cards are a pool (owner decision 2026-12-04): every GPU process takes a free card through `/root/locks/gpu<N>.lock`, either with `/root/locks/gpu_run.sh CMD...` or the server's `--gpu-pool /root/locks --gpus 0,1`. One ZisK process per card, no spanning. Airbender (not built in this tree) takes cards from the same pool |
 | Sample blocks | Gnosis mainnet 49612127..49612341 (215 blocks, witnesses synthesized from public RPC; native, rollup and `ziskemu` replay 215/215, G1 gate V) |
@@ -51,7 +273,7 @@ export DRV=$REPO/build_rollup/rollup/driver/z6m_rollup
 export LEAF_CMD=$REPO/rollup/leaf/z6m_zisk_leaf.sh
 export TOML=$REPO/rollup/circuits/aggregations/gnosis.toml
 export ZISKEMU=$ZISK_HOME/bin/ziskemu
-export ANVIL_PORT=18595
+export ANVIL_PORT=<a free local port>
 export PSRV=$REPO/build_rollup/rollup/prover_service/z6m_prove_server
 export PROVER_URL=http://127.0.0.1:8080
 export PATH=$WORK/zisk-$ZISK_VERSION/bin:$WORK/zisk-$ZISK_VERSION/cargo/bin:$HOME/.cargo/bin:$HOME/.foundry/bin:$PATH
@@ -167,7 +389,7 @@ mkdir -p $OUT $TMPDIR
 | Submodule update | `Submodule path 'third_party/evmone': checked out '80f227e02c3577d87ae66aa741c86293155220f3'` |
 | Gitlink check (GPU box) | `evmone at gitlink` |
 | M6P check | `M6P backend and events present` |
-| ELF | `69bcee2f9e4b4d4b1b791f1f89251ce13719aa71f00532c7bb3754ce1cfeb21c  .../leaf-69bcee2f.elf` (the gated block-proof ELF, Z14 069fab081 (integration renumbering); replace both the file and `ELF_SHA` if Z14 gates a new ELF) |
+| ELF | `69bcee2f9e4b4d4b1b791f1f89251ce13719aa71f00532c7bb3754ce1cfeb21c  .../leaf-69bcee2f.elf` (the gated block-proof ELF, Z14 069fab081; replace both the file and `ELF_SHA` if Z14 gates a new ELF) |
 
 | If it fails | Do |
 |---|---|
@@ -838,7 +1060,7 @@ The live loop can settle on Sepolia (chain id 11155111) instead of a local anvil
 | Item | Value |
 |---|---|
 | Chain entry | `rollup/live/settlement_chains.json` `sepolia`: chainId 11155111, RPC `https://ethereum-sepolia-rpc.publicnode.com`, explorer `https://sepolia.etherscan.io/tx/<hash>`. The code accepts only 11155111 and 31337 (local tests) and refuses every other id, 560048 included |
-| Leaf ELF | Gated block-proof ELF `69bcee2f9e4b4d4b1b791f1f89251ce13719aa71f00532c7bb3754ce1cfeb21c` (Z14 069fab081 (integration renumbering)). The deployment pins it; a new ELF hash changes `leafProgramVK` and `recurserVK` and needs a one-command redeploy (`deploy_settlement.sh`) |
+| Leaf ELF | Gated block-proof ELF `69bcee2f9e4b4d4b1b791f1f89251ce13719aa71f00532c7bb3754ce1cfeb21c` (Z14 069fab081). The deployment pins it; a new ELF hash changes `leafProgramVK` and `recurserVK` and needs a one-command redeploy (`deploy_settlement.sh`) |
 | Keys of the gated ELF | `leafProgramVK` `0x3a2b72d7132979c1911c5e9263599f3a6451cab1f09e11d66fe4964777b33e83`, `leafRootC` `0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d`, `recurserVK` `0x4b33d3a609f831a420c676f9f83890b9b63e632b10aa62e22116494b2f2c5ec8` |
 | Contracts | `ZiskVerifier` (blake3 pilfflonk, `contracts/lib/zisk-contracts/blake3`, pinned by `contracts/deps.lock`), `ZiskVerifierAdapter`, `GnosisRangeVerifier(chainId 100, leafProgramVK, leafRootC, recurserVK, adapter, poster, anchor)` |
 | Records | Every deploy appends to `docs/rollup/settlement_deployments.md` and to each `--record FILE`, with explorer links. Source is not submitted for explorer verification |
@@ -893,7 +1115,7 @@ At today's fees the three deploys cost about 2 gwei in total (43.5M gas at 47 we
 | RPC errors | Each call retries after 1, 2, 4, 8 s; the loop then retries the range after 10, 30, 60 s | `rpc`, exit 8 |
 | Journal resume | A journaled tx is rebroadcast only within today's fee and cost caps and above the balance floor, for the same chain and wallet | `fee_cap`, `cost_cap`, `low_balance` |
 | Send errors | Only `already known`, `known transaction`, `already imported`, `already exists` count as sent; `nonce too low` counts only when a journaled tx has a receipt | `rpc`, exit 8 |
-| Breaker | The loop halts settlement after 2 consecutive mined reverts or 3 stuck-tx fee bumps, and when the contract terminal at a range's end has another hash | `loop settle_halted` with the reason |
+| Breaker | The loop halts settlement after 2 consecutive reverts (mined, or named at the estimate; a mined revert can be counted twice when the same calldata is retried) or 3 stuck-tx fee bumps, and when the contract terminal at a range's end has another hash | `loop settle_halted` with the reason |
 
 ### Deploy once with deploy_settlement.sh
 
@@ -907,7 +1129,7 @@ $REPO/rollup/scripts/deploy_settlement.sh --chain sepolia --poster-key-file $KEY
   --recurser-vk 0x4b33d3a609f831a420c676f9f83890b9b63e632b10aa62e22116494b2f2c5ec8 \
   --zisk-version 1.4.0-alpha --hash-family blake3 \
   --anchor-block $ANCHOR --gnosis-rpc http://127.0.0.1:28545 \
-  --out $OUT/sepolia_deployment.json --state-dir $M6P/logs/settlement \
+  --out $OUT/sepolia_deployment.json --state-dir $STATE_DIR \
   --record <coordinator record file>
 ```
 
@@ -949,7 +1171,7 @@ At start the loop checks the contract: code present, `chainId()` 100, `proofSyst
 |---|---|
 | Restart | `terminalNumber`, `terminalHash`, `terminalStateRoot` are read from the contract; proving continues at `terminalNumber + 1` |
 | Range already settled | `settle done` with `txHash` null, message "already settled"; no transaction |
-| Killed with a tx pending | `<run>/live/settle_journal.json` holds the signed tx before it is broadcast. The next attempt finds it: mined, it returns that receipt; pending, it rebroadcasts the same tx and waits (bumping within the caps); replaced or dropped, it signs again at the current nonce |
+| Killed with a tx pending | `<run>/live/settle_journal.json` holds the signed tx before it is broadcast. The next attempt finds it: mined, it returns that receipt; pending, it rebroadcasts the same tx and waits (bumping within the caps); replaced or dropped, it signs again at the current nonce (for other calldata the node must know none of the journaled hashes and the latest nonce must equal the journal's; the new tx carries a fee bump) |
 | Unknown pending tx | The wallet has pending transactions not in the journal: `pending_other`, nothing sent |
 
 ### Settlement events carry the chain, the proof and the timings
@@ -1000,7 +1222,7 @@ At start the loop checks the contract: code present, `chainId()` 100, `proofSyst
 | Keyed-hash residual risk | A block producer can grind `extraData` against the seed (`keyed_hash.md`) |
 | Licences | `ZiskVerifier.sol`, `IZiskVerifier.sol` AGPL-3.0, `PilfflonkVerifier.sol` MIT. Legal reading before publishing a deployment (`wrapper.md`) |
 | Pilfflonk key provenance | Release bucket key, md5 pinned in `install_zisk_gpu.sh`; ceremony not reviewed (`wrapper.md`) |
-| Leaf ELF | Gated block-proof ELF `69bcee2f` (Z14 069fab081 (integration renumbering)); a later ELF changes `leafProgramVK` and `recurserVK` (rerun step 9) |
+| Leaf ELF | Gated block-proof ELF `69bcee2f` (Z14 069fab081); a later ELF changes `leafProgramVK` and `recurserVK` (rerun step 9) |
 | Resident prover | Holds about 41.6 GB of GPU 0 while it runs; ZisK has no idle release, so the server stops it after the idle window. ZisK's own coordinator binds `0.0.0.0` in code and is not used |
 | Consensus | The contract proves execution, not consensus (`settlement.md`) |
 

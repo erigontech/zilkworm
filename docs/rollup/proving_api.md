@@ -1,11 +1,11 @@
 # The GPU box is a proving API: witness in, proof out
 
-`z6m_prove_server` runs on the GPU box and serves leaf, fold, wrap and verify jobs over HTTP for one or more provers (`zisk`, later `airbender`). It runs the same `ZiskBackend` and leaf executor code as the driver's local mode. The driver and the live loop reach it with `--backend zisk --prover-url http://127.0.0.1:8080 [--prover zisk]` through an SSH tunnel. Runbook: `live_proving.md`.
+`z6m_prove_server` runs on the GPU box and serves block proof, fold, wrap and verify jobs over HTTP for one or more provers (`zisk` now, `airbender` as a placeholder). It runs the same `ZiskBackend` and block executor code (`--leaf-cmd`) as the driver's local mode. The driver and the live loop reach it with `--backend zisk --prover-url http://127.0.0.1:8080 [--prover zisk]` through an SSH tunnel. Runbook: `live_proving.md`.
 
-| Prover | Backend | GPUs (owner decision 2026-12-04, pool) | State |
+| Prover | Backend | GPUs | State |
 |---|---|---|---|
 | `zisk` | `ZiskBackend`, ZisK 1.4.0-alpha blake3, pilfflonk wrap | Any free card of the pool (`--gpu-pool`), one card per process, no spanning | Built |
-| `airbender` | Line AB's backend | Any free card of the same pool | Not built: `make_backend("airbender")` returns a "not built" error and the server refuses `--prover airbender` until line AB adds it |
+| `airbender` | Placeholder: the Airbender backend is added separately | Any free card of the same pool | Not built in this tree: `make_backend("airbender")` returns a "not built" error and the server refuses `--prover airbender` |
 
 ## The transport is plain HTTP on loopback
 
@@ -38,20 +38,20 @@ Auth: no authentication: the service binds 127.0.0.1 only and is reached through
 | Method, path | Request | Response | Status codes |
 |---|---|---|---|
 | `GET /v1/health` | none | `{zisk, ziskVersionLine, expectedZiskVersion, tool, gpus:[{index, model, memMiB}], workers, queue:{queued, running}, gpuResident, gpuPool, rangeJobs:{retain, retainGb, clientTtlS, verifyThreads, maxSize, ranges:{state: count}}, provers:[{name, tool, real, gpus, keysFingerprint, keys, leafElfSha256, queue:{queued, running}, residentConfigured, gpuResident, residentPid, residentPids, gpuPool}], keys:{leafProgramVK, leafRootC, recurserVK}, leafElfSha256, allowListElf, provingKey, provingKeySnark, hardware, hardwareId, encodings, longPoll:{maxWaitS, maxConcurrent}, keepAlive:{idleMs, maxRequests}, warning?}`; each `provers[]` entry also has `residentDisabled` (true after a deterministic resident start failure, version mismatch, a bad ready line or one over 1 MiB, or after 3 failed starts in a row; jobs then run one-shot without retrying the start) and `residentStartError` (the last start failure or null; a start timeout, an exit before the ready line or a fork or socket error is retried after a back-off of 30 s, then 60 s, with jobs one-shot meanwhile); the top-level `tool`, `keys` and `queue` are the `zisk` prover's. Each `provers[]` entry carries its own `keys` and `leafElfSha256`; the client for a non-zisk prover refuses an entry without them and never reads the top-level keys. A server refuses to start a prover whose backend publishes no keys | 200 |
-| `POST /v1/leaf?prover=zisk&chainId=100&block=N&elfSha256=0x..` | Body: one block's MFBD witness bundle, raw and unframed; the server frames it as the driver writes `zisk.input`. `prover` defaults to `zisk` | `{jobId, state}` | 202 new or pending, 200 already done, 400 (unknown or unconfigured prover, chain id not 100 or 10200, block not positive, `elfSha256` differs from the server's leaf ELF, body not MFBD), 503 stopping |
-| `POST /v1/fold` | `{"a": jobId, "b": jobId}`: leaf or fold jobs on this server, same chain, `a` the earlier adjacent range | `{jobId, state}` | 202, 200, 400 (unknown, non-adjacent, wrap or cross-chain inputs), 503 |
-| `POST /v1/wrap` | `{"job": jobId}`: a leaf or fold job | `{jobId, state}` | 202, 200, 400, 503 |
+| `POST /v1/leaf?prover=zisk&chainId=100&block=N&elfSha256=0x..` | Body: one block's MFBD witness bundle, raw and unframed; the server frames it as the driver writes `zisk.input`. `prover` defaults to `zisk` | `{jobId, state}` | 202 new or pending, 200 already done, 400 (unknown or unconfigured prover, chain id not 100 or 10200, block not positive, `elfSha256` differs from the server's block guest ELF, body not MFBD), 503 stopping |
+| `POST /v1/fold` | `{"a": jobId, "b": jobId}`: block proof or fold jobs on this server, same chain, `a` the earlier adjacent range | `{jobId, state}` | 202, 200, 400 (unknown, non-adjacent, wrap or cross-chain inputs), 503 |
+| `POST /v1/wrap` | `{"job": jobId}`: a block proof or fold job | `{jobId, state}` | 202, 200, 400, 503 |
 | `POST /v1/verify` | `{"job": jobId}` | `{jobId, state}`: verify is a queued job; poll it, then read its result | 202, 200, 400, 503 |
 | `GET /v1/jobs/{id}?wait=S` | Long poll: answers when the job's state or stage changes, or after `S` seconds (capped at 30, health `longPoll.maxWaitS`); without `wait` it answers at once. Over 16 concurrent long polls (health `longPoll.maxConcurrent`, half the handler threads) it answers 503 at once and the client retries after its poll interval | Same as below | 200, 404, 503 |
 | `GET /v1/jobs/{id}` | none | `{jobId, kind, prover, state, stage, chainId, from, to, gpu, tool, real, resident, hardwareId, submittedAt, startedAt, endedAt, stageMs:{queue, gpuLock, start, execute, prove, ...}, proveMs, proofBytes, proofSha256, steps, error, logTail, endedAtMs, endedAgoMs, serverUploadMs, uploadBytes, bodyBytes}`; absent values are `null`. `endedAgoMs` is server time since the job ended (the client's poll gap); `serverUploadMs` the time from request start to full body; `uploadBytes` the bytes on the wire, `bodyBytes` after decoding | 200, 404 unknown id |
-| `GET /v1/jobs/{id}/result` | none | Leaf, fold, wrap: the artifact manifest (`kind, prover, programVk, rootC, publics` (256-byte hex), `isAggregate, tool, real, proofBytes, proveMs`) plus `jobId` and `proofSha256`, and for wrap jobs `calldata` (`wrapperId` `pilfflonk`, `publicValues` 256-byte hex, `proof` 211 words (blake3; 69 for poseidon1), `proofBytes` the same bytes as one hex string, `isAggregate`). Verify: `{jobId, kind: "verify", job, ok, error}`, `error` `null` when `ok` | 200, 404, 409 not done, 500 artifact missing |
-| `GET /v1/jobs/{id}/proof` | none | Binary proof: leaf and fold the ZisK 1.4 STARK file (flat u64 words, about 412.8 KB), wrap the pilfflonk SNARK file (`ZISKPLNK` + bincode, about 520.8 KB). Its sha256 is `proofSha256` (`0x` hex) | 200, 404, 409, 500 |
+| `GET /v1/jobs/{id}/result` | none | Block proof, fold, wrap: the artifact manifest (`kind, prover, programVk, rootC, publics` (256-byte hex), `isAggregate, tool, real, proofBytes, proveMs`) plus `jobId` and `proofSha256`, and for wrap jobs `calldata` (`wrapperId` `pilfflonk`, `publicValues` 256-byte hex, `proof` 211 words (blake3; 69 for poseidon1), `proofBytes` the same bytes as one hex string, `isAggregate`). Verify: `{jobId, kind: "verify", job, ok, error}`, `error` `null` when `ok` | 200, 404, 409 not done, 500 artifact missing |
+| `GET /v1/jobs/{id}/proof` | none | Binary proof: block proof and fold the ZisK 1.4 STARK file (flat u64 words, about 412.8 KB), wrap the pilfflonk SNARK file (`ZISKPLNK` + bincode, about 520.8 KB). Its sha256 is `proofSha256` (`0x` hex) | 200, 404, 409, 500 |
 | Any other path or method | | `{"error": ...}` | 404 no route, 405 wrong method |
 
 | Endpoint | curl |
 |---|---|
 | health | `curl -s http://127.0.0.1:8080/v1/health \| jq .` |
-| leaf | `curl -s -X POST -H 'Content-Type: application/octet-stream' --data-binary @block.mfbd "http://127.0.0.1:8080/v1/leaf?prover=zisk&chainId=100&block=49612127&elfSha256=$ELF_SHA"` |
+| block proof (`/v1/leaf`) | `curl -s -X POST -H 'Content-Type: application/octet-stream' --data-binary @block.mfbd "http://127.0.0.1:8080/v1/leaf?prover=zisk&chainId=100&block=49612127&elfSha256=$ELF_SHA"` |
 | fold | `curl -s -X POST -H 'Content-Type: application/json' -d '{"a":"'$A'","b":"'$B'"}' http://127.0.0.1:8080/v1/fold` |
 | wrap | `curl -s -X POST -H 'Content-Type: application/json' -d '{"job":"'$F'"}' http://127.0.0.1:8080/v1/wrap` |
 | verify | `curl -s -X POST -H 'Content-Type: application/json' -d '{"job":"'$W'"}' http://127.0.0.1:8080/v1/verify` |
@@ -61,12 +61,46 @@ Auth: no authentication: the service binds 127.0.0.1 only and is reached through
 
 `block.mfbd` is `<store>/<chain>/jobs/block/<n>/block.mfbd` from any driver run. `ELF_SHA` is the server's `leafElfSha256`: `ELF_SHA=$(curl -s http://127.0.0.1:8080/v1/health | jq -r .leafElfSha256)`.
 
+## Stage timers name where a job's time went
+
+`stageMs` on `GET /v1/jobs/{id}` and in range status holds integer milliseconds per stage. A stage that did not run on the path is absent. The driver copies these into its events as `<name>Ms` (`driver.md`, "Stage timers ride on the events and manifests").
+
+| Timer | Covers |
+|---|---|
+| `queue` | From submit to a worker taking the job, minus `gpuLock` |
+| `gpuLock` | Waiting for a free pool card (only with `--gpu-pool`) |
+| `executeWait` | Waiting for the block executor, when the pre-execute thread has not finished the block |
+| `preExecute` | Block executor run by the pre-execute thread ahead of the worker |
+| `execute` | Block executor run by the worker (emulator publics) |
+| `start` | Resident prover start, taken out of the `prove`, `aggregate` or `wrap` time it fell in |
+| `prove` | `cargo-zisk prove` (block proof) |
+| `inspect` | `z6m_prover_zisk inspect` on the result |
+| `verify` | `cargo-zisk verify` (a verify job, or the check inside a job) |
+| `aggregate` | `cargo-zisk aggregate` (fold) |
+| `wrap` | pilfflonk wrap |
+| `export` | `export-solidity-calldata` |
+
+## Error codes are the same for every endpoint
+
+| Status | Meaning | Examples |
+|---|---|---|
+| 200 / 202 | Done / accepted or pending | |
+| 400 | Bad parameter or input | unknown or unconfigured `prover`; `chainId` not 100 or 10200; `block` or `first` not positive; `size` outside 1 to 10000; `elfSha256` differs from the server's; body not MFBD; bad `X-Block-Hash`; fold inputs not adjacent, cross-chain or cross-prover; input not a job on this server; `wait` not seconds |
+| 404 | Unknown route, job, range or block outside the range | `no such job`, `no such range`, `a verify job has no proof` |
+| 405 | Wrong method | `use GET`, `use POST`, `use PUT` |
+| 409 | State conflict | job not done; range `dropped`, `failed` (hash unchanged) or not done; `keysFingerprint` differs; block has no witness yet |
+| 415 | Bad `Content-Type` or `Content-Encoding` | `/v1/leaf` and `PUT block` need `application/octet-stream`; JSON endpoints need `application/json`; `zstd` without server support |
+| 500 | Artifact missing on disk | `artifact manifest missing`, `calldata missing`, `wrapped artifact has no SNARK proof file` |
+| 503 | Overloaded or stopping | `server is stopping`, `too many long polls; retry`, `zstd decode budget in use; retry` |
+
+Transport statuses (408, 411, 413, 501) are in the transport table above.
+
 ## A job id is the hash of its content
 
 | Item | Rule |
 |---|---|
 | Job id | Lowercase hex sha256 (64 characters, no `0x`) over `kind \|\| 0x00 \|\| canonical params JSON \|\| 0x00 \|\| body` |
-| Leaf params | `{block, chainId, elfSha256, prover}`; body the MFBD bytes |
+| Block proof params | `{block, chainId, elfSha256, prover}`; body the MFBD bytes |
 | Fold, wrap, verify | Params and body name the input job ids; the prover is inherited from the inputs (fold inputs must share one prover, else 400) |
 | Consequence | The same content always gives the same id, on any server with the same keys and ELF |
 
@@ -74,7 +108,7 @@ Auth: no authentication: the service binds 127.0.0.1 only and is reached through
 
 | State | Meaning |
 |---|---|
-| `queued` | Waiting for a GPU worker. Leaf jobs run first in, first out; fold, wrap and verify wait for their inputs |
+| `queued` | Waiting for a GPU worker. Block proof jobs run first in, first out; fold, wrap and verify wait for their inputs |
 | `running` | `stage` names the step: `execute` (emulator publics), `prove`, `inspect`, `verify`, `aggregate`, `wrap`, `export` |
 | `done` | Result and proof available |
 | `failed` | `error` text and `logTail` |
@@ -145,7 +179,7 @@ ssh -F /dev/null -p P -i FILE -o IdentitiesOnly=yes -o UserKnownHostsFile=FILE -
 
 Compression stays off: leaf bodies are zstd already. `LogLevel=DEBUG1` is only for the key exchange line: the script logs `negotiated server->client cipher: ...` (and client->server) per connection and drops the other debug lines.
 
-`rollup/scripts/measure_tunnel.sh --workdir DIR [--prover-url URL] [--sample FILE.mfbd] [--host H --port P --identity FILE --known-hosts FILE [--cipher C]]` measures the link: scp of 3 MB and 30 MB each way (with `--host`), the negotiated cipher, a timed 30 MB leaf POST with a wrong `elfSha256` (the server reads the body, then answers 400), the same POST zstd-compressed when the server lists `zstd`, and whether `zstd` exists on each side. It prints a markdown table.
+`rollup/scripts/measure_tunnel.sh --workdir DIR [--prover-url URL] [--sample FILE.mfbd] [--host H --port P --identity FILE --known-hosts FILE [--cipher C]]` measures the link: scp of 3 MB and 30 MB each way (with `--host`), the negotiated cipher, a timed 30 MB `/v1/leaf` POST with a wrong `elfSha256` (the server reads the body, then answers 400), the same POST zstd-compressed when the server lists `zstd`, and whether `zstd` exists on each side. It prints a markdown table.
 
 | Behaviour | Detail |
 |---|---|
@@ -163,11 +197,11 @@ Compression stays off: leaf bodies are zstd already. `LogLevel=DEBUG1` is only f
 | Flag | Default | Meaning |
 |---|---|---|
 | `--prover-url` | none | `http://HOST[:PORT]`, no path, no TLS |
-| `--prover` | `zisk` | Prover name sent as `prover=` on `/v1/leaf`; the server must list it in health `provers` |
+| `--prover` | `zisk` | Prover name sent as `prover=` on `/v1/leaf` (block proof); the server must list it in health `provers` |
 | `--prover-url-allow-remote` | off | Accepts a non-loopback host; otherwise only `127.x`, `localhost`, `::1`. The `Host` header stays `127.0.0.1:PORT`, so only a loopback-forwarding proxy can answer |
 | `--prover-poll-ms` | 2000 | Job status poll interval when the server has no long poll; with `longPoll` in health each poll is `?wait=20` |
 | `--prover-max-proof-mib` | 64 | Cap on a downloaded proof; JSON replies are capped at 1 MiB |
-| `--zisk-host` | `z6m_prover_zisk` on `PATH` | Local `inspect` of each fetched leaf and fold proof |
+| `--zisk-host` | `z6m_prover_zisk` on `PATH` | Local `inspect` of each fetched block proof and fold proof |
 | `--remote-no-local-inspect` | off | Skips the local inspect even when `z6m_prover_zisk` is available |
 | `--zisk-timeout-s` | 3600 | Deadline per job, queue time included |
 | `--keys-json`, `--leaf-elf` | required (`--leaf-elf` or `leafElfSha256` in `keys.json`) | The local keys and ELF hash the server must match |
@@ -177,18 +211,18 @@ Compression stays off: leaf bodies are zstd already. `LogLevel=DEBUG1` is only f
 | Health has a non-empty `tool`, `hardwareId` and `leafElfSha256` | Start, `GET /v1/health` | Backend not constructed |
 | `leafProgramVK`, `leafRootC`, `recurserVK` equal local `keys.json` | Start | Backend not constructed |
 | `leafElfSha256` equals the local `--leaf-elf` sha256 (or `keys.json`) | Start | Backend not constructed |
-| Leaf: `kind` leaf, not aggregate, `programVk`, `rootC`, publics equal the local emulator stream, one block, terminal = block | After the job | Leaf fails |
+| Block proof: `kind` leaf, not aggregate, `programVk`, `rootC`, publics equal the local emulator stream, one block, terminal = block | After the job | Block proof fails |
 | Fold: `kind` fold, aggregate, `programVk` = `rootC` = recurser VK, publics equal the C++ fold rule | After the job | Fold fails |
 | Wrap: `kind` wrapped, keys and publics equal the input artifact, calldata `wrapperId` `pilfflonk`, `publicValues`, `isAggregate` and 211 (or 69) proof words equal to `proofBytes` | After the job | Wrap fails |
 | Fetched proof bytes hash to the result's `proofSha256`; `proofBytes` is the fetched size | Every proof download | Stage fails |
-| Local inspect (when on): kind (`vadcop_final`, `recurser`), `programVk`, `rootC`, publics of the fetched file equal the result | Leaf and fold | Stage fails |
+| Local inspect (when on): kind (`vadcop_final`, `recurser`), `programVk`, `rootC`, publics of the fetched file equal the result | Block proof and fold | Stage fails |
 | Fresh fold and wrap pass a remote verify job | After the job | Stage fails |
 | Verify: result `kind` is `verify`, `job` is the artifact's job, `ok` is `true`; the local proof file (and wrap proof words) equal the server's bytes | Every verify | Verify fails |
 
 | Limit | Value |
 |---|---|
 | Status polls, JSON posts and fetches | 30 s per request, reply at most 1 MiB |
-| Leaf upload, proof download | 60 s + 2 s per MiB per request, proof at most `--prover-max-proof-mib` |
+| Block witness upload, proof download | 60 s + 2 s per MiB per request, proof at most `--prover-max-proof-mib` |
 | `Content-Length` over the cap | Refused before the body is read |
 | `Transfer-Encoding` in a reply | Refused |
 | Stop request (SIGTERM, watchdog) | Ends a request within 250 ms |
@@ -203,12 +237,12 @@ Compression stays off: leaf bodies are zstd already. `LogLevel=DEBUG1` is only f
 
 | Transfer | Detail |
 |---|---|
-| Connections | Status polls, result and proof fetches reuse keep-alive connections (at most 2 idle, each at most 4 s old); a reused connection that fails before the first reply byte is retried once on a fresh one. Leaf uploads use their own connection |
-| Compression | zstd level 3 on the leaf body when the client is built with zstd (`ZILK_ROLLUP_ZSTD`, default `AUTO`) and health lists `zstd` in `encodings`; otherwise the plain body |
+| Connections | Status polls, result and proof fetches reuse keep-alive connections (at most 2 idle, each at most 4 s old); a reused connection that fails before the first reply byte is retried once on a fresh one. Block witness uploads use their own connection |
+| Compression | zstd level 3 on the block witness body when the client is built with zstd (`ZILK_ROLLUP_ZSTD`, default `AUTO`) and health lists `zstd` in `encodings`; otherwise the plain body |
 | Upload ahead | While block N proves, block N+1 is executed, framed and uploaded, so the server queue holds the next job (one ahead). `--no-pipeline` turns it off |
 | Fold verify | Runs while the next fold proves; the driver waits for it before writing the fold's tag. `--no-pipeline` turns it off |
 
-| Leaf input | Detail |
+| Block proof input | Detail |
 |---|---|
 | Body | The local `jobs/block/<n>/zisk.input`, unframed to the raw MFBD |
 | Query | `chainId`, `block`, `elfSha256` |
@@ -216,11 +250,11 @@ Compression stays off: leaf bodies are zstd already. `LogLevel=DEBUG1` is only f
 
 ## A range of 10 is 10 block proof jobs, 9 fold jobs and one wrap
 
-The live loop submits one `/v1/leaf` job per block as the block arrives (a block proof), so proving keeps pace block by block. When 10 consecutive blocks are proven, the range job posts the folds of a pairwise tree (levels 10, 5, 3, 2, 1: 9 `/v1/fold` jobs, ZisK 1.4 `aggregate` is binary) and one `/v1/wrap` of the root (the range proof), then settles once. Block jobs run with `--stop-after leaf` and never post a fold or wrap. Measured through the API (GPU-C, one-shot, GPU 0, Gnosis 49616613..49616622): block proofs 27.1 to 29.0 s each driver-side, folds 17.4 to 18.3 s each, wrap 22.4 s; the range proof was accepted on a local anvil at 473,576 gas. With the resident prover a fold is about 0.17 s.
+The live loop submits one `/v1/leaf` job per block as the block arrives (a block proof), so proving keeps pace block by block. When 10 consecutive blocks are proven, the range job posts the folds of a pairwise tree (levels 10, 5, 3, 2, 1: 9 `/v1/fold` jobs, ZisK 1.4 `aggregate` is binary) and one `/v1/wrap` of the root (the range proof), then settles once. Block proof runs use `--stop-after leaf` and never post a fold or wrap. Measured through the API (GPU-C, one-shot, GPU 0, Gnosis 49616613..49616622): block proofs 27.1 to 29.0 s each driver-side, folds 17.4 to 18.3 s each, wrap 22.4 s; the range proof was accepted on a local anvil at 473,576 gas. With the resident prover a fold is about 0.17 s.
 
 | Job | Per range of 10 | Posted when |
 |---|---|---|
-| `/v1/leaf` | 10 | Each block, at the tip |
+| `/v1/leaf` | 10 (block proofs) | Each block, at the tip |
 | `/v1/fold` | 9 | The range is complete |
 | `/v1/wrap` | 1 | After the root fold |
 | `/v1/verify` | 10 (one per fold and the wrap) | After each fresh fold or wrap |
@@ -250,19 +284,26 @@ The range job moves the range's schedule onto the server: the client opens a ran
 | Rule | Behaviour |
 |---|---|
 | Fold order | Binary counter: a fold is made when two adjacent results of the same level exist; at the end the leftovers fold left to right (`range_plan.hpp`). Size 10: `0-1, 2-3, 0-3, 4-5, 6-7, 4-7, 0-7, 8-9, 0-9`. `a` is always the earlier range, whatever order the block proofs finish in |
-| Scheduling | A ready fold or wrap runs before the next block proof. With two cards, block proofs run in parallel and folds go to whichever card is free. A pre-execute thread runs the leaf executor for queued range blocks while the GPU proves, and steps aside while a worker waits to execute its own block |
+| Scheduling | A ready fold or wrap runs before the next block proof. With two cards, block proofs run in parallel and folds go to whichever card is free. A pre-execute thread runs the block executor for queued range blocks while the GPU proves, and steps aside while a worker waits to execute its own block |
 | Checks | Each done block proof's publics must describe block `n` with hash `X-Block-Hash`. Each block proof and fold is verified on a CPU thread; only a failed check stops the range (`verify of ... failed`) |
 | Reorg | A PUT with a new hash for block `n` replaces its block proof, clears every fold over `n` and the wrap, and cancels those jobs if still queued. A done fold of the old chain stays on disk, so returning to the old hash reuses it. A new hash also revives a failed range |
 | Restart | Ranges are saved under `<jobs-dir>/ranges/<id>/range.json`; finished block proofs survive, and jobs stopped by the restart run again |
 | TTL | Any range request from the client resets its clock; past `--range-client-ttl-s` an unfinished range is `dropped` and its queued jobs cancelled |
 | Retention | Finished ranges beyond `--range-retain` or `--range-retain-gb` are deleted with the jobs they created (shared jobs stay) |
 
+| Invalidate and resume | Call | Effect |
+|---|---|---|
+| Invalidate a block after a reorg | `PUT /v1/range/{id}/block/{n}` with a new `X-Block-Hash` | Replaces block `n`'s proof, clears every fold over `n` and the wrap, cancels those jobs if still queued; `replaced: true` in the reply |
+| Resume after a client restart or failure | `POST /v1/range` with the same parameters | Same `rangeId`; an open range continues, a `failed` or `dropped` range reopens and runs its failed jobs and checks again |
+| Resume after a server restart | Reopen as above | Ranges and finished block proofs are read from `<jobs-dir>/ranges/<id>/range.json`; jobs the restart stopped run again |
+| Abandon | Stop sending | After `--range-client-ttl-s` the range is `dropped` and its queued jobs are cancelled; there is no delete endpoint |
+
 | Client (`z6m_rollup --range-job`) | Behaviour |
 |---|---|
 | Needs | `--backend zisk --prover-url URL`; not with `--stop-after leaf` |
 | Feeder | Fetches witnesses in block order and PUTs each one with its header hash |
 | Executor | Runs the local emulator per block for the expected publics |
-| Status loop | Long-polls; emits a `leaf` event per proven block and a `fold` event per fold, with `rangeId`, `gpu`, `proveMs`, `remoteStageMs`, `gpuLockMs`; `skipped` for results that ended before this run |
+| Status loop | Long-polls; emits a `leaf` event (one per block proof) and a `fold` event per fold, with `rangeId`, `gpu`, `proveMs`, `remoteStageMs`, `gpuLockMs`; `skipped` for results that ended before this run |
 | Lazy fetch | A fetcher thread downloads each block proof into the local proof store, checks `proofSha256` and inspects it locally (`proof_fetch` event with `downloadMs`, `inspectMs`, `localInspect`) |
 | Result | Folds the expected range publics with the C++ fold rule and refuses a range proof whose publics, keys or `isAggregate` differ, before any calldata is written. A tracked chain whose last block hash changed stops the run with `reorg_detected`; the rerun PUTs the new hash |
 | Events | `range` `open`, then `done` with `serverWallMs`, `clientWallMs`, `gpuMs`, `gpuLockMs`, `gpus`, or `failed` / `interrupted` |
@@ -279,7 +320,7 @@ The range job moves the range's schedule onto the server: the client opens a ran
 | Proof validity | | `cargo-zisk verify` runs on the server (verify jobs); pilfflonk proofs are checked again on chain by the verifier contract |
 | Final check | The on-chain `ZiskVerifier` (blake3, through `ZiskVerifierAdapter` and `GnosisRangeVerifier`) | Nothing: a forged or mismatched proof reverts `InvalidProof` (measured on anvil with the box's calldata) |
 
-Local mode runs inspect and verify on the same host as the prover. Remote mode with local inspect checks the same fields from the downloaded bytes; it does not run the STARK verifier locally. Without local inspect, a server that lies about a leaf or fold is caught only by the on-chain pilfflonk verification of the final wrap. The on-chain verifier is the final check in every mode.
+Local mode runs inspect and verify on the same host as the prover. Remote mode with local inspect checks the same fields from the downloaded bytes; it does not run the STARK verifier locally. Without local inspect, a server that lies about a block proof or fold is caught only by the on-chain pilfflonk verification of the final wrap. The on-chain verifier is the final check in every mode.
 
 ## Remote runs add fields to manifests, events and status
 
@@ -289,7 +330,7 @@ Local mode runs inspect and verify on the same host as the prover. Remote mode w
 | Driver job events | `prover`, `tool`, `real`, `proofBytes`, `proveMs`, `gpu`, `hardwareId` (the server's), plus `remoteJob`, `remoteStageMs`, `localInspect`, `resident` |
 | `<store>/hardware.json` | The server's `hardware`, plus `proverUrl` and the local probe under `local` |
 | Live loop `status.json` | `proverUrl` |
-| Live loop events | Leaf: `remoteStageMs` summed per key over the blocks, `remoteJobs` listing every block's job when the range has more than one block |
+| Live loop events | Block proof: `remoteStageMs` summed per key over the blocks, `remoteJobs` listing every block's job when the range has more than one block |
 | Live loop watchdog | Adds 300 s (`REMOTE_MARGIN_S`) to the ZisK timeout per remote job; fold and wrap count two jobs (the job and its verify) |
 | Proving dashboard and the gno-proofs tracker | Per range the prover, remote job id, GPU index and remote stage times; hardware line "remote prover via URL"; REAL only when the event's `real` is `true` (the backend sets it only for a known real tool string) |
 
@@ -298,7 +339,7 @@ Local mode runs inspect and verify on the same host as the prover. Remote mode w
 | `prover` | `zisk` or `airbender` |
 | `tool` | `mock`, `fake`, or the real tool version, for example `cargo-zisk 1.4.0-alpha` |
 | `real` | `true` only for a known real tool |
-| `proofBytes` | Size of the stage's proof file (leaf and fold STARK file, wrap SNARK file) |
+| `proofBytes` | Size of the stage's proof file (block proof and fold STARK file, wrap SNARK file) |
 | `proveMs` | Wall time of the external proving commands |
 | `gpu` | GPU index that ran the job |
 | `hardwareId` | `host:<hostname>/gpu:<model>x<count>/cuda:<ver>` of the proving host |
@@ -320,7 +361,7 @@ z6m_prove_server --jobs-dir DIR [--listen 127.0.0.1:8080] [--prover NAME]... [--
 |---|---|---|
 | `--jobs-dir` | required | Job store, survives restarts |
 | `--listen` | `127.0.0.1:8080` | Loopback only |
-| `--prover NAME` | `zisk` | Repeatable; selects a backend, each with its own backend config and keys fingerprint. `airbender` is refused until line AB builds it. `NAME:GPUS` is deprecated: per-prover cards without a pool, refused with `--gpu-pool` |
+| `--prover NAME` | `zisk` | Repeatable; selects a backend, each with its own backend config and keys fingerprint. `airbender` is refused until its backend is added (placeholder row above). `NAME:GPUS` is deprecated: per-prover cards without a pool, refused with `--gpu-pool` |
 | `--gpu-pool DIR` | off | Absolute lock directory, created if missing; turns on `--gpu`. See GPU scheduling |
 | `--gpus LIST` | env `GPU_ORDER`, else `0,1` with a pool | Pool cards in preference order; without a pool, needs `--gpu` |
 | `--gpu-free-mib`, `--gpu-mem-cmd`, `--gpu-pool-poll-ms` | 2000, `nvidia-smi ... -i {gpu}`, 3000 | Pool only: free below this many MiB in use, the command that prints them (`{gpu}` replaced, first number read; a failed check counts as busy), retry interval |
@@ -331,9 +372,9 @@ z6m_prove_server --jobs-dir DIR [--listen 127.0.0.1:8080] [--prover NAME]... [--
 | `--max-body-mib` | 512 | Request body cap, 1 to 4096 |
 | `--zisk-version` | `keys.json` `zisk`, else env `ZISK_VERSION`, else the compiled default `1.4.0-alpha` | Expected ZisK version. A `--version` line must carry it as one exact token (a leading `v` ignored), and 1.3.x is refused. An env `ZISK_VERSION` that differs from `keys.json` is ignored with a warning on stderr |
 | `--zisk-resident`, `--zisk-resident-idle-s` | off, 30 | Resident ZisK prover: path of `z6m_prover_zisk`; idle seconds before its stdin is closed and the GPU freed |
-| `--leaf-cmd`, `--leaf-arg` | required, none | Leaf executor (`rollup/leaf/z6m_zisk_leaf.sh`), as the driver's |
-| `--allow-fake-leaf` | off | Fake leaf, proves nothing; tests only |
-| `--leaf-timeout` | 600 s | Leaf executor limit |
+| `--leaf-cmd`, `--leaf-arg` | required, none | Block executor (`rollup/leaf/z6m_zisk_leaf.sh`), as the driver's |
+| `--allow-fake-leaf` | off | Fake block executor, proves nothing; tests only |
+| `--leaf-timeout` | 600 s | Block executor limit |
 | `--zisk-cli`, `--zisk-dev-cli`, `--zisk-host`, `--leaf-elf`, `--aggregation-toml` | `--leaf-elf` required | As the driver's zisk backend |
 | `--keys-json` or `--leaf-vk`, `--root-c`, `--recurser-vk` | required | Real keys |
 | `--proving-key`, `--proving-key-snark`, `--gpu`, `--zisk-timeout-s` | as the driver | As the driver's zisk backend; timeout 3600 s per command. `--gpu` alone (no pool, no `--gpus`) runs zisk on card 0 |

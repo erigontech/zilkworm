@@ -45,7 +45,7 @@ One driver runs at a time because the store has one lock; a block proves in abou
 
 The default `--witness-source auto` picks `dump` when `<dump-dir>/index.jsonl` exists, else `node`; at each head poll it switches to `node` when the dump head is more than `--dump-max-lag` (16) blocks behind the node head, and back to `dump` only when it is within half that (8), so a lag near the limit does not flap (a `loop warning` names each switch). `--dump-dir` defaults to env `Z6M_WITNESS_DUMP_DIR_<CHAIN>` (`Z6M_WITNESS_DUMP_DIR_GNOSIS`, `Z6M_WITNESS_DUMP_DIR_CHIADO`), else per chain (`DUMP_DIRS`: gnosis `~/nodes/gnosis/witness_dump`). The old chain-less `Z6M_WITNESS_DUMP_DIR` is refused (exit 2) rather than ignored. The loop only reads the dump directory; the node writes and prunes it (newest 1024 blocks, with no index line for a pruned block; the driver treats blocks below that window as absent and reads them from the node). An unreadable or empty index is an outage (`state` `retrying`, `lastError` `dump: ...`).
 
-`status.json` `sources` names the origin of each item (`node`, `erigon`, `store`, `anvil`). Under `node`, Erigon is not read at all. The anchor is the head seen `settle-depth` blocks before deployment; if it is replaced the settlement halt below triggers and `reset_anchor.sh` recovers.
+`status.json` `sources` names the origin of each item (`node`, `erigon`, `store`, `anvil`). Under `node`, Erigon is read only for the canonical hash of a range end (`canonical_hash`) and the dump-less settle check. The anchor is the head seen `settle-depth` blocks before deployment; if it is replaced the settlement halt below triggers and `reset_anchor.sh` recovers.
 
 ## Every chain-specific value is a flag or a config key
 
@@ -102,7 +102,7 @@ The default `--witness-source auto` picks `dump` when `<dump-dir>/index.jsonl` e
 | Anchor | The head seen `settle-depth` blocks earlier (number, hash, state root from `/checkpoint`); the loop waits for that history before deploying |
 | Deploy | `contracts/script/DeployAndSubmit.s.sol` with the mock verifier (`mock`) or `--verifier-address`; with `--deploy-verifier zisk`, `deploy_zisk_verifier.sh` with `--keys-json` and the anchor; then `terminalNumber()` is checked against the anchor |
 | Record | `deployment.json` holds `rangeVerifier`, `verifier`, `verifierKind` (`mock`, `zisk` for `--verifier-address`, or the wrapper's `proofSystem()`, `zisk-pilfflonk-blake3-v1.4.0`); runs written before keep `mockVerifier`, which is still read |
-| Refusal | The supervisor refuses to deploy or send unless `cast chain-id` of the settlement RPC is 31337 and its host is loopback; `MockZiskVerifier` keeps its own chain check |
+| Refusal | Without `--settle-chain`, the supervisor refuses to deploy or send unless `cast chain-id` of the settlement RPC is 31337 and its host is loopback; with `--settle-chain sepolia` the signer posts to that chain (`live_proving.md`), and a fake or `real == false` wrap is refused there; `MockZiskVerifier` keeps its own chain check |
 | Existing file | A `deployment.json` for another `chain` or `sourceChainId` than the config, or whose contract has no code on anvil, stops the loop in state `error` until `reset_anchor.sh` |
 
 ## Reorgs are detected from node data only
@@ -121,7 +121,7 @@ The default `--witness-source auto` picks `dump` when `<dump-dir>/index.jsonl` e
 | Check | Rule |
 |---|---|
 | Start | A range job starts only when every block from the range end up to the tip is cached, they chain by `parentHash`, and the tip block has the `/checkpoint` head hash |
-| Before send | The chain head is read again: node `/checkpoint` under the node source, Erigon `latest` under `rpc`. If that re-read fails, nothing is sent and the finished range stays pending. The range end must be at or below the tip and chain to the re-read head. If the chain to the tip is not proven, the range end's hash must equal the source's (as for starting a range); otherwise the range stays pending silently and is retried, before the next block job, when the tip, head hash or proven head changes, or every 3 s. Terminal cases: a contract terminal at or above the range end means already settled (`settle done` with message "already settled"); any other terminal that is not `from - 1` drops the range. A range is also dropped (`loop warning`, retry state reset, attempt count kept so logs are not overwritten) if settlement is halted or any block of the range is missing or changed since the job started. A calldata terminal hash that differs from the proven block's hash is a settle failure: `settle failed`, `range failed`, retried with backoff |
+| Before send | The chain head is read again: node `/checkpoint` under the node source, Erigon `latest` under `rpc`. If that re-read fails, nothing is sent and the finished range stays pending. The range end must be at or below the tip and chain to the re-read head. With `--range-job` the range end's hash must also equal the source's canonical hash, read at settle time after `settle-depth` (a dump `removed` line counts as a mismatch). If the chain to the tip is not proven, the range end's hash must equal the source's (as for starting a range); otherwise the range stays pending silently and is retried, before the next block job, when the tip, head hash or proven head changes, or every 3 s. Terminal cases: a contract terminal at or above the range end means already settled (`settle done` with message "already settled"); any other terminal that is not `from - 1` drops the range. A range is also dropped (`loop warning`, retry state reset, attempt count kept so logs are not overwritten) if settlement is halted or any block of the range is missing or changed since the job started. A calldata terminal hash that differs from the proven block's hash is a settle failure: `settle failed`, `range failed`, retried with backoff |
 
 ## Disk use is bounded on a timer
 
@@ -133,7 +133,7 @@ Every 60 s with no job running: job dirs, proof entries and ranges more than 64 
 |---|---|
 | Check | Each tick the first proven block above the contract terminal must name the contract `terminalHash` as its parent |
 | On mismatch | State `settle_halted`, `settleHalted` true with `settleHaltReason`, a `loop warning` event. Tip proving continues; no range job starts |
-| Recovery | `reset_anchor.sh`, then `start_live.sh` (redeploys at the current head). Nothing automatic |
+| Recovery | On anvil: `reset_anchor.sh`, then `start_live.sh` (redeploys at the current head). On a public chain `reset_anchor.sh` does not apply: the contract has no reset, so deploy a new one (`deploy_settlement.sh`) and start a new run directory. Nothing automatic. A halt is written only after a second read of the contract terminal confirms the mismatch |
 | Restarts | The halt, the revert streak and the fee-bump count are saved in `<run>/live/settle_breaker.json`, keyed by settlement chain id, range verifier and verifier, and reloaded at start, so a restart neither clears a halt nor resets the breaker. A new contract set starts clear. An unreadable file halts settlement. With a fixed `--settle-contract`, clear a halt by removing its entry while the loop is stopped |
 
 ## The run directory holds these files
@@ -162,7 +162,7 @@ Event fields (version 1): `v`, `ts`, `stage`, `status`, `backend`. Range lines a
 | `fold`, `wrap`, `calldata` done | `durationMs`, plus `folds`, `wrapper`, `calldataBytes` |
 | `settle` done | `durationMs`, `txHash`, `settleGas`, `settledTerminal`, `terminalHash`, `chain` (`anvil` or `sepolia`), `chainId`, `contract`, `gasUsed`, `effectiveGasPrice`, `blockNumber`, `explorerUrl`, `calldataMs` (calldata build), `submitMs` (sign and send to tx hash), `confirmMs` (tx hash to receipt), and the wrap's `proofBytes` and `proveMs` |
 | `loop` `low_balance` | `poster`, `balance`, `minBalance`, `estimatedCost`, `multiple`, `chain`, `chainId`, `contract`; the loop exits with code 5 |
-| `loop` `settle_halted` | `reason`, `range`, `chain`, `chainId`, `contract`: two consecutive mined reverts, three stuck-tx fee bumps, or a contract terminal at this range's end with another hash. Settlement stops (state `settle_halted`); tip proving continues |
+| `loop` `settle_halted` | `reason`, `range`, `chain`, `chainId`, `contract`: two consecutive reverts (mined, or named at the estimate; a mined revert can be counted twice, a listed follow-up), three stuck-tx fee bumps, or a contract terminal at this range's end with another hash. Settlement stops (state `settle_halted`); tip proving continues |
 | `range` done | `blocks`, `txs`, `gasUsed`, `stepsTotal`, `durations`, `totalMs` (first block start to settle), `txHash` |
 | `block` proven, `witness`, `leaf`, `fold`, `wrap`, `calldata` done | Forwarded from the driver events when present: `backend`, `prover`, `tool`, `real`, `gpu`, `hardwareId`, `proofBytes` (one proof of the stage, also from `skipped` events of a retried range), `proveMs` (summed over the stage's `done` events only; leaf sums the range's block jobs). `calldata` and `settle` also carry the wrap stage's `tool` and `hardwareId` |
 
@@ -243,7 +243,7 @@ A kept `deployment.json` for Chiado stops the loop in state `error` ("deployment
 
 | Do not | Why |
 |---|---|
-| Point `anvil_rpc` at Gnosis mainnet, Chiado or any public RPC | The loop refuses any settlement RPC that is not loopback with chain id 31337; `MockZiskVerifier` refuses off 31337. Nothing goes to a public chain |
+| Point `anvil_rpc` at Gnosis mainnet, Chiado or any public RPC | The loop refuses any settlement RPC that is not loopback with chain id 31337; `MockZiskVerifier` refuses off 31337. With `--settle-chain sepolia` the loop posts to Sepolia through the signer's own guards (`live_proving.md`) |
 | Reuse a Chiado `deployment.json` or store with the Gnosis config | Anchor and terminal hashes belong to the other chain |
 | Pin a different `elf_sha256` without rebuilding | The loop refuses to start, and the leaf refuses each block (`Z6M_ZISK_ELF_SHA256`) |
 

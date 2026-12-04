@@ -1,3 +1,114 @@
-# Settlement deployments
+# Sepolia settlement runbook and deployment records
 
-Appended by `rollup/scripts/deploy_settlement.sh`. No key material.
+This file holds the runbook for deploying the settlement contracts to Sepolia and posting range proofs, then the records that `rollup/scripts/deploy_settlement.sh` appends below the last line. No key material. The long reference (gas, guards, signer design, rehearsal results) is `live_proving.md`, "Settlement on Sepolia posts one submitRange per range of 10". Contract trust model: `settlement.md`.
+
+| Item | Value |
+|---|---|
+| Chain | Sepolia, chain id 11155111, entry `sepolia` in `rollup/live/settlement_chains.json` |
+| Allowed chain ids | 11155111 and 31337 only; the signer, poster and deploy script refuse every other id |
+| Pinned poster | The entry's `wallet`; a key file that derives to another address is refused |
+| Key | `$POSTER_KEY_FILE`: one hex line, regular file, owner-only mode 600. Only `rollup/live/settle_signer.py` opens it, by path |
+| Guards | Max fee 5 gwei, 0.05 ETH per transaction (gas limit times max fee), stop below 2 ETH balance. Flags can tighten these, never loosen them |
+| Contracts | `ZiskVerifier` (blake3 pilfflonk), `ZiskVerifierAdapter`, `GnosisRangeVerifier` |
+
+## Variables
+
+```
+export T=<repo root>
+export STATE=<directory for the deployment JSON, journals and records>
+export POSTER_KEY_FILE=<key file path>
+export POSTER=<the pinned wallet address of the sepolia entry>
+export GNOSIS_RPC=http://127.0.0.1:<loopback Gnosis node port>
+export ANCHOR=<Gnosis block number the contract starts from>
+export KEYS=<keys.json of the proving box>
+export ELF_SHA=$(jq -r .leafElfSha256 $KEYS)
+export CALLDATA=<a range's calldata.json>
+mkdir -p $STATE
+```
+
+## 1. Pre-checks pass before anything is sent
+
+| Check | Command | Expect |
+|---|---|---|
+| Gnosis node is up | `cast chain-id --rpc-url $GNOSIS_RPC` | `100` |
+| Anchor block readable | `cast block $ANCHOR --rpc-url $GNOSIS_RPC` | hash and state root; they become the contract anchor |
+| Keys match the ELF | `jq -c '{leafProgramVK,leafRootC,recurserVK,leafElfSha256}' $KEYS` | The values you pass in step 2 |
+| Sepolia reachable | `cast chain-id --rpc-url https://ethereum-sepolia-rpc.publicnode.com` | `11155111` |
+| Tools | `cast`, `forge`, `python3` on `PATH` | Foundry 1.x |
+| Balance | wallet balance on Sepolia | Above 2 ETH |
+
+The deploy reads the anchor's hash and state root from the loopback Gnosis node (`--gnosis-rpc` must be loopback and report chain id 100); `--anchor-json FILE` with `number`, `hash`, `stateRoot` is the offline form.
+
+## 2. Deploy the three contracts
+
+```
+$T/rollup/scripts/deploy_settlement.sh --chain sepolia --poster-key-file $POSTER_KEY_FILE --poster $POSTER \
+  --leaf-elf-sha256 $ELF_SHA \
+  --leaf-vk $(jq -r .leafProgramVK $KEYS) --leaf-root-c $(jq -r .leafRootC $KEYS) --recurser-vk $(jq -r .recurserVK $KEYS) \
+  --zisk-version 1.4.0-alpha --hash-family blake3 \
+  --anchor-block $ANCHOR --gnosis-rpc $GNOSIS_RPC \
+  --out $STATE/sepolia_deployment.json --state-dir $STATE --record $STATE/settlement_deployments.md --no-tree-record
+```
+
+`--no-tree-record` keeps the working tree clean; drop it to append the record to this file. Standard output ends with `VERIFIER=`, `RANGE_VERIFIER=` and `deployment: <file>`.
+
+| What the deploy asserts | Else |
+|---|---|
+| `eth_chainId` of the RPC equals the entry's 11155111 | Exit 1 before any transaction |
+| Key file derives to the entry's wallet; `--poster` equals it | Exit 1 |
+| After `ZiskVerifier`: `getRootCVadcopFinal()` equals `--leaf-root-c`, `VERSION()` equals `--zisk-version` | Exit 1 before the adapter |
+| After the adapter: `FAMILY()` and `proofSystem()` match `--hash-family`, `proofWords()` is 211 (69 for poseidon1), `zisk()` is the verifier | Exit 1 before `GnosisRangeVerifier` |
+| Range verifier readback: chain id, three keys, verifier, poster, terminal number, hash, state root, `proofSystem()` | Exit 1 |
+| Fee and cost caps hold for each transaction | `fee_cap` or `cost_cap`, exit 4, nothing sent |
+| Rerun with the same contract set | Prints `resumed` per contract, sends nothing; the journal is under `$STATE/journal/` |
+
+## 3. Submit one range proof
+
+```
+RV=$(jq -r .rangeVerifier.address $STATE/sepolia_deployment.json)
+python3 $T/rollup/live/settle_poster.py submit --chain sepolia --contract $RV --key-file $POSTER_KEY_FILE \
+  --calldata $CALLDATA --journal $STATE/submit.journal.json --tmp-dir $STATE
+```
+
+Before sending, the poster reads the contract terminal: it must equal the range's anchor block and hash, a range already settled sends nothing, and a mismatch is refused (`terminal_mismatch`; override only with `--no-precheck`). A killed run resumes from the journal and never sends a second transaction for the same range.
+
+## 4. Read the terminal
+
+```
+python3 $T/rollup/live/settle_poster.py terminal --chain sepolia --contract $RV
+```
+
+Expect the last block of the submitted range in `terminalNumber`.
+
+## 5. Settle from the live loop instead
+
+Add `--settle-chain sepolia --settle-contract $RV --poster-key-file $POSTER_KEY_FILE --range-size 10` to the live loop flags (`live_proving.md`, "The loop settles on Sepolia with three flags"). `--deploy-verifier` and `--verifier-address` are refused in that mode. The loop resumes from the contract terminal.
+
+## Rehearse on an anvil that reports 11155111
+
+The `sepolia-rehearsal` entry has the same chain id, accepts only a loopback RPC and is pinned to the anvil dev account 1. Use an anvil key file, never the real key.
+
+```
+anvil --host 127.0.0.1 --port 28910 --chain-id 11155111 --hardfork osaka > $STATE/anvil.log 2>&1 &
+printf '<anvil dev account 1 private key>\n' > $STATE/anvil_dev1.key && chmod 600 $STATE/anvil_dev1.key
+$T/rollup/scripts/deploy_settlement.sh --chain sepolia-rehearsal --rpc http://127.0.0.1:28910 \
+  --poster-key-file $STATE/anvil_dev1.key <the same --leaf-elf-sha256, key, version, anchor flags as step 2> \
+  --out $STATE/rehearsal.json --state-dir $STATE/rehearsal --no-tree-record
+python3 $T/rollup/live/settle_poster.py submit --chain sepolia-rehearsal --rpc http://127.0.0.1:28910 \
+  --contract $(jq -r .rangeVerifier.address $STATE/rehearsal.json) --key-file $STATE/anvil_dev1.key --calldata $CALLDATA \
+  --journal $STATE/rehearsal.journal.json --tmp-dir $STATE
+```
+
+`--hardfork osaka` is needed: anvil defaults 11155111 to Amsterdam, whose 30M block limit refuses the 36M-gas verifier deploy at the estimate (Sepolia's own limit is 200M).
+
+| Failure | Exit | Meaning |
+|---|---|---|
+| `chain_id` | 3 | The RPC reports another chain id |
+| `fee_cap`, `cost_cap` | 4 | Caps exceeded, nothing sent |
+| `low_balance` | 5 | Below the floor |
+| `stuck` | 6 | Fee bump would pass a cap |
+| `pending_other`, `refused` | 7 | The wallet has pending transactions that are not in the journal, or the signer refused the transaction |
+| `rpc` | 8 | RPC errors after retries |
+| `revert` | 1 | `eth_estimateGas` reverted; the custom error is named (`InvalidProof`, `AnchorMismatch`) |
+
+## Deployment records

@@ -100,7 +100,7 @@ The live loop's block jobs use `leaf`; a later full run reuses the leaves.
 | Waiting | A block at or above the highest kept block, including a reorg-removed tip, is polled for every 50 ms (no busy loop) up to 120 s; `witnessWaitMs` is that wait |
 | Fallback | A block below the keep window (pruned by the node, or older than `keep` blocks under the top), marked `removed`, or not dumped within the wait goes to the node source at `--node` (default per chain), opened on first use; the event and `facts.json` then say `node` |
 | Reorgs | `tracks_canonical_chain()` is true: `header(n)` answers from the index's last hash for `n` (state root from the MFBD), so cached witnesses are re-checked as for RPC. A `removed` line drops the cached refs of `n` and `n-1` |
-| Real dump, read once (2026-12-04) | `/home/som/nodes/gnosis/witness_dump`: window 49617106..49617254, 0 bad lines; block 49617253, 3,098,016 bytes, read and checked in 7 ms, wait 0.2 ms |
+| Real dump, read once (2026-12-04) | `$DUMP_DIR`: window 49617106..49617254, 0 bad lines; block 49617253, 3,098,016 bytes, read and checked in 7 ms, wait 0.2 ms |
 
 | File source layout in `<dir>/<n>/` | Facts check |
 |---|---|
@@ -409,7 +409,7 @@ The `error` of a `not_provable` event holds the reason only: `<kind>: <message>`
 | `--stop-after` | `calldata` | `leaf`, `calldata` |
 | `--prover-url` | none (local ZisK tools) | `http://HOST:PORT`, loopback only unless `--prover-url-allow-remote`; needs `--backend zisk` |
 | `--prover-poll-ms` | 2000 | Job status poll interval |
-| `--prover` | `zisk` | Prover on the server (`zisk` or `airbender`), sent as `prover=` on `/v1/leaf`; job events and manifests carry it as `prover` |
+| `--prover` | `zisk` | Prover on the server, `zisk`; sent as `prover=` on `/v1/leaf`; job events and manifests carry it as `prover`. The driver cannot drive Airbender (it needs the ZisK keys at connect); Airbender is reached through the HTTP API only (`proving_api.md`) |
 | `--range-job` | off | Streams the range to the server as one range job (`proving_api.md` "A range job streams blocks"); needs `--backend zisk --prover-url`, not with `--stop-after leaf` |
 | `--prover-url-allow-remote` | off | Accepts a non-loopback `--prover-url`; the `Host` header stays `127.0.0.1:PORT` |
 | `--prover-max-proof-mib` | 64 | 1 to 4096; cap on a downloaded proof |
