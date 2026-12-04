@@ -395,13 +395,15 @@ TEST_CASE("hotwarm persist: the first pass after a load re-advises the page list
     }  // the destructor dumps: the file exists, b (never walked) is not in it
     REQUIRE(std::filesystem::exists(path));
 
-    HotWarm w2{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{.persist = path}, &pool_round};
-    for (int i = 1; i <= 3; ++i) {  // page-list re-warms from the loaded state
-        CHECK(w2.warm_one() == static_cast<uint64_t>(kRows));
-        CHECK(w2.stats().rows == 0);  // no row read by them
-    }
-    CHECK(w2.warm_one() == static_cast<uint64_t>(kRows));  // the 4th re-warm walks again
-    CHECK(w2.stats().rows == kRows);
+    {
+        HotWarm w2{*db, scorer, &busy, -1, false, track.get(), HotPageOpts{.persist = path}, &pool_round};
+        for (int i = 1; i <= 3; ++i) {  // page-list re-warms from the loaded state
+            CHECK(w2.warm_one() == static_cast<uint64_t>(kRows));
+            CHECK(w2.stats().rows == 0);  // no row read by them
+        }
+        CHECK(w2.warm_one() == static_cast<uint64_t>(kRows));  // the 4th re-warm walks again
+        CHECK(w2.stats().rows == kRows);
+    }  // w2's destructor dumps the walked state again
     std::filesystem::remove(path);
 }
 
