@@ -52,7 +52,22 @@ this one line.
 | code by hash | yes | `sanitize()` in the guest requires the preimage |
 | trie node from DB | yes | pre-block by construction, unit 04 §4.1 |
 | trie node produced by a fold | **no** | it is in the write set, not the read set |
-| ancestor header (BLOCKHASH) | yes | the bundle's `ancestors_rlp` section |
+| ancestor header (BLOCKHASH) | depth only | `blockhash_floor`: the lowest number read in the window; the bundle ships the parent back to it (§6.3.1) |
+
+### 6.3.1 BLOCKHASH depth
+
+| Item | Behavior |
+|---|---|
+| What is tracked | the lowest block number `DirectState::get_block_hash` answered inside the 256-block window (`blockhash_floor`), not the headers |
+| Out-of-window lookups | zero, no header, do not lower the floor |
+| Speculative workers | each transaction's capture carries its floor (`TxCapture::blockhash_floor`); the serial pass folds it in when it applies the capture |
+| Re-runs | a re-run executes the block again on a fresh state and recorder, so only its own reads count |
+| Handoff | the pipeline copies the state's floor into the recorder after execution; the deferred assembly reads it there |
+| Shipped headers | the parent back to the floor, contiguous; no read means the parent alone; the block-hash table holds the same entries |
+| Unset floor | all ancestors given to the assembler are shipped |
+| Header at the floor | shipped too; the guest walk needs only its hash, bundles with engine records need the header |
+| Captures in a transaction run | the run exchanges the state's floor for `UINT64_MAX`, stores its own in the capture, then merges the old floor back with min |
+| EIP-2935 | the block-start system call asks for the parent hash only (depth 0); BLOCKHASH itself is still served from the header table |
 
 ## 6.4 Absent accounts are recorded but not bundled
 

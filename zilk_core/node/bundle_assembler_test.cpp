@@ -607,6 +607,41 @@ TEST_CASE("the loader takes what the assembler writes", "[node][witness][assembl
     }
 }
 
+TEST_CASE("assemble_from_recorder ships the parent back to the recorder's BLOCKHASH floor, and a table to match",
+          "[node][witness][assembler][witness-trim]") {
+    for (uint64_t seed = 700; seed < 720; ++seed) {
+        const RecorderCase probe = make_recorder_case(seed);
+        const auto& all = probe.chain.ancestors;
+        const uint64_t first = all.front().number, parent = all.back().number;
+        const std::vector<std::optional<uint64_t>> floors{
+            std::nullopt, UINT64_MAX, parent + 5, parent, first, first > 3 ? first - 3 : 0, (first + parent) / 2, parent > 0 ? parent - 1 : 0};
+        for (const auto& floor : floors) {
+            INFO("seed " << seed << " floor " << (floor ? std::to_string(*floor) : "unset"));
+            RecorderCase c = make_recorder_case(seed);
+            if (floor) c.rec.set_blockhash_floor(*floor);
+            Bytes genesis;
+            silkworm::rlp::encode(genesis, silkworm::Block{});
+            const auto built = assemble_from_recorder(c.rec, ByteView{c.chain.block_rlp}, ByteView{genesis}, c.chain.ancestors, c.network);
+            REQUIRE(built.has_value());
+            Bytes bundle(built->begin() + static_cast<std::ptrdiff_t>(zilkworm::kInputHeaderSizeMFBD), built->end());
+            auto fb = zilkworm::load_flat_bundle(std::span<uint8_t>{bundle.data(), bundle.size()});
+            REQUIRE(fb.has_value());
+            size_t keep_from = 0;  // index into the ancestors
+            if (floor) {
+                const uint64_t lowest = std::min(*floor, parent);
+                while (keep_from + 1 < all.size() && all[keep_from].number < lowest) ++keep_from;
+            }
+            REQUIRE(fb->ancestors.size() == all.size() - keep_from);
+            REQUIRE(fb->direct.block_hashes().size() == fb->ancestors.size());
+            for (size_t i = 0; i < fb->ancestors.size(); ++i) {
+                CHECK(fb->ancestors[i].hash() == all[keep_from + i].hash());
+                CHECK(fb->direct.block_hashes()[i].block_number == all[keep_from + i].number);
+            }
+            CHECK(fb->ancestors.back().hash() == all.back().hash());
+        }
+    }
+}
+
 TEST_CASE("assemble_mfbd gives the bytes the previous assembler gave", "[node][witness][assembler]") {
     in_both_modes([] {
         for (uint64_t seed = 1000; seed < 1300; ++seed) {

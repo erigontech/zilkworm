@@ -70,6 +70,7 @@ std::optional<CodeMismatchReport> last_code_mismatch() noexcept;
 
 //! Projects a recorder into BundleInputs and assembles. Omits accounts read but absent (§6.4: a zero-valued record would make check_root
 //! emit a leaf for a non-existent account) and zero-valued slots (proofs of absence with no pre-trie leaf; execution keeps them).
+//! Ships the parent back to the recorder's blockhash_floor().
 Result<Bytes> assemble_from_recorder(WitnessRecorder&, ByteView block_rlp,
                                      ByteView genesis_rlp,
                                      const std::vector<BlockHeader>& ancestors,

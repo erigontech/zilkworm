@@ -683,6 +683,7 @@ struct Verdict {
     bool round_three{false};  // the pass ran a third round (--respec-rounds 3)
     ReuseTable::Stats stats;
     SerialStats ser;   // the meter's figures of the pass
+    uint64_t blockhash_floor{UINT64_MAX};  // the state's, after the pass
     Captures caps;     // the captures the pass was given, if Pass::keep_captures
     RespecFigures respec;
     std::vector<uint8_t> predicted;  // by transaction, if Pass::respec: the prediction marked it
@@ -910,6 +911,7 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
     }
     // The recorder is snapshotted before anything reads the state to compare it.
     const ReadSet plain_reads = plain.env->reads();
+    const uint64_t plain_floor = plain.env->state().blockhash_floor();
     const std::set<address> plain_bal = bal_account_set(plain_reads, plain_touched.touched);
     const Block block = make_block(sc, seal_of(plain.receipts));
     const Captures captured = speculate(backend, sc, block, *rules);
@@ -1010,6 +1012,7 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
             respec->finish();
         }
         verdicts[p].stats = table->stats;
+        verdicts[p].blockhash_floor = run.env->state().blockhash_floor();
         verdicts[p].ser = table->ser;
         verdicts[p].plain_bal = plain_bal;
         verdicts[p].round_three = respec != nullptr && respec->round3();
@@ -1037,6 +1040,9 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
                     ", though the block is sealed with the plain run's outcome");
         }
         compare_receipts(plain.receipts, run.receipts, out);
+        if (verdicts[p].blockhash_floor != plain_floor) {
+            out.add("BLOCKHASH floor " + std::to_string(verdicts[p].blockhash_floor) + ", plain " + std::to_string(plain_floor));
+        }
         check_meter(passes[p], block, caps, *table, run, reuse_reads, out);
         for (const auto& k : reads_only_in(plain_reads, reuse_reads)) out.add("witness lacks " + k);
         for (const auto& k : reads_only_in(reuse_reads, plain_reads)) verdicts[p].extra_reads += (verdicts[p].extra_reads.empty() ? "" : ", ") + k;
@@ -2143,6 +2149,30 @@ TEST_CASE("Reuse: a CREATE in a frame that reverts depends on the creator's nonc
             require_sound(sc, v, c.bump_first ? Expect{2, 1, 1} : Expect{1, 1, 0});
         }
     }
+}
+
+// The serial pass applies every capture without running its transaction, so what a capture read through BLOCKHASH reaches
+// the state only through the capture: the witness's deepest header depends on it.
+TEST_CASE("Reuse: an applied capture carries its BLOCKHASH depth into the serial state", "[execution][reuse][directed][blockhash]") {
+    // storage[n] = BLOCKHASH(n) + 1, n the call data's word.
+    const Bytes code{0x60, 0x00, 0x35, 0x80, 0x40, 0x60, 0x01, 0x01, 0x90, 0x55, 0x00};
+    Scenario sc;
+    sc.name = "blockhash depths";
+    sc.parent[sc.coinbase] = eoa(1);  // a coinbase that exists: the first fee does not create it
+    const uint64_t depths[] = {100, 3, 257};  // the last is past the window: zero, no host call
+    for (size_t i = 0; i < std::size(depths); ++i) {
+        const address from = addr_of(static_cast<uint8_t>(0x60 + i));
+        const address target = addr_of(static_cast<uint8_t>(0x50 + i));  // one contract each: no capture conflicts
+        sc.parent[target] = contract(code);
+        sc.parent[from] = eoa(rich());
+        const bytes32 n = word(kBlockNumber - depths[i]);
+        sc.add({.from = from, .to = target, .data = Bytes{n.bytes, 32}, .worker = i});
+    }
+    const Verdict v = check(sc);
+    INFO(v.problems);
+    CHECK(v.problems.empty());
+    CHECK(v.stats.applied == std::size(depths));
+    CHECK(v.blockhash_floor == kBlockNumber - 100);
 }
 
 TEST_CASE("Reuse: code the analysis cache hides from a capture stays in the witness", "[execution][reuse][directed]") {

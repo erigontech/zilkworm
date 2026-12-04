@@ -432,6 +432,7 @@ DirectState::DirectState(DirectState&& other) noexcept
     ancestor_missing_ = other.ancestor_missing_;
 #ifdef HOST_EXEC
     ancestor_missing_number_ = other.ancestor_missing_number_;
+    blockhash_floor_ = other.blockhash_floor_;
 #endif
     ancestors_ = std::move(other.ancestors_);
     ancestors_number_ = other.ancestors_number_;
@@ -1824,6 +1825,7 @@ evmc::bytes32 DirectState::get_block_hash(const BlockHeader& header, BlockNum n)
     if (n >= header.number) [[unlikely]]
         return {};
 #ifdef HOST_EXEC
+    if (header.number - 1 - n <= 255) note_blockhash_floor(n);
     // The host's own window (insert_block_hash(es)): the node's chain store vouches for these hashes. A state
     // that holds one answers from it alone, zero for a number it lacks, as the code the node was written against
     // did: the node's states must answer alike, and a speculative worker holds the window with no headers, the

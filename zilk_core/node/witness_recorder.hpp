@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cstring>
+#include <optional>
 #include <vector>
 
 #include <zilk_core/core/common/hash_maps.hpp>
@@ -90,6 +91,10 @@ class WitnessRecorder final : public ::zilkworm::WitnessSink {
     //! it across its build, is gone.
     uint64_t read_set_generation() const noexcept { return read_set_generation_; }
 
+    //! Lowest BLOCKHASH number read; unset keeps every ancestor.
+    void set_blockhash_floor(uint64_t n) noexcept { blockhash_floor_ = n; }
+    std::optional<uint64_t> blockhash_floor() const noexcept { return blockhash_floor_; }
+
     // ---- consumption ------------------------------------------------------
     const FlatHashMap<evmc::address, AccRec>& accounts() const noexcept { return accounts_; }
     const FlatHashMap<evmc::bytes32, Bytes>& codes() const noexcept { return codes_; }
@@ -137,6 +142,7 @@ class WitnessRecorder final : public ::zilkworm::WitnessSink {
         code_bytes_ = 0;
         node_conflict_ = false;
         read_set_generation_ = 0;
+        blockhash_floor_.reset();
     }
 
   private:
@@ -151,6 +157,7 @@ class WitnessRecorder final : public ::zilkworm::WitnessSink {
     size_t code_bytes_{0};
     bool node_conflict_{false};
     uint64_t read_set_generation_{0};
+    std::optional<uint64_t> blockhash_floor_;
 };
 
 }  // namespace zilkworm::host

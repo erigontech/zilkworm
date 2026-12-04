@@ -104,6 +104,8 @@ struct TxCapture {
     std::vector<SlotRead> slots;
     std::vector<evmc::address> codes;  //!< code reads, replayed so the witness keeps the bytecode
     evmone::state::StateDiff diff;
+    //! Lowest BLOCKHASH number read; UINT64_MAX none.
+    uint64_t blockhash_floor{UINT64_MAX};
     Receipt receipt;  //!< cumulative_gas_used is the serial pass's to set
     uint64_t gas_used{0};
     //! Addresses whose balance the code observed (evmone Host::take_balance_reads).
@@ -142,6 +144,7 @@ struct TxCapture {
         accounts.clear();
         slots.clear();
         codes.clear();
+        blockhash_floor = UINT64_MAX;
         diff = {};
         receipt = {};
         gas_used = 0;

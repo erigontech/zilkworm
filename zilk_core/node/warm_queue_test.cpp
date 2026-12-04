@@ -69,6 +69,7 @@
 #include <zilk_core/core/types/address.hpp>
 #include <zilk_core/core/types/receipt.hpp>
 #include <zilk_core/core/types/transaction.hpp>
+#include <zilk_core/core/types_zz/flat_bundle.hpp>
 #include <zilk_core/dev/root_checker.hpp>
 #include <zilk_core/node/block_pipeline.hpp>
 #include <zilk_core/node/collecting_node_sink.hpp>
@@ -1258,22 +1259,26 @@ Bytes create_init(const Bytes& runtime) {
 //! tests share: the block is run on a state whose window knows `knows` -- the builder's node -- so its
 //! gas, receipts root, bloom and root are what a good block's header carries.
 struct BhStore {
-    static constexpr uint64_t kHead = 16;
+    const uint64_t head_num;
+    //! seal() runs on the parent plus the whole window.
+    const bool full_window;
     TempDb tmp;
     std::unique_ptr<HostDb> db;
     silkworm::ChainConfig chain = test_chain();
     std::unique_ptr<BlockPipeline> pipe;
     evmc_revision rev{};
-    std::vector<silkworm::BlockHeader> hdr;  // first..kHead
+    std::vector<silkworm::BlockHeader> hdr;  // first..head_num
 
-    BhStore(const char* tag, uint64_t first, uint8_t reuse_mode = 0, unsigned prewarm = 1) : tmp{tag} {
+    BhStore(const char* tag, uint64_t first, uint8_t reuse_mode = 0, unsigned prewarm = 1, uint64_t head = 16,
+            bool window = false, const std::function<void(BlockPipeline::Config&)>& tweak = {})
+        : head_num{head}, full_window{window}, tmp{tag} {
         db = tmp.open();
         rev = chain.revision(0, 0);
-        hdr.resize(kHead - first + 1);
+        hdr.resize(head_num - first + 1);
         {
             auto w = db->begin_write();
             REQUIRE(w.has_value());
-            for (uint64_t n = first; n <= kHead; ++n) {
+            for (uint64_t n = first; n <= head_num; ++n) {
                 auto& h = hdr[n - first];
                 h.number = n;
                 h.ommers_hash = silkworm::kEmptyListHash;
@@ -1291,7 +1296,7 @@ struct BhStore {
                 REQUIRE(db->put_header(*w, n, ByteView{hr}).has_value());
                 REQUIRE(db->put_canonical(*w, n, h.hash()).has_value());
             }
-            BlockWriteSet ws = make_ws(kHead, hdr.back().hash(), hdr[hdr.size() - 2].hash());
+            BlockWriteSet ws = make_ws(head_num, hdr.back().hash(), hdr[hdr.size() - 2].hash());
             ws.header = hdr.back();
             ws.block_hash = hdr.back().hash();
             ws.state_root = silkworm::kEmptyRoot;
@@ -1306,6 +1311,7 @@ struct BhStore {
         pc.reuse_mode = reuse_mode;
         pc.prewarm_threads = prewarm;
         pc.pool_prewarm_threads = 1;
+        if (tweak) tweak(pc);
         pipe = std::make_unique<BlockPipeline>(*db, pc);
         pipe->refresh_head();
     }
@@ -1337,6 +1343,16 @@ struct BhStore {
         WitnessRecorder rec;
         s.attach_host(backend, rec);
         s.insert_header(parent);
+        if (full_window) {
+            for (uint64_t n = parent.number > 256 ? parent.number - 256 : 1; n < parent.number; ++n) {
+                const auto rlp = db->get_header_rlp(*rt, n);
+                REQUIRE(rlp.has_value());
+                silkworm::BlockHeader h;
+                ByteView v{*rlp};
+                REQUIRE(silkworm::rlp::decode(v, h));
+                s.insert_header(h);
+            }
+        }
         if (knows != nullptr) s.insert_block_hash(knows->first, knows->second);
         auto rules = silkworm::protocol::rule_set_factory(chain);
         REQUIRE(rules != nullptr);
@@ -3016,4 +3032,217 @@ TEST_CASE("BlockPipeline: a store fault leaves no suspect node in the shared cac
         CHECK(out.status == Status::kInvalid);
         CHECK(out.validation_error == "state root mismatch");
     }
+}
+
+namespace {
+
+//! A witness as the guest sees it: its headers, table, and the run on them.
+struct GuestView {
+    std::vector<uint64_t> headers;
+    std::vector<uint64_t> table;
+    bool ran{false};
+    bool window_miss{true};
+    bool root_ok{false};
+    size_t bytes{0};
+};
+
+GuestView run_witness_in_guest_shape(const Bytes& envelope, const silkworm::ChainConfig& chain) {
+    GuestView g;
+    g.bytes = envelope.size();
+    REQUIRE(envelope.size() > zilkworm::kInputHeaderSizeMFBD);
+    Bytes env = envelope;
+    std::span<uint8_t> bundle_bytes{env.data() + zilkworm::kInputHeaderSizeMFBD, env.size() - zilkworm::kInputHeaderSizeMFBD};
+    auto loaded = zilkworm::load_flat_bundle(bundle_bytes);
+    REQUIRE(loaded.has_value());
+    REQUIRE(loaded->direct.sanitize());
+    for (const auto& h : loaded->ancestors) {
+        g.headers.push_back(h.number);
+        loaded->direct.insert_header(h);
+    }
+    for (const auto& e : loaded->direct.block_hashes()) g.table.push_back(e.block_number);
+    REQUIRE(loaded->block_rlps.size() == 1);
+    silkworm::Block block;
+    ByteView bv{loaded->block_rlps[0]};
+    REQUIRE(silkworm::rlp::decode(bv, block));
+    loaded->direct.set_multi_block(loaded->block_rlps.size() > 1);
+    auto rules = silkworm::protocol::rule_set_factory(chain);
+    REQUIRE(rules != nullptr);
+    REQUIRE(rules->pre_validate_block_body(block, loaded->direct) == silkworm::ValidationResult::kOk);
+    silkworm::ExecutionProcessor proc{block, *rules, loaded->direct, chain};
+    std::vector<silkworm::Receipt> receipts;
+    g.ran = proc.execute_block(receipts) == silkworm::ValidationResult::kOk && !loaded->direct.witness_incomplete();
+    g.window_miss = loaded->direct.ancestor_missing();
+    RootChecker rc{loaded->direct};
+    const auto res = rc.check(block.header, chain.revision(block.header.number, block.header.timestamp));
+    g.root_ok = res.missing_nodes == 0 && res.computed_root == block.header.state_root;
+    return g;
+}
+
+std::vector<uint64_t> numbers_between(uint64_t first, uint64_t last) {
+    std::vector<uint64_t> v;
+    for (uint64_t n = first; n <= last; ++n) v.push_back(n);
+    return v;
+}
+
+}  // namespace
+
+// The witness ships the parent back to the deepest BLOCKHASH read, and the guest runs on it.
+TEST_CASE("BlockPipeline: the witness holds the parent and the headers BLOCKHASH read, and the guest runs the block on them",
+          "[node][pipeline][blockhash][witness-trim]") {
+    // Speculation: off, captures, race plus respec, serial race.
+    const int spec = GENERATE(0, 1, 2, 3);
+    const bool speculate = spec != 0;
+    const int path = GENERATE(0, 1, 2);  // inline, deferred, root-writes-only
+    CAPTURE(spec, path);
+    constexpr uint64_t kHeadBlock = 300;
+    // storage[n] = BLOCKHASH(n) + 1, n from calldata.
+    const Bytes init = create_init(Bytes{0x60, 0x00, 0x35, 0x80, 0x40, 0x60, 0x01, 0x01, 0x90, 0x55, 0x00});
+    BhStore bh{"wtrim", 1, speculate ? uint8_t{2} : uint8_t{0}, speculate ? 4u : 1u, kHeadBlock, /*window=*/true,
+               [&](BlockPipeline::Config& c) {
+                   c.witness_defer = path >= 1;
+                   c.root_writes_only = path == 2;
+                   if (spec >= 2) {
+                       c.spec_race = true;
+                       c.respec = true;
+                       c.respec_threads = 4;
+                       c.respec_rounds = 3;
+                   }
+                   c.spec_race_serial = spec == 3;
+               }};
+    std::vector<Signer> senders;
+    for (uint64_t i = 0; i < 8; ++i) senders.emplace_back(200 + i);
+    std::vector<uint64_t> nonces(senders.size(), 0);
+    {
+        std::vector<silkworm::Withdrawal> w;
+        for (size_t i = 0; i < senders.size(); ++i) w.push_back({i, 0, senders[i].address, 1'000'000'000});
+        const auto parent = bh.parent();
+        bh.run_good(make_tx_block(parent, w, {}, evmc::bytes32{}), parent);
+    }
+    const evmc::address contract = silkworm::create_address(senders[0].address, 0);
+    {
+        const auto parent = bh.parent();
+        bh.run_good(make_tx_block(parent, {}, {bh.create_tx(senders[0], nonces[0]++, init)}, evmc::bytes32{}), parent);
+    }
+
+    // Six transactions: a call per depth, pings for the rest.
+    struct Seen {
+        uint64_t number;
+        GuestView g;
+        BlockPipeline::Outcome out;
+    };
+    const auto run = [&](const std::vector<uint64_t>& depths) {
+        const auto parent = bh.parent();
+        const uint64_t number = parent.number + 1;
+        std::vector<silkworm::Transaction> txs;
+        size_t next = 1;
+        for (const uint64_t d : depths) {
+            const evmc::bytes32 n = word(number - d);
+            txs.push_back(bh.call_tx(senders[next], nonces[next], contract, Bytes{n.bytes, 32}));
+            ++nonces[next++];
+        }
+        while (txs.size() < 6) {
+            txs.push_back(bh.ping_tx(senders[next], nonces[next]));
+            ++nonces[next++];
+            if (next == senders.size()) next = 1;
+        }
+        silkworm::Block b = make_tx_block(parent, {}, std::move(txs), evmc::bytes32{});
+        bh.seal(b, parent, nullptr);
+        Seen seen{number, {}, {}};
+        seen.out = bh.pipe->execute(std::move(b));
+        INFO("block " << number << ": " << seen.out.validation_error);
+        REQUIRE(seen.out.status == Status::kValid);
+        REQUIRE(bh.pipe->sync().has_value());
+        auto rt = bh.db->begin_read();
+        REQUIRE(rt.has_value());
+        const auto w = bh.db->get_witness(*rt, number);
+        rt->abort();
+        REQUIRE(w.has_value());
+        seen.g = run_witness_in_guest_shape(*w, bh.chain);
+        return seen;
+    };
+    const auto expect = [&](const Seen& s, const std::vector<uint64_t>& want) {
+        INFO("block " << s.number);
+        CHECK(s.g.headers == want);
+        CHECK(s.g.table == want);
+        CHECK(s.g.ran);
+        CHECK_FALSE(s.g.window_miss);
+        CHECK(s.g.root_ok);
+    };
+
+    const auto d1 = run({1});
+    expect(d1, {d1.number - 1});
+    const auto d100 = run({100});
+    expect(d100, numbers_between(d100.number - 100, d100.number - 1));
+    const auto d256 = run({256});
+    expect(d256, numbers_between(d256.number - 256, d256.number - 1));
+    const auto d257 = run({257});
+    expect(d257, {d257.number - 1});
+    const auto none = run({});
+    expect(none, {none.number - 1});
+    const auto several = run({5, 50, 3});
+    expect(several, numbers_between(several.number - 50, several.number - 1));
+    const auto deep_and_near = run({1, 256});
+    expect(deep_and_near, numbers_between(deep_and_near.number - 256, deep_and_near.number - 1));
+
+    CHECK(none.g.bytes < d256.g.bytes);
+    CHECK(d1.g.bytes < d100.g.bytes);
+}
+
+// A captured transaction keeps its own floor; the state keeps the lowest.
+TEST_CASE("ExecutionProcessor: a capture holds its transaction's BLOCKHASH floor and the state keeps the lowest of all",
+          "[node][blockhash][witness-trim]") {
+    const Bytes init = create_init(Bytes{0x60, 0x00, 0x35, 0x80, 0x40, 0x60, 0x01, 0x01, 0x90, 0x55, 0x00});
+    BhStore bh{"wtrimcap", 1, 0, 1, 300, /*window=*/true};
+    std::vector<Signer> senders;
+    for (uint64_t i = 0; i < 3; ++i) senders.emplace_back(300 + i);
+    {
+        std::vector<silkworm::Withdrawal> w;
+        for (size_t i = 0; i < senders.size(); ++i) w.push_back({i, 0, senders[i].address, 1'000'000'000});
+        const auto parent = bh.parent();
+        bh.run_good(make_tx_block(parent, w, {}, evmc::bytes32{}), parent);
+    }
+    const evmc::address contract = silkworm::create_address(senders[0].address, 0);
+    {
+        const auto parent = bh.parent();
+        bh.run_good(make_tx_block(parent, {}, {bh.create_tx(senders[0], 0, init)}, evmc::bytes32{}), parent);
+    }
+    const auto parent = bh.parent();
+    const uint64_t number = parent.number + 1;
+    const auto call = [&](size_t from, uint64_t depth) {
+        const evmc::bytes32 n = word(number - depth);
+        return bh.call_tx(senders[from], 0, contract, Bytes{n.bytes, 32});
+    };
+    silkworm::Block b = make_tx_block(parent, {}, {call(1, 100), call(2, 3)}, evmc::bytes32{});
+
+    auto rt = bh.db->begin_read();
+    REQUIRE(rt.has_value());
+    auto blob = DirectState::build_blob_from_accounts({}, {}, {});
+    DirectState s{std::span<uint8_t>{blob.data(), blob.size()}};
+    REQUIRE(s.sanitize());
+    DbHostBackend backend{*bh.db, *rt};
+    WitnessRecorder rec;
+    s.attach_host(backend, rec);
+    s.insert_header(parent);
+    for (uint64_t n = number - 257; n < parent.number; ++n) {
+        const auto rlp = bh.db->get_header_rlp(*rt, n);
+        REQUIRE(rlp.has_value());
+        silkworm::BlockHeader h;
+        ByteView v{*rlp};
+        REQUIRE(silkworm::rlp::decode(v, h));
+        s.insert_header(h);
+    }
+    auto rules = silkworm::protocol::rule_set_factory(bh.chain);
+    REQUIRE(rules != nullptr);
+    REQUIRE(rules->pre_validate_block_body(b, s) == silkworm::ValidationResult::kOk);
+    silkworm::ExecutionProcessor proc{b, *rules, s, bh.chain};
+    silkworm::Receipt r;
+    CHECK(s.blockhash_floor() == UINT64_MAX);
+    proc.execute_transaction(b.transactions[0], r);
+    CHECK(s.blockhash_floor() == number - 100);
+    silkworm::TxCapture cap;
+    proc.set_capture(&cap);
+    proc.execute_transaction(b.transactions[1], r);
+    CHECK(cap.blockhash_floor == number - 3);
+    CHECK(s.blockhash_floor() == number - 100);
+    rt->abort();
 }

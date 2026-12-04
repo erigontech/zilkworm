@@ -12,6 +12,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <system_error>
 #include <thread>
 #include <unordered_set>
@@ -283,7 +284,7 @@ namespace {
 
     // What the witness is made of besides the nodes, by reference, valid for the whole call.
     struct Fixed {
-        const std::vector<BlockHeader>& ancestors;  // strictly ascending by number, not empty
+        std::span<const BlockHeader> ancestors;     // strictly ascending by number, not empty
         std::span<const ByteView> block_rlps;       // not empty
         ByteView genesis_rlp;
         std::string_view network;
@@ -609,7 +610,15 @@ Result<Bytes> assemble_from_recorder(WitnessRecorder& rec, ByteView block_rlp,
         sort_by_number(sorted);
         ordered = &sorted;
     }
-    const Fixed fx{*ordered, std::span<const ByteView>{&block_rlp, 1}, genesis_rlp, network, {}};
+    // Parent back to the BLOCKHASH floor.
+    std::span<const BlockHeader> shipped{*ordered};
+    if (const auto floor = rec.blockhash_floor()) {
+        const uint64_t keep_from = std::min(*floor, shipped.back().number);
+        const auto first = std::lower_bound(shipped.begin(), shipped.end(), keep_from,
+                                            [](const BlockHeader& h, uint64_t n) { return h.number < n; });
+        shipped = shipped.subspan(static_cast<size_t>(first - shipped.begin()));
+    }
+    const Fixed fx{shipped, std::span<const ByteView>{&block_rlp, 1}, genesis_rlp, network, {}};
 
     // The recorder's own map goes to the node store as it is: no list is built from it and no
     // body is moved. This is the one thing taken from the recorder before the helper starts.

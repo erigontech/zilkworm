@@ -224,6 +224,7 @@ bool ExecutionProcessor::execute_transaction_watched(const Transaction& txn, Rec
     }
     const bool time_evm = std::exchange(time_evm_, false);
     const auto evm_t0 = time_evm ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const BlockNum outer_floor = cap != nullptr ? direct_.exchange_blockhash_floor(UINT64_MAX) : UINT64_MAX;
 #endif
     auto evm1_receipt = evmone::state::transition(
         evm1_state_view, evm1_block_, evm1_block_hashes, evm1_txn, rev, vm_, tx_props);
@@ -231,6 +232,10 @@ bool ExecutionProcessor::execute_transaction_watched(const Transaction& txn, Rec
     if (time_evm) {
         evm_ns_ = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                             std::chrono::steady_clock::now() - evm_t0).count());
+    }
+    if (cap != nullptr) {
+        cap->blockhash_floor = direct_.blockhash_floor();
+        direct_.note_blockhash_floor(outer_floor);
     }
     if (watch && watch->fired()) return false;
     watch.reset();
@@ -496,6 +501,7 @@ bool ExecutionProcessor::use_capture(TxCapture& cap, const Transaction& txn, Rec
         return false;
     }
     ++reuse_->stats.valid;
+    direct_.note_blockhash_floor(cap.blockhash_floor);
     if (reuse_->mode() == ReuseTable::Mode::kApply) {
         // The capture is applied in place of the execution: what its check
         // probed is what the execution would have asked for first, so the

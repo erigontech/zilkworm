@@ -12,6 +12,7 @@
 #include <span>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <evmc/evmc.hpp>
@@ -249,6 +250,8 @@ class DirectState : public BlockState {
     // pipeline names in its blockhash_window_miss line. Host-only: only the node's pipeline reads it,
     // and the guest flags the miss with the bool above.
     mutable BlockNum ancestor_missing_number_{0};
+    // Lowest BLOCKHASH number read; UINT64_MAX none.
+    mutable BlockNum blockhash_floor_{UINT64_MAX};
 #endif
     // get_block_hash()'s walk so far, for the header of number ancestors_number_ and parent hash
     // ancestors_[0]: ancestors_[d] is the hash of block number - 1 - d. ancestors_end_ is set once the
@@ -388,6 +391,10 @@ class DirectState : public BlockState {
     /// The number of the last block whose hash a legal BLOCKHASH read missed (0 none): what the
     /// pipeline's blockhash_window_miss line names, beside the block it executes.
     BlockNum ancestor_missing_number() const noexcept { return ancestor_missing_number_; }
+    //! Deepest BLOCKHASH read in the window; the witness ships back to it.
+    BlockNum blockhash_floor() const noexcept { return blockhash_floor_; }
+    BlockNum exchange_blockhash_floor(BlockNum v) noexcept { return std::exchange(blockhash_floor_, v); }
+    void note_blockhash_floor(BlockNum n) const noexcept { blockhash_floor_ = std::min(blockhash_floor_, n); }
 #endif
     /// get_block_hash() also requires the header of block n itself, as stateless validation derives
     /// BLOCKHASH from the witness headers; a missing one sets ancestor_missing().
@@ -616,6 +623,7 @@ class DirectState : public BlockState {
     //! HOST_EXEC member block above must be cleared here; ASAN in the
     //! host-debug CI job is what catches a forgotten one.
     void reset_for_block() noexcept {
+        blockhash_floor_ = UINT64_MAX;
         created_accounts_.clear();
         overflow_slots_.clear();
         created_code_.clear();

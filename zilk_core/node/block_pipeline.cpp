@@ -2779,6 +2779,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             silkworm::rlp::encode(ws.body_rlp, static_cast<const silkworm::BlockBody&>(block));
             out.us.body = us_since(t_body);
         }
+        recorder_.set_blockhash_floor(state.blockhash_floor());
         const uint64_t mf_wit = faults.sample();
         const auto t_wit = clock::now();
 
