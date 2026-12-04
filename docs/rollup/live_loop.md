@@ -1,6 +1,6 @@
-# The live loop proves every block at the tip and settles on a local anvil
+# The live loop proves every block at the tip and settles on a local anvil or on Sepolia
 
-`rollup/live/z6m_live.py` leaf-proves each block of a chain as soon as `z6m_node` has it, and settles short ranges of proven blocks on `GnosisRangeVerifier` on a local anvil (chain 31337). Only settlement waits. Settlement never goes anywhere but that anvil. The driver is described in `driver.md`; the contract in `settlement.md`.
+`rollup/live/z6m_live.py` makes a block proof of each block of a chain as soon as `z6m_node` has it, and settles ranges of proven blocks (10 by default) on `GnosisRangeVerifier`. Only settlement waits. Settlement goes to a local anvil (chain 31337, the default) or, with `--settle-chain sepolia`, to Sepolia (chain 11155111) and nowhere else (`live_proving.md` step 17). Hoodi is not used. The driver is described in `driver.md`; the contract in `settlement.md`.
 
 | Source chain | `chain` | `chain_id` | Erigon RPC | `z6m_node` | Role |
 |---|---|---|---|---|---|
@@ -13,14 +13,16 @@ Both chains run on the one rollup leaf ELF; the guest takes the chain from its i
 
 | Step | What happens | Who does it |
 |---|---|---|
-| Block job | `z6m_rollup --from n --to n` on the shared store `<run>/stores/tip` as soon as `/checkpoint` head is at least `n`: witness, leaf, and the single-block wrap and calldata | `z6m_rollup` |
+| Block job | `z6m_rollup --from n --to n` on the shared store `<run>/stores/tip` as soon as `/checkpoint` head is at least `n`, with `--stop-after leaf`: witness and leaf only, no fold, wrap or calldata | `z6m_rollup` |
 | Proven | `facts.json` of the block gives hash, parentHash, timestamp, gas and txs; a `block proven` event is written | Supervisor |
 | Settlement range | Range `[f, t]` with `f = terminalNumber() + 1`, every block proven, `t <= tip - settle-depth`, `t - f + 1 <= range-size` | Supervisor |
 | Range job | `z6m_rollup --from f --to t` on the same store: leaves come back `skipped`, then fold, wrap, calldata | `z6m_rollup` |
-| Settle | `cast send ... submitRange(bytes,bytes,bool)`, the proof as one `0x` hex string | Supervisor |
-| Resume | `nextFrom = terminalNumber() + 1`, read from the contract at start, after each settle and every 15 s | Supervisor |
+| Settle | anvil: `cast send ... submitRange(bytes,bytes,bool)`, the proof as one `0x` hex string; Sepolia: `settle_signer.py send` after the chain-id, spend and balance guards | Supervisor |
+| Resume | `nextFrom = terminalNumber() + 1`, read from the contract at start, after each settle and every 15 s; Sepolia also reads `terminalHash` and `terminalStateRoot` | Supervisor |
 
-One driver runs at a time because the store has one lock; a block proves in about 1.2 s against 5 s blocks. Block jobs have priority over range jobs. A partial range (fewer than `range-size` blocks, all deep enough) settles once its oldest block has waited `settle-max-wait-s`; a full range settles at once. The range stage durations `witness` and `leaf` are the sums of the block jobs' own times, since the range job skips them.
+A range job of 10 blocks reuses the 10 block proofs and folds them pairwise (levels 10, 5, 3, 2, 1: 9 folds, the odd node carried up), then wraps the one aggregate once into the range proof. No block job folds or wraps.
+
+One driver runs at a time because the store has one lock; a block proves in about 1.2 s against 5 s blocks. A full proven range, and a finished range proof waiting to settle, go before the next block job, so settlement keeps going when proving is slower than the chain (the tip may run hundreds of blocks ahead). While the proven head is below the tip, the range end's hash is checked against the source instead of the chain to the tip: the dump index (`dump`), `<n>/block.json` (`dir`), or Erigon `eth_getBlockByNumber` (`node`, `rpc`); the range's blocks must link and the end must be `settle-depth` below the tip. A partial range (fewer than `range-size` blocks, all deep enough) settles once its oldest block has waited `settle-max-wait-s`; a full range settles at once. The range stage durations `witness` and `leaf` are the sums of the block jobs' own times, since the range job skips them.
 
 ## Which parts are not C++ and why
 
@@ -28,16 +30,20 @@ One driver runs at a time because the store has one lock; a block proves in abou
 |---|---|---|
 | `z6m_live.py` | Python 3, standard library only | Thin process supervisor: polls files and HTTP, spawns `z6m_rollup` and Foundry's `cast`. All proving work is in the C++ driver |
 | Deployment and settlement | Foundry (`forge`, `cast`) | The contracts are Solidity; `e2e_anvil.sh` uses the same calls |
+| Settlement signer and poster (`settle_signer.py`, `settle_poster.py`, `ethtx.py`) | Python 3 standard library around foundry's `cast` | Foundry signs (`cast mktx --interactive`); the signer types the key into cast's pty, since foundry 1.10.1 reads a raw key only from argv or a prompt. The loop it serves is Python |
 
 ## Where each fact comes from
 
-| Fact | Source (`--witness-source node`) | Source (`rpc` fallback) | Source (`dir` dry run) |
-|---|---|---|---|
-| Chain tip, head hash, head state root | `z6m_node` `GET /checkpoint` (`head`, `block_hash`, `state_root`) | Erigon `eth_getBlockByNumber latest` | `<dir>/<n>/block.json`, one block per `chain-block-time-s` (default 5 s) |
-| Witness | `z6m_getWitness` through the driver | Erigon `debug_executionWitness` | Files in `<dir>/<n>/` through the driver `--witness-dir` |
-| Block hash, parentHash, timestamp, gas, txs | `facts.json` in the store | same | same |
-| Deployment anchor | `/checkpoint` head seen `settle-depth` blocks earlier | Erigon head, same rule | `--dir-from` |
-| Chain block time | Timestamps of the last 64 proven blocks | same | `--chain-block-time-s` |
+| Fact | Source (`--witness-source dump`) | Source (`node`) | Source (`rpc` fallback) | Source (`dir` dry run) |
+|---|---|---|---|---|
+| Chain tip, head hash | Newest kept line of `<dump-dir>/index.jsonl` | `z6m_node` `GET /checkpoint` (`head`, `block_hash`, `state_root`) | Erigon `eth_getBlockByNumber latest` | `<dir>/<n>/block.json`, one block per `chain-block-time-s` (default 5 s) |
+| Head state root | `/checkpoint` when its head and hash match a dump head | same as tip | same as tip | same as tip |
+| Witness | `<dump-dir>/<n>.mfbd` through the driver (`--witness-source dir --witness-dir <dump-dir> --node <node-url>`); the node's `z6m_getWitness` for blocks outside the keep window | `z6m_getWitness` through the driver | Erigon `debug_executionWitness` | Files in `<dir>/<n>/` through the driver `--witness-dir` |
+| Block hash, parentHash, timestamp, gas, txs | `facts.json` in the store | same | same | same |
+| Deployment anchor | Dump head seen `settle-depth` blocks earlier, once its state root is known | `/checkpoint` head seen `settle-depth` blocks earlier | Erigon head, same rule | `--dir-from` |
+| Chain block time | Timestamps of the last 64 proven blocks | same | same | `--chain-block-time-s` |
+
+The default `--witness-source auto` picks `dump` when `<dump-dir>/index.jsonl` exists, else `node`; at each head poll it switches to `node` when the dump head is more than `--dump-max-lag` (16) blocks behind the node head, and back to `dump` only when it is within half that (8), so a lag near the limit does not flap (a `loop warning` names each switch). `--dump-dir` defaults to env `Z6M_WITNESS_DUMP_DIR_<CHAIN>` (`Z6M_WITNESS_DUMP_DIR_GNOSIS`, `Z6M_WITNESS_DUMP_DIR_CHIADO`), else per chain (`DUMP_DIRS`: gnosis `~/nodes/gnosis/witness_dump`). The old chain-less `Z6M_WITNESS_DUMP_DIR` is refused (exit 2) rather than ignored. The loop only reads the dump directory; the node writes and prunes it (newest 1024 blocks, with no index line for a pruned block; the driver treats blocks below that window as absent and reads them from the node). An unreadable or empty index is an outage (`state` `retrying`, `lastError` `dump: ...`).
 
 `status.json` `sources` names the origin of each item (`node`, `erigon`, `store`, `anvil`). Under `node`, Erigon is not read at all. The anchor is the head seen `settle-depth` blocks before deployment; if it is replaced the settlement halt below triggers and `reset_anchor.sh` recovers.
 
@@ -49,23 +55,44 @@ One driver runs at a time because the store has one lock; a block proves in abou
 |---|---|---|
 | `--run-dir` | required | The run root (`live/`, `anvil/`, `stores/`, `logs/`, `tmp/`) |
 | `--chain`, `--chain-id` | required | `gnosis` 100 or `chiado` 10200; passed to the driver (`--chain`), which passes the id to the leaf (`--chain-id`); store paths and the deployment use the id |
-| `--witness-source` | `node` | `node`, `rpc` or `dir` |
+| `--witness-source` | `auto` | `auto`, `dump`, `node`, `rpc` or `dir` |
+| `--dump-dir` | env `Z6M_WITNESS_DUMP_DIR_<CHAIN>`, else per chain | `dump` source: the node's witness dump directory |
+| `--dump-max-lag` | 16 | `auto`: blocks the dump head may trail the node head before the loop uses the node; it returns to the dump at half this lag |
 | `--node-url` | per chain (table above) | `z6m_node`: `/checkpoint` and the driver's node source |
 | `--erigon-rpc` | per chain (table above) | Used only with `--witness-source rpc` |
 | `--witness-dir`, `--dir-from`, `--dir-to` | none | `dir` source: sample directory, anchor block, last block replayed |
 | `--elf-sha256` | required unless `dir` | Pin: the loop refuses to start unless the ELF has this sha256, and passes it to the leaf as `Z6M_ZISK_ELF_SHA256` |
 | `--anvil-rpc` | `http://127.0.0.1:18595` | Settlement chain; must be loopback and chain id 31337 |
 | `--settle-depth` | 2 | A block settles only when it is at least this far below the tip |
-| `--range-size` | 4 | Maximum blocks per settlement range |
+| `--range-size` | 10 | Maximum blocks per settlement range: one fold tree, one wrap, one submit |
 | `--settle-max-wait-s` | 60 | Wait before a partial range settles |
 | `--parallel` | 1 | Only 1 is supported (one driver per store) |
-| `--backend` | `mock` | Passed to the driver; `zisk` needs `--verifier-address` for the deployment |
+| `--backend` | `mock` | Passed to the driver; `zisk` needs keys and a real verifier (below) |
+| `--keys-json` | none | `keys.json` from `zisk_keys.sh`; with `zisk` it or the three key flags are required, never the vector keys; its `leafElfSha256` must match `--leaf-elf` (else `--elf-sha256`) |
+| `--verifier-address`, `--deploy-verifier zisk` | none | `zisk` only, one of the two: an existing verifier (refused unless its `proofSystem` starts with `zisk`; the range verifier is checked too; an unreadable `proofSystem` is an error), or deploy the real stack with `--deploy-script` (`rollup/scripts/deploy_zisk_verifier.sh`) |
+| `--zisk-cli`, `--zisk-dev-cli`, `--zisk-host`, `--aggregation-toml` | none, required with `zisk` unless `--prover-url` | Passed to the driver with `zisk` |
+| `--leaf-elf` | `--elf` | Passed to the driver with `zisk`; when both are given their sha256 must match |
+| `--proving-key`, `--proving-key-snark`, `--gpu`, `--zisk-timeout-s` | unset; timeout the largest stage timeout | Passed to the driver with `zisk`, together with `--keys-json` |
+| `--leaf-timeout-s`, `--fold-timeout-s`, `--wrap-timeout-s` | `mock` 100, none, none; `zisk` 1800, 1800, 3600 | Leaf timeout goes to the driver; all three and `--zisk-timeout-s` size the watchdog |
+| `--watchdog-s` | scaled | Driver wall limit per job |
+| `--prover-url` | none | `zisk` only: remote `z6m_prove_server` (for example `http://127.0.0.1:8080`, the tunnel); passed to the driver, which then needs no local ZisK tools; the watchdog adds 300 s (`REMOTE_MARGIN_S`) per remote job, two jobs for each fold and the wrap; `status.json` gains `proverUrl` (`proving_api.md`) |
+| `--prover-url-allow-remote` | off | Accepts a non-loopback `--prover-url`; passed to the driver |
+| `--remote-no-local-inspect` | off | Passed to the driver: no local inspect of fetched proofs. Without it the driver inspects them when `--zisk-host` is given or `z6m_prover_zisk` is on `PATH` |
+| `--prover-poll-ms` | 2000 | Remote job poll interval, 1 to 600000; passed to the driver |
+| `--prover` | `zisk` | Prover name on the server; passed to the driver (`proving_api.md`) |
 | `--driver`, `--leaf-cmd`, `--elf`, `--ziskemu` | build paths | Driver binary, leaf command, rollup ELF (sha256 pinned per run), emulator |
 | `--contracts-dir`, `--vectors` | repo paths | Foundry project and the shared vectors that hold the example keys |
-| `--leaf-vk`, `--root-c`, `--recurser-vk` | from the vectors | Keys passed to the driver |
+| `--leaf-vk`, `--root-c`, `--recurser-vk` | `--keys-json`, then the vectors (`mock` only) | Keys passed to the driver; must equal `keys.json` when both are given |
 | `--witness-generator` | none | Circom fold witness generator for the driver cross-check |
 | `--rpc-concurrency` | 2 | Erigon fallback only |
 | `--chain-block-time-s` | measured | Override of the measured block time |
+| `--settle-chain` | `anvil` | Or an entry of `rollup/live/settlement_chains.json`: `sepolia` (11155111). The code accepts only 11155111 and 31337 (tests); needs `--backend zisk`, `--settle-contract`, `--poster-key-file` |
+| `--settle-rpc`, `--settle-contract`, `--poster-key-file` | entry RPC, none, none | Override of the entry's RPC, the `deploy_settlement.sh` range verifier, the key file path (opened only by `settle_signer.py`) |
+| `--settle-max-fee-gwei`, `--settle-max-cost-eth` | 5, 0.05 | Fee cap and per-tx cost cap |
+| `--settle-min-balance-eth` | 2 | Stop with `low_balance` (exit 5) below this balance |
+| `--settle-priority-gwei` | RPC suggestion | Priority fee |
+| `--settle-min-balance-submits` | 50 | Also stop with `low_balance` below this many estimated submits |
+| `--settle-receipt-timeout-s`, `--settle-max-bumps` | 180, 3 | Receipt wait before a fee bump, bumps before `stuck` |
 
 ## Deployment anchors at the head minus the settle depth
 
@@ -73,7 +100,8 @@ One driver runs at a time because the store has one lock; a block proves in abou
 |---|---|
 | Trigger | `<run>/live/deployment.json` is absent |
 | Anchor | The head seen `settle-depth` blocks earlier (number, hash, state root from `/checkpoint`); the loop waits for that history before deploying |
-| Deploy | `contracts/script/DeployAndSubmit.s.sol` with the mock verifier, then `terminalNumber()` is checked against the anchor |
+| Deploy | `contracts/script/DeployAndSubmit.s.sol` with the mock verifier (`mock`) or `--verifier-address`; with `--deploy-verifier zisk`, `deploy_zisk_verifier.sh` with `--keys-json` and the anchor; then `terminalNumber()` is checked against the anchor |
+| Record | `deployment.json` holds `rangeVerifier`, `verifier`, `verifierKind` (`mock`, `zisk` for `--verifier-address`, or the wrapper's `proofSystem()`, `zisk-pilfflonk-blake3-v1.4.0`); runs written before keep `mockVerifier`, which is still read |
 | Refusal | The supervisor refuses to deploy or send unless `cast chain-id` of the settlement RPC is 31337 and its host is loopback; `MockZiskVerifier` keeps its own chain check |
 | Existing file | A `deployment.json` for another `chain` or `sourceChainId` than the config, or whose contract has no code on anvil, stops the loop in state `error` until `reset_anchor.sh` |
 
@@ -82,6 +110,7 @@ One driver runs at a time because the store has one lock; a block proves in abou
 | Check | Rule | Action |
 |---|---|---|
 | Head hash | Each tick the `/checkpoint` head hash is compared with the cached `facts.json` hash at that height | `block reorged` event, the height's job dir `<store>/<chainId>/jobs/block/<n>/` is deleted, the height is re-proven |
+| Dump index (`dump` source) | Each tick every proven, unsettled block's hash is compared with the last index line for that height | Same action; a pending range that holds the block is abandoned by the existing hash check before submit |
 | Parent chain | When block `n` is proven, its `parentHash` must equal the cached hash of `n-1`, and the cached `n+1` must name the hash of `n` as parent | The block that does not chain is dropped the same way; reproving it repeats the check, so the walk continues down or up as far as the cache disagrees |
 | Cached witnesses | The node source does not re-check cached witnesses (`tracks_canonical_chain()` is false), so the loop deletes the stale job dir itself. Leaves and proof-store entries validate by content hash on load and are redone | |
 
@@ -92,7 +121,7 @@ One driver runs at a time because the store has one lock; a block proves in abou
 | Check | Rule |
 |---|---|
 | Start | A range job starts only when every block from the range end up to the tip is cached, they chain by `parentHash`, and the tip block has the `/checkpoint` head hash |
-| Before send | The chain head is read again: node `/checkpoint` under the node source, Erigon `latest` under `rpc`. If that re-read fails, nothing is sent and the finished range stays pending. The range end must be at or below the tip and chain to the re-read head. While the new tip is not proven yet the range stays pending silently; it is retried after block proving, which keeps priority, when the tip, head hash or proven head changes, or every 3 s. Terminal cases: a contract terminal at or above the range end means already settled (`settle done` with message "already settled"); any other terminal that is not `from - 1` drops the range. A range is also dropped (`loop warning`, retry state reset, attempt count kept so logs are not overwritten) if settlement is halted or any block of the range is missing or changed since the job started. A calldata terminal hash that differs from the proven block's hash is a settle failure: `settle failed`, `range failed`, retried with backoff |
+| Before send | The chain head is read again: node `/checkpoint` under the node source, Erigon `latest` under `rpc`. If that re-read fails, nothing is sent and the finished range stays pending. The range end must be at or below the tip and chain to the re-read head. If the chain to the tip is not proven, the range end's hash must equal the source's (as for starting a range); otherwise the range stays pending silently and is retried, before the next block job, when the tip, head hash or proven head changes, or every 3 s. Terminal cases: a contract terminal at or above the range end means already settled (`settle done` with message "already settled"); any other terminal that is not `from - 1` drops the range. A range is also dropped (`loop warning`, retry state reset, attempt count kept so logs are not overwritten) if settlement is halted or any block of the range is missing or changed since the job started. A calldata terminal hash that differs from the proven block's hash is a settle failure: `settle failed`, `range failed`, retried with backoff |
 
 ## Disk use is bounded on a timer
 
@@ -105,6 +134,7 @@ Every 60 s with no job running: job dirs, proof entries and ranges more than 64 
 | Check | Each tick the first proven block above the contract terminal must name the contract `terminalHash` as its parent |
 | On mismatch | State `settle_halted`, `settleHalted` true with `settleHaltReason`, a `loop warning` event. Tip proving continues; no range job starts |
 | Recovery | `reset_anchor.sh`, then `start_live.sh` (redeploys at the current head). Nothing automatic |
+| Restarts | The halt, the revert streak and the fee-bump count are saved in `<run>/live/settle_breaker.json`, keyed by settlement chain id, range verifier and verifier, and reloaded at start, so a restart neither clears a halt nor resets the breaker. A new contract set starts clear. An unreadable file halts settlement. With a fixed `--settle-contract`, clear a halt by removing its entry while the loop is stopped |
 
 ## The run directory holds these files
 
@@ -119,7 +149,7 @@ Every 60 s with no job running: job dirs, proof entries and ranges more than 64 
 
 ## Events and status follow schema version 1
 
-Event fields (version 1): `v`, `ts`, `stage`, `status`, `backend`. Range lines add `range`, `from`, `to`, `attempt`. Stages `witness`, `leaf`, `fold`, `wrap`, `calldata`, `settle` take `running`, `done`, `failed` and belong to settlement ranges; `range` takes `done`, `failed`; `loop` takes `started`, `stopped`, `deployed`, `retrying`, `warning`.
+Event fields (version 1): `v`, `ts`, `stage`, `status`, `backend`. Range lines add `range`, `from`, `to`, `attempt`. Stages `witness`, `leaf`, `fold`, `wrap`, `calldata`, `settle` take `running`, `done`, `failed` and belong to settlement ranges; `range` takes `done`, `failed`; `loop` takes `started`, `stopped`, `deployed`, `retrying`, `warning`, `low_balance`. Every event of a settlement range also carries `tipBlock`, `rangeEnd`, `lagBlocks` and `lagSeconds` (now minus the range end's block timestamp).
 
 | Stage and status | Extra fields |
 |---|---|
@@ -130,10 +160,13 @@ Event fields (version 1): `v`, `ts`, `stage`, `status`, `backend`. Range lines a
 | `witness` done | `durationMs`, `blocks`, `txs`, `gasUsed`, `witnessBytes` (MFBD bytes under the node source) |
 | `leaf` done | `durationMs`, `blocks`, `stepsTotal`, `stepsPerBlock` |
 | `fold`, `wrap`, `calldata` done | `durationMs`, plus `folds`, `wrapper`, `calldataBytes` |
-| `settle` done | `durationMs`, `txHash`, `settleGas`, `settledTerminal`, `terminalHash` |
+| `settle` done | `durationMs`, `txHash`, `settleGas`, `settledTerminal`, `terminalHash`, `chain` (`anvil` or `sepolia`), `chainId`, `contract`, `gasUsed`, `effectiveGasPrice`, `blockNumber`, `explorerUrl`, `calldataMs` (calldata build), `submitMs` (sign and send to tx hash), `confirmMs` (tx hash to receipt), and the wrap's `proofBytes` and `proveMs` |
+| `loop` `low_balance` | `poster`, `balance`, `minBalance`, `estimatedCost`, `multiple`, `chain`, `chainId`, `contract`; the loop exits with code 5 |
+| `loop` `settle_halted` | `reason`, `range`, `chain`, `chainId`, `contract`: two consecutive mined reverts, three stuck-tx fee bumps, or a contract terminal at this range's end with another hash. Settlement stops (state `settle_halted`); tip proving continues |
 | `range` done | `blocks`, `txs`, `gasUsed`, `stepsTotal`, `durations`, `totalMs` (first block start to settle), `txHash` |
+| `block` proven, `witness`, `leaf`, `fold`, `wrap`, `calldata` done | Forwarded from the driver events when present: `backend`, `prover`, `tool`, `real`, `gpu`, `hardwareId`, `proofBytes` (one proof of the stage, also from `skipped` events of a retried range), `proveMs` (summed over the stage's `done` events only; leaf sums the range's block jobs). `calldata` and `settle` also carry the wrap stage's `tool` and `hardwareId` |
 
-`status.json` fields: `state` (`starting`, `proving`, `waiting_for_tip`, `retrying`, `settle_halted`, `error`), `chain`, `chainId`, `elfSha256` (first 16 hex), `witnessSource`, `witnessUrl` (host and port), `sources`, `rangeSize`, `depth` (equals `settleDepth`), `settleDepth`, `parallel`, `chainTip`, `chainTipTimestamp`, `nodeHead`, `provenHead`, `provenLag`, `settledLag`, `settledTerminal`, `settledTerminalHash`, `nextFrom`, `inFlight`, `pending` (the finished range waiting to settle, or null), `reorgs`, `settleHalted`, `settleHaltReason`, `rangeVerifier`, `perBlockMs` (leaf time), `chainBlockTimeS`, `behind`, `behindReason`, `lastError`.
+`status.json` fields: `state` (`starting`, `proving`, `waiting_for_tip`, `retrying`, `settle_halted`, `error`), `chain`, `chainId`, `elfSha256` (first 16 hex), `witnessSource`, `witnessUrl` (host and port), `sources`, `rangeSize`, `depth` (equals `settleDepth`), `settleDepth`, `parallel`, `chainTip`, `chainTipTimestamp`, `nodeHead`, `provenHead`, `provenLag`, `settledLag`, `settledTerminal`, `settledTerminalHash`, `nextFrom`, `inFlight`, `pending` (the finished range waiting to settle, or null), `reorgs`, `settleHalted`, `settleHaltReason`, `rangeVerifier`, `verifier`, `verifierKind`, `hardware` (the driver's `<store>/hardware.json`, or null), `perBlockMs` (leaf time), `chainBlockTimeS`, `behind`, `behindReason`, `lastError`, `settleChain`, `settleChainId`, `settleRpcHost` (host name only), `settledTerminalStateRoot`. `anvilRpc` is null when settling on Sepolia.
 
 `provenHead` is the highest block such that every block from `settledTerminal + 1` up to it is proven. `provenLag` is `chainTip - provenHead`; `settledLag` is `chainTip - settledTerminal`.
 
@@ -144,7 +177,7 @@ Event fields (version 1): `v`, `ts`, `stage`, `status`, `backend`. Range lines a
 | Block job fails (including a witness not yet available) | `block failed`, retry after 2 s, 5 s, then 10 s |
 | Range job or settle fails | `<stage> failed` and `range failed`, retry after 10 s, 30 s, then 60 s (counted per range start block); the store keeps finished jobs, so a rerun skips them. A range is never skipped |
 | Node, Erigon or anvil unreachable | `state` is `retrying`, a `loop retrying` event per outage (repeated at most every 5 minutes), polling continues. After 120 s of anvil being unreachable `z6m_live.py` exits with code 3 so the supervisor script restarts anvil; on reconnect a missing contract halts settlement and names `reset_anchor.sh` |
-| Driver hangs | A watchdog kills the process group after `max(120 s, 10 x measured block job time x blocks)` and the job fails; `--leaf-timeout-s` (default 100) is passed to the driver |
+| Driver hangs | A watchdog kills the process group and the job fails. `mock`: after `max(120 s, 10 x measured block job time x blocks)`. `zisk` (Z = `--zisk-timeout-s`, the driver's per-command bound): block job 300 s + leaf + Z; range job 300 s + blocks x (leaf + Z) + folds x max(fold, Z) + max(wrap, Z) + Z. Defaults give 5700 s per block job and 39 900 s for a 4-block range (75 900 s for 8). It bounds hangs only. `--watchdog-s` overrides both |
 | Internal error | Logged with a traceback to the supervisor log, a rate-limited `loop warning`, the loop continues |
 | Contract terminal already at `to` | `settle done` with `txHash` null and message "already settled" |
 | Witness window passed | `loop warning` naming `reset_anchor.sh` |
@@ -183,7 +216,7 @@ The scripts that start anvil and the loop live outside git in the run tree (`sta
 | `anvil_rpc` | `http://127.0.0.1:18595` | unchanged; settlement stays on anvil chain 31337 |
 | `run_dir` | the run root | a fresh run root, or the same one after `reset_anchor.sh` |
 
-`witness_source` stays `node`. Gnosis mainnet Erigon runs with `--prune.mode=minimal` and serves headers, not `debug_executionWitness`, so `rpc` is not an option there.
+`witness_source` is `auto`: the node's witness dump when it exists, else `node`. Gnosis mainnet Erigon runs with `--prune.mode=minimal` and serves headers, not `debug_executionWitness`, so `rpc` is not an option there.
 
 ### Steps
 

@@ -25,13 +25,128 @@ CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'
 
 
 def num(v):
-    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+    try:
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+    except OverflowError:
+        return None
+
+
+def size(v):
+    """Non-negative count below 2**53, else None."""
+    v = num(v)
+    return v if v is not None and 0 <= v < 2 ** 53 else None
 
 
 def scrub(t, n=600):
     t = CTRL.sub("?", str(t))
     t = re.sub(r"(?i)\S*jwt\S*", "<redacted>", t)
     return PATH.sub("<path>", t)[:n]
+
+
+def clean(t, n=80):
+    return CTRL.sub("?", t)[:n] if isinstance(t, str) and t.strip() else None
+
+
+def stage_kind(backend, tool, real=None):
+    """real, fake or mock from a stage's backend, tool and real fields; None when unknown or contradictory."""
+    t, b = (clean(tool) or "").strip().lower(), (clean(backend) or "").strip().lower()
+    if real is True:
+        return "real" if b != "mock" and t not in ("fake", "mock") else None
+    if t == "fake":
+        return "fake"
+    if t == "mock" or (not t and b == "mock"):
+        return "mock"
+    named_real = t.startswith("cargo-zisk") or t.startswith("ziskemu")
+    if real is False:
+        return None if named_real else ("fake" if t == "fake" else None)
+    return "real" if named_real and b != "mock" else None
+
+
+PROOF_STAGES = ("leaf", "fold", "wrap", "calldata", "settle")  # witness makes no proof
+
+
+def global_kind(rows, fallback):
+    """MOCK, REAL, FAKE or MIXED over the proof stages of the given rows."""
+    kinds = {sd.get("kind") for r in rows for n, sd in r["stages"].items() if n in PROOF_STAGES} - {None}
+    if not kinds:
+        kinds = {stage_kind(fallback, None)} - {None}
+    return None if not kinds else "MIXED" if len(kinds) > 1 else kinds.pop().upper()
+
+
+def median(xs):
+    xs = sorted(xs)
+    if not xs:
+        return None
+    m = len(xs) // 2
+    return xs[m] if len(xs) % 2 else (xs[m - 1] + xs[m]) / 2
+
+
+def p90(xs):
+    xs = sorted(xs)
+    return xs[max(0, math.ceil(0.9 * len(xs)) - 1)] if xs else None  # nearest rank
+
+
+def proof_stats(rows):
+    """Per backend kind: leaf time median and p90, proof sizes, calldata bytes, settle gas (medians)."""
+    acc = {}
+
+    def add(sd, key, v):
+        if sd.get("kind") and num(v) is not None:
+            acc.setdefault(sd["kind"], collections.defaultdict(list))[key].append(v)
+    for r in rows:
+        for n in ("leaf", "fold", "wrap"):
+            sd = r["stages"].get(n)
+            if sd and sd.get("status") == "done":
+                add(sd, n + "Ms", sd["proveMs"] if num(sd.get("proveMs")) is not None else sd.get("durationMs"))
+                add(sd, n + "Bytes", sd.get("proofBytes"))
+                if sd.get("kind") and sd.get("tool"):
+                    acc.setdefault(sd["kind"], collections.defaultdict(list))["tools"].append(sd["tool"])
+        for n, key, v in (("calldata", "calldataBytes", r.get("calldataBytes")), ("settle", "settleGas", r.get("settleGas"))):
+            sd = r["stages"].get(n)
+            if sd and sd.get("status") == "done":
+                add(sd, key, v)
+    out = []
+    for kind in ("real", "fake", "mock"):
+        a = acc.get(kind)
+        if not a:
+            continue
+        rnd = lambda v: round(v) if v is not None else None
+        out.append(dict(backend=kind, tools=sorted(set(a["tools"]))[:4], leafProofs=len(a["leafMs"]),
+                        leafMsMedian=rnd(median(a["leafMs"])), leafMsP90=rnd(p90(a["leafMs"])),
+                        leafBytesMedian=rnd(median(a["leafBytes"])), foldMsMedian=rnd(median(a["foldMs"])),
+                        foldBytesMedian=rnd(median(a["foldBytes"])), wrapMsMedian=rnd(median(a["wrapMs"])),
+                        wrapBytesMedian=rnd(median(a["wrapBytes"])), calldataBytesMedian=rnd(median(a["calldataBytes"])),
+                        settleGasMedian=rnd(median(a["settleGas"]))))
+    return out
+
+
+def hardware_info(status, ids):
+    """Header line from status.json hardware, else the events' hardwareId values."""
+    hw = (status or {}).get("hardware")
+    if isinstance(hw, dict):
+        parts = [clean(hw.get("hostname"), 40)]
+        cpu = clean(hw.get("cpuModel"), 60)
+        if cpu:
+            parts.append(cpu + (f" x{int(hw['cpuCores'])} cores" if num(hw.get("cpuCores")) is not None else ""))
+        if num(hw.get("memGiB")) is not None:
+            parts.append(f"{round(hw['memGiB'])} GiB RAM")
+        gpus = collections.Counter()
+        for g in hw["gpus"] if isinstance(hw.get("gpus"), list) else []:
+            if isinstance(g, dict) and clean(g.get("model")):
+                gpus[clean(g["model"], 60) + (f" ({int(g['memMiB'])} MiB)" if num(g.get("memMiB")) is not None else "")] += 1
+        parts = [p for p in parts if p] + [f"{m} x{c}" for m, c in gpus.items()]
+        if parts and not gpus and isinstance(hw.get("gpus"), list):
+            parts.append("no GPU")
+        parts += [("CUDA " + clean(hw["cuda"], 20)) if clean(hw.get("cuda")) else None, ("ZisK " + clean(hw["zisk"], 40)) if clean(hw.get("zisk")) else None]
+        parts = [p for p in parts if p]
+        url = clean((status or {}).get("proverUrl") or hw.get("proverUrl"), 60)
+        if parts and url:
+            parts.append("remote prover via " + url)
+        if parts:
+            return dict(source="status.json", line=" · ".join(parts), ids=ids[:4], remote=url)
+    if ids:
+        return dict(source="events", line=" · ".join(ids[:3]), ids=ids[:4])
+    return dict(source=None, line="unknown", ids=[])
 
 
 def parse_ts(s):
@@ -103,7 +218,7 @@ class Events:
     @staticmethod
     def build(lines):
         rows, order, fails, loops, first_ts = {}, [], [], [], None
-        tips, reorgs = {}, 0
+        tips, reorgs, hw = {}, 0, {}
         for raw in lines:
             try:
                 e = json.loads(raw)
@@ -115,6 +230,9 @@ class Events:
             if ts is None or not isinstance(stage, str) or not isinstance(status, str):
                 continue
             first_ts = ts if first_ts is None else first_ts
+            if clean(e.get("hardwareId")):
+                hw.pop(clean(e["hardwareId"]), None)
+                hw[clean(e["hardwareId"])] = ts
             if stage == "loop":
                 loops.append(dict(ts=ts, status=scrub(status, 40), message=scrub(e.get("message", ""), 300)))
                 continue
@@ -132,9 +250,12 @@ class Events:
             if r is None:
                 r = rows[key] = dict(range=scrub(rng, 40), frm=int(frm), to=int(to), attempt=int(att), stages={}, status="running",
                                      blocks=None, txs=None, gas=None, stepsTotal=None, stepsPerBlock=None, settleGas=None,
-                                     txHash=None, totalMs=None, failedStage=None, error=None, ts=ts, startTs=ts, backend=e.get("backend"))
+                                     txHash=None, totalMs=None, failedStage=None, error=None, ts=ts, startTs=ts, backend=clean(e.get("backend"), 20),
+                                     calldataBytes=None, lagBlocks=None, lagSeconds=None)
                 order.append(key)
             r["ts"] = max(r["ts"], ts)
+            if num(e.get("lagBlocks")) is not None:
+                r["lagBlocks"], r["lagSeconds"] = e["lagBlocks"], num(e.get("lagSeconds"))
             r["startTs"] = min(r["startTs"], ts)
             if stage == "range":
                 if status == "done":
@@ -147,7 +268,7 @@ class Events:
                     d = e.get("durations")
                     if isinstance(d, dict):
                         for s_, ms in d.items():
-                            if s_ in STAGES and num(ms) is not None:
+                            if s_ in STAGES and size(ms) is not None:
                                 r["stages"].setdefault(s_, {}).update(status="done", durationMs=ms)
                 elif status == "failed":
                     r["status"] = "failed"
@@ -155,13 +276,26 @@ class Events:
                     r["error"] = scrub(e.get("error", ""))
                 continue
             sd = r["stages"].setdefault(stage, {})
+            for k in ("backend", "tool", "hardwareId", "remoteJob", "prover"):
+                if clean(e.get(k)):
+                    sd[k] = clean(e[k])
+            if isinstance(e.get("real"), bool):
+                sd["real"] = e["real"]
+            if num(e.get("gpu")) is not None:
+                sd["gpu"] = int(e["gpu"])
+            if isinstance(e.get("remoteStageMs"), dict):
+                rs = {clean(k, 20): v for k, v in e["remoteStageMs"].items() if clean(k) and size(v) is not None}
+                if rs:
+                    sd["remoteStageMs"] = rs
             if status == "running":
                 sd.update(status="running", startTs=ts)
-                sd.pop("durationMs", None)
+                for k in ("durationMs", "proveMs", "proofBytes"):
+                    sd.pop(k, None)
             elif status in ("done", "failed"):
                 sd.update(status=status, endTs=ts)
-                if num(e.get("durationMs")) is not None:
-                    sd["durationMs"] = e["durationMs"]
+                for k in ("durationMs", "proveMs", "proofBytes"):
+                    if size(e.get(k)) is not None:
+                        sd[k] = e[k]
                 if status == "failed":
                     r["status"] = "failed"
                     r["failedStage"] = stage
@@ -177,12 +311,15 @@ class Events:
                             r["stepsTotal"] = e["stepsTotal"]
                         if r["blocks"] is None and num(e.get("blocks")) is not None:
                             r["blocks"] = e["blocks"]
+                    elif stage == "calldata":
+                        r["calldataBytes"] = size(e.get("calldataBytes"))
                     elif stage == "settle":
                         r["settleGas"] = num(e.get("settleGas"))
                         if isinstance(e.get("txHash"), str):
                             r["txHash"] = e["txHash"]
                         r["settledTs"] = ts
-        return dict(rows=[rows[k] for k in order], fails=fails, loops=loops, first_ts=first_ts, tips=list(tips.values()), reorgs=reorgs)
+        return dict(rows=[rows[k] for k in order], fails=fails, loops=loops, first_ts=first_ts, tips=list(tips.values()), reorgs=reorgs,
+                    hardwareIds=sorted(hw, key=lambda k: -hw[k]))
 
     @staticmethod
     def tip_event(tips, e, status, ts):
@@ -218,11 +355,18 @@ def fin_row(r, inflight_keys, status_ts):
     if (status == "running" and inflight_keys is not None and status_ts is not None
             and (r["range"], r["attempt"]) not in inflight_keys and status_ts - r["ts"] > GRACE_S):
         status = "interrupted"
-    stages = {s_: {k: v for k, v in d.items() if k in ("status", "durationMs", "startTs")} for s_, d in r["stages"].items()}
+    stages = {}
+    for s_, d in r["stages"].items():
+        sd = stages[s_] = {k: v for k, v in d.items() if k in ("status", "durationMs", "startTs", "proveMs", "proofBytes", "tool", "hardwareId", "prover",
+                                                                      "remoteJob", "gpu", "remoteStageMs")}
+        sd["kind"] = stage_kind(d.get("backend") or r["backend"], d.get("tool"), d.get("real"))
+    if "witness" in stages:
+        stages["witness"]["kind"] = stages.get("leaf", {}).get("kind")  # witness has no tool of its own
     tx = r["txHash"] if isinstance(r["txHash"], str) and HEX32.match(r["txHash"]) else None
     return dict(range=r["range"], from_=r["frm"], to=r["to"], blocks=blocks, txs=r["txs"], gas=r["gas"], stepsPerBlock=spb,
                 stages=stages, totalMs=r["totalMs"], status=status, attempt=r["attempt"], txHash=tx, settleGas=r["settleGas"],
-                failedStage=r["failedStage"], error=r["error"], ts=r["ts"], backend=r["backend"] if r["backend"] == "mock" else None)
+                failedStage=r["failedStage"], error=r["error"], ts=r["ts"], backend=r["backend"], calldataBytes=r["calldataBytes"],
+                lagBlocks=r.get("lagBlocks"), lagSeconds=r.get("lagSeconds"))
 
 
 class Collector:
@@ -325,6 +469,12 @@ class Collector:
 
     def settlement(self, status, dep):
         out = dict(available=False)
+        sc = (status or {}).get("settleChain")
+        if isinstance(sc, str) and sc not in ("", "anvil"):  # remote RPC: the loop's own contract read
+            n = num(status.get("settledTerminal"))
+            h = status.get("settledTerminalHash")
+            return dict(available=n is not None, number=int(n) if n is not None else None, chain=clean(sc, 20),
+                        hash=h if isinstance(h, str) and HEX32.match(h) else None)
         addr = (status or {}).get("rangeVerifier") or (dep or {}).get("rangeVerifier")
         url = (status or {}).get("anvilRpc") or (dep or {}).get("rpc")
         if not (isinstance(addr, str) and HEXADDR.match(addr) and isinstance(url, str) and LOOPBACK.match(url)):
@@ -457,10 +607,14 @@ class Collector:
                         rangeVerifier=status.get("rangeVerifier") if isinstance(status.get("rangeVerifier"), str) and HEXADDR.match(status["rangeVerifier"]) else None)
         loop = sect("loop status", mk_loop, dict(available=False))
         backend = (status or {}).get("backend") or (dep or {}).get("backend") or (rows[0]["backend"] if rows else None)
-        backend = scrub(backend, 20) if backend else None
+        backend = scrub(backend, 20) if isinstance(backend, str) and backend else None
+        kind = sect("backend kind", lambda: global_kind(rows[:50], backend), None)
+        stats = sect("proof stats", lambda: proof_stats(rows), [])
+        hardware = sect("hardware", lambda: hardware_info(status, ev["hardwareIds"] if ev else []), dict(source=None, line="unknown", ids=[]))
         fails = sect("failures", lambda: sorted(ev["fails"], key=lambda f: -f["ts"])[:20] if ev else [], [])
         loops = sect("loop events", lambda: sorted(ev["loops"], key=lambda f: -f["ts"])[:10] if ev else [], [])
-        v = dict(now=now, network=cfg["network"], backend=backend, ownBehind=own_behind, mock=backend == "mock",
+        v = dict(now=now, network=cfg["network"], backend=backend, backendKind=kind, ownBehind=own_behind, mock=kind == "MOCK",
+                 proofStats=stats, hardware=hardware,
                  nodeDashboardPort=cfg["node_dashboard_port"], erigon=bool(cfg["erigon_rpc"]), chain=chain, settled=dict(settle, ts=sts),
                  proven=proven, tip=tip, lag=lag, throughput=thr, loop=loop, inFlight=infl, ranges=rows[:50], failures=fails,
                  loopEvents=loops, stages=list(STAGES), events=dict(available=ev is not None, count=len(rows)),

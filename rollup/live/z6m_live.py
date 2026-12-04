@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 import traceback
+import ipaddress
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,9 +32,30 @@ EVENTS_KEEP_BYTES = 20 << 20
 EVENTS_ROTATE_BYTES = 50 << 20
 LOG_KEEP_FILES = 500
 LOCAL_CHAIN_ID = 31337
+# leaf, fold, wrap s; 0 keeps the job-time watchdog.
+TIMEOUTS = {"mock": (100, 0, 0), "zisk": (1800, 1800, 3600)}
+WITNESS_MARGIN_S = 300
+ZISK_PATH_FLAGS = ("zisk_cli", "zisk_dev_cli", "zisk_host", "leaf_elf", "aggregation_toml", "proving_key",
+                   "proving_key_snark", "keys_json")
+ZISK_TOOL_FLAGS = ("zisk_cli", "zisk_dev_cli", "zisk_host", "aggregation_toml")
+FORWARD = ("tool", "hardwareId", "remoteJob", "prover")
+FORWARD_INT = ("gpu",)
+FORWARD_BOOL = ("localInspect", "real", "resident")
+# remote prover: transport retries and result downloads per job
+REMOTE_MARGIN_S = 300
+BYTES32 = re.compile(r"^0x[0-9a-fA-F]{64}$")
 # Mirrors rollup/driver/chain_defaults.hpp.
 CHAINS = {"chiado": (10200, "http://127.0.0.1:18545", "http://127.0.0.1:18572"),
           "gnosis": (100, "http://127.0.0.1:28545", "http://127.0.0.1:28572")}
+# Node witness dumps: <dir>/<n>.mfbd plus index.jsonl; read only.
+DUMP_DIRS = {"gnosis": os.path.expanduser("~/nodes/gnosis/witness_dump")}
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import settle_poster  # noqa: E402
+import settle_signer  # noqa: E402
+
+LOW_BALANCE_EXIT = 5
+BREAKER_REVERTS, BREAKER_BUMPS = 2, 3
+ADDRESS = re.compile(r"^0x[0-9a-fA-F]{40}$")
 
 
 def iso(t=None):
@@ -93,8 +115,62 @@ class Job:
         self.running, self.done = set(), set()
         self.ms = {}
         self.leaf_steps = {}
+        self.fwd = {}
+        self.leaf_fwd = {}
         self.job_error = self.job_failed_kind = self.run_error = None
         self.durations = {}
+        self.range_id = None  # --range-job: the server's range id
+        self.hashes = {}
+
+
+class DumpTail:
+    """Incremental index.jsonl reader; the last line per block wins."""
+    CHUNK = 8 << 20
+    KEEP = 4096
+
+    def __init__(self, path):
+        self.path = path
+        self.reset(None)
+
+    def reset(self, ident):
+        self.off, self.ident, self.part, self.hashes, self.top = 0, ident, b"", {}, None
+
+    def refresh(self):
+        st = os.stat(self.path)
+        ident = (st.st_dev, st.st_ino)
+        if ident != self.ident or st.st_size < self.off:
+            self.reset(ident)
+        if st.st_size == self.off:
+            return
+        with open(self.path, "rb") as f:
+            f.seek(self.off)
+            while self.off < st.st_size:
+                chunk = f.read(min(self.CHUNK, st.st_size - self.off))
+                if not chunk:
+                    break
+                self.off += len(chunk)
+                lines = (self.part + chunk).split(b"\n")
+                self.part = lines.pop()[-(1 << 20):]
+                for line in lines:
+                    self.apply(line)
+        if len(self.hashes) > 2 * self.KEEP and self.top is not None:
+            self.hashes = {n: h for n, h in self.hashes.items() if n >= self.top - self.KEEP}
+
+    def apply(self, line):
+        try:
+            d = json.loads(line)
+            n = int(d["block"])
+            h = None if d.get("removed") else d["hash"].lower()
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return
+        self.hashes[n] = h
+        if h and (self.top is None or n > self.top):
+            self.top = n
+        elif not h and n == self.top:
+            self.top = max((m for m, x in self.hashes.items() if x and m < n), default=None)
+
+    def head(self):
+        return (self.top, self.hashes[self.top]) if self.top is not None else (None, None)
 
 
 class Loop:
@@ -117,6 +193,10 @@ class Loop:
         self.terminal = None
         self.terminal_hash = None
         self.rv = None
+        self.verifier = None
+        self.verifier_kind = None
+        self.hardware = None
+        self.hardware_mtime = None
         self.poster = None
         self.tip = None
         self.head_hash = None
@@ -141,6 +221,8 @@ class Loop:
         self.reorgs = 0
         self.halted = False
         self.halt_reason = ""
+        self.revert_streak = 0
+        self.settle_bumps = 0
         self.proven_head = None
         self.outage = set()
         self.outage_warn = {}
@@ -155,16 +237,39 @@ class Loop:
         self.pending_seen = None
         self.pending_at = 0.0
         self.dir_start = None
+        self.dump = DumpTail(os.path.join(a.dump_dir, "index.jsonl")) if a.witness_source == "dump" or a.dump_auto else None
+        self.prefeed = None
+        self.dump_ok = True
+        self.ck_roots = collections.OrderedDict()
+        self.terminal_root = None
+        self.settle = None
+        if a.settle_chain != "anvil":
+            self.settle = settle_poster.SettlePoster(
+                a.settle_chain_cfg, a.settle_rpc, a.settle_contract, a.poster_key_file,
+                int(a.settle_max_fee_gwei * 10 ** 9), int(a.settle_max_cost_eth * 10 ** 18),
+                None if a.settle_priority_gwei is None else int(a.settle_priority_gwei * 10 ** 9),
+                int(a.settle_min_balance_eth * 10 ** 18), a.settle_min_balance_submits, a.settle_receipt_timeout_s,
+                a.settle_max_bumps, journal=str(self.live / "settle_journal.json"), tmp_dir=str(self.tmp))
+
+    def settle_chain_id(self):
+        return self.settle.chain_id if self.settle else LOCAL_CHAIN_ID
 
     # ---- events and status ----
     def emit(self, stage, status, rg=None, **kw):
         e = {"v": 1, "ts": iso(), "stage": stage, "status": status, "backend": self.a.backend}
         if rg is not None:
             e.update(range=rg.name, **{"from": rg.f, "to": rg.t}, attempt=rg.attempt)
+            if rg.kind == "range":
+                e.update(self.lag_fields(rg.t))
         e.update(kw)
         with self.emit_lock:
             self.events.write(json.dumps(e, separators=(",", ":")) + "\n")
             self.events.flush()
+
+    def lag_fields(self, t):
+        ts = (self.blocks.get(t) or {}).get("timestamp")
+        return {"tipBlock": self.tip, "rangeEnd": t, "lagBlocks": None if self.tip is None else max(0, self.tip - t),
+                "lagSeconds": round(max(0.0, time.time() - ts), 1) if ts else None}
 
     def loop_event(self, status, **kw):
         self.emit("loop", status, settledTerminal=self.terminal, nextFrom=self.next_from(), pid=os.getpid(), **kw)
@@ -176,14 +281,17 @@ class Loop:
         return sum(d) / len(d) if d else None
 
     def sources(self):
-        if self.a.witness_source in ("node", "dir"):
+        if self.a.witness_source in ("node", "dir", "dump"):
             src = self.a.witness_source
-            return {"tip": src, "hashes": src, "timestamps": "store", "witness": src, "settlement": "anvil"}
-        return {"tip": "erigon", "hashes": "erigon", "timestamps": "store", "witness": "erigon", "settlement": "anvil"}
+            return {"tip": src, "hashes": src, "timestamps": "store", "witness": src, "settlement": self.a.settle_chain}
+        return {"tip": "erigon", "hashes": "erigon", "timestamps": "store", "witness": "erigon",
+                "settlement": self.a.settle_chain}
 
     def witness_url(self):
         if self.a.witness_source == "dir":
             return self.a.witness_dir
+        if self.a.witness_source == "dump":
+            return self.a.dump_dir
         return host_port(self.a.node_url if self.a.witness_source == "node" else self.a.erigon_rpc)
 
     def lags(self):
@@ -196,7 +304,8 @@ class Loop:
         a = self.a
         job = self.job
         in_flight = [] if job is None else [{"range": job.name, "stage": job.stage, "since": iso(job.stage_since),
-                                             "attempt": job.attempt}]
+                                             "attempt": job.attempt, "rangeId": job.range_id,
+                                             "blocksProven": len(job.hashes) if job.range_id else None}]
         pb = self.avg(self.leaf_ms)
         pl, sl = self.lags()
         s = {"v": 1, "updatedAt": iso(), "pid": os.getpid(), "state": self.compute_state(), "backend": a.backend,
@@ -205,7 +314,12 @@ class Loop:
              "chainTip": self.tip, "chainTipTimestamp": self.tip_ts, "nodeHead": self.node_head,
              "settledTerminal": self.terminal, "settledTerminalHash": self.terminal_hash,
              "nextFrom": self.next_from(), "inFlight": in_flight, "rangeVerifier": self.rv,
-             "anvilRpc": a.anvil_rpc, "witnessSource": a.witness_source, "sources": self.sources(),
+             "verifier": self.verifier, "verifierKind": self.verifier_kind, "hardware": self.read_hardware(),
+             "proverUrl": a.prover_url or None, "prover": a.prover if a.backend == "zisk" else "mock",
+             "anvilRpc": None if self.settle else a.anvil_rpc, "witnessSource": a.witness_source, "sources": self.sources(),
+             "settleChain": a.settle_chain, "settleChainId": self.settle_chain_id(),
+             "settleRpcHost": urlparse(a.settle_rpc).hostname if self.settle else None,
+             "settledTerminalStateRoot": self.terminal_root,
              "provenHead": self.proven_head, "provenLag": pl, "settledLag": sl, "reorgs": self.reorgs,
              "pending": None if self.pending is None else self.pending.name, "settleHalted": self.halted, "settleHaltReason": self.halt_reason,
              "perBlockMs": None if pb is None else round(pb),
@@ -213,12 +327,24 @@ class Loop:
              "behind": self.behind, "behindReason": self.behind_reason, "lastError": self.last_error}
         atomic_write(str(self.live / "status.json"), json.dumps(s))
 
+    def read_hardware(self):
+        path = Path(self.store) / "hardware.json"
+        try:
+            mt = path.stat().st_mtime
+            if mt != self.hardware_mtime:
+                with open(path) as f:
+                    hw = json.load(f)
+                self.hardware, self.hardware_mtime = hw if isinstance(hw, dict) else None, mt
+        except (OSError, ValueError):
+            self.hardware, self.hardware_mtime = None, None
+        return self.hardware
+
     def compute_state(self):
         if self.state in ("error", "starting"):
             return self.state
         if self.halted:
             return "settle_halted"
-        src_ok = {"node": self.node_ok, "rpc": self.erigon_ok, "dir": True}[self.a.witness_source]
+        src_ok = {"node": self.node_ok, "rpc": self.erigon_ok, "dir": True, "dump": self.dump_ok}[self.a.witness_source]
         if not src_ok or not self.anvil_ok:
             return "retrying"
         if any(self.attempts.get(k, 0) and v > time.time() for k, v in list(self.retry_at.items())):
@@ -275,7 +401,7 @@ class Loop:
         a = self.a
         if a.witness_source == "dir":
             return self.poll_dir_head()
-        ok = False
+        ok, ck = False, None
         try:
             try:
                 ck = http_json(a.node_url.rstrip("/") + "/checkpoint", timeout=5)
@@ -286,6 +412,7 @@ class Loop:
             self.node_ok = True
             self.mark_outage("node", True)
             self.clear_error("node:")
+            self.note_root(int(ck["head"]), ck["block_hash"], ck.get("state_root"))
             if a.witness_source == "node":
                 self.set_head(int(ck["head"]), ck["block_hash"], ck.get("state_root"))
                 ok = True
@@ -295,6 +422,11 @@ class Loop:
             self.mark_outage("node", False, str(ex))
             if a.witness_source == "node":
                 self.last_error = "node: %s" % ex
+        if a.dump_auto and self.pick_auto_source() == "node" and self.node_ok and ck:
+            self.set_head(int(ck["head"]), ck["block_hash"], ck.get("state_root"))
+            ok = True
+        if a.witness_source == "dump":
+            ok = self.poll_dump_head()
         if a.witness_source == "rpc":
             try:
                 b = rpc(a.erigon_rpc, "eth_getBlockByNumber", ["latest", False])
@@ -309,6 +441,52 @@ class Loop:
                 self.mark_outage("erigon", False, str(ex))
                 self.last_error = "erigon: %s" % ex
         return ok
+
+    def note_root(self, n, h, root):
+        if not root:
+            return
+        self.ck_roots[n] = (h.lower(), root)
+        while len(self.ck_roots) > 256:
+            self.ck_roots.popitem(last=False)
+        hist = list(self.head_history)
+        if any(x[0] == n and x[1] == h.lower() and not x[2] for x in hist):
+            self.head_history.clear()
+            self.head_history.extend((m, hh, root if (m, hh) == (n, h.lower()) and not r else r) for m, hh, r in hist)
+
+    def pick_auto_source(self):
+        """auto: the dump while its head is near the node head."""
+        if self.node_head is None:
+            return self.a.witness_source
+        try:
+            self.dump.refresh()
+            n = self.dump.head()[0]
+        except OSError:
+            n = None
+        # Return at half the lag: no flapping.
+        lag = self.a.dump_max_lag if self.a.witness_source == "dump" else self.a.dump_max_lag // 2
+        want = "dump" if n is not None and self.node_head - n <= lag else "node"
+        if want != self.a.witness_source:
+            self.a.witness_source = want
+            self.loop_event("warning", message="witness source auto: %s (dump head %s, node head %d)" % (want, n, self.node_head))
+        return want
+
+    def poll_dump_head(self):
+        try:
+            self.dump.refresh()
+            n, h = self.dump.head()
+            if n is None:
+                raise RuntimeError("%s has no kept block" % self.dump.path)
+        except Exception as ex:
+            self.dump_ok = False
+            self.mark_outage("dump", False, str(ex))
+            self.last_error = "dump: %s" % ex
+            return False
+        self.dump_ok = True
+        self.mark_outage("dump", True)
+        self.clear_error("dump:")
+        ck = self.ck_roots.get(n)
+        self.set_head(n, h, ck[1] if ck and ck[0] == h else None)
+        return True
 
     def dir_block(self, n):
         try:
@@ -345,7 +523,7 @@ class Loop:
             self.head_seen = int(time.time())
             self.head_history.append((n, h, root))
         self.tip, self.head_hash, self.head_root = n, h, root
-        if self.a.witness_source == "node":
+        if self.a.witness_source in ("node", "dump"):
             known = self.blocks.get(n)
             self.tip_ts = known["timestamp"] if known and known["hash"] == h else self.head_seen
 
@@ -401,6 +579,12 @@ class Loop:
         return p.stdout.strip()
 
     def anvil_guard(self):
+        if self.settle:
+            try:
+                self.settle.chain_guard()
+            except settle_poster.SettleError as ex:
+                raise Fatal(str(ex))
+            return
         host = urlparse(self.a.anvil_rpc).hostname
         if host not in ("127.0.0.1", "localhost", "::1"):
             raise Fatal("refusing: settlement RPC %s is not loopback" % self.a.anvil_rpc)
@@ -409,6 +593,11 @@ class Loop:
             raise Fatal("refusing: settlement RPC chain id is %s, only %d is allowed" % (cid, LOCAL_CHAIN_ID))
 
     def read_terminal(self):
+        if self.settle:
+            n, h, root = self.settle.read_terminal()
+            self.terminal, self.terminal_hash, self.terminal_root = n, h, root
+            self.last_terminal_read = time.time()
+            return n
         n = int(self.cast("call", self.rv, "terminalNumber()(uint64)", "--rpc-url", self.a.anvil_rpc).split()[0])
         h = self.cast("call", self.rv, "terminalHash()(bytes32)", "--rpc-url", self.a.anvil_rpc)
         self.terminal, self.terminal_hash = n, h.lower()
@@ -444,7 +633,7 @@ class Loop:
         self.mark_outage("anvil", True)
         if was_down and not self.halted:
             try:
-                code = self.cast("code", self.rv, "--rpc-url", self.a.anvil_rpc)
+                code = self.settle.code() if self.settle else self.cast("code", self.rv, "--rpc-url", self.a.anvil_rpc)
             except Exception:
                 return
             if code in ("", "0x"):
@@ -453,16 +642,79 @@ class Loop:
     # ---- deployment ----
     def load_keys(self):
         a = self.a
-        vec = json.load(open(a.vectors)) if a.vectors and os.path.isfile(a.vectors) else {}
-        k = vec.get("constants", {}).get("example_keys", {})
-        self.leaf_vk = a.leaf_vk or k.get("leaf_program_vk")
-        self.root_c = a.root_c or k.get("root_c_vadcop_final")
-        self.recurser_vk = a.recurser_vk or k.get("recurser_vk")
+        kj = {}
+        if a.keys_json:
+            try:
+                with open(a.keys_json) as f:
+                    kj = json.load(f)
+            except (OSError, ValueError) as ex:
+                raise Fatal("cannot read --keys-json %s: %s" % (a.keys_json, ex))
+            for flag, key in (("leaf_vk", "leafProgramVK"), ("root_c", "leafRootC"), ("recurser_vk", "recurserVK")):
+                got, mine = kj.get(key), getattr(a, flag)
+                if not (isinstance(got, str) and BYTES32.match(got)):
+                    raise Fatal("keys.json %s is not a bytes32: %r" % (key, got))
+                if mine and mine.lower() != got.lower():
+                    raise Fatal("--%s %s differs from keys.json %s %s" % (flag.replace("_", "-"), mine, key, got))
+            pinned = str(kj.get("leafElfSha256") or "").lower().removeprefix("0x")
+            if pinned and a.leaf_elf:
+                try:
+                    got = sha256_file(a.leaf_elf)
+                except OSError as ex:
+                    raise Fatal("cannot read --leaf-elf %s: %s" % (a.leaf_elf, ex))
+                if got != pinned:
+                    raise Fatal("keys.json leafElfSha256 %s differs from --leaf-elf sha256 %s" % (pinned, got))
+            elif pinned and a.elf_sha256 and pinned != a.elf_sha256.lower().removeprefix("0x"):
+                raise Fatal("keys.json leafElfSha256 %s differs from --elf-sha256 %s" % (pinned, a.elf_sha256))
+        k = {}
+        if a.backend == "mock":
+            vec = {}
+            if a.vectors and os.path.isfile(a.vectors):
+                with open(a.vectors) as f:
+                    vec = json.load(f)
+            k = vec.get("constants", {}).get("example_keys", {})
+        self.leaf_vk = a.leaf_vk or kj.get("leafProgramVK") or k.get("leaf_program_vk")
+        self.root_c = a.root_c or kj.get("leafRootC") or k.get("root_c_vadcop_final")
+        self.recurser_vk = a.recurser_vk or kj.get("recurserVK") or k.get("recurser_vk")
         if not (self.leaf_vk and self.root_c and self.recurser_vk):
+            if a.backend == "zisk":
+                raise Fatal("zisk keys missing: pass --keys-json or --leaf-vk --root-c --recurser-vk")
             raise Fatal("keys missing: pass --leaf-vk --root-c --recurser-vk or --vectors")
 
+    def ensure_settle_chain(self):
+        a, s = self.a, self.settle
+        self.anvil_guard()
+        if s.code() in ("", "0x", None):
+            raise Fatal("no code at --settle-contract %s on chain %d" % (s.contract, s.chain_id))
+        info = s.contract_info()
+        if info["chainId"] != a.chain_id:
+            raise Fatal("contract %s is for source chain %d, the config says %d" % (s.contract, info["chainId"], a.chain_id))
+        if not info["proofSystem"].startswith("zisk"):
+            raise Fatal("contract %s has proofSystem %r, not zisk" % (s.contract, info["proofSystem"]))
+        for k, mine in (("leafProgramVK", self.leaf_vk), ("leafRootC", self.root_c), ("recurserVK", self.recurser_vk)):
+            if info[k] != mine.lower():
+                raise Fatal("contract %s %s %s differs from the loop's %s" % (s.contract, k, info[k], mine))
+        try:
+            self.poster = s.address()
+        except settle_poster.SettleError as ex:
+            raise Fatal("poster key: %s" % ex)
+        if info["poster"] != self.poster:
+            raise Fatal("contract poster %s is not the key file's address %s" % (info["poster"], self.poster))
+        self.rv, self.verifier, self.verifier_kind = s.contract, info["verifier"], info["proofSystem"]
+        atomic_write(str(self.live / "deployment.json"), json.dumps({
+            "chainId": s.chain_id, "settleChain": s.name, "rangeVerifier": self.rv, "verifier": self.verifier,
+            "verifierKind": self.verifier_kind, "poster": self.poster, "chain": a.chain, "sourceChainId": a.chain_id,
+            "settlementChainId": s.chain_id, "backend": a.backend, "checkedAt": iso()}))
+        self.loop_event("deployed", message="settling on %s (%d) contract %s, poster %s" % (
+            s.name, s.chain_id, self.rv, self.poster), chain=s.name, chainId=s.chain_id, contract=self.rv)
+
     def ensure_deployment(self):
+        self.ensure_contracts()
+        self.load_breaker()
+
+    def ensure_contracts(self):
         a = self.a
+        if self.settle:
+            return self.ensure_settle_chain()
         dep = self.live / "deployment.json"
         self.anvil_guard()
         self.poster = json.loads(self.cast("rpc", "--rpc-url", a.anvil_rpc, "eth_accounts"))[0]
@@ -475,22 +727,60 @@ class Loop:
                 raise Fatal("deployment.json is for chain %s (%s) but the config says %s (%s); run reset_anchor.sh" % (
                     d.get("chain"), d.get("sourceChainId"), a.chain, a.chain_id))
             self.rv = d["rangeVerifier"]
+            self.verifier = d.get("verifier") or d.get("mockVerifier")
+            self.verifier_kind = d.get("verifierKind") or ("mock" if a.backend == "mock" else None)
             code = self.cast("code", self.rv, "--rpc-url", a.anvil_rpc)
             if code in ("", "0x"):
                 raise Fatal("deployment.json names %s but anvil has no code there; run reset_anchor.sh" % self.rv)
+            if a.backend == "zisk":
+                if self.verifier_kind == "mock" or not self.verifier:
+                    raise Fatal("deployment.json verifier is %s (%s); zisk needs the real verifier, run reset_anchor.sh" % (
+                        self.verifier, self.verifier_kind))
+                self.require_real_verifier(self.verifier)
+                self.require_real_verifier(self.rv)
+                self.verifier_kind = self.verifier_kind or "zisk"
             return
         want = (self.tip or 0) - a.settle_depth
         seen = [h for h in self.head_history if want - 3 <= h[0] <= want and h[2]]
         if not seen:
             raise RuntimeError("waiting for the head to advance %d blocks (anchor)" % a.settle_depth)
         anchor, ahash, aroot = seen[-1]
+        if a.deploy_verifier == "zisk":
+            rv, verifier, kind, extra = self.deploy_zisk(anchor, ahash, aroot)
+        else:
+            rv, verifier, kind, extra = self.deploy_forge(anchor, ahash, aroot)
+        self.rv, self.verifier, self.verifier_kind = rv, verifier, kind
+        if a.backend == "zisk":
+            self.require_real_verifier(rv)
+        if self.read_terminal() != anchor:
+            raise Fatal("deployed terminalNumber %s != anchor %d" % (self.terminal, anchor))
+        atomic_write(str(dep), json.dumps(dict({
+            "chainId": LOCAL_CHAIN_ID, "rpc": a.anvil_rpc, "rangeVerifier": self.rv, "verifier": verifier,
+            "verifierKind": kind, "anchor": {"number": anchor, "hash": ahash, "stateRoot": aroot},
+            "deployedAt": iso(), "backend": a.backend, "chain": a.chain, "settlementChainId": LOCAL_CHAIN_ID,
+            "sourceChainId": a.chain_id}, **extra)))
+        self.loop_event("deployed", message="range verifier %s (verifier %s, %s) anchored at block %d" % (
+            self.rv, verifier, kind, anchor))
+
+    def require_real_verifier(self, addr):
+        try:
+            ps = bytes32_str(self.cast("call", addr, "proofSystem()(bytes32)", "--rpc-url", self.a.anvil_rpc))
+        except RuntimeError as ex:
+            raise Fatal("cannot read proofSystem of %s: %s" % (addr, ex))
+        if not ps.startswith("zisk"):
+            raise Fatal("verifier %s has proofSystem %r, not zisk; --backend zisk needs the real verifier" % (addr, ps))
+
+    def deploy_forge(self, anchor, ahash, aroot):
+        a = self.a
+        if a.backend != "mock":
+            if not a.verifier_address:
+                raise Fatal("--verifier-address is required for backend %s" % a.backend)
+            self.require_real_verifier(a.verifier_address)
         env = dict(os.environ, POSTER=self.poster, LEAF_VK=self.leaf_vk, LEAF_ROOTC=self.root_c,
                    RECURSER_VK=self.recurser_vk, CHAIN_ID=str(a.chain_id), ANCHOR_NUMBER=str(anchor),
                    ANCHOR_HASH=ahash, ANCHOR_STATE_ROOT=aroot,
                    FOUNDRY_BROADCAST=str(self.logs / "broadcast"), TMPDIR=str(self.tmp))
         if a.backend != "mock":
-            if not a.verifier_address:
-                raise Fatal("--verifier-address is required for backend %s" % a.backend)
             env["VERIFIER"] = a.verifier_address
         p = subprocess.run(["forge", "script", "script/DeployAndSubmit.s.sol:DeployAndSubmit", "--rpc-url", a.anvil_rpc,
                             "--broadcast", "--unlocked", "--sender", self.poster], cwd=a.contracts_dir, env=env,
@@ -502,15 +792,27 @@ class Loop:
         m_v = re.search(r"^\s*VERIFIER=(0x[0-9a-fA-F]{40})", p.stdout, re.M)
         if not (m_rv and m_v):
             raise RuntimeError("deploy output has no RANGE_VERIFIER")
-        self.rv = m_rv.group(1)
-        if self.read_terminal() != anchor:
-            raise Fatal("deployed terminalNumber %s != anchor %d" % (self.terminal, anchor))
-        atomic_write(str(dep), json.dumps({
-            "chainId": LOCAL_CHAIN_ID, "rpc": a.anvil_rpc, "rangeVerifier": self.rv, "mockVerifier": m_v.group(1),
-            "anchor": {"number": anchor, "hash": ahash, "stateRoot": aroot},
-            "deployedAt": iso(), "backend": a.backend, "chain": a.chain, "settlementChainId": LOCAL_CHAIN_ID,
-            "sourceChainId": a.chain_id}))
-        self.loop_event("deployed", message="range verifier %s anchored at block %d" % (self.rv, anchor))
+        return m_rv.group(1), m_v.group(1), "mock" if a.backend == "mock" else "zisk", {}
+
+    def deploy_zisk(self, anchor, ahash, aroot):
+        a = self.a
+        out = self.logs / "zisk_deployment.json"
+        cmd = [a.deploy_script, "--rpc-url", a.anvil_rpc, "--keys-json", a.keys_json, "--out", str(out),
+               "--anchor-number", str(anchor), "--anchor-hash", ahash, "--anchor-state-root", aroot,
+               "--chain-id", str(a.chain_id), "--poster", self.poster, "--sender", self.poster, "--kind", "zisk"]
+        p = subprocess.run(cmd, env=dict(os.environ, TMPDIR=str(self.tmp)), capture_output=True, text=True, timeout=900)
+        (self.logs / "deploy.log").write_text(p.stdout + p.stderr)
+        if p.returncode != 0:
+            raise RuntimeError("deploy_zisk_verifier.sh failed: %s" % last_line(p.stderr or p.stdout))
+        try:
+            with open(out) as f:
+                d = json.load(f)
+            rv, verifier, kind = d["rangeVerifier"], d["verifier"], d["verifierKind"]
+        except (OSError, ValueError, KeyError) as ex:
+            raise RuntimeError("deploy_zisk_verifier.sh output %s unreadable: %s" % (out, ex))
+        if kind == "mock":
+            raise Fatal("deploy_zisk_verifier.sh deployed the mock verifier")
+        return rv, verifier, kind, {"ziskVerifier": d.get("ziskVerifier")}
 
     # ---- store helpers ----
     def chain_dir(self):
@@ -523,7 +825,7 @@ class Loop:
             return {}
 
     def wbytes(self, f):
-        return int(f.get("mfbdBytes" if self.a.witness_source == "node" else "witnessBytes") or 0)
+        return int(f.get("mfbdBytes" if self.a.witness_source in ("node", "dump") else "witnessBytes") or 0)
 
     def safe_rmtree(self, p):
         rp, root = os.path.realpath(str(p)), os.path.realpath(self.stores_root)
@@ -557,25 +859,14 @@ class Loop:
         job = Job(kind, f, t, self.attempts[key], self.store)
         evf = Path(self.store) / "events.jsonl"
         job.ev_pos = evf.stat().st_size if evf.exists() else 0
-        cmd = ["nice", "-n", "10", a.driver, "--chain", a.chain, "--from", str(f), "--to", str(t),
-               "--store", self.store, "--leaf-cmd", a.leaf_cmd, "--backend", a.backend,
-               "--leaf-vk", self.leaf_vk, "--root-c", self.root_c, "--recurser-vk", self.recurser_vk,
-               "--witness-source", a.witness_source, "--leaf-timeout", str(a.leaf_timeout_s)]
-        if a.witness_source == "node":
-            cmd += ["--node", a.node_url]
-        elif a.witness_source == "dir":
-            cmd += ["--witness-dir", a.witness_dir]
-        else:
-            cmd += ["--rpc", a.erigon_rpc, "--rpc-concurrency", str(a.rpc_concurrency)]
-        if a.witness_generator:
-            cmd += ["--witness-generator", a.witness_generator]
+        cmd = self.driver_cmd(f, t, kind)
         env = dict(os.environ, TMPDIR=str(self.tmp))
         if a.elf:
             env["Z6M_ZISK_ELF"] = a.elf
             env["Z6M_ZISK_ELF_SHA256"] = a.elf_sha256.lower() if a.elf_sha256 else self.elf_full_sha()
         if a.ziskemu:
             env["ZISKEMU"] = a.ziskemu
-        job.hashes = {n: (self.blocks.get(n) or {}).get("hash") for n in range(f, t + 1)} if kind == "range" else {}
+        job.hashes = {n: (self.blocks.get(n) or {}).get("hash") for n in range(f, t + 1)} if kind == "range" and not a.range_job else {}
         job.log = self.logs / ("%s.%s.attempt%d.log" % (kind, job.name, job.attempt))
         lf = open(job.log, "w")
         job.proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, env=env, start_new_session=True)
@@ -586,6 +877,65 @@ class Loop:
         else:
             self.emit("witness", "running", job)
             job.running.add("witness")
+
+    def driver_cmd(self, f, t, kind="range"):
+        a = self.a
+        cmd = ["nice", "-n", "10", a.driver, "--chain", a.chain, "--from", str(f), "--to", str(t),
+               "--store", self.store, "--leaf-cmd", a.leaf_cmd, "--backend", a.backend,
+               "--leaf-vk", self.leaf_vk, "--root-c", self.root_c, "--recurser-vk", self.recurser_vk,
+               "--witness-source", "dir" if a.witness_source == "dump" else a.witness_source,
+               "--leaf-timeout", str(a.leaf_timeout_s)]
+        if kind == "block":
+            cmd += ["--stop-after", "leaf"]
+        if a.witness_source == "node":
+            cmd += ["--node", a.node_url]
+        elif a.witness_source == "dump":
+            cmd += ["--witness-dir", a.dump_dir, "--node", a.node_url, "--rpc-concurrency", str(a.rpc_concurrency)]
+        elif a.witness_source == "dir":
+            cmd += ["--witness-dir", a.witness_dir]
+        else:
+            cmd += ["--rpc", a.erigon_rpc, "--rpc-concurrency", str(a.rpc_concurrency)]
+        if a.witness_generator:
+            cmd += ["--witness-generator", a.witness_generator]
+        if a.backend == "zisk":
+            for k in ZISK_PATH_FLAGS:
+                if getattr(a, k):
+                    cmd += ["--" + k.replace("_", "-"), getattr(a, k)]
+            if a.gpu:
+                cmd.append("--gpu")
+            cmd += ["--zisk-timeout-s", str(a.zisk_timeout_s)]
+            if a.prover_url:
+                cmd += ["--prover-url", a.prover_url, "--prover-poll-ms", str(a.prover_poll_ms), "--prover", a.prover]
+                if a.prover_url_allow_remote:
+                    cmd.append("--prover-url-allow-remote")
+                if a.remote_no_local_inspect:
+                    cmd.append("--remote-no-local-inspect")
+                if a.range_job and kind == "range":
+                    cmd.append("--range-job")
+        return cmd
+
+    def watchdog_s(self, job):
+        a = self.a
+        if a.watchdog_s:
+            return float(a.watchdog_s)
+        n = job.t - job.f + 1
+        if a.range_job and job.kind == "range":
+            # Blocks arrive meanwhile; ZisK timeout per job.
+            z = a.zisk_timeout_s + REMOTE_MARGIN_S
+            return float(WITNESS_MARGIN_S + n * (a.leaf_timeout_s + (self.block_time or 10)) + (2 * n + 1) * z)
+        if a.fold_timeout_s or a.wrap_timeout_s:
+            z = a.zisk_timeout_s if a.backend == "zisk" else 0
+            remote = bool(z and a.prover_url)
+            if remote:
+                z += REMOTE_MARGIN_S
+            # remote fold and wrap each run a verify job too
+            per = 2 if remote else 1
+            leaf = a.leaf_timeout_s + z
+            if job.kind == "block":
+                return float(WITNESS_MARGIN_S + leaf)
+            return float(WITNESS_MARGIN_S + n * leaf + (n - 1) * max(a.fold_timeout_s, per * z) +
+                         max(a.wrap_timeout_s, per * z) + z)
+        return max(120.0, 10 * (self.avg(self.job_ms) or 1500) / 1000.0 * n)
 
     def elf_full_sha(self):
         if not hasattr(self, "_elf_full"):
@@ -616,6 +966,14 @@ class Loop:
         kind, res = e.get("kind"), e.get("result")
         if e.get("event") == "warning":
             return
+        if e.get("rangeId") and job.range_id is None:
+            job.range_id = e["rangeId"]
+        if kind == "range" and self.a.range_job:
+            if res == "open":
+                self.emit("range", "open", job, rangeId=e.get("rangeId"))
+            return
+        if kind == "leaf" and res in ("done", "skipped") and self.a.range_job and job.kind == "range":
+            self.range_block(job, e)
         if kind == "run":
             if res == "stopped":
                 job.run_error = e.get("error")
@@ -633,6 +991,7 @@ class Loop:
                 job.ms[kind] = job.ms.get(kind, 0) + e.get("durationMs", 0)
             if kind == "leaf" and e.get("steps") is not None:
                 job.leaf_steps[e.get("block")] = e["steps"]
+            self.collect_forward(job, kind, res, e)
             if job.kind == "block":
                 nxt = STAGES[min(STAGES.index(kind) + 1, len(STAGES) - 1)]
                 job.stage, job.stage_since = nxt, time.time()
@@ -643,6 +1002,132 @@ class Loop:
                 self.emit(kind, "failed", job, durationMs=e.get("durationMs", 0), error=job.job_error)
         elif res == "interrupted":
             job.job_failed_kind = job.job_failed_kind or kind
+
+    def range_block(self, job, e):
+        """--range-job: a block proof of the running range, as block_finished records a tip block."""
+        n = as_int(e.get("block"))
+        if n is None:
+            return
+        f = self.facts(n)
+        if f.get("number") != n or not f.get("hash"):
+            return
+        h = f["hash"].lower()
+        job.hashes[n] = h
+        rec = {"hash": h, "parentHash": f.get("parentHash", "").lower(), "timestamp": int(f.get("timestamp") or 0),
+               "txs": int(f.get("txCount") or 0), "gasUsed": int(f.get("gasUsed") or 0), "steps": e.get("steps"),
+               "startedAt": job.started, "provenAt": time.time(), "witnessBytes": self.wbytes(f),
+               "leafMs": as_int(e.get("durationMs")) or 0}
+        self.blocks[n] = rec
+        self.emit("block", "proven", block=n, hash=h, txs=rec["txs"], gasUsed=rec["gasUsed"], steps=rec["steps"],
+                  rangeId=e.get("rangeId"), gpu=e.get("gpu"), proveMs=e.get("proveMs"), skipped=e.get("result") == "skipped",
+                  rangeProgress="%d/%d" % (len([m for m in range(job.f, job.t + 1) if m in job.hashes]), job.t - job.f + 1))
+
+    def range_chain_ok(self, job):
+        """--range-job settle check: the range's blocks link up and match the canonical hashes seen."""
+        nums = range(job.f, job.t + 1)
+        if any(n not in self.blocks or self.blocks[n]["hash"] != job.hashes.get(n) for n in nums):
+            return False
+        if any(self.blocks[n]["parentHash"] != self.blocks[n - 1]["hash"] for n in nums if n > job.f):
+            return False
+        if self.tip is None or self.tip - self.a.settle_depth < job.t:
+            return False
+        return self.canonical_hash(job.t) == self.blocks[job.t]["hash"]
+
+    def prefeed_next(self, job):
+        """--range-job, dump source: open the next range and PUT its blocks while this one wraps."""
+        a = self.a
+        if self.dump is None or job.counts["leaf"] < self.expected(job, "leaf"):
+            return
+        nf, nt = job.t + 1, job.t + a.range_size
+        st = self.prefeed
+        if st is None or st["f"] != nf:
+            st = self.prefeed = {"f": nf, "id": None, "put": set(), "failed": False}
+        if st["failed"]:
+            return
+        try:
+            if st["id"] is None:
+                h = http_json(a.prover_url.rstrip("/") + "/v1/health", timeout=10)
+                pv = next((x for x in h.get("provers", []) if x.get("name") == a.prover), None)
+                if not pv:
+                    raise RuntimeError("the server does not serve prover %s" % a.prover)
+                body = {"chainId": a.chain_id, "first": nf, "size": a.range_size, "elfSha256": h.get("leafElfSha256"),
+                        "keysFingerprint": pv.get("keysFingerprint"), "prover": a.prover}
+                st["id"] = http_json(a.prover_url.rstrip("/") + "/v1/range", body, timeout=10)["rangeId"]
+                self.emit("range", "prefeed", rangeId=st["id"], range="%d-%d" % (nf, nt), **{"from": nf, "to": nt})
+            for n in range(nf, nt + 1):
+                if n in st["put"]:
+                    continue
+                hh = self.dump.hashes.get(n)
+                path = os.path.join(a.dump_dir, "%d.mfbd" % n)
+                if not hh or not os.path.isfile(path):
+                    return
+                with open(path, "rb") as fh:
+                    data = fh.read()
+                req = urllib.request.Request("%s/v1/range/%s/block/%d" % (a.prover_url.rstrip("/"), st["id"], n), data=data,
+                                             method="PUT", headers={"Content-Type": "application/octet-stream", "X-Block-Hash": hh})
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    r.read()
+                st["put"].add(n)
+                return  # one block per tick
+        except Exception as ex:
+            st["failed"] = True
+            self.rate_warn("prefeed", "next range %d-%d not fed ahead: %s" % (nf, nt, ex), every=60)
+
+    def collect_forward(self, job, kind, res, e):
+        fw = job.fwd.setdefault(kind, {})
+        got = {k: e[k] for k in ("backend",) + FORWARD if isinstance(e.get(k), str) and e[k]}
+        got.update({k: e[k] for k in FORWARD_INT if as_int(e.get(k)) is not None})
+        got.update({k: e[k] for k in FORWARD_BOOL if isinstance(e.get(k), bool)})
+        if isinstance(e.get("remoteStageMs"), dict):
+            got["remoteStageMs"] = {k: v for k, v in e["remoteStageMs"].items() if as_int(v) is not None}
+        for k in ("proveMs", "proofBytes"):
+            v = as_int(e.get(k))
+            if v is not None and (res == "done" or (res == "skipped" and k == "proofBytes")):
+                got[k] = v
+        if "proveMs" in got:
+            got["proveMs"] += fw.get("proveMs", 0)
+        fw.update(got)
+        if kind == "leaf" and res in ("done", "skipped") and as_int(e.get("block")) is not None:
+            one = dict(got)
+            if res == "done" and "proveMs" in one:
+                one["proveMs"] = as_int(e.get("proveMs"))
+            if res == "skipped":
+                one = dict(job.leaf_fwd.get(as_int(e["block"]), {}), **one)
+            job.leaf_fwd[as_int(e["block"])] = one
+
+    def wrap_tags(self, job):
+        return {k: v for k, v in job.fwd.get("wrap", {}).items() if k in FORWARD + FORWARD_INT + FORWARD_BOOL}
+
+    def forwarded(self, job, k):
+        if k == "calldata":
+            return dict(self.wrap_tags(job), **job.fwd.get(k, {}))
+        if k != "leaf":
+            return dict(job.fwd.get(k, {}))
+        keep = ("backend", "proofBytes") + FORWARD + FORWARD_INT + FORWARD_BOOL
+        out = {kk: v for kk, v in job.fwd.get("leaf", {}).items() if kk in keep}
+        ms, jobs, stage_ms, inspected = [], [], {}, []
+        for n in range(job.f, job.t + 1):
+            one = dict((self.blocks.get(n) or {}).get("leafFwd") or {})
+            one.update(job.leaf_fwd.get(n, {}))
+            out.update({kk: v for kk, v in one.items() if kk not in ("proveMs", "remoteStageMs")})
+            if one.get("proveMs") is not None:
+                ms.append(one["proveMs"])
+            if one.get("remoteJob"):
+                jobs.append(one["remoteJob"])
+            if isinstance(one.get("localInspect"), bool):
+                inspected.append(one["localInspect"])
+            for kk, v in (one.get("remoteStageMs") or {}).items():
+                stage_ms[kk] = stage_ms.get(kk, 0) + v
+        if ms:
+            out["proveMs"] = sum(ms)
+        if stage_ms:
+            out["remoteStageMs"] = stage_ms
+        if inspected:
+            out["localInspect"] = all(inspected)
+        if len(jobs) > 1:
+            out.pop("remoteJob", None)
+            out["remoteJobs"] = jobs
+        return out
 
     def expected(self, job, kind):
         n = job.t - job.f + 1
@@ -695,6 +1180,7 @@ class Loop:
                 extra = {"calldataBytes": os.path.getsize(self.calldata_path(job))}
             except OSError:
                 extra = {"calldataBytes": None}
+        extra.update(self.forwarded(job, k))
         self.emit(k, "done", job, durationMs=d, **extra)
 
     def calldata_path(self, job):
@@ -709,9 +1195,11 @@ class Loop:
     def check_job(self):
         job = self.job
         self.poll_events(job)
+        if self.a.range_job and job.kind == "range":
+            self.prefeed_next(job)
         rc = job.proc.poll()
         if rc is None:
-            limit = max(120.0, 10 * (self.avg(self.job_ms) or 1500) / 1000.0 * (job.t - job.f + 1))
+            limit = self.watchdog_s(job)
             if time.time() - job.started > limit:
                 self.kill_job()
                 self.job = None
@@ -740,7 +1228,7 @@ class Loop:
                "timestamp": int(f.get("timestamp") or 0), "txs": int(f.get("txCount") or 0),
                "gasUsed": int(f.get("gasUsed") or 0), "steps": steps, "startedAt": job.started,
                "provenAt": time.time(), "witnessMs": job.ms.get("witness", 0), "leafMs": job.ms.get("leaf", 0),
-               "witnessBytes": self.wbytes(f)}
+               "witnessBytes": self.wbytes(f), "leafFwd": job.leaf_fwd.get(n, {})}
         self.attempts.pop(("block", n), None)
         self.retry_at.pop(("block", n), None)
         self.clear_error("block ")
@@ -751,7 +1239,7 @@ class Loop:
         self.ts_samples.append((n, rec["timestamp"]))
         self.measure_block_time()
         self.emit("block", "proven", block=n, hash=rec["hash"], txs=rec["txs"], gasUsed=rec["gasUsed"], steps=steps,
-                  durationMs=wall, attempt=job.attempt)
+                  durationMs=wall, attempt=job.attempt, **rec["leafFwd"])
         self.verify_links(n)
 
     def verify_links(self, n):
@@ -773,14 +1261,32 @@ class Loop:
         self.attempts.pop(("block", n), None)
         self.retry_at.pop(("block", n), None)
 
+    def running_on(self, n):
+        """A driver is working on block n: its store files must stay (a range job holds all of its blocks)."""
+        j = self.job
+        if j is None:
+            return False
+        if j.kind == "block" or not self.a.range_job:
+            return j.kind == "block" and j.f == n
+        return j.f <= n <= j.t
+
     def check_reorgs(self):
+        if self.dump is not None:
+            for n, b in list(self.blocks.items()):
+                h = self.dump.hashes.get(n)
+                if h and h != b["hash"] and not self.running_on(n):
+                    self.replace(n, h)
         if self.tip is not None and self.head_hash:
             b = self.blocks.get(self.tip)
-            if b and b["hash"] != self.head_hash and not (self.job and self.job.kind == "block" and self.job.f == self.tip):
+            if b and b["hash"] != self.head_hash and not self.running_on(self.tip):
                 self.replace(self.tip, self.head_hash)
-        if self.terminal is not None and not self.halted:
-            nxt = self.blocks.get(self.terminal + 1)
-            if nxt and nxt["parentHash"] and self.terminal_hash and nxt["parentHash"] != self.terminal_hash:
+        if self.terminal is not None and not self.halted and self.terminal_conflict():
+            try:
+                self.read_terminal()
+            except Exception:
+                pass
+            nxt = self.terminal_conflict()
+            if nxt and not self.halted:
                 self.halt("block %d names parent %s but the contract terminal %d has hash %s" % (
                     self.terminal + 1, nxt["parentHash"], self.terminal, self.terminal_hash))
         h = self.terminal
@@ -789,6 +1295,12 @@ class Loop:
             while ph + 1 in self.blocks:
                 ph += 1
         self.proven_head = ph
+
+    def terminal_conflict(self):
+        nxt = self.blocks.get(self.terminal + 1) if self.terminal is not None else None
+        if nxt and nxt["parentHash"] and self.terminal_hash and nxt["parentHash"] != self.terminal_hash:
+            return nxt
+        return None
 
     def chain_verified(self, t):
         if self.tip is None or self.tip < t:
@@ -801,18 +1313,110 @@ class Loop:
 
     def halt(self, reason):
         self.halted, self.halt_reason = True, reason
-        self.loop_event("warning", message="settlement halted: %s. Tip proving continues; recover with reset_anchor.sh" % reason)
+        self.save_breaker()
+        self.loop_event("warning", message="settlement halted: %s. Tip proving continues; on anvil recover with reset_anchor.sh, on a public chain deploy a new contract" % reason)
+
+    def breaker_key(self):
+        """Breaker state is per contract set."""
+        if not self.rv:
+            return None
+        return "%d:%s:%s" % (self.settle_chain_id(), self.rv.lower(), (self.verifier or "").lower())
+
+    def load_breaker(self):
+        key, path = self.breaker_key(), self.live / "settle_breaker.json"
+        if key is None or not path.exists():
+            return
+        try:
+            st = json.loads(path.read_text()).get(key) or {}
+            streak, bumps = int(st.get("revertStreak") or 0), int(st.get("bumps") or 0)
+        except (OSError, ValueError, TypeError, AttributeError) as ex:
+            return self.halt("%s is unreadable (%s)" % (path, ex))
+        self.revert_streak, self.settle_bumps = streak, bumps
+        if st.get("halted") and not self.halted:
+            self.halted, self.halt_reason = True, st.get("haltReason") or "halted"
+            self.loop_event("warning", message="settlement halted before a restart: %s. On anvil recover with reset_anchor.sh, on a public chain deploy a new contract" % self.halt_reason)
+
+    def save_breaker(self):
+        key, path = self.breaker_key(), self.live / "settle_breaker.json"
+        if key is None:
+            return
+        try:
+            data = json.loads(path.read_text()) if path.exists() else {}
+        except (OSError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data[key] = {"revertStreak": self.revert_streak, "bumps": self.settle_bumps, "halted": self.halted,
+                     "haltReason": self.halt_reason, "updatedAt": iso()}
+        atomic_write(str(path), json.dumps(data))
 
     # ---- scheduling ----
     def next_job(self, now):
         a = self.a
         if self.tip is None or self.terminal is None or self.proven_head is None:
             return
+        if a.range_job:
+            return self.next_range_job(now)
+        # Settlement first: tip proving behind the chain must not starve it.
+        if self.pending is not None:
+            seen = (self.tip, self.head_hash, self.proven_head)
+            if seen != self.pending_seen or now - self.pending_at >= 3:
+                self.pending_seen, self.pending_at = seen, now
+                return self.settle_job(self.pending)
+        elif not self.halted:
+            r = self.ready_range(now)
+            if r is not None:
+                return self.start_job("range", *r)
         n = self.proven_head + 1
         if len(self.blocks) >= MAX_UNSETTLED:
             self.rate_warn("backlog", "%d unsettled blocks cached; tip proving paused until settlement resumes" % len(self.blocks))
         elif n <= self.tip and self.retry_at.get(("block", n), 0) <= now:
-            return self.start_job("block", n, n)
+            self.start_job("block", n, n)
+
+    def ready_range(self, now):
+        a = self.a
+        f = self.terminal + 1
+        t = min(self.proven_head, self.tip - a.settle_depth, f + a.range_size - 1)
+        if t < f:
+            return None
+        if t < f + a.range_size - 1 and now - self.blocks[f]["provenAt"] < a.settle_max_wait_s:
+            return None
+        if self.retry_at.get(("range", f), 0) > now:
+            return None
+        if any(self.blocks[m]["parentHash"] != self.blocks[m - 1]["hash"] for m in range(f + 1, t + 1)):
+            return None
+        if not (self.chain_verified(t) or self.canonical_hash(t) == self.blocks[t]["hash"]):
+            return None
+        return f, t
+
+    def settle_ready(self, job):
+        """The range is on the chain: linked to the proven tip, or its end matches the source while proving lags."""
+        if self.a.range_job:
+            return self.range_chain_ok(job)
+        t = job.t
+        if self.chain_verified(t):
+            return True
+        if self.tip is None or self.tip - self.a.settle_depth < t or t not in self.blocks:
+            return False
+        if any(self.blocks[m]["parentHash"] != self.blocks[m - 1]["hash"] for m in range(job.f + 1, t + 1)):
+            return False
+        return self.canonical_hash(t) == self.blocks[t]["hash"]
+
+    def canonical_hash(self, n):
+        """Hash of block n on the source's chain, for a range below an unproven tip; None if unknown."""
+        a = self.a
+        if self.dump is not None:
+            return self.dump.hashes.get(n)
+        if a.witness_source == "dir":
+            b = self.dir_block(n)
+            return b.get("hash") if isinstance(b, dict) else None
+        try:
+            return rpc(a.erigon_rpc, "eth_getBlockByNumber", [hex(n), False])["hash"]
+        except Exception:
+            return None
+
+    def next_range_job(self, now):
+        """--range-job: one driver per range, started when its first block exists; no per-block runs."""
         if self.pending is not None:
             seen = (self.tip, self.head_hash, self.proven_head)
             if seen != self.pending_seen or now - self.pending_at >= 3:
@@ -822,18 +1426,9 @@ class Loop:
         if self.halted:
             return
         f = self.terminal + 1
-        t = min(self.proven_head, self.tip - a.settle_depth, f + a.range_size - 1)
-        if t < f:
+        if self.tip < f or self.retry_at.get(("range", f), 0) > now:
             return
-        if t < f + a.range_size - 1 and now - self.blocks[f]["provenAt"] < a.settle_max_wait_s:
-            return
-        if self.retry_at.get(("range", f), 0) > now:
-            return
-        if not self.chain_verified(t):
-            return
-        if any(self.blocks[m]["parentHash"] != self.blocks[m - 1]["hash"] for m in range(f + 1, t + 1)):
-            return
-        self.start_job("range", f, t)
+        self.start_job("range", f, f + self.a.range_size - 1)
 
     def fail_job(self, job, rc, error=None):
         err = error or job.job_error or job.run_error or last_line(read_tail(job.log)) or ("driver exit %s" % rc)
@@ -877,6 +1472,9 @@ class Loop:
             self.set_anvil(False, str(ex))
             return self.fail_job(job, "settle", error=str(ex))
         if term >= job.t:
+            if term == job.t and str(self.terminal_hash).lower() != str(job.hashes.get(job.t)).lower() and self.terminal_hash_confirmed(job):
+                return self.settle_halted(job, "contract terminal %d has hash %s, this range ends at %s" % (
+                    term, self.terminal_hash, job.hashes.get(job.t)))
             return self.finish_range(job, None, "already settled")
         if term != job.f - 1:
             return self.drop_range(job, "contract terminal %d does not match the range" % term)
@@ -887,9 +1485,13 @@ class Loop:
             self.pending = job
             self.rate_warn("reread", "range %s waits to settle: the chain head could not be re-read" % job.name, every=60)
             return
-        if not self.chain_verified(job.t):
+        if not self.settle_ready(job):
             self.pending = job
             return
+        tags = self.wrap_tags(job)
+        if self.settle_chain_id() != LOCAL_CHAIN_ID and (tags.get("real") is False or "fake" in str(tags.get("tool") or "")):
+            return self.fail_job(job, "settle", error="refusing to settle a fake wrap (real=%s, tool=%s) on chain %d" % (
+                tags.get("real"), tags.get("tool"), self.settle_chain_id()))
         t0 = time.time()
         job.stage, job.stage_since = "settle", t0
         self.emit("settle", "running", job)
@@ -898,33 +1500,107 @@ class Loop:
             if cd["publicValues"][2 + 2 * 92: 2 + 2 * 124].lower() != self.blocks[job.t]["hash"][2:]:
                 raise RuntimeError("calldata terminal hash differs from the proven block %d" % job.t)
             proof = "0x" + "".join(str(w)[2:] if str(w).startswith("0x") else str(w) for w in cd["proof"])
-            out = subprocess.run(["cast", "send", self.rv, SETTLE_SIG, cd["publicValues"], proof,
-                                  "true" if cd["isAggregate"] else "false", "--from", self.poster, "--unlocked",
-                                  "--rpc-url", a.anvil_rpc, "--json"], capture_output=True, text=True, timeout=120)
-            (self.logs / ("%s.settle.attempt%d.json" % (job.name, job.attempt))).write_text(out.stdout)
-            (self.logs / ("%s.settle.attempt%d.err" % (job.name, job.attempt))).write_text(out.stderr)
-            if out.returncode != 0:
-                raise RuntimeError(last_line(out.stderr) or "cast send failed")
-            rc = json.loads(out.stdout)
-            if rc.get("status") not in ("0x1", 1, "1"):
-                raise RuntimeError("settle transaction reverted: %s" % rc.get("transactionHash"))
+            read_ms = int((time.time() - t0) * 1000)
+            if self.settle:
+                rc = self.settle.submit(cd["publicValues"], proof, cd["isAggregate"], job.name)
+                rc["calldataMs"] = read_ms + (rc.get("calldataMs") or 0)
+                (self.logs / ("%s.settle.attempt%d.json" % (job.name, job.attempt))).write_text(json.dumps(rc))
+                rc["transactionHash"] = rc["txHash"]
+            else:
+                t_send = time.time()
+                out = subprocess.run(["cast", "send", self.rv, SETTLE_SIG, cd["publicValues"], proof,
+                                      "true" if cd["isAggregate"] else "false", "--from", self.poster, "--unlocked",
+                                      "--rpc-url", a.anvil_rpc, "--json"], capture_output=True, text=True, timeout=120)
+                (self.logs / ("%s.settle.attempt%d.json" % (job.name, job.attempt))).write_text(out.stdout)
+                (self.logs / ("%s.settle.attempt%d.err" % (job.name, job.attempt))).write_text(out.stderr)
+                if out.returncode != 0:
+                    raise RuntimeError(last_line(out.stderr) or "cast send failed")
+                rc = json.loads(out.stdout)
+                rc.update(calldataMs=read_ms, submitMs=None, confirmMs=int((time.time() - t_send) * 1000))
+                if rc.get("status") not in ("0x1", 1, "1"):
+                    raise RuntimeError("settle transaction reverted: %s" % rc.get("transactionHash"))
             gas = int(str(rc["gasUsed"]), 0)
             if self.read_terminal() != job.t:
                 raise RuntimeError("terminal %d after settle, expected %d" % (self.terminal, job.t))
+        except settle_poster.LowBalance as ex:
+            return self.low_balance(job, t0, ex)
         except Exception as ex:
             err = str(ex)
-            self.emit("settle", "failed", job, durationMs=int((time.time() - t0) * 1000), error=err)
-            return self.fail_job(job, "settle", error=err)
+            self.emit("settle", "failed", job, durationMs=int((time.time() - t0) * 1000), error=err,
+                      **self.chain_fields())
+            self.fail_job(job, "settle", error=err)
+            return self.breaker(job, ex)
+        bumps = int(rc.get("bumps") or 0)
+        self.revert_streak, self.settle_bumps = 0, (self.settle_bumps + bumps if bumps else 0)
+        self.save_breaker()
         ms = int((time.time() - t0) * 1000)
         job.durations["settle"] = ms
         self.emit("settle", "done", job, durationMs=ms, txHash=rc.get("transactionHash"), settleGas=gas,
-                  settledTerminal=self.terminal, terminalHash=self.terminal_hash)
+                  settledTerminal=self.terminal, terminalHash=self.terminal_hash, **self.chain_fields(),
+                  gasUsed=gas, effectiveGasPrice=as_hex_int(rc.get("effectiveGasPrice")),
+                  blockNumber=as_hex_int(rc.get("blockNumber")), explorerUrl=rc.get("explorerUrl"), calldataMs=rc.get("calldataMs"),
+                  submitMs=rc.get("submitMs"), confirmMs=rc.get("confirmMs"), **self.settle_tags(job))
+        self.store_settle_event(job, t0, ms, rc)
         self.finish_range(job, rc.get("transactionHash"), None, gas)
+
+    def store_settle_event(self, job, t0, ms, rc):
+        """Driver-schema settle line, read by `z6m_rollup stage-report`."""
+        e = {"event": "job", "kind": "settle", "result": "done", "chainId": self.a.chain_id, "from": job.f, "to": job.t,
+             "backend": self.a.backend, "startedAt": iso(t0), "endedAt": iso(), "durationMs": ms,
+             "txHash": rc.get("transactionHash"), "settleChainId": self.settle_chain_id()}
+        e.update({k: rc[k] for k in ("submitMs", "confirmMs") if isinstance(rc.get(k), int) and rc[k] >= 0})
+        try:
+            with open(Path(job.store) / "events.jsonl", "a") as f:
+                f.write(json.dumps(e, separators=(",", ":")) + "\n")
+        except OSError as ex:
+            self.rate_warn("store_settle", "settle event not written to the store: %s" % ex, every=300)
+
+    def breaker(self, job, ex):
+        """Halts settlement after consecutive mined reverts or repeated stuck-tx fee bumps."""
+        out = getattr(ex, "out", None) or {}
+        reverted = getattr(ex, "error", "") in ("reverted", "revert") or str(ex).startswith("settle transaction reverted")
+        self.revert_streak = self.revert_streak + 1 if reverted else 0
+        self.settle_bumps += int(out.get("bumps") or 0)
+        self.save_breaker()
+        if self.revert_streak >= BREAKER_REVERTS:
+            self.settle_halted(job, "%d consecutive on-chain reverts, last tx %s" % (self.revert_streak, out.get("txHash")))
+        elif self.settle_bumps >= BREAKER_BUMPS:
+            self.settle_halted(job, "%d stuck-tx fee bumps, last tx %s" % (self.settle_bumps, out.get("txHash")))
+
+    def terminal_hash_confirmed(self, job):
+        try:
+            term = self.read_terminal()
+        except Exception:
+            return False
+        return term == job.t and str(self.terminal_hash).lower() != str(job.hashes.get(job.t)).lower()
+
+    def settle_halted(self, job, reason):
+        self.loop_event("settle_halted", message=reason, reason=reason, range=job.name, **self.chain_fields())
+        self.halt(reason)
+        self.retry_at.pop(("range", job.f), None)
+
+    def chain_fields(self):
+        return {"chain": self.a.settle_chain, "chainId": self.settle_chain_id(), "contract": self.rv}
+
+    def settle_tags(self, job):
+        tags = self.wrap_tags(job)
+        tags.update({k: v for k, v in job.fwd.get("wrap", {}).items() if k in ("proofBytes", "proveMs")})
+        return tags
+
+    def low_balance(self, job, t0, ex):
+        out = ex.out
+        self.emit("settle", "failed", job, durationMs=int((time.time() - t0) * 1000), error=str(ex), **self.chain_fields())
+        self.loop_event("low_balance", message="stopping: %s" % ex, poster=self.poster, balance=out.get("balance"),
+                        minBalance=out.get("minBalance"), estimatedCost=out.get("estimatedCost"), multiple=out.get("multiple"),
+                        **self.chain_fields())
+        self.last_error = "low_balance: %s" % ex
+        self.exit_code, self.stop = LOW_BALANCE_EXIT, True
+        self.fail_job(job, "settle", error="low_balance: %s" % ex)
 
     def finish_range(self, job, tx, message, gas=0):
         if message:
             self.emit("settle", "done", job, durationMs=0, txHash=None, settleGas=0, settledTerminal=self.terminal,
-                      terminalHash=self.terminal_hash, message=message)
+                      terminalHash=self.terminal_hash, message=message, **self.wrap_tags(job))
         nums = list(range(job.f, job.t + 1))
         recs = [self.blocks.get(n) or {} for n in nums]
         steps = [r.get("steps") for r in recs]
@@ -1077,6 +1753,39 @@ def sha256_file(p):
     return h.hexdigest()
 
 
+def is_loopback_host(host):
+    if host == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback and getattr(ip, "ipv4_mapped", None) is None
+
+
+def as_hex_int(v):
+    try:
+        return int(str(v), 0)
+    except (TypeError, ValueError):
+        return None
+
+
+def as_int(v):
+    if isinstance(v, bool):
+        return None
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def bytes32_str(s):
+    try:
+        return bytes.fromhex(s.strip().removeprefix("0x")).rstrip(b"\0").decode("ascii", "replace")
+    except (ValueError, AttributeError):
+        return ""
+
+
 def last_line(s):
     lines = [l.strip() for l in (s or "").splitlines() if l.strip()]
     errs = [l for l in lines if re.search(r"error|fail|revert|stops the range", l, re.I)]
@@ -1107,12 +1816,15 @@ def parse_args(argv):
     p.add_argument("--ziskemu", default="ziskemu")
     p.add_argument("--erigon-rpc", help="default per chain (CHAINS)")
     p.add_argument("--node-url", help="default per chain (CHAINS)")
-    p.add_argument("--witness-source", choices=("rpc", "node", "dir"), default="node")
+    p.add_argument("--witness-source", choices=("auto", "dump", "node", "rpc", "dir"), default="auto",
+                   help="auto: the node's witness dump when it exists, else node")
+    p.add_argument("--dump-dir", default="", help="dump source: <dir>/<n>.mfbd and index.jsonl; default per chain (DUMP_DIRS)")
+    p.add_argument("--dump-max-lag", type=int, default=16, help="auto: leave the dump when its head lags the node head by more than this, return at half")
     p.add_argument("--witness-dir", default="", help="dir source: <dir>/<n>/block.json and witness files")
     p.add_argument("--dir-from", type=int, default=0, help="dir source: anchor block, replay starts after it")
     p.add_argument("--dir-to", type=int, default=0, help="dir source: last block to replay")
     p.add_argument("--anvil-rpc", default="http://127.0.0.1:18595")
-    p.add_argument("--range-size", type=int, default=4)
+    p.add_argument("--range-size", type=int, default=10, help="blocks per settled range: one fold tree, one wrap, one submit")
     p.add_argument("--settle-depth", type=int, default=2)
     p.add_argument("--settle-max-wait-s", type=int, default=60)
     p.add_argument("--parallel", type=int, default=1, help="one driver per store; only 1 is supported")
@@ -1123,10 +1835,47 @@ def parse_args(argv):
     p.add_argument("--leaf-vk")
     p.add_argument("--root-c")
     p.add_argument("--recurser-vk")
+    p.add_argument("--keys-json", default="", help="keys.json from zisk_keys.sh; zisk needs it or the three key flags")
     p.add_argument("--verifier-address", default="")
+    p.add_argument("--deploy-verifier", choices=("", "zisk"), default="",
+                   help="zisk: deploy the real verifier stack with deploy_zisk_verifier.sh")
+    p.add_argument("--deploy-script", default=str(repo / "rollup/scripts/deploy_zisk_verifier.sh"))
+    p.add_argument("--zisk-cli", default="")
+    p.add_argument("--zisk-dev-cli", default="")
+    p.add_argument("--zisk-host", default="")
+    p.add_argument("--leaf-elf", default="")
+    p.add_argument("--aggregation-toml", default="")
+    p.add_argument("--proving-key", default="")
+    p.add_argument("--proving-key-snark", default="")
+    p.add_argument("--gpu", action="store_true")
+    p.add_argument("--zisk-timeout-s", type=int, default=0, help="per zisk command; default the largest stage timeout")
+    p.add_argument("--prover-url", default="", help="zisk: remote z6m_prove_server, e.g. http://127.0.0.1:8080 (the tunnel)")
+    p.add_argument("--prover-url-allow-remote", action="store_true", help="accept a non-loopback --prover-url")
+    p.add_argument("--remote-no-local-inspect", action="store_true",
+                   help="skip the local inspect of fetched proofs (default: inspect with --zisk-host when given)")
+    p.add_argument("--prover-poll-ms", type=int, default=2000)
+    p.add_argument("--range-job", action="store_true",
+                   help="stream each range to the server as one range job; with the dump source the next range is fed while the current one wraps")
+    p.add_argument("--prover", choices=("zisk", "airbender"), default="zisk", help="the server's prover (needs --prover-url)")
     p.add_argument("--rpc-concurrency", type=int, default=2)
-    p.add_argument("--leaf-timeout-s", type=int, default=100)
+    p.add_argument("--leaf-timeout-s", type=int, default=0, help="default per backend (TIMEOUTS)")
+    p.add_argument("--fold-timeout-s", type=int, default=0, help="default per backend (TIMEOUTS)")
+    p.add_argument("--wrap-timeout-s", type=int, default=0, help="default per backend (TIMEOUTS)")
+    p.add_argument("--watchdog-s", type=int, default=0, help="driver wall limit per job; default scales with the timeouts")
     p.add_argument("--chain-block-time-s", type=float, default=0.0, help="override the measured chain block time")
+    p.add_argument("--settle-chain", default="anvil",
+                   help="anvil (local, unlocked cast) or an entry of rollup/live/settlement_chains.json, e.g. sepolia")
+    p.add_argument("--settle-rpc", default="", help="override of the chain entry's RPC")
+    p.add_argument("--settle-contract", default="", help="GnosisRangeVerifier from deploy_settlement.sh")
+    p.add_argument("--poster-key-file", default="", help="key file path; only settle_signer.py opens it")
+    p.add_argument("--settle-max-fee-gwei", type=float, default=5.0, help="maxFeePerGas cap")
+    p.add_argument("--settle-max-cost-eth", type=float, default=0.05, help="gas limit x max fee cap per tx")
+    p.add_argument("--settle-min-balance-eth", type=float, default=2.0, help="stop with low_balance below this balance")
+    p.add_argument("--settle-priority-gwei", type=float, default=None, help="default the RPC's suggestion")
+    p.add_argument("--settle-min-balance-submits", type=int, default=50,
+                   help="also stop with low_balance below this many estimated submits")
+    p.add_argument("--settle-receipt-timeout-s", type=int, default=180, help="wait per tx before a fee bump")
+    p.add_argument("--settle-max-bumps", type=int, default=3)
     pre, _ = p.parse_known_args(argv)
     if pre.config:
         with open(pre.config) as f:
@@ -1149,6 +1898,15 @@ def parse_args(argv):
         p.error("--chain-id %d does not match --chain %s (%d)" % (a.chain_id, a.chain, cid))
     a.erigon_rpc = a.erigon_rpc or rpc_url
     a.node_url = a.node_url or node_url
+    if os.environ.get("Z6M_WITNESS_DUMP_DIR"):
+        p.error("Z6M_WITNESS_DUMP_DIR names no chain and is not read; set Z6M_WITNESS_DUMP_DIR_%s or --dump-dir" % a.chain.upper())
+    a.dump_dir = a.dump_dir or os.environ.get("Z6M_WITNESS_DUMP_DIR_" + a.chain.upper()) or DUMP_DIRS.get(a.chain, "")
+    a.dump_auto = False
+    if a.witness_source == "auto":
+        a.dump_auto = bool(a.dump_dir) and os.path.isfile(os.path.join(a.dump_dir, "index.jsonl"))
+        a.witness_source = "dump" if a.dump_auto else "node"
+    if a.witness_source == "dump" and not a.dump_dir:
+        p.error("--witness-source dump needs --dump-dir")
     if a.witness_source == "dir" and not (a.witness_dir and a.dir_from > 0):
         p.error("--witness-source dir needs --witness-dir and --dir-from")
     if not a.elf_sha256 and a.witness_source != "dir":
@@ -1159,6 +1917,75 @@ def parse_args(argv):
         got = sha256_file(a.elf)
         if got != a.elf_sha256.lower():
             p.error("--elf sha256 %s differs from the pinned --elf-sha256 %s" % (got, a.elf_sha256))
+    leaf_t, fold_t, wrap_t = TIMEOUTS[a.backend]
+    a.leaf_timeout_s = a.leaf_timeout_s or leaf_t
+    a.fold_timeout_s = a.fold_timeout_s or fold_t
+    a.wrap_timeout_s = a.wrap_timeout_s or wrap_t
+    if a.backend == "zisk":
+        a.zisk_timeout_s = a.zisk_timeout_s or max(a.leaf_timeout_s, a.fold_timeout_s, a.wrap_timeout_s)
+        if not (a.keys_json or (a.leaf_vk and a.root_c and a.recurser_vk)):
+            p.error("--backend zisk needs --keys-json or --leaf-vk --root-c --recurser-vk (no fallback to the example vector keys)")
+        if a.deploy_verifier and not a.keys_json:
+            p.error("--deploy-verifier zisk needs --keys-json")
+        if a.verifier_address and a.deploy_verifier:
+            p.error("--verifier-address and --deploy-verifier are exclusive")
+        if not (a.verifier_address or a.deploy_verifier or a.settle_chain != "anvil"):
+            p.error("--backend zisk needs --verifier-address or --deploy-verifier zisk (the mock verifier is refused)")
+        if a.deploy_verifier and not os.access(a.deploy_script, os.X_OK):
+            p.error("--deploy-script %s is not an executable file" % a.deploy_script)
+        missing = [] if a.prover_url else ["--" + k.replace("_", "-") for k in ZISK_TOOL_FLAGS if not getattr(a, k)]
+        if missing:
+            p.error("--backend zisk needs %s (flag or config)" % ", ".join(missing))
+        if not a.leaf_elf:
+            a.leaf_elf = a.elf
+        elif os.path.isfile(a.elf):
+            if not os.path.isfile(a.leaf_elf):
+                p.error("--leaf-elf %s not found" % a.leaf_elf)
+            if sha256_file(a.leaf_elf) != sha256_file(a.elf):
+                p.error("--leaf-elf %s differs from --elf %s (sha256)" % (a.leaf_elf, a.elf))
+    elif a.deploy_verifier:
+        p.error("--deploy-verifier zisk needs --backend zisk")
+    if a.prover_url:
+        if a.backend != "zisk":
+            p.error("--prover-url needs --backend zisk")
+        m = re.match(r"^http://(\[[^\]]+\]|[^/:@?#\[\]]+)(:\d+)?/?$", a.prover_url)
+        if not m:
+            p.error("--prover-url must be http://HOST[:PORT]")
+        host = m.group(1).strip("[]")
+        if not a.prover_url_allow_remote and not is_loopback_host(host):
+            p.error("--prover-url host %s is not loopback; use rollup/scripts/prover_tunnel.sh or --prover-url-allow-remote" % host)
+        if not 1 <= a.prover_poll_ms <= 600000:
+            p.error("--prover-poll-ms must be 1..600000")
+    elif a.prover != "zisk":
+        p.error("--prover %s needs --prover-url" % a.prover)
+    elif a.prover_url_allow_remote or a.remote_no_local_inspect:
+        p.error("--prover-url-allow-remote and --remote-no-local-inspect each needs --prover-url")
+    if a.range_size < 1:
+        p.error("--range-size must be at least 1")
+    if a.range_job and not a.prover_url:
+        p.error("--range-job needs --backend zisk and --prover-url")
+    a.settle_chain_cfg = None
+    if a.settle_chain != "anvil":
+        try:
+            a.settle_chain_cfg = settle_signer.load_chain(a.settle_chain)
+        except (OSError, ValueError) as ex:
+            p.error("--settle-chain: %s" % ex)
+        c = a.settle_chain
+        if a.backend != "zisk":
+            p.error("--settle-chain %s needs --backend zisk (the real verifier rejects mock proofs)" % c)
+        if a.deploy_verifier or a.verifier_address:
+            p.error("--settle-chain %s takes --settle-contract, not --deploy-verifier or --verifier-address" % c)
+        if not re.match(r"^https?://", a.settle_rpc or a.settle_chain_cfg.get("rpc") or ""):
+            p.error("--settle-chain %s needs an http(s) RPC (--settle-rpc or the chain entry)" % c)
+        if not ADDRESS.match(a.settle_contract or ""):
+            p.error("--settle-chain %s needs --settle-contract 0x<40 hex>" % c)
+        if not (a.poster_key_file and os.path.isfile(a.poster_key_file)):
+            p.error("--settle-chain %s needs --poster-key-file naming an existing file" % c)
+        if a.settle_max_fee_gwei <= 0 or a.settle_max_cost_eth <= 0 or a.settle_min_balance_submits < 1 \
+                or a.settle_min_balance_eth < 0:
+            p.error("--settle-max-fee-gwei, --settle-max-cost-eth and --settle-min-balance-submits must be positive")
+    elif a.settle_rpc or a.settle_contract or a.poster_key_file:
+        p.error("--settle-rpc, --settle-contract and --poster-key-file need a --settle-chain other than anvil")
     return a
 
 

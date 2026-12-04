@@ -57,6 +57,13 @@ body.stale .content{opacity:.55}
 .badge.idle{background:var(--shade);color:var(--ink2)}
 @keyframes blink{50%{opacity:.65}}
 .mocktag{display:inline-block;margin-left:5px;padding:0 5px;border-radius:4px;background:var(--warning);color:#1b1200;font-size:10px;font-weight:700;letter-spacing:.04em;vertical-align:1px}
+.mocktag.fake{background:var(--serious);color:#1b0800}
+.mocktag.real{background:color-mix(in srgb,var(--good) 18%,transparent);color:var(--good)}
+.badge.fake{background:var(--serious);color:#1b0800;font-size:13.5px;height:32px;padding:0 14px}
+.badge.mixed{background:var(--warning);color:#1b1200;font-size:13.5px;height:32px;padding:0 14px;background-image:repeating-linear-gradient(135deg,transparent 0 8px,rgba(255,255,255,.25) 8px 16px)}
+.badge.real{background:color-mix(in srgb,var(--good) 16%,transparent);color:var(--good);font-size:13.5px;height:32px;padding:0 14px}
+.hwline{margin:-6px 0 12px;font-size:12.5px;color:var(--ink2)}
+.hwline b{color:var(--ink);font-weight:600}
 .banner{border-radius:12px;padding:10px 14px;margin-bottom:12px;font-weight:600}
 .banner.crit{background:color-mix(in srgb,var(--critical) 14%,var(--surface));border:1px solid var(--critical);color:var(--badtext)}
 .banner.warn{background:color-mix(in srgb,var(--warning) 16%,var(--surface));border:1px solid var(--warning);color:var(--warntext);font-weight:500}
@@ -137,7 +144,7 @@ svg text{font:11px system-ui,sans-serif;fill:var(--ink2);font-variant-numeric:ta
   <div class="top">
     <div class="brand"><div class="logo" aria-hidden="true">zp</div><div><b>Proving loop</b><span id="sub">live</span></div></div>
     <span id="chainBadge" class="badge chain hidden"></span>
-    <span id="mockBadge" class="badge mock hidden">MOCK PROOFS</span>
+    <span id="backendBadge" class="badge mock hidden" title="proof backend of the proof stages in the last 50 ranges"></span>
     <span id="haltBadge" class="badge behind hidden">SETTLEMENT HALTED</span>
     <span id="behindBadge" class="badge behind hidden">FALLING BEHIND</span>
     <span id="deadBadge" class="badge dead hidden">loop not reporting</span>
@@ -147,6 +154,7 @@ svg text{font:11px system-ui,sans-serif;fill:var(--ink2);font-variant-numeric:ta
     <button id="theme" class="iconbtn" type="button">Theme</button>
   </div>
 
+  <div class="hwline" id="hwLine">Hardware: <b>unknown</b></div>
   <div id="haltBanner" class="banner crit hidden"></div>
   <div id="behindBanner" class="banner crit hidden"></div>
   <div id="buildBanner" class="banner warn hidden"></div>
@@ -170,7 +178,7 @@ svg text{font:11px system-ui,sans-serif;fill:var(--ink2);font-variant-numeric:ta
     </section>
 
     <section class="card">
-      <div class="cardhead"><h2>Tip proving</h2><span class="sub">last 30 blocks, one leaf proof each</span></div>
+      <div class="cardhead"><h2>Tip proving</h2><span class="sub">last 30 blocks, one block proof each</span></div>
       <div class="tablewrap" style="max-height:340px" id="tipTable"></div>
     </section>
 
@@ -188,6 +196,16 @@ svg text{font:11px system-ui,sans-serif;fill:var(--ink2);font-variant-numeric:ta
       <div class="tablewrap" style="max-height:230px" id="failTable"></div>
       <div class="cardhead" style="margin-top:12px"><h2>Loop events</h2></div>
       <div id="loopEvs"></div>
+    </section>
+
+    <section class="card">
+      <div class="cardhead"><h2>Proofs by backend</h2><span class="sub">medians over the events tail; prove time is proveMs, else the stage duration</span></div>
+      <div class="tablewrap" id="statTable"></div>
+    </section>
+
+    <section class="card">
+      <div class="cardhead"><h2>Proof sizes and proving times</h2><span class="sub">per range, newest first, last 50</span></div>
+      <div class="tablewrap" id="proofTable"></div>
     </section>
 
     <section class="card">
@@ -211,13 +229,16 @@ const NS = "http://www.w3.org/2000/svg";
 function s(tag, attrs, parent, text){ const e = document.createElementNS(NS, tag); for (const k in (attrs||{})) e.setAttribute(k, attrs[k]); if (text != null) e.textContent = text; if (parent) parent.appendChild(e); return e; }
 function clear(e){ while (e.firstChild) e.removeChild(e.firstChild); return e; }
 const STAGES = ["witness","leaf","fold","wrap","calldata","settle"];
-const MOCKED = new Set(["leaf","wrap","settle"]);
+const NA = "n/a";
 const fmtN = (v, d=0) => v == null || isNaN(v) ? "–" : Number(v).toLocaleString(undefined, {minimumFractionDigits:d, maximumFractionDigits:d});
 const fmtS = ms => ms == null ? "–" : ms < 1000 ? Math.round(ms) + " ms" : ms < 10000 ? (ms/1000).toFixed(1) + "s" : ms < 600000 ? Math.round(ms/1000) + "s" : Math.floor(ms/60000) + "m" + String(Math.round(ms%60000/1000)).padStart(2,"0") + "s";
 const fmtAge = sec => sec == null ? "–" : sec < 90 ? Math.round(sec) + "s" : sec < 5400 ? Math.round(sec/60) + " min" : (sec/3600).toFixed(1) + " h";
 const short = x => x ? x.slice(0,8) + "…" + x.slice(-6) : "–";
 const clock = t => new Date(t*1000).toLocaleTimeString([], {hour12:false});
-const mockTag = () => h("span", {class:"mocktag"}, "MOCK");
+const gTag = d => d.backendKind === "MOCK" || d.backendKind === "FAKE" ? kindTag(d.backendKind.toLowerCase()) : null;
+const kindTag = k => k ? h("span", {class:"mocktag " + k}, k.toUpperCase()) : null;
+const fmtB = b => b == null ? NA : b < 1024 ? Math.round(b) + " B" : b < 1048576 ? (b/1024).toFixed(1) + " KiB" : b < 1073741824 ? (b/1048576).toFixed(1) + " MiB" : (b/1073741824).toFixed(2) + " GiB";
+const naS = ms => ms == null ? NA : fmtS(ms);
 
 let D = null, offset = 0, lastOk = 0, failures = 0;
 
@@ -247,7 +268,12 @@ function render(){
   const name = L.chain || d.network || "unknown";
   cb.append((name || "chain").toUpperCase(), h("i", null, L.chainId != null ? "id " + L.chainId : ""));
   cb.classList.remove("hidden");
-  $("mockBadge").classList.toggle("hidden", !d.mock);
+  const bk = d.backendKind, bdg = $("backendBadge");
+  bdg.classList.toggle("hidden", !bk);
+  if (bk) { bdg.className = "badge " + bk.toLowerCase(); bdg.textContent = bk === "MIXED" ? "MIXED PROOFS" : bk + " PROOFS"; }
+  const hw = d.hardware || {}, hl = clear($("hwLine"));
+  hl.append("Hardware: ", h("b", null, hw.line || "unknown"), hw.source ? " (from " + hw.source + ")" : "");
+  if (hw.ids && hw.ids.length > 1) hl.title = hw.ids.join("\n");
   $("behindBadge").classList.toggle("hidden", !behind);
   $("deadBadge").classList.toggle("hidden", !!L.available && !L.stale);
   const bb = $("behindBanner");
@@ -277,14 +303,14 @@ function render(){
 
   // tiles
   setv("vTip", ch.available ? fmtN(ch.tip) : "unavailable"); sets("sTip", ch.available ? ["block time " + (bt ? fmtN(bt, 1) + " s" + (ch.rateSource === "erigon" ? " (Erigon)" : "") : "measuring") + " · new block " + fmtAge(ch.tipSince + (now - d.now)) + " ago", ch.tipHash ? h("span", {class:"mono"}, " " + short(ch.tipHash)) : null] : "node /checkpoint not reachable");
-  setv("vProven", d.proven != null ? fmtN(d.proven) : "–"); sets("sProven", d.proven != null && st.available ? (d.proven > st.number ? (d.proven - st.number) + " ahead of settled" : "settled") : "", d.mock ? mockTag() : null);
+  setv("vProven", d.proven != null ? fmtN(d.proven) : "–"); sets("sProven", d.proven != null && st.available ? (d.proven > st.number ? (d.proven - st.number) + " ahead of settled" : "settled") : "", gTag(d));
   const pl = d.lag.provenBlocks != null ? d.lag.provenBlocks : L.provenLag;
   setv("vPLag", pl != null ? fmtN(pl) : "–", "blocks"); sets("sPLag", pl != null && bt ? "about " + fmtAge(pl*bt) + " behind the tip" : "");
   tile("tPLag", pl != null && pl > 3 ? (pl > 8 ? "crit" : "warn") : null);
   const nre = L.reorgs != null ? L.reorgs : (d.tip.reorgs || 0);
   setv("vReorg", fmtN(nre)); sets("sReorg", L.settleDepth != null ? "settle depth " + L.settleDepth + " blocks" : "");
   setv("vSettled", st.available ? fmtN(st.number) : "unavailable");
-  sets("sSettled", st.available ? [st.ts ? fmtAge(now - st.ts) + " old (Erigon) " : "", d.mock ? mockTag() : null, st.hash ? h("span", {class:"mono"}, " " + short(st.hash)) : null] : "settlement RPC not reachable");
+  sets("sSettled", st.available ? [st.ts ? fmtAge(now - st.ts) + " old (Erigon) " : "", gTag(d), st.hash ? h("span", {class:"mono"}, " " + short(st.hash)) : null] : "settlement RPC not reachable");
   const lagB = d.lag.blocks, deep = L.depth != null && L.rangeSize != null ? L.depth + 4*L.rangeSize : null;
   setv("vLag", lagB != null ? fmtN(lagB) : "–", "blocks"); sets("sLag", d.lag.seconds != null ? (d.lag.estimated ? "about " : "") + fmtAge(d.lag.seconds) + (d.erigon && !d.lag.estimated ? " (Erigon)" : "") + (deep ? " · alarm over " + deep : "") : "");
   tile("tLag", behind || halted ? "crit" : (deep && lagB > deep ? "warn" : null));
@@ -292,7 +318,7 @@ function render(){
   setv("vThr", T.settled10 != null ? fmtN(T.settled10, 1) : "–", "vs " + (T.chainRate != null ? fmtN(T.chainRate, 1) : "–"));
   sets("sThr", "settled, last 10 min · 60 min " + (T.settled60 != null ? fmtN(T.settled60, 1) : "–"));
   setv("vPb", pb != null ? fmtN(pb) : "–", "ms"); sets("sPb", bt ? "block time " + fmtN(bt*1000) + " ms" + (pb != null && L.parallel ? " · effective " + fmtN(pb/L.parallel) + " ms per block with " + L.parallel + " in parallel (" + fmtN(pb/L.parallel/(bt*1000)*100) + "% of block time)" : "") : "");
-  setv("vBack", d.backend ? d.backend.toUpperCase() : "–"); sets("sBack", L.available ? "heartbeat " + fmtAge(L.ageS) + " ago" + (L.stale ? " (stale)" : "") : "no heartbeat");
+  setv("vBack", bk || (d.backend ? d.backend.toUpperCase() : "–")); sets("sBack", (d.backend ? d.backend + " · " : "") + (L.available ? "heartbeat " + fmtAge(L.ageS) + " ago" + (L.stale ? " (stale)" : "") : "no heartbeat"));
   setv("vAvg", T.avgRangeS != null ? fmtN(T.avgRangeS, 1) : "–", "s"); sets("sAvg", T.avgStepsPerBlock != null ? fmtN(T.avgStepsPerBlock) + " steps per block" : "");
   const age = Math.max(0, Math.round(Date.now()/1000 - lastOk + (D.snapshotAgeS || 0)));
   $("updated").textContent = failures > 1 ? "dashboard unreachable" : "updated " + age + "s ago";
@@ -327,7 +353,7 @@ function renderTip(d){
     const pill = h("span", {class:"pill " + (re ? "failed" : r.status === "proven" ? "done" : r.status)}, re ? "reorged" : r.status);
     if (r.error) pill.title = r.error;
     const stc = h("td", null, pill);
-    if (r.status === "proven" && d.mock) stc.append(mockTag());
+    if (r.status === "proven" && gTag(d)) stc.append(gTag(d));
     b.append(h("tr", {class:re ? "failedrow" : ""}, h("td", {class:"mono"}, r.block), h("td", {class:"l mono"}, r.hash ? r.hash.slice(0, 10) : "–"),
       h("td", null, r.txs != null ? fmtN(r.txs) : "–"), h("td", null, r.gas != null ? fmtN(r.gas) : "–"), h("td", null, r.steps != null ? fmtN(r.steps) : "–"),
       h("td", null, r.ms != null ? fmtS(r.ms) : "–"), stc, h("td", {class:"l mono"}, re && r.newHash ? "now " + r.newHash.slice(0, 10) : ""), h("td", null, clock(r.ts))));
@@ -338,7 +364,7 @@ function renderAll(){
   if (!D) return;
   const d = Object.assign({loop:{}, chain:{}, node:{}, settled:{}, lag:{}, throughput:{}, events:{}, tip:{blocks:[]}, inFlight:[], ranges:[], failures:[], loopEvents:[], buildError:[]}, D);
   const now = Date.now()/1000 + offset;
-  for (const f of [() => render(), () => renderTip(d), () => renderTrend(d), () => renderPipes(d, now), () => renderChart(d), () => renderFails(d), () => renderRanges(d, now)]) {
+  for (const f of [() => render(), () => renderTip(d), () => renderTrend(d), () => renderPipes(d, now), () => renderChart(d), () => renderFails(d), () => renderRanges(d, now), () => renderStats(d), () => renderProofs(d)]) {
     try { f(); } catch (e) { console.error(e); }
   }
 }
@@ -351,7 +377,7 @@ function stageBox(name, sd, now){
   else if (status === "failed") t = "failed " + fmtS(sd.durationMs);
   else t = "pending";
   const d = h("div", {class:"d"}, t);
-  if (MOCKED.has(name) && D.mock && status !== "pending") d.append(mockTag());
+  if (sd && sd.kind && status !== "pending") d.append(kindTag(sd.kind));
   return h("div", {class:"stg " + status}, h("div", {class:"n"}, h("i", {class:"dot"}), name), d);
 }
 
@@ -417,7 +443,7 @@ function renderRanges(d, now){
   const w = clear($("rangeTable")), rows = d.ranges || [];
   if (!rows.length) { w.append(h("div", {class:"empty"}, d.events.available ? "No ranges yet." : "events unavailable")); return; }
   const th = (x, c) => h("th", {class:c || ""}, x);
-  const head = h("tr", null, th("Range","l"), th("Blocks"), th("Txs"), th("Gas (M)"), th("Steps/block (k)"), STAGES.map(n => th(n)), th("Total"), th("Status"), th("Try"), th("Settle tx","l"));
+  const head = h("tr", null, th("Range","l"), th("Blocks"), th("Txs"), th("Gas (M)"), th("Steps/block (k)"), STAGES.map(n => th(n)), th("Total"), th("Lag"), th("Status"), th("Try"), th("Settle tx","l"));
   const b = h("tbody");
   for (const r of rows) {
     const cells = STAGES.map(n => {
@@ -425,17 +451,63 @@ function renderRanges(d, now){
       if (!sd) td.append(h("span", {class:"na"}, "–"));
       else if (sd.status === "running") td.append(sd.startTs ? fmtS((now - sd.startTs)*1000) + "…" : "…");
       else td.append(fmtS(sd.durationMs));
-      if (sd && MOCKED.has(n) && d.mock) td.append(mockTag());
+      if (sd && sd.kind) td.append(kindTag(sd.kind));
       return td;
     });
     const tx = h("td", {class:"l mono"});
-    if (r.txHash) { tx.append(short(r.txHash)); if (d.mock) tx.append(mockTag()); } else tx.append(h("span", {class:"na"}, "–"));
+    const sk = r.stages.settle && r.stages.settle.kind;
+    if (r.txHash) { tx.append(short(r.txHash)); if (sk === "mock" || sk === "fake") tx.append(kindTag(sk)); } else tx.append(h("span", {class:"na"}, "–"));
     const pill = h("span", {class:"pill " + r.status}, r.status + (r.status === "failed" && r.failedStage ? " @ " + r.failedStage : ""));
     if (r.error) pill.title = r.error;
     b.append(h("tr", {class:r.status === "failed" ? "failedrow" : ""}, h("td", {class:"mono"}, r.range), h("td", null, r.blocks), h("td", null, fmtN(r.txs)), h("td", null, r.gas != null ? fmtN(r.gas/1e6, 1) : "–"),
-      h("td", null, r.stepsPerBlock != null ? fmtN(r.stepsPerBlock/1000) : "–"), cells, h("td", null, fmtS(r.totalMs)), h("td", null, pill), h("td", null, r.attempt), tx));
+      h("td", null, r.stepsPerBlock != null ? fmtN(r.stepsPerBlock/1000) : "–"), cells, h("td", null, fmtS(r.totalMs)),
+      h("td", null, r.lagBlocks != null ? fmtN(r.lagBlocks) + (r.lagSeconds != null ? " · " + fmtAge(r.lagSeconds) : "") : "–"), h("td", null, pill), h("td", null, r.attempt), tx));
   }
   w.append(h("table", null, h("thead", null, head), b));
+}
+
+function renderStats(d){
+  const w = clear($("statTable")), rows = d.proofStats || [];
+  if (!rows.length) { w.append(h("div", {class:"empty"}, "No completed proofs yet.")); return; }
+  const th = (x, c) => h("th", {class:c || ""}, x);
+  const na = v => v == null ? h("span", {class:"na"}, NA) : v;
+  const b = h("tbody");
+  for (const r of rows) b.append(h("tr", null, h("td", null, kindTag(r.backend)), h("td", {class:"l small"}, r.tools && r.tools.length ? r.tools.join(", ") : NA), h("td", null, r.leafProofs),
+    h("td", null, na(r.leafMsMedian != null ? fmtS(r.leafMsMedian) : null)), h("td", null, na(r.leafMsP90 != null ? fmtS(r.leafMsP90) : null)),
+    h("td", null, na(r.leafBytesMedian != null ? fmtB(r.leafBytesMedian) : null)), h("td", null, na(r.foldBytesMedian != null ? fmtB(r.foldBytesMedian) : null)),
+    h("td", null, na(r.wrapMsMedian != null ? fmtS(r.wrapMsMedian) : null)), h("td", null, na(r.wrapBytesMedian != null ? fmtB(r.wrapBytesMedian) : null)),
+    h("td", null, na(r.calldataBytesMedian != null ? fmtB(r.calldataBytesMedian) : null)), h("td", null, na(r.settleGasMedian != null ? fmtN(r.settleGasMedian) : null))));
+  w.append(h("table", null, h("thead", null, h("tr", null, th("Backend","l"), th("Tool","l"), th("Leaf proofs"), th("Leaf time median"), th("Leaf time p90"), th("Leaf size"), th("Fold size"), th("Wrap time"), th("Wrap size"), th("Calldata"), th("Settle gas"))), b));
+}
+function renderProofs(d){
+  const w = clear($("proofTable")), rows = d.ranges || [];
+  if (!rows.length) { w.append(h("div", {class:"empty"}, d.events.available ? "No ranges yet." : "events unavailable")); return; }
+  const th = (x, c) => h("th", {class:c || ""}, x);
+  const cell = (txt, kind) => { const td = h("td"); td.append(txt === NA ? h("span", {class:"na"}, NA) : txt); if (kind) td.append(kindTag(kind)); return td; };
+  const b = h("tbody");
+  for (const r of rows) {
+    const st = r.stages || {}, cs = [];
+    for (const n of ["leaf","fold","wrap"]) {
+      const sd = st[n];
+      const done = sd && sd.status === "done";
+      cs.push(cell(done ? naS(sd.proveMs != null ? sd.proveMs : sd.durationMs) : NA, null), cell(done ? fmtB(sd.proofBytes) : NA, sd && sd.kind));
+    }
+    const hwId = ["leaf","fold","wrap"].map(n => st[n] && st[n].hardwareId).find(x => x);
+    const rem = h("td", {class:"l small mono"});
+    for (const n of ["leaf","fold","wrap"]) {
+      const sd = st[n];
+      if (!sd || !sd.remoteJob) continue;
+      const stg = sd.remoteStageMs ? Object.keys(sd.remoteStageMs).map(k => k + " " + fmtS(sd.remoteStageMs[k])).join(", ") : "";
+      const line = h("div", {title: n + " job " + sd.remoteJob + (stg ? "\n" + stg : "")}, n + " " + sd.remoteJob.slice(0, 8) + (sd.gpu != null ? " gpu" + sd.gpu : ""));
+      if (sd.kind) line.append(kindTag(sd.kind));
+      if (stg) line.append(h("div", {class:"small"}, stg));
+      rem.append(line);
+    }
+    if (!rem.firstChild) rem.append(h("span", {class:"na"}, NA));
+    b.append(h("tr", null, h("td", {class:"mono"}, r.range), cs, cell(r.calldataBytes != null ? fmtB(r.calldataBytes) : NA, st.calldata && st.calldata.kind),
+      cell(r.settleGas != null ? fmtN(r.settleGas) : NA, st.settle && st.settle.kind), h("td", {class:"l small"}, r.backend || NA), h("td", {class:"l small mono"}, hwId || NA), rem));
+  }
+  w.append(h("table", null, h("thead", null, h("tr", null, th("Range","l"), th("Leaf time"), th("Leaf proof"), th("Fold time"), th("Fold proof"), th("Wrap time"), th("Wrap proof"), th("Calldata"), th("Settle gas"), th("Backend","l"), th("Hardware","l"), th("Remote job, GPU, stages","l"))), b));
 }
 
 async function poll(){

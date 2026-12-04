@@ -66,9 +66,27 @@ JSON, see `config.example.json`. Flags override it (`--node-log`, `--log NAME=PA
 | `deployment.json`, anvil RPC | `terminalNumber()` and `terminalHash()` of the range verifier (loopback RPC URLs only) |
 | node `/checkpoint` | chain tip, head hash, state root; block time comes from node head progress over 10 minutes by default (Erigon timestamps only with `--erigon-rpc`) |
 | Erigon RPC (opt-in) | block timestamps only |
+| driver events, `status.json` `proverUrl` (remote mode) | per range the remote job id, GPU index and remote stage times (column "Remote job, GPU, stages"); the hardware line ends with "remote prover via URL" (`docs/rollup/proving_api.md`) |
 
 Endpoints: `/`, `/api`, `/api/events?limit=N` (the same rows and statuses as `/api`, up to 500). One background thread refreshes a snapshot every 2 s (remote calls run in parallel, 1.5 s each, 4 s total); `/api` serves the last snapshot with `snapshotAgeS`. A source that fails shows "unavailable" in its card; an unreachable node, an unreachable anvil and any section that raises are named in `buildError` and shown in a banner. Error text has absolute and relative file paths and anything that looks like a JWT reference scrubbed. A running range missing from `inFlight` is marked `interrupted` only when the heartbeat is more than 15 s newer than its last event. Block time is the dashboard's own measure over the last 100 blocks; the loop's figure is shown separately. Settled blocks per minute counts completed ranges in the events tail over the window, or since the first event when the log is younger than the window.
 
 The Steps per block card plots leaf steps and leaf prove time for the last 200 proven blocks (from the `block` events) with their averages and the witness source.
 
-Tip proving: `block` events fill the Tip proving table (last 30 blocks, reorged rows marked) and the reorg count; `status.json` `provenHead`, `provenLag`, `settledLag`, `settleDepth`, `reorgs`, `settleHalted` and `settleHaltReason` feed the proven and settled lag tiles, the reorg tile and the red SETTLEMENT HALTED banner. All of them are optional. The Failures card also lists failed `block` events. The page shows "FALLING BEHIND" (with `behindReason` as its text when given) when `status.json` says `behind` or the settled lag grew over the last 10 minutes, and "MOCK PROOFS" with a MOCK tag on proof and settlement cells when the backend is `mock`.
+Tip proving: `block` events fill the Tip proving table (last 30 blocks, reorged rows marked) and the reorg count; `status.json` `provenHead`, `provenLag`, `settledLag`, `settleDepth`, `reorgs`, `settleHalted` and `settleHaltReason` feed the proven and settled lag tiles, the reorg tile and the red SETTLEMENT HALTED banner. All of them are optional. The Failures card also lists failed `block` events. The page shows "FALLING BEHIND" (with `behindReason` as its text when given) when `status.json` says `behind` or the settled lag grew over the last 10 minutes.
+
+| stage tag | when |
+|---|---|
+| FAKE | `tool` is `fake` |
+| MOCK | `tool` is `mock`, or no `tool` and `backend` is `mock` |
+| REAL | a `tool` starting with `cargo-zisk` or `ziskemu`, with a `backend` other than `mock` |
+| none (n/a) | any other `tool`, no `tool` and a non-mock `backend`, or a real `tool` with backend `mock` |
+
+The witness stage takes the leaf's tag. The header badge is MOCK, FAKE, REAL or MIXED over the proof stages of the last 50 ranges, so after a backend switch it reads MIXED until 50 new ranges have run.
+
+| card | from |
+|---|---|
+| Hardware line | `status.json` `hardware`, else the newest `hardwareId` in the events, else "unknown" |
+| Proofs by backend | per tag: leaf proving time median and p90 (`proveMs`, else `durationMs`), median leaf, fold and wrap `proofBytes`, calldata bytes and settle gas |
+| Proof sizes and proving times | per range: leaf, fold and wrap time and size, calldata bytes, settle gas, row backend, hardware id |
+
+Absent fields show "n/a". Tests: `python3 -m unittest test_proving_dashboard` in `tools/dashboard`.
