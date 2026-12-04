@@ -9,9 +9,14 @@ optimizer = true
 optimizer_runs = 200
 via_ir = false
 auto_detect_solc = false
-# ZisK family switch, paired with ZiskVerifierAdapter.FAMILY
-remappings = ["forge-std/=lib/forge-std/src/", "zisk/=lib/zisk-contracts/blake3/"]
+# ZisK family switch: one remapping pair selects the verifier source and ZiskVerifierAdapter.FAMILY
+remappings = ["forge-std/=lib/forge-std/src/", "zisk/=lib/zisk-contracts/blake3/", "family/=family/blake3/"]
 fs_permissions = [{ access = "read", path = "lib/zisk-contracts/test" }, { access = "read", path = "test/fixtures" }, { access = "read", path = "../rollup/vectors" }, { access = "read", path = "calldata" }, { access = "read-write", path = "deployments" }]
+
+[profile.poseidon1]
+out = "out-poseidon1"
+cache_path = "cache-poseidon1"
+remappings = ["forge-std/=lib/forge-std/src/", "zisk/=lib/zisk-contracts/poseidon1/", "family/=family/poseidon1/"]
 
 [fuzz]
 runs = 1024

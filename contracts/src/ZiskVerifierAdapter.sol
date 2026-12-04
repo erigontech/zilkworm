@@ -2,6 +2,7 @@
 pragma solidity ^0.8.20;
 
 import {IZkProgramVerifier} from "./IZkProgramVerifier.sol";
+import {FAMILY_INDEX} from "family/FamilyIndex.sol";
 
 /// @dev Our own declaration of the external ZisK verifier ABI.
 interface IZiskSnarkVerifier {
@@ -14,7 +15,7 @@ interface IZiskSnarkVerifier {
 }
 
 /// @title Adapter from IZkProgramVerifier to a deployed ZisK 1.4 pilfflonk verifier
-/// @dev The hash family must match the `zisk/` remapping in foundry.toml.
+/// @dev The family comes from the `family/` remapping, paired with `zisk/` in foundry.toml.
 contract ZiskVerifierAdapter is IZkProgramVerifier {
     enum Family {
         Blake3,
@@ -24,8 +25,8 @@ contract ZiskVerifierAdapter is IZkProgramVerifier {
     error NoVerifierCode();
     error BadProofLength();
 
-    /// @notice Hash family of the deployed verifier. The one switch in this contract.
-    Family public constant FAMILY = Family.Blake3;
+    /// @notice Hash family of the deployed verifier, set by the `family/` remapping.
+    Family public constant FAMILY = Family(FAMILY_INDEX);
     /// @notice ZisK release the verifier files are pinned at (contracts/deps.lock).
     string public constant ZISK_VERSION = "v1.4.0";
 

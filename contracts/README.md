@@ -55,12 +55,12 @@ The adapter declares its own interface for the external ABI. Only the test impor
 
 ## The hash family is one switch, checked by a test
 
-ZisK 1.4 ships one pilfflonk verifier per hash family. The family is chosen in two places that a test ties together, plus the vectors generator for the example data.
+ZisK 1.4 ships one pilfflonk verifier per hash family. The family is chosen by one remapping pair per foundry profile: the default profile is blake3, `FOUNDRY_PROFILE=poseidon1` builds poseidon1 into `out-poseidon1/` and `cache-poseidon1/`. `deploy_settlement.sh --hash-family poseidon1` sets the profile itself. `forge test` under the poseidon1 profile is meaningful for `UpstreamPilfflonkProof` and `GnosisRangeVerifier`; the other suites carry blake3 fixtures. The family is chosen in places that a test ties together, plus the vectors generator for the example data.
 
 | Place | Value now | For poseidon1 |
 |---|---|---|
-| `foundry.toml` remapping `zisk/` | `lib/zisk-contracts/blake3/` | `lib/zisk-contracts/poseidon1/` |
-| `ZiskVerifierAdapter.FAMILY` | `Family.Blake3` | `Family.Poseidon1` |
+| `foundry.toml` remappings `zisk/` and `family/` (one pair per profile) | `lib/zisk-contracts/blake3/`, `family/blake3/` | `lib/zisk-contracts/poseidon1/`, `family/poseidon1/` |
+| `ZiskVerifierAdapter.FAMILY` | `FAMILY_INDEX` from `family/blake3/FamilyIndex.sol` (0) | `family/poseidon1/FamilyIndex.sol` (1) |
 | `rollup/vectors/gen_public_values_v1.py --family` (example `rootC` and mock digests in the vectors) | `blake3` (default) | `poseidon1`, then regenerate the vectors |
 | Derived: proof words, `proofSystem()` | 211 (6,752 B), `zisk-pilfflonk-blake3-v1.4.0` | 69 (2,208 B), `zisk-pilfflonk-poseidon1-v1.4.0` |
 

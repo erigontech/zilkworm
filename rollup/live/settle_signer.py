@@ -30,7 +30,8 @@ import ethtx  # noqa: E402
 # Sepolia for real settlement, anvil 31337 for local tests; nothing else.
 ALLOWED_CHAIN_IDS = (11155111, 31337)
 CHAINS_JSON = str(Path(__file__).resolve().parent / "settlement_chains.json")
-CREATES = {"ZiskVerifier": "lib/zisk-contracts/blake3/ZiskVerifier.sol:ZiskVerifier",
+FAMILIES = ("blake3", "poseidon1")
+CREATES = {"ZiskVerifier": "lib/zisk-contracts/%s/ZiskVerifier.sol:ZiskVerifier",
            "ZiskVerifierAdapter": "src/ZiskVerifierAdapter.sol:ZiskVerifierAdapter",
            "GnosisRangeVerifier": "src/GnosisRangeVerifier.sol:GnosisRangeVerifier"}
 ERRORS = ("InvalidProof", "BadProofLength", "BadMockProof", "AnchorMismatch", "ChainIdMismatch", "NotAscending",
@@ -277,12 +278,16 @@ def call(rpc, to, sig):
     return rpc("eth_call", {"to": to, "data": "0x" + ethtx.selector(sig).hex()}, "latest")
 
 
-def initcode(contracts_dir, name):
-    p = subprocess.run([tool("forge"), "inspect", CREATES[name], "bytecode"], cwd=contracts_dir, capture_output=True,
-                       text=True, timeout=600, env=child_env())
+def initcode(contracts_dir, name, family="blake3"):
+    env = child_env()
+    if family != "blake3":
+        env["FOUNDRY_PROFILE"] = family
+    target = CREATES[name].replace("%s", family)
+    p = subprocess.run([tool("forge"), "inspect", target, "bytecode"], cwd=contracts_dir, capture_output=True,
+                       text=True, timeout=600, env=env)
     code = p.stdout.strip().splitlines()[-1] if p.stdout.strip() else ""
     if p.returncode != 0 or not code.startswith("0x") or len(code) < 4:
-        raise Stop("refused", "forge inspect %s failed: %s" % (CREATES[name], (p.stderr or p.stdout)[-300:]))
+        raise Stop("refused", "forge inspect %s failed: %s" % (target, (p.stderr or p.stdout)[-300:]))
     return ethtx.hexb(code)
 
 
@@ -290,7 +295,7 @@ def check_target(a, rpc, data, sender):
     if a.create:
         if a.create not in CREATES:
             raise Stop("refused", "create of %s is not allowed" % a.create)
-        if not data.startswith(initcode(a.contracts_dir, a.create)):
+        if not data.startswith(initcode(a.contracts_dir, a.create, a.hash_family)):
             raise Stop("refused", "initcode is not the %s artifact" % a.create)
         return
     if data[:4] != ethtx.selector(ethtx.SUBMIT_SIG):
@@ -523,6 +528,7 @@ def parse(argv):
     tgt.add_argument("--to", help="the GnosisRangeVerifier; only submitRange is signed")
     tgt.add_argument("--create", choices=sorted(CREATES))
     s.add_argument("--contracts-dir", help="for --create: forge project to check the initcode against")
+    s.add_argument("--hash-family", choices=FAMILIES, default="blake3", help="for --create: foundry profile of the artifact")
     s.add_argument("--max-fee-wei", type=wei, required=True)
     s.add_argument("--max-cost-wei", type=wei, required=True)
     s.add_argument("--priority-fee-wei", type=wei)

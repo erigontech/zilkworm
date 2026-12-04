@@ -9,7 +9,7 @@ This file holds the runbook for deploying the settlement contracts to Sepolia an
 | Pinned poster | The entry's `wallet`; a key file that derives to another address is refused |
 | Key | `$POSTER_KEY_FILE`: one hex line, regular file, owner-only mode 600. Only `rollup/live/settle_signer.py` opens it, by path |
 | Guards | Max fee 5 gwei, 0.05 ETH per transaction (gas limit times max fee), stop below 2 ETH balance. Flags can tighten these, never loosen them |
-| Contracts | `ZiskVerifier` (blake3 pilfflonk), `ZiskVerifierAdapter`, `GnosisRangeVerifier` |
+| Contracts | `ZiskVerifier` (blake3 or poseidon1 pilfflonk), `ZiskVerifierAdapter`, `GnosisRangeVerifier`; one separate deployment per hash family |
 
 ## Variables
 
@@ -61,6 +61,30 @@ $T/rollup/scripts/deploy_settlement.sh --chain sepolia --poster-key-file $POSTER
 | Range verifier readback: chain id, three keys, verifier, poster, terminal number, hash, state root, `proofSystem()` | Exit 1 |
 | Fee and cost caps hold for each transaction | `fee_cap` or `cost_cap`, exit 4, nothing sent |
 | Rerun with the same contract set | Prints `resumed` per contract, sends nothing; the journal is under `$STATE/journal/` |
+
+## 2b. Deploy the poseidon1 stack as a second, separate deployment
+
+Same command with `--hash-family poseidon1` and the poseidon1 keys. The script builds the poseidon1 variant under the `poseidon1` foundry profile (own `out-poseidon1/` and `cache-poseidon1/`, tracked `foundry.toml` untouched), so it deploys next to the blake3 stack with its own addresses, journal and output file. Every gate in the table below applies per family.
+
+| Poseidon1 key | Value |
+|---|---|
+| Leaf programVK | `0xfa748ad20f11a0485806b5e8790a8add7e3addc7fcf8f3b220139f61227e6dc1` |
+| Leaf rootC | `0xe9414e134bb6945a148a79d44c8e850e5ef582a2b0e8dbfb2428ff0a515a6e66` |
+| Recurser VK | `0x23e49291989dc0cde509ccbb42589b4aa7be8741c0a5071ba6ec7a12f32824c7` |
+
+```
+export KEYS_P1=<keys.json of the poseidon1 proving run>
+$T/rollup/scripts/deploy_settlement.sh --chain sepolia --poster-key-file $POSTER_KEY_FILE --poster $POSTER \
+  --leaf-elf-sha256 $ELF_SHA \
+  --leaf-vk 0xfa748ad20f11a0485806b5e8790a8add7e3addc7fcf8f3b220139f61227e6dc1 \
+  --leaf-root-c 0xe9414e134bb6945a148a79d44c8e850e5ef582a2b0e8dbfb2428ff0a515a6e66 \
+  --recurser-vk 0x23e49291989dc0cde509ccbb42589b4aa7be8741c0a5071ba6ec7a12f32824c7 \
+  --zisk-version 1.4.0-alpha --hash-family poseidon1 \
+  --anchor-block $ANCHOR --gnosis-rpc $GNOSIS_RPC \
+  --out $STATE/sepolia_deployment_poseidon1.json --state-dir $STATE --record $STATE/settlement_deployments.md --no-tree-record
+```
+
+Submit with the poseidon1 deployment's `rangeVerifier.address` and a poseidon1 proof (69 words); a blake3 proof is refused with `BadProofLength`, and the reverse.
 
 ## 3. Submit one range proof
 

@@ -415,6 +415,19 @@ class SignerGuardTest(SignerBase):
         self.assertEqual((tx_int(tx, "gas"), tx["to"], tx_int(tx, "value")), (600000, CONTRACT, 0))
 
 
+class HashFamilyInitcodeTest(unittest.TestCase):
+    CONTRACTS = HERE.parent.parent / "contracts"
+
+    @unittest.skipUnless(shutil.which("forge") and (CONTRACTS / "lib/zisk-contracts/poseidon1").is_dir(), "forge or deps missing")
+    def test_family_selects_distinct_artifacts(self):
+        for name in ("ZiskVerifier", "ZiskVerifierAdapter"):
+            b3 = settle_signer.initcode(str(self.CONTRACTS), name)
+            self.assertEqual(b3, settle_signer.initcode(str(self.CONTRACTS), name, "blake3"))
+            p1 = settle_signer.initcode(str(self.CONTRACTS), name, "poseidon1")
+            self.assertNotEqual(b3, p1)
+        self.assertEqual(settle_signer.FAMILIES, ("blake3", "poseidon1"))
+
+
 class SignerJournalTest(SignerBase):
     def test_resume_returns_mined_tx_without_resending(self):
         j = str(self.dir / "j.json")

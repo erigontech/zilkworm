@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploys ZiskVerifier (blake3 pilfflonk), the adapter and GnosisRangeVerifier on the configured settlement chain.
+# Deploys ZiskVerifier (blake3 or poseidon1 pilfflonk), the adapter and GnosisRangeVerifier on the configured settlement chain.
 set -euo pipefail
 
 SOURCE_CHAIN_ID=100
@@ -120,13 +120,15 @@ if [ -n "$POSTER" ] && [ "$(lc "$POSTER")" != "$WALLET" ]; then die "--poster $P
 POSTER="$WALLET"
 
 "$C/script/fetch_deps.sh" >/dev/null
-(cd "$C" && forge build --skip test --skip script >/dev/null) || die "forge build failed"
+# poseidon1 builds under its own foundry profile (own out and cache dirs); blake3 is the default profile.
+FPROFILE=default; [ "$HASH_FAMILY" = blake3 ] || FPROFILE="$HASH_FAMILY"
+(cd "$C" && FOUNDRY_PROFILE="$FPROFILE" forge build --skip test --skip script >/dev/null) || die "forge build failed"
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 OUT="${OUT:-$C/deployments/$CHAIN-$STAMP.json}"
 mkdir -p "$(dirname "$OUT")"
 STATE_DIR="${STATE_DIR:-$C/deployments}"
-art() { (cd "$C" && forge inspect "$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import settle_signer; print(settle_signer.CREATES[sys.argv[2]])' "$ROOT/rollup/live" "$1")" bytecode | tail -1); }
+art() { (cd "$C" && FOUNDRY_PROFILE="$FPROFILE" forge inspect "$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import settle_signer; print(settle_signer.CREATES[sys.argv[2]].replace("%s", sys.argv[3]))' "$ROOT/rollup/live" "$1" "$HASH_FAMILY")" bytecode | tail -1); }
 SET_KEY="$( { printf '%s\n' "$CHAIN" "$cid" "$POSTER" "$LEAF_VK" "$LEAF_RC" "$REC_VK" "$AN" "$AH" "$AS" "$ZISK_TAG" "$HASH_FAMILY"
   for n in ZiskVerifier ZiskVerifierAdapter GnosisRangeVerifier; do art "$n"; done; } | sha256sum | cut -c1-16)"
 JDIR="$STATE_DIR/journal/$CHAIN-$POSTER-$SET_KEY"
@@ -147,7 +149,7 @@ deploy() {  # deploy NAME CTOR_SIG [ARGS...]; prints the signer JSON
   local prio=()
   [ -z "$PRIO_GWEI" ] || prio=(--priority-fee-wei "${PRIO_GWEI}gwei")
   local out rc=0
-  out="$(python3 "$SIGNER" send --chain "$CHAIN" --rpc "$RPC" --key-file "$KEY_FILE" --create "$name" \
+  out="$(python3 "$SIGNER" send --chain "$CHAIN" --rpc "$RPC" --key-file "$KEY_FILE" --create "$name" --hash-family "$HASH_FAMILY" \
     --contracts-dir "$C" --data-file "$data" --max-fee-wei "$MAX_FEE_WEI" --max-cost-wei "$MAX_COST_WEI" \
     --min-balance-multiple 1 --journal "$JDIR/$name.journal.json" "${prio[@]}")" || rc=$?
   echo "$out" >> "$JDIR/signer.log"
