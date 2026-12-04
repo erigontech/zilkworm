@@ -54,6 +54,8 @@ extern char** environ;
 
 #include <zilk_core/core/rlp/decode.hpp>
 
+#include "version_gen.h"
+
 using namespace zilkworm::host;
 using zilkworm::host::cli::bad_flag;
 using zilkworm::host::cli::dbl_flag;
@@ -1376,6 +1378,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             }
         }
         else if (a == "--verify-account-trie") verify_account_trie = true;
+        else if (a == "--version") { std::printf("%s\n", Z6M_VERSION_STRING); return 0; }
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else if (const RetiredFlag* r = retired_flag(a)) {
             if (r->accepted != nullptr) {
@@ -1982,6 +1985,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             }
         }
     }
+    std::printf("{\"zilkworm\":\"%s\"}\n", Z6M_VERSION_STRING);  // the dashboard reads this for the version under the logo
     std::printf("chain %llu  head %llu  state_root %s\n",
                 static_cast<unsigned long long>(chain_id),
                 static_cast<unsigned long long>(head.number),

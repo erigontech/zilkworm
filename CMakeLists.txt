@@ -39,6 +39,17 @@ set(PROJECT_VERSION_MAJOR ${CMAKE_MATCH_1})
 set(PROJECT_VERSION_MINOR ${CMAKE_MATCH_2})
 set(PROJECT_VERSION_PATCH ${CMAKE_MATCH_3})
 
+# The z6m version stamp: re-derived on every make (write-if-changed), so the node
+# reports its own commit; see docs/host-exec/versioning.md.
+include_directories("${CMAKE_BINARY_DIR}/generated")
+add_custom_target(z6m_version ALL
+  COMMAND ${CMAKE_COMMAND} -DVERSION_OUT=${CMAKE_BINARY_DIR}/generated
+          -DPROJECT_VERSION=${PROJECT_VERSION}
+          -DSRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/version_gen.cmake
+  BYPRODUCTS "${CMAKE_BINARY_DIR}/generated/version_gen.h"
+)
+
 option(SILKWORM_CORE_USE_ABSEIL "Allow use of Abseil in Silkworm Core" OFF)
 option(SILKWORM_CLANG_COVERAGE "Clang instrumentation for code coverage reports" OFF)
 option(SILKWORM_CLANG_TIDY "Clang-Tidy linter" OFF)
