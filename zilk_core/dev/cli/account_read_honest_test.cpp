@@ -54,6 +54,12 @@
 #include <zilk_core/core/state_zz/account_read_test_util.hpp>
 #include <zilk_core/core/types/evmc_bytes32.hpp>
 
+#ifdef Z6M_ROLLUP
+#define MAINNET_FIXTURE_ONLY() SKIP("mainnet fixture; rollup build bakes Chiado")
+#else
+#define MAINNET_FIXTURE_ONLY() ((void)0)
+#endif
+
 using namespace zilkworm;
 using namespace zilkworm::test_util;
 using silkworm::ByteView;
@@ -287,6 +293,7 @@ const intx::uint256 kSenderBalance{intx::uint256{1} << 64};
 // NOT an `addr_hashes` entry there is nothing for it to clash with.
 TEST_CASE("StateTransition::run accepts an honest read of an address absent from the witness",
           "[mphf][state_transition][exec][clash][honest]") {
+    MAINNET_FIXTURE_ONLY();
     const evmc::address D = make_addr(0x22, 0x02);  // probe contract
     const evmc::address A = make_addr(0x77, 0x07);  // never in the witness
 
@@ -338,6 +345,7 @@ TEST_CASE("StateTransition::run accepts an honest read of an address absent from
 // were ever treated as suspicious, mainnet would stop verifying here.
 TEST_CASE("StateTransition::run accepts an honest block whose precompile touches populate the overlay",
           "[mphf][state_transition][exec][clash][honest]") {
+    MAINNET_FIXTURE_ONLY();
     const evmc::address D = make_addr(0x22, 0x02);
     const evmc::address kEcrecover = make_addr(0x00, 0x01);  // 0x00..01
     const evmc::address kIdentity = make_addr(0x00, 0x04);   // 0x00..04
@@ -386,6 +394,7 @@ TEST_CASE("StateTransition::run accepts an honest block whose precompile touches
 // clash check would reject every block that reads any witness account.
 TEST_CASE("DirectState leaves no overlay record when an honest read resolves in the witness",
           "[mphf][state_transition][exec][clash][honest]") {
+    MAINNET_FIXTURE_ONLY();
     const evmc::address D = make_addr(0x22, 0x02);
     const evmc::address R = make_addr(0x33, 0x03);  // properly present in the witness
 
@@ -432,6 +441,7 @@ TEST_CASE("DirectState leaves no overlay record when an honest read resolves in 
 // directly against `DirectState` in the second section — same bundle, same sanitize.
 TEST_CASE("DirectState code and storage reads of absent accounts stay harmless",
           "[mphf][state_transition][exec][clash][honest]") {
+    MAINNET_FIXTURE_ONLY();
     const evmc::address D = make_addr(0x22, 0x02);
     const evmc::address A1 = make_addr(0x81, 0x11);  // EXTCODESIZE / EXTCODECOPY target
     const evmc::address A2 = make_addr(0x82, 0x12);  // read_code
@@ -508,6 +518,7 @@ TEST_CASE("DirectState code and storage reads of absent accounts stay harmless",
 // That is what keeps keccak(X), which IS an `addr_hashes` entry, out of the created set.
 TEST_CASE("StateTransition::run accepts an honest selfdestruct followed by a read of the same account",
           "[mphf][state_transition][exec][clash][honest]") {
+    MAINNET_FIXTURE_ONLY();
     const evmc::address D = make_addr(0x22, 0x02);  // reader, called by tx 2
     const evmc::address X = make_addr(0x44, 0x04);  // destroyed by tx 1
 
@@ -577,6 +588,7 @@ TEST_CASE("StateTransition::run accepts an honest selfdestruct followed by a rea
 // A double-counted address would either clash or emit two leaves for one account.
 TEST_CASE("StateTransition::run accepts an honest CREATE2 into an address that was read first",
           "[mphf][state_transition][exec][clash][honest]") {
+    MAINNET_FIXTURE_ONLY();
     const evmc::address D = make_addr(0x22, 0x02);  // the CREATE2 sender
     constexpr uint8_t kSalt = 0x2a;
 

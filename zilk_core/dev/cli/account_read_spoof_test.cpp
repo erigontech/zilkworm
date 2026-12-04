@@ -35,6 +35,12 @@
 
 #include <zilk_core/core/state_zz/account_read_test_util.hpp>
 
+#ifdef Z6M_ROLLUP
+#define MAINNET_FIXTURE_ONLY() SKIP("mainnet fixture; rollup build bakes Chiado")
+#else
+#define MAINNET_FIXTURE_ONLY() ((void)0)
+#endif
+
 using namespace zilkworm;
 using namespace zilkworm::test_util;
 using silkworm::ByteView;
@@ -192,6 +198,7 @@ struct ProbeCase {
 
 TEST_CASE("StateTransition::run rejects read-only account spoofing across zero-gas-delta reads",
           "[mphf][state_transition][exec][clash]") {
+    MAINNET_FIXTURE_ONLY();
     // ---- Fixed account layout (only D's bytecode varies across cases) ----
     const evmc::address D = make_addr(0x22, 0x02);   // probe contract, called by the tx
     const evmc::address C = make_addr(0x33, 0x03);   // victim, read by the probe

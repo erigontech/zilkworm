@@ -37,6 +37,12 @@
 #include <zilk_core/core/types_zz/flat_bundle.hpp>
 #include <zilk_core/dev/state_transition.hpp>
 
+#ifdef Z6M_ROLLUP
+#define MAINNET_FIXTURE_ONLY() SKIP("mainnet fixture; rollup build bakes Chiado")
+#else
+#define MAINNET_FIXTURE_ONLY() ((void)0)
+#endif
+
 using silkworm::Bytes;
 using silkworm::cmd::state_transition::StateTransition;
 
@@ -141,6 +147,7 @@ const std::vector<std::string>& crafted_expectations() {
 
 TEST_CASE("STRICT diagnostic: bad-hex gate matches the std::format output byte for byte",
           "[strict_diag][state_transition]") {
+    MAINNET_FIXTURE_ONLY();
     for (const auto& e : crafted_expectations()) {
         bool failed = false;
         const auto out = run_block("zz", e, &failed);
@@ -152,6 +159,7 @@ TEST_CASE("STRICT diagnostic: bad-hex gate matches the std::format output byte f
 
 TEST_CASE("STRICT diagnostic: rlp-decode gate matches the std::format output byte for byte",
           "[strict_diag][state_transition]") {
+    MAINNET_FIXTURE_ONLY();
     for (const auto& e : crafted_expectations()) {
         bool failed = false;
         const auto out = run_block("c0", e, &failed);  // valid hex, not a block
@@ -163,6 +171,7 @@ TEST_CASE("STRICT diagnostic: rlp-decode gate matches the std::format output byt
 
 TEST_CASE("STRICT diagnostic: validation gate prints the ValidationResult name",
           "[strict_diag][state_transition]") {
+    MAINNET_FIXTURE_ONLY();
     const auto block = orphan_block_rlp_hex();
     // Learn the rejection from the run that does not expect it, then check the STRICT text.
     bool failed = false;
@@ -186,6 +195,7 @@ TEST_CASE("STRICT diagnostic: validation gate prints the ValidationResult name",
 
 TEST_CASE("STRICT diagnostic: random expectation strings match the std::format output",
           "[strict_diag][state_transition]") {
+    MAINNET_FIXTURE_ONLY();
     std::mt19937_64 rng{0x57121C7};
     for (int i = 0; i < 300; ++i) {
         // Valid UTF-8 only (the JSON layer rejects the rest): printable ASCII, control characters
@@ -215,6 +225,7 @@ TEST_CASE("STRICT diagnostic: random expectation strings match the std::format o
 
 TEST_CASE("STRICT diagnostic: matching expectations still pass without a diagnostic",
           "[strict_diag][state_transition]") {
+    MAINNET_FIXTURE_ONLY();
     // Mapped to the pre-insert reject marker, so a bad-hex block is a pass: no STRICT line.
     bool failed = true;
     const auto out = run_block("zz", "BlockException.INCORRECT_BLOCK_FORMAT", &failed);

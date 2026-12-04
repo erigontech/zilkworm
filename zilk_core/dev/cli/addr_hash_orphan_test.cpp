@@ -70,6 +70,12 @@
 
 #include <zilk_core/dev/state_transition.hpp>
 
+#ifdef Z6M_ROLLUP
+#define MAINNET_FIXTURE_ONLY() SKIP("mainnet fixture; rollup build bakes Chiado")
+#else
+#define MAINNET_FIXTURE_ONLY() ((void)0)
+#endif
+
 using namespace zilkworm;
 using silkworm::ByteView;
 using silkworm::Bytes;
@@ -324,6 +330,7 @@ std::vector<uint8_t> wrap_mfbd(const std::vector<uint8_t>& flat_bundle) {
 
 TEST_CASE("StateTransition::run accepts the genuine MFBD but must reject the orphaned one",
           "[mphf][state_transition][exec]") {
+    MAINNET_FIXTURE_ONLY();
     const evmc::address D = make_addr(0x22, 0x02);
     const evmc::address C = make_addr(0x33, 0x03);
 
@@ -573,6 +580,7 @@ ShadowResult shadow_execute_ro(std::vector<uint8_t> blob, std::span<uint8_t> nod
 
 TEST_CASE("StateTransition::run must reject a collision-orphaned MFBD bundle",
           "[mphf][state_transition][exec]") {
+    MAINNET_FIXTURE_ONLY();
     const evmc::address D = make_addr(0x22, 0x02);
     const evmc::address C = make_addr(0x33, 0x03);                  // victim (probed by D)
     const evmc::address C2 = make_addr_colliding(0x33, 0x03, 0x77); // shares addr_key8 with C
@@ -736,6 +744,7 @@ ShadowResult shadow_execute_swap(std::vector<uint8_t> blob, std::span<uint8_t> n
 
 TEST_CASE("StateTransition::run must reject a slot-swapped MFBD bundle",
           "[mphf][state_transition][exec]") {
+    MAINNET_FIXTURE_ONLY();
     const evmc::address D = make_addr(0x22, 0x02);
     const evmc::address C = make_addr(0x33, 0x03);   // victim (probed by D)
     const evmc::address C2 = make_addr(0x44, 0x04);  // swap partner (distinct addr_key8)
