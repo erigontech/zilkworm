@@ -502,6 +502,20 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
                                              &pool_round_, slot_track_.get(),
                                              cfg_.mem_pressure_adapt ? pressure_.flag() : nullptr);
     }
+    if (!cfg_.warm_record.empty()) {
+        warm_rec_ = std::make_unique<WarmRecorder>(
+            db_, WarmRecorder::Config{.dir = cfg_.warm_record, .budget_bytes = cfg_.warm_record_bytes,
+                                      .threads = cfg_.warm_record_threads, .halflife_blocks = cfg_.warm_record_halflife,
+                                      .snapshot_s = cfg_.warm_record_snapshot_s, .engine_cpu = cfg_.engine_cpu},
+            &busy_, &pool_round_);
+        const auto l = warm_rec_->start();
+        sys_println(std::string{"{\"warmrec\":\"load\",\"ok\":"} + (l.ok ? "true" : "false") +
+                    ",\"head\":" + std::to_string(l.head) + ",\"store_head\":" + std::to_string(l.store_head) +
+                    ",\"keys\":" + std::to_string(l.keys) + ",\"planned\":" + std::to_string(l.planned) +
+                    ",\"planned_mib\":" + std::to_string(l.planned_bytes >> 20) +
+                    ",\"budget_mib\":" + std::to_string(l.budget >> 20) + ",\"ms\":" + std::to_string(l.ms) +
+                    ",\"why\":\"" + l.why + "\"}");
+    }
 }
 
 BlockPipeline::~BlockPipeline() {
@@ -540,6 +554,13 @@ BlockPipeline::~BlockPipeline() {
     if (commit_.joinable()) commit_.join();
     if (respec_launcher_.joinable()) respec_launcher_.join();  // execute() joins it; this is for a throw it did not expect
     reaper_.reset();  // frees whatever blocks still wait there, before anything they refer to goes
+    if (warm_rec_) {  // the commit has landed: the dump's head is the store's
+        const auto d = warm_rec_->stop();
+        sys_println(std::string{"{\"warmrec\":\"dump\",\"ok\":"} + (d.ok ? "true" : "false") +
+                    ",\"head\":" + std::to_string(d.head) + ",\"keys\":" + std::to_string(d.keys) +
+                    ",\"mib\":" + std::to_string(d.bytes >> 20) + ",\"ms\":" + std::to_string(d.ms) +
+                    ",\"why\":\"" + d.why + "\"}");
+    }
     // The batch's threads were joined at the top of this body (stop()); what
     // is still pending is dropped by the batch's destructor, never committed:
     // the database keeps the chunks that landed, and in no-commit mode it
@@ -936,6 +957,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     Outcome out{};
     if (reaper_) out.us.reap = reaper_->last_us();
     const BlockPlan plan = plan_block(cfg_, catchup, batch_.active());
+    if (warm_rec_) warm_rec_->set_height(block.header.number);
 #ifdef __linux__
     // Whichever thread runs the block is pinned for the call, and has its own
     // mask back after it. The pin used to stay for the thread's life, on the

@@ -832,6 +832,18 @@ void usage() {
         "                         restart re-advises the page lists instead of walking\n"
         "                         every row again; a missing or corrupt file starts\n"
         "                         cold, as before (default off)\n"
+        "  --warm-record <dir>    record the keys execution reads (accounts, slots,\n"
+        "                         code; decayed hit score) into <dir>/keys.wrec every\n"
+        "                         --warm-record-snapshot-s and at a clean stop, and at\n"
+        "                         start re-read the hottest into the page cache before\n"
+        "                         and between payloads (values always come from the\n"
+        "                         store); a record ahead of the store's head is refused.\n"
+        "                         Also the default --cache-persist <dir>/nodes and\n"
+        "                         --flat-cache-persist <dir>/flat (default off)\n"
+        "  --warm-record-gib <g>  rewarm budget (default 0 = memory limit / 4)\n"
+        "  --warm-record-threads <n>  rewarm readers (default 8)\n"
+        "  --warm-record-halflife <blocks>  score half-life (default 300)\n"
+        "  --warm-record-snapshot-s <s>  snapshot period, idle only (default 600, 0 = at stop)\n"
         "  --sync-commit          commit each block before answering VALID, instead\n"
         "                         of on a background thread (the default); the txpool's\n"
         "                         sweep after each commit then runs before VALID too\n"
@@ -984,6 +996,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     uint32_t hot_warm_prune_s = 0;
     bool hot_warm_prune_pageout = false;
     std::string hot_warm_persist;  // --hot-warm-persist <path>; empty = off
+    std::string warm_record;  // --warm-record <dir>; empty = off
+    double warm_record_gib = 0, warm_record_halflife = 300;
+    uint32_t warm_record_threads = 8, warm_record_snapshot_s = 600;
     bool txpool_on = true;
     BlockPipeline::Config::Bal record_bal = BlockPipeline::Config::Bal::kAuto;
     size_t txpool_max = 50000;
@@ -1195,6 +1210,19 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--hot-warm-persist") {
             hot_warm_persist = next("--hot-warm-persist");
+        }
+        else if (a == "--warm-record") warm_record = next("--warm-record");
+        else if (a == "--warm-record-gib") {
+            if (!dbl_flag("--warm-record-gib", next("--warm-record-gib"), 0.0, 1024.0, warm_record_gib)) return 2;
+        }
+        else if (a == "--warm-record-halflife") {
+            if (!dbl_flag("--warm-record-halflife", next("--warm-record-halflife"), 1.0, 1e7, warm_record_halflife)) return 2;
+        }
+        else if (a == "--warm-record-threads") {
+            if (!num("--warm-record-threads", warm_record_threads, 1, 256)) return 2;
+        }
+        else if (a == "--warm-record-snapshot-s") {
+            if (!num("--warm-record-snapshot-s", warm_record_snapshot_s, 0, kAnyValue)) return 2;
         }
         else if (a == "--hot-warm-prune-mode") {
             const std::string v = next("--hot-warm-prune-mode");
@@ -1529,6 +1557,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     if (warm_width_given && prewarm_threads <= 1) {
         warn("--warm-width has no effect without a speculative pass (--prewarm-threads above 1)");
+    }
+    if (!warm_record.empty()) {  // the value caches ride along unless their own flags say where
+        if (cache_persist.empty()) cache_persist = warm_record + "/nodes";
+        if (flat_cache_persist.empty()) flat_cache_persist = warm_record + "/flat";
     }
     if (!cache_persist.empty() && node_cache_mb == 0) {
         warn("--cache-persist has no effect without --node-cache-mb, the cache it persists");
@@ -1877,6 +1909,11 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.hot_warm_prune_s = hot_warm_prune_s;
     pc.hot_warm_prune_pageout = hot_warm_prune_pageout;
     pc.hot_warm_persist = hot_warm_persist;
+    pc.warm_record = warm_record;
+    pc.warm_record_bytes = static_cast<uint64_t>(warm_record_gib * static_cast<double>(1ull << 30));
+    pc.warm_record_threads = warm_record_threads;
+    pc.warm_record_halflife = warm_record_halflife;
+    pc.warm_record_snapshot_s = warm_record_snapshot_s;
     pc.parallel_account_fold = parallel_account_fold;
     pc.witness_defer = witness_defer;
     pc.root_writes_only = root_writes_only;

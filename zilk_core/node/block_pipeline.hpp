@@ -41,6 +41,7 @@
 #include <zilk_core/node/pipeline_util.hpp>  // CgroupSample (--log-detail §1.7.4)
 #include <zilk_core/node/prefetch.hpp>
 #include <zilk_core/node/reaper.hpp>
+#include <zilk_core/node/warm_recorder.hpp>
 #include <zilk_core/node/witness_recorder.hpp>
 #include <zilk_core/node/witness_store.hpp>
 #include <zilk_core/node/write_coalescing.hpp>
@@ -389,6 +390,11 @@ class BlockPipeline {
         uint64_t hot_warm_prune_s{0};          //!< --hot-warm-prune-s, prune pages with no touched slot bucket this long after the first warm, 0 off
         bool hot_warm_prune_pageout{false};    //!< --hot-warm-prune-mode: pageout (true) or cold (false)
         std::string hot_warm_persist;          //!< --hot-warm-persist <path>, the walked state across a restart; empty = off
+        std::string warm_record;               //!< --warm-record <dir>: record read keys, rewarm them at start (warm_recorder.hpp); empty = off
+        uint64_t warm_record_bytes{0};         //!< --warm-record-gib; 0 = memory total / 4
+        unsigned warm_record_threads{8};       //!< --warm-record-threads
+        double warm_record_halflife{300};      //!< --warm-record-halflife, blocks
+        uint64_t warm_record_snapshot_s{600};   //!< --warm-record-snapshot-s, 0 = at stop only
         //! Called on the committing thread once a block has landed, with its
         //! number. The pool's stale sweep hangs off it.
         std::function<void(uint64_t)> after_commit;
@@ -504,6 +510,9 @@ class BlockPipeline {
     //! The VALID line's "hotwarm" object with its leading comma (hot_contracts.hpp);
     //! empty with --hot-warm off, which builds no scorer and no thread.
     std::string hotwarm_json() const;
+    //! The VALID line's "warmrec" object with its leading comma; empty with --warm-record off.
+    std::string warmrec_json() { return warm_rec_ ? warm_rec_->json() : std::string{}; }
+    WarmRecorder* warm_rec_for_test() noexcept { return warm_rec_.get(); }
     //! The engine API calls this once the pool has dropped a VALID block's transactions (--pool-warm-dump reads it).
     void note_pool_settled(uint64_t head) noexcept { pool_settled_.store(head, std::memory_order_release); }
     //! The VALID line's "pressure" object with its leading comma; empty with --mem-pressure-adapt off.
@@ -781,6 +790,7 @@ class BlockPipeline {
   private:
     HostDb& db_;
     Config cfg_;
+    std::unique_ptr<WarmRecorder> warm_rec_;  //!< --warm-record; early: the reader threads that feed it go first
     bool no_reuse_once_{false};  //!< set for the re-run after a failed reuse
     evmc::bytes32 mismatch_dumped_{};  //!< the block whose failed root is already in mismatch_dir
     //! Z6M_DEBUG_FOLD set to anything but empty or "0" at construction: the
