@@ -229,6 +229,10 @@ class HostDb {
         MDBX_txn* txn_{nullptr};
         bool read_only_{false};
         const Overlay* overlay_{nullptr};
+        //! get_storage's DUPSORT cursor, opened on first use and closed when
+        //! the transaction ends (abort/commit); one open per transaction
+        //! instead of one per slot read. The transaction is single-threaded.
+        mutable MDBX_cursor* storage_cursor_{nullptr};
         //! Owner ids this write transaction allocated. They reach the shared
         //! cache only when the transaction commits: an aborted transaction
         //! must not leave an id in the cache that the table never got, or a

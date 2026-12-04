@@ -236,6 +236,7 @@ HostDb::Txn::Txn(Txn&& o) noexcept
     : txn_{o.txn_},
       read_only_{o.read_only_},
       overlay_{o.overlay_},
+      storage_cursor_{o.storage_cursor_},
       db_{o.db_},
       pending_owners_{std::move(o.pending_owners_)},
       pending_owner_index_{std::move(o.pending_owner_index_)},
@@ -253,6 +254,7 @@ HostDb::Txn::Txn(Txn&& o) noexcept
       arena_used_total_{o.arena_used_total_} {
     o.txn_ = nullptr;
     o.overlay_ = nullptr;
+    o.storage_cursor_ = nullptr;
     o.arena_cap_ = o.arena_used_ = o.arena_used_total_ = 0;
 }
 
@@ -278,8 +280,10 @@ HostDb::Txn& HostDb::Txn::operator=(Txn&& o) noexcept {
         arena_cap_ = o.arena_cap_;
         arena_used_ = o.arena_used_;
         arena_used_total_ = o.arena_used_total_;
+        storage_cursor_ = o.storage_cursor_;
         o.txn_ = nullptr;
         o.overlay_ = nullptr;
+        o.storage_cursor_ = nullptr;
         o.arena_cap_ = o.arena_used_ = o.arena_used_total_ = 0;
     }
     return *this;
@@ -310,6 +314,10 @@ void HostDb::Txn::abort() noexcept {
     if (txn_ != nullptr) {
         mdbx_txn_abort(txn_);
         txn_ = nullptr;
+    }
+    if (storage_cursor_ != nullptr) {
+        mdbx_cursor_close(storage_cursor_);  // legal after the transaction's end (mdbx.h)
+        storage_cursor_ = nullptr;
     }
     clear_pending_owners_();
     pending_extent_.clear();
@@ -370,6 +378,10 @@ Result<void> HostDb::Txn::commit() {
     }
     const int rc = mdbx_txn_commit(txn_);
     txn_ = nullptr;
+    if (storage_cursor_ != nullptr) {
+        mdbx_cursor_close(storage_cursor_);
+        storage_cursor_ = nullptr;
+    }
     if (rc != MDBX_SUCCESS) {
         clear_pending_owners_();
         if (seq != 0) (void)db_->region_->undo_last();
@@ -931,8 +943,11 @@ std::optional<evmc::bytes32> HostDb::get_storage(const Txn& t, const evmc::addre
             case Overlay::Hit::kNone: break;
         }
     }
-    MDBX_cursor* c = nullptr;
-    if (mdbx_cursor_open(t.raw(), storage_, &c) != MDBX_SUCCESS) return std::nullopt;
+    MDBX_cursor*& c = t.storage_cursor_;
+    if (c == nullptr && mdbx_cursor_open(t.raw(), storage_, &c) != MDBX_SUCCESS) {
+        c = nullptr;
+        return std::nullopt;
+    }
     MDBX_val k = val(a.bytes, 20);
     uint8_t probe[32];
     std::memcpy(probe, slot.bytes, 32);
@@ -949,7 +964,6 @@ std::optional<evmc::bytes32> HostDb::get_storage(const Txn& t, const evmc::addre
     if (tr.armed()) tr.record(a.bytes, 20, slot.bytes, 32, (hit ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
               hit ? dv.size() : 0);
     if (hit) out = pad_left32(dv.substr(32));
-    mdbx_cursor_close(c);
     return out;
 }
 
