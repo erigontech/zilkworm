@@ -844,6 +844,10 @@ class BlockPipeline {
     //! between the two threads and nothing waits on them.
     struct {
         std::atomic<uint32_t> begin_write{0}, block{0}, txn{0}, shared{0}, flat{0}, after{0}, persist{0}, flush{0};
+        //! The commit thread's own majflt over its commit, and the block's dirty bytes
+        //! (Outcome::Micros::commit_majflt/commit_bytes).
+        std::atomic<uint32_t> majflt{0};
+        std::atomic<uint64_t> bytes{0};
         //! The steady point that commit ran (Outcome::Micros::commit_syncs/commit_sync_us),
         //! and the store's consecutive failed syncs as it left them
         //! (commit_sync_fails): zero on a healthy store. sync_us is uint64: a

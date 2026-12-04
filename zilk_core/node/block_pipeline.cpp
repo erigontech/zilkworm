@@ -1602,10 +1602,20 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                     static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.db_us, UINT32_MAX));
                 out.race_tx.db_us_max =
                     static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.db_us_max, UINT32_MAX));
+                // The last awaited transaction's worker began this long after execute() began
+                // (eng_wall0, the engine class's entry sample, is the block's start in the same clock).
+                const uint64_t t0_ns = reuse_table->race_tx.last_t0_ns;
+                out.race_tx.start_us =
+                    t0_ns >= eng_wall0 && eng_wall0 != 0
+                        ? static_cast<uint32_t>(std::min<uint64_t>((t0_ns - eng_wall0) / 1000, UINT32_MAX))
+                        : 0;
             }
             out.reuse_first_mismatch = rs.first_mismatch;
             out.us.ser = serial_figures(reuse_table->ser);
             out.us.ser.mark_ns = serial_mark_ns_;
+            out.us.ser.reexec_l = rs.reexec_l;
+            out.us.ser.reexec_gap1 = rs.reexec_gap1;
+            out.us.ser.reexec_r = rs.reexec_r;
             std::vector<std::pair<uint32_t, std::string>> top;
             for (const auto& [k, n] : rs.conflict_keys) top.emplace_back(n, k);
             std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
@@ -2410,6 +2420,27 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.coldmiss.slot = fig(sp.hist.slot);
             out.coldmiss.code = fig(sp.hist.code);
             out.coldmiss.node = fig(sp.hist.node);
+            // flat_miss_absent (M2): the metered misses that found no row, split by who
+            // read. engine = the serial backend's own (the check's included); awaited = the
+            // awaited runs'; other = the rest of the hist (the workers, the re-speculation,
+            // the fold's backends). The counts are sums of the same meter, so the parts
+            // tile the total.
+            const auto& rs2 = backend.read_stats();
+            auto absent = [&u32](uint64_t total, uint64_t engine, uint64_t awaited) {
+                BlockPipeline::Outcome::FlatMissAbsent::Kind k;
+                k.engine = u32(engine);
+                k.awaited = u32(awaited);
+                k.total = u32(total);
+                k.other = u32(total >= engine + awaited ? total - engine - awaited : 0);
+                return k;
+            };
+            out.flat_miss_absent.valid = true;
+            out.flat_miss_absent.acc =
+                absent(sp.hist.acc.absent.load(std::memory_order_relaxed), rs2.absent_accounts,
+                       reuse_table ? reuse_table->race_tx.absent_acc : 0);
+            out.flat_miss_absent.slot =
+                absent(sp.hist.slot.absent.load(std::memory_order_relaxed), rs2.absent_slots,
+                       reuse_table ? reuse_table->race_tx.absent_slot : 0);
         }
         // 0: off for this block; 1: the account fold ran on the workers; 2: on, and it ran here (a block too small, a
         // deleted account, a root that is not a branch, no --parallel-folds, or a part that failed); 3: on, and the root the

@@ -84,6 +84,10 @@ struct Outcome {
         //! witness write is outside them). Glossary: docs/host-exec/valid-line.md.
         uint32_t commit_begin_write{0}, commit_block{0}, commit_txn{0}, commit_shared{0}, commit_flat{0},
                  commit_after{0}, commit_persist{0}, commit_flush{0},
+                 //! The commit thread's own major faults over its commit, and the block's dirty
+                 //! bytes (mdbx txn_space_dirty) -- both the previous block's, as commit_* are.
+                 commit_majflt{0};
+        uint64_t commit_bytes{0};
                  //! The steady point (mdbx_env_sync, Options::sync_every) that commit ran, when
                  //! it ran one: commit_syncs 0 or 1, commit_sync_us what it took (uint64: a
                  //! hung fsync is minutes, uint32 would wrap at ~71.6 min). Both zero
@@ -209,6 +213,11 @@ struct Outcome {
             //! The meter's own cost: laps marked, and what one mark costs (measured once,
             //! when the pipeline is made).
             uint32_t marks{0}, mark_ns{0};
+            //! Why each re-execution happened (counters; the classes of M2): L a capture the
+            //! pass had waited for that published late, gap1 the failed observation is the
+            //! sender's nonce (a chain gap), R any other failed check. "none" (no capture) is
+            //! spec_exec_missing.
+            uint32_t reexec_l{0}, reexec_gap1{0}, reexec_r{0};
         } ser;
 
         uint64_t phases() const noexcept {
@@ -261,6 +270,9 @@ struct Outcome {
         uint32_t majflt{0};
         uint32_t db_n{0};
         uint32_t db_us{0}, db_us_max{0};
+        //! The last awaited transaction's worker began this long after execute() began
+        //! (microseconds): how late the awaited tx starts. 0 when nothing was awaited.
+        uint32_t start_us{0};
     } race_tx;
     //! --log-detail (redesign-r2-io.md §1.7.3): the block's cold reads that reached
     //! mdbx, by table (accounts, storage, code, nodes): how many, what they waited,
@@ -307,7 +319,22 @@ struct Outcome {
     struct Refault {
         bool valid{false};
         int64_t workingset_refault_file{0}, pgsteal{0}, file{0}, pgmajfault{0}, io_some_us{0};
+        //! The pressure files' remaining stall sums, the same deltas: io.pressure's "full",
+        //! memory.pressure's "some" and "full" (memory.pressure is a v2 file: 0 on v1).
+        int64_t io_full_us{0}, mem_some_us{0}, mem_full_us{0};
     } refault;
+    //! --log-detail (M2): the flat-cache misses whose lookup found no row -- the reads an
+    //! absence filter (plan item 5) would skip -- split by who read: `engine` the engine
+    //! thread's backend (the serial pass's and the check's), `awaited` the awaited workers'
+    //! runs, `other` the rest of the block's metered readers. Zero with the flag off.
+    //! Glossary: docs/host-exec/valid-line.md.
+    struct FlatMissAbsent {
+        bool valid{false};
+        struct Kind {
+            uint32_t engine{0}, awaited{0}, other{0}, total{0};
+        };
+        Kind acc, slot;
+    } flat_miss_absent;
     //! --log-detail: the container's absolute memory levels (MiB; max_mib -1 = no limit)
     //! and memory.events deltas since the previous reading (0 on the first), plus the flat
     //! cache's own size. Nothing when the cgroup cannot be read.

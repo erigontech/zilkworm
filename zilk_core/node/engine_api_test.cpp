@@ -931,6 +931,7 @@ TEST_CASE("The serial pass's meter is written as the tail of the VALID line's pa
         {"reexec_n", &s.reexec_n}, {"reexec_first", &s.reexec_first}, {"reexec_mdbx", &s.reexec_mdbx},
         {"nocap_n", &s.nocap_n},   {"nocap_first", &s.nocap_first}, {"nocap_mdbx", &s.nocap_mdbx}, {"marks", &s.marks},
         {"mark_ns", &s.mark_ns},
+        {"reexec_l", &s.reexec_l}, {"reexec_gap1", &s.reexec_gap1}, {"reexec_r", &s.reexec_r},
     };
     SECTION("an empty outcome: every member there, all zero") {
         const std::string tail = serial_parts_json(out);
@@ -955,7 +956,7 @@ TEST_CASE("The serial pass's meter is written as the tail of the VALID line's pa
             REQUIRE(parts.contains("ser_" + name));
             CHECK(parts["ser_" + name] == *field);
         }
-        CHECK(tail.ends_with("\"ser_mark_ns\":" + std::to_string(s.mark_ns)));
+        CHECK(tail.ends_with("\"ser_reexec_r\":" + std::to_string(s.reexec_r)));
         // In a line they are the last members of "parts": the member before them and the braces that close it are the caller's.
         const std::string line = "{\"parts\":{\"commit\":7" + tail + "}}";
         const json whole = json::parse(line);
@@ -1052,38 +1053,41 @@ TEST_CASE("The commit thread's phases are written as members of the VALID line's
     const std::vector<std::pair<std::string, uint32_t*>> fields = {
         {"begin_write", &u.commit_begin_write}, {"block", &u.commit_block}, {"txn", &u.commit_txn},
         {"shared", &u.commit_shared},           {"flat", &u.commit_flat},   {"after", &u.commit_after},
-        {"persist", &u.commit_persist},         {"flush", &u.commit_flush},
+        {"persist", &u.commit_persist},         {"flush", &u.commit_flush}, {"majflt", &u.commit_majflt},
     };
     SECTION("an empty outcome: every member there, all zero") {
         const std::string tail = commit_parts_json(out);
         REQUIRE(tail.starts_with(",\"commit_begin_write\":0,"));
         const json parts = json::parse("{" + tail.substr(1) + "}");  // the caller supplies the braces
-        CHECK(parts.size() == fields.size());
+        CHECK(parts.size() == fields.size() + 1);                    // + commit_bytes, which is uint64
         for (const auto& [name, field] : fields) {
             INFO("commit_" << name);
             REQUIRE(parts.contains("commit_" + name));
             CHECK(parts["commit_" + name] == 0);
         }
+        CHECK(parts["commit_bytes"] == 0);
     }
-    SECTION("distinct figures, written in the order they are declared, the last being the witness write") {
+    SECTION("distinct figures, written in the order they are declared, the last being the dirty bytes") {
         uint32_t next = 1000;
         for (const auto& f : fields) *f.second = next++;
         u.commit_persist = 4'000'000'000u;  // the largest a figure can be
+        u.commit_bytes = 7'777'777'777ull;  // uint64: the bytes are not a uint32
         const std::string tail = commit_parts_json(out);
         const json parts = json::parse("{" + tail.substr(1) + "}");
-        CHECK(parts.size() == fields.size());
+        CHECK(parts.size() == fields.size() + 1);
         for (const auto& [name, field] : fields) {
             INFO("commit_" + name);
             REQUIRE(parts.contains("commit_" + name));
             CHECK(parts["commit_" + name] == *field);
         }
-        CHECK(tail.ends_with("\"commit_flush\":" + std::to_string(u.commit_flush)));
+        CHECK(parts["commit_bytes"] == u.commit_bytes);
+        CHECK(tail.ends_with("\"commit_bytes\":" + std::to_string(u.commit_bytes)));
         // In a line they follow the wait that joined the commit, and the setup's figures come after them: the
         // two members and the commas between them are the caller's, the eight in between are ours.
         const json whole = json::parse("{\"parts\":{\"commit_wait\":7" + tail + ",\"begin_read\":3}}");
         CHECK(whole["parts"]["commit_wait"] == 7);
         CHECK(whole["parts"]["begin_read"] == 3);
-        CHECK(whole["parts"].size() == fields.size() + 2);
+        CHECK(whole["parts"].size() == fields.size() + 3);  // + commit_bytes and the caller's two
     }
 }
 

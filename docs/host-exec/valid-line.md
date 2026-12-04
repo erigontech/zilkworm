@@ -168,6 +168,8 @@ any figure -- it spends its time in the next block's `commit_wait`.
 | `commit_after` | Config::after_commit |
 | `commit_persist` | witness_store_->persist: the block's witness appended to the active segment, whose sync_file_range asks for WAIT_AFTER -- so this is the drive's time, and not a copy's |
 | `commit_flush` | witness_store_->flush, the whole resident set dumped at once. Always 0 as the node runs: the incremental log the pipeline builds never reports a dump due, so only a store in dump mode (witness_store.hpp) ever spends time here |
+| `commit_majflt` | the commit thread's own major faults over its commit (begin_write to after_commit): the page reads the write and the caches took, which `majflt.total` is closed before |
+| `commit_bytes` | the block's dirty bytes (mdbx `txn_space_dirty`, the two txn_info loads `commit_txn` names -- taken with the flag off too now) |
 
 ### The steady point (top level, when it ran)
 
@@ -398,6 +400,7 @@ check's up to the observation that failed).
 | member | meaning |
 |---|---|
 | `ser_marks` / `ser_mark_ns` | the meter's own cost: laps marked, and what one mark costs on this machine in nanoseconds (measured once, when the pipeline is made: a clock read, the probe and the charge). Each lap holds about one mark's worth of it, which is all a lap as short as `wait` or `receipt` is |
+| `ser_reexec_l` / `ser_reexec_gap1` / `ser_reexec_r` | why each re-execution happened, counts (M2; the plan's R / L / gap-1 classes): L a capture the pass had waited for that published late (the `race_tx_*` set), gap1 the failed observation is the sender's own nonce (the same sender's previous transaction wrote it -- the chain gap item 4's redo chains on), R any other failed check. "none" (no capture to check) is `spec_exec_missing`. A check can fail twice (the second capture, then the first): the class is the first capture's failed observation, the one that sent the transaction to execution |
 
 ## majflt (both shapes)
 
@@ -478,6 +481,7 @@ those waits, and the max of the wall and the database wait.
 | `race_tx_majflt` | sum of the runs' own major faults |
 | `race_tx_db_n` | sum of the runs' reads that reached mdbx (accounts, slots, codes) |
 | `race_tx_db_us` / `race_tx_db_us_max` | sum / max of what those reads waited, in microseconds |
+| `race_tx_start_us` | how long after execute() began the last awaited transaction's worker began its run (microseconds; the run's start is the meter's entry sample, read against the engine class's). 0 when nothing was awaited -- how late the awaited tx starts is the question M2 asks (a late start with high gas argues for trying unseen high-gas transactions first) |
 
 The runs' wall and CPU each lose the meter's measured own cost (the wall
 around every read's fault sample, taken out of both alike), so neither
@@ -488,6 +492,37 @@ design question needs, is the same with the meter in or out.
 Zero with the flag off: nothing is kept in the capture and nothing is read
 at the waits. The waits that fell back (the pass executed the transaction)
 have no figures; `spec_race_fallback_n` counts them.
+
+## cp_cold_us (detail)
+
+Behind `--log-detail`. The cold-read wall on the engine's critical path,
+in microseconds, derived at print time from figures already on the line:
+`us.parts.db_account + db_slot + db_code` (the engine thread's own db
+waits inside `exec`) plus `race_tx_db_us` (the db share of the awaited
+runs' -- the runs the serial pass waited for in the race, `ser_wait`'s
+waits). "Awaited" is the race's set, the same one `race_tx_*` covers: a
+capture the pass waited for and got (a worker's publish during the wait,
+`--spec-race-serial`'s worker win included); the re-speculation's waits
+(`respec_wait_us`) are not in it. The check's own reads are not: they run
+after `exec`, and `db_*` is the exec stretch's share. This is the number
+the plan's item 5 (absence filter) is gated on. Zero when the engine
+thread never waited on a read and nothing was awaited.
+
+## flat_miss_absent (detail)
+
+Behind `--log-detail`. The flat-cache misses whose lookup found no row --
+the reads an absence filter (plan item 5) would skip, the `B-tree pays a
+leaf read to prove absence` share -- by table and by who read:
+
+| member | meaning |
+|---|---|
+| `flat_miss_absent.acc` / `.slot` | object with `engine` (the engine thread's backend: the serial pass's and the check's misses that found no row), `awaited` (the awaited runs', the `race_tx_*` set), `other` (the block's remaining metered readers: the workers, the re-speculation, the fold's backends), and `total` (all of them; the parts tile it). The gate for item 5 reads `acc`/`slot` against `coldmiss`'s `n` and `cp_cold_us` |
+
+Counted where the read is: the total in the cold-read histogram's meter
+(the flag's gate, so zero with `--log-detail off`), the engine's share in
+the serial backend's read stats. A miss that found a row is not here; a
+flat-cache `kAbsent` (the cache already knows the row is absent) is a hit
+and never reached mdbx.
 
 ## coldmiss (detail)
 
@@ -580,7 +615,8 @@ share the epoch check lost. The reads the pool-pre-executed transactions still s
 
 Behind `--log-detail` (redesign-r2-io.md §1.7.4). The container's own
 cgroup counters, read once after the reply (the engine API reads
-`/sys/fs/cgroup/<proc/self/cgroup's path>/memory.stat` and `io.pressure`)
+`/sys/fs/cgroup/<proc/self/cgroup's path>/memory.stat`, `io.pressure` and
+`memory.pressure`)
 and emitted as the deltas against the previous block's reading. This is
 the eviction and pressure the node's own page-cache use puts on it -- the
 meter the `io_stall` 0/1 classifiers stood in for.
@@ -600,6 +636,8 @@ head-following run; do not sum these per block.
 | `file` | the change in the cgroup's file cache, in bytes, as `memory.stat` reports it (signed: a block that writes more than it reads shrinks it; the neighbours here are pages) |
 | `pgmajfault` | the cgroup's major faults over the block (all threads', `majflt.total` included) |
 | `io_some_us` | the `some` stall microseconds of `io.pressure` over the block |
+| `io_full_us` | the `full` stall microseconds of `io.pressure` -- all non-idle threads were stalled at once |
+| `mem_some_us` / `mem_full_us` | the `some` / `full` stall microseconds of `memory.pressure` -- the cgroup's own reclaim stalls (v2 files: 0 on a v1 host) |
 
 Nothing when a file cannot be read (no cgroup, no `io.pressure` leaves
 `io_some_us` 0), and nothing on the first block: no previous reading to

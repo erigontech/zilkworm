@@ -26,11 +26,13 @@ uint32_t faults_between(uint64_t from, uint64_t to) noexcept;
 //! Calling thread's IO to the idle class, so critical-path reads beat commit writes. Best effort.
 void lower_io_priority() noexcept;
 
-//! --log-detail: one reading of the process's cgroup memory.stat and io.pressure; !ok = fields meaningless.
+//! --log-detail: one reading of the process's cgroup memory.stat and pressure files; !ok = fields meaningless.
 struct CgroupSample {
     bool ok{false};
     uint64_t workingset_refault_file{0}, pgsteal{0}, file{0}, pgmajfault{0};
-    uint64_t io_some_us{0};  //!< io.pressure's "some total=", the stall's running sum
+    //! The pressure files' stall running sums in microseconds: io.pressure's "some" (a missing
+    //! io controller leaves 0) and "full"; memory.pressure's "some" and "full" (v2 files: 0 on v1).
+    uint64_t io_some_us{0}, io_full_us{0}, mem_some_us{0}, mem_full_us{0};
     //! Levels in bytes (memory.max is UINT64_MAX when "max") and memory.events counters.
     uint64_t max_b{0}, cur_b{0}, anon{0}, file_mapped{0}, pagetables{0};
     uint64_t ev_high{0}, ev_max{0}, ev_oom_kill{0};
