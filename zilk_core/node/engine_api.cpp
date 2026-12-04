@@ -1487,7 +1487,7 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                            ",\"early_fold_writers\":" + std::to_string(job.out.us.early_fold_writers) +
                                            ",\"early_fold_unknown\":" + std::to_string(job.out.us.early_fold_unknown) +
                                            ",\"early_fold_unknown_begin\":" + std::to_string(job.out.us.early_fold_unknown_begin) +
-                                           ","\"early_fold_pf_skip\":" + std::to_string(job.out.us.early_fold_pf_skip) +
+                                           ",\"early_fold_pf_skip\":" + std::to_string(job.out.us.early_fold_pf_skip) +
                                            ",\"early_fold_awaited\":" + std::to_string(job.out.us.early_fold_awaited) +
                                            ",\"early_fold_await_slots\":" + std::to_string(job.out.us.early_fold_await_slots) +
                                            ",\"early_fold_await_work_us\":" + std::to_string(job.out.us.early_fold_await_work_us) +

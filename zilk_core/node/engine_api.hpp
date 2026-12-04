@@ -358,6 +358,8 @@ class EngineApi {
     //! A VALID block's tail: the pool's marks for its included transactions, the settled
     //! head, the VALID line (the last sys_println).
     void note_valid_tail(NoteJob& job);
+    //! The VALID line, from the job (note_valid_tail's last print, on whichever thread ran it).
+    void print_valid_line(const NoteJob& job);
 
     //! --note-after-reply: one worker for the jobs the engine thread posts once the reply is out.
     void note_loop();
