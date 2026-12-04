@@ -172,7 +172,7 @@ class AbsenceFilter {
     }
 
     Mode mode_;
-    State state_{State::kOff};
+    std::atomic<State> state_{State::kOff};
     std::unique_ptr<std::atomic<uint64_t>[]> words_;
     uint64_t n_blocks_{0};
     size_t n_words_{0};
