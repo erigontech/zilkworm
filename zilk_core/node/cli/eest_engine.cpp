@@ -480,6 +480,8 @@ struct TempDbPath {
         dir = fs::temp_directory_path() / name;
         path = dir / (name + ".mdbx");
         cleanup();
+        std::error_code ec;
+        fs::create_directories(dir, ec);
     }
     ~TempDbPath() { cleanup(); }
     void cleanup() const {

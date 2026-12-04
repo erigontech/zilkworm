@@ -316,6 +316,8 @@ struct TempDb {
         dir = std::filesystem::temp_directory_path() / name;
         path = dir / (name + ".mdbx");
         cleanup();
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);  // the store's parent: tests copy files in before any open
     }
     ~TempDb() { cleanup(); }
     void cleanup() const {
