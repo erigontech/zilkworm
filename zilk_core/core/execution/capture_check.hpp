@@ -210,8 +210,9 @@ class AccountCheck {
 //! sender's previous transaction wrote it -- a chain gap (the re-exec class gap1).
 inline bool capture_nonce_gap(std::string_view why, const Transaction& txn) noexcept {
     if (why.size() < 2 + 40 + 1 + 5 || why[0] != 'A' || why[1] != ':') return false;
-    const auto& snd = txn.sender();  // recovered by validate_transaction before the check
-    if (why.compare(2, 40, silkworm::to_hex(ByteView{snd.bytes, sizeof snd.bytes})) != 0) return false;
+    const auto snd = txn.sender();  // recovered by validate_transaction before the check
+    if (!snd) return false;
+    if (why.compare(2, 40, silkworm::to_hex(ByteView{snd->bytes, sizeof snd->bytes})) != 0) return false;
     const std::string_view field{why.data() + 43, why.size() - 43};
     return field == "nonce" || field == "nonce0";
 }

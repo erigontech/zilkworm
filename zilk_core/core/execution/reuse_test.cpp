@@ -2681,7 +2681,7 @@ TEST_CASE("The nonce-gap classifier reads the check's why", "[execution][reuse][
     // transaction's sender and its nonce, "nonce" or "nonce0"; anything else is not a gap.
     Transaction txn;
     txn.set_sender(addr_of(7));
-    const std::string sender_hex = silkworm::to_hex(ByteView{txn.sender().bytes, 20});
+    const std::string sender_hex = silkworm::to_hex(ByteView{txn.sender()->bytes, 20});
     CHECK(capture_nonce_gap("A:" + sender_hex + ":nonce", txn));
     CHECK(capture_nonce_gap("A:" + sender_hex + ":nonce0", txn));
     CHECK_FALSE(capture_nonce_gap("A:" + sender_hex + ":balance", txn));
@@ -2689,7 +2689,7 @@ TEST_CASE("The nonce-gap classifier reads the check's why", "[execution][reuse][
     CHECK_FALSE(capture_nonce_gap("S:" + sender_hex + ":slot", txn));
     Transaction other;
     other.set_sender(addr_of(8));
-    CHECK_FALSE(capture_nonce_gap("A:" + silkworm::to_hex(ByteView{other.sender().bytes, 20}) + ":nonce", txn));
+    CHECK_FALSE(capture_nonce_gap("A:" + silkworm::to_hex(ByteView{other.sender()->bytes, 20}) + ":nonce", txn));
     CHECK_FALSE(capture_nonce_gap("", txn));
     CHECK_FALSE(capture_nonce_gap("A:", txn));
     CHECK_FALSE(capture_nonce_gap("A:" + sender_hex.substr(0, 39) + ":nonce", txn));  // a short address

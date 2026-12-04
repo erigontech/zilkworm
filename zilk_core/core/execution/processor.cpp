@@ -758,6 +758,12 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                     if (reuse_->stats.conflict++ == 0) reuse_->stats.first_conflict = static_cast<uint32_t>(tx_index);
                     if (!why.empty()) ++reuse_->stats.conflict_keys[why];
                     if (reuse_->round_two() && !reuse_->predicted(tx_index)) ++reuse_->stats.r2_missed;
+                    // Why the re-execution happened (counters only): a capture the pass had
+                    // waited for that published late (L), a failed check whose observation is
+                    // the sender's nonce (gap1, the chain gap), any other failed check (R).
+                    if (reuse_->awaited(tx_index)) ++reuse_->stats.reexec_l;
+                    else if (capture_nonce_gap(why, txn)) ++reuse_->stats.reexec_gap1;
+                    else ++reuse_->stats.reexec_r;
                 }
             }
         }
@@ -773,14 +779,6 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                 trace_r0 = SerTrace::now();
             }
             if (reuse_ != nullptr && spec == nullptr) ++reuse_->stats.missing;  // no capture to try: the pass runs the transaction itself
-            // Why the re-execution happened (counters only): a capture the pass had waited for
-            // that published late (L), a failed check whose observation is the sender's nonce
-            // (gap1, the chain gap), any other failed check (R). No capture: `missing` above.
-            if (spec != nullptr) {
-                if (reuse_->awaited(tx_index)) ++reuse_->stats.reexec_l;
-                else if (capture_nonce_gap(why, txn)) ++reuse_->stats.reexec_gap1;
-                else ++reuse_->stats.reexec_r;
-            }
             if (reuse_ != nullptr && (reuse_->round_three() || (spec != nullptr && reuse_->wants_fed(tx_index)))) {
                 // The transactions that read from this one are waiting for what it does (they run on its result, not on what its
                 // first capture said it would do): record it, and tell the version map. With the third round on, every
