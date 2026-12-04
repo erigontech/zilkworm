@@ -1176,11 +1176,17 @@ class FlatCache {
                 admit_locked(sh, ep, src, nullptr, nullptr, stale);
                 return;
             }
-            // Built before the lock: a copy of up to 24 KiB is not done under it.
-            auto bytes = std::make_shared<const Bytes>(body.data(), body.size());
             std::lock_guard lk{sh.mu};
             bool stale = false;
             if (!admit_locked(sh, ep, src, nullptr, nullptr, stale)) return;
+            const auto it = sh.map.find(h);
+            if (it != sh.map.end() && !it->second.dead) {
+                // Held: an epoch move makes the reader miss its own entries, and the
+                // body is already cached -- a second ~6 KiB copy would be discarded.
+                note_fill_locked(sh, src, h, false, stale);
+                return;
+            }
+            auto bytes = std::make_shared<const Bytes>(body.data(), body.size());
             CodeEntry e{std::move(bytes), true};
             e.pool = src == Src::kPool;
             note_fill_locked(sh, src, h, codes_.insert_locked(sh, h, std::move(e)), stale);
