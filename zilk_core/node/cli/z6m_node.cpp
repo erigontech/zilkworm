@@ -2454,6 +2454,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
     }
     server.stop();
+    // The diff port touches db/pipe (pushes, witnesses, the pinned reader):
+    // stop it before their close, on every clean stop.
+    if (diff_server) diff_server->stop();
+    diff_api.reset();
     if (txpool && catchup_commit_batch != 0) {
         // No-commit mode writes nothing anywhere: the pool file records
         // transactions whose execution never landed.
@@ -2506,7 +2510,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     // No-commit mode skips it: the dump deletes other heads' files and would
     // be tagged with a head the database never reached.
     if (!cache_persist.empty() && catchup_commit_batch != 0) {
-        if (diff_server) diff_server->stop();
         const auto r = pipe->dump_shared_nodes(cache_persist);
         dumps_ms += r.ms;
         if (r.ok) {

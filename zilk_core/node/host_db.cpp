@@ -507,6 +507,14 @@ Result<std::unique_ptr<HostDb>> HostDb::open(const std::filesystem::path& path,
                         "\",\"note\":\"a steady sync failed earlier: verify the store (state-root check), then delete the marker\"}");
             return std::unexpected(Error::kDbCorrupt);
         }
+        // The bare pre-per-file name is not honoured; name it so the operator knows why it is inert.
+        std::error_code bec;
+        const std::filesystem::path bare = path.parent_path() / "SYNC_FAILED";
+        if (std::filesystem::exists(bare, bec)) {
+            sys_println("{\"db\":\"sync_failed_marker_old\",\"marker\":\"" + bare.string() +
+                        "\",\"note\":\"bare SYNC_FAILED is the retired name; the per-file marker " + marker.string() +
+                        " is the one that blocks\"}");
+        }
         // A marker we cannot stat may be one we cannot see: refuse rather than open over an unknown sync loss.
         if (mec && mec != std::errc::no_such_file_or_directory) {
             sys_println("{\"db\":\"sync_marker_stat_failed\",\"marker\":\"" + marker.string() +
