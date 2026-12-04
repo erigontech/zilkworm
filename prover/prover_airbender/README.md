@@ -76,6 +76,20 @@ CUDAARCHS="80;89;90;120" cargo build --release
 cargo build --release --no-default-features
 ```
 
+### 48 GB cards: the 44 GiB memory preset
+
+Airbender sizes its GPU arena from offline presets and picks the largest that fits the free memory; bd0d5153 ships 21 and 30 GiB only. `patches/airbender_preset_44g.patch` adds a 44 GiB preset (every circuit keeps its GKR layers and witness cosets resident), generated with Airbender's `gpu_memory_sweep` on an RTX PRO 5000 (48.9 GB). Cards with less free memory fall back to 30 GiB; the verification key is unchanged.
+
+```bash
+CUDAARCHS=120 ./cargo_44g.sh     # same cargo args as above; fetches matter-labs/zksync-airbender at the pinned rev
+```
+
+| RTX PRO 5000, 215 Gnosis blocks, resident prover | 30 GiB | 44 GiB |
+|---|---|---|
+| prove median / p90 / max (s) | 3.85 / 3.98 / 5.07 | 3.81 / 3.91 / 4.99 |
+| per block, paired (two runs, both orders) | | -1.1 to -1.3 % median, faster in 206 and 211 of 215 |
+| VRAM | 31.2 GB | 45.5 GB |
+
 The guest binary must be built separately:
 ```bash
 cd ../guest_airbender && make z6m_guest
