@@ -2616,14 +2616,19 @@ TEST_CASE("The re-exec classes: a slot conflict is R, the sender's nonce is gap1
         CHECK(st.reexec_l == 0);
     }
     {
+        // A create reads its own sender's nonce (the new address derives from it), so the
+        // second one's capture holds the parent's nonce; the first one's apply moves it --
+        // the failed observation is the sender's nonce, the chain gap. A value transfer
+        // would not: the nonce bump reads no account, and per_field makes the balance a
+        // threshold that a moved balance still satisfies.
         Scenario sc;
-        sc.name = "one sender's chain: the second capture's nonce is behind";
+        sc.name = "one sender's chain of creates: the second capture's nonce is behind";
         sc.coinbase = addr_of(2);
         sc.parent[sc.coinbase] = eoa(1'000'000);
         const address sender = addr_of(100);
         sc.parent[sender] = eoa(rich());
-        sc.add({.from = sender, .to = addr_of(201), .value = 1'000, .worker = 0});
-        sc.add({.from = sender, .to = addr_of(202), .value = 1'000, .worker = 1});
+        sc.add({.from = sender, .value = 100, .worker = 0});
+        sc.add({.from = sender, .value = 100, .worker = 1});
         const auto& st = check(sc, Pass{.per_field = true}).stats;
         INFO(conflicts_of(st));
         CHECK(st.conflict == 1);
