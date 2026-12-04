@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <catch2/catch_test_macros.hpp>
 
+#include <pthread.h>
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -9,6 +10,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <optional>
 #include <cstdlib>
 #include <vector>
 #include <fstream>
@@ -372,6 +375,64 @@ TEST_CASE("a stop signal kills the leaf's whole process group", "[leaf][signal]"
     CHECK(again.error().kind == LeafErrorKind::interrupted);
 }
 
+TEST_CASE("a leaf spawned from a thread with stop signals blocked can be stopped by SIGTERM", "[leaf][signal]") {
+    const fs::path dir = tmp_dir();
+    fs::remove(dir / "mask_pid.txt");
+    fs::remove(dir / "mask_blk.txt");
+    auto j = job("mask");
+    ExternalCommandLeafExecutor ex(opts({script("mask.sh", "grep SigBlk /proc/$$/status > " + (dir / "mask_blk.txt").string() +
+                                                               "\necho $$ > " + (dir / "mask_pid.txt").string() + "\nexec sleep 60")
+                                             .string()},
+                                        120));
+    std::optional<std::expected<Stream256, LeafError>> r;
+    std::thread ahead([&] {
+        sigset_t set;
+        sigemptyset(&set);
+        for (const int sg : {SIGINT, SIGTERM, SIGHUP}) sigaddset(&set, sg);
+        pthread_sigmask(SIG_BLOCK, &set, nullptr);
+        r = ex.run(j);
+    });
+    const long leaf = std::stol(wait_text(dir / "mask_pid.txt"));
+    const auto t0 = std::chrono::steady_clock::now();
+    kill(leaf, SIGTERM);
+    ahead.join();
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+    CHECK(slurp(dir / "mask_blk.txt").find("0000000000000000") != std::string::npos);
+    REQUIRE(r.has_value());
+    REQUIRE_FALSE(r->has_value());
+    CHECK(r->error().kind == LeafErrorKind::exit_nonzero);
+    CHECK(r->error().exit_code == 128 + SIGTERM);
+}
+
+TEST_CASE("LeafJob::cancel kills the leaf group and reports interrupted", "[leaf][signal]") {
+    const fs::path pids = tmp_dir() / "cancel_pids.txt";
+    fs::remove(pids);
+    auto j = job("cancel");
+    std::atomic<bool> cancel{false};
+    j.cancel = &cancel;
+    ExternalCommandLeafExecutor ex(opts({script("cancel.sh", "sleep 60 &\necho $$ $! > " + pids.string() + "\nwait").string()}, 120));
+    std::chrono::steady_clock::time_point set_at;
+    std::thread t([&] {
+        wait_text(pids);
+        set_at = std::chrono::steady_clock::now();
+        cancel.store(true);
+    });
+    const auto r = ex.run(j);
+    const auto done = std::chrono::steady_clock::now();
+    t.join();
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().kind == LeafErrorKind::interrupted);
+    CHECK(done - set_at < std::chrono::milliseconds(1000));
+    CHECK_FALSE(ScopedStopHandlers::stop_requested());
+    std::istringstream in(slurp(pids));
+    long sh = 0, sleeper = 0;
+    in >> sh >> sleeper;
+    REQUIRE(sh > 0);
+    CHECK(gone_within(sh, 3000));
+    CHECK(gone_within(sleeper, 3000));
+    CHECK_FALSE(fs::exists(j.out));
+}
+
 TEST_CASE("the direct leaf child dies with the driver", "[leaf][signal]") {
     const fs::path pids = tmp_dir() / "pdeath_pids.txt";
     fs::remove(pids);
@@ -470,4 +531,53 @@ TEST_CASE("the executor parses the steps line from the leaf output", "[leaf][ext
         REQUIRE(run_with("echo 'z6m_zisk_leaf: steps 12x'; echo ' z6m_zisk_leaf: steps 9'; echo 'z6m_zisk_leaf: steps '"));
         CHECK_FALSE(steps.has_value());
     }
+}
+
+TEST_CASE("MFBD-derived fake publics equal the witness-JSON ones on every sample", "[leaf][fake]") {
+    size_t checked = 0;
+    for (const auto& e : fs::directory_iterator(samples_dir())) {
+        if (!fs::exists(e.path() / "witness.mfbd") || !fs::exists(e.path() / "witness.json")) continue;
+        const std::string mfbd = slurp(e.path() / "witness.mfbd");
+        const std::span<const uint8_t> raw(reinterpret_cast<const uint8_t*>(mfbd.data()), mfbd.size());
+        const auto from_json = derive_fake_publics(slurp(e.path() / "witness.json"), kChiadoChainId);
+        const auto from_mfbd = derive_fake_publics_mfbd(raw, kChiadoChainId);
+        INFO(e.path().string());
+        REQUIRE(from_json);
+        REQUIRE(from_mfbd);
+        CHECK(encode(*from_mfbd) == encode(*from_json));
+        std::string framed(8, '\0');
+        for (size_t i = 0; i < 8; ++i) framed[i] = static_cast<char>(static_cast<uint64_t>(mfbd.size()) >> (8 * i));
+        framed += mfbd;
+        const auto from_framed =
+            derive_fake_publics_mfbd({reinterpret_cast<const uint8_t*>(framed.data()), framed.size()}, kChiadoChainId);
+        REQUIRE(from_framed);
+        CHECK(encode(*from_framed) == encode(*from_json));
+        ++checked;
+    }
+    CHECK(checked > 100);
+}
+
+TEST_CASE("a mutilated MFBD is refused by the fake leaf", "[leaf][fake]") {
+    std::string good;
+    for (const auto& e : fs::directory_iterator(samples_dir()))
+        if (fs::exists(e.path() / "witness.mfbd")) {
+            good = slurp(e.path() / "witness.mfbd");
+            break;
+        }
+    REQUIRE(good.size() > 200);
+    auto refused = [](const std::string& b) {
+        return !derive_fake_publics_mfbd({reinterpret_cast<const uint8_t*>(b.data()), b.size()}, kChiadoChainId);
+    };
+    CHECK(refused(good.substr(0, 60)));
+    std::string bad_offset = good;
+    bad_offset[16 + 16 + 3] = static_cast<char>(0x7f);  // blocks section offset far past the end
+    CHECK(refused(bad_offset));
+    std::string empty_ancestors = good;
+    uint32_t anc = 0;
+    for (int k = 3; k >= 0; --k) anc = anc << 8 | static_cast<uint8_t>(good[static_cast<size_t>(16 + 24 + k)]);
+    empty_ancestors[16 + anc] = static_cast<char>(0xc0);
+    CHECK(refused(empty_ancestors));
+    std::string garbled = good;
+    garbled[0] = 'X';
+    CHECK(refused(garbled));
 }

@@ -6,6 +6,7 @@
 
 #include <fstream>
 #include <iterator>
+#include <map>
 
 #include <nlohmann/json.hpp>
 
@@ -50,6 +51,10 @@ Result<void> atomic_write(const fs::path& target, const std::string& bytes) {
         ::close(dfd);
     }
     return {};
+}
+
+bool sidecar_suffix_ok(const std::string& s) {
+    return !s.empty() && s != "bin" && s != "json" && s.find('/') == std::string::npos && s.find("..") == std::string::npos;
 }
 
 Result<std::string> read_text(const fs::path& p) {
@@ -101,6 +106,18 @@ Result<ProofArtifact> ProofStore::save(const ProofArtifact& a) {
     if (!in) return fail("cannot read blob " + a.blob.string());
     const std::string blob((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     if (auto r = atomic_write(d / (name + ".bin"), blob); !r) return std::unexpected(r.error());
+    nlohmann::json files = nlohmann::json::object();
+    std::map<std::string, fs::path> stored;
+    for (const auto& [suffix, path] : a.sidecars) {
+        if (!sidecar_suffix_ok(suffix))
+            return fail("bad sidecar suffix '" + suffix + "'");
+        auto bytes = read_text(path);
+        if (!bytes) return std::unexpected(bytes.error());
+        const std::string file = name + "." + suffix;
+        if (auto r = atomic_write(d / file, *bytes); !r) return std::unexpected(r.error());
+        files[suffix] = file;
+        stored[suffix] = d / file;
+    }
 
     nlohmann::json j;
     j["backend"] = a.backend;
@@ -113,10 +130,24 @@ Result<ProofArtifact> ProofStore::save(const ProofArtifact& a) {
     j["blob"] = name + ".bin";
     j["anchorNumber"] = range->anchor.number;
     j["terminalNumber"] = range->terminal.number;
+    if (!files.empty()) j["files"] = files;
+    if (!a.tool.empty()) j["tool"] = a.tool;
+    if (a.proof_bytes) j["proofBytes"] = *a.proof_bytes;
+    if (a.prove_ms) j["proveMs"] = *a.prove_ms;
+    if (!a.remote_job.empty()) j["remoteJob"] = a.remote_job;
+    if (a.gpu) j["gpu"] = *a.gpu;
+    if (!a.hardware_id.empty()) j["hardwareId"] = a.hardware_id;
+    if (!a.remote_stage_ms.empty()) j["remoteStageMs"] = a.remote_stage_ms;
+    if (a.local_inspect) j["localInspect"] = *a.local_inspect;
+    j["prover"] = a.prover.empty() ? a.backend : a.prover;
+    j["real"] = is_real_tool(a.tool);
+    if (a.resident) j["resident"] = *a.resident;
+    if (!a.timing.empty()) j["timing"] = a.timing;
     if (auto r = atomic_write(d / (name + ".json"), j.dump(2) + "\n"); !r) return std::unexpected(r.error());
 
     ProofArtifact out = a;
     out.blob = d / (name + ".bin");
+    out.sidecars = std::move(stored);
     return out;
 }
 
@@ -148,6 +179,30 @@ Result<ProofArtifact> ProofStore::load(std::string_view backend, Stage s, uint64
         if (blob_name != range_name(range->anchor.number, range->terminal.number) + ".bin")
             return fail("manifest blob name is not <anchor>-<terminal>.bin: " + blob_name);
         a.blob = manifest.parent_path() / blob_name;
+        if (j.contains("files")) {
+            for (const auto& [suffix, file] : j.at("files").items()) {
+                if (!sidecar_suffix_ok(suffix)) return fail("manifest has a bad sidecar suffix '" + suffix + "'");
+                const std::string f = file.get<std::string>();
+                if (f != range_name(range->anchor.number, range->terminal.number) + "." + suffix)
+                    return fail("manifest sidecar name is not <anchor>-<terminal>.<suffix>: " + f);
+                a.sidecars[suffix] = manifest.parent_path() / f;
+            }
+        }
+        if (j.contains("tool")) a.tool = j.at("tool").get<std::string>();
+        if (j.contains("proofBytes")) a.proof_bytes = j.at("proofBytes").get<uint64_t>();
+        if (j.contains("proveMs")) a.prove_ms = j.at("proveMs").get<uint64_t>();
+        if (j.contains("remoteJob")) {
+            a.remote_job = j.at("remoteJob").get<std::string>();
+            if (a.remote_job.size() != 64 || a.remote_job.find_first_not_of("0123456789abcdef") != std::string::npos)
+                return fail("manifest remoteJob is not 64 lowercase hex digits");
+        }
+        if (j.contains("localInspect")) a.local_inspect = j.at("localInspect").get<bool>();
+        if (j.contains("prover")) a.prover = j.at("prover").get<std::string>();
+        if (j.contains("resident")) a.resident = j.at("resident").get<bool>();
+        if (j.contains("gpu") && !j.at("gpu").is_null()) a.gpu = j.at("gpu").get<int64_t>();
+        if (j.contains("hardwareId")) a.hardware_id = j.at("hardwareId").get<std::string>();
+        if (j.contains("remoteStageMs")) a.remote_stage_ms = j.at("remoteStageMs").get<std::map<std::string, uint64_t>>();
+        if (j.contains("timing")) a.timing = j.at("timing").get<std::map<std::string, uint64_t>>();
         if (a.backend != backend || stage_of(a.kind) != s) return fail("manifest backend or kind does not match its location");
         if (range->anchor.number != anchor || range->terminal.number != terminal)
             return fail("manifest publics do not match the file name " + manifest.filename().string());

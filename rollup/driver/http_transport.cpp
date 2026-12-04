@@ -43,6 +43,20 @@ WitnessResult<HttpEndpoint> parse_http_url(std::string_view url) {
 HttpRpcTransport::HttpRpcTransport(HttpEndpoint endpoint, unsigned io_timeout_s) : impl_(new Impl{std::move(endpoint), io_timeout_s, {}, {}, {}}) {}
 HttpRpcTransport::~HttpRpcTransport() = default;
 
+void HttpRpcTransport::close_idle() {
+    std::vector<std::unique_ptr<zilkworm::host::HttpClient>> drop;
+    {
+        std::lock_guard lock(impl_->mu);
+        drop.swap(impl_->idle);
+    }
+    for (auto& c : drop) c->close();
+}
+
+size_t HttpRpcTransport::idle_count() const {
+    std::lock_guard lock(impl_->mu);
+    return impl_->idle.size();
+}
+
 WitnessResult<std::string> HttpRpcTransport::call(std::string_view method, std::string_view params_json) {
     std::unique_ptr<zilkworm::host::HttpClient> client;
     {

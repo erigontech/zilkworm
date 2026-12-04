@@ -34,6 +34,7 @@ public:
     std::string_view id() const override { return "rpc"; }
     WitnessResult<BlockWitness> fetch(uint64_t number) override;
     WitnessResult<BlockRef> header(uint64_t number) override;  // one eth_getBlockByNumber call
+    void release_connections() override { transport_->close_idle(); }
     bool tracks_canonical_chain() const override { return true; }
 
     // eth_blockNumber; not_synced when it is 0.

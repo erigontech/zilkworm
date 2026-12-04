@@ -41,6 +41,7 @@ public:
     std::string_view id() const override { return "node"; }
     WitnessResult<BlockWitness> fetch(uint64_t number) override;
     WitnessResult<BlockRef> header(uint64_t number) override;
+    void release_connections() override { transport_->close_idle(); }
 
 private:
     WitnessResult<std::string> call(std::string_view method, std::string_view params);

@@ -109,8 +109,15 @@ Result<std::optional<Slots>> run_fold_witness(const fs::path& generator, const f
     posix_spawn_file_actions_addclosefrom_np(&fa, 3);
     const std::string gen = generator.string(), in = input.string(), out = output.string();
     char* argv[] = {const_cast<char*>(gen.c_str()), const_cast<char*>(in.c_str()), const_cast<char*>(out.c_str()), nullptr};
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    sigset_t none;
+    sigemptyset(&none);
+    posix_spawnattr_setsigmask(&attr, &none);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
     pid_t pid = 0;
-    const int rc = posix_spawn(&pid, gen.c_str(), &fa, nullptr, argv, environ);
+    const int rc = posix_spawn(&pid, gen.c_str(), &fa, &attr, argv, environ);
+    posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&fa);
     if (rc != 0) return fail("cannot run " + gen + ": errno " + std::to_string(rc));
 

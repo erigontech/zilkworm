@@ -36,13 +36,14 @@
 
 ## The tests read one samples variable
 
-`rollup_driver.tests` and `rollup_leaf.tests` need `-DZILK_ROLLUP_SAMPLES_DIR=<L4/samples>` (or env `ROLLUP_SAMPLES_DIR`); they fail with that hint when unset. `[rpc]` uses `ZILK_ROLLUP_RPC_URL` or env `ROLLUP_RPC_URL`.
+`rollup_driver.tests` and `rollup_leaf.tests` need `-DZILK_ROLLUP_SAMPLES_DIR=<L4/samples>` (or env `ROLLUP_SAMPLES_DIR`); they fail with that hint when unset. `[rpc]` uses `ZILK_ROLLUP_RPC_URL` or env `ROLLUP_RPC_URL`, and its tests skip when that URL is unreachable.
 
 ## The CLI is hardened
 
 | Item | Behaviour |
 |---|---|
 | Flags | Explicit allow-list; an unknown flag or a repeated flag (except `--leaf-arg`) exits 2 |
+| ZisK backend | `--backend zisk` takes the ZisK flags of `rollup/backend/README.md` and keys from `--keys-json` or the three key flags; `--test-keys` exits 2, as does a missing `--leaf-elf`, or a missing `--aggregation-toml` for a range of more than one block. Each leaf job writes the framed guest input `jobs/block/<n>/zisk.input` and proves it with `--leaf-elf`; the proved publics must equal the leaf stream |
 | Fake leaf | `--leaf-arg` carrying `--fake-leaf-...` exits 2 unless `--allow-fake-leaf` is given; with it, a duplicate is dropped and the driver adds the flag once |
 | Range cap | More than 10000 blocks (`kMaxRangeBlocks`) exits 2 before any allocation |
 | Exceptions | An uncaught `std::exception` after the lock drops the outputs, emits a `stopped` `run` event and exits 1 |
@@ -53,6 +54,17 @@
 | Leaf binding | `leaf.json` records `streamSha256`, `witnessSha256` and `mfbdSha256`; any mismatch redoes the leaf |
 | Failed run | Every non-zero exit after the lock drops the range's `calldata.json`, `anchor.json` and the proof store calldata copy. The `run` event lists them in `removedOutputs`, except when `events.jsonl` cannot be opened or written |
 | Events write | A short or failed write to `events.jsonl` prints an error and the run exits 1; a torn last line is closed with a newline first |
+
+## Job events carry the tool, proof size, prove time and host
+
+| Field | Events | Meaning |
+|---|---|---|
+| `tool` | leaf, fold, wrap, calldata | `mock`, `fake`, or `cargo-zisk <version>` (1.4.0-alpha by default) |
+| `proofBytes` | same, done and skipped | Size of the stage's proof file from the artifact manifest (leaf: the proof, not the 256-byte stream in `outputBytes`; calldata: the wrapped proof) |
+| `proveMs` | leaf, fold, wrap, done and skipped | Wall time of the proving command(s) from the manifest; absent on calldata; `durationMs` stays the whole job |
+| `hardwareId` | every event after backend start | `host:<hostname>/gpu:<model>x<count>/cuda:<ver>` (mixed GPUs: `<modelA>x<n>+<modelB>x<m>`; no CUDA version: `cuda:unknown`) or `host:<hostname>/cpu:<model>` |
+
+Each run writes `<store>/hardware.json`: `{hostname, cpuModel, cpuCores, memGiB, gpus:[{model, memMiB, driver}], cuda, zisk}` from `/proc/cpuinfo`, `/proc/meminfo` and `nvidia-smi` when on `PATH` (exit 0 required, 10 s limit, logs under `<chain>/work/hardware/`); `zisk` is the backend tool.
 
 ## The warning event marks a skipped cross-check
 

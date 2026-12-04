@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // z6m_rollup_backend: prove-leaf | fold | wrap | verify | calldata over a store directory.
+#include <csignal>
 #include <charconv>
 #include <cstdio>
 #include <map>
@@ -13,20 +14,22 @@ namespace {
 using namespace zilk::rollup;
 namespace fs = std::filesystem;
 
-// rollup/vectors/public_values_v1.json constants.example_keys (leaf and recurser VKs are fake)
-constexpr const char* kTestLeafVk = "0xe750ad0a415e87749048607583b2d8826082e8517d98eacf97e27a499873dfe4";
-constexpr const char* kTestRootC = "0x6b2490fba336fb00f0c8719a961de309a8db6f43a9bfb7575ca5f014d609b265";
-constexpr const char* kTestRecurserVk = "0x83ed6067e3c172f3ab69524144b7f0f5f43192e2b471545120a01182a1864c31";
-
 constexpr const char* kUsage =
     "usage: z6m_rollup_backend <prove-leaf|fold|wrap|verify|calldata> --store DIR [options]\n"
     "  common:     --backend mock|zisk (mock)  --chain-id N (10200 Chiado, 100 Gnosis)  --work-dir DIR (<store>/work)\n"
-    "              --leaf-vk 0x..  --root-c 0x..  --recurser-vk 0x..  or  --test-keys\n"
+    "              --keys-json FILE  or  --leaf-vk 0x..  --root-c 0x..  --recurser-vk 0x..  or  --test-keys (mock)\n"
+    "  zisk:       --zisk-cli PATH --zisk-dev-cli PATH --zisk-host PATH --leaf-elf PATH --aggregation-toml PATH\n"
+    "              [--proving-key DIR] [--proving-key-snark DIR] [--gpu] [--zisk-timeout-s N (3600)]\n"
+    "               [--zisk-version V (else keys.json zisk, else env ZISK_VERSION, else the build default)] [--zisk-resident Z6M_PROVER_ZISK [--zisk-resident-idle-s N (30)]]\n"
+    "  remote zisk: --prover-url http://127.0.0.1:PORT [--prover-poll-ms N (2000)] [--prover-url-allow-remote]\n"
+    "               [--prover-max-proof-mib N (64)] [--remote-no-local-inspect]\n"
+    "               [--prover zisk|airbender (zisk): the server's prover]\n"
+    "              (tools not needed; --leaf-elf or keys.json leafElfSha256 names the ELF)\n"
     "              --witness-generator PATH   circom AggregatePublics generator; omit for the C++ rule only\n"
     "              --generator-timeout SECONDS (120)\n"
-    "  prove-leaf: --slots FILE [--block N]\n"
+    "  prove-leaf: --slots FILE [--block N]   zisk: --input FRAMED_INPUT [--slots FILE] [--elf PATH]\n"
     "  fold:       --a ANCHOR-TERMINAL --b ANCHOR-TERMINAL   (each found in fold/ or leaf/)\n"
-    "  wrap:       --range ANCHOR-TERMINAL [--wrapper mock]\n"
+    "  wrap:       --range ANCHOR-TERMINAL [--wrapper mock|pilfflonk] (by backend)\n"
     "  verify:     --range ANCHOR-TERMINAL                  (wrap/, else fold/, else leaf/)\n"
     "  calldata:   --range ANCHOR-TERMINAL                  (writes calldata/ and prints its path)\n";
 
@@ -53,14 +56,18 @@ Result<ProofArtifact> find_artifact(const ProofStore& store, const std::string& 
 }  // namespace
 
 int main(int argc, char** argv) {
+    struct sigaction cur {};
+    sigaction(SIGCHLD, nullptr, &cur);
+    if (cur.sa_handler == SIG_IGN) signal(SIGCHLD, SIG_DFL);  // waitid needs SIGCHLD
     if (argc < 2) return std::fputs(kUsage, stderr), 2;
     const std::string cmd = argv[1];
     std::map<std::string, std::string> opt;
     for (int i = 2; i < argc; ++i) {
         const std::string k = argv[i];
-        if (k == "--test-keys") {
+        if (k == "--test-keys" || k == "--gpu" || k == "--prover-url-allow-remote" || k == "--remote-no-local-inspect") {
             opt[k] = "1";
         } else if (k.starts_with("--") && i + 1 < argc) {
+            if (opt.contains(k)) return std::fprintf(stderr, "error: %s given twice\n", k.c_str()), 2;
             opt[k] = argv[++i];
         } else {
             return std::fputs(kUsage, stderr), 2;
@@ -77,19 +84,11 @@ int main(int argc, char** argv) {
         if (!parse_u64(opt["--generator-timeout"], secs) || secs > 86400 * 365) return die("bad --generator-timeout");
         cfg.generator_timeout = std::chrono::seconds(static_cast<int64_t>(secs));
     }
-    const bool test_keys = opt.contains("--test-keys");
-    auto key = [&](const char* flag, const char* test_value, Bytes32& out) {
-        auto k = bytes32_from_hex(opt.contains(flag) ? opt[flag] : (test_keys ? test_value : ""));
-        if (k) out = *k;
-        return k.has_value();
-    };
-    if (!key("--leaf-vk", kTestLeafVk, cfg.leaf_program_vk) || !key("--root-c", kTestRootC, cfg.root_c) ||
-        !key("--recurser-vk", kTestRecurserVk, cfg.recurser_vk))
-        return die("keys needed: --leaf-vk, --root-c, --recurser-vk (32-byte hex) or --test-keys");
+    const std::string backend_id = get("--backend", "mock");
+    if (auto r = apply_backend_flags(opt, backend_id, cfg); !r) return die(r.error().message);
     cfg.work_dir = opt.contains("--work-dir") ? fs::path(opt["--work-dir"]) : fs::path(opt["--store"]) / "work";
     cfg.witness_generator = get("--witness-generator");
 
-    const std::string backend_id = get("--backend", "mock");
     auto backend = make_backend(backend_id, cfg);
     if (!backend) return die(backend.error().message);
     ProofStore store(opt["--store"], cfg.chain_id);
@@ -123,7 +122,7 @@ int main(int argc, char** argv) {
     if (cmd == "wrap") {
         auto p = find_artifact(store, backend_id, get("--range"), {Stage::fold, Stage::leaf});
         if (!p) return die(p.error().message);
-        auto out = (*backend)->wrap(*p, get("--wrapper", "mock"));
+        auto out = (*backend)->wrap(*p, get("--wrapper", backend_id == "zisk" ? "pilfflonk" : "mock"));
         return out ? report(*out) : die(out.error().message);
     }
     if (cmd == "verify") {

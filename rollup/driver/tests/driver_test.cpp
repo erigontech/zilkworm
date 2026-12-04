@@ -19,6 +19,7 @@
 #include <nlohmann/json.hpp>
 
 #include "file_source.hpp"
+#include "live_rpc.hpp"
 #include "rpc_source.hpp"
 #include "shaping.hpp"
 
@@ -62,11 +63,6 @@ std::vector<uint64_t> sample_numbers() {
     return pick;
 }
 
-std::string rpc_url() {
-    const char* env = std::getenv("ROLLUP_RPC_URL");
-    return env != nullptr && *env != '\0' ? env : ROLLUP_RPC_URL;
-}
-
 std::string hex_of(const Bytes32& b) { return to_hex(b); }
 
 // Serves canned responses; counts concurrent calls.
@@ -98,7 +94,7 @@ public:
 class LoopbackServer {
 public:
     explicit LoopbackServer(std::string response) : response_(std::move(response)) {
-        fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
         sockaddr_in a{};
         a.sin_family = AF_INET;
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -112,7 +108,7 @@ public:
             while (!stop_) {
                 pollfd p{fd_, POLLIN, 0};
                 if (::poll(&p, 1, 50) <= 0) continue;
-                const int c = ::accept(fd_, nullptr, nullptr);
+                const int c = ::accept4(fd_, nullptr, nullptr, SOCK_CLOEXEC);
                 if (c < 0) continue;
                 char buf[4096];
                 (void)::recv(c, buf, sizeof buf, 0);
@@ -393,15 +389,11 @@ TEST_CASE("the call deadline stops retries", "[retry]") {
 }
 
 TEST_CASE("live Erigon: two consecutive recent blocks", "[rpc]") {
-    RpcSourceOptions o;
-    o.url = rpc_url();
-    auto src = RpcWitnessSource::open(o);
-    REQUIRE(src.has_value());
-    auto head = (*src)->latest_block_number();
-    REQUIRE(head.has_value());
-    const uint64_t from = *head - 50;  // inside the ~20000-block witness window
+    auto live = test::live_rpc_or_skip();
+    auto& src = live.source;
+    const uint64_t from = live.head - 50;  // inside the ~20000-block witness window
     const auto t0 = std::chrono::steady_clock::now();
-    auto blocks = (*src)->fetch_range(from, from + 1, 4);
+    auto blocks = src->fetch_range(from, from + 1, 4);
     const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     REQUIRE(blocks.size() == 2);
     for (size_t i = 0; i < 2; ++i) {
@@ -414,6 +406,6 @@ TEST_CASE("live Erigon: two consecutive recent blocks", "[rpc]") {
                       << " mfbd=" << blocks[i]->mfbd.size() << " fetch_s=" << blocks[i]->fetch_seconds);
     }
     CHECK(blocks[1]->facts.parent_hash == blocks[0]->facts.hash);
-    CHECK((*src)->peak_in_flight() <= 4);
+    CHECK(src->peak_in_flight() <= 4);
     WARN("wall for 2 blocks, concurrency 2: " << wall << " s");
 }

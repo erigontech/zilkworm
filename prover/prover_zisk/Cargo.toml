@@ -26,6 +26,7 @@ ziskemu = "=1.4.0-alpha"
 default = ["cpu-only"]
 cpu-only = ["zisk-sdk/cpu-only"]
 gpu = []
+resident = []
 
 [dependencies]
 zisk-sdk = { workspace = true }

@@ -53,6 +53,8 @@ struct BlockWitness {
     std::vector<uint8_t> mfbd;  // always set by the JSON sources
     uint64_t raw_block_bytes = 0;  // 0 when unknown
     double fetch_seconds = 0;
+    double wait_seconds = 0;  // part of fetch_seconds spent waiting for the block to appear
+    std::string source;  // id of the source that served it, when it differs from the asked one
 };
 
 // A node source fills mfbd only; facts come from a header call.
@@ -66,6 +68,8 @@ public:
     virtual WitnessResult<BlockRef> header(uint64_t number);
     // True when header() reads the node's current canonical chain, so cached witnesses can be checked for reorgs.
     virtual bool tracks_canonical_chain() const { return false; }
+    // Closes idle keep-alive connections; a fetch thread calls it when it runs out of blocks.
+    virtual void release_connections() {}
     // Results in block order; at most max_concurrency fetches at once.
     virtual std::vector<WitnessResult<BlockWitness>> fetch_range(uint64_t from, uint64_t to, unsigned max_concurrency);
 };

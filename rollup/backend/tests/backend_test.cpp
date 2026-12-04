@@ -280,23 +280,10 @@ TEST_CASE("zisk publics conversion", "[zisk]") {
     CHECK_FALSE(publics_from_solidity_form(form).has_value());
 }
 
-TEST_CASE("zisk backend reports unavailable", "[zisk]") {
+TEST_CASE("zisk backend refuses a config without tools or keys", "[zisk]") {
     auto b = make_backend("zisk", {});
-    REQUIRE(b.has_value());
-    const std::string want = "zisk backend not available on this machine";
-    auto r = (*b)->prove_leaf({});
-    REQUIRE_FALSE(r.has_value());
-    CHECK(r.error().message == want);
-    ProofArtifact art;
-    auto f = (*b)->fold(art, art);
-    REQUIRE_FALSE(f.has_value());
-    CHECK(f.error().message == want);
-    auto w = (*b)->wrap(art, "plonk");
-    REQUIRE_FALSE(w.has_value());
-    CHECK(w.error().message == want);
-    auto v = (*b)->verify(art);
-    REQUIRE_FALSE(v.has_value());
-    CHECK(v.error().message == want);
+    REQUIRE_FALSE(b.has_value());
+    CHECK(b.error().message.find("--zisk-cli") != std::string::npos);
     CHECK_FALSE(make_backend("nope", {}).has_value());
 }
 
@@ -384,7 +371,7 @@ void run_end_to_end(const fs::path& generator, const std::string& tag) {
     CHECK(wrapped->wrapper_id == "mock");
     REQUIRE(be.verify(*wrapped).has_value());
     CHECK_FALSE(be.wrap(*wrapped, "mock").has_value());
-    CHECK_FALSE(be.wrap(*saved_fold, "plonk").has_value());
+    CHECK_FALSE(be.wrap(*saved_fold, "pilfflonk").has_value());
     auto saved_wrap = store.save(*wrapped);
     REQUIRE(saved_wrap.has_value());
 
@@ -660,7 +647,7 @@ TEST_CASE("parse_u64 accepts u64 and rejects the rest", "[cli]") {
 TEST_CASE("the circom generator child inherits no fd above 2", "[circom]") {
     const fs::path dir = fresh_dir("generator_fds");
     const fs::path seen = dir / "fds.txt", gen = dir / "gen.sh";
-    std::ofstream(gen) << "#!/bin/sh\nfor f in /proc/$$/fd/*; do readlink \"$f\"; done > " << seen.string() << "\nexit 1\n";
+    std::ofstream(gen) << "#!/bin/sh\nfor f in /proc/$$/fd/*; do echo \"${f##*/} $(readlink \"$f\")\"; done > " << seen.string() << "\nexit 1\n";
     chmod(gen.c_str(), 0755);
     int sv[2];
     REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);  // not close-on-exec
@@ -670,7 +657,10 @@ TEST_CASE("the circom generator child inherits no fd above 2", "[circom]") {
     close(sv[1]);
     CHECK_FALSE(r.has_value());
     std::ifstream in(seen);
-    std::string all((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    CHECK_FALSE(all.empty());
-    CHECK(all.find("socket:") == std::string::npos);
+    size_t lines = 0;
+    for (std::string line; std::getline(in, line); ++lines) {
+        INFO(line);
+        if (std::stoi(line) > 2) CHECK(line.find("socket:") == std::string::npos);  // stdio is the caller's
+    }
+    CHECK(lines > 0);
 }

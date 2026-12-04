@@ -1,6 +1,11 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 
+mod inspect;
+#[cfg_attr(not(feature = "resident"), allow(dead_code))]
+mod resident;
+#[cfg(feature = "resident")]
+mod resident_sdk;
 mod service;
 mod stdin_builders;
 
@@ -47,7 +52,11 @@ impl Executor {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "z6m_prover_zisk", about = "Zilkworm prover service (ZisK)")]
+#[command(
+    name = "z6m_prover_zisk",
+    about = "Zilkworm prover service (ZisK)",
+    version = concat!(env!("CARGO_PKG_VERSION"), " (zisk-sdk ", env!("Z6M_ZISK_SDK_VERSION"), ") ", env!("Z6M_RESIDENT"))
+)]
 struct Args {
     /// Run the continuous prover service (requires --rpc-url)
     ///
@@ -234,6 +243,30 @@ enum Command {
         #[arg(long)]
         proof_type: Option<String>,
     },
+    /// Print a ZisK proof file's kind, keys and publics as one JSON line (keyless)
+    Inspect {
+        /// Proof file path
+        #[arg(long)]
+        proof_path: PathBuf,
+    },
+    /// Keep one prover loaded: JSON jobs on stdin, JSON replies on stdout, exit at EOF
+    Resident {
+        /// Guest ELF
+        #[arg(long)]
+        elf: PathBuf,
+        /// Proving key dir
+        #[arg(long)]
+        proving_key: PathBuf,
+        /// Pilfflonk SNARK proving key dir
+        #[arg(long)]
+        proving_key_snark: PathBuf,
+        /// Aggregation TOML under <programs>/aggregations; needed for fold
+        #[arg(long)]
+        aggregation_toml: Option<PathBuf>,
+        /// Prove on the GPU
+        #[arg(long, action = clap::ArgAction::SetTrue)]
+        gpu: bool,
+    },
     /// Verify a saved proof against this guest's program VK (run `setup` once first)
     Verify {
         /// Proof file path
@@ -245,7 +278,7 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<()> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
-    fmt().with_env_filter(filter).init();
+    fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
     dotenv::dotenv().ok();
     let args = Args::parse();
     set_v1_mode(args.rollup_v1);
@@ -340,7 +373,10 @@ async fn main() -> Result<()> {
             let program = load_program(args.elf.as_deref())?;
             let prover = ZiskProver::new(program, &prover_opts(&args.proof_type)?).await?;
             match prover.program().vk() {
-                Ok(vk) => println!("Setup complete; program VK: {:?}", vk.vk),
+                Ok(vk) => {
+                    println!("Setup complete; program VK: {:?}", vk.vk);
+                    println!("programVK={}", inspect::bytes32_hex(&vk.vk)?);
+                }
                 Err(e) => println!("Setup complete; program VK not cached locally ({e})"),
             }
         }
@@ -419,6 +455,23 @@ async fn main() -> Result<()> {
                 log.gas_used,
                 log.proof_path.display()
             );
+        }
+        Some(Command::Inspect { proof_path }) => {
+            println!("{}", inspect::inspect_json(&proof_path)?);
+        }
+        Some(Command::Resident { elf, proving_key, proving_key_snark, aggregation_toml, gpu }) => {
+            #[cfg(feature = "resident")]
+            {
+                let a = resident_sdk::ResidentArgs { elf, proving_key, proving_key_snark, aggregation_toml, gpu };
+                std::thread::spawn(move || resident_sdk::run(a))
+                    .join()
+                    .map_err(|_| eyre!("resident thread panicked"))??;
+            }
+            #[cfg(not(feature = "resident"))]
+            {
+                let _ = (elf, proving_key, proving_key_snark, aggregation_toml, gpu);
+                bail!("built without the `resident` feature (needs the ZisK 1.4.0-alpha SDK)");
+            }
         }
         Some(Command::Verify { proof_path }) => {
             let program = load_program(args.elf.as_deref())?;

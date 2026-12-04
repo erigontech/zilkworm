@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <sstream>
 #include <thread>
 
@@ -18,7 +19,9 @@
 #include <nlohmann/json.hpp>
 
 #include "driver.hpp"
+#include "dump_source.hpp"
 #include "file_source.hpp"
+#include "keepalive_node.hpp"
 #include "node_source.hpp"
 
 using namespace zilk::rollup;
@@ -55,7 +58,7 @@ constexpr const char* kNull = R"({"jsonrpc":"2.0","id":1,"result":null})";
 class FakeNode {
 public:
     explicit FakeNode(std::function<std::string(uint64_t)> handler) : handler_(std::move(handler)) {
-        fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
         sockaddr_in a{};
         a.sin_family = AF_INET;
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -68,7 +71,7 @@ public:
             while (!stop_) {
                 pollfd p{fd_, POLLIN, 0};
                 if (::poll(&p, 1, 50) <= 0) continue;
-                const int c = ::accept(fd_, nullptr, nullptr);
+                const int c = ::accept4(fd_, nullptr, nullptr, SOCK_CLOEXEC);
                 if (c < 0) continue;
                 std::string req;
                 char buf[4096];
@@ -353,4 +356,263 @@ TEST_CASE("witness source flags are validated", "[node][cli]") {
     CHECK(s.code == 1);
     CHECK(s.err.find("not retained by the node") != std::string::npos);
     CHECK(node.other_calls.load() == 0);
+}
+
+TEST_CASE("witness phase does not stall behind idle keep-alive connections (W1)", "[node][driver][cli]") {
+    // Node as in W1: 2 workers, 30 s idle hold, one worker pinned by a client posting every 200 ms.
+    std::map<uint64_t, BlockWitness> w;
+    for (uint64_t n = kN; n < kN + 6; ++n) w.emplace(n, sample(n));
+    zilk::rollup::testnode::KeepAliveNode node(
+        [&](const std::string& body) {
+            const auto at = body.find("\"params\":[");
+            if (body.find("z6m_getWitness") == std::string::npos || at == std::string::npos) return std::string(R"({"jsonrpc":"2.0","id":1,"result":true})");
+            const uint64_t n = std::strtoull(body.c_str() + at + 10, nullptr, 10);
+            const auto it = w.find(n);
+            return it == w.end() ? std::string(kNull) : node_reply(n, it->second);
+        },
+        2, 30, 0, 200);
+    REQUIRE(node.ok());
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));  // the poster holds its worker
+    const fs::path store = fresh("node_keepalive");
+    const std::string body = "n=$(basename \"$(dirname \"$2\")\")\nexec " + std::string(ROLLUP_FAKE_LEAF) + " --mfbd \"$2\" --witness-json " + samples().string() +
+                             "/$n/witness.json --out \"$6\" --chain-id \"$8\" " + kFakeLeafFlag + " 2>/dev/null";
+    const fs::path leaf = script(store, body);
+    const auto t0 = std::chrono::steady_clock::now();
+    const Run r = cli(args(store, leaf, kN, kN + 5, {"--node", node.url(), "--rpc-concurrency", "4", "--stop-after", "leaf"}));
+    const auto secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    INFO(r.err);
+    REQUIRE(r.code == 0);
+    CHECK(secs < 20.0);  // was 30 s per queued connection before the fix
+    unsigned fetch_events = 0;
+    std::ifstream ev(store / "events.jsonl");
+    for (std::string line; std::getline(ev, line);) {
+        const json e = json::parse(line);
+        if (e.value("kind", "") != "witness" || e.value("result", "") != "done") continue;
+        ++fetch_events;
+        CHECK(e["witnessFetchMs"].get<uint64_t>() < 10000);
+        CHECK(e["fetchedBytes"].get<uint64_t>() > 0);
+    }
+    CHECK(fetch_events == 6);
+}
+
+namespace {
+
+void put_mfbd(const fs::path& dir, uint64_t n, const BlockWitness& w) {
+    std::ofstream(dir / (std::to_string(n) + ".mfbd"), std::ios::binary)
+        .write(reinterpret_cast<const char*>(w.mfbd.data()), static_cast<std::streamsize>(w.mfbd.size()));
+}
+
+std::string index_line(uint64_t n, const std::string& hash, uint64_t bytes) {
+    return json{{"block", n}, {"hash", hash}, {"bytes", bytes}, {"asm_us", 1}, {"dump_us", 1}, {"unix_ms", 1}}.dump() + "\n";
+}
+
+void append(const fs::path& dir, const std::string& text) { std::ofstream(dir / "index.jsonl", std::ios::app) << text << std::flush; }
+
+DumpSourceOptions dump_opts(const fs::path& dir) {
+    DumpSourceOptions o;
+    o.dir = dir;
+    o.wait = std::chrono::milliseconds(3000);
+    o.poll = std::chrono::milliseconds(10);
+    return o;
+}
+
+}  // namespace
+
+TEST_CASE("dump source tails the index, waits for new blocks and re-reads on a hash change", "[node][dump]") {
+    const BlockWitness w0 = sample(kN), w1 = sample(kN + 1);
+    const fs::path d = fresh("dump_src");
+    put_mfbd(d, kN, w0);
+    put_mfbd(d, kN + 1, w1);
+    const std::string l1 = index_line(kN + 1, to_hex(w1.facts.hash), w1.mfbd.size());
+    append(d, index_line(kN, to_hex(w0.facts.hash), w0.mfbd.size()) + l1.substr(0, 20));  // partial last line
+    REQUIRE(DumpWitnessSource::is_dump_dir(d));
+    DumpWitnessSource src(dump_opts(d));
+    auto a = src.fetch(kN);
+    REQUIRE(a.has_value());
+    CHECK(a->mfbd == w0.mfbd);
+    CHECK(a->source.empty());
+    auto h = src.header(kN - 1);  // the parent comes from the dumped child
+    REQUIRE(h.has_value());
+    CHECK(h->hash == w0.facts.parent_hash);
+
+    std::thread late([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        append(d, l1.substr(20));
+    });
+    auto b = src.fetch(kN + 1);
+    late.join();
+    REQUIRE(b.has_value());
+    CHECK(b->facts.hash == w1.facts.hash);
+    CHECK(b->wait_seconds >= 0.1);
+
+    // A reorg line names a hash the file does not hold yet: the source re-reads until they agree.
+    const std::string other = "0x" + std::string(64, 'a');
+    append(d, index_line(kN, other, w0.mfbd.size()));
+    std::thread fix([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        append(d, index_line(kN, to_hex(w0.facts.hash), w0.mfbd.size()));
+    });
+    auto c = src.fetch(kN);
+    fix.join();
+    REQUIRE(c.has_value());
+    CHECK(c->facts.hash == w0.facts.hash);
+
+    append(d, index_line(kN + 1, to_hex(w1.facts.hash), w1.mfbd.size() + 1));
+    auto bad = src.fetch(kN + 1);
+    REQUIRE_FALSE(bad.has_value());
+    CHECK(bad.error().message.find("the index says") != std::string::npos);
+
+    append(d, "not json\n" + json{{"block", kN}, {"removed", true}}.dump() + "\n");
+    auto gone = src.fetch(kN);
+    REQUIRE_FALSE(gone.has_value());
+    CHECK(gone.error().message.find("outside the dump keep window") != std::string::npos);
+    CHECK(gone.error().message.find("no fallback") != std::string::npos);
+}
+
+TEST_CASE("dump source gives up on a block never dumped and falls back to the node", "[node][dump]") {
+    const BlockWitness w0 = sample(kN);
+    const fs::path d = fresh("dump_wait");
+    append(d, index_line(kN - 5, "0x" + std::string(64, 'b'), 1));
+    FakeNode node([&](uint64_t n) { return n == kN ? node_reply(n, w0) : std::string(kNull); });
+    auto o = dump_opts(d);
+    o.wait = std::chrono::milliseconds(300);
+    DumpWitnessSource src(o, [&]() -> WitnessResult<std::unique_ptr<WitnessSource>> {
+        NodeSourceOptions no;
+        no.url = node.url();
+        auto r = NodeWitnessSource::open(no);
+        if (!r) return std::unexpected(r.error());
+        return std::unique_ptr<WitnessSource>(std::move(*r));
+    });
+    const auto t0 = std::chrono::steady_clock::now();
+    auto w = src.fetch(kN);
+    REQUIRE(w.has_value());
+    CHECK(std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(300));
+    CHECK(w->source == "node");
+    CHECK(w->mfbd == w0.mfbd);
+}
+
+TEST_CASE("dump source waits for a reorg-removed tip and drops its cached refs", "[node][dump]") {
+    const BlockWitness w0 = sample(kN), w1 = sample(kN + 1);
+    const fs::path d = fresh("dump_removed_tip");
+    put_mfbd(d, kN, w0);
+    put_mfbd(d, kN + 1, w1);
+    append(d, index_line(kN, to_hex(w0.facts.hash), w0.mfbd.size()) + index_line(kN + 1, to_hex(w1.facts.hash), w1.mfbd.size()));
+    DumpWitnessSource src(dump_opts(d));
+    REQUIRE(src.fetch(kN + 1).has_value());
+    append(d, json{{"block", kN + 1}, {"removed", true}}.dump() + "\n");
+    CHECK_FALSE(src.header(kN + 1).has_value());  // no stale cached ref
+    std::thread redump([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        append(d, index_line(kN + 1, to_hex(w1.facts.hash), w1.mfbd.size()));
+    });
+    auto b = src.fetch(kN + 1);
+    redump.join();
+    REQUIRE(b.has_value());
+    CHECK(b->source.empty());
+    CHECK(b->wait_seconds >= 0.1);
+}
+
+TEST_CASE("dump source falls back to the node for a missing or wrong file", "[node][dump]") {
+    const BlockWitness w0 = sample(kN), w1 = sample(kN + 1);
+    const fs::path d = fresh("dump_misread");
+    put_mfbd(d, kN + 1, w1);
+    append(d, index_line(kN, to_hex(w0.facts.hash), w0.mfbd.size()) + index_line(kN + 1, to_hex(w1.facts.hash), w1.mfbd.size() + 1));
+    FakeNode node([&](uint64_t n) { return n == kN ? node_reply(n, w0) : n == kN + 1 ? node_reply(n, w1) : std::string(kNull); });
+    DumpWitnessSource src(dump_opts(d), [&]() -> WitnessResult<std::unique_ptr<WitnessSource>> {
+        NodeSourceOptions no;
+        no.url = node.url();
+        auto r = NodeWitnessSource::open(no);
+        if (!r) return std::unexpected(r.error());
+        return std::unique_ptr<WitnessSource>(std::move(*r));
+    });
+    for (const uint64_t n : {kN, kN + 1}) {
+        auto w = src.fetch(n);
+        REQUIRE(w.has_value());
+        CHECK(w->source == "node");
+    }
+}
+
+TEST_CASE("dump source treats a block the node pruned silently as absent", "[node][dump]") {
+    const BlockWitness w0 = sample(kN), w5 = sample(kN + 5);
+    const fs::path d = fresh("dump_pruned");
+    put_mfbd(d, kN + 5, w5);
+    std::string lines = index_line(kN, to_hex(w0.facts.hash), w0.mfbd.size());
+    for (uint64_t n = kN + 1; n < kN + 5; ++n) lines += index_line(n, "0x" + std::string(64, 'c'), 10);
+    append(d, lines + index_line(kN + 5, to_hex(w5.facts.hash), w5.mfbd.size()));
+    DumpIndex idx(d / "index.jsonl", 4);
+    idx.refresh();
+    CHECK(idx.window() == std::pair<uint64_t, uint64_t>{kN + 2, kN + 5});
+    CHECK_FALSE(idx.entry(kN + 1).has_value());  // dropped with the window
+    FakeNode node([&](uint64_t n) { return n == kN ? node_reply(n, w0) : std::string(kNull); });
+    auto o = dump_opts(d);
+    o.keep = 4;
+    o.poll = std::chrono::milliseconds(50);
+    DumpWitnessSource src(o, [&]() -> WitnessResult<std::unique_ptr<WitnessSource>> {
+        NodeSourceOptions no;
+        no.url = node.url();
+        auto r = NodeWitnessSource::open(no);
+        if (!r) return std::unexpected(r.error());
+        return std::unique_ptr<WitnessSource>(std::move(*r));
+    });
+    auto t0 = std::chrono::steady_clock::now();
+    auto w = src.fetch(kN);
+    REQUIRE(w.has_value());
+    CHECK(w->source == "node");
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(500));  // no misread retries
+    t0 = std::chrono::steady_clock::now();
+    CHECK_FALSE(src.fetch(kN + 3).has_value());  // in the window: retried, then the node
+    CHECK(std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(50 * (DumpWitnessSource::kMaxMisreads - 1)));
+    auto top = src.fetch(kN + 5);
+    REQUIRE(top.has_value());
+    CHECK(top->source.empty());
+}
+
+TEST_CASE("driver reads a node witness dump and falls back to the node below its window", "[node][dump][driver][cli]") {
+    const BlockWitness w0 = sample(kN), w1 = sample(kN + 1);
+    const fs::path d = fresh("dump_cli_dir");
+    put_mfbd(d, kN + 1, w1);
+    append(d, index_line(kN, to_hex(w0.facts.hash), w0.mfbd.size()) + json{{"block", kN}, {"removed", true}}.dump() + "\n" +
+                  index_line(kN + 1, to_hex(w1.facts.hash), w1.mfbd.size()));
+    FakeNode node([&](uint64_t n) { return n == kN ? node_reply(n, w0) : std::string(kNull); });
+    const fs::path store = fresh("dump_cli");
+    const std::string body = "n=$(basename \"$(dirname \"$2\")\")\nexec " + std::string(ROLLUP_FAKE_LEAF) + " --mfbd \"$2\" --witness-json " + samples().string() +
+                             "/$n/witness.json --out \"$6\" --chain-id \"$8\" " + kFakeLeafFlag + " 2>/dev/null";
+    const fs::path leaf = script(store, body);
+    const Run r = cli(args(store, leaf, kN, kN + 1, {"--witness-source", "dir", "--witness-dir", d.string(), "--node", node.url(), "--stop-after", "leaf"}));
+    INFO(r.err);
+    REQUIRE(r.code == 0);
+    const fs::path jobs = store / "10200" / "jobs" / "block";
+    CHECK(json::parse(slurp_text(jobs / std::to_string(kN) / "facts.json"))["source"] == "node");
+    CHECK(json::parse(slurp_text(jobs / std::to_string(kN + 1) / "facts.json"))["source"] == "dump");
+    std::map<uint64_t, std::string> by;
+    std::ifstream ev(store / "events.jsonl");
+    for (std::string line; std::getline(ev, line);) {
+        const json e = json::parse(line);
+        if (e.value("kind", "") == "witness" && e.value("result", "") == "done") by[e["block"].get<uint64_t>()] = e["witnessSource"].get<std::string>();
+    }
+    CHECK(by[kN] == "node");
+    CHECK(by[kN + 1] == "dump");
+    CHECK(node.calls.load() == 1);
+}
+
+TEST_CASE("dump source reads a real node dump (env Z6M_DUMP_SMOKE_DIR)", "[.dump-smoke]") {
+    const char* env = std::getenv("Z6M_DUMP_SMOKE_DIR");
+    REQUIRE(env != nullptr);
+    DumpIndex idx(fs::path(env) / "index.jsonl", DumpSourceOptions{}.keep);
+    idx.refresh();
+    const auto win = idx.window();
+    REQUIRE(win.has_value());
+    DumpWitnessSource src(dump_opts(env));
+    const auto t0 = std::chrono::steady_clock::now();
+    auto w = src.fetch(win->second - 1);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    REQUIRE(w.has_value());
+    CHECK(w->facts.number == win->second - 1);
+    WARN("window " << win->first << ".." << win->second << ", bad lines " << idx.bad_lines() << ", block " << w->facts.number << " "
+                   << to_hex(w->facts.hash) << " " << w->mfbd.size() << " bytes in " << ms << " ms, wait " << w->wait_seconds * 1000 << " ms");
+    const auto t1 = std::chrono::steady_clock::now();
+    auto pruned = src.fetch(win->first - 1);  // below the window: no retry
+    REQUIRE_FALSE(pruned.has_value());
+    CHECK(pruned.error().message.find("outside the dump keep window") != std::string::npos);
+    CHECK(std::chrono::steady_clock::now() - t1 < std::chrono::milliseconds(200));
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -22,8 +23,10 @@
 #include "circom_witness.hpp"
 #include "driver.hpp"
 #include "file_source.hpp"
+#include "live_rpc.hpp"
 #include "proof_store.hpp"
 #include "rpc_source.hpp"
+#include "stub_prove_server.hpp"
 
 using namespace zilk::rollup;
 using nlohmann::json;
@@ -95,6 +98,34 @@ size_t count(const std::vector<json>& ev, const std::string& kind, const std::st
     return n;
 }
 
+// Proof job events carry tool, sizes, times and the host; returns how many were checked.
+size_t check_proof_events(const fs::path& store, const std::string& tool) {
+    const json hw = read_json(store / "hardware.json");
+    for (const char* k : {"hostname", "cpuModel", "cpuCores", "memGiB", "gpus", "cuda", "zisk"}) CHECK(hw.contains(k));
+    CHECK(hw["zisk"] == tool);
+    size_t n = 0;
+    std::map<std::string, json> done;
+    for (const auto& e : events(store)) {
+        const std::string kind = e["kind"];
+        if (e["event"] != "job" || (e["result"] != "done" && e["result"] != "skipped") ||
+            (kind != "leaf" && kind != "fold" && kind != "wrap" && kind != "calldata"))
+            continue;
+        INFO(e.dump());
+        CHECK(e["tool"] == tool);
+        CHECK(e["real"] == false);
+        CHECK(e["prover"] == (tool == "mock" ? "mock" : "zisk"));
+        CHECK(e["proofBytes"].get<uint64_t>() > 0);
+        if (kind == "calldata") CHECK_FALSE(e.contains("proveMs"));
+        else CHECK(e["proveMs"].is_number_unsigned());
+        CHECK(e["hardwareId"].get<std::string>().starts_with("host:"));
+        const std::string key = kind + ":" + (e.contains("block") ? e["block"].dump() : e["anchorNumber"].dump() + "-" + e["terminalNumber"].dump());
+        if (e["result"] == "done") done[key] = e["proofBytes"];
+        else if (done.contains(key)) CHECK(e["proofBytes"] == done[key]);
+        ++n;
+    }
+    return n;
+}
+
 fs::path range_dir(const fs::path& store, uint64_t a, uint64_t b) {
     return store / "10200" / "ranges" / (std::to_string(a) + "-" + std::to_string(b));
 }
@@ -146,7 +177,7 @@ DriverOptions slice_opts(const fs::path& store, uint64_t from, uint64_t to) {
     o.store = store;
     o.keys.witness_generator = ROLLUP_WITNESS_GENERATOR;
     o.keys.leaf_program_vk = *bytes32_from_hex("0xe750ad0a415e87749048607583b2d8826082e8517d98eacf97e27a499873dfe4");
-    o.keys.root_c = *bytes32_from_hex("0x6b2490fba336fb00f0c8719a961de309a8db6f43a9bfb7575ca5f014d609b265");
+    o.keys.root_c = *bytes32_from_hex("0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d");
     o.keys.recurser_vk = *bytes32_from_hex("0x83ed6067e3c172f3ab69524144b7f0f5f43192e2b471545120a01182a1864c31");
     return o;
 }
@@ -235,6 +266,7 @@ public:
     explicit FaultyBackend(std::unique_ptr<ProofBackend> inner) : inner_(std::move(inner)) {}
     bool bad_leaf_publics = false, fail_fold = false;
     std::string_view id() const override { return inner_->id(); }
+    std::string_view tool() const override { return inner_->tool(); }
     Result<ProofArtifact> prove_leaf(const LeafInput& i) override {
         auto r = inner_->prove_leaf(i);
         if (r && bad_leaf_publics) r->publics[100] ^= 1;
@@ -272,6 +304,26 @@ TEST_CASE("driver ranges produce decodable calldata", "[driver][cli]") {
             {1, {1}}, {2, {2, 1}}, {3, {3, 2, 1}}, {5, {5, 3, 2, 1}}, {8, {8, 4, 2, 1}}};
         CHECK(level_sizes(store, kA, b) == shapes.at(len));
     }
+}
+
+TEST_CASE("driver job events carry tool, proof size, prove time and hardware", "[driver][cli][events]") {
+    const fs::path store = fresh("events_mock");
+    REQUIRE(run(base_args(store, kA, kA + 1)).code == 0);
+    // 2 leaves, 1 fold, wrap, calldata
+    CHECK(check_proof_events(store, "mock") == 5);
+    REQUIRE(run(base_args(store, kA, kA + 1)).code == 0);
+    CHECK(check_proof_events(store, "mock") == 10);
+    const auto ev = events(store);
+    for (const auto& e : ev)
+        if (e["kind"] == "leaf" && e["result"] == "done") CHECK(e["proofBytes"] == 64);
+    std::map<std::string, json> done;
+    for (const auto& e : ev)
+        if (e["result"] == "done" && e["kind"] == "wrap") done["wrap"] = e;
+    for (const auto& e : ev)
+        if (e["result"] == "skipped" && e["kind"] == "wrap") {
+            CHECK(e["proofBytes"] == done["wrap"]["proofBytes"]);
+            CHECK(e["proveMs"] == done["wrap"]["proveMs"]);
+        }
 }
 
 TEST_CASE("driver tree carries an odd node up", "[driver][cli]") {
@@ -407,18 +459,273 @@ TEST_CASE("driver store lock excludes a second driver", "[driver][cli]") {
     CHECK(run(base_args(store, kA, kA)).code == 0);
 }
 
-TEST_CASE("driver zisk backend stops cleanly at the first proving step", "[driver][cli]") {
+namespace {
+
+std::string sha_hex(std::string_view s) {
+    Bytes32 h;
+    evmone::crypto::sha256(reinterpret_cast<std::byte*>(h.data()), reinterpret_cast<const std::byte*>(s.data()), s.size());
+    return to_hex(h);
+}
+
+// Driver args with every zisk role on z6m_fake_zisk and z6m_fake_leaf as its executor.
+std::vector<std::string> zisk_args(const fs::path& store, uint64_t from, uint64_t to) {
+    fs::create_directories(store);
+    std::ofstream(store / "leaf.elf") << "fake leaf elf";
+    std::ofstream(store / "gnosis.toml") << "n-publics-agg = 64\n";
+    const json keys = {{"zisk", "1.4.0-alpha"},
+                       {"hash", "blake3"},
+                       {"leafElfSha256", sha_hex("fake leaf elf")},
+                       {"leafProgramVK", sha_hex("fake leaf elf")},
+                       {"leafRootC", sha_hex("z6m-fake-rootc")},
+                       {"recurserVK", sha_hex("z6m-fake-recurser")}};
+    std::ofstream(store / "keys.json") << keys.dump();
+    setenv("ZISK_HOME", (store / "zisk_home").c_str(), 1);
+    fs::create_directories(store / "zisk_home" / "provingKeySnark" / "final" / "provingKey" / "final" / "pilfflonk");
+    std::ofstream(store / "zisk_home" / "provingKeySnark" / "final" / "provingKey" / "final" / "pilfflonk" / "pilfflonk.vkey.json") << "{}";
+    setenv("Z6M_FAKE_ZISK_EXEC",
+           (std::string(ROLLUP_FAKE_LEAF) + " " + kFakeLeafFlag +
+            " --mfbd {input} --witness-json {dir}/witness.json --out {out} --chain-id 10200")
+               .c_str(),
+           1);
+    auto a = base_args(store, from, to);
+    a[7] = "zisk";
+    a.erase(std::find(a.begin(), a.end(), "--test-keys"));
+    for (const auto& [k, v] : std::vector<std::pair<std::string, std::string>>{
+             {"--keys-json", (store / "keys.json").string()},
+             {"--zisk-cli", ROLLUP_FAKE_ZISK},
+             {"--zisk-dev-cli", ROLLUP_FAKE_ZISK},
+             {"--zisk-host", ROLLUP_FAKE_ZISK},
+             {"--leaf-elf", (store / "leaf.elf").string()},
+             {"--aggregation-toml", (store / "gnosis.toml").string()}})
+        a.insert(a.end(), {k, v});
+    return a;
+}
+
+}  // namespace
+
+TEST_CASE("driver zisk backend proves a range with the fake toolchain", "[driver][cli][zisk]") {
     const fs::path store = fresh("zisk");
-    auto args = base_args(store, kA, kA + 1);
-    args[7] = "zisk";
-    const Run r = run(args);
-    CHECK(r.code == 1);
-    CHECK(fs::exists(job_dir(store, kA) / "facts.json"));
-    bool unavailable = false;
+    const Run r = run(zisk_args(store, kA, kA + 2));
+    INFO(r.err);
+    REQUIRE(r.code == 0);
+    check_calldata(store, kA, kA + 2);
+    const json cd = read_json(range_dir(store, kA, kA + 2) / "calldata.json");
+    CHECK(cd["backend"] == "zisk");
+    CHECK(cd["wrapperId"] == "pilfflonk");
+    CHECK(cd["proof"].size() == 211);
+    CHECK(cd["proofBytes"].get<std::string>().size() == 2 + 64 * 211);
+    const fs::path chain = store / "10200" / "zisk";
+    const std::string top = std::to_string(kA - 1) + "-" + std::to_string(kA + 2);
+    const json wm = read_json(chain / "wrap" / (top + ".json"));
+    CHECK(wm["tool"] == "fake");
+    CHECK(wm["prover"] == "zisk");
+    CHECK(wm["real"] == false);
+    CHECK(wm["proofBytes"].get<uint64_t>() == fs::file_size(chain / "wrap" / (top + ".snark.bin")));
+    CHECK(wm.contains("proveMs"));
+    CHECK(fs::exists(chain / "wrap" / (top + ".export.json")));
+    const std::string leaf0 = std::to_string(kA - 1) + "-" + std::to_string(kA);
+    CHECK(read_json(chain / "leaf" / (leaf0 + ".json"))["tool"] == "fake");
+    CHECK(fs::exists(job_dir(store, kA) / "zisk.input"));
+
+    // A rerun reuses every artifact after verifying it.
+    // 3 leaves, 2 folds, wrap, calldata
+    CHECK(check_proof_events(store, "fake") == 7);
     for (const auto& e : events(store))
-        if (e["kind"] == "leaf" && e["result"] == "failed" && e["error"].get<std::string>().find("not available") != std::string::npos)
-            unavailable = true;
-    CHECK(unavailable);
+        if (e["kind"] == "leaf" && e["result"] == "done" && e["block"] == kA)
+            CHECK(e["proofBytes"].get<uint64_t>() == fs::file_size(chain / "leaf" / (leaf0 + ".bin")));
+    const Run again = run(zisk_args(store, kA, kA + 2));
+    REQUIRE(again.code == 0);
+    CHECK(check_proof_events(store, "fake") == 14);
+    const auto ev = events(store);
+    CHECK(count(ev, "leaf", "skipped") == 3);
+    CHECK(count(ev, "wrap", "skipped") == 1);
+    unsetenv("Z6M_FAKE_ZISK_EXEC");
+    unsetenv("ZISK_HOME");
+}
+
+TEST_CASE("driver --stop-after leaf proves the leaves only", "[driver][cli]") {
+    const fs::path store = fresh("stop_after_leaf");
+    auto args = base_args(store, kA, kA + 1);
+    args.insert(args.end(), {"--stop-after", "leaf"});
+    const Run r = run(args);
+    INFO(r.err);
+    REQUIRE(r.code == 0);
+    CHECK(r.out.find("stopped after leaf") != std::string::npos);
+    CHECK_FALSE(fs::exists(range_dir(store, kA, kA + 1) / "calldata.json"));
+    auto ev = events(store);
+    CHECK(count(ev, "leaf", "done") == 2);
+    CHECK(count(ev, "fold", "done") + count(ev, "wrap", "done") + count(ev, "calldata", "done") == 0);
+    CHECK(count(ev, "run", "done") == 1);
+    for (const auto& e : ev)
+        if (e["kind"] == "run" && e["result"] == "done") CHECK(e["stopAfter"] == "leaf");
+
+    // The full range afterwards reuses both leaves.
+    const Run full = run(base_args(store, kA, kA + 1));
+    REQUIRE(full.code == 0);
+    check_calldata(store, kA, kA + 1);
+    ev = events(store);
+    CHECK(count(ev, "leaf", "skipped") == 2);
+    CHECK(count(ev, "wrap", "done") == 1);
+
+    auto bad = base_args(store, kA, kA);
+    bad.insert(bad.end(), {"--stop-after", "fold"});
+    const Run b = run(bad);
+    CHECK(b.code == 2);
+    CHECK(b.err.find("--stop-after must be leaf or calldata") != std::string::npos);
+}
+
+TEST_CASE("driver zisk backend with --stop-after leaf runs no wrap", "[driver][cli][zisk]") {
+    const fs::path store = fresh("zisk_stop_after_leaf");
+    auto args = zisk_args(store, kA, kA);
+    args.insert(args.end(), {"--stop-after", "leaf"});
+    const Run r = run(args);
+    INFO(r.err);
+    REQUIRE(r.code == 0);
+    const auto ev = events(store);
+    CHECK(count(ev, "leaf", "done") == 1);
+    CHECK(count(ev, "wrap", "done") + count(ev, "calldata", "done") == 0);
+    const fs::path chain = store / "10200" / "zisk";
+    CHECK(fs::exists(chain / "leaf" / (std::to_string(kA - 1) + "-" + std::to_string(kA) + ".json")));
+    CHECK_FALSE(fs::exists(chain / "wrap"));
+    CHECK_FALSE(fs::exists(store / "10200" / "work" / "zisk" / ("wrap-" + std::to_string(kA - 1) + "-" + std::to_string(kA) + ".log")));
+    unsetenv("Z6M_FAKE_ZISK_EXEC");
+    unsetenv("ZISK_HOME");
+}
+
+TEST_CASE("a range of 10 is one fold tree, one wrap and one calldata", "[driver][cli][zisk][range10]") {
+    const fs::path store = fresh("zisk_range10");
+    const uint64_t b = kA + 9;
+    // Tip proving: one block job per block, leaves only.
+    for (uint64_t n = kA; n <= b; ++n) {
+        auto args = zisk_args(store, n, n);
+        args.insert(args.end(), {"--stop-after", "leaf"});
+        const Run r = run(args);
+        INFO(r.err);
+        REQUIRE(r.code == 0);
+    }
+    auto ev = events(store);
+    CHECK(count(ev, "leaf", "done") == 10);
+    CHECK(count(ev, "fold", "done") + count(ev, "wrap", "done") + count(ev, "calldata", "done") == 0);
+
+    const Run r = run(zisk_args(store, kA, b));
+    INFO(r.err);
+    REQUIRE(r.code == 0);
+    ev = events(store);
+    CHECK(count(ev, "leaf", "skipped") == 10);
+    CHECK(count(ev, "fold", "done") == 9);
+    CHECK(count(ev, "wrap", "done") == 1);
+    CHECK(count(ev, "calldata", "done") == 1);
+    CHECK(level_sizes(store, kA, b) == std::vector<size_t>{10, 5, 3, 2, 1});
+    const json root = read_json(range_dir(store, kA, b) / "tree.json")["root"];
+    CHECK(root["anchor"] == kA - 1);
+    CHECK(root["terminal"] == b);
+    check_calldata(store, kA, b);
+    const json cd = read_json(range_dir(store, kA, b) / "calldata.json");
+    CHECK(cd["isAggregate"] == true);
+    CHECK(cd["proof"].size() == 211);
+    const fs::path chain = store / "10200" / "zisk";
+    size_t wraps = 0;
+    for (const auto& f : fs::directory_iterator(chain / "wrap")) wraps += f.path().string().ends_with(".snark.bin");
+    CHECK(wraps == 1);
+    CHECK(fs::exists(chain / "wrap" / (std::to_string(kA - 1) + "-" + std::to_string(b) + ".snark.bin")));
+    unsetenv("Z6M_FAKE_ZISK_EXEC");
+    unsetenv("ZISK_HOME");
+}
+
+TEST_CASE("driver zisk backend refuses test keys and a wrong ELF", "[driver][cli][zisk]") {
+    const fs::path store = fresh("zisk_refuse");
+    auto args = zisk_args(store, kA, kA);
+    auto with_test_keys = args;
+    with_test_keys.push_back("--test-keys");
+    CHECK(run(with_test_keys).code == 2);
+    std::ofstream(store / "leaf.elf") << "another elf";
+    const Run r = run(args);
+    CHECK(r.code == 2);
+    CHECK(r.err.find("leafElfSha256") != std::string::npos);
+    auto drop = [](std::vector<std::string> v, const std::string& flag) {
+        const auto it = std::find(v.begin(), v.end(), flag);
+        v.erase(it, it + 2);
+        return v;
+    };
+    const Run no_elf = run(drop(args, "--leaf-elf"));
+    CHECK(no_elf.code == 2);
+    CHECK(no_elf.err.find("--leaf-elf") != std::string::npos);
+    const Run no_toml = run(drop(zisk_args(store, kA, kA + 1), "--aggregation-toml"));
+    CHECK(no_toml.code == 2);
+    CHECK(no_toml.err.find("--aggregation-toml") != std::string::npos);
+    unsetenv("Z6M_FAKE_ZISK_EXEC");
+    unsetenv("ZISK_HOME");
+}
+
+TEST_CASE("driver remote zisk proves a range through the stub prover", "[driver][cli][zisk][remote]") {
+    const fs::path local_store = fresh("zisk_remote_local");
+    REQUIRE(run(zisk_args(local_store, kA, kA + 2)).code == 0);
+    const fs::path store = fresh("zisk_remote");
+    auto args = zisk_args(store, kA, kA + 2);
+    BackendConfig sc;
+    sc.chain_id = kChiadoChainId;
+    sc.zisk_cli = sc.zisk_dev_cli = sc.zisk_host = ROLLUP_FAKE_ZISK;
+    sc.leaf_elf = store / "leaf.elf";
+    sc.aggregation_toml = store / "gnosis.toml";
+    REQUIRE(load_keys_json(store / "keys.json", sc).has_value());
+    stubtest::StubOptions so;
+    so.prepare_leaf = [&](uint64_t n, const fs::path& dir) { fs::copy_file(job_dir(store, n) / "witness.json", dir / "witness.json"); };
+    stubtest::StubServer server(sc, store / "server", so);
+    for (const char* flag : {"--zisk-cli", "--zisk-dev-cli", "--zisk-host", "--aggregation-toml"}) {
+        const auto it = std::find(args.begin(), args.end(), flag);
+        args.erase(it, it + 2);
+    }
+    args.insert(args.end(), {"--prover-url", server.url(), "--prover-poll-ms", "10"});
+    const Run r = run(args);
+    INFO(r.err);
+    REQUIRE(r.code == 0);
+    check_calldata(store, kA, kA + 2);
+    CHECK(read_json(range_dir(store, kA, kA + 2) / "calldata.json") == read_json(range_dir(local_store, kA, kA + 2) / "calldata.json"));
+    const json hw = read_json(store / "hardware.json");
+    CHECK(hw["hostname"] == "stub");
+    CHECK(hw["proverUrl"] == server.url());
+    CHECK(hw["local"].contains("cpuModel"));
+    size_t n = 0;
+    for (const auto& e : events(store)) {
+        if (e["event"] != "job" || e["result"] != "done") continue;
+        const std::string kind = e["kind"];
+        if (kind != "leaf" && kind != "fold" && kind != "wrap" && kind != "calldata") continue;
+        INFO(e.dump());
+        CHECK(e["tool"] == "fake");
+        CHECK(e["hardwareId"] == "host:stub/gpu:TestGPUx2/cuda:12.8");
+        CHECK(e["remoteJob"].get<std::string>().size() == 64);
+        CHECK(e["gpu"] == 1);
+        CHECK(e["proofBytes"].get<uint64_t>() > 0);
+        if (kind != "calldata") CHECK(e["proveMs"].is_number_unsigned());
+        ++n;
+    }
+    CHECK(n == 7);
+    const std::string leaf0 = std::to_string(kA - 1) + "-" + std::to_string(kA);
+    CHECK(read_json(store / "10200" / "zisk" / "leaf" / (leaf0 + ".json"))["remoteJob"].get<std::string>().size() == 64);
+    const Run again = run(args);
+    REQUIRE(again.code == 0);
+    CHECK(count(events(store), "leaf", "skipped") == 3);
+    unsetenv("Z6M_FAKE_ZISK_EXEC");
+    unsetenv("ZISK_HOME");
+}
+
+TEST_CASE("driver refuses a non-loopback or misplaced --prover-url", "[driver][cli][remote]") {
+    const fs::path store = fresh("remote_refuse");
+    auto args = zisk_args(store, kA, kA);
+    args.insert(args.end(), {"--prover-url", "http://10.0.0.1:8080"});
+    const Run r = run(args);
+    CHECK(r.code == 2);
+    CHECK(r.err.find("not loopback") != std::string::npos);
+    auto mock = base_args(store, kA, kA);
+    mock.insert(mock.end(), {"--prover-url", "http://127.0.0.1:8080"});
+    const Run m = run(mock);
+    CHECK(m.code == 2);
+    CHECK(m.err.find("--prover-url needs --backend zisk") != std::string::npos);
+    auto allow = base_args(store, kA, kA);
+    allow.push_back("--prover-url-allow-remote");
+    CHECK(run(allow).code == 2);
+    unsetenv("Z6M_FAKE_ZISK_EXEC");
+    unsetenv("ZISK_HOME");
 }
 
 TEST_CASE("driver fold step rejects non-contiguous leaves", "[driver][cli]") {
@@ -609,19 +916,13 @@ TEST_CASE("a failing events write makes the run fail", "[driver][cli]") {
 }
 
 TEST_CASE("driver runs a 3-block range live against Erigon", "[driver][rpc]") {
-    const char* env = std::getenv("ROLLUP_RPC_URL");
-    const std::string url = env != nullptr && *env != '\0' ? env : ROLLUP_RPC_URL;
-    RpcSourceOptions ro;
-    ro.url = url;
-    auto src = RpcWitnessSource::open(ro);
-    REQUIRE(src.has_value());
-    auto latest = (*src)->latest_block_number();
-    REQUIRE(latest.has_value());
-    const uint64_t from = *latest - 200, to = from + 2;
+    const auto live = test::live_rpc_or_skip();
+    const uint64_t from = live.head - 200, to = from + 2;
     const fs::path store = fresh("rpc");
     auto args = base_args(store, from, to);
+    args[1] = chain_name_from_id(live.chain_id);
     args[10] = "--rpc";
-    args[11] = url;
+    args[11] = live.url;
     args.insert(args.end(), {"--rpc-concurrency", "4"});
     const Run r = run(args);
     INFO(r.err);
@@ -629,7 +930,7 @@ TEST_CASE("driver runs a 3-block range live against Erigon", "[driver][rpc]") {
     const json cd = read_json(range_dir(store, from, to) / "calldata.json");
     auto parsed = calldata_from_json(cd.dump());
     REQUIRE(parsed.has_value());
-    auto rp = decode(parsed->public_values, kChiadoChainId);
+    auto rp = decode(parsed->public_values, live.chain_id);
     REQUIRE(rp.has_value());
     CHECK(rp->anchor.number == from - 1);
     CHECK(rp->terminal.number == to);
@@ -714,17 +1015,18 @@ TEST_CASE("a source without witness JSON supplies the parent header", "[driver][
 }
 
 TEST_CASE("a stop signal ends the run through the failure path", "[driver][cli][signal]") {
-    const fs::path store = fresh("sigint");
+    const int sig = GENERATE(SIGINT, SIGTERM);
+    const fs::path store = fresh("sig" + std::to_string(sig));
     const fs::path pids = store / "pids.txt";
     const fs::path leaf = script(store, "leaf.sh", "sleep 60 &\necho $$ $! > " + pids.string() + "\nwait");
     std::thread t([&] {
         wait_text(pids);
-        kill(getpid(), SIGINT);
+        kill(getpid(), sig);
     });
     const auto t0 = std::chrono::steady_clock::now();
     const Run r = run(base_args(store, kA, kA + 1, leaf.string()));
     t.join();
-    CHECK(r.code == 1);
+    CHECK(r.code == 128 + sig);
     CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(30));
     std::istringstream in(wait_text(pids));
     long sh = 0, sleeper = 0;
@@ -1008,23 +1310,17 @@ TEST_CASE("cached witnesses are dropped when the canonical chain moved", "[drive
 }
 
 TEST_CASE("driver does not leak sockets into the leaf child live", "[driver][rpc]") {
-    const char* env = std::getenv("ROLLUP_RPC_URL");
-    const std::string url = env != nullptr && *env != '\0' ? env : ROLLUP_RPC_URL;
-    RpcSourceOptions ro;
-    ro.url = url;
-    auto src = RpcWitnessSource::open(ro);
-    REQUIRE(src.has_value());
-    auto latest = (*src)->latest_block_number();
-    REQUIRE(latest.has_value());
-    const uint64_t from = *latest - 220;
+    const auto live = test::live_rpc_or_skip();
+    const uint64_t from = live.head - 220;
     const fs::path store = fresh("rpcfds");
     const fs::path marker = store / "fds.txt";
     const fs::path leaf = script(store, "leaf.sh",
                                  "for f in /proc/$$/fd/*; do readlink \"$f\"; done > " + marker.string() + "\nexec " +
                                      std::string(ROLLUP_FAKE_LEAF) + " \"$@\"");
     auto args = base_args(store, from, from, leaf.string());
+    args[1] = chain_name_from_id(live.chain_id);
     args[10] = "--rpc";
-    args[11] = url;
+    args[11] = live.url;
     const Run r = run(args);
     INFO(r.err);
     REQUIRE(r.code == 0);
@@ -1275,4 +1571,187 @@ TEST_CASE("--chain accepts only chiado and gnosis", "[driver][cli][chain]") {
         a[1] = bad;
         CHECK(run(a).code == 2);
     }
+}
+
+TEST_CASE("stage-report reads the live loop's settle event after the run", "[driver][cli][stage]") {
+    const fs::path store = fresh("stage_report_settle");
+    std::ofstream(store / "events.jsonl")
+        << R"({"event":"job","kind":"settle","result":"done","from":5,"to":6,"submitMs":7000,"confirmMs":8000})" "\n"
+        << R"({"event":"job","kind":"run","result":"done","from":5,"to":6,"durationMs":1000})" "\n"
+        << R"({"event":"job","kind":"calldata","result":"done","from":5,"to":6,"calldataMs":9})" "\n"
+        << R"({"event":"job","kind":"settle","result":"done","from":5,"to":6,"submitMs":40,"confirmMs":1200})" "\n"
+        << R"({"event":"job","kind":"settle","result":"done","from":7,"to":8,"submitMs":50,"confirmMs":60})" "\n";
+    std::ostringstream out, err;
+    REQUIRE(run_cli({"stage-report", store.string()}, out, err) == 0);
+    const std::string s = out.str();
+    CHECK(s.find("| submit | range | 1 | 0.04 |") != std::string::npos);
+    CHECK(s.find("| confirm | range | 1 | 1.20 |") != std::string::npos);
+    CHECK(s.find("| calldata | range | 0 |") != std::string::npos);
+}
+
+namespace {
+
+std::unique_ptr<stubtest::StubServer> remote_stub(const fs::path& store, std::vector<std::string>& args, stubtest::StubOptions so = {}) {
+    BackendConfig sc;
+    sc.chain_id = kChiadoChainId;
+    sc.zisk_cli = sc.zisk_dev_cli = sc.zisk_host = ROLLUP_FAKE_ZISK;
+    sc.leaf_elf = store / "leaf.elf";
+    sc.aggregation_toml = store / "gnosis.toml";
+    REQUIRE(load_keys_json(store / "keys.json", sc).has_value());
+    so.prepare_leaf = [store](uint64_t n, const fs::path& dir) { fs::copy_file(job_dir(store, n) / "witness.json", dir / "witness.json"); };
+    auto server = std::make_unique<stubtest::StubServer>(sc, store / "server", so);
+    for (const char* flag : {"--zisk-cli", "--zisk-dev-cli", "--zisk-host", "--aggregation-toml"}) {
+        const auto it = std::find(args.begin(), args.end(), flag);
+        args.erase(it, it + 2);
+    }
+    args.insert(args.end(), {"--prover-url", server->url(), "--prover-poll-ms", "10"});
+    return server;
+}
+
+std::optional<size_t> event_at(const std::vector<json>& ev, const std::string& kind, const std::string& result, uint64_t block) {
+    for (size_t i = 0; i < ev.size(); ++i)
+        if (ev[i]["kind"] == kind && ev[i]["result"] == result && ev[i].value("block", uint64_t{0}) == block) return i;
+    return std::nullopt;
+}
+
+}  // namespace
+
+TEST_CASE("remote leaves upload ahead, and --no-pipeline does not", "[driver][cli][zisk][remote][pipeline]") {
+    for (const bool pipeline : {true, false}) {
+        const fs::path store = fresh(pipeline ? "pipeline_on" : "pipeline_off");
+        auto args = zisk_args(store, kA, kA + 2);
+        auto server = remote_stub(store, args);
+        if (!pipeline) args.push_back("--no-pipeline");
+        const Run r = run(args);
+        INFO(r.err);
+        REQUIRE(r.code == 0);
+        const auto ev = events(store);
+        for (uint64_t n = kA; n <= kA + 2; ++n) {
+            const auto i = event_at(ev, "leaf", "done", n);
+            REQUIRE(i.has_value());
+            INFO(n << " " << ev[*i].dump());
+            CHECK(ev[*i].contains("uploadAhead") == (pipeline && n > kA));
+        }
+    }
+    unsetenv("Z6M_FAKE_ZISK_EXEC");
+    unsetenv("ZISK_HOME");
+}
+
+TEST_CASE("a block N+1 that fails while N proves stops the range after N's done", "[driver][cli][zisk][remote][pipeline]") {
+    const fs::path store = fresh("pipeline_fail_next");
+    auto args = zisk_args(store, kA, kA + 2);
+    const fs::path leaf = script(store, "fail_next.sh",
+                                 "case \"$*\" in *\"/" + std::to_string(kA + 1) + "/block.mfbd\"*) echo refused >&2; exit 3;; esac\nexec " +
+                                     std::string(ROLLUP_FAKE_LEAF) + " \"$@\"");
+    *std::next(std::find(args.begin(), args.end(), "--leaf-cmd")) = leaf.string();
+    auto server = remote_stub(store, args);
+    const Run r = run(args);
+    CHECK(r.code == 1);
+    const auto ev = events(store);
+    const auto done_n = event_at(ev, "leaf", "done", kA);
+    const auto fail_n1 = event_at(ev, "leaf", "not_provable", kA + 1);
+    REQUIRE(done_n.has_value());
+    REQUIRE(fail_n1.has_value());
+    CHECK(*done_n < *fail_n1);
+    CHECK_FALSE(event_at(ev, "leaf", "done", kA + 2).has_value());
+    CHECK(count(ev, "fold", "done") == 0);
+    CHECK(count(ev, "run", "done") == 0);
+    unsetenv("Z6M_FAKE_ZISK_EXEC");
+    unsetenv("ZISK_HOME");
+}
+
+TEST_CASE("a failed deferred fold verify stops the run before wrap", "[driver][cli][zisk][remote][pipeline]") {
+    const fs::path store = fresh("deferred_verify_fail");
+    auto args = zisk_args(store, kA, kA + 2);
+    stubtest::StubOptions so;
+    so.verify_reply = "fail";
+    auto server = remote_stub(store, args, so);
+    const Run r = run(args);
+    CHECK(r.code == 1);
+    const auto ev = events(store);
+    CHECK(count(ev, "leaf", "done") == 3);
+    CHECK(count(ev, "fold", "failed") == 1);
+    CHECK(count(ev, "fold", "done") == 0);
+    CHECK(count(ev, "wrap", "done") + count(ev, "wrap", "failed") == 0);
+    CHECK(count(ev, "calldata", "done") == 0);
+    CHECK(count(ev, "run", "done") == 0);
+    CHECK_FALSE(fs::exists(range_dir(store, kA, kA + 2) / "calldata.json"));
+    CHECK(r.err.find("verify") != std::string::npos);
+    unsetenv("Z6M_FAKE_ZISK_EXEC");
+    unsetenv("ZISK_HOME");
+}
+
+TEST_CASE("a stop signal during a deferred fold verify reports the fold interrupted", "[driver][cli][zisk][remote][pipeline][signal]") {
+    const fs::path store = fresh("deferred_verify_sig");
+    auto args = zisk_args(store, kA, kA + 2);
+    stubtest::StubOptions so;
+    so.verify_never_done = true;
+    auto server = remote_stub(store, args, so);
+    std::thread t([&] {
+        for (int i = 0; i < 6000 && server->verifies.load() == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (server->verifies.load() > 0) kill(getpid(), SIGTERM);
+    });
+    const Run r = run(args);
+    t.join();
+    INFO(r.err);
+    REQUIRE(server->verifies.load() > 0);
+    CHECK(r.code == 128 + SIGTERM);
+    const auto ev = events(store);
+    CHECK(count(ev, "fold", "failed") == 0);
+    CHECK(count(ev, "fold", "interrupted") >= 1);
+    REQUIRE_FALSE(ev.empty());
+    CHECK(ev.back()["kind"] == "run");
+    CHECK(ev.back()["result"] == "stopped");
+    CHECK(r.err.find("fails verify") == std::string::npos);
+    unsetenv("Z6M_FAKE_ZISK_EXEC");
+    unsetenv("ZISK_HOME");
+}
+
+TEST_CASE("a cached fold's event follows the pending fresh fold's", "[driver][cli][zisk][remote][pipeline]") {
+    const fs::path store = fresh("cached_after_fresh");
+    auto args = zisk_args(store, kA, kA + 2);
+    auto server = remote_stub(store, args);
+    REQUIRE(run(args).code == 0);
+    const fs::path tag = store / "10200" / "zisk" / "fold" / (std::to_string(kA - 1) + "-" + std::to_string(kA + 1) + ".driver.json");
+    REQUIRE(fs::exists(tag));
+    fs::remove(tag);
+    fs::remove(store / "events.jsonl");
+    const Run r = run(args);
+    INFO(r.err);
+    REQUIRE(r.code == 0);
+    const auto ev = events(store);
+    auto fold_at = [&](const std::string& result, uint64_t b) -> std::optional<size_t> {
+        for (size_t i = 0; i < ev.size(); ++i)
+            if (ev[i]["kind"] == "fold" && ev[i]["result"] == result && ev[i]["terminalNumber"] == b) return i;
+        return std::nullopt;
+    };
+    const auto fresh_done = fold_at("done", kA + 1), cached = fold_at("skipped", kA + 2);
+    REQUIRE(fresh_done.has_value());
+    REQUIRE(cached.has_value());
+    CHECK(*fresh_done < *cached);
+    unsetenv("Z6M_FAKE_ZISK_EXEC");
+    unsetenv("ZISK_HOME");
+}
+
+namespace {
+
+struct ThrowingTagLeaf final : LeafExecutor {
+    std::expected<Stream256, LeafError> run(const LeafJob&) override {
+        return std::unexpected(LeafError{LeafErrorKind::spawn_failed, "unused"});
+    }
+    std::string_view tag() const override {
+        kill(getpid(), SIGTERM);
+        throw std::runtime_error("tag injected");
+    }
+};
+
+}  // namespace
+
+TEST_CASE("an exception under a pending stop signal exits 128 + signal", "[driver][cli][signal][exit]") {
+    const fs::path store = fresh("exc_sig");
+    FileWitnessSource src(samples());
+    ThrowingTagLeaf leaf;
+    const Run r = run_slice_in(slice_opts(store, kA, kA + 1), src, leaf);
+    CHECK(r.code == 128 + SIGTERM);
+    CHECK(r.err.find("tag injected") != std::string::npos);
 }

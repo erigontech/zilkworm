@@ -17,6 +17,7 @@ public:
     virtual ~RpcTransport() = default;
     // Returns the raw response body.
     virtual WitnessResult<std::string> call(std::string_view method, std::string_view params_json) = 0;
+    virtual void close_idle() {}
 };
 
 struct HttpEndpoint {
@@ -33,6 +34,9 @@ public:
     HttpRpcTransport(HttpEndpoint endpoint, unsigned io_timeout_s = 600);
     ~HttpRpcTransport() override;
     WitnessResult<std::string> call(std::string_view method, std::string_view params_json) override;
+    // An idle pooled connection pins one of the node's few HTTP workers until its 30 s timeout.
+    void close_idle() override;
+    size_t idle_count() const;
 
 private:
     struct Impl;

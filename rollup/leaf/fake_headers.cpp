@@ -78,6 +78,19 @@ struct HeaderPair {
     Header cur, par;
 };
 
+std::expected<HeaderPair, std::string> parse_pair(const std::vector<uint8_t>& block, const std::vector<uint8_t>& parent_rlp) {
+    // Block RLP is a list whose first item is the header.
+    const auto outer = read_item(block, 0);
+    if (!outer || !outer->list) return std::unexpected("block is not an RLP list");
+    const auto cur = parse_header(block, outer->off, outer->end, "block");
+    if (!cur) return std::unexpected(cur.error());
+    const auto par = parse_header(parent_rlp, 0, parent_rlp.size(), "parent");
+    if (!par) return std::unexpected(par.error());
+    if (cur->parent_hash != par->hash) return std::unexpected("block.parentHash != keccak(parent header)");
+    if (cur->number != par->number + 1) return std::unexpected("block.number != parent.number + 1");
+    return HeaderPair{*cur, *par};
+}
+
 std::expected<HeaderPair, std::string> parse_pair(std::string_view text) {
     nlohmann::json doc = nlohmann::json::parse(text, nullptr, false);
     if (doc.is_discarded() || !doc.is_object()) return std::unexpected("witness JSON does not parse");
@@ -88,18 +101,47 @@ std::expected<HeaderPair, std::string> parse_pair(std::string_view text) {
     const auto block = from_hex(doc["block"].get<std::string>());
     const auto parent_rlp = from_hex(doc["headers"].back().get<std::string>());
     if (!block || !parent_rlp) return std::unexpected("bad hex in block or headers");
+    return parse_pair(*block, *parent_rlp);
+}
 
-    // Block RLP is a list whose first item is the header.
-    const auto outer = read_item(*block, 0);
-    if (!outer || !outer->list) return std::unexpected("block is not an RLP list");
-    const auto cur = parse_header(*block, outer->off, outer->end, "block");
-    if (!cur) return std::unexpected(cur.error());
-    const auto par = parse_header(*parent_rlp, 0, parent_rlp->size(), "parent");
-    if (!par) return std::unexpected(par.error());
-    if (cur->parent_hash != par->hash) return std::unexpected("block.parentHash != keccak(parent header)");
-    if (cur->number != par->number + 1) return std::unexpected("block.number != parent.number + 1");
+uint32_t le32(std::span<const uint8_t> b, size_t pos) {
+    uint32_t v = 0;
+    for (size_t i = 0; i < 4; ++i) v |= static_cast<uint32_t>(b[pos + i]) << (8 * i);
+    return v;
+}
 
-    return HeaderPair{*cur, *par};
+// First block and the parent (last ancestor) of the first FlatBundle.
+std::expected<HeaderPair, std::string> parse_mfbd(std::span<const uint8_t> b) {
+    constexpr size_t kEnvelope = 16, kBundleHeader = 56;
+    if (b.size() >= 12 && std::equal(b.begin() + 8, b.begin() + 12, "MFBD")) b = b.subspan(8);  // ZisK stdin frame
+    if (b.size() < kEnvelope + kBundleHeader || !std::equal(b.begin(), b.begin() + 4, "MFBD") ||
+        !std::equal(b.begin() + kEnvelope, b.begin() + kEnvelope + 4, "FBND"))
+        return std::unexpected("not an MFBD bundle");
+    const auto bundle = b.subspan(kEnvelope);
+    auto section = [&](size_t i) -> std::optional<std::span<const uint8_t>> {
+        const uint32_t off = le32(bundle, 8 + 8 * i), size = le32(bundle, 12 + 8 * i);
+        if (static_cast<uint64_t>(off) + size > bundle.size()) return std::nullopt;
+        return bundle.subspan(off, size);
+    };
+    const auto blocks = section(1), ancestors = section(2);
+    if (!blocks || !ancestors || blocks->size() < 8) return std::unexpected("MFBD sections out of range");
+    const auto first = blocks->subspan(8);
+    const auto outer = read_item(first, 0);
+    if (!outer || !outer->list) return std::unexpected("MFBD block is not an RLP list");
+    const auto list = read_item(*ancestors, 0);
+    if (!list || !list->list || list->len == 0) return std::unexpected("MFBD ancestors is not a non-empty RLP list");
+    size_t pos = list->off, last = pos;
+    while (pos < list->end) {
+        const auto h = read_item(*ancestors, pos);
+        if (!h || h->end > list->end) return std::unexpected("MFBD ancestors list is truncated");
+        last = pos;
+        pos = h->end;
+    }
+    const auto parent = read_item(*ancestors, last);
+    const size_t start = parent->list ? last : parent->off;  // headers may be wrapped as byte strings
+    return parse_pair(std::vector<uint8_t>(first.begin(), first.begin() + static_cast<std::ptrdiff_t>(outer->end)),
+                      std::vector<uint8_t>(ancestors->begin() + static_cast<std::ptrdiff_t>(start),
+                                           ancestors->begin() + static_cast<std::ptrdiff_t>(parent->end)));
 }
 
 }  // namespace
@@ -108,6 +150,24 @@ std::expected<BlockRef, std::string> witness_parent_ref(std::string_view text) {
     const auto p = parse_pair(text);
     if (!p) return std::unexpected(p.error());
     return BlockRef{p->par.number, p->par.hash, p->par.state_root};
+}
+
+namespace {
+
+RangePublics publics_of(const HeaderPair& p, uint64_t chain_id) {
+    RangePublics r;
+    r.chain_id = chain_id;
+    r.anchor = {p.par.number, p.par.hash, p.par.state_root};
+    r.terminal = {p.cur.number, p.cur.hash, p.cur.state_root};
+    return r;
+}
+
+}  // namespace
+
+std::expected<RangePublics, std::string> derive_fake_publics_mfbd(std::span<const uint8_t> mfbd, uint64_t chain_id) {
+    const auto p = parse_mfbd(mfbd);
+    if (!p) return std::unexpected(p.error());
+    return publics_of(*p, chain_id);
 }
 
 std::expected<RangePublics, std::string> derive_fake_publics(std::string_view text, uint64_t chain_id) {

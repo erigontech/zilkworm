@@ -2,11 +2,13 @@
 // Leaf-executor contract: docs/rollup (M5 brief). Driver-facing, host only.
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -35,6 +37,7 @@ struct LeafJob {
     std::filesystem::path out;  // final stream path, written only on success
     uint64_t chain_id = kChiadoChainId;
     std::optional<uint64_t>* steps = nullptr;
+    const std::atomic<bool>* cancel = nullptr;  // kills the leaf when set
 };
 
 class LeafExecutor {
@@ -76,6 +79,7 @@ public:
     ScopedStopHandlers(const ScopedStopHandlers&) = delete;
     ScopedStopHandlers& operator=(const ScopedStopHandlers&) = delete;
     static bool stop_requested();
+    static int stop_signal();  // first stop signal, 0 if none
     static void clear();  // tests only
 
 private:
@@ -88,5 +92,8 @@ std::expected<BlockRef, std::string> witness_parent_ref(std::string_view witness
 
 // Fake leaf: derives the v1 stream from a witness JSON text (block and parent header RLP).
 std::expected<RangePublics, std::string> derive_fake_publics(std::string_view witness_json, uint64_t chain_id);
+
+// Same from an MFBD bundle (raw or ZisK-framed): first block and last ancestor.
+std::expected<RangePublics, std::string> derive_fake_publics_mfbd(std::span<const uint8_t> mfbd, uint64_t chain_id);
 
 }  // namespace zilk::rollup

@@ -47,13 +47,19 @@ std::unexpected<LeafError> err(LeafErrorKind k, std::string msg, std::string tai
 }
 
 std::atomic<bool> g_stop{false};
+std::atomic<int> g_stop_sig{0};
 std::atomic<pid_t> g_leaf_pgid{0};
+std::atomic<int> g_killing{0};
 std::atomic<unsigned> g_tmp_seq{0};
+static_assert(std::atomic<pid_t>::is_always_lock_free && std::atomic<int>::is_always_lock_free);
 
-void on_stop_signal(int) {
+void on_stop_signal(int sig) {
+    int none = 0;
+    g_stop_sig.compare_exchange_strong(none, sig);
     g_stop.store(true);
-    const pid_t g = g_leaf_pgid.load();
-    if (g > 0) kill(-g, SIGKILL);
+    g_killing.fetch_add(1);
+    if (const pid_t g = g_leaf_pgid.exchange(0); g > 0) kill(-g, SIGKILL);
+    g_killing.fetch_sub(1);
 }
 
 // Marks every fd above 2 close-on-exec; the exec-error pipe stays usable until exec.
@@ -112,6 +118,7 @@ struct ScopedStopHandlers::Saved {
 
 ScopedStopHandlers::ScopedStopHandlers() : saved_(new Saved) {
     g_stop.store(false);
+    g_stop_sig.store(0);
     for (int i = 0; i < 3; ++i) {
         struct sigaction cur {};
         sigaction(Saved::kSignals[i], nullptr, &cur);
@@ -128,6 +135,7 @@ ScopedStopHandlers::~ScopedStopHandlers() {
     for (int i = 0; i < 3; ++i)
         if (saved_->installed[i]) sigaction(Saved::kSignals[i], &saved_->old[i], nullptr);
     g_stop.store(false);
+    g_stop_sig.store(0);
     delete saved_;
 }
 
@@ -138,7 +146,11 @@ void ensure_sigchld_default() {
 }
 
 bool ScopedStopHandlers::stop_requested() { return g_stop.load(); }
-void ScopedStopHandlers::clear() { g_stop.store(false); }
+int ScopedStopHandlers::stop_signal() { return g_stop_sig.load(); }
+void ScopedStopHandlers::clear() {
+    g_stop.store(false);
+    g_stop_sig.store(0);
+}
 
 std::expected<Stream256, LeafError> ExternalCommandLeafExecutor::run(const LeafJob& job) {
     if (opt_.argv.empty()) return err(LeafErrorKind::spawn_failed, "empty command");
@@ -172,7 +184,7 @@ std::expected<Stream256, LeafError> ExternalCommandLeafExecutor::run(const LeafJ
         return err(LeafErrorKind::spawn_failed, std::string("pipe2: ") + strerror(e));
     }
     const pid_t parent = getpid();
-    // Witness threads are joined before any leaf runs, so fork is safe here.
+    // Other threads may run: child is async-signal-safe.
     const pid_t pid = fork();
     if (pid < 0) {
         const int e = errno;
@@ -183,6 +195,9 @@ std::expected<Stream256, LeafError> ExternalCommandLeafExecutor::run(const LeafJ
         setpgid(0, 0);
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         if (getppid() != parent) _exit(127);
+        sigset_t none;
+        sigemptyset(&none);
+        sigprocmask(SIG_SETMASK, &none, nullptr);  // the ahead thread blocks stop signals
         const int null = open("/dev/null", O_RDONLY);
         if (null < 0 || dup2(null, 0) < 0 || dup2(fds[1], 1) < 0 || dup2(fds[1], 2) < 0) _exit(127);
         cloexec_from_3();
@@ -233,7 +248,7 @@ std::expected<Stream256, LeafError> ExternalCommandLeafExecutor::run(const LeafJ
     const int pidfd = static_cast<int>(syscall(SYS_pidfd_open, pid, 0));
 
     const auto deadline = std::chrono::steady_clock::now() + opt_.timeout;
-    bool timed_out = false;
+    bool timed_out = false, cancelled = false;
     int wait_errno = 0;
     for (;;) {
         siginfo_t info{};
@@ -243,13 +258,17 @@ std::expected<Stream256, LeafError> ExternalCommandLeafExecutor::run(const LeafJ
             wait_errno = errno;
             break;
         }
+        if (job.cancel && job.cancel->load()) {
+            cancelled = true;
+            break;
+        }
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline) {
             timed_out = true;
             break;
         }
         const int left_ms = static_cast<int>(std::min<long long>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count() + 1, 1000));
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count() + 1, job.cancel ? 250 : 1000));
         pollfd p[2] = {{out_fd, POLLIN, 0}, {pidfd, POLLIN, 0}};
         if (pidfd >= 0) poll(p, 2, left_ms);
         else if (out_fd >= 0) poll(p, 1, 50);
@@ -260,20 +279,14 @@ std::expected<Stream256, LeafError> ExternalCommandLeafExecutor::run(const LeafJ
     kill(-pid, SIGKILL);  // stray descendants must not outlive the job
     if (pidfd >= 0) close(pidfd);
     int status = 0;
-    {
-        // A handler must not signal the group id after the reap frees it.
-        sigset_t block, old;
-        sigemptyset(&block);
-        for (const int sg : {SIGINT, SIGTERM, SIGHUP}) sigaddset(&block, sg);
-        pthread_sigmask(SIG_BLOCK, &block, &old);
-        g_leaf_pgid.store(0);
-        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-        pthread_sigmask(SIG_SETMASK, &old, nullptr);
-    }
+    // Unreaped, the group id stays ours until no handler holds it.
+    g_leaf_pgid.exchange(0);
+    while (g_killing.load() != 0) sched_yield();
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     close(fds[0]);
 
     auto drop = [&] { std::filesystem::remove(tmp, ec); };
-    if (g_stop.load()) {
+    if (g_stop.load() || cancelled) {
         drop();
         return err(LeafErrorKind::interrupted, "driver interrupted; leaf executor killed", std::move(captured));
     }
@@ -331,7 +344,7 @@ std::expected<Stream256, LeafError> ExternalCommandLeafExecutor::run(const LeafJ
     std::copy(data.begin(), data.end(), s.begin());
     if (job.steps != nullptr) *job.steps = parse_steps(captured);
 
-    if (const int fd = open(tmp.c_str(), O_RDONLY); fd >= 0) {
+    if (const int fd = open(tmp.c_str(), O_RDONLY | O_CLOEXEC); fd >= 0) {
         fsync(fd);
         close(fd);
     }
@@ -342,7 +355,7 @@ std::expected<Stream256, LeafError> ExternalCommandLeafExecutor::run(const LeafJ
                    std::move(captured));
     }
     const std::filesystem::path dir = job.out.has_parent_path() ? job.out.parent_path() : std::filesystem::path(".");
-    if (const int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY); dfd >= 0) {
+    if (const int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); dfd >= 0) {
         fsync(dfd);
         close(dfd);
     }

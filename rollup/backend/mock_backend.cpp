@@ -2,6 +2,7 @@
 #include "mock_backend.hpp"
 
 #include <charconv>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -54,8 +55,9 @@ public:
     std::string_view id() const override { return "mock"; }
 
     Result<ProofArtifact> prove_leaf(const LeafInput& in) override {
+        const auto t0 = std::chrono::steady_clock::now();
         if (in.slots_file.empty())
-            return fail("mock backend proves leaves from a slots file only; the ziskemu path (ELF + input) is M5");
+            return fail("mock backend proves leaves from a slots file only; ELF + input proving is --backend zisk");
         auto stream = read_slots_file(in.slots_file);
         if (!stream) return std::unexpected(stream.error());
         auto range = decode(*stream, cfg_.chain_id);
@@ -70,11 +72,12 @@ public:
         a.program_vk = cfg_.leaf_program_vk;
         a.root_c = cfg_.root_c;
         a.is_aggregate = false;
-        if (auto r = write_blob(a, label_blob(kLeafTag, a.publics), *range); !r) return std::unexpected(r.error());
+        if (auto r = write_blob(a, label_blob(kLeafTag, a.publics), *range, t0); !r) return std::unexpected(r.error());
         return a;
     }
 
     Result<ProofArtifact> fold(const ProofArtifact& a, const ProofArtifact& b) override {
+        const auto t0 = std::chrono::steady_clock::now();
         for (const ProofArtifact* p : {&a, &b}) {
             if (p->kind == ArtifactKind::wrapped) return fail("cannot fold a wrapped artifact");
             if (auto v = verify(*p); !v) return fail("fold input rejected: " + v.error().message);
@@ -101,11 +104,12 @@ public:
         out.is_aggregate = true;
         auto range = artifact_range(out, cfg_.chain_id);
         if (!range) return std::unexpected(range.error());
-        if (auto r = write_blob(out, label_blob(kFoldTag, out.publics), *range); !r) return std::unexpected(r.error());
+        if (auto r = write_blob(out, label_blob(kFoldTag, out.publics), *range, t0); !r) return std::unexpected(r.error());
         return out;
     }
 
     Result<ProofArtifact> wrap(const ProofArtifact& p, std::string_view wrapper_id) override {
+        const auto t0 = std::chrono::steady_clock::now();
         if (wrapper_id != "mock") return fail("mock backend wraps with wrapper id 'mock' only");
         if (p.kind == ArtifactKind::wrapped) return fail("artifact is already wrapped");
         if (auto v = verify(p); !v) return fail("wrap input rejected: " + v.error().message);
@@ -115,7 +119,7 @@ public:
         auto range = artifact_range(out, cfg_.chain_id);
         if (!range) return std::unexpected(range.error());
         const Bytes32 digest = snark_digest(out.program_vk, to_verifier_form(out.publics), out.root_c);
-        if (auto r = write_blob(out, proof_blob(mock_proof_words(digest)), *range); !r) return std::unexpected(r.error());
+        if (auto r = write_blob(out, proof_blob(mock_proof_words(digest)), *range, t0); !r) return std::unexpected(r.error());
         return out;
     }
 
@@ -144,7 +148,8 @@ public:
     }
 
 private:
-    Result<void> write_blob(ProofArtifact& a, const std::vector<uint8_t>& bytes, const RangePublics& r) {
+    Result<void> write_blob(ProofArtifact& a, const std::vector<uint8_t>& bytes, const RangePublics& r,
+                            std::chrono::steady_clock::time_point t0) {
         std::error_code ec;
         fs::create_directories(cfg_.work_dir, ec);
         if (ec) return fail("cannot create " + cfg_.work_dir.string() + ": " + ec.message());
@@ -153,6 +158,10 @@ private:
         std::ofstream f(a.blob, std::ios::binary | std::ios::trunc);
         f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
         if (!f) return fail("cannot write " + a.blob.string());
+        a.tool = "mock";
+        a.proof_bytes = bytes.size();
+        a.prove_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
         return {};
     }
 

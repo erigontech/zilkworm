@@ -10,7 +10,7 @@
 namespace zilk::rollup {
 namespace {
 
-// vectors constants.bn254_r, from zisk-contracts/ZiskVerifier.sol@v1.3.2-alpha:31-32
+// vectors constants.bn254_r, from zisk-contracts/blake3/ZiskVerifier.sol@v1.4.0-alpha:31-32
 constexpr const char* kBn254R = "21888242871839275222246405745257275088548364400416034343698204186575808495617";
 
 constexpr size_t kChain = 1, kAnchorNumber = 3, kAnchorHash = 5, kAnchorRoot = 13;

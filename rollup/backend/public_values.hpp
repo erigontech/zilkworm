@@ -76,7 +76,9 @@ std::expected<Slots, FoldError> fold(const Slots& a, const Slots& b, uint64_t ch
 // sha256(programVK || verifier_form || rootC) as a big-endian integer mod r_BN254.
 Bytes32 snark_digest(const Bytes32& program_vk, const VerifierForm& form, const Bytes32& root_c);
 
-inline constexpr size_t kProofWords = 24;
+inline constexpr size_t kProofWords = 24;  // mock proof
+inline constexpr size_t kPilfflonkBlake3Words = 211;
+inline constexpr size_t kPilfflonkPoseidon1Words = 69;
 using ProofWords = std::array<Bytes32, kProofWords>;
 extern const Bytes32 kMockProofWord0;
 ProofWords mock_proof_words(const Bytes32& digest);

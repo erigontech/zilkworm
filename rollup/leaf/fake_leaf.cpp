@@ -2,6 +2,7 @@
 // Test-only fake leaf: derives public values from headers, proves nothing.
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <nlohmann/json.hpp>
@@ -60,14 +61,19 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "z6m_fake_leaf: mfbd not found: %s\n", mfbd.c_str());
         return 1;
     }
-    std::ifstream in(witness, std::ios::binary);
+    // No witness JSON: headers from the MFBD.
+    std::error_code ec;
+    const bool from_mfbd = !std::filesystem::exists(witness, ec);
+    std::ifstream in(from_mfbd ? mfbd : witness, std::ios::binary);
     if (!in) {
-        std::fprintf(stderr, "z6m_fake_leaf: cannot read %s\n", witness.c_str());
+        std::fprintf(stderr, "z6m_fake_leaf: cannot read %s\n", (from_mfbd ? mfbd : witness).c_str());
         return 1;
     }
     std::stringstream ss;
     ss << in.rdbuf();
-    const auto p = derive_fake_publics(ss.str(), chain);
+    const std::string text = ss.str();
+    const auto p = from_mfbd ? derive_fake_publics_mfbd({reinterpret_cast<const uint8_t*>(text.data()), text.size()}, chain)
+                             : derive_fake_publics(text, chain);
     if (!p) {
         std::fprintf(stderr, "z6m_fake_leaf: %s\n", p.error().c_str());
         return 1;

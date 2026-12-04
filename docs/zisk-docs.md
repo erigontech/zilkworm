@@ -319,9 +319,12 @@ build the guest first, then the host with the `gpu` feature. With that feature t
 
 ```sh
 make z6m_guest_zisk
-(cd prover/prover_zisk && CUDA_ARCHS=120 cargo build --release --no-default-features --features gpu)
-# CUDA_ARCHS: optional, defaults to the local GPU (89 = Ada, 90 = Hopper, 120 = RTX 50xx)
+export CUDA_ARCHS=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -1 | tr -d .)
+(cd prover/prover_zisk && cargo build --release --no-default-features --features gpu)
 ```
+
+`CUDA_ARCHS` must name the box's card (89 = Ada, 90 = Hopper, 120 = RTX 50xx); a build for another
+architecture has no kernels for it. The GPU box runbook is `docs/rollup/live_proving.md` (steps 3 and 6).
 
 Verified with CUDA 13.2, g++ 15.2 as the nvcc host compiler and `CUDA_ARCHS=120` (about 3 minutes
 for `pil2-stark`, 55 s for the Rust side). Cargo hides build-script output of registry crates, so

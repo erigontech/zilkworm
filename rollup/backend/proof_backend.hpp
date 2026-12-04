@@ -1,19 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
-// Proof backend interface. Artifacts are opaque: no PLONK types cross it.
+// Proof backend interface. Artifacts are opaque: no SNARK types cross it.
 #pragma once
 
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "public_values.hpp"
 #include "result.hpp"
 
 namespace zilk::rollup {
+
+class ZiskResidentClient;
+
+// --version lines by tool path, shared across a server's jobs.
+struct VersionCache {
+    std::mutex mu;
+    std::map<std::string, std::string> lines;
+};
 
 enum class ArtifactKind { leaf, fold, wrapped };
 
@@ -29,13 +41,28 @@ struct ProofArtifact {
     Bytes32 root_c{};
     bool is_aggregate = false;
     std::filesystem::path blob;
+    std::map<std::string, std::filesystem::path> sidecars;  // suffix -> file kept beside the blob
+    std::string tool;
+    std::optional<uint64_t> proof_bytes;
+    std::optional<uint64_t> prove_ms;
+    std::string remote_job;
+    std::optional<int64_t> gpu;
+    std::string hardware_id;
+    std::map<std::string, uint64_t> remote_stage_ms;
+    std::optional<bool> local_inspect;
+    std::string prover;  // empty: the backend id
+    std::optional<bool> resident;
+    std::map<std::string, uint64_t> timing;  // stage timers, ms or bytes
 };
+
+// True only for a known real proving tool, never mock or fake.
+bool is_real_tool(std::string_view tool);
 
 struct LeafInput {
     uint64_t block_number = 0;
     std::filesystem::path slots_file;  // M4: JSON array of 64 u32, or the 256-byte stream as hex
-    std::filesystem::path elf;         // M5: ziskemu path
-    std::filesystem::path input;       // M5
+    std::filesystem::path elf;         // zisk: empty means BackendConfig::leaf_elf
+    std::filesystem::path input;       // zisk: framed guest input
 };
 
 struct BackendConfig {
@@ -46,17 +73,70 @@ struct BackendConfig {
     std::filesystem::path work_dir;           // blobs and scratch
     std::filesystem::path witness_generator;  // circom C++ generator of AggregatePublics; empty: C++ fold rule only
     std::chrono::seconds generator_timeout{120};
-    std::filesystem::path cargo_zisk;         // zisk backend only
+    // zisk backend only
+    std::filesystem::path zisk_cli;      // cargo-zisk
+    std::filesystem::path zisk_dev_cli;  // cargo-zisk-dev
+    std::filesystem::path zisk_host;     // z6m_prover_zisk
+    std::filesystem::path leaf_elf;
+    std::optional<Bytes32> leaf_elf_sha256;
+    std::filesystem::path aggregation_toml;
+    std::filesystem::path proving_key;
+    std::filesystem::path proving_key_snark;
+    bool gpu = false;
+    std::chrono::seconds zisk_timeout{3600};
+    std::string zisk_version;               // empty: keys.json zisk, else kZiskVersionDefault
+    std::string zisk_hash;                  // keys.json hash; empty: blake3
+    std::optional<Bytes32> pilfflonk_vk_sha256;  // keys.json pilfflonkVk
+    std::filesystem::path zisk_resident;    // z6m_prover_zisk for the resident prover; empty: one-shot
+    std::chrono::seconds zisk_resident_idle{30};
+    std::shared_ptr<ZiskResidentClient> resident_client;  // shared across jobs; empty: the backend makes one
+    std::shared_ptr<VersionCache> version_cache;
+    std::string prover = "zisk";            // remote: the server's prover
+    std::function<bool()> stop;  // true ends the running command
+    std::vector<std::string> env;  // NAME=VALUE added to every tool command
+    std::function<void(const std::vector<std::string>& argv)> on_command;
+    std::string prover_url;
+    bool prover_url_allow_remote = false;
+    std::chrono::milliseconds prover_poll{2000};
+    std::chrono::seconds prover_retry{60};  // transport retries outside a job poll
+    bool remote_no_local_inspect = false;
+    size_t prover_max_json = size_t{1} << 20;
+    size_t prover_max_proof = size_t{64} << 20;
+    bool defer_fold_verify = false;  // remote: fold() leaves its fresh verify to the caller
 };
+
+// keys.json of rollup/scripts/zisk_keys.sh: keys, leaf_elf_sha256, version, hash, pilfflonk VK.
+Result<void> load_keys_json(const std::filesystem::path& file, BackendConfig& config);
+
+// Shared CLI flags of the backend CLI and the driver.
+inline constexpr const char* kBackendValueFlags[] = {"--zisk-cli",     "--zisk-dev-cli",     "--zisk-host",
+                                                     "--leaf-elf",     "--aggregation-toml", "--proving-key",
+                                                     "--proving-key-snark", "--zisk-timeout-s", "--keys-json",
+                                                     "--leaf-vk",      "--root-c",           "--recurser-vk",
+                                                     "--prover-url",   "--prover-poll-ms",   "--prover-max-proof-mib",
+                                                     "--zisk-version", "--zisk-resident",    "--zisk-resident-idle-s", "--prover"};
+
+// opt maps flag to value (boolean flags present when given); fills config, keys included.
+Result<void> apply_backend_flags(const std::map<std::string, std::string>& opt, std::string_view backend,
+                                 BackendConfig& config);
 
 class ProofBackend {
 public:
     virtual ~ProofBackend() = default;
     virtual std::string_view id() const = 0;
+    // mock, fake, or the real tool version
+    virtual std::string_view tool() const { return id(); }
+    virtual std::string_view hardware_id() const { return {}; }
+    virtual std::string hardware_json() const { return {}; }
     virtual Result<ProofArtifact> prove_leaf(const LeafInput&) = 0;
     virtual Result<ProofArtifact> fold(const ProofArtifact& a, const ProofArtifact& b) = 0;
     virtual Result<ProofArtifact> wrap(const ProofArtifact& p, std::string_view wrapper_id) = 0;
     virtual Result<void> verify(const ProofArtifact&) = 0;
+    // Upload ahead: starts the job early; a later prove_leaf of the same input reuses it.
+    virtual Result<void> prepare_leaf(const LeafInput&) { return {}; }
+    virtual bool prefetches() const { return false; }
+    // Caller must verify() each fresh fold.
+    virtual bool defers_fold_verify() const { return false; }
 };
 
 Result<std::unique_ptr<ProofBackend>> make_backend(std::string_view id, const BackendConfig& config);
@@ -65,13 +145,15 @@ struct SubmitCalldata {
     std::string backend;
     std::string wrapper_id;
     Stream public_values{};  // 256-byte stream; the contract builds the 512-byte form
-    ProofWords proof{};      // opaque words, decoded by the contract as uint256[24]
+    std::vector<Bytes32> proof;  // opaque words passed as bytes: 24 mock, 211 pilfflonk blake3, 69 poseidon1
     bool is_aggregate = false;
 };
 
 Result<SubmitCalldata> export_calldata(const ProofArtifact& wrapped);
 std::string calldata_to_json(const SubmitCalldata&);
 Result<SubmitCalldata> calldata_from_json(std::string_view text);
+// Word counts a wrapper id may carry.
+Result<void> check_proof_words(std::string_view wrapper_id, size_t words);
 
 Result<RangePublics> artifact_range(const ProofArtifact&, uint64_t chain_id);
 
