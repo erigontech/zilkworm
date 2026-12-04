@@ -59,14 +59,11 @@ nav a svg{width:17px;height:17px;flex:none}
 nav a:hover{background:var(--hover);color:var(--ink)}
 nav a[aria-current="page"]{background:var(--active);color:var(--ink);font-weight:600}
 .sidefoot{margin-top:auto;display:flex;flex-direction:column;gap:10px}
-.hcard{background:var(--surface);border:1px solid var(--ring);border-radius:12px;padding:12px 12px 10px;display:flex;flex-direction:column;gap:8px}
-.hcard.crit{background:var(--critwash);border-color:var(--critical);box-shadow:inset 3px 0 0 var(--critical)}
-.hcard.warn{box-shadow:inset 3px 0 0 var(--warning)}
 .status{display:inline-flex;align-items:center;gap:7px;font-size:14px;font-weight:650}
 .status svg{width:16px;height:16px;flex:none}
-.hcard.crit .status{color:var(--badtext)}
-.hkv{display:grid;grid-template-columns:repeat(3,auto);justify-content:space-between;gap:2px 8px;margin:0;padding:8px 0;border-top:1px solid var(--grid);border-bottom:1px solid var(--grid)}
-.hkv dt{font-size:11.5px;color:var(--ink2)}
+.hkv{display:flex;flex-wrap:wrap;gap:4px 20px;margin:0}
+.hkv div{display:flex;align-items:baseline;gap:6px}
+.hkv dt{font-size:12.5px;color:var(--ink2)}
 .hkv dd{margin:0;font-size:14px;font-weight:600;font-variant-numeric:tabular-nums}
 .hkv dd.bad{color:var(--badtext)}
 .small{font-size:12px;color:var(--ink2);overflow-wrap:anywhere;white-space:pre-line}
@@ -75,15 +72,19 @@ nav a[aria-current="page"]{background:var(--active);color:var(--ink);font-weight
 .iconbtn[aria-pressed="true"]{color:var(--ink);background:var(--active)}
 .iconbtn svg{width:15px;height:15px}
 .sidefoot .iconbtn{align-self:flex-start}
+.strip{display:flex;flex-wrap:wrap;align-items:center;gap:6px 22px;background:var(--surface);border:1px solid var(--ring);border-radius:12px;padding:9px 16px;margin-bottom:14px;box-shadow:var(--shadow)}
+.strip.crit{background:linear-gradient(var(--critwash),var(--critwash)),var(--surface);border-color:var(--critical);box-shadow:inset 4px 0 0 var(--critical)}
+.strip.warn{box-shadow:inset 4px 0 0 var(--warning)}
+.strip.crit .status{color:var(--badtext)}
+.badge{display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:600;padding:2px 9px 2px 4px;border-radius:999px;border:1px solid var(--ring);white-space:nowrap}
+.badge svg{width:14px;height:14px;flex:none}
+.badge.crit{border-color:var(--critical);color:var(--badtext)}
 @media (max-width:860px){
   .app{grid-template-columns:1fr;grid-template-rows:auto 1fr}
   .side{position:static;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center;gap:10px 12px;padding:10px 12px;border-right:0;border-bottom:1px solid var(--ring)}
   nav{flex-direction:row}
-  .sidefoot{margin:0;flex:1 1 100%;flex-direction:row;align-items:stretch;gap:8px}
-  .hcard{flex:1;min-width:0;flex-direction:row;flex-wrap:wrap;align-items:center;gap:6px 16px;padding:8px 12px}
-  .hkv{border:0;padding:0;gap:0 14px;grid-template-columns:repeat(3,auto);grid-auto-flow:row}
-  .hkv div{display:flex;gap:5px;align-items:baseline}
-  .hcard .small{display:none}
+  .sidefoot{margin:0 0 0 auto;flex-direction:row;align-items:center}
+  .sidefoot .small{display:none}
   .sidefoot .iconbtn{align-self:center}
 }
 
@@ -116,20 +117,34 @@ input[type=search]{width:220px;max-width:100%}
 
 /* main card */
 .hrow{display:grid;gap:18px 32px;grid-template-columns:minmax(0,1fr)}
+@media (max-width:699px){ .hrow>div+div{border-top:1px solid var(--grid);padding-top:16px} }
 @media (min-width:700px){ .hrow{grid-template-columns:minmax(0,1fr) minmax(0,1fr)} .hrow>div+div{border-left:1px solid var(--grid);padding-left:32px} }
 .half{display:flex;flex-direction:column;min-width:0}
 .half .val{margin:6px 0 4px}
 .lastv{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 20px}
 .lastv .dl{font-size:14px;font-weight:500;color:var(--ink2);letter-spacing:0}
 .sub2{font-size:13px;color:var(--ink2)}
-.sparkbox{margin-top:auto;padding-top:14px}
+.sparkbox{padding-top:14px}
 svg.spark{display:block;width:100%;height:40px;overflow:visible}
 .sparkcap{display:flex;justify-content:space-between;gap:8px;font-size:11.5px;color:var(--ink2);margin-top:4px}
-.minis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px 24px;margin-top:18px;padding-top:16px;border-top:1px solid var(--grid)}
-.minis>div+div{border-left:1px solid var(--grid);padding-left:24px}
-.minis .val{margin-top:4px}
-@media (max-width:560px){ .minis{grid-template-columns:1fr 1fr} .minis>div:first-child{grid-column:span 2} .minis>div:nth-child(2){border-left:0;padding-left:0} .v-xl{font-size:42px} .v-lg{font-size:26px} }
-
+.hfoot{margin-top:18px;padding-top:16px;border-top:1px solid var(--grid)}
+.half>.hfoot:last-child{margin-top:auto}
+.half .sparkbox+.hfoot{margin-top:18px}
+.trio{display:grid;grid-template-columns:repeat(3,minmax(0,max-content)) minmax(0,max-content);gap:4px 44px;margin-top:6px;align-items:end}
+.trio .val{margin-top:2px}
+.trio .sec{color:var(--ink2)}
+.duo{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 24px}
+.duo>div+div{border-left:1px solid var(--grid);padding-left:24px}
+.duo .val{margin-top:4px}
+.lrow{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.lastline{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px}
+@media (max-width:560px){ .trio{gap:4px 24px} .v-xl{font-size:42px} .v-lg{font-size:26px} }
+/* cpu chart */
+.cpurow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:16px;align-items:center}
+svg.cpu{display:block;width:100%;height:64px;overflow:visible}
+.cpurow .now{text-align:right;min-width:64px}
+.capline{display:flex;justify-content:space-between;gap:8px;font-size:11.5px;color:var(--ink2);margin-top:4px;padding-right:80px}
+.sect.first{margin-top:0;padding-top:0;border-top:0}
 /* errors */
 .errcard{border-color:var(--critical);background:linear-gradient(var(--critwash),var(--critwash)),var(--surface);box-shadow:inset 4px 0 0 var(--critical)}
 .errcard h2{display:inline-flex;align-items:center;gap:8px;color:var(--badtext)}
@@ -164,8 +179,6 @@ svg text{font:11px system-ui,-apple-system,"Segoe UI",sans-serif;font-variant-nu
 .bars .v small{color:var(--ink2);font-weight:500;margin-left:2px}
 
 /* stat tiles, meters, key-value grids */
-.tiles{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px 18px}
-.tiles .wide{grid-column:span 2}
 .meter{height:6px;border-radius:999px;background:var(--grid);overflow:hidden;margin-top:8px;display:flex;gap:2px}
 .meter>div{height:100%}
 .meter>div:first-child{border-radius:999px 0 0 999px}
@@ -220,16 +233,8 @@ th:first-child,td:first-child,.l{text-align:left}
       <a href="#logs" data-view="logs"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3.5h12M2 6.5h9M2 9.5h12M2 12.5h7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>Logs</a>
     </nav>
     <div class="sidefoot">
-      <div class="hcard" id="hcard">
-        <span id="status" class="status" role="status"></span>
-        <dl class="hkv">
-          <div><dt>Errors</dt><dd id="hErr">–</dd></div>
-          <div><dt>Valid</dt><dd id="hValid">–</dd></div>
-          <div><dt>Invalid</dt><dd id="hInv">–</dd></div>
-        </dl>
-        <span id="version" class="small"></span>
-        <span id="updated" class="small"></span>
-      </div>
+      <span id="version" class="small"></span>
+      <span id="updated" class="small"></span>
       <button id="theme" class="iconbtn" type="button"></button>
     </div>
   </aside>
@@ -245,6 +250,14 @@ th:first-child,td:first-child,.l{text-align:left}
           <button type="button" data-n="600">600 blocks</button>
         </div>
       </div>
+      <div class="strip" id="hcard">
+        <span id="status" class="status" role="status"></span>
+        <dl class="hkv">
+          <div><dt>Errors</dt><dd id="hErr">–</dd></div>
+          <div><dt>Valid</dt><dd id="hValid">–</dd></div>
+          <div><dt>Invalid</dt><dd id="hInv">–</dd></div>
+        </dl>
+      </div>
       <div class="grid">
         <section class="card hero">
           <div class="hrow">
@@ -253,18 +266,25 @@ th:first-child,td:first-child,.l{text-align:left}
               <div class="val v-xl" id="heroV">–</div>
               <div class="sub2" id="heroS"></div>
               <div class="sparkbox"><svg class="spark" id="sparkRoll" aria-label="Throughput trend"></svg><div class="sparkcap"><span id="sparkRollS"></span><span id="sparkRollR"></span></div></div>
+              <div class="hfoot">
+                <div class="lbl">Block time, ms</div>
+                <div class="trio">
+                  <div><div class="foot">mean</div><div class="val v-md" id="btMean">–</div></div>
+                  <div><div class="foot">p50</div><div class="val v-md" id="btP50">–</div></div>
+                  <div><div class="foot">p95</div><div class="val v-md" id="btP95">–</div></div>
+                  <div><div class="foot">p99</div><div class="val v-md sec" id="btP99">–</div></div>
+                </div>
+              </div>
             </div>
             <div class="half">
-              <div class="lbl">Last block processed</div>
-              <div class="val v-lg lastv"><span id="headV">–</span><span id="lastV">–</span><span class="dl" id="lastD"></span></div>
-              <div class="sub2" id="lastS"></div>
-              <div class="sparkbox"><svg class="spark" id="sparkPay" aria-label="Block time trend"></svg><div class="sparkcap"><span>block time · last 60 blocks</span><span id="sparkPayR"></span></div></div>
+              <div class="lrow"><span class="lbl">Last block processed</span><span class="badge" id="syncBadge"></span></div>
+              <div class="val v-xl" id="headV">–</div>
+              <div class="lastline"><span class="val v-sm" id="lastV">–</span><span class="sub2" id="lastS"></span></div>
+              <div class="hfoot duo">
+                <div><div class="lbl">Gas per block, mean</div><div class="val v-md" id="miniGas">–</div><div class="foot">steady blocks</div></div>
+                <div><div class="lbl">Txs per block, mean</div><div class="val v-md" id="miniTxs">–</div><div class="foot">live blocks</div></div>
+              </div>
             </div>
-          </div>
-          <div class="minis">
-            <div><div class="lbl">Block time mean · p50 · p95</div><div class="val v-md" id="pqV">–</div><div class="foot" id="pqS"></div></div>
-            <div><div class="lbl">Gas per block</div><div class="val v-md" id="miniGas">–</div><div class="foot">mean, steady blocks</div></div>
-            <div><div class="lbl">Txs per block</div><div class="val v-md" id="miniTxs">–</div><div class="foot">mean, live blocks</div></div>
           </div>
         </section>
 
@@ -529,6 +549,36 @@ function setStatus(kind, text){
   clear($("status")).append(icon(kind), text);
   $("hcard").classList.toggle("crit", kind === "critical");
   $("hcard").classList.toggle("warn", kind === "warning");
+  const b = clear($("syncBadge")); b.append(icon(kind), text); b.classList.toggle("crit", kind === "critical");
+}
+
+// node CPU % over the last few minutes; hover shows a sample in the value slot
+function cpuChart(svg, vals, step, nowEl, capEl, nowVal){
+  clear(svg);
+  const paintNow = (v, cap) => { clear(nowEl).append(h("div", {class:"val v-md"}, v, h("small", null, "%")), h("div", {class:"foot"}, cap)); };
+  paintNow(nowVal, "10 s avg");
+  const n = vals.length, w = svg.clientWidth || 300, H = 64, L = 34, R = 6, T = 4, B = 4, pw = w - L - R, ph = H - T - B;
+  svg.setAttribute("viewBox", `0 0 ${w} ${H}`);
+  const ago = sec => sec >= 60 ? `${Math.round(sec/60)} min ago` : `${Math.round(sec)} s ago`;
+  capEl.firstChild.textContent = n > 1 ? ago((n-1)*step) : ""; capEl.lastChild.textContent = n > 1 ? "now" : "";
+  if (n < 2) return;
+  const {max, ticks} = niceTicks(Math.max(100, ...vals), 2);
+  const x = i => L + pw * i/(n-1), y = v => T + ph - ph * Math.min(v, max)/max;
+  for (const v of ticks){
+    s("line", {x1:L, x2:L+pw, y1:y(v), y2:y(v), stroke: v === 0 ? css("--axis") : css("--grid"), "stroke-width":1}, svg);
+    const t = s("text", {x:L-6, y:y(v)+3.5, "text-anchor":"end", fill:css("--ink2")}, svg); t.textContent = v + "%";
+  }
+  const pts = vals.map((v, i) => x(i).toFixed(1) + " " + y(v).toFixed(1));
+  s("path", {d:`M${x(0)} ${y(0)}L` + pts.join("L") + `L${x(n-1)} ${y(0)}Z`, fill:css("--s1wash")}, svg);
+  s("path", {d:"M" + pts.join("L"), fill:"none", stroke:css("--s1"), "stroke-width":2, "stroke-linejoin":"round", "stroke-linecap":"round"}, svg);
+  s("circle", {cx:x(n-1), cy:y(vals[n-1]), r:4, fill:css("--s1"), stroke:css("--surface"), "stroke-width":2}, svg);
+  const g = s("g", {visibility:"hidden"}, svg), ln = s("line", {y1:T, y2:T+ph, stroke:css("--ink2"), "stroke-width":1}, g);
+  const dot = s("circle", {r:4, fill:css("--s1"), stroke:css("--surface"), "stroke-width":2}, g);
+  const hit = s("rect", {x:L, y:0, width:pw, height:H, fill:"transparent"}, svg);
+  hit.addEventListener("pointermove", e => { const r = svg.getBoundingClientRect(), i = Math.max(0, Math.min(n-1, Math.round((e.clientX - r.left - L)/pw * (n-1))));
+    ln.setAttribute("x1", x(i)); ln.setAttribute("x2", x(i)); dot.setAttribute("cx", x(i)); dot.setAttribute("cy", y(vals[i])); g.setAttribute("visibility", "visible");
+    paintNow(fmt(vals[i], 0), i === n-1 ? "latest 2 s" : ago((n-1-i)*step)); });
+  hit.addEventListener("pointerleave", () => { g.setAttribute("visibility", "hidden"); paintNow(nowVal, "10 s avg"); });
 }
 
 function renderChrome(){
@@ -553,7 +603,7 @@ function tile(label, value, unit, opts){
   if (o.foot) kids.push(h("div", {class:"foot"}, o.foot));
   if (o.meter) kids.push(h("div", {class:"meter"}, ...o.meter.filter(m => m.pct > 0).map(m => h("div", {style:`width:${Math.min(100, m.pct)}%;background:var(${m.color})`}))));
   if (o.key) kids.push(o.key);
-  return h("div", {class: o.wide ? "wide" : "", title: o.title || ""}, ...kids);
+  return h("div", {title: o.title || ""}, ...kids);
 }
 const kvc = (label, value, unit, title) => h("div", {title: title || ""}, h("div", {class:"lbl"}, label), h("div", {class:"val v-sm"}, value, unit ? h("small", null, unit) : null));
 const mkey = items => h("div", {class:"mkey"}, ...items.map(([c, t, v]) => h("span", null, h("i", {class:"key-dot", style:`background:var(${c})` + (c === "--grid" ? ";box-shadow:inset 0 0 0 1px var(--axis)" : "")}), t, v != null ? h("b", null, v) : null)));
@@ -573,15 +623,12 @@ function render(){
   if (L){
     $("headV").textContent = L.block;
     clear($("lastV")).append(fmt(L.pay), h("small", null, "ms"));
-    $("lastD").textContent = `${fmt(L.lag/1000)} s delay`;
-    $("lastS").textContent = `${fmt(L.gas/1e6)} Mgas · ${L.txs} txs`;
+    $("lastS").textContent = `${fmt(L.lag/1000)} s delay · ${fmt(L.gas/1e6)} Mgas · ${L.txs} txs`;
   }
-  if (wn){ clear($("pqV")).append(`${fmt(wn.mean)} · ${fmt(wn.p50)} · ${fmt(wn.p95)}`, h("small", null, "ms")); $("pqS").textContent = `p99 ${fmt(wn.p99)} ms · ${wn.n} blocks`; }
+  for (const [id, k] of [["btMean","mean"], ["btP50","p50"], ["btP95","p95"], ["btP99","p99"]]) $(id).textContent = wn ? fmt(wn[k]) : "–";
   const rr = spark($("sparkRoll"), data.map(r => r.roll));
   $("sparkRollS").textContent = `50-block rolling · last ${data.length} blocks`;
   $("sparkRollR").textContent = rr ? `${fmt(rr[0], 0)}–${fmt(rr[1], 0)} Mgas/s` : "";
-  const pr = spark($("sparkPay"), data.slice(-60).map(r => r.pay));
-  $("sparkPayR").textContent = pr ? `${fmt(pr[0])}–${fmt(pr[1])} ms` : "";
 
   PANELS.length = 0;
   $("perSub").textContent = `${data.length} blocks`;
@@ -606,34 +653,31 @@ function render(){
     h("div", null, h("div", {class:"bar", style:`width:${Math.max(0.5, v/top*100)}%`})), h("span", {class:"v"}, fmt(v, 2), h("small", null, "ms"))]));
   if (!ph.length) $("phases").append(h("span", {class:"n"}, "no steady blocks yet"));
 
-  // system: resource tiles, units, storage
-  const out = [], units = Object.entries(st.units || {}), disks = Object.entries(st.disk || {}), us = st.usage;
+  // system: node CPU chart, node memory, storage
+  const out = [], disks = Object.entries(st.disk || {}), us = st.usage;
   $("sysSub").textContent = us ? `${us.window_s} s average of 2 s samples` : "";
-  if (us){
-    const nd = us.node, hs = us.host, t = [];
-    if (nd) t.push(tile("Node CPU", fmt(nd.cpu_pct, 0), "%", {foot:"100% = one core busy", title:"100% = one core fully busy"}));
-    if (hs.cpu_pct != null) t.push(tile("Host CPU", fmt(hs.cpu_pct, 1), "%", {foot:`of all ${us.cores} cores`, meter:[{pct:hs.cpu_pct, color:sevOf(hs.cpu_pct, 80, 90)}]}));
-    if (nd){
-      const cap = nd.max_gib || hs.mem_total_gib, pa = nd.anon_gib / cap * 100, pf = Math.min(100 - pa, nd.file_gib / cap * 100);
-      const sev = sevOf(pa, 75, 90);  // page cache filling the cap is normal; colour by process memory
-      t.push(tile("Node memory, process", fmt(nd.anon_gib, 1), `GiB of ${fmt(cap, 0)} GiB ${nd.max_gib ? "cap" : "host"}`, {wide:true, title:"cgroup memory.current; the page cache is reclaimable",
-        meter:[{pct:pa, color:sev}, {pct:pf, color:"--s1soft"}],
-        key: mkey([[sev, "process", `${fmt(nd.anon_gib, 1)} GiB`], ["--s1soft", "page cache", `${fmt(nd.file_gib, 1)} GiB`], ["--grid", "free", `${fmt(Math.max(0, cap - nd.mem_gib), 1)} GiB`]])}));
-    }
-    const hp = hs.mem_gib / hs.mem_total_gib * 100;
-    t.push(tile("Host memory", fmt(hs.mem_gib, 1), `GiB of ${fmt(hs.mem_total_gib, 1)} GiB`, {wide:true, meter:[{pct:hp, color:sevOf(hp, 80, 90)}]}));
-    out.push(h("div", {class:"tiles"}, ...t));
-  }
-  if (units.length){
-    out.push(h("div", {class:"sect"}, "Units"));
-    out.push(h("div", {class:"rows"}, ...units.map(([k, v]) => h("div", {class:"r", title:k}, icon(v === "active" ? "good" : v === "inactive" ? "idle" : "warning"),
-      h("span", {class:"nm"}, k), h("span", {class:"m"}, v)))));
+  if (us && us.node){
+    const nd = us.node, svg = s("svg", {class:"cpu", "aria-label":"Node CPU, last minutes"}), now = h("div", {class:"now"});
+    const cap = h("div", {class:"capline"}, h("span"), h("span"));
+    out.push(h("div", {class:"sect first"}, "CPU"), h("div", {class:"cpurow"}, svg, now), cap,
+      h("div", {class:"foot", style:"margin-top:8px"}, [`${us.cores} cores`, us.cpu_model, "100% = one core busy"].filter(Boolean).join(" · ")));
+    requestAnimationFrame(() => cpuChart(svg, nd.cpu_series || [], us.sample_s || 2, now, cap, fmt(nd.cpu_pct, 0)));
+    const cp = nd.max_gib || us.host.mem_total_gib, pa = nd.anon_gib / cp * 100, pf = Math.min(100 - pa, nd.file_gib / cp * 100);
+    const sev = sevOf(pa, 75, 90);  // page cache filling the cap is normal; colour by process memory
+    out.push(h("div", {class:"sect"}, "Memory"), tile("Node memory, process", fmt(nd.anon_gib, 1), `GiB of ${fmt(cp, 0)} GiB ${nd.max_gib ? "cap" : "host"}`, {title:"cgroup memory.current; the page cache is reclaimable",
+      meter:[{pct:pa, color:sev}, {pct:pf, color:"--s1soft"}],
+      key: mkey([[sev, "process", `${fmt(nd.anon_gib, 1)} GiB`], ["--s1soft", "page cache", `${fmt(nd.file_gib, 1)} GiB`], ["--grid", "free", `${fmt(Math.max(0, cp - nd.mem_gib), 1)} GiB`]])}));
   }
   if (disks.length){
-    out.push(h("div", {class:"sect"}, "Storage"));
-    out.push(h("div", {class:"rows"}, ...disks.map(([k, v]) => h("div", null,
-      h("div", {class:"r"}, h("span", {class:"nm"}, k), h("span", {class:"m"}, `${v.pct}% used · ${int(v.free_g)} GiB free`)),
-      h("div", {class:"meter"}, h("div", {style:`width:${v.pct}%;background:var(${sevOf(v.pct, 80, 90)})`}))))));
+    out.push(h("div", {class:out.length ? "sect" : "sect first"}, "Storage"));
+    out.push(h("div", {class:"rows"}, ...disks.map(([k, v]) => {
+      const total = v.pct < 100 ? v.free_g * 100 / (100 - v.pct) : 0, own = v.size_gib != null && total ? Math.min(v.pct, v.size_gib / total * 100) : v.pct;
+      const used = v.size_gib == null ? `${v.pct}% used` : `${int(Math.round(v.size_gib))} GiB used ${v.mount ? "on the disk" : "by the " + k.toLowerCase()}`;
+      return h("div", {title: v.mount ? "filesystem used space" : "allocated size of everything under the path, refreshed every 2 min"},
+        h("div", {class:"r"}, h("span", {class:"nm"}, k), h("span", {class:"m"}, `${used} · ${int(v.free_g)} GiB free`)),
+        h("div", {class:"meter"}, h("div", {style:`width:${own}%;background:var(${sevOf(v.pct, 80, 90)})`}), own < v.pct - 0.5 ? h("div", {style:`width:${v.pct - own}%;background:var(--axis)`}) : null),
+        own < v.pct - 0.5 ? mkey([[sevOf(v.pct, 80, 90), k.toLowerCase()], ["--axis", "other files"], ["--grid", "free"]]) : null);
+    })));
   }
   if (!out.length) out.push(h("div", {class:"small"}, "no system data"));
   clear($("svc")).append(...out);
