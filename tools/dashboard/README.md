@@ -41,3 +41,34 @@ JSON, see `config.example.json`. Flags override it (`--node-log`, `--log NAME=PA
 | `containers` | docker containers listed as services |
 | `units` | systemd user units listed as services |
 | `disks` | name to path, disk usage panel (default: `System` = `/`) |
+
+## Proving dashboard
+
+`proving_dashboard.py` and `proving.html` show the proving loop. Read-only, Python 3 stdlib only, GET only (every other method gets 405), nothing external loaded. The server is IPv4-only.
+
+    tools/dashboard/proving_dashboard.py --live-dir DIR --bind 127.0.0.1 --bind TAILSCALE_IP --port 8591 --allowed-host HOST
+
+| flag | meaning |
+|---|---|
+| `--live-dir` | the loop's `live` directory (required) |
+| `--erigon-rpc` | optional Erigon RPC, default empty (off); adds block timestamps for the block time and the settled-block age, labelled (Erigon) |
+| `--node-url` | witness service, default `http://127.0.0.1:18572` (`GET /checkpoint`) |
+| `--bind` | listen address, repeatable, one listener each; any unspecified address (`0.0.0.0`, `::` and spellings that resolve to them) is refused |
+| `--port` | default 8591 |
+| `--allowed-host` | extra `Host` name accepted; loopback and every bind address always are, others get 403. The port in the `Host` header is ignored |
+| `--node-dashboard-port` | port of the node dashboard linked in the header, default 8590 |
+| `--network` | label used until `status.json` names the chain, default empty (shown as `unknown`) |
+
+| source | gives |
+|---|---|
+| `status.json` | heartbeat (red badge when older than 30 s), chain name and id, ELF prefix, witness source, depth, range size, parallelism, in-flight ranges, per-block ms, `behind` |
+| `events.jsonl` (last 6 MiB) | per-range stage status and durations, failures, throughput, last proven block |
+| `deployment.json`, anvil RPC | `terminalNumber()` and `terminalHash()` of the range verifier (loopback RPC URLs only) |
+| node `/checkpoint` | chain tip, head hash, state root; block time comes from node head progress over 10 minutes by default (Erigon timestamps only with `--erigon-rpc`) |
+| Erigon RPC (opt-in) | block timestamps only |
+
+Endpoints: `/`, `/api`, `/api/events?limit=N` (the same rows and statuses as `/api`, up to 500). One background thread refreshes a snapshot every 2 s (remote calls run in parallel, 1.5 s each, 4 s total); `/api` serves the last snapshot with `snapshotAgeS`. A source that fails shows "unavailable" in its card; an unreachable node, an unreachable anvil and any section that raises are named in `buildError` and shown in a banner. Error text has absolute and relative file paths and anything that looks like a JWT reference scrubbed. A running range missing from `inFlight` is marked `interrupted` only when the heartbeat is more than 15 s newer than its last event. Block time is the dashboard's own measure over the last 100 blocks; the loop's figure is shown separately. Settled blocks per minute counts completed ranges in the events tail over the window, or since the first event when the log is younger than the window.
+
+The Steps per block card plots leaf steps and leaf prove time for the last 200 proven blocks (from the `block` events) with their averages and the witness source.
+
+Tip proving: `block` events fill the Tip proving table (last 30 blocks, reorged rows marked) and the reorg count; `status.json` `provenHead`, `provenLag`, `settledLag`, `settleDepth`, `reorgs`, `settleHalted` and `settleHaltReason` feed the proven and settled lag tiles, the reorg tile and the red SETTLEMENT HALTED banner. All of them are optional. The Failures card also lists failed `block` events. The page shows "FALLING BEHIND" (with `behindReason` as its text when given) when `status.json` says `behind` or the settled lag grew over the last 10 minutes, and "MOCK PROOFS" with a MOCK tag on proof and settlement cells when the backend is `mock`.
