@@ -1,11 +1,10 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 
-#ifdef Z6M_ROLLUP
-#error "rollup guest has no public output layout yet"
-#endif
-
 #include <zilk_core/dev/state_transition.hpp>
+#ifdef Z6M_ROLLUP
+#include <zilk_core/dev/public_values_v1.hpp>
+#endif
 #include <zilk_core/core/common/bytes.hpp>
 #include <zilk_core/core/common/empty_hashes.hpp>
 #include <zilk_core/core/types/evmc_bytes32.hpp>
@@ -30,6 +29,14 @@ extern "C" int main()
     auto st = cmd::state_transition::StateTransition(envelope);
     const auto r = st.run();
 
+#ifdef Z6M_ROLLUP
+    // A failed run must commit nothing.
+    if (!st.failed() && r.success) {
+        uint8_t pv[cmd::state_transition::public_values_v1::kSize];
+        cmd::state_transition::public_values_v1::pack(r, pv);
+        zisk_commit_public(pv);
+    }
+#else
     // Public values: see docs/architecture.md
     uint8_t pv[112];
     static_assert(sizeof(pv) <= zisk::kPublicSlots * 4);
@@ -44,6 +51,7 @@ extern "C" int main()
     std::memcpy(pv + 72, r.block_hash.bytes, 32);
     store_u64_le(pv + 104, r.chain_id);
     zisk_commit_public(pv);
+#endif
 
     if (st.failed()) {
         if (r.block_hash != kZeroHash) {

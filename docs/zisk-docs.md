@@ -27,7 +27,7 @@ reproduces the reference results, and running the proofs.
 
 - **Guest** (`prover/guest_zisk`): freestanding C++ guest (own `_start`, newlib, vendored ZisK
   linker script). It commits the same 112-byte public values as the SP1 guest to ZisK output slots
-  0–27 (see [architecture.md](architecture.md)).
+  0–27 (see [architecture.md](architecture.md)); the `Z6M_ROLLUP` build commits the 256-byte v1 stream instead.
 - **Host** (`prover/prover_zisk`): `z6m_prover_zisk` on `zisk-sdk` 1.3.2-alpha. It has the same CLI
   and log formats as `z6m_prover` (`setup`, `fetch`, `execute`, `prove`, `verify`, `--test-service`,
   `--service`), plus `--executor emulator|assembly|ziskemu`, `--elf`, `--proving-key` and `--remote`.
@@ -297,6 +297,14 @@ make zisk-emu-check ZISKEMU=<checkout>/target/release/ziskemu
 
 `make zisk-emu-check` reads the corpus from `BENCH_CORPUS_DIR`, the variable `make sp1-benchmark-corpus`
 and `make zisk-benchmark` use, so one corpus serves every leg.
+
+Rollup leaf (`Z6M_ROLLUP=ON`, Chiado, 256-byte v1 stream):
+
+| Target | Builds and does |
+|---|---|
+| `z6m_guest_zisk_rollup` | Guest in `prover/guest_zisk/build-rollup` |
+| `zisk-corpus-chiado` | Native converter in `build-zisk-ref-rollup`, then `tools/scripts/chiado_corpus.sh` writes `CHIADO_CORPUS_DIR/<n>/flatWitnessBundle<n>.mfbd` from `CHIADO_SAMPLES` blocks `CHIADO_FROM..CHIADO_TO` |
+| `zisk-emu-check-rollup` | Rollup guest and native reference, then `zisk_execute.py --v1` on `BENCH_CORPUS_DIR` |
 
 ### 3.7 Host prover with GPU support
 

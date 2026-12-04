@@ -28,6 +28,7 @@ endif
         host-build host-tests guest-build guest-tests dual-build layering host-asan \
         replay-fixture \
         z6m_guest_zisk zisk-emu-check \
+        z6m_guest_zisk_rollup zisk-rollup-ref zisk-corpus-chiado zisk-emu-check-rollup \
         z6m_prover_zisk zisk-eest zisk-benchmark
 
 # ---- HOST_EXEC (witness-generator node) ----------------------------------
@@ -161,6 +162,35 @@ zisk-emu-check: z6m_guest_zisk
 	cmake --build $(ZISK_REF_BUILD_DIR) --target state_transition -j$$(nproc)
 	python3 tools/scripts/zisk_execute.py --elf $(ZISK_BUILD_DIR)/z6m_guest.elf \
 		--dir $(BENCH_CORPUS_DIR) --native $(ZISK_REF_BUILD_DIR)/zilk_core/dev/cli/state_transition --ziskemu "$(ZISKEMU)" -j $(ZISK_EMU_JOBS)
+
+# Usage: docs/zisk-docs.md, rollup leaf table.
+ZISK_ROLLUP_BUILD_DIR     ?= prover/guest_zisk/build-rollup
+ZISK_ROLLUP_REF_BUILD_DIR ?= build-zisk-ref-rollup
+ZISK_ROLLUP_CHAIN         ?= chiado
+ZISK_ROLLUP_LOG_DIR       ?=
+CHIADO_SAMPLES    ?=
+CHIADO_FROM       ?=
+CHIADO_TO         ?=
+CHIADO_CORPUS_DIR ?=
+
+z6m_guest_zisk_rollup:
+	$(MAKE) z6m_guest_zisk ZISK_BUILD_DIR=$(ZISK_ROLLUP_BUILD_DIR) Z6M_ROLLUP=ON Z6M_CHAIN=$(ZISK_ROLLUP_CHAIN)
+
+zisk-rollup-ref:
+	cmake -DCMAKE_BUILD_TYPE=Release -B $(ZISK_ROLLUP_REF_BUILD_DIR) -G Ninja -S . \
+		-DUSE_HASH_KEY=$(ZISK_USE_HASH_KEY) \
+		-DZ6M_ROLLUP=ON \
+		-DZ6M_CHAIN=$(ZISK_ROLLUP_CHAIN)
+	cmake --build $(ZISK_ROLLUP_REF_BUILD_DIR) --target state_transition json_witness_to_flat_bundle -j$$(nproc)
+
+zisk-corpus-chiado: zisk-rollup-ref
+	tools/scripts/chiado_corpus.sh --samples "$(CHIADO_SAMPLES)" --from "$(CHIADO_FROM)" --to "$(CHIADO_TO)" \
+		--out "$(CHIADO_CORPUS_DIR)" --build $(ZISK_ROLLUP_REF_BUILD_DIR)
+
+zisk-emu-check-rollup: z6m_guest_zisk_rollup zisk-rollup-ref
+	python3 tools/scripts/zisk_execute.py --v1 --elf $(ZISK_ROLLUP_BUILD_DIR)/z6m_guest.elf \
+		--dir $(BENCH_CORPUS_DIR) --native $(ZISK_ROLLUP_REF_BUILD_DIR)/zilk_core/dev/cli/state_transition \
+		--ziskemu "$(ZISKEMU)" -j $(ZISK_EMU_JOBS) $(if $(ZISK_ROLLUP_LOG_DIR),--log-dir $(ZISK_ROLLUP_LOG_DIR),)
 
 # zisk-sdk host; execute needs no key.
 # ZISK_EXECUTOR: emulator, assembly or ziskemu.

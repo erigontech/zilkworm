@@ -15,6 +15,9 @@ With --prover, each input runs through the z6m_prover_zisk host
 (`execute`, zisk-sdk) instead of ziskemu; its `Public Values:` and
 `cycles=` lines take the place of the .out file and the steps line.
 
+With --v1 (a Z6M_ROLLUP guest and native runner) the public values are the 256-byte rollup
+stream of docs/rollup/public_inputs.md: all zero when the run failed or was skipped.
+
 Writes <log-dir>/results.tsv, per-input .out/.log/.native.log files and
 <log-dir>/summary.log. Exits 1 on any MISMATCH or ERROR.
 
@@ -44,16 +47,22 @@ from typing import Dict, List, Optional, Tuple
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 
 PV_LEN = 112
+PV_LEN_V1 = 256
 OUT_LEN = 256
 RUN_FAILURE = (1 << 64) - 1
 RUN_SKIPPED = (1 << 64) - 2
 PV_FIELDS = (("gas_used", 0, 8), ("pre_state_root", 8, 40), ("post_state_root", 40, 72),
              ("block_hash", 72, 104), ("chain_id", 104, 112))
+PV_FIELDS_V1 = (("schema", 0, 4), ("chain_id", 4, 12), ("anchor_number", 12, 20),
+                ("anchor_hash", 20, 52), ("anchor_state_root", 52, 84),
+                ("terminal_number", 84, 92), ("terminal_hash", 92, 124),
+                ("terminal_state_root", 124, 156), ("padding", 156, 256))
 STATUSES = ("PASS", "FAIL", "SKIP", "MISMATCH", "ERROR")
 
 STEPS_RE = re.compile(r"process_rom\(\) steps=(\d+)")
 HALT_ERROR_RE = re.compile(r"finished with error at step=(\d+) pc=(0x[0-9a-fA-F]+)")
 NATIVE_PV_RE = re.compile(r"Public Values: 0x([0-9a-fA-F]{224})\b")
+NATIVE_PV_V1_RE = re.compile(r"Public Values: 0x([0-9a-fA-F]{512})\b")
 NATIVE_GAS_RE = re.compile(r"^Cumulative Gas Used: (\d+)", re.M)
 NATIVE_FAIL_RE = re.compile(r"^FAIL: ", re.M)
 NATIVE_SKIP_RE = re.compile(r"^SKIP: ", re.M)
@@ -189,6 +198,12 @@ def run_zisk(args, inp: Input, res: Result, env: Dict[str, str]) -> str:
         data = f.read()
     if len(data) != OUT_LEN:
         return f".out is {len(data)} bytes, expected {OUT_LEN}"
+    if args.v1:
+        res.pv = data[:PV_LEN_V1]
+        halt = HALT_ERROR_RE.search(text)
+        if halt:
+            return f"halted with error at step={halt.group(1)} pc={halt.group(2)}"
+        return ""
     res.pv = data[:PV_LEN]
     res.gas = int.from_bytes(res.pv[:8], "little")
     # FAIL/SKIP blocks commit a sentinel, then halt.
@@ -238,7 +253,7 @@ def run_native(args, inp: Input, res: Result,
                           inp.path)
     if rc is None:
         return f"native timeout after {args.timeout}s", None
-    m = NATIVE_PV_RE.search(text)
+    m = (NATIVE_PV_V1_RE if args.v1 else NATIVE_PV_RE).search(text)
     if not m:
         return f"native rc={rc}, no Public Values line", None
     res.native_pv = bytes.fromhex(m.group(1))
@@ -251,11 +266,12 @@ def run_native(args, inp: Input, res: Result,
     return f"native rc={rc}, no outcome line", None
 
 
-def describe_mismatch(res: Result, zclass: str, nclass: str) -> str:
+def describe_mismatch(res: Result, zclass: str, nclass: str, v1: bool = False) -> str:
     parts = []
     if zclass != nclass:
         parts.append(f"class {zclass} vs native {nclass}")
-    fields = [n for n, lo, hi in PV_FIELDS if res.pv[lo:hi] != res.native_pv[lo:hi]]
+    fields = [n for n, lo, hi in (PV_FIELDS_V1 if v1 else PV_FIELDS)
+              if res.pv[lo:hi] != res.native_pv[lo:hi]]
     if fields:
         parts.append("differs: " + ",".join(fields))
     return "; ".join(parts)
@@ -274,10 +290,13 @@ def run_one(args, inp: Input, env: Dict[str, str]) -> Result:
     if reason or native_reason:
         res.reason = reason or native_reason
         return res
-    zclass = classify(res.gas)
+    if args.v1:
+        zclass = "PASS" if any(res.pv) else (nclass if nclass in ("FAIL", "SKIP") else "FAIL")
+    else:
+        zclass = classify(res.gas)
     if args.native and (res.pv != res.native_pv or zclass != nclass):
         res.status = "MISMATCH"
-        res.reason = describe_mismatch(res, zclass, nclass)
+        res.reason = describe_mismatch(res, zclass, nclass, args.v1)
     else:
         res.status = zclass
     return res
@@ -371,6 +390,9 @@ def main() -> int:
     parser.add_argument("--prover", default=None,
                         help="Run inputs through this z6m_prover_zisk host (zisk-sdk) "
                              "instead of ziskemu")
+    parser.add_argument("--v1", action="store_true",
+                        help="Rollup public values v1: compare the 256-byte stream with the "
+                             "native 512-hex line (Z6M_ROLLUP guest and native runner)")
     parser.add_argument("--threads", type=int, default=None,
                         help="With --prover: RAYON_NUM_THREADS per host process "
                              "(the SDK emulates on 16 threads)")
@@ -385,6 +407,9 @@ def main() -> int:
         if not os.path.isfile(args.native) or not os.access(args.native, os.X_OK):
             print(f"ERROR: native runner not found: {args.native}", file=sys.stderr)
             return 1
+    if args.v1 and args.prover:
+        print("ERROR: --v1 only applies to ziskemu runs, not --prover", file=sys.stderr)
+        return 1
     if args.prover:
         args.prover = os.path.abspath(args.prover)
         if not os.path.isfile(args.prover) or not os.access(args.prover, os.X_OK):
@@ -443,6 +468,8 @@ def main() -> int:
         print(f"  ziskemu: {shlex.join(args.ziskemu)}")
     print(f"  ELF:     {args.elf}")
     print(f"  Native:  {args.native or '(none)'}")
+    if args.v1:
+        print("  Layout:  rollup public values v1 (256 bytes)")
     if not args.prover:
         print(f"  Input:   {'--legacy-inputs' if args.legacy_inputs else '-i (framed)'}"
               f"{', -X' if args.stats else ''}"

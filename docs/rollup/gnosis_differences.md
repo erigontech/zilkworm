@@ -67,7 +67,7 @@ Upstream links point at the tagged source. Implementation and test paths are rep
 
 ## Rollup result contract
 
-Build with `-DZ6M_ROLLUP=ON -DZ6M_CHAIN=chiado`. `StateTransition::Result` (`zilk_core/dev/state_transition.hpp:54`) carries the fields below. A consumer commits public values only when `success` is true. On failure every field is zero except `gas_used`, which is `kRunFailure`.
+Build with `-DZ6M_ROLLUP=ON -DZ6M_CHAIN=chiado` (this pins `USE_HASH_KEY=ON`; an explicit OFF fails configure). `StateTransition::Result` (`zilk_core/dev/state_transition.hpp:54`) carries the fields below. A consumer commits public values only when `success` is true. On failure every field is zero except `gas_used`, which is `kRunFailure`.
 
 | Field | Type | Source | On failure |
 |---|---|---|---|

@@ -13,6 +13,9 @@
 #include <vector>
 
 #include "../state_transition.hpp"
+#ifdef Z6M_ROLLUP
+#include "../public_values_v1.hpp"
+#endif
 #include <zilk_core/core/common/bytes.hpp>
 #include <zilk_core/core/common/endian.hpp>
 #include <zilk_core/core/common/util.hpp>
@@ -38,8 +41,16 @@ void print_result_json(const StateTransition::Result& r) {
               << "\",\"post_state_root\":\"" << to_hex(r.post_state_root, true) << "\"}\n";
 }
 
+#ifdef Z6M_ROLLUP
+// Zeros unless the run succeeded.
+std::string public_values_hex(const StateTransition& st, const StateTransition::Result& r) {
+    uint8_t pv[public_values_v1::kSize];
+    public_values_v1::pack(st.failed() ? StateTransition::Result{} : r, pv);
+    return silkworm::to_hex(silkworm::ByteView{pv, sizeof(pv)});
+}
+#else
 // Guest public-values layout (docs/architecture.md).
-std::string hex112(const StateTransition::Result& r) {
+std::string public_values_hex(const StateTransition&, const StateTransition::Result& r) {
     uint8_t pv[112];
     silkworm::endian::store_little_u64(pv, r.gas_used);
     std::memcpy(pv + 8, r.pre_state_root.bytes, 32);
@@ -48,6 +59,7 @@ std::string hex112(const StateTransition::Result& r) {
     silkworm::endian::store_little_u64(pv + 104, r.chain_id);
     return silkworm::to_hex(silkworm::ByteView{pv, sizeof(pv)});
 }
+#endif
 
 int run_json_test_file(const std::string& file_path) {
     std::ifstream file(file_path);
@@ -86,7 +98,7 @@ int run_flat_bundle_file(const std::string& file_path) {
 
     auto state_transition = StateTransition(std::span<uint8_t>{blob});
     const auto result = state_transition.run();
-    std::cout << "Public Values: 0x" << hex112(result) << "\n";
+    std::cout << "Public Values: 0x" << public_values_hex(state_transition, result) << "\n";
     const uint64_t gas_used = result.gas_used;
     if (g_result_json) print_result_json(result);
     if (gas_used == StateTransition::kRunFailure) {

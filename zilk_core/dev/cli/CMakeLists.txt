@@ -51,6 +51,15 @@ if(BUILD_TESTING)
     add_test(NAME witness_hide_node_test COMMAND witness_hide_node_test)
 endif()
 
+get_filename_component(Z6M_REPO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
+add_executable(public_values_v1_test "public_values_v1_test.cpp")
+target_link_libraries(public_values_v1_test PRIVATE ${ZILK_CLI_TRIE_LIBS})
+target_compile_definitions(public_values_v1_test PRIVATE
+    Z6M_PUBLIC_VALUES_VECTOR="${Z6M_REPO_DIR}/rollup/vectors/public_values_v1.json")
+if(BUILD_TESTING)
+    add_test(NAME public_values_v1_test COMMAND public_values_v1_test)
+endif()
+
 # file(GLOB STATE_TRANSITION_TESTS CONFIGURE_DEPENDS "state_transition_sample*.json")
 # add_custom_command(
 #   TARGET state_transition

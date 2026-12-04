@@ -127,7 +127,20 @@ The ZisK guest commits the same 112 bytes to public output slots 0–27 (u32 LE)
 0–111 of `ziskemu -o`; `z6m_prover_zisk` reads them back the same way.
 The ZisK guest accepts MFBD and EJSN inputs only; an SIB or unknown magic yields the FAIL sentinel.
 A FAIL (`gas_used` = 2^64-1) or SKIP (2^64-2) run still halts successfully, so a verifier must reject
-publics with `gas_used` >= 2^64-2 (this layout changes in M3).
+publics with `gas_used` >= 2^64-2. The rollup build below does not have this problem.
+
+#### Rollup public output (ZisK, `Z6M_ROLLUP=ON`)
+
+The rollup build commits the 256-byte v1 stream (64 u32 LE slots, fields in
+[rollup/public_inputs.md](rollup/public_inputs.md)) from `zilk_core/dev/public_values_v1.hpp`.
+
+| Run outcome | Output slots |
+|---|---|
+| Success (`!st.failed()` and `Result::success`) | One `zisk_commit_public` call: schema `0x474E5631`, chainId (baked `Z6M_CHAIN`), anchor triple from the parent header, terminal triple from the executed block, slots 39..63 zero |
+| Failed, skipped or rejected input | No commit: all 64 slots stay zero |
+
+`zisk_commit_public` is the only writer of the output region. The native runner prints the same stream
+on its `Public Values:` line (512 hex chars, all zeros on failure). `zisk_execute.py --v1` compares them.
 
 The roots, block hash, and chain ID bind the proof to a concrete state transition. The SP1 hypercube host currently parses and logs them.
 
