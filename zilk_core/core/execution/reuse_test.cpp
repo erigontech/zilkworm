@@ -2681,6 +2681,35 @@ TEST_CASE("The awaited mark and the race sums: note_race_tx", "[execution][reuse
     CHECK(off.race_tx.n == 0);
 }
 
+TEST_CASE("PROBE: what the capture of a second chain tx holds", "[execution][reuse][directed][probe]") {
+    Scenario sc;
+    sc.name = "probe";
+    sc.coinbase = addr_of(2);
+    sc.parent[sc.coinbase] = eoa(1'000'000);
+    const address sender = addr_of(100);
+    sc.parent[sender] = eoa(rich());
+    sc.add({.from = sender, .to = addr_of(201), .value = 1'000, .worker = 0});
+    sc.add({.from = sender, .to = addr_of(202), .value = 1'000, .worker = 1});
+    const MemBackend backend{sc.parent};
+    const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
+    const Block block = make_block(sc, Seal{});
+    const Captures caps = speculate(backend, sc, block, *rules);
+    for (size_t i = 0; i < caps.size(); ++i) {
+        if (!caps[i]) { std::printf("tx%zu: no capture\n", i); continue; }
+        std::printf("tx%zu: %zu accounts, %zu slots\n", i, caps[i]->accounts.size(), caps[i]->slots.size());
+        for (const auto& r : caps[i]->accounts) {
+            std::printf("  acc %s nonce=%s balance=%s\n", silkworm::to_hex(ByteView{r.addr.bytes, 20}).c_str(),
+                        r.value ? intx::to_string(r.value->nonce).c_str() : "(absent)",
+                        r.value ? intx::to_string(r.value->balance).c_str() : "-");
+        }
+    }
+    const auto& st = check(sc, Pass{.per_field = true}).stats;
+    std::printf("stats: ready=%u valid=%u conflict=%u applied=%u missing=%u\n", st.ready, st.valid, st.conflict,
+                st.applied, st.missing);
+    std::printf("conflicts:%s\n", conflicts_of(st).c_str());
+    CHECK(true);
+}
+
 TEST_CASE("The nonce-gap classifier reads the check's why", "[execution][reuse][directed]") {
     // capture_nonce_gap: the why the check builds ("A:<addr-hex>:<field>") names the
     // transaction's sender and its nonce, "nonce" or "nonce0"; anything else is not a gap.
