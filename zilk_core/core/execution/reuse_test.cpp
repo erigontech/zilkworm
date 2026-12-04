@@ -2698,9 +2698,10 @@ TEST_CASE("PROBE: what the capture of a second chain tx holds", "[execution][reu
         if (!caps[i]) { std::printf("tx%zu: no capture\n", i); continue; }
         std::printf("tx%zu: %zu accounts, %zu slots\n", i, caps[i]->accounts.size(), caps[i]->slots.size());
         for (const auto& r : caps[i]->accounts) {
-            std::printf("  acc %s nonce=%llu balance=%s\n", silkworm::to_hex(ByteView{r.addr.bytes, 20}).c_str(),
-                        r.value ? (unsigned long long)r.value->nonce : 0ull,
-                        r.value ? intx::to_string(r.value->balance).c_str() : "-");
+            const std::string nonce_s = r.value ? intx::to_string(r.value->nonce) : "(absent)";
+            const std::string bal_s = r.value ? intx::to_string(r.value->balance) : "-";
+            std::printf("  acc %s nonce=%s balance=%s\n", silkworm::to_hex(ByteView{r.addr.bytes, 20}).c_str(),
+                        nonce_s.c_str(), bal_s.c_str());
         }
     }
     const auto& st = check(sc, Pass{.per_field = true}).stats;
