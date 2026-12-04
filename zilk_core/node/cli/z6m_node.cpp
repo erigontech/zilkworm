@@ -724,8 +724,9 @@ void usage() {
         "                         blocks, so a power loss costs at most n blocks\n"
         "                         behind the last one replied VALID (default 64;\n"
         "                         0 = no periodic sync)\n"
-        "  --no-bal               do not record the block access list (unit 19 §19.3;\n"
-        "                         default on: one list per block in the `bal` table)\n"
+        "  --bal                  record the block access list on every block, also below\n"
+        "                         Amsterdam (the default records Amsterdam+ blocks only)\n"
+        "  --no-bal               do not record the block access list (unit 19 §19.3)\n"
         "  --no-txpool            do not keep a pending-transaction pool (default on;\n"
         "                         fed via z6m_pendingTransactions on the diff port,\n"
         "                         serves engine_getBlobs, pre-executes between blocks)\n"
@@ -970,7 +971,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     uint32_t hot_warm_prune_s = 0;
     bool hot_warm_prune_pageout = false;
     bool txpool_on = true;
-    bool record_bal = true;
+    BlockPipeline::Config::Bal record_bal = BlockPipeline::Config::Bal::kAuto;
     size_t txpool_max = 50000;
     bool verify_account_trie = false;
     uint16_t diff_port = 0;
@@ -1192,7 +1193,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--sync-commit") sync_commit = true;
         else if (a == "--no-reaper") no_reaper = true;
         else if (a == "--no-txpool") txpool_on = false;
-        else if (a == "--no-bal") record_bal = false;
+        else if (a == "--bal") record_bal = BlockPipeline::Config::Bal::kOn;
+        else if (a == "--no-bal") record_bal = BlockPipeline::Config::Bal::kOff;
         else if (a == "--txpool-max") { if (!num("--txpool-max", txpool_max, 0, kAnyValue)) return 2; }
         else if (a == "--mdbx-augment-limit") { if (!num("--mdbx-augment-limit", mdbx_augment_limit, 0, kAnyValue)) return 2; }
         else if (a == "--mdbx-fifo") mdbx_lifo = false;

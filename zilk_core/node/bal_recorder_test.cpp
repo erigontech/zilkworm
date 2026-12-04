@@ -697,4 +697,29 @@ TEST_CASE("bal: an unwound block loses its row, and a reorg replaces it with the
     }
 }
 
+TEST_CASE("bal: the fork gate -- kAuto records Amsterdam+ only, kOn forces, kOff kills", "[node][bal]") {
+    BlockPipeline::Config gate;
+    gate.record_bal = BlockPipeline::Config::Bal::kAuto;
+    CHECK_FALSE(gate.bal_on(EVMC_CANCUN));
+    CHECK(gate.bal_on(EVMC_AMSTERDAM));
+    BlockPipeline::Config on;
+    on.record_bal = BlockPipeline::Config::Bal::kOn;
+    CHECK(on.bal_on(EVMC_CANCUN));
+    BlockPipeline::Config off;
+    off.record_bal = BlockPipeline::Config::Bal::kOff;
+    CHECK_FALSE(off.bal_on(EVMC_AMSTERDAM));
+
+    // kAuto on the test chain (Cancun from block 1): the serial pass attaches no recorder, no row.
+    const fork_test::Signer alice{1};
+    std::vector<Spec> specs;
+    specs.push_back({{pay(1, alice.address, 10'000'000'000ull)}, {}, {}});  // 2
+    fork_test::Rig node{"bal_gate", 64, false, 0, false, 1, 0, false, false, false, false, false,
+                        BlockPipeline::Config::Bal::kAuto};
+    fork_test::feed(node, build({}, specs));
+    node.settle();
+    auto rt = node.db->begin_read();
+    REQUIRE(rt.has_value());
+    CHECK_FALSE(node.db->get_bal(*rt, 2).has_value());
+}
+
 #endif  // HOST_EXEC

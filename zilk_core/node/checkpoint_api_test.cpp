@@ -749,16 +749,21 @@ TEST_CASE("GET /diff serves a BALX naming what the range touched, and /diff/bloc
     // Hex block numbers too, as the JSON-RPC params take them.
     CHECK(status_of(s.api->get("/diff?from=0x1&to=0x3")) == 200);
 
-    // One block's list.
+    // One block's list: the recorded row only. This rig records none, so 3 is 416
+    // ("no list"); a stored row is served as its SSZ tail.
+    CHECK(status_of(s.api->get("/diff/block/3")) == 416);
+    const Bytes bal_row(40, 0xAB);  // a stored row: 32-byte hash + the SSZ tail
+    {
+        auto w = s.db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(s.db->put_bal(*w, 3, bal_row).has_value());
+        REQUIRE(w->commit().has_value());
+    }
     const auto one = s.api->get("/diff/block/3");
     REQUIRE(one.has_value());
     REQUIRE(one->status == 200);
-    const auto l3 = bal::decode_ssz(bytes_of(one->body));
-    REQUIRE(l3.has_value());
-    std::set<std::string> t3;
-    for (const auto& ac : *l3) t3.insert(silkworm::to_hex(ByteView{ac.address.bytes, 20}));
-    CHECK(t3.count(silkworm::to_hex(ByteView{Store::fresh_account(3).bytes, 20})) == 1);
-    CHECK(t3.count(silkworm::to_hex(ByteView{Store::fresh_account(2).bytes, 20})) == 0);
+    const Bytes served(bytes_of(one->body).begin(), bytes_of(one->body).end());
+    CHECK(served == Bytes(bal_row.begin() + 32, bal_row.end()));
 
     // Refusals: the retention window is 416, bad parameters are 400.
     CHECK(status_of(s.api->get("/diff?from=0&to=3")) == 416);  // block 1 has no journal entry

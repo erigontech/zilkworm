@@ -198,7 +198,7 @@ GET /checkpoint/storage?account=<h32>&from=<h32>
 GET /checkpoint/code?hash=<h32>
 GET /checkpoint/preimages?from=<h32>
 GET /diff?from=N&to=M                → BALX for (N, M], or 416 if N is below the undo window
-GET /diff/block/<n>                  → that block's BAL (from the journal)
+GET /diff/block/<n>                  → that block's stored BAL row (recorded from the activating fork; 416 when none)
 GET /witness/<n>                     → unchanged
 ```
 

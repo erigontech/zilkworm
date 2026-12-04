@@ -1419,8 +1419,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // Not on Amsterdam: zilkworm's ExecutionProcessor::execute_transaction does that fork's per-transaction
         // bookkeeping (the EIP-8037 gas dimensions, the EIP-7928 access list's records and index), which an applied
         // capture would skip. The speculative pass still warms; the serial pass executes every transaction.
-        const bool reuse_fork_ok =
-            cfg_.chain->revision(block.header.number, block.header.timestamp) < EVMC_AMSTERDAM;
+        const evmc_revision rev = cfg_.chain->revision(block.header.number, block.header.timestamp);
+        const bool reuse_fork_ok = rev < EVMC_AMSTERDAM;
+        const bool bal_on = cfg_.bal_on(rev);
         if (cfg_.reuse_mode != 0 && !no_reuse_once_ && speculate && reuse_fork_ok) {
             reuse_table.emplace(block.transactions.size(), cfg_.reuse_mode == 2 ? silkworm::ReuseTable::Mode::kApply
                                                                                 : silkworm::ReuseTable::Mode::kShadow);
@@ -1461,7 +1462,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // Step 5. check_state_root=false: the root check happens below, where
         // the sink is attached and the result is inspectable.
         auto& chain = held->chain.emplace(state, *cfg_.chain, cfg_.genesis);
-        if (cfg_.record_bal) {
+        if (bal_on) {
             bal_recorder_.begin(state, block);
             chain.set_access_observer(&bal_recorder_);
         }
@@ -1841,9 +1842,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.us.db_code = static_cast<uint32_t>(std::min<uint64_t>(db_code_ns / 1000, UINT32_MAX));
         }
 
-        const evmc_revision rev =
-            cfg_.chain->revision(block.header.number, block.header.timestamp);
-
         // --root-writes-only: with the witness deferred, the reply needs only the root,
         // so the prefetch and the fold before it walk the written keys' paths only and
         // the fold notes no nodes. What the witness needs -- the read-only proof walks
@@ -1853,7 +1851,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // and the fold can change any of the three conditions: the recorder's node
         // notes are what over_budget reads, and with the flag on the fold makes none.
         const bool root_writes_only = plan.root_writes_only && !recorder_.over_budget();
-        if (cfg_.record_bal) {
+        if (bal_on) {
             bal_job.emplace();
             auto work = [this, job = &*bal_job] {
                 const auto t0 = clock::now();
@@ -2439,7 +2437,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             // thread, beside the fold that gives the witness its notes, together with
             // its undo journal and the body RLP. The row the access list's helper
             // built goes with it; the journal it reads is kept by rc until then.
-            if (cfg_.record_bal) {
+            if (bal_on) {
                 if (bal_job) {
                     bal_job->join();
                     deferred_bal_row = std::move(bal_job->row);
@@ -2472,7 +2470,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             const auto t_undo = clock::now();
             ws.undo = project_undo(recorder_, ws);
             out.us.undo = us_since(t_undo);
-            if (cfg_.record_bal) {
+            if (bal_on) {
                 // The row the helper built beside the fold, stored with the block (HostDb `bal`).
                 if (bal_job) {
                     bal_job->join();
@@ -2764,7 +2762,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             const auto t_undo2 = std::chrono::steady_clock::now();
             ws2.undo = project_undo(recorder_, ws2);
             const uint32_t undo_us = us_of(t_undo2, std::chrono::steady_clock::now());
-            if (cfg_.record_bal) ws2.bal = std::move(bal_row);
+            ws2.bal = std::move(bal_row);  // empty when not recorded: put_bal skips it
             const auto t_body2 = std::chrono::steady_clock::now();
             silkworm::rlp::encode(ws2.body_rlp, static_cast<const silkworm::BlockBody&>(blk));
             last_rwo_.ws_us.store(ws_us, std::memory_order_relaxed);

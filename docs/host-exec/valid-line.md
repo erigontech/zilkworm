@@ -114,7 +114,7 @@ pass ran the header check beside the senders.
 | `root` | the state root check (its fold; `majflt.fold` is its faults) |
 | `writeset` | collecting the write set |
 | `undo_proj` | projecting the undo journal |
-| `bal` | the block access list's row (bal_recorder.hpp): build + SSZ + RLP + keccak. Not a stretch of the engine thread: it runs on a thread of its own beside the prefetch and the fold, started once the serial pass is done and joined after the root check; only when no thread could be made does it run on the engine thread, inside `prefetch` |
+| `bal` | the block access list's row (bal_recorder.hpp): build + SSZ + RLP + keccak. Not a stretch of the engine thread: it runs on a thread of its own beside the prefetch and the fold, started once the serial pass is done and joined after the root check; only when no thread could be made does it run on the engine thread, inside `prefetch`. 0 when not recorded (pre-Amsterdam, `--no-bal`) |
 | `body_enc` | the body RLP |
 | `witness` | the witness's assembly (its parts: `wit_*`) |
 | `tail` | releasing the snapshot; the head and the staged witness; starting the commit thread |
