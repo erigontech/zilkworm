@@ -92,7 +92,6 @@ TEST_CASE("absent filter: a committed row is in the filter before the row is vis
     CHECK_FALSE(fx.f->probe_account(B));   // still absent
     auto t = fx.db->begin_read();
     REQUIRE(t.has_value());
-    AccountRow out{};
     // A read of A through the probe path: the filter says "maybe", mdbx answers.
     CHECK(fx.f->probe_account(A));
     const auto row = fx.db->get_account(*t, A);
