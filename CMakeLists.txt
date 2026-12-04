@@ -148,6 +148,7 @@ if(ZILK_ROLLUP_BACKEND)
   add_subdirectory(rollup/backend)
   add_subdirectory(rollup/driver)
   add_subdirectory(rollup/leaf)
+  add_subdirectory(rollup/prover_service)
 endif()
 
 # Aggregate Catch2 unit-test target. New *_test.cpp files join its source
