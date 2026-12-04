@@ -7,7 +7,7 @@ The slice runs a range of Chiado blocks through witness, leaf, fold tree, wrap a
 | Path | Content |
 |---|---|
 | `rollup/driver/` | `z6m_rollup` CLI, witness sources (RPC, file), driver loop, tests |
-| `rollup/leaf/` | Leaf-executor contract, external-command executor, `z6m_fake_leaf` |
+| `rollup/leaf/` | Leaf-executor contract, external-command executor, `z6m_fake_leaf`, `z6m_zisk_leaf.sh` (ziskemu on the rollup guest) |
 | `rollup/backend/` | Proof backend interface, mock backend, proof store, public-values codec, `z6m_rollup_backend` CLI |
 | `rollup/circuits/` | Fold circuit (Circom) and its test generator |
 | `rollup/vectors/` | Shared public-values vectors and their generator |

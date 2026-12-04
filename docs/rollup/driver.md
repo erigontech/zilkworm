@@ -154,14 +154,18 @@ A later node source changes three things. It fills `mfbd` only and leaves `witne
 
 The real leaf (ZisK emulator on the Chiado guest, M5 part 2) plugs in as one more executable. The Gnosis execution rules it runs are in `docs/rollup/gnosis_differences.md`; the ZisK guest built with `Z6M_ROLLUP=ON` commits the 256-byte v1 stream once, on success only, and nothing otherwise (`docs/architecture.md`, "Rollup public output").
 
-| Step | What the real leaf must do |
+| Step | Real leaf: `rollup/leaf/z6m_zisk_leaf.sh` |
 |---|---|
-| Interface | Accept `--mfbd`, `--witness-json`, `--out`, `--chain-id`; ignore `--witness-json` |
-| Work | Run the guest on the MFBD blob and write the 256-byte public-value stream the guest committed |
-| Wiring | Put the call in a wrapper script, pass it as `--leaf-cmd`, omit `--allow-fake-leaf` |
+| Interface | `[--elf PATH] --mfbd P --witness-json P --out P --chain-id N`; never reads the witness JSON. Env: `Z6M_ZISK_ELF` (default ELF), `Z6M_ZISK_ELF_SHA256` (optional pin), `ZISKEMU` (default `ziskemu` on `PATH`) |
+| Work | Frames the MFBD as `[u64 LE len][raw][pad8]`, runs ziskemu on the rollup ELF, writes the first 256 output bytes to `--out` |
+| Refusals | Exit non-zero for a chain id other than 10200, a missing ELF or ziskemu, an emulator failure or a guest halt with error, and an all-zero stream, a stream whose first 12 bytes are not the v1 Chiado header (a non-rollup ELF), and a `Z6M_ZISK_ELF_SHA256` pin mismatch (no output file is written) |
+| Build the ELF | `make z6m_guest_zisk_rollup` gives `prover/guest_zisk/build-rollup/z6m_guest.elf` |
+| Wiring | `Z6M_ZISK_ELF=<ELF> z6m_rollup --leaf-cmd rollup/leaf/z6m_zisk_leaf.sh`, omit `--allow-fake-leaf`; `e2e_anvil.sh` takes `LEAF_CMD=... LEAF_FLAGS=""` |
+| Test | `rollup_zisk_leaf.test` (ctest, skips without the ELF unless `-DZILK_ZISK_LEAF_REQUIRED=ON`): `-DZILK_ZISK_LEAF_ELF=<ELF> -DZILK_ZISK_LEAF_NATIVE_DIR=<Z6M_ROLLUP build dir> -DZILK_ZISK_LEAF_ZISKEMU=<ziskemu>`; `make rollup-leaf-test` runs it required |
+| Rust host | `z6m_prover_zisk --rollup-v1` (or `Z6M_ZISK_V1` set to `1`, `true`, `yes` or `on`; `0`, `false` or `off` disable; `make` sets `Z6M_ZISK_V1=1` when `Z6M_ROLLUP=ON`) reads the 256-byte stream; an all-zero stream is a failed run |
 | Backend | `--backend zisk` replaces the mock; today it is a stub that constructs and then fails every operation, so the driver exits 1 at the first leaf with a `failed` event |
 | Keys | `--leaf-vk`, `--root-c`, `--recurser-vk` replace `--test-keys` |
-| Guest build | The real leaf is the ZisK guest built with `Z6M_ROLLUP=ON Z6M_CHAIN=chiado` (`make z6m_guest_zisk_rollup`). The driver's MFBD carries network `Mainnet`, which only a baked build ignores, so a non-baked build must never serve as the leaf |
+| Guest build | The leaf needs the `make z6m_guest_zisk_rollup` ELF. A non-rollup ELF (for example the default `prover/guest_zisk/build/z6m_guest.elf`) is refused by the leaf's header check; the driver's MFBD carries network `Mainnet`, which the Chiado-baked rollup build ignores |
 
 | Part 2 must add | Today |
 |---|---|

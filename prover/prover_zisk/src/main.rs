@@ -6,8 +6,8 @@ mod stdin_builders;
 
 use crate::service::{
     execute_block, load_program, parse_proof_kind, prove_block, run_service, run_test_service,
-    run_test_service_eest, verify_proof, Engine, ExecMode, ExecuteOptions, Outcome, ProveOptions,
-    ProverOpts, ServiceConfig, ZiskExecutor, ZiskProver,
+    run_test_service_eest, set_v1_mode, verify_proof, verify_proof_v1, Engine, ExecMode,
+    ExecuteOptions, Outcome, ProveOptions, ProverOpts, ServiceConfig, ZiskExecutor, ZiskProver,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use eyre::{bail, eyre, Result};
@@ -127,6 +127,11 @@ struct Args {
     #[arg(long, default_value = "compressed")]
     proof_type: String,
 
+    /// Public values are the 256-byte rollup v1 stream (guest built with Z6M_ROLLUP=ON)
+    #[arg(long, env = "Z6M_ZISK_V1", action = clap::ArgAction::SetTrue,
+          value_parser = clap::builder::BoolishValueParser::new())]
+    rollup_v1: bool,
+
     /// Guest ELF to run instead of the one embedded at build time
     #[arg(long)]
     elf: Option<PathBuf>,
@@ -239,6 +244,7 @@ async fn main() -> Result<()> {
     fmt().with_env_filter(filter).init();
     dotenv::dotenv().ok();
     let args = Args::parse();
+    set_v1_mode(args.rollup_v1);
     let exec_mode = args.executor.exec_mode();
 
     let prover_opts = |proof_type: &str| -> Result<ProverOpts> {
@@ -406,6 +412,21 @@ async fn main() -> Result<()> {
         }
         Some(Command::Verify { proof_path }) => {
             let program = load_program(args.elf.as_deref())?;
+            if args.rollup_v1 {
+                let v = verify_proof_v1(&program, &proof_path)?;
+                println!(
+                    "Verified {}: chain_id={} anchor={}:{} anchor_root={} terminal={}:{} terminal_root={}",
+                    proof_path.display(),
+                    v.chain_id,
+                    v.anchor_number,
+                    v.anchor_hash,
+                    v.anchor_state_root,
+                    v.terminal_number,
+                    v.terminal_hash,
+                    v.terminal_state_root
+                );
+                return Ok(());
+            }
             let pv = verify_proof(&program, &proof_path)?;
             println!(
                 "Verified {}: gas_used={} pre_root={} post_root={} block_hash={} chain_id={}",

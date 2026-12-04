@@ -14,6 +14,7 @@ use std::future::IntoFuture;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::time::sleep;
@@ -37,6 +38,28 @@ pub const Z6M_ELF: &[u8] = include_bytes!(env!("Z6M_ZISK_ELF"));
 const RUN_FAILURE: u64 = u64::MAX;
 const RUN_SKIPPED: u64 = u64::MAX - 1;
 const PV_LEN: usize = 112;
+const PV_LEN_V1: usize = 256;
+const V1_SCHEMA: u32 = 0x474E_5631;
+const V1_CHAIN_ID: u64 = 10200;
+
+static V1_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Rollup public values v1 (docs/rollup/public_inputs.md) instead of the 112-byte layout.
+pub fn set_v1_mode(on: bool) {
+    V1_MODE.store(on, Ordering::Relaxed);
+}
+
+fn v1_mode() -> bool {
+    V1_MODE.load(Ordering::Relaxed)
+}
+
+fn pv_len() -> usize {
+    if v1_mode() {
+        PV_LEN_V1
+    } else {
+        PV_LEN
+    }
+}
 
 #[inline]
 fn now_ms() -> u64 {
@@ -81,6 +104,47 @@ impl PublicValues {
     }
 }
 
+/// Rollup v1 public values; see docs/rollup/public_inputs.md.
+#[derive(Debug, Clone)]
+pub struct PublicValuesV1 {
+    pub schema: u32,
+    pub chain_id: u64,
+    pub anchor_number: u64,
+    pub anchor_hash: B256,
+    pub anchor_state_root: B256,
+    pub terminal_number: u64,
+    pub terminal_hash: B256,
+    pub terminal_state_root: B256,
+}
+
+impl PublicValuesV1 {
+    pub fn parse(pv: &[u8]) -> Result<Self> {
+        if pv.len() < PV_LEN_V1 {
+            bail!(
+                "public values too short: {} bytes (expected >= {})",
+                pv.len(),
+                PV_LEN_V1
+            );
+        }
+        let u64_at = |o: usize| u64::from_le_bytes(pv[o..o + 8].try_into().unwrap());
+        Ok(Self {
+            schema: u32::from_le_bytes(pv[0..4].try_into().unwrap()),
+            chain_id: u64_at(4),
+            anchor_number: u64_at(12),
+            anchor_hash: B256::from_slice(&pv[20..52]),
+            anchor_state_root: B256::from_slice(&pv[52..84]),
+            terminal_number: u64_at(84),
+            terminal_hash: B256::from_slice(&pv[92..124]),
+            terminal_state_root: B256::from_slice(&pv[124..156]),
+        })
+    }
+
+    /// Schema magic and the Chiado chain id, the claim a successful leaf makes.
+    pub fn is_valid_leaf(&self) -> bool {
+        self.schema == V1_SCHEMA && self.chain_id == V1_CHAIN_ID
+    }
+}
+
 /// Classified by the gas sentinel, never gas==0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -96,17 +160,30 @@ pub struct RunReport {
     pub steps: u64,
     /// 0 when execute-only (no cost model).
     pub cost: u64,
-    pub pv: [u8; PV_LEN],
+    pub pv: Vec<u8>,
     /// Only the ziskemu path sees this flag.
     pub halted_with_error: bool,
 }
 
 impl RunReport {
     pub fn gas(&self) -> u64 {
+        if v1_mode() {
+            return 0;
+        }
         u64::from_le_bytes(self.pv[0..8].try_into().unwrap())
     }
 
     pub fn outcome(&self) -> Outcome {
+        if v1_mode() {
+            if self.halted_with_error {
+                return Outcome::Aborted;
+            }
+            // All-zero v1 stream is a failed run.
+            return match PublicValuesV1::parse(&self.pv) {
+                Ok(v) if v.is_valid_leaf() => Outcome::Passed,
+                _ => Outcome::Failed,
+            };
+        }
         // An abort halts before the commit.
         if self.halted_with_error || self.pv.iter().all(|&b| b == 0) {
             return Outcome::Aborted;
@@ -128,7 +205,7 @@ impl RunReport {
     }
 
     pub fn pv_hex(&self) -> String {
-        hex::encode(self.pv)
+        hex::encode(&self.pv)
     }
 }
 
@@ -281,7 +358,7 @@ impl ZiskExecutor {
                 bail!("ZisK emulator panicked ({msg}); the guest most likely halted with error");
             }
         };
-        let mut pv = [0u8; PV_LEN];
+        let mut pv = vec![0u8; pv_len()];
         out.get_public_values_slice(&mut pv);
         Ok(RunReport {
             steps: out.get_execution_steps(),
@@ -311,8 +388,11 @@ fn run_ziskemu(rom: &ZiskRom, framed: Vec<u8>) -> Result<RunReport> {
         );
     }
     let out = emu.get_output_8();
-    let mut pv = [0u8; PV_LEN];
-    pv.copy_from_slice(&out[..PV_LEN]);
+    let n = pv_len();
+    if out.len() < n {
+        bail!("guest output is {} bytes, expected >= {}", out.len(), n);
+    }
+    let pv = out[..n].to_vec();
     Ok(RunReport {
         steps: emu.number_of_steps(),
         cost: 0,
@@ -407,7 +487,7 @@ impl ZiskProver {
                 bail!("ZisK emulator panicked ({msg}); the guest most likely halted with error");
             }
         };
-        let mut pv = [0u8; PV_LEN];
+        let mut pv = vec![0u8; pv_len()];
         out.get_public_values_slice(&mut pv);
         Ok(RunReport {
             steps: out.get_execution_steps(),
@@ -632,15 +712,51 @@ pub async fn prove_block(prover: &ZiskProver, opts: &ProveOptions) -> Result<Pro
         .verify()
         .map_err(|e| eyre!("freshly generated proof failed verification: {e:#}"))?;
 
-    let mut pv = [0u8; PV_LEN];
+    let mut pv = vec![0u8; pv_len()];
     result.get_public_values_slice(&mut pv);
     let report = RunReport {
         steps: result.get_execution_steps(),
         cost: result.get_execution_cost(),
-        pv,
+        pv: pv.clone(),
         halted_with_error: false,
     };
     let outcome = report.outcome();
+    if v1_mode() {
+        let v = PublicValuesV1::parse(&pv)?;
+        println!(
+            "[{}] Proved block {} ({:?}), cycles={}, prover_gas={}, proving_ms={}",
+            format_timestamp(),
+            block_number,
+            outcome,
+            report.steps,
+            report.cost,
+            proving_millis
+        );
+        println!(
+            "[{}]   public values v1: chain_id={} anchor={}:{} anchor_root={} terminal={}:{} terminal_root={}",
+            format_timestamp(),
+            v.chain_id,
+            v.anchor_number,
+            v.anchor_hash,
+            v.anchor_state_root,
+            v.terminal_number,
+            v.terminal_hash,
+            v.terminal_state_root
+        );
+        result
+            .save_proof(&proof_path)
+            .map_err(|e| eyre!("failed to save proof {}: {e:#}", proof_path.display()))?;
+        let log = ProvingLog {
+            block_number,
+            gas_used: 0,
+            cycle_count: report.steps,
+            proof_path,
+            proof_type: opts.proof_type.clone(),
+            proving_millis,
+        };
+        persist_proving_log(&opts.data_dir, &log)?;
+        return Ok(log);
+    }
     let parsed = PublicValues::parse(&pv)?;
     println!(
         "[{}] Proved block {} ({:?}), gas_used={}, cycles={}, prover_gas={}, proving_ms={}",
@@ -689,6 +805,21 @@ pub fn verify_proof(program: &GuestProgram, proof_path: &Path) -> Result<PublicV
     let mut pv = [0u8; PV_LEN];
     proof.publics().read_slice(&mut pv);
     PublicValues::parse(&pv)
+}
+
+pub fn verify_proof_v1(program: &GuestProgram, proof_path: &Path) -> Result<PublicValuesV1> {
+    let proof = Proof::load(proof_path)
+        .map_err(|e| eyre!("failed to load proof {}: {}", proof_path.display(), e))?;
+    let vk = program.vk().map_err(|e| {
+        eyre!("program VK unavailable ({e}); run `z6m_prover_zisk setup` for this ELF first")
+    })?;
+    proof
+        .with_program_vk(&vk)
+        .verify()
+        .map_err(|e| eyre!("proof verification failed: {e}"))?;
+    let mut pv = [0u8; PV_LEN_V1];
+    proof.publics().read_slice(&mut pv);
+    PublicValuesV1::parse(&pv)
 }
 
 pub async fn run_service(engine: &mut Engine, service: ServiceConfig) -> Result<()> {

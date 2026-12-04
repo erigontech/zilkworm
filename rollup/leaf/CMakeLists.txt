@@ -21,4 +21,20 @@ if(BUILD_TESTING)
   )
   add_dependencies(rollup_leaf.tests z6m_fake_leaf)
   add_test(NAME rollup_leaf.tests COMMAND rollup_leaf.tests)
+
+  set(ZILK_ZISK_LEAF_ELF "" CACHE FILEPATH "Rollup guest ELF (make z6m_guest_zisk_rollup) for rollup_zisk_leaf.test")
+  set(ZILK_ZISK_LEAF_NATIVE_DIR "" CACHE PATH "Build dir configured with Z6M_ROLLUP=ON for rollup_zisk_leaf.test")
+  set(ZILK_ZISK_LEAF_ZISKEMU "" CACHE FILEPATH "ziskemu binary for rollup_zisk_leaf.test")
+  set(ZILK_ZISK_LEAF_DEFAULT_ELF "" CACHE FILEPATH "Non-rollup guest ELF the leaf must refuse (optional)")
+  option(ZILK_ZISK_LEAF_REQUIRED "Fail rollup_zisk_leaf.test instead of skipping when inputs are missing" OFF)
+  set(_leaf_required 0)
+  if(ZILK_ZISK_LEAF_REQUIRED)
+    set(_leaf_required 1)
+  endif()
+  add_test(NAME rollup_zisk_leaf.test COMMAND ${CMAKE_COMMAND} -E env "ZISKEMU=${ZILK_ZISK_LEAF_ZISKEMU}"
+           "DEFAULT_ELF=${ZILK_ZISK_LEAF_DEFAULT_ELF}"
+           sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/zisk_leaf_test.sh ${CMAKE_CURRENT_SOURCE_DIR}/z6m_zisk_leaf.sh
+           "${ZILK_ZISK_LEAF_ELF}" "${ZILK_ZISK_LEAF_NATIVE_DIR}" "${ZILK_ROLLUP_SAMPLES_DIR}" 24294613
+           ${CMAKE_CURRENT_BINARY_DIR}/test_tmp/zisk_leaf ${_leaf_required})
+  set_tests_properties(rollup_zisk_leaf.test PROPERTIES SKIP_RETURN_CODE 77)
 endif()

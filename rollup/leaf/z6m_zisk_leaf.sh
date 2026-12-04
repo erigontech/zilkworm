@@ -1,0 +1,74 @@
+#!/bin/sh
+# Copyright 2026 The Zilkworm Authors
+# SPDX-License-Identifier: Apache-2.0
+
+# Chiado rollup leaf: ziskemu on the rollup ELF, writes the 256-byte v1 stream.
+set -eu
+
+die() { echo "z6m_zisk_leaf: $1" >&2; exit "${2:-1}"; }
+
+elf=${Z6M_ZISK_ELF:-}; mfbd=""; out=""; chain=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --elf) [ $# -ge 2 ] || die "--elf needs a value" 2; elf=$2; shift 2 ;;
+        --mfbd) [ $# -ge 2 ] || die "--mfbd needs a value" 2; mfbd=$2; shift 2 ;;
+        --witness-json) [ $# -ge 2 ] || die "--witness-json needs a value" 2; shift 2 ;;
+        --out) [ $# -ge 2 ] || die "--out needs a value" 2; out=$2; shift 2 ;;
+        --chain-id) [ $# -ge 2 ] || die "--chain-id needs a value" 2; chain=$2; shift 2 ;;
+        *) die "unknown argument: $1" 2 ;;
+    esac
+done
+
+[ "$chain" = 10200 ] || die "unsupported chain id '$chain' (only 10200, Chiado)" 2
+[ -n "$mfbd" ] && [ -n "$out" ] || die "--mfbd and --out are required" 2
+[ -n "$elf" ] || die "no guest ELF: pass --elf or set Z6M_ZISK_ELF" 2
+[ -f "$elf" ] || die "guest ELF not found: $elf" 2
+if [ -n "${Z6M_ZISK_ELF_SHA256:-}" ]; then
+    got_sha=$(sha256sum "$elf" | cut -d' ' -f1)
+    [ "$got_sha" = "$Z6M_ZISK_ELF_SHA256" ] || die "guest ELF sha256 $got_sha differs from Z6M_ZISK_ELF_SHA256" 2
+fi
+[ -f "$mfbd" ] || die "MFBD not found: $mfbd" 2
+emu=${ZISKEMU:-ziskemu}
+command -v "$emu" >/dev/null 2>&1 || die "ziskemu not found: $emu (set ZISKEMU)" 2
+
+framed=$out.in.$$
+emu_out=$out.emu.$$
+emu_log=$out.log.$$
+trap 'rm -f "$framed" "$emu_out" "$emu_log" "$out.tmp.$$"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+len=$(wc -c < "$mfbd" | tr -d ' ')
+{
+    i=0
+    while [ "$i" -lt 8 ]; do
+        printf "\\$(printf '%03o' $(( (len >> (8 * i)) & 255 )))"
+        i=$((i + 1))
+    done
+    cat "$mfbd"
+    pad=$(( (8 - (8 + len) % 8) % 8 ))
+    [ "$pad" -eq 0 ] || head -c "$pad" /dev/zero
+} > "$framed"
+
+if ! "$emu" -e "$elf" -i "$framed" -o "$emu_out" -m > "$emu_log" 2>&1; then
+    tail -n 20 "$emu_log" >&2
+    die "ziskemu failed"
+fi
+if grep -q "finished with error at step" "$emu_log"; then
+    tail -n 20 "$emu_log" >&2
+    die "guest halted with error"
+fi
+[ -f "$emu_out" ] || die "ziskemu wrote no output"
+[ "$(wc -c < "$emu_out" | tr -d ' ')" -ge 256 ] || die "ziskemu output shorter than 256 bytes"
+
+head -c 256 "$emu_out" > "$out.tmp.$$"
+if cmp -s -n 256 "$out.tmp.$$" /dev/zero; then
+    rm -f "$out.tmp.$$"
+    die "all-zero stream: the guest committed nothing (run failed or rejected)"
+fi
+magic=$(od -An -v -tx1 -N12 "$out.tmp.$$" | tr -d ' \n')
+if [ "$magic" != 31564e47d827000000000000 ]; then
+    rm -f "$out.tmp.$$"
+    die "not a v1 Chiado stream (schema magic and chain id 10200 expected): wrong guest ELF?"
+fi
+mv "$out.tmp.$$" "$out"

@@ -28,7 +28,7 @@ endif
         host-build host-tests guest-build guest-tests dual-build layering host-asan \
         replay-fixture \
         z6m_guest_zisk zisk-emu-check \
-        z6m_guest_zisk_rollup zisk-rollup-ref zisk-corpus-chiado zisk-emu-check-rollup \
+        z6m_guest_zisk_rollup zisk-rollup-ref zisk-corpus-chiado zisk-emu-check-rollup rollup-leaf-test \
         z6m_prover_zisk zisk-eest zisk-benchmark
 
 # ---- HOST_EXEC (witness-generator node) ----------------------------------
@@ -192,20 +192,32 @@ zisk-emu-check-rollup: z6m_guest_zisk_rollup zisk-rollup-ref
 		--dir $(BENCH_CORPUS_DIR) --native $(ZISK_ROLLUP_REF_BUILD_DIR)/zilk_core/dev/cli/state_transition \
 		--ziskemu "$(ZISKEMU)" -j $(ZISK_EMU_JOBS) $(if $(ZISK_ROLLUP_LOG_DIR),--log-dir $(ZISK_ROLLUP_LOG_DIR),)
 
+ROLLUP_LEAF_TEST_BUILD_DIR ?= build-rollup-leaf-test
+ZISK_DEFAULT_ELF           ?= prover/guest_zisk/build/z6m_guest.elf
+
+rollup-leaf-test: z6m_guest_zisk_rollup zisk-rollup-ref
+	cmake -S . -B $(ROLLUP_LEAF_TEST_BUILD_DIR) -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+		-DZILK_ROLLUP_BACKEND=ON -DZILK_ROLLUP_SAMPLES_DIR="$(CHIADO_SAMPLES)" \
+		-DZILK_ZISK_LEAF_REQUIRED=ON -DZILK_ZISK_LEAF_ELF="$(abspath $(ZISK_ROLLUP_BUILD_DIR))/z6m_guest.elf" \
+		-DZILK_ZISK_LEAF_NATIVE_DIR="$(abspath $(ZISK_ROLLUP_REF_BUILD_DIR))" -DZILK_ZISK_LEAF_ZISKEMU="$(ZISKEMU)" \
+		-DZILK_ZISK_LEAF_DEFAULT_ELF="$(abspath $(ZISK_DEFAULT_ELF))"
+	ctest --test-dir $(ROLLUP_LEAF_TEST_BUILD_DIR) -R rollup_zisk_leaf.test --output-on-failure
+
 # zisk-sdk host; execute needs no key.
 # ZISK_EXECUTOR: emulator, assembly or ziskemu.
 ZISK_PROVER     := prover/prover_zisk/target/release/z6m_prover_zisk
+ZISK_HOST_V1    := $(if $(filter ON,$(Z6M_ROLLUP)),Z6M_ZISK_V1=1,)
 ZISK_EXECUTOR   ?= emulator
 ZISK_EEST_FLAGS ?=
 z6m_prover_zisk: z6m_guest_zisk
 	cd prover/prover_zisk && env -u MAKEFLAGS -u MAKELEVEL -u MFLAGS cargo build --release
 
 zisk-eest: z6m_prover_zisk eest-mfbd-build
-	Z6M_ZISK_EXECUTOR=$(ZISK_EXECUTOR) python3 tools/scripts/eest_runner.py --prover $(ZISK_PROVER) \
+	$(ZISK_HOST_V1) Z6M_ZISK_EXECUTOR=$(ZISK_EXECUTOR) python3 tools/scripts/eest_runner.py --prover $(ZISK_PROVER) \
 		--fixtures $(EEST_MFBD_DIR) --log-dir target/zisk-eest-logs $(ZISK_EEST_FLAGS)
 
 zisk-benchmark: z6m_prover_zisk sp1-benchmark-corpus
-	Z6M_ZISK_EXECUTOR=$(ZISK_EXECUTOR) python3 tools/scripts/sp1_benchmark.py --prover $(ZISK_PROVER) \
+	$(ZISK_HOST_V1) Z6M_ZISK_EXECUTOR=$(ZISK_EXECUTOR) python3 tools/scripts/sp1_benchmark.py --prover $(ZISK_PROVER) \
 		--dir $(BENCH_CORPUS_DIR)
 
 test_hc: z6m_prover
