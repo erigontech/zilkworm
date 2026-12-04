@@ -36,6 +36,14 @@ txfeed flags in use: `-sentry 127.0.0.1:9091 -cl http://127.0.0.1:5053 -z6m http
 
 Order is not strict: txfeed retries the sentry and the node, and buffers posts during a node outage (one log line per outage). A node swap or restart needs no feeder restart; the pool refills from gossip within a few heads.
 
+## Node stops and failures leave these states
+
+| Event | What the node does | Operator action |
+|---|---|---|
+| A steady sync (`mdbx_env_sync`, at a commit or at close) fails | Writes a `SYNC_FAILED` marker beside the store file; every later writable open is refused with `{"db":"sync_failed_marker",...}`. Read-only and no-commit (`never_commit`) opens still work | Fix the cause, verify the store (state-root check), then delete the marker by hand |
+| Clean stop (SIGTERM, SIGINT, `docker stop`) with batched catch-up commits | Lands the pending catch-up blocks for about 60 s (`kStopDrainBound`; the chunk in flight still commits), drops the rest and their staged witnesses. Log: `cl-catchup-commit: stop drain landed <n> blocks in <ms> ms, dropped <k>` | None: the dropped blocks re-execute from the database head at the next start. Until then `z6m_getWitness` answers null for them |
+| Chain before Amsterdam (Chiado, Gnosis) | Records no block access list by default, so `/diff/block/<n>` answers 416 (`no access list recorded for this block`) | Start with `--bal` to record it on every block executed from then on |
+
 ## Checks
 
 - `docker ps --filter name=z6m-` shows both `Up`.
@@ -47,3 +55,15 @@ Order is not strict: txfeed retries the sentry and the node, and buffers posts d
 
 - txfeed: rebuild with `make.sh build`, keep the old binary as a `.bak`, then `docker restart z6m-txfeed`.
 - sentry: rebuild from the Erigon checkout, then `docker restart z6m-sentry` (its peer data stays in `data/sentry-mainnet`).
+
+## Gnosis chains (Chiado 10200, Gnosis 100)
+
+`z6m-txfeed` and the sentry are mainnet-only. On Gnosis chains the node is fed from the local execution client's txpool by `tools/txfeed/rpc_feed.py` ([README](../../tools/txfeed/README.md#rpc-poller-for-gnosis-chains)).
+
+| Piece | Chiado | Gnosis 100 |
+|---|---|---|
+| Source | Erigon `--chain=chiado` HTTP RPC with `txpool` in `--http.api` | Erigon `--chain=gnosis`, same flags |
+| Feeder | `python3 -I tools/txfeed/rpc_feed.py --el <erigon-rpc> --node http://127.0.0.1:<diff-port>` | Same command, other ports |
+| Node | Pool and pre-execution on by default; needs `--diff-port`; `--no-txpool` turns both off | Same; needs a chain-100 entry in `kKnownChainConfigs` |
+| Start order | Node, then feeder (the feeder retries the node) | Same |
+| Check | Feeder status line `posted` and `accepted` rising; VALID line `pool_hits` / `pool_warmed` above 0 on blocks with txs | Same |
