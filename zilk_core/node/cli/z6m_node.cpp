@@ -1931,9 +1931,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         };
     }
     pc.verify_account_trie = verify_account_trie;
-    BlockPipeline pipe{**db, pc};
-    pipe.refresh_head();
-    const auto head = pipe.head();
+    std::optional<BlockPipeline> pipe{std::in_place, **db, pc};
+    pipe->refresh_head();
+    const auto head = pipe->head();
     if (head.number == 0) {
         // Refusing here rather than serving SYNCING forever: a CL pointed at an
         // unimported database gets no useful signal from the latter, and the
@@ -1975,7 +1975,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     // can be served from a cache that is being filled -- and a load that fails
     // part-way leaves it empty, the state a cold start has.
     if (!cache_persist.empty()) {
-        const auto r = pipe.load_shared_nodes(cache_persist);
+        const auto r = pipe->load_shared_nodes(cache_persist);
         if (r.ok) {
             std::printf("shared-node-cache: loaded %llu of %llu entries (%.1f MB) in %u ms from %s"
                         " (its dump took %u ms)\n",
@@ -1990,7 +1990,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     // The flat rows ride the same rule: one file per head, loaded only at it.
     if (!flat_cache_persist.empty()) {
-        const auto r = pipe.load_flat_cache(flat_cache_persist);
+        const auto r = pipe->load_flat_cache(flat_cache_persist);
         if (r.ok) {
             std::printf("flat-cache: loaded %llu of %llu entries (%.1f MB) in %u ms from %s"
                         " (its dump took %u ms)\n",
@@ -2004,10 +2004,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         std::fflush(stdout);
     }
 
-    EngineApi engine{pipe, **db, **cfg};
+    EngineApi engine{*pipe, **db, **cfg};
     if (txpool) {
         engine.set_txpool(&*txpool);
-        pipe.set_txpool(&*txpool);
+        pipe->set_txpool(&*txpool);
         std::printf("txpool on (max %zu); feed it with z6m_pendingTransactions on the diff port\n", txpool_max);
     }
 
@@ -2022,7 +2022,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
 
     // statelessInputBytes reads the pipeline's witness store (as the diff port does; memory only in no-commit).
     // Null when witnesses are off or kept in the database (--keep-witness 0).
-    engine.set_witness_store(pipe.witness_store());
+    engine.set_witness_store(pipe->witness_store());
     engine.set_payload_sax(payload_sax);  // --payload-sax (default off)
     engine.set_payload_scan_random(payload_scan_random);
     engine.set_payload_scan(payload_scan);  // --payload-scan (default off)
@@ -2054,7 +2054,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         if (txpool) diff_api->set_txpool(&*txpool);
         // keep_witness 0 keeps witnesses in the database, which this does not
         // read yet: those come back null.
-        diff_api->set_witness_source([&pipe](uint64_t n) { return pipe.witness(n); });
+        diff_api->set_witness_source([&pipe](uint64_t n) { return pipe->witness(n); });
         ServerConfig dsc{};
         dsc.host = diff_addr;
         dsc.port = diff_port;
@@ -2385,7 +2385,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         const auto v = engine.payloads_valid();
         if (v != last_valid) {
             last_valid = v;
-            const auto h = pipe.head();
+            const auto h = pipe->head();
             // Node reads belong on the steady-state line, not only on the
             // catch-up one. A node driven by its consensus client never prints
             // the catch-up line at all, and that is exactly the configuration
@@ -2393,7 +2393,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             const auto nr = engine.node_reads();
             if (txpool) {
                 const auto ps = txpool->stats();
-                const auto pp = pipe.pool_prewarm_stats();
+                const auto pp = pipe->pool_prewarm_stats();
                 std::printf("txpool pending=%zu blobs=%zu accepted=%llu rejected=%llu included=%llu stale=%llu expired=%llu  "
                             "prewarm rounds=%llu txs=%llu positions=%llu ms=%llu interrupted=%llu  "
                             "warm_skip fit=%llu fee=%llu\n",
@@ -2443,6 +2443,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     if (catcher.joinable()) catcher.join();
     if (cl_catcher.joinable()) cl_catcher.join();
+    const auto t_stop = std::chrono::steady_clock::now();
+    long long drain_ms = 0;
+    unsigned long long chunk_ms = 0;
+    unsigned dumps_ms = 0;
     if (catchup_commit_batch != 0) {
         // A clean stop lands the batch. The catchers are joined (the catch-up
         // loop is over), the engine has stopped serving, and what the catch-up
@@ -2454,15 +2458,19 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         // unlanded block on the table. The drain is bounded: the flush stops
         // after the chunk in flight, the rest is abandoned and the next start
         // replays it from the head.
-        const auto t0 = std::chrono::steady_clock::now();
-        const auto d = pipe.flush_batch_until(t0 + kStopDrainBound);
+        const auto d = pipe->flush_batch_until(t_stop + kStopDrainBound);
         const auto ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_stop).count();
         std::string why = d.dropped ? "; the next start replays them" : "";
         if (d.err) why = std::string{" ("} + to_string(*d.err) + "; the next start replays them)";
-        std::printf("cl-catchup-commit: stop drain landed %zu blocks in %lld ms, dropped %zu%s\n", d.landed,
-                    static_cast<long long>(ms), d.dropped, why.c_str());
+        // The drop's on_reset invalidated the caches: no dump follows, the next start is cold.
+        const char* cold = (d.dropped || d.err) ? "; the caches were cleared, the next start is cold" : "";
+        std::printf("cl-catchup-commit: stop drain landed %zu blocks in %lld ms (chunk %llu), dropped %zu%s%s\n",
+                    d.landed, static_cast<long long>(ms), static_cast<unsigned long long>(d.chunk_ms), d.dropped,
+                    why.c_str(), cold);
         std::fflush(stdout);
+        drain_ms = ms;
+        chunk_ms = d.chunk_ms;
     }
     if (diff_saver) {
         diff_saver->stop();
@@ -2478,7 +2486,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     // be tagged with a head the database never reached.
     if (!cache_persist.empty() && catchup_commit_batch != 0) {
         if (diff_server) diff_server->stop();
-        const auto r = pipe.dump_shared_nodes(cache_persist);
+        const auto r = pipe->dump_shared_nodes(cache_persist);
+        dumps_ms += r.ms;
         if (r.ok) {
             std::printf("shared-node-cache: dumped %llu entries (%.1f MB) in %u ms to %s\n",
                         static_cast<unsigned long long>(r.entries),
@@ -2491,7 +2500,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     // The flat rows beside them, same rule.
     if (!flat_cache_persist.empty()) {
-        const auto r = pipe.dump_flat_cache(flat_cache_persist);
+        const auto r = pipe->dump_flat_cache(flat_cache_persist);
+        dumps_ms += r.ms;
         if (r.ok) {
             std::printf("flat-cache: dumped %llu entries (%.1f MB) in %u ms to %s\n",
                         static_cast<unsigned long long>(r.entries),
@@ -2505,5 +2515,19 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     dbtrace::stop();  // --db-trace: flushes the last frame and says how much it wrote
     print_stub_stats(**db);
     std::puts("stopped");
+    // The close: the pipeline's threads first (their writes land in the store), then the store's
+    // sync + checkpoint. Both unbounded; the line says what a clean stop actually took.
+    const auto t_close = std::chrono::steady_clock::now();
+    pipe.reset();
+    (*db).reset();
+    const auto close_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - t_close)
+                              .count();
+    const auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - t_stop)
+                              .count();
+    std::fprintf(stderr, "stop: drain %lld ms (chunk %llu), dumps %u ms, close %lld ms, total %lld ms\n", drain_ms,
+                 chunk_ms, dumps_ms, static_cast<long long>(close_ms), static_cast<long long>(total_ms));
+    std::fflush(stderr);
     return 0;
 }

@@ -603,6 +603,7 @@ class BlockPipeline {
     struct StopDrain {
         size_t landed{0};   //!< blocks that reached the database
         size_t dropped{0};  //!< blocks left unlanded (the deadline, or a flush failure)
+        uint64_t chunk_ms{0};  //!< after the deadline: the in-flight chunk's landing, or the abandon's drop
         std::optional<Error> err{};  //!< the flush failure, not the deadline
     };
     StopDrain flush_batch_until(std::chrono::steady_clock::time_point deadline);

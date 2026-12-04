@@ -1480,20 +1480,19 @@ TEST_CASE("cl-catchup-commit batch: the stop drain's deadline stops the flush af
     }
     REQUIRE(r.pipe->batch_pending_blocks() == 8);
     REQUIRE(r.pipe->batch_unlanded_blocks() == chain.size());  // the 4 in flight + the 8 pending
-    // The drain runs on its own thread; the release (300 ms in, past the
-    // 100 ms deadline) reaches the abandon while it waits out the in-flight
-    // chunk. The 30 s timeout makes a hang fail, not stall.
-    std::promise<BlockPipeline::StopDrain> prom;
-    auto fut = prom.get_future();
-    std::thread drain{[&] {
-        prom.set_value(r.pipe->flush_batch_until(std::chrono::steady_clock::now() + std::chrono::milliseconds{100}));
-    }};
+    // The drain runs on its own thread; the release (300 ms in, past the 100 ms
+    // deadline taken HERE, before the spawn) reaches the abandon while it waits
+    // out the in-flight chunk. The 30 s timeout makes a hang fail, not stall.
+    std::shared_ptr<BlockPipeline> pipe{r.pipe.release()};  // the thread shares it: a hang unwinds, nothing on this stack is referenced
+    const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds{100};
+    auto prom = std::make_shared<std::promise<BlockPipeline::StopDrain>>();
+    auto fut = prom->get_future();
+    std::thread drain{[pipe, prom, dl] { prom->set_value(pipe->flush_batch_until(dl)); }};
     std::this_thread::sleep_for(std::chrono::milliseconds{300});
-    r.pipe->batch_hold_inflight_for_test(false);
+    pipe->batch_hold_inflight_for_test(false);
     if (fut.wait_for(std::chrono::seconds{30}) != std::future_status::ready) {
+        drain.detach();  // the never-expected hang: the pipeline's stop releases it; report, do not stall
         FAIL("the stop drain did not return within 30 s");
-        drain.detach();  // the never-expected hang: report it, do not stall the run
-        return;
     }
     drain.join();
     const auto d = fut.get();

@@ -648,6 +648,7 @@ BlockPipeline::StopDrain BlockPipeline::flush_batch_until(std::chrono::steady_cl
     const size_t unlanded0 = batch_.unlanded_blocks();
     const uint64_t landed0 = batch_.landed_blocks();
     size_t left = 0;
+    const auto t_chunk = std::chrono::steady_clock::now();
     auto r = batch_.flush_pending_until(deadline, left);
     if (!r) {
         out.err = r.error();
@@ -655,7 +656,11 @@ BlockPipeline::StopDrain BlockPipeline::flush_batch_until(std::chrono::steady_cl
     } else if (left != 0) {
         // The deadline with a healthy flush: halt it, let the chunk in flight commit, drop the rest.
         batch_.abandon_uncommitted();
+    } else {
+        batch_.wait_inflight();  // only the last chunk was in flight: it lands past the deadline, and it counts
     }
+    out.chunk_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_chunk).count());
     out.landed = static_cast<size_t>(batch_.landed_blocks() - landed0);
     out.dropped = unlanded0 > out.landed ? unlanded0 - out.landed : 0;
     return out;
