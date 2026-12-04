@@ -388,12 +388,18 @@ that had the table, as the `reuse` figures are.
 | `ser_nocap` | a transaction with no capture, executed |
 | `ser_shadow` | shadow mode: executed and compared |
 
-`*_db` is the part of a lap spent inside the host backend's reads,
-`*_first` the reads that reached the backend (the first touch of an
+`*_db` is, on a miss, the mdbx call alone: the flat probe, the fill after
+it, the cold log and the trie cross-check are in the lap, not in the db
+half (on a hit the half is the whole window, probe and cross-check
+included). `*_first` the reads that reached the backend (the first touch of an
 account, slot or code by the serial state, which holds every key it has
 seen), `*_mdbx` those of them the database answered (the flat cache missed
 or is off), `*_keys` the keys the checks asked the state for (a failing
 check's up to the observation that failed).
+
+`ser_*_db`, `db_*` and `coldmiss` are not comparable with builds before
+port1 195bef3e: the miss half is the mdbx call alone now, and `coldmiss`
+counts the check's reads through the serial backend.
 
 | member | meaning |
 |---|---|

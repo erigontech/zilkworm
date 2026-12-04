@@ -250,6 +250,11 @@ class CatchupBatch final : public HostDb::Overlay {
     //! commits -- so nothing lands behind the drop.
     void abandon_uncommitted();
 
+    //! Sleeps until the chunk in flight has committed (no halt, no drop): the stop drain counts it.
+    void wait_inflight() {
+        while (flushing_.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+
     //! Test only: every chunk fails with this error until disarmed (nothing lands, the real failure path runs).
     void fail_flush_for_test(Error e) {
         std::lock_guard lk{mu_};
