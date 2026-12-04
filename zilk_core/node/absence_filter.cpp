@@ -209,7 +209,7 @@ bool AbsenceFilter::load_and_replay(const HostDb& db, const std::filesystem::pat
         size_t off = 0;
         while (ok && off < bytes) {
             const size_t len = std::min<size_t>(32 << 20, bytes - off);
-            const ssize_t r = ::pread(fd, const_cast<uint64_t*>(bits) + off / 8, len, static_cast<off_t>(sizeof h) + off);
+            const ssize_t r = ::pread(fd, const_cast<uint64_t*>(bits) + off / 8, len, static_cast<off_t>(sizeof h + off));
             ok = r > 0 && static_cast<size_t>(r) == len;
             off += len;
         }
