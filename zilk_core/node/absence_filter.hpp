@@ -134,11 +134,11 @@ class AbsenceFilter {
         return w[0] ^ w[1] ^ w[2] ^ w[3];
     }
     static uint64_t key_account(const evmc::address& a) noexcept {
-        return mix64(fold_hash(zilkworm::keccak256(ByteView{a.bytes, sizeof a.bytes})));
+        return mix64(fold_hash(silkworm::keccak256(ByteView{a.bytes, sizeof a.bytes})));
     }
     static uint64_t key_slot(const evmc::address& a, const evmc::bytes32& slot) noexcept {
-        const uint64_t fa = mix64(fold_hash(zilkworm::keccak256(ByteView{a.bytes, sizeof a.bytes})));
-        const uint64_t fs = mix64(fold_hash(zilkworm::keccak256(ByteView{slot.bytes, 32})));
+        const uint64_t fa = mix64(fold_hash(silkworm::keccak256(ByteView{a.bytes, sizeof a.bytes})));
+        const uint64_t fs = mix64(fold_hash(silkworm::keccak256(ByteView{slot.bytes, 32})));
         return fa ^ std::rotl(fs, 31);
     }
     static uint64_t key_code(const evmc::bytes32& h) noexcept {
@@ -154,7 +154,8 @@ class AbsenceFilter {
         const std::atomic<uint64_t>* w = words_.get() + block * kWordsPerBlock;
         for (unsigned i = 0; i < kProbes; ++i) {
             const uint64_t p = std::rotl(lo, i * 9) & 0x1FF;
-            if ((w[p >> 6].load(std::memory_order_relaxed) & (uint64_t{1} << (p & 63))) == 0) return false;
+            if ((w[static_cast<size_t>(p >> 6)].load(std::memory_order_relaxed) &
+                 (uint64_t{1} << (p & 63))) == 0) return false;
         }
         return true;
     }
@@ -167,7 +168,7 @@ class AbsenceFilter {
             const uint64_t p = std::rotl(lo, i * 9) & 0x1FF;
             // Relaxed: the insert precedes the row's commit, and the reader's
             // begin_read orders against it (mdbx reader registration).
-            w[p >> 6].fetch_or(uint64_t{1} << (p & 63), std::memory_order_relaxed);
+            w[static_cast<size_t>(p >> 6)].fetch_or(uint64_t{1} << (p & 63), std::memory_order_relaxed);
         }
     }
 
