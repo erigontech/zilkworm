@@ -20,7 +20,7 @@ option(Z6M_ZISK_HEAP_STATS "Print heap high-water at exit" OFF)
 
 add_compile_definitions(ZISK NO_THREAD_LOCAL)
 
-set(Z6M_CHAIN "" CACHE STRING "Chain config to compile in; the network named by an MFBD input is then ignored")
+set(Z6M_CHAIN "" CACHE STRING "Chain config to compile in (not with Z6M_ROLLUP); the network named by an MFBD input is then ignored")
 if(Z6M_CHAIN)
     add_compile_definitions(Z6M_CHAIN="${Z6M_CHAIN}")
 endif()

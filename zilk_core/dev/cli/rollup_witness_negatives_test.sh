@@ -2,9 +2,9 @@
 # Copyright 2026 The Zilkworm Authors
 # SPDX-License-Identifier: Apache-2.0
 
-# Forged Chiado witnesses must fail the native rollup runner; skips (77) unless required.
+# Forged witnesses of the given chain must fail the native rollup runner; skips (77) unless required.
 set -u
-runner=$1; conv=$2; forge=$3; samples=$4; block=$5; work=$6; required=${7:-0}
+runner=$1; conv=$2; forge=$3; samples=$4; block=$5; work=$6; required=${7:-0}; fork=${8:-chiado}
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 skip() { [ "$required" != 1 ] || fail "required but missing: $*"; echo "SKIP: $*"; exit 77; }
@@ -15,7 +15,7 @@ command -v jq >/dev/null 2>&1 || skip "jq missing"
 mkdir -p "$work" || fail "cannot create $work"
 sender=$(jq -r '.result.transactions[0].from // empty' "$samples/$block/block.json")
 [ -n "$sender" ] || fail "block $block has no transaction"
-jq -c '. + {fork: "chiado"}' "$samples/$block/witness.json" > "$work/control.json" || fail "jq"
+jq -c --arg fork "$fork" '. + {fork: $fork}' "$samples/$block/witness.json" > "$work/control.json" || fail "jq"
 
 # run NAME MFBD: leaves the runner's stdout in $work/NAME.out and its rc in $work/NAME.rc
 run() {
@@ -42,6 +42,15 @@ reject() {
     fi
     echo "ok $1 rejected ($3)"
 }
+
+if [ "$fork" = chiado ]; then other_fork=gnosis; else other_fork=chiado; fi
+jq -c --arg f "$other_fork" '. + {fork: $f}' "$work/control.json" > "$work/relabelled.json" || fail "jq"
+convert "$work/relabelled.json" "$work/relabelled.mfbd" || fail "relabelled conversion: $(cat "$work/convert.err")"
+run relabelled "$work/relabelled.mfbd"
+[ "$(cat "$work/relabelled.rc")" = 1 ] && grep -q '"success":false' "$work/relabelled.out" \
+    && grep -Eq '^Public Values: 0x0+$' "$work/relabelled.out" \
+    || fail "a $fork block labelled $other_fork: no all-zero failed stream: $(tail -n 2 "$work/relabelled.out" | cut -c1-100)"
+echo "ok relabelled $other_fork rejected (all-zero stream)"
 
 json_case() {
     "$forge" "$2" "$sender" < "$work/control.json" > "$work/$1.json" || fail "$1: forge"

@@ -6,7 +6,7 @@ mod stdin_builders;
 
 use crate::service::{
     execute_block, load_program, parse_proof_kind, prove_block, run_service, run_test_service,
-    run_test_service_eest, set_v1_mode, verify_proof, verify_proof_v1, Engine, ExecMode,
+    run_test_service_eest, set_v1_chain_id, set_v1_mode, verify_proof, verify_proof_v1, Engine, ExecMode,
     ExecuteOptions, Outcome, ProveOptions, ProverOpts, ServiceConfig, ZiskExecutor, ZiskProver,
 };
 use clap::{Parser, Subcommand, ValueEnum};
@@ -132,6 +132,10 @@ struct Args {
           value_parser = clap::builder::BoolishValueParser::new())]
     rollup_v1: bool,
 
+    /// Chain id a rollup v1 stream must carry: 10200 (Chiado) or 100 (Gnosis); required with --rollup-v1, ignored otherwise
+    #[arg(long, env = "Z6M_ZISK_V1_CHAIN_ID")]
+    rollup_chain_id: Option<u64>,
+
     /// Guest ELF to run instead of the one embedded at build time
     #[arg(long)]
     elf: Option<PathBuf>,
@@ -245,6 +249,12 @@ async fn main() -> Result<()> {
     dotenv::dotenv().ok();
     let args = Args::parse();
     set_v1_mode(args.rollup_v1);
+    if args.rollup_v1 {
+        let chain_id = args
+            .rollup_chain_id
+            .ok_or_else(|| eyre::eyre!("--rollup-v1 needs --rollup-chain-id (10200 or 100)"))?;
+        set_v1_chain_id(chain_id)?;
+    }
     let exec_mode = args.executor.exec_mode();
 
     let prover_opts = |proof_type: &str| -> Result<ProverOpts> {

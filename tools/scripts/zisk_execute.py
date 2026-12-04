@@ -49,7 +49,7 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file_
 PV_LEN = 112
 PV_LEN_V1 = 256
 V1_SCHEMA = 0x474E5631
-V1_CHAIN_ID = 10200
+V1_CHAIN_IDS = {10200: "Chiado", 100: "Gnosis"}
 OUT_LEN = 256
 RUN_FAILURE = (1 << 64) - 1
 RUN_SKIPPED = (1 << 64) - 2
@@ -208,8 +208,9 @@ def run_zisk(args, inp: Input, res: Result, env: Dict[str, str]) -> str:
         if any(res.pv):
             schema = int.from_bytes(res.pv[0:4], "little")
             chain_id = int.from_bytes(res.pv[4:12], "little")
-            if schema != V1_SCHEMA or chain_id != V1_CHAIN_ID:
-                return f"not a v1 Chiado stream: schema=0x{schema:08x} chain_id={chain_id}"
+            if schema != V1_SCHEMA or chain_id != args.chain_id:
+                return (f"not a v1 stream for chain {args.chain_id}: schema=0x{schema:08x} "
+                        f"chain_id={chain_id}")
         return ""
     res.pv = data[:PV_LEN]
     res.gas = int.from_bytes(res.pv[:8], "little")
@@ -400,6 +401,8 @@ def main() -> int:
     parser.add_argument("--v1", action="store_true",
                         help="Rollup public values v1: compare the 256-byte stream with the "
                              "native 512-hex line (Z6M_ROLLUP guest and native runner)")
+    parser.add_argument("--chain-id", type=int, default=None, choices=sorted(V1_CHAIN_IDS),
+                        help="Required with --v1: chain id the stream must carry (10200 Chiado, 100 Gnosis)")
     parser.add_argument("--threads", type=int, default=None,
                         help="With --prover: RAYON_NUM_THREADS per host process "
                              "(the SDK emulates on 16 threads)")
@@ -414,6 +417,12 @@ def main() -> int:
         if not os.path.isfile(args.native) or not os.access(args.native, os.X_OK):
             print(f"ERROR: native runner not found: {args.native}", file=sys.stderr)
             return 1
+    if args.chain_id is not None and not args.v1:
+        print("ERROR: --chain-id only applies with --v1", file=sys.stderr)
+        return 1
+    if args.v1 and args.chain_id is None:
+        print("ERROR: --v1 needs --chain-id (10200 or 100)", file=sys.stderr)
+        return 1
     if args.v1 and args.prover:
         print("ERROR: --v1 only applies to ziskemu runs, not --prover", file=sys.stderr)
         return 1

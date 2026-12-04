@@ -14,7 +14,7 @@ use std::future::IntoFuture;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::time::sleep;
@@ -40,9 +40,11 @@ const RUN_SKIPPED: u64 = u64::MAX - 1;
 const PV_LEN: usize = 112;
 const PV_LEN_V1: usize = 256;
 const V1_SCHEMA: u32 = 0x474E_5631;
-const V1_CHAIN_ID: u64 = 10200;
+const V1_CHAIN_ID_CHIADO: u64 = 10200;
+const V1_CHAIN_ID_GNOSIS: u64 = 100;
 
 static V1_MODE: AtomicBool = AtomicBool::new(false);
+static V1_CHAIN_ID: AtomicU64 = AtomicU64::new(V1_CHAIN_ID_CHIADO);
 
 /// Rollup public values v1 (docs/rollup/public_inputs.md) instead of the 112-byte layout.
 pub fn set_v1_mode(on: bool) {
@@ -51,6 +53,19 @@ pub fn set_v1_mode(on: bool) {
 
 fn v1_mode() -> bool {
     V1_MODE.load(Ordering::Relaxed)
+}
+
+/// Chain id a v1 stream must carry; only 10200 (Chiado) and 100 (Gnosis) are supported.
+pub fn set_v1_chain_id(chain_id: u64) -> Result<()> {
+    if chain_id != V1_CHAIN_ID_CHIADO && chain_id != V1_CHAIN_ID_GNOSIS {
+        bail!("unsupported rollup chain id {chain_id} (10200 Chiado, 100 Gnosis)");
+    }
+    V1_CHAIN_ID.store(chain_id, Ordering::Relaxed);
+    Ok(())
+}
+
+fn v1_chain_id() -> u64 {
+    V1_CHAIN_ID.load(Ordering::Relaxed)
 }
 
 fn pv_len() -> usize {
@@ -139,16 +154,17 @@ impl PublicValuesV1 {
         })
     }
 
-    /// Schema magic and the Chiado chain id, the claim a successful leaf makes.
+    /// Schema magic and the configured chain id, the claim a successful leaf makes.
     pub fn is_valid_leaf(&self) -> bool {
-        self.schema == V1_SCHEMA && self.chain_id == V1_CHAIN_ID
+        self.schema == V1_SCHEMA && self.chain_id == v1_chain_id()
     }
 
     /// Err for an all-zero or non-v1 stream, which a failed run commits.
     pub fn require_leaf(self) -> Result<Self> {
         if !self.is_valid_leaf() {
             bail!(
-                "not a v1 Chiado stream: schema=0x{:08x} chain_id={} (an all-zero stream is a failed run)",
+                "not a v1 stream for chain {}: schema=0x{:08x} chain_id={} (an all-zero stream is a failed run)",
+                v1_chain_id(),
                 self.schema,
                 self.chain_id
             );
@@ -1349,15 +1365,30 @@ mod v1_tests {
 
     #[test]
     fn failed_v1_streams_are_refused() {
+        let chiado = V1_CHAIN_ID_CHIADO;
+        let gnosis = V1_CHAIN_ID_GNOSIS;
+        set_v1_chain_id(chiado).unwrap();
         assert!(PublicValuesV1::parse(&stream(0, 0)).unwrap().require_leaf().is_err());
         assert!(PublicValuesV1::parse(&stream(V1_SCHEMA, 1)).unwrap().require_leaf().is_err());
-        assert!(PublicValuesV1::parse(&stream(V1_SCHEMA + 1, V1_CHAIN_ID)).unwrap().require_leaf().is_err());
-        assert!(PublicValuesV1::parse(&stream(V1_SCHEMA, V1_CHAIN_ID)).unwrap().require_leaf().is_ok());
+        assert!(PublicValuesV1::parse(&stream(V1_SCHEMA + 1, chiado)).unwrap().require_leaf().is_err());
+        assert!(PublicValuesV1::parse(&stream(V1_SCHEMA, chiado)).unwrap().require_leaf().is_ok());
+        assert!(PublicValuesV1::parse(&stream(V1_SCHEMA, gnosis)).unwrap().require_leaf().is_err());
 
         set_v1_mode(true);
         let report = |pv| RunReport { steps: 0, cost: 0, pv, halted_with_error: false };
         assert_eq!(report(stream(0, 0)).outcome(), Outcome::Failed);
-        assert_eq!(report(stream(V1_SCHEMA, V1_CHAIN_ID)).outcome(), Outcome::Passed);
+        assert_eq!(report(stream(V1_SCHEMA, chiado)).outcome(), Outcome::Passed);
+        assert_eq!(report(stream(V1_SCHEMA, gnosis)).outcome(), Outcome::Failed);
+
+        set_v1_chain_id(gnosis).unwrap();
+        assert!(PublicValuesV1::parse(&stream(V1_SCHEMA, gnosis)).unwrap().require_leaf().is_ok());
+        assert!(PublicValuesV1::parse(&stream(V1_SCHEMA, chiado)).unwrap().require_leaf().is_err());
+        assert_eq!(report(stream(V1_SCHEMA, gnosis)).outcome(), Outcome::Passed);
+        assert_eq!(report(stream(V1_SCHEMA, chiado)).outcome(), Outcome::Failed);
+        assert!(set_v1_chain_id(1).is_err());
+        assert_eq!(v1_chain_id(), gnosis);
+
+        set_v1_chain_id(chiado).unwrap();
         set_v1_mode(false);
     }
 }

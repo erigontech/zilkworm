@@ -59,7 +59,7 @@ option(SILKWORM_FUZZER_SANITIZERS "CLang sanitizer options for fuzzers" OFF)
 option(SILKWORM_USE_MIMALLOC "Enable using mimalloc for dynamic memory management" ON)
 option(SILKWORM_ALLOW_UNUSED_VAR_WARNINGS "Turn unused variable errors into warnings" OFF)
 
-set(Z6M_CHAIN "" CACHE STRING "Chain config to compile in; the network named by an MFBD input is then ignored")
+set(Z6M_CHAIN "" CACHE STRING "Chain config to compile in (not with Z6M_ROLLUP); the network named by an MFBD input is then ignored")
 if(Z6M_CHAIN)
   add_compile_definitions(Z6M_CHAIN="${Z6M_CHAIN}")
 endif()

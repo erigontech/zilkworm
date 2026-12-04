@@ -17,7 +17,7 @@ int main(int argc, char** argv) {
     using namespace zilk::rollup;
     std::fputs("FAKE LEAF: proves nothing\n", stderr);
     std::string mfbd, witness, out;
-    uint64_t chain = kChiadoChainId;
+    uint64_t chain = 0;
     bool ack = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -52,8 +52,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "z6m_fake_leaf: refusing to run without %s\n", kFlag);
         return 64;
     }
-    if (witness.empty() || out.empty() || mfbd.empty()) {
-        std::fputs("usage: z6m_fake_leaf --mfbd P --witness-json P --out P [--chain-id N]\n", stderr);
+    if (witness.empty() || out.empty() || mfbd.empty() || chain == 0) {
+        std::fputs("usage: z6m_fake_leaf --mfbd P --witness-json P --out P --chain-id N\n", stderr);
         return 2;
     }
     if (!std::ifstream(mfbd).good()) {

@@ -57,7 +57,7 @@ class StateTransition {
         evmc::bytes32 pre_state_root{};   // parent root the proof starts from (MPT validation anchor)
         evmc::bytes32 post_state_root{};  // state root of the last proven block
         evmc::bytes32 block_hash{};       // hash of the last proven block
-        uint64_t chain_id{0};             // baked config under Z6M_CHAIN
+        uint64_t chain_id{0};             // from the config the bundle names
         evmc::bytes32 parent_hash{};      // parent hash of the first block
         uint64_t parent_number{0};        // number of the hash-bound parent header
         uint64_t block_number{0};         // number of the last proven block
@@ -84,6 +84,11 @@ class StateTransition {
     uint64_t run_sib();
     std::pair<uint64_t, bool> run_one_bundle(::zilkworm::FlatBundle& bundle);
 };
+
+#ifdef Z6M_ROLLUP
+//! Allow-list: chiado, gnosis; else nullptr.
+const ChainConfig* rollup_chain_config(std::string_view network) noexcept;
+#endif
 
 // Engine new-payload checks the block RLP cannot express: the claimed block hash and the versioned
 // hashes against the block. The mismatch's name, or nullptr.

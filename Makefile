@@ -28,7 +28,7 @@ endif
         host-build host-tests guest-build guest-tests dual-build layering host-asan \
         replay-fixture \
         z6m_guest_zisk zisk-emu-check \
-        z6m_guest_zisk_rollup zisk-rollup-ref zisk-corpus-chiado zisk-emu-check-rollup rollup-leaf-test rollup-negatives-test \
+        z6m_guest_zisk_rollup zisk-rollup-ref zisk-corpus-chiado zisk-corpus-gnosis zisk-emu-check-rollup rollup-leaf-test rollup-negatives-test \
         z6m_prover_zisk zisk-eest zisk-benchmark
 
 # ---- HOST_EXEC (witness-generator node) ----------------------------------
@@ -82,7 +82,7 @@ replay-fixture:
 	 $(BUILD_HOST)/zilk_core/node/cli/z6m_replay_block \
 	   $(FIXTURES)/witness_$$N.json \
 	   $(FIXTURES)/block_$$N.raw.json \
-	   /tmp/z6m_replay_fixture.mdbx | grep -E '^(status|computed|expected)'; \
+	   /tmp/z6m_replay_fixture.mdbx --chain 1 | grep -E '^(status|computed|expected)'; \
 	 rm -f /tmp/z6m_replay_fixture.mdbx*
 
 host-asan:
@@ -168,29 +168,42 @@ zisk-emu-check: z6m_guest_zisk
 # Usage: docs/zisk-docs.md, rollup leaf table.
 ZISK_ROLLUP_BUILD_DIR     ?= prover/guest_zisk/build-rollup
 ZISK_ROLLUP_REF_BUILD_DIR ?= build-zisk-ref-rollup
-ZISK_ROLLUP_CHAIN         ?= chiado
 ZISK_ROLLUP_LOG_DIR       ?=
 CHIADO_SAMPLES    ?=
 CHIADO_FROM       ?=
 CHIADO_TO         ?=
 CHIADO_CORPUS_DIR ?=
+GNOSIS_SAMPLES    ?=
+# Its forged read-only slot reaches the binding check.
+GNOSIS_SAMPLE_BLOCK ?= 49612300
+GNOSIS_FROM       ?=
+GNOSIS_TO         ?=
+GNOSIS_CORPUS_DIR ?=
+# Chain the checks expect: chiado or gnosis.
+ROLLUP_CHAIN        ?= chiado
+ROLLUP_CHAIN_ID     := $(if $(filter chiado,$(ROLLUP_CHAIN)),10200,$(if $(filter gnosis,$(ROLLUP_CHAIN)),100,$(error ROLLUP_CHAIN must be chiado or gnosis, got '$(ROLLUP_CHAIN)')))
+ROLLUP_SAMPLES      ?= $(if $(filter gnosis,$(ROLLUP_CHAIN)),$(GNOSIS_SAMPLES),$(CHIADO_SAMPLES))
+ROLLUP_SAMPLE_BLOCK ?= $(if $(filter gnosis,$(ROLLUP_CHAIN)),$(GNOSIS_SAMPLE_BLOCK),24294613)
 
 z6m_guest_zisk_rollup:
-	$(MAKE) z6m_guest_zisk ZISK_BUILD_DIR=$(ZISK_ROLLUP_BUILD_DIR) Z6M_ROLLUP=ON Z6M_CHAIN=$(ZISK_ROLLUP_CHAIN)
+	$(MAKE) z6m_guest_zisk ZISK_BUILD_DIR=$(ZISK_ROLLUP_BUILD_DIR) Z6M_ROLLUP=ON
 
 zisk-rollup-ref:
 	cmake -DCMAKE_BUILD_TYPE=Release -B $(ZISK_ROLLUP_REF_BUILD_DIR) -G Ninja -S . \
 		-DUSE_HASH_KEY=$(ZISK_USE_HASH_KEY) \
-		-DZ6M_ROLLUP=ON \
-		-DZ6M_CHAIN=$(ZISK_ROLLUP_CHAIN)
+		-DZ6M_ROLLUP=ON -DZ6M_CHAIN=
 	cmake --build $(ZISK_ROLLUP_REF_BUILD_DIR) --target state_transition json_witness_to_flat_bundle -j$$(nproc)
 
 zisk-corpus-chiado: zisk-rollup-ref
 	tools/scripts/chiado_corpus.sh --samples "$(CHIADO_SAMPLES)" --from "$(CHIADO_FROM)" --to "$(CHIADO_TO)" \
 		--out "$(CHIADO_CORPUS_DIR)" --build $(ZISK_ROLLUP_REF_BUILD_DIR)
 
+zisk-corpus-gnosis: zisk-rollup-ref
+	tools/scripts/chiado_corpus.sh --fork gnosis --samples "$(GNOSIS_SAMPLES)" --from "$(GNOSIS_FROM)" --to "$(GNOSIS_TO)" \
+		--out "$(GNOSIS_CORPUS_DIR)" --build $(ZISK_ROLLUP_REF_BUILD_DIR)
+
 zisk-emu-check-rollup: z6m_guest_zisk_rollup zisk-rollup-ref
-	python3 tools/scripts/zisk_execute.py --v1 --elf $(ZISK_ROLLUP_BUILD_DIR)/z6m_guest.elf \
+	python3 tools/scripts/zisk_execute.py --v1 --chain-id $(ROLLUP_CHAIN_ID) --elf $(ZISK_ROLLUP_BUILD_DIR)/z6m_guest.elf \
 		--dir $(BENCH_CORPUS_DIR) --native $(ZISK_ROLLUP_REF_BUILD_DIR)/zilk_core/dev/cli/state_transition \
 		--ziskemu "$(ZISKEMU)" -j $(ZISK_EMU_JOBS) $(if $(ZISK_ROLLUP_LOG_DIR),--log-dir $(ZISK_ROLLUP_LOG_DIR),)
 
@@ -199,7 +212,9 @@ ZISK_DEFAULT_ELF           ?= prover/guest_zisk/build/z6m_guest.elf
 
 rollup-leaf-test: z6m_guest_zisk z6m_guest_zisk_rollup zisk-rollup-ref
 	cmake -S . -B $(ROLLUP_LEAF_TEST_BUILD_DIR) -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
-		-DZILK_ROLLUP_BACKEND=ON -DZILK_ROLLUP_SAMPLES_DIR="$(CHIADO_SAMPLES)" \
+		-DZILK_ROLLUP_BACKEND=ON -DZILK_ROLLUP_SAMPLES_DIR="$(ROLLUP_SAMPLES)" \
+		-DZILK_ROLLUP_CHAIN_ID=$(ROLLUP_CHAIN_ID) -DZILK_ROLLUP_FORK=$(ROLLUP_CHAIN) \
+		-DZILK_ROLLUP_SAMPLE_BLOCK=$(ROLLUP_SAMPLE_BLOCK) \
 		-DZILK_ZISK_LEAF_REQUIRED=ON -DZILK_ZISK_LEAF_ELF="$(abspath $(ZISK_ROLLUP_BUILD_DIR))/z6m_guest.elf" \
 		-DZILK_ZISK_LEAF_NATIVE_DIR="$(abspath $(ZISK_ROLLUP_REF_BUILD_DIR))" -DZILK_ZISK_LEAF_ZISKEMU="$(ZISKEMU)" \
 		-DZILK_ZISK_LEAF_DEFAULT_ELF="$(abspath $(ZISK_DEFAULT_ELF))"
@@ -209,15 +224,16 @@ ROLLUP_NEG_BUILD_DIR ?= build-rollup-negatives
 
 rollup-negatives-test:
 	cmake -S . -B $(ROLLUP_NEG_BUILD_DIR) -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
-		-DZ6M_ROLLUP=ON -DZ6M_CHAIN=$(ZISK_ROLLUP_CHAIN) -DZILK_ROLLUP_SAMPLES_DIR="$(CHIADO_SAMPLES)" \
+		-DZ6M_ROLLUP=ON -DZ6M_CHAIN= -DZILK_ROLLUP_SAMPLES_DIR="$(ROLLUP_SAMPLES)" \
+		-DZILK_ROLLUP_FORK=$(ROLLUP_CHAIN) -DZILK_ROLLUP_SAMPLE_BLOCK=$(ROLLUP_SAMPLE_BLOCK) \
 		-DZILK_ROLLUP_NEGATIVES_REQUIRED=ON
-	cmake --build $(ROLLUP_NEG_BUILD_DIR) --target state_transition json_witness_to_flat_bundle witness_forge
-	ctest --test-dir $(ROLLUP_NEG_BUILD_DIR) -R rollup_witness_negatives --output-on-failure
+	cmake --build $(ROLLUP_NEG_BUILD_DIR) --target state_transition json_witness_to_flat_bundle witness_forge public_values_v1_test
+	ctest --test-dir $(ROLLUP_NEG_BUILD_DIR) -R '^(rollup_witness_negatives|public_values_v1_test)$$' --output-on-failure
 
 # zisk-sdk host; execute needs no key.
 # ZISK_EXECUTOR: emulator, assembly or ziskemu.
 ZISK_PROVER     := prover/prover_zisk/target/release/z6m_prover_zisk
-ZISK_HOST_V1    := $(if $(filter ON,$(Z6M_ROLLUP)),Z6M_ZISK_V1=1,)
+ZISK_HOST_V1    := $(if $(filter ON,$(Z6M_ROLLUP)),Z6M_ZISK_V1=1 Z6M_ZISK_V1_CHAIN_ID=$(ROLLUP_CHAIN_ID),)
 ZISK_EXECUTOR   ?= emulator
 ZISK_EEST_FLAGS ?=
 z6m_prover_zisk: z6m_guest_zisk

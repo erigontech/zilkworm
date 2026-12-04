@@ -2,7 +2,7 @@
 # Copyright 2026 The Zilkworm Authors
 # SPDX-License-Identifier: Apache-2.0
 
-# Chiado rollup leaf: ziskemu on the rollup ELF, writes the 256-byte v1 stream.
+# Rollup leaf (Chiado 10200, Gnosis 100): ziskemu on the rollup ELF, writes the 256-byte v1 stream.
 set -eu
 
 die() { echo "z6m_zisk_leaf: $1" >&2; exit "${2:-1}"; }
@@ -19,7 +19,10 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-[ "$chain" = 10200 ] || die "unsupported chain id '$chain' (only 10200, Chiado)" 2
+case "$chain" in
+    10200|100) ;;
+    *) die "unsupported chain id '$chain' (10200 Chiado, 100 Gnosis)" 2 ;;
+esac
 [ -n "$mfbd" ] && [ -n "$out" ] || die "--mfbd and --out are required" 2
 [ -n "$elf" ] || die "no guest ELF: pass --elf or set Z6M_ZISK_ELF" 2
 [ -f "$elf" ] || die "guest ELF not found: $elf" 2
@@ -66,10 +69,16 @@ if cmp -s -n 256 "$out.tmp.$$" /dev/zero; then
     rm -f "$out.tmp.$$"
     die "all-zero stream: the guest committed nothing (run failed or rejected)"
 fi
+want="31564e47"
+i=0
+while [ "$i" -lt 8 ]; do
+    want="$want$(printf '%02x' $(( (chain >> (8 * i)) & 255 )))"
+    i=$((i + 1))
+done
 magic=$(od -An -v -tx1 -N12 "$out.tmp.$$" | tr -d ' \n')
-if [ "$magic" != 31564e47d827000000000000 ]; then
+if [ "$magic" != "$want" ]; then
     rm -f "$out.tmp.$$"
-    die "not a v1 Chiado stream (schema magic and chain id 10200 expected): wrong guest ELF?"
+    die "not a v1 stream for chain $chain (schema magic and chain id expected): wrong guest ELF or chain?"
 fi
 mv "$out.tmp.$$" "$out"
 steps=$(sed -n 's/^process_rom() steps=\([0-9][0-9]*\).*/\1/p' "$emu_log" | tail -n 1)

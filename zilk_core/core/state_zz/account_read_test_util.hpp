@@ -752,6 +752,16 @@ inline std::vector<uint8_t> wrap_mfbd(const std::vector<uint8_t>& flat_bundle) {
     return env;
 }
 
+/// Rollup accepts only chiado and gnosis.
+inline const char* bundle_network_label(const char* network) {
+#ifdef Z6M_ROLLUP
+    (void)network;
+    return "chiado";
+#else
+    return network;
+#endif
+}
+
 /// Seals `chain` + `witness` into a single-block MFBD envelope, committing the four
 /// post-execution header fields learned from `sr`. This is the block a producer would
 /// publish for the execution `sr` observed — honest or spoofed.
@@ -770,7 +780,7 @@ inline std::vector<uint8_t> make_envelope(const ChainSetup& chain, const ShadowR
     std::vector<uint8_t> flat = build_flat_bundle(
         ByteView{chain.genesis_rlp.data(), chain.genesis_rlp.size()},
         std::span<const ByteView>{brlps},
-        /*ancestors_rlp=*/ByteView{}, blob, nodestore, network);
+        /*ancestors_rlp=*/ByteView{}, blob, nodestore, bundle_network_label(network));
     if (flat.empty()) return {};
     return wrap_mfbd(flat);
 }

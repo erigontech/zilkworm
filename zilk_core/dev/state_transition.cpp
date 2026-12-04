@@ -47,14 +47,22 @@
 #include <zilk_core/dev/check_root_hashstate.hpp>      // check_root_hashstate gather overload
 #endif
 
-#if defined(Z6M_ROLLUP) && !defined(Z6M_CHAIN)
-#error "Z6M_ROLLUP requires Z6M_CHAIN"
+#if defined(Z6M_ROLLUP) && defined(Z6M_CHAIN)
+#error "Z6M_ROLLUP takes the chain from the input"
 #endif
 
 namespace silkworm::cmd::state_transition {
 
 using silkworm::protocol::Blockchain;
 using silkworm::protocol::kMaxRlpBlockSize;
+
+#ifdef Z6M_ROLLUP
+const ChainConfig* rollup_chain_config(std::string_view network) noexcept {
+    if (network == "chiado") return &kChiadoConfig;
+    if (network == "gnosis") return &kGnosisConfig;
+    return nullptr;
+}
+#endif
 
 StateTransition::StateTransition(std::span<uint8_t> envelope) noexcept
     : envelope_{envelope} {
@@ -123,17 +131,21 @@ std::pair<uint64_t, bool> StateTransition::run_one_bundle(::zilkworm::FlatBundle
         bundle.direct.insert_header(h);
     }
 
-#ifdef Z6M_CHAIN
+#if defined(Z6M_ROLLUP)
+    const ChainConfig* const chain_cfg = rollup_chain_config(bundle.network);
+#elif defined(Z6M_CHAIN)
     const auto cfg_it = test::kNetworkConfig.find(Z6M_CHAIN);
+    const ChainConfig* const chain_cfg = cfg_it == test::kNetworkConfig.end() ? nullptr : &cfg_it->second;
 #else
     const auto cfg_it = test::kNetworkConfig.find(std::string{bundle.network});
+    const ChainConfig* const chain_cfg = cfg_it == test::kNetworkConfig.end() ? nullptr : &cfg_it->second;
 #endif
-    if (cfg_it == test::kNetworkConfig.end()) [[unlikely]] {
+    if (chain_cfg == nullptr) [[unlikely]] {
         sys_println("ERROR: unknown network in flat bundle");
         failed_ = true;
         return {0, false};
     }
-    chain_id_ = cfg_it->second.chain_id;
+    chain_id_ = chain_cfg->chain_id;
 #ifdef Z6M_ROLLUP
     if (bundle.block_rlps.size() != 1) [[unlikely]] {
         sys_println("ERROR: rollup bundle must hold exactly one block");
@@ -150,7 +162,7 @@ std::pair<uint64_t, bool> StateTransition::run_one_bundle(::zilkworm::FlatBundle
 #endif
     bundle.direct.set_multi_block(bundle.block_rlps.size() > 1);
     bundle.direct.require_block_hash_headers(!bundle.engine_records.empty());
-    Blockchain blockchain{bundle.direct, cfg_it->second, bundle.genesis};
+    Blockchain blockchain{bundle.direct, *chain_cfg, bundle.genesis};
     const bool headers_valid = witness_headers_valid(bundle);
     uint64_t cumulative_gas = 0;
     bool first_root_check = true;
@@ -185,7 +197,7 @@ std::pair<uint64_t, bool> StateTransition::run_one_bundle(::zilkworm::FlatBundle
             return {0, false};
         }
         // Only after decode: the fork gate needs the block's number/timestamp.
-        if (bundle.block_rlps[i].size() > kMaxRlpBlockSize && cfg_it->second.revision(block.header.number, block.header.timestamp) >= EVMC_OSAKA) {
+        if (bundle.block_rlps[i].size() > kMaxRlpBlockSize && chain_cfg->revision(block.header.number, block.header.timestamp) >= EVMC_OSAKA) {
             if (expect_invalid) {
                 sys_println(("block " + std::to_string(i) + " rejected as expected: size").c_str());
                 continue;
@@ -256,7 +268,7 @@ std::pair<uint64_t, bool> StateTransition::run_one_bundle(::zilkworm::FlatBundle
             return {0, false};
         }
         // The post-state root walks the witness trie, so a block is accepted only after it.
-        const evmc_revision rev = cfg_it->second.revision(block.header.number, block.header.timestamp);
+        const evmc_revision rev = chain_cfg->revision(block.header.number, block.header.timestamp);
         const bool was_anchored = pre_root_set_;
         const bool root_ok = first_root_check
                                  ? check_root(bundle.direct, block.header, rev)

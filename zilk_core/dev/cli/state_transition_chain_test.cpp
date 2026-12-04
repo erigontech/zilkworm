@@ -33,6 +33,9 @@ using namespace zilkworm::test_util;
 using silkworm::ByteView;
 using silkworm::Bytes;
 using silkworm::cmd::state_transition::StateTransition;
+#ifdef Z6M_ROLLUP
+using silkworm::cmd::state_transition::rollup_chain_config;
+#endif
 
 namespace {
 
@@ -122,7 +125,7 @@ std::vector<uint8_t> bundle(const Bytes& parent_rlp, std::initializer_list<ByteV
                             const Prestate& pre, std::span<const uint8_t> flags = {}) {
     std::vector<uint8_t> flat = build_flat_bundle(
         ByteView{parent_rlp}, std::span<const ByteView>{blocks.begin(), blocks.size()},
-        /*ancestors_rlp=*/ByteView{}, pre.blob, pre.nodestore, "Shanghai", flags);
+        /*ancestors_rlp=*/ByteView{}, pre.blob, pre.nodestore, bundle_network_label("Shanghai"), flags);
     REQUIRE_FALSE(flat.empty());
     return flat;
 }
@@ -412,6 +415,43 @@ TEST_CASE("a failed run reports no success, and all zero in rollup",
     }
 }
 
+TEST_CASE("a Gnosis bundle crossing the Balancer time fails with all zero in rollup",
+          "[state_transition][public_output][gnosis][soundness]") {
+    const silkworm::ChainConfig& cfg = silkworm::kGnosisConfig;
+    REQUIRE(cfg.gnosis.has_value());
+    REQUIRE(cfg.gnosis->balancer_time.has_value());
+    const uint64_t balancer = *cfg.gnosis->balancer_time;
+    const Chain c = make_chain_ab();
+    const auto run_at = [&](uint64_t parent_time, uint64_t time) {
+        silkworm::Block parent = c.genesis;
+        parent.header.timestamp = parent_time;
+        parent.header.blob_gas_used = 0;
+        parent.header.excess_blob_gas = 0;
+        parent.header.parent_beacon_block_root = evmc::bytes32{};
+        parent.header.requests_hash = evmc::bytes32{};
+        silkworm::Block blk = c.a;
+        blk.header.parent_hash = parent.header.hash();
+        blk.header.timestamp = time;
+        blk.header.base_fee_per_gas = silkworm::protocol::expected_base_fee_per_gas(parent.header);
+        blk.header.blob_gas_used = 0;
+        blk.header.excess_blob_gas = silkworm::protocol::calc_excess_blob_gas(blk.header, parent.header, cfg);
+        blk.header.parent_beacon_block_root = evmc::bytes32{};
+        blk.header.requests_hash = evmc::bytes32{};
+        const Bytes parent_rlp = encode(parent);
+        const Bytes blk_rlp = encode(blk);
+        const std::array<ByteView, 1> blocks{ByteView{blk_rlp}};
+        return run(envelope({build_flat_bundle(ByteView{parent_rlp}, blocks, ByteView{}, c.pre_a.blob,
+                                               c.pre_a.nodestore, "gnosis")}));
+    };
+    const Outcome crossing = run_at(balancer - 5, balancer);
+    CHECK(crossing.failed);
+    CHECK(failure_output(crossing.r));
+    CHECK(crossing.log.find("kGnosisBalancerRewrite") != std::string::npos);
+    // Control: same headers after the boundary.
+    const Outcome after = run_at(balancer, balancer + 5);
+    CHECK(after.log.find("kGnosisBalancerRewrite") == std::string::npos);
+}
+
 #ifdef Z6M_ROLLUP
 namespace {
 
@@ -483,6 +523,52 @@ TEST_CASE("the rollup build rejects what it does not prove",
         CHECK(o.failed);
         CHECK(failure_output(o.r));
         CHECK(o.log.find("parent header does not match") != std::string::npos);
+    }
+}
+#endif
+
+#ifdef Z6M_ROLLUP
+namespace {
+
+Outcome run_labelled(const Chain& c, std::string_view network) {
+    const std::array<ByteView, 1> blocks{ByteView{c.a_rlp}};
+    return run(envelope({build_flat_bundle(ByteView{c.genesis_rlp}, blocks, ByteView{}, c.pre_a.blob,
+                                           c.pre_a.nodestore, network)}));
+}
+
+}  // namespace
+
+TEST_CASE("the rollup build takes the chain from the input and allows only Chiado and Gnosis",
+          "[state_transition][public_output][soundness]") {
+    const auto* chiado = rollup_chain_config("chiado");
+    REQUIRE(chiado != nullptr);
+    CHECK(chiado->chain_id == 10200);
+    const auto* gnosis = rollup_chain_config("gnosis");
+    REQUIRE(gnosis != nullptr);
+    CHECK(gnosis->chain_id == 100);
+    for (const char* name : {"Mainnet", "mainnet", "Sepolia", "sepolia", "Chiado", "Gnosis", "Shanghai",
+                             "Cancun", "NoSuchNetwork", "chiado ", "gnosis\n", ""}) {
+        CHECK(rollup_chain_config(name) == nullptr);
+    }
+
+    const Chain c = make_chain_ab();
+    for (const char* name : {"Mainnet", "Hoodi", "NoSuchNetwork", "Chiado"}) {
+        DYNAMIC_SECTION("rejected: " << name) {
+            const Outcome o = run_labelled(c, name);
+            CHECK(o.failed);
+            CHECK(failure_output(o.r));
+            CHECK(o.r.gas_used == StateTransition::kRunFailure);
+            CHECK(o.log.find("unknown network in flat bundle") != std::string::npos);
+        }
+    }
+    // Fake chain: past the gate, fails validation.
+    for (const char* name : {"chiado", "gnosis"}) {
+        DYNAMIC_SECTION("past the network gate: " << name) {
+            const Outcome o = run_labelled(c, name);
+            CHECK(o.failed);
+            CHECK(failure_output(o.r));
+            CHECK(o.log.find("unknown network in flat bundle") == std::string::npos);
+        }
     }
 }
 #endif

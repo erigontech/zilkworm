@@ -14,7 +14,7 @@ PROBE=${CHIADO_PROBE:-}
 RPC=${CHIADO_RPC:-http://127.0.0.1:8545}
 OUT=""
 FROM=""; TO=""; LIST=""
-FETCH=0; JOBS=8; FETCH_JOBS=2; KEEP=0; CHECK=0
+FETCH=0; JOBS=8; FETCH_JOBS=2; KEEP=0; CHECK=0; FORK=chiado
 
 usage() {
     cat <<'USAGE'
@@ -31,6 +31,7 @@ Usage: chiado_replay.sh --samples DIR (--from A --to B | --list FILE) [options]
   --jobs N          concurrent replays (default 8)
   --out DIR         run dir (default <repo>/temp/chiado_replay/<timestamp>)
   --check-result    run with --result-json and compare the public fields with block.json (status CHECK_FAIL)
+  --fork NAME       chain name written into each witness: chiado (default) or gnosis
   --keep-going      keep launching blocks after the first non-PASS (default: stop)
 Status: PASS CHECK_FAIL FAIL SKIP CONVERT_ERROR MISSING NOTRUN. Exit 0 only if all PASS.
 USAGE
@@ -41,7 +42,7 @@ need_val() { [ $# -ge 2 ] || die "$1 needs a value"; }
 
 # worker mode, one block per call
 if [ "${1:-}" = "--worker" ]; then
-    n=$2; OUT=$CR_OUT; SAMPLES=$CR_SAMPLES; BUILD=$CR_BUILD; KEEP=$CR_KEEP; CHECK=$CR_CHECK
+    n=$2; OUT=$CR_OUT; SAMPLES=$CR_SAMPLES; BUILD=$CR_BUILD; KEEP=$CR_KEEP; CHECK=$CR_CHECK; FORK=$CR_FORK
     d=$OUT/$n; mkdir -p "$d"
     w=$SAMPLES/$n/witness.json
     st=PASS; rc=0; txs=-; wd=-; btx=-; bl=-
@@ -59,7 +60,7 @@ if [ "${1:-}" = "--worker" ]; then
     elif [ -e "$OUT/.stop" ]; then
         st=NOTRUN; rc=-
     else
-        jq -c '. + {fork: "chiado"}' "$w" > "$d/witness.json"
+        jq -c --arg fork "$FORK" '. + {fork: $fork}' "$w" > "$d/witness.json"
         set +e
         "$BUILD/zilk_core/dev/cli/json_witness_to_flat_bundle" < "$d/witness.json" \
             > "$d/witness.mfbd" 2> "$d/convert.log"
@@ -81,7 +82,7 @@ if [ "${1:-}" = "--worker" ]; then
             if [ "$CHECK" = 1 ]; then
                 grep -m1 '^{"success"' "$d/state_transition.log" > "$d/result.json" || : > "$d/result.json"
                 if [ "$st" = PASS ] && ! python3 -I "$(dirname "$(readlink -f "$0")")/check_result.py" \
-                        "$SAMPLES" "$n" "$d/result.json" > "$d/check.log" 2>&1; then
+                        "$SAMPLES" "$n" "$d/result.json" "$([ "$FORK" = gnosis ] && echo 100 || echo 10200)" > "$d/check.log" 2>&1; then
                     st=CHECK_FAIL; cp "$d/check.log" "$d/state_transition.log"
                 fi
             fi
@@ -111,6 +112,7 @@ while [ $# -gt 0 ]; do
         --fetch-jobs) need_val "$@"; FETCH_JOBS=$2; shift 2 ;;
         --fetch) FETCH=1; shift ;;
         --check-result) CHECK=1; shift ;;
+        --fork) need_val "$@"; FORK=$2; shift 2 ;;
         --keep-going) KEEP=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; die "unknown argument: $1" ;;
@@ -125,6 +127,7 @@ done
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || die "--jobs must be a positive integer"
 [[ "$FETCH_JOBS" =~ ^[1-9][0-9]*$ ]] || die "--fetch-jobs must be a positive integer"
 [ -n "$SAMPLES" ] || { usage >&2; die "--samples is required"; }
+case "$FORK" in chiado|gnosis) ;; *) die "--fork must be chiado or gnosis, got $FORK" ;; esac
 [ -d "$SAMPLES" ] || die "samples dir not found: $SAMPLES"
 [ "$FETCH" = 0 ] || [ -x "$PROBE" ] || die "--fetch needs an executable --probe script"
 
@@ -161,7 +164,7 @@ if [ "$FETCH" = 1 ]; then
 fi
 
 OUT=$(cd "$OUT" && pwd); SAMPLES=$(cd "$SAMPLES" && pwd); BUILD=$(cd "$BUILD" && pwd)
-export CR_OUT=$OUT CR_SAMPLES=$SAMPLES CR_BUILD=$BUILD CR_KEEP=$KEEP CR_CHECK=$CHECK
+export CR_OUT=$OUT CR_SAMPLES=$SAMPLES CR_BUILD=$BUILD CR_KEEP=$KEEP CR_CHECK=$CHECK CR_FORK=$FORK
 echo "$BLOCKS" | xargs -r -P "$JOBS" -I{} "$(readlink -f "$0")" --worker {}
 
 printf 'block\tstatus\texit\ttxs\twithdrawals\tblob_txs\tblobs\tseconds\n' > "$OUT/results.tsv"

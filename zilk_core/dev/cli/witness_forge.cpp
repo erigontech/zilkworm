@@ -1,7 +1,7 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Test tool: forges a Chiado witness JSON on stdin (modes in rollup_witness_negatives_test.sh).
+// Test tool: forges a witness JSON on stdin (modes in rollup_witness_negatives_test.sh).
 
 #include <bit>
 #include <cstdint>

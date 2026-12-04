@@ -36,7 +36,7 @@ endif()
 # QEMU_DEBUG flag — propagates to zilk_core via add_subdirectory
 option(QEMU_DEBUG "Enable QEMU debug mode" OFF)
 
-set(Z6M_CHAIN "" CACHE STRING "Chain config to compile in; the network named by an MFBD input is then ignored")
+set(Z6M_CHAIN "" CACHE STRING "Chain config to compile in (not with Z6M_ROLLUP); the network named by an MFBD input is then ignored")
 if(Z6M_CHAIN)
   add_compile_definitions(Z6M_CHAIN="${Z6M_CHAIN}")
 endif()

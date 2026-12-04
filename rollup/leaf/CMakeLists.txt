@@ -11,6 +11,9 @@ target_link_libraries(z6m_fake_leaf PRIVATE zilk_rollup_leaf)
 if(BUILD_TESTING)
   set(ZILK_ROLLUP_SAMPLES_DIR "" CACHE PATH
       "Directory of L4-style witness samples <n>/{block,raw_block,witness_raw,witness}.json for the rollup tests")
+  set(ZILK_ROLLUP_CHAIN_ID 10200 CACHE STRING "Chain id of the rollup leaf under test: 10200 (Chiado) or 100 (Gnosis)")
+  set(ZILK_ROLLUP_FORK chiado CACHE STRING "Chain name (witness fork) of the rollup leaf under test")
+  set(ZILK_ROLLUP_SAMPLE_BLOCK 24294613 CACHE STRING "Sample block the rollup leaf and negative tests run")
   add_executable(rollup_leaf.tests tests/leaf_test.cpp)
   target_link_libraries(rollup_leaf.tests PRIVATE zilk_rollup_leaf Catch2::Catch2WithMain)
   target_compile_definitions(
@@ -34,7 +37,7 @@ if(BUILD_TESTING)
   add_test(NAME rollup_zisk_leaf.test COMMAND ${CMAKE_COMMAND} -E env "ZISKEMU=${ZILK_ZISK_LEAF_ZISKEMU}"
            "DEFAULT_ELF=${ZILK_ZISK_LEAF_DEFAULT_ELF}"
            sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/zisk_leaf_test.sh ${CMAKE_CURRENT_SOURCE_DIR}/z6m_zisk_leaf.sh
-           "${ZILK_ZISK_LEAF_ELF}" "${ZILK_ZISK_LEAF_NATIVE_DIR}" "${ZILK_ROLLUP_SAMPLES_DIR}" 24294613
-           ${CMAKE_CURRENT_BINARY_DIR}/test_tmp/zisk_leaf ${_leaf_required})
+           "${ZILK_ZISK_LEAF_ELF}" "${ZILK_ZISK_LEAF_NATIVE_DIR}" "${ZILK_ROLLUP_SAMPLES_DIR}" ${ZILK_ROLLUP_SAMPLE_BLOCK}
+           ${CMAKE_CURRENT_BINARY_DIR}/test_tmp/zisk_leaf ${_leaf_required} ${ZILK_ROLLUP_CHAIN_ID} ${ZILK_ROLLUP_FORK})
   set_tests_properties(rollup_zisk_leaf.test PROPERTIES SKIP_RETURN_CODE 77)
 endif()

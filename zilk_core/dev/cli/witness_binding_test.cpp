@@ -1676,7 +1676,7 @@ Outcome run_guest(const Sealed& s, const Prestate& ps, std::span<const silkworm:
     const std::array<ByteView, 1> blocks{ByteView{block_rlp}};
     const std::vector<uint8_t> flat =
         build_flat_bundle(ByteView{s.chain.genesis_rlp}, std::span<const ByteView>{blocks}, ByteView{ancestors_rlp},
-                          ps.blob, ps.nodestore, s.network);
+                          ps.blob, ps.nodestore, bundle_network_label(s.network));
     REQUIRE_FALSE(flat.empty());
     return run_envelope(wrap_mfbd(flat));
 }

@@ -55,7 +55,8 @@ get_filename_component(Z6M_REPO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOL
 add_executable(public_values_v1_test "public_values_v1_test.cpp")
 target_link_libraries(public_values_v1_test PRIVATE ${ZILK_CLI_TRIE_LIBS})
 target_compile_definitions(public_values_v1_test PRIVATE
-    Z6M_PUBLIC_VALUES_VECTOR="${Z6M_REPO_DIR}/rollup/vectors/public_values_v1.json")
+    Z6M_PUBLIC_VALUES_VECTOR="${Z6M_REPO_DIR}/rollup/vectors/public_values_v1.json"
+    Z6M_PUBLIC_VALUES_VECTOR_GNOSIS="${Z6M_REPO_DIR}/rollup/vectors/public_values_v1_gnosis.json")
 if(BUILD_TESTING)
     add_test(NAME public_values_v1_test COMMAND public_values_v1_test)
 endif()
@@ -66,6 +67,8 @@ if(Z6M_ROLLUP AND BUILD_TESTING)
     target_link_libraries(witness_forge PRIVATE ${ZILK_CLI_TRIE_LIBS})
     set(ZILK_ROLLUP_SAMPLES_DIR "" CACHE PATH
         "Directory of L4-style witness samples <n>/{block,raw_block,witness_raw,witness}.json for the rollup tests")
+    set(ZILK_ROLLUP_FORK chiado CACHE STRING "Chain name (witness fork) of the rollup leaf under test")
+    set(ZILK_ROLLUP_SAMPLE_BLOCK 24294613 CACHE STRING "Sample block the rollup leaf and negative tests run")
     option(ZILK_ROLLUP_NEGATIVES_REQUIRED "Fail rollup_witness_negatives instead of skipping when inputs are missing" OFF)
     set(_neg_required 0)
     if(ZILK_ROLLUP_NEGATIVES_REQUIRED)
@@ -74,8 +77,8 @@ if(Z6M_ROLLUP AND BUILD_TESTING)
     add_test(NAME rollup_witness_negatives
              COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/rollup_witness_negatives_test.sh
                      $<TARGET_FILE:state_transition> $<TARGET_FILE:json_witness_to_flat_bundle>
-                     $<TARGET_FILE:witness_forge> "${ZILK_ROLLUP_SAMPLES_DIR}" 24294613
-                     ${CMAKE_CURRENT_BINARY_DIR}/rollup_negatives ${_neg_required})
+                     $<TARGET_FILE:witness_forge> "${ZILK_ROLLUP_SAMPLES_DIR}" ${ZILK_ROLLUP_SAMPLE_BLOCK}
+                     ${CMAKE_CURRENT_BINARY_DIR}/rollup_negatives ${_neg_required} ${ZILK_ROLLUP_FORK})
     set_tests_properties(rollup_witness_negatives PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
