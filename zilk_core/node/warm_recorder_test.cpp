@@ -397,7 +397,7 @@ TEST_CASE("warmrec flag: no recorder and no VALID object unless --warm-record", 
     CHECK(std::filesystem::exists(dir.path / "keys.wrec"));  // dumped at the clean stop
 }
 
-TEST_CASE("warmrec stop and destroy while other threads note is safe", "[node][warmrec]") {
+TEST_CASE("warmrec stop and destroy while other threads note and miss is safe", "[node][warmrec]") {
     TempDb tmp{"wr_race"};
     TempDir dir;
     auto db = open_db(tmp);
@@ -407,9 +407,11 @@ TEST_CASE("warmrec stop and destroy while other threads note is safe", "[node][w
     for (int t = 0; t < kThreads; ++t) {
         note.emplace_back([&, t] {
             for (uint64_t i = 0; go.load(std::memory_order_relaxed); ++i) {
-                warm_note_account(addr(static_cast<uint64_t>(t) * 4096 + (i & 4095) + 1));
+                const auto a = addr(static_cast<uint64_t>(t) * 4096 + (i & 4095) + 1);
+                warm_note_account(a);
                 warm_note_slot(addr(1), word(i));
                 warm_note_code(word(i + 1), 64);
+                warm_miss(WarmKey::account(a));
                 if ((i & 255) == 0) WarmRecorder::flush_this_thread();
             }
             WarmRecorder::flush_this_thread();  // the thread-exit flush races the same way
@@ -425,6 +427,28 @@ TEST_CASE("warmrec stop and destroy while other threads note is safe", "[node][w
     go.store(false, std::memory_order_relaxed);
     for (auto& th : note) th.join();
     CHECK(g_warm_rec.load() == nullptr);
+}
+
+TEST_CASE("warmrec misses reach the meters at the batched flush", "[node][warmrec]") {
+    TempDb tmp{"wr_missflush"};
+    TempDir dir;
+    auto db = open_db(tmp);
+    fill(*db, 40, 0);
+    {
+        WarmRecorder r{*db, cfg_at(dir.path)};
+        r.start(false);
+        read_keys(*db, 40, 0, 1);  // plan: addr 1..40 are hit_ members
+        REQUIRE(r.stop().ok);
+    }
+    WarmRecorder r{*db, cfg_at(dir.path)};
+    REQUIRE(r.start(false).ok);
+    for (int i = 0; i < 5; ++i) warm_miss(WarmKey::account(addr(1)));   // planned
+    warm_miss(WarmKey::account(addr(99)));                             // not planned
+    CHECK(r.json().find("\"rd\":0,") != std::string::npos);  // batched: nothing counted yet
+    WarmRecorder::flush_this_thread();
+    CHECK(r.json().find("\"rd\":6,\"rec\":5,\"warm\":0") != std::string::npos);
+    CHECK(r.json().find("\"rd\":0,") != std::string::npos);  // per line, reset by json()
+    (void)r.stop();
 }
 
 #endif  // HOST_EXEC
