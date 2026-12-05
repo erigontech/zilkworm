@@ -30,6 +30,7 @@
 #include <zilk_core/core/trie_zz/mpt.hpp>
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/core/types_zz/account.hpp>
+#include <zilk_core/node/absence_filter.hpp>
 #include <zilk_core/node/db_trace.hpp>  // --db-trace role 14
 #include <zilk_core/node/bal.hpp>
 #include <zilk_core/node/collecting_node_sink.hpp>
@@ -769,6 +770,13 @@ Result<DiffReport> apply_diff_set(HostDb& db, const bal::DiffSet& ds, unsigned w
             // encoding.
             if (auto r = db.put_storage(*txn, addr, slot, value); !r) return std::unexpected(r.error());
             if (evmc::is_zero(value)) ++rep.slots_gone; else ++rep.slots;
+        }
+        // A filter live in this process (--catchup-erigon) must know every key
+        // this range writes: an unwritten insert would answer "absent" later.
+        if (const auto af = db.absent_filter()) {
+            for (const auto& [h, code] : new_codes) af->insert_code(h);
+            for (const auto& [addr, row] : final_rows) af->insert_account(addr);
+            for (const auto& [addr, slot, value] : new_slots) af->insert_slot(addr, slot);
         }
         phase("flat", rep.accounts + rep.accounts_gone + rep.slots + rep.slots_gone);
 
