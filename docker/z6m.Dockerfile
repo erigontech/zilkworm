@@ -114,8 +114,9 @@ COPY --from=guest-check /out/z6m_guest.elf prover/guest_zisk/build/z6m_guest.elf
 WORKDIR /src/prover/prover_zisk
 RUN j=$([ "$JOBS" -gt 0 ] && echo "$JOBS" || nproc) \
     && CUDA_ARCHS=$(echo "$CUDA_ARCHS" | tr ';' ',') Z6M_STATIC_LIBSTDCXX=1 \
-       cargo build --release --locked -j"$j" --no-default-features --features gpu,resident 2>&1 | tee /tmp/build.log \
-    && grep -q 'STARKS compiled with GPU support' /tmp/build.log \
+       cargo build --release --locked -j"$j" --no-default-features --features gpu,resident \
+    && cat target/release/build/proofman-starks-lib-c-*/output | grep 'STARKS compiled' \
+    && grep -q 'STARKS compiled with GPU support' target/release/build/proofman-starks-lib-c-*/output \
     && mkdir -p /out/bin && cp target/release/z6m_prover_zisk /out/bin/
 
 FROM scratch AS zisk-payload-bake

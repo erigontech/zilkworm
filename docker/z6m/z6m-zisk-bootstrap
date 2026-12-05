@@ -25,6 +25,8 @@ mkdir -p "$B/src/prover/guest_zisk/build" && cp "$Z6M_ZISK_ELF" "$B/src/prover/g
 cd "$B/src/prover/prover_zisk"
 CUDA_ARCHS=$CUDA_ARCHS Z6M_STATIC_LIBSTDCXX=1 cargo build --release --locked --no-default-features --features gpu,resident \
   2>&1 | tee "$B/build.log"
+# cargo hides registry build-script warnings: read the flavor from the build output
+cat target/release/build/proofman-starks-lib-c-*/output >> "$B/build.log"
 grep -q 'STARKS compiled with GPU support' "$B/build.log" || z6m_die "z6m_prover_zisk was not built with GPU support (see $B/build.log)"
 install -m 0755 target/release/z6m_prover_zisk "$PROVER_ZISK.tmp" && mv "$PROVER_ZISK.tmp" "$PROVER_ZISK"
 rm -rf "$B/src/prover/prover_zisk/target" "$ZW/src/target/release/build" "$ZW/src/target/release/deps"
