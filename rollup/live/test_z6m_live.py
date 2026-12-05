@@ -1276,6 +1276,18 @@ class TestModeTest(ZiskBase):
         loop.drop_range(job, "terminal moved")
         self.assertTrue(loop.need_anchor)
 
+    def test_restart_records_the_blocks_since_the_last_run(self):
+        loop = self.tloop()
+        (loop.live / "status.json").write_text(json.dumps({"mode": "test", "provenHead": 40, "rangeVerifier": "0x" + "11" * 20}))
+        loop.restart_skip()
+        self.anchor(loop, 52)
+        sk = [e for e in loop.emitted if e["status"] == "skipped"]
+        self.assertEqual((sk[0]["from"], sk[0]["to"], sk[0]["reason"], sk[0]["oldContract"]), (41, 50, "restart", "0x" + "11" * 20))
+        strict = self.tloop()
+        (strict.live / "status.json").write_text(json.dumps({"provenHead": 40}))
+        strict.restart_skip()
+        self.assertIsNone(strict.jump_info)
+
     def test_restart_does_not_resume_the_old_deployment(self):
         loop = self.tloop()
         (loop.live / "deployment.json").write_text(json.dumps({"chainId": 31337, "rangeVerifier": "0x" + "11" * 20}))

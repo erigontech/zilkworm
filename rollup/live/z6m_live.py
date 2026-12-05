@@ -1542,6 +1542,20 @@ class Loop:
             return False
         self.need_anchor, self.last_error = False, None
         self.proven_head, self.anchored_at = self.terminal, time.time()
+        self.record_skip()
+        return True
+
+    def restart_skip(self):
+        """A restart leaves the blocks after the previous run's proven head unproved."""
+        try:
+            st = json.loads((self.live / "status.json").read_text())
+        except (OSError, ValueError):
+            return
+        if st.get("mode") == "test" and as_int(st.get("provenHead")) is not None:
+            self.jump_info = {"reason": "restart", "provenHead": as_int(st["provenHead"]), "settledTerminal": None,
+                              "oldContract": st.get("rangeVerifier")}
+
+    def record_skip(self):
         info, self.jump_info = self.jump_info, None
         if info:
             last = info["provenHead"] if info["provenHead"] is not None else info["settledTerminal"]
@@ -1551,7 +1565,6 @@ class Loop:
                             anchor=self.terminal, contract=self.rv, oldContract=info["oldContract"], jumps=self.jumps,
                             message="test mode: %s; re-anchored at %d" % (info["reason"], self.terminal),
                             **({"from": f, "to": self.terminal} if gap else {}))
-        return True
 
     def check_lag(self, now):
         if self.tip is None or self.proven_head is None or self.need_anchor:
@@ -1753,10 +1766,11 @@ class Loop:
         self.loop_event("started", message="chain %s (%d), settle depth %d, range %d, max wait %d s, witness source %s, backend %s" % (
             self.a.chain, self.a.chain_id, self.a.settle_depth, self.a.range_size, self.a.settle_max_wait_s,
             self.a.witness_source, self.a.backend), elfSha256=self.elf_sha)
+        if self.test:
+            self.restart_skip()
+            self.retire_deployment()
         threading.Thread(target=self.head_poller, daemon=True).start()
         threading.Thread(target=self.heartbeat, daemon=True).start()
-        if self.test:
-            self.retire_deployment()
         deployed = False
         while not self.stop and not deployed:
             try:
@@ -1779,6 +1793,8 @@ class Loop:
         self.anchored_at = time.time()
         self.loop_event("started", message="%s at terminal %d on %s" % (
             "test mode (gaps allowed): anchored" if self.test else "resumed", self.terminal, self.rv))
+        if self.test:
+            self.record_skip()
         while not self.stop:
             now = time.time()
             if self.need_anchor:

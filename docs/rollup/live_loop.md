@@ -190,7 +190,7 @@ Event fields (version 1): `v`, `ts`, `stage`, `status`, `backend`. Range lines a
 
 | Case | Behaviour |
 |---|---|
-| Start, including a restart | `deployment.json` is moved to `live/old/` and a fresh contract is anchored at the head minus the settle depth; no old range is resumed |
+| Start, including a restart | `deployment.json` is moved to `live/old/` and a fresh contract is anchored at the head minus the settle depth; no old range is resumed. When the previous `status.json` was written in test mode, a `loop skipped` event with reason `restart` covers its proven head + 1 to the new anchor |
 | Proven lag above `--test-max-lag` (default 30 blocks) | The open job is killed, the pending range and cached blocks are dropped, `deployment.json` is moved aside and a fresh contract is anchored at the head. Not checked for `test-max-lag x blockTime` seconds after an anchor |
 | Block, range or settle failure, dropped range, halted settlement | The failure events are written as usual, then the same jump; nothing is retried |
 | After each jump | One `loop skipped` event: `from`, `to` (the blocks left without a proof, up to the new anchor), `blocks`, `reason`, `anchor`, `contract`, `oldContract`, `jumps`; `from` and `to` are absent when no block was left out |
