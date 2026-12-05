@@ -40,7 +40,7 @@ uint64_t witness_items(const prove::v1::ExecutionWitness& w) {
 }
 }  // namespace
 
-std::shared_ptr<Session> SessionStore::create(std::string id) {
+std::shared_ptr<Session> SessionStore::create(std::string id, const void* owner) {
   std::lock_guard<std::mutex> g(mu_);
   if (order_.size() >= max_) {
     auto it = order_.begin();
@@ -54,6 +54,7 @@ std::shared_ptr<Session> SessionStore::create(std::string id) {
   }
   auto s = std::make_shared<Session>();
   s->id = std::move(id);
+  s->owner = owner;
   order_.push_back(s);
   by_id_[s->id] = s;
   return s;
@@ -115,6 +116,13 @@ Reply StreamHandler::handle(const ClientFrame& f) {
 
   if (f.session_id().size() != 32) return reject(f, kInvalidArgument, "session id must be 32 bytes", false);
   if (f.session_id() != s_->id || f.epoch() != epoch_) return reject(f, 7, "session or epoch mismatch", false);
+  Reply r = handle_bound(f);
+  if (erase_after_unlock_) store_.erase(s_->id);  // never under Session::mu: create() locks mu_ then Session::mu
+  return r;
+}
+
+Reply StreamHandler::handle_bound(const ClientFrame& f) {
+  using K = ClientFrame::KindCase;
   std::lock_guard<std::mutex> g(s_->mu);
   if (s_->owner != this || s_->epoch != epoch_) return reject(f, 10, "attachment was fenced", false);  // ABORTED
   switch (f.kind_case()) {
@@ -191,7 +199,7 @@ Reply StreamHandler::on_cancel(const ClientFrame& f) {
   r.frame.set_epoch(epoch_);
   r.frame.mutable_cancelled();
   s_->owner = nullptr;
-  store_.erase(s_->id);
+  erase_after_unlock_ = true;
   return r;
 }
 
@@ -206,13 +214,12 @@ Reply StreamHandler::on_begin(const ClientFrame& f) {
   if (b.rollup_id() != cfg_.rollup_id) return reject(f, kUnimplemented, "unsupported rollup", false);
   a.rollup_id = b.rollup_id();
   a.number = b.anchor_number();
-  auto s = store_.create(new_session_id());
+  auto s = store_.create(new_session_id(), this);
   if (!s) return reject(f, kResourceExhausted, "session capacity reached", false);
   std::lock_guard<std::mutex> g(s->mu);
   s->anchor = a;
   s->proved_upto = a.number;
   s->backend = backend_.open_session(a);
-  s->owner = this;
   s_ = s;
   epoch_ = s->epoch;
   return ready(f);

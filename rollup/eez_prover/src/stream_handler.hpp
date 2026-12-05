@@ -51,7 +51,7 @@ class SessionStore {
  public:
   explicit SessionStore(size_t max_sessions = 64) : max_(max_sessions) {}
   // Evicts the oldest detached session at capacity; null when every session is attached.
-  std::shared_ptr<Session> create(std::string id);
+  std::shared_ptr<Session> create(std::string id, const void* owner = nullptr);
   std::shared_ptr<Session> find(const std::string& id);
   void erase(const std::string& id);
 
@@ -75,6 +75,7 @@ class StreamHandler {
   Reply on_begin(const prove::v1::ClientFrame& f);
   Reply on_resume(const prove::v1::ClientFrame& f);
   Reply on_rewind(const prove::v1::ClientFrame& f);
+  Reply handle_bound(const prove::v1::ClientFrame& f);  // runs under the session lock
   Reply on_cancel(const prove::v1::ClientFrame& f);
   Reply on_block(const prove::v1::ClientFrame& f);
   Reply on_finalize(const prove::v1::ClientFrame& f);
@@ -84,6 +85,7 @@ class StreamHandler {
   ProvingBackend& backend_;
   SessionStore& store_;
   std::shared_ptr<Session> s_;
+  bool erase_after_unlock_ = false;
   uint64_t epoch_ = 0;  // last epoch this stream was told
 };
 

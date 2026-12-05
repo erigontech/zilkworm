@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <future>
 #include <map>
 
 #include "fake_backend.hpp"
@@ -370,6 +372,29 @@ TEST_F(Fixture, CancelRetiresSessionAndClosesStream) {
   EXPECT_EQ(r.frame.epoch(), 1u);
   StreamHandler other(cfg, backend, store);
   EXPECT_EQ(code_of(other.handle(resume_frame(sid))), 5);
+}
+
+TEST(SessionStoreRace, CancelAgainstBeginAtCapacity) {
+  Chain chain{1};
+  ServerConfig cfg;
+  FakeBackend backend{[](const FinalizeInput&) { return FinalizeOutcome{}; }};
+  SessionStore store(2);
+  auto work = [&](bool cancel) {
+    for (int i = 0; i < 2000; ++i) {
+      StreamHandler h(cfg, backend, store);
+      Reply r = h.handle(begin_frame(chain));
+      if (!cancel || !r.frame.has_ready()) continue;
+      ClientFrame f;
+      f.set_session_id(r.frame.session_id());
+      f.set_epoch(r.frame.epoch());
+      f.mutable_cancel();
+      h.handle(f);
+    }
+  };
+  auto a = std::async(std::launch::async, work, true);
+  auto b = std::async(std::launch::async, work, true);
+  auto c = std::async(std::launch::async, work, false);
+  for (auto* x : {&a, &b, &c}) ASSERT_EQ(x->wait_for(std::chrono::seconds(60)), std::future_status::ready) << "deadlock";
 }
 
 TEST_F(Fixture, CancelCannotTargetAnotherStream) {
