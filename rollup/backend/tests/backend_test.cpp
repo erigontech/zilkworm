@@ -91,10 +91,10 @@ fs::path generator_path() {
 
 fs::path require_generator() {
     const fs::path g = generator_path();
-    INFO("circom witness generator not configured or missing: build it with rollup/circuits/test/run_vectors.sh, "
-         "then configure -DZILK_ROLLUP_WITNESS_GENERATOR=<rollup/circuits/build/fold_test_main_cpp/fold_test_main> "
-         "or set ROLLUP_WITNESS_GENERATOR");
-    REQUIRE((!g.empty() && fs::is_regular_file(g)));
+    if (g.empty() || !fs::is_regular_file(g)) {
+        SKIP("circom witness generator not built: run rollup/circuits/test/run_vectors.sh, then set "
+             "ROLLUP_WITNESS_GENERATOR or -DZILK_ROLLUP_WITNESS_GENERATOR");
+    }
     return g;
 }
 
