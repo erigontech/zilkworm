@@ -939,7 +939,10 @@ std::optional<AccountRow> HostDb::get_account(const Txn& t, const evmc::address&
     // counts a row found there as a false negative.
     const AbsenceFilter* af = absent_.get();
     const bool filter_absent = af != nullptr && !af->probe_account(a);
-    if (filter_absent && af->mode() == AbsenceFilter::Mode::kOn) return std::nullopt;
+    if (filter_absent && af->mode() == AbsenceFilter::Mode::kOn) {
+        af->sample_absent(AbsenceFilter::Kind::kAccount, a, evmc::bytes32{});
+        return std::nullopt;
+    }
     MDBX_val k = val(a.bytes, 20), v{};
     dbtrace::Probe tr{dbtrace::kClsAccount};
     const int rc = mdbx_get(t.raw(), accounts_, &k, &v);
@@ -967,7 +970,10 @@ std::optional<evmc::bytes32> HostDb::get_storage(const Txn& t, const evmc::addre
     // --absent-filter, as get_account: "absent" skips the read, verify checks it.
     const AbsenceFilter* af = absent_.get();
     const bool filter_absent = af != nullptr && !af->probe_slot(a, slot);
-    if (filter_absent && af->mode() == AbsenceFilter::Mode::kOn) return std::nullopt;
+    if (filter_absent && af->mode() == AbsenceFilter::Mode::kOn) {
+        af->sample_absent(AbsenceFilter::Kind::kSlot, a, slot);
+        return std::nullopt;
+    }
     MDBX_cursor*& c = t.storage_cursor_;
     if (c == nullptr && mdbx_cursor_open(t.raw(), storage_, &c) != MDBX_SUCCESS) {
         c = nullptr;
@@ -1036,7 +1042,10 @@ std::optional<ByteView> HostDb::get_code(const Txn& t, const evmc::bytes32& h) c
     // --absent-filter, as get_account.
     const AbsenceFilter* af = absent_.get();
     const bool filter_absent = af != nullptr && !af->probe_code(h);
-    if (filter_absent && af->mode() == AbsenceFilter::Mode::kOn) return std::nullopt;
+    if (filter_absent && af->mode() == AbsenceFilter::Mode::kOn) {
+        af->sample_absent(AbsenceFilter::Kind::kCode, evmc::address{}, h);
+        return std::nullopt;
+    }
     MDBX_val k = val(h.bytes, 32), v{};
     dbtrace::Probe tr{dbtrace::kClsCode};
     const int rc = mdbx_get(t.raw(), code_, &k, &v);

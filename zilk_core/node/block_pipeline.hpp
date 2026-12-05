@@ -1006,10 +1006,13 @@ class BlockPipeline {
     std::shared_ptr<AbsenceFilter> absent_;
     std::thread absent_thread_;
     std::atomic<bool> absent_stop_{false};  //!< the filter's thread's own stop (the dtor's stop_ means more)
-    //! The filter's thread: the paced scan to ready, then a persist every
-    //! AbsenceFilter::kPersistEveryBlocks heads (under the undo retention the
-    //! replay needs), stopping for payloads like the hot warmer does.
+    //! The filter's thread: the paced scan to ready, then the sampled checks and a
+    //! persist every AbsenceFilter::kPersistEveryBlocks heads (under the undo
+    //! retention the replay needs), stopping for payloads like the hot warmer does.
     void absent_loop_(const std::filesystem::path& file) noexcept;
+    //! Saves at the store's head (read in a txn that ends before the write); the head saved.
+    //! paced: each chunk waits out a payload / pool round.
+    std::optional<uint64_t> absent_save_(const std::filesystem::path& file, bool paced) noexcept;
     std::atomic<int64_t> last_commit_at_ms_{0};
     std::vector<evmc::bytes32> skip_prewarm_;
     //! Workers for the per-block parallel passes (senders, speculation,

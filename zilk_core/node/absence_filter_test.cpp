@@ -396,3 +396,55 @@ TEST_CASE("absent filter: a head on another branch at the file's height rebuilds
     CHECK_FALSE(f2.load_and_replay(*fx.db, file));
     CHECK(f2.state() == AbsenceFilter::State::kOff);
 }
+
+TEST_CASE("absent filter: on mode's sampled check turns a false negative into off", "[absent]") {
+    Fx fx{"absent-chk-bad"};
+    const auto A = addr(901);
+    {  // a row the filter does not know
+        auto w = fx.db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(fx.db->put_account(*w, A, acc_row(3)).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    {
+        auto t = fx.db->begin_read();
+        REQUIRE(t.has_value());
+        CHECK_FALSE(fx.db->get_account(*t, A).has_value());  // the lie, sampled (the 1st answer)
+    }
+    CHECK(fx.f->run_checks(*fx.db) == 1);
+    CHECK(fx.f->counters().chk == 1);
+    CHECK(fx.f->counters().bad == 1);
+    CHECK(fx.f->state() == AbsenceFilter::State::kOff);
+    auto t = fx.db->begin_read();
+    REQUIRE(t.has_value());
+    const auto row = fx.db->get_account(*t, A);  // off: mdbx answers
+    REQUIRE(row.has_value());
+    CHECK(row->nonce == 3);
+}
+
+TEST_CASE("absent filter: a row committed after a sampled answer is no alarm; 1 in kCheckEvery", "[absent]") {
+    Fx fx{"absent-chk-late"};
+    const auto A = addr(911), B = addr(912);
+    const auto s1 = word(21);
+    {
+        auto t = fx.db->begin_read();
+        REQUIRE(t.has_value());
+        CHECK_FALSE(fx.db->get_storage(*t, A, s1).has_value());  // sampled
+    }
+    fx.block(2, [&](BlockWriteSet& ws) {
+        ws.accounts.push_back({A, acc_row(1)});
+        ws.storage.push_back({A, s1, word(5)});
+    });
+    CHECK(fx.f->run_checks(*fx.db) == 1);  // the row is there and its bits were set first
+    CHECK(fx.f->counters().bad == 0);
+    CHECK(fx.f->state() == AbsenceFilter::State::kReady);
+    {
+        auto t = fx.db->begin_read();
+        REQUIRE(t.has_value());
+        for (uint64_t i = 0; i < AbsenceFilter::kCheckEvery; ++i) CHECK_FALSE(fx.db->get_account(*t, B).has_value());
+    }
+    CHECK(fx.f->run_checks(*fx.db) == 1);  // answers 2..1025: only the 1025th is sampled
+    CHECK(fx.f->counters().chk == 2);
+    CHECK(fx.f->counters().bad == 0);
+    CHECK(fx.f->run_checks(*fx.db) == 0);
+}

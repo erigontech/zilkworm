@@ -546,17 +546,6 @@ BlockPipeline::~BlockPipeline() {
         absent_stop_.store(true);
         absent_thread_.join();
     }
-    // A ready filter's bits go to the file beside the store, so the next start
-    // loads them instead of rescanning; the thread's periodic save covers a kill.
-    if (absent_ && absent_->state() == AbsenceFilter::State::kReady) {
-        auto t = db_.begin_read();
-        if (t) {
-            const Meta m = db_.get_meta(*t);
-            absent_->save(db_.absent_filter_path(), m.head, m.head_hash);
-        }
-    }
-    if (absent_) db_.set_absent_filter(nullptr);
-    absent_.reset();
     if (slot_track_) {
         SlotTrack* mine = slot_track_.get();
         g_slot_track.compare_exchange_strong(mine, nullptr);
@@ -598,6 +587,12 @@ BlockPipeline::~BlockPipeline() {
                     ",\"mib\":" + std::to_string(d.bytes >> 20) + ",\"ms\":" + std::to_string(d.ms) +
                     ",\"why\":\"" + dbtrace::json_escape(d.why) + "\"}");
     }
+    // Every thread that probes or inserts (commit, batch flush, pool, rewarm) is joined:
+    // the bits go to the file beside the store, then the filter goes.
+    if (absent_ && absent_->state() == AbsenceFilter::State::kReady)
+        (void)absent_save_(db_.absent_filter_path(), false);
+    if (absent_) db_.set_absent_filter(nullptr);
+    absent_.reset();
     // The batch's threads were joined at the top of this body (stop()); what
     // is still pending is dropped by the batch's destructor, never committed:
     // the database keeps the chunks that landed, and in no-commit mode it
@@ -620,9 +615,16 @@ std::string BlockPipeline::hotwarm_json() const {
 void BlockPipeline::absent_loop_(const std::filesystem::path& file) noexcept {
     unsigned last_pct = 0;
     bool io_warned = false;
+    auto next_save = std::chrono::steady_clock::now();
     for (;;) {
+        const AbsenceFilter::State st = absent_->state();
+        if (st == AbsenceFilter::State::kOff) {  // a false negative: the file must not load again
+            std::error_code ec;
+            std::filesystem::remove(file, ec);
+            return;
+        }
         if (absent_stop_.load(std::memory_order_relaxed)) return;
-        if (absent_->state() == AbsenceFilter::State::kBuilding) {
+        if (st == AbsenceFilter::State::kBuilding) {
             if (busy_.load(std::memory_order_relaxed)) {  // a payload in flight: yield to it
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 continue;
@@ -638,14 +640,10 @@ void BlockPipeline::absent_loop_(const std::filesystem::path& file) noexcept {
             }
             if (n == 0 && absent_->scan_done()) {
                 absent_->finish_build();
-                auto t = db_.begin_read();
-                if (t) {
-                    const Meta m = db_.get_meta(*t);
-                    absent_->save(file, m.head, m.head_hash);
+                if (const auto h = absent_save_(file, true))
                     sys_println(std::string{"{\"absent_filter\":\"ready\",\"height\":"} +
-                                std::to_string(m.head) + ",\"gib\":" + std::to_string(absent_->gib()) +
+                                std::to_string(*h) + ",\"gib\":" + std::to_string(absent_->gib()) +
                                 ",\"keys\":" + std::to_string(absent_->keys()) + "}");
-                }
                 continue;
             }
             // progress, at most every 10%: the scan is tens of minutes
@@ -658,16 +656,38 @@ void BlockPipeline::absent_loop_(const std::filesystem::path& file) noexcept {
             std::this_thread::sleep_for(std::chrono::microseconds(500));
             continue;
         }
-        // Ready: a fresh file every kPersistEveryBlocks heads, so a start can
-        // replay the gap from the undo journal (retention is larger).
-        std::this_thread::sleep_for(std::chrono::seconds(30));
-        if (absent_stop_.load(std::memory_order_relaxed)) return;
-        auto t = db_.begin_read();
-        if (!t) continue;
-        const Meta m = db_.get_meta(*t);
-        if (m.head >= absent_->saved_height() + AbsenceFilter::kPersistEveryBlocks)
-            absent_->save(file, m.head, m.head_hash);
+        // Ready: the sampled checks, and a fresh file every kPersistEveryBlocks heads
+        // so a start can replay the gap from the undo journal (retention is larger).
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        (void)absent_->run_checks(db_);
+        const auto now = std::chrono::steady_clock::now();
+        if (now < next_save || absent_stop_.load(std::memory_order_relaxed)) continue;
+        next_save = now + std::chrono::seconds(30);
+        uint64_t head = 0;
+        {
+            auto t = db_.begin_read();
+            if (!t) continue;
+            head = db_.get_meta(*t).head;
+        }
+        if (head >= absent_->saved_height() + AbsenceFilter::kPersistEveryBlocks) (void)absent_save_(file, true);
     }
+}
+
+std::optional<uint64_t> BlockPipeline::absent_save_(const std::filesystem::path& file, bool paced) noexcept {
+    Meta m{};
+    {
+        auto t = db_.begin_read();
+        if (!t) return std::nullopt;
+        m = db_.get_meta(*t);
+    }  // no read txn pinned across the GiB write
+    const auto pause = [this] {
+        while ((busy_.load(std::memory_order_relaxed) || pool_round_.load(std::memory_order_relaxed)) &&
+               !absent_stop_.load(std::memory_order_relaxed))
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    };
+    const bool ok = paced ? absent_->save(file, m.head, m.head_hash, pause) : absent_->save(file, m.head, m.head_hash);
+    return ok ? std::optional<uint64_t>{m.head} : std::nullopt;
 }
 
 std::string BlockPipeline::absent_json() const {
@@ -675,7 +695,7 @@ std::string BlockPipeline::absent_json() const {
     const AbsenceFilter::Counters c = absent_->counters();
     const AbsenceFilter::State st = absent_->state();
     std::string s = std::string{",\"absent\":{\"probes\":"} + std::to_string(c.probes) +
-                    ",\"hit\":" + std::to_string(c.absent) + ",\"bad\":" + std::to_string(c.bad) +
+                    ",\"hit\":" + std::to_string(c.absent) + ",\"bad\":" + std::to_string(c.bad) + ",\"chk\":" + std::to_string(c.chk) +
                     ",\"gib\":" + std::to_string(absent_->gib()) + ",\"state\":\"";
     switch (st) {
         case AbsenceFilter::State::kOff: s += "off"; break;
