@@ -8,6 +8,8 @@ import {IProofSystem} from "eez/src/interfaces/IProofSystem.sol";
 import {ZilkwormProofSystem} from "ours/ZilkwormProofSystem.sol";
 import {MockZiskVerifier} from "ours/MockZiskVerifier.sol";
 import {IZkProgramVerifier} from "ours/IZkProgramVerifier.sol";
+import {ZiskVerifier} from "zisk/ZiskVerifier.sol";
+import {ZiskVerifierAdapter} from "ours/ZiskVerifierAdapter.sol";
 
 contract ZilkwormEEZTest is Base {
     uint256 constant R = 21888242871839275222246405745257275088548364400416034343698204186575808495617;
@@ -117,8 +119,88 @@ contract ZilkwormEEZTest is Base {
         rollups.postAndVerifyBatch(batch);
     }
 
-    /// @dev Needs an EEZ-guest proof from GPU: sol-it/fixtures/eez_real_proof.json {proof, publicInputsHash, programVK, rootC}.
+    function _batchFromFixture(string memory j, ZilkwormProofSystem rzps, bytes32 vkey)
+        internal
+        returns (ProofSystemBatchPerVerificationEntries memory b)
+    {
+        bytes memory cd = vm.parseJsonBytes(j, ".signerPostBatch");
+        bytes32 anchor;
+        assembly ("memory-safe") {
+            anchor := mload(add(cd, add(32, add(4, mul(32, 27)))))
+        }
+        bytes memory body = new bytes(cd.length - 4);
+        for (uint256 i = 0; i < body.length; i++) {
+            body[i] = cd[i + 4];
+        }
+        b = abi.decode(body, (ProofSystemBatchPerVerificationEntries));
+        address[] memory psList = new address[](1);
+        psList[0] = address(rzps);
+        bytes32[] memory vks = new bytes32[](1);
+        vks[0] = vkey;
+        RollupHandle memory r = _makeRollupCustom(anchor, psList, vks, 1, defaultOwner);
+        assertEq(r.id, vm.parseJsonUint(j, ".rollupId"));
+        b.proofSystems = psList;
+        bytes[] memory proofs = new bytes[](1);
+        proofs[0] = vm.parseJsonBytes(j, ".proof");
+        b.proofs = proofs;
+    }
+
+    function _real() internal returns (ZilkwormProofSystem rzps, string memory j) {
+        j = vm.readFile("it/fixtures/eez_real_proof.json");
+        ZiskVerifier z = new ZiskVerifier();
+        require(z.getRootCVadcopFinal() == vm.parseJsonBytes32(j, ".rootC"), "rootC");
+        rzps = new ZilkwormProofSystem(
+            IZkProgramVerifier(address(new ZiskVerifierAdapter(address(z)))),
+            vm.parseJsonBytes32(j, ".programVK"),
+            vm.parseJsonBytes32(j, ".rootC")
+        );
+    }
+
+    /// @dev Real GPU proof of devnet window 211-216 (6 blocks, 2 txs) over the real ZisK verifier.
     function test_realProofAccepted() public {
-        vm.skip(true, "needs GPU proof at sol-it/fixtures/eez_real_proof.json");
+        (ZilkwormProofSystem rzps, string memory j) = _real();
+        assertTrue(rzps.verify(vm.parseJsonBytes(j, ".proof"), vm.parseJsonBytes32(j, ".publicInputsHash")));
+    }
+
+    function test_realProofFlippedByteRejected() public {
+        (ZilkwormProofSystem rzps, string memory j) = _real();
+        bytes memory proof = vm.parseJsonBytes(j, ".proof");
+        bytes32 h = vm.parseJsonBytes32(j, ".publicInputsHash");
+        proof[3000] = bytes1(uint8(proof[3000]) ^ 1);
+        assertFalse(rzps.verify(proof, h));
+        proof = vm.parseJsonBytes(j, ".proof");
+        assertFalse(rzps.verify(proof, h ^ bytes32(uint256(1) << 255)));
+        assertFalse(rzps.verify(proof, h ^ bytes32(uint256(1))));
+    }
+
+    /// @dev The signer's settled batch for window 211-216, re-proved: only proof system and vkey differ.
+    function test_realProofSettlesWindowBatch() public {
+        (ZilkwormProofSystem rzps, string memory j) = _real();
+        ProofSystemBatchPerVerificationEntries memory b =
+            _batchFromFixture(j, rzps, vm.parseJsonBytes32(j, ".rollupVkey"));
+        rollups.postAndVerifyBatch(b);
+        bytes memory cd = vm.parseJsonBytes(j, ".signerPostBatch");
+        bytes32 terminal;
+        assembly ("memory-safe") {
+            terminal := mload(add(cd, add(32, add(4, mul(32, 28)))))
+        }
+        assertEq(_getRollupState(1), terminal);
+    }
+
+    function test_realProofWrongRollupVkeyReverts() public {
+        (ZilkwormProofSystem rzps, string memory j) = _real();
+        ProofSystemBatchPerVerificationEntries memory b =
+            _batchFromFixture(j, rzps, vm.parseJsonBytes32(j, ".rollupVkey") ^ bytes32(uint256(1)));
+        vm.expectRevert(EEZ.InvalidProof.selector);
+        rollups.postAndVerifyBatch(b);
+    }
+
+    function test_realProofFlippedByteRevertsOnChain() public {
+        (ZilkwormProofSystem rzps, string memory j) = _real();
+        ProofSystemBatchPerVerificationEntries memory b =
+            _batchFromFixture(j, rzps, vm.parseJsonBytes32(j, ".rollupVkey"));
+        b.proofs[0][3000] = bytes1(uint8(b.proofs[0][3000]) ^ 1);
+        vm.expectRevert(EEZ.InvalidProof.selector);
+        rollups.postAndVerifyBatch(b);
     }
 }
