@@ -17,6 +17,7 @@ contract DeployZilkwormProofSystem is Script {
         bytes32 vk = vm.envBytes32("PROGRAM_VK");
         bytes32 rootC = vm.envBytes32("ROOTC");
         vm.startBroadcast();
+        bool deployedMock;
         if (verifier == address(0) && vm.envOr("REAL_ZISK", uint256(0)) == 1) {
             ZiskVerifier z = new ZiskVerifier();
             require(z.getRootCVadcopFinal() == rootC, "ROOTC differs from the verifier");
@@ -24,13 +25,14 @@ contract DeployZilkwormProofSystem is Script {
         } else if (verifier == address(0)) {
             require(block.chainid == 31337 || vm.envOr("ALLOW_MOCK", uint256(0)) == 1, "mock verifier needs ALLOW_MOCK=1");
             verifier = address(new MockZiskVerifier());
+            deployedMock = true;
         }
         ZilkwormProofSystem ps = new ZilkwormProofSystem(IZkProgramVerifier(verifier), vk, rootC);
         vm.stopBroadcast();
         console.log("VERIFIER=%s", verifier);
         console.log("ZILKWORM_PROOF_SYSTEM=%s", address(ps));
 
-        if (block.chainid == 31337 && vm.envOr("REAL_ZISK", uint256(0)) == 0) {
+        if (deployedMock && block.chainid == 31337) {
             bytes32 h = keccak256("anvil-smoke");
             uint256[24] memory p;
             p[0] = uint256(bytes32("GNL3-MOCK-PROOF-V1"));
