@@ -75,14 +75,20 @@ uint32_t ms_since(std::chrono::steady_clock::time_point t0) {
 struct TlsBuf {
     uint64_t gen{0};
     std::vector<WarmNote> v;
+    std::vector<WarmKey> m;  // store misses: the hit-share meters, applied at the flush
     void flush() noexcept {
-        WarmRecorder* r = g_warm_rec.load(std::memory_order_acquire);
-        if (r != nullptr && r->gen() == gen && !v.empty()) {
+        if (v.empty() && m.empty()) return;
+        // g_warm_mu makes the pointer load and the take()/miss() safe against stop()+destruction.
+        std::lock_guard lk{g_warm_mu};
+        WarmRecorder* r = g_warm_rec.load(std::memory_order_relaxed);
+        if (r != nullptr && r->gen() == gen) {
             try {
-                r->take(std::move(v));
+                for (const WarmKey& k : m) r->miss(k);
+                if (!v.empty()) r->take(std::move(v));
             } catch (...) {
             }
         }
+        m.clear();
         v = std::vector<WarmNote>{};
     }
     ~TlsBuf() { flush(); }
@@ -101,20 +107,35 @@ uint64_t WarmKey::fp() const noexcept {
 }
 
 void warm_note_(const WarmKey& k, uint32_t size) noexcept {
-    WarmRecorder* r = g_warm_rec.load(std::memory_order_acquire);
-    if (r == nullptr) return;
+    if (g_warm_rec.load(std::memory_order_acquire) == nullptr) return;
     TlsBuf& b = t_buf;
-    if (b.gen != r->gen()) {
+    const uint64_t e = g_warm_epoch.load(std::memory_order_relaxed);
+    if (b.gen != e) {
         b.v.clear();
-        b.gen = r->gen();
+        b.m.clear();
+        b.gen = e;
     }
     try {
         if (b.v.capacity() == 0) b.v.reserve(kTlsBatch);
         b.v.push_back(WarmNote{k, size});
-        if (b.v.size() >= kTlsBatch) {
-            r->take(std::move(b.v));
-            b.v = std::vector<WarmNote>{};
-        }
+        if (b.v.size() >= kTlsBatch) b.flush();
+    } catch (...) {
+    }
+}
+
+void warm_miss_(const WarmKey& k) noexcept {
+    if (g_warm_rec.load(std::memory_order_acquire) == nullptr) return;
+    TlsBuf& b = t_buf;
+    const uint64_t e = g_warm_epoch.load(std::memory_order_relaxed);
+    if (b.gen != e) {
+        b.v.clear();
+        b.m.clear();
+        b.gen = e;
+    }
+    try {
+        if (b.m.capacity() == 0) b.m.reserve(kTlsBatch);
+        b.m.push_back(k);
+        if (b.m.size() >= kTlsBatch) b.flush();
     } catch (...) {
     }
 }
@@ -450,8 +471,15 @@ WarmRecorder::Load WarmRecorder::start(bool threads) {
     started_ = true;
     t_start_ = std::chrono::steady_clock::now();
     Load l = load();
-    WarmRecorder* none = nullptr;
-    if (!g_warm_rec.compare_exchange_strong(none, this)) sys_println("{\"warmrec\":\"hook_taken\"}");  // one per process
+    {
+        std::lock_guard lk{g_warm_mu};
+        if (g_warm_rec.load(std::memory_order_relaxed) == nullptr) {
+            g_warm_epoch.store(gen_, std::memory_order_relaxed);
+            g_warm_rec.store(this, std::memory_order_release);
+        } else {
+            sys_println("{\"warmrec\":\"hook_taken\"}");  // one per process
+        }
+    }
     if (!threads) return l;
     try {
         if (!plan_.empty()) {
@@ -508,8 +536,12 @@ void WarmRecorder::rec_loop_() noexcept {
 WarmRecorder::Dump WarmRecorder::stop() noexcept {
     if (!started_ || stopped_) return {};
     stopped_ = true;
-    WarmRecorder* me = this;
-    g_warm_rec.compare_exchange_strong(me, nullptr);
+    {
+        // Take g_warm_mu: a batched flush mid-take()/miss() finishes first; after this no hook can still read `this`.
+        std::lock_guard lk{g_warm_mu};
+        WarmRecorder* me = this;
+        (void)g_warm_rec.compare_exchange_strong(me, nullptr);
+    }
     stop_.store(true);
     {
         std::lock_guard lk{cv_mu_};

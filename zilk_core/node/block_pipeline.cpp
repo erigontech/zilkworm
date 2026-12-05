@@ -514,7 +514,7 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
                     ",\"keys\":" + std::to_string(l.keys) + ",\"planned\":" + std::to_string(l.planned) +
                     ",\"planned_mib\":" + std::to_string(l.planned_bytes >> 20) +
                     ",\"budget_mib\":" + std::to_string(l.budget >> 20) + ",\"ms\":" + std::to_string(l.ms) +
-                    ",\"why\":\"" + l.why + "\"}");
+                    ",\"why\":\"" + dbtrace::json_escape(l.why) + "\"}");
     }
 }
 
@@ -559,7 +559,7 @@ BlockPipeline::~BlockPipeline() {
         sys_println(std::string{"{\"warmrec\":\"dump\",\"ok\":"} + (d.ok ? "true" : "false") +
                     ",\"head\":" + std::to_string(d.head) + ",\"keys\":" + std::to_string(d.keys) +
                     ",\"mib\":" + std::to_string(d.bytes >> 20) + ",\"ms\":" + std::to_string(d.ms) +
-                    ",\"why\":\"" + d.why + "\"}");
+                    ",\"why\":\"" + dbtrace::json_escape(d.why) + "\"}");
     }
     // The batch's threads were joined at the top of this body (stop()); what
     // is still pending is dropped by the batch's destructor, never committed:
