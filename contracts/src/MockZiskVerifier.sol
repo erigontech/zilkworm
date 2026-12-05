@@ -4,7 +4,7 @@ pragma solidity ^0.8.20;
 import {IZkProgramVerifier} from "./IZkProgramVerifier.sol";
 
 /// @title Mock verifier for local development
-/// @notice Accepts any statement whose digest the caller computed. Only for anvil.
+/// @notice Accepts any statement whose digest the caller computed. Only for anvil and the Rollup0 devnet (L1 7331).
 contract MockZiskVerifier is IZkProgramVerifier {
     error NotLocalChain();
     error BadMockProof();
@@ -14,7 +14,7 @@ contract MockZiskVerifier is IZkProgramVerifier {
     bytes32 internal constant WORD0 = "GNL3-MOCK-PROOF-V1";
 
     constructor() {
-        if (block.chainid != 31337) revert NotLocalChain();
+        if (block.chainid != 31337 && block.chainid != 7331) revert NotLocalChain();
     }
 
     /// @inheritdoc IZkProgramVerifier

@@ -6,7 +6,7 @@ import {ZilkwormProofSystem} from "../src/ZilkwormProofSystem.sol";
 import {MockZiskVerifier} from "../src/MockZiskVerifier.sol";
 import {IZkProgramVerifier} from "../src/IZkProgramVerifier.sol";
 
-/// @notice Local deploy. Env: PROGRAM_VK, ROOTC, VERIFIER (optional; mock on chain 31337 when unset).
+/// @notice Local deploy. Env: PROGRAM_VK, ROOTC, VERIFIER (optional; unset deploys the mock), ALLOW_MOCK=1 (mock off chain 31337).
 contract DeployZilkwormProofSystem is Script {
     uint256 constant R = 21888242871839275222246405745257275088548364400416034343698204186575808495617;
 
@@ -16,7 +16,7 @@ contract DeployZilkwormProofSystem is Script {
         bytes32 rootC = vm.envBytes32("ROOTC");
         vm.startBroadcast();
         if (verifier == address(0)) {
-            require(block.chainid == 31337, "mock verifier only on chain 31337");
+            require(block.chainid == 31337 || vm.envOr("ALLOW_MOCK", uint256(0)) == 1, "mock verifier needs ALLOW_MOCK=1");
             verifier = address(new MockZiskVerifier());
         }
         ZilkwormProofSystem ps = new ZilkwormProofSystem(IZkProgramVerifier(verifier), vk, rootC);
@@ -24,7 +24,7 @@ contract DeployZilkwormProofSystem is Script {
         console.log("VERIFIER=%s", verifier);
         console.log("ZILKWORM_PROOF_SYSTEM=%s", address(ps));
 
-        if (verifier.code.length != 0 && block.chainid == 31337) {
+        if (block.chainid == 31337) {
             bytes32 h = keccak256("anvil-smoke");
             uint256[24] memory p;
             p[0] = uint256(bytes32("GNL3-MOCK-PROOF-V1"));
