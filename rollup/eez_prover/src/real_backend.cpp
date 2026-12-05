@@ -123,6 +123,7 @@ FinalizeOutcome RealSession::finalize(const FinalizeInput& in) {
   std::string chain_config;
   if (!read_file(cfg_.chain_config, &chain_config)) return fail(kInternal, "cannot read chain config");
   write_file(dir / "chain-config.json", chain_config);
+  write_file(dir / "settlement.hex", hex(in.settlement->abi_calldata()));
   for (uint64_t n = in.from_block; n <= in.to_block; ++n) {
     auto it = blocks_.find(n);
     if (it == blocks_.end()) return fail(kFailedPrecondition, "block " + std::to_string(n) + " is not stored");
