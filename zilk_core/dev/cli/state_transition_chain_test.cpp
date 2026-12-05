@@ -212,7 +212,7 @@ TEST_CASE("a run whose blocks extend each other returns the last block's hash",
         env = envelope({bundle(c.genesis_rlp, {ByteView{c.a_rlp}, ByteView{c.b_rlp}}, c.pre_a)});
     }
 #ifndef Z6M_SINGLE_BUNDLE
-    SECTION("two bundles") {
+    SECTION("two bundles that do not link") {
         env = envelope({bundle(c.genesis_rlp, {ByteView{c.a_rlp}}, c.pre_a),
                         bundle(c.a_rlp, {ByteView{c.b_rlp}}, c.pre_b)});
     }
@@ -474,13 +474,13 @@ TEST_CASE("the rollup build rejects what it does not prove",
         CHECK(o.failed);
         CHECK(failure_output(o.r));
         CHECK(o.r.gas_used == StateTransition::kRunFailure);
-        CHECK(o.log.find("exactly one bundle") != std::string::npos);
+        CHECK(o.log.find("1 to kRollupMaxBlocks bundles") != std::string::npos);
     }
     SECTION("two bundles") {
         const Outcome o = run(envelope({a_only(), a_only()}));
         CHECK(o.failed);
         CHECK(failure_output(o.r));
-        CHECK(o.log.find("exactly one bundle") != std::string::npos);
+        CHECK(o.log.find("validation error") != std::string::npos);
     }
     SECTION("an EJSN input") {
         const Outcome o = run(raw_envelope(kInputMagicEJSN, "{}"));
