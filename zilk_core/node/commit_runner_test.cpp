@@ -10,8 +10,7 @@
 #include <thread>
 #include <vector>
 
-#include <zilk_core/node/witness_recorder.hpp>  // before the sink: it brings FlatHashMap into the namespace
-#include <zilk_core/node/collecting_node_sink.hpp>
+#include <zilk_core/node/block_pipeline.hpp>  // the recorder and sink headers in the order they compile
 #include <zilk_core/node/commit_runner.hpp>
 
 using namespace zilkworm::host;
