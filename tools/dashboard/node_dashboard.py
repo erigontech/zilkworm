@@ -108,7 +108,10 @@ class Feed:
         if None in vals:
             return
         block, lag, gas, txs, pay = vals
+        mf, io = d.get("majflt"), d.get("io")  # majflt.total: page-cache faults in the block; io.rbytes: disk bytes read
         r = dict(block=block, lag=lag, gas=gas, txs=txs, pay=pay / 1000,
+                 flt=num(mf.get("total")) if isinstance(mf, dict) else None,
+                 rd=num(io.get("rbytes")) if isinstance(io, dict) else None,
                  hits=num(d.get("pool_hits")), warmed=num(d.get("pool_warmed")),
                  ph={k: v / 1000 for k, v in us.items() if num(v) is not None and k not in SKIP_PHASES})
         self.rows[r["block"]] = r
@@ -391,7 +394,8 @@ def snapshot(cfg, feed, status, n=300, phase_n=None):
             phases[k] = phases.get(k, 0) + v / len(recent)
     phases = sorted(((k, round(v, 2)) for k, v in phases.items() if v >= 0.05), key=lambda kv: -kv[1])[:10]
     view, warm_b = allr[-max(n, 300):], {r["block"] for r in warm}
-    series = [[r["block"], round(r["pay"], 1), r["lag"], round(r["gas"] / 1e6, 2), r["txs"], int(r["block"] in warm_b)] for r in view]
+    series = [[r["block"], round(r["pay"], 1), r["lag"], round(r["gas"] / 1e6, 2), r["txs"], int(r["block"] in warm_b), r.get("flt"),
+               None if r.get("rd") is None else round(r["rd"] / 2**20, 2)] for r in view]
     stalls = [x for x in stalls if view and x[0] + x[1] > view[0]["block"]]
     try:
         log_age = int(time.time() - os.path.getmtime(cfg["node_log"]))

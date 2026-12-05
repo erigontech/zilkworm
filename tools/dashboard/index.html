@@ -308,7 +308,8 @@ th:first-child,td:first-child,.l{text-align:left}
               <div class="panel" tabindex="0" aria-label="Recent block charts; use the arrow keys to move between blocks">
                 <div class="ptitle"><b>Block processing time</b>, ms <span id="clipNote"></span></div><svg class="chart" id="cPay"></svg>
                 <div class="ptitle"><b>Throughput</b>, Mgas/s · per block (its gas / its time)</div><svg class="chart" id="cMgas"></svg>
-                <div class="ptitle"><b>Block delay</b>, s · from slot start</div><svg class="chart" id="cLag"></svg>
+                <div class="ptitle"><b>Page-cache faults</b>, per block · major faults while processing</div><svg class="chart" id="cFlt"></svg>
+                <div class="ptitle"><b>Disk reads</b>, MiB per block <span id="rdNote"></span></div><svg class="chart" id="cRd"></svg>
               </div>
             </div>
             <div id="perTable" class="tablewrap hidden"></div>
@@ -433,7 +434,7 @@ $("tableToggle").onclick = () => { tableView = !tableView; $("tableToggle").setA
 function rows(){
   // throughput per block: its own gas over its own processing time, no rolling window
   return (S.series || []).slice(-N).map(p => {
-    const r = {block:p[0], pay:p[1], lag:p[2]/1000, gas:p[3], txs:p[4], follow:p[2] < 12000 && !p[5], warm:!!p[5], roll:null};
+    const r = {block:p[0], pay:p[1], lag:p[2]/1000, gas:p[3], txs:p[4], follow:p[2] < 12000 && !p[5], warm:!!p[5], roll:null, flt:p[6] ?? null, rd:p[7] ?? null};
     if (r.follow && r.pay > 0) r.roll = r.gas / (r.pay/1000);
     return r;
   });
@@ -506,6 +507,8 @@ function setHover(i, ev){
     h("div", {class:"th"}, `Block ${r.block}` + (r.follow ? "" : " · syncing")),
     h("div", {class:"tr"}, h("span", {class:"k"}), h("b", null, fmt(r.pay) + " ms"), h("span", {class:"l"}, "processing")),
     h("div", {class:"tr"}, h("span", {class:"k"}), h("b", null, r.roll == null ? "–" : fmt(r.roll, 0) + " Mgas/s"), h("span", {class:"l"}, "throughput")),
+    r.flt != null ? h("div", {class:"tr"}, h("span", {class:"k"}), h("b", null, int(r.flt)), h("span", {class:"l"}, "page-cache faults")) : null,
+    r.rd != null ? h("div", {class:"tr"}, h("span", {class:"k"}), h("b", null, fmt(r.rd, 1) + " MiB"), h("span", {class:"l"}, "disk reads")) : null,
     h("div", {class:"tr"}, h("span", {class:"k"}), h("b", null, fmt(r.lag) + " s"), h("span", {class:"l"}, "delay")),
     h("div", {class:"th", style:"margin:4px 0 0"}, `${fmt(r.gas)} Mgas · ${r.txs} txs`));
   tip.style.display = "block";
@@ -622,8 +625,13 @@ function render(){
     const rolls = data.map(r => r.roll).filter(v => v != null), r99 = q(rolls, 99) || 1, rmax = Math.max(1, ...rolls);
     panel($("cMgas"), data, {height:150, max: rmax > r99*1.6 ? r99*1.25 : rmax*1.08, value:r => r.roll, area:true, endFmt:v => fmt(v, 0),
       refs: wn && wn.mgas_s != null ? [{v:wn.mgas_s, label:`avg ${fmt(wn.mgas_s, 0)}`}] : []});
-    panel($("cLag"), data, {height:118, max: Math.max(13, ...data.map(r => r.lag))*1.05, value:r => r.lag, area:false, showX:true, ticks:3,
-      endFmt:v => fmt(v) + " s", refs:[{v:12, label:"12 s slot"}]});
+    // faults and disk reads: scale to p99 so one cold block does not flatten the rest
+    const sc = vs => { const p = q(vs, 99) || 1, m = Math.max(1, ...vs); return m > p*1.6 ? p*1.25 : m*1.08; };
+    const flts = data.map(r => r.flt).filter(v => v != null), rds = data.map(r => r.rd).filter(v => v != null);
+    panel($("cFlt"), data, {height:118, max:sc(flts), value:r => r.flt, area:true, ticks:3, endFmt:v => int(Math.round(v)), showX:!rds.length});
+    $("rdNote").textContent = rds.length ? "" : "· not logged by this build yet";
+    $("cRd").classList.toggle("hidden", !rds.length);
+    if (rds.length) panel($("cRd"), data, {height:118, max:sc(rds), value:r => r.rd, area:true, showX:true, ticks:3, endFmt:v => fmt(v, 1) + " MiB"});
     if (hoverBlock != null){ const i = data.findIndex(r => r.block === hoverBlock); if (i >= 0) for (const p of PANELS) p.show(i); }
   } else {
     clear($("perTable")).append(h("table", null,
