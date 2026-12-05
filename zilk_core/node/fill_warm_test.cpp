@@ -21,7 +21,6 @@
 using namespace zilkworm::host;
 using namespace zilkworm::host::fork_test;
 using silkworm::ByteView;
-using silkworm::Bytes;
 
 namespace {
 
@@ -204,9 +203,11 @@ struct FillNode {
         REQUIRE(pipe->sync().has_value());
         auto rt = db->begin_read();
         REQUIRE(rt.has_value());
-        for (const auto& b : blocks) {
+        for (const auto& b : blocks) {  // a real witness each, not "" on both sides
             const auto w = db->get_witness(*rt, b.header.number);
-            s += silkworm::to_hex(ByteView{w ? *w : Bytes{}}) + ";";
+            REQUIRE(w.has_value());
+            REQUIRE(!w->empty());
+            s += silkworm::to_hex(ByteView{*w}) + ";";
         }
         return s;
     }
