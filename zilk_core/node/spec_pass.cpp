@@ -119,14 +119,22 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
                     // to the others, and to the serial pass.
                 }
             };
+            // --map3-async: the third round's map (respec.hpp map3_fill) is filled on the first task of the
+            // batch, and the third round and the fed hook wait for it.
             // --respec-late-sweep: the plan's sweep is completed beside the pass (respec.hpp sweep_late),
             // on one more task of the same batch -- the first thread of the pool to take a task sweeps while
             // the others run the queue it keeps feeding; when the sweep is done its thread claims a task
             // that is left and runs the queue with the rest. Without it, as it always ran. (A pool with no
             // threads has no sweeping either: the plan stands where it stopped, and the pass judges.)
-            if (run.late_sweep() && respec_pool->size() > 0) {
-                respec_pool->parallel_for(respec_pool->size() + 1, [&](unsigned unit) {
-                    if (unit == 0) {
+            const bool sweep_late = run.late_sweep() && respec_pool->size() > 0;
+            const bool fill = run.map3_async() && respec_pool->size() > 0;
+            const unsigned fill_unit = fill ? 1u : 0u;
+            const unsigned extra = fill_unit + (sweep_late ? 1u : 0u);
+            if (extra != 0) {
+                respec_pool->parallel_for(respec_pool->size() + extra, [&](unsigned unit) {
+                    if (fill && unit == 0) {
+                        run.map3_fill();
+                    } else if (sweep_late && unit == fill_unit) {
                         run.sweep_late(respec_cancel);
                     } else {
                         work_unit(unit);
@@ -548,8 +556,11 @@ silkworm::RespecRun* SpecPass::respec_plan() {
             // --respec-late-sweep is the race's case: without it every worker has run (all_run waited for them),
             // so every capture the plan can have is published, and a sweep kept going would find nothing to
             // revisit -- the flag stands down for the block.
+            const bool map3_async =
+                cfg.respec_rounds >= 3 && respec_pool->size() > 0 && map3_async_for(cfg, block.header.number);
+            if (cfg.map3_async_random) out.map3_async_arm = map3_async;
             auto& run = respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
-                                       late_sweep_for(cfg, block.header.number) && spec_race);
+                                       late_sweep_for(cfg, block.header.number) && spec_race, map3_async);
             reuse_table->round_two_limit = cfg.respec_wait_limit_us;
             reuse_table->round_two_budget = cfg.respec_wait_budget_us;
             reuse_table->claim_grace_us = cfg.respec_claim_grace_us;

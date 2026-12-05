@@ -3151,6 +3151,50 @@ TEST_CASE("Respec: a third round runs the second round's failures on the twice-u
     }
 }
 
+TEST_CASE("Respec: --map3-async fills the third round's map as the sweep does", "[execution][respec][round3]") {
+    // The same captures, the same second round, and the twice-updated map's answers to the same candidates -- the fill
+    // on a thread of its own (--map3-async) and on the plan's sweep say the same of every transaction.
+    const Scenario sc = round3_scenario();
+    const MemBackend backend{sc.parent};
+    const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
+    REQUIRE(rules != nullptr);
+    Run plain = run_block(backend, make_block(sc, Seal{}), *rules, nullptr);
+    REQUIRE(ran_every_transaction(plain.err));
+    const Block block = make_block(sc, seal_of(plain.receipts));
+    const Captures caps = speculate(backend, sc, block, *rules);
+    const auto drive = [&](bool async) {
+        const auto table = table_of(caps, Mode::kApply);
+        silkworm::RespecRun run{*table, block, /*round3=*/true, /*late=*/false, async};
+        run.plan();
+        std::atomic<bool> cancel{false};
+        RespecWorker worker{block, silkworm::kMainnetConfig, backend, run.map(), {}};
+        if (async) {
+            std::thread filler{[&] { run.map3_fill(); }};
+            run.work(worker, cancel);  // its supersedes wait for the fill
+            filler.join();
+        } else {
+            run.work(worker, cancel);
+        }
+        struct Ask {
+            uint32_t tx;
+            bool conflict, unmodelled, uncertain;
+            bool operator==(const Ask&) const = default;
+        };
+        std::vector<Ask> out;
+        for (uint32_t tx = 0; tx < block.transactions.size(); ++tx) {
+            if (table->state2(tx) != silkworm::ReuseTable::kR2Published) continue;
+            const auto p = run.map3().predict_sync(tx, table->slot2(tx), block.transactions[tx], table->per_field);
+            out.push_back({tx, p.conflict, p.unmodelled, p.uncertain});
+        }
+        run.finish();
+        return out;
+    };
+    const auto off = drive(false);
+    const auto on = drive(true);
+    REQUIRE(!off.empty());  // the scenario publishes a second capture: there is a candidate to ask
+    CHECK(on == off);
+}
+
 TEST_CASE("Respec: without --respec-rounds 3 there is no third round", "[execution][respec][directed][round3]") {
     // The default (--respec-rounds 2) runs what the node has always run: no third captures are allocated, the serial
     // pass asks no third slot, and no figure of the third round moves -- on a block whose second captures all hold, and
