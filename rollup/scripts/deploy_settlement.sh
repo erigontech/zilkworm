@@ -135,7 +135,7 @@ JDIR="$STATE_DIR/journal/$CHAIN-$POSTER-$SET_KEY"
 mkdir -p "$JDIR"
 echo "deploy_settlement: journal $JDIR"
 MAX_FEE_WEI="${MAX_FEE_GWEI}gwei" MAX_COST_WEI="${MAX_COST_ETH}eth"
-call() { cast call "$1" "$2" --rpc-url "$RPC"; }
+source "$(dirname "${BASH_SOURCE[0]}")/readback.sh"
 
 deploy() {  # deploy NAME CTOR_SIG [ARGS...]; prints the signer JSON
   local name=$1 sig=$2; shift 2
