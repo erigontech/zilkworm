@@ -4726,49 +4726,14 @@ Scenario rebase_twice_scenario() {
 
 TEST_CASE("Rebase bench: rebased_diff's share of the ser_rebase lap", "[.][rebase-bench]") {
     Scenario sc = rebase_token_scenario(240);
-    // TEMP probe-profile: the check pass's commit_probe_journal per part (reverted after the ranking).
-    zilkworm::ProbeProfile::on.store(true, std::memory_order_relaxed);
-    uint64_t pp0_ns[zilkworm::ProbeProfile::kParts], pp0_n[zilkworm::ProbeProfile::kParts];
-    zilkworm::ProbeProfile::read(pp0_ns, pp0_n);
     const Verdict v = check(sc, Pass{.keep_captures = true});
-    zilkworm::ProbeProfile::on.store(false, std::memory_order_relaxed);
-    uint64_t pp1_ns[zilkworm::ProbeProfile::kParts], pp1_n[zilkworm::ProbeProfile::kParts];
-    zilkworm::ProbeProfile::read(pp1_ns, pp1_n);
     if (!v.problems.empty()) std::printf("rebase-bench: problems %s\n", v.problems.c_str());
     REQUIRE(v.problems.empty());
-    {
-        const auto part = [&](zilkworm::ProbeProfile::Part p) {
-            return static_cast<unsigned long long>(pp1_ns[p] - pp0_ns[p]);
-        };
-        const unsigned long long commits = pp1_n[zilkworm::ProbeProfile::kTotal] - pp0_n[zilkworm::ProbeProfile::kTotal];
-        std::printf(
-            "rebase-bench: commit_probe_journal ns/cap: total %llu = acc_ins %llu + acc_rec %llu + slot_maps %llu + slot_rec %llu + code_rec %llu + code_cache %llu (commits %llu)\n",
-            part(zilkworm::ProbeProfile::kTotal), part(zilkworm::ProbeProfile::kAccIns),
-            part(zilkworm::ProbeProfile::kAccRec), part(zilkworm::ProbeProfile::kSlotMaps),
-            part(zilkworm::ProbeProfile::kSlotRec), part(zilkworm::ProbeProfile::kCodeRec),
-            part(zilkworm::ProbeProfile::kCodeCache), commits);
-    }
     // The same captures applied with --rebase-acct: the arm's own lap, beside the control's.
     {
-        zilkworm::ProbeProfile::on.store(true, std::memory_order_relaxed);
-        uint64_t pa0_ns[zilkworm::ProbeProfile::kParts], pa0_n[zilkworm::ProbeProfile::kParts];
-        zilkworm::ProbeProfile::read(pa0_ns, pa0_n);
         const Verdict va = check(sc, Pass{.keep_captures = true, .rebase_acct = true});
-        zilkworm::ProbeProfile::on.store(false, std::memory_order_relaxed);
-        uint64_t pa1_ns[zilkworm::ProbeProfile::kParts], pa1_n[zilkworm::ProbeProfile::kParts];
-        zilkworm::ProbeProfile::read(pa1_ns, pa1_n);
         if (!va.problems.empty()) std::printf("rebase-bench: rebase-acct on problems %s\n", va.problems.c_str());
         REQUIRE(va.problems.empty());
-        const auto a_part = [&](zilkworm::ProbeProfile::Part p) {
-            return static_cast<unsigned long long>(pa1_ns[p] - pa0_ns[p]);
-        };
-        const unsigned long long a_commits = pa1_n[zilkworm::ProbeProfile::kTotal] - pa0_n[zilkworm::ProbeProfile::kTotal];
-        std::printf(
-            "rebase-bench: rebase-acct on commit_probe_journal ns/cap: total %llu = acc_ins %llu + acc_rec %llu + slot_maps %llu + slot_rec %llu + code_rec %llu + code_cache %llu (commits %llu)\n",
-            a_part(zilkworm::ProbeProfile::kTotal), a_part(zilkworm::ProbeProfile::kAccIns),
-            a_part(zilkworm::ProbeProfile::kAccRec), a_part(zilkworm::ProbeProfile::kSlotMaps),
-            a_part(zilkworm::ProbeProfile::kSlotRec), a_part(zilkworm::ProbeProfile::kCodeRec),
-            a_part(zilkworm::ProbeProfile::kCodeCache), a_commits);
         const SerialStats::Phase& rba = va.ser[SerialStats::kRebase];
         const SerialStats::Phase& rbo = v.ser[SerialStats::kRebase];
         std::printf(

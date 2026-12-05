@@ -9,7 +9,6 @@
 #include <array>
 #include <bit>
 #include <cassert>
-#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -40,10 +39,6 @@ namespace zilkworm {
 
 #ifdef HOST_EXEC
 thread_local CodeStoreVerified g_code_store_verified;
-
-std::atomic<bool> ProbeProfile::on{false};
-std::atomic<uint64_t> ProbeProfile::ns[ProbeProfile::kParts]{};
-std::atomic<uint64_t> ProbeProfile::n[ProbeProfile::kParts]{};
 #else
 CodeStoreVerified g_code_store_verified;
 #endif
@@ -736,32 +731,17 @@ void DirectState::commit_probe_journal() noexcept {
 
 void DirectState::commit_probe_journal_nested_() noexcept {
     ProbeJournal& j = probe_journal_;
-    using P = ProbeProfile;
-    const auto clock_now = []() noexcept { return std::chrono::steady_clock::now(); };
-    const bool prof = P::on.load(std::memory_order_relaxed);
-    const auto p_t0 = clock_now();
-    uint64_t p_acc_ins = 0, p_acc_rec = 0, p_slot_maps = 0, p_slot_rec = 0, p_code_rec = 0, p_code_cache = 0;
-    const auto span = [](auto a, auto b) noexcept {
-        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count());
-    };
     for (auto& acc : j.accs) {
         if (acc.known) continue;
         // Materialized since the probe (nothing does, between the check and
         // this commit -- but a twin record is as good as the probe's own):
         // its first touch recorded it.
-        const auto p_a0 = clock_now();
-        if (!db_probed_.insert(acc.addr).second) {
-            p_acc_ins += span(p_a0, clock_now());
-            continue;
-        }
-        const auto p_r0 = clock_now();
+        if (!db_probed_.insert(acc.addr).second) continue;
         if (acc.exists) {
             if (recorder_ != nullptr) recorder_->note_account(acc.addr, acc.rec);
         } else {
             if (recorder_ != nullptr) recorder_->note_absent_account(acc.addr);
         }
-        const auto p_r1 = clock_now();
-        p_acc_rec += span(p_r0, p_r1);
         if (acc.exists) {
             db_resident_.insert(acc.addr);
             created_accounts_.emplace(acc.addr, std::move(acc.rec));
@@ -773,7 +753,6 @@ void DirectState::commit_probe_journal_nested_() noexcept {
             fresh.deleted = true;
             created_accounts_.emplace(acc.addr, fresh);
         }
-        p_acc_ins += span(p_a0, p_r0) + span(p_r1, clock_now());
     }
     // The three per-address containers, resolved once per journaled account (unordered_map's mapped
     // values are pointer-stable, so the pointers survive the outer inserts of later slots).
@@ -782,12 +761,9 @@ void DirectState::commit_probe_journal_nested_() noexcept {
         FlatHashMap<evmc::bytes32, evmc::bytes32>* initial{nullptr};
         FlatHashMap<evmc::bytes32, evmc::bytes32>* overflow{nullptr};
     };
-    const auto p_sm0 = clock_now();
     std::vector<SlotOuter> outer(j.accs.size());
-    p_slot_maps += span(p_sm0, clock_now());
     for (const auto& s : j.slots) {
         if (!s.from_db) continue;
-        const auto p_s0 = clock_now();
         SlotOuter& o = outer[s.acc];
         const evmc::address& addr = j.accs[s.acc].addr;
         if (o.probed == nullptr) {
@@ -795,74 +771,35 @@ void DirectState::commit_probe_journal_nested_() noexcept {
             o.initial = &db_initial_slots_[addr];
             o.overflow = &overflow_slots_[addr];
         }
-        if (!o.probed->insert(s.key).second) {  // recorded on its first touch
-            p_slot_maps += span(p_s0, clock_now());
-            continue;
-        }
-        const auto p_s1 = clock_now();
+        if (!o.probed->insert(s.key).second) continue;  // recorded on its first touch
         if (recorder_ != nullptr) recorder_->note_storage(addr, s.key, s.value);
-        const auto p_s2 = clock_now();
-        p_slot_rec += span(p_s1, p_s2);
         // Recorded even when zero: the read still has to be provable, and the
         // zero-write rule below keys off the pre-block value.
         (*o.initial)[s.key] = s.value;
         if (!evmc::is_zero(s.value)) (*o.overflow)[s.key] = s.value;
-        p_slot_maps += span(p_s0, p_s1) + span(p_s2, clock_now());  // outer + guard + the two inner maps
     }
     for (const auto& acc : j.accs) {
         if (!acc.code_from_db) continue;
-        const auto p_c0 = clock_now();
         if (recorder_ != nullptr) recorder_->note_code(acc.code_hash, acc.code_bytes);
-        const auto p_c1 = clock_now();
-        p_code_rec += span(p_c0, p_c1);
         // Interned: the mdbx view dies with its transaction, and evmone
         // expects the bytes to outlive the call.
         auto [it, ins] = host_code_cache_.try_emplace(acc.code_hash);
         if (ins) it->second.assign(acc.code_bytes.data(), acc.code_bytes.size());
-        p_code_cache += span(p_c1, clock_now());
     }
     j.clear();
-    if (prof) {
-        P::ns[P::kAccIns].fetch_add(p_acc_ins, std::memory_order_relaxed);
-        P::ns[P::kAccRec].fetch_add(p_acc_rec, std::memory_order_relaxed);
-        P::ns[P::kSlotMaps].fetch_add(p_slot_maps, std::memory_order_relaxed);
-        P::ns[P::kSlotRec].fetch_add(p_slot_rec, std::memory_order_relaxed);
-        P::ns[P::kCodeRec].fetch_add(p_code_rec, std::memory_order_relaxed);
-        P::ns[P::kCodeCache].fetch_add(p_code_cache, std::memory_order_relaxed);
-        P::ns[P::kTotal].fetch_add(span(p_t0, clock_now()), std::memory_order_relaxed);
-        P::n[P::kTotal].fetch_add(1, std::memory_order_relaxed);
-    }
 }
 
 void DirectState::commit_probe_journal_flat_() noexcept {
     ProbeJournal& j = probe_journal_;
-    using P = ProbeProfile;
-    const auto clock_now = []() noexcept { return std::chrono::steady_clock::now(); };
-    const bool prof = P::on.load(std::memory_order_relaxed);
-    const auto p_t0 = clock_now();
-    uint64_t p_acc_ins = 0, p_acc_rec = 0, p_slot_maps = 0, p_slot_rec = 0, p_code_rec = 0, p_code_cache = 0;
-    const auto span = [](auto a, auto b) noexcept {
-        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count());
-    };
     for (auto& acc : j.accs) {
         if (acc.known) continue;
-        const auto p_a0 = clock_now();
-        if (!flat_probed_.insert(acc.addr)) {
-            p_acc_ins += span(p_a0, clock_now());
-            continue;
-        }
-        const auto p_r0 = clock_now();
+        if (!flat_probed_.insert(acc.addr)) continue;  // its first touch recorded it
         if (acc.exists) {
             if (recorder_ != nullptr) recorder_->note_account(acc.addr, acc.rec);
-        } else {
-            if (recorder_ != nullptr) recorder_->note_absent_account(acc.addr);
-        }
-        const auto p_r1 = clock_now();
-        p_acc_rec += span(p_r0, p_r1);
-        if (acc.exists) {
             flat_resident_.insert(acc.addr);
             created_accounts_.emplace(acc.addr, std::move(acc.rec));
         } else {
+            if (recorder_ != nullptr) recorder_->note_absent_account(acc.addr);
             Account fresh{};
             std::memcpy(fresh.addr, acc.addr.bytes, 20);
             copy32(fresh.code_hash, kEmptyHash);
@@ -870,7 +807,6 @@ void DirectState::commit_probe_journal_flat_() noexcept {
             fresh.deleted = true;
             created_accounts_.emplace(acc.addr, fresh);
         }
-        p_acc_ins += span(p_a0, p_r0) + span(p_r1, clock_now());
     }
     uint32_t last_acc = UINT32_MAX;
     ProbeLeaf* acc_leaf = nullptr;
@@ -881,42 +817,20 @@ void DirectState::commit_probe_journal_flat_() noexcept {
             last_acc = s.acc;
             acc_leaf = &flat_slots_.leaf_for(addr);
         }
-        const auto p_s0 = clock_now();
-        if (!acc_leaf->probe(s.key, s.value)) {  // recorded on its first touch
-            p_slot_maps += span(p_s0, clock_now());
-            continue;
-        }
-        const auto p_s1 = clock_now();
+        if (!acc_leaf->probe(s.key, s.value)) continue;  // recorded on its first touch
         if (recorder_ != nullptr) recorder_->note_storage(addr, s.key, s.value);
-        const auto p_s2 = clock_now();
-        p_slot_rec += span(p_s1, p_s2);
         // probe() recorded the pre-block value beside the probed mark, and the overlay value
-        // when non-zero -- both the same values the nested containers hold.
-        p_slot_maps += span(p_s0, p_s1) + span(p_s2, clock_now());
+        // when non-zero -- the same values the nested containers hold.
     }
     for (const auto& acc : j.accs) {
         if (!acc.code_from_db) continue;
-        const auto p_c0 = clock_now();
         if (recorder_ != nullptr) recorder_->note_code(acc.code_hash, acc.code_bytes);
-        const auto p_c1 = clock_now();
-        p_code_rec += span(p_c0, p_c1);
         // Interned: the mdbx view dies with its transaction, and evmone
         // expects the bytes to outlive the call.
         auto [it, ins] = host_code_cache_.try_emplace(acc.code_hash);
         if (ins) it->second.assign(acc.code_bytes.data(), acc.code_bytes.size());
-        p_code_cache += span(p_c1, clock_now());
     }
     j.clear();
-    if (prof) {
-        P::ns[P::kAccIns].fetch_add(p_acc_ins, std::memory_order_relaxed);
-        P::ns[P::kAccRec].fetch_add(p_acc_rec, std::memory_order_relaxed);
-        P::ns[P::kSlotMaps].fetch_add(p_slot_maps, std::memory_order_relaxed);
-        P::ns[P::kSlotRec].fetch_add(p_slot_rec, std::memory_order_relaxed);
-        P::ns[P::kCodeRec].fetch_add(p_code_rec, std::memory_order_relaxed);
-        P::ns[P::kCodeCache].fetch_add(p_code_cache, std::memory_order_relaxed);
-        P::ns[P::kTotal].fetch_add(span(p_t0, clock_now()), std::memory_order_relaxed);
-        P::n[P::kTotal].fetch_add(1, std::memory_order_relaxed);
-    }
 }
 
 #endif  // HOST_EXEC
