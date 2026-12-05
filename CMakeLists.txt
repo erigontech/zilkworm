@@ -263,6 +263,7 @@ if(BUILD_TESTING)
   # Node tests exist only in the HOST_EXEC configuration.
   if(ZILK_HOST_EXEC)
     target_sources(zilkworm.tests PRIVATE
+      zilk_core/node/absence_filter_test.cpp
       zilk_core/node/keccak_memo_batch_test.cpp
       zilk_core/node/db_trace_test.cpp
       zilk_core/node/host_db_test.cpp

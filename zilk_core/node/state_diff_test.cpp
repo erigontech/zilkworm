@@ -20,6 +20,7 @@
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,7 @@
 #include <zilk_core/core/rlp/encode.hpp>
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/core/types_zz/account.hpp>
+#include <zilk_core/node/absence_filter.hpp>
 #include <zilk_core/node/snapshot_import.hpp>
 #include <nlohmann/json.hpp>
 
@@ -518,6 +520,59 @@ TEST_CASE("apply_diff reaches the root a full rebuild reaches", "[node][diff][un
         if (w_m.count(addr)) continue;
         CHECK_FALSE(db_base->get_account(*rtxn, addr).has_value());
     }
+}
+
+TEST_CASE("apply_diff puts the range's keys in a live absence filter", "[node][diff][unit17][absent]") {
+    Temp t{"apply-absent"};
+    const World w_n = make_world(60);
+    const World w_m = advance(w_n);
+    evmc::bytes32 root_n{}, root_m{};
+    auto db = import_world(t, "base", w_n, 1000, root_n);
+    root_m = world_root(w_m);
+    auto filter = std::make_shared<AbsenceFilter>(AbsenceFilter::Mode::kOn);
+    db->set_absent_filter(filter);
+    REQUIRE(filter->begin_build(*db));
+    while (!filter->scan_done()) (void)filter->build_step(*db);
+    filter->finish_build();
+
+    // The scan covers every base key; a "no" here would be a false negative.
+    for (const auto& [addr, a] : w_n) {
+        CHECK(filter->probe_account(addr));
+        for (const auto& [slot, val] : a.slots) {
+            if (!evmc::is_zero(val)) CHECK(filter->probe_slot(addr, slot));
+        }
+        if (!a.code.empty()) CHECK(filter->probe_code(kec(ByteView{a.code.data(), a.code.size()})));
+    }
+
+    // A contract the range creates, code and slots included.
+    evmc::address fresh{};
+    Bytes fresh_code;
+    for (const auto& [addr, a] : w_m) {
+        if (!w_n.count(addr) && !a.code.empty()) {
+            fresh = addr;
+            fresh_code = a.code;
+            break;
+        }
+    }
+    REQUIRE(!evmc::is_zero(fresh));
+    const auto fresh_ch = kec(ByteView{fresh_code.data(), fresh_code.size()});
+    CHECK_FALSE(filter->probe_account(fresh));
+    CHECK_FALSE(filter->probe_code(fresh_ch));
+
+    write_diff(t, "d", w_n, w_m, 1000, 1100, root_n, root_m);
+    auto rep = apply_diff(*db, t.dir / "d");
+    INFO(to_string(rep.error()));
+    REQUIRE(rep.has_value());
+
+    // Readable through the probe path: "absent" would have skipped mdbx.
+    auto rtxn = db->begin_read();
+    REQUIRE(rtxn.has_value());
+    CHECK(db->get_account(*rtxn, fresh).has_value());
+    CHECK(filter->probe_account(fresh));
+    CHECK(filter->probe_slot(fresh, be32(1)));
+    CHECK(db->get_storage(*rtxn, fresh, be32(1)).has_value());
+    CHECK(filter->probe_code(fresh_ch));
+    CHECK(db->get_code(*rtxn, fresh_ch).has_value());
 }
 
 TEST_CASE("apply_diff on a database with no hash-keyed table keeps it that way",

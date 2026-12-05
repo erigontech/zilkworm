@@ -30,7 +30,11 @@
 #include <zilk_core/node/extent_store.hpp>
 #include <zilk_core/node/store_layout.hpp>
 
+#include <memory>
+
 namespace zilkworm::host {
+
+class AbsenceFilter;
 
 class HostDb {
   public:
@@ -695,6 +699,19 @@ class HostDb {
     const Options& options() const noexcept { return opts_; }
     StoreLayout layout() const noexcept { return opts_.schema; }
 
+    //! --absent-filter: the absence filter reads probe through and the commit
+    //! path inserts into. Null (off): every read goes to mdbx as before.
+    void set_absent_filter(std::shared_ptr<AbsenceFilter> f) noexcept { absent_ = std::move(f); }
+    const std::shared_ptr<AbsenceFilter>& absent_filter() const noexcept { return absent_; }
+    //! The persist file beside the store.
+    std::filesystem::path absent_filter_path() const;
+    //! The filter's three tables, for the build scan.
+    MDBX_dbi account_dbi() const noexcept { return accounts_; }
+    MDBX_dbi storage_dbi() const noexcept { return storage_; }
+    MDBX_dbi code_dbi() const noexcept { return code_; }
+    //! The store path the node was opened on.
+    const std::filesystem::path& path() const noexcept { return path_; }
+
     //! Truncated node key: the first 8 bytes of the hash, matching
     //! zilkworm::hash_key8 so the host store and the witness MPHF agree on what
     //! a node key is (unit 02 §2.1).
@@ -816,6 +833,10 @@ class HostDb {
     MDBX_dbi bal_{0};  //!< block access lists, retention window; 0 on an older read-only store
     MDBX_dbi gc_{0};
     MDBX_dbi meta_{0};
+
+    //! --absent-filter; set once at startup, before any read or commit.
+    std::shared_ptr<AbsenceFilter> absent_;
+    std::filesystem::path path_;
 };
 
 }  // namespace zilkworm::host

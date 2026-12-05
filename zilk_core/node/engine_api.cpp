@@ -1357,6 +1357,9 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 (detail && job.out.mem.valid ? mem_json(job.out) : std::string{}) +
                                 // the hotter-contract warmer's tally, "" with --hot-warm off
                                 pipe_.hotwarm_json() + pipe_.warmrec_json() + pipe_.pressure_json() +
+                                // --absent-filter: the block's cumulative probes, "absent" answers,
+                                // verify false negatives, state and GiB; "" with the flag off
+                                (detail ? pipe_.absent_json() : std::string{}) +
                                 // "us" and "majflt" come last, so that nothing before them moves. "us":
                                 // the pipeline's stretches in microseconds (pipeline = their sum + untimed);
                                 // "parts" splits sync, setup, prewarm, exec, prefetch, witness and tail, and

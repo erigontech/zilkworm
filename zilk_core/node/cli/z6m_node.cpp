@@ -847,6 +847,14 @@ void usage() {
         "                         restart re-advises the page lists instead of walking\n"
         "                         every row again; a missing or corrupt file starts\n"
         "                         cold, as before (default off)\n"
+        "  --absent-filter <off|on|verify>\n"
+        "                         a bloom filter over the store's flat keys: a\n"
+        "                         flat-cache miss it answers absent skips the mdbx\n"
+        "                         read (0 SSD reads for a key that is not there).\n"
+        "                         Built by a background scan on first use, persisted\n"
+        "                         beside the store. verify cross-checks every absent\n"
+        "                         in mdbx (the gate; 0 false negatives expected)\n"
+        "                         (default off)\n"
         "  --warm-record <dir>    record the keys execution reads (accounts, slots,\n"
         "                         code; decayed hit score) into <dir>/keys.wrec every\n"
         "                         --warm-record-snapshot-s and at a clean stop, and at\n"
@@ -1017,6 +1025,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     uint32_t hot_warm_prune_s = 0;
     bool hot_warm_prune_pageout = false;
     std::string hot_warm_persist;  // --hot-warm-persist <path>; empty = off
+    std::string absent_filter = "off";  // --absent-filter off|on|verify
     std::string warm_record;  // --warm-record <dir>; empty = off
     double warm_record_gib = 0, warm_record_halflife = 300;
     uint32_t warm_record_threads = 8, warm_record_snapshot_s = 600;
@@ -1231,6 +1240,13 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--hot-warm-persist") {
             hot_warm_persist = next("--hot-warm-persist");
+        }
+        else if (a == "--absent-filter") {
+            absent_filter = next("--absent-filter");
+            if (absent_filter != "off" && absent_filter != "on" && absent_filter != "verify") {
+                std::fprintf(stderr, "--absent-filter: off, on or verify\n");
+                return 2;
+            }
         }
         else if (a == "--warm-record") warm_record = next("--warm-record");
         else if (a == "--warm-record-gib") {
@@ -1949,6 +1965,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.hot_warm_prune_s = hot_warm_prune_s;
     pc.hot_warm_prune_pageout = hot_warm_prune_pageout;
     pc.hot_warm_persist = hot_warm_persist;
+    pc.absent_filter = absent_filter == "on"       ? AbsenceFilter::Mode::kOn
+                       : absent_filter == "verify" ? AbsenceFilter::Mode::kVerify
+                                                   : AbsenceFilter::Mode::kOff;
     pc.warm_record = warm_record;
     pc.warm_record_bytes = static_cast<uint64_t>(warm_record_gib * static_cast<double>(1ull << 30));
     pc.warm_record_threads = warm_record_threads;
