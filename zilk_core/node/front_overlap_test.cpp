@@ -2082,6 +2082,7 @@ Bytes witness_at(Node& n, uint64_t number) {
 
 //! Whatever goes to std::cout while it lives (the node's log lines).
 struct Cout {
+    Cout() = default;
     std::ostringstream buf;
     std::streambuf* const old{std::cout.rdbuf(buf.rdbuf())};
     ~Cout() { std::cout.rdbuf(old); }

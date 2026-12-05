@@ -128,9 +128,11 @@ class CertainPrefetch {
     CertainPrefetch& operator=(const CertainPrefetch&) = delete;
 
     //! A block's jobs; nothing published for an empty list. The readers drop whatever the previous publish held.
+    //! A publish for a block whose execution already ended (a late front driver) is dropped: its workers are gone.
     void publish(uint64_t block_number, std::vector<CertainJob> jobs) {
         if (jobs.empty()) return;
         std::lock_guard lk{mu_};
+        if (block_number != 0 && block_number == finished_) return;
         if (active_ != nullptr) active_->stop.store(true, std::memory_order_relaxed);
         active_ = std::make_shared<Block>();
         active_->number = block_number;
@@ -144,6 +146,7 @@ class CertainPrefetch {
     Stats finish(uint64_t block_number) {
         Stats s;
         std::lock_guard lk{mu_};
+        finished_ = block_number;
         if (active_ != nullptr && active_->number == block_number) {
             s.n = active_->n.load(std::memory_order_relaxed);
             s.hit = active_->hit.load(std::memory_order_relaxed);
@@ -284,7 +287,8 @@ class CertainPrefetch {
     mutable std::mutex mu_;
     std::condition_variable cv_;
     std::shared_ptr<Block> active_;
-    uint64_t gen_{0};   //!< one per publish and per finish: a reader waits while it has not changed
+    uint64_t finished_{0};  //!< the last block execute() finished: its late publish is dropped
+    uint64_t gen_{0};       //!< one per publish and per finish: a reader waits while it has not changed
     bool stop_all_{false};
 };
 
