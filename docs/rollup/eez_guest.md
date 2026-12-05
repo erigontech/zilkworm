@@ -89,6 +89,7 @@ The host converts each `debug_executionWitness` result to MFBD with `z6m_json_wi
 |---|---|
 | Type 0x45 | `Z6M_EEZ` is ON in native builds, but only a chain config with the Rollup0 rules admits a native transaction; `pre_validate_transaction` without the `eez` argument (mempool, spec pass) rejects it |
 | chainId 6290 | A chain config with chainId 6290 and no `eez` key selects the Rollup0 rules, because the captured fixtures rely on it; `"eez": false` opts out |
+| Type 0x7e | Rejected only because the transaction decoder refuses unknown types; no rule in the statement names it |
 
 ## Not covered
 
