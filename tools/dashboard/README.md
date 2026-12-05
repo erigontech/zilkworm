@@ -72,7 +72,7 @@ Endpoints: `/`, `/api`, `/api/events?limit=N` (the same rows and statuses as `/a
 
 The Steps per block card plots leaf steps and leaf prove time for the last 200 proven blocks (from the `block` events) with their averages and the witness source.
 
-Tip proving: `block` events fill the Tip proving table (last 30 blocks, reorged rows marked) and the reorg count; `status.json` `provenHead`, `provenLag`, `settledLag`, `settleDepth`, `reorgs`, `settleHalted` and `settleHaltReason` feed the proven and settled lag tiles, the reorg tile and the red SETTLEMENT HALTED banner. All of them are optional. The Failures card also lists failed `block` events. The page shows "FALLING BEHIND" (with `behindReason` as its text when given) when `status.json` says `behind` or the settled lag grew over the last 10 minutes.
+Tip proving: `block` events fill the Tip proving table (last 30 blocks, reorged rows marked) and the reorg count; `status.json` `provenHead`, `provenLag`, `settledLag`, `settleDepth`, `reorgs`, `settleHalted` and `settleHaltReason` feed the proven and settled lag tiles, the reorg tile and the red SETTLEMENT HALTED banner. A block covered by a multi-block proof (`proofBlocks`, `proofFirst`, `proofLast`, `proofProveMs` on its `block` event) shows its per-block share of the proof time with the whole proof's time and K, e.g. `3.4s of 17s (K5)`. All of them are optional. The Failures card also lists failed `block` events. The page shows "FALLING BEHIND" (with `behindReason` as its text when given) when `status.json` says `behind` or the settled lag grew over the last 10 minutes.
 
 | stage tag | when |
 |---|---|

@@ -356,7 +356,7 @@ function renderTip(d){
     if (r.status === "proven" && gTag(d)) stc.append(gTag(d));
     b.append(h("tr", {class:re ? "failedrow" : ""}, h("td", {class:"mono"}, r.block), h("td", {class:"l mono"}, r.hash ? r.hash.slice(0, 10) : "–"),
       h("td", null, r.txs != null ? fmtN(r.txs) : "–"), h("td", null, r.gas != null ? fmtN(r.gas) : "–"), h("td", null, r.steps != null ? fmtN(r.steps) : "–"),
-      h("td", null, r.ms != null ? fmtS(r.ms) : "–"), stc, h("td", {class:"l mono"}, re && r.newHash ? "now " + r.newHash.slice(0, 10) : ""), h("td", null, clock(r.ts))));
+      h("td", {title:r.proofBlocks > 1 ? "per-block share of one proof over blocks " + r.proofFirst + " to " + r.proofLast : ""}, r.ms != null ? fmtS(r.ms) : r.proveMs != null ? (r.proofBlocks > 1 && r.proofProveMs != null ? fmtS(r.proveMs) + " of " + fmtS(r.proofProveMs) + " (K" + r.proofBlocks + ")" : fmtS(r.proveMs)) : "–"), stc, h("td", {class:"l mono"}, re && r.newHash ? "now " + r.newHash.slice(0, 10) : ""), h("td", null, clock(r.ts))));
   }
   w.append(h("table", null, h("thead", null, h("tr", null, th("Block","l"), th("Hash","l"), th("Txs"), th("Gas"), th("Steps"), th("Prove time"), th("Status"), th("Replaced by","l"), th("Time"))), b));
 }

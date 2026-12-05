@@ -1,0 +1,19 @@
+{
+  "run_dir": "/path/to/run",
+  "chain_id": 100,
+  "erigon_rpc": "http://127.0.0.1:28545",
+  "interval_s": 2.0,
+  "settle_poll_s": 60,
+  "sources": [
+    {"prover": "zilkworm-zisk", "run": "S6A", "events": "/path/to/run/live/events.jsonl", "store": "/path/to/run/stores/tip/100",
+     "spans": true, "static": true, "aggregates": true,
+     "meta": {"name": "Zilkworm on ZisK", "zkvm": "ZisK 1.4.0-alpha", "hardware": {"gpu": "2 x NVIDIA RTX PRO 5000 Blackwell"}}},
+    {"prover": "zilkworm-airbender", "events": "/path/to/airbender_events.jsonl", "static": true}
+  ],
+  "settlement_chains": [
+    {"name": "Sepolia", "chain_id": 11155111, "rpc": "https://ethereum-sepolia-rpc.publicnode.com",
+     "explorer_tx": "https://sepolia.etherscan.io/tx/<hash>", "explorer_address": "https://sepolia.etherscan.io/address/<addr>",
+     "contracts": [{"address": "0x0000000000000000000000000000000000000000", "from_block": 0, "label": "multi-block guest",
+                    "elf_label": "ELF ef8ae343", "deployment": "/path/to/sepolia_deployment.json"}]}
+  ]
+}

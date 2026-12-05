@@ -246,6 +246,23 @@ class RemoteFields(unittest.TestCase):
             self.assertNotIn(k, leaf)
 
 
+class TipSpan(unittest.TestCase):
+    def test_multi_block_share(self):
+        tips = {}
+        h = "0x" + "ab" * 32
+        e = dict(block=7, hash=h, proveMs=3379, proofBlocks=5, proofFirst=3, proofLast=7, proofProveMs=16896)
+        self.assertEqual(pd.Events.tip_event(tips, e, "proven", 1.0), 0)
+        t = tips[(7, h)]
+        self.assertEqual((t["proveMs"], t["proofBlocks"], t["proofFirst"], t["proofProveMs"]), (3379, 5, 3, 16896))
+
+    def test_single_block_without_span_fields(self):
+        tips = {}
+        h = "0x" + "cd" * 32
+        pd.Events.tip_event(tips, dict(block=8, hash=h, proveMs=8000), "proven", 1.0)
+        t = tips[(8, h)]
+        self.assertEqual((t["proveMs"], t["proofBlocks"]), (8000, None))
+
+
 class SettlementFields(unittest.TestCase):
     def test_lag_and_settle_fields(self):
         spec = zspec("cargo-zisk 1.4.0-alpha", 7000)

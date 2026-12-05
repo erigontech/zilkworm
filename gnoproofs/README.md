@@ -8,8 +8,10 @@ An Ethproofs-style tracker of block proofs for Gnosis mainnet (chain 100). One P
 |---|---|
 | Start | `python3 -I gnoproofs/server.py --config <config.json> --bind 127.0.0.1 --bind <tailscale ip> --port 8592 --allowed-host <host>` (never a wildcard bind; other Host headers get 403, other methods 405) |
 | Config | `run_dir`, `chain_id`, `erigon_rpc`, `interval_s`, `sources[]`; the database is `<run_dir>/gnoproofs.sqlite`, copied public values go to `<run_dir>/proofs/<prover>/` |
-| Source | `prover` (id), `events` (event log, tailed by inode and offset), optional `driver_events` (per-block witness and emulator times), `store` (proof store whose public values are copied before pruning), `live_dir` (status, deployment and the anvil settlement), `aggregates`, `meta` (self-reported prover facts) |
+| Source | `prover` (id), `events` (event log, tailed by inode and offset), optional `run` (label: several sources may share one prover, one per bounded run, each with its own cursor), `driver_events` (per-block witness and emulator times), `store` (proof store whose public values are copied before pruning), `spans` (store keeps one `<anchor>-<last>.json` per real proof, single or multi-block), `static` (feed is finished: coverage stops at its last proof, not the chain head), `live_dir` (status, deployment and the anvil settlement), `aggregates`, `meta` (self-reported prover facts) |
+| Settlement chains | `settlement_chains[]`: `name`, `chain_id`, `rpc` (public JSON-RPC, read only), `explorer_tx` and `explorer_address` (links with `<hash>` or `<addr>`), `contracts[]` (`address`, `from_block`, `label`, `elf_label`, optional `deployment` json). `RangeVerified` logs are scanned from `from_block` in 20,000-block steps, at most every `settle_poll_s` (60) seconds, with a cursor per contract |
 | Another prover | Add a source with its own `prover` id and `events` path and restart. Proof rows are per prover and block, so several proofs per block are kept |
+| Multi-block proofs | A `block` event with `proofBlocks` > 1 (`proofFirst`, `proofLast`, `proofProveMs`) is one row per covered block sharing one proof: `proving_ms` is the per-block share, `proof_prove_ms` the whole proof's time. The proof's public values (anchor = parent of `proofFirst`, terminal = `proofLast`) are checked against Erigon for every covered block. Coverage counts every block in the span |
 | Per-block prover events | Lines with `event` proof or skipped (Airbender) map onto block events: `cycles` to steps, `timings.proveMs` to proving time, `timings.totalMs` to wall time, `verified` to the prover-reported verifier result |
 | Real or mock | Per event: a `tool` of `mock` or `fake` is mock, else its `real` flag, else its `backend`; unknown counts as mock. `prover`, `tool`, `proofBytes`, `proveMs` (alias `provingMs`), `gpu` (alias `gpuId`) and `hardwareId` are read when present |
 | Verifier | `verify_proof` in `indexer.py` is the one place to call a real verifier |
@@ -25,8 +27,8 @@ All GET, JSON.
 | `/api/blocks/<n>` | Block from Erigon, every proof with decoded public values and checks, the ranges it is in with their settlement, its incidents |
 | `/api/provers` | Every prover with coverage, latency, real and mock counts over the last hour |
 | `/api/provers/<id>` | Prover facts, coverage (1 h, 24 h, all), missed blocks, latency distributions (emulator, wall, proving, block to proof), ms per million gas |
-| `/api/aggregates?limit=` | Ranges with stage times, real or mock per stage, public values check |
-| `/api/settlements?limit=&before=` | RangeVerified settlements on the local anvil (chain 31337, a test chain), with the range behind each |
+| `/api/aggregates?limit=&prover=` | Ranges with stage times, real or mock per stage, public values check, the proof spans behind each and any public-chain settlement |
+| `/api/settlements?limit=&before=` | RangeVerified settlements: Sepolia (public test network) and the local anvil (chain 31337, a test chain), each with the range, explorer link, Erigon check and the real proofs behind it; `contracts` lists the scanned Sepolia contracts |
 | `/api/incidents?status=&prover=&limit=` | Incidents, newest first |
 | `/api/method` | How each number is computed and what is mock or self-reported |
 | `/api/status` | Raw indexer state |

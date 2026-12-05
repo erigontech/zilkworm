@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS incident(id INTEGER PRIMARY KEY, key TEXT UNIQUE, typ
 CREATE TABLE IF NOT EXISTS job_time(prover_id TEXT, block_number INTEGER, block_hash TEXT, witness_ms INTEGER,
   leaf_ms INTEGER, PRIMARY KEY(prover_id, block_number, block_hash));
 CREATE TABLE IF NOT EXISTS cursor(name TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS segment(prover_id TEXT, run TEXT, first_block INTEGER, last_block INTEGER, PRIMARY KEY(prover_id, run));
 """
 
 
@@ -55,7 +56,7 @@ def hexint(v):
 
 def rpc(url, method, params, timeout=10):
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
-    req = urllib.request.Request(url, body, {"content-type": "application/json"})
+    req = urllib.request.Request(url, body, {"content-type": "application/json", "user-agent": "gnoproofs"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         d = json.load(r)
     if "error" in d:
@@ -166,6 +167,8 @@ class Indexer:
             except (OSError, ValueError):
                 pass
         self.proofs_dir = os.path.join(cfg["run_dir"], "proofs")
+        self.run_elf, self.run_meta = {}, {}
+        self.provers = list(dict.fromkeys(s["prover"] for s in self.sources))
         self.running = {}
         self.state = {"erigon_head": None, "erigon_head_ts": None, "anvil_head": None, "loop_status": None,
                       "deployment": None, "last_tick": None, "tick_ms": None, "errors": {}, "started": time.time(),
@@ -175,15 +178,23 @@ class Indexer:
         db.executescript(SCHEMA)
         have = {r[1] for r in db.execute("PRAGMA table_info(proof)")}
         for col, typ in (("tool", "TEXT"), ("hardware_id", "TEXT"), ("engine", "TEXT"), ("prover_verified", "INTEGER"),
-                         ("timings", "TEXT")):
+                         ("timings", "TEXT"), ("run", "TEXT DEFAULT ''"), ("proof_first", "INTEGER"), ("proof_last", "INTEGER"),
+                         ("proof_blocks", "INTEGER"), ("proof_prove_ms", "INTEGER"), ("elf_sha256", "TEXT")):
             if col not in have:
                 db.execute(f"ALTER TABLE proof ADD COLUMN {col} {typ}")
-        for s in self.sources:
-            m = s.get("meta", {})
+        db.execute("UPDATE proof SET proof_prove_ms=proving_ms WHERE proof_prove_ms IS NULL AND proving_ms IS NOT NULL")
+        have = {r[1] for r in db.execute("PRAGMA table_info(settlement)")}
+        for col, typ in (("chain", "TEXT DEFAULT 'local'"), ("chain_id", "INTEGER DEFAULT 31337"), ("explorer_url", "TEXT"),
+                         ("block_hash", "TEXT"), ("block_number_l1", "INTEGER")):
+            if col not in have:
+                db.execute(f"ALTER TABLE settlement ADD COLUMN {col} {typ}")
+        for pr in self.provers:
+            ss = [x for x in self.sources if x["prover"] == pr]
+            m = next((x["meta"] for x in ss if x.get("meta")), {})
             db.execute("INSERT OR REPLACE INTO prover VALUES(?,?,?,?,?,?,?,?,?,?,?)", (
-                s["prover"], m.get("name", s["prover"]), m.get("team"), m.get("zkvm"), m.get("execution_client"),
-                m.get("proving_mode"), json.dumps(dict(hardware(), **m.get("hardware", {}))), m.get("elf_sha256"),
-                s.get("events"), int(bool(s.get("aggregates"))),
+                pr, m.get("name", pr), m.get("team"), m.get("zkvm"), m.get("execution_client"),
+                m.get("proving_mode"), json.dumps(m["hardware"] if "hardware" in m else hardware()), m.get("elf_sha256"),
+                ", ".join(x["events"] for x in ss if x.get("events")), int(any(x.get("aggregates") for x in ss)),
                 json.dumps(["team", "zkvm", "execution_client", "proving_mode", "hardware"])))
         db.commit()
         db.close()
@@ -206,15 +217,19 @@ class Indexer:
 
     # event logs, one cursor (inode, offset) per prover
     def read_events(self, db, src):
-        path, prover = src.get("events"), src["prover"]
+        path, prover, run = src.get("events"), src["prover"], src.get("run", "")
         try:
             st = os.stat(path) if path else None
         except OSError:
             st = None
-        self.state["sources"][prover] = {"events": path, "present": bool(st), "size": st.st_size if st else None}
+        self.state["sources"].setdefault(prover, {"events": path, "present": False, "size": 0, "runs": 0})
+        ss = self.state["sources"][prover]
+        if run:
+            ss["runs"] = len({s.get("run") for s in self.sources if s["prover"] == prover and s.get("run")})
+        ss["present"] = ss["present"] or bool(st)
         if not st:
             return
-        name = "events:" + prover
+        name = "events:" + prover + (":" + run if run else "")
         c = self.cur_get(db, name, {"ino": None, "off": 0})
         off = c["off"] if c["ino"] == st.st_ino and st.st_size >= c["off"] else 0
         if off == st.st_size:
@@ -226,7 +241,7 @@ class Indexer:
         for line in data[:end].splitlines():
             try:
                 e = json.loads(line)
-                self.on_event(db, prover, e)
+                self.on_event(db, prover, e, run)
             except Exception:
                 traceback.print_exc()
         self.cur_set(db, name, {"ino": st.st_ino, "off": off + end})
@@ -274,11 +289,13 @@ class Indexer:
                 AND j.block_number=proof.block_number AND j.block_hash=proof.claimed_hash)
                 WHERE prover_id=? AND exec_ms IS NULL""", (pr,))
 
-    def on_event(self, db, prover, e):
+    def on_event(self, db, prover, e, run=""):
         e = normalize(e)
         stage, status, t = e.get("stage"), e.get("status"), ts(e["ts"])
         backend = e.get("backend")
         mock, basis = mock_of(e)
+        if stage == "loop" and e.get("elfSha256"):
+            self.run_elf[(prover, run)] = e["elfSha256"]
         if stage == "block":
             n = e.get("block")
             if status == "running":
@@ -289,9 +306,15 @@ class Indexer:
             elif status == "proven":
                 size = ev(e, "proofBytes", "proofSizeBytes", "proofSize")
                 gpu = ev(e, "gpu", "gpuId")
+                pf = e.get("proofFirst") if e.get("proofBlocks") else None
+                pl = e.get("proofLast") if e.get("proofBlocks") else None
+                pb = e.get("proofBlocks")
+                rm = self.run_meta.get((prover, run), (None, None, None))
+                ppm = e.get("proofProveMs")
                 db.execute("""INSERT INTO proof(prover_id,block_number,claimed_hash,attempt,backend,is_mock,mock_basis,
                     gpu,tx_count,gas_used,steps,wall_ms,proving_ms,started_at,proven_at,proof_size_bytes,tool,hardware_id,engine,
-                    prover_verified,timings) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    prover_verified,timings,run,proof_first,proof_last,proof_blocks,proof_prove_ms,elf_sha256)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(prover_id,block_number,claimed_hash) DO UPDATE SET attempt=excluded.attempt,
                     backend=excluded.backend,is_mock=excluded.is_mock,mock_basis=excluded.mock_basis,gpu=excluded.gpu,
                     tx_count=excluded.tx_count,gas_used=excluded.gas_used,steps=excluded.steps,
@@ -299,15 +322,18 @@ class Indexer:
                     started_at=coalesce(excluded.started_at,started_at),proven_at=excluded.proven_at,
                     proof_size_bytes=coalesce(excluded.proof_size_bytes,proof_size_bytes),tool=excluded.tool,
                     hardware_id=excluded.hardware_id,engine=excluded.engine,prover_verified=excluded.prover_verified,
-                    timings=excluded.timings,publics_check=CASE WHEN prover_verified IS NOT excluded.prover_verified
+                    timings=excluded.timings,run=excluded.run,proof_first=excluded.proof_first,
+                    proof_last=excluded.proof_last,proof_blocks=excluded.proof_blocks,
+                    proof_prove_ms=excluded.proof_prove_ms,elf_sha256=excluded.elf_sha256,publics_check=CASE WHEN prover_verified IS NOT excluded.prover_verified
                     THEN 'pending' ELSE publics_check END""",
                            (prover, n, e["hash"].lower(), e.get("attempt"), backend, mock, basis,
                             None if gpu is None else str(gpu), e.get("txs"), e.get("gasUsed"), e.get("steps"),
                             e.get("durationMs"), ev(e, "proveMs", "provingMs"),
                             self.running.pop((prover, n), None) or (ts(e["startedAt"]) if e.get("startedAt") else None), t,
-                            size, e.get("tool"), ev(e, "hardwareId", "hardware_id"), e.get("prover"),
+                            size, e.get("tool") or rm[0], ev(e, "hardwareId", "hardware_id") or rm[1], e.get("prover") or rm[2],
                             None if e.get("verified") is None else int(bool(e["verified"])),
-                            json.dumps(e["timings"]) if e.get("timings") else None))
+                            json.dumps(e["timings"]) if e.get("timings") else None, run, pf, pl, pb,
+                            ppm if ppm is not None else ev(e, "proveMs", "provingMs"), self.run_elf.get((prover, run))))
                 self.resolve(db, "type='block_failed' AND prover_id=? AND block_from=?", (prover, n), t)
             elif status == "failed":
                 self.incident(db, f"block_failed:{prover}:{n}", "block_failed", prover, n, n,
@@ -320,13 +346,18 @@ class Indexer:
                                (prover, n, e["oldHash"].lower()))
         elif stage in RANGE_STAGES:
             f, to = e.get("from"), e.get("to")
-            if f is None:
+            if f is None or status == "prefeed":
                 return
             db.execute("""INSERT INTO aggregate(prover_id,range_from,range_to,attempt,backend,is_mock,stage_real,status)
                 VALUES(?,?,?,?,?,?,'{}','running') ON CONFLICT(prover_id,range_from,range_to) DO UPDATE SET
                 attempt=max(coalesce(attempt,0),excluded.attempt)""",
                        (prover, f, to, e.get("attempt"), backend, mock))
             upd = {}
+            if stage == "leaf" and status == "done" and not mock:
+                self.run_meta[(prover, run)] = (e.get("tool"), ev(e, "hardwareId", "hardware_id"), e.get("prover"))
+                db.execute("""UPDATE proof SET tool=coalesce(tool,?), hardware_id=coalesce(hardware_id,?), engine=coalesce(engine,?)
+                    WHERE prover_id=? AND block_number BETWEEN ? AND ?""",
+                           (e.get("tool"), ev(e, "hardwareId", "hardware_id"), e.get("prover"), prover, f, to))
             if status == "done":
                 r = db.execute("SELECT stage_real FROM aggregate WHERE prover_id=? AND range_from=? AND range_to=?",
                                (prover, f, to)).fetchone()
@@ -361,9 +392,11 @@ class Indexer:
                 sets = ",".join(f"{k}=?" for k in upd)
                 db.execute(f"UPDATE aggregate SET {sets} WHERE prover_id=? AND range_from=? AND range_to=?",
                            (*upd.values(), prover, f, to))
+        elif stage == "loop" and status == "stopped" and run:
+            db.execute("UPDATE aggregate SET status='abandoned' WHERE prover_id=? AND status='running' AND tx_hash IS NULL", (prover,))
         elif stage == "loop" and status in ("warning", "retrying", "stopped"):
             self.incident(db, f"loop_{status}:{prover}:{e['ts']}", f"loop_{status}", prover, None, None,
-                          e.get("message") or e.get("error") or "", t, "resolved" if status == "stopped" else "open")
+                          e.get("message") or e.get("error") or "", t, "resolved" if status == "stopped" or run else "open")
 
     # status.json and deployment.json of the settling loop
     def read_status(self, db, now):
@@ -405,9 +438,11 @@ class Indexer:
             os.makedirs(os.path.join(pdir, d), exist_ok=True)
         bdir = os.path.join(store, "jobs", "block")
         try:
-            names = os.listdir(bdir)
+            names = os.listdir(bdir) if not src.get("spans") else []
         except OSError:
             names = []
+        if src.get("spans"):
+            self.scan_spans(db, src, pdir)
         for name in names:
             if not name.isdigit():
                 continue
@@ -456,6 +491,32 @@ class Indexer:
                 db.execute("UPDATE proof SET public_values=?, program_vk=?, proof_path=?, "
                            "proof_size_bytes=coalesce(proof_size_bytes, ?) WHERE id=?",
                            (leaf.get("publics"), leaf.get("programVk"), b if size else None, size, r["id"]))
+
+    # public values per real proof (one store file per span)
+    def scan_spans(self, db, src, pdir):
+        store, prover, run = src["store"], src["prover"], src.get("run", "")
+        os.makedirs(os.path.join(pdir, "span"), exist_ok=True)
+        rows = db.execute("""SELECT DISTINCT coalesce(proof_first, block_number), coalesce(proof_last, block_number) FROM proof
+            WHERE prover_id=? AND run=? AND public_values IS NULL""", (prover, run)).fetchall()
+        for f, l in rows:
+            dst = os.path.join(pdir, "span", f"{run}-{f}-{l}.json")
+            if not os.path.exists(dst):
+                for sub in ("zisk", "real"):
+                    try:
+                        j = json.load(open(os.path.join(store, sub, "leaf", f"{f - 1}-{l}.json")))
+                    except (OSError, ValueError):
+                        continue
+                    with open(dst + ".part", "w") as fo:
+                        json.dump({k: j.get(k) for k in ("publics", "programVk", "proofBytes", "proveMs", "gpu", "hardwareId",
+                                                         "anchorNumber", "isAggregate")}, fo, indent=1)
+                    os.replace(dst + ".part", dst)
+                    break
+            if os.path.exists(dst):
+                j = json.load(open(dst))
+                db.execute("""UPDATE proof SET public_values=?, program_vk=?, proof_size_bytes=coalesce(?, proof_size_bytes),
+                    hardware_id=coalesce(hardware_id, ?), proof_path=? WHERE prover_id=? AND run=? AND block_number BETWEEN ? AND ?
+                    AND public_values IS NULL""",
+                           (j.get("publics"), j.get("programVk"), j.get("proofBytes"), j.get("hardwareId"), dst, prover, run, f, l))
 
     # canonical blocks from Erigon
     def fetch_blocks(self, db, now):
@@ -520,6 +581,67 @@ class Indexer:
                 "confirmed" if rc and hexint(rc["status"]) == 1 else "failed"))
         self.cur_set(db, name, latest)
 
+    # RangeVerified logs on public chains, cursor per contract
+    def settle_contracts(self):
+        out = []
+        for ch in self.cfg.get("settlement_chains", []):
+            for c in ch.get("contracts", []):
+                dep = {}
+                try:
+                    dep = json.load(open(c["deployment"])) if c.get("deployment") else {}
+                except (OSError, ValueError):
+                    pass
+                out.append(dict(c, chain=ch["name"], chain_id=ch["chain_id"], rpc=ch["rpc"], explorer_tx=ch.get("explorer_tx"),
+                                explorer_address=ch.get("explorer_address"), address=c["address"].lower(),
+                                verifier=(dep.get("ziskVerifier") or {}).get("address") or c.get("verifier"),
+                                elf_sha256=dep.get("leafElfSha256") or c.get("elf_sha256"),
+                                anchor=dep.get("anchor") or c.get("anchor"), deployed_tx=(dep.get("rangeVerifier") or {}).get("txHash")))
+        return out
+
+    def read_settle_chains(self, db):
+        if time.time() - self.state.get("settle_polled", 0) < self.cfg.get("settle_poll_s", 60):
+            return
+        self.state["settle_polled"] = time.time()
+        for c in self.settle_contracts():
+            name, url = "chain:%s:%s" % (c["chain_id"], c["address"]), c["rpc"]
+            latest = hexint(rpc(url, "eth_blockNumber", []))
+            self.state.setdefault("chain_heads", {})[c["chain"]] = latest
+            last = self.cur_get(db, name, c["from_block"] - 1)
+            step = 20000
+            while last < latest:
+                to = min(latest, last + step)
+                logs = rpc(url, "eth_getLogs", [{"fromBlock": hex(last + 1), "toBlock": hex(to), "address": c["address"],
+                                                  "topics": [RANGE_VERIFIED_TOPIC]}], timeout=30)
+                for lg in logs:
+                    bn = hexint(lg["blockNumber"])
+                    tm = hexint(lg["blockTimestamp"]) if lg.get("blockTimestamp") else hexint(
+                        rpc(url, "eth_getBlockByNumber", [hex(bn), False])["timestamp"])
+                    rc = rpc(url, "eth_getTransactionReceipt", [lg["transactionHash"]])
+                    d = lg["data"][2:]
+                    w = [d[i:i + 64] for i in range(0, len(d), 64)]
+                    ps = bytes.fromhex(w[4]).rstrip(b"\0").decode("ascii", "replace") if len(w) > 4 else None
+                    tx = lg["transactionHash"].lower()
+                    db.execute("""INSERT OR REPLACE INTO settlement(tx_hash,contract,anvil_block,log_index,anvil_time,
+                        anchor_number,terminal_number,anchor_hash,terminal_hash,terminal_state_root,is_aggregate,proof_system,
+                        gas_used,status,chain,chain_id,explorer_url,block_hash,terminal_check) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
+                        coalesce((SELECT terminal_check FROM settlement WHERE tx_hash=?), 'pending'))""", (
+                        tx, c["address"], bn, hexint(lg["logIndex"]), tm, int(lg["topics"][1], 16), int(lg["topics"][2], 16),
+                        "0x" + w[0], "0x" + w[1], "0x" + w[2], int(w[3], 16), ps, hexint(rc["gasUsed"]) if rc else None,
+                        "confirmed" if rc and hexint(rc["status"]) == 1 else "failed", c["chain"], c["chain_id"],
+                        c["explorer_tx"].replace("<hash>", tx) if c.get("explorer_tx") else None, lg.get("blockHash"), tx))
+                last = to
+                self.cur_set(db, name, last)
+                db.commit()
+
+    # proving segments: static feeds end at their last proof
+    def segments(self, db):
+        for s in {(x["prover"], x.get("run", "")): x for x in self.sources}.values():
+            pr, run = s["prover"], s.get("run", "")
+            lo, hi = db.execute("SELECT min(block_number), max(block_number) FROM proof WHERE prover_id=? AND run=?",
+                                (pr, run)).fetchone()
+            if lo is not None:
+                db.execute("INSERT OR REPLACE INTO segment VALUES(?,?,?,?)", (pr, run, lo, hi if s.get("static") else None))
+
     # public values against Erigon
     def check(self, db, now):
         head = self.state.get("erigon_head") or 0
@@ -537,27 +659,38 @@ class Indexer:
                            (f"proved block hash {p['claimed_hash']}, which Erigon replaced with {b['hash']}", p["id"]))
                 continue
             fails, notes, parent = [], [], None
+            first, last = p["proof_first"] or n, p["proof_last"] or n
+            span = first != last
+            lb = blocks(last) if span else b
+            if not lb:
+                continue
             if p["public_values"]:
                 try:
                     pv = decode_publics(p["public_values"])
                 except ValueError as ex:
                     pv, fails = None, [str(ex)]
                 if pv:
-                    parent = blocks(n - 1)
+                    parent = blocks(first - 1)
                     exp = [("schema", pv["schemaOk"], True), ("chainId", pv["chainId"], self.chain_id),
-                           ("terminalNumber", pv["terminalNumber"], n), ("anchorNumber", pv["anchorNumber"], n - 1),
-                           ("terminalHash (block hash)", pv["terminalHash"], b["hash"]),
-                           ("anchorHash (parent hash)", pv["anchorHash"], b["parent_hash"]),
-                           ("terminalStateRoot (state root)", pv["terminalStateRoot"], b["state_root"]),
+                           ("terminalNumber", pv["terminalNumber"], last), ("anchorNumber", pv["anchorNumber"], first - 1),
+                           ("terminalHash (block hash)", pv["terminalHash"], lb["hash"]),
+                           ("terminalStateRoot (state root)", pv["terminalStateRoot"], lb["state_root"]),
                            ("padding", pv["paddingZero"], True)]
+                    if span:
+                        exp.append(("claimed hash of block %d" % n, p["claimed_hash"], b["hash"]))
                     if parent:
+                        exp.append(("anchorHash (parent hash)", pv["anchorHash"], parent["hash"]))
                         exp.append(("anchorStateRoot (parent state root)", pv["anchorStateRoot"], parent["state_root"]))
-                    else:
+                    elif not span:
+                        exp.append(("anchorHash (parent hash)", pv["anchorHash"], b["parent_hash"]))
                         notes.append("parent state root not checked: parent block not indexed")
+                    else:
+                        notes.append("anchor not checked: block %d not indexed" % (first - 1))
                     fails = [f"{k}: proof {a} vs Erigon {x}" for k, a, x in exp if a != x]
                 status = "mismatch" if fails else "match"
-                detail = "; ".join(fails) or "chain id, block number, block hash, parent hash, state root" + \
-                    (", parent state root" if parent else "") + " match Erigon"
+                detail = "; ".join(fails) or ("chain id, anchor and terminal numbers, hashes and state roots of the span %d to %d" % (first, last)
+                                              if span else "chain id, block number, block hash, parent hash, state root") + \
+                    ("" if span else ", parent state root" if parent else "") + " match Erigon"
             elif p["claimed_hash"] != b["hash"]:
                 status = "mismatch"
                 detail = f"claimed block hash {p['claimed_hash']} vs Erigon {b['hash']}"
@@ -626,14 +759,13 @@ class Indexer:
     # missed blocks per prover: no proof GRACE_S after the block timestamp
     def missed(self, db, now):
         keys = set()
-        for src in self.sources:
-            pr = src["prover"]
-            lo = db.execute("SELECT min(block_number) FROM proof WHERE prover_id=?", (pr,)).fetchone()[0]
-            if lo is None:
+        for pr in self.provers:
+            if db.execute("SELECT count(*) FROM proof WHERE prover_id=?", (pr,)).fetchone()[0] == 0:
                 continue
-            rows = db.execute("""SELECT b.number FROM block b WHERE b.number>=? AND b.timestamp<? AND NOT EXISTS
+            rows = db.execute("""SELECT b.number FROM block b WHERE b.timestamp<? AND EXISTS (SELECT 1 FROM segment g
+                WHERE g.prover_id=? AND b.number BETWEEN g.first_block AND coalesce(g.last_block, 1<<62)) AND NOT EXISTS
                 (SELECT 1 FROM proof p WHERE p.prover_id=? AND p.block_number=b.number AND p.claimed_hash=b.hash
-                AND p.publics_check<>'mismatch') ORDER BY b.number""", (lo, now - GRACE_S, pr)).fetchall()
+                AND p.publics_check<>'mismatch') ORDER BY b.number""", (now - GRACE_S, pr, pr)).fetchall()
             runs, cur = [], None
             for (n,) in rows:
                 if cur and n == cur[1] + 1:
@@ -660,6 +792,7 @@ class Indexer:
                       ("driver:" + s["prover"], lambda s=s: self.read_driver(db, s)),
                       ("store:" + s["prover"], lambda s=s: self.scan_store(db, s))]
         steps += [("erigon", lambda: self.fetch_blocks(db, t0)), ("anvil", lambda: self.read_anvil(db)),
+                  ("sepolia", lambda: self.read_settle_chains(db)), ("segments", lambda: self.segments(db)),
                   ("check", lambda: self.check(db, t0)), ("missed", lambda: self.missed(db, t0))]
         try:
             for name, fn in steps:

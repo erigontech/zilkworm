@@ -334,10 +334,12 @@ class Events:
             t = tips[key] = tips.pop((key[0], None))  # running line had no hash
             t["hash"] = key[1]
         if t is None:
-            t = tips[key] = dict(block=int(blk), hash=key[1], txs=None, gas=None, steps=None, ms=None, status=status, ts=ts, error=None, newHash=None)
+            t = tips[key] = dict(block=int(blk), hash=key[1], txs=None, gas=None, steps=None, ms=None, status=status, ts=ts, error=None, newHash=None,
+                                 proveMs=None, proofBlocks=None, proofFirst=None, proofLast=None, proofProveMs=None)
         t["ts"] = max(t["ts"], ts)
         t["status"] = status
-        for k, f in (("txs", "txs"), ("gas", "gasUsed"), ("steps", "steps"), ("ms", "durationMs")):
+        for k, f in (("txs", "txs"), ("gas", "gasUsed"), ("steps", "steps"), ("ms", "durationMs"), ("proveMs", "proveMs"),
+                     ("proofBlocks", "proofBlocks"), ("proofFirst", "proofFirst"), ("proofLast", "proofLast"), ("proofProveMs", "proofProveMs")):
             if num(e.get(f)) is not None:
                 t[k] = e[f]
         if status == "failed":
