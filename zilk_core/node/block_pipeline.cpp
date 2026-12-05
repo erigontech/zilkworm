@@ -1681,12 +1681,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 r.late_txs = respec->late_txs();
                 r.late_queued = respec->late_queued();
                 r.late_us = us(respec->late_sweep_ns());
-                // TEMP meter (plan 3b B)
-                out.us.fed_hook_us = us(respec->fed_hook_ns());
-                out.us.fed_lock_us = us(respec->fed_lock_ns());
-                out.us.fed_map_us = us(respec->fed_map_ns());
-                out.us.fed_map3_us = us(respec->fed_map3_ns());
-                out.us.fed_wake_us = us(respec->fed_wake_ns());
                 if (respec->round3()) {
                     // The third round's own figures, beside the second's (the fields say what each counts).
                     r.r3 = 1;

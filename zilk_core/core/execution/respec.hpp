@@ -354,13 +354,8 @@ class VersionMap {
     //! that; or, if `real`, what the serial pass itself did when it executed it, which is the state. A second capture's
     //! versions do not replace a real one's (a run that was overtaken and finishes later). Only on a map made `dynamic`;
     //! safe against concurrent readers.
-    void supersede(uint32_t tx, const TxCapture& cap, bool real = false, uint64_t* lock_ns = nullptr) {
-        const auto t_lk = std::chrono::steady_clock::now();  // TEMP meter (plan 3b B)
+    void supersede(uint32_t tx, const TxCapture& cap, bool real = false) {
         std::lock_guard lk{mu_};
-        if (lock_ns != nullptr) {  // TEMP meter (plan 3b B): the lock wait
-            *lock_ns += static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_lk).count());
-        }
         if (!dynamic_ || tx >= refs_.size()) return;
         if (!real && source_[tx] == Source::kReal) return;
         std::vector<AcctHist*> dirty;
@@ -933,9 +928,6 @@ class RespecWorker {
 class RespecRun {
   public:
     using Clock = std::chrono::steady_clock;
-    static uint64_t ns_since(Clock::time_point t0) {  // TEMP meter (plan 3b)
-        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count());
-    }
 
     //! The most writers a transaction waits for; one that depends on more is left to the serial pass.
     static constexpr size_t kMaxDeps = 32;
@@ -1000,23 +992,15 @@ class RespecRun {
         }
         // The serial pass reports what it does when it executes a transaction that the others wait for -- and, with
         // the third round, what it executes at all: the third captures are made against what the pass has learned.
-        table_.on_executed = [this](size_t tx, TxCapture& real) {  // TEMP meter (plan 3b B) added here
-            const auto t0 = Clock::now();
-            uint64_t lock_ns = 0, map3_ns = 0, wake_ns = 0;
-            const auto t_map = Clock::now();
-            map_.supersede(static_cast<uint32_t>(tx), real, true, &lock_ns);
-            fed_map_ns_ += ns_since(t_map);
+        table_.on_executed = [this](size_t tx, TxCapture& real) {
+            map_.supersede(static_cast<uint32_t>(tx), real, true);
             if (round3_) {
                 if (fed_defer_) {
                     defer_fed3(static_cast<uint32_t>(tx), std::move(real));
                 } else {
-                    supersede3_now(static_cast<uint32_t>(tx), real, true, &lock_ns, &map3_ns, &wake_ns);
+                    supersede3(static_cast<uint32_t>(tx), real, true);
                 }
             }
-            fed_lock_ns_ += lock_ns;
-            fed_map3_ns_ += map3_ns;
-            fed_wake_ns_ += wake_ns;
-            fed_hook_ns_ += ns_since(t0);
         };
         if (round3_) {
             // The serial pass applied a third capture: the twice-updated map takes it for what the transaction leaves.
@@ -1406,19 +1390,6 @@ class RespecRun {
         }
     }
 
-    //! Puts `cap` in the twice-updated map for `tx` and wakes the candidates behind it. The deferral's own path
-    //! (flush_fed3) calls this; the public supersede3 first flushes what the fed hook left pending.
-    void supersede3_now(uint32_t tx, const TxCapture& cap, bool real, uint64_t* lock_ns = nullptr,
-                        uint64_t* map3_ns = nullptr, uint64_t* wake_ns = nullptr) {
-        await_map3_fill();  // --map3-async: a second capture takes its place after the first ones are in
-        const auto t_map = Clock::now();  // TEMP meter (plan 3b B)
-        map3_.supersede(tx, cap, real, lock_ns);
-        if (map3_ns != nullptr) *map3_ns += ns_since(t_map);  // TEMP meter (plan 3b B)
-        const auto t_wake = Clock::now();  // TEMP meter (plan 3b B)
-        wake_stale(tx, cap);
-        if (wake_ns != nullptr) *wake_ns += ns_since(t_wake);  // TEMP meter (plan 3b B)
-    }
-
     enum class Ready { kYes, kWait, kStale };
 
     //! Whether the writers job `k` reads from have all published (and are therefore in the map).
@@ -1538,7 +1509,9 @@ class RespecRun {
     //! candidates behind it that it can have made stale. `real`: what the serial pass did, which no capture replaces.
     void supersede3(uint32_t tx, const TxCapture& cap, bool real) {
         if (fed_defer_) flush_fed3();  // the deferred supersedes stand where they would without the flag
-        supersede3_now(tx, cap, real);
+        await_map3_fill();             // --map3-async: a second capture takes its place after the first ones are in
+        map3_.supersede(tx, cap, real);
+        wake_stale(tx, cap);
     }
 
     //! --fed-defer: `cap` (what the serial pass did) takes `tx`'s place in the twice-updated map, and the candidates
@@ -1662,15 +1635,6 @@ class RespecRun {
     uint64_t map_ns_{0};
     uint64_t late_ns_{0};    //!< the time the plan's whole sweep took (plan's, so the whole of the map's cost)
     uint64_t late_sweep_ns_{0};      //!< the time the late sweep spent beside the pass (0 without the flag)
-    //! TEMP meter (plan 3b B), ns: the fed hook and what its locking and its two supersedes take inside it.
-    uint64_t fed_hook_ns_{0}, fed_lock_ns_{0}, fed_map_ns_{0}, fed_map3_ns_{0}, fed_wake_ns_{0};
-
-  public:
-    uint64_t fed_hook_ns() const noexcept { return fed_hook_ns_; }
-    uint64_t fed_lock_ns() const noexcept { return fed_lock_ns_; }
-    uint64_t fed_map_ns() const noexcept { return fed_map_ns_; }
-    uint64_t fed_map3_ns() const noexcept { return fed_map3_ns_; }
-    uint64_t fed_wake_ns() const noexcept { return fed_wake_ns_; }
 };
 
 }  // namespace silkworm

@@ -5219,11 +5219,6 @@ TEST_CASE("The VALID line carries the account fold's and the deferred witness's 
         "root_post_us",
         "note_pre_us",
         "note_probe_us",
-        "fed_hook_us",  // TEMP meter (plan 3b B)
-        "fed_lock_us",
-        "fed_map_us",
-        "fed_map3_us",
-        "fed_wake_us",
         "wit_defer",
         "wit_defer_mode",
         "wit_defer_us",
