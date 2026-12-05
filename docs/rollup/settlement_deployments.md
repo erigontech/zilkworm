@@ -37,7 +37,7 @@ mkdir -p $STATE
 | Tools | `cast`, `forge`, `python3` on `PATH` | Foundry 1.x |
 | Balance | wallet balance on Sepolia | Above 2 ETH |
 
-The deploy reads the anchor's hash and state root from the loopback Gnosis node (`--gnosis-rpc` must be loopback and report chain id 100); `--anchor-json FILE` with `number`, `hash`, `stateRoot` is the offline form.
+The deploy reads the anchor's hash and state root from the loopback Gnosis node (`--gnosis-rpc` must be loopback and report chain id 100); `--beacon-api URL` reads them from a loopback beacon API instead (the execution payload header of the canonical block); `--anchor-json FILE` with `number`, `hash`, `stateRoot` is the offline form.
 
 ## 2. Deploy the three contracts
 

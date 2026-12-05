@@ -11,7 +11,7 @@ usage() {
   cat <<'EOF'
 usage: deploy_settlement.sh [--chain sepolia] [--rpc URL] --poster-key-file PATH
          --leaf-elf-sha256 HEX --leaf-vk 0x.. --leaf-root-c 0x.. --recurser-vk 0x..
-         --anchor-block N (--gnosis-rpc URL | --anchor-json FILE)
+         --anchor-block N (--gnosis-rpc URL | --beacon-api URL | --anchor-json FILE)
          [--poster ADDR] [--max-fee-gwei 5] [--max-cost-eth 0.05] [--priority-gwei G]
          [--zisk-version 1.4.0-alpha] [--hash-family blake3]
          [--out FILE] [--state-dir DIR] [--record FILE]... [--no-tree-record]
@@ -20,6 +20,8 @@ usage: deploy_settlement.sh [--chain sepolia] [--rpc URL] --poster-key-file PATH
   --poster-key-file  hex key file; only rollup/live/settle_signer.py opens it
   --poster           expected wallet; must equal the chain entry's pinned wallet
   --gnosis-rpc       loopback Gnosis node (chain id 100) to read block N's hash and state root
+  --beacon-api       loopback Gnosis beacon API (DEPOSIT_CHAIN_ID 100) to read block N's hash and state root
+                     from the canonical execution payload header; no execution client needed
   --anchor-json      file with number, hash, stateRoot (number must equal --anchor-block)
   --max-fee-gwei     maxFeePerGas cap; refused when base fee + priority exceeds it
   --max-cost-eth     cap on gas limit x max fee, per transaction
@@ -37,7 +39,7 @@ EOF
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 C="$ROOT/contracts"
 SIGNER="$ROOT/rollup/live/settle_signer.py"
-CHAIN=sepolia RPC="" KEY_FILE="" ELF_SHA="" LEAF_VK="" LEAF_RC="" REC_VK="" AN="" GNOSIS_RPC="" ANCHOR_JSON="" POSTER=""
+CHAIN=sepolia RPC="" KEY_FILE="" ELF_SHA="" LEAF_VK="" LEAF_RC="" REC_VK="" AN="" GNOSIS_RPC="" BEACON_API="" ANCHOR_JSON="" POSTER=""
 MAX_FEE_GWEI=5 MAX_COST_ETH=0.05 PRIO_GWEI="" OUT="" STATE_DIR="" TREE_RECORD=1
 RECORDS=()
 while [ $# -gt 0 ]; do
@@ -51,6 +53,7 @@ while [ $# -gt 0 ]; do
     --recurser-vk) REC_VK="$2"; shift 2 ;;
     --anchor-block) AN="$2"; shift 2 ;;
     --gnosis-rpc) GNOSIS_RPC="$2"; shift 2 ;;
+    --beacon-api) BEACON_API="$2"; shift 2 ;;
     --anchor-json) ANCHOR_JSON="$2"; shift 2 ;;
     --poster) POSTER="$2"; shift 2 ;;
     --max-fee-gwei) MAX_FEE_GWEI="$2"; shift 2 ;;
@@ -69,8 +72,8 @@ done
 die() { echo "deploy_settlement: $*" >&2; exit 1; }
 lc() { printf '%s' "$1" | tr 'A-F' 'a-f'; }
 [ -n "$KEY_FILE" ] && [ -n "$ELF_SHA" ] && [ -n "$LEAF_VK" ] && [ -n "$LEAF_RC" ] && [ -n "$REC_VK" ] && [ -n "$AN" ] || usage
-if [ -n "$GNOSIS_RPC" ] && [ -n "$ANCHOR_JSON" ]; then die "give --gnosis-rpc or --anchor-json, not both"; fi
-if [ -z "$GNOSIS_RPC" ] && [ -z "$ANCHOR_JSON" ]; then die "give --gnosis-rpc or --anchor-json"; fi
+n_anchor=0; for v in "$GNOSIS_RPC" "$BEACON_API" "$ANCHOR_JSON"; do [ -n "$v" ] && n_anchor=$((n_anchor + 1)); done
+[ "$n_anchor" = 1 ] || die "give exactly one of --gnosis-rpc, --beacon-api, --anchor-json"
 for v in "$LEAF_VK" "$LEAF_RC" "$REC_VK"; do [[ "$v" =~ ^0x[0-9a-fA-F]{64}$ ]] || die "not a bytes32: '$v'"; done
 LEAF_VK=$(lc "$LEAF_VK"); LEAF_RC=$(lc "$LEAF_RC"); REC_VK=$(lc "$REC_VK")
 ELF_SHA=$(lc "${ELF_SHA#0x}")
@@ -104,6 +107,14 @@ if [ -n "$GNOSIS_RPC" ]; then
   AH="$(jq -r .hash <<<"$blk")"; AS="$(jq -r .stateRoot <<<"$blk")"
   [ "$(jq -r .number <<<"$blk")" = "$(printf '0x%x' "$AN")" ] || die "Gnosis node returned another block for $AN"
   ANCHOR_SRC="gnosis rpc $GNOSIS_RPC"
+elif [ -n "$BEACON_API" ]; then
+  [[ "$BEACON_API" =~ ^https?://(127\.0\.0\.1|localhost)(:[0-9]+)?(/.*)?$ ]] || die "--beacon-api must be loopback"
+  bcid="$(curl -sf --max-time 10 "${BEACON_API%/}/eth/v1/config/spec" | jq -r .data.DEPOSIT_CHAIN_ID)" || die "no beacon API at $BEACON_API"
+  [ "$bcid" = "$SOURCE_CHAIN_ID" ] || die "--beacon-api reports deposit chain id $bcid, not $SOURCE_CHAIN_ID"
+  blk="$(python3 -I "$ROOT/tools/beacon/beacon_blocks.py" --beacon "$BEACON_API" --number "$AN")" || die "cannot read block $AN from the beacon API"
+  AH="$(jq -r .hash <<<"$blk")"; AS="$(jq -r .stateRoot <<<"$blk")"
+  [ "$(jq -r .number <<<"$blk")" = "$AN" ] || die "beacon API returned another block for $AN"
+  ANCHOR_SRC="beacon api $BEACON_API slot $(jq -r .slot <<<"$blk")"
 else
   [ -f "$ANCHOR_JSON" ] || die "no anchor json at $ANCHOR_JSON"
   [ "$(jq -r .number "$ANCHOR_JSON")" = "$AN" ] || die "anchor json number $(jq -r .number "$ANCHOR_JSON") != --anchor-block $AN"
