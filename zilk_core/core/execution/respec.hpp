@@ -354,8 +354,13 @@ class VersionMap {
     //! that; or, if `real`, what the serial pass itself did when it executed it, which is the state. A second capture's
     //! versions do not replace a real one's (a run that was overtaken and finishes later). Only on a map made `dynamic`;
     //! safe against concurrent readers.
-    void supersede(uint32_t tx, const TxCapture& cap, bool real = false) {
+    void supersede(uint32_t tx, const TxCapture& cap, bool real = false, uint64_t* lock_ns = nullptr) {
+        const auto t_lk = std::chrono::steady_clock::now();
         std::lock_guard lk{mu_};
+        if (lock_ns != nullptr) {  // TEMP meter (plan 3b B): the fed hook's lock wait
+            *lock_ns += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_lk).count());
+        }
         if (!dynamic_ || tx >= refs_.size()) return;
         if (!real && source_[tx] == Source::kReal) return;
         std::vector<AcctHist*> dirty;
@@ -928,6 +933,9 @@ class RespecWorker {
 class RespecRun {
   public:
     using Clock = std::chrono::steady_clock;
+    static uint64_t ns_since(Clock::time_point t0) {  // TEMP meter (plan 3b)
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count());
+    }
 
     //! The most writers a transaction waits for; one that depends on more is left to the serial pass.
     static constexpr size_t kMaxDeps = 32;
@@ -984,8 +992,13 @@ class RespecRun {
         // The serial pass reports what it does when it executes a transaction that the others wait for -- and, with
         // the third round, what it executes at all: the third captures are made against what the pass has learned.
         table_.on_executed = [this](size_t tx, const TxCapture& real) {
-            map_.supersede(static_cast<uint32_t>(tx), real, true);
-            if (round3_) supersede3(static_cast<uint32_t>(tx), real, true);
+            const auto t0 = std::chrono::steady_clock::now();  // TEMP meter (plan 3b B)
+            uint64_t lock_ns = 0;
+            map_.supersede(static_cast<uint32_t>(tx), real, true, &lock_ns);
+            if (round3_) supersede3(static_cast<uint32_t>(tx), real, true, &lock_ns);
+            fed_lock_ns_ += lock_ns;
+            fed_hook_ns_ += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
         };
         if (round3_) {
             // The serial pass applied a third capture: the twice-updated map takes it for what the transaction leaves.
@@ -1073,6 +1086,11 @@ class RespecRun {
         return late_sweep_ ? static_cast<uint32_t>(jobs_end_.load(std::memory_order_acquire)) - plan_queued_ : 0;
     }
     uint64_t late_sweep_ns() const noexcept { return late_sweep_ns_; }
+    //! TEMP meter (plan 3b A/B): the two maps' fills and the fed hook (the lock wait inside it).
+    uint64_t map3_fill_ns() const noexcept { return map3_fill_ns_.load(std::memory_order_relaxed); }
+    uint64_t map1_fill_ns() const noexcept { return map1_fill_ns_.load(std::memory_order_relaxed); }
+    uint64_t fed_hook_ns() const noexcept { return fed_hook_ns_; }
+    uint64_t fed_lock_ns() const noexcept { return fed_lock_ns_; }
 
   private:
     //! The sweep: predicts each transaction whose first capture is there, queues those
@@ -1090,11 +1108,14 @@ class RespecRun {
                 continue;  // nothing to predict, and nothing it will write that the map knows
             }
             const auto tx = static_cast<uint32_t>(cursor_);
+            const auto t_map = std::chrono::steady_clock::now();  // TEMP meter (plan 3b A)
             VersionMap::Prediction p;
             if (late_sweep_) {
                 p = map_.predict_add(tx, *cap, block_.transactions[cursor_], table_.per_field);
+                map1_fill_ns_.fetch_add(ns_since(t_map), std::memory_order_relaxed);
             } else {
                 p = map_.predict(tx, *cap, block_.transactions[cursor_], table_.per_field);
+                map1_fill_ns_.fetch_add(ns_since(t_map), std::memory_order_relaxed);
             }
             bool queue = false;
             if (p.conflict && !p.unmodelled && block_.transactions[cursor_].gas_limit <= kMaxJobGas) {
@@ -1115,13 +1136,19 @@ class RespecRun {
                 deps_.insert(deps_.end(), p.deps.begin(), p.deps.end());
                 dep_off_.push_back(static_cast<uint32_t>(deps_.size()));
             }
-            if (!late_sweep_) map_.add(tx, *cap, p.conflict);  // predict_add did this one already
+            if (!late_sweep_) {  // predict_add did this one already
+                const auto t_add = std::chrono::steady_clock::now();  // TEMP meter (plan 3b A)
+                map_.add(tx, *cap, p.conflict);
+                map1_fill_ns_.fetch_add(ns_since(t_add), std::memory_order_relaxed);
+            }
             if (round3_) {
+                const auto t3 = std::chrono::steady_clock::now();  // TEMP meter (plan 3b A)
                 if (late_sweep_) {
                     map3_.add_lk(tx, *cap, p.conflict);  // the same base and the same marking, for the third round
                 } else {
                     map3_.add(tx, *cap, p.conflict);
                 }
+                map3_fill_ns_.fetch_add(ns_since(t3), std::memory_order_relaxed);
             }
             if (queue) {
                 // The queue grows while the rounds' threads read it: they see a job with everything its running needs
@@ -1138,7 +1165,9 @@ class RespecRun {
     //! what it made).
     void late_step(uint32_t tx, const TxCapture& cap) {
         const Transaction& txn = block_.transactions[tx];
+        const auto t_map = std::chrono::steady_clock::now();  // TEMP meter (plan 3b A)
         const VersionMap::Prediction p = map_.predict_insert(tx, cap, txn, table_.per_field);
+        map1_fill_ns_.fetch_add(ns_since(t_map), std::memory_order_relaxed);
         // One the serial pass has passed is not queued: no thread's run of it would be used -- but what its capture
         // writes still goes in the maps above, for the predictions that follow (a capture the pass applied is the
         // truth; one it executed it has said to the maps as it happened, and predict_insert leaves that standing).
@@ -1149,7 +1178,11 @@ class RespecRun {
             if (p.unmodelled) unmodelled_.fetch_add(1, std::memory_order_relaxed);
             table_.predict(tx, queue);
         }
-        if (round3_) map3_.add_lk(tx, cap, p.conflict);  // the same base and the same marking, for the third round
+        if (round3_) {  // the same base and the same marking, for the third round
+            const auto t3 = std::chrono::steady_clock::now();  // TEMP meter (plan 3b A)
+            map3_.add_lk(tx, cap, p.conflict);
+            map3_fill_ns_.fetch_add(ns_since(t3), std::memory_order_relaxed);
+        }
         if (queue) {
             queued_[tx] = 1;
             jobs_.push_back(tx);
@@ -1436,8 +1469,8 @@ class RespecRun {
 
     //! Puts `cap` in the twice-updated map for `tx` -- its second capture, or what the serial pass did -- and wakes the
     //! candidates behind it that it can have made stale. `real`: what the serial pass did, which no capture replaces.
-    void supersede3(uint32_t tx, const TxCapture& cap, bool real) {
-        map3_.supersede(tx, cap, real);
+    void supersede3(uint32_t tx, const TxCapture& cap, bool real, uint64_t* lock_ns = nullptr) {
+        map3_.supersede(tx, cap, real, lock_ns);
         wake_stale(tx, cap);
     }
 
@@ -1524,6 +1557,10 @@ class RespecRun {
     uint64_t map_ns_{0};
     uint64_t late_ns_{0};    //!< the time the plan's whole sweep took (plan's, so the whole of the map's cost)
     uint64_t late_sweep_ns_{0};      //!< the time the late sweep spent beside the pass (0 without the flag)
+    //! TEMP meter (plan 3b A/B), ns.
+    std::atomic<uint64_t> map3_fill_ns_{0};
+    std::atomic<uint64_t> map1_fill_ns_{0};
+    uint64_t fed_hook_ns_{0}, fed_lock_ns_{0};
 };
 
 }  // namespace silkworm
