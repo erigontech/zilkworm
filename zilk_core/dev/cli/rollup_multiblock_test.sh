@@ -149,4 +149,17 @@ head -c $((size / 2)) "$work/k4.mfbd" > "$work/trunc.mfbd"
 reject truncated "$work/trunc.mfbd" "ERROR"
 head -c $((size - 100)) "$work/k4.mfbd" > "$work/trunc2.mfbd"
 reject truncated_tail "$work/trunc2.mfbd" "ERROR"
+# Cursor past the end, and bytes after the last bundle.
+for cut in 1 2 3 4 5 6 7; do
+    "$chain" --count 2 "$work/oob.mfbd" "$work/s$block.mfbd" || fail "framing oob"
+    osz=$(wc -c < "$work/oob.mfbd" | tr -d ' ')
+    head -c $((osz - cut)) "$work/oob.mfbd" > "$work/oob$cut.mfbd"
+    reject "oob_cut$cut" "$work/oob$cut.mfbd" "ERROR"
+done
+cp "$work/k2.mfbd" "$work/trail1.mfbd"; printf '\001' >> "$work/trail1.mfbd"
+reject trailing_byte "$work/trail1.mfbd" "trailing bytes"
+cp "$work/k2.mfbd" "$work/trail8.mfbd"; printf '\000\000\000\000\000\000\000\000' >> "$work/trail8.mfbd"
+reject trailing_pad "$work/trail8.mfbd" "trailing bytes"
+cp "$work/s$block.mfbd" "$work/trail_k1.mfbd"; printf '\000\000\000\000\000\000\000\000' >> "$work/trail_k1.mfbd"
+reject trailing_k1 "$work/trail_k1.mfbd" "trailing bytes"
 echo "PASS block $block"

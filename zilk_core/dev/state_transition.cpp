@@ -477,6 +477,13 @@ uint64_t StateTransition::run_mfbd() {
     uint64_t cumulative_gas = 0;
 
     for (uint64_t i = 0; i < n_bundles; ++i) {
+#ifdef Z6M_ROLLUP
+        if (cursor > end || end - cursor < sizeof(::zilkworm::FlatBundleHeader)) [[unlikely]] {
+            sys_println("ERROR: MFBD envelope truncated");
+            failed_ = true;
+            return kRunFailure;
+        }
+#endif
         std::span<uint8_t> tail{envelope_.data() + cursor, end - cursor};
 #ifdef Z6M_ROLLUP
         bundle_index_ = i;
@@ -493,6 +500,14 @@ uint64_t StateTransition::run_mfbd() {
             return kRunFailure;
         }
         cumulative_gas += gas;
+#ifdef Z6M_ROLLUP
+        const std::size_t bundle_end = cursor + fb->blob.size();
+        if (i + 1 == n_bundles && bundle_end != end && align8(bundle_end) != end) [[unlikely]] {
+            sys_println("ERROR: MFBD envelope has trailing bytes");
+            failed_ = true;
+            return kRunFailure;
+        }
+#endif
         cursor = align8(cursor + fb->blob.size());
     }
     if (n_bundles == 0)
