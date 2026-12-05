@@ -8,7 +8,8 @@
 //! an open-addressed key index -- and one open-addressed index over the addresses. One entry per
 //! (address, key) carries the probed mark, the pre-block value and the overlay value that the nested
 //! db_probed_slots_/db_initial_slots_/overflow_slots_ keep in three node-based containers. Inserting
-//! allocates only when a buffer doubles; clear() keeps every buffer.
+//! allocates only when a buffer doubles; clear() keeps the two indexes and the leaf array (a spilled
+//! leaf's buffers are dropped with its leaf).
 
 #include <bit>
 #include <cstdint>
