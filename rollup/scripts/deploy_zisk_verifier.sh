@@ -28,7 +28,7 @@ EOF
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 C="$ROOT/contracts"
-RPC="" KEYS="" OUT="" ANCHOR_JSON_IN="" AN="" AH="" AS="" CHAIN_ID=10200 POSTER="" SENDER="" KIND=zisk
+RPC="" KEYS="" OUT="" ANCHOR_JSON_IN="" AN="" AH="" AS="" CHAIN_ID=10200 POSTER="" SENDER="" KIND=zisk PRINT_FAMILY=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --rpc-url) RPC="$2"; shift 2 ;;
@@ -42,11 +42,16 @@ while [ $# -gt 0 ]; do
     --sender) SENDER="$2"; shift 2 ;;
     --kind) KIND="$2"; shift 2 ;;
     --out) OUT="$2"; shift 2 ;;
+    --print-family) PRINT_FAMILY=1; shift ;;
     -h|--help) usage ;;
     *) echo "deploy_zisk_verifier: unknown argument $1" >&2; usage ;;
   esac
 done
 die() { echo "deploy_zisk_verifier: $*" >&2; exit 1; }
+TOML="${FOUNDRY_TOML:-$C/foundry.toml}"
+FAMILY="$(sed -n '/^\[profile\.default\]/,/^\[profile\.[a-z0-9]*\]$/{s#.*"zisk/=lib/zisk-contracts/\([a-z0-9]*\)/\?".*#\1#p}' "$TOML" | head -n 1)"
+case "$FAMILY" in blake3|poseidon1) ;; *) die "cannot read the zisk/ family remapping from $TOML: '$FAMILY'" ;; esac
+if [ "$PRINT_FAMILY" = 1 ]; then echo "$FAMILY"; exit 0; fi
 [ -n "$RPC" ] && [ -n "$KEYS" ] && [ -n "$OUT" ] || usage
 case "$KIND" in zisk|mock) ;; *) die "--kind must be zisk or mock" ;; esac
 
@@ -62,8 +67,6 @@ for k in leafProgramVK leafRootC recurserVK; do
   [[ "$v" =~ ^0x[0-9a-fA-F]{64}$ ]] || die "keys.json $k is not a bytes32: '$v'"
 done
 
-FAMILY="$(sed -n 's#.*"zisk/=lib/zisk-contracts/\([a-z0-9]*\)/\?".*#\1#p' "$C/foundry.toml")"
-case "$FAMILY" in blake3|poseidon1) ;; *) die "cannot read the zisk/ family remapping from $C/foundry.toml: '$FAMILY'" ;; esac
 if [ "$KIND" = zisk ]; then
   kh="$(jq -r '.hash // empty' "$KEYS")"
   [ -z "$kh" ] || [ "$kh" = "$FAMILY" ] || die "keys.json hash '$kh' != verifier family '$FAMILY'"
