@@ -1158,6 +1158,15 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                               const std::vector<uint8_t>* pool_stamped,
                                               const std::vector<uint8_t>* pool_warmed) {
     Outcome out{};
+    // --p4-certain: however this block leaves -- SYNCING, INVALID, an early error -- its certain readers
+    // stop here; the usual finish at the workers' end has already done it on the normal path.
+    struct CertainStop {
+        CertainPrefetch* p;
+        uint64_t number;
+        ~CertainStop() {
+            if (p != nullptr) (void)p->finish(number);
+        }
+    } certain_stop{certain_.get(), block.header.number};
     // execute()'s exit after TotalUs: t_exit0 = TotalUs done, t_exit1 = the stats dtors done (EnginePin reads it).
     std::chrono::steady_clock::time_point t_exit0{}, t_exit1{};
     if (reaper_) out.us.reap = reaper_->last_us();

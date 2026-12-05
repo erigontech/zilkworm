@@ -17,7 +17,9 @@
 #include <bit>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <string_view>
 #include <functional>
 #include <iostream>
 #include <fstream>
@@ -295,7 +297,7 @@ struct Node {
     //! answers from the database for a record whose own code store is empty).
     explicit Node(bool front, bool sax = false, const silkworm::ChainConfig& cfg = kChain,
                   std::vector<std::pair<evmc::address, Bytes>> contract_code = {},
-                  bool record_bal = true, bool note_after = false,
+                  bool record_bal = true, bool note_after = false, bool scan = false,
                   std::function<void(BlockPipeline::Config&)> tune = {}) {
         chain = &cfg;
         rev = cfg.revision(0, 0);
@@ -426,6 +428,7 @@ struct Node {
         pipe->refresh_head();
         api = std::make_unique<EngineApi>(*pipe, *db, *chain);
         api->set_payload_sax(sax);
+        api->set_payload_scan(scan);  // --payload-scan: the streamed front pass (front_stream_begin)
     }
 
     //! `count` transfers, round-robin over the senders, sealed: gas used,
@@ -2091,6 +2094,14 @@ struct Cout {
     std::string text() const { return buf.str(); }
 };
 
+//! The "certain_n" figure in a VALID line (0 when the field is absent).
+uint64_t certain_n_of(const std::string& line) {
+    static constexpr std::string_view kKey{"\"certain_n\":"};
+    const auto at = line.find(kKey);
+    if (at == std::string::npos) return 0;
+    return std::strtoull(line.c_str() + at + kKey.size(), nullptr, 10);
+}
+
 }  // namespace
 
 // --p4-certain: the front pass hands the block's certain keys (senders, `to`s and their code, access
@@ -2106,8 +2117,10 @@ TEST_CASE("BlockPipeline with --p4-certain on answers and commits as it does off
             pc.p4_certain = on;
         };
     };
-    Node off(true, false, kChain, {}, true, false, tune(false));
-    Node on(true, false, kChain, {}, true, false, tune(true));
+    // Both nodes stream the body (--payload-scan), the production path --p4-certain runs on: the identity
+    // comparison isolates the flag, and the on run must have issued its keys from the streamed front pass.
+    Node off(true, false, kChain, {}, true, false, /*scan=*/true, tune(false));
+    Node on(true, false, kChain, {}, true, false, /*scan=*/true, tune(true));
     for (int i = 0; i < 3; ++i) {
         const silkworm::Block b = off.make_block(24);
         const json p = off.payload_of(b);
@@ -2127,7 +2140,7 @@ TEST_CASE("BlockPipeline with --p4-certain on answers and commits as it does off
         REQUIRE(json::parse(r_off)["result"]["status"] == "VALID");
         CHECK(r_on == r_off);
         CHECK(line_on.find("\"certain\":1") != std::string::npos);
-        CHECK(line_on.find("\"certain_n\":") != std::string::npos);
+        CHECK(certain_n_of(line_on) > 0);  // the streamed path published keys and the pool read them
         CHECK(line_off.find("\"certain\"") == std::string::npos);
         REQUIRE(off.pipe->sync().has_value());
         REQUIRE(on.pipe->sync().has_value());
@@ -2137,4 +2150,26 @@ TEST_CASE("BlockPipeline with --p4-certain on answers and commits as it does off
         CHECK(witness_at(off, b.header.number) == witness_at(on, b.header.number));
     }
     CHECK(store_digest(*off.db) == store_digest(*on.db));
+}
+
+// An INVALID block ends its execution early; the certain readers must be stopped with it (the next block
+// publishes its own jobs over a pool that is not still walking this block's keys).
+TEST_CASE("BlockPipeline with --p4-certain on stops the readers of an INVALID block",
+          "[node][pipeline][front][certain]") {
+    auto tune = [](BlockPipeline::Config& pc) {
+        pc.flat_cache_bytes = 8u << 20;
+        pc.p4_certain = true;
+    };
+    Node node(true, false, kChain, {}, true, false, /*scan=*/false, tune);
+    const silkworm::Block b = node.make_block(24);
+    json p = node.payload_of(b);
+    p["stateRoot"] = "0x" + std::string(64, '1');  // a root the execution cannot give
+    {
+        const Cout cap;
+        const std::string reply = node.call(p);
+        INFO("invalid block: " << reply << " line " << cap.text());
+        REQUIRE(json::parse(reply)["result"]["status"] == "INVALID");
+    }
+    REQUIRE(node.pipe->certain_for_test() != nullptr);
+    CHECK_FALSE(node.pipe->certain_for_test()->active());  // finished with the block, not left reading
 }

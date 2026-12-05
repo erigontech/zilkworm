@@ -7,10 +7,20 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <optional>
 #include <thread>
 #include <vector>
+
+#include <zilk_core/core/common/bytes.hpp>
+#include <zilk_core/core/common/util.hpp>
+#include <zilk_core/core/types/evmc_bytes32.hpp>
+#include <zilk_core/core/types/transaction.hpp>
+
+namespace zilkworm {
+using Bytes = silkworm::Bytes;  // host_backend.hpp names it unqualified without including the alias
+}  // namespace zilkworm
 
 #include <zilk_core/node/certain_prefetch.hpp>
 #include <zilk_core/node/fork_test_util.hpp>  // TempDb
@@ -117,21 +127,22 @@ TEST_CASE("certain keys: the reader pool reads the keys and counts the flat cach
     o.map_size = 64ull << 20;
     auto d = HostDb::open(tmp.path, o);
     REQUIRE(d.has_value());
+    HostDb& db = **d;
     const auto a1 = addr(1), a2 = addr(2);
     const auto slot = word(9);
 
     FlatCache flat{4u << 20};
     {
-        auto rt = d->begin_read();
+        auto rt = db.begin_read();
         REQUIRE(rt.has_value());
-        const Meta m = d->get_meta(*rt);
+        const Meta m = db.get_meta(*rt);
         flat.bind(m.head, m.head_hash);  // the pool fills only while the tag is the read transaction's head
         auto reader = flat.reader();
         reader.fill_account(a1, AccountRow{});  // held: this key's read is a hit
         rt->abort();
     }
 
-    CertainPrefetch pool{*d, flat, 2};
+    CertainPrefetch pool{db, flat, 2};
     std::vector<CertainJob> jobs{
         {WarmKey::account(a1), false}, {WarmKey::account(a2), false}, {WarmKey::slot(a2, slot), false}};
     pool.publish(7, jobs);
@@ -142,4 +153,39 @@ TEST_CASE("certain keys: the reader pool reads the keys and counts the flat cach
     CHECK(s.n == jobs.size());  // every key issued
     CHECK(s.hit == 1);          // the held account answered from the cache
     CHECK(pool.finish(8).n == 0);  // no such block: nothing to report
+}
+
+// FlatCache's rule: a reader is taken before the read transaction that serves its misses. A world swap
+// after the reader (bump_epoch, the batch reclaim; or a bind) leaves its fills stale: they must be dropped,
+// never admitted under the tag the transaction still matches.
+TEST_CASE("certain keys: a head move after a chunk's reader is taken admits no stale row", "[prefetch][certain]") {
+    TempDb tmp{"certain_head_move"};
+    HostDb::Options o{};
+    o.map_size = 64ull << 20;
+    auto d = HostDb::open(tmp.path, o);
+    REQUIRE(d.has_value());
+    HostDb& db = **d;
+    const auto a1 = addr(31), a2 = addr(32);
+
+    FlatCache flat{4u << 20};
+    {
+        auto rt = db.begin_read();
+        REQUIRE(rt.has_value());
+        const Meta m = db.get_meta(*rt);
+        flat.bind(m.head, m.head_hash);  // the tag matches what the pool's read transaction will see
+        rt->abort();
+    }
+
+    CertainPrefetch pool{db, flat, 1};  // one reader: the chunk's reader is taken, then the world moves
+    pool.on_chunk_for_test = [&flat] { flat.bump_epoch(); };
+    pool.publish(11, {{WarmKey::account(a1), false}, {WarmKey::account(a2), false}});
+    for (int i = 0; i < 2000 && pool.stats().n < 2; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    const auto s = pool.finish(11);
+    CHECK(s.n == 2);
+    AccountRow row;
+    auto after = flat.reader();
+    CHECK(after.account(a2, row) == FlatCache::Hit::kMiss);  // the stale reader's fill never landed
+    CHECK(flat.stats().fill(FlatCache::Src::kBlock, FlatCache::Kind::kAccount, FlatCache::FillOut::kDropped) >= 1);
 }

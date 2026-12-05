@@ -16,11 +16,11 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
-#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -118,6 +118,7 @@ class CertainPrefetch {
             std::lock_guard lk{mu_};
             stop_all_ = true;
             ++gen_;
+            if (active_ != nullptr) active_->stop.store(true, std::memory_order_relaxed);  // no reader runs a key past the join
         }
         cv_.notify_all();
         for (auto& t : readers_) {
@@ -171,6 +172,16 @@ class CertainPrefetch {
         return s;
     }
 
+    //! Whether a block's jobs are still published (a test).
+    bool active() const {
+        std::lock_guard lk{mu_};
+        return active_ != nullptr;
+    }
+
+    //! Test only: runs after a chunk's reader is taken and before its read transaction opens -- the
+    //! window a head move must not slip through.
+    std::function<void()> on_chunk_for_test;
+
   private:
     static constexpr size_t kChunk = 64;  //!< keys per read transaction
 
@@ -202,6 +213,16 @@ class CertainPrefetch {
     //! the transaction sees -- a fill from another head could disagree with the workers' answer.
     void read_block_(const std::shared_ptr<Block>& b) noexcept {
         while (!b->stop.load(std::memory_order_relaxed) && b->next.load(std::memory_order_relaxed) < b->jobs.size()) {
+            // The reader comes first (FlatCache's rule: a handle for reads that begin now, before the
+            // transaction that serves its misses, so a head move after this point drops its fills), and
+            // the tag is checked after the transaction: a mismatch leaves it inert.
+            FlatCache::Reader candidate;
+            try {
+                candidate = flat_.reader(FlatCache::Src::kBlock);
+                if (on_chunk_for_test) on_chunk_for_test();  // a test moves the head here
+            } catch (...) {
+                return;
+            }
             std::optional<HostDb::Txn> rt;
             try {
                 // The pipeline's own reader: a batched catch-up's overlay when one is live, the
@@ -216,9 +237,7 @@ class CertainPrefetch {
                 const Meta m = db_.get_meta(*rt);
                 const auto tag = flat_.tag();
                 FlatCache::Reader reader;
-                if (tag.valid && tag.number == m.head && tag.hash == m.head_hash) {
-                    reader = flat_.reader(FlatCache::Src::kBlock);
-                }
+                if (tag.valid && tag.number == m.head && tag.hash == m.head_hash) reader = candidate;
                 DbHostBackend be{db_, *rt};
                 be.set_flat_cache(reader);
                 for (size_t k = 0; k < kChunk; ++k) {

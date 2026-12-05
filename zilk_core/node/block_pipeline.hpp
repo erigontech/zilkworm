@@ -547,6 +547,9 @@ class BlockPipeline {
     Reaper* reaper_for_test() noexcept { return reaper_.get(); }
     //! Test only: the hot warmer (null with Config::hot_warm off), to drive its walk and read its stats.
     HotWarm* hotwarm_for_test() noexcept { return hotwarm_.get(); }
+    //! Test only: the certain-key readers (null with --p4-certain off), to see whether a block's jobs are
+    //! still published and to move the cache's head under a chunk.
+    CertainPrefetch* certain_for_test() noexcept { return certain_.get(); }
 
     //! The VALID line's "hotwarm" object with its leading comma (hot_contracts.hpp);
     //! empty with --hot-warm off, which builds no scorer and no thread.
