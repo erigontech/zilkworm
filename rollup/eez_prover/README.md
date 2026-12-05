@@ -19,9 +19,12 @@ header. Exact duplicates are idempotent; contradictions and gaps are rejected wi
 prefix. Per-session quotas (`--max-request-blocks/-bytes/-witness-items`) and the gRPC receive limit
 (`--max-message-bytes`) give RESOURCE_EXHAUSTED. Replies are capped at 64 KiB.
 
-Resume, Rewind, Cancel, subrange Finalize, unknown operations, live posting context and blob-only
-settlement return `Rejected(UNIMPLEMENTED)` without changing progress. A blob carrier with calldata
-is FAILED_PRECONDITION, which is what the Rollup0 vectors expect.
+Resume (first frame, epoch 0, fences the old attachment with ABORTED), Rewind (anchor or validated
+ancestor, advances the epoch), Cancel (retires the session, closes the stream) and subrange Finalize
+(promotes the selected predecessor to anchor) follow SPEC section 4. Sessions outlive their stream
+(`--max-sessions`, default 64, oldest detached evicted). Unknown operations, live posting context and
+blob-only settlement return `Rejected(UNIMPLEMENTED)` without changing progress. A blob carrier with
+calldata is FAILED_PRECONDITION, which is what the Rollup0 vectors expect.
 
 ## Getting grpc without sudo
 
