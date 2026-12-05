@@ -258,8 +258,10 @@ if(BUILD_TESTING)
     zilk_core/dev/cli/evmone_delegate_code_read_test.cpp
     zilk_core/dev/cli/hash_index_test.cpp
     zilk_core/core/common_zz/ssz_merkle_test.cpp
+    zilk_core/core/eez/public_inputs_test.cpp
     zilk_core/dev/cli/hash_state_test.cpp
   )
+  target_compile_definitions(zilkworm.tests PRIVATE EEZ_PI_VECTORS_FILE="${CMAKE_CURRENT_SOURCE_DIR}/zilk_core/core/eez/testdata/public_inputs_vectors.json")
   # These drive block execution over a DirectState witness; the flag-ON processor takes HashState.
   if(NOT Z6M_HASH_STATE)
     target_sources(zilkworm.tests PRIVATE
