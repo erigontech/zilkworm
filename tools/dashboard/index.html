@@ -307,7 +307,7 @@ th:first-child,td:first-child,.l{text-align:left}
             <div id="charts">
               <div class="panel" tabindex="0" aria-label="Recent block charts; use the arrow keys to move between blocks">
                 <div class="ptitle"><b>Block processing time</b>, ms <span id="clipNote"></span></div><svg class="chart" id="cPay"></svg>
-                <div class="ptitle"><b>Throughput</b>, Mgas/s · per block (its gas / its time)</div><svg class="chart" id="cMgas"></svg>
+                <div class="ptitle"><b>Throughput</b>, Mgas/s · 20-block rolling</div><svg class="chart" id="cMgas"></svg>
                 <div class="ptitle"><b>Page-cache faults</b>, per block · major faults while processing</div><svg class="chart" id="cFlt"></svg>
                 <div class="ptitle"><b>Disk reads</b>, MiB per block <span id="rdNote"></span></div><svg class="chart" id="cRd"></svg>
               </div>
@@ -432,10 +432,12 @@ $("tableToggle").onclick = () => { tableView = !tableView; $("tableToggle").setA
   $("tableToggle").textContent = tableView ? "Chart" : "Table"; $("charts").classList.toggle("hidden", tableView); $("perTable").classList.toggle("hidden", !tableView); if (S) render(); };
 
 function rows(){
-  // throughput per block: its own gas over its own processing time, no rolling window
+  // throughput: running sum(gas) / sum(time) over the last ROLL live blocks
+  const ROLL = 20, win = []; let g = 0, t = 0;
   return (S.series || []).slice(-N).map(p => {
     const r = {block:p[0], pay:p[1], lag:p[2]/1000, gas:p[3], txs:p[4], follow:p[2] < 12000 && !p[5], warm:!!p[5], roll:null, flt:p[6] ?? null, rd:p[7] ?? null};
-    if (r.follow && r.pay > 0) r.roll = r.gas / (r.pay/1000);
+    if (r.follow){ win.push(r); g += r.gas; t += r.pay; if (win.length > ROLL){ const o = win.shift(); g -= o.gas; t -= o.pay; } }
+    if (win.length >= 5 && t > 0) r.roll = g / (t/1000);
     return r;
   });
 }
