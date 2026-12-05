@@ -580,7 +580,9 @@ function renderChrome(){
   $("hErr").textContent = int(bad.length); $("hErr").classList.toggle("bad", bad.length > 0);
   $("hValid").textContent = int(stc.VALID || 0);
   $("hInv").textContent = int(inv); $("hInv").classList.toggle("bad", inv > 0);
-  $("hUp").textContent = S.build ? dur(S.build.since_s) : node && node.status === "running" ? dur(node.up_s) : "–";  // seconds only under 1 h
+  // uptime = the node process's age (resets on swaps, container and crash restarts); else the swap tag's age, else the container's
+  const upS = node && node.status === "running" ? (node.proc_up_s ?? (S.build ? Math.min(S.build.since_s, node.up_s) : node.up_s)) : null;
+  $("hUp").textContent = upS != null ? dur(upS) : S.build ? dur(S.build.since_s) : "–";  // seconds only under 1 h
   const ver = S.version || (S.build ? `build ${S.build.tag}` : node && node.status === "running" ? node.image || "" : "");
   $("version").textContent = ver; $("version").title = ver;
   $("network").textContent = S.network || "";

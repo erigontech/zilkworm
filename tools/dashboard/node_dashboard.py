@@ -158,6 +158,18 @@ def split(allr):
     return steady, warm, stalls, left
 
 
+def proc_age(cid):
+    """Seconds since the container's youngest process started (z6m_node under the runner shell); None if unknown."""
+    try:
+        with open(f"/sys/fs/cgroup/system.slice/docker-{cid}.scope/cgroup.procs") as f:
+            pids = f.read().split()
+        hz, up = os.sysconf("SC_CLK_TCK"), float(open("/proc/uptime").read().split()[0])
+        start = max(int(open(f"/proc/{p}/stat").read().rsplit(")", 1)[1].split()[19]) for p in pids)
+        return int(up - start / hz)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def sh(*cmd):
     try:
         return subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout.strip()
@@ -343,15 +355,16 @@ class Status:
         cont, units, disk = {}, {}, {}
         if self.cfg["containers"]:
             out = sh("docker", "inspect", "-f",
-                     "{{.Name}}|{{.State.Status}}|{{.Config.Image}}|{{.State.StartedAt}}|{{.RestartCount}}",
+                     "{{.Name}}|{{.State.Status}}|{{.Config.Image}}|{{.State.StartedAt}}|{{.RestartCount}}|{{.Id}}",
                      *self.cfg["containers"])
             for line in out.splitlines():
-                n, s, img, started, rc = (line.split("|") + [""] * 5)[:5]
+                n, s, img, started, rc, cid = (line.split("|") + [""] * 6)[:6]
                 try:
                     up = int(time.time() - calendar.timegm(time.strptime(started[:19], "%Y-%m-%dT%H:%M:%S")))
                 except ValueError:
                     up = None
-                cont[n.lstrip("/")] = dict(status=s, image=img, up_s=up if s == "running" else None, restarts=rc)
+                cont[n.lstrip("/")] = dict(status=s, image=img, up_s=up if s == "running" else None, restarts=rc,
+                                           proc_up_s=proc_age(cid) if s == "running" else None)
         for u in self.cfg["units"]:
             out = sh("systemctl", "--user", "show", "-p", "LoadState", "-p", "ActiveState", u)
             kv = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
