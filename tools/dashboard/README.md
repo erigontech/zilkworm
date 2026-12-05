@@ -107,3 +107,7 @@ The witness stage takes the leaf's tag. The header badge is MOCK, FAKE, REAL or 
 | Proof sizes and proving times | per range: leaf, fold and wrap time and size, calldata bytes, settle gas, row backend, hardware id |
 
 Absent fields show "n/a". Tests: `python3 -m unittest test_proving_dashboard` in `tools/dashboard`.
+
+## Metrics
+
+`GET /metrics` serves Prometheus text built from the same data as the pages; sources that are not configured are omitted. Alert rules and a Grafana dashboard are in `telemetry/`; see `docs/rollup/telemetry.md`. Tests: `python3 -m unittest test_prom_metrics` in `tools/dashboard`.

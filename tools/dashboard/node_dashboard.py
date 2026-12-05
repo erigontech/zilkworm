@@ -15,6 +15,8 @@ POOL_KV = re.compile(r"(\w+)=(\d+)")
 CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 NAME_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@:-]*$")
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import prom_metrics  # noqa: E402
 
 
 def num(v):
@@ -700,6 +702,9 @@ def web(cfg, feed, status, every):
             qs = {k: v[0] for k, v in parse_qs(u.query).items()}
             if u.path in ("/api", "/api/"):
                 body, ctype = json.dumps(snapshot(cfg, feed, status, intarg(qs.get("n"), 300, 20, KEEP))).encode(), "application/json"
+            elif u.path == "/metrics":
+                body = prom_metrics.collect(cfg, snapshot(cfg, feed, status), views)
+                ctype = prom_metrics.CONTENT_TYPE
             elif u.path == "/api/logs":
                 body = json.dumps(log_tail(cfg, qs.get("src", "node"), intarg(qs.get("n"), 300, 10, 1000),
                                            qs.get("level", "info"), qs.get("q", "")[:200])).encode()

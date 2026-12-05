@@ -56,6 +56,22 @@ class View:
                                  reverted=sum(1 for r in orows if r.get("settled") is False), real=real[::-1]),
                     now=time.time(), network=self.cfg.get("network"))
 
+    def samples(self, snap):
+        m, out = self.model(), []
+        sh, oc = m["shadow"], m["onchain"]
+        out.append(("z6m_source_up", {"source": "eez_shadow"}, int(sh["error"] is None)))
+        out.append(("z6m_source_up", {"source": "eez_onchain"}, int(oc["error"] is None)))
+        if sh["error"] is None:
+            out += [("z6m_eez_batches_total", {"result": r}, sh[r]) for r in ("match", "mismatch", "out_of_scope")]
+            last = next(iter(sh["items"]), None) or {}
+            out.append(("z6m_eez_last_batch_emulation_seconds", {}, last.get("emu_ms") and last["emu_ms"] / 1000))
+        if oc["error"] is None:
+            out += [("z6m_eez_settled_batches_total", {}, oc["settled"]), ("z6m_eez_settlement_reverts_total", {}, oc["reverted"])]
+            done = next((r for r in reversed(self.onchain.get()[0]) if r.get("settled")), {})
+            out += [("z6m_eez_last_finalize_seconds", {}, done.get("finalize_ms") and done["finalize_ms"] / 1000),
+                    ("z6m_eez_last_settlement_gas_used", {}, done.get("gas_used"))]
+        return out
+
     def get(self, path, qs):
         if PAGE.match(path):
             with open(os.path.join(HERE, "eez_view.html"), "rb") as f:

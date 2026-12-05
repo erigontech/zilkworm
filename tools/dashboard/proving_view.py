@@ -1,5 +1,5 @@
 """Proving and settlement view for node_dashboard.py (--view): a short page over the gno-proofs tracker API."""
-import json, os, re, threading, time, urllib.request
+import calendar, collections, json, os, re, threading, time, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PAGE = re.compile(r"^/proving(/proofs|/block/\d+)?/?$")
@@ -234,6 +234,79 @@ class Tracker:
             return self.data, self.t, self.err
 
 
+def metric_samples(d, head, now, tracker_age):
+    """Prometheus samples (name, labels, value) from the tracker data; absent fields give no sample."""
+    if not d:
+        return [("z6m_source_up", {"source": "tracker"}, 0)]
+    out = [("z6m_source_up", {"source": "tracker"}, 1), ("z6m_tracker_age_seconds", {}, tracker_age)]
+    summ = d.get("summary") or {}
+    ref = summ.get("erigon_head")
+    if head is not None and ref is not None:
+        out.append(("z6m_node_lag_blocks", {}, max(0, ref - head)))
+    out.append(("z6m_reference_head_block", {}, ref))
+    loop = summ.get("loop") or {}
+    if loop:
+        upd = loop.get("updatedAt")
+        age = None
+        if isinstance(upd, str):
+            try:
+                age = now - calendar.timegm(time.strptime(upd[:19], "%Y-%m-%dT%H:%M:%S"))
+            except ValueError:
+                pass
+        out += [("z6m_loop_state", {"state": loop["state"]}, 1) if loop.get("state") else None,
+                ("z6m_loop_chain_tip_block", {}, loop.get("chainTip")), ("z6m_loop_proven_head_block", {}, loop.get("provenHead")),
+                ("z6m_loop_settled_terminal_block", {}, loop.get("settledTerminal")),
+                ("z6m_proving_lag_blocks", {}, loop.get("provenLag")), ("z6m_settlement_lag_blocks", {}, loop.get("settledLag")),
+                ("z6m_settlement_halted", {}, None if loop.get("settleHalted") is None else int(bool(loop["settleHalted"]))),
+                ("z6m_loop_status_age_seconds", {}, age), ("z6m_loop_has_error", {}, int(bool(loop.get("lastError"))))]
+    heads = summ.get("headline") or {}
+    for pid, h in heads.items():
+        if pid.startswith("_"):
+            continue
+        lab = dict(prover=pid, kind=h.get("kind"))
+        out += [("z6m_prover_block_proofs_total", lab, h.get("block_proofs")), ("z6m_prover_range_proofs_total", lab, h.get("ranges_done"))]
+    st = heads.get("_settlements") or {}
+    out += [("z6m_settlements_total", {"target": t}, st.get(k)) for t, k in (("public", "sepolia"), ("local", "local"))]
+    for p in summ.get("provers") or []:
+        pid, lab = p["id"], dict(prover=p["id"])
+        lat = (p.get("latency_1h") or {}).get("proving") or {}
+        out += [("z6m_prover_prove_seconds", dict(lab, quantile=q), lat.get(k) and lat[k] / 1000) for q, k in (("0.5", "p50_ms"), ("0.9", "p90_ms"))]
+        out.append(("z6m_prover_within_5s_ratio", lab, lat.get("share_le_5s")))
+        out += [("z6m_prover_coverage_ratio", dict(lab, window=w), (p.get("coverage_" + k) or {}).get("share")) for w, k in (("1h", "1h"), ("all", "all"))]
+    m = model(d, head, now, "24h")
+    for p in m["provers"]:
+        lab = dict(prover=p["id"])
+        out.append(("z6m_prover_last_proof_timestamp_seconds", lab, p["last_at"]))
+        if ref is not None and p["spans"]:
+            out.append(("z6m_prover_lag_blocks", lab, max(0, ref - max(x[1] for x in p["spans"]))))
+    cnt = collections.Counter((i.get("type"), i.get("prover_id")) for i in summ.get("open_incidents") or [])
+    out += [("z6m_incidents_open", dict(type=t or "", prover=p or ""), n) for (t, p), n in sorted(cnt.items(), key=str)]
+    seen, runs = set(), collections.Counter()
+    for a in (d.get("aggregates") or {}).get("items", []):
+        pid, lab = a.get("prover_id"), dict(prover=a.get("prover_id"))
+        if a.get("is_mock"):
+            continue
+        runs[(pid, a.get("status"))] += 1
+        if a.get("status") == "done" and pid not in seen:  # items are newest first
+            seen.add(pid)
+            out += [("z6m_witness_size_bytes", lab, a.get("witness_bytes")),
+                    ("z6m_witness_generation_seconds", lab, (a.get("durations") or {}).get("witness") and a["durations"]["witness"] / 1000),
+                    ("z6m_prover_range_prove_seconds", lab, a.get("total_ms") and a["total_ms"] / 1000)]
+    pids = {p for p, _ in runs}
+    out += [("z6m_prover_range_proofs_abandoned", dict(prover=p), runs[(p, "abandoned")]) for p in sorted(pids)]
+    out += [("z6m_prover_range_proofs_in_flight", dict(prover=p), runs[(p, "running")]) for p in sorted(pids)]
+    last = {}
+    for s in (d.get("settlements") or {}).get("items", []):
+        last.setdefault(s.get("chain_id"), []).append(s)
+    for cid, items in sorted(last.items(), key=str):
+        top, lab = max(items, key=lambda s: s.get("anvil_time") or 0), dict(settle_chain_id=cid)
+        out += [("z6m_settlement_last_settled_block", lab, top.get("terminal_number")),
+                ("z6m_settlement_last_timestamp_seconds", lab, top.get("anvil_time")),
+                ("z6m_settlement_gas_used", lab, top.get("gas_used")),
+                ("z6m_settlement_unconfirmed", lab, sum(1 for s in items if s.get("status") != "confirmed"))]
+    return [x for x in out if x]
+
+
 def intq(v, lo, hi, default):
     try:
         return min(hi, max(lo, int(v)))
@@ -250,6 +323,15 @@ class View:
         with self.feed.lock:
             last = next(reversed(self.feed.rows.values()), None) if self.feed.rows else None
             return (last and last["block"]), self.feed.version
+
+    def chain_id(self):
+        d, _, _ = self.tracker.get()
+        return d and (d.get("summary") or {}).get("chain_id")
+
+    def samples(self, snap):
+        d, t, err = self.tracker.get()
+        now = time.time()
+        return metric_samples(d if err is None else None, self.head()[0], now, now - t if t else None)
 
     def get(self, path, qs):
         if PAGE.match(path):
