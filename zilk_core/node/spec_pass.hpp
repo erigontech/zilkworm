@@ -296,6 +296,8 @@ struct SpecPass {
     //! mdbx, by table), summed here from the workers', the re-speculation's, the
     //! serial backend's and the fold backends' own histograms. Zero with the flag off.
     MissHistTotals hist;
+    //! coldmiss_static: the block's senders and `to`s, filled before the workers start (--log-detail).
+    StaticBloom stat_bloom;
     //! Set when the barrier has released the serial pass: a worker transaction begun
     //! after it is a race execution (the pass runs beside the workers). Relaxed: the
     //! classification of one task tolerates a late store.

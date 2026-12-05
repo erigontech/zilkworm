@@ -932,6 +932,12 @@ TEST_CASE("The serial pass's meter is written as the tail of the VALID line's pa
         {"nocap_n", &s.nocap_n},   {"nocap_first", &s.nocap_first}, {"nocap_mdbx", &s.nocap_mdbx}, {"marks", &s.marks},
         {"mark_ns", &s.mark_ns},
         {"reexec_l", &s.reexec_l}, {"reexec_gap1", &s.reexec_gap1}, {"reexec_r", &s.reexec_r},
+        {"reexec_missed_n", &s.rx[0].n}, {"reexec_missed_us", &s.rx[0].us}, {"reexec_missed_gas", &s.rx[0].gas},
+        {"reexec_missed_evm_us", &s.rx[0].evm_us}, {"reexec_failed2_n", &s.rx[1].n}, {"reexec_failed2_us", &s.rx[1].us},
+        {"reexec_failed2_gas", &s.rx[1].gas}, {"reexec_failed2_evm_us", &s.rx[1].evm_us},
+        {"reexec_notqueued_n", &s.rx[2].n}, {"reexec_notqueued_us", &s.rx[2].us}, {"reexec_notqueued_gas", &s.rx[2].gas},
+        {"reexec_notqueued_evm_us", &s.rx[2].evm_us}, {"reexec_stolen_n", &s.rx[3].n}, {"reexec_stolen_us", &s.rx[3].us},
+        {"reexec_stolen_gas", &s.rx[3].gas}, {"reexec_stolen_evm_us", &s.rx[3].evm_us},
     };
     SECTION("an empty outcome: every member there, all zero") {
         const std::string tail = serial_parts_json(out);
@@ -956,7 +962,7 @@ TEST_CASE("The serial pass's meter is written as the tail of the VALID line's pa
             REQUIRE(parts.contains("ser_" + name));
             CHECK(parts["ser_" + name] == *field);
         }
-        CHECK(tail.ends_with("\"ser_reexec_r\":" + std::to_string(s.reexec_r)));
+        CHECK(tail.ends_with("\"ser_reexec_stolen_evm_us\":" + std::to_string(s.rx[3].evm_us)));
         // In a line they are the last members of "parts": the member before them and the braces that close it are the caller's.
         const std::string line = "{\"parts\":{\"commit\":7" + tail + "}}";
         const json whole = json::parse(line);
@@ -1211,4 +1217,43 @@ TEST_CASE("node_defaults::demote drops what the node's own checks would", "[node
         CHECK(pc.reuse_mode == 0);
         CHECK_FALSE(pc.spec_race);
     }
+}
+
+TEST_CASE("Plan 4's VALID-line members: parts clocks, coldmiss_static and the refault additions, each under its own name",
+          "[node][engine][meter][p4]") {
+    BlockPipeline::Outcome out;
+    auto& u = out.us;
+    const std::vector<std::pair<std::string, uint32_t*>> fields = {
+        {"xt_pre_us", &u.xt_pre_us},         {"xt_insert_us", &u.xt_insert_us}, {"xt_respec_us", &u.xt_respec_us},
+        {"xt_rest_us", &u.xt_rest_us},       {"fin_defer_us", &u.fin_defer_us}, {"ent_pin_us", &u.ent_pin_us},
+        {"ent_fault_us", &u.ent_fault_us},   {"exit_stats_us", &u.exit_stats_us}, {"exit_pin_us", &u.exit_pin_us},
+        {"dbl_n", &u.dbl_n},                 {"dbl_first_us", &u.dbl_first_us}, {"dbl_second_us", &u.dbl_second_us},
+    };
+    uint32_t next = 300;
+    for (const auto& f : fields) *f.second = next++;
+    const std::string p4 = p4_parts_json(out);
+    const json parts = json::parse("{" + p4.substr(1) + "}");
+    CHECK(parts.size() == fields.size());
+    for (const auto& [name, field] : fields) {
+        INFO(name);
+        REQUIRE(parts.contains(name));
+        CHECK(parts[name] == *field);
+    }
+
+    out.coldmiss_static = {1, 2, 3, 4};
+    const json cs = json::parse("{" + coldmiss_static_json(out).substr(1) + "}");
+    REQUIRE(cs.contains("coldmiss_static"));
+    CHECK(cs["coldmiss_static"] == json{{"acc", 1}, {"of_acc", 2}, {"code", 3}, {"of_code", 4}});
+
+    out.refault.valid = true;
+    out.refault.mem_some_us = 5;
+    out.refault.rios = 6;
+    out.refault.rbytes = 7;
+    out.refault.run_delay_us = 8;
+    const json rf = json::parse("{" + refault_json(out).substr(1) + "}");
+    REQUIRE(rf.contains("refault"));
+    CHECK(rf["refault"]["mem_some_us"] == 5);
+    CHECK(rf["refault"]["rios"] == 6);
+    CHECK(rf["refault"]["rbytes"] == 7);
+    CHECK(rf["refault"]["run_delay_us"] == 8);
 }

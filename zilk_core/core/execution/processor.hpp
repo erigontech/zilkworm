@@ -205,6 +205,8 @@ class ExecutionProcessor {
     AppliedObserver* applied_{nullptr};
     uint32_t access_index_{0};  //!< the EIP-7928 index of the work in progress, for observer_
     SerTrace* trace_{nullptr};  //!< --ser-trace: the block's, during the tx loop
+    bool time_evm_{false};      //!< the next execute_transaction times transition() into evm_ns_
+    uint64_t evm_ns_{0};
     DeferredJobs* deferred_{nullptr};
     std::atomic<ValidationResult>* deferred_receipts_{nullptr};
     //! Set when the last execute_block posted its receipts-root and bloom

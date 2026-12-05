@@ -164,21 +164,50 @@ BlockPipeline::Outcome::Refault BlockPipeline::take_refault(Outcome::Mem* mem) {
             mem->oom_kill = static_cast<int64_t>(s.ev_oom_kill) - static_cast<int64_t>(cg_prev_.ev_oom_kill);
         }
     }
+    // Run delay of the engine + worker threads since the last reading (per tid: a new or gone thread adds 0).
+    std::vector<int> tids;
+    tids.push_back(engine_tid_.load(std::memory_order_relaxed));
+    if (pool_threads_) for (const int t : pool_threads_->tids()) tids.push_back(t);
+    if (respec_pool_) for (const int t : respec_pool_->tids()) tids.push_back(t);
+    std::vector<std::pair<int, uint64_t>> rd;
+    rd.reserve(tids.size());
+    uint64_t rd_delta = 0;
+    for (const int t : tids) {
+        if (t <= 0) continue;
+        const uint64_t v = run_delay_ns(t);
+        rd.emplace_back(t, v);
+        for (const auto& [pt, pv] : rd_prev_) {
+            if (pt == t) {
+                rd_delta += v >= pv ? v - pv : 0;
+                break;
+            }
+        }
+    }
+    rd_prev_ = std::move(rd);
     if (cg_have_) {
-        r.valid = true;
-        r.workingset_refault_file = static_cast<int64_t>(s.workingset_refault_file) -
-                                    static_cast<int64_t>(cg_prev_.workingset_refault_file);
         pressure_.note(cg_prev_, s);
-        r.pgsteal =
-            static_cast<int64_t>(s.pgsteal) - static_cast<int64_t>(cg_prev_.pgsteal);
-        r.file = static_cast<int64_t>(s.file) - static_cast<int64_t>(cg_prev_.file);
-        r.pgmajfault =
-            static_cast<int64_t>(s.pgmajfault) - static_cast<int64_t>(cg_prev_.pgmajfault);
-        r.io_some_us =
-            static_cast<int64_t>(s.io_some_us) - static_cast<int64_t>(cg_prev_.io_some_us);
+        r = refault_delta(cg_prev_, s);
+        r.run_delay_us = static_cast<int64_t>(rd_delta / 1000);
     }
     cg_prev_ = s;
     cg_have_ = true;
+    return r;
+}
+
+BlockPipeline::Outcome::Refault BlockPipeline::refault_delta(const CgroupSample& a, const CgroupSample& b) noexcept {
+    auto d = [](uint64_t x, uint64_t y) { return static_cast<int64_t>(y) - static_cast<int64_t>(x); };
+    Outcome::Refault r;
+    r.valid = true;
+    r.workingset_refault_file = d(a.workingset_refault_file, b.workingset_refault_file);
+    r.pgsteal = d(a.pgsteal, b.pgsteal);
+    r.file = d(a.file, b.file);
+    r.pgmajfault = d(a.pgmajfault, b.pgmajfault);
+    r.io_some_us = d(a.io_some_us, b.io_some_us);
+    r.io_full_us = d(a.io_full_us, b.io_full_us);
+    r.mem_some_us = d(a.mem_some_us, b.mem_some_us);
+    r.mem_full_us = d(a.mem_full_us, b.mem_full_us);
+    r.rios = d(a.rios, b.rios);
+    r.rbytes = d(a.rbytes, b.rbytes);
     return r;
 }
 

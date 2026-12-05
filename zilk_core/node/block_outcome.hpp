@@ -230,7 +230,18 @@ struct Outcome {
             //! sender's nonce (a chain gap), R any other failed check. "none" (no capture) is
             //! spec_exec_missing.
             uint32_t reexec_l{0}, reexec_gap1{0}, reexec_r{0};
+            //! Re-execs by round-two class (ReuseTable::Stats::Rx order): count, wall us, gas, us inside transition().
+            struct Rx {
+                uint32_t n{0}, us{0}, gas{0}, evm_us{0};
+            } rx[4];
         } ser;
+        //! Plan 4 clocks: the exec stretch's tail (pre = t_run..insert_block, insert = insert_block's wall,
+        //! respec = early-fold loop end + respec stop/joins, rest = to exec's end); fin_defer = the root check's
+        //! finish_deferred join; execute() entry (pin, fault samples) and exit (stats dtors, guards + unpin).
+        uint32_t xt_pre_us{0}, xt_insert_us{0}, xt_respec_us{0}, xt_rest_us{0}, fin_defer_us{0};
+        uint32_t ent_pin_us{0}, ent_fault_us{0}, exit_stats_us{0}, exit_pin_us{0};
+        //! --p4-double-read: serial-pass flat-cache hits, the first read's wall and an immediate second lookup's.
+        uint32_t dbl_n{0}, dbl_first_us{0}, dbl_second_us{0};
 
         uint64_t phases() const noexcept {
             return uint64_t{sync} + setup + ancestors + senders + pool_note + prewarm + exec + prefetch +
@@ -301,6 +312,11 @@ struct Outcome {
     struct ColdMissFig {
         ColdMiss acc, slot, code, node;
     } coldmiss;
+    //! Of coldmiss.acc, the reads of a block tx's sender or `to` (bloom, ~2% false positives); of coldmiss.code,
+    //! the codes of such accounts read cold on the same thread.
+    struct ColdMissStatic {
+        uint32_t acc{0}, of_acc{0}, code{0}, of_code{0};
+    } coldmiss_static;
     //! --log-detail (§1.7.5): the block's transactions split by whether the pool had
     //! pre-executed them on this head (the warmed marks EngineApi stamps), and what
     //! their speculative runs cost: the transactions in each class (`*_n`), of them
@@ -336,6 +352,8 @@ struct Outcome {
         //! The pressure files' remaining stall sums, the same deltas: io.pressure's "full",
         //! memory.pressure's "some" and "full" (memory.pressure is a v2 file: 0 on v1).
         int64_t io_full_us{0}, mem_some_us{0}, mem_full_us{0};
+        //! io.stat reads and bytes (all devices); schedstat run delay summed over the engine + worker threads.
+        int64_t rios{0}, rbytes{0}, run_delay_us{0};
     } refault;
     //! --log-detail (M2): the flat-cache misses whose lookup found no row -- the reads an
     //! absence filter (plan item 5) would skip -- split by who read: `engine` the engine

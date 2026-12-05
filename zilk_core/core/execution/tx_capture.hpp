@@ -433,6 +433,12 @@ class ReuseTable {
         //! sender's nonce (a chain gap), R any other failed observation. "none" (no capture)
         //! is `missing` above.
         uint32_t reexec_l{0}, reexec_gap1{0}, reexec_r{0};
+        //! Serial re-executions of a failed capture by round-two class; ns = the run's wall, evm_ns = inside transition().
+        enum Rx : unsigned { kRxMissed, kRxFailed2, kRxNotQueued, kRxStolen, kRxClasses };
+        struct RxFig {
+            uint32_t n{0};
+            uint64_t ns{0}, gas{0}, evm_ns{0};
+        } rx[kRxClasses];
         std::string first_mismatch;
         //! Which observation failed, by "A:<addr>:<field>" or "S:<addr>" (diagnostics).
         std::map<std::string, uint32_t> conflict_keys;

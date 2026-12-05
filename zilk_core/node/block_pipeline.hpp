@@ -520,6 +520,8 @@ class BlockPipeline {
         //! per-mechanism figures) are what the analysis reads; docs/host-exec/valid-line.md
         //! lists both shapes member by member.
         bool log_detail{true};
+        //! --p4-double-read (TEMP meter): the serial pass's flat-cache hits are looked up twice (us.parts dbl_*).
+        bool p4_double_read{false};
     };
 
     BlockPipeline(HostDb& db, Config cfg);
@@ -608,6 +610,8 @@ class BlockPipeline {
     //! previous block's. valid is false when the files cannot be read and on the first
     //! block (no previous reading to delta against).
     Outcome::Refault take_refault(Outcome::Mem* mem = nullptr);
+    //! The cgroup counters' deltas a -> b (valid set; run_delay_us is not a cgroup figure: 0).
+    static Outcome::Refault refault_delta(const CgroupSample& a, const CgroupSample& b) noexcept;
 
     //! --front-overlap: hand one payload's decoded transaction bytes to the
     //! front pool. Returns a pass the engine thread waits on where it needs the
@@ -982,6 +986,8 @@ class BlockPipeline {
     //! counters, against which take_refault() makes the deltas.
     CgroupSample cg_prev_{};
     bool cg_have_{false};
+    std::atomic<int> engine_tid_{0};  //!< the thread that ran the last execute()
+    std::vector<std::pair<int, uint64_t>> rd_prev_;  //!< run delay per tid at the last take_refault (refault_mu_)
     mutable std::mutex refault_mu_;  //!< the take_refault writer and the line's pressure_json reader, on any thread
     MemPressure pressure_;  //!< fed by take_refault()
     bool pool_kick_{false};

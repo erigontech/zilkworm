@@ -89,6 +89,7 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
                     if (!rt) return;
                     DbHostBackend be{db, *rt};
                     be.set_detail(cfg.log_detail);
+                    be.set_static(cfg.log_detail ? &stat_bloom : nullptr);
                     // --log-detail (§1.7.3): the task's cold-read histogram joins the block's
                     // on every way out (the backend is one task's own).
                     struct HistJoin {
@@ -247,6 +248,7 @@ void SpecPass::worker(unsigned t) {
             if (!st.sanitize()) return;
             DbHostBackend be{db, *rt};
             be.set_detail(cfg.log_detail);
+            be.set_static(cfg.log_detail ? &stat_bloom : nullptr);
             // --log-detail (§1.7.3): the worker's cold-read histogram joins the block's on
             // every way out of the try block, the early returns included. Nothing is
             // summed without the flag (the backend never counted).

@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace zilkworm::host {
 
@@ -36,10 +37,17 @@ struct CgroupSample {
     //! Levels in bytes (memory.max is UINT64_MAX when "max") and memory.events counters.
     uint64_t max_b{0}, cur_b{0}, anon{0}, file_mapped{0}, pagetables{0};
     uint64_t ev_high{0}, ev_max{0}, ev_oom_kill{0};
+    //! io.stat's rios/rbytes summed over its devices (0 without an io controller).
+    uint64_t rios{0}, rbytes{0};
 };
 
 CgroupSample read_cgroup_counters() noexcept;
 //! The same reading from an explicit cgroup directory (the fixture tests' entry).
 CgroupSample read_cgroup_counters_at(const std::string& dir) noexcept;
+
+//! /proc/self/task/<tid>/schedstat's 2nd field (run-queue wait, ns); 0 for a gone thread.
+uint64_t run_delay_ns(int tid) noexcept;
+//! The calling thread's id (cached per thread).
+int this_tid() noexcept;
 
 }  // namespace zilkworm::host

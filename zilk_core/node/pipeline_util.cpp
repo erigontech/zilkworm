@@ -4,6 +4,8 @@
 #include "pipeline_util.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -13,6 +15,7 @@
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <fcntl.h>
 #endif
 
 #include <zilk_core/node/thread_pool.hpp>  // cpus::startup
@@ -177,6 +180,16 @@ CgroupSample read_cgroup_counters_at(const std::string& base) noexcept {
             if (f && std::getline(f, line)) s.cur_b = std::strtoull(line.c_str(), nullptr, 10);
         }
         {
+            // "MAJ:MIN rbytes=N wbytes=N rios=N wios=N ..." per device
+            std::ifstream f(base + "/io.stat");
+            while (f && std::getline(f, line)) {
+                if (const auto p = line.find(" rbytes="); p != std::string::npos)
+                    s.rbytes += std::strtoull(line.c_str() + p + 8, nullptr, 10);
+                if (const auto p = line.find(" rios="); p != std::string::npos)
+                    s.rios += std::strtoull(line.c_str() + p + 6, nullptr, 10);
+            }
+        }
+        {
             std::ifstream f(base + "/memory.events");
             while (f && std::getline(f, line)) {
                 stat_field(line, "high", s.ev_high);
@@ -191,6 +204,37 @@ CgroupSample read_cgroup_counters_at(const std::string& base) noexcept {
     (void)base;
 #endif
     return s;
+}
+
+uint64_t run_delay_ns(int tid) noexcept {
+#ifdef __linux__
+    if (tid <= 0) return 0;
+    char path[64];
+    char buf[96];
+    std::snprintf(path, sizeof path, "/proc/self/task/%d/schedstat", tid);
+    const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    const ssize_t n = ::read(fd, buf, sizeof buf - 1);
+    ::close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    // "<on-cpu ns> <run-queue wait ns> <timeslices>"
+    char* end = nullptr;
+    (void)std::strtoull(buf, &end, 10);
+    return end != nullptr ? std::strtoull(end, nullptr, 10) : 0;
+#else
+    (void)tid;
+    return 0;
+#endif
+}
+
+int this_tid() noexcept {
+#ifdef __linux__
+    thread_local const int tid = static_cast<int>(::syscall(SYS_gettid));
+    return tid;
+#else
+    return 0;
+#endif
 }
 
 }  // namespace zilkworm::host
