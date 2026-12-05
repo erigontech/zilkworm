@@ -813,7 +813,7 @@ void DirectState::commit_probe_journal_flat_() noexcept {
     for (const auto& s : j.slots) {
         if (!s.from_db) continue;
         const evmc::address& addr = j.accs[s.acc].addr;
-        if (s.acc != last_acc) {  // the journal groups a capture's slots by account
+        if (s.acc != last_acc) {  // one leaf lookup per run of slots of the same account (EVM read order)
             last_acc = s.acc;
             acc_leaf = &flat_slots_.leaf_for(addr);
         }

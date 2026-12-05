@@ -68,8 +68,24 @@ class ProbeIndex {
     ProbeIndex() noexcept = default;
     ProbeIndex(const ProbeIndex&) = delete;
     ProbeIndex& operator=(const ProbeIndex&) = delete;
-    ProbeIndex(ProbeIndex&&) noexcept = default;
-    ProbeIndex& operator=(ProbeIndex&&) noexcept = default;
+    ProbeIndex(ProbeIndex&& o) noexcept
+        : buckets_(std::move(o.buckets_)), used_(std::move(o.used_)),
+          capacity_(o.capacity_), mask_(o.mask_), size_(o.size_) {
+        o.capacity_ = 0;
+        o.mask_ = 0;
+        o.size_ = 0;
+    }
+    ProbeIndex& operator=(ProbeIndex&& o) noexcept {
+        buckets_ = std::move(o.buckets_);
+        used_ = std::move(o.used_);
+        capacity_ = o.capacity_;
+        mask_ = o.mask_;
+        size_ = o.size_;
+        o.capacity_ = 0;  // the source indexes an empty vector: it must grow before its next insert
+        o.mask_ = 0;
+        o.size_ = 0;
+        return *this;
+    }
 
     void clear() noexcept {
         for (const uint32_t i : used_) buckets_[i] = Bucket{};

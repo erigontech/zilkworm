@@ -4857,6 +4857,92 @@ TEST_CASE("--rebase-acct: the flat probe stores leave the witness, the BAL, the 
     CHECK(twice.stats.conflict == 2);
 }
 
+TEST_CASE("--rebase-acct: the flat stores leave the control's results where the block erases, wipes and walks",
+          "[execution][reuse][rebase-acct]") {
+    const auto both_arms = [](const Scenario& sc, bool require_ran = true) {
+        const Verdict off = check(sc, Pass{.keep_captures = true});
+        INFO(sc.name << ": off: " << off.problems);
+        REQUIRE(off.problems.empty());
+        const Verdict on = check(sc, Pass{.keep_captures = true, .rebase_acct = true});
+        INFO(sc.name << ": on: " << on.problems);
+        REQUIRE(on.problems.empty());
+        CHECK(off.skipped == on.skipped);
+        if (require_ran) CHECK(!off.skipped);
+        CHECK(same_witness(off.witness, on.witness));
+        CHECK(off.bal == on.bal);
+        CHECK(off.extra_reads == on.extra_reads);
+        CHECK(off.stats.ready == on.stats.ready);
+        CHECK(off.stats.applied == on.stats.applied);
+        CHECK(off.stats.conflict == on.stats.conflict);
+        return on;
+    };
+    // Random blocks: SELFDESTRUCT, created-then-destroyed, absent reads, wiped-storage walks.
+    size_t ran = 0;
+    const auto random = [&](uint64_t seed, GenOptions opt, uint64_t count) {
+        for (uint64_t i = 0; i < count; ++i) {
+            if (!both_arms(random_block(seed, i, opt), false).skipped) ++ran;
+        }
+    };
+    random(11, GenOptions{}, 24);
+    random(12, GenOptions{.soup = true}, 8);
+    random(15, GenOptions{.timestamp = kCancun}, 8);
+    CHECK(ran * 2 >= std::size_t{40});  // the generator's blocks mostly run: the coverage is not the skipped ones
+
+    const address s0 = kSenders[0], s1 = kSenders[1];
+    {
+        // The zero-write-delete rule: a slot whose pre-value is non-zero, written to zero.
+        const address w = addr_of(40);
+        Scenario sc;
+        sc.name = "zero write over a non-zero pre-value";
+        sc.parent[sc.coinbase] = eoa(1'000);
+        sc.parent[s0] = eoa(rich());
+        Acct writer = contract(Asm{}.push(1).op(SLOAD).push(1).push(0).op(SSTORE).op(STOP).build());
+        writer.storage[word(1)] = word(7);
+        sc.parent[w] = std::move(writer);
+        sc.add({.from = s0, .to = w, .worker = 0});
+        CHECK(both_arms(sc).stats.applied > 0);
+    }
+    {
+        // SELFDESTRUCT after a read of the account's own storage: the wipe erases the overlay.
+        const address doomed = addr_of(41);
+        Scenario sc;
+        sc.name = "SELFDESTRUCT after reading storage";
+        sc.parent[sc.coinbase] = eoa(1'000);
+        sc.parent[s0] = eoa(rich());
+        Acct gone = contract(Asm{}.push(1).op(SLOAD).op(SELFDESTRUCT).build());
+        gone.storage[word(1)] = word(7);
+        sc.parent[doomed] = std::move(gone);
+        sc.add({.from = s0, .to = doomed, .worker = 0});
+        CHECK(both_arms(sc).stats.applied > 0);
+    }
+    {
+        // Created then destroyed in the creation's own call.
+        Scenario sc;
+        sc.name = "an account created then destroyed";
+        sc.parent[sc.coinbase] = eoa(1'000);
+        sc.parent[s0] = eoa(rich());
+        sc.add({.from = s0, .to = addr_of(42), .data = initcode_kind(6), .worker = 0});
+        CHECK(both_arms(sc).stats.applied > 0);
+    }
+    {
+        // Two captures: the first reads the account's storage, the second creates over it.
+        // The code change wipes the overlay the first capture's probes filled.
+        const address target = addr_of(43), ledger = addr_of(44);
+        Scenario sc;
+        sc.name = "a creation over an account whose storage the block read";
+        sc.parent[sc.coinbase] = eoa(1'000);
+        sc.parent[s0] = eoa(rich());
+        sc.parent[s1] = eoa(rich());
+        Acct reader = contract(Asm{}.push(1).op(SLOAD).op(STOP).build());
+        reader.storage[word(1)] = word(7);
+        sc.parent[ledger] = std::move(reader);
+        sc.parent[target] = delegated_to(ledger);
+        sc.add({.from = s0, .to = target, .worker = 0});       // runs the ledger's code: slot 1 is read
+        sc.add({.from = s1, .to = target, .data = initcode_kind(2), .worker = 1});  // creates over it
+        CHECK(both_arms(sc).stats.applied > 0);
+    }
+}
+
 TEST_CASE("--rebase-acct: the flat probe store's probed mark, pre-values, overlay and views",
           "[execution][reuse][rebase-acct]") {
     const address a = addr_of(1), b = addr_of(2);
@@ -4909,4 +4995,21 @@ TEST_CASE("--rebase-acct: the flat probe store's probed mark, pre-values, overla
     s.clear();
     CHECK(!s.leaf(a));
     CHECK(!s.leaf(b));
+    // A moved-from store has no index over its emptied vectors: it clears and inserts again.
+    s.probe(a, k1, word(10));
+    const zilkworm::ProbeStore moved = std::move(s);
+    s.clear();
+    s.probe(b, k2, word(14));
+    CHECK(*s.initial(b, k2) == word(14));
+    CHECK(*moved.initial(a, k1) == word(10));
+    {
+        zilkworm::flat::ProbeIndex<8> idx;
+        const uint8_t k8[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+        idx.insert(k8, 3);
+        const zilkworm::flat::ProbeIndex<8> moved_idx = std::move(idx);
+        idx.clear();
+        idx.insert(k8, 4);
+        CHECK(idx.find(k8) == 4);
+        CHECK(moved_idx.find(k8) == 3);
+    }
 }
