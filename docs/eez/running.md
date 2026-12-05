@@ -88,3 +88,42 @@ Full steps are in the RUNBOOK B2 section (`temp/runtime/gnosis/EEZ/devnet/RUNBOO
 | Register the vkey (`eez_input --print-vkey`), threshold 2 | RUNBOOK B2; raise to 2 after the first catch-up window (over 64 blocks) settles |
 | Server | `eez_prover --backend real --proof-producer mock`, bound to the enclave bridge gateway |
 | Result (first run) | 43 batches settled, 41 with signer and Zilkworm proofs (7 with transactions), Finalize median 1.2 s; a tampered proof makes the batch revert `InvalidProof` and the composer re-proves the window |
+
+## Real proofs on the devnet
+
+Result: 10 consecutive batches settled on the devnet L1 with a real ZisK proof beside the ECDSA signer's (threshold 2). A tampered real proof reverted on L1 with `InvalidProof` and the window was re-proved and settled.
+
+| Item | Value |
+|---|---|
+| Producer | `eez_prover --proof-producer zisk-gpu --zisk-prove-cmd rollup/eez_prover/tools/zisk_prove_remote.sh` |
+| Flow | emulator run, calldata check, prove command, public slots 0..7 checked against the emulator hash, proof returned |
+| Prove command | copies `input.zin` to the GPU box, runs `tools/box_prove.sh` under the card lock (prove, wrap, export), copies back `export.json`; writes `OUT.proof.hex`, `OUT.pv.hex`, `OUT.times` |
+| Connection details | `EEZ_BOX_ENV` names an untracked env file defining `SSHB`, `SCPB`, `BOX_TARGET`, `BOX_DIR`, `BOX_GPU_ORDER`; the box has `box_prove.sh` and `box_env.sh` (ZisK environment, `PKS`, `ELF`) |
+| L1 contracts | `DeployZilkwormProofSystem.s.sol` with `REAL_ZISK=1`: `ZiskVerifier`, adapter, `ZilkwormProofSystem(programVK 0x5ea93288..1c66, rootC 0xedf3a1f8..cb2d)`; vkey from `eez_input --print-vkey`; threshold 2 |
+| Gas | about 550,000 per `postAndVerifyBatch` with the real proof and the signer |
+| Latency per Finalize | emulator 1.2 to 1.4 s, prove 17.4 to 18.5 s, wrap 13.6 to 14.8 s, export 0.04 s, transfer 0.4 s, total 33.4 to 35.1 s |
+
+### Timing change
+
+| Item | Setting | Reason |
+|---|---|---|
+| L1 slot | `seconds_per_slot` and `slot_duration_ms` 48 s (ethereum-package args, no package change) | composer requires `proof_time + slack < L1 slot` and `proof_time <= (K-1) * L2 block time`; the proof needs about 35 s |
+| Composer | `l1_block_time_ms` 48000, `proof_time_ms` 44000, slack 500, K = 24; `EEZ_PROVER_EXCHANGE_TIMEOUT_MS` 70000; `EEZ_MAX_BLOCKS_PER_BATCH` 48 | the composer's proof attempt is bounded by `proof_time`, not by the exchange deadline; chunks stay under the 64-block guest cap |
+| Builder | `eez.builder_rpc_url` points at `el-1-reth-lighthouse:8545` (plain execution RPC) | the composer then posts the batch through the mempool (`bundle.mempool_fallback`) |
+
+The composer validation was not touched. Why the builder is bypassed: the pinned `ethpandaops/reth-rbuilder` assumes 12 s slots (it reconnects its payload stream after 24 s without a payload and never submitted a block to the relay at 48 s slots, so bundles were dropped with `target block passed without inclusion`). A 12 s slot with the real proof fails earlier: `Composer proof attempt exceeded its 5 s budget`. The mempool path needs no relay registration either, so settlement starts at the first sync slot instead of after the first epoch.
+
+### Steps
+
+```
+cd EEZ/devnet/r1     # work directory, not in this repository
+./run_r1_start.sh                         # fresh enclave, 48 s slots (about 5 min)
+GW=<kt-zilk-eez-dev gateway> ./start_server.sh &   # eez_prover on the bridge gateway, zisk-gpu producer
+./register.sh                             # real verifier + proof system, threshold 2
+python3 watch.py <L1 rpc> ../../logs/r1_l1_raw.jsonl &
+../send_txs.sh <L2 rpc>                   # a few ordinary transactions
+python3 negative.py <L1 rpc>              # tampered real proof, replayed as eth_call
+python3 report.py <L2 rpc>                # logs/r1_onchain.jsonl
+```
+
+The bridge gateway of the next enclave is the previous one plus one (`.9` for this run); the address is part of `EEZ_PROVERS` in `args-r1.yaml`. The GPU card must be free (`BOX_GPU_ORDER` names the card). Register and the first batches race: a batch attested at threshold 1 and posted after `setThreshold(2)` is included without a state transition and is re-proved.
