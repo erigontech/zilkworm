@@ -155,13 +155,18 @@ TEST_CASE("Native transaction pre-validation needs no signature and no fee", "[e
     Transaction txn;
     REQUIRE(decode_native(envelope(kBody, true), txn));
     const std::optional<intx::uint256> base_fee{7};
-    CHECK(protocol::pre_validate_transaction(txn, EVMC_OSAKA, 6290, base_fee, std::nullopt) == ValidationResult::kOk);
-    CHECK(protocol::pre_validate_transaction(txn, EVMC_OSAKA, 1, base_fee, std::nullopt) ==
+    CHECK(protocol::pre_validate_transaction(txn, EVMC_OSAKA, 6290, base_fee, std::nullopt, true) == ValidationResult::kOk);
+    CHECK(protocol::pre_validate_transaction(txn, EVMC_OSAKA, 1, base_fee, std::nullopt, true) ==
           ValidationResult::kWrongChainId);
+
+    CHECK(protocol::pre_validate_transaction(txn, EVMC_OSAKA, 6290, base_fee, std::nullopt) ==
+          ValidationResult::kUnsupportedTransactionType);
+    CHECK(protocol::pre_validate_transaction(txn, EVMC_OSAKA, 6290, base_fee, std::nullopt, false) ==
+          ValidationResult::kUnsupportedTransactionType);
 
     Transaction tight{txn};
     tight.gas_limit = 20'999;
-    CHECK(protocol::pre_validate_transaction(tight, EVMC_OSAKA, 6290, base_fee, std::nullopt) ==
+    CHECK(protocol::pre_validate_transaction(tight, EVMC_OSAKA, 6290, base_fee, std::nullopt, true) ==
           ValidationResult::kIntrinsicGas);
 }
 

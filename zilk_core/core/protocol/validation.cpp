@@ -43,9 +43,15 @@ bool transaction_type_is_supported(TransactionType type, evmc_revision rev) {
     return i < std::size(kMinRevisionByType) && rev >= kMinRevisionByType[i];
 }
 
+#ifdef Z6M_EEZ
+static ValidationResult pre_validate_transaction_impl(const Transaction& txn, const evmc_revision rev, const uint64_t chain_id,
+                                                      const std::optional<intx::uint256>& base_fee_per_gas,
+                                                      const std::optional<intx::uint256>& blob_gas_price) {
+#else
 ValidationResult pre_validate_transaction(const Transaction& txn, const evmc_revision rev, const uint64_t chain_id,
                                           const std::optional<intx::uint256>& base_fee_per_gas,
                                           const std::optional<intx::uint256>& blob_gas_price) {
+#endif
     const auto non_zero_bytes = zilkworm::count_nonzero_bytes(txn.data);
 #ifdef HOST_EXEC
     // The node's speculative workers read the count of the same transaction while the serial pass validates it;
@@ -86,6 +92,21 @@ ValidationResult pre_validate_transaction(const Transaction& txn, const evmc_rev
 
     return ValidationResult::kOk;
 }
+
+#ifdef Z6M_EEZ
+ValidationResult pre_validate_transaction(const Transaction& txn, const evmc_revision rev, const uint64_t chain_id,
+                                          const std::optional<intx::uint256>& base_fee_per_gas,
+                                          const std::optional<intx::uint256>& blob_gas_price, const bool eez) {
+    if (txn.type == TransactionType::kEezSystem && !eez) [[unlikely]] return ValidationResult::kUnsupportedTransactionType;
+    return pre_validate_transaction_impl(txn, rev, chain_id, base_fee_per_gas, blob_gas_price);
+}
+
+ValidationResult pre_validate_transaction(const Transaction& txn, const evmc_revision rev, const uint64_t chain_id,
+                                          const std::optional<intx::uint256>& base_fee_per_gas,
+                                          const std::optional<intx::uint256>& blob_gas_price) {
+    return pre_validate_transaction(txn, rev, chain_id, base_fee_per_gas, blob_gas_price, false);
+}
+#endif
 
 ValidationResult validate_transaction(const Transaction& txn, const ::zilkworm::ActiveState& state,
                                       uint64_t available_gas) noexcept {
@@ -135,7 +156,11 @@ ValidationResult pre_validate_transactions(const Block& block, const ChainConfig
         }
 #endif
         ValidationResult err{pre_validate_transaction(txn, rev, config.chain_id,
-                                                      header.base_fee_per_gas, blob_gas_price)};
+                                                      header.base_fee_per_gas, blob_gas_price
+#ifdef Z6M_EEZ
+                                                      , config.eez.has_value()
+#endif
+                                                      )};
         if (err != ValidationResult::kOk) {
             return err;
         }

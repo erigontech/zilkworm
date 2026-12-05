@@ -154,6 +154,14 @@ namespace protocol {
                                               const std::optional<intx::uint256>& base_fee_per_gas,
                                               const std::optional<intx::uint256>& blob_gas_price);
 
+#ifdef Z6M_EEZ
+    //! As above for a chain with the Rollup0 rules: only then is a native 0x45 transaction admitted, and
+    //! the overload above rejects it
+    ValidationResult pre_validate_transaction(const Transaction& txn, evmc_revision revision, uint64_t chain_id,
+                                              const std::optional<intx::uint256>& base_fee_per_gas,
+                                              const std::optional<intx::uint256>& blob_gas_price, bool eez);
+#endif
+
     ValidationResult pre_validate_transactions(const Block& block, const ChainConfig& config);
 
     //! \brief Final part of transaction validation that requires access to the state.

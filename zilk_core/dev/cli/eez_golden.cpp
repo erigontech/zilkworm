@@ -95,7 +95,7 @@ Outcome run_scenario(const json& sc) {
         ValidationResult err = ValidationResult::kOk;
         for (const auto& txn : block.transactions) {
             err = protocol::pre_validate_transaction(txn, rev, cfg->chain_id, block.header.base_fee_per_gas,
-                                                     block.header.blob_gas_price(*cfg));
+                                                     block.header.blob_gas_price(*cfg), true);
             if (err != ValidationResult::kOk) break;
         }
         std::vector<Receipt> receipts;

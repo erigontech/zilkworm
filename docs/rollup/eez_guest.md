@@ -83,6 +83,13 @@ The host converts each `debug_executionWitness` result to MFBD with `z6m_json_wi
 | Outbound window 626..630 | DA with real transactions equals the Rust `eez-payload-codec` output |
 | Negatives | Link, tampered RLP and witness, bad envelope, K out of range, wrong network, non-empty terminal block: nonzero exit, nothing committed |
 
+## Host builds
+
+| Item | Behavior |
+|---|---|
+| Type 0x45 | `Z6M_EEZ` is ON in native builds, but only a chain config with the Rollup0 rules admits a native transaction; `pre_validate_transaction` without the `eez` argument (mempool, spec pass) rejects it |
+| chainId 6290 | A chain config with chainId 6290 and no `eez` key selects the Rollup0 rules, because the captured fixtures rely on it; `"eez": false` opts out |
+
 ## Not covered
 
 Blob DA, effects (inbound and outbound calls), live-profile custom data and the single-proof-system pin are outside this profile; windows needing them are rejected (S5 to S7) or checked by the service.

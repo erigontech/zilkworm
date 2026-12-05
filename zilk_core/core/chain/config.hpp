@@ -92,7 +92,8 @@ struct EezRules {
     friend bool operator==(const EezRules&, const EezRules&) = default;
 };
 
-//! Chain id of the Rollup0 dev genesis; any other id selects the rules with "eez": true
+//! Chain id of the Rollup0 dev genesis: a config with it selects the Rollup0 rules unless it says "eez": false.
+//! Any other id selects them with "eez": true
 inline constexpr ChainId kEezDevChainId{6290};
 #endif
 
