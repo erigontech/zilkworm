@@ -1134,7 +1134,7 @@ evmc::bytes32 DirectState::account_storage_root(const evmc::address& addr) const
             if (!evmc::is_zero(v)) live.emplace(k, v);
         }
     }
-    for (const auto& [k, v] : overflow_slots_view_(addr)) {
+    for (const auto& [k, v] : overflow_slots_for(addr)) {
         // Zero-current entries are erased on write, so anything here is live.
         live[k] = v;
     }

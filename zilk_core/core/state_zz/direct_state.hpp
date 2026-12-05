@@ -350,11 +350,6 @@ class DirectState : public BlockState {
             db_initial_slots_[a][k] = v;
         }
     }
-    SlotPairs overflow_slots_view_(const evmc::address& a) const noexcept {
-        if (rebase_acct_) return SlotPairs{flat_slots_, a, SlotPairs::kOverflow};
-        const auto it = overflow_slots_.find(a);
-        return it == overflow_slots_.end() ? SlotPairs{} : SlotPairs{&it->second};
-    }
     SlotPairs initial_slots_view_(const evmc::address& a) const noexcept {
         if (rebase_acct_) return SlotPairs{flat_slots_, a, SlotPairs::kInitial};
         const auto it = db_initial_slots_.find(a);
