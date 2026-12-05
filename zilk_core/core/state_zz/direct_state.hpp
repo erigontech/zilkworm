@@ -27,6 +27,7 @@
 #include <zilk_core/core/state/block_state.hpp>
 #include <zilk_core/core/state_zz/host_backend.hpp>
 #include <zilk_core/core/state_zz/pre_state.hpp>
+#include <zilk_core/core/state_zz/probe_slots.hpp>
 #include <zilk_core/core/types_zz/account.hpp>
 #include <zilk_core/core/types_zz/flat_kv.hpp>
 #include <zilk_core/core/common/util.hpp>
@@ -178,6 +179,7 @@ struct ProbeJournal {
         code_index.clear();
     }
 };
+
 #endif
 
 class DirectState : public BlockState {
@@ -230,7 +232,7 @@ class DirectState : public BlockState {
     // materializes what it found. The observation is logically const.
     mutable FlatHashMap<evmc::address, FlatHashMap<evmc::bytes32, evmc::bytes32>> overflow_slots_;
 #else
-    FlatHashMap<evmc::address, FlatHashMap<evmc::bytes32, evmc::bytes32>> overflow_slots_;
+    mutable FlatHashMap<evmc::address, FlatHashMap<evmc::bytes32, evmc::bytes32>> overflow_slots_;
 #endif
     // Deleting an account or deploying code to it wipes its storage, so the post-state holds none of
     // the slots the witness carried for it, yet the block can have read them first: check_root still
@@ -296,9 +298,67 @@ class DirectState : public BlockState {
     mutable FlatHashMap<evmc::address, FlatHashMap<evmc::bytes32, evmc::bytes32>> db_initial_slots_;
     mutable FlatHashMap<evmc::address, FlatHashSet<evmc::bytes32>> db_probed_slots_;
 
+    // --rebase-acct: the same values, in the flat store (probe_slots.hpp): one allocation per
+    // doubling instead of one per entry, the buffers kept across blocks. Off: the containers above and
+    // db_probed_/db_resident_.
+    bool rebase_acct_{false};
+    mutable ProbeStore flat_slots_;
+    mutable ProbeAddrSet flat_probed_;
+    mutable ProbeAddrSet flat_resident_;
+
     // Owns code for the block: a mdbx view dies with its transaction, and
     // evmone expects the bytes to outlive the call.
     mutable FlatHashMap<evmc::bytes32, Bytes> host_code_cache_;
+
+    //! The probe state, by --rebase-acct's arm. One representation is live per block.
+    bool probed_insert_(const evmc::address& a) const noexcept {
+        return rebase_acct_ ? flat_probed_.insert(a) : db_probed_.insert(a).second;
+    }
+    bool probed_contains_(const evmc::address& a) const noexcept {
+        return rebase_acct_ ? flat_probed_.contains(a) : db_probed_.contains(a);
+    }
+    void resident_insert_(const evmc::address& a) const noexcept {
+        if (rebase_acct_) {
+            flat_resident_.insert(a);
+        } else {
+            db_resident_.insert(a);
+        }
+    }
+    bool resident_contains_(const evmc::address& a) const noexcept {
+        return rebase_acct_ ? flat_resident_.contains(a) : db_resident_.contains(a);
+    }
+    bool probed_slot_insert_(const evmc::address& a, const evmc::bytes32& k) const noexcept {
+        if (rebase_acct_) return flat_slots_.mark_probed(a, k);
+        return db_probed_slots_[a].insert(k).second;
+    }
+    bool probed_slot_contains_(const evmc::address& a, const evmc::bytes32& k) const noexcept {
+        if (rebase_acct_) return flat_slots_.probed(a, k);
+        const auto it = db_probed_slots_.find(a);
+        return it != db_probed_slots_.end() && it->second.contains(k);
+    }
+    const evmc::bytes32* initial_slot_(const evmc::address& a, const evmc::bytes32& k) const noexcept {
+        if (rebase_acct_) return flat_slots_.initial(a, k);
+        const auto it = db_initial_slots_.find(a);
+        if (it == db_initial_slots_.end()) return nullptr;
+        const auto kv = it->second.find(k);
+        return kv == it->second.end() ? nullptr : &kv->second;
+    }
+    void set_initial_slot_(const evmc::address& a, const evmc::bytes32& k, const evmc::bytes32& v) const noexcept {
+        if (rebase_acct_) {
+            flat_slots_.set_initial(a, k, v);
+        } else {
+            db_initial_slots_[a][k] = v;
+        }
+    }
+    SlotPairs initial_slots_view_(const evmc::address& a) const noexcept {
+        if (rebase_acct_) return SlotPairs{flat_slots_, a, SlotPairs::kInitial};
+        const auto it = db_initial_slots_.find(a);
+        return it == db_initial_slots_.end() ? SlotPairs{} : SlotPairs{&it->second};
+    }
+
+    //! commit_probe_journal, by --rebase-acct's arm: the nested containers or the flat stores.
+    void commit_probe_journal_nested_() noexcept;
+    void commit_probe_journal_flat_() noexcept;
 
     // Set while iterating created_accounts_, to stop a lazy DB load from
     // inserting mid-iteration.
@@ -402,6 +462,58 @@ class DirectState : public BlockState {
         ancestor_missing_number_ = 0;
 #endif
     }
+    //! The block's written slots of one address, by --rebase-acct's arm (the flat stores exist on the host only).
+    [[gnu::always_inline]] inline const evmc::bytes32* overflow_slot_(const evmc::address& a,
+                                                             const evmc::bytes32& k) const noexcept {
+#ifdef HOST_EXEC
+        if (rebase_acct_) return flat_slots_.overflow(a, k);
+#endif
+        const auto it = overflow_slots_.find(a);
+        if (it == overflow_slots_.end()) return nullptr;
+        const auto kv = it->second.find(k);
+        return kv == it->second.end() ? nullptr : &kv->second;
+    }
+    [[gnu::always_inline]] inline void set_overflow_slot_(const evmc::address& a, const evmc::bytes32& k,
+                                                           const evmc::bytes32& v) const noexcept {
+#ifdef HOST_EXEC
+        if (rebase_acct_) {
+            flat_slots_.set_overflow(a, k, v);
+            return;
+        }
+#endif
+        overflow_slots_[a][k] = v;
+    }
+    //! Erase one slot, and the address's entry when it was its last (the nested form's invariant).
+    [[gnu::always_inline]] inline void erase_overflow_slot_(const evmc::address& a,
+                                                           const evmc::bytes32& k) const noexcept {
+#ifdef HOST_EXEC
+        if (rebase_acct_) {
+            flat_slots_.erase_overflow(a, k);
+            return;
+        }
+#endif
+        if (auto it = overflow_slots_.find(a); it != overflow_slots_.end()) {
+            it->second.erase(k);
+            if (it->second.empty()) overflow_slots_.erase(it);
+        }
+    }
+    [[gnu::always_inline]] inline void erase_overflow_address_(const evmc::address& a) const noexcept {
+#ifdef HOST_EXEC
+        if (rebase_acct_) {
+            flat_slots_.erase_overflow_address(a);
+            return;
+        }
+#endif
+        overflow_slots_.erase(a);
+    }
+    [[gnu::always_inline]] inline bool overflow_address_has_slots_(const evmc::address& a) const noexcept {
+#ifdef HOST_EXEC
+        if (rebase_acct_) return !flat_slots_.overflow_empty(a);
+#endif
+        const auto it = overflow_slots_.find(a);
+        return it != overflow_slots_.end() && !it->second.empty();
+    }
+
     [[gnu::always_inline]] inline bool has_storage(const evmc::address& addr) const noexcept {
         // Materializing, and overlay-aware: a detached account must not report
         // "no storage" just because it is missing from the blob map.
@@ -436,7 +548,11 @@ class DirectState : public BlockState {
         for (const Slot& slot : slots_for(pa)) {
             if (!evmc::is_zero(std::bit_cast<evmc::bytes32>(slot.current))) return true;
         }
+#ifdef HOST_EXEC
+        if (overflow_address_has_slots_(addr)) return true;
+#else
         if (auto it = overflow_slots_.find(addr); it != overflow_slots_.end() && !it->second.empty()) return true;
+#endif
         return false;
     }
 
@@ -564,11 +680,15 @@ class DirectState : public BlockState {
         return &it->second;
     }
 
-    [[gnu::always_inline]] inline const FlatHashMap<evmc::bytes32, evmc::bytes32>*
+    //! The slots the block wrote that the pre-state did not hold, for one address (--rebase-acct: a view).
+    [[gnu::always_inline]] inline SlotPairs
     overflow_slots_for(const evmc::address& addr) const noexcept {
+#ifdef HOST_EXEC
+        if (rebase_acct_) return SlotPairs{flat_slots_, addr, SlotPairs::kOverflow};
+#endif
         const auto it = overflow_slots_.find(addr);
-        if (it == overflow_slots_.end()) return nullptr;
-        return &it->second;
+        if (it == overflow_slots_.end()) return SlotPairs{};
+        return SlotPairs{&it->second};
     }
 
     const FlatHashMap<evmc::address, Account>& created_accounts() const noexcept { return created_accounts_; }
@@ -612,6 +732,11 @@ class DirectState : public BlockState {
         multi_block_ = true;  // the change journal IS the write set on this path
     }
 
+    //! --rebase-acct: the block's probes go to the flat stores (probe_slots.hpp) instead of the nested
+    //! containers. Set it before the block's first read; the two forms hold identical values.
+    void set_rebase_acct(bool on) noexcept { rebase_acct_ = on; }
+    bool rebase_acct() const noexcept { return rebase_acct_; }
+
     //! Clear every per-block overlay, keeping capacity. Anything added to the
     //! HOST_EXEC member block above must be cleared here; ASAN in the
     //! host-debug CI job is what catches a forgotten one.
@@ -630,20 +755,21 @@ class DirectState : public BlockState {
         host_code_cache_.clear();
         missing_node_hashes_.clear();
         probe_journal_.clear();
+        flat_slots_.clear();
+        flat_probed_.clear();
+        flat_resident_.clear();
         clear_change_journal();
     }
 
     //! The journal of the hold check in progress, if there is one.
     ProbeJournal probe_journal_;
 
-    bool is_db_resident(const evmc::address& a) const noexcept {
-        return db_resident_.contains(a);
-    }
+    bool is_db_resident(const evmc::address& a) const noexcept { return resident_contains_(a); }
 
-    const FlatHashMap<evmc::bytes32, evmc::bytes32>*
+    //! The pre-block values of the slots the block read, for one address (--rebase-acct: a view).
+    [[gnu::always_inline]] inline SlotPairs
     db_initial_slots_for(const evmc::address& a) const noexcept {
-        const auto it = db_initial_slots_.find(a);
-        return it == db_initial_slots_.end() ? nullptr : &it->second;
+        return initial_slots_view_(a);
     }
 
     bool host_backed() const noexcept { return db_ != nullptr; }
@@ -1118,7 +1244,7 @@ DirectState::lookup_account_(const evmc::address& addr) const noexcept {
     // a sender whose first read is get_nonce would see nonce 0 and die with kWrongNonce. Loading here keeps it to one place. host_no_load_ guards
     // check_root_new_block() and state_root_hash(), which call is_deleted()/is_empty_account() WHILE iterating created_accounts_ (an insert
     // mid-iteration would invalidate the iterator); neither runs on the host path.
-    if (db_ != nullptr && !host_no_load_ && !db_probed_.contains(addr)) {
+    if (db_ != nullptr && !host_no_load_ && !probed_contains_(addr)) {
         const Account* loaded = materialize_absent_account_(addr);
         return loaded->deleted ? nullptr : loaded;  // preserve "absent" semantics
     }
@@ -1139,7 +1265,7 @@ DirectState::lookup_account_(const evmc::address& addr) noexcept {
 #endif
 #ifdef HOST_EXEC
     // See the const overload for why this fallback exists.
-    if (db_ != nullptr && !host_no_load_ && !db_probed_.contains(addr)) {
+    if (db_ != nullptr && !host_no_load_ && !probed_contains_(addr)) {
         Account* loaded = materialize_absent_account_(addr);
         return loaded->deleted ? nullptr : loaded;
     }

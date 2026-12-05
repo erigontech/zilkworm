@@ -574,6 +574,12 @@ void usage() {
         "                         (default off; needs --early-storage-fold). random: per block\n"
         "                         (a hash of its number). VALID line: fold_parts 0/1,\n"
         "                         fold_parts_n, fold_parts_engine\n"
+        "  --rebase-acct <on|off|random>\n"
+        "                         keep the account path's DB-answered probes in flat per-block\n"
+        "                         stores (one allocation per doubling) instead of the nested\n"
+        "                         per-address hash containers; identical witness, BAL, diff and\n"
+        "                         root. default off; random: per block (a hash of its number).\n"
+        "                         VALID line: rebase_acct 0/1\n"
         "  --prewarm-threads <n>  speculatively execute the block's transactions on\n"
         "                         <n> threads first, to pull its read set into\n"
         "                         memory (default 64; 0 = off)\n"
@@ -982,6 +988,7 @@ int main(int argc, char** argv) {
     bool respec_job_gas_used = false;    // --respec-job-gas used
     bool respec_job_gas_given = false;
     bool respec_job_gas_random = false;  // --respec-job-gas random
+    std::optional<Knob> rebase_acct;  // --rebase-acct: the account path's probes in the flat stores
     unsigned respec_rounds = node_defaults::kRespecRounds;  // production runs 3; 2-vs-3 is a later measured step (plan step 15)
     bool respec_rounds_given = false;
     size_t node_cache_mb = 16384;
@@ -1390,6 +1397,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             spec_race_serial = parse_knob(next("--spec-race-serial"), true);
             if (!spec_race_serial) { std::fprintf(stderr, "--spec-race-serial: on, off or random\n"); return 2; }
         }
+        else if (a == "--rebase-acct") {
+            rebase_acct = parse_knob(next("--rebase-acct"), true);
+            if (!rebase_acct) { std::fprintf(stderr, "--rebase-acct: on, off or random\n"); return 2; }
+        }
         else if (a == "--note-after-reply") {
             note_after_reply = parse_knob(next("--note-after-reply"), true);
             if (!note_after_reply) { std::fprintf(stderr, "--note-after-reply: on, off or random\n"); return 2; }
@@ -1642,6 +1653,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                          reuse_mode == 1 ? "shadow" : "on", prewarm_threads);
             return 2;
         }
+    }
+    if (rebase_acct && *rebase_acct != Knob::Off && reuse_mode != 2) {
+        warn("--rebase-acct cuts the applied captures' probe commit, which --reuse-speculation off/shadow does not run");
     }
     if (spec_race && reuse_mode != 2) {
         if (!spec_race_given) {  // the default's race needs reuse; a demoted reuse demotes it too
@@ -1998,6 +2012,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.respec_late_sweep_random = respec_late_sweep_random;
     pc.note_after_reply = note_after_reply == Knob::On;
     pc.note_after_reply_random = note_after_reply == Knob::Random;
+    pc.rebase_acct = rebase_acct == Knob::On;
+    pc.rebase_acct_random = rebase_acct == Knob::Random;
     pc.map3_async = map3_async;
     pc.map3_async_random = map3_async_random;
     pc.fed_defer = fed_defer;

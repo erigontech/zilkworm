@@ -250,30 +250,28 @@ namespace {
         if (t.has_existing && pa->slot_count > 0) {
             existing_slots = state.slots_for(*pa).first(pa->slot_count);
         }
-        const auto* created_slots = state.overflow_slots_for(t.addr);
-        const auto* db_init = state.db_initial_slots_for(t.addr);
+        const auto created_slots = state.overflow_slots_for(t.addr);
+        const auto db_init = state.db_initial_slots_for(t.addr);
         std::vector<FoldSlots::Row> rows;
-        rows.reserve((created_slots != nullptr ? created_slots->size() : 0) + (db_init != nullptr ? db_init->size() : 0));
-        if (db_init != nullptr) {
-            for (const auto& [k, init] : *db_init) {
+        rows.reserve((created_slots ? created_slots.size() : 0) + (db_init ? db_init.size() : 0));
+        if (db_init) {
+            for (const auto& [k, init] : db_init) {
                 // --root-writes-only: a slot not in the journal was only read; its check runs after the reply.
                 if (t.journaled != nullptr && t.journaled->find(k) == t.journaled->end()) continue;
                 FoldSlots::Row r;
                 r.key = k;
                 r.init = init;
                 r.in_init = true;
-                if (created_slots != nullptr) {
-                    if (const auto it = created_slots->find(k); it != created_slots->end()) {
-                        r.cur = it->second;
-                        r.in_cur = true;
-                    }
+                if (const bytes32* cur = created_slots.get(k); cur != nullptr) {
+                    r.cur = *cur;
+                    r.in_cur = true;
                 }
                 rows.push_back(r);
             }
         }
-        if (created_slots != nullptr) {
-            for (const auto& [k, v] : *created_slots) {
-                if (db_init != nullptr && db_init->contains(k)) continue;
+        if (created_slots) {
+            for (const auto& [k, v] : created_slots) {
+                if (db_init && db_init.contains(k)) continue;
                 FoldSlots::Row r;
                 r.key = k;
                 r.cur = v;
@@ -375,8 +373,8 @@ bool FoldSlots::capture(const DirectState& state, const evmc::address& addr, Fol
     const auto& journals = state.changed_storage_journal();
     const auto jit = journals.find(addr);
     if (jit == journals.end() || jit->second.empty()) return false;
-    const auto* created = state.overflow_slots_for(addr);
-    const auto* db_init = state.db_initial_slots_for(addr);
+    const auto created = state.overflow_slots_for(addr);
+    const auto db_init = state.db_initial_slots_for(addr);
     out.addr = addr;
     out.storage_root = std::bit_cast<bytes32>(pa.storage_root);
     out.rows.clear();
@@ -385,17 +383,13 @@ bool FoldSlots::capture(const DirectState& state, const evmc::address& addr, Fol
     for (const auto& k : jit->second) {
         FoldSlots::Row r;
         r.key = k;
-        if (db_init != nullptr) {
-            if (const auto it = db_init->find(k); it != db_init->end()) {
-                r.in_init = true;
-                r.init = it->second;
-            }
+        if (const bytes32* init = db_init.get(k); init != nullptr) {
+            r.in_init = true;
+            r.init = *init;
         }
-        if (created != nullptr) {
-            if (const auto it = created->find(k); it != created->end()) {
-                r.in_cur = true;
-                r.cur = it->second;
-            }
+        if (const bytes32* cur = created.get(k); cur != nullptr) {
+            r.in_cur = true;
+            r.cur = *cur;
         }
         out.rows.push_back(r);
     }
@@ -511,8 +505,8 @@ void DeferredFolds::add(const evmc::address& addr, const Account* pa, bool has_e
     t.has_existing = has_existing;
     t.acc_modified = acc_modified;
     t.entry = entry;
-    const auto* created = m_->state.overflow_slots_for(addr);
-    t.need = (has_existing ? pa->slot_count : 0u) + (created != nullptr ? created->size() : 0u);
+    const auto created = m_->state.overflow_slots_for(addr);
+    t.need = (has_existing ? pa->slot_count : 0u) + (created ? created.size() : 0u);
     if (m_->writes_only) {
         // The block's written slots of this account, if it wrote any: what keeps the
         // read-only proofs out of the fold (fold_account). An account whose journal

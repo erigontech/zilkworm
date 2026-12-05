@@ -520,6 +520,7 @@ Run run_block(const zilkworm::HostBackend& backend, const Block& block, silkworm
     if (reuse != nullptr) {
         reuse->ser.probe = &CountingBackend::probe;
         reuse->ser.probe_ctx = run.backend.get();
+        run.env->state().set_rebase_acct(reuse->rebase_acct);  // the block's arm, as the node sets it
     }
     ExecutionProcessor proc{block, rules, run.env->state(), silkworm::kMainnetConfig};
     if (reuse != nullptr) proc.set_reuse(reuse);
@@ -686,6 +687,7 @@ struct Verdict {
     std::vector<uint8_t> predicted;  // by transaction, if Pass::respec: the prediction marked it
     std::set<address> plain_bal;     //!< the reference run's BAL account set
     std::set<address> bal;           //!< this pass's
+    ReadSet witness;                 //!< the reuse run's read set: the witness's bytes are built from it
 };
 
 //! Where the second captures come from: none; made by threads that are done before the serial pass starts (every queued
@@ -700,6 +702,7 @@ struct Pass {
     bool meter{true};           // ReuseTable::serial_meter
     bool meas{true};            // ReuseTable::meas (--log-detail): the meter figures' own gate
     bool keep_captures{false};  // the verdict holds the captures (after `tamper`), to compute what a case expects
+    bool rebase_acct{false};    // --rebase-acct: the state's probe stores are the flat ones
     Round2 respec{Round2::kNone};  // the re-speculation: the version map predicts, threads make second captures
     unsigned respec_threads{3};
     bool hide_code{false};         // the second round's parent state has lost the code of every contract of the scenario's parent
@@ -933,6 +936,7 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
             }
         }
         table->per_field = passes[p].per_field;
+        table->rebase_acct = passes[p].rebase_acct;
         table->meas = passes[p].meas;
         // The re-speculation: the plan before the serial pass, the second captures made by threads of their own, before it
         // (every one of them is there when the serial pass looks) or beside it (it takes what is). With the third round,
@@ -1034,6 +1038,7 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
 
         Problems out;
         const ReadSet reuse_reads = run.env->reads();
+        verdicts[p].witness = reuse_reads;
         if (run.err != ValidationResult::kOk) {
             out.add("the reuse run ends with ValidationResult " + std::to_string(static_cast<int>(run.err)) +
                     ", though the block is sealed with the plain run's outcome");
@@ -4815,11 +4820,12 @@ TEST_CASE("Reuse: --spec-race-serial: a real worker races the pass; whoever wins
 // The lap (use_capture, processor.cpp) covers the check's tail, commit_probe_journal() and
 // rebased_diff(). This case times rebased_diff() alone on the token rig's real captures -- the
 // copy, the index+scan and the read_account loop inside it split out -- beside the meter's lap
-// for the same pass. Hidden: numbers only, the assertions pin the setup.
+// for the same pass, then the same captures with --rebase-acct on. Hidden: numbers only, the
+// assertions pin the setup.
 
-TEST_CASE("Rebase bench: rebased_diff's share of the ser_rebase lap", "[.][rebase-bench]") {
-    // addr_of is one byte: the 240 senders get their own two-byte space, the 240 recipients are
-    // distinct, so every capture holds and is applied (a per-capture lap each).
+//! The bench's block: `n` token transfers, a sender of its own and a distinct recipient each, so
+//! every capture holds and is applied (one lap per capture).
+Scenario rebase_token_scenario(size_t n) {
     const auto sender_of = [](size_t i) {
         address a{};
         a.bytes[0] = 0x10;
@@ -4829,9 +4835,9 @@ TEST_CASE("Rebase bench: rebased_diff's share of the ser_rebase lap", "[.][rebas
         return a;
     };
     std::vector<address> recipients;
-    for (size_t i = 0; i < 240; ++i) recipients.push_back(addr_of(static_cast<uint8_t>(i)));
+    for (size_t i = 0; i < n; ++i) recipients.push_back(addr_of(static_cast<uint8_t>(i)));
     Scenario sc;
-    sc.name = "rebase bench: 240 token transfers, 240 recipients";
+    sc.name = std::to_string(n) + " token transfers, " + std::to_string(n) + " recipients";
     sc.coinbase = addr_of(2);
     sc.parent[sc.coinbase] = eoa(1'000'000);
     Acct token = contract(token_code());
@@ -4845,9 +4851,54 @@ TEST_CASE("Rebase bench: rebased_diff's share of the ser_rebase lap", "[.][rebas
         sc.add({.from = sender_of(i), .to = kToken, .data = transfer_data(recipients[i], 10 + i),
                 .gas_limit = 200'000, .worker = i});
     }
+    return sc;
+}
+
+//! Three transfers to one recipient, each captured on its own worker's pre-state: the second and
+//! third captures are applied with the recipient's balance moved once and twice since they saw it.
+Scenario rebase_twice_scenario() {
+    const auto sender_of = [](size_t i) {
+        address a{};
+        a.bytes[0] = 0x20;
+        a.bytes[19] = static_cast<uint8_t>(i);
+        return a;
+    };
+    const address recipient = addr_of(9);
+    Scenario sc;
+    sc.name = "a capture whose base moved twice";
+    sc.coinbase = addr_of(2);
+    sc.parent[sc.coinbase] = eoa(1'000'000);
+    Acct token = contract(token_code());
+    token.storage[slot_of_balance(recipient)] = word(5);
+    for (size_t i = 0; i < 3; ++i) {
+        token.storage[slot_of_balance(sender_of(i))] = word(kStartBalance);
+        sc.parent[sender_of(i)] = eoa(rich());
+        sc.add({.from = sender_of(i), .to = kToken, .data = transfer_data(recipient, 10 + i),
+                .gas_limit = 200'000, .worker = i});
+    }
+    sc.parent[kToken] = std::move(token);
+    return sc;
+}
+
+TEST_CASE("Rebase bench: rebased_diff's share of the ser_rebase lap", "[.][rebase-bench]") {
+    Scenario sc = rebase_token_scenario(240);
     const Verdict v = check(sc, Pass{.keep_captures = true});
     if (!v.problems.empty()) std::printf("rebase-bench: problems %s\n", v.problems.c_str());
     REQUIRE(v.problems.empty());
+    // The same captures applied with --rebase-acct: the arm's own lap, beside the control's.
+    {
+        const Verdict va = check(sc, Pass{.keep_captures = true, .rebase_acct = true});
+        if (!va.problems.empty()) std::printf("rebase-bench: rebase-acct on problems %s\n", va.problems.c_str());
+        REQUIRE(va.problems.empty());
+        const SerialStats::Phase& rba = va.ser[SerialStats::kRebase];
+        const SerialStats::Phase& rbo = v.ser[SerialStats::kRebase];
+        std::printf(
+            "rebase-bench: lap off %llu (n %u) vs on %llu (n %u) ns/cap, cut %.0f%%\n",
+            static_cast<unsigned long long>(rbo.ns / rbo.n), rbo.n,
+            static_cast<unsigned long long>(rba.ns / rba.n), rba.n,
+            100.0 * (static_cast<double>(rbo.ns / rbo.n) - static_cast<double>(rba.ns / rba.n)) /
+                static_cast<double>(rbo.ns / rbo.n));
+    }
     const SerialStats& s = v.ser;
     const SerialStats::Phase& rb = s[SerialStats::kRebase];
     REQUIRE(rb.n > 0);
@@ -4925,4 +4976,196 @@ TEST_CASE("Rebase bench: rebased_diff's share of the ser_rebase lap", "[.][rebas
         per_cap ? 100.0 * (per_cap > full_ns / caps_n ? per_cap - full_ns / caps_n : 0) / per_cap : 0.0);
     CHECK(sink > 0);
     SUCCEED();
+}
+
+// ---- --rebase-acct: the flat probe stores leave the control's results -----------------------------
+//
+// The same block twice, the probe stores nested and flat: the reuse run's read set (the witness's
+// bytes are built from it), its BAL, its table statistics and its state have to match, and check()
+// already holds each arm to the plain run (receipts, diffs, the state the root is computed from).
+
+namespace {
+bool same_witness(const ReadSet& a, const ReadSet& b) {
+    return a.accounts == b.accounts && a.absent == b.absent && a.slots == b.slots && a.codes == b.codes;
+}
+}  // namespace
+
+TEST_CASE("--rebase-acct: the flat probe stores leave the witness, the BAL, the diffs and the state as the control's",
+          "[execution][reuse][rebase-acct]") {
+    const auto both_arms = [](const Scenario& sc) {
+        const Verdict off = check(sc, Pass{.keep_captures = true});
+        INFO(sc.name << ": off: " << off.problems);
+        REQUIRE(off.problems.empty());
+        const Verdict on = check(sc, Pass{.keep_captures = true, .rebase_acct = true});
+        INFO(sc.name << ": on: " << on.problems);
+        REQUIRE(on.problems.empty());
+        CHECK(same_witness(off.witness, on.witness));
+        CHECK(off.bal == on.bal);
+        CHECK(off.stats.ready == on.stats.ready);
+        CHECK(off.stats.applied == on.stats.applied);
+        CHECK(off.stats.conflict == on.stats.conflict);
+        return on;
+    };
+    both_arms(rebase_token_scenario(64));
+    // One slot written by all three: the base each capture saw moved once and twice under the later ones.
+    const Verdict twice = both_arms(rebase_twice_scenario());
+    CHECK(twice.stats.applied == 1);
+    CHECK(twice.stats.conflict == 2);
+}
+
+TEST_CASE("--rebase-acct: the flat stores leave the control's results where the block erases, wipes and walks",
+          "[execution][reuse][rebase-acct]") {
+    const auto both_arms = [](const Scenario& sc, bool require_ran = true) {
+        const Verdict off = check(sc, Pass{.keep_captures = true});
+        INFO(sc.name << ": off: " << off.problems);
+        REQUIRE(off.problems.empty());
+        const Verdict on = check(sc, Pass{.keep_captures = true, .rebase_acct = true});
+        INFO(sc.name << ": on: " << on.problems);
+        REQUIRE(on.problems.empty());
+        CHECK(off.skipped == on.skipped);
+        if (require_ran) CHECK(!off.skipped);
+        CHECK(same_witness(off.witness, on.witness));
+        CHECK(off.bal == on.bal);
+        CHECK(off.extra_reads == on.extra_reads);
+        CHECK(off.stats.ready == on.stats.ready);
+        CHECK(off.stats.applied == on.stats.applied);
+        CHECK(off.stats.conflict == on.stats.conflict);
+        return on;
+    };
+    // Random blocks: SELFDESTRUCT, created-then-destroyed, absent reads, wiped-storage walks.
+    size_t ran = 0;
+    const auto random = [&](uint64_t seed, GenOptions opt, uint64_t count) {
+        for (uint64_t i = 0; i < count; ++i) {
+            if (!both_arms(random_block(seed, i, opt), false).skipped) ++ran;
+        }
+    };
+    random(11, GenOptions{}, 24);
+    random(12, GenOptions{.soup = true}, 8);
+    random(15, GenOptions{.timestamp = kCancun}, 8);
+    CHECK(ran * 2 >= std::size_t{40});  // the generator's blocks mostly run: the coverage is not the skipped ones
+
+    const address s0 = kSenders[0], s1 = kSenders[1];
+    {
+        // The zero-write-delete rule: a slot whose pre-value is non-zero, written to zero.
+        const address w = addr_of(40);
+        Scenario sc;
+        sc.name = "zero write over a non-zero pre-value";
+        sc.parent[sc.coinbase] = eoa(1'000);
+        sc.parent[s0] = eoa(rich());
+        Acct writer = contract(Asm{}.push(1).op(SLOAD).push(1).push(0).op(SSTORE).op(STOP).build());
+        writer.storage[word(1)] = word(7);
+        sc.parent[w] = std::move(writer);
+        sc.add({.from = s0, .to = w, .worker = 0});
+        CHECK(both_arms(sc).stats.applied > 0);
+    }
+    {
+        // SELFDESTRUCT after a read of the account's own storage: the wipe erases the overlay.
+        const address doomed = addr_of(41);
+        Scenario sc;
+        sc.name = "SELFDESTRUCT after reading storage";
+        sc.parent[sc.coinbase] = eoa(1'000);
+        sc.parent[s0] = eoa(rich());
+        Acct gone = contract(Asm{}.push(1).op(SLOAD).op(SELFDESTRUCT).build());
+        gone.storage[word(1)] = word(7);
+        sc.parent[doomed] = std::move(gone);
+        sc.add({.from = s0, .to = doomed, .worker = 0});
+        CHECK(both_arms(sc).stats.applied > 0);
+    }
+    {
+        // Created then destroyed in the creation's own call.
+        Scenario sc;
+        sc.name = "an account created then destroyed";
+        sc.parent[sc.coinbase] = eoa(1'000);
+        sc.parent[s0] = eoa(rich());
+        sc.add({.from = s0, .to = addr_of(42), .data = initcode_kind(6), .worker = 0});
+        CHECK(both_arms(sc).stats.applied > 0);
+    }
+    {
+        // Two captures: the first reads the account's storage, the second creates over it.
+        // The code change wipes the overlay the first capture's probes filled.
+        const address target = addr_of(43), ledger = addr_of(44);
+        Scenario sc;
+        sc.name = "a creation over an account whose storage the block read";
+        sc.parent[sc.coinbase] = eoa(1'000);
+        sc.parent[s0] = eoa(rich());
+        sc.parent[s1] = eoa(rich());
+        Acct reader = contract(Asm{}.push(1).op(SLOAD).op(STOP).build());
+        reader.storage[word(1)] = word(7);
+        sc.parent[ledger] = std::move(reader);
+        sc.parent[target] = delegated_to(ledger);
+        sc.add({.from = s0, .to = target, .worker = 0});       // runs the ledger's code: slot 1 is read
+        sc.add({.from = s1, .to = target, .data = initcode_kind(2), .worker = 1});  // creates over it
+        CHECK(both_arms(sc).stats.applied > 0);
+    }
+}
+
+TEST_CASE("--rebase-acct: the flat probe store's probed mark, pre-values, overlay and views",
+          "[execution][reuse][rebase-acct]") {
+    const address a = addr_of(1), b = addr_of(2);
+    const bytes32 k1 = word(1), k2 = word(2), k3 = word(3);
+    zilkworm::ProbeStore s;
+    CHECK(s.probe(a, k1, word(10)));  // first touch: probed, pre-value, overlay
+    CHECK(!s.probe(a, k1, word(99)));  // a repeat changes nothing
+    CHECK(*s.initial(a, k1) == word(10));
+    CHECK(*s.overflow(a, k1) == word(10));
+    CHECK(s.probed(a, k1));
+    CHECK(s.probe(a, k2, bytes32{}));  // a zero pre-value is recorded, no overlay
+    CHECK(*s.initial(a, k2) == bytes32{});
+    CHECK(s.overflow(a, k2) == nullptr);
+    s.set_overflow(a, k2, word(20));
+    CHECK(*s.overflow(a, k2) == word(20));
+    s.set_overflow(a, k2, word(21));  // overwrite
+    CHECK(*s.overflow(a, k2) == word(21));
+    CHECK(s.initial_n(a) == 2);
+    CHECK(s.overflow_n(a) == 2);
+    s.erase_overflow(a, k2);
+    CHECK(s.overflow(a, k2) == nullptr);
+    CHECK(*s.initial(a, k2) == bytes32{});  // the pre-value and the probed mark stay
+    CHECK(s.probed(a, k2));
+    CHECK(s.overflow_n(a) == 1);
+    CHECK(!s.erase_overflow(a, k2));
+    // A slot only ever written: the entry has nothing left once its overlay is erased.
+    s.set_overflow(a, k3, word(30));
+    CHECK(!s.probed(a, k3));
+    CHECK(s.initial(a, k3) == nullptr);
+    s.erase_overflow(a, k3);
+    CHECK(s.overflow(a, k3) == nullptr);
+    s.probe(b, k1, word(12));
+    const zilkworm::SlotPairs initial_view{s, a, zilkworm::SlotPairs::kInitial};
+    CHECK(initial_view.size() == 2);  // k1's and k2's pre-values; k3 was only written
+    size_t n = 0;
+    for (const auto& [k, v] : initial_view) {
+        (void)k;
+        (void)v;
+        ++n;
+    }
+    CHECK(n == 2);
+    const zilkworm::SlotPairs overflow_view{s, a, zilkworm::SlotPairs::kOverflow};
+    CHECK(overflow_view.size() == 1);
+    CHECK(overflow_view.contains(k1));
+    CHECK(!overflow_view.contains(k2));
+    s.erase_overflow_address(a);
+    CHECK(s.overflow_empty(a));
+    CHECK(!s.overflow_empty(b));
+    CHECK(*s.overflow(b, k1) == word(12));
+    s.clear();
+    CHECK(!s.leaf(a));
+    CHECK(!s.leaf(b));
+    // A moved-from store has no index over its emptied vectors: it clears and inserts again.
+    s.probe(a, k1, word(10));
+    const zilkworm::ProbeStore moved = std::move(s);
+    s.clear();
+    s.probe(b, k2, word(14));
+    CHECK(*s.initial(b, k2) == word(14));
+    CHECK(*moved.initial(a, k1) == word(10));
+    {
+        zilkworm::flat::ProbeIndex<8> idx;
+        const uint8_t k8[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+        idx.insert(k8, 3);
+        const zilkworm::flat::ProbeIndex<8> moved_idx = std::move(idx);
+        idx.clear();
+        idx.insert(k8, 4);
+        CHECK(idx.find(k8) == 4);
+        CHECK(moved_idx.find(k8) == 3);
+    }
 }

@@ -42,7 +42,7 @@ namespace {
     // fold of their key's words, which is cheaper than sorting the keys, and keys are compared only where
     // the folds are equal.
     [[gnu::noinline]] void absent_read_keys(std::span<const zilkworm::AbsentRead> reads, uint32_t head,
-                                            const FlatHashMap<bytes32, bytes32>* written,
+                                            const zilkworm::SlotPairs written,
                                             std::vector<uint64_t>& order, std::vector<bytes32>& keys) {
         typedef uint32_t __attribute__((may_alias)) w32;
         order.clear();
@@ -59,7 +59,7 @@ namespace {
             for (std::size_t k = j; k > 0 && (order[k - 1] >> 32) == (order[j] >> 32) && !repeat; --k) {
                 repeat = reads[static_cast<uint32_t>(order[k - 1])].key == key;
             }
-            if (repeat || (written != nullptr && written->contains(key))) continue;
+            if (repeat || (written && written.contains(key))) continue;
             keys.push_back(key);
         }
     }
@@ -83,7 +83,7 @@ namespace {
                                                zilkworm::GridMPT<true, DirectState>& storage_trie,
                                                std::vector<mpt::TrieNodeFlat>& storage_spill,
                                                std::vector<uint64_t>& order, std::vector<bytes32>& absent_keys) {
-        absent_read_keys(absent_reads, wiped.absent_reads, nullptr, order, absent_keys);
+        absent_read_keys(absent_reads, wiped.absent_reads, zilkworm::SlotPairs{}, order, absent_keys);
         zilkworm::InlineVec<mpt::TrieNodeFlat, 32> storage_updates(wiped.slots.size() + absent_keys.size(),
                                                                    storage_spill);
         for (const auto& slot : wiped.slots) {
@@ -107,21 +107,18 @@ namespace {
     // which the store does not hold, and left so, under a non-empty storage root -- filtered as the fold filters
     // the reads (--root-writes-only: the journaled slots alone).
     bool host_absence_claims(const DirectState& state, const evmc::address& addr, const Account& pa,
-                             const FlatHashMap<bytes32, bytes32>* created_slots,
+                             const zilkworm::SlotPairs created_slots,
                              const silkworm::FlatHashSet<evmc::bytes32>* journaled, bool writes_only) {
         // --root-writes-only, an account that wrote no slot: every read of it is the second check's.
         if (writes_only && journaled == nullptr) return false;
-        const auto* reads = state.db_initial_slots_for(addr);
-        if (reads == nullptr || reads->empty()) return false;
+        const auto reads = state.db_initial_slots_for(addr);
+        if (!reads || reads.empty()) return false;
         const auto root = std::bit_cast<bytes32>(pa.storage_root);
         if (mpt::is_zero_quick(root) || root == kEmptyRoot) return false;
-        for (const auto& [k, init] : *reads) {
+        for (const auto& [k, init] : reads) {
             if (journaled != nullptr && !journaled->contains(k)) continue;
             if (!evmc::is_zero(init)) continue;
-            if (created_slots != nullptr) {
-                if (const auto it = created_slots->find(k); it != created_slots->end() && !evmc::is_zero(it->second))
-                    continue;
-            }
+            if (const bytes32* cur = created_slots.get(k); cur != nullptr && !evmc::is_zero(*cur)) continue;
             return true;
         }
         return false;
@@ -387,7 +384,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         if (has_existing && pa->slot_count > 0) {
             existing_slots = direct_state.slots_for(*pa).first(pa->slot_count);
         }
-        const auto* created_slots = direct_state.overflow_slots_for(addr);
+        const auto created_slots = direct_state.overflow_slots_for(addr);
 #if USE_HASH_KEY
         const auto* rec_slots = direct_state.recovered_slots_for(addr);
         std::size_t rec_count = 0;  // found entries only; negatives are skipped
@@ -400,7 +397,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         // So do the reads of slots the witness does not carry, all made under that root: one that came
         // before a wipe is in the wiped storage walked above.
         const bool has_pre_slots = !existing_slots.empty();
-        const bool has_created = (created_slots != nullptr && !created_slots->empty());
+        const bool has_created = created_slots && !created_slots.empty();
         const bool has_absent_reads = pa->absent_reads != 0;
 #ifdef HOST_EXEC
         // The host's reads of slots the store does not hold (read as zero and left so) under a non-empty root:
@@ -440,15 +437,16 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
             }
 #if USE_HASH_KEY
             std::size_t need = existing_slots.size() + rec_count + absent_keys.size() +
-                               (created_slots != nullptr ? created_slots->size() : 0);
+                               (created_slots ? created_slots.size() : 0);
 #else
             std::size_t need = existing_slots.size() + absent_keys.size() +
-                               (created_slots != nullptr ? created_slots->size() : 0);
+                               (created_slots ? created_slots.size() : 0);
 #endif
 #ifdef HOST_EXEC
             // The slots the block read (below): a destructed or recreated account's reads are no longer in
             // overflow_slots_, and InlineVec writes past `need` unchecked.
-            if (const auto* reads = direct_state.db_initial_slots_for(addr)) need += reads->size();
+            const auto reads = direct_state.db_initial_slots_for(addr);
+            need += reads.size();
 #endif
             zilkworm::InlineVec<mpt::TrieNodeFlat, 32> storage_updates(need, storage_spill);
             for (const auto& slot : existing_slots) {
@@ -471,12 +469,12 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
                 }
             }
 #ifdef HOST_EXEC
-            const auto* db_init = direct_state.db_initial_slots_for(addr);
-            if (db_init != nullptr) {
+            const auto db_init = direct_state.db_initial_slots_for(addr);
+            if (db_init) {
                 // Every slot the block READ, carrying its pre-block value. The
                 // five cases (read-only / changed / zeroed / never-read-written
                 // / read-absent-then-written) are unit 05 §5.3b.
-                for (const auto& [k, init] : *db_init) {
+                for (const auto& [k, init] : db_init) {
                     // --root-writes-only: a slot that is not in the journal was only
                     // read; its current value is its initial one (nothing wrote it),
                     // so its update is a proof walk, and the check that keeps it runs
@@ -484,11 +482,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
                     // value moved: it is one of the keys this fold walks.
                     if (journaled != nullptr && journaled->find(k) == journaled->end()) continue;
                     evmc::bytes32 cur0{};
-                    if (created_slots != nullptr) {
-                        if (const auto it = created_slots->find(k); it != created_slots->end()) {
-                            cur0 = it->second;
-                        }
-                    }
+                    if (const bytes32* cur = created_slots.get(k); cur != nullptr) cur0 = *cur;
                     // A slot that was absent before the block and is still absent after it: the claim that
                     // its key is absent (zilkworm #69), a read-only update that GridMPT walks to where the key
                     // leaves the trie and that inserts nothing there (claims_absent). The guest makes it for
@@ -518,10 +512,10 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
                     }
                 }
             }
-            if (created_slots != nullptr) {
-                for (const auto& [k, v] : *created_slots) {
+            if (created_slots) {
+                for (const auto& [k, v] : created_slots) {
                     // Slots written without ever being read: pure insertions.
-                    if (db_init != nullptr && db_init->contains(k)) continue;
+                    if (db_init && db_init.contains(k)) continue;
                     if (evmc::is_zero(v)) continue;
                     auto& node = storage_updates.emplace_back(keccak_bytes32(k));
                     node.current_off = 40;
@@ -530,8 +524,8 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
                 }
             }
 #else
-            if (created_slots != nullptr) {
-                for (const auto& [k, v] : *created_slots) {
+            if (created_slots) {
+                for (const auto& [k, v] : created_slots) {
                     auto& node = storage_updates.emplace_back(keccak_bytes32(k));
                     node.current_off = 40;
                     node.current_len = static_cast<uint8_t>(rlp::encode_into_small(
@@ -695,10 +689,9 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
                 if (mpt::is_zero_quick(storage_root)) {
                     storage_root = kEmptyRoot;
                 }
-                const auto* created_slots = direct_state.overflow_slots_for(addr);
+                const auto created_slots = direct_state.overflow_slots_for(addr);
                 const auto* rec_slots = direct_state.recovered_slots_for(addr);
-                const std::size_t created_count =
-                    created_slots != nullptr ? created_slots->size() : 0;
+                const std::size_t created_count = created_slots ? created_slots.size() : 0;
                 std::size_t rec_count = 0;
                 if (rec_slots != nullptr) {
                     for (const auto& kv : *rec_slots) rec_count += kv.second.found ? 1u : 0u;
@@ -706,8 +699,8 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
                 if (created_count + rec_count > 0) {
                     zilkworm::InlineVec<mpt::TrieNodeFlat, 32> storage_updates(
                         created_count + rec_count, storage_spill);
-                    if (created_slots != nullptr) {
-                        for (const auto& [k, v] : *created_slots) {
+                    if (created_slots) {
+                        for (const auto& [k, v] : created_slots) {
                             auto& sn = storage_updates.emplace_back(keccak_bytes32(k));
                             sn.current_off = 40;
                             sn.current_len = static_cast<uint8_t>(rlp::encode_into_small(

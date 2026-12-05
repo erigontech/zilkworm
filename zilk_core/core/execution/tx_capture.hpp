@@ -983,6 +983,8 @@ class ReuseTable {
     //! --log-detail: on when the block's pipeline runs with the flag; the only gate on
     //! note_race_tx's work.
     bool meas{false};
+    //! --rebase-acct: the block's arm; the DirectState the pass runs on carries the same one.
+    bool rebase_acct{false};
     //! The pool-stamped marks of this block's transactions (index by transaction), or null:
     //! whether the pool had recovered the sender the pass waits for. Set by the pipeline.
     const std::vector<uint8_t>* pool_stamped{nullptr};

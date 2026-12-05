@@ -428,6 +428,10 @@ DirectState::DirectState(DirectState&& other) noexcept
     headers_ = std::move(other.headers_);
 #ifdef HOST_EXEC
     created_block_hashes_ = std::move(other.created_block_hashes_);
+    rebase_acct_ = other.rebase_acct_;
+    flat_slots_ = std::move(other.flat_slots_);
+    flat_probed_ = std::move(other.flat_probed_);
+    flat_resident_ = std::move(other.flat_resident_);
 #endif
     ancestor_missing_ = other.ancestor_missing_;
 #ifdef HOST_EXEC
@@ -476,21 +480,17 @@ evmc::bytes32 DirectState::read_storage(const Account& pa, const evmc::address& 
         }
     }
 
-    if (auto it = overflow_slots_.find(addr); it != overflow_slots_.end()) {
-        if (auto kv = it->second.find(key); kv != it->second.end()) {
-            return kv->second;
-        }
-    }
+    if (const evmc::bytes32* v = overflow_slot_(addr, key)) return *v;
 #ifdef HOST_EXEC
     if (db_ != nullptr) {
-        if (!pa.deleted && db_probed_slots_[addr].insert(key).second) {
+        if (!pa.deleted && probed_slot_insert_(addr, key)) {
             evmc::bytes32 v{};
             db_->get_storage(addr, key, v);  // absent leaves v zero
             if (recorder_ != nullptr) recorder_->note_storage(addr, key, v);
             // Recorded even when zero: the read still has to be provable, and
             // the zero-write rule below keys off the pre-block value.
-            db_initial_slots_[addr][key] = v;
-            if (!evmc::is_zero(v)) overflow_slots_[addr][key] = v;
+            set_initial_slot_(addr, key, v);
+            if (!evmc::is_zero(v)) set_overflow_slot_(addr, key, v);
             return v;
         }
         // The host's reads are recorded above and proven by its own fold of the DB's trie: a slot the DB
@@ -529,12 +529,12 @@ Account* DirectState::materialize_absent_account_(const evmc::address& addr) con
     // and find_or_create_account both route here, this single hook gives
     // read_code / read_storage / has_storage / get_balance / get_nonce and every
     // mutating accessor their DB backing with no call-site changes.
-    if (db_ != nullptr && db_probed_.insert(addr).second) {
+    if (db_ != nullptr && probed_insert_(addr)) {
         Account rec{};
         if (db_->get_account(addr, rec)) {
             // rec.acc_rlp_buf now holds the PRE-block leaf RLP (seam A).
             if (recorder_ != nullptr) recorder_->note_account(addr, rec);
-            db_resident_.insert(addr);
+            resident_insert_(addr);
             return &created_accounts_.emplace(addr, rec).first->second;
         }
         if (recorder_ != nullptr) recorder_->note_absent_account(addr);
@@ -645,14 +645,9 @@ evmc::bytes32 DirectState::peek_storage(const evmc::address& addr, const evmc::b
             return std::bit_cast<evmc::bytes32>(it->current);
         }
     }
-    if (auto it = overflow_slots_.find(addr); it != overflow_slots_.end()) {
-        if (auto kv = it->second.find(key); kv != it->second.end()) {
-            return kv->second;
-        }
-    }
+    if (const evmc::bytes32* v = overflow_slot_(addr, key)) return *v;
     if (db_ == nullptr) return {};
-    if (const auto it = db_probed_slots_.find(addr);
-        it != db_probed_slots_.end() && it->second.contains(key)) {
+    if (probed_slot_contains_(addr, key)) {
         // Asked of the database before this block: nothing to record (it was
         // recorded then), and the value a non-zero answer would have put in
         // the overlays is answered above. What is left is a zero.
@@ -727,6 +722,14 @@ ByteView DirectState::peek_code(const evmc::address& addr) noexcept {
 }
 
 void DirectState::commit_probe_journal() noexcept {
+    if (rebase_acct_) {
+        commit_probe_journal_flat_();
+    } else {
+        commit_probe_journal_nested_();
+    }
+}
+
+void DirectState::commit_probe_journal_nested_() noexcept {
     ProbeJournal& j = probe_journal_;
     for (auto& acc : j.accs) {
         if (acc.known) continue;
@@ -786,6 +789,50 @@ void DirectState::commit_probe_journal() noexcept {
     j.clear();
 }
 
+void DirectState::commit_probe_journal_flat_() noexcept {
+    ProbeJournal& j = probe_journal_;
+    for (auto& acc : j.accs) {
+        if (acc.known) continue;
+        if (!flat_probed_.insert(acc.addr)) continue;  // its first touch recorded it
+        if (acc.exists) {
+            if (recorder_ != nullptr) recorder_->note_account(acc.addr, acc.rec);
+            flat_resident_.insert(acc.addr);
+            created_accounts_.emplace(acc.addr, std::move(acc.rec));
+        } else {
+            if (recorder_ != nullptr) recorder_->note_absent_account(acc.addr);
+            Account fresh{};
+            std::memcpy(fresh.addr, acc.addr.bytes, 20);
+            copy32(fresh.code_hash, kEmptyHash);
+            copy32(fresh.storage_root, kEmptyRoot);
+            fresh.deleted = true;
+            created_accounts_.emplace(acc.addr, fresh);
+        }
+    }
+    uint32_t last_acc = UINT32_MAX;
+    ProbeLeaf* acc_leaf = nullptr;
+    for (const auto& s : j.slots) {
+        if (!s.from_db) continue;
+        const evmc::address& addr = j.accs[s.acc].addr;
+        if (s.acc != last_acc) {  // one leaf lookup per run of slots of the same account (EVM read order)
+            last_acc = s.acc;
+            acc_leaf = &flat_slots_.leaf_for(addr);
+        }
+        if (!acc_leaf->probe(s.key, s.value)) continue;  // recorded on its first touch
+        if (recorder_ != nullptr) recorder_->note_storage(addr, s.key, s.value);
+        // probe() recorded the pre-block value beside the probed mark, and the overlay value
+        // when non-zero -- the same values the nested containers hold.
+    }
+    for (const auto& acc : j.accs) {
+        if (!acc.code_from_db) continue;
+        if (recorder_ != nullptr) recorder_->note_code(acc.code_hash, acc.code_bytes);
+        // Interned: the mdbx view dies with its transaction, and evmone
+        // expects the bytes to outlive the call.
+        auto [it, ins] = host_code_cache_.try_emplace(acc.code_hash);
+        if (ins) it->second.assign(acc.code_bytes.data(), acc.code_bytes.size());
+    }
+    j.clear();
+}
+
 #endif  // HOST_EXEC
 
 void DirectState::set_account_from_diff(Account& pa, uint64_t nonce,
@@ -815,7 +862,7 @@ bool DirectState::revive_if_deleted_slow(const evmc::address& addr, Account& pa)
     pa.code_store_len = 0;
     pa.nonce = 0;
     store_be_u256(pa.balance, intx::uint256{0});
-    overflow_slots_.erase(addr);
+    erase_overflow_address_(addr);
 #if USE_HASH_KEY
     recovered_slots_.erase(addr);
 #endif
@@ -857,22 +904,17 @@ void DirectState::set_storage_slot(const evmc::address& addr, Account& pa,
         // Keeping current == 0 is what makes check_root emit the 0x80 deletion.
         // This is the one place overflow_slots_ may legitimately hold a zero.
         if (db_ != nullptr) {
-            if (const auto it = db_initial_slots_.find(addr); it != db_initial_slots_.end()) {
-                if (const auto kt = it->second.find(key);
-                    kt != it->second.end() && !evmc::is_zero(kt->second)) {
-                    overflow_slots_[addr][key] = evmc::bytes32{};
-                    return;
-                }
+            if (const evmc::bytes32* init = initial_slot_(addr, key);
+                init != nullptr && !evmc::is_zero(*init)) {
+                set_overflow_slot_(addr, key, evmc::bytes32{});
+                return;
             }
         }
 #endif
-        if (auto it = overflow_slots_.find(addr); it != overflow_slots_.end()) {
-            it->second.erase(key);
-            if (it->second.empty()) overflow_slots_.erase(it);
-        }
+        erase_overflow_slot_(addr, key);
         return;
     }
-    overflow_slots_[addr][key] = value;
+    set_overflow_slot_(addr, key, value);
 }
 
 void DirectState::apply_code_diff(const evmc::address& addr, Account& pa,
@@ -897,7 +939,7 @@ void DirectState::apply_code_diff(const evmc::address& addr, Account& pa,
         // (EIP-7610 makes a creation over a non-empty storage root collide, so a block can only get here
         // with the root empty already; DirectState does not rely on it.)
         copy32(pa.storage_root, kEmptyRoot);
-        overflow_slots_.erase(addr);
+        erase_overflow_address_(addr);
 #if USE_HASH_KEY
         recovered_slots_.erase(addr);
 #endif
@@ -1044,7 +1086,7 @@ void DirectState::destruct(const evmc::address& addr) {
     }
     if (auto it = created_accounts_.find(addr); it != created_accounts_.end())
         it->second.deleted = true;
-    overflow_slots_.erase(addr);
+    erase_overflow_address_(addr);
 #if USE_HASH_KEY
     for (auto& up : recovered_accounts_) {
         if (std::memcmp(up->addr, addr.bytes, sizeof(addr.bytes)) == 0) up->deleted = true;
@@ -1092,11 +1134,9 @@ evmc::bytes32 DirectState::account_storage_root(const evmc::address& addr) const
             if (!evmc::is_zero(v)) live.emplace(k, v);
         }
     }
-    if (auto it = overflow_slots_.find(addr); it != overflow_slots_.end()) {
+    for (const auto& [k, v] : overflow_slots_for(addr)) {
         // Zero-current entries are erased on write, so anything here is live.
-        for (const auto& [k, v] : it->second) {
-            live[k] = v;
-        }
+        live[k] = v;
     }
 #if USE_HASH_KEY
     if (auto it = recovered_slots_.find(addr); it != recovered_slots_.end()) {

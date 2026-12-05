@@ -1416,6 +1416,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             return out;
         }
         state.attach_host(backend, recorder_);
+        // --rebase-acct: the block's arm, before its first read; random draws by the number.
+        const bool rebase_acct = cfg_.rebase_acct_random ? rebase_acct_arm(block.header.number) : cfg_.rebase_acct;
+        if (cfg_.rebase_acct || cfg_.rebase_acct_random) out.rebase_acct_arm = rebase_acct;
+        state.set_rebase_acct(rebase_acct);
 
         // Ancestors, for BLOCKHASH and for check_root's prev-root lookup. The cache has them from the
         // previous block when its head is this block's parent (ancestor_cache.hpp); otherwise they
@@ -1656,6 +1660,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             // pool had stamped (the engine API's marks for this block; null elsewhere).
             reuse_table->meas = cfg_.log_detail;
             reuse_table->pool_stamped = pool_stamped;
+            reuse_table->rebase_acct = rebase_acct;  // the state's arm, for the capture commit
         }
         auto& warm_queue = held->warm_queue;  // engaged when the warming is shared (SpecPass::launch)
         auto& spec_chains = held->spec_chains;
