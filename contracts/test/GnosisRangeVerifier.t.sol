@@ -504,6 +504,15 @@ contract GnosisRangeVerifierTest is VectorBase {
         assertEq(g.terminalNumber(), 17000001);
     }
 
+    function test_blockProofOfTenBlocksVerifiesAsLeaf() public {
+        bytes memory s = _stream(_leafPath(0, "stream_hex"));
+        s[84] = bytes1(uint8(s[84]) + 9);  // terminal = anchor + 10
+        bytes memory p = _validProofFor(s, false);
+        vm.prank(POSTER);
+        g.submitRange(s, p, false);
+        assertEq(g.terminalNumber(), 17000010);
+    }
+
     function test_onlyAnchorNumberDiffers() public {
         bytes memory s = _stream(_leafPath(0, "stream_hex"));
         assertEq(uint8(s[12]), 0x40);
