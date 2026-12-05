@@ -165,8 +165,8 @@ struct Header {
 static_assert(sizeof(Header) == 64);
 }  // namespace
 
-bool AbsenceFilter::save(const std::filesystem::path& file, uint64_t height,
-                         const evmc::bytes32& head_hash) const noexcept {
+bool AbsenceFilter::save(const std::filesystem::path& file, uint64_t height, const evmc::bytes32& head_hash,
+                         const std::function<void()>& pause) const noexcept {
     if (words_ == nullptr) return false;
     const std::filesystem::path tmp = file.string() + ".tmp";
     const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -182,12 +182,17 @@ bool AbsenceFilter::save(const std::filesystem::path& file, uint64_t height,
     const size_t bytes = n_words_ * 8;
     size_t off = 0;
     while (ok && off < bytes) {
-        const size_t len = std::min<size_t>(32 << 20, bytes - off);
+        if (pause) pause();
+        const size_t len = std::min<size_t>(kSaveChunk, bytes - off);
         const ssize_t w = ::write(fd, bits + off / 8, len);
         ok = w > 0 && static_cast<size_t>(w) == len;
+        // writeback per chunk: no GiB of dirty pages, a short final fdatasync
+        if (ok) (void)::sync_file_range(fd, static_cast<off_t>(sizeof h + off), static_cast<off_t>(len),
+                                        SYNC_FILE_RANGE_WRITE);
         off += len;
     }
     ok = ok && ::fdatasync(fd) == 0;
+    if (ok) (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);  // clean now: drop the file's pages
     ::close(fd);
     if (ok) {
         std::error_code ec;

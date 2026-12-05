@@ -451,4 +451,52 @@ TEST_CASE("warmrec misses reach the meters at the batched flush", "[node][warmre
     (void)r.stop();
 }
 
+TEST_CASE("absent filter: the pipeline stops while rewarm threads probe it", "[absent][pipeline]") {
+    TempDb tmp{"wr_absent_stop"};
+    TempDir dir;
+    auto db = open_db(tmp);
+    {  // head 1 with a canonical hash: the persist below loads ready
+        BlockWriteSet ws{};
+        ws.number = 1;
+        ws.header = base_header();
+        ws.block_hash = ws.header.hash();
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->commit_block(*w, ws).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    constexpr int kKeys = 20000;
+    fill(*db, kKeys, kKeys);
+    {
+        WarmRecorder r{*db, cfg_at(dir.path)};
+        r.start(false);
+        read_keys(*db, kKeys, kKeys, 1);
+        REQUIRE(r.stop().ok);
+    }
+    {
+        AbsenceFilter f{AbsenceFilter::Mode::kOn};
+        REQUIRE(f.begin_build(*db));
+        while (!f.scan_done()) (void)f.build_step(*db);
+        f.finish_build();
+        auto t = db->begin_read();
+        REQUIRE(t.has_value());
+        const Meta m = db->get_meta(*t);
+        t->abort();
+        REQUIRE(f.save(db->absent_filter_path(), m.head, m.head_hash));
+    }
+    BlockPipeline::Config pc{};
+    pc.chain = &silkworm::kMainnetConfig;
+    pc.absent_filter = AbsenceFilter::Mode::kOn;
+    pc.warm_record = dir.path.string();
+    pc.warm_record_threads = 4;
+    pc.warm_record_snapshot_s = 0;
+    for (int round = 0; round < 3; ++round) {
+        BlockPipeline p{*db, pc};  // the rewarm reads start here and run into the dtor
+        REQUIRE(p.absent_for_test() != nullptr);
+        CHECK(p.absent_for_test()->state() == AbsenceFilter::State::kReady);
+    }
+    CHECK(db->absent_filter() == nullptr);
+    CHECK(std::filesystem::exists(db->absent_filter_path()));
+}
+
 #endif  // HOST_EXEC

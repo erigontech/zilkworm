@@ -13,7 +13,10 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <vector>
 
 #include <zilk_core/core/common/util.hpp>  // keccak256 (the read path's memoised one)
 #include <zilk_core/node/host_types.hpp>
@@ -112,11 +115,15 @@ class AbsenceFilter {
     //! outside the journal's retention -- leaves the filter empty for begin_build.
     bool load_and_replay(const HostDb& db, const std::filesystem::path& file) noexcept;
     //! Writes the bits + the height they cover (tmp + rename). False on an io error.
-    bool save(const std::filesystem::path& file, uint64_t height, const evmc::bytes32& head_hash) const noexcept;
+    //! Inserts only add bits, so bits copied after `height` was read cover it.
+    //! `pause` runs before each kSaveChunk (the caller's yield).
+    bool save(const std::filesystem::path& file, uint64_t height, const evmc::bytes32& head_hash,
+              const std::function<void()>& pause = {}) const noexcept;
     uint64_t saved_height() const noexcept { return saved_height_.load(std::memory_order_relaxed); }
 
     //! Under the undo retention the replay needs (host_db.hpp Options::retention).
     static constexpr uint64_t kPersistEveryBlocks = 256;
+    static constexpr size_t kSaveChunk = 8u << 20;
     //! Rows per short read txn of the scan.
     static constexpr size_t kScanChunk = 200000;
     //! The file beside the store: <store> + this suffix.
