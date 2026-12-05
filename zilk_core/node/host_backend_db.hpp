@@ -13,6 +13,7 @@
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/prefetch.hpp>
 #include <zilk_core/node/slot_track.hpp>
+#include <zilk_core/node/warm_recorder.hpp>
 
 #include <bit>
 #include <memory>
@@ -42,6 +43,7 @@ struct MissHist {
     uint64_t n{0};
     uint64_t ns{0};      //!< the reads' wall: the brackets around the database calls, the meter's own cost outside them
     uint64_t own_ns{0};  //!< the meter's own measured cost: the wall around each read's fault sample
+    uint64_t absent{0};  //!< of the reads, the ones whose lookup found no row (flat_miss_absent's total)
     uint32_t h[4]{0, 0, 0, 0};
     void add(uint64_t a_wall, uint64_t b_wall, uint64_t own, uint64_t mf) noexcept {
         ++n;
@@ -55,7 +57,7 @@ struct MissHist {
 //! sums are read, and only after every thread that held a backend has been joined.
 struct MissHistTotals {
     struct Table {
-        std::atomic<uint64_t> n{0}, ns{0}, h0{0}, h1{0}, h2{0}, h3{0};
+        std::atomic<uint64_t> n{0}, ns{0}, h0{0}, h1{0}, h2{0}, h3{0}, absent{0};
         void add(const MissHist& m) noexcept {
             n.fetch_add(m.n, std::memory_order_relaxed);
             ns.fetch_add(m.ns, std::memory_order_relaxed);
@@ -63,6 +65,7 @@ struct MissHistTotals {
             h1.fetch_add(m.h[1], std::memory_order_relaxed);
             h2.fetch_add(m.h[2], std::memory_order_relaxed);
             h3.fetch_add(m.h[3], std::memory_order_relaxed);
+            absent.fetch_add(m.absent, std::memory_order_relaxed);
         }
     };
     Table acc, slot, code, node;
@@ -98,6 +101,9 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     struct ReadStats {
         size_t accounts{0}, slots{0}, codes{0};
         size_t account_hits{0}, slot_hits{0}, code_hits{0};
+        //! Of the misses, the ones whose lookup found no row (flat_miss_absent's engine share;
+        //! the engine thread's backend, the check's reads included).
+        size_t absent_accounts{0}, absent_slots{0};
         uint64_t account_ns{0}, slot_ns{0}, code_ns{0};
         uint64_t account_hit_ns{0}, slot_hit_ns{0}, code_hit_ns{0};
     };
@@ -105,7 +111,8 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
 
     //! The same counters as the serial pass's meter takes them (silkworm::SerialStats::probe), per kind: the reads that
     //! reached this backend (the flat cache's hits and misses; all of them without a cache), the ones the database answered
-    //! (its misses), and the time spent in all of them (both halves of the ns split, so that it matches those counts).
+    //! (its misses), and their time: the hit half is the whole window, the miss half the mdbx call alone (the probe, the
+    //! fill and the trie cross-check are the lap's, not the db half's).
     ::silkworm::BackendReads backend_reads() const noexcept {
         using Reads = ::silkworm::BackendReads;
         Reads r;
@@ -136,6 +143,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         bool from_db = false;
         uint64_t miss_ns = 0;
         if (probe_slow_hook_for_test != nullptr) probe_slow_hook_for_test();  // the probe's seat
+        warm_note_account(addr);
         switch (flat_.account(addr, held)) {
             case FlatCache::Hit::kPresent:
                 row = held;
@@ -147,14 +155,18 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             case FlatCache::Hit::kMiss: {
                 // --log-detail (§1.7.3): the cold read, timed and fault-counted; the cache's
                 // fill after it is not the drive's wait.
-                MissMeter m{miss_meter_(miss_acc_), &mf_last_};
+                MissHist* mh = miss_meter_(miss_acc_);
+                MissMeter m{mh, &mf_last_};
                 const auto tm0 = std::chrono::steady_clock::now();  // the window opens past the cache's probe
                 row = db_.get_account(txn_, addr);
                 m.end();
+                if (warm_on()) warm_miss(WarmKey::account(addr));
                 miss_ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - tm0).count());
+                if (mh != nullptr && !row) ++mh->absent;  // flat_miss_absent's total (the meter's gate)
                 if (cold_log_ != nullptr) log_cold_(0, addr, {}, t0);
                 flat_.fill_account(addr, row);
                 ++reads_.accounts;
+                if (!row) ++reads_.absent_accounts;  // flat_miss_absent's engine share
                 from_db = true;
                 break;
             }
@@ -196,6 +208,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         bool from_db = false;
         uint64_t miss_ns = 0;
         if (probe_slow_hook_for_test != nullptr) probe_slow_hook_for_test();  // the probe's seat
+        warm_note_slot(addr, key);
         switch (flat_.storage(addr, key, held)) {
             case FlatCache::Hit::kPresent:
                 v = held;
@@ -207,14 +220,18 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
                 slot_touch(addr, key);
                 break;
             case FlatCache::Hit::kMiss: {
-                MissMeter m{miss_meter_(miss_slot_), &mf_last_};
+                MissHist* mh = miss_meter_(miss_slot_);
+                MissMeter m{mh, &mf_last_};
                 const auto tm0 = std::chrono::steady_clock::now();  // the window opens past the cache's probe
                 v = db_.get_storage(txn_, addr, key);  // touches the slot itself
                 m.end();
+                if (warm_on()) warm_miss(WarmKey::slot(addr, key));
                 miss_ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - tm0).count());
+                if (mh != nullptr && !v) ++mh->absent;  // flat_miss_absent's total (the meter's gate)
                 if (cold_log_ != nullptr) log_cold_(1, addr, key, t0);
                 flat_.fill_storage(addr, key, v);
                 ++reads_.slots;
+                if (!v) ++reads_.absent_slots;  // flat_miss_absent's engine share
                 from_db = true;
                 break;
             }
@@ -252,6 +269,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             const auto tm0 = std::chrono::steady_clock::now();  // the window opens past the cache's probe
             const auto c = db_.get_code(txn_, code_hash);
             m.end();
+            if (warm_on()) warm_miss(WarmKey::code(code_hash));
             miss_ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - tm0).count());
             if (cold_log_ != nullptr) log_cold_(2, {}, code_hash, t0);
             ++reads_.codes;
@@ -263,6 +281,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         }
         const auto ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count());
         if (from_db) reads_.code_ns += miss_ns; else reads_.code_hit_ns += ns;
+        warm_note_code(code_hash, out.size());
         return out;
     }
 
@@ -333,11 +352,13 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         uint64_t ns{0};
         uint64_t own_ns{0};
         size_t n{0};
+        size_t absent_acc{0}, absent_slot{0};  //!< the run's misses that found no row, by table
     };
     MissRun miss_run() const noexcept {
         return {miss_acc_.ns + miss_slot_.ns + miss_code_.ns,
                 miss_acc_.own_ns + miss_slot_.own_ns + miss_code_.own_ns + miss_node_.own_ns,
-                miss_acc_.n + miss_slot_.n + miss_code_.n};
+                miss_acc_.n + miss_slot_.n + miss_code_.n,
+                miss_acc_.absent, miss_slot_.absent};
     }
 
   private:

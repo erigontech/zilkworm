@@ -49,3 +49,6 @@ third_party/*/*/deps/
 test-fixtures-cache/
 __pycache__/
 
+# version stamp for builds without git (tools/version.sh --write)
+/.version
+

@@ -878,9 +878,11 @@ TEST_CASE("the VALID line reports the previous block's commit from the inside, a
     CHECK(first["witness_bytes"].get<uint64_t>() > 0);
     CHECK(second["witness_bytes"].get<uint64_t>() > 0);
 
-    // The eight of them, in "parts", between the wait that joined the commit and the setup's figures.
+    // The eight of them, in "parts", between the wait that joined the commit and the setup's figures,
+    // then the commit thread's own faults and the block's dirty bytes (appended, so the eight keep their order).
     const std::vector<std::string> mine{"commit_begin_write", "commit_block", "commit_txn", "commit_shared",
-                                        "commit_flat", "commit_after", "commit_persist", "commit_flush"};
+                                        "commit_flat", "commit_after", "commit_persist", "commit_flush",
+                                        "commit_majflt", "commit_bytes"};
     const auto parts = second["us"]["parts"];
     std::vector<std::string> keys;
     for (auto it = parts.begin(); it != parts.end(); ++it) keys.push_back(it.key());

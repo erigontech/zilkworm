@@ -42,6 +42,7 @@
 #include <zilk_core/node/pipeline_util.hpp>  // CgroupSample (--log-detail §1.7.4)
 #include <zilk_core/node/prefetch.hpp>
 #include <zilk_core/node/reaper.hpp>
+#include <zilk_core/node/warm_recorder.hpp>
 #include <zilk_core/node/witness_recorder.hpp>
 #include <zilk_core/node/witness_store.hpp>
 #include <zilk_core/node/write_coalescing.hpp>
@@ -241,6 +242,10 @@ class BlockPipeline {
         //! --respec-late-sweep random: each block draws on/off (a hash of its number) and its VALID line says which
         //! (late_sweep). Wins over respec_late_sweep.
         bool respec_late_sweep_random{false};
+        //! --note-after-reply: the engine API's post-execute bookkeeping (the probe, the notes, the pool's
+        //! settled mark, the VALID line) runs after the reply has gone out. random: each block draws.
+        bool note_after_reply{false};
+        bool note_after_reply_random{false};
         //! How many rounds the re-speculation runs (respec.hpp). 2 (the default): the predicted conflicts are run once
         //! more, against the state the first captures are predicted to leave, and the serial pass tries those second
         //! captures first -- what it has always done. 3: the second captures that the serial pass will find stale are
@@ -395,6 +400,11 @@ class BlockPipeline {
         //! skips mdbx; verify: that answer is cross-checked in mdbx (0 false
         //! negatives is the gate). Off: no filter, no build, no line member.
         AbsenceFilter::Mode absent_filter{AbsenceFilter::Mode::kOff};
+        std::string warm_record;               //!< --warm-record <dir>: record read keys, rewarm them at start (warm_recorder.hpp); empty = off
+        uint64_t warm_record_bytes{0};         //!< --warm-record-gib; 0 = memory total / 4
+        unsigned warm_record_threads{8};       //!< --warm-record-threads
+        double warm_record_halflife{300};      //!< --warm-record-halflife, blocks
+        uint64_t warm_record_snapshot_s{600};   //!< --warm-record-snapshot-s, 0 = at stop only
         //! Called on the committing thread once a block has landed, with its
         //! number. The pool's stale sweep hangs off it.
         std::function<void(uint64_t)> after_commit;
@@ -516,6 +526,9 @@ class BlockPipeline {
     std::string absent_json() const;
     //! Test only: the absence filter (null with Config::absent_filter off).
     AbsenceFilter* absent_for_test() noexcept { return absent_.get(); }
+    //! The VALID line's "warmrec" object with its leading comma; empty with --warm-record off.
+    std::string warmrec_json() { return warm_rec_ ? warm_rec_->json() : std::string{}; }
+    WarmRecorder* warm_rec_for_test() noexcept { return warm_rec_.get(); }
     //! The engine API calls this once the pool has dropped a VALID block's transactions (--pool-warm-dump reads it).
     void note_pool_settled(uint64_t head) noexcept { pool_settled_.store(head, std::memory_order_release); }
     //! The VALID line's "pressure" object with its leading comma; empty with --mem-pressure-adapt off.
@@ -619,6 +632,7 @@ class BlockPipeline {
     struct StopDrain {
         size_t landed{0};   //!< blocks that reached the database
         size_t dropped{0};  //!< blocks left unlanded (the deadline, or a flush failure)
+        uint64_t chunk_ms{0};  //!< after the deadline: the in-flight chunk's landing, or the abandon's drop
         std::optional<Error> err{};  //!< the flush failure, not the deadline
     };
     StopDrain flush_batch_until(std::chrono::steady_clock::time_point deadline);
@@ -792,6 +806,7 @@ class BlockPipeline {
   private:
     HostDb& db_;
     Config cfg_;
+    std::unique_ptr<WarmRecorder> warm_rec_;  //!< --warm-record; early: the reader threads that feed it go first
     bool no_reuse_once_{false};  //!< set for the re-run after a failed reuse
     evmc::bytes32 mismatch_dumped_{};  //!< the block whose failed root is already in mismatch_dir
     //! Z6M_DEBUG_FOLD set to anything but empty or "0" at construction: the
@@ -860,6 +875,10 @@ class BlockPipeline {
     //! between the two threads and nothing waits on them.
     struct {
         std::atomic<uint32_t> begin_write{0}, block{0}, txn{0}, shared{0}, flat{0}, after{0}, persist{0}, flush{0};
+        //! The commit thread's own majflt over its commit, and the block's dirty bytes
+        //! (Outcome::Micros::commit_majflt/commit_bytes).
+        std::atomic<uint32_t> majflt{0};
+        std::atomic<uint64_t> bytes{0};
         //! The steady point that commit ran (Outcome::Micros::commit_syncs/commit_sync_us),
         //! and the store's consecutive failed syncs as it left them
         //! (commit_sync_fails): zero on a healthy store. sync_us is uint64: a
@@ -948,6 +967,7 @@ class BlockPipeline {
     //! counters, against which take_refault() makes the deltas.
     CgroupSample cg_prev_{};
     bool cg_have_{false};
+    mutable std::mutex refault_mu_;  //!< the take_refault writer and the line's pressure_json reader, on any thread
     MemPressure pressure_;  //!< fed by take_refault()
     bool pool_kick_{false};
     std::atomic<bool> stop_{false};

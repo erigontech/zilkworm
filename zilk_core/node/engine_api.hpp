@@ -10,6 +10,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -17,6 +19,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -95,6 +98,7 @@ class EngineApi {
   public:
     EngineApi(BlockPipeline& pipe, HostDb& db, const ChainConfig& chain)
         : pipe_{pipe}, db_{db}, chain_{chain} {}
+    ~EngineApi();
 
     //! Serves engine_getBlobs* by forwarding to another node's authrpc (z6m keeps no blob sidecars) with a token minted from
     //! the shared secret. Best effort: a hash the other pool lacks comes back null and the CL falls back to p2p.
@@ -218,6 +222,25 @@ class EngineApi {
     //! Called with each newPayload block's Outcome, on the engine thread, right after execute (a test or a runner's meter).
     void set_outcome_observer(std::function<void(const BlockPipeline::Outcome&)> f) { outcome_observer_ = std::move(f); }
 
+    //! --note-after-reply: what the engine thread hands the note worker once the reply is out; the flag-off
+    //! path runs the same through note_work() on the engine thread, before the reply.
+    struct NoteJob {
+        BlockPipeline::Outcome out;
+        std::chrono::steady_clock::time_point t_recv{}, t_arrive{}, t_note{}, t_pipe_in{}, t_payload_end{},
+                                               t_exec_ret{};
+        uint64_t head_number{0}, block_ts{0}, gas_used{0};
+        long long arrival_lag_ms{0};
+        size_t pool_hits{0}, pool_warmed{0}, tx_count{0};
+        std::vector<evmc::bytes32> pool_included;
+        BlockPipeline::SharedNodesIo sload{};
+        bool detail{false}, sax{false}, scanned{false}, fast{false}, scan_random{false};
+        bool valid{false};    //!< kValid: the tail (the pool's marks, the VALID line) runs too
+        bool posted{false};   //!< handed to the note worker (its stretches are its own)
+        std::function<void(const BlockPipeline::Outcome&)> observer;
+    };
+    //! Runs `job` on the note worker, after the reply that handed it over.
+    void post_note_job(NoteJob&& job);
+
     //! The blocks kept for a forkchoiceUpdated (side_chain.hpp), and their bounds. The bounds are for tests and for a
     //! node with little memory; the defaults hold some 128 blocks.
     size_t side_chain_blocks() const { return side_.size(); }
@@ -322,6 +345,30 @@ class EngineApi {
 
     //! Fold one block's node-source counters into the running totals.
     void note_reads(const BlockPipeline::Outcome&);
+
+    //! The post-execute bookkeeping, note worker's view: the probe and the notes, then, on a
+    //! VALID block, the pool's settled mark and the VALID line. The flag-off path runs the
+    //! same two in place (note_head before the switch, note_valid_tail in the kValid case).
+    void note_work(NoteJob& job);
+    //! The probe (one cgroup reading, --log-detail) and the note counters; post_us the
+    //! stretch from `from` (the engine thread: execute()'s return; the worker: its entry).
+    void note_head(BlockPipeline::Outcome& o, bool detail,
+                   std::chrono::steady_clock::time_point from,
+                   const std::function<void(const BlockPipeline::Outcome&)>& observer, uint32_t& post_us);
+    //! A VALID block's tail: the pool's marks for its included transactions, the settled
+    //! head, the VALID line (the last sys_println).
+    void note_valid_tail(NoteJob& job);
+    //! The VALID line, from the job (note_valid_tail's last print, on whichever thread ran it).
+    void print_valid_line(const NoteJob& job);
+
+    //! --note-after-reply: one worker for the jobs the engine thread posts once the reply is out.
+    void note_loop();
+    std::thread note_worker_;
+    std::mutex note_mu_;
+    std::condition_variable note_cv_;
+    std::deque<NoteJob> note_jobs_;
+    bool note_stop_{false};
+    bool note_started_{false};
 };
 
 }  // namespace zilkworm::host

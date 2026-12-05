@@ -351,6 +351,7 @@ void SpecPass::worker(unsigned t) {
                         auto& m = reuse_table->slot(i).meas;
                         m.wall_ns = t1.wall >= tm.a.wall ? t1.wall - tm.a.wall : 0;
                         m.cpu_ns = t1.cpu >= tm.a.cpu ? t1.cpu - tm.a.cpu : 0;
+                        m.t0_ns = tm.a.wall;  // the run's start: the meter's entry sample, read again at the race wait
                         m.majflt = static_cast<uint32_t>(
                             std::min<uint64_t>(t1.mf >= tm.a.mf ? t1.mf - tm.a.mf : 0, UINT32_MAX));
                         // The meter's own measured cost inside the run (the fault samples'
@@ -366,6 +367,12 @@ void SpecPass::worker(unsigned t) {
                         const uint64_t db_ns = ms1.ns >= ms0.ns ? ms1.ns - ms0.ns : 0;
                         m.db_n = static_cast<uint32_t>(std::min<uint64_t>(db_n, UINT32_MAX));
                         m.db_us = static_cast<uint32_t>(std::min<uint64_t>(db_ns / 1000, UINT32_MAX));
+                        m.absent_acc = static_cast<uint32_t>(
+                            std::min<uint64_t>(ms1.absent_acc >= ms0.absent_acc ? ms1.absent_acc - ms0.absent_acc : 0,
+                                               UINT32_MAX));
+                        m.absent_slot = static_cast<uint32_t>(
+                            std::min<uint64_t>(ms1.absent_slot >= ms0.absent_slot ? ms1.absent_slot - ms0.absent_slot : 0,
+                                               UINT32_MAX));
                     }
                     if (reuse_table && ran) reuse_table->slot(i).stamp(trace_t0);
                     if (reuse_table && (!ran || !reuse_table->publish(i))) {

@@ -39,6 +39,17 @@ set(PROJECT_VERSION_MAJOR ${CMAKE_MATCH_1})
 set(PROJECT_VERSION_MINOR ${CMAKE_MATCH_2})
 set(PROJECT_VERSION_PATCH ${CMAKE_MATCH_3})
 
+# The z6m version stamp: re-derived on every make (write-if-changed), so the node
+# reports its own commit; see docs/host-exec/versioning.md.
+include_directories("${CMAKE_BINARY_DIR}/generated")
+add_custom_target(z6m_version ALL
+  COMMAND ${CMAKE_COMMAND} -DVERSION_OUT=${CMAKE_BINARY_DIR}/generated
+          -DPROJECT_VERSION=${PROJECT_VERSION}
+          -DSRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/version_gen.cmake
+  BYPRODUCTS "${CMAKE_BINARY_DIR}/generated/version_gen.h"
+)
+
 option(SILKWORM_CORE_USE_ABSEIL "Allow use of Abseil in Silkworm Core" OFF)
 option(SILKWORM_CLANG_COVERAGE "Clang instrumentation for code coverage reports" OFF)
 option(SILKWORM_CLANG_TIDY "Clang-Tidy linter" OFF)
@@ -301,6 +312,8 @@ if(BUILD_TESTING)
       zilk_core/node/ancestor_cache_test.cpp
       zilk_core/node/reaper_test.cpp
       zilk_core/node/hot_contracts_test.cpp
+      zilk_core/node/warm_recorder_test.cpp
+      zilk_core/node/print_test.cpp
       # Not a node test, but ReuseTable and the host backend port exist only in this configuration.
       zilk_core/core/execution/reuse_test.cpp
       # libsecp256k1 against evmmax: the host build's recovery backend exists only here.

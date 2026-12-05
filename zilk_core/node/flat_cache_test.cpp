@@ -3684,7 +3684,7 @@ TEST_CASE("The VALID line of engine_newPayload carries the serial pass's meter a
     REQUIRE(first_ser != parts.end());
     REQUIRE(first_ser > commit);
     CHECK(*first_ser == "ser_block");
-    CHECK(parts.back() == "ser_mark_ns");
+    CHECK(parts.back() == "ser_reexec_r");  // the classes (M2) close the meter, after the mark's cost
     for (auto it = first_ser; it != parts.end(); ++it) CHECK(it->starts_with("ser_"));
     for (auto it = std::next(commit); it != first_ser; ++it) CHECK_FALSE(it->starts_with("ser_"));
     for (const auto& k : parts) CHECK(std::count(parts.begin(), parts.end(), k) == 1);
@@ -3767,6 +3767,7 @@ TEST_CASE("The VALID line's short shape (--log-detail off) keeps the headline fi
     for (const auto& k : {"io_stall", "io_stall_prefetch", "io_stall_prewarm", "io_stall_commit", "prefetched",
                           "prewarm_keys", "spec_left", "witness_code_fallback", "node_cache", "shared_entries",
                           "shared_bytes", "shared_load", "pool_hits", "pool_warmed", "db", "coalesce",
+                          "cp_cold_us", "flat_miss_absent",
                           "poolsplit", "poolfill"}) {
         CAPTURE(k);
         CHECK(std::count(top.begin(), top.end(), k) == 0);
@@ -3829,7 +3830,7 @@ TEST_CASE("The --log-detail attribution: tclass, the awaited capture, the cold r
     };
     const auto top = keys_of(j);
     // The attribution members are there; "us" and "majflt" stay the line's last two.
-    for (const auto& k : {"tclass", "race_tx_n", "coldmiss"}) {
+    for (const auto& k : {"tclass", "race_tx_n", "coldmiss", "cp_cold_us", "flat_miss_absent"}) {
         CAPTURE(k);
         CHECK(j.contains(k));
     }
@@ -3868,13 +3869,36 @@ TEST_CASE("The --log-detail attribution: tclass, the awaited capture, the cold r
     CHECK(j["race_tx_stamped"].get<uint64_t>() <= n_waits);
     if (n_waits == 0) {
         for (const auto& k : {"race_tx_wall_us", "race_tx_wall_max_us", "race_tx_cpu_us", "race_tx_majflt",
-                              "race_tx_db_n", "race_tx_db_us"})
+                              "race_tx_db_n", "race_tx_db_us", "race_tx_start_us", "race_tx_gas",
+                              "race_tx_gas_used"})
             CHECK(j[k].get<uint64_t>() == 0);
     } else {
         CHECK(j["race_tx_wall_us"].get<uint64_t>() <= (n_waits + 1) * wall + 1'000);
         CHECK(j["race_tx_wall_max_us"].get<uint64_t>() <= wall + 1'000);
         CHECK(j["race_tx_cpu_us"].get<uint64_t>() <= j["race_tx_wall_us"].get<uint64_t>());
         CHECK(j["race_tx_db_us"].get<uint64_t>() <= j["race_tx_wall_us"].get<uint64_t>());
+        CHECK(j["race_tx_start_us"].get<uint64_t>() <= wall + 1'000);  // the run began inside the block
+        CHECK(j["race_tx_gas"].get<uint64_t>() > 0);  // the awaited tx had a gas limit
+        CHECK(j["race_tx_gas_used"].get<uint64_t>() <= j["race_tx_gas"].get<uint64_t>());
+    }
+
+    // cp_cold_us (M2): the engine's db waits plus the awaited runs' db share -- at least the
+    // db_* sum it is made of, and no more than the block's wall allows.
+    const uint64_t db_sum = j["us"]["parts"]["db_account"].get<uint64_t>() +
+                            j["us"]["parts"]["db_slot"].get<uint64_t>() + j["us"]["parts"]["db_code"].get<uint64_t>();
+    CHECK(j["cp_cold_us"].get<uint64_t>() >= db_sum);
+    CHECK(j["cp_cold_us"].get<uint64_t>() <= db_sum + (n_waits + 1) * wall + 1'000);
+
+    // flat_miss_absent (M2): the parts tile the total, per table, and the engine share
+    // cannot outgrow the serial pass's own misses.
+    REQUIRE(j["flat_miss_absent"].is_object());
+    for (const auto& t : {"acc", "slot"}) {
+        CAPTURE(t);
+        REQUIRE(j["flat_miss_absent"][t].is_object());
+        const auto& a = j["flat_miss_absent"][t];
+        CHECK(a["engine"].get<uint64_t>() + a["awaited"].get<uint64_t>() + a["other"].get<uint64_t>() ==
+              a["total"].get<uint64_t>());
+        CHECK(a["engine"].get<uint64_t>() <= j["db"]["accounts"].get<uint64_t>() + 1);  // the check's reads beside exec's
     }
 
     // The cold reads: every metered read is in exactly one fault bucket, so the buckets
@@ -3901,6 +3925,9 @@ TEST_CASE("The --log-detail attribution: tclass, the awaited capture, the cold r
         CHECK(r1.workingset_refault_file >= 0);
         CHECK(r1.pgmajfault >= 0);
         CHECK(r1.io_some_us >= 0);
+        CHECK(r1.io_full_us >= 0);  // the pressure files' remaining sums, the same deltas
+        CHECK(r1.mem_some_us >= 0);
+        CHECK(r1.mem_full_us >= 0);
     }
     // The mem levels are absolute, so the first reading carries them too.
     if (r0.valid || r1.valid) {
@@ -3926,6 +3953,8 @@ TEST_CASE("cgroup reading parses a fixture directory: levels, events, unlimited 
     put("memory.current", "52428800\n");
     put("memory.events", "low 0\nhigh 3\nmax 5\noom 1\noom_kill 2\n");
     put("io.pressure", "some avg10=0.00 avg60=0.00 avg300=0.00 total=123456\nfull avg10=0 avg60=0 avg300=0 total=1\n");
+    put("memory.pressure",
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total=777\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=55\n");
 
     auto s = zilkworm::host::read_cgroup_counters_at(dir.string());
     REQUIRE(s.ok);
@@ -3937,6 +3966,9 @@ TEST_CASE("cgroup reading parses a fixture directory: levels, events, unlimited 
     CHECK(s.pgsteal == 8);
     CHECK(s.pgmajfault == 9);
     CHECK(s.io_some_us == 123456);
+    CHECK(s.io_full_us == 1);
+    CHECK(s.mem_some_us == 777);
+    CHECK(s.mem_full_us == 55);
     CHECK(s.max_b == 58720256);
     CHECK(s.cur_b == 52428800);
     CHECK(s.ev_high == 3);
@@ -4290,6 +4322,11 @@ TEST_CASE("The awaited capture's db wait stays read-sized under a slow meter",
     CHECK(db_us < db_n * 1000);
     CHECK(j["race_tx_cpu_us"].get<uint64_t>() <= j["race_tx_wall_us"].get<uint64_t>());
     CHECK(db_us <= j["race_tx_wall_us"].get<uint64_t>());
+    // The awaited tx's own gas (M2): the last waited-for capture's transaction had a gas
+    // limit, and its run used no more of it than the limit allows.
+    const auto gas = j["race_tx_gas"].get<uint64_t>();
+    CHECK(gas > 0);
+    CHECK(j["race_tx_gas_used"].get<uint64_t>() <= gas);
 }
 
 TEST_CASE("The --log-detail off attribution: the short line carries none of it, the outcome none of it either",
@@ -4326,8 +4363,8 @@ TEST_CASE("The --log-detail off attribution: the short line carries none of it, 
     REQUIRE_FALSE(line.empty());
     const auto j = nlohmann::ordered_json::parse(line.substr(line.find('{')));
     // None of the four members, by name or as a group.
-    for (const auto& k : {"tclass", "coldmiss", "refault", "mem", "race_tx_n", "race_tx_wall_us", "race_tx_majflt",
-                          "poolsplit"}) {
+    for (const auto& k : {"tclass", "coldmiss", "cp_cold_us", "flat_miss_absent", "refault", "mem", "race_tx_n",
+                          "race_tx_wall_us", "race_tx_majflt", "poolsplit"}) {
         CAPTURE(k);
         CHECK_FALSE(j.contains(k));
     }
@@ -4559,7 +4596,7 @@ TEST_CASE("The VALID line of engine_newPayload carries the re-speculation's figu
     REQUIRE(first_ser != parts.end());
     CHECK(first_ser == std::next(peak, 1 + static_cast<std::ptrdiff_t>(respec.size())));
     CHECK(*first_ser == "ser_block");
-    CHECK(parts.back() == "ser_mark_ns");
+    CHECK(parts.back() == "ser_reexec_r");  // the classes (M2) close the meter, after the mark's cost
     for (const auto& k : parts) CHECK(std::count(parts.begin(), parts.end(), k) == 1);
     const auto& p = j["us"]["parts"];
     for (const auto& k : respec) CHECK(p[k].is_number_unsigned());
@@ -4630,6 +4667,43 @@ TEST_CASE("the coldmiss histogram counts the serial side once", "[node][pipeline
     CHECK(o.coldmiss.acc.n == o.db_accounts);
     CHECK(o.coldmiss.slot.n == o.db_slots);
     CHECK(o.coldmiss.code.n == o.db_codes);
+}
+
+TEST_CASE("flat_miss_absent counts the serial misses that found no row", "[node][pipeline][meter]") {
+    // The same one-transfer block: the recipient's account read is a miss that finds no
+    // row, the sender's a miss that finds one. The serial backend is the block's only
+    // metered account reader (no spec pass, the fold on the engine thread, the check reads
+    // nothing), so the engine share is the total and the awaited and other shares are 0 --
+    // and the engine share is the absent reads of db_accounts, not all of them.
+    const FoldThreads fold_threads{0};
+    TxRig rig{"flatmiss-absent", kAmple, /*with_pool=*/false, /*node_cache=*/false, /*serial_meter=*/false,
+              0, /*respec=*/false, /*reuse_mode=*/0, 0, /*acct_fold=*/false, 2, 0,
+              /*root_writes_only=*/false, /*log_detail=*/true,
+              [](BlockPipeline::Config& pc) { pc.prewarm_threads = 1; }};
+    std::vector<Signer> signers;
+    for (uint64_t i = 1; i <= 2; ++i) signers.emplace_back(i);
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < signers.size(); ++i) fund.push_back({i, 1000 + i, signers[i].address, 1'000'000'000});
+    const auto run_valid = [&](std::vector<silkworm::Withdrawal> w, std::vector<silkworm::Transaction> txs) {
+        const auto parent = rig.header(rig.pipe->head().number);
+        const auto probe = rig.pipe->execute(make_tx_block(parent, w, txs, evmc::bytes32{}));
+        REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+        rig.pipe->invalidate_flat_cache();  // the measured run must miss: the probe's reads warmed the cache
+        rig.pipe->ancestor_cache_for_test().clear();
+        const auto o = rig.pipe->execute(make_tx_block(parent, w, txs, probe.state_root));
+        REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+        return o;
+    };
+    run_valid(fund, {});
+    const auto o = run_valid({}, {transfer(signers[0], 0, addr(900), 1)});
+    REQUIRE(o.flat_miss_absent.valid);
+    CHECK(o.flat_miss_absent.acc.engine >= 1);  // the absent recipient: the fail-before's line
+    CHECK(o.flat_miss_absent.acc.engine == o.flat_miss_absent.acc.total);
+    CHECK(o.flat_miss_absent.acc.awaited == 0);
+    CHECK(o.flat_miss_absent.acc.other == 0);
+    CHECK(o.flat_miss_absent.acc.engine <= o.db_accounts);
+    CHECK(o.flat_miss_absent.slot.total == 0);  // a transfer reads no storage
+    CHECK(o.flat_miss_absent.slot.engine == 0);
 }
 
 TEST_CASE("BlockPipeline with the account fold on workers: the same blocks, the same bytes",
@@ -5067,6 +5141,76 @@ TEST_CASE("BlockPipeline with --early-storage-fold: a good block takes no re-run
         CHECK(b.validation_error == "state root mismatch");
         CHECK(count_reruns(log) == 1);
     }
+}
+
+TEST_CASE("BlockPipeline with --early-storage-fold: the check's wait names the folds it waited for",
+          "[node][flatcache][pipeline][early-fold]") {
+    // A fold thread that sleeps before each fold: the check's claim meets a fold running
+    // and take() waits for it -- the wait the VALID line's early_fold_awaited* meters name.
+    const FoldThreads fold_threads{4};
+    const Bytes kRuntime{0x5f, 0x35, 0x80, 0x54, 0x50, 0x60, 0x01, 0x90, 0x55, 0x00};
+    Bytes kInit{0x60, 0x0a, 0x60, 0x0a, 0x5f, 0x39, 0x60, 0x0a, 0x5f, 0xf3};
+    kInit += kRuntime;
+    const Signer creator{21};
+    const Signer callers[]{Signer{31}, Signer{32}, Signer{33}, Signer{34}};
+    const evmc::address contract = silkworm::create_address(creator.address, 0);
+    auto tune_off = [](BlockPipeline::Config& pc) { pc.ancestor_cache = false; };
+    TxRig off{"early_wait_off", 0, false, true, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true, true, tune_off};
+    TxRig on{"early_wait_on", 0, false, true, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true, true,
+             [&](BlockPipeline::Config& pc) { tune_off(pc); pc.early_storage_fold = true; }};
+    on.hooks.early_fold_delay_us = 40'000;  // no settle: the check waits, and the meters say so
+    auto tx_base = [](uint64_t nonce, uint64_t gas) {
+        silkworm::Transaction tx;
+        tx.type = silkworm::TransactionType::kDynamicFee;
+        tx.chain_id = intx::uint256{1337};
+        tx.nonce = nonce;
+        tx.max_priority_fee_per_gas = 1'000'000'000;
+        tx.max_fee_per_gas = 50'000'000'000ull;
+        tx.gas_limit = gas;
+        return tx;
+    };
+    uint64_t number = 1;
+    auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs,
+                   const std::vector<uint64_t>& used) {
+        const auto parent = off.header(number);
+        const auto probe = off.pipe->execute(make_gas_block(parent, w, txs, used, evmc::bytes32{}));
+        REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+        REQUIRE(off.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root)).status ==
+                BlockPipeline::Outcome::Status::kValid);
+        REQUIRE(off.pipe->sync());
+        ++number;
+        auto b = on.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root));
+        REQUIRE(on.pipe->sync());
+        return b;
+    };
+    std::vector<silkworm::Withdrawal> fund;
+    uint64_t wi = 0;
+    fund.push_back({wi++, 1, creator.address, 100'000'000});
+    for (const auto& c : callers) fund.push_back({wi++, 1, c.address, 100'000'000});
+    run(fund, {}, {});
+    auto create = tx_base(0, 100'000);
+    create.set_data(kInit);
+    creator.sign(create);
+    run({}, {create}, {55'332});
+    std::vector<silkworm::Transaction> txs;
+    for (size_t i = 0; i < 4; ++i) {
+        auto tx = tx_base(0, 60'000);
+        tx.to = contract;
+        Bytes d(32, 0);
+        d[31] = static_cast<uint8_t>(i + 1);
+        tx.set_data(std::move(d));
+        callers[i].sign(tx);
+        txs.push_back(std::move(tx));
+    }
+    const auto b = run({}, txs, std::vector<uint64_t>(4, 43'256));
+    INFO("validation_error: " << b.validation_error);
+    REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
+    CHECK(b.us.early_fold_awaited >= 1);
+    CHECK(b.us.early_fold_await_slots > 0);
+    CHECK(b.us.early_fold_await_work_us > 0);   // the largest awaited fold's own wall
+    CHECK(b.us.early_fold_await_busy >= 1);     // a fold thread was busy at the first wait
+    CHECK(b.us.early_fold_wait_us >= b.us.early_fold_await_work_us);
+    CHECK(b.us.early_fold_started >= b.us.early_fold_awaited);
 }
 
 TEST_CASE("The VALID line carries the account fold's and the deferred witness's figures after the witness's, us and majflt still last",

@@ -396,6 +396,8 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
             last_commit_phases_.syncs.store(phases.syncs, std::memory_order_relaxed);
             last_commit_phases_.sync_us.store(phases.sync_us, std::memory_order_relaxed);
             last_commit_phases_.sync_fails.store(phases.sync_fails, std::memory_order_relaxed);
+            last_commit_phases_.majflt.store(phases.majflt, std::memory_order_relaxed);
+            last_commit_phases_.bytes.store(phases.bytes, std::memory_order_relaxed);
             last_commit_at_ms_.store(std::chrono::duration_cast<std::chrono::milliseconds>(
                                          std::chrono::steady_clock::now().time_since_epoch()).count());
             {
@@ -521,6 +523,19 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
                         std::to_string(absent_->gib()) + "}");
             absent_thread_ = std::thread([this, file] { absent_loop_(file); });
         }
+    if (!cfg_.warm_record.empty()) {
+        warm_rec_ = std::make_unique<WarmRecorder>(
+            db_, WarmRecorder::Config{.dir = cfg_.warm_record, .budget_bytes = cfg_.warm_record_bytes,
+                                      .threads = cfg_.warm_record_threads, .halflife_blocks = cfg_.warm_record_halflife,
+                                      .snapshot_s = cfg_.warm_record_snapshot_s, .engine_cpu = cfg_.engine_cpu},
+            &busy_, &pool_round_);
+        const auto l = warm_rec_->start();
+        sys_println(std::string{"{\"warmrec\":\"load\",\"ok\":"} + (l.ok ? "true" : "false") +
+                    ",\"head\":" + std::to_string(l.head) + ",\"store_head\":" + std::to_string(l.store_head) +
+                    ",\"keys\":" + std::to_string(l.keys) + ",\"planned\":" + std::to_string(l.planned) +
+                    ",\"planned_mib\":" + std::to_string(l.planned_bytes >> 20) +
+                    ",\"budget_mib\":" + std::to_string(l.budget >> 20) + ",\"ms\":" + std::to_string(l.ms) +
+                    ",\"why\":\"" + dbtrace::json_escape(l.why) + "\"}");
     }
 }
 
@@ -575,6 +590,13 @@ BlockPipeline::~BlockPipeline() {
     if (commit_.joinable()) commit_.join();
     if (respec_launcher_.joinable()) respec_launcher_.join();  // execute() joins it; this is for a throw it did not expect
     reaper_.reset();  // frees whatever blocks still wait there, before anything they refer to goes
+    if (warm_rec_) {  // the commit has landed: the dump's head is the store's
+        const auto d = warm_rec_->stop();
+        sys_println(std::string{"{\"warmrec\":\"dump\",\"ok\":"} + (d.ok ? "true" : "false") +
+                    ",\"head\":" + std::to_string(d.head) + ",\"keys\":" + std::to_string(d.keys) +
+                    ",\"mib\":" + std::to_string(d.bytes >> 20) + ",\"ms\":" + std::to_string(d.ms) +
+                    ",\"why\":\"" + dbtrace::json_escape(d.why) + "\"}");
+    }
     // The batch's threads were joined at the top of this body (stop()); what
     // is still pending is dropped by the batch's destructor, never committed:
     // the database keeps the chunks that landed, and in no-commit mode it
@@ -655,6 +677,7 @@ std::string BlockPipeline::absent_json() const {
 
 std::string BlockPipeline::pressure_json() const {
     if (!cfg_.mem_pressure_adapt) return {};
+    std::lock_guard lk{refault_mu_};  // note() writes plain members; the reader takes the same lock
     const HotWarm::Stats hw = hotwarm_ ? hotwarm_->stats() : HotWarm::Stats{};
     return std::string{",\"pressure\":{\"on\":"} + (pressure_.active() ? "1" : "0") +
            ",\"blocks\":" + std::to_string(pressure_.blocks()) + ",\"blocks_on\":" + std::to_string(pressure_.blocks_on()) +
@@ -747,13 +770,18 @@ BlockPipeline::StopDrain BlockPipeline::flush_batch_until(std::chrono::steady_cl
     const uint64_t landed0 = batch_.landed_blocks();
     size_t left = 0;
     auto r = batch_.flush_pending_until(deadline, left);
+    const auto t_chunk = std::chrono::steady_clock::now();  // the chunk's own wait starts past the flush
     if (!r) {
         out.err = r.error();
         fail_block(true);
     } else if (left != 0) {
         // The deadline with a healthy flush: halt it, let the chunk in flight commit, drop the rest.
         batch_.abandon_uncommitted();
+    } else {
+        batch_.wait_inflight();  // only the last chunk was in flight: it lands past the deadline, and it counts
     }
+    out.chunk_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_chunk).count());
     out.landed = static_cast<size_t>(batch_.landed_blocks() - landed0);
     out.dropped = unlanded0 > out.landed ? unlanded0 - out.landed : 0;
     return out;
@@ -1025,6 +1053,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     Outcome out{};
     if (reaper_) out.us.reap = reaper_->last_us();
     const BlockPlan plan = plan_block(cfg_, catchup, batch_.active());
+    if (warm_rec_) warm_rec_->set_height(block.header.number);
 #ifdef __linux__
     // Whichever thread runs the block is pinned for the call, and has its own
     // mask back after it. The pin used to stay for the thread's life, on the
@@ -1700,10 +1729,22 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                     static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.db_us, UINT32_MAX));
                 out.race_tx.db_us_max =
                     static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_tx.db_us_max, UINT32_MAX));
+                // The last awaited transaction's worker began this long after execute() began
+                // (eng_wall0, the engine class's entry sample, is the block's start in the same clock).
+                const uint64_t t0_ns = reuse_table->race_tx.last_t0_ns;
+                out.race_tx.start_us =
+                    t0_ns >= eng_wall0 && eng_wall0 != 0
+                        ? static_cast<uint32_t>(std::min<uint64_t>((t0_ns - eng_wall0) / 1000, UINT32_MAX))
+                        : 0;
+                out.race_tx.gas = reuse_table->race_tx.last_gas;
+                out.race_tx.gas_used = reuse_table->race_tx.last_gas_used;
             }
             out.reuse_first_mismatch = rs.first_mismatch;
             out.us.ser = serial_figures(reuse_table->ser);
             out.us.ser.mark_ns = serial_mark_ns_;
+            out.us.ser.reexec_l = rs.reexec_l;
+            out.us.ser.reexec_gap1 = rs.reexec_gap1;
+            out.us.ser.reexec_r = rs.reexec_r;
             std::vector<std::pair<uint32_t, std::string>> top;
             for (const auto& [k, n] : rs.conflict_keys) top.emplace_back(n, k);
             std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
@@ -2290,6 +2331,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             u.early_fold_snap_us = em.snap_us;
             u.early_fold_work_us = em.work_us;
             u.early_fold_wait_us = res.folds.early_wait_us;
+            u.early_fold_awaited = em.awaited;
+            u.early_fold_await_slots = em.await_slots;
+            u.early_fold_await_work_us = em.await_work_us;
+            u.early_fold_await_busy = em.await_busy;
         }
         if (root_writes_only) {
             // What the pre-reply fold read: position-served node reads, the
@@ -2508,6 +2553,27 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.coldmiss.slot = fig(sp.hist.slot);
             out.coldmiss.code = fig(sp.hist.code);
             out.coldmiss.node = fig(sp.hist.node);
+            // flat_miss_absent (M2): the metered misses that found no row, split by who
+            // read. engine = the serial backend's own (the check's included); awaited = the
+            // awaited runs'; other = the rest of the hist (the workers, the re-speculation,
+            // the fold's backends). The counts are sums of the same meter, so the parts
+            // tile the total.
+            const auto& rs2 = backend.read_stats();
+            auto absent = [&u32](uint64_t total, uint64_t engine, uint64_t awaited) {
+                BlockPipeline::Outcome::FlatMissAbsent::Kind k;
+                k.engine = u32(engine);
+                k.awaited = u32(awaited);
+                k.total = u32(total);
+                k.other = u32(total >= engine + awaited ? total - engine - awaited : 0);
+                return k;
+            };
+            out.flat_miss_absent.valid = true;
+            out.flat_miss_absent.acc =
+                absent(sp.hist.acc.absent.load(std::memory_order_relaxed), rs2.absent_accounts,
+                       reuse_table ? reuse_table->race_tx.absent_acc : 0);
+            out.flat_miss_absent.slot =
+                absent(sp.hist.slot.absent.load(std::memory_order_relaxed), rs2.absent_slots,
+                       reuse_table ? reuse_table->race_tx.absent_slot : 0);
         }
         // 0: off for this block; 1: the account fold ran on the workers; 2: on, and it ran here (a block too small, a
         // deleted account, a root that is not a branch, no --parallel-folds, or a part that failed); 3: on, and the root the

@@ -207,6 +207,24 @@ TEST_CASE("accounts and storage round-trip through mdbx", "[node][hostdb]") {
     CHECK(slots[1].first == h32(2));
 }
 
+// W8: one write txn's get_storage reuses t.storage_cursor_ across this txn's own puts and deletes.
+TEST_CASE("a write txn's get_storage sees its own puts and deletes (reused storage cursor)", "[node][hostdb]") {
+    TempDb tmp{"w8cursor"};
+    auto db = tmp.open();
+    const auto a = addr_of(6);
+    auto w = db->begin_write();
+    REQUIRE(w.has_value());
+    REQUIRE(db->put_storage(*w, a, h32(1), h32(11)).has_value());
+    REQUIRE(db->put_storage(*w, a, h32(3), h32(33)).has_value());
+    CHECK(db->get_storage(*w, a, h32(1)) == h32(11));
+    CHECK_FALSE(db->get_storage(*w, a, h32(2)).has_value());  // the seek lands on slot 3, not slot 1's row
+    CHECK(db->get_storage(*w, a, h32(3)) == h32(33));
+    REQUIRE(db->put_storage(*w, a, h32(1), evmc::bytes32{}).has_value());  // delete
+    CHECK_FALSE(db->get_storage(*w, a, h32(1)).has_value());
+    CHECK(db->get_storage(*w, a, h32(3)) == h32(33));
+    REQUIRE(w->commit().has_value());
+}
+
 TEST_CASE("a zero storage write erases the row", "[node][hostdb]") {
     TempDb tmp{"zero"};
     auto db = tmp.open();

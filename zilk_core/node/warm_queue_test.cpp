@@ -2012,7 +2012,8 @@ TEST_CASE("The VALID line carries the warming's figures after the older parts, a
     // previous block's commit and the witness write that follows it (engine_fork_test.cpp).
     const std::vector<std::string> before{"commit_wait",    "refresh_head",       "commit_begin_write", "commit_block",
                                           "commit_txn",     "commit_shared",      "commit_flat",        "commit_after",
-                                          "commit_persist", "commit_flush",       "begin_read",
+                                          "commit_persist", "commit_flush",       "commit_majflt",      "commit_bytes",
+                                          "begin_read",
                                           "reset",          "state",              "spec_setup",         "launch",
                                           "spec_wait",      "spec_chains",        "spec_busy_ms",
                                           "spec_last_ms",   "spec_left_out",      "spec_t50_us",        "spec_t90_us",

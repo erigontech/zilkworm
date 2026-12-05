@@ -93,6 +93,10 @@ struct Outcome {
         //! The store's consecutive failed steady syncs as that commit left them
         //! (0 = healthy): the line prints it only while the streak is live.
         uint32_t commit_sync_fails{0};
+        //! The commit thread's own major faults over its commit, and the block's dirty
+        //! bytes (mdbx txn_space_dirty) -- both the previous block's, as commit_* are.
+        uint32_t commit_majflt{0};
+        uint64_t commit_bytes{0};
         //! setup: the read snapshot; resetting the recorder and
         //! the node sink (which frees the last block's); DbHostBackend and DirectState.
         uint32_t begin_read{0}, reset{0}, state{0};
@@ -159,10 +163,22 @@ struct Outcome {
         //! Root and note meters (docs/host-exec/valid-line.md), in none of the sums.
         ::silkworm::cmd::state_transition::RootUs root_us;
         uint32_t note_pre_us{0}, note_probe_us{0};
+        //! --note-after-reply: 1 when this block's note work ran on the worker, after the reply.
+        uint32_t note_after{0};
+        //! The post-execute note work's own cuts (engine_api.cpp, the reply path): post the
+        //! probe and the notes, pool the pool's marks, line the VALID line's build and
+        //! print, reply the reply object's build. reply runs before the others on the
+        //! --note-after-reply arm (the reply goes first; the rest is the worker's, and its
+        //! whole wall is note_after_us).
+        uint32_t note_post_us{0}, note_pool_us{0}, note_line_us{0}, note_reply_us{0}, note_after_us{0};
         //! --early-storage-fold, printed only when on; the members are in docs/host-exec/valid-line.md.
         uint32_t early_fold_mode{0}, early_fold_started{0}, early_fold_used{0}, early_fold_redone{0}, early_fold_late{0},
             early_fold_hook_us{0}, early_fold_snap_us{0}, early_fold_work_us{0}, early_fold_wait_us{0},
-            early_fold_writers{0}, early_fold_unknown{0}, early_fold_unknown_begin{0}, early_fold_pf_skip{0};
+            early_fold_writers{0}, early_fold_unknown{0}, early_fold_unknown_begin{0}, early_fold_pf_skip{0},
+            //! The waits inside early_fold_wait_us (EarlyFolds::take on a fold still running): awaited how many
+            //! took that, await_slots the largest awaited fold's slots, await_work_us that fold's own wall,
+            //! await_busy the fold threads busy at the first wait.
+            early_fold_awaited{0}, early_fold_await_slots{0}, early_fold_await_work_us{0}, early_fold_await_busy{0};
         //! The storage folds of this check (dev/parallel_folds.hpp FoldStats), in none
         //! of the sums: parallel the folds a worker ran whose result was used, redo
         //! the ones a worker ran that were thrown away and folded again on the engine
@@ -209,6 +225,11 @@ struct Outcome {
             //! The meter's own cost: laps marked, and what one mark costs (measured once,
             //! when the pipeline is made).
             uint32_t marks{0}, mark_ns{0};
+            //! Why each re-execution happened (counters; the classes of M2): L a capture the
+            //! pass had waited for that published late, gap1 the failed observation is the
+            //! sender's nonce (a chain gap), R any other failed check. "none" (no capture) is
+            //! spec_exec_missing.
+            uint32_t reexec_l{0}, reexec_gap1{0}, reexec_r{0};
         } ser;
 
         uint64_t phases() const noexcept {
@@ -261,6 +282,11 @@ struct Outcome {
         uint32_t majflt{0};
         uint32_t db_n{0};
         uint32_t db_us{0}, db_us_max{0};
+        //! The last awaited transaction's worker began this long after execute() began
+        //! (microseconds): how late the awaited tx starts. 0 when nothing was awaited.
+        uint32_t start_us{0};
+        //! The last awaited tx's gas limit, and what its capture's run used. 0 when nothing was awaited.
+        uint64_t gas{0}, gas_used{0};
     } race_tx;
     //! --log-detail (redesign-r2-io.md §1.7.3): the block's cold reads that reached
     //! mdbx, by table (accounts, storage, code, nodes): how many, what they waited,
@@ -307,7 +333,22 @@ struct Outcome {
     struct Refault {
         bool valid{false};
         int64_t workingset_refault_file{0}, pgsteal{0}, file{0}, pgmajfault{0}, io_some_us{0};
+        //! The pressure files' remaining stall sums, the same deltas: io.pressure's "full",
+        //! memory.pressure's "some" and "full" (memory.pressure is a v2 file: 0 on v1).
+        int64_t io_full_us{0}, mem_some_us{0}, mem_full_us{0};
     } refault;
+    //! --log-detail (M2): the flat-cache misses whose lookup found no row -- the reads an
+    //! absence filter (plan item 5) would skip -- split by who read: `engine` the engine
+    //! thread's backend (the serial pass's and the check's), `awaited` the awaited workers'
+    //! runs, `other` the rest of the block's metered readers. Zero with the flag off.
+    //! Glossary: docs/host-exec/valid-line.md.
+    struct FlatMissAbsent {
+        bool valid{false};
+        struct Kind {
+            uint32_t engine{0}, awaited{0}, other{0}, total{0};
+        };
+        Kind acc, slot;
+    } flat_miss_absent;
     //! --log-detail: the container's absolute memory levels (MiB; max_mib -1 = no limit)
     //! and memory.events deltas since the previous reading (0 on the first), plus the flat
     //! cache's own size. Nothing when the cgroup cannot be read.

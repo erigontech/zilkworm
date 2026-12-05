@@ -354,7 +354,7 @@ TEST_CASE("a failed close sync leaves the region WAL for recovery (F11 at close)
     // And the left-behind WAL is recoverable: the next open undoes every
     // record above the tag the reopened (steady) meta names, and the store
     // verifies at that head.
-    std::filesystem::remove(tmp.dir / "SYNC_FAILED");  // the operator verified the store
+    std::filesystem::remove(file.string() + ".SYNC_FAILED");  // the operator verified the store
     {
         auto db = HostDb::open(file, o);
         REQUIRE(db.has_value());
@@ -480,7 +480,7 @@ TEST_CASE("the checkpoint gate reads this commit's sync, not the Txn object's hi
     CHECK(ws.st_size > 0);
     // The close skipped every sync (one had failed); the reopen's own sync makes block 2's weak head steady,
     // and recovery redoes the WAL batch against it: the store comes back whole at block 2.
-    std::filesystem::remove(tmp.dir / "SYNC_FAILED");  // the operator verified the store
+    std::filesystem::remove(file.string() + ".SYNC_FAILED");  // the operator verified the store
     {
         auto db = HostDb::open(file, o);
         REQUIRE(db.has_value());
@@ -548,8 +548,8 @@ TEST_CASE("a failed steady sync refuses further write commits and the close keep
     }
     CHECK(wal_stat() > 0);
     // The WAL is recoverable: the reopen redoes the 64 batches against the weak head it keeps, and verifies.
-    CHECK(std::filesystem::exists(tmp.dir / "SYNC_FAILED"));  // the failed commit sync wrote it
-    std::filesystem::remove(tmp.dir / "SYNC_FAILED");  // the operator verified the store
+    CHECK(std::filesystem::exists(file.string() + ".SYNC_FAILED"));  // the failed commit sync wrote it
+    std::filesystem::remove(file.string() + ".SYNC_FAILED");  // the operator verified the store
     {
         auto db = HostDb::open(file, o);
         REQUIRE(db.has_value());
@@ -606,7 +606,7 @@ TEST_CASE("a writable open makes the weak head kept after a same-boot crash stea
 TEST_CASE("a failed steady sync leaves SYNC_FAILED, which refuses writable opens until it is deleted", "[node][steady][extent]") {
     Temp tmp{"marker"};
     const auto file = tmp.dir / "state.mdbx";
-    const auto marker = tmp.dir / "SYNC_FAILED";
+    const auto marker = std::filesystem::path{file.string() + ".SYNC_FAILED"};
     HostDb::Options o{};
     o.extent_dir = tmp.dir / "extent";
     {
@@ -660,7 +660,7 @@ TEST_CASE("a failed steady sync leaves SYNC_FAILED, which refuses writable opens
 TEST_CASE("a failed env close sync leaves SYNC_FAILED too", "[node][steady][extent]") {
     Temp tmp{"markerclose"};
     const auto file = tmp.dir / "state.mdbx";
-    const auto marker = tmp.dir / "SYNC_FAILED";
+    const auto marker = std::filesystem::path{file.string() + ".SYNC_FAILED"};
     HostDb::Options o{};  // no extent region: the close's env sync is the one sync a close makes
     {
         auto db = HostDb::open(file, o);
@@ -672,6 +672,24 @@ TEST_CASE("a failed env close sync leaves SYNC_FAILED too", "[node][steady][exte
     auto db = HostDb::open(file, o);
     REQUIRE(!db.has_value());
     CHECK(db.error() == Error::kDbCorrupt);
+}
+
+TEST_CASE("one store's SYNC_FAILED marker does not block another store in the same directory", "[node][steady][extent]") {
+    Temp tmp{"markertwo"};
+    const auto file_a = tmp.dir / "a.mdbx";
+    const auto file_b = tmp.dir / "b.mdbx";
+    HostDb::Options o{};  // no extent region: the close's env sync is the one sync a close makes
+    {
+        auto db = HostDb::open(file_a, o);
+        REQUIRE(db.has_value());
+        REQUIRE(commit_block_at(**db, 1, {}, {}).has_value());
+        (*db)->set_test_fail_syncs(1);  // the close sync fails: A's marker is written
+    }
+    REQUIRE(std::filesystem::exists(file_a.string() + ".SYNC_FAILED"));
+    { std::ofstream{tmp.dir / "SYNC_FAILED"} << "stale"; }  // the old bare-name marker: not honoured
+    auto db = HostDb::open(file_b, o);
+    REQUIRE(db.has_value());
+    REQUIRE(commit_block_at(**db, 1, {}, {}).has_value());
 }
 
 TEST_CASE("a Txn's sync report is per commit() call", "[node][steady][extent]") {

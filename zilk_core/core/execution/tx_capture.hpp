@@ -121,9 +121,12 @@ struct TxCapture {
     struct Meas {
         uint64_t wall_ns{0};
         uint64_t cpu_ns{0};
+        uint64_t t0_ns{0};   //!< the run's start (steady ns, the meter's entry sample); 0 without the meter
         uint32_t majflt{0};  //!< the run's thread's own
         uint32_t db_n{0};    //!< reads that reached mdbx (accounts + slots + codes)
         uint32_t db_us{0};   //!< what those reads waited, in microseconds
+        uint32_t absent_acc{0};   //!< of them, the account reads that found no row
+        uint32_t absent_slot{0};  //!< ... and the slot reads
     };
     Meas meas{};
     std::vector<ColdRead> cold;  //!< --ser-trace only
@@ -425,12 +428,17 @@ class ReuseTable {
         uint32_t r3_stolen{0};   //!< candidates nobody had begun when the serial pass got there: executed by the pass
         uint32_t r3_late{0};     //!< third captures still under way after the serial pass had waited for them
         uint32_t r3_missed{0};   //!< second captures that failed although the twice-updated map had said they would hold
+        //! Why each serial re-execution happened (counters only; M2): L the pass had waited for
+        //! the capture and it published late (awaited), gap1 the failed observation is the
+        //! sender's nonce (a chain gap), R any other failed observation. "none" (no capture)
+        //! is `missing` above.
+        uint32_t reexec_l{0}, reexec_gap1{0}, reexec_r{0};
         std::string first_mismatch;
         //! Which observation failed, by "A:<addr>:<field>" or "S:<addr>" (diagnostics).
         std::map<std::string, uint32_t> conflict_keys;
     };
 
-    ReuseTable(size_t n, Mode mode) : caps_(n), ready_(n), mode_{mode} {}
+    ReuseTable(size_t n, Mode mode) : caps_(n), ready_(n), mode_{mode} { awaited_.resize(n); }
 
     Mode mode() const noexcept { return mode_; }
     size_t size() const noexcept { return caps_.size(); }
@@ -481,11 +489,11 @@ class ReuseTable {
         return cancelled;
     }
     //! Serial side: the worker published first; the pass's run was aborted after `us`.
-    TxCapture* worker_won(size_t i, uint64_t us) noexcept {
+    TxCapture* worker_won(size_t i, uint64_t us, uint64_t gas_limit) noexcept {
         ++srace.wkr;
         srace.wkr_us += us;
         TxCapture* c = ready(i);
-        if (c != nullptr) note_race_tx(i, *c);
+        if (c != nullptr) note_race_tx(i, *c, gas_limit);
         return c;
     }
     //! On for the block (the arm): a capture being made is raced, not waited for (capture_for_serial's `race`).
@@ -553,7 +561,7 @@ class ReuseTable {
             if (race_it != nullptr) return raced();
             s = wait_running_counted(i);
             if (s == kPublished) {
-                note_race_tx(i, caps_[i]);
+                note_race_tx(i, caps_[i], gas_limit);
                 return &caps_[i];
             }
             ++race_fallbacks;
@@ -577,7 +585,7 @@ class ReuseTable {
             if (s == kRunning && race_it != nullptr) return raced();
             if (s == kRunning) s = wait_running_counted(i);  // a worker took it under the wait: it is being made now
             if (s == kPublished) {
-                note_race_tx(i, caps_[i]);
+                note_race_tx(i, caps_[i], gas_limit);
                 return &caps_[i];
             }
             ++race_fallbacks;
@@ -598,7 +606,7 @@ class ReuseTable {
             race_waited_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - t0).count());
         }
-        if (s == kPublished) note_race_tx(i, caps_[i]);
+        if (s == kPublished) note_race_tx(i, caps_[i], gas_limit);
         return s == kPublished ? &caps_[i] : nullptr;
     }
 
@@ -959,6 +967,10 @@ class ReuseTable {
         uint64_t majflt{0};  //!< sum of the runs' own faults
         uint64_t db_n{0};    //!< sum of the runs' reads that reached mdbx
         uint64_t db_us{0}, db_us_max{0};
+        uint64_t absent_acc{0}, absent_slot{0};  //!< of those, the ones that found no row
+        uint64_t last_t0_ns{0};  //!< the last awaited run's start (steady ns; 0 none) -- the awaited tx's start offset
+        uint64_t last_gas{0};       //!< the last awaited tx's gas limit (0 none)
+        uint64_t last_gas_used{0};  //!< ... and what its capture's run used
     };
     RaceTx race_tx;
     //! --log-detail: on when the block's pipeline runs with the flag; the only gate on
@@ -969,10 +981,12 @@ class ReuseTable {
     const std::vector<uint8_t>* pool_stamped{nullptr};
 
     //! Serial side, at a race wait that got its capture: read what the worker's run of it
-    //! cost (TxCapture::Meas) into race_tx. Nothing with --log-detail off.
-    void note_race_tx(size_t i, const TxCapture& cap) noexcept {
+    //! cost (TxCapture::Meas) into race_tx, and mark the transaction awaited. `gas_limit`
+    //! is the awaited transaction's own. Nothing with --log-detail off.
+    void note_race_tx(size_t i, const TxCapture& cap, uint64_t gas_limit) noexcept {
         if (!meas) return;
         ++race_tx.n;
+        if (i < awaited_.size()) awaited_[i] = 1;
         if (pool_stamped != nullptr && i < pool_stamped->size() && (*pool_stamped)[i] != 0) ++race_tx.stamped;
         const auto& m = cap.meas;
         race_tx.wall_us += m.wall_ns / 1000;
@@ -982,7 +996,16 @@ class ReuseTable {
         race_tx.db_n += m.db_n;
         race_tx.db_us += m.db_us;
         race_tx.db_us_max = std::max(race_tx.db_us_max, static_cast<uint64_t>(m.db_us));
+        race_tx.absent_acc += m.absent_acc;
+        race_tx.absent_slot += m.absent_slot;
+        race_tx.last_t0_ns = m.t0_ns;
+        race_tx.last_gas = gas_limit;
+        race_tx.last_gas_used = cap.gas_used;
     }
+
+    //! Serial side: the pass waited for transaction i's capture and got it (a late publish,
+    //! worker_won's included). The re-exec class L.
+    bool awaited(size_t i) const noexcept { return i < awaited_.size() && awaited_[i] != 0; }
 
     //! With the race (--spec-race): the barrier releases at its cap and the serial side finds its captures
     //! with capture_for_serial, which waits for one a worker is making and takes none nobody has begun. The worker
@@ -1004,6 +1027,7 @@ class ReuseTable {
     static_assert(kMarkPublished == kPublished && kMarkCancelled == kCancelled);
     std::vector<TxCapture> caps_;
     std::vector<std::atomic<uint8_t>> ready_;
+    std::vector<uint8_t> awaited_;  //!< serial side only: the pass waited for i's capture and got it
     std::vector<TxCapture> caps2_;           //!< round two; empty unless enable_round_two() was called
     std::vector<std::atomic<uint8_t>> r2_;   //!< ... their states
     std::vector<TxCapture> caps3_;           //!< round three; empty unless enable_round_three() was called

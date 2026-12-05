@@ -233,6 +233,10 @@ class HostDb {
         MDBX_txn* txn_{nullptr};
         bool read_only_{false};
         const Overlay* overlay_{nullptr};
+        //! get_storage's DUPSORT cursor, opened on first use and closed when
+        //! the transaction ends (abort/commit); one open per transaction
+        //! instead of one per slot read. The transaction is single-threaded.
+        mutable MDBX_cursor* storage_cursor_{nullptr};
         //! Owner ids this write transaction allocated. They reach the shared
         //! cache only when the transaction commits: an aborted transaction
         //! must not leave an id in the cache that the table never got, or a
@@ -382,8 +386,9 @@ class HostDb {
     // callers that outlive the txn must (unit 04 §4.3, seam C). An overlay hit
     // is copied into the transaction's scratch, which lives as long.
     std::optional<AccountRow> get_account(const Txn&, const evmc::address&) const;
+    //! touch=false: a warm-up read scores no --hot-warm touch.
     std::optional<evmc::bytes32> get_storage(const Txn&, const evmc::address&,
-                                             const evmc::bytes32& slot) const;
+                                             const evmc::bytes32& slot, bool touch = true) const;
     std::optional<ByteView> get_code(const Txn&, const evmc::bytes32& code_hash) const;
     std::optional<ByteView> get_node(const Txn&, const evmc::bytes32& node_hash) const;
 
@@ -779,10 +784,13 @@ class HostDb {
     //! sync in Txn::commit and the two close syncs all go through here, so a
     //! failure report has one shape and the test hook sees every one of them.
     int env_sync_();
-    //! SYNC_FAILED beside the store file: written at the first failed steady sync, refuses every writable open
-    //! until the operator has verified the store and deleted it (a fresh fd never sees the lost writeback error).
+    //! <db_file>.SYNC_FAILED beside the store file: written at the first failed steady sync, refuses that store's
+    //! writable opens until the operator has verified the store and deleted it (a fresh fd never sees the lost
+    //! writeback error). Per file, so one store's marker never blocks another store in the same directory.
     static std::filesystem::path sync_marker_of(const std::filesystem::path& db_file) {
-        return db_file.parent_path() / "SYNC_FAILED";
+        std::filesystem::path marker = db_file;
+        marker += ".SYNC_FAILED";
+        return marker;
     }
     void write_sync_marker_(int rc) noexcept;
     std::filesystem::path sync_marker_;

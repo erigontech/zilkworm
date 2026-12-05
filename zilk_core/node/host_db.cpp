@@ -237,6 +237,7 @@ HostDb::Txn::Txn(Txn&& o) noexcept
     : txn_{o.txn_},
       read_only_{o.read_only_},
       overlay_{o.overlay_},
+      storage_cursor_{o.storage_cursor_},
       db_{o.db_},
       pending_owners_{std::move(o.pending_owners_)},
       pending_owner_index_{std::move(o.pending_owner_index_)},
@@ -254,6 +255,7 @@ HostDb::Txn::Txn(Txn&& o) noexcept
       arena_used_total_{o.arena_used_total_} {
     o.txn_ = nullptr;
     o.overlay_ = nullptr;
+    o.storage_cursor_ = nullptr;
     o.arena_cap_ = o.arena_used_ = o.arena_used_total_ = 0;
 }
 
@@ -279,8 +281,10 @@ HostDb::Txn& HostDb::Txn::operator=(Txn&& o) noexcept {
         arena_cap_ = o.arena_cap_;
         arena_used_ = o.arena_used_;
         arena_used_total_ = o.arena_used_total_;
+        storage_cursor_ = o.storage_cursor_;
         o.txn_ = nullptr;
         o.overlay_ = nullptr;
+        o.storage_cursor_ = nullptr;
         o.arena_cap_ = o.arena_used_ = o.arena_used_total_ = 0;
     }
     return *this;
@@ -311,6 +315,10 @@ void HostDb::Txn::abort() noexcept {
     if (txn_ != nullptr) {
         mdbx_txn_abort(txn_);
         txn_ = nullptr;
+    }
+    if (storage_cursor_ != nullptr) {
+        mdbx_cursor_close(storage_cursor_);  // legal after the transaction's end (mdbx.h)
+        storage_cursor_ = nullptr;
     }
     clear_pending_owners_();
     pending_extent_.clear();
@@ -371,6 +379,10 @@ Result<void> HostDb::Txn::commit() {
     }
     const int rc = mdbx_txn_commit(txn_);
     txn_ = nullptr;
+    if (storage_cursor_ != nullptr) {
+        mdbx_cursor_close(storage_cursor_);
+        storage_cursor_ = nullptr;
+    }
     if (rc != MDBX_SUCCESS) {
         clear_pending_owners_();
         if (seq != 0) (void)db_->region_->undo_last();
@@ -499,6 +511,14 @@ Result<std::unique_ptr<HostDb>> HostDb::open(const std::filesystem::path& path,
             sys_println("{\"db\":\"sync_failed_marker\",\"marker\":\"" + marker.string() +
                         "\",\"note\":\"a steady sync failed earlier: verify the store (state-root check), then delete the marker\"}");
             return std::unexpected(Error::kDbCorrupt);
+        }
+        // The bare pre-per-file name is not honoured; name it so the operator knows why it is inert.
+        std::error_code bec;
+        const std::filesystem::path bare = path.parent_path() / "SYNC_FAILED";
+        if (std::filesystem::exists(bare, bec)) {
+            sys_println("{\"db\":\"sync_failed_marker_old\",\"marker\":\"" + bare.string() +
+                        "\",\"note\":\"bare SYNC_FAILED is the retired name; the per-file marker " + marker.string() +
+                        " is the one that blocks\"}");
         }
         // A marker we cannot stat may be one we cannot see: refuse rather than open over an unknown sync loss.
         if (mec && mec != std::errc::no_such_file_or_directory) {
@@ -935,7 +955,7 @@ std::optional<AccountRow> HostDb::get_account(const Txn& t, const evmc::address&
 }
 
 std::optional<evmc::bytes32> HostDb::get_storage(const Txn& t, const evmc::address& a,
-                                                 const evmc::bytes32& slot) const {
+                                                 const evmc::bytes32& slot, bool touch) const {
     if (const auto* o = overlay_of(t)) {
         evmc::bytes32 held{};
         switch (o->storage(a, slot, held)) {
@@ -948,8 +968,11 @@ std::optional<evmc::bytes32> HostDb::get_storage(const Txn& t, const evmc::addre
     const AbsenceFilter* af = absent_.get();
     const bool filter_absent = af != nullptr && !af->probe_slot(a, slot);
     if (filter_absent && af->mode() == AbsenceFilter::Mode::kOn) return std::nullopt;
-    MDBX_cursor* c = nullptr;
-    if (mdbx_cursor_open(t.raw(), storage_, &c) != MDBX_SUCCESS) return std::nullopt;
+    MDBX_cursor*& c = t.storage_cursor_;
+    if (c == nullptr && mdbx_cursor_open(t.raw(), storage_, &c) != MDBX_SUCCESS) {
+        c = nullptr;
+        return std::nullopt;
+    }
     MDBX_val k = val(a.bytes, 20);
     uint8_t probe[32];
     std::memcpy(probe, slot.bytes, 32);
@@ -961,13 +984,14 @@ std::optional<evmc::bytes32> HostDb::get_storage(const Txn& t, const evmc::addre
     const ByteView dv = rc == MDBX_SUCCESS ? view(d) : ByteView{};
     const bool hit = dv.size() >= 32 && std::memcmp(dv.data(), slot.bytes, 32) == 0;
     if (filter_absent && hit) af->note_false_negative("slot", a, slot);
-    if (hit) page_touch(d.iov_base);  // --hot-warm: the warmed leaf page execution used
-    slot_touch(a, slot);  // a miss too: the seek landed on a leaf that must stay
-    if (!hit && dv.size() >= 32) slot_touch(a, dv.data());  // the row the seek landed on
+    if (touch) {
+        if (hit) page_touch(d.iov_base);  // --hot-warm: the warmed leaf page execution used
+        slot_touch(a, slot);  // a miss too: the seek landed on a leaf that must stay
+        if (!hit && dv.size() >= 32) slot_touch(a, dv.data());  // the row the seek landed on
+    }
     if (tr.armed()) tr.record(a.bytes, 20, slot.bytes, 32, (hit ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
               hit ? dv.size() : 0);
     if (hit) out = pad_left32(dv.substr(32));
-    mdbx_cursor_close(c);
     return out;
 }
 

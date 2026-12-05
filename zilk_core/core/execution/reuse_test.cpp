@@ -67,6 +67,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <unordered_set>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -80,6 +81,7 @@
 #include <zilk_core/core/chain/config.hpp>
 #include <zilk_core/core/common/empty_hashes.hpp>
 #include <zilk_core/core/common/util.hpp>
+#include <zilk_core/core/execution/capture_check.hpp>
 #include <zilk_core/core/execution/processor.hpp>
 #include <zilk_core/core/execution/respec.hpp>
 #include <zilk_core/core/execution/soak_seed.hpp>
@@ -357,10 +359,18 @@ class HidingBackend final : public zilkworm::HostBackend {
 };
 
 //! What an execution asked its backend for: the witness it leaves.
+struct AddrSlotHash {
+    size_t operator()(const std::pair<address, bytes32>& k) const noexcept {
+        const size_t h1 = std::hash<address>{}(k.first);
+        const size_t h2 = std::hash<bytes32>{}(k.second);
+        return h1 ^ (h2 + 0x9e3779b97f4a7c15ull + (h1 << 6) + (h1 >> 2));
+    }
+};
+
 struct ReadSet final : zilkworm::WitnessSink {
     std::set<address> accounts;  // present
     std::set<address> absent;    // asked for, not there
-    std::set<std::pair<address, bytes32>> slots;
+    std::unordered_set<std::pair<address, bytes32>, AddrSlotHash> slots;  // O(1) note_storage (first-write-wins)
     std::set<bytes32> codes;  // by code hash
 
     void note_account(const address& a, const zilkworm::Account&) noexcept override { accounts.insert(a); }
@@ -687,6 +697,7 @@ struct Pass {
     bool per_field{false};      // --reuse-per-field
     std::function<void(Captures&)> tamper;  // the self-tests break a capture here
     bool meter{true};           // ReuseTable::serial_meter
+    bool meas{true};            // ReuseTable::meas (--log-detail): the meter figures' own gate
     bool keep_captures{false};  // the verdict holds the captures (after `tamper`), to compute what a case expects
     Round2 respec{Round2::kNone};  // the re-speculation: the version map predicts, threads make second captures
     unsigned respec_threads{3};
@@ -920,6 +931,7 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
             }
         }
         table->per_field = passes[p].per_field;
+        table->meas = passes[p].meas;
         // The re-speculation: the plan before the serial pass, the second captures made by threads of their own, before it
         // (every one of them is there when the serial pass looks) or beside it (it takes what is). With the third round,
         // the same threads go on to it once the second has drained them: the candidates -- the transactions whose second
@@ -2596,6 +2608,102 @@ TEST_CASE("Respec: the token contract the chain cases use moves balances", "[exe
     }
     CHECK(plain.env->state().read_storage(kToken, slot_of_balance(recipient)) == word(5 + 10 + 11 + 12));
     CHECK(plain.env->state().read_storage(kToken, slot_of_balance(addr_of(100))) == word(kStartBalance - 10));
+}
+
+TEST_CASE("The re-exec classes: a slot conflict is R", "[execution][reuse][directed][meter]") {
+    // The classes of M2 (counters only): R a failed check that is not the sender's nonce,
+    // gap1 the failed observation IS the sender's nonce (the capture's nonce is behind
+    // because the same sender's previous transaction wrote it -- the chain gap), "none"
+    // `missing`, L the awaited mark (unit-tested below). The gap1 end-to-end is not
+    // reproducible in this rig: its speculate() validates every transaction against the
+    // parent's account nonce, so the second tx of a chain gets no capture at all (it lands
+    // in `missing`), while the node's pre_validate_transaction admits it and the serial
+    // pass finds the nonce behind -- the classifier test below pins that path.
+    const address hot = addr_of(200);
+    const Scenario sc = token_block(2, {hot});  // the second capture reads the recipient's pre-payment balance
+    const auto& st = check(sc, Pass{.per_field = true}).stats;
+    INFO(conflicts_of(st));
+    CHECK(st.conflict == 1);
+    CHECK(st.reexec_r == 1);
+    CHECK(st.reexec_gap1 == 0);
+    CHECK(st.reexec_l == 0);
+    CHECK(st.missing == 0);
+    // The classes are meter figures: nothing is counted with the flag's gate off.
+    const auto& st_off = check(sc, Pass{.per_field = true, .meas = false}).stats;
+    INFO(conflicts_of(st_off));
+    CHECK(st_off.conflict == 1);
+    CHECK(st_off.reexec_r == 0);
+    CHECK(st_off.reexec_gap1 == 0);
+    CHECK(st_off.reexec_l == 0);
+}
+
+TEST_CASE("The awaited mark and the race sums: note_race_tx", "[execution][reuse][meter]") {
+    // The awaited set (the re-exec class L's, and race_tx_start_us's): the serial side marks
+    // the transactions whose capture a race wait produced, and the last one's run start and
+    // gas travel with the sums. The run's absent reads ride the same Meas.
+    ReuseTable table{4, Mode::kApply};
+    table.meas = true;
+    auto& cap = table.slot(2);
+    cap.meas.wall_ns = 2'000'000;
+    cap.meas.cpu_ns = 1'000'000;
+    cap.meas.t0_ns = 1'234'567;
+    cap.meas.majflt = 3;
+    cap.meas.db_n = 5;
+    cap.meas.db_us = 400;
+    cap.meas.absent_acc = 2;
+    cap.meas.absent_slot = 1;
+    cap.gas_used = 21'000;
+    table.note_race_tx(2, cap, 63'000);
+    CHECK(table.awaited(2));
+    CHECK_FALSE(table.awaited(1));
+    CHECK(table.race_tx.n == 1);
+    CHECK(table.race_tx.wall_us == 2'000);
+    CHECK(table.race_tx.cpu_us == 1'000);
+    CHECK(table.race_tx.majflt == 3);
+    CHECK(table.race_tx.db_n == 5);
+    CHECK(table.race_tx.db_us == 400);
+    CHECK(table.race_tx.absent_acc == 2);
+    CHECK(table.race_tx.absent_slot == 1);
+    CHECK(table.race_tx.last_t0_ns == 1'234'567);
+    CHECK(table.race_tx.last_gas == 63'000);
+    CHECK(table.race_tx.last_gas_used == 21'000);
+    // A second wait, on a later transaction: the awaited marks accumulate, the last start and gas move.
+    auto& cap1 = table.slot(1);
+    cap1.meas.t0_ns = 9'999'999;
+    cap1.meas.absent_acc = 1;
+    cap1.gas_used = 40'000;
+    table.note_race_tx(1, cap1, 80'000);
+    CHECK(table.awaited(1));
+    CHECK(table.race_tx.n == 2);
+    CHECK(table.race_tx.absent_acc == 3);
+    CHECK(table.race_tx.last_t0_ns == 9'999'999);
+    CHECK(table.race_tx.last_gas == 80'000);
+    CHECK(table.race_tx.last_gas_used == 40'000);
+    // Nothing is marked with the meter off -- the flag's own gate.
+    ReuseTable off{4, Mode::kApply};
+    off.note_race_tx(2, off.slot(2), 21'000);
+    CHECK_FALSE(off.awaited(2));
+    CHECK(off.race_tx.n == 0);
+    CHECK(off.race_tx.last_gas == 0);
+}
+
+TEST_CASE("The nonce-gap classifier reads the check's why", "[execution][reuse][directed]") {
+    // capture_nonce_gap: the why the check builds ("A:<addr-hex>:<field>") names the
+    // transaction's sender and its nonce, "nonce" or "nonce0"; anything else is not a gap.
+    Transaction txn;
+    txn.set_sender(addr_of(7));
+    const std::string sender_hex = silkworm::to_hex(ByteView{txn.sender()->bytes, 20});
+    CHECK(capture_nonce_gap("A:" + sender_hex + ":nonce", txn));
+    CHECK(capture_nonce_gap("A:" + sender_hex + ":nonce0", txn));
+    CHECK_FALSE(capture_nonce_gap("A:" + sender_hex + ":balance", txn));
+    CHECK_FALSE(capture_nonce_gap("A:" + sender_hex + ":exists", txn));
+    CHECK_FALSE(capture_nonce_gap("S:" + sender_hex + ":slot", txn));
+    Transaction other;
+    other.set_sender(addr_of(8));
+    CHECK_FALSE(capture_nonce_gap("A:" + silkworm::to_hex(ByteView{other.sender()->bytes, 20}) + ":nonce", txn));
+    CHECK_FALSE(capture_nonce_gap("", txn));
+    CHECK_FALSE(capture_nonce_gap("A:", txn));
+    CHECK_FALSE(capture_nonce_gap("A:" + sender_hex.substr(0, 39) + ":nonce", txn));  // a short address
 }
 
 TEST_CASE("Respec: a chain of transfers to one hot balance, and the links the second round resolves", "[execution][respec][directed]") {
@@ -4459,4 +4567,121 @@ TEST_CASE("Reuse: --spec-race-serial: a real worker races the pass; whoever wins
     }
     INFO("won by the pass " << ser << ", by the worker " << wkr);
     CHECK(ser + wkr == 12);
+}
+
+// ---- [.][rebase-bench]: where the ser_rebase lap goes -----------------------------------------
+//
+// The lap (use_capture, processor.cpp) covers the check's tail, commit_probe_journal() and
+// rebased_diff(). This case times rebased_diff() alone on the token rig's real captures -- the
+// copy, the index+scan and the read_account loop inside it split out -- beside the meter's lap
+// for the same pass. Hidden: numbers only, the assertions pin the setup.
+
+TEST_CASE("Rebase bench: rebased_diff's share of the ser_rebase lap", "[.][rebase-bench]") {
+    // addr_of is one byte: the 240 senders get their own two-byte space, the 240 recipients are
+    // distinct, so every capture holds and is applied (a per-capture lap each).
+    const auto sender_of = [](size_t i) {
+        address a{};
+        a.bytes[0] = 0x10;
+        a.bytes[17] = static_cast<uint8_t>(i >> 8);
+        a.bytes[18] = static_cast<uint8_t>(i & 0xff);
+        a.bytes[19] = 0xAB;
+        return a;
+    };
+    std::vector<address> recipients;
+    for (size_t i = 0; i < 240; ++i) recipients.push_back(addr_of(static_cast<uint8_t>(i)));
+    Scenario sc;
+    sc.name = "rebase bench: 240 token transfers, 240 recipients";
+    sc.coinbase = addr_of(2);
+    sc.parent[sc.coinbase] = eoa(1'000'000);
+    Acct token = contract(token_code());
+    for (const address& r : recipients) token.storage[slot_of_balance(r)] = word(5);
+    for (size_t i = 0; i < recipients.size(); ++i) {
+        token.storage[slot_of_balance(sender_of(i))] = word(kStartBalance);
+        sc.parent[sender_of(i)] = eoa(rich());
+    }
+    sc.parent[kToken] = std::move(token);
+    for (size_t i = 0; i < recipients.size(); ++i) {
+        sc.add({.from = sender_of(i), .to = kToken, .data = transfer_data(recipients[i], 10 + i),
+                .gas_limit = 200'000, .worker = i});
+    }
+    const Verdict v = check(sc, Pass{.keep_captures = true});
+    if (!v.problems.empty()) std::printf("rebase-bench: problems %s\n", v.problems.c_str());
+    REQUIRE(v.problems.empty());
+    const SerialStats& s = v.ser;
+    const SerialStats::Phase& rb = s[SerialStats::kRebase];
+    REQUIRE(rb.n > 0);
+    REQUIRE(v.caps.size() == sc.txs.size());
+
+    size_t caps_n = 0, acc_n = 0, mod_n = 0, slot_n = 0;
+    for (const auto& c : v.caps) {
+        if (!c) continue;
+        ++caps_n;
+        acc_n += c->accounts.size();
+        mod_n += c->diff.modified_accounts.size();
+        for (const auto& m : c->diff.modified_accounts) slot_n += m.modified_storage.size();
+    }
+    std::printf(
+        "rebase-bench: caps %zu, kRebase n %u ns %llu = %llu ns/cap; accounts/cap %zu, modified/cap %zu, slots/cap %zu\n",
+        caps_n, rb.n, static_cast<unsigned long long>(rb.ns),
+        static_cast<unsigned long long>(rb.ns / rb.n), acc_n / caps_n, mod_n / caps_n, slot_n / caps_n);
+
+    const MemBackend backend{sc.parent};
+    const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
+    REQUIRE(rules != nullptr);
+    Run plain = run_block(backend, make_block(sc, Seal{}), *rules, nullptr);
+    REQUIRE(ran_every_transaction(plain.err));
+    const Block block = make_block(sc, seal_of(plain.receipts));
+    Env env{backend};
+    ExecutionProcessor proc{block, *rules, env.state(), silkworm::kMainnetConfig};
+
+    using clock = std::chrono::steady_clock;
+    constexpr int kReps = 20, kCompReps = 50;
+    uint64_t sink = 0, full_ns = 0, copy_ns = 0, index_ns = 0, reads_ns = 0;
+    for (const auto& c : v.caps) {
+        if (!c) continue;
+        const TxCapture& cap = *c;
+        auto t0 = clock::now();
+        for (int rep = 0; rep < kReps; ++rep) {
+            auto d = proc.rebased_diff(cap);
+            sink += d.modified_accounts.size();
+        }
+        full_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - t0).count()) / kReps;
+        t0 = clock::now();
+        for (int rep = 0; rep < kCompReps; ++rep) {
+            evmone::state::StateDiff d = cap.diff;
+            sink += d.modified_accounts.size();
+        }
+        copy_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - t0).count()) / kCompReps;
+        t0 = clock::now();
+        for (int rep = 0; rep < kCompReps; ++rep) {
+            const silkworm::DiffIndex modified{cap.diff.modified_accounts};
+            std::vector<const TxCapture::AccountRead*> first(cap.diff.modified_accounts.size(), nullptr);
+            for (const auto& rd : cap.accounts) {
+                const auto* m = modified.find(rd.addr);
+                if (m == nullptr) continue;
+                if (first[modified.position(m)] == nullptr) first[modified.position(m)] = &rd;
+            }
+            sink += first.size();
+        }
+        index_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - t0).count()) / kCompReps;
+        t0 = clock::now();
+        for (int rep = 0; rep < kCompReps; ++rep) {
+            for (const auto& m : cap.diff.modified_accounts) {
+                const auto* pa = env.state().read_account(m.addr);
+                sink += pa != nullptr ? 1 : 0;
+            }
+        }
+        reads_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - t0).count()) / kCompReps;
+        env.state().apply_state_diff(proc.rebased_diff(cap));
+    }
+    const uint64_t per_cap = rb.ns / rb.n;
+    std::printf(
+        "rebase-bench: rebased_diff %llu ns/cap = copy %llu + index/scan %llu + read_account %llu; lap %llu ns/cap, rest of the lap %llu ns/cap (%.0f%%)\n",
+        static_cast<unsigned long long>(full_ns / caps_n), static_cast<unsigned long long>(copy_ns / caps_n),
+        static_cast<unsigned long long>(index_ns / caps_n), static_cast<unsigned long long>(reads_ns / caps_n),
+        static_cast<unsigned long long>(per_cap),
+        static_cast<unsigned long long>(per_cap > full_ns / caps_n ? per_cap - full_ns / caps_n : 0),
+        per_cap ? 100.0 * (per_cap > full_ns / caps_n ? per_cap - full_ns / caps_n : 0) / per_cap : 0.0);
+    CHECK(sink > 0);
+    SUCCEED();
 }
