@@ -184,6 +184,20 @@ Event fields (version 1): `v`, `ts`, `stage`, `status`, `backend`. Range lines a
 | Witness window passed | `loop warning` naming `reset_anchor.sh` |
 | SIGTERM or SIGINT | The driver is terminated, `loop stopped` is written, exit 0 |
 
+## Test mode allows gaps (`--mode test`)
+
+`--mode strict` (the default) is everything above. `--mode test` is for demos at the head, where it does not matter which blocks get proved.
+
+| Case | Behaviour |
+|---|---|
+| Start, including a restart | `deployment.json` is moved to `live/old/` and a fresh contract is anchored at the head minus the settle depth; no old range is resumed |
+| Proven lag above `--test-max-lag` (default 30 blocks) | The open job is killed, the pending range and cached blocks are dropped, `deployment.json` is moved aside and a fresh contract is anchored at the head. Not checked for `test-max-lag x blockTime` seconds after an anchor |
+| Block, range or settle failure, dropped range, halted settlement | The failure events are written as usual, then the same jump; nothing is retried |
+| After each jump | One `loop skipped` event: `from`, `to` (the blocks left without a proof, up to the new anchor), `blocks`, `reason`, `anchor`, `contract`, `oldContract`, `jumps`; `from` and `to` are absent when no block was left out |
+| Events and status | Every event carries `"mode": "test"`; `status.json` adds `mode`, `testMaxLag`, `jumps`, and `state` is `anchoring` while a new contract is deployed. Strict mode writes neither |
+| Settlement | Local anvil only: `--settle-chain` other than `anvil` and a non-loopback `--anvil-rpc` are refused |
+| Server side | An abandoned range job is never deleted; the server drops it after `--range-client-ttl-s`, so run the server with a short TTL (60 s) in test mode |
+
 ## Behind means the lag is large or growing
 
 | Signal | Rule |

@@ -1150,5 +1150,140 @@ class DeploymentRecordTest(ZiskBase):
         self.assertEqual((d["verifier"], d["verifierKind"]), ("0x" + "55" * 20, "mock"))
 
 
+class TestModeTest(ZiskBase):
+    """--mode test: starts at the head, skips failures, jumps to the head past --test-max-lag."""
+    def tloop(self, *extra, driver=None):
+        argv = self.argv("--mode", "test", "--test-max-lag", "30", *extra, backend="mock")
+        if driver:
+            argv += ["--driver", str(driver)]
+        loop = self.loop(argv)
+        loop.leaf_vk = loop.root_c = loop.recurser_vk = "0x" + "01" * 32
+        loop.deployed = []
+
+        def deploy_forge(anchor, ahash, aroot):
+            rv = "0x%040x" % (0x100 + len(loop.deployed))
+            loop.deployed.append((anchor, rv))
+            return rv, "0x" + "55" * 20, "mock", {}
+        loop.deploy_forge = deploy_forge
+
+        def read_terminal():
+            loop.terminal = loop.deployed[-1][0] if loop.deployed else None
+            loop.terminal_hash = None if loop.terminal is None else "0x%064x" % loop.terminal
+            loop.last_terminal_read = 0
+            return loop.terminal
+        loop.read_terminal = read_terminal
+        return loop
+
+    def head(self, loop, n):
+        loop.tip = n
+        loop.head_history.append((n - 2, "0x%064x" % (n - 2), "0x" + "bb" * 32))
+
+    def anchor(self, loop, n):
+        self.head(loop, n)
+        self.assertTrue(loop.reanchor())
+        loop.anchored_at = 0
+
+    def test_refuses_public_settlement_and_remote_anvil(self):
+        self.assertIn("settles only on the local anvil", self.refused(self.zisk_argv(
+            "--mode", "test", "--settle-chain", "sepolia")))
+        self.assertIn("loopback --anvil-rpc", self.refused(self.argv(
+            "--mode", "test", "--anvil-rpc", "http://10.0.0.5:8545", backend="mock")))
+        self.assertIn("at least 1", self.refused(self.argv("--mode", "test", "--test-max-lag", "0", backend="mock")))
+        self.assertEqual(z6m_live.parse_args(self.argv(backend="mock")).mode, "strict")
+
+    def test_events_carry_the_mode_only_in_test_mode(self):
+        loop = self.tloop()
+        loop.loop_event("started")
+        strict = self.loop(self.argv(backend="mock"))
+        strict.loop_event("started")
+        lines = [json.loads(l) for l in (loop.live / "events.jsonl").read_text().splitlines()]
+        self.assertEqual(lines[0]["mode"], "test")
+        self.assertNotIn("mode", lines[1])
+
+    def test_lag_jump_reanchors_a_fresh_contract_and_records_the_gap(self):
+        loop = self.tloop()
+        self.anchor(loop, 52)
+        self.assertEqual((loop.terminal, loop.rv), (50, "0x%040x" % 0x100))
+        first = json.loads((loop.live / "deployment.json").read_text())["rangeVerifier"]
+        for n in range(51, 61):
+            loop.blocks[n] = {"hash": "0x%064x" % n, "parentHash": "0x%064x" % (n - 1), "provenAt": 0}
+        loop.check_reorgs()
+        self.assertEqual(loop.proven_head, 60)
+        loop.tip = 90
+        loop.check_lag(1e9)
+        self.assertFalse(loop.need_anchor)
+        loop.tip = 91
+        loop.check_lag(1e9)
+        self.assertTrue(loop.need_anchor)
+        self.assertEqual((loop.terminal, loop.rv, loop.blocks, loop.jumps), (None, None, {}, 1))
+        self.assertTrue(list((loop.live / "old").glob("deployment.*.json")))
+        loop.next_job(1e9)
+        loop.state = "proving"
+        self.assertEqual(loop.compute_state(), "anchoring")
+        self.anchor(loop, 100)
+        self.assertEqual((loop.terminal, loop.proven_head), (98, 98))
+        second = json.loads((loop.live / "deployment.json").read_text())
+        self.assertNotEqual(second["rangeVerifier"], first)
+        self.assertEqual(second["anchor"]["number"], 98)
+        sk = [e for e in loop.emitted if e["status"] == "skipped"]
+        self.assertEqual(len(sk), 1)
+        self.assertEqual((sk[0]["from"], sk[0]["to"], sk[0]["blocks"], sk[0]["oldContract"]), (61, 98, 38, first))
+
+    def test_no_lag_jump_during_the_grace_after_an_anchor(self):
+        loop = self.tloop()
+        self.anchor(loop, 52)
+        loop.anchored_at = 1000.0
+        loop.tip = 200
+        loop.check_lag(1000.0 + 30 * 5.0 - 1)
+        self.assertFalse(loop.need_anchor)
+        loop.check_lag(1000.0 + 30 * 5.0)
+        self.assertTrue(loop.need_anchor)
+
+    def test_failed_range_from_the_fake_driver_is_skipped_not_retried(self):
+        drv = self.dir / "fake_driver.sh"
+        drv.write_text("#!/usr/bin/env bash\necho 'error: fake prover failed' >&2\nexit 1\n")
+        drv.chmod(0o755)
+        loop = self.tloop(driver=drv)
+        self.anchor(loop, 52)
+        loop.start_job("range", 51, 60)
+        loop.job.proc.wait(10)
+        loop.check_job()
+        self.assertTrue(loop.need_anchor)
+        self.assertEqual(loop.retry_at, {})
+        failed = [e for e in loop.emitted if e["stage"] == "range" and e["status"] == "failed"]
+        self.assertEqual(len(failed), 1)
+        self.anchor(loop, 70)
+        sk = [e for e in loop.emitted if e["status"] == "skipped"][-1]
+        self.assertEqual((sk["from"], sk["to"]), (51, 68))
+        self.assertIn("failed", sk["reason"])
+
+    def test_strict_failure_still_retries(self):
+        loop = self.loop(self.argv(backend="mock"))
+        job = z6m_live.Job("range", 51, 60, 1, loop.store)
+        job.log = self.dir / "none.log"
+        loop.fail_job(job, 1, error="boom")
+        self.assertIn(("range", 51), loop.retry_at)
+        self.assertFalse(loop.need_anchor)
+
+    def test_halt_and_drop_jump_instead_of_stopping(self):
+        loop = self.tloop()
+        self.anchor(loop, 52)
+        loop.halt("contract terminal conflict")
+        self.assertFalse(loop.halted)
+        self.assertTrue(loop.need_anchor)
+        self.anchor(loop, 60)
+        job = z6m_live.Job("range", 59, 68, 1, loop.store)
+        loop.drop_range(job, "terminal moved")
+        self.assertTrue(loop.need_anchor)
+
+    def test_restart_does_not_resume_the_old_deployment(self):
+        loop = self.tloop()
+        (loop.live / "deployment.json").write_text(json.dumps({"chainId": 31337, "rangeVerifier": "0x" + "11" * 20}))
+        loop.retire_deployment()
+        self.assertFalse((loop.live / "deployment.json").exists())
+        self.anchor(loop, 52)
+        self.assertEqual(loop.rv, "0x%040x" % 0x100)
+
+
 if __name__ == "__main__":
     unittest.main()

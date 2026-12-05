@@ -247,6 +247,11 @@ class Loop:
         self.ck_roots = collections.OrderedDict()
         self.terminal_root = None
         self.settle = None
+        self.test = a.mode == "test"
+        self.jumps = 0
+        self.need_anchor = False
+        self.jump_info = None
+        self.anchored_at = None
         if a.settle_chain != "anvil":
             self.settle = settle_poster.SettlePoster(
                 a.settle_chain_cfg, a.settle_rpc, a.settle_contract, a.poster_key_file,
@@ -261,6 +266,8 @@ class Loop:
     # ---- events and status ----
     def emit(self, stage, status, rg=None, **kw):
         e = {"v": 1, "ts": iso(), "stage": stage, "status": status, "backend": self.a.backend}
+        if self.test:
+            e["mode"] = "test"
         if rg is not None:
             e.update(range=rg.name, **{"from": rg.f, "to": rg.t}, attempt=rg.attempt)
             if rg.kind == "range":
@@ -329,6 +336,8 @@ class Loop:
              "perBlockMs": None if pb is None else round(pb),
              "chainBlockTimeS": None if self.block_time is None else round(self.block_time, 3),
              "behind": self.behind, "behindReason": self.behind_reason, "lastError": self.last_error}
+        if self.test:
+            s.update(mode="test", testMaxLag=a.test_max_lag, jumps=self.jumps)
         atomic_write(str(self.live / "status.json"), json.dumps(s))
 
     def read_hardware(self):
@@ -346,6 +355,8 @@ class Loop:
     def compute_state(self):
         if self.state in ("error", "starting"):
             return self.state
+        if self.need_anchor:
+            return "anchoring"
         if self.halted:
             return "settle_halted"
         src_ok = {"node": self.node_ok, "rpc": self.erigon_ok, "dir": True, "dump": self.dump_ok}[self.a.witness_source]
@@ -538,8 +549,9 @@ class Loop:
         while self.lag_samples and self.lag_samples[0][0] < now - 600:
             self.lag_samples.popleft()
         reasons = []
-        if pl > 6:
-            reasons.append("proven lag %d blocks exceeds 6" % pl)
+        most = a.test_max_lag if self.test else 6
+        if pl > most:
+            reasons.append("proven lag %d blocks exceeds %d" % (pl, most))
         bt = self.block_time or 5.0
         limit = a.settle_depth + 4 * a.range_size + math.ceil(a.settle_max_wait_s / bt)
         if not self.halted and sl > limit:
@@ -1343,6 +1355,8 @@ class Loop:
                    for m in range(t, self.tip + 1))
 
     def halt(self, reason):
+        if self.test:
+            return self.jump("settlement halted: %s" % reason)
         self.halted, self.halt_reason = True, reason
         self.save_breaker()
         self.loop_event("warning", message="settlement halted: %s. Tip proving continues; on anvil recover with reset_anchor.sh, on a public chain deploy a new contract" % reason)
@@ -1484,10 +1498,74 @@ class Loop:
             self.last_error = "%s %s: %s" % (job.name, stage, err)
             if "null_result" in err or "outside" in err:
                 self.rate_warn("window", "range %s fell out of the witness window (%s); run reset_anchor.sh (runbook)" % (job.name, err))
+        if self.test:
+            return self.jump("%s %s failed: %s" % (job.kind, job.name, err))
         self.retry_at[key] = time.time() + wait
+
+    # ---- test mode: gaps allowed ----
+    def retire_deployment(self):
+        dep = self.live / "deployment.json"
+        if dep.exists():
+            old = self.live / "old"
+            old.mkdir(exist_ok=True)
+            os.replace(dep, old / ("deployment.%s.json" % iso().replace(":", "")))
+
+    def jump(self, reason):
+        """Drops the open work and re-anchors a fresh contract at the head."""
+        if self.need_anchor:
+            return
+        self.kill_job()
+        self.job = None
+        self.jump_info = {"reason": reason, "provenHead": self.proven_head, "settledTerminal": self.terminal,
+                          "oldContract": self.rv}
+        self.pending = self.prefeed = None
+        self.blocks.clear()
+        self.attempts.clear()
+        self.retry_at.clear()
+        self.halted, self.halt_reason, self.revert_streak, self.settle_bumps = False, "", 0, 0
+        self.terminal = self.terminal_hash = self.terminal_root = self.proven_head = None
+        self.rv = self.verifier = self.verifier_kind = None
+        self.retire_deployment()
+        self.jumps += 1
+        self.need_anchor = True
+
+    def reanchor(self):
+        try:
+            self.ensure_deployment()
+            self.read_terminal()
+        except Fatal as ex:
+            self.last_error = str(ex)
+            self.rate_warn("anchor", "test mode: re-anchor failed: %s" % ex, every=60)
+            return False
+        except Exception as ex:
+            self.last_error = str(ex)
+            return False
+        self.need_anchor, self.last_error = False, None
+        self.proven_head, self.anchored_at = self.terminal, time.time()
+        info, self.jump_info = self.jump_info, None
+        if info:
+            last = info["provenHead"] if info["provenHead"] is not None else info["settledTerminal"]
+            f = None if last is None else last + 1
+            gap = f is not None and f <= self.terminal
+            self.loop_event("skipped", reason=info["reason"], blocks=self.terminal - f + 1 if gap else 0,
+                            anchor=self.terminal, contract=self.rv, oldContract=info["oldContract"], jumps=self.jumps,
+                            message="test mode: %s; re-anchored at %d" % (info["reason"], self.terminal),
+                            **({"from": f, "to": self.terminal} if gap else {}))
+        return True
+
+    def check_lag(self, now):
+        if self.tip is None or self.proven_head is None or self.need_anchor:
+            return
+        if self.anchored_at and now - self.anchored_at < self.a.test_max_lag * (self.block_time or 5.0):
+            return
+        lag = self.tip - self.proven_head
+        if lag > self.a.test_max_lag:
+            self.jump("proven lag %d blocks exceeds %d" % (lag, self.a.test_max_lag))
 
     # ---- settlement ----
     def drop_range(self, job, message):
+        if self.test:
+            return self.jump("range %s dropped: %s" % (job.name, message))
         self.pending = None
         self.retry_at.pop(("range", job.f), None)
         self.loop_event("warning", message="range %s dropped before settling: %s" % (job.name, message))
@@ -1677,6 +1755,8 @@ class Loop:
             self.a.witness_source, self.a.backend), elfSha256=self.elf_sha)
         threading.Thread(target=self.head_poller, daemon=True).start()
         threading.Thread(target=self.heartbeat, daemon=True).start()
+        if self.test:
+            self.retire_deployment()
         deployed = False
         while not self.stop and not deployed:
             try:
@@ -1696,10 +1776,16 @@ class Loop:
         self.state = "proving"
         self.last_error = None
         self.proven_head = self.terminal
-        self.loop_event("started", message="resumed at terminal %d on %s" % (self.terminal, self.rv))
+        self.anchored_at = time.time()
+        self.loop_event("started", message="%s at terminal %d on %s" % (
+            "test mode (gaps allowed): anchored" if self.test else "resumed", self.terminal, self.rv))
         while not self.stop:
             now = time.time()
-            if now - self.last_terminal_read > 15 and self.job is None:
+            if self.need_anchor:
+                if not self.reanchor():
+                    self.sleep(3)
+                    continue
+            if now - self.last_terminal_read > 15 and self.job is None and self.rv:
                 try:
                     self.read_terminal()
                     self.set_anvil(True)
@@ -1714,6 +1800,8 @@ class Loop:
                 if self.job:
                     self.check_job()
                 self.check_reorgs()
+                if self.test:
+                    self.check_lag(now)
                 if self.job is None:
                     self.next_job(now)
                     if now - self.last_housekeeping > 60:
@@ -1930,6 +2018,9 @@ def parse_args(argv):
                    help="also stop with low_balance below this many estimated submits")
     p.add_argument("--settle-receipt-timeout-s", type=int, default=180, help="wait per tx before a fee bump")
     p.add_argument("--settle-max-bumps", type=int, default=3)
+    p.add_argument("--mode", choices=("strict", "test"), default="strict",
+                   help="test: start at the head, skip failures and jump to the head past --test-max-lag; local anvil only")
+    p.add_argument("--test-max-lag", type=int, default=30, help="test mode: proven lag in blocks that triggers a jump")
     pre, _ = p.parse_known_args(argv)
     if pre.config:
         with open(pre.config) as f:
@@ -2018,6 +2109,13 @@ def parse_args(argv):
         p.error("--range-size must be at least 1")
     if a.range_job and not a.prover_url:
         p.error("--range-job needs --backend zisk and --prover-url")
+    if a.mode == "test":
+        if a.settle_chain != "anvil":
+            p.error("--mode test settles only on the local anvil; refusing --settle-chain %s" % a.settle_chain)
+        if not is_loopback_host(urlparse(a.anvil_rpc).hostname or ""):
+            p.error("--mode test needs a loopback --anvil-rpc, got %s" % a.anvil_rpc)
+        if a.test_max_lag < 1:
+            p.error("--test-max-lag must be at least 1")
     a.settle_chain_cfg = None
     if a.settle_chain != "anvil":
         try:
