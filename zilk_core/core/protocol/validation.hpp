@@ -134,6 +134,10 @@ enum class [[nodiscard]] ValidationResult : int {
     // Rollup0 (EEZ) block rules
     kEezWithdrawals,        // block carries withdrawals
     kEezParentBeaconRoot,   // parent beacon block root is not zero
+    kEezGroup,              // native delivery outside a [load, user] or incoming group
+    kEezReservedSender,     // ordinary transaction from the system address
+    kEezNativeGas,          // native gas limit differs from its position's budget
+    kEezMintOverflow,       // minted value overflows the system balance
 #endif
 };
 

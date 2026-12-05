@@ -13,6 +13,20 @@ namespace silkworm::protocol::eez {
 //! Rollup0 blocks carry no withdrawals and a zero parent beacon root
 ValidationResult check_block(const Block& block) noexcept;
 
+//! Tracks the `[load, user]` pairs of native deliveries across a block
+class GroupCursor {
+  public:
+    ValidationResult next(const Transaction& txn) noexcept;
+    ValidationResult finish() const noexcept;
+
+  private:
+    bool awaiting_user_{false};
+};
+
+//! State-dependent checks of one transaction at its position in the block
+ValidationResult validate_transaction(const Transaction& txn, const ::zilkworm::ActiveState& state, uint64_t available_gas,
+                                      uint64_t block_gas_limit, uint64_t cumulative_gas_used) noexcept;
+
 }  // namespace silkworm::protocol::eez
 
 #endif

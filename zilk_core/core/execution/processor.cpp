@@ -649,6 +649,9 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         ~TraceOff() { t = nullptr; }
     } trace_off{trace_};
 #endif
+#ifdef Z6M_EEZ
+    protocol::eez::GroupCursor eez_groups;
+#endif
     for (const auto& txn : block_.transactions) {
         if (rev >= EVMC_AMSTERDAM) {
             // EIP-8037 "Transaction validation" rule 2: per-dimension worst-case
@@ -665,7 +668,22 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         // per-dimension check above, so the per-tx budget is the whole block.
         const uint64_t gas_available =
             rev >= EVMC_AMSTERDAM ? block_.header.gas_limit : available_gas();
+#ifdef Z6M_EEZ
+        ValidationResult err;
+        if (config_.eez) [[unlikely]] {
+            err = eez_groups.next(txn);
+            if (err == ValidationResult::kOk) {
+                err = protocol::eez::validate_transaction(txn, direct_, gas_available, block_.header.gas_limit,
+                                                          cumulative_gas_used_);
+            }
+        } else if (txn.type == TransactionType::kEezSystem) [[unlikely]] {
+            err = ValidationResult::kUnsupportedTransactionType;
+        } else {
+            err = protocol::validate_transaction(txn, direct_, gas_available);
+        }
+#else
         const ValidationResult err{protocol::validate_transaction(txn, direct_, gas_available)};
+#endif
         if (err != ValidationResult::kOk) {
             return err;
         }
@@ -894,6 +912,11 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
 #ifdef HOST_EXEC
     lap.finish(SerialStats::kLoop);
     trace_ = nullptr;
+#endif
+#ifdef Z6M_EEZ
+    if (config_.eez) [[unlikely]] {
+        if (const auto err{eez_groups.finish()}; err != ValidationResult::kOk) return err;
+    }
 #endif
 
     direct_.clear_touched();
