@@ -8,12 +8,18 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include <zilk_core/core/common/util.hpp>
+#include <zilk_core/core/common_zz/data_byte_count.hpp>
+#include <zilk_core/core/protocol/intrinsic_gas.hpp>
+#include <zilk_core/core/types/address.hpp>
 #include <zilk_core/node/fill_warm.hpp>
 #include <zilk_core/node/fork_test_util.hpp>
 #include <zilk_core/node/host_db.hpp>
@@ -55,6 +61,153 @@ FillWarm::Config cfg_with(const std::filesystem::path& cursor = {}) {
     return c;
 }
 
+// ---- a branch whose blocks execute contract code -------------------------------------------------
+//
+// bal_recorder_test's init contract: SSTORE(1,2), then returns a 4-byte runtime
+// (PUSH1 1, SLOAD, STOP) that a call executes. Gas per transaction is known
+// ahead, so a block seals with a probe for the root.
+
+const Bytes kInitCode = *silkworm::from_hex("6002600155636001540060005260046" "01cf3");
+constexpr uint64_t kInitExecGas = 22'124 + 4 * 200;
+constexpr uint64_t kCallGas = 21'000 + 3 + 2'100;
+
+uint64_t deploy_gas(const silkworm::Transaction& t) {
+    return static_cast<uint64_t>(silkworm::protocol::intrinsic_gas(
+               t, EVMC_CANCUN, zilkworm::count_nonzero_bytes(t.data))) + kInitExecGas;
+}
+
+silkworm::Transaction code_tx(const Signer& from, uint64_t nonce, std::optional<evmc::address> to,
+                                 uint64_t gas_limit, Bytes data = {}) {
+    silkworm::Transaction t;
+    t.type = silkworm::TransactionType::kDynamicFee;
+    t.chain_id = intx::uint256{1337};
+    t.nonce = nonce;
+    t.max_priority_fee_per_gas = 1'000'000'000ull;
+    t.max_fee_per_gas = 50'000'000'000ull;
+    t.gas_limit = gas_limit;
+    t.to = to;
+    t.set_data(std::move(data));
+    from.sign(t);
+    return t;
+}
+
+//! make_block with each transaction's own gas (fork_test::make_block charges 21,000).
+silkworm::Block make_gas_block(const silkworm::BlockHeader& parent, std::vector<silkworm::Transaction> txs,
+                                const std::vector<uint64_t>& gas, const evmc::bytes32& state_root) {
+    REQUIRE(gas.size() == txs.size());
+    silkworm::Block b = make_block(parent, {}, std::move(txs), state_root);
+    std::vector<silkworm::Receipt> receipts;
+    uint64_t cumulative = 0;
+    for (size_t i = 0; i < b.transactions.size(); ++i) {
+        cumulative += gas[i];
+        silkworm::Receipt r;
+        r.type = b.transactions[i].type;
+        r.success = true;
+        r.cumulative_gas_used = cumulative;
+        receipts.push_back(r);
+    }
+    b.header.gas_used = cumulative;
+    static constexpr auto kEncoder = [](Bytes& to, const silkworm::Receipt& r) { silkworm::rlp::encode(to, r); };
+    b.header.receipts_root = receipts.empty() ? silkworm::kEmptyRoot : silkworm::trie::root_hash(receipts, kEncoder);
+    return b;
+}
+
+//! Blocks 2 (deploy the init code) and 3 (call the contract), on an oracle seeded
+//! the way the test nodes are.
+std::vector<silkworm::Block> code_branch(const Signer& alice) {
+    Rig oracle{"fw_code_oracle", 512};
+    {
+        auto w = oracle.db->begin_write();
+        REQUIRE(w.has_value());
+        AccountRow row{};
+        row.balance = intx::uint256{1'000'000'000'000'000'000ull};
+        REQUIRE(oracle.db->put_account(*w, alice.address, row).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    std::vector<silkworm::Block> out;
+    auto parent = base_header();
+    const auto deploy = code_tx(alice, 0, std::nullopt, 200'000, kInitCode);
+    const auto contract = silkworm::create_address(alice.address, 0);
+    const auto call = code_tx(alice, 1, contract, 50'000);
+    const auto seal = [&](const silkworm::Transaction& t, uint64_t gas) {
+        auto probe = oracle.pipe->execute(make_gas_block(parent, {t}, {gas}, evmc::bytes32{}));
+        REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+        REQUIRE(probe.validation_error == "state root mismatch");  // anything else: the gas is wrong
+        auto b = make_gas_block(parent, {t}, {gas}, probe.state_root);
+        REQUIRE(oracle.pipe->execute(silkworm::Block{b}).status == BlockPipeline::Outcome::Status::kValid);
+        parent = b.header;
+        out.push_back(b);
+    };
+    seal(deploy, deploy_gas(deploy));
+    seal(call, kCallGas);
+    return out;
+}
+
+//! A node with the pipeline the test asks for; blocks run with the commit landed.
+struct FillNode {
+    TempDb tmp;
+    silkworm::ChainConfig chain = test_chain();
+    std::unique_ptr<HostDb> db;
+    std::unique_ptr<BlockPipeline> pipe;
+
+    explicit FillNode(const char* tag, bool fill, const Signer& alice) : tmp{tag} {
+        HostDb::Options o{};
+        o.map_size = 256ull << 20;
+        o.retention = 8;
+        auto d = HostDb::open(tmp.path, o);
+        REQUIRE(d.has_value());
+        db = std::move(*d);
+        {
+            BlockWriteSet ws{};
+            ws.number = 1;
+            ws.header = base_header();
+            ws.block_hash = ws.header.hash();
+            ws.state_root = ws.header.state_root;
+            auto w = db->begin_write();
+            REQUIRE(w.has_value());
+            REQUIRE(db->commit_block(*w, ws).has_value());
+            REQUIRE(w->commit().has_value());
+        }
+        {
+            AccountRow row{};
+            row.balance = intx::uint256{1'000'000'000'000'000'000ull};
+            auto w = db->begin_write();
+            REQUIRE(w.has_value());
+            REQUIRE(db->put_account(*w, alice.address, row).has_value());
+            REQUIRE(w->commit().has_value());
+        }
+        BlockPipeline::Config pc{};
+        pc.chain = &chain;
+        pc.network = "Mainnet";
+        pc.emit_witness = true;
+        pc.async_commit = false;
+        pc.fill_warm = fill;
+        pipe = std::make_unique<BlockPipeline>(*db, pc);
+        pipe->refresh_head();
+    }
+
+    //! status:state_root per block, then each block's witness.
+    std::string run(const std::vector<silkworm::Block>& blocks) {
+        std::string s;
+        for (const auto& b : blocks) {
+            const auto o = pipe->execute(silkworm::Block{b});
+            REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+            s += hex32(o.state_root) + ";";
+        }
+        REQUIRE(pipe->sync().has_value());
+        FillWarm::flush_this_thread();  // the calling thread's code notes
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        for (const auto& b : blocks) {  // a real witness each, not "" on both sides
+            const auto w = db->get_witness(*rt, b.header.number);
+            REQUIRE(w.has_value());
+            REQUIRE(!w->empty());
+            s += silkworm::to_hex(ByteView{*w}) + ";";
+        }
+        return s;
+    }
+};
+
 }  // namespace
 
 TEST_CASE("fillwarm ranks the warm record's codes first, then executed by count, each once", "[node][fillwarm]") {
@@ -66,22 +219,46 @@ TEST_CASE("fillwarm ranks the warm record's codes first, then executed by count,
     CHECK(FillWarm::rank_codes({}, {}).empty());
 }
 
-TEST_CASE("fillwarm's headroom gate: memory.max - memory.current against the floor", "[node][fillwarm]") {
+TEST_CASE("fillwarm's headroom gate: the container first, then the host's MemAvailable", "[node][fillwarm]") {
     CgroupSample s{};
     s.max_b = 16ull << 30;
     s.cur_b = 12ull << 30;
-    CHECK(FillWarm::headroom_ok(s, 3ull << 30));  // 4 GiB free >= 3
+    CHECK(FillWarm::headroom_ok(s, std::nullopt, 3ull << 30));  // 4 GiB free >= 3
     s.cur_b = 14ull << 30;
-    CHECK(!FillWarm::headroom_ok(s, 3ull << 30));  // 2 GiB free
-    s.cur_b = 12ull << 30;
-    s.max_b = UINT64_MAX;  // "max": no limit
-    CHECK(FillWarm::headroom_ok(s, 3ull << 30));
-    s.max_b = 0;  // unreadable: no limit known
-    CHECK(FillWarm::headroom_ok(s, 3ull << 30));
-    s.max_b = 16ull << 30;
-    CHECK(FillWarm::headroom_ok(s, 0));  // the gate off
-    s.cur_b = 0;                         // no memory.current: refuse
-    CHECK(!FillWarm::headroom_ok(s, 3ull << 30));
+    CHECK(!FillWarm::headroom_ok(s, std::nullopt, 3ull << 30));  // 2 GiB free
+    s.max_b = UINT64_MAX;  // no numeric limit: MemAvailable decides
+    CHECK(FillWarm::headroom_ok(s, uint64_t{8} << 30, 3ull << 30));
+    CHECK(!FillWarm::headroom_ok(s, uint64_t{1} << 30, 3ull << 30));
+    s.max_b = 0;
+    CHECK(FillWarm::headroom_ok(s, uint64_t{8} << 30, 3ull << 30));
+    s.max_b = 16ull << 30;  // numeric max, no readable current (cgroup v1): MemAvailable too
+    s.cur_b = 0;
+    CHECK(!FillWarm::headroom_ok(s, uint64_t{1} << 30, 3ull << 30));
+    CHECK(FillWarm::headroom_ok(s, std::nullopt, 3ull << 30));  // neither source: open
+    CHECK(FillWarm::headroom_ok(s, std::nullopt, 0));           // the gate off
+}
+
+TEST_CASE("fillwarm falls back to /proc/meminfo MemAvailable without a numeric limit", "[node][fillwarm]") {
+    TempDb tmp{"fw_memavail"};
+    TempDir root;
+    auto db = open_db(tmp);
+    put_codes(*db, 2);
+    std::filesystem::create_directories(root.path / "proc");
+    auto cfg = cfg_with();
+    cfg.cgroup = [] {
+        CgroupSample s;
+        s.max_b = UINT64_MAX;
+        return s;
+    };
+    cfg.mem_root = root.path.string();
+    std::ofstream{root.path / "proc/meminfo"} << "MemAvailable: 1048576 kB\n";  // 1 GiB < 3
+    FillWarm f{*db, cfg, nullptr, nullptr, {}, /*start_thread=*/false};
+    CHECK(f.fill_some(2) == 0);
+    CHECK(f.stats().paused);
+    std::ofstream{root.path / "proc/meminfo"} << "MemAvailable: 8388608 kB\n";  // 8 GiB
+    CHECK(f.fill_some(2) == 2);
+    CHECK(!f.stats().paused);
+    f.stop();
 }
 
 TEST_CASE("fillwarm fills recorded, then executed, then the table, no code twice", "[node][fillwarm]") {
@@ -155,79 +332,65 @@ TEST_CASE("fillwarm resumes the table from the persisted cursor", "[node][fillwa
     CHECK(second == std::vector<evmc::bytes32>{word(5), word(6), word(7), word(8)});
 }
 
-namespace {
+TEST_CASE("fillwarm the hook's batches from many threads are counted exactly once", "[node][fillwarm][race]") {
+    TempDb tmp{"fw_flush"};
+    auto db = open_db(tmp);
+    put_codes(*db, 4);
+    FillWarm f{*db, cfg_with(), nullptr, nullptr, {}, /*start_thread=*/true};
+    const evmc::bytes32 h = word(2);
+    constexpr int kThreads = 2, kNotes = 1000;
+    std::vector<std::thread> ts;
+    for (int t = 0; t < kThreads; ++t)
+        ts.emplace_back([h] {
+            for (int i = 0; i < kNotes; ++i) fill_note_code(h);
+        });
+    for (auto& t : ts) t.join();  // thread exit flushes the per-thread buffers
+    f.stop();
+    CHECK(f.exec_count_for_test(h) == uint64_t{kThreads} * kNotes);
+}
 
-//! A node with the pipeline the test asks for; blocks run with the commit landed.
-struct FillNode {
-    TempDb tmp;
-    silkworm::ChainConfig chain = test_chain();
-    std::unique_ptr<HostDb> db;
-    std::unique_ptr<BlockPipeline> pipe;
-
-    explicit FillNode(const char* tag, bool fill) : tmp{tag} {
-        HostDb::Options o{};
-        o.map_size = 256ull << 20;
-        o.retention = 8;
-        auto d = HostDb::open(tmp.path, o);
-        REQUIRE(d.has_value());
-        db = std::move(*d);
-        {
-            BlockWriteSet ws{};
-            ws.number = 1;
-            ws.header = base_header();
-            ws.block_hash = ws.header.hash();
-            ws.state_root = ws.header.state_root;
-            auto w = db->begin_write();
-            REQUIRE(w.has_value());
-            REQUIRE(db->commit_block(*w, ws).has_value());
-            REQUIRE(w->commit().has_value());
-        }
-        BlockPipeline::Config pc{};
-        pc.chain = &chain;
-        pc.network = "Mainnet";
-        pc.emit_witness = true;
-        pc.async_commit = false;
-        pc.fill_warm = fill;
-        pipe = std::make_unique<BlockPipeline>(*db, pc);
-        pipe->refresh_head();
-    }
-
-    //! status:state_root per block, then each block's witness.
-    std::string run(const std::vector<silkworm::Block>& blocks) {
-        std::string s;
-        for (const auto& b : blocks) {
-            const auto o = pipe->execute(silkworm::Block{b});
-            REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
-            s += hex32(o.state_root) + ";";
-        }
-        REQUIRE(pipe->sync().has_value());
-        auto rt = db->begin_read();
-        REQUIRE(rt.has_value());
-        for (const auto& b : blocks) {  // a real witness each, not "" on both sides
-            const auto w = db->get_witness(*rt, b.header.number);
-            REQUIRE(w.has_value());
-            REQUIRE(!w->empty());
-            s += silkworm::to_hex(ByteView{*w}) + ";";
-        }
-        return s;
-    }
-};
-
-}  // namespace
+TEST_CASE("fillwarm the hook's per-call cost, off and on", "[node][fillwarm]") {
+    constexpr int kN = 200'000;
+    const auto h = word(99);
+    const auto bench = [&] {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < kN; ++i) fill_note_code(h);
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        return static_cast<double>(ns) / kN;
+    };
+    const double off_ns = bench();
+    TempDb tmp{"fw_bench"};
+    auto db = open_db(tmp);
+    put_codes(*db, 2);
+    FillWarm f{*db, cfg_with(), nullptr, nullptr, {}, /*start_thread=*/true};
+    const double on_ns = bench();
+    f.stop();
+    INFO("fill_note_code: off " << off_ns << " ns/call, on " << on_ns << " ns/call");
+    CHECK(off_ns < 1000.0);   // one atomic load
+    CHECK(on_ns < 10000.0);   // a TLS push, one lock-free publish per 256 (TSAN inflates both)
+}
 
 TEST_CASE("fillwarm --fill-warm on leaves status, root and witness identical to off", "[node][fillwarm][pipeline]") {
-    const auto blocks = common_chain();
+    const Signer alice{1};
+    const auto blocks = code_branch(alice);  // block 2 deploys code, block 3 calls it
     const auto off = [&] {
-        FillNode n{"fw_off", false};
+        FillNode n{"fw_off", false, alice};
         CHECK(n.pipe->fill_warm_for_test() == nullptr);
         CHECK(n.pipe->fill_json().empty());
         return n.run(blocks);
     }();
     const auto on = [&] {
-        FillNode n{"fw_on", true};
+        FillNode n{"fw_on", true, alice};
         REQUIRE(n.pipe->fill_warm_for_test() != nullptr);
         CHECK(n.pipe->fill_json().find(",\"fill\":{\"mib\":") == 0);
-        return n.run(blocks);
+        const auto s = n.run(blocks);
+        auto rt = n.db->begin_read();
+        REQUIRE(rt.has_value());
+        const auto row = n.db->get_account(*rt, silkworm::create_address(alice.address, 0));
+        REQUIRE(row.has_value());
+        // the call read the contract's code through the hook
+        CHECK(n.pipe->fill_warm_for_test()->exec_count_for_test(row->code_hash) > 0);
+        return s;
     }();
     CHECK(!off.empty());
     CHECK(on == off);

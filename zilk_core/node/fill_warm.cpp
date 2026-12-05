@@ -7,7 +7,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <new>
 
 #include <fcntl.h>
 #include <pthread.h>
@@ -34,40 +38,78 @@ constexpr size_t kCursorBytes = 48;
 constexpr size_t kCursorValidAt = 8;
 constexpr size_t kCursorKeyAt = 9;
 constexpr size_t kCursorCrcAt = 41;
+//! Published batches ~512 KiB at 256 codes of 32 B: a producer drops its batch
+//! beyond this (counts are hints), so a paused fill cannot grow the queue.
+constexpr size_t kMaxPubBatches = 64;
 
-std::atomic<uint64_t> g_gen{0};
+//! One thread's flushed notes, handed to the fill through g_pub.
+struct PubBatch {
+    PubBatch* next{nullptr};
+    std::vector<evmc::bytes32> v;
+};
 
-//! This thread's executions, flushed to the installed fill under g_fill_mu.
+std::atomic<PubBatch*> g_pub{nullptr};    //!< published, the fill drains with exchange(nullptr)
+std::atomic<PubBatch*> g_free{nullptr};   //!< drained buffers to reuse
+std::atomic<size_t> g_alloc{0};           //!< buffers ever allocated (kMaxPubBatches caps it)
+
+//! A producer: swap the thread's buffer into a recycled PubBatch and push it.
+//! Lock-free; a batch beyond the cap is dropped.
+void publish(std::vector<evmc::bytes32>& v) noexcept {
+    if (v.empty()) return;
+    try {
+        PubBatch* b = g_free.load(std::memory_order_relaxed);
+        while (b != nullptr && !g_free.compare_exchange_weak(b, b->next, std::memory_order_relaxed)) {
+        }
+        if (b == nullptr) {
+            if (g_alloc.load(std::memory_order_relaxed) >= kMaxPubBatches) return;
+            b = new (std::nothrow) PubBatch();
+            if (b == nullptr) return;
+            g_alloc.fetch_add(1, std::memory_order_relaxed);
+        }
+        b->v.clear();
+        b->v.swap(v);  // v takes the recycled buffer's storage: no allocation in steady state
+        b->next = g_pub.load(std::memory_order_relaxed);
+        while (!g_pub.compare_exchange_weak(b->next, b, std::memory_order_relaxed)) {
+        }
+    } catch (...) {
+    }
+}
+
+//! This thread's executions, flushed to the published stack.
 struct TlsFill {
-    uint64_t gen{0};
     std::vector<evmc::bytes32> v;
     void flush() noexcept {
         if (v.empty()) return;
-        // g_fill_mu makes the pointer load and note_code() safe against stop()+destruction.
-        std::lock_guard lk{g_fill_mu};
-        FillWarm* f = g_fill_warm.load(std::memory_order_relaxed);
-        if (f != nullptr && f->gen() == gen) {
-            try {
-                for (const auto& h : v) f->note_code(h);
-            } catch (...) {
-            }
-        }
+        publish(v);
         v.clear();
     }
     ~TlsFill() { flush(); }
 };
 thread_local TlsFill t_fill;
 
+//! /proc/meminfo's MemAvailable in bytes; nullopt when unreadable.
+std::optional<uint64_t> read_mem_available(const std::string& root) noexcept {
+    try {
+        std::ifstream f(root + "/proc/meminfo");
+        if (!f) return std::nullopt;
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.rfind("MemAvailable:", 0) != 0) continue;
+            const char* p = line.c_str() + 13;
+            char* end = nullptr;
+            const uint64_t kb = std::strtoull(p, &end, 10);
+            if (end == p) return std::nullopt;
+            return kb * 1024;
+        }
+    } catch (...) {
+    }
+    return std::nullopt;
+}
+
 }  // namespace
 
 void fill_note_code_(const evmc::bytes32& h) noexcept {
-    if (g_fill_warm.load(std::memory_order_acquire) == nullptr) return;
     TlsFill& b = t_fill;
-    const uint64_t e = g_fill_epoch.load(std::memory_order_relaxed);
-    if (b.gen != e) {
-        b.v.clear();
-        b.gen = e;
-    }
     try {
         b.v.push_back(h);
         if (b.v.size() >= kTlsBatch) b.flush();
@@ -98,27 +140,21 @@ std::vector<evmc::bytes32> FillWarm::rank_codes(const std::vector<evmc::bytes32>
     return out;
 }
 
-bool FillWarm::headroom_ok(const CgroupSample& s, uint64_t free_bytes) noexcept {
-    if (free_bytes == 0 || s.max_b == 0 || s.max_b == UINT64_MAX) return true;  // no limit to keep
-    if (s.cur_b == 0) return false;  // a missing memory.current: refuse rather than guess
-    return s.max_b > s.cur_b && s.max_b - s.cur_b >= free_bytes;
+bool FillWarm::headroom_ok(const CgroupSample& s, std::optional<uint64_t> mem_available,
+                            uint64_t free_bytes) noexcept {
+    if (free_bytes == 0) return true;
+    const bool limit = s.max_b != 0 && s.max_b != UINT64_MAX;
+    if (limit && s.cur_b != 0) return s.max_b > s.cur_b && s.max_b - s.cur_b >= free_bytes;
+    if (mem_available) return *mem_available >= free_bytes;
+    return true;  // neither source readable: the flag's opt-in is the only guard
 }
 
 FillWarm::FillWarm(HostDb& db, Config cfg, const std::atomic<bool>* busy, const std::atomic<bool>* yield,
                    std::vector<evmc::bytes32> recorded, bool start_thread)
-    : db_{db}, cfg_{std::move(cfg)}, busy_{busy}, yield_{yield}, gen_{g_gen.fetch_add(1) + 1},
-      recorded_{std::move(recorded)} {
+    : db_{db}, cfg_{std::move(cfg)}, busy_{busy}, yield_{yield}, recorded_{std::move(recorded)} {
     started_ = true;
     load_cursor_();
-    {
-        std::lock_guard lk{g_fill_mu};
-        if (g_fill_warm.load(std::memory_order_relaxed) == nullptr) {
-            g_fill_epoch.store(gen_, std::memory_order_relaxed);
-            g_fill_warm.store(this, std::memory_order_release);
-        } else {
-            sys_println("{\"fillwarm\":\"hook_taken\"}");
-        }
-    }
+    g_fill_on.store(true, std::memory_order_relaxed);
     build_priority_();
     if (start_thread) {
         try {
@@ -134,31 +170,67 @@ FillWarm::~FillWarm() { stop(); }
 void FillWarm::stop() noexcept {
     if (!started_ || stopped_) return;
     stopped_ = true;
-    {
-        // A flush mid-note_code() finishes first; after this no hook can still read `this`.
-        std::lock_guard lk{g_fill_mu};
-        FillWarm* me = this;
-        (void)g_fill_warm.compare_exchange_strong(me, nullptr);
-    }
+    g_fill_on.store(false, std::memory_order_relaxed);
     stop_.store(true, std::memory_order_relaxed);
     {
         std::lock_guard lk{cv_mu_};
     }
     cv_.notify_all();
     if (thread_.joinable()) thread_.join();
+    (void)drain_published_();  // the last flushes of threads that outlived the loop
     persist_cursor();
 }
 
 void FillWarm::note_code(const evmc::bytes32& h) noexcept {
     try {
-        const uint64_t f = WarmKey::code(h).fp();
         std::lock_guard lk{exec_mu_};
-        if (exec_.size() >= kMaxExecCodes && exec_.find(f) == exec_.end()) return;
-        Exec& e = exec_.try_emplace(f).first->second;
-        e.h = h;
-        ++e.n;
+        count_one_(h);
     } catch (...) {
     }
+}
+
+void FillWarm::flush_this_thread() { t_fill.flush(); }
+
+void FillWarm::count_one_(const evmc::bytes32& h) noexcept {  // exec_mu_ held
+    const uint64_t f = WarmKey::code(h).fp();
+    if (exec_.size() >= kMaxExecCodes && exec_.find(f) == exec_.end()) return;
+    Exec& e = exec_.try_emplace(f).first->second;
+    e.h = h;
+    ++e.n;
+}
+
+size_t FillWarm::drain_published_() noexcept {
+    PubBatch* b = g_pub.exchange(nullptr, std::memory_order_acq_rel);
+    if (b == nullptr) return 0;
+    size_t n = 0;
+    try {
+        std::lock_guard lk{exec_mu_};
+        while (b != nullptr) {
+            PubBatch* next = b->next;
+            for (const auto& h : b->v) {
+                const uint64_t f = WarmKey::code(h).fp();
+                if (exec_.size() >= kMaxExecCodes && exec_.find(f) == exec_.end()) continue;
+                Exec& e = exec_.try_emplace(f).first->second;
+                e.h = h;
+                ++e.n;
+                ++n;
+            }
+            b->v.clear();
+            b->next = g_free.load(std::memory_order_relaxed);
+            while (!g_free.compare_exchange_weak(b->next, b, std::memory_order_relaxed)) {
+            }
+            b = next;
+        }
+    } catch (...) {
+    }
+    return n;
+}
+
+uint64_t FillWarm::exec_count_for_test(const evmc::bytes32& h) {
+    (void)drain_published_();
+    std::lock_guard lk{exec_mu_};
+    const auto it = exec_.find(WarmKey::code(h).fp());
+    return it == exec_.end() ? 0 : it->second.n;
 }
 
 FillWarm::Stats FillWarm::stats() const {
@@ -177,8 +249,10 @@ std::string FillWarm::json() const {
 
 bool FillWarm::headroom_() const {
     if (cfg_.free_bytes == 0) return true;
-    if (cfg_.cgroup) return headroom_ok(cfg_.cgroup(), cfg_.free_bytes);
-    return headroom_ok(read_cgroup_counters(), cfg_.free_bytes);
+    const CgroupSample s = cfg_.cgroup ? cfg_.cgroup() : read_cgroup_counters();
+    const bool limit = s.max_b != 0 && s.max_b != UINT64_MAX;
+    if (limit && s.cur_b != 0) return headroom_ok(s, std::nullopt, cfg_.free_bytes);
+    return headroom_ok(s, read_mem_available(cfg_.mem_root), cfg_.free_bytes);
 }
 
 bool FillWarm::in_priority_(const evmc::bytes32& h) const noexcept {
@@ -187,6 +261,7 @@ bool FillWarm::in_priority_(const evmc::bytes32& h) const noexcept {
 
 void FillWarm::build_priority_() noexcept {
     try {
+        (void)drain_published_();
         std::vector<std::pair<evmc::bytes32, uint64_t>> ex;
         {
             std::lock_guard lk{exec_mu_};
@@ -299,6 +374,7 @@ size_t FillWarm::fill_some(size_t max_codes) {
         return 0;
     }
     paused_.store(false, std::memory_order_relaxed);
+    (void)drain_published_();
     size_t did = 0;
     while (did < max_codes && !stop_.load(std::memory_order_relaxed)) {
         if (busy_now_() || !headroom_()) {

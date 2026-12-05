@@ -6,7 +6,9 @@
 // then the codes execution read since start by count, then the rest of the code
 // table in key order from a cursor beside the warm record.
 //
-//   gate: memory.max - memory.current >= --fill-warm-free-gib (no limit: open)
+//   gate: memory.max - memory.current >= --fill-warm-free-gib; without a numeric
+//         limit (or a readable current) the host's MemAvailable, and open if
+//         neither is readable
 //   pause: a payload or a pool round in flight, or no headroom; resume when clear
 //   read txn: one per batch, at most Config::batch (1 s)
 //
@@ -23,6 +25,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -46,6 +49,7 @@ class FillWarm {
         size_t batch_keys{256};            //!< codes per read txn at most
         std::string cursor_path;           //!< beside the warm record; empty = a restart starts the table over
         int engine_cpu{-1};                //!< the CPU the thread leaves to the engine
+        std::string mem_root{"/"};         //!< /proc/meminfo root for the MemAvailable fallback (tests: a fake)
         //! null: read_cgroup_counters(); a test fakes the container.
         std::function<CgroupSample()> cgroup;
     };
@@ -60,9 +64,11 @@ class FillWarm {
     //! each code once. A 64-bit fingerprint dedups; a collision would merge two codes.
     static std::vector<evmc::bytes32> rank_codes(const std::vector<evmc::bytes32>& recorded,
                                                const std::vector<std::pair<evmc::bytes32, uint64_t>>& executed);
-    //! memory.max - memory.current >= free_bytes. No limit (absent or "max") or
-    //! free_bytes 0: open. A memory.max with no readable memory.current: shut.
-    static bool headroom_ok(const CgroupSample& s, uint64_t free_bytes) noexcept;
+    //! A numeric memory.max with a readable memory.current decides; otherwise the
+    //! host's MemAvailable (nullopt: unreadable). free_bytes 0: open. Neither
+    //! source readable: open (the flag is the only guard such a host has).
+    static bool headroom_ok(const CgroupSample& s, std::optional<uint64_t> mem_available,
+                            uint64_t free_bytes) noexcept;
 
     //! `recorded` is the warm record's code keys in rank order. `start_thread`
     //! false: a test drives fill_some() itself.
@@ -81,9 +87,13 @@ class FillWarm {
     //! the cursor; 0 when paused (payload/pool round, no headroom) or done.
     size_t fill_some(size_t max_codes);
 
-    //! An execution's code read; the per-thread buffer flushes here.
+    //! An execution's code read, counted now (the hook publishes per-thread
+    //! batches lock-free and the fill thread drains them).
     void note_code(const evmc::bytes32& h) noexcept;
-    uint64_t gen() const noexcept { return gen_; }
+    //! Test: reads this thread's buffered notes into the published stack now.
+    static void flush_this_thread();
+    //! Test only: the count of `h`, after draining the published batches.
+    uint64_t exec_count_for_test(const evmc::bytes32& h);
 
     Stats stats() const;
     //! The VALID line's "fill" object with its leading comma.
@@ -113,6 +123,8 @@ class FillWarm {
     static uint64_t touch_pages(const void* base, size_t n) noexcept;
     void load_cursor_() noexcept;
     void maybe_persist_() noexcept;
+    void count_one_(const evmc::bytes32& h) noexcept;  //!< exec_mu_ held
+    size_t drain_published_() noexcept;  //!< the hook's batches into exec_; returns the notes taken
 
     struct Exec {
         evmc::bytes32 h{};
@@ -124,7 +136,6 @@ class FillWarm {
     const Config cfg_;
     const std::atomic<bool>* const busy_;
     const std::atomic<bool>* const yield_;
-    const uint64_t gen_;
 
     // The round's priority order: recorded_ + a snapshot of exec_ at its build.
     std::vector<evmc::bytes32> recorded_;
@@ -151,16 +162,14 @@ class FillWarm {
     std::thread thread_;
 };
 
-//! Process-wide hook (null: --fill-warm off, one relaxed load per code read).
-inline std::atomic<FillWarm*> g_fill_warm{nullptr};
-//! gen of the installed fill, so a thread's buffer drops another fill's notes.
-inline std::atomic<uint64_t> g_fill_epoch{0};
-//! Held by install/stop and the flush's note_code(): the fill outlives every hook call that reads it.
-inline std::mutex g_fill_mu;
+//! Process-wide switch: --fill-warm on and the object alive. One relaxed load
+//! per code read when off.
+inline std::atomic<bool> g_fill_on{false};
 void fill_note_code_(const evmc::bytes32& h) noexcept;
-//! A code execution read (flat-cache hits included): batched per thread.
+//! A code execution read (flat-cache hits included): buffered per thread, the
+//! buffer published lock-free and drained by the fill thread. No locks here.
 inline void fill_note_code(const evmc::bytes32& h) noexcept {
-    if (g_fill_warm.load(std::memory_order_relaxed) != nullptr) fill_note_code_(h);
+    if (g_fill_on.load(std::memory_order_relaxed)) fill_note_code_(h);
 }
 
 }  // namespace zilkworm::host
