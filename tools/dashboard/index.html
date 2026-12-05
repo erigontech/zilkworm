@@ -233,7 +233,7 @@ th:first-child,td:first-child,.l{text-align:left}
 </head>
 <body>
 <header class="top">
-  <a class="brand" href="#overview" aria-label="zilkworm-node overview"><img class="logo-l" src="zilkworm-logo.svg" alt="Zilkworm" width="107" height="30"><img class="logo-d" src="zilkworm-logo-white.svg" alt="Zilkworm" width="107" height="30"><span id="version" class="ver"></span></a>
+  <a class="brand" href="#overview" aria-label="zilkworm-node overview"><img class="logo-l" src="zilkworm-logo.svg" alt="Zilkworm" width="107" height="30"><img class="logo-d" src="zilkworm-logo-white.svg" alt="Zilkworm" width="107" height="30"></a>
   <span id="network" class="net"></span>
   <nav aria-label="Sections">
     <a href="#overview" data-view="overview"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="1.5" width="5.5" height="5.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="9" y="1.5" width="5.5" height="5.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="1.5" y="9" width="5.5" height="5.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="9" y="9" width="5.5" height="5.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>Overview</a>
@@ -586,7 +586,6 @@ function renderChrome(){
   const upS = node && node.status === "running" ? (node.proc_up_s ?? (S.build ? Math.min(S.build.since_s, node.up_s) : node.up_s)) : null;
   $("hUp").textContent = upS != null ? dur(upS) : S.build ? dur(S.build.since_s) : "–";  // seconds only under 1 h
   const ver = S.version || (S.build ? `build ${S.build.tag}` : node && node.status === "running" ? node.image || "" : "");
-  $("version").textContent = ver; $("version").title = ver;
   // build on the status bar: the commit id (version "...+port1.<n>.<commit>", else the swap tag), full version on hover
   const vm = /\+([\w-]+)\.(\d+)\.([0-9a-f]{7,})/.exec(S.version || "");
   $("hBuild").textContent = vm ? vm[3] : S.build ? S.build.tag : "–"; $("hBuild").title = ver;
