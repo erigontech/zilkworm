@@ -1,5 +1,6 @@
 #include "stream_handler.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <random>
@@ -39,6 +40,45 @@ uint64_t witness_items(const prove::v1::ExecutionWitness& w) {
 }
 }  // namespace
 
+std::shared_ptr<Session> SessionStore::create(std::string id) {
+  std::lock_guard<std::mutex> g(mu_);
+  if (order_.size() >= max_) {
+    auto it = order_.begin();
+    for (; it != order_.end(); ++it) {
+      std::lock_guard<std::mutex> sg((*it)->mu);
+      if (!(*it)->owner) break;
+    }
+    if (it == order_.end()) return nullptr;
+    by_id_.erase((*it)->id);
+    order_.erase(it);
+  }
+  auto s = std::make_shared<Session>();
+  s->id = std::move(id);
+  order_.push_back(s);
+  by_id_[s->id] = s;
+  return s;
+}
+
+std::shared_ptr<Session> SessionStore::find(const std::string& id) {
+  std::lock_guard<std::mutex> g(mu_);
+  auto it = by_id_.find(id);
+  return it == by_id_.end() ? nullptr : it->second;
+}
+
+void SessionStore::erase(const std::string& id) {
+  std::lock_guard<std::mutex> g(mu_);
+  auto it = by_id_.find(id);
+  if (it == by_id_.end()) return;
+  order_.erase(std::remove(order_.begin(), order_.end(), it->second), order_.end());
+  by_id_.erase(it);
+}
+
+StreamHandler::~StreamHandler() {
+  if (!s_) return;
+  std::lock_guard<std::mutex> g(s_->mu);
+  if (s_->owner == this) s_->owner = nullptr;
+}
+
 Reply StreamHandler::reject(const ClientFrame& f, int code, std::string msg, bool bound) {
   Reply r;
   auto& out = r.frame;
@@ -48,22 +88,22 @@ Reply StreamHandler::reject(const ClientFrame& f, int code, std::string msg, boo
   if (msg.size() > kMaxMessage) msg.resize(kMaxMessage);
   rej->set_message(std::move(msg));
   if (bound) {
-    out.set_session_id(session_id_);
+    out.set_session_id(s_->id);
     out.set_epoch(epoch_);
-    rej->set_validated_through(tip_number());
-    rej->set_validated_hash(as_str(tip_hash()));
+    rej->set_validated_through(s_->tip_number());
+    rej->set_validated_hash(as_str(s_->tip_hash()));
   }
   return r;
 }
 
 Reply StreamHandler::handle(const ClientFrame& f) {
   using K = ClientFrame::KindCase;
-  if (!bound_) {
+  if (!s_) {
     switch (f.kind_case()) {
       case K::kBegin:
         return on_begin(f);
       case K::kResume:
-        return reject(f, kUnimplemented, "Resume is not supported", false);
+        return on_resume(f);
       case K::KIND_NOT_SET:
         return reject(f, kUnimplemented, "unrecognized operation", false);
       default:
@@ -74,24 +114,85 @@ Reply StreamHandler::handle(const ClientFrame& f) {
   }
 
   if (f.session_id().size() != 32) return reject(f, kInvalidArgument, "session id must be 32 bytes", false);
-  if (f.session_id() != session_id_ || f.epoch() != epoch_) return reject(f, 7, "session or epoch mismatch", false);
+  if (f.session_id() != s_->id || f.epoch() != epoch_) return reject(f, 7, "session or epoch mismatch", false);
+  std::lock_guard<std::mutex> g(s_->mu);
+  if (s_->owner != this || s_->epoch != epoch_) return reject(f, 10, "attachment was fenced", false);  // ABORTED
   switch (f.kind_case()) {
     case K::kBegin:
+    case K::kResume:
       return reject(f, kInvalidArgument, "stream already bound", false);
     case K::kBlock:
       return on_block(f);
     case K::kFinalize:
       return on_finalize(f);
-    case K::kResume:
-      return reject(f, kUnimplemented, "Resume is not supported", true);
     case K::kRewind:
-      return reject(f, kUnimplemented, "Rewind is not supported", true);
+      return on_rewind(f);
     case K::kCancel:
-      return reject(f, kUnimplemented, "Cancel is not supported", true);
+      return on_cancel(f);
     case K::KIND_NOT_SET:
       break;
   }
   return reject(f, kUnimplemented, "unrecognized operation", true);
+}
+
+Reply StreamHandler::ready(const ClientFrame& f) {
+  Reply r;
+  r.frame.set_session_id(s_->id);
+  r.frame.set_request_id(f.request_id());
+  r.frame.set_epoch(epoch_);
+  r.frame.mutable_ready()->set_validated_through(s_->tip_number());
+  r.frame.mutable_ready()->set_validated_hash(as_str(s_->tip_hash()));
+  return r;
+}
+
+Reply StreamHandler::on_resume(const ClientFrame& f) {
+  if (f.session_id().size() != 32 || f.epoch() != 0)
+    return reject(f, kInvalidArgument, "Resume needs a 32-byte session id and epoch 0", false);
+  auto s = store_.find(f.session_id());
+  if (!s) return reject(f, 5, "session not found", false);  // NOT_FOUND
+  std::lock_guard<std::mutex> g(s->mu);
+  s->epoch += 1;  // fences the previous attachment
+  s->owner = this;
+  s_ = s;
+  epoch_ = s->epoch;
+  return ready(f);
+}
+
+Reply StreamHandler::on_rewind(const ClientFrame& f) {
+  const std::string& anc = f.rewind().ancestor_hash();
+  if (anc.size() != 32) return reject(f, kInvalidArgument, "ancestor hash must be 32 bytes", true);
+  Session& s = *s_;
+  size_t keep = 0;  // blocks to keep
+  bool found = false;
+  if (as_str(s.anchor.hash) == anc) {
+    found = true;
+  } else {
+    for (size_t i = 0; i < s.blocks.size(); ++i)
+      if (as_str(s.blocks[i].hash) == anc) {
+        keep = i + 1;
+        found = true;
+        break;
+      }
+  }
+  if (!found) return reject(f, kFailedPrecondition, "ancestor is not in the active prefix", true);
+  s.blocks.resize(keep);
+  s.backend->rewind(s.tip_number());
+  s.proved_upto = std::min(s.proved_upto, s.tip_number());
+  s.epoch += 1;
+  epoch_ = s.epoch;
+  return ready(f);
+}
+
+Reply StreamHandler::on_cancel(const ClientFrame& f) {
+  Reply r;
+  r.close_stream = true;
+  r.frame.set_session_id(s_->id);
+  r.frame.set_request_id(f.request_id());
+  r.frame.set_epoch(epoch_);
+  r.frame.mutable_cancelled();
+  s_->owner = nullptr;
+  store_.erase(s_->id);
+  return r;
 }
 
 Reply StreamHandler::on_begin(const ClientFrame& f) {
@@ -105,20 +206,20 @@ Reply StreamHandler::on_begin(const ClientFrame& f) {
   if (b.rollup_id() != cfg_.rollup_id) return reject(f, kUnimplemented, "unsupported rollup", false);
   a.rollup_id = b.rollup_id();
   a.number = b.anchor_number();
-  anchor_ = a;
-  session_ = backend_.open_session(a);
-  session_id_ = new_session_id();
-  bound_ = true;
-  Reply r;
-  r.frame.set_session_id(session_id_);
-  r.frame.set_request_id(f.request_id());
-  r.frame.set_epoch(epoch_);
-  r.frame.mutable_ready()->set_validated_through(anchor_.number);
-  r.frame.mutable_ready()->set_validated_hash(as_str(anchor_.hash));
-  return r;
+  auto s = store_.create(new_session_id());
+  if (!s) return reject(f, kResourceExhausted, "session capacity reached", false);
+  std::lock_guard<std::mutex> g(s->mu);
+  s->anchor = a;
+  s->proved_upto = a.number;
+  s->backend = backend_.open_session(a);
+  s->owner = this;
+  s_ = s;
+  epoch_ = s->epoch;
+  return ready(f);
 }
 
 Reply StreamHandler::on_block(const ClientFrame& f) {
+  Session& S = *s_;
   if (!f.block().has_data()) return reject(f, kInvalidArgument, "block data is missing", true);
   const auto& d = f.block().data();
   if (!d.has_witness()) return reject(f, kInvalidArgument, "execution witness is missing", true);
@@ -127,13 +228,13 @@ Reply StreamHandler::on_block(const ClientFrame& f) {
     return reject(f, kInvalidArgument, "block hash and parent hash must be 32 bytes", true);
 
   const uint64_t n = d.number();
-  if (n <= anchor_.number) return reject(f, kFailedPrecondition, "block is not above the anchor", true);
-  if (n <= tip_number()) {
-    const Entry& e = blocks_[n - anchor_.number - 1];
+  if (n <= S.anchor.number) return reject(f, kFailedPrecondition, "block is not above the anchor", true);
+  if (n <= S.tip_number()) {
+    const SessionEntry& e = S.blocks[n - S.anchor.number - 1];
     if (e.hash != hash || e.parent_hash != parent || e.rlp != d.rlp())
       return reject(f, kInvalidArgument, "contradicts the validated block", true);
     Reply r;  // exact duplicate is idempotent
-    r.frame.set_session_id(session_id_);
+    r.frame.set_session_id(S.id);
     r.frame.set_request_id(f.request_id());
     r.frame.set_epoch(epoch_);
     auto* v = r.frame.mutable_validated();
@@ -142,8 +243,8 @@ Reply StreamHandler::on_block(const ClientFrame& f) {
     v->set_post_state_root(as_str(e.post_state_root));
     return r;
   }
-  if (n != tip_number() + 1) return reject(f, kFailedPrecondition, "gap before block", true);
-  if (parent != tip_hash()) return reject(f, kFailedPrecondition, "parent hash is not the validated tip", true);
+  if (n != S.tip_number() + 1) return reject(f, kFailedPrecondition, "gap before block", true);
+  if (parent != S.tip_hash()) return reject(f, kFailedPrecondition, "parent hash is not the validated tip", true);
 
   auto hdr = parse_block(d.rlp());
   if (!hdr) return reject(f, kFailedPrecondition, "block RLP is malformed", true);
@@ -156,32 +257,36 @@ Reply StreamHandler::on_block(const ClientFrame& f) {
   auto prev = parse_header(w.headers(w.headers_size() - 1));
   if (!prev || prev->hash != parent || prev->number + 1 != n)
     return reject(f, kFailedPrecondition, "witness parent header does not match the block parent", true);
-  if (prev->state_root != tip_root())
+  if (prev->state_root != S.tip_root())
     return reject(f, kFailedPrecondition, "witness parent state root differs from the validated state", true);
 
   const uint64_t items = witness_items(w);
   const uint64_t bytes = d.ByteSizeLong();
-  if ((cfg_.max_request_blocks && used_blocks_ + 1 > cfg_.max_request_blocks) ||
-      (cfg_.max_request_bytes && used_bytes_ + bytes > cfg_.max_request_bytes) ||
-      (cfg_.max_request_witness_items && used_items_ + items > cfg_.max_request_witness_items))
+  uint64_t used_blocks = 0, used_bytes = 0, used_items = 0;
+  for (const auto& e : S.blocks)
+    if (e.number > S.proved_upto) {
+      used_blocks += 1;
+      used_bytes += e.bytes;
+      used_items += e.items;
+    }
+  if ((cfg_.max_request_blocks && used_blocks + 1 > cfg_.max_request_blocks) ||
+      (cfg_.max_request_bytes && used_bytes + bytes > cfg_.max_request_bytes) ||
+      (cfg_.max_request_witness_items && used_items + items > cfg_.max_request_witness_items))
     return reject(f, kResourceExhausted, "session quota exceeded", true);
 
   BlockInput in;
   in.number = n;
   in.hash = hash;
   in.parent_hash = parent;
-  in.pre_state_root = tip_root();
+  in.pre_state_root = S.tip_root();
   in.header_post_state_root = hdr->state_root;
   in.block = &d;
-  BlockOutcome out = session_->add_block(in);
+  BlockOutcome out = S.backend->add_block(in);
   if (!out.status.ok()) return reject(f, out.status.code, out.status.message, true);
 
-  used_blocks_ += 1;
-  used_bytes_ += bytes;
-  used_items_ += items;
-  blocks_.push_back({n, hash, parent, out.post_state_root, d.rlp()});
+  S.blocks.push_back({n, hash, parent, out.post_state_root, d.rlp(), bytes, items});
   Reply r;
-  r.frame.set_session_id(session_id_);
+  r.frame.set_session_id(S.id);
   r.frame.set_request_id(f.request_id());
   r.frame.set_epoch(epoch_);
   auto* v = r.frame.mutable_validated();
@@ -192,6 +297,7 @@ Reply StreamHandler::on_block(const ClientFrame& f) {
 }
 
 Reply StreamHandler::on_finalize(const ClientFrame& f) {
+  Session& S = *s_;
   const auto& fin = f.finalize();
   if (fin.from_block() == 0 || fin.to_block() < fin.from_block())
     return reject(f, kInvalidArgument, "range must be nonempty and start above zero", true);
@@ -207,12 +313,10 @@ Reply StreamHandler::on_finalize(const ClientFrame& f) {
       return reject(f, kInvalidArgument, "malformed posting context", true);
   }
 
-  if (fin.from_block() <= anchor_.number) return reject(f, kOutOfRange, "range starts at or below the anchor", true);
-  if (fin.to_block() > tip_number()) return reject(f, kFailedPrecondition, "range is not fully validated", true);
-  if (blocks_[fin.to_block() - anchor_.number - 1].hash != terminal)
+  if (fin.from_block() <= S.anchor.number) return reject(f, kOutOfRange, "range starts at or below the anchor", true);
+  if (fin.to_block() > S.tip_number()) return reject(f, kFailedPrecondition, "range is not fully validated", true);
+  if (S.blocks[fin.to_block() - S.anchor.number - 1].hash != terminal)
     return reject(f, kFailedPrecondition, "terminal hash does not match the selected block", true);
-  if (fin.from_block() != anchor_.number + 1)
-    return reject(f, kUnimplemented, "subrange finalization is not supported", true);
   if (!s.blobs().empty()) {
     if (!s.abi_calldata().empty()) return reject(f, kFailedPrecondition, "blob carrier must have empty calldata", true);
     return reject(f, kUnimplemented, "blob settlement is not supported", true);
@@ -224,20 +328,32 @@ Reply StreamHandler::on_finalize(const ClientFrame& f) {
   in.from_block = fin.from_block();
   in.to_block = fin.to_block();
   in.terminal_hash = terminal;
-  in.parent = anchor_;
+  in.parent = S.anchor;
+  if (fin.from_block() > S.anchor.number + 1) {  // subrange: the predecessor is a validated block
+    const SessionEntry& p = S.blocks[fin.from_block() - S.anchor.number - 2];
+    in.parent.number = p.number;
+    in.parent.hash = p.hash;
+    in.parent.state_root = p.post_state_root;
+  }
   in.settlement = &s;
   for (uint64_t n = in.from_block; n <= in.to_block; ++n) {
-    const Entry& e = blocks_[n - anchor_.number - 1];
+    const SessionEntry& e = S.blocks[n - S.anchor.number - 1];
     in.blocks.push_back({e.number, e.hash, e.post_state_root});
   }
-  FinalizeOutcome out = session_->finalize(in);
+  FinalizeOutcome out = S.backend->finalize(in);
   if (!out.status.ok()) return reject(f, out.status.code, out.status.message, true);
   if (out.public_inputs_hash.size() != 32 || out.proof.size() + 64 > cfg_.max_reply_bytes)
     return reject(f, kInternal, "backend produced an unusable proof", true);
 
+  S.proved_upto = std::max(S.proved_upto, in.to_block);
+  if (in.parent.number > S.anchor.number) {  // promote the selected predecessor to anchor
+    S.blocks.erase(S.blocks.begin(), S.blocks.begin() + (in.parent.number - S.anchor.number));
+    S.anchor = in.parent;
+    S.backend->promote_anchor(in.parent.number);
+  }
   Reply r;
   r.close_stream = true;
-  r.frame.set_session_id(session_id_);
+  r.frame.set_session_id(S.id);
   r.frame.set_request_id(f.request_id());
   r.frame.set_epoch(epoch_);
   r.frame.mutable_proof()->set_public_inputs_hash(std::move(out.public_inputs_hash));

@@ -1,5 +1,8 @@
 #pragma once
+#include <deque>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -9,47 +12,79 @@ namespace eez {
 
 struct ServerConfig {
   uint64_t rollup_id = 1;
-  uint64_t max_request_blocks = 0;         // 0 = unlimited; counted per session
-  uint64_t max_request_bytes = 0;          // sum of BlockWitness sizes per session
-  uint64_t max_request_witness_items = 0;  // state+codes+keys+headers entries per session
+  uint64_t max_request_blocks = 0;         // 0 = unlimited; counted over a session's unproved suffix
+  uint64_t max_request_bytes = 0;          // sum of BlockWitness sizes over the unproved suffix
+  uint64_t max_request_witness_items = 0;  // state+codes+keys+headers entries over the unproved suffix
+  size_t max_sessions = 64;                // retained sessions
   size_t max_reply_bytes = 64 * 1024;      // Composer decoding limit for a ServerFrame
 };
 
 struct Reply {
   prove::v1::ServerFrame frame;
-  bool close_stream = false;  // Proof ends the baseline stream
+  bool close_stream = false;  // Proof and Cancelled end the stream
 };
 
-// Baseline state machine for one ProveStream: one stream-local session, sequential frames.
+struct SessionEntry {
+  uint64_t number;
+  Hash hash, parent_hash, post_state_root;
+  std::string rlp;
+  uint64_t bytes, items;
+};
+
+// A session survives its stream; a stream owns it until another stream resumes it.
+struct Session {
+  std::mutex mu;
+  std::string id;
+  uint64_t epoch = 1;
+  const void* owner = nullptr;  // stream token of the live attachment, null when detached
+  SessionAnchor anchor;
+  std::vector<SessionEntry> blocks;  // blocks[i].number == anchor.number + 1 + i
+  uint64_t proved_upto = 0;          // blocks up to this number are covered by a Proof
+  std::unique_ptr<SessionBackend> backend;
+
+  uint64_t tip_number() const { return anchor.number + blocks.size(); }
+  const Hash& tip_hash() const { return blocks.empty() ? anchor.hash : blocks.back().hash; }
+  const Hash& tip_root() const { return blocks.empty() ? anchor.state_root : blocks.back().post_state_root; }
+};
+
+class SessionStore {
+ public:
+  explicit SessionStore(size_t max_sessions = 64) : max_(max_sessions) {}
+  // Evicts the oldest detached session at capacity; null when every session is attached.
+  std::shared_ptr<Session> create(std::string id);
+  std::shared_ptr<Session> find(const std::string& id);
+  void erase(const std::string& id);
+
+ private:
+  std::mutex mu_;
+  size_t max_;
+  std::deque<std::shared_ptr<Session>> order_;
+  std::map<std::string, std::shared_ptr<Session>> by_id_;
+};
+
+// State machine for one ProveStream; frames are handled sequentially.
 class StreamHandler {
  public:
-  StreamHandler(const ServerConfig& cfg, ProvingBackend& backend) : cfg_(cfg), backend_(backend) {}
+  StreamHandler(const ServerConfig& cfg, ProvingBackend& backend, SessionStore& store)
+      : cfg_(cfg), backend_(backend), store_(store) {}
+  ~StreamHandler();
   Reply handle(const prove::v1::ClientFrame& frame);
 
  private:
-  struct Entry {
-    uint64_t number;
-    Hash hash, parent_hash, post_state_root;
-    std::string rlp;
-  };
-
   Reply reject(const prove::v1::ClientFrame& f, int code, std::string msg, bool bound);
   Reply on_begin(const prove::v1::ClientFrame& f);
+  Reply on_resume(const prove::v1::ClientFrame& f);
+  Reply on_rewind(const prove::v1::ClientFrame& f);
+  Reply on_cancel(const prove::v1::ClientFrame& f);
   Reply on_block(const prove::v1::ClientFrame& f);
   Reply on_finalize(const prove::v1::ClientFrame& f);
-  uint64_t tip_number() const { return anchor_.number + blocks_.size(); }
-  const Hash& tip_hash() const { return blocks_.empty() ? anchor_.hash : blocks_.back().hash; }
-  const Hash& tip_root() const { return blocks_.empty() ? anchor_.state_root : blocks_.back().post_state_root; }
+  Reply ready(const prove::v1::ClientFrame& f);
 
   const ServerConfig& cfg_;
   ProvingBackend& backend_;
-  bool bound_ = false;
-  std::string session_id_;
-  uint64_t epoch_ = 1;
-  SessionAnchor anchor_;
-  std::vector<Entry> blocks_;  // blocks_[i].number == anchor_.number + 1 + i
-  std::unique_ptr<SessionBackend> session_;
-  uint64_t used_blocks_ = 0, used_bytes_ = 0, used_items_ = 0;
+  SessionStore& store_;
+  std::shared_ptr<Session> s_;
+  uint64_t epoch_ = 0;  // last epoch this stream was told
 };
 
 }  // namespace eez

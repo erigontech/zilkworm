@@ -11,7 +11,7 @@ namespace {
 void usage() {
   std::cerr << "eez_prover_server --oracle FILE [--listen ADDR] [--rollup-id N]\n"
                "  [--max-message-bytes N] [--max-request-blocks N] [--max-request-bytes N]\n"
-               "  [--max-request-witness-items N]\n";
+               "  [--max-request-witness-items N] [--max-sessions N]\n";
 }
 }  // namespace
 
@@ -28,6 +28,7 @@ int main(int argc, char** argv) {
     else if (a == "--max-message-bytes") max_message = std::strtoull(next(), nullptr, 10);
     else if (a == "--max-request-blocks") cfg.max_request_blocks = std::strtoull(next(), nullptr, 10);
     else if (a == "--max-request-bytes") cfg.max_request_bytes = std::strtoull(next(), nullptr, 10);
+    else if (a == "--max-sessions") cfg.max_sessions = std::strtoull(next(), nullptr, 10);
     else if (a == "--max-request-witness-items") cfg.max_request_witness_items = std::strtoull(next(), nullptr, 10);
     else return usage(), 2;
   }

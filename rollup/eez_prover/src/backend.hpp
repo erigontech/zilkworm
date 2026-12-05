@@ -77,6 +77,10 @@ class SessionBackend {
   virtual BlockOutcome add_block(const BlockInput& in) = 0;
   // A failed finalize yields no proof and leaves the added blocks untouched.
   virtual FinalizeOutcome finalize(const FinalizeInput& in) = 0;
+  // Drops every block above ancestor_number; the session anchor is never rewound.
+  virtual void rewind(uint64_t ancestor_number) = 0;
+  // After a Proof: blocks below `number` can be released (it is the promoted anchor).
+  virtual void promote_anchor(uint64_t number) { (void)number; }
 };
 
 class ProvingBackend {

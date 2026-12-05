@@ -14,6 +14,7 @@ class FakeSession final : public SessionBackend {
     return out;
   }
   FinalizeOutcome finalize(const FinalizeInput& in) override { return fn_(in); }
+  void rewind(uint64_t) override {}
 
  private:
   const FakeBackend::FinalizeFn& fn_;
