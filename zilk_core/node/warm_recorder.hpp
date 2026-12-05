@@ -157,6 +157,8 @@ class WarmRecorder {
     size_t rewarm_some(size_t max_keys);  //!< claims and reads up to max_keys planned keys; returns keys read
     std::filesystem::path file() const { return cfg_.dir / "keys.wrec"; }
     uint64_t budget() const;
+    //! The plan's code keys, rank order (empty before load()).
+    std::vector<evmc::bytes32> code_keys() const;
 
     struct Stats {
         uint64_t planned{0}, done{0}, done_bytes{0}, majflt{0}, keys{0}, dropped{0}, yields{0};

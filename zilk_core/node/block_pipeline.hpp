@@ -43,6 +43,7 @@
 #include <zilk_core/node/pipeline_util.hpp>  // CgroupSample (--log-detail §1.7.4)
 #include <zilk_core/node/prefetch.hpp>
 #include <zilk_core/node/reaper.hpp>
+#include <zilk_core/node/fill_warm.hpp>
 #include <zilk_core/node/warm_recorder.hpp>
 #include <zilk_core/node/witness_recorder.hpp>
 #include <zilk_core/node/witness_store.hpp>
@@ -425,6 +426,10 @@ class BlockPipeline {
         unsigned warm_record_threads{8};       //!< --warm-record-threads
         double warm_record_halflife{300};      //!< --warm-record-halflife, blocks
         uint64_t warm_record_snapshot_s{600};   //!< --warm-record-snapshot-s, 0 = at stop only
+        //! --fill-warm on: a low-priority thread reads contract code into the page
+        //! cache while the container has headroom (fill_warm.hpp). Off: no thread.
+        bool fill_warm{false};
+        uint64_t fill_warm_free_bytes{3ull << 30};  //!< --fill-warm-free-gib: memory.max - memory.current the fill keeps
         //! Called on the committing thread once a block has landed, with its
         //! number. The pool's stale sweep hangs off it.
         std::function<void(uint64_t)> after_commit;
@@ -554,6 +559,9 @@ class BlockPipeline {
     //! The VALID line's "warmrec" object with its leading comma; empty with --warm-record off.
     std::string warmrec_json() { return warm_rec_ ? warm_rec_->json() : std::string{}; }
     WarmRecorder* warm_rec_for_test() noexcept { return warm_rec_.get(); }
+    //! The VALID line's "fill" object with its leading comma; empty with --fill-warm off.
+    std::string fill_json() const;
+    FillWarm* fill_warm_for_test() noexcept { return fill_warm_.get(); }
     //! The engine API calls this once the pool has dropped a VALID block's transactions (--pool-warm-dump reads it).
     void note_pool_settled(uint64_t head) noexcept { pool_settled_.store(head, std::memory_order_release); }
     //! The VALID line's "pressure" object with its leading comma; empty with --mem-pressure-adapt off.
@@ -834,6 +842,7 @@ class BlockPipeline {
     HostDb& db_;
     Config cfg_;
     std::unique_ptr<WarmRecorder> warm_rec_;  //!< --warm-record; early: the reader threads that feed it go first
+    std::unique_ptr<FillWarm> fill_warm_;     //!< --fill-warm; beside it, stopped before the store's readers go
     bool no_reuse_once_{false};  //!< set for the re-run after a failed reuse
     evmc::bytes32 mismatch_dumped_{};  //!< the block whose failed root is already in mismatch_dir
     //! Z6M_DEBUG_FOLD set to anything but empty or "0" at construction: the

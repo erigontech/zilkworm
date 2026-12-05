@@ -13,6 +13,7 @@
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/prefetch.hpp>
 #include <zilk_core/node/slot_track.hpp>
+#include <zilk_core/node/fill_warm.hpp>
 #include <zilk_core/node/warm_recorder.hpp>
 
 #include <bit>
@@ -343,6 +344,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             dbl_note_(ns, t2);
         }
         warm_note_code(code_hash, out.size());
+        fill_note_code(code_hash);  // --fill-warm's executed-by-count rank
         return out;
     }
 
