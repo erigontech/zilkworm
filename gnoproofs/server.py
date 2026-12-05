@@ -190,7 +190,7 @@ class Api:
                     "erigon_head": st.get("erigon_head"), "erigon_head_ts": st.get("erigon_head_ts"), "block_source": st.get("block_source"),
                     "loop": {k: loop.get(k) for k in ("state", "backend", "chainTip", "provenHead", "settledTerminal",
                                                       "provenLag", "settledLag", "behind", "settleHalted", "updatedAt",
-                                                      "perBlockMs", "lastError")},
+                                                      "perBlockMs", "lastError", "mode", "jumps", "testMaxLag")},
                     "indexed_proven_head": indexed,
                     "indexer_lag_blocks": (loop.get("provenHead") - indexed) if loop.get("provenHead") and indexed else None,
                     "indexer": {"last_tick": st.get("last_tick"), "tick_ms": st.get("tick_ms"), "errors": st.get("errors"),

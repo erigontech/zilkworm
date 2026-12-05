@@ -47,6 +47,8 @@ CREATE TABLE IF NOT EXISTS job_time(prover_id TEXT, block_number INTEGER, block_
   leaf_ms INTEGER, PRIMARY KEY(prover_id, block_number, block_hash));
 CREATE TABLE IF NOT EXISTS cursor(name TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS segment(prover_id TEXT, run TEXT, first_block INTEGER, last_block INTEGER, PRIMARY KEY(prover_id, run));
+CREATE TABLE IF NOT EXISTS skipped_span(prover_id TEXT, run TEXT, first_block INTEGER, last_block INTEGER, at REAL, reason TEXT,
+  PRIMARY KEY(prover_id, first_block));
 """
 
 
@@ -401,6 +403,11 @@ class Indexer:
                 sets = ",".join(f"{k}=?" for k in upd)
                 db.execute(f"UPDATE aggregate SET {sets} WHERE prover_id=? AND range_from=? AND range_to=?",
                            (*upd.values(), prover, f, to))
+        elif stage == "loop" and status == "skipped":
+            if e.get("from") is not None and e.get("to") is not None:
+                db.execute("INSERT OR REPLACE INTO skipped_span VALUES(?,?,?,?,?,?)",
+                           (prover, run, e["from"], e["to"], t, e.get("reason")))
+            db.execute("UPDATE aggregate SET status='abandoned' WHERE prover_id=? AND status='running' AND tx_hash IS NULL", (prover,))
         elif stage == "loop" and status == "stopped" and run:
             db.execute("UPDATE aggregate SET status='abandoned' WHERE prover_id=? AND status='running' AND tx_hash IS NULL", (prover,))
         elif stage == "loop" and status in ("warning", "retrying", "stopped"):
@@ -553,9 +560,13 @@ class Indexer:
                    "txCount": got[n]["txCount"]} for n in want]
         elif want:
             res = rpc_batch(self.erigon, [("eth_getBlockByNumber", [hex(n), False]) for n in want])
+        if want:
             top = nxt - 1
             for n, b in zip(want, res):
                 if not b:
+                    # beacon node pruned it: never comes back
+                    if self.beacon and n == top + 1 and n < head - 64:
+                        top = n
                     continue
                 db.execute("INSERT OR REPLACE INTO block VALUES(?,?,?,?,?,?,?,?)", (
                     n, b["hash"].lower(), b["parentHash"].lower(), b["stateRoot"].lower(), hexint(b["timestamp"]),
@@ -784,8 +795,9 @@ class Indexer:
                 continue
             rows = db.execute("""SELECT b.number FROM block b WHERE b.timestamp<? AND EXISTS (SELECT 1 FROM segment g
                 WHERE g.prover_id=? AND b.number BETWEEN g.first_block AND coalesce(g.last_block, 1<<62)) AND NOT EXISTS
+                (SELECT 1 FROM skipped_span s WHERE s.prover_id=? AND b.number BETWEEN s.first_block AND s.last_block) AND NOT EXISTS
                 (SELECT 1 FROM proof p WHERE p.prover_id=? AND p.block_number=b.number AND p.claimed_hash=b.hash
-                AND p.publics_check<>'mismatch') ORDER BY b.number""", (now - GRACE_S, pr, pr)).fetchall()
+                AND p.publics_check<>'mismatch') ORDER BY b.number""", (now - GRACE_S, pr, pr, pr)).fetchall()
             runs, cur = [], None
             for (n,) in rows:
                 if cur and n == cur[1] + 1:
