@@ -94,6 +94,32 @@ class FaultProbe {
     std::chrono::steady_clock::duration spent_{};
 };
 
+//! --log-detail's fa window (plan 4 item 7): the cgroup readings at execute()'s entry and
+//! exit, the worker pools' schedstat at its exit. Nothing with the flag off.
+struct FaWindow {
+    FaMeter& m;
+    Outcome::FaultAttrib& fa;
+    std::vector<int> tids;
+    const bool on;
+    FaWindow(FaMeter& m_, Outcome::FaultAttrib& fa_, bool on_, const std::string& dir, std::vector<int> t)
+        : m(m_), fa(fa_), tids(std::move(t)), on(on_) {
+        if (!on) return;
+        m.open(dir);
+        m.start();
+    }
+    ~FaWindow() {
+        if (!on) return;
+        const FaDeltas d = m.finish(tids);
+        fa.valid = true;
+        fa.rq_us = d.rq_us;
+        fa.rios = d.rios;
+        fa.rbytes = d.rbytes;
+        fa.steal = d.steal;
+        fa.scan = d.scan;
+        fa.psi_some_us = d.psi_some_us;
+    }
+};
+
 //! What the serial pass's meter reads of the serial state's backend (SerialStats::probe): the reads that reached it,
 //! and how long they took. DbHostBackend counts them already, and times each (the "db_*" figures), on the one thread
 //! that executes the serial pass; the meter takes the difference between two samples.
@@ -1098,10 +1124,23 @@ BlockPlan BlockPipeline::plan_block(const Config& cfg, bool catchup, bool batch_
     return p;
 }
 
+std::vector<int> BlockPipeline::fa_tids() const {
+    // The pool runs the speculation, the prefetch and the warming: the block's worker threads.
+    std::vector<int> v;
+    if (pool_threads_ != nullptr)
+        for (const int t : pool_threads_->tids())
+            if (t > 0) v.push_back(t);
+    return v;
+}
+
 BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, bool catchup,
                                               const std::vector<uint8_t>* pool_stamped,
                                               const std::vector<uint8_t>* pool_warmed) {
     Outcome out{};
+    // --log-detail's fa meter: cgroup start/end readings and the worker pools' schedstat.
+    FaWindow fa_window{fa_meter_, out.fa, cfg_.log_detail,
+                       cfg_.test_hooks != nullptr ? cfg_.test_hooks->fa_dir : std::string{},
+                       cfg_.log_detail ? fa_tids() : std::vector<int>{}};
     // execute()'s exit after TotalUs: t_exit0 = TotalUs done, t_exit1 = the stats dtors done (EnginePin reads it).
     std::chrono::steady_clock::time_point t_exit0{}, t_exit1{};
     if (reaper_) out.us.reap = reaper_->last_us();

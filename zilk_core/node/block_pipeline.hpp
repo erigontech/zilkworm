@@ -41,6 +41,7 @@
 #include <zilk_core/node/txpool.hpp>
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/pipeline_util.hpp>  // CgroupSample (--log-detail §1.7.4)
+#include <zilk_core/node/fault_attrib.hpp>   // the fa meter (plan 4 item 7)
 #include <zilk_core/node/prefetch.hpp>
 #include <zilk_core/node/reaper.hpp>
 #include <zilk_core/node/warm_recorder.hpp>
@@ -110,6 +111,8 @@ class BlockPipeline {
         bool account_fold_wrong_root{false};
         //! 1: the root-writes-only check names a wrong root, so the verdict's refold finds the header's; 2: and the refold meets a fault.
         uint8_t verdict_refold_seam{0};
+        //! --log-detail's fa meter reads this cgroup directory instead of resolving the process's own.
+        std::string fa_dir;
     };
 
     struct Config {
@@ -621,6 +624,10 @@ class BlockPipeline {
     //! The cgroup counters' deltas a -> b (valid set; run_delay_us is not a cgroup figure: 0).
     static Outcome::Refault refault_delta(const CgroupSample& a, const CgroupSample& b) noexcept;
 
+    //! --log-detail's fa meter: the tids of the block's worker threads -- the one pool
+    //! runs the speculation, the prefetch and the warming.
+    std::vector<int> fa_tids() const;
+
     //! --front-overlap: hand one payload's decoded transaction bytes to the
     //! front pool. Returns a pass the engine thread waits on where it needs the
     //! results; empty (and nothing started, and *raw_txs untouched) when the
@@ -997,6 +1004,7 @@ class BlockPipeline {
     std::atomic<int> engine_tid_{0};  //!< the thread that ran the last execute()
     std::vector<std::pair<int, uint64_t>> rd_prev_;  //!< run delay per tid at the last take_refault (refault_mu_)
     RunDelayReader rd_reader_;  //!< refault_mu_
+    FaMeter fa_meter_;  //!< plan 4 item 7's fa window, engine thread
     mutable std::mutex refault_mu_;  //!< the take_refault writer and the line's pressure_json reader, on any thread
     MemPressure pressure_;  //!< fed by take_refault()
     bool pool_kick_{false};

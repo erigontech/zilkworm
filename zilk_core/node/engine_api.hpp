@@ -82,6 +82,8 @@ std::string p4_parts_json(const BlockPipeline::Outcome& out);
 std::string coldmiss_static_json(const BlockPipeline::Outcome& out);
 //! `,"refault":{...}` (--log-detail).
 std::string refault_json(const BlockPipeline::Outcome& out);
+//! `,"fa":{...}` (--log-detail, plan 4 item 7's fault attribution).
+std::string fa_json(const BlockPipeline::Outcome& out);
 
 //! The re-speculation's figures (Outcome::Micros::Respec) as members of the VALID line's "us"."parts" object, between the
 //! speculative warming's and the serial pass's meter: a comma, then `"respec_mode":N,"respec_predicted":N,...` and nothing

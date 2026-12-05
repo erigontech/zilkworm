@@ -1,0 +1,238 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+
+#include "fault_attrib.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <fstream>
+#include <string>
+
+#ifdef __linux__
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+namespace zilkworm::host {
+
+namespace {
+//! The decimal value that starts at or after `at`, skipping spaces.
+uint64_t digits_from(std::string_view text, size_t at) noexcept {
+    while (at < text.size() && text[at] == ' ') ++at;
+    uint64_t v = 0;
+    for (; at < text.size() && text[at] >= '0' && text[at] <= '9'; ++at) v = v * 10 + static_cast<uint64_t>(text[at] - '0');
+    return v;
+}
+
+//! The line that starts with `key` plus a space, and includes it: its value's offset, else npos.
+size_t key_in_line(std::string_view line, std::string_view key) noexcept {
+    if (line.size() <= key.size() || line.compare(0, key.size(), key) != 0 || line[key.size()] != ' ') return std::string_view::npos;
+    return key.size();
+}
+
+//! A thread's schedstat fd; -1 for a tid that is 0 or a file that cannot be opened.
+int open_schedstat(int tid) noexcept {
+#ifdef __linux__
+    if (tid <= 0) return -1;
+    char path[64];
+    std::snprintf(path, sizeof path, "/proc/self/task/%d/schedstat", tid);
+    return ::open(path, O_RDONLY | O_CLOEXEC);
+#else
+    (void)tid;
+    return -1;
+#endif
+}
+
+//! The fd's current run-queue wait, ns; 0 for a -1 fd or a gone thread (ESRCH).
+uint64_t read_schedstat(int fd) noexcept {
+#ifdef __linux__
+    if (fd < 0) return 0;
+    char buf[96];
+    const ssize_t n = ::pread(fd, buf, sizeof buf - 1, 0);
+    return n > 0 ? parse_schedstat_run_ns(std::string_view{buf, static_cast<size_t>(n)}) : 0;
+#else
+    (void)fd;
+    return 0;
+#endif
+}
+
+}  // namespace
+
+void parse_io_stat(std::string_view text, uint64_t& rios, uint64_t& rbytes) noexcept {
+    rios = 0;
+    rbytes = 0;
+    for (size_t pos = 0; pos < text.size();) {
+        const size_t eol = text.find('\n', pos);
+        const std::string_view line = text.substr(pos, eol == std::string_view::npos ? text.size() - pos : eol - pos);
+        if (const auto p = line.find(" rbytes="); p != std::string_view::npos) rbytes += digits_from(line, p + 8);
+        if (const auto p = line.find(" rios="); p != std::string_view::npos) rios += digits_from(line, p + 6);
+        if (eol == std::string_view::npos) break;
+        pos = eol + 1;
+    }
+}
+
+void parse_memory_reclaim(std::string_view text, uint64_t& pgsteal, uint64_t& pgscan) noexcept {
+    pgsteal = 0;
+    pgscan = 0;
+    for (size_t pos = 0; pos < text.size();) {
+        const size_t eol = text.find('\n', pos);
+        const std::string_view line = text.substr(pos, eol == std::string_view::npos ? text.size() - pos : eol - pos);
+        if (const auto p = key_in_line(line, "pgsteal"); p != std::string_view::npos) pgsteal = digits_from(line, p);
+        if (const auto p = key_in_line(line, "pgscan"); p != std::string_view::npos) pgscan = digits_from(line, p);
+        if (eol == std::string_view::npos) break;
+        pos = eol + 1;
+    }
+}
+
+uint64_t parse_pressure_some_us(std::string_view text) noexcept {
+    for (size_t pos = 0; pos < text.size();) {
+        const size_t eol = text.find('\n', pos);
+        const std::string_view line = text.substr(pos, eol == std::string_view::npos ? text.size() - pos : eol - pos);
+        if (key_in_line(line, "some") != std::string_view::npos) {
+            if (const auto p = line.find("total="); p != std::string_view::npos) return digits_from(line, p + 6);
+            return 0;
+        }
+        if (eol == std::string_view::npos) break;
+        pos = eol + 1;
+    }
+    return 0;
+}
+
+uint64_t parse_schedstat_run_ns(std::string_view text) noexcept {
+    // "<on-cpu ns> <run-queue wait ns> <timeslices>"
+    size_t i = 0;
+    while (i < text.size() && text[i] >= '0' && text[i] <= '9') ++i;
+    if (i == 0 || i == text.size() || text[i] != ' ') return 0;
+    ++i;
+    uint64_t v = 0;
+    size_t d = 0;
+    for (; i < text.size() && text[i] >= '0' && text[i] <= '9'; ++i, ++d) v = v * 10 + static_cast<uint64_t>(text[i] - '0');
+    return d > 0 ? v : 0;
+}
+
+#ifdef __linux__
+namespace {
+
+bool readable(const std::string& path) noexcept {
+    return ::access(path.c_str(), R_OK) == 0;
+}
+
+//! The process's cgroup dir: /proc/self/cgroup's path under /sys/fs/cgroup when it resolves,
+//! else that root itself (a container's private cgroup namespace), else the v1 memory controller.
+std::string resolve_cgroup_dir() {
+    std::string v1;
+    {
+        std::ifstream f{"/proc/self/cgroup"};
+        std::string line;
+        while (std::getline(f, line)) {
+            const auto p1 = line.find(':');
+            if (p1 == std::string::npos) continue;
+            const auto p2 = line.find(':', p1 + 1);
+            if (p2 == std::string::npos) continue;
+            if (p1 == 1 && line[0] == '0' && line[p1 + 1] == ':') {  // v2 unified: "0::<path>"
+                const std::string path = std::string{"/sys/fs/cgroup"} + line.substr(p2 + 1);
+                if (readable(path + "/memory.stat")) return path;
+                continue;
+            }
+            if (v1.empty() && line.substr(p1 + 1, p2 - p1 - 1).find("memory") != std::string::npos)
+                v1 = std::string{"/sys/fs/cgroup/memory"} + line.substr(p2 + 1);
+        }
+    }
+    if (readable("/sys/fs/cgroup/memory.stat")) return "/sys/fs/cgroup";
+    if (!v1.empty() && readable(v1 + "/memory.stat")) return v1;
+    return {};
+}
+
+}  // namespace
+#endif
+
+FaCgroupReader::~FaCgroupReader() {
+#ifdef __linux__
+    for (const int fd : fds_)
+        if (fd >= 0) ::close(fd);
+#endif
+}
+
+void FaCgroupReader::open(const std::string& dir) noexcept {
+#ifdef __linux__
+    if (open_()) return;
+    try {
+        dir_ = dir.empty() ? resolve_cgroup_dir() : dir;
+        if (dir_.empty()) return;
+        const char* const names[3] = {"memory.stat", "memory.pressure", "io.stat"};
+        for (size_t i = 0; i < 3; ++i) {
+            const std::string path = dir_ + "/" + names[i];
+            fds_[i] = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        }
+    } catch (...) {
+    }
+#else
+    (void)dir;
+#endif
+}
+
+FaCounters FaCgroupReader::read() noexcept {
+    FaCounters c;
+#ifdef __linux__
+    // The files are rewritten in place by the kernel, so an offset-0 pread on a kept fd is the fresh reading.
+    if (fds_[0] >= 0) {
+        const ssize_t n = ::pread(fds_[0], buf_, sizeof buf_, 0);
+        if (n > 0) parse_memory_reclaim(std::string_view{buf_, static_cast<size_t>(n)}, c.pgsteal, c.pgscan);
+    }
+    if (fds_[1] >= 0) {
+        const ssize_t n = ::pread(fds_[1], buf_, sizeof buf_, 0);
+        if (n > 0) c.psi_some_us = parse_pressure_some_us(std::string_view{buf_, static_cast<size_t>(n)});
+    }
+    if (fds_[2] >= 0) {
+        const ssize_t n = ::pread(fds_[2], buf_, sizeof buf_, 0);
+        if (n > 0) parse_io_stat(std::string_view{buf_, static_cast<size_t>(n)}, c.rios, c.rbytes);
+    }
+#endif
+    return c;
+}
+
+void FaMeter::start() noexcept {
+    first_ = cg_.read();
+}
+
+FaMeter::~FaMeter() {
+#ifdef __linux__
+    for (const int fd : fds_)
+        if (fd >= 0) ::close(fd);
+#endif
+}
+
+FaDeltas FaMeter::finish(const std::vector<int>& tids) noexcept {
+    FaDeltas d;
+    const FaCounters last = cg_.read();
+    const auto sub = [](uint64_t b, uint64_t a) noexcept { return b >= a ? b - a : 0; };
+    d.rios = sub(last.rios, first_.rios);
+    d.rbytes = sub(last.rbytes, first_.rbytes);
+    d.steal = sub(last.pgsteal, first_.pgsteal);
+    d.scan = sub(last.pgscan, first_.pgscan);
+    d.psi_some_us = sub(last.psi_some_us, first_.psi_some_us);
+    if (tids != tids_) {  // first block, or the pool changed: a fresh set has no previous reading
+        try {
+            tids_ = tids;
+            for (const int fd : fds_)
+                if (fd >= 0) ::close(fd);
+            fds_.assign(tids.size(), -1);
+            prev_.assign(tids.size(), 0);
+        } catch (...) {
+            tids_.clear();  // the next block retries the fresh set, never indexing a stale fd list
+            return d;
+        }
+        for (size_t i = 0; i < tids.size(); ++i) fds_[i] = open_schedstat(tids[i]);
+        return d;
+    }
+    uint64_t rq_ns = 0;
+    for (size_t i = 0; i < tids.size(); ++i) {
+        const uint64_t v = read_schedstat(fds_[i]);
+        rq_ns += v >= prev_[i] ? v - prev_[i] : 0;
+        prev_[i] = v;
+    }
+    d.rq_us = rq_ns / 1000;
+    return d;
+}
+
+}  // namespace zilkworm::host

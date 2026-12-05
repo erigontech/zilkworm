@@ -803,6 +803,28 @@ std::string refault_json(const BlockPipeline::Outcome& out) {
            ",\"run_delay_us\":" + std::to_string(r.run_delay_us) + "}";
 }
 
+std::string fa_json(const BlockPipeline::Outcome& out) {
+    // --log-detail (plan 4 item 7): what the block's faults held. rq_us: the worker pools'
+    // run-queue wait; rios/rmib: the cgroup's io.stat reads, ops and MiB; us_per_fault: the
+    // block's reading threads' off-CPU time (tclass) over the process's major faults; kib_per_fault:
+    // the cgroup's read bytes per fault; steal/scan: memory.stat's reclaimed pages; psi_some_us:
+    // memory.pressure's "some" stall time. Glossary: docs/host-exec/valid-line.md.
+    const auto& f = out.fa;
+    if (!f.valid) return {};
+    const uint64_t off_us = uint64_t{out.attrib.spec_off_us} + out.attrib.respec_off_us + out.attrib.race_off_us +
+                            out.attrib.warm_off_us + out.attrib.fold_off_us + out.attrib.engine_off_us;
+    const uint64_t mf = out.majflt.total;
+    const uint64_t us_per_fault = mf != 0 ? off_us / mf : 0;
+    const uint64_t kib_per_fault = mf != 0 ? f.rbytes / mf / 1024 : 0;
+    constexpr uint64_t kMiB = uint64_t{1} << 20;
+    return ",\"fa\":{\"rq_us\":" + std::to_string(f.rq_us) + ",\"rios\":" + std::to_string(f.rios) +
+           ",\"rmib\":" + std::to_string((f.rbytes + kMiB / 2) / kMiB) +
+           ",\"us_per_fault\":" + std::to_string(us_per_fault) +
+           ",\"kib_per_fault\":" + std::to_string(kib_per_fault) +
+           ",\"steal\":" + std::to_string(f.steal) + ",\"scan\":" + std::to_string(f.scan) +
+           ",\"psi_some_us\":" + std::to_string(f.psi_some_us) + "}";
+}
+
 std::string mem_json(const BlockPipeline::Outcome& out) {
     // --log-detail: the container's absolute memory levels (MiB) and memory.events deltas.
     const auto& m = out.mem;
@@ -1392,7 +1414,8 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 // (the engine's db waits in exec + the awaited runs' db share),
                                 // "poolsplit" the block's transactions and their runs split
                                 // by the pool's pre-execution, "refault" the container's own cgroup
-                                // deltas over the block, "mem" its absolute levels (glossary: docs/host-exec/valid-line.md).
+                                // deltas over the block, "mem" its absolute levels, "fa" what the
+                                // block's faults held (glossary: docs/host-exec/valid-line.md).
                                 (detail ? ",\"cp_cold_us\":" +
                                               std::to_string(static_cast<uint64_t>(job.out.us.db_account) + job.out.us.db_slot +
                                                              job.out.us.db_code + job.out.race_tx.db_us)
@@ -1406,6 +1429,7 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 (detail ? poolfill_json(job.out) : std::string{}) +
                                 (detail && job.out.refault.valid ? refault_json(job.out) : std::string{}) +
                                 (detail && job.out.mem.valid ? mem_json(job.out) : std::string{}) +
+                                (detail ? fa_json(job.out) : std::string{}) +
                                 // the hotter-contract warmer's tally, "" with --hot-warm off
                                 pipe_.hotwarm_json() + pipe_.warmrec_json() + pipe_.pressure_json() +
                                 // --absent-filter: the block's cumulative probes, "absent" answers,
