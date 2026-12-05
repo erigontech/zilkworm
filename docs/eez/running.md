@@ -75,15 +75,16 @@ RUNBOOK is `devnet/RUNBOOK.md` in the EEZ work directory (not in this repository
 | Run | `python3 tools/scripts/eez_b1_shadow.py --l1-rpc URL --l2-rpc URL --deployments <devnet/deployments> --eez-input BIN --native BIN --elf ELF --oracle rollup/vectors/gen_eez_public_inputs_v1.py --work DIR --out b1_shadow.jsonl` |
 | Output | One JSONL row per settled batch: `window`, `blocks`, `txs`, `status` (`match` or `out_of_scope`), `emu_steps`, `emu_ms`, native, emulator and calldata-derived digests |
 | Show | The tracker page `/eez` (`gnoproofs/README.md`) reads the file |
-| Result (first run) | 123 batches, 122 match, 1 out of scope (180 blocks), 0 mismatches |
+| Result | first run 123 batches, 122 match; through 2026-12-06 312 batches, 311 match, 1 out of scope (180 blocks), 0 mismatches |
 
 ## B2 attach
 
-To be filled by the B2 worker.
+Full steps are in the RUNBOOK B2 section (`temp/runtime/gnosis/EEZ/devnet/RUNBOOK.md`).
 
 | Step | Pointer |
 |---|---|
-| Composer patch (`EEZ_PROVERS ...=snark`, `EEZ_PROVER_EXCHANGE_TIMEOUT_MS`) | RUNBOOK "Attach an extra prover" |
-| Deploy `ZilkwormProofSystem` over the mock verifier | `contracts/script/DeployZilkwormProofSystem.s.sol` |
-| Register the vkey, raise the threshold | to do |
-| Observe a settled batch with the Zilkworm proof | to do |
+| Composer patch (`EEZ_PROVERS ...=snark`, `EEZ_PROVER_EXCHANGE_TIMEOUT_MS`) | RUNBOOK "Attach an extra prover", image `eez-node:zilk` |
+| Deploy `ZilkwormProofSystem` over the mock verifier | `ALLOW_MOCK=1` with `contracts/script/DeployZilkwormProofSystem.s.sol` |
+| Register the vkey (`eez_input --print-vkey`), threshold 2 | RUNBOOK B2; raise to 2 after the first catch-up window (over 64 blocks) settles |
+| Server | `eez_prover --backend real --proof-producer mock`, bound to the enclave bridge gateway |
+| Result (first run) | 43 batches settled, 41 with signer and Zilkworm proofs (7 with transactions), Finalize median 1.2 s; a tampered proof makes the batch revert `InvalidProof` and the composer re-proves the window |
