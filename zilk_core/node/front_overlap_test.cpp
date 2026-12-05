@@ -18,12 +18,14 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <fstream>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <evmone_precompiles/secp256k1.hpp>
@@ -293,7 +295,8 @@ struct Node {
     //! answers from the database for a record whose own code store is empty).
     explicit Node(bool front, bool sax = false, const silkworm::ChainConfig& cfg = kChain,
                   std::vector<std::pair<evmc::address, Bytes>> contract_code = {},
-                  bool record_bal = true, bool note_after = false) {
+                  bool record_bal = true, bool note_after = false,
+                  std::function<void(BlockPipeline::Config&)> tune = {}) {
         chain = &cfg;
         rev = cfg.revision(0, 0);
         HostDb::Options o{};
@@ -418,6 +421,7 @@ struct Node {
         pc.front_overlap = front;
         pc.note_after_reply = note_after;
         pc.record_bal = record_bal ? BlockPipeline::Config::Bal::kOn : BlockPipeline::Config::Bal::kOff;  // --no-bal: the node records no block access list
+        if (tune) tune(pc);
         pipe = std::make_unique<BlockPipeline>(*db, pc);
         pipe->refresh_head();
         api = std::make_unique<EngineApi>(*pipe, *db, *chain);
@@ -2017,4 +2021,119 @@ TEST_CASE("a V4 payload on a Prague chain skips the V5 fields, by the fast parse
     const auto fast_before = sax.api->payloads_sax_fast();
     CHECK(sax.call_v4(p) == r_dom);
     CHECK(sax.api->payloads_sax_fast() == fast_before + 1);
+}
+
+namespace {
+
+void mix_bytes(uint64_t& h, const void* p, size_t n) noexcept {
+    const auto* b = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) {
+        h ^= b[i];
+        h *= 0x100000001b3ull;
+    }
+}
+
+//! What a node's store holds: meta, the flat rows and the blocks' headers and bodies. Two nodes that
+//! answered the same payloads with the same diff agree here.
+uint64_t store_digest(const HostDb& db) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    auto rt = db.begin_read();
+    REQUIRE(rt.has_value());
+    const Meta m = db.get_meta(*rt);
+    mix_bytes(h, &m.head, sizeof m.head);
+    mix_bytes(h, m.head_hash.bytes, sizeof m.head_hash.bytes);
+    mix_bytes(h, m.state_root.bytes, sizeof m.state_root.bytes);
+    (void)db.for_each_account(*rt, [&](const evmc::address& a, const AccountRow& row) {
+        mix_bytes(h, a.bytes, sizeof a.bytes);
+        uint8_t buf[kAccountRowMaxEncoded];
+        mix_bytes(h, buf, encode(row, buf));
+        return true;
+    });
+    (void)db.for_each_storage(*rt, [&](const evmc::address& a, const evmc::bytes32& slot, const evmc::bytes32& v) {
+        mix_bytes(h, a.bytes, sizeof a.bytes);
+        mix_bytes(h, slot.bytes, sizeof slot.bytes);
+        mix_bytes(h, v.bytes, sizeof v.bytes);
+        return true;
+    });
+    (void)db.for_each_code_hash(*rt, [&](const evmc::bytes32& ch) {
+        mix_bytes(h, ch.bytes, sizeof ch.bytes);
+        if (const auto body = db.get_code(*rt, ch)) {
+            const uint64_t n = body->size();
+            mix_bytes(h, &n, sizeof n);
+            mix_bytes(h, body->data(), body->size());
+        }
+    });
+    for (uint64_t n = 1; n <= m.head; ++n) {
+        if (const auto rlp = db.get_header_rlp(*rt, n)) mix_bytes(h, rlp->data(), rlp->size());
+        if (const auto c = db.get_canonical(*rt, n)) {
+            mix_bytes(h, c->bytes, sizeof c->bytes);
+            if (const auto body = db.get_body_rlp(*rt, *c)) mix_bytes(h, body->data(), body->size());
+        }
+    }
+    return h;
+}
+
+Bytes witness_at(Node& n, uint64_t number) {
+    auto rt = n.db->begin_read();
+    REQUIRE(rt.has_value());
+    const auto w = n.db->get_witness(*rt, number);
+    return w ? *w : Bytes{};
+}
+
+//! Whatever goes to std::cout while it lives (the node's log lines).
+struct Cout {
+    std::ostringstream buf;
+    std::streambuf* const old{std::cout.rdbuf(buf.rdbuf())};
+    ~Cout() { std::cout.rdbuf(old); }
+    Cout(const Cout&) = delete;
+    Cout& operator=(const Cout&) = delete;
+    std::string text() const { return buf.str(); }
+};
+
+}  // namespace
+
+// --p4-certain: the front pass hands the block's certain keys (senders, `to`s and their code, access
+// lists, EIP-7702 targets) to its reader pool at arrival. The pool only reads: the answers, the roots,
+// the witnesses and the store must be the ones the flag-off run gives. The VALID line names the arm and
+// carries the pool's figures in us.parts.
+TEST_CASE("BlockPipeline with --p4-certain on answers and commits as it does off",
+          "[node][pipeline][front][certain]") {
+    auto tune = [](bool on) {
+        return [on](BlockPipeline::Config& pc) {
+            pc.emit_witness = true;           // the witness is the per-block identity check
+            pc.flat_cache_bytes = 8u << 20;   // the pool's fills land here
+            pc.p4_certain = on;
+        };
+    };
+    Node off(true, false, kChain, {}, true, false, tune(false));
+    Node on(true, false, kChain, {}, true, false, tune(true));
+    for (int i = 0; i < 3; ++i) {
+        const silkworm::Block b = off.make_block(24);
+        const json p = off.payload_of(b);
+        std::string r_off, r_on;
+        std::string line_on, line_off;
+        {
+            const Cout cap;
+            r_off = off.call(p);
+            line_off = cap.text();
+        }
+        {
+            const Cout cap;
+            r_on = on.call(p);
+            line_on = cap.text();
+        }
+        INFO("block " << b.header.number << ": off " << r_off << " on " << r_on);
+        REQUIRE(json::parse(r_off)["result"]["status"] == "VALID");
+        CHECK(r_on == r_off);
+        CHECK(line_on.find("\"certain\":1") != std::string::npos);
+        CHECK(line_on.find("\"certain_n\":") != std::string::npos);
+        CHECK(line_off.find("\"certain\"") == std::string::npos);
+        REQUIRE(off.pipe->sync().has_value());
+        REQUIRE(on.pipe->sync().has_value());
+        CHECK(off.pipe->head().number == on.pipe->head().number);
+        CHECK(off.pipe->head().hash == on.pipe->head().hash);
+        CHECK(off.pipe->head().state_root == on.pipe->head().state_root);
+        CHECK(witness_at(off, b.header.number) == witness_at(on, b.header.number));
+    }
+    CHECK(store_digest(*off.db) == store_digest(*on.db));
 }
