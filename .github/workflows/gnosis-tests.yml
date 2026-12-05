@@ -1,0 +1,144 @@
+# Copyright 2026 The Zilkworm Authors
+# SPDX-License-Identifier: Apache-2.0
+
+# What of the Gnosis stack can be checked without a GPU, on every push to som/gnosis-zkrollup:
+# the node's host tests, the rollup suites on the fake ZisK toolchain, the contracts, the Python
+# live loop and settlement suites, and the image supervisor. Real proofs need the GPU machine
+# (docs/rollup/z6m-container.md). There is no pull_request trigger, so forks never run it.
+name: Gnosis Tests
+
+on:
+  push:
+    branches: [som/gnosis-zkrollup]
+    paths:
+      - zilk_core/**
+      - rollup/**
+      - contracts/**
+      - docker/z6m/**
+      - third_party/**
+      - tests/**
+      - cmake/**
+      - CMakeLists.txt
+      - .gitmodules
+      - .github/workflows/gnosis-tests.yml
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: gnosis-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-tests:
+    name: Node host tests (HOST_EXEC)
+    if: github.repository == 'erigontech/zilkworm'
+    runs-on: ubuntu-latest
+    environment: ci
+    timeout-minutes: 120
+    container:
+      image: ghcr.io/erigontech/zilkworm-ci:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.PAT_TOKEN || github.token }}
+          submodules: false
+
+      - name: Init submodules
+        uses: ./.github/actions/init-submodules
+        with:
+          token: ${{ secrets.PAT_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Build
+        run: |
+          cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DZILK_HOST_EXEC=ON -DZILK_NODE=ON
+          cmake --build build-host --target zilkworm.tests z6m_node z6m_reconcile
+
+      - name: Run
+        working-directory: build-host
+        run: ./zilkworm.tests
+
+  rollup-tests:
+    name: Rollup suites on the fake ZisK toolchain
+    if: github.repository == 'erigontech/zilkworm'
+    runs-on: ubuntu-latest
+    environment: ci
+    timeout-minutes: 90
+    container:
+      image: ghcr.io/erigontech/zilkworm-ci-zisk:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.PAT_TOKEN || github.token }}
+          submodules: false
+
+      - name: Init submodules
+        uses: ./.github/actions/init-submodules
+        with:
+          token: ${{ secrets.PAT_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Build
+        run: |
+          cmake -S . -B build-rollup -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DZILK_ROLLUP_BACKEND=ON
+          cmake --build build-rollup --target rollup_backend.tests rollup_driver.tests rollup_prove_server.tests \
+            rollup_leaf.tests z6m_fake_zisk z6m_fake_leaf z6m_stub_node z6m_rollup z6m_prove_server z6m_rollup_backend
+
+      - name: Run
+        working-directory: build-rollup
+        run: |
+          rollup/backend/rollup_backend.tests
+          rollup/driver/rollup_driver.tests
+          rollup/prover_service/rollup_prove_server.tests
+          rollup/leaf/rollup_leaf.tests
+
+  contracts:
+    name: Contracts (forge test)
+    if: github.repository == 'erigontech/zilkworm'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.10.1
+
+      - name: Fetch the pinned dependencies
+        run: contracts/script/fetch_deps.sh
+
+      - name: Test
+        working-directory: contracts
+        run: forge test
+
+  python:
+    name: Live loop, settlement and supervisor suites
+    if: github.repository == 'erigontech/zilkworm'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.10.1
+
+      - name: Live loop and settlement
+        working-directory: rollup/live
+        run: python3 -m unittest -v test_z6m_live test_settlement
+
+      - name: Image supervisor
+        working-directory: docker/z6m
+        run: python3 -m unittest -v test_supervisor
