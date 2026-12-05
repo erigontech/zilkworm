@@ -1,0 +1,28 @@
+{
+  "role": "all",
+  "node": {
+    "db": "/data/node/state.mdbx",
+    "extent_dir": "",
+    "jwt": "/secrets/jwt.hex",
+    "authrpc": "127.0.0.1:28561",
+    "diff": "127.0.0.1:28572",
+    "beacon": "127.0.0.1:25052",
+    "save_diff_dir": "/data/diffs",
+    "retention": 1536,
+    "stub_storage_leaves": true,
+    "extra_args": []
+  },
+  "provers": {
+    "zisk": {"enabled": true, "gpus": [0, 1], "range_batch_min": 5},
+    "airbender": {"enabled": true, "gpus": [1], "feed": true},
+    "yield": {"enabled": true, "lag_blocks": 200, "resume_lag_blocks": 20, "resume_hold_s": 600}
+  },
+  "loop": {
+    "enabled": false,
+    "settle_chain": "sepolia",
+    "settle_contract": "",
+    "poster_key_file": "/secrets/poster.key",
+    "range_size": 10,
+    "settle_depth": 2
+  }
+}

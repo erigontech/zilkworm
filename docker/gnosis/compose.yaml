@@ -1,0 +1,63 @@
+# Copyright 2026 The Zilkworm Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# The Gnosis proving stack on one GPU machine: Lighthouse (upstream image) and the z6m image.
+# Runbook: docs/rollup/z6m-container.md. Settings come from the environment or an .env file
+# next to this file (env.example). Every listener binds 127.0.0.1 except Lighthouse's p2p ports.
+name: z6m-gnosis
+
+services:
+  lighthouse:
+    image: ${LIGHTHOUSE_IMAGE:-sigp/lighthouse:v8.3.3@sha256:53f9063d98c3d3a2d290207873f019ea2298cfc02f8cd58d87c33b04aab856d1}
+    network_mode: host
+    restart: unless-stopped
+    stop_grace_period: 2m
+    volumes:
+      - ${Z6M_ROOT:-/srv/z6m}/lighthouse:/lighthouse
+      - ${Z6M_ROOT:-/srv/z6m}/secrets/jwt.hex:/secrets/jwt.hex:ro
+    command:
+      - lighthouse
+      - bn
+      - --network=gnosis
+      - --datadir=/lighthouse
+      - --execution-endpoint=http://127.0.0.1:28561
+      - --execution-jwt=/secrets/jwt.hex
+      - --checkpoint-sync-url=${CHECKPOINT_SYNC_URL:-https://checkpoint.gnosischain.com}
+      - --http
+      - --http-address=127.0.0.1
+      - --http-port=25052
+      - --port=${LIGHTHOUSE_P2P_PORT:-29100}
+      - --quic-port=${LIGHTHOUSE_QUIC_PORT:-29101}
+      - --metrics
+      - --metrics-address=127.0.0.1
+      - --metrics-port=25054
+      - --disable-upnp
+      # The node's catch-up and a fresh restore replay payloads Lighthouse keeps.
+      - --prune-payloads=false
+
+  z6m:
+    image: ${Z6M_IMAGE:-ghcr.io/erigontech/zilkworm-gnosis:gnosis}
+    network_mode: host
+    ipc: host
+    restart: unless-stopped
+    # The node flushes its store on SIGTERM; the supervisor stops it last.
+    stop_grace_period: 15m
+    user: "${Z6M_UID:-10001}:${Z6M_GID:-10001}"
+    environment:
+      Z6M_ROLE: ${Z6M_ROLE:-node}
+      Z6M_CONFIG: /config/z6m.json
+    ulimits:
+      nofile: 1048576
+      memlock: -1
+    volumes:
+      - ${Z6M_ROOT:-/srv/z6m}/data:/data
+      - ${Z6M_ROOT:-/srv/z6m}/keys:/keys
+      - ${Z6M_ROOT:-/srv/z6m}/config:/config:ro
+      - ${Z6M_ROOT:-/srv/z6m}/secrets:/secrets:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0", "1"]
+              capabilities: [gpu, utility, compute]
