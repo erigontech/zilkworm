@@ -629,6 +629,13 @@ void usage() {
         "                         fed hook wait for it. No effect without --respec-rounds 3 and\n"
         "                         the re-speculation. random: each block draws on/off (a hash of\n"
         "                         its number); its VALID line has map3_async 0/1\n"
+        "  --fed-defer <on|off|random>\n"
+        "                         apply the fed hook's twice-updated supersede on the third round's\n"
+        "                         reader, not on the serial pass's thread (default off); the map the\n"
+        "                         second round reads is still superseded on the fed thread. No effect\n"
+        "                         without --respec-rounds 3 and the re-speculation. random: each\n"
+        "                         block draws on/off (a hash of its number); its VALID line has\n"
+        "                         fed_defer 0/1\n"
         "  --exec-start-cap-ms <n> release the serial execution once the speculation has run <n> ms\n"
         "                         (default 0 = no cap)\n"
         "                         (--exec-start-cap-ms 0 is the same as unset)\n"
@@ -930,6 +937,9 @@ int main(int argc, char** argv) {
     bool map3_async = false;                // --map3-async: the third round's map filled off the engine thread
     bool map3_async_given = false;
     bool map3_async_random = false;  // --map3-async random
+    bool fed_defer = false;          // --fed-defer: the fed hook's third-round supersede runs on map3's reader
+    bool fed_defer_given = false;
+    bool fed_defer_random = false;  // --fed-defer random
     std::optional<Knob> spec_race_serial;  // --spec-race-serial
     unsigned respec_rounds = node_defaults::kRespecRounds;  // production runs 3; 2-vs-3 is a later measured step (plan step 15)
     bool respec_rounds_given = false;
@@ -1300,6 +1310,14 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             map3_async_random = *k == Knob::Random;
             map3_async_given = true;
         }
+        else if (a == "--fed-defer") {
+            const std::string v = next("--fed-defer");
+            const auto k = parse_knob(v, true);
+            if (!k) { std::fprintf(stderr, "--fed-defer: on, off or random\n"); return 2; }
+            fed_defer = *k == Knob::On;
+            fed_defer_random = *k == Knob::Random;
+            fed_defer_given = true;
+        }
         else if (a == "--spec-race-serial") {
             spec_race_serial = parse_knob(next("--spec-race-serial"), true);
             if (!spec_race_serial) { std::fprintf(stderr, "--spec-race-serial: on, off or random\n"); return 2; }
@@ -1642,15 +1660,18 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     if (!respec &&
         (respec_threads_given || respec_wait_us != node_defaults::kRespecWaitUs || respec_rounds_given ||
-         respec_claim_grace_us_given || respec_late_sweep_given || map3_async_given)) {
+         respec_claim_grace_us_given || respec_late_sweep_given || map3_async_given || fed_defer_given)) {
         warn("--respec-threads, --respec-wait-us, --respec-rounds, --respec-claim-grace-us, "
-             "--respec-late-sweep and --map3-async have no effect without --respec on");
+             "--respec-late-sweep, --map3-async and --fed-defer have no effect without --respec on");
     } else if (respec_rounds_given && respec_rounds >= 3 && !respec_active) {
         warn("--respec-rounds 3 has no effect without the re-speculation (--respec on, --reuse-speculation, "
              "--prewarm-threads above 1, --respec-threads above 0)");
     }
     if (map3_async_given && respec_rounds < 3) {
         warn("--map3-async has no effect without --respec-rounds 3: the map it fills is the third round's");
+    }
+    if (fed_defer_given && respec_rounds < 3) {
+        warn("--fed-defer has no effect without --respec-rounds 3: the supersede it defers is the third round's");
     }
     if (respec_active && (respec_late_sweep || respec_late_sweep_random) && !spec_race) {
         warn("--respec-late-sweep has no effect without --spec-race: the plan waits for every speculative "
@@ -1889,6 +1910,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.respec_late_sweep_random = respec_late_sweep_random;
     pc.map3_async = map3_async;
     pc.map3_async_random = map3_async_random;
+    pc.fed_defer = fed_defer;
+    pc.fed_defer_random = fed_defer_random;
     pc.spec_race_serial = spec_race_serial == Knob::On;
     pc.spec_race_serial_random = spec_race_serial == Knob::Random;
     pc.shared_node_cache_bytes = node_cache_mb << 20;

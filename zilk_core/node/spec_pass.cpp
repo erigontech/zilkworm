@@ -559,8 +559,11 @@ silkworm::RespecRun* SpecPass::respec_plan() {
             const bool map3_async =
                 cfg.respec_rounds >= 3 && respec_pool->size() > 0 && map3_async_for(cfg, block.header.number);
             if (cfg.map3_async_random) out.map3_async_arm = map3_async;
+            const bool fed_defer =
+                cfg.respec_rounds >= 3 && respec_pool->size() > 0 && fed_defer_for(cfg, block.header.number);
+            if (cfg.fed_defer_random) out.fed_defer_arm = fed_defer;
             auto& run = respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
-                                       late_sweep_for(cfg, block.header.number) && spec_race, map3_async);
+                                       late_sweep_for(cfg, block.header.number) && spec_race, map3_async, fed_defer);
             reuse_table->round_two_limit = cfg.respec_wait_limit_us;
             reuse_table->round_two_budget = cfg.respec_wait_budget_us;
             reuse_table->claim_grace_us = cfg.respec_claim_grace_us;

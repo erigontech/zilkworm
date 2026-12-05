@@ -163,6 +163,9 @@ struct Outcome {
         //! Root and note meters (docs/host-exec/valid-line.md), in none of the sums.
         ::silkworm::cmd::state_transition::RootUs root_us;
         uint32_t note_pre_us{0}, note_probe_us{0};
+        //! TEMP meter (plan 3b B): the fed hook on the serial pass's thread, and what its locking, its map
+        //! supersede and its third-round supersede and wake take inside it.
+        uint32_t fed_hook_us{0}, fed_lock_us{0}, fed_map_us{0}, fed_map3_us{0}, fed_wake_us{0};
         //! --early-storage-fold, printed only when on; the members are in docs/host-exec/valid-line.md.
         uint32_t early_fold_mode{0}, early_fold_started{0}, early_fold_used{0}, early_fold_redone{0}, early_fold_late{0},
             early_fold_hook_us{0}, early_fold_snap_us{0}, early_fold_work_us{0}, early_fold_wait_us{0},
@@ -357,6 +360,8 @@ struct Outcome {
     std::optional<bool> srace_arm;
     //! The block's --map3-async random arm; unset otherwise.
     std::optional<bool> map3_async_arm;
+    //! The block's --fed-defer random arm; unset otherwise.
+    std::optional<bool> fed_defer_arm;
     //! --spec-race-serial on this block: races begun, won by the pass / the worker, ties (pass's run used, worker done
     //! before the cancel), worker runs dropped, the pass's run time in races it won or tied / lost (us).
     struct SerialRace {

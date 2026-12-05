@@ -2458,6 +2458,8 @@ std::string EngineApi::handle(std::string_view body) {
                                                     : std::string{}) +
                                 (out.map3_async_arm ? ",\"map3_async\":" + std::to_string(*out.map3_async_arm ? 1 : 0)
                                                     : std::string{}) +
+                                (out.fed_defer_arm ? ",\"fed_defer\":" + std::to_string(*out.fed_defer_arm ? 1 : 0)
+                                                   : std::string{}) +
                                 (out.code_hits + out.code_misses > 0
                                      ? ",\"code_cache\":{\"hits\":" + std::to_string(out.code_hits) +
                                            ",\"misses\":" + std::to_string(out.code_misses) + "}"
@@ -2658,6 +2660,12 @@ std::string EngineApi::handle(std::string_view body) {
                                 ",\"root_post_us\":" + std::to_string(out.us.root_us.post) +
                                 ",\"note_pre_us\":" + std::to_string(out.us.note_pre_us) +
                                 ",\"note_probe_us\":" + std::to_string(out.us.note_probe_us) +
+                                // TEMP meter (plan 3b B)
+                                ",\"fed_hook_us\":" + std::to_string(out.us.fed_hook_us) +
+                                ",\"fed_lock_us\":" + std::to_string(out.us.fed_lock_us) +
+                                ",\"fed_map_us\":" + std::to_string(out.us.fed_map_us) +
+                                ",\"fed_map3_us\":" + std::to_string(out.us.fed_map3_us) +
+                                ",\"fed_wake_us\":" + std::to_string(out.us.fed_wake_us) +
                                 // --early-storage-fold (early_fold.hpp): present only on a run that asked for it.
                                 (out.us.early_fold_mode == 0
                                      ? std::string{}
