@@ -254,6 +254,13 @@ class BlockPipeline {
         //! --map3-async random: each block draws on/off (a hash of its number) and its VALID line says which (map3_async).
         //! Wins over map3_async.
         bool map3_async_random{false};
+        //! --fed-defer: the fed hook's twice-updated supersede runs on the reader of that map (the third round's
+        //! worker), not on the serial pass's thread; the map the second round reads is still superseded on the fed
+        //! thread. No effect without --respec-rounds 3 and the re-speculation's pool.
+        bool fed_defer{false};
+        //! --fed-defer random: each block draws on/off (a hash of its number) and its VALID line says which (fed_defer).
+        //! Wins over fed_defer.
+        bool fed_defer_random{false};
         //! How many rounds the re-speculation runs (respec.hpp). 2 (the default): the predicted conflicts are run once
         //! more, against the state the first captures are predicted to leave, and the serial pass tries those second
         //! captures first -- what it has always done. 3: the second captures that the serial pass will find stale are

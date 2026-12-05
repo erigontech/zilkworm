@@ -130,6 +130,11 @@ inline bool map3_async_for(const BlockPipeline::Config& c, uint64_t number) noex
     return c.map3_async_random ? map3_async_arm(number) : c.map3_async;
 }
 
+//! The block's fed-defer arm: the flag, or under --fed-defer random a draw by the number.
+inline bool fed_defer_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
+    return c.fed_defer_random ? fed_defer_arm(number) : c.fed_defer;
+}
+
 //! One block's speculative pass, owned by the block (BlockHeld's last member, so its destructor joins the
 //! pass's threads before any other BlockHeld member goes). The members are the locals execute() used to
 //! hold for the pass (step 16b); execute() binds nothing to them, it calls the methods and reads the

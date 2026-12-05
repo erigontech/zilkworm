@@ -787,7 +787,7 @@ class ReuseTable {
     //! under way, may go on. (A second capture that was made stays where it is: the state says it is there.) With the third
     //! round every execution is said (the twice-updated map takes what the pass did, whoever was waiting), but `r2_fed`
     //! counts only the ones someone waited for -- the ones `wants_fed` names -- so that the figure keeps its meaning.
-    void fed(size_t i, const TxCapture* real) noexcept {
+    void fed(size_t i, TxCapture* real) noexcept {
         if (i >= r2_.size()) return;
         if (real != nullptr && on_executed) {
             const bool owed = wants_fed(i);  // before the state moves below: Fed is not one of its answers
@@ -915,8 +915,9 @@ class ReuseTable {
     //! say what a run that failed its check would have left).
     std::function<void(size_t, const TxCapture&)> on_applied3;
     //! Set by the re-speculation when the transactions that read from a predicted conflict wait for its second capture: the
-    //! serial pass reports, through fed(), what it does when it executes one of them itself.
-    std::function<void(size_t, const TxCapture&)> on_executed;
+    //! serial pass reports, through fed(), what it does when it executes one of them itself. Non-const: --fed-defer
+    //! moves the capture into the twice-updated map's queue.
+    std::function<void(size_t, TxCapture&)> on_executed;
     //! The longest the serial pass waits for one second capture, and for all of them in a block (microseconds). The
     //! third round's waits (await3) spend the same budget and are held to the same per-transaction limit.
     uint64_t round_two_limit{1000};

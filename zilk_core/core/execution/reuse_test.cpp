@@ -2984,7 +2984,7 @@ Scenario round3_scenario() {
 //! second asking, and the serial pass over `table`, whose figures and whose comparison with the plain run come back.
 //! `third_parent`: the parent state the third round's workers read (the poisoned one of the F6 case).
 Round3Driven drive_round3(const Scenario& sc, Mode mode, const zilkworm::HostBackend& third_parent,
-                          const std::function<void(ReuseTable&)>& report) {
+                          const std::function<void(ReuseTable&)>& report, bool fed_defer = false) {
     const MemBackend backend{sc.parent};
     const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
     REQUIRE(rules != nullptr);
@@ -2998,7 +2998,7 @@ Round3Driven drive_round3(const Scenario& sc, Mode mode, const zilkworm::HostBac
     const Captures caps = speculate(backend, sc, block, *rules);
     const auto table = table_of(caps, mode);
     out.table_round_three = false;
-    silkworm::RespecRun run{*table, block, /*round3=*/true};
+    silkworm::RespecRun run{*table, block, /*round3=*/true, /*late=*/false, /*map3_async=*/false, fed_defer};
     run.plan();
     out.table_round_three = table->round_three();
     std::atomic<bool> cancel{false};
@@ -3193,6 +3193,47 @@ TEST_CASE("Respec: --map3-async fills the third round's map as the sweep does", 
     const auto on = drive(true);
     REQUIRE(!off.empty());  // the scenario publishes a second capture: there is a candidate to ask
     CHECK(on == off);
+}
+
+TEST_CASE("Respec: --fed-defer says what the pass did before the third round asks", "[execution][respec][round3]") {
+    // The same report of the pass's execution (fed), applied at once or deferred to the twice-updated map's readers
+    // (--fed-defer): the third round sees the same state and makes the same figures.
+    const Scenario sc = round3_scenario();
+    const MemBackend backend{sc.parent};
+    const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
+    REQUIRE(rules != nullptr);
+    TxCapture real0;
+    {
+        Block first = make_block(sc, Seal{});
+        first.transactions.resize(1);
+        Env env{backend};
+        ExecutionProcessor proc{first, *rules, env.state(), silkworm::kMainnetConfig};
+        proc.set_capture(&real0);
+        std::vector<Receipt> scratch;
+        (void)proc.execute_block(scratch);
+    }
+    REQUIRE(real0.diff.modified_accounts.size() >= 1);
+    TxCapture real0_deferred = real0;  // fed() moves its capture when the supersede is deferred
+    const Round3Driven off = drive_round3(sc, Mode::kApply, backend,
+                                          [&](ReuseTable& t) { t.fed(0, &real0); }, /*fed_defer=*/false);
+    const Round3Driven on = drive_round3(sc, Mode::kApply, backend,
+                                         [&](ReuseTable& t) { t.fed(0, &real0_deferred); }, /*fed_defer=*/true);
+    INFO(on.problems);
+    CHECK(off.problems.empty());
+    CHECK(on.problems.empty());
+    CHECK(off.r3_predicted > 0);  // the report made a candidate stale: there is something to compare
+    CHECK(on.predicted == off.predicted);
+    CHECK(on.queued == off.queued);
+    CHECK(on.run == off.run);
+    CHECK(on.clean_first_ask == off.clean_first_ask);
+    CHECK(on.run_first_ask == off.run_first_ask);
+    CHECK(on.r3_predicted == off.r3_predicted);
+    CHECK(on.r3_clean == off.r3_clean);
+    CHECK(on.r3_queued == off.r3_queued);
+    CHECK(on.r3_run == off.r3_run);
+    CHECK(on.r3_skipped == off.r3_skipped);
+    CHECK(on.stats.r3_applied == off.stats.r3_applied);
+    CHECK(on.stats.r3_tried == off.stats.r3_tried);
 }
 
 TEST_CASE("Respec: without --respec-rounds 3 there is no third round", "[execution][respec][directed][round3]") {
