@@ -29,7 +29,7 @@ Zilkworm as a validity-proof system for EEZ rollups (Rollup0 profile). EEZ calls
 
 | Phase | Scope | State |
 |---|---|---|
-| B1 | Shadow: re-execute settled devnet batches, compare with the signer's digest | Done: 123 batches, 122 match, 1 out of scope (180 blocks, over the 64-block cap), 0 mismatches |
+| B1 | Shadow: re-execute settled devnet batches, compare with the signer's digest | Done (first run): 123 batches, 122 match, 1 out of scope (180 blocks, over the 64-block cap), 0 mismatches |
 | B2 | On-chain: `ZilkwormProofSystem` in a devnet rollup's proof system set, ordinary-only calldata batches | In progress: contract, server, guest and composer patches exist; the devnet demo uses a mock ZisK verifier |
 | B3 | Blob settlement: blob contents bound to versioned hashes in the guest | Not started |
 | B4 | Live cross-chain batches | Not started; needs proof latency below one L1 slot |
