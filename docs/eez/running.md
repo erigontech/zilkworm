@@ -52,7 +52,7 @@ The Gnosis rollup guest (`make z6m_guest_zisk_rollup`) is unaffected; its ELF ha
 | Suite | Command | Expected |
 |---|---|---|
 | Unit | `cd contracts && ./script/fetch_deps.sh && forge test` | all pass, including `ZilkwormProofSystem.t.sol` (9 tests) |
-| EEZ integration | `EEZ_CP=<core-protocol checkout at f1535a3d> OZ_DIR=<openzeppelin v5.6.1> IT_DIR=<scratch> contracts/it/run.sh` | `postAndVerifyBatch` passes; the real-proof case is skipped |
+| EEZ integration | `EEZ_CP=<core-protocol checkout at f1535a3d> OZ_DIR=<openzeppelin v5.6.1> IT_DIR=<scratch> contracts/it/run.sh` | 10 of 10 cases pass, including the real ZisK proof of window 211-216 |
 | Anvil demo | `contracts/script/anvil_zilkworm_ps.sh` | `verify()` via cast on a local anvil with the mock verifier |
 
 ## Devnet
@@ -79,7 +79,7 @@ RUNBOOK is `devnet/RUNBOOK.md` in the EEZ work directory (not in this repository
 
 ## B2 attach
 
-Full steps are in the RUNBOOK B2 section (`temp/runtime/gnosis/EEZ/devnet/RUNBOOK.md`).
+Full steps are in the RUNBOOK B2 section; the runbook is not in this repository.
 
 | Step | Pointer |
 |---|---|
@@ -98,7 +98,7 @@ Result: 10 consecutive batches settled on the devnet L1 with a real ZisK proof b
 | Producer | `eez_prover --proof-producer zisk-gpu --zisk-prove-cmd rollup/eez_prover/tools/zisk_prove_remote.sh` |
 | Flow | emulator run, calldata check, prove command, public slots 0..7 checked against the emulator hash, proof returned |
 | Prove command | copies `input.zin` to the GPU box, runs `tools/box_prove.sh` under the card lock (prove, wrap, export), copies back `export.json`; writes `OUT.proof.hex`, `OUT.pv.hex`, `OUT.times` |
-| Connection details | `EEZ_BOX_ENV` names an untracked env file defining `SSHB`, `SCPB`, `BOX_TARGET`, `BOX_DIR`, `BOX_GPU_ORDER`; the box has `box_prove.sh` and `box_env.sh` (ZisK environment, `PKS`, `ELF`) |
+| Connection details | `EEZ_BOX_ENV` names an untracked env file defining `SSHB`, `SCPB`, `BOX_TARGET`, `BOX_DIR`, optional `BOX_LOCK_CMD` (card lock wrapper, empty means none) and `BOX_GPU_ORDER`; the box has `box_prove.sh` and `box_env.sh` (ZisK environment, `PKS`, `ELF`) |
 | L1 contracts | `DeployZilkwormProofSystem.s.sol` with `REAL_ZISK=1`: `ZiskVerifier`, adapter, `ZilkwormProofSystem(programVK 0x5ea93288..1c66, rootC 0xedf3a1f8..cb2d)`; vkey from `eez_input --print-vkey`; threshold 2 |
 | Gas | about 550,000 per `postAndVerifyBatch` with the real proof and the signer |
 | Latency per Finalize | emulator 1.2 to 1.4 s, prove 17.4 to 18.5 s, wrap 13.6 to 14.8 s, export 0.04 s, transfer 0.4 s, total 33.4 to 35.1 s |
@@ -126,4 +126,4 @@ python3 negative.py <L1 rpc>              # tampered real proof, replayed as eth
 python3 report.py <L2 rpc>                # logs/r1_onchain.jsonl
 ```
 
-The bridge gateway of the next enclave is the previous one plus one (`.9` for this run); the address is part of `EEZ_PROVERS` in `args-r1.yaml`. The GPU card must be free (`BOX_GPU_ORDER` names the card). Register and the first batches race: a batch attested at threshold 1 and posted after `setThreshold(2)` is included without a state transition and is re-proved.
+The bridge gateway of the next enclave is the previous one plus one; the address is part of `EEZ_PROVERS` in `args-r1.yaml`. The GPU card must be free (`BOX_GPU_ORDER` names the card). Register and the first batches race: a batch attested at threshold 1 and posted after `setThreshold(2)` is included without a state transition and is re-proved.

@@ -119,10 +119,10 @@ Nothing is committed on failure. `ZilkwormProofSystem.publicValues` rebuilds the
 
 | Item | Value |
 |---|---|
-| Format | The ZisK pilfflonk calldata the program verifier takes (`docs/rollup/wrapper.md`); 24 words (768 bytes) for the mock verifier |
+| Format | The ZisK pilfflonk calldata the program verifier takes (`docs/rollup/wrapper.md`); 6,752 bytes for the real verifier, 24 words (768 bytes) for the mock verifier |
 | Verifier call | `verifier.verify(programVK, rootC, publicValues(P), proof)` |
 | Failure | A rejecting verifier makes `verify` return false (EEZ reverts `InvalidProof`); a missing verifier still reverts |
-| Server | `--proof-producer mock` returns the mock word; `zisk-gpu` is a stub answering UNIMPLEMENTED |
+| Server | `--proof-producer mock` returns the mock word; `zisk-gpu` runs `--zisk-prove-cmd`, requires a 6,752-byte proof, checks the public values against the emulator hash and the program VK against `--program-vk`, and kills the command after `--zisk-prove-timeout-s` (default 120) |
 | Size | Fits the Composer's 64 KiB reply cap |
 
 ## Trust and soundness notes
@@ -140,4 +140,4 @@ Nothing is committed on failure. `ZilkwormProofSystem.publicValues` rebuilds the
 | chainId 6290 | Selects the Rollup0 rules unless the config sets `"eez": false`, because the captured fixtures carry no flag |
 | Window ownership | The statement `Window` owns the transaction bytes it commits (review m1) instead of viewing the caller's buffer |
 | Mock verifier | B2 on the devnet uses `MockZiskVerifier`; it accepts a word derived from `programVK`, `publicValues` and `rootC`, so it proves nothing |
-| Timing | A real ZisK proof cannot meet the Composer's proof-time budget on a 12 s L1 slot; see `prd_differences.md` |
+| Timing | A real ZisK proof (about 35 s) cannot meet the Composer's proof-time budget on a 12 s L1 slot; the devnet run uses 48 s slots (`running.md`) |
