@@ -305,12 +305,13 @@ size_t FillWarm::fill_some(size_t max_codes) {
             paused_.store(true, std::memory_order_relaxed);
             break;
         }
+        const size_t n = std::min(max_codes - did, cfg_.batch_keys);  // one bounded read txn
         if (pri_pos_ < priority_.size()) {
-            const Batch b = priority_batch_(max_codes - did);
+            const Batch b = priority_batch_(n);
             did += b.touched;
             if (b.examined == 0) break;
         } else {
-            const Batch b = table_batch_(max_codes - did);
+            const Batch b = table_batch_(n);
             did += b.touched;
             if (b.wrapped) build_priority_();
             if (b.examined == 0) break;
