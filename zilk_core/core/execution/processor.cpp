@@ -614,7 +614,12 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         ActiveStateView state_view{direct_};
         BlockHashes block_hashes{*this};
         auto diff = evmone::state::system_call_block_start(
-            state_view, evm1_block_, block_hashes, rev, vm_);
+            state_view, evm1_block_, block_hashes, rev, vm_
+#ifdef Z6M_EEZ
+            ,
+            config_.eez.has_value()
+#endif
+        );
         if (rev >= EVMC_AMSTERDAM)
             bal_builder_.record_diff(0, diff, state_view);
         apply_state_diff(diff);
