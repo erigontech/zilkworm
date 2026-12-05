@@ -39,7 +39,7 @@ concurrency:
 env:
   IMAGE: ghcr.io/erigontech/zilkworm-gnosis
   ZISK_GUEST_SHA256: ef8ae343eca1d88179c980e08d70926a0111553d8a9129d33316c290f274db1f
-  # The pinned rollup guest program: a release asset of a private repository (fetch-guest.sh).
+  # Local and machine builds fetch the pinned guest program from a private release (fetch-guest.sh).
   GUEST_REPO: ${{ vars.Z6M_GUEST_REPO || 'erigontech/z6m-state-gnosis' }}
   GUEST_TAG: ${{ vars.Z6M_GUEST_TAG || 'guest-programs' }}
   GUEST_ASSET: ${{ vars.Z6M_GUEST_ASSET || 'z6m_guest_rollup-ef8ae343.elf' }}
@@ -49,6 +49,7 @@ env:
 jobs:
   stages:
     name: Build stage ${{ matrix.stage }}
+    needs: guest-repro
     if: github.repository == 'erigontech/zilkworm'
     runs-on: ubuntu-latest
     environment: ci
@@ -85,13 +86,14 @@ jobs:
         with:
           token: ${{ secrets.PAT_TOKEN || secrets.GITHUB_TOKEN }}
 
-      - name: Fetch the guest program
-        env:
-          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
-          STAGE: ${{ matrix.stage }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/guest"
-          if [ "$STAGE" = zisk-prover ]; then docker/gnosis/fetch-guest.sh "$RUNNER_TEMP/guest"; fi
+      - name: Download the rebuilt guest program
+        uses: actions/download-artifact@v4
+        with:
+          name: guest-program
+          path: ${{ runner.temp }}/guest
+
+      - name: Check the guest program
+        run: echo "$ZISK_GUEST_SHA256  $RUNNER_TEMP/guest/z6m_guest_rollup.elf" | sha256sum -c -
 
       - name: Log in to GHCR
         uses: docker/login-action@v3
@@ -123,7 +125,7 @@ jobs:
 
   image:
     name: Assemble, push and smoke-test the image
-    needs: stages
+    needs: [stages, guest-repro]
     runs-on: ubuntu-latest
     environment: ci
     timeout-minutes: 180
@@ -145,10 +147,14 @@ jobs:
         with:
           token: ${{ secrets.PAT_TOKEN || secrets.GITHUB_TOKEN }}
 
-      - name: Fetch the guest program
-        env:
-          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
-        run: docker/gnosis/fetch-guest.sh "$RUNNER_TEMP/guest"
+      - name: Download the rebuilt guest program
+        uses: actions/download-artifact@v4
+        with:
+          name: guest-program
+          path: ${{ runner.temp }}/guest
+
+      - name: Check the guest program
+        run: echo "$ZISK_GUEST_SHA256  $RUNNER_TEMP/guest/z6m_guest_rollup.elf" | sha256sum -c -
 
       - name: Log in to GHCR
         uses: docker/login-action@v3
@@ -224,12 +230,11 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # Whether the pinned guest program rebuilds from this commit. Reports only; never fails the run.
+  # Rebuilds the pinned guest program from this commit; the image stages consume it and check the pin.
   guest-repro:
     name: Rebuild the rollup guest program and compare its sha256
     if: github.repository == 'erigontech/zilkworm'
     runs-on: ubuntu-latest
-    continue-on-error: true
     environment: ci
     timeout-minutes: 60
     permissions:
@@ -254,6 +259,18 @@ jobs:
 
       - name: Build the rollup guest program
         run: make z6m_guest_zisk_rollup
+
+      - name: Upload the guest program
+        run: |
+          mkdir -p guest-out
+          cp prover/guest_zisk/build-rollup/z6m_guest.elf guest-out/z6m_guest_rollup.elf
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: guest-program
+          path: guest-out/z6m_guest_rollup.elf
+          retention-days: 7
+          if-no-files-found: error
 
       - name: Compare
         run: |

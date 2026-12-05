@@ -152,10 +152,10 @@ Run on the GPU machine as a user in the `docker` group, from a checkout (or copy
 | Item | Value |
 |---|---|
 | Triggers | Push to `som/gnosis-zkrollup` touching the image's inputs; `gnosis-v*` tags. No pull request trigger |
-| Jobs | `stages` (matrix `cpp`, `zisk-tools`, `zisk-prover`, `airbender`) into the registry cache `:cache-<stage>`; `image` assembles, pushes `:<sha>`, `:<short>`, `:gnosis`, `:<tag>`, then runs `version` and `smoke`; `guest-repro` rebuilds the guest program and reports whether its sha256 is the pinned one, never failing the run |
+| Jobs | `stages` (matrix `cpp`, `zisk-tools`, `zisk-prover`, `airbender`) into the registry cache `:cache-<stage>`; `image` assembles, pushes `:<sha>`, `:<short>`, `:gnosis`, `:<tag>`, then runs `version` and `smoke`; `guest-repro` runs first and feeds the guest program to both |
 | CUDA | `CUDA_ARCHS` variable `Z6M_CUDA_ARCHS`, default `120`; `80;89;90;120` is upstream's list (four times the kernel compile time) |
-| Guest program | `docker/gnosis/fetch-guest.sh` downloads `vars.Z6M_GUEST_ASSET` (default `z6m_guest_rollup-ef8ae343.elf`) from release `vars.Z6M_GUEST_TAG` (`guest-programs`) of `vars.Z6M_GUEST_REPO` (`erigontech/z6m-state-gnosis`) with `PAT_TOKEN`; a missing asset or another sha256 stops the run with the reason |
-| Secrets | `GITHUB_TOKEN` (packages write), `PAT_TOKEN` (submodules and the guest asset). Environment `ci` |
+| Guest program | The `guest-repro` job rebuilds it from the commit, uploads it as the `guest-program` artifact and fails unless its sha256 is the pinned one; `stages` and `image` download it and check the pin again. `docker/gnosis/fetch-guest.sh` (private release `vars.Z6M_GUEST_REPO`, token optional when `gh` is logged in) is for local and machine builds only |
+| Secrets | `GITHUB_TOKEN` (packages write) only; `PAT_TOKEN` is used when set but not required. Environment `ci` |
 | GPU-free tests | `.github/workflows/gnosis-tests.yml`: node host tests, rollup suites, `forge test`, Python suites, supervisor tests |
 
 ## Sizes
