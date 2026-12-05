@@ -60,13 +60,14 @@ inline MDBX_val key_val_(const evmc::bytes32& h) noexcept {
 size_t AbsenceFilter::build_step(const HostDb& db) noexcept {
     if (words_ == nullptr || state_.load(std::memory_order_acquire) != State::kBuilding) return 0;
     auto t = db.begin_read();
-    if (!t) return 0;
+    if (!t) return kStepError;
     size_t n = 0;
     // Accounts, then code, then storage (the long pole last, so the filter
     // answers "absent" for the 0.44 B accounts while slots are still scanning).
     if (scan_.phase == 0) {
         MDBX_cursor* c = nullptr;
-        if (mdbx_cursor_open(t->raw(), db.account_dbi(), &c) == MDBX_SUCCESS) {
+        if (mdbx_cursor_open(t->raw(), db.account_dbi(), &c) != MDBX_SUCCESS) return kStepError;
+        {
             MDBX_val k = key_val_(scan_.acc), v{};
             int rc = mdbx_cursor_get(c, &k, &v, MDBX_SET_RANGE);
             if (rc == MDBX_SUCCESS && k.iov_len == 20 && std::memcmp(k.iov_base, scan_.acc.bytes, 20) == 0)
@@ -79,16 +80,18 @@ size_t AbsenceFilter::build_step(const HostDb& db) noexcept {
                 }
                 rc = mdbx_cursor_get(c, &k, &v, MDBX_NEXT);
             }
+            mdbx_cursor_close(c);
+            if (rc != MDBX_NOTFOUND && rc != MDBX_SUCCESS) return kStepError;
             if (rc == MDBX_NOTFOUND) {
                 scan_.phase = 1;
                 scan_.code = evmc::bytes32{};  // the next phase resumes from its own start
             }
-            mdbx_cursor_close(c);
         }
     } else if (scan_.phase == 1) {
         // code: keys only, the bodies are not read
         MDBX_cursor* c = nullptr;
-        if (mdbx_cursor_open(t->raw(), db.code_dbi(), &c) == MDBX_SUCCESS) {
+        if (mdbx_cursor_open(t->raw(), db.code_dbi(), &c) != MDBX_SUCCESS) return kStepError;
+        {
             MDBX_val k = key_val_(scan_.code), v{};
             int rc = mdbx_cursor_get(c, &k, &v, MDBX_SET_RANGE);
             if (rc == MDBX_SUCCESS && k.iov_len == 32 && std::memcmp(k.iov_base, scan_.code.bytes, 32) == 0)
@@ -101,19 +104,21 @@ size_t AbsenceFilter::build_step(const HostDb& db) noexcept {
                 }
                 rc = mdbx_cursor_get(c, &k, &v, MDBX_NEXT);
             }
+            mdbx_cursor_close(c);
+            if (rc != MDBX_NOTFOUND && rc != MDBX_SUCCESS) return kStepError;
             if (rc == MDBX_NOTFOUND) {
                 scan_.phase = 2;
                 scan_.acc = evmc::address{};  // storage scans from its own start
                 scan_.slot = evmc::bytes32{};
             }
-            mdbx_cursor_close(c);
         }
     } else {
         // storage: (address, slot) dups in order. The resume is the last row
         // fully processed, skipped once; a datum the resume lands on that is
         // not that row (it was deleted since) is processed.
         MDBX_cursor* c = nullptr;
-        if (mdbx_cursor_open(t->raw(), db.storage_dbi(), &c) == MDBX_SUCCESS) {
+        if (mdbx_cursor_open(t->raw(), db.storage_dbi(), &c) != MDBX_SUCCESS) return kStepError;
+        {
             MDBX_val k = key_val_(scan_.acc), d = key_val_(scan_.slot);
             int rc = mdbx_cursor_get(c, &k, &d, MDBX_GET_BOTH_RANGE);
             if (rc == MDBX_NOTFOUND)  // this address has no datum at/after the resume slot
@@ -137,8 +142,9 @@ size_t AbsenceFilter::build_step(const HostDb& db) noexcept {
                     rc = mdbx_cursor_get(c, &k, &d, MDBX_NEXT_NODUP);
                 }
             }
-            if (rc == MDBX_NOTFOUND) scan_.phase = 3;
             mdbx_cursor_close(c);
+            if (rc != MDBX_NOTFOUND && rc != MDBX_SUCCESS) return kStepError;
+            if (rc == MDBX_NOTFOUND) scan_.phase = 3;
         }
     }
     rows_done_.fetch_add(n, std::memory_order_relaxed);
@@ -234,15 +240,25 @@ bool AbsenceFilter::load_and_replay(const HostDb& db, const std::filesystem::pat
     const Meta m = db.get_meta(*t);
     // The persist ahead of the head means an unwind happened and the journal's
     // records for the unwound blocks are gone, so the file cannot be repaired —
-    // rebuild. The persist behind the head replays the commits after it: every
-    // key each record names, present or not (a record cannot say create vs
-    // overwrite; an extra bit is a read, never a wrong answer).
+    // rebuild.
     if (h.height > m.head) {
         words_.reset();
         n_blocks_ = 0;
         n_words_ = 0;
         return false;
     }
+    // A head that moved to another branch at the file's height (an unclean stop)
+    // leaves the file's keys wrong and unrepairable — rebuild.
+    const auto canon = db.get_canonical(*t, h.height);
+    if (!canon || !(*canon == h.head_hash)) {
+        words_.reset();
+        n_blocks_ = 0;
+        n_words_ = 0;
+        return false;
+    }
+    // The persist behind the head replays the commits after it: every key each
+    // record names, present or not (a record cannot say create vs overwrite; an
+    // extra bit is a read, never a wrong answer).
     for (uint64_t n = h.height + 1; n <= m.head; ++n) {
         const auto u = db.get_undo(*t, n);
         if (!u) {  // outside the journal's retention: rebuild
@@ -253,6 +269,29 @@ bool AbsenceFilter::load_and_replay(const HostDb& db, const std::filesystem::pat
         }
         for (const auto& [addr, row] : u->accounts) insert_account(addr);
         for (const auto& [addr, slot, value] : u->storage) insert_slot(addr, slot);
+    }
+    // UndoRecord has no code key, so a CREATE in the gap is invisible to the
+    // replay. Take the whole code table (small, ~3M rows) — a safe superset.
+    if (h.height < m.head) {
+        MDBX_cursor* c = nullptr;
+        bool ok = mdbx_cursor_open(t->raw(), db.code_dbi(), &c) == MDBX_SUCCESS;
+        MDBX_val k{}, v{};
+        int rc = ok ? mdbx_cursor_get(c, &k, &v, MDBX_FIRST) : MDBX_NOTFOUND;
+        while (ok && rc == MDBX_SUCCESS) {
+            if (k.iov_len == 32) {
+                evmc::bytes32 ch;
+                std::memcpy(ch.bytes, k.iov_base, 32);
+                insert_code(ch);
+            }
+            rc = mdbx_cursor_get(c, &k, &v, MDBX_NEXT);
+        }
+        if (c != nullptr) mdbx_cursor_close(c);
+        if (!ok || (rc != MDBX_NOTFOUND && rc != MDBX_SUCCESS)) {
+            words_.reset();
+            n_blocks_ = 0;
+            n_words_ = 0;
+            return false;
+        }
     }
     saved_height_.store(m.head, std::memory_order_relaxed);
     state_.store(State::kReady, std::memory_order_release);

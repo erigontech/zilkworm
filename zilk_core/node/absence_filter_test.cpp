@@ -19,6 +19,8 @@
 
 using namespace zilkworm::host;
 using namespace zilkworm::host::fork_test;
+using silkworm::Bytes;
+using silkworm::ByteView;
 
 namespace {
 
@@ -72,6 +74,14 @@ struct Fx {
         auto t = db->begin_read();
         REQUIRE(t.has_value());
         return db->get_meta(*t).head;
+    }
+    //! The canonical hash at `n`, what a persist at `n` must have saved.
+    evmc::bytes32 hash_at(uint64_t n) {
+        auto t = db->begin_read();
+        REQUIRE(t.has_value());
+        const auto h = db->get_canonical(*t, n);
+        REQUIRE(h.has_value());
+        return *h;
     }
 };
 
@@ -194,7 +204,7 @@ TEST_CASE("absent filter: a saved file loads and replays the commits past its he
     const uint64_t h1 = fx.head();
     TempDir dir;
     const auto file = dir.path / "store.absent";
-    REQUIRE(fx.f->save(file, h1, word(999)));
+    REQUIRE(fx.f->save(file, h1, fx.hash_at(h1)));
     // Two commits past the file: the replay must learn them from the journal.
     // The undo records are the pipeline's project_undo shape: every key the
     // block wrote, with the pre-block value (absent here: the block created it).
@@ -230,7 +240,7 @@ TEST_CASE("absent filter: a height gap the journal cannot cover rebuilds", "[abs
     const uint64_t h1 = fx.head();
     TempDir dir;
     const auto file = dir.path / "store.absent";
-    REQUIRE(fx.f->save(file, h1, word(999)));
+    REQUIRE(fx.f->save(file, h1, fx.hash_at(h1)));
     // More blocks than the retention: block 2's undo record is dropped, so the
     // replay from h1 cannot run and the load refuses.
     for (uint64_t n = 3; n <= 6; ++n) {
@@ -274,7 +284,7 @@ TEST_CASE("absent filter: a persist ahead of the head (an unwind) rebuilds", "[a
     CHECK_FALSE(g.probe_slot(A, s1));
     TempDir dir;
     const auto file = dir.path / "store.absent";
-    REQUIRE(g.save(file, h3, word(999)));
+    REQUIRE(g.save(file, h3, fx.hash_at(h3)));
     // Unwind to 2: the slot is back in the store and the file's height is
     // ahead. The unwind dropped the journal's record for block 3, so the file
     // cannot be repaired — the load refuses and the caller rebuilds.
@@ -318,4 +328,71 @@ TEST_CASE("absent filter: verify mode falls through and counts a false negative"
     CHECK_FALSE(fx.db->get_account(*t, B).has_value());
     CHECK(fx.f->counters().bad == 1);
     CHECK(fx.f->counters().absent >= 2);
+}
+TEST_CASE("absent filter: a CREATE in the persist's gap is in the loaded filter", "[absent]") {
+    Fx fx{"absent-persist-code"};
+    const auto A = addr(701), C = addr(702);
+    fx.block(2, [&](BlockWriteSet& ws) {
+        ws.accounts.push_back({A, acc_row(1)});
+    });
+    const uint64_t h2 = fx.head();
+    TempDir dir;
+    const auto file = dir.path / "store.absent";
+    REQUIRE(fx.f->save(file, h2, fx.hash_at(h2)));
+    // Block 3 creates a contract: the undo record names the account but carries
+    // no code key, so only the code table can supply the hash.
+    const evmc::bytes32 ch = word(0xC0DE);
+    const Bytes body{0x60, 0x00, 0x60, 0x00, 0xfd};
+    fx.block(3, [&](BlockWriteSet& ws) {
+        AccountRow r = acc_row(1);
+        r.code_hash = ch;
+        ws.accounts.push_back({C, r});
+        ws.code.push_back({ch, body});
+        ws.undo.accounts.push_back({C, std::nullopt});
+    });
+    AbsenceFilter f2{AbsenceFilter::Mode::kOn};
+    REQUIRE(f2.load_and_replay(*fx.db, file));
+    CHECK(f2.probe_account(C));
+    CHECK(f2.probe_code(ch));
+    auto t = fx.db->begin_read();
+    REQUIRE(t.has_value());
+    const auto code = fx.db->get_code(*t, ch);
+    REQUIRE(code.has_value());
+    CHECK(ByteView{*code} == ByteView{body.data(), body.size()});
+}
+
+TEST_CASE("absent filter: a head on another branch at the file's height rebuilds", "[absent]") {
+    Fx fx{"absent-reorg"};
+    const auto A = addr(801), B = addr(802);
+    fx.block(2, [&](BlockWriteSet& ws) {
+        ws.accounts.push_back({A, acc_row(1)});
+    });
+    const uint64_t h2 = fx.head();
+    TempDir dir;
+    const auto file = dir.path / "store.absent";
+    REQUIRE(fx.f->save(file, h2, fx.hash_at(h2)));
+    // Reorg at the same height: block 2 of another branch, another hash. Its
+    // rows are not in the file and the journal's record for the old block 2 is
+    // gone, so the load must refuse (the file's keys describe another state).
+    {
+        auto w = fx.db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(fx.db->unwind_to(*w, 1).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    {
+        BlockWriteSet ws{};
+        ws.number = 2;
+        ws.header = base_header();
+        ws.header.number = 2;
+        ws.block_hash = word(999);
+        ws.accounts.push_back({B, acc_row(2)});
+        auto w = fx.db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(fx.db->commit_block(*w, ws).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    AbsenceFilter f2{AbsenceFilter::Mode::kOn};
+    CHECK_FALSE(f2.load_and_replay(*fx.db, file));
+    CHECK(f2.state() == AbsenceFilter::State::kOff);
 }

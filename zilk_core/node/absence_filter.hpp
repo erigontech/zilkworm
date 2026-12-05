@@ -95,7 +95,9 @@ class AbsenceFilter {
     //! Sizes from the store's own table counts and arms the inserts. False when
     //! the counts cannot be read.
     bool begin_build(const HostDb& db) noexcept;
-    //! One paced chunk in one short read txn; rows inserted this step.
+    //! One paced chunk in one short read txn; rows inserted this step. kStepError
+    //! = a txn/cursor failure (the caller retries; the scan is not done).
+    static constexpr size_t kStepError = static_cast<size_t>(-1);
     size_t build_step(const HostDb& db) noexcept;
     //! The scan has covered all three tables.
     bool scan_done() const noexcept { return scan_.phase == 3; }
@@ -104,9 +106,10 @@ class AbsenceFilter {
     // ---- persist ------------------------------------------------------------
     //! Loads the file beside the store and replays the commits past its height
     //! from the undo journal (every key a replayed record names: a record cannot
-    //! say create vs overwrite, and an extra bit is a read, never a wrong answer).
-    //! False -- no file, bad header, a record outside the journal's retention --
-    //! leaves the filter empty for begin_build.
+    //! say create vs overwrite, and an extra bit is a read, never a wrong answer);
+    //! with a gap the whole code table is taken (a CREATE has no undo key).
+    //! False -- no file, bad header, the head moved to another branch, a record
+    //! outside the journal's retention -- leaves the filter empty for begin_build.
     bool load_and_replay(const HostDb& db, const std::filesystem::path& file) noexcept;
     //! Writes the bits + the height they cover (tmp + rename). False on an io error.
     bool save(const std::filesystem::path& file, uint64_t height, const evmc::bytes32& head_hash) const noexcept;

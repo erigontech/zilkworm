@@ -618,6 +618,7 @@ std::string BlockPipeline::hotwarm_json() const {
 
 void BlockPipeline::absent_loop_(const std::filesystem::path& file) noexcept {
     unsigned last_pct = 0;
+    bool io_warned = false;
     for (;;) {
         if (absent_stop_.load(std::memory_order_relaxed)) return;
         if (absent_->state() == AbsenceFilter::State::kBuilding) {
@@ -625,7 +626,16 @@ void BlockPipeline::absent_loop_(const std::filesystem::path& file) noexcept {
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 continue;
             }
-            if (absent_->build_step(db_) == 0 && absent_->scan_done()) {
+            const size_t n = absent_->build_step(db_);
+            if (n == AbsenceFilter::kStepError) {
+                if (!io_warned) {  // once per build: the retry is paced, not a spin
+                    io_warned = true;
+                    sys_println("{\"absent_filter\":\"scan_io_error\"}");
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                continue;
+            }
+            if (n == 0 && absent_->scan_done()) {
                 absent_->finish_build();
                 auto t = db_.begin_read();
                 if (t) {
