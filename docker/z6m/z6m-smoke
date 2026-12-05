@@ -29,7 +29,9 @@ if [ -x "$ZISK_BIN/cargo-zisk" ]; then
   "$ZISK_BIN/cargo-zisk" --version | grep -q "$ZISK_VERSION.*\[gpu\]" && ok "cargo-zisk is a $ZISK_VERSION [gpu] build" \
     || bad "cargo-zisk is not a $ZISK_VERSION [gpu] build"
 fi
-for t in cast forge anvil cargo python3 node; do answers "$t" --version; done
+for t in cast forge anvil python3 node; do answers "$t" --version; done
+# reference: cargo comes with the first-start toolchain
+[ "${ZISK_BUNDLE:-bake}" = reference ] || answers cargo --version
 
 for f in /opt/z6m/bin/* /opt/zisk/bin/*; do
   [ -f "$f" ] && head -c 4 "$f" | grep -q ELF || continue

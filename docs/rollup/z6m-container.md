@@ -160,7 +160,16 @@ Run on the GPU machine as a user in the `docker` group, from a checkout (or copy
 
 ## Sizes
 
-| Stage or image | Size |
+Uncompressed, as `docker image ls` shows them; `CUDA_ARCHS=120`.
+
+| Image or layer | Size |
 |---|---|
-| CUDA 13.1 devel base | 10.8 GB |
-| CUDA 13.1 runtime base | 3.85 GB |
+| Image, `ZISK_BUNDLE=bake` | 6.83 GB |
+| Image, `ZISK_BUNDLE=reference` | 14.3 GB (CUDA devel and the build toolchain) |
+| CUDA 13.1 runtime base layers | 2.4 GB |
+| Runtime packages (Python, Node.js, g++ and headers for the recurser setup) | 1.03 GB |
+| ZisK tools and pilfflonk-js (`/opt/zisk`) | 0.74 GB |
+| Foundry | 0.25 GB |
+| Node and rollup programs | 0.08 GB |
+| `z6m_prover_zisk`, `z6m_prover_airbender` and the rest | 0.13 GB |
+| Guest programs and Airbender recursion programs | 0.03 GB |
