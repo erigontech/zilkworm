@@ -47,17 +47,26 @@ class FillWarm {
         uint64_t free_bytes{3ull << 30};   //!< --fill-warm-free-gib: headroom the fill keeps
         std::chrono::milliseconds batch{1000};  //!< a read txn's longest life
         size_t batch_keys{256};            //!< codes per read txn at most
+        double mibps{8};                   //!< --fill-warm-mibps: code bytes a second; 0 off
+        double psi_max10{5};               //!< --fill-warm-psi: the cgroup's io.pressure "some avg10" backoff, percent; 0 off
+        double quiet_s{2};                 //!< seconds after a payload (busy seen) before the fill resumes
+        uint64_t max_bytes{2ull << 30};    //!< --fill-warm-max-gib: bytes the fill may read; 0 unbounded
         std::string cursor_path;           //!< beside the warm record; empty = a restart starts the table over
         int engine_cpu{-1};                //!< the CPU the thread leaves to the engine
-        std::string mem_root{"/"};         //!< /proc/meminfo root for the MemAvailable fallback (tests: a fake)
+        std::string mem_root{"/"};         //!< /proc root (meminfo, pressure/io); tests: a fake
         //! null: read_cgroup_counters(); a test fakes the container.
         std::function<CgroupSample()> cgroup;
+        //! Tests: the clock the rate cap and the quiet window read (null: steady).
+        std::function<std::chrono::steady_clock::time_point()> now;
+        //! Tests: the rate cap's wait, recorded instead of slept (null: sleep).
+        std::function<void(std::chrono::milliseconds)> sleep;
     };
 
     struct Stats {
-        uint64_t codes{0};    //!< code values read since start
-        uint64_t bytes{0};    //!< their est page bytes
-        bool paused{false};   //!< waiting on a payload/pool round or headroom
+        uint64_t codes{0};           //!< code values read since start
+        uint64_t bytes{0};           //!< their est page bytes
+        uint64_t throttled_ms{0};    //!< rate-cap sleep since start
+        bool paused{false};          //!< waiting on a payload/pool round, headroom, io.pressure or the quiet window
     };
 
     //! Recorded first in their order, then executed by count (hash asc on a tie),
@@ -108,6 +117,7 @@ class FillWarm {
   private:
     struct Batch {
         size_t touched{0}, examined{0};
+        uint64_t bytes{0};
         bool wrapped{false};
     };
     void run() noexcept;
@@ -125,6 +135,15 @@ class FillWarm {
     void maybe_persist_() noexcept;
     void count_one_(const evmc::bytes32& h) noexcept;  //!< exec_mu_ held
     size_t drain_published_() noexcept;  //!< the hook's batches into exec_; returns the notes taken
+    std::chrono::steady_clock::time_point now_() const {
+        return cfg_.now ? cfg_.now() : std::chrono::steady_clock::now();
+    }
+    //! busy/pool round, the quiet window after one, or a hot cgroup io.pressure.
+    bool paused_by_load_(std::chrono::steady_clock::time_point now);
+    //! --fill-warm-mibps: the wait for `bytes` touched at `now`; slept (or recorded for a test).
+    std::chrono::milliseconds rate_wait_(uint64_t bytes, std::chrono::steady_clock::time_point now) noexcept;
+    double io_pressure_some10_() const noexcept;
+    bool budget_hit_() noexcept;  //!< sets done_ at --fill-warm-max-gib
 
     struct Exec {
         evmc::bytes32 h{};
@@ -152,7 +171,13 @@ class FillWarm {
     bool cursor_dirty_{false};
     std::chrono::steady_clock::time_point last_persist_{};
 
-    std::atomic<uint64_t> codes_{0}, bytes_{0};
+    // The rate window and the last payload seen (the quiet window counts from it).
+    std::chrono::steady_clock::time_point rate_t0_{};
+    uint64_t rate_bytes_{0};
+    std::chrono::steady_clock::time_point last_busy_{};
+    bool done_{false};  //!< the budget is spent: no more reads until restart
+
+    std::atomic<uint64_t> codes_{0}, bytes_{0}, throttled_ms_{0};
     std::atomic<bool> paused_{false};
 
     std::atomic<bool> stop_{false};

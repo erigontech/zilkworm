@@ -430,6 +430,9 @@ class BlockPipeline {
         //! cache while the container has headroom (fill_warm.hpp). Off: no thread.
         bool fill_warm{false};
         uint64_t fill_warm_free_bytes{3ull << 30};  //!< --fill-warm-free-gib: memory.max - memory.current the fill keeps
+        double fill_warm_mibps{8};                 //!< --fill-warm-mibps: code bytes a second the fill reads; 0 off
+        double fill_warm_psi{5};                   //!< --fill-warm-psi: cgroup io.pressure "some avg10" backoff, percent
+        uint64_t fill_warm_max_bytes{2ull << 30};  //!< --fill-warm-max-gib: bytes the fill may read; 0 unbounded
         //! Called on the committing thread once a block has landed, with its
         //! number. The pool's stale sweep hangs off it.
         std::function<void(uint64_t)> after_commit;

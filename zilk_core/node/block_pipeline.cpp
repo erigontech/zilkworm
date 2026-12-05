@@ -566,11 +566,16 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
             cursor = (std::filesystem::path{cfg_.warm_record} / "fill.cursor").string();
         const size_t n_recorded = recorded.size();
         fill_warm_ = std::make_unique<FillWarm>(
-            db_, FillWarm::Config{.free_bytes = cfg_.fill_warm_free_bytes, .cursor_path = cursor,
-                                    .engine_cpu = cfg_.engine_cpu},
+            db_, FillWarm::Config{.free_bytes = cfg_.fill_warm_free_bytes, .mibps = cfg_.fill_warm_mibps,
+                                    .psi_max10 = cfg_.fill_warm_psi, .max_bytes = cfg_.fill_warm_max_bytes,
+                                    .cursor_path = cursor, .engine_cpu = cfg_.engine_cpu},
             &busy_, &pool_round_, std::move(recorded));
+        char mibps[24];
+        std::snprintf(mibps, sizeof mibps, "%.2f", cfg_.fill_warm_mibps);
         sys_println(std::string{"{\"fillwarm\":\"start\",\"recorded\":"} + std::to_string(n_recorded) +
                     ",\"free_mib\":" + std::to_string(cfg_.fill_warm_free_bytes >> 20) +
+                    ",\"mibps\":" + mibps +
+                    ",\"max_mib\":" + std::to_string(cfg_.fill_warm_max_bytes >> 20) +
                     ",\"cursor\":\"" + dbtrace::json_escape(cursor) + "\"}");
     }
 }

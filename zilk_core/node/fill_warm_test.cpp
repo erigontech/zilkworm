@@ -48,10 +48,15 @@ void put_codes(HostDb& db, int n) {
     REQUIRE(w->commit().has_value());
 }
 
-//! 8 GiB of headroom unless the test fakes otherwise.
+//! 8 GiB of headroom unless the test fakes otherwise; the rate cap, the pressure
+//! backoff and the quiet window are off (their own tests).
 FillWarm::Config cfg_with(const std::filesystem::path& cursor = {}) {
     FillWarm::Config c{};
     c.cursor_path = cursor.string();
+    c.mibps = 0;
+    c.psi_max10 = 0;
+    c.quiet_s = 0;
+    c.max_bytes = 0;
     c.cgroup = [] {
         CgroupSample s;
         s.max_b = 16ull << 30;
@@ -295,7 +300,89 @@ TEST_CASE("fillwarm pauses without headroom or during a payload and resumes", "[
     busy = false;
     CHECK(f.fill_some(4) == 4);
     CHECK(!f.stats().paused);
-    CHECK(f.json().find(",\"fill\":{\"mib\":0,\"codes\":4,\"paused\":0}") == 0);
+    CHECK(f.json().find(",\"fill\":{\"mib\":0,\"codes\":4,\"paused\":0,") == 0);
+    f.stop();
+}
+
+TEST_CASE("fillwarm --fill-warm-mibps sleeps the surplus, a fake clock", "[node][fillwarm]") {
+    TempDb tmp{"fw_rate"};
+    auto db = open_db(tmp);
+    put_codes(*db, 2);  // 64 B a value: one page each, 8 KiB a batch
+    using Clock = std::chrono::steady_clock;
+    auto clock = std::make_shared<Clock::time_point>(Clock::time_point{} + std::chrono::seconds(1000));
+    std::chrono::milliseconds slept{0};
+    auto cfg = cfg_with();
+    cfg.mibps = 8192.0 / (1 << 20);  // 8 KiB a second: one batch is one second of budget
+    cfg.now = [clock] { return *clock; };
+    cfg.sleep = [&slept](std::chrono::milliseconds ms) { slept += ms; };
+    FillWarm f{*db, cfg, nullptr, nullptr, {}, /*start_thread=*/false};
+    CHECK(f.fill_some(2) == 2);
+    CHECK(slept >= std::chrono::milliseconds(900));
+    CHECK(slept <= std::chrono::milliseconds(1100));
+    CHECK(f.stats().throttled_ms == static_cast<uint64_t>(slept.count()));
+    CHECK(f.json().find("\"throttled_ms\":") != std::string::npos);
+    *clock += std::chrono::seconds(10);  // the window caught up: the next batch waits not
+    const auto before = slept;
+    CHECK(f.fill_some(2) == 2);
+    CHECK(slept == before);
+    f.stop();
+}
+
+TEST_CASE("fillwarm --fill-warm-max-gib stops the fill, the ranked codes first", "[node][fillwarm]") {
+    TempDb tmp{"fw_budget"};
+    auto db = open_db(tmp);
+    put_codes(*db, 8);
+    auto cfg = cfg_with();
+    cfg.max_bytes = 2 * 4096;  // two pages = two codes
+    FillWarm f{*db, cfg, nullptr, nullptr, {word(2)}, /*start_thread=*/false};
+    std::vector<evmc::bytes32> seen;
+    f.on_touch_for_test = [&](const evmc::bytes32& h) { seen.push_back(h); };
+    CHECK(f.fill_some(8) == 2);
+    CHECK(seen == std::vector<evmc::bytes32>{word(2), word(3)});  // the recorded code first, then the table
+    CHECK(f.fill_some(8) == 0);  // the budget is spent: done until restart
+    CHECK(f.json().find("\"budget_left_mib\":0") != std::string::npos);
+    f.stop();
+}
+
+TEST_CASE("fillwarm backs off while the cgroup's io.pressure is hot", "[node][fillwarm]") {
+    TempDb tmp{"fw_psi"};
+    TempDir root;
+    auto db = open_db(tmp);
+    put_codes(*db, 2);
+    std::filesystem::create_directories(root.path / "proc/pressure");
+    auto cfg = cfg_with();
+    cfg.mem_root = root.path.string();
+    cfg.psi_max10 = 5;
+    std::ofstream{root.path / "proc/pressure/io"} << "some avg10=9.00 avg60=0.00 avg300=0.00 total=1\n";
+    FillWarm f{*db, cfg, nullptr, nullptr, {}, /*start_thread=*/false};
+    CHECK(f.fill_some(2) == 0);
+    CHECK(f.stats().paused);
+    std::ofstream{root.path / "proc/pressure/io"} << "some avg10=1.00 avg60=0.00 avg300=0.00 total=1\n";
+    CHECK(f.fill_some(2) == 2);
+    CHECK(!f.stats().paused);
+    f.stop();
+}
+
+TEST_CASE("fillwarm waits the quiet window after a payload, a fake clock", "[node][fillwarm]") {
+    TempDb tmp{"fw_quiet"};
+    auto db = open_db(tmp);
+    put_codes(*db, 2);
+    std::atomic<bool> busy{false};
+    using Clock = std::chrono::steady_clock;
+    auto clock = std::make_shared<Clock::time_point>(Clock::time_point{} + std::chrono::seconds(1000));
+    auto cfg = cfg_with();
+    cfg.quiet_s = 2;
+    cfg.now = [clock] { return *clock; };
+    FillWarm f{*db, cfg, &busy, nullptr, {}, /*start_thread=*/false};
+    CHECK(f.fill_some(2) == 2);  // a fresh start is quiet
+    busy = true;
+    CHECK(f.fill_some(2) == 0);
+    CHECK(f.stats().paused);
+    busy = false;
+    *clock += std::chrono::milliseconds(500);
+    CHECK(f.fill_some(2) == 0);  // 0.5 s after the payload
+    *clock += std::chrono::seconds(2);
+    CHECK(f.fill_some(2) == 2);  // 2.5 s: quiet again
     f.stop();
 }
 

@@ -153,6 +153,7 @@ FillWarm::FillWarm(HostDb& db, Config cfg, const std::atomic<bool>* busy, const 
                    std::vector<evmc::bytes32> recorded, bool start_thread)
     : db_{db}, cfg_{std::move(cfg)}, busy_{busy}, yield_{yield}, recorded_{std::move(recorded)} {
     started_ = true;
+    last_busy_ = now_() - std::chrono::milliseconds(static_cast<int64_t>(cfg_.quiet_s * 1000.0));  // a fresh start is quiet
     load_cursor_();
     g_fill_on.store(true, std::memory_order_relaxed);
     build_priority_();
@@ -237,14 +238,18 @@ FillWarm::Stats FillWarm::stats() const {
     Stats s;
     s.codes = codes_.load(std::memory_order_relaxed);
     s.bytes = bytes_.load(std::memory_order_relaxed);
+    s.throttled_ms = throttled_ms_.load(std::memory_order_relaxed);
     s.paused = paused_.load(std::memory_order_relaxed);
     return s;
 }
 
 std::string FillWarm::json() const {
     const Stats s = stats();
+    const uint64_t left = cfg_.max_bytes == 0 ? 0
+                          : (s.bytes < cfg_.max_bytes ? (cfg_.max_bytes - s.bytes) >> 20 : 0);
     return ",\"fill\":{\"mib\":" + std::to_string(s.bytes >> 20) + ",\"codes\":" + std::to_string(s.codes) +
-           ",\"paused\":" + (s.paused ? "1" : "0") + "}";
+           ",\"paused\":" + (s.paused ? "1" : "0") + ",\"throttled_ms\":" + std::to_string(s.throttled_ms) +
+           ",\"budget_left_mib\":" + std::to_string(left) + "}";
 }
 
 bool FillWarm::headroom_() const {
@@ -253,6 +258,66 @@ bool FillWarm::headroom_() const {
     const bool limit = s.max_b != 0 && s.max_b != UINT64_MAX;
     if (limit && s.cur_b != 0) return headroom_ok(s, std::nullopt, cfg_.free_bytes);
     return headroom_ok(s, read_mem_available(cfg_.mem_root), cfg_.free_bytes);
+}
+
+//! The node's own /proc/pressure/io "some avg10", percent; 0 when unreadable.
+double FillWarm::io_pressure_some10_() const noexcept {
+    try {
+        std::ifstream f(cfg_.mem_root + "/proc/pressure/io");
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.rfind("some ", 0) != 0) continue;
+            const auto p = line.find("avg10=");
+            if (p == std::string::npos) return 0.0;
+            return std::strtod(line.c_str() + p + 6, nullptr);
+        }
+    } catch (...) {
+    }
+    return 0.0;
+}
+
+bool FillWarm::paused_by_load_(std::chrono::steady_clock::time_point now) {
+    if (busy_now_()) {
+        last_busy_ = now;
+        return true;
+    }
+    if (cfg_.quiet_s > 0 &&
+        now - last_busy_ < std::chrono::milliseconds(static_cast<int64_t>(cfg_.quiet_s * 1000.0)))
+        return true;
+    return cfg_.psi_max10 > 0 && io_pressure_some10_() > cfg_.psi_max10;
+}
+
+//! The rate window: cumulative bytes against elapsed time since rate_t0_.
+std::chrono::milliseconds FillWarm::rate_wait_(uint64_t bytes,
+                                             std::chrono::steady_clock::time_point now) noexcept {
+    if (cfg_.mibps <= 0 || bytes == 0) return {};
+    if (rate_t0_ == std::chrono::steady_clock::time_point{}) rate_t0_ = now;
+    rate_bytes_ += bytes;
+    const double allowed_s = static_cast<double>(rate_bytes_) / (cfg_.mibps * 1048576.0);
+    const auto due = rate_t0_ + std::chrono::milliseconds(static_cast<int64_t>(allowed_s * 1000.0));
+    if (now >= due) return {};
+    const auto wait = std::chrono::duration_cast<std::chrono::milliseconds>(due - now);
+    try {
+        if (cfg_.sleep) {
+            cfg_.sleep(wait);
+        } else {  // slices: a stop or a payload cuts the wait short
+            for (auto left = wait; left > std::chrono::milliseconds::zero() &&
+                                   !stop_.load(std::memory_order_relaxed);) {
+                const auto slice = std::min(left, std::chrono::milliseconds(50));
+                std::this_thread::sleep_for(slice);
+                left -= slice;
+            }
+        }
+    } catch (...) {
+    }
+    throttled_ms_.fetch_add(static_cast<uint64_t>(wait.count()), std::memory_order_relaxed);
+    return wait;
+}
+
+bool FillWarm::budget_hit_() noexcept {
+    if (cfg_.max_bytes == 0 || bytes_.load(std::memory_order_relaxed) < cfg_.max_bytes) return false;
+    done_ = true;
+    return true;
 }
 
 bool FillWarm::in_priority_(const evmc::bytes32& h) const noexcept {
@@ -297,15 +362,18 @@ FillWarm::Batch FillWarm::priority_batch_(size_t max_keys) {
     HostDb::Txn t = std::move(*rt);
     const auto t0 = std::chrono::steady_clock::now();
     while (pri_pos_ < priority_.size() && b.examined < max_keys && !stop_.load(std::memory_order_relaxed)) {
-        if (busy_now_()) {
-            paused_.store(true, std::memory_order_relaxed);
+        const bool busy = busy_now_();
+        if (busy || budget_hit_()) {
+            if (busy) paused_.store(true, std::memory_order_relaxed);
             break;
         }
         const evmc::bytes32 h = priority_[pri_pos_++];
         ++b.examined;
         if (const auto c = db_.get_code(t, h); c && !c->empty()) {
-            bytes_.fetch_add(touch_pages(c->data(), c->size()), std::memory_order_relaxed);
+            const uint64_t pages = touch_pages(c->data(), c->size());
+            bytes_.fetch_add(pages, std::memory_order_relaxed);
             codes_.fetch_add(1, std::memory_order_relaxed);
+            b.bytes += pages;
             ++b.touched;
             if (on_touch_for_test) on_touch_for_test(h);
         }
@@ -337,8 +405,9 @@ FillWarm::Batch FillWarm::table_batch_(size_t max_keys) {
     }
     const auto t0 = std::chrono::steady_clock::now();
     while (rc == MDBX_SUCCESS && b.examined < max_keys && !stop_.load(std::memory_order_relaxed)) {
-        if (busy_now_()) {
-            paused_.store(true, std::memory_order_relaxed);
+        const bool busy = busy_now_();
+        if (busy || budget_hit_()) {
+            if (busy) paused_.store(true, std::memory_order_relaxed);
             break;
         }
         ++b.examined;
@@ -349,8 +418,10 @@ FillWarm::Batch FillWarm::table_batch_(size_t max_keys) {
             have_cursor_ = true;
             cursor_dirty_ = true;
             if (!in_priority_(h)) {
-                bytes_.fetch_add(touch_pages(d.iov_base, d.iov_len), std::memory_order_relaxed);
+                const uint64_t pages = touch_pages(d.iov_base, d.iov_len);
+                bytes_.fetch_add(pages, std::memory_order_relaxed);
                 codes_.fetch_add(1, std::memory_order_relaxed);
+                b.bytes += pages;
                 ++b.touched;
                 if (on_touch_for_test) on_touch_for_test(h);
                 if (std::chrono::steady_clock::now() - t0 >= cfg_.batch) break;
@@ -369,7 +440,11 @@ FillWarm::Batch FillWarm::table_batch_(size_t max_keys) {
 
 size_t FillWarm::fill_some(size_t max_codes) {
     if (max_codes == 0 || stop_.load(std::memory_order_relaxed)) return 0;
-    if (busy_now_() || !headroom_()) {
+    if (done_) {
+        paused_.store(false, std::memory_order_relaxed);
+        return 0;
+    }
+    if (paused_by_load_(now_()) || !headroom_()) {
         paused_.store(true, std::memory_order_relaxed);
         return 0;
     }
@@ -377,21 +452,22 @@ size_t FillWarm::fill_some(size_t max_codes) {
     (void)drain_published_();
     size_t did = 0;
     while (did < max_codes && !stop_.load(std::memory_order_relaxed)) {
-        if (busy_now_() || !headroom_()) {
+        if (budget_hit_()) break;
+        if (paused_by_load_(now_()) || !headroom_()) {
             paused_.store(true, std::memory_order_relaxed);
             break;
         }
         const size_t n = std::min(max_codes - did, cfg_.batch_keys);  // one bounded read txn
+        Batch b;
         if (pri_pos_ < priority_.size()) {
-            const Batch b = priority_batch_(n);
-            did += b.touched;
-            if (b.examined == 0) break;
+            b = priority_batch_(n);
         } else {
-            const Batch b = table_batch_(n);
-            did += b.touched;
+            b = table_batch_(n);
             if (b.wrapped) build_priority_();
-            if (b.examined == 0) break;
         }
+        did += b.touched;
+        (void)rate_wait_(b.bytes, now_());  // --fill-warm-mibps
+        if (b.examined == 0) break;
     }
     maybe_persist_();
     return did;

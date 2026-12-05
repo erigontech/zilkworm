@@ -897,7 +897,15 @@ void usage() {
         "                         key order; pauses for a payload, resumes after (default\n"
         "                         off). The cursor is <warm-record dir>/fill.cursor\n"
         "  --fill-warm-free-gib <g>  memory.max - memory.current the fill keeps free\n"
-        "                         (default 3; no container limit = no gate)\n"
+        "                         (default 3; without a numeric limit the host's\n"
+        "                         MemAvailable decides, no source readable = open)\n"
+        "  --fill-warm-mibps <n>  code bytes a second the fill reads (default 8, 0 off);\n"
+        "                         the surplus of a batch is slept before the next\n"
+        "  --fill-warm-psi <pct>  back off while the cgroup's io.pressure some avg10\n"
+        "                         is above this percent (default 5, 0 off)\n"
+        "  --fill-warm-max-gib <g>  code bytes the fill may read this run, ranked codes\n"
+        "                         first, table tail only while it remains (default 2,\n"
+        "                         0 unbounded)\n"
         "  --sync-commit          commit each block before answering VALID, instead\n"
         "                         of on a background thread (the default); the txpool's\n"
         "                         sweep after each commit then runs before VALID too\n"
@@ -1066,6 +1074,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     uint32_t warm_record_threads = 8, warm_record_snapshot_s = 600;
     bool fill_warm = false;  // --fill-warm on|off
     double fill_warm_free_gib = 3;  // --fill-warm-free-gib
+    double fill_warm_mibps = 8, fill_warm_psi = 5, fill_warm_max_gib = 2;  // --fill-warm-mibps / -psi / -max-gib
     bool txpool_on = true;
     BlockPipeline::Config::Bal record_bal = BlockPipeline::Config::Bal::kAuto;
     size_t txpool_max = 50000;
@@ -1319,6 +1328,15 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--fill-warm-free-gib") {
             if (!dbl_flag("--fill-warm-free-gib", next("--fill-warm-free-gib"), 0.0, 1024.0, fill_warm_free_gib)) return 2;
+        }
+        else if (a == "--fill-warm-mibps") {
+            if (!dbl_flag("--fill-warm-mibps", next("--fill-warm-mibps"), 0.0, 1e6, fill_warm_mibps)) return 2;
+        }
+        else if (a == "--fill-warm-psi") {
+            if (!dbl_flag("--fill-warm-psi", next("--fill-warm-psi"), 0.0, 100.0, fill_warm_psi)) return 2;
+        }
+        else if (a == "--fill-warm-max-gib") {
+            if (!dbl_flag("--fill-warm-max-gib", next("--fill-warm-max-gib"), 0.0, 1024.0, fill_warm_max_gib)) return 2;
         }
         else if (a == "--hot-warm-prune-mode") {
             const std::string v = next("--hot-warm-prune-mode");
@@ -2057,6 +2075,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.warm_record_snapshot_s = warm_record_snapshot_s;
     pc.fill_warm = fill_warm;
     pc.fill_warm_free_bytes = static_cast<uint64_t>(fill_warm_free_gib * static_cast<double>(1ull << 30));
+    pc.fill_warm_mibps = fill_warm_mibps;
+    pc.fill_warm_psi = fill_warm_psi;
+    pc.fill_warm_max_bytes = static_cast<uint64_t>(fill_warm_max_gib * static_cast<double>(1ull << 30));
     pc.parallel_account_fold = parallel_account_fold;
     pc.witness_defer = witness_defer;
     pc.root_writes_only = root_writes_only;
