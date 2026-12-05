@@ -591,7 +591,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
     const evmc_revision rev{revision()};
 #ifdef Z6M_EEZ
     if (config_.eez) [[unlikely]] {
-        if (const auto err{protocol::eez::check_block(block_)}; err != ValidationResult::kOk) return err;
+        if (const auto err{protocol::eez::check_block(block_, rev)}; err != ValidationResult::kOk) return err;
     }
 #endif
 #ifdef HOST_EXEC

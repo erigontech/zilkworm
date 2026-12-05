@@ -16,11 +16,12 @@ namespace {
     constexpr uint8_t kExecuteIncoming[4]{0xc3, 0xfb, 0x5f, 0x3d};
 }  // namespace
 
-ValidationResult check_block(const Block& block) noexcept {
+ValidationResult check_block(const Block& block, evmc_revision rev) noexcept {
     if (block.withdrawals && !block.withdrawals->empty()) return ValidationResult::kEezWithdrawals;
     if (block.header.parent_beacon_block_root && !evmc::is_zero(*block.header.parent_beacon_block_root)) {
         return ValidationResult::kEezParentBeaconRoot;
     }
+    if (rev >= EVMC_PRAGUE && block.header.requests_hash != kEmptyRequestsHash) return ValidationResult::kRequestsRootMismatch;
     return ValidationResult::kOk;
 }
 

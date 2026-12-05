@@ -10,7 +10,7 @@
 namespace silkworm::protocol {
 
 ValidationResult EezRuleSet::pre_validate_block_body(const Block& block, const BlockState& state) {
-    if (const auto err{eez::check_block(block)}; err != ValidationResult::kOk) return err;
+    if (const auto err{eez::check_block(block, chain_config_.revision(block.header.number, block.header.timestamp))}; err != ValidationResult::kOk) return err;
     return MergeRuleSet::pre_validate_block_body(block, state);
 }
 

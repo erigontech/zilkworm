@@ -18,7 +18,9 @@
 
 #include <zilk_core/core/common/util.hpp>
 #include <zilk_core/core/eez/public_inputs.hpp>
+#include <zilk_core/core/protocol/eez.hpp>
 #include <zilk_core/core/protocol/eez_param.hpp>
+#include <zilk_core/core/protocol/validation.hpp>
 #include <zilk_core/core/rlp/decode.hpp>
 #include <zilk_core/dev/eez/eez_envelope.hpp>
 #include <zilk_core/dev/eez/eez_statement.hpp>
@@ -320,9 +322,26 @@ void test_envelope() {
     CHECK(bad([](auto& e) { e.resize(kEnvelopeFixedSize); }));
 }
 
+void test_block_rules() {
+    using silkworm::ValidationResult;
+    namespace eez = silkworm::protocol::eez;
+    silkworm::Block block;
+    block.header.requests_hash = eez::kEmptyRequestsHash;
+    CHECK(eez::check_block(block, EVMC_PRAGUE) == ValidationResult::kOk);
+    block.header.requests_hash = evmc::bytes32{};
+    CHECK(eez::check_block(block, EVMC_PRAGUE) == ValidationResult::kRequestsRootMismatch);
+    block.header.requests_hash = eez::kEmptyRequestsHash;
+    block.header.requests_hash->bytes[31] ^= 1;
+    CHECK(eez::check_block(block, EVMC_OSAKA) == ValidationResult::kRequestsRootMismatch);
+    block.header.requests_hash.reset();
+    CHECK(eez::check_block(block, EVMC_PRAGUE) == ValidationResult::kRequestsRootMismatch);
+    CHECK(eez::check_block(block, EVMC_CANCUN) == ValidationResult::kOk);
+}
+
 }  // namespace
 
 int main() {
+    test_block_rules();
     test_uvarint();
     test_da_vectors();
     test_conformance_and_da();

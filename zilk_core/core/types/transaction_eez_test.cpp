@@ -9,6 +9,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <zilk_core/core/protocol/eez.hpp>
 #include <zilk_core/core/protocol/eez_param.hpp>
 #include <zilk_core/core/protocol/validation.hpp>
 #include <zilk_core/core/rlp/decode.hpp>
@@ -187,6 +188,20 @@ TEST_CASE("Receipt of a native transaction keeps type 0x45", "[eez]") {
     REQUIRE(!out.empty());
     CHECK(out[0] == 0x45);
     CHECK(out[1] >= 0xc0);
+}
+
+TEST_CASE("Block requests hash must be the empty one from Prague", "[eez]") {
+    Block block;
+    block.header.requests_hash = protocol::eez::kEmptyRequestsHash;
+    CHECK(protocol::eez::check_block(block, EVMC_PRAGUE) == ValidationResult::kOk);
+    block.header.requests_hash = evmc::bytes32{};
+    CHECK(protocol::eez::check_block(block, EVMC_PRAGUE) == ValidationResult::kRequestsRootMismatch);
+    block.header.requests_hash = protocol::eez::kEmptyRequestsHash;
+    block.header.requests_hash->bytes[31] ^= 1;
+    CHECK(protocol::eez::check_block(block, EVMC_OSAKA) == ValidationResult::kRequestsRootMismatch);
+    block.header.requests_hash.reset();
+    CHECK(protocol::eez::check_block(block, EVMC_PRAGUE) == ValidationResult::kRequestsRootMismatch);
+    CHECK(protocol::eez::check_block(block, EVMC_CANCUN) == ValidationResult::kOk);
 }
 
 }  // namespace silkworm

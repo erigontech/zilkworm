@@ -93,6 +93,37 @@ class Runner:
         self.record(name, ok, detail)
 
 
+def rlp_items(b, off):
+    """Payload offsets (start, end) of the items of the RLP list at b[off]."""
+    first = b[off]
+    n = first - 0xF7 if first >= 0xF8 else 0
+    hdr = 1 + n
+    length = int.from_bytes(b[off + 1:off + 1 + n], "big") if n else first - 0xC0
+    pos, end, out = off + hdr, off + hdr + length, []
+    while pos < end:
+        c = b[pos]
+        if c < 0x80:
+            s_, e_ = pos, pos + 1
+        elif c < 0xB8:
+            s_, e_ = pos + 1, pos + 1 + c - 0x80
+        elif c < 0xC0:
+            k = c - 0xB7
+            ln = int.from_bytes(b[pos + 1:pos + 1 + k], "big")
+            s_, e_ = pos + 1 + k, pos + 1 + k + ln
+        elif c < 0xF8:
+            s_, e_ = pos + 1, pos + 1 + c - 0xC0
+        else:
+            k = c - 0xF7
+            ln = int.from_bytes(b[pos + 1:pos + 1 + k], "big")
+            s_, e_ = pos + 1 + k, pos + 1 + k + ln
+        out.append((s_, e_))
+        pos = e_
+    return out
+
+
+HEADER_FIELD = {"gas_limit": 9, "timestamp": 11, "mix_hash": 13, "requests_hash": 20}
+
+
 def mutate(env_path, out_path, fn):
     b = bytearray(open(env_path, "rb").read())
     b = fn(b) or b
@@ -211,6 +242,13 @@ def main():
     off79 = find_block(79)
     n = "neg_rlp79_parent"
     R.negative(n, mutate(base, os.path.join(a.out_dir, n + ".eez1"), lambda b: b.__setitem__(off79 + 10, b[off79 + 10] ^ 1)))
+
+    off84 = find_block(84)
+    header_start = rlp_items(raw, off84)[0][0] - 3
+    for field, idx in HEADER_FIELD.items():
+        n = f"neg_header_{field}"
+        s_, e_ = rlp_items(raw, header_start)[idx]
+        R.negative(n, mutate(base, os.path.join(a.out_dir, n + ".eez1"), lambda b, e=e_: b.__setitem__(e - 1, b[e - 1] ^ 1)))
 
     w = json.load(open(os.path.join(fx, "witness-82.json")))
     node = bytes.fromhex(w["state"][2][2:])
