@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// GPU cards shared through flock files, as /root/locks/gpu_run.sh: docs/rollup/proving_api.md.
+// GPU cards shared through flock files, as ~/locks/gpu_run.sh: docs/rollup/proving_api.md.
 #pragma once
 
 #include <chrono>

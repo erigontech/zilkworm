@@ -9,7 +9,7 @@ if [ "${1:-}" = -h ] || [ "${1:-}" = --help ]; then
   cat <<'EOF2'
 usage: install_zisk_gpu.sh [step...]   (root, re-runnable)
   default steps: apt fetch rustup build install proofman toolchain keys snarkkeys checksetup gpuonly report
-env: WORK (/root/z6m), HASHES ("blake3"; first is the primary ZISK_HOME), CUDA_ARCHS (auto), JOBS (nproc),
+env: WORK ($HOME/z6m), HASHES ("blake3"; first is the primary ZISK_HOME), CUDA_ARCHS (auto), JOBS (nproc),
      GPU_ONLY (1: delete CPU .consttree), ZISK_VERSION, ZISK_KEY_URL, DRY_RUN (1: print the plan, run nothing)
 EOF2
   exit 0
@@ -27,7 +27,7 @@ declare -A TAG_COMMIT=( ["1.4.0-alpha"]="64a1f1664184e76053686745d50c6b9aaa51b03
 KEY_URL="${ZISK_KEY_URL:-https://storage.googleapis.com/zisk-setup}"
 [ -n "${TAG_COMMIT[$ZISK_VERSION]:-}" ] || { echo "install_zisk_gpu: no tag commit pinned for ZisK $ZISK_VERSION" >&2; exit 2; }
 
-WORK="${WORK:-/root/z6m}"
+WORK="${WORK:-$HOME/z6m}"
 HASHES="${HASHES:-blake3}"
 JOBS="${JOBS:-$(nproc)}"
 # 1: GPU-only box; drop CPU .consttree (83 GB), never run `cargo-zisk setup`

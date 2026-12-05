@@ -37,4 +37,4 @@ All GET, JSON.
 
 Pages: `/`, `/block/<n>`, `/provers`, `/prover/<id>`, `/settlement`, `/incidents`, `/method`.
 
-The page loads the shared stylesheet and script from `/ui/ui.css` and `/ui/ui.js`, served from `tools/dashboard/ui/` (the same files the node and proving dashboards use).
+The page loads the shared stylesheet and script from `/ui/ui.css` and `/ui/ui.js`, served from `tools/dashboard/ui/`.

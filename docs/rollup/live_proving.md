@@ -5,7 +5,7 @@ This runbook takes a tree snapshot to real range proofs on the LAN GPU box (two 
 | Fact | Value |
 |---|---|
 | Box | LAN GPU box, SSH `$BOX:$BOX_PORT` (see Variables), user `root`, key-only |
-| Cards | Two, shared as a pool through `/root/locks/gpu<N>.lock`; other agents use them too. Every GPU process takes a free card; none is pinned. One ZisK process holds about 41.6 GB of a 48 GB card, so two never share one |
+| Cards | Two, shared as a pool through `~/locks/gpu<N>.lock`; other agents use them too. Every GPU process takes a free card; none is pinned. One ZisK process holds about 41.6 GB of a 48 GB card, so two never share one |
 | Server on the box | `z6m_prove_server` on `127.0.0.1:18931` (a free loopback port; any port works if the tunnel uses it) |
 | Local side | Tunnel to that port, then `z6m_rollup --range-job` or the live loop |
 | Spend rule | GPU runs are bounded; stop the server when the run ends (step 12) |
@@ -32,7 +32,7 @@ The ssh options keep ssh away from `~/.ssh`: `-F /dev/null`, one explicit key wi
 ## 1. The box is reachable and its pool is idle
 
 ```
-$SSHB 'nvidia-smi --query-gpu=index,name,memory.used --format=csv,noheader; ls /root/locks'
+$SSHB 'nvidia-smi --query-gpu=index,name,memory.used --format=csv,noheader; ls ~/locks'
 ```
 
 Expect two cards and `gpu0.lock`, `gpu1.lock`. A card with several GB in use belongs to another job: the server waits for a free card (health `gpuPool.cards[].lastRefusal`) instead of taking it.
@@ -46,24 +46,24 @@ cd $T
 S=$(git rev-parse --short=9 HEAD)
 git archive --format=tar.gz -o $RUNDIR/tree-$S.tar.gz HEAD
 git -C third_party/evmone archive --format=tar.gz --prefix=third_party/evmone/ -o $RUNDIR/evmone-$S.tar.gz HEAD
-$SSHB 'mkdir -p /root/z6m/xfer/lan'
-$SCPB $RUNDIR/tree-$S.tar.gz $RUNDIR/evmone-$S.tar.gz root@$BOX:/root/z6m/xfer/lan/
-$SSHB "rm -rf /root/z6m/src_lan && mkdir -p /root/z6m/src_lan && cd /root/z6m/src_lan \
-  && tar xzf /root/z6m/xfer/lan/tree-$S.tar.gz && tar xzf /root/z6m/xfer/lan/evmone-$S.tar.gz"
+$SSHB 'mkdir -p ~/z6m/xfer/lan'
+$SCPB $RUNDIR/tree-$S.tar.gz $RUNDIR/evmone-$S.tar.gz root@$BOX:~/z6m/xfer/lan/
+$SSHB "rm -rf ~/z6m/src_lan && mkdir -p ~/z6m/src_lan && cd ~/z6m/src_lan \
+  && tar xzf ~/z6m/xfer/lan/tree-$S.tar.gz && tar xzf ~/z6m/xfer/lan/evmone-$S.tar.gz"
 ```
 
-Commit or stash first: `git archive HEAD` carries only committed files. Also copy the gated block guest ELF the same way (its sha256 is the one in `keys.json` `leafElfSha256`; the Z14 release holds it) to `/root/z6m/data/lan/block_guest.elf`.
+Commit or stash first: `git archive HEAD` carries only committed files. Also copy the gated block guest ELF the same way (its sha256 is the one in `keys.json` `leafElfSha256`; the Z14 release holds it) to `~/z6m/data/lan/block_guest.elf`.
 
 ## 3. The build runs on the box
 
-`z6m_prover_zisk` embeds the guest ELF at build time, so the ELF goes to `prover/guest_zisk/build/z6m_guest.elf` first. `source` the box's ZisK environment (it puts `cargo-zisk`, `cargo-zisk-dev`, `ziskemu` and the CUDA toolchain on `PATH`; `/root/z6m/scripts/env14.sh`).
+`z6m_prover_zisk` embeds the guest ELF at build time, so the ELF goes to `prover/guest_zisk/build/z6m_guest.elf` first. `source` the box's ZisK environment (it puts `cargo-zisk`, `cargo-zisk-dev`, `ziskemu` and the CUDA toolchain on `PATH`; `~/z6m/scripts/env14.sh`).
 
 ```
 $SSHB 'bash -s' <<'BOX'
 set -e
-source /root/z6m/scripts/env14.sh
-cd /root/z6m/src_lan
-mkdir -p prover/guest_zisk/build && cp /root/z6m/data/lan/block_guest.elf prover/guest_zisk/build/z6m_guest.elf
+source ~/z6m/scripts/env14.sh
+cd ~/z6m/src_lan
+mkdir -p prover/guest_zisk/build && cp ~/z6m/data/lan/block_guest.elf prover/guest_zisk/build/z6m_guest.elf
 cmake -S . -B build_rollup -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DZILK_ROLLUP_BACKEND=ON
 cmake --build build_rollup -j12 --target z6m_prove_server z6m_rollup_backend z6m_fake_zisk z6m_rollup z6m_fake_leaf
 export CUDA_ARCHS=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -1 | tr -d .)
@@ -78,8 +78,8 @@ BOX
 `gpu_preflight.sh` reads only; it installs nothing.
 
 ```
-$SSHB 'source /root/z6m/scripts/env14.sh; cd /root/z6m/src_lan \
-  && rollup/scripts/gpu_preflight.sh --zisk-home "$ZISK_HOME" --elf /root/z6m/data/lan/block_guest.elf \
+$SSHB 'source ~/z6m/scripts/env14.sh; cd ~/z6m/src_lan \
+  && rollup/scripts/gpu_preflight.sh --zisk-home "$ZISK_HOME" --elf ~/z6m/data/lan/block_guest.elf \
        --build build_rollup --zisk-host prover/prover_zisk/target/release/z6m_prover_zisk'
 ```
 
@@ -90,8 +90,8 @@ Every check must be OK or WARN with a reason you accept. A FAIL (version line, p
 `keys.json` holds `leafProgramVK`, `leafRootC`, `recurserVK`, `leafElfSha256`, `zisk`, `hash`, `snark` and `pilfflonkVk`. The server and every client refuse to start on a mismatch. Reuse the file kept with the ELF, or cut it with `rollup/scripts/zisk_keys.sh` (reference step 9: one block proof, then `--leaf-proof` and `--aggregation-toml`).
 
 ```
-$SSHB 'jq -c "{zisk, hash, snark, leafElfSha256, leafProgramVK, recurserVK}" /root/z6m/data/lan/keys.json'
-$SCPB root@$BOX:/root/z6m/data/lan/keys.json $RUNDIR/keys.json
+$SSHB 'jq -c "{zisk, hash, snark, leafElfSha256, leafProgramVK, recurserVK}" ~/z6m/data/lan/keys.json'
+$SCPB root@$BOX:~/z6m/data/lan/keys.json $RUNDIR/keys.json
 ```
 
 ## 6. The allow-list ELF is staged by the server
@@ -102,21 +102,21 @@ Folds and the resident prover read the program named in `rollup/circuits/aggrega
 
 ```
 $SSHB 'bash -s' <<BOX
-source /root/z6m/scripts/env14.sh
+source ~/z6m/scripts/env14.sh
 unset CUDA_VISIBLE_DEVICES GPU_ID
 export CUDA_DEVICE_ORDER=PCI_BUS_ID ZISK_VERSION=1.4.0-alpha
-R=/root/z6m/src_lan; D=/root/z6m/data/lan; ELF=\$D/block_guest.elf
+R=~/z6m/src_lan; D=~/z6m/data/lan; ELF=\$D/block_guest.elf
 P=\$R/prover/prover_zisk/target/release/z6m_prover_zisk
 export Z6M_ZISK_ELF=\$ELF Z6M_ZISK_ELF_SHA256=\$(sha256sum \$ELF | cut -d' ' -f1) ZISKEMU=\$(command -v ziskemu)
-mkdir -p \$D/jobs /root/z6m/logs/lan
+mkdir -p \$D/jobs ~/z6m/logs/lan
 cd \$R/rollup/circuits
 setsid nohup \$R/build_rollup/rollup/prover_service/z6m_prove_server --jobs-dir \$D/jobs --listen 127.0.0.1:$PORT \\
-  --prover zisk --gpu-pool /root/locks --gpus 0,1 --zisk-version \$ZISK_VERSION \\
+  --prover zisk --gpu-pool ~/locks --gpus 0,1 --zisk-version \$ZISK_VERSION \\
   --leaf-cmd \$R/rollup/leaf/z6m_zisk_leaf.sh --keys-json \$D/keys.json \\
   --zisk-cli \$(command -v cargo-zisk) --zisk-dev-cli \$(command -v cargo-zisk-dev) --zisk-host \$P \\
   --leaf-elf \$ELF --aggregation-toml \$R/rollup/circuits/aggregations/gnosis.toml \\
   --zisk-resident \$P --zisk-resident-idle-s 30 \\
-  >> /root/z6m/logs/lan/prove_server.log 2>&1 < /dev/null &
+  >> ~/z6m/logs/lan/prove_server.log 2>&1 < /dev/null &
 echo \$! > \$D/prove_server.pid
 BOX
 $SSHB "curl -s --retry 10 --retry-connrefused --retry-delay 2 http://127.0.0.1:$PORT/v1/health \
@@ -179,7 +179,7 @@ The server batches (`proving_api.md`, "Several pending blocks of a range prove a
 
 | Flag (server) | Value for the one-card batched run | Meaning |
 |---|---|---|
-| `--gpu-pool /root/locks --gpus 0` | one card | One worker, so blocks that arrive while it proves are batched |
+| `--gpu-pool ~/locks --gpus 0` | one card | One worker, so blocks that arrive while it proves are batched |
 | `--max-blocks-per-proof` | 10 (default) | Most blocks in one block proof; at most 64 |
 | `--range-batching` | `adaptive` (default) or `fixed` | `fixed` waits for the whole range and proves it as one block proof |
 | `--range-batch-steps` | 0 (default) | Optional step budget per block proof |
@@ -187,7 +187,7 @@ The server batches (`proving_api.md`, "Several pending blocks of a range prove a
 
 ```
 # step 7 command with these flags in place of --gpus 0,1
-  --prover zisk --gpu-pool /root/locks --gpus 0 --zisk-version $ZISK_VERSION \
+  --prover zisk --gpu-pool ~/locks --gpus 0 --zisk-version $ZISK_VERSION \
   --max-blocks-per-proof 10 --range-batching adaptive \
 ```
 
@@ -222,7 +222,7 @@ echo $! > $RUNDIR/run/live.pid
 
 ```
 pkill -f "prover_tunnel.sh.*--local-port $PORT"; sleep 1; pgrep -af prover_tunnel.sh || echo tunnel-stopped
-$SSHB 'kill -TERM $(cat /root/z6m/data/lan/prove_server.pid); sleep 5; \
+$SSHB 'kill -TERM $(cat ~/z6m/data/lan/prove_server.pid); sleep 5; \
   pgrep -af "z6m_prove_server|z6m_prover_zisk" || echo none; nvidia-smi --query-compute-apps=pid,name,used_memory --format=csv'
 ```
 
@@ -255,7 +255,7 @@ The steps below take a fresh NVIDIA box from nothing to real ZisK proofs (the pi
 | Source chain | Gnosis mainnet, `--chain gnosis`, chain id 100. Chiado (10200) stays only as an offline corpus; nothing here runs against a live Chiado node |
 | Leaf ELF | Multi-block rollup guest for ZisK 1.4 (1 to 64 linked blocks per input), sha256 `ef8ae343eca1d88179c980e08d70926a0111553d8a9129d33316c290f274db1f` (MB S1, branch `som/gnosis-MB-multiblock`, `make z6m_guest_zisk_rollup`). The single-block gated ELF `69bcee2f...` (Z14 069fab081) and the 1.3.2 guest `2f20d4a8...` are older programs with other VKs |
 | ZisK | `$ZISK_VERSION` (git tag `$ZISK_TAG`, commit `64a1f16`), blake3 keys, pilfflonk wrap (`--pilfflonk`). 1.4 ships no PLONK key and no PLONK verifier. Version-specific values: table "Version-specific facts" below |
-| GPUs | The two cards are a pool (owner decision 2026-12-04): every GPU process takes a free card through `/root/locks/gpu<N>.lock`, either with `/root/locks/gpu_run.sh CMD...` or the server's `--gpu-pool /root/locks --gpus 0,1`. One ZisK process per card, no spanning. Airbender (not built in this tree) takes cards from the same pool |
+| GPUs | The two cards are a pool (owner decision 2026-12-04): every GPU process takes a free card through `~/locks/gpu<N>.lock`, either with `~/locks/gpu_run.sh CMD...` or the server's `--gpu-pool ~/locks --gpus 0,1`. One ZisK process per card, no spanning. Airbender (not built in this tree) takes cards from the same pool |
 | Sample blocks | Gnosis mainnet 49612127..49612341 (215 blocks, witnesses synthesized from public RPC; native, rollup and `ziskemu` replay 215/215, G1 gate V) |
 | Settlement | Local anvil only (chain 31337). The contract proves execution, not consensus (`settlement.md`) |
 
@@ -263,7 +263,7 @@ Related records: `proving_api.md`, `driver.md`, `aggregator.md`, `wrapper.md`, `
 
 | Layout | GPU box runs | Local machine runs | Steps |
 |---|---|---|---|
-| API mode (default) | `z6m_prove_server` on `127.0.0.1:8080` with `--prover zisk --gpu-pool /root/locks --gpus 0,1`, `keys.json` and the real ZisK tools | `prover_tunnel.sh`, then the driver and the live loop with `--prover-url http://127.0.0.1:8080` | 1 to 12 on the GPU box, then 12a, then 13 to 15 with their API mode variants |
+| API mode (default) | `z6m_prove_server` on `127.0.0.1:8080` with `--prover zisk --gpu-pool ~/locks --gpus 0,1`, `keys.json` and the real ZisK tools | `prover_tunnel.sh`, then the driver and the live loop with `--prover-url http://127.0.0.1:8080` | 1 to 12 on the GPU box, then 12a, then 13 to 15 with their API mode variants |
 | Local mode (alternative) | Everything: the driver and the live loop call the ZisK tools directly | Nothing | 1 to 16 on the GPU box, commands as written |
 
 The HTTP contract, the tunnel and the client checks are in `proving_api.md`.
@@ -282,7 +282,7 @@ export WORK=$HOME/z6m
 export ZISK_HOME=$WORK/zisk-$ZISK_VERSION/home-blake3
 export PILFFLONK_JS=$ZISK_HOME/zisk/pilfflonk-js
 export PKS=$ZISK_HOME/provingKeySnark
-export CUDA_DEVICE_ORDER=PCI_BUS_ID  # the card comes from the pool: run GPU steps as /root/locks/gpu_run.sh CMD...
+export CUDA_DEVICE_ORDER=PCI_BUS_ID  # the card comes from the pool: run GPU steps as ~/locks/gpu_run.sh CMD...
 export OUT=$REPO/temp/runtime/m6
 export TMPDIR=$OUT/tmp
 export ELF=$XFER/leaf-ef8ae343.elf
@@ -809,7 +809,7 @@ cargo-zisk verify -p $OUT/fold.snark --setup-vk $OUT/recurser_vk.json --pilfflon
 
 | Item | Value |
 |---|---|
-| Purpose | API mode: `z6m_prove_server` on the GPU box (127.0.0.1:8080, ZisK on any free pool card: `--prover zisk --gpu-pool /root/locks --gpus 0,1`), reached from the local machine through `prover_tunnel.sh`. Contract: `proving_api.md` |
+| Purpose | API mode: `z6m_prove_server` on the GPU box (127.0.0.1:8080, ZisK on any free pool card: `--prover zisk --gpu-pool ~/locks --gpus 0,1`), reached from the local machine through `prover_tunnel.sh`. Contract: `proving_api.md` |
 | Skip | In local mode: run steps 13 to 15 on the GPU box as written |
 | Time | Server start: seconds (reads the leaf ELF, probes the ZisK version and hardware) |
 | Disk | `$OUT/jobs`: inputs, proofs and logs per job, about the same as a driver store |
@@ -818,7 +818,7 @@ On the GPU box (after steps 1 to 12; `keys.json` from step 9):
 
 ```
 mkdir -p $OUT/jobs
-Z6M_ZISK_ELF=$ELF Z6M_ZISK_ELF_SHA256=$ELF_SHA $PSRV --jobs-dir $OUT/jobs --listen 127.0.0.1:8080 --prover zisk --gpu-pool /root/locks --gpus 0,1 \
+Z6M_ZISK_ELF=$ELF Z6M_ZISK_ELF_SHA256=$ELF_SHA $PSRV --jobs-dir $OUT/jobs --listen 127.0.0.1:8080 --prover zisk --gpu-pool ~/locks --gpus 0,1 \
   --zisk-version "$ZISK_VERSION" --leaf-cmd $LEAF_CMD --keys-json $OUT/keys.json \
   --zisk-cli $(command -v cargo-zisk) --zisk-dev-cli $(command -v cargo-zisk-dev) --zisk-host $P \
   --leaf-elf $ELF --aggregation-toml $TOML --proving-key-snark $PKS --gpu \

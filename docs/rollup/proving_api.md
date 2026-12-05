@@ -118,7 +118,7 @@ Transport statuses (408, 411, 413, 501) are in the transport table above.
 
 | GPU scheduling | Value |
 |---|---|
-| Pool | `--gpu-pool DIR --gpus 0,1`: the cards are shared with every process that uses `DIR/gpu<N>.lock`, as `/root/locks/gpu_run.sh`. No prover owns a card |
+| Pool | `--gpu-pool DIR --gpus 0,1`: the cards are shared with every process that uses `DIR/gpu<N>.lock`, as `~/locks/gpu_run.sh`. No prover owns a card |
 | Workers | One per pool card for each GPU prover; a worker takes only its prover's jobs |
 | Taking a card | Only with a ready job: try the cards in `--gpus` order (else env `GPU_ORDER`, else `0,1`). A card whose lock this server already holds (its resident is up) and that no other worker uses comes first. Otherwise `flock(LOCK_EX\|LOCK_NB)` on `gpu<N>.lock`, then the memory check (`--gpu-mem-cmd`, default `nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i N`) must report under `--gpu-free-mib` (2000); else the lock is dropped and the next card tried. With no card free the worker waits `--gpu-pool-poll-ms` (3000) or until a card of this server comes back |
 | Holding a card | A one-shot job holds the card from its start to its end. A resident prover holds the lock from its spawn to its exit, so the card stays locked while it holds GPU memory and is released when it exits on idle |
