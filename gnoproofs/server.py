@@ -187,7 +187,7 @@ class Api:
                                                "block_to_proof_p50_ms": lat["block_to_proof"]["p50_ms"],
                                                "real": lat["real"], "mock": lat["mock"]}})
             return {"now": now, "chain": "gnosis", "chain_id": self.ix.chain_id,
-                    "erigon_head": st.get("erigon_head"), "erigon_head_ts": st.get("erigon_head_ts"),
+                    "erigon_head": st.get("erigon_head"), "erigon_head_ts": st.get("erigon_head_ts"), "block_source": st.get("block_source"),
                     "loop": {k: loop.get(k) for k in ("state", "backend", "chainTip", "provenHead", "settledTerminal",
                                                       "provenLag", "settledLag", "behind", "settleHalted", "updatedAt",
                                                       "perBlockMs", "lastError")},
@@ -427,7 +427,7 @@ class Api:
 
     def method(self, qs):
         return {"items": [
-            ["Block data", "Number, hash, parent hash, state root, timestamp, gas used and transaction count come from the Gnosis Erigon node at 127.0.0.1:28545 (eth_getBlockByNumber), independent of every prover."],
+            ["Block data", ("Number, hash, parent hash, state root, timestamp and gas used come from the Lighthouse beacon API at " + str(self.ix.cfg.get("beacon_api")) + " (the execution payload header of each canonical beacon block); the transaction count" " from the full block while Lighthouse still serves its payload, else not available. Independent of every prover." if self.ix.block_source == "beacon" else "Number, hash, parent hash, state root, timestamp, gas used and transaction count come from the Gnosis Erigon node at 127.0.0.1:28545 (eth_getBlockByNumber), independent of every prover.")],
             ["What is real", "zilkworm-zisk: real ZisK GPU proofs (cargo-zisk 1.4.0-alpha, two NVIDIA RTX PRO 5000 Blackwell cards) from the bounded runs of the rollup line, with real folds and a real SNARK wrap, verified on-chain by the ZisK verifier when a range is settled. zilkworm-airbender: real Airbender GPU proofs per block (verifier result self-reported by the prover). Settlement on Sepolia (chain 11155111) is a public test network, read here over its public JSON-RPC: real transactions, real on-chain verification, a test chain rather than an L1 mainnet."],
             ["What is mock", "zilkworm (mock emulator): the guest runs in the ZisK emulator (ziskemu), no ZisK STARK is produced, folds of 4 and the final wrap are mock, and its settlements go to a local anvil test chain (chain 31337) on this machine. Its numbers are always labelled MOCK and kept apart from the real ones in every headline."],
             ["Multi-block proof", "One real proof whose guest run covers K consecutive blocks (K up to 10 here), linked inside the guest: each block's parent hash and parent state root must equal the previous block's result. Its public values are one anchor (the parent of the first block) and one terminal (the last block). It appears on every block it covers, which each count as covered. Total proving time is the proof's own; the per-block figure is a share (total divided by K), not a separate measurement. Single-block proofs are the K = 1 case."],
@@ -543,7 +543,7 @@ def refuse_unspecified(b):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--config", required=True, help="JSON config: run_dir, erigon_rpc, chain_id, sources[]")
+    ap.add_argument("--config", required=True, help="JSON config: run_dir, block_source (erigon or beacon), erigon_rpc or beacon_api, chain_id, sources[]")
     ap.add_argument("--bind", action="append", default=[], help="address to listen on (repeatable; never a wildcard)")
     ap.add_argument("--port", type=int, default=8592)
     ap.add_argument("--allowed-host", action="append", default=[])

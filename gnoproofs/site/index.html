@@ -73,7 +73,8 @@ const txLink = (u, h) => u ? `<a class="mono" href="${esc(u)}" target="_blank" r
 const mockPill = (m, vs) => m ? '<span class="pill mock">MOCK</span>' : '<span class="pill real">REAL</span> ' + (
   vs === 'verified' ? '<span class="pill ok">verified</span>' : vs === 'prover_verified' ? '<span class="pill ok" title="self-reported by the prover">verified by prover</span>'
   : vs === 'prover_verify_failed' ? '<span class="pill bad">prover verify FAILED</span>' : '<span class="small">not verified here</span>');
-async function api(p) { const r = await fetch(p, {cache:'no-store'}); if (!r.ok) throw new Error(p + ': HTTP ' + r.status); return r.json(); }
+let REF = null;
+async function api(p) { const r = await fetch(p, {cache:'no-store'}); if (!r.ok) throw new Error(p + ': HTTP ' + r.status); const j = await r.json(); if (j && j.block_source) REF = j.block_source === 'beacon' ? 'beacon' : 'Erigon'; return j; }
 function kv(rows) { return '<table class="kv">' + rows.map(([k, v]) => `<tr><td>${esc(k)}</td><td class="wrap">${v}</td></tr>`).join('') + '</table>'; }
 function card(k, v, s='') { return `<div class="card"><div class="k">${esc(k)}</div><div class="v">${v}</div><div class="s">${s}</div></div>`; }
 function hist(h) {
@@ -98,12 +99,12 @@ const pages = {
     let h = '<h2><span class="pill real">REAL</span> proofs and settlements</h2><div class="cards">';
     h += card('Real ZisK block proofs', n(z.block_proofs), `zilkworm-zisk: ${n(z.distinct_proofs)} proofs over ${n(z.runs)} runs, ${n(z.ranges_done)} ranges`);
     h += card('Multi-block proofs', n(z.multi_block_proofs), `cover ${n(z.blocks_in_multi_block_proofs)} blocks, up to ${n(z.max_span)} per proof`);
-    h += card('Ranges settled on Sepolia', n(st.sepolia), `${n(st.sepolia_match)} with terminal hash matching Erigon`);
+    h += card('Ranges settled on Sepolia', n(st.sepolia), `${n(st.sepolia_match)} with terminal hash matching ${REF}`);
     h += card('Airbender real proofs', n(ab.block_proofs), 'zilkworm-airbender, one GPU proof per block');
     h += '</div><h2><span class="pill mock">MOCK</span> emulator loop (no proofs)</h2><div class="cards">';
     h += card('Mock block runs', n(mk.block_proofs), `zilkworm: ZisK emulator, ${n(mk.ranges_done)} mock ranges of 4`);
     h += card('Local anvil settlements', n(st.local), 'chain 31337, a local test chain');
-    h += card('Erigon head', s.erigon_head == null ? NA : blk(s.erigon_head), s.erigon_head_ts ? 'block time ' + ago(s.erigon_head_ts) : '');
+    h += card(REF + ' head', s.erigon_head == null ? NA : blk(s.erigon_head), s.erigon_head_ts ? 'block time ' + ago(s.erigon_head_ts) : '');
     h += card('Open incidents', `<a href="/incidents">${n(s.open_incidents.length)}</a>`, s.open_incidents[0] ? esc(s.open_incidents[0].type) + ' ' + ago(s.open_incidents[0].opened_at) : 'none');
     h += '</div><h2>Coverage by prover</h2><div class="cards">';
     for (const p of s.provers) {
@@ -112,7 +113,7 @@ const pages = {
       h += card(`${p.id}: proving p50 per proof`, l.per_proof_p50_ms != null ? ms(l.per_proof_p50_ms) : NA, l.proving_count ? `${n(l.real)} real block proofs` : `no real proofs, ${n(l.mock)} mock rows (emulator exec p50 ${ms(l.exec_p50_ms)})`);
     }
     h += '</div>';
-    h += '<div class="panel"><h2>Proved blocks, newest first</h2><table><tr><th>Block</th><th>Age</th><th>Hash (Erigon)</th><th>Txs</th><th>Gas</th>';
+    h += '<div class="panel"><h2>Proved blocks, newest first</h2><table><tr><th>Block</th><th>Age</th><th>Hash (' + REF + ')</th><th>Txs</th><th>Gas</th>';
     for (const p of b.provers) h += `<th>${esc(p)}</th><th>exec / proving</th><th>block to proof</th>`;
     h += '</tr>';
     for (const r of b.items) {
@@ -136,9 +137,9 @@ const pages = {
     const d = await api('/api/blocks/' + num);
     let h = `<div class="panel"><h2>Block ${n(num)} <a class="small" href="/block/${num-1}">previous</a> <a class="small" href="/block/${+num+1}">next</a></h2>`;
     const b = d.block;
-    h += b ? kv([['hash (Erigon)', full(b.hash)], ['parent hash', full(b.parent_hash)], ['state root', full(b.state_root)],
+    h += b ? kv([['hash (' + REF + ')', full(b.hash)], ['parent hash', full(b.parent_hash)], ['state root', full(b.state_root)],
       ['timestamp', when(b.timestamp) + ' (' + ago(b.timestamp) + ')'], ['gas used', n(b.gas_used)], ['transactions', n(b.tx_count)]])
-      : '<p class="na">not indexed from Erigon (outside the tracked window or not fetched yet)</p>';
+      : '<p class="na">not indexed from ' + REF + ' (outside the tracked window or not fetched yet)</p>';
     h += '</div>';
     if (!d.proofs.length) h += '<div class="panel"><h2>Proofs</h2><p class="na">no proof for this block</p></div>';
     for (const p of d.proofs) {
@@ -168,7 +169,7 @@ const pages = {
         const row = (k, got, exp) => `<tr><td>${k}</td><td class="mono">${esc(got)}</td><td class="mono">${exp == null ? NA : esc(exp)}</td><td>${exp == null ? '' : String(got) === String(exp) ? '<span class="pill ok">match</span>' : '<span class="pill bad">MISMATCH</span>'}</td></tr>`;
         const e = d.erigon_expected || {}, multi = sp.multi;
         h += (multi ? `<p class="small">Public values of the whole proof: anchor is the parent of block ${sp.first}, terminal is block ${sp.last}.</p>` : '') +
-          '<table><tr><th>Field</th><th>Proof</th><th>Erigon</th><th></th></tr>' +
+          '<table><tr><th>Field</th><th>Proof</th><th>' + REF + '</th><th></th></tr>' +
           row('chain id', pv.chainId, e.chain_id) + row('terminal block number', pv.terminalNumber, sp.last) +
           row('terminal block hash', pv.terminalHash, t.hash) + row('anchor number (parent of first block)', pv.anchorNumber, sp.first - 1) +
           row('anchor hash', pv.anchorHash, an.hash) + row('terminal state root', pv.terminalStateRoot, t.state_root) +
@@ -184,14 +185,14 @@ const pages = {
         ['folds / wrapper', `${n(a.folds)} / ${esc(a.wrapper || 'not available')}`],
         ['stage times', a.durations ? Object.entries(a.durations).map(([k, v]) => `${esc(k)} ${ms(v)}${a.stage_real && a.stage_real[k] ? (a.stage_real[k].real ? ' REAL' : ' MOCK') : ''}`).join(', ') : NA],
         ['first block start to settle', ms(a.total_ms)], ['gas / txs / steps', `${n(a.gas_used)} / ${n(a.tx_count)} / ${n(a.steps_total)}`],
-        ['settlement tx (anvil, local test chain)', a.settlement ? `${full(a.settlement.tx_hash)} in anvil block ${n(a.settlement.anvil_block)}, gas ${n(a.settlement.gas_used)}, terminal vs Erigon: ${esc(a.settlement.terminal_check)}` : (a.tx_hash ? full(a.tx_hash) + ' <span class="small">(from the run event; that run settled on its own local anvil, no longer running, so not re-checked here)</span>' : NA)]]);
+        ['settlement tx (anvil, local test chain)', a.settlement ? `${full(a.settlement.tx_hash)} in anvil block ${n(a.settlement.anvil_block)}, gas ${n(a.settlement.gas_used)}, terminal vs ${REF}: ${esc(a.settlement.terminal_check)}` : (a.tx_hash ? full(a.tx_hash) + ' <span class="small">(from the run event; that run settled on its own local anvil, no longer running, so not re-checked here)</span>' : NA)]]);
       h += '</div>';
     }
     for (const t of (d.settlements || []).filter(x => x.chain_id !== 31337)) {
       h += `<div class="panel"><h2>Settled on ${esc(t.chain)} <span class="pill real">public test network</span></h2>` + kv([
         ['range', `${blk(t.anchor_number + 1)} to ${blk(t.terminal_number)}`], ['contract', full(t.contract)],
         ['transaction', txLink(t.explorer_url, t.tx_hash)], [t.chain + ' block', n(t.anvil_block)], ['gas used', n(t.gas_used)],
-        ['terminal hash vs Erigon', t.terminal_check === 'match' ? '<span class="pill ok">match</span>' : t.terminal_check === 'mismatch' ? '<span class="pill bad">MISMATCH</span>' : esc(t.terminal_check)]]) + '</div>';
+        ['terminal hash vs ' + REF, t.terminal_check === 'match' ? '<span class="pill ok">match</span>' : t.terminal_check === 'mismatch' ? '<span class="pill bad">MISMATCH</span>' : esc(t.terminal_check)]]) + '</div>';
     }
     if (d.incidents.length) h += '<div class="panel"><h2>Incidents</h2>' + incTable(d.incidents) + '</div>';
     return h;
@@ -252,15 +253,15 @@ const pages = {
     const [d, ag] = await Promise.all([api('/api/settlements?limit=300'), api('/api/aggregates?prover=zilkworm-zisk&limit=100')]);
     const chk = c => c === 'match' ? '<span class="pill ok">match</span>' : c === 'mismatch' ? '<span class="pill bad">MISMATCH</span>' : esc(c);
     const pub = d.items.filter(x => x.chain_id !== 31337), loc = d.items.filter(x => x.chain_id === 31337);
-    let h = '<div class="panel"><h2>Sepolia (chain 11155111) <span class="pill real">public test network</span></h2><p class="small">RangeVerified events read over public JSON-RPC from each contract\'s deployment block, with a stored cursor. Each settled terminal hash and state root is compared with Erigon.</p>' +
-      '<table><tr><th>Contract</th><th>Guest</th><th>Deployed (Sepolia block)</th><th>Anchor (Gnosis)</th><th>SNARK verifier</th><th>Ranges</th><th>Terminal vs Erigon</th><th>Scanned to</th></tr>';
+    let h = '<div class="panel"><h2>Sepolia (chain 11155111) <span class="pill real">public test network</span></h2><p class="small">RangeVerified events read over public JSON-RPC from each contract\'s deployment block, with a stored cursor. Each settled terminal hash and state root is compared with ' + REF + '.</p>' +
+      '<table><tr><th>Contract</th><th>Guest</th><th>Deployed (Sepolia block)</th><th>Anchor (Gnosis)</th><th>SNARK verifier</th><th>Ranges</th><th>Terminal vs ' + REF + '</th><th>Scanned to</th></tr>';
     for (const c of d.contracts) {
       h += `<tr><td><a class="mono" href="${esc(c.explorer_address.replace('<addr>', c.address))}" target="_blank" rel="noopener noreferrer">${esc(c.address)}</a></td><td>${esc(c.label)} <span class="small">${esc(c.elf_label || '')}</span></td><td>${n(c.from_block)}</td>
         <td>${c.anchor ? blk(c.anchor.number) : NA}</td><td>${c.verifier ? `<a class="mono" href="${esc(c.explorer_address.replace('<addr>', c.verifier))}" target="_blank" rel="noopener noreferrer">${esc(c.verifier.slice(0, 10))}..${esc(c.verifier.slice(-6))}</a>` : NA}</td>
         <td>${n(c.ranges)}</td><td>${n(c.matches)} match, ${n(c.mismatches)} mismatch</td><td>${c.cursor == null ? NA : n(c.cursor)} of ${n(c.chain_head)}</td></tr>`;
     }
     h += '</table></div>';
-    h += '<div class="panel"><h2>Settled ranges on Sepolia</h2><table><tr><th>Chain</th><th>Gnosis range</th><th>Contract</th><th>Transaction</th><th>Sepolia block</th><th>Settled</th><th>Gas used</th><th>Proof system</th><th>Terminal vs Erigon</th><th>Real proofs behind it</th></tr>';
+    h += '<div class="panel"><h2>Settled ranges on Sepolia</h2><table><tr><th>Chain</th><th>Gnosis range</th><th>Contract</th><th>Transaction</th><th>Sepolia block</th><th>Settled</th><th>Gas used</th><th>Proof system</th><th>Terminal vs ' + REF + '</th><th>Real proofs behind it</th></tr>';
     for (const s of pub) {
       h += `<tr><td>${esc(s.chain)}</td><td>${blk(s.anchor_number + 1)} to ${blk(s.terminal_number)}</td><td>${short(s.contract)}</td><td>${txLink(s.explorer_url, s.tx_hash)}</td><td>${n(s.anvil_block)}</td><td>${when(s.anvil_time)}</td><td>${n(s.gas_used)}</td>
         <td>${esc(s.proof_system || '')} ${s.is_aggregate ? '<span class="small">aggregate</span>' : ''}</td><td>${chk(s.terminal_check)}</td>
@@ -269,8 +270,8 @@ const pages = {
     if (!pub.length) h += '<tr><td colspan="10" class="na">no Sepolia ranges indexed yet</td></tr>';
     h += '</table></div>';
     const real = ag.items.filter(a => !a.is_mock);
-    h += '<div class="panel"><h2>Ranges proved by the real ZisK runs</h2><p class="small">From the run events and stores. Each run settled on its own local anvil (gone, so the local transaction is the event\'s claim); a range also shown on Sepolia was submitted there too. Public values are compared with Erigon.</p>' +
-      '<table><tr><th>Range</th><th>Run</th><th>Proofs (spans)</th><th>Txs / gas</th><th>Steps</th><th>First block start to settled</th><th>Range public values vs Erigon</th><th>Local anvil tx (event)</th><th>Sepolia</th></tr>';
+    h += '<div class="panel"><h2>Ranges proved by the real ZisK runs</h2><p class="small">From the run events and stores. Each run settled on its own local anvil (gone, so the local transaction is the event\'s claim); a range also shown on Sepolia was submitted there too. Public values are compared with ' + REF + '.</p>' +
+      '<table><tr><th>Range</th><th>Run</th><th>Proofs (spans)</th><th>Txs / gas</th><th>Steps</th><th>First block start to settled</th><th>Range public values vs ' + REF + '</th><th>Local anvil tx (event)</th><th>Sepolia</th></tr>';
     for (const a of real) {
       h += `<tr><td>${blk(a.range_from)} to ${blk(a.range_to)}</td><td>${esc(a.run || '')}</td><td class="small wrap">${a.spans.length} proofs: ${spanText(a.spans)}</td>
         <td>${n(a.tx_count)} / ${n(a.gas_used)}</td><td>${n(a.steps_total)}</td><td>${ms(a.total_ms)}</td><td>${a.status === 'done' ? chk(a.publics_check) : esc(a.status)}</td>
@@ -281,7 +282,7 @@ const pages = {
       ['anchor', d.anchor ? `${blk(d.anchor.number)} ${short(d.anchor.hash)}` : NA], ['anvil head', d.anvil_head == null ? NA : n(d.anvil_head)], ['ranges indexed', n(loc.length)]]) + '</div>';
     if (d.unsettled_ranges.length) h += '<div class="panel"><h2>Ranges not settled yet</h2><table><tr><th>Prover</th><th>Range</th><th>Status</th><th>Attempt</th></tr>' +
       d.unsettled_ranges.map(r => `<tr><td>${esc(r.prover_id)}</td><td>${blk(r.range_from)} to ${blk(r.range_to)}</td><td>${esc(r.status)}</td><td>${n(r.attempt)}</td></tr>`).join('') + '</table></div>';
-    h += '<div class="panel"><h2>Local anvil settlements (latest 100)</h2><table><tr><th>Range</th><th>Anvil tx (local test chain)</th><th>Anvil block</th><th>Gas</th><th>Proof system</th><th>Terminal vs Erigon</th><th>Range publics</th><th>Wrap</th><th>Start to settle</th></tr>';
+    h += '<div class="panel"><h2>Local anvil settlements (latest 100)</h2><table><tr><th>Range</th><th>Anvil tx (local test chain)</th><th>Anvil block</th><th>Gas</th><th>Proof system</th><th>Terminal vs ' + REF + '</th><th>Range publics</th><th>Wrap</th><th>Start to settle</th></tr>';
     for (const s of loc.slice(0, 100)) {
       const a = s.aggregate || {};
       h += `<tr><td>${blk(s.anchor_number + 1)} to ${blk(s.terminal_number)}</td><td>${short(s.tx_hash)}</td><td>${n(s.anvil_block)}</td><td>${n(s.gas_used)}</td>
@@ -321,6 +322,7 @@ function incTable(items) {
 
 let timer = null;
 async function render() {
+  if (REF == null) { try { await api('/api/summary'); } catch (e) {} if (REF == null) REF = 'Erigon'; }
   const path = location.pathname;
   let m, fn;
   if (path === '/') fn = () => pages.home();

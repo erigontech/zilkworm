@@ -1,6 +1,8 @@
 {
   "run_dir": "/path/to/run",
   "chain_id": 100,
+  "block_source": "beacon",
+  "beacon_api": "http://127.0.0.1:25052",
   "erigon_rpc": "http://127.0.0.1:28545",
   "interval_s": 2.0,
   "settle_poll_s": 60,

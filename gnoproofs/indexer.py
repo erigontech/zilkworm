@@ -1,13 +1,17 @@
-"""gno-proofs indexer: prover event logs, proof store, Erigon blocks, anvil settlements into SQLite."""
+"""gno-proofs indexer: prover event logs, proof store, canonical blocks (Erigon or a beacon API), anvil settlements into SQLite."""
 import datetime
 import json
 import os
 import shutil
 import sqlite3
+import sys
 import threading
 import time
 import traceback
 import urllib.request
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "beacon"))
+from beacon_blocks import Beacon  # noqa: E402
 
 GRACE_S = 120
 # keccak256("RangeVerified(uint64,uint64,bytes32,bytes32,bytes32,bool,bytes32)"), read from a settle receipt
@@ -157,6 +161,11 @@ class Indexer:
         self.cfg = cfg
         self.chain_id = cfg.get("chain_id", 100)
         self.erigon = cfg.get("erigon_rpc", "http://127.0.0.1:28545")
+        self.block_source = cfg.get("block_source", "erigon")
+        if self.block_source not in ("erigon", "beacon"):
+            raise ValueError("block_source must be erigon or beacon")
+        self.beacon = Beacon(cfg["beacon_api"]) if self.block_source == "beacon" else None
+        self.ref = "the beacon API" if self.beacon else "Erigon"
         self.sources = [s for s in cfg["sources"] if s.get("prover")]
         self.settle_src = next((s for s in self.sources if s.get("live_dir")), None)
         self.anvil = None
@@ -170,7 +179,7 @@ class Indexer:
         self.run_elf, self.run_meta = {}, {}
         self.provers = list(dict.fromkeys(s["prover"] for s in self.sources))
         self.running = {}
-        self.state = {"erigon_head": None, "erigon_head_ts": None, "anvil_head": None, "loop_status": None,
+        self.state = {"erigon_head": None, "erigon_head_ts": None, "anvil_head": None, "loop_status": None, "block_source": self.block_source,
                       "deployment": None, "last_tick": None, "tick_ms": None, "errors": {}, "started": time.time(),
                       "sources": {}}
         self.lock = threading.Lock()
@@ -518,9 +527,10 @@ class Indexer:
                     AND public_values IS NULL""",
                            (j.get("publics"), j.get("programVk"), j.get("proofBytes"), j.get("hardwareId"), dst, prover, run, f, l))
 
-    # canonical blocks from Erigon
+    # canonical blocks from Erigon or the beacon API
     def fetch_blocks(self, db, now):
-        head = hexint(rpc(self.erigon, "eth_blockNumber", []))
+        bh = self.beacon.head() if self.beacon else None
+        head = bh["number"] if bh else hexint(rpc(self.erigon, "eth_blockNumber", []))
         lo = db.execute("SELECT min(block_number) FROM proof").fetchone()[0]
         anchor = ((self.state.get("deployment") or {}).get("anchor") or {}).get("number")
         if anchor:
@@ -531,7 +541,17 @@ class Indexer:
         nxt = max(min(self.cur_get(db, "erigon_next", lo), head + 1), lo)
         refetch = [r[0] for r in db.execute("SELECT number FROM block WHERE fetched_at IS NULL")]
         want = refetch + list(range(nxt, min(head, nxt + 499) + 1))
-        if want:
+        if want and self.beacon:
+            got = self.beacon.blocks(nxt, min(head, nxt + 499), txs=True, head=bh) if nxt <= head else {}
+            for n in refetch:
+                b = self.beacon.at_number(n, bh)
+                if b:
+                    b["txCount"] = self.beacon.tx_count(b["slot"])
+                    got[n] = b
+            res = [None if n not in got else {"hash": got[n]["hash"], "parentHash": got[n]["parentHash"],
+                   "stateRoot": got[n]["stateRoot"], "timestamp": got[n]["timestamp"], "gasUsed": got[n]["gasUsed"],
+                   "txCount": got[n]["txCount"]} for n in want]
+        elif want:
             res = rpc_batch(self.erigon, [("eth_getBlockByNumber", [hex(n), False]) for n in want])
             top = nxt - 1
             for n, b in zip(want, res):
@@ -539,7 +559,7 @@ class Indexer:
                     continue
                 db.execute("INSERT OR REPLACE INTO block VALUES(?,?,?,?,?,?,?,?)", (
                     n, b["hash"].lower(), b["parentHash"].lower(), b["stateRoot"].lower(), hexint(b["timestamp"]),
-                    hexint(b["gasUsed"]), len(b.get("transactions") or []), now))
+                    hexint(b["gasUsed"]), b["txCount"] if "txCount" in b else len(b.get("transactions") or []), now))
                 if n == top + 1:
                     top = n
             self.cur_set(db, "erigon_next", top + 1)
@@ -642,7 +662,7 @@ class Indexer:
             if lo is not None:
                 db.execute("INSERT OR REPLACE INTO segment VALUES(?,?,?,?)", (pr, run, lo, hi if s.get("static") else None))
 
-    # public values against Erigon
+    # public values against the canonical block source
     def check(self, db, now):
         head = self.state.get("erigon_head") or 0
         blocks = lambda n: db.execute("SELECT * FROM block WHERE number=? AND fetched_at IS NOT NULL", (n,)).fetchone()
@@ -656,7 +676,7 @@ class Indexer:
             if p["claimed_hash"] != b["hash"] and db.execute(
                     "SELECT 1 FROM proof WHERE prover_id=? AND block_number=? AND claimed_hash=?", (pr, n, b["hash"])).fetchone():
                 db.execute("UPDATE proof SET superseded=1, publics_check='superseded', publics_detail=? WHERE id=?",
-                           (f"proved block hash {p['claimed_hash']}, which Erigon replaced with {b['hash']}", p["id"]))
+                           (f"proved block hash {p['claimed_hash']}, which {self.ref} replaced with {b['hash']}", p["id"]))
                 continue
             fails, notes, parent = [], [], None
             first, last = p["proof_first"] or n, p["proof_last"] or n
@@ -686,17 +706,17 @@ class Indexer:
                         notes.append("parent state root not checked: parent block not indexed")
                     else:
                         notes.append("anchor not checked: block %d not indexed" % (first - 1))
-                    fails = [f"{k}: proof {a} vs Erigon {x}" for k, a, x in exp if a != x]
+                    fails = [f"{k}: proof {a} vs {self.ref} {x}" for k, a, x in exp if a != x]
                 status = "mismatch" if fails else "match"
                 detail = "; ".join(fails) or ("chain id, anchor and terminal numbers, hashes and state roots of the span %d to %d" % (first, last)
                                               if span else "chain id, block number, block hash, parent hash, state root") + \
-                    ("" if span else ", parent state root" if parent else "") + " match Erigon"
+                    ("" if span else ", parent state root" if parent else "") + f" match {self.ref}"
             elif p["claimed_hash"] != b["hash"]:
                 status = "mismatch"
-                detail = f"claimed block hash {p['claimed_hash']} vs Erigon {b['hash']}"
+                detail = f"claimed block hash {p['claimed_hash']} vs {self.ref} {b['hash']}"
             else:
                 status = "unavailable"
-                detail = "public values not available (pruned from the prover's store before indexing, or the prover publishes none); the claimed block hash matches Erigon"
+                detail = f"public values not available (pruned from the prover's store before indexing, or the prover publishes none); the claimed block hash matches {self.ref}"
             if status == "mismatch" and head - n < 8:
                 db.execute("UPDATE block SET fetched_at=NULL WHERE number=?", (n,))
                 continue
@@ -724,17 +744,17 @@ class Indexer:
                        ("anchorHash", pv["anchorHash"], anc["hash"]), ("anchorStateRoot", pv["anchorStateRoot"], anc["state_root"]),
                        ("terminalHash", pv["terminalHash"], term["hash"]),
                        ("terminalStateRoot", pv["terminalStateRoot"], term["state_root"])]
-                fails = [f"{k}: proof {x} vs Erigon {y}" for k, x, y in exp if x != y]
+                fails = [f"{k}: proof {x} vs {self.ref} {y}" for k, x, y in exp if x != y]
                 status = "mismatch" if fails else "match"
-                detail = "; ".join(fails) or "chain id, anchor and terminal numbers, hashes and state roots match Erigon"
+                detail = "; ".join(fails) or f"chain id, anchor and terminal numbers, hashes and state roots match {self.ref}"
             else:
                 src = next((s for s in self.sources if s["prover"] == pr), {})
                 if src.get("store") and os.path.exists(os.path.join(src["store"], "ranges", f"{f}-{t}", "calldata.json")):
                     continue
                 fails = [] if a["terminal_hash"] in (None, term["hash"]) else [
-                    f"settled terminal hash {a['terminal_hash']} vs Erigon {term['hash']}"]
+                    f"settled terminal hash {a['terminal_hash']} vs {self.ref} {term['hash']}"]
                 status = "mismatch" if fails else "unavailable"
-                detail = fails[0] if fails else "public values pruned before indexing; the settled terminal hash matches Erigon"
+                detail = fails[0] if fails else f"public values pruned before indexing; the settled terminal hash matches {self.ref}"
             if fails and head - t < 8:
                 continue
             vs, vd = verify_proof("final", a["is_mock"], a["backend"], a["public_values"], a["proof_path"])
@@ -754,7 +774,7 @@ class Indexer:
             if not ok:
                 self.incident(db, f"settlement_mismatch:{s['tx_hash']}", "settlement_mismatch", None,
                               s["anchor_number"] + 1, s["terminal_number"],
-                              "settled terminal hash or state root differs from Erigon", now)
+                              f"settled terminal hash or state root differs from {self.ref}", now)
 
     # missed blocks per prover: no proof GRACE_S after the block timestamp
     def missed(self, db, now):
@@ -791,7 +811,7 @@ class Indexer:
             steps += [("events:" + s["prover"], lambda s=s: self.read_events(db, s)),
                       ("driver:" + s["prover"], lambda s=s: self.read_driver(db, s)),
                       ("store:" + s["prover"], lambda s=s: self.scan_store(db, s))]
-        steps += [("erigon", lambda: self.fetch_blocks(db, t0)), ("anvil", lambda: self.read_anvil(db)),
+        steps += [("blocks", lambda: self.fetch_blocks(db, t0)), ("anvil", lambda: self.read_anvil(db)),
                   ("sepolia", lambda: self.read_settle_chains(db)), ("segments", lambda: self.segments(db)),
                   ("check", lambda: self.check(db, t0)), ("missed", lambda: self.missed(db, t0))]
         try:
