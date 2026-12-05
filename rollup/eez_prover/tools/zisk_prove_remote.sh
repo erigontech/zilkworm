@@ -10,7 +10,7 @@ ms() { echo $(( ($(date +%s%N) - $1) / 1000000 )); }
 t=$(date +%s%N)
 SCPB "$in" "$BOX_TARGET:$BOX_DIR/run/$id.zin"
 up=$(ms $t)
-SSHB "GPU_ORDER=\${GPU_ORDER:-0 1} /root/locks/gpu_run.sh $BOX_DIR/box_prove.sh $id" > "$out.box.log" 2>&1
+SSHB "GPU_ORDER='${BOX_GPU_ORDER:-0 1}' /root/locks/gpu_run.sh $BOX_DIR/box_prove.sh $id" > "$out.box.log" 2>&1
 t=$(date +%s%N)
 SCPB "$BOX_TARGET:$BOX_DIR/out/$id/export.json" "$BOX_TARGET:$BOX_DIR/out/$id/times.txt" "$(dirname "$out")/"
 down=$(ms $t)

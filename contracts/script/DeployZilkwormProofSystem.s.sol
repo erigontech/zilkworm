@@ -5,8 +5,10 @@ import {Script, console} from "forge-std/Script.sol";
 import {ZilkwormProofSystem} from "../src/ZilkwormProofSystem.sol";
 import {MockZiskVerifier} from "../src/MockZiskVerifier.sol";
 import {IZkProgramVerifier} from "../src/IZkProgramVerifier.sol";
+import {ZiskVerifier} from "zisk/ZiskVerifier.sol";
+import {ZiskVerifierAdapter} from "../src/ZiskVerifierAdapter.sol";
 
-/// @notice Local deploy. Env: PROGRAM_VK, ROOTC, VERIFIER (optional; unset deploys the mock), ALLOW_MOCK=1 (mock off chain 31337).
+/// @notice Local deploy. Env: PROGRAM_VK, ROOTC, VERIFIER (optional; unset deploys the mock), REAL_ZISK=1 (deploy the ZisK verifier and adapter instead), ALLOW_MOCK=1 (mock off chain 31337).
 contract DeployZilkwormProofSystem is Script {
     uint256 constant R = 21888242871839275222246405745257275088548364400416034343698204186575808495617;
 
@@ -15,7 +17,11 @@ contract DeployZilkwormProofSystem is Script {
         bytes32 vk = vm.envBytes32("PROGRAM_VK");
         bytes32 rootC = vm.envBytes32("ROOTC");
         vm.startBroadcast();
-        if (verifier == address(0)) {
+        if (verifier == address(0) && vm.envOr("REAL_ZISK", uint256(0)) == 1) {
+            ZiskVerifier z = new ZiskVerifier();
+            require(z.getRootCVadcopFinal() == rootC, "ROOTC differs from the verifier");
+            verifier = address(new ZiskVerifierAdapter(address(z)));
+        } else if (verifier == address(0)) {
             require(block.chainid == 31337 || vm.envOr("ALLOW_MOCK", uint256(0)) == 1, "mock verifier needs ALLOW_MOCK=1");
             verifier = address(new MockZiskVerifier());
         }
@@ -24,7 +30,7 @@ contract DeployZilkwormProofSystem is Script {
         console.log("VERIFIER=%s", verifier);
         console.log("ZILKWORM_PROOF_SYSTEM=%s", address(ps));
 
-        if (block.chainid == 31337) {
+        if (block.chainid == 31337 && vm.envOr("REAL_ZISK", uint256(0)) == 0) {
             bytes32 h = keccak256("anvil-smoke");
             uint256[24] memory p;
             p[0] = uint256(bytes32("GNL3-MOCK-PROOF-V1"));
