@@ -513,6 +513,10 @@ class SlotPairs {
             return {e->key, view_->kind_ == SlotPairs::kInitial ? e->initial : e->overflow};
         }
         const_iterator& operator++() noexcept {
+            if (map_ != nullptr) {
+                ++map_it_;
+                return *this;
+            }
             ++i_;
             skip_();
             return *this;
