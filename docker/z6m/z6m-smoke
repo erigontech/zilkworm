@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Copyright 2026 The Zilkworm Authors
+# SPDX-License-Identifier: Apache-2.0
+# Image self-test without GPU, keys or chain data. Exit 0 when every check passes.
+set -uo pipefail
+. /opt/z6m/bin/z6m-env.sh
+fails=0
+ok() { printf 'PASS  %s\n' "$*"; }
+bad() { printf 'FAIL  %s\n' "$*"; fails=$((fails + 1)); }
+
+answers() {  # program answers --help/--version without a loader error
+  local out rc
+  out=$(timeout 60 "$@" 2>&1); rc=$?
+  if [ $rc -le 2 ] && [ -n "$out" ] && ! grep -q 'error while loading shared libraries' <<<"$out"; then
+    ok "$* (exit $rc)"
+  else
+    bad "$* (exit $rc): $(head -c 300 <<<"$out")"
+  fi
+}
+
+for p in z6m_node z6m_import z6m_export z6m_reconcile z6m_diff z6m_prove_server z6m_rollup_backend; do answers "$p" --help; done
+answers z6m_rollup
+answers mfbd_chain
+answers z6m_prover_airbender --help
+if [ -x "$PROVER_ZISK" ]; then answers "$PROVER_ZISK" --help; answers "$PROVER_ZISK" inspect --help
+else ok "z6m_prover_zisk not in the image (ZISK_BUNDLE=${ZISK_BUNDLE:-?}): built at first start"; fi
+if [ -x "$ZISK_BIN/cargo-zisk" ]; then
+  for t in cargo-zisk cargo-zisk-dev ziskemu; do answers "$ZISK_BIN/$t" --version; done
+  "$ZISK_BIN/cargo-zisk" --version | grep -q "$ZISK_VERSION.*\[gpu\]" && ok "cargo-zisk is a $ZISK_VERSION [gpu] build" \
+    || bad "cargo-zisk is not a $ZISK_VERSION [gpu] build"
+fi
+for t in cast forge anvil cargo python3 node; do answers "$t" --version; done
+
+for f in /opt/z6m/bin/* /opt/zisk/bin/*; do
+  [ -f "$f" ] && head -c 4 "$f" | grep -q ELF || continue
+  miss=$(ldd "$f" 2>/dev/null | grep 'not found' | grep -v 'libcuda.so' || true)
+  [ -z "$miss" ] && ok "libraries of $(basename "$f")" || bad "$(basename "$f") misses: $miss"
+done
+
+got=$(sha256sum "$Z6M_ZISK_ELF" | cut -d' ' -f1)
+[ "$got" = "$Z6M_ZISK_ELF_SHA256" ] && ok "ZisK guest program sha256 $got" || bad "ZisK guest program sha256 $got != $Z6M_ZISK_ELF_SHA256"
+(cd /opt/z6m/fsv && sha256sum --quiet --strict -c /opt/z6m/fsv/fsv.sha256) && ok "Airbender recursion programs match fsv.sha256" \
+  || bad "Airbender recursion programs differ from fsv.sha256"
+python3 -I -c 'import ast, sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' "$OPT"/src/rollup/live/*.py "$OPT"/bin/*.py \
+  && ok "Python sources parse" || bad "Python sources parse"
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/z6m-smoke.XXXXXX")
+export Z6M__data_dir=$T Z6M__log_dir=$T/logs Z6M__node__db=$T/node/state.mdbx Z6M_STATE=$T/run/supervisor/state.json
+Z6M_ROLE=node python3 -I "$OPT/bin/z6m_supervisor.py" > "$T/sup.out" 2>&1 &
+sp=$!
+for _ in $(seq 30); do [ -s "$Z6M_STATE" ] && grep -q blocked "$Z6M_STATE" && break; sleep 1; done
+h=$(python3 -I "$OPT/bin/z6m_health.py" --quiet); hrc=$?
+if [ $hrc = 1 ] && grep -q 'no state database' <<<"$h"; then ok "node role on an empty data dir: health exit 1, '$h'"
+else bad "node role on an empty data dir: health exit $hrc, '$h'"; fi
+kill -TERM $sp; for _ in $(seq 20); do kill -0 $sp 2>/dev/null || break; sleep 0.5; done
+if wait $sp; then ok "supervisor stops on SIGTERM with exit 0"; else bad "supervisor exit $? on SIGTERM"; fi
+grep -q 'no state database' "$T/logs/supervisor.log" && ok "supervisor.log names the missing database" || bad "supervisor.log lacks the reason"
+rm -rf "$T"
+
+echo "smoke: $fails failure(s)"
+[ $fails = 0 ]

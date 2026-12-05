@@ -1,0 +1,3 @@
+This image was built with ZISK_BUNDLE=reference: it holds no ZisK code. The first start runs
+`z6m zisk-bootstrap`, which builds ZisK at the pinned tag from https://github.com/0xPolygonHermez/zisk
+and z6m_prover_zisk against it into the keys volume.

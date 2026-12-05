@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Copyright 2026 The Zilkworm Authors
+# SPDX-License-Identifier: Apache-2.0
+# Entrypoint of the z6m Gnosis image.
+set -euo pipefail
+OPT=/opt/z6m
+
+usage() {
+  cat <<'EOF'
+usage: z6m <command> [args]
+  run [--config FILE]   supervise the processes of the configured role (default; Z6M_ROLE=node|prover|loop|all)
+  health [--quiet]      exit 0 when every supervised process is healthy
+  status                the supervisor's state file
+  config                the merged configuration and the processes it selects
+  version               image, guest programs, provers and tool versions
+  zisk-keys             fetch and check the ZisK proving keys into /keys (once, about 35 GB)
+  zisk-bootstrap        ZISK_BUNDLE=reference only: build ZisK and the prover into /keys (first start does it)
+  smoke                 check every executable answers and the supervisor reports a clear error
+  <program> [args]      run one of the image's programs, e.g. z6m z6m_reconcile --help
+EOF
+}
+
+cmd=${1:-run}
+[ $# -gt 0 ] && shift
+case "$cmd" in
+  run) exec python3 -I "$OPT/bin/z6m_supervisor.py" "$@" ;;
+  config) exec python3 -I "$OPT/bin/z6m_supervisor.py" --print-config "$@" ;;
+  health) exec python3 -I "$OPT/bin/z6m_health.py" "$@" ;;
+  status) exec cat "${Z6M_STATE:-/data/run/supervisor/state.json}" ;;
+  version)
+    echo "revision        ${ZILKWORM_REVISION:-unknown}"
+    echo "zisk bundle     ${ZISK_BUNDLE:-unknown} (ZisK ${ZISK_VERSION:-?})"
+    echo "zisk guest      $(sha256sum "$OPT/guest/zisk/z6m_guest.elf" | cut -d' ' -f1)"
+    echo "airbender guest $(sha256sum "$OPT/guest/airbender/z6m_guest.bin" | cut -d' ' -f1) (Airbender ${AIRBENDER_REV:-?})"
+    . "$OPT/bin/z6m-env.sh"
+    for t in "$ZISK_BIN/cargo-zisk" "$ZISK_BIN/ziskemu" cast; do
+      if command -v "$t" >/dev/null; then printf '%-16s%s\n' "$(basename "$t")" "$("$t" --version 2>/dev/null | head -1)"; fi
+    done
+    exit 0 ;;
+  zisk-keys) exec "$OPT/bin/z6m-zisk-keys" "$@" ;;
+  zisk-bootstrap) exec "$OPT/bin/z6m-zisk-bootstrap" "$@" ;;
+  smoke) exec "$OPT/bin/z6m-smoke" "$@" ;;
+  -h|--help|help) usage ;;
+  *)
+    command -v "$cmd" >/dev/null || { echo "z6m: unknown command or program: $cmd" >&2; usage >&2; exit 2; }
+    exec "$cmd" "$@" ;;
+esac

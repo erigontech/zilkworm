@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Copyright 2026 The Zilkworm Authors
+# SPDX-License-Identifier: Apache-2.0
+# Fetches the pinned ZisK proving keys into the keys volume (md5 pinned per tarball), prepares the GPU
+# const files and checks rootC and the pilfflonk key against the image's keys.json. Re-runnable.
+set -euo pipefail
+. /opt/z6m/bin/z6m-env.sh
+z6m_zisk_tools
+mkdir -p "$ZW"
+if [ "${ZISK_BUNDLE:-bake}" != reference ] && [ "$(readlink "$ZW/bin" 2>/dev/null)" != "$ZISK_BIN" ]; then
+  rm -rf "${ZW:?}/bin" && ln -s "$ZISK_BIN" "$ZW/bin"
+fi
+df -h "$Z6M_KEYS_DIR" | tail -1
+CUDA_ARCHS=${CUDA_ARCHS:-120} WORK=$Z6M_KEYS_DIR bash "$OPT/src/rollup/scripts/install_zisk_gpu.sh" keys snarkkeys checksetup gpuonly
+K=$OPT/guest/zisk/keys.json
+want_root=$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["leafRootC"][2:])' "$K")
+got_root=$(od -An -v -t x8 -N32 --endian=little "$ZISK_HOME/provingKey/zisk/vadcop_final/vadcop_final.verkey.bin" | tr -d ' \n')
+[ "$got_root" = "$want_root" ] || z6m_die "rootC $got_root differs from keys.json $want_root: wrong key family or version"
+want_pf=$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["pilfflonkVk"][2:])' "$K")
+got_pf=$(sha256sum "$ZISK_HOME/provingKeySnark/final/provingKey/final/pilfflonk/pilfflonk.vkey.json" | cut -d' ' -f1)
+[ "$got_pf" = "$want_pf" ] || z6m_die "pilfflonk vkey sha256 $got_pf differs from keys.json $want_pf"
+echo "z6m: ZisK $ZISK_VERSION keys ready in $ZISK_HOME: rootC and pilfflonk vkey match keys.json"
+du -sh "$ZISK_HOME/provingKey" "$ZISK_HOME/provingKeySnark"

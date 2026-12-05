@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Copyright 2026 The Zilkworm Authors
+# SPDX-License-Identifier: Apache-2.0
+# ZISK_BUNDLE=reference: builds ZisK at the pinned tag from its official repository and the
+# z6m_prover_zisk wrapper against it into the keys volume, once; later starts reuse them.
+set -euo pipefail
+. /opt/z6m/bin/z6m-env.sh
+[ "${ZISK_BUNDLE:-bake}" = reference ] || z6m_die "this image bakes ZisK in (ZISK_BUNDLE=${ZISK_BUNDLE:-bake}); nothing to build"
+mkdir -p "$Z6M_KEYS_DIR"
+exec 9>"$Z6M_KEYS_DIR/.bootstrap.lock"
+flock 9
+if [ -x "$ZISK_BIN/cargo-zisk" ] && [ -x "$PROVER_ZISK" ]; then echo "z6m: ZisK tools present"; exit 0; fi
+if [ -z "${CUDA_ARCHS:-}" ]; then
+  CUDA_ARCHS=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | tr -d . | sort -u | paste -sd,) || true
+fi
+export CUDA_ARCHS=${CUDA_ARCHS:-120}
+echo "z6m: first start of a ZISK_BUNDLE=reference image: building ZisK $ZISK_VERSION (CUDA_ARCHS $CUDA_ARCHS) into $ZW"
+t0=$(date +%s)
+WORK=$Z6M_KEYS_DIR bash "$OPT/src/rollup/scripts/install_zisk_gpu.sh" fetch rustup build install proofman
+export RUSTUP_HOME=$ZW/rustup CARGO_HOME=$ZW/cargo
+export PATH=$CARGO_HOME/bin:/usr/local/cuda/bin:$PATH
+B=$Z6M_KEYS_DIR/z6m-prover-zisk/${ZILKWORM_REVISION:-local}
+rm -rf "$B/src" && mkdir -p "$B" && cp -a "$OPT/build-src" "$B/src"
+mkdir -p "$B/src/prover/guest_zisk/build" && cp "$Z6M_ZISK_ELF" "$B/src/prover/guest_zisk/build/z6m_guest.elf"
+cd "$B/src/prover/prover_zisk"
+CUDA_ARCHS=$CUDA_ARCHS Z6M_STATIC_LIBSTDCXX=1 cargo build --release --locked --no-default-features --features gpu,resident \
+  2>&1 | tee "$B/build.log"
+grep -q 'STARKS compiled with GPU support' "$B/build.log" || z6m_die "z6m_prover_zisk was not built with GPU support (see $B/build.log)"
+install -m 0755 target/release/z6m_prover_zisk "$PROVER_ZISK.tmp" && mv "$PROVER_ZISK.tmp" "$PROVER_ZISK"
+rm -rf "$B/src/prover/prover_zisk/target" "$ZW/src/target/release/build" "$ZW/src/target/release/deps"
+echo "z6m: ZisK tools and z6m_prover_zisk built in $(( $(date +%s) - t0 )) s"
+du -sh "$ZW" "$B" 2>/dev/null || true

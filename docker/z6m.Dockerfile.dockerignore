@@ -1,0 +1,17 @@
+# Build context of docker/z6m.Dockerfile: sources only; the stages rebuild every output.
+.git
+**/build/
+**/build-*/
+**/build_*/
+**/target/
+**/node_modules/
+test-fixtures-cache/
+third_party/eest-fixtures/
+third_party/ethereum-tests/
+temp/
+tools/claude/logs/
+.claude/
+.vscode/
+.idea/
+**/*.swp
+**/.DS_Store
