@@ -1,5 +1,6 @@
 #pragma once
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "backend.hpp"
@@ -30,8 +31,15 @@ std::unique_ptr<ProofProducer> make_mock_producer(const Hash& program_vk, const 
 // Wraps `inner`: while `trigger_file` exists, the next proof is corrupted and the file removed (negative tests).
 std::unique_ptr<ProofProducer> make_tamper_producer(std::shared_ptr<ProofProducer> inner, const std::string& trigger_file);
 
-// Runs `prove_cmd INPUT OUT` and reads OUT.proof.hex and OUT.pv.hex (on-chain proof, 512-byte public values).
-// The public values must carry req.digest in slots 0..7 and zero elsewhere. OUT.times is logged if present.
-std::unique_ptr<ProofProducer> make_zisk_gpu_producer(const std::string& prove_cmd);
+// Non-empty message when the startup flags contradict each other.
+std::string producer_flag_error(const std::string& producer, bool raw_vkey_set);
+
+inline constexpr size_t kOnChainProofBytes = 6752;
+
+// Runs `prove_cmd INPUT OUT` under `timeout timeout_s` and reads OUT.proof.hex (exactly kOnChainProofBytes),
+// OUT.pv.hex (512-byte public values) and OUT.vk.hex (program VK). The public values must carry req.digest in
+// slots 0..7 and zero elsewhere; when program_vk is set the returned VK must equal it. OUT.times is logged if present.
+std::unique_ptr<ProofProducer> make_zisk_gpu_producer(const std::string& prove_cmd, unsigned timeout_s = 120,
+                                                      std::optional<Hash> program_vk = std::nullopt);
 
 }  // namespace eez

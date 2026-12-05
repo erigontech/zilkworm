@@ -97,7 +97,9 @@ Blocks are not executed at Block time: `post_state_root` is the header root and 
 | `--work-dir DIR`, `--keep-work` | scratch per Finalize (default `.`) |
 | `--proof-producer mock\|zisk-gpu` | default `mock` |
 | `--mock-program-vk`, `--mock-root-c` | 0x hex or `keccak:text`; defaults `keccak:zilkworm-eez-guest`, `keccak:rootc` (as `ZilkwormProofSystem.t.sol`) |
-| `--zisk-prove-cmd CMD` | `zisk-gpu` only: command run as `CMD INPUT.zin OUT`, which writes `OUT.proof.hex`, `OUT.pv.hex` and optionally `OUT.times` |
+| `--zisk-prove-cmd CMD` | `zisk-gpu` only: command run as `CMD INPUT.zin OUT`, which writes `OUT.proof.hex` (6,752 bytes), `OUT.pv.hex`, `OUT.vk.hex` (program VK) and optionally `OUT.times` |
+| `--zisk-prove-timeout-s N` | `zisk-gpu` only: kill the prove command after N seconds (default 120) |
+| `--program-vk 0x..` | `zisk-gpu` only: reject a proof whose `OUT.vk.hex` differs; not allowed with `--raw-vkey` |
 
 The `mock` proof is the 768-byte word the `MockZiskVerifier` accepts. `zisk-gpu` runs the prove command after the emulator run and returns the on-chain proof it wrote, after checking the
 512-byte public values against the emulator hash. Each Finalize logs `input_bytes`, `emu_steps`, `emu_ms` to stderr; the

@@ -111,7 +111,8 @@ bool read_hex_file(const std::string& path, std::string* out) {
 
 class ZiskGpuProducer final : public ProofProducer {
  public:
-  explicit ZiskGpuProducer(std::string cmd) : cmd_(std::move(cmd)) {}
+  ZiskGpuProducer(std::string cmd, unsigned timeout_s, std::optional<Hash> vk)
+      : cmd_(std::move(cmd)), timeout_s_(timeout_s), vk_(vk) {}
   ProofResult produce(const ProofRequest& req) override {
     ProofResult r;
     if (req.input_path.empty()) {
@@ -121,19 +122,34 @@ class ZiskGpuProducer final : public ProofProducer {
     const std::string out = req.input_path + ".prove";
     const auto t0 = std::chrono::steady_clock::now();
     RunResult run;
-    if (!run_process({cmd_, req.input_path, out}, &run)) {
+    if (!run_process({"timeout", std::to_string(timeout_s_), cmd_, req.input_path, out}, &run)) {
       r.status = {kInternal, "cannot run the zisk prove command"};
       return r;
     }
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    if (run.exit_code == 124) {
+      r.status = {kInternal, "zisk prove command timed out after " + std::to_string(timeout_s_) + " s"};
+      return r;
+    }
     if (run.exit_code != 0) {
-      r.status = {kInternal, "zisk prove command failed (exit " + std::to_string(run.exit_code) + "): " + run.output.substr(0, 200)};
+      r.status = {kInternal, "zisk prove command failed (exit " + std::to_string(run.exit_code) + "): " + run.output.substr(run.output.size() > 400 ? run.output.size() - 400 : 0)};
       return r;
     }
     std::string proof, pv;
     if (!read_hex_file(out + ".proof.hex", &proof) || !read_hex_file(out + ".pv.hex", &pv)) {
       r.status = {kInternal, "zisk prove command wrote no proof or public values"};
       return r;
+    }
+    if (proof.size() != kOnChainProofBytes) {
+      r.status = {kInternal, "on-chain proof is " + std::to_string(proof.size()) + " bytes, want " + std::to_string(kOnChainProofBytes)};
+      return r;
+    }
+    if (vk_) {
+      std::string vk;
+      if (!read_hex_file(out + ".vk.hex", &vk) || vk.size() != 32 || std::memcmp(vk.data(), vk_->data(), 32) != 0) {
+        r.status = {kInternal, "program VK from the prove command differs from --program-vk"};
+        return r;
+      }
     }
     bool ok = pv.size() == 512;
     for (size_t i = 0; ok && i < 512; ++i) {
@@ -157,6 +173,8 @@ class ZiskGpuProducer final : public ProofProducer {
 
  private:
   std::string cmd_;
+  unsigned timeout_s_;
+  std::optional<Hash> vk_;
 };
 
 class TamperProducer final : public ProofProducer {
@@ -179,14 +197,19 @@ class TamperProducer final : public ProofProducer {
 
 }  // namespace
 
+std::string producer_flag_error(const std::string& producer, bool raw_vkey_set) {
+  if (raw_vkey_set && producer == "zisk-gpu")
+    return "--raw-vkey cannot be combined with --proof-producer zisk-gpu: the real proof binds the guest-derived vkey";
+  return "";
+}
 std::unique_ptr<ProofProducer> make_tamper_producer(std::shared_ptr<ProofProducer> inner, const std::string& file) {
   return std::make_unique<TamperProducer>(std::move(inner), file);
 }
 std::unique_ptr<ProofProducer> make_mock_producer(const Hash& vk, const Hash& root_c) {
   return std::make_unique<MockProducer>(vk, root_c);
 }
-std::unique_ptr<ProofProducer> make_zisk_gpu_producer(const std::string& cmd) {
-  return std::make_unique<ZiskGpuProducer>(cmd);
+std::unique_ptr<ProofProducer> make_zisk_gpu_producer(const std::string& cmd, unsigned timeout_s, std::optional<Hash> program_vk) {
+  return std::make_unique<ZiskGpuProducer>(cmd, timeout_s, program_vk);
 }
 
 }  // namespace eez

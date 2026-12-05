@@ -5,6 +5,7 @@
 #include <fstream>
 #include <sstream>
 
+#include "proof_producer.hpp"
 #include "real_backend.hpp"
 #include "rlp.hpp"
 #include "settlement.hpp"
@@ -134,20 +135,42 @@ TEST(ZiskGpuProducer, ReadsProofAndChecksPublicValues) {
     pv[o + 1] = d[h[i] & 15];
   }
   std::ofstream(in) << "x";
-  auto write_script = [&](const std::string& pvhex) {
-    std::ofstream(script) << "#!/bin/sh\necho 0xdeadbeef > \"$2.proof.hex\"\necho " << pvhex << " > \"$2.pv.hex\"\n";
+  const std::string good_proof(2 * kOnChainProofBytes, 'a');
+  std::string vk_hex(64, '1');
+  auto write_script = [&](const std::string& pvhex, const std::string& proofhex, const std::string& body = "") {
+    std::ofstream(script) << "#!/bin/sh\n" << body << "echo " << proofhex << " > \"$2.proof.hex\"\necho " << pvhex
+                          << " > \"$2.pv.hex\"\necho 0x" << vk_hex << " > \"$2.vk.hex\"\n";
     std::filesystem::permissions(script, std::filesystem::perms::owner_all);
   };
   ProofRequest req;
   req.digest = h;
   req.input_path = in;
-  write_script(pv);
+  write_script(pv, good_proof);
   auto ok = make_zisk_gpu_producer(script)->produce(req);
   ASSERT_TRUE(ok.status.ok()) << ok.status.message;
-  EXPECT_EQ(ok.proof, unhex("deadbeef"));
-  pv[0] = pv[0] == '0' ? '1' : '0';
-  write_script(pv);
+  EXPECT_EQ(ok.proof, std::string(kOnChainProofBytes, '\xaa'));
+  Hash vk;
+  vk.fill(0x11);
+  EXPECT_TRUE(make_zisk_gpu_producer(script, 120, vk)->produce(req).status.ok());
+  vk[0] = 0x12;
+  EXPECT_FALSE(make_zisk_gpu_producer(script, 120, vk)->produce(req).status.ok());
+  write_script(pv, std::string(2 * (kOnChainProofBytes - 1), 'a'));
   EXPECT_FALSE(make_zisk_gpu_producer(script)->produce(req).status.ok());
+  write_script(pv, "deadbeef");
+  EXPECT_FALSE(make_zisk_gpu_producer(script)->produce(req).status.ok());
+  write_script(pv, good_proof, "sleep 5\n");
+  auto slow = make_zisk_gpu_producer(script, 1)->produce(req);
+  EXPECT_FALSE(slow.status.ok());
+  EXPECT_NE(slow.status.message.find("timed out"), std::string::npos) << slow.status.message;
+  pv[0] = pv[0] == '0' ? '1' : '0';
+  write_script(pv, good_proof);
+  EXPECT_FALSE(make_zisk_gpu_producer(script)->produce(req).status.ok());
+}
+
+TEST(ProducerFlags, RawVkeyRejectedWithZiskGpu) {
+  EXPECT_FALSE(producer_flag_error("zisk-gpu", true).empty());
+  EXPECT_TRUE(producer_flag_error("zisk-gpu", false).empty());
+  EXPECT_TRUE(producer_flag_error("mock", true).empty());
 }
 
 TEST(TamperProducer, CorruptsOnceWhileTheFileExists) {
