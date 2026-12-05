@@ -19,6 +19,9 @@
 #include <zilk_core/print.hpp>
 
 #include <zilk_core/core/common_zz/data_byte_count.hpp>
+#ifdef Z6M_EEZ
+#include <zilk_core/core/protocol/eez_param.hpp>
+#endif
 
 #include "intrinsic_gas.hpp"
 #include "param.hpp"
@@ -26,6 +29,9 @@
 namespace silkworm::protocol {
 
 bool transaction_type_is_supported(TransactionType type, evmc_revision rev) {
+#ifdef Z6M_EEZ
+    if (type == TransactionType::kEezSystem) return true;
+#endif
     static constexpr evmc_revision kMinRevisionByType[]{
         EVMC_FRONTIER,  // kLegacy
         EVMC_BERLIN,    // kAccessList
@@ -51,6 +57,13 @@ ValidationResult pre_validate_transaction(const Transaction& txn, const evmc_rev
     if (const auto common_check = pre_validate_common_base(txn, rev, chain_id, non_zero_bytes); common_check != ValidationResult::kOk) {
         return common_check;
     }
+
+#ifdef Z6M_EEZ
+    // Native transactions have no signature and pay no fee
+    if (txn.type == TransactionType::kEezSystem) [[unlikely]] {
+        return pre_validate_common_forks(txn, rev, blob_gas_price, non_zero_bytes);
+    }
+#endif
 
     if (!is_valid_signature(txn.r, txn.s, rev >= EVMC_HOMESTEAD)) {
         return ValidationResult::kInvalidSignature;
@@ -116,6 +129,11 @@ ValidationResult pre_validate_transactions(const Block& block, const ChainConfig
     const std::optional<intx::uint256> blob_gas_price{header.blob_gas_price(config)};
 
     for (const Transaction& txn : block.transactions) {
+#ifdef Z6M_EEZ
+        if (txn.type == TransactionType::kEezSystem && !config.eez) [[unlikely]] {
+            return ValidationResult::kUnsupportedTransactionType;
+        }
+#endif
         ValidationResult err{pre_validate_transaction(txn, rev, config.chain_id,
                                                       header.base_fee_per_gas, blob_gas_price)};
         if (err != ValidationResult::kOk) {

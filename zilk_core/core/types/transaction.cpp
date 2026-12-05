@@ -12,6 +12,7 @@
 #include <evmone_precompiles/keccak4.hpp>
 #include <zilk_core/core/common/util.hpp>
 #include <zilk_core/core/crypto/ecdsa.h>
+#include <zilk_core/core/protocol/eez_param.hpp>
 #include <zilk_core/core/protocol/param.hpp>
 #include <zilk_core/core/rlp/decode_vector.hpp>
 #include <zilk_core/core/rlp/encode_vector.hpp>
@@ -191,7 +192,19 @@ namespace rlp {
         return h;
     }
 
+#ifdef Z6M_EEZ
+    static Header eez_header(const Transaction& txn) {
+        Header h{.list = true};
+        h.payload_length = length(txn.chain_id.value_or(0)) + length(txn.source_hash) + length(txn.gas_limit) +
+                           kAddressLength + 1 + length(txn.value) + length(txn.data);
+        return h;
+    }
+#endif
+
     static Header header(const Transaction& txn) {
+#ifdef Z6M_EEZ
+        if (txn.type == TransactionType::kEezSystem) return eez_header(txn);
+#endif
         Header h{header_base(txn)};
 
         if (txn.type != TransactionType::kLegacy) {
@@ -266,6 +279,23 @@ namespace rlp {
     }
 
     void encode(Bytes& to, const Transaction& txn, bool wrap_eip2718_into_string) {
+#ifdef Z6M_EEZ
+        if (txn.type == TransactionType::kEezSystem) {
+            const Header h{eez_header(txn)};
+            if (wrap_eip2718_into_string) {
+                encode_header(to, {false, length_of_length(h.payload_length) + h.payload_length + 1});
+            }
+            to.push_back(static_cast<uint8_t>(txn.type));
+            encode_header(to, h);
+            encode(to, txn.chain_id.value_or(0));
+            encode(to, txn.source_hash);
+            encode(to, txn.gas_limit);
+            encode(to, txn.to.value_or(evmc::address{}));
+            encode(to, txn.value);
+            encode(to, txn.data);
+            return;
+        }
+#endif
         if (txn.type == TransactionType::kLegacy) {
             encode_header(to, header(txn));
             legacy_encode_base(to, txn);
@@ -319,9 +349,64 @@ namespace rlp {
         return decode_items(from, to.r, to.s);
     }
 
+#ifdef Z6M_EEZ
+    static DecodingResult eez_decode(ByteView& from, Transaction& to, const uint8_t*& items,
+                                     const uint8_t*& sig) noexcept {
+        const auto h{decode_header(from)};
+        if (!h) {
+            return std::unexpected{h.error()};
+        }
+        if (!h->list) {
+            return std::unexpected{DecodingError::kUnexpectedString};
+        }
+        items = from.data();
+
+        intx::uint256 chain_id;
+        if (DecodingResult res{decode(from, chain_id, Leftover::kAllow)}; !res) {
+            return res;
+        }
+        to.chain_id = chain_id;
+        to.to = evmc::address{};
+        if (DecodingResult res{decode(from, to.source_hash.bytes, Leftover::kAllow)}; !res) {
+            return res;
+        }
+        if (DecodingResult res{decode(from, to.gas_limit, Leftover::kAllow)}; !res) {
+            return res;
+        }
+        if (DecodingResult res{decode(from, to.to->bytes, Leftover::kAllow)}; !res) {
+            return res;
+        }
+        if (DecodingResult res{decode_items(from, to.value, to.data)}; !res) {
+            return res;
+        }
+        sig = from.data();
+        if (static_cast<size_t>(sig - items) != h->payload_length) {
+            return std::unexpected{DecodingError::kUnexpectedListElements};
+        }
+        if (*to.to != protocol::eez::kL2Address || to.gas_limit > protocol::eez::kSystemTxGasCap) {
+            return std::unexpected{DecodingError::kUnexpectedLength};
+        }
+        to.nonce = 0;
+        to.max_priority_fee_per_gas = 0;
+        to.max_fee_per_gas = 0;
+        to.access_list.clear();
+        to.max_fee_per_blob_gas = 0;
+        to.blob_versioned_hashes.clear();
+        to.authorizations.clear();
+        to.odd_y_parity = false;
+        to.r = 0;
+        to.s = 0;
+        to.set_sender(protocol::eez::kSystemAddress);
+        return {};
+    }
+#endif
+
     // `items` is where the list items start, `sig` where the signature items start.
     static DecodingResult eip2718_decode(ByteView& from, Transaction& to, const uint8_t*& items,
                                          const uint8_t*& sig) noexcept {
+#ifdef Z6M_EEZ
+        if (to.type == TransactionType::kEezSystem) return eez_decode(from, to, items, sig);
+#endif
         if (to.type != TransactionType::kAccessList &&
             to.type != TransactionType::kDynamicFee &&
             to.type != TransactionType::kBlob &&
@@ -659,6 +744,9 @@ void Transaction::recover_senders(Transaction* const* txs, size_t n) {
 #endif  // HOST_EXEC
 
 void Transaction::reset() {
+#ifdef Z6M_EEZ
+    source_hash = {};
+#endif
     sender_recovered_ = false;
     // The stamp went with the fields it was a claim about (set_v re-signed them; a decode over the
     // transaction replaced them): a sender() that recovers from here is a recovery, and set_data drops it.

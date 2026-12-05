@@ -69,6 +69,10 @@ enum class TransactionType : uint8_t {
     // System transactions are used for internal protocol operations like storing parent beacon root (EIP-4788).
     // They do not pay the base fee.
     kSystem = 0xff,
+
+#ifdef Z6M_EEZ
+    kEezSystem = 0x45,  // Rollup0 native transaction: unsigned, minted value
+#endif
 };
 
 struct UnsignedTransaction {
@@ -92,6 +96,10 @@ struct UnsignedTransaction {
 
     // EIP-7702
     std::vector<Authorization> authorizations;
+
+#ifdef Z6M_EEZ
+    evmc::bytes32 source_hash{};  // kEezSystem only
+#endif
 
     //! \brief Maximum possible cost of normal and data (EIP-4844) gas
     intx::uint512 maximum_gas_cost() const;

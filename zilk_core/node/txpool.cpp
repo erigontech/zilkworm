@@ -60,6 +60,12 @@ TxPool::Head TxPool::read_head_(const HostDb::Txn& txn, uint64_t number) const {
 }
 
 bool TxPool::admissible_(const silkworm::Transaction& tx, const Head& head, std::string& why) const {
+#ifdef Z6M_EEZ
+    if (tx.type == silkworm::TransactionType::kEezSystem) {
+        why = "invalid";
+        return false;
+    }
+#endif
     // The block gas limit bounds what a block can hold, and the pool runs a
     // transaction for as much gas as it declares: execution takes gas_limit as
     // the limit and nothing else stops it, so a transaction that declares more

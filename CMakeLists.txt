@@ -213,6 +213,7 @@ if(BUILD_TESTING)
     zilk_core/core/types/receipt_test.cpp
     zilk_core/core/types/transaction_rlp_view_test.cpp
     zilk_core/core/types/transaction_senders_test.cpp
+    zilk_core/core/types/transaction_eez_test.cpp
     zilk_core/core/trie_zz/grid_mpt_delete_test.cpp
     zilk_core/core/trie_zz/grid_mpt_absent_read_test.cpp
     zilk_core/core/trie_zz/grid_mpt_absent_delete_test.cpp
