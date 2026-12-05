@@ -26,6 +26,7 @@
 #include <vector>
 
 #include <zilk_core/core/types/transaction.hpp>
+#include <zilk_core/node/certain_prefetch.hpp>
 #include <zilk_core/node/index_trie.hpp>
 
 namespace zilkworm::host {
@@ -111,6 +112,9 @@ class FrontPass {
         if (st_ == nullptr || st_->born_ns.load(std::memory_order_relaxed) == 0) return 0;
         return (st_->end_ns.load(std::memory_order_acquire) - st_->born_ns.load(std::memory_order_relaxed)) / 1000;
     }
+    //! --p4-certain: the block's arm, and its number for the meters. Both fixed at dispatch.
+    bool certain() const noexcept { return st_ != nullptr && st_->certain; }
+    uint64_t block_number() const noexcept { return st_ != nullptr ? st_->block_number : 0; }
     //! The transactions, after wait(). Leaves the pass empty of them; the
     //! hashes stay readable for the pool's stamp.
     std::vector<silkworm::Transaction> take_txs() noexcept;
@@ -136,6 +140,11 @@ class FrontPass {
         std::atomic<bool> cancel{false};
         std::atomic<bool> hashes_ready{false};
         std::atomic<bool> done{false};
+        // --p4-certain: the block's arm and number (fixed before the driver starts), and each transaction's
+        // certain reads, built by its phase-B task.
+        bool certain{false};
+        uint64_t block_number{0};
+        std::vector<std::vector<CertainJob>> tx_jobs;
         //! steady_clock ns: the dispatch, and the driver's last flag. The
         //! engine thread reads the wall between them after wait() for the
         //! VALID line's "us"."front".

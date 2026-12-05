@@ -564,6 +564,9 @@ std::string p4_parts_json(const BlockPipeline::Outcome& out) {
     put("dbl_n", u.dbl_n);
     put("dbl_first_us", u.dbl_first_us);
     put("dbl_second_us", u.dbl_second_us);
+    put("certain_n", u.certain_n);
+    put("certain_hit", u.certain_hit);
+    put("certain_us", u.certain_us);
     return j;
 }
 
@@ -945,7 +948,7 @@ Result<Block> payload_to_block(const json& p,
     } else if (front != nullptr && pipe != nullptr) {
         // The bytes move into the pass only when the pipeline runs one; the
         // root below reads them from wherever they landed.
-        FrontPass pass = pipe->front_begin(&raw_txs);
+        FrontPass pass = pipe->front_begin(&raw_txs, h.number);
         if (pass.active()) {
             *front = std::move(pass);
             raw_txs.clear();
@@ -1327,6 +1330,8 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                               ",\"fold_parts_n\":" + std::to_string(job.out.us.fold_parts_n) +
                                                               ",\"fold_parts_engine\":" + std::to_string(job.out.us.fold_parts_engine)
                                                         : std::string{}) +
+                                (job.out.certain_arm ? ",\"certain\":" + std::to_string(*job.out.certain_arm ? 1 : 0)
+                                                     : std::string{}) +
                                 // --note-after-reply: 1 when the note work ran after the reply (the worker's wall is us.note_after_us).
                                 ",\"note_after\":" + std::to_string(job.out.us.note_after) +
                                 (job.out.code_hits + job.out.code_misses > 0
@@ -2252,13 +2257,34 @@ std::string EngineApi::handle(std::string_view body) {
     // pass as the scan reaches it. Anything it does not take goes to the parse below, whole.
     struct Feed final : NpScan::TxSink {
         BlockPipeline* pipe{nullptr};
+        const NpScan* scan{nullptr};
         FrontPass pass;
-        void begin(size_t n) override { pass = pipe->front_stream_begin(n); }
+        void begin(size_t n) override {
+            // The payload's block number, f[4]: scanned before the transaction list opens. Anything
+            // else than "0x" + hex digits leaves 0, and the pass then issues no certain keys.
+            uint64_t number = 0;
+            if (scan != nullptr && scan->f[4]) {
+                std::string_view v = *scan->f[4];
+                if (v.starts_with("0x") || v.starts_with("0X")) v.remove_prefix(2);
+                if (!v.empty() && v.size() <= 16) {
+                    for (const char c : v) {
+                        const int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+                        if (d < 0) {
+                            number = 0;
+                            break;
+                        }
+                        number = number * 16 + static_cast<uint64_t>(d);
+                    }
+                }
+            }
+            pass = pipe->front_stream_begin(n, number);
+        }
         void tx(size_t i, std::string_view hex) override { pass.feed(i, hex); }
     };
     NpScan scan;
     Feed feed;
     feed.pipe = &pipe_;
+    feed.scan = &scan;
     std::vector<Bytes> scan_raw;  // the transactions, decoded here when there is no streamed pass
     bool scanned = false;
     const bool is_new_payload = payload_scan_ && body.find("engine_newPayloadV") != std::string_view::npos;
@@ -2799,6 +2825,7 @@ std::string EngineApi::handle(std::string_view body) {
             // A repeat of our own head: the CL sends again what it has been
             // told is VALID, and nothing below it needs landing to say so.
             if (claimed == head.hash) {
+                front.cancel();  // the senders are nobody's business: this payload does not execute
                 log_limited("np_known", "\"newPayload\":\"known\",\"block\":" + std::to_string(blk->header.number));
                 return rpc_ok(id, payload_status("VALID", claimed));
             }
@@ -2862,7 +2889,7 @@ std::string EngineApi::handle(std::string_view body) {
                                                    detail ? &pool_warm_marks : nullptr);
                 }
                 pool_warmed = warmed.size();
-                pipe_.skip_prewarm(std::move(warmed));
+                pipe_.skip_prewarm(std::move(warmed), blk->header.number);
             }
             const auto t_pipe_in = pipe_.config().log_detail ? std::chrono::steady_clock::now() : t_note;
             const auto t_exec_ret = std::chrono::steady_clock::now();

@@ -33,6 +33,7 @@
 #include <zilk_core/node/catchup_batch.hpp>
 #include <zilk_core/node/collecting_node_sink.hpp>
 #include <zilk_core/node/commit_runner.hpp>
+#include <zilk_core/node/certain_prefetch.hpp>
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/front_pass.hpp>
 #include <zilk_core/node/mem_pressure.hpp>
@@ -530,6 +531,11 @@ class BlockPipeline {
         bool log_detail{true};
         //! --p4-double-read (TEMP meter): the serial pass's flat-cache hits are looked up twice (us.parts dbl_*).
         bool p4_double_read{false};
+        //! --p4-certain: the front pass hands the certain keys of the transactions the pool did not pre-execute
+        //! -- senders, `to`s and their code, access lists, EIP-7702 targets -- to a small pool of readers that
+        //! runs beside execution, ahead of the workers (certain_prefetch.hpp). Random: per block, VALID line
+        //! `certain`, meters us.parts certain_{n,hit,us}. Needs --front-overlap.
+        bool p4_certain{false}, p4_certain_random{false};
     };
 
     BlockPipeline(HostDb& db, Config cfg);
@@ -588,8 +594,21 @@ class BlockPipeline {
 
     //! Hashes of transactions in the next block that the pool has already
     //! pre-executed on the current head; execute() leaves them out of its own
-    //! speculative pass. Consumed by the next execute().
-    void skip_prewarm(std::vector<evmc::bytes32> hashes) { skip_prewarm_ = std::move(hashes); }
+    //! speculative pass. Consumed by the next execute(). --p4-certain's front
+    //! pass waits for the same set (block_number names the block) and issues
+    //! nothing for those transactions.
+    void skip_prewarm(std::vector<evmc::bytes32> hashes, uint64_t block_number = 0) {
+        {
+            std::lock_guard lk{certain_skip_mu_};
+            skip_prewarm_ = std::move(hashes);
+            if (certain_ != nullptr) {
+                certain_skip_ = skip_prewarm_;
+                certain_skip_block_ = block_number;
+                certain_skip_set_ = true;
+            }
+        }
+        certain_skip_cv_.notify_all();
+    }
 
     //! Execute one block and, if it is valid, commit it. `catchup` marks a
     //! block the catch-up thread pulled (the batched commit engages for those
@@ -628,10 +647,10 @@ class BlockPipeline {
     //! on the driver's gate, in the background, not on the calling thread --
     //! except when the driver thread cannot be created: then the pass runs
     //! inline and may wait on that gate behind a previous pass.
-    FrontPass front_begin(std::vector<silkworm::Bytes>* raw_txs);
+    FrontPass front_begin(std::vector<silkworm::Bytes>* raw_txs, uint64_t block_number = 0);
     //! --payload-scan: a pass for `n` transactions whose hex arrives by FrontPass::feed while the
     //! engine thread scans on. Empty when --front-overlap is off.
-    FrontPass front_stream_begin(size_t n);
+    FrontPass front_stream_begin(size_t n, uint64_t block_number = 0);
 
     //! Whether a batched catch-up is engaged (0 = no-commit, >= 2 = batches).
     bool batch_active() const noexcept { return batch_.active(); }
@@ -1030,6 +1049,17 @@ class BlockPipeline {
     std::optional<uint64_t> absent_save_(const std::filesystem::path& file, bool paced) noexcept;
     std::atomic<int64_t> last_commit_at_ms_{0};
     std::vector<evmc::bytes32> skip_prewarm_;
+    //! --p4-certain: the readers of a block's certain keys (certain_prefetch.hpp), and the pool-warmed set
+    //! skip_prewarm() hands the front pass's driver (certain_skip_*, under certain_skip_mu_ + cv).
+    //! executing_block_ names the block execute() is running, so a different payload's dispatch does not
+    //! take the readers from it.
+    std::unique_ptr<CertainPrefetch> certain_;
+    std::mutex certain_skip_mu_;
+    std::condition_variable certain_skip_cv_;
+    std::vector<evmc::bytes32> certain_skip_;
+    uint64_t certain_skip_block_{0};
+    bool certain_skip_set_{false};
+    std::atomic<uint64_t> executing_block_{0};
     //! Workers for the per-block parallel passes (senders, speculation,
     //! prefetch), kept across blocks.
     std::unique_ptr<ThreadPool> pool_threads_;
@@ -1052,6 +1082,8 @@ class BlockPipeline {
     void sdrv_loop_();
     void front_run_(FrontPass::State& st);
     void front_stream_run_(FrontPass::State& st);
+    //! --p4-certain: after a front pass's senders, hand its certain keys to the reader pool (the driver thread).
+    void certain_front_(FrontPass::State& st);
     //! The threads of the re-speculation (Config::respec_threads; null when it is off), and the thread that drives them
     //! for a block, which the engine thread starts and joins, as it does the speculative workers' launcher: the
     //! pool runs one batch at a time and the engine thread must not be the one to wait for it.

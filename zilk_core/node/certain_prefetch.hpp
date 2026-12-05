@@ -1,0 +1,293 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// --p4-certain: a block's certain keys read at arrival, beside its execution and ahead of the workers. The
+// front pass names them once it has decoded the transactions and recovered the senders; a small pool of readers
+// takes them in issue order. Reads only: a flat-cache probe, or mdbx when the cache lacks the key, with a fill
+// only while the cache is tagged with the head the read transaction sees. Nothing here can change an answer.
+
+#pragma once
+
+#ifdef HOST_EXEC
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <span>
+#include <unordered_map>
+#include <vector>
+
+#include <evmc/evmc.hpp>
+
+#include <zilk_core/core/common/empty_hashes.hpp>
+#include <zilk_core/core/types/transaction.hpp>
+#include <zilk_core/node/flat_cache.hpp>
+#include <zilk_core/node/host_backend_db.hpp>
+#include <zilk_core/node/host_db.hpp>
+#include <zilk_core/node/thread_pool.hpp>  // cpus::restore_startup
+#include <zilk_core/node/warm_recorder.hpp>  // WarmKey
+
+namespace zilkworm::host {
+
+//! One read of a block's certain keys: the key, and whether the account's code body follows (a `to`).
+struct CertainJob {
+    WarmKey key;
+    bool then_code{false};
+};
+
+//! The reads one transaction is certain to make: its sender; its `to` and (flagged) that account's code; its
+//! access list's accounts and slots; its EIP-7702 authorization targets (a zero address delegates nothing).
+inline std::vector<CertainJob> certain_tx_jobs(const silkworm::Transaction& tx) {
+    std::vector<CertainJob> out;
+    std::optional<evmc::address> sender;
+    try {
+        sender = tx.sender();
+    } catch (...) {
+    }
+    if (sender) out.push_back({WarmKey::account(*sender), false});
+    if (tx.to) out.push_back({WarmKey::account(*tx.to), true});
+    for (const auto& e : tx.access_list) {
+        out.push_back({WarmKey::account(e.account), false});
+        for (const auto& k : e.storage_keys) out.push_back({WarmKey::slot(e.account, k), false});
+    }
+    for (const auto& a : tx.authorizations) {
+        if (!evmc::is_zero(a.address)) out.push_back({WarmKey::account(a.address), false});
+    }
+    return out;
+}
+
+//! The block's reads to issue, in transaction order, each key once. per_tx[i] is tx i's (certain_tx_jobs);
+//! skip[i] = 1: the pool pre-executed tx i on this head, so nothing is issued for it. A key another transaction
+//! reads stays, and keeps a `to`'s code follow-up if any occurrence had one.
+inline std::vector<CertainJob> certain_merge(const std::vector<std::vector<CertainJob>>& per_tx,
+                                                const std::vector<uint8_t>& skip) {
+    std::vector<CertainJob> out;
+    size_t n = 0;
+    for (const auto& v : per_tx) n += v.size();
+    std::unordered_map<WarmKey, size_t, WarmKeyHash> at;
+    out.reserve(n);
+    at.reserve(n);
+    for (size_t i = 0; i < per_tx.size(); ++i) {
+        if (i < skip.size() && skip[i] != 0) continue;
+        for (const auto& j : per_tx[i]) {
+            const auto [it, inserted] = at.try_emplace(j.key, out.size());
+            if (inserted) {
+                out.push_back(j);
+            } else if (j.then_code) {
+                out[it->second].then_code = true;
+            }
+        }
+    }
+    return out;
+}
+
+//! Per transaction: 1 where its hash is in `warmed` (the pool pre-executed it on this head). `warmed` is sorted in place.
+inline std::vector<uint8_t> certain_skip_mask(const std::vector<evmc::bytes32>& hashes,
+                                             std::vector<evmc::bytes32>& warmed) {
+    std::vector<uint8_t> skip(hashes.size(), 0);
+    if (warmed.empty()) return skip;
+    std::sort(warmed.begin(), warmed.end());
+    for (size_t i = 0; i < skip.size(); ++i) skip[i] = std::binary_search(warmed.begin(), warmed.end(), hashes[i]);
+    return skip;
+}
+
+//! The reader pool: `threads` threads for life. publish() hands them a block's jobs (the front pass); finish()
+//! takes the block's figures and stops its readers (execute(), once its workers are done). The newest publish
+//! replaces whatever was pending: one block executes at a time, and only its workers read the keys.
+class CertainPrefetch {
+  public:
+    struct Stats {
+        uint64_t n{0};    //!< reads issued (an account's code follow-up counts one)
+        uint64_t hit{0};  //!< of them the flat cache answered
+        uint64_t us{0};   //!< the readers' time over the keys
+    };
+
+    CertainPrefetch(HostDb& db, FlatCache& flat, unsigned threads)
+        : db_{db}, flat_{flat}, readers_{std::max(1u, threads)} {
+        for (auto& t : readers_) t = std::thread([this] { run_(); });
+    }
+    ~CertainPrefetch() {
+        {
+            std::lock_guard lk{mu_};
+            stop_all_ = true;
+            ++gen_;
+        }
+        cv_.notify_all();
+        for (auto& t : readers_) {
+            if (t.joinable()) t.join();
+        }
+    }
+    CertainPrefetch(const CertainPrefetch&) = delete;
+    CertainPrefetch& operator=(const CertainPrefetch&) = delete;
+
+    //! A block's jobs; nothing published for an empty list. The readers drop whatever the previous publish held.
+    void publish(uint64_t block_number, std::vector<CertainJob> jobs) {
+        if (jobs.empty()) return;
+        std::lock_guard lk{mu_};
+        if (active_ != nullptr) active_->stop.store(true, std::memory_order_relaxed);
+        active_ = std::make_shared<Block>();
+        active_->number = block_number;
+        active_->jobs = std::move(jobs);
+        ++gen_;
+        cv_.notify_all();
+    }
+
+    //! The block's execution is over: its readers stop at their next key. Zeros when this block was never
+    //! published or was superseded. `us` counts only what had been read by now.
+    Stats finish(uint64_t block_number) {
+        Stats s;
+        std::lock_guard lk{mu_};
+        if (active_ != nullptr && active_->number == block_number) {
+            s.n = active_->n.load(std::memory_order_relaxed);
+            s.hit = active_->hit.load(std::memory_order_relaxed);
+            s.us = active_->ns.load(std::memory_order_relaxed) / 1000;
+            active_->stop.store(true, std::memory_order_relaxed);
+            active_ = nullptr;
+            ++gen_;  // wake the readers to wait for the next block
+        }
+        cv_.notify_all();
+        return s;
+    }
+
+    //! The published block's figures so far (a test; readers keep counting).
+    Stats stats() const {
+        Stats s;
+        std::lock_guard lk{mu_};
+        if (active_ != nullptr) {
+            s.n = active_->n.load(std::memory_order_relaxed);
+            s.hit = active_->hit.load(std::memory_order_relaxed);
+            s.us = active_->ns.load(std::memory_order_relaxed) / 1000;
+        }
+        return s;
+    }
+
+  private:
+    static constexpr size_t kChunk = 64;  //!< keys per read transaction
+
+    struct Block {
+        uint64_t number{0};
+        std::vector<CertainJob> jobs;
+        std::atomic<size_t> next{0};
+        std::atomic<uint64_t> n{0}, hit{0}, ns{0};
+        std::atomic<bool> stop{false};
+    };
+
+    void run_() noexcept {
+        cpus::restore_startup();
+        uint64_t seen = 0;
+        for (;;) {
+            std::shared_ptr<Block> b;
+            {
+                std::unique_lock lk{mu_};
+                cv_.wait(lk, [&] { return stop_all_ || (active_ != nullptr && gen_ != seen); });
+                if (stop_all_) return;
+                b = active_;
+                seen = gen_;
+            }
+            read_block_(b);
+        }
+    }
+
+    //! One chunk: its own read transaction, and a flat reader only while the cache is tagged with the head
+    //! the transaction sees -- a fill from another head could disagree with the workers' answer.
+    void read_block_(const std::shared_ptr<Block>& b) noexcept {
+        while (!b->stop.load(std::memory_order_relaxed) && b->next.load(std::memory_order_relaxed) < b->jobs.size()) {
+            std::optional<HostDb::Txn> rt;
+            try {
+                // The pipeline's own reader: a batched catch-up's overlay when one is live, the
+                // database's rows otherwise -- the same answer the workers read.
+                auto r = db_.begin_read_overlay();
+                if (!r) return;
+                rt.emplace(std::move(*r));
+            } catch (...) {
+                return;
+            }
+            try {
+                const Meta m = db_.get_meta(*rt);
+                const auto tag = flat_.tag();
+                FlatCache::Reader reader;
+                if (tag.valid && tag.number == m.head && tag.hash == m.head_hash) {
+                    reader = flat_.reader(FlatCache::Src::kBlock);
+                }
+                DbHostBackend be{db_, *rt};
+                be.set_flat_cache(reader);
+                for (size_t k = 0; k < kChunk; ++k) {
+                    const size_t i = b->next.fetch_add(1);
+                    if (i >= b->jobs.size() || b->stop.load(std::memory_order_relaxed)) break;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    try {
+                        read_one_(be, b->jobs[i]);
+                    } catch (...) {
+                    }
+                    b->ns.fetch_add(
+                        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - t0).count()),
+                        std::memory_order_relaxed);
+                }
+                const auto r = be.backend_reads();
+                uint64_t calls = 0, db = 0;
+                for (unsigned k = 0; k < ::silkworm::BackendReads::kKinds; ++k) {
+                    calls += r.calls[k];
+                    db += r.db[k];
+                }
+                b->n.fetch_add(calls, std::memory_order_relaxed);
+                b->hit.fetch_add(calls - db, std::memory_order_relaxed);
+            } catch (...) {
+            }
+        }
+    }
+
+    void read_one_(DbHostBackend& be, const CertainJob& j) {
+        switch (j.key.kind) {
+            case WarmKey::kAccount: {
+                ::zilkworm::Account acc{};
+                const bool present = be.get_account(j.key.addr(), acc);
+                if (present && j.then_code && std::memcmp(acc.code_hash, silkworm::kEmptyHash.bytes, 32) != 0) {
+                    evmc::bytes32 h{};
+                    std::memcpy(h.bytes, acc.code_hash, 32);
+                    read_code_(be, h);
+                }
+                break;
+            }
+            case WarmKey::kSlot: {
+                evmc::bytes32 v;
+                (void)be.get_storage(j.key.addr(), j.key.word(), v);
+                break;
+            }
+            case WarmKey::kCode:
+                read_code_(be, j.key.word());
+                break;
+            default:
+                break;
+        }
+    }
+
+    //! A code body is read page by page: a view into the map faults nothing by itself.
+    void read_code_(DbHostBackend& be, const evmc::bytes32& code_hash) {
+        const ByteView code = be.get_code(code_hash);
+        volatile uint8_t sink = 0;
+        for (size_t i = 0; i < code.size(); i += 4096) sink = static_cast<uint8_t>(sink ^ code[i]);
+        if (!code.empty()) sink = static_cast<uint8_t>(sink ^ code[code.size() - 1]);
+        (void)sink;
+    }
+
+    HostDb& db_;
+    FlatCache& flat_;
+    std::vector<std::thread> readers_;  //!< last: they start in the constructor
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::shared_ptr<Block> active_;
+    uint64_t gen_{0};   //!< one per publish and per finish: a reader waits while it has not changed
+    bool stop_all_{false};
+};
+
+}  // namespace zilkworm::host
+
+#endif  // HOST_EXEC

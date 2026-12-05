@@ -834,6 +834,13 @@ void usage() {
         "  --p4-double-read <on|off>\n"
         "                         TEMP meter: time a second flat-cache lookup of each\n"
         "                         serial-pass hit (us.parts dbl_*; default off)\n"
+        "  --p4-certain <on|off|random>\n"
+        "                         read a block's certain keys at arrival: the senders,\n"
+        "                         `to`s and their code, access lists and EIP-7702 targets\n"
+        "                         of the transactions the pool did not pre-execute, on\n"
+        "                         a small pool beside execution and ahead of the workers\n"
+        "                         (default off; random per block, VALID line certain 0/1,\n"
+        "                         us.parts certain_n/certain_hit/certain_us). Needs --front-overlap\n"
         "  --hot-warm <on|off>\n"
         "                         pick the contracts the txpool keeps hitting and walk\n"
         "                         their storage into the page cache between payloads,\n"
@@ -1043,6 +1050,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool serial_meter = true;
     bool log_detail = true;
     bool p4_double_read = false;
+    bool p4_certain = false, p4_certain_random = false;
     bool hot_warm = false;
     double hot_warm_gib = 20.0;
     double hot_warm_top_frac = 0.2;
@@ -1253,6 +1261,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (v == "on") p4_double_read = true;
             else if (v == "off") p4_double_read = false;
             else { std::fprintf(stderr, "--p4-double-read: on or off\n"); return 2; }
+        }
+        else if (a == "--p4-certain") {
+            const auto k = parse_knob(next("--p4-certain"), /*allow_random=*/true);
+            if (!k) { std::fprintf(stderr, "--p4-certain: on, off or random\n"); return 2; }
+            p4_certain = *k == Knob::On;
+            p4_certain_random = *k == Knob::Random;
         }
         else if (a == "--hot-warm") {
             const std::string v = next("--hot-warm");
@@ -1796,6 +1810,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (fold_parts_given && (fold_parts || fold_parts_random) && !early_storage_fold) {
         warn("--fold-parts has no effect without --early-storage-fold");
     }
+    if ((p4_certain || p4_certain_random) && !front_overlap) {
+        warn("--p4-certain has no effect without --front-overlap");
+    }
     if (catchup_commit_batch == 0) {
         // The point of the mode is a store nothing touches. A range apply or a
         // per-block catch-up would write it behind the pipeline's back -- the
@@ -2019,6 +2036,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.serial_meter = serial_meter;
     pc.log_detail = log_detail;
     pc.p4_double_read = p4_double_read;
+    pc.p4_certain = p4_certain;
+    pc.p4_certain_random = p4_certain_random;
     pc.hot_warm = hot_warm;
     pc.hot_warm_bytes = static_cast<uint64_t>(hot_warm_gib * static_cast<double>(1ull << 30));
     pc.hot_warm_top_frac = hot_warm_top_frac;
