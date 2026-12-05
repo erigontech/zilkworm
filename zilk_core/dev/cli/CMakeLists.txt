@@ -69,6 +69,31 @@ get_filename_component(Z6M_REPO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOL
 if(Z6M_EEZ AND NOT Z6M_HASH_STATE)
     add_executable(eez_input "eez_input.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/../../../rollup/driver/leaf_input.cpp")
     target_link_libraries(eez_input PRIVATE ${ZILK_CLI_TRIE_LIBS})
+    add_executable(eez_statement_test "eez_statement_test.cpp")
+    target_link_libraries(eez_statement_test PRIVATE ${ZILK_CLI_TRIE_LIBS})
+    target_compile_definitions(eez_statement_test PRIVATE
+        EEZ_TESTDATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../eez/testdata")
+    if(BUILD_TESTING)
+        add_test(NAME eez_statement_test COMMAND eez_statement_test)
+        if(Z6M_EEZ_GUEST)
+            set(EEZ_GUEST_ELF "" CACHE FILEPATH "EEZ guest ELF; with it eez_guest_check also runs ziskemu")
+            set(EEZ_GUEST_ZISKEMU "ziskemu" CACHE STRING "ziskemu command for eez_guest_check")
+            set(EEZ_PROVERS_FIXTURES "" CACHE PATH "eez-prover-stateless tests/fixtures, for the extra eez_guest_check vectors")
+            set(_eez_check_args "")
+            if(EEZ_GUEST_ELF)
+                list(APPEND _eez_check_args --elf "${EEZ_GUEST_ELF}" --ziskemu "${EEZ_GUEST_ZISKEMU}")
+            endif()
+            if(EEZ_PROVERS_FIXTURES)
+                list(APPEND _eez_check_args --provers-fixtures "${EEZ_PROVERS_FIXTURES}")
+            endif()
+            add_test(NAME eez_guest_check
+                     COMMAND python3 ${Z6M_REPO_DIR}/tools/scripts/eez_guest_check.py
+                             --native $<TARGET_FILE:state_transition> --eez-input $<TARGET_FILE:eez_input>
+                             --fixture ${CMAKE_CURRENT_SOURCE_DIR}/../eez/testdata/window84
+                             --oracle ${Z6M_REPO_DIR}/rollup/vectors/gen_eez_public_inputs_v1.py
+                             --out-dir ${CMAKE_CURRENT_BINARY_DIR}/eez_guest_check ${_eez_check_args})
+        endif()
+    endif()
 endif()
 
 add_executable(public_values_v1_test "public_values_v1_test.cpp")
