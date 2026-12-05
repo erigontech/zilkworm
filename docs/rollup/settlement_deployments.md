@@ -136,3 +136,37 @@ python3 $T/rollup/live/settle_poster.py submit --chain sepolia-rehearsal --rpc h
 | `revert` | 1 | `eth_estimateGas` reverted; the custom error is named (`InvalidProof`, `AnchorMismatch`) |
 
 ## Deployment records
+
+## 20261204T223946Z sepolia (11155111)
+
+| Item | Value |
+|---|---|
+| ZiskVerifier | [`0xcd55d585fd559a49fae3fbe70cbef7fe502c5206`](https://sepolia.etherscan.io/address/0xcd55d585fd559a49fae3fbe70cbef7fe502c5206), tx [`0x82addc8da6bb1af8f626f37931ada5a1001938342dda6f2684e89a9b3586031b`](https://sepolia.etherscan.io/tx/0x82addc8da6bb1af8f626f37931ada5a1001938342dda6f2684e89a9b3586031b), block 12272242, gas 36418365 |
+| ZiskVerifierAdapter | [`0x8f5d08aab240abba7d77ee0d3180f0740d7f736b`](https://sepolia.etherscan.io/address/0x8f5d08aab240abba7d77ee0d3180f0740d7f736b), tx [`0xaab8f56bc1a987fde122cd7cbe590068208388259f068d88c986b5392fd40a1f`](https://sepolia.etherscan.io/tx/0xaab8f56bc1a987fde122cd7cbe590068208388259f068d88c986b5392fd40a1f), block 12272243, gas 2101418 |
+| GnosisRangeVerifier | [`0xeef981960d7868a825509527b11b8ce5c6bcc275`](https://sepolia.etherscan.io/address/0xeef981960d7868a825509527b11b8ce5c6bcc275), tx [`0x59c054dbe7195ae7d797e5931016dd078c7f1c1ae12b01d1cadf83069db53753`](https://sepolia.etherscan.io/tx/0x59c054dbe7195ae7d797e5931016dd078c7f1c1ae12b01d1cadf83069db53753), block 12272244, gas 4645869 |
+| Adapter constructor | ziskVerifier `0xcd55d585fd559a49fae3fbe70cbef7fe502c5206` |
+| Range verifier constructor | chainId 100, leafProgramVK `0x3a2b72d7132979c1911c5e9263599f3a6451cab1f09e11d66fe4964777b33e83`, leafRootC `0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d`, recurserVK `0x4b33d3a609f831a420c676f9f83890b9b63e632b10aa62e22116494b2f2c5ec8`, verifier `0x8f5d08aab240abba7d77ee0d3180f0740d7f736b`, poster `0xa3cc6116991f3616008ad1ccaec53ee64691f1c9`, anchor 49621925 `0x601b5cbd37b38c33ee5194e7239f137704f33c082bada9fab9cb16c00735cbf1` stateRoot `0x8ebf96446198484d54a4fc6c901494e39e61d4e0c401671119a4693e15db2b0b` |
+| Leaf ELF sha256 | `69bcee2f9e4b4d4b1b791f1f89251ce13719aa71f00532c7bb3754ce1cfeb21c`; gated block-proof ELF 69bcee2f (Z14 069fab081) |
+| ZisK | verifier VERSION v1.4.0-alpha, proofSystem zisk-pilfflonk-blake3-v1.4.0, family blake3 |
+| Journal | Resume journal kept on the deploying machine, not in the tree |
+| Anchor source | Loopback Gnosis node |
+| Explorer source verification | Not submitted |
+
+First accepted range (single-block guest, ELF 69bcee2f): 49621926..49621935 in tx [`0xbc40f79b35a11b25335e039b75d2e92a9f5b19bd5ed1c4c244a8779e14d71fdf`](https://sepolia.etherscan.io/tx/0xbc40f79b35a11b25335e039b75d2e92a9f5b19bd5ed1c4c244a8779e14d71fdf), gas 490,008.
+
+## 20261205T015920Z sepolia (11155111)
+
+| Item | Value |
+|---|---|
+| ZiskVerifier | [`0x49c14d81e151488268d2643dd22b0ba64fb553dc`](https://sepolia.etherscan.io/address/0x49c14d81e151488268d2643dd22b0ba64fb553dc), tx [`0x14e0920b2c8b2d5c6f9d95e20da479e52651be4fe96e36ec3d82a1de12c4189b`](https://sepolia.etherscan.io/tx/0x14e0920b2c8b2d5c6f9d95e20da479e52651be4fe96e36ec3d82a1de12c4189b), block 12273142, gas 36418365 |
+| ZiskVerifierAdapter | [`0x39f37851f80982f0484f03643afca141b3e1c26f`](https://sepolia.etherscan.io/address/0x39f37851f80982f0484f03643afca141b3e1c26f), tx [`0xc52518cbedc862fe6a3db9ffd6fc240253bb13e1a95466d71a56cac6bd54c5ee`](https://sepolia.etherscan.io/tx/0xc52518cbedc862fe6a3db9ffd6fc240253bb13e1a95466d71a56cac6bd54c5ee), block 12273143, gas 2101418 |
+| GnosisRangeVerifier | [`0xd095e9ad762ab4554db4ba2c2640439111891dcd`](https://sepolia.etherscan.io/address/0xd095e9ad762ab4554db4ba2c2640439111891dcd), tx [`0x0ecd535abdd126193da7803c9aa8229f49515ec840f0b3bfd63cfab2f678e9a2`](https://sepolia.etherscan.io/tx/0x0ecd535abdd126193da7803c9aa8229f49515ec840f0b3bfd63cfab2f678e9a2), block 12273147, gas 4645869 |
+| Adapter constructor | ziskVerifier `0x49c14d81e151488268d2643dd22b0ba64fb553dc` |
+| Range verifier constructor | chainId 100, leafProgramVK `0x13a0b9fb8bcda6f00613c67db045ca48994dc0a5e72f9dc4bafd4079c34403e0`, leafRootC `0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d`, recurserVK `0x470d70f3f231ba285f2fa2a0af9551e3db7832c94b1f840dbbeb336897a228b1`, verifier `0x39f37851f80982f0484f03643afca141b3e1c26f`, poster `0xa3cc6116991f3616008ad1ccaec53ee64691f1c9`, anchor 49624240 `0x220725125c4b6c1d7416b87b14be1bb417ed179648722a1a33be971544dfc2e1` stateRoot `0x13dd428f3d3fbf8dff9bdc96f64449745416ed5d77a84dad86bd82fee330e460` |
+| Leaf ELF sha256 | `ef8ae343eca1d88179c980e08d70926a0111553d8a9129d33316c290f274db1f`; multi-block block-proof ELF ef8ae343 (MB S1) |
+| ZisK | verifier VERSION v1.4.0-alpha, proofSystem zisk-pilfflonk-blake3-v1.4.0, family blake3 |
+| Journal | Resume journal kept on the deploying machine, not in the tree |
+| Anchor source | Loopback Gnosis node |
+| Explorer source verification | Not submitted |
+
+First accepted range (multi-block guest, ELF ef8ae343, current): 49624241..49624250 in tx [`0x209e3ce4d5e51d33d8bab2c1c7dfbc3db32b7184212865ce8b479d16ac814b91`](https://sepolia.etherscan.io/tx/0x209e3ce4d5e51d33d8bab2c1c7dfbc3db32b7184212865ce8b479d16ac814b91), gas 490,140.
