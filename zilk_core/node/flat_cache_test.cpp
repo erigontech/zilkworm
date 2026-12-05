@@ -4105,7 +4105,7 @@ TEST_CASE("run_delay_ns reads a live thread's schedstat; ThreadPool knows its wo
     const int me = zilkworm::host::this_tid();
     CHECK(me > 0);
     CHECK(me == zilkworm::host::this_tid());
-    CHECK(zilkworm::host::run_delay_ns(me) >= 0);
+    (void)zilkworm::host::run_delay_ns(me);  // any value: a fresh thread may have waited 0
     CHECK(zilkworm::host::run_delay_ns(-1) == 0);
     ThreadPool pool{3};
     std::atomic<unsigned> ran{0};
@@ -4130,10 +4130,57 @@ TEST_CASE("StaticBloom: every added address is found, few others are",
     for (uint64_t i = 1; i <= 600; ++i) b.add(addr(i * 7919));
     for (uint64_t i = 1; i <= 600; ++i) CHECK(b.has(addr(i * 7919)));
     size_t fp = 0;
-    for (uint64_t i = 1; i <= 10000; ++i) fp += b.has(addr(1'000'000 + i * 104729)) ? 1 : 0;
+    for (uint64_t i = 1; i <= 10000; ++i) fp += b.has(addr(1'000'000 + i * 104729)) ? size_t{1} : size_t{0};
     CHECK(fp < 1000);  // ~2% expected for random addresses
     b.clear();
     CHECK_FALSE(b.has(addr(7919)));
+}
+
+TEST_CASE("plan 4 meters' own cost (prints; no assertion on time)", "[.][p4-cost]") {
+    using clk = std::chrono::steady_clock;
+    auto ns_per = [](clk::time_point a, clk::time_point b, double n) {
+        return static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count()) / n;
+    };
+    // The bloom over a 300-tx block: senders + tos, as execute() builds it.
+    std::vector<silkworm::Transaction> txs(300);
+    for (size_t i = 0; i < txs.size(); ++i) {
+        txs[i].set_sender(addr(0xABCDEF00 + i * 7));
+        txs[i].to = addr(0x1234500 + i * 13);
+    }
+    constexpr int kReps = 2000;
+    uint64_t sink = 0;
+    auto t0 = clk::now();
+    for (int r = 0; r < kReps; ++r) {
+        StaticBloom b;
+        for (const auto& tx : txs) {
+            if (tx.to) b.add(*tx.to);
+            if (const auto s = tx.sender()) b.add(*s);
+        }
+        sink += b.w[r % 128];
+    }
+    auto t1 = clk::now();
+    const double bloom_ns = ns_per(t0, t1, kReps);
+    // One clock read (the re-exec classes take 4 per re-exec, the tail/entry/exit clocks ~12 per block).
+    constexpr int kClk = 1'000'000;
+    t0 = clk::now();
+    for (int i = 0; i < kClk; ++i) sink += static_cast<uint64_t>(clk::now().time_since_epoch().count());
+    t1 = clk::now();
+    const double clock_ns = ns_per(t0, t1, kClk);
+    // The after-reply probe's additions: 33 schedstat reads and one io.stat-sized read.
+    ThreadPool pool{32};
+    pool.parallel_for(32, [](unsigned) {});
+    auto tids = pool.tids();
+    tids.push_back(zilkworm::host::this_tid());
+    constexpr int kRd = 200;
+    t0 = clk::now();
+    for (int r = 0; r < kRd; ++r) {
+        for (const int t : tids) sink += zilkworm::host::run_delay_ns(t);
+    }
+    t1 = clk::now();
+    const double rd_ns = ns_per(t0, t1, kRd);
+    std::printf("p4-cost: bloom(300 tx) %.0f ns/block, clock read %.1f ns, run_delay x%zu %.0f ns/block (sink %llu)\n",
+                bloom_ns, clock_ns, tids.size(), rd_ns, static_cast<unsigned long long>(sink & 1));
+    SUCCEED();
 }
 
 TEST_CASE("--p4-double-read: a hit is looked up twice and counted; misses are not",
