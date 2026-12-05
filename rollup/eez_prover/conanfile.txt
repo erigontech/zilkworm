@@ -1,0 +1,7 @@
+[requires]
+gtest/1.12.1
+grpc/1.67.1
+
+[generators]
+CMakeDeps
+CMakeToolchain
