@@ -18,7 +18,7 @@ from indexer import GRACE_S, connect, decode_publics  # noqa: E402
 
 CSP = ("default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; "
        "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
-PAGES = re.compile(r"^/(|provers|prover/[A-Za-z0-9._-]+|settlement|incidents|method|block/\d+)$")
+PAGES = re.compile(r"^/(|provers|prover/[A-Za-z0-9._-]+|settlement|eez|incidents|method|block/\d+)$")
 EXEC_BASIS = "emulator execution time: the driver's leaf job for the block, the guest run in ziskemu; not proving time"
 WALL_BASIS = "block job wall time from the loop event (witness fetch, emulator run, overhead)"
 PROVING_BASIS = "proving time reported by the prover for real proofs (self-reported)"
@@ -471,6 +471,23 @@ class Api:
         finally:
             db.close()
 
+    def eez(self, qs):
+        path = self.cfg.get("eez_shadow")
+        rows, err = [], None
+        try:
+            with open(path) as f:
+                for ln in f:
+                    if ln.strip():
+                        rows.append(json.loads(ln))
+        except (OSError, TypeError, ValueError) as e:
+            err = "no B1 shadow file" if path is None else f"cannot read B1 shadow file: {type(e).__name__}"
+        keep = ("l1_block", "l1_tx", "window", "blocks", "txs", "status", "reason", "emu_steps", "emu_ms", "calldata_bytes", "emu_p")
+        items = [{k: r.get(k) for k in keep} for r in rows if isinstance(r, dict)]
+        st = {}
+        for r in items:
+            st[r["status"]] = st.get(r["status"], 0) + 1
+        return {"error": err, "total": len(items), "counts": st, "items": items[::-1][:int(qs.get("limit", 300))]}
+
     def status(self, qs):
         return {"indexer": dict(self.ix.state)}
 
@@ -491,6 +508,7 @@ def make_handler(cfg, api):
               (re.compile(r"^/api/aggregates$"), lambda m, q: api.aggregates(q)),
               (re.compile(r"^/api/settlements$"), lambda m, q: api.settlements(q)),
               (re.compile(r"^/api/incidents$"), lambda m, q: api.incident_list(q)),
+              (re.compile(r"^/api/eez$"), lambda m, q: api.eez(q)),
               (re.compile(r"^/api/method$"), lambda m, q: api.method(q)),
               (re.compile(r"^/api/series$"), lambda m, q: api.series(q)),
               (re.compile(r"^/api/status$"), lambda m, q: api.status(q))]

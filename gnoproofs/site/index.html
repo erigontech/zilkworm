@@ -24,7 +24,7 @@ const qs = new URLSearchParams(location.search);
 const view = document.getElementById("view");
 let REF = "Erigon";
 const hdr = U.header({site:"proofs", mark:"gno", title:"gno-proofs", sub:"Gnosis mainnet (chain 100) block proofs",
-  nav:[["/", "Overview"], ["/provers", "Provers"], ["/settlement", "Settlement"], ["/incidents", "Incidents"], ["/method", "Method"]],
+  nav:[["/", "Overview"], ["/provers", "Provers"], ["/settlement", "Settlement"], ["/eez", "EEZ"], ["/incidents", "Incidents"], ["/method", "Method"]],
   isCurrent:(href, p) => href === p || (href === "/provers" && p.startsWith("/prover/")),
   right:goForm()});
 hdr.markNav(location.pathname);
@@ -358,6 +358,20 @@ const pages = {
     const open = d.items.filter(i => i.status === "open").length;
     return {root:h("div", null, h("div", {class:"pagehead"}, h("h1", null, "Incidents"), h("span", {class:"sub"}, n(d.items.length) + " shown" + (st ? "" : ", " + n(open) + " open")), h("span", {class:"grow"}), seg),
       h("div", {class:"grid"}, card(null, {}, incTable(d.items, {empty:st ? "No open incidents." : "No incidents recorded.", max:900})))), every:15000};
+  },
+
+  async eez(){
+    const d = await api("/api/eez?limit=300");
+    const head = h("div", {class:"pagehead"}, h("h1", null, "EEZ shadow (B1)"), h("span", {class:"sub"}, "Rollup0 devnet batches re-executed in the ZisK emulator"));
+    if (d.error) return {root:h("div", null, head, h("div", {class:"grid"}, card(null, {}, NA(d.error)))), every:15000};
+    const c = d.counts, ok = c.match || 0, oos = c.out_of_scope || 0;
+    const status = r => r.status === "match" ? badge("match") : r.status === "out_of_scope" ? h("span", null, badge("idle", "out of scope"), " ", r.reason || "") : badge("mismatch", r.status);
+    return {root:h("div", null, head,
+      h("div", {class:"grid"},
+        tile({lab:"Batches", val:n(d.total), sub:"settled devnet batches re-executed by the Zilkworm EEZ guest, no ZisK proof, compared with the digest the signer settled"}),
+        tile({lab:"Match", val:n(ok)}), tile({lab:"Out of scope", val:n(oos)}), tile({lab:"Other", val:n(d.total - ok - oos)})),
+      h("div", {class:"grid"}, card("Batches", {sub:"latest 300"}, table([{t:"L1 block", n:true}, {t:"Window"}, {t:"Blocks", n:true}, {t:"Txs", n:true}, {t:"Result"}, {t:"Emulator steps", n:true}, {t:"Emulator ms", n:true}],
+        d.items.map(r => [n(r.l1_block), r.window, n(r.blocks), num(r.txs), status(r), num(r.emu_steps), num(r.emu_ms)]), {max:900})))), every:15000};
   },
 
   async method(){

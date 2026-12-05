@@ -10,6 +10,7 @@ An Ethproofs-style tracker of block proofs for Gnosis mainnet (chain 100). One P
 | Config | `run_dir`, `chain_id`, `block_source` (`erigon`, the default, or `beacon`), `erigon_rpc` or `beacon_api`, `interval_s`, `sources[]`; the database is `<run_dir>/gnoproofs.sqlite`, copied public values go to `<run_dir>/proofs/<prover>/` |
 | Block source | `erigon`: `eth_getBlockByNumber` on `erigon_rpc`. `beacon`: the execution payload header of each canonical block from `beacon_api` (`tools/beacon/beacon_blocks.py`); the transaction count is read from the full block while the beacon node still serves its payload and is `null` after that. Pages name the source in place of "Erigon" |
 | Source | `prover` (id), `events` (event log, tailed by inode and offset), optional `run` (label: several sources may share one prover, one per bounded run, each with its own cursor), `driver_events` (per-block witness and emulator times), `store` (proof store whose public values are copied before pruning), `spans` (store keeps one `<anchor>-<last>.json` per real proof, single or multi-block), `static` (feed is finished: coverage stops at its last proof, not the chain head), `live_dir` (status, deployment and the anvil settlement), `aggregates`, `meta` (self-reported prover facts) |
+| EEZ shadow | `eez_shadow`: path of the B1 shadow runner's JSONL (optional; the page says so when absent) |
 | Settlement chains | `settlement_chains[]`: `name`, `chain_id`, `rpc` (public JSON-RPC, read only), `explorer_tx` and `explorer_address` (links with `<hash>` or `<addr>`), `contracts[]` (`address`, `from_block`, `label`, `elf_label`, optional `deployment` json). `RangeVerified` logs are scanned from `from_block` in 20,000-block steps, at most every `settle_poll_s` (60) seconds, with a cursor per contract |
 | Another prover | Add a source with its own `prover` id and `events` path and restart. Proof rows are per prover and block, so several proofs per block are kept |
 | Multi-block proofs | A `block` event with `proofBlocks` > 1 (`proofFirst`, `proofLast`, `proofProveMs`) is one row per covered block sharing one proof: `proving_ms` is the per-block share, `proof_prove_ms` the whole proof's time. The proof's public values (anchor = parent of `proofFirst`, terminal = `proofLast`) are checked against Erigon for every covered block. Coverage counts every block in the span |
@@ -31,10 +32,11 @@ All GET, JSON.
 | `/api/aggregates?limit=&prover=` | Ranges with stage times, real or mock per stage, public values check, the proof spans behind each and any public-chain settlement |
 | `/api/settlements?limit=&before=` | RangeVerified settlements: Sepolia (public test network) and the local anvil (chain 31337, a test chain), each with the range, explorer link, Erigon check and the real proofs behind it; `contracts` lists the scanned Sepolia contracts |
 | `/api/incidents?status=&prover=&limit=` | Incidents, newest first |
+| `/api/eez?limit=` | B1 shadow batches from the JSONL at config key `eez_shadow` (window, blocks, txs, match or out_of_scope, emulator steps and ms) with counts; works without the devnet |
 | `/api/method` | How each number is computed and what is mock or self-reported |
 | `/api/series?prover=&limit=` | One compact row per canonical block proof (block, mock, proving and emulator ms, steps, span, check, gas) for the charts |
 | `/api/status` | Raw indexer state |
 
-Pages: `/`, `/block/<n>`, `/provers`, `/prover/<id>`, `/settlement`, `/incidents`, `/method`.
+Pages: `/`, `/block/<n>`, `/provers`, `/prover/<id>`, `/settlement`, `/eez`, `/incidents`, `/method`.
 
 The page loads the shared stylesheet and script from `/ui/ui.css` and `/ui/ui.js`, served from `tools/dashboard/ui/`.
