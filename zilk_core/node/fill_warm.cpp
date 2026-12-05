@@ -87,6 +87,38 @@ struct TlsFill {
 };
 thread_local TlsFill t_fill;
 
+//! This process's cgroup dir (v2 "0::/path", else the v1 memory controller); empty if unknown.
+std::string cgroup_base(const std::string& root) {
+    std::ifstream f(root + "/proc/self/cgroup");
+    if (!f) return {};
+    std::string line;
+    std::string v1;
+    while (std::getline(f, line)) {
+        const auto p1 = line.find(':');
+        if (p1 == std::string::npos) continue;
+        const auto p2 = line.find(':', p1 + 1);
+        if (p2 == std::string::npos) continue;
+        if (p1 == 1 && line[0] == '0' && line[p1 + 1] == ':')  // v2 unified: "0::/path"
+            return root + "/sys/fs/cgroup" + line.substr(p2 + 1);
+        if (v1.empty() && line.substr(p1 + 1, p2 - p1 - 1).find("memory") != std::string::npos)
+            v1 = root + "/sys/fs/cgroup/memory" + line.substr(p2 + 1);
+    }
+    return v1;
+}
+
+//! One pressure file's "some avg10", percent; < 0 when unreadable.
+double pressure_some10(const std::string& path) {
+    std::ifstream f(path);
+    std::string line;
+    while (f && std::getline(f, line)) {
+        if (line.rfind("some ", 0) != 0) continue;
+        const auto p = line.find("avg10=");
+        if (p == std::string::npos) return -1.0;
+        return std::strtod(line.c_str() + p + 6, nullptr);
+    }
+    return -1.0;
+}
+
 //! /proc/meminfo's MemAvailable in bytes; nullopt when unreadable.
 std::optional<uint64_t> read_mem_available(const std::string& root) noexcept {
     try {
@@ -260,17 +292,17 @@ bool FillWarm::headroom_() const {
     return headroom_ok(s, read_mem_available(cfg_.mem_root), cfg_.free_bytes);
 }
 
-//! The node's own /proc/pressure/io "some avg10", percent; 0 when unreadable.
+//! The node's own cgroup io.pressure "some avg10", percent; /proc/pressure/io
+//! as the fallback; 0 when neither is readable.
 double FillWarm::io_pressure_some10_() const noexcept {
     try {
-        std::ifstream f(cfg_.mem_root + "/proc/pressure/io");
-        std::string line;
-        while (std::getline(f, line)) {
-            if (line.rfind("some ", 0) != 0) continue;
-            const auto p = line.find("avg10=");
-            if (p == std::string::npos) return 0.0;
-            return std::strtod(line.c_str() + p + 6, nullptr);
+        const std::string base = cgroup_base(cfg_.mem_root);
+        if (!base.empty()) {
+            const double v = pressure_some10(base + "/io.pressure");
+            if (v >= 0.0) return v;
         }
+        const double v = pressure_some10(cfg_.mem_root + "/proc/pressure/io");
+        if (v >= 0.0) return v;
     } catch (...) {
     }
     return 0.0;

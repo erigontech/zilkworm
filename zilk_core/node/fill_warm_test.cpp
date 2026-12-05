@@ -344,21 +344,25 @@ TEST_CASE("fillwarm --fill-warm-max-gib stops the fill, the ranked codes first",
     f.stop();
 }
 
-TEST_CASE("fillwarm backs off while the cgroup's io.pressure is hot", "[node][fillwarm]") {
+TEST_CASE("fillwarm backs off on the cgroup's io.pressure, /proc as the fallback", "[node][fillwarm]") {
     TempDb tmp{"fw_psi"};
     TempDir root;
     auto db = open_db(tmp);
     put_codes(*db, 2);
     std::filesystem::create_directories(root.path / "proc/pressure");
+    std::filesystem::create_directories(root.path / "proc/self");
+    std::filesystem::create_directories(root.path / "sys/fs/cgroup/t");
+    std::ofstream{root.path / "proc/self/cgroup"} << "0::/t\n";
+    std::ofstream{root.path / "proc/pressure/io"} << "some avg10=1.00 avg60=0.00 avg300=0.00 total=1\n";
+    std::ofstream{root.path / "sys/fs/cgroup/t/io.pressure"} << "some avg10=9.00 avg60=0.00 avg300=0.00 total=1\n";
     auto cfg = cfg_with();
     cfg.mem_root = root.path.string();
     cfg.psi_max10 = 5;
-    std::ofstream{root.path / "proc/pressure/io"} << "some avg10=9.00 avg60=0.00 avg300=0.00 total=1\n";
     FillWarm f{*db, cfg, nullptr, nullptr, {}, /*start_thread=*/false};
-    CHECK(f.fill_some(2) == 0);
+    CHECK(f.fill_some(2) == 0);  // the cgroup's 9% decides over /proc's 1%
     CHECK(f.stats().paused);
-    std::ofstream{root.path / "proc/pressure/io"} << "some avg10=1.00 avg60=0.00 avg300=0.00 total=1\n";
-    CHECK(f.fill_some(2) == 2);
+    std::filesystem::remove(root.path / "sys/fs/cgroup/t/io.pressure");
+    CHECK(f.fill_some(2) == 2);  // no cgroup file: /proc/pressure/io's 1%
     CHECK(!f.stats().paused);
     f.stop();
 }
