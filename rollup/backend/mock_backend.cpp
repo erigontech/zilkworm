@@ -62,7 +62,6 @@ public:
         if (!stream) return std::unexpected(stream.error());
         auto range = decode(*stream, cfg_.chain_id);
         if (!range) return fail("leaf publics rejected: " + std::string(to_string(range.error())));
-        if (range->anchor.number + 1 != range->terminal.number) return fail("a leaf covers exactly one block");
         if (in.block_number != 0 && in.block_number != range->terminal.number)
             return fail("block number does not match the slots' terminalNumber");
         ProofArtifact a;

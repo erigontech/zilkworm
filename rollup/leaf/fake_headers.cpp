@@ -110,14 +110,11 @@ uint32_t le32(std::span<const uint8_t> b, size_t pos) {
     return v;
 }
 
-// First block and the parent (last ancestor) of the first FlatBundle.
-std::expected<HeaderPair, std::string> parse_mfbd(std::span<const uint8_t> b) {
-    constexpr size_t kEnvelope = 16, kBundleHeader = 56;
-    if (b.size() >= 12 && std::equal(b.begin() + 8, b.begin() + 12, "MFBD")) b = b.subspan(8);  // ZisK stdin frame
-    if (b.size() < kEnvelope + kBundleHeader || !std::equal(b.begin(), b.begin() + 4, "MFBD") ||
-        !std::equal(b.begin() + kEnvelope, b.begin() + kEnvelope + 4, "FBND"))
+// First block and the parent (last ancestor) of one FlatBundle.
+std::expected<HeaderPair, std::string> parse_bundle(std::span<const uint8_t> bundle) {
+    constexpr size_t kBundleHeader = 56;
+    if (bundle.size() < kBundleHeader || !std::equal(bundle.begin(), bundle.begin() + 4, "FBND"))
         return std::unexpected("not an MFBD bundle");
-    const auto bundle = b.subspan(kEnvelope);
     auto section = [&](size_t i) -> std::optional<std::span<const uint8_t>> {
         const uint32_t off = le32(bundle, 8 + 8 * i), size = le32(bundle, 12 + 8 * i);
         if (static_cast<uint64_t>(off) + size > bundle.size()) return std::nullopt;
@@ -142,6 +139,38 @@ std::expected<HeaderPair, std::string> parse_mfbd(std::span<const uint8_t> b) {
     return parse_pair(std::vector<uint8_t>(first.begin(), first.begin() + static_cast<std::ptrdiff_t>(outer->end)),
                       std::vector<uint8_t>(ancestors->begin() + static_cast<std::ptrdiff_t>(start),
                                            ancestors->begin() + static_cast<std::ptrdiff_t>(parent->end)));
+}
+
+// End of the bundle at the start of `b`: the furthest section end, padded to 8.
+size_t bundle_extent(std::span<const uint8_t> b) {
+    uint64_t end = 56;
+    for (size_t i = 0; i < 6; ++i) end = std::max<uint64_t>(end, static_cast<uint64_t>(le32(b, 8 + 8 * i)) + le32(b, 12 + 8 * i));
+    return static_cast<size_t>((end + 7) & ~uint64_t{7});
+}
+
+// Anchor from the first bundle's parent, terminal from the last block; bundles must chain.
+std::expected<HeaderPair, std::string> parse_mfbd(std::span<const uint8_t> b) {
+    constexpr size_t kEnvelope = 16;
+    if (b.size() >= 12 && std::equal(b.begin() + 8, b.begin() + 12, "MFBD")) b = b.subspan(8);  // ZisK stdin frame
+    if (b.size() < kEnvelope + 56 || !std::equal(b.begin(), b.begin() + 4, "MFBD")) return std::unexpected("not an MFBD bundle");
+    uint64_t count = 0;
+    for (size_t i = 0; i < 8; ++i) count |= static_cast<uint64_t>(b[8 + i]) << (8 * i);
+    if (count == 0 || count > 64) return std::unexpected("MFBD bundle count out of range");
+    size_t at = kEnvelope;
+    std::optional<HeaderPair> head, prev;
+    for (uint64_t k = 0; k < count; ++k) {
+        if (at + 56 > b.size()) return std::unexpected("MFBD envelope is truncated");
+        const auto rest = b.subspan(at);
+        const auto cur = parse_bundle(rest.first(std::min(rest.size(), bundle_extent(rest))));
+        if (!cur) return std::unexpected(cur.error());
+        if (prev && (cur->cur.parent_hash != prev->cur.hash || cur->cur.number != prev->cur.number + 1 ||
+                     cur->par.state_root != prev->cur.state_root))
+            return std::unexpected("bundle " + std::to_string(k) + " does not extend bundle " + std::to_string(k - 1));
+        if (!head) head = *cur;
+        prev = *cur;
+        at += bundle_extent(rest);
+    }
+    return HeaderPair{prev->cur, head->par};
 }
 
 }  // namespace

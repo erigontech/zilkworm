@@ -144,7 +144,6 @@ public:
         if (expected && got->publics != *expected) return fail("leaf proof publics differ from the emulator stream");
         auto range = decode(got->publics, cfg_.chain_id);
         if (!range) return fail("leaf publics rejected: " + std::string(to_string(range.error())));
-        if (range->anchor.number + 1 != range->terminal.number) return fail("a leaf covers exactly one block");
         if (in.block_number != 0 && in.block_number != range->terminal.number)
             return fail("block number does not match the proof's terminalNumber");
         ProofArtifact a = artifact(ArtifactKind::leaf, *got, proof, ran->ms);

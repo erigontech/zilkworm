@@ -19,6 +19,8 @@
 #include <nlohmann/json.hpp>
 
 #include "file_source.hpp"
+#include "leaf_executor.hpp"
+#include "leaf_input.hpp"
 #include "live_rpc.hpp"
 #include "rpc_source.hpp"
 #include "shaping.hpp"
@@ -408,4 +410,51 @@ TEST_CASE("live Erigon: two consecutive recent blocks", "[rpc]") {
     CHECK(blocks[1]->facts.parent_hash == blocks[0]->facts.hash);
     CHECK(src->peak_in_flight() <= 4);
     WARN("wall for 2 blocks, concurrency 2: " << wall << " s");
+}
+
+TEST_CASE("frame_mfbd_chain: K single-block files make one K-bundle envelope", "[leaf_input]") {
+    constexpr uint64_t kBase = 24301127;
+    const std::string a = slurp(samples_dir() / std::to_string(kBase) / "witness.mfbd");
+    const std::string b = slurp(samples_dir() / std::to_string(kBase + 1) / "witness.mfbd");
+    const std::string c = slurp(samples_dir() / std::to_string(kBase + 2) / "witness.mfbd");
+    auto pub = [](const std::string& f) {
+        return zilk::rollup::derive_fake_publics_mfbd({reinterpret_cast<const uint8_t*>(f.data()), f.size()}, 10200);
+    };
+
+    const auto one = zilk::rollup::frame_mfbd_chain(std::vector<std::string>{a});
+    REQUIRE(one);
+    CHECK(*one == a);  // K = 1 is the single-block file, byte for byte
+
+    const auto two = zilk::rollup::frame_mfbd_chain(std::vector<std::string>{a, b});
+    REQUIRE(two);
+    CHECK(two->substr(0, 8) == a.substr(0, 4) + std::string("\x01\0\0\0", 4));
+    CHECK(static_cast<uint8_t>((*two)[8]) == 2);
+    CHECK(two->size() % 8 == 0);
+    CHECK(two->compare(16, a.size() - 16, a, 16, std::string::npos) == 0);
+
+    const auto want_a = pub(a), want_b = pub(b), want_c = pub(c);
+    REQUIRE((want_a && want_b && want_c));
+    const auto got = pub(*two);
+    REQUIRE(got);
+    CHECK(got->anchor == want_a->anchor);
+    CHECK(got->terminal == want_b->terminal);
+    const auto three = zilk::rollup::frame_mfbd_chain(std::vector<std::string>{a, b, c});
+    REQUIRE(three);
+    CHECK(pub(*three)->anchor == want_a->anchor);
+    CHECK(pub(*three)->terminal == want_c->terminal);
+
+    // The ZisK stdin frame of a chain reads the same.
+    const std::string framed = zilk::rollup::frame_zisk_input(*three);
+    const auto from_frame = zilk::rollup::derive_fake_publics_mfbd({reinterpret_cast<const uint8_t*>(framed.data()), framed.size()}, 10200);
+    REQUIRE(from_frame);
+    CHECK(from_frame->terminal == want_c.value().terminal);
+
+    // Blocks that do not extend each other are refused by the fake leaf, as the guest refuses them.
+    CHECK_FALSE(pub(zilk::rollup::frame_mfbd_chain(std::vector<std::string>{a, c}).value()));
+    CHECK_FALSE(pub(zilk::rollup::frame_mfbd_chain(std::vector<std::string>{b, a}).value()));
+
+    // Framing refuses what is not a single-block MFBD file.
+    CHECK_FALSE(zilk::rollup::frame_mfbd_chain(std::vector<std::string>{}));
+    CHECK_FALSE(zilk::rollup::frame_mfbd_chain(std::vector<std::string>{a, "not an mfbd file at all"}));
+    CHECK_FALSE(zilk::rollup::frame_mfbd_chain(std::vector<std::string>{*two}));
 }
