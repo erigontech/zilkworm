@@ -15,6 +15,12 @@
 
 #include <ctime>
 
+#ifdef __linux__
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
 #include <nlohmann/json.hpp>
 
 #include <zilk_core/core/common/util.hpp>
@@ -28,6 +34,7 @@
 #include <zilk_core/node/jwt.hpp>
 #include <zilk_core/node/arm_draw.hpp>
 #include <zilk_core/node/np_scan.hpp>
+#include <zilk_core/node/pipeline_util.hpp>
 #include <zilk_core/node/witness_store.hpp>
 #include <zilk_core/print.hpp>
 
@@ -1188,7 +1195,13 @@ void EngineApi::post_note_job(NoteJob&& job) {
     job.posted = true;
     std::lock_guard lk{note_mu_};
     if (!note_started_) {
-        note_worker_ = std::thread([this] { note_loop(); });
+        note_worker_ = std::thread([this, engine_cpu = pipe_.config().engine_cpu] {
+#ifdef __linux__
+            (void)setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
+#endif
+            leave_engine_cpu(engine_cpu);  // not the engine's pin
+            note_loop();
+        });
         note_started_ = true;
     }
     note_jobs_.emplace_back(std::move(job));
@@ -2759,6 +2772,7 @@ std::string EngineApi::handle(std::string_view body) {
 
             const uint64_t block_ts = blk->header.timestamp;
             const uint64_t gas_used = blk->header.gas_used;
+            const uint64_t note_block_number = blk->header.number;
             size_t pool_hits = 0, pool_warmed = 0;
             const size_t tx_count = front.active() ? front.n() : blk->transactions.size();
             const auto t_note = std::chrono::steady_clock::now();
@@ -2797,7 +2811,6 @@ std::string EngineApi::handle(std::string_view body) {
             // --note-after-reply: the post-execute bookkeeping (the probe, the notes, the pool's
             // marks, the VALID line) runs on the note worker once the reply is out; the draw is
             // per block (arm_draw.hpp), the line says which (note_after). Off: here, as always.
-            const uint64_t note_block_number = blk->header.number;
             const bool note_arm = pipe_.config().note_after_reply_random
                                       ? note_after_reply_arm(note_block_number)
                                       : pipe_.config().note_after_reply;
@@ -2863,10 +2876,11 @@ std::string EngineApi::handle(std::string_view body) {
                     // bookkeeping and the line are the note worker's, after it.
                     const auto t_reply0 = std::chrono::steady_clock::now();
                     auto reply = rpc_ok(id, payload_status("VALID", claimed));
+                    const uint32_t note_reply_us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - t_reply0).count());
                     auto job = make_note_job(std::move(out), t_reply0);
                     job.valid = true;
-                    job.out.us.note_reply_us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-                        std::chrono::steady_clock::now() - t_reply0).count());
+                    job.out.us.note_reply_us = note_reply_us;
                     post_note_job(std::move(job));
                     return reply;
                 }
@@ -2879,9 +2893,10 @@ std::string EngineApi::handle(std::string_view body) {
                     if (!note_arm) return rpc_ok(id, payload_status("INVALID", latest, why));
                     const auto t_reply0 = std::chrono::steady_clock::now();
                     auto reply = rpc_ok(id, payload_status("INVALID", latest, why));
-                    auto job = make_note_job(std::move(out), t_reply0);
-                    job.out.us.note_reply_us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                    const uint32_t note_reply_us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::steady_clock::now() - t_reply0).count());
+                    auto job = make_note_job(std::move(out), t_reply0);
+                    job.out.us.note_reply_us = note_reply_us;
                     post_note_job(std::move(job));
                     return reply;
                 }
@@ -2893,9 +2908,10 @@ std::string EngineApi::handle(std::string_view body) {
                     if (!note_arm) return rpc_ok(id, payload_status("SYNCING", std::nullopt));
                     const auto t_reply0 = std::chrono::steady_clock::now();
                     auto reply = rpc_ok(id, payload_status("SYNCING", std::nullopt));
-                    auto job = make_note_job(std::move(out), t_reply0);
-                    job.out.us.note_reply_us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                    const uint32_t note_reply_us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::steady_clock::now() - t_reply0).count());
+                    auto job = make_note_job(std::move(out), t_reply0);
+                    job.out.us.note_reply_us = note_reply_us;
                     post_note_job(std::move(job));
                     return reply;
                 }
@@ -2912,9 +2928,10 @@ std::string EngineApi::handle(std::string_view body) {
                     if (!note_arm) return rpc_ok(id, payload_status("SYNCING", std::nullopt));
                     const auto t_reply0 = std::chrono::steady_clock::now();
                     auto reply = rpc_ok(id, payload_status("SYNCING", std::nullopt));
-                    auto job = make_note_job(std::move(out), t_reply0);
-                    job.out.us.note_reply_us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                    const uint32_t note_reply_us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::steady_clock::now() - t_reply0).count());
+                    auto job = make_note_job(std::move(out), t_reply0);
+                    job.out.us.note_reply_us = note_reply_us;
                     post_note_job(std::move(job));
                     return reply;
                 }
