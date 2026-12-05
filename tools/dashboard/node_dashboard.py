@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Read-only dashboard for a zilkworm-node: terminal view or a local web page. See README.md."""
-import argparse, calendar, collections, json, os, re, shutil, subprocess, sys, threading, time
+import argparse, calendar, collections, importlib.util, json, os, re, shutil, subprocess, sys, threading, time
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlparse
 
@@ -194,8 +194,9 @@ class Usage:
 
     SAMPLE_S, AVG_S, SERIES_S = 2.0, 60.0, 300.0  # 60 s = five slots
 
-    def __init__(self, container):
+    def __init__(self, container, pid_file=None):
         self.container, self.cg, self.cg_t = container, None, 0
+        self.pid_file, self.tck = pid_file, os.sysconf("SC_CLK_TCK")
         self.lock = threading.Lock()
         self.s = collections.deque(maxlen=int(self.AVG_S / self.SAMPLE_S) + 1)  # n+1 samples = n intervals
         self.cpu = collections.deque(maxlen=int(self.SERIES_S / self.SAMPLE_S))  # node CPU % per 2 s interval
@@ -223,6 +224,14 @@ class Usage:
             st, mx = _kv(_read(cg + "/memory.stat")), _read(cg + "/memory.max").strip()
             out.update(cg=cg, n_usec=_kv(_read(cg + "/cpu.stat")).get("usage_usec"), n_mem=int(_read(cg + "/memory.current") or 0),
                        n_anon=st.get("anon", 0), n_file=st.get("file", 0), n_max=int(mx) if mx.isdigit() else None)
+        elif self.pid_file:  # node as a plain process
+            pid = _read(self.pid_file).strip()
+            st = _read(f"/proc/{pid}/stat").rsplit(")", 1)[-1].split() if pid.isdigit() else []
+            vm = {l.split(":")[0]: int(l.split()[1]) << 10 for l in _read(f"/proc/{pid}/status").splitlines()
+                  if l.startswith(("VmRSS", "RssAnon", "RssFile", "RssShmem"))} if st else {}
+            if len(st) > 13 and vm:
+                out.update(cg="pid:" + pid, n_usec=(int(st[11]) + int(st[12])) * 1000000 // self.tck, n_mem=vm.get("VmRSS", 0),
+                           n_anon=vm.get("RssAnon", 0), n_file=vm.get("RssFile", 0) + vm.get("RssShmem", 0), n_max=None)
         return out
 
     def _run(self):
@@ -324,7 +333,7 @@ class Status:
     def __init__(self, cfg, usage=True):
         self.cfg = cfg
         self.t, self.v = 0, {}
-        self.usage = Usage(cfg["node_container"]) if usage else None
+        self.usage = Usage(cfg["node_container"], cfg.get("node_pid_file")) if usage else None
         self.sizes = PathSize(cfg["disks"])
 
     def _txfeed(self):
@@ -425,7 +434,7 @@ def snapshot(cfg, feed, status, n=300, phase_n=None):
     return dict(now=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), network=cfg["network"],
                 node_container=cfg["node_container"], sources=sources(cfg),
                 last=last and {k: v for k, v in last.items() if k != "ph"},
-                log_age_s=log_age, build=build, version=version,
+                log_age_s=log_age, build=build, version=version, nav=cfg.get("nav", []),
                 n=n, wn=win(fol[-n:]), w50=win(fol[-50:]), w300=win(fol[-300:]),
                 following=bool(last and last["lag"] < FOLLOW_MS), stalls=stalls, warm_left=warm_left,
                 statuses=stat, bad=bad, phases=phases, series=series, status=status.get(),
@@ -657,7 +666,21 @@ def host_of(h):
     return h.rsplit(":", 1)[0] if h.count(":") == 1 else h
 
 
+def load_views(cfg, feed, status):
+    """Extra pages: each --view module's view(cfg, feed, status) gives nav entries and get(path, qs) -> (body, ctype)."""
+    out = []
+    for i, path in enumerate(cfg["views"]):
+        spec = importlib.util.spec_from_file_location(f"dash_view_{i}", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        out.append(mod.view(cfg, feed, status))
+    cfg["nav"] = [n for v in out for n in v.nav]
+    return out
+
+
 def web(cfg, feed, status, every):
+    views = load_views(cfg, feed, status)
+
     def loop():
         while True:
             try:
@@ -688,8 +711,11 @@ def web(cfg, feed, status, every):
                 with open(os.path.join(HERE, STATIC[u.path]), "rb") as f:
                     body, ctype = f.read(), "image/svg+xml"
             else:
-                self.send_error(404)
-                return
+                got = next((r for r in (v.get(u.path, qs) for v in views) if r), None)
+                if not got:
+                    self.send_error(404)
+                    return
+                body, ctype = got
             self.send_response(200)
             self.send_header("Content-Type", ctype)
             self.send_header("Cache-Control", "no-store")
@@ -743,6 +769,9 @@ def load_config(a):
         allowed_hosts=[],
         disks={**(c.get("disks") or {"System": "/"}), **pairs(a.disk, "--disk")},
         build_tag_file=c.get("build_tag_file"),
+        views=[os.path.expanduser(v) for v in (c.get("views") or []) + a.view],
+        view_opts={**(c.get("view_opts") or {}), **pairs(a.view_opt, "--view-opt")},
+        node_pid_file=a.node_pid_file or c.get("node_pid_file"),
     )
     cfg["allowed_hosts"] = {host_of(h) for h in ["127.0.0.1", "localhost", "[::1]", cfg["bind"]] + list(c.get("allowed_hosts") or []) + a.allowed_host}
     nc = a.node_container or c.get("node_container")
@@ -765,6 +794,7 @@ def main():
     ap.add_argument("--node-log", help="zilkworm-node log file")
     ap.add_argument("--log", action="append", default=[], metavar="NAME=PATH", help="extra log source for the Logs tab")
     ap.add_argument("--node-container", help="docker container running the node")
+    ap.add_argument("--node-pid-file", help="pid file of a node run as a plain process (CPU and memory when there is no container)")
     ap.add_argument("--container", action="append", default=[], help="docker container to list as a service")
     ap.add_argument("--unit", action="append", default=[], help="systemd user unit to list")
     ap.add_argument("--disk", action="append", default=[], metavar="NAME=PATH", help="path whose disk usage to show")
@@ -772,6 +802,8 @@ def main():
     ap.add_argument("--network", help="label shown in the header (default mainnet)")
     ap.add_argument("--bind", help="web bind address (default 127.0.0.1)")
     ap.add_argument("--port", type=int, help="web port (default 8590)")
+    ap.add_argument("--view", action="append", default=[], metavar="PATH", help="Python file adding pages to the web view")
+    ap.add_argument("--view-opt", action="append", default=[], metavar="NAME=VALUE", help="option for the --view pages")
     ap.add_argument("--web", action="store_true", help="serve the web page instead of the terminal view")
     ap.add_argument("--once", action="store_true", help="print one JSON snapshot and exit")
     ap.add_argument("--every", type=float, default=2.0, help="refresh interval in seconds")

@@ -588,6 +588,19 @@ function renderChrome(){
   $("network").textContent = S.network || "";
   if (S.network !== netShown){ netShown = S.network; setTitle(); }
   paintSources(S.sources || []);
+  paintNav(S.nav || []);
+}
+
+// extra views from --view modules: [{href, label, icon: svg path}]
+let navKey = "";
+function paintNav(items){
+  const key = JSON.stringify(items);
+  if (key === navKey) return;
+  navKey = key;
+  for (const a of document.querySelectorAll("nav a.extra")) a.remove();
+  for (const v of items){ const ic = s("svg", {viewBox:"0 0 16 16", "aria-hidden":"true"});
+    s("path", {d:v.icon || "", fill:"none", stroke:"currentColor", "stroke-width":1.4, "stroke-linecap":"round", "stroke-linejoin":"round"}, ic);
+    document.querySelector("nav").append(h("a", {href:v.href, class:"extra"}, ic, v.label)); }
 }
 
 // stat tile: label, value with unit, optional meter segments [{pct, color}] and foot
