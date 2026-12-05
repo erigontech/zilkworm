@@ -253,7 +253,8 @@ FillWarm::Batch FillWarm::table_batch_(size_t max_keys) {
     const bool from_cursor = have_cursor_;
     int rc;
     if (from_cursor) {
-        MDBX_val s{cursor_key_.bytes, sizeof cursor_key_.bytes};
+        k.iov_base = cursor_key_.bytes;  // the search key: mdbx answers the least key >= it
+        k.iov_len = sizeof cursor_key_.bytes;
         rc = mdbx_cursor_get(c, &k, &d, MDBX_SET_LOWERBOUND);
         if (rc == MDBX_SUCCESS && k.iov_len == 32 && std::memcmp(k.iov_base, cursor_key_.bytes, 32) == 0)
             rc = mdbx_cursor_get(c, &k, &d, MDBX_NEXT);
