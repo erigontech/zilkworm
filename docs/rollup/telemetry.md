@@ -35,7 +35,7 @@ The dashboard accepts only listed `Host` headers. Add the name Prometheus uses w
 | `z6m_node_lag_blocks` | gauge | Reference head minus node head, at least 0 |
 | `z6m_node_block_arrival_lag_seconds` | gauge | Age of the newest block when it reached the node |
 | `z6m_node_last_block_processing_seconds` | gauge | Payload time of the newest block |
-| `z6m_node_block_processing_seconds` | gauge | Payload time over the last 300 head-following blocks, `quantile` 0.5, 0.95, 0.99 |
+| `z6m_node_block_processing_seconds` | gauge | Payload time over the last 300 head-following blocks, `stat` p50, p95, p99 |
 | `z6m_node_gas_per_second` | gauge | Gas per second of payload time over those blocks |
 | `z6m_node_newpayload_total` | counter | newPayload results from the node log, label `status` |
 | `z6m_node_following` | gauge | 1 when the newest block arrived within one slot |
@@ -55,7 +55,7 @@ The dashboard accepts only listed `Host` headers. Add the name Prometheus uses w
 | `z6m_prover_last_proof_timestamp_seconds` | gauge | Unix time of the newest real block proof |
 | `z6m_prover_block_proofs_total` | counter | Block proofs recorded, labels `prover`, `kind` (real or mock) |
 | `z6m_prover_range_proofs_total` | counter | Range proofs finished, labels `prover`, `kind` |
-| `z6m_prover_prove_seconds` | gauge | Block proof time over the last hour, `quantile` 0.5, 0.9 |
+| `z6m_prover_prove_seconds` | gauge | Block proof time over the last hour, `stat` p50, p90 |
 | `z6m_prover_within_5s_ratio` | gauge | Share of block proofs in the last hour within 5 s |
 | `z6m_prover_coverage_ratio` | gauge | Share of blocks with a proof, `window` 1h or all |
 | `z6m_prover_range_prove_seconds` | gauge | Total time of the newest finished range proof |

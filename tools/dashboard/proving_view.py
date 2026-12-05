@@ -270,7 +270,7 @@ def metric_samples(d, head, now, tracker_age):
     for p in summ.get("provers") or []:
         pid, lab = p["id"], dict(prover=p["id"])
         lat = (p.get("latency_1h") or {}).get("proving") or {}
-        out += [("z6m_prover_prove_seconds", dict(lab, quantile=q), lat.get(k) and lat[k] / 1000) for q, k in (("0.5", "p50_ms"), ("0.9", "p90_ms"))]
+        out += [("z6m_prover_prove_seconds", dict(lab, stat=q), lat.get(k) and lat[k] / 1000) for q, k in (("p50", "p50_ms"), ("p90", "p90_ms"))]
         out.append(("z6m_prover_within_5s_ratio", lab, lat.get("share_le_5s")))
         out += [("z6m_prover_coverage_ratio", dict(lab, window=w), (p.get("coverage_" + k) or {}).get("share")) for w, k in (("1h", "1h"), ("all", "all"))]
     m = model(d, head, now, "24h")

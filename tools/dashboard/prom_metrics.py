@@ -99,8 +99,8 @@ def node_samples(snap):
                 ("z6m_node_following", {}, int(bool(snap.get("following"))))]
     w = snap.get("w300")
     if w:
-        out += [("z6m_node_block_processing_seconds", {"quantile": q}, w[k] / 1000)
-                for q, k in (("0.5", "p50"), ("0.95", "p95"), ("0.99", "p99"))]
+        out += [("z6m_node_block_processing_seconds", {"stat": q}, w[k] / 1000)
+                for q, k in (("p50", "p50"), ("p95", "p95"), ("p99", "p99"))]
         out.append(("z6m_node_gas_per_second", {}, w["mgas_s"] and w["mgas_s"] * 1e6))
     out += [("z6m_node_newpayload_total", {"status": k}, v) for k, v in sorted((snap.get("statuses") or {}).items())]
     out += [("z6m_node_recent_errors", {}, len(snap.get("bad") or [])), ("z6m_node_log_age_seconds", {}, snap.get("log_age_s"))]

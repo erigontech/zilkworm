@@ -211,7 +211,7 @@
             "uid": "${datasource}"
           },
           "expr": "z6m_node_block_processing_seconds{chain_id=~\"$chain_id\"}",
-          "legendFormat": "p{{quantile}} (300 blocks)"
+          "legendFormat": "{{stat}} (300 blocks)"
         },
         {
           "refId": "B",
@@ -551,7 +551,7 @@
             "uid": "${datasource}"
           },
           "expr": "z6m_prover_prove_seconds{chain_id=~\"$chain_id\"}",
-          "legendFormat": "{{prover}} p{{quantile}}"
+          "legendFormat": "{{prover}} {{stat}}"
         }
       ],
       "fieldConfig": {

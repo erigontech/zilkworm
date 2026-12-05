@@ -63,7 +63,7 @@ class Node(unittest.TestCase):
         t = text(pm.node_samples(self.SNAP))
         self.assertIn('z6m_node_head_block{chain_id="100"} 50', t)
         self.assertIn('z6m_node_block_arrival_lag_seconds{chain_id="100"} 0.225', t)
-        self.assertIn('z6m_node_block_processing_seconds{chain_id="100",quantile="0.95"} 0.02', t)
+        self.assertIn('z6m_node_block_processing_seconds{chain_id="100",stat="p95"} 0.02', t)
         self.assertIn('z6m_node_newpayload_total{chain_id="100",status="INVALID"} 0', t)
         self.assertIn("z6m_node_memory_bytes{chain_id=\"100\"} 1073741824", t)
 
@@ -84,7 +84,7 @@ class Views(unittest.TestCase):
         d["aggregates"]["items"][0].update(witness_bytes=1000, durations=dict(witness=2500), total_ms=9000)
         t = text(pv.metric_samples(d, 1000, NOW, 3.0))
         for want in ['z6m_proving_lag_blocks{chain_id="100"} 10', 'z6m_loop_state{chain_id="100",state="proving"} 1',
-                     'z6m_prover_prove_seconds{chain_id="100",prover="zilkworm-zisk",quantile="0.9"} 4.0',
+                     'z6m_prover_prove_seconds{chain_id="100",prover="zilkworm-zisk",stat="p90"} 4.0',
                      'z6m_witness_size_bytes{chain_id="100",prover="zilkworm-zisk"} 1000',
                      'z6m_witness_generation_seconds{chain_id="100",prover="zilkworm-zisk"} 2.5',
                      'z6m_settlements_total{chain_id="100",target="public"} 1',
