@@ -52,6 +52,8 @@ DUMP_DIRS = {"gnosis": os.path.expanduser("~/nodes/gnosis/witness_dump")}
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import settle_poster  # noqa: E402
 import settle_signer  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "beacon"))
+from beacon_blocks import Beacon  # noqa: E402
 
 LOW_BALANCE_EXIT = 5
 BREAKER_REVERTS, BREAKER_BUMPS = 2, 3
@@ -1440,6 +1442,9 @@ class Loop:
             b = self.dir_block(n)
             return b.get("hash") if isinstance(b, dict) else None
         try:
+            if a.beacon_api and a.witness_source != "rpc":
+                b = Beacon(a.beacon_api).at_number(n)
+                return b["hash"] if b else None
             return rpc(a.erigon_rpc, "eth_getBlockByNumber", [hex(n), False])["hash"]
         except Exception:
             return None
@@ -1863,6 +1868,7 @@ def parse_args(argv):
     p.add_argument("--elf-sha256", default="", help="refuse to start unless the ELF has this sha256")
     p.add_argument("--ziskemu", default="ziskemu")
     p.add_argument("--erigon-rpc", help="default per chain (CHAINS)")
+    p.add_argument("--beacon-api", default="", help="beacon API for canonical hashes outside rpc mode, instead of --erigon-rpc")
     p.add_argument("--node-url", help="default per chain (CHAINS)")
     p.add_argument("--witness-source", choices=("auto", "dump", "node", "rpc", "dir"), default="auto",
                    help="auto: the node's witness dump when it exists, else node")

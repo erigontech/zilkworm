@@ -59,7 +59,8 @@ The default `--witness-source auto` picks `dump` when `<dump-dir>/index.jsonl` e
 | `--dump-dir` | env `Z6M_WITNESS_DUMP_DIR_<CHAIN>`, else per chain | `dump` source: the node's witness dump directory |
 | `--dump-max-lag` | 16 | `auto`: blocks the dump head may trail the node head before the loop uses the node; it returns to the dump at half this lag |
 | `--node-url` | per chain (table above) | `z6m_node`: `/checkpoint` and the driver's node source |
-| `--erigon-rpc` | per chain (table above) | Used only with `--witness-source rpc` |
+| `--erigon-rpc` | per chain (table above) | Head and witnesses with `--witness-source rpc`; with `node` it is still read for the canonical hash of a range end below an unproven tip, unless `--beacon-api` is set |
+| `--beacon-api` | empty | Beacon API (for example `http://127.0.0.1:25052`) for that canonical hash, so the `node` source needs no execution client beside the node |
 | `--witness-dir`, `--dir-from`, `--dir-to` | none | `dir` source: sample directory, anchor block, last block replayed |
 | `--elf-sha256` | required unless `dir` | Pin: the loop refuses to start unless the ELF has this sha256, and passes it to the leaf as `Z6M_ZISK_ELF_SHA256` |
 | `--anvil-rpc` | `http://127.0.0.1:18595` | Settlement chain; must be loopback and chain id 31337 |
