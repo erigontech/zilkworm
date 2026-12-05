@@ -206,22 +206,66 @@ CgroupSample read_cgroup_counters_at(const std::string& base) noexcept {
     return s;
 }
 
-uint64_t run_delay_ns(int tid) noexcept {
-#ifdef __linux__
-    if (tid <= 0) return 0;
-    char path[64];
-    char buf[96];
-    std::snprintf(path, sizeof path, "/proc/self/task/%d/schedstat", tid);
-    const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 0;
-    const ssize_t n = ::read(fd, buf, sizeof buf - 1);
-    ::close(fd);
+namespace {
+uint64_t parse_run_delay(char* buf, ssize_t n) noexcept {
     if (n <= 0) return 0;
     buf[n] = 0;
     // "<on-cpu ns> <run-queue wait ns> <timeslices>"
     char* end = nullptr;
     (void)std::strtoull(buf, &end, 10);
     return end != nullptr ? std::strtoull(end, nullptr, 10) : 0;
+}
+int open_schedstat(int tid) noexcept {
+    char path[64];
+    std::snprintf(path, sizeof path, "/proc/self/task/%d/schedstat", tid);
+    return ::open(path, O_RDONLY | O_CLOEXEC);
+}
+}  // namespace
+
+uint64_t run_delay_ns(int tid) noexcept {
+#ifdef __linux__
+    if (tid <= 0) return 0;
+    const int fd = open_schedstat(tid);
+    if (fd < 0) return 0;
+    char buf[96];
+    const ssize_t n = ::read(fd, buf, sizeof buf - 1);
+    ::close(fd);
+    return parse_run_delay(buf, n);
+#else
+    (void)tid;
+    return 0;
+#endif
+}
+
+RunDelayReader::~RunDelayReader() {
+#ifdef __linux__
+    for (const auto& [t, fd] : fds_) ::close(fd);
+#endif
+}
+
+uint64_t RunDelayReader::read(int tid) noexcept {
+#ifdef __linux__
+    if (tid <= 0) return 0;
+    int fd = -1;
+    for (const auto& [t, f] : fds_) {
+        if (t == tid) {
+            fd = f;
+            break;
+        }
+    }
+    if (fd < 0) {
+        fd = open_schedstat(tid);
+        if (fd < 0) return 0;
+        try {
+            fds_.emplace_back(tid, fd);
+        } catch (...) {
+            ::close(fd);
+            return 0;
+        }
+    }
+    char buf[96];
+    const ssize_t n = ::pread(fd, buf, sizeof buf - 1, 0);
+    return parse_run_delay(buf, n);  // a gone thread's fd reads ESRCH: 0
 #else
     (void)tid;
     return 0;

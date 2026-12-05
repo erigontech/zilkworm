@@ -174,7 +174,7 @@ BlockPipeline::Outcome::Refault BlockPipeline::take_refault(Outcome::Mem* mem) {
     uint64_t rd_delta = 0;
     for (const int t : tids) {
         if (t <= 0) continue;
-        const uint64_t v = run_delay_ns(t);
+        const uint64_t v = rd_reader_.read(t);
         rd.emplace_back(t, v);
         for (const auto& [pt, pv] : rd_prev_) {
             if (pt == t) {

@@ -988,6 +988,7 @@ class BlockPipeline {
     bool cg_have_{false};
     std::atomic<int> engine_tid_{0};  //!< the thread that ran the last execute()
     std::vector<std::pair<int, uint64_t>> rd_prev_;  //!< run delay per tid at the last take_refault (refault_mu_)
+    RunDelayReader rd_reader_;  //!< refault_mu_
     mutable std::mutex refault_mu_;  //!< the take_refault writer and the line's pressure_json reader, on any thread
     MemPressure pressure_;  //!< fed by take_refault()
     bool pool_kick_{false};

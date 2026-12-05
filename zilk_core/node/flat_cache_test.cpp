@@ -4107,6 +4107,12 @@ TEST_CASE("run_delay_ns reads a live thread's schedstat; ThreadPool knows its wo
     CHECK(me == zilkworm::host::this_tid());
     (void)zilkworm::host::run_delay_ns(me);  // any value: a fresh thread may have waited 0
     CHECK(zilkworm::host::run_delay_ns(-1) == 0);
+    {
+        zilkworm::host::RunDelayReader rdr;
+        const uint64_t a1 = rdr.read(me), a2 = rdr.read(me);  // the kept fd re-reads fresh values
+        CHECK(a2 >= a1);
+        CHECK(rdr.read(-1) == 0);
+    }
     ThreadPool pool{3};
     std::atomic<unsigned> ran{0};
     pool.parallel_for(3, [&](unsigned) { ran.fetch_add(1); });
@@ -4178,8 +4184,16 @@ TEST_CASE("plan 4 meters' own cost (prints; no assertion on time)", "[.][p4-cost
     }
     t1 = clk::now();
     const double rd_ns = ns_per(t0, t1, kRd);
-    std::printf("p4-cost: bloom(300 tx) %.0f ns/block, clock read %.1f ns, run_delay x%zu %.0f ns/block (sink %llu)\n",
-                bloom_ns, clock_ns, tids.size(), rd_ns, static_cast<unsigned long long>(sink & 1));
+    zilkworm::host::RunDelayReader rdr;
+    t0 = clk::now();
+    for (int r = 0; r < kRd; ++r) {
+        for (const int t : tids) sink += rdr.read(t);
+    }
+    t1 = clk::now();
+    const double rdr_ns = ns_per(t0, t1, kRd);
+    std::printf("p4-cost: bloom(300 tx) %.0f ns/block, clock read %.1f ns, run_delay x%zu open %.0f / kept fd %.0f ns/block "
+                "(sink %llu)\n",
+                bloom_ns, clock_ns, tids.size(), rd_ns, rdr_ns, static_cast<unsigned long long>(sink & 1));
     SUCCEED();
 }
 

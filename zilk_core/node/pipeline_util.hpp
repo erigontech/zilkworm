@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace zilkworm::host {
@@ -47,6 +48,18 @@ CgroupSample read_cgroup_counters_at(const std::string& dir) noexcept;
 
 //! /proc/self/task/<tid>/schedstat's 2nd field (run-queue wait, ns); 0 for a gone thread.
 uint64_t run_delay_ns(int tid) noexcept;
+//! The same through a per-tid fd kept open (pread at 0); one owner thread.
+class RunDelayReader {
+  public:
+    RunDelayReader() = default;
+    ~RunDelayReader();
+    RunDelayReader(const RunDelayReader&) = delete;
+    RunDelayReader& operator=(const RunDelayReader&) = delete;
+    uint64_t read(int tid) noexcept;
+
+  private:
+    std::vector<std::pair<int, int>> fds_;  //!< (tid, fd)
+};
 //! The calling thread's id (cached per thread).
 int this_tid() noexcept;
 
