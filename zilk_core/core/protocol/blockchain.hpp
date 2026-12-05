@@ -71,6 +71,8 @@ class Blockchain {
     ValidationResult finish_deferred_checks() noexcept;
 #endif
     inline const ChainConfig& config() { return config_;}
+    //! Receipts of the last executed block.
+    const std::vector<Receipt>& receipts() const noexcept { return receipts_; }
 
   private:
     ValidationResult execute_block(const Block& block, bool check_state_root);
