@@ -53,6 +53,8 @@ The leaf guest takes one MFBD envelope holding K blocks. Each block keeps its ow
 | K = 0 or K > max | the run fails, all 64 slots zero |
 | K = 1 | byte-identical to the single-block input of the previous guest |
 
+The proving service frames the envelope itself for a range job (`frame_mfbd_chain`, `rollup/driver/leaf_input.cpp`, byte-equal to `mfbd_chain`) and accepts a client-framed one on `POST /v1/leaf?first=F&block=L` (`docs/rollup/proving_api.md`).
+
 Each bundle gets the full single-block validation on its own witness and parent header. Bundle k > 0 must also link to bundle k-1, checked in the guest; any failure leaves the output empty.
 
 | Link rule for bundle k > 0 | Checked against |

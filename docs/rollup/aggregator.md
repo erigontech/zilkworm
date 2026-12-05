@@ -1,17 +1,19 @@
-# The aggregator folds n leaves into one range proof
+# The aggregator folds block proofs into one range proof
 
-How single-block proofs become one range proof. Public values layout: `docs/rollup/public_inputs.md`. Circuit and commands: `rollup/circuits/README.md`. Pinned ZisK version: `v1.4.0-alpha` (`docs/rollup/wrapper.md`). Citations written `path@v1.4.0-alpha:lines` were re-read at that tag; those written `path@v1.3.2-alpha:lines` were not re-checked at 1.4.
+How block proofs (one or several blocks each) become one range proof. Public values layout: `docs/rollup/public_inputs.md`. Circuit and commands: `rollup/circuits/README.md`. Pinned ZisK version: `v1.4.0-alpha` (`docs/rollup/wrapper.md`). Citations written `path@v1.4.0-alpha:lines` were re-read at that tag; those written `path@v1.3.2-alpha:lines` were not re-checked at 1.4.
 
-## Each submission is n leaves, n-1 folds and one wrap
+## Each submission is p block proofs, p-1 folds and one wrap
+
+A range of n blocks is covered by p block proofs, 1 <= p <= n. Each block proof (a leaf of the fold tree) covers K consecutive blocks, 1 <= K <= `kRollupMaxBlocks` (64), so n = the sum of the K of its p proofs. The proving service picks K per proof (`docs/rollup/proving_api.md`, "Several pending blocks of a range prove as one block proof"); n stays the settlement range size.
 
 | Stage | Count | Output |
 |---|---|---|
-| Leaf | n | One VadcopFinal proof per block, `terminalNumber = anchorNumber + 1` |
-| Fold | n-1 | One Recurser proof per binary fold (any tree over n leaves has n-1 folds) |
+| Block proof (leaf) | p | One VadcopFinal proof per run of K blocks, `terminalNumber = anchorNumber + K` |
+| Fold | p-1 | One Recurser proof per binary fold (any tree over p leaves has p-1 folds) |
 | Wrap | 1 (the "+1") | One pilfflonk proof over BN254, see `docs/rollup/wrapper.md` |
 | Settlement | 1 | One `submitRange` call, see `docs/rollup/settlement.md` |
 
-Folding runs inside the ZisK Recurser, outside the zkVM. The circuit is `AggregatePublics` in `rollup/circuits/aggregate_publics.circom`. For n = 1 the leaf is wrapped directly and `isAggregate` is false.
+Folding runs inside the ZisK Recurser, outside the zkVM. The circuit is `AggregatePublics` in `rollup/circuits/aggregate_publics.circom`. For p = 1 the block proof is wrapped directly and `isAggregate` is false, whatever its K (one block proof of all 10 blocks is one proof and one wrap, no fold).
 
 ## The fold rule is one table
 
@@ -37,6 +39,26 @@ Swapping `a` and `b` fails the link or the order check (vectors `reversed_order`
 | Any tree over a contiguous sequence gives the same output | Associativity vectors `(L1+L2)+L3`, `L1+(L2+L3)`, `(L1+L2)+(L3+L4)`, `((L1+L2)+(L3+L4))+L5` in `rollup/vectors/public_values_v1.json`, run by `rollup/circuits/test/run_vectors.sh` and `contracts/test/GnosisRangeVerifier.t.sol` |
 | The output never depends on tree shape | The output copies the anchor of the first leaf and the terminal of the last leaf |
 
+## Block proofs of several blocks need no circuit or contract change
+
+| Component | Why K > 1 is accepted as is | Evidence |
+|---|---|---|
+| Fold circuit | Input validity is `anchorNumber < terminalNumber` (strict) and the link `a.terminal == b.anchor`; no input has to span one block, and fold outputs already feed later folds with spans over 1 | `AggregatePublics`, vectors `(L1+L2)+L3` and the range sweep |
+| Recurser VK and allow-list | One entry, the block proof program; K does not change the program, only the ELF build does | `gnosis.toml`, `check_config.sh` |
+| `GnosisRangeVerifier.submitRange` | Checks anchor equals the stored terminal, `terminalNumber > anchorNumber`, then the proof with the leaf keys (`isAggregate` false) or the recurser keys (true); it never reads the number of blocks | `contracts/src/GnosisRangeVerifier.sol` |
+| Public values | Anchor of the first block's parent, terminal of the last block, one schema; a K-block proof and the fold of its K single-block proofs have the same public values | `public_inputs.md`, "Multi-block input" |
+
+The multi-block guest is a new ELF, so its keys change; nothing else in the aggregation path does.
+
+| Key | Multi-block ELF (sha256 `6026c8a3437308c621d94866d53ef947fec90d1f59e09bb64a6c3a412461ef6b`) |
+|---|---|
+| `leafProgramVK` | `0x276e7b9a552759d729b2a92b8a1dbbc79d33cb8f19c831eaf1c0c6d601f9d0f6` |
+| `leafRootC` | `0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d` |
+| `recurserVK` | `0x3ac9ab65b4e37a7c477a3535aaef50f7dce893d1995d365e07dd00407a0b6fc8` |
+| `pilfflonkVk` | `0xf5fa4273a47771d2631184b7cdcc87001827bba3eb515c8a8499af1443b38836` |
+
+Measured (MB S2, one card, resident prover): a block proof costs about 6.1 s plus 0.123 s per million steps, so K = 10 takes 20 s against 8 s for K = 1.
+
 ## Tree shape trades latency against parallelism
 
 | Shape | Fold depth | Parallel folds | Use |
@@ -45,7 +67,7 @@ Swapping `a` and `b` fails the link or the order check (vectors `reversed_order`
 | Left-deep | n-1 | 1 | Streaming: fold each new leaf into the running aggregate as it arrives |
 | Mixed | Between the two | Between the two | Balanced inside a batch, left-deep across batches |
 
-After the last leaf is proven, a left-deep tree has one fold left. A balanced tree has up to ceil(log2 n) folds left. Timings are not measured yet (PRD question 5, decided after M1 data).
+After the last block proof is done, a left-deep tree has one fold left. A balanced tree has up to ceil(log2 p) folds left. The service folds a binary counter over the block proofs that cannot change shape (`proving_api.md`).
 
 ## Aggregates of aggregates need one recurser VK
 

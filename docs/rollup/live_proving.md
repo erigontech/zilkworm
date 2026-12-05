@@ -173,6 +173,25 @@ $T/build-rollup/rollup/driver/z6m_rollup stage-report $RUNDIR/run/store > $RUNDI
 
 Exit 0 and `calldata: .../calldata.json` in the log mean a verified range proof. The driver refuses a range proof whose publics, keys or `isAggregate` differ from its own fold, before writing calldata. In the range `done` event the `wrap` duration is the client side only (about 0.1 s); the real wrap time is in `stage-report`. Measured in this setup (two cards, residents, cold start included): a 10-block range in 75.2 s; one-shot proving on one card takes about 310 to 345 s per 10 blocks.
 
+## 10a. A range job proves its pending blocks together on one card
+
+The server batches (`proving_api.md`, "Several pending blocks of a range prove as one block proof"); the driver and the live loop send one block per PUT as before and need no flag. Start the step 7 server with one card and the batching flags, then run step 10 or 11 unchanged.
+
+| Flag (server) | Value for the one-card batched run | Meaning |
+|---|---|---|
+| `--gpu-pool /root/locks --gpus 0` | one card | One worker, so blocks that arrive while it proves are batched |
+| `--max-blocks-per-proof` | 10 (default) | Most blocks in one block proof; at most 64 |
+| `--range-batching` | `adaptive` (default) or `fixed` | `fixed` waits for the whole range and proves it as one block proof |
+| `--range-batch-steps` | 0 (default) | Optional step budget per block proof |
+
+```
+# step 7 command with these flags in place of --gpus 0,1
+  --prover zisk --gpu-pool /root/locks --gpus 0 --zisk-version $ZISK_VERSION \
+  --max-blocks-per-proof 10 --range-batching adaptive \
+```
+
+Read the result with `stage-report` (block proofs, blocks covered, GPU seconds per proof and per block) and the `leaf` events (`firstBlock`, `lastBlock`, `blocks`). Measured on one card (MB S2): a block proof is 6.1 s plus 0.123 s per million steps, so one block proof of 10 live blocks takes about 20 s against 8 s for one.
+
 ## 11. The live loop settles on a local anvil with the real verifier
 
 ```
@@ -233,7 +252,7 @@ The steps below take a fresh NVIDIA box from nothing to real ZisK proofs (the pi
 | Fixed input | Value |
 |---|---|
 | Source chain | Gnosis mainnet, `--chain gnosis`, chain id 100. Chiado (10200) stays only as an offline corpus; nothing here runs against a live Chiado node |
-| Leaf ELF | Z14 rollup guest for ZisK 1.4, gated block-proof ELF sha256 `69bcee2f9e4b4d4b1b791f1f89251ce13719aa71f00532c7bb3754ce1cfeb21c` (Z14 069fab081; Z14 owns the ELF). The 1.3.2 guest `2f20d4a8...` does not run under 1.4 (new memory map) |
+| Leaf ELF | Multi-block rollup guest for ZisK 1.4 (1 to 64 linked blocks per input), sha256 `6026c8a3437308c621d94866d53ef947fec90d1f59e09bb64a6c3a412461ef6b` (MB S1, branch `som/gnosis-MB-multiblock`, `make z6m_guest_zisk_rollup`). The single-block gated ELF `69bcee2f...` (Z14 069fab081) and the 1.3.2 guest `2f20d4a8...` are older programs with other VKs |
 | ZisK | `$ZISK_VERSION` (git tag `$ZISK_TAG`, commit `64a1f16`), blake3 keys, pilfflonk wrap (`--pilfflonk`). 1.4 ships no PLONK key and no PLONK verifier. Version-specific values: table "Version-specific facts" below |
 | GPUs | The two cards are a pool (owner decision 2026-12-04): every GPU process takes a free card through `/root/locks/gpu<N>.lock`, either with `/root/locks/gpu_run.sh CMD...` or the server's `--gpu-pool /root/locks --gpus 0,1`. One ZisK process per card, no spanning. Airbender (not built in this tree) takes cards from the same pool |
 | Sample blocks | Gnosis mainnet 49612127..49612341 (215 blocks, witnesses synthesized from public RPC; native, rollup and `ziskemu` replay 215/215, G1 gate V) |
@@ -265,8 +284,8 @@ export PKS=$ZISK_HOME/provingKeySnark
 export CUDA_DEVICE_ORDER=PCI_BUS_ID  # the card comes from the pool: run GPU steps as /root/locks/gpu_run.sh CMD...
 export OUT=$REPO/temp/runtime/m6
 export TMPDIR=$OUT/tmp
-export ELF=$XFER/leaf-69bcee2f.elf
-export ELF_SHA=69bcee2f9e4b4d4b1b791f1f89251ce13719aa71f00532c7bb3754ce1cfeb21c
+export ELF=$XFER/leaf-6026c8a3.elf
+export ELF_SHA=6026c8a3437308c621d94866d53ef947fec90d1f59e09bb64a6c3a412461ef6b
 export SAMPLES=$XFER/samples
 export P=$REPO/prover/prover_zisk/target/release/z6m_prover_zisk
 export DRV=$REPO/build_rollup/rollup/driver/z6m_rollup
@@ -299,8 +318,8 @@ export PATH=$WORK/zisk-$ZISK_VERSION/bin:$WORK/zisk-$ZISK_VERSION/cargo/bin:$HOM
 | Key tarballs and md5 (blake3) | `zisk-provingkey-1.4.0-alpha.tar.gz` 6,539,109,839 B md5 `6b5ab75f09097b697543d4176250181c`; `zisk-provingkey-pilfflonk-1.4.0-alpha.tar.gz` 4,671,900,811 B md5 `814debe1b47629b0172e67cd5c2c5c45`; `zisk-verifykey-1.4.0-alpha.tar.gz` md5 `846634ce08412f69e421433a6014745a` (table in `install_zisk_gpu.sh`) |
 | Key layout | `provingKey/zisk/vadcop_final/vadcop_final.verkey.{bin,json}` (rootC; the verify key tarball unpacks here), `provingKeySnark/final/provingKey/final/pilfflonk/pilfflonk.vkey.json` (pilfflonk verify key), leaf VK `cache/<Hash ID>_<keyhash>_4194304_blake3_2_2.verkey.bin`, recurser VK `recurser/provingKey/recurser/<id>/recurser_aggregator.verkey.bin` |
 | rootC | blake3 `0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d`, the pinned `getRootCVadcopFinal()`; limbs `[17146226293136250724,16833344589786796689,10321050178608571017,2095991909911874349]` |
-| `leafProgramVK` of the gated ELF | `0x3a2b72d7132979c1911c5e9263599f3a6451cab1f09e11d66fe4964777b33e83` (measured, box, proof words 3..6 of the real leaf proofs) |
-| `recurserVK` (`gnosis.toml`, gated ELF) | `0x4b33d3a609f831a420c676f9f83890b9b63e632b10aa62e22116494b2f2c5ec8` (measured, box, `aggregate -g` auto-setup) |
+| `leafProgramVK` of the multi-block ELF | `0x276e7b9a552759d729b2a92b8a1dbbc79d33cb8f19c831eaf1c0c6d601f9d0f6` (measured, box, MB S2; the single-block ELF had `0x3a2b72d7132979c1911c5e9263599f3a6451cab1f09e11d66fe4964777b33e83`) |
+| `recurserVK` (`gnosis.toml`, multi-block ELF) | `0x3ac9ab65b4e37a7c477a3535aaef50f7dce893d1995d365e07dd00407a0b6fc8` (measured, box, MB S2; the single-block ELF had `0x4b33d3a609f831a420c676f9f83890b9b63e632b10aa62e22116494b2f2c5ec8`) |
 | STARK proof file | Flat u64 LE words: `[0]` minimal, `[1]` n_publics = 69, `[2]` leaf flag (1 leaf, 0 fold), `[3..6]` programVK (fold: recurser VK), `[7..70]` the 64 user slots, then the proof; a leaf ends with a seed and `ZISKSEED`. Leaf 412,800 B, fold 412,760 B |
 | SNARK file | `ZISKPLNK` followed by the bincode `Proof` (pilfflonk), 520,750 to 520,858 B |
 | Calldata | `publicValues` 512 B (unchanged); `proofBytes` `abi.encode(bytes32[211])`, 6,752 B. The settlement contract takes `bytes` |
@@ -355,11 +374,11 @@ git -C $SRC bundle create $PACK/z6m.bundle $BRANCH
 git -C $SRC/third_party/evmone bundle create $PACK/evmone.bundle HEAD
 git -C $SRC bundle verify $PACK/z6m.bundle
 git -C $SRC/third_party/evmone bundle verify $PACK/evmone.bundle
-cp $BM/temp/runtime/gnosis/Z14/candidate/z6m_gnosis_leaf_zisk140_candidate.elf $PACK/leaf-69bcee2f.elf
+cp $BM/temp/runtime/gnosis/MB/wt/prover/guest_zisk/build-rollup/z6m_guest.elf $PACK/leaf-6026c8a3.elf
 cp $BM/temp/runtime/gnosis/M6P/data/in_49612127.bin $PACK/
 for n in $(seq 49612127 49612160); do rsync -a --exclude fetch/ $BM/temp/runtime/gnosis/G1/data/samples/$n $PACK/samples/; done
 cp $BM/rollup/scripts/install_zisk_gpu.sh $PACK/
-cd $PACK && sha256sum z6m.bundle evmone.bundle leaf-69bcee2f.elf in_49612127.bin install_zisk_gpu.sh > SHA256SUMS
+cd $PACK && sha256sum z6m.bundle evmone.bundle leaf-6026c8a3.elf in_49612127.bin install_zisk_gpu.sh > SHA256SUMS
 )
 ```
 
@@ -389,7 +408,7 @@ mkdir -p $OUT $TMPDIR
 | Submodule update | `Submodule path 'third_party/evmone': checked out '80f227e02c3577d87ae66aa741c86293155220f3'` |
 | Gitlink check (GPU box) | `evmone at gitlink` |
 | M6P check | `M6P backend and events present` |
-| ELF | `69bcee2f9e4b4d4b1b791f1f89251ce13719aa71f00532c7bb3754ce1cfeb21c  .../leaf-69bcee2f.elf` (the gated block-proof ELF, Z14 069fab081; replace both the file and `ELF_SHA` if Z14 gates a new ELF) |
+| ELF | `6026c8a3437308c621d94866d53ef947fec90d1f59e09bb64a6c3a412461ef6b  .../leaf-6026c8a3.elf` (the multi-block block-proof ELF; replace both the file and `ELF_SHA` for a new ELF) |
 
 | If it fails | Do |
 |---|---|
@@ -662,12 +681,12 @@ jq . $OUT/keys.json
 | Expected | Line |
 |---|---|
 | Stage | `staged .../elf/riscv64ima-zisk-zkvm-elf/release/z6m_gnosis_leaf`, then the ELF sha256, then `config OK` |
-| `leafProgramVK` | `0x3a2b72d7132979c1911c5e9263599f3a6451cab1f09e11d66fe4964777b33e83` for the gated ELF (measured, box) |
+| `leafProgramVK` | `0x276e7b9a552759d729b2a92b8a1dbbc79d33cb8f19c831eaf1c0c6d601f9d0f6` for the multi-block ELF (measured, box) |
 | `leafRootC` | `0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d`, no rootC warning |
-| `recurserVK` | `0x4b33d3a609f831a420c676f9f83890b9b63e632b10aa62e22116494b2f2c5ec8` for the gated ELF and `gnosis.toml` (measured, box) |
+| `recurserVK` | `0x3ac9ab65b4e37a7c477a3535aaef50f7dce893d1995d365e07dd00407a0b6fc8` for the multi-block ELF and `gnosis.toml` (measured, box) |
 | `zisk`, `hash`, `snark` | `"1.4.0-alpha"`, `"blake3"`, `"pilfflonk"` |
 | `pilfflonkVk` | sha256 of `$PKS/final/provingKey/final/pilfflonk/pilfflonk.vkey.json` |
-| `leafElfSha256` | `0x69bcee2f9e4b4d4b1b791f1f89251ce13719aa71f00532c7bb3754ce1cfeb21c` |
+| `leafElfSha256` | `0x6026c8a3437308c621d94866d53ef947fec90d1f59e09bb64a6c3a412461ef6b` |
 
 | If it fails | Do |
 |---|---|
@@ -1060,8 +1079,8 @@ The live loop can settle on Sepolia (chain id 11155111) instead of a local anvil
 | Item | Value |
 |---|---|
 | Chain entry | `rollup/live/settlement_chains.json` `sepolia`: chainId 11155111, RPC `https://ethereum-sepolia-rpc.publicnode.com`, explorer `https://sepolia.etherscan.io/tx/<hash>`. The code accepts only 11155111 and 31337 (local tests) and refuses every other id, 560048 included |
-| Leaf ELF | Gated block-proof ELF `69bcee2f9e4b4d4b1b791f1f89251ce13719aa71f00532c7bb3754ce1cfeb21c` (Z14 069fab081). The deployment pins it; a new ELF hash changes `leafProgramVK` and `recurserVK` and needs a one-command redeploy (`deploy_settlement.sh`) |
-| Keys of the gated ELF | `leafProgramVK` `0x3a2b72d7132979c1911c5e9263599f3a6451cab1f09e11d66fe4964777b33e83`, `leafRootC` `0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d`, `recurserVK` `0x4b33d3a609f831a420c676f9f83890b9b63e632b10aa62e22116494b2f2c5ec8` |
+| Leaf ELF | Multi-block block-proof ELF `6026c8a3437308c621d94866d53ef947fec90d1f59e09bb64a6c3a412461ef6b`. The deployment pins it; a new ELF hash changes `leafProgramVK` and `recurserVK` and needs a one-command redeploy (`deploy_settlement.sh`) |
+| Keys of the multi-block ELF | `leafProgramVK` `0x276e7b9a552759d729b2a92b8a1dbbc79d33cb8f19c831eaf1c0c6d601f9d0f6`, `leafRootC` `0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d`, `recurserVK` `0x3ac9ab65b4e37a7c477a3535aaef50f7dce893d1995d365e07dd00407a0b6fc8` |
 | Contracts | `ZiskVerifier` (blake3 pilfflonk, `contracts/lib/zisk-contracts/blake3`, pinned by `contracts/deps.lock`), `ZiskVerifierAdapter`, `GnosisRangeVerifier(chainId 100, leafProgramVK, leafRootC, recurserVK, adapter, poster, anchor)` |
 | Records | Every deploy appends to `docs/rollup/settlement_deployments.md` and to each `--record FILE`, with explorer links. Source is not submitted for explorer verification |
 | Gas (Sepolia `eth_estimateGas`, read only) | Deploy 36,708,543 + 2,119,058 + 4,683,715 |
@@ -1123,10 +1142,10 @@ At today's fees the three deploys cost about 2 gwei in total (43.5M gas at 47 we
 KEYFILE=<path to the poster key file, mode 600>
 $REPO/rollup/scripts/deploy_settlement.sh --chain sepolia --poster-key-file $KEYFILE \
   --poster 0xA3Cc6116991F3616008Ad1cCAeC53Ee64691F1C9 \
-  --leaf-elf-sha256 69bcee2f9e4b4d4b1b791f1f89251ce13719aa71f00532c7bb3754ce1cfeb21c \
-  --leaf-vk 0x3a2b72d7132979c1911c5e9263599f3a6451cab1f09e11d66fe4964777b33e83 \
+  --leaf-elf-sha256 6026c8a3437308c621d94866d53ef947fec90d1f59e09bb64a6c3a412461ef6b \
+  --leaf-vk 0x276e7b9a552759d729b2a92b8a1dbbc79d33cb8f19c831eaf1c0c6d601f9d0f6 \
   --leaf-root-c 0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d \
-  --recurser-vk 0x4b33d3a609f831a420c676f9f83890b9b63e632b10aa62e22116494b2f2c5ec8 \
+  --recurser-vk 0x3ac9ab65b4e37a7c477a3535aaef50f7dce893d1995d365e07dd00407a0b6fc8 \
   --zisk-version 1.4.0-alpha --hash-family blake3 \
   --anchor-block $ANCHOR --gnosis-rpc http://127.0.0.1:28545 \
   --out $OUT/sepolia_deployment.json --state-dir $STATE_DIR \
@@ -1222,7 +1241,7 @@ At start the loop checks the contract: code present, `chainId()` 100, `proofSyst
 | Keyed-hash residual risk | A block producer can grind `extraData` against the seed (`keyed_hash.md`) |
 | Licences | `ZiskVerifier.sol`, `IZiskVerifier.sol` AGPL-3.0, `PilfflonkVerifier.sol` MIT. Legal reading before publishing a deployment (`wrapper.md`) |
 | Pilfflonk key provenance | Release bucket key, md5 pinned in `install_zisk_gpu.sh`; ceremony not reviewed (`wrapper.md`) |
-| Leaf ELF | Gated block-proof ELF `69bcee2f` (Z14 069fab081); a later ELF changes `leafProgramVK` and `recurserVK` (rerun step 9) |
+| Leaf ELF | Multi-block block-proof ELF `6026c8a3`; a later ELF changes `leafProgramVK` and `recurserVK` (rerun step 9) |
 | Resident prover | Holds about 41.6 GB of GPU 0 while it runs; ZisK has no idle release, so the server stops it after the idle window. ZisK's own coordinator binds `0.0.0.0` in code and is not used |
 | Consensus | The contract proves execution, not consensus (`settlement.md`) |
 
