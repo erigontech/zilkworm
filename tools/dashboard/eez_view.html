@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>EEZ · zilkworm-node</title>
+<style>
+/* tokens and shell follow index.html */
+:root{
+  color-scheme:light;
+  --plane:#f6f6f6;--surface:#ffffff;--side:#fbfbfb;--ink:#191919;--ink2:#666666;--grid:#e7e7e7;--axis:#c2c2c2;
+  --ring:rgba(11,11,11,.10);--hover:rgba(11,11,11,.05);--active:rgba(11,11,11,.07);
+  --s1:#257de0;--s2:#f47230;--shade:#f1f1f1;--link:#1c66b8;
+  --good:#0aac23;--warning:#fbb315;--critical:#dc3c3d;--badtext:#c22f30;--goodtext:#006c10;
+  --warnwash:rgba(251,179,21,.10);--shadow:0 1px 2px rgba(0,0,0,.04);
+}
+@media (prefers-color-scheme:dark){
+  :root:where(:not([data-theme="light"])){
+    color-scheme:dark;
+    --plane:#0b0b0b;--surface:#191919;--side:#121212;--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;
+    --ring:rgba(255,255,255,.10);--hover:rgba(255,255,255,.05);--active:rgba(255,255,255,.08);
+    --s1:#338ced;--s2:#e76624;--shade:#222222;--link:#6fb0f5;--badtext:#eb6263;--goodtext:#53c556;--warnwash:rgba(251,179,21,.09);--shadow:none;
+  }
+}
+:root[data-theme="dark"]{
+  color-scheme:dark;
+  --plane:#0b0b0b;--surface:#191919;--side:#121212;--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;
+  --ring:rgba(255,255,255,.10);--hover:rgba(255,255,255,.05);--active:rgba(255,255,255,.08);
+  --s1:#338ced;--s2:#e76624;--shade:#222222;--link:#6fb0f5;--badtext:#eb6263;--goodtext:#53c556;--warnwash:rgba(251,179,21,.09);--shadow:none;
+}
+.logo-d{display:none}
+@media (prefers-color-scheme:dark){ :root:where(:not([data-theme="light"])) .logo-l{display:none} :root:where(:not([data-theme="light"])) .logo-d{display:block} }
+:root[data-theme="dark"] .logo-l{display:none} :root[data-theme="dark"] .logo-d{display:block}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--plane);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.hidden{display:none!important}
+a{color:var(--link)}
+.lbl{font-size:13.5px;font-weight:500;color:var(--ink2)}
+.val{font-weight:600;letter-spacing:-.01em;line-height:1.15;white-space:nowrap}
+.val small{font-weight:500;color:var(--ink2);letter-spacing:0;margin-left:4px}
+.v-xl{font-size:53px;letter-spacing:-.025em;line-height:1.05}.v-xl small{font-size:18px}
+.v-md{font-size:23px}.v-md small{font-size:14px}
+.foot{font-size:13px;color:var(--ink2);margin-top:3px}
+
+.top{position:sticky;top:0;z-index:5;background:var(--side);border-bottom:1px solid var(--ring);display:flex;flex-wrap:wrap;align-items:center;gap:8px 22px;padding:9px 24px}
+.brand{display:flex;flex-direction:column;align-items:flex-start;gap:3px;text-decoration:none;color:inherit;min-width:0}
+.brand img{height:30px;width:auto}
+.ver{font-size:12.5px;line-height:1.2;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:320px}
+.net{font-size:13px;font-weight:600;color:var(--ink2);border:1px solid var(--ring);border-radius:999px;padding:1px 9px;align-self:center}
+.net:empty{display:none}
+nav{display:flex;gap:2px}
+nav a{display:flex;align-items:center;gap:8px;padding:7px 12px;border-radius:8px;color:var(--ink2);text-decoration:none;font-weight:500}
+nav a svg{width:16px;height:16px;flex:none}
+nav a:hover{background:var(--hover);color:var(--ink)}
+nav a[aria-current="page"]{background:var(--active);color:var(--ink);font-weight:600}
+.topend{margin-left:auto;display:flex;align-items:center;gap:12px}
+.small{font-size:13px;color:var(--ink2)}
+.iconbtn{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;border-radius:8px;border:1px solid var(--ring);background:var(--surface);color:var(--ink2);font:inherit;font-size:13.5px;cursor:pointer;text-decoration:none;white-space:nowrap}
+.iconbtn:hover{background:var(--hover);color:var(--ink)}
+.iconbtn svg{width:15px;height:15px}
+@media (max-width:600px){
+  .top{padding:8px 12px;gap:8px 12px}
+  .topend .small{display:none}
+  nav{order:3;flex-basis:100%}
+  nav a{flex:1;justify-content:center}
+  .ver{max-width:200px}
+}
+.content{padding:20px 24px 40px;min-width:0;transition:opacity .2s;max-width:1640px;margin:0 auto}
+body.stale .content{opacity:.55}
+.head{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;margin-bottom:14px}
+.head h1{font-size:21px;margin:0;letter-spacing:-.01em}
+.grow{flex:1}
+@media (max-width:600px){.content{padding:14px 12px 32px}}
+.seg{display:inline-flex;padding:2px;border-radius:9px;background:var(--surface);border:1px solid var(--ring);flex-wrap:wrap}
+.seg button{border:0;background:none;color:var(--ink2);font:inherit;font-size:13.5px;padding:5px 12px;border-radius:7px;cursor:pointer}
+.seg button[aria-pressed="true"]{background:var(--plane);color:var(--ink);font-weight:600;box-shadow:0 0 0 1px var(--ring)}
+.seg button:hover{color:var(--ink)}
+.card{background:var(--surface);border:1px solid var(--ring);border-radius:14px;padding:16px 18px;min-width:0;box-shadow:var(--shadow);container-type:inline-size}
+.cardhead{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px;margin-bottom:12px}
+.cardhead h2{font-size:15.5px;font-weight:650;margin:0}
+.cardhead .sub{font-size:13.5px;color:var(--ink2)}
+.cardhead .tools{margin-left:auto;display:flex;align-items:center;gap:14px}
+.status{display:inline-flex;align-items:center;gap:8px}
+.status svg{width:18px;height:18px;flex:none}
+.tag{display:inline-block;font-size:11.5px;font-weight:700;letter-spacing:.04em;padding:0 5px;border-radius:4px;color:var(--ink2);background:var(--hover);vertical-align:1px}
+svg text{font:12px system-ui,-apple-system,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums}
+
+/* hero: four tiles */
+.hero{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px 0;margin-bottom:14px}
+.hero>div{padding:0 22px;min-width:0}
+.hero>div:first-child{padding-left:0}
+.hero>div+div{border-left:1px solid var(--grid)}
+.hero .val{margin:6px 0 2px}
+.hero .foot{overflow-wrap:anywhere}
+@container (max-width:900px){ .hero{grid-template-columns:repeat(2,minmax(0,1fr))} .hero>div:nth-child(3){border-left:0;padding-left:0} }
+@container (max-width:460px){ .hero{grid-template-columns:minmax(0,1fr)} .hero>div{border-left:0!important;padding:0!important} .hero>div+div{border-top:1px solid var(--grid)!important;padding-top:14px!important} .v-xl{font-size:44px} }
+
+.strip{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 16px;background:linear-gradient(var(--warnwash),var(--warnwash)),var(--surface);border:1px solid var(--ring);border-radius:12px;padding:9px 16px;margin-bottom:14px;box-shadow:inset 4px 0 0 var(--warning);font-size:14px}
+.strip b{font-weight:650}
+.strip .status{align-self:center}
+.strip span.i{color:var(--ink2)}
+
+/* main grid: provers left, range proofs right on wide screens */
+.pgrid{display:grid;gap:14px;grid-template-columns:minmax(0,1fr);align-items:start}
+.rcard{display:flex;flex-direction:column}
+.rcard .tablewrap{max-height:440px}
+@media (min-width:1280px){ .pgrid{grid-template-columns:minmax(0,7fr) minmax(0,5fr);align-items:stretch} .rcard{position:relative;min-height:360px} .rcard .tablewrap{position:absolute;inset:62px 18px 12px;max-height:none} }
+
+/* provers: facts beside each chart lane */
+.lane{display:grid;grid-template-columns:230px minmax(0,1fr);gap:8px 18px;padding:12px 0;border-top:1px solid var(--grid)}
+.lane:first-of-type{border-top:0;padding-top:2px}
+@container (max-width:620px){ .lane{grid-template-columns:minmax(0,1fr)} }
+.pname{display:flex;align-items:center;gap:8px;font-weight:650;font-size:15.5px}
+.key{width:14px;height:3px;border-radius:2px;flex:none}
+.pstate{margin-left:auto;font-size:13px;font-weight:500;color:var(--ink2);display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.pstate svg{width:13px;height:13px}
+.facts .val{margin:6px 0 2px}
+.facts .foot{line-height:1.5}
+svg.lanec{display:block;width:100%;overflow:visible;outline:none}
+svg.lanec:focus-visible{box-shadow:0 0 0 2px var(--s1);border-radius:6px}
+.legend{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:13px;color:var(--ink2)}
+.legend span{display:inline-flex;align-items:center;gap:6px}
+.lk{width:14px;height:2px;border-radius:2px;background:var(--ink2)}
+.lk.fat{height:5px;border-radius:3px}
+.mockline{font-size:13px;color:var(--ink2);border-top:1px solid var(--grid);padding-top:10px;margin-top:2px}
+
+/* tables */
+.tablewrap{overflow:auto;max-height:560px}
+table{width:100%;border-collapse:collapse;font-size:13.5px}
+th,td{padding:7px 10px;text-align:right;white-space:nowrap;border-bottom:1px solid var(--grid);font-variant-numeric:tabular-nums}
+th{font-weight:500;color:var(--ink2);position:sticky;top:0;background:var(--surface);z-index:1}
+th:first-child,td:first-child,.l{text-align:left}
+th[title]{text-decoration:underline dotted var(--axis);text-underline-offset:3px;cursor:help}
+tr.rg{cursor:pointer}
+tr.rg:hover td{background:var(--hover)}
+tr.rg td:first-child::before{content:"▸";display:inline-block;width:14px;color:var(--ink2)}
+tr.rg.open td:first-child::before{content:"▾"}
+tr.muted td{color:var(--ink2)}
+tr.sub td{background:var(--plane);padding:0}
+tr.sub table{font-size:13px}
+tr.sub th{background:var(--plane)}
+tr.sub td td,tr.sub th{padding:5px 10px 5px 24px}
+.chk{display:inline-flex;align-items:center;gap:5px}
+.chk svg{width:13px;height:13px}
+.mut{color:var(--ink2)}
+@container (max-width:560px){ .rcard .tablewrap>table>thead th:nth-child(2),.rcard tr.rg td:nth-child(2){display:none} }
+.more{display:flex;justify-content:center;padding:10px}
+
+details.about{margin-top:14px;font-size:13.5px;color:var(--ink2)}
+details.about summary{cursor:pointer;width:max-content;padding:4px 0}
+details.about ul{margin:6px 0 0;padding-left:20px;max-width:900px}
+details.about li{margin:3px 0}
+
+.kvg{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px 22px}
+.kvg .v{font-weight:600;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.kvg .v.mono{font-weight:500;font-size:13px}
+.blockgrid{display:grid;gap:14px}
+
+.tooltip{position:fixed;z-index:10;pointer-events:none;min-width:190px;background:var(--surface);color:var(--ink);border:1px solid var(--ring);border-radius:10px;padding:8px 10px;font-size:13.5px;box-shadow:0 6px 24px rgba(0,0,0,.14);display:none}
+.tooltip .th{color:var(--ink2);margin-bottom:4px}
+.tooltip .tr{display:flex;align-items:center;gap:8px;line-height:1.7}
+.tooltip .tr b{font-weight:650;font-variant-numeric:tabular-nums}
+.tooltip .tr span.k{width:12px;height:2px;border-radius:2px;flex:none}
+.tooltip .tr span.l{color:var(--ink2)}
+.empty{padding:26px 10px;color:var(--ink2);text-align:center;font-size:14px}
+</style>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/" aria-label="zilkworm-node overview"><img class="logo-l" src="/zilkworm-logo.svg" alt="Zilkworm" width="107" height="30"><img class="logo-d" src="/zilkworm-logo-white.svg" alt="Zilkworm" width="107" height="30"><span id="version" class="ver"></span></a>
+  <span id="network" class="net"></span>
+  <nav aria-label="Sections">
+    <a href="/#overview"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="1.5" width="5.5" height="5.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="9" y="1.5" width="5.5" height="5.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="1.5" y="9" width="5.5" height="5.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="9" y="9" width="5.5" height="5.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>Overview</a>
+    <a href="/#logs"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3.5h12M2 6.5h9M2 9.5h12M2 12.5h7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>Logs</a>
+    <a href="/proving"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8l5 2v4c0 3-2.2 5.2-5 6.4C5.2 13 3 10.8 3 7.8v-4zM5.8 8l1.6 1.6 3-3.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>Proving</a>
+    <a href="/eez" aria-current="page"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 11l3-4 3 2 3-5 3 3M2 14h12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>EEZ</a>
+  </nav>
+  <div class="topend">
+    <span id="updated" class="small"></span>
+    <button id="theme" class="iconbtn" type="button"></button>
+  </div>
+</header>
+<main class="content">
+  <div class="head"><h1>EEZ</h1><span class="small">batches of the Rollup0 devnet re-executed by the Zilkworm guest program in the ZisK emulator</span></div>
+  <section class="card" style="margin-bottom:14px">
+    <div class="cardhead"><h2>Shadow run</h2><span class="sub" id="sSub"></span></div>
+    <div class="hero">
+      <div><div class="lbl">Batches</div><div class="val v-xl" id="sTotal">–</div><div class="foot">settled by the signer, re-executed without a ZisK proof</div></div>
+      <div><div class="lbl">Match</div><div class="val v-md status" id="sMatch">–</div><div class="foot">same digest as the signer settled</div></div>
+      <div><div class="lbl">Out of scope</div><div class="val v-md" id="sOos">–</div><div class="foot" id="sOosF"></div></div>
+      <div><div class="lbl">Mismatch</div><div class="val v-md status" id="sBad">–</div><div class="foot">any other result</div></div>
+    </div>
+    <div class="tablewrap" style="max-height:340px" id="sRows"></div>
+  </section>
+  <section class="card">
+    <div class="cardhead"><h2>Settled with real proofs</h2><span class="sub" id="oSub"></span></div>
+    <div class="tablewrap" style="max-height:none" id="oRows"></div>
+  </section>
+  <details class="about">
+    <summary>About these numbers</summary>
+    <ul>
+      <li>Shadow run: each batch the signer settled on the devnet is re-executed by the guest program in the emulator and its digest is compared with the settled one. No proof is made.</li>
+      <li>Out of scope: batches the guest program does not cover, for example more than 64 blocks.</li>
+      <li>Real proofs: batches settled on the devnet with a range proof over block proofs. Finalize is the wall time from the emulator run to the proof the settlement contract accepts.</li>
+    </ul>
+  </details>
+</main>
+
+<script>
+"use strict";
+const NS = "http://www.w3.org/2000/svg";
+const $ = id => document.getElementById(id);
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const store = {get(k){try{return localStorage.getItem(k)}catch(e){return null}}, set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
+function h(tag, attrs, ...kids){
+  const e = document.createElement(tag);
+  for (const k in (attrs||{})) { if (attrs[k] == null) continue; if (k === "class") e.className = attrs[k]; else if (k === "style") e.style.cssText = attrs[k]; else e.setAttribute(k, attrs[k]); }
+  for (const c of kids.flat()) if (c != null && c !== false) e.append(c);
+  return e;
+}
+function s(tag, attrs, parent){ const e = document.createElementNS(NS, tag); for (const k in (attrs||{})) e.setAttribute(k, attrs[k]); if (parent) parent.appendChild(e); return e; }
+function clear(e){ while (e.firstChild) e.removeChild(e.firstChild); return e; }
+const ICON = {
+  good: '<circle cx="8" cy="8" r="7" fill="var(--good)"/><path d="M4.8 8.2l2.1 2.1 4.3-4.6" stroke="#fff" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
+  warning: '<circle cx="8" cy="8" r="7" fill="var(--warning)"/><path d="M8 4.3v4.4" stroke="#0b0b0b" stroke-width="1.8" stroke-linecap="round"/><circle cx="8" cy="11.3" r="1" fill="#0b0b0b"/>',
+  critical: '<circle cx="8" cy="8" r="7" fill="var(--critical)"/><path d="M5.5 5.5l5 5M10.5 5.5l-5 5" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/>',
+  idle: '<circle cx="8" cy="8" r="6.2" fill="none" stroke="var(--axis)" stroke-width="1.6"/>'
+};
+function icon(kind){ const e = s("svg", {viewBox:"0 0 16 16", "aria-hidden":"true"}); e.innerHTML = ICON[kind]; return e; }
+
+const int = v => v == null ? "–" : Number(v).toLocaleString();
+const fmt = (v, d=1) => v == null || isNaN(v) ? "–" : Number(v).toLocaleString(undefined, {minimumFractionDigits:d, maximumFractionDigits:d});
+function secs(ms){ if (ms == null) return "not available"; const sec = ms/1000; if (sec < 59.5) return fmt(sec, sec < 9.95 ? 1 : 0) + " s";
+  const m = Math.floor(sec/60), r = Math.round(sec%60); return m < 60 ? `${m} m ${r} s` : `${Math.floor(m/60)} h ${m%60} m`; }
+function ago(sec){ if (sec == null) return "not available"; sec = Math.max(0, sec);
+  return sec < 60 ? `${Math.round(sec)} s ago` : sec < 3600 ? `${Math.round(sec/60)} min ago` : sec < 172800 ? `${Math.round(sec/3600)} h ago` : `${Math.round(sec/86400)} days ago`; }
+function range(a, b){ if (a === b) return int(a); const A = int(a), B = int(b); let i = 0;
+  while (i < A.length && A[i] === B[i]) i++; while (i > 0 && /\d/.test(B[i-1]) && i < B.length && /\d/.test(B[i])) i--;
+  return A + "–" + (A.length === B.length && i > 0 ? B.slice(i) : B); }
+const CHECK = {match:["good","public values match"], unavailable:["idle","block hash matches; public values not available"], mismatch:["critical","MISMATCH"], pending:["idle","checking"], superseded:["idle","superseded (reorg)"]};
+function check(c){ const [k, t] = CHECK[c] || ["idle", c || "not available"]; return h("span", {class:"chk"}, icon(k), t); }
+const blockLink = n => h("a", {href:`/proving/block/${n}`}, int(n));
+const WLBL = {"24h":"last 24 h", "7d":"last 7 days", "30d":"last 30 days", "all":"all time"};
+
+// theme: shared with the node view
+const THEMES = ["auto","light","dark"];
+const urlTheme = new URLSearchParams(location.search).get("theme");
+let theme = THEMES.includes(urlTheme) ? urlTheme : store.get("zdash.theme") || "auto";
+function applyTheme(t){
+  if (t === "auto") document.documentElement.removeAttribute("data-theme"); else document.documentElement.setAttribute("data-theme", t);
+  const b = clear($("theme")), ic = s("svg", {viewBox:"0 0 16 16", "aria-hidden":"true"});
+  ic.innerHTML = t === "dark" ? '<path d="M13 9.5A5.5 5.5 0 016.5 3a5.5 5.5 0 106.5 6.5z" fill="currentColor"/>'
+    : t === "light" ? '<circle cx="8" cy="8" r="3" fill="currentColor"/><g stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1"/></g>'
+    : '<circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 2a6 6 0 010 12z" fill="currentColor"/>';
+  b.append(ic, t === "auto" ? "Auto theme" : t === "light" ? "Light" : "Dark");
+  if (P) render();
+}
+$("theme").onclick = () => { theme = THEMES[(THEMES.indexOf(theme)+1) % 3]; store.set("zdash.theme", theme); applyTheme(theme); };
+
+let P = null, lastOk = 0;
+function chrome(d){
+  $("network").textContent = d.network || "";
+  if (d.version){ $("version").textContent = d.version; $("version").title = d.version; }
+}
+
+
+function chrome(d){ $("network").textContent = d.network || ""; }
+const short = x => x ? x.slice(0, 10) + "…" + x.slice(-6) : "not available";
+function render(){
+  const s = P.shadow, o = P.onchain;
+  $("sTotal").textContent = int(s.total);
+  clear($("sMatch")).append(icon("good"), int(s.match));
+  $("sOos").textContent = int(s.out_of_scope);
+  clear($("sBad")).append(icon(s.mismatch ? "critical" : "good"), int(s.mismatch));
+  $("sSub").textContent = s.error || "";
+  const st = r => r.status === "match" ? h("span", {class:"chk"}, icon("good"), "match") : r.status === "out_of_scope" ? h("span", {class:"mut"}, "out of scope" + (r.reason ? ": " + r.reason : "")) : h("span", {class:"chk"}, icon("critical"), r.status || "unknown");
+  clear($("sRows")).append(s.items.length ? h("table", null, h("thead", null, h("tr", null, h("th", null, "L1 block"), h("th", {class:"l"}, "Window"), h("th", null, "Blocks"), h("th", null, "Txs"), h("th", {class:"l"}, "Result"), h("th", null, "Emulator ms"))),
+    h("tbody", null, s.items.map(r => h("tr", null, h("td", null, int(r.l1_block)), h("td", {class:"l"}, r.window || "–"), h("td", null, int(r.blocks)), h("td", null, int(r.txs)), h("td", {class:"l"}, st(r)), h("td", null, int(r.emu_ms)))))) : h("div", {class:"empty"}, s.error || "No shadow batches yet."));
+  $("oSub").textContent = o.error ? o.error : `${o.real.length} real, ${o.settled} settled and ${o.reverted} reverted of ${o.total} sent`;
+  clear($("oRows")).append(o.real.length ? h("table", null, h("thead", null, h("tr", null, h("th", {class:"l"}, "Window"), h("th", null, "Blocks"), h("th", null, "Txs"), h("th", {title:"emulator run to the proof the contract accepts"}, "Finalize"), h("th", null, "Prove"), h("th", null, "Wrap"), h("th", null, "Gas"), h("th", {class:"l"}, "Settle tx"))),
+    h("tbody", null, o.real.map(r => h("tr", null, h("td", {class:"l"}, r.window), h("td", null, int(r.blocks)), h("td", null, int(r.txs)), h("td", null, secs(r.finalize_ms)), h("td", null, secs(r.prove_ms)), h("td", null, secs(r.wrap_ms)), h("td", null, int(r.gas_used)), h("td", {class:"l mono", title:r.l1_tx}, short(r.l1_tx)))))) : h("div", {class:"empty"}, o.error || "No batches settled with real proofs yet."));
+}
+async function tick(){
+  try {
+    const r = await fetch("/api/eez", {cache:"no-store"});
+    if (!r.ok) throw new Error(r.status);
+    const d = await r.json(); chrome(d); P = d; lastOk = Date.now(); document.body.classList.remove("stale"); render();
+  } catch (e) { document.body.classList.add("stale"); $("updated").textContent = "EEZ data not reachable"; }
+}
+applyTheme(theme); tick(); setInterval(tick, 15000);
+setInterval(() => { if (lastOk) $("updated").textContent = `Updated ${ago((Date.now() - lastOk)/1000)}`; }, 1000);
+</script>
+</body>
+</html>

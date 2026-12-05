@@ -1,6 +1,6 @@
 # gno-proofs
 
-An Ethproofs-style tracker of block proofs for Gnosis mainnet (chain 100). One Python 3 process, standard library only: an indexer thread writes SQLite, `http.server` serves one static page and a read-only JSON API.
+An Ethproofs-style tracker of block proofs for Gnosis mainnet (chain 100). One Python 3 process, standard library only: an indexer thread writes SQLite, `http.server` redirects its pages to the dashboard (config `dashboard_port`, default 8590) and serves a read-only JSON API.
 
 ## Run
 

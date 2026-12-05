@@ -560,11 +560,13 @@ def make_handler(cfg, api):
                 except OSError:
                     return self.deny(404)
             if PAGES.match(u.path):
-                try:
-                    with open(os.path.join(HERE, "site", "index.html"), "rb") as f:
-                        return self.send(f.read(), "text/html; charset=utf-8")
-                except OSError:
-                    return self.deny(404)
+                host = host_of(self.headers.get("Host"))
+                m = re.match(r"^/block/(\d+)$", u.path)
+                to = "/eez" if u.path == "/eez" else f"/proving/block/{m.group(1)}" if m else "/proving"
+                self.send_response(302)
+                self.send_header("Location", f"http://{host}:{cfg.get('dashboard_port', 8590)}{to}")
+                self.send_header("Content-Length", "0")
+                return self.end_headers()
             return self.deny(404)
 
         def other(self):

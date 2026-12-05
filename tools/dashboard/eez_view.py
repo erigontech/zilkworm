@@ -1,0 +1,69 @@
+"""EEZ view for node_dashboard.py (--view): B1 shadow totals and real-proof batches settled on the devnet."""
+import json, os, re, threading, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ICON = "M2 11l3-4 3 2 3-5 3 3M2 14h12"
+PAGE = re.compile(r"^/eez/?$")
+KEEP = ("l1_block", "l1_tx", "window", "blocks", "txs", "status", "reason", "emu_steps", "emu_ms", "calldata_bytes")
+ONCHAIN = ("l1_tx", "l1_block", "window", "blocks", "txs", "proofs", "emu_ms", "finalize_ms", "prove_ms", "wrap_ms", "gas_used")
+
+
+class Jsonl:
+    def __init__(self, path):
+        self.path, self.sig, self.rows, self.err, self.lock = path, None, [], None, threading.Lock()
+
+    def get(self):
+        if not self.path:
+            return [], "not configured"
+        with self.lock:
+            try:
+                st = os.stat(self.path)
+                sig = (st.st_mtime_ns, st.st_size)
+                if sig != self.sig:
+                    rows = []
+                    with open(self.path) as f:
+                        for ln in f:
+                            if ln.strip():
+                                try:
+                                    r = json.loads(ln)
+                                except ValueError:
+                                    continue
+                                if isinstance(r, dict):
+                                    rows.append(r)
+                    self.rows, self.sig, self.err = rows, sig, None
+            except OSError as e:
+                self.rows, self.sig, self.err = [], None, "cannot read file: " + type(e).__name__
+            return self.rows, self.err
+
+
+class View:
+    def __init__(self, cfg, feed, status):
+        o = cfg.get("view_opts", {})
+        self.cfg, self.shadow, self.onchain = cfg, Jsonl(o.get("eez_shadow")), Jsonl(o.get("eez_onchain"))
+        self.nav = [dict(href="/eez", label="EEZ", icon=ICON)]
+
+    def model(self):
+        rows, err = self.shadow.get()
+        counts = {}
+        for r in rows:
+            counts[r.get("status")] = counts.get(r.get("status"), 0) + 1
+        ok, oos = counts.get("match", 0), counts.get("out_of_scope", 0)
+        items = [{k: r.get(k) for k in KEEP} for r in rows[::-1][:60]]
+        orows, oerr = self.onchain.get()
+        real = [{k: r.get(k) for k in ONCHAIN} for r in orows if r.get("settled") and r.get("zilkworm_proof")]
+        return dict(shadow=dict(error=err, total=len(rows), match=ok, out_of_scope=oos, mismatch=len(rows) - ok - oos, items=items),
+                    onchain=dict(error=oerr, total=len(orows), settled=sum(1 for r in orows if r.get("settled")),
+                                 reverted=sum(1 for r in orows if r.get("settled") is False), real=real[::-1]),
+                    now=time.time(), network=self.cfg.get("network"))
+
+    def get(self, path, qs):
+        if PAGE.match(path):
+            with open(os.path.join(HERE, "eez_view.html"), "rb") as f:
+                return f.read(), "text/html; charset=utf-8"
+        if path == "/api/eez":
+            return json.dumps(self.model()).encode(), "application/json"
+        return None
+
+
+def view(cfg, feed, status):
+    return View(cfg, feed, status)

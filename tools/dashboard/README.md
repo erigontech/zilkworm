@@ -55,6 +55,8 @@ It reads the gno-proofs tracker API (`gnoproofs/server.py`) every 15 s and the n
 
 `redirect.py` keeps an old address answering by redirecting it, e.g. `redirect.py --bind 127.0.0.1 --port 8591 --to-port 8590 --to-path /proving`.
 
+`eez_view.py` adds an EEZ tab (`--view tools/dashboard/eez_view.py --view-opt eez_shadow=<b1 shadow jsonl> --view-opt eez_onchain=<real-proof batches jsonl>`): shadow totals and the batches settled with real proofs.
+
 Tests: `python3 -m unittest test_proving_view` in `tools/dashboard`.
 
 ## Proving dashboard (operator page, superseded by the Proving tab)
