@@ -303,6 +303,10 @@ std::chrono::milliseconds FillWarm::rate_wait_(uint64_t bytes,
         } else {  // slices: a stop or a payload cuts the wait short
             for (auto left = wait; left > std::chrono::milliseconds::zero() &&
                                    !stop_.load(std::memory_order_relaxed);) {
+                if (busy_now_()) {
+                    last_busy_ = now_();
+                    break;
+                }
                 const auto slice = std::min(left, std::chrono::milliseconds(50));
                 std::this_thread::sleep_for(slice);
                 left -= slice;

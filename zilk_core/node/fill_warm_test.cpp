@@ -338,7 +338,7 @@ TEST_CASE("fillwarm --fill-warm-max-gib stops the fill, the ranked codes first",
     std::vector<evmc::bytes32> seen;
     f.on_touch_for_test = [&](const evmc::bytes32& h) { seen.push_back(h); };
     CHECK(f.fill_some(8) == 2);
-    CHECK(seen == std::vector<evmc::bytes32>{word(2), word(3)});  // the recorded code first, then the table
+    CHECK(seen == std::vector<evmc::bytes32>{word(2), word(1)});  // the recorded code first, then the table's first
     CHECK(f.fill_some(8) == 0);  // the budget is spent: done until restart
     CHECK(f.json().find("\"budget_left_mib\":0") != std::string::npos);
     f.stop();
