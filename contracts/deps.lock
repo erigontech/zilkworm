@@ -9,3 +9,6 @@ zisk-contracts/poseidon1/ZiskVerifier.sol	https://raw.githubusercontent.com/0xPo
 zisk-contracts/poseidon1/IZiskVerifier.sol	https://raw.githubusercontent.com/0xPolygonHermez/zisk/{zisk_ref}/zisk-contracts/poseidon1/IZiskVerifier.sol	db7c383dca4c9c34f6ab75ffda1f3b61492e2f938e68552f0b283aea682ff280	AGPL-3.0
 zisk-contracts/poseidon1/PilfflonkVerifier.sol	https://raw.githubusercontent.com/0xPolygonHermez/zisk/{zisk_ref}/zisk-contracts/poseidon1/PilfflonkVerifier.sol	13a14c51355acc520ace141112bb6b97b42f8e6db6490a2f85173bfdce85646a	MIT OR Apache-2.0
 zisk-contracts/test/blake3_pilfflonk.bin	https://raw.githubusercontent.com/0xPolygonHermez/zisk/{zisk_ref}/zisk-contracts/test/blake3_pilfflonk.bin	002e1c53bd52a05f733835d10d12b7506e215e33e9be08e4d5c210245596ad8b	AGPL-3.0 (data)
+# Vendored, not fetched: src/eez/IProofSystem.sol = eez-core-protocol@f1535a3d src/interfaces/IProofSystem.sol (MIT, SPDX header kept),
+# sha256 1c460f8e7314b5382d54ac6daf323ca562c7127e34ee06a0e6350fb9668a87f9, only change: pragma 0.8.34 -> ^0.8.20.
+# Byte-identical at eez-rollup0's gitlink 143d87e6. Reason: the EEZ tree pins solc =0.8.34, this project 0.8.20.
