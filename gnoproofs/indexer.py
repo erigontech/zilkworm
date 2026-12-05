@@ -2,6 +2,7 @@
 import datetime
 import json
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -220,7 +221,10 @@ class Indexer:
     def incident(self, db, key, typ, prover, bfrom, bto, detail, at, status="open"):
         db.execute("""INSERT INTO incident(key,type,prover_id,block_from,block_to,status,opened_at,resolved_at,detail)
                       VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET block_to=excluded.block_to,
-                      detail=excluded.detail""",
+                      detail=excluded.detail, resolved_at=CASE WHEN incident.status='resolved' AND excluded.status='open'
+                      AND incident.type='publics_mismatch' THEN NULL ELSE incident.resolved_at END,
+                      status=CASE WHEN incident.status='resolved' AND excluded.status='open'
+                      AND incident.type='publics_mismatch' THEN 'open' ELSE incident.status END""",
                    (key, typ, prover, bfrom, bto, status, at, at if status == "resolved" else None, detail))
 
     def resolve(self, db, where, args, at):
@@ -701,7 +705,10 @@ class Indexer:
                 except ValueError as ex:
                     pv, fails = None, [str(ex)]
                 if pv:
-                    parent = blocks(first - 1)
+                    parent, fb = blocks(first - 1), blocks(first)
+                    if parent and fb and parent["hash"] != fb["parent_hash"]:
+                        db.execute("UPDATE block SET fetched_at=NULL WHERE number=?", (first - 1,))
+                        continue
                     exp = [("schema", pv["schemaOk"], True), ("chainId", pv["chainId"], self.chain_id),
                            ("terminalNumber", pv["terminalNumber"], last), ("anchorNumber", pv["anchorNumber"], first - 1),
                            ("terminalHash (block hash)", pv["terminalHash"], lb["hash"]),
@@ -787,6 +794,22 @@ class Indexer:
                               s["anchor_number"] + 1, s["terminal_number"],
                               f"settled terminal hash or state root differs from {self.ref}", now)
 
+    # an incident on a block hash that is not canonical is closed as reorged
+    def reorg_sweep(self, db, now):
+        head = self.state.get("erigon_head") or 0
+        for r in db.execute("SELECT id, key, detail FROM incident WHERE status='open' AND "
+                            "type IN ('publics_mismatch','prover_verify_failed')").fetchall():
+            m = re.match(r"^(?:publics_mismatch|prover_verify_failed):[^:]+:(\d+):(0x[0-9a-f]{64})$", r["key"])
+            if not m:
+                continue
+            n, h = int(m.group(1)), m.group(2)
+            b = db.execute("SELECT hash FROM block WHERE number=? AND fetched_at IS NOT NULL", (n,)).fetchone()
+            nx = db.execute("SELECT parent_hash FROM block WHERE number=? AND fetched_at IS NOT NULL", (n + 1,)).fetchone()
+            if not b or not nx or b["hash"] == h or nx["parent_hash"] != b["hash"] or head - n < 8:
+                continue
+            db.execute("UPDATE incident SET status='reorged', resolved_at=?, detail=? WHERE id=?",
+                       (now, f"{r['detail']} (block hash {h} is not canonical: {self.ref} has {b['hash']})", r["id"]))
+
     # missed blocks per prover: no proof GRACE_S after the block timestamp
     def missed(self, db, now):
         keys = set()
@@ -825,7 +848,7 @@ class Indexer:
                       ("store:" + s["prover"], lambda s=s: self.scan_store(db, s))]
         steps += [("blocks", lambda: self.fetch_blocks(db, t0)), ("anvil", lambda: self.read_anvil(db)),
                   ("sepolia", lambda: self.read_settle_chains(db)), ("segments", lambda: self.segments(db)),
-                  ("check", lambda: self.check(db, t0)), ("missed", lambda: self.missed(db, t0))]
+                  ("check", lambda: self.check(db, t0)), ("reorg", lambda: self.reorg_sweep(db, t0)), ("missed", lambda: self.missed(db, t0))]
         try:
             for name, fn in steps:
                 try:

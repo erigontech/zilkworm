@@ -40,3 +40,13 @@ All GET, JSON.
 Pages: `/`, `/block/<n>`, `/provers`, `/prover/<id>`, `/settlement`, `/eez`, `/incidents`, `/method`.
 
 The page loads the shared stylesheet and script from `/ui/ui.css` and `/ui/ui.js`, served from `tools/dashboard/ui/`.
+
+## Incidents
+
+| Status | Meaning |
+|---|---|
+| `open` | Counted on the dashboards and by `z6m_incidents_open` |
+| `resolved` | Cleared by the tracker, or by an operator with `gnoproofs/resolve.py` (reason kept in `detail`) |
+| `reorged` | `publics_mismatch` or `prover_verify_failed` on a block hash that is not canonical (the next block links to the canonical hash, 8 or more blocks behind the head); kept in history, never counted as open |
+
+`python3 -I gnoproofs/resolve.py --config <config.json> --list` lists open incidents; `--id N --reason TEXT` closes one (`missed_blocks` also records a skipped span; `--recheck` re-verifies a `publics_mismatch` proof against a re-fetched parent block). Local CLI on the database, no API write path.
