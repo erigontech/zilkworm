@@ -2536,7 +2536,7 @@ TEST_CASE("--fixed-off-path on and random land the same store, witnesses and BAL
             {
                 auto rt = r.db->begin_read();
                 REQUIRE(rt.has_value());
-                for (const auto& b : chain) bals += r.db->get_bal(*rt, b.header.number).has_value() ? 1 : 0;
+                for (const auto& b : chain) bals += r.db->get_bal(*rt, b.header.number).has_value() ? 1u : 0u;
             }
             CHECK(bals == chain.size());  // the digest below covers the rows
             digest[arm] = store_digest(*r.db, /*with_stats=*/false);
