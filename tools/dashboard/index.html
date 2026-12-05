@@ -433,11 +433,11 @@ $("tableToggle").onclick = () => { tableView = !tableView; $("tableToggle").setA
   $("tableToggle").textContent = tableView ? "Chart" : "Table"; $("charts").classList.toggle("hidden", tableView); $("perTable").classList.toggle("hidden", !tableView); if (S) render(); };
 
 function rows(){
-  // throughput: running sum(gas) / sum(time) over the last ROLL live blocks
+  // sync = catching up (grey, not plotted); follow = in sync and past post-stall warm-up (averages); roll = sum(gas)/sum(time) over the last ROLL in-sync blocks
   const ROLL = 20, win = []; let g = 0, t = 0;
   return (S.series || []).slice(-N).map(p => {
-    const r = {block:p[0], pay:p[1], lag:p[2]/1000, gas:p[3], txs:p[4], follow:p[2] < 12000 && !p[5], warm:!!p[5], roll:null, flt:p[6] ?? null, rd:p[7] ?? null};
-    if (r.follow){ win.push(r); g += r.gas; t += r.pay; if (win.length > ROLL){ const o = win.shift(); g -= o.gas; t -= o.pay; } }
+    const r = {block:p[0], pay:p[1], lag:p[2]/1000, gas:p[3], txs:p[4], sync:p[2] >= 12000 || p[1] >= 12000, follow:p[2] < 12000 && p[1] < 12000 && !p[5], warm:!!p[5], roll:null, flt:p[6] ?? null, rd:p[7] ?? null};
+    if (!r.sync){ win.push(r); g += r.gas; t += r.pay; if (win.length > ROLL){ const o = win.shift(); g -= o.gas; t -= o.pay; } }
     if (win.length >= 5 && t > 0) r.roll = g / (t/1000);
     return r;
   });
@@ -455,22 +455,25 @@ function panel(svg, data, opt){
   const step = pw/Math.max(1, n-1);
   let run = null;
   data.forEach((r, i) => {
-    if (!r.follow && run == null) run = i;
-    if ((r.follow || i === n-1) && run != null){ const end = r.follow ? i-1 : i;
+    if (r.sync && run == null) run = i;
+    if ((!r.sync || i === n-1) && run != null){ const end = !r.sync ? i-1 : i;
       s("rect", {x: x(run) - step/2, y:T, width: Math.max(2, x(end)-x(run) + step), height:ph, fill:css("--shade")}, svg); run = null; }
   });
+  let gx = -999;  // last gap label x: crowded labels are dropped
   for (let i = 1; i < n; i++){ const gap = data[i].block - data[i-1].block - 1; if (gap <= 0) continue;
     s("rect", {x: x(i) - step/2 - 2, y:T, width: 4, height:ph, fill:css("--shade")}, svg);
     s("line", {x1:x(i)-step/2, x2:x(i)-step/2, y1:T, y2:T+ph, stroke:css("--axis"), "stroke-width":1}, svg);
-    if (opt.gapLabels){ const t = s("text", {x:x(i)-step/2 - 4, y:T+10, "text-anchor":"end", fill:css("--ink2")}, svg); t.textContent = `${gap.toLocaleString()} blocks synced`; } }
+    if (opt.gapLabels && x(i) - gx > 110){ gx = x(i); const lf = x(i) - L < 120, t = s("text", {x:x(i)-step/2 + (lf ? 4 : -4), y:T+10, "text-anchor":lf ? "start" : "end", fill:css("--ink2")}, svg); t.textContent = `${gap.toLocaleString()} block${gap === 1 ? "" : "s"} synced`; } }
   for (const v of ticks){
     s("line", {x1:L, x2:L+pw, y1:y(v), y2:y(v), stroke: v === 0 ? css("--axis") : css("--grid"), "stroke-width":1}, svg);
     const t = s("text", {x:L-8, y:y(v)+3.5, "text-anchor":"end", fill:css("--ink2")}, svg); t.textContent = tickFmt(v);
   }
+  let ry = -99;  // last ref label y: labels closer than 11 px are dropped
   for (const ref of (opt.refs || [])){
     if (ref.v == null || ref.v > max) continue;
     s("line", {x1:L, x2:L+pw, y1:y(ref.v), y2:y(ref.v), stroke:css("--ink2"), "stroke-width":1, "stroke-opacity":.6}, svg);
-    const t = s("text", {x:L+pw+6, y:y(ref.v)+3.5, fill:css("--ink2")}, svg); t.textContent = ref.label;
+    if (Math.abs(y(ref.v) - ry) < 11) continue;
+    ry = y(ref.v); const t = s("text", {x:L+pw+6, y:ry+3.5, fill:css("--ink2")}, svg); t.textContent = ref.label;
   }
   const val = opt.value; let d = "", area = "", seg = [];
   const flush = () => { if (seg.length > 1 && opt.area){ area += "M" + x(seg[0]) + " " + y(0) + seg.map(i => "L" + x(i).toFixed(1) + " " + y(val(data[i])).toFixed(1)).join("") + "L" + x(seg[seg.length-1]) + " " + y(0) + "Z"; } seg = []; };
@@ -507,7 +510,7 @@ function setHover(i, ev){
   if (i == null){ tip.style.display = "none"; return; }
   const r = DATA[i];
   clear(tip).append(
-    h("div", {class:"th"}, `Block ${r.block}` + (r.follow ? "" : " · syncing")),
+    h("div", {class:"th"}, `Block ${r.block}` + (r.sync ? " · syncing" : r.warm ? " · warming up" : "")),
     h("div", {class:"tr"}, h("span", {class:"k"}), h("b", null, fmt(r.pay) + " ms"), h("span", {class:"l"}, "processing")),
     h("div", {class:"tr"}, h("span", {class:"k"}), h("b", null, r.roll == null ? "–" : fmt(r.roll, 0) + " Mgas/s"), h("span", {class:"l"}, "throughput")),
     r.flt != null ? h("div", {class:"tr"}, h("span", {class:"k"}), h("b", null, int(r.flt)), h("span", {class:"l"}, "page-cache faults")) : null,
@@ -627,19 +630,19 @@ function render(){
   PANELS.length = 0;
   $("perSub").textContent = `${data.length} blocks`;
   if (!tableView){
-    const pays = data.filter(r => r.follow).map(r => r.pay), p99 = q(pays, 99) || 1, pmax = Math.max(...data.map(r => r.pay), 1);
-    panel($("cPay"), data, {height:200, clipEl:$("clipNote"), gapLabels:true, max: pmax > p99*2.2 ? p99*1.6 : pmax*1.08, value:r => r.pay, area:true, endFmt:v => fmt(v) + " ms",
+    const ins = data.filter(r => !r.sync), st_ = data.filter(r => r.follow), pays = (st_.length >= 10 ? st_ : ins).map(r => r.pay), p99 = q(pays, 99) || 1, pmax = Math.max(1, ...pays);
+    panel($("cPay"), data, {height:200, clipEl:$("clipNote"), gapLabels:true, max: pmax > p99*2.2 ? p99*1.6 : pmax*1.08, value:r => r.sync ? null : r.pay, area:true, endFmt:v => fmt(v) + " ms",
       refs: wn ? [{v:wn.p50, label:`p50 ${fmt(wn.p50)}`}, {v:wn.p95, label:`p95 ${fmt(wn.p95)}`}] : []});
     const rolls = data.map(r => r.roll).filter(v => v != null), r99 = q(rolls, 99) || 1, rmax = Math.max(1, ...rolls);
     panel($("cMgas"), data, {height:150, max: rmax > r99*1.6 ? r99*1.25 : rmax*1.08, value:r => r.roll, area:true, endFmt:v => fmt(v, 0),
       refs: wn && wn.mgas_s != null ? [{v:wn.mgas_s, label:`avg ${fmt(wn.mgas_s, 0)}`}] : []});
     // faults and disk reads: scale to p99 so one cold block does not flatten the rest
     const sc = vs => { const p = q(vs, 99) || 1, m = Math.max(1, ...vs); return m > p*1.6 ? p*1.25 : m*1.08; };
-    const flts = data.map(r => r.flt).filter(v => v != null), rds = data.map(r => r.rd).filter(v => v != null);
-    panel($("cFlt"), data, {height:118, max:sc(flts), value:r => r.flt, area:true, ticks:3, endFmt:v => int(Math.round(v)), showX:!rds.length});
+    const flts = ins.map(r => r.flt).filter(v => v != null), rds = ins.map(r => r.rd).filter(v => v != null);
+    panel($("cFlt"), data, {height:118, max:sc(flts), value:r => r.sync ? null : r.flt, area:true, ticks:3, endFmt:v => int(Math.round(v)), showX:!rds.length});
     $("rdNote").textContent = rds.length ? "" : "· not logged by this build yet";
     $("cRd").classList.toggle("hidden", !rds.length);
-    if (rds.length) panel($("cRd"), data, {height:118, max:sc(rds), value:r => r.rd, area:true, showX:true, ticks:3, endFmt:v => fmt(v, 1) + " MiB"});
+    if (rds.length) panel($("cRd"), data, {height:118, max:sc(rds), value:r => r.sync ? null : r.rd, area:true, showX:true, ticks:3, endFmt:v => fmt(v, 1) + " MiB"});
     if (hoverBlock != null){ const i = data.findIndex(r => r.block === hoverBlock); if (i >= 0) for (const p of PANELS) p.show(i); }
   } else {
     clear($("perTable")).append(h("table", null,
@@ -679,7 +682,7 @@ function render(){
       // only this node's outputs (config disks: "Export ..." paths = exports, the rest = database) and free space
       const sz = ex => grp.filter(([k, v]) => !v.mount && v.size_gib != null && /^export/i.test(k) === ex).reduce((a, [, v]) => a + v.size_gib, 0);
       const db = sz(false), exp = sz(true), gib = g => g < 10 ? `${fmt(g, 1)} GiB` : `${int(Math.round(g))} GiB`, pc = g => g / total * 100;
-      const segs = [["--s1", "database", db]].concat(exp ? [["--s1soft", "exports", exp]] : [], [["--grid", "free", Math.max(0, total - used)]]);
+      const segs = (db || exp ? [["--s1", "database", db]].concat(exp ? [["--s1soft", "exports", exp]] : []) : [["--s1soft", "used", used]]).concat([["--grid", "free", Math.max(0, total - used)]]);  // no node paths here: plain used
       out.push(h("div", {title:"database = node store + extent dirs; exports = witnesses, diffs, checkpoints; refreshed every 2 min"},
         h("div", {class:"rows"}, h("div", {class:"r"}, h("span", {class:"nm"}, (mount ? mount[0] : grp[0][0]) + " disk"),
           h("span", {class:"m"}, `${gib(total)} · `, h("b", {style:"color:var(--ink)"}, `${free}% free`)))),

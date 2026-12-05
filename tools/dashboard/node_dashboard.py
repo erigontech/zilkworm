@@ -5,7 +5,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlparse
 
 BAD = re.compile(rb'"newPayload":"INVALID"|root mismatch|Segmentation|terminate called|Assertion')
-FOLLOW_MS = 12000  # a block that arrived later than one slot is catch-up, not head-following
+FOLLOW_MS = 12000  # a block that arrived, or took, longer than one slot is catch-up, not head-following
 KEEP = 600
 STALL_MIN = 3  # this many late blocks in a row = a stall (node down, restart, catch-up)
 WARM_N = 50  # head-following blocks after a stall run on cold caches; kept out of the averages
@@ -132,6 +132,10 @@ def win(rs):
                 p99=round(q(pay, 99), 1), mgas_blk=round(gas / 1e6 / len(rs), 1))
 
 
+def late(r):
+    return r["lag"] >= FOLLOW_MS or r["pay"] >= FOLLOW_MS  # pay in ms: a restart block waits for the store/sync
+
+
 def split(allr):
     """(steady, warm, stalls, warm_left): following blocks outside / inside a post-stall warm-up, stalls as [first, blocks, s]."""
     steady, warm, stalls, run, left, prev = [], [], [], [], 0, None
@@ -141,7 +145,7 @@ def split(allr):
         if gap:
             stalls.append([r["block"] - gap, gap, gap * 12])
             left, run = WARM_N, []
-        if r["lag"] >= FOLLOW_MS:
+        if late(r):
             run.append(r)
             continue
         if len(run) >= STALL_MIN:
@@ -176,6 +180,27 @@ def _pid_ages(name=None):
         except (OSError, ValueError, IndexError):
             pass
     return out
+
+
+def fs_root(path):
+    """True if path is a filesystem's own root; a bind mount of a subdirectory (as inside a container) is not."""
+    if not os.path.ismount(path):
+        return False
+    rp = os.path.realpath(path)
+    try:
+        for l in open("/proc/self/mountinfo"):
+            f = l.split()
+            if len(f) > 4 and f[4] == rp:
+                root = f[3]  # last entry wins (stacked mounts)
+        return root == "/"
+    except (OSError, UnboundLocalError):
+        return True
+
+
+def fs_key(path):
+    """Same disk = same statvfs totals (a container's overlay root reports its upper filesystem's)."""
+    v = os.statvfs(path)
+    return f"{v.f_blocks * v.f_frsize}:{v.f_files}"
 
 
 def proc_age(cid):
@@ -328,9 +353,10 @@ class PathSize:
         while True:
             for name, path in self.paths.items():
                 try:
-                    b = shutil.disk_usage(path).used if os.path.ismount(path) else self._walk(path)
+                    root = fs_root(path)
+                    b = shutil.disk_usage(path).used if root else self._walk(path)
                     with self.lock:
-                        self.v[name] = (b, os.path.ismount(path))
+                        self.v[name] = (b, root)
                 except OSError:
                     pass
             time.sleep(self.WALK_S)
@@ -410,7 +436,7 @@ class Status:
             try:
                 du = shutil.disk_usage(path)
                 disk[name] = dict(pct=round(100 * du.used / (du.used + du.free)), free_g=du.free >> 30,
-                                  dev=os.stat(path).st_dev, used_gib=round(du.used / (1 << 30), 1), total_gib=round((du.used + du.free) / (1 << 30), 1))
+                                  dev=fs_key(path), used_gib=round(du.used / (1 << 30), 1), total_gib=round((du.used + du.free) / (1 << 30), 1))
                 sz = self.sizes.get(name)
                 if sz:
                     disk[name].update(size_gib=round(sz[0] / (1 << 30), 1), mount=sz[1])  # size of the path's contents
@@ -463,7 +489,7 @@ def snapshot(cfg, feed, status, n=300, phase_n=None):
                 last=last and {k: v for k, v in last.items() if k != "ph"},
                 log_age_s=log_age, build=build, version=version,
                 n=n, wn=win(fol[-n:]), w50=win(fol[-50:]), w300=win(fol[-300:]),
-                following=bool(last and last["lag"] < FOLLOW_MS), stalls=stalls, warm_left=warm_left,
+                following=bool(last and not late(last)), stalls=stalls, warm_left=warm_left,
                 statuses=stat, bad=bad, phases=phases, series=series, status=status.get(),
                 pool=pool, incl=incl(fol[-n:]), incl_last=incl([last] if last else []))
 
