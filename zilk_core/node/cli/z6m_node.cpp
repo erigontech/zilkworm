@@ -622,7 +622,7 @@ void usage() {
         "                         what must be under 3 M gas for a transaction to be run again:\n"
         "                         the gas it declares (default limit) or the gas its first\n"
         "                         capture used (used). Changes what is run, never what is\n"
-        "                         applied; refused with --respec off. random: each block draws\n"
+        "                         applied; used/random are refused with --respec off. random: draws\n"
         "                         limit/used (a hash of its number); its VALID line has job_gas 0/1\n"
         "  --respec-rounds <2|3>  how many rounds the re-speculation runs (default 3, which\n"
         "                         production runs; 2-vs-3 is a later measured step). 3: the\n"
