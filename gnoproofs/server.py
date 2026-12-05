@@ -16,7 +16,7 @@ sys.path.insert(0, HERE)
 import indexer  # noqa: E402
 from indexer import GRACE_S, connect, decode_publics  # noqa: E402
 
-CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; "
+CSP = ("default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; "
        "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 PAGES = re.compile(r"^/(|provers|prover/[A-Za-z0-9._-]+|settlement|incidents|method|block/\d+)$")
 EXEC_BASIS = "emulator execution time: the driver's leaf job for the block, the guest run in ziskemu; not proving time"
@@ -26,6 +26,9 @@ SETTLE_LABEL = "anvil-local, chain 31337: a local test chain on this machine, no
 HIST_EDGES = [0, 500, 1000, 1500, 2000, 2500, 3000, 4000, 5000, 7500, 10000, 15000, 20000]
 SEG = "EXISTS (SELECT 1 FROM segment g WHERE g.prover_id=? AND {c} BETWEEN g.first_block AND coalesce(g.last_block, 1<<62))"
 ANY_SEG = "EXISTS (SELECT 1 FROM segment g WHERE {c} BETWEEN g.first_block AND coalesce(g.last_block, 1<<62))"
+UI_DIR = os.path.join(os.path.dirname(HERE), "tools", "dashboard", "ui")
+UI_TYPES = {"css": "text/css; charset=utf-8", "js": "text/javascript; charset=utf-8"}
+SERIES_COLS = ["block", "mock", "proving_ms", "exec_ms", "steps", "first", "last", "proof_prove_ms", "proven_at", "block_ts", "check", "gas"]
 SHARE_BASIS = "per-block share: the span proof time divided by the blocks it covers; the proof itself was one run over the whole span"
 
 
@@ -448,6 +451,26 @@ class Api:
             ["Incidents", "publics_mismatch, missed_blocks (a run of blocks without a proof, per prover), block_failed and range_failed (resolved when a later attempt succeeds), reorg (informational), settlement_mismatch, settle_halted and loop_behind (from the loop's status file), loop_warning and loop_retrying."],
             ["Not available", "Fields with no data show 'not available'. Nothing is estimated or invented."]]}
 
+    def series(self, qs):
+        lim = max(1, min(20000, int(qs.get("limit", 20000))))
+        db = self.db()
+        try:
+            out = {}
+            for r in db.execute("""SELECT p.prover_id, p.block_number, p.is_mock, p.proving_ms, p.exec_ms, p.steps,
+                    coalesce(p.proof_first, p.block_number), coalesce(p.proof_last, p.block_number), p.proof_prove_ms,
+                    p.proven_at, b.timestamp, p.publics_check, b.gas_used FROM proof p
+                    JOIN block b ON b.number=p.block_number AND b.hash=p.claimed_hash
+                    WHERE (? IS NULL OR p.prover_id=?) ORDER BY p.block_number DESC LIMIT ?""",
+                                (qs.get("prover"), qs.get("prover"), lim)):
+                out.setdefault(r[0], []).append([r[1], int(bool(r[2]))] + list(r[3:]))
+            for v in out.values():
+                v.reverse()
+            return {"columns": SERIES_COLS, "provers": out,
+                    "basis": "one row per canonical block proof; proving_ms is real proving time (a per-block share for a multi-block proof), "
+                             "exec_ms is emulator execution time, not proving time"}
+        finally:
+            db.close()
+
     def status(self, qs):
         return {"indexer": dict(self.ix.state)}
 
@@ -469,6 +492,7 @@ def make_handler(cfg, api):
               (re.compile(r"^/api/settlements$"), lambda m, q: api.settlements(q)),
               (re.compile(r"^/api/incidents$"), lambda m, q: api.incident_list(q)),
               (re.compile(r"^/api/method$"), lambda m, q: api.method(q)),
+              (re.compile(r"^/api/series$"), lambda m, q: api.series(q)),
               (re.compile(r"^/api/status$"), lambda m, q: api.status(q))]
 
     class Handler(BaseHTTPRequestHandler):
@@ -510,6 +534,13 @@ def make_handler(cfg, api):
                             return self.deny(404)
                         return self.send(json.dumps(res).encode(), "application/json")
                 return self.deny(404)
+            m = re.match(r"^/ui/([a-z0-9_-]+)\.(css|js)$", u.path)
+            if m:
+                try:
+                    with open(os.path.join(UI_DIR, m.group(1) + "." + m.group(2)), "rb") as f:
+                        return self.send(f.read(), UI_TYPES[m.group(2)])
+                except OSError:
+                    return self.deny(404)
             if PAGES.match(u.path):
                 try:
                     with open(os.path.join(HERE, "site", "index.html"), "rb") as f:

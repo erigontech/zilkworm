@@ -4,340 +4,402 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>gno-proofs</title>
+<link rel="stylesheet" href="/ui/ui.css">
 <style>
-:root{color-scheme:light;--plane:#f9f9f9;--surface:#fff;--ink:#191919;--ink2:#666;--grid:#e7e7e7;--ring:rgba(11,11,11,.10);
-  --hover:rgba(11,11,11,.05);--s1:#257de0;--shade:#f1f1f1;--good:#0aac23;--warning:#fbb315;--critical:#dc3c3d;--badtext:#c22f30}
-@media (prefers-color-scheme:dark){:root{color-scheme:dark;--plane:#0b0b0b;--surface:#191919;--ink:#efefef;--ink2:#9c9c9c;
-  --grid:#303030;--ring:rgba(255,255,255,.10);--hover:rgba(255,255,255,.05);--s1:#338ced;--shade:#222;--badtext:#eb6263}}
-*{box-sizing:border-box}html,body{margin:0}
-body{background:var(--plane);color:var(--ink);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
-.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px}
-.content{max-width:1400px;margin:0 auto;padding:16px 22px 40px}
-.top{display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;margin-bottom:14px}
-.logo{width:30px;height:30px;border-radius:8px;background:var(--s1);display:grid;place-items:center;color:#fff;font-weight:700;font-size:12px}
-.brand{display:flex;gap:10px;align-items:center}.brand b{display:block;font-size:17px}.brand span{display:block;font-size:12px;color:var(--ink2)}
-nav a{color:var(--ink2);text-decoration:none;padding:6px 10px;border-radius:8px}nav a:hover{background:var(--hover);color:var(--ink)}
-nav a.on{background:var(--surface);color:var(--ink);box-shadow:0 0 0 1px var(--ring)}
-a{color:var(--s1)}
-.banner{border-radius:10px;padding:9px 14px;margin-bottom:12px;background:color-mix(in srgb,var(--warning) 22%,transparent);font-size:13px}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-bottom:14px}
-.card{background:var(--surface);border-radius:12px;box-shadow:0 0 0 1px var(--ring);padding:12px 14px}
-.card .k{font-size:12px;color:var(--ink2)}.card .v{font-size:22px;font-weight:650;margin-top:2px}.card .s{font-size:12px;color:var(--ink2)}
-.panel{background:var(--surface);border-radius:12px;box-shadow:0 0 0 1px var(--ring);padding:12px 14px;margin-bottom:14px;overflow-x:auto}
-h2{font-size:15px;margin:0 0 8px}h3{font-size:13.5px;margin:12px 0 6px}
-table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:5px 8px;border-bottom:1px solid var(--grid);white-space:nowrap;vertical-align:top}
-th{font-size:12px;color:var(--ink2);font-weight:600}td.wrap{white-space:normal}
-.pill{display:inline-block;padding:1px 7px;border-radius:6px;font-size:11.5px;font-weight:650}
-.ok{background:color-mix(in srgb,var(--good) 16%,transparent);color:var(--good)}
-.bad{background:var(--critical);color:#fff}.mock{background:var(--warning);color:#1b1200}
-.real{background:var(--s1);color:#fff}.idle{background:var(--shade);color:var(--ink2)}
-.na{color:var(--ink2);font-style:italic}.small{font-size:12px;color:var(--ink2)}
-.bar{display:flex;align-items:center;gap:8px}.bar i{display:block;height:12px;background:var(--s1);border-radius:3px;min-width:1px}
-.kv td:first-child{color:var(--ink2);width:230px}
-input{font:inherit;padding:4px 8px;border-radius:8px;border:1px solid var(--ring);background:var(--surface);color:var(--ink);width:130px}
+.feed td{vertical-align:top}
+.pcell{display:flex;flex-direction:column;gap:3px;min-width:150px}
+.pcell .t{font-size:12px;color:var(--ink2);font-variant-numeric:tabular-nums}
+.pcell .t b{color:var(--ink);font-weight:600}
+.pager{display:flex;gap:8px;margin-top:10px}
+.pvtable td:last-child{width:1%}
 </style>
 </head>
 <body>
-<div class="content">
-<div class="top">
-  <div class="brand"><div class="logo">gno</div><div><b>gno-proofs</b><span>Gnosis mainnet (chain 100) block proofs</span></div></div>
-  <nav id="nav"><a href="/">Home</a><a href="/provers">Provers</a><a href="/settlement">Settlement</a><a href="/incidents">Incidents</a><a href="/method">Method</a></nav>
-  <div style="flex:1"></div>
-  <form id="go"><input id="q" placeholder="block number"></form>
-</div>
-<div class="banner" id="banner">Proving is not running continuously: this page shows what was proved. REAL: zilkworm-zisk (ZisK GPU proofs, single and multi-block, settled on Sepolia) and zilkworm-airbender (GPU proofs, verifier result self-reported). MOCK: zilkworm (ZisK emulator, no proof; settles on a local anvil test chain). Mock rows are never counted in real numbers.</div>
-<div id="view">Loading...</div>
-<div class="small" id="foot"></div>
-</div>
+<main class="page" id="view" aria-live="off"></main>
+<script src="/ui/ui.js"></script>
 <script>
-const $ = s => document.querySelector(s);
-const esc = v => String(v).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const NA = '<span class="na">not available</span>';
-const n = (v, d=0) => v == null ? NA : Number(v).toLocaleString(undefined, {maximumFractionDigits:d, minimumFractionDigits:d});
-const ms = v => v == null ? NA : (v >= 10000 ? n(v/1000,1)+' s' : n(v)+' ms');
-const pc = v => v == null ? NA : n(v*100,1)+'%';
-const short = h => h ? `<span class="mono" title="${esc(h)}">${esc(h.slice(0,10))}..${esc(h.slice(-6))}</span>` : NA;
-const full = h => h ? `<span class="mono">${esc(h)}</span>` : NA;
-const ago = t => { if (t == null) return NA; const s = Date.now()/1000 - t; return s < 90 ? n(s)+' s ago' : s < 5400 ? n(s/60)+' min ago' : n(s/3600,1)+' h ago'; };
-const when = t => t == null ? NA : esc(new Date(t*1000).toISOString().replace('T',' ').slice(0,19)) + ' UTC';
-const blk = b => `<a class="mono" href="/block/${b}">${b}</a>`;
-function statusPill(p) {
-  const s = p.status || 'missed';
-  const cls = s === 'MISMATCH' ? 'bad' : s.startsWith('public values match') || s.startsWith('block hash matches') ? 'ok' : 'idle';
-  let out = `<span class="pill ${cls}">${esc(s)}</span>`;
-  if (p.id != null) out += ' ' + mockPill(p.is_mock, p.verification_status) + spanChip(p);
+"use strict";
+const {h, badge, kindBadge, NA, n, num, ms, pct, hash, full, table, kv, tile, card} = U;
+const qs = new URLSearchParams(location.search);
+const view = document.getElementById("view");
+let REF = "Erigon";
+const hdr = U.header({site:"proofs", mark:"gno", title:"gno-proofs", sub:"Gnosis mainnet (chain 100) block proofs",
+  nav:[["/", "Overview"], ["/provers", "Provers"], ["/settlement", "Settlement"], ["/incidents", "Incidents"], ["/method", "Method"]],
+  isCurrent:(href, p) => href === p || (href === "/provers" && p.startsWith("/prover/")),
+  right:goForm()});
+hdr.markNav(location.pathname);
+
+function goForm(){
+  const i = h("input", {type:"search", inputmode:"numeric", placeholder:"Go to block", "aria-label":"Go to block number"});
+  return h("form", {role:"search", onsubmit:e => { e.preventDefault(); const v = i.value.trim().replace(/[,_\s]/g, ""); if (/^\d+$/.test(v)) location.href = "/block/" + v; }}, i);
+}
+async function api(p){ try { const j = await U.api(p); hdr.ok(); if (j && j.block_source) REF = j.block_source === "beacon" ? "beacon" : "Erigon"; return j; } catch (e) { hdr.fail(); throw e; } }
+const blk = b => b == null ? NA() : h("a", {class:"mono", href:"/block/" + b}, n(b));
+const blkRange = (a, b) => a === b ? blk(a) : h("span", null, blk(a), " – ", blk(b));
+const ext = (url, v, label) => url ? hash(v, {href:url, ext:true, label}) : hash(v, {label});
+const isMock = id => id === "zilkworm";
+const ago = t => U.ago(t);
+
+function statusBadge(p){
+  const s = p.status || "missed";
+  if (s === "MISMATCH") return badge("mismatch");
+  if (s.startsWith("public values match")) return badge("match", "public values match");
+  if (s.startsWith("block hash matches")) return badge("match", "hash matches", {title:s});
+  if (s === "pending" || s === "checking") return badge("pending", s);
+  if (s === "missed") return badge("missed");
+  return badge("idle", s);
+}
+function verifyBadge(vs){
+  if (vs === "verified") return badge("verified");
+  if (vs === "prover_verified") return badge("verified", "verified by prover", {title:"self-reported by the prover"});
+  if (vs === "prover_verify_failed") return badge("failed", "prover verify FAILED");
+  return h("span", {class:"small"}, "not verified here");
+}
+const spanBadge = x => x && x.proof_blocks > 1 ? badge("info", "K" + x.proof_blocks, {icon:"minus", title:"one proof covers blocks " + x.proof_first + " to " + x.proof_last}) : null;
+function proofBadges(p){
+  const out = [statusBadge(p)];
+  if (p.id != null) { out.push(kindBadge(p.is_mock)); if (!p.is_mock) out.push(verifyBadge(p.verification_status)); out.push(spanBadge(p)); }
+  return h("span", {class:"badges"}, out);
+}
+const chk = c => c === "match" ? badge("match") : c === "mismatch" ? badge("mismatch") : c ? badge("idle", c) : NA();
+function spanText(sp){
+  const one = sp.filter(x => x[0] === x[1]).length, multi = sp.filter(x => x[0] !== x[1]);
+  return [one ? n(one) + " single-block" : "", ...multi.map(x => "K" + (x[1] - x[0] + 1) + " " + n(x[0]) + " to " + n(x[1]))].filter(Boolean).join(", ");
+}
+function incTable(items, o = {}){
+  return table([{t:"Status"}, {t:"Type"}, {t:"Prover"}, {t:"Blocks"}, {t:"Opened"}, {t:"Resolved"}, {t:"Detail"}],
+    items.map(i => ({cls:i.status === "open" ? "badrow" : null, cells:[i.status === "open" ? badge("open") : badge("resolved"), h("span", {class:"mono"}, i.type),
+      i.prover_id ? U.proverName(i.prover_id) : "", i.block_from == null ? "" : blkRange(i.block_from, i.block_to != null ? i.block_to : i.block_from),
+      ago(i.opened_at), i.resolved_at ? ago(i.resolved_at) : "", h("div", {class:"small", style:"white-space:normal;min-width:240px"}, i.detail || "")]})),
+    {empty:o.empty || "No incidents recorded.", max:o.max});
+}
+function homeTiles(s, series, sett){
+  const H = s.headline || {}, out = [];
+  let lastReal = null;
+  for (const [id, rows] of Object.entries(series.provers || {})) for (const r of rows) if (!r[1] && r[8] != null && (!lastReal || r[8] > lastReal.r[8] || (r[8] === lastReal.r[8] && r[6] > lastReal.r[6]))) lastReal = {id, r};
+  const lb = lastReal ? lastReal.r[6] : null, lag = lb != null && s.erigon_head != null ? s.erigon_head - lb : null;
+  out.push(tile({lab:"Latest real-proven block", badge:badge("real"), val:lb == null ? null : blk(lb), hero:false,
+    sub:lb == null ? "no real proofs yet" : h("span", null, lag != null ? n(lag) + " blocks behind the " + REF + " head · " : "", lastReal.id, ", proved ", ago(lastReal.r[8]))}));
+  out.push(tile({lab:"Coverage inside each prover's runs", val:"", body:h("div", {class:"rows"}, s.provers.map(p => { const c = p.coverage_all, mock = (H[p.id] || {}).kind === "mock";
+    return h("div", {class:"prow", title:c.window ? n(c.covered) + " of " + n(c.window) + " blocks" : (c.note || "")}, h("span", {class:"who"}, U.proverKey(p.id), h("span", null, p.id), mock ? badge("mock") : null),
+      h("div", {class:"meter"}, h("i", {style:"width:" + ((c.share || 0) * 100).toFixed(1) + "%;background:" + U.color(U.prover(p.id).slot)})), h("span", {class:"v"}, c.share == null ? "–" : n(c.share * 100, 1) + "%")); })),
+    sub:"blocks with a proof that is not MISMATCH, over blocks in each run"}));
+  const z = H["zilkworm-zisk"] || {}, ab = H["zilkworm-airbender"] || {}, mk = H["zilkworm"] || {};
+  const realIds = Object.keys(H).filter(k => !k.startsWith("_") && H[k].kind !== "mock");
+  out.push(tile({lab:"Real proofs", badge:badge("real"), val:n(realIds.reduce((a, k) => a + (H[k].distinct_proofs || 0), 0)),
+    sub:h("div", null, h("div", null, "ZisK " + n(z.distinct_proofs) + " proofs over " + n(z.block_proofs) + " blocks, " + n(z.multi_block_proofs) + " multi-block (up to K" + n(z.max_span) + ")"),
+      h("div", null, "Airbender " + n(ab.distinct_proofs) + " single-block proofs"), h("div", {class:"badges"}, badge("mock"), " emulator runs, not proofs: " + n(mk.block_proofs)))}));
+  const pub = (sett.items || []).filter(x => x.chain_id !== 31337).sort((a, b) => (b.anvil_time || 0) - (a.anvil_time || 0)), last = pub[0], st = H._settlements || {};
+  out.push(tile({lab:"Last settlement on Sepolia", badge:last ? chk(last.terminal_check) : null, val:last ? U.age(Date.now() / 1000 - last.anvil_time) + " ago" : null,
+    sub:last ? h("div", null, h("div", null, "Gnosis ", blkRange(last.anchor_number + 1, last.terminal_number), " · ", ext(last.explorer_url, last.tx_hash, "transaction hash")),
+      h("div", null, n(st.sepolia_match) + " of " + n(st.sepolia) + " Sepolia ranges match " + REF + " · ", h("a", {href:"/settlement"}, "all settlements"))) : "no Sepolia settlement indexed yet"}));
   return out;
 }
-const spanChip = x => x && x.proof_blocks > 1 ? ` <span class="pill real" title="one proof covers blocks ${x.proof_first} to ${x.proof_last}">K${x.proof_blocks}</span>` : '';
-const txLink = (u, h) => u ? `<a class="mono" href="${esc(u)}" target="_blank" rel="noopener noreferrer" title="${esc(h)}">${esc(h.slice(0,10))}..${esc(h.slice(-6))}</a>` : short(h);
-const mockPill = (m, vs) => m ? '<span class="pill mock">MOCK</span>' : '<span class="pill real">REAL</span> ' + (
-  vs === 'verified' ? '<span class="pill ok">verified</span>' : vs === 'prover_verified' ? '<span class="pill ok" title="self-reported by the prover">verified by prover</span>'
-  : vs === 'prover_verify_failed' ? '<span class="pill bad">prover verify FAILED</span>' : '<span class="small">not verified here</span>');
-let REF = null;
-async function api(p) { const r = await fetch(p, {cache:'no-store'}); if (!r.ok) throw new Error(p + ': HTTP ' + r.status); const j = await r.json(); if (j && j.block_source) REF = j.block_source === 'beacon' ? 'beacon' : 'Erigon'; return j; }
-function kv(rows) { return '<table class="kv">' + rows.map(([k, v]) => `<tr><td>${esc(k)}</td><td class="wrap">${v}</td></tr>`).join('') + '</table>'; }
-function card(k, v, s='') { return `<div class="card"><div class="k">${esc(k)}</div><div class="v">${v}</div><div class="s">${s}</div></div>`; }
-function hist(h) {
-  if (!h) return NA;
-  const max = Math.max(1, ...h.counts);
-  return '<table>' + h.counts.map((c, i) => {
-    const lo = h.edges_ms[i], hi = h.edges_ms[i+1];
-    return `<tr><td class="mono">${hi == null ? '>= ' + n(lo) : n(lo) + ' to ' + n(hi)} ms</td><td style="width:70%"><div class="bar"><i style="width:${(c/max*100).toFixed(1)}%"></i>${n(c)}</div></td></tr>`;
-  }).join('') + '</table>';
+function feedCard(b, s){
+  const before = qs.get("before");
+  const cols = [{t:"Block"}, {t:"Age"}, {t:"Hash (" + REF + ")"}, {t:"Txs", n:true}, {t:"Gas", u:"Mgas", n:true}, ...b.provers.map(p => ({t:p}))];
+  const rows = b.items.map(r => [blk(r.number), ago(r.timestamp), hash(r.hash), r.tx_count == null ? null : n(r.tx_count), r.gas_used == null ? null : n(r.gas_used / 1e6, 2),
+    ...b.provers.map(p => { const x = r.proofs[p];
+      if (!x) return h("span", {class:"small", title:"this block is outside the runs of " + p}, "outside runs");
+      const t = x.id == null ? null : x.is_mock ? h("span", null, "emulator ", h("b", null, U.msText(x.exec_ms)), " (not proving)")
+        : x.proof_blocks > 1 ? h("span", null, h("b", null, U.msText(x.proving_ms)), " share of ", U.msText(x.proof_prove_ms)) : h("span", null, "proving ", h("b", null, U.msText(x.proving_ms)));
+      return h("div", {class:"pcell"}, proofBadges(x), t ? h("div", {class:"t"}, t, x.block_to_proof_ms != null ? " · to proof " + U.msText(x.block_to_proof_ms) : "") : null); })]);
+  const head = b.provers.map(p => h("span", {class:"badges"}, U.proverKey(p)));
+  const c = card("Proved blocks", {cls:"feed", sub:before ? "older than block " + n(+before) : "newest first, refreshes every 5 s", tools:h("div", {class:"legend"}, b.provers.map(p => h("span", null, U.proverKey(p), p)))},
+    table(cols, rows, {empty:"No proved blocks yet.", max:720}),
+    h("div", {class:"pager"}, before ? h("a", {class:"btn", href:"/"}, "Newest") : null, b.next_before ? h("a", {class:"btn", href:"/?before=" + b.next_before}, "Older blocks →") : null));
+  return h("div", {class:"grid"}, c);
 }
-function distRows(d, label) {
-  return [[label + ' p50 / p90 / p99', d.count ? `${ms(d.p50_ms)} / ${ms(d.p90_ms)} / ${ms(d.p99_ms)}` : NA],
-          ['share inside 2 s / 5 s', d.count ? `${pc(d.share_le_2s)} / ${pc(d.share_le_5s)}` : NA],
-          ['samples', n(d.count)], ['basis', esc(d.basis || '')]];
+function distKV(d, label){
+  return [[label + " p50 / p90 / p99", d.count ? h("span", {class:"num"}, U.msText(d.p50_ms) + " / " + U.msText(d.p90_ms) + " / " + U.msText(d.p99_ms)) : null],
+    ["share inside 2 s / 5 s", d.count ? h("span", {class:"num"}, pct(d.share_le_2s), " / ", pct(d.share_le_5s)) : null], ["samples", num(d.count)], ["basis", h("span", {class:"small"}, d.basis || "")]];
+}
+function histFig(title, d, o){
+  const sec = v => n(v / 1000, v % 1000 ? 1 : 0);
+  const hg = d.histogram, cats = hg.edges_ms.map((e, i) => i === hg.edges_ms.length - 1 ? "≥ " + sec(e) : sec(e) + "–" + sec(hg.edges_ms[i + 1]));
+  return U.figure(title, {cls:o.cls, sub:o.sub, cap:o.cap, table:() => table([{t:"Bucket", u:"s"}, {t:"Count", n:true}], cats.map((c, i) => [c, n(hg.counts[i])]))},
+    (fig, leg) => U.columns(fig, {cats, height:200, xlabelW:56, aria:title, series:[{id:"c", label:"count", color:o.color, values:hg.counts}], legendEl:null, yfmt:v => n(v),
+      tip:i => ({head:cats[i] + " s", rows:[{k:o.color, v:n(hg.counts[i]), l:"proofs"}, {v:pct(d.count ? hg.counts[i] / d.count : null), l:"of " + n(d.count)}]}),
+      valueLabels:i => hg.counts[i] ? n(hg.counts[i]) : ""}));
+}
+
+// series rows: [block, mock, proving_ms, exec_ms, steps, first, last, proof_prove_ms, proven_at, block_ts, check, gas]
+function perProof(rows){
+  const m = new Map();
+  for (const r of rows) {
+    const k = r[5] + ":" + r[6];
+    if (!m.has(k)) m.set(k, {x:r[5], x2:r[6] > r[5] ? r[6] : null, y:(r[7] != null ? r[7] : r[2]), share:r[2], steps:0, gas:0, n:0, check:r[10], at:r[8], ts:r[9]});
+    const p = m.get(k); p.steps += r[4] || 0; p.gas += r[11] || 0; p.n++; if (r[10] === "mismatch") p.check = "mismatch";
+  }
+  return [...m.values()];
+}
+function provingFig(series, ids, o = {}){
+  const sers = ids.filter(id => series[id]).map(id => {
+    const p = U.prover(id), mock = isMock(id);
+    const pts = mock ? series[id].map(r => ({x:r[0], y:r[3], steps:r[4], check:r[10], n:1, gas:r[11]})).filter(q => q.y != null) : perProof(series[id]).filter(q => q.y != null);
+    pts.forEach(q => q.y = q.y / 1000);
+    return {id, label:id + (mock ? " (MOCK, emulator time)" : ""), color:U.color(p.slot), shape:p.shape, points:pts, count:pts.length, mock};
+  });
+  const tipf = (q, sr) => ({head:(q.x2 ? "Blocks " + n(q.x) + " to " + n(q.x2) + " (K" + (q.x2 - q.x + 1) + ")" : "Block " + n(q.x)) + " · " + sr.id,
+    rows:[{k:sr.color, v:n(q.y, 2) + " s", l:sr.mock ? "emulator execution, not proving" : q.x2 ? "proving, whole proof" : "proving"},
+      q.x2 ? {v:n(q.y / (q.x2 - q.x + 1), 2) + " s", l:"per-block share"} : null, {v:q.steps ? U.compact(q.steps) : "not available", l:sr.id === "zilkworm-airbender" ? "cycles" : "steps"},
+      {v:q.check === "match" ? "match" : q.check === "mismatch" ? "MISMATCH" : q.check === "unavailable" ? "hash matches" : q.check || "", l:"public values"}].filter(Boolean)});
+  return U.figure(o.title || "Proving time per proof", {cls:o.cls || "", sub:o.sub || "seconds, by block; a multi-block proof is drawn across the blocks it covers",
+    cap:o.cap, table:() => table([{t:"Prover"}, {t:"Blocks"}, {t:"Time", u:"s", n:true}, {t:"Steps or cycles", n:true}, {t:"Public values"}],
+      sers.flatMap(sr => sr.points.slice(-200).reverse().map(q => [sr.id, q.x2 ? blkRange(q.x, q.x2) : blk(q.x), n(q.y, 2), q.steps ? n(q.steps) : null, chk(q.check === "unavailable" ? "hash matches" : q.check)])), {max:360})},
+    (fig, leg) => U.xy(fig, {series:sers, legendEl:leg, height:o.height || 240, aria:o.title || "Proving time per proof by block", xfmt:v => n(v), yfmt:v => n(v, v < 10 && v % 1 ? 1 : 0),
+      gaps:o.gaps == null ? 60 : o.gaps, left:44,
+      tip:tipf, href:q => "/block/" + q.x}));
 }
 
 const pages = {
-  async home() {
-    const before = new URLSearchParams(location.search).get('before');
-    const [s, b] = await Promise.all([api('/api/summary'), api('/api/blocks?limit=40' + (before ? '&before=' + encodeURIComponent(before) : ''))]);
-    const H = s.headline, z = H['zilkworm-zisk'] || {}, ab = H['zilkworm-airbender'] || {}, mk = H['zilkworm'] || {}, st = H._settlements || {};
-    let h = '<h2><span class="pill real">REAL</span> proofs and settlements</h2><div class="cards">';
-    h += card('Real ZisK block proofs', n(z.block_proofs), `zilkworm-zisk: ${n(z.distinct_proofs)} proofs over ${n(z.runs)} runs, ${n(z.ranges_done)} ranges`);
-    h += card('Multi-block proofs', n(z.multi_block_proofs), `cover ${n(z.blocks_in_multi_block_proofs)} blocks, up to ${n(z.max_span)} per proof`);
-    h += card('Ranges settled on Sepolia', n(st.sepolia), `${n(st.sepolia_match)} with terminal hash matching ${REF}`);
-    h += card('Airbender real proofs', n(ab.block_proofs), 'zilkworm-airbender, one GPU proof per block');
-    h += '</div><h2><span class="pill mock">MOCK</span> emulator loop (no proofs)</h2><div class="cards">';
-    h += card('Mock block runs', n(mk.block_proofs), `zilkworm: ZisK emulator, ${n(mk.ranges_done)} mock ranges of 4`);
-    h += card('Local anvil settlements', n(st.local), 'chain 31337, a local test chain');
-    h += card(REF + ' head', s.erigon_head == null ? NA : blk(s.erigon_head), s.erigon_head_ts ? 'block time ' + ago(s.erigon_head_ts) : '');
-    h += card('Open incidents', `<a href="/incidents">${n(s.open_incidents.length)}</a>`, s.open_incidents[0] ? esc(s.open_incidents[0].type) + ' ' + ago(s.open_incidents[0].opened_at) : 'none');
-    h += '</div><h2>Coverage by prover</h2><div class="cards">';
-    for (const p of s.provers) {
-      const c = p.coverage_all, l = p.latency_all, kind = (H[p.id] || {}).kind === 'mock' ? '<span class="pill mock">MOCK</span>' : '<span class="pill real">REAL</span>';
-      h += card(`${p.id}: coverage inside its runs`, pc(c.share), `${kind} ${c.window ? n(c.covered) + ' of ' + n(c.window) + ' blocks' : esc(c.note || 'no blocks yet')}`);
-      h += card(`${p.id}: proving p50 per proof`, l.per_proof_p50_ms != null ? ms(l.per_proof_p50_ms) : NA, l.proving_count ? `${n(l.real)} real block proofs` : `no real proofs, ${n(l.mock)} mock rows (emulator exec p50 ${ms(l.exec_p50_ms)})`);
-    }
-    h += '</div>';
-    h += '<div class="panel"><h2>Proved blocks, newest first</h2><table><tr><th>Block</th><th>Age</th><th>Hash (' + REF + ')</th><th>Txs</th><th>Gas</th>';
-    for (const p of b.provers) h += `<th>${esc(p)}</th><th>exec / proving</th><th>block to proof</th>`;
-    h += '</tr>';
-    for (const r of b.items) {
-      h += `<tr><td>${blk(r.number)}</td><td>${ago(r.timestamp)}</td><td>${short(r.hash)}</td><td>${n(r.tx_count)}</td><td>${n(r.gas_used)}</td>`;
-      for (const p of b.provers) {
-        const x = r.proofs[p];
-        if (!x) { h += `<td class="small">outside its runs</td><td></td><td></td>`; continue; }
-        const pr = x.id == null ? '' : x.proof_blocks > 1 ? `${ms(x.proving_ms)} share of ${ms(x.proof_prove_ms)}` : (x.exec_ms != null ? ms(x.exec_ms) : '') + (x.proving_ms != null ? (x.exec_ms != null ? ' / ' : '') + ms(x.proving_ms) : '');
-        h += `<td>${statusPill(x)}</td><td>${pr}</td><td>${x.id != null ? ms(x.block_to_proof_ms) : ''}</td>`;
-      }
-      h += '</tr>';
-    }
-    h += '</table>' + (b.next_before ? `<p><a href="/?before=${b.next_before}">older blocks</a></p>` : '') + '</div>';
-    if (s.open_incidents.length) h += '<div class="panel"><h2>Open incidents</h2>' + incTable(s.open_incidents) + '</div>';
-    $('#foot').innerHTML = `Indexer tick ${ago(s.indexer.last_tick)} (${n(s.indexer.tick_ms)} ms). Indexed ${n(s.counts.block)} blocks, ${n(s.counts.proof)} proof rows (${n(s.counts.real_proofs)} real), ${n(s.counts.aggregate)} ranges, ${n(s.counts.settlement)} settlements.` +
-      (Object.keys(s.indexer.errors || {}).length ? ' Errors: ' + esc(JSON.stringify(s.indexer.errors)) : '');
-    return h;
+  async home(){
+    const before = qs.get("before");
+    const [s, b] = await Promise.all([api("/api/summary"), api("/api/blocks?limit=40" + (before ? "&before=" + encodeURIComponent(before) : ""))]);
+    const root = h("div");
+    const tiles = h("div", {class:"grid"}), chart = h("div", {class:"grid"}), feed = h("div"), inc = h("div"), foot = h("div", {class:"foot"}), headSub = h("span", {class:"sub"});
+    root.append(h("div", {class:"pagehead"}, h("h1", null, "Proofs of Gnosis blocks"), headSub),
+      h("div", {class:"note"}, U.icon("info"), h("div", null, h("b", null, "Proving is not running continuously: "), "this page shows what was proved. ",
+        badge("real"), " zilkworm-zisk (ZisK GPU proofs, single and multi-block, settled on Sepolia) and zilkworm-airbender (GPU proofs, verifier result self-reported). ",
+        badge("mock"), " zilkworm (ZisK emulator, no proof; settles on a local anvil test chain). Mock rows are never counted in real numbers.")),
+      tiles, chart, feed, inc, foot);
+    let series = null, sett = null;
+    const fill = async (s, b) => {
+      if (!series || Date.now() - series.at > 60000) { series = await api("/api/series"); series.at = Date.now(); sett = await api("/api/settlements?limit=4"); drawChart(); }
+      U.swap(tiles, homeTiles(s, series, sett));
+      U.swap(feed, feedCard(b, s));
+      U.swap(inc, s.open_incidents.length ? h("div", {class:"grid"}, card("Open incidents", {sub:n(s.open_incidents.length) + " open", tools:h("a", {href:"/incidents"}, "All incidents")}, incTable(s.open_incidents, {max:320}))) : []);
+      headSub.textContent = "chain 100 · " + REF + " head " + (s.erigon_head != null ? n(s.erigon_head) : "not available");
+      const ix = s.indexer || {};
+      foot.textContent = "Indexer tick " + (ix.last_tick ? U.age(Date.now() / 1000 - ix.last_tick) + " ago" : "not available") + " (" + (n(ix.tick_ms) || "–") + " ms). Indexed " + n(s.counts.block) + " blocks, " + n(s.counts.proof) + " proof rows (" + n(s.counts.real_proofs) + " real), " + n(s.counts.aggregate) + " ranges, " + n(s.counts.settlement) + " settlements." + (Object.keys(ix.errors || {}).length ? " Errors: " + JSON.stringify(ix.errors) : "");
+    };
+    const drawChart = () => { U.resetFigs(); chart.replaceChildren(provingFig(series.provers, ["zilkworm-zisk", "zilkworm-airbender"], {cls:"",
+      cap:"Real proofs only. MOCK emulator runs are not proofs and are left out here; their emulator execution time is on the zilkworm prover page. Click a point to open the block."})); };
+    await fill(s, b);
+    return {root, async refresh(){ const [s2, b2] = await Promise.all([api("/api/summary"), api("/api/blocks?limit=40" + (before ? "&before=" + encodeURIComponent(before) : ""))]); await fill(s2, b2); }, every:5000};
   },
 
-  async block(num) {
-    const d = await api('/api/blocks/' + num);
-    let h = `<div class="panel"><h2>Block ${n(num)} <a class="small" href="/block/${num-1}">previous</a> <a class="small" href="/block/${+num+1}">next</a></h2>`;
-    const b = d.block;
-    h += b ? kv([['hash (' + REF + ')', full(b.hash)], ['parent hash', full(b.parent_hash)], ['state root', full(b.state_root)],
-      ['timestamp', when(b.timestamp) + ' (' + ago(b.timestamp) + ')'], ['gas used', n(b.gas_used)], ['transactions', n(b.tx_count)]])
-      : '<p class="na">not indexed from ' + REF + ' (outside the tracked window or not fetched yet)</p>';
-    h += '</div>';
-    if (!d.proofs.length) h += '<div class="panel"><h2>Proofs</h2><p class="na">no proof for this block</p></div>';
+  async block(num_){
+    const d = await api("/api/blocks/" + num_), b = d.block, N = +num_;
+    const root = h("div");
+    root.append(h("div", {class:"pagehead"}, h("h1", null, "Block ", h("span", {class:"num"}, n(N))), h("span", {class:"sub"}, b ? U.when(b.timestamp) : ""),
+      h("span", {class:"grow"}), h("a", {class:"btn", href:"/block/" + (N - 1), "aria-label":"Previous block"}, "← ", n(N - 1)), h("a", {class:"btn", href:"/block/" + (N + 1), "aria-label":"Next block"}, n(N + 1), " →")));
+    const g = h("div", {class:"grid"});
+    root.append(g);
+    g.append(card("Block header", {sub:"from " + REF + ", independent of every prover"}, b ? kv([["hash (" + REF + ")", full(b.hash)], ["parent hash", full(b.parent_hash)], ["state root", full(b.state_root)],
+      ["timestamp", h("span", null, U.when(b.timestamp), " (", ago(b.timestamp), ")")], ["gas used", num(b.gas_used)], ["transactions", num(b.tx_count)]])
+      : h("p", {class:"na"}, "not indexed from " + REF + " (outside the tracked window or not fetched yet)")));
+    if (!d.proofs.length) g.append(card("Proofs", {}, h("div", {class:"empty"}, "No proof for this block.")));
     for (const p of d.proofs) {
       const pv = p.public_values_decoded, sp = p.span || {};
-      h += `<div class="panel"><h2>Proof by <a href="/prover/${esc(p.prover_id)}">${esc(p.prover_id)}</a> ${statusPill(p)}</h2>`;
-      if (sp.multi) h += `<p>This block is covered by a multi-block proof: one proof over blocks ${blk(sp.first)} to ${blk(sp.last)} (${n(sp.blocks)} blocks, ${sp.indexed_blocks.map(blk).join(' ')}). Its time and size are for the whole proof; the per-block time below is a share.</p>`;
-      h += kv([['public values check', esc(p.publics_check) + ': ' + esc(p.publics_detail || '')],
-        ['verification', esc(p.verification_status) + ': ' + esc(p.verification_detail || '')],
-        ['real or mock', (p.is_mock ? 'MOCK' : 'REAL') + ` <span class="small">(from ${esc(p.mock_basis || 'not available')}; backend ${esc(p.backend || 'not available')})</span>`],
-        ['claimed block hash', full(p.claimed_hash)],
-        ['emulator execution time', p.exec_ms == null ? NA : ms(p.exec_ms) + ' <span class="small">not proving time</span>'],
-        ['witness fetch (driver)', ms(p.witness_ms)], ['block job wall time (loop)', ms(p.wall_ms)],
-        ['proof covers', sp.multi ? `blocks ${sp.first} to ${sp.last}, ${n(sp.blocks)} blocks (multi-block proof)` : 'this block only (single-block proof)'],
-        ['total proving time (whole proof)', p.is_mock ? NA : ms(sp.total_prove_ms)],
-        [sp.multi ? 'proving time, per-block share' : 'proving time (real proofs)', ms(p.proving_ms) + (sp.multi ? ' <span class="small">a share: total / ' + n(sp.blocks) + ', not a separate measurement</span>' : '')],
-        ['GPU', p.gpu == null ? NA : esc(p.gpu)], ['guest ELF sha256', full(p.elf_sha256)],
-        ['tool', p.tool == null ? NA : esc(p.tool)], ['hardware id', p.hardware_id == null ? NA : esc(p.hardware_id)],
-        ['prover engine (event)', p.engine == null ? NA : esc(p.engine)],
-        ['block timestamp to proof event', ms(p.block_to_proof_ms)],
-        ['started', when(p.started_at)], ['proven', when(p.proven_at)], ['attempt', n(p.attempt)],
-        [p.is_mock ? 'emulator steps' : 'steps / cycles (prover-reported)', n(p.steps) + (sp.multi && sp.steps_span != null ? ` <span class="small">this block; whole proof ${n(sp.steps_span)}</span>` : '')], ['prover timings', p.timings ? esc(p.timings) : NA], ['gas used (prover)', n(p.gas_used)], ['transactions (prover)', n(p.tx_count)],
-        ['ms per million gas (emulator)', p.gas_used && p.exec_ms != null ? n(p.exec_ms / (p.gas_used/1e6), 1) : NA],
-        ['proof size' + (sp.multi ? ' (whole proof)' : ''), p.proof_size_bytes == null ? NA : n(p.proof_size_bytes) + ' bytes'], ['program VK', full(p.program_vk)]]);
-      h += '<h3>Public values</h3>';
+      const c = card(null, {cls:p.publics_check === "mismatch" ? "c12" : ""},
+        h("div", {class:"cardhead"}, h("h2", null, "Proof by ", h("a", {href:"/prover/" + encodeURIComponent(p.prover_id)}, p.prover_id)), U.proverKey(p.prover_id), proofBadges(p)),
+        sp.multi ? h("div", {class:"note"}, U.icon("info"), h("div", null, "This block is covered by a multi-block proof: one proof over blocks ", blk(sp.first), " to ", blk(sp.last), " (" + n(sp.blocks) + " blocks: ",
+          sp.indexed_blocks.flatMap((x, i) => i ? [" ", blk(x)] : [blk(x)]), "). Its time and size are for the whole proof; the per-block time below is a share.")) : null,
+        kv([["public values check", h("span", null, chk(p.publics_check), " ", h("span", {class:"small"}, p.publics_detail || ""))],
+          ["verification", h("span", null, p.verification_status || "", " ", h("span", {class:"small"}, p.verification_detail || ""))],
+          ["real or mock", h("span", null, kindBadge(p.is_mock), " ", h("span", {class:"small"}, "(from " + (p.mock_basis || "not available") + "; backend " + (p.backend || "not available") + ")"))],
+          ["claimed block hash", full(p.claimed_hash)],
+          ["emulator execution time", p.exec_ms == null ? null : h("span", null, ms(p.exec_ms), " ", h("span", {class:"small"}, "not proving time"))],
+          ["witness fetch (driver)", ms(p.witness_ms)], ["block job wall time (loop)", ms(p.wall_ms)],
+          ["proof covers", sp.multi ? "blocks " + n(sp.first) + " to " + n(sp.last) + ", " + n(sp.blocks) + " blocks (multi-block proof)" : "this block only (single-block proof)"],
+          ["total proving time (whole proof)", p.is_mock ? null : ms(sp.total_prove_ms)],
+          [sp.multi ? "proving time, per-block share" : "proving time (real proofs)", h("span", null, ms(p.proving_ms), sp.multi ? h("span", {class:"small"}, " a share: total / " + n(sp.blocks) + ", not a separate measurement") : null)],
+          ["GPU", p.gpu == null ? null : String(p.gpu)], ["guest ELF sha256", full(p.elf_sha256)],
+          ["tool", p.tool == null ? null : p.tool], ["hardware id", p.hardware_id == null ? null : h("span", {class:"mono"}, p.hardware_id)],
+          ["prover engine (event)", p.engine == null ? null : p.engine], ["block timestamp to proof event", ms(p.block_to_proof_ms)],
+          ["started", p.started_at ? U.when(p.started_at) : null], ["proven", p.proven_at ? U.when(p.proven_at) : null], ["attempt", num(p.attempt)],
+          [p.is_mock ? "emulator steps" : "steps / cycles (prover-reported)", h("span", {class:"num"}, num(p.steps), sp.multi && sp.steps_span != null ? h("span", {class:"small"}, " this block; whole proof " + n(sp.steps_span)) : null)],
+          ["prover timings", p.timings ? h("span", {class:"mono small"}, p.timings) : null], ["gas used (prover)", num(p.gas_used)], ["transactions (prover)", num(p.tx_count)],
+          ["ms per million gas (emulator)", p.gas_used && p.exec_ms != null ? n(p.exec_ms / (p.gas_used / 1e6), 1) : null],
+          ["proof size" + (sp.multi ? " (whole proof)" : ""), p.proof_size_bytes == null ? null : n(p.proof_size_bytes) + " bytes"], ["program VK", full(p.program_vk)]]),
+        h("h3", null, "Public values"));
       if (pv) {
-        const se = p.span_expected || {}, t = se.terminal || {}, an = se.anchor || {};
-        const row = (k, got, exp) => `<tr><td>${k}</td><td class="mono">${esc(got)}</td><td class="mono">${exp == null ? NA : esc(exp)}</td><td>${exp == null ? '' : String(got) === String(exp) ? '<span class="pill ok">match</span>' : '<span class="pill bad">MISMATCH</span>'}</td></tr>`;
-        const e = d.erigon_expected || {}, multi = sp.multi;
-        h += (multi ? `<p class="small">Public values of the whole proof: anchor is the parent of block ${sp.first}, terminal is block ${sp.last}.</p>` : '') +
-          '<table><tr><th>Field</th><th>Proof</th><th>' + REF + '</th><th></th></tr>' +
-          row('chain id', pv.chainId, e.chain_id) + row('terminal block number', pv.terminalNumber, sp.last) +
-          row('terminal block hash', pv.terminalHash, t.hash) + row('anchor number (parent of first block)', pv.anchorNumber, sp.first - 1) +
-          row('anchor hash', pv.anchorHash, an.hash) + row('terminal state root', pv.terminalStateRoot, t.state_root) +
-          row('anchor state root', pv.anchorStateRoot, an.state_root) + '</table>';
-        h += `<p class="small mono" style="word-break:break-all;white-space:normal">${esc(p.public_values)}</p>`;
-      } else h += '<p class="na">not available (not captured before the prover store pruned it)</p>';
-      h += '</div>';
+        const se = p.span_expected || {}, t = se.terminal || {}, an = se.anchor || {}, e = d.erigon_expected || {};
+        const row = (k, got, exp) => [k, h("span", {class:"full"}, String(got)), exp == null ? NA() : h("span", {class:"full"}, String(exp)), exp == null ? "" : String(got) === String(exp) ? badge("match") : badge("mismatch")];
+        if (sp.multi) c.append(h("p", {class:"small"}, "Public values of the whole proof: anchor is the parent of block " + n(sp.first) + ", terminal is block " + n(sp.last) + "."));
+        c.append(table([{t:"Field"}, {t:"Proof"}, {t:REF}, {t:"Check"}], [row("chain id", pv.chainId, e.chain_id), row("terminal block number", pv.terminalNumber, sp.last),
+          row("terminal block hash", pv.terminalHash, t.hash), row("anchor number (parent of first block)", pv.anchorNumber, sp.first - 1), row("anchor hash", pv.anchorHash, an.hash),
+          row("terminal state root", pv.terminalStateRoot, t.state_root), row("anchor state root", pv.anchorStateRoot, an.state_root)], {tall:true}),
+          h("p", {class:"full small", style:"margin-top:10px"}, p.public_values));
+      } else c.append(h("p", {class:"na"}, "not available (not captured before the prover store pruned it)"));
+      g.append(c);
     }
     for (const a of d.aggregates) {
-      h += `<div class="panel"><h2>Range ${n(a.range_from)} to ${n(a.range_to)} (${esc(a.prover_id)}) ${a.is_mock ? '<span class="pill mock">MOCK</span>' : '<span class="pill real">REAL</span>'}</h2>`;
-      h += kv([['status', esc(a.status)], ['public values check', esc(a.publics_check) + ': ' + esc(a.publics_detail || '')],
-        ['verification', esc(a.verification_status) + ': ' + esc(a.verification_detail || '')],
-        ['folds / wrapper', `${n(a.folds)} / ${esc(a.wrapper || 'not available')}`],
-        ['stage times', a.durations ? Object.entries(a.durations).map(([k, v]) => `${esc(k)} ${ms(v)}${a.stage_real && a.stage_real[k] ? (a.stage_real[k].real ? ' REAL' : ' MOCK') : ''}`).join(', ') : NA],
-        ['first block start to settle', ms(a.total_ms)], ['gas / txs / steps', `${n(a.gas_used)} / ${n(a.tx_count)} / ${n(a.steps_total)}`],
-        ['settlement tx (anvil, local test chain)', a.settlement ? `${full(a.settlement.tx_hash)} in anvil block ${n(a.settlement.anvil_block)}, gas ${n(a.settlement.gas_used)}, terminal vs ${REF}: ${esc(a.settlement.terminal_check)}` : (a.tx_hash ? full(a.tx_hash) + ' <span class="small">(from the run event; that run settled on its own local anvil, no longer running, so not re-checked here)</span>' : NA)]]);
-      h += '</div>';
+      g.append(card(null, {}, h("div", {class:"cardhead"}, h("h2", null, "Range ", n(a.range_from), " to ", n(a.range_to)), U.proverName(a.prover_id), kindBadge(a.is_mock)),
+        kv([["status", a.status], ["public values check", h("span", null, chk(a.publics_check), " ", h("span", {class:"small"}, a.publics_detail || ""))],
+          ["verification", (a.verification_status || "") + ": " + (a.verification_detail || "")], ["folds / wrapper", (n(a.folds) ?? "not available") + " / " + (a.wrapper || "not available")],
+          ["stage times", a.durations ? h("span", {class:"badges"}, Object.entries(a.durations).map(([k, v]) => h("span", {class:"badges"}, k + " " + U.msText(v), a.stage_real && a.stage_real[k] ? kindBadge(!a.stage_real[k].real) : null, " "))) : null],
+          ["first block start to settle", ms(a.total_ms)], ["gas / txs / steps", h("span", {class:"num"}, [a.gas_used, a.tx_count, a.steps_total].map(x => n(x) ?? "not available").join(" / "))],
+          ["settlement tx (anvil, local test chain)", a.settlement ? h("span", null, hash(a.settlement.tx_hash), " in anvil block " + n(a.settlement.anvil_block) + ", gas " + n(a.settlement.gas_used) + ", terminal vs " + REF + ": ", chk(a.settlement.terminal_check))
+            : a.tx_hash ? h("span", null, hash(a.tx_hash), h("span", {class:"small"}, " (from the run event; that run settled on its own local anvil, no longer running, so not re-checked here)")) : null]])));
     }
     for (const t of (d.settlements || []).filter(x => x.chain_id !== 31337)) {
-      h += `<div class="panel"><h2>Settled on ${esc(t.chain)} <span class="pill real">public test network</span></h2>` + kv([
-        ['range', `${blk(t.anchor_number + 1)} to ${blk(t.terminal_number)}`], ['contract', full(t.contract)],
-        ['transaction', txLink(t.explorer_url, t.tx_hash)], [t.chain + ' block', n(t.anvil_block)], ['gas used', n(t.gas_used)],
-        ['terminal hash vs ' + REF, t.terminal_check === 'match' ? '<span class="pill ok">match</span>' : t.terminal_check === 'mismatch' ? '<span class="pill bad">MISMATCH</span>' : esc(t.terminal_check)]]) + '</div>';
+      g.append(card(null, {}, h("div", {class:"cardhead"}, h("h2", null, "Settled on " + t.chain), badge("info", "public test network", {icon:"dot"})),
+        kv([["range", blkRange(t.anchor_number + 1, t.terminal_number)], ["contract", full(t.contract)], ["transaction", ext(t.explorer_url, t.tx_hash, "transaction hash")],
+          [t.chain + " block", num(t.anvil_block)], ["gas used", num(t.gas_used)], ["terminal hash vs " + REF, chk(t.terminal_check)]])));
     }
-    if (d.incidents.length) h += '<div class="panel"><h2>Incidents</h2>' + incTable(d.incidents) + '</div>';
-    return h;
+    if (d.incidents.length) g.append(card("Incidents", {}, incTable(d.incidents)));
+    return {root};
   },
 
-  async provers() {
-    const d = await api('/api/provers');
-    let h = '<div class="panel"><h2>Provers</h2><p class="small">Coverage and latency are over all tracked runs of each prover; coverage counts every block inside a run, including every block a multi-block proof covers. Feeds are finished, so nothing is measured against the chain head.</p>' +
-      '<table><tr><th>Prover</th><th>Kind</th><th>zkVM</th><th>Coverage</th><th>Block proofs</th><th>Distinct proofs</th><th>Multi-block</th><th>Proving p50 per proof</th><th>Proving p50 per block (share)</th><th>Block to proof p50</th><th>Emulator exec p50</th><th>Last proof</th><th>Skipped</th></tr>';
-    for (const r of d.items) {
-      const l = r.latency_all, hl = r.headline, mock = hl.kind === 'mock';
-      h += `<tr><td><a href="/prover/${esc(r.prover.id)}">${esc(r.prover.name)}</a> <span class="small">${esc(r.prover.id)}</span></td><td>${mock ? '<span class="pill mock">MOCK</span>' : '<span class="pill real">REAL</span>'}</td><td class="wrap">${esc(r.prover.zkvm || '')}</td>
-        <td>${pc(r.coverage_all.share)} <span class="small">${n(r.coverage_all.covered)}/${n(r.coverage_all.window)}</span></td>
-        <td>${n(hl.block_proofs)}</td><td>${n(hl.distinct_proofs)}</td><td>${hl.multi_block_proofs ? n(hl.multi_block_proofs) + ' <span class="small">covering ' + n(hl.blocks_in_multi_block_proofs) + ' blocks, up to ' + n(hl.max_span) + ' each</span>' : '0'}</td>
-        <td>${mock ? NA : ms(l.proving_per_proof.p50_ms)}</td><td>${mock ? NA : ms(l.proving.p50_ms)}</td><td>${ms(l.block_to_proof.p50_ms)}</td>
-        <td>${l.exec.count ? ms(l.exec.p50_ms) : NA}</td><td>${ago(r.last_proof_at)}</td><td>${n(r.skipped_events)}</td></tr>`;
-    }
-    h += '</table></div><div class="panel"><h2>Hardware (from the events)</h2><table><tr><th>Prover</th><th>Hardware</th><th>Proof tools</th><th>Source</th></tr>';
-    for (const r of d.items) {
-      h += `<tr><td>${esc(r.prover.id)}</td><td class="wrap">${esc(r.hardware_line)}</td><td class="small wrap">${r.tools.length ? r.tools.slice(0, 3).map(t => esc(t.tool ?? 'not available') + ' ' + (t.is_mock ? 'MOCK' : 'REAL') + ' (' + n(t.proofs) + ')').join('<br>') : NA}</td>
-        <td class="small">${r.source && r.source.present ? 'events connected' + (r.source.runs ? ', ' + r.source.runs + ' runs' : '') : 'events not found'}</td></tr>`;
-    }
-    return h + '</table></div>';
+  async provers(){
+    const d = await api("/api/provers");
+    const root = h("div", null, h("div", {class:"pagehead"}, h("h1", null, "Provers"), h("span", {class:"sub"}, "coverage and latency over all tracked runs of each prover")));
+    const g = h("div", {class:"grid"}); root.append(g);
+    g.append(card("Provers", {sub:"Coverage counts every block inside a run, including every block a multi-block proof covers. Feeds are finished, so nothing is measured against the chain head."},
+      table([{t:"Prover"}, {t:"Kind"}, {t:"zkVM"}, {t:"Coverage", n:true}, {t:""}, {t:"Block proofs", n:true}, {t:"Distinct proofs", n:true}, {t:"Multi-block", n:true}, {t:"Proving p50 per proof", n:true}, {t:"Proving p50 per block (share)", n:true}, {t:"Block to proof p50", n:true}, {t:"Emulator exec p50", n:true}, {t:"Last proof"}, {t:"Skipped", n:true}],
+        d.items.map(r => { const l = r.latency_all, hl = r.headline, mock = hl.kind === "mock", c = r.coverage_all;
+          return [h("span", {class:"badges"}, U.proverKey(r.prover.id), h("a", {href:"/prover/" + encodeURIComponent(r.prover.id)}, r.prover.name), h("span", {class:"small"}, r.prover.id)), kindBadge(mock),
+            h("span", {class:"small"}, r.prover.zkvm || ""), pct(c.share), h("div", {class:"meter", style:"width:70px", title:n(c.covered) + " of " + n(c.window) + " blocks"}, h("i", {style:"width:" + ((c.share || 0) * 100) + "%"})),
+            num(hl.block_proofs), num(hl.distinct_proofs), hl.multi_block_proofs ? h("span", {title:"covering " + n(hl.blocks_in_multi_block_proofs) + " blocks, up to " + n(hl.max_span) + " each"}, n(hl.multi_block_proofs)) : "0",
+            mock ? NA() : ms(l.proving_per_proof.p50_ms), mock ? NA() : ms(l.proving.p50_ms), ms(l.block_to_proof.p50_ms), l.exec.count ? ms(l.exec.p50_ms) : NA(), ago(r.last_proof_at), num(r.skipped_events)]; }), {tall:true})));
+    g.append(card("Hardware", {sub:"from the events"}, table([{t:"Prover"}, {t:"Hardware"}, {t:"Proof tools"}, {t:"Source"}], d.items.map(r => [U.proverName(r.prover.id),
+      h("div", {style:"white-space:normal;min-width:240px"}, r.hardware_line), h("div", {class:"small", style:"white-space:normal"}, r.tools.length ? r.tools.slice(0, 3).map(t => h("div", null, (t.tool == null ? "not available" : t.tool) + " ", kindBadge(t.is_mock), " " + n(t.proofs))) : NA()),
+      h("span", {class:"small"}, r.source && r.source.present ? "events connected" + (r.source.runs ? ", " + r.source.runs + " runs" : "") : "events not found")]), {tall:true})));
+    return {root, every:15000};
   },
 
-  async prover(id) {
-    const d = await api('/api/provers/' + encodeURIComponent(id));
-    const p = d.prover, l = d.latency_all, l1 = d.latency_all, hl = d.headline;
-    let h = `<div class="panel"><h2>${esc(p.name)} <span class="small">${esc(p.id)}</span></h2>` + kv([
-      ['team', esc(p.team || 'not available')], ['zkVM', esc(p.zkvm || 'not available')], ['execution client', esc(p.execution_client || 'not available')],
-      ['proving mode', esc(p.proving_mode || 'not available')], ['hardware', esc(JSON.stringify(p.hardware))],
-      ['guest ELF sha256', full(p.elf_sha256)], ['aggregation and settlement', p.aggregates ? 'yes' : 'no (per-block proofs only)'],
-      ['event log', full(p.events_path)], ['self-reported fields', esc(p.self_reported.join(', '))],
-      ['tracked from block', d.tracked_from_block == null ? NA : blk(d.tracked_from_block)],
-      ['hardware (from events)', esc(d.hardware_line)],
-      ['real or mock', hl.kind === 'mock' ? '<span class="pill mock">MOCK</span>' : '<span class="pill real">REAL</span>'],
-      ['block proofs / distinct proofs', `${n(hl.block_proofs)} / ${n(hl.distinct_proofs)}`],
-      ['multi-block proofs', hl.multi_block_proofs ? `${n(hl.multi_block_proofs)}, covering ${n(hl.blocks_in_multi_block_proofs)} blocks, up to ${n(hl.max_span)} per proof` : '0'],
-      ['proofs by check and kind', esc(JSON.stringify(d.proof_counts))]]) + '</div>';
-    h += '<div class="panel"><h2>Runs (block spans measured for coverage)</h2><table><tr><th>Run</th><th>First block</th><th>Last block</th></tr>' + d.segments.map(g => `<tr><td>${esc(g.run || 'single feed')}</td><td>${blk(g.first_block)}</td><td>${g.last_block == null ? 'open (to head)' : blk(g.last_block)}</td></tr>`).join('') + '</table></div>';
-    h += '<div class="panel"><h2>Tools and hardware (from events)</h2>' + toolTable(d.tools) + '</div>';
-    h += '<div class="cards">';
-    for (const [w, c] of Object.entries(d.coverage)) h += card('coverage ' + w, pc(c.share), c.window ? `${n(c.covered)} of ${n(c.window)} blocks (${n(c.from_block)} to ${n(c.to_block)})` : esc(c.note || 'no blocks'));
-    h += card('ms per million gas, p50', l.ms_per_mgas.p50 == null ? NA : n(l.ms_per_mgas.p50, 1), `p90 ${l.ms_per_mgas.p90 == null ? 'not available' : n(l.ms_per_mgas.p90, 1)}; total ${l.ms_per_mgas.aggregate == null ? 'not available' : n(l.ms_per_mgas.aggregate, 1)} (emulator exec)`);
-    h += card('proving ms per million gas, p50', l.proving_ms_per_mgas.p50 == null ? NA : n(l.proving_ms_per_mgas.p50, 1), `p90 ${l.proving_ms_per_mgas.p90 == null ? 'not available' : n(l.proving_ms_per_mgas.p90, 1)} (real proofs)`);
-    h += card('missed blocks (all)', n(d.missed_blocks.length), d.missed_blocks.length ? 'newest ' + d.missed_blocks[0] : 'none');
-    h += '</div>';
-    h += '<div class="panel"><h2>Emulator execution time, all runs</h2><p class="small">' + esc(l.exec.basis) + '</p>' + kv(distRows(l.exec, 'exec')) + hist(l.exec.histogram) + '</div>';
-    h += '<div class="panel"><h2>Block job wall time, all runs</h2><p class="small">' + esc(l.wall.basis) + '</p>' + kv(distRows(l.wall, 'wall')) + '</div>';
-    h += '<div class="panel"><h2>Proving time (real proofs), all runs</h2>' + (l.proving.count ? '<p class="small">Per block; for a multi-block proof the figure is a per-block share (total / blocks).</p>' + kv(distRows(l.proving, 'proving')) + hist(l.proving.histogram) + '<h3>Per proof (a multi-block proof counts once)</h3>' + kv(distRows(l.proving_per_proof, 'proving per proof')) + hist(l.proving_per_proof.histogram) : '<p class="na">not available: no real proofs with a proving time yet</p>') + '</div>';
-    h += '<div class="panel"><h2>Block timestamp to proof event, all runs</h2>' + kv(distRows(l1.block_to_proof, 'block to proof')) + '</div>';
-    h += '<div class="panel"><h2>Missed blocks</h2>' + (d.missed_blocks.length ? d.missed_blocks.map(blk).join(' ') : '<p class="small">none in the tracked window</p>') + '</div>';
-    if (d.open_incidents.length) h += '<div class="panel"><h2>Open incidents</h2>' + incTable(d.open_incidents) + '</div>';
-    return h;
+  async prover(id){
+    const [d, sr] = await Promise.all([api("/api/provers/" + encodeURIComponent(id)), api("/api/series?prover=" + encodeURIComponent(id))]);
+    const p = d.prover, l = d.latency_all, hl = d.headline, mock = hl.kind === "mock", pk = U.prover(id), col = U.color(pk.slot);
+    const root = h("div", null, h("div", {class:"pagehead"}, U.proverKey(id), h("h1", null, p.name), h("span", {class:"sub mono"}, p.id), kindBadge(mock, {lg:true})));
+    const tiles = h("div", {class:"grid"}); root.append(tiles);
+    for (const [w, c] of Object.entries(d.coverage)) tiles.append(tile({lab:"Coverage, " + (w === "all" ? "all runs" : "last " + w), val:c.share == null ? null : n(c.share * 100, 1), unit:c.share == null ? null : "%",
+      sub:c.window ? n(c.covered) + " of " + n(c.window) + " blocks (" + n(c.from_block) + " to " + n(c.to_block) + ")" : (c.note || "no blocks in this window")}));
+    tiles.append(tile({lab:"Missed blocks, all runs", val:n(d.missed_blocks.length), state:d.missed_blocks.length ? "warn" : null, badge:d.missed_blocks.length ? badge("missed") : badge("ok", "none"),
+      sub:d.missed_blocks.length ? h("span", null, "newest ", blk(d.missed_blocks[0])) : "none in the tracked window"}));
+    const charts = h("div", {class:"grid"}); root.append(charts);
+    const rows = (sr.provers || {})[id] || [];
+    const one = {[id]:rows};
+    charts.append(provingFig(one, [id], {cls:"c8", title:mock ? "Emulator execution time per block (MOCK, not proving time)" : "Proving time per proof",
+      sub:mock ? "seconds, by block; ZisK emulator run, no proof is produced" : "seconds, by block; a multi-block proof is drawn across the blocks it covers"}));
+    const dist = mock ? l.exec : l.proving_per_proof;
+    charts.append(dist.count ? histFig(mock ? "Emulator execution time distribution" : "Proving time per proof, distribution", dist, {cls:"c4", color:col, sub:"seconds; " + n(dist.count) + " samples",
+      cap:dist.basis}) : card(mock ? "Emulator execution time distribution" : "Proving time per proof, distribution", {cls:"c4"}, h("div", {class:"empty"}, "Not available: no samples yet.")));
+    const unit = id === "zilkworm-airbender" ? "cycles" : "steps";
+    const pts = (mock ? rows.map(r => ({x:r[4], y:r[3], b:r[0]})) : perProof(rows).map(q => ({x:q.steps, y:q.y, b:q.x, b2:q.x2}))).filter(q => q.x && q.y != null).map(q => (q.y /= 1000, q));
+    charts.append(U.figure((mock ? "Emulator steps against emulator time" : unit[0].toUpperCase() + unit.slice(1) + " against proving time"), {cls:"c6",
+      sub:"one point per " + (mock ? "block" : "proof") + "; x: " + unit + " (prover-reported)" + (id === "zilkworm-airbender" ? ", not comparable with ZisK steps" : "") + ", y: seconds",
+      table:() => table([{t:"Blocks"}, {t:unit, n:true}, {t:"Time", u:"s", n:true}], pts.slice(-300).reverse().map(q => [q.b2 ? blkRange(q.b, q.b2) : blk(q.b), n(q.x), n(q.y, 2)]), {max:360})},
+      (fig) => U.xy(fig, {series:[{id, label:id, color:col, shape:pk.shape, points:pts}], height:220, aria:"steps against time", xmin:0, xfmt:U.compact, yfmt:v => n(v, v % 1 ? 1 : 0),
+        tip:q => ({head:q.b2 ? "Blocks " + n(q.b) + " to " + n(q.b2) : "Block " + n(q.b), rows:[{k:col, v:n(q.y, 2) + " s", l:mock ? "emulator time" : "proving time"}, {v:n(q.x), l:unit}]}), href:q => "/block/" + q.b})));
+    const b2p = l.block_to_proof;
+    charts.append(b2p.count ? histFig("Block timestamp to proof event", b2p, {cls:"c6", color:col, sub:"seconds; includes waiting for the block, witness fetch and the run", cap:b2p.basis})
+      : card("Block timestamp to proof event", {cls:"c6"}, h("div", {class:"empty"}, "Not available.")));
+    const g = h("div", {class:"grid"}); root.append(g);
+    const selfRep = f => (p.self_reported || []).includes(f) ? badge("idle", "self-reported", {icon:"info"}) : null;
+    const lab = (t, f) => h("span", {class:"badges"}, t, selfRep(f));
+    g.append(card("About this prover", {cls:"c6", sub:"fields the prover reports about itself are marked self-reported"}, kv([[lab("team", "team"), p.team], [lab("zkVM", "zkvm"), p.zkvm], [lab("execution client", "execution_client"), p.execution_client], [lab("proving mode", "proving_mode"), p.proving_mode],
+      [lab("hardware", "hardware"), h("span", {class:"mono small"}, JSON.stringify(p.hardware))], ["guest ELF sha256", full(p.elf_sha256)], ["aggregation and settlement", p.aggregates ? "yes" : "no (per-block proofs only)"],
+      ["event log", full(p.events_path)], ["self-reported fields", p.self_reported.join(", ")], ["tracked from block", blk(d.tracked_from_block)], ["hardware (from events)", d.hardware_line],
+      ["real or mock", kindBadge(mock)], ["block proofs / distinct proofs", n(hl.block_proofs) + " / " + n(hl.distinct_proofs)],
+      ["multi-block proofs", hl.multi_block_proofs ? n(hl.multi_block_proofs) + ", covering " + n(hl.blocks_in_multi_block_proofs) + " blocks, up to " + n(hl.max_span) + " per proof" : "0"],
+      ["proofs by check and kind", h("span", {class:"badges"}, Object.entries(d.proof_counts).map(([k, v]) => h("span", {class:"small mono"}, k + " " + n(v) + "  ")))]])));
+    g.append(card("Latency", {cls:"c6", sub:"all runs; separate measures, never mixed"}, kv([
+      ...distKV(l.exec, "emulator exec"), ...(l.wall.count ? distKV(l.wall, "block job wall") : []),
+      ...(l.proving.count ? [...distKV(l.proving, "proving per block (share)"), ...distKV(l.proving_per_proof, "proving per proof")] : [["proving time", NA("not available: no real proofs with a proving time yet")]]),
+      ...distKV(l.block_to_proof, "block to proof"),
+      ["ms per million gas, p50 (emulator)", l.ms_per_mgas.p50 == null ? null : h("span", {class:"num"}, n(l.ms_per_mgas.p50, 1) + "  (p90 " + (l.ms_per_mgas.p90 == null ? "not available" : n(l.ms_per_mgas.p90, 1)) + "; total " + (l.ms_per_mgas.aggregate == null ? "not available" : n(l.ms_per_mgas.aggregate, 1)) + ")")],
+      ["proving ms per million gas, p50", l.proving_ms_per_mgas.p50 == null ? null : h("span", {class:"num"}, n(l.proving_ms_per_mgas.p50, 1) + "  (p90 " + (l.proving_ms_per_mgas.p90 == null ? "not available" : n(l.proving_ms_per_mgas.p90, 1)) + ", real proofs)")]])));
+    g.append(card("Runs", {cls:"c6", sub:"block spans measured for coverage"}, table([{t:"Run"}, {t:"First block", n:true}, {t:"Last block", n:true}, {t:"Blocks", n:true}],
+      d.segments.map(s => [s.run || "single feed", blk(s.first_block), s.last_block == null ? "open (to head)" : blk(s.last_block), s.last_block == null ? null : n(s.last_block - s.first_block + 1)]), {empty:"No runs."})));
+    g.append(card("Tools and hardware", {cls:"c6", sub:"from events"}, d.tools.length ? table([{t:"Tool"}, {t:"Hardware id"}, {t:"GPU"}, {t:"Engine"}, {t:"Kind"}, {t:"Proofs", n:true}, {t:"Last"}],
+      d.tools.map(t => [t.tool, t.hardware_id ? h("span", {class:"mono small"}, t.hardware_id) : null, t.gpu, t.engine, kindBadge(t.is_mock), n(t.proofs), ago(t.last_at)])) : h("div", {class:"empty"}, "Not available.")));
+    g.append(card("Missed blocks", {sub:d.missed_blocks.length ? n(d.missed_blocks.length) + " blocks, newest first" : null}, d.missed_blocks.length ? h("div", {class:"badges", style:"gap:6px 12px"}, d.missed_blocks.map(blk)) : h("div", {class:"empty"}, "None in the tracked window.")));
+    if (d.open_incidents.length) g.append(card("Open incidents", {}, incTable(d.open_incidents)));
+    return {root, every:30000};
   },
 
-  async settlement() {
-    const [d, ag] = await Promise.all([api('/api/settlements?limit=300'), api('/api/aggregates?prover=zilkworm-zisk&limit=100')]);
-    const chk = c => c === 'match' ? '<span class="pill ok">match</span>' : c === 'mismatch' ? '<span class="pill bad">MISMATCH</span>' : esc(c);
-    const pub = d.items.filter(x => x.chain_id !== 31337), loc = d.items.filter(x => x.chain_id === 31337);
-    let h = '<div class="panel"><h2>Sepolia (chain 11155111) <span class="pill real">public test network</span></h2><p class="small">RangeVerified events read over public JSON-RPC from each contract\'s deployment block, with a stored cursor. Each settled terminal hash and state root is compared with ' + REF + '.</p>' +
-      '<table><tr><th>Contract</th><th>Guest</th><th>Deployed (Sepolia block)</th><th>Anchor (Gnosis)</th><th>SNARK verifier</th><th>Ranges</th><th>Terminal vs ' + REF + '</th><th>Scanned to</th></tr>';
-    for (const c of d.contracts) {
-      h += `<tr><td><a class="mono" href="${esc(c.explorer_address.replace('<addr>', c.address))}" target="_blank" rel="noopener noreferrer">${esc(c.address)}</a></td><td>${esc(c.label)} <span class="small">${esc(c.elf_label || '')}</span></td><td>${n(c.from_block)}</td>
-        <td>${c.anchor ? blk(c.anchor.number) : NA}</td><td>${c.verifier ? `<a class="mono" href="${esc(c.explorer_address.replace('<addr>', c.verifier))}" target="_blank" rel="noopener noreferrer">${esc(c.verifier.slice(0, 10))}..${esc(c.verifier.slice(-6))}</a>` : NA}</td>
-        <td>${n(c.ranges)}</td><td>${n(c.matches)} match, ${n(c.mismatches)} mismatch</td><td>${c.cursor == null ? NA : n(c.cursor)} of ${n(c.chain_head)}</td></tr>`;
-    }
-    h += '</table></div>';
-    h += '<div class="panel"><h2>Settled ranges on Sepolia</h2><table><tr><th>Chain</th><th>Gnosis range</th><th>Contract</th><th>Transaction</th><th>Sepolia block</th><th>Settled</th><th>Gas used</th><th>Proof system</th><th>Terminal vs ' + REF + '</th><th>Real proofs behind it</th></tr>';
-    for (const s of pub) {
-      h += `<tr><td>${esc(s.chain)}</td><td>${blk(s.anchor_number + 1)} to ${blk(s.terminal_number)}</td><td>${short(s.contract)}</td><td>${txLink(s.explorer_url, s.tx_hash)}</td><td>${n(s.anvil_block)}</td><td>${when(s.anvil_time)}</td><td>${n(s.gas_used)}</td>
-        <td>${esc(s.proof_system || '')} ${s.is_aggregate ? '<span class="small">aggregate</span>' : ''}</td><td>${chk(s.terminal_check)}</td>
-        <td class="small wrap">${s.real_spans.length ? spanText(s.real_spans) : NA}</td></tr>`;
-    }
-    if (!pub.length) h += '<tr><td colspan="10" class="na">no Sepolia ranges indexed yet</td></tr>';
-    h += '</table></div>';
-    const real = ag.items.filter(a => !a.is_mock);
-    h += '<div class="panel"><h2>Ranges proved by the real ZisK runs</h2><p class="small">From the run events and stores. Each run settled on its own local anvil (gone, so the local transaction is the event\'s claim); a range also shown on Sepolia was submitted there too. Public values are compared with ' + REF + '.</p>' +
-      '<table><tr><th>Range</th><th>Run</th><th>Proofs (spans)</th><th>Txs / gas</th><th>Steps</th><th>First block start to settled</th><th>Range public values vs ' + REF + '</th><th>Local anvil tx (event)</th><th>Sepolia</th></tr>';
-    for (const a of real) {
-      h += `<tr><td>${blk(a.range_from)} to ${blk(a.range_to)}</td><td>${esc(a.run || '')}</td><td class="small wrap">${a.spans.length} proofs: ${spanText(a.spans)}</td>
-        <td>${n(a.tx_count)} / ${n(a.gas_used)}</td><td>${n(a.steps_total)}</td><td>${ms(a.total_ms)}</td><td>${a.status === 'done' ? chk(a.publics_check) : esc(a.status)}</td>
-        <td>${a.tx_hash ? short(a.tx_hash) : NA}</td><td>${a.public_chain.length ? a.public_chain.map(c => txLink(c.explorer_url, c.tx_hash)).join(' ') : '<span class="small">not submitted</span>'}</td></tr>`;
-    }
-    h += '</table></div>';
-    h += `<div class="panel"><h2>Local test chain (anvil, chain 31337) <span class="pill mock">MOCK</span></h2><p class="small">${esc(d.network)}. Settlements of the mock loop only.</p>` + kv([['range verifier', full(d.contract)], ['mock verifier', full(d.mock_verifier)],
-      ['anchor', d.anchor ? `${blk(d.anchor.number)} ${short(d.anchor.hash)}` : NA], ['anvil head', d.anvil_head == null ? NA : n(d.anvil_head)], ['ranges indexed', n(loc.length)]]) + '</div>';
-    if (d.unsettled_ranges.length) h += '<div class="panel"><h2>Ranges not settled yet</h2><table><tr><th>Prover</th><th>Range</th><th>Status</th><th>Attempt</th></tr>' +
-      d.unsettled_ranges.map(r => `<tr><td>${esc(r.prover_id)}</td><td>${blk(r.range_from)} to ${blk(r.range_to)}</td><td>${esc(r.status)}</td><td>${n(r.attempt)}</td></tr>`).join('') + '</table></div>';
-    h += '<div class="panel"><h2>Local anvil settlements (latest 100)</h2><table><tr><th>Range</th><th>Anvil tx (local test chain)</th><th>Anvil block</th><th>Gas</th><th>Proof system</th><th>Terminal vs ' + REF + '</th><th>Range publics</th><th>Wrap</th><th>Start to settle</th></tr>';
-    for (const s of loc.slice(0, 100)) {
-      const a = s.aggregate || {};
-      h += `<tr><td>${blk(s.anchor_number + 1)} to ${blk(s.terminal_number)}</td><td>${short(s.tx_hash)}</td><td>${n(s.anvil_block)}</td><td>${n(s.gas_used)}</td>
-        <td>${esc(s.proof_system || '')} ${s.is_aggregate ? '<span class="small">aggregate</span>' : ''}</td><td>${chk(s.terminal_check)}</td>
-        <td>${a.publics_check ? esc(a.publics_check) : NA}</td><td>${a.is_mock == null ? NA : a.is_mock ? '<span class="pill mock">MOCK</span>' : '<span class="pill real">REAL</span>'}</td><td>${ms(a.total_ms)}</td></tr>`;
-    }
-    return h + '</table></div>';
+  async settlement(){
+    const [d, ag, sm] = await Promise.all([api("/api/settlements?limit=300"), api("/api/aggregates?prover=zilkworm-zisk&limit=100"), api("/api/summary")]);
+    const st = (sm.headline || {})._settlements || {};
+    const pub = d.items.filter(x => x.chain_id !== 31337), loc = d.items.filter(x => x.chain_id === 31337), real = ag.items.filter(a => !a.is_mock);
+    const root = h("div", null, h("div", {class:"pagehead"}, h("h1", null, "Settlement"), h("span", {class:"sub"}, "ranges verified on-chain, terminal hash compared with " + REF)));
+    const last = pub[0];
+    const tiles = h("div", {class:"grid"},
+      tile({lab:"Ranges settled on Sepolia", badge:badge("real"), val:n(pub.length), sub:n(pub.filter(x => x.terminal_check === "match").length) + " with terminal hash matching " + REF}),
+      tile({lab:"Last Sepolia settlement", val:last ? U.age(Date.now() / 1000 - last.anvil_time) + " ago" : null, badge:last ? chk(last.terminal_check) : null,
+        sub:last ? h("span", null, "Gnosis ", blkRange(last.anchor_number + 1, last.terminal_number), " · ", ext(last.explorer_url, last.tx_hash, "transaction hash")) : "none indexed yet"}),
+      tile({lab:"Real ZisK ranges proved", badge:badge("real"), val:n(real.filter(a => a.status === "done").length), sub:n(real.filter(a => a.public_chain.length).length) + " also submitted to Sepolia" + (real.some(a => a.status !== "done") ? " · " + n(real.filter(a => a.status !== "done").length) + " not done (abandoned or open)" : "")}),
+      tile({lab:"Local anvil settlements", badge:badge("mock"), val:n(st.local), sub:"chain 31337, a local test chain on this machine"}));
+    root.append(tiles);
+    const g = h("div", {class:"grid"}); root.append(g);
+    g.append(card("Sepolia contracts", {sub:"chain 11155111, a public test network. RangeVerified events read over public JSON-RPC from each contract's deployment block, with a stored cursor."},
+      table([{t:"Contract"}, {t:"Guest"}, {t:"Deployed", u:"Sepolia block", n:true}, {t:"Anchor", u:"Gnosis", n:true}, {t:"SNARK verifier"}, {t:"Ranges", n:true}, {t:"Terminal vs " + REF}, {t:"Scanned to", n:true}],
+        d.contracts.map(c => [ext(c.explorer_address.replace("<addr>", c.address), c.address, "contract address"), h("span", null, c.label, " ", h("span", {class:"small"}, c.elf_label || "")), n(c.from_block),
+          c.anchor ? blk(c.anchor.number) : null, c.verifier ? ext(c.explorer_address.replace("<addr>", c.verifier), c.verifier, "verifier address") : null, n(c.ranges),
+          h("span", {class:"badges"}, c.matches ? badge("match", n(c.matches) + " match") : null, c.mismatches ? badge("mismatch", n(c.mismatches) + " MISMATCH") : null, !c.matches && !c.mismatches ? NA("none yet") : null),
+          c.cursor == null ? null : h("span", {title:"chain head " + n(c.chain_head)}, n(c.cursor))]), {empty:"No Sepolia contracts configured."})));
+    g.append(card("Settled ranges on Sepolia", {}, table([{t:"Gnosis range"}, {t:"Contract"}, {t:"Transaction"}, {t:"Sepolia block", n:true}, {t:"Settled"}, {t:"Gas used", n:true}, {t:"Proof system"}, {t:"Terminal vs " + REF}, {t:"Real proofs behind it"}],
+      pub.map(s => [blkRange(s.anchor_number + 1, s.terminal_number), hash(s.contract, {label:"contract"}), ext(s.explorer_url, s.tx_hash, "transaction hash"), n(s.anvil_block), ago(s.anvil_time), n(s.gas_used),
+        h("span", {class:"small"}, (s.proof_system || "") + (s.is_aggregate ? " · aggregate" : "")), chk(s.terminal_check), h("div", {class:"small", style:"white-space:normal;min-width:200px"}, s.real_spans.length ? spanText(s.real_spans) : "not available")]),
+      {empty:"No Sepolia ranges indexed yet."})));
+    g.append(card("Ranges proved by the real ZisK runs", {sub:"From the run events and stores. Each run settled on its own local anvil (gone, so the local transaction is the event's claim); a range also shown on Sepolia was submitted there too. Public values are compared with " + REF + "."},
+      table([{t:"Range"}, {t:"Run"}, {t:"Proofs (spans)"}, {t:"Txs", n:true}, {t:"Gas", n:true}, {t:"Steps", n:true}, {t:"First block start to settled", n:true}, {t:"Range public values vs " + REF}, {t:"Local anvil tx (event)"}, {t:"Sepolia"}],
+        real.map(a => [blkRange(a.range_from, a.range_to), a.run || "", h("div", {class:"small", style:"white-space:normal;min-width:180px"}, a.spans.length + " proofs: " + spanText(a.spans)), n(a.tx_count), n(a.gas_used), n(a.steps_total), ms(a.total_ms),
+          a.status === "done" ? chk(a.publics_check) : badge("idle", a.status), a.tx_hash ? hash(a.tx_hash) : null,
+          a.public_chain.length ? h("span", {class:"badges"}, a.public_chain.map(c => ext(c.explorer_url, c.tx_hash, "transaction hash"))) : h("span", {class:"small"}, "not submitted")]), {empty:"No real ranges."})));
+    g.append(card(null, {cls:"c6"}, h("div", {class:"cardhead"}, h("h2", null, "Local test chain (anvil, chain 31337)"), badge("mock")), h("p", {class:"small"}, d.network + ". Settlements of the mock loop only."),
+      kv([["range verifier", full(d.contract)], ["mock verifier", full(d.mock_verifier)], ["anchor", d.anchor ? h("span", null, blk(d.anchor.number), " ", hash(d.anchor.hash)) : null],
+        ["anvil head", num(d.anvil_head)], ["ranges indexed", num(loc.length)]])));
+    g.append(card("Ranges not settled yet", {cls:"c6"}, table([{t:"Prover"}, {t:"Range"}, {t:"Status"}, {t:"Attempt", n:true}],
+      d.unsettled_ranges.map(r => [U.proverName(r.prover_id), blkRange(r.range_from, r.range_to), badge(r.status === "failed" ? "failed" : "idle", r.status), n(r.attempt)]), {empty:"None: every range is settled."})));
+    g.append(card("Local anvil settlements", {sub:"latest 100"}, table([{t:"Range"}, {t:"Anvil tx", u:"local test chain"}, {t:"Anvil block", n:true}, {t:"Gas", n:true}, {t:"Proof system"}, {t:"Terminal vs " + REF}, {t:"Range publics"}, {t:"Wrap"}, {t:"Start to settle", n:true}],
+      loc.slice(0, 100).map(s => { const a = s.aggregate || {}; return [blkRange(s.anchor_number + 1, s.terminal_number), hash(s.tx_hash), n(s.anvil_block), n(s.gas_used), h("span", {class:"small"}, (s.proof_system || "") + (s.is_aggregate ? " · aggregate" : "")),
+        chk(s.terminal_check), a.publics_check ? chk(a.publics_check) : null, a.is_mock == null ? null : kindBadge(a.is_mock), ms(a.total_ms)]; }), {empty:"None."})));
+    return {root, every:30000};
   },
 
-  async incidents() {
-    const d = await api('/api/incidents?limit=500');
-    return '<div class="panel"><h2>Incidents</h2>' + (d.items.length ? incTable(d.items) : '<p class="small">none recorded</p>') + '</div>';
+  async incidents(){
+    const st = qs.get("status") === "open" ? "open" : "";
+    const d = await api("/api/incidents?limit=500" + (st ? "&status=open" : ""));
+    const seg = h("div", {class:"seg", role:"group", "aria-label":"Filter"}, [["", "All"], ["open", "Open"]].map(([v, t]) => h("button", {type:"button", "aria-pressed":String(v === st), onclick:() => { location.search = v ? "?status=" + v : ""; }}, t)));
+    const open = d.items.filter(i => i.status === "open").length;
+    return {root:h("div", null, h("div", {class:"pagehead"}, h("h1", null, "Incidents"), h("span", {class:"sub"}, n(d.items.length) + " shown" + (st ? "" : ", " + n(open) + " open")), h("span", {class:"grow"}), seg),
+      h("div", {class:"grid"}, card(null, {}, incTable(d.items, {empty:st ? "No open incidents." : "No incidents recorded.", max:900})))), every:15000};
   },
 
-  async method() {
-    const d = await api('/api/method');
-    return '<div class="panel"><h2>Method</h2>' + kv(d.items.map(([k, v]) => [k, esc(v)])) + '</div>';
-  },
+  async method(){
+    const d = await api("/api/method");
+    return {root:h("div", null, h("div", {class:"pagehead"}, h("h1", null, "Method"), h("span", {class:"sub"}, "where every number on these pages comes from")),
+      h("div", {class:"grid"}, card(null, {}, kv(d.items.map(([k, v]) => [h("b", {style:"color:var(--ink)"}, k), v])))))};
+  }
 };
 
-function spanText(sp) {
-  const one = sp.filter(x => x[0] === x[1]).length, multi = sp.filter(x => x[0] !== x[1]);
-  return [one ? n(one) + ' single-block' : '', ...multi.map(x => 'K' + (x[1] - x[0] + 1) + ' ' + x[0] + ' to ' + x[1])].filter(Boolean).join(', ');
-}
-function toolTable(ts) {
-  if (!ts.length) return '<p class="na">not available</p>';
-  return '<table><tr><th>Tool</th><th>Hardware id</th><th>GPU</th><th>Engine</th><th>Kind</th><th>Proofs</th><th>Last</th></tr>' + ts.map(t =>
-    `<tr><td>${t.tool == null ? NA : esc(t.tool)}</td><td>${t.hardware_id == null ? NA : esc(t.hardware_id)}</td><td>${t.gpu == null ? NA : esc(t.gpu)}</td>
-     <td>${t.engine == null ? NA : esc(t.engine)}</td><td>${mockPill(t.is_mock)}</td><td>${n(t.proofs)}</td><td>${ago(t.last_at)}</td></tr>`).join('') + '</table>';
-}
-function incTable(items) {
-  return '<table><tr><th>Status</th><th>Type</th><th>Prover</th><th>Blocks</th><th>Opened</th><th>Resolved</th><th>Detail</th></tr>' + items.map(i =>
-    `<tr><td>${i.status === 'open' ? '<span class="pill bad">open</span>' : '<span class="pill idle">resolved</span>'}</td><td>${esc(i.type)}</td><td>${esc(i.prover_id || '')}</td>
-     <td>${i.block_from == null ? '' : blk(i.block_from) + (i.block_to != null && i.block_to !== i.block_from ? ' to ' + blk(i.block_to) : '')}</td>
-     <td>${ago(i.opened_at)}</td><td>${i.resolved_at ? ago(i.resolved_at) : ''}</td><td class="wrap small">${esc(i.detail || '')}</td></tr>`).join('') + '</table>';
-}
-
-let timer = null;
-async function render() {
-  if (REF == null) { try { await api('/api/summary'); } catch (e) {} if (REF == null) REF = 'Erigon'; }
+let cur = null, timer = null;
+async function route(){
   const path = location.pathname;
   let m, fn;
-  if (path === '/') fn = () => pages.home();
+  if (path === "/") fn = () => pages.home();
   else if ((m = path.match(/^\/block\/(\d+)$/))) fn = () => pages.block(m[1]);
   else if ((m = path.match(/^\/prover\/([A-Za-z0-9._-]+)$/))) fn = () => pages.prover(m[1]);
-  else if (pages[path.slice(1)]) fn = () => pages[path.slice(1)]();
-  else fn = async () => '<p>Not found.</p>';
-  document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('on', a.getAttribute('href') === path || (path.startsWith('/prover') && a.getAttribute('href') === '/provers')));
-  try { $('#view').innerHTML = await fn(); }
-  catch (e) { $('#view').innerHTML = `<div class="panel"><p class="na">${esc(e.message)}</p></div>`; }
-  clearTimeout(timer);
-  timer = setTimeout(render, path === '/' ? 3000 : 10000);
+  else if (pages[path.slice(1)] && path !== "/home") fn = () => pages[path.slice(1)]();
+  else fn = async () => ({root:h("div", {class:"empty"}, "Not found.")});
+  try {
+    if (!cur) { await api("/api/summary").catch(() => null); }
+    U.resetFigs();
+    cur = await fn();
+    view.replaceChildren(cur.root);
+    document.title = (path === "/" ? "" : (view.querySelector("h1") || {}).textContent + " · ") + "gno-proofs";
+  } catch (e) { view.replaceChildren(card(null, {}, h("div", {class:"empty"}, "Could not load this page: " + e.message))); }
+  schedule();
 }
-$('#go').addEventListener('submit', e => { e.preventDefault(); const v = $('#q').value.trim(); if (/^\d+$/.test(v)) location.href = '/block/' + v; });
-render();
+function schedule(){
+  clearTimeout(timer);
+  if (!cur || !cur.every) return;
+  timer = setTimeout(async () => {
+    if (document.hidden || U.busy(view)) return schedule();
+    try { if (cur.refresh) await cur.refresh(); else { U.resetFigs(); const next = await (await routeFn())(); U.swap(view, next.root); cur = next; } } catch (e) { console.error(e); }
+    schedule();
+  }, cur.every);
+}
+async function routeFn(){
+  const path = location.pathname; let m;
+  if ((m = path.match(/^\/prover\/([A-Za-z0-9._-]+)$/))) return () => pages.prover(m[1]);
+  return () => pages[path.slice(1)]();
+}
+route();
 </script>
 </body>
 </html>

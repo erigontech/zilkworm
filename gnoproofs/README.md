@@ -32,6 +32,9 @@ All GET, JSON.
 | `/api/settlements?limit=&before=` | RangeVerified settlements: Sepolia (public test network) and the local anvil (chain 31337, a test chain), each with the range, explorer link, Erigon check and the real proofs behind it; `contracts` lists the scanned Sepolia contracts |
 | `/api/incidents?status=&prover=&limit=` | Incidents, newest first |
 | `/api/method` | How each number is computed and what is mock or self-reported |
+| `/api/series?prover=&limit=` | One compact row per canonical block proof (block, mock, proving and emulator ms, steps, span, check, gas) for the charts |
 | `/api/status` | Raw indexer state |
 
 Pages: `/`, `/block/<n>`, `/provers`, `/prover/<id>`, `/settlement`, `/incidents`, `/method`.
+
+The page loads the shared stylesheet and script from `/ui/ui.css` and `/ui/ui.js`, served from `tools/dashboard/ui/` (the same files the node and proving dashboards use).
