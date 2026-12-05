@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Unit tests for the proving view and the dashboard's view hook: python3 -m unittest test_proving_view."""
+import json, os, socket, sys, threading, time, unittest, urllib.error, urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import node_dashboard as nd  # noqa: E402
+import proving_view as pv  # noqa: E402
+
+NOW = 1_800_000_000.0
+
+
+def row(block, mock=0, share=None, first=None, last=None, total=None, at=NOW - 100, check="match", exec_ms=None):
+    first, last = first or block, last or block
+    return [block, mock, share, exec_ms, 1000, first, last, total if total is not None else share, at, int(at) - 10, check, 5_000_000]
+
+
+def data():
+    zisk = [row(101, share=8000), row(102, share=4000, first=102, last=103, total=8000), row(103, share=4000, first=102, last=103, total=8000),
+            row(110, share=9000, at=NOW - 40 * 86400)]
+    air = [row(200, share=3000), row(201, share=3500)]
+    mock = [row(300, mock=1, exec_ms=1500), row(301, mock=1, exec_ms=1400)]
+    return dict(
+        series=dict(columns=pv.COLS, provers={"zilkworm-zisk": zisk, "zilkworm-airbender": air, "zilkworm": mock}),
+        provers=dict(items=[
+            dict(prover=dict(id="zilkworm-zisk", name="Zilkworm on ZisK", aggregates=True, hardware=dict(gpu="2 x NVIDIA RTX PRO 5000 Blackwell (48 GB)")), tools=[]),
+            dict(prover=dict(id="zilkworm-airbender", name="Zilkworm on Airbender", aggregates=False, hardware=dict(gpu="card index 1")), tools=[dict(gpu="1")]),
+            dict(prover=dict(id="zilkworm", name="Zilkworm (mock emulator)", aggregates=True), tools=[])]),
+        summary=dict(erigon_head=999, provers=[dict(id="zilkworm-zisk", coverage_all=dict(covered=4, window=4))],
+                     headline=dict(_settlements=dict(sepolia=1, sepolia_match=1, local=5)),
+                     open_incidents=[dict(type="missed_blocks", prover_id="zilkworm", block_from=300, block_to=300, detail="x")]),
+        aggregates=dict(items=[
+            dict(prover_id="zilkworm-zisk", range_from=101, range_to=103, is_mock=0, status="done", proven_at=NOW - 50,
+                 spans=[[101, 101], [102, 103]], public_chain=[dict(chain="Sepolia", explorer_url="https://e/tx/0x1", tx_hash="0x1")], tx_hash="0xa"),
+            dict(prover_id="zilkworm", range_from=300, range_to=301, is_mock=1, status="done", proven_at=NOW - 50, spans=[[300, 300], [301, 301]], tx_hash="0xb"),
+            dict(prover_id="zilkworm-zisk", range_from=110, range_to=110, is_mock=0, status="done", proven_at=NOW - 40 * 86400, spans=[[110, 110]])]),
+        settlements=dict(items=[dict(chain="Sepolia", chain_id=11155111, anchor_number=100, terminal_number=103, anvil_time=NOW - 30,
+                                     explorer_url="https://e/tx/0x1", tx_hash="0x1", terminal_check="match", contract="0xc"),
+                                dict(chain="anvil", chain_id=31337, anchor_number=299, terminal_number=301, anvil_time=NOW - 5)],
+                         contracts=[dict(address="0xc", label="multi-block guest")]))
+
+
+class Model(unittest.TestCase):
+    def test_hero_and_state(self):
+        m = pv.model(data(), 1103, NOW, "7d")
+        self.assertEqual(m["latest"]["block"], 201)  # highest block any real prover proved
+        self.assertEqual(m["lag"], 1103 - 201)
+        self.assertEqual(m["state"]["label"], "Falling behind")
+        self.assertEqual(pv.model(data(), 230, NOW)["state"]["label"], "Keeping up")
+        self.assertEqual(pv.model(data(), 230, NOW + 3600)["state"]["label"], "Idle")
+
+    def test_multi_block_and_window(self):
+        m = pv.model(data(), 230, NOW, "7d")
+        z = next(p for p in m["provers"] if p["id"] == "zilkworm-zisk")
+        self.assertEqual(z["name"], "ZisK")
+        self.assertEqual(z["card"], "2 × RTX PRO 5000 Blackwell")
+        self.assertEqual((z["proofs"], z["blocks"], z["multi"], z["max_span"]), (2, 3, 1, 2))
+        self.assertIn([102, 103, 4000, 8000, NOW - 100, "match"], z["spans"])
+        self.assertEqual(m["provers"][0]["id"], "zilkworm-zisk")  # aggregating provers first: colour follows the entity
+        self.assertEqual(pv.model(data(), 230, NOW, "all")["totals"]["proofs"], 5)
+
+    def test_mock_kept_apart(self):
+        m = pv.model(data(), 230, NOW)
+        self.assertNotIn("zilkworm", [p["id"] for p in m["provers"]])
+        self.assertEqual(m["mock_loops"][0]["blocks"], 2)
+        self.assertEqual(m["totals"]["mock_blocks"], 2)
+        self.assertTrue(m["incidents"][0]["mock"])
+
+    def test_ranges_and_settlement(self):
+        m = pv.model(data(), 230, NOW, "7d")
+        real = [r for r in m["ranges"] if not r["mock"]]
+        self.assertEqual(len(real), 1)  # the 40-day-old range is outside the window
+        self.assertEqual((real[0]["proofs"], real[0]["multi"], real[0]["prove_ms"]), (2, 1, 16000))
+        self.assertEqual(real[0]["public"][0]["chain"], "Sepolia")
+        mock = next(r for r in m["ranges"] if r["mock"])
+        self.assertIsNone(mock["prove_ms"])
+        self.assertEqual((m["settled"]["first"], m["settled"]["last"], m["settled"]["contract"]), (101, 103, "multi-block guest"))
+
+    def test_lists(self):
+        b = pv.block_rows(data(), 102, 103)
+        self.assertEqual([(x["block"], x["first"], x["last"]) for x in b], [(102, 102, 103), (103, 102, 103)])
+        p = pv.proof_list(data(), "zilkworm-zisk")
+        self.assertEqual(p["total"], 3)
+        self.assertEqual(pv.proof_list(data(), None, 0, 2)["total"], 7)
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Routes(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.port = free_port()
+        here = os.path.dirname(os.path.abspath(__file__))
+        cfg = dict(network="gnosis", bind="127.0.0.1", port=cls.port, node_log=os.path.join(here, "no-such.log"), node_container=None,
+                   logs={}, containers=[], units=[], allowed_hosts={"127.0.0.1", "dash-host"}, disks={}, build_tag_file=None,
+                   views=[os.path.join(here, "proving_view.py")], view_opts={"tracker": "http://127.0.0.1:1"})
+        cls.cfg = cfg
+        feed, status = nd.Feed(cfg["node_log"]), nd.Status(cfg, usage=False)
+        threading.Thread(target=nd.web, args=(cfg, feed, status, 60), daemon=True).start()
+        for _ in range(50):
+            try:
+                socket.create_connection(("127.0.0.1", cls.port), timeout=.2).close()
+                break
+            except OSError:
+                time.sleep(.1)
+
+    def get(self, path, host=None):
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", headers={"Host": host} if host else {})
+        try:
+            with pv.NO_PROXY.open(req, timeout=5) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, b""
+
+    def test_pages(self):
+        for p in ("/", "/proving", "/proving/", "/proving/proofs", "/proving/block/123"):
+            code, body = self.get(p)
+            self.assertEqual(code, 200, p)
+            self.assertIn(b"<!doctype html>", body)
+        self.assertEqual(self.get("/proving", "dash-host")[0], 200)
+        self.assertEqual(self.get("/proving", "elsewhere")[0], 403)
+        self.assertEqual(self.get("/proving/block/abc")[0], 404)
+        self.assertEqual(self.get("/provingx")[0], 404)
+
+    def test_nav_and_api(self):
+        code, body = self.get("/api?n=20")
+        self.assertEqual(json.loads(body)["nav"][0]["href"], "/proving")
+        code, body = self.get("/api/proving")
+        d = json.loads(body)
+        self.assertEqual((code, d["source"]["ok"], d["network"]), (200, False, "gnosis"))  # tracker down: says so, no crash
+        self.assertEqual(self.get("/api/proving/nope")[0], 404)
+
+
+class Redirect(unittest.TestCase):
+    def test_redirect(self):
+        import redirect
+        from http.server import ThreadingHTTPServer
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), redirect.handler({"127.0.0.1", "dash-host"}, 8590, "/proving"))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        port = srv.server_address[1]
+
+        class NoFollow(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a):
+                return None
+        op = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoFollow)
+        for host, code, loc in (("dash-host", 302, "http://dash-host:8590/proving"), ("evil", 403, None)):
+            try:
+                op.open(urllib.request.Request(f"http://127.0.0.1:{port}/x", headers={"Host": host}), timeout=5)
+                got = (200, None)
+            except urllib.error.HTTPError as e:
+                got = (e.code, e.headers.get("Location"))
+            self.assertEqual(got, (code, loc))
+        srv.shutdown()
+
+
+if __name__ == "__main__":
+    unittest.main()
