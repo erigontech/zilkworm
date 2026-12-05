@@ -664,6 +664,7 @@ void compare_states(DirectState& want, DirectState& got, const std::set<address>
 //! What the re-speculation of a pass did (RespecRun), when it had one.
 struct RespecFigures {
     uint32_t predicted{0}, queued{0}, run{0}, invalid{0}, unmodelled{0}, uncertain{0}, stale{0}, late{0};
+    uint32_t gas_out{0}, gas_in{0};
     //! The sweep kept going (--respec-late-sweep, Pass::late): the first captures it predicted and queued after
     //! the plan -- the plan's own sweep is what these are the difference from.
     uint32_t late_txs{0}, late_queued{0};
@@ -712,6 +713,7 @@ struct Pass {
     bool late_hold{false};         // ...over random blocks: a scattered subset of the first captures is withheld
                                    // from the table's build and published by a thread during the pass, so the
                                    // sweep kept going really has revisits -- it stands on each until it comes
+    bool job_gas_used{false};
 };
 
 //! The result of a block whose every transaction ran (what is left to fail is the sealing of an
@@ -960,6 +962,7 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
             passes[p].hide_code3 ? static_cast<const zilkworm::HostBackend&>(hiding3) : second_round_parent;
         if (passes[p].respec != Round2::kNone) {
             respec = std::make_unique<RespecRun>(*table, block, passes[p].round3, passes[p].late);
+            respec->set_job_gas_by_used(passes[p].job_gas_used);
             respec->plan();
             table->claim_grace_us = passes[p].claim_grace_us;
             if (passes[p].late) {
@@ -1014,6 +1017,8 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
         if (respec) {
             verdicts[p].respec = {respec->predicted(), respec->queued(), respec->run(), respec->invalid(), respec->unmodelled(),
                                   respec->uncertain(), respec->stale(), respec->late()};
+            verdicts[p].respec.gas_out = respec->gas_out();
+            verdicts[p].respec.gas_in = respec->gas_in();
             verdicts[p].respec.late_txs = respec->late_txs();
             verdicts[p].respec.late_queued = respec->late_queued();
             if (respec->round3()) {
@@ -1453,6 +1458,7 @@ struct GenOptions {
     uint64_t timestamp{kOsaka};
     bool soup{false};              // random programs instead of structured contracts
     bool system_contracts{true};   // EIP-4788 and EIP-2935 contracts in the state, and a contract that reads their slots
+    bool heavy_gas{false};         // some transactions declare over 3 M
 };
 
 //! One block of the campaign: a parent state of senders, EOAs, contracts and delegated EOAs, and
@@ -1528,6 +1534,7 @@ Scenario random_block(uint64_t seed, uint64_t iteration, const GenOptions& opt) 
         c.from = kSenders[si];
         c.priority_fee = g.p(0.15) ? uint64_t{0} : 1'000'000'000 + g.r(2) * 1'000'000'000;
         c.gas_limit = 1'000'000 + 500'000 * g.r(3);
+        if (opt.heavy_gas && g.p(0.4)) c.gas_limit = 3'500'000 + 500'000 * g.r(3);
         if (g.p(0.07)) {
             c.data = initcode_kind(g.r(kInitKinds));
         } else {
@@ -2775,6 +2782,34 @@ TEST_CASE("Respec: a transaction that declares a lot of gas is left to the seria
     CHECK(v[0].stats.valid == 2);       // 0 by its first capture, 1 by its second
 }
 
+TEST_CASE("Respec --respec-job-gas used: a transaction that declares a lot of gas and uses little is run again",
+          "[execution][respec][directed]") {
+    const address hot = addr_of(200);
+    const Scenario sc = token_block(4, {hot}, 10, /*heavy=*/2);
+    const auto v = check_all(sc, {Pass{.mode = Mode::kApply, .respec = Round2::kBefore},
+                                  Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .job_gas_used = true},
+                                  Pass{.mode = Mode::kShadow, .respec = Round2::kBefore, .job_gas_used = true},
+                                  Pass{.mode = Mode::kApply, .respec = Round2::kDuring, .respec_threads = 4, .job_gas_used = true},
+                                  Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .round3 = true, .job_gas_used = true}});
+    for (const auto& x : v) {
+        INFO(x.problems << conflicts_of(x.stats));
+        CHECK(x.problems.empty());
+        CHECK(x.stats.mismatch == 0);
+    }
+    CHECK(v[0].respec.queued == 1);
+    CHECK(v[0].respec.gas_out == 1);
+    CHECK(v[0].respec.gas_in == 0);
+    CHECK(v[1].respec.predicted == 3);
+    CHECK(v[1].respec.queued == 3);
+    CHECK(v[1].respec.gas_out == 0);
+    CHECK(v[1].respec.gas_in == 1);
+    CHECK(v[1].stats.r2_held == 3);
+    CHECK(v[1].stats.conflict == 0);
+    CHECK(v[2].respec.queued == 3);
+    CHECK(v[4].respec.queued == 3);
+    CHECK(v[4].respec.gas_in == 1);
+}
+
 TEST_CASE("Respec: an account whose code the second round cannot give is not run as one that has none", "[execution][respec][directed]") {
     // A capture records an account's code hash and the serial pass compares the hash; the bytes the EVM ran under it are not
     // recorded, and are taken to be the code of that hash. The overlay of a second-round worker is where that can fail: a code
@@ -2984,7 +3019,8 @@ Scenario round3_scenario() {
 //! second asking, and the serial pass over `table`, whose figures and whose comparison with the plain run come back.
 //! `third_parent`: the parent state the third round's workers read (the poisoned one of the F6 case).
 Round3Driven drive_round3(const Scenario& sc, Mode mode, const zilkworm::HostBackend& third_parent,
-                          const std::function<void(ReuseTable&)>& report, bool fed_defer = false) {
+                          const std::function<void(ReuseTable&)>& report, bool fed_defer = false,
+                          bool job_gas_used = false) {
     const MemBackend backend{sc.parent};
     const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
     REQUIRE(rules != nullptr);
@@ -2999,6 +3035,7 @@ Round3Driven drive_round3(const Scenario& sc, Mode mode, const zilkworm::HostBac
     const auto table = table_of(caps, mode);
     out.table_round_three = false;
     silkworm::RespecRun run{*table, block, /*round3=*/true, /*late=*/false, /*map3_async=*/false, fed_defer};
+    run.set_job_gas_by_used(job_gas_used);
     run.plan();
     out.table_round_three = table->round_three();
     std::atomic<bool> cancel{false};
@@ -3234,6 +3271,43 @@ TEST_CASE("Respec: --fed-defer says what the pass did before the third round ask
     CHECK(on.r3_skipped == off.r3_skipped);
     CHECK(on.stats.r3_applied == off.stats.r3_applied);
     CHECK(on.stats.r3_tried == off.stats.r3_tried);
+}
+
+TEST_CASE("Respec --respec-job-gas used: round three admits a heavy-declared candidate on the gas its second capture used",
+          "[execution][respec][directed][round3][jobgas]") {
+    // round3_scenario with the second transaction declaring 3.5 M: by the declared limit it is neither queued nor, if it
+    // were, run a third time; by the gas used it is both.
+    Scenario sc = round3_scenario();
+    sc.txs[1].gas_limit = 3'500'000;
+    const MemBackend backend{sc.parent};
+    const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
+    REQUIRE(rules != nullptr);
+    TxCapture real0;
+    {
+        Block first = make_block(sc, Seal{});
+        first.transactions.resize(1);
+        Env env{backend};
+        ExecutionProcessor proc{first, *rules, env.state(), silkworm::kMainnetConfig};
+        proc.set_capture(&real0);
+        std::vector<Receipt> scratch;
+        (void)proc.execute_block(scratch);
+    }
+    const auto feed = [&](ReuseTable& table) { table.fed(0, &real0); };
+    const Round3Driven off = drive_round3(sc, Mode::kApply, backend, feed, /*fed_defer=*/false,
+                                          /*job_gas_used=*/false);
+    CHECK(off.problems.empty());
+    CHECK(off.queued == 0);
+    CHECK(off.r3_run == 0);
+    const Round3Driven on = drive_round3(sc, Mode::kApply, backend, feed, /*fed_defer=*/false,
+                                         /*job_gas_used=*/true);
+    INFO(on.problems);
+    CHECK(on.problems.empty());
+    CHECK(on.queued == 1);
+    CHECK(on.r3_predicted == 1);
+    CHECK(on.r3_queued == 1);  // not gated
+    CHECK(on.r3_run == 1);
+    CHECK(on.r3_skipped == 0);
+    CHECK(on.stats.r3_applied == 1);
 }
 
 TEST_CASE("Respec: without --respec-rounds 3 there is no third round", "[execution][respec][directed][round3]") {
@@ -3600,6 +3674,79 @@ TEST_CASE("Respec: a first capture that publishes after the plan still gets a ro
     missed();
 }
 
+TEST_CASE("Respec --respec-job-gas used: the late sweep queues a heavy-declared revisit on the gas its capture used",
+          "[execution][respec][directed][jobgas]") {
+    // The plan has no capture for transaction 1 (it declares 3.5 M and uses a transfer's gas), so only the late sweep's own
+    // site decides its admission.
+    const address hot = addr_of(200);
+    const Scenario sc = token_block(2, {hot}, 10, /*heavy=*/1);
+    const MemBackend backend{sc.parent};
+    const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
+    Run plain = run_block(backend, make_block(sc, Seal{}), *rules, nullptr);
+    REQUIRE(ran_every_transaction(plain.err));
+    const Block block = make_block(sc, seal_of(plain.receipts));
+    const Captures captured = speculate(backend, sc, block, *rules);
+    REQUIRE(captured[1].has_value());
+    for (const bool by_used : {false, true}) {
+        CAPTURE(by_used);
+        const auto table = table_of(captured, Mode::kApply, true);
+        table->queue(1);
+        silkworm::RespecRun run{*table, block, /*round3=*/false, /*late=*/true};
+        run.set_job_gas_by_used(by_used);
+        run.plan();
+        CHECK(run.predicted() == 0);
+        table->publish(1);
+        std::atomic<bool> cancel{false};
+        run.sweep_late(cancel);
+        CHECK(run.predicted() == 1);
+        CHECK(run.late_queued() == (by_used ? 1u : 0u));
+        CHECK(run.gas_in() == (by_used ? 1u : 0u));
+        CHECK(run.gas_out() == (by_used ? 0u : 1u));
+        {
+            silkworm::RespecWorker worker{block, silkworm::kMainnetConfig, backend, run.map(), {}};
+            run.work(worker, cancel);
+        }
+        run.finish();
+        Run run_pass = run_block(backend, block, *rules, table.get());
+        INFO(against_plain(sc, plain, run_pass));
+        CHECK(against_plain(sc, plain, run_pass).empty());
+        CHECK(table->stats.r2_held == (by_used ? 1u : 0u));
+    }
+}
+
+TEST_CASE("Respec --respec-job-gas used: a transaction that really burns over 3 M stays out",
+          "[execution][respec][directed][jobgas]") {
+    // The second transaction reads the slot the first one writes (a predicted conflict) and then spins until it runs out
+    // of its 3.5 M: its first capture says it used all of it, so `used` keeps it out as the declared limit does -- and
+    // the block is still the plain run's.
+    const address c = addr_of(150);
+    Scenario sc;
+    sc.name = "a transaction that burns its whole gas";
+    sc.coinbase = addr_of(2);
+    sc.parent[sc.coinbase] = eoa(1'000'000);
+    for (const address& a : {addr_of(100), addr_of(101)}) sc.parent[a] = eoa(rich());
+    Asm code;  // old = slot 1; if calldata[0] != 0 spin; else slot 1 = old + 1
+    const Asm::Label spin = code.label();
+    code.push(1).op(SLOAD).push(0).op(CALLDATALOAD).jumpi(spin);
+    code.push(1).op(ADD).push(1).op(SSTORE).op(STOP);
+    code.place(spin).jump(spin);
+    sc.parent[c] = contract(code.build());
+    const bytes32 one = word(1);
+    sc.add({.from = addr_of(100), .to = c, .gas_limit = 200'000, .worker = 0});
+    sc.add({.from = addr_of(101), .to = c, .data = Bytes{one.bytes, sizeof one.bytes}, .gas_limit = 3'500'000, .worker = 1});
+    const auto v = check_all(sc, {Pass{.mode = Mode::kApply, .respec = Round2::kBefore},
+                                  Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .job_gas_used = true}});
+    for (const auto& x : v) {
+        INFO(x.problems << conflicts_of(x.stats));
+        REQUIRE_FALSE(x.skipped);
+        CHECK(x.problems.empty());
+    }
+    CHECK(v[1].respec.predicted == 1);
+    CHECK(v[1].respec.queued == 0);
+    CHECK(v[1].respec.gas_in == 0);
+    CHECK(v[1].respec.gas_out == 1);
+}
+
 TEST_CASE("Respec: the late sweep gives up a capture that never comes, and takes a passed one's versions into the maps",
           "[execution][respec][directed]") {
     // --respec-late-sweep, the two revisits the sweep does not queue a job for. A capture whose worker gave it up
@@ -3839,6 +3986,7 @@ struct RespecReport {
     //! The grace and the late sweep over the withheld-capture passes (grace_late): what the sweep kept going
     //! predicted and queued after the plan, and the queued jobs a thread took within the grace.
     uint64_t late_txs{0}, late_queued{0}, grace_claimed{0};
+    uint64_t gas_in{0};
     std::vector<std::string> failures;
 };
 
@@ -3848,7 +3996,7 @@ struct RespecReport {
 //! second round's failures run against the twice-updated overlay, tried by the serial pass exactly where the second failed,
 //! applied in the apply pass and only compared in the shadow one.
 RespecReport run_respec_campaign(uint64_t seed, uint64_t first, uint64_t count, const GenOptions& options,
-                                 bool per_field = false, bool grace_late = false) {
+                                 bool per_field = false, bool grace_late = false, bool job_gas_used = false) {
     std::vector<Pass> passes;
     size_t hold_at = 0;  // where the withheld-capture passes begin, for the report
     passes.push_back(Pass{.mode = Mode::kApply, .respec = Round2::kBefore, .respec_threads = 3});
@@ -3890,6 +4038,9 @@ RespecReport run_respec_campaign(uint64_t seed, uint64_t first, uint64_t count, 
     if (per_field) {
         for (auto& p : passes) p.per_field = true;
     }
+    if (job_gas_used) {
+        for (auto& p : passes) p.job_gas_used = true;
+    }
     RespecReport rep;
     for (uint64_t it = first; it < first + count; ++it) {
         const Scenario sc = random_block(seed, it, options);
@@ -3912,6 +4063,7 @@ RespecReport run_respec_campaign(uint64_t seed, uint64_t first, uint64_t count, 
         rep.missed += first_pass.stats.r2_missed;
         rep.false_pred += first_pass.stats.r2_false;
         rep.shadow_held += v[1].stats.r2_held;
+        for (const auto& x : v) rep.gas_in += x.respec.gas_in;
         for (const size_t p : {size_t{4}, size_t{5}, size_t{6}, size_t{7}, size_t{8}}) {
             const auto& x = v[p];
             rep.r3_predicted += x.respec.r3_predicted;
@@ -3958,6 +4110,7 @@ TEST_CASE("Respec: random blocks give the plain run's result, state and witness 
         GenOptions options;
         bool per_field{false};
         bool grace_late{false};
+        bool job_gas_used{false};
     };
     const C campaigns[] = {
         {"structured contracts", 41, 800, {}},
@@ -3967,12 +4120,14 @@ TEST_CASE("Respec: random blocks give the plain run's result, state and witness 
         {"per-field", 45, 300, {}, true},
         {"grace and late sweep", 46, 300, {}, false, true},
         {"per-field, grace and late sweep", 47, 300, {}, true, true},
+        {"declared gas over 3 M, admitted on the gas used", 48, 300, {.heavy_gas = true}, false, false, true},
+        {"declared gas over 3 M, admitted on the gas used, per-field, with grace and late sweep", 49, 300, {.heavy_gas = true}, true, true, true},
     };
     for (auto c : campaigns) {
         uint64_t first = 0;
         if (!silkworm::test::soak_entry(c.seed, first, c.count)) continue;
         DYNAMIC_SECTION(c.name << " (seed " << c.seed << ")") {
-        const RespecReport rep = run_respec_campaign(c.seed, first, c.count, c.options, c.per_field, c.grace_late);
+        const RespecReport rep = run_respec_campaign(c.seed, first, c.count, c.options, c.per_field, c.grace_late, c.job_gas_used);
             if (std::getenv("RESPEC_REPORT") != nullptr) {  // the figures of a campaign, for whoever wants to read them
                 std::fprintf(stderr,
                              "respec campaign %s: %llu blocks (%llu rejected), %llu txs; first-capture conflicts %llu, applied %llu; predicted %llu, queued %llu, run %llu; "
@@ -4023,6 +4178,7 @@ TEST_CASE("Respec: random blocks give the plain run's result, state and witness 
                 CHECK(rep.r3_tried == rep.r3_held + rep.r3_failed);
                 CHECK(rep.r3_applied <= rep.r3_held);
                 CHECK(rep.r3_run <= rep.r3_queued);
+                if (c.job_gas_used) CHECK(rep.gas_in > 0);
                 // A campaign whose late sweep never queued a revisit, or whose grace never let a thread's run be
                 // taken, tests neither flag: the withheld-capture passes must have exercised both.
                 if (c.grace_late) {

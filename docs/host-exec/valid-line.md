@@ -74,6 +74,7 @@ strict thresholds), printed so the windows stop re-deriving it. 1 = stalled,
 | `map3_async` | 0 or 1: the block's `--map3-async random` draw (a hash of its number, independent of the others'). Present only under `random`, on blocks with `--respec-rounds 3` and the re-speculation; 1: the third round's map was filled on a task of the rounds' pool |
 | `fed_defer` | 0 or 1: the block's `--fed-defer random` draw (a hash of its number, independent of the others'). Present only under `random`, on blocks with `--respec-rounds 3` and the re-speculation; 1: the fed hook's twice-updated supersede was applied by the third round's reader |
 | `fixed_off` | 0 or 1: the block's `--fixed-off-path random` draw. Present only under `random`; 1: commit on the parked worker, recorders swapped and freed by the reaper |
+| `job_gas` | 0 or 1: the block's `--respec-job-gas random` draw (a hash of its number, independent of the others'). Present only under `random`, on speculated blocks; 1: the second captures were admitted on the gas the first capture used, 0: on the gas the transaction declares |
 | `srace_n`, `srace_ser`, `srace_wkr`, `srace_tie`, `srace_drop`, `srace_ser_us`, `srace_wkr_us` | `--spec-race-serial` on for the block: captures being made that the pass raced instead of waiting; won by the pass (worker cancelled) / by the worker's publish / tie (pass's run ended first and is used, the worker published before the cancel); worker runs that saw the cancel (by line time); pass run time in races it won / lost (us). A lost race's time is what the pass would have waited |
 | `spec_left` | speculated transactions not yet run when the serial execution was released (0 = it waited for all of them) |
 | `witness_code_fallback` | the witness the run assembled had a code entry whose bytes did not hash to its key, and the block was re-run without reuse for it (one per block; set next to `reuse.fallback`, which the same fallback sets) |
@@ -342,6 +343,11 @@ first capture not published when the serial pass was to start).
 | `respec_late` | second captures that a thread was still making after the serial pass had waited for them (it executed those too) |
 | `respec_fed` | executions of the serial pass that it reported to the transactions waiting for them (chain) |
 | `respec_dead` | queued transactions that were not run because a writer they read from made no second capture, or the serial pass was past them |
+| `respec_unmodelled` | predicted conflicts the version map could not model (the run is left to the serial pass) |
+| `respec_gas_out` | predicted conflicts, not unmodelled, kept out of the queue by the gas rule: declared limit over 3 M (`kMaxJobGas`), or with `--respec-job-gas used` the first capture's gas used over 3 M (the plan's and the late sweep's) |
+| `respec_gas_in` | jobs queued only because of `--respec-job-gas used`: declared limit over 3 M, first capture used at most 3 M (0 with the default `limit`) |
+| `respec_heavy` | second captures that used more than 3 M gas (what the `stop_respec` join can wait for) |
+| `respec_stop_us` | the `stop_respec()` join after the serial pass, on the engine thread |
 | `respec_map_us` | the sweep (map and prediction) before the serial pass starts |
 | `respec_wait_us` | the serial pass waiting for second captures that threads were making (kept with the serial meter off, too) |
 | `respec_check_us` | its checks of the second captures it was given (the serial meter's: 0 with the meter off) |

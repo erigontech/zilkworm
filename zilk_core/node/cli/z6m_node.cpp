@@ -618,6 +618,12 @@ void usage() {
         "                         grows the plan by is checked like any other: a late or wrong\n"
         "                         prediction wastes work, never the block. random: each block draws\n"
         "                         on/off (a hash of its number); its VALID line has late_sweep 0/1\n"
+        "  --respec-job-gas <limit|used|random>\n"
+        "                         what must be under 3 M gas for a transaction to be run again:\n"
+        "                         the gas it declares (default limit) or the gas its first\n"
+        "                         capture used (used). Changes what is run, never what is\n"
+        "                         applied; refused with --respec off. random: each block draws\n"
+        "                         limit/used (a hash of its number); its VALID line has job_gas 0/1\n"
         "  --respec-rounds <2|3>  how many rounds the re-speculation runs (default 3, which\n"
         "                         production runs; 2-vs-3 is a later measured step). 3: the\n"
         "                         second captures the serial pass\n"
@@ -973,6 +979,9 @@ int main(int argc, char** argv) {
     std::optional<Knob> fixed_off_path;  // --fixed-off-path
     std::optional<Knob> spec_race_serial;  // --spec-race-serial
     std::optional<Knob> note_after_reply;  // --note-after-reply: the note work runs after the reply
+    bool respec_job_gas_used = false;    // --respec-job-gas used
+    bool respec_job_gas_given = false;
+    bool respec_job_gas_random = false;  // --respec-job-gas random
     unsigned respec_rounds = node_defaults::kRespecRounds;  // production runs 3; 2-vs-3 is a later measured step (plan step 15)
     bool respec_rounds_given = false;
     size_t node_cache_mb = 16384;
@@ -1385,6 +1394,14 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             note_after_reply = parse_knob(next("--note-after-reply"), true);
             if (!note_after_reply) { std::fprintf(stderr, "--note-after-reply: on, off or random\n"); return 2; }
         }
+        else if (a == "--respec-job-gas") {
+            const std::string v = next("--respec-job-gas");
+            if (v == "used") respec_job_gas_used = true;
+            else if (v == "limit") respec_job_gas_used = false;
+            else if (v == "random") { respec_job_gas_used = false; respec_job_gas_random = true; }
+            else { std::fprintf(stderr, "--respec-job-gas: limit, used or random\n"); return 2; }
+            respec_job_gas_given = true;
+        }
         else if (a == "--respec-rounds") {
             if (!num("--respec-rounds", respec_rounds, 2, 3)) return 2;
             respec_rounds_given = true;
@@ -1721,11 +1738,16 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                  "(--exec-start-cap-ms/-us/-us-choices release it early)");
         }
     }
+    if (respec_given && !respec && (respec_job_gas_used || respec_job_gas_random)) {
+        std::fprintf(stderr, "--respec-job-gas used or random needs the re-speculation: it is refused with --respec off\n");
+        return 2;
+    }
     if (!respec &&
         (respec_threads_given || respec_wait_us != node_defaults::kRespecWaitUs || respec_rounds_given ||
-         respec_claim_grace_us_given || respec_late_sweep_given || map3_async_given || fed_defer_given)) {
+         respec_claim_grace_us_given || respec_late_sweep_given || map3_async_given || fed_defer_given ||
+         respec_job_gas_given)) {
         warn("--respec-threads, --respec-wait-us, --respec-rounds, --respec-claim-grace-us, "
-             "--respec-late-sweep, --map3-async and --fed-defer have no effect without --respec on");
+             "--respec-late-sweep, --map3-async, --fed-defer and --respec-job-gas have no effect without --respec on");
     } else if (respec_rounds_given && respec_rounds >= 3 && !respec_active) {
         warn("--respec-rounds 3 has no effect without the re-speculation (--respec on, --reuse-speculation, "
              "--prewarm-threads above 1, --respec-threads above 0)");
@@ -1984,6 +2006,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.fixed_off_path_random = fixed_off_path == Knob::Random;
     pc.spec_race_serial = spec_race_serial == Knob::On;
     pc.spec_race_serial_random = spec_race_serial == Knob::Random;
+    pc.respec_job_gas_used = respec_job_gas_used;
+    pc.respec_job_gas_random = respec_job_gas_random;
     pc.shared_node_cache_bytes = node_cache_mb << 20;
     pc.record_bal = record_bal;
     pc.flat_cache_bytes = flat_cache_mb << 20;

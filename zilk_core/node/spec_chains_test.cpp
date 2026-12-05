@@ -2174,6 +2174,27 @@ TEST_CASE("arm draws: the cap's and the late sweep's are independent, even, and 
     c.respec_late_sweep = true;
     CHECK(late_sweep_for(c, 5));
     CHECK(late_sweep_for(c, 6));
+    // the job gas's draw, by the number alone: even, and independent of the late sweep's
+    c = BlockPipeline::Config{};
+    c.respec_late_sweep_random = true;
+    c.respec_job_gas_random = true;
+    size_t cell_gas[2][2] = {};
+    for (uint64_t n = 24'000'000; n < 24'000'000 + kBlocks; ++n) {
+        const bool gas = job_gas_used_for(c, n);
+        CHECK(gas == job_gas_used_for(c, n));
+        ++cell_gas[late_sweep_for(c, n) ? 1 : 0][gas ? 1 : 0];
+    }
+    for (const auto& row : cell_gas) {
+        for (const size_t k : row) {
+            CHECK(k > kBlocks / 4 * 95 / 100);
+            CHECK(k < kBlocks / 4 * 105 / 100);
+        }
+    }
+    c.respec_job_gas_random = false;
+    CHECK_FALSE(job_gas_used_for(c, 5));
+    c.respec_job_gas_used = true;
+    CHECK(job_gas_used_for(c, 5));
+    CHECK(job_gas_used_for(c, 6));
     // the scan's draw, by a request counter: even
     size_t scanned = 0;
     for (uint64_t k = 0; k < kBlocks; ++k) scanned += payload_scan_arm(k) ? 1u : 0u;

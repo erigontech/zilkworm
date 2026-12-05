@@ -2653,14 +2653,15 @@ struct Signer {
 };
 
 //! A 21,000-gas transfer of `value` wei.
-silkworm::Transaction transfer(const Signer& from, uint64_t nonce, const evmc::address& to, uint64_t value) {
+silkworm::Transaction transfer(const Signer& from, uint64_t nonce, const evmc::address& to, uint64_t value,
+                               uint64_t gas_limit = 21000) {
     silkworm::Transaction tx;
     tx.type = silkworm::TransactionType::kDynamicFee;
     tx.chain_id = intx::uint256{1337};
     tx.nonce = nonce;
     tx.max_priority_fee_per_gas = 1'000'000'000;
     tx.max_fee_per_gas = 50'000'000'000ull;
-    tx.gas_limit = 21000;
+    tx.gas_limit = gas_limit;
     tx.to = to;
     tx.value = value;
     from.sign(tx);
@@ -2968,6 +2969,19 @@ struct TxPair {
         return txs;
     }
 
+    //! chained_txs declaring `gas` each (they still use 21,000).
+    std::vector<silkworm::Transaction> chained_txs_gas(std::mt19937_64& rng, size_t n, uint64_t gas) {
+        std::vector<silkworm::Transaction> txs;
+        for (size_t i = 0; i < n; ++i) {
+            const size_t s = rng() % signers.size();
+            const bool to_signer = rng() % 4 != 0;
+            const evmc::address to = to_signer ? signers[(s + 1 + rng() % (signers.size() - 1)) % signers.size()].address
+                                               : recipients[rng() % recipients.size()];
+            txs.push_back(transfer(signers[s], nonces[s]++, to, 1 + rng() % 1000, gas));
+        }
+        return txs;
+    }
+
     //! `n` transfers whose recipients are, for the most part, the senders themselves: a sender that has just been paid spends from
     //! a balance that its speculative worker saw before the payment (the sender's balance is compared exactly), so the captures of
     //! these blocks conflict, and the conflicts are the kind that a second capture resolves.
@@ -3020,6 +3034,8 @@ struct TxPair {
         predicted += b.us.respec.predicted;
         respec_run += b.us.respec.run;
         respec_held += b.us.respec.held;
+        gas_in += b.us.respec.gas_in;
+        gas_out += b.us.respec.gas_out;
         respec_failed += b.us.respec.failed;
         respec_stolen += b.us.respec.stolen;
         respec_late += b.us.respec.late;
@@ -3041,7 +3057,7 @@ struct TxPair {
     //! What the cached pipeline's last block, and all of them, said of the re-speculation and of the shadow comparison.
     BlockPipeline::Outcome last;
     size_t respec_blocks{0}, respec_skipped{0}, predicted{0}, respec_run{0}, respec_held{0}, respec_failed{0}, mismatches{0},
-        conflicts{0}, respec_stolen{0}, respec_late{0}, respec_fed{0};
+        conflicts{0}, respec_stolen{0}, respec_late{0}, respec_fed{0}, gas_in{0}, gas_out{0};
     //! And of its third round (--respec-rounds 3), when it ran one: the blocks, the candidates asked and what became
     //! of them, and what the serial pass did with the third captures.
     size_t r3_blocks{0}, r3_predicted{0}, r3_clean{0}, r3_queued{0}, r3_run{0}, r3_held{0}, r3_applied{0}, r3_failed{0},
@@ -3420,6 +3436,40 @@ TEST_CASE("BlockPipeline with the re-speculation: blocks whose senders pay each 
     CHECK(pair.respec_run > 0);
     CHECK(pair.respec_held > 0);
     CHECK(pair.mismatches == 0);
+}
+
+TEST_CASE("BlockPipeline with --respec-job-gas used: transactions that declare 5 M gas and use 21,000 are run again, and the blocks are the same",
+          "[node][respec][pipeline][jobgas]") {
+    const std::function<void(BlockPipeline::Config&)> by_used = [](BlockPipeline::Config& c) { c.respec_job_gas_used = true; };
+    TxPair off{kAmple, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/true};
+    TxPair on{kAmple, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/true, 2, 0, BlockPipeline::Config{}.parallel_account_fold,
+              2, 0, true, by_used};
+    std::mt19937_64 rng_off{5}, rng_on{5};
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < off.signers.size(); ++i) fund.push_back({i, 1000 + i, off.signers[i].address, 1'000'000'000});
+    off.run(fund, {});
+    on.run(fund, {});
+    for (int blk = 0; blk < 12; ++blk) {
+        const size_t n = 8 + rng_off() % 8;
+        REQUIRE(8 + rng_on() % 8 == n);
+        off.run({}, off.chained_txs_gas(rng_off, n, 5'000'000));
+        on.run({}, on.chained_txs_gas(rng_on, n, 5'000'000));
+    }
+    INFO("off: predicted " << off.predicted << " gas_out " << off.gas_out << " gas_in " << off.gas_in << "; on: predicted " << on.predicted
+                           << " gas_out " << on.gas_out << " gas_in " << on.gas_in << " run " << on.respec_run << " held " << on.respec_held);
+    CHECK(off.predicted > 0);
+    CHECK(off.gas_out > 0);
+    CHECK(off.gas_in == 0);
+    CHECK(off.respec_run == 0);
+    CHECK(on.gas_in > 0);
+    CHECK(on.gas_out == 0);
+    CHECK(on.respec_run > 0);
+    CHECK(on.respec_held > 0);
+    CHECK(on.mismatches == 0);
+    CHECK(on.number == off.number);
+    CHECK(on.cached.header(on.number) == off.cached.header(off.number));
+    for (uint64_t b = 1; b <= on.number; ++b) CHECK(on.cached.witness(b) == off.cached.witness(b));
+    CHECK(on.cached.state(on.universe) == off.cached.state(off.universe));
 }
 
 TEST_CASE("BlockPipeline with the re-speculation: threads that are slow, or never run, change nothing", "[node][respec][pipeline]") {
@@ -4854,6 +4904,8 @@ TEST_CASE("The VALID line of engine_newPayload carries the re-speculation's figu
     const std::vector<std::string> respec{"respec_mode",   "respec_predicted", "respec_queued",    "respec_run",
                                           "respec_held",     "respec_failed",    "respec_missed",    "respec_false",
                                           "respec_stolen",   "respec_late",      "respec_fed",       "respec_dead",
+                                          "respec_unmodelled", "respec_gas_out", "respec_gas_in", "respec_heavy",
+                                          "respec_stop_us",
                                           "respec_map_us",   "respec_wait_us",   "respec_check_us",  "respec_grace_n",
                                           "respec_grace_claimed", "respec_grace_us", "respec_late_txs",
                                           "respec_late_queued", "respec_late_us"};

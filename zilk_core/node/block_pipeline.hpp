@@ -266,6 +266,11 @@ class BlockPipeline {
         //! swapped for fresh ones with the old freed by the reaper. Random: per block, VALID line fixed_off.
         bool fixed_off_path{false};
         bool fixed_off_path_random{false};
+        //! --respec-job-gas used: admit a second capture on the gas the first capture used, not the gas declared (respec.hpp kMaxJobGas).
+        bool respec_job_gas_used{false};
+        //! --respec-job-gas random: each block draws limit/used (a hash of its number); its VALID line says which (job_gas).
+        //! Wins over respec_job_gas_used.
+        bool respec_job_gas_random{false};
         //! How many rounds the re-speculation runs (respec.hpp). 2 (the default): the predicted conflicts are run once
         //! more, against the state the first captures are predicted to leave, and the serial pass tries those second
         //! captures first -- what it has always done. 3: the second captures that the serial pass will find stale are

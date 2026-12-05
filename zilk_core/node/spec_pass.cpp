@@ -566,6 +566,8 @@ silkworm::RespecRun* SpecPass::respec_plan() {
             if (cfg.fed_defer_random) out.fed_defer_arm = fed_defer;
             auto& run = respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
                                        late_sweep_for(cfg, block.header.number) && spec_race, map3_async, fed_defer);
+            if (cfg.respec_job_gas_random) out.job_gas_arm = job_gas_used_for(cfg, block.header.number);
+            run.set_job_gas_by_used(job_gas_used_for(cfg, block.header.number));
             reuse_table->round_two_limit = cfg.respec_wait_limit_us;
             reuse_table->round_two_budget = cfg.respec_wait_budget_us;
             reuse_table->claim_grace_us = cfg.respec_claim_grace_us;

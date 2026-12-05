@@ -1777,7 +1777,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         if (early && cfg_.test_hooks != nullptr && cfg_.test_hooks->early_fold_settle) early->settle();
         // The serial pass is over: what the re-speculation has not run is of no use, and its threads must be gone before
         // anything they read (the table, the block, which a re-run moves) is touched again.
+        const auto t_stop = std::chrono::steady_clock::now();
         sp.stop_respec();
+        const auto stop_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_stop).count();
         if (respec != nullptr) respec->finish();
         const auto t_stop1 = clock::now();
         out.us.xt_pre_us = us_between(t_run, t_ins0);
@@ -1889,6 +1891,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 r.late = rs.r2_late;
                 r.fed = rs.r2_fed;
                 r.dead = respec->late() + respec->stale() + respec->invalid() + respec->left();
+                r.unmodelled = respec->unmodelled();
+                r.gas_out = respec->gas_out();
+                r.gas_in = respec->gas_in();
+                r.heavy = respec->heavy();
+                r.stop_us = us(static_cast<uint64_t>(stop_ns));
                 r.map_us = us(respec->map_ns());
                 r.wait_us = static_cast<uint32_t>(std::min<uint64_t>(reuse_table->round_two_waited_us, UINT32_MAX));  // kept without the meter
                 r.check_us = us(reuse_table->ser[silkworm::SerialStats::kRespec].ns);                                // the meter's: 0 without it

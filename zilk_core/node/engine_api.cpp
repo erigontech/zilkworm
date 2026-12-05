@@ -588,6 +588,11 @@ std::string respec_parts_json(const BlockPipeline::Outcome& out) {
     put("late", r.late);
     put("fed", r.fed);
     put("dead", r.dead);
+    put("unmodelled", r.unmodelled);
+    put("gas_out", r.gas_out);
+    put("gas_in", r.gas_in);
+    put("heavy", r.heavy);
+    put("stop_us", r.stop_us);
     put("map_us", r.map_us);
     put("wait_us", r.wait_us);
     put("check_us", r.check_us);
@@ -1322,6 +1327,8 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 (job.out.fed_defer_arm ? ",\"fed_defer\":" + std::to_string(*job.out.fed_defer_arm ? 1 : 0)
                                                    : std::string{}) +
                                 (job.out.fixed_off_arm ? ",\"fixed_off\":" + std::to_string(*job.out.fixed_off_arm ? 1 : 0)
+                                                   : std::string{}) +
+                                (job.out.job_gas_arm ? ",\"job_gas\":" + std::to_string(*job.out.job_gas_arm ? 1 : 0)
                                                    : std::string{}) +
                                 (job.out.fold_parts_arm ? ",\"fold_parts\":" + std::to_string(*job.out.fold_parts_arm ? 1 : 0) +
                                                               ",\"fold_parts_n\":" + std::to_string(job.out.us.fold_parts_n) +

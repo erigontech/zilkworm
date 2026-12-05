@@ -131,7 +131,7 @@ struct Outcome {
         //! Glossary: docs/host-exec/valid-line.md.
         struct Respec {
             uint32_t mode{0}, predicted{0}, queued{0}, run{0}, held{0}, failed{0}, missed{0}, false_pred{0}, stolen{0},
-                     late{0}, fed{0}, dead{0}, map_us{0}, wait_us{0}, check_us{0};
+                     late{0}, fed{0}, dead{0}, unmodelled{0}, gas_out{0}, gas_in{0}, heavy{0}, stop_us{0}, map_us{0}, wait_us{0}, check_us{0};
             //! The grace (--respec-claim-grace-us), beside `stolen`: queued second captures the serial pass gave the
             //! threads a moment to claim (grace_n), of which a thread took within it (grace_claimed -- the pass then
             //! waits for the run instead of executing the transaction), and the time those waits took (grace_us,
@@ -397,6 +397,8 @@ struct Outcome {
     std::optional<bool> fed_defer_arm;
     //! The block's --fixed-off-path random arm; unset otherwise.
     std::optional<bool> fixed_off_arm;
+    //! The block's --respec-job-gas random arm (1 = used); unset otherwise.
+    std::optional<bool> job_gas_arm;
     //! The block's --fold-parts arm when the flag is on or random and the early folds ran; unset otherwise.
     std::optional<bool> fold_parts_arm;
     //! --spec-race-serial on this block: races begun, won by the pass / the worker, ties (pass's run used, worker done
