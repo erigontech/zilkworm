@@ -1102,6 +1102,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                               const std::vector<uint8_t>* pool_stamped,
                                               const std::vector<uint8_t>* pool_warmed) {
     Outcome out{};
+    // execute()'s exit after TotalUs: t_exit0 = TotalUs done, t_exit1 = the stats dtors done (EnginePin reads it).
+    std::chrono::steady_clock::time_point t_exit0{}, t_exit1{};
     if (reaper_) out.us.reap = reaper_->last_us();
     const BlockPlan plan = plan_block(cfg_, catchup, batch_.active());
     if (warm_rec_) warm_rec_->set_height(block.header.number);
@@ -1111,19 +1113,29 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     // assumption that it does engine work only; the catch-up thread also applies
     // diffs, and the reader threads that starts inherited the single CPU.
     struct EnginePin {
+        Outcome& o;
+        const std::chrono::steady_clock::time_point& from;
         cpu_set_t before;
         bool active{false};
         ~EnginePin() {
             if (active) (void)sched_setaffinity(0, sizeof(before), &before);
+            if (from != std::chrono::steady_clock::time_point{}) {
+                o.us.exit_pin_us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - from).count());
+            }
         }
-    } engine_pin;
+    } engine_pin{out, t_exit1};
+    const auto t_pin0 = std::chrono::steady_clock::now();
     if (cfg_.engine_cpu >= 0 && sched_getaffinity(0, sizeof(engine_pin.before), &engine_pin.before) == 0) {
         cpu_set_t set;
         CPU_ZERO(&set);
         CPU_SET(static_cast<size_t>(cfg_.engine_cpu), &set);
         engine_pin.active = sched_setaffinity(0, sizeof(set), &set) == 0;
     }
+    out.us.ent_pin_us = static_cast<uint32_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t_pin0).count());
 #endif
+    engine_tid_.store(this_tid(), std::memory_order_relaxed);
     const BusyGuard busy_guard{*this};  // nests inside the arrival's guard
     executing_.store(true);
     struct Executing {
@@ -1146,10 +1158,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     auto us_since = [us_between](clock::time_point t) { return us_between(t, clock::now()); };
     // Major faults are counted from before the pipeline's own clock starts, so the
     // sample is not inside any stretch; the phases below are deltas of later samples.
+    const auto t_flt0 = clock::now();
     FaultProbe faults;
     const uint64_t mf_start = faults.sample();
     const uint64_t mf_thread_start = major_faults(false);
     const std::optional<uint64_t> rb_start = faults.rbytes();
+    out.us.ent_fault_us = us_since(t_flt0);
     // set_role_now moves between stages; the scope restores the caller's role on every exit.
     const dbtrace::RoleScope engine_role{dbtrace::kRoleEngineOther};
     const uint64_t db_t0 = dbtrace::enabled() ? dbtrace::now_ns() : 0;  // the frame's t0 is this entry
@@ -1236,6 +1250,18 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     out.us.commit_wait = us_between(t_sync, t_refresh);
     out.us.refresh_head = us_between(t_refresh, t_setup);
     out.us.sync = us_between(t_sync, t_setup);
+    struct ExitStats {
+        Outcome& o;
+        const clock::time_point& from;
+        clock::time_point& stamp;
+        ~ExitStats() {
+            stamp = clock::now();
+            if (from != clock::time_point{}) {
+                o.us.exit_stats_us = static_cast<uint32_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(stamp - from).count());
+            }
+        }
+    } exit_stats{out, t_exit0, t_exit1};
     const auto code_stats0 = silkworm::shared_code_cache_stats();
     struct CodeStats {
         Outcome& o;
@@ -1272,6 +1298,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         uint64_t faults0, thread_faults0;
         std::optional<uint64_t> rbytes0;
         const bool& faults_closed;  //!< the success path has written the fault totals already
+        clock::time_point& exit0;   //!< stamped as the destructor ends
         //! --log-detail (§1.7.1): the engine class's entry samples and whether to meter at all.
         bool meas;
         uint64_t eng_wall0, eng_cpu0;
@@ -1302,8 +1329,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                     std::min<uint64_t>(wall >= cpu ? (wall - cpu) / 1000 : 0, UINT32_MAX));
             }
             o.us.probe = faults.spent_us();
+            exit0 = clock::now();
         }
-    } total_us{out, t_sync, t_leave, faults, mf_start, mf_thread_start, rb_start, faults_closed, cfg_.log_detail, eng_wall0,
+    } total_us{out, t_sync, t_leave, faults, mf_start, mf_thread_start, rb_start, faults_closed, t_exit0, cfg_.log_detail, eng_wall0,
                eng_cpu0};
 
     // Step 1. The Engine API contract, not an optimisation: a payload whose
@@ -1558,6 +1586,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                            held->spec_jobs, held->spec_chains, held->node_cache, held->reuse_table,
                                            held->warm_queue, held->respec, held->anc_set,
                                            plan.on_overlay() ? db_.overlay() : nullptr);
+        if (cfg_.log_detail) {
+            for (const auto& tx : block.transactions) {
+                if (tx.to) sp.stat_bloom.add(*tx.to);
+                if (const auto s = tx.sender()) sp.stat_bloom.add(*s);
+            }
+            backend.set_static(&sp.stat_bloom);
+        }
         auto& spec_jobs = held->spec_jobs;  // the workers' read set, consumed by the prefetch below
         // Nodes the warming threads read go straight into the per-block
         // cache (sharded; no merge).
@@ -1731,7 +1766,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 out.us.early_fold_mode = 1;
             }
         }
+        DoubleRead dbl;
+        if (cfg_.p4_double_read) backend.set_double_read(&dbl);
+        const auto t_ins0 = clock::now();
         const auto err = chain.insert_block(block, /*check_state_root=*/false);
+        const auto t_ins1 = clock::now();
+        backend.set_double_read(nullptr);
         chain.set_applied_observer(nullptr);
         if (early) early->finish_loop();
         if (early && cfg_.test_hooks != nullptr && cfg_.test_hooks->early_fold_settle) early->settle();
@@ -1739,6 +1779,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // anything they read (the table, the block, which a re-run moves) is touched again.
         sp.stop_respec();
         if (respec != nullptr) respec->finish();
+        const auto t_stop1 = clock::now();
+        out.us.xt_pre_us = us_between(t_run, t_ins0);
+        out.us.xt_insert_us = us_between(t_ins0, t_ins1);
+        out.us.xt_respec_us = us_between(t_ins1, t_stop1);
+        out.us.dbl_n = static_cast<uint32_t>(std::min<uint64_t>(dbl.n, UINT32_MAX));
+        out.us.dbl_first_us = static_cast<uint32_t>(std::min<uint64_t>(dbl.first_ns / 1000, UINT32_MAX));
+        out.us.dbl_second_us = static_cast<uint32_t>(std::min<uint64_t>(dbl.second_ns / 1000, UINT32_MAX));
         if (reuse_table) {
             const auto& rs = reuse_table->stats;
             out.reuse_used = true;
@@ -1812,6 +1859,15 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.us.ser.reexec_l = rs.reexec_l;
             out.us.ser.reexec_gap1 = rs.reexec_gap1;
             out.us.ser.reexec_r = rs.reexec_r;
+            static_assert(silkworm::ReuseTable::Stats::kRxClasses == std::extent_v<decltype(out.us.ser.rx)>);
+            for (unsigned c = 0; c < silkworm::ReuseTable::Stats::kRxClasses; ++c) {
+                const auto& f = rs.rx[c];
+                auto& o = out.us.ser.rx[c];
+                o.n = f.n;
+                o.us = static_cast<uint32_t>(std::min<uint64_t>(f.ns / 1000, UINT32_MAX));
+                o.gas = static_cast<uint32_t>(std::min<uint64_t>(f.gas, UINT32_MAX));
+                o.evm_us = static_cast<uint32_t>(std::min<uint64_t>(f.evm_ns / 1000, UINT32_MAX));
+            }
             std::vector<std::pair<uint32_t, std::string>> top;
             for (const auto& [k, n] : rs.conflict_keys) top.emplace_back(n, k);
             std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
@@ -2021,6 +2077,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         }
 
         out.us.exec = us_since(t_run);
+        out.us.xt_rest_us = us_since(t_stop1);
         {
             const auto& rs = backend.read_stats();
             out.db_accounts = rs.accounts;
@@ -2344,7 +2401,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // escape -- a receipt or a bloom this run got wrong because a legal
         // BLOCKHASH was answered from an empty window is missing data, not an
         // invalid block (the root check's failure below says the same).
-        if (const auto derr = finish_deferred(); derr != silkworm::ValidationResult::kOk) {
+        const auto t_fd0 = clock::now();
+        const auto derr_fd = finish_deferred();
+        out.us.fin_defer_us = us_since(t_fd0);
+        if (const auto derr = derr_fd; derr != silkworm::ValidationResult::kOk) {
             if ((reuse_table && reuse_table->stats.applied > 0) || flat_served()) {
                 out = rerun_without_reuse(std::string{magic_enum::enum_name(derr)} + flat_note);
                 return out;
@@ -2622,6 +2682,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.coldmiss.slot = fig(sp.hist.slot);
             out.coldmiss.code = fig(sp.hist.code);
             out.coldmiss.node = fig(sp.hist.node);
+            out.coldmiss_static = {u32(sp.hist.acc.stat.load(std::memory_order_relaxed)), out.coldmiss.acc.n,
+                                   u32(sp.hist.code.stat.load(std::memory_order_relaxed)), out.coldmiss.code.n};
             // flat_miss_absent (M2): the metered misses that found no row, split by who
             // read. engine = the serial backend's own (the check's included); awaited = the
             // awaited runs'; other = the rest of the hist (the workers, the re-speculation,

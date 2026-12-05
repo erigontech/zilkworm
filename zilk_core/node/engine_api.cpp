@@ -530,6 +530,40 @@ std::string serial_parts_json(const BlockPipeline::Outcome& out) {
     put("reexec_l", s.reexec_l);
     put("reexec_gap1", s.reexec_gap1);
     put("reexec_r", s.reexec_r);
+    // Re-execs by round-two class: ser_reexec_<class>_{n,us,gas,evm_us}.
+    static constexpr const char* kRx[] = {"missed", "failed2", "notqueued", "stolen"};
+    static_assert(std::size(kRx) == std::extent_v<decltype(s.rx)>);
+    for (size_t c = 0; c < std::size(kRx); ++c) {
+        const std::string pre = std::string{"reexec_"} + kRx[c];
+        put((pre + "_n").c_str(), s.rx[c].n);
+        put((pre + "_us").c_str(), s.rx[c].us);
+        put((pre + "_gas").c_str(), s.rx[c].gas);
+        put((pre + "_evm_us").c_str(), s.rx[c].evm_us);
+    }
+    return j;
+}
+
+std::string p4_parts_json(const BlockPipeline::Outcome& out) {
+    const auto& u = out.us;
+    std::string j;
+    auto put = [&j](const char* name, uint32_t v) {
+        j += ",\"";
+        j += name;
+        j += "\":";
+        j += std::to_string(v);
+    };
+    put("xt_pre_us", u.xt_pre_us);
+    put("xt_insert_us", u.xt_insert_us);
+    put("xt_respec_us", u.xt_respec_us);
+    put("xt_rest_us", u.xt_rest_us);
+    put("fin_defer_us", u.fin_defer_us);
+    put("ent_pin_us", u.ent_pin_us);
+    put("ent_fault_us", u.ent_fault_us);
+    put("exit_stats_us", u.exit_stats_us);
+    put("exit_pin_us", u.exit_pin_us);
+    put("dbl_n", u.dbl_n);
+    put("dbl_first_us", u.dbl_first_us);
+    put("dbl_second_us", u.dbl_second_us);
     return j;
 }
 
@@ -702,6 +736,12 @@ std::string coldmiss_json(const BlockPipeline::Outcome& out) {
            ",\"code\":" + table(out.coldmiss.code) + ",\"node\":" + table(out.coldmiss.node) + "}";
 }
 
+std::string coldmiss_static_json(const BlockPipeline::Outcome& out) {
+    const auto& c = out.coldmiss_static;
+    return ",\"coldmiss_static\":{\"acc\":" + std::to_string(c.acc) + ",\"of_acc\":" + std::to_string(c.of_acc) +
+           ",\"code\":" + std::to_string(c.code) + ",\"of_code\":" + std::to_string(c.of_code) + "}";
+}
+
 std::string flat_miss_absent_json(const BlockPipeline::Outcome& out) {
     // --log-detail (M2): the flat-cache misses whose lookup found no row, by table and by
     // who read -- engine / awaited / other, and their total. The reads an absence filter
@@ -758,7 +798,9 @@ std::string refault_json(const BlockPipeline::Outcome& out) {
            // The pressure files' remaining stall sums (M2), the same deltas.
            ",\"io_full_us\":" + std::to_string(r.io_full_us) +
            ",\"mem_some_us\":" + std::to_string(r.mem_some_us) +
-           ",\"mem_full_us\":" + std::to_string(r.mem_full_us) + "}";
+           ",\"mem_full_us\":" + std::to_string(r.mem_full_us) +
+           ",\"rios\":" + std::to_string(r.rios) + ",\"rbytes\":" + std::to_string(r.rbytes) +
+           ",\"run_delay_us\":" + std::to_string(r.run_delay_us) + "}";
 }
 
 std::string mem_json(const BlockPipeline::Outcome& out) {
@@ -1358,6 +1400,7 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 (detail ? tclass_json(job.out) : std::string{}) +
                                 (detail ? race_tx_json(job.out) : std::string{}) +
                                 (detail ? coldmiss_json(job.out) : std::string{}) +
+                                (detail ? coldmiss_static_json(job.out) : std::string{}) +
                                 (detail ? flat_miss_absent_json(job.out) : std::string{}) +
                                 (detail ? poolsplit_json(job.out) : std::string{}) +
                                 (detail ? poolfill_json(job.out) : std::string{}) +
@@ -1539,6 +1582,8 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 ",\"rwo_body_us\":" + std::to_string(job.out.us.rwo_body_us) +
                                 ",\"rwo_ws_put\":" + std::to_string(job.out.us.rwo_ws_put) +
                                 ",\"rwo_ws_unlink\":" + std::to_string(job.out.us.rwo_ws_unlink) +
+                                // Plan 4 clocks: exec tail, finish_deferred, execute() entry/exit, --p4-double-read.
+                                p4_parts_json(job.out) +
                                 ",\"commit\":" + std::to_string(job.out.us.commit) +
                                 // The speculative workers' trie-path warming (warm_queue.hpp), which ends before
                                 // the re-speculation's and the serial pass's figures.

@@ -299,6 +299,11 @@ the wall time over all of it. In none of the sums.
 | `rwo_nodes_before` | the node reads the pre-reply fold made (position-served ones, the workers' included -- the same count out.node_path_hits was, before the read-only walks left it) |
 | `rwo_late_us` / `rwo_nodes_after` / `rwo_wit_nodes` / `rwo_root_bad` | the previous block's, read once sync() joined its commit thread, as wit_defer_* are: what the second check -- today's full fold, run on the commit thread for the witness's notes -- took; the node reads it made (position-served); the distinct nodes it noted, the witness's own; and 1 when that check's root was not the block header's (a stale read-only pre-value caught after the reply: logged loudly as root_writes_only_late as it happens) |
 | `rwo_ws_us` / `rwo_undo_us` / `rwo_body_us` / `rwo_ws_put` / `rwo_ws_unlink` | what the write set, its undo journal and the body RLP took in that second check, with the rows they collected |
+| `xt_pre_us` / `xt_insert_us` / `xt_respec_us` / `xt_rest_us` | exec split (plan 4 1c): exec start to insert_block; insert_block's wall (minus `ser_block` = header/body checks + processor ctor/dtor); early-fold loop end + respec stop/joins; the rest to exec's end |
+| `fin_defer_us` | the root check's finish_deferred join (receipts root + bloom), inside `root` |
+| `ent_pin_us` / `ent_fault_us` | execute() entry (plan 4 1d): the engine pin's get/setaffinity; the fault samples |
+| `exit_stats_us` / `exit_pin_us` | after the pipeline's clock stops: the shared/code cache stats dtors; then the guards and the unpin |
+| `dbl_n` / `dbl_first_us` / `dbl_second_us` | `--p4-double-read on` (TEMP, default off): serial-pass flat-cache hits, the first read's wall and an immediate second lookup of the same key |
 
 ### The warming (warm_queue.hpp)
 
@@ -419,6 +424,7 @@ counts the check's reads through the serial backend.
 | member | meaning |
 |---|---|
 | `ser_marks` / `ser_mark_ns` | the meter's own cost: laps marked, and what one mark costs on this machine in nanoseconds (measured once, when the pipeline is made: a clock read, the probe and the charge). Each lap holds about one mark's worth of it, which is all a lap as short as `wait` or `receipt` is |
+| `ser_reexec_<c>_n` / `_us` / `_gas` / `_evm_us`, c = `missed` / `failed2` / `notqueued` / `stolen` | re-execs of a failed capture by round-two class (first match): stolen (the pass took the queued 2nd/3rd run), failed2 (a 2nd capture was checked and failed), missed (not predicted; all when round two is off), notqueued (predicted, nothing to check: never queued, skipped or late); wall, gas, and the time inside `transition()` |
 | `ser_reexec_l` / `ser_reexec_gap1` / `ser_reexec_r` | why each re-execution happened, counts (M2; the plan's R / L / gap-1 classes, counted only with --log-detail on): L a capture the pass had waited for that published late (the `race_tx_*` set), gap1 the failed observation is the sender's own nonce (the same sender's previous transaction wrote it -- the chain gap item 4's redo chains on), R any other failed check. "none" (no capture to check) is `spec_exec_missing`. A check can fail twice (the second capture, then the first): the class is the first capture's failed observation, the one that sent the transaction to execution |
 
 ## majflt (both shapes)
@@ -550,6 +556,10 @@ the serial backend's read stats. A miss that found a row is not here; a
 flat-cache `kAbsent` (the cache already knows the row is absent) is a hit
 and never reached mdbx.
 
+## coldmiss_static (detail)
+
+`{acc, of_acc, code, of_code}`: of `coldmiss.acc.n` (`of_acc`), the reads of a block tx's sender or `to` (a 2-hash bloom, ~2% false positives); of `coldmiss.code.n` (`of_code`), the codes of such accounts the same thread read cold. Plan 4 item 4 step 0.
+
 ## coldmiss (detail)
 
 Behind `--log-detail` (redesign-r2-io.md §1.7.3). The cold reads that
@@ -663,7 +673,9 @@ head-following run; do not sum these per block.
 | `pgmajfault` | the cgroup's major faults over the block (all threads', `majflt.total` included) |
 | `io_some_us` | the `some` stall microseconds of `io.pressure` over the block |
 | `io_full_us` | the `full` stall microseconds of `io.pressure` -- all non-idle threads were stalled at once |
-| `mem_some_us` / `mem_full_us` | the `some` / `full` stall microseconds of `memory.pressure` -- the cgroup's own reclaim stalls (v2 files: 0 on a v1 host) |
+| `mem_some_us` / `mem_full_us` | the `some` / `full` stall microseconds of `memory.pressure` -- the cgroup's own reclaim stalls (v2 files: 0 on a v1 host). Always 0 before plan 4 (the delta was never assigned) |
+| `rios` / `rbytes` | `io.stat` reads and read bytes, summed over devices |
+| `run_delay_us` | schedstat run-queue wait (`/proc/self/task/<tid>/schedstat` field 2) summed over the engine thread and the pool + respec workers; the same block-to-block window |
 
 Nothing when a file cannot be read (no cgroup, no `io.pressure` leaves
 `io_some_us` 0), and nothing on the first block: no previous reading to

@@ -10,6 +10,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace zilkworm::host {
 
@@ -43,10 +45,29 @@ struct CgroupSample {
     //! Levels in bytes (memory.max is UINT64_MAX when "max") and memory.events counters.
     uint64_t max_b{0}, cur_b{0}, anon{0}, file_mapped{0}, pagetables{0};
     uint64_t ev_high{0}, ev_max{0}, ev_oom_kill{0};
+    //! io.stat's rios/rbytes summed over its devices (0 without an io controller).
+    uint64_t rios{0}, rbytes{0};
 };
 
 CgroupSample read_cgroup_counters() noexcept;
 //! The same reading from an explicit cgroup directory (the fixture tests' entry).
 CgroupSample read_cgroup_counters_at(const std::string& dir) noexcept;
+
+//! /proc/self/task/<tid>/schedstat's 2nd field (run-queue wait, ns); 0 for a gone thread.
+uint64_t run_delay_ns(int tid) noexcept;
+//! The same through a per-tid fd kept open (pread at 0); one owner thread.
+class RunDelayReader {
+  public:
+    RunDelayReader() = default;
+    ~RunDelayReader();
+    RunDelayReader(const RunDelayReader&) = delete;
+    RunDelayReader& operator=(const RunDelayReader&) = delete;
+    uint64_t read(int tid) noexcept;
+
+  private:
+    std::vector<std::pair<int, int>> fds_;  //!< (tid, fd)
+};
+//! The calling thread's id (cached per thread).
+int this_tid() noexcept;
 
 }  // namespace zilkworm::host

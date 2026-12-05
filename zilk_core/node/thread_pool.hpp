@@ -21,6 +21,8 @@
 
 #ifdef __linux__
 #include <sched.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 
 namespace zilkworm::host {
@@ -58,7 +60,7 @@ inline void restore_startup() noexcept {}
 
 class ThreadPool {
   public:
-    explicit ThreadPool(unsigned threads) {
+    explicit ThreadPool(unsigned threads) : tids_(threads) {
         for (unsigned i = 0; i < threads; ++i) workers_.emplace_back([this, i] { run(i); });
     }
     ~ThreadPool() {
@@ -74,6 +76,13 @@ class ThreadPool {
     ThreadPool& operator=(const ThreadPool&) = delete;
 
     unsigned size() const noexcept { return static_cast<unsigned>(workers_.size()); }
+    //! The workers' kernel thread ids (0 for one not started yet).
+    std::vector<int> tids() const {
+        std::vector<int> v;
+        v.reserve(tids_.size());
+        for (const auto& t : tids_) v.push_back(t.load(std::memory_order_relaxed));
+        return v;
+    }
 
     //! Run fn(i) for i in [0, n) on the pool and return when all have run.
     //! Tasks are claimed in order; fn must not throw. The batch owns a copy of
@@ -177,7 +186,10 @@ class ThreadPool {
         }
     }
 
-    void run(unsigned) {
+    void run(unsigned i) {
+#ifdef __linux__
+        tids_[i].store(static_cast<int>(::syscall(SYS_gettid)), std::memory_order_relaxed);
+#endif
         uint64_t seen = 0;
         for (;;) {
             Batch* b = nullptr;
@@ -235,6 +247,7 @@ class ThreadPool {
         if (t.joinable()) t.join();
     }
 
+    std::vector<std::atomic<int>> tids_;
     std::vector<std::thread> workers_;
     std::mutex mu_;
     std::condition_variable cv_, done_cv_;

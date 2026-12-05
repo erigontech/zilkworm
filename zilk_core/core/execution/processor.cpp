@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <variant>
+#include <chrono>
 
 #include <evmone/abort_watch.hpp>
 #include <evmone/evmone.h>
@@ -204,10 +205,16 @@ bool ExecutionProcessor::execute_transaction_watched(const Transaction& txn, Rec
         assert(txn.authorizations.empty());
         watch.emplace(mark, on);
     }
+    const bool time_evm = std::exchange(time_evm_, false);
+    const auto evm_t0 = time_evm ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 #endif
     auto evm1_receipt = evmone::state::transition(
         evm1_state_view, evm1_block_, evm1_block_hashes, evm1_txn, rev, vm_, tx_props);
 #ifdef HOST_EXEC
+    if (time_evm) {
+        evm_ns_ = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                            std::chrono::steady_clock::now() - evm_t0).count());
+    }
     if (watch && watch->fired()) return false;
     watch.reset();
 #endif
@@ -656,6 +663,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         // expected to leave (ReuseTable::enable_round_two). It is looked for when the transaction has a first one; a
         // transaction that was predicted to fail and has a second one waits for it, within bounds that never stall the block.
         TxCapture* spec2 = nullptr;
+        const uint32_t stolen0 = reuse_ != nullptr ? reuse_->stats.r2_stolen + reuse_->stats.r3_stolen : 0;
         if (reuse_ != nullptr && reuse_->round_two()) {
             reuse_->serial_reached(tx_index);
             if (spec != nullptr) {
@@ -782,6 +790,11 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                 trace_r0 = SerTrace::now();
             }
             if (reuse_ != nullptr && spec == nullptr) ++reuse_->stats.missing;  // no capture to try: the pass runs the transaction itself
+            const bool rx = spec != nullptr;
+            const auto rx_t0 = rx ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const uint64_t rx_gas0 = cumulative_gas_used_;
+            time_evm_ = rx;
+            evm_ns_ = 0;
             if (reuse_ != nullptr && (reuse_->round_three() || (spec != nullptr && reuse_->wants_fed(tx_index)))) {
                 // The transactions that read from this one are waiting for what it does (they run on its result, not on what its
                 // first capture said it would do): record it, and tell the version map. With the third round on, every
@@ -794,6 +807,21 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                 reuse_->fed(tx_index, &real);
             } else {
                 execute_transaction(txn, *receipt_it);
+            }
+            time_evm_ = false;
+            if (rx) {
+                using S = ReuseTable::Stats;
+                // stolen > failed2 > missed (not predicted) > notqueued (predicted, nothing to check: never queued, skipped, late)
+                const unsigned c = reuse_->stats.r2_stolen + reuse_->stats.r3_stolen != stolen0 ? S::kRxStolen
+                                   : spec2 != nullptr                                    ? S::kRxFailed2
+                                   : !reuse_->predicted(tx_index)                        ? S::kRxMissed
+                                                                                         : S::kRxNotQueued;
+                auto& f = reuse_->stats.rx[c];
+                ++f.n;
+                f.ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                  std::chrono::steady_clock::now() - rx_t0).count());
+                f.gas += cumulative_gas_used_ - rx_gas0;
+                f.evm_ns += evm_ns_;
             }
             lap.mark(spec != nullptr ? SerialStats::kReexec : SerialStats::kNocap);
             if (trace) trace->row.reexec_ns = static_cast<uint64_t>(SerTrace::now() - trace_r0);

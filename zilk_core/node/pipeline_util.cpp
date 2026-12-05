@@ -4,6 +4,8 @@
 #include "pipeline_util.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -14,6 +16,7 @@
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <fcntl.h>
 #endif
 
 #include <zilk_core/node/thread_pool.hpp>  // cpus::startup
@@ -205,6 +208,16 @@ CgroupSample read_cgroup_counters_at(const std::string& base) noexcept {
             if (f && std::getline(f, line)) s.cur_b = std::strtoull(line.c_str(), nullptr, 10);
         }
         {
+            // "MAJ:MIN rbytes=N wbytes=N rios=N wios=N ..." per device
+            std::ifstream f(base + "/io.stat");
+            while (f && std::getline(f, line)) {
+                if (const auto p = line.find(" rbytes="); p != std::string::npos)
+                    s.rbytes += std::strtoull(line.c_str() + p + 8, nullptr, 10);
+                if (const auto p = line.find(" rios="); p != std::string::npos)
+                    s.rios += std::strtoull(line.c_str() + p + 6, nullptr, 10);
+            }
+        }
+        {
             std::ifstream f(base + "/memory.events");
             while (f && std::getline(f, line)) {
                 stat_field(line, "high", s.ev_high);
@@ -219,6 +232,81 @@ CgroupSample read_cgroup_counters_at(const std::string& base) noexcept {
     (void)base;
 #endif
     return s;
+}
+
+namespace {
+uint64_t parse_run_delay(char* buf, ssize_t n) noexcept {
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    // "<on-cpu ns> <run-queue wait ns> <timeslices>"
+    char* end = nullptr;
+    (void)std::strtoull(buf, &end, 10);
+    return end != nullptr ? std::strtoull(end, nullptr, 10) : 0;
+}
+int open_schedstat(int tid) noexcept {
+    char path[64];
+    std::snprintf(path, sizeof path, "/proc/self/task/%d/schedstat", tid);
+    return ::open(path, O_RDONLY | O_CLOEXEC);
+}
+}  // namespace
+
+uint64_t run_delay_ns(int tid) noexcept {
+#ifdef __linux__
+    if (tid <= 0) return 0;
+    const int fd = open_schedstat(tid);
+    if (fd < 0) return 0;
+    char buf[96];
+    const ssize_t n = ::read(fd, buf, sizeof buf - 1);
+    ::close(fd);
+    return parse_run_delay(buf, n);
+#else
+    (void)tid;
+    return 0;
+#endif
+}
+
+RunDelayReader::~RunDelayReader() {
+#ifdef __linux__
+    for (const auto& [t, fd] : fds_) ::close(fd);
+#endif
+}
+
+uint64_t RunDelayReader::read(int tid) noexcept {
+#ifdef __linux__
+    if (tid <= 0) return 0;
+    int fd = -1;
+    for (const auto& [t, f] : fds_) {
+        if (t == tid) {
+            fd = f;
+            break;
+        }
+    }
+    if (fd < 0) {
+        fd = open_schedstat(tid);
+        if (fd < 0) return 0;
+        try {
+            fds_.emplace_back(tid, fd);
+        } catch (...) {
+            ::close(fd);
+            return 0;
+        }
+    }
+    char buf[96];
+    const ssize_t n = ::pread(fd, buf, sizeof buf - 1, 0);
+    return parse_run_delay(buf, n);  // a gone thread's fd reads ESRCH: 0
+#else
+    (void)tid;
+    return 0;
+#endif
+}
+
+int this_tid() noexcept {
+#ifdef __linux__
+    thread_local const int tid = static_cast<int>(::syscall(SYS_gettid));
+    return tid;
+#else
+    return 0;
+#endif
 }
 
 }  // namespace zilkworm::host

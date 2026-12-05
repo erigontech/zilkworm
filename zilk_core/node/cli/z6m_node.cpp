@@ -831,6 +831,9 @@ void usage() {
         "                         by member); off, the short line -- verdict, block,\n"
         "                         arrival/exec, gas, witness bytes, txs, the cache\n"
         "                         hit/miss and reuse totals, the us stretches, majflt\n"
+        "  --p4-double-read <on|off>\n"
+        "                         TEMP meter: time a second flat-cache lookup of each\n"
+        "                         serial-pass hit (us.parts dbl_*; default off)\n"
         "  --hot-warm <on|off>\n"
         "                         pick the contracts the txpool keeps hitting and walk\n"
         "                         their storage into the page cache between payloads,\n"
@@ -1039,6 +1042,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool no_reaper = false;
     bool serial_meter = true;
     bool log_detail = true;
+    bool p4_double_read = false;
     bool hot_warm = false;
     double hot_warm_gib = 20.0;
     double hot_warm_top_frac = 0.2;
@@ -1243,6 +1247,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (v == "on") log_detail = true;
             else if (v == "off") log_detail = false;
             else { std::fprintf(stderr, "--log-detail: on or off\n"); return 2; }
+        }
+        else if (a == "--p4-double-read") {
+            const std::string v = next("--p4-double-read");
+            if (v == "on") p4_double_read = true;
+            else if (v == "off") p4_double_read = false;
+            else { std::fprintf(stderr, "--p4-double-read: on or off\n"); return 2; }
         }
         else if (a == "--hot-warm") {
             const std::string v = next("--hot-warm");
@@ -2008,6 +2018,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.reap_teardown = !no_reaper;
     pc.serial_meter = serial_meter;
     pc.log_detail = log_detail;
+    pc.p4_double_read = p4_double_read;
     pc.hot_warm = hot_warm;
     pc.hot_warm_bytes = static_cast<uint64_t>(hot_warm_gib * static_cast<double>(1ull << 30));
     pc.hot_warm_top_frac = hot_warm_top_frac;

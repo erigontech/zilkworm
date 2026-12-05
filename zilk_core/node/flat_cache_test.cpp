@@ -3691,7 +3691,7 @@ TEST_CASE("The VALID line of engine_newPayload carries the serial pass's meter a
     REQUIRE(first_ser != parts.end());
     REQUIRE(first_ser > commit);
     CHECK(*first_ser == "ser_block");
-    CHECK(parts.back() == "ser_reexec_r");  // the classes (M2) close the meter, after the mark's cost
+    CHECK(parts.back() == "ser_reexec_stolen_evm_us");  // the round-two classes close the meter
     for (auto it = first_ser; it != parts.end(); ++it) CHECK(it->starts_with("ser_"));
     for (auto it = std::next(commit); it != first_ser; ++it) CHECK_FALSE(it->starts_with("ser_"));
     for (const auto& k : parts) CHECK(std::count(parts.begin(), parts.end(), k) == 1);
@@ -3709,6 +3709,85 @@ TEST_CASE("The VALID line of engine_newPayload carries the serial pass's meter a
     // The serial pass is inside "exec" of its own run. After a fallback the figures are the first run's and "exec" is the
     // re-run's (no speculation, warm caches: it can be the shorter), so the two are not comparable then.
     if (fallback_every == 0) CHECK(p["ser_block"].get<uint64_t>() <= j["us"]["exec"].get<uint64_t>());
+    // Plan 4's clocks sit right before "commit"; the classes tile the re-execs (first run's figures after a fallback).
+    const std::vector<std::string> p4{"xt_pre_us",    "xt_insert_us", "xt_respec_us",  "xt_rest_us",
+                                      "fin_defer_us", "ent_pin_us",   "ent_fault_us",  "exit_stats_us",
+                                      "exit_pin_us",  "dbl_n",        "dbl_first_us",  "dbl_second_us"};
+    const auto xt = std::find(parts.begin(), parts.end(), "xt_pre_us");
+    REQUIRE(xt != parts.end());
+    REQUIRE(parts.end() - xt > static_cast<std::ptrdiff_t>(p4.size()));
+    CHECK(std::vector<std::string>(xt, xt + static_cast<std::ptrdiff_t>(p4.size())) == p4);
+    CHECK(*(xt + static_cast<std::ptrdiff_t>(p4.size())) == "commit");
+    CHECK(*(xt - 1) == "rwo_ws_unlink");
+    for (const auto& k : p4) CHECK(p[k].is_number_unsigned());
+    CHECK(p["dbl_n"] == 0);  // --p4-double-read off
+    uint64_t rx_n = 0;
+    for (const auto* c : {"missed", "failed2", "notqueued", "stolen"}) {
+        for (const auto* f : {"_n", "_us", "_gas", "_evm_us"}) {
+            const std::string k = std::string{"ser_reexec_"} + c + f;
+            INFO(k);
+            REQUIRE(p.contains(k));
+            CHECK(p[k].is_number_unsigned());
+        }
+        rx_n += p[std::string{"ser_reexec_"} + c + "_n"].get<uint64_t>();
+        CHECK(p[std::string{"ser_reexec_"} + c + "_evm_us"].get<uint64_t>() <=
+              p[std::string{"ser_reexec_"} + c + "_us"].get<uint64_t>());
+    }
+    CHECK(rx_n == p["ser_reexec_n"].get<uint64_t>());
+    REQUIRE(j.contains("coldmiss_static"));
+    for (const auto* k : {"acc", "of_acc", "code", "of_code"}) CHECK(j["coldmiss_static"][k].is_number_unsigned());
+    CHECK(j["coldmiss_static"]["of_acc"] == j["coldmiss"]["acc"]["n"]);
+    CHECK(j["coldmiss_static"]["of_code"] == j["coldmiss"]["code"]["n"]);
+    CHECK(j["coldmiss_static"]["acc"].get<uint64_t>() <= j["coldmiss_static"]["of_acc"].get<uint64_t>());
+    CHECK(j["coldmiss_static"]["code"].get<uint64_t>() <= j["coldmiss_static"]["of_code"].get<uint64_t>());
+    if (j.contains("refault")) {
+        for (const auto* k : {"rios", "rbytes", "run_delay_us", "mem_some_us", "mem_full_us", "io_full_us"}) {
+            INFO(k);
+            REQUIRE(j["refault"].contains(k));
+            CHECK(j["refault"][k].get<int64_t>() >= 0);
+        }
+    }
+}
+
+TEST_CASE("Plan 4 meters over a pipeline: double read, re-exec classes, static cold misses, exec tail clocks",
+          "[node][flatcache][pipeline][meter][p4]") {
+    TxPair pair{kAmple, /*with_pool=*/false, 0, /*respec=*/true, 2, 0, BlockPipeline::Config{}.parallel_account_fold, 2, 0,
+                /*log_detail=*/true, [](BlockPipeline::Config& c) { c.p4_double_read = true; }};
+    std::mt19937_64 rng{4242};
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
+    pair.run(fund, {});
+    uint64_t dbl_n = 0, dbl_first = 0, dbl_second = 0, rx_n = 0, reexec_n = 0, st_acc = 0, of_acc = 0;
+    for (int b = 0; b < 6; ++b) {
+        pair.run({}, pair.random_txs(rng, 12));
+        const auto& o = pair.last;
+        dbl_n += o.us.dbl_n;
+        dbl_first += o.us.dbl_first_us;
+        dbl_second += o.us.dbl_second_us;
+        for (const auto& c : o.us.ser.rx) {
+            rx_n += c.n;
+            CHECK(c.evm_us <= c.us);
+            CHECK((c.n == 0) == (c.gas == 0));  // a transfer burns 21000
+        }
+        reexec_n += o.us.ser.reexec_n;
+        st_acc += o.coldmiss_static.acc;
+        of_acc += o.coldmiss_static.of_acc;
+        CHECK(o.coldmiss_static.of_acc == o.coldmiss.acc.n);
+        CHECK(o.coldmiss_static.acc <= o.coldmiss_static.of_acc);
+        CHECK(o.coldmiss_static.code <= o.coldmiss_static.of_code);
+        CHECK(o.us.xt_insert_us + 1 >= o.us.ser.block);  // insert_block holds execute_block
+        CHECK(o.us.xt_pre_us + o.us.xt_insert_us + o.us.xt_respec_us <= o.us.exec + 2);
+        CHECK(o.us.ent_pin_us < 1'000'000);
+        CHECK(o.us.ent_fault_us < 1'000'000);
+        CHECK(o.us.exit_stats_us < 1'000'000);
+        CHECK(o.us.exit_pin_us < 1'000'000);
+        CHECK(o.us.fin_defer_us <= o.us.root + 1);
+        CHECK(o.us.xt_rest_us <= o.us.exec);
+    }
+    CHECK(rx_n == reexec_n);
+    CHECK(dbl_n > 0);  // the cached pipeline's flat cache hits in later blocks
+    CHECK(dbl_first > 0);
+    CHECK(st_acc <= of_acc);
 }
 
 TEST_CASE("The VALID line's short shape (--log-detail off) keeps the headline figures and drops the meters",
@@ -3937,6 +4016,9 @@ TEST_CASE("The --log-detail attribution: tclass, the awaited capture, the cold r
         CHECK(r1.io_full_us >= 0);  // the pressure files' remaining sums, the same deltas
         CHECK(r1.mem_some_us >= 0);
         CHECK(r1.mem_full_us >= 0);
+        CHECK(r1.rios >= 0);
+        CHECK(r1.rbytes >= 0);
+        CHECK(r1.run_delay_us >= 0);
     }
     // The mem levels are absolute, so the first reading carries them too.
     if (r0.valid || r1.valid) {
@@ -3987,6 +4069,7 @@ TEST_CASE("cgroup reading parses a fixture directory: levels, events, unlimited 
     put("io.pressure", "some avg10=0.00 avg60=0.00 avg300=0.00 total=123456\nfull avg10=0 avg60=0 avg300=0 total=1\n");
     put("memory.pressure",
         "some avg10=0.00 avg60=0.00 avg300=0.00 total=777\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=55\n");
+    put("io.stat", "259:0 rbytes=4096 wbytes=1 rios=3 wios=1 dbytes=0 dios=0\n8:0 rbytes=100 wbytes=0 rios=2 wios=0\n");
 
     auto s = zilkworm::host::read_cgroup_counters_at(dir.string());
     REQUIRE(s.ok);
@@ -4006,6 +4089,8 @@ TEST_CASE("cgroup reading parses a fixture directory: levels, events, unlimited 
     CHECK(s.ev_high == 3);
     CHECK(s.ev_max == 5);
     CHECK(s.ev_oom_kill == 2);
+    CHECK(s.rbytes == 4196);
+    CHECK(s.rios == 5);
 
     // A v1 memory.stat (cache/mapped_file/total_*) has no v2 key: !ok, not ok-with-zeros.
     put("memory.stat", "cache 1048576\nrss 4096\nmapped_file 3145728\npgmajfault 9\ntotal_cache 1048576\n");
@@ -4023,6 +4108,157 @@ TEST_CASE("cgroup reading parses a fixture directory: levels, events, unlimited 
     fs::remove(dir / "memory.stat");
     CHECK_FALSE(zilkworm::host::read_cgroup_counters_at(dir.string()).ok);
     fs::remove_all(dir);
+}
+
+TEST_CASE("refault_delta: every cgroup figure is b - a, the pressure sums and io.stat included",
+          "[node][pipeline][meter][p4]") {
+    zilkworm::host::CgroupSample a, b;
+    a.workingset_refault_file = 1, a.pgsteal = 2, a.file = 30, a.pgmajfault = 4, a.io_some_us = 5, a.io_full_us = 6;
+    a.mem_some_us = 7, a.mem_full_us = 8, a.rios = 9, a.rbytes = 10;
+    b.workingset_refault_file = 11, b.pgsteal = 22, b.file = 3, b.pgmajfault = 44, b.io_some_us = 55, b.io_full_us = 66;
+    b.mem_some_us = 777, b.mem_full_us = 88, b.rios = 99, b.rbytes = 1010;
+    const auto r = BlockPipeline::refault_delta(a, b);
+    CHECK(r.valid);
+    CHECK(r.workingset_refault_file == 10);
+    CHECK(r.pgsteal == 20);
+    CHECK(r.file == -27);
+    CHECK(r.pgmajfault == 40);
+    CHECK(r.io_some_us == 50);
+    CHECK(r.io_full_us == 60);
+    CHECK(r.mem_some_us == 770);  // was never assigned before plan 4: always 0 on the line
+    CHECK(r.mem_full_us == 80);
+    CHECK(r.rios == 90);
+    CHECK(r.rbytes == 1000);
+    CHECK(r.run_delay_us == 0);
+}
+
+TEST_CASE("run_delay_ns reads a live thread's schedstat; ThreadPool knows its workers' tids",
+          "[node][pipeline][meter][p4]") {
+    const int me = zilkworm::host::this_tid();
+    CHECK(me > 0);
+    CHECK(me == zilkworm::host::this_tid());
+    (void)zilkworm::host::run_delay_ns(me);  // any value: a fresh thread may have waited 0
+    CHECK(zilkworm::host::run_delay_ns(-1) == 0);
+    {
+        zilkworm::host::RunDelayReader rdr;
+        const uint64_t a1 = rdr.read(me), a2 = rdr.read(me);  // the kept fd re-reads fresh values
+        CHECK(a2 >= a1);
+        CHECK(rdr.read(-1) == 0);
+    }
+    ThreadPool pool{3};
+    std::atomic<unsigned> ran{0};
+    pool.parallel_for(3, [&](unsigned) { ran.fetch_add(1); });
+    CHECK(ran.load() == 3);
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<int> tids = pool.tids();
+    while (std::count(tids.begin(), tids.end(), 0) > 0 && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5)) {
+        std::this_thread::yield();
+        tids = pool.tids();
+    }
+    REQUIRE(tids.size() == 3);
+    for (const int t : tids) {
+        CHECK(t > 0);
+        CHECK(t != me);
+    }
+}
+
+TEST_CASE("StaticBloom: every added address is found, few others are",
+          "[node][meter][p4]") {
+    StaticBloom b;
+    for (uint64_t i = 1; i <= 600; ++i) b.add(addr(i * 7919));
+    for (uint64_t i = 1; i <= 600; ++i) CHECK(b.has(addr(i * 7919)));
+    size_t fp = 0;
+    for (uint64_t i = 1; i <= 10000; ++i) fp += b.has(addr(1'000'000 + i * 104729)) ? size_t{1} : size_t{0};
+    CHECK(fp < 1000);  // ~2% expected for random addresses
+    b.clear();
+    CHECK_FALSE(b.has(addr(7919)));
+}
+
+TEST_CASE("plan 4 meters' own cost (prints; no assertion on time)", "[.][p4-cost]") {
+    using clk = std::chrono::steady_clock;
+    auto ns_per = [](clk::time_point a, clk::time_point b, double n) {
+        return static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count()) / n;
+    };
+    // The bloom over a 300-tx block: senders + tos, as execute() builds it.
+    std::vector<silkworm::Transaction> txs(300);
+    for (size_t i = 0; i < txs.size(); ++i) {
+        txs[i].set_sender(addr(0xABCDEF00 + i * 7));
+        txs[i].to = addr(0x1234500 + i * 13);
+    }
+    constexpr int kReps = 2000;
+    uint64_t sink = 0;
+    auto t0 = clk::now();
+    for (int r = 0; r < kReps; ++r) {
+        StaticBloom b;
+        for (const auto& tx : txs) {
+            if (tx.to) b.add(*tx.to);
+            if (const auto s = tx.sender()) b.add(*s);
+        }
+        sink += b.w[r % 128];
+    }
+    auto t1 = clk::now();
+    const double bloom_ns = ns_per(t0, t1, kReps);
+    // One clock read (the re-exec classes take 4 per re-exec, the tail/entry/exit clocks ~12 per block).
+    constexpr int kClk = 1'000'000;
+    t0 = clk::now();
+    for (int i = 0; i < kClk; ++i) sink += static_cast<uint64_t>(clk::now().time_since_epoch().count());
+    t1 = clk::now();
+    const double clock_ns = ns_per(t0, t1, kClk);
+    // The after-reply probe's additions: 33 schedstat reads and one io.stat-sized read.
+    ThreadPool pool{32};
+    pool.parallel_for(32, [](unsigned) {});
+    auto tids = pool.tids();
+    tids.push_back(zilkworm::host::this_tid());
+    constexpr int kRd = 200;
+    t0 = clk::now();
+    for (int r = 0; r < kRd; ++r) {
+        for (const int t : tids) sink += zilkworm::host::run_delay_ns(t);
+    }
+    t1 = clk::now();
+    const double rd_ns = ns_per(t0, t1, kRd);
+    zilkworm::host::RunDelayReader rdr;
+    t0 = clk::now();
+    for (int r = 0; r < kRd; ++r) {
+        for (const int t : tids) sink += rdr.read(t);
+    }
+    t1 = clk::now();
+    const double rdr_ns = ns_per(t0, t1, kRd);
+    std::printf("p4-cost: bloom(300 tx) %.0f ns/block, clock read %.1f ns, run_delay x%zu open %.0f / kept fd %.0f ns/block "
+                "(sink %llu)\n",
+                bloom_ns, clock_ns, tids.size(), rd_ns, rdr_ns, static_cast<unsigned long long>(sink & 1));
+    SUCCEED();
+}
+
+TEST_CASE("--p4-double-read: a hit is looked up twice and counted; misses are not",
+          "[node][flatcache][hostdb][p4]") {
+    TempDb tmp{"dblread"};
+    Universe u;
+    auto db = backend_db(tmp, u);
+    FlatCache c{kAmple};
+    c.bind(1, h32(1));
+    DoubleRead cold, warm;
+    Answers a_cold, a_warm, a_plain;
+    for (int pass = 0; pass < 2; ++pass) {
+        const auto reader = c.reader();
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        DbHostBackend be{*db, *rt};
+        be.set_flat_cache(reader);
+        be.set_double_read(pass == 0 ? &cold : &warm);
+        (pass == 0 ? a_cold : a_warm) = ask(be, u);
+    }
+    {
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        DbHostBackend be{*db, *rt};
+        a_plain = ask(be, u);
+    }
+    CHECK(a_cold == a_plain);
+    CHECK(a_warm == a_plain);
+    CHECK(cold.n == 0);  // every first read missed
+    CHECK(warm.n == 4 + 12 + 1);  // the hits (the body the database lacks is a miss again)
+    CHECK(warm.first_ns > 0);
+    CHECK(warm.second_ns > 0);
 }
 
 TEST_CASE("pressure detector: event rate, refaults against the container's own baseline, only under a numeric memory.max",
@@ -4629,7 +4865,7 @@ TEST_CASE("The VALID line of engine_newPayload carries the re-speculation's figu
     REQUIRE(first_ser != parts.end());
     CHECK(first_ser == std::next(peak, 1 + static_cast<std::ptrdiff_t>(respec.size())));
     CHECK(*first_ser == "ser_block");
-    CHECK(parts.back() == "ser_reexec_r");  // the classes (M2) close the meter, after the mark's cost
+    CHECK(parts.back() == "ser_reexec_stolen_evm_us");  // the round-two classes close the meter
     for (const auto& k : parts) CHECK(std::count(parts.begin(), parts.end(), k) == 1);
     const auto& p = j["us"]["parts"];
     for (const auto& k : respec) CHECK(p[k].is_number_unsigned());
