@@ -93,7 +93,8 @@ TEST_CASE("fixed-off-path bench: engine-side cost of commit join and recorder re
         double join_us = 0, reset_us = 0;
         WitnessRecorder r;
         CollectingNodeSink s;
-        std::vector<std::unique_ptr<std::pair<WitnessRecorder, CollectingNodeSink>>> retired;
+        using Retired = std::pair<WitnessRecorder, CollectingNodeSink>;
+        std::unique_ptr<Retired> retired;
         for (int i = 0; i < kRounds; ++i) {
             fill(r, s);
             // Engine: block start. The commit finished long ago; join, then reset.
@@ -101,10 +102,9 @@ TEST_CASE("fixed-off-path bench: engine-side cost of commit join and recorder re
             c.join();
             const auto t1 = clock::now();
             if (parked) {
-                auto old = std::make_unique<std::pair<WitnessRecorder, CollectingNodeSink>>();
-                std::swap(r, old->first);
-                std::swap(s, old->second);
-                retired.push_back(std::move(old));
+                retired = std::make_unique<Retired>();
+                std::swap(r, retired->first);
+                std::swap(s, retired->second);
             } else {
                 r.reset();
                 s.reset();
@@ -113,8 +113,7 @@ TEST_CASE("fixed-off-path bench: engine-side cost of commit join and recorder re
             join_us += us(t1 - t0);
             reset_us += us(t2 - t1);
             // Engine: end of block, the commit job starts; it frees the retired recorders (off the engine).
-            c.run([v = std::move(retired)]() mutable { v.clear(); }, parked);
-            retired = {};
+            c.run([v = std::move(retired)]() mutable { v.reset(); }, parked);
             std::this_thread::sleep_for(std::chrono::milliseconds{2});
         }
         c.join();

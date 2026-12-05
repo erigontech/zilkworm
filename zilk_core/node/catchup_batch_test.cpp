@@ -2515,12 +2515,12 @@ TEST_CASE("--fixed-off-path on and random land the same store, witnesses and BAL
         uint64_t cost[3]{};  // sum of commit_wait + reset, us, per arm
         uint64_t digest[3]{};
         std::vector<Bytes> wits[3];
-        for (const int arm : {0, 1, 2}) {
+        for (const size_t arm : {size_t{0}, size_t{1}, size_t{2}}) {
             INFO("async=" << sh.async << " defer=" << sh.defer << " rwo=" << sh.rwo << " arm=" << arm);
             const std::string tag = "fixedoff-" + std::to_string(arm) + (sh.async ? "a" : "s") + (sh.defer ? "d" : "") +
                                     (sh.rwo ? "r" : "");
             Rig r{tag.c_str(), 512, sh.async, /*keep_witness=*/32, false, 1, 0, false, false, false, sh.defer, sh.rwo,
-                  BlockPipeline::Config::Bal::kOn, arm};
+                  BlockPipeline::Config::Bal::kOn, static_cast<int>(arm)};
             int drawn[2]{};
             for (const auto& b : chain) {
                 const auto o = r.engine->execute_locked(silkworm::Block{b});
