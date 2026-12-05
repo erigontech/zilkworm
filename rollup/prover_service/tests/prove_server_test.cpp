@@ -2265,6 +2265,37 @@ TEST_CASE("range job: fixed batching waits for the whole range and proves it onc
     CHECK(s.verify(st["wrap"]["jobId"])["ok"] == true);
 }
 
+TEST_CASE("range job: a batch minimum holds blocks until enough are queued", "[prove_server][range][batch]") {
+    Fixture fx("batch_min");
+    Server s(fx.server_args(fx.dir / "jobs", range_wrapper(fx).string(), {"--max-blocks-per-proof", "10", "--range-batch-min", "5"}),
+             fx.dir / "srv");
+    CHECK(http(s.port, "GET", "/v1/health").j()["rangeJobs"]["batchMin"] == 5);
+    RangeClient rc{s, ""};
+    rc.open(kA, 10, fx.elf_sha);
+    for (uint64_t i = 0; i < 3; ++i) REQUIRE(rc.put(kA + i).status == 202);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    json st = rc.status();
+    for (uint64_t i = 0; i < 3; ++i) CHECK(st["blocks"][i]["state"] == "queued");
+    CHECK(st["progress"]["blocksDone"] == 0);
+    REQUIRE(rc.put(kA + 3).status == 202);
+    REQUIRE(rc.put(kA + 4).status == 202);
+    for (uint64_t i = 5; i < 10; ++i) REQUIRE(rc.put(kA + i).status == 202);
+    st = rc.wait("done");
+    CHECK(proof_spans(st) == Spans{{kA, kA + 4}, {kA + 5, kA + 9}});
+    CHECK(st["batching"]["minBlocks"] == 5);
+
+    // A tail shorter than the minimum starts once all of it is queued.
+    RangeClient r2{s, ""};
+    r2.open(kA + 20, 3, fx.elf_sha);
+    REQUIRE(r2.put(kA + 20).status == 202);
+    REQUIRE(r2.put(kA + 21).status == 202);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+    CHECK(r2.status()["progress"]["blocksDone"] == 0);
+    REQUIRE(r2.put(kA + 22).status == 202);
+    st = r2.wait("done");
+    CHECK(proof_spans(st) == Spans{{kA + 20, kA + 22}});
+}
+
 TEST_CASE("range job: a reorg inside a batch proves its other blocks again", "[prove_server][range][batch]") {
     Fixture fx("batch_reorg");
     Server s(fx.server_args(fx.dir / "jobs", range_wrapper(fx).string(), kBatchFlags), fx.dir / "srv");

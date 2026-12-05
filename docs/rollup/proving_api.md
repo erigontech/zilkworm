@@ -327,6 +327,7 @@ The range job moves the range's schedule onto the server: the client opens a ran
 | Members | Their jobs become `merged` and never run; the batch job lists them in `members` |
 | Policy `adaptive` (default) | The rule above, applied whenever a card frees up |
 | Policy `fixed` | A range's block jobs are not picked until every block of the range has been sent; then the range is proved in blocks of at most `--max-blocks-per-proof` (one proof of 10 with the default cap). Use it to compare latency against `adaptive` |
+| Policy `adaptive` minimum | `--range-batch-min N` (default 1, plain adaptive): a block job is not picked until N consecutive blocks of its range are queued, or the range's remaining blocks (not yet proved) are fewer than N and all queued. N is capped at `--max-blocks-per-proof`; `fixed` ignores it. Reason: the fixed cost of about 6 s per proof makes K of 1 to 4 keep a card busy; N = 5 gives about two proofs per 10-block range |
 | Cap 1 | `--max-blocks-per-proof 1` is one block per proof, as before batching |
 | Idempotence | A batch's job id hashes its members' job ids, so the same blocks batched again are the same job and a done one is reused |
 
@@ -396,7 +397,7 @@ Local mode runs inspect and verify on the same host as the prover. Remote mode w
 z6m_prove_server --jobs-dir DIR [--listen 127.0.0.1:8080] [--prover NAME]... [--max-body-mib 512] [--zisk-version V]
   [--gpu-pool LOCK_DIR [--gpus 0,1] [--gpu-free-mib 2000] [--gpu-mem-cmd 'CMD {gpu}'] [--gpu-pool-poll-ms 3000]]
   [--range-retain 64] [--range-retain-gb 50] [--range-client-ttl-s 1800] [--range-verify-threads 2]
-  [--max-blocks-per-proof 10] [--range-batching adaptive|fixed] [--range-batch-steps 0]
+  [--max-blocks-per-proof 10] [--range-batching adaptive|fixed] [--range-batch-steps 0] [--range-batch-min 1]
   [--stage-leaf-elf auto|on|off] [--zisk-resident PATH] [--zisk-resident-idle-s N]
   --leaf-cmd PATH [--leaf-arg ARG]... [--allow-fake-leaf] [--leaf-timeout SECONDS]
   --zisk-cli PATH --zisk-dev-cli PATH --zisk-host PATH --leaf-elf PATH [--aggregation-toml PATH]
@@ -418,6 +419,7 @@ z6m_prove_server --jobs-dir DIR [--listen 127.0.0.1:8080] [--prover NAME]... [--
 | `--max-blocks-per-proof` | 10 | Most blocks in one block proof, for `/v1/leaf?first=` and for range batches; 1 to 64 (the guest's `kRollupMaxBlocks`). K = 64 measured at 132 s on one card (`MB/logs/S2/CURVE.md`) |
 | `--range-batching` | `adaptive` | `adaptive` or `fixed`, see the batching table |
 | `--range-batch-steps` | 0 | Step budget of a batch from pre-executed steps; 0 is none |
+| `--range-batch-min` | 1 | Adaptive only: consecutive queued blocks needed before a batch starts, or the whole remaining tail; 1 to 64. Shown as `batching.minBlocks` in the range status and `rangeJobs.batchMin` in health |
 | `--stage-leaf-elf` | `auto` | `cargo-zisk aggregate` and the resident prover read the TOML's allow-listed ELF from `<cargo target dir>/elf/riscv64ima-zisk-zkvm-elf/release/<program>` of `<TOML dir>/../Cargo.toml` (`cargo metadata`, so `CARGO_TARGET_DIR` counts). At start the server copies `--leaf-elf` there when the file is absent, keeps an equal file, and refuses to start (exit 2) when a different file is there or the path cannot be resolved. `auto` does this with a real ZisK tool only, `on` always, `off` never. Health `allowListElf`: `{program, path, sha256, staged}` or null |
 | `--max-body-mib` | 512 | Request body cap, 1 to 4096 |
 | `--zisk-version` | `keys.json` `zisk`, else env `ZISK_VERSION`, else the compiled default `1.4.0-alpha` | Expected ZisK version. A `--version` line must carry it as one exact token (a leading `v` ignored), and 1.3.x is refused. An env `ZISK_VERSION` that differs from `keys.json` is ignored with a warning on stderr |

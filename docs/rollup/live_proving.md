@@ -183,6 +183,7 @@ The server batches (`proving_api.md`, "Several pending blocks of a range prove a
 | `--max-blocks-per-proof` | 10 (default) | Most blocks in one block proof; at most 64 |
 | `--range-batching` | `adaptive` (default) or `fixed` | `fixed` waits for the whole range and proves it as one block proof |
 | `--range-batch-steps` | 0 (default) | Optional step budget per block proof |
+| `--range-batch-min` | 1 (default) | Adaptive: queued consecutive blocks needed before a batch starts, or the range's whole remaining tail. 5 gives about two proofs per 10-block range, latency near adaptive, GPU time near fixed |
 
 ```
 # step 7 command with these flags in place of --gpus 0,1

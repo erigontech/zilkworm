@@ -314,6 +314,7 @@ struct Options {
     size_t max_blocks = 10;  // blocks per block proof
     bool batch_adaptive = true;
     uint64_t batch_steps = 0;  // 0: no step budget
+    size_t batch_min = 1;      // adaptive: queued blocks before a batch starts
     GpuPoolOptions pool;  // lock_dir set: cards shared with other processes
     std::string stage_leaf_elf = "auto";  // auto: with a real ZisK tool
 };
@@ -404,6 +405,7 @@ private:
     void worker(const std::string& prover);
     std::optional<uint64_t> pick_locked(const std::string& prover);
     bool range_all_put(const std::string& id) const;
+    bool batch_min_ready(const Job& j) const;
     struct Batched {
         Job* job = nullptr;
         bool reused = false;  // the batch was proved before
@@ -848,11 +850,44 @@ std::optional<uint64_t> Service::pick_locked(const std::string& prover) {
         }
         if (ready && j.kind == "leaf" && !j.range.empty() && !o_.batch_adaptive && j.members.empty() && !range_all_put(j.range))
             ready = false;
+        if (ready && j.kind == "leaf" && o_.batch_adaptive && o_.batch_min > 1 && !batch_min_ready(j)) ready = false;
         if (ready && j.kind != "leaf") pick = it->first;
         else if (ready && !first_leaf) first_leaf = it->first;
         ++it;
     }
     return pick ? pick : first_leaf;
+}
+
+bool Service::batch_min_ready(const Job& j) const {
+    if (j.range.empty() || j.prover != "zisk" || !j.members.empty() || o_.max_blocks < 2) return true;
+    const auto rit = ranges_.find(j.range);
+    if (rit == ranges_.end()) return true;
+    const Range& rg = rit->second;
+    const size_t need = std::min(o_.batch_min, o_.max_blocks);
+    auto state_of = [&](size_t i) -> std::string {
+        if (rg.blocks[i].job.empty()) return "missing";
+        const auto it = jobs_.find(rg.blocks[i].job);
+        if (it == jobs_.end()) return "missing";
+        const Job& m = it->second;
+        if (m.state == "queued" && m.kind == "leaf" && m.members.empty()) return "queued";
+        return m.state;
+    };
+    if (j.to < rg.first || j.to >= rg.first + rg.size) return true;
+    const size_t at = j.to - rg.first;
+    if (rg.blocks[at].job != j.id) return false;
+    size_t lo = at, hi = at;
+    while (lo > 0 && state_of(lo - 1) == "queued") --lo;
+    while (hi + 1 < rg.size && state_of(hi + 1) == "queued") ++hi;
+    if (hi - lo + 1 >= need) return true;
+    size_t remaining = 0;
+    bool all_queued = true;
+    for (size_t i = 0; i < rg.size; ++i) {
+        const std::string st = state_of(i);
+        if (st == "done" || st == "merged") continue;
+        ++remaining;
+        all_queued = all_queued && st == "queued";
+    }
+    return remaining < need && all_queued;
 }
 
 bool Service::range_all_put(const std::string& id) const {
@@ -1425,7 +1460,8 @@ HttpResponse Service::health() {
                {{"retain", o_.range_retain}, {"retainGb", o_.range_retain_bytes >> 30}, {"clientTtlS", o_.range_client_ttl_s},
                 {"verifyThreads", o_.range_verify_threads}, {"maxSize", kMaxRangeSize}, {"ranges", ranges},
                 {"maxBlocksPerProof", o_.max_blocks}, {"guestMaxBlocks", kGuestMaxBlocks},
-                {"batching", o_.batch_adaptive ? "adaptive" : "fixed"}, {"batchSteps", o_.batch_steps}}}};
+                {"batching", o_.batch_adaptive ? "adaptive" : "fixed"}, {"batchSteps", o_.batch_steps},
+                {"batchMin", o_.batch_min}}}};
     const std::string want = expected_zisk_version(o_.base);
     if (provers_.contains("zisk") && normalize_version(detected) != normalize_version(want))
         h["warning"] = "detected ZisK " + detected + " differs from the expected " + want;
@@ -2229,7 +2265,7 @@ json Service::range_status(const Range& r, bool live) const {
               {"folds", folds},
               {"wrap", wrap},
               {"batching",
-               {{"mode", o_.batch_adaptive ? "adaptive" : "fixed"}, {"maxBlocksPerProof", o_.max_blocks}, {"stepBudget", o_.batch_steps}}},
+               {{"mode", o_.batch_adaptive ? "adaptive" : "fixed"}, {"maxBlocksPerProof", o_.max_blocks}, {"stepBudget", o_.batch_steps}, {"minBlocks", o_.batch_min}}},
               {"progress",
                {{"blocksPut", put}, {"blocksDone", proven}, {"proofsDone", proofs_done}, {"foldsDone", folded},
                 {"foldsTotal", plan.nodes.size() - plan.size}, {"verified", verified}, {"verifyPending", pending},
@@ -2610,6 +2646,7 @@ constexpr const char* kUsage =
     "                        [--range-retain N (64)] [--range-retain-gb N (50)] [--range-client-ttl-s N (1800)]\n"
     "                        [--range-verify-threads N (2)]\n"
     "                        [--max-blocks-per-proof N (10, at most 64)] [--range-batching adaptive|fixed (adaptive)]\n"
+    "                        [--range-batch-min N (1)]: adaptive waits for N consecutive queued blocks, or the range's tail\n"
     "                        [--range-batch-steps N (0: no budget)]: range jobs prove the pending blocks of a range together\n"
     "                        [--stage-leaf-elf auto|on|off (auto: on with a real ZisK)]: put --leaf-elf where cargo-zisk\n"
     "                         aggregate looks up the TOML's allow-listed program; refuse a different file there\n"
@@ -2624,7 +2661,7 @@ int run_prove_server(const std::vector<std::string>& args, std::ostream& out, st
                                    "--range-client-ttl-s", "--range-verify-threads", "--gpu-pool", "--gpu-free-mib",
                                    "--gpu-mem-cmd", "--gpu-pool-poll-ms", "--stage-leaf-elf", "--airbender-bin",
                                    "--airbender-guest", "--airbender-vk", "--airbender-idle-s", "--airbender-timeout-s",
-                                   "--max-blocks-per-proof", "--range-batching", "--range-batch-steps"};
+                                   "--max-blocks-per-proof", "--range-batching", "--range-batch-steps", "--range-batch-min"};
         f.insert(std::begin(kBackendValueFlags), std::end(kBackendValueFlags));
         return f;
     }();
@@ -2767,7 +2804,13 @@ int run_prove_server(const std::vector<std::string>& args, std::ostream& out, st
     }
     if (opt.contains("--range-batch-steps") && !parse_u64(opt["--range-batch-steps"], o.batch_steps))
         return usage("bad --range-batch-steps");
-    for (const char* f : {"--max-blocks-per-proof", "--range-batching", "--range-batch-steps"}) opt.erase(f);
+    if (opt.contains("--range-batch-min")) {
+        uint64_t v = 0;
+        if (!parse_u64(opt["--range-batch-min"], v) || v == 0 || v > kGuestMaxBlocks)
+            return usage("--range-batch-min must be 1.." + std::to_string(kGuestMaxBlocks));
+        o.batch_min = static_cast<size_t>(v);
+    }
+    for (const char* f : {"--max-blocks-per-proof", "--range-batching", "--range-batch-steps", "--range-batch-min"}) opt.erase(f);
     if (opt.contains("--stage-leaf-elf")) {
         o.stage_leaf_elf = opt["--stage-leaf-elf"];
         if (o.stage_leaf_elf != "auto" && o.stage_leaf_elf != "on" && o.stage_leaf_elf != "off")
