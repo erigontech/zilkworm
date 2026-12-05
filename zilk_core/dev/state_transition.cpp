@@ -433,6 +433,12 @@ StateTransition::Result StateTransition::run() {
     };
 }
 
+#ifdef Z6M_ROLLUP
+[[gnu::noinline]] static std::optional<::zilkworm::FlatBundle> load_bundle(std::span<uint8_t> tail) {
+    return ::zilkworm::load_flat_bundle(tail);
+}
+#endif
+
 uint64_t StateTransition::run_mfbd() {
 #ifdef Z6M_HASH_STATE
     // MFBD is the DirectState flat-bundle path (see run_one_bundle); disabled under the
@@ -488,7 +494,11 @@ uint64_t StateTransition::run_mfbd() {
 #ifdef Z6M_ROLLUP
         bundle_index_ = i;
 #endif
+#ifdef Z6M_ROLLUP
+        auto fb = load_bundle(tail);
+#else
         auto fb = ::zilkworm::load_flat_bundle(tail);
+#endif
         if (!fb) [[unlikely]] {
             sys_println("ERROR: MFBD bundle parse failed");
             failed_ = true;
