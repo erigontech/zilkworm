@@ -92,10 +92,11 @@ silkworm::Transaction code_tx(const Signer& from, uint64_t nonce, std::optional<
 }
 
 //! make_block with each transaction's own gas (fork_test::make_block charges 21,000).
-silkworm::Block make_gas_block(const silkworm::BlockHeader& parent, std::vector<silkworm::Transaction> txs,
-                                const std::vector<uint64_t>& gas, const evmc::bytes32& state_root) {
+silkworm::Block make_gas_block(const silkworm::BlockHeader& parent, std::vector<silkworm::Withdrawal> ws,
+                                std::vector<silkworm::Transaction> txs, const std::vector<uint64_t>& gas,
+                                const evmc::bytes32& state_root) {
     REQUIRE(gas.size() == txs.size());
-    silkworm::Block b = make_block(parent, {}, std::move(txs), state_root);
+    silkworm::Block b = make_block(parent, std::move(ws), std::move(txs), state_root);
     std::vector<silkworm::Receipt> receipts;
     uint64_t cumulative = 0;
     for (size_t i = 0; i < b.transactions.size(); ++i) {
@@ -112,34 +113,37 @@ silkworm::Block make_gas_block(const silkworm::BlockHeader& parent, std::vector<
     return b;
 }
 
-//! Blocks 2 (deploy the init code) and 3 (call the contract), on an oracle seeded
-//! the way the test nodes are.
+silkworm::Withdrawal pay(uint64_t index, const evmc::address& to, uint64_t gwei) {
+    silkworm::Withdrawal w;
+    w.index = index;
+    w.validator_index = 1000 + index;
+    w.address = to;
+    w.amount = gwei;
+    return w;
+}
+
+//! Blocks 2 (a withdrawal funds alice), 3 (deploy the init code), 4 (call the
+//! contract, which reads the code row block 3's commit wrote).
 std::vector<silkworm::Block> code_branch(const Signer& alice) {
     Rig oracle{"fw_code_oracle", 512};
-    {
-        auto w = oracle.db->begin_write();
-        REQUIRE(w.has_value());
-        AccountRow row{};
-        row.balance = intx::uint256{1'000'000'000'000'000'000ull};
-        REQUIRE(oracle.db->put_account(*w, alice.address, row).has_value());
-        REQUIRE(w->commit().has_value());
-    }
     std::vector<silkworm::Block> out;
     auto parent = base_header();
-    const auto deploy = code_tx(alice, 0, std::nullopt, 200'000, kInitCode);
-    const auto contract = silkworm::create_address(alice.address, 0);
-    const auto call = code_tx(alice, 1, contract, 50'000);
-    const auto seal = [&](const silkworm::Transaction& t, uint64_t gas) {
-        auto probe = oracle.pipe->execute(make_gas_block(parent, {t}, {gas}, evmc::bytes32{}));
+    const auto seal = [&](std::vector<silkworm::Withdrawal> ws, std::vector<silkworm::Transaction> txs,
+                         std::vector<uint64_t> gas) {
+        auto probe = oracle.pipe->execute(make_gas_block(parent, ws, txs, gas, evmc::bytes32{}));
+        INFO("block " << parent.number + 1 << ": " << probe.validation_error);
         REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
-        REQUIRE(probe.validation_error == "state root mismatch");  // anything else: the gas is wrong
-        auto b = make_gas_block(parent, {t}, {gas}, probe.state_root);
+        REQUIRE(probe.validation_error == "state root mismatch");  // anything else: the gas or the store is wrong
+        auto b = make_gas_block(parent, std::move(ws), std::move(txs), gas, probe.state_root);
         REQUIRE(oracle.pipe->execute(silkworm::Block{b}).status == BlockPipeline::Outcome::Status::kValid);
         parent = b.header;
         out.push_back(b);
     };
-    seal(deploy, deploy_gas(deploy));
-    seal(call, kCallGas);
+    seal({pay(1, alice.address, 10'000'000'000)}, {}, {});
+    const auto deploy = code_tx(alice, 0, std::nullopt, 200'000, kInitCode);
+    seal({}, {deploy}, {deploy_gas(deploy)});
+    const auto call = code_tx(alice, 1, silkworm::create_address(alice.address, 0), 50'000);
+    seal({}, {call}, {kCallGas});
     return out;
 }
 
@@ -150,7 +154,7 @@ struct FillNode {
     std::unique_ptr<HostDb> db;
     std::unique_ptr<BlockPipeline> pipe;
 
-    explicit FillNode(const char* tag, bool fill, const Signer& alice) : tmp{tag} {
+    explicit FillNode(const char* tag, bool fill) : tmp{tag} {
         HostDb::Options o{};
         o.map_size = 256ull << 20;
         o.retention = 8;
@@ -166,14 +170,6 @@ struct FillNode {
             auto w = db->begin_write();
             REQUIRE(w.has_value());
             REQUIRE(db->commit_block(*w, ws).has_value());
-            REQUIRE(w->commit().has_value());
-        }
-        {
-            AccountRow row{};
-            row.balance = intx::uint256{1'000'000'000'000'000'000ull};
-            auto w = db->begin_write();
-            REQUIRE(w.has_value());
-            REQUIRE(db->put_account(*w, alice.address, row).has_value());
             REQUIRE(w->commit().has_value());
         }
         BlockPipeline::Config pc{};
@@ -372,15 +368,15 @@ TEST_CASE("fillwarm the hook's per-call cost, off and on", "[node][fillwarm]") {
 
 TEST_CASE("fillwarm --fill-warm on leaves status, root and witness identical to off", "[node][fillwarm][pipeline]") {
     const Signer alice{1};
-    const auto blocks = code_branch(alice);  // block 2 deploys code, block 3 calls it
+    const auto blocks = code_branch(alice);  // blocks 2-4: fund, deploy the code, call it
     const auto off = [&] {
-        FillNode n{"fw_off", false, alice};
+        FillNode n{"fw_off", false};
         CHECK(n.pipe->fill_warm_for_test() == nullptr);
         CHECK(n.pipe->fill_json().empty());
         return n.run(blocks);
     }();
     const auto on = [&] {
-        FillNode n{"fw_on", true, alice};
+        FillNode n{"fw_on", true};
         REQUIRE(n.pipe->fill_warm_for_test() != nullptr);
         CHECK(n.pipe->fill_json().find(",\"fill\":{\"mib\":") == 0);
         const auto s = n.run(blocks);
