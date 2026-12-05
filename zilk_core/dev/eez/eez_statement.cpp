@@ -87,7 +87,10 @@ bool Window::add_da(const evmc::address& beneficiary, silkworm::ByteView extra_d
     std::memcpy(rec.extra, extra_data.data(), rec.extra_len);
     rec.tx_count = static_cast<uint32_t>(txs.size());
     blocks_.push_back(rec);
-    txs_.insert(txs_.end(), txs.begin(), txs.end());
+    for (const silkworm::ByteView& tx : txs) {
+        tx_lens_.push_back(static_cast<uint32_t>(tx.size()));
+        tx_bytes_.insert(tx_bytes_.end(), tx.begin(), tx.end());
+    }
     return true;
 }
 
@@ -135,8 +138,8 @@ Buf Window::call_data(uint64_t rollup_id) const {
         ops.insert(ops.end(), first.extra, first.extra + first.extra_len);
         i = j;
     }
-    for (const silkworm::ByteView& tx : txs_) put_uvarint(ops, static_cast<uint32_t>(tx.size()));
-    for (const silkworm::ByteView& tx : txs_) ops.insert(ops.end(), tx.begin(), tx.end());
+    for (const uint32_t len : tx_lens_) put_uvarint(ops, len);
+    ops.insert(ops.end(), tx_bytes_.begin(), tx_bytes_.end());
 
     Buf out;
     out.reserve(ops.size() + 16);

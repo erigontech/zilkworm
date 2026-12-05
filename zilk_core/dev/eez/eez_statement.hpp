@@ -62,7 +62,8 @@ class Window {
         uint32_t tx_count;
     };
     std::vector<BlockRec> blocks_;
-    std::vector<silkworm::ByteView> txs_;
+    Buf tx_bytes_;
+    std::vector<uint32_t> tx_lens_;
     Hash outbound_topic_;
 };
 
