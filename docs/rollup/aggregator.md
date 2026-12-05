@@ -52,9 +52,9 @@ The multi-block guest is a new ELF, so its keys change; nothing else in the aggr
 
 | Key | Multi-block ELF (sha256 `ef8ae343eca1d88179c980e08d70926a0111553d8a9129d33316c290f274db1f`) |
 |---|---|
-| `leafProgramVK` | `TO_BE_MEASURED (ELF ef8ae343; the ELF 6026c8a3 had 0x276e7b9a)` |
+| `leafProgramVK` | `0x13a0b9fb8bcda6f00613c67db045ca48994dc0a5e72f9dc4bafd4079c34403e0` |
 | `leafRootC` | `0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d` |
-| `recurserVK` | `TO_BE_MEASURED (ELF ef8ae343; the ELF 6026c8a3 had 0x3ac9ab65)` |
+| `recurserVK` | `0x470d70f3f231ba285f2fa2a0af9551e3db7832c94b1f840dbbeb336897a228b1` |
 | `pilfflonkVk` | `0xf5fa4273a47771d2631184b7cdcc87001827bba3eb515c8a8499af1443b38836` |
 
 Measured (MB S2, one card, resident prover): a block proof costs about 6.1 s plus 0.123 s per million steps, so K = 10 takes 20 s against 8 s for K = 1.

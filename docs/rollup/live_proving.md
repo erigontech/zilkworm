@@ -319,8 +319,8 @@ export PATH=$WORK/zisk-$ZISK_VERSION/bin:$WORK/zisk-$ZISK_VERSION/cargo/bin:$HOM
 | Key tarballs and md5 (blake3) | `zisk-provingkey-1.4.0-alpha.tar.gz` 6,539,109,839 B md5 `6b5ab75f09097b697543d4176250181c`; `zisk-provingkey-pilfflonk-1.4.0-alpha.tar.gz` 4,671,900,811 B md5 `814debe1b47629b0172e67cd5c2c5c45`; `zisk-verifykey-1.4.0-alpha.tar.gz` md5 `846634ce08412f69e421433a6014745a` (table in `install_zisk_gpu.sh`) |
 | Key layout | `provingKey/zisk/vadcop_final/vadcop_final.verkey.{bin,json}` (rootC; the verify key tarball unpacks here), `provingKeySnark/final/provingKey/final/pilfflonk/pilfflonk.vkey.json` (pilfflonk verify key), leaf VK `cache/<Hash ID>_<keyhash>_4194304_blake3_2_2.verkey.bin`, recurser VK `recurser/provingKey/recurser/<id>/recurser_aggregator.verkey.bin` |
 | rootC | blake3 `0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d`, the pinned `getRootCVadcopFinal()`; limbs `[17146226293136250724,16833344589786796689,10321050178608571017,2095991909911874349]` |
-| `leafProgramVK` of the multi-block ELF | `TO_BE_MEASURED (ELF ef8ae343; the ELF 6026c8a3 had 0x276e7b9a)` (measured, box, MB S2; the single-block ELF had `0x3a2b72d7132979c1911c5e9263599f3a6451cab1f09e11d66fe4964777b33e83`) |
-| `recurserVK` (`gnosis.toml`, multi-block ELF) | `TO_BE_MEASURED (ELF ef8ae343; the ELF 6026c8a3 had 0x3ac9ab65)` (measured, box, MB S2; the single-block ELF had `0x4b33d3a609f831a420c676f9f83890b9b63e632b10aa62e22116494b2f2c5ec8`) |
+| `leafProgramVK` of the multi-block ELF | `0x13a0b9fb8bcda6f00613c67db045ca48994dc0a5e72f9dc4bafd4079c34403e0` (measured, box, MB S2; the single-block ELF had `0x3a2b72d7132979c1911c5e9263599f3a6451cab1f09e11d66fe4964777b33e83`) |
+| `recurserVK` (`gnosis.toml`, multi-block ELF) | `0x470d70f3f231ba285f2fa2a0af9551e3db7832c94b1f840dbbeb336897a228b1` (measured, box, MB S2; the single-block ELF had `0x4b33d3a609f831a420c676f9f83890b9b63e632b10aa62e22116494b2f2c5ec8`) |
 | STARK proof file | Flat u64 LE words: `[0]` minimal, `[1]` n_publics = 69, `[2]` leaf flag (1 leaf, 0 fold), `[3..6]` programVK (fold: recurser VK), `[7..70]` the 64 user slots, then the proof; a leaf ends with a seed and `ZISKSEED`. Leaf 412,800 B, fold 412,760 B |
 | SNARK file | `ZISKPLNK` followed by the bincode `Proof` (pilfflonk), 520,750 to 520,858 B |
 | Calldata | `publicValues` 512 B (unchanged); `proofBytes` `abi.encode(bytes32[211])`, 6,752 B. The settlement contract takes `bytes` |
@@ -682,9 +682,9 @@ jq . $OUT/keys.json
 | Expected | Line |
 |---|---|
 | Stage | `staged .../elf/riscv64ima-zisk-zkvm-elf/release/z6m_gnosis_leaf`, then the ELF sha256, then `config OK` |
-| `leafProgramVK` | `TO_BE_MEASURED (ELF ef8ae343; the ELF 6026c8a3 had 0x276e7b9a)` for the multi-block ELF (measured, box) |
+| `leafProgramVK` | `0x13a0b9fb8bcda6f00613c67db045ca48994dc0a5e72f9dc4bafd4079c34403e0` for the multi-block ELF (measured, box) |
 | `leafRootC` | `0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d`, no rootC warning |
-| `recurserVK` | `TO_BE_MEASURED (ELF ef8ae343; the ELF 6026c8a3 had 0x3ac9ab65)` for the multi-block ELF and `gnosis.toml` (measured, box) |
+| `recurserVK` | `0x470d70f3f231ba285f2fa2a0af9551e3db7832c94b1f840dbbeb336897a228b1` for the multi-block ELF and `gnosis.toml` (measured, box) |
 | `zisk`, `hash`, `snark` | `"1.4.0-alpha"`, `"blake3"`, `"pilfflonk"` |
 | `pilfflonkVk` | sha256 of `$PKS/final/provingKey/final/pilfflonk/pilfflonk.vkey.json` |
 | `leafElfSha256` | `0xef8ae343eca1d88179c980e08d70926a0111553d8a9129d33316c290f274db1f` |
@@ -1081,7 +1081,7 @@ The live loop can settle on Sepolia (chain id 11155111) instead of a local anvil
 |---|---|
 | Chain entry | `rollup/live/settlement_chains.json` `sepolia`: chainId 11155111, RPC `https://ethereum-sepolia-rpc.publicnode.com`, explorer `https://sepolia.etherscan.io/tx/<hash>`. The code accepts only 11155111 and 31337 (local tests) and refuses every other id, 560048 included |
 | Leaf ELF | Multi-block block-proof ELF `ef8ae343eca1d88179c980e08d70926a0111553d8a9129d33316c290f274db1f`. The deployment pins it; a new ELF hash changes `leafProgramVK` and `recurserVK` and needs a one-command redeploy (`deploy_settlement.sh`) |
-| Keys of the multi-block ELF | `leafProgramVK` `TO_BE_MEASURED (ELF ef8ae343; the ELF 6026c8a3 had 0x276e7b9a)`, `leafRootC` `0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d`, `recurserVK` `TO_BE_MEASURED (ELF ef8ae343; the ELF 6026c8a3 had 0x3ac9ab65)` |
+| Keys of the multi-block ELF | `leafProgramVK` `0x13a0b9fb8bcda6f00613c67db045ca48994dc0a5e72f9dc4bafd4079c34403e0`, `leafRootC` `0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d`, `recurserVK` `0x470d70f3f231ba285f2fa2a0af9551e3db7832c94b1f840dbbeb336897a228b1` |
 | Contracts | `ZiskVerifier` (blake3 pilfflonk, `contracts/lib/zisk-contracts/blake3`, pinned by `contracts/deps.lock`), `ZiskVerifierAdapter`, `GnosisRangeVerifier(chainId 100, leafProgramVK, leafRootC, recurserVK, adapter, poster, anchor)` |
 | Records | Every deploy appends to `docs/rollup/settlement_deployments.md` and to each `--record FILE`, with explorer links. Source is not submitted for explorer verification |
 | Gas (Sepolia `eth_estimateGas`, read only) | Deploy 36,708,543 + 2,119,058 + 4,683,715 |
@@ -1144,9 +1144,9 @@ KEYFILE=<path to the poster key file, mode 600>
 $REPO/rollup/scripts/deploy_settlement.sh --chain sepolia --poster-key-file $KEYFILE \
   --poster 0xA3Cc6116991F3616008Ad1cCAeC53Ee64691F1C9 \
   --leaf-elf-sha256 ef8ae343eca1d88179c980e08d70926a0111553d8a9129d33316c290f274db1f \
-  --leaf-vk TO_BE_MEASURED \
+  --leaf-vk 0x13a0b9fb8bcda6f00613c67db045ca48994dc0a5e72f9dc4bafd4079c34403e0 \
   --leaf-root-c 0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d \
-  --recurser-vk TO_BE_MEASURED \
+  --recurser-vk 0x470d70f3f231ba285f2fa2a0af9551e3db7832c94b1f840dbbeb336897a228b1 \
   --zisk-version 1.4.0-alpha --hash-family blake3 \
   --anchor-block $ANCHOR --gnosis-rpc http://127.0.0.1:28545 \
   --out $OUT/sepolia_deployment.json --state-dir $STATE_DIR \
