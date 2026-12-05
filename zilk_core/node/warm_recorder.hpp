@@ -223,6 +223,10 @@ class WarmRecorder {
 
 //! Process-wide hook (null: --warm-record off, one relaxed load per read).
 inline std::atomic<WarmRecorder*> g_warm_rec{nullptr};
+//! gen of the installed recorder, so a thread's buffer drops another recorder's notes without reading the pointer.
+inline std::atomic<uint64_t> g_warm_epoch{0};
+//! Held by install/stop and by the hook's take()/miss(): the recorder outlives every hook call that reads it.
+inline std::mutex g_warm_mu;
 void warm_note_(const WarmKey& k, uint32_t size) noexcept;
 inline bool warm_on() noexcept { return g_warm_rec.load(std::memory_order_relaxed) != nullptr; }
 //! A read (flat-cache hits included).
@@ -237,7 +241,9 @@ inline void warm_note_code(const evmc::bytes32& h, size_t size) noexcept {
 }
 //! A read the store answered (a flat-cache miss): the hit-share meter.
 inline void warm_miss(const WarmKey& k) noexcept {
-    if (WarmRecorder* r = g_warm_rec.load(std::memory_order_acquire)) r->miss(k);
+    if (!warm_on()) return;
+    std::lock_guard lk{g_warm_mu};
+    if (WarmRecorder* r = g_warm_rec.load(std::memory_order_relaxed)) r->miss(k);
 }
 
 }  // namespace zilkworm::host

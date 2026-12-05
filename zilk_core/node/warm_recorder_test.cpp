@@ -397,4 +397,34 @@ TEST_CASE("warmrec flag: no recorder and no VALID object unless --warm-record", 
     CHECK(std::filesystem::exists(dir.path / "keys.wrec"));  // dumped at the clean stop
 }
 
+TEST_CASE("warmrec stop and destroy while other threads note is safe", "[node][warmrec]") {
+    TempDb tmp{"wr_race"};
+    TempDir dir;
+    auto db = open_db(tmp);
+    std::atomic<bool> go{true};
+    constexpr int kThreads = 8;
+    std::vector<std::thread> note;
+    for (int t = 0; t < kThreads; ++t) {
+        note.emplace_back([&, t] {
+            for (uint64_t i = 0; go.load(std::memory_order_relaxed); ++i) {
+                warm_note_account(addr(static_cast<uint64_t>(t) * 4096 + (i & 4095) + 1));
+                warm_note_slot(addr(1), word(i));
+                warm_note_code(word(i + 1), 64);
+                if ((i & 255) == 0) WarmRecorder::flush_this_thread();
+            }
+            WarmRecorder::flush_this_thread();  // the thread-exit flush races the same way
+        });
+    }
+    for (int round = 0; round < 50; ++round) {
+        auto r = std::make_unique<WarmRecorder>(*db, cfg_at(dir.path));
+        r->start(false);
+        std::this_thread::yield();
+        (void)r->stop();
+        r.reset();  // destroy while the note threads still run
+    }
+    go.store(false, std::memory_order_relaxed);
+    for (auto& th : note) th.join();
+    CHECK(g_warm_rec.load() == nullptr);
+}
+
 #endif  // HOST_EXEC
