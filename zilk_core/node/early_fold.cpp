@@ -137,11 +137,14 @@ bool EarlyFoldSet::split(Task& t) {
     order.reserve(made.size());
     for (const auto& p : made) order.push_back(p.get());
     std::stable_sort(order.begin(), order.end(), [](const Task* a, const Task* b) { return a->slots.rows.size() > b->slots.rows.size(); });
-    t.parts.reserve(made.size());
-    for (const auto& p : made) t.parts.push_back(p.get());  // nibble order, as combine_parts takes them
+    std::vector<Task*> parts;
+    parts.reserve(made.size());
+    for (const auto& p : made) parts.push_back(p.get());  // nibble order, as combine_parts takes them
     {
         std::lock_guard lk{mu_};
+        tasks_.reserve(tasks_.size() + made.size());  // may throw: nothing owned or named yet
         for (auto& p : made) tasks_.push_back(std::move(p));
+        t.parts = std::move(parts);  // named only once tasks_ owns them
         for (auto it = order.rbegin(); it != order.rend(); ++it) queue_.push_front(*it);
     }
     cv_.notify_all();
