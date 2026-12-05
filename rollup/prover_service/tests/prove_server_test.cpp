@@ -1528,6 +1528,45 @@ TEST_CASE("range job: a reorg PUT replaces the block proof and its folds", "[pro
     CHECK(rc.put(kA + 3).j()["replaced"] == false);
 }
 
+TEST_CASE("range job: a reorg of block 0 after done survives a restart", "[prove_server][range]") {
+    Fixture fx("range_reorg0");
+    const fs::path jobs = fx.dir / "jobs";
+    const std::string zisk = range_wrapper(fx).string();
+    std::string id;
+    {
+        Server s(fx.server_args(jobs, zisk), fx.dir / "srv1");
+        RangeClient rc{s, ""};
+        id = rc.open(kA, 4, fx.elf_sha);
+        for (uint64_t n = kA; n < kA + 4; ++n) REQUIRE(rc.put(n).status / 100 == 2);
+        rc.wait("done");
+        const Reply fork = rc.put(kA, kA + 9, block_hash(kA + 9));
+        REQUIRE(fork.status == 202);
+        CHECK(rc.status()["state"] != "done");
+        const Reply fork1 = rc.put(kA + 1, kA + 9, block_hash(kA + 9));
+        REQUIRE(fork1.status == 202);
+        CHECK(rc.status()["state"] != "done");
+        CHECK(s.stop() == 128 + SIGTERM);
+    }
+    Server s(fx.server_args(jobs, zisk), fx.dir / "srv2");
+    RangeClient rc{s, id};
+    CHECK(rc.status()["state"] != "done");
+}
+
+TEST_CASE("range job: the first block PUT of a second range finds no span yet", "[prove_server][range]") {
+    Fixture fx("range_second");
+    Server s(fx.server_args(fx.dir / "jobs", range_wrapper(fx).string()), fx.dir / "srv");
+    RangeClient r1{s, ""}, r2{s, ""};
+    r1.open(kA, 2, fx.elf_sha);
+    REQUIRE(r1.put(kA).status / 100 == 2);
+    REQUIRE(r1.put(kA + 1).status / 100 == 2);
+    r1.wait("done");
+    r2.open(kA + 20, 3, fx.elf_sha);
+    REQUIRE(r2.put(kA + 22).status / 100 == 2);
+    REQUIRE(r2.put(kA + 20).status / 100 == 2);
+    REQUIRE(r2.put(kA + 21).status / 100 == 2);
+    r2.wait("done");
+}
+
 TEST_CASE("range job: resume after a client disconnect", "[prove_server][range]") {
     Fixture fx("range_resume");
     Server s(fx.server_args(fx.dir / "jobs", range_wrapper(fx).string()), fx.dir / "srv");
@@ -1990,6 +2029,8 @@ TEST_CASE("range plan: spans of several blocks and prefix plans", "[range]") {
     CHECK(fold_order(prefix) == "0-1");
     CHECK(prefix.root == RangePlanNode::kNone);
     CHECK(range_fold_plan(std::vector<RangeSpan>{}, false).nodes.empty());
+    CHECK(range_fold_plan(std::vector<RangeSpan>{}, false).root == RangePlanNode::kNone);
+    CHECK(range_fold_plan(std::vector<RangeSpan>{}, true).root == RangePlanNode::kNone);
     for (const auto& sp : {std::vector<RangeSpan>{{0, 2}, {3, 3}, {4, 8}, {9, 9}}, std::vector<RangeSpan>{{0, 0}, {1, 4}, {5, 5}}}) {
         const RangePlan p = range_fold_plan(sp);
         CHECK(p.nodes.size() == 2 * sp.size() - 1);

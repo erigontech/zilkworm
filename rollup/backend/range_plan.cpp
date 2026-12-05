@@ -15,7 +15,10 @@ RangePlan range_fold_plan(const std::vector<RangeSpan>& spans, bool complete) {
     RangePlan p;
     const size_t size = spans.size();
     p.size = size;
-    if (size == 0) return p;
+    if (size == 0) {
+        p.root = RangePlanNode::kNone;
+        return p;
+    }
     auto fold = [&](size_t a, size_t b) {
         RangePlanNode n;
         n.left = a;
