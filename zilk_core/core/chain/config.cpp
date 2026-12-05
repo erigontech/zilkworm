@@ -83,6 +83,8 @@ nlohmann::json ChainConfig::to_json() const noexcept {
     if (eez) {
         ret["eez"] = true;
         if (eez->fee_collector) ret["feeCollector"] = address_to_hex(*eez->fee_collector);
+        member_to_json(ret, "l2BlockTimeSecs", eez->l2_block_time_secs);
+        member_to_json(ret, "l2GasLimit", eez->l2_gas_limit);
     }
 #endif
 
@@ -194,6 +196,8 @@ std::optional<ChainConfig> ChainConfig::from_json(const nlohmann::json& json) no
                 if (!bytes || bytes->size() != kAddressLength) return std::nullopt;
                 rules.fee_collector = bytes_to_address(*bytes);
             }
+            read_json_config_member(json, "l2BlockTimeSecs", rules.l2_block_time_secs);
+            read_json_config_member(json, "l2GasLimit", rules.l2_gas_limit);
             config.eez = rules;
         } else if (json.contains("feeCollector")) {
             return std::nullopt;

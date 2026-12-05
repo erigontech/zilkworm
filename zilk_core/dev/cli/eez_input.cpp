@@ -64,7 +64,7 @@ void put_u64(std::string& out, uint64_t v) {
     for (int i = 0; i < 8; ++i) out.push_back(static_cast<char>(v >> (8 * i)));
 }
 
-std::string rules_record(const silkworm::ChainConfig& cfg) {
+std::string rules_record(const silkworm::ChainConfig& cfg, uint64_t block_time, uint64_t gas_limit) {
     std::string r;
     put_u64(r, cfg.chain_id);
     put_u64(r, *cfg.shanghai_time);
@@ -79,6 +79,8 @@ std::string rules_record(const silkworm::ChainConfig& cfg) {
     const evmc::address l2 = silkworm::protocol::eez::kL2Address;
     r.append(reinterpret_cast<const char*>(sys.bytes), 20);
     r.append(reinterpret_cast<const char*>(l2.bytes), 20);
+    put_u64(r, block_time);
+    put_u64(r, gas_limit);
     r.resize(zilkworm::eez::kRulesSize, '\0');
     return r;
 }
@@ -117,7 +119,12 @@ int main(int argc, char** argv) {
     if (!cfg || !cfg->eez) return fail("chain-config.json is not an EEZ chain config");
     if (!cfg->shanghai_time || !cfg->cancun_time || !cfg->prague_time || !cfg->osaka_time)
         return fail("chain config lacks a fork time");
-    const std::string record = rules_record(*cfg);
+    uint64_t block_time = cfg->eez->l2_block_time_secs.value_or(0);
+    uint64_t gas_limit = cfg->eez->l2_gas_limit.value_or(30'000'000);
+    if (opt.count("l2-block-time")) block_time = std::stoull(opt["l2-block-time"]);
+    if (opt.count("l2-gas-limit")) gas_limit = std::stoull(opt["l2-gas-limit"]);
+    if (block_time == 0 || gas_limit == 0) return fail("block time unset: pass --l2-block-time or l2BlockTimeSecs in the chain config");
+    const std::string record = rules_record(*cfg, block_time, gas_limit);
     const auto rules = zilkworm::eez::parse_rules(
         std::span<const uint8_t>{reinterpret_cast<const uint8_t*>(record.data()), record.size()});
     if (!rules) return fail("rules record rejected");

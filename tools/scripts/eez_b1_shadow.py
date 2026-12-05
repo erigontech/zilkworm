@@ -81,6 +81,7 @@ def main():
     ap.add_argument("--to-l1", type=int)
     ap.add_argument("--max-batches", type=int, default=1 << 30)
     ap.add_argument("--l1-chain-id", type=int, default=7331)
+    ap.add_argument("--l2-block-time", type=int, default=2, help="seconds between L2 blocks, part of the rules record")
     a = ap.parse_args()
 
     spec = importlib.util.spec_from_file_location("gen_eez", a.oracle)
@@ -153,7 +154,8 @@ def main():
                 continue
             json.dump(cfg, open(f"{fx}/chain-config.json", "w"))
             env1 = f"{fx}/input.eez1"
-            common = [a.eez_input, "--fixture", fx, "--rollup-id", str(rid), "--l1-chain-id", str(a.l1_chain_id), "--registry", registry]
+            common = [a.eez_input, "--fixture", fx, "--rollup-id", str(rid), "--l1-chain-id", str(a.l1_chain_id), "--registry", registry,
+                      "--l2-block-time", str(a.l2_block_time)]
             r = subprocess.run(common + ["--raw-vkey", raw_vkey, "--print-vkey", "--out", env1], capture_output=True, text=True)
             if r.returncode != 0:
                 emit({**row, "status": "error", "reason": "eez_input: " + r.stderr.strip()[:200]})

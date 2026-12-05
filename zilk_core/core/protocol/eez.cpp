@@ -25,6 +25,15 @@ ValidationResult check_block(const Block& block, evmc_revision rev) noexcept {
     return ValidationResult::kOk;
 }
 
+ValidationResult check_header(const BlockHeader& header, const BlockHeader& parent, const EezRules& rules) noexcept {
+    if (rules.l2_block_time_secs && header.timestamp != parent.timestamp + *rules.l2_block_time_secs) {
+        return ValidationResult::kInvalidTimestamp;
+    }
+    if (!evmc::is_zero(header.prev_randao)) return ValidationResult::kEezPrevRandao;
+    if (rules.l2_gas_limit && header.gas_limit != *rules.l2_gas_limit) return ValidationResult::kInvalidGasLimit;
+    return ValidationResult::kOk;
+}
+
 ValidationResult GroupCursor::next(const Transaction& txn) noexcept {
     if (txn.type != TransactionType::kEezSystem) {
         awaiting_user_ = false;

@@ -88,6 +88,8 @@ std::vector<uint8_t> window_rules_record(const json& cfg_json) {
     put(32, *cfg->osaka_time);
     std::memcpy(r.data() + 61, silkworm::protocol::eez::kSystemAddress.bytes, 20);
     std::memcpy(r.data() + 81, silkworm::protocol::eez::kL2Address.bytes, 20);
+    put(101, 2);
+    put(109, 30'000'000);
     return r;
 }
 
@@ -146,7 +148,10 @@ void test_conformance_and_da() {
 
     const auto rules = parse_rules(record);
     CHECK(rules.has_value());
-    CHECK(silkworm::ChainConfig::from_json(cfg_json).value() == chain_config(*rules));
+    auto expected_cfg = silkworm::ChainConfig::from_json(cfg_json).value();
+    expected_cfg.eez->l2_block_time_secs = 2;
+    expected_cfg.eez->l2_gas_limit = 30'000'000;
+    CHECK(expected_cfg == chain_config(*rules));
 }
 
 void test_da_vectors() {
@@ -288,8 +293,13 @@ void test_envelope() {
     CHECK(!mutated(41, 1));  // fee collector bytes without the flag
     CHECK(!mutated(61, 0));  // system address
     CHECK(!mutated(81 + 19, 8));  // eezl2 address
-    CHECK(!mutated(101, 1));  // reserved
+    CHECK(!mutated(101, 0));  // block time
+    CHECK(mutated(101, 1));
+    CHECK(!mutated(117, 1));  // reserved
     CHECK(!mutated(127, 1));
+    auto zero_gas = record;
+    std::fill(zero_gas.begin() + 109, zero_gas.begin() + 117, 0);
+    CHECK(!parse_rules(zero_gas).has_value());
     auto zero_chain = record;
     std::fill(zero_chain.begin(), zero_chain.begin() + 8, 0);
     CHECK(!parse_rules(zero_chain).has_value());
@@ -336,6 +346,25 @@ void test_block_rules() {
     block.header.requests_hash.reset();
     CHECK(eez::check_block(block, EVMC_PRAGUE) == ValidationResult::kRequestsRootMismatch);
     CHECK(eez::check_block(block, EVMC_CANCUN) == ValidationResult::kOk);
+
+    silkworm::EezRules rules;
+    rules.l2_block_time_secs = 2;
+    rules.l2_gas_limit = 30'000'000;
+    silkworm::BlockHeader parent;
+    parent.timestamp = 100;
+    silkworm::BlockHeader header;
+    header.timestamp = 102;
+    header.gas_limit = 30'000'000;
+    CHECK(eez::check_header(header, parent, rules) == ValidationResult::kOk);
+    header.timestamp = 103;
+    CHECK(eez::check_header(header, parent, rules) == ValidationResult::kInvalidTimestamp);
+    header.timestamp = 102;
+    header.prev_randao.bytes[31] = 1;
+    CHECK(eez::check_header(header, parent, rules) == ValidationResult::kEezPrevRandao);
+    header.prev_randao = {};
+    header.gas_limit = 30'000'001;
+    CHECK(eez::check_header(header, parent, rules) == ValidationResult::kInvalidGasLimit);
+    CHECK(eez::check_header(header, parent, silkworm::EezRules{}) == ValidationResult::kOk);
 }
 
 }  // namespace

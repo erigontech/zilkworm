@@ -124,13 +124,14 @@ def da(rid, blocks):
     return b"\x00\x02" + rid.to_bytes(8, "little") + uvarint(len(ops)) + ops
 
 
-def rules_record(cfg):
+def rules_record(cfg, block_time=2, gas_limit=30_000_000):
     r = cfg["chainId"].to_bytes(8, "little")
     for k in ("shanghaiTime", "cancunTime", "pragueTime", "osakaTime"):
         r += cfg[k].to_bytes(8, "little")
     fc = cfg.get("feeCollector")
     r += bytes([1 if fc else 0]) + (bytes.fromhex(fc[2:]) if fc else b"\x00" * 20)
     r += b"\xff" * 19 + b"\xfe" + bytes.fromhex("4200000000000000000000000000000000000007")
+    r += block_time.to_bytes(8, "little") + gas_limit.to_bytes(8, "little")
     return r.ljust(128, b"\x00")
 
 
@@ -149,6 +150,15 @@ def public_inputs(rid, vkey, a, t, calldata):
 def main():
     args = sys.argv[1:]
     raw_vkey = None
+    block_time, gas_limit = 2, 30_000_000
+    for flag in ("--l2-block-time", "--l2-gas-limit"):
+        if flag in args:
+            i = args.index(flag)
+            if flag == "--l2-block-time":
+                block_time = int(args[i + 1])
+            else:
+                gas_limit = int(args[i + 1])
+            del args[i:i + 2]
     if "--raw-vkey" in args:
         i = args.index("--raw-vkey")
         raw_vkey = bytes.fromhex(args[i + 1][2:])
@@ -166,8 +176,8 @@ def main():
         assert y["parent_hash"] == x["hash"]
     assert not blocks[-1]["txs"], "terminal block must be empty"
     cfg = json.load(open(os.path.join(d, "chain-config.json")))
-    rec = rules_record(cfg)
-    vkey = raw_vkey or keccak256(keccak256(b"ZILKWORM_EEZ_GUEST_V1") + u256(l1) + u256(int(reg, 16)) + keccak256(rec))
+    rec = rules_record(cfg, cfg.get("l2BlockTimeSecs", block_time), cfg.get("l2GasLimit", gas_limit))
+    vkey = raw_vkey or keccak256(keccak256(b"ZILKWORM_EEZ_GUEST_V2") + u256(l1) + u256(int(reg, 16)) + keccak256(rec))
     p = public_inputs(rid, vkey, blocks[0]["parent_hash"], blocks[-1]["hash"], da(rid, blocks))
     print("vkey 0x" + vkey.hex())
     print("P 0x" + p.hex())

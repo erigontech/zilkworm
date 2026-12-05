@@ -34,7 +34,7 @@ class Runner:
     def build(self, name, fixture, extra=(), rid=1, l1=L1, registry=REGISTRY):
         out = os.path.join(self.a.out_dir, name + ".eez1")
         cmd = [self.a.eez_input, "--fixture", fixture, "--rollup-id", str(rid), "--l1-chain-id", str(l1),
-               "--registry", registry, "--out", out, *extra]
+               "--registry", registry, "--out", out, "--l2-block-time", "2", *extra]
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode != 0:
             raise RuntimeError(f"eez_input {name}: {r.stderr.strip()}")
@@ -146,10 +146,10 @@ def main():
     R = Runner(a)
     o = load_oracle(a.oracle)
 
-    def expect(fixture, rid=1, l1=L1, reg=REGISTRY, lo=0, hi=1 << 62):
+    def expect(fixture, rid=1, l1=L1, reg=REGISTRY, lo=0, hi=1 << 62, bt=2):
         import io
         import contextlib
-        sys.argv = ["x", fixture, str(rid), str(l1), reg, str(lo), str(hi)]
+        sys.argv = ["x", fixture, str(rid), str(l1), reg, str(lo), str(hi), "--l2-block-time", str(bt)]
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             o.main()
@@ -171,7 +171,7 @@ def main():
         name = win.replace("-", "_")
         p = R.build(name, d, registry=reg)
         R.positive(name, p, expect(d, 1, L1, reg))
-        cmd = [a.eez_input, "--fixture", d, "--rollup-id", "1", "--l1-chain-id", str(L1), "--registry", reg, "--raw-vkey",
+        cmd = [a.eez_input, "--fixture", d, "--rollup-id", "1", "--l1-chain-id", str(L1), "--registry", reg, "--l2-block-time", "2", "--raw-vkey",
                meta["proof_system_vkey"]]
         r = subprocess.run(cmd, capture_output=True, text=True)
         m = re.search(r"raw_digest (0x[0-9a-f]+)", r.stdout)
@@ -200,6 +200,8 @@ def main():
     raw = open(base, "rb").read()
 
     # negatives
+    R.negative("neg_block_time3", R.build("neg_block_time3", fx, ["--l2-block-time", "3"]))
+    R.negative("neg_gas_limit", R.build("neg_gas_limit", fx, ["--l2-gas-limit", "29999999"]))
     R.negative("neg_link_drop81", R.build("neg_link_drop81", fx, ["--blocks", "79,80,82,83,84"]))
     R.negative("neg_order", R.build("neg_order", fx, ["--blocks", "80,79"]))
 
@@ -266,21 +268,21 @@ def main():
 
     if a.provers_fixtures:
         pf = a.provers_fixtures
-        p = R.build("neg_system_tx_630", os.path.join(pf, "nonzero-outbound-630"), ["--force-eez"])
+        p = R.build("neg_system_tx_630", os.path.join(pf, "nonzero-outbound-630"), ["--force-eez", "--l2-block-time", "1"])
         R.negative("neg_system_tx_630", p)
-        p = R.build("pos_630_prefix", os.path.join(pf, "nonzero-outbound-630"), ["--to", "629", "--force-eez"])
-        R.positive("pos_630_prefix", p, expect(os.path.join(pf, "nonzero-outbound-630"), hi=629))
+        p = R.build("pos_630_prefix", os.path.join(pf, "nonzero-outbound-630"), ["--to", "629", "--force-eez", "--l2-block-time", "1"])
+        R.positive("pos_630_prefix", p, expect(os.path.join(pf, "nonzero-outbound-630"), hi=629, bt=1))
         cp = os.path.join(pf, "stateless-checkpoint-2175")
         p = R.build("neg_checkpoint_2175", cp, ["--pair", f"{cp}/checkpoint-block-2175.rlp.hex:{cp}/checkpoint-witness-2175.json",
-                                                 "--chain-config", f"{cp}/checkpoint-chain-config.json", "--force-eez"])
+                                                 "--chain-config", f"{cp}/checkpoint-chain-config.json", "--force-eez", "--l2-block-time", "1"])
         R.negative("neg_checkpoint_2175", p)
         b13 = os.path.join(pf, "stateless-block-13")
-        p = R.build("pos_block13", b13, ["--pair", f"{b13}/block-13.rlp:{b13}/witness-13.json", "--force-eez"])
+        p = R.build("pos_block13", b13, ["--pair", f"{b13}/block-13.rlp:{b13}/witness-13.json", "--force-eez", "--l2-block-time", "1"])
         d = os.path.join(a.out_dir, "b13_fixture")
         os.makedirs(d, exist_ok=True)
         shutil.copy(f"{b13}/chain-config.json", d)
         open(os.path.join(d, "block-13.rlp.hex"), "w").write(open(f"{b13}/block-13.rlp", "rb").read().hex())
-        R.positive("pos_block13", p, expect(d))
+        R.positive("pos_block13", p, expect(d, bt=1))
 
     print(f"failures={R.fails} of {len(R.rows)}")
     return 1 if R.fails else 0

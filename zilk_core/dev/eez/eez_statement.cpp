@@ -21,7 +21,7 @@ Hash keccak_text(std::string_view s) {
 
 }  // namespace
 
-Hash domain_tag() { return keccak_text("ZILKWORM_EEZ_GUEST_V1"); }
+Hash domain_tag() { return keccak_text("ZILKWORM_EEZ_GUEST_V2"); }
 
 Hash derive_vkey(uint64_t l1_chain_id, const evmc::address& registry, const Hash& rules_hash) {
     uint8_t buf[128]{};

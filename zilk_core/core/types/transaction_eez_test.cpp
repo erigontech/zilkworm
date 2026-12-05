@@ -204,6 +204,27 @@ TEST_CASE("Block requests hash must be the empty one from Prague", "[eez]") {
     CHECK(protocol::eez::check_block(block, EVMC_CANCUN) == ValidationResult::kOk);
 }
 
+TEST_CASE("Header fields the deriver fixes", "[eez]") {
+    EezRules rules;
+    rules.l2_block_time_secs = 2;
+    rules.l2_gas_limit = 30'000'000;
+    BlockHeader parent;
+    parent.timestamp = 100;
+    BlockHeader header;
+    header.timestamp = 102;
+    header.gas_limit = 30'000'000;
+    CHECK(protocol::eez::check_header(header, parent, rules) == ValidationResult::kOk);
+    header.timestamp = 103;
+    CHECK(protocol::eez::check_header(header, parent, rules) == ValidationResult::kInvalidTimestamp);
+    header.timestamp = 102;
+    header.prev_randao.bytes[31] = 1;
+    CHECK(protocol::eez::check_header(header, parent, rules) == ValidationResult::kEezPrevRandao);
+    header.prev_randao = {};
+    header.gas_limit = 30'000'001;
+    CHECK(protocol::eez::check_header(header, parent, rules) == ValidationResult::kInvalidGasLimit);
+    CHECK(protocol::eez::check_header(header, parent, EezRules{}) == ValidationResult::kOk);
+}
+
 }  // namespace silkworm
 
 #endif

@@ -13,6 +13,9 @@ namespace silkworm::protocol::eez {
 //! Rollup0 blocks carry no withdrawals, a zero parent beacon root and, from Prague, the empty requests hash
 ValidationResult check_block(const Block& block, evmc_revision rev) noexcept;
 
+//! Header fields the deriver fixes: timestamp step, zero prev_randao, gas limit
+ValidationResult check_header(const BlockHeader& header, const BlockHeader& parent, const EezRules& rules) noexcept;
+
 //! Tracks the `[load, user]` pairs of native deliveries across a block
 class GroupCursor {
   public:

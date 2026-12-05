@@ -84,6 +84,10 @@ struct GnosisRules {
 struct EezRules {
     //! Receives the base fee of every ordinary transaction; none burns it
     std::optional<evmc::address> fee_collector{std::nullopt};
+    //! Fixed block spacing in seconds; unset leaves the timestamp step unchecked
+    std::optional<uint64_t> l2_block_time_secs{std::nullopt};
+    //! Fixed block gas limit; unset leaves it unchecked
+    std::optional<uint64_t> l2_gas_limit{std::nullopt};
 
     friend bool operator==(const EezRules&, const EezRules&) = default;
 };

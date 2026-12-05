@@ -138,6 +138,7 @@ enum class [[nodiscard]] ValidationResult : int {
     kEezReservedSender,     // ordinary transaction from the system address
     kEezNativeGas,          // native gas limit differs from its position's budget
     kEezMintOverflow,       // minted value overflows the system balance
+    kEezPrevRandao,         // prev_randao is not zero
 #endif
 };
 

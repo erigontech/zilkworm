@@ -11,7 +11,7 @@ The guest accepts an `EEZ1` envelope and commits the 32-byte `P` only if every r
 | S1 | Envelope parses exactly, version 1, `rollupId != 0`, rules record valid |
 | S2 | 1 to 64 blocks, each exact-RLP-decoded, header hash recomputed |
 | S3 | The parent header of block 1 is in the witness, the hash chain and state roots link every block to its predecessor |
-| S4 | Every block is valid under the EEZ rule set built from the rules record |
+| S4 | Every block is valid under the EEZ rule set built from the rules record: the deriver's header fields (below) and, from Prague, `requests_hash` equal to sha256 of no requests |
 | S5 | No block holds a type 0x45 transaction or one sent from the system address |
 | S6 | No receipt log is `CrossChainCallExecuted` emitted by EEZL2 |
 | S7 | The last block has no transaction |
@@ -32,11 +32,28 @@ The guest accepts an `EEZ1` envelope and commits the 32-byte `P` only if every r
 | 48 | 128 | rules record |
 | 176 | rest | MFBD envelope, one single-block bundle per block, network name `eez` |
 
-Rules record: l2ChainId, shanghaiTime, cancunTime, pragueTime, osakaTime (u64 LE each), feeCollectorPresent (1 byte), feeCollector (20), systemAddress `0xff..fe` (20), eezl2Address `0x4200..07` (20), 27 reserved zero bytes.
+Rules record (128 bytes): l2ChainId, shanghaiTime, cancunTime, pragueTime, osakaTime (u64 LE each, offsets 0 to 39), feeCollectorPresent (offset 40), feeCollector (41), systemAddress `0xff..fe` (61), eezl2Address `0x4200..07` (81), l2BlockTimeSecs (u64 LE, 101), l2GasLimit (u64 LE, 109), 11 reserved zero bytes (117). Both new values must be nonzero.
+
+The record fixes the fork times of the chain. A window that crosses a fork is proven under the one schedule the record states, so the vkey of a rollup is tied to its schedule.
+
+## Header fields
+
+The deriver (`eez-deriver` deriver.rs:843-877, `BUILDER_GAS_LIMIT` in eez-driver lib.rs:31) fixes these header fields; the guest checks each for every block, block 1 against the witness parent header.
+
+| Field | Rule | Source |
+|---|---|---|
+| timestamp | `parent.timestamp + l2BlockTimeSecs` | deriver.rs:843-846 |
+| prev_randao | zero | deriver.rs:875 |
+| gas_limit | `l2GasLimit` (30,000,000) | deriver.rs:876 |
+| parent_beacon_block_root | zero from Cancun (rule set) | deriver.rs:877-879 |
+| withdrawals | empty from Shanghai (rule set) | deriver.rs:880-882 |
+| beneficiary, extra_data | carried in the DA bytes, so bound by `P` | deriver.rs:874, 883 |
+| requests_hash | sha256 of no requests from Prague (reth compares with the header) | block.rs:139-158 |
+| difficulty, nonce, ommers, base fee, blob gas | Merge rule set | |
 
 ## vkey
 
-`vkey = keccak256(DOMAIN || u256(l1ChainId) || u256(eezRegistry) || keccak256(rules record))` with `DOMAIN = keccak256("ZILKWORM_EEZ_GUEST_V1")`. Register it as the rollup's `verificationKey` for the Zilkworm proof system. `eez_input --print-vkey` prints it from the same inputs.
+`vkey = keccak256(DOMAIN || u256(l1ChainId) || u256(eezRegistry) || keccak256(rules record))` with `DOMAIN = keccak256("ZILKWORM_EEZ_GUEST_V2")`. Register it as the rollup's `verificationKey` for the Zilkworm proof system. `eez_input --print-vkey` prints it from the same inputs.
 
 ## Public values
 
@@ -51,7 +68,7 @@ Rules record: l2ChainId, shanghaiTime, cancunTime, pragueTime, osakaTime (u64 LE
 |---|---|
 | Guest ELF | `make z6m_guest_zisk_eez` (`prover/guest_zisk/build-eez/z6m_guest.elf`) |
 | Native runner and host tools | `make zisk-eez-ref` (`state_transition`, `eez_input` in `build-zisk-ref-eez/zilk_core/dev/cli`) |
-| Input from a signer window | `eez_input --fixture DIR --rollup-id N --l1-chain-id N --registry 0x.. --out FILE [--zisk-frame]` |
+| Input from a signer window | `eez_input --fixture DIR --rollup-id N --l1-chain-id N --registry 0x.. --l2-block-time S [--l2-gas-limit G] --out FILE [--zisk-frame]` (the chain config keys `l2BlockTimeSecs` and `l2GasLimit` are read when the flags are absent; gas limit defaults to 30,000,000) |
 | Execute | `ziskemu -e z6m_guest.elf -i FILE.zin -o out.bin -m` (`.zin` is `--zisk-frame` output) |
 | Vector check | `tools/scripts/eez_guest_check.py` |
 

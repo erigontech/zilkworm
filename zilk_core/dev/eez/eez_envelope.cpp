@@ -48,7 +48,10 @@ std::optional<Rules> parse_rules(std::span<const uint8_t> record) noexcept {
     if (!rules.has_fee_collector && !evmc::is_zero(rules.fee_collector)) [[unlikely]] return std::nullopt;
     if (load_address(r + 61) != silkworm::protocol::eez::kSystemAddress) [[unlikely]] return std::nullopt;
     if (load_address(r + 81) != silkworm::protocol::eez::kL2Address) [[unlikely]] return std::nullopt;
-    for (size_t i = 101; i < kRulesSize; ++i) {
+    rules.l2_block_time_secs = load_u64(r + 101);
+    rules.l2_gas_limit = load_u64(r + 109);
+    if (rules.l2_block_time_secs == 0 || rules.l2_gas_limit == 0) [[unlikely]] return std::nullopt;
+    for (size_t i = 117; i < kRulesSize; ++i) {
         if (r[i] != 0) [[unlikely]] return std::nullopt;
     }
     return rules;
@@ -95,6 +98,8 @@ silkworm::ChainConfig chain_config(const Rules& rules) {
     c.osaka_time = rules.osaka_time;
     silkworm::EezRules eez;
     if (rules.has_fee_collector) eez.fee_collector = rules.fee_collector;
+    eez.l2_block_time_secs = rules.l2_block_time_secs;
+    eez.l2_gas_limit = rules.l2_gas_limit;
     c.eez = eez;
     return c;
 }

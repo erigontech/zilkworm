@@ -33,6 +33,8 @@ struct Rules {
     uint64_t osaka_time{0};
     bool has_fee_collector{false};
     evmc::address fee_collector{};
+    uint64_t l2_block_time_secs{0};
+    uint64_t l2_gas_limit{0};
 };
 
 struct Envelope {
