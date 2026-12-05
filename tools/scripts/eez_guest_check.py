@@ -109,6 +109,7 @@ def main():
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--elf")
     ap.add_argument("--ziskemu", default="ziskemu")
+    ap.add_argument("--devnet-fixtures", help="dir holding devnet-211-216 and devnet-217-222 (signer windows with transactions)")
     ap.add_argument("--provers-fixtures", help="dir holding nonzero-outbound-630, stateless-checkpoint-2175, stateless-block-13")
     a = ap.parse_args()
     R = Runner(a)
@@ -131,6 +132,23 @@ def main():
         R.positive(name, p, expect(fx, lo=lo, hi=hi))
     p = R.build("w79_84_rid2", fx, rid=2, l1=1, registry="0x0000000000000000000000000000000000000001")
     R.positive("w79_84_rid2", p, expect(fx, 2, 1, "0x0000000000000000000000000000000000000001"))
+
+    for win in ("devnet-211-216", "devnet-217-222") if a.devnet_fixtures else ():
+        d = os.path.join(a.devnet_fixtures, win)
+        meta = json.load(open(os.path.join(d, "oracle.json")))
+        reg = meta["eez_address"]
+        name = win.replace("-", "_")
+        p = R.build(name, d, registry=reg)
+        R.positive(name, p, expect(d, 1, L1, reg))
+        cmd = [a.eez_input, "--fixture", d, "--rollup-id", "1", "--l1-chain-id", str(L1), "--registry", reg, "--raw-vkey",
+               meta["proof_system_vkey"]]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        m = re.search(r"raw_digest (0x[0-9a-f]+)", r.stdout)
+        got = m.group(1) if m else ""
+        R.record(name + "_signer_digest", got == meta["public_inputs_hash"], f"native raw vkey {got[:18]}.. signer {meta['public_inputs_hash'][:18]}..")
+        pr = subprocess.run(["python3", a.oracle, d, "1", str(L1), reg, "--raw-vkey", meta["proof_system_vkey"]], capture_output=True, text=True)
+        m = re.search(r"P (0x[0-9a-f]+)", pr.stdout)
+        R.record(name + "_oracle_raw", (m.group(1) if m else "") == meta["public_inputs_hash"], "python oracle raw vkey")
 
     fee = os.path.join(a.out_dir, "fee_fixture")
     os.makedirs(fee, exist_ok=True)

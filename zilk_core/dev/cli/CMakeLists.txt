@@ -86,6 +86,7 @@ if(Z6M_EEZ AND NOT Z6M_HASH_STATE)
             if(EEZ_PROVERS_FIXTURES)
                 list(APPEND _eez_check_args --provers-fixtures "${EEZ_PROVERS_FIXTURES}")
             endif()
+            list(APPEND _eez_check_args --devnet-fixtures ${CMAKE_CURRENT_SOURCE_DIR}/../eez/testdata)
             add_test(NAME eez_guest_check
                      COMMAND python3 ${Z6M_REPO_DIR}/tools/scripts/eez_guest_check.py
                              --native $<TARGET_FILE:state_transition> --eez-input $<TARGET_FILE:eez_input>

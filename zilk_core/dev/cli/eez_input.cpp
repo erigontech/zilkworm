@@ -167,6 +167,10 @@ int main(int argc, char** argv) {
     }
 
     std::vector<std::string> files;
+    evmc::bytes32 first_parent{}, last_hash{};
+    zilkworm::eez::Window window;
+    std::vector<std::string> raw_blocks;
+    raw_blocks.reserve(sources.size());
     for (const auto& [block_path, witness_path] : sources) {
         std::string raw = slurp(block_path);
         if (is_hex_text(trim(raw))) {
@@ -174,6 +178,17 @@ int main(int argc, char** argv) {
             if (raw.rfind("0x", 0) != 0) raw = "0x" + raw;
         } else {
             raw = "0x" + silkworm::to_hex(silkworm::ByteView{reinterpret_cast<const uint8_t*>(raw.data()), raw.size()});
+        }
+        if (opt.count("raw-vkey")) {
+            const auto bytes = silkworm::from_hex(raw);
+            if (!bytes) return fail("block is not hex");
+            const std::string& kept = raw_blocks.emplace_back(reinterpret_cast<const char*>(bytes->data()), bytes->size());
+            silkworm::ByteView view{reinterpret_cast<const uint8_t*>(kept.data()), kept.size()};
+            silkworm::Block block;
+            if (!silkworm::rlp::decode(view, block).has_value() || !view.empty()) return fail("block RLP rejected");
+            if (!window.add_block(block, {})) return fail("block rejected by window");
+            if (files.empty()) first_parent = block.header.parent_hash;
+            last_hash = block.header.hash();
         }
         json w = json::parse(slurp(witness_path), nullptr, false);
         if (w.is_discarded()) return fail("witness " + witness_path.string() + " is not JSON");
@@ -207,6 +222,20 @@ int main(int argc, char** argv) {
     env += record;
     env += *chain;
     if (zisk_frame) env = zilk::rollup::frame_zisk_input(env);
+
+    if (opt.count("raw-vkey")) {
+        // Native path of the conformance digest: raw vkey word, not the derived one.
+        const auto word = silkworm::from_hex(opt["raw-vkey"]);
+        if (!word || word->size() != 32) return fail("--raw-vkey wants 32 bytes");
+        if (!window.terminal_empty()) return fail("terminal block is not empty");
+        zilkworm::eez::Hash v{}, a{}, t{};
+        std::memcpy(v.bytes, word->data(), 32);
+        std::memcpy(a.bytes, first_parent.bytes, 32);
+        std::memcpy(t.bytes, last_hash.bytes, 32);
+        const zilkworm::eez::Buf da = window.call_data(rollup_id);
+        const auto d = zilkworm::eez::public_inputs_raw_vkey(rollup_id, v, a, t, da);
+        std::cout << "raw_digest 0x" << silkworm::to_hex(silkworm::ByteView{d.bytes, 32}) << "\n";
+    }
 
     if (opt.count("out")) {
         std::ofstream out(opt["out"], std::ios::binary | std::ios::trunc);
