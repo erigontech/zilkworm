@@ -185,7 +185,7 @@ HostDb::Options store_options() {
 
 //! Populate a store the way the import does: flat rows, owners, stub leaf
 //! rows via the builder, the anchor header and the meta. Returns the root.
-evmc::bytes32 populate(HostDb& db, const std::vector<SynthAccount>& accts, uint64_t block) {
+evmc::bytes32 populate(HostDb& db, const std::vector<SynthAccount>& accts, uint64_t block, bool name_owners = true) {
     auto txn = db.begin_write();
     REQUIRE(txn.has_value());
     LeafMap acct_leaves;
@@ -199,7 +199,7 @@ evmc::bytes32 populate(HostDb& db, const std::vector<SynthAccount>& accts, uint6
     for (const auto& a : accts) {
         evmc::bytes32 sroot = silkworm::kEmptyRoot;
         if (!a.slots.empty()) {
-            REQUIRE(db.put_owner(*txn, a.addr).has_value());
+            if (name_owners) REQUIRE(db.put_owner(*txn, a.addr).has_value());
             const auto owner = kec(ByteView{a.addr.bytes, 20});
             LeafMap sl;
             for (const auto& [slot, val] : a.slots) {
@@ -2212,6 +2212,58 @@ TEST_CASE("checkpoint: a leaf whose slot nothing holds is imported without a fla
     CHECK_FALSE((*db2)->get_storage(*rt, victim->addr, lost).has_value());
     for (const auto& [slot, value] : victim->slots) {
         if (slot != lost) CHECK((*db2)->get_storage(*rt, victim->addr, slot) == value);
+    }
+}
+
+TEST_CASE("checkpoint: owners the index knows by hash only get their address from the flat accounts",
+          "[node][checkpoint]") {
+    // A store imported without storage stubs: full storage leaves, owners
+    // allocated by hash, no address. Every slot needs a preimage at import.
+    Temp t{"hashonly"};
+    const auto accts = make_state(80);
+    auto opts = store_options();
+    opts.stub_storage_leaves = false;
+    auto db1 = HostDb::open(t.dir / "one.mdbx", opts);
+    REQUIRE(db1.has_value());
+    const auto root = populate(**db1, accts, 500, /*name_owners=*/false);
+    uint64_t with_storage = 0, slots = 0;
+    for (const auto& a : accts) {
+        if (!a.slots.empty()) ++with_storage;
+        slots += a.slots.size();
+    }
+    REQUIRE(with_storage > 0);
+    for (const unsigned threads : {1u, 3u}) {
+        checkpoint::ExportOptions eo{};
+        eo.range_bytes = 4096;
+        eo.accounts_from_flat = true;
+        eo.storage_threads = threads;
+        eo.out = t.dir / ("hashonly-" + std::to_string(threads) + ".z6s");
+        auto ex = export_checkpoint(**db1, eo);
+        REQUIRE(ex.has_value());
+        CHECK(ex->owners_addr_resolved == with_storage);
+        CHECK(ex->owners_without_account == 0);
+        {
+            z6s::Reader rd;
+            REQUIRE(rd.open(eo.out).has_value());
+            CHECK(nlohmann::json::parse(rd.metadata())["slot_no_preimage"] == 0);
+        }
+        auto db2 = HostDb::open(t.dir / ("two-" + std::to_string(threads) + ".mdbx"), store_options());
+        REQUIRE(db2.has_value());
+        checkpoint::ImportOptions io{};
+        io.in = eo.out;
+        io.tmp_dir = t.dir / ("tmp-" + std::to_string(threads));
+        io.sort_buffer_bytes = 16 * 1024;
+        io.txn_batch_rows = 64;
+        auto im = import_checkpoint(**db2, io);
+        REQUIRE(im.has_value());
+        CHECK(im->root_ok);
+        CHECK(im->computed_root == root);
+        CHECK(im->slots == slots);
+        auto rt = (*db2)->begin_read();
+        REQUIRE(rt.has_value());
+        for (const auto& a : accts) {
+            for (const auto& [slot, value] : a.slots) CHECK((*db2)->get_storage(*rt, a.addr, slot) == value);
+        }
     }
 }
 

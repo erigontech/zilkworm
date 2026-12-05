@@ -1822,6 +1822,44 @@ ProofCheck verify_range(const Range& r, const evmc::bytes32& root, const evmc::b
 
 namespace {
 
+    //! keccak(address) -> address of every flat account with storage, sorted:
+    //! the address of an owner the index knows by hash only (a store imported
+    //! without storage stubs never named it).
+    class OwnerAddrs {
+      public:
+        static Result<OwnerAddrs> build(const HostDb& db, const HostDb::Txn& txn) {
+            OwnerAddrs o;
+            auto r = db.for_each_account(txn, [&](const evmc::address& a, const AccountRow& row) {
+                if (row.storage_root != ::silkworm::kEmptyRoot && !evmc::is_zero(row.storage_root)) {
+                    o.rows_.emplace_back(keccak_of(ByteView{a.bytes, 20}), a);
+                }
+                return true;
+            });
+            if (!r) return std::unexpected(r.error());
+            std::sort(o.rows_.begin(), o.rows_.end(), [](const auto& x, const auto& y) { return cmp32(x.first, y.first) < 0; });
+            return o;
+        }
+        std::optional<evmc::address> find(const evmc::bytes32& hashed) const {
+            const auto it = std::lower_bound(rows_.begin(), rows_.end(), hashed,
+                                             [](const auto& x, const evmc::bytes32& h) { return cmp32(x.first, h) < 0; });
+            if (it == rows_.end() || it->first != hashed) return std::nullopt;
+            return it->second;
+        }
+        size_t size() const noexcept { return rows_.size(); }
+
+      private:
+        std::vector<std::pair<evmc::bytes32, evmc::address>> rows_;
+    };
+
+    //! Whether any owner id below next_id has no address in the index.
+    bool any_owner_by_hash_only(const HostDb& db, const HostDb::Txn& txn, uint64_t next_id) {
+        for (uint64_t id = 1; id < next_id; ++id) {
+            const auto ob = db.owner_by_id(txn, id);
+            if (ob && !ob->has_addr) return true;
+        }
+        return false;
+    }
+
     //! One thread's share of export_checkpoint's storage walk: its read
     //! transaction, its preimage sorter, its counters -- and walk_owner, the
     //! per-owner logic, the same whether one thread runs it over every owner
@@ -1829,8 +1867,9 @@ namespace {
     class StorageWalker {
       public:
         StorageWalker(const HostDb& db, const ExportOptions& opt, const std::vector<evmc::bytes32>& only,
-                      const HostDb::Txn& txn, ExternalSorter& pres, std::filesystem::path tmp)
-            : db_{db}, opt_{opt}, only_{only}, txn_{txn}, pres_{pres}, tmp_{std::move(tmp)} {
+                      const HostDb::Txn& txn, ExternalSorter& pres, std::filesystem::path tmp,
+                      const OwnerAddrs* owner_addrs = nullptr)
+            : db_{db}, opt_{opt}, only_{only}, txn_{txn}, pres_{pres}, tmp_{std::move(tmp)}, owner_addrs_{owner_addrs} {
             // Leaves without a stub -- a leaf embedded in its parent has no row
             // of its own, and a store may hold full leaves -- are resolved after
             // the owner's walk from its flat storage, by hashing every slot.
@@ -1850,7 +1889,7 @@ namespace {
         StorageWalker& operator=(const StorageWalker&) = delete;
 
         uint64_t owners{0}, slots{0}, ranges{0}, proof_nodes{0}, slot_no_preimage{0}, owners_from_flat{0},
-            holes_from_flat{0};
+            holes_from_flat{0}, owners_addr_resolved{0}, owners_without_account{0};
 
         //! Walk owner `id`: its ranges, contiguous, through `emit(rec, first,
         //! last, owner)` (a Result<void>; `rec` is the encoded range record,
@@ -1861,8 +1900,18 @@ namespace {
         //! worth a record.
         template <class Emit, class Stopped, class Aborted>
         Result<void> walk_owner(uint64_t id, Emit&& emit, Stopped&& stopped, Aborted&& aborted) {
-            const auto ob = db_.owner_by_id(txn_, id);
+            auto ob = db_.owner_by_id(txn_, id);
             if (!ob) return {};
+            if (!ob->has_addr && owner_addrs_ != nullptr) {
+                const auto a = owner_addrs_->find(ob->hashed);
+                if (!a) {
+                    ++owners_without_account;  // no account with storage: no trie in the state
+                    return {};
+                }
+                ob->addr = *a;
+                ob->has_addr = true;
+                ++owners_addr_resolved;
+            }
             if (!only_.empty() && !std::binary_search(only_.begin(), only_.end(), ob->hashed,
                                                       [](const auto& a, const auto& b) { return cmp32(a, b) < 0; })) {
                 return {};
@@ -2327,6 +2376,7 @@ namespace {
         const HostDb::Txn& txn_;
         ExternalSorter& pres_;
         std::filesystem::path tmp_;
+        const OwnerAddrs* owner_addrs_{nullptr};
         LeafSink sink_;
         std::vector<evmc::bytes32> missing_keys_;
         Bytes rec_;
@@ -2619,6 +2669,7 @@ namespace {
             std::filesystem::path tmp;
             size_t sort_bytes{0};
             StorageBlocks* blocks{nullptr};
+            const OwnerAddrs* owner_addrs{nullptr};
         };
         struct Worker {
             unsigned index{0};
@@ -2626,6 +2677,7 @@ namespace {
             std::optional<Error> error;
             std::filesystem::path run_path;  //!< this worker's sorted PRES run; empty when it has none
             uint64_t owners{0}, slots{0}, ranges{0}, proof_nodes{0}, slot_no_preimage{0}, owners_from_flat{0}, holes_from_flat{0};
+            uint64_t owners_addr_resolved{0}, owners_without_account{0};
             std::thread thread;
         };
 
@@ -2732,7 +2784,7 @@ namespace {
             const Job& j = job_;
             StorageBlocks& blocks = *j.blocks;
             ExternalSorter pres{j.tmp / ("pres-" + std::to_string(w.index)), kPresRec, 32, j.sort_bytes};
-            StorageWalker walker{db_, *j.opt, *j.only, txn, pres, j.tmp};
+            StorageWalker walker{db_, *j.opt, *j.only, txn, pres, j.tmp, j.owner_addrs};
             while (StorageBlock* b = blocks.claim()) {
                 b->spill_path = j.tmp / ("blk-" + std::to_string(b->index) + ".strr");
                 b->spill_bytes = j.opt->storage_spill_bytes;
@@ -2775,6 +2827,8 @@ namespace {
             w.slot_no_preimage = walker.slot_no_preimage;
             w.owners_from_flat = walker.owners_from_flat;
             w.holes_from_flat = walker.holes_from_flat;
+            w.owners_addr_resolved = walker.owners_addr_resolved;
+            w.owners_without_account = walker.owners_without_account;
             if (w.error || blocks.aborted() || pres.records() == 0) return;
             // This worker's preimages as one sorted run, for the k-way merge
             // that writes PRES.
@@ -3174,8 +3228,19 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
             log_json("{\"export\":\"storage walk stopped\",\"owner_id\":" + std::to_string(id) + ",\"at\":\"" + at +
                      "\"}");
         };
+        // A store imported without storage stubs knows most owners by hash only:
+        // their addresses come from the flat accounts, or no slot has a preimage.
+        std::optional<OwnerAddrs> owner_addrs;
+        if (opt.preimages && any_owner_by_hash_only(db, *txn, next_id)) {
+            auto oa = OwnerAddrs::build(db, *txn);
+            if (!oa) return std::unexpected(oa.error());
+            owner_addrs = std::move(*oa);
+            log_json("{\"export\":\"owner addresses from flat accounts\",\"accounts_with_storage\":" +
+                     std::to_string(owner_addrs->size()) + "}");
+        }
+        const OwnerAddrs* oa_ptr = owner_addrs ? &*owner_addrs : nullptr;
         if (!pool) {
-            StorageWalker walker{db, opt, only, *txn, *pres, tmp};
+            StorageWalker walker{db, opt, only, *txn, *pres, tmp, oa_ptr};
             for (uint64_t id = 1; id < next_id; ++id) {
                 auto r = walker.walk_owner(
                     id,
@@ -3196,6 +3261,8 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
             slot_no_preimage += walker.slot_no_preimage;
             rep.owners_from_flat += walker.owners_from_flat;
             rep.holes_from_flat += walker.holes_from_flat;
+            rep.owners_addr_resolved += walker.owners_addr_resolved;
+            rep.owners_without_account += walker.owners_without_account;
             count = walker.ranges;
         } else {
             // In flight at most storage_window_blocks blocks (each at most storage_spill_bytes in
@@ -3203,7 +3270,7 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
             const uint64_t window = opt.storage_window_blocks != 0 ? opt.storage_window_blocks
                                                                   : std::numeric_limits<uint64_t>::max();
             StorageBlocks blocks{next_id, opt.storage_block_ids, window};
-            pool->start_walk(StoragePool::Job{&opt, &only, tmp, sort_bytes, &blocks});
+            pool->start_walk(StoragePool::Job{&opt, &only, tmp, sort_bytes, &blocks, oa_ptr});
             std::vector<uint8_t> payload;
             uint8_t tag = 0;
             while (auto b = blocks.take()) {
@@ -3253,13 +3320,18 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
                 slot_no_preimage += wk.slot_no_preimage;
                 rep.owners_from_flat += wk.owners_from_flat;
                 rep.holes_from_flat += wk.holes_from_flat;
+                rep.owners_addr_resolved += wk.owners_addr_resolved;
+                rep.owners_without_account += wk.owners_without_account;
             }
         }
         rep.storage_ranges = count;
         if (auto r = out.end(count); !r) return std::unexpected(r.error());
         rep.files += out.files();
         log_json("{\"export\":\"storage\",\"owners\":" + std::to_string(rep.owners) +
-                 ",\"slots\":" + std::to_string(rep.slots) + ",\"ranges\":" + std::to_string(count) + "}");
+                 ",\"slots\":" + std::to_string(rep.slots) + ",\"ranges\":" + std::to_string(count) +
+                 ",\"owners_addr_resolved\":" + std::to_string(rep.owners_addr_resolved) +
+                 ",\"owners_without_account\":" + std::to_string(rep.owners_without_account) +
+                 ",\"slot_no_preimage\":" + std::to_string(slot_no_preimage) + "}");
     }
 
     // ---- CODE -------------------------------------------------------------
@@ -3417,6 +3489,8 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
     j["slot_no_preimage"] = slot_no_preimage;
     j["owners_from_flat"] = rep.owners_from_flat;
     j["holes_from_flat"] = rep.holes_from_flat;
+    j["owners_addr_resolved"] = rep.owners_addr_resolved;
+    j["owners_without_account"] = rep.owners_without_account;
     j["headers"] = rep.headers;
     j["proof_nodes"] = rep.proof_nodes;
     {

@@ -186,6 +186,10 @@ struct ExportReport {
     //! Unresolvable positions whose subtree was rebuilt from the flat slots
     //! under it and matched its parent's reference (the walk went on past it).
     uint64_t holes_from_flat{0};
+    //! Owners the index knew by hash only, named from the flat accounts.
+    uint64_t owners_addr_resolved{0};
+    //! Owners with trie rows but no account with storage: skipped.
+    uint64_t owners_without_account{0};
     uint64_t bytes{0};
     double seconds{0};
 };
