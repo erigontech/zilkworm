@@ -1734,7 +1734,7 @@ int Driver::range_job_run() {
         acc = *f;
     }
     const Stream expected = to_stream(acc);
-    const bool aggregate = count > 1;
+    bool aggregate = count > 1;
     const uint64_t ra = o_.from - 1, rb = o_.to;
     ProofArtifact wrapped;
     {
@@ -1748,6 +1748,7 @@ int Driver::range_job_run() {
             return e;
         };
         auto w = rp->range_result(range_id_, expected, aggregate);
+        if (w) aggregate = w->is_aggregate;
         if (!w) {
             json e = ev("failed");
             e["error"] = w.error().message;

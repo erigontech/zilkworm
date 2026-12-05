@@ -438,7 +438,7 @@ public:
         if (got->kind != "wrapped") return fail("range result is a " + got->kind + " artifact");
         if (str_or(*m, "wrapperId", std::string(kWrapper)) != kWrapper) return fail("range result used another wrapper");
         if (got->publics != expected) return fail("range proof publics differ from the expected range publics");
-        if (got->is_aggregate != aggregate) return fail("range proof isAggregate differs from the range size");
+        aggregate = got->is_aggregate;
         const Bytes32& vk = aggregate ? cfg_.recurser_vk : cfg_.leaf_program_vk;
         const Bytes32& root = aggregate ? cfg_.recurser_vk : cfg_.root_c;
         if (got->program_vk != vk || got->root_c != root) return fail("range proof keys differ from the configured keys");

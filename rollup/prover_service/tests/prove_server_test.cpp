@@ -2289,6 +2289,24 @@ TEST_CASE("range job: a reorg inside a batch proves its other blocks again", "[p
     CHECK(dec->terminal.number == kA + 3);
 }
 
+TEST_CASE("range job: the driver wraps a range proved as one block proof", "[prove_server][range][batch]") {
+    Fixture fx("batch_one_proof");
+    Server s(fx.server_args(fx.dir / "jobs", range_wrapper(fx).string(), {"--max-blocks-per-proof", "10", "--range-batching", "fixed"}),
+             fx.dir / "srv");
+    const fs::path store = fx.dir / "store";
+    std::string err;
+    REQUIRE(run_driver(range_driver_args(fx, store, kA, kA + 9, s.port), &err) == 0);
+    INFO(err);
+    const fs::path rdir = store / "10200" / "ranges" / (std::to_string(kA) + "-" + std::to_string(kA + 9));
+    const std::string id = json::parse(slurp(rdir / "range_job.json"))["rangeId"];
+    const json st = RangeClient{s, id}.status();
+    CHECK(st["state"] == "done");
+    CHECK(st["proofs"].size() == 1);
+    CHECK(range_events(store, id, "wrap").back()["isAggregate"] == false);
+    CHECK(range_events(store, id, "wrap").back()["result"] == "done");
+    CHECK(json::parse(slurp(rdir / "calldata.json"))["isAggregate"] == false);
+}
+
 TEST_CASE("range job: the driver proves a batched range and reports each proof's blocks", "[prove_server][range][batch]") {
     Fixture fx("batch_driver");
     Server s(fx.server_args(fx.dir / "jobs", range_wrapper(fx).string(), kBatchFlags), fx.dir / "srv");
