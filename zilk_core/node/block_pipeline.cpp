@@ -179,6 +179,13 @@ constexpr std::chrono::microseconds kReaperStartDelay{2000};
 //! the same frees before.
 constexpr int kReaperNice = 0;
 
+//! --fixed-off-path: the previous block's recorders, swapped out on the engine thread and freed with the block it held.
+struct RetiredRecorders final : Reapable {
+    WitnessRecorder recorder;
+    bal::BlockRecorder bal_recorder;
+    CollectingNodeSink sink;
+};
+
 //! What one execute() builds that is expensive to free, in one heap object, so that a block answered VALID
 //! can hand it to the reaper (reaper.hpp) instead of freeing it before execute() returns: some 30 thousand
 //! small allocations on a mainnet block (the node cache's two strings and a node per entry, the state's
@@ -189,13 +196,6 @@ constexpr int kReaperNice = 0;
 //! nothing is destroyed while something it refers to is gone (`state` is over `empty_blob` and refers to
 //! `backend`; `chain` and `rc` refer to `state`; `backend` reads through the snapshot `w`). execute() binds a
 //! reference to each, so the rest of the function reads as it did.
-//! --fixed-off-path: the previous block's recorders, swapped out on the engine thread and freed with the block it held.
-struct RetiredRecorders final : Reapable {
-    WitnessRecorder recorder;
-    bal::BlockRecorder bal_recorder;
-    CollectingNodeSink sink;
-};
-
 struct BlockHeld final : Reapable {
     //! `capture_overlay`: the block executes on the batch's overlay (a batched
     //! catch-up block, or every block in no-commit mode) -- its snapshot takes
