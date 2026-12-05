@@ -39,5 +39,8 @@ JSON, see `config.example.json`. Flags override it (`--node-log`, `--log NAME=PA
 | `node_container` | docker container running the node; adds its status and image to the header |
 | `build_tag_file` | optional: file holding the running build tag (written at each swap); shown under the logo with time since the swap |
 | `containers` | docker containers listed as services |
+| `container_logs` | inside the node's container (no docker CLI): container -> log name; a container shows running while its log moves |
 | `units` | systemd user units listed as services |
 | `disks` | name to path, disk usage panel (default: `System` = `/`) |
+
+Run inside the node's container: the runner starts the copy shipped with the build (`node-<tag>/dashboard`) and restarts it at each swap; memory and uptime come from the container's own cgroup and `/proc`, other containers from `container_logs`.

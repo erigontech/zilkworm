@@ -158,6 +158,26 @@ def split(allr):
     return steady, warm, stalls, left
 
 
+# Inside the node's container (no docker CLI, own cgroup at the root): status from /proc, the cgroup and log freshness.
+INSIDE = shutil.which("docker") is None and os.path.exists("/sys/fs/cgroup/memory.current")
+
+
+def _pid_ages(name=None):
+    """{pid: age_s} of this namespace's processes (comm == name if given)."""
+    hz, up, out = os.sysconf("SC_CLK_TCK"), float(open("/proc/uptime").read().split()[0]), {}
+    for p in os.listdir("/proc"):
+        if not p.isdigit():
+            continue
+        try:
+            st = open(f"/proc/{p}/stat").read()
+            if name and st[st.index("(") + 1:st.rindex(")")] != name:
+                continue
+            out[int(p)] = int(up - int(st.rsplit(")", 1)[1].split()[19]) / hz)
+        except (OSError, ValueError, IndexError):
+            pass
+    return out
+
+
 def proc_age(cid):
     """Seconds since the container's youngest process started (z6m_node under the runner shell); None if unknown."""
     try:
@@ -205,6 +225,8 @@ class Usage:
         threading.Thread(target=self._run, daemon=True).start()
 
     def _cgroup(self):
+        if INSIDE:
+            return "/sys/fs/cgroup"
         if not self.container:
             return None
         if time.time() - self.cg_t > 30 or not self.cg or not os.path.isdir(self.cg):  # recreate = new id
@@ -353,7 +375,21 @@ class Status:
         if time.time() - self.t < 10:
             return dict(self.v, usage=self.usage and self.usage.get())
         cont, units, disk = {}, {}, {}
-        if self.cfg["containers"]:
+        if INSIDE:  # the node: z6m_node's age; the container: pid 1's; the others: running while their log moves
+            nc, node, init = self.cfg["node_container"], _pid_ages("z6m_node"), _pid_ages().get(1)
+            for n in self.cfg["containers"]:
+                if n == nc:
+                    cont[n] = dict(status="running" if node else "restarting", image="", up_s=init, restarts="?",
+                                   proc_up_s=min(node.values()) if node else None)
+                    continue
+                lp = self.cfg["logs"].get(self.cfg.get("container_logs", {}).get(n, ""), "")
+                try:
+                    fresh = time.time() - os.path.getmtime(lp) < 600
+                except OSError:
+                    fresh = None
+                if fresh is not None:
+                    cont[n] = dict(status="running" if fresh else "quiet", image="", up_s=None, restarts="?", proc_up_s=None)
+        elif self.cfg["containers"]:
             out = sh("docker", "inspect", "-f",
                      "{{.Name}}|{{.State.Status}}|{{.Config.Image}}|{{.State.StartedAt}}|{{.RestartCount}}|{{.Id}}",
                      *self.cfg["containers"])
@@ -743,6 +779,7 @@ def load_config(a):
         allowed_hosts=[],
         disks={**(c.get("disks") or {"System": "/"}), **pairs(a.disk, "--disk")},
         build_tag_file=c.get("build_tag_file"),
+        container_logs={str(k): str(v) for k, v in (c.get("container_logs") or {}).items()},  # inside: container -> log name
     )
     cfg["allowed_hosts"] = {host_of(h) for h in ["127.0.0.1", "localhost", "[::1]", cfg["bind"]] + list(c.get("allowed_hosts") or []) + a.allowed_host}
     nc = a.node_container or c.get("node_container")

@@ -21,5 +21,8 @@
     "System": "/",
     "Data": "/var/lib/zilkworm-node"
   },
-  "build_tag_file": "/path/to/run/current.tag"
+  "build_tag_file": "/path/to/run/current.tag",
+  "container_logs": {
+    "consensus-client": "consensus"
+  }
 }
