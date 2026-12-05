@@ -155,7 +155,7 @@ std::expected<HeaderPair, std::string> parse_mfbd(std::span<const uint8_t> b) {
     if (b.size() < kEnvelope + 56 || !std::equal(b.begin(), b.begin() + 4, "MFBD")) return std::unexpected("not an MFBD bundle");
     uint64_t count = 0;
     for (size_t i = 0; i < 8; ++i) count |= static_cast<uint64_t>(b[8 + i]) << (8 * i);
-    if (count == 0 || count > 64) return std::unexpected("MFBD bundle count out of range");
+    if (count == 0 || count > kGuestMaxBlocks) return std::unexpected("MFBD bundle count out of range");
     size_t at = kEnvelope;
     std::optional<HeaderPair> head, prev;
     for (uint64_t k = 0; k < count; ++k) {

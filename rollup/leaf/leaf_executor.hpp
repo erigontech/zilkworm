@@ -19,6 +19,9 @@ namespace zilk::rollup {
 
 using Stream256 = Stream;
 
+// Blocks per leaf proof: the guest's Z6M_ROLLUP_MAX_BLOCKS default.
+inline constexpr uint64_t kGuestMaxBlocks = 64;
+
 enum class LeafErrorKind {
     spawn_failed, exit_nonzero, timeout, no_output, wrong_size, all_zero, decode_failed, io_failed, fake_untagged, interrupted
 };

@@ -57,8 +57,6 @@ constexpr uint64_t kMaxWaitS = 30;
 // Half the HTTP handler threads.
 constexpr size_t kMaxLongPolls = 16;
 constexpr uint64_t kMaxRangeSize = 10000;
-// Guest cap, kRollupMaxBlocks.
-constexpr uint64_t kGuestMaxBlocks = 64;
 // MFBD compresses about 2x.
 constexpr size_t kServerZstdRatio = 8;
 // zstd decode budget, in max bodies.
@@ -880,6 +878,8 @@ std::optional<Service::Batched> Service::batch_locked(const Job& first) {
         const auto it = jobs_.find(rg.blocks[i].job);
         if (it == jobs_.end()) return nullptr;
         Job& m = it->second;
+        const auto users = job_ranges_.find(m.id);
+        if (users != job_ranges_.end() && (users->second.size() != 1 || !users->second.contains(rg.id))) return nullptr;
         return m.kind == "leaf" && m.state == "queued" && m.range == rg.id && m.prover == first.prover && m.members.empty() ? &m : nullptr;
     };
     size_t at = first.to - rg.first;
@@ -1153,6 +1153,18 @@ std::optional<Service::PreExec> Service::batch_pre_executed(const Job& j) {
         if (const auto it = pre_.find(m); it != pre_.end()) got.push_back(it->second);
     for (const auto& m : j.members) pre_.erase(m);
     if (got.size() != j.members.size()) return std::nullopt;
+    {
+        std::lock_guard lock(mu_);
+        const auto rit = ranges_.find(j.range);
+        if (rit == ranges_.end()) return std::nullopt;
+        for (size_t i = 0; i < got.size(); ++i) {
+            const auto mj = jobs_.find(j.members[i]);
+            const auto dec = decode(got[i].stream, j.chain_id);
+            const Range& rg = rit->second;
+            if (mj == jobs_.end() || !dec || mj->second.to < rg.first || mj->second.to >= rg.first + rg.size) return std::nullopt;
+            if (to_hex(dec->terminal.hash) != rg.blocks[mj->second.to - rg.first].hash) return std::nullopt;
+        }
+    }
     Slots acc = to_slots(got.front().stream);
     PreExec out;
     out.steps = got.front().steps;
@@ -1412,8 +1424,8 @@ HttpResponse Service::health() {
               {"rangeJobs",
                {{"retain", o_.range_retain}, {"retainGb", o_.range_retain_bytes >> 30}, {"clientTtlS", o_.range_client_ttl_s},
                 {"verifyThreads", o_.range_verify_threads}, {"maxSize", kMaxRangeSize}, {"ranges", ranges},
-                {"maxBlocksPerProof", o_.max_blocks}, {"batching", o_.batch_adaptive ? "adaptive" : "fixed"},
-                {"batchSteps", o_.batch_steps}}}};
+                {"maxBlocksPerProof", o_.max_blocks}, {"guestMaxBlocks", kGuestMaxBlocks},
+                {"batching", o_.batch_adaptive ? "adaptive" : "fixed"}, {"batchSteps", o_.batch_steps}}}};
     const std::string want = expected_zisk_version(o_.base);
     if (provers_.contains("zisk") && normalize_version(detected) != normalize_version(want))
         h["warning"] = "detected ZisK " + detected + " differs from the expected " + want;
@@ -2035,7 +2047,7 @@ bool Service::advance_range_once(Range& r) {
     }
     for (auto it = r.fold_jobs.begin(); it != r.fold_jobs.end();)
         it = it->second.empty() ? r.fold_jobs.erase(it) : std::next(it);
-    const bool complete = plan.root != RangePlanNode::kNone;
+    const bool complete = plan.size > 0 && plan.root != RangePlanNode::kNone;
     if (!complete) all_ok = false;
     const std::string root = complete ? node_job(plan.root) : std::string();
     if (r.wrap.empty()) {
