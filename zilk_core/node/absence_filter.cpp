@@ -28,6 +28,11 @@ void AbsenceFilter::note_false_negative(const char* kind, const evmc::address& a
                 silkworm::to_hex(ByteView{slot.bytes, 32}) + "\"}}");
 }
 
+void AbsenceFilter::enqueue_check_(Kind k, const evmc::address& a, const evmc::bytes32& w) const noexcept {
+    std::lock_guard lk{chk_mu_};
+    if (chk_q_.size() < kCheckQueueMax) chk_q_.push_back(Check{k, a, w});
+}
+
 // ---- build ---------------------------------------------------------------
 
 bool AbsenceFilter::begin_build(const HostDb& db) noexcept {
@@ -148,6 +153,54 @@ size_t AbsenceFilter::build_step(const HostDb& db) noexcept {
         }
     }
     rows_done_.fetch_add(n, std::memory_order_relaxed);
+    return n;
+}
+
+size_t AbsenceFilter::run_checks(const HostDb& db) noexcept {
+    std::vector<Check> q;
+    {
+        std::lock_guard lk{chk_mu_};
+        q.swap(chk_q_);
+    }
+    if (q.empty() || state() != State::kReady) return 0;
+    auto t = db.begin_read();
+    if (!t) return 0;  // a dropped sample, not a wrong answer
+    size_t n = 0;
+    for (const Check& c : q) {
+        bool found = false;
+        uint64_t key = 0;
+        const char* kind = "account";
+        if (c.kind == Kind::kAccount) {
+            MDBX_val k = key_val_(c.addr), v{};
+            found = mdbx_get(t->raw(), db.account_dbi(), &k, &v) == MDBX_SUCCESS;
+            key = key_account(c.addr);
+        } else if (c.kind == Kind::kSlot) {
+            kind = "slot";
+            MDBX_cursor* cur = nullptr;
+            if (mdbx_cursor_open(t->raw(), db.storage_dbi(), &cur) != MDBX_SUCCESS) break;
+            MDBX_val k = key_val_(c.addr), d = key_val_(c.word);
+            found = mdbx_cursor_get(cur, &k, &d, MDBX_GET_BOTH_RANGE) == MDBX_SUCCESS && d.iov_len >= 32 &&
+                    std::memcmp(d.iov_base, c.word.bytes, 32) == 0;
+            mdbx_cursor_close(cur);
+            key = key_slot(c.addr, c.word);
+        } else {
+            kind = "code";
+            MDBX_val k = key_val_(c.word), v{};
+            found = mdbx_get(t->raw(), db.code_dbi(), &k, &v) == MDBX_SUCCESS;
+            key = key_code(c.word);
+        }
+        ++n;
+        chk_.fetch_add(1, std::memory_order_relaxed);
+        // A row committed after the answer had its bits set first: it re-probes "maybe".
+        if (found && !probe_(key)) {
+            bad_.fetch_add(1, std::memory_order_relaxed);
+            state_.store(State::kOff, std::memory_order_release);
+            sys_println(std::string{"{\"absent_filter\":\"false_negative\",\"kind\":\""} + kind + "\",\"addr\":\"" +
+                        silkworm::to_hex(ByteView{c.addr.bytes, sizeof c.addr.bytes}) + "\",\"word\":\"" +
+                        silkworm::to_hex(ByteView{c.word.bytes, 32}) + "\",\"filter\":\"off\"}");
+            break;
+        }
+    }
     return n;
 }
 

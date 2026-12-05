@@ -659,6 +659,7 @@ void BlockPipeline::absent_loop_(const std::filesystem::path& file) noexcept {
         // Ready: the sampled checks, and a fresh file every kPersistEveryBlocks heads
         // so a start can replay the gap from the undo journal (retention is larger).
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        (void)absent_->run_checks(db_);
         const auto now = std::chrono::steady_clock::now();
         if (now < next_save || absent_stop_.load(std::memory_order_relaxed)) continue;
         next_save = now + std::chrono::seconds(30);
@@ -694,7 +695,7 @@ std::string BlockPipeline::absent_json() const {
     const AbsenceFilter::Counters c = absent_->counters();
     const AbsenceFilter::State st = absent_->state();
     std::string s = std::string{",\"absent\":{\"probes\":"} + std::to_string(c.probes) +
-                    ",\"hit\":" + std::to_string(c.absent) + ",\"bad\":" + std::to_string(c.bad) +
+                    ",\"hit\":" + std::to_string(c.absent) + ",\"bad\":" + std::to_string(c.bad) + ",\"chk\":" + std::to_string(c.chk) +
                     ",\"gib\":" + std::to_string(absent_->gib()) + ",\"state\":\"";
     switch (st) {
         case AbsenceFilter::State::kOff: s += "off"; break;

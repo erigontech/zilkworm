@@ -33,12 +33,16 @@ class AbsenceFilter {
     enum class State : uint8_t { kOff, kBuilding, kReady };
 
     struct Counters {
-        uint64_t probes{0}, absent{0}, bad{0};
+        uint64_t probes{0}, absent{0}, bad{0}, chk{0};
     };
     Counters counters() const noexcept {
         return {probes_.load(std::memory_order_relaxed), absent_.load(std::memory_order_relaxed),
-                bad_.load(std::memory_order_relaxed)};
+                bad_.load(std::memory_order_relaxed), chk_.load(std::memory_order_relaxed)};
     }
+    enum class Kind : uint8_t { kAccount, kSlot, kCode };
+    //! on mode: 1 in kCheckEvery "absent" answers is queued for run_checks.
+    static constexpr uint64_t kCheckEvery = 1024;
+    static constexpr size_t kCheckQueueMax = 256;
 
     explicit AbsenceFilter(Mode mode) noexcept : mode_(mode) {}
     ~AbsenceFilter();
@@ -86,6 +90,14 @@ class AbsenceFilter {
     //! --absent-filter verify: the mdbx read that followed an "absent" found a
     //! row. One loud line, counted; the read's result stands (never a wrong answer).
     void note_false_negative(const char* kind, const evmc::address& a, const evmc::bytes32& slot) const noexcept;
+    //! on mode, after an "absent" answer: `w` = the slot (kSlot) or the code hash (kCode).
+    void sample_absent(Kind k, const evmc::address& a, const evmc::bytes32& w) const noexcept {
+        if ((on_absent_.fetch_add(1, std::memory_order_relaxed) & (kCheckEvery - 1)) == 0) enqueue_check_(k, a, w);
+    }
+    //! Reads the queued samples from mdbx (one read txn, the caller's thread). A row
+    //! found whose key still probes absent = a false negative: one loud line, state
+    //! -> kOff for the process. Returns the samples checked.
+    size_t run_checks(const HostDb& db) noexcept;
 
     // ---- inserts (commit path; before the row is visible; never removed) ----
     void insert_account(const evmc::address& a) const noexcept { insert_(key_account(a)); }
@@ -203,7 +215,15 @@ class AbsenceFilter {
     Scan scan_;
     std::atomic<uint64_t> rows_done_{0}, rows_total_{0};
     mutable std::atomic<uint64_t> saved_height_{0};
-    mutable std::atomic<uint64_t> probes_{0}, absent_{0}, bad_{0};
+    mutable std::atomic<uint64_t> probes_{0}, absent_{0}, bad_{0}, chk_{0}, on_absent_{0};
+    struct Check {
+        Kind kind;
+        evmc::address addr;
+        evmc::bytes32 word;
+    };
+    void enqueue_check_(Kind k, const evmc::address& a, const evmc::bytes32& w) const noexcept;
+    mutable std::mutex chk_mu_;
+    mutable std::vector<Check> chk_q_;
 };
 
 }  // namespace zilkworm::host
