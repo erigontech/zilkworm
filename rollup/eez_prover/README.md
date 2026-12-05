@@ -26,6 +26,18 @@ ancestor, advances the epoch), Cancel (retires the session, closes the stream) a
 blob-only settlement return `Rejected(UNIMPLEMENTED)` without changing progress. A blob carrier with
 calldata is FAILED_PRECONDITION, which is what the Rollup0 vectors expect.
 
+## Limits
+
+| Flag | Default | Basis |
+|---|---|---|
+| `--max-request-blocks` | 64 | guest block cap |
+| `--max-request-bytes` | 512 MiB | unproved suffix; 64 blocks at about 8 MiB, no Rollup0 mainnet-size witness exists yet, devnet blocks are about 15 KiB |
+| `--max-request-witness-items` | 2,000,000 | about 30k trie nodes, codes and keys per block |
+| `--max-message-bytes` | 64 MiB | one block's witness with headroom (was 256 MiB) |
+
+Quota counters are kept incrementally and rebuilt on Rewind and Finalize. Sessions keep only each block's RLP hash,
+not its RLP; the real backend drops stored blocks at or below a promoted anchor.
+
 ## Getting grpc without sudo
 
 No system grpc++. The user's conan cache already holds static grpc 1.67.1 and protobuf 5.27.0

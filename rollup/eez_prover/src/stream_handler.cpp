@@ -35,6 +35,8 @@ std::string new_session_id() {
   return id;
 }
 
+Hash rlp_hash(const std::string& rlp) { return keccak256(reinterpret_cast<const uint8_t*>(rlp.data()), rlp.size()); }
+
 uint64_t witness_items(const prove::v1::ExecutionWitness& w) {
   return static_cast<uint64_t>(w.state_size()) + w.codes_size() + w.keys_size() + w.headers_size();
 }
@@ -186,6 +188,7 @@ Reply StreamHandler::on_rewind(const ClientFrame& f) {
   s.blocks.resize(keep);
   s.backend->rewind(s.tip_number());
   s.proved_upto = std::min(s.proved_upto, s.tip_number());
+  s.recompute_quota();
   s.epoch += 1;
   epoch_ = s.epoch;
   return ready(f);
@@ -238,7 +241,7 @@ Reply StreamHandler::on_block(const ClientFrame& f) {
   if (n <= S.anchor.number) return reject(f, kFailedPrecondition, "block is not above the anchor", true);
   if (n <= S.tip_number()) {
     const SessionEntry& e = S.blocks[n - S.anchor.number - 1];
-    if (e.hash != hash || e.parent_hash != parent || e.rlp != d.rlp())
+    if (e.hash != hash || e.parent_hash != parent || e.rlp_hash != rlp_hash(d.rlp()))
       return reject(f, kInvalidArgument, "contradicts the validated block", true);
     Reply r;  // exact duplicate is idempotent
     r.frame.set_session_id(S.id);
@@ -269,16 +272,9 @@ Reply StreamHandler::on_block(const ClientFrame& f) {
 
   const uint64_t items = witness_items(w);
   const uint64_t bytes = d.ByteSizeLong();
-  uint64_t used_blocks = 0, used_bytes = 0, used_items = 0;
-  for (const auto& e : S.blocks)
-    if (e.number > S.proved_upto) {
-      used_blocks += 1;
-      used_bytes += e.bytes;
-      used_items += e.items;
-    }
-  if ((cfg_.max_request_blocks && used_blocks + 1 > cfg_.max_request_blocks) ||
-      (cfg_.max_request_bytes && used_bytes + bytes > cfg_.max_request_bytes) ||
-      (cfg_.max_request_witness_items && used_items + items > cfg_.max_request_witness_items))
+  if ((cfg_.max_request_blocks && S.used_blocks + 1 > cfg_.max_request_blocks) ||
+      (cfg_.max_request_bytes && S.used_bytes + bytes > cfg_.max_request_bytes) ||
+      (cfg_.max_request_witness_items && S.used_items + items > cfg_.max_request_witness_items))
     return reject(f, kResourceExhausted, "session quota exceeded", true);
 
   BlockInput in;
@@ -291,7 +287,10 @@ Reply StreamHandler::on_block(const ClientFrame& f) {
   BlockOutcome out = S.backend->add_block(in);
   if (!out.status.ok()) return reject(f, out.status.code, out.status.message, true);
 
-  S.blocks.push_back({n, hash, parent, out.post_state_root, d.rlp(), bytes, items});
+  S.blocks.push_back({n, hash, parent, out.post_state_root, rlp_hash(d.rlp()), bytes, items});
+  S.used_blocks += 1;
+  S.used_bytes += bytes;
+  S.used_items += items;
   Reply r;
   r.frame.set_session_id(S.id);
   r.frame.set_request_id(f.request_id());
@@ -358,6 +357,7 @@ Reply StreamHandler::on_finalize(const ClientFrame& f) {
     S.anchor = in.parent;
     S.backend->promote_anchor(in.parent.number);
   }
+  S.recompute_quota();
   Reply r;
   r.close_stream = true;
   r.frame.set_session_id(S.id);

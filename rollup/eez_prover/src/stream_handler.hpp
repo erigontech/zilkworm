@@ -12,9 +12,9 @@ namespace eez {
 
 struct ServerConfig {
   uint64_t rollup_id = 1;
-  uint64_t max_request_blocks = 0;         // 0 = unlimited; counted over a session's unproved suffix
-  uint64_t max_request_bytes = 0;          // sum of BlockWitness sizes over the unproved suffix
-  uint64_t max_request_witness_items = 0;  // state+codes+keys+headers entries over the unproved suffix
+  uint64_t max_request_blocks = 64;        // guest block cap; 0 = unlimited; counted over a session's unproved suffix
+  uint64_t max_request_bytes = 512ull << 20;  // sum of BlockWitness sizes over the unproved suffix
+  uint64_t max_request_witness_items = 2000000;  // state+codes+keys+headers entries over the unproved suffix
   size_t max_sessions = 64;                // retained sessions
   size_t max_reply_bytes = 64 * 1024;      // Composer decoding limit for a ServerFrame
 };
@@ -27,7 +27,7 @@ struct Reply {
 struct SessionEntry {
   uint64_t number;
   Hash hash, parent_hash, post_state_root;
-  std::string rlp;
+  Hash rlp_hash;  // the RLP itself is not retained
   uint64_t bytes, items;
 };
 
@@ -40,6 +40,17 @@ struct Session {
   SessionAnchor anchor;
   std::vector<SessionEntry> blocks;  // blocks[i].number == anchor.number + 1 + i
   uint64_t proved_upto = 0;          // blocks up to this number are covered by a Proof
+  uint64_t used_blocks = 0, used_bytes = 0, used_items = 0;  // unproved suffix, kept incrementally
+
+  void recompute_quota() {
+    used_blocks = used_bytes = used_items = 0;
+    for (const auto& e : blocks)
+      if (e.number > proved_upto) {
+        used_blocks += 1;
+        used_bytes += e.bytes;
+        used_items += e.items;
+      }
+  }
   std::unique_ptr<SessionBackend> backend;
 
   uint64_t tip_number() const { return anchor.number + blocks.size(); }

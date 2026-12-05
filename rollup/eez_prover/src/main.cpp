@@ -37,7 +37,7 @@ int main(int argc, char** argv) {
     return std::getenv(n.c_str());
   };
   std::string listen = "127.0.0.1:50061", oracle, raw_vkey;
-  size_t max_message = 256u << 20;
+  size_t max_message = 64u << 20;
   for (const char* f : {"--listen", "--oracle", "--backend", "--eez-input", "--ziskemu", "--elf", "--chain-config",
                         "--work-dir", "--l1-chain-id", "--registry", "--raw-vkey", "--proof-producer", "--mock-program-vk",
                         "--mock-root-c", "--prover-url"}) {
