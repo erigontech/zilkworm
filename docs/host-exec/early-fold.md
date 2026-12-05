@@ -27,4 +27,24 @@ Safe because:
 
 Meters (`us.parts`, only with the flag on): `early_fold_mode`, `_started`, `_used`, `_redone` (= started - used), `_late`, `_hook_us` (engine thread in the tap, `_snap_us` of it copying), `_work_us` (fold wall of used folds), `_wait_us` (check waiting for a running fold), `_writers` (accounts with storage writes in the loop), `_unknown` / `_unknown_begin` (txs with no published capture at the loop's end / begin), `_pf_skip` (slot jobs the prefetch left out: their account's early fold has read the paths).
 
+## --fold-parts <on|off|random> (default off)
+
+A fold of >= 64 written slots (`kFoldPartsMinSlots`, pre-root not empty) runs as parts: one per first nibble of keccak(key) with an update.
+
+| step | who |
+|---|---|
+| split (`FoldSlots::split`, one keccak a row) -> parts to the queue front, largest first | first fold thread to pop the account |
+| `EarlyFoldWorker::run_part`: fold the part's rows over the whole pre-root | fold threads |
+| `take_parts`: steal each queued part and run it here (`EarlyFoldWorker` over the engine's backend), then wait for the running ones | engine thread |
+| `combine_parts`: root = pre-root with each part's slot; rows; counters | engine thread |
+
+Equal to the serial fold because:
+- run n's walk in the serial fold = the part's walk (a run reads/writes only lines below its slot of the root; positions are offsets).
+- the serial seek from run n into run n+1 has lcp 0, so it is a function of run n: the part makes it (`GridMPT::set_part_mark`, any key of another nibble), then `NodeSink::mark()`. Last part: no seek.
+- rows: before mark (`RunSink` -> fork), part after part; after mark (closing loop, held in order), last part first; then the root, once, if a part changed it.
+- deletes: children only leave the root; final children >= 2 -> >= 2 all along -> no fold collapsed the root. Final < 2, a part whose own root collapsed, a part slot other than its own moved, an unclean part (missing node, hash fallback, stale position) -> nothing used, the check folds the account serially.
+- counters: path checks and hits are the parts' sums less (parts - 1) (each part read and folded the root once).
+
+Meters: `fold_parts` (the block's arm), `fold_parts_n` (parts of the folds taken), `fold_parts_engine` (of them run by the engine thread). Tests: `[fold-parts]` (fold_parts_test.cpp: random tries 3..3000 slots, changes/inserts/deletes/absence claims, serial vs parted root, rows and unlinks in order, counters, node set read), `[early-fold][fold]` pipeline pair in flat_cache_test.
+
 Tests: `[early-fold]` (flat_cache_test: flag on/off pair, `first_write` hook makes every later write unpredicted, wrong-root probe), `[root-writes-only]` (chain_replay_test: random blocks, early folds from `FoldSlots` vs the serial fold, row for row).

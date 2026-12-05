@@ -5246,6 +5246,78 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the check's wait names the f
     CHECK(b.us.early_fold_started >= b.us.early_fold_awaited);
 }
 
+// --fold-parts: an early fold of >= 64 slots runs as parts; same blocks as without. `delay`: fold threads slow, so the engine runs parts.
+TEST_CASE("BlockPipeline with --fold-parts: large early folds run as parts and end as the whole ones",
+          "[node][flatcache][pipeline][early-fold][fold]") {
+    const uint32_t delay = GENERATE(0u, 20'000u);
+    CAPTURE(delay);
+    const FoldThreads fold_threads{4};
+    const Signer creator{21};
+    const Signer callers[]{Signer{31}, Signer{32}, Signer{33}, Signer{34}, Signer{35}, Signer{36}};
+    const evmc::address contract = silkworm::create_address(creator.address, 0);
+    auto tune_off = [](BlockPipeline::Config& pc) { pc.ancestor_cache = false; pc.early_storage_fold = true; };
+    TxRig off{"parts_off", kAmple, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true, tune_off};
+    TxRig on{"parts_on", kAmple, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
+             [&](BlockPipeline::Config& pc) { tune_off(pc); pc.fold_parts = true; }};
+    if (delay == 0) {
+        on.hooks.early_fold_settle = true;
+    } else {
+        on.hooks.early_fold_delay_us = delay;
+    }
+    uint64_t number = 1;
+    uint64_t nonce[6]{};
+    auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs,
+                   const std::vector<uint64_t>& used) {
+        const auto parent = off.header(number);
+        REQUIRE(parent == on.header(number));
+        const auto probe = off.pipe->execute(make_gas_block(parent, w, txs, used, evmc::bytes32{}));
+        INFO("probe: " << probe.validation_error);
+        REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+        const auto a = off.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root));
+        REQUIRE(a.status == BlockPipeline::Outcome::Status::kValid);
+        REQUIRE(off.pipe->sync());
+        auto b = on.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root));
+        INFO("block " << number + 1 << ": " << b.validation_error);
+        REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
+        REQUIRE(on.pipe->sync());
+        ++number;
+        CHECK(b.state_root == a.state_root);
+        CHECK(on.header(number) == off.header(number));
+        CHECK(on.witness(number) == off.witness(number));
+        CHECK(b.witness_bytes == a.witness_bytes);
+        CHECK(b.us.early_fold_used + b.us.early_fold_redone == b.us.early_fold_started);
+        CHECK(a.us.fold_parts_n == 0);
+        CHECK_FALSE(a.fold_parts_arm.has_value());
+        return b;
+    };
+    // Slots [first, first + n) of the contract, one fresh slot a transaction.
+    auto sets = [&](uint8_t first, uint8_t n) {
+        std::vector<silkworm::Transaction> txs;
+        for (uint8_t i = 0; i < n; ++i) txs.push_back(call_tx(callers[i % 6], nonce[i % 6]++, contract, static_cast<uint8_t>(first + i)));
+        return txs;
+    };
+    std::vector<silkworm::Withdrawal> fund;
+    uint64_t wi = 0;
+    fund.push_back({wi++, 1, creator.address, 100'000'000});
+    for (const auto& c : callers) fund.push_back({wi++, 1, c.address, 100'000'000});
+    run(fund, {}, {});
+    run({}, {create_tx(creator, 0, kInit)}, {kCreateGas});
+    // An empty storage root: no split.
+    const auto first = run({}, sets(1, 80), std::vector<uint64_t>(80, kSetGas));
+    CHECK(first.us.fold_parts_n == 0);
+    REQUIRE(first.fold_parts_arm.has_value());
+    CHECK(*first.fold_parts_arm);
+    // 90 inserts over 80 slots: the fold runs as parts.
+    const auto second = run({}, sets(81, 90), std::vector<uint64_t>(90, kSetGas));
+    INFO("parts " << second.us.fold_parts_n << " engine " << second.us.fold_parts_engine << " used " << second.us.early_fold_used
+                  << " started " << second.us.early_fold_started);
+    CHECK(second.us.fold_parts_n >= 2);
+    CHECK(second.us.early_fold_used >= 1);
+    CHECK(second.us.fold_parts_engine <= second.us.fold_parts_n);
+    if (delay == 0) CHECK(second.us.fold_parts_engine == 0);  // settled: every part was run by a fold thread
+    else CHECK(second.us.fold_parts_engine >= 1);
+}
+
 TEST_CASE("The VALID line carries the account fold's and the deferred witness's figures after the witness's, us, majflt and io still last",
           "[node][flatcache][pipeline][engine][account-fold]") {
     const FoldThreads fold_threads{4};

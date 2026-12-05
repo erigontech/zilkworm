@@ -26,6 +26,7 @@ inline constexpr uint64_t kNoteAfterSalt = 0x7d4c91ba2f6e8a53ull;
 inline constexpr uint64_t kMap3AsyncSalt = 0x7f4a7c159e3779b9ull;
 inline constexpr uint64_t kFedDeferSalt = 0x2545f4914f6cdd1dull;
 inline constexpr uint64_t kFixedOffSalt = 0x9fb21c651e98df25ull;
+inline constexpr uint64_t kFoldPartsSalt = 0x9b05688c2b3e6c1full;
 
 //! --respec-late-sweep random: the block's arm (1 = sweep kept going).
 inline bool late_sweep_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kLateSweepSalt) & 1) != 0; }
@@ -35,6 +36,8 @@ inline bool map3_async_arm(uint64_t block_number) noexcept { return (splitmix64(
 inline bool fed_defer_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kFedDeferSalt) & 1) != 0; }
 //! --fixed-off-path random: the block's arm (1 = parked commit worker, recorders swapped).
 inline bool fixed_off_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kFixedOffSalt) & 1) != 0; }
+//! --fold-parts random: the block's arm (1 = large early folds run as parts).
+inline bool fold_parts_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kFoldPartsSalt) & 1) != 0; }
 //! --spec-race-serial random: the block's arm (1 = the pass races).
 inline bool serial_race_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kSerialRaceSalt) & 1) != 0;

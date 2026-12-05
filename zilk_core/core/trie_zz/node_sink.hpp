@@ -43,6 +43,10 @@ struct NodeSink {
     //! (unit 02 §2.4, unit 04 I-10).
     virtual void unlink(const evmc::bytes32& old_hash) = 0;
 
+    //! --fold-parts: the fold of one run has made the rows the serial walk makes before the next run
+    //! (GridMPT::set_part_mark); the rest are the closing loop's.
+    virtual void mark() {}
+
     //! For a fold that runs on another thread (RootChecker, --parallel-folds): a sink
     //! of the same kind that collects privately, or null when this kind cannot, and
     //! the fold then stays on the calling thread. A fork is used by one thread at a

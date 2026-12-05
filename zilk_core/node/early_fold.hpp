@@ -47,6 +47,8 @@ struct EarlyFoldMeters {
     //! await_slots the largest awaited fold's slots, await_work_us that fold's own wall, await_busy the
     //! fold threads busy at the first wait.
     uint32_t awaited{0}, await_slots{0}, await_work_us{0}, await_busy{0};
+    uint32_t parts_n{0};       //!< --fold-parts: parts of the folds taken
+    uint32_t parts_engine{0};  //!< ...that the engine thread ran (no thread had begun them)
 };
 
 //! A fold thread's node source: the block's own view, over the block's node cache (read under its locks). Null: no snapshot.
@@ -63,15 +65,22 @@ class EarlyFoldSet {
         std::atomic<uint8_t> state{kQueued};
         bool clean{false};  //!< written before `state` is kDone
         ::silkworm::cmd::state_transition::EarlyResult result;
+        bool split{false};         //!< --fold-parts: a thread splits it into parts (or folds it whole if it cannot)
+        int8_t nib{-1};            //!< a part's nibble; -1: a whole fold
+        bool last{false};          //!< the part of the highest nibble
+        std::vector<Task*> parts;  //!< written before `state` is kDone; empty: folded whole
+        ::silkworm::cmd::state_transition::PartResult part;  //!< a part's, valid if `clean`
     };
 
     EarlyFoldSet(OpenBackend open, ::zilkworm::NodeSink* sink, uint32_t delay_us, int engine_cpu)
         : open_{std::move(open)}, sink_{sink}, delay_us_{delay_us}, engine_cpu_{engine_cpu} {}
 
     //! Engine thread; the task lives as long as the set.
-    Task* submit(::silkworm::cmd::state_transition::FoldSlots&& slots);
+    Task* submit(::silkworm::cmd::state_transition::FoldSlots&& slots, bool split = false);
     //! Engine thread: takes a queued task back; false if a thread has begun it.
     bool steal(Task& t) noexcept;
+    //! Engine thread: takes back the queued parts of a task already split.
+    void steal_parts(Task& t) noexcept;
     //! Engine thread: waits until a running task is done.
     void wait_done(Task& t) noexcept;
     //! Fold threads with a task popped and not done, now (the take's wait meter).
@@ -84,6 +93,7 @@ class EarlyFoldSet {
     void work() noexcept;
 
   private:
+    bool split(Task& t);
     const OpenBackend open_;
     ::zilkworm::NodeSink* const sink_;
     const uint32_t delay_us_;
@@ -122,6 +132,8 @@ class EarlyFolds final : public ::silkworm::AppliedObserver, public ::silkworm::
         uint32_t delay_us{0};     //!< tests: a fold thread waits this long before each fold
         int engine_cpu{-1};       //!< the fold threads stay off it
         bool wrong_root{false};   //!< tests: every fold taken names a wrong root
+        bool parts{false};        //!< --fold-parts: folds of >= kFoldPartsMinSlots slots run as parts
+        const ::zilkworm::HostBackend* engine_backend{nullptr};  //!< the engine's, for the parts it runs; null: it runs none
     };
     explicit EarlyFolds(Env env);
     ~EarlyFolds() override { end(); }
@@ -172,6 +184,7 @@ class EarlyFolds final : public ::silkworm::AppliedObserver, public ::silkworm::
     void scan_capture(uint32_t i, const ::silkworm::TxCapture& c);
     void start(Acct& a);
     void requeue_waiting(int32_t t);
+    std::unique_ptr<::silkworm::cmd::state_transition::EarlyResult> take_parts(EarlyFoldSet::Task& whole) noexcept;
 
     Env env_;
     std::shared_ptr<EarlyFoldSet> set_;
@@ -186,6 +199,7 @@ class EarlyFolds final : public ::silkworm::AppliedObserver, public ::silkworm::
     bool began_{false}, ended_{false}, loop_done_{false}, seeded_{false};
     EarlyFoldMeters meters_;
     uint64_t hook_ns_{0}, snap_ns_{0};
+    std::unique_ptr<::silkworm::cmd::state_transition::EarlyFoldWorker> engine_wk_;  //!< made at the first part the engine runs
 };
 
 }  // namespace zilkworm::host

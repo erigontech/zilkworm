@@ -274,6 +274,7 @@ if(BUILD_TESTING)
       zilk_core/node/host_differential_test.cpp
       zilk_core/node/chain_replay_test.cpp
       zilk_core/node/account_fold_test.cpp
+      zilk_core/node/fold_parts_test.cpp
       zilk_core/node/trie_builder_test.cpp
       zilk_core/node/external_sort_test.cpp
       zilk_core/node/reorg_test.cpp

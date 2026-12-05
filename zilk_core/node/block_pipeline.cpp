@@ -46,6 +46,7 @@
 #include <zilk_core/node/slot_track.hpp>
 #include <zilk_core/node/index_trie.hpp>
 #include <zilk_core/node/np_scan.hpp>
+#include <zilk_core/node/arm_draw.hpp>
 #include <zilk_core/node/early_fold.hpp>
 #include <zilk_core/node/pipeline_util.hpp>  // leave_engine_cpu, the major-fault readers, lower_io_priority
 #include <zilk_core/node/db_trace.hpp>
@@ -1717,12 +1718,14 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             if (early_pool_ && fold_threads_now > 0 && reuse_table && early_rwo && state.host_backed() &&
                 sink_.fork() != nullptr) {
                 const TestHooks* const eth = cfg_.test_hooks;
+                const bool parts = cfg_.fold_parts_random ? fold_parts_arm(block.header.number) : cfg_.fold_parts;
+                if (cfg_.fold_parts || cfg_.fold_parts_random) out.fold_parts_arm = parts;
                 early.emplace(EarlyFolds::Env{
                     *early_pool_,
                     [this, &node_cache, on_overlay = plan.on_overlay()] { return open_early_backend(db_, on_overlay, node_cache); },
                     state, *reuse_table, block.transactions.size(), &sink_,
                     eth != nullptr && eth->early_fold_first_write, eth != nullptr ? eth->early_fold_delay_us : 0u,
-                    cfg_.engine_cpu, eth != nullptr && eth->early_fold_wrong_root});
+                    cfg_.engine_cpu, eth != nullptr && eth->early_fold_wrong_root, parts, &backend});
                 early->begin();
                 chain.set_applied_observer(&*early);
                 out.us.early_fold_mode = 1;
@@ -2399,6 +2402,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             u.early_fold_await_slots = em.await_slots;
             u.early_fold_await_work_us = em.await_work_us;
             u.early_fold_await_busy = em.await_busy;
+            u.fold_parts_n = em.parts_n;
+            u.fold_parts_engine = em.parts_engine;
         }
         if (root_writes_only) {
             // What the pre-reply fold read: position-served node reads, the

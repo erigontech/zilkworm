@@ -567,6 +567,13 @@ void usage() {
         "                         folds that account as before. default on; needs\n"
         "                         --parallel-folds, --reuse and --root-writes-only (an\n"
         "                         early_fold member on the VALID line)\n"
+        "  --fold-parts <on|off|random>\n"
+        "                         an early storage fold of >= 64 written slots runs as up to\n"
+        "                         16 parts (top nibble of the hashed key) on the fold threads;\n"
+        "                         the engine runs any part no thread has begun, then combines\n"
+        "                         (default off; needs --early-storage-fold). random: per block\n"
+        "                         (a hash of its number). VALID line: fold_parts 0/1,\n"
+        "                         fold_parts_n, fold_parts_engine\n"
         "  --prewarm-threads <n>  speculatively execute the block's transactions on\n"
         "                         <n> threads first, to pull its read set into\n"
         "                         memory (default 64; 0 = off)\n"
@@ -981,6 +988,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool root_writes_only_given = false;
     bool early_storage_fold = node_defaults::kEarlyStorageFold;     // --early-storage-fold: storage folds start under the serial pass
     bool early_fold_given = false;
+    bool fold_parts = false, fold_parts_random = false, fold_parts_given = false;  // --fold-parts
     size_t flat_cache_mb = 8192;
     bool flat_cache_mb_given = false;
     bool cache_write_through = false;        // --cache-write-through: rows and nodes in at VALID, not at the commit
@@ -1135,6 +1143,13 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (v == "off") early_storage_fold = false;
             else if (v == "on") early_storage_fold = true;
             else { std::fprintf(stderr, "--early-storage-fold: on or off\n"); return 2; }
+        }
+        else if (a == "--fold-parts") {
+            const auto k = parse_knob(next("--fold-parts"), /*allow_random=*/true);
+            if (!k) { std::fprintf(stderr, "--fold-parts: on, off or random\n"); return 2; }
+            fold_parts = *k == Knob::On;
+            fold_parts_random = *k == Knob::Random;
+            fold_parts_given = true;
         }
         else if (a == "--node-cache-mb") {
             // In MiB, and shifted into bytes below: past this the shift wraps.
@@ -1768,6 +1783,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else warn("--early-storage-fold has no effect without --parallel-folds, --reuse and --root-writes-only (with the "
              "deferred witness): early_fold_mode 2 on the VALID line");
     }
+    if (fold_parts_given && (fold_parts || fold_parts_random) && !early_storage_fold) {
+        warn("--fold-parts has no effect without --early-storage-fold");
+    }
     if (catchup_commit_batch == 0) {
         // The point of the mode is a store nothing touches. A range apply or a
         // per-block catch-up would write it behind the pipeline's back -- the
@@ -2011,6 +2029,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.witness_defer = witness_defer;
     pc.root_writes_only = root_writes_only;
     pc.early_storage_fold = early_storage_fold;
+    pc.fold_parts = fold_parts;
+    pc.fold_parts_random = fold_parts_random;
     pc.catchup_commit_batch = catchup_commit_batch;
     // The auto shape is the node's own choice: the bare line's default, an
     // 'auto' on the batch flag, or 'auto' on the mem-gb flag alone (which

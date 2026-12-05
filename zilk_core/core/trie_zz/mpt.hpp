@@ -476,6 +476,7 @@ class GridMPT {
     // every setter are, and the guest's read-only calc_root takes the no-sink paths below.
 #ifdef HOST_EXEC
     bool root_row_bound_{false};
+    bool part_mark_{false}, part_seek_{false};  //!< set_part_mark
 #endif
     // Set by the constructor and reset(): prev_root_ is looked up and unfolded by calc_root_impl(), which knows
     // the first slot of the root its updates change, so that the lookup saves the right keccak state of the root.
@@ -722,6 +723,9 @@ class GridMPT {
     }
 
     void set_node_sink(NodeSink* s) noexcept { node_sink_ = s; }
+    //! --fold-parts: after the walk of updates of one first nibble, `seek` (not the last run) makes the serial walk's seek
+    //! into the next run, then the sink is told mark(). Kept across reset().
+    void set_part_mark(bool on, bool seek) noexcept { part_mark_ = on; part_seek_ = seek; }
     NodeSink* node_sink() const noexcept { return node_sink_; }
 
     //! Names the trie being folded, for diagnostics only ("account", or an

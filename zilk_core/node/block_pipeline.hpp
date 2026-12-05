@@ -517,6 +517,9 @@ class BlockPipeline {
         bool early_storage_fold{false};
         //! The early-fold threads (not a flag of the node).
         unsigned early_fold_threads{3};
+        //! --fold-parts: an early fold of >= kFoldPartsMinSlots slots runs as 16 top-nibble parts; random: per block,
+        //! VALID line fold_parts. Wins: random over fold_parts.
+        bool fold_parts{false}, fold_parts_random{false};
         //! How much of the VALID line to print (--log-detail): true, the full line (the
         //! default, and the tests' line); false, the short one -- verdict, block,
         //! arrival/exec, gas, witness bytes, txs, the cache hit/miss and reuse totals,

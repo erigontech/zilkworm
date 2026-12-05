@@ -8,6 +8,7 @@
 #ifdef HOST_EXEC
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -401,8 +402,43 @@ bool FoldSlots::capture(const DirectState& state, const evmc::address& addr, Fol
     return true;
 }
 
+bool FoldSlots::split(const FoldSlots& in, std::vector<FoldSlots>& parts, std::vector<uint8_t>& nibs) {
+    // fold_rows's rule for a row that makes an update.
+    const bool claims = !mpt::is_zero_quick(in.storage_root) && in.storage_root != kEmptyRoot;
+    const auto updates = [claims](const Row& r) {
+        if (r.in_init) return claims || !evmc::is_zero(r.init) || (r.in_cur && !evmc::is_zero(r.cur));
+        return r.in_cur && !evmc::is_zero(r.cur);
+    };
+    std::array<uint32_t, 16> count{};
+    std::array<bool, 16> run{};
+    std::vector<uint8_t> nib_of(in.rows.size());
+    for (size_t i = 0; i < in.rows.size(); ++i) {
+        nib_of[i] = static_cast<uint8_t>(keccak_bytes32(in.rows[i].key).bytes[0] >> 4);
+        run[nib_of[i]] = run[nib_of[i]] || updates(in.rows[i]);
+    }
+    for (size_t i = 0; i < in.rows.size(); ++i) count[nib_of[i]] += run[nib_of[i]] ? 1u : 0u;
+    std::array<int, 16> at{};
+    parts.clear();
+    nibs.clear();
+    for (uint8_t n = 0; n < 16; ++n) {
+        at[n] = -1;
+        if (count[n] == 0) continue;
+        at[n] = static_cast<int>(parts.size());
+        nibs.push_back(n);
+        auto& p = parts.emplace_back();
+        p.addr = in.addr;
+        p.storage_root = in.storage_root;
+        p.rows.reserve(count[n]);
+    }
+    if (parts.size() < 2) return false;
+    for (size_t i = 0; i < in.rows.size(); ++i) {
+        if (at[nib_of[i]] >= 0) parts[static_cast<size_t>(at[nib_of[i]])].rows.push_back(in.rows[i]);
+    }
+    return true;
+}
+
 struct EarlyFoldWorker::Impl {
-    std::unique_ptr<::zilkworm::HostBackend> backend;  // outlives `wk`, which reads through it
+    std::unique_ptr<::zilkworm::HostBackend> backend;  // outlives `wk`, which reads through it; null if not owned
     Worker wk;
     std::vector<mpt::TrieNodeFlat> spill;
 };
@@ -410,6 +446,11 @@ struct EarlyFoldWorker::Impl {
 EarlyFoldWorker::EarlyFoldWorker(std::unique_ptr<::zilkworm::HostBackend> backend) : m_{std::make_unique<Impl>()} {
     m_->backend = std::move(backend);
     m_->wk.state->attach_host(*m_->backend, m_->wk.notes);
+    m_->wk.notes.set_record(false);
+}
+
+EarlyFoldWorker::EarlyFoldWorker(const ::zilkworm::HostBackend& backend) : m_{std::make_unique<Impl>()} {
+    m_->wk.state->attach_host(backend, m_->wk.notes);
     m_->wk.notes.set_record(false);
 }
 
@@ -687,6 +728,75 @@ namespace {
         Bytes child_rlp_;
     };
 
+    //! A storage part's view of the sink (--fold-parts): until mark() what the serial walk writes before the next run, to a fork of
+    //! the real sink; after it the closing loop's rows and unlinks, held in order for the combine, less the part's own root.
+    class RunSink final : public NodeSink {
+      public:
+        explicit RunSink(std::unique_ptr<NodeSink> inner) noexcept : inner_{std::move(inner)} {}
+
+        void put(const evmc::bytes32& owner, std::span<const uint8_t> path, const evmc::bytes32& hash, ByteView rlp) override {
+            if (path.size() == 1) {
+                bad_ = bad_ || marks_ != 1 || child_puts_ != 0;  // the root's child folds once, in the closing loop
+                ++child_puts_;
+                child_hash_ = hash;
+            }
+            if (marks_ == 0) {
+                if (path.empty()) bad_ = true;
+                inner_->put(owner, path, hash, rlp);
+                return;
+            }
+            if (path.empty()) return;  // the part's root, one slot of the real one
+            Op op;
+            op.owner = owner;
+            op.hash = hash;
+            op.path_len = static_cast<uint8_t>(path.size());
+            std::copy(path.begin(), path.end(), op.path.begin());
+            op.rlp.assign(rlp.begin(), rlp.end());
+            held_.push_back(std::move(op));
+        }
+
+        void unlink(const evmc::bytes32& old_hash) override {
+            if (marks_ == 0) {
+                inner_->unlink(old_hash);
+                return;
+            }
+            Op op;
+            op.unlink = true;
+            op.hash = old_hash;
+            held_.push_back(std::move(op));
+        }
+
+        void mark() override { ++marks_; }
+        void seal() override { inner_->seal(); }
+
+        NodeSink& inner() noexcept { return *inner_; }
+        bool bad() const noexcept { return bad_ || marks_ != 1; }
+        unsigned child_puts() const noexcept { return child_puts_; }
+        const evmc::bytes32& child_hash() const noexcept { return child_hash_; }
+
+        //! The held rows and unlinks, in their order.
+        void replay(NodeSink& real) const {
+            for (const auto& op : held_) {
+                if (op.unlink) real.unlink(op.hash);
+                else real.put(op.owner, std::span<const uint8_t>{op.path.data(), op.path_len}, op.hash, ByteView{op.rlp.data(), op.rlp.size()});
+            }
+        }
+
+      private:
+        struct Op {
+            bool unlink{false};
+            uint8_t path_len{0};
+            std::array<uint8_t, 64> path{};
+            evmc::bytes32 owner{}, hash{};
+            Bytes rlp;
+        };
+        std::unique_ptr<NodeSink> inner_;
+        std::vector<Op> held_;
+        unsigned marks_{0}, child_puts_{0};
+        bool bad_{false};
+        evmc::bytes32 child_hash_{};
+    };
+
     //! One run of the sorted updates, the ones whose keys begin with `slot`.
     struct AcctPart {
         uint8_t slot{0};
@@ -797,6 +907,20 @@ namespace {
         }
     }
 
+    //! The branch `v` names (no value), encoded into `encoded`, and its hash.
+    evmc::bytes32 encode_root(const mpt::GridMPT<true>::RootView& v, Bytes& encoded) {
+        ::zilkworm::BranchNode b;
+        b.child_ptr.fill(nullptr);
+        for (unsigned i = 0; i < 16; ++i) {
+            b.child_len[i] = v.len[i];
+            if (v.len[i] == 0) continue;
+            std::memcpy(b.child[i].bytes, v.ref[i].bytes, v.len[i]);
+            b.mask = static_cast<uint16_t>(b.mask | (1u << i));
+        }
+        encoded = Bytes{::zilkworm::encode_branch(b)};  // the encoder returns a view of its own buffer
+        return ::zilkworm::keccak_bytes(encoded);
+    }
+
     //! The delete mark -- 0x80 as an update's current value, which no account's RLP is -- of a leaf that is to leave the trie.
     bool is_delete_mark(const mpt::TrieNodeFlat& n) noexcept {
         return n.current_len == 1 && n.buf[n.current_off] == 0x80;
@@ -883,17 +1007,8 @@ bool run_account_fold(DirectState& state, NodeSink* sink, const ParallelFolds& c
         fin.len[p.slot] = p.len;
         fin.ref[p.slot] = p.ref;
     }
-    ::zilkworm::BranchNode b;
-    b.child_ptr.fill(nullptr);
-    for (unsigned i = 0; i < 16; ++i) {
-        b.child_len[i] = fin.len[i];
-        if (fin.len[i] == 0) continue;
-        std::memcpy(b.child[i].bytes, fin.ref[i].bytes, fin.len[i]);
-        b.mask = static_cast<uint16_t>(b.mask | (1u << i));
-    }
-    // The encoder keeps its result in a buffer of its own that the next encode overwrites.
-    const Bytes encoded{::zilkworm::encode_branch(b)};  // the encoder returns a view of its own buffer
-    out.root = ::zilkworm::keccak_bytes(encoded);
+    Bytes encoded;
+    out.root = encode_root(fin, encoded);
     // Nothing of the parts has been written anywhere yet. If their root is not the one the block names, none of it will
     // be: the serial fold runs, and decides (a block that is going to be INVALID, or a split that is wrong).
     if (expected_root != nullptr && out.root != *expected_root) return why(AccountFoldWhy::kMismatch);
@@ -946,6 +1061,135 @@ bool run_account_fold(DirectState& state, NodeSink* sink, const ParallelFolds& c
     stats.acct_why = static_cast<uint8_t>(AccountFoldWhy::kNone);
     if (cfg.account_wrong_root) out.root.bytes[0] ^= 1;
     return true;
+}
+
+// ======================================================================================
+// --fold-parts: one account's early storage fold, split over the root's children like the
+// account fold above, deletes included (docs/host-exec/early-fold.md).
+// ======================================================================================
+
+bool EarlyFoldWorker::run_part(const FoldSlots& in, uint8_t nib, bool last, NodeSink* parent, PartResult& out) noexcept {
+    Worker& wk = m_->wk;
+    try {
+        const auto t0 = clock::now();
+        wk.state->reset_for_block();
+        const auto before = wk.state->node_source_stats();
+        out.nib = nib;
+        out.sink.reset();
+        RunSink* ps = nullptr;
+        if (parent != nullptr) {
+            auto fork = parent->fork();
+            if (!fork) return false;
+            auto owned = std::make_unique<RunSink>(std::move(fork));
+            ps = owned.get();
+            out.sink = std::move(owned);
+        }
+        wk.trie->set_node_sink(ps);
+        wk.trie->set_part_mark(true, !last);
+        FoldOut fo;
+        (void)fold_rows(in.addr, in.storage_root, /*acc_modified=*/true, {}, nullptr, in.rows, *wk.trie, m_->spill, fo);
+        wk.trie->set_part_mark(false, false);
+        const auto& after = wk.state->node_source_stats();
+        const auto rv = wk.trie->root_view();
+        const uint8_t len = nib < 16 ? rv.len[nib] : 1;
+        bool clean = !wk.trie->failed() && !fo.failed && fo.missing == 0 && wk.state->missing_node_hashes().empty() &&
+                     !wk.notes.bad() && after.path_hash_bad == before.path_hash_bad &&
+                     after.hash_fallbacks == before.hash_fallbacks && (ps == nullptr || !ps->bad()) && rv.present &&
+                     rv.branch && !rv.has_value && std::popcount(rv.mask) >= 2 && (len == 0 || len == 32);
+        // Its own slot: changed (one row, its hash), emptied (no row), or untouched (no row).
+        if (clean && ps != nullptr) {
+            clean = ps->child_puts() == 1 ? rv.modified && len == 32 && ps->child_hash() == rv.ref[nib]
+                                          : !rv.modified || len == 0;
+        }
+        if (!clean) {
+            out.sink.reset();
+            return false;
+        }
+        if (ps != nullptr) ps->seal();
+        const auto& pst = wk.trie->path_stats();
+        out.rv = rv;
+        out.path_checks = pst.checks;
+        out.path_walk_bad = pst.walk_bad + pst.bad_walk + pst.key_len_bad;
+        out.path_consumed_drift = pst.consumed_drift;
+        out.path_hits = after.path_hits - before.path_hits;
+        out.run_us = us_since(t0);
+        return true;
+    } catch (...) {
+        wk.trie->set_part_mark(false, false);
+        out.sink.reset();
+        return false;
+    }
+}
+
+bool combine_parts(const evmc::address& addr, std::span<PartResult> parts, NodeSink* parent, EarlyResult& out) noexcept {
+    try {
+        out.sink.reset();
+        if (parts.size() < 2) return false;
+        for (size_t i = 0; i < parts.size(); ++i) {
+            if (parts[i].nib >= 16 || (i > 0 && parts[i].nib <= parts[i - 1].nib)) return false;
+            if (parent != nullptr && !parts[i].sink) return false;
+        }
+        // The pre-block root: each slot as every part that does not own it saw it (>= 2 parts: every slot is seen).
+        mpt::GridMPT<true>::RootView pre;
+        std::array<bool, 16> seen{};
+        for (const auto& p : parts) {
+            for (unsigned i = 0; i < 16; ++i) {
+                if (i == p.nib) continue;
+                if (!seen[i]) {
+                    pre.len[i] = p.rv.len[i];
+                    pre.ref[i] = p.rv.ref[i];
+                    seen[i] = true;
+                } else if (!same_ref(pre, p.rv, i)) {
+                    return false;
+                }
+            }
+        }
+        auto fin = pre;
+        bool changed = false;
+        for (const auto& p : parts) {
+            if (!p.rv.modified && !same_ref(p.rv, pre, p.nib)) return false;
+            changed = changed || p.rv.modified;
+            fin.len[p.nib] = p.rv.len[p.nib];
+            fin.ref[p.nib] = p.rv.ref[p.nib];
+        }
+        // Children only leave: a final root of >= 2 had >= 2 all along, so no fold collapsed it (the doc's argument).
+        unsigned kids = 0;
+        for (unsigned i = 0; i < 16; ++i) kids += fin.len[i] != 0 ? 1u : 0u;
+        if (kids < 2) return false;
+        Bytes encoded;
+        out.root = encode_root(fin, encoded);
+        // Each part's rows before its mark, part after part; the closing loop's, last part first; the root.
+        if (parent != nullptr) {
+            auto acc = parent->fork();
+            if (!acc) return false;
+            for (auto& p : parts) acc->join(static_cast<RunSink&>(*p.sink).inner());
+            for (auto it = parts.rbegin(); it != parts.rend(); ++it) static_cast<RunSink&>(*it->sink).replay(*acc);
+            if (encoded.size() >= 32 && changed) {
+                const auto owner = std::bit_cast<bytes32>(keccak_bytes(addr.bytes));
+                acc->put(owner, std::span<const uint8_t>{}, out.root, ByteView{encoded.data(), encoded.size()});
+            }
+            acc->seal();
+            out.sink = std::move(acc);
+        }
+        const uint64_t n = parts.size();
+        out.path_checks = 0;
+        out.path_walk_bad = 0;
+        out.path_consumed_drift = 0;
+        out.path_hits = 0;
+        for (auto& p : parts) {
+            out.path_checks += p.path_checks;
+            out.path_walk_bad += p.path_walk_bad;
+            out.path_consumed_drift += p.path_consumed_drift;
+            out.path_hits += p.path_hits;
+            p.sink.reset();
+        }
+        out.path_checks -= n - 1;  // each part folded the root; the serial walk once
+        out.path_hits -= n - 1;    // ...and read it
+        return true;
+    } catch (...) {
+        out.sink.reset();
+        return false;
+    }
 }
 
 }  // namespace silkworm::cmd::state_transition

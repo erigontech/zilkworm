@@ -567,6 +567,16 @@ bytes32 GridMPT<DeletionEnabled, StateT>::calc_root_impl(It updates_it, const It
         }
     }
 
+#ifdef HOST_EXEC
+    if (part_mark_) {
+        if (part_seek_ && prev != nullptr && !grid_.empty() && search_nibbles_.len > 0 && !failed_) {
+            TrieNodeFlat next{prev->key};
+            next.key.bytes[0] ^= 0x80;  // any key of another first nibble: the lcp is 0, as at the next run's first key
+            seek_with_last_insert(next, prev);
+        }
+        if (node_sink_ != nullptr) node_sink_->mark();
+    }
+#endif
     while (grid_.size() > 1) {
         fold_line(grid_.size() - 1);
 #ifdef HOST_EXEC

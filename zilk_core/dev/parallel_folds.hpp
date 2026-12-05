@@ -66,7 +66,13 @@ struct FoldSlots {
     std::vector<Row> rows;         //!< the written keys (change journal) in no order
     //! False when no copy can stand in for the state: no record, deleted, witness slots, absent reads, no written slot.
     static bool capture(const ::zilkworm::DirectState& state, const evmc::address& addr, FoldSlots& out);
+    //! --fold-parts: `in`'s rows by the first nibble of keccak(key), nibble order, `nibs[i]` parts[i]'s; nibbles whose rows
+    //! make no update are left out (no run of the serial walk). False: < 2 parts.
+    static bool split(const FoldSlots& in, std::vector<FoldSlots>& parts, std::vector<uint8_t>& nibs);
 };
+
+//! Written slots from which an early storage fold runs as parts (--fold-parts).
+inline constexpr size_t kFoldPartsMinSlots = 64;
 
 //! What an early fold hands the check in place of its own fold.
 struct EarlyResult {
@@ -76,15 +82,33 @@ struct EarlyResult {
     uint32_t run_us{0};                          //!< the fold's wall time on its thread
 };
 
+//! One part of an early storage fold: the rows of one first nibble, folded over the account's whole pre-block root.
+struct PartResult {
+    uint8_t nib{0};
+    ::zilkworm::GridMPT<true>::RootView rv;      //!< the root after the part's fold
+    std::unique_ptr<::zilkworm::NodeSink> sink;  //!< a sealed RunSink over a fork of the check's sink; null if none
+    uint64_t path_checks{0}, path_walk_bad{0}, path_consumed_drift{0}, path_hits{0};
+    uint32_t run_us{0};
+};
+
+//! Clean parts (one per nibble with a row, nibble order) into the serial fold's result: root, sink rows and their order,
+//! counters. False: use nothing, fold serially. `parent` only forks. Why it is the serial fold: docs/host-exec/early-fold.md.
+bool combine_parts(const evmc::address& addr, std::span<PartResult> parts, ::zilkworm::NodeSink* parent,
+                   EarlyResult& out) noexcept;
+
 //! One thread's early folds, on a state of its own over `backend` (made and destroyed on that thread).
 class EarlyFoldWorker {
   public:
     explicit EarlyFoldWorker(std::unique_ptr<::zilkworm::HostBackend> backend);
+    //! Over a backend owned elsewhere and read on this thread only (the engine's, for the parts it runs).
+    explicit EarlyFoldWorker(const ::zilkworm::HostBackend& backend);
     ~EarlyFoldWorker();
     EarlyFoldWorker(const EarlyFoldWorker&) = delete;
     EarlyFoldWorker& operator=(const EarlyFoldWorker&) = delete;
     //! True with `out` filled in if the fold was clean (as a worker's is); false: use nothing of it. `parent`: the check's sink.
     bool run(const FoldSlots& in, ::zilkworm::NodeSink* parent, EarlyResult& out) noexcept;
+    //! One part: `in` holds only nibble `nib`'s rows; `last`: the highest nibble split. True with `out` filled in if clean.
+    bool run_part(const FoldSlots& in, uint8_t nib, bool last, ::zilkworm::NodeSink* parent, PartResult& out) noexcept;
 
   private:
     struct Impl;

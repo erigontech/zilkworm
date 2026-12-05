@@ -178,7 +178,8 @@ struct Outcome {
             //! The waits inside early_fold_wait_us (EarlyFolds::take on a fold still running): awaited how many
             //! took that, await_slots the largest awaited fold's slots, await_work_us that fold's own wall,
             //! await_busy the fold threads busy at the first wait.
-            early_fold_awaited{0}, early_fold_await_slots{0}, early_fold_await_work_us{0}, early_fold_await_busy{0};
+            early_fold_awaited{0}, early_fold_await_slots{0}, early_fold_await_work_us{0}, early_fold_await_busy{0},
+            fold_parts_n{0}, fold_parts_engine{0};  //!< --fold-parts: parts run, ...by the engine thread
         //! The storage folds of this check (dev/parallel_folds.hpp FoldStats), in none
         //! of the sums: parallel the folds a worker ran whose result was used, redo
         //! the ones a worker ran that were thrown away and folded again on the engine
@@ -378,6 +379,8 @@ struct Outcome {
     std::optional<bool> fed_defer_arm;
     //! The block's --fixed-off-path random arm; unset otherwise.
     std::optional<bool> fixed_off_arm;
+    //! The block's --fold-parts arm when the flag is on or random and the early folds ran; unset otherwise.
+    std::optional<bool> fold_parts_arm;
     //! --spec-race-serial on this block: races begun, won by the pass / the worker, ties (pass's run used, worker done
     //! before the cancel), worker runs dropped, the pass's run time in races it won or tied / lost (us).
     struct SerialRace {
