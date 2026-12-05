@@ -311,6 +311,7 @@ if(BUILD_TESTING)
       zilk_core/node/front_overlap_test.cpp
       zilk_core/node/ancestor_cache_test.cpp
       zilk_core/node/reaper_test.cpp
+      zilk_core/node/commit_runner_test.cpp
       zilk_core/node/hot_contracts_test.cpp
       zilk_core/node/warm_recorder_test.cpp
       zilk_core/node/print_test.cpp

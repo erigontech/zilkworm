@@ -365,7 +365,8 @@ struct Rig {
                  bool with_pool = false, uint32_t catchup_commit_batch = 1, uint64_t catchup_commit_mem_bytes = 0,
                  bool catchup_commit_mem_auto = false, bool catchup_commit_batch_auto = false,
                  bool front_overlap = false, bool witness_defer = false, bool root_writes_only = false,
-                 BlockPipeline::Config::Bal record_bal = BlockPipeline::Config::Bal::kOn)
+                 BlockPipeline::Config::Bal record_bal = BlockPipeline::Config::Bal::kOn,
+                 int fixed_off_path = 0)  // --fixed-off-path: 0 off, 1 on, 2 random
         : tmp{tag} {
         HostDb::Options o{};
         o.map_size = 256ull << 20;  // the tests do not need 2 TB of address space
@@ -401,6 +402,8 @@ struct Rig {
         pc.witness_defer = witness_defer;
         pc.root_writes_only = root_writes_only;
         pc.record_bal = record_bal;  // kOn: the tests read rows; kAuto gates on the block's revision
+        pc.fixed_off_path = fixed_off_path == 1;
+        pc.fixed_off_path_random = fixed_off_path == 2;
         pipe = std::make_unique<BlockPipeline>(*db, pc);
         pipe->refresh_head();
         engine = std::make_unique<EngineApi>(*pipe, *db, chain);

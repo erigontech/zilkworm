@@ -39,6 +39,7 @@
 #include <zilk_core/core/protocol/validation.hpp>
 #include <zilk_core/core/rlp/encode.hpp>
 #include <zilk_core/dev/root_checker.hpp>
+#include <zilk_core/node/arm_draw.hpp>
 #include <zilk_core/node/bundle_assembler.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
 #include <zilk_core/node/hot_contracts.hpp>
@@ -188,6 +189,13 @@ constexpr std::chrono::microseconds kReaperStartDelay{2000};
 //! the same frees before.
 constexpr int kReaperNice = 0;
 
+//! --fixed-off-path: the previous block's recorders, swapped out on the engine thread and freed with the block it held.
+struct RetiredRecorders final : Reapable {
+    WitnessRecorder recorder;
+    bal::BlockRecorder bal_recorder;
+    CollectingNodeSink sink;
+};
+
 //! What one execute() builds that is expensive to free, in one heap object, so that a block answered VALID
 //! can hand it to the reaper (reaper.hpp) instead of freeing it before execute() returns: some 30 thousand
 //! small allocations on a mainnet block (the node cache's two strings and a node per entry, the state's
@@ -206,6 +214,7 @@ struct BlockHeld final : Reapable {
     explicit BlockHeld(const HostDb& db, bool capture_overlay)
         : w{capture_overlay ? db.begin_read_overlay() : db.begin_read()} {}
 
+    std::unique_ptr<RetiredRecorders> retired;  //!< refers to nothing; destroyed last
     //! The block's read snapshot. It belongs to the thread that began it, which must end it: an open one
     //! is never handed on (deferrable()).
     Result<HostDb::Txn> w;
@@ -1346,9 +1355,20 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         }
         const auto t_rd = clock::now();
 
-        recorder_.reset();
-        bal_recorder_.reset();
-        sink_.reset();
+        const bool fixed_off = cfg_.fixed_off_path_random ? fixed_off_arm(block.header.number) : cfg_.fixed_off_path;
+        if (cfg_.fixed_off_path_random) out.fixed_off_arm = fixed_off;
+        if (fixed_off) {
+            // The previous block's commit was joined above: nothing reads the old contents any more.
+            auto old = std::make_unique<RetiredRecorders>();
+            std::swap(recorder_, old->recorder);
+            std::swap(bal_recorder_, old->bal_recorder);
+            std::swap(sink_, old->sink);
+            held->retired = std::move(old);
+        } else {
+            recorder_.reset();
+            bal_recorder_.reset();
+            sink_.reset();
+        }
         const auto t_rs = clock::now();
 
         // Every value the recorder sees is as of the parent block.
@@ -3004,7 +3024,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             try {
                 if (root_writes_only) {
                     // The commit thread owns what the block held until the after-reply work is done, then hands it to the reaper.
-                    commit_ = std::thread([this, plan, heldb = held.hand_off(), blk = std::move(block), rev, number,
+                    commit_.run([this, plan, heldb = held.hand_off(), blk = std::move(block), rev, number,
                                            bal_row = std::move(deferred_bal_row), staged_w = staged, due_w = dump_due,
                                            anc = anc_set, late_work]() mutable {
                         leave_engine_cpu(cfg_.engine_cpu);  // not the engine's pin
@@ -3037,9 +3057,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                         if (reaper_ != nullptr && heldb->deferrable()) {
                             (void)reaper_->submit(std::move(heldb));
                         }
-                    });
+                    }, fixed_off);
                 } else {
-                    commit_ = std::thread([this, plan, ws = std::move(ws), number, staged_w = staged, due_w = dump_due, defer_witness,
+                    commit_.run([this, plan, ws = std::move(ws), number, staged_w = staged, due_w = dump_due, defer_witness,
                                            block_rlp = std::move(deferred_block_rlp), anc = anc_set]() mutable {
                         leave_engine_cpu(cfg_.engine_cpu);  // not the engine's pin
                         if (defer_witness) {
@@ -3059,7 +3079,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                         std::to_string(number) + ",\"error\":\"" +
                                         to_string(r.error()) + "\"}}");
                         }
-                    });
+                    }, fixed_off);
                 }
             } catch (...) {
                 // No thread, so no commit: head_ must say the block is not in the database; the CL sends it again.

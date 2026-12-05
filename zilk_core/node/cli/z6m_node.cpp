@@ -636,6 +636,10 @@ void usage() {
         "                         without --respec-rounds 3 and the re-speculation. random: each\n"
         "                         block draws on/off (a hash of its number); its VALID line has\n"
         "                         fed_defer 0/1\n"
+        "  --fixed-off-path <on|off|random>\n"
+        "                         commit on one parked worker thread (no thread per block) and free\n"
+        "                         the witness/BAL recorders after the reply (default off). random:\n"
+        "                         each block draws on/off; its VALID line has fixed_off 0/1\n"
         "  --exec-start-cap-ms <n> release the serial execution once the speculation has run <n> ms\n"
         "                         (default 0 = no cap)\n"
         "                         (--exec-start-cap-ms 0 is the same as unset)\n"
@@ -956,6 +960,7 @@ int main(int argc, char** argv) {
     bool fed_defer = false;          // --fed-defer: the fed hook's third-round supersede runs on map3's reader
     bool fed_defer_given = false;
     bool fed_defer_random = false;  // --fed-defer random
+    std::optional<Knob> fixed_off_path;  // --fixed-off-path
     std::optional<Knob> spec_race_serial;  // --spec-race-serial
     std::optional<Knob> note_after_reply;  // --note-after-reply: the note work runs after the reply
     unsigned respec_rounds = node_defaults::kRespecRounds;  // production runs 3; 2-vs-3 is a later measured step (plan step 15)
@@ -1342,6 +1347,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             fed_defer = *k == Knob::On;
             fed_defer_random = *k == Knob::Random;
             fed_defer_given = true;
+        }
+        else if (a == "--fixed-off-path") {
+            fixed_off_path = parse_knob(next("--fixed-off-path"), true);
+            if (!fixed_off_path) { std::fprintf(stderr, "--fixed-off-path: on, off or random\n"); return 2; }
         }
         else if (a == "--spec-race-serial") {
             spec_race_serial = parse_knob(next("--spec-race-serial"), true);
@@ -1943,6 +1952,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.map3_async_random = map3_async_random;
     pc.fed_defer = fed_defer;
     pc.fed_defer_random = fed_defer_random;
+    pc.fixed_off_path = fixed_off_path == Knob::On;
+    pc.fixed_off_path_random = fixed_off_path == Knob::Random;
     pc.spec_race_serial = spec_race_serial == Knob::On;
     pc.spec_race_serial_random = spec_race_serial == Knob::Random;
     pc.shared_node_cache_bytes = node_cache_mb << 20;

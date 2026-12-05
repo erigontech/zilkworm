@@ -2505,3 +2505,52 @@ TEST_CASE("cl-catchup-commit batch: a payload on the batch's tip lands the batch
     CHECK(r.db_head() == 12);  // 10 and 11 landed first, then 12 per block
     CHECK(r.head().number == 12);
 }
+
+TEST_CASE("--fixed-off-path on and random land the same store, witnesses and BAL rows as off",
+          "[node][pipeline][witness][fixedoff]") {
+    const auto chain = withdrawal_chain(24, 11);
+    struct Shape { bool async, defer, rwo; };
+    for (const Shape sh : {Shape{true, false, false}, Shape{true, true, false}, Shape{true, true, true},
+                           Shape{false, true, true}, Shape{false, false, false}}) {
+        uint64_t cost[3]{};  // sum of commit_wait + reset, us, per arm
+        uint64_t digest[3]{};
+        std::vector<Bytes> wits[3];
+        for (const size_t arm : {size_t{0}, size_t{1}, size_t{2}}) {
+            INFO("async=" << sh.async << " defer=" << sh.defer << " rwo=" << sh.rwo << " arm=" << arm);
+            const std::string tag = "fixedoff-" + std::to_string(arm) + (sh.async ? "a" : "s") + (sh.defer ? "d" : "") +
+                                    (sh.rwo ? "r" : "");
+            Rig r{tag.c_str(), 512, sh.async, /*keep_witness=*/32, false, 1, 0, false, false, false, sh.defer, sh.rwo,
+                  BlockPipeline::Config::Bal::kOn, static_cast<int>(arm)};
+            int drawn[2]{};
+            for (const auto& b : chain) {
+                const auto o = r.engine->execute_locked(silkworm::Block{b});
+                REQUIRE(o.status == BlockPipeline::Outcome::Status::kValid);
+                REQUIRE(o.fixed_off_arm.has_value() == (arm == 2));
+                if (o.fixed_off_arm) ++drawn[*o.fixed_off_arm ? 1 : 0];
+                cost[arm] += o.us.commit_wait + o.us.reset;
+            }
+            if (arm == 2) CHECK((drawn[0] > 0 && drawn[1] > 0));
+            r.settle();
+            for (const auto& b : chain) wits[arm].push_back(r.witness(b.header.number));
+            size_t bals = 0;
+            {
+                auto rt = r.db->begin_read();
+                REQUIRE(rt.has_value());
+                for (const auto& b : chain) bals += r.db->get_bal(*rt, b.header.number).has_value() ? 1u : 0u;
+            }
+            CHECK(bals == chain.size());  // the digest below covers the rows
+            digest[arm] = store_digest(*r.db, /*with_stats=*/false);
+        }
+        CHECK(digest[1] == digest[0]);
+        CHECK(digest[2] == digest[0]);
+        for (size_t i = 0; i < chain.size(); ++i) {
+            INFO("block " << chain[i].header.number);
+            CHECK_FALSE(wits[0][i].empty());
+            CHECK(wits[1][i] == wits[0][i]);
+            CHECK(wits[2][i] == wits[0][i]);
+        }
+        std::printf("fixedoff async=%d defer=%d rwo=%d blocks=%zu commit_wait+reset us/block: off %.1f on %.1f random %.1f\n",
+                    sh.async, sh.defer, sh.rwo, chain.size(), double(cost[0]) / chain.size(),
+                    double(cost[1]) / chain.size(), double(cost[2]) / chain.size());
+    }
+}
