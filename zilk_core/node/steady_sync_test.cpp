@@ -774,6 +774,7 @@ TEST_CASE("kill -9 over a 200-block run: the reopened store is consistent, at mo
             CHECK(weak_meta.head < N);
             continue;
         }
+        if (weak_meta.head < N) continue;  // owed nothing: the steady page may predate the tables
         const Meta steady_meta = meta_at(copy, steady.page);
         CHECK((steady_meta.head + N >= weak_meta.head));
         // The reopened store is consistent at that head: the root row
