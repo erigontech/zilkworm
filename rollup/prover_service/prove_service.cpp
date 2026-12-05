@@ -9,6 +9,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <fstream>
 #include <iostream>
@@ -56,6 +57,8 @@ constexpr uint64_t kMaxWaitS = 30;
 // Half the HTTP handler threads.
 constexpr size_t kMaxLongPolls = 16;
 constexpr uint64_t kMaxRangeSize = 10000;
+// Guest cap, kRollupMaxBlocks.
+constexpr uint64_t kGuestMaxBlocks = 64;
 // MFBD compresses about 2x.
 constexpr size_t kServerZstdRatio = 8;
 // zstd decode budget, in max bodies.
@@ -185,6 +188,8 @@ struct Job {
     uint64_t ended_ms = 0;
     std::optional<uint64_t> upload_ms, upload_bytes, body_bytes;
     std::string range;  // the range job that created it
+    std::vector<std::string> members;  // batch: the block jobs it replaced
+    std::string merged_into;           // block job proved inside a batch
 };
 
 json opt(const auto& o) { return o ? json(*o) : json(nullptr); }
@@ -201,6 +206,13 @@ json meta_json(const Job& j) {
               {"prover", j.prover}, {"real", is_real_tool(j.tool)}, {"resident", opt(j.resident)},
               {"endedAtMs", j.ended_ms == 0 ? json(nullptr) : json(j.ended_ms)}, {"serverUploadMs", opt(j.upload_ms)},
               {"uploadBytes", opt(j.upload_bytes)}, {"bodyBytes", opt(j.body_bytes)}, {"range", opt_str(j.range)}};
+    if (j.kind == "leaf") {
+        m["firstBlock"] = j.from + 1;
+        m["lastBlock"] = j.to;
+        m["blocks"] = j.to - j.from;
+        m["members"] = j.members;
+        m["mergedInto"] = opt_str(j.merged_into);
+    }
     if (j.kind == "verify") {
         m["ok"] = opt(j.ok);
         m["verifyError"] = opt_str(j.verify_error);
@@ -228,6 +240,10 @@ std::optional<Job> job_from_meta(const json& m) {
         j.verify_error = str("verifyError");
         j.proof_sha256 = str("proofSha256");
         j.range = str("range");
+        j.merged_into = str("mergedInto");
+        if (m.contains("members") && m["members"].is_array())
+            for (const auto& x : m["members"])
+                if (x.is_string()) j.members.push_back(x.get<std::string>());
         if (const std::string pv = str("prover"); !pv.empty()) j.prover = pv;
         if (m.contains("resident") && m["resident"].is_boolean()) j.resident = m["resident"].get<bool>();
         j.chain_id = m.at("chainId").get<uint64_t>();
@@ -247,7 +263,7 @@ std::optional<Job> job_from_meta(const json& m) {
         j.upload_bytes = u64("uploadBytes");
         j.body_bytes = u64("bodyBytes");
         const std::set<std::string> kinds = {"leaf", "fold", "wrap", "verify"};
-        const std::set<std::string> states = {"queued", "running", "done", "failed"};
+        const std::set<std::string> states = {"queued", "running", "done", "failed", "merged"};
         if (!is_job_id(j.id) || !kinds.contains(j.kind) || !states.contains(j.state)) return std::nullopt;
         for (const auto& in : j.inputs)
             if (!is_job_id(in)) return std::nullopt;
@@ -297,6 +313,9 @@ struct Options {
     uint64_t range_retain_bytes = 50ull << 30;
     uint64_t range_client_ttl_s = 1800;
     unsigned range_verify_threads = 2;
+    size_t max_blocks = 10;  // blocks per block proof
+    bool batch_adaptive = true;
+    uint64_t batch_steps = 0;  // 0: no step budget
     GpuPoolOptions pool;  // lock_dir set: cards shared with other processes
     std::string stage_leaf_elf = "auto";  // auto: with a real ZisK tool
 };
@@ -386,6 +405,13 @@ private:
     BackendConfig backend_config(const Job& j, std::optional<int> gpu, const std::shared_ptr<ZiskResidentClient>& resident);
     void worker(const std::string& prover);
     std::optional<uint64_t> pick_locked(const std::string& prover);
+    bool range_all_put(const std::string& id) const;
+    struct Batched {
+        Job* job = nullptr;
+        bool reused = false;  // the batch was proved before
+    };
+    // Replaces `first` and the queued blocks of its range that follow it by one block proof job.
+    std::optional<Batched> batch_locked(const Job& first);
     Result<void> init_prover(Prover& p, const std::string& leaf_fp);
     bool stale(const Job& j) const;
     void set_stage(const std::string& id, const std::string& stage);
@@ -430,21 +456,53 @@ private:
     };
     // Caller holds leaf_mu_.
     Result<PreExec> execute_leaf(const Job& j);
+    Result<void> stage_leaf_inputs(const Job& j, const Stream& stream);
+    // Writes the batch's framed input from its members' bodies.
+    Result<void> frame_batch(const Job& j);
+    // Batch stream from the members' pre-executed streams; caller holds leaf_mu_.
+    std::optional<PreExec> batch_pre_executed(const Job& j);
     void pre_execute_loop();
 
     struct RangeBlock {
         std::string hash, job, publics;
         uint64_t put_ms = 0;
     };
+    // One block proof over blocks lo..hi (offsets) that replaced those blocks' own jobs.
+    struct RangeBatch {
+        size_t lo = 0, hi = 0;
+        std::string job, publics;
+    };
     struct Range {
         std::string id, prover, elf_sha, keys, state = "open", error, created_at;
         uint64_t chain_id = 0, first = 0, size = 0;
         std::vector<RangeBlock> blocks;
-        std::vector<std::string> folds;  // plan node size + k
+        std::vector<RangeBatch> batches;                                // in block order
+        std::map<std::pair<size_t, size_t>, std::string> fold_jobs;     // by covered block offsets
         std::string wrap;
         uint64_t created_ms = 0, client_ms = 0, first_put_ms = 0, result_ms = 0, ended_ms = 0, disk_bytes = 0;
-        RangePlan plan;
     };
+    // A block proof of the range: a batch, or one block's own job.
+    struct Seg {
+        static constexpr size_t kNone = static_cast<size_t>(-1);
+        size_t lo = 0, hi = 0, batch = kNone;
+    };
+    static std::vector<Seg> segments(const Range& r);
+    static const std::string& seg_job(const Range& r, const Seg& s) { return s.batch != Seg::kNone ? r.batches[s.batch].job : r.blocks[s.lo].job; }
+    static std::string& seg_publics(Range& r, const Seg& s) { return s.batch != Seg::kNone ? r.batches[s.batch].publics : r.blocks[s.lo].publics; }
+    static const std::string& seg_publics(const Range& r, const Seg& s) {
+        return s.batch != Seg::kNone ? r.batches[s.batch].publics : r.blocks[s.lo].publics;
+    }
+    // A proof whose job is not queued can no longer change shape.
+    bool seg_final(const Range& r, const Seg& s) const;
+    // Folds over the proofs that cannot change; closing folds only once every proof is final.
+    RangePlan stable_plan(const Range& r, const std::vector<Seg>& segs) const;
+    // The fold tree if every block still waiting proves alone.
+    static RangePlan projected_plan(const std::vector<Seg>& segs);
+    static std::string fold_job(const Range& r, const RangePlanNode& n) {
+        const auto it = r.fold_jobs.find({n.lo, n.hi});
+        return it == r.fold_jobs.end() ? std::string() : it->second;
+    }
+    const std::string& effective_job(const Range& r, size_t i) const;
     struct CpuVerify {
         std::string state, error;  // pending, ok, failed
         uint64_t ms = 0;
@@ -453,9 +511,6 @@ private:
     json range_meta(const Range& r) const;
     std::optional<Range> range_from_meta(const json& m);
     void save_range(const Range& r);
-    const std::string& node_job(const Range& r, size_t node) const {
-        return node < r.size ? r.blocks[node].job : r.folds[node - r.size];
-    }
     std::vector<std::string> range_jobs(const Range& r) const;
     void advance_range(Range& r);
     bool advance_range_once(Range& r);
@@ -793,11 +848,107 @@ std::optional<uint64_t> Service::pick_locked(const std::string& prover) {
             it = queue_.erase(it);
             continue;
         }
+        if (ready && j.kind == "leaf" && !j.range.empty() && !o_.batch_adaptive && j.members.empty() && !range_all_put(j.range))
+            ready = false;
         if (ready && j.kind != "leaf") pick = it->first;
         else if (ready && !first_leaf) first_leaf = it->first;
         ++it;
     }
     return pick ? pick : first_leaf;
+}
+
+bool Service::range_all_put(const std::string& id) const {
+    const auto it = ranges_.find(id);
+    if (it == ranges_.end()) return true;
+    for (const auto& b : it->second.blocks)
+        if (b.job.empty()) return false;
+    return true;
+}
+
+std::optional<Service::Batched> Service::batch_locked(const Job& first) {
+    if (first.kind != "leaf" || first.range.empty() || first.prover != "zisk" || o_.max_blocks < 2 || !first.members.empty())
+        return std::nullopt;
+    const auto rit = ranges_.find(first.range);
+    if (rit == ranges_.end() || rit->second.state == "failed" || rit->second.state == "dropped") return std::nullopt;
+    Range& rg = rit->second;
+    if (first.to < rg.first || first.to >= rg.first + rg.size || rg.blocks[first.to - rg.first].job != first.id) return std::nullopt;
+    auto covered = [&](size_t i) {
+        return std::any_of(rg.batches.begin(), rg.batches.end(), [&](const RangeBatch& b) { return b.lo <= i && i <= b.hi; });
+    };
+    auto mergeable = [&](size_t i) -> Job* {
+        if (i >= rg.size || rg.blocks[i].job.empty() || covered(i)) return nullptr;
+        const auto it = jobs_.find(rg.blocks[i].job);
+        if (it == jobs_.end()) return nullptr;
+        Job& m = it->second;
+        return m.kind == "leaf" && m.state == "queued" && m.range == rg.id && m.prover == first.prover && m.members.empty() ? &m : nullptr;
+    };
+    size_t at = first.to - rg.first;
+    while (at > 0 && mergeable(at - 1) != nullptr) --at;
+    std::vector<Job*> run;
+    uint64_t steps = 0;
+    for (size_t i = at; i < rg.size && run.size() < o_.max_blocks; ++i) {
+        Job* m = mergeable(i);
+        if (m == nullptr) break;
+        if (o_.batch_steps > 0 && !run.empty() && (!m->steps || steps + *m->steps > o_.batch_steps)) break;
+        steps += m->steps.value_or(0);
+        run.push_back(m);
+    }
+    if (run.size() < 2) return std::nullopt;
+    const uint64_t lo = rg.first + at, hi = lo + run.size() - 1;
+    json params = {{"block", hi}, {"chainId", rg.chain_id}, {"elfSha256", rg.elf_sha}, {"first", lo}, {"prover", rg.prover}};
+    std::string ids;
+    std::vector<std::string> members;
+    for (const Job* m : run) {
+        ids += m->id;
+        members.push_back(m->id);
+    }
+    const std::string id = job_id("leaf", params, ids);
+    bool reused = false;
+    if (const auto old = jobs_.find(id); old != jobs_.end()) {
+        if (old->second.state == "done" && !stale(old->second)) reused = true;
+        else if (old->second.state == "failed" || old->second.state == "done") jobs_.erase(old);
+        else return std::nullopt;
+    }
+    if (!reused) {
+        Job b;
+        b.id = id;
+        b.kind = "leaf";
+        b.chain_id = rg.chain_id;
+        b.from = lo - 1;
+        b.to = hi;
+        b.prover = rg.prover;
+        b.range = rg.id;
+        b.members = members;
+        b.submitted_at = iso_now();
+        b.queued_at_ms = run.front()->queued_at_ms;
+        b.seq = next_seq_++;
+        uint64_t up_ms = 0, up_bytes = 0, body = 0;
+        for (const Job* m : run) {
+            up_ms += m->upload_ms.value_or(0);
+            up_bytes += m->upload_bytes.value_or(0);
+            body += m->body_bytes.value_or(0);
+        }
+        b.upload_ms = up_ms;
+        b.upload_bytes = up_bytes;
+        b.body_bytes = body;
+        jobs_[id] = b;
+    }
+    for (Job* m : run) {
+        queue_.erase(m->seq);
+        m->state = "merged";
+        m->merged_into = id;
+        save(*m);
+    }
+    RangeBatch rb;
+    rb.lo = at;
+    rb.hi = at + run.size() - 1;
+    rb.job = id;
+    rg.batches.push_back(rb);
+    std::sort(rg.batches.begin(), rg.batches.end(), [](const RangeBatch& a, const RangeBatch& b) { return a.lo < b.lo; });
+    job_ranges_[id].insert(rg.id);
+    save_range(rg);
+    if (reused) advance_range(rg);
+    return Batched{&jobs_.at(id), reused};
 }
 
 void Service::worker(const std::string& prover) {
@@ -834,8 +985,22 @@ void Service::worker(const std::string& prover) {
                 if (lease) pool->give_back(lease->gpu);
                 continue;
             }
-            Job& j = jobs_.at(queue_.at(*pick));
-            queue_.erase(*pick);
+            Job* picked = &jobs_.at(queue_.at(*pick));
+            bool reused = false;
+            if (const auto b = batch_locked(*picked)) {
+                picked = b->job;
+                reused = b->reused;
+            } else {
+                queue_.erase(*pick);
+            }
+            Job& j = *picked;
+            if (reused) {
+                lock.unlock();
+                if (lease) pool->give_back(lease->gpu);
+                flush();
+                cv_.notify_all();
+                continue;
+            }
             j.state = "running";
             j.gpu = gpu;
             j.started_at = iso_now();
@@ -945,14 +1110,65 @@ Result<Service::PreExec> Service::execute_leaf(const Job& j) {
     }
     auto range = decode(*stream, j.chain_id);
     if (!range) return fail("leaf stream does not decode: " + std::string(to_string(range.error())));
-    if (range->terminal.number != j.to || range->anchor.number + 1 != j.to)
-        return fail("leaf stream describes block " + std::to_string(range->terminal.number) + ", not " + std::to_string(j.to));
-    if (auto r = write_atomic(work / "leaf.slots", to_hex(*stream) + "\n"); !r) return std::unexpected(r.error());
-    auto mfbd = read_file(lj.mfbd);
-    if (!mfbd) return fail("cannot read " + lj.mfbd.string());
-    if (auto r = write_atomic(d / "zisk.input", frame_zisk_input(*mfbd)); !r) return std::unexpected(r.error());
+    if (range->terminal.number != j.to || range->anchor.number != j.from) {
+        if (j.to - j.from == 1)
+            return fail("leaf stream describes block " + std::to_string(range->terminal.number) + ", not " + std::to_string(j.to));
+        return fail("leaf stream describes blocks " + std::to_string(range->anchor.number + 1) + ".." +
+                    std::to_string(range->terminal.number) + ", not " + std::to_string(j.from + 1) + ".." + std::to_string(j.to));
+    }
     std::copy(stream->begin(), stream->end(), p.stream.begin());
+    if (auto r = stage_leaf_inputs(j, p.stream); !r) return std::unexpected(r.error());
     return p;
+}
+
+Result<void> Service::stage_leaf_inputs(const Job& j, const Stream& stream) {
+    const fs::path d = dir(j.id);
+    const fs::path work = d / "work";
+    std::error_code ec;
+    fs::create_directories(work, ec);
+    if (auto r = write_atomic(work / "leaf.slots", to_hex(stream) + "\n"); !r) return std::unexpected(r.error());
+    auto mfbd = read_file(d / "input.mfbd");
+    if (!mfbd) return fail("cannot read " + (d / "input.mfbd").string());
+    if (auto r = write_atomic(d / "zisk.input", frame_zisk_input(*mfbd)); !r) return std::unexpected(r.error());
+    return {};
+}
+
+Result<void> Service::frame_batch(const Job& j) {
+    std::vector<std::string> files;
+    for (const auto& m : j.members) {
+        auto f = read_file(dir(m) / "input.mfbd");
+        if (!f) return fail("cannot read the witness of block job " + m);
+        files.push_back(std::move(*f));
+    }
+    auto framed = frame_mfbd_chain(files);
+    if (!framed) return fail("batch input: " + framed.error());
+    std::error_code ec;
+    fs::create_directories(dir(j.id), ec);
+    return write_atomic(dir(j.id) / "input.mfbd", *framed);
+}
+
+std::optional<Service::PreExec> Service::batch_pre_executed(const Job& j) {
+    std::vector<PreExec> got;
+    for (const auto& m : j.members)
+        if (const auto it = pre_.find(m); it != pre_.end()) got.push_back(it->second);
+    for (const auto& m : j.members) pre_.erase(m);
+    if (got.size() != j.members.size()) return std::nullopt;
+    Slots acc = to_slots(got.front().stream);
+    PreExec out;
+    out.steps = got.front().steps;
+    out.ms = got.front().ms;
+    for (size_t i = 1; i < got.size(); ++i) {
+        auto f = zilk::rollup::fold(acc, to_slots(got[i].stream), j.chain_id);
+        if (!f) return std::nullopt;
+        acc = *f;
+        out.ms += got[i].ms;
+        out.steps = out.steps && got[i].steps ? std::optional<uint64_t>(*out.steps + *got[i].steps) : std::nullopt;
+    }
+    out.stream = to_stream(acc);
+    auto range = decode(out.stream, j.chain_id);
+    if (!range || range->anchor.number != j.from || range->terminal.number != j.to) return std::nullopt;
+    if (!stage_leaf_inputs(j, out.stream)) return std::nullopt;
+    return out;
 }
 
 void Service::pre_execute_loop() {
@@ -985,7 +1201,11 @@ void Service::pre_execute_loop() {
         }
         if (stopping()) return;
         try {
-            if (auto r = execute_leaf(job)) pre_[job.id] = *r;
+            if (auto r = execute_leaf(job)) {
+                pre_[job.id] = *r;
+                std::lock_guard lock(mu_);
+                if (const auto it = jobs_.find(job.id); it != jobs_.end() && it->second.state == "queued") it->second.steps = r->steps;
+            }
         } catch (const std::exception& e) {
             std::cerr << "z6m_prove_server: pre-execute of " << job.id << ": " << e.what() << std::endl;
         }
@@ -1001,6 +1221,8 @@ Result<Outcome> Service::run_job(const Job& j, std::optional<int> gpu, const std
     Outcome out;
     if (j.kind == "leaf") {
         Result<PreExec> ex = fail("unset");
+        if (!j.members.empty())
+            if (auto f = frame_batch(j); !f) return std::unexpected(f.error());
         {
             const auto w0 = std::chrono::steady_clock::now();
             ++exec_waiters_;
@@ -1014,6 +1236,9 @@ Result<Outcome> Service::run_job(const Job& j, std::optional<int> gpu, const std
             if (const auto it = pre_.find(j.id); it != pre_.end()) {
                 ex = it->second;
                 pre_.erase(it);
+                add_stage_ms(j.id, "preExecute", ex->ms);
+            } else if (auto b = j.members.empty() ? std::nullopt : batch_pre_executed(j)) {
+                ex = *b;
                 add_stage_ms(j.id, "preExecute", ex->ms);
             } else {
                 set_stage(j.id, "execute");
@@ -1186,7 +1411,9 @@ HttpResponse Service::health() {
               {"keepAlive", {{"idleMs", KeepAlive{}.idle.count()}, {"maxRequests", KeepAlive{}.max_requests}}},
               {"rangeJobs",
                {{"retain", o_.range_retain}, {"retainGb", o_.range_retain_bytes >> 30}, {"clientTtlS", o_.range_client_ttl_s},
-                {"verifyThreads", o_.range_verify_threads}, {"maxSize", kMaxRangeSize}, {"ranges", ranges}}}};
+                {"verifyThreads", o_.range_verify_threads}, {"maxSize", kMaxRangeSize}, {"ranges", ranges},
+                {"maxBlocksPerProof", o_.max_blocks}, {"batching", o_.batch_adaptive ? "adaptive" : "fixed"},
+                {"batchSteps", o_.batch_steps}}}};
     const std::string want = expected_zisk_version(o_.base);
     if (provers_.contains("zisk") && normalize_version(detected) != normalize_version(want))
         h["warning"] = "detected ZisK " + detected + " differs from the expected " + want;
@@ -1216,6 +1443,7 @@ void Service::requeue_locked(Job& j, std::optional<Upload> upload) {
     j.verify_error.clear();
     j.gpu.reset();
     j.resident.reset();
+    j.merged_into.clear();
     j.ended_ms = 0;
     if (upload) {
         j.upload_ms = upload->ms;
@@ -1302,6 +1530,12 @@ HttpResponse Service::post_leaf(const HttpRequest& r) {
     if (!parse_u64(q("chainId"), chain) || (chain != kChiadoChainId && chain != 100))
         return error(400, "chainId must be 100 or 10200");
     if (!parse_u64(q("block"), block) || block == 0) return error(400, "block must be a positive integer");
+    uint64_t first = block;
+    if (r.query.contains("first") && (!parse_u64(q("first"), first) || first == 0 || first > block))
+        return error(400, "first must be a positive block number, at most block");
+    const uint64_t span = block - first + 1;
+    if (span > o_.max_blocks)
+        return error(400, "a block proof of " + std::to_string(span) + " blocks is over --max-blocks-per-proof " + std::to_string(o_.max_blocks));
     std::string sha = lower(q("elfSha256"));
     if (!sha.starts_with("0x")) sha = "0x" + sha;
     const std::string prover = r.query.contains("prover") ? r.query.at("prover") : "zisk";
@@ -1336,8 +1570,16 @@ HttpResponse Service::post_leaf(const HttpRequest& r) {
     }
     const std::string& body = enc.empty() ? r.body : decoded;
     if (body.size() < 16 || body.compare(0, 4, "MFBD") != 0) return error(400, "body is not an MFBD witness bundle");
-    const json params = {{"block", block}, {"chainId", chain}, {"elfSha256", sha}, {"prover", prover}};
-    return submit("leaf", params, body, chain, block - 1, block, {}, prover, Upload{r.body_ms, r.body.size()});
+    json params = {{"block", block}, {"chainId", chain}, {"elfSha256", sha}, {"prover", prover}};
+    if (span > 1) {
+        if (prover != "zisk") return error(400, "prover '" + prover + "' proves one block per proof");
+        uint64_t bundles = 0;
+        std::memcpy(&bundles, body.data() + 8, sizeof bundles);
+        if (bundles != span)
+            return error(400, "body holds " + std::to_string(bundles) + " bundles, first.." + std::to_string(block) + " is " + std::to_string(span) + " blocks");
+        params["first"] = first;
+    }
+    return submit("leaf", params, body, chain, first - 1, block, {}, prover, Upload{r.body_ms, r.body.size()});
 }
 
 Result<json> Service::body_json(const HttpRequest& r) const {
@@ -1472,20 +1714,71 @@ HttpResponse Service::get_proof(const std::string& id) {
 
 // ---- range jobs ----
 
+std::vector<Service::Seg> Service::segments(const Range& r) {
+    std::vector<Seg> v;
+    for (size_t i = 0; i < r.size;) {
+        size_t found = Seg::kNone;
+        for (size_t k = 0; k < r.batches.size() && found == Seg::kNone; ++k)
+            if (r.batches[k].lo <= i && i <= r.batches[k].hi) found = k;
+        if (found != Seg::kNone) {
+            v.push_back({r.batches[found].lo, r.batches[found].hi, found});
+            i = r.batches[found].hi + 1;
+        } else {
+            v.push_back({i, i, Seg::kNone});
+            ++i;
+        }
+    }
+    return v;
+}
+
+const std::string& Service::effective_job(const Range& r, size_t i) const {
+    for (const auto& b : r.batches)
+        if (b.lo <= i && i <= b.hi) return b.job;
+    return r.blocks[i].job;
+}
+
+bool Service::seg_final(const Range& r, const Seg& s) const {
+    const std::string& job = seg_job(r, s);
+    if (job.empty()) return false;
+    if (s.batch != Seg::kNone) return true;
+    const auto it = jobs_.find(job);
+    return it != jobs_.end() && it->second.state != "queued";
+}
+
+RangePlan Service::stable_plan(const Range& r, const std::vector<Seg>& segs) const {
+    std::vector<RangeSpan> spans;
+    for (const Seg& s : segs) {
+        if (!seg_final(r, s)) break;
+        spans.push_back({s.lo, s.hi});
+    }
+    return range_fold_plan(spans, spans.size() == segs.size());
+}
+
+RangePlan Service::projected_plan(const std::vector<Seg>& segs) {
+    std::vector<RangeSpan> spans;
+    for (const Seg& s : segs) spans.push_back({s.lo, s.hi});
+    return range_fold_plan(spans);
+}
+
 std::vector<std::string> Service::range_jobs(const Range& r) const {
     std::vector<std::string> ids;
     for (const auto& b : r.blocks)
         if (!b.job.empty()) ids.push_back(b.job);
-    for (const auto& f : r.folds)
+    for (const auto& b : r.batches)
+        if (!b.job.empty()) ids.push_back(b.job);
+    for (const auto& [span, f] : r.fold_jobs)
         if (!f.empty()) ids.push_back(f);
     if (!r.wrap.empty()) ids.push_back(r.wrap);
     return ids;
 }
 
 json Service::range_meta(const Range& r) const {
-    json blocks = json::array(), verified = json::object();
+    json blocks = json::array(), verified = json::object(), batches = json::array(), folds = json::array();
     for (const auto& b : r.blocks)
         blocks.push_back({{"hash", b.hash}, {"job", b.job}, {"publics", b.publics}, {"putAtMs", b.put_ms}});
+    for (const auto& b : r.batches) batches.push_back({{"lo", b.lo}, {"hi", b.hi}, {"job", b.job}, {"publics", b.publics}});
+    for (const auto& [span, f] : r.fold_jobs)
+        if (!f.empty()) folds.push_back({{"lo", span.first}, {"hi", span.second}, {"job", f}});
     for (const auto& id : range_jobs(r))
         if (const auto it = cpu_verify_.find(id); it != cpu_verify_.end() && it->second.state != "pending")
             verified[id] = {{"state", it->second.state}, {"error", it->second.error}, {"ms", it->second.ms}};
@@ -1494,8 +1787,8 @@ json Service::range_meta(const Range& r) const {
             {"keysFingerprint", r.keys}, {"state", r.state},         {"error", r.error},
             {"createdAt", r.created_at}, {"createdAtMs", r.created_ms}, {"firstPutAtMs", r.first_put_ms},
             {"resultAtMs", r.result_ms}, {"endedAtMs", r.ended_ms},  {"diskBytes", r.disk_bytes},
-            {"blocks", blocks},         {"folds", r.folds},          {"wrap", r.wrap},
-            {"verified", verified}};
+            {"blocks", blocks},         {"batches", batches},        {"foldJobs", folds},
+            {"wrap", r.wrap},           {"verified", verified}};
 }
 
 std::optional<Service::Range> Service::range_from_meta(const json& m) {
@@ -1517,11 +1810,18 @@ std::optional<Service::Range> Service::range_from_meta(const json& m) {
         r.ended_ms = m.value("endedAtMs", uint64_t{0});
         r.disk_bytes = m.value("diskBytes", uint64_t{0});
         if (r.size == 0 || r.size > kMaxRangeSize) return std::nullopt;
-        r.plan = range_fold_plan(r.size);
         for (const auto& b : m.at("blocks")) r.blocks.push_back({b.at("hash"), b.at("job"), b.at("publics"), b.at("putAtMs")});
-        r.folds = m.at("folds").get<std::vector<std::string>>();
+        if (m.contains("batches"))
+            for (const auto& b : m["batches"]) r.batches.push_back({b.at("lo"), b.at("hi"), b.at("job"), b.at("publics")});
+        if (m.contains("foldJobs"))
+            for (const auto& f : m["foldJobs"]) r.fold_jobs[{f.at("lo").get<size_t>(), f.at("hi").get<size_t>()}] = f.at("job").get<std::string>();
         r.wrap = m.at("wrap").get<std::string>();
-        if (r.blocks.size() != r.size || r.folds.size() != r.plan.nodes.size() - r.size) return std::nullopt;
+        if (r.blocks.size() != r.size) return std::nullopt;
+        size_t next = 0;
+        for (const auto& b : r.batches) {
+            if (b.lo < next || b.hi <= b.lo || b.hi >= r.size) return std::nullopt;
+            next = b.hi + 1;
+        }
         for (const auto& id : range_jobs(r))
             if (!is_job_id(id)) return std::nullopt;
         if (m.contains("verified") && m["verified"].is_object())
@@ -1565,12 +1865,25 @@ void Service::fail_range(Range& r, const std::string& why) {
 void Service::invalidate_block(Range& r, size_t i, const std::string& old_job, const std::string& new_job) {
     std::vector<std::string> drop;
     if (!old_job.empty() && old_job != new_job) drop.push_back(old_job);
-    for (size_t k = r.size; k < r.plan.nodes.size(); ++k) {
-        const auto& n = r.plan.nodes[k];
-        std::string& f = r.folds[k - r.size];
-        if (n.lo <= i && i <= n.hi && !f.empty()) {
-            drop.push_back(f);
-            f.clear();
+    for (auto it = r.batches.begin(); it != r.batches.end();) {
+        if (it->lo <= i && i <= it->hi) {
+            // The other blocks of a dropped batch prove again.
+            for (size_t k = it->lo; k <= it->hi; ++k) {
+                const auto j = jobs_.find(r.blocks[k].job);
+                if (k != i && j != jobs_.end() && j->second.state == "merged") requeue_locked(j->second, std::nullopt);
+            }
+            drop.push_back(it->job);
+            it = r.batches.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = r.fold_jobs.begin(); it != r.fold_jobs.end();) {
+        if (it->first.first <= i && i <= it->first.second) {
+            if (!it->second.empty()) drop.push_back(it->second);
+            it = r.fold_jobs.erase(it);
+        } else {
+            ++it;
         }
     }
     if (!r.wrap.empty()) {
@@ -1626,7 +1939,7 @@ void Service::advance_ranges_of(const std::string& job) {
 
 // Reused done jobs settle in one call.
 void Service::advance_range(Range& r) {
-    for (size_t pass = 0; pass < r.plan.nodes.size() + 2; ++pass)
+    for (size_t pass = 0; pass < 2 * r.size + 4; ++pass)
         if (!advance_range_once(r)) break;
 }
 
@@ -1653,50 +1966,54 @@ bool Service::advance_range_once(Range& r) {
     };
     auto index = [&](const std::string& id) { job_ranges_[id].insert(r.id); };
     bool all_ok = true;
-    for (size_t i = 0; i < r.size; ++i) {
-        RangeBlock& b = r.blocks[i];
-        const uint64_t n = r.first + i;
-        const std::string what = "block " + std::to_string(n);
-        if (b.job.empty()) {
+    const std::vector<Seg> segs = segments(r);
+    for (const Seg& sg : segs) {
+        const std::string& job = seg_job(r, sg);
+        const uint64_t n_lo = r.first + sg.lo, n_hi = r.first + sg.hi;
+        const std::string what = sg.lo == sg.hi ? "block " + std::to_string(n_lo) : "blocks " + std::to_string(n_lo) + ".." + std::to_string(n_hi);
+        if (job.empty()) {
             all_ok = false;
             continue;
         }
-        const int st = check(b.job, what);
+        const int st = check(job, what);
         if (st < 0) return false;
         if (st == 0) {
             all_ok = false;
             continue;
         }
-        if (b.publics.empty()) {
-            const Job& j = jobs_.at(b.job);
+        std::string& publics = seg_publics(r, sg);
+        if (publics.empty()) {
+            const Job& j = jobs_.at(job);
             const ProofStore store(dir(j.id) / "out", j.chain_id);
             auto text = read_file(store.manifest_path(j.prover == "zisk" ? kBackend : j.prover, Stage::leaf, j.from, j.to));
             auto m = text ? json::parse(*text, nullptr, false) : json();
             auto pub = m.is_object() && m.contains("publics") && m["publics"].is_string() ? from_hex(m["publics"].get<std::string>())
                                                                                          : std::nullopt;
             auto dec = pub ? decode(*pub, r.chain_id) : std::unexpected(DecodeError::length);
-            if (!dec || dec->terminal.number != n) {
-                fail_range(r, what + ": the block proof's publics do not describe block " + std::to_string(n));
+            if (!dec || dec->terminal.number != n_hi || dec->anchor.number + 1 != n_lo) {
+                fail_range(r, what + ": the block proof's publics do not describe " + (sg.lo == sg.hi ? what : "blocks " + std::to_string(n_lo) + ".." + std::to_string(n_hi)));
                 return false;
             }
-            if (to_hex(dec->terminal.hash) != b.hash) {
-                fail_range(r, what + ": the block proof is of hash " + to_hex(dec->terminal.hash) + ", X-Block-Hash was " + b.hash);
+            if (to_hex(dec->terminal.hash) != r.blocks[sg.hi].hash) {
+                fail_range(r, what + ": the block proof is of hash " + to_hex(dec->terminal.hash) + ", X-Block-Hash was " + r.blocks[sg.hi].hash);
                 return false;
             }
-            b.publics = m["publics"].get<std::string>();
+            publics = m["publics"].get<std::string>();
         }
-        const int v = cpu_verified(r, b.job, what);
+        const int v = cpu_verified(r, job, what);
         if (v < 0) return false;
         all_ok = all_ok && v == 1;
     }
-    for (size_t k = r.size; k < r.plan.nodes.size(); ++k) {
-        const RangePlanNode& n = r.plan.nodes[k];
+    const RangePlan plan = stable_plan(r, segs);
+    auto node_job = [&](size_t node) { return node < plan.size ? seg_job(r, segs[node]) : fold_job(r, plan.nodes[node]); };
+    for (size_t k = plan.size; k < plan.nodes.size(); ++k) {
+        const RangePlanNode& n = plan.nodes[k];
         const std::string what = "fold " + std::to_string(r.first + n.lo) + ".." + std::to_string(r.first + n.hi);
-        std::string& f = r.folds[k - r.size];
+        std::string& f = r.fold_jobs[{n.lo, n.hi}];
         if (f.empty()) {
             all_ok = false;
-            const std::string& a = node_job(r, n.left);
-            const std::string& b = node_job(r, n.right);
+            const std::string a = node_job(n.left);
+            const std::string b = node_job(n.right);
             const auto ja = a.empty() ? jobs_.end() : jobs_.find(a);
             const auto jb = b.empty() ? jobs_.end() : jobs_.find(b);
             if (ja == jobs_.end() || jb == jobs_.end() || ja->second.state != "done" || jb->second.state != "done") continue;
@@ -1716,7 +2033,11 @@ bool Service::advance_range_once(Range& r) {
         if (v < 0) return false;
         all_ok = all_ok && v == 1;
     }
-    const std::string& root = node_job(r, r.plan.root);
+    for (auto it = r.fold_jobs.begin(); it != r.fold_jobs.end();)
+        it = it->second.empty() ? r.fold_jobs.erase(it) : std::next(it);
+    const bool complete = plan.root != RangePlanNode::kNone;
+    if (!complete) all_ok = false;
+    const std::string root = complete ? node_job(plan.root) : std::string();
     if (r.wrap.empty()) {
         const auto jr = root.empty() ? jobs_.end() : jobs_.find(root);
         if (jr != jobs_.end() && jr->second.state == "done") {
@@ -1816,38 +2137,57 @@ json Service::job_brief(const Job& j) const {
 }
 
 json Service::range_status(const Range& r, bool live) const {
-    json blocks = json::array(), folds = json::array();
-    size_t put = 0, proven = 0, folded = 0, verified = 0, pending = 0;
+    json blocks = json::array(), folds = json::array(), proofs = json::array();
+    size_t put = 0, proven = 0, folded = 0, verified = 0, pending = 0, proofs_done = 0;
     auto count_verify = [&](const std::string& id) {
         const auto v = cpu_verify_.find(id);
         if (v == cpu_verify_.end()) return;
         verified += v->second.state == "ok";
         pending += v->second.state == "pending";
     };
-    for (size_t i = 0; i < r.size; ++i) {
-        const RangeBlock& b = r.blocks[i];
-        json e = {{"block", r.first + i}, {"hash", opt_str(b.hash)}, {"state", "missing"}};
-        if (!b.job.empty()) {
-            ++put;
-            if (const auto it = jobs_.find(b.job); it != jobs_.end()) {
-                e.merge_patch(job_brief(it->second));
-                proven += it->second.state == "done";
+    const std::vector<Seg> segs = segments(r);
+    for (const Seg& sg : segs) {
+        const std::string& job = seg_job(r, sg);
+        json span = {{"proofFirst", r.first + sg.lo}, {"proofLast", r.first + sg.hi}, {"proofBlocks", sg.hi - sg.lo + 1}};
+        for (size_t i = sg.lo; i <= sg.hi; ++i) {
+            const RangeBlock& b = r.blocks[i];
+            json e = {{"block", r.first + i}, {"hash", opt_str(b.hash)}, {"state", "missing"}};
+            if (!job.empty()) {
+                ++put;
+                if (const auto it = jobs_.find(job); it != jobs_.end()) {
+                    e.merge_patch(job_brief(it->second));
+                    proven += it->second.state == "done";
+                }
+                e["publics"] = opt_str(seg_publics(r, sg));
+                e["putAtMs"] = b.put_ms;
             }
-            e["publics"] = opt_str(b.publics);
-            e["putAtMs"] = b.put_ms;
-            count_verify(b.job);
+            e.update(span);
+            blocks.push_back(std::move(e));
         }
-        blocks.push_back(std::move(e));
+        if (job.empty()) continue;
+        json p = span;
+        p["first"] = r.first + sg.lo;
+        p["last"] = r.first + sg.hi;
+        p["blocks"] = sg.hi - sg.lo + 1;
+        p["state"] = "missing";
+        if (const auto it = jobs_.find(job); it != jobs_.end()) {
+            p.merge_patch(job_brief(it->second));
+            proofs_done += it->second.state == "done";
+            count_verify(job);
+        }
+        p["publics"] = opt_str(seg_publics(r, sg));
+        proofs.push_back(std::move(p));
     }
+    const RangePlan plan = projected_plan(segs);
     auto name = [&](size_t node) {
-        const auto& n = r.plan.nodes[node];
+        const auto& n = plan.nodes[node];
         return std::to_string(r.first + n.lo - 1) + "-" + std::to_string(r.first + n.hi);
     };
-    for (size_t k = r.size; k < r.plan.nodes.size(); ++k) {
-        const auto& n = r.plan.nodes[k];
-        json e = {{"index", k - r.size}, {"anchor", r.first + n.lo - 1}, {"terminal", r.first + n.hi}, {"left", name(n.left)},
+    for (size_t k = plan.size; k < plan.nodes.size(); ++k) {
+        const auto& n = plan.nodes[k];
+        json e = {{"index", k - plan.size}, {"anchor", r.first + n.lo - 1}, {"terminal", r.first + n.hi}, {"left", name(n.left)},
                   {"right", name(n.right)}, {"level", n.level}, {"state", "waiting"}};
-        const std::string& f = r.folds[k - r.size];
+        const std::string f = fold_job(r, n);
         if (!f.empty())
             if (const auto it = jobs_.find(f); it != jobs_.end()) {
                 e.merge_patch(job_brief(it->second));
@@ -1873,11 +2213,15 @@ json Service::range_status(const Range& r, bool live) const {
               {"resultAtMs", r.result_ms == 0 ? json(nullptr) : json(r.result_ms)},
               {"wallMs", r.result_ms > r.first_put_ms && r.first_put_ms > 0 ? json(r.result_ms - r.first_put_ms) : json(nullptr)},
               {"blocks", blocks},
+              {"proofs", proofs},
               {"folds", folds},
               {"wrap", wrap},
+              {"batching",
+               {{"mode", o_.batch_adaptive ? "adaptive" : "fixed"}, {"maxBlocksPerProof", o_.max_blocks}, {"stepBudget", o_.batch_steps}}},
               {"progress",
-               {{"blocksPut", put}, {"blocksDone", proven}, {"foldsDone", folded}, {"foldsTotal", r.plan.nodes.size() - r.size},
-                {"verified", verified}, {"verifyPending", pending}, {"verifyTotal", r.plan.nodes.size()}}}};
+               {{"blocksPut", put}, {"blocksDone", proven}, {"proofsDone", proofs_done}, {"foldsDone", folded},
+                {"foldsTotal", plan.nodes.size() - plan.size}, {"verified", verified}, {"verifyPending", pending},
+                {"verifyTotal", plan.nodes.size()}}}};
     if (live) {
         s["version"] = sha256_hex(s.dump()).substr(2, 16);
         const uint64_t now = now_ms();
@@ -1929,9 +2273,7 @@ HttpResponse Service::post_range(const HttpRequest& r) {
         nr.keys = keys;
         nr.created_at = iso_now();
         nr.created_ms = nr.client_ms = now_ms();
-        nr.plan = range_fold_plan(*size);
         nr.blocks.resize(*size);
-        nr.folds.resize(nr.plan.nodes.size() - *size);
         it = ranges_.emplace(id, std::move(nr)).first;
         save_range(it->second);
         return reply(202, {{"rangeId", id}, {"state", it->second.state}});
@@ -1966,9 +2308,10 @@ HttpResponse Service::put_range_block(const HttpRequest& r, const std::string& i
         // A new hash (reorg) may revive a failed range.
         if (rg.state == "failed" && b.hash == hash) return error(409, "range failed: " + rg.error + " (POST /v1/range again to retry)");
         if (b.hash == hash && !b.job.empty()) {
-            const auto j = jobs_.find(b.job);
+            const std::string& eff = effective_job(rg, n - rg.first);
+            const auto j = jobs_.find(eff);
             const std::string st = j == jobs_.end() ? "missing" : j->second.state;
-            return reply(st == "done" ? 200 : 202, {{"rangeId", id}, {"block", n}, {"jobId", b.job}, {"state", st}, {"replaced", false}});
+            return reply(st == "done" ? 200 : 202, {{"rangeId", id}, {"block", n}, {"jobId", eff}, {"state", st}, {"replaced", false}});
         }
         snap = rg;
     }
@@ -2020,13 +2363,16 @@ HttpResponse Service::put_range_block(const HttpRequest& r, const std::string& i
     b.hash = hash;
     b.job = sub.id;
     b.publics.clear();
+    if (const auto jt = jobs_.find(sub.id); jt != jobs_.end() && jt->second.state == "merged" && effective_job(rg, n - rg.first) == sub.id)
+        requeue_locked(jt->second, std::nullopt);
     b.put_ms = now_ms();
     if (rg.first_put_ms == 0) rg.first_put_ms = b.put_ms;
     job_ranges_[sub.id].insert(id);
     advance_range(rg);
     save_range(rg);
-    const std::string st = jobs_.at(sub.id).state;
-    return reply(st == "done" ? 200 : 202, {{"rangeId", id}, {"block", n}, {"jobId", sub.id}, {"state", st}, {"replaced", replaced}});
+    const std::string& eff = effective_job(rg, n - rg.first);
+    const std::string st = jobs_.at(eff).state;
+    return reply(st == "done" ? 200 : 202, {{"rangeId", id}, {"block", n}, {"jobId", eff}, {"state", st}, {"replaced", replaced}});
 }
 
 HttpResponse Service::get_range(const std::string& id, uint64_t wait_s, const std::string& version) {
@@ -2082,7 +2428,7 @@ HttpResponse Service::get_range_proof(const std::string& id, uint64_t n) {
         Range& rg = it->second;
         rg.client_ms = now_ms();
         if (n < rg.first || n >= rg.first + rg.size) return error(404, "block " + std::to_string(n) + " is not in the range");
-        job = rg.blocks[n - rg.first].job;
+        job = effective_job(rg, n - rg.first);
     }
     if (job.empty()) return error(409, "block " + std::to_string(n) + " has no witness yet");
     return get_proof(job);
@@ -2251,6 +2597,8 @@ constexpr const char* kUsage =
     "                        [--proving-key DIR] [--proving-key-snark DIR] [--gpu] [--zisk-timeout-s N (3600)]\n"
     "                        [--range-retain N (64)] [--range-retain-gb N (50)] [--range-client-ttl-s N (1800)]\n"
     "                        [--range-verify-threads N (2)]\n"
+    "                        [--max-blocks-per-proof N (10, at most 64)] [--range-batching adaptive|fixed (adaptive)]\n"
+    "                        [--range-batch-steps N (0: no budget)]: range jobs prove the pending blocks of a range together\n"
     "                        [--stage-leaf-elf auto|on|off (auto: on with a real ZisK)]: put --leaf-elf where cargo-zisk\n"
     "                         aggregate looks up the TOML's allow-listed program; refuse a different file there\n"
     "exit codes: 128 + signal when stopped by one, 1 runtime error, 2 usage or configuration\n";
@@ -2263,7 +2611,8 @@ int run_prove_server(const std::vector<std::string>& args, std::ostream& out, st
                                    "--leaf-cmd", "--leaf-arg", "--leaf-timeout", "--range-retain", "--range-retain-gb",
                                    "--range-client-ttl-s", "--range-verify-threads", "--gpu-pool", "--gpu-free-mib",
                                    "--gpu-mem-cmd", "--gpu-pool-poll-ms", "--stage-leaf-elf", "--airbender-bin",
-                                   "--airbender-guest", "--airbender-vk", "--airbender-idle-s", "--airbender-timeout-s"};
+                                   "--airbender-guest", "--airbender-vk", "--airbender-idle-s", "--airbender-timeout-s",
+                                   "--max-blocks-per-proof", "--range-batching", "--range-batch-steps"};
         f.insert(std::begin(kBackendValueFlags), std::end(kBackendValueFlags));
         return f;
     }();
@@ -2393,6 +2742,20 @@ int run_prove_server(const std::vector<std::string>& args, std::ostream& out, st
         else o.range_verify_threads = static_cast<unsigned>(v);
         opt.erase(flag);
     }
+    if (opt.contains("--max-blocks-per-proof")) {
+        uint64_t v = 0;
+        if (!parse_u64(opt["--max-blocks-per-proof"], v) || v == 0 || v > kGuestMaxBlocks)
+            return usage("--max-blocks-per-proof must be 1.." + std::to_string(kGuestMaxBlocks));
+        o.max_blocks = static_cast<size_t>(v);
+    }
+    if (opt.contains("--range-batching")) {
+        const std::string& m = opt["--range-batching"];
+        if (m != "adaptive" && m != "fixed") return usage("--range-batching must be adaptive or fixed");
+        o.batch_adaptive = m == "adaptive";
+    }
+    if (opt.contains("--range-batch-steps") && !parse_u64(opt["--range-batch-steps"], o.batch_steps))
+        return usage("bad --range-batch-steps");
+    for (const char* f : {"--max-blocks-per-proof", "--range-batching", "--range-batch-steps"}) opt.erase(f);
     if (opt.contains("--stage-leaf-elf")) {
         o.stage_leaf_elf = opt["--stage-leaf-elf"];
         if (o.stage_leaf_elf != "auto" && o.stage_leaf_elf != "on" && o.stage_leaf_elf != "off")

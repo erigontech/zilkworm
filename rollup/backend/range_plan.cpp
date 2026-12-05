@@ -6,7 +6,14 @@
 namespace zilk::rollup {
 
 RangePlan range_fold_plan(size_t size) {
+    std::vector<RangeSpan> spans(size);
+    for (size_t i = 0; i < size; ++i) spans[i] = {i, i};
+    return range_fold_plan(spans);
+}
+
+RangePlan range_fold_plan(const std::vector<RangeSpan>& spans, bool complete) {
     RangePlan p;
+    const size_t size = spans.size();
     p.size = size;
     if (size == 0) return p;
     auto fold = [&](size_t a, size_t b) {
@@ -19,7 +26,7 @@ RangePlan range_fold_plan(size_t size) {
         p.nodes.push_back(n);
         return p.nodes.size() - 1;
     };
-    for (size_t i = 0; i < size; ++i) p.nodes.push_back({RangePlanNode::kNone, RangePlanNode::kNone, i, i, 0});
+    for (size_t i = 0; i < size; ++i) p.nodes.push_back({RangePlanNode::kNone, RangePlanNode::kNone, spans[i].lo, spans[i].hi, 0});
     std::vector<size_t> stack;
     for (size_t i = 0; i < size; ++i) {
         stack.push_back(i);
@@ -29,6 +36,10 @@ RangePlan range_fold_plan(size_t size) {
             const size_t a = stack.back();
             stack.back() = fold(a, b);
         }
+    }
+    if (!complete) {
+        p.root = RangePlanNode::kNone;
+        return p;
     }
     size_t acc = stack.front();
     for (size_t k = 1; k < stack.size(); ++k) acc = fold(acc, stack[k]);

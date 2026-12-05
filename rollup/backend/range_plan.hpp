@@ -15,13 +15,22 @@ struct RangePlanNode {
     unsigned level = 0;
 };
 
-// Blocks first, then folds in binary-counter order.
+// Proofs first (one per span), then folds in binary-counter order.
 struct RangePlan {
     size_t size = 0;
     std::vector<RangePlanNode> nodes;
-    size_t root = 0;
+    size_t root = 0;  // kNone while the plan is a prefix
 };
 
+// Block offsets covered by one proof, inclusive.
+struct RangeSpan {
+    size_t lo = 0, hi = 0;
+};
+
+// Spans are adjacent and in order; a prefix plan (complete = false) leaves out the closing folds.
+RangePlan range_fold_plan(const std::vector<RangeSpan>& spans, bool complete = true);
+
+// One single-block proof per block.
 RangePlan range_fold_plan(size_t size);
 
 // "lo-hi" offsets of every fold, in plan order.

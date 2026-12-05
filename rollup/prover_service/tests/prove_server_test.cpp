@@ -15,6 +15,7 @@
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <iterator>
 #include <set>
@@ -31,6 +32,7 @@
 #include "gpu_pool.hpp"
 #include "hex.hpp"
 #include "http.hpp"
+#include "leaf_input.hpp"
 #include "range_plan.hpp"
 #include "subprocess.hpp"
 #include "zstd_codec.hpp"
@@ -172,11 +174,15 @@ struct Fixture {
                           "' ] && [ \"$1\" = prove ] && export Z6M_FAKE_ZISK_SLEEP_MS=8000\nexec " +
                           std::string(ROLLUP_FAKE_ZISK) + " \"$@\"");
     }
-    std::vector<std::string> server_args(const fs::path& jobs, const std::string& zisk = ROLLUP_FAKE_ZISK) const {
-        return {"--listen", "127.0.0.1:0", "--jobs-dir", jobs.string(), "--leaf-cmd", ROLLUP_FAKE_LEAF, "--allow-fake-leaf",
+    // One block per proof unless the test gives its own batching flags.
+    std::vector<std::string> server_args(const fs::path& jobs, const std::string& zisk = ROLLUP_FAKE_ZISK,
+                                         const std::vector<std::string>& extra = {"--max-blocks-per-proof", "1"}) const {
+        std::vector<std::string> a = {"--listen", "127.0.0.1:0", "--jobs-dir", jobs.string(), "--leaf-cmd", ROLLUP_FAKE_LEAF, "--allow-fake-leaf",
                 "--zisk-cli", zisk, "--zisk-dev-cli", zisk, "--zisk-host", zisk,
                 "--leaf-elf", (dir / "leaf.elf").string(), "--aggregation-toml", (dir / "gnosis.toml").string(),
                 "--keys-json", (dir / "keys.json").string()};
+        a.insert(a.end(), extra.begin(), extra.end());
+        return a;
     }
 };
 
@@ -1924,4 +1930,320 @@ TEST_CASE("gpu pool: a warm card is taken only by the prover that holds it", "[p
     const auto after = pool.take([] { return false; }, "airbender");
     REQUIRE(after);
     CHECK(pool.stats()["cards"][0]["heldBy"] == "airbender");
+}
+
+namespace {
+
+const std::vector<std::string> kBatchFlags = {"--max-blocks-per-proof", "10"};
+
+std::string chain_of(const std::vector<uint64_t>& blocks) {
+    std::vector<std::string> files;
+    for (const uint64_t n : blocks) files.push_back(slurp(samples() / std::to_string(n) / "witness.mfbd"));
+    return frame_mfbd_chain(files).value();
+}
+
+Reply post_span(const Server& s, const std::string& elf, uint64_t first, uint64_t last, const std::string& body, const std::string& extra = "") {
+    return http(s.port, "POST",
+                "/v1/leaf?chainId=10200&block=" + std::to_string(last) + "&first=" + std::to_string(first) + "&elfSha256=" + elf + extra, body,
+                "application/octet-stream");
+}
+
+// Waits until the range wrapper holds its first prove, so later blocks queue behind it.
+void wait_held(const Fixture& fx) {
+    for (int i = 0; i < 400 && !fs::exists(fx.dir / "held"); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    REQUIRE(fs::exists(fx.dir / "held"));
+}
+
+std::vector<std::pair<uint64_t, uint64_t>> proof_spans(const json& st) {
+    std::vector<std::pair<uint64_t, uint64_t>> v;
+    for (const auto& p : st["proofs"]) v.emplace_back(p["first"].get<uint64_t>(), p["last"].get<uint64_t>());
+    return v;
+}
+
+using Spans = std::vector<std::pair<uint64_t, uint64_t>>;
+
+// Opens a range, proves its first block alone behind the hold, queues the rest, releases the card.
+json held_range(const Fixture& fx, RangeClient& rc, uint64_t size, const std::function<void()>& before_release = {}) {
+    std::ofstream(fx.dir / "hold") << "x";
+    rc.open(kA, size, fx.elf_sha);
+    REQUIRE((rc.put(kA).status == 202));
+    wait_held(fx);
+    for (uint64_t i = 1; i < size; ++i) REQUIRE((rc.put(kA + i).status == 202));
+    if (before_release) before_release();
+    fs::remove(fx.dir / "held");
+    return rc.wait("done");
+}
+
+}  // namespace
+
+TEST_CASE("range plan: spans of several blocks and prefix plans", "[range]") {
+    CHECK(fold_order(range_fold_plan(std::vector<RangeSpan>{{0, 3}, {4, 4}, {5, 9}})) == "0-4,0-9");
+    CHECK(fold_order(range_fold_plan(std::vector<RangeSpan>{{0, 4}, {5, 9}})) == "0-9");
+    CHECK(fold_order(range_fold_plan(std::vector<RangeSpan>{{0, 0}, {1, 9}})) == "0-9");
+    CHECK(fold_order(range_fold_plan(std::vector<RangeSpan>{{0, 1}, {2, 3}, {4, 5}, {6, 9}})) == "0-3,4-9,0-9");
+    const RangePlan one = range_fold_plan(std::vector<RangeSpan>{{0, 9}});
+    CHECK(one.nodes.size() == 1);
+    CHECK(one.root == 0);
+    CHECK(one.nodes[0].lo == 0);
+    CHECK(one.nodes[0].hi == 9);
+    const RangePlan prefix = range_fold_plan(std::vector<RangeSpan>{{0, 0}, {1, 1}, {2, 2}}, false);
+    CHECK(fold_order(prefix) == "0-1");
+    CHECK(prefix.root == RangePlanNode::kNone);
+    CHECK(range_fold_plan(std::vector<RangeSpan>{}, false).nodes.empty());
+    for (const auto& sp : {std::vector<RangeSpan>{{0, 2}, {3, 3}, {4, 8}, {9, 9}}, std::vector<RangeSpan>{{0, 0}, {1, 4}, {5, 5}}}) {
+        const RangePlan p = range_fold_plan(sp);
+        CHECK(p.nodes.size() == 2 * sp.size() - 1);
+        CHECK(p.nodes[p.root].lo == sp.front().lo);
+        CHECK(p.nodes[p.root].hi == sp.back().hi);
+        for (size_t k = p.size; k < p.nodes.size(); ++k) CHECK(p.nodes[p.nodes[k].left].hi + 1 == p.nodes[p.nodes[k].right].lo);
+    }
+}
+
+TEST_CASE("block proof endpoint: spans of several blocks", "[prove_server][batch]") {
+    Fixture fx("span_api");
+    Server s(fx.server_args(fx.dir / "jobs", ROLLUP_FAKE_ZISK, {"--max-blocks-per-proof", "3"}), fx.dir / "srv");
+    const json h = http(s.port, "GET", "/v1/health").j();
+    CHECK(h["rangeJobs"]["maxBlocksPerProof"] == 3);
+    CHECK(h["rangeJobs"]["batching"] == "adaptive");
+
+    // K = 1 keeps its request shape and job id (no first parameter in the id).
+    const std::string one = s.post_leaf(kA, fx.elf_sha);
+    const json oj = s.wait(one);
+    CHECK(oj["blocks"] == 1);
+    CHECK(oj["firstBlock"] == kA);
+    CHECK(oj["lastBlock"] == kA);
+    const Reply same = post_span(s, fx.elf_sha, kA, kA, slurp(samples() / std::to_string(kA) / "witness.mfbd"));
+    CHECK(same.j()["jobId"] == one);
+
+    // K = 3 through the same endpoint.
+    const Reply good = post_span(s, fx.elf_sha, kA, kA + 2, chain_of({kA, kA + 1, kA + 2}));
+    INFO(good.body);
+    REQUIRE(good.status == 202);
+    const json gj = s.wait(good.j()["jobId"]);
+    CHECK(gj["firstBlock"] == kA);
+    CHECK(gj["lastBlock"] == kA + 2);
+    CHECK(gj["blocks"] == 3);
+    CHECK(gj["from"] == kA - 1);
+    CHECK(gj["to"] == kA + 2);
+    const json pub = http(s.port, "GET", "/v1/jobs/" + good.j()["jobId"].get<std::string>() + "/result").j();
+    const auto dec = decode(*from_hex(pub["publics"].get<std::string>()), 10200);
+    REQUIRE(dec);
+    CHECK(dec->anchor.number == kA - 1);
+    CHECK(dec->terminal.number == kA + 2);
+
+    // Refusals.
+    const std::string body2 = chain_of({kA, kA + 1});
+    const Reply over = post_span(s, fx.elf_sha, kA, kA + 3, chain_of({kA, kA + 1, kA + 2, kA + 3}));
+    CHECK(over.status == 400);
+    CHECK(over.body.find("over --max-blocks-per-proof 3") != std::string::npos);
+    CHECK(post_span(s, fx.elf_sha, kA + 2, kA, body2).status == 400);
+    CHECK(post_span(s, fx.elf_sha, 0, kA, body2).status == 400);
+    const Reply count = post_span(s, fx.elf_sha, kA, kA + 1, slurp(samples() / std::to_string(kA) / "witness.mfbd"));
+    CHECK(count.status == 400);
+    CHECK(count.body.find("holds 1 bundles") != std::string::npos);
+    const Reply wide = post_span(s, fx.elf_sha, kA, kA + 2, body2);
+    CHECK(wide.status == 400);
+    CHECK(wide.body.find("holds 2 bundles") != std::string::npos);
+    CHECK(post_span(s, fx.elf_sha, kA, kA + 1, body2, "&prover=airbender").status == 400);
+
+    // The right number of bundles for blocks that do not chain: the executor refuses them.
+    const Reply gap = post_span(s, fx.elf_sha, kA, kA + 1, chain_of({kA, kA + 2}));
+    REQUIRE(gap.status == 202);
+    CHECK(s.wait(gap.j()["jobId"], "failed")["error"].get<std::string>().find("leaf executor") != std::string::npos);
+    const Reply swapped = post_span(s, fx.elf_sha, kA, kA + 1, chain_of({kA + 1, kA}));
+    REQUIRE(swapped.status == 202);
+    CHECK(s.wait(swapped.j()["jobId"], "failed")["error"].get<std::string>().find("leaf executor") != std::string::npos);
+
+    // Chained blocks labelled with another span: the stream check names both spans.
+    const Reply moved = post_span(s, fx.elf_sha, kA + 1, kA + 2, body2);
+    REQUIRE(moved.status == 202);
+    const std::string err = s.wait(moved.j()["jobId"], "failed")["error"];
+    CHECK(err == "leaf stream describes blocks " + std::to_string(kA) + ".." + std::to_string(kA + 1) + ", not " + std::to_string(kA + 1) +
+                     ".." + std::to_string(kA + 2));
+
+    // Multi-block proofs fold, and the fold wraps.
+    const Reply a = post_span(s, fx.elf_sha, kA, kA + 1, body2);
+    const Reply b = post_span(s, fx.elf_sha, kA + 2, kA + 4 > kA + 2 ? kA + 3 : kA + 2, chain_of({kA + 2, kA + 3}));
+    REQUIRE(a.status == 202);
+    REQUIRE(b.status == 202);
+    s.wait(a.j()["jobId"]);
+    s.wait(b.j()["jobId"]);
+    const std::string fold = s.post("/v1/fold", {{"a", a.j()["jobId"]}, {"b", b.j()["jobId"]}});
+    s.wait(fold);
+    const json fres = http(s.port, "GET", "/v1/jobs/" + fold + "/result").j();
+    const auto fd = decode(*from_hex(fres["publics"].get<std::string>()), 10200);
+    REQUIRE(fd);
+    CHECK(fd->anchor.number == kA - 1);
+    CHECK(fd->terminal.number == kA + 3);
+    const std::string wrap = s.post("/v1/wrap", {{"job", fold}});
+    s.wait(wrap);
+    CHECK(s.verify(a.j()["jobId"])["ok"] == true);
+    CHECK(s.verify(fold)["ok"] == true);
+    // A fold of the wrong order is refused.
+    const Reply bad = http(s.port, "POST", "/v1/fold", json{{"a", b.j()["jobId"]}, {"b", a.j()["jobId"]}}.dump());
+    CHECK(bad.status == 400);
+    CHECK(bad.body.find("not adjacent") != std::string::npos);
+}
+
+TEST_CASE("range job: pending blocks prove together, folds chain the proofs", "[prove_server][range][batch]") {
+    Fixture fx("batch_adaptive");
+    Server s(fx.server_args(fx.dir / "jobs", range_wrapper(fx).string(), kBatchFlags), fx.dir / "srv");
+    RangeClient rc{s, ""};
+    const json st = held_range(fx, rc, 10);
+    CHECK(proof_spans(st) == Spans{{kA, kA}, {kA + 1, kA + 9}});
+    CHECK(st["batching"]["mode"] == "adaptive");
+    CHECK(st["progress"]["blocksDone"] == 10);
+    CHECK(st["progress"]["proofsDone"] == 2);
+    CHECK(st["progress"]["foldsTotal"] == 1);
+    CHECK(st["progress"]["foldsDone"] == 1);
+    CHECK(st["progress"]["verified"] == 3);
+    REQUIRE(st["folds"].size() == 1);
+    CHECK(st["folds"][0]["anchor"] == kA - 1);
+    CHECK(st["folds"][0]["terminal"] == kA + 9);
+    CHECK(st["folds"][0]["left"] == std::to_string(kA - 1) + "-" + std::to_string(kA));
+    CHECK(st["folds"][0]["right"] == std::to_string(kA) + "-" + std::to_string(kA + 9));
+    for (size_t i = 1; i < 10; ++i) {
+        const json& b = st["blocks"][i];
+        CHECK(b["proofBlocks"] == 9);
+        CHECK(b["proofFirst"] == kA + 1);
+        CHECK(b["proofLast"] == kA + 9);
+        CHECK(b["jobId"] == st["blocks"][1]["jobId"]);
+        CHECK(b["verify"] == "ok");
+    }
+    CHECK(st["blocks"][0]["proofBlocks"] == 1);
+    const std::string batch = st["blocks"][1]["jobId"];
+    const json bj = http(s.port, "GET", "/v1/jobs/" + batch).j();
+    CHECK(bj["members"].size() == 9);
+    CHECK(bj["firstBlock"] == kA + 1);
+    CHECK(bj["lastBlock"] == kA + 9);
+    CHECK(bj["blocks"] == 9);
+    const json member = http(s.port, "GET", "/v1/jobs/" + bj["members"][3].get<std::string>()).j();
+    CHECK(member["state"] == "merged");
+    CHECK(member["mergedInto"] == batch);
+    // Any block of a batch serves the batch proof.
+    const Reply p3 = http(s.port, "GET", "/v1/range/" + rc.id + "/block/" + std::to_string(kA + 3) + "/proof");
+    const Reply p9 = http(s.port, "GET", "/v1/range/" + rc.id + "/block/" + std::to_string(kA + 9) + "/proof");
+    CHECK(p3.status == 200);
+    CHECK(p3.body == p9.body);
+    CHECK(st["blocks"][3]["proofSha256"] == sha_hex(p3.body));
+    // The same blocks sent again are the same proofs.
+    const Reply again = rc.put(kA + 4);
+    CHECK(again.j()["jobId"] == batch);
+    CHECK(again.j()["state"] == "done");
+    CHECK(again.j()["replaced"] == false);
+
+    const json result = http(s.port, "GET", "/v1/range/" + rc.id + "/result").j();
+    const auto dec = decode(*from_hex(result["publics"].get<std::string>()), 10200);
+    REQUIRE(dec);
+    CHECK(dec->anchor.number == kA - 1);
+    CHECK(dec->terminal.number == kA + 9);
+    CHECK(result["isAggregate"] == true);
+    CHECK(children_of(s.pid) == 0);
+}
+
+TEST_CASE("range job: the cap and the range boundary limit a batch", "[prove_server][range][batch]") {
+    Fixture fx("batch_cap");
+    Server s(fx.server_args(fx.dir / "jobs", range_wrapper(fx).string(), {"--max-blocks-per-proof", "4"}), fx.dir / "srv");
+    RangeClient rc{s, ""};
+    const json st = held_range(fx, rc, 10);
+    CHECK(proof_spans(st) == Spans{{kA, kA}, {kA + 1, kA + 4}, {kA + 5, kA + 8}, {kA + 9, kA + 9}});
+    CHECK(st["progress"]["foldsTotal"] == 3);
+    CHECK(st["folds"].size() == 3);
+    // Binary counter over the four proofs.
+    CHECK(st["folds"][0]["terminal"] == kA + 4);
+    CHECK(st["folds"][1]["terminal"] == kA + 9);
+    CHECK(st["folds"][2]["terminal"] == kA + 9);
+    CHECK(st["state"] == "done");
+
+    // Two open ranges never mix their blocks.
+    Fixture fx2("batch_boundary");
+    Server s2(fx2.server_args(fx2.dir / "jobs", range_wrapper(fx2).string(), kBatchFlags), fx2.dir / "srv");
+    std::ofstream(fx2.dir / "hold") << "x";
+    RangeClient r1{s2, ""}, r2{s2, ""};
+    r1.open(kA, 3, fx2.elf_sha);
+    r2.open(kA + 3, 3, fx2.elf_sha);
+    REQUIRE(r1.put(kA).status == 202);
+    wait_held(fx2);
+    for (uint64_t i = 1; i < 3; ++i) REQUIRE(r1.put(kA + i).status == 202);
+    for (uint64_t i = 3; i < 6; ++i) REQUIRE(r2.put(kA + i).status == 202);
+    fs::remove(fx2.dir / "held");
+    const json a = r1.wait("done"), b = r2.wait("done");
+    CHECK(proof_spans(a) == Spans{{kA, kA}, {kA + 1, kA + 2}});
+    CHECK(proof_spans(b) == Spans{{kA + 3, kA + 5}});
+    CHECK(b["folds"].size() == 0);
+}
+
+TEST_CASE("range job: a step budget ends a batch", "[prove_server][range][batch]") {
+    Fixture fx("batch_steps");
+    const fs::path leaf = script(fx.dir, "leaf_steps.sh", "echo 'z6m_zisk_leaf: steps 100' >&2\nexec '" + std::string(ROLLUP_FAKE_LEAF) + "' \"$@\"");
+    std::vector<std::string> args = fx.server_args(fx.dir / "jobs", range_wrapper(fx).string(), {"--max-blocks-per-proof", "10", "--range-batch-steps", "250"});
+    for (size_t i = 0; i + 1 < args.size(); ++i)
+        if (args[i] == "--leaf-cmd") args[i + 1] = leaf.string();
+    Server s(args, fx.dir / "srv");
+    CHECK(http(s.port, "GET", "/v1/health").j()["rangeJobs"]["batchSteps"] == 250);
+    RangeClient rc{s, ""};
+    const json st = held_range(fx, rc, 10, [&] {
+        for (int i = 0; i < 400; ++i) {
+            bool known = true;
+            const json now = rc.status();
+            for (size_t k = 1; k < 10; ++k) known = known && now["blocks"][k]["steps"].is_number_unsigned();
+            if (known) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+    });
+    CHECK(proof_spans(st) == Spans{{kA, kA}, {kA + 1, kA + 2}, {kA + 3, kA + 4}, {kA + 5, kA + 6}, {kA + 7, kA + 8}, {kA + 9, kA + 9}});
+    for (const auto& p : st["proofs"]) CHECK(p["steps"].is_number_unsigned());
+}
+
+TEST_CASE("range job: fixed batching waits for the whole range and proves it once", "[prove_server][range][batch]") {
+    Fixture fx("batch_fixed");
+    Server s(fx.server_args(fx.dir / "jobs", range_wrapper(fx).string(), {"--max-blocks-per-proof", "10", "--range-batching", "fixed"}),
+             fx.dir / "srv");
+    CHECK(http(s.port, "GET", "/v1/health").j()["rangeJobs"]["batching"] == "fixed");
+    RangeClient rc{s, ""};
+    rc.open(kA, 10, fx.elf_sha);
+    for (uint64_t i = 0; i < 9; ++i) REQUIRE(rc.put(kA + i).status == 202);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    json st = rc.status();
+    for (const auto& b : st["blocks"]) CHECK((b["state"] == "queued" || b["state"] == "missing"));
+    CHECK(st["proofs"].size() == 9);
+    REQUIRE(rc.put(kA + 9).status == 202);
+    st = rc.wait("done");
+    CHECK(proof_spans(st) == Spans{{kA, kA + 9}});
+    CHECK(st["folds"].size() == 0);
+    CHECK(st["progress"]["foldsTotal"] == 0);
+    CHECK(st["progress"]["proofsDone"] == 1);
+    CHECK(st["wrap"]["state"] == "done");
+    CHECK(st["blocks"][0]["proofBlocks"] == 10);
+    const json result = http(s.port, "GET", "/v1/range/" + rc.id + "/result").j();
+    const auto dec = decode(*from_hex(result["publics"].get<std::string>()), 10200);
+    REQUIRE(dec);
+    CHECK(dec->anchor.number == kA - 1);
+    CHECK(dec->terminal.number == kA + 9);
+    CHECK(result["isAggregate"] == false);
+    CHECK(s.verify(st["wrap"]["jobId"])["ok"] == true);
+}
+
+TEST_CASE("range job: a reorg inside a batch proves its other blocks again", "[prove_server][range][batch]") {
+    Fixture fx("batch_reorg");
+    Server s(fx.server_args(fx.dir / "jobs", range_wrapper(fx).string(), kBatchFlags), fx.dir / "srv");
+    RangeClient rc{s, ""};
+    const json st = held_range(fx, rc, 4);
+    CHECK(proof_spans(st) == Spans{{kA, kA}, {kA + 1, kA + 3}});
+    const Reply fork = rc.put(kA + 2, kA + 20, block_hash(kA + 20));
+    REQUIRE((fork.status == 202 || fork.status == 200));
+    CHECK(fork.j()["replaced"] == true);
+    CHECK(rc.status()["state"] != "done");
+    const json failed = rc.wait("failed");
+    CHECK(failed["error"].get<std::string>().find("block") != std::string::npos);
+    const Reply back = rc.put(kA + 2);
+    REQUIRE(back.status / 100 == 2);
+    CHECK(back.j()["replaced"] == true);
+    const json again = rc.wait("done");
+    for (size_t i = 0; i < 4; ++i) CHECK(again["blocks"][i]["state"] == "done");
+    const json result = http(s.port, "GET", "/v1/range/" + rc.id + "/result").j();
+    const auto dec = decode(*from_hex(result["publics"].get<std::string>()), 10200);
+    REQUIRE(dec);
+    CHECK(dec->anchor.number == kA - 1);
+    CHECK(dec->terminal.number == kA + 3);
 }
