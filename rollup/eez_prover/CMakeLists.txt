@@ -21,7 +21,7 @@ add_custom_command(
   DEPENDS ${PROTO_FILE})
 
 add_library(eez_prover_core STATIC
-  src/keccak.cpp src/rlp.cpp src/fake_backend.cpp src/stream_handler.cpp src/service.cpp
+  src/keccak.cpp src/rlp.cpp src/fake_backend.cpp src/settlement.cpp src/subprocess.cpp src/proof_producer.cpp src/real_backend.cpp src/stream_handler.cpp src/service.cpp
   ${GEN_DIR}/prove.pb.cc ${GEN_DIR}/prove.grpc.pb.cc)
 target_include_directories(eez_prover_core PUBLIC src ${GEN_DIR})
 target_link_libraries(eez_prover_core PUBLIC gRPC::grpc++ protobuf::libprotobuf)
@@ -33,7 +33,8 @@ target_link_libraries(eez_prover_server PRIVATE eez_prover_core)
 include(CTest)
 if(BUILD_TESTING)
   find_package(GTest CONFIG REQUIRED)
-  add_executable(eez_prover_tests tests/state_machine_test.cpp)
+  add_executable(eez_prover_tests tests/state_machine_test.cpp tests/real_backend_test.cpp)
+  target_compile_definitions(eez_prover_tests PRIVATE EEZ_TESTDATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../zilk_core/dev/eez/testdata")
   target_link_libraries(eez_prover_tests PRIVATE eez_prover_core GTest::gtest GTest::gtest_main)
   add_test(NAME eez_prover_tests COMMAND eez_prover_tests)
 endif()

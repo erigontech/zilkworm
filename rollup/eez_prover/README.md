@@ -62,6 +62,34 @@ INVALID_ARGUMENT, any other mismatch is FAILED_PRECONDITION. Real ABI checks bel
 
 ## Real backend
 
-Implement `ProvingBackend::open_session` / `SessionBackend::add_block` (witness hand-off, recompute and
-return the post state root) / `finalize` (settlement calldata decode, public inputs hash, proof). See
-`src/backend.hpp`.
+`--backend real` (default when no `--oracle`) stores each block with its witness and, on Finalize, builds the EEZ1
+envelope for the range with `eez_input`, runs the EEZ guest in `ziskemu`, and checks the result against the settlement.
+
+| Step at Finalize | Refusal |
+|---|---|
+| `abi_calldata` equals the canonical single-anchor timeless `postAndVerifyBatch` encoding for (rollup, anchor, terminal, callData), except proof system address and proof bytes (`src/settlement.cpp`) | INVALID_ARGUMENT malformed, FAILED_PRECONDITION other shape |
+| Anchor and terminal of the calldata equal the session parent and the selected terminal | FAILED_PRECONDITION |
+| Guest runs, `P` (derived vkey) equals the digest recomputed from the calldata with the same vkey, so the posted callData is what the guest re-encodes | FAILED_PRECONDITION |
+| Returned digest is the settlement digest under the configured vkey: `--raw-vkey` word, else the derived vkey (= `P`) | |
+| Proof bytes come from the producer for that digest | producer status |
+
+Blocks are not executed at Block time: `post_state_root` is the header root and the guest re-checks everything.
+
+| Flag (env `EEZ_PROVER_<FLAG>`) | Meaning |
+|---|---|
+| `--backend fake\|real` | default `fake` with `--oracle`, else `real` |
+| `--eez-input BIN`, `--elf ELF`, `--chain-config FILE` | host envelope tool, EEZ guest ELF, L2 `chain-config.json` |
+| `--l1-chain-id N`, `--registry 0x..` | bound into the derived vkey; the registry is the postBatch target |
+| `--ziskemu CMD` | default `ziskemu` |
+| `--raw-vkey 0x..` | fold this vkey word (devnet signer: `0x000..attester`); unset: derived vkey |
+| `--work-dir DIR`, `--keep-work` | scratch per Finalize (default `.`) |
+| `--proof-producer mock\|zisk-gpu` | default `mock` |
+| `--mock-program-vk`, `--mock-root-c` | 0x hex or `keccak:text`; defaults `keccak:zilkworm-eez-guest`, `keccak:rootc` (as `ZilkwormProofSystem.t.sol`) |
+| `--prover-url URL` | `zisk-gpu` service, default `http://127.0.0.1:8080` |
+
+The `mock` proof is the 768-byte word the `MockZiskVerifier` accepts. `zisk-gpu` is a stub that answers UNIMPLEMENTED; it is
+meant to POST the MFBD chain to `/v1/leaf`, wrap, and return the pilfflonk calldata (`docs/rollup/proving_api.md`).
+Each Finalize logs `input_bytes`, `emu_steps`, `emu_ms` to stderr.
+
+Tests: `real_backend_test.cpp` always checks the settlement decoder and mock proof; the window tests run with
+`EEZ_TEST_EEZ_INPUT`, `EEZ_TEST_ZISKEMU`, `EEZ_TEST_ELF` (devnet window 211-216, `zilk_core/dev/eez/testdata`).

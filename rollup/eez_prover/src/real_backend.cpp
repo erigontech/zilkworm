@@ -1,0 +1,184 @@
+#include "real_backend.hpp"
+
+#include <sys/stat.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <cstring>
+#include <regex>
+
+#include "settlement.hpp"
+#include "subprocess.hpp"
+
+namespace eez {
+namespace fs = std::filesystem;
+namespace {
+
+std::string hex(const std::string& s) {
+  static const char* d = "0123456789abcdef";
+  std::string o = "0x";
+  for (unsigned char c : s) {
+    o.push_back(d[c >> 4]);
+    o.push_back(d[c & 15]);
+  }
+  return o;
+}
+
+std::string hex_list(const google::protobuf::RepeatedPtrField<std::string>& v) {
+  std::string o = "[";
+  for (int i = 0; i < v.size(); ++i) o += (i ? ",\"" : "\"") + hex(v[i]) + "\"";
+  return o + "]";
+}
+
+std::string witness_json(const prove::v1::ExecutionWitness& w) {
+  return "{\"state\":" + hex_list(w.state()) + ",\"codes\":" + hex_list(w.codes()) + ",\"keys\":" + hex_list(w.keys()) +
+         ",\"headers\":" + hex_list(w.headers()) + "}";
+}
+
+bool write_file(const fs::path& p, const std::string& s) {
+  std::ofstream f(p, std::ios::binary | std::ios::trunc);
+  f.write(s.data(), static_cast<std::streamsize>(s.size()));
+  return static_cast<bool>(f);
+}
+
+bool read_file(const fs::path& p, std::string* s) {
+  std::ifstream f(p, std::ios::binary);
+  if (!f) return false;
+  s->assign(std::istreambuf_iterator<char>(f), {});
+  return true;
+}
+
+bool parse_hash(const std::string& hex_text, Hash* h) {
+  if (hex_text.size() != 64) return false;
+  for (size_t i = 0; i < 32; ++i) {
+    unsigned v;
+    if (std::sscanf(hex_text.c_str() + 2 * i, "%2x", &v) != 1) return false;
+    (*h)[i] = static_cast<uint8_t>(v);
+  }
+  return true;
+}
+
+struct Stored {
+  std::string rlp, witness;
+};
+
+class RealSession final : public SessionBackend {
+ public:
+  RealSession(const RealBackendConfig& cfg, const SessionAnchor& anchor) : cfg_(cfg), anchor_(anchor) {}
+
+  BlockOutcome add_block(const BlockInput& in) override {
+    BlockOutcome out;
+    out.post_state_root = in.header_post_state_root;
+    blocks_[in.number] = {in.block->rlp(), witness_json(in.block->witness())};
+    return out;
+  }
+
+  void rewind(uint64_t ancestor) override { blocks_.erase(blocks_.upper_bound(ancestor), blocks_.end()); }
+  void promote_anchor(uint64_t number) override { blocks_.erase(blocks_.begin(), blocks_.upper_bound(number)); }
+
+  FinalizeOutcome finalize(const FinalizeInput& in) override;
+
+ private:
+  FinalizeOutcome fail(int code, std::string msg) {
+    FinalizeOutcome o;
+    o.status = {code, std::move(msg)};
+    return o;
+  }
+  const RealBackendConfig& cfg_;
+  SessionAnchor anchor_;
+  std::map<uint64_t, Stored> blocks_;
+};
+
+std::atomic<uint64_t> g_runs{0};
+
+FinalizeOutcome RealSession::finalize(const FinalizeInput& in) {
+  const auto t0 = std::chrono::steady_clock::now();
+  Settlement s;
+  if (Status st = decode_settlement(in.settlement->abi_calldata(), anchor_.rollup_id, &s); !st.ok()) return fail(st.code, st.message);
+  if (s.anchor != in.parent.hash || s.terminal != in.terminal_hash)
+    return fail(kFailedPrecondition, "settlement anchor or terminal differs from the selected range");
+
+  const fs::path dir = fs::path(cfg_.work_dir) / ("f" + std::to_string(in.from_block) + "-" + std::to_string(in.to_block) + "-" +
+                                                  std::to_string(g_runs.fetch_add(1)));
+  std::error_code ec;
+  fs::create_directories(dir, ec);
+  if (ec) return fail(kInternal, "cannot create work directory");
+  struct Cleanup {
+    fs::path p;
+    bool keep;
+    ~Cleanup() {
+      std::error_code e;
+      if (!keep) fs::remove_all(p, e);
+    }
+  } cleanup{dir, cfg_.keep_work};
+
+  std::string chain_config;
+  if (!read_file(cfg_.chain_config, &chain_config)) return fail(kInternal, "cannot read chain config");
+  write_file(dir / "chain-config.json", chain_config);
+  for (uint64_t n = in.from_block; n <= in.to_block; ++n) {
+    auto it = blocks_.find(n);
+    if (it == blocks_.end()) return fail(kFailedPrecondition, "block " + std::to_string(n) + " is not stored");
+    write_file(dir / ("block-" + std::to_string(n) + ".rlp.hex"), hex(it->second.rlp));
+    write_file(dir / ("witness-" + std::to_string(n) + ".json"), it->second.witness);
+  }
+
+  RunResult build;
+  const fs::path zin = dir / "input.zin";
+  if (!run_process({cfg_.eez_input, "--fixture", dir.string(), "--rollup-id", std::to_string(anchor_.rollup_id), "--l1-chain-id",
+                    std::to_string(cfg_.l1_chain_id), "--registry", cfg_.registry, "--from", std::to_string(in.from_block), "--to",
+                    std::to_string(in.to_block), "--print-vkey", "--out", zin.string(), "--zisk-frame"},
+                   &build) ||
+      build.exit_code != 0)
+    return fail(kInternal, "eez_input failed: " + build.output.substr(0, 200));
+  std::smatch m;
+  Hash derived{};
+  if (!std::regex_search(build.output, m, std::regex("vkey 0x([0-9a-f]{64})")) || !parse_hash(m[1], &derived))
+    return fail(kInternal, "eez_input printed no vkey");
+
+  RunResult emu;
+  const fs::path outp = dir / "emu.out";
+  const auto t1 = std::chrono::steady_clock::now();
+  if (!run_process({cfg_.ziskemu, "-e", cfg_.elf, "-i", zin.string(), "-o", outp.string(), "-m"}, &emu))
+    return fail(kInternal, "cannot run ziskemu");
+  const auto t2 = std::chrono::steady_clock::now();
+  std::string pv;
+  if (emu.exit_code != 0 || !read_file(outp, &pv) || pv.size() < 32)
+    return fail(kFailedPrecondition, "guest rejected the window (ziskemu exit " + std::to_string(emu.exit_code) + ")");
+  Hash guest_p;
+  std::memcpy(guest_p.data(), pv.data(), 32);
+
+  const Hash expected = settlement_digest(s, derived);
+  if (guest_p != expected) return fail(kFailedPrecondition, "guest publicInputsHash differs from the settlement input");
+
+  FinalizeOutcome out;
+  const Hash digest = cfg_.raw_vkey ? settlement_digest(s, *cfg_.raw_vkey) : guest_p;
+  out.public_inputs_hash.assign(reinterpret_cast<const char*>(digest.data()), 32);
+  ProofRequest req;
+  req.digest = digest;
+  req.from_block = in.from_block;
+  req.to_block = in.to_block;
+  read_file(zin, &req.envelope);
+  ProofResult pr = cfg_.producer->produce(req);
+  if (!pr.status.ok()) return fail(pr.status.code, pr.status.message);
+  out.proof = std::move(pr.proof);
+
+  std::smatch sm;
+  const std::string steps = std::regex_search(emu.output, sm, std::regex("steps=([0-9]+)")) ? sm[1].str() : "?";
+  const auto ms = [](auto a, auto b) { return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count(); };
+  std::cerr << "eez_prover finalize " << in.from_block << ".." << in.to_block << " input_bytes=" << req.envelope.size()
+            << " emu_steps=" << steps << " emu_ms=" << ms(t1, t2) << " total_ms=" << ms(t0, std::chrono::steady_clock::now()) << "\n";
+  return out;
+}
+
+}  // namespace
+
+std::unique_ptr<SessionBackend> RealBackend::open_session(const SessionAnchor& anchor) {
+  return std::make_unique<RealSession>(cfg_, anchor);
+}
+
+}  // namespace eez

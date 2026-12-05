@@ -1,0 +1,213 @@
+#include <gtest/gtest.h>
+
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+
+#include "real_backend.hpp"
+#include "rlp.hpp"
+#include "settlement.hpp"
+#include "stream_handler.hpp"
+#include "subprocess.hpp"
+
+using namespace eez;
+using prove::v1::ClientFrame;
+
+namespace {
+const std::string kDir = EEZ_TESTDATA_DIR "/devnet-211-216";
+const std::string kRegistry = "0x5fbdb2315678afecb367f032d93f642f64180aa3";
+
+std::string slurp(const std::string& p) {
+  std::ifstream f(p, std::ios::binary);
+  std::stringstream ss;
+  ss << f.rdbuf();
+  return ss.str();
+}
+std::string trim(std::string s) {
+  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+  return s;
+}
+std::string unhex(std::string h) {
+  h = trim(h);
+  if (h.rfind("0x", 0) == 0) h = h.substr(2);
+  std::string o;
+  for (size_t i = 0; i + 1 < h.size(); i += 2) o.push_back(static_cast<char>(std::stoi(h.substr(i, 2), nullptr, 16)));
+  return o;
+}
+Hash hash_of(const std::string& h) {
+  const std::string b = unhex(h);
+  Hash out;
+  std::copy(b.begin(), b.end(), out.begin());
+  return out;
+}
+std::string str(const Hash& h) { return std::string(reinterpret_cast<const char*>(h.data()), 32); }
+
+// Quoted hex strings of the array that follows "key" in a flat JSON object.
+std::vector<std::string> json_list(const std::string& js, const std::string& key) {
+  std::vector<std::string> out;
+  size_t i = js.find("\"" + key + "\"");
+  i = js.find('[', i);
+  const size_t end = js.find(']', i);
+  for (size_t q = js.find('"', i); q != std::string::npos && q < end; q = js.find('"', q + 1)) {
+    const size_t e = js.find('"', q + 1);
+    out.push_back(unhex(js.substr(q + 1, e - q - 1)));
+    q = e;
+  }
+  return out;
+}
+std::string json_field(const std::string& js, const std::string& key) {
+  size_t i = js.find("\"" + key + "\"");
+  i = js.find('"', js.find(':', i));
+  return js.substr(i + 1, js.find('"', i + 1) - i - 1);
+}
+
+const Hash kAttesterVkey = hash_of("0x00000000000000000000000070997970C51812dc3A010C7d01b50e0d17dc79C8");
+}  // namespace
+
+TEST(Settlement, DevnetWindowDigest) {
+  const std::string oracle = slurp(kDir + "/oracle.json");
+  const std::string calldata = unhex(slurp(kDir + "/postbatch.hex"));
+  Settlement s;
+  ASSERT_TRUE(decode_settlement(calldata, 1, &s).ok());
+  EXPECT_EQ(str(s.anchor), unhex(json_field(oracle, "window_pre_block_hash")));
+  EXPECT_EQ(str(s.terminal), unhex(json_field(oracle, "window_post_block_hash")));
+  EXPECT_EQ(str(settlement_digest(s, kAttesterVkey)), unhex(json_field(oracle, "public_inputs_hash")));
+}
+
+TEST(Settlement, Rejections) {
+  const std::string calldata = unhex(slurp(kDir + "/postbatch.hex"));
+  Settlement s;
+  EXPECT_EQ(decode_settlement(calldata, 2, &s).code, kFailedPrecondition);  // other rollup
+  EXPECT_EQ(decode_settlement(calldata.substr(0, 100), 1, &s).code, kInvalidArgument);
+  std::string t = calldata;
+  t[0] ^= 1;
+  EXPECT_EQ(decode_settlement(t, 1, &s).code, kFailedPrecondition);
+  t = calldata;
+  t[4 + 27 * 32 + 5] ^= 1;  // anchor no longer matches the rolling hash
+  EXPECT_EQ(decode_settlement(t, 1, &s).code, kFailedPrecondition);
+  t = calldata;
+  t[4 + 43 * 32 + 3] ^= 1;  // callData byte: decodes, digest moves
+  Settlement s2;
+  ASSERT_TRUE(decode_settlement(t, 1, &s2).ok());
+  Settlement s1;
+  ASSERT_TRUE(decode_settlement(calldata, 1, &s1).ok());
+  EXPECT_NE(settlement_digest(s1, kAttesterVkey), settlement_digest(s2, kAttesterVkey));
+  t = calldata + "x";
+  EXPECT_EQ(decode_settlement(t, 1, &s).code, kFailedPrecondition);
+}
+
+TEST(MockProducer, MatchesSolidityForm) {
+  const Hash vk = keccak256(reinterpret_cast<const uint8_t*>("zilkworm-eez-guest"), 18);
+  const Hash rc = keccak256(reinterpret_cast<const uint8_t*>("rootc"), 5);
+  auto p = make_mock_producer(vk, rc)->produce({hash_of("0x99ab5c82dd445290f2d91fe5fed3694cc74a1f9d91e0c85406d658b30ae1df8c"), "", 0, 0});
+  ASSERT_TRUE(p.status.ok());
+  ASSERT_EQ(p.proof.size(), 768u);
+  EXPECT_EQ(p.proof.substr(0, 18), "GNL3-MOCK-PROOF-V1");
+  EXPECT_EQ(p.proof.substr(32, 32), unhex("1958684b9a41a5e4e0fe9fce1d7386a60f1d3b24aeefcdc4946c8fe143cd1f71"));
+  EXPECT_EQ(p.proof.find_first_not_of('\0', 64), std::string::npos);
+  EXPECT_EQ(make_zisk_gpu_producer("http://x")->produce({}).status.code, kUnimplemented);
+}
+
+// Needs the host tool, ziskemu and the EEZ ELF: EEZ_TEST_EEZ_INPUT, EEZ_TEST_ZISKEMU, EEZ_TEST_ELF.
+class RealBackendWindow : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    const char* in = std::getenv("EEZ_TEST_EEZ_INPUT");
+    const char* emu = std::getenv("EEZ_TEST_ZISKEMU");
+    const char* elf = std::getenv("EEZ_TEST_ELF");
+    if (!in || !emu || !elf) GTEST_SKIP() << "EEZ_TEST_EEZ_INPUT / EEZ_TEST_ZISKEMU / EEZ_TEST_ELF not set";
+    cfg_.eez_input = in;
+    cfg_.ziskemu = emu;
+    cfg_.elf = elf;
+    cfg_.chain_config = kDir + "/chain-config.json";
+    cfg_.work_dir = std::getenv("EEZ_TEST_WORK") ? std::getenv("EEZ_TEST_WORK") : ".";
+    cfg_.l1_chain_id = 7331;
+    cfg_.registry = kRegistry;
+    cfg_.producer = std::shared_ptr<ProofProducer>(make_mock_producer(hash_of("0x" + std::string(62, '0') + "01"), Hash{}));
+  }
+
+  Reply run(const RealBackendConfig& cfg, const std::string& calldata) {
+    RealBackend backend(cfg);
+    ServerConfig sc;
+    SessionStore store;
+    StreamHandler h(sc, backend, store);
+    const std::string w211 = slurp(kDir + "/witness-211.json");
+    const std::string parent_header = json_list(w211, "headers").back();
+    const auto parent = parse_header(parent_header);
+    ClientFrame b;
+    b.set_request_id(1);
+    auto* begin = b.mutable_begin();
+    begin->set_rollup_id(1);
+    begin->set_anchor_number(210);
+    begin->set_anchor_hash(str(parent->hash));
+    begin->set_anchor_state_root(str(parent->state_root));
+    Reply r = h.handle(b);
+    EXPECT_TRUE(r.frame.has_ready());
+    const std::string sid = r.frame.session_id();
+    Hash terminal{};
+    for (uint64_t n = 211; n <= 216; ++n) {
+      const std::string raw = unhex(slurp(kDir + "/block-" + std::to_string(n) + ".rlp.hex"));
+      const std::string w = slurp(kDir + "/witness-" + std::to_string(n) + ".json");
+      ClientFrame f;
+      f.set_session_id(sid);
+      f.set_request_id(10 + n);
+      f.set_epoch(r.frame.epoch());
+      auto* d = f.mutable_block()->mutable_data();
+      const auto info = parse_block(raw);
+      d->set_number(n);
+      d->set_hash(str(info->hash));
+      d->set_parent_hash(str(info->parent_hash));
+      d->set_rlp(raw);
+      auto* ew = d->mutable_witness();
+      for (const auto& x : json_list(w, "state")) ew->add_state(x);
+      for (const auto& x : json_list(w, "codes")) ew->add_codes(x);
+      for (const auto& x : json_list(w, "keys")) ew->add_keys(x);
+      for (const auto& x : json_list(w, "headers")) ew->add_headers(x);
+      Reply v = h.handle(f);
+      EXPECT_TRUE(v.frame.has_validated()) << n;
+      terminal = info->hash;
+    }
+    ClientFrame f;
+    f.set_session_id(sid);
+    f.set_request_id(99);
+    f.set_epoch(r.frame.epoch());
+    auto* fin = f.mutable_finalize();
+    fin->set_from_block(211);
+    fin->set_to_block(216);
+    fin->set_terminal_hash(str(terminal));
+    fin->mutable_settlement()->set_abi_calldata(calldata);
+    return h.handle(f);
+  }
+  RealBackendConfig cfg_;
+};
+
+TEST_F(RealBackendWindow, RawAttesterVkeyGivesSignerDigest) {
+  cfg_.raw_vkey = kAttesterVkey;
+  Reply r = run(cfg_, unhex(slurp(kDir + "/postbatch.hex")));
+  ASSERT_TRUE(r.frame.has_proof()) << (r.frame.has_rejected() ? r.frame.rejected().message() : "");
+  EXPECT_EQ(r.frame.proof().public_inputs_hash(), unhex(json_field(slurp(kDir + "/oracle.json"), "public_inputs_hash")));
+  EXPECT_EQ(r.frame.proof().proof().size(), 768u);
+}
+
+TEST_F(RealBackendWindow, DerivedVkeyGivesGuestDigest) {
+  Reply r = run(cfg_, unhex(slurp(kDir + "/postbatch.hex")));
+  ASSERT_TRUE(r.frame.has_proof());
+  RunResult v;
+  ASSERT_TRUE(run_process({cfg_.eez_input, "--fixture", kDir, "--rollup-id", "1", "--l1-chain-id", "7331", "--registry", kRegistry,
+                           "--print-vkey"},
+                          &v));
+  const size_t at = v.output.find("vkey 0x");
+  ASSERT_NE(at, std::string::npos);
+  Settlement s;
+  ASSERT_TRUE(decode_settlement(unhex(slurp(kDir + "/postbatch.hex")), 1, &s).ok());
+  EXPECT_EQ(r.frame.proof().public_inputs_hash(), str(settlement_digest(s, hash_of(v.output.substr(at + 5, 66)))));
+  EXPECT_NE(r.frame.proof().public_inputs_hash(), unhex(json_field(slurp(kDir + "/oracle.json"), "public_inputs_hash")));
+}
+
+TEST_F(RealBackendWindow, DifferentCallDataIsRefused) {
+  std::string cd = unhex(slurp(kDir + "/postbatch.hex"));
+  cd[4 + 43 * 32 + 20] ^= 1;  // a transaction byte of the posted DA
+  Reply r = run(cfg_, cd);
+  ASSERT_TRUE(r.frame.has_rejected());
+  EXPECT_EQ(r.frame.rejected().code(), kFailedPrecondition);
+}
