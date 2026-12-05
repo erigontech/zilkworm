@@ -38,6 +38,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -48,6 +49,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -69,6 +71,7 @@
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
 #include <zilk_core/node/host_db.hpp>
+#include <zilk_core/node/pipeline_util.hpp>
 #include <zilk_core/node/txpool.hpp>
 #include <zilk_core/node/witness_recorder.hpp>
 
@@ -3639,6 +3642,7 @@ TEST_CASE("The VALID line of engine_newPayload carries the serial pass's meter a
     const auto parent = pair.plain.header(pair.number);
     const auto probe = pair.plain.pipe->execute(make_tx_block(parent, {}, txs, evmc::bytes32{}));  // learns the root
     REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+    CHECK(probe.io.ok);  // closed by the exit guard
     const silkworm::Block block = make_tx_block(parent, {}, txs, probe.state_root);
 
     EngineApi api{*pair.cached.pipe, *pair.cached.db, pair.cached.chain};
@@ -3667,11 +3671,14 @@ TEST_CASE("The VALID line of engine_newPayload carries the serial pass's meter a
         for (auto it = o.begin(); it != o.end(); ++it) keys.push_back(it.key());
         return keys;
     };
-    // "us" and "majflt" stay the last two members of the line, "parts" the last of "us".
+    // "us", "majflt", "io" end the line, "parts" the last of "us".
     const auto top = keys_of(j);
-    REQUIRE(top.size() >= 2);
-    CHECK(top[top.size() - 2] == "us");
-    CHECK(top.back() == "majflt");
+    REQUIRE(top.size() >= 3);
+    CHECK(top[top.size() - 3] == "us");
+    CHECK(top[top.size() - 2] == "majflt");
+    CHECK(top.back() == "io");
+    REQUIRE(j["io"]["rbytes"].is_number_unsigned());
+    CHECK(j["io"]["rbytes"].get<int64_t>() >= 0);
     REQUIRE(j["us"].is_object());
     CHECK(keys_of(j["us"]).back() == "parts");
     // The meter's members follow the last of the parts that were there before (the speculative warming's, which come
@@ -3756,8 +3763,9 @@ TEST_CASE("The VALID line's short shape (--log-detail off) keeps the headline fi
     CHECK(top[3] == "exec_ms");
     CHECK(top[4] == "gas");
     CHECK(top[5] == "witness_bytes");
-    CHECK(top[top.size() - 2] == "us");
-    CHECK(top.back() == "majflt");
+    CHECK(top[top.size() - 3] == "us");
+    CHECK(top[top.size() - 2] == "majflt");
+    CHECK(top.back() == "io");
     for (const auto& k : {"cache_hits", "cache_misses", "shared_hits", "shared_misses", "txs"}) {
         CAPTURE(k);
         CHECK(std::count(top.begin(), top.end(), k) == 1);
@@ -3829,14 +3837,15 @@ TEST_CASE("The --log-detail attribution: tclass, the awaited capture, the cold r
         return keys;
     };
     const auto top = keys_of(j);
-    // The attribution members are there; "us" and "majflt" stay the line's last two.
+    // The attribution members are there; "us", "majflt", "io" end the line.
     for (const auto& k : {"tclass", "race_tx_n", "coldmiss", "cp_cold_us", "flat_miss_absent"}) {
         CAPTURE(k);
         CHECK(j.contains(k));
     }
     CHECK_FALSE(j.contains("poolsplit"));  // this block had no pool to take the marks from
-    CHECK(top[top.size() - 2] == "us");
-    CHECK(top.back() == "majflt");
+    CHECK(top[top.size() - 3] == "us");
+    CHECK(top[top.size() - 2] == "majflt");
+    CHECK(top.back() == "io");
 
     // The thread classes: non-negative, and each within the block's wall (with a
     // millisecond of slack for the engine's sample, which sits a hair outside the
@@ -3937,6 +3946,29 @@ TEST_CASE("The --log-detail attribution: tclass, the awaited capture, the cold r
         CHECK(m.cur_mib >= 0);
         CHECK(m.oom_kill >= 0);
     }
+}
+
+TEST_CASE("/proc/<pid>/io parsing takes read_bytes, not cancelled_write_bytes", "[node][pipeline][meter]") {
+    using zilkworm::host::parse_read_bytes;
+    constexpr std::string_view kIo =
+        "rchar: 4000\nwchar: 20\nsyscr: 7\nsyscw: 2\nread_bytes: 1234567\nwrite_bytes: 8192\n"
+        "cancelled_write_bytes: 99\n";
+    CHECK(parse_read_bytes(kIo) == 1234567u);
+    CHECK(parse_read_bytes("read_bytes: 0\n") == 0u);
+    CHECK(parse_read_bytes("cancelled_write_bytes: 5\nread_bytes: 6") == 6u);
+    CHECK_FALSE(parse_read_bytes("cancelled_write_bytes: 5\n").has_value());
+    CHECK_FALSE(parse_read_bytes("read_bytes: x\n").has_value());
+    CHECK_FALSE(parse_read_bytes("").has_value());
+#ifdef __linux__
+    const auto a = zilkworm::host::proc_read_bytes();
+    REQUIRE(a.has_value());
+    constexpr int kN = 2000;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kN; ++i) (void)zilkworm::host::proc_read_bytes();
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "proc_read_bytes: %lld ns/sample\n", static_cast<long long>(ns / kN));
+    CHECK(*zilkworm::host::proc_read_bytes() >= *a);
+#endif
 }
 
 TEST_CASE("cgroup reading parses a fixture directory: levels, events, unlimited max",
@@ -4578,8 +4610,9 @@ TEST_CASE("The VALID line of engine_newPayload carries the re-speculation's figu
         return keys;
     };
     const auto top = keys_of(j);
-    CHECK(top[top.size() - 2] == "us");
-    CHECK(top.back() == "majflt");
+    CHECK(top[top.size() - 3] == "us");
+    CHECK(top[top.size() - 2] == "majflt");
+    CHECK(top.back() == "io");
     const auto parts = keys_of(j["us"]["parts"]);
     // After the speculative warming's figures, in this order, and nothing but the serial pass's meter after them.
     const std::vector<std::string> respec{"respec_mode",   "respec_predicted", "respec_queued",    "respec_run",
@@ -5213,7 +5246,7 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the check's wait names the f
     CHECK(b.us.early_fold_started >= b.us.early_fold_awaited);
 }
 
-TEST_CASE("The VALID line carries the account fold's and the deferred witness's figures after the witness's, us and majflt still last",
+TEST_CASE("The VALID line carries the account fold's and the deferred witness's figures after the witness's, us, majflt and io still last",
           "[node][flatcache][pipeline][engine][account-fold]") {
     const FoldThreads fold_threads{4};
     TxPair pair{kAmple, false, 0, 0, 2, 0, /*acct_fold=*/true};
@@ -5248,9 +5281,10 @@ TEST_CASE("The VALID line carries the account fold's and the deferred witness's 
         return keys;
     };
     const auto top = keys_of(j);
-    REQUIRE(top.size() >= 2);
-    CHECK(top[top.size() - 2] == "us");
-    CHECK(top.back() == "majflt");
+    REQUIRE(top.size() >= 3);
+    CHECK(top[top.size() - 3] == "us");
+    CHECK(top[top.size() - 2] == "majflt");
+    CHECK(top.back() == "io");
     CHECK(keys_of(j["us"]).back() == "parts");
     const auto parts = keys_of(j["us"]["parts"]);
     // Right after "wit_assemble": the assembler's phases and the shared node cache's evictions

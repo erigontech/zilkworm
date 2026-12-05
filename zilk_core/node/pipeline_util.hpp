@@ -7,7 +7,9 @@
 
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 
 namespace zilkworm::host {
 
@@ -22,6 +24,11 @@ uint64_t major_faults(bool whole_process) noexcept;
 
 //! Faults between two samples, clamped so the VALID-line figure never wraps.
 uint32_t faults_between(uint64_t from, uint64_t to) noexcept;
+
+//! /proc/self/io read_bytes: storage bytes the process caused to be read (faults, readahead). nullopt without /proc.
+std::optional<uint64_t> proc_read_bytes() noexcept;
+//! The read_bytes field of a /proc/<pid>/io text.
+std::optional<uint64_t> parse_read_bytes(std::string_view io_text) noexcept;
 
 //! Calling thread's IO to the idle class, so critical-path reads beat commit writes. Best effort.
 void lower_io_priority() noexcept;
