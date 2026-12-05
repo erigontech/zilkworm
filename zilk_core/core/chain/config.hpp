@@ -79,6 +79,19 @@ struct GnosisRules {
     friend bool operator==(const GnosisRules&, const GnosisRules&) = default;
 };
 
+#ifdef Z6M_EEZ
+//! \brief Rollup0 (EEZ) execution rules
+struct EezRules {
+    //! Receives the base fee of every ordinary transaction; none burns it
+    std::optional<evmc::address> fee_collector{std::nullopt};
+
+    friend bool operator==(const EezRules&, const EezRules&) = default;
+};
+
+//! Chain id of the Rollup0 dev genesis; any other id selects the rules with "eez": true
+inline constexpr ChainId kEezDevChainId{6290};
+#endif
+
 struct ChainConfig {
     //! \brief Returns the chain identifier
     //! \see https://eips.ethereum.org/EIPS/eip-155
@@ -133,6 +146,10 @@ struct ChainConfig {
     evmc::address deposit_contract{protocol::kDepositContractAddress};
 
     std::optional<GnosisRules> gnosis{std::nullopt};
+
+#ifdef Z6M_EEZ
+    std::optional<EezRules> eez{std::nullopt};
+#endif
 
     // The Shanghai hard fork has withdrawals, but Agra does not
     bool withdrawals_activated(BlockTime block_time) const noexcept;

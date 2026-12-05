@@ -129,6 +129,12 @@ enum class [[nodiscard]] ValidationResult : int {
     kWithdrawalsCallFailed,
     kUnsupportedGnosisRevision,  // Gnosis rules are not defined from Amsterdam
     kGnosisBalancerRewrite,      // Balancer rewrite not supported
+
+#ifdef Z6M_EEZ
+    // Rollup0 (EEZ) block rules
+    kEezWithdrawals,        // block carries withdrawals
+    kEezParentBeaconRoot,   // parent beacon block root is not zero
+#endif
 };
 
 namespace protocol {

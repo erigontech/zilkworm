@@ -10,6 +10,10 @@
 #include <nlohmann/json.hpp>
 
 #include <zilk_core/core/common/test_util.hpp>
+#include <zilk_core/core/protocol/rule_set.hpp>
+#ifdef Z6M_EEZ
+#include <zilk_core/core/protocol/eez_rule_set.hpp>
+#endif
 #include <zilk_core/core/protocol/validation.hpp>
 #include <zilk_core/core/types/block.hpp>
 
@@ -288,5 +292,87 @@ TEST_CASE("Gnosis mainnet contracts", "[gnosis]") {
     REQUIRE(c.burnt_contract.find(19'040'000) != nullptr);
     CHECK(*c.burnt_contract.find(19'040'000) == 0x6BBe78ee9e474842Dbd4AB4987b3CeFE88426A92_address);
 }
+
+#ifdef Z6M_EEZ
+namespace {
+nlohmann::json eez_config_json() {
+    return nlohmann::json::parse(R"({
+        "chainId": 6290,
+        "homesteadBlock": 0, "eip150Block": 0, "eip155Block": 0, "byzantiumBlock": 0,
+        "constantinopleBlock": 0, "petersburgBlock": 0, "istanbulBlock": 0, "berlinBlock": 0,
+        "londonBlock": 0, "mergeNetsplitBlock": 0, "terminalTotalDifficulty": 0,
+        "shanghaiTime": 0, "cancunTime": 0, "pragueTime": 0, "osakaTime": 0,
+        "feeCollector": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
+    })");
+}
+}  // namespace
+
+TEST_CASE("Rollup0 config: dev chain id selects the rules and reads the fee collector", "[eez]") {
+    const auto config{ChainConfig::from_json(eez_config_json())};
+    REQUIRE(config.has_value());
+    REQUIRE(config->eez.has_value());
+    CHECK(config->eez->fee_collector == 0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266_address);
+    CHECK(config->revision(1, 1) == EVMC_OSAKA);
+    CHECK_FALSE(config->gnosis.has_value());
+    CHECK(dynamic_cast<protocol::EezRuleSet*>(protocol::rule_set_factory(*config).get()) != nullptr);
+}
+
+TEST_CASE("Rollup0 config: an absent fee collector burns the base fee", "[eez]") {
+    auto json = eez_config_json();
+    json.erase("feeCollector");
+    const auto config{ChainConfig::from_json(json)};
+    REQUIRE(config.has_value());
+    REQUIRE(config->eez.has_value());
+    CHECK_FALSE(config->eez->fee_collector.has_value());
+}
+
+TEST_CASE("Rollup0 config: other chain ids opt in with eez true", "[eez]") {
+    auto json = eez_config_json();
+    json["chainId"] = 777;
+    json["eez"] = true;
+    const auto config{ChainConfig::from_json(json)};
+    REQUIRE(config.has_value());
+    CHECK(config->eez.has_value());
+
+    json.erase("eez");
+    CHECK_FALSE(ChainConfig::from_json(json).has_value());  // feeCollector without the rules
+    json.erase("feeCollector");
+    const auto plain{ChainConfig::from_json(json)};
+    REQUIRE(plain.has_value());
+    CHECK_FALSE(plain->eez.has_value());
+
+    json = eez_config_json();
+    json["eez"] = false;
+    json.erase("feeCollector");
+    const auto off{ChainConfig::from_json(json)};
+    REQUIRE(off.has_value());
+    CHECK_FALSE(off->eez.has_value());
+}
+
+TEST_CASE("Rollup0 config: Amsterdam and later forks are rejected", "[eez]") {
+    auto json = eez_config_json();
+    json["amsterdamTime"] = 0;
+    CHECK_FALSE(ChainConfig::from_json(json).has_value());
+    json.erase("amsterdamTime");
+    json["bogotaTime"] = 0;
+    CHECK_FALSE(ChainConfig::from_json(json).has_value());
+}
+
+TEST_CASE("Rollup0 config: malformed fee collector is rejected", "[eez]") {
+    auto json = eez_config_json();
+    json["feeCollector"] = "0x1234";
+    CHECK_FALSE(ChainConfig::from_json(json).has_value());
+    json["feeCollector"] = 5;
+    CHECK_FALSE(ChainConfig::from_json(json).has_value());
+}
+
+TEST_CASE("Rollup0 config: JSON round trip", "[eez]") {
+    const auto config{ChainConfig::from_json(eez_config_json())};
+    REQUIRE(config.has_value());
+    const auto again{ChainConfig::from_json(config->to_json())};
+    REQUIRE(again.has_value());
+    CHECK(again->eez == config->eez);
+}
+#endif
 
 }  // namespace silkworm

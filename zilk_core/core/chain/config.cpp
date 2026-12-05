@@ -10,6 +10,7 @@
 #include <string>
 
 #include <zilk_core/core/common/overloaded.hpp>
+#include <zilk_core/core/common/util.hpp>
 #include <zilk_core/core/types/address.hpp>
 #include <zilk_core/core/types/evmc_bytes32.hpp>
 
@@ -77,6 +78,13 @@ nlohmann::json ChainConfig::to_json() const noexcept {
     member_to_json(ret, "shanghaiTime", shanghai_time);
     member_to_json(ret, "cancunTime", cancun_time);
     member_to_json(ret, "pragueTime", prague_time);
+
+#ifdef Z6M_EEZ
+    if (eez) {
+        ret["eez"] = true;
+        if (eez->fee_collector) ret["feeCollector"] = address_to_hex(*eez->fee_collector);
+    }
+#endif
 
     if (genesis_hash.has_value()) {
         ret["genesisBlockHash"] = to_hex(*genesis_hash, /*with_prefix=*/true);
@@ -171,6 +179,27 @@ std::optional<ChainConfig> ChainConfig::from_json(const nlohmann::json& json) no
     read_json_config_member(json, "bpo3Time", config.bpo3_time);
     read_json_config_member(json, "bpo4Time", config.bpo4_time);
     read_json_config_member(json, "amsterdamTime", config.amsterdam_time);
+
+#ifdef Z6M_EEZ
+    {
+        const bool selected{json.contains("eez") ? json["eez"].is_boolean() && json["eez"].get<bool>()
+                                                  : config.chain_id == kEezDevChainId};
+        if (selected) {
+            // Receipt gas defines the native budgets, which EIP-8037 accounting would break
+            if (config.amsterdam_time || json.contains("bogotaTime")) return std::nullopt;
+            EezRules rules;
+            if (json.contains("feeCollector")) {
+                if (!json["feeCollector"].is_string()) return std::nullopt;
+                const auto bytes{from_hex(json["feeCollector"].get<std::string>())};
+                if (!bytes || bytes->size() != kAddressLength) return std::nullopt;
+                rules.fee_collector = bytes_to_address(*bytes);
+            }
+            config.eez = rules;
+        } else if (json.contains("feeCollector")) {
+            return std::nullopt;
+        }
+    }
+#endif
 
     /* Note ! genesis_hash is purposely omitted. It must be loaded from db after the
      * effective genesis block has been persisted */

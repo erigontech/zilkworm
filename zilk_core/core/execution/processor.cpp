@@ -30,6 +30,9 @@
 #include <zilk_core/core/execution/capture_check.hpp>
 #include <zilk_core/core/execution/ser_trace.hpp>
 #endif
+#ifdef Z6M_EEZ
+#include <zilk_core/core/protocol/eez.hpp>
+#endif
 #include <zilk_core/core/protocol/gnosis_rule_set.hpp>
 #include <zilk_core/core/protocol/intrinsic_gas.hpp>
 #include <zilk_core/core/protocol/param.hpp>
@@ -79,6 +82,18 @@ namespace {
         info.fee_collectors = evmone::state::FeeCollectors{
             collector, config.gnosis && rev >= EVMC_PRAGUE ? std::optional{collector} : std::nullopt};
     }
+
+#ifdef Z6M_EEZ
+    void set_eez_fee_collector(evmone::state::BlockInfo& info, const ChainConfig& config,
+                               const BlockHeader& header) noexcept {
+        const auto& collector = config.eez->fee_collector;
+        if (!collector || config.revision(header.number, header.timestamp) < EVMC_LONDON ||
+            header.base_fee_per_gas.value_or(0) == 0) {
+            return;
+        }
+        info.fee_collectors = evmone::state::FeeCollectors{*collector, std::nullopt};
+    }
+#endif
 }  // namespace
 
 ExecutionProcessor::ExecutionProcessor(const Block& block, protocol::RuleSet& rule_set,
@@ -109,6 +124,9 @@ ExecutionProcessor::ExecutionProcessor(const Block& block, protocol::RuleSet& ru
         .slot_number = block.header.slot_number.value_or(0),  // EIP-7843
     };
     if (!config.burnt_contract.empty()) [[unlikely]] set_fee_collectors(evm1_block_, config, block.header);
+#ifdef Z6M_EEZ
+    if (config.eez) [[unlikely]] set_eez_fee_collector(evm1_block_, config, block.header);
+#endif
     for (const auto& o : block.ommers)
         evm1_block_.ommers.emplace_back(evmone::state::Ommer{o.beneficiary, static_cast<uint32_t>(block.header.number - o.number)});
     if (block.withdrawals) {
@@ -571,6 +589,11 @@ bool ExecutionProcessor::race_serial(const Transaction& txn, Receipt& receipt, s
 
 ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipts) noexcept {
     const evmc_revision rev{revision()};
+#ifdef Z6M_EEZ
+    if (config_.eez) [[unlikely]] {
+        if (const auto err{protocol::eez::check_block(block_)}; err != ValidationResult::kOk) return err;
+    }
+#endif
 #ifdef HOST_EXEC
     // An applied capture skips what Amsterdam adds per transaction (the regular and state gas sums, the block
     // access list's record, the access index): no capture is used on an Amsterdam block, whoever installed the
@@ -906,7 +929,11 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
     }
 
     // Block-end system calls (EIP-7002 withdrawals, EIP-7251 consolidations) + requests hash validation
+#ifdef Z6M_EEZ
+    if (rev >= EVMC_PRAGUE && block_.header.requests_hash && !config_.eez) {
+#else
     if (rev >= EVMC_PRAGUE && block_.header.requests_hash) {
+#endif
         // Collect deposit requests from logs (EIP-6110), in block order: receipt by receipt, each
         // receipt's logs in order (the receipts own the logs; no block-wide copy of them is made).
         FlatRequests flat_requests;

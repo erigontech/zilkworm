@@ -112,6 +112,11 @@ if(Z6M_POST_MERGE_ONLY)
   add_compile_definitions(Z6M_POST_MERGE_ONLY)
 endif()
 
+option(Z6M_EEZ "Compile the Rollup0 (EEZ) execution rules; a chain config selects them at run time" ON)
+if(Z6M_EEZ)
+  add_compile_definitions(Z6M_EEZ)
+endif()
+
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/compiler_settings.cmake)
 
 add_subdirectory(third_party)

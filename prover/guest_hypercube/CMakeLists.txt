@@ -47,6 +47,11 @@ if(Z6M_POST_MERGE_ONLY)
     add_compile_definitions(Z6M_POST_MERGE_ONLY)
 endif()
 
+option(Z6M_EEZ "Compile the Rollup0 (EEZ) execution rules" OFF)
+if(Z6M_EEZ)
+    add_compile_definitions(Z6M_EEZ)
+endif()
+
 add_subdirectory("${Z6M_ROOT}/third_party" "${SW_BIN}/third_party")
 
 add_subdirectory("${Z6M_ROOT}/zilk_core"   "${SW_BIN}/zilk_core")
