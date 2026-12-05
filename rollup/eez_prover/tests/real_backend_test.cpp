@@ -96,6 +96,17 @@ TEST(Settlement, Rejections) {
   EXPECT_EQ(decode_settlement(t, 1, &s).code, kFailedPrecondition);
 }
 
+TEST(Settlement, EmptyProofsArrayIsAccepted) {
+  const std::string calldata = unhex(slurp(kDir + "/postbatch.hex"));
+  Settlement full, empty;
+  ASSERT_TRUE(decode_settlement(calldata, 1, &full).ok());
+  const size_t tail = calldata.size() - (3 * 32 + 96);  // proofs array: count, offset, length, 65-byte signature padded to 96
+  std::string t = calldata.substr(0, tail) + std::string(32, '\0');
+  ASSERT_TRUE(decode_settlement(t, 1, &empty).ok());
+  EXPECT_EQ(full.shared, empty.shared);
+  EXPECT_EQ(decode_settlement(t + "x", 1, &empty).code, kFailedPrecondition);
+}
+
 TEST(MockProducer, MatchesSolidityForm) {
   const Hash vk = keccak256(reinterpret_cast<const uint8_t*>("zilkworm-eez-guest"), 18);
   const Hash rc = keccak256(reinterpret_cast<const uint8_t*>("rootc"), 5);
@@ -106,6 +117,18 @@ TEST(MockProducer, MatchesSolidityForm) {
   EXPECT_EQ(p.proof.substr(32, 32), unhex("1958684b9a41a5e4e0fe9fce1d7386a60f1d3b24aeefcdc4946c8fe143cd1f71"));
   EXPECT_EQ(p.proof.find_first_not_of('\0', 64), std::string::npos);
   EXPECT_EQ(make_zisk_gpu_producer("http://x")->produce({}).status.code, kUnimplemented);
+}
+
+TEST(TamperProducer, CorruptsOnceWhileTheFileExists) {
+  const std::string f = (std::getenv("EEZ_TEST_WORK") ? std::string(std::getenv("EEZ_TEST_WORK")) : std::string(".")) + "/tamper-test";
+  auto p = make_tamper_producer(make_mock_producer(Hash{}, Hash{}), f);
+  const ProofResult clean = p->produce({});
+  std::ofstream(f) << "x";
+  const ProofResult bad = p->produce({});
+  const ProofResult after = p->produce({});
+  ASSERT_EQ(clean.proof.size(), 768u);
+  EXPECT_NE(clean.proof, bad.proof);
+  EXPECT_EQ(clean.proof, after.proof);
 }
 
 // Needs the host tool, ziskemu and the EEZ ELF: EEZ_TEST_EEZ_INPUT, EEZ_TEST_ZISKEMU, EEZ_TEST_ELF.
@@ -119,8 +142,11 @@ class RealBackendWindow : public ::testing::Test {
     cfg_.eez_input = in;
     cfg_.ziskemu = emu;
     cfg_.elf = elf;
-    cfg_.chain_config = kDir + "/chain-config.json";
     cfg_.work_dir = std::getenv("EEZ_TEST_WORK") ? std::getenv("EEZ_TEST_WORK") : ".";
+    std::string cc = slurp(kDir + "/chain-config.json");  // the rules record needs the L2 block time
+    cc.insert(cc.rfind('}'), ",\"l2BlockTimeSecs\":2");
+    cfg_.chain_config = cfg_.work_dir + "/chain-config-test.json";
+    std::ofstream(cfg_.chain_config) << cc;
     cfg_.l1_chain_id = 7331;
     cfg_.registry = kRegistry;
     cfg_.producer = std::shared_ptr<ProofProducer>(make_mock_producer(hash_of("0x" + std::string(62, '0') + "01"), Hash{}));
@@ -194,7 +220,7 @@ TEST_F(RealBackendWindow, DerivedVkeyGivesGuestDigest) {
   ASSERT_TRUE(r.frame.has_proof());
   RunResult v;
   ASSERT_TRUE(run_process({cfg_.eez_input, "--fixture", kDir, "--rollup-id", "1", "--l1-chain-id", "7331", "--registry", kRegistry,
-                           "--print-vkey"},
+                           "--chain-config", cfg_.chain_config, "--print-vkey"},
                           &v));
   const size_t at = v.output.find("vkey 0x");
   ASSERT_NE(at, std::string::npos);

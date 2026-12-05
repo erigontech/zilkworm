@@ -26,6 +26,9 @@ class ProofProducer {
 // 768-byte proof MockZiskVerifier accepts for ZilkwormProofSystem(programVK, rootC).
 std::unique_ptr<ProofProducer> make_mock_producer(const Hash& program_vk, const Hash& root_c);
 
+// Wraps `inner`: while `trigger_file` exists, the next proof is corrupted and the file removed (negative tests).
+std::unique_ptr<ProofProducer> make_tamper_producer(std::shared_ptr<ProofProducer> inner, const std::string& trigger_file);
+
 // Proving service client (rollup/prover_service, docs/rollup/proving_api.md); not wired yet, always UNIMPLEMENTED.
 std::unique_ptr<ProofProducer> make_zisk_gpu_producer(const std::string& url);
 

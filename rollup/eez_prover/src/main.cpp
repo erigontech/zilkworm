@@ -16,7 +16,7 @@ namespace {
 void usage() {
   std::cerr << "eez_prover_server (--oracle FILE | --backend real --eez-input BIN --elf ELF --chain-config FILE\n"
                "  --l1-chain-id N --registry 0x.. [--ziskemu CMD] [--work-dir DIR] [--raw-vkey 0x..] [--keep-work]\n"
-               "  [--proof-producer mock|zisk-gpu] [--mock-program-vk 0x..] [--mock-root-c 0x..] [--prover-url URL])\n"
+               "  [--proof-producer mock|zisk-gpu] [--mock-program-vk 0x..] [--mock-root-c 0x..] [--prover-url URL] [--tamper-file PATH])\n"
                "  [--listen ADDR] [--rollup-id N]\n"
                "  [--max-message-bytes N] [--max-request-blocks N] [--max-request-bytes N]\n"
                "  [--max-request-witness-items N] [--max-sessions N]\n";
@@ -36,11 +36,11 @@ int main(int argc, char** argv) {
     for (char c : flag.substr(2)) n.push_back(c == '-' ? '_' : static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
     return std::getenv(n.c_str());
   };
-  std::string listen = "127.0.0.1:50061", oracle, raw_vkey;
+  std::string listen = "127.0.0.1:50061", oracle, raw_vkey, tamper_file;
   size_t max_message = 64u << 20;
   for (const char* f : {"--listen", "--oracle", "--backend", "--eez-input", "--ziskemu", "--elf", "--chain-config",
                         "--work-dir", "--l1-chain-id", "--registry", "--raw-vkey", "--proof-producer", "--mock-program-vk",
-                        "--mock-root-c", "--prover-url"}) {
+                        "--mock-root-c", "--prover-url", "--tamper-file"}) {
     const char* v = env(f);
     if (!v) continue;
     const std::string a = f;
@@ -58,6 +58,7 @@ int main(int argc, char** argv) {
     else if (a == "--proof-producer") producer = v;
     else if (a == "--mock-program-vk") program_vk = v;
     else if (a == "--mock-root-c") root_c = v;
+    else if (a == "--tamper-file") tamper_file = v;
     else prover_url = v;
   }
   for (int i = 1; i < argc; ++i) {
@@ -85,6 +86,7 @@ int main(int argc, char** argv) {
     else if (a == "--mock-program-vk") program_vk = next();
     else if (a == "--mock-root-c") root_c = next();
     else if (a == "--prover-url") prover_url = next();
+    else if (a == "--tamper-file") tamper_file = next();
     else return usage(), 2;
   }
   if (backend.empty()) backend = oracle.empty() ? "real" : "fake";
@@ -129,6 +131,7 @@ int main(int argc, char** argv) {
     } else {
       return usage(), 2;
     }
+    if (!tamper_file.empty()) rb.producer = eez::make_tamper_producer(std::move(rb.producer), tamper_file);
     proving = std::make_unique<eez::RealBackend>(rb);
   } else {
     return usage(), 2;

@@ -99,7 +99,10 @@ std::atomic<uint64_t> g_runs{0};
 FinalizeOutcome RealSession::finalize(const FinalizeInput& in) {
   const auto t0 = std::chrono::steady_clock::now();
   Settlement s;
-  if (Status st = decode_settlement(in.settlement->abi_calldata(), anchor_.rollup_id, &s); !st.ok()) return fail(st.code, st.message);
+  if (Status st = decode_settlement(in.settlement->abi_calldata(), anchor_.rollup_id, &s); !st.ok()) {
+    write_file(fs::path(cfg_.work_dir) / "rejected-settlement.hex", hex(in.settlement->abi_calldata()));
+    return fail(st.code, st.message);
+  }
   if (s.anchor != in.parent.hash || s.terminal != in.terminal_hash)
     return fail(kFailedPrecondition, "settlement anchor or terminal differs from the selected range");
 
@@ -171,7 +174,7 @@ FinalizeOutcome RealSession::finalize(const FinalizeInput& in) {
   const std::string steps = std::regex_search(emu.output, sm, std::regex("steps=([0-9]+)")) ? sm[1].str() : "?";
   const auto ms = [](auto a, auto b) { return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count(); };
   std::cerr << "eez_prover finalize " << in.from_block << ".." << in.to_block << " input_bytes=" << req.envelope.size()
-            << " emu_steps=" << steps << " emu_ms=" << ms(t1, t2) << " total_ms=" << ms(t0, std::chrono::steady_clock::now()) << "\n";
+            << " emu_steps=" << steps << " emu_ms=" << ms(t1, t2) << " total_ms=" << ms(t0, std::chrono::steady_clock::now()) << " P=" << hex(std::string(reinterpret_cast<const char*>(guest_p.data()), 32)) << " digest_ok=1\n";
   return out;
 }
 

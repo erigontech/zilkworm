@@ -65,7 +65,7 @@ Status decode_settlement(const std::string& cd, uint64_t rid, Settlement* out) {
   if (!small(kLenWord, &len) || len > cd.size()) return {kInvalidArgument, "malformed settlement calldata"};
   const size_t padded = pad32(len);
   const size_t tail = head + padded;
-  if (cd.size() < tail + 3 * kWord) return {kInvalidArgument, "malformed settlement calldata"};
+  if (cd.size() < tail + kWord) return {kInvalidArgument, "malformed settlement calldata"};
 
   Settlement s;
   s.rollup_id = rid;
@@ -91,16 +91,19 @@ Status decode_settlement(const std::string& cd, uint64_t rid, Settlement* out) {
   for (size_t i = len; i < padded; ++i)
     if (cd[head + i] != 0) return bad("callData padding");
 
-  uint64_t plen = 0;
   const auto tword = [&](size_t i) { return cd.substr(tail + i * kWord, kWord); };
-  if (tword(0) != u256(1) || tword(1) != u256(0x20)) return bad("proofs array shape");
-  {
+  if (tword(0) == u256(0)) {
+    if (cd.size() != tail + kWord) return bad("trailing bytes after empty proofs");  // the composer's prove copy carries no proofs
+  } else {
+    if (cd.size() < tail + 3 * kWord) return {kInvalidArgument, "malformed settlement calldata"};
+    uint64_t plen = 0;
+    if (tword(0) != u256(1) || tword(1) != u256(0x20)) return bad("proofs array shape");
     const std::string w = tword(2);
     for (size_t k = 0; k < 24; ++k)
       if (w[k] != 0) return bad("proof length");
     for (size_t k = 24; k < 32; ++k) plen = plen << 8 | static_cast<uint8_t>(w[k]);
+    if (cd.size() != tail + 3 * kWord + pad32(plen)) return bad("trailing or missing bytes");
   }
-  if (cd.size() != tail + 3 * kWord + pad32(plen)) return bad("trailing or missing bytes");
 
   s.shared = shared_input(rid, s.anchor, s.terminal, s.call_data);
   *out = std::move(s);

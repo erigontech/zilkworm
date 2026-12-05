@@ -1,6 +1,8 @@
 #include "proof_producer.hpp"
 
 #include <cstring>
+#include <filesystem>
+#include <iostream>
 
 namespace eez {
 namespace {
@@ -102,8 +104,29 @@ class ZiskGpuProducer final : public ProofProducer {
   std::string url_;
 };
 
+class TamperProducer final : public ProofProducer {
+ public:
+  TamperProducer(std::shared_ptr<ProofProducer> inner, std::string file) : inner_(std::move(inner)), file_(std::move(file)) {}
+  ProofResult produce(const ProofRequest& req) override {
+    ProofResult r = inner_->produce(req);
+    std::error_code ec;
+    if (r.status.ok() && r.proof.size() > 32 && std::filesystem::remove(file_, ec)) {
+      r.proof[32] = static_cast<char>(r.proof[32] ^ 0x01);
+      std::cerr << "eez_prover tampered proof for " << req.from_block << ".." << req.to_block << "\n";
+    }
+    return r;
+  }
+
+ private:
+  std::shared_ptr<ProofProducer> inner_;
+  std::string file_;
+};
+
 }  // namespace
 
+std::unique_ptr<ProofProducer> make_tamper_producer(std::shared_ptr<ProofProducer> inner, const std::string& file) {
+  return std::make_unique<TamperProducer>(std::move(inner), file);
+}
 std::unique_ptr<ProofProducer> make_mock_producer(const Hash& vk, const Hash& root_c) {
   return std::make_unique<MockProducer>(vk, root_c);
 }
