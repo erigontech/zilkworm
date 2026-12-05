@@ -660,11 +660,11 @@ function render(){
     for (const grp of fs.values()){
       const v0 = grp[0][1], free = Math.max(0, 100 - v0.pct), mount = grp.find(([, v]) => v.mount);
       const total = v0.total_gib ?? v0.free_g * 100 / Math.max(1, v0.pct === 100 ? 1 : 100 - v0.pct), used = v0.used_gib ?? total - v0.free_g;
-      // only the node's database and the free space; other files are not counted
-      const db = grp.filter(([, v]) => !v.mount && v.size_gib != null).reduce((a, [, v]) => a + v.size_gib, 0);
-      const gib = g => `${int(Math.round(g))} GiB`, pc = g => g / total * 100;
-      const segs = [["--s1", "database", db], ["--grid", "free", Math.max(0, total - used)]];
-      out.push(h("div", {title:"database = the node store and extent directories (config disks), refreshed every 2 min"},
+      // only this node's outputs (config disks: "Export ..." paths = exports, the rest = database) and free space
+      const sz = ex => grp.filter(([k, v]) => !v.mount && v.size_gib != null && /^export/i.test(k) === ex).reduce((a, [, v]) => a + v.size_gib, 0);
+      const db = sz(false), exp = sz(true), gib = g => g < 10 ? `${fmt(g, 1)} GiB` : `${int(Math.round(g))} GiB`, pc = g => g / total * 100;
+      const segs = [["--s1", "database", db]].concat(exp ? [["--s1soft", "exports", exp]] : [], [["--grid", "free", Math.max(0, total - used)]]);
+      out.push(h("div", {title:"database = node store + extent dirs; exports = witnesses, diffs, checkpoints; refreshed every 2 min"},
         h("div", {class:"rows"}, h("div", {class:"r"}, h("span", {class:"nm"}, (mount ? mount[0] : grp[0][0]) + " disk"),
           h("span", {class:"m"}, `${gib(total)} · `, h("b", {style:"color:var(--ink)"}, `${free}% free`)))),
         h("div", {class:"meter", style:"height:8px;margin-top:8px"}, ...segs.slice(0, -1).filter(x => x[2] > 0).map(([c, , g]) => h("div", {style:`width:${pc(g)}%;background:var(${c})`}))),
