@@ -241,6 +241,10 @@ class BlockPipeline {
         //! --respec-late-sweep random: each block draws on/off (a hash of its number) and its VALID line says which
         //! (late_sweep). Wins over respec_late_sweep.
         bool respec_late_sweep_random{false};
+        //! --note-after-reply: the engine API's post-execute bookkeeping (the probe, the notes, the pool's
+        //! settled mark, the VALID line) runs after the reply has gone out. random: each block draws.
+        bool note_after_reply{false};
+        bool note_after_reply_random{false};
         //! How many rounds the re-speculation runs (respec.hpp). 2 (the default): the predicted conflicts are run once
         //! more, against the state the first captures are predicted to leave, and the serial pass tries those second
         //! captures first -- what it has always done. 3: the second captures that the serial pass will find stale are
@@ -951,6 +955,7 @@ class BlockPipeline {
     //! counters, against which take_refault() makes the deltas.
     CgroupSample cg_prev_{};
     bool cg_have_{false};
+    mutable std::mutex refault_mu_;  //!< the take_refault writer and the line's pressure_json reader, on any thread
     MemPressure pressure_;  //!< fed by take_refault()
     bool pool_kick_{false};
     std::atomic<bool> stop_{false};

@@ -582,6 +582,7 @@ std::string BlockPipeline::hotwarm_json() const {
 
 std::string BlockPipeline::pressure_json() const {
     if (!cfg_.mem_pressure_adapt) return {};
+    std::lock_guard lk{refault_mu_};  // note() writes plain members; the reader takes the same lock
     const HotWarm::Stats hw = hotwarm_ ? hotwarm_->stats() : HotWarm::Stats{};
     return std::string{",\"pressure\":{\"on\":"} + (pressure_.active() ? "1" : "0") +
            ",\"blocks\":" + std::to_string(pressure_.blocks()) + ",\"blocks_on\":" + std::to_string(pressure_.blocks_on()) +
@@ -2235,6 +2236,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             u.early_fold_snap_us = em.snap_us;
             u.early_fold_work_us = em.work_us;
             u.early_fold_wait_us = res.folds.early_wait_us;
+            u.early_fold_awaited = em.awaited;
+            u.early_fold_await_slots = em.await_slots;
+            u.early_fold_await_work_us = em.await_work_us;
+            u.early_fold_await_busy = em.await_busy;
         }
         if (root_writes_only) {
             // What the pre-reply fold read: position-served node reads, the

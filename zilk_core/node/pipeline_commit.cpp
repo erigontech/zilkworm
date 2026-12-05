@@ -145,6 +145,7 @@ void BlockPipeline::read_commit_phases(Outcome::Micros& us) const noexcept {
 // block: there is no previous reading to delta against.
 BlockPipeline::Outcome::Refault BlockPipeline::take_refault(Outcome::Mem* mem) {
     Outcome::Refault r;
+    std::lock_guard lk{refault_mu_};
     const CgroupSample s = read_cgroup_counters();
     if (!s.ok) return r;
     if (mem != nullptr) {

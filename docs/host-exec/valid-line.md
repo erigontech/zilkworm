@@ -278,7 +278,13 @@ the wall time over all of it. In none of the sums.
 | `root_post_us` | 3 of 3: the check's return to the stamp of `us.root` |
 | `note_pre_us` | the pool's stamp (`us.note`'s start, after the head check) to the call of the pipeline: pool senders and the pre-execution help |
 | `note_probe_us` | `take_refault()`: the container's cgroup reads, which run inside `us.note` before the reply's stamp |
-| `early_fold_mode` | only with `--early-storage-fold`: 1 the block ran with it, 2 asked for and not running (see docs/host-exec/early-fold.md); followed by `early_fold_started`, `_used`, `_redone`, `_late`, `_hook_us`, `_snap_us`, `_work_us`, `_wait_us`, `_writers`, `_unknown`, `_unknown_begin`, `_pf_skip` |
+| `note_after` | 1 when this block's post-execute note work ran on the note worker, after the reply (`--note-after-reply`); 0 the flag-off path, which runs it before the reply |
+| `note_post_us` | the probe and the notes, from execute()'s return (flag off) or the worker's entry (on) |
+| `note_pool_us` | the pool's `forget_included` and the settled head |
+| `note_line_us` | this line's build and print |
+| `note_reply_us` | the reply object's build, before the worker takes the rest (`--note-after-reply` on); 0 off (it runs after the line, inside the unnamed tail) |
+| `note_after_us` | the worker's whole wall over the block (`--note-after-reply` on); 0 off |
+| `early_fold_mode` | only with `--early-storage-fold`: 1 the block ran with it, 2 asked for and not running (see docs/host-exec/early-fold.md); followed by `early_fold_started`, `_used`, `_redone`, `_late`, `_hook_us`, `_snap_us`, `_work_us`, `_wait_us`, `_writers`, `_unknown`, `_unknown_begin`, `_pf_skip`, and the waits inside `_wait_us`: `_awaited` (takes that found the fold running), `_await_slots` (the largest awaited fold's slots), `_await_work_us` (that fold's own wall), `_await_busy` (fold threads busy at the first wait) |
 | `wit_defer` | 1 when this block's witness was deferred (Config::witness_defer), 0 when it was built before the reply |
 | `wit_defer_mode` / `wit_defer_us` / `wit_defer_bytes` | the previous block's, read once sync() joined its commit thread, as commit_* are: 0 not deferred, 1 built and stored, 3 assembly failed (the block stays VALID -- its root was checked -- and has no witness); what the assembly took on that thread; and the witness's size |
 | `release` | tail: releasing the snapshot |

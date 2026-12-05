@@ -163,10 +163,22 @@ struct Outcome {
         //! Root and note meters (docs/host-exec/valid-line.md), in none of the sums.
         ::silkworm::cmd::state_transition::RootUs root_us;
         uint32_t note_pre_us{0}, note_probe_us{0};
+        //! --note-after-reply: 1 when this block's note work ran on the worker, after the reply.
+        uint32_t note_after{0};
+        //! The post-execute note work's own cuts (engine_api.cpp, the reply path): post the
+        //! probe and the notes, pool the pool's marks, line the VALID line's build and
+        //! print, reply the reply object's build. reply runs before the others on the
+        //! --note-after-reply arm (the reply goes first; the rest is the worker's, and its
+        //! whole wall is note_after_us).
+        uint32_t note_post_us{0}, note_pool_us{0}, note_line_us{0}, note_reply_us{0}, note_after_us{0};
         //! --early-storage-fold, printed only when on; the members are in docs/host-exec/valid-line.md.
         uint32_t early_fold_mode{0}, early_fold_started{0}, early_fold_used{0}, early_fold_redone{0}, early_fold_late{0},
             early_fold_hook_us{0}, early_fold_snap_us{0}, early_fold_work_us{0}, early_fold_wait_us{0},
-            early_fold_writers{0}, early_fold_unknown{0}, early_fold_unknown_begin{0}, early_fold_pf_skip{0};
+            early_fold_writers{0}, early_fold_unknown{0}, early_fold_unknown_begin{0}, early_fold_pf_skip{0},
+            //! The waits inside early_fold_wait_us (EarlyFolds::take on a fold still running): awaited how many
+            //! took that, await_slots the largest awaited fold's slots, await_work_us that fold's own wall,
+            //! await_busy the fold threads busy at the first wait.
+            early_fold_awaited{0}, early_fold_await_slots{0}, early_fold_await_work_us{0}, early_fold_await_busy{0};
         //! The storage folds of this check (dev/parallel_folds.hpp FoldStats), in none
         //! of the sums: parallel the folds a worker ran whose result was used, redo
         //! the ones a worker ran that were thrown away and folded again on the engine

@@ -118,6 +118,11 @@ void EarlyFoldSet::wait_done(Task& t) noexcept {
     done_cv_.wait(lk, [&] { return t.state.load(std::memory_order_acquire) == kDone; });
 }
 
+unsigned EarlyFoldSet::busy() noexcept {
+    std::lock_guard lk{mu_};
+    return running_;
+}
+
 void EarlyFoldSet::close(bool abandon) noexcept {
     {
         std::lock_guard lk{mu_};
@@ -403,6 +408,16 @@ std::unique_ptr<EarlyResult> EarlyFolds::take(const evmc::address& addr) noexcep
     const auto it = accts_.find(addr);
     if (it == accts_.end() || it->second.task == nullptr) return nullptr;
     auto& task = *it->second.task;
+    const bool waited = task.state.load(std::memory_order_acquire) != EarlyFoldSet::kDone;
+    if (waited) {
+        ++meters_.awaited;
+        const auto slots = static_cast<uint32_t>(task.slots.rows.size());
+        if (slots >= meters_.await_slots) {  // ties: the last, so await_work_us is always the largest fold's
+            meters_.await_slots = slots;
+            meters_.await_work_us = 0;
+        }
+        if (meters_.await_busy == 0) meters_.await_busy = set_->busy();
+    }
     set_->wait_done(task);
     if (!task.clean) return nullptr;
     try {
@@ -410,6 +425,10 @@ std::unique_ptr<EarlyResult> EarlyFolds::take(const evmc::address& addr) noexcep
         if (env_.wrong_root) r->root.bytes[0] ^= 1;
         ++meters_.used;
         meters_.work_us += r->run_us;
+        if (waited) {
+            const auto slots = static_cast<uint32_t>(task.slots.rows.size());
+            if (slots == meters_.await_slots) meters_.await_work_us = r->run_us;
+        }
         return r;
     } catch (...) {
         return nullptr;
