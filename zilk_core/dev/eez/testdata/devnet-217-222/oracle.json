@@ -1,0 +1,35 @@
+{
+  "network": "kurtosis-devnet",
+  "enclave": "zilk-eez-dev",
+  "l2_chain_id": 6290,
+  "rollup_id": 1,
+  "from_block": 217,
+  "to_block": 222,
+  "l1_transaction_hash": "0x498309d92371246e5c26ba36d8efcf89d204e5978d1edb0bb4db3a025a383d88",
+  "l1_block_number": 40,
+  "l1_block_hash": "0x90e5fa48075d1db9b8736cd445e1e03d2ab5c6e487aee7d3e296c1de7706b71b",
+  "eez_address": "0x5fbdb2315678afecb367f032d93f642f64180aa3",
+  "rollup_manager": "0xcf7ed3acca5a467e9e704c703e8d87f634fb0fc9",
+  "proof_system": "0xe7f1725e7734ce288f8367e1bb143e90bb3f0512",
+  "proof_system_vkey": "0x00000000000000000000000070997970C51812dc3A010C7d01b50e0d17dc79C8",
+  "attester": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+  "public_inputs_hash": "0x50e6664c1df05678ac6affcb359c270c23168b4211eb94e1bb6a83a720b3192c",
+  "window_pre_block_hash": "0x0d48348574dc67a0b24047772be5c7dd6d49e2c7443713a8dfec97f92bacecc3",
+  "window_post_block_hash": "0xba764ec4197a122ba804846bec3b589e4b52eb07f9590c241ea62e3d9df092f5",
+  "postbatch_selector": "0xe4a480e4",
+  "postbatch_calldata_bytes": 1892,
+  "postbatch_calldata_sha256": "0xa4abbec2d6a921b6533d3f996fe42b97a9650023c6c4d8c41145592f6d1a4a53",
+  "last_block_tx_count": 0,
+  "l2_tx_count": 2,
+  "l2_txs": [
+    {
+      "block": 217,
+      "hash": "0x31b3d94fb25cc897cfa4f65f598d3e10eb0f307653aa8fafb60f1500e232bf62"
+    },
+    {
+      "block": 218,
+      "hash": "0xd92f55b3068545ee4f5f84f141989fdf8ba2c25ade5830bbd947068188a08d7f"
+    }
+  ],
+  "captured_at": "2026-12-05T18:46:56Z"
+}
