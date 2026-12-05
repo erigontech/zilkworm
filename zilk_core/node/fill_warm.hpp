@@ -50,7 +50,8 @@ class FillWarm {
         double mibps{8};                   //!< --fill-warm-mibps: code bytes a second; 0 off
         double psi_max10{5};               //!< --fill-warm-psi: the cgroup's io.pressure "some avg10" backoff, percent; 0 off
         double quiet_s{2};                 //!< seconds after a payload (busy seen) before the fill resumes
-        uint64_t max_bytes{2ull << 30};    //!< --fill-warm-max-gib: bytes the fill may read; 0 unbounded
+        uint64_t max_bytes{2ull << 30};    //!< --fill-warm-max-gib: bytes the fill may read per warm record,
+                                           //!< kept in the cursor file across restarts; 0 unbounded
         std::string cursor_path;           //!< beside the warm record; empty = a restart starts the table over
         int engine_cpu{-1};                //!< the CPU the thread leaves to the engine
         std::string mem_root{"/"};         //!< /proc root (meminfo, pressure/io); tests: a fake
@@ -138,11 +139,13 @@ class FillWarm {
     std::chrono::steady_clock::time_point now_() const {
         return cfg_.now ? cfg_.now() : std::chrono::steady_clock::now();
     }
-    //! busy/pool round, the quiet window after one, or a hot cgroup io.pressure.
+    //! busy/pool round, the quiet window after one, or a hot/unreadable cgroup io.pressure.
     bool paused_by_load_(std::chrono::steady_clock::time_point now);
     //! --fill-warm-mibps: the wait for `bytes` touched at `now`; slept (or recorded for a test).
+    //! A token bucket, burst = 1 s of the rate; no credit banks while paused.
     std::chrono::milliseconds rate_wait_(uint64_t bytes, std::chrono::steady_clock::time_point now) noexcept;
-    double io_pressure_some10_() const noexcept;
+    //! The cgroup's io.pressure "some avg10" (percent) or /proc/pressure/io; nullopt unreadable.
+    std::optional<double> io_pressure_some10_() const noexcept;
     bool budget_hit_() noexcept;  //!< sets done_ at --fill-warm-max-gib
 
     struct Exec {
@@ -171,11 +174,15 @@ class FillWarm {
     bool cursor_dirty_{false};
     std::chrono::steady_clock::time_point last_persist_{};
 
-    // The rate window and the last payload seen (the quiet window counts from it).
-    std::chrono::steady_clock::time_point rate_t0_{};
-    uint64_t rate_bytes_{0};
+    // The rate bucket, the last payload seen (the quiet window counts from it), and
+    // the budget spent (persisted in the cursor file with the walk position).
+    bool rate_init_{false};
+    double rate_tokens_{0};
+    std::chrono::steady_clock::time_point rate_last_{};
     std::chrono::steady_clock::time_point last_busy_{};
-    bool done_{false};  //!< the budget is spent: no more reads until restart
+    std::atomic<uint64_t> budget_spent_{0};  //!< --fill-warm-max-gib spent, kept across restarts
+    bool budget_dirty_{false};               //!< spent changed since the last cursor write
+    bool done_{false};                       //!< the budget is spent: no more reads until restart
 
     std::atomic<uint64_t> codes_{0}, bytes_{0}, throttled_ms_{0};
     std::atomic<bool> paused_{false};

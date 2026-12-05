@@ -304,7 +304,7 @@ TEST_CASE("fillwarm pauses without headroom or during a payload and resumes", "[
     f.stop();
 }
 
-TEST_CASE("fillwarm --fill-warm-mibps sleeps the surplus, a fake clock", "[node][fillwarm]") {
+TEST_CASE("fillwarm --fill-warm-mibps is a one-second token bucket, a fake clock", "[node][fillwarm]") {
     TempDb tmp{"fw_rate"};
     auto db = open_db(tmp);
     put_codes(*db, 2);  // 64 B a value: one page each, 8 KiB a batch
@@ -312,20 +312,51 @@ TEST_CASE("fillwarm --fill-warm-mibps sleeps the surplus, a fake clock", "[node]
     auto clock = std::make_shared<Clock::time_point>(Clock::time_point{} + std::chrono::seconds(1000));
     std::chrono::milliseconds slept{0};
     auto cfg = cfg_with();
-    cfg.mibps = 8192.0 / (1 << 20);  // 8 KiB a second: one batch is one second of budget
+    cfg.mibps = 8192.0 / (1 << 20);  // 8 KiB a second: one batch is the whole burst
     cfg.now = [clock] { return *clock; };
-    cfg.sleep = [&slept](std::chrono::milliseconds ms) { slept += ms; };
+    cfg.sleep = [clock, &slept](std::chrono::milliseconds ms) {
+        slept += ms;
+        *clock += ms;  // a faithful sleep: the bucket refills by the time it took
+    };
     FillWarm f{*db, cfg, nullptr, nullptr, {}, /*start_thread=*/false};
-    CHECK(f.fill_some(2) == 2);
+    CHECK(f.fill_some(2) == 2);  // a fresh bucket holds the burst: the first batch is free
+    CHECK(slept == std::chrono::milliseconds(0));
+    CHECK(f.fill_some(2) == 2);  // then one second of the rate a batch
     CHECK(slept >= std::chrono::milliseconds(900));
     CHECK(slept <= std::chrono::milliseconds(1100));
     CHECK(f.stats().throttled_ms == static_cast<uint64_t>(slept.count()));
     CHECK(f.json().find("\"throttled_ms\":") != std::string::npos);
-    *clock += std::chrono::seconds(10);  // the window caught up: the next batch waits not
-    const auto before = slept;
-    CHECK(f.fill_some(2) == 2);
-    CHECK(slept == before);
+    // 60 s paused: the bucket refills to the burst, not 60 s of credit
+    *clock += std::chrono::seconds(60);
+    const auto t0 = *clock;
+    uint64_t bytes = 0;
+    while (*clock - t0 < std::chrono::seconds(10)) {
+        CHECK(f.fill_some(2) == 2);
+        bytes += 2 * 4096;  // two pages a batch
+    }
+    CHECK(bytes <= 10 * 8192 + 8192);  // the next 10 s: rate*10 s + the one-second burst
     f.stop();
+}
+
+TEST_CASE("fillwarm the --fill-warm-max-gib spent persists beside the cursor", "[node][fillwarm]") {
+    TempDb tmp{"fw_budget_persist"};
+    TempDir dir;
+    auto db = open_db(tmp);
+    put_codes(*db, 4);
+    const auto cursor = dir.path / "fill.cursor";
+    auto cfg = cfg_with(cursor);
+    cfg.max_bytes = 2 * 4096;  // two pages = two codes
+    {
+        FillWarm f{*db, cfg, nullptr, nullptr, {word(2)}, /*start_thread=*/false};
+        CHECK(f.fill_some(4) == 2);
+        f.stop();  // persists the cursor with the spent budget
+    }
+    {
+        FillWarm f{*db, cfg, nullptr, nullptr, {}, /*start_thread=*/false};
+        CHECK(f.fill_some(4) == 0);  // spent before the restart: no budget left
+        CHECK(f.json().find("\"budget_left_mib\":0") != std::string::npos);
+        f.stop();
+    }
 }
 
 TEST_CASE("fillwarm --fill-warm-max-gib stops the fill, the ranked codes first", "[node][fillwarm]") {
@@ -363,6 +394,12 @@ TEST_CASE("fillwarm backs off on the cgroup's io.pressure, /proc as the fallback
     CHECK(f.stats().paused);
     std::filesystem::remove(root.path / "sys/fs/cgroup/t/io.pressure");
     CHECK(f.fill_some(2) == 2);  // no cgroup file: /proc/pressure/io's 1%
+    CHECK(!f.stats().paused);
+    std::filesystem::remove(root.path / "proc/pressure/io");
+    CHECK(f.fill_some(2) == 0);  // neither readable: no blind reads
+    CHECK(f.stats().paused);
+    std::ofstream{root.path / "proc/pressure/io"} << "some avg10=1.00 avg60=0.00 avg300=0.00 total=1\n";
+    CHECK(f.fill_some(2) == 2);  // readable again, cool: fills
     CHECK(!f.stats().paused);
     f.stop();
 }
@@ -434,6 +471,26 @@ TEST_CASE("fillwarm the hook's batches from many threads are counted exactly onc
     for (auto& t : ts) t.join();  // thread exit flushes the per-thread buffers
     f.stop();
     CHECK(f.exec_count_for_test(h) == uint64_t{kThreads} * kNotes);
+}
+
+TEST_CASE("fillwarm drains the hook's batches while paused, nothing lost to the queue cap",
+          "[node][fillwarm][race]") {
+    TempDb tmp{"fw_pausedrain"};
+    auto db = open_db(tmp);
+    put_codes(*db, 2);
+    std::atomic<bool> busy{true};
+    FillWarm f{*db, cfg_with(), &busy, nullptr, {}, /*start_thread=*/false};
+    const evmc::bytes32 h = word(2);
+    constexpr int kBatches = 100, kNotes = 256;  // the queue caps at 64 batches
+    for (int b = 0; b < kBatches; ++b) {
+        for (int i = 0; i < kNotes; ++i) fill_note_code(h);
+        FillWarm::flush_this_thread();
+        CHECK(f.fill_some(2) == 0);  // paused: still drains
+    }
+    CHECK(f.exec_count_for_test(h) == uint64_t{kBatches} * kNotes);
+    busy = false;
+    CHECK(f.fill_some(2) == 2);
+    f.stop();
 }
 
 TEST_CASE("fillwarm the hook's per-call cost, off and on", "[node][fillwarm]") {

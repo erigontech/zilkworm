@@ -6,6 +6,7 @@
 #include "fill_warm.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -33,11 +34,12 @@ constexpr size_t kPage = 4096;
 constexpr size_t kTlsBatch = 256;
 constexpr size_t kRoundCodes = 4096;
 constexpr std::chrono::seconds kPersistEvery{5};
-constexpr char kCursorMagic[8] = {'Z', '6', 'M', 'F', 'I', 'L', 'W', '1'};
-constexpr size_t kCursorBytes = 48;
+constexpr char kCursorMagic[8] = {'Z', '6', 'M', 'F', 'I', 'L', 'W', '2'};
+constexpr size_t kCursorBytes = 56;
 constexpr size_t kCursorValidAt = 8;
 constexpr size_t kCursorKeyAt = 9;
-constexpr size_t kCursorCrcAt = 41;
+constexpr size_t kCursorSpentAt = 41;   //!< --fill-warm-max-gib spent so far, bytes
+constexpr size_t kCursorCrcAt = 49;
 //! Published batches ~512 KiB at 256 codes of 32 B: a producer drops its batch
 //! beyond this (counts are hints), so a paused fill cannot grow the queue.
 constexpr size_t kMaxPubBatches = 64;
@@ -49,30 +51,26 @@ struct PubBatch {
 };
 
 std::atomic<PubBatch*> g_pub{nullptr};    //!< published, the fill drains with exchange(nullptr)
-std::atomic<PubBatch*> g_free{nullptr};   //!< drained buffers to reuse
-std::atomic<size_t> g_alloc{0};           //!< buffers ever allocated (kMaxPubBatches caps it)
+std::atomic<size_t> g_pub_count{0};       //!< batches in flight; kMaxPubBatches caps it
 
-//! A producer: swap the thread's buffer into a recycled PubBatch and push it.
-//! Lock-free; a batch beyond the cap is dropped.
+//! A producer: swap the thread's buffer into a fresh PubBatch and push it.
+//! Lock-free; a batch beyond the cap is dropped (the counts are hints). No
+//! buffer free list: a recycled node's pop is ABA-prone, and one allocation per
+//! 256 notes is noise.
 void publish(std::vector<evmc::bytes32>& v) noexcept {
     if (v.empty()) return;
+    if (g_pub_count.load(std::memory_order_relaxed) >= kMaxPubBatches) return;
+    PubBatch* b = new (std::nothrow) PubBatch();
+    if (b == nullptr) return;
     try {
-        PubBatch* b = g_free.load(std::memory_order_acquire);
-        while (b != nullptr && !g_free.compare_exchange_weak(b, b->next, std::memory_order_acquire)) {
-        }
-        if (b == nullptr) {
-            if (g_alloc.load(std::memory_order_relaxed) >= kMaxPubBatches) return;
-            b = new (std::nothrow) PubBatch();
-            if (b == nullptr) return;
-            g_alloc.fetch_add(1, std::memory_order_relaxed);
-        }
-        b->v.clear();
-        b->v.swap(v);  // v takes the recycled buffer's storage: no allocation in steady state
+        b->v.swap(v);
+        g_pub_count.fetch_add(1, std::memory_order_relaxed);
         b->next = g_pub.load(std::memory_order_relaxed);
-        // release: the swap and clear above are published to the consumer with the push
+        // release: the swap above is published to the consumer with the push
         while (!g_pub.compare_exchange_weak(b->next, b, std::memory_order_release)) {
         }
     } catch (...) {
+        delete b;
     }
 }
 
@@ -249,11 +247,8 @@ size_t FillWarm::drain_published_() noexcept {
                 ++e.n;
                 ++n;
             }
-            b->v.clear();
-            b->next = g_free.load(std::memory_order_relaxed);
-            // release: the clear above is published to the producer that pops it
-            while (!g_free.compare_exchange_weak(b->next, b, std::memory_order_release)) {
-            }
+            delete b;
+            g_pub_count.fetch_sub(1, std::memory_order_relaxed);
             b = next;
         }
     } catch (...) {
@@ -279,8 +274,9 @@ FillWarm::Stats FillWarm::stats() const {
 
 std::string FillWarm::json() const {
     const Stats s = stats();
+    const uint64_t spent = budget_spent_.load(std::memory_order_relaxed);
     const uint64_t left = cfg_.max_bytes == 0 ? 0
-                          : (s.bytes < cfg_.max_bytes ? (cfg_.max_bytes - s.bytes) >> 20 : 0);
+                          : (spent < cfg_.max_bytes ? (cfg_.max_bytes - spent) >> 20 : 0);
     return ",\"fill\":{\"mib\":" + std::to_string(s.bytes >> 20) + ",\"codes\":" + std::to_string(s.codes) +
            ",\"paused\":" + (s.paused ? "1" : "0") + ",\"throttled_ms\":" + std::to_string(s.throttled_ms) +
            ",\"budget_left_mib\":" + std::to_string(left) + "}";
@@ -295,8 +291,8 @@ bool FillWarm::headroom_() const {
 }
 
 //! The node's own cgroup io.pressure "some avg10", percent; /proc/pressure/io
-//! as the fallback; 0 when neither is readable.
-double FillWarm::io_pressure_some10_() const noexcept {
+//! as the fallback; nullopt when neither is readable (the caller backs off).
+std::optional<double> FillWarm::io_pressure_some10_() const noexcept {
     try {
         const std::string base = cgroup_base(cfg_.mem_root);
         if (!base.empty()) {
@@ -307,7 +303,7 @@ double FillWarm::io_pressure_some10_() const noexcept {
         if (v >= 0.0) return v;
     } catch (...) {
     }
-    return 0.0;
+    return std::nullopt;
 }
 
 bool FillWarm::paused_by_load_(std::chrono::steady_clock::time_point now) {
@@ -318,32 +314,52 @@ bool FillWarm::paused_by_load_(std::chrono::steady_clock::time_point now) {
     if (cfg_.quiet_s > 0 &&
         now - last_busy_ < std::chrono::milliseconds(static_cast<int64_t>(cfg_.quiet_s * 1000.0)))
         return true;
-    return cfg_.psi_max10 > 0 && io_pressure_some10_() > cfg_.psi_max10;
+    if (cfg_.psi_max10 <= 0) return false;
+    const auto psi = io_pressure_some10_();
+    return !psi.has_value() || *psi > cfg_.psi_max10;  // unreadable: back off, never read blind
 }
 
-//! The rate window: cumulative bytes against elapsed time since rate_t0_.
+//! The rate cap: a token bucket of `mibps` bytes a second with a one-second
+//! burst. The bucket stops at the burst while paused, so a long pause earns one
+//! second of credit, not a free run of the table.
 std::chrono::milliseconds FillWarm::rate_wait_(uint64_t bytes,
                                              std::chrono::steady_clock::time_point now) noexcept {
     if (cfg_.mibps <= 0 || bytes == 0) return {};
-    if (rate_t0_ == std::chrono::steady_clock::time_point{}) rate_t0_ = now;
-    rate_bytes_ += bytes;
-    const double allowed_s = static_cast<double>(rate_bytes_) / (cfg_.mibps * 1048576.0);
-    const auto due = rate_t0_ + std::chrono::milliseconds(static_cast<int64_t>(allowed_s * 1000.0));
-    if (now >= due) return {};
-    const auto wait = std::chrono::duration_cast<std::chrono::milliseconds>(due - now);
+    const double rate_bps = cfg_.mibps * 1048576.0;
+    const double burst = rate_bps;  // one second of the rate
+    if (!rate_init_) {
+        rate_init_ = true;
+        rate_tokens_ = burst;
+        rate_last_ = now;
+    } else {
+        const double refill = rate_bps * std::chrono::duration<double>(now - rate_last_).count();
+        rate_tokens_ = std::min(burst, rate_tokens_ + refill);
+        rate_last_ = now;
+    }
+    std::chrono::milliseconds wait{};
+    if (rate_tokens_ >= static_cast<double>(bytes)) {
+        rate_tokens_ -= static_cast<double>(bytes);
+    } else {
+        const double need = static_cast<double>(bytes) - rate_tokens_;
+        wait = std::chrono::milliseconds(static_cast<int64_t>(std::ceil(need / rate_bps * 1000.0)));
+        rate_tokens_ = 0;
+        rate_last_ = now + wait;  // the wait is the refill: the next batch starts from empty
+    }
     try {
-        if (cfg_.sleep) {
-            cfg_.sleep(wait);
-        } else {  // slices: a stop or a payload cuts the wait short
-            for (auto left = wait; left > std::chrono::milliseconds::zero() &&
-                                   !stop_.load(std::memory_order_relaxed);) {
-                if (busy_now_()) {
-                    last_busy_ = now_();
-                    break;
+        if (wait > std::chrono::milliseconds::zero()) {
+            if (cfg_.sleep) {
+                cfg_.sleep(wait);
+            } else {  // slices: a stop or a payload cuts the wait short
+                for (auto left = wait; left > std::chrono::milliseconds::zero() &&
+                                       !stop_.load(std::memory_order_relaxed);) {
+                    if (busy_now_()) {
+                        last_busy_ = now_();
+                        break;
+                    }
+                    const auto slice = std::min(left, std::chrono::milliseconds(50));
+                    std::this_thread::sleep_for(slice);
+                    left -= slice;
                 }
-                const auto slice = std::min(left, std::chrono::milliseconds(50));
-                std::this_thread::sleep_for(slice);
-                left -= slice;
             }
         }
     } catch (...) {
@@ -353,7 +369,8 @@ std::chrono::milliseconds FillWarm::rate_wait_(uint64_t bytes,
 }
 
 bool FillWarm::budget_hit_() noexcept {
-    if (cfg_.max_bytes == 0 || bytes_.load(std::memory_order_relaxed) < cfg_.max_bytes) return false;
+    if (cfg_.max_bytes == 0 ||
+        budget_spent_.load(std::memory_order_relaxed) < cfg_.max_bytes) return false;
     done_ = true;
     return true;
 }
@@ -410,6 +427,8 @@ FillWarm::Batch FillWarm::priority_batch_(size_t max_keys) {
         if (const auto c = db_.get_code(t, h); c && !c->empty()) {
             const uint64_t pages = touch_pages(c->data(), c->size());
             bytes_.fetch_add(pages, std::memory_order_relaxed);
+            budget_spent_.fetch_add(pages, std::memory_order_relaxed);
+            budget_dirty_ = true;
             codes_.fetch_add(1, std::memory_order_relaxed);
             b.bytes += pages;
             ++b.touched;
@@ -458,6 +477,8 @@ FillWarm::Batch FillWarm::table_batch_(size_t max_keys) {
             if (!in_priority_(h)) {
                 const uint64_t pages = touch_pages(d.iov_base, d.iov_len);
                 bytes_.fetch_add(pages, std::memory_order_relaxed);
+                budget_spent_.fetch_add(pages, std::memory_order_relaxed);
+                budget_dirty_ = true;
                 codes_.fetch_add(1, std::memory_order_relaxed);
                 b.bytes += pages;
                 ++b.touched;
@@ -478,6 +499,9 @@ FillWarm::Batch FillWarm::table_batch_(size_t max_keys) {
 
 size_t FillWarm::fill_some(size_t max_codes) {
     if (max_codes == 0 || stop_.load(std::memory_order_relaxed)) return 0;
+    // Before any return: the producers' batches must not hit the 64-batch cap
+    // while the fill is paused through a payload.
+    (void)drain_published_();
     if (done_) {
         paused_.store(false, std::memory_order_relaxed);
         return 0;
@@ -487,7 +511,6 @@ size_t FillWarm::fill_some(size_t max_codes) {
         return 0;
     }
     paused_.store(false, std::memory_order_relaxed);
-    (void)drain_published_();
     size_t did = 0;
     while (did < max_codes && !stop_.load(std::memory_order_relaxed)) {
         if (budget_hit_()) break;
@@ -529,6 +552,8 @@ void FillWarm::load_cursor_() noexcept {
             return;
         have_cursor_ = b[kCursorValidAt] == 1;
         if (have_cursor_) std::memcpy(cursor_key_.bytes, b + kCursorKeyAt, 32);
+        budget_spent_.store(cache_persist::detail::get_le64(b + kCursorSpentAt),
+                            std::memory_order_relaxed);
     } catch (...) {
     }
 }
@@ -543,6 +568,8 @@ void FillWarm::persist_cursor() noexcept {
         std::memcpy(b, kCursorMagic, 8);
         b[kCursorValidAt] = have_cursor_ ? 1 : 0;
         if (have_cursor_) std::memcpy(b + kCursorKeyAt, cursor_key_.bytes, 32);
+        cache_persist::detail::put_le64(b + kCursorSpentAt,
+                                          budget_spent_.load(std::memory_order_relaxed));
         cache_persist::detail::put_le32(b + kCursorCrcAt, cache_persist::detail::crc32(b, kCursorCrcAt));
         const std::string tmp = cfg_.cursor_path + ".tmp";
         cache_persist::detail::Fd fd{::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)};
@@ -552,12 +579,13 @@ void FillWarm::persist_cursor() noexcept {
         if (ok) ok = ::rename(tmp.c_str(), cfg_.cursor_path.c_str()) == 0;
         if (!ok) (void)!::unlink(tmp.c_str());
         cursor_dirty_ = !ok;
+        budget_dirty_ = !ok;
     } catch (...) {
     }
 }
 
 void FillWarm::maybe_persist_() noexcept {
-    if (!cursor_dirty_) return;
+    if (!cursor_dirty_ && !budget_dirty_) return;
     const auto now = std::chrono::steady_clock::now();
     if (now - last_persist_ < kPersistEvery) return;
     last_persist_ = now;
