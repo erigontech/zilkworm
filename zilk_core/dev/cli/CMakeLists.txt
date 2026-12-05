@@ -65,6 +65,12 @@ if(Z6M_EEZ AND NOT Z6M_HASH_STATE)
 endif()
 
 get_filename_component(Z6M_REPO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
+# EEZ guest input builder and the statement unit test.
+if(Z6M_EEZ AND NOT Z6M_HASH_STATE)
+    add_executable(eez_input "eez_input.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/../../../rollup/driver/leaf_input.cpp")
+    target_link_libraries(eez_input PRIVATE ${ZILK_CLI_TRIE_LIBS})
+endif()
+
 add_executable(public_values_v1_test "public_values_v1_test.cpp")
 target_link_libraries(public_values_v1_test PRIVATE ${ZILK_CLI_TRIE_LIBS})
 target_compile_definitions(public_values_v1_test PRIVATE
