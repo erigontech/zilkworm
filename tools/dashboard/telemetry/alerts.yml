@@ -1,0 +1,111 @@
+groups:
+  - name: z6m-node
+    rules:
+      - alert: Z6mNodeBehindHead
+        expr: z6m_node_lag_blocks > 3
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "Node is {{ $value }} blocks behind the reference head (chain {{ $labels.chain_id }})"
+      - alert: Z6mNodeBlocksArriveLate
+        expr: z6m_node_block_arrival_lag_seconds > 12
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "Newest block arrived {{ $value }} s after its timestamp (chain {{ $labels.chain_id }})"
+      - alert: Z6mNodeLogStale
+        expr: z6m_node_log_age_seconds > 120
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "Node log not written for {{ $value }} s (chain {{ $labels.chain_id }})"
+      - alert: Z6mNodeInvalidPayload
+        expr: increase(z6m_node_newpayload_total{status="INVALID"}[10m]) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "Node reported INVALID for a block payload (chain {{ $labels.chain_id }})"
+      - alert: Z6mNodeErrorLines
+        expr: z6m_node_recent_errors > 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $value }} error lines in the node log in the last 30 minutes (chain {{ $labels.chain_id }})"
+      - alert: Z6mSourceDown
+        expr: z6m_source_up == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Dashboard cannot read source {{ $labels.source }} (chain {{ $labels.chain_id }})"
+  - name: z6m-proving
+    rules:
+      - alert: Z6mProvingLagHigh
+        expr: z6m_proving_lag_blocks > 64
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Proving is {{ $value }} blocks behind the chain tip (chain {{ $labels.chain_id }})"
+      - alert: Z6mNoProofRecently
+        expr: time() - z6m_prover_last_proof_timestamp_seconds > 600
+        labels: {severity: critical}
+        annotations:
+          summary: "No proof from {{ $labels.prover }} for {{ $value | humanizeDuration }}"
+      - alert: Z6mCoverageDrop
+        expr: z6m_prover_coverage_ratio{window="1h"} < 0.95
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.prover }} proved {{ $value | humanizePercentage }} of blocks in the last hour"
+      - alert: Z6mBlockProofsSlow
+        expr: z6m_prover_within_5s_ratio < 0.9
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "Only {{ $value | humanizePercentage }} of {{ $labels.prover }} block proofs finish within 5 s"
+      - alert: Z6mLoopError
+        expr: z6m_loop_has_error == 1
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Live loop reports an error (chain {{ $labels.chain_id }})"
+      - alert: Z6mLoopStatusStale
+        expr: z6m_loop_status_age_seconds > 60
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "Live loop status not updated for {{ $value }} s (chain {{ $labels.chain_id }})"
+      - alert: Z6mStateRootMismatch
+        expr: z6m_incidents_open{type="publics_mismatch"} > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $value }} open proof public-value mismatch incidents for {{ $labels.prover }}"
+  - name: z6m-settlement
+    rules:
+      - alert: Z6mSettlementHalted
+        expr: z6m_settlement_halted == 1
+        labels: {severity: critical}
+        annotations:
+          summary: "Settlement is halted (chain {{ $labels.chain_id }})"
+      - alert: Z6mSettlementLagHigh
+        expr: z6m_settlement_lag_blocks > 200
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Settled block is {{ $value }} blocks behind the chain tip (chain {{ $labels.chain_id }})"
+      - alert: Z6mSettlementUnconfirmed
+        expr: z6m_settlement_unconfirmed > 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value }} settlements not confirmed on chain {{ $labels.settle_chain_id }}"
+  - name: z6m-eez
+    rules:
+      - alert: Z6mEezMismatch
+        expr: z6m_eez_batches_total{result="mismatch"} > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $value }} EEZ shadow batches differ from native execution"
+      - alert: Z6mEezSettlementReverted
+        expr: increase(z6m_eez_settlement_reverts_total[1h]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "An EEZ batch settlement reverted on L1"
