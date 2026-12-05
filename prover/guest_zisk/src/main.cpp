@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <zilk_core/dev/state_transition.hpp>
-#ifdef Z6M_ROLLUP
+#if defined(Z6M_ROLLUP) && !defined(Z6M_EEZ_GUEST)
 #include <zilk_core/dev/public_values_v1.hpp>
 #endif
 #include <zilk_core/core/common/bytes.hpp>
@@ -29,7 +29,14 @@ extern "C" int main()
     auto st = cmd::state_transition::StateTransition(envelope);
     const auto r = st.run();
 
-#ifdef Z6M_ROLLUP
+#ifdef Z6M_EEZ_GUEST
+    // A failed run must commit nothing.
+    if (!st.failed() && r.success) {
+        uint8_t pv[32];
+        std::memcpy(pv, r.public_inputs_hash.bytes, sizeof(pv));
+        zisk_commit_public(pv);
+    }
+#elif defined(Z6M_ROLLUP)
     // A failed run must commit nothing.
     if (!st.failed() && r.success) {
         uint8_t pv[cmd::state_transition::public_values_v1::kSize];

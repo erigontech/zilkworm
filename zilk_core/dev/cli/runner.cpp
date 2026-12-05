@@ -41,7 +41,14 @@ void print_result_json(const StateTransition::Result& r) {
               << "\",\"post_state_root\":\"" << to_hex(r.post_state_root, true) << "\"}\n";
 }
 
-#ifdef Z6M_ROLLUP
+#ifdef Z6M_EEZ_GUEST
+// The 32-byte publicInputsHash, zeros unless the run succeeded.
+std::string public_values_hex(const StateTransition& st, const StateTransition::Result& r) {
+    uint8_t pv[32]{};
+    if (!st.failed() && r.success) std::memcpy(pv, r.public_inputs_hash.bytes, 32);
+    return silkworm::to_hex(silkworm::ByteView{pv, sizeof(pv)});
+}
+#elif defined(Z6M_ROLLUP)
 // Zeros unless the run succeeded.
 std::string public_values_hex(const StateTransition& st, const StateTransition::Result& r) {
     uint8_t pv[public_values_v1::kSize];

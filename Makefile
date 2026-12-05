@@ -107,6 +107,7 @@ clean:
 USE_HASH_KEY ?= $(if $(filter ON,$(Z6M_ROLLUP)),ON,OFF)
 Z6M_POST_MERGE_ONLY ?= OFF
 Z6M_ROLLUP ?= OFF
+Z6M_EEZ_GUEST ?= OFF
 Z6M_KEYED_HASH ?= $(if $(filter ON,$(Z6M_ROLLUP)),ON,OFF)
 Z6M_CHAIN ?=
 Z6M_SINGLE_BUNDLE ?= OFF
@@ -149,6 +150,7 @@ z6m_guest_zisk:
 		-DUSE_HASH_KEY=$(ZISK_USE_HASH_KEY) \
 		-DZ6M_POST_MERGE_ONLY=$(Z6M_POST_MERGE_ONLY) \
 		-DZ6M_ROLLUP=$(Z6M_ROLLUP) \
+		-DZ6M_EEZ_GUEST=$(Z6M_EEZ_GUEST) \
 		-DZ6M_KEYED_HASH=$(Z6M_KEYED_HASH) \
 		-DZ6M_CHAIN=$(Z6M_CHAIN) \
 		-DZ6M_SINGLE_BUNDLE=$(Z6M_SINGLE_BUNDLE)
@@ -187,6 +189,18 @@ ROLLUP_SAMPLE_BLOCK ?= $(if $(filter gnosis,$(ROLLUP_CHAIN)),$(GNOSIS_SAMPLE_BLO
 
 z6m_guest_zisk_rollup:
 	$(MAKE) z6m_guest_zisk ZISK_BUILD_DIR=$(ZISK_ROLLUP_BUILD_DIR) Z6M_ROLLUP=ON
+
+ZISK_EEZ_BUILD_DIR     ?= prover/guest_zisk/build-eez
+ZISK_EEZ_REF_BUILD_DIR ?= build-zisk-ref-eez
+
+z6m_guest_zisk_eez:
+	$(MAKE) z6m_guest_zisk ZISK_BUILD_DIR=$(ZISK_EEZ_BUILD_DIR) Z6M_ROLLUP=ON Z6M_EEZ_GUEST=ON
+
+zisk-eez-ref:
+	cmake -DCMAKE_BUILD_TYPE=Release -B $(ZISK_EEZ_REF_BUILD_DIR) -G Ninja -S . \
+		-DUSE_HASH_KEY=$(ZISK_USE_HASH_KEY) \
+		-DZ6M_ROLLUP=ON -DZ6M_EEZ_GUEST=ON -DZ6M_CHAIN=
+	cmake --build $(ZISK_EEZ_REF_BUILD_DIR) --target state_transition eez_input -j$$(nproc)
 
 zisk-rollup-ref:
 	cmake -DCMAKE_BUILD_TYPE=Release -B $(ZISK_ROLLUP_REF_BUILD_DIR) -G Ninja -S . \
