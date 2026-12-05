@@ -2247,3 +2247,67 @@ TEST_CASE("range job: a reorg inside a batch proves its other blocks again", "[p
     CHECK(dec->anchor.number == kA - 1);
     CHECK(dec->terminal.number == kA + 3);
 }
+
+TEST_CASE("range job: the driver proves a batched range and reports each proof's blocks", "[prove_server][range][batch]") {
+    Fixture fx("batch_driver");
+    Server s(fx.server_args(fx.dir / "jobs", range_wrapper(fx).string(), kBatchFlags), fx.dir / "srv");
+    std::ofstream(fx.dir / "slow") << "1";
+    const fs::path store = fx.dir / "store";
+    std::string err;
+    REQUIRE(run_driver(range_driver_args(fx, store, kA, kA + 9, s.port), &err) == 0);
+    INFO(err);
+    const fs::path rdir = store / "10200" / "ranges" / (std::to_string(kA) + "-" + std::to_string(kA + 9));
+    const std::string id = json::parse(slurp(rdir / "range_job.json"))["rangeId"];
+    const json st = RangeClient{s, id}.status();
+    CHECK(st["state"] == "done");
+    const auto leaves = range_events(store, id, "leaf");
+    uint64_t covered = 0, widest = 0;
+    uint64_t next = kA;
+    for (const auto& e : leaves) {
+        CHECK(e["result"] == "done");
+        CHECK(e["firstBlock"].get<uint64_t>() == next);
+        CHECK(e["block"] == e["lastBlock"]);
+        CHECK(e["blocks"].get<uint64_t>() == e["lastBlock"].get<uint64_t>() - e["firstBlock"].get<uint64_t>() + 1);
+        CHECK(e.contains("proveMs"));
+        next = e["lastBlock"].get<uint64_t>() + 1;
+        covered += e["blocks"].get<uint64_t>();
+        widest = std::max<uint64_t>(widest, e["blocks"]);
+    }
+    CHECK(covered == 10);
+    CHECK(widest > 1);
+    CHECK(leaves.size() == st["proofs"].size());
+    CHECK(range_events(store, id, "fold").size() == st["folds"].size());
+    CHECK(range_events(store, id, "proof_fetch").size() == leaves.size());
+    for (const auto& e : range_events(store, id, "proof_fetch")) CHECK(e["blocks"].get<uint64_t>() >= 1);
+    CHECK(range_events(store, id, "wrap").back()["result"] == "done");
+    const json tree = json::parse(slurp(rdir / "tree.json"));
+    CHECK(tree["leaves"].size() == leaves.size());
+    CHECK(tree["folds"].size() == st["folds"].size());
+    for (uint64_t n = kA; n < kA + 10; ++n) CHECK(fs::exists(store / "10200" / "jobs" / "block" / std::to_string(n) / "leaf.json"));
+
+    // Same publics as the local, unbatched fold.
+    const fs::path local_store = fx.dir / "local";
+    std::vector<std::string> local = {"--chain", "chiado", "--from", std::to_string(kA), "--to", std::to_string(kA + 9),
+                                      "--backend", "zisk", "--store", local_store.string(), "--witness-dir", samples().string(),
+                                      "--leaf-cmd", ROLLUP_FAKE_LEAF, "--allow-fake-leaf", "--keys-json",
+                                      (fx.dir / "keys.json").string(), "--zisk-cli", ROLLUP_FAKE_ZISK, "--zisk-dev-cli",
+                                      ROLLUP_FAKE_ZISK, "--zisk-host", ROLLUP_FAKE_ZISK, "--leaf-elf",
+                                      (fx.dir / "leaf.elf").string(), "--aggregation-toml", (fx.dir / "gnosis.toml").string()};
+    REQUIRE(run_driver(local) == 0);
+    const fs::path ld = local_store / "10200" / "ranges" / (std::to_string(kA) + "-" + std::to_string(kA + 9));
+    CHECK(json::parse(slurp(ld / "calldata.json"))["publicValues"] == json::parse(slurp(rdir / "calldata.json"))["publicValues"]);
+
+    std::ostringstream out, rerr;
+    REQUIRE(run_cli({"stage-report", store.string()}, out, rerr) == 0);
+    INFO(out.str());
+    CHECK(out.str().find("block proofs covering 10 blocks") != std::string::npos);
+    CHECK(out.str().find("s per block.") != std::string::npos);
+
+    // Rerun: nothing proved again, every proof skipped.
+    fs::remove(rdir / "calldata.json");
+    REQUIRE(run_driver(range_driver_args(fx, store, kA, kA + 9, s.port)) == 0);
+    const auto again = range_events(store, id, "leaf");
+    REQUIRE(again.size() == 2 * leaves.size());
+    for (size_t i = leaves.size(); i < again.size(); ++i) CHECK(again[i]["result"] == "skipped");
+    CHECK(children_of(s.pid) == 0);
+}

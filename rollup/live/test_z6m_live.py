@@ -948,6 +948,79 @@ class TipLagTest(ZiskBase):
         self.assertFalse(loop.range_chain_ok(job))
 
 
+class MultiBlockProofEventsTest(ZiskBase):
+    """A block proof that covers several blocks arrives as one leaf event with its first and last block."""
+    URL = RangeJobTest.URL
+    range_loop = RangeJobTest.range_loop
+    facts = RangeJobTest.facts
+
+    def leaf(self, **kw):
+        return dict({"event": "job", "kind": "leaf", "result": "done", "backend": "zisk", "rangeId": "ab" * 32, "tool": "fake"}, **kw)
+
+    def setUp(self):
+        super().setUp()
+        self.loop_ = self.range_loop("--range-size", "5")
+        self.job = z6m_live.Job("range", 5, 9, 1, self.loop_.store)
+        for n in range(5, 10):
+            self.facts(self.loop_, n)
+
+    def test_helpers(self):
+        self.assertEqual(z6m_live.span_of({"block": 7}), (7, 7))
+        self.assertEqual(z6m_live.span_of({"block": 9, "firstBlock": 6, "lastBlock": 9}), (6, 9))
+        self.assertEqual(z6m_live.span_of({"block": 9, "firstBlock": 10, "lastBlock": 9}), (9, 9))
+        self.assertEqual(z6m_live.span_blocks({"block": 9, "firstBlock": 6, "lastBlock": 9, "blocks": 4}), 4)
+        self.assertEqual([z6m_live.share_of(10, 3, i) for i in range(3)], [3, 3, 4])
+        self.assertEqual(sum(z6m_live.share_of(7001, 4, i) for i in range(4)), 7001)
+
+    def test_a_batch_counts_every_block_and_keeps_totals(self):
+        loop, job = self.loop_, self.job
+        loop.handle_driver_event(job, self.leaf(block=5, proveMs=8000, durationMs=40, steps=11, proofBytes=9,
+                                                remoteJob="a" * 64, remoteStageMs={"prove": 7000, "queue": 10}))
+        loop.handle_driver_event(job, self.leaf(block=9, firstBlock=6, lastBlock=9, blocks=4, proveMs=12001, durationMs=82,
+                                                steps=40, blockSteps=[10, 10, 10, 10], proofBytes=9, remoteJob="b" * 64,
+                                                remoteStageMs={"prove": 11000, "queue": 3}))
+        self.assertEqual(job.counts["leaf"], 5)
+        self.assertEqual(job.leaf_spans, [[5, 5], [6, 9]])
+        self.assertEqual(sorted(loop.blocks), [5, 6, 7, 8, 9])
+        self.assertEqual(job.leaf_steps[7], 10)
+        proven = [e for e in loop.emitted if e["stage"] == "block" and e["status"] == "proven"]
+        self.assertEqual([e["block"] for e in proven], [5, 6, 7, 8, 9])
+        self.assertEqual([e["rangeProgress"] for e in proven], ["1/5", "2/5", "3/5", "4/5", "5/5"])
+        self.assertEqual([e.get("proofBlocks") for e in proven], [None, 4, 4, 4, 4])
+        self.assertEqual(sum(e["proveMs"] for e in proven[1:]), 12001)
+        self.assertEqual(proven[1]["proofProveMs"], 12001)
+        self.assertEqual(proven[1]["proofFirst"], 6)
+        out = loop.forwarded(job, "leaf")
+        self.assertEqual(out["proveMs"], 20001)
+        self.assertEqual(out["remoteStageMs"], {"prove": 18000, "queue": 13})
+        self.assertEqual(out["remoteJobs"], ["a" * 64, "b" * 64])
+        loop.stage_done(job, "leaf")
+        leaf = [e for e in loop.emitted if e["stage"] == "leaf" and e["status"] == "done"][-1]
+        self.assertEqual((leaf["blocks"], leaf["proofs"]), (5, 2))
+        self.assertEqual(leaf["proofSpans"], [[5, 5], [6, 9]])
+        self.assertEqual(leaf["stepsTotal"], 11 + 40)
+
+    def test_one_proof_for_the_whole_range_and_no_folds(self):
+        loop, job = self.loop_, self.job
+        loop.handle_driver_event(job, self.leaf(block=9, firstBlock=5, lastBlock=9, blocks=5, proveMs=20000, durationMs=100))
+        self.assertEqual(job.counts["leaf"], loop.expected(job, "leaf"))
+        self.assertEqual(len(job.hashes), 5)
+        loop.handle_driver_event(job, dict(self.leaf(), kind="wrap", proveMs=1))
+        job.counts["fold"] = 0
+        loop.stage_done(job, "fold")
+        fold = [e for e in loop.emitted if e["stage"] == "fold" and e["status"] == "done"][-1]
+        self.assertEqual(fold["folds"], 0)
+        loop.handle_driver_event(job, dict(self.leaf(), kind="fold", result="done"))
+        self.assertEqual(job.fold_events, 1)
+
+    def test_a_skipped_batch_fills_every_block_without_prove_ms(self):
+        loop, job = self.loop_, self.job
+        loop.handle_driver_event(job, self.leaf(result="skipped", block=7, firstBlock=5, lastBlock=7, blocks=3, proveMs=99, proofBytes=701))
+        self.assertEqual(sorted(job.leaf_fwd), [5, 6, 7])
+        self.assertNotIn("proveMs", job.leaf_fwd[6])
+        self.assertEqual(job.leaf_fwd[6]["proofBytes"], 701)
+
+
 class SkippedLeafForwardTest(ZiskBase):
     def test_skipped_leaf_fills_leaf_fwd_without_prove_ms(self):
         loop = self.loop(self.zisk_argv())

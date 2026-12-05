@@ -115,6 +115,8 @@ class Job:
         self.running, self.done = set(), set()
         self.ms = {}
         self.leaf_steps = {}
+        self.leaf_spans = []  # [first, last] of every block proof
+        self.fold_events = 0
         self.fwd = {}
         self.leaf_fwd = {}
         self.job_error = self.job_failed_kind = self.run_error = None
@@ -981,7 +983,11 @@ class Loop:
         if kind not in STAGES:
             return
         if res in ("done", "skipped"):
-            job.counts[kind] += 1
+            job.counts[kind] += span_blocks(e) if kind == "leaf" else 1
+            if kind == "leaf":
+                job.leaf_spans.append(list(span_of(e)))
+            if kind == "fold":
+                job.fold_events += 1
             st, en = parse_iso(e.get("startedAt")), parse_iso(e.get("endedAt"))
             if st is not None:
                 job.tmin[kind] = min(job.tmin.get(kind, st), st)
@@ -989,8 +995,15 @@ class Loop:
                 job.tmax[kind] = max(job.tmax.get(kind, en), en)
             if res == "done":
                 job.ms[kind] = job.ms.get(kind, 0) + e.get("durationMs", 0)
-            if kind == "leaf" and e.get("steps") is not None:
-                job.leaf_steps[e.get("block")] = e["steps"]
+            if kind == "leaf":
+                per = e.get("blockSteps")
+                first, last = span_of(e)
+                if isinstance(per, list) and len(per) == last - first + 1:
+                    for i, v in enumerate(per):
+                        if as_int(v) is not None:
+                            job.leaf_steps[first + i] = v
+                elif e.get("steps") is not None and first == last:
+                    job.leaf_steps[e.get("block")] = e["steps"]
             self.collect_forward(job, kind, res, e)
             if job.kind == "block":
                 nxt = STAGES[min(STAGES.index(kind) + 1, len(STAGES) - 1)]
@@ -1004,23 +1017,33 @@ class Loop:
             job.job_failed_kind = job.job_failed_kind or kind
 
     def range_block(self, job, e):
-        """--range-job: a block proof of the running range, as block_finished records a tip block."""
-        n = as_int(e.get("block"))
-        if n is None:
+        """--range-job: a block proof of the running range (one or more blocks), as block_finished records a tip block."""
+        if as_int(e.get("block")) is None:
             return
-        f = self.facts(n)
-        if f.get("number") != n or not f.get("hash"):
-            return
-        h = f["hash"].lower()
-        job.hashes[n] = h
-        rec = {"hash": h, "parentHash": f.get("parentHash", "").lower(), "timestamp": int(f.get("timestamp") or 0),
-               "txs": int(f.get("txCount") or 0), "gasUsed": int(f.get("gasUsed") or 0), "steps": e.get("steps"),
-               "startedAt": job.started, "provenAt": time.time(), "witnessBytes": self.wbytes(f),
-               "leafMs": as_int(e.get("durationMs")) or 0}
-        self.blocks[n] = rec
-        self.emit("block", "proven", block=n, hash=h, txs=rec["txs"], gasUsed=rec["gasUsed"], steps=rec["steps"],
-                  rangeId=e.get("rangeId"), gpu=e.get("gpu"), proveMs=e.get("proveMs"), skipped=e.get("result") == "skipped",
-                  rangeProgress="%d/%d" % (len([m for m in range(job.f, job.t + 1) if m in job.hashes]), job.t - job.f + 1))
+        first, last = span_of(e)
+        k = last - first + 1
+        per = e.get("blockSteps") if isinstance(e.get("blockSteps"), list) and len(e.get("blockSteps")) == k else None
+        for i, n in enumerate(range(first, last + 1)):
+            f = self.facts(n)
+            if f.get("number") != n or not f.get("hash"):
+                continue
+            h = f["hash"].lower()
+            job.hashes[n] = h
+            steps = (per[i] if per else None) if k > 1 else e.get("steps")
+            rec = {"hash": h, "parentHash": f.get("parentHash", "").lower(), "timestamp": int(f.get("timestamp") or 0),
+                   "txs": int(f.get("txCount") or 0), "gasUsed": int(f.get("gasUsed") or 0), "steps": steps,
+                   "startedAt": job.started, "provenAt": time.time(), "witnessBytes": self.wbytes(f),
+                   "leafMs": share_of(as_int(e.get("durationMs")) or 0, k, i)}
+            self.blocks[n] = rec
+            extra = {}
+            if k > 1:
+                extra = {"proofFirst": first, "proofLast": last, "proofBlocks": k, "proofProveMs": e.get("proveMs")}
+            self.emit("block", "proven", block=n, hash=h, txs=rec["txs"], gasUsed=rec["gasUsed"], steps=rec["steps"],
+                      rangeId=e.get("rangeId"), gpu=e.get("gpu"),
+                      proveMs=share_of(as_int(e.get("proveMs")), k, i) if as_int(e.get("proveMs")) is not None else None,
+                      skipped=e.get("result") == "skipped",
+                      rangeProgress="%d/%d" % (len([m for m in range(job.f, job.t + 1) if m in job.hashes]), job.t - job.f + 1),
+                      **extra)
 
     def range_chain_ok(self, job):
         """--range-job settle check: the range's blocks link up and match the canonical hashes seen."""
@@ -1088,12 +1111,17 @@ class Loop:
             got["proveMs"] += fw.get("proveMs", 0)
         fw.update(got)
         if kind == "leaf" and res in ("done", "skipped") and as_int(e.get("block")) is not None:
-            one = dict(got)
-            if res == "done" and "proveMs" in one:
-                one["proveMs"] = as_int(e.get("proveMs"))
-            if res == "skipped":
-                one = dict(job.leaf_fwd.get(as_int(e["block"]), {}), **one)
-            job.leaf_fwd[as_int(e["block"])] = one
+            first, last = span_of(e)
+            k = last - first + 1
+            for i, n in enumerate(range(first, last + 1)):
+                one = dict(got)
+                if res == "done" and "proveMs" in one:
+                    one["proveMs"] = share_of(as_int(e.get("proveMs")), k, i)
+                if "remoteStageMs" in one:
+                    one["remoteStageMs"] = {kk: share_of(v, k, i) for kk, v in one["remoteStageMs"].items()}
+                if res == "skipped":
+                    one = dict(job.leaf_fwd.get(n, {}), **one)
+                job.leaf_fwd[n] = one
 
     def wrap_tags(self, job):
         return {k: v for k, v in job.fwd.get("wrap", {}).items() if k in FORWARD + FORWARD_INT + FORWARD_BOOL}
@@ -1112,7 +1140,7 @@ class Loop:
             out.update({kk: v for kk, v in one.items() if kk not in ("proveMs", "remoteStageMs")})
             if one.get("proveMs") is not None:
                 ms.append(one["proveMs"])
-            if one.get("remoteJob"):
+            if one.get("remoteJob") and one["remoteJob"] not in jobs:
                 jobs.append(one["remoteJob"])
             if isinstance(one.get("localInspect"), bool):
                 inspected.append(one["localInspect"])
@@ -1170,9 +1198,10 @@ class Loop:
                 if s is not None:
                     per.append({"block": n, "steps": int(s)})
             extra = {"blocks": len(nums), "stepsTotal": sum(p["steps"] for p in per) if per else None,
-                     "stepsPerBlock": per}
+                     "stepsPerBlock": per, "proofs": len(job.leaf_spans) or len(nums),
+                     "proofSpans": sorted(job.leaf_spans) or [[n, n] for n in nums]}
         elif k == "fold":
-            extra = {"folds": job.counts["fold"]}
+            extra = {"folds": job.fold_events or job.counts["fold"]}
         elif k == "wrap":
             extra = {"wrapper": self.wrapper_id(job)}
         elif k == "calldata":
@@ -1777,6 +1806,25 @@ def as_int(v):
         return int(v)
     except (TypeError, ValueError):
         return None
+
+
+def span_of(e):
+    """First and last block a block-proof event covers; one block when the fields are absent."""
+    block = as_int(e.get("block"))
+    first, last = as_int(e.get("firstBlock")), as_int(e.get("lastBlock"))
+    if block is None or first is None or last is None or not first <= block <= last:
+        return block, block
+    return first, last
+
+
+def span_blocks(e):
+    first, last = span_of(e)
+    return 1 if first is None else last - first + 1
+
+
+def share_of(v, k, i):
+    """Block i of k gets an equal share of v; the last block takes the remainder."""
+    return v // k + (v - (v // k) * k if i == k - 1 else 0)
 
 
 def bytes32_str(s):

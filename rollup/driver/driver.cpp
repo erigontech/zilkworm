@@ -1309,7 +1309,6 @@ int Driver::range_job_run() {
     auto* rp = dynamic_cast<RangeProver*>(backend_.get());
     if (rp == nullptr) return finish(2, "--range-job needs the remote zisk backend (--prover-url)");
     const size_t count = static_cast<size_t>(o_.to - o_.from + 1);
-    const RangePlan plan = range_fold_plan(count);
     const auto run_t0 = std::chrono::steady_clock::now();
     auto ms_since = [](std::chrono::steady_clock::time_point t) {
         return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t).count());
@@ -1445,55 +1444,70 @@ int Driver::range_job_run() {
         }
     });
 
-    // Lazy block proof fetch into the local proof store.
-    std::deque<std::pair<size_t, std::string>> fetch_q;
+    // Lazy block proof fetch into the local proof store; lo..hi are the blocks one proof covers.
+    struct FetchItem {
+        size_t lo = 0, hi = 0;
+        std::string entry;
+        Stream want{};
+    };
+    std::deque<FetchItem> fetch_q;
     bool fetch_done = false;
     std::string fetch_error;
     std::thread fetcher([&] {
         block_stop_signals();
         for (;;) {
-            std::pair<size_t, std::string> job;
-            Stream want{};
+            FetchItem job;
             {
                 std::unique_lock lock(mu);
                 cv.wait(lock, [&] { return fetch_done || !fetch_q.empty(); });
                 if (fetch_q.empty()) return;
-                job = fetch_q.front();
+                job = std::move(fetch_q.front());
                 fetch_q.pop_front();
-                want = local[job.first]->stream;
             }
-            const size_t i = job.first;
-            const uint64_t n = o_.from + i;
+            const size_t i = job.hi;
+            const uint64_t n = o_.from + i, anchor_n = o_.from + job.lo - 1;
+            const size_t k_blocks = job.hi - job.lo + 1;
+            const Stream& want = job.want;
             const Span sp;
-            const json entry = json::parse(job.second);
-            auto have = pstore_.load(o_.backend, Stage::leaf, n - 1, n);
-            if (have && have->remote_job == entry.value("jobId", "") && have->publics == want && tag_ok(Stage::leaf, n - 1, n)) continue;
-            clear_tag(Stage::leaf, n - 1, n);
-            auto art = rp->fetch_range_block(range_id_, job.second, want);
+            const json entry = json::parse(job.entry);
+            auto have = pstore_.load(o_.backend, Stage::leaf, anchor_n, n);
+            if (have && have->remote_job == entry.value("jobId", "") && have->publics == want && tag_ok(Stage::leaf, anchor_n, n)) continue;
+            clear_tag(Stage::leaf, anchor_n, n);
+            auto art = rp->fetch_range_block(range_id_, job.entry, want);
             Result<ProofArtifact> saved = art ? pstore_.save(*art) : Result<ProofArtifact>(std::unexpected(art.error()));
-            Result<void> tagged = saved ? write_tag(Stage::leaf, n - 1, n) : Result<void>(std::unexpected(saved.error()));
-            if (tagged) {
-                const LocalLeaf& l = *local[i];
-                auto range = decode(want, o_.chain_id);
+            Result<void> tagged = saved ? write_tag(Stage::leaf, anchor_n, n) : Result<void>(std::unexpected(saved.error()));
+            for (size_t k = job.lo; tagged && k <= job.hi; ++k) {
+                const uint64_t bn = o_.from + k;
+                const bool top = k == job.hi;
+                const Stream& bs = top ? want : local[k]->stream;
+                auto range = decode(bs, o_.chain_id);
                 json lj;
-                lj["block"] = n;
+                lj["block"] = bn;
                 lj["leaf"] = tag_;
                 lj["backend"] = o_.backend;
-                lj["streamSha256"] = sha256_hex(std::span<const uint8_t>(want.data(), want.size()));
-                lj["witnessSha256"] = facts[i]->witness_sha;
-                lj["mfbdSha256"] = facts[i]->mfbd_sha;
-                lj["publics"] = to_hex(want);
+                lj["streamSha256"] = sha256_hex(std::span<const uint8_t>(bs.data(), bs.size()));
+                lj["witnessSha256"] = facts[k]->witness_sha;
+                lj["mfbdSha256"] = facts[k]->mfbd_sha;
+                lj["publics"] = to_hex(bs);
                 if (range) {
                     lj["anchor"] = ref_json(range->anchor);
                     lj["terminal"] = ref_json(range->terminal);
                 }
-                if (l.steps) lj["steps"] = *l.steps;
+                if (local[k]->steps) lj["steps"] = *local[k]->steps;
+                if (k_blocks > 1) {
+                    lj["proofFirst"] = o_.from + job.lo;
+                    lj["proofLast"] = n;
+                    lj["proofBlocks"] = k_blocks;
+                }
                 lj["rangeId"] = range_id_;
-                tagged = write_atomic(job_dir(n) / "leaf.json", lj.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n");
+                tagged = write_atomic(job_dir(bn) / "leaf.json", lj.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n");
             }
             json e = base_event("proof_fetch", tagged ? "done" : "failed", sp);
             e["event"] = "proof_fetch";
             e["block"] = n;
+            e["firstBlock"] = o_.from + job.lo;
+            e["lastBlock"] = n;
+            e["blocks"] = k_blocks;
             e["rangeId"] = range_id_;
             if (entry.contains("gpu") && entry["gpu"].is_number_integer()) e["gpu"] = entry["gpu"];
             if (art) {
@@ -1535,7 +1549,8 @@ int Driver::range_job_run() {
         return finish(1, why);
     };
 
-    std::vector<bool> leaf_seen(count, false), fold_seen(plan.nodes.size() - count, false);
+    std::vector<bool> leaf_seen(count, false);
+    std::set<std::string> fold_seen;
     std::string version;
     std::optional<uint64_t> server_t0;  // server clock at this run's first status
     json last;
@@ -1580,53 +1595,90 @@ int Driver::range_job_run() {
         for (size_t i = 0; i < count && i < blocks.size(); ++i) {
             const json& b = blocks[i];
             if (leaf_seen[i] || b.value("state", "") != "done") continue;
-            std::optional<LocalLeaf> l;
-            std::optional<JobFacts> jf;
+            const uint64_t pf = b.value("proofFirst", o_.from + i), pl = b.value("proofLast", o_.from + i);
+            if (pf < o_.from || pl < pf || pl > o_.to || o_.from + i < pf || o_.from + i > pl)
+                return stop_range("leaf", "failed", "block " + std::to_string(o_.from + i) + ": the block proof span is malformed");
+            const size_t lo = static_cast<size_t>(pf - o_.from), hi = static_cast<size_t>(pl - o_.from);
+            std::vector<LocalLeaf> ls;
+            std::vector<JobFacts> jfs;
             Span sp;
             {
                 std::lock_guard lock(mu);
-                l = local[i];
-                jf = facts[i];
-                sp = put_span[i];
+                for (size_t k = lo; k <= hi && local[k] && facts[k]; ++k) {
+                    ls.push_back(*local[k]);
+                    jfs.push_back(*facts[k]);
+                }
+                sp = put_span[hi];
             }
-            if (!l || !jf) {
+            if (ls.size() != hi - lo + 1) {
                 waiting_local = true;
                 continue;
             }
-            const uint64_t n = o_.from + i;
-            if (b.value("publics", "") != to_hex(l->stream))
-                return stop_range("leaf", "failed", "block " + std::to_string(n) + ": block proof publics differ from the emulator stream");
-            if (b.value("hash", "") != to_hex(jf->facts.hash))
-                return stop_range("leaf", "failed", "block " + std::to_string(n) + ": the server holds another block hash");
-            leaf_seen[i] = true;
+            const size_t k_blocks = hi - lo + 1;
+            const uint64_t n = o_.from + hi;
+            Slots acc = to_slots(ls.front().stream);
+            for (size_t k = 1; k < k_blocks; ++k) {
+                auto f = zilk::rollup::fold(acc, to_slots(ls[k].stream), o_.chain_id);
+                if (!f) return stop_range("leaf", "failed", "blocks " + std::to_string(pf) + ".." + std::to_string(pl) + ": the emulator streams do not chain at block " + std::to_string(pf + k));
+                acc = *f;
+            }
+            const Stream want = to_stream(acc);
+            if (b.value("publics", "") != to_hex(want))
+                return stop_range("leaf", "failed", (k_blocks == 1 ? "block " + std::to_string(n) : "blocks " + std::to_string(pf) + ".." + std::to_string(pl)) +
+                                                        ": block proof publics differ from the emulator stream");
+            for (size_t k = lo; k <= hi; ++k)
+                if (blocks[k].value("hash", "") != to_hex(jfs[k - lo].facts.hash))
+                    return stop_range("leaf", "failed", "block " + std::to_string(o_.from + k) + ": the server holds another block hash");
+            for (size_t k = lo; k <= hi; ++k) leaf_seen[k] = true;
             json e = base_event("leaf", earlier_than(b, server_t0) ? "skipped" : "done", sp);
             e["block"] = n;
-            e["blockHash"] = to_hex(jf->facts.hash);
-            e["gasUsed"] = jf->facts.gas_used;
-            e["txCount"] = jf->facts.tx_count;
-            e["inputBytes"] = jf->mfbd_bytes;
+            e["firstBlock"] = pf;
+            e["lastBlock"] = pl;
+            e["blocks"] = k_blocks;
+            e["blockHash"] = to_hex(jfs.back().facts.hash);
+            uint64_t gas = 0, txs = 0, in_bytes = 0, local_ms = 0, local_steps = 0;
+            bool all_steps = true, any_uncached = false;
+            json block_steps = json::array();
+            for (size_t k = 0; k < k_blocks; ++k) {
+                gas += jfs[k].facts.gas_used;
+                txs += jfs[k].facts.tx_count;
+                in_bytes += jfs[k].mfbd_bytes;
+                if (!ls[k].cached) {
+                    local_ms += ls[k].ms;
+                    any_uncached = true;
+                }
+                all_steps = all_steps && ls[k].steps.has_value();
+                local_steps += ls[k].steps.value_or(0);
+                block_steps.push_back(ls[k].steps ? json(*ls[k].steps) : json(nullptr));
+            }
+            e["gasUsed"] = gas;
+            e["txCount"] = txs;
+            e["inputBytes"] = in_bytes;
             e["outputBytes"] = kStreamBytes;
             e["rangeId"] = range_id_;
             if (b.contains("steps") && b["steps"].is_number_unsigned()) e["steps"] = b["steps"];
-            else if (l->steps) e["steps"] = *l->steps;
+            else if (all_steps) e["steps"] = local_steps;
+            if (k_blocks > 1) e["blockSteps"] = block_steps;
             remote_entry_fields(e, b, last);
-            if (!l->cached) e["localExecuteMs"] = l->ms;
-            for (const auto& [k, v] : put_timing[i]) e[k] = v;
+            if (any_uncached) e["localExecuteMs"] = local_ms;
+            for (size_t k = lo; k <= hi; ++k)
+                for (const auto& [key, v] : put_timing[k]) e[key] = e.contains(key) && k > lo ? json(e[key].get<uint64_t>() + v) : json(v);
             if (e.contains("uploadMs") && e.contains("uploadBytes") && e["uploadMs"].get<uint64_t>() > 0)
                 e["uploadMBps"] = std::round(static_cast<double>(e["uploadBytes"].get<uint64_t>()) / 1e3 / e["uploadMs"].get<double>() * 100) / 100;
             events_.emit(std::move(e));
             {
                 std::lock_guard lock(mu);
-                fetch_q.emplace_back(i, b.dump());
+                fetch_q.push_back({lo, hi, b.dump(), want});
             }
             cv.notify_all();
         }
         const json& folds = last["folds"];
-        for (size_t k = 0; k < fold_seen.size() && k < folds.size(); ++k) {
+        for (size_t k = 0; k < folds.size(); ++k) {
             const json& f = folds[k];
             // Wait for the CPU check so the event carries verifyMs.
-            if (fold_seen[k] || f.value("state", "") != "done" || f.value("verify", "") == "pending") continue;
-            fold_seen[k] = true;
+            const std::string key = std::to_string(f.value("anchor", uint64_t{0})) + "-" + std::to_string(f.value("terminal", uint64_t{0}));
+            if (fold_seen.contains(key) || f.value("state", "") != "done" || f.value("verify", "") == "pending") continue;
+            fold_seen.insert(key);
             const Span sp;
             json e = base_event("fold", earlier_than(f, server_t0) ? "skipped" : "done", sp);
             e["anchorNumber"] = f.value("anchor", uint64_t{0});
@@ -1721,13 +1773,13 @@ int Driver::range_job_run() {
         events_.emit(std::move(e));
     }
     json tree = {{"chainId", o_.chain_id}, {"from", o_.from}, {"to", o_.to}, {"backend", o_.backend}, {"leaf", tag_},
-                 {"rangeId", range_id_}, {"order", "binary-counter"}, {"folds", json::array()}};
-    for (size_t k = count; k < plan.nodes.size(); ++k) {
-        const auto& n = plan.nodes[k];
-        tree["folds"].push_back({{"anchor", o_.from + n.lo - 1}, {"terminal", o_.from + n.hi},
-                                 {"left", range_name(o_.from + plan.nodes[n.left].lo - 1, o_.from + plan.nodes[n.left].hi)},
-                                 {"right", range_name(o_.from + plan.nodes[n.right].lo - 1, o_.from + plan.nodes[n.right].hi)}});
-    }
+                 {"rangeId", range_id_}, {"order", "binary-counter"}, {"leaves", json::array()}, {"folds", json::array()}};
+    for (const auto& p : last["proofs"])
+        tree["leaves"].push_back({{"anchor", p.value("first", uint64_t{0}) - 1}, {"terminal", p.value("last", uint64_t{0})},
+                                  {"blocks", p.value("blocks", uint64_t{1})}});
+    for (const auto& f : last["folds"])
+        tree["folds"].push_back({{"anchor", f.value("anchor", uint64_t{0})}, {"terminal", f.value("terminal", uint64_t{0})},
+                                 {"left", f.value("left", "")}, {"right", f.value("right", "")}});
     if (auto r = write_atomic(range_dir() / "tree.json", tree.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n"); !r) return finish(1, r.error().message);
     auto anchor_range = decode(streams.front(), o_.chain_id);
     if (!anchor_range) return finish(1, "first block stream does not decode");
@@ -1745,7 +1797,7 @@ int Driver::range_job_run() {
         for (const char* k : {"prove", "aggregate", "wrap", "start"}) gpu += j["stageMs"].value(k, uint64_t{0});
         lock_wait += j["stageMs"].value("gpuLock", uint64_t{0});
     };
-    for (const auto& b : last["blocks"]) add_gpu(b);
+    for (const auto& p : last["proofs"]) add_gpu(p);
     for (const auto& f : last["folds"]) add_gpu(f);
     add_gpu(last["wrap"]);
     done["gpuMs"] = gpu;
