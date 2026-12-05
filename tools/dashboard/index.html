@@ -262,6 +262,7 @@ th:first-child,td:first-child,.l{text-align:left}
           <div><dt>Valid</dt><dd id="hValid">–</dd></div>
           <div><dt>Invalid</dt><dd id="hInv">–</dd></div>
           <div><dt>Uptime</dt><dd id="hUp">–</dd></div>
+          <div><dt>Build</dt><dd id="hBuild" class="mono">–</dd></div>
         </dl>
       </div>
       <section class="card errcard hidden" id="errCard">
@@ -532,7 +533,8 @@ pnl.addEventListener("blur", () => setHover(null));
 const STAGES = {exec:"Execution", reap:"Memory cleanup (after reply)", prewarm:"State prewarm", root:"State root", prefetch:"Prefetch", bal:"Access list",
   front:"Pre-processing", parse:"Parse payload", decode:"Decode", sync:"Sync wait", note:"Bookkeeping", senders:"Sender recovery",
   setup:"Setup", ancestors:"Ancestors", hdr:"Header checks", tail:"Finalize", witness:"Witness", probe:"Probe", teardown:"Teardown",
-  cache_merge:"Cache merge", writeset:"Write set", body_enc:"Body encoding", undo_proj:"Undo log", pool_note:"Tx pool", reap_inline:"Commit (inline)"};
+  cache_merge:"Cache merge", writeset:"Write set", body_enc:"Body encoding", undo_proj:"Undo log", pool_note:"Tx pool", reap_inline:"Commit (inline)",
+  note_post_us:"Bookkeeping: probe + notes", note_pool_us:"Bookkeeping: pool cleanup"};
 
 function setStatus(kind, text){
   clear($("status")).append(icon(kind), text);
@@ -585,6 +587,9 @@ function renderChrome(){
   $("hUp").textContent = upS != null ? dur(upS) : S.build ? dur(S.build.since_s) : "–";  // seconds only under 1 h
   const ver = S.version || (S.build ? `build ${S.build.tag}` : node && node.status === "running" ? node.image || "" : "");
   $("version").textContent = ver; $("version").title = ver;
+  // build on the status bar: the commit id (version "...+port1.<n>.<commit>", else the swap tag), full version on hover
+  const vm = /\+([\w-]+)\.(\d+)\.([0-9a-f]{7,})/.exec(S.version || "");
+  $("hBuild").textContent = vm ? vm[3] : S.build ? S.build.tag : "–"; $("hBuild").title = ver;
   $("network").textContent = S.network || "";
   if (S.network !== netShown){ netShown = S.network; setTitle(); }
   paintSources(S.sources || []);
