@@ -523,6 +523,7 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
                         std::to_string(absent_->gib()) + "}");
             absent_thread_ = std::thread([this, file] { absent_loop_(file); });
         }
+    }
     if (!cfg_.warm_record.empty()) {
         warm_rec_ = std::make_unique<WarmRecorder>(
             db_, WarmRecorder::Config{.dir = cfg_.warm_record, .budget_bytes = cfg_.warm_record_bytes,

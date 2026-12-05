@@ -274,10 +274,10 @@ bool AbsenceFilter::load_and_replay(const HostDb& db, const std::filesystem::pat
     // replay. Take the whole code table (small, ~3M rows) — a safe superset.
     if (h.height < m.head) {
         MDBX_cursor* c = nullptr;
-        bool ok = mdbx_cursor_open(t->raw(), db.code_dbi(), &c) == MDBX_SUCCESS;
+        bool scan_ok = mdbx_cursor_open(t->raw(), db.code_dbi(), &c) == MDBX_SUCCESS;
         MDBX_val k{}, v{};
-        int rc = ok ? mdbx_cursor_get(c, &k, &v, MDBX_FIRST) : MDBX_NOTFOUND;
-        while (ok && rc == MDBX_SUCCESS) {
+        int rc = scan_ok ? mdbx_cursor_get(c, &k, &v, MDBX_FIRST) : MDBX_NOTFOUND;
+        while (scan_ok && rc == MDBX_SUCCESS) {
             if (k.iov_len == 32) {
                 evmc::bytes32 ch;
                 std::memcpy(ch.bytes, k.iov_base, 32);
@@ -286,7 +286,7 @@ bool AbsenceFilter::load_and_replay(const HostDb& db, const std::filesystem::pat
             rc = mdbx_cursor_get(c, &k, &v, MDBX_NEXT);
         }
         if (c != nullptr) mdbx_cursor_close(c);
-        if (!ok || (rc != MDBX_NOTFOUND && rc != MDBX_SUCCESS)) {
+        if (!scan_ok || (rc != MDBX_NOTFOUND && rc != MDBX_SUCCESS)) {
             words_.reset();
             n_blocks_ = 0;
             n_words_ = 0;
