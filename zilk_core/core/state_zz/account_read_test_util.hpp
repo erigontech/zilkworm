@@ -428,11 +428,11 @@ struct MirrorRoot {
 /// The distinct keys of the reads of slots the witness does not carry in the list from `head`
 /// (`DirectState::absent_reads`), less those `written` holds, as `check_root` takes them.
 inline std::vector<bytes32> mirror_absent_read_keys(const DirectState& ds, uint32_t head,
-                                                    const silkworm::FlatHashMap<bytes32, bytes32>* written) {
+                                                    const SlotPairs written) {
     std::vector<bytes32> keys;
     for (uint32_t i = head; i != 0; i = ds.absent_reads()[i - 1].prev) {
         const bytes32& key = ds.absent_reads()[i - 1].key;
-        if (written == nullptr || !written->contains(key)) keys.push_back(key);
+        if (!written || !written.contains(key)) keys.push_back(key);
     }
     std::sort(keys.begin(), keys.end());
     keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
@@ -461,16 +461,16 @@ inline bytes32 mirror_storage_root(DirectState& ds, const evmc::address& addr, A
     if (has_existing && pa.slot_count > 0) {
         existing_slots = ds.slots_for(pa).first(pa.slot_count);
     }
-    const auto* created_slots = ds.overflow_slots_for(addr);
+    const auto created_slots = ds.overflow_slots_for(addr);
     const bool has_pre_slots = !existing_slots.empty();
-    const bool has_created = created_slots != nullptr && !created_slots->empty();
+    const bool has_created = created_slots && !created_slots.empty();
     const bool has_absent_reads = pa.absent_reads != 0;
     if (!has_pre_slots && !has_created && !has_absent_reads) return std::bit_cast<bytes32>(pa.storage_root);
     const std::vector<bytes32> absent_keys = mirror_absent_read_keys(ds, pa.absent_reads, created_slots);
 
     std::vector<TrieNodeFlat> ups;
     ups.reserve(existing_slots.size() + absent_keys.size() +
-                (created_slots != nullptr ? created_slots->size() : 0));
+                (created_slots ? created_slots.size() : 0));
     for (const auto& slot : existing_slots) {
         const auto& key = *reinterpret_cast<const bytes32*>(slot.key);
         auto& node = ups.emplace_back(keccak_bytes32(key));
@@ -482,8 +482,8 @@ inline bytes32 mirror_storage_root(DirectState& ds, const evmc::address& addr, A
                 node.buf + 40, silkworm::zeroless_view(ByteView{slot.current, 32})));
         }
     }
-    if (created_slots != nullptr) {
-        for (const auto& [k, v] : *created_slots) {
+    if (created_slots) {
+        for (const auto& [k, v] : created_slots) {
             auto& node = ups.emplace_back(keccak_bytes32(k));
             node.current_off = 40;
             node.current_len = static_cast<uint8_t>(silkworm::rlp::encode_into_small(
@@ -509,7 +509,7 @@ inline bytes32 mirror_storage_root(DirectState& ds, const evmc::address& addr, A
 inline void mirror_wiped_storage(const DirectState& ds, GridMPT<true, DirectState>& storage_trie, unsigned& missing_out,
                                  bool& rejected_out) {
     for (const WipedStorage& wiped : ds.wiped_storage()) {
-        const std::vector<bytes32> absent_keys = mirror_absent_read_keys(ds, wiped.absent_reads, nullptr);
+        const std::vector<bytes32> absent_keys = mirror_absent_read_keys(ds, wiped.absent_reads, SlotPairs{});
         std::vector<TrieNodeFlat> ups;
         ups.reserve(wiped.slots.size() + absent_keys.size());
         for (const auto& slot : wiped.slots) {

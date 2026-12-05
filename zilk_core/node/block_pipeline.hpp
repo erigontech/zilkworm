@@ -530,6 +530,9 @@ class BlockPipeline {
         bool log_detail{true};
         //! --p4-double-read (TEMP meter): the serial pass's flat-cache hits are looked up twice (us.parts dbl_*).
         bool p4_double_read{false};
+        //! --rebase-acct: the account path's DB-answered probes sit in the flat stores (probe_slots.hpp) instead
+        //! of the nested per-address containers; random: per block, by the number, and the VALID line says which.
+        bool rebase_acct{false}, rebase_acct_random{false};
     };
 
     BlockPipeline(HostDb& db, Config cfg);

@@ -286,9 +286,9 @@ TEST_CASE("DB-backed check_root agrees with the witness-blob path, with storage"
 
         CHECK(s.is_db_resident(addr_of(1)));
         CHECK(s.is_db_resident(owner));
-        const auto* init_slots = s.db_initial_slots_for(owner);
-        REQUIRE(init_slots != nullptr);
-        CHECK(init_slots->size() == 2);
+        const auto init_slots = s.db_initial_slots_for(owner);
+        REQUIRE(init_slots);
+        CHECK(init_slots.size() == 2);
     }
 
     INFO("pre_root  = " << silkworm::to_hex(pre_root));
@@ -903,9 +903,9 @@ TEST_CASE("blob and DB paths agree on absent slot reads",
 
         // The read-only absent slot IS recorded -- the recorder must see every
         // read -- so the skip has to happen in check_root, not by not recording.
-        const auto* init = s.db_initial_slots_for(owner);
-        REQUIRE(init != nullptr);
-        CHECK(init->contains(absent_ro));
+        const auto init = s.db_initial_slots_for(owner);
+        REQUIRE(init);
+        CHECK(init.contains(absent_ro));
 
         RootChecker rc{s};
         const auto res = rc.check(block, EVMC_PRAGUE);

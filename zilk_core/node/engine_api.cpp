@@ -1327,6 +1327,8 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                               ",\"fold_parts_n\":" + std::to_string(job.out.us.fold_parts_n) +
                                                               ",\"fold_parts_engine\":" + std::to_string(job.out.us.fold_parts_engine)
                                                         : std::string{}) +
+                                (job.out.rebase_acct_arm ? ",\"rebase_acct\":" + std::to_string(*job.out.rebase_acct_arm ? 1 : 0)
+                                                         : std::string{}) +
                                 // --note-after-reply: 1 when the note work ran after the reply (the worker's wall is us.note_after_us).
                                 ",\"note_after\":" + std::to_string(job.out.us.note_after) +
                                 (job.out.code_hits + job.out.code_misses > 0

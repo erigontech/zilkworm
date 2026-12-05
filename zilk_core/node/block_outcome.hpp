@@ -399,6 +399,8 @@ struct Outcome {
     std::optional<bool> fixed_off_arm;
     //! The block's --fold-parts arm when the flag is on or random and the early folds ran; unset otherwise.
     std::optional<bool> fold_parts_arm;
+    //! The block's --rebase-acct arm when the flag is on or random; unset otherwise.
+    std::optional<bool> rebase_acct_arm;
     //! --spec-race-serial on this block: races begun, won by the pass / the worker, ties (pass's run used, worker done
     //! before the cancel), worker runs dropped, the pass's run time in races it won or tied / lost (us).
     struct SerialRace {

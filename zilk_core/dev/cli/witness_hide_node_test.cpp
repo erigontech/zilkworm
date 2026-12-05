@@ -233,8 +233,8 @@ bytes32 recompute_storage_root(DirectState& direct, const evmc::address& addr,
                 n.buf + 40, silkworm::zeroless_view(ByteView{slot.current, 32})));
         }
     }
-    if (const auto* created = direct.overflow_slots_for(addr)) {
-        for (const auto& [k, v] : *created) {
+    if (const auto created = direct.overflow_slots_for(addr)) {
+        for (const auto& [k, v] : created) {
             auto& n = upds.emplace_back(keccak_bytes32(k));
             n.current_off = 40;
             n.current_len = static_cast<uint8_t>(rlp::encode_into_small(
