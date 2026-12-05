@@ -528,11 +528,21 @@ TEST_CASE("apply_diff puts the range's keys in a live absence filter", "[node][d
     const World w_m = advance(w_n);
     evmc::bytes32 root_n{}, root_m{};
     auto db = import_world(t, "base", w_n, 1000, root_n);
+    root_m = world_root(w_m);
     auto filter = std::make_shared<AbsenceFilter>(AbsenceFilter::Mode::kOn);
     db->set_absent_filter(filter);
     REQUIRE(filter->begin_build(*db));
     while (!filter->scan_done()) (void)filter->build_step(*db);
     filter->finish_build();
+
+    // The scan covers every base key; a "no" here would be a false negative.
+    for (const auto& [addr, a] : w_n) {
+        CHECK(filter->probe_account(addr));
+        for (const auto& [slot, val] : a.slots) {
+            if (!evmc::is_zero(val)) CHECK(filter->probe_slot(addr, slot));
+        }
+        if (!a.code.empty()) CHECK(filter->probe_code(kec(ByteView{a.code.data(), a.code.size()})));
+    }
 
     // A contract the range creates, code and slots included.
     evmc::address fresh{};
@@ -551,6 +561,7 @@ TEST_CASE("apply_diff puts the range's keys in a live absence filter", "[node][d
 
     write_diff(t, "d", w_n, w_m, 1000, 1100, root_n, root_m);
     auto rep = apply_diff(*db, t.dir / "d");
+    INFO(to_string(rep.error()));
     REQUIRE(rep.has_value());
 
     // Readable through the probe path: "absent" would have skipped mdbx.
