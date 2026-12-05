@@ -111,8 +111,9 @@ input[type=search]{width:220px;max-width:100%}
 .a-hero{grid-area:hero}.a-blocks{grid-area:blocks}.a-stages{grid-area:stages}.a-sys{grid-area:sys}.a-txf{grid-area:txf}
 .card{background:var(--surface);border:1px solid var(--ring);border-radius:14px;padding:16px 18px;min-width:0;box-shadow:var(--shadow)}
 .errcard{margin-bottom:14px}
-@media (min-width:880px){ .grid{grid-template-columns:repeat(5,minmax(0,1fr));grid-template-areas:"hero hero hero txf txf" "blocks blocks blocks sys sys" "stages stages stages sys sys"} }
-@media (min-width:1360px){ .grid{grid-template-columns:repeat(12,minmax(0,1fr));grid-template-areas:"hero hero hero hero hero hero sys sys sys txf txf txf" "blocks blocks blocks blocks blocks blocks blocks blocks stages stages stages stages"} }
+/* spanning cards end in the 1fr row, so a tall right card never pushes the charts below the hero */
+@media (min-width:880px){ .grid{grid-template-columns:3fr 2fr;grid-template-rows:auto auto 1fr auto;grid-template-areas:"hero sys" "blocks sys" "blocks txf" "stages txf"} }
+@media (min-width:1360px){ .grid{grid-template-columns:6fr 3fr 3fr;grid-template-rows:auto auto 1fr;grid-template-areas:"hero sys txf" "blocks sys txf" "blocks stages txf"} }
 .cardhead{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px;margin-bottom:12px}
 .cardhead h2{font-size:15.5px;font-weight:650;margin:0}
 .cardhead .sub{font-size:13.5px;color:var(--ink2)}
@@ -306,7 +307,7 @@ th:first-child,td:first-child,.l{text-align:left}
             <div id="charts">
               <div class="panel" tabindex="0" aria-label="Recent block charts; use the arrow keys to move between blocks">
                 <div class="ptitle"><b>Block processing time</b>, ms <span id="clipNote"></span></div><svg class="chart" id="cPay"></svg>
-                <div class="ptitle"><b>Throughput</b>, Mgas/s · 50-block rolling</div><svg class="chart" id="cMgas"></svg>
+                <div class="ptitle"><b>Throughput</b>, Mgas/s · per block (its gas / its time)</div><svg class="chart" id="cMgas"></svg>
                 <div class="ptitle"><b>Block delay</b>, s · from slot start</div><svg class="chart" id="cLag"></svg>
               </div>
             </div>
@@ -430,11 +431,10 @@ $("tableToggle").onclick = () => { tableView = !tableView; $("tableToggle").setA
   $("tableToggle").textContent = tableView ? "Chart" : "Table"; $("charts").classList.toggle("hidden", tableView); $("perTable").classList.toggle("hidden", !tableView); if (S) render(); };
 
 function rows(){
-  const ser = (S.series || []).slice(-N), win = []; let g = 0, t = 0;
-  return ser.map(p => {
+  // throughput per block: its own gas over its own processing time, no rolling window
+  return (S.series || []).slice(-N).map(p => {
     const r = {block:p[0], pay:p[1], lag:p[2]/1000, gas:p[3], txs:p[4], follow:p[2] < 12000 && !p[5], warm:!!p[5], roll:null};
-    if (r.follow){ win.push(r); g += r.gas; t += r.pay; if (win.length > 50){ const o = win.shift(); g -= o.gas; t -= o.pay; } }
-    if (win.length >= 10 && t > 0) r.roll = g / (t/1000);
+    if (r.follow && r.pay > 0) r.roll = r.gas / (r.pay/1000);
     return r;
   });
 }
@@ -619,8 +619,9 @@ function render(){
     const pays = data.filter(r => r.follow).map(r => r.pay), p99 = q(pays, 99) || 1, pmax = Math.max(...data.map(r => r.pay), 1);
     panel($("cPay"), data, {height:200, clipEl:$("clipNote"), gapLabels:true, max: pmax > p99*2.2 ? p99*1.6 : pmax*1.08, value:r => r.pay, area:true, endFmt:v => fmt(v) + " ms",
       refs: wn ? [{v:wn.p50, label:`p50 ${fmt(wn.p50)}`}, {v:wn.p95, label:`p95 ${fmt(wn.p95)}`}] : []});
-    const rolls = data.map(r => r.roll).filter(v => v != null);
-    panel($("cMgas"), data, {height:150, max: Math.max(1, ...rolls)*1.1, value:r => r.roll, area:true, endFmt:v => fmt(v, 0)});
+    const rolls = data.map(r => r.roll).filter(v => v != null), r99 = q(rolls, 99) || 1, rmax = Math.max(1, ...rolls);
+    panel($("cMgas"), data, {height:150, max: rmax > r99*1.6 ? r99*1.25 : rmax*1.08, value:r => r.roll, area:true, endFmt:v => fmt(v, 0),
+      refs: wn && wn.mgas_s != null ? [{v:wn.mgas_s, label:`avg ${fmt(wn.mgas_s, 0)}`}] : []});
     panel($("cLag"), data, {height:118, max: Math.max(13, ...data.map(r => r.lag))*1.05, value:r => r.lag, area:false, showX:true, ticks:3,
       endFmt:v => fmt(v) + " s", refs:[{v:12, label:"12 s slot"}]});
     if (hoverBlock != null){ const i = data.findIndex(r => r.block === hoverBlock); if (i >= 0) for (const p of PANELS) p.show(i); }
@@ -651,39 +652,39 @@ function render(){
       meter:[{pct:pa, color:sev}, {pct:pf, color:"--s1soft"}],
       key: mkey([[sev, "process", `${fmt(nd.anon_gib, 1)} GiB`], ["--s1soft", "page cache", `${fmt(nd.file_gib, 1)} GiB`], ["--grid", "free", `${fmt(Math.max(0, cp - nd.mem_gib), 1)} GiB`]])}));
   }
-  // storage: the free share per filesystem
+  // storage per filesystem: size, free share, database vs other files
   const fs = new Map();
   for (const [k, v] of disks){ const key = v.dev ?? k; if (!fs.has(key)) fs.set(key, []); fs.get(key).push([k, v]); }
   if (fs.size){
     out.push(h("div", {class:out.length ? "sect" : "sect first"}, "Storage"));
     for (const grp of fs.values()){
       const v0 = grp[0][1], free = Math.max(0, 100 - v0.pct), mount = grp.find(([, v]) => v.mount);
-      out.push(h("div", null,
-        h("div", {class:"rows"}, h("div", {class:"r"}, h("span", {class:"nm"}, (mount ? mount[0] : grp[0][0]) + " disk"), h("span", {class:"m"}, h("b", {style:"color:var(--ink)"}, `${free}% free`)))),
-        h("div", {class:"meter", style:"height:8px;margin-top:8px"}, h("div", {style:`width:${v0.pct}%;background:var(${sevOf(v0.pct, 80, 90)})`})),
+      const total = v0.total_gib ?? v0.free_g * 100 / Math.max(1, v0.pct === 100 ? 1 : 100 - v0.pct), used = v0.used_gib ?? total - v0.free_g;
+      const db = grp.filter(([, v]) => !v.mount && v.size_gib != null).reduce((a, [, v]) => a + v.size_gib, 0), other = Math.max(0, used - db);
+      const gib = g => `${int(Math.round(g))} GiB`, pc = g => g / total * 100;
+      const segs = (db ? [["--s1", "database", db]] : []).concat([["--axis", db ? "other files" : "used", other], ["--grid", "free", Math.max(0, total - used)]]);
+      out.push(h("div", {title:"database = the node's store directory, refreshed every 2 min"},
+        h("div", {class:"rows"}, h("div", {class:"r"}, h("span", {class:"nm"}, (mount ? mount[0] : grp[0][0]) + " disk"),
+          h("span", {class:"m"}, `${gib(total)} · `, h("b", {style:"color:var(--ink)"}, `${free}% free`)))),
+        h("div", {class:"meter", style:"height:8px;margin-top:8px"}, ...segs.slice(0, -1).filter(x => x[2] > 0).map(([c, , g]) => h("div", {style:`width:${pc(g)}%;background:var(${c})`}))),
+        mkey(segs.map(([c, t, g]) => [c, t, gib(g)])),
         v0.pct >= 80 ? h("div", {class:"note"}, icon(v0.pct >= 90 ? "critical" : "warning"), `disk ${v0.pct}% full`) : null));
     }
   }
   if (!out.length) out.push(h("div", {class:"small"}, "no system data"));
   clear($("svc")).append(...out);
 
-  // txfeed: headline share, current set, gossip
+  // txfeed: held now, block txs from the pool (last / average), gossip, totals since start
   const tf = st.txfeed, pl = S.pool, ic = S.incl, il = S.incl_last, tx = [];
-  $("txfSub").textContent = ic ? `last ${ic.n} blocks` : "";
-  if (ic){
-    const pw = Math.max(0, Math.min(100, ic.warmed_pct)), ph2 = Math.max(0, Math.min(100 - pw, ic.hits_pct - ic.warmed_pct));
-    tx.push(h("div", {title:"block txs the pool had already pre-executed on the head"}, h("div", {class:"lbl"}, "Pre-executed share of block txs"),
-      h("div", {class:"val v-lg", style:"margin-top:4px"}, fmt(ic.warmed_pct, 1), h("small", null, "%")),
-      il ? h("div", {class:"foot"}, `last block ${fmt(il.warmed_pct, 0)}%`) : null,
-      h("div", {class:"meter", style:"height:8px;margin-top:10px"}, h("div", {style:`width:${pw}%;background:var(--s1)`}), ph2 > 0 ? h("div", {style:`width:${ph2}%;background:var(--s1soft)`}) : null),
-      mkey([["--s1", "pre-executed"], ["--s1soft", "held only"], ["--grid", "not in pool"]])));
-    tx.push(h("div", {class:"kv", style:"margin-top:14px"}, kvc("Held by the pool", fmt(ic.hits_pct, 1), "% of block txs"),
-      ic.warmed_of_hits_pct != null ? kvc("Pre-executed of held", fmt(ic.warmed_of_hits_pct, 1), "%") : null));
-  }
+  $("txfSub").textContent = "";
   if (pl){
-    tx.push(h("div", {class:"sect"}, "Current set"));
-    tx.push(h("div", {class:"kv k4"}, kvc("Pending", int(pl.pending ?? 0)), kvc("Blob txs", int(pl.blobs ?? 0)),
-      kvc("Included", int(pl.included ?? 0), null, "since the node started"), kvc("Expired", int(pl.expired ?? 0), null, "since the node started")));
+    tx.push(h("div", {class:"sect first"}, "Held now"));
+    tx.push(h("div", {class:"kv"}, kvc("Pending txs", int(pl.pending ?? 0), null, "txs the pool holds right now"), kvc("Blob txs", int(pl.blobs ?? 0), null, "blob txs held right now")));
+  }
+  if (ic){
+    tx.push(h("div", {class:tx.length ? "sect" : "sect first"}, "Block txs from the pool"));
+    tx.push(h("div", {class:"kv", title:"share of each block's txs the pool already held"},
+      kvc("Last block", il ? fmt(il.hits_pct, 1) : "–", "%"), kvc(`Average, last ${ic.n}`, fmt(ic.hits_pct, 1), "%")));
   }
   if (tf){
     tx.push(h("div", {class:"sect"}, "Gossip"));
@@ -693,6 +694,11 @@ function render(){
     g.push(kvc("Outages", int(tf.outages ?? 0), null, "node outages seen by the feed"));
     tx.push(h("div", {class:"kv k4"}, ...g));
     if (tf.age_s > 120) tx.push(h("div", {class:"note"}, icon("warning"), `feed log quiet for ${dur(tf.age_s)}`));
+  }
+  if (pl){
+    tx.push(h("div", {class:"sect"}, "Since the node started"));
+    tx.push(h("div", {class:"kv k4"}, kvc("Accepted", int(pl.accepted ?? 0)), kvc("Included", int(pl.included ?? 0)),
+      kvc("Expired", int(pl.expired ?? 0)), kvc("Rejected", int(pl.rejected ?? 0))));
   }
   if (!tx.length) tx.push(h("div", {class:"small"}, "no pool data in the logs"));
   clear($("txf")).append(...tx);
