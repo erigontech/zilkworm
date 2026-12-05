@@ -254,6 +254,11 @@ struct Outcome {
             return int64_t{total} - (int64_t{spec} + serial + prefetch + fold + witness);
         }
     } majflt;
+    //! Storage bytes the process read (/proc/self/io read_bytes) over majflt.total's window; !ok without /proc.
+    struct Io {
+        bool ok{false};
+        uint64_t rbytes{0};
+    } io;
     //! --log-detail (redesign-r2-io.md §1.7.1): the same faults and the off-CPU time
     //! (wall minus CLOCK_THREAD_CPUTIME_ID) of each thread class's own threads, per
     //! block, one sample pair per task boundary, summed into per-class atomics. The

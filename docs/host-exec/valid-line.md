@@ -14,8 +14,8 @@ shapes the line:
   reuse totals, the `us` top-level stretches and `majflt`. Everything under
   "detail" is left out.
 
-The members are printed in the order they appear here. `us` and `majflt`
-come last so that nothing before them moves when a member is added.
+The members are printed in the order they appear here. `us`, `majflt` and
+`io` come last so that nothing before them moves when a member is added.
 
 Determinism: everything not stripped by `dettest/fingerprint.py`
 (`STRIP_EXACT` / `STRIP_PREFIX` / `TIMING_SUFFIX`) goes into the run's
@@ -439,6 +439,12 @@ brought in with it.
 | `serial` / `prefetch` / `fold` / `witness` | those stretches' |
 | `engine` | the engine thread's own, over all of execute(): the part of `total` that stalls the serial pass and the fold directly, not a worker |
 | `rest` | outside the five stretches: setup, ancestors, senders, the write set and the tail |
+
+## io
+
+| member | meaning |
+|---|---|
+| `rbytes` | storage bytes the process read (`/proc/self/io` read_bytes: faults + readahead) over `majflt.total`'s window; whole object absent without /proc |
 ## tclass (detail)
 
 Behind `--log-detail` (redesign-r2-io.md §1.7.1). Each thread class's own

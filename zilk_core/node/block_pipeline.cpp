@@ -74,6 +74,16 @@ class FaultProbe {
         spent_ += std::chrono::steady_clock::now() - t0;
         return n;
     }
+    std::optional<uint64_t> rbytes() {
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto n = proc_read_bytes();
+        spent_ += std::chrono::steady_clock::now() - t0;
+        return n;
+    }
+    static void close_io(Outcome::Io& io, const std::optional<uint64_t>& from, const std::optional<uint64_t>& to) {
+        io.ok = from && to;
+        io.rbytes = io.ok && *to >= *from ? *to - *from : 0;
+    }
     uint32_t spent_us() const noexcept {
         return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(spent_).count());
     }
@@ -1129,6 +1139,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     FaultProbe faults;
     const uint64_t mf_start = faults.sample();
     const uint64_t mf_thread_start = major_faults(false);
+    const std::optional<uint64_t> rb_start = faults.rbytes();
     // set_role_now moves between stages; the scope restores the caller's role on every exit.
     const dbtrace::RoleScope engine_role{dbtrace::kRoleEngineOther};
     const uint64_t db_t0 = dbtrace::enabled() ? dbtrace::now_ns() : 0;  // the frame's t0 is this entry
@@ -1249,6 +1260,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         const clock::time_point& leaving;  //!< see t_leave
         FaultProbe& faults;
         uint64_t faults0, thread_faults0;
+        std::optional<uint64_t> rbytes0;
         const bool& faults_closed;  //!< the success path has written the fault totals already
         //! --log-detail (§1.7.1): the engine class's entry samples and whether to meter at all.
         bool meas;
@@ -1267,6 +1279,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             if (!faults_closed) {
                 o.majflt.total = faults_between(faults0, faults.sample());
                 o.majflt.engine = faults_between(thread_faults0, major_faults(false));
+                FaultProbe::close_io(o.io, rbytes0, faults.rbytes());
             }
             // The engine class's off-CPU time: this thread's own wall minus its own CPU
             // over all of execute() (its faults are majflt.engine, closed above -- the
@@ -1280,7 +1293,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             }
             o.us.probe = faults.spent_us();
         }
-    } total_us{out, t_sync, t_leave, faults, mf_start, mf_thread_start, faults_closed, cfg_.log_detail, eng_wall0,
+    } total_us{out, t_sync, t_leave, faults, mf_start, mf_thread_start, rb_start, faults_closed, cfg_.log_detail, eng_wall0,
                eng_cpu0};
 
     // Step 1. The Engine API contract, not an optimisation: a payload whose
@@ -2868,6 +2881,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // after the thread has started.
         out.majflt.total = faults_between(mf_start, faults.sample());
         out.majflt.engine = faults_between(mf_thread_start, major_faults(false));
+        FaultProbe::close_io(out.io, rb_start, faults.rbytes());
         faults_closed = true;
         // Until a commit has settled it, the staged witness is one of a block
         // that has not landed: an exit in between (no thread to commit on, or a

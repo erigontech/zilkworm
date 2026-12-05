@@ -19,7 +19,7 @@
 // speculative workers: sender chains, spec_chains_test.cpp): the
 // state root, the witness and the paths warmed must not differ (the storage slots a contract's transactions touch too,
 // which a worker publishes as its recorder grows), the figures on the VALID line must add up and sit where they were
-// meant to (after the older parts and before the serial meter's, with us and majflt still the last two objects), a worker
+// meant to (after the older parts and before the serial meter's, with us, majflt and io still last), a worker
 // that touched many slow paths (the test's hook makes them slow, as a cold read is) must no longer set how long the join
 // waits, a worker must publish after each transaction (not only when it is done), and a block that is answered before its
 // workers are done must not wait for them, or be touched by them later. The ways a thread can leave without having
@@ -1956,7 +1956,7 @@ std::vector<std::string> keys_of(const nlohmann::ordered_json& o) {
 
 }  // namespace
 
-TEST_CASE("The VALID line carries the warming's figures after the older parts, and us and majflt stay the last two objects",
+TEST_CASE("The VALID line carries the warming's figures after the older parts, and us, majflt and io end the line",
           "[node][warm][pipeline][engine]") {
     Rig rig{"line", 4, 0, 2, -1};
     EngineApi api{*rig.pipe, *rig.db, rig.chain};
@@ -2002,8 +2002,9 @@ TEST_CASE("The VALID line carries the warming's figures after the older parts, a
     const auto j = nlohmann::ordered_json::parse(line);  // a line that is not JSON ends here
     const auto top = keys_of(j);
     REQUIRE(top.size() > 4);
-    CHECK(top[top.size() - 2] == "us");
-    CHECK(top[top.size() - 1] == "majflt");
+    CHECK(top[top.size() - 3] == "us");
+    CHECK(top[top.size() - 2] == "majflt");
+    CHECK(top.back() == "io");
     CHECK(top.front() == "newPayload");
     const auto parts = keys_of(j["us"]["parts"]);
     // Every figure that was there is still there, before the warming's, in its place (the speculative pass's

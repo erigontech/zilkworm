@@ -1563,6 +1563,9 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 ",\"witness\":" + std::to_string(job.out.majflt.witness) +
                                 ",\"rest\":" + std::to_string(job.out.majflt.rest()) +
                                 ",\"engine\":" + std::to_string(job.out.majflt.engine) + "}" +
+                                // "io": storage bytes read over majflt.total's window; absent without /proc.
+                                (job.out.io.ok ? ",\"io\":{\"rbytes\":" + std::to_string(job.out.io.rbytes) + "}"
+                                               : std::string{}) +
                                 // The steady point that the commit behind this block made
                                 // (Options::sync_every), only when it ran one (steady_sync_json);
                                 // then the line object's own close.

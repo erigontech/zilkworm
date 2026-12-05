@@ -9,6 +9,7 @@
 #include <string>
 
 #ifdef __linux__
+#include <fcntl.h>
 #include <sched.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -61,6 +62,33 @@ uint64_t major_faults(bool whole_process) noexcept {
 
 uint32_t faults_between(uint64_t from, uint64_t to) noexcept {
     return static_cast<uint32_t>(std::min<uint64_t>(to >= from ? to - from : 0, UINT32_MAX));
+}
+
+std::optional<uint64_t> parse_read_bytes(std::string_view io_text) noexcept {
+    constexpr std::string_view kKey = "read_bytes:";
+    for (size_t at = io_text.find(kKey); at != std::string_view::npos; at = io_text.find(kKey, at + 1)) {
+        if (at != 0 && io_text[at - 1] != '\n') continue;  // not cancelled_write_bytes etc.
+        size_t i = at + kKey.size();
+        while (i < io_text.size() && io_text[i] == ' ') ++i;
+        if (i == io_text.size() || io_text[i] < '0' || io_text[i] > '9') return std::nullopt;
+        uint64_t v = 0;
+        for (; i < io_text.size() && io_text[i] >= '0' && io_text[i] <= '9'; ++i) v = v * 10 + uint64_t(io_text[i] - '0');
+        return v;
+    }
+    return std::nullopt;
+}
+
+std::optional<uint64_t> proc_read_bytes() noexcept {
+#ifdef __linux__
+    static const int fd = ::open("/proc/self/io", O_RDONLY | O_CLOEXEC);  // kept for the process's life
+    if (fd < 0) return std::nullopt;
+    char buf[512];
+    const ssize_t n = ::pread(fd, buf, sizeof(buf), 0);
+    if (n <= 0) return std::nullopt;
+    return parse_read_bytes(std::string_view{buf, static_cast<size_t>(n)});
+#else
+    return std::nullopt;
+#endif
 }
 
 uint32_t phase_us(const std::chrono::steady_clock::time_point& a, const std::chrono::steady_clock::time_point& b) {
