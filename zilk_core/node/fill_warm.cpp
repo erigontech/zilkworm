@@ -57,8 +57,8 @@ std::atomic<size_t> g_alloc{0};           //!< buffers ever allocated (kMaxPubBa
 void publish(std::vector<evmc::bytes32>& v) noexcept {
     if (v.empty()) return;
     try {
-        PubBatch* b = g_free.load(std::memory_order_relaxed);
-        while (b != nullptr && !g_free.compare_exchange_weak(b, b->next, std::memory_order_relaxed)) {
+        PubBatch* b = g_free.load(std::memory_order_acquire);
+        while (b != nullptr && !g_free.compare_exchange_weak(b, b->next, std::memory_order_acquire)) {
         }
         if (b == nullptr) {
             if (g_alloc.load(std::memory_order_relaxed) >= kMaxPubBatches) return;
@@ -69,7 +69,8 @@ void publish(std::vector<evmc::bytes32>& v) noexcept {
         b->v.clear();
         b->v.swap(v);  // v takes the recycled buffer's storage: no allocation in steady state
         b->next = g_pub.load(std::memory_order_relaxed);
-        while (!g_pub.compare_exchange_weak(b->next, b, std::memory_order_relaxed)) {
+        // release: the swap and clear above are published to the consumer with the push
+        while (!g_pub.compare_exchange_weak(b->next, b, std::memory_order_release)) {
         }
     } catch (...) {
     }
@@ -250,7 +251,8 @@ size_t FillWarm::drain_published_() noexcept {
             }
             b->v.clear();
             b->next = g_free.load(std::memory_order_relaxed);
-            while (!g_free.compare_exchange_weak(b->next, b, std::memory_order_relaxed)) {
+            // release: the clear above is published to the producer that pops it
+            while (!g_free.compare_exchange_weak(b->next, b, std::memory_order_release)) {
             }
             b = next;
         }

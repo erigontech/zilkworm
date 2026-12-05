@@ -449,7 +449,9 @@ TEST_CASE("fillwarm the hook's per-call cost, off and on", "[node][fillwarm]") {
     TempDb tmp{"fw_bench"};
     auto db = open_db(tmp);
     put_codes(*db, 2);
-    FillWarm f{*db, cfg_with(), nullptr, nullptr, {}, /*start_thread=*/true};
+    // No worker thread: the figure is the hook's own cost (a live fill's CPU
+    // would sit inside the measurement, worst of all under TSAN).
+    FillWarm f{*db, cfg_with(), nullptr, nullptr, {}, /*start_thread=*/false};
     const double on_ns = bench();
     f.stop();
     INFO("fill_note_code: off " << off_ns << " ns/call, on " << on_ns << " ns/call");
