@@ -327,7 +327,8 @@ function render(){
   else $("hLag").textContent = "–";
   $("hLagF").textContent = d.latest ? `latest proven ${int(d.latest.block)} · node head ${int(d.head)}` : "no real proofs yet";
   clear($("hState")).append(icon(st.kind || "idle"), st.label || "–");
-  $("hStateF").textContent = (st.real === false ? "MOCK emulator loop only · " : "") + (st.last_real_age_s != null ? `last real proof ${ago(st.last_real_age_s)}` : "no real proofs yet");
+  const tm = d.test_mode ? `test mode: gaps allowed, ${int(d.test_mode.jumps || 0)} jump${d.test_mode.jumps === 1 ? "" : "s"} to the head · ` : "";
+  $("hStateF").textContent = tm + (st.real === false ? "MOCK emulator loop only · " : "") + (st.last_real_age_s != null ? `last real proof ${ago(st.last_real_age_s)}` : "no real proofs yet");
   const se = d.settled, sc = d.settle_counts || {};
   if (se){
     clear($("hSet")).append(se.chain, h("small", null, range(se.first, se.last)));

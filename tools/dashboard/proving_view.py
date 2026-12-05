@@ -150,7 +150,9 @@ def model(d, head, now, window="7d"):
     incidents = [dict(type=i.get("type"), prover=i.get("prover_id"), mock=kinds.get(i.get("prover_id")), first=i.get("block_from"),
                       last=i.get("block_to"), opened_at=i.get("opened_at"), detail=i.get("detail"))
                  for i in summ.get("open_incidents") or []]
-    return dict(now=now, window=window if window in WINDOWS else "7d", head=head, latest=latest, lag=lag, state=state,
+    loop = summ.get("loop") or {}
+    test = dict(jumps=loop.get("jumps"), max_lag=loop.get("testMaxLag")) if loop.get("mode") == "test" else None
+    return dict(now=now, window=window if window in WINDOWS else "7d", head=head, latest=latest, lag=lag, state=state, test_mode=test,
                 settled=settled, settle_counts=settle_counts, provers=provers, mock_loops=mock_loops, ranges=ranges,
                 incidents=incidents,
                 totals=dict(proofs=sum(p["proofs"] for p in provers), blocks=sum(p["blocks"] for p in provers),
