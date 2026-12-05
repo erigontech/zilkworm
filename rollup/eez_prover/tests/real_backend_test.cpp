@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 
@@ -116,7 +117,37 @@ TEST(MockProducer, MatchesSolidityForm) {
   EXPECT_EQ(p.proof.substr(0, 18), "GNL3-MOCK-PROOF-V1");
   EXPECT_EQ(p.proof.substr(32, 32), unhex("1958684b9a41a5e4e0fe9fce1d7386a60f1d3b24aeefcdc4946c8fe143cd1f71"));
   EXPECT_EQ(p.proof.find_first_not_of('\0', 64), std::string::npos);
-  EXPECT_EQ(make_zisk_gpu_producer("http://x")->produce({}).status.code, kUnimplemented);
+  EXPECT_FALSE(make_zisk_gpu_producer("/nonexistent/prove")->produce({}).status.ok());
+}
+
+// A shell script stands in for the prove command; it echoes the digest into the public values.
+TEST(ZiskGpuProducer, ReadsProofAndChecksPublicValues) {
+  const std::string dir = std::getenv("EEZ_TEST_WORK") ? std::string(std::getenv("EEZ_TEST_WORK")) : std::string(".");
+  const std::string script = dir + "/fake-prove.sh", in = dir + "/fake-input.zin";
+  Hash h;
+  for (size_t i = 0; i < 32; ++i) h[i] = static_cast<uint8_t>(i + 1);
+  std::string pv(1024, '0');
+  for (size_t i = 0; i < 32; ++i) {
+    const char* d = "0123456789abcdef";
+    const size_t o = 2 * (8 * (i / 4) + i % 4);
+    pv[o] = d[h[i] >> 4];
+    pv[o + 1] = d[h[i] & 15];
+  }
+  std::ofstream(in) << "x";
+  auto write_script = [&](const std::string& pvhex) {
+    std::ofstream(script) << "#!/bin/sh\necho 0xdeadbeef > \"$2.proof.hex\"\necho " << pvhex << " > \"$2.pv.hex\"\n";
+    std::filesystem::permissions(script, std::filesystem::perms::owner_all);
+  };
+  ProofRequest req;
+  req.digest = h;
+  req.input_path = in;
+  write_script(pv);
+  auto ok = make_zisk_gpu_producer(script)->produce(req);
+  ASSERT_TRUE(ok.status.ok()) << ok.status.message;
+  EXPECT_EQ(ok.proof, unhex("deadbeef"));
+  pv[0] = pv[0] == '0' ? '1' : '0';
+  write_script(pv);
+  EXPECT_FALSE(make_zisk_gpu_producer(script)->produce(req).status.ok());
 }
 
 TEST(TamperProducer, CorruptsOnceWhileTheFileExists) {

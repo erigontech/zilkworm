@@ -97,11 +97,11 @@ Blocks are not executed at Block time: `post_state_root` is the header root and 
 | `--work-dir DIR`, `--keep-work` | scratch per Finalize (default `.`) |
 | `--proof-producer mock\|zisk-gpu` | default `mock` |
 | `--mock-program-vk`, `--mock-root-c` | 0x hex or `keccak:text`; defaults `keccak:zilkworm-eez-guest`, `keccak:rootc` (as `ZilkwormProofSystem.t.sol`) |
-| `--prover-url URL` | `zisk-gpu` service, default `http://127.0.0.1:8080` |
+| `--zisk-prove-cmd CMD` | `zisk-gpu` only: command run as `CMD INPUT.zin OUT`, which writes `OUT.proof.hex`, `OUT.pv.hex` and optionally `OUT.times` |
 
-The `mock` proof is the 768-byte word the `MockZiskVerifier` accepts. `zisk-gpu` is a stub that answers UNIMPLEMENTED; it is
-meant to POST the MFBD chain to `/v1/leaf`, wrap, and return the pilfflonk calldata (`docs/rollup/proving_api.md`).
-Each Finalize logs `input_bytes`, `emu_steps`, `emu_ms` to stderr.
+The `mock` proof is the 768-byte word the `MockZiskVerifier` accepts. `zisk-gpu` runs the prove command after the emulator run and returns the on-chain proof it wrote, after checking the
+512-byte public values against the emulator hash. Each Finalize logs `input_bytes`, `emu_steps`, `emu_ms` to stderr; the
+`zisk-gpu` producer logs `prove_cmd_ms` and the command's `OUT.times`.
 
 Tests: `real_backend_test.cpp` always checks the settlement decoder and mock proof; the window tests run with
 `EEZ_TEST_EEZ_INPUT`, `EEZ_TEST_ZISKEMU`, `EEZ_TEST_ELF` (devnet window 211-216, `zilk_core/dev/eez/testdata`).

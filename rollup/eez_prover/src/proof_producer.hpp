@@ -10,6 +10,7 @@ struct ProofRequest {
   Hash digest;          // publicInputsHash the verifier will see
   std::string envelope;  // EEZ1 guest input, for producers that prove
   uint64_t from_block = 0, to_block = 0;
+  std::string input_path;  // the same input as a ZisK .zin file
 };
 
 struct ProofResult {
@@ -29,7 +30,8 @@ std::unique_ptr<ProofProducer> make_mock_producer(const Hash& program_vk, const 
 // Wraps `inner`: while `trigger_file` exists, the next proof is corrupted and the file removed (negative tests).
 std::unique_ptr<ProofProducer> make_tamper_producer(std::shared_ptr<ProofProducer> inner, const std::string& trigger_file);
 
-// Proving service client (rollup/prover_service, docs/rollup/proving_api.md); not wired yet, always UNIMPLEMENTED.
-std::unique_ptr<ProofProducer> make_zisk_gpu_producer(const std::string& url);
+// Runs `prove_cmd INPUT OUT` and reads OUT.proof.hex and OUT.pv.hex (on-chain proof, 512-byte public values).
+// The public values must carry req.digest in slots 0..7 and zero elsewhere. OUT.times is logged if present.
+std::unique_ptr<ProofProducer> make_zisk_gpu_producer(const std::string& prove_cmd);
 
 }  // namespace eez

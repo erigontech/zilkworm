@@ -1,8 +1,12 @@
 #include "proof_producer.hpp"
 
+#include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+
+#include "subprocess.hpp"
 
 namespace eez {
 namespace {
@@ -90,18 +94,69 @@ class MockProducer final : public ProofProducer {
   Hash vk_, root_c_;
 };
 
+bool read_hex_file(const std::string& path, std::string* out) {
+  std::ifstream f(path);
+  if (!f) return false;
+  std::string t((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  size_t i = t.rfind("0x", 0) == 0 ? 2 : 0;
+  out->clear();
+  auto nib = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+  for (; i + 1 < t.size() && nib(t[i]) >= 0; i += 2) {
+    const int hi = nib(t[i]), lo = nib(t[i + 1]);
+    if (lo < 0) return false;
+    out->push_back(static_cast<char>(hi << 4 | lo));
+  }
+  return !out->empty();
+}
+
 class ZiskGpuProducer final : public ProofProducer {
  public:
-  explicit ZiskGpuProducer(std::string url) : url_(std::move(url)) {}
-  ProofResult produce(const ProofRequest&) override {
-    // Intended flow: POST /v1/leaf (MFBD chain of from..to), poll /v1/jobs/{id}, POST /v1/wrap, fetch /result calldata.
+  explicit ZiskGpuProducer(std::string cmd) : cmd_(std::move(cmd)) {}
+  ProofResult produce(const ProofRequest& req) override {
     ProofResult r;
-    r.status = {kUnimplemented, "zisk-gpu producer is not wired (service " + url_ + ")"};
+    if (req.input_path.empty()) {
+      r.status = {kInternal, "zisk-gpu producer needs an input file"};
+      return r;
+    }
+    const std::string out = req.input_path + ".prove";
+    const auto t0 = std::chrono::steady_clock::now();
+    RunResult run;
+    if (!run_process({cmd_, req.input_path, out}, &run)) {
+      r.status = {kInternal, "cannot run the zisk prove command"};
+      return r;
+    }
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    if (run.exit_code != 0) {
+      r.status = {kInternal, "zisk prove command failed (exit " + std::to_string(run.exit_code) + "): " + run.output.substr(0, 200)};
+      return r;
+    }
+    std::string proof, pv;
+    if (!read_hex_file(out + ".proof.hex", &proof) || !read_hex_file(out + ".pv.hex", &pv)) {
+      r.status = {kInternal, "zisk prove command wrote no proof or public values"};
+      return r;
+    }
+    bool ok = pv.size() == 512;
+    for (size_t i = 0; ok && i < 512; ++i) {
+      const size_t slot = i / 8, byte = i % 8;
+      const uint8_t want = slot < 8 && byte < 4 ? req.digest[4 * slot + byte] : 0;
+      ok = static_cast<uint8_t>(pv[i]) == want;
+    }
+    if (!ok) {
+      r.status = {kInternal, "proof public values differ from the emulator hash"};
+      return r;
+    }
+    std::ifstream tf(out + ".times");
+    std::string times((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
+    for (char& c : times)
+      if (c == '\n') c = ' ';
+    std::cerr << "eez_prover prove " << req.from_block << ".." << req.to_block << " prove_cmd_ms=" << ms << " proof_bytes=" << proof.size()
+              << " " << times << "\n";
+    r.proof = std::move(proof);
     return r;
   }
 
  private:
-  std::string url_;
+  std::string cmd_;
 };
 
 class TamperProducer final : public ProofProducer {
@@ -130,8 +185,8 @@ std::unique_ptr<ProofProducer> make_tamper_producer(std::shared_ptr<ProofProduce
 std::unique_ptr<ProofProducer> make_mock_producer(const Hash& vk, const Hash& root_c) {
   return std::make_unique<MockProducer>(vk, root_c);
 }
-std::unique_ptr<ProofProducer> make_zisk_gpu_producer(const std::string& url) {
-  return std::make_unique<ZiskGpuProducer>(url);
+std::unique_ptr<ProofProducer> make_zisk_gpu_producer(const std::string& cmd) {
+  return std::make_unique<ZiskGpuProducer>(cmd);
 }
 
 }  // namespace eez

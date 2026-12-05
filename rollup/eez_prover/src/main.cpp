@@ -16,7 +16,7 @@ namespace {
 void usage() {
   std::cerr << "eez_prover_server (--oracle FILE | --backend real --eez-input BIN --elf ELF --chain-config FILE\n"
                "  --l1-chain-id N --registry 0x.. [--ziskemu CMD] [--work-dir DIR] [--raw-vkey 0x..] [--keep-work]\n"
-               "  [--proof-producer mock|zisk-gpu] [--mock-program-vk 0x..] [--mock-root-c 0x..] [--prover-url URL] [--tamper-file PATH])\n"
+               "  [--proof-producer mock|zisk-gpu] [--mock-program-vk 0x..] [--mock-root-c 0x..] [--zisk-prove-cmd CMD] [--tamper-file PATH])\n"
                "  [--listen ADDR] [--rollup-id N]\n"
                "  [--max-message-bytes N] [--max-request-blocks N] [--max-request-bytes N]\n"
                "  [--max-request-witness-items N] [--max-sessions N]\n";
@@ -26,7 +26,7 @@ void usage() {
 int main(int argc, char** argv) {
   eez::ServerConfig cfg;
   eez::RealBackendConfig rb;
-  std::string backend, producer = "mock", prover_url = "http://127.0.0.1:8080";
+  std::string backend, producer = "mock", prove_cmd;
   std::string program_vk = "keccak:zilkworm-eez-guest", root_c = "keccak:rootc";
   rb.ziskemu = "ziskemu";
   rb.work_dir = ".";
@@ -40,7 +40,7 @@ int main(int argc, char** argv) {
   size_t max_message = 64u << 20;
   for (const char* f : {"--listen", "--oracle", "--backend", "--eez-input", "--ziskemu", "--elf", "--chain-config",
                         "--work-dir", "--l1-chain-id", "--registry", "--raw-vkey", "--proof-producer", "--mock-program-vk",
-                        "--mock-root-c", "--prover-url", "--tamper-file"}) {
+                        "--mock-root-c", "--zisk-prove-cmd", "--tamper-file"}) {
     const char* v = env(f);
     if (!v) continue;
     const std::string a = f;
@@ -59,7 +59,7 @@ int main(int argc, char** argv) {
     else if (a == "--mock-program-vk") program_vk = v;
     else if (a == "--mock-root-c") root_c = v;
     else if (a == "--tamper-file") tamper_file = v;
-    else prover_url = v;
+    else prove_cmd = v;
   }
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -85,7 +85,7 @@ int main(int argc, char** argv) {
     else if (a == "--proof-producer") producer = next();
     else if (a == "--mock-program-vk") program_vk = next();
     else if (a == "--mock-root-c") root_c = next();
-    else if (a == "--prover-url") prover_url = next();
+    else if (a == "--zisk-prove-cmd") prove_cmd = next();
     else if (a == "--tamper-file") tamper_file = next();
     else return usage(), 2;
   }
@@ -127,7 +127,8 @@ int main(int argc, char** argv) {
       if (!parse(program_vk, &vk) || !parse(root_c, &rc)) return usage(), 2;
       rb.producer = eez::make_mock_producer(vk, rc);
     } else if (producer == "zisk-gpu") {
-      rb.producer = eez::make_zisk_gpu_producer(prover_url);
+      if (prove_cmd.empty()) return usage(), 2;
+      rb.producer = eez::make_zisk_gpu_producer(prove_cmd);
     } else {
       return usage(), 2;
     }
