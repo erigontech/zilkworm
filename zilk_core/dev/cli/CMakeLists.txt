@@ -53,6 +53,17 @@ if(BUILD_TESTING)
     add_test(NAME witness_hide_node_test COMMAND witness_hide_node_test)
 endif()
 
+# Rollup0 golden execution fixtures (eez-association/provers testing/evm-golden); skipped without the directory.
+if(Z6M_EEZ AND NOT Z6M_HASH_STATE)
+    add_executable(eez_golden "eez_golden.cpp")
+    target_link_libraries(eez_golden PRIVATE ${ZILK_CLI_TRIE_LIBS})
+    set(EEZ_GOLDEN_DIR "" CACHE PATH "Directory holding execution.json of the Rollup0 golden fixtures")
+    if(BUILD_TESTING)
+        add_test(NAME eez_golden COMMAND eez_golden "${EEZ_GOLDEN_DIR}")
+        set_tests_properties(eez_golden PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+endif()
+
 get_filename_component(Z6M_REPO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
 add_executable(public_values_v1_test "public_values_v1_test.cpp")
 target_link_libraries(public_values_v1_test PRIVATE ${ZILK_CLI_TRIE_LIBS})
