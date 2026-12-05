@@ -95,28 +95,36 @@ class FaultProbe {
 };
 
 //! --log-detail's fa window (plan 4 item 7): the cgroup readings at execute()'s entry and
-//! exit, the worker pools' schedstat at its exit. Nothing with the flag off.
+//! exit, the worker pools' schedstat at its exit. Nothing with the flag off; a fallback re-run's
+//! nested window is not metered, so the block's figures are the outermost execute()'s.
 struct FaWindow {
     FaMeter& m;
     Outcome::FaultAttrib& fa;
     std::vector<int> tids;
     const bool on;
+    bool metered{false};
     FaWindow(FaMeter& m_, Outcome::FaultAttrib& fa_, bool on_, const std::string& dir, std::vector<int> t)
         : m(m_), fa(fa_), tids(std::move(t)), on(on_) {
         if (!on) return;
+        metered = m.enter();
+        if (!metered) return;
         m.open(dir);
         m.start();
     }
     ~FaWindow() {
         if (!on) return;
-        const FaDeltas d = m.finish(tids);
-        fa.valid = true;
-        fa.rq_us = d.rq_us;
-        fa.rios = d.rios;
-        fa.rbytes = d.rbytes;
-        fa.steal = d.steal;
-        fa.scan = d.scan;
-        fa.psi_some_us = d.psi_some_us;
+        if (metered) {
+            const FaDeltas d = m.finish(tids);
+            fa.valid = true;
+            fa.cgroup = m.open_();  // no cgroup file opened: the cgroup members stay off the line
+            fa.rq_us = d.rq_us;
+            fa.rios = d.rios;
+            fa.rbytes = d.rbytes;
+            fa.steal = d.steal;
+            fa.scan = d.scan;
+            fa.psi_some_us = d.psi_some_us;
+        }
+        m.leave();
     }
 };
 

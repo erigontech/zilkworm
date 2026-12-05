@@ -31,8 +31,8 @@ uint64_t parse_pressure_some_us(std::string_view text) noexcept;
 uint64_t parse_schedstat_run_ns(std::string_view text) noexcept;
 
 //! The three cgroup files behind one set of kept fds. An empty dir resolves the process's
-//! own cgroup: the path /proc/self/cgroup names under /sys/fs/cgroup, else that root itself
-//! (a container's private cgroup namespace shows the container's cgroup there).
+//! own cgroup: the path /proc/self/cgroup names under /sys/fs/cgroup, else the v1 memory
+//! controller; with neither, nothing opens (the host root is never a fallback).
 class FaCgroupReader {
   public:
     FaCgroupReader() = default;
@@ -78,8 +78,12 @@ class FaMeter {
     //! The block's first cgroup reading.
     void start() noexcept;
     //! The block's second reading and the threads' schedstat deltas; 0 on the first block and
-    //! on the block a thread set changes (no previous reading for the new set).
+    //! on the block a thread set changes (there the new set's readings seed the next block).
     FaDeltas finish(const std::vector<int>& tids) noexcept;
+    //! A window opens: true only for the outermost one, so a fallback re-run inside execute()
+    //! does not restart the block's window. One owner thread.
+    bool enter() noexcept { return depth_++ == 0; }
+    void leave() noexcept { --depth_; }
 
   private:
     FaCgroupReader cg_;
@@ -87,6 +91,7 @@ class FaMeter {
     std::vector<int> tids_;           //!< the tids the fds belong to, in the caller's order
     std::vector<int> fds_;            //!< their kept schedstat fds (-1: not opened)
     std::vector<uint64_t> prev_;      //!< their schedstat at the previous finish
+    unsigned depth_{0};               //!< open fa windows: one owner thread, no atomics
 };
 
 }  // namespace zilkworm::host

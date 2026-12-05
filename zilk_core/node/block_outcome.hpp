@@ -362,18 +362,17 @@ struct Outcome {
         int64_t rios{0}, rbytes{0}, run_delay_us{0};
     } refault;
     //! --log-detail (plan 4 item 7): what the block's faults held. The worker pool's
-    //! run-queue wait (schedstat), the cgroup's io.stat reads and memory.stat reclaim
-    //! deltas over the block, memory.pressure's "some" stall time, and the per-fault
-    //! ratios (us_per_fault: the block's threads' off-CPU time over the process's major
-    //! faults; kib_per_fault: the cgroup's read bytes per fault). valid with the flag
-    //! on once the window ran: cgroup members stay 0 when its files cannot be read.
+    //! run-queue wait (schedstat) and, over the block, the cgroup's io.stat reads,
+    //! memory.stat reclaim and memory.pressure "some" stall time. valid with the flag
+    //! on once the outermost execute()'s window ran; cgroup marks whether a cgroup file
+    //! opened at all (the line prints the cgroup members only then).
     //! Glossary: docs/host-exec/valid-line.md.
     struct FaultAttrib {
         bool valid{false};
+        bool cgroup{false};
         uint64_t rq_us{0};
         uint64_t rios{0}, rbytes{0};
         uint64_t steal{0}, scan{0}, psi_some_us{0};
-        uint64_t us_per_fault{0}, kib_per_fault{0};
     } fa;
     //! --log-detail (M2): the flat-cache misses whose lookup found no row -- the reads an
     //! absence filter (plan item 5) would skip -- split by who read: `engine` the engine

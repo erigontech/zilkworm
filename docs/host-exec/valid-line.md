@@ -685,18 +685,20 @@ delta against.
 
 Behind `--log-detail` (plan 4 item 7): what the block's faults held. The
 cgroup files (`memory.stat`, `memory.pressure`, `io.stat`) are opened once and
-pread at `execute()`'s start and end, so the deltas are the block's own; the
+pread at the outermost `execute()`'s start and end -- a fallback re-run inside
+it stays in the same window -- so the deltas are the block's own; the
 worker pools' schedstat is read once per block and deltaed against the previous
 block's reading. The directory resolves as `/proc/self/cgroup`'s path under
-`/sys/fs/cgroup`, else that root itself (a container's private cgroup namespace
-shows the container's cgroup there). Absent with the flag off; `rq_us` is 0
-on the first block (no previous reading).
+`/sys/fs/cgroup`, else the v1 memory controller; with neither, the cgroup
+members are absent (never the host root). Absent with the flag off; `rq_us` is 0
+on the first block and on a block whose worker set changed (no previous reading;
+the new set's reading seeds the next block's delta).
 
 | member | meaning |
 |---|---|
 | `rq_us` | the block's worker-pool threads' run-queue wait: schedstat field 2 summed over the one pool (speculation, prefetch and the warming share it), deltaed per thread across the block |
 | `rios` / `rmib` | the cgroup's `io.stat` read I/O operations and read bytes, MiB (all devices) |
-| `us_per_fault` | the block's reading threads' off-CPU time (`tclass`'s spec+respec+race+warm+fold+engine) over `majflt.total` -- what one major fault holds |
+| `off_us_per_fault` | the block's reading threads' off-CPU time (`tclass`'s spec+respec+race+warm+fold, the engine's own wait excluded) over `majflt.total`; the waits overlap (concurrent and dependent), so an upper-ish aggregate, not one fault's hold time |
 | `kib_per_fault` | the cgroup's `io.stat` read bytes over `majflt.total` -- the read amplification behind one fault |
 | `steal` / `scan` | `memory.stat` `pgsteal` / `pgscan` deltas, pages reclaimed |
 | `psi_some_us` | the `memory.pressure` `some` stall delta: task stalls (allocation throttling), not page-cache eviction |

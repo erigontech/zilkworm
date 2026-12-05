@@ -805,24 +805,27 @@ std::string refault_json(const BlockPipeline::Outcome& out) {
 
 std::string fa_json(const BlockPipeline::Outcome& out) {
     // --log-detail (plan 4 item 7): what the block's faults held. rq_us: the worker pools'
-    // run-queue wait; rios/rmib: the cgroup's io.stat reads, ops and MiB; us_per_fault: the
-    // block's reading threads' off-CPU time (tclass) over the process's major faults; kib_per_fault:
-    // the cgroup's read bytes per fault; steal/scan: memory.stat's reclaimed pages; psi_some_us:
-    // memory.pressure's "some" stall time. Glossary: docs/host-exec/valid-line.md.
+    // run-queue wait; off_us_per_fault: the block's reading threads' off-CPU time (tclass's
+    // spec+respec+race+warm+fold, the engine's own wait excluded) over the process's major
+    // faults -- concurrent and dependent off-CPU overlap, so an upper-ish aggregate, not one
+    // fault's hold time; rios/rmib and kib_per_fault, steal/scan, psi_some_us: the cgroup's
+    // io.stat reads, read bytes per fault, memory.stat reclaim and memory.pressure "some" stall
+    // time, printed only when a cgroup file opened. Glossary: docs/host-exec/valid-line.md.
     const auto& f = out.fa;
     if (!f.valid) return {};
     const uint64_t off_us = uint64_t{out.attrib.spec_off_us} + out.attrib.respec_off_us + out.attrib.race_off_us +
-                            out.attrib.warm_off_us + out.attrib.fold_off_us + out.attrib.engine_off_us;
+                            out.attrib.warm_off_us + out.attrib.fold_off_us;
     const uint64_t mf = out.majflt.total;
-    const uint64_t us_per_fault = mf != 0 ? off_us / mf : 0;
-    const uint64_t kib_per_fault = mf != 0 ? f.rbytes / mf / 1024 : 0;
-    constexpr uint64_t kMiB = uint64_t{1} << 20;
-    return ",\"fa\":{\"rq_us\":" + std::to_string(f.rq_us) + ",\"rios\":" + std::to_string(f.rios) +
-           ",\"rmib\":" + std::to_string((f.rbytes + kMiB / 2) / kMiB) +
-           ",\"us_per_fault\":" + std::to_string(us_per_fault) +
-           ",\"kib_per_fault\":" + std::to_string(kib_per_fault) +
-           ",\"steal\":" + std::to_string(f.steal) + ",\"scan\":" + std::to_string(f.scan) +
-           ",\"psi_some_us\":" + std::to_string(f.psi_some_us) + "}";
+    std::string s = ",\"fa\":{\"rq_us\":" + std::to_string(f.rq_us) +
+                    ",\"off_us_per_fault\":" + std::to_string(mf != 0 ? off_us / mf : 0);
+    if (f.cgroup) {
+        constexpr uint64_t kMiB = uint64_t{1} << 20;
+        s += ",\"rios\":" + std::to_string(f.rios) + ",\"rmib\":" + std::to_string((f.rbytes + kMiB / 2) / kMiB) +
+             ",\"kib_per_fault\":" + std::to_string(mf != 0 ? f.rbytes / mf / 1024 : 0) +
+             ",\"steal\":" + std::to_string(f.steal) + ",\"scan\":" + std::to_string(f.scan) +
+             ",\"psi_some_us\":" + std::to_string(f.psi_some_us);
+    }
+    return s + "}";
 }
 
 std::string mem_json(const BlockPipeline::Outcome& out) {

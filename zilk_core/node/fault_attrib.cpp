@@ -118,7 +118,7 @@ bool readable(const std::string& path) noexcept {
 }
 
 //! The process's cgroup dir: /proc/self/cgroup's path under /sys/fs/cgroup when it resolves,
-//! else that root itself (a container's private cgroup namespace), else the v1 memory controller.
+//! else the v1 memory controller; empty when neither (the root would meter every process on the host).
 std::string resolve_cgroup_dir() {
     std::string v1;
     {
@@ -138,7 +138,6 @@ std::string resolve_cgroup_dir() {
                 v1 = std::string{"/sys/fs/cgroup/memory"} + line.substr(p2 + 1);
         }
     }
-    if (readable("/sys/fs/cgroup/memory.stat")) return "/sys/fs/cgroup";
     if (!v1.empty() && readable(v1 + "/memory.stat")) return v1;
     return {};
 }
@@ -222,7 +221,10 @@ FaDeltas FaMeter::finish(const std::vector<int>& tids) noexcept {
             tids_.clear();  // the next block retries the fresh set, never indexing a stale fd list
             return d;
         }
-        for (size_t i = 0; i < tids.size(); ++i) fds_[i] = open_schedstat(tids[i]);
+        for (size_t i = 0; i < tids.size(); ++i) {
+            fds_[i] = open_schedstat(tids[i]);
+            prev_[i] = read_schedstat(fds_[i]);  // the new set's reading now: the next block deltas from it, not from zero
+        }
         return d;
     }
     uint64_t rq_ns = 0;

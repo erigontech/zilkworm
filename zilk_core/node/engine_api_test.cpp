@@ -1257,10 +1257,11 @@ TEST_CASE("Plan 4's VALID-line members: parts clocks, coldmiss_static and the re
     CHECK(rf["refault"]["rbytes"] == 7);
     CHECK(rf["refault"]["run_delay_us"] == 8);
 
-    // Plan 4 item 7's fa meter: the eight members, and the ratios from the block's
-    // off-CPU time (tclass) and its major faults, the cgroup's bytes per fault.
+    // Plan 4 item 7's fa meter: the eight members with a cgroup, the two without one; the ratio
+    // from the block's reading threads' off-CPU time, the engine's own wait excluded.
     CHECK(fa_json(out).empty());  // !valid: nothing on the line
     out.fa.valid = true;
+    out.fa.cgroup = true;
     out.fa.rq_us = 9;
     out.fa.rios = 10;
     out.fa.rbytes = uint64_t{3} << 20;
@@ -1276,9 +1277,15 @@ TEST_CASE("Plan 4's VALID-line members: parts clocks, coldmiss_static and the re
     CHECK(fa["fa"]["rq_us"] == 9);
     CHECK(fa["fa"]["rios"] == 10);
     CHECK(fa["fa"]["rmib"] == 3);
-    CHECK(fa["fa"]["us_per_fault"] == 30);       // (100 + 20) / 4
+    CHECK(fa["fa"]["off_us_per_fault"] == 25);   // 100 / 4: the engine's own off-CPU wait excluded
     CHECK(fa["fa"]["kib_per_fault"] == 768);     // 3 MiB / 4 / 1024
     CHECK(fa["fa"]["steal"] == 11);
     CHECK(fa["fa"]["scan"] == 12);
     CHECK(fa["fa"]["psi_some_us"] == 13);
+    // No cgroup file opened: the cgroup members are absent, not zero.
+    out.fa.cgroup = false;
+    const json bare = json::parse("{" + fa_json(out).substr(1) + "}");
+    CHECK(bare["fa"].size() == 2);
+    CHECK(bare["fa"]["rq_us"] == 9);
+    CHECK(bare["fa"]["off_us_per_fault"] == 25);
 }

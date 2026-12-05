@@ -4224,13 +4224,32 @@ TEST_CASE("fa cgroup reader: kept fds read each file fresh; the meter deltas two
     put("memory.pressure", "some avg10=0.00 avg60=0.00 avg300=0.00 total=350\n"
                            "full avg10=0.00 avg60=0.00 avg300=0.00 total=4\n");
     put("io.stat", "259:0 rbytes=9096 wbytes=1 rios=9 wios=1\n");
-    const auto d = m.finish({zilkworm::host::this_tid()});
+    // Make this thread wait in the run queue before the set changes: with every CPU taken,
+    // a thread that wakes from sleep waits for a slot (schedstat field 2 grows).
+    {
+        const unsigned n = std::min(64u, 2u * std::max(2u, std::thread::hardware_concurrency()));
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(60);
+        std::vector<std::thread> busy;
+        for (unsigned i = 0; i < n; ++i)
+            busy.emplace_back([until] { while (std::chrono::steady_clock::now() < until) {} });
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        for (auto& t : busy) t.join();
+    }
+    const int me = zilkworm::host::this_tid();
+    const uint64_t waited_us = zilkworm::host::run_delay_ns(me) / 1000;
+    REQUIRE(waited_us >= 10);  // the contention above was real: a failed premise here, not a meter failure
+    const auto d = m.finish({me});
     CHECK(d.rios == 4);        // 9 - 5
     CHECK(d.rbytes == 4900);   // 9096 - 4196
     CHECK(d.steal == 100);
     CHECK(d.scan == 200);
     CHECK(d.psi_some_us == 250);
     CHECK(d.rq_us == 0);  // the first schedstat reading of a tid has nothing to delta against
+    // The next block deltas from the new set's reading, not from zero: a zero seed would
+    // report this thread's run-queue wait since it started, which the contention above made
+    // far larger than one block's.
+    const auto d3 = m.finish({me});
+    CHECK(d3.rq_us < waited_us);
 
     // A missing directory opens nothing and reads zeros.
     zilkworm::host::FaCgroupReader none{(dir / "absent").string()};
@@ -4881,11 +4900,53 @@ TEST_CASE("--log-detail on: the fa meter is on the VALID line and the block ends
     REQUIRE_FALSE(line.empty());
     const auto j = nlohmann::ordered_json::parse(line.substr(line.find('{')));
     REQUIRE(j.contains("fa"));
-    for (const auto& k : {"rq_us", "rios", "rmib", "us_per_fault", "kib_per_fault", "steal", "scan", "psi_some_us"}) {
+    for (const auto& k : {"rq_us", "rios", "rmib", "off_us_per_fault", "kib_per_fault", "steal", "scan", "psi_some_us"}) {
         CAPTURE(k);
         CHECK(j["fa"].contains(k));
     }
     CHECK(j["fa"].size() == 8);
+    fs::remove_all(dir);
+}
+
+TEST_CASE("fa meter: a fallback block's window is the whole outer execute, its re-run included",
+          "[node][pipeline][meter][fa]") {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("z6m_fa_fallback_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const auto put = [&](const char* name, const std::string& body) { std::ofstream{dir / name} << body; };
+    put("memory.stat", "pgsteal 0\npgscan 0\n");
+    put("memory.pressure", "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n");
+    put("io.stat", "259:0 rbytes=0 wbytes=0 rios=0 wios=0\n");
+
+    TxPair pair{kAmple, /*with_pool=*/false};
+    pair.cached.hooks.fa_dir = dir.string();  // the fake cgroup; opened once, by the first metered block
+    std::mt19937_64 rng{101};
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < pair.signers.size(); ++i)
+        fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
+    pair.run(fund, {});  // block 2: the fake cgroup opens here; no fallback
+    pair.cached.hooks.reuse_fallback_every = 3;  // block 3 falls back: its re-run runs inside the outer execute
+
+    const auto txs = pair.random_txs(rng, 8);
+    const auto parent = pair.plain.header(pair.number);
+    const auto probe = pair.plain.pipe->execute(make_tx_block(parent, {}, txs, evmc::bytes32{}));
+    REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+    // A write from the first run, before its re-run: the outer window's start is the only
+    // reading before it, so the block's delta must carry it -- a window restarted at the
+    // re-run's start would miss it.
+    std::atomic<bool> bumped{false};
+    pair.cached.spec_run_probe = [&](uint32_t) {
+        if (!bumped.exchange(true)) put("memory.stat", "pgsteal 500\npgscan 700\n");
+    };
+    const auto b = pair.cached.pipe->execute(make_tx_block(parent, {}, txs, probe.state_root));
+    INFO("block " << parent.number + 1 << ": " << b.validation_error);
+    REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
+    CHECK(b.reuse_fallback);
+    CHECK(bumped.load());
+    CHECK(b.fa.valid);
+    CHECK(b.fa.steal == 500);
+    CHECK(b.fa.scan == 700);
     fs::remove_all(dir);
 }
 
