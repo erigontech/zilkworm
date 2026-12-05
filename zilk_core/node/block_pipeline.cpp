@@ -856,7 +856,9 @@ FrontPass BlockPipeline::front_begin(std::vector<silkworm::Bytes>* raw_txs, uint
     st->txs.resize(st->n);
     st->hashes.resize(st->n);
     st->block_number = block_number;
-    st->certain = cfg_.p4_certain || (cfg_.p4_certain_random && certain_arm(block_number));
+    // A number is what the meters and the pool's skip set key on: without one (a test, a scan that
+    // could not read it) nothing is issued.
+    st->certain = block_number != 0 && (cfg_.p4_certain || (cfg_.p4_certain_random && certain_arm(block_number)));
     st->born_ns.store(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
             .count(),
@@ -903,7 +905,9 @@ FrontPass BlockPipeline::front_stream_begin(size_t n, uint64_t block_number) {
     st->n = n;
     st->streamed = true;
     st->block_number = block_number;
-    st->certain = cfg_.p4_certain || (cfg_.p4_certain_random && certain_arm(block_number));
+    // A number is what the meters and the pool's skip set key on: without one (a test, a scan that
+    // could not read it) nothing is issued.
+    st->certain = block_number != 0 && (cfg_.p4_certain || (cfg_.p4_certain_random && certain_arm(block_number)));
     st->hex.resize(n);  // the feed's; the rest is sized on the driver (the txs' first touch faults pages in)
     st->born_ns.store(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
