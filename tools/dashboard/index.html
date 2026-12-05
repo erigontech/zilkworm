@@ -258,6 +258,7 @@ th:first-child,td:first-child,.l{text-align:left}
           <div><dt>Errors</dt><dd id="hErr">–</dd></div>
           <div><dt>Valid</dt><dd id="hValid">–</dd></div>
           <div><dt>Invalid</dt><dd id="hInv">–</dd></div>
+          <div><dt>Uptime</dt><dd id="hUp">–</dd></div>
         </dl>
       </div>
       <div class="grid">
@@ -578,8 +579,8 @@ function renderChrome(){
   $("hErr").textContent = int(bad.length); $("hErr").classList.toggle("bad", bad.length > 0);
   $("hValid").textContent = int(stc.VALID || 0);
   $("hInv").textContent = int(inv); $("hInv").classList.toggle("bad", inv > 0);
-  const up = S.build ? `up ${dur(S.build.since_s)}` : node && node.status === "running" ? `up ${dur(node.up_s)}` : "";
-  const ver = (S.version || (S.build ? `build ${S.build.tag}` : node && node.status === "running" ? node.image || "" : "")) + (up ? " · " + up : "");
+  $("hUp").textContent = S.build ? dur(S.build.since_s) : node && node.status === "running" ? dur(node.up_s) : "–";  // seconds only under 1 h
+  const ver = S.version || (S.build ? `build ${S.build.tag}` : node && node.status === "running" ? node.image || "" : "");
   $("version").textContent = ver; $("version").title = ver;
   $("network").textContent = S.network || "";
   if (S.network !== netShown){ netShown = S.network; setTitle(); }
