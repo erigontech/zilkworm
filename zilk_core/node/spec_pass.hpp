@@ -125,6 +125,11 @@ inline bool serial_race_for(const BlockPipeline::Config& c, uint64_t number) noe
     return c.spec_race_serial_random ? serial_race_arm(number) : c.spec_race_serial;
 }
 
+//! The block's map3-async arm: the flag, or under --map3-async random a draw by the number.
+inline bool map3_async_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
+    return c.map3_async_random ? map3_async_arm(number) : c.map3_async;
+}
+
 //! One block's speculative pass, owned by the block (BlockHeld's last member, so its destructor joins the
 //! pass's threads before any other BlockHeld member goes). The members are the locals execute() used to
 //! hold for the pass (step 16b); execute() binds nothing to them, it calls the methods and reads the

@@ -944,9 +944,10 @@ class RespecRun {
     //! race): the plan's sweep is kept going after the serial pass has started (sweep_late), so that first captures
     //! that publish while it runs are still predicted and queued -- the sweep then fills the maps while the rounds'
     //! threads read them, which the maps answer under their locks, and the queue is published job by job
-    //! for `pick` to see.
-    RespecRun(ReuseTable& table, const Block& block, bool round3 = false, bool late = false)
-        : table_{table}, block_{block}, round3_{round3}, late_sweep_{late} {}
+    //! for `pick` to see. `map3_async` (--map3-async): the second map's fill is a job of the rounds' pool
+    //! (map3_fill), not the plan's sweep's own; the third round and the fed hook wait for it (fill_ready_).
+    RespecRun(ReuseTable& table, const Block& block, bool round3 = false, bool late = false, bool map3_async = false)
+        : table_{table}, block_{block}, round3_{round3}, late_sweep_{late}, map3_async_{map3_async && round3} {}
 
     //! The prediction: one sweep over the first captures, in transaction order, that builds the version map, marks the
     //! transactions that are predicted to conflict (ReuseTable::predict) and queues those that can be run again. Before
@@ -980,6 +981,10 @@ class RespecRun {
             // capture lands in it as it is published, and what the serial pass executes lands in it as it is said.
             table_.enable_round_three();
             map3_.reset(n, true);
+            if (map3_async_) {
+                fill_.clear();
+                fill_.reserve(n);
+            }
         }
         // The serial pass reports what it does when it executes a transaction that the others wait for -- and, with
         // the third round, what it executes at all: the third captures are made against what the pass has learned.
@@ -1062,6 +1067,26 @@ class RespecRun {
     }
 
   public:
+    //! --map3-async: the second map, filled here on a thread of the rounds' pool, in the order the sweep met the
+    //! transactions -- the order, base and marking it gets when the sweep fills it. The map is a help: whatever a
+    //! capture says, the third round's checks judge it. A fill that could not be made leaves the map as it stands and
+    //! still says it is ready (nothing may wait for a fill that will not come).
+    void map3_fill() noexcept {
+        if (!map3_async_) return;
+        try {
+            for (const FillEntry& e : fill_) {
+                if (late_sweep_) {
+                    map3_.add_lk(e.tx, *e.cap, e.conflict);
+                } else {
+                    map3_.add(e.tx, *e.cap, e.conflict);
+                }
+            }
+        } catch (...) {
+        }
+        fill_ready_.store(true, std::memory_order_release);
+    }
+
+    bool map3_async() const noexcept { return map3_async_; }  //!< --map3-async: the fill is the pool's job
     bool late_sweep() const noexcept { return late_sweep_; }  //!< --respec-late-sweep: the sweep kept going beside the pass
     //! The late sweep's own figures (--respec-late-sweep): first captures it predicted and queued after the plan, and
     //! the time the sweeping took beside the pass. None of it without the flag. The plan's own sweep is what
@@ -1117,7 +1142,9 @@ class RespecRun {
             }
             if (!late_sweep_) map_.add(tx, *cap, p.conflict);  // predict_add did this one already
             if (round3_) {
-                if (late_sweep_) {
+                if (map3_async_) {
+                    fill_.push_back(FillEntry{tx, cap, p.conflict});  // map3_fill, in this order
+                } else if (late_sweep_) {
                     map3_.add_lk(tx, *cap, p.conflict);  // the same base and the same marking, for the third round
                 } else {
                     map3_.add(tx, *cap, p.conflict);
@@ -1149,7 +1176,10 @@ class RespecRun {
             if (p.unmodelled) unmodelled_.fetch_add(1, std::memory_order_relaxed);
             table_.predict(tx, queue);
         }
-        if (round3_) map3_.add_lk(tx, cap, p.conflict);  // the same base and the same marking, for the third round
+        if (round3_) {  // the same base and the same marking, for the third round
+            await_map3_fill();  // the plan's fill is in before a late one (the sweep's order without the flag)
+            map3_.add_lk(tx, cap, p.conflict);
+        }
         if (queue) {
             queued_[tx] = 1;
             jobs_.push_back(tx);
@@ -1229,6 +1259,7 @@ class RespecRun {
         for (;;) {
             const uint32_t tx = pick3(cancel);
             if (tx == kNoTx) return;
+            await_map3_fill();  // --map3-async: the same map the sweep would have left in place
             const VersionMap::Prediction p = map3_.predict_sync(tx, table_.slot2(tx), block_.transactions[tx], table_.per_field);
             if (!p.conflict) {
                 if (table_.clean3(tx)) r3_clean_.fetch_add(1, std::memory_order_relaxed);
@@ -1281,6 +1312,7 @@ class RespecRun {
                 if (table_.skip3(tx)) r3_left_.fetch_add(1, std::memory_order_relaxed);
             }
         }
+        if (map3_async_) fill_ready_.store(true, std::memory_order_release);  // the fill job will not run: nothing may wait
     }
 
     const VersionMap& map() const noexcept { return map_; }
@@ -1319,6 +1351,26 @@ class RespecRun {
   private:
     static constexpr size_t kNoJob = static_cast<size_t>(-1);
     static constexpr uint32_t kNoTx = UINT32_MAX;
+
+    //! One transaction's share of the second map's fill (--map3-async): what its first capture writes, and whether the
+    //! sweep predicted it to conflict (the map's marking).
+    struct FillEntry {
+        uint32_t tx;
+        const TxCapture* cap;
+        bool conflict;
+    };
+
+    //! --map3-async: the fill is in before the map is read or changed (without the flag it is in before any thread
+    //! starts, and this is nothing).
+    void await_map3_fill() const noexcept {
+        if (!map3_async_) return;
+        unsigned spins = 0;
+        while (!fill_ready_.load(std::memory_order_acquire)) {
+            if (++spins < 64) continue;
+            spins = 0;
+            std::this_thread::yield();
+        }
+    }
 
     enum class Ready { kYes, kWait, kStale };
 
@@ -1437,6 +1489,7 @@ class RespecRun {
     //! Puts `cap` in the twice-updated map for `tx` -- its second capture, or what the serial pass did -- and wakes the
     //! candidates behind it that it can have made stale. `real`: what the serial pass did, which no capture replaces.
     void supersede3(uint32_t tx, const TxCapture& cap, bool real) {
+        await_map3_fill();  // --map3-async: a second capture takes its place after the first ones are in
         map3_.supersede(tx, cap, real);
         wake_stale(tx, cap);
     }
@@ -1499,8 +1552,11 @@ class RespecRun {
     const Block& block_;
     const bool round3_;
     const bool late_sweep_;          //!< --respec-late-sweep: the sweep kept going while the pass runs (sweep_late)
+    const bool map3_async_;          //!< --map3-async: the second map's fill is the rounds' pool's job (map3_fill)
     VersionMap map_;
     VersionMap map3_;                //!< round three: the twice-updated map; empty sweep unless round3_
+    std::vector<FillEntry> fill_;    //!< --map3-async: what map3_fill adds, in the sweep's order
+    std::atomic<bool> fill_ready_{false};  //!< --map3-async: the fill is complete (or will not come)
     std::vector<uint32_t> jobs_;     //!< the queued transactions, ascending; reserved to n_, so a job's place stands
     std::atomic<size_t> jobs_end_{0};  //!< the jobs published so far: the sweep appends while the rounds pick
     std::vector<uint32_t> deps_;     //!< for job k, the writers deps_[dep_off_[k]..dep_off_[k + 1])

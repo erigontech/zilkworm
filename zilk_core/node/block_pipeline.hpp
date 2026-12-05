@@ -245,6 +245,14 @@ class BlockPipeline {
         //! settled mark, the VALID line) runs after the reply has gone out. random: each block draws.
         bool note_after_reply{false};
         bool note_after_reply_random{false};
+        //! --map3-async: the third round's second map (map3_) is filled by a job of the re-speculation's pool, in the
+        //! sweep's transaction order, instead of on the engine thread inside the plan's sweep. The third round and the
+        //! serial pass's fed hook wait for it (the map content is what it is without the flag). No effect without
+        //! --respec-rounds 3 and the re-speculation's pool.
+        bool map3_async{false};
+        //! --map3-async random: each block draws on/off (a hash of its number) and its VALID line says which (map3_async).
+        //! Wins over map3_async.
+        bool map3_async_random{false};
         //! How many rounds the re-speculation runs (respec.hpp). 2 (the default): the predicted conflicts are run once
         //! more, against the state the first captures are predicted to leave, and the serial pass tries those second
         //! captures first -- what it has always done. 3: the second captures that the serial pass will find stale are

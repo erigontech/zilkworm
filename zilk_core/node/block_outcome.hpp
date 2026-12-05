@@ -367,6 +367,8 @@ struct Outcome {
     std::optional<bool> late_sweep_arm;
     //! The block's --spec-race-serial random arm; unset otherwise.
     std::optional<bool> srace_arm;
+    //! The block's --map3-async random arm; unset otherwise.
+    std::optional<bool> map3_async_arm;
     //! --spec-race-serial on this block: races begun, won by the pass / the worker, ties (pass's run used, worker done
     //! before the cancel), worker runs dropped, the pass's run time in races it won or tied / lost (us).
     struct SerialRace {
