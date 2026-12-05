@@ -32,6 +32,7 @@
 #include <zilk_core/node/cache_persist.hpp>
 #include <zilk_core/node/catchup_batch.hpp>
 #include <zilk_core/node/collecting_node_sink.hpp>
+#include <zilk_core/node/commit_runner.hpp>
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/front_pass.hpp>
 #include <zilk_core/node/mem_pressure.hpp>
@@ -261,6 +262,10 @@ class BlockPipeline {
         //! --fed-defer random: each block draws on/off (a hash of its number) and its VALID line says which (fed_defer).
         //! Wins over fed_defer.
         bool fed_defer_random{false};
+        //! --fixed-off-path: the commit runs on one parked worker (no thread per block), and the recorders are
+        //! swapped for fresh ones with the old freed by the reaper. Random: per block, VALID line fixed_off.
+        bool fixed_off_path{false};
+        bool fixed_off_path_random{false};
         //! How many rounds the re-speculation runs (respec.hpp). 2 (the default): the predicted conflicts are run once
         //! more, against the state the first captures are predicted to leave, and the serial pass tries those second
         //! captures first -- what it has always done. 3: the second captures that the serial pass will find stale are
@@ -879,10 +884,10 @@ class BlockPipeline {
     FlatCache flat_cache_;
     FlatCache::Stats poolfill_prev_;  //!< the stats at the previous VALID line (poolfill's interval)
 
-    //! Background commit state. commit_ holds the thread for the block whose
+    //! Background commit state. commit_ runs the job of the block whose
     //! write set is being committed; commit_err_ its failure, if any. The phases
     //! of the last one (below) are its report: the first six are end to end.
-    std::thread commit_;
+    CommitRunner commit_;
     std::optional<Error> commit_err_;
     //! What the phases of that last commit took, in microseconds (Outcome::Micros::commit_*): written
     //! by the thread that commits, read by the next block's engine thread, which reads them only once
