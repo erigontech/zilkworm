@@ -5233,9 +5233,10 @@ TEST_CASE("BlockPipeline with --code-readahead on answers and commits as it does
     const Signer creator{61}, caller{62};
     const evmc::address contract = silkworm::create_address(creator.address, 0);
     const std::vector<evmc::address> universe{contract, creator.address, caller.address, addr(7)};
-    // Gas limits over the 4 KiB init code's intrinsic gas, and over the runtime's own on the call.
+    // Gas limits over the 4 KiB init code's intrinsic gas, and over the runtime's own on the call. The legacy
+    // code deposit costs 200 gas a byte at the create: 4,201 bytes are 840,200 on top of the intrinsic.
     auto create_tx_big = [&](const Signer& from, uint64_t nonce) {
-        auto tx = tx_base(nonce, 400'000);
+        auto tx = tx_base(nonce, 1'200'000);
         tx.set_data(init);
         from.sign(tx);
         return tx;
