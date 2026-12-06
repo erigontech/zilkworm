@@ -5195,16 +5195,33 @@ TEST_CASE("BlockPipeline root-writes-only: the verdict's refold finding a fault 
 // advised range instead of serial 4 KiB faults. The answers, the roots, the witnesses and the state
 // must be the ones the flag-off run gives.
 TEST_CASE("BlockPipeline with --code-readahead on answers and commits as it does off", "[node][pipeline][code]") {
-    // The test contract behind PUSH0 POP pairs: the stack is where it was when kInit starts, and the body
-    // is past 4 KiB, so the store holds it over several pages. Gas: PUSH0 2 + POP 2 (Shanghai's table).
-    constexpr size_t kPairs = 3000;
-    Bytes big;
-    big.reserve(2 * kPairs + kInit.size());
-    for (size_t i = 0; i < kPairs; ++i) {
-        big.push_back(0x5f);  // PUSH0
-        big.push_back(0x50);  // POP
+    // The contract's runtime, past a page: PUSH0 POP pairs (no stack change, gas 4 a pair) and a STOP.
+    constexpr size_t kRuntimePairs = 2100;
+    Bytes runtime;
+    runtime.reserve(2 * kRuntimePairs + 1);
+    for (size_t i = 0; i < kRuntimePairs; ++i) {
+        runtime.push_back(0x5f);  // PUSH0
+        runtime.push_back(0x50);  // POP
     }
-    big.append(kInit);
+    runtime.push_back(0x00);  // STOP
+    // Its init code, kInit's idiom: a prologue that CODECOPYs the runtime out of itself and returns it (the
+    // create's output is the code the account gets), then the runtime's bytes as data.
+    Bytes init;
+    auto push2 = [](Bytes& b, uint16_t v) {
+        b.push_back(0x61);  // PUSH2
+        b.push_back(static_cast<uint8_t>(v >> 8));
+        b.push_back(static_cast<uint8_t>(v & 0xff));
+    };
+    const uint16_t off = 15;  // the prologue's own length: 3 + 3 + 1 + 1 + 3 + 3 + 1
+    push2(init, static_cast<uint16_t>(runtime.size()));  // CODECOPY's size
+    push2(init, off);                                    // CODECOPY's offset (into this code)
+    init.push_back(0x5f);                                // CODECOPY's destOffset
+    init.push_back(0x39);                                // CODECOPY
+    push2(init, static_cast<uint16_t>(runtime.size()));  // RETURN's size
+    push2(init, 0);                                      // RETURN's offset
+    init.push_back(0xf3);                                // RETURN
+    REQUIRE(init.size() == off);
+    init += runtime;
     struct Pair {
         TxRig off, on;
         Pair()
@@ -5216,10 +5233,10 @@ TEST_CASE("BlockPipeline with --code-readahead on answers and commits as it does
     const Signer creator{61}, caller{62};
     const evmc::address contract = silkworm::create_address(creator.address, 0);
     const std::vector<evmc::address> universe{contract, creator.address, caller.address, addr(7)};
-    // Gas limits over the 6 KiB body's intrinsic gas: the 15-byte contract's own limits are too low for it.
+    // Gas limits over the 4 KiB init code's intrinsic gas, and over the runtime's own on the call.
     auto create_tx_big = [&](const Signer& from, uint64_t nonce) {
         auto tx = tx_base(nonce, 400'000);
-        tx.set_data(big);
+        tx.set_data(init);
         from.sign(tx);
         return tx;
     };
@@ -5296,27 +5313,21 @@ TEST_CASE("BlockPipeline with --code-readahead on answers and commits as it does
     run(fund, {});
     run({}, {create_tx_big(creator, 0)});
     {
-        // The store holds the create's body, over several pages, for the call to read.
+        // The store holds the runtime the create deposited, over several pages, for the call to read.
         auto rt = rig.on.db->begin_read();
         REQUIRE(rt.has_value());
         const auto row = rig.on.db->get_account(*rt, contract);
         REQUIRE(row.has_value());
-        const auto ours = std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{big}));
+        const auto ours = std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{runtime}));
         const auto held = rig.on.db->get_code(*rt, row->code_hash);
         INFO("account hash is ours " << (row->code_hash == ours) << ", stored body "
-             << (held ? static_cast<long>(held->size()) : -1L) << " bytes, ours " << big.size());
-        (void)rig.on.db->for_each_code_hash(*rt, [&](const evmc::bytes32& h) {
-            const auto c = rig.on.db->get_code(*rt, h);
-            INFO("code row " << silkworm::to_hex(ByteView{h.bytes, 32}) << " is ours " << (h == ours) << " "
-                 << (c ? c->size() : 0) << " bytes");
-            return true;
-        });
+             << (held ? static_cast<long>(held->size()) : -1L) << " bytes, ours " << runtime.size());
+        CHECK(row->code_hash == ours);
         CHECK(held.has_value());
-        CHECK(Bytes{held->data(), held->size()} == big);
+        CHECK(Bytes{held->data(), held->size()} == runtime);
     }
     // The call's body is read from the store: on, one advice over its pages; off, none.
     run({}, {call_tx_big(caller, 0, contract)});
-    INFO("cold code reads off " << last_off.coldmiss.code.n << " on " << last_on.coldmiss.code.n);
     CHECK(last_off.us.code_ra_n == 0);
     CHECK(last_off.us.code_ra_pages == 0);
     CHECK(last_on.us.code_ra_n > 0);
