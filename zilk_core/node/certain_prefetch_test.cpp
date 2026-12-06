@@ -189,3 +189,41 @@ TEST_CASE("certain keys: a head move after a chunk's reader is taken admits no s
     CHECK(after.account(a2, row) == FlatCache::Hit::kMiss);  // the stale reader's fill never landed
     CHECK(flat.stats().fill(FlatCache::Src::kBlock, FlatCache::Kind::kAccount, FlatCache::FillOut::kDropped) >= 1);
 }
+
+// A block that ended without a verdict (SYNCING) is aborted, not finished: the same block retried later
+// publishes again and its keys are read. finish() would drop the retry's publish (finished_ == the number).
+TEST_CASE("certain keys: an aborted block publishes again on its retry", "[prefetch][certain]") {
+    TempDb tmp{"certain_abort"};
+    HostDb::Options o{};
+    o.map_size = 64ull << 20;
+    auto d = HostDb::open(tmp.path, o);
+    REQUIRE(d.has_value());
+    HostDb& db = **d;
+    const auto a1 = addr(51), a2 = addr(52);
+
+    FlatCache flat{4u << 20};
+    {
+        auto rt = db.begin_read();
+        REQUIRE(rt.has_value());
+        const Meta m = db.get_meta(*rt);
+        flat.bind(m.head, m.head_hash);
+        rt->abort();
+    }
+
+    CertainPrefetch pool{db, flat, 1};
+    pool.publish(17, {{WarmKey::account(a1), false}});  // the block arrives before its parent: SYNCING
+    for (int i = 0; i < 2000 && pool.stats().n < 1; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    pool.abort(17);  // SYNCING: stop the readers, keep the block retriable
+    CHECK_FALSE(pool.active());
+    CHECK(pool.published() == 1);
+
+    pool.publish(17, {{WarmKey::account(a2), false}});  // the retry: its publish must land
+    for (int i = 0; i < 2000 && pool.stats().n < 1; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    const auto s = pool.finish(17);
+    CHECK(s.n == 1);  // the retry's key was read (a finished block would have dropped the publish)
+    CHECK(pool.published() == 2);
+}

@@ -1158,15 +1158,24 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                               const std::vector<uint8_t>* pool_stamped,
                                               const std::vector<uint8_t>* pool_warmed) {
     Outcome out{};
-    // --p4-certain: however this block leaves -- SYNCING, INVALID, an early error -- its certain readers
-    // stop here; the usual finish at the workers' end has already done it on the normal path.
+    // --p4-certain: however this block leaves, its certain readers stop with it. A terminal verdict (INVALID)
+    // finishes the block, so a late front driver's publish is dropped; SYNCING and errors only abort it --
+    // the same block is retried, and the retry's publish must land. The normal path finishes at workers-done.
+    bool certain_finished = false;
     struct CertainStop {
         CertainPrefetch* p;
         uint64_t number;
+        const bool* finished;
+        const Outcome* out;
         ~CertainStop() {
-            if (p != nullptr) (void)p->finish(number);
+            if (p == nullptr || *finished) return;
+            if (out->status == Outcome::Status::kInvalid) {
+                (void)p->finish(number);
+            } else {
+                p->abort(number);
+            }
         }
-    } certain_stop{certain_.get(), block.header.number};
+    } certain_stop{certain_.get(), block.header.number, &certain_finished, &out};
     // execute()'s exit after TotalUs: t_exit0 = TotalUs done, t_exit1 = the stats dtors done (EnginePin reads it).
     std::chrono::steady_clock::time_point t_exit0{}, t_exit1{};
     if (reaper_) out.us.reap = reaper_->last_us();
@@ -2285,6 +2294,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             // The workers are done: the certain readers have no customer left. What they had read by now is
             // the block's figure; keys still unread go unread.
             const auto cs = certain_->finish(block.header.number);
+            certain_finished = true;
             auto sat = [](uint64_t v) { return static_cast<uint32_t>(std::min<uint64_t>(v, UINT32_MAX)); };
             out.us.certain_n = sat(cs.n);
             out.us.certain_hit = sat(cs.hit);

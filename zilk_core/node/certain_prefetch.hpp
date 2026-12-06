@@ -133,12 +133,25 @@ class CertainPrefetch {
     void publish(uint64_t block_number, std::vector<CertainJob> jobs) {
         if (jobs.empty()) return;
         std::lock_guard lk{mu_};
+        ++published_;
         if (block_number != 0 && block_number == finished_) return;
         if (active_ != nullptr) active_->stop.store(true, std::memory_order_relaxed);
         active_ = std::make_shared<Block>();
         active_->number = block_number;
         active_->jobs = std::move(jobs);
         ++gen_;
+        cv_.notify_all();
+    }
+
+    //! The block ended without a verdict (SYNCING, an error): its readers stop, but it is not finished --
+    //! the same block is retried, and the retry's publish must land (finished_ would drop it).
+    void abort(uint64_t block_number) {
+        std::lock_guard lk{mu_};
+        if (active_ != nullptr && active_->number == block_number) {
+            active_->stop.store(true, std::memory_order_relaxed);
+            active_ = nullptr;
+            ++gen_;
+        }
         cv_.notify_all();
     }
 
@@ -176,6 +189,12 @@ class CertainPrefetch {
     bool active() const {
         std::lock_guard lk{mu_};
         return active_ != nullptr;
+    }
+
+    //! Publishes attempted so far, dropped ones included (a test: proves a front driver got that far).
+    uint64_t published() const {
+        std::lock_guard lk{mu_};
+        return published_;
     }
 
     //! Test only: runs after a chunk's reader is taken and before its read transaction opens -- the
@@ -307,6 +326,7 @@ class CertainPrefetch {
     std::condition_variable cv_;
     std::shared_ptr<Block> active_;
     uint64_t finished_{0};  //!< the last block execute() finished: its late publish is dropped
+    uint64_t published_{0};  //!< publishes attempted (a test)
     uint64_t gen_{0};       //!< one per publish and per finish: a reader waits while it has not changed
     bool stop_all_{false};
 };

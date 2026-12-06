@@ -2153,23 +2153,76 @@ TEST_CASE("BlockPipeline with --p4-certain on answers and commits as it does off
 }
 
 // An INVALID block ends its execution early; the certain readers must be stopped with it (the next block
-// publishes its own jobs over a pool that is not still walking this block's keys).
+// publishes its own jobs over a pool that is not still walking this block's keys). The driver's publish
+// is raced by the exit, so the test waits for the publish it wants to see stopped.
+// An INVALID verdict that the execution gives (an Amsterdam block whose BAL commitment it cannot meet:
+// the header hash is consistent, so the block runs and the verdict comes from the executed block).
 TEST_CASE("BlockPipeline with --p4-certain on stops the readers of an INVALID block",
           "[node][pipeline][front][certain]") {
     auto tune = [](BlockPipeline::Config& pc) {
         pc.flat_cache_bytes = 8u << 20;
         pc.p4_certain = true;
     };
-    Node node(true, false, kChain, {}, true, false, /*scan=*/false, tune);
-    const silkworm::Block b = node.make_block(24);
+    Node node(true, false, kChainAmsterdam, kSystemContractStubs, true, false, /*scan=*/false, tune);
+    const silkworm::Block b0 = node.make_block(0);
+    silkworm::Block b = b0;
+    node.stamp_amsterdam_fields(b.header, 7);
+    b.header.block_access_list_hash =
+        std::bit_cast<evmc::bytes32>(silkworm::keccak256(silkworm::Bytes{0xc1, 0x80}));  // never rebuilt
     json p = node.payload_of(b);
-    p["stateRoot"] = "0x" + std::string(64, '1');  // a root the execution cannot give
+    p["slotNumber"] = "0x7";
+    p["blockAccessList"] = "0xc180";
+    REQUIRE(node.pipe->certain_for_test() != nullptr);
+    CertainPrefetch* pool = node.pipe->certain_for_test();
+    // The front driver's publish races the exit, so stand in for it: the block's jobs are published
+    // before its execution starts, and the INVALID exit must stop them (it would leave them reading).
+    evmc::address probe{};
+    probe.bytes[19] = 240;
+    pool->publish(b.header.number, {{WarmKey::account(probe), false}});
     {
         const Cout cap;
-        const std::string reply = node.call(p);
+        const std::string reply = node.call_v5(p);
         INFO("invalid block: " << reply << " line " << cap.text());
         REQUIRE(json::parse(reply)["result"]["status"] == "INVALID");
     }
-    REQUIRE(node.pipe->certain_for_test() != nullptr);
-    CHECK_FALSE(node.pipe->certain_for_test()->active());  // finished with the block, not left reading
+    INFO("pool: published " << pool->published() << " block " << b.header.number << " active " << pool->active());
+    CHECK_FALSE(pool->active());  // finished with the block, not left reading
 }
+
+// A payload before its parent is SYNCING -- no verdict, and the same block is sent again later. The exit
+// must not finish the block: the retry's keys still go to the pool (certain_n > 0 on the retry's line).
+TEST_CASE("BlockPipeline with --p4-certain on keeps the arm on a block retried after SYNCING",
+          "[node][pipeline][front][certain]") {
+    auto tune = [](BlockPipeline::Config& pc) {
+        pc.flat_cache_bytes = 8u << 20;
+        pc.p4_certain = true;
+    };
+    Node node(true, false, kChain, {}, true, false, /*scan=*/true, tune);
+    const silkworm::Block b16 = node.make_block(24);  // the head's next
+    {
+        // Block 17 whose parent is not 16: the number says 17, the hash names the head (15).
+        silkworm::Block early = b16;
+        early.header.number += 1;
+        const Cout cap;
+        const std::string reply = node.call(node.payload_of(early));
+        INFO("before its parent: " << reply << " line " << cap.text());
+        REQUIRE(json::parse(reply)["result"]["status"] == "SYNCING");
+    }
+    REQUIRE(node.pipe->certain_for_test() != nullptr);
+    CertainPrefetch* pool = node.pipe->certain_for_test();
+    for (int i = 0; i < 2000 && pool->published() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    CHECK(pool->published() > 0);  // the SYNCING attempt did publish its keys
+    const std::string r16 = node.call(node.payload_of(b16));
+    REQUIRE(json::parse(r16)["result"]["status"] == "VALID");
+    const silkworm::Block b17 = node.make_block(24);  // block 17, now a child of the head (16)
+    {
+        const Cout cap;
+        const std::string r17 = node.call(node.payload_of(b17));  // the retry
+        INFO("retried: " << r17 << " line " << cap.text());
+        REQUIRE(json::parse(r17)["result"]["status"] == "VALID");
+        CHECK(certain_n_of(cap.text()) > 0);  // the SYNCING exit did not finish the block
+    }
+}
+
