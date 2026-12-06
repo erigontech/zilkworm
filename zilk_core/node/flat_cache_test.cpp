@@ -28,6 +28,10 @@
 
 #include <unistd.h>
 
+#include <sched.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
@@ -72,6 +76,7 @@
 #include <zilk_core/node/host_backend_db.hpp>
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/pipeline_util.hpp>
+#include <zilk_core/node/fault_attrib.hpp>
 #include <zilk_core/node/txpool.hpp>
 #include <zilk_core/node/witness_recorder.hpp>
 
@@ -4215,6 +4220,211 @@ TEST_CASE("run_delay_ns reads a live thread's schedstat; ThreadPool knows its wo
     }
 }
 
+TEST_CASE("fa parsers: io.stat's devices, memory.stat's reclaim, memory.pressure's some, schedstat's field 2",
+          "[node][pipeline][meter][fa]") {
+    uint64_t rios = 99, rbytes = 99;
+    zilkworm::host::parse_io_stat("259:0 rbytes=4096 wbytes=1 rios=3 wios=1 dbytes=7 dios=8\n"
+                                   "8:0 rbytes=100 wbytes=0 rios=2 wios=0\n", rios, rbytes);
+    CHECK(rios == 5);       // both devices
+    CHECK(rbytes == 4196);  // wbytes/dbytes are not reads
+    zilkworm::host::parse_io_stat("", rios, rbytes);
+    CHECK(rios == 0);
+    CHECK(rbytes == 0);
+
+    uint64_t steal = 99, scan = 99;
+    zilkworm::host::parse_memory_reclaim("pgscan 100\npgscan_kswapd 7\npgscan_direct 9\npgsteal 60\n"
+                                           "pgsteal_direct 3\npgsteal_kswapd 2\n", steal, scan);
+    CHECK(steal == 60);  // the total, not a _direct/_kswapd split
+    CHECK(scan == 100);
+    zilkworm::host::parse_memory_reclaim("", steal, scan);
+    CHECK(steal == 0);
+    CHECK(scan == 0);
+
+    CHECK(zilkworm::host::parse_pressure_some_us(
+              "some avg10=1.00 avg60=0.50 avg300=0.20 total=777\n"
+              "full avg10=0.00 avg60=0.00 avg300=0.00 total=55\n") == 777);
+    CHECK(zilkworm::host::parse_pressure_some_us("full avg10=0.00 avg60=0.00 avg300=0.00 total=55\n") == 0);
+    CHECK(zilkworm::host::parse_pressure_some_us("") == 0);
+
+    CHECK(zilkworm::host::parse_schedstat_run_ns("123456 789 3\n") == 789);
+    CHECK(zilkworm::host::parse_schedstat_run_ns("123456\n") == 0);  // no second field
+    CHECK(zilkworm::host::parse_schedstat_run_ns("x 9 1\n") == 0);   // not a reading
+    CHECK(zilkworm::host::parse_schedstat_run_ns("") == 0);
+
+    // A device stat's 17 counters: reads, sectors read, ms reading, writes, sectors written, flush requests, ms flushing.
+    const auto dev = zilkworm::host::parse_dev_stat("10 0 5000 400 2 0 2048 0 0 0 0 0 0 0 0 3 9\n");
+    CHECK(dev.reads == 10);
+    CHECK(dev.read_ms == 400);
+    CHECK(dev.sectors_written == 2048);
+    CHECK(dev.flush_n == 3);
+    CHECK(dev.flush_ms == 9);
+    const auto part = zilkworm::host::parse_dev_stat("12 0 5");  // a missing field reads 0
+    CHECK(part.reads == 12);
+    CHECK((part.read_ms == 0 && part.sectors_written == 0 && part.flush_n == 0 && part.flush_ms == 0));
+    const auto empty_dev = zilkworm::host::parse_dev_stat("");
+    CHECK((empty_dev.reads == 0 && empty_dev.read_ms == 0));
+}
+
+TEST_CASE("fa resolvers over fake sysfs trees: cgroup path, no root fallback, partition->disk, whole disk, absent",
+          "[node][pipeline][meter][fa]") {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / ("z6m_sys_" + std::to_string(::getpid()));
+    fs::remove_all(root);
+    fs::create_directories(root);
+    const auto put = [](const fs::path& p, const std::string& body) {
+        fs::create_directories(p.parent_path());
+        std::ofstream{p} << body;
+    };
+
+    // cgroup: the v2 path's dir under the root when it resolves; the root itself is never a fallback.
+    put(root / "cg" / "unit" / "z6m" / "memory.stat", "pgsteal 1\n");
+    CHECK(zilkworm::host::resolve_cgroup_dir_at("0::/unit/z6m\n", (root / "cg").string()) ==
+          (root / "cg" / "unit" / "z6m").string());
+    put(root / "cg" / "memory.stat", "pgsteal 1\n");
+    CHECK(zilkworm::host::resolve_cgroup_dir_at("0::/unit/absent\n", (root / "cg").string()).empty());
+    // v1: the memory controller line's path.
+    put(root / "cg" / "memory" / "docker" / "abc" / "memory.stat", "pgsteal 1\n");
+    CHECK(zilkworm::host::resolve_cgroup_dir_at("4:memory:/docker/abc\n", (root / "cg").string()) ==
+          (root / "cg" / "memory" / "docker" / "abc").string());
+    CHECK(zilkworm::host::resolve_cgroup_dir_at("", (root / "cg").string()).empty());
+
+    // The device: the store's st_dev names the fake node; a partition's node sits in its disk's
+    // directory, whose stat is the disk's: the flush counters live there, not on the partition.
+    const fs::path store = root / "store.mdbx";
+    put(store, "x");
+    struct stat st{};
+    REQUIRE(::stat(store.c_str(), &st) == 0);
+    const std::string dev = std::to_string(major(st.st_dev)) + ":" + std::to_string(minor(st.st_dev));
+    const fs::path block = root / "sys" / "dev" / "block";
+    fs::create_directories(block);
+    put(root / "sys" / "devices" / "disk" / "disk1" / "stat", "0 0 0 0 0 0 0 0 0 0 0 0 0 1 1\n");
+    put(root / "sys" / "devices" / "disk" / "disk1" / "disk1p1" / "stat", "0 0 0 0\n");
+    fs::create_symlink(root / "sys" / "devices" / "disk" / "disk1" / "disk1p1", block / dev);
+    CHECK(zilkworm::host::store_dev_stat_path_at(store.string(), (root / "sys").string()) ==
+          (root / "sys" / "devices" / "disk" / "disk1" / "stat").string());
+
+    // A whole disk: no device directory around it, its own stat is used.
+    fs::remove(block / dev);
+    put(root / "sys" / "devices" / "disk2" / "stat", "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
+    fs::create_symlink(root / "sys" / "devices" / "disk2", block / dev);
+    CHECK(zilkworm::host::store_dev_stat_path_at(store.string(), (root / "sys").string()) ==
+          (root / "sys" / "devices" / "disk2" / "stat").string());
+
+    // No node for the device, or no sysfs root at all: absent, never an error.
+    fs::remove(block / dev);
+    CHECK(zilkworm::host::store_dev_stat_path_at(store.string(), (root / "sys").string()).empty());
+    CHECK(zilkworm::host::store_dev_stat_path_at(store.string(), (root / "absent").string()).empty());
+    CHECK(zilkworm::host::store_dev_stat_path_at((root / "absent.mdbx").string(), (root / "sys").string()).empty());
+    fs::remove_all(root);
+}
+
+TEST_CASE("fa cgroup reader: kept fds read each file fresh; the meter deltas two readings",
+          "[node][pipeline][meter][fa]") {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("z6m_fa_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const auto put = [&](const char* name, const std::string& body) { std::ofstream{dir / name} << body; };
+    put("memory.stat", "anon 1\npgsteal 10\npgscan 20\npgsteal_direct 9\n");
+    put("memory.pressure", "some avg10=0.00 avg60=0.00 avg300=0.00 total=100\n"
+                           "full avg10=0.00 avg60=0.00 avg300=0.00 total=3\n");
+    put("io.stat", "259:0 rbytes=4096 wbytes=1 rios=3 wios=1 dbytes=0 dios=0\n8:0 rbytes=100 wbytes=0 rios=2 wios=0\n");
+    zilkworm::host::FaCgroupReader r{dir.string()};
+    REQUIRE(r.open_());
+    const auto a = r.read();
+    CHECK(a.rios == 5);
+    CHECK(a.rbytes == 4196);
+    CHECK(a.pgsteal == 10);
+    CHECK(a.pgscan == 20);
+    CHECK(a.psi_some_us == 100);
+
+    zilkworm::host::FaMeter m;
+    m.open(dir.string());
+    m.start();
+    (void)m.finish({});  // the first reading: nothing to delta against
+    // In-place rewrites, every counter above the first reading's: the deltas are b - a.
+    put("memory.stat", "pgsteal 110\npgscan 220\n");
+    put("memory.pressure", "some avg10=0.00 avg60=0.00 avg300=0.00 total=350\n"
+                           "full avg10=0.00 avg60=0.00 avg300=0.00 total=4\n");
+    put("io.stat", "259:0 rbytes=9096 wbytes=1 rios=9 wios=1\n");
+    // Make this thread wait in the run queue before the set changes. Pin this thread and a few
+    // spinners to one CPU: the thread that wakes from sleep must then queue for that CPU, whatever
+    // the machine's core count -- a load-independent premise for the check below. (An unpinned
+    // version capped below the box's core count never contended on windserver's 128.)
+    cpu_set_t saved;
+    const bool pinned = sched_getaffinity(0, sizeof saved, &saved) == 0;
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    for (size_t c = 0; pinned && c < static_cast<size_t>(CPU_SETSIZE); ++c)
+        if (CPU_ISSET(c, &saved)) { CPU_SET(c, &one); break; }
+    if (pinned) (void)sched_setaffinity(0, sizeof one, &one);
+    {
+        const unsigned hw = std::max(2u, std::thread::hardware_concurrency());
+        const unsigned n = pinned ? std::min(8u, hw) : hw + 2;  // unpinned: oversubscribe every core
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(60);
+        std::vector<std::thread> busy;
+        for (unsigned i = 0; i < n; ++i)
+            busy.emplace_back([until, one, pinned] {
+                if (pinned) (void)sched_setaffinity(0, sizeof one, &one);  // the spinner's own affinity
+                while (std::chrono::steady_clock::now() < until) {}
+            });
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        for (auto& t : busy) t.join();
+    }
+    if (pinned) (void)sched_setaffinity(0, sizeof saved, &saved);
+    const int me = zilkworm::host::this_tid();
+    const uint64_t waited_us = zilkworm::host::run_delay_ns(me) / 1000;
+    REQUIRE(waited_us >= 10);  // the contention above was real: a failed premise here, not a meter failure
+    const auto d = m.finish({me});
+    CHECK(d.rios == 4);        // 9 - 5
+    CHECK(d.rbytes == 4900);   // 9096 - 4196
+    CHECK(d.steal == 100);
+    CHECK(d.scan == 200);
+    CHECK(d.psi_some_us == 250);
+    CHECK(d.rq_us == 0);  // the first schedstat reading of a tid has nothing to delta against
+    // The next block deltas from the new set's reading, not from zero: a zero seed would
+    // report this thread's run-queue wait since it started, which the contention above made
+    // far larger than one block's.
+    const auto d3 = m.finish({me});
+    CHECK(d3.rq_us < waited_us);
+    fs::remove_all(dir);
+}
+
+TEST_CASE("fa dev reader: kept fd reads the device stat fresh; the meter deltas and the r=0 guard",
+          "[node][pipeline][meter][fa]") {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("z6m_dev_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const auto put = [&](const char* name, const std::string& body) { std::ofstream{dir / name} << body; };
+    put("dev_stat", "10 0 5000 400 2 0 2048 0 0 0 0 0 0 0 0 1 2\n");
+    zilkworm::host::FaMeter dm;
+    dm.open_dev_stat((dir / "dev_stat").string());
+    REQUIRE(dm.dev_open_());
+    dm.start();
+    // 10 more reads (300 ms), 1 MiB more written, two flushes taking 10 ms together.
+    put("dev_stat", "20 0 9000 700 3 0 4096 0 0 0 0 0 0 0 0 3 12\n");
+    const auto dd = dm.finish({});
+    CHECK(dd.dev_r == 10);
+    CHECK(dd.dev_r_us == 30'000);   // 300 ms x 1000 / 10 reads
+    CHECK(dd.dev_w_mib == 1);       // 2048 sectors x 512 bytes
+    CHECK(dd.dev_flush == 5);       // (12 - 2) ms / (3 - 1) flushes
+    dm.start();
+    put("dev_stat", "20 0 9000 700 4 0 6144 0 0 0 0 0 0 0 0 3 12\n");
+    const auto quiet = dm.finish({});
+    CHECK(quiet.dev_r == 0);
+    CHECK(quiet.dev_r_us == 0);     // no reads in the window: no await, not a division by zero
+    CHECK(quiet.dev_w_mib == 1);
+    CHECK(quiet.dev_flush == 0);    // no flush either
+
+    // An absent stat file opens nothing and reads zeros.
+    zilkworm::host::FaDevReader none_dev{(dir / "absent_stat").string()};
+    CHECK_FALSE(none_dev.open_());
+    const auto nd = none_dev.read();
+    CHECK((nd.reads == 0 && nd.read_ms == 0 && nd.sectors_written == 0 && nd.flush_n == 0 && nd.flush_ms == 0));
+    fs::remove_all(dir);
+}
+
 TEST_CASE("StaticBloom: every added address is found, few others are",
           "[node][meter][p4]") {
     StaticBloom b;
@@ -4276,9 +4486,41 @@ TEST_CASE("plan 4 meters' own cost (prints; no assertion on time)", "[.][p4-cost
     }
     t1 = clk::now();
     const double rdr_ns = ns_per(t0, t1, kRd);
-    std::printf("p4-cost: bloom(300 tx) %.0f ns/block, clock read %.1f ns, run_delay x%zu open %.0f / kept fd %.0f ns/block "
-                "(sink %llu)\n",
-                bloom_ns, clock_ns, tids.size(), rd_ns, rdr_ns, static_cast<unsigned long long>(sink & 1));
+    // The fa meter's window: three cgroup preads at the start and three at the end,
+    // one schedstat pread per worker thread at the end. 64 distinct workers, as the
+    // node's --prewarm-threads runs them. The least of three rounds: a shared box's
+    // nice-19 bursts otherwise dominate a single round.
+    namespace fs = std::filesystem;
+    const fs::path fdir = fs::temp_directory_path() / ("z6m_fa_cost_" + std::to_string(::getpid()));
+    fs::remove_all(fdir);
+    fs::create_directories(fdir);
+    const auto put = [&](const char* name, const std::string& body) { std::ofstream{fdir / name} << body; };
+    put("memory.stat", "pgsteal 10\npgscan 20\n");
+    put("memory.pressure", "some avg10=0.00 avg60=0.00 avg300=0.00 total=30\n");
+    put("io.stat", "259:0 rbytes=4096 wbytes=1 rios=3 wios=1\n");
+    ThreadPool second{32};
+    second.parallel_for(32, [](unsigned) {});
+    std::vector<int> fa_tids = pool.tids();
+    for (const int t : second.tids()) fa_tids.push_back(t);
+    zilkworm::host::FaMeter fm;
+    fm.open(fdir.string());
+    constexpr int kFa = 100;
+    double fa_ns = 1e18;
+    for (int round = 0; round < 3; ++round) {
+        t0 = clk::now();
+        for (int r = 0; r < kFa; ++r) {
+            fm.start();
+            const auto fd = fm.finish(fa_tids);
+            sink += fd.rq_us + fd.rios + fd.rbytes + fd.steal + fd.scan + fd.psi_some_us;
+        }
+        t1 = clk::now();
+        fa_ns = std::min(fa_ns, ns_per(t0, t1, kFa));
+    }
+    fs::remove_all(fdir);
+    std::printf("p4-cost: bloom(300 tx) %.0f ns/block, clock read %.1f ns, run_delay x%zu open %.0f / kept fd %.0f ns/block, "
+                "fa window x%zu %.0f ns/block (sink %llu)\n",
+                bloom_ns, clock_ns, tids.size(), rd_ns, rdr_ns, fa_tids.size(), fa_ns,
+                static_cast<unsigned long long>(sink & 1));
     SUCCEED();
 }
 
@@ -4720,6 +4962,182 @@ TEST_CASE("The --log-detail off attribution: the short line carries none of it, 
     CHECK_FALSE(out.poolsplit.valid);  // no marks with the flag off (and no pool here)
     CHECK_FALSE(out.refault.valid);
     CHECK_FALSE(out.mem.valid);
+    CHECK_FALSE(out.fa.valid);  // the fa meter read nothing either
+}
+
+TEST_CASE("--log-detail on: the fa meter is on the VALID line and the block ends as the flag-off run does",
+          "[node][pipeline][engine][meter][fa]") {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("z6m_fa_pipe_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const auto put = [&](const char* name, const std::string& body) { std::ofstream{dir / name} << body; };
+    put("memory.stat", "pgsteal 1\npgscan 2\n");
+    put("memory.pressure", "some avg10=0.00 avg60=0.00 avg300=0.00 total=3\n"
+                           "full avg10=0.00 avg60=0.00 avg300=0.00 total=4\n");
+    put("io.stat", "259:0 rbytes=5 wbytes=0 rios=6 wios=0\n");
+    put("dev_stat", "10 0 5000 400 2 0 2048 0 0 0 0 0 0 0 0 1 2\n");
+
+    struct RigPair {
+        TxRig off, on;
+        uint64_t number{1};
+        std::vector<uint64_t> nonces;
+        std::vector<Signer> signers;
+        std::vector<evmc::address> recipients, universe;
+
+        explicit RigPair(const std::string& fa_dir)
+            : off{"fa_off", kAmple, /*with_pool=*/false, /*node_cache=*/true, /*serial_meter=*/true, 0,
+                  /*respec=*/true, 2, 0, /*acct_fold=*/true, /*respec_rounds=*/2, /*witness_defer=*/0,
+                  /*root_writes_only=*/false, /*log_detail=*/false},
+              on{"fa_on", kAmple, /*with_pool=*/false, /*node_cache=*/true, /*serial_meter=*/true, 0,
+                 /*respec=*/true, 2, 0, /*acct_fold=*/true, /*respec_rounds=*/2, /*witness_defer=*/0,
+                 /*root_writes_only=*/false, /*log_detail=*/true} {
+            on.hooks.fa_dir = fa_dir;  // the pipeline holds the pointer: read at each execute()
+            on.hooks.fa_dev_stat = (fs::path(fa_dir) / "dev_stat").string();
+            for (uint64_t i = 1; i <= 5; ++i) signers.emplace_back(i);
+            for (const auto& sg : signers) universe.push_back(sg.address);
+            for (uint64_t i = 0; i < 12; ++i) {
+                recipients.push_back(addr(500 + i));
+                universe.push_back(recipients.back());
+            }
+            universe.push_back(addr(7));
+            nonces.assign(signers.size(), 0);
+        }
+
+        std::vector<silkworm::Transaction> random_txs(std::mt19937_64& rng, size_t n) {
+            std::vector<silkworm::Transaction> txs;
+            for (size_t i = 0; i < n; ++i) {
+                const size_t sg = rng() % signers.size();
+                txs.push_back(transfer(signers[sg], nonces[sg]++, recipients[rng() % recipients.size()],
+                                       1 + rng() % 1000));
+            }
+            return txs;
+        }
+
+        //! The same block on both: the root, the witness and the post-state must be the off run's.
+        void run(const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs) {
+            const auto parent = off.header(number);
+            REQUIRE(parent == on.header(number));
+            const auto probe = off.pipe->execute(make_tx_block(parent, w, txs, evmc::bytes32{}));
+            REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+            const auto a = off.pipe->execute(make_tx_block(parent, w, txs, probe.state_root));
+            INFO("off: " << a.validation_error);
+            REQUIRE(a.status == BlockPipeline::Outcome::Status::kValid);
+            const auto b = on.pipe->execute(make_tx_block(parent, w, txs, probe.state_root));
+            INFO("on: " << b.validation_error);
+            REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
+            ++number;
+            CHECK(b.state_root == a.state_root);
+            CHECK(on.witness(number) == off.witness(number));
+            CHECK_FALSE(on.witness(number).empty());
+            CHECK(on.state(universe) == off.state(universe));
+            CHECK_FALSE(a.fa.valid);  // the flag off samples nothing
+            CHECK(b.fa.valid);       // the window ran (the fake cgroup dir opened)
+        }
+    };
+
+    RigPair pair{dir.string()};
+    std::mt19937_64 rng{89};
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < pair.signers.size(); ++i)
+        fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
+    pair.run(fund, {});
+    pair.run({}, pair.random_txs(rng, 9));
+    pair.run({}, pair.random_txs(rng, 10));
+
+    // The on pipeline's line carries the eight members, each once.
+    const auto txs = pair.random_txs(rng, 10);
+    const auto parent = pair.on.header(pair.number);
+    const auto probe = pair.on.pipe->execute(make_tx_block(parent, {}, txs, evmc::bytes32{}));
+    REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+    const silkworm::Block block = make_tx_block(parent, {}, txs, probe.state_root);
+    EngineApi api{*pair.on.pipe, *pair.on.db, pair.on.chain};
+    std::string reply, log;
+    {
+        CoutCapture capture;
+        reply = api.handle(new_payload_request(block).dump());
+        log = capture.text();
+    }
+    INFO("reply " << reply << "\nlog " << log);
+    REQUIRE(nlohmann::json::parse(reply)["result"]["status"] == "VALID");
+    std::string line;
+    std::istringstream lines{log};
+    for (std::string l; std::getline(lines, l);) {
+        if (l.find("\"newPayload\":\"VALID\"") != std::string::npos) line = l;
+    }
+    REQUIRE_FALSE(line.empty());
+    const auto j = nlohmann::ordered_json::parse(line.substr(line.find('{')));
+    REQUIRE(j.contains("fa"));
+    for (const auto& k : {"rq_us", "rios", "rmib", "off_us_per_fault", "kib_per_fault", "steal", "scan", "psi_some_us",
+                           "dev"}) {
+        CAPTURE(k);
+        CHECK(j["fa"].contains(k));
+    }
+    CHECK(j["fa"].size() == 9);
+    for (const auto& k : {"r", "r_us", "w_mib", "flush", "ep"}) {
+        CAPTURE(k);
+        CHECK(j["fa"]["dev"].contains(k));
+    }
+    CHECK(j["fa"]["dev"].size() == 5);
+    fs::remove_all(dir);
+}
+
+TEST_CASE("fa meter: a fallback block's window is the whole outer execute, its re-run included",
+          "[node][pipeline][meter][fa]") {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("z6m_fa_fallback_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const auto put = [&](const char* name, const std::string& body) { std::ofstream{dir / name} << body; };
+    put("memory.stat", "pgsteal 0\npgscan 0\n");
+    put("memory.pressure", "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n");
+    put("io.stat", "259:0 rbytes=0 wbytes=0 rios=0 wios=0\n");
+    put("dev_stat", "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
+
+    TxPair pair{kAmple, /*with_pool=*/false};
+    pair.cached.hooks.fa_dir = dir.string();          // the fake cgroup; opened once, by the first metered block
+    pair.cached.hooks.fa_dev_stat = (dir / "dev_stat").string();  // the fake store device, read the same way
+    std::mt19937_64 rng{101};
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < pair.signers.size(); ++i)
+        fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
+    pair.run(fund, {});  // block 2: the fake cgroup and device open here; no fallback
+    // No reads in its window: no mean await, so the episode label is 0 (the r=0 guard).
+    CHECK(pair.last.fa.dev);
+    CHECK(pair.last.fa.dev_r == 0);
+    CHECK(pair.last.fa.dev_r_us == 0);
+    CHECK_FALSE(pair.last.fa.dev_ep);
+    pair.cached.hooks.reuse_fallback_every = 3;  // block 3 falls back: its re-run runs inside the outer execute
+
+    const auto txs = pair.random_txs(rng, 8);
+    const auto parent = pair.plain.header(pair.number);
+    const auto probe = pair.plain.pipe->execute(make_tx_block(parent, {}, txs, evmc::bytes32{}));
+    REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+    // A write from the first run, before its re-run: the outer window's start is the only
+    // reading before it, so the block's delta must carry it -- a window restarted at the
+    // re-run's start would miss it.
+    std::atomic<bool> bumped{false};
+    pair.cached.spec_run_probe = [&](uint32_t) {
+        if (bumped.exchange(true)) return;
+        put("memory.stat", "pgsteal 500\npgscan 700\n");
+        // Four reads at 2 ms each (8 ms), 1 MiB written, two flushes taking 7 ms together: an episode.
+        put("dev_stat", "4 0 64 8 2 0 2048 0 0 0 0 0 0 0 0 2 7\n");
+    };
+    const auto b = pair.cached.pipe->execute(make_tx_block(parent, {}, txs, probe.state_root));
+    INFO("block " << parent.number + 1 << ": " << b.validation_error);
+    REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
+    CHECK(b.reuse_fallback);
+    CHECK(bumped.load());
+    CHECK(b.fa.valid);
+    CHECK(b.fa.steal == 500);
+    CHECK(b.fa.scan == 700);
+    CHECK(b.fa.dev);
+    CHECK(b.fa.dev_r == 4);
+    CHECK(b.fa.dev_r_us == 2000);   // 8 ms x 1000 / 4 reads: over the 1500 us default
+    CHECK(b.fa.dev_w_mib == 1);
+    CHECK(b.fa.dev_flush == 3);     // 7 ms / 2 flushes
+    CHECK(b.fa.dev_ep);
+    fs::remove_all(dir);
 }
 
 TEST_CASE("poolsplit: the block's transactions and their spec-run figures split by the pool's warmed marks",

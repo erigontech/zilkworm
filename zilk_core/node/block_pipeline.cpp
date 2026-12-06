@@ -94,6 +94,51 @@ class FaultProbe {
     std::chrono::steady_clock::duration spent_{};
 };
 
+//! --log-detail's fa window (plan 4 item 7, plan 5 idea 0): the cgroup and store-device readings
+//! at execute()'s entry and exit, the worker pools' schedstat at its exit. Nothing with the flag off;
+//! a fallback re-run's nested window is not metered, so the block's figures are the outermost
+//! execute()'s.
+struct FaWindow {
+    FaMeter& m;
+    Outcome::FaultAttrib& fa;
+    std::vector<int> tids;
+    const bool on;
+    bool metered{false};
+    uint32_t episode_us{0};
+    FaWindow(FaMeter& m_, Outcome::FaultAttrib& fa_, bool on_, const std::string& dir, const std::string& dev_stat,
+             const std::string& store_path, uint32_t episode_us_, std::vector<int> t)
+        : m(m_), fa(fa_), tids(std::move(t)), on(on_), episode_us(episode_us_) {
+        if (!on) return;
+        metered = m.enter();
+        if (!metered) return;
+        m.open(dir);
+        if (!dev_stat.empty()) m.open_dev_stat(dev_stat);  // tests' fake stat file
+        else m.open_dev(store_path);                        // the store device, from st_dev
+        m.start();
+    }
+    ~FaWindow() {
+        if (!on) return;
+        if (metered) {
+            const FaDeltas d = m.finish(tids);
+            fa.valid = true;
+            fa.cgroup = m.open_();  // no cgroup file opened: the cgroup members stay off the line
+            fa.dev = m.dev_open_();  // no /sys/dev/block entry: the dev members stay off the line
+            fa.rq_us = d.rq_us;
+            fa.rios = d.rios;
+            fa.rbytes = d.rbytes;
+            fa.steal = d.steal;
+            fa.scan = d.scan;
+            fa.psi_some_us = d.psi_some_us;
+            fa.dev_r = d.dev_r;
+            fa.dev_r_us = d.dev_r_us;
+            fa.dev_w_mib = d.dev_w_mib;
+            fa.dev_flush = d.dev_flush;
+            fa.dev_ep = d.dev_r_us >= episode_us;
+        }
+        m.leave();
+    }
+};
+
 //! What the serial pass's meter reads of the serial state's backend (SerialStats::probe): the reads that reached it,
 //! and how long they took. DbHostBackend counts them already, and times each (the "db_*" figures), on the one thread
 //! that executes the serial pass; the meter takes the difference between two samples.
@@ -1186,6 +1231,15 @@ BlockPlan BlockPipeline::plan_block(const Config& cfg, bool catchup, bool batch_
     return p;
 }
 
+std::vector<int> BlockPipeline::fa_tids() const {
+    // The pool runs the speculation, the prefetch and the warming: the block's worker threads.
+    std::vector<int> v;
+    if (pool_threads_ != nullptr)
+        for (const int t : pool_threads_->tids())
+            if (t > 0) v.push_back(t);
+    return v;
+}
+
 BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, bool catchup,
                                               const std::vector<uint8_t>* pool_stamped,
                                               const std::vector<uint8_t>* pool_warmed) {
@@ -1208,6 +1262,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             }
         }
     } certain_stop{certain_.get(), block.header.number, &certain_finished, &out};
+    // --log-detail's fa meter: cgroup and store-device start/end readings and the worker pools' schedstat.
+    FaWindow fa_window{fa_meter_, out.fa, cfg_.log_detail,
+                       cfg_.test_hooks != nullptr ? cfg_.test_hooks->fa_dir : std::string{},
+                       cfg_.test_hooks != nullptr ? cfg_.test_hooks->fa_dev_stat : std::string{},
+                       cfg_.log_detail ? db_.path().string() : std::string{},
+                       cfg_.fa_episode_us,
+                       cfg_.log_detail ? fa_tids() : std::vector<int>{}};
     // execute()'s exit after TotalUs: t_exit0 = TotalUs done, t_exit1 = the stats dtors done (EnginePin reads it).
     std::chrono::steady_clock::time_point t_exit0{}, t_exit1{};
     if (reaper_) out.us.reap = reaper_->last_us();

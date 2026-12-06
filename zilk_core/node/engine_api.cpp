@@ -817,6 +817,36 @@ std::string refault_json(const BlockPipeline::Outcome& out) {
            ",\"run_delay_us\":" + std::to_string(r.run_delay_us) + "}";
 }
 
+std::string fa_json(const BlockPipeline::Outcome& out) {
+    // --log-detail (plan 4 item 7, plan 5 idea 0): what the block's faults held. rq_us: the worker
+    // pools' run-queue wait; off_us_per_fault: the block's reading threads' off-CPU time (tclass's
+    // spec+respec+race+warm+fold, the engine's own wait excluded) over the process's major faults
+    // -- concurrent and dependent off-CPU overlap, so an upper-ish aggregate, not one fault's
+    // hold time. The cgroup members (rios/rmib, kib_per_fault, steal/scan, psi_some_us) print only
+    // when a cgroup file opened; dev (the store device's stat deltas) only when its stat file
+    // opened: r/r_us reads and mean read await us, w_mib sectors written, flush mean ms per
+    // flush, ep 1 when r_us is at or over --fa-episode-us. Glossary: docs/host-exec/valid-line.md.
+    const auto& f = out.fa;
+    if (!f.valid) return {};
+    const uint64_t off_us = uint64_t{out.attrib.spec_off_us} + out.attrib.respec_off_us + out.attrib.race_off_us +
+                            out.attrib.warm_off_us + out.attrib.fold_off_us;
+    const uint64_t mf = out.majflt.total;
+    std::string s = ",\"fa\":{\"rq_us\":" + std::to_string(f.rq_us) +
+                    ",\"off_us_per_fault\":" + std::to_string(mf != 0 ? off_us / mf : 0);
+    if (f.cgroup) {
+        constexpr uint64_t kMiB = uint64_t{1} << 20;
+        s += ",\"rios\":" + std::to_string(f.rios) + ",\"rmib\":" + std::to_string((f.rbytes + kMiB / 2) / kMiB) +
+             ",\"kib_per_fault\":" + std::to_string(mf != 0 ? f.rbytes / mf / 1024 : 0) +
+             ",\"steal\":" + std::to_string(f.steal) + ",\"scan\":" + std::to_string(f.scan) +
+             ",\"psi_some_us\":" + std::to_string(f.psi_some_us);
+    }
+    if (f.dev)
+        s += ",\"dev\":{\"r\":" + std::to_string(f.dev_r) + ",\"r_us\":" + std::to_string(f.dev_r_us) +
+             ",\"w_mib\":" + std::to_string(f.dev_w_mib) + ",\"flush\":" + std::to_string(f.dev_flush) +
+             ",\"ep\":" + (f.dev_ep ? "1" : "0") + "}";
+    return s + "}";
+}
+
 std::string mem_json(const BlockPipeline::Outcome& out) {
     // --log-detail: the container's absolute memory levels (MiB) and memory.events deltas.
     const auto& m = out.mem;
@@ -1414,7 +1444,8 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 // (the engine's db waits in exec + the awaited runs' db share),
                                 // "poolsplit" the block's transactions and their runs split
                                 // by the pool's pre-execution, "refault" the container's own cgroup
-                                // deltas over the block, "mem" its absolute levels (glossary: docs/host-exec/valid-line.md).
+                                // deltas over the block, "mem" its absolute levels, "fa" what the
+                                // block's faults held (glossary: docs/host-exec/valid-line.md).
                                 (detail ? ",\"cp_cold_us\":" +
                                               std::to_string(static_cast<uint64_t>(job.out.us.db_account) + job.out.us.db_slot +
                                                              job.out.us.db_code + job.out.race_tx.db_us)
@@ -1428,6 +1459,7 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 (detail ? poolfill_json(job.out) : std::string{}) +
                                 (detail && job.out.refault.valid ? refault_json(job.out) : std::string{}) +
                                 (detail && job.out.mem.valid ? mem_json(job.out) : std::string{}) +
+                                (detail ? fa_json(job.out) : std::string{}) +
                                 // the hot-contract and warm-record tallies, "" with their flags off;
                                 // the fill's only under --log-detail (--fill-warm)
                                 pipe_.hotwarm_json() + pipe_.warmrec_json() +

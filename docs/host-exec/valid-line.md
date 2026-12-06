@@ -686,13 +686,51 @@ head-following run; do not sum these per block.
 | `pgmajfault` | the cgroup's major faults over the block (all threads', `majflt.total` included) |
 | `io_some_us` | the `some` stall microseconds of `io.pressure` over the block |
 | `io_full_us` | the `full` stall microseconds of `io.pressure` -- all non-idle threads were stalled at once |
-| `mem_some_us` / `mem_full_us` | the `some` / `full` stall microseconds of `memory.pressure` -- the cgroup's own reclaim stalls (v2 files: 0 on a v1 host). Always 0 before plan 4 (the delta was never assigned) |
+| `mem_some_us` / `mem_full_us` | the `some` / `full` stall microseconds of `memory.pressure` -- the cgroup's own task stalls under memory pressure (v2 files: 0 on a v1 host). Always 0 before plan 4 (the delta was never assigned); after it, near 0 on a container capped with `memory.max` only: page-cache reclaim shows in `pgsteal`/`pgscan`, not here |
 | `rios` / `rbytes` | `io.stat` reads and read bytes, summed over devices |
 | `run_delay_us` | schedstat run-queue wait (`/proc/self/task/<tid>/schedstat` field 2) summed over the engine thread and the pool + respec workers; the same block-to-block window |
 
 Nothing when a file cannot be read (no cgroup, no `io.pressure` leaves
 `io_some_us` 0), and nothing on the first block: no previous reading to
 delta against.
+
+## fa (detail)
+
+Behind `--log-detail` (plan 4 item 7, plan 5 idea 0): what the block's faults held. The
+cgroup files (`memory.stat`, `memory.pressure`, `io.stat`) are opened once and
+pread at the outermost `execute()`'s start and end -- a fallback re-run inside
+it stays in the same window -- so the deltas are the block's own; the
+worker pools' schedstat is read once per block and deltaed against the previous
+block's reading. The directory resolves as `/proc/self/cgroup`'s path under
+`/sys/fs/cgroup`, else the v1 memory controller; with neither, the cgroup
+members are absent (never the host root). The `dev` object reads the store
+device's `/sys/dev/block/<maj:min>/stat` (`proc_diskstats(5)`) at the same two
+moments; the device comes from the store file's `st_dev`, and a partition
+resolves to its parent disk (partitions report no flush counters). Where
+`/sys/dev/block` is absent (some containers, tmpfs), `dev` is absent, never an
+error. Absent with the flag off; `rq_us` is 0 on the first block and on a block
+whose worker set changed (no previous reading; the new set's reading seeds the
+next block's delta).
+
+| member | meaning |
+|---|---|
+| `rq_us` | the block's worker-pool threads' run-queue wait: schedstat field 2 summed over the one pool (speculation, prefetch and the warming share it), deltaed per thread across the block |
+| `rios` / `rmib` | the cgroup's `io.stat` read I/O operations and read bytes, MiB (all devices) |
+| `off_us_per_fault` | the block's reading threads' off-CPU time (`tclass`'s spec+respec+race+warm+fold, the engine's own wait excluded) over `majflt.total`; the waits overlap (concurrent and dependent), so an upper-ish aggregate, not one fault's hold time |
+| `kib_per_fault` | the cgroup's `io.stat` read bytes over `majflt.total` -- the read amplification behind one fault |
+| `steal` / `scan` | `memory.stat` `pgsteal` / `pgscan` deltas, pages reclaimed |
+| `psi_some_us` | the `memory.pressure` `some` stall delta: task stalls (allocation throttling), not page-cache eviction |
+| `dev` | the store device's stat deltas over the block (below) |
+
+`dev` object:
+
+| member | meaning |
+|---|---|
+| `r` | reads completed |
+| `r_us` | mean read await: ms spent reading x 1000 / reads, microseconds; 0 without reads |
+| `w_mib` | sectors written x 512, MiB |
+| `flush` | mean flush time per flush request, milliseconds; 0 without flushes |
+| `ep` | 1 when `r_us` >= `--fa-episode-us` (default 1500), else 0: plan 5's episode label |
 
 ## mem (detail)
 

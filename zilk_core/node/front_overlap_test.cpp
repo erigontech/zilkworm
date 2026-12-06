@@ -1467,10 +1467,11 @@ TEST_CASE("--payload-scan random: both arms answer the same bytes, and the VALID
         CHECK(r_rand == r_plain);
         REQUIRE_FALSE(line_on.empty());
         REQUIRE_FALSE(line_rand.empty());
-        CHECK(line_on.find("\"scan\":1") != std::string::npos);
+        // The top-level "scan" flag is followed by "io_stall"; the fa object carries a "scan" of its own.
+        CHECK(line_on.find("\"scan\":1,\"io_stall\"") != std::string::npos);
         const bool arm = payload_scan_arm(k);  // the k-th newPayload request of the node
-        CHECK(line_rand.find(arm ? "\"scan\":1" : "\"scan\":0") != std::string::npos);
-        CHECK(line_rand.find(arm ? "\"scan\":0" : "\"scan\":1") == std::string::npos);
+        CHECK(line_rand.find(arm ? "\"scan\":1,\"io_stall\"" : "\"scan\":0,\"io_stall\"") != std::string::npos);
+        CHECK(line_rand.find(arm ? "\"scan\":0,\"io_stall\"" : "\"scan\":1,\"io_stall\"") == std::string::npos);
         (arm ? drawn_scan : drawn_parse)++;
         CHECK(plain.head_state() == scan_rand.head_state());
     }

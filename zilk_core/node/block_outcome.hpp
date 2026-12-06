@@ -368,6 +368,22 @@ struct Outcome {
         //! io.stat reads and bytes (all devices); schedstat run delay summed over the engine + worker threads.
         int64_t rios{0}, rbytes{0}, run_delay_us{0};
     } refault;
+    //! --log-detail (plan 4 item 7, plan 5 idea 0): what the block's faults held. The worker pool's
+    //! run-queue wait (schedstat) and, over the block, the cgroup's io.stat reads, memory.stat
+    //! reclaim and memory.pressure "some" stall time, and the store device's disk statistics.
+    //! valid with the flag on once the outermost execute()'s window ran; cgroup/dev mark whether
+    //! those files opened at all (the line prints their members only then). dev_ep is dev_r_us
+    //! at or over Config::fa_episode_us. Glossary: docs/host-exec/valid-line.md.
+    struct FaultAttrib {
+        bool valid{false};
+        bool cgroup{false};
+        bool dev{false};
+        uint64_t rq_us{0};
+        uint64_t rios{0}, rbytes{0};
+        uint64_t steal{0}, scan{0}, psi_some_us{0};
+        uint64_t dev_r{0}, dev_r_us{0}, dev_w_mib{0}, dev_flush{0};
+        bool dev_ep{false};
+    } fa;
     //! --log-detail (M2): the flat-cache misses whose lookup found no row -- the reads an
     //! absence filter (plan item 5) would skip -- split by who read: `engine` the engine
     //! thread's backend (the serial pass's and the check's), `awaited` the awaited workers'

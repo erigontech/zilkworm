@@ -1261,4 +1261,52 @@ TEST_CASE("Plan 4's VALID-line members: parts clocks, coldmiss_static and the re
     CHECK(rf["refault"]["rios"] == 6);
     CHECK(rf["refault"]["rbytes"] == 7);
     CHECK(rf["refault"]["run_delay_us"] == 8);
+
+    // Plan 4 item 7's fa meter: the eight members with a cgroup, the two without one; the ratio
+    // from the block's reading threads' off-CPU time, the engine's own wait excluded.
+    CHECK(fa_json(out).empty());  // !valid: nothing on the line
+    out.fa.valid = true;
+    out.fa.cgroup = true;
+    out.fa.rq_us = 9;
+    out.fa.rios = 10;
+    out.fa.rbytes = uint64_t{3} << 20;
+    out.fa.steal = 11;
+    out.fa.scan = 12;
+    out.fa.psi_some_us = 13;
+    out.attrib.spec_off_us = 100;
+    out.attrib.engine_off_us = 20;
+    out.majflt.total = 4;
+    const json fa = json::parse("{" + fa_json(out).substr(1) + "}");
+    REQUIRE(fa.contains("fa"));
+    CHECK(fa["fa"].size() == 8);
+    CHECK(fa["fa"]["rq_us"] == 9);
+    CHECK(fa["fa"]["rios"] == 10);
+    CHECK(fa["fa"]["rmib"] == 3);
+    CHECK(fa["fa"]["off_us_per_fault"] == 25);   // 100 / 4: the engine's own off-CPU wait excluded
+    CHECK(fa["fa"]["kib_per_fault"] == 768);     // 3 MiB / 4 / 1024
+    CHECK(fa["fa"]["steal"] == 11);
+    CHECK(fa["fa"]["scan"] == 12);
+    CHECK(fa["fa"]["psi_some_us"] == 13);
+    // The store device's stat, plan 5 idea 0: its own object, only when its file opened.
+    out.fa.dev = true;
+    out.fa.dev_r = 7;
+    out.fa.dev_r_us = 2500;
+    out.fa.dev_w_mib = 9;
+    out.fa.dev_flush = 3;
+    out.fa.dev_ep = true;
+    const json dev = json::parse("{" + fa_json(out).substr(1) + "}");
+    CHECK(dev["fa"].size() == 9);   // the eight and dev
+    CHECK(dev["fa"]["dev"].size() == 5);
+    CHECK(dev["fa"]["dev"]["r"] == 7);
+    CHECK(dev["fa"]["dev"]["r_us"] == 2500);
+    CHECK(dev["fa"]["dev"]["w_mib"] == 9);
+    CHECK(dev["fa"]["dev"]["flush"] == 3);
+    CHECK(dev["fa"]["dev"]["ep"] == 1);
+    // No cgroup and no device stat file: both groups are absent, not zero.
+    out.fa.cgroup = false;
+    out.fa.dev = false;
+    const json bare = json::parse("{" + fa_json(out).substr(1) + "}");
+    CHECK(bare["fa"].size() == 2);
+    CHECK(bare["fa"]["rq_us"] == 9);
+    CHECK(bare["fa"]["off_us_per_fault"] == 25);
 }
