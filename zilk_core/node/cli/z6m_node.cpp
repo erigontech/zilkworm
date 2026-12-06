@@ -574,6 +574,14 @@ void usage() {
         "                         (default off; needs --early-storage-fold). random: per block\n"
         "                         (a hash of its number). VALID line: fold_parts 0/1,\n"
         "                         fold_parts_n, fold_parts_engine\n"
+        "  --fold-warm <on|off|random>\n"
+        "                         the trie-path prefetch leaves an account's written slots out\n"
+        "                         only once its early fold has read them (the fold done, every\n"
+        "                         part of --fold-parts too); a fold started but not done has its\n"
+        "                         slots warmed like any other account's, 32 wide (default off;\n"
+        "                         needs --early-storage-fold and --prefetch-threads > 1). random:\n"
+        "                         per block (a hash of its number). VALID line: fold_warm 0/1,\n"
+        "                         us.parts fold_warm_slots\n"
         "  --rebase-acct <on|off|random>\n"
         "                         keep the account path's DB-answered probes in flat per-block\n"
         "                         stores (one allocation per doubling) instead of the nested\n"
@@ -1051,6 +1059,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool early_storage_fold = node_defaults::kEarlyStorageFold;     // --early-storage-fold: storage folds start under the serial pass
     bool early_fold_given = false;
     bool fold_parts = false, fold_parts_random = false, fold_parts_given = false;  // --fold-parts
+    bool fold_warm = false, fold_warm_random = false, fold_warm_given = false;    // --fold-warm
     size_t flat_cache_mb = 8192;
     bool flat_cache_mb_given = false;
     bool cache_write_through = false;        // --cache-write-through: rows and nodes in at VALID, not at the commit
@@ -1220,6 +1229,13 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             fold_parts = *k == Knob::On;
             fold_parts_random = *k == Knob::Random;
             fold_parts_given = true;
+        }
+        else if (a == "--fold-warm") {
+            const auto k = parse_knob(next("--fold-warm"), /*allow_random=*/true);
+            if (!k) { std::fprintf(stderr, "--fold-warm: on, off or random\n"); return 2; }
+            fold_warm = *k == Knob::On;
+            fold_warm_random = *k == Knob::Random;
+            fold_warm_given = true;
         }
         else if (a == "--node-cache-mb") {
             // In MiB, and shifted into bytes below: past this the shift wraps.
@@ -1926,6 +1942,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (fold_parts_given && (fold_parts || fold_parts_random) && !early_storage_fold) {
         warn("--fold-parts has no effect without --early-storage-fold");
     }
+    if (fold_warm_given && (fold_warm || fold_warm_random) && !early_storage_fold) {
+        warn("--fold-warm has no effect without --early-storage-fold");
+    }
+    if ((fold_warm || fold_warm_random) && prefetch_threads <= 1) {
+        warn("--fold-warm has no effect with the prefetch off (--prefetch-threads <= 1)");
+    }
     if (spec_scout == BlockPipeline::Config::Scout::kAuto && !log_detail) {
         std::fprintf(stderr, "--spec-scout auto needs --log-detail on (it reads the cold-read histogram)\n");
         return 2;
@@ -2194,6 +2216,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.early_storage_fold = early_storage_fold;
     pc.fold_parts = fold_parts;
     pc.fold_parts_random = fold_parts_random;
+    pc.fold_warm = fold_warm;
+    pc.fold_warm_random = fold_warm_random;
     pc.catchup_commit_batch = catchup_commit_batch;
     // The auto shape is the node's own choice: the bare line's default, an
     // 'auto' on the batch flag, or 'auto' on the mem-gb flag alone (which

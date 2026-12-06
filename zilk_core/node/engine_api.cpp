@@ -1375,6 +1375,8 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                               ",\"fold_parts_n\":" + std::to_string(job.out.us.fold_parts_n) +
                                                               ",\"fold_parts_engine\":" + std::to_string(job.out.us.fold_parts_engine)
                                                         : std::string{}) +
+                                (job.out.fold_warm_arm ? ",\"fold_warm\":" + std::to_string(*job.out.fold_warm_arm ? 1 : 0)
+                                                        : std::string{}) +
                                 (job.out.rebase_acct_arm ? ",\"rebase_acct\":" + std::to_string(*job.out.rebase_acct_arm ? 1 : 0)
                                                          : std::string{}) +
                                 (job.out.certain_arm ? ",\"certain\":" + std::to_string(*job.out.certain_arm ? 1 : 0)
@@ -1617,6 +1619,7 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                            ",\"early_fold_unknown\":" + std::to_string(job.out.us.early_fold_unknown) +
                                            ",\"early_fold_unknown_begin\":" + std::to_string(job.out.us.early_fold_unknown_begin) +
                                            ",\"early_fold_pf_skip\":" + std::to_string(job.out.us.early_fold_pf_skip) +
+                                           ",\"fold_warm_slots\":" + std::to_string(job.out.us.fold_warm_slots) +
                                            ",\"early_fold_awaited\":" + std::to_string(job.out.us.early_fold_awaited) +
                                            ",\"early_fold_await_slots\":" + std::to_string(job.out.us.early_fold_await_slots) +
                                            ",\"early_fold_await_work_us\":" + std::to_string(job.out.us.early_fold_await_work_us) +

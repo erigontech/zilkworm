@@ -275,6 +275,18 @@ bool EarlyFolds::covers(const evmc::address& addr) const noexcept {
     return it != accts_.end() && it->second.task != nullptr && !it->second.dirty;
 }
 
+bool EarlyFolds::fold_done(const evmc::address& addr) const noexcept {
+    const auto it = accts_.find(addr);
+    if (it == accts_.end() || !covers(addr)) return false;
+    const EarlyFoldSet::Task& task = *it->second.task;
+    // parts is written before the split's kDone (release): visible here once the whole is done.
+    if (task.state.load(std::memory_order_acquire) != EarlyFoldSet::kDone) return false;
+    for (const auto* p : task.parts) {
+        if (p->state.load(std::memory_order_acquire) != EarlyFoldSet::kDone) return false;
+    }
+    return true;
+}
+
 void EarlyFolds::end() noexcept {
     if (ended_) return;
     ended_ = true;
