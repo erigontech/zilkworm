@@ -16,6 +16,11 @@
 //
 // Cancellation is the caller's flag (BlockPipeline's spec_cancel): the queue owns no thread; whoever sets it calls wake(), and a waiter
 // that missed it looks again after kBackstop.
+//
+// --warm-yield: set_yield(true) ends the drains at the next path boundary -- the block's prefetch has the drive, and the join before
+// it (pf_join) waits for the warming -- so a worker returns instead of taking another path; the rest of its chunk goes back to the
+// front of the queue, and set_yield(false) leaves whatever nobody took for a later drain. No thread waits on the switch, so no exit
+// path can hang on it.
 
 #pragma once
 
@@ -216,6 +221,32 @@ class WarmQueue {
         cv_.notify_all();
     }
 
+    //! --warm-yield: while on, no drain takes another path. take() says there is nothing more (a worker returns, and the join
+    //! before the prefetch finishes after the path in hand), and drain() puts back the rest of the chunk it holds. Clearing it
+    //! leaves the paths nobody warmed for a later drain. Nothing waits on the switch.
+    void set_yield(bool on) {
+        std::unique_lock lk{mu_};
+        if (on == yield_.load(std::memory_order_relaxed)) return;
+        if (on) {
+            yield_t0_ns_.store(WarmTimes::clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+        } else {
+            yield_jobs_.store(saturate_count(q_.size()), std::memory_order_relaxed);
+        }
+        yield_.store(on, std::memory_order_release);
+        lk.unlock();
+        cv_.notify_all();  // a waiter for paths or a place leaves now, not at the backstop
+    }
+    bool yielding() const noexcept { return yield_.load(std::memory_order_acquire); }
+    //! --warm-yield: us summed over the drains the switch ended (each its time in the way: from the switch, or its own start,
+    //! to its leave), the paths left for a later drain (the queue's when it was cleared), and the paths warmed after the switch
+    //! went on (the reads in flight then).
+    uint32_t yield_us() const noexcept {
+        const int64_t ns = yield_gated_ns_.load(std::memory_order_relaxed);
+        return static_cast<uint32_t>(std::clamp<int64_t>(ns / 1000, 0, UINT32_MAX));
+    }
+    uint32_t yield_jobs() const noexcept { return yield_jobs_.load(std::memory_order_relaxed); }
+    uint32_t yield_bypass() const noexcept { return yield_bypass_.load(std::memory_order_relaxed); }
+
     //! Moves the next chunk of paths into `out`, waiting while there are none and a producer may yet publish, and while `width` threads already
     //! hold a chunk. False: nothing more will come (queue empty and every producer done) or the pass was cancelled.
     //! With a limit, a true return gives the caller a place and `place` (the caller's record of holding one) is written under the same lock that
@@ -239,6 +270,7 @@ class WarmQueue {
         const unsigned lim = limit();
         for (;;) {
             if (cancelled()) return false;
+            if (yield_.load(std::memory_order_relaxed)) return false;  // --warm-yield: nothing more, and nothing waited on
             if (!q_.empty()) {
                 if (lim == 0 || active_ < lim) break;
                 // Paths, but every place is taken. The thread that finishes a chunk keeps its place for the next one; one
@@ -298,6 +330,7 @@ class WarmQueue {
     template <class Warm>
     size_t drain(Warm&& warm, WarmTimes* times = nullptr, ClassMeter* klass = nullptr) {
         size_t n = 0;
+        const int64_t t_drain0_ns = WarmTimes::clock::now().time_since_epoch().count();
         std::vector<PathJob> chunk;
         chunk.reserve(kMaxChunk);
         // The place this thread holds, from the take() that gave it to the next one or the way out. take() writes `held`
@@ -313,13 +346,24 @@ class WarmQueue {
             // --log-detail: one chunk, one warming task (its faults and off-CPU time; nothing
             // sampled when the caller gave no class).
             const TaskMeter tm{klass};
-            for (const PathJob& j : chunk) {
+            for (size_t i = 0; i < chunk.size(); ++i) {
                 if (cancelled()) return n;
+                if (yield_.load(std::memory_order_relaxed)) {
+                    // --warm-yield: the path in hand is done; the rest goes back for a later drain.
+                    defer(chunk, i);
+                    yield_ended(t_drain0_ns);
+                    return n;
+                }
+                const PathJob& j = chunk[i];
                 const auto t0 = WarmTimes::clock::now();
                 n += warm(j);
+                // Started before the switch went on: one of the reads the join before the prefetch waits for.
+                if (yield_.load(std::memory_order_relaxed)) yield_bypass_.fetch_add(1, std::memory_order_relaxed);
                 if (times != nullptr) times->add(t0, WarmTimes::clock::now());
             }
         }
+        // take() said nothing more: when the switch is what ended the drain, its time is the way it was in.
+        if (yield_.load(std::memory_order_relaxed)) yield_ended(t_drain0_ns);
         return n;
     }
 
@@ -346,6 +390,23 @@ class WarmQueue {
   private:
     bool cancelled() const noexcept { return cancel_ != nullptr && cancel_->load(std::memory_order_relaxed); }
 
+    static uint32_t saturate_count(size_t n) noexcept {
+        return static_cast<uint32_t>(std::min<size_t>(n, UINT32_MAX));
+    }
+    //! Puts chunk[from..] back at the front of the queue: a drain the switch ended did not warm them.
+    void defer(const std::vector<PathJob>& chunk, size_t from) {
+        if (from >= chunk.size()) return;
+        std::lock_guard lk{mu_};
+        for (size_t k = chunk.size(); k > from; --k) q_.push_front(chunk[k - 1]);
+    }
+    //! Adds the time the calling drain was in the way of the switch: from the switch (or the drain's start) to now.
+    void yield_ended(int64_t t_drain0_ns) noexcept {
+        const int64_t t_switch = yield_t0_ns_.load(std::memory_order_relaxed);
+        const int64_t now = WarmTimes::clock::now().time_since_epoch().count();
+        const int64_t from = std::max(t_switch, t_drain0_ns);
+        if (now > from) yield_gated_ns_.fetch_add(now - from, std::memory_order_relaxed);
+    }
+
     const unsigned producers_;
     const unsigned drainers_;
     const std::atomic<bool>* const cancel_;
@@ -360,6 +421,13 @@ class WarmQueue {
     unsigned waiting_{0};
     unsigned active_{0};  //!< threads that hold a chunk (counted only while a width is on)
     size_t taken_{0};
+    //! --warm-yield, all relaxed: the switch, when it went on, the drains' time in its way, the paths it left, the paths
+    //! warmed after it went on.
+    std::atomic<bool> yield_{false};
+    std::atomic<int64_t> yield_t0_ns_{0};
+    std::atomic<int64_t> yield_gated_ns_{0};
+    std::atomic<uint32_t> yield_jobs_{0};
+    std::atomic<uint32_t> yield_bypass_{0};
 };
 
 }  // namespace zilkworm::host::prefetch

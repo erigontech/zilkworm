@@ -131,6 +131,9 @@ struct Outcome {
         //! in none of the sums. Glossary: docs/host-exec/valid-line.md.
         uint32_t warm_jobs{0}, warm_distinct{0}, warm_done{0}, warm_threads{0};
         uint32_t warm_max{0}, warm_mean{0}, warm_span{0}, warm_tail{0}, warm_width{0}, warm_peak{0};
+        //! --warm-yield: the drains' time in the switch's way, the paths it left unwarmed, and the paths warmed after
+        //! it went on (the reads in flight). 0 with the flag off.
+        uint32_t warm_yield_us{0}, warm_yield_jobs{0}, warm_yield_bypass{0};
         //! The re-speculation of the transactions the serial pass would find stale
         //! (Config::respec, respec.hpp), in none of the sums.
         //! Glossary: docs/host-exec/valid-line.md.
@@ -443,6 +446,8 @@ struct Outcome {
     std::optional<bool> fold_parts_arm;
     //! The block's --fold-warm arm when the flag is on or random and the early folds ran; unset otherwise.
     std::optional<bool> fold_warm_arm;
+    //! The block's --warm-yield arm when the flag is on or random and the warming ran; unset otherwise.
+    std::optional<bool> warm_yield_arm;
     //! The block's --rebase-acct arm when the flag is on or random; unset otherwise.
     std::optional<bool> rebase_acct_arm;
     //! The block's --p4-certain arm when the flag is on or random and a front pass ran; unset otherwise.

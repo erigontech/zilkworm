@@ -549,6 +549,12 @@ class BlockPipeline {
         //! (every part too); a started-but-not-done fold's slots are warmed like any other account's. Random: per
         //! block, VALID line fold_warm, meter us.parts fold_warm_slots. Needs --early-storage-fold and the prefetch.
         bool fold_warm{false}, fold_warm_random{false};
+        //! --warm-yield: from the prefetch stage's start until its join (the launcher's) the shared warming takes no new path:
+        //! each warm thread finishes the path in hand and returns, so the payload's prefetch reads are not issued behind warm
+        //! reads on a slow drive; the paths not warmed are counted, not walked (the prefetch walks what the payload needs).
+        //! Random: per block, VALID line warm_yield, meters us.parts warm_yield_us/_jobs/_bypass. Needs shared warming
+        //! (a speculated block) and the prefetch.
+        bool warm_yield{false}, warm_yield_random{false};
         //! How much of the VALID line to print (--log-detail): true, the full line (the
         //! default, and the tests' line); false, the short one -- verdict, block,
         //! arrival/exec, gas, witness bytes, txs, the cache hit/miss and reuse totals,

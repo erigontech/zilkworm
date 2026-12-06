@@ -11,6 +11,9 @@
 //     no path is lost to the order in which it looks at the one and at the other;
 //   - once the stop flag is set no thread begins another path, a thread that waits for paths stops (with a wake-up at
 //     once, without one within the backstop), and nothing runs after the threads have been joined;
+//   - --warm-yield: a switch ends the drains at the path in hand (the rest of the chunk goes back to the queue), a
+//     thread that waits for paths or a place leaves at once, and a later drain, once the switch is cleared, warms what
+//     was left; no drain waits on the switch, so no exit path can hang on it;
 //   - with a width, no more threads than that are inside the warm function at once, every one of them is used, a thread
 //     that goes on from one chunk to the next keeps its place and one that waits for a place holds none, a throw or a
 //     stop gives the place back, and every wake-up a waiter relies on is sent (the tests that say so give the queue a
@@ -41,6 +44,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -288,6 +292,156 @@ TEST_CASE("WarmQueue: after the stop flag no thread begins another path, and not
     CHECK(late.load() <= kThreads);
     CHECK(started.load() < 400);  // all of them would take 400 ms
     CHECK(after_join.load() == 0);
+}
+
+TEST_CASE("WarmQueue: --warm-yield stops a drain at the path in hand, and a later drain warms the rest",
+          "[node][warm][queue][yield]") {
+    WarmQueue q{1, 1, nullptr};
+    q.publish(jobs_of({0, 1, 2, 3, 4, 5, 6, 7}));
+    q.producer_done();
+    std::mutex mu;
+    std::condition_variable cv;
+    bool in_flight = false, release = false;
+    Seen seen;
+    std::thread drainer([&] {
+        q.drain([&](const PathJob& j) {
+            {
+                std::unique_lock lk{mu};
+                in_flight = true;
+                cv.notify_all();
+                cv.wait(lk, [&] { return release; });
+            }
+            seen.add(number_of(j));
+            return size_t{1};
+        });
+    });
+    {
+        std::unique_lock lk{mu};
+        REQUIRE(cv.wait_for(lk, milliseconds{5000}, [&] { return in_flight; }));
+        q.set_yield(true);  // the switch goes on while the path is in flight
+        CHECK(q.yielding());
+        std::this_thread::sleep_for(milliseconds{20});  // the drain is in the switch's way for this long
+        release = true;
+    }
+    cv.notify_all();
+    drainer.join();
+    CHECK(seen.size() == 1);        // the path in hand, and no other
+    CHECK(q.yield_bypass() == 1);   // the one read the join before the prefetch waits for
+    CHECK(q.yield_us() >= 10'000);  // it was in flight while the switch was on
+    CHECK(q.yield_jobs() == 0);     // the paths left are counted when the switch is cleared
+    q.set_yield(false);
+    CHECK(q.yield_jobs() == 7);  // the rest of the chunk and the queue's
+    CHECK(q.drain([&](const PathJob& j) {
+        seen.add(number_of(j));
+        return size_t{1};
+    }) == 7);
+    CHECK(seen.sorted() == std::vector<uint64_t>{0, 1, 2, 3, 4, 5, 6, 7});
+}
+
+TEST_CASE("WarmQueue: --warm-yield ends a wait for paths at once, and a drain with it on takes nothing",
+          "[node][warm][queue][yield]") {
+    WarmQueue q{1, 1, nullptr, /*width=*/0, std::chrono::seconds{5}};  // a lost wake-up would wait the backstop out
+    std::atomic<bool> returned{false};
+    Seen seen;
+    std::thread drainer([&] {
+        q.drain([&](const PathJob& j) {
+            seen.add(number_of(j));
+            return size_t{1};
+        });
+        returned.store(true);
+    });
+    std::this_thread::sleep_for(milliseconds{30});  // it waits for paths
+    REQUIRE_FALSE(returned.load());
+    const auto t0 = Clock::now();
+    q.set_yield(true);
+    drainer.join();
+    const auto waited = std::chrono::duration_cast<milliseconds>(Clock::now() - t0);
+    CHECK(returned.load());
+    CHECK(waited < milliseconds{1500});
+    CHECK(seen.size() == 0);
+    q.publish(jobs_of({0, 1}));
+    CHECK(q.drain([&](const PathJob& j) {
+        seen.add(number_of(j));
+        return size_t{1};
+    }) == 0);  // the switch: nothing taken, nothing waited for
+    CHECK(seen.size() == 0);
+    q.producer_done();
+    q.set_yield(false);
+    CHECK(q.yield_jobs() == 2);
+    CHECK(q.drain([&](const PathJob& j) {
+        seen.add(number_of(j));
+        return size_t{1};
+    }) == 2);
+    CHECK(seen.sorted() == std::vector<uint64_t>{0, 1});
+}
+
+TEST_CASE("WarmQueue: --warm-yield ends a wait for a place, while the thread that holds it finishes its path",
+          "[node][warm][queue][yield]") {
+    WarmQueue q{1, 2, nullptr, /*width=*/1, std::chrono::seconds{5}};
+    q.publish(jobs_of({0, 1, 2, 3}));
+    q.producer_done();
+    std::mutex mu;
+    std::condition_variable cv;
+    bool in_flight = false, release = false;
+    std::atomic<unsigned> started{0};
+    std::thread holder([&] {
+        q.drain([&](const PathJob&) {
+            started.fetch_add(1);
+            std::unique_lock lk{mu};
+            in_flight = true;
+            cv.notify_all();
+            cv.wait(lk, [&] { return release; });
+            return size_t{1};
+        });
+    });
+    {
+        std::unique_lock lk{mu};
+        REQUIRE(cv.wait_for(lk, milliseconds{5000}, [&] { return in_flight; }));
+    }
+    std::thread waiter([&] {
+        q.drain([&](const PathJob&) {
+            started.fetch_add(1);
+            return size_t{1};
+        });
+    });
+    std::this_thread::sleep_for(milliseconds{50});  // it waits for the one place
+    CHECK(started.load() == 1);
+    q.set_yield(true);
+    waiter.join();  // the switch reaches it: it leaves instead of waiting for the place
+    {
+        std::lock_guard lk{mu};
+        release = true;
+    }
+    cv.notify_all();
+    holder.join();
+    CHECK(started.load() == 1);  // the path in hand, and no other
+    CHECK(q.yield_bypass() == 1);
+}
+
+TEST_CASE("WarmQueue: the stop flag releases a thread that waits under --warm-yield, and one joined after it",
+          "[node][warm][queue][yield][cancel]") {
+    std::atomic<bool> cancel{false};
+    WarmQueue q{1, 2, &cancel, /*width=*/0, std::chrono::seconds{5}};
+    std::atomic<unsigned> returned{0};
+    Seen seen;
+    auto warm = [&](const PathJob& j) {
+        seen.add(number_of(j));
+        return size_t{1};
+    };
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 2; ++i) {
+        threads.emplace_back([&] {
+            q.drain(warm);
+            returned.fetch_add(1);
+        });
+    }
+    std::this_thread::sleep_for(milliseconds{30});  // both wait for paths
+    q.set_yield(true);                              // the switch alone would end them
+    REQUIRE(eventually([&] { return returned.load() == 2; }, milliseconds{1500}));
+    cancel.store(true);  // and the stop flag is what an exit path sets
+    q.wake();
+    for (auto& t : threads) t.join();
+    CHECK(seen.size() == 0);
 }
 
 TEST_CASE("WarmQueue: no path is lost, however the producers and the threads that drain interleave",
@@ -1027,7 +1181,8 @@ struct Rig {
     //! `width` (if not negative): Config::warm_width; otherwise the node's default.
     //! `rounds_asked` (when not 4): Config::pool_prewarm_threads, to ask the reader budget for more than it holds.
     Rig(const char* tag, unsigned workers, uint32_t max_readers = 0, unsigned reuse = 2, int width = -1,
-        bool skip_warmed = false, unsigned rounds_asked = 4, bool hash_nodes = true, bool rwo = false)
+        bool skip_warmed = false, unsigned rounds_asked = 4, bool hash_nodes = true, bool rwo = false,
+        const std::function<void(BlockPipeline::Config&)>& tune = {})
         : tmp{tag} {
         tmp.hash_nodes = hash_nodes;
         db = tmp.open(max_readers);
@@ -1051,6 +1206,7 @@ struct Rig {
         pc.witness_defer = rwo;  // --root-writes-only needs the deferred witness
         pc.root_writes_only = rwo;
         if (width >= 0) pc.warm_width = static_cast<unsigned>(width);
+        if (tune) tune(pc);
         width_asked = pc.warm_width;
         pc.test_hooks = &hooks;
         hooks.warm_probe_for_test = [p = probe](const PathJob& j) { p->hit(j); };
@@ -2045,7 +2201,8 @@ TEST_CASE("The VALID line carries the warming's figures after the older parts, a
     // serial pass's meter (the "respec_*" and "ser_*" members, which end "parts": flat_cache_test.cpp).
     const std::vector<std::string> warm{"warm_jobs",  "warm_distinct", "warm_done", "warm_threads",
                                         "warm_max",   "warm_mean",     "warm_span", "warm_tail",
-                                        "warm_width", "warm_peak"};
+                                        "warm_width", "warm_peak",     "warm_yield_us", "warm_yield_jobs",
+                                        "warm_yield_bypass"};
     const auto at = std::find(parts.begin(), parts.end(), "warm_jobs");
     REQUIRE(at != parts.end());
     CHECK(std::vector<std::string>(at, at + static_cast<std::ptrdiff_t>(warm.size())) == warm);
@@ -2128,6 +2285,131 @@ TEST_CASE("BlockPipeline: a worker with many slow paths does not set how long th
     const uint32_t heavy_wait = static_cast<uint32_t>(kHeavy) * static_cast<uint32_t>(kSlowUs);
     CHECK(median(0, tail) * 4 < heavy_wait);
     CHECK(median(0, join) * 4 < heavy_wait);
+}
+
+TEST_CASE("BlockPipeline with --warm-yield: the join does not wait out the warming, and the blocks are the same",
+          "[node][warm][pipeline][prefetch][yield]") {
+    // A width of one, and every path a slow read: without the switch the join waits for the warming's whole tail, one
+    // path at a time; with it, for the path in hand. The serial pass is done long before such a warming is.
+    const unsigned workers = 8;
+    const int kSlowUs = 3000;
+    Rig plain{"wy_plain", workers, 0, 2, /*width=*/1};
+    Rig yielded{"wy_yield", workers, 0, 2, /*width=*/1, false, 4, true, false, [](BlockPipeline::Config& pc) {
+                   pc.warm_yield = true;
+               }};
+    std::vector<Signer> signers;
+    for (uint64_t i = 1; i <= 6; ++i) signers.emplace_back(i);
+    std::vector<uint64_t> nonces(signers.size(), 0);
+    std::vector<evmc::address> universe;
+    uint64_t number = 1;
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < signers.size(); ++i) fund.push_back({i, 1000 + i, signers[i].address, 1'000'000'000});
+    auto parent = plain.header(number);
+    REQUIRE(parent == yielded.header(number));
+    const auto fp = plain.run(make_tx_block(parent, fund, {}, evmc::bytes32{}));
+    REQUIRE(fp.status == Status::kInvalid);
+    const auto fb = plain.run(make_tx_block(parent, fund, {}, fp.state_root));
+    REQUIRE(fb.status == Status::kValid);
+    auto yb = yielded.run(make_tx_block(parent, fund, {}, fp.state_root));
+    REQUIRE(yb.status == Status::kValid);
+    ++number;
+    uint32_t plain_join = 0, yield_join = 0;
+    size_t paths = 0;
+    for (int blk = 0; blk < 3; ++blk) {
+        std::vector<silkworm::Transaction> txs;
+        for (int k = 0; k < 24; ++k) {
+            const size_t s = static_cast<size_t>(k) % signers.size();
+            const evmc::address fresh = addr(300000 + static_cast<uint64_t>(blk) * 100 + static_cast<uint64_t>(k));
+            universe.push_back(fresh);
+            txs.push_back(transfer(signers[s], nonces[s]++, fresh, 1));
+        }
+        parent = plain.header(number);
+        REQUIRE(parent == yielded.header(number));
+        plain.probe->delay_us.store(0);  // the probe run learns the root, and takes no slow reads
+        const auto pr = plain.run(make_tx_block(parent, {}, txs, evmc::bytes32{}));
+        plain.probe->delay_us.store(kSlowUs);
+        yielded.probe->delay_us.store(kSlowUs);
+        REQUIRE(pr.status == Status::kInvalid);
+        REQUIRE(pr.validation_error == "state root mismatch");
+        const auto block = make_tx_block(parent, {}, txs, pr.state_root);
+        const auto a = plain.run(block);
+        const auto b = yielded.run(block);
+        INFO("block " << number << ": " << a.validation_error << " / " << b.validation_error);
+        REQUIRE(a.status == Status::kValid);
+        REQUIRE(b.status == Status::kValid);
+        ++number;
+        CHECK(b.state_root == a.state_root);
+        CHECK(b.witness_bytes == a.witness_bytes);
+        CHECK(plain.witness(number) == yielded.witness(number));
+        CHECK(plain.state(universe) == yielded.state(universe));
+        // Off: the switch is never made, and the figures say so.
+        CHECK_FALSE(a.warm_yield_arm.has_value());
+        CHECK(a.us.warm_yield_us == 0);
+        CHECK(a.us.warm_yield_jobs == 0);
+        CHECK(a.us.warm_yield_bypass == 0);
+        CHECK(a.us.warm_done == a.us.warm_distinct);
+        // On: the serial pass is done while the slow warming still has paths queued, so the switch leaves some.
+        CHECK(b.warm_yield_arm == std::optional<bool>{true});
+        CHECK(b.us.warm_distinct == a.us.warm_distinct);
+        CHECK(b.us.warm_yield_jobs > 0);
+        CHECK(b.us.warm_done + b.us.warm_yield_jobs == b.us.warm_distinct);  // warmed or left, never lost
+        CHECK(b.us.warm_yield_bypass <= b.us.warm_threads);  // the reads in flight, one per warm thread at most
+        plain_join += a.us.pf_join;
+        yield_join += b.us.pf_join;
+        paths += a.us.warm_done;
+    }
+    plain.probe->delay_us.store(0);
+    yielded.probe->delay_us.store(0);
+    INFO("pf_join summed over the three blocks: plain " << plain_join << " us, yield " << yield_join << " us");
+    CHECK(paths > 0);
+    CHECK(yield_join * 4 < plain_join);
+}
+
+TEST_CASE("BlockPipeline with --warm-yield: an INVALID and a SYNCING answer while the warming runs never hang",
+          "[node][warm][pipeline][prefetch][yield][cancel]") {
+    Rig rig{"wy_exit", 8, 0, 2, /*width=*/1, false, 4, true, false, [](BlockPipeline::Config& pc) {
+                pc.warm_yield = true;
+            }};
+    std::vector<Signer> signers;
+    for (uint64_t i = 1; i <= 6; ++i) signers.emplace_back(i);
+    std::vector<uint64_t> nonces(signers.size(), 0);
+    uint64_t number = 1;
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < signers.size(); ++i) fund.push_back({i, 1000 + i, signers[i].address, 1'000'000'000});
+    auto parent = rig.header(number);
+    const auto fp = rig.run(make_tx_block(parent, fund, {}, evmc::bytes32{}));
+    REQUIRE(fp.status == Status::kInvalid);
+    REQUIRE(rig.run(make_tx_block(parent, fund, {}, fp.state_root)).status == Status::kValid);
+    ++number;
+    rig.probe->delay_us.store(3000);  // the warming runs long after the serial pass is done
+    // A first transaction on a nonce the sender has not reached: the serial pass rejects the block at once, while the
+    // workers are still warming. Nothing the switch does may hold the answer or the threads.
+    parent = rig.header(number);
+    std::vector<silkworm::Transaction> txs;
+    for (int k = 0; k < 24; ++k) {
+        const size_t s = static_cast<size_t>(k) % signers.size();
+        txs.push_back(transfer(signers[s], nonces[s]++, addr(400000 + static_cast<uint64_t>(k)), 1));
+    }
+    auto bad = txs;
+    bad.insert(bad.begin(), transfer(signers[0], nonces[0] + 5, addr(7), 1));
+    const auto t0 = Clock::now();
+    const auto out = rig.run(make_tx_block(parent, {}, bad, evmc::bytes32{}));
+    const auto took = std::chrono::duration_cast<milliseconds>(Clock::now() - t0);
+    CHECK(out.status == Status::kInvalid);
+    CHECK(out.validation_error != "state root mismatch");  // rejected during the serial pass
+    // (~48 slow paths at a width of one would be ~150 ms; a thread held by the switch would be for ever.)
+    CHECK(took < milliseconds{2000});
+    // The switch was never made on that run: no figure of it.
+    CHECK(out.us.warm_yield_jobs == 0);
+    // A block that does not extend the head: SYNCING, and the pipeline goes on.
+    auto lost = make_tx_block(parent, {}, {}, evmc::bytes32{});
+    lost.header.number += 3;
+    CHECK(rig.pipe->execute(std::move(lost)).status == Status::kSyncing);
+    rig.probe->delay_us.store(0);
+    // The next block is answered on the state the last VALID one left.
+    const auto pr = rig.run(make_tx_block(parent, {}, {}, evmc::bytes32{}));
+    CHECK(pr.status == Status::kInvalid);
+    CHECK(pr.validation_error == "state root mismatch");
 }
 
 TEST_CASE("BlockPipeline: a block answered before its workers are done does not wait for them, or meet them later",
