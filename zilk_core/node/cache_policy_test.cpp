@@ -494,7 +494,7 @@ TEST_CASE("the targeted unwind keeps a big flat cache for modified accounts, dro
     }
     // A modified account (pre-row present) with an unnamed present slot: no sweep, nothing goes.
     const size_t live0 = big.live_entries();
-    const uint64_t wipes0 = big.stats().wipes;
+    const uint64_t big_wipes0 = big.stats().wipes;
     std::vector<UndoRecord> modified;
     UndoRecord um{};
     um.accounts.emplace_back(addr(1), row(10));
@@ -502,7 +502,7 @@ TEST_CASE("the targeted unwind keeps a big flat cache for modified accounts, dro
     modified.push_back(std::move(um));
     big.targeted_unwind(modified, 5, h32(5), 4, h32(4));
     CHECK(big.stats().targeted == 1);
-    CHECK(big.stats().wipes == wipes0);
+    CHECK(big.stats().wipes == big_wipes0);
     CHECK(big.live_entries() == live0);
     {
         const FlatCache::Reader r = big.reader();
