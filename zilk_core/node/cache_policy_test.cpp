@@ -314,7 +314,7 @@ TEST_CASE("FlatCache::targeted_unwind restores the keys the records name and kee
     FlatCache c{1u << 24};
     const uint64_t head_number = 5;
     const auto head_hash = h32(5);
-    const auto a1 = addr(1), a2 = addr(2), a3 = addr(3);
+    const auto a1 = addr(1), a2 = addr(2), a3 = addr(3), a4 = addr(4);
     c.bind(head_number, head_hash);
     const uint64_t clears0 = c.stats().clears;  // bind's own drop of an empty cache
     REQUIRE(c.reader().active());
@@ -328,23 +328,22 @@ TEST_CASE("FlatCache::targeted_unwind restores the keys the records name and kee
         r.fill_storage(a2, word(3), word(333));
         r.fill_storage(a3, word(5), word(555));  // a slot the record says nothing of
         r.fill_storage(a1, word(9), std::nullopt);  // an absence of a named account
+        r.fill_account(a4, row(14));
+        r.fill_storage(a4, word(7), word(777));  // a4 has no pre-row: unwind_to deletes its storage
         r.fill_code(h32(9), body(9, 40));
-        CHECK(c.entries() == 9);
+        CHECK(c.entries() == 11);
     }
     const uint64_t epoch = c.epoch();
 
-    // One block rolled back: a1's row goes back to row(10); its slot 1 to the
-    // zero it was before; its slot 2 to a pre-value; a3 is named with the row
-    // it held before, which the database is restored to. A slot of it the
-    // record names no value for is let go: whether the database still holds it
-    // is not in the record (a deleted account's untouched slots are gone; a
-    // modified account's are not), and a miss asks the database.
+    // One block rolled back: a1's row back to row(10), slot 1 to zero, slot 2 to a pre-value; a3 named with its pre-row
+    // (modified: its unnamed slot is unchanged, kept); a4 created by the block (no pre-row): its unvouched slot goes.
     std::vector<UndoRecord> records;
     UndoRecord u{};
     u.accounts.emplace_back(a1, row(10));
     u.storage.emplace_back(a1, word(1), evmc::bytes32{});
     u.storage.emplace_back(a1, word(2), word(22));
     u.accounts.emplace_back(a3, row(13));
+    u.accounts.emplace_back(a4, std::nullopt);
     records.push_back(std::move(u));
 
     c.targeted_unwind(records, head_number, head_hash, head_number - 1, h32(4));
@@ -361,7 +360,10 @@ TEST_CASE("FlatCache::targeted_unwind restores the keys the records name and kee
         CHECK(r.account(a3, out) == Hit::kPresent);  // named with its pre-row: restored
         CHECK(out == row(13));
         evmc::bytes32 slot3;
-        CHECK(r.storage(a3, word(5), slot3) == Hit::kMiss);  // named without a value: let go
+        CHECK(r.storage(a3, word(5), slot3) == Hit::kPresent);  // modified account, unnamed slot: kept
+        CHECK(slot3 == word(555));
+        CHECK(r.account(a4, out) == Hit::kAbsent);
+        CHECK(r.storage(a4, word(7), slot3) == Hit::kMiss);  // swept
         evmc::bytes32 slot_out;
         CHECK(r.storage(a1, word(1), slot_out) == Hit::kAbsent);
         CHECK(r.storage(a1, word(2), slot_out) == Hit::kPresent);
@@ -376,10 +378,9 @@ TEST_CASE("FlatCache::targeted_unwind restores the keys the records name and kee
         CHECK(r.code(h32(9)) != nullptr);  // code is content-addressed: nothing to unwind
     }
     CHECK(c.stats().clears == clears0);  // nothing was dropped
-    CHECK(c.stats().wipes >= 1);   // the scan the named accounts made
-    // The dead shell a3's unnamed slot left is not a row of any head: what a
-    // dump's walk yields is the live entries only. Three accounts, the four
-    // slots that answer (a1's two named, a1's absence, a2's one), the one body.
+    CHECK(c.stats().wipes >= 1);   // a4's sweep
+    // a4's dead shell is no row of any head: the walk yields live entries only. Four accounts, five slots
+    // (a1's two named and its absence, a2's, a3's), one body.
     size_t walked_accounts = 0, walked_slots = 0, walked_codes = 0;
     CHECK(c.for_each(
         [&](const evmc::address&, bool, const AccountRow&) {
@@ -394,8 +395,9 @@ TEST_CASE("FlatCache::targeted_unwind restores the keys the records name and kee
             ++walked_codes;
             return true;
         }));
-    CHECK(walked_accounts == 3);
-    CHECK(walked_slots == 4);
+    CHECK(walked_accounts == 4);
+    CHECK(walked_slots == 5);
+    CHECK(c.live_entries() == 10);
     CHECK(walked_codes == 1);
     // A further record of the same key, from the block before, wins.
     std::vector<UndoRecord> older;
@@ -414,32 +416,27 @@ TEST_CASE("FlatCache::targeted_unwind restores the keys the records name and kee
     c.targeted_unwind(older, 99, h32(99), 98, h32(98));
     CHECK(c.stats().targeted == 2);
 
-    // A dead shell may not reach the slot registry twice. The block after the
-    // unwind zeroes the emptied slot again -- the write set replays what the
-    // rolled-back block had written -- and a3 holds another slot besides, so
-    // the registry's one count for it is that slot's. A sub for the shell
-    // would have taken the count, and the delete after that would then have
-    // skipped the wipe it gates: the other slot would have survived stale.
+    // A dead shell may not reach the slot registry twice: the next block zeroes a4's shell key again and a4 holds
+    // another slot, whose count is the registry's one. A sub for the shell would take it, and the delete after
+    // would skip the wipe it gates: slot 8 would survive stale.
     {
         const FlatCache::Reader r = c.reader();
-        r.fill_storage(a3, word(6), word(666));
+        r.fill_storage(a4, word(8), word(888));
     }
     BlockWriteSet ws4 = make_ws(head_number - 1, h32(4), h32(3));
-    ws4.storage.emplace_back(a3, word(5), evmc::bytes32{});  // the shell's key, zero again
+    ws4.storage.emplace_back(a4, word(7), evmc::bytes32{});  // the shell's key, zero again
     c.apply(ws4);
     const uint64_t wipes_before = c.stats().wipes;
     BlockWriteSet ws5 = make_ws(head_number, h32(5), h32(4));
-    ws5.accounts.emplace_back(a3, std::nullopt);
+    ws5.accounts.emplace_back(a4, std::nullopt);
     c.apply(ws5);
     CAPTURE(wipes_before, c.stats().wipes);
     {
         const FlatCache::Reader r = c.reader();
         evmc::bytes32 out{};
-        // The wipe leaves the row as an absence (same size, same clock), not
-        // an erased entry.
-        CHECK(r.storage(a3, word(6), out) == Hit::kAbsent);
+        CHECK(r.storage(a4, word(8), out) == Hit::kAbsent);  // wiped to an absence, not erased
         AccountRow out_a{};
-        CHECK(r.account(a3, out_a) == Hit::kAbsent);       // the delete is held
+        CHECK(r.account(a4, out_a) == Hit::kAbsent);       // the delete is held
     }
 }
 
@@ -476,8 +473,8 @@ TEST_CASE("FlatCache::targeted_unwind applies the records of one call head first
     CHECK(slot == word(90));
 }
 
-TEST_CASE("the targeted unwind drops the flat cache whole when its sweep would walk too much, "
-          "and keeps it when nothing needs the walk",
+TEST_CASE("the targeted unwind keeps a big flat cache for modified accounts, drops it whole when a deleted "
+          "account's sweep would walk too much, and keeps it when nothing needs the walk",
           "[node][flatcache][cachepolicy]") {
     // A slot table past the sweep's bound, of accounts the registry holds.
     FlatCache big{size_t{96} << 20};  // the slots' share holds > kUnwindScanMaxSlots rows
@@ -495,16 +492,37 @@ TEST_CASE("the targeted unwind drops the flat cache whole when its sweep would w
         evmc::bytes32 out{};
         REQUIRE(r.storage(addr(1 + 3 % 97), word(3), out) == Hit::kPresent);
     }
+    // A modified account (pre-row present) with an unnamed present slot: no sweep, nothing goes.
+    const size_t live0 = big.live_entries();
+    const uint64_t big_wipes0 = big.stats().wipes;
+    std::vector<UndoRecord> modified;
+    UndoRecord um{};
+    um.accounts.emplace_back(addr(1), row(10));
+    um.storage.emplace_back(addr(1), word(0), word(5));  // named: point-updated
+    modified.push_back(std::move(um));
+    big.targeted_unwind(modified, 5, h32(5), 4, h32(4));
+    CHECK(big.stats().targeted == 1);
+    CHECK(big.stats().wipes == big_wipes0);
+    CHECK(big.live_entries() == live0);
+    {
+        const FlatCache::Reader r = big.reader();
+        evmc::bytes32 out{};
+        CHECK(r.storage(addr(1), word(0), out) == Hit::kPresent);
+        CHECK(out == word(5));
+        CHECK(r.storage(addr(1), word(97), out) == Hit::kPresent);  // unnamed: kept
+        CHECK(out == word(97));
+    }
+    // addr(1) created by the block (no pre-row): its unvouched present slots need the walk, past the bound.
     std::vector<UndoRecord> records;
     UndoRecord u{};
-    u.accounts.emplace_back(addr(1), row(10));
+    u.accounts.emplace_back(addr(1), std::nullopt);
     records.push_back(std::move(u));
-    big.targeted_unwind(records, 5, h32(5), 4, h32(4));
-    CHECK(big.stats().targeted == 0);          // not applied: the walk was refused
+    big.targeted_unwind(records, 4, h32(4), 3, h32(3));
+    CHECK(big.stats().targeted == 1);          // not applied: the walk was refused
     CHECK(big.entries() == 0);                 // everything went instead
     CHECK_FALSE(big.reader().active());        // untagged until the next bind
     CHECK_FALSE(big.tag().valid);
-    big.bind(4, h32(4));
+    big.bind(3, h32(3));
     CHECK(big.reader().active());
 
     // The same cache short of the bound: the sweep walks, and only the keys it
@@ -518,7 +536,7 @@ TEST_CASE("the targeted unwind drops the flat cache whole when its sweep would w
     }
     std::vector<UndoRecord> named;
     UndoRecord u2{};
-    u2.accounts.emplace_back(addr(1), row(10));
+    u2.accounts.emplace_back(addr(1), std::nullopt);  // created by the block
     u2.storage.emplace_back(addr(1), word(1), evmc::bytes32{});  // slot 1 was zero before
     named.push_back(std::move(u2));
     small.targeted_unwind(named, 5, h32(5), 4, h32(4));
@@ -528,7 +546,7 @@ TEST_CASE("the targeted unwind drops the flat cache whole when its sweep would w
         const FlatCache::Reader r = small.reader();
         evmc::bytes32 out{};
         CHECK(r.storage(addr(1), word(1), out) == Hit::kAbsent);  // the record's pre-value
-        CHECK(r.storage(addr(1), word(2), out) == Hit::kMiss);    // unnamed present: let go
+        CHECK(r.storage(addr(1), word(2), out) == Hit::kMiss);    // unvouched present of a deleted account: let go
     }
 
     // And when the records name only accounts without a present row held, no

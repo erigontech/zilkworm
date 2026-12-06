@@ -848,6 +848,7 @@ class BlockPipeline {
     void invalidate_flat_cache() { flat_cache_.invalidate(); }
     //! For tests and the status line.
     FlatCache& flat_cache() noexcept { return flat_cache_; }
+    const prefetch::SharedNodeCache& shared_nodes() const noexcept { return shared_nodes_; }
 
     //! Wait for a background commit, if one is running. Anything that opens
     //! a write transaction on the database -- unwind, apply_diff -- must call

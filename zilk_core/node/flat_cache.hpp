@@ -516,6 +516,15 @@ class ClockMap {
         }
         return n;
     }
+    //! entries() minus dead shells; walks every shard.
+    size_t live_entries() const {
+        size_t n = 0;
+        for (auto& sh : shards_) {
+            std::lock_guard lk{sh.mu};
+            for (const auto& kv : sh.map) n += kv.second.dead ? 0 : 1;
+        }
+        return n;
+    }
     size_t bytes() const {
         size_t n = 0;
         for (auto& sh : shards_) {
@@ -567,6 +576,12 @@ class SlotRegistry {
         const Shard& sh = shard_of(a);
         std::lock_guard lk{sh.mu};
         return sh.counts.find(a) != sh.counts.end();
+    }
+    uint32_t count(const evmc::address& a) const {
+        const Shard& sh = shard_of(a);
+        std::lock_guard lk{sh.mu};
+        const auto it = sh.counts.find(a);
+        return it == sh.counts.end() ? 0 : it->second;
     }
     void clear() noexcept {
         for (auto& sh : shards_) {
@@ -735,7 +750,7 @@ class FlatCache {
     }
 
     //! Unwind of `records` (one per rolled-back block, head first) without dropping the cache: named keys go back to their pre-block
-    //! value, other held rows of a named account are let go. Only from a tag matching the unwind's start head, else nothing (the
+    //! value, the rest is kept (unwind_keys_locked). Only from a tag matching the unwind's start head, else nothing (the
     //! next bind() drops the cache). The tag moves to the head the unwind leaves.
     void targeted_unwind(const std::vector<UndoRecord>& records, uint64_t old_number,
                          const evmc::bytes32& old_hash, uint64_t new_number, const evmc::bytes32& new_hash) {
@@ -839,14 +854,12 @@ class FlatCache {
     //! The eviction policy, and whether a per-owner cap is on.
     CachePolicy policy() const noexcept { return policy_; }
     bool tracks_owners() const noexcept { return slots_.tracks_owners(); }
-    //! The slot-table walk the targeted unwind's sweep may make (named accounts
-    //! with present rows held) is bounded by the table's size; past this many
-    //! slot entries it would cost the engine tens of milliseconds and more
-    //! under its mutex, and the caller drops the cache whole instead. Below it
-    //! the walk is milliseconds.
+    //! Bound on the slot-table walk of the targeted unwind's sweep; past it the cache drops whole.
     static constexpr size_t kUnwindScanMaxSlots = size_t{1} << 18;
     //! Entries and accounted bytes held now, in all tables or in one.
     size_t entries() const { return accounts_.entries() + slots_.entries() + codes_.entries(); }
+    //! Entries without dead shells (a walk of every table).
+    size_t live_entries() const { return accounts_.live_entries() + slots_.live_entries() + codes_.live_entries(); }
     size_t bytes() const { return accounts_.bytes() + slots_.bytes() + codes_.bytes(); }
     size_t entries(Kind k) const {
         return k == Kind::kAccount ? accounts_.entries() : k == Kind::kSlot ? slots_.entries() : codes_.entries();
@@ -1321,42 +1334,44 @@ class FlatCache {
     //! Every key the undo records name, back to what the database holds at the head the unwind leaves.
     //! - Records apply head first into one batch: a key named twice ends on the oldest block's value (unwind_to's order).
     //! - Accounts and slots get their exact pre-values, each visited where it sits.
-    //! - A held PRESENT slot of a named account that no record names is erased in place (an undone delete took the
-    //!   account's untouched slots, and a record cannot tell a deleted account from a modified one); a miss asks the database.
-    //! - Absent entries keep answering. Only named accounts with present rows held (the slot registry) need the sweep, a
-    //!   walk of the whole slot table; when that would cost seconds, false comes back and the caller drops the cache whole.
-    //! - The sweep's shells stay queued until the hand reaches them.
+    //! - Unnamed slots keep answering: a block's storage writes are all in its record, and a delete it made was wiped at apply.
+    //! - Exception: an account some record names with no pre-row is del_account'ed by unwind_to (all its storage goes). Its
+    //!   held present slots that no record vouches for are erased (sweep, a walk of the slot table); past
+    //!   kUnwindScanMaxSlots false comes back and the caller drops the cache whole. Empty in practice: such an account's
+    //!   present rows are its unwound blocks' writes, all named.
     bool unwind_keys_locked(const std::vector<UndoRecord>& records) {
+        using AddrSet = std::unordered_set<evmc::address, flat_cache_detail::KeyHash>;
         struct Batch {
             std::unordered_map<evmc::address, std::optional<AccountRow>, flat_cache_detail::KeyHash> accounts;
             std::unordered_map<SlotKey, evmc::bytes32, flat_cache_detail::KeyHash> storage;
-            std::unordered_set<evmc::address, flat_cache_detail::KeyHash> named;
+            AddrSet erased;  //!< no pre-row in some record: unwind_to deletes its storage
         } batch;
         for (const auto& u : records) {
             for (const auto& [addr, row] : u.accounts) {
                 batch.accounts.insert_or_assign(addr, row);
-                batch.named.insert(addr);
+                if (!row) batch.erased.insert(addr);
             }
-            for (const auto& [addr, slot, value] : u.storage) {
-                batch.storage.insert_or_assign(SlotKey{addr, slot}, value);
-                batch.named.insert(addr);
-            }
+            for (const auto& [addr, slot, value] : u.storage) batch.storage.insert_or_assign(SlotKey{addr, slot}, value);
         }
-        if (!batch.accounts.empty()) {
-            for (const auto& [addr, pre] : batch.accounts) {
-                auto& sh = accounts_.shard_of(addr);
+        // A fill admitted before the epoch went to 0 may still hold its shard: the registry is final after this.
+        if (!batch.erased.empty()) {
+            for (auto& sh : slots_.shards()) {
                 std::lock_guard lk{sh.mu};
-                const auto it = sh.map.find(addr);
-                if (it == sh.map.end() || it->second.dead) continue;
-                it->second.row = pre ? *pre : AccountRow{};
-                it->second.present = pre.has_value();
-                it->second.used = true;
-                it->second.pool = false;
-                ++sh.overwrites;
             }
         }
-        // The slots the records give values for: one lock per key, where the
-        // key sits. put_storage's own rule: a zero is no row at all.
+        for (const auto& [addr, pre] : batch.accounts) {
+            auto& sh = accounts_.shard_of(addr);
+            std::lock_guard lk{sh.mu};
+            const auto it = sh.map.find(addr);
+            if (it == sh.map.end() || it->second.dead) continue;
+            it->second.row = pre ? *pre : AccountRow{};
+            it->second.present = pre.has_value();
+            it->second.used = true;
+            it->second.pool = false;
+            ++sh.overwrites;
+        }
+        // put_storage's rule: a zero is no row at all.
+        std::unordered_map<evmc::address, uint32_t, flat_cache_detail::KeyHash> vouched;  // erased accounts' present named rows
         for (const auto& [key, value] : batch.storage) {
             auto& sh = slots_.shard_of(key);
             std::lock_guard lk{sh.mu};
@@ -1373,13 +1388,12 @@ class FlatCache {
             it->second.used = true;
             it->second.pool = false;
             ++sh.overwrites;
+            if (now && batch.erased.count(key.addr()) != 0) ++vouched[key.addr()];
         }
-        // The sweep: named accounts with present rows held. Empty -- the
-        // records name only accounts whose rows the cache holds as absences,
-        // or not at all -- there is nothing to walk.
-        std::unordered_set<evmc::address, flat_cache_detail::KeyHash> sweep;
-        for (const auto& a : batch.named) {
-            if (slot_registry_.holds(a)) sweep.insert(a);
+        AddrSet sweep;
+        for (const auto& a : batch.erased) {
+            const auto v = vouched.find(a);
+            if (slot_registry_.count(a) > (v == vouched.end() ? 0u : v->second)) sweep.insert(a);
         }
         if (!sweep.empty()) {
             if (slots_.entries() > kUnwindScanMaxSlots) return false;
@@ -1394,8 +1408,7 @@ class FlatCache {
             }
             slot_registry_scan_note();
         }
-        // The code table needs nothing: bodies are content-addressed, and the
-        // records name no code. The account rows carry their own storage roots.
+        // Code is content-addressed; account rows carry their storage roots.
         return true;
     }
 

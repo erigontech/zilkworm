@@ -6609,6 +6609,201 @@ TEST_CASE("BlockPipeline: a reorg over contracts, storage and created/destroyed 
     CHECK(plain.header(4).state_root == targeted.header(4).state_root);
 }
 
+//! A forkchoice to a sibling of the head (the engine's reorg path: unwind_nolock, then the side block) with
+//! --cache-targeted-unwind on, off, and no caches: every block's header, witness, BAL and undo record (its diff), and
+//! the rows, equal the oracle's (no caches, no engine). The unwound block deploys a contract and creates an account;
+//! the block after the reorg reads both (a transfer that would run the code, and one to the account), with the absence
+//! filter on. On: the flat cache keeps >= 99% of its live entries over the unwind (filled past the sweep's bound, with
+//! present rows of an account the unwound block modified), the node cache is not dropped, and every held key the cache
+//! answers is the database's row.
+TEST_CASE("BlockPipeline: a forkchoice to a sibling ends the same with the targeted unwind, without it and with no "
+          "caches, and the targeted unwind keeps the caches",
+          "[node][flatcache][pipeline][unwind][cache][absent]") {
+    using nlohmann::json;
+    const bool wt = GENERATE(false, true);
+    CAPTURE(wt);
+    constexpr size_t kFlat = size_t{128} << 20;
+    constexpr uint64_t kFiller = FlatCache::kUnwindScanMaxSlots + 4096;
+    const auto tune = [wt](bool caches, bool targeted) {
+        return [=](BlockPipeline::Config& pc) {
+            pc.absent_filter = AbsenceFilter::Mode::kOn;
+            if (!caches) return;
+            pc.cache_write_through = wt;
+            pc.cache_targeted_unwind = targeted;
+            pc.shared_node_cache_bytes = size_t{32} << 20;
+        };
+    };
+    Rig oracle{"tu_oracle", 0};
+    Rig plain{"tu_plain", 0, 0, tune(false, false)};
+    Rig off{"tu_off", kFlat, 0, tune(true, false)};
+    Rig on{"tu_on", kFlat, 0, tune(true, true)};
+    Rig* const nodes[]{&plain, &off, &on};
+    for (Rig* r : nodes) {
+        AbsenceFilter* f = r->pipe->absent_for_test();
+        REQUIRE(f != nullptr);
+        for (int i = 0; i < 5000 && f->state() != AbsenceFilter::State::kReady; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        }
+        REQUIRE(f->state() == AbsenceFilter::State::kReady);
+    }
+
+    const Signer creator{21}, caller{22};
+    const evmc::address c0 = silkworm::create_address(creator.address, 0);
+    const evmc::address c1 = silkworm::create_address(creator.address, 1);  // deployed by the unwound block only
+    const evmc::address fresh_a = addr(700), fresh_b = addr(701);           // fresh_a: created by the unwound block
+    const std::vector<evmc::address> watched{creator.address, caller.address, c0, c1, fresh_a, fresh_b};
+    const std::vector<std::pair<evmc::address, uint64_t>> slots{{c0, 1}, {c0, 2}, {c0, 3}, {c0, 4}, {c1, 0}, {c1, 5}};
+
+    auto seal = [&](const silkworm::BlockHeader& parent, std::vector<silkworm::Withdrawal> w,
+                    std::vector<silkworm::Transaction> txs, const std::vector<uint64_t>& used) {
+        const auto probe = oracle.pipe->execute(make_gas_block(parent, w, txs, used, evmc::bytes32{}));
+        INFO("probe " << parent.number + 1 << ": " << probe.validation_error);
+        REQUIRE(probe.validation_error == "state root mismatch");
+        auto b = make_gas_block(parent, std::move(w), std::move(txs), used, probe.state_root);
+        REQUIRE(oracle.pipe->execute(silkworm::Block{b}).status == BlockPipeline::Outcome::Status::kValid);
+        return b;
+    };
+    auto hex = [](const evmc::bytes32& h) { return "0x" + silkworm::to_hex(ByteView{h.bytes, 32}); };
+    auto np = [](Rig& r, const silkworm::Block& b) {
+        const json res = json::parse(r.engine->handle(new_payload_request(b).dump()));
+        REQUIRE(res.contains("result"));
+        return res["result"]["status"].get<std::string>();
+    };
+    auto fcu = [&](Rig& r, const evmc::bytes32& head) {
+        const std::string z = hex(evmc::bytes32{});
+        const json req{{"jsonrpc", "2.0"}, {"id", 1}, {"method", "engine_forkchoiceUpdatedV2"},
+                       {"params", json::array({json{{"headBlockHash", hex(head)}, {"safeBlockHash", z},
+                                                    {"finalizedBlockHash", z}}})}};
+        const json res = json::parse(r.engine->handle(req.dump()));
+        REQUIRE(res.contains("result"));
+        return res["result"]["payloadStatus"]["status"].get<std::string>();
+    };
+    auto rows = [&](Rig& r) {
+        auto rt = r.db->begin_read();
+        REQUIRE(rt.has_value());
+        std::string s;
+        for (const auto& a : watched) {
+            const auto row = r.db->get_account(*rt, a);
+            s += row ? std::to_string(row->nonce) + ":" + intx::to_string(row->balance) + ":" +
+                           silkworm::to_hex(row->code_hash) + ":" + silkworm::to_hex(row->storage_root)
+                     : "none";
+            s += ";";
+        }
+        for (const auto& [a, k] : slots) {
+            const auto v = r.db->get_storage(*rt, a, word(k));
+            s += v ? silkworm::to_hex(*v) : "none";
+            s += ";";
+        }
+        return s;
+    };
+    auto record = [](Rig& r, uint64_t n) {
+        Bytes bal, undo;
+        {
+            auto rt = r.db->begin_read();  // closed before header()/witness() open theirs
+            REQUIRE(rt.has_value());
+            if (auto b = r.db->get_bal(*rt, n)) bal = *b;
+            if (auto u = r.db->get_undo_raw(*rt, n)) undo = *u;
+        }
+        return std::make_tuple(r.header(n), r.witness(n), bal, undo);
+    };
+    auto same = [&](uint64_t n) {
+        for (Rig* r : nodes) {
+            INFO("block " << n << " node " << (r == &plain ? "plain" : r == &off ? "off" : "on"));
+            CHECK(record(*r, n) == record(oracle, n));
+            CHECK(rows(*r) == rows(oracle));
+        }
+    };
+    auto feed = [&](const silkworm::Block& b) {
+        for (Rig* r : nodes) REQUIRE(np(*r, b) == "VALID");
+        same(b.header.number);
+    };
+    // Every account and slot the cache answers is the database's row.
+    auto cache_is_db = [&](Rig& r) {
+        const auto rd = r.pipe->flat_cache().reader();
+        REQUIRE(rd.active());
+        auto rt = r.db->begin_read();
+        REQUIRE(rt.has_value());
+        size_t answered = 0;
+        for (const auto& a : watched) {
+            AccountRow held{};
+            const Hit h = rd.account(a, held);
+            const auto db = r.db->get_account(*rt, a);
+            if (h == Hit::kMiss) continue;
+            ++answered;
+            CHECK((h == Hit::kPresent) == db.has_value());
+            if (h == Hit::kPresent && db) CHECK(held == *db);
+        }
+        for (const auto& [a, k] : slots) {
+            evmc::bytes32 held{};
+            const Hit h = rd.storage(a, word(k), held);
+            const auto db = r.db->get_storage(*rt, a, word(k));
+            if (h == Hit::kMiss) continue;
+            ++answered;
+            CHECK((h == Hit::kPresent) == db.has_value());
+            if (h == Hit::kPresent && db) CHECK(held == *db);
+        }
+        return answered;
+    };
+
+    // 2: the senders funded (withdrawals land after the transactions). 3 (N): c0 deployed, two of its slots set.
+    const auto b2 = seal(oracle.header(1), {{0, 1, creator.address, 1'000'000'000}, {1, 2, caller.address, 1'000'000'000}},
+                         {}, {});
+    feed(b2);
+    const auto b3 = seal(b2.header, {}, {create_tx(creator, 0, kInit), call_tx(caller, 0, c0, 1), call_tx(caller, 1, c0, 2)},
+                         {kCreateGas, kSetGas, kSetGas});
+    feed(b3);
+    // Truthful absences of accounts that never exist, past the sweep's bound.
+    for (Rig* r : {&off, &on}) {
+        const auto rd = r->pipe->flat_cache().reader();
+        REQUIRE(rd.active());
+        for (uint64_t i = 0; i < kFiller; ++i) rd.fill_storage(addr(5'000'000 + i % 1000), word(i), std::nullopt);
+        REQUIRE(r->pipe->flat_cache().entries(FlatCache::Kind::kSlot) > FlatCache::kUnwindScanMaxSlots);
+    }
+    // 4 (N+1, unwound): c1 deployed and written, fresh_a created, c0 modified (a third slot).
+    const auto b4a = seal(b3.header, {{2, 3, fresh_a, 1'000'000'000}},
+                          {create_tx(creator, 1, kInit), call_tx(caller, 2, c1, 5), call_tx(caller, 3, c0, 3)},
+                          {kCreateGas, kSetGas, kSetGas});
+    feed(b4a);
+    // 4' (N+1'): its sibling, kept by the oracle as a branch it reorgs to directly.
+    REQUIRE(oracle.engine->unwind_locked(3).has_value());
+    const auto b4b = seal(b3.header, {{2, 3, fresh_b, 2'000'000'000}}, {call_tx(caller, 2, c0, 4)}, {kSetGas});
+    for (Rig* r : nodes) REQUIRE(np(*r, b4b) == "ACCEPTED");
+    const size_t live0 = on.pipe->flat_cache().live_entries();
+    const auto nodes0 = on.pipe->shared_nodes().stats();
+    const auto flat0 = on.pipe->flat_cache().stats();
+    for (Rig* r : nodes) REQUIRE(fcu(*r, b4b.header.hash()) == "VALID");
+    same(4);
+    // On: nothing dropped, the tags at the new head, within 1% of the live entries.
+    CHECK(on.pipe->flat_cache().stats().targeted == flat0.targeted + 1);
+    CHECK(on.pipe->flat_cache().stats().clears == flat0.clears);
+    CHECK(on.pipe->shared_nodes().stats().targeted == nodes0.targeted + 1);
+    CHECK(on.pipe->shared_nodes().stats().clears == nodes0.clears);
+    CHECK(on.pipe->shared_nodes().bytes() > 0);
+    const size_t live1 = on.pipe->flat_cache().live_entries();
+    CAPTURE(live0, live1);
+    CHECK(live1 * 100 >= live0 * 99);
+    CHECK(off.pipe->flat_cache().live_entries() < 1000);  // off: dropped whole, then refilled by 4' only
+    CHECK(cache_is_db(on) > 0);
+    {
+        const auto rd = on.pipe->flat_cache().reader();
+        AccountRow row{};
+        const Hit h = rd.account(c1, row);
+        CHECK(h != Hit::kPresent);  // the deploy is undone
+        CHECK(rd.account(fresh_a, row) != Hit::kPresent);
+    }
+    // 5 (N+2): c0's slot 3 (fresh again), a transfer to fresh_a, and one to c1 that would run c1's code (a store
+    // past 21,000 gas) if any cache still held the deploy.
+    const auto b5 = seal(b4b.header, {},
+                         {transfer(caller, 3, fresh_a, 1), transfer(caller, 4, c1, 1, 60'000), call_tx(caller, 5, c0, 3)},
+                         {21'000, 21'000, kSetGas});
+    feed(b5);
+    CHECK(cache_is_db(on) > 0);
+    for (Rig* r : nodes) CHECK(r->pipe->absent_for_test()->counters().bad == 0);
+    bool any_bal = false;
+    for (uint64_t n = 2; n <= 5; ++n) any_bal |= !std::get<2>(record(oracle, n)).empty();
+    CHECK(any_bal);
+}
+
 TEST_CASE("BlockPipeline with the hot-state flags on answers transactions as it answers them without them",
           "[node][flatcache][pipeline]") {
     const auto tune = [](BlockPipeline::Config& pc) {

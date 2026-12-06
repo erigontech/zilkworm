@@ -313,36 +313,35 @@ void BlockPipeline::caches_unwound(const std::vector<UndoRecord>& records, uint6
                     std::to_string(new_number) + "}}");
         return;
     }
+    // Per cache: a tag off the records' start head drops that cache only; the other still moves.
     const auto st = shared_nodes_.tag();
     const auto ft = flat_cache_.tag();
     const bool node_right =
         !shared_nodes_.enabled() || (st.valid && st.number == old_number && st.hash == old_hash);
     const bool flat_right =
         !flat_cache_.enabled() || (ft.valid && ft.number == old_number && ft.hash == old_hash);
-    if (!node_right || !flat_right) {
+    if (node_right) {
+        shared_nodes_.targeted_unwind(records, old_number, old_hash, new_number, new_hash);
+    } else {
         invalidate_shared_nodes();
-        invalidate_flat_cache();
-        sys_println(std::string{"{\"cache_targeted_unwind\":{\"blocks\":"} +
-                    std::to_string(records.size()) +
-                    ",\"keys\":0,\"applied\":false,\"why\":\"tag\",\"at\":" +
-                    std::to_string(new_number) + "}}");
-        return;
     }
-    // Both caches move together from the same old tag; the tags say whether
-    // the keys went back in (the flat cache may have dropped whole instead,
-    // when the sweep its records need would have walked too much of the slot
-    // table, and a cache that is off has no tag to say anything).
-    shared_nodes_.targeted_unwind(records, old_number, old_hash, new_number, new_hash);
-    flat_cache_.targeted_unwind(records, old_number, old_hash, new_number, new_hash);
+    // The flat cache drops itself when its sweep would walk too much of the slot table.
+    if (flat_right) {
+        flat_cache_.targeted_unwind(records, old_number, old_hash, new_number, new_hash);
+    } else {
+        invalidate_flat_cache();
+    }
     const auto t = shared_nodes_.tag();
     const auto tf = flat_cache_.tag();
-    const bool applied =
-        (!shared_nodes_.enabled() || (t.valid && t.number == new_number && t.hash == new_hash)) &&
-        (!flat_cache_.enabled() || (tf.valid && tf.number == new_number && tf.hash == new_hash));
+    const bool node_kept = shared_nodes_.enabled() && t.valid && t.number == new_number && t.hash == new_hash;
+    const bool flat_kept = flat_cache_.enabled() && tf.valid && tf.number == new_number && tf.hash == new_hash;
+    const bool applied = (!shared_nodes_.enabled() || node_kept) && (!flat_cache_.enabled() || flat_kept);
     uint64_t keys = 0;
     for (const auto& u : records) keys += u.accounts.size() + u.storage.size() + u.nodes.size();
     sys_println(std::string{"{\"cache_targeted_unwind\":{\"blocks\":"} + std::to_string(records.size()) +
                 ",\"keys\":" + std::to_string(keys) + ",\"applied\":" + (applied ? "true" : "false") +
+                ",\"node\":" + (node_kept ? "1" : "0") + ",\"flat\":" + (flat_kept ? "1" : "0") +
+                (node_right && flat_right ? std::string{} : std::string{",\"why\":\"tag\""}) +
                 ",\"at\":" + std::to_string(new_number) + "}}");
 }
 
