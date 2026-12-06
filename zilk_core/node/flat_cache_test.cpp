@@ -6185,7 +6185,8 @@ TEST_CASE("BlockPipeline with --fold-parts: large early folds run as parts and e
     // and the block is still the off rig's (run() checks root, header, witness and the fold tallies).
     if (delay == 0) {
         on.hooks.early_fold_unclean_for_test = true;
-        const auto third = run({}, sets(171, 90), std::vector<uint64_t>(90, kSetGas));
+        // Slots 171..250: all fresh (the two blocks above wrote 1..170), so every call costs kSetGas.
+        const auto third = run({}, sets(171, 80), std::vector<uint64_t>(80, kSetGas));
         INFO("unclean " << third.us.early_fold_parts_unclean << " redone " << third.us.early_fold_redone);
         CHECK(third.us.early_fold_parts_unclean >= 1);
         CHECK(third.us.early_fold_redone >= 1);
@@ -6281,9 +6282,12 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the awaited fold's slots by 
                    const std::vector<uint64_t>& used) {
         const auto parent = off.header(number);
         const auto probe = off.pipe->execute(make_gas_block(parent, w, txs, used, evmc::bytes32{}));
+        INFO("probe: " << probe.validation_error);
         REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
-        REQUIRE(off.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root)).status ==
-                BlockPipeline::Outcome::Status::kValid);
+        REQUIRE(probe.validation_error == "state root mismatch");  // the block is otherwise valid
+        const auto a = off.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root));
+        INFO("off: " << a.validation_error);
+        REQUIRE(a.status == BlockPipeline::Outcome::Status::kValid);
         REQUIRE(off.pipe->sync());
         ++number;
         auto b = on.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root));
@@ -6296,8 +6300,9 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the awaited fold's slots by 
     };
     std::vector<silkworm::Withdrawal> fund;
     uint64_t wi = 0;
-    fund.push_back({wi++, 1, creator.address, 100'000'000});
-    for (const auto& c : callers) fund.push_back({wi++, 1, c.address, 100'000'000});
+    // 100 ETH each: a 20 Mgas transaction's maximum gas cost (20e6 x 50e9 wei) must fit the balance.
+    fund.push_back({wi++, 1, creator.address, 100'000'000'000ull});
+    for (const auto& c : callers) fund.push_back({wi++, 1, c.address, 100'000'000'000ull});
     run(fund, {}, {});
     run({}, {create_tx(creator, 0, kInit)}, {kCreateGas});
     std::vector<silkworm::Transaction> txs;

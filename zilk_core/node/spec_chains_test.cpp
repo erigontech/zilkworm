@@ -1616,6 +1616,8 @@ TEST_CASE("BlockPipeline: a chain beyond a worker's share is left out whole, one
             CHECK(t.gas_limit == kBig);
             CHECK(t.gas_used > 0);
             CHECK(t.first > 0);  // its reads reached the backend: nothing was captured for it
+            // Neither had a worker on it: X's chain is never queued (over the cap), and the pass unqueues
+            // the chains nobody claimed once its last claimer stops (SpecPass's ClaimEnd).
             CHECK(t.pending == 0);
             CHECK(t.worker_reads == 0);
             CHECK(t.scout_keys == 0);  // the scout is off
