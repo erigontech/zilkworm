@@ -5212,6 +5212,9 @@ TEST_CASE("BlockPipeline with --code-readahead on answers and commits as it does
                  BlockPipeline::Config{}.parallel_account_fold, 2, 0, false, true,
                  [](BlockPipeline::Config& pc) { pc.code_readahead = true; }} {}
     } rig;
+    const Signer creator{61}, caller{62};
+    const evmc::address contract = silkworm::create_address(creator.address, 0);
+    const std::vector<evmc::address> universe{contract, creator.address, caller.address, addr(7)};
     // Gas limits over the 6 KiB body's intrinsic gas: the 15-byte contract's own limits are too low for it.
     auto create_tx_big = [&](const Signer& from, uint64_t nonce) {
         auto tx = tx_base(nonce, 400'000);
