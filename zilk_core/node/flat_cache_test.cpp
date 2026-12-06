@@ -5305,6 +5305,12 @@ TEST_CASE("BlockPipeline with --code-readahead on answers and commits as it does
         const auto held = rig.on.db->get_code(*rt, row->code_hash);
         INFO("account hash is ours " << (row->code_hash == ours) << ", stored body "
              << (held ? static_cast<long>(held->size()) : -1L) << " bytes, ours " << big.size());
+        (void)rig.on.db->for_each_code_hash(*rt, [&](const evmc::bytes32& h) {
+            const auto c = rig.on.db->get_code(*rt, h);
+            INFO("code row " << silkworm::to_hex(ByteView{h.bytes, 32}) << " is ours " << (h == ours) << " "
+                 << (c ? c->size() : 0) << " bytes");
+            return true;
+        });
         CHECK(held.has_value());
         CHECK(Bytes{held->data(), held->size()} == big);
     }
