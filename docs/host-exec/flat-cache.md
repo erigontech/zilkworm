@@ -11,7 +11,7 @@ Every entry equals the database's row for its key as of the head the cache is ta
 |---|---|---|
 | `apply(ws)` | after the block's transaction committed | replays `HostDb::commit_block`'s flat-table changes in its order; updates only rows already held; moves the tag |
 | `write_through(ws)` | at VALID, before the commit (`--cache-write-through`) | like `apply`, also inserts; a failed commit leaves a wrong tag and the next `refresh_head()` drops the cache |
-| `targeted_unwind(records, ...)` | reorg (`--cache-targeted-unwind`) | named keys revert to the pre-block value, other held rows of a named account go, tag moves; a sweep the records cannot vouch for drops the cache |
+| `targeted_unwind(records, ...)` | reorg (`--cache-targeted-unwind`) | named keys revert to the pre-block value, the rest stays, tag moves; present slots of an account unwind_to deletes (no pre-row) that no record vouches for go (sweep; past 2^18 slots: drop) |
 | `bind(number, hash)` | with the database head, before a block executes | drops everything unless already tagged with that head |
 | `invalidate()` | before any non-block write (unwind, `apply_diff`), and a re-run after a failed check | drops everything, untagged until `bind()` |
 
