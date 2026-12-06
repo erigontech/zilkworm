@@ -683,16 +683,21 @@ delta against.
 
 ## fa (detail)
 
-Behind `--log-detail` (plan 4 item 7): what the block's faults held. The
+Behind `--log-detail` (plan 4 item 7, plan 5 idea 0): what the block's faults held. The
 cgroup files (`memory.stat`, `memory.pressure`, `io.stat`) are opened once and
 pread at the outermost `execute()`'s start and end -- a fallback re-run inside
 it stays in the same window -- so the deltas are the block's own; the
 worker pools' schedstat is read once per block and deltaed against the previous
 block's reading. The directory resolves as `/proc/self/cgroup`'s path under
 `/sys/fs/cgroup`, else the v1 memory controller; with neither, the cgroup
-members are absent (never the host root). Absent with the flag off; `rq_us` is 0
-on the first block and on a block whose worker set changed (no previous reading;
-the new set's reading seeds the next block's delta).
+members are absent (never the host root). The `dev` object reads the store
+device's `/sys/dev/block/<maj:min>/stat` (`proc_diskstats(5)`) at the same two
+moments; the device comes from the store file's `st_dev`, and a partition
+resolves to its parent disk (partitions report no flush counters). Where
+`/sys/dev/block` is absent (some containers, tmpfs), `dev` is absent, never an
+error. Absent with the flag off; `rq_us` is 0 on the first block and on a block
+whose worker set changed (no previous reading; the new set's reading seeds the
+next block's delta).
 
 | member | meaning |
 |---|---|
@@ -702,6 +707,17 @@ the new set's reading seeds the next block's delta).
 | `kib_per_fault` | the cgroup's `io.stat` read bytes over `majflt.total` -- the read amplification behind one fault |
 | `steal` / `scan` | `memory.stat` `pgsteal` / `pgscan` deltas, pages reclaimed |
 | `psi_some_us` | the `memory.pressure` `some` stall delta: task stalls (allocation throttling), not page-cache eviction |
+| `dev` | the store device's stat deltas over the block (below) |
+
+`dev` object:
+
+| member | meaning |
+|---|---|
+| `r` | reads completed |
+| `r_us` | mean read await: ms spent reading x 1000 / reads, microseconds; 0 without reads |
+| `w_mib` | sectors written x 512, MiB |
+| `flush` | mean flush time per flush request, milliseconds; 0 without flushes |
+| `ep` | 1 when `r_us` >= `--fa-episode-us` (default 1500), else 0: plan 5's episode label |
 
 ## mem (detail)
 

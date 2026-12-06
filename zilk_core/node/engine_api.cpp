@@ -804,13 +804,14 @@ std::string refault_json(const BlockPipeline::Outcome& out) {
 }
 
 std::string fa_json(const BlockPipeline::Outcome& out) {
-    // --log-detail (plan 4 item 7): what the block's faults held. rq_us: the worker pools'
-    // run-queue wait; off_us_per_fault: the block's reading threads' off-CPU time (tclass's
-    // spec+respec+race+warm+fold, the engine's own wait excluded) over the process's major
-    // faults -- concurrent and dependent off-CPU overlap, so an upper-ish aggregate, not one
-    // fault's hold time; rios/rmib and kib_per_fault, steal/scan, psi_some_us: the cgroup's
-    // io.stat reads, read bytes per fault, memory.stat reclaim and memory.pressure "some" stall
-    // time, printed only when a cgroup file opened. Glossary: docs/host-exec/valid-line.md.
+    // --log-detail (plan 4 item 7, plan 5 idea 0): what the block's faults held. rq_us: the worker
+    // pools' run-queue wait; off_us_per_fault: the block's reading threads' off-CPU time (tclass's
+    // spec+respec+race+warm+fold, the engine's own wait excluded) over the process's major faults
+    // -- concurrent and dependent off-CPU overlap, so an upper-ish aggregate, not one fault's
+    // hold time. The cgroup members (rios/rmib, kib_per_fault, steal/scan, psi_some_us) print only
+    // when a cgroup file opened; dev (the store device's stat deltas) only when its stat file
+    // opened: r/r_us reads and mean read await us, w_mib sectors written, flush mean ms per
+    // flush, ep 1 when r_us is at or over --fa-episode-us. Glossary: docs/host-exec/valid-line.md.
     const auto& f = out.fa;
     if (!f.valid) return {};
     const uint64_t off_us = uint64_t{out.attrib.spec_off_us} + out.attrib.respec_off_us + out.attrib.race_off_us +
@@ -825,6 +826,10 @@ std::string fa_json(const BlockPipeline::Outcome& out) {
              ",\"steal\":" + std::to_string(f.steal) + ",\"scan\":" + std::to_string(f.scan) +
              ",\"psi_some_us\":" + std::to_string(f.psi_some_us);
     }
+    if (f.dev)
+        s += ",\"dev\":{\"r\":" + std::to_string(f.dev_r) + ",\"r_us\":" + std::to_string(f.dev_r_us) +
+             ",\"w_mib\":" + std::to_string(f.dev_w_mib) + ",\"flush\":" + std::to_string(f.dev_flush) +
+             ",\"ep\":" + (f.dev_ep ? "1" : "0") + "}";
     return s + "}";
 }
 

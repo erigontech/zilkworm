@@ -4193,6 +4193,19 @@ TEST_CASE("fa parsers: io.stat's devices, memory.stat's reclaim, memory.pressure
     CHECK(zilkworm::host::parse_schedstat_run_ns("123456\n") == 0);  // no second field
     CHECK(zilkworm::host::parse_schedstat_run_ns("x 9 1\n") == 0);   // not a reading
     CHECK(zilkworm::host::parse_schedstat_run_ns("") == 0);
+
+    // A device stat's 17 counters: reads, sectors read, ms reading, writes, sectors written, flush requests, ms flushing.
+    const auto dev = zilkworm::host::parse_dev_stat("10 0 5000 400 2 0 2048 0 0 0 0 0 0 0 0 3 9\n");
+    CHECK(dev.reads == 10);
+    CHECK(dev.read_ms == 400);
+    CHECK(dev.sectors_written == 2048);
+    CHECK(dev.flush_n == 3);
+    CHECK(dev.flush_ms == 9);
+    const auto part = zilkworm::host::parse_dev_stat("12 0 5");  // a missing field reads 0
+    CHECK(part.reads == 12);
+    CHECK((part.read_ms == 0 && part.sectors_written == 0 && part.flush_n == 0 && part.flush_ms == 0));
+    const auto empty_dev = zilkworm::host::parse_dev_stat("");
+    CHECK((empty_dev.reads == 0 && empty_dev.read_ms == 0));
 }
 
 TEST_CASE("fa cgroup reader: kept fds read each file fresh; the meter deltas two readings",
@@ -4251,11 +4264,33 @@ TEST_CASE("fa cgroup reader: kept fds read each file fresh; the meter deltas two
     const auto d3 = m.finish({me});
     CHECK(d3.rq_us < waited_us);
 
-    // A missing directory opens nothing and reads zeros.
-    zilkworm::host::FaCgroupReader none{(dir / "absent").string()};
-    CHECK_FALSE(none.open_());
-    const auto z = none.read();
-    CHECK((z.rios == 0 && z.rbytes == 0 && z.pgsteal == 0 && z.pgscan == 0 && z.psi_some_us == 0));
+    // The store device's stat: one kept fd, the same deltas, and the r=0 guard.
+    const fs::path dev_path = dir / "dev_stat";
+    put("dev_stat", "10 0 5000 400 2 0 2048 0 0 0 0 0 0 0 0 1 2\n");
+    zilkworm::host::FaMeter dm;
+    dm.open_dev_stat(dev_path.string());
+    REQUIRE(dm.dev_open_());
+    dm.start();
+    // 10 more reads (300 ms), 1 MiB more written, two flushes taking 10 ms together.
+    put("dev_stat", "20 0 9000 700 3 0 4096 0 0 0 0 0 0 0 0 3 12\n");
+    const auto dd = dm.finish({});
+    CHECK(dd.dev_r == 10);
+    CHECK(dd.dev_r_us == 30'000);   // 300 ms x 1000 / 10 reads
+    CHECK(dd.dev_w_mib == 1);       // 2048 sectors x 512 bytes
+    CHECK(dd.dev_flush == 5);       // (12 - 2) ms / (3 - 1) flushes
+    dm.start();
+    put("dev_stat", "20 0 9000 700 4 0 6144 0 0 0 0 0 0 0 0 3 12\n");
+    const auto quiet = dm.finish({});
+    CHECK(quiet.dev_r == 0);
+    CHECK(quiet.dev_r_us == 0);     // no reads in the window: no await, not a division by zero
+    CHECK(quiet.dev_w_mib == 1);
+    CHECK(quiet.dev_flush == 0);    // no flush either
+
+    // An absent stat file opens nothing and reads zeros.
+    zilkworm::host::FaDevReader none_dev{(dir / "absent_stat").string()};
+    CHECK_FALSE(none_dev.open_());
+    const auto nd = none_dev.read();
+    CHECK((nd.reads == 0 && nd.read_ms == 0 && nd.sectors_written == 0 && nd.flush_n == 0 && nd.flush_ms == 0));
     fs::remove_all(dir);
 }
 
@@ -4810,6 +4845,7 @@ TEST_CASE("--log-detail on: the fa meter is on the VALID line and the block ends
     put("memory.pressure", "some avg10=0.00 avg60=0.00 avg300=0.00 total=3\n"
                            "full avg10=0.00 avg60=0.00 avg300=0.00 total=4\n");
     put("io.stat", "259:0 rbytes=5 wbytes=0 rios=6 wios=0\n");
+    put("dev_stat", "10 0 5000 400 2 0 2048 0 0 0 0 0 0 0 0 1 2\n");
 
     struct RigPair {
         TxRig off, on;
@@ -4826,6 +4862,7 @@ TEST_CASE("--log-detail on: the fa meter is on the VALID line and the block ends
                  /*respec=*/true, 2, 0, /*acct_fold=*/true, /*respec_rounds=*/2, /*witness_defer=*/0,
                  /*root_writes_only=*/false, /*log_detail=*/true} {
             on.hooks.fa_dir = fa_dir;  // the pipeline holds the pointer: read at each execute()
+            on.hooks.fa_dev_stat = (fs::path(fa_dir) / "dev_stat").string();
             for (uint64_t i = 1; i <= 5; ++i) signers.emplace_back(i);
             for (const auto& sg : signers) universe.push_back(sg.address);
             for (uint64_t i = 0; i < 12; ++i) {
@@ -4900,11 +4937,17 @@ TEST_CASE("--log-detail on: the fa meter is on the VALID line and the block ends
     REQUIRE_FALSE(line.empty());
     const auto j = nlohmann::ordered_json::parse(line.substr(line.find('{')));
     REQUIRE(j.contains("fa"));
-    for (const auto& k : {"rq_us", "rios", "rmib", "off_us_per_fault", "kib_per_fault", "steal", "scan", "psi_some_us"}) {
+    for (const auto& k : {"rq_us", "rios", "rmib", "off_us_per_fault", "kib_per_fault", "steal", "scan", "psi_some_us",
+                           "dev"}) {
         CAPTURE(k);
         CHECK(j["fa"].contains(k));
     }
-    CHECK(j["fa"].size() == 8);
+    CHECK(j["fa"].size() == 9);
+    for (const auto& k : {"r", "r_us", "w_mib", "flush", "ep"}) {
+        CAPTURE(k);
+        CHECK(j["fa"]["dev"].contains(k));
+    }
+    CHECK(j["fa"]["dev"].size() == 5);
     fs::remove_all(dir);
 }
 
@@ -4918,14 +4961,21 @@ TEST_CASE("fa meter: a fallback block's window is the whole outer execute, its r
     put("memory.stat", "pgsteal 0\npgscan 0\n");
     put("memory.pressure", "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n");
     put("io.stat", "259:0 rbytes=0 wbytes=0 rios=0 wios=0\n");
+    put("dev_stat", "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
 
     TxPair pair{kAmple, /*with_pool=*/false};
-    pair.cached.hooks.fa_dir = dir.string();  // the fake cgroup; opened once, by the first metered block
+    pair.cached.hooks.fa_dir = dir.string();          // the fake cgroup; opened once, by the first metered block
+    pair.cached.hooks.fa_dev_stat = (dir / "dev_stat").string();  // the fake store device, read the same way
     std::mt19937_64 rng{101};
     std::vector<silkworm::Withdrawal> fund;
     for (size_t i = 0; i < pair.signers.size(); ++i)
         fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
-    pair.run(fund, {});  // block 2: the fake cgroup opens here; no fallback
+    pair.run(fund, {});  // block 2: the fake cgroup and device open here; no fallback
+    // No reads in its window: no mean await, so the episode label is 0 (the r=0 guard).
+    CHECK(pair.last.fa.dev);
+    CHECK(pair.last.fa.dev_r == 0);
+    CHECK(pair.last.fa.dev_r_us == 0);
+    CHECK_FALSE(pair.last.fa.dev_ep);
     pair.cached.hooks.reuse_fallback_every = 3;  // block 3 falls back: its re-run runs inside the outer execute
 
     const auto txs = pair.random_txs(rng, 8);
@@ -4937,7 +4987,10 @@ TEST_CASE("fa meter: a fallback block's window is the whole outer execute, its r
     // re-run's start would miss it.
     std::atomic<bool> bumped{false};
     pair.cached.spec_run_probe = [&](uint32_t) {
-        if (!bumped.exchange(true)) put("memory.stat", "pgsteal 500\npgscan 700\n");
+        if (bumped.exchange(true)) return;
+        put("memory.stat", "pgsteal 500\npgscan 700\n");
+        // Four reads at 2 ms each (8 ms), 1 MiB written, two flushes taking 7 ms together: an episode.
+        put("dev_stat", "4 0 64 8 2 0 2048 0 0 0 0 0 0 0 0 2 7\n");
     };
     const auto b = pair.cached.pipe->execute(make_tx_block(parent, {}, txs, probe.state_root));
     INFO("block " << parent.number + 1 << ": " << b.validation_error);
@@ -4947,6 +5000,12 @@ TEST_CASE("fa meter: a fallback block's window is the whole outer execute, its r
     CHECK(b.fa.valid);
     CHECK(b.fa.steal == 500);
     CHECK(b.fa.scan == 700);
+    CHECK(b.fa.dev);
+    CHECK(b.fa.dev_r == 4);
+    CHECK(b.fa.dev_r_us == 2000);   // 8 ms x 1000 / 4 reads: over the 1500 us default
+    CHECK(b.fa.dev_w_mib == 1);
+    CHECK(b.fa.dev_flush == 3);     // 7 ms / 2 flushes
+    CHECK(b.fa.dev_ep);
     fs::remove_all(dir);
 }
 

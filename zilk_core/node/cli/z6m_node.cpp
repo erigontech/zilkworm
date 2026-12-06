@@ -831,6 +831,9 @@ void usage() {
         "                         by member); off, the short line -- verdict, block,\n"
         "                         arrival/exec, gas, witness bytes, txs, the cache\n"
         "                         hit/miss and reuse totals, the us stretches, majflt\n"
+        "  --fa-episode-us <n>    the fa meter's dev.ep label: 1 when the store\n"
+        "                         device's mean read await over the block is at least\n"
+        "                         n microseconds (default 1500)\n"
         "  --p4-double-read <on|off>\n"
         "                         TEMP meter: time a second flat-cache lookup of each\n"
         "                         serial-pass hit (us.parts dbl_*; default off)\n"
@@ -1042,6 +1045,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool no_reaper = false;
     bool serial_meter = true;
     bool log_detail = true;
+    uint32_t fa_episode_us = 1500;
     bool p4_double_read = false;
     bool hot_warm = false;
     double hot_warm_gib = 20.0;
@@ -1248,6 +1252,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             else if (v == "off") log_detail = false;
             else { std::fprintf(stderr, "--log-detail: on or off\n"); return 2; }
         }
+        else if (a == "--fa-episode-us") { if (!num("--fa-episode-us", fa_episode_us, 0, 1000000)) return 2; }
         else if (a == "--p4-double-read") {
             const std::string v = next("--p4-double-read");
             if (v == "on") p4_double_read = true;
@@ -2018,6 +2023,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.reap_teardown = !no_reaper;
     pc.serial_meter = serial_meter;
     pc.log_detail = log_detail;
+    pc.fa_episode_us = fa_episode_us;
     pc.p4_double_read = p4_double_read;
     pc.hot_warm = hot_warm;
     pc.hot_warm_bytes = static_cast<uint64_t>(hot_warm_gib * static_cast<double>(1ull << 30));

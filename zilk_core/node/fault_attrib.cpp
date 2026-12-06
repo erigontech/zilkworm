@@ -10,6 +10,9 @@
 
 #ifdef __linux__
 #include <fcntl.h>
+#include <limits.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 #endif
 
@@ -110,6 +113,25 @@ uint64_t parse_schedstat_run_ns(std::string_view text) noexcept {
     return d > 0 ? v : 0;
 }
 
+FaDevCounters parse_dev_stat(std::string_view text) noexcept {
+    // 17 counters, proc_diskstats(5): reads, reads merged, sectors read, ms reading, writes, writes merged,
+    // sectors written, ms writing, in progress, io ms, weighted io ms, discards, merged, sectors, ms,
+    // flush requests, ms flushing.
+    uint64_t v[17] = {};
+    size_t i = 0;
+    for (size_t k = 0; k < 17; ++k) {
+        while (i < text.size() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\n')) ++i;
+        for (; i < text.size() && text[i] >= '0' && text[i] <= '9'; ++i) v[k] = v[k] * 10 + static_cast<uint64_t>(text[i] - '0');
+    }
+    FaDevCounters c;
+    c.reads = v[0];
+    c.read_ms = v[3];
+    c.sectors_written = v[6];
+    c.flush_n = v[15];
+    c.flush_ms = v[16];
+    return c;
+}
+
 #ifdef __linux__
 namespace {
 
@@ -144,6 +166,60 @@ std::string resolve_cgroup_dir() {
 
 }  // namespace
 #endif
+
+std::string store_dev_stat_path(const std::string& store_path) noexcept {
+#ifdef __linux__
+    try {
+        struct stat st{};
+        if (store_path.empty() || ::stat(store_path.c_str(), &st) != 0) return {};
+        const std::string node = "/sys/dev/block/" + std::to_string(major(st.st_dev)) + ":" + std::to_string(minor(st.st_dev));
+        char real[PATH_MAX];
+        if (::realpath(node.c_str(), real) == nullptr) return {};  // /sys/dev/block absent (some containers, tmpfs)
+        // A partition's sysfs node sits in its disk's directory: the disk's stat has the flush counters,
+        // a partition's are always 0 (proc_diskstats(5)).
+        const std::string path{real};
+        const size_t slash = path.rfind('/');
+        if (slash != std::string::npos && slash > 0) {
+            const std::string parent = path.substr(0, slash);
+            if (readable(parent + "/stat")) return parent + "/stat";
+        }
+        return path + "/stat";
+    } catch (...) {
+        return {};
+    }
+#else
+    (void)store_path;
+    return {};
+#endif
+}
+
+FaDevReader::~FaDevReader() {
+#ifdef __linux__
+    if (fd_ >= 0) ::close(fd_);
+#endif
+}
+
+void FaDevReader::open_stat(const std::string& path) noexcept {
+#ifdef __linux__
+    if (fd_ >= 0 || path.empty()) return;
+    try {
+        fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    } catch (...) {
+    }
+#else
+    (void)path;
+#endif
+}
+
+FaDevCounters FaDevReader::read() noexcept {
+    FaDevCounters c;
+#ifdef __linux__
+    if (fd_ < 0) return c;
+    const ssize_t n = ::pread(fd_, buf_, sizeof buf_, 0);
+    if (n > 0) c = parse_dev_stat(std::string_view{buf_, static_cast<size_t>(n)});
+#endif
+    return c;
+}
 
 FaCgroupReader::~FaCgroupReader() {
 #ifdef __linux__
@@ -192,6 +268,7 @@ FaCounters FaCgroupReader::read() noexcept {
 
 void FaMeter::start() noexcept {
     first_ = cg_.read();
+    dev_first_ = dev_.read();
 }
 
 FaMeter::~FaMeter() {
@@ -210,6 +287,15 @@ FaDeltas FaMeter::finish(const std::vector<int>& tids) noexcept {
     d.steal = sub(last.pgsteal, first_.pgsteal);
     d.scan = sub(last.pgscan, first_.pgscan);
     d.psi_some_us = sub(last.psi_some_us, first_.psi_some_us);
+    {
+        const FaDevCounters dev_last = dev_.read();
+        const uint64_t dr = sub(dev_last.reads, dev_first_.reads);
+        d.dev_r = dr;
+        d.dev_r_us = dr != 0 ? sub(dev_last.read_ms, dev_first_.read_ms) * 1000 / dr : 0;
+        d.dev_w_mib = sub(dev_last.sectors_written, dev_first_.sectors_written) * 512 / (uint64_t{1} << 20);
+        const uint64_t dn = sub(dev_last.flush_n, dev_first_.flush_n);
+        d.dev_flush = dn != 0 ? sub(dev_last.flush_ms, dev_first_.flush_ms) / dn : 0;
+    }
     if (tids != tids_) {  // first block, or the pool changed: a fresh set has no previous reading
         try {
             tids_ = tids;

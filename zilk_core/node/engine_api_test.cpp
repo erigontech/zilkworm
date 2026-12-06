@@ -1282,8 +1282,24 @@ TEST_CASE("Plan 4's VALID-line members: parts clocks, coldmiss_static and the re
     CHECK(fa["fa"]["steal"] == 11);
     CHECK(fa["fa"]["scan"] == 12);
     CHECK(fa["fa"]["psi_some_us"] == 13);
-    // No cgroup file opened: the cgroup members are absent, not zero.
+    // The store device's stat, plan 5 idea 0: its own object, only when its file opened.
+    out.fa.dev = true;
+    out.fa.dev_r = 7;
+    out.fa.dev_r_us = 2500;
+    out.fa.dev_w_mib = 9;
+    out.fa.dev_flush = 3;
+    out.fa.dev_ep = true;
+    const json dev = json::parse("{" + fa_json(out).substr(1) + "}");
+    CHECK(dev["fa"].size() == 9);   // the eight and dev
+    CHECK(dev["fa"]["dev"].size() == 5);
+    CHECK(dev["fa"]["dev"]["r"] == 7);
+    CHECK(dev["fa"]["dev"]["r_us"] == 2500);
+    CHECK(dev["fa"]["dev"]["w_mib"] == 9);
+    CHECK(dev["fa"]["dev"]["flush"] == 3);
+    CHECK(dev["fa"]["dev"]["ep"] == 1);
+    // No cgroup and no device stat file: both groups are absent, not zero.
     out.fa.cgroup = false;
+    out.fa.dev = false;
     const json bare = json::parse("{" + fa_json(out).substr(1) + "}");
     CHECK(bare["fa"].size() == 2);
     CHECK(bare["fa"]["rq_us"] == 9);

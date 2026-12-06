@@ -113,6 +113,8 @@ class BlockPipeline {
         uint8_t verdict_refold_seam{0};
         //! --log-detail's fa meter reads this cgroup directory instead of resolving the process's own.
         std::string fa_dir;
+        //! --log-detail's fa meter reads this device stat file instead of the store's device.
+        std::string fa_dev_stat;
     };
 
     struct Config {
@@ -531,6 +533,9 @@ class BlockPipeline {
         //! per-mechanism figures) are what the analysis reads; docs/host-exec/valid-line.md
         //! lists both shapes member by member.
         bool log_detail{true};
+        //! --fa-episode-us: fa.dev.ep is 1 when the store device's mean read await over the block is
+        //! at least this, microseconds (plan 5's episode label).
+        uint32_t fa_episode_us{1500};
         //! --p4-double-read (TEMP meter): the serial pass's flat-cache hits are looked up twice (us.parts dbl_*).
         bool p4_double_read{false};
     };
