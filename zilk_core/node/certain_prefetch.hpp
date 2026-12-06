@@ -155,14 +155,15 @@ class CertainPrefetch {
     }
 
     //! --spec-scout: keys a scout run of `block_number` missed, read before the certain list, each key once a block.
-    //! Dropped for a finished block (number 0 never queues); a block not published yet becomes the active one.
+    //! Only the workers of the executing block call it, before its finish(): with no active block it becomes the
+    //! active one (a re-execution of a finished number included); another block's list is never displaced.
     //! Returns the keys newly queued.
     size_t scout_add(uint64_t block_number, std::span<const CertainJob> jobs) {
         if (block_number == 0 || jobs.empty()) return 0;
         std::lock_guard lk{mu_};
-        if (block_number == finished_ || stop_all_) return 0;
-        if (active_ == nullptr || active_->number != block_number) {
-            if (active_ != nullptr) active_->stop.store(true, std::memory_order_relaxed);
+        if (stop_all_) return 0;
+        if (active_ != nullptr && active_->number != block_number) return 0;
+        if (active_ == nullptr) {
             active_ = std::make_shared<Block>();
             active_->number = block_number;
             active_->scout = std::make_shared<ScoutQ>();

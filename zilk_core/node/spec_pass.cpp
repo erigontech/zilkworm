@@ -464,6 +464,7 @@ void SpecPass::worker(unsigned t) {
                 // prefix replayed (no capture), and the rest run again, blocking: their keys landed or are in flight.
                 if (scout_be) {
                     scout_be->begin_chain();
+                    scout_be->set_mode(ScoutBackend::Mode::kReal);
                     const bool scouts = std::any_of(run.begin(), run.end(), [&](size_t i) {
                         return i < scout_pool_warm.size() && scout_pool_warm[i] == 0;
                     });

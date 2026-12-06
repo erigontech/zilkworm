@@ -108,6 +108,8 @@ TEST_CASE("scout backend: a flat miss is a placeholder that fills, notes and rea
     const std::function<void()> hook = [&] { placeholders.fetch_add(1); };
     const auto fills0 = s.flat.stats().fill(FlatCache::Src::kBlock, FlatCache::Kind::kAccount, FlatCache::FillOut::kLanded);
     ScoutBackend sb{inner, *s.db, *rt, s.flat.reader(), /*pool=*/nullptr, 9, &hook};
+    CHECK(sb.mode() == ScoutBackend::Mode::kReal);  // blocking unless told
+    sb.set_mode(ScoutBackend::Mode::kScout);
 
     ::zilkworm::Account acc{};
     CHECK(sb.get_account(held, acc));  // the cache's answers are real ones
@@ -156,6 +158,7 @@ TEST_CASE("scout backend: its misses go to the readers once a block, and the rea
     REQUIRE(rt.has_value());
     DbHostBackend be{*s.db, *rt};
     ScoutBackend sb{be, *s.db, *rt, s.flat.reader(), &pool, 21, nullptr};
+    sb.set_mode(ScoutBackend::Mode::kScout);
     ::zilkworm::Account acc{};
     (void)sb.get_account(a, acc);
     (void)sb.get_account(a, acc);  // queued once
@@ -186,12 +189,14 @@ TEST_CASE("certain readers: scout keys survive a publish of their block, and die
     CHECK(st.scout_keys == 2);
     CHECK(st.n == 1);
     const std::vector<CertainJob> late{{WarmKey::account(a4), false}};
-    CHECK(pool.scout_add(5, late) == 0);  // the block is over
     CHECK_FALSE(pool.active());
     CHECK(pool.scout_add(6, late) == 1);  // the next block's own queue
-    pool.abort(6);
+    pool.publish(7, {{WarmKey::account(a3), false}});  // a newer block's list replaces it
+    CHECK(pool.scout_add(6, late) == 0);  // and is never displaced by the older block's keys
+    CHECK(pool.finish(6).scout_keys == 0);  // block 6 is not the active one: nothing to report
+    pool.abort(7);
     CHECK_FALSE(pool.active());
-    CHECK(pool.finish(6).scout_keys == 0);  // dropped with the block
+    CHECK(pool.scout_add(5, late) == 1);  // a re-execution of a finished number queues again
 }
 
 // As the certain list: the chunk's reader is taken before its read transaction, so a head move between them leaves

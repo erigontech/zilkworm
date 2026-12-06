@@ -191,7 +191,7 @@ class ScoutBackend final : public ::zilkworm::HostBackend {
     CertainPrefetch* const pool_;
     const uint64_t block_;
     const std::function<void()>* const on_placeholder_;
-    Mode mode_{Mode::kScout};
+    Mode mode_{Mode::kReal};
     mutable uint64_t misses_{0}, hits_{0};
     mutable std::unordered_set<WarmKey, WarmKeyHash> queued_;  //!< this chain's placeholder keys
     mutable std::vector<std::pair<WarmKey, uint32_t>> notes_;   //!< this run's reads, for commit()

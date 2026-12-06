@@ -6112,6 +6112,10 @@ TEST_CASE("BlockPipeline with --spec-scout on: transfers and contract calls end 
         CHECK(bad_on.status == BlockPipeline::Outcome::Status::kInvalid);
         CHECK(bad_on.validation_error == bad_off.validation_error);
         CHECK(bad_on.state_root == bad_off.state_root);
+        runs += bad_on.us.scout_runs;
+        discard += bad_on.us.scout_discard;
+        keys += bad_on.us.scout_keys;
+        hits += bad_on.us.scout_hit;
         const auto a = off.pipe->execute(make_gas_block(parent, w, txs, used, bad_off.state_root));
         REQUIRE(a.status == BlockPipeline::Outcome::Status::kValid);
         const auto b = on.pipe->execute(make_gas_block(parent, w, txs, used, bad_off.state_root));
@@ -6162,9 +6166,11 @@ TEST_CASE("BlockPipeline with --spec-scout on: transfers and contract calls end 
         std::vector<silkworm::Transaction> txs;
         for (size_t p = 0; p < payers.size(); ++p) txs.push_back(transfer(payers[p], pay_nonce[p]++, addr(950 + p), 3));
         const auto [a, b] = run({}, txs, std::vector<uint64_t>(txs.size(), 21'000));
+        INFO("applied off " << a.reuse_applied << " on " << b.reuse_applied << " ready off " << a.reuse_ready
+                            << " on " << b.reuse_ready);
         CHECK(a.reuse_conflict == 0);
         CHECK(b.reuse_conflict == 0);
-        CHECK(b.reuse_applied == txs.size());
+        CHECK(b.reuse_applied == a.reuse_applied);
     }
     INFO("scout runs " << runs << " discarded " << discard << " keys " << keys << " hits " << hits << " applied " << applied
                        << " placeholders " << placeholders.load());
