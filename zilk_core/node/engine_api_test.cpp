@@ -1233,6 +1233,7 @@ TEST_CASE("Plan 4's VALID-line members: parts clocks, coldmiss_static and the re
         {"certain_n", &u.certain_n},         {"certain_hit", &u.certain_hit},   {"certain_us", &u.certain_us},
         {"scout_runs", &u.scout_runs},       {"scout_keys", &u.scout_keys},     {"scout_hit", &u.scout_hit},
         {"scout_discard", &u.scout_discard}, {"scout_us", &u.scout_us},         {"scout_ewma_us", &u.scout_ewma_us},
+        {"code_ra_n", &u.code_ra_n},         {"code_ra_pages", &u.code_ra_pages},
     };
     uint32_t next = 300;
     for (const auto& f : fields) *f.second = next++;

@@ -572,6 +572,10 @@ class BlockPipeline {
         Scout spec_scout{Scout::kOff};
         unsigned spec_scout_readers{8};  //!< the certain pool's readers with the scout on (4 otherwise); in the reader budget
         uint32_t spec_scout_auto_us{1000};  //!< auto: on at >= this, off below half, each state held >= 32 blocks
+        //! --code-readahead: HostDb::get_code advices a code value's pages in one madvise when it crosses
+        //! a page, so the drive reads them together. Random: per block, VALID line `code_ra`,
+        //! meters us.parts code_ra_{n,pages}.
+        bool code_readahead{false}, code_readahead_random{false};
     };
 
     BlockPipeline(HostDb& db, Config cfg);

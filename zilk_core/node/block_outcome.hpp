@@ -249,6 +249,9 @@ struct Outcome {
         //! --spec-scout: scout runs, distinct keys queued to the readers, queued keys the run that queued them
         //! read again, scout runs discarded, the scout runs' wall (workers; in no sum), auto's us/fault EWMA.
         uint32_t scout_runs{0}, scout_keys{0}, scout_hit{0}, scout_discard{0}, scout_us{0}, scout_ewma_us{0};
+        //! --code-readahead: the advises HostDb::get_code issued (values crossing a page) and the pages
+        //! they covered, none of the sums.
+        uint32_t code_ra_n{0}, code_ra_pages{0};
 
         uint64_t phases() const noexcept {
             return uint64_t{sync} + setup + ancestors + senders + pool_note + prewarm + exec + prefetch +
@@ -430,6 +433,8 @@ struct Outcome {
     std::optional<bool> certain_arm;
     //! The block's --spec-scout arm when the flag is random or auto; unset otherwise.
     std::optional<bool> scout_arm;
+    //! The block's --code-readahead arm when the flag is on or random; unset otherwise.
+    std::optional<bool> code_ra_arm;
     //! --spec-race-serial on this block: races begun, won by the pass / the worker, ties (pass's run used, worker done
     //! before the cancel), worker runs dropped, the pass's run time in races it won or tied / lost (us).
     struct SerialRace {

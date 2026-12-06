@@ -32,6 +32,7 @@ inline constexpr uint64_t kFoldPartsSalt = 0x9b05688c2b3e6c1full;
 inline constexpr uint64_t kRebaseAcctSalt = 0x2f8a3d5c14e9b067ull;
 inline constexpr uint64_t kCertainSalt = 0x4b7a70e9b5b32944ull;
 inline constexpr uint64_t kScoutSalt = 0x61c8864680b583ebull;
+inline constexpr uint64_t kCodeReadaheadSalt = 0x6c6f3b1d9a0e4f27ull;
 
 //! --respec-late-sweep random: the block's arm (1 = sweep kept going).
 inline bool late_sweep_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kLateSweepSalt) & 1) != 0; }
@@ -51,6 +52,10 @@ inline bool fold_parts_arm(uint64_t block_number) noexcept { return (splitmix64(
 inline bool certain_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kCertainSalt) & 1) != 0; }
 //! --spec-scout random: the block's arm (1 = non-pool chains scout first).
 inline bool scout_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kScoutSalt) & 1) != 0; }
+//! --code-readahead random: the block's arm (1 = get_code advises the code value's pages).
+inline bool code_readahead_arm(uint64_t block_number) noexcept {
+    return (splitmix64(block_number ^ kCodeReadaheadSalt) & 1) != 0;
+}
 //! --spec-race-serial random: the block's arm (1 = the pass races).
 inline bool serial_race_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kSerialRaceSalt) & 1) != 0;

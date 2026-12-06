@@ -40,6 +40,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -62,6 +63,8 @@
 #include <nlohmann/json.hpp>
 
 #include <zilk_core/core/chain/config.hpp>
+#include <zilk_core/core/execution/processor.hpp>
+#include <zilk_core/core/protocol/rule_set.hpp>
 #include <zilk_core/core/protocol/validation.hpp>
 #include <zilk_core/core/state_zz/direct_state.hpp>
 #include <zilk_core/core/trie/vector_root.hpp>
@@ -3770,7 +3773,7 @@ TEST_CASE("The VALID line of engine_newPayload carries the serial pass's meter a
                                       "exit_pin_us",  "dbl_n",        "dbl_first_us",  "dbl_second_us",
                                       "certain_n",    "certain_hit",  "certain_us",    "scout_runs",
                                       "scout_keys",   "scout_hit",    "scout_discard", "scout_us",
-                                      "scout_ewma_us"};
+                                      "scout_ewma_us", "code_ra_n",   "code_ra_pages"};
     const auto xt = std::find(parts.begin(), parts.end(), "xt_pre_us");
     REQUIRE(xt != parts.end());
     REQUIRE(parts.end() - xt > static_cast<std::ptrdiff_t>(p4.size()));
@@ -5605,6 +5608,156 @@ TEST_CASE("BlockPipeline root-writes-only: the verdict's refold finding a fault 
         CHECK(b.status == BlockPipeline::Outcome::Status::kInternalError);
         CHECK(b.internal == (seam == 1 ? Error::kRootMismatch : Error::kTrieNodeMissing));
     }
+}
+
+// --code-readahead: the contract's body crosses a page, so the call reads it from the store as one
+// advised range instead of serial 4 KiB faults. The answers, the roots, the witnesses and the state
+// must be the ones the flag-off run gives.
+TEST_CASE("BlockPipeline with --code-readahead on answers and commits as it does off", "[node][pipeline][code]") {
+    // The contract's runtime, past a page: PUSH0 POP pairs (no stack change, gas 4 a pair) and a STOP.
+    constexpr size_t kRuntimePairs = 2100;
+    Bytes runtime;
+    runtime.reserve(2 * kRuntimePairs + 1);
+    for (size_t i = 0; i < kRuntimePairs; ++i) {
+        runtime.push_back(0x5f);  // PUSH0
+        runtime.push_back(0x50);  // POP
+    }
+    runtime.push_back(0x00);  // STOP
+    // Its init code, kInit's idiom: a prologue that CODECOPYs the runtime out of itself and returns it (the
+    // create's output is the code the account gets), then the runtime's bytes as data.
+    Bytes init;
+    auto push2 = [](Bytes& b, uint16_t v) {
+        b.push_back(0x61);  // PUSH2
+        b.push_back(static_cast<uint8_t>(v >> 8));
+        b.push_back(static_cast<uint8_t>(v & 0xff));
+    };
+    const uint16_t off = 15;  // the prologue's own length: 3 + 3 + 1 + 1 + 3 + 3 + 1
+    push2(init, static_cast<uint16_t>(runtime.size()));  // CODECOPY's size
+    push2(init, off);                                    // CODECOPY's offset (into this code)
+    init.push_back(0x5f);                                // CODECOPY's destOffset
+    init.push_back(0x39);                                // CODECOPY
+    push2(init, static_cast<uint16_t>(runtime.size()));  // RETURN's size
+    push2(init, 0);                                      // RETURN's offset
+    init.push_back(0xf3);                                // RETURN
+    REQUIRE(init.size() == off);
+    init += runtime;
+    struct Pair {
+        TxRig off, on;
+        Pair()
+            : off{"code_ra_off", 0, false, false},
+              on{"code_ra_on", 0, false, false, true, 0, false, 2, 0,
+                 BlockPipeline::Config{}.parallel_account_fold, 2, 0, false, true,
+                 [](BlockPipeline::Config& pc) { pc.code_readahead = true; }} {}
+    } rig;
+    const Signer creator{61}, caller{62};
+    const evmc::address contract = silkworm::create_address(creator.address, 0);
+    const std::vector<evmc::address> universe{contract, creator.address, caller.address, addr(7)};
+    // Gas limits over the 4 KiB init code's intrinsic gas, and over the runtime's own on the call. The legacy
+    // code deposit costs 200 gas a byte at the create: 4,201 bytes are 840,200 on top of the intrinsic.
+    auto create_tx_big = [&](const Signer& from, uint64_t nonce) {
+        auto tx = tx_base(nonce, 1'200'000);
+        tx.set_data(init);
+        from.sign(tx);
+        return tx;
+    };
+    auto call_tx_big = [&](const Signer& from, uint64_t nonce, const evmc::address& to) {
+        auto tx = tx_base(nonce, 200'000);
+        tx.to = to;
+        Bytes d(32, 0);
+        d[31] = 1;
+        tx.set_data(std::move(d));
+        from.sign(tx);
+        return tx;
+    };
+    // The gas each transaction uses, from a run of the block on a read backend (front_overlap_test's
+    // seal): a create of a 4 KiB body pays EIP-2028/EIP-3860/deposit costs no hand constant predicts.
+    auto sealed_used = [&](const silkworm::BlockHeader& parent, const std::vector<silkworm::Withdrawal>& w,
+                           const std::vector<silkworm::Transaction>& txs) {
+        std::vector<uint64_t> used;
+        auto rt = rig.off.db->begin_read();
+        REQUIRE(rt.has_value());
+        auto blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
+        ::zilkworm::DirectState st{std::span<uint8_t>{blob.data(), blob.size()}};
+        REQUIRE(st.sanitize());
+        DbHostBackend backend{*rig.off.db, *rt};
+        WitnessRecorder rec;
+        st.attach_host(backend, rec);
+        st.insert_header(parent);
+        silkworm::Block b = make_tx_block(parent, w, txs, evmc::bytes32{});
+        // The intrinsic gas counts the calldata's non-zero bytes, which the pipeline's pre-validation caches
+        // on each transaction (set_data leaves it 0); execute_block takes it as given.
+        for (auto& tx : b.transactions) {
+            size_t non_zero = 0;
+            for (const uint8_t byte : tx.data) non_zero += byte != 0;
+            tx.set_data_non_zero_bytes(non_zero);
+        }
+        const auto rules = silkworm::protocol::rule_set_factory(rig.off.chain);
+        REQUIRE(rules != nullptr);
+        silkworm::ExecutionProcessor proc{b, *rules, st, rig.off.chain};
+        std::vector<silkworm::Receipt> receipts;
+        (void)proc.execute_block(receipts);
+        uint64_t prev = 0;
+        size_t i = 0;
+        for (const auto& r : receipts) {
+            INFO("sealed block " << parent.number + 1 << " tx " << i << " data " << b.transactions[i].data.size()
+                 << " to " << b.transactions[i].to.has_value());
+            REQUIRE(r.success);
+            ++i;
+            used.push_back(r.cumulative_gas_used - prev);
+            prev = r.cumulative_gas_used;
+        }
+        rt->abort();
+        return used;
+    };
+    uint64_t number = 1;
+    BlockPipeline::Outcome last_off, last_on;
+    auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs) {
+        const auto parent = rig.off.header(number);
+        REQUIRE(parent == rig.on.header(number));
+        const auto used = sealed_used(parent, w, txs);
+        REQUIRE(used.size() == txs.size());
+        INFO("block " << number + 1 << " gas " << (used.empty() ? 0 : used[0]));
+        const auto probe = rig.off.pipe->execute(make_gas_block(parent, w, txs, used, evmc::bytes32{}));
+        INFO("probe: " << probe.validation_error);
+        REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+        last_off = rig.off.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root));
+        INFO("off: " << last_off.validation_error);
+        REQUIRE(last_off.status == BlockPipeline::Outcome::Status::kValid);
+        last_on = rig.on.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root));
+        INFO("on: " << last_on.validation_error);
+        REQUIRE(last_on.status == BlockPipeline::Outcome::Status::kValid);
+        ++number;
+        CHECK(last_on.state_root == last_off.state_root);
+        CHECK(rig.on.header(number) == rig.off.header(number));
+        CHECK(rig.on.witness(number) == rig.off.witness(number));
+        CHECK(rig.on.state(universe) == rig.off.state(universe));
+    };
+    const std::vector<silkworm::Withdrawal> fund{{0, 1, creator.address, 100'000'000},
+                                                {1, 1, caller.address, 100'000'000}};
+    run(fund, {});
+    run({}, {create_tx_big(creator, 0)});
+    {
+        // The store holds the runtime the create deposited, over several pages, for the call to read.
+        auto rt = rig.on.db->begin_read();
+        REQUIRE(rt.has_value());
+        const auto row = rig.on.db->get_account(*rt, contract);
+        REQUIRE(row.has_value());
+        const auto ours = std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{runtime}));
+        const auto held = rig.on.db->get_code(*rt, row->code_hash);
+        INFO("account hash is ours " << (row->code_hash == ours) << ", stored body "
+             << (held ? static_cast<long>(held->size()) : -1L) << " bytes, ours " << runtime.size());
+        CHECK(row->code_hash == ours);
+        CHECK(held.has_value());
+        CHECK(Bytes{held->data(), held->size()} == runtime);
+    }
+    // The call's body is read from the store: on, one advice over its pages; off, none.
+    run({}, {call_tx_big(caller, 0, contract)});
+    CHECK(last_off.us.code_ra_n == 0);
+    CHECK(last_off.us.code_ra_pages == 0);
+    CHECK(last_on.us.code_ra_n > 0);
+    CHECK(last_on.us.code_ra_pages >= 2);
+    CHECK_FALSE(last_off.code_ra_arm.has_value());  // the flag off: no arm on the line
+    CHECK(last_on.code_ra_arm == std::optional<bool>{true});
 }
 
 // --early-storage-fold: same root, header, witness, state and access list as with the flag off; `first_write` makes every later write unpredicted.

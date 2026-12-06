@@ -7,11 +7,13 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <random>
 #include <thread>
 #include <unistd.h>
 #include <string>
+#include <vector>
 
 #include <zilk_core/core/common_zz/mphf_map.hpp>
 #include <zilk_core/core/state_zz/direct_state.hpp>
@@ -24,6 +26,16 @@ using silkworm::ByteView;
 using silkworm::Bytes;
 
 namespace {
+
+// --code-readahead's test hook: the advises get_code issued (a plain function pointer, so a global).
+struct CodeRaCall {
+    uintptr_t addr;
+    size_t len;
+};
+std::vector<CodeRaCall> g_code_ra_calls;
+void record_code_ra_call(void* p, size_t n) {
+    g_code_ra_calls.push_back({reinterpret_cast<uintptr_t>(p), n});
+}
 
 //! Unique temp path per test, removed on scope exit.
 struct TempDb {
@@ -283,6 +295,57 @@ TEST_CASE("code is content-addressed and insert-only", "[node][hostdb]") {
     auto got = db->get_code(*r, ch);
     REQUIRE(got.has_value());
     CHECK(Bytes{got->data(), got->size()} == code);
+}
+
+TEST_CASE("get_code advises a code value's pages once, only across a page, and only armed", "[node][hostdb][code]") {
+    TempDb tmp{"code_ra"};
+    auto db = tmp.open();
+    const Bytes big(8192, 0x60);  // past one page wherever it lands in the store
+    const auto big_h = keccak_of(big);
+    const Bytes small{0x60, 0x60, 0x60, 0x40};
+    const auto small_h = keccak_of(small);
+    {
+        auto w = db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(db->put_code(*w, big_h, big).has_value());
+        REQUIRE(db->put_code(*w, small_h, small).has_value());
+        REQUIRE(w->commit().has_value());
+    }
+    auto r = db->begin_read();
+    REQUIRE(r.has_value());
+    auto& calls = g_code_ra_calls;
+    calls.clear();
+    db->set_code_readahead(true);
+    db->reset_code_ra_meter();
+    code_ra_madvise_hook_for_test = record_code_ra_call;
+    const auto got = db->get_code(*r, big_h);
+    const auto got_small = db->get_code(*r, small_h);
+    code_ra_madvise_hook_for_test = nullptr;  // a failing check below must not leave the hook behind
+    REQUIRE(got.has_value());
+    REQUIRE(got_small.has_value());
+    CHECK(Bytes{got_small->data(), got_small->size()} == small);
+    CHECK(calls.size() == 1);  // the small value inside one page: no advice
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(got->data());
+    const uintptr_t first = addr & ~uintptr_t{4095};
+    const uintptr_t last = (addr + got->size() + 4095) & ~uintptr_t{4095};
+    CHECK(calls[0].addr == first);
+    CHECK(calls[0].len == last - first);
+    CHECK(calls[0].len >= 2 * 4096);
+    CHECK(calls[0].addr <= addr);
+    CHECK(addr + got->size() <= calls[0].addr + calls[0].len);
+    CHECK(db->code_ra_n() == 1);
+    CHECK(db->code_ra_pages() == calls[0].len / 4096);
+    // Off: the same reads advise nothing.
+    db->set_code_readahead(false);
+    db->reset_code_ra_meter();
+    calls.clear();
+    code_ra_madvise_hook_for_test = record_code_ra_call;
+    const auto again = db->get_code(*r, big_h);
+    code_ra_madvise_hook_for_test = nullptr;
+    REQUIRE(again.has_value());
+    CHECK(calls.empty());
+    CHECK(db->code_ra_n() == 0);
+    CHECK(db->code_ra_pages() == 0);
 }
 
 // ------------------------------------------------------------------ node store

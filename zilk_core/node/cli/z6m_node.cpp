@@ -866,6 +866,12 @@ void usage() {
         "                         fault, on >= 1000, off < 500, 32-block dwell; needs\n"
         "                         --log-detail on;\n"
         "                         us.parts scout_*)\n"
+        "  --code-readahead <on|off|random>\n"
+        "                         HostDb::get_code advises a code value's pages in one madvise\n"
+        "                         when the value crosses a page: the 4 KiB serial faults become\n"
+        "                         one readahead (no copy; a value in one page, no call).\n"
+        "                         Default off; random per block, VALID line code_ra 0/1,\n"
+        "                         us.parts code_ra_n/code_ra_pages\n"
         "  --hot-warm <on|off>\n"
         "                         pick the contracts the txpool keeps hitting and walk\n"
         "                         their storage into the page cache between payloads,\n"
@@ -1099,6 +1105,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool p4_double_read = false;
     bool p4_certain = false, p4_certain_random = false;
     auto spec_scout = BlockPipeline::Config::Scout::kOff;
+    bool code_readahead = false, code_readahead_random = false;
     bool hot_warm = false;
     double hot_warm_gib = 20.0;
     double hot_warm_top_frac = 0.2;
@@ -1332,6 +1339,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                 std::fprintf(stderr, "--spec-scout: on, off, random or auto\n");
                 return 2;
             }
+        }
+        else if (a == "--code-readahead") {
+            const auto k = parse_knob(next("--code-readahead"), /*allow_random=*/true);
+            if (!k) { std::fprintf(stderr, "--code-readahead: on, off or random\n"); return 2; }
+            code_readahead = *k == Knob::On;
+            code_readahead_random = *k == Knob::Random;
         }
         else if (a == "--hot-warm") {
             const std::string v = next("--hot-warm");
@@ -2151,6 +2164,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.p4_certain = p4_certain;
     pc.p4_certain_random = p4_certain_random;
     pc.spec_scout = spec_scout;
+    pc.code_readahead = code_readahead;
+    pc.code_readahead_random = code_readahead_random;
     pc.hot_warm = hot_warm;
     pc.hot_warm_bytes = static_cast<uint64_t>(hot_warm_gib * static_cast<double>(1ull << 30));
     pc.hot_warm_top_frac = hot_warm_top_frac;
