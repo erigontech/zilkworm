@@ -6697,11 +6697,14 @@ TEST_CASE("BlockPipeline: a forkchoice to a sibling ends the same with the targe
         return s;
     };
     auto record = [](Rig& r, uint64_t n) {
-        auto rt = r.db->begin_read();
-        REQUIRE(rt.has_value());
-        const auto bal = r.db->get_bal(*rt, n);
-        const auto undo = r.db->get_undo_raw(*rt, n);
-        return std::make_tuple(r.header(n), r.witness(n), bal ? *bal : Bytes{}, undo ? *undo : Bytes{});
+        Bytes bal, undo;
+        {
+            auto rt = r.db->begin_read();  // closed before header()/witness() open theirs
+            REQUIRE(rt.has_value());
+            if (auto b = r.db->get_bal(*rt, n)) bal = *b;
+            if (auto u = r.db->get_undo_raw(*rt, n)) undo = *u;
+        }
+        return std::make_tuple(r.header(n), r.witness(n), bal, undo);
     };
     auto same = [&](uint64_t n) {
         for (Rig* r : nodes) {
