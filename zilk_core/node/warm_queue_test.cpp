@@ -2017,7 +2017,8 @@ TEST_CASE("The VALID line carries the warming's figures after the older parts, a
                                           "begin_read",
                                           "reset",          "state",              "spec_setup",         "launch",
                                           "spec_wait",      "spec_chains",        "spec_busy_ms",
-                                          "spec_last_ms",   "spec_left_out",      "spec_t50_us",        "spec_t90_us",
+                                          "spec_last_ms",   "spec_left_out",      "spec_left_out_over_cap", "spec_left_out_unclaimed",
+                                          "spec_t50_us",    "spec_t90_us",
                                           "spec_max_chain_txs", "spec_max_chain_gas", "spec_max_tx_gas",
                                           "spec_straggler_ms",  "spec_last_index",    "spec_exec_missing",
                                           "spec_await1_us", "spec_race_run_n",    "spec_race_run_us",
@@ -2073,6 +2074,8 @@ TEST_CASE("The VALID line carries the warming's figures after the older parts, a
     // serial pass was released, and the workers were busy for no longer than all four of them for as long as that took.
     CHECK(p["spec_chains"] == 4);
     CHECK(p["spec_left_out"] == 0);
+    CHECK(p["spec_left_out_over_cap"] == 0);
+    CHECK(p["spec_left_out_unclaimed"] == 0);
     CHECK(p["spec_last_ms"].get<uint64_t>() <= (p["spec_wait"].get<uint64_t>() + 500) / 1000);
     CHECK(p["spec_busy_ms"].get<uint64_t>() <= 4 * (p["spec_last_ms"].get<uint64_t>() + 1) + 1);
 }

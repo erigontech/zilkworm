@@ -38,6 +38,9 @@ struct EarlyFoldMeters {
     uint32_t redone{0};   //!< ...that the check folded itself: started - used
     uint32_t late{0};     //!< ...of which a later diff wrote, deleted or re-coded the account after its copy
     uint32_t writers{0};  //!< accounts the block's diffs wrote storage of
+    //! --fold-parts (plan 6 §3): folds the check had to redo itself in a parts block -- taken back while queued
+    //! behind the parts, or delivered unclean.
+    uint32_t parts_unclean{0};
     uint32_t unknown{0};  //!< transactions that had no published capture when the serial pass ended
     uint32_t unknown_begin{0};  //!< ...when it began
     uint32_t hook_us{0};  //!< the engine thread's time in the observer (copies included)
@@ -45,8 +48,10 @@ struct EarlyFoldMeters {
     uint32_t work_us{0};  //!< the used folds' own wall time, which the check did not spend
     //! The takes that waited for a fold still running (the early_fold_wait_us inside): awaited how many,
     //! await_slots the largest awaited fold's slots, await_work_us that fold's own wall, await_busy the
-    //! fold threads busy at the first wait.
+    //! fold threads busy at the first wait. Plan 6 idea 0: of that fold's written slots, await_slots_cap
+    //! by captured transactions, await_slots_nocap by no-capture ones.
     uint32_t awaited{0}, await_slots{0}, await_work_us{0}, await_busy{0};
+    uint32_t await_slots_cap{0}, await_slots_nocap{0};
     uint32_t parts_n{0};       //!< --fold-parts: parts of the folds taken
     uint32_t parts_engine{0};  //!< ...that the engine thread ran (no thread had begun them)
 };
@@ -72,8 +77,10 @@ class EarlyFoldSet {
         ::silkworm::cmd::state_transition::PartResult part;  //!< a part's, valid if `clean`
     };
 
-    EarlyFoldSet(OpenBackend open, ::zilkworm::NodeSink* sink, uint32_t delay_us, int engine_cpu)
-        : open_{std::move(open)}, sink_{sink}, delay_us_{delay_us}, engine_cpu_{engine_cpu} {}
+    EarlyFoldSet(OpenBackend open, ::zilkworm::NodeSink* sink, uint32_t delay_us, int engine_cpu,
+                 bool unclean_for_test = false)
+        : open_{std::move(open)}, sink_{sink}, delay_us_{delay_us}, engine_cpu_{engine_cpu},
+          unclean_for_test_{unclean_for_test} {}
 
     //! Engine thread; the task lives as long as the set.
     Task* submit(::silkworm::cmd::state_transition::FoldSlots&& slots, bool split = false);
@@ -98,6 +105,8 @@ class EarlyFoldSet {
     ::zilkworm::NodeSink* const sink_;
     const uint32_t delay_us_;
     const int engine_cpu_;
+    const bool unclean_for_test_;            //!< tests: the first fold a thread runs comes back unclean, once
+    std::atomic<bool> unclean_used_{false};
     std::mutex mu_;
     std::condition_variable cv_, done_cv_;
     std::deque<Task*> queue_;
@@ -134,6 +143,7 @@ class EarlyFolds final : public ::silkworm::AppliedObserver, public ::silkworm::
         bool wrong_root{false};   //!< tests: every fold taken names a wrong root
         bool parts{false};        //!< --fold-parts: folds of >= kFoldPartsMinSlots slots run as parts
         const ::zilkworm::HostBackend* engine_backend{nullptr};  //!< the engine's, for the parts it runs; null: it runs none
+        bool unclean_for_test{false};  //!< tests: the first fold a thread runs comes back unclean, once
     };
     explicit EarlyFolds(Env env);
     ~EarlyFolds() override { end(); }
@@ -150,7 +160,7 @@ class EarlyFolds final : public ::silkworm::AppliedObserver, public ::silkworm::
     void settle() noexcept;
     const EarlyFoldMeters& meters() const noexcept { return meters_; }
 
-    void on_applied(uint32_t block_access_index, const evmone::state::StateDiff& diff) noexcept override;
+    void on_applied(uint32_t block_access_index, const evmone::state::StateDiff& diff, bool captured) noexcept override;
     Claim claim(const evmc::address& addr) noexcept override;
     std::unique_ptr<::silkworm::cmd::state_transition::EarlyResult> take(const evmc::address& addr) noexcept override;
 
@@ -167,6 +177,8 @@ class EarlyFolds final : public ::silkworm::AppliedObserver, public ::silkworm::
         bool dirty{false};          //!< written after its copy
         bool queued{false};         //!< written and not started
         EarlyFoldSet::Task* task{nullptr};
+        //! --log-detail (plan 6 idea 0): the slots its applied diffs wrote, by kind (writes, not distinct keys).
+        uint32_t slots_cap{0}, slots_nocap{0};
     };
     struct Due {
         int32_t at;
@@ -184,7 +196,8 @@ class EarlyFolds final : public ::silkworm::AppliedObserver, public ::silkworm::
     void scan_capture(uint32_t i, const ::silkworm::TxCapture& c);
     void start(Acct& a);
     void requeue_waiting(int32_t t);
-    std::unique_ptr<::silkworm::cmd::state_transition::EarlyResult> take_parts(EarlyFoldSet::Task& whole) noexcept;
+    void note_await(Acct& a, uint32_t slots) noexcept;
+    std::unique_ptr<::silkworm::cmd::state_transition::EarlyResult> take_parts(EarlyFoldSet::Task& whole, Acct& a) noexcept;
 
     Env env_;
     std::shared_ptr<EarlyFoldSet> set_;

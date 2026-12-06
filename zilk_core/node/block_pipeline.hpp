@@ -109,6 +109,8 @@ class BlockPipeline {
         bool early_fold_first_write{false};
         //! A fold thread waits this long before each early fold.
         uint32_t early_fold_delay_us{0};
+        //! The first early fold (a part, with --fold-parts) comes back unclean, so the check folds it again.
+        bool early_fold_unclean_for_test{false};
         //! The serial pass waits for every early fold started, so the check finds them done.
         bool early_fold_settle{false};
         //! Every early fold the check takes names a wrong storage root.
@@ -538,7 +540,7 @@ class BlockPipeline {
         bool root_writes_only{false};
         //! --early-storage-fold (docs/host-exec/early-fold.md); needs the parallel folds, the captures and root_writes_only.
         bool early_storage_fold{false};
-        //! The early-fold threads (not a flag of the node).
+        //! The early-fold threads (--early-fold-threads).
         unsigned early_fold_threads{3};
         //! --fold-parts: an early fold of >= kFoldPartsMinSlots slots runs as 16 top-nibble parts; random: per block,
         //! VALID line fold_parts. Wins: random over fold_parts.

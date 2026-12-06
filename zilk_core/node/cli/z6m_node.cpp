@@ -574,6 +574,8 @@ void usage() {
         "                         (default off; needs --early-storage-fold). random: per block\n"
         "                         (a hash of its number). VALID line: fold_parts 0/1,\n"
         "                         fold_parts_n, fold_parts_engine\n"
+        "  --early-fold-threads <n>\n"
+        "                         the threads the early storage folds run on (default 3)\n"
         "  --rebase-acct <on|off|random>\n"
         "                         keep the account path's DB-answered probes in flat per-block\n"
         "                         stores (one allocation per doubling) instead of the nested\n"
@@ -1050,6 +1052,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool root_writes_only_given = false;
     bool early_storage_fold = node_defaults::kEarlyStorageFold;     // --early-storage-fold: storage folds start under the serial pass
     bool early_fold_given = false;
+    unsigned early_fold_threads = 3;  // --early-fold-threads: the threads the early storage folds run on
     bool fold_parts = false, fold_parts_random = false, fold_parts_given = false;  // --fold-parts
     size_t flat_cache_mb = 8192;
     bool flat_cache_mb_given = false;
@@ -1220,6 +1223,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             fold_parts = *k == Knob::On;
             fold_parts_random = *k == Knob::Random;
             fold_parts_given = true;
+        }
+        else if (a == "--early-fold-threads") {
+            if (!num("--early-fold-threads", early_fold_threads, 0, kMaxThreads)) return 2;
         }
         else if (a == "--node-cache-mb") {
             // In MiB, and shifted into bytes below: past this the shift wraps.
@@ -2192,6 +2198,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.witness_defer = witness_defer;
     pc.root_writes_only = root_writes_only;
     pc.early_storage_fold = early_storage_fold;
+    pc.early_fold_threads = early_fold_threads;
     pc.fold_parts = fold_parts;
     pc.fold_parts_random = fold_parts_random;
     pc.catchup_commit_batch = catchup_commit_batch;

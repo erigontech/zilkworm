@@ -15,6 +15,7 @@
 
 #include <evmc/evmc.hpp>
 
+#include <zilk_core/core/execution/tx_capture.hpp>  // NocapTx
 #include <zilk_core/dev/parallel_folds.hpp>  // RootUs
 #include <zilk_core/node/host_types.hpp>  // Error
 #include <zilk_core/node/write_coalescing.hpp>  // CoalesceReport
@@ -105,6 +106,8 @@ struct Outcome {
         //! The speculative pass and how it went; the only two figures in milliseconds are
         //! the two named so. Glossary: docs/host-exec/valid-line.md.
         uint32_t spec_chains{0}, spec_busy_ms{0}, spec_last_ms{0}, spec_left_out{0};
+        //! spec_left_out split (plan 6 idea 0): chains over a worker's cap, and claimable ones no worker took.
+        uint32_t spec_left_out_over_cap{0}, spec_left_out_unclaimed{0};
         //! The pass's tail: when half and nine tenths of the captures had published (spec_t50_us/spec_t90_us).
         uint32_t spec_t50_us{0}, spec_t90_us{0};
         //! What the pass had to work through, its tail, the misses and the race's waits
@@ -177,9 +180,13 @@ struct Outcome {
             early_fold_writers{0}, early_fold_unknown{0}, early_fold_unknown_begin{0}, early_fold_pf_skip{0},
             //! The waits inside early_fold_wait_us (EarlyFolds::take on a fold still running): awaited how many
             //! took that, await_slots the largest awaited fold's slots, await_work_us that fold's own wall,
-            //! await_busy the fold threads busy at the first wait.
+            //! await_busy the fold threads busy at the first wait. Plan 6 idea 0: of that fold's slots, the
+            //! writes by captured (await_slots_cap) and no-capture (await_slots_nocap) transactions.
             early_fold_awaited{0}, early_fold_await_slots{0}, early_fold_await_work_us{0}, early_fold_await_busy{0},
-            fold_parts_n{0}, fold_parts_engine{0};  //!< --fold-parts: parts run, ...by the engine thread
+            early_fold_await_slots_cap{0}, early_fold_await_slots_nocap{0},
+            //! --fold-parts: parts run, ...by the engine thread, and plan 6 §3's counter: folds the check had
+            //! to redo itself in a parts block.
+            fold_parts_n{0}, fold_parts_engine{0}, early_fold_parts_unclean{0};
         //! The storage folds of this check (dev/parallel_folds.hpp FoldStats), in none
         //! of the sums: parallel the folds a worker ran whose result was used, redo
         //! the ones a worker ran that were thrown away and folded again on the engine
@@ -223,6 +230,10 @@ struct Outcome {
             uint32_t validate_first{0}, validate_mdbx{0};
             uint32_t reexec_n{0}, reexec_first{0}, reexec_mdbx{0};
             uint32_t nocap_n{0}, nocap_first{0}, nocap_mdbx{0};
+            //! --log-detail (plan 6 idea 0): the block's three costliest no-capture executions (Silkworm::NocapTx,
+            //! by db_us + evm_us), nocap_top_n of them. "ser_nocap_top" on the line.
+            ::silkworm::NocapTx nocap_top[::silkworm::SerialStats::kTopNocap];
+            uint32_t nocap_top_n{0};
             //! The meter's own cost: laps marked, and what one mark costs (measured once,
             //! when the pipeline is made).
             uint32_t marks{0}, mark_ns{0};

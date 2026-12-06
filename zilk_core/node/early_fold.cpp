@@ -222,7 +222,9 @@ void EarlyFoldSet::work() noexcept {
         } catch (...) {
             ok = false;
         }
-        t->clean = ok;
+        // Tests: the first fold actually run (a part of a split one, or a whole one) comes back unclean, once.
+        const bool ran_fold = t->nib >= 0 || !t->split;
+        t->clean = ok && !(unclean_for_test_ && ran_fold && !unclean_used_.exchange(true));
         t->state.store(kDone, std::memory_order_release);
         { std::lock_guard lk{mu_}; --running_; }  // a waiter that has checked the state is on done_cv_ before this notify
         done_cv_.notify_all();
@@ -252,7 +254,8 @@ EarlyFolds::EarlyFolds(Env env) : env_{std::move(env)} {}
 
 void EarlyFolds::begin() {
     const auto t0 = clock::now();
-    set_ = std::make_shared<EarlyFoldSet>(env_.open_backend, env_.sink, env_.delay_us, env_.engine_cpu);
+    set_ = std::make_shared<EarlyFoldSet>(env_.open_backend, env_.sink, env_.delay_us, env_.engine_cpu,
+                                          env_.unclean_for_test);
     accts_.reserve(1024);
     unscanned_.reserve(env_.txs);
     for (uint32_t i = 0; i < env_.txs; ++i) unscanned_.push_back(i);
@@ -405,7 +408,7 @@ void EarlyFolds::start(Acct& a) {
     snap_ns_ += ns_since(t0);
 }
 
-void EarlyFolds::on_applied(uint32_t idx, const evmone::state::StateDiff& diff) noexcept {
+void EarlyFolds::on_applied(uint32_t idx, const evmone::state::StateDiff& diff, bool captured) noexcept {
     if (!began_ || ended_) return;
     const auto t0 = clock::now();
     try {
@@ -419,6 +422,10 @@ void EarlyFolds::on_applied(uint32_t idx, const evmone::state::StateDiff& diff) 
             if (m.code) taint(a);
             if (wrote) {
                 note_write(a, t);
+                // Plan 6 idea 0: the fold's slots by their writer's kind (writes, not distinct keys).
+                const auto n = static_cast<uint32_t>(std::min<size_t>(m.modified_storage.size(), UINT32_MAX));
+                if (captured) a.slots_cap += n;
+                else a.slots_nocap += n;
                 if (a.task == nullptr) wrote_now_.push_back(&a);
             }
         }
@@ -447,37 +454,55 @@ void EarlyFolds::on_applied(uint32_t idx, const evmone::state::StateDiff& diff) 
     hook_ns_ += ns_since(t0);
 }
 
+//! The await of `a`'s fold, `slots` of them: awaited grows; the largest awaited fold's slots (ties: the last,
+//! so await_work_us is always the largest fold's), and the kinds of its writers (plan 6 idea 0), replace the
+//! figures. await_busy is the fold threads busy at the first wait.
+void EarlyFolds::note_await(Acct& a, uint32_t slots) noexcept {
+    ++meters_.awaited;
+    if (slots >= meters_.await_slots) {
+        meters_.await_slots = slots;
+        meters_.await_work_us = 0;
+        meters_.await_slots_cap = a.slots_cap;
+        meters_.await_slots_nocap = a.slots_nocap;
+    }
+    if (meters_.await_busy == 0) meters_.await_busy = set_->busy();
+}
+
 EarlyFolds::Claim EarlyFolds::claim(const evmc::address& addr) noexcept {
     const auto it = accts_.find(addr);
     if (it == accts_.end() || it->second.task == nullptr || it->second.dirty) return kNone;
     Acct& a = it->second;
     auto& task = *a.task;
     const uint8_t s = task.state.load(std::memory_order_acquire);
-    if (s == EarlyFoldSet::kDone) return !task.parts.empty() ? kRunning : task.clean ? kReady : kNone;
-    if (s == EarlyFoldSet::kQueued && set_->steal(task)) return kNone;  // no thread has begun it: the check's pool is as good
+    if (s == EarlyFoldSet::kDone) {
+        if (!task.parts.empty()) return kRunning;
+        if (task.clean) return kReady;
+        if (env_.parts) ++meters_.parts_unclean;  // run whole and unclean in a parts block: the check folds it again
+        return kNone;
+    }
+    if (s == EarlyFoldSet::kQueued && set_->steal(task)) {
+        if (env_.parts) ++meters_.parts_unclean;  // still queued behind the parts: the check folds it itself
+        return kNone;
+    }
     return s == EarlyFoldSet::kStolen ? kNone : kRunning;
 }
 
 std::unique_ptr<EarlyResult> EarlyFolds::take(const evmc::address& addr) noexcept {
     const auto it = accts_.find(addr);
     if (it == accts_.end() || it->second.task == nullptr) return nullptr;
-    auto& task = *it->second.task;
+    Acct& a = it->second;
+    auto& task = *a.task;
     if (task.split) {
         set_->wait_done(task);  // the split: one keccak a slot
-        if (!task.parts.empty()) return take_parts(task);
+        if (!task.parts.empty()) return take_parts(task, a);
     }
     const bool waited = task.state.load(std::memory_order_acquire) != EarlyFoldSet::kDone;
-    if (waited) {
-        ++meters_.awaited;
-        const auto slots = static_cast<uint32_t>(task.slots.rows.size());
-        if (slots >= meters_.await_slots) {  // ties: the last, so await_work_us is always the largest fold's
-            meters_.await_slots = slots;
-            meters_.await_work_us = 0;
-        }
-        if (meters_.await_busy == 0) meters_.await_busy = set_->busy();
-    }
+    if (waited) note_await(a, static_cast<uint32_t>(task.slots.rows.size()));
     set_->wait_done(task);
-    if (!task.clean) return nullptr;
+    if (!task.clean) {
+        if (env_.parts) ++meters_.parts_unclean;  // unclean in a parts block: the check folds it again
+        return nullptr;
+    }
     try {
         auto r = std::make_unique<EarlyResult>(std::move(task.result));
         if (env_.wrong_root) r->root.bytes[0] ^= 1;
@@ -494,7 +519,7 @@ std::unique_ptr<EarlyResult> EarlyFolds::take(const evmc::address& addr) noexcep
 }
 
 //! Runs here the parts no thread has begun, then waits for the rest, then combines them.
-std::unique_ptr<EarlyResult> EarlyFolds::take_parts(EarlyFoldSet::Task& whole) noexcept {
+std::unique_ptr<EarlyResult> EarlyFolds::take_parts(EarlyFoldSet::Task& whole, Acct& a) noexcept {
     const auto& parts = whole.parts;
     meters_.parts_n += static_cast<uint32_t>(parts.size());
     uint32_t pool_us = 0;
@@ -524,15 +549,7 @@ std::unique_ptr<EarlyResult> EarlyFolds::take_parts(EarlyFoldSet::Task& whole) n
         set_->wait_done(p);
         pool_us += p.part.run_us;
     }
-    if (waited) {
-        ++meters_.awaited;
-        const auto slots = static_cast<uint32_t>(whole.slots.rows.size());
-        if (slots >= meters_.await_slots) {
-            meters_.await_slots = slots;
-            meters_.await_work_us = 0;
-        }
-        if (meters_.await_busy == 0) meters_.await_busy = set_->busy();
-    }
+    if (waited) note_await(a, static_cast<uint32_t>(whole.slots.rows.size()));
     try {
         std::vector<PartResult> rs;
         rs.reserve(parts.size());
@@ -541,7 +558,10 @@ std::unique_ptr<EarlyResult> EarlyFolds::take_parts(EarlyFoldSet::Task& whole) n
             if (!ok) break;
             rs.push_back(std::move(p->part));
         }
-        if (!ok) return nullptr;
+        if (!ok) {
+            ++meters_.parts_unclean;  // a part taken back or unclean: the check folds the account again
+            return nullptr;
+        }
         auto r = std::make_unique<EarlyResult>();
         if (!::silkworm::cmd::state_transition::combine_parts(whole.slots.addr, rs, env_.sink, *r)) return nullptr;
         r->run_us = pool_us;

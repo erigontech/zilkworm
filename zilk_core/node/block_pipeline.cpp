@@ -210,6 +210,8 @@ BlockPipeline::Outcome::Micros::Serial serial_figures(const silkworm::SerialStat
     f.nocap_n = st[Id::kNocap].n;
     f.nocap_first = st[Id::kNocap].first_total();
     f.nocap_mdbx = st[Id::kNocap].db_total();
+    f.nocap_top_n = std::min<uint32_t>(st.nocap_top_n, silkworm::SerialStats::kTopNocap);
+    for (uint32_t i = 0; i < f.nocap_top_n; ++i) f.nocap_top[i] = st.nocap_top[i];
     for (unsigned i = 0; i < Id::kLaps; ++i) f.marks += st.phase[i].n;
     return f;
 }
@@ -1957,7 +1959,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                     [this, &node_cache, on_overlay = plan.on_overlay()] { return open_early_backend(db_, on_overlay, node_cache); },
                     state, *reuse_table, block.transactions.size(), &sink_,
                     eth != nullptr && eth->early_fold_first_write, eth != nullptr ? eth->early_fold_delay_us : 0u,
-                    cfg_.engine_cpu, eth != nullptr && eth->early_fold_wrong_root, parts, &backend});
+                    cfg_.engine_cpu, eth != nullptr && eth->early_fold_wrong_root, parts, &backend,
+                    eth != nullptr && eth->early_fold_unclean_for_test});
                 early->begin();
                 chain.set_applied_observer(&*early);
                 out.us.early_fold_mode = 1;
@@ -2404,6 +2407,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             u.spec_busy_ms = ms(busy);
             u.spec_last_ms = last == clock::time_point{} ? 0u : ms(last - sp.t_launch1);
             u.spec_left_out = saturate(spec_chains->left_out_chains());
+            u.spec_left_out_over_cap = saturate(spec_chains->over_cap_chains());
+            u.spec_left_out_unclaimed = saturate(spec_chains->unclaimed_chains());
             u.spec_max_chain_txs = saturate(spec_chains->max_chain_txs());
             u.spec_max_chain_gas = saturate(spec_chains->max_chain_gas());
             u.spec_max_tx_gas = saturate(max_tx_gas);
@@ -2683,8 +2688,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             u.early_fold_await_slots = em.await_slots;
             u.early_fold_await_work_us = em.await_work_us;
             u.early_fold_await_busy = em.await_busy;
+            u.early_fold_await_slots_cap = em.await_slots_cap;
+            u.early_fold_await_slots_nocap = em.await_slots_nocap;
             u.fold_parts_n = em.parts_n;
             u.fold_parts_engine = em.parts_engine;
+            u.early_fold_parts_unclean = em.parts_unclean;
         }
         if (root_writes_only) {
             // What the pre-reply fold read: position-served node reads, the
