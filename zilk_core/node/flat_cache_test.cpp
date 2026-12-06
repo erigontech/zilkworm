@@ -5207,8 +5207,8 @@ TEST_CASE("BlockPipeline with --code-readahead on answers and commits as it does
     struct Pair {
         TxRig off, on;
         Pair()
-            : off{"code_ra_off", kAmple, false, false},
-              on{"code_ra_on", kAmple, false, false, true, 0, false, 2, 0,
+            : off{"code_ra_off", 0, false, false},
+              on{"code_ra_on", 0, false, false, true, 0, false, 2, 0,
                  BlockPipeline::Config{}.parallel_account_fold, 2, 0, false, true,
                  [](BlockPipeline::Config& pc) { pc.code_readahead = true; }} {}
     } rig;
@@ -5299,7 +5299,7 @@ TEST_CASE("BlockPipeline with --code-readahead on answers and commits as it does
     CHECK(last_off.us.code_ra_pages == 0);
     CHECK(last_on.us.code_ra_n > 0);
     CHECK(last_on.us.code_ra_pages >= 2);
-    CHECK(last_off.code_ra_arm == std::optional<bool>{false});
+    CHECK_FALSE(last_off.code_ra_arm.has_value());  // the flag off: no arm on the line
     CHECK(last_on.code_ra_arm == std::optional<bool>{true});
 }
 
