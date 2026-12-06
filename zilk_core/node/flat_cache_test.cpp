@@ -6309,6 +6309,7 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the awaited fold's slots by 
     for (uint8_t slot = 1; slot <= 2; ++slot) {
         auto tx = call_tx(callers[0], slot - 1, contract, slot);  // one sender: a chain of 2 x 20 Mgas, over the cap
         tx.gas_limit = 20'000'000;
+        callers[0].sign(tx);  // the gas limit is signed: sign again after raising it
         txs.push_back(std::move(tx));
     }
     for (uint8_t slot = 3; slot <= 5; ++slot) txs.push_back(call_tx(callers[slot - 2], 0, contract, slot));
