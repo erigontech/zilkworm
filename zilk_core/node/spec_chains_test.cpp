@@ -1759,12 +1759,17 @@ TEST_CASE("BlockPipeline: --overcap-chains admits a chain whose declared gas is 
 
 TEST_CASE("BlockPipeline: --overcap-chains stops a chain once its gas used passes the cap", "[node][spec][pipeline][cap]") {
     // Block 1 holds 50,000 gas. The block below claims 1,000 used -- a header that lies -- but its one sender's six transfers
-    // use 21,000 each: an invalid block whose chain burns past the cap. The worker runs three (63,000 > 50,000) and stops; the
-    // three after are not run, and the block still answers. No ancestor cache: a root mismatch against a kept set is re-run,
-    // and the second run would hide the first's stop.
+    // use 21,000 each: an invalid block whose chain burns past the cap. On, the worker runs three (63,000 > 50,000) and stops;
+    // off, the chain is left out and nothing runs. The serial pass's own error (the gas inclusion rule) comes after the
+    // barrier, which waits for the worker, so the stop is the only thing that can end the chain at three. The spec figures
+    // are not read here: an insert_block error returns before the pass's meters are written (spec_pass.cpp's figures
+    // share that exit on every block the serial pass rejects early).
     Rigs rigs;
-    rigs.add("overcap_stop", {.workers = 2, .reuse = 1, .witness = false, .ancestor_cache = false, .overcap = true,
-                              .base_gas_limit = 50'000});
+    const RigOptions stop{.workers = 2, .reuse = 1, .witness = false, .ancestor_cache = false, .base_gas_limit = 50'000};
+    rigs.add("overcap_stop_off", stop);
+    RigOptions stop_on = stop;
+    stop_on.overcap = true;
+    rigs.add("overcap_stop_on", stop_on);
     const evmc::address X = acct(800);
     rigs.universe = {X};
     rigs.fund({X});
@@ -1773,17 +1778,16 @@ TEST_CASE("BlockPipeline: --overcap-chains stops a chain once its gas used passe
     for (uint64_t k = 0; k < 6; ++k) txs.push_back(make_tx(X, k, acct(9800 + k)));
     auto block = make_block(parent, {}, txs, evmc::bytes32{});
     block.header.gas_used = 1'000;
-    const auto out = rigs.rigs[0]->run(block);
-    REQUIRE(out.status == BlockPipeline::Outcome::Status::kInvalid);
-    CHECK(out.us.overcap_chains == 1);
-    CHECK(out.us.overcap_txs_run == 3);
-    CHECK(out.us.spec_left_out == 0);
-    const Rig& r = *rigs.rigs[0];
+    const auto off = rigs.rigs[0]->run(block);
+    REQUIRE(off.status == BlockPipeline::Outcome::Status::kInvalid);
+    const auto on = rigs.rigs[1]->run(block);
+    REQUIRE(on.status == BlockPipeline::Outcome::Status::kInvalid);
     for (size_t i = 0; i < txs.size(); ++i) {
         INFO("transaction " << i);
-        CHECK(r.probe->times[i].load() == (i < 3 ? 1 : 0));
+        CHECK(rigs.rigs[0]->probe->times[i].load() == 0);       // left out whole: no capture, no run
+        CHECK(rigs.rigs[1]->probe->times[i].load() == (i < 3 ? 1 : 0));  // admitted: the first three, then the stop
     }
-    CHECK(r.probe->late.load() == 0);  // nothing ran after execute() returned
+    CHECK(rigs.rigs[1]->probe->late.load() == 0);  // nothing ran after execute() returned
 }
 
 TEST_CASE("BlockPipeline: with one heavy sender, many light ones and every cold read slow, the pass's tail is the "

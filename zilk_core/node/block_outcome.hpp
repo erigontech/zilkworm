@@ -105,8 +105,7 @@ struct Outcome {
         //! The speculative pass and how it went; the only two figures in milliseconds are
         //! the two named so. Glossary: docs/host-exec/valid-line.md.
         uint32_t spec_chains{0}, spec_busy_ms{0}, spec_last_ms{0}, spec_left_out{0};
-        //! --overcap-chains: the chains admitted with their declared gas over the cap, and the transactions of them the pass ran
-        //! (fewer than their own when the stop tripped).
+        //! --overcap-chains: the chains admitted with their declared gas over the cap, and the transactions of them the pass ran.
         uint32_t overcap_chains{0}, overcap_txs_run{0};
         //! The pass's tail: when half and nine tenths of the captures had published (spec_t50_us/spec_t90_us).
         uint32_t spec_t50_us{0}, spec_t90_us{0};
