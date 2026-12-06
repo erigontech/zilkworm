@@ -1396,6 +1396,8 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                         : std::string{}) +
                                 (job.out.fold_warm_arm ? ",\"fold_warm\":" + std::to_string(*job.out.fold_warm_arm ? 1 : 0)
                                                         : std::string{}) +
+                                (job.out.warm_yield_arm ? ",\"warm_yield\":" + std::to_string(*job.out.warm_yield_arm ? 1 : 0)
+                                                        : std::string{}) +
                                 (job.out.rebase_acct_arm ? ",\"rebase_acct\":" + std::to_string(*job.out.rebase_acct_arm ? 1 : 0)
                                                          : std::string{}) +
                                 (job.out.certain_arm ? ",\"certain\":" + std::to_string(*job.out.certain_arm ? 1 : 0)
@@ -1693,6 +1695,11 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 ",\"warm_tail\":" + std::to_string(job.out.us.warm_tail) +
                                 ",\"warm_width\":" + std::to_string(job.out.us.warm_width) +
                                 ",\"warm_peak\":" + std::to_string(job.out.us.warm_peak) +
+                                // --warm-yield: the drains' time in the switch's way, the paths it left, the reads in
+                                // flight when it went on.
+                                ",\"warm_yield_us\":" + std::to_string(job.out.us.warm_yield_us) +
+                                ",\"warm_yield_jobs\":" + std::to_string(job.out.us.warm_yield_jobs) +
+                                ",\"warm_yield_bypass\":" + std::to_string(job.out.us.warm_yield_bypass) +
                                 // The re-speculation (respec.hpp); its r3 members are there only when the
                                 // block ran a third round.
                                 respec_parts_json(job.out) +

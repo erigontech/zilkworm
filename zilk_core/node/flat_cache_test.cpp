@@ -5335,9 +5335,9 @@ TEST_CASE("The VALID line of engine_newPayload carries the re-speculation's figu
                                           "respec_map_us",   "respec_wait_us",   "respec_check_us",  "respec_grace_n",
                                           "respec_grace_claimed", "respec_grace_us", "respec_late_txs",
                                           "respec_late_queued", "respec_late_us"};
-    const auto peak = std::find(parts.begin(), parts.end(), "warm_peak");
+    const auto peak = std::find(parts.begin(), parts.end(), "warm_yield_bypass");  // the last of the warming's
     REQUIRE(peak != parts.end());
-    REQUIRE(static_cast<size_t>(parts.end() - peak) > respec.size() + 1);
+    REQUIRE(parts.end() - peak > static_cast<std::ptrdiff_t>(respec.size()) + 1);
     CHECK(std::vector<std::string>(std::next(peak), std::next(peak, 1 + static_cast<std::ptrdiff_t>(respec.size()))) == respec);
     const auto first_ser = std::find_if(parts.begin(), parts.end(), [](const std::string& k) { return k.starts_with("ser_"); });
     REQUIRE(first_ser != parts.end());
@@ -6469,6 +6469,93 @@ TEST_CASE("BlockPipeline with --fold-warm: the same blocks end as they do with t
         run({}, txs, std::vector<uint64_t>(80, kSetGas));
     }
     CHECK(warm_slots > 0);
+}
+
+// --warm-yield: same root, header, witness, state and BAL as with the flag off; slow paths at a width of one, so the
+// switch ends the warming in a block whose serial pass is long done.
+TEST_CASE("BlockPipeline with --warm-yield: the same blocks end as they do with the flag off",
+          "[node][flatcache][pipeline][prefetch][yield]") {
+    const FoldThreads fold_threads{4};
+    const Signer creator{21};
+    const Signer callers[]{Signer{31}, Signer{32}, Signer{33}, Signer{34}, Signer{35}, Signer{36}};
+    const evmc::address contract = silkworm::create_address(creator.address, 0);
+    auto tune = [](BlockPipeline::Config& pc) {
+        pc.ancestor_cache = false;
+        pc.warm_width = 1;  // the warming walks one path at a time: the slow tail crosses the prefetch's start
+    };
+    TxRig off{"wy_id_off", kAmple, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
+              tune};
+    TxRig on{"wy_id_on", kAmple, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
+             [&](BlockPipeline::Config& pc) {
+                 tune(pc);
+                 pc.warm_yield = true;
+             }};
+    off.hooks.warm_probe_for_test = [](const prefetch::PathJob&) {
+        std::this_thread::sleep_for(std::chrono::microseconds{500});
+    };
+    on.hooks.warm_probe_for_test = [](const prefetch::PathJob&) {
+        std::this_thread::sleep_for(std::chrono::microseconds{500});
+    };
+    std::vector<evmc::address> universe{contract};
+    for (const auto& s : callers) universe.push_back(s.address);
+    universe.push_back(creator.address);
+    uint64_t number = 1;
+    uint64_t nonce[6]{};
+    uint64_t left = 0;
+    auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs,
+                   const std::vector<uint64_t>& used) {
+        const auto parent = off.header(number);
+        REQUIRE(parent == on.header(number));
+        const auto probe = off.pipe->execute(make_gas_block(parent, w, txs, used, evmc::bytes32{}));
+        REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+        const auto a = off.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root));
+        REQUIRE(a.status == BlockPipeline::Outcome::Status::kValid);
+        REQUIRE(off.pipe->sync());
+        auto b = on.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root));
+        INFO("block " << number + 1 << ": " << b.validation_error);
+        REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
+        REQUIRE(on.pipe->sync());
+        ++number;
+        CHECK(b.state_root == a.state_root);
+        CHECK(on.header(number) == off.header(number));
+        CHECK(on.witness(number) == off.witness(number));
+        CHECK(b.witness_bytes == a.witness_bytes);
+        CHECK(on.state(universe) == off.state(universe));
+        auto rt = on.db->begin_read();
+        auto rt2 = off.db->begin_read();
+        REQUIRE(rt.has_value());
+        REQUIRE(rt2.has_value());
+        const auto bal_on = on.db->get_bal(*rt, number);
+        const auto bal_off = off.db->get_bal(*rt2, number);
+        REQUIRE(bal_on.has_value());
+        REQUIRE(bal_off.has_value());
+        CHECK(*bal_on == *bal_off);
+        // Off: no arm, no figures. On: the arm, and nothing lost between the warmed paths and the left ones.
+        CHECK_FALSE(a.warm_yield_arm.has_value());
+        CHECK(a.us.warm_yield_us == 0);
+        CHECK(a.us.warm_yield_jobs == 0);
+        CHECK(a.us.warm_yield_bypass == 0);
+        if (b.us.warm_distinct > 0) {
+            CHECK(b.warm_yield_arm == std::optional<bool>{true});
+            CHECK(b.us.warm_done + b.us.warm_yield_jobs == b.us.warm_distinct);
+            left += b.us.warm_yield_jobs;
+        }
+    };
+    std::vector<silkworm::Withdrawal> fund;
+    uint64_t wi = 0;
+    fund.push_back({wi++, 1, creator.address, 100'000'000});
+    for (const auto& c : callers) fund.push_back({wi++, 1, c.address, 100'000'000});
+    run(fund, {}, {});
+    run({}, {create_tx(creator, 0, kInit)}, {kCreateGas});
+    for (uint8_t k = 0; k < 2; ++k) {
+        std::vector<silkworm::Transaction> txs;
+        for (uint8_t i = 0; i < 60; ++i)
+            txs.push_back(call_tx(callers[i % 6], nonce[i % 6]++, contract, static_cast<uint8_t>(k * 60 + i + 1)));
+        run({}, txs, std::vector<uint64_t>(60, kSetGas));
+    }
+    off.hooks.warm_probe_for_test = nullptr;
+    on.hooks.warm_probe_for_test = nullptr;
+    CHECK(left > 0);  // the switch met paths still queued
 }
 
 TEST_CASE("The VALID line carries the account fold's and the deferred witness's figures after the witness's, us, majflt and io still last",

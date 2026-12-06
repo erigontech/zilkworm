@@ -582,6 +582,14 @@ void usage() {
         "                         needs --early-storage-fold and --prefetch-threads > 1). random:\n"
         "                         per block (a hash of its number). VALID line: fold_warm 0/1,\n"
         "                         us.parts fold_warm_slots\n"
+        "  --warm-yield <on|off|random>\n"
+        "                         from the prefetch stage's start to its join (the launcher's) the\n"
+        "                         speculative warming takes no new path: each warm thread\n"
+        "                         finishes the path in hand and returns, so the payload's prefetch\n"
+        "                         reads are not issued behind warm reads on a slow drive (default\n"
+        "                         off; needs the shared warming and --prefetch-threads > 1). random:\n"
+        "                         per block (a hash of its number). VALID line: warm_yield 0/1,\n"
+        "                         us.parts warm_yield_us/_jobs/_bypass\n"
         "  --early-fold-threads <n>\n"
         "                         the threads the early storage folds run on (default 3)\n"
         "  --rebase-acct <on|off|random>\n"
@@ -1072,6 +1080,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     unsigned early_fold_threads = 3;  // --early-fold-threads: the threads the early storage folds run on
     bool fold_parts = false, fold_parts_random = false, fold_parts_given = false;  // --fold-parts
     bool fold_warm = false, fold_warm_random = false, fold_warm_given = false;    // --fold-warm
+    bool warm_yield = false, warm_yield_random = false;                          // --warm-yield
     size_t flat_cache_mb = 8192;
     bool flat_cache_mb_given = false;
     bool cache_write_through = false;        // --cache-write-through: rows and nodes in at VALID, not at the commit
@@ -1249,6 +1258,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             fold_warm = *k == Knob::On;
             fold_warm_random = *k == Knob::Random;
             fold_warm_given = true;
+        }
+        else if (a == "--warm-yield") {
+            const auto k = parse_knob(next("--warm-yield"), /*allow_random=*/true);
+            if (!k) { std::fprintf(stderr, "--warm-yield: on, off or random\n"); return 2; }
+            warm_yield = *k == Knob::On;
+            warm_yield_random = *k == Knob::Random;
         }
         else if (a == "--early-fold-threads") {
             if (!num("--early-fold-threads", early_fold_threads, 0, kMaxThreads)) return 2;
@@ -1822,6 +1837,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (warm_width_given && prewarm_threads <= 1) {
         warn("--warm-width has no effect without a speculative pass (--prewarm-threads above 1)");
     }
+    if ((warm_yield || warm_yield_random) && prewarm_threads <= 1) {
+        warn("--warm-yield has no effect without a speculative pass (--prewarm-threads above 1)");
+    }
+    if ((warm_yield || warm_yield_random) && prefetch_threads <= 1) {
+        warn("--warm-yield has no effect with the prefetch off (--prefetch-threads <= 1)");
+    }
     if (!warm_record.empty()) {  // the value caches ride along unless their own flags say where
         if (cache_persist.empty()) cache_persist = warm_record + "/nodes";
         if (flat_cache_persist.empty()) flat_cache_persist = warm_record + "/flat";
@@ -2243,6 +2264,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.fold_parts_random = fold_parts_random;
     pc.fold_warm = fold_warm;
     pc.fold_warm_random = fold_warm_random;
+    pc.warm_yield = warm_yield;
+    pc.warm_yield_random = warm_yield_random;
     pc.catchup_commit_batch = catchup_commit_batch;
     // The auto shape is the node's own choice: the bare line's default, an
     // 'auto' on the batch flag, or 'auto' on the mem-gb flag alone (which

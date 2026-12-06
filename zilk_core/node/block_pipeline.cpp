@@ -2357,7 +2357,24 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         dbtrace::mark(dbtrace::kMarkPrefetch);
         dbtrace::set_role_now(dbtrace::kRolePrefetch);
         out.majflt.serial = faults_between(mf_run, mf_pf);
+        // --warm-yield: from here to the launcher's join the warming takes no new path, so the payload's prefetch reads are
+        // not issued behind warm reads on a slow drive. Off the flag, nothing below runs (the workers' own queue is as it was).
+        const bool warm_yield =
+            (cfg_.warm_yield || (cfg_.warm_yield_random && warm_yield_arm(block.header.number))) && sp.shared_warm && warm_queue &&
+            cfg_.prefetch_threads > 1;  // no prefetch: nothing re-warms the cut paths
+        if ((cfg_.warm_yield || cfg_.warm_yield_random) && sp.shared_warm && cfg_.prefetch_threads > 1) out.warm_yield_arm = warm_yield;
+        struct YieldScope {  // the switch is cleared on every way out of the window
+            prefetch::WarmQueue* q{nullptr};
+            ~YieldScope() {
+                if (q != nullptr) q->set_yield(false);
+            }
+        } yield_scope{warm_yield ? &*warm_queue : nullptr};
+        if (yield_scope.q != nullptr) yield_scope.q->set_yield(true);
         sp.join_launcher();
+        if (yield_scope.q != nullptr) {
+            yield_scope.q->set_yield(false);  // the join: the warming may go on (what it left is counted, not walked)
+            yield_scope.q = nullptr;
+        }
         // The workers' classes are complete here: the launcher has joined them (§1.7.1).
         // Relaxed loads of sums of relaxed adds; nothing copied with --log-detail off.
         if (cfg_.log_detail) {
@@ -2386,6 +2403,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             u.warm_tail = sm.tail_us;
             u.warm_width = sp.shared_warm ? cfg_.warm_width : 0u;
             u.warm_peak = sp.warm_peak.load();
+            if (sp.shared_warm && warm_queue) {
+                u.warm_yield_us = warm_queue->yield_us();
+                u.warm_yield_jobs = warm_queue->yield_jobs();
+                u.warm_yield_bypass = warm_queue->yield_bypass();
+            }
         }
         if (sp.t_launch1 != clock::time_point{}) {
             // The pass and how it went (Micros::spec_*). Each worker wrote its own slot and has been joined; the

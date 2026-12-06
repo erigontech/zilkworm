@@ -72,6 +72,7 @@ strict thresholds), printed so the windows stop re-deriving it. 1 = stalled,
 | `srace` | 0 or 1: the block's `--spec-race-serial random` draw (hash of its number). Present only under `random`, on speculated blocks |
 | `fold_parts` | 0 or 1: the block's `--fold-parts` arm (on: 1; random: a hash of its number), present with the early folds running and the flag on or random; followed by `fold_parts_n` (parts of the early folds taken) and `fold_parts_engine` (of them, run by the engine thread). docs/host-exec/early-fold.md |
 | `fold_warm` | 0 or 1: the block's `--fold-warm` arm (on: 1; random: a hash of its number, independent of the others'), present with the early folds running and the flag on or random; 1: the trie-path prefetch left a covered account's written slots out only once its fold (every part too) was done, and warmed a started-but-not-done fold's slots like any other account's. Followed by `us.parts` `fold_warm_slots` |
+| `warm_yield` | 0 or 1: the block's `--warm-yield` arm (on: 1; random: a hash of its number, independent of the others'), present on a speculated block (the shared warming ran) with the flag on or random; 1: from the prefetch stage's start until its join the warming took no new path (each warm thread finished the path in hand and returned), so the payload's prefetch reads were not issued behind warm reads. Followed by `us.parts` `warm_yield_us` / `warm_yield_jobs` / `warm_yield_bypass` |
 | `rebase_acct` | 0 or 1: the block's `--rebase-acct` arm (on: 1; random: a hash of its number), present with the flag on or random: the account path's DB-answered probes are kept in flat per-block stores instead of the nested containers. |
 | `map3_async` | 0 or 1: the block's `--map3-async random` draw (a hash of its number, independent of the others'). Present only under `random`, on blocks with `--respec-rounds 3` and the re-speculation; 1: the third round's map was filled on a task of the rounds' pool |
 | `fed_defer` | 0 or 1: the block's `--fed-defer random` draw (a hash of its number, independent of the others'). Present only under `random`, on blocks with `--respec-rounds 3` and the re-speculation; 1: the fed hook's twice-updated supersede was applied by the third round's reader |
@@ -335,6 +336,9 @@ The speculative workers' trie-path warming over the whole pass, after
 | `warm_tail` | from the last worker's last transaction to the end of the last warm, 0 if that came first (what the join before the fold can have to wait for) |
 | `warm_width` | Config::warm_width when a queue ran (0: none) |
 | `warm_peak` | the most paths being warmed at the same moment (each one has a read on the drive at most: the queue depth the warming added) |
+| `warm_yield_us` | `--warm-yield`: us summed over the drains the switch ended, each its time in the way (from the switch, or the drain's own start, to its leave): what the join waited for instead of the whole tail |
+| `warm_yield_jobs` | `--warm-yield`: paths left unwarmed when the switch was cleared (the queue's rest then; the rest of a chunk a drain stopped in is put back), which no drain walked: the prefetch walks what the reply needs |
+| `warm_yield_bypass` | `--warm-yield`: paths warmed after the switch went on (a read already in flight; no warm job the engine waits for exists, so nothing else is let through) |
 
 ### The re-speculation (respec.hpp)
 
