@@ -34,12 +34,11 @@ constexpr size_t kPage = 4096;
 constexpr size_t kTlsBatch = 256;
 constexpr size_t kRoundCodes = 4096;
 constexpr std::chrono::seconds kPersistEvery{5};
-constexpr char kCursorMagic[8] = {'Z', '6', 'M', 'F', 'I', 'L', 'W', '2'};
-constexpr size_t kCursorBytes = 56;
+constexpr char kCursorMagic[8] = {'Z', '6', 'M', 'F', 'I', 'L', 'W', '1'};
+constexpr size_t kCursorBytes = 48;   //!< the walk position only: the budget is per process start
 constexpr size_t kCursorValidAt = 8;
 constexpr size_t kCursorKeyAt = 9;
-constexpr size_t kCursorSpentAt = 41;   //!< --fill-warm-max-gib spent so far, bytes
-constexpr size_t kCursorCrcAt = 49;
+constexpr size_t kCursorCrcAt = 41;
 //! Published batches ~512 KiB at 256 codes of 32 B: a producer drops its batch
 //! beyond this (counts are hints), so a paused fill cannot grow the queue.
 constexpr size_t kMaxPubBatches = 64;
@@ -233,12 +232,11 @@ void FillWarm::count_one_(const evmc::bytes32& h) noexcept {  // exec_mu_ held
 
 size_t FillWarm::drain_published_() noexcept {
     PubBatch* b = g_pub.exchange(nullptr, std::memory_order_acq_rel);
-    if (b == nullptr) return 0;
     size_t n = 0;
-    try {
-        std::lock_guard lk{exec_mu_};
-        while (b != nullptr) {
-            PubBatch* next = b->next;
+    while (b != nullptr) {
+        PubBatch* next = b->next;
+        try {  // a counting failure (bad_alloc) must not leak the node or its slot
+            std::lock_guard lk{exec_mu_};
             for (const auto& h : b->v) {
                 const uint64_t f = WarmKey::code(h).fp();
                 if (exec_.size() >= kMaxExecCodes && exec_.find(f) == exec_.end()) continue;
@@ -247,11 +245,11 @@ size_t FillWarm::drain_published_() noexcept {
                 ++e.n;
                 ++n;
             }
-            delete b;
-            g_pub_count.fetch_sub(1, std::memory_order_relaxed);
-            b = next;
+        } catch (...) {
         }
-    } catch (...) {
+        delete b;
+        g_pub_count.fetch_sub(1, std::memory_order_relaxed);
+        b = next;
     }
     return n;
 }
@@ -337,18 +335,18 @@ std::chrono::milliseconds FillWarm::rate_wait_(uint64_t bytes,
         rate_last_ = now;
     }
     std::chrono::milliseconds wait{};
+    double need = 0.0;
     if (rate_tokens_ >= static_cast<double>(bytes)) {
         rate_tokens_ -= static_cast<double>(bytes);
     } else {
-        const double need = static_cast<double>(bytes) - rate_tokens_;
+        need = static_cast<double>(bytes) - rate_tokens_;
         wait = std::chrono::milliseconds(static_cast<int64_t>(std::ceil(need / rate_bps * 1000.0)));
-        rate_tokens_ = 0;
-        rate_last_ = now + wait;  // the wait is the refill: the next batch starts from empty
     }
-    try {
-        if (wait > std::chrono::milliseconds::zero()) {
+    std::chrono::milliseconds slept{0};
+    if (wait > std::chrono::milliseconds::zero()) {
+        try {
             if (cfg_.sleep) {
-                cfg_.sleep(wait);
+                slept = cfg_.sleep(wait);
             } else {  // slices: a stop or a payload cuts the wait short
                 for (auto left = wait; left > std::chrono::milliseconds::zero() &&
                                        !stop_.load(std::memory_order_relaxed);) {
@@ -359,13 +357,22 @@ std::chrono::milliseconds FillWarm::rate_wait_(uint64_t bytes,
                     const auto slice = std::min(left, std::chrono::milliseconds(50));
                     std::this_thread::sleep_for(slice);
                     left -= slice;
+                    slept += slice;
                 }
             }
+        } catch (...) {
         }
-    } catch (...) {
     }
-    throttled_ms_.fetch_add(static_cast<uint64_t>(wait.count()), std::memory_order_relaxed);
-    return wait;
+    if (slept < wait) {  // cut: the remaining deficit carries to the next batch
+        rate_tokens_ = -(need - rate_bps * std::chrono::duration<double>(slept).count());
+        rate_last_ = now + slept;
+    } else if (wait > std::chrono::milliseconds::zero()) {
+        rate_tokens_ = 0;
+        rate_last_ = now + wait;  // the wait is the refill: the next batch starts from empty
+    }
+    slept = std::max(std::chrono::milliseconds::zero(), std::min(slept, wait));
+    throttled_ms_.fetch_add(static_cast<uint64_t>(slept.count()), std::memory_order_relaxed);
+    return slept;
 }
 
 bool FillWarm::budget_hit_() noexcept {
@@ -427,8 +434,7 @@ FillWarm::Batch FillWarm::priority_batch_(size_t max_keys) {
         if (const auto c = db_.get_code(t, h); c && !c->empty()) {
             const uint64_t pages = touch_pages(c->data(), c->size());
             bytes_.fetch_add(pages, std::memory_order_relaxed);
-            budget_spent_.fetch_add(pages, std::memory_order_relaxed);
-            budget_dirty_ = true;
+            if (cfg_.max_bytes != 0) budget_spent_.fetch_add(pages, std::memory_order_relaxed);
             codes_.fetch_add(1, std::memory_order_relaxed);
             b.bytes += pages;
             ++b.touched;
@@ -477,8 +483,7 @@ FillWarm::Batch FillWarm::table_batch_(size_t max_keys) {
             if (!in_priority_(h)) {
                 const uint64_t pages = touch_pages(d.iov_base, d.iov_len);
                 bytes_.fetch_add(pages, std::memory_order_relaxed);
-                budget_spent_.fetch_add(pages, std::memory_order_relaxed);
-                budget_dirty_ = true;
+                if (cfg_.max_bytes != 0) budget_spent_.fetch_add(pages, std::memory_order_relaxed);
                 codes_.fetch_add(1, std::memory_order_relaxed);
                 b.bytes += pages;
                 ++b.touched;
@@ -552,8 +557,6 @@ void FillWarm::load_cursor_() noexcept {
             return;
         have_cursor_ = b[kCursorValidAt] == 1;
         if (have_cursor_) std::memcpy(cursor_key_.bytes, b + kCursorKeyAt, 32);
-        budget_spent_.store(cache_persist::detail::get_le64(b + kCursorSpentAt),
-                            std::memory_order_relaxed);
     } catch (...) {
     }
 }
@@ -568,8 +571,6 @@ void FillWarm::persist_cursor() noexcept {
         std::memcpy(b, kCursorMagic, 8);
         b[kCursorValidAt] = have_cursor_ ? 1 : 0;
         if (have_cursor_) std::memcpy(b + kCursorKeyAt, cursor_key_.bytes, 32);
-        cache_persist::detail::put_le64(b + kCursorSpentAt,
-                                          budget_spent_.load(std::memory_order_relaxed));
         cache_persist::detail::put_le32(b + kCursorCrcAt, cache_persist::detail::crc32(b, kCursorCrcAt));
         const std::string tmp = cfg_.cursor_path + ".tmp";
         cache_persist::detail::Fd fd{::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)};
@@ -579,13 +580,12 @@ void FillWarm::persist_cursor() noexcept {
         if (ok) ok = ::rename(tmp.c_str(), cfg_.cursor_path.c_str()) == 0;
         if (!ok) (void)!::unlink(tmp.c_str());
         cursor_dirty_ = !ok;
-        budget_dirty_ = !ok;
     } catch (...) {
     }
 }
 
 void FillWarm::maybe_persist_() noexcept {
-    if (!cursor_dirty_ && !budget_dirty_) return;
+    if (!cursor_dirty_) return;
     const auto now = std::chrono::steady_clock::now();
     if (now - last_persist_ < kPersistEvery) return;
     last_persist_ = now;

@@ -50,8 +50,8 @@ class FillWarm {
         double mibps{8};                   //!< --fill-warm-mibps: code bytes a second; 0 off
         double psi_max10{5};               //!< --fill-warm-psi: the cgroup's io.pressure "some avg10" backoff, percent; 0 off
         double quiet_s{2};                 //!< seconds after a payload (busy seen) before the fill resumes
-        uint64_t max_bytes{2ull << 30};    //!< --fill-warm-max-gib: bytes the fill may read per warm record,
-                                           //!< kept in the cursor file across restarts; 0 unbounded
+        uint64_t max_bytes{2ull << 30};    //!< --fill-warm-max-gib: bytes the fill may read per process start,
+                                           //!< the page cache is gone at a restart anyway; 0 unbounded
         std::string cursor_path;           //!< beside the warm record; empty = a restart starts the table over
         int engine_cpu{-1};                //!< the CPU the thread leaves to the engine
         std::string mem_root{"/"};         //!< /proc root (meminfo, pressure/io); tests: a fake
@@ -59,8 +59,8 @@ class FillWarm {
         std::function<CgroupSample()> cgroup;
         //! Tests: the clock the rate cap and the quiet window read (null: steady).
         std::function<std::chrono::steady_clock::time_point()> now;
-        //! Tests: the rate cap's wait, recorded instead of slept (null: sleep).
-        std::function<void(std::chrono::milliseconds)> sleep;
+        //! Tests: the rate cap's wait; returns the ms actually slept (a short return: cut).
+        std::function<std::chrono::milliseconds(std::chrono::milliseconds)> sleep;
     };
 
     struct Stats {
@@ -180,8 +180,7 @@ class FillWarm {
     double rate_tokens_{0};
     std::chrono::steady_clock::time_point rate_last_{};
     std::chrono::steady_clock::time_point last_busy_{};
-    std::atomic<uint64_t> budget_spent_{0};  //!< --fill-warm-max-gib spent, kept across restarts
-    bool budget_dirty_{false};               //!< spent changed since the last cursor write
+    std::atomic<uint64_t> budget_spent_{0};  //!< --fill-warm-max-gib spent this process
     bool done_{false};                       //!< the budget is spent: no more reads until restart
 
     std::atomic<uint64_t> codes_{0}, bytes_{0}, throttled_ms_{0};

@@ -317,6 +317,7 @@ TEST_CASE("fillwarm --fill-warm-mibps is a one-second token bucket, a fake clock
     cfg.sleep = [clock, &slept](std::chrono::milliseconds ms) {
         slept += ms;
         *clock += ms;  // a faithful sleep: the bucket refills by the time it took
+        return ms;
     };
     FillWarm f{*db, cfg, nullptr, nullptr, {}, /*start_thread=*/false};
     CHECK(f.fill_some(2) == 2);  // a fresh bucket holds the burst: the first batch is free
@@ -338,25 +339,62 @@ TEST_CASE("fillwarm --fill-warm-mibps is a one-second token bucket, a fake clock
     f.stop();
 }
 
-TEST_CASE("fillwarm the --fill-warm-max-gib spent persists beside the cursor", "[node][fillwarm]") {
-    TempDb tmp{"fw_budget_persist"};
+TEST_CASE("fillwarm an interrupted rate wait resumes the remainder, a fake clock", "[node][fillwarm]") {
+    TempDb tmp{"fw_rate_cut"};
+    auto db = open_db(tmp);
+    put_codes(*db, 2);  // 8 KiB a batch
+    using Clock = std::chrono::steady_clock;
+    auto clock = std::make_shared<Clock::time_point>(Clock::time_point{} + std::chrono::seconds(1000));
+    std::chrono::milliseconds slept{0}, last_request{0};
+    bool cut = true;
+    auto cfg = cfg_with();
+    cfg.mibps = 8192.0 / (1 << 20);  // 8 KiB a second: one batch is one second
+    cfg.now = [clock] { return *clock; };
+    cfg.sleep = [clock, &slept, &last_request, &cut](std::chrono::milliseconds ms) {
+        last_request = ms;
+        const auto took = cut ? ms / 2 : ms;  // the first wait is cut by a payload at half
+        cut = false;
+        slept += took;
+        *clock += took;
+        return took;
+    };
+    FillWarm f{*db, cfg, nullptr, nullptr, {}, /*start_thread=*/false};
+    CHECK(f.fill_some(2) == 2);   // the burst is free
+    CHECK(f.fill_some(2) == 2);   // one second asked, half slept
+    CHECK(last_request >= std::chrono::milliseconds(900));
+    CHECK(slept >= std::chrono::milliseconds(450));
+    CHECK(f.fill_some(2) == 2);   // the remaining half plus the new batch: ~1.5 s, not 1 s again
+    CHECK(last_request >= std::chrono::milliseconds(1400));
+    CHECK(last_request <= std::chrono::milliseconds(1600));
+    CHECK(f.stats().throttled_ms == static_cast<uint64_t>(slept.count()));  // the meter counts what it slept
+    f.stop();
+}
+
+TEST_CASE("fillwarm --fill-warm-max-gib is per process start, the cursor position persists",
+          "[node][fillwarm]") {
+    TempDb tmp{"fw_budget_restart"};
     TempDir dir;
     auto db = open_db(tmp);
     put_codes(*db, 4);
     const auto cursor = dir.path / "fill.cursor";
     auto cfg = cfg_with(cursor);
     cfg.max_bytes = 2 * 4096;  // two pages = two codes
+    std::vector<evmc::bytes32> first, second;
     {
-        FillWarm f{*db, cfg, nullptr, nullptr, {word(2)}, /*start_thread=*/false};
+        FillWarm f{*db, cfg, nullptr, nullptr, {}, /*start_thread=*/false};
+        f.on_touch_for_test = [&](const evmc::bytes32& h) { first.push_back(h); };
         CHECK(f.fill_some(4) == 2);
-        f.stop();  // persists the cursor with the spent budget
+        CHECK(f.fill_some(4) == 0);  // the round budget is spent
+        f.stop();
     }
     {
         FillWarm f{*db, cfg, nullptr, nullptr, {}, /*start_thread=*/false};
-        CHECK(f.fill_some(4) == 0);  // spent before the restart: no budget left
-        CHECK(f.json().find("\"budget_left_mib\":0") != std::string::npos);
+        f.on_touch_for_test = [&](const evmc::bytes32& h) { second.push_back(h); };
+        CHECK(f.fill_some(4) == 2);  // a fresh start: the full budget again, at the cursor
         f.stop();
     }
+    CHECK(first == std::vector<evmc::bytes32>{word(1), word(2)});
+    CHECK(second == std::vector<evmc::bytes32>{word(3), word(4)});  // not the top: the position persisted
 }
 
 TEST_CASE("fillwarm --fill-warm-max-gib stops the fill, the ranked codes first", "[node][fillwarm]") {
