@@ -2210,10 +2210,14 @@ TEST_CASE("BlockPipeline with --p4-certain on keeps the arm on a block retried a
     }
     REQUIRE(node.pipe->certain_for_test() != nullptr);
     CertainPrefetch* pool = node.pipe->certain_for_test();
-    for (int i = 0; i < 2000 && pool->published() == 0; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds{1});
-    }
-    CHECK(pool->published() > 0);  // the SYNCING attempt did publish its keys
+    // A SYNCING exit must leave the block unfinished: a publish under its number still lands (a retry's
+    // would be dropped by finished_ if the exit had marked it finished). The attempt's own front driver
+    // is cancelled before it may publish -- that race is not the property under test -- so publish here.
+    evmc::address probe{};
+    probe.bytes[19] = 240;
+    pool->publish(b16.header.number + 1, {{WarmKey::account(probe), false}});
+    CHECK(pool->active());
+    pool->abort(b16.header.number + 1);  // clear it: the retry's own publish must land too
     const std::string r16 = node.call(node.payload_of(b16));
     REQUIRE(json::parse(r16)["result"]["status"] == "VALID");
     const silkworm::Block b17 = node.make_block(24);  // block 17, now a child of the head (16)
