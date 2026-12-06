@@ -5265,6 +5265,8 @@ TEST_CASE("BlockPipeline with --code-readahead on answers and commits as it does
         const auto parent = rig.off.header(number);
         REQUIRE(parent == rig.on.header(number));
         const auto used = sealed_used(parent, w, txs);
+        REQUIRE(used.size() == txs.size());
+        INFO("block " << number + 1 << " gas " << (used.empty() ? 0 : used[0]));
         const auto probe = rig.off.pipe->execute(make_gas_block(parent, w, txs, used, evmc::bytes32{}));
         INFO("probe: " << probe.validation_error);
         REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
