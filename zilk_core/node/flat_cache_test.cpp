@@ -5246,6 +5246,13 @@ TEST_CASE("BlockPipeline with --code-readahead on answers and commits as it does
         st.attach_host(backend, rec);
         st.insert_header(parent);
         silkworm::Block b = make_tx_block(parent, w, txs, evmc::bytes32{});
+        // The intrinsic gas counts the calldata's non-zero bytes, which the pipeline's pre-validation caches
+        // on each transaction (set_data leaves it 0); execute_block takes it as given.
+        for (auto& tx : b.transactions) {
+            size_t non_zero = 0;
+            for (const uint8_t byte : tx.data) non_zero += byte != 0;
+            tx.set_data_non_zero_bytes(non_zero);
+        }
         const auto rules = silkworm::protocol::rule_set_factory(rig.off.chain);
         REQUIRE(rules != nullptr);
         silkworm::ExecutionProcessor proc{b, *rules, st, rig.off.chain};
