@@ -60,10 +60,11 @@ struct AccessObserver {
 #endif
 
 #ifdef HOST_EXEC
-//! Told after each state diff the block's execution has applied: the block_access_index of AccessObserver, then the diff.
+//! Told after each state diff the block's execution has applied: the block_access_index of AccessObserver, then the
+//! diff, and `captured` 1 when it was a capture applied in place of the execution (0: the transaction ran).
 struct AppliedObserver {
     virtual ~AppliedObserver() = default;
-    virtual void on_applied(uint32_t block_access_index, const evmone::state::StateDiff&) noexcept = 0;
+    virtual void on_applied(uint32_t block_access_index, const evmone::state::StateDiff&, bool captured) noexcept = 0;
 };
 #endif
 
@@ -204,6 +205,7 @@ class ExecutionProcessor {
     AccessObserver* observer_{nullptr};
     AppliedObserver* applied_{nullptr};
     uint32_t access_index_{0};  //!< the EIP-7928 index of the work in progress, for observer_
+    bool applied_from_capture_{false};  //!< the diff being applied is a capture's, not an execution's (AppliedObserver)
     SerTrace* trace_{nullptr};  //!< --ser-trace: the block's, during the tx loop
     bool time_evm_{false};      //!< the next execute_transaction times transition() into evm_ns_
     uint64_t evm_ns_{0};

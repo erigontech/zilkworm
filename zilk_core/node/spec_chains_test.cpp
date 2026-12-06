@@ -1591,6 +1591,10 @@ TEST_CASE("BlockPipeline: a chain beyond a worker's share is left out whole, one
         // The chains: 7 senders; the pass ran A, B, D, E, F, left out X as a whole and C for want of a worker with room.
         CHECK(o.us.spec_chains == 7);
         CHECK(o.us.spec_left_out == 2);
+        // Plan 6 idea 0's split: X over the cap, C unclaimed.
+        CHECK(o.us.spec_left_out_over_cap == 1);
+        CHECK(o.us.spec_left_out_unclaimed == 1);
+        CHECK(o.us.spec_left_out_over_cap + o.us.spec_left_out_unclaimed == o.us.spec_left_out);
         const std::array<int, 8> want{1, 1, 0, 0, 1, 0, 1, 1};
         for (size_t i = 0; i < want.size(); ++i) {
             INFO("transaction " << i);
@@ -1599,6 +1603,30 @@ TEST_CASE("BlockPipeline: a chain beyond a worker's share is left out whole, one
         CHECK(o.reuse_ready == 5);       // no capture for them: the serial pass runs them
         CHECK(o.reuse_applied == o.reuse_valid);
         CHECK_FALSE(o.reuse_fallback);
+        // Plan 6 idea 0's top-nocap rows: the three left-out transactions (X's 2 and 5, C's 3), each with
+        // its chain's length and place, none with a worker on it (a left-out chain is never queued).
+        CHECK(o.us.ser.nocap_n == 3);
+        CHECK(o.us.ser.nocap_top_n == 3);
+        std::set<uint32_t> top;
+        for (uint32_t k = 0; k < o.us.ser.nocap_top_n; ++k) {
+            const auto& t = o.us.ser.nocap_top[k];
+            INFO("top " << k << ": tx " << t.index << ", chain " << t.chain_n << " at " << t.chain_pos
+                 << ", over cap " << int{t.over_cap});
+            top.insert(t.index);
+            CHECK(t.gas_limit == kBig);
+            CHECK(t.gas_used > 0);
+            CHECK(t.first > 0);  // its reads reached the backend: nothing was captured for it
+            // Neither had a worker on it: X's chain is never queued (over the cap), and the pass unqueues
+            // the chains nobody claimed once its last claimer stops (SpecPass's ClaimEnd).
+            CHECK(t.pending == 0);
+            CHECK(t.worker_reads == 0);
+            CHECK(t.scout_keys == 0);  // the scout is off
+            const bool in_x = t.index == 2 || t.index == 5;
+            CHECK(t.chain_n == (in_x ? 2u : 1u));
+            CHECK(t.chain_pos == (t.index == 5 ? 1u : 0u));
+            CHECK(t.over_cap == (in_x ? 1u : 0u));
+        }
+        CHECK(top == std::set<uint32_t>{2, 3, 5});
     }
 }
 

@@ -540,6 +540,25 @@ std::string serial_parts_json(const BlockPipeline::Outcome& out) {
         put((pre + "_gas").c_str(), s.rx[c].gas);
         put((pre + "_evm_us").c_str(), s.rx[c].evm_us);
     }
+    // Plan 6 idea 0: the block's costliest no-capture executions (db_us + evm_us, then the gas limit), one
+    // object each: i index, ch/pos its sender chain and place, oc the chain over a worker's cap, gl/gu gas
+    // limit and used, first/mdbx/db the first-touch reads, the database's and their time, evm inside
+    // transition(), wr the reads a worker had made when the pass arrived, pend 1 queued / 2 running / 0
+    // nobody, scout the --spec-scout keys its run queued.
+    j += ",\"ser_nocap_top\":[";
+    const uint32_t top = std::min<uint32_t>(s.nocap_top_n, static_cast<uint32_t>(silkworm::SerialStats::kTopNocap));
+    for (uint32_t k = 0; k < top; ++k) {
+        const auto& t = s.nocap_top[k];
+        if (k != 0) j += ',';
+        j += "{\"i\":" + std::to_string(t.index) + ",\"ch\":" + std::to_string(t.chain_n) +
+             ",\"pos\":" + std::to_string(t.chain_pos) + ",\"oc\":" + std::to_string(t.over_cap) +
+             ",\"gl\":" + std::to_string(t.gas_limit) + ",\"gu\":" + std::to_string(t.gas_used) +
+             ",\"first\":" + std::to_string(t.first) + ",\"mdbx\":" + std::to_string(t.mdbx) +
+             ",\"db\":" + std::to_string(t.db_us) + ",\"evm\":" + std::to_string(t.evm_us) +
+             ",\"wr\":" + std::to_string(t.worker_reads) + ",\"pend\":" + std::to_string(t.pending) +
+             ",\"scout\":" + std::to_string(t.scout_keys) + "}";
+    }
+    j += "]";
     return j;
 }
 
@@ -1538,6 +1557,10 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 ",\"spec_busy_ms\":" + std::to_string(job.out.us.spec_busy_ms) +
                                 ",\"spec_last_ms\":" + std::to_string(job.out.us.spec_last_ms) +
                                 ",\"spec_left_out\":" + std::to_string(job.out.us.spec_left_out) +
+                                // Plan 6 idea 0: the split -- chains over a worker's cap, and claimable
+                                // ones no worker took.
+                                ",\"spec_left_out_over_cap\":" + std::to_string(job.out.us.spec_left_out_over_cap) +
+                                ",\"spec_left_out_unclaimed\":" + std::to_string(job.out.us.spec_left_out_unclaimed) +
                                 ",\"spec_t50_us\":" + std::to_string(job.out.us.spec_t50_us) +
                                 ",\"spec_t90_us\":" + std::to_string(job.out.us.spec_t90_us) +
                                 // What the pass had to work through, its tail, and the misses.
@@ -1623,7 +1646,12 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                            ",\"early_fold_awaited\":" + std::to_string(job.out.us.early_fold_awaited) +
                                            ",\"early_fold_await_slots\":" + std::to_string(job.out.us.early_fold_await_slots) +
                                            ",\"early_fold_await_work_us\":" + std::to_string(job.out.us.early_fold_await_work_us) +
-                                           ",\"early_fold_await_busy\":" + std::to_string(job.out.us.early_fold_await_busy)) +
+                                           ",\"early_fold_await_busy\":" + std::to_string(job.out.us.early_fold_await_busy) +
+                                           // Plan 6 idea 0: the largest awaited fold's slots by their
+                                           // writer's kind, and plan 6 §3's folds redone under parts.
+                                           ",\"early_fold_await_slots_cap\":" + std::to_string(job.out.us.early_fold_await_slots_cap) +
+                                           ",\"early_fold_await_slots_nocap\":" + std::to_string(job.out.us.early_fold_await_slots_nocap) +
+                                           ",\"early_fold_parts_unclean\":" + std::to_string(job.out.us.early_fold_parts_unclean)) +
                                 // --witness-defer: "wit_defer" 1 when this block's witness is built after the reply; the
                                 // previous block's deferred assembly: "wit_defer_mode" (0 none, 1 built, 3 failed), its us and bytes.
                                 ",\"wit_defer\":" + std::to_string(job.out.us.wit_defer) +

@@ -129,6 +129,9 @@ struct TxCapture {
         uint32_t absent_slot{0};  //!< ... and the slot reads
     };
     Meas meas{};
+    //! --log-detail (plan 6 idea 0): where the run's live read count goes, or null. One per capture slot
+    //! (ReuseTable::reads), so the serial pass can say how far a worker was when it arrived.
+    std::atomic<uint32_t>* reads_ptr{nullptr};
     std::vector<ColdRead> cold;  //!< --ser-trace only
     int64_t t0_ns{0}, t1_ns{0};  //!< --ser-trace: run start, publish (steady clock ns)
     //! --ser-trace: the run began at t0 (non-zero) and is about to be published.
@@ -163,6 +166,7 @@ class CapturingStateView final : public evmone::state::StateView {
     std::optional<Account> get_account(const evmc::address& addr) const noexcept override {
         auto v = inner_.get_account(addr);
         cap_.accounts.push_back({addr, v});
+        note_read_();
         return v;
     }
     evmc::bytes_view get_account_code(const evmc::address& addr) const noexcept override {
@@ -179,16 +183,22 @@ class CapturingStateView final : public evmone::state::StateView {
         if (it == code_seen_.end() || std::memcmp(it->bytes, addr.bytes, sizeof addr.bytes) != 0) {
             code_seen_.insert(it, addr);
             cap_.codes.push_back(addr);
+            note_read_();
         }
         return inner_.get_account_code(addr);
     }
     evmc::bytes32 get_storage(const evmc::address& addr, const evmc::bytes32& key) const noexcept override {
         auto v = inner_.get_storage(addr, key);
         cap_.slots.push_back({addr, key, v});
+        note_read_();
         return v;
     }
 
   private:
+    //! --log-detail (plan 6 idea 0): one more read of the run, for the serial pass's top-nocap rows.
+    void note_read_() const noexcept {
+        if (cap_.reads_ptr != nullptr) cap_.reads_ptr->fetch_add(1, std::memory_order_relaxed);
+    }
     const evmone::state::StateView& inner_;
     TxCapture& cap_;
     //! The addresses already in cap_.codes, sorted: get_account_code records
@@ -205,6 +215,24 @@ struct BackendReads {
     uint64_t calls[kKinds]{};  //!< reads that reached the backend, whoever answered them
     uint64_t db[kKinds]{};     //!< of those, the ones the database answered (the flat cache missed, or there is none)
     uint64_t wait_ns{0};       //!< time spent inside them
+};
+
+//! --log-detail (plan 6 idea 0): one transaction the serial pass executed with no capture. SerialStats::note_nocap
+//! keeps a block's three costliest (cost(), then the gas limit); the VALID line carries them as "ser_nocap_top".
+struct NocapTx {
+    uint32_t index{0};
+    uint32_t chain_n{0}, chain_pos{0};  //!< its sender chain's transactions, and its place in it (0: no chain)
+    uint8_t over_cap{0};                //!< 1: the chain was over a worker's cap and left out whole
+    uint64_t gas_limit{0}, gas_used{0};
+    uint32_t first{0};                  //!< first-touch reads it made (accounts, slots, code)
+    uint32_t mdbx{0};                   //!< of them, the ones the database answered
+    uint32_t db_us{0};                  //!< the time inside them
+    uint32_t evm_us{0};                 //!< inside transition()
+    uint32_t worker_reads{0};           //!< reads a worker had made of it when the pass arrived
+    uint8_t pending{0};                 //!< 1 a worker had it queued, 2 was running it, 0 nobody
+    uint32_t scout_keys{0};             //!< --spec-scout keys its scout run queued
+
+    uint32_t cost() const noexcept { return db_us + evm_us; }
 };
 
 //! Where the serial pass spends its time, for one block (ReuseTable::ser): nanosecond totals and counts. Written by the
@@ -276,7 +304,26 @@ struct alignas(64) SerialStats {
     BackendReads (*probe)(const void* ctx) noexcept = nullptr;
     const void* probe_ctx{nullptr};
 
+    //! --log-detail (plan 6 idea 0): the block's three costliest no-capture executions, costliest first. Only the
+    //! serial pass writes or reads it.
+    static constexpr size_t kTopNocap = 3;
+    NocapTx nocap_top[kTopNocap];
+    uint32_t nocap_top_n{0};
+
     const Phase& operator[](Id i) const noexcept { return phase[i]; }
+    //! Keeps `r` if it is among the three costliest (cost(), then the gas limit).
+    void note_nocap(const NocapTx& r) noexcept {
+        size_t at = 0;
+        while (at < nocap_top_n && !costlier(r, nocap_top[at])) ++at;
+        if (at >= kTopNocap) return;
+        const size_t last = nocap_top_n < kTopNocap ? nocap_top_n : kTopNocap - 1;
+        for (size_t i = last; i > at; --i) nocap_top[i] = nocap_top[i - 1];
+        nocap_top[at] = r;
+        if (nocap_top_n < kTopNocap) ++nocap_top_n;
+    }
+    static bool costlier(const NocapTx& a, const NocapTx& b) noexcept {
+        return a.cost() != b.cost() ? a.cost() > b.cost() : a.gas_limit > b.gas_limit;
+    }
     //! What the laps charge in all.
     uint64_t laps_ns() const noexcept {
         uint64_t sum = 0;
@@ -444,10 +491,46 @@ class ReuseTable {
         std::map<std::string, uint32_t> conflict_keys;
     };
 
-    ReuseTable(size_t n, Mode mode) : caps_(n), ready_(n), mode_{mode} { awaited_.resize(n); }
+    ReuseTable(size_t n, Mode mode)
+        : caps_(n), ready_(n), chain_place_(n), scout_keys_(n), reads_(n), mode_{mode} {
+        awaited_.resize(n);
+        for (auto& k : scout_keys_) k.store(0, std::memory_order_relaxed);
+        for (auto& r : reads_) r.store(0, std::memory_order_relaxed);
+    }
 
     Mode mode() const noexcept { return mode_; }
     size_t size() const noexcept { return caps_.size(); }
+
+    //! --log-detail (plan 6 idea 0): transaction i's place in its sender chain, and the --spec-scout keys its
+    //! scout run queued. The pipeline writes the place before any worker starts (SpecPass::launch); the scout's
+    //! worker writes its keys, the serial pass reads them.
+    struct ChainPlace {
+        uint32_t n{0}, pos{0};
+        uint8_t over_cap{0};
+    };
+    void note_chain(size_t i, uint32_t n, uint32_t pos, bool over_cap) noexcept {
+        if (i < chain_place_.size()) {
+            chain_place_[i] = ChainPlace{n, pos, static_cast<uint8_t>(over_cap ? 1 : 0)};
+        }
+    }
+    ChainPlace chain_place(size_t i) const noexcept {
+        return i < chain_place_.size() ? chain_place_[i] : ChainPlace{};
+    }
+    void note_scout_keys(size_t i, uint32_t keys) noexcept {
+        if (i < scout_keys_.size()) scout_keys_[i].store(keys, std::memory_order_relaxed);
+    }
+    uint32_t scout_keys(size_t i) const noexcept {
+        return i < scout_keys_.size() ? scout_keys_[i].load(std::memory_order_relaxed) : 0;
+    }
+    //! The live read count of a capture's run (TxCapture::reads_ptr), or null.
+    std::atomic<uint32_t>* reads(size_t i) noexcept { return i < reads_.size() ? &reads_[i] : nullptr; }
+    uint32_t reads_done(size_t i) const noexcept {
+        return i < reads_.size() ? reads_[i].load(std::memory_order_relaxed) : 0;
+    }
+    //! A worker is on transaction i's capture now (its mark is kRunning).
+    bool capture_running(size_t i) const noexcept {
+        return i < ready_.size() && ready_[i].load(std::memory_order_acquire) == kRunning;
+    }
 
     //! Before the workers start: transaction i will be speculated.
     void queue(size_t i) noexcept { ready_[i].store(kQueued, std::memory_order_relaxed); }
@@ -1037,6 +1120,9 @@ class ReuseTable {
     std::vector<TxCapture> caps_;
     std::vector<std::atomic<uint8_t>> ready_;
     std::vector<uint8_t> awaited_;  //!< serial side only: the pass waited for i's capture and got it
+    std::vector<ChainPlace> chain_place_;   //!< --log-detail: written before the workers start
+    std::vector<std::atomic<uint32_t>> scout_keys_;  //!< ... the scout's keys, worker-written
+    std::vector<std::atomic<uint32_t>> reads_;       //!< ... a run's live read count, worker-written
     std::vector<TxCapture> caps2_;           //!< round two; empty unless enable_round_two() was called
     std::vector<std::atomic<uint8_t>> r2_;   //!< ... their states
     std::vector<TxCapture> caps3_;           //!< round three; empty unless enable_round_three() was called

@@ -3749,13 +3749,15 @@ TEST_CASE("The VALID line of engine_newPayload carries the serial pass's meter a
     REQUIRE(first_ser != parts.end());
     REQUIRE(first_ser > commit);
     CHECK(*first_ser == "ser_block");
-    CHECK(parts.back() == "ser_reexec_stolen_evm_us");  // the round-two classes close the meter
+    CHECK(parts.back() == "ser_nocap_top");  // plan 6 idea 0's top-nocap rows close the meter
     for (auto it = first_ser; it != parts.end(); ++it) CHECK(it->starts_with("ser_"));
     for (auto it = std::next(commit); it != first_ser; ++it) CHECK_FALSE(it->starts_with("ser_"));
     for (const auto& k : parts) CHECK(std::count(parts.begin(), parts.end(), k) == 1);
     // ...and say what the block did.
     const auto& p = j["us"]["parts"];
-    for (const auto& k : parts) CHECK(p[k].is_number_unsigned());
+    for (const auto& k : parts) {
+        if (k != "ser_nocap_top") CHECK(p[k].is_number_unsigned());  // the one array
+    }
     REQUIRE(j.contains("reuse"));
     CHECK(j["reuse"].contains("fallback") == (fallback_every != 0));
     CHECK(p["ser_marks"].get<uint64_t>() >= 2 * txs.size());
@@ -5341,7 +5343,7 @@ TEST_CASE("The VALID line of engine_newPayload carries the re-speculation's figu
     REQUIRE(first_ser != parts.end());
     CHECK(first_ser == std::next(peak, 1 + static_cast<std::ptrdiff_t>(respec.size())));
     CHECK(*first_ser == "ser_block");
-    CHECK(parts.back() == "ser_reexec_stolen_evm_us");  // the round-two classes close the meter
+    CHECK(parts.back() == "ser_nocap_top");  // plan 6 idea 0's top-nocap rows close the meter
     for (const auto& k : parts) CHECK(std::count(parts.begin(), parts.end(), k) == 1);
     const auto& p = j["us"]["parts"];
     for (const auto& k : respec) CHECK(p[k].is_number_unsigned());
@@ -6178,6 +6180,148 @@ TEST_CASE("BlockPipeline with --fold-parts: large early folds run as parts and e
     CHECK(second.us.fold_parts_engine <= second.us.fold_parts_n);
     if (delay == 0) CHECK(second.us.fold_parts_engine == 0);  // settled: every part was run by a fold thread
     else CHECK(second.us.fold_parts_engine >= 1);
+    CHECK(second.us.early_fold_parts_unclean == 0);  // every part came back clean
+    // Plan 6 §3's counter: one part forced unclean, and the check folds the account itself -- parts_unclean says so
+    // and the block is still the off rig's (run() checks root, header, witness and the fold tallies).
+    if (delay == 0) {
+        on.hooks.early_fold_unclean_for_test = true;
+        // Slots 171..250: all fresh (the two blocks above wrote 1..170), so every call costs kSetGas.
+        const auto third = run({}, sets(171, 80), std::vector<uint64_t>(80, kSetGas));
+        INFO("unclean " << third.us.early_fold_parts_unclean << " redone " << third.us.early_fold_redone);
+        CHECK(third.us.early_fold_parts_unclean >= 1);
+        CHECK(third.us.early_fold_redone >= 1);
+    }
+}
+
+// --early-fold-threads: only the size of the early-fold pool changes. Six threads end every block as three do and
+// as the fold-off pipeline does (root, header, witness and its bytes), and the folds really ran on both.
+TEST_CASE("BlockPipeline with --early-fold-threads 6: the same blocks as with 3, and as the fold off",
+          "[node][flatcache][pipeline][early-fold][threads]") {
+    const FoldThreads fold_threads{4};
+    const Signer creator_a{41}, creator_b{42};
+    const Signer callers[]{Signer{51}, Signer{52}, Signer{53}, Signer{54}, Signer{55}, Signer{56}};
+    const evmc::address contract_a = silkworm::create_address(creator_a.address, 0);
+    const evmc::address contract_b = silkworm::create_address(creator_b.address, 0);
+    auto tune = [](BlockPipeline::Config& pc) { pc.ancestor_cache = false; };
+    TxRig off{"threads_off", kAmple, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
+             tune};
+    TxRig three{"threads_3", kAmple, false, true, true, 0, false, 2, 0, true, 2, 2, true, true,
+                [&](BlockPipeline::Config& pc) { tune(pc); pc.early_storage_fold = true; pc.early_fold_threads = 3; }};
+    TxRig six{"threads_6", kAmple, false, true, true, 0, false, 2, 0, true, 2, 2, true, true,
+              [&](BlockPipeline::Config& pc) { tune(pc); pc.early_storage_fold = true; pc.early_fold_threads = 6; }};
+    uint64_t number = 1;
+    auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs,
+                   const std::vector<uint64_t>& used) {
+        const auto parent = off.header(number);
+        REQUIRE(parent == three.header(number));
+        REQUIRE(parent == six.header(number));
+        const auto probe = off.pipe->execute(make_gas_block(parent, w, txs, used, evmc::bytes32{}));
+        REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+        const auto a = off.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root));
+        REQUIRE(a.status == BlockPipeline::Outcome::Status::kValid);
+        REQUIRE(off.pipe->sync());
+        ++number;
+        auto b = three.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root));
+        INFO("three: " << b.validation_error);
+        REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
+        REQUIRE(three.pipe->sync());
+        auto c = six.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root));
+        INFO("six: " << c.validation_error);
+        REQUIRE(c.status == BlockPipeline::Outcome::Status::kValid);
+        REQUIRE(six.pipe->sync());
+        CHECK(b.state_root == a.state_root);
+        CHECK(c.state_root == a.state_root);
+        CHECK(three.header(number) == off.header(number));
+        CHECK(six.header(number) == off.header(number));
+        CHECK(three.witness(number) == off.witness(number));
+        CHECK(six.witness(number) == off.witness(number));
+        CHECK(b.witness_bytes == a.witness_bytes);
+        CHECK(c.witness_bytes == a.witness_bytes);
+        return std::pair{b, c};
+    };
+    std::vector<silkworm::Withdrawal> fund;
+    uint64_t wi = 0;
+    fund.push_back({wi++, 1, creator_a.address, 100'000'000});
+    fund.push_back({wi++, 1, creator_b.address, 100'000'000});
+    for (const auto& c : callers) fund.push_back({wi++, 1, c.address, 100'000'000});
+    run(fund, {}, {});
+    run({}, {create_tx(creator_a, 0, kInit), create_tx(creator_b, 0, kInit)}, {kCreateGas, kCreateGas});
+    // Two contracts, 40 fresh slots each: two folds at once, whichever size the pool has.
+    std::vector<silkworm::Transaction> txs;
+    uint64_t nonce[6]{};
+    for (uint8_t i = 0; i < 80; ++i) {
+        txs.push_back(call_tx(callers[i % 6], nonce[i % 6]++, i % 2 == 0 ? contract_a : contract_b,
+                                 static_cast<uint8_t>(1 + i / 2)));
+    }
+    const auto outs = run({}, txs, std::vector<uint64_t>(txs.size(), kSetGas));
+    INFO("three: started " << outs.first.us.early_fold_started << " used " << outs.first.us.early_fold_used
+         << "; six: started " << outs.second.us.early_fold_started << " used " << outs.second.us.early_fold_used);
+    CHECK(outs.first.us.early_fold_started >= 2);   // both contracts' folds, with three threads...
+    CHECK(outs.second.us.early_fold_started >= 2);  // ...and with six
+    CHECK(outs.first.us.early_fold_used + outs.first.us.early_fold_redone == outs.first.us.early_fold_started);
+    CHECK(outs.second.us.early_fold_used + outs.second.us.early_fold_redone == outs.second.us.early_fold_started);
+}
+
+// Plan 6 idea 0: the awaited fold's slots by the kind of their writer. A caller whose chain of two 20 Mgas
+// transactions is over a worker's cap (the block's gas limit, 30,000,000) is left out: the serial pass runs both,
+// and the slots they write are no-capture ones. Three other callers' slots come from applied captures. The fold
+// threads sleep, so the check waits on the fold and the figures name it.
+TEST_CASE("BlockPipeline with --early-storage-fold: the awaited fold's slots by writer kind, captured and no-capture",
+          "[node][flatcache][pipeline][early-fold][meter]") {
+    const FoldThreads fold_threads{4};
+    const Signer creator{61};
+    const Signer callers[]{Signer{71}, Signer{72}, Signer{73}, Signer{74}};
+    const evmc::address contract = silkworm::create_address(creator.address, 0);
+    auto tune_off = [](BlockPipeline::Config& pc) { pc.ancestor_cache = false; };
+    TxRig off{"kinds_off", 0, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true, tune_off};
+    TxRig on{"kinds_on", 0, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
+             [&](BlockPipeline::Config& pc) { tune_off(pc); pc.early_storage_fold = true; }};
+    on.hooks.early_fold_delay_us = 40'000;  // no settle: the check waits on the fold
+    uint64_t number = 1;
+    auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs,
+                   const std::vector<uint64_t>& used) {
+        const auto parent = off.header(number);
+        const auto probe = off.pipe->execute(make_gas_block(parent, w, txs, used, evmc::bytes32{}));
+        INFO("probe: " << probe.validation_error);
+        REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+        REQUIRE(probe.validation_error == "state root mismatch");  // the block is otherwise valid
+        const auto a = off.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root));
+        INFO("off: " << a.validation_error);
+        REQUIRE(a.status == BlockPipeline::Outcome::Status::kValid);
+        REQUIRE(off.pipe->sync());
+        ++number;
+        auto b = on.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root));
+        INFO("on: " << b.validation_error);
+        REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
+        REQUIRE(on.pipe->sync());
+        CHECK(on.header(number) == off.header(number));
+        CHECK(on.witness(number) == off.witness(number));
+        return b;
+    };
+    std::vector<silkworm::Withdrawal> fund;
+    uint64_t wi = 0;
+    // 100 ETH each: a 20 Mgas transaction's maximum gas cost (20e6 x 50e9 wei) must fit the balance.
+    fund.push_back({wi++, 1, creator.address, 100'000'000'000ull});
+    for (const auto& c : callers) fund.push_back({wi++, 1, c.address, 100'000'000'000ull});
+    run(fund, {}, {});
+    run({}, {create_tx(creator, 0, kInit)}, {kCreateGas});
+    std::vector<silkworm::Transaction> txs;
+    for (uint8_t slot = 1; slot <= 2; ++slot) {
+        auto tx = call_tx(callers[0], slot - 1, contract, slot);  // one sender: a chain of 2 x 20 Mgas, over the cap
+        tx.gas_limit = 20'000'000;
+        callers[0].sign(tx);  // the gas limit is signed: sign again after raising it
+        txs.push_back(std::move(tx));
+    }
+    for (uint8_t slot = 3; slot <= 5; ++slot) txs.push_back(call_tx(callers[slot - 2], 0, contract, slot));
+    const auto b = run({}, txs, std::vector<uint64_t>(txs.size(), kSetGas));
+    INFO("awaited " << b.us.early_fold_awaited << " slots " << b.us.early_fold_await_slots << " cap "
+         << b.us.early_fold_await_slots_cap << " nocap " << b.us.early_fold_await_slots_nocap);
+    CHECK(b.us.ser.nocap_n == 2);       // the left-out chain: no capture for either transaction
+    CHECK(b.reuse_applied == 3);        // the other three applied their captures
+    CHECK(b.us.early_fold_awaited >= 1);
+    CHECK(b.us.early_fold_await_slots == 5);        // the contract's five written slots
+    CHECK(b.us.early_fold_await_slots_cap == 3);    // of them, the captured transactions' three
+    CHECK(b.us.early_fold_await_slots_nocap == 2);  // ...and the no-capture ones' two
 }
 
 // --fold-warm: the prefetch leaves a covered account's slots out only once its early fold (every part too) is done.

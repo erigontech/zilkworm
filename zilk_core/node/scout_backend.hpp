@@ -46,10 +46,13 @@ class ScoutBackend final : public ::zilkworm::HostBackend {
     Mode mode() const noexcept { return mode_; }
     uint64_t misses() const noexcept { return misses_; }
     uint64_t take_hits() noexcept { return std::exchange(hits_, 0); }
+    //! Placeholder keys this chain has queued (monotone; hits do not take them back): --log-detail's per-run scout keys.
+    uint64_t queued_total() const noexcept { return queued_total_; }
     //! A new chain: forget its keys and notes.
     void begin_chain() noexcept {
         queued_.clear();
         notes_.clear();
+        queued_total_ = 0;
     }
     //! Before each scout run: the notes are that run's.
     void begin_run() noexcept { notes_.clear(); }
@@ -179,6 +182,7 @@ class ScoutBackend final : public ::zilkworm::HostBackend {
         if (on_placeholder_ != nullptr && *on_placeholder_) (*on_placeholder_)();
         try {
             if (!queued_.insert(k).second) return;
+            ++queued_total_;
             const CertainJob j{k, then_code};
             if (pool_ != nullptr) pool_->scout_add(block_, std::span<const CertainJob>{&j, 1});
         } catch (...) {
@@ -197,7 +201,7 @@ class ScoutBackend final : public ::zilkworm::HostBackend {
     const std::function<void()>* const on_placeholder_;
     const bool code_miss_for_test_;  //!< TestHooks::scout_code_miss_for_test
     Mode mode_{Mode::kReal};
-    mutable uint64_t misses_{0}, hits_{0};
+    mutable uint64_t misses_{0}, hits_{0}, queued_total_{0};
     mutable std::unordered_set<WarmKey, WarmKeyHash> queued_;  //!< this chain's placeholder keys
     mutable std::vector<std::pair<WarmKey, uint32_t>> notes_;   //!< this run's reads, for commit()
     mutable std::vector<std::shared_ptr<const Bytes>> held_;

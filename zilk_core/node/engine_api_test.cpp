@@ -943,12 +943,13 @@ TEST_CASE("The serial pass's meter is written as the tail of the VALID line's pa
         const std::string tail = serial_parts_json(out);
         REQUIRE(tail.starts_with(",\"ser_block\":0,"));
         const json parts = json::parse("{" + tail.substr(1) + "}");  // the caller supplies the braces
-        CHECK(parts.size() == fields.size());
+        CHECK(parts.size() == fields.size() + 1);  // ...and the top-nocap array
         for (const auto& [name, field] : fields) {
             INFO("ser_" << name);
             REQUIRE(parts.contains("ser_" + name));
             CHECK(parts["ser_" + name] == 0);
         }
+        CHECK(parts["ser_nocap_top"] == json::array());
     }
     SECTION("distinct figures, written in the order they are declared, the last being the cost of a mark") {
         uint32_t next = 1000;
@@ -956,18 +957,53 @@ TEST_CASE("The serial pass's meter is written as the tail of the VALID line's pa
         s.acc = 4'000'000'000u;  // the largest a figure can be
         const std::string tail = serial_parts_json(out);
         const json parts = json::parse("{" + tail.substr(1) + "}");
-        CHECK(parts.size() == fields.size());
+        CHECK(parts.size() == fields.size() + 1);
         for (const auto& [name, field] : fields) {
             INFO("ser_" + name);
             REQUIRE(parts.contains("ser_" + name));
             CHECK(parts["ser_" + name] == *field);
         }
-        CHECK(tail.ends_with("\"ser_reexec_stolen_evm_us\":" + std::to_string(s.rx[3].evm_us)));
+        CHECK(tail.ends_with("\"ser_nocap_top\":[]"));  // the top-nocap rows close the meter
         // In a line they are the last members of "parts": the member before them and the braces that close it are the caller's.
         const std::string line = "{\"parts\":{\"commit\":7" + tail + "}}";
         const json whole = json::parse(line);
         CHECK(whole["parts"]["commit"] == 7);
-        CHECK(whole["parts"].size() == fields.size() + 1);
+        CHECK(whole["parts"].size() == fields.size() + 2);
+    }
+    SECTION("the top-nocap rows: one object per record, every figure under its own name") {
+        // Plan 6 idea 0: the costliest no-capture executions as objects (spec_chains_test's [cap] case fills them
+        // from a block; here the line's shape).
+        s.nocap_top_n = 2;
+        s.nocap_top[0] = silkworm::NocapTx{.index = 3, .chain_n = 2, .chain_pos = 1, .over_cap = 1,
+                                           .gas_limit = 20'000'000, .gas_used = 7'777,
+                                           .first = 401, .mdbx = 380, .db_us = 27'000, .evm_us = 12'000,
+                                           .worker_reads = 58, .pending = 2, .scout_keys = 9};
+        s.nocap_top[1] = silkworm::NocapTx{.index = 7, .chain_n = 1, .chain_pos = 0, .over_cap = 0,
+                                           .gas_limit = 21'000, .gas_used = 21'000,
+                                           .first = 2, .mdbx = 2, .db_us = 30, .evm_us = 40,
+                                           .worker_reads = 0, .pending = 0, .scout_keys = 0};
+        const std::string tail = serial_parts_json(out);
+        const json parts = json::parse("{" + tail.substr(1) + "}");
+        const auto& top = parts["ser_nocap_top"];
+        REQUIRE(top.is_array());
+        CHECK(top.size() == 2);
+        CHECK(top[0]["i"] == 3);
+        CHECK(top[0]["ch"] == 2);
+        CHECK(top[0]["pos"] == 1);
+        CHECK(top[0]["oc"] == 1);
+        CHECK(top[0]["gl"] == 20'000'000);
+        CHECK(top[0]["gu"] == 7'777);
+        CHECK(top[0]["first"] == 401);
+        CHECK(top[0]["mdbx"] == 380);
+        CHECK(top[0]["db"] == 27'000);
+        CHECK(top[0]["evm"] == 12'000);
+        CHECK(top[0]["wr"] == 58);
+        CHECK(top[0]["pend"] == 2);
+        CHECK(top[0]["scout"] == 9);
+        CHECK(top[0]["i"] == 3);
+        CHECK(top[1]["i"] == 7);
+        CHECK(top[1]["pend"] == 0);
+        CHECK(top[1]["scout"] == 0);
     }
 }
 

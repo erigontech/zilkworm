@@ -374,11 +374,17 @@ void SpecPass::worker(unsigned t) {
                 if (reuse_table) reuse_table->start(i);
                 if (th && th->spec_run_probe_for_test) th->spec_run_probe_for_test(i);
                 silkworm::Receipt r;
-                if (capture) proc->set_capture(&reuse_table->slot(i));
+                if (capture) {
+                    auto& cap = reuse_table->slot(i);
+                    proc->set_capture(&cap);
+                    // --log-detail (plan 6 idea 0): the run's live read count, for the serial pass's top-nocap rows.
+                    if (meas_tx) cap.reads_ptr = reuse_table->reads(i);
+                }
                 const auto& txn = block.transactions[i];
                 const int64_t trace_t0 = ::silkworm::ser_trace_now();
                 if (capture && trace_t0 != 0) be.set_cold_log(&reuse_table->slot(i).cold);
                 const uint64_t miss0 = scouting ? scout_be->misses() : 0;
+                const uint64_t queued0 = scouting ? scout_be->queued_total() : 0;
                 if (scouting) scout_be->begin_run();
                 const auto t_s0 = clock::now();
                 // --spec-race-serial: the run stops if the pass finishes i first (kMarkCancelled).
@@ -388,6 +394,11 @@ void SpecPass::worker(unsigned t) {
                                      : (proc->execute_transaction(txn, r), true);
                 be.set_cold_log(nullptr);
                 if (scouting) {
+                    // --log-detail (plan 6 idea 0): the keys this transaction's scout run queued.
+                    if (reuse_table) {
+                        reuse_table->note_scout_keys(i, static_cast<uint32_t>(
+                            std::min<uint64_t>(scout_be->queued_total() - queued0, UINT32_MAX)));
+                    }
                     scout_runs.fetch_add(1, std::memory_order_relaxed);
                     scout_ns.fetch_add(static_cast<uint64_t>((clock::now() - t_s0).count()), std::memory_order_relaxed);
                     if (how == Run::kScoutOnly || scout_be->misses() != miss0) {
@@ -572,6 +583,17 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
         for (const auto& c : plan.in_claim_order()) {
             for (const size_t i : plan.indices(c)) reuse_table->queue(i);
         }
+        // --log-detail (plan 6 idea 0): each transaction's place in its chain, the left-out ones' as well.
+        auto note_places = [&](std::span<const SpecChains::Chain> chains, bool over_cap) {
+            for (const auto& c : chains) {
+                const auto idx = plan.indices(c);
+                for (size_t k = 0; k < idx.size(); ++k) {
+                    reuse_table->note_chain(idx[k], static_cast<uint32_t>(c.size()), static_cast<uint32_t>(k), over_cap);
+                }
+            }
+        };
+        note_places(plan.in_claim_order(), /*over_cap=*/false);
+        note_places(plan.over_cap(), /*over_cap=*/true);
     }
     if (reuse_table) {
         reuse_table->race = spec_race;

@@ -126,6 +126,7 @@ bool ExecutionProcessor::execute_transaction_watched(const Transaction& txn, Rec
     TxCapture* const cap = std::exchange(capture_, nullptr);
     if (cap != nullptr) {
         cap->clear();
+        if (cap->reads_ptr != nullptr) cap->reads_ptr->store(0, std::memory_order_relaxed);  // --log-detail: per run
         capturing.emplace(direct_view, *cap);
     }
     const evmone::state::StateView& evm1_state_view =
@@ -429,7 +430,7 @@ void ExecutionProcessor::apply_state_diff(const evmone::state::StateDiff& diff) 
 #endif
     direct_.apply_state_diff(diff);
 #ifdef HOST_EXEC
-    if (applied_ != nullptr) applied_->on_applied(access_index_, diff);
+    if (applied_ != nullptr) applied_->on_applied(access_index_, diff, applied_from_capture_);
 #endif
 }
 
@@ -494,7 +495,9 @@ bool ExecutionProcessor::use_capture(TxCapture& cap, const Transaction& txn, Rec
             receipt = std::move(cap.receipt);
             receipt.cumulative_gas_used = cumulative_gas_used_;
             lap.mark(SerialStats::kReceipt);
+            applied_from_capture_ = true;  // the AppliedObserver's kind (plan 6 idea 0's fold slots)
             apply_state_diff(diff);
+            applied_from_capture_ = false;
             lap.mark(SerialStats::kApply);
             ++reuse_->stats.applied;
         } else {
@@ -793,7 +796,27 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
             const bool rx = spec != nullptr;
             const auto rx_t0 = rx ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const uint64_t rx_gas0 = cumulative_gas_used_;
-            time_evm_ = rx;
+            // --log-detail (plan 6 idea 0): a transaction with no capture -- its own reads, faults and run, its
+            // place in the sender chain, and how far a worker was on it when the pass arrived. SerialStats keeps
+            // the block's three costliest.
+            const bool nc_meter = ser != nullptr && reuse_ != nullptr && reuse_->meas && !rx;
+            std::optional<SerialStats::Phase> nc0;
+            std::optional<silkworm::NocapTx> nc;
+            if (nc_meter) {
+                nc0 = ser->phase[SerialStats::kNocap];
+                nc.emplace();
+                nc->index = static_cast<uint32_t>(tx_index);
+                const auto place = reuse_->chain_place(tx_index);
+                nc->chain_n = place.n;
+                nc->chain_pos = place.pos;
+                nc->over_cap = place.over_cap;
+                nc->gas_limit = static_cast<uint64_t>(txn.gas_limit);
+                nc->pending = reuse_->capture_running(tx_index) ? 2
+                                                             : reuse_->capture_state(tx_index) == ReuseTable::CaptureState::kPending ? 1 : 0;
+                nc->worker_reads = nc->pending == 2 ? reuse_->reads_done(tx_index) : 0;
+                nc->scout_keys = reuse_->scout_keys(tx_index);
+            }
+            time_evm_ = rx || nc_meter;
             evm_ns_ = 0;
             if (reuse_ != nullptr && (reuse_->round_three() || (spec != nullptr && reuse_->wants_fed(tx_index)))) {
                 // The transactions that read from this one are waiting for what it does (they run on its result, not on what its
@@ -809,6 +832,11 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                 execute_transaction(txn, *receipt_it);
             }
             time_evm_ = false;
+            if (nc_meter) {
+                auto& r = *nc;
+                r.gas_used = cumulative_gas_used_ - rx_gas0;
+                r.evm_us = static_cast<uint32_t>(std::min<uint64_t>(evm_ns_ / 1000, UINT32_MAX));
+            }
             if (rx) {
                 using S = ReuseTable::Stats;
                 // stolen > failed2 > missed (not predicted) > notqueued (predicted, nothing to check: never queued, skipped, late)
@@ -824,6 +852,15 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                 f.evm_ns += evm_ns_;
             }
             lap.mark(spec != nullptr ? SerialStats::kReexec : SerialStats::kNocap);
+            if (nc_meter) {
+                // The mark above charged the execution's reads to the nocap lap: the difference is this one's.
+                auto& r = *nc;
+                const auto& p = ser->phase[SerialStats::kNocap];
+                r.first = p.first_total() - nc0->first_total();
+                r.mdbx = p.db_total() - nc0->db_total();
+                r.db_us = static_cast<uint32_t>(std::min<uint64_t>((p.wait_ns - nc0->wait_ns) / 1000, UINT32_MAX));
+                ser->note_nocap(r);
+            }
             if (trace) trace->row.reexec_ns = static_cast<uint64_t>(SerTrace::now() - trace_r0);
         } else if (raced) {
             ++reuse_->stats.missing;
