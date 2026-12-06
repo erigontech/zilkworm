@@ -6742,11 +6742,12 @@ TEST_CASE("BlockPipeline: a forkchoice to a sibling ends the same with the targe
         return answered;
     };
 
-    // 2: the senders funded, c0 deployed. 3 (N): two slots of c0.
+    // 2: the senders funded (withdrawals land after the transactions). 3 (N): c0 deployed, two of its slots set.
     const auto b2 = seal(oracle.header(1), {{0, 1, creator.address, 1'000'000'000}, {1, 2, caller.address, 1'000'000'000}},
-                         {create_tx(creator, 0, kInit)}, {kCreateGas});
+                         {}, {});
     feed(b2);
-    const auto b3 = seal(b2.header, {}, {call_tx(caller, 0, c0, 1), call_tx(caller, 1, c0, 2)}, {kSetGas, kSetGas});
+    const auto b3 = seal(b2.header, {}, {create_tx(creator, 0, kInit), call_tx(caller, 0, c0, 1), call_tx(caller, 1, c0, 2)},
+                         {kCreateGas, kSetGas, kSetGas});
     feed(b3);
     // Truthful absences of accounts that never exist, past the sweep's bound.
     for (Rig* r : {&off, &on}) {
