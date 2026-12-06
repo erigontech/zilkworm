@@ -5277,8 +5277,12 @@ TEST_CASE("BlockPipeline with --code-readahead on answers and commits as it does
         std::vector<silkworm::Receipt> receipts;
         (void)proc.execute_block(receipts);
         uint64_t prev = 0;
+        size_t i = 0;
         for (const auto& r : receipts) {
+            INFO("sealed block " << parent.number + 1 << " tx " << i << " data " << b.transactions[i].data.size()
+                 << " to " << b.transactions[i].to.has_value());
             REQUIRE(r.success);
+            ++i;
             used.push_back(r.cumulative_gas_used - prev);
             prev = r.cumulative_gas_used;
         }
