@@ -246,6 +246,9 @@ struct Outcome {
         //! --p4-certain: the certain keys the reader pool issued, of them already held in the flat cache, and
         //! its read time (beside execution: in none of the sums).
         uint32_t certain_n{0}, certain_hit{0}, certain_us{0};
+        //! --spec-scout: scout runs, distinct keys queued to the readers, queued keys the run that queued them
+        //! read again, scout runs discarded, the scout runs' wall (workers; in no sum), auto's us/fault EWMA.
+        uint32_t scout_runs{0}, scout_keys{0}, scout_hit{0}, scout_discard{0}, scout_us{0}, scout_ewma_us{0};
 
         uint64_t phases() const noexcept {
             return uint64_t{sync} + setup + ancestors + senders + pool_note + prewarm + exec + prefetch +
@@ -408,6 +411,8 @@ struct Outcome {
     std::optional<bool> rebase_acct_arm;
     //! The block's --p4-certain arm when the flag is on or random and a front pass ran; unset otherwise.
     std::optional<bool> certain_arm;
+    //! The block's --spec-scout arm when the flag is random or auto; unset otherwise.
+    std::optional<bool> scout_arm;
     //! --spec-race-serial on this block: races begun, won by the pass / the worker, ties (pass's run used, worker done
     //! before the cancel), worker runs dropped, the pass's run time in races it won or tied / lost (us).
     struct SerialRace {

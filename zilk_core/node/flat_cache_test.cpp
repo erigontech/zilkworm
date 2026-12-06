@@ -3763,7 +3763,9 @@ TEST_CASE("The VALID line of engine_newPayload carries the serial pass's meter a
     const std::vector<std::string> p4{"xt_pre_us",    "xt_insert_us", "xt_respec_us",  "xt_rest_us",
                                       "fin_defer_us", "ent_pin_us",   "ent_fault_us",  "exit_stats_us",
                                       "exit_pin_us",  "dbl_n",        "dbl_first_us",  "dbl_second_us",
-                                      "certain_n",    "certain_hit",  "certain_us"};
+                                      "certain_n",    "certain_hit",  "certain_us",    "scout_runs",
+                                      "scout_keys",   "scout_hit",    "scout_discard", "scout_us",
+                                      "scout_ewma_us"};
     const auto xt = std::find(parts.begin(), parts.end(), "xt_pre_us");
     REQUIRE(xt != parts.end());
     REQUIRE(parts.end() - xt > static_cast<std::ptrdiff_t>(p4.size()));

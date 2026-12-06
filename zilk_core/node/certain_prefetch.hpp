@@ -5,6 +5,7 @@
 // front pass names them once it has decoded the transactions and recovered the senders; a small pool of readers
 // takes them in issue order. Reads only: a flat-cache probe, or mdbx when the cache lacks the key, with a fill
 // only while the cache is tagged with the head the read transaction sees. Nothing here can change an answer.
+// --spec-scout feeds the same readers: scout_add queues the keys a scout run missed (taken before the certain list).
 
 #pragma once
 
@@ -20,8 +21,10 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <evmc/evmc.hpp>
@@ -107,6 +110,9 @@ class CertainPrefetch {
         uint64_t n{0};    //!< reads issued (an account's code follow-up counts one)
         uint64_t hit{0};  //!< of them the flat cache answered
         uint64_t us{0};   //!< the readers' time over the keys
+        uint64_t scout_keys{0};  //!< distinct keys scout_add queued
+        uint64_t scout_n{0};     //!< the scout keys' reads issued (as n)
+        uint64_t scout_us{0};    //!< the readers' time over them
     };
 
     CertainPrefetch(HostDb& db, FlatCache& flat, unsigned threads)
@@ -135,12 +141,44 @@ class CertainPrefetch {
         std::lock_guard lk{mu_};
         ++published_;
         if (block_number != 0 && block_number == finished_) return;
-        if (active_ != nullptr) active_->stop.store(true, std::memory_order_relaxed);
+        std::shared_ptr<ScoutQ> scout;
+        if (active_ != nullptr) {
+            active_->stop.store(true, std::memory_order_relaxed);
+            if (active_->number == block_number) scout = active_->scout;  // the block's scout keys stay queued
+        }
         active_ = std::make_shared<Block>();
         active_->number = block_number;
         active_->jobs = std::move(jobs);
+        active_->scout = scout != nullptr ? std::move(scout) : std::make_shared<ScoutQ>();
         ++gen_;
         cv_.notify_all();
+    }
+
+    //! --spec-scout: keys a scout run of `block_number` missed, read before the certain list, each key once a block.
+    //! Dropped for a finished block (number 0 never queues); a block not published yet becomes the active one.
+    //! Returns the keys newly queued.
+    size_t scout_add(uint64_t block_number, std::span<const CertainJob> jobs) {
+        if (block_number == 0 || jobs.empty()) return 0;
+        std::lock_guard lk{mu_};
+        if (block_number == finished_ || stop_all_) return 0;
+        if (active_ == nullptr || active_->number != block_number) {
+            if (active_ != nullptr) active_->stop.store(true, std::memory_order_relaxed);
+            active_ = std::make_shared<Block>();
+            active_->number = block_number;
+            active_->scout = std::make_shared<ScoutQ>();
+        }
+        ScoutQ& q = *active_->scout;
+        size_t added = 0;
+        for (const auto& j : jobs) {
+            if (!q.seen.insert(j.key).second) continue;
+            q.jobs.push_back(j);
+            ++added;
+        }
+        if (added != 0) {
+            ++gen_;  // readers waiting for this block's next keys wake
+            cv_.notify_all();
+        }
+        return added;
     }
 
     //! The block ended without a verdict (SYNCING, an error): its readers stop, but it is not finished --
@@ -165,6 +203,9 @@ class CertainPrefetch {
             s.n = active_->n.load(std::memory_order_relaxed);
             s.hit = active_->hit.load(std::memory_order_relaxed);
             s.us = active_->ns.load(std::memory_order_relaxed) / 1000;
+            s.scout_keys = active_->scout->seen.size();
+            s.scout_n = active_->scout->n.load(std::memory_order_relaxed);
+            s.scout_us = active_->scout->ns.load(std::memory_order_relaxed) / 1000;
             active_->stop.store(true, std::memory_order_relaxed);
             active_ = nullptr;
             ++gen_;  // wake the readers to wait for the next block
@@ -181,6 +222,9 @@ class CertainPrefetch {
             s.n = active_->n.load(std::memory_order_relaxed);
             s.hit = active_->hit.load(std::memory_order_relaxed);
             s.us = active_->ns.load(std::memory_order_relaxed) / 1000;
+            s.scout_keys = active_->scout->seen.size();
+            s.scout_n = active_->scout->n.load(std::memory_order_relaxed);
+            s.scout_us = active_->scout->ns.load(std::memory_order_relaxed) / 1000;
         }
         return s;
     }
@@ -204,13 +248,30 @@ class CertainPrefetch {
   private:
     static constexpr size_t kChunk = 64;  //!< keys per read transaction
 
+    //! A block's scout keys: jobs, next and seen under mu_ (they grow while readers take them).
+    struct ScoutQ {
+        std::vector<CertainJob> jobs;
+        size_t next{0};
+        std::unordered_set<WarmKey, WarmKeyHash> seen;
+        std::atomic<uint64_t> n{0}, ns{0};
+    };
+
     struct Block {
         uint64_t number{0};
         std::vector<CertainJob> jobs;
         std::atomic<size_t> next{0};
-        std::atomic<uint64_t> n{0}, hit{0}, ns{0};
+        std::atomic<uint64_t> n{0}, hit{0}, ns{0};  //!< certain jobs only
         std::atomic<bool> stop{false};
+        std::shared_ptr<ScoutQ> scout;  //!< never null; shared with a re-publish of the same block
     };
+
+    //! Up to kChunk scout jobs of `b`, taken under mu_.
+    void take_scout_(const Block& b, std::vector<CertainJob>& out) {
+        out.clear();
+        std::lock_guard lk{mu_};
+        ScoutQ& q = *b.scout;
+        while (q.next < q.jobs.size() && out.size() < kChunk) out.push_back(q.jobs[q.next++]);
+    }
 
     void run_() noexcept {
         cpus::restore_startup();
@@ -231,7 +292,15 @@ class CertainPrefetch {
     //! One chunk: its own read transaction, and a flat reader only while the cache is tagged with the head
     //! the transaction sees -- a fill from another head could disagree with the workers' answer.
     void read_block_(const std::shared_ptr<Block>& b) noexcept {
-        while (!b->stop.load(std::memory_order_relaxed) && b->next.load(std::memory_order_relaxed) < b->jobs.size()) {
+        std::vector<CertainJob> scout;
+        for (;;) {
+            if (b->stop.load(std::memory_order_relaxed)) return;
+            try {
+                take_scout_(*b, scout);
+            } catch (...) {
+                scout.clear();
+            }
+            if (scout.empty() && b->next.load(std::memory_order_relaxed) >= b->jobs.size()) return;
             // The reader comes first (FlatCache's rule: a handle for reads that begin now, before the
             // transaction that serves its misses, so a head move after this point drops its fills), and
             // the tag is checked after the transaction: a mismatch leaves it inert.
@@ -259,18 +328,27 @@ class CertainPrefetch {
                 if (tag.valid && tag.number == m.head && tag.hash == m.head_hash) reader = candidate;
                 DbHostBackend be{db_, *rt};
                 be.set_flat_cache(reader);
-                for (size_t k = 0; k < kChunk; ++k) {
-                    const size_t i = b->next.fetch_add(1);
-                    if (i >= b->jobs.size() || b->stop.load(std::memory_order_relaxed)) break;
+                std::atomic<uint64_t>& ns = scout.empty() ? b->ns : b->scout->ns;
+                auto timed = [&](const CertainJob& j) {
                     const auto t0 = std::chrono::steady_clock::now();
                     try {
-                        read_one_(be, b->jobs[i]);
+                        read_one_(be, j);
                     } catch (...) {
                     }
-                    b->ns.fetch_add(
+                    ns.fetch_add(
                         static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now() - t0).count()),
                         std::memory_order_relaxed);
+                };
+                // One source a chunk, so its counts are that source's.
+                for (const auto& j : scout) {
+                    if (b->stop.load(std::memory_order_relaxed)) break;
+                    timed(j);
+                }
+                for (size_t k = 0; scout.empty() && k < kChunk; ++k) {
+                    const size_t i = b->next.fetch_add(1);
+                    if (i >= b->jobs.size() || b->stop.load(std::memory_order_relaxed)) break;
+                    timed(b->jobs[i]);
                 }
                 const auto r = be.backend_reads();
                 uint64_t calls = 0, db = 0;
@@ -278,8 +356,12 @@ class CertainPrefetch {
                     calls += r.calls[k];
                     db += r.db[k];
                 }
-                b->n.fetch_add(calls, std::memory_order_relaxed);
-                b->hit.fetch_add(calls - db, std::memory_order_relaxed);
+                if (!scout.empty()) {
+                    b->scout->n.fetch_add(calls, std::memory_order_relaxed);
+                } else {
+                    b->n.fetch_add(calls, std::memory_order_relaxed);
+                    b->hit.fetch_add(calls - db, std::memory_order_relaxed);
+                }
             } catch (...) {
             }
         }

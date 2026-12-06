@@ -23,6 +23,10 @@
 #include <zilk_core/core/state_zz/direct_state.hpp>  // DirectState
 #include <zilk_core/node/pipeline_util.hpp>  // leave_engine_cpu
 #include <zilk_core/node/prefetch.hpp>  // warm_path
+#include <zilk_core/node/absence_filter.hpp>
+#include <zilk_core/node/certain_prefetch.hpp>  // the scout's readers
+#include <zilk_core/node/slot_track.hpp>
+#include <unordered_set>
 
 namespace zilkworm::host {
 
@@ -66,6 +70,176 @@ class ProbedBackend final : public ::zilkworm::HostBackend {
   private:
     const ::zilkworm::HostBackend& inner_;
     const Probe& probe_;
+};
+
+//! --spec-scout: a scout block's worker backend. kScout: the flat cache, the batch overlay and the absence filter
+//! answer as the database would; anything else is a placeholder (absent, zero, no code), its key queued to the
+//! readers, and the run is dirty (misses() grew). Nothing reaches `inner`: no fill, no warm note, no read meter;
+//! a clean run's notes are replayed by commit(). kReal: every read goes to `inner`; one of the keys this chain's
+//! scout queued counts a hit.
+class ScoutBackend final : public ::zilkworm::HostBackend {
+  public:
+    enum class Mode : uint8_t { kScout, kReal };
+    ScoutBackend(const ::zilkworm::HostBackend& inner, const HostDb& db, const HostDb::Txn& txn,
+                 FlatCache::Reader flat, CertainPrefetch* pool, uint64_t block_number,
+                 const std::function<void()>* on_placeholder) noexcept
+        : inner_{inner}, db_{db}, txn_{txn}, flat_{flat}, pool_{pool}, block_{block_number},
+          on_placeholder_{on_placeholder} {}
+
+    void set_mode(Mode m) noexcept { mode_ = m; }
+    Mode mode() const noexcept { return mode_; }
+    uint64_t misses() const noexcept { return misses_; }
+    uint64_t take_hits() noexcept { return std::exchange(hits_, 0); }
+    //! A new chain: forget its keys and notes.
+    void begin_chain() noexcept {
+        queued_.clear();
+        notes_.clear();
+    }
+    //! Before each scout run: the notes are that run's.
+    void begin_run() noexcept { notes_.clear(); }
+    //! A clean scout run is the capture: its reads are noted as a real run's would be.
+    void commit() noexcept {
+        for (const auto& [k, size] : notes_) {
+            switch (k.kind) {
+                case WarmKey::kAccount: warm_note_account(k.addr()); break;
+                case WarmKey::kSlot:
+                    warm_note_slot(k.addr(), k.word());
+                    slot_touch(k.addr(), k.word());
+                    break;
+                case WarmKey::kCode: warm_note_code(k.word(), size); break;
+                default: break;
+            }
+        }
+        notes_.clear();
+    }
+
+    bool get_account(const evmc::address& a, ::zilkworm::Account& out) const noexcept override {
+        if (mode_ == Mode::kReal) {
+            hit_(WarmKey::account(a));
+            return inner_.get_account(a, out);
+        }
+        AccountRow row;
+        bool present = false;
+        switch (flat_.account(a, row)) {
+            case FlatCache::Hit::kPresent: present = true; break;
+            case FlatCache::Hit::kAbsent: break;
+            case FlatCache::Hit::kMiss: {
+                const auto* o = txn_.overlay();
+                const auto oh = o != nullptr ? o->account(a, row) : HostDb::Overlay::Hit::kNone;
+                if (oh == HostDb::Overlay::Hit::kPresent) {
+                    present = true;
+                } else if (oh == HostDb::Overlay::Hit::kNone && !filter_absent_([&](const AbsenceFilter& f) {
+                               return f.probe_account(a);
+                           })) {
+                    miss_(WarmKey::account(a), true);
+                    return false;
+                }
+            }
+        }
+        note_(WarmKey::account(a), 0);
+        if (!present) return false;
+        out = row.to_pod(a);
+        return true;
+    }
+
+    bool get_storage(const evmc::address& a, const evmc::bytes32& key, evmc::bytes32& out) const noexcept override {
+        if (mode_ == Mode::kReal) {
+            hit_(WarmKey::slot(a, key));
+            return inner_.get_storage(a, key, out);
+        }
+        evmc::bytes32 v{};
+        bool present = false;
+        switch (flat_.storage(a, key, v)) {
+            case FlatCache::Hit::kPresent: present = true; break;
+            case FlatCache::Hit::kAbsent: break;
+            case FlatCache::Hit::kMiss: {
+                const auto* o = txn_.overlay();
+                const auto oh = o != nullptr ? o->storage(a, key, v) : HostDb::Overlay::Hit::kNone;
+                if (oh == HostDb::Overlay::Hit::kPresent) {
+                    present = true;
+                } else if (oh == HostDb::Overlay::Hit::kNone && !filter_absent_([&](const AbsenceFilter& f) {
+                               return f.probe_slot(a, key);
+                           })) {
+                    miss_(WarmKey::slot(a, key), false);
+                    out = evmc::bytes32{};
+                    return false;
+                }
+            }
+        }
+        note_(WarmKey::slot(a, key), 0);
+        out = present ? v : evmc::bytes32{};
+        return present;
+    }
+
+    ByteView get_code(const evmc::bytes32& h) const noexcept override {
+        if (mode_ == Mode::kReal) {
+            hit_(WarmKey::code(h));
+            return inner_.get_code(h);
+        }
+        std::shared_ptr<const Bytes> body = flat_.code(h);
+        if (body == nullptr) {
+            if (const auto* o = txn_.overlay(); o != nullptr) body = o->code(h);
+        }
+        if (body == nullptr) {
+            if (!filter_absent_([&](const AbsenceFilter& f) { return f.probe_code(h); })) miss_(WarmKey::code(h), false);
+            return {};
+        }
+        try {
+            held_.push_back(body);  // the view outlives the call (the port's promise)
+        } catch (...) {
+            miss_(WarmKey::code(h), false);
+            return {};
+        }
+        note_(WarmKey::code(h), static_cast<uint32_t>(body->size()));
+        return ByteView{body->data(), body->size()};
+    }
+
+    std::optional<ByteView> get_node(const evmc::bytes32& h) const noexcept override { return inner_.get_node(h); }
+    std::optional<std::pair<evmc::bytes32, ByteView>> get_node_at(const evmc::bytes32& owner,
+                                                                  std::span<const uint8_t> path) const noexcept override {
+        return inner_.get_node_at(owner, path);
+    }
+
+  private:
+    //! The absence filter says absent (and is trusted: mode on); true is the database's own answer.
+    template <class Probe>
+    bool filter_absent_(Probe&& maybe_present) const noexcept {
+        const AbsenceFilter* f = db_.absent_filter().get();
+        return f != nullptr && f->mode() == AbsenceFilter::Mode::kOn && !maybe_present(*f);
+    }
+    void note_(const WarmKey& k, uint32_t size) const noexcept {
+        if (!warm_on() && g_slot_track.load(std::memory_order_relaxed) == nullptr) return;
+        try {
+            notes_.emplace_back(k, size);
+        } catch (...) {
+        }
+    }
+    void miss_(const WarmKey& k, bool then_code) const noexcept {
+        ++misses_;
+        if (on_placeholder_ != nullptr && *on_placeholder_) (*on_placeholder_)();
+        try {
+            if (!queued_.insert(k).second) return;
+            const CertainJob j{k, then_code};
+            if (pool_ != nullptr) pool_->scout_add(block_, std::span<const CertainJob>{&j, 1});
+        } catch (...) {
+        }
+    }
+    void hit_(const WarmKey& k) const noexcept {
+        if (!queued_.empty() && queued_.erase(k) != 0) ++hits_;
+    }
+
+    const ::zilkworm::HostBackend& inner_;
+    const HostDb& db_;
+    const HostDb::Txn& txn_;
+    FlatCache::Reader flat_;
+    CertainPrefetch* const pool_;
+    const uint64_t block_;
+    const std::function<void()>* const on_placeholder_;
+    Mode mode_{Mode::kScout};
+    mutable uint64_t misses_{0}, hits_{0};
+    mutable std::unordered_set<WarmKey, WarmKeyHash> queued_;  //!< this chain's placeholder keys
+    mutable std::vector<std::pair<WarmKey, uint32_t>> notes_;   //!< this run's reads, for commit()
+    mutable std::vector<std::shared_ptr<const Bytes>> held_;
 };
 
 }  // namespace
@@ -243,9 +417,6 @@ void SpecPass::worker(unsigned t) {
         try {
             auto rt = overlay ? db.begin_read_overlay() : db.begin_read();
             if (!rt) return;
-            auto blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
-            ::zilkworm::DirectState st{std::span<uint8_t>{blob.data(), blob.size()}};
-            if (!st.sanitize()) return;
             DbHostBackend be{db, *rt};
             be.set_detail(cfg.log_detail);
             be.set_static(cfg.log_detail ? &stat_bloom : nullptr);
@@ -263,13 +434,41 @@ void SpecPass::worker(unsigned t) {
             // A test's or a harness's probe before every read that reaches the database, if there is one.
             std::optional<ProbedBackend> probed;
             if (th && th->spec_read_probe_for_test) probed.emplace(be, th->spec_read_probe_for_test);
-            WitnessRecorder rec;
-            if (probed) st.attach_host(*probed, rec); else st.attach_host(be, rec);
-            // BLOCKHASH only: a worker executes transactions and never asks for a header.
-            st.insert_block_hashes(anc_set->hashes);
+            const ::zilkworm::HostBackend& base =
+                probed ? static_cast<const ::zilkworm::HostBackend&>(*probed) : static_cast<const ::zilkworm::HostBackend&>(be);
+            // --spec-scout: every read of a scout block passes through it (kReal outside a scout run).
+            std::optional<ScoutBackend> scout_be;
+            if (scout) {
+                scout_be.emplace(base, db, *rt, flat_reader, scout_pool, block.header.number,
+                                 th ? &th->scout_placeholder_for_test : nullptr);
+            }
+            const ::zilkworm::HostBackend& host =
+                scout_be ? static_cast<const ::zilkworm::HostBackend&>(*scout_be) : base;
             auto rs = silkworm::protocol::rule_set_factory(*cfg.chain);
             if (!rs) return;
-            silkworm::ExecutionProcessor proc{block, *rs, st, *cfg.chain};
+            // The worker's state, recorder and processor; built again after a scout run saw a placeholder (dirty):
+            // nothing of that run -- answers, writes, recorded keys, the VM's code cache -- outlives them.
+            std::vector<uint8_t> blob;
+            std::optional<::zilkworm::DirectState> st;
+            std::optional<WitnessRecorder> rec;
+            std::optional<silkworm::ExecutionProcessor> proc;
+            bool dirty = false;
+            auto build = [&]() -> bool {
+                proc.reset();
+                st.reset();
+                rec.reset();
+                blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
+                st.emplace(std::span<uint8_t>{blob.data(), blob.size()});
+                if (!st->sanitize()) return false;
+                rec.emplace();
+                st->attach_host(host, *rec);
+                // BLOCKHASH only: a worker executes transactions and never asks for a header.
+                st->insert_block_hashes(anc_set->hashes);
+                proc.emplace(block, *rs, *st, *cfg.chain);
+                dirty = false;
+                return true;
+            };
+            if (!build()) return;
             // Shared: for each account this worker has published, its hash and how many of its slots (the
             // recorder only ever appends to those), so that a transaction publishes what it added, no more.
             struct Published {
@@ -279,8 +478,9 @@ void SpecPass::worker(unsigned t) {
             std::unordered_map<evmc::address, Published> published;
             std::vector<prefetch::PathJob> fresh;
             auto publish_new = [&] {
+                if (dirty) return;  // a placeholder run's keys are never warmed
                 fresh.clear();
-                for (const auto& [addr, ar] : rec.accounts()) {
+                for (const auto& [addr, ar] : rec->accounts()) {
                     const auto [it, first] = published.try_emplace(addr);
                     Published& pub = it->second;
                     if (first) {
@@ -298,6 +498,15 @@ void SpecPass::worker(unsigned t) {
                 }
                 warm_queue->publish(fresh);
             };
+            // After a rebuild's replay: what the recorder holds was published by the runs it replays.
+            auto mark_published = [&] {
+                published.clear();
+                for (const auto& [addr, ar] : rec->accounts()) {
+                    Published& pub = published[addr];
+                    pub.owner = hash_address(addr);
+                    pub.slots = ar.slots.size();
+                }
+            };
             // What it runs, a chain at a time: the next one that is free and fits what is left of
             // its cap, until none is (or a stop).
             SpecChains::Claimer me;
@@ -308,10 +517,164 @@ void SpecPass::worker(unsigned t) {
             };
             bool unpublished = false;  // the paths of the last transaction run are not on the queue yet
             bool stopped = false;
+            // One run of transaction i. kReal: as always. kScoutCapture: on the scout backend, the capture kept only
+            // if no placeholder was answered; kScoutOnly: on a dirty state, for the keys alone.
+            enum class Run : uint8_t { kReal, kScoutCapture, kScoutOnly };
+            enum class Ran : uint8_t { kPublished, kDropped, kDirty };
+            auto run_tx = [&](size_t i, std::span<const size_t> run, Run how) -> Ran {
+                const bool scouting = how != Run::kReal;
+                const bool capture = how != Run::kScoutOnly && reuse_table.has_value();
+                // With the race, the transaction is in flight before anything of it is done -- before
+                // the probe that stands in for its cost, so that a test's slow transaction is one the
+                // serial pass waits for, and one a test throws away is one it stops waiting for
+                // (unqueue clears the mark).
+                // --log-detail (§1.7.1): the run's own faults and off-CPU time, one sample
+                // pair per transaction run, to the first run's class -- or to the race's
+                // when it begins after the serial pass has been released, which is what
+                // makes it a race execution. The test probe above stands in for the
+                // transaction's cost, so it is inside the meter.
+                const TaskMeter tm{cfg.log_detail
+                                       ? (pass_started.load(std::memory_order_relaxed) ? &k_race : &k_spec)
+                                       : nullptr};
+                // --log-detail (§1.7.2): the same run's figures for the awaited capture --
+                // the entry samples are the meter's, and the run's cold reads are taken
+                // from the meter's own brackets, which carry no meter (the ReadStats
+                // windows cover the meter too). Written into the slot before publish(i);
+                // the pass reads them at a race wait.
+                const bool meas_tx = cfg.log_detail && reuse_table.has_value();
+                const DbHostBackend::MissRun ms0{meas_tx ? be.miss_run() : DbHostBackend::MissRun{}};
+                if (reuse_table) reuse_table->start(i);
+                if (th && th->spec_run_probe_for_test) th->spec_run_probe_for_test(i);
+                silkworm::Receipt r;
+                if (capture) proc->set_capture(&reuse_table->slot(i));
+                const auto& txn = block.transactions[i];
+                const int64_t trace_t0 = ::silkworm::ser_trace_now();
+                if (capture && trace_t0 != 0) be.set_cold_log(&reuse_table->slot(i).cold);
+                const uint64_t miss0 = scouting ? scout_be->misses() : 0;
+                if (scouting) scout_be->begin_run();
+                const auto t_s0 = clock::now();
+                // --spec-race-serial: the run stops if the pass finishes i first (kMarkCancelled).
+                const bool ran = !scouting && reuse_table && reuse_table->serial_race && txn.authorizations.empty()
+                                     ? proc->execute_transaction_watched(txn, r, reuse_table->mark(i),
+                                                                         silkworm::ReuseTable::kMarkCancelled)
+                                     : (proc->execute_transaction(txn, r), true);
+                be.set_cold_log(nullptr);
+                if (scouting) {
+                    scout_runs.fetch_add(1, std::memory_order_relaxed);
+                    scout_ns.fetch_add(static_cast<uint64_t>((clock::now() - t_s0).count()), std::memory_order_relaxed);
+                    if (how == Run::kScoutOnly || scout_be->misses() != miss0) {
+                        dirty = true;  // unpublished, and the state it ran on goes
+                        scout_discard.fetch_add(1, std::memory_order_relaxed);
+                        return Ran::kDirty;
+                    }
+                    scout_be->commit();
+                }
+                if (meas_tx) {
+                    const TaskSample t1 = TaskSample::take();
+                    const auto ms1 = be.miss_run();
+                    auto& m = reuse_table->slot(i).meas;
+                    m.wall_ns = t1.wall >= tm.a.wall ? t1.wall - tm.a.wall : 0;
+                    m.cpu_ns = t1.cpu >= tm.a.cpu ? t1.cpu - tm.a.cpu : 0;
+                    m.t0_ns = tm.a.wall;  // the run's start: the meter's entry sample, read again at the race wait
+                    m.majflt = static_cast<uint32_t>(
+                        std::min<uint64_t>(t1.mf >= tm.a.mf ? t1.mf - tm.a.mf : 0, UINT32_MAX));
+                    // The meter's own measured cost inside the run (the fault samples'
+                    // wall, every table) leaves the run's wall and CPU alike: neither
+                    // reports the instrument, and the meter is on-CPU, so wall - cpu --
+                    // the off-CPU the design decision needs -- is the same either way.
+                    const uint64_t meter_ns = ms1.own_ns >= ms0.own_ns ? ms1.own_ns - ms0.own_ns : 0;
+                    m.wall_ns = m.wall_ns > meter_ns ? m.wall_ns - meter_ns : 0;
+                    m.cpu_ns = m.cpu_ns > meter_ns ? m.cpu_ns - meter_ns : 0;
+                    // db_n and db_us from the run's own meter brackets: exactly the cold
+                    // reads the run made and what they waited, with no meter inside.
+                    const uint64_t db_n = ms1.n >= ms0.n ? ms1.n - ms0.n : 0;
+                    const uint64_t db_ns = ms1.ns >= ms0.ns ? ms1.ns - ms0.ns : 0;
+                    m.db_n = static_cast<uint32_t>(std::min<uint64_t>(db_n, UINT32_MAX));
+                    m.db_us = static_cast<uint32_t>(std::min<uint64_t>(db_ns / 1000, UINT32_MAX));
+                    m.absent_acc = static_cast<uint32_t>(
+                        std::min<uint64_t>(ms1.absent_acc >= ms0.absent_acc ? ms1.absent_acc - ms0.absent_acc : 0,
+                                           UINT32_MAX));
+                    m.absent_slot = static_cast<uint32_t>(
+                        std::min<uint64_t>(ms1.absent_slot >= ms0.absent_slot ? ms1.absent_slot - ms0.absent_slot : 0,
+                                           UINT32_MAX));
+                }
+                if (reuse_table && ran) reuse_table->slot(i).stamp(trace_t0);
+                if (reuse_table && (!ran || !reuse_table->publish(i))) {
+                    // Cancelled: the rest of the chain hangs on i, and the pass is past it.
+                    reuse_table->srace.dropped.fetch_add(1, std::memory_order_relaxed);
+                    for (auto it = std::find(run.begin(), run.end(), i) + 1; it < run.end(); ++it) {
+                        reuse_table->unqueue(*it);
+                    }
+                    unpublished = shared_warm;
+                    return Ran::kDropped;
+                }
+                {
+                    const size_t d = spec_tx_done.fetch_add(1, std::memory_order_relaxed) + 1;
+                    const size_t n50 = (spec_total + 1) / 2, n90 = (spec_total * 9 + 9) / 10;
+                    if (d == n50 || d == n90) {
+                        const int64_t now_ns = clock::now().time_since_epoch().count();
+                        if (d == n50) spec_t50_ns.store(now_ns, std::memory_order_relaxed);
+                        if (d == n90) spec_t90_ns.store(now_ns, std::memory_order_relaxed);
+                    }
+                }
+                ++sslot.txs;
+                if (block.transactions[i].gas_limit > sslot.max_tx_gas) sslot.max_tx_gas = block.transactions[i].gas_limit;
+                // The last transaction any worker published: an atomic max, the workers racing (the idiom
+                // of warm_peak below is the same).
+                for (size_t cur = spec_last_index.load(std::memory_order_relaxed);
+                     i > cur && !spec_last_index.compare_exchange_weak(cur, i, std::memory_order_relaxed);) {
+                }
+                unpublished = shared_warm;
+                return Ran::kPublished;
+            };
             for (std::span<const size_t> run = next_run(); !run.empty() && !stopped; run = next_run()) {
                 unqueue.mine = run;
                 const auto t_run = clock::now();
-                for (const size_t i : run) {
+                if (dirty && !build()) return;
+                size_t k = 0;  // the first of the run's transactions still to run on the real backend
+                // --spec-scout: a chain with a non-pool transaction scouts first. Its clean prefix publishes as
+                // always; from the first placeholder on, the rest only scouts, then the state is rebuilt, the
+                // prefix replayed (no capture), and the rest run again, blocking: their keys landed or are in flight.
+                if (scout_be) {
+                    scout_be->begin_chain();
+                    const bool scouts = std::any_of(run.begin(), run.end(), [&](size_t i) {
+                        return i < scout_pool_warm.size() && scout_pool_warm[i] == 0;
+                    });
+                    if (scouts) {
+                        scout_be->set_mode(ScoutBackend::Mode::kScout);
+                        size_t first_dirty = run.size();
+                        bool dropped = false;
+                        for (size_t s = 0; s < run.size(); ++s) {
+                            if (spec_cancel.load(std::memory_order_relaxed)) {
+                                stopped = true;
+                                break;
+                            }
+                            if (unpublished) {
+                                publish_new();
+                                unpublished = false;
+                            }
+                            const bool clean = first_dirty == run.size();
+                            const Ran r = run_tx(run[s], run, clean ? Run::kScoutCapture : Run::kScoutOnly);
+                            if (r == Ran::kDropped) {
+                                dropped = true;
+                                break;
+                            }
+                            if (r == Ran::kDirty && clean) first_dirty = s;
+                        }
+                        scout_be->set_mode(ScoutBackend::Mode::kReal);
+                        k = stopped || dropped ? run.size() : first_dirty;
+                        if (k < run.size()) {
+                            if (!build()) return;
+                            unpublished = false;
+                            for (size_t s = 0; s < k; ++s) {
+                                silkworm::Receipt r;
+                                proc->execute_transaction(block.transactions[run[s]], r);
+                            }
+                            mark_published();
+                        }
+                    }
+                }
+                for (; k < run.size(); ++k) {
                     if (spec_cancel.load(std::memory_order_relaxed)) {
                         stopped = true;
                         break;
@@ -323,95 +686,9 @@ void SpecPass::worker(unsigned t) {
                         publish_new();
                         unpublished = false;
                     }
-                    // With the race, the transaction is in flight before anything of it is done -- before
-                    // the probe that stands in for its cost, so that a test's slow transaction is one the
-                    // serial pass waits for, and one a test throws away is one it stops waiting for
-                    // (unqueue clears the mark).
-                    // --log-detail (§1.7.1): the run's own faults and off-CPU time, one sample
-                    // pair per transaction run, to the first run's class -- or to the race's
-                    // when it begins after the serial pass has been released, which is what
-                    // makes it a race execution. The test probe above stands in for the
-                    // transaction's cost, so it is inside the meter.
-                    const TaskMeter tm{cfg.log_detail
-                                           ? (pass_started.load(std::memory_order_relaxed) ? &k_race : &k_spec)
-                                           : nullptr};
-                    // --log-detail (§1.7.2): the same run's figures for the awaited capture --
-                    // the entry samples are the meter's, and the run's cold reads are taken
-                    // from the meter's own brackets, which carry no meter (the ReadStats
-                    // windows cover the meter too). Written into the slot before publish(i);
-                    // the pass reads them at a race wait.
-                    const bool meas_tx = cfg.log_detail && reuse_table.has_value();
-                    const DbHostBackend::MissRun ms0{meas_tx ? be.miss_run() : DbHostBackend::MissRun{}};
-                    if (reuse_table) reuse_table->start(i);
-                    if (th && th->spec_run_probe_for_test) th->spec_run_probe_for_test(i);
-                    silkworm::Receipt r;
-                    if (reuse_table) proc.set_capture(&reuse_table->slot(i));
-                    const auto& txn = block.transactions[i];
-                    const int64_t trace_t0 = ::silkworm::ser_trace_now();
-                    if (reuse_table && trace_t0 != 0) be.set_cold_log(&reuse_table->slot(i).cold);
-                    // --spec-race-serial: the run stops if the pass finishes i first (kMarkCancelled).
-                    const bool ran = reuse_table && reuse_table->serial_race && txn.authorizations.empty()
-                                         ? proc.execute_transaction_watched(txn, r, reuse_table->mark(i),
-                                                                            silkworm::ReuseTable::kMarkCancelled)
-                                         : (proc.execute_transaction(txn, r), true);
-                    be.set_cold_log(nullptr);
-                    if (meas_tx) {
-                        const TaskSample t1 = TaskSample::take();
-                        const auto ms1 = be.miss_run();
-                        auto& m = reuse_table->slot(i).meas;
-                        m.wall_ns = t1.wall >= tm.a.wall ? t1.wall - tm.a.wall : 0;
-                        m.cpu_ns = t1.cpu >= tm.a.cpu ? t1.cpu - tm.a.cpu : 0;
-                        m.t0_ns = tm.a.wall;  // the run's start: the meter's entry sample, read again at the race wait
-                        m.majflt = static_cast<uint32_t>(
-                            std::min<uint64_t>(t1.mf >= tm.a.mf ? t1.mf - tm.a.mf : 0, UINT32_MAX));
-                        // The meter's own measured cost inside the run (the fault samples'
-                        // wall, every table) leaves the run's wall and CPU alike: neither
-                        // reports the instrument, and the meter is on-CPU, so wall - cpu --
-                        // the off-CPU the design decision needs -- is the same either way.
-                        const uint64_t meter_ns = ms1.own_ns >= ms0.own_ns ? ms1.own_ns - ms0.own_ns : 0;
-                        m.wall_ns = m.wall_ns > meter_ns ? m.wall_ns - meter_ns : 0;
-                        m.cpu_ns = m.cpu_ns > meter_ns ? m.cpu_ns - meter_ns : 0;
-                        // db_n and db_us from the run's own meter brackets: exactly the cold
-                        // reads the run made and what they waited, with no meter inside.
-                        const uint64_t db_n = ms1.n >= ms0.n ? ms1.n - ms0.n : 0;
-                        const uint64_t db_ns = ms1.ns >= ms0.ns ? ms1.ns - ms0.ns : 0;
-                        m.db_n = static_cast<uint32_t>(std::min<uint64_t>(db_n, UINT32_MAX));
-                        m.db_us = static_cast<uint32_t>(std::min<uint64_t>(db_ns / 1000, UINT32_MAX));
-                        m.absent_acc = static_cast<uint32_t>(
-                            std::min<uint64_t>(ms1.absent_acc >= ms0.absent_acc ? ms1.absent_acc - ms0.absent_acc : 0,
-                                               UINT32_MAX));
-                        m.absent_slot = static_cast<uint32_t>(
-                            std::min<uint64_t>(ms1.absent_slot >= ms0.absent_slot ? ms1.absent_slot - ms0.absent_slot : 0,
-                                               UINT32_MAX));
-                    }
-                    if (reuse_table && ran) reuse_table->slot(i).stamp(trace_t0);
-                    if (reuse_table && (!ran || !reuse_table->publish(i))) {
-                        // Cancelled: the rest of the chain hangs on i, and the pass is past it.
-                        reuse_table->srace.dropped.fetch_add(1, std::memory_order_relaxed);
-                        for (auto it = std::find(run.begin(), run.end(), i) + 1; it < run.end(); ++it) {
-                            reuse_table->unqueue(*it);
-                        }
-                        unpublished = shared_warm;
-                        break;
-                    }
-                    {
-                        const size_t d = spec_tx_done.fetch_add(1, std::memory_order_relaxed) + 1;
-                        const size_t n50 = (spec_total + 1) / 2, n90 = (spec_total * 9 + 9) / 10;
-                        if (d == n50 || d == n90) {
-                            const int64_t now_ns = clock::now().time_since_epoch().count();
-                            if (d == n50) spec_t50_ns.store(now_ns, std::memory_order_relaxed);
-                            if (d == n90) spec_t90_ns.store(now_ns, std::memory_order_relaxed);
-                        }
-                    }
-                    ++sslot.txs;
-                    if (block.transactions[i].gas_limit > sslot.max_tx_gas) sslot.max_tx_gas = block.transactions[i].gas_limit;
-                    // The last transaction any worker published: an atomic max, the workers racing (the idiom
-                    // of warm_peak below is the same).
-                    for (size_t cur = spec_last_index.load(std::memory_order_relaxed);
-                         i > cur && !spec_last_index.compare_exchange_weak(cur, i, std::memory_order_relaxed);) {
-                    }
-                    unpublished = shared_warm;
+                    if (run_tx(run[k], run, Run::kReal) == Ran::kDropped) break;
                 }
+                if (scout_be) scout_hit.fetch_add(scout_be->take_hits(), std::memory_order_relaxed);
                 sslot.end = clock::now();
                 sslot.busy += sslot.end - t_run;
             }
@@ -436,6 +713,12 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
     std::vector<evmc::bytes32> skip = std::move(skip_prewarm);
     skip_prewarm.clear();
     std::sort(skip.begin(), skip.end());
+    if (scout) {
+        scout_pool_warm.assign(block.transactions.size(), 0);
+        for (size_t i = 0; !skip.empty() && i < block.transactions.size(); ++i) {
+            scout_pool_warm[i] = std::binary_search(skip.begin(), skip.end(), block.transactions[i].hash()) ? 1 : 0;
+        }
+    }
     // The block's sender chains: what the workers claim (spec_chains.hpp).
     auto& plan = spec_chains.emplace(lim.gas_cap);
     for (size_t i = 0; i < block.transactions.size(); ++i) {

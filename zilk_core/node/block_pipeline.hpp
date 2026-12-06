@@ -96,6 +96,8 @@ class BlockPipeline {
         //! the pool's rounds). A test or a harness makes it slow to stand in for a cold read (a drive in a slow state). It
         //! must not throw: it is called from the backend's noexcept reads.
         std::function<void(unsigned, const evmc::address&, const evmc::bytes32&)> spec_read_probe_for_test;
+        //! --spec-scout: called on the reading thread for every placeholder a scout run is answered. Must not throw.
+        std::function<void()> scout_placeholder_for_test;
         //! Treat every Nth block whose execution applied captures (or used the node cache)
         //! as failed after the fold, so the re-run path is exercised on real blocks. 0 = never.
         uint32_t reuse_fallback_every{0};
@@ -544,6 +546,14 @@ class BlockPipeline {
         //! runs beside execution, ahead of the workers (certain_prefetch.hpp). Random: per block, VALID line
         //! `certain`, meters us.parts certain_{n,hit,us}. Needs --front-overlap.
         bool p4_certain{false}, p4_certain_random{false};
+        //! --spec-scout: a chain with a non-pool transaction runs first on a backend that never blocks -- a flat
+        //! miss queues the key to the certain readers and answers a placeholder -- and a run that saw one is
+        //! discarded and run again (spec_pass.cpp). Random: per block (VALID `scout`); auto: on while the EWMA of
+        //! the cold reads' us per major fault is >= spec_scout_auto_us (needs log_detail).
+        enum class Scout : uint8_t { kOff, kOn, kRandom, kAuto };
+        Scout spec_scout{Scout::kOff};
+        unsigned spec_scout_readers{16};  //!< the certain pool's readers with the scout on (4 otherwise)
+        uint32_t spec_scout_auto_us{600};
     };
 
     BlockPipeline(HostDb& db, Config cfg);
@@ -1065,6 +1075,8 @@ class BlockPipeline {
     //! executing_block_ names the block execute() is running, so a different payload's dispatch does not
     //! take the readers from it.
     std::unique_ptr<CertainPrefetch> certain_;
+    //! --spec-scout auto: scout_fault_ewma over the blocks so far (us per major fault).
+    std::atomic<uint32_t> scout_ewma_us_{0};
     std::mutex certain_skip_mu_;
     std::condition_variable certain_skip_cv_;
     std::vector<evmc::bytes32> certain_skip_;

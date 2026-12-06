@@ -40,6 +40,7 @@
 #include <zilk_core/core/types/transaction.hpp>
 #include <zilk_core/node/arm_draw.hpp>
 #include <zilk_core/node/block_pipeline.hpp>  // BlockPipeline (Config, TestHooks, Outcome), AncestorSet
+#include <zilk_core/node/certain_prefetch.hpp>  // CertainPrefetch (--spec-scout's readers)
 #include <zilk_core/node/host_backend_db.hpp>  // DbHostBackend
 #include <zilk_core/node/spec_chains.hpp>  // SpecChains
 #include <zilk_core/node/warm_queue.hpp>  // WarmQueue, WarmSlot, summarize
@@ -138,6 +139,16 @@ inline bool fed_defer_for(const BlockPipeline::Config& c, uint64_t number) noexc
 //! The block's job-gas arm: the flag, or under --respec-job-gas random a draw by the number (1 = used).
 inline bool job_gas_used_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
     return c.respec_job_gas_random ? job_gas_used_arm(number) : c.respec_job_gas_used;
+}
+
+//! --spec-scout auto: the EWMA (1/8 a block, seeded by the first sample) of the cold reads' us per major fault,
+//! faults = h1 + 2 h2 + 3 h3 (3+ as 3). A block with fewer than 8 faults leaves it.
+inline uint32_t scout_fault_ewma(uint32_t ewma_us, uint64_t read_ns, uint64_t faults) noexcept {
+    if (faults < 8) return ewma_us;
+    const auto x = static_cast<int64_t>(std::min<uint64_t>(read_ns / 1000 / faults, UINT32_MAX));
+    if (ewma_us == 0) return static_cast<uint32_t>(x);
+    const auto e = static_cast<int64_t>(ewma_us);
+    return static_cast<uint32_t>(e + (x - e) / 8);
 }
 
 //! One block's speculative pass, owned by the block (BlockHeld's last member, so its destructor joins the
@@ -307,6 +318,13 @@ struct SpecPass {
     //! after it is a race execution (the pass runs beside the workers). Relaxed: the
     //! classification of one task tolerates a late store.
     std::atomic<bool> pass_started{false};
+    //! --spec-scout: set before launch(). The readers its misses go to (the certain pool), and per transaction
+    //! 1 = the pool pre-executed it on this head (launch fills it; such a chain alone does not scout).
+    bool scout{false};
+    CertainPrefetch* scout_pool{nullptr};
+    std::vector<uint8_t> scout_pool_warm;
+    //! Scout runs, of them discarded, queued keys the chain's real run read, the runs' wall (ns).
+    std::atomic<uint64_t> scout_runs{0}, scout_discard{0}, scout_hit{0}, scout_ns{0};
     bool settled_{false};  //!< both joins done before a hand-over: the destructor has nothing to do (see settle)
 
     // The pass's own code (spec_pass.cpp): the workers, the warming, the re-speculation's threads.
