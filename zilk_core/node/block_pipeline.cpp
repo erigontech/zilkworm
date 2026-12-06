@@ -1217,6 +1217,17 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         std::atomic<bool>& f;
         ~Executing() { f.store(false); }
     } executing_guard{executing_};
+    // --code-readahead: the block's arm, for every reader of the block (engine, workers, prefetch,
+    // certain); cleared on every exit. A number is what the random draw keys on, as with the other arms.
+    const bool code_ra = block.header.number != 0 &&
+                          (cfg_.code_readahead || (cfg_.code_readahead_random && code_readahead_arm(block.header.number)));
+    if (cfg_.code_readahead || cfg_.code_readahead_random) out.code_ra_arm = code_ra;
+    db_.reset_code_ra_meter();
+    db_.set_code_readahead(code_ra);
+    struct CodeReadahead {
+        HostDb& db;
+        ~CodeReadahead() { db.set_code_readahead(false); }
+    } code_readahead_guard{db_};
     if (cfg_.chain == nullptr) {
         out.status = Outcome::Status::kInternalError;
         out.internal = Error::kBadPayload;
@@ -3287,6 +3298,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
 
         out.status = Outcome::Status::kValid;
         out.latest_valid_hash = head_.hash;
+        // Every reader of the block is joined by here: the code advises it issued are the block's final count.
+        out.us.code_ra_n = static_cast<uint32_t>(std::min<uint64_t>(db_.code_ra_n(), UINT32_MAX));
+        out.us.code_ra_pages = static_cast<uint32_t>(std::min<uint64_t>(db_.code_ra_pages(), UINT32_MAX));
         // The tail ends here; what runs next is the teardown, timed by TotalUs, which reads this point
         // (Micros::teardown): the locals below `held` go out of scope, and then `held` itself -- which is handed
         // to the reaper rather than freed. Every thread of this block has been joined by now (the launcher

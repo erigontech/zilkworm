@@ -5187,6 +5187,65 @@ TEST_CASE("BlockPipeline root-writes-only: the verdict's refold finding a fault 
     }
 }
 
+// --code-readahead: the contract's body crosses a page, so the call reads it from the store as one
+// advised range instead of serial 4 KiB faults. The answers, the roots, the witnesses and the state
+// must be the ones the flag-off run gives.
+TEST_CASE("BlockPipeline with --code-readahead on answers and commits as it does off", "[node][pipeline][code]") {
+    // The test contract behind PUSH0 POP pairs: the stack is where it was when kInit starts, and the body
+    // is past 4 KiB, so the store holds it over several pages. Gas: PUSH0 2 + POP 2 (Shanghai's table).
+    constexpr size_t kPairs = 3000;
+    Bytes big;
+    big.reserve(2 * kPairs + kInit.size());
+    for (size_t i = 0; i < kPairs; ++i) {
+        big.push_back(0x5f);  // PUSH0
+        big.push_back(0x50);  // POP
+    }
+    big.append(kInit);
+    constexpr uint64_t kPadGas = kPairs * 4;
+    struct Pair {
+        TxRig off, on;
+        Pair()
+            : off{"code_ra_off", kAmple, false, false},
+              on{"code_ra_on", kAmple, false, false, true, 0, false, 2, 0,
+                 BlockPipeline::Config{}.parallel_account_fold, 2, 0, false, true,
+                 [](BlockPipeline::Config& pc) { pc.code_readahead = true; }} {}
+    } rig;
+    const Signer creator{61}, caller{62};
+    const evmc::address contract = silkworm::create_address(creator.address, 0);
+    const std::vector<evmc::address> universe{contract, creator.address, caller.address, addr(7)};
+    uint64_t number = 1;
+    BlockPipeline::Outcome last_off, last_on;
+    auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs,
+                   const std::vector<uint64_t>& used) {
+        const auto parent = rig.off.header(number);
+        REQUIRE(parent == rig.on.header(number));
+        const auto probe = rig.off.pipe->execute(make_gas_block(parent, w, txs, used, evmc::bytes32{}));
+        INFO("probe: " << probe.validation_error);
+        REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+        last_off = rig.off.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root));
+        INFO("off: " << last_off.validation_error);
+        REQUIRE(last_off.status == BlockPipeline::Outcome::Status::kValid);
+        last_on = rig.on.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root));
+        INFO("on: " << last_on.validation_error);
+        REQUIRE(last_on.status == BlockPipeline::Outcome::Status::kValid);
+        ++number;
+        CHECK(last_on.state_root == last_off.state_root);
+        CHECK(rig.on.header(number) == rig.off.header(number));
+        CHECK(rig.on.witness(number) == rig.off.witness(number));
+        CHECK(rig.on.state(universe) == rig.off.state(universe));
+    };
+    run({{0, 1, creator.address, 100'000'000}, {1, 1, caller.address, 100'000'000}}, {}, {});
+    run({}, {create_tx(creator, 0, big)}, {kCreateGas + kPadGas});
+    // The call's body is read from the store: on, one advice over its pages; off, none.
+    run({}, {call_tx(caller, 0, contract, 1)}, {kSetGas + kPadGas});
+    CHECK(last_off.us.code_ra_n == 0);
+    CHECK(last_off.us.code_ra_pages == 0);
+    CHECK(last_on.us.code_ra_n > 0);
+    CHECK(last_on.us.code_ra_pages >= 2);
+    CHECK(last_off.code_ra_arm == std::optional<bool>{false});
+    CHECK(last_on.code_ra_arm == std::optional<bool>{true});
+}
+
 // --early-storage-fold: same root, header, witness, state and access list as with the flag off; `first_write` makes every later write unpredicted.
 TEST_CASE("BlockPipeline with --early-storage-fold: the same blocks end as they do with the flag off",
           "[node][flatcache][pipeline][early-fold]") {

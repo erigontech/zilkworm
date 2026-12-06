@@ -36,6 +36,10 @@ namespace zilkworm::host {
 
 class AbsenceFilter;
 
+//! Test only: stands in for ::madvise in HostDb::get_code's --code-readahead, so a test sees the call.
+//! Null in production; a test must clear it.
+inline void (*code_ra_madvise_hook_for_test)(void*, size_t) = nullptr;
+
 class HostDb {
   public:
     struct Options {
@@ -705,6 +709,17 @@ class HostDb {
     const std::shared_ptr<AbsenceFilter>& absent_filter() const noexcept { return absent_; }
     //! The persist file beside the store.
     std::filesystem::path absent_filter_path() const;
+    //! --code-readahead: get_code advises a value's pages in one MADV_WILLNEED when it crosses one,
+    //! before it returns the view. The pipeline arms it for the block; reads on any thread see the arm.
+    void set_code_readahead(bool on) noexcept { code_ra_.store(on, std::memory_order_relaxed); }
+    bool code_readahead() const noexcept { return code_ra_.load(std::memory_order_relaxed); }
+    //! The block's advises and the pages they covered (the VALID line's us.parts code_ra_n/code_ra_pages).
+    void reset_code_ra_meter() noexcept {
+        code_ra_n_.store(0, std::memory_order_relaxed);
+        code_ra_pages_.store(0, std::memory_order_relaxed);
+    }
+    uint64_t code_ra_n() const noexcept { return code_ra_n_.load(std::memory_order_relaxed); }
+    uint64_t code_ra_pages() const noexcept { return code_ra_pages_.load(std::memory_order_relaxed); }
     //! The filter's three tables, for the build scan.
     MDBX_dbi account_dbi() const noexcept { return accounts_; }
     MDBX_dbi storage_dbi() const noexcept { return storage_; }
@@ -836,6 +851,11 @@ class HostDb {
 
     //! --absent-filter; set once at startup, before any read or commit.
     std::shared_ptr<AbsenceFilter> absent_;
+    //! --code-readahead, armed per block; the two counters are the block's (reset_code_ra_meter).
+    mutable std::atomic<bool> code_ra_{false};
+    mutable std::atomic<uint64_t> code_ra_n_{0}, code_ra_pages_{0};
+    //! The advice of get_code's view, when armed and the value crosses a page (a no-op otherwise).
+    void advise_code_pages_(ByteView) const noexcept;
     std::filesystem::path path_;
 };
 

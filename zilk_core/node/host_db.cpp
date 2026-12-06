@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <zilk_core/node/db_trace.hpp>
@@ -1029,6 +1030,25 @@ Result<void> HostDb::for_each_slot_of(const Txn& t, const evmc::address& a, cons
     return {};
 }
 
+//! --code-readahead: one MADV_WILLNEED over the value's page-aligned range, so the pages past the
+//! first are read in parallel instead of faulting one 4 KiB hop at a time (the map is MADV_RANDOM).
+//! A value inside one page costs the arm's load and nothing else.
+void HostDb::advise_code_pages_(ByteView v) const noexcept {
+    if (v.empty() || !code_ra_.load(std::memory_order_relaxed)) return;
+    constexpr uintptr_t kPg = PageTrack::kPage;
+    const uintptr_t a = reinterpret_cast<uintptr_t>(v.data());
+    const uintptr_t first = a & ~(kPg - 1);
+    const uintptr_t last = (a + v.size() + kPg - 1) & ~(kPg - 1);
+    if (last - first <= kPg) return;
+    if (code_ra_madvise_hook_for_test != nullptr) {
+        code_ra_madvise_hook_for_test(reinterpret_cast<void*>(first), last - first);
+    } else {
+        (void)::madvise(reinterpret_cast<void*>(first), last - first, MADV_WILLNEED);
+    }
+    code_ra_n_.fetch_add(1, std::memory_order_relaxed);
+    code_ra_pages_.fetch_add((last - first) / kPg, std::memory_order_relaxed);
+}
+
 std::optional<ByteView> HostDb::get_code(const Txn& t, const evmc::bytes32& h) const {
     if (const auto* o = overlay_of(t)) {
         if (auto held = o->code(h)) {
@@ -1051,12 +1071,11 @@ std::optional<ByteView> HostDb::get_code(const Txn& t, const evmc::bytes32& h) c
     const int rc = mdbx_get(t.raw(), code_, &k, &v);
     if (tr.armed()) tr.record(h.bytes, 32, nullptr, 0, (rc == MDBX_SUCCESS ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
               rc == MDBX_SUCCESS ? v.iov_len : 0);
-    if (filter_absent && rc == MDBX_SUCCESS) {
-        af->note_false_negative("code", evmc::address{}, h);
-        return view(v);
-    }
     if (rc != MDBX_SUCCESS) return std::nullopt;
-    return view(v);
+    if (filter_absent) af->note_false_negative("code", evmc::address{}, h);
+    const ByteView bv = view(v);
+    advise_code_pages_(bv);
+    return bv;
 }
 
 std::optional<ByteView> HostDb::get_node(const Txn& t, const evmc::bytes32& h) const {

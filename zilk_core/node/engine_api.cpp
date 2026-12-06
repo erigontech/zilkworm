@@ -567,6 +567,8 @@ std::string p4_parts_json(const BlockPipeline::Outcome& out) {
     put("certain_n", u.certain_n);
     put("certain_hit", u.certain_hit);
     put("certain_us", u.certain_us);
+    put("code_ra_n", u.code_ra_n);
+    put("code_ra_pages", u.code_ra_pages);
     return j;
 }
 
@@ -1341,6 +1343,8 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                          : std::string{}) +
                                 (job.out.certain_arm ? ",\"certain\":" + std::to_string(*job.out.certain_arm ? 1 : 0)
                                                      : std::string{}) +
+                                (job.out.code_ra_arm ? ",\"code_ra\":" + std::to_string(*job.out.code_ra_arm ? 1 : 0)
+                                                    : std::string{}) +
                                 // --note-after-reply: 1 when the note work ran after the reply (the worker's wall is us.note_after_us).
                                 ",\"note_after\":" + std::to_string(job.out.us.note_after) +
                                 (job.out.code_hits + job.out.code_misses > 0

@@ -544,6 +544,10 @@ class BlockPipeline {
         //! runs beside execution, ahead of the workers (certain_prefetch.hpp). Random: per block, VALID line
         //! `certain`, meters us.parts certain_{n,hit,us}. Needs --front-overlap.
         bool p4_certain{false}, p4_certain_random{false};
+        //! --code-readahead: HostDb::get_code advices a code value's pages in one madvise when it crosses
+        //! a page, so the drive reads them together. Random: per block, VALID line `code_ra`,
+        //! meters us.parts code_ra_{n,pages}.
+        bool code_readahead{false}, code_readahead_random{false};
     };
 
     BlockPipeline(HostDb& db, Config cfg);
