@@ -6162,15 +6162,17 @@ TEST_CASE("BlockPipeline with --spec-scout on: transfers and contract calls end 
         run({}, txs, used);
     }
     {
-        // Independent: each sender once, each to a recipient no one else touches.
+        // Independent (and >= 4, so the block speculates): each sender once, each to a recipient no one else touches.
         std::vector<silkworm::Transaction> txs;
         for (size_t p = 0; p < payers.size(); ++p) txs.push_back(transfer(payers[p], pay_nonce[p]++, addr(950 + p), 3));
+        for (size_t c = 0; c < callers.size(); ++c) txs.push_back(transfer(callers[c], call_nonce[c]++, addr(960 + c), 3));
         const auto [a, b] = run({}, txs, std::vector<uint64_t>(txs.size(), 21'000));
         INFO("applied off " << a.reuse_applied << " on " << b.reuse_applied << " ready off " << a.reuse_ready
                             << " on " << b.reuse_ready);
         CHECK(a.reuse_conflict == 0);
         CHECK(b.reuse_conflict == 0);
         CHECK(b.reuse_applied == a.reuse_applied);
+        CHECK(b.reuse_applied == txs.size());
     }
     INFO("scout runs " << runs << " discarded " << discard << " keys " << keys << " hits " << hits << " applied " << applied
                        << " placeholders " << placeholders.load());
