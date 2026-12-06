@@ -179,7 +179,8 @@ struct Outcome {
             //! took that, await_slots the largest awaited fold's slots, await_work_us that fold's own wall,
             //! await_busy the fold threads busy at the first wait.
             early_fold_awaited{0}, early_fold_await_slots{0}, early_fold_await_work_us{0}, early_fold_await_busy{0},
-            fold_parts_n{0}, fold_parts_engine{0};  //!< --fold-parts: parts run, ...by the engine thread
+            fold_parts_n{0}, fold_parts_engine{0},  //!< --fold-parts: parts run, ...by the engine thread
+            fold_warm_slots{0};  //!< --fold-warm: a started-not-done fold's slots the prefetch warmed like any other
         //! The storage folds of this check (dev/parallel_folds.hpp FoldStats), in none
         //! of the sums: parallel the folds a worker ran whose result was used, redo
         //! the ones a worker ran that were thrown away and folded again on the engine
@@ -427,6 +428,8 @@ struct Outcome {
     std::optional<bool> job_gas_arm;
     //! The block's --fold-parts arm when the flag is on or random and the early folds ran; unset otherwise.
     std::optional<bool> fold_parts_arm;
+    //! The block's --fold-warm arm when the flag is on or random and the early folds ran; unset otherwise.
+    std::optional<bool> fold_warm_arm;
     //! The block's --rebase-acct arm when the flag is on or random; unset otherwise.
     std::optional<bool> rebase_acct_arm;
     //! The block's --p4-certain arm when the flag is on or random and a front pass ran; unset otherwise.

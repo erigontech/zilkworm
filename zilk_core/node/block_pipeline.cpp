@@ -1943,6 +1943,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // Declared after `held`: gone before the state it watches.
         std::optional<EarlyFolds> early;
         const bool early_rwo = plan.root_writes_only && !recorder_.over_budget();
+        const bool fold_warm =
+            cfg_.fold_warm || (cfg_.fold_warm_random && fold_warm_arm(block.header.number));
         if (cfg_.early_storage_fold) {
             out.us.early_fold_mode = 2;  // asked for, not running
             const unsigned fold_threads_now =
@@ -1952,6 +1954,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 const TestHooks* const eth = cfg_.test_hooks;
                 const bool parts = cfg_.fold_parts_random ? fold_parts_arm(block.header.number) : cfg_.fold_parts;
                 if (cfg_.fold_parts || cfg_.fold_parts_random) out.fold_parts_arm = parts;
+                if (cfg_.fold_warm || cfg_.fold_warm_random) out.fold_warm_arm = fold_warm;
                 early.emplace(EarlyFolds::Env{
                     *early_pool_,
                     [this, &node_cache, on_overlay = plan.on_overlay()] { return open_early_backend(db_, on_overlay, node_cache); },
@@ -2462,21 +2465,28 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 // each changed one and a slot for each of its changed slots.
                 const auto& changed = state.changed_storage_journal();
                 const auto& changed_addrs = state.changed_addresses_journal();
-                // An account whose early fold has read its slots' paths needs no warming of them.
+                // An account whose early fold has read its slots' paths needs no warming of them; --fold-warm
+                // leaves them out only once the fold (every part too) is done.
+                const auto pf_skips = [&](const evmc::address& a) {
+                    if (!early) return false;
+                    return fold_warm ? early->fold_done(a) : early->covers(a);
+                };
                 size_t n = 0;
                 for (const auto& addr : changed_addrs) {
                     n += 1;
-                    if (const auto js = changed.find(addr); js != changed.end() && !(early && early->covers(addr)))
+                    if (const auto js = changed.find(addr); js != changed.end() && !pf_skips(addr))
                         n += js->second.size();
                 }
                 raw.reserve(n);
                 for (const auto& addr : changed_addrs) {
                     raw.push_back(RawJob{addr, false, {}});
                     if (const auto js = changed.find(addr); js != changed.end()) {
-                        if (early && early->covers(addr)) {
+                        if (pf_skips(addr)) {
                             out.us.early_fold_pf_skip += static_cast<uint32_t>(js->second.size());
                             continue;
                         }
+                        if (fold_warm && early && early->covers(addr))
+                            out.us.fold_warm_slots += static_cast<uint32_t>(js->second.size());
                         for (const auto& slot : js->second) {
                             raw.push_back(RawJob{addr, true, slot});
                         }

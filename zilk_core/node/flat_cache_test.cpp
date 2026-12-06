@@ -6180,6 +6180,153 @@ TEST_CASE("BlockPipeline with --fold-parts: large early folds run as parts and e
     else CHECK(second.us.fold_parts_engine >= 1);
 }
 
+// --fold-warm: the prefetch leaves a covered account's slots out only once its early fold (every part too) is done.
+TEST_CASE("BlockPipeline with --fold-warm: a started fold's slots are warmed, a done fold's are skipped",
+          "[node][flatcache][pipeline][early-fold][fold-warm]") {
+    const bool parts = GENERATE(false, true);
+    CAPTURE(parts);
+    const FoldThreads fold_threads{4};
+    const Signer creator{21};
+    const Signer callers[]{Signer{31}, Signer{32}, Signer{33}, Signer{34}, Signer{35}, Signer{36}};
+    const evmc::address contract = silkworm::create_address(creator.address, 0);
+    auto tune_off = [](BlockPipeline::Config& pc) { pc.ancestor_cache = false; pc.early_storage_fold = true; };
+    TxRig off{"warm_off", kAmple, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
+             tune_off};
+    TxRig on{"warm_on", kAmple, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
+             [&](BlockPipeline::Config& pc) {
+                 tune_off(pc);
+                 pc.fold_warm = true;
+                 pc.fold_parts = parts;
+             }};
+    uint64_t number = 1;
+    uint64_t nonce[6]{};
+    auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs,
+                   const std::vector<uint64_t>& used) {
+        const auto parent = off.header(number);
+        REQUIRE(parent == on.header(number));
+        const auto probe = off.pipe->execute(make_gas_block(parent, w, txs, used, evmc::bytes32{}));
+        REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+        const auto a = off.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root));
+        REQUIRE(a.status == BlockPipeline::Outcome::Status::kValid);
+        REQUIRE(off.pipe->sync());
+        auto b = on.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root));
+        INFO("block " << number + 1 << ": " << b.validation_error);
+        REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
+        REQUIRE(on.pipe->sync());
+        ++number;
+        CHECK(b.state_root == a.state_root);
+        CHECK(on.header(number) == off.header(number));
+        CHECK(on.witness(number) == off.witness(number));
+        CHECK(b.witness_bytes == a.witness_bytes);
+        CHECK(a.us.fold_warm_slots == 0);  // off: every covered account's slots are left out
+        CHECK_FALSE(a.fold_warm_arm.has_value());
+        return std::pair{a, b};
+    };
+    // Slots [first, first + n) of the contract, one fresh slot a transaction.
+    auto sets = [&](uint8_t first, uint8_t n) {
+        std::vector<silkworm::Transaction> txs;
+        for (uint8_t i = 0; i < n; ++i)
+            txs.push_back(call_tx(callers[i % 6], nonce[i % 6]++, contract, static_cast<uint8_t>(first + i)));
+        return txs;
+    };
+    std::vector<silkworm::Withdrawal> fund;
+    uint64_t wi = 0;
+    fund.push_back({wi++, 1, creator.address, 100'000'000});
+    for (const auto& c : callers) fund.push_back({wi++, 1, c.address, 100'000'000});
+    run(fund, {}, {});
+    run({}, {create_tx(creator, 0, kInit)}, {kCreateGas});
+    // A fold the serial pass waits for: done before the prefetch builds, its slots are left out.
+    on.hooks.early_fold_settle = true;
+    const auto [settled_off, settled_on] = run({}, sets(1, 80), std::vector<uint64_t>(80, kSetGas));
+    CHECK(settled_on.fold_warm_arm == std::optional<bool>{true});
+    CHECK(settled_on.us.early_fold_started >= 1);
+    CHECK(settled_on.us.early_fold_pf_skip == 80);
+    CHECK(settled_on.us.fold_warm_slots == 0);
+    CHECK(settled_off.us.early_fold_pf_skip == 80);
+    CHECK(settled_off.us.fold_warm_slots == 0);
+    if (parts) CHECK(settled_on.us.fold_parts_n == 0);  // an empty storage root does not split
+    // A fold still queued or running when the prefetch builds: its slots are warmed 32 wide like any other's.
+    on.hooks.early_fold_settle = false;
+    on.hooks.early_fold_delay_us = 100'000;
+    const auto [started_off, started_on] = run({}, sets(81, 90), std::vector<uint64_t>(90, kSetGas));
+    CHECK(started_on.us.early_fold_started >= 1);
+    CHECK(started_on.us.fold_warm_slots == 90);
+    CHECK(started_on.us.early_fold_pf_skip == 0);
+    CHECK(started_off.us.fold_warm_slots == 0);
+    CHECK(started_off.us.early_fold_pf_skip == 90);
+    if (parts) CHECK(started_on.us.fold_parts_n >= 2);  // a split's whole is done before its parts: every part must be done
+}
+
+// --fold-warm: same root, header, witness, state and BAL as with the flag off; large single-account write sets.
+TEST_CASE("BlockPipeline with --fold-warm: the same blocks end as they do with the flag off",
+          "[node][flatcache][pipeline][early-fold][fold-warm]") {
+    const FoldThreads fold_threads{4};
+    const Signer creator{21};
+    const Signer callers[]{Signer{31}, Signer{32}, Signer{33}, Signer{34}, Signer{35}, Signer{36}};
+    const evmc::address contract = silkworm::create_address(creator.address, 0);
+    auto tune = [](BlockPipeline::Config& pc) { pc.ancestor_cache = false; pc.early_storage_fold = true; };
+    TxRig off{"warm_id_off", kAmple, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
+             tune};
+    TxRig on{"warm_id_on", kAmple, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
+             [&](BlockPipeline::Config& pc) {
+                 tune(pc);
+                 pc.fold_warm = true;
+                 pc.fold_parts = true;
+             }};
+    on.hooks.early_fold_delay_us = 100'000;  // the folds are started but not done when the prefetch builds
+    std::vector<evmc::address> universe{contract};
+    for (const auto& s : callers) universe.push_back(s.address);
+    universe.push_back(creator.address);
+    uint64_t number = 1;
+    uint64_t nonce[6]{};
+    uint64_t warm_slots = 0;
+    auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs,
+                   const std::vector<uint64_t>& used) {
+        const auto parent = off.header(number);
+        REQUIRE(parent == on.header(number));
+        const auto probe = off.pipe->execute(make_gas_block(parent, w, txs, used, evmc::bytes32{}));
+        REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+        const auto a = off.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root));
+        REQUIRE(a.status == BlockPipeline::Outcome::Status::kValid);
+        REQUIRE(off.pipe->sync());
+        auto b = on.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root));
+        INFO("block " << number + 1 << ": " << b.validation_error);
+        REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
+        REQUIRE(on.pipe->sync());
+        ++number;
+        CHECK(b.state_root == a.state_root);
+        CHECK(on.header(number) == off.header(number));
+        CHECK(on.witness(number) == off.witness(number));
+        CHECK(b.witness_bytes == a.witness_bytes);
+        CHECK(on.state(universe) == off.state(universe));
+        auto rt = on.db->begin_read();
+        auto rt2 = off.db->begin_read();
+        REQUIRE(rt.has_value());
+        REQUIRE(rt2.has_value());
+        const auto bal_on = on.db->get_bal(*rt, number);
+        const auto bal_off = off.db->get_bal(*rt2, number);
+        REQUIRE(bal_on.has_value());
+        REQUIRE(bal_off.has_value());
+        CHECK(*bal_on == *bal_off);
+        warm_slots += b.us.fold_warm_slots;
+    };
+    std::vector<silkworm::Withdrawal> fund;
+    uint64_t wi = 0;
+    fund.push_back({wi++, 1, creator.address, 100'000'000});
+    for (const auto& c : callers) fund.push_back({wi++, 1, c.address, 100'000'000});
+    run(fund, {}, {});
+    run({}, {create_tx(creator, 0, kInit)}, {kCreateGas});
+    // Three blocks of one account, 80 fresh slots each: the root grows, then the folds split into parts. Slot 0 is
+    // skipped: its all-zero calldata would change the intrinsic gas and re-run the block without reuse.
+    for (uint8_t k = 0; k < 3; ++k) {
+        std::vector<silkworm::Transaction> txs;
+        for (uint8_t i = 0; i < 80; ++i)
+            txs.push_back(call_tx(callers[i % 6], nonce[i % 6]++, contract, static_cast<uint8_t>(k * 80 + i + 1)));
+        run({}, txs, std::vector<uint64_t>(80, kSetGas));
+    }
+    CHECK(warm_slots > 0);
+}
+
 TEST_CASE("The VALID line carries the account fold's and the deferred witness's figures after the witness's, us, majflt and io still last",
           "[node][flatcache][pipeline][engine][account-fold]") {
     const FoldThreads fold_threads{4};

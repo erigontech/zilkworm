@@ -543,6 +543,10 @@ class BlockPipeline {
         //! --fold-parts: an early fold of >= kFoldPartsMinSlots slots runs as 16 top-nibble parts; random: per block,
         //! VALID line fold_parts. Wins: random over fold_parts.
         bool fold_parts{false}, fold_parts_random{false};
+        //! --fold-warm: the prefetch leaves a covered account's written slots out only when its early fold is done
+        //! (every part too); a started-but-not-done fold's slots are warmed like any other account's. Random: per
+        //! block, VALID line fold_warm, meter us.parts fold_warm_slots. Needs --early-storage-fold and the prefetch.
+        bool fold_warm{false}, fold_warm_random{false};
         //! How much of the VALID line to print (--log-detail): true, the full line (the
         //! default, and the tests' line); false, the short one -- verdict, block,
         //! arrival/exec, gas, witness bytes, txs, the cache hit/miss and reuse totals,

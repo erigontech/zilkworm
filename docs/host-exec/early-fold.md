@@ -25,7 +25,18 @@ Safe because:
 - a wrong prediction costs a fold's CPU, not a wrong root: `late` / `redone` count it
 - the fold thread holds only its copy, its own read snapshot and a fork of the sink; the sink is joined on the engine thread in walk order
 
-Meters (`us.parts`, only with the flag on): `early_fold_mode`, `_started`, `_used`, `_redone` (= started - used), `_late`, `_hook_us` (engine thread in the tap, `_snap_us` of it copying), `_work_us` (fold wall of used folds), `_wait_us` (check waiting for a running fold), `_writers` (accounts with storage writes in the loop), `_unknown` / `_unknown_begin` (txs with no published capture at the loop's end / begin), `_pf_skip` (slot jobs the prefetch left out: their account's early fold has read the paths).
+Meters (`us.parts`, only with the flag on): `early_fold_mode`, `_started`, `_used`, `_redone` (= started - used), `_late`, `_hook_us` (engine thread in the tap, `_snap_us` of it copying), `_work_us` (fold wall of used folds), `_wait_us` (check waiting for a running fold), `_writers` (accounts with storage writes in the loop), `_unknown` / `_unknown_begin` (txs with no published capture at the loop's end / begin), `_pf_skip` (slot jobs the prefetch left out; with `--fold-warm` on, only whose fold is done).
+
+## --fold-warm <on|off|random> (default off)
+
+The 32-wide prefetch of the written keys' paths (`root_writes_only`) leaves an account's slot jobs out when `EarlyFolds::covers` says its early fold was started and not voided -- whether or not the fold has read them. The fold thread that has not reached them then faults the paths one at a time.
+
+With the flag on, `EarlyFolds::fold_done` replaces `covers` at that skip: the whole fold is `kDone` and, when `--fold-parts` split it, every part is `kDone`. A fold queued, running or stolen, or a split with a part still queued, has its written slots warmed 32 wide like any account's. The reads go into the block's node cache exactly as the prefetch's do (shard-locked inserts, `try_emplace`: a path the fold has read already is a no-op); no new cache, no output effect.
+
+- `fold_warm` (the block's arm), `us.parts fold_warm_slots` (the slots it warmed that the flag off would have skipped). `early_fold_pf_skip` then counts only done folds' slots.
+- Not covered: a fold `kDone` unclean (a missing node) is skipped; the check's redo reads what the fold read.
+
+Tests: `[early-fold][fold-warm]` in flat_cache_test: a settled fold's slots skipped and a delayed fold's warmed, whole and as parts, off/on identical root/header/witness/BAL.
 
 ## --fold-parts <on|off|random> (default off)
 
