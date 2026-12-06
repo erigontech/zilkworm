@@ -266,6 +266,17 @@ class CertainPrefetch {
         std::shared_ptr<ScoutQ> scout;  //!< never null; shared with a re-publish of the same block
     };
 
+    //! Scout jobs a stopped reader took and did not read: back on the queue, which a re-publish of the block shares.
+    void requeue_scout_(const Block& b, std::span<const CertainJob> rest) noexcept {
+        try {
+            std::lock_guard lk{mu_};
+            b.scout->jobs.insert(b.scout->jobs.end(), rest.begin(), rest.end());
+            ++gen_;
+        } catch (...) {
+        }
+        cv_.notify_all();
+    }
+
     //! Up to kChunk scout jobs of `b`, taken under mu_.
     void take_scout_(const Block& b, std::vector<CertainJob>& out) {
         out.clear();
@@ -342,10 +353,9 @@ class CertainPrefetch {
                         std::memory_order_relaxed);
                 };
                 // One source a chunk, so its counts are that source's.
-                for (const auto& j : scout) {
-                    if (b->stop.load(std::memory_order_relaxed)) break;
-                    timed(j);
-                }
+                size_t done = 0;
+                for (; done < scout.size() && !b->stop.load(std::memory_order_relaxed); ++done) timed(scout[done]);
+                if (done < scout.size()) requeue_scout_(*b, std::span<const CertainJob>{scout}.subspan(done));
                 for (size_t k = 0; scout.empty() && k < kChunk; ++k) {
                     const size_t i = b->next.fetch_add(1);
                     if (i >= b->jobs.size() || b->stop.load(std::memory_order_relaxed)) break;
