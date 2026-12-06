@@ -5251,7 +5251,7 @@ TEST_CASE("BlockPipeline with --code-readahead on answers and commits as it does
         return tx;
     };
     // The gas each transaction uses, from a run of the block on a read backend (front_overlap_test's
-    // seal): a create of a 6 KiB body pays EIP-2028/EIP-3860 costs no hand constant predicts.
+    // seal): a create of a 4 KiB body pays EIP-2028/EIP-3860/deposit costs no hand constant predicts.
     auto sealed_used = [&](const silkworm::BlockHeader& parent, const std::vector<silkworm::Withdrawal>& w,
                            const std::vector<silkworm::Transaction>& txs) {
         std::vector<uint64_t> used;
