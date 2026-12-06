@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <fstream>
+#include <iterator>
 #include <string>
 
 #ifdef __linux__
@@ -139,40 +140,60 @@ bool readable(const std::string& path) noexcept {
     return ::access(path.c_str(), R_OK) == 0;
 }
 
-//! The process's cgroup dir: /proc/self/cgroup's path under /sys/fs/cgroup when it resolves,
-//! else the v1 memory controller; empty when neither (the root would meter every process on the host).
-std::string resolve_cgroup_dir() {
-    std::string v1;
-    {
-        std::ifstream f{"/proc/self/cgroup"};
-        std::string line;
-        while (std::getline(f, line)) {
+}  // namespace
+#endif
+
+std::string resolve_cgroup_dir_at(std::string_view proc_cgroup, const std::string& root) noexcept {
+#ifdef __linux__
+    try {
+        std::string v1;
+        for (size_t pos = 0; pos < proc_cgroup.size();) {
+            const size_t eol = proc_cgroup.find('\n', pos);
+            const std::string line{proc_cgroup.substr(pos, eol == std::string_view::npos ? proc_cgroup.size() - pos : eol - pos)};
+            pos = eol == std::string_view::npos ? proc_cgroup.size() : eol + 1;
             const auto p1 = line.find(':');
             if (p1 == std::string::npos) continue;
             const auto p2 = line.find(':', p1 + 1);
             if (p2 == std::string::npos) continue;
             if (p1 == 1 && line[0] == '0' && line[p1 + 1] == ':') {  // v2 unified: "0::<path>"
-                const std::string path = std::string{"/sys/fs/cgroup"} + line.substr(p2 + 1);
+                const std::string path = root + line.substr(p2 + 1);
                 if (readable(path + "/memory.stat")) return path;
                 continue;
             }
             if (v1.empty() && line.substr(p1 + 1, p2 - p1 - 1).find("memory") != std::string::npos)
-                v1 = std::string{"/sys/fs/cgroup/memory"} + line.substr(p2 + 1);
+                v1 = root + "/memory" + line.substr(p2 + 1);
         }
+        if (!v1.empty() && readable(v1 + "/memory.stat")) return v1;
+    } catch (...) {
     }
-    if (!v1.empty() && readable(v1 + "/memory.stat")) return v1;
+    return {};  // no host-root fallback: the root would meter every process on the host
+#else
+    (void)proc_cgroup;
+    (void)root;
     return {};
+#endif
 }
 
-}  // namespace
+std::string resolve_cgroup_dir() noexcept {
+#ifdef __linux__
+    try {
+        std::ifstream f{"/proc/self/cgroup"};
+        const std::string text{std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+        return resolve_cgroup_dir_at(text, "/sys/fs/cgroup");
+    } catch (...) {
+        return {};
+    }
+#else
+    return {};
 #endif
+}
 
-std::string store_dev_stat_path(const std::string& store_path) noexcept {
+std::string store_dev_stat_path_at(const std::string& store_path, const std::string& sysfs_root) noexcept {
 #ifdef __linux__
     try {
         struct stat st{};
         if (store_path.empty() || ::stat(store_path.c_str(), &st) != 0) return {};
-        const std::string node = "/sys/dev/block/" + std::to_string(major(st.st_dev)) + ":" + std::to_string(minor(st.st_dev));
+        const std::string node = sysfs_root + "/dev/block/" + std::to_string(major(st.st_dev)) + ":" + std::to_string(minor(st.st_dev));
         char real[PATH_MAX];
         if (::realpath(node.c_str(), real) == nullptr) return {};  // /sys/dev/block absent (some containers, tmpfs)
         // A partition's sysfs node sits in its disk's directory: the disk's stat has the flush counters,
@@ -189,8 +210,13 @@ std::string store_dev_stat_path(const std::string& store_path) noexcept {
     }
 #else
     (void)store_path;
+    (void)sysfs_root;
     return {};
 #endif
+}
+
+std::string store_dev_stat_path(const std::string& store_path) noexcept {
+    return store_dev_stat_path_at(store_path, "/sys");
 }
 
 FaDevReader::~FaDevReader() {

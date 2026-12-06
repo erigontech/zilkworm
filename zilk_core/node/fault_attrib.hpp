@@ -46,6 +46,11 @@ FaDevCounters parse_dev_stat(std::string_view text) noexcept;
 //! when the device or /sys/dev/block is absent (some containers, tmpfs).
 std::string store_dev_stat_path(const std::string& store_path) noexcept;
 
+//! store_dev_stat_path over a given sysfs root ("/sys" in production; tests use a fake tree).
+std::string store_dev_stat_path_at(const std::string& store_path, const std::string& sysfs_root) noexcept;
+//! resolve_cgroup_dir's core over a /proc/self/cgroup text and a cgroup sysfs root (tests use a fake tree).
+std::string resolve_cgroup_dir_at(std::string_view proc_cgroup, const std::string& root) noexcept;
+
 //! The device stat file behind one kept fd; one pread at offset 0 per reading, like the cgroup files.
 class FaDevReader {
   public:

@@ -28,6 +28,10 @@
 
 #include <unistd.h>
 
+#include <sched.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
@@ -4208,6 +4212,59 @@ TEST_CASE("fa parsers: io.stat's devices, memory.stat's reclaim, memory.pressure
     CHECK((empty_dev.reads == 0 && empty_dev.read_ms == 0));
 }
 
+TEST_CASE("fa resolvers over fake sysfs trees: cgroup path, no root fallback, partition->disk, whole disk, absent",
+          "[node][pipeline][meter][fa]") {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / ("z6m_sys_" + std::to_string(::getpid()));
+    fs::remove_all(root);
+    fs::create_directories(root);
+    const auto put = [](const fs::path& p, const std::string& body) {
+        fs::create_directories(p.parent_path());
+        std::ofstream{p} << body;
+    };
+
+    // cgroup: the v2 path's dir under the root when it resolves; the root itself is never a fallback.
+    put(root / "cg" / "unit" / "z6m" / "memory.stat", "pgsteal 1\n");
+    CHECK(zilkworm::host::resolve_cgroup_dir_at("0::/unit/z6m\n", (root / "cg").string()) ==
+          (root / "cg" / "unit" / "z6m").string());
+    put(root / "cg" / "memory.stat", "pgsteal 1\n");
+    CHECK(zilkworm::host::resolve_cgroup_dir_at("0::/unit/absent\n", (root / "cg").string()).empty());
+    // v1: the memory controller line's path.
+    put(root / "cg" / "memory" / "docker" / "abc" / "memory.stat", "pgsteal 1\n");
+    CHECK(zilkworm::host::resolve_cgroup_dir_at("4:memory:/docker/abc\n", (root / "cg").string()) ==
+          (root / "cg" / "memory" / "docker" / "abc").string());
+    CHECK(zilkworm::host::resolve_cgroup_dir_at("", (root / "cg").string()).empty());
+
+    // The device: the store's st_dev names the fake node; a partition's node sits in its disk's
+    // directory, whose stat is the disk's: the flush counters live there, not on the partition.
+    const fs::path store = root / "store.mdbx";
+    put(store, "x");
+    struct stat st{};
+    REQUIRE(::stat(store.c_str(), &st) == 0);
+    const std::string dev = std::to_string(major(st.st_dev)) + ":" + std::to_string(minor(st.st_dev));
+    const fs::path block = root / "sys" / "dev" / "block";
+    fs::create_directories(block);
+    put(root / "sys" / "devices" / "disk" / "disk1" / "stat", "0 0 0 0 0 0 0 0 0 0 0 0 0 1 1\n");
+    put(root / "sys" / "devices" / "disk" / "disk1" / "disk1p1" / "stat", "0 0 0 0\n");
+    fs::create_symlink(root / "sys" / "devices" / "disk" / "disk1" / "disk1p1", block / dev);
+    CHECK(zilkworm::host::store_dev_stat_path_at(store.string(), (root / "sys").string()) ==
+          (root / "sys" / "devices" / "disk" / "disk1" / "stat").string());
+
+    // A whole disk: no device directory around it, its own stat is used.
+    fs::remove(block / dev);
+    put(root / "sys" / "devices" / "disk2" / "stat", "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
+    fs::create_symlink(root / "sys" / "devices" / "disk2", block / dev);
+    CHECK(zilkworm::host::store_dev_stat_path_at(store.string(), (root / "sys").string()) ==
+          (root / "sys" / "devices" / "disk2" / "stat").string());
+
+    // No node for the device, or no sysfs root at all: absent, never an error.
+    fs::remove(block / dev);
+    CHECK(zilkworm::host::store_dev_stat_path_at(store.string(), (root / "sys").string()).empty());
+    CHECK(zilkworm::host::store_dev_stat_path_at(store.string(), (root / "absent").string()).empty());
+    CHECK(zilkworm::host::store_dev_stat_path_at((root / "absent.mdbx").string(), (root / "sys").string()).empty());
+    fs::remove_all(root);
+}
+
 TEST_CASE("fa cgroup reader: kept fds read each file fresh; the meter deltas two readings",
           "[node][pipeline][meter][fa]") {
     namespace fs = std::filesystem;
@@ -4237,17 +4294,31 @@ TEST_CASE("fa cgroup reader: kept fds read each file fresh; the meter deltas two
     put("memory.pressure", "some avg10=0.00 avg60=0.00 avg300=0.00 total=350\n"
                            "full avg10=0.00 avg60=0.00 avg300=0.00 total=4\n");
     put("io.stat", "259:0 rbytes=9096 wbytes=1 rios=9 wios=1\n");
-    // Make this thread wait in the run queue before the set changes: with every CPU taken,
-    // a thread that wakes from sleep waits for a slot (schedstat field 2 grows).
+    // Make this thread wait in the run queue before the set changes. Pin this thread and a few
+    // spinners to one CPU: the thread that wakes from sleep must then queue for that CPU, whatever
+    // the machine's core count -- a load-independent premise for the check below. (An unpinned
+    // version capped below the box's core count never contended on windserver's 128.)
+    cpu_set_t saved;
+    const bool pinned = sched_getaffinity(0, sizeof saved, &saved) == 0;
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    for (size_t c = 0; pinned && c < static_cast<size_t>(CPU_SETSIZE); ++c)
+        if (CPU_ISSET(c, &saved)) { CPU_SET(c, &one); break; }
+    if (pinned) (void)sched_setaffinity(0, sizeof one, &one);
     {
-        const unsigned n = std::min(64u, 2u * std::max(2u, std::thread::hardware_concurrency()));
+        const unsigned hw = std::max(2u, std::thread::hardware_concurrency());
+        const unsigned n = pinned ? std::min(8u, hw) : hw + 2;  // unpinned: oversubscribe every core
         const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(60);
         std::vector<std::thread> busy;
         for (unsigned i = 0; i < n; ++i)
-            busy.emplace_back([until] { while (std::chrono::steady_clock::now() < until) {} });
+            busy.emplace_back([until, one, pinned] {
+                if (pinned) (void)sched_setaffinity(0, sizeof one, &one);  // the spinner's own affinity
+                while (std::chrono::steady_clock::now() < until) {}
+            });
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
         for (auto& t : busy) t.join();
     }
+    if (pinned) (void)sched_setaffinity(0, sizeof saved, &saved);
     const int me = zilkworm::host::this_tid();
     const uint64_t waited_us = zilkworm::host::run_delay_ns(me) / 1000;
     REQUIRE(waited_us >= 10);  // the contention above was real: a failed premise here, not a meter failure
@@ -4263,12 +4334,19 @@ TEST_CASE("fa cgroup reader: kept fds read each file fresh; the meter deltas two
     // far larger than one block's.
     const auto d3 = m.finish({me});
     CHECK(d3.rq_us < waited_us);
+    fs::remove_all(dir);
+}
 
-    // The store device's stat: one kept fd, the same deltas, and the r=0 guard.
-    const fs::path dev_path = dir / "dev_stat";
+TEST_CASE("fa dev reader: kept fd reads the device stat fresh; the meter deltas and the r=0 guard",
+          "[node][pipeline][meter][fa]") {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("z6m_dev_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const auto put = [&](const char* name, const std::string& body) { std::ofstream{dir / name} << body; };
     put("dev_stat", "10 0 5000 400 2 0 2048 0 0 0 0 0 0 0 0 1 2\n");
     zilkworm::host::FaMeter dm;
-    dm.open_dev_stat(dev_path.string());
+    dm.open_dev_stat((dir / "dev_stat").string());
     REQUIRE(dm.dev_open_());
     dm.start();
     // 10 more reads (300 ms), 1 MiB more written, two flushes taking 10 ms together.
