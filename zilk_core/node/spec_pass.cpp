@@ -388,10 +388,10 @@ void SpecPass::worker(unsigned t) {
                 if (th && th->spec_run_probe_for_test) th->spec_run_probe_for_test(i);
                 silkworm::Receipt r;
                 if (capture) {
-                    auto& cap = reuse_table->slot(i);
-                    proc->set_capture(&cap);
+                    auto& slot = reuse_table->slot(i);
+                    proc->set_capture(&slot);
                     // --log-detail (plan 6 idea 0): the run's live read count, for the serial pass's top-nocap rows.
-                    if (meas_tx) cap.reads_ptr = reuse_table->reads(i);
+                    if (meas_tx) slot.reads_ptr = reuse_table->reads(i);
                 }
                 const auto& txn = block.transactions[i];
                 const int64_t trace_t0 = ::silkworm::ser_trace_now();
