@@ -58,6 +58,8 @@
 #include <nlohmann/json.hpp>
 
 #include <zilk_core/core/chain/config.hpp>
+#include <zilk_core/core/execution/processor.hpp>
+#include <zilk_core/core/protocol/rule_set.hpp>
 #include <zilk_core/core/protocol/validation.hpp>
 #include <zilk_core/core/state_zz/direct_state.hpp>
 #include <zilk_core/core/trie/vector_root.hpp>
@@ -5202,11 +5204,6 @@ TEST_CASE("BlockPipeline with --code-readahead on answers and commits as it does
         big.push_back(0x50);  // POP
     }
     big.append(kInit);
-    constexpr uint64_t kPadGas = kPairs * 4;
-    constexpr uint64_t kPadData = 2 * kPairs * 16;  // EIP-2028: 16 gas a non-zero calldata byte
-    // EIP-3860: a create pays 2 gas a 32-byte word of init code; the padding adds words at 32 bytes a pair.
-    const uint64_t pad_words = (big.size() + 31) / 32 - (kInit.size() + 31) / 32;
-    const uint64_t create_gas = kCreateGas + kPadGas + kPadData + pad_words * 2;
     struct Pair {
         TxRig off, on;
         Pair()
@@ -5215,9 +5212,6 @@ TEST_CASE("BlockPipeline with --code-readahead on answers and commits as it does
                  BlockPipeline::Config{}.parallel_account_fold, 2, 0, false, true,
                  [](BlockPipeline::Config& pc) { pc.code_readahead = true; }} {}
     } rig;
-    const Signer creator{61}, caller{62};
-    const evmc::address contract = silkworm::create_address(creator.address, 0);
-    const std::vector<evmc::address> universe{contract, creator.address, caller.address, addr(7)};
     // Gas limits over the 6 KiB body's intrinsic gas: the 15-byte contract's own limits are too low for it.
     auto create_tx_big = [&](const Signer& from, uint64_t nonce) {
         auto tx = tx_base(nonce, 400'000);
@@ -5234,12 +5228,40 @@ TEST_CASE("BlockPipeline with --code-readahead on answers and commits as it does
         from.sign(tx);
         return tx;
     };
+    // The gas each transaction uses, from a run of the block on a read backend (front_overlap_test's
+    // seal): a create of a 6 KiB body pays EIP-2028/EIP-3860 costs no hand constant predicts.
+    auto sealed_used = [&](const silkworm::BlockHeader& parent, const std::vector<silkworm::Withdrawal>& w,
+                           const std::vector<silkworm::Transaction>& txs) {
+        std::vector<uint64_t> used;
+        auto rt = rig.off.db->begin_read();
+        REQUIRE(rt.has_value());
+        auto blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
+        ::zilkworm::DirectState st{std::span<uint8_t>{blob.data(), blob.size()}};
+        REQUIRE(st.sanitize());
+        DbHostBackend backend{*rig.off.db, *rt};
+        WitnessRecorder rec;
+        st.attach_host(backend, rec);
+        st.insert_header(parent);
+        silkworm::Block b = make_tx_block(parent, w, txs, evmc::bytes32{});
+        const auto rules = silkworm::protocol::rule_set_factory(rig.off.chain);
+        REQUIRE(rules != nullptr);
+        silkworm::ExecutionProcessor proc{b, *rules, st, rig.off.chain};
+        std::vector<silkworm::Receipt> receipts;
+        (void)proc.execute_block(receipts);
+        uint64_t prev = 0;
+        for (const auto& r : receipts) {
+            used.push_back(r.cumulative_gas_used - prev);
+            prev = r.cumulative_gas_used;
+        }
+        rt->abort();
+        return used;
+    };
     uint64_t number = 1;
     BlockPipeline::Outcome last_off, last_on;
-    auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs,
-                   const std::vector<uint64_t>& used) {
+    auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs) {
         const auto parent = rig.off.header(number);
         REQUIRE(parent == rig.on.header(number));
+        const auto used = sealed_used(parent, w, txs);
         const auto probe = rig.off.pipe->execute(make_gas_block(parent, w, txs, used, evmc::bytes32{}));
         INFO("probe: " << probe.validation_error);
         REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
@@ -5255,10 +5277,12 @@ TEST_CASE("BlockPipeline with --code-readahead on answers and commits as it does
         CHECK(rig.on.witness(number) == rig.off.witness(number));
         CHECK(rig.on.state(universe) == rig.off.state(universe));
     };
-    run({{0, 1, creator.address, 100'000'000}, {1, 1, caller.address, 100'000'000}}, {}, {});
-    run({}, {create_tx_big(creator, 0)}, {create_gas});
+    const std::vector<silkworm::Withdrawal> fund{{0, 1, creator.address, 100'000'000},
+                                                {1, 1, caller.address, 100'000'000}};
+    run(fund, {});
+    run({}, {create_tx_big(creator, 0)});
     // The call's body is read from the store: on, one advice over its pages; off, none.
-    run({}, {call_tx_big(caller, 0, contract)}, {kSetGas + kPadGas});
+    run({}, {call_tx_big(caller, 0, contract)});
     CHECK(last_off.us.code_ra_n == 0);
     CHECK(last_off.us.code_ra_pages == 0);
     CHECK(last_on.us.code_ra_n > 0);
