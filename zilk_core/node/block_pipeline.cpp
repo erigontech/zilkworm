@@ -302,6 +302,12 @@ class HeldBlock {
 //! comes last: a worker skips its work without a word, and an engine thread
 //! answers SYNCING. So thread counts the table cannot hold are cut to ones it
 //! can, and the cut is logged, instead of failing block after block.
+//! The certain readers' threads (--p4-certain, --spec-scout): 0 when neither is on.
+unsigned certain_readers(const BlockPipeline::Config& cfg) noexcept {
+    if (cfg.spec_scout != BlockPipeline::Config::Scout::kOff) return std::max(4u, cfg.spec_scout_readers);
+    return cfg.p4_certain || cfg.p4_certain_random ? 4u : 0u;
+}
+
 void fit_reader_budget(const HostDb& db, BlockPipeline::Config& cfg) {
     unsigned slots = 0;
     if (auto rt = db.begin_read()) {
@@ -312,7 +318,8 @@ void fit_reader_budget(const HostDb& db, BlockPipeline::Config& cfg) {
     // 2 by default), main, the catch-up threads, the pool thread, and a few
     // transient ones (a commit's, a pool round's).
     constexpr unsigned kOthers = 32;
-    const unsigned room = slots > kOthers ? slots - kOthers : 0;
+    const unsigned certain = certain_readers(cfg);  // kept for life
+    const unsigned room = slots > kOthers + certain ? slots - kOthers - certain : 0;
     const unsigned pool = std::max({cfg.prewarm_threads, cfg.prefetch_threads, 2u});
     // The re-speculation's threads are kept for life too.
     const unsigned asked_respec = respec_enabled(cfg) ? cfg.respec_threads : 0u;
@@ -487,13 +494,11 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         // wants the same width.
         front_pool_ = std::make_unique<ThreadPool>(n);
     }
-    const bool scout_on = cfg_.spec_scout != Config::Scout::kOff;
-    if (cfg_.p4_certain || cfg_.p4_certain_random || scout_on) {
+    if (const unsigned readers = certain_readers(cfg_); readers != 0) {
         // The readers of a block's certain keys (--p4-certain) and of its scout misses (--spec-scout): their own
         // threads, so the reads run beside execution and never on the engine thread. Four for the certain keys:
         // the speculative workers' reads are the other half of the drive's queue depth (see Config::warm_width).
-        certain_ = std::make_unique<CertainPrefetch>(db_, flat_cache_,
-                                                     scout_on ? std::max(4u, cfg_.spec_scout_readers) : 4u);
+        certain_ = std::make_unique<CertainPrefetch>(db_, flat_cache_, readers);
     }
     if (respec_enabled(cfg_)) {
         // The re-speculation's own threads (respec.hpp): the speculative pool runs one batch at a time and its threads are

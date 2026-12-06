@@ -552,7 +552,7 @@ class BlockPipeline {
         //! the cold reads' us per major fault is >= spec_scout_auto_us (needs log_detail).
         enum class Scout : uint8_t { kOff, kOn, kRandom, kAuto };
         Scout spec_scout{Scout::kOff};
-        unsigned spec_scout_readers{16};  //!< the certain pool's readers with the scout on (4 otherwise)
+        unsigned spec_scout_readers{8};  //!< the certain pool's readers with the scout on (4 otherwise); in the reader budget
         uint32_t spec_scout_auto_us{600};
     };
 
