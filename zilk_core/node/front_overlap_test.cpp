@@ -17,13 +17,17 @@
 #include <bit>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <string_view>
+#include <functional>
 #include <iostream>
 #include <fstream>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <evmone_precompiles/secp256k1.hpp>
@@ -293,7 +297,8 @@ struct Node {
     //! answers from the database for a record whose own code store is empty).
     explicit Node(bool front, bool sax = false, const silkworm::ChainConfig& cfg = kChain,
                   std::vector<std::pair<evmc::address, Bytes>> contract_code = {},
-                  bool record_bal = true, bool note_after = false) {
+                  bool record_bal = true, bool note_after = false, bool scan = false,
+                  std::function<void(BlockPipeline::Config&)> tune = {}) {
         chain = &cfg;
         rev = cfg.revision(0, 0);
         HostDb::Options o{};
@@ -418,10 +423,12 @@ struct Node {
         pc.front_overlap = front;
         pc.note_after_reply = note_after;
         pc.record_bal = record_bal ? BlockPipeline::Config::Bal::kOn : BlockPipeline::Config::Bal::kOff;  // --no-bal: the node records no block access list
+        if (tune) tune(pc);
         pipe = std::make_unique<BlockPipeline>(*db, pc);
         pipe->refresh_head();
         api = std::make_unique<EngineApi>(*pipe, *db, *chain);
         api->set_payload_sax(sax);
+        api->set_payload_scan(scan);  // --payload-scan: the streamed front pass (front_stream_begin)
     }
 
     //! `count` transfers, round-robin over the senders, sealed: gas used,
@@ -2018,3 +2025,204 @@ TEST_CASE("a V4 payload on a Prague chain skips the V5 fields, by the fast parse
     CHECK(sax.call_v4(p) == r_dom);
     CHECK(sax.api->payloads_sax_fast() == fast_before + 1);
 }
+
+namespace {
+
+void mix_bytes(uint64_t& h, const void* p, size_t n) noexcept {
+    const auto* b = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) {
+        h ^= b[i];
+        h *= 0x100000001b3ull;
+    }
+}
+
+//! What a node's store holds: meta, the flat rows and the blocks' headers and bodies. Two nodes that
+//! answered the same payloads with the same diff agree here.
+uint64_t store_digest(const HostDb& db) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    auto rt = db.begin_read();
+    REQUIRE(rt.has_value());
+    const Meta m = db.get_meta(*rt);
+    mix_bytes(h, &m.head, sizeof m.head);
+    mix_bytes(h, m.head_hash.bytes, sizeof m.head_hash.bytes);
+    mix_bytes(h, m.state_root.bytes, sizeof m.state_root.bytes);
+    (void)db.for_each_account(*rt, [&](const evmc::address& a, const AccountRow& row) {
+        mix_bytes(h, a.bytes, sizeof a.bytes);
+        uint8_t buf[kAccountRowMaxEncoded];
+        mix_bytes(h, buf, encode(row, buf));
+        return true;
+    });
+    (void)db.for_each_storage(*rt, [&](const evmc::address& a, const evmc::bytes32& slot, const evmc::bytes32& v) {
+        mix_bytes(h, a.bytes, sizeof a.bytes);
+        mix_bytes(h, slot.bytes, sizeof slot.bytes);
+        mix_bytes(h, v.bytes, sizeof v.bytes);
+        return true;
+    });
+    (void)db.for_each_code_hash(*rt, [&](const evmc::bytes32& ch) {
+        mix_bytes(h, ch.bytes, sizeof ch.bytes);
+        if (const auto body = db.get_code(*rt, ch)) {
+            const uint64_t n = body->size();
+            mix_bytes(h, &n, sizeof n);
+            mix_bytes(h, body->data(), body->size());
+        }
+    });
+    for (uint64_t n = 1; n <= m.head; ++n) {
+        if (const auto rlp = db.get_header_rlp(*rt, n)) mix_bytes(h, rlp->data(), rlp->size());
+        if (const auto c = db.get_canonical(*rt, n)) {
+            mix_bytes(h, c->bytes, sizeof c->bytes);
+            if (const auto body = db.get_body_rlp(*rt, *c)) mix_bytes(h, body->data(), body->size());
+        }
+    }
+    return h;
+}
+
+Bytes witness_at(Node& n, uint64_t number) {
+    auto rt = n.db->begin_read();
+    REQUIRE(rt.has_value());
+    const auto w = n.db->get_witness(*rt, number);
+    return w ? *w : Bytes{};
+}
+
+//! Whatever goes to std::cout while it lives (the node's log lines).
+struct Cout {
+    Cout() = default;
+    std::ostringstream buf;
+    std::streambuf* const old{std::cout.rdbuf(buf.rdbuf())};
+    ~Cout() { std::cout.rdbuf(old); }
+    Cout(const Cout&) = delete;
+    Cout& operator=(const Cout&) = delete;
+    std::string text() const { return buf.str(); }
+};
+
+//! The "certain_n" figure in a VALID line (0 when the field is absent).
+uint64_t certain_n_of(const std::string& line) {
+    static constexpr std::string_view kKey{"\"certain_n\":"};
+    const auto at = line.find(kKey);
+    if (at == std::string::npos) return 0;
+    return std::strtoull(line.c_str() + at + kKey.size(), nullptr, 10);
+}
+
+}  // namespace
+
+// --p4-certain: the front pass hands the block's certain keys (senders, `to`s and their code, access
+// lists, EIP-7702 targets) to its reader pool at arrival. The pool only reads: the answers, the roots,
+// the witnesses and the store must be the ones the flag-off run gives. The VALID line names the arm and
+// carries the pool's figures in us.parts.
+TEST_CASE("BlockPipeline with --p4-certain on answers and commits as it does off",
+          "[node][pipeline][front][certain]") {
+    auto tune = [](bool on) {
+        return [on](BlockPipeline::Config& pc) {
+            pc.emit_witness = true;           // the witness is the per-block identity check
+            pc.flat_cache_bytes = 8u << 20;   // the pool's fills land here
+            pc.p4_certain = on;
+        };
+    };
+    // Both nodes stream the body (--payload-scan), the production path --p4-certain runs on: the identity
+    // comparison isolates the flag, and the on run must have issued its keys from the streamed front pass.
+    Node off(true, false, kChain, {}, true, false, /*scan=*/true, tune(false));
+    Node on(true, false, kChain, {}, true, false, /*scan=*/true, tune(true));
+    for (int i = 0; i < 3; ++i) {
+        const silkworm::Block b = off.make_block(24);
+        const json p = off.payload_of(b);
+        std::string r_off, r_on;
+        std::string line_on, line_off;
+        {
+            const Cout cap;
+            r_off = off.call(p);
+            line_off = cap.text();
+        }
+        {
+            const Cout cap;
+            r_on = on.call(p);
+            line_on = cap.text();
+        }
+        INFO("block " << b.header.number << ": off " << r_off << " on " << r_on);
+        REQUIRE(json::parse(r_off)["result"]["status"] == "VALID");
+        CHECK(r_on == r_off);
+        CHECK(line_on.find("\"certain\":1") != std::string::npos);
+        CHECK(certain_n_of(line_on) > 0);  // the streamed path published keys and the pool read them
+        CHECK(line_off.find("\"certain\"") == std::string::npos);
+        REQUIRE(off.pipe->sync().has_value());
+        REQUIRE(on.pipe->sync().has_value());
+        CHECK(off.pipe->head().number == on.pipe->head().number);
+        CHECK(off.pipe->head().hash == on.pipe->head().hash);
+        CHECK(off.pipe->head().state_root == on.pipe->head().state_root);
+        CHECK(witness_at(off, b.header.number) == witness_at(on, b.header.number));
+    }
+    CHECK(store_digest(*off.db) == store_digest(*on.db));
+}
+
+// An INVALID block ends its execution early; the certain readers must be stopped with it (the next block
+// publishes its own jobs over a pool that is not still walking this block's keys). The driver's publish
+// is raced by the exit, so the test waits for the publish it wants to see stopped.
+// An INVALID verdict that the execution gives (an Amsterdam block whose BAL commitment it cannot meet:
+// the header hash is consistent, so the block runs and the verdict comes from the executed block).
+TEST_CASE("BlockPipeline with --p4-certain on stops the readers of an INVALID block",
+          "[node][pipeline][front][certain]") {
+    auto tune = [](BlockPipeline::Config& pc) {
+        pc.flat_cache_bytes = 8u << 20;
+        pc.p4_certain = true;
+    };
+    Node node(true, false, kChainAmsterdam, kSystemContractStubs, true, false, /*scan=*/false, tune);
+    const silkworm::Block b0 = node.make_block(0);
+    silkworm::Block b = b0;
+    node.stamp_amsterdam_fields(b.header, 7);
+    b.header.block_access_list_hash =
+        std::bit_cast<evmc::bytes32>(silkworm::keccak256(silkworm::Bytes{0xc1, 0x80}));  // never rebuilt
+    json p = node.payload_of(b);
+    p["slotNumber"] = "0x7";
+    p["blockAccessList"] = "0xc180";
+    REQUIRE(node.pipe->certain_for_test() != nullptr);
+    CertainPrefetch* pool = node.pipe->certain_for_test();
+    // The front driver's publish races the exit, so stand in for it: the block's jobs are published
+    // before its execution starts, and the INVALID exit must stop them (it would leave them reading).
+    evmc::address probe{};
+    probe.bytes[19] = 240;
+    pool->publish(b.header.number, {{WarmKey::account(probe), false}});
+    {
+        const Cout cap;
+        const std::string reply = node.call_v5(p);
+        INFO("invalid block: " << reply << " line " << cap.text());
+        REQUIRE(json::parse(reply)["result"]["status"] == "INVALID");
+    }
+    INFO("pool: published " << pool->published() << " block " << b.header.number << " active " << pool->active());
+    CHECK_FALSE(pool->active());  // finished with the block, not left reading
+}
+
+// A payload before its parent is SYNCING -- no verdict, and the same block is sent again later. The exit
+// must not finish the block: the retry's keys still go to the pool (certain_n > 0 on the retry's line).
+TEST_CASE("BlockPipeline with --p4-certain on keeps the arm on a block retried after SYNCING",
+          "[node][pipeline][front][certain]") {
+    auto tune = [](BlockPipeline::Config& pc) {
+        pc.flat_cache_bytes = 8u << 20;
+        pc.p4_certain = true;
+    };
+    Node node(true, false, kChain, {}, true, false, /*scan=*/true, tune);
+    const silkworm::Block b16 = node.make_block(24);  // the head's next
+    {
+        // Block 17 whose parent is not 16: the number says 17, the hash names the head (15).
+        silkworm::Block early = b16;
+        early.header.number += 1;
+        const Cout cap;
+        const std::string reply = node.call(node.payload_of(early));
+        INFO("before its parent: " << reply << " line " << cap.text());
+        REQUIRE(json::parse(reply)["result"]["status"] == "SYNCING");
+    }
+    REQUIRE(node.pipe->certain_for_test() != nullptr);
+    CertainPrefetch* pool = node.pipe->certain_for_test();
+    for (int i = 0; i < 2000 && pool->published() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    CHECK(pool->published() > 0);  // the SYNCING attempt did publish its keys
+    const std::string r16 = node.call(node.payload_of(b16));
+    REQUIRE(json::parse(r16)["result"]["status"] == "VALID");
+    const silkworm::Block b17 = node.make_block(24);  // block 17, now a child of the head (16)
+    {
+        const Cout cap;
+        const std::string r17 = node.call(node.payload_of(b17));  // the retry
+        INFO("retried: " << r17 << " line " << cap.text());
+        REQUIRE(json::parse(r17)["result"]["status"] == "VALID");
+        CHECK(certain_n_of(cap.text()) > 0);  // the SYNCING exit did not finish the block
+    }
+}
+

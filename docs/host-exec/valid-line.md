@@ -76,6 +76,7 @@ strict thresholds), printed so the windows stop re-deriving it. 1 = stalled,
 | `fed_defer` | 0 or 1: the block's `--fed-defer random` draw (a hash of its number, independent of the others'). Present only under `random`, on blocks with `--respec-rounds 3` and the re-speculation; 1: the fed hook's twice-updated supersede was applied by the third round's reader |
 | `fixed_off` | 0 or 1: the block's `--fixed-off-path random` draw. Present only under `random`; 1: commit on the parked worker, recorders swapped and freed by the reaper |
 | `job_gas` | 0 or 1: the block's `--respec-job-gas random` draw (a hash of its number, independent of the others'). Present only under `random`, on speculated blocks; 1: the second captures were admitted on the gas the first capture used, 0: on the gas the transaction declares |
+| `certain` | 0 or 1: the block's `--p4-certain` arm (on: 1; random: a hash of its number, independent of the others'). Present with the flag on or random and a front pass, i.e. with `--front-overlap`; 1: the block's certain keys (its transactions' senders, `to`s and their code, access lists and EIP-7702 targets, nothing for a transaction the pool pre-executed) were handed to a pool of readers beside execution. Followed by `us.parts` `certain_n` / `certain_hit` / `certain_us` |
 | `srace_n`, `srace_ser`, `srace_wkr`, `srace_tie`, `srace_drop`, `srace_ser_us`, `srace_wkr_us` | `--spec-race-serial` on for the block: captures being made that the pass raced instead of waiting; won by the pass (worker cancelled) / by the worker's publish / tie (pass's run ended first and is used, the worker published before the cancel); worker runs that saw the cancel (by line time); pass run time in races it won / lost (us). A lost race's time is what the pass would have waited |
 | `spec_left` | speculated transactions not yet run when the serial execution was released (0 = it waited for all of them) |
 | `witness_code_fallback` | the witness the run assembled had a code entry whose bytes did not hash to its key, and the block was re-run without reuse for it (one per block; set next to `reuse.fallback`, which the same fallback sets) |
@@ -306,6 +307,7 @@ the wall time over all of it. In none of the sums.
 | `ent_pin_us` / `ent_fault_us` | execute() entry (plan 4 1d): the engine pin's get/setaffinity; the fault samples |
 | `exit_stats_us` / `exit_pin_us` | after the pipeline's clock stops: the shared/code cache stats dtors; then the guards and the unpin |
 | `dbl_n` / `dbl_first_us` / `dbl_second_us` | `--p4-double-read on` (TEMP, default off): serial-pass flat-cache hits, the first read's wall and an immediate second lookup of the same key |
+| `certain_n` / `certain_hit` / `certain_us` | `--p4-certain`: the certain-key reads the pool issued (an account's code follow-up counts one), of them the flat cache answered, and the readers' time over the keys, in none of the sums (the readers run beside the engine) |
 
 ### The warming (warm_queue.hpp)
 

@@ -30,6 +30,7 @@ inline constexpr uint64_t kFixedOffSalt = 0x9fb21c651e98df25ull;
 inline constexpr uint64_t kJobGasSalt = 0x2d358dccaa6c78a5ull;
 inline constexpr uint64_t kFoldPartsSalt = 0x9b05688c2b3e6c1full;
 inline constexpr uint64_t kRebaseAcctSalt = 0x2f8a3d5c14e9b067ull;
+inline constexpr uint64_t kCertainSalt = 0x4b7a70e9b5b32944ull;
 
 //! --respec-late-sweep random: the block's arm (1 = sweep kept going).
 inline bool late_sweep_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kLateSweepSalt) & 1) != 0; }
@@ -45,6 +46,8 @@ inline bool job_gas_used_arm(uint64_t block_number) noexcept { return (splitmix6
 inline bool rebase_acct_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kRebaseAcctSalt) & 1) != 0; }
 //! --fold-parts random: the block's arm (1 = large early folds run as parts).
 inline bool fold_parts_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kFoldPartsSalt) & 1) != 0; }
+//! --p4-certain random: the block's arm (1 = its certain keys are read at arrival).
+inline bool certain_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kCertainSalt) & 1) != 0; }
 //! --spec-race-serial random: the block's arm (1 = the pass races).
 inline bool serial_race_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kSerialRaceSalt) & 1) != 0;

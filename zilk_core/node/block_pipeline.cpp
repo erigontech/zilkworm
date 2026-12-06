@@ -487,6 +487,12 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         // wants the same width.
         front_pool_ = std::make_unique<ThreadPool>(n);
     }
+    if (cfg_.p4_certain || cfg_.p4_certain_random) {
+        // The readers of a block's certain keys (--p4-certain): their own threads, so the reads run beside
+        // execution and never on the engine thread. Four: the speculative workers' reads are the other
+        // half of the drive's queue depth (see Config::warm_width).
+        certain_ = std::make_unique<CertainPrefetch>(db_, flat_cache_, 4);
+    }
     if (respec_enabled(cfg_)) {
         // The re-speculation's own threads (respec.hpp): the speculative pool runs one batch at a time and its threads are
         // warming trie paths when the serial pass starts.
@@ -562,6 +568,7 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
 
 BlockPipeline::~BlockPipeline() {
     hotwarm_.reset();  // joins the warmer before the store it walks goes away
+    certain_.reset();  // joins the certain readers before the cache and the store they read go away
     if (absent_thread_.joinable()) {
         absent_stop_.store(true);
         absent_thread_.join();
@@ -779,6 +786,9 @@ Result<void> BlockPipeline::sync() {
 // waits), and the gate keeps one pass on the front pool at a time -- the pool
 // runs one batch, as the other two do.
 FrontPass::~FrontPass() {
+    // A pass nobody will execute (answered INVALID, kept for a forkchoice, malformed): the senders are
+    // nobody's business, and a driver waiting for them stops at once.
+    if (st_ != nullptr) st_->cancel.store(true, std::memory_order_relaxed);
     if (driver_.joinable()) driver_.join();
     if (st_ != nullptr && st_->streamed) st_->wait_flag(st_->done);  // run by the stream driver, not driver_
 }
@@ -838,13 +848,17 @@ BlockPipeline::StopDrain BlockPipeline::flush_batch_until(std::chrono::steady_cl
     return out;
 }
 
-FrontPass BlockPipeline::front_begin(std::vector<silkworm::Bytes>* raw_txs) {
+FrontPass BlockPipeline::front_begin(std::vector<silkworm::Bytes>* raw_txs, uint64_t block_number) {
     if (front_pool_ == nullptr) return FrontPass{};  // --front-overlap off: the caller's bytes stay its own
     auto st = std::make_shared<FrontPass::State>();
     st->n = raw_txs->size();
     st->raw = std::move(*raw_txs);
     st->txs.resize(st->n);
     st->hashes.resize(st->n);
+    st->block_number = block_number;
+    // A number is what the meters and the pool's skip set key on: without one (a test, a scan that
+    // could not read it) nothing is issued.
+    st->certain = block_number != 0 && (cfg_.p4_certain || (cfg_.p4_certain_random && certain_arm(block_number)));
     st->born_ns.store(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
             .count(),
@@ -856,7 +870,9 @@ FrontPass BlockPipeline::front_begin(std::vector<silkworm::Bytes>* raw_txs) {
     } catch (...) {
         // No thread to be had: run the same work here, before the engine
         // thread moves on -- the pass waits never wait for anything then, and
-        // the results are the ones the pass would have brought.
+        // the results are the ones the pass would have brought. The certain
+        // keys have no reader thread beside this one: none are issued.
+        st->certain = false;
         front_run_(*st);
     }
     return p;
@@ -883,11 +899,15 @@ namespace {
 
 }  // namespace
 
-FrontPass BlockPipeline::front_stream_begin(size_t n) {
+FrontPass BlockPipeline::front_stream_begin(size_t n, uint64_t block_number) {
     if (front_pool_ == nullptr || n > NpScan::kMaxTxs) return FrontPass{};  // the cap bounds every per-tx array
     auto st = std::make_shared<FrontPass::State>();
     st->n = n;
     st->streamed = true;
+    st->block_number = block_number;
+    // A number is what the meters and the pool's skip set key on: without one (a test, a scan that
+    // could not read it) nothing is issued.
+    st->certain = block_number != 0 && (cfg_.p4_certain || (cfg_.p4_certain_random && certain_arm(block_number)));
     st->hex.resize(n);  // the feed's; the rest is sized on the driver (the txs' first touch faults pages in)
     st->born_ns.store(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -1004,6 +1024,7 @@ void BlockPipeline::front_stream_run_(FrontPass::State& st) {
     st.wait_flag(st.hashes_ready);  // the last item may be another thread's (the engine thread helps)
     // Phase B, front_run_'s.
     if (!st.failed.load(std::memory_order_acquire)) {
+        if (st.certain) st.tx_jobs.resize(n);
         std::atomic<size_t> next{0};
         front_pool_->parallel_for(width, [&](unsigned) {
             for (;;) {
@@ -1012,6 +1033,7 @@ void BlockPipeline::front_stream_run_(FrontPass::State& st) {
                 if (st.cancel.load(std::memory_order_relaxed)) break;
                 try {
                     (void)st.txs[i].sender();
+                    if (st.certain) st.tx_jobs[i] = certain_tx_jobs(st.txs[i]);
                 } catch (...) {
                 }
             }
@@ -1019,6 +1041,7 @@ void BlockPipeline::front_stream_run_(FrontPass::State& st) {
     }
     st.end_ns.store(now_ns(), std::memory_order_release);
     st.flag(st.done);
+    if (st.certain) certain_front_(st);
 }
 
 void BlockPipeline::front_run_(FrontPass::State& st) {
@@ -1065,6 +1088,7 @@ void BlockPipeline::front_run_(FrontPass::State& st) {
     // forkchoice) sets cancel: the senders are nobody's business then, and the
     // recovery stops taking more of them the moment it sees the flag.
     if (!st.failed.load(std::memory_order_acquire)) {
+        if (st.certain) st.tx_jobs.resize(n);
         std::atomic<size_t> next{0};
         front_pool_->parallel_for(width, [&](unsigned) {
             for (;;) {
@@ -1073,6 +1097,7 @@ void BlockPipeline::front_run_(FrontPass::State& st) {
                 if (st.cancel.load(std::memory_order_relaxed)) break;
                 try {
                     (void)st.txs[i].sender();
+                    if (st.certain) st.tx_jobs[i] = certain_tx_jobs(st.txs[i]);
                 } catch (...) {
                     // the sender stays lazy: the serial pass recovers it, as above
                 }
@@ -1084,6 +1109,37 @@ void BlockPipeline::front_run_(FrontPass::State& st) {
             .count(),
         std::memory_order_release);
     st.flag(st.done);
+    if (st.certain) certain_front_(st);
+}
+
+void BlockPipeline::certain_front_(FrontPass::State& st) {
+    if (certain_ == nullptr || !st.certain) return;
+    if (st.cancel.load(std::memory_order_relaxed)) return;
+    // Another block's workers are the readers' only customers: this block's dispatch may publish while
+    // it executes (the front work runs beside the engine), a different payload's must not take the readers.
+    const uint64_t running = executing_block_.load(std::memory_order_relaxed);
+    if (executing_.load(std::memory_order_relaxed) && running != 0 && running != st.block_number) return;
+    std::vector<evmc::bytes32> warmed;
+    if (pool_ != nullptr) {
+        // The pool's pre-executed set (skip_prewarm) arrives just before execute(); a 1 ms poll keeps a
+        // cancelled pass, or a block that never executes, from waiting on it long.
+        constexpr int kWaitMs = 20;
+        std::unique_lock lk{certain_skip_mu_};
+        for (int i = 0; i < kWaitMs; ++i) {
+            const bool ready = certain_skip_cv_.wait_for(lk, std::chrono::milliseconds{1}, [&] {
+                return st.cancel.load(std::memory_order_relaxed) ||
+                       (certain_skip_set_ && certain_skip_block_ == st.block_number);
+            });
+            if (ready) break;
+        }
+        if (st.cancel.load(std::memory_order_relaxed)) return;
+        if (certain_skip_set_ && certain_skip_block_ == st.block_number) warmed = certain_skip_;
+    }
+    auto skip = certain_skip_mask(st.hashes, warmed);
+    try {
+        certain_->publish(st.block_number, certain_merge(st.tx_jobs, skip));
+    } catch (...) {
+    }
 }
 
 BlockPlan BlockPipeline::plan_block(const Config& cfg, bool catchup, bool batch_active) noexcept {
@@ -1102,6 +1158,24 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                               const std::vector<uint8_t>* pool_stamped,
                                               const std::vector<uint8_t>* pool_warmed) {
     Outcome out{};
+    // --p4-certain: however this block leaves, its certain readers stop with it. A terminal verdict (INVALID)
+    // finishes the block, so a late front driver's publish is dropped; SYNCING and errors only abort it --
+    // the same block is retried, and the retry's publish must land. The normal path finishes at workers-done.
+    bool certain_finished = false;
+    struct CertainStop {
+        CertainPrefetch* p;
+        uint64_t number;
+        const bool* finished;
+        const Outcome* out;
+        ~CertainStop() {
+            if (p == nullptr || *finished) return;
+            if (out->status == Outcome::Status::kInvalid) {
+                (void)p->finish(number);
+            } else {
+                p->abort(number);
+            }
+        }
+    } certain_stop{certain_.get(), block.header.number, &certain_finished, &out};
     // execute()'s exit after TotalUs: t_exit0 = TotalUs done, t_exit1 = the stats dtors done (EnginePin reads it).
     std::chrono::steady_clock::time_point t_exit0{}, t_exit1{};
     if (reaper_) out.us.reap = reaper_->last_us();
@@ -1136,6 +1210,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t_pin0).count());
 #endif
     engine_tid_.store(this_tid(), std::memory_order_relaxed);
+    executing_block_.store(block.header.number, std::memory_order_relaxed);
     const BusyGuard busy_guard{*this};  // nests inside the arrival's guard
     executing_.store(true);
     struct Executing {
@@ -1527,6 +1602,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             front->wait();
             block.transactions = front->take_txs();
             out.us.front = static_cast<uint32_t>(std::max<int64_t>(0, front->wall_us()));
+            if (cfg_.p4_certain || cfg_.p4_certain_random) out.certain_arm = front->certain();
         } else if (block.transactions.size() >= 2) {
             const unsigned nthreads = std::min<unsigned>(
                 pool_threads_->size(), std::min<unsigned>(24u, static_cast<unsigned>(block.transactions.size())));
@@ -2226,6 +2302,16 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             u.spec_t90_us = since_launch(sp.spec_t90_ns);
         }
         out.prefetched += sp.spec_warmed.load();
+        if (certain_ != nullptr) {
+            // The workers are done: the certain readers have no customer left. What they had read by now is
+            // the block's figure; keys still unread go unread.
+            const auto cs = certain_->finish(block.header.number);
+            certain_finished = true;
+            auto sat = [](uint64_t v) { return static_cast<uint32_t>(std::min<uint64_t>(v, UINT32_MAX)); };
+            out.us.certain_n = sat(cs.n);
+            out.us.certain_hit = sat(cs.hit);
+            out.us.certain_us = sat(cs.us);
+        }
         const auto t_pfj = clock::now();  // the speculative workers are done
         auto t_pfw = t_pfj;               // the job list is built
         if (cfg_.prefetch_threads > 1) {

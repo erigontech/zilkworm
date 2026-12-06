@@ -310,6 +310,7 @@ if(BUILD_TESTING)
       zilk_core/node/memory_budget_test.cpp
       zilk_core/node/txpool_test.cpp
       zilk_core/node/front_overlap_test.cpp
+      zilk_core/node/certain_prefetch_test.cpp
       zilk_core/node/ancestor_cache_test.cpp
       zilk_core/node/reaper_test.cpp
       zilk_core/node/commit_runner_test.cpp

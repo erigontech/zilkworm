@@ -243,6 +243,9 @@ struct Outcome {
         uint32_t ent_pin_us{0}, ent_fault_us{0}, exit_stats_us{0}, exit_pin_us{0};
         //! --p4-double-read: serial-pass flat-cache hits, the first read's wall and an immediate second lookup's.
         uint32_t dbl_n{0}, dbl_first_us{0}, dbl_second_us{0};
+        //! --p4-certain: the certain keys the reader pool issued, of them already held in the flat cache, and
+        //! its read time (beside execution: in none of the sums).
+        uint32_t certain_n{0}, certain_hit{0}, certain_us{0};
 
         uint64_t phases() const noexcept {
             return uint64_t{sync} + setup + ancestors + senders + pool_note + prewarm + exec + prefetch +
@@ -403,6 +406,8 @@ struct Outcome {
     std::optional<bool> fold_parts_arm;
     //! The block's --rebase-acct arm when the flag is on or random; unset otherwise.
     std::optional<bool> rebase_acct_arm;
+    //! The block's --p4-certain arm when the flag is on or random and a front pass ran; unset otherwise.
+    std::optional<bool> certain_arm;
     //! --spec-race-serial on this block: races begun, won by the pass / the worker, ties (pass's run used, worker done
     //! before the cancel), worker runs dropped, the pass's run time in races it won or tied / lost (us).
     struct SerialRace {
