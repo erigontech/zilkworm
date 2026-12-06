@@ -3763,7 +3763,9 @@ TEST_CASE("The VALID line of engine_newPayload carries the serial pass's meter a
     const std::vector<std::string> p4{"xt_pre_us",    "xt_insert_us", "xt_respec_us",  "xt_rest_us",
                                       "fin_defer_us", "ent_pin_us",   "ent_fault_us",  "exit_stats_us",
                                       "exit_pin_us",  "dbl_n",        "dbl_first_us",  "dbl_second_us",
-                                      "certain_n",    "certain_hit",  "certain_us"};
+                                      "certain_n",    "certain_hit",  "certain_us",    "scout_runs",
+                                      "scout_keys",   "scout_hit",    "scout_discard", "scout_us",
+                                      "scout_ewma_us"};
     const auto xt = std::find(parts.begin(), parts.end(), "xt_pre_us");
     REQUIRE(xt != parts.end());
     REQUIRE(parts.end() - xt > static_cast<std::ptrdiff_t>(p4.size()));
@@ -6066,4 +6068,125 @@ TEST_CASE("BlockPipeline with the hot-state flags on answers transactions as it 
     CHECK(pair.cached.pipe->flat_cache().stats().write_throughs == pair.number - 1);
     CHECK(pair.cached.pipe->flat_cache().entries() > 0);
     CHECK(pair.cached.pipe->flat_cache().stats().clears == clears0);
+}
+
+// --spec-scout on, against the same node off. Without a flat cache every scout run meets a placeholder (the sender
+// at least) and is discarded; with one, only the cold reads do. Either way every block ends as the off node's (root,
+// witness, header, accounts), a wrong root is INVALID on both with the same computed root, and no block falls back.
+// The independent block's transfers must all hold: a published placeholder capture (sender absent, no cache) would
+// fail its check. Placeholders are answered on the workers, never on the thread that runs the serial pass.
+// code_miss: every scout code read is a placeholder while the accounts are real, so a worker that kept its VM
+// (evmone's per-VM CodeCache, keyed by code hash) would run the contract as empty code after the discard.
+TEST_CASE("BlockPipeline with --spec-scout on: transfers and contract calls end as they do off",
+          "[node][flatcache][pipeline][scout]") {
+    const int shape = GENERATE(0, 1, 2);  // flat 0; flat kAmple; flat kAmple with code_miss
+    const size_t flat = shape == 0 ? 0 : kAmple;
+    const bool code_miss = shape == 2;
+    const bool respec = GENERATE(false, true);
+    CAPTURE(flat, code_miss, respec);
+    std::atomic<uint64_t> placeholders{0};
+    std::atomic<bool> on_engine{false};
+    const auto engine_thread = std::this_thread::get_id();
+    TxRig off{"scout_off", flat, false, true, true, 0, respec};
+    TxRig on{"scout_on", flat, false, true, true, 0, respec, 2, 0, BlockPipeline::Config{}.parallel_account_fold, 2, 0,
+             /*root_writes_only=*/false, /*log_detail=*/true,
+             [](BlockPipeline::Config& pc) { pc.spec_scout = BlockPipeline::Config::Scout::kOn; }};
+    on.hooks.scout_placeholder_for_test = [&] {
+        placeholders.fetch_add(1, std::memory_order_relaxed);
+        if (std::this_thread::get_id() == engine_thread) on_engine.store(true);
+    };
+    on.hooks.scout_code_miss_for_test = code_miss;
+    const Signer creator{61};
+    const std::vector<Signer> callers{Signer{62}, Signer{63}, Signer{64}};
+    const std::vector<Signer> payers{Signer{65}, Signer{66}, Signer{67}};
+    const evmc::address contract = silkworm::create_address(creator.address, 0);
+    std::vector<evmc::address> universe{creator.address, contract, addr(7)};
+    for (const auto& s : callers) universe.push_back(s.address);
+    for (const auto& s : payers) universe.push_back(s.address);
+    for (uint64_t i = 0; i < 8; ++i) universe.push_back(addr(900 + i));
+    std::vector<uint64_t> call_nonce(callers.size(), 0), pay_nonce(payers.size(), 0);
+    uint64_t number = 1;
+    uint64_t runs = 0, discard = 0, keys = 0, hits = 0, applied = 0;
+    auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs,
+                   const std::vector<uint64_t>& used) {
+        const auto parent = off.header(number);
+        REQUIRE(parent == on.header(number));
+        const auto bad_off = off.pipe->execute(make_gas_block(parent, w, txs, used, evmc::bytes32{}));
+        const auto bad_on = on.pipe->execute(make_gas_block(parent, w, txs, used, evmc::bytes32{}));
+        REQUIRE(bad_off.status == BlockPipeline::Outcome::Status::kInvalid);
+        CHECK(bad_on.status == BlockPipeline::Outcome::Status::kInvalid);
+        CHECK(bad_on.validation_error == bad_off.validation_error);
+        CHECK(bad_on.state_root == bad_off.state_root);
+        runs += bad_on.us.scout_runs;
+        discard += bad_on.us.scout_discard;
+        keys += bad_on.us.scout_keys;
+        hits += bad_on.us.scout_hit;
+        const auto a = off.pipe->execute(make_gas_block(parent, w, txs, used, bad_off.state_root));
+        REQUIRE(a.status == BlockPipeline::Outcome::Status::kValid);
+        const auto b = on.pipe->execute(make_gas_block(parent, w, txs, used, bad_off.state_root));
+        INFO("block " << number + 1 << ": " << b.validation_error);
+        REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
+        ++number;
+        CHECK(b.state_root == a.state_root);
+        CHECK(on.witness(number) == off.witness(number));
+        CHECK(on.header(number) == off.header(number));
+        CHECK(on.state(universe) == off.state(universe));
+        CHECK_FALSE(a.reuse_fallback);
+        CHECK_FALSE(b.reuse_fallback);
+        runs += b.us.scout_runs;
+        discard += b.us.scout_discard;
+        keys += b.us.scout_keys;
+        hits += b.us.scout_hit;
+        applied += b.reuse_applied;
+        return std::pair{a, b};
+    };
+    std::vector<silkworm::Withdrawal> fund;
+    fund.push_back({0, 1, creator.address, 100'000'000});
+    for (const auto& s : callers) fund.push_back({fund.size(), 1, s.address, 100'000'000});
+    for (const auto& s : payers) fund.push_back({fund.size(), 1, s.address, 100'000'000});
+    run(fund, {}, {});
+    run({}, {create_tx(creator, 0, kInit)}, {kCreateGas});
+    uint8_t slot = 1;
+    for (int blk = 0; blk < 5; ++blk) {
+        std::vector<silkworm::Transaction> txs;
+        std::vector<uint64_t> used;
+        for (size_t c = 0; c < callers.size(); ++c) {
+            for (int k = 0; k < 2; ++k) {  // a chain of two calls, each on a fresh slot
+                txs.push_back(call_tx(callers[c], call_nonce[c]++, contract, slot++));
+                used.push_back(kSetGas);
+            }
+        }
+        for (size_t p = 0; p < payers.size(); ++p) {
+            for (int k = 0; k < 2; ++k) {
+                const evmc::address to = (blk + k) % 2 == 0 ? payers[(p + 1) % payers.size()].address
+                                                            : addr(900 + (p + static_cast<size_t>(blk)) % 8);
+                txs.push_back(transfer(payers[p], pay_nonce[p]++, to, 1 + static_cast<uint64_t>(blk)));
+                used.push_back(21'000);
+            }
+        }
+        run({}, txs, used);
+    }
+    {
+        // Independent (and >= 4, so the block speculates): each sender once, each to a recipient no one else touches.
+        std::vector<silkworm::Transaction> txs;
+        for (size_t p = 0; p < payers.size(); ++p) txs.push_back(transfer(payers[p], pay_nonce[p]++, addr(950 + p), 3));
+        for (size_t c = 0; c < callers.size(); ++c) txs.push_back(transfer(callers[c], call_nonce[c]++, addr(960 + c), 3));
+        const auto [a, b] = run({}, txs, std::vector<uint64_t>(txs.size(), 21'000));
+        INFO("applied off " << a.reuse_applied << " on " << b.reuse_applied << " ready off " << a.reuse_ready
+                            << " on " << b.reuse_ready);
+        CHECK(a.reuse_conflict == 0);
+        CHECK(b.reuse_conflict == 0);
+        CHECK(b.reuse_applied == a.reuse_applied);
+        CHECK(b.reuse_applied == txs.size());
+    }
+    INFO("scout runs " << runs << " discarded " << discard << " keys " << keys << " hits " << hits << " applied " << applied
+                       << " placeholders " << placeholders.load());
+    CHECK(runs > 0);
+    CHECK(discard > 0);
+    CHECK(keys > 0);
+    CHECK(hits > 0);
+    CHECK(applied > 0);
+    CHECK(placeholders.load() > 0);
+    CHECK_FALSE(on_engine.load());
+    if (flat == 0) CHECK(discard == runs);  // no cache: every scout run meets a placeholder
 }

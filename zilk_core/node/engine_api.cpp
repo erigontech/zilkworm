@@ -567,6 +567,12 @@ std::string p4_parts_json(const BlockPipeline::Outcome& out) {
     put("certain_n", u.certain_n);
     put("certain_hit", u.certain_hit);
     put("certain_us", u.certain_us);
+    put("scout_runs", u.scout_runs);
+    put("scout_keys", u.scout_keys);
+    put("scout_hit", u.scout_hit);
+    put("scout_discard", u.scout_discard);
+    put("scout_us", u.scout_us);
+    put("scout_ewma_us", u.scout_ewma_us);
     return j;
 }
 
@@ -737,7 +743,7 @@ std::string coldmiss_json(const BlockPipeline::Outcome& out) {
     // depth, and which tables fault. Glossary: docs/host-exec/valid-line.md.
     auto table = [](const BlockPipeline::Outcome::ColdMiss& t) {
         return "{\"n\":" + std::to_string(t.n) + ",\"us\":" + std::to_string(t.ns_us) +
-               ",\"h\":[" + std::to_string(t.h0) + "," + std::to_string(t.h1) + "," +
+               ",\"fus\":" + std::to_string(t.fns_us) + ",\"h\":[" + std::to_string(t.h0) + "," + std::to_string(t.h1) + "," +
                std::to_string(t.h2) + "," + std::to_string(t.h3) + "]}";
     };
     return ",\"coldmiss\":{\"acc\":" + table(out.coldmiss.acc) + ",\"slot\":" + table(out.coldmiss.slot) +
@@ -1341,6 +1347,8 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                          : std::string{}) +
                                 (job.out.certain_arm ? ",\"certain\":" + std::to_string(*job.out.certain_arm ? 1 : 0)
                                                      : std::string{}) +
+                                (job.out.scout_arm ? ",\"scout\":" + std::to_string(*job.out.scout_arm ? 1 : 0)
+                                                   : std::string{}) +
                                 // --note-after-reply: 1 when the note work ran after the reply (the worker's wall is us.note_after_us).
                                 ",\"note_after\":" + std::to_string(job.out.us.note_after) +
                                 (job.out.code_hits + job.out.code_misses > 0

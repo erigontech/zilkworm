@@ -853,6 +853,16 @@ void usage() {
         "                         a small pool beside execution and ahead of the workers\n"
         "                         (default off; random per block, VALID line certain 0/1,\n"
         "                         us.parts certain_n/certain_hit/certain_us). Needs --front-overlap\n"
+        "  --spec-scout <on|off|random|auto>\n"
+        "                         a speculative chain with a transaction the pool did not\n"
+        "                         pre-execute runs first on a backend that never blocks: a\n"
+        "                         flat-cache miss queues the key to the certain readers and\n"
+        "                         answers a placeholder; a run that saw one is discarded\n"
+        "                         and run again (default off; random per block, VALID line\n"
+        "                         scout 0/1; auto: EWMA of the faulting cold reads' us per\n"
+        "                         fault, on >= 1000, off < 500, 32-block dwell; needs\n"
+        "                         --log-detail on;\n"
+        "                         us.parts scout_*)\n"
         "  --hot-warm <on|off>\n"
         "                         pick the contracts the txpool keeps hitting and walk\n"
         "                         their storage into the page cache between payloads,\n"
@@ -1084,6 +1094,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool log_detail = true;
     bool p4_double_read = false;
     bool p4_certain = false, p4_certain_random = false;
+    auto spec_scout = BlockPipeline::Config::Scout::kOff;
     bool hot_warm = false;
     double hot_warm_gib = 20.0;
     double hot_warm_top_frac = 0.2;
@@ -1303,6 +1314,19 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (!k) { std::fprintf(stderr, "--p4-certain: on, off or random\n"); return 2; }
             p4_certain = *k == Knob::On;
             p4_certain_random = *k == Knob::Random;
+        }
+        else if (a == "--spec-scout") {
+            const std::string v = next("--spec-scout");
+            if (v == "auto") {
+                spec_scout = BlockPipeline::Config::Scout::kAuto;
+            } else if (const auto k = parse_knob(v, /*allow_random=*/true)) {
+                spec_scout = *k == Knob::On       ? BlockPipeline::Config::Scout::kOn
+                             : *k == Knob::Random ? BlockPipeline::Config::Scout::kRandom
+                                                  : BlockPipeline::Config::Scout::kOff;
+            } else {
+                std::fprintf(stderr, "--spec-scout: on, off, random or auto\n");
+                return 2;
+            }
         }
         else if (a == "--hot-warm") {
             const std::string v = next("--hot-warm");
@@ -1884,6 +1908,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (fold_parts_given && (fold_parts || fold_parts_random) && !early_storage_fold) {
         warn("--fold-parts has no effect without --early-storage-fold");
     }
+    if (spec_scout == BlockPipeline::Config::Scout::kAuto && !log_detail) {
+        std::fprintf(stderr, "--spec-scout auto needs --log-detail on (it reads the cold-read histogram)\n");
+        return 2;
+    }
     if ((p4_certain || p4_certain_random) && !front_overlap) {
         warn("--p4-certain has no effect without --front-overlap");
     }
@@ -2116,6 +2144,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.p4_double_read = p4_double_read;
     pc.p4_certain = p4_certain;
     pc.p4_certain_random = p4_certain_random;
+    pc.spec_scout = spec_scout;
     pc.hot_warm = hot_warm;
     pc.hot_warm_bytes = static_cast<uint64_t>(hot_warm_gib * static_cast<double>(1ull << 30));
     pc.hot_warm_top_frac = hot_warm_top_frac;

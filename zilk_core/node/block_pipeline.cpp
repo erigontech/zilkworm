@@ -302,6 +302,12 @@ class HeldBlock {
 //! comes last: a worker skips its work without a word, and an engine thread
 //! answers SYNCING. So thread counts the table cannot hold are cut to ones it
 //! can, and the cut is logged, instead of failing block after block.
+//! The certain readers' threads (--p4-certain, --spec-scout): 0 when neither is on.
+unsigned certain_readers(const BlockPipeline::Config& cfg) noexcept {
+    if (cfg.spec_scout != BlockPipeline::Config::Scout::kOff) return std::max(4u, cfg.spec_scout_readers);
+    return cfg.p4_certain || cfg.p4_certain_random ? 4u : 0u;
+}
+
 void fit_reader_budget(const HostDb& db, BlockPipeline::Config& cfg) {
     unsigned slots = 0;
     if (auto rt = db.begin_read()) {
@@ -312,7 +318,8 @@ void fit_reader_budget(const HostDb& db, BlockPipeline::Config& cfg) {
     // 2 by default), main, the catch-up threads, the pool thread, and a few
     // transient ones (a commit's, a pool round's).
     constexpr unsigned kOthers = 32;
-    const unsigned room = slots > kOthers ? slots - kOthers : 0;
+    const unsigned certain = certain_readers(cfg);  // kept for life
+    const unsigned room = slots > kOthers + certain ? slots - kOthers - certain : 0;
     const unsigned pool = std::max({cfg.prewarm_threads, cfg.prefetch_threads, 2u});
     // The re-speculation's threads are kept for life too.
     const unsigned asked_respec = respec_enabled(cfg) ? cfg.respec_threads : 0u;
@@ -487,11 +494,11 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         // wants the same width.
         front_pool_ = std::make_unique<ThreadPool>(n);
     }
-    if (cfg_.p4_certain || cfg_.p4_certain_random) {
-        // The readers of a block's certain keys (--p4-certain): their own threads, so the reads run beside
-        // execution and never on the engine thread. Four: the speculative workers' reads are the other
-        // half of the drive's queue depth (see Config::warm_width).
-        certain_ = std::make_unique<CertainPrefetch>(db_, flat_cache_, 4);
+    if (const unsigned readers = certain_readers(cfg_); readers != 0) {
+        // The readers of a block's certain keys (--p4-certain) and of its scout misses (--spec-scout): their own
+        // threads, so the reads run beside execution and never on the engine thread. Four for the certain keys:
+        // the speculative workers' reads are the other half of the drive's queue depth (see Config::warm_width).
+        certain_ = std::make_unique<CertainPrefetch>(db_, flat_cache_, readers);
     }
     if (respec_enabled(cfg_)) {
         // The re-speculation's own threads (respec.hpp): the speculative pool runs one batch at a time and its threads are
@@ -1698,6 +1705,18 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             }
             backend.set_static(&sp.stat_bloom);
         }
+        if (cfg_.spec_scout != Config::Scout::kOff && certain_ != nullptr && block.header.number != 0) {
+            const ScoutAuto sa = ScoutAuto::unpack(scout_auto_.load(std::memory_order_relaxed));
+            switch (cfg_.spec_scout) {
+                case Config::Scout::kOn: sp.scout = true; break;
+                case Config::Scout::kRandom: sp.scout = scout_arm(block.header.number); break;
+                case Config::Scout::kAuto: sp.scout = sa.on; break;
+                case Config::Scout::kOff: break;
+            }
+            sp.scout_pool = certain_.get();
+            if (cfg_.spec_scout != Config::Scout::kOn) out.scout_arm = sp.scout;
+            out.us.scout_ewma_us = sa.ewma_us;
+        }
         auto& spec_jobs = held->spec_jobs;  // the workers' read set, consumed by the prefetch below
         // Nodes the warming threads read go straight into the per-block
         // cache (sharded; no merge).
@@ -2336,6 +2355,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.us.certain_n = sat(cs.n);
             out.us.certain_hit = sat(cs.hit);
             out.us.certain_us = sat(cs.us);
+            if (sp.scout) {
+                out.us.scout_runs = sat(sp.scout_runs.load(std::memory_order_relaxed));
+                out.us.scout_keys = sat(cs.scout_keys);
+                out.us.scout_hit = sat(sp.scout_hit.load(std::memory_order_relaxed));
+                out.us.scout_discard = sat(sp.scout_discard.load(std::memory_order_relaxed));
+                out.us.scout_us = sat(sp.scout_ns.load(std::memory_order_relaxed) / 1000);
+            }
         }
         const auto t_pfj = clock::now();  // the speculative workers are done
         auto t_pfw = t_pfj;               // the job list is built
@@ -2795,6 +2821,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 BlockPipeline::Outcome::ColdMiss f;
                 f.n = u32(t.n.load(std::memory_order_relaxed));
                 f.ns_us = u32(t.ns.load(std::memory_order_relaxed) / 1000);
+                f.fns_us = u32(t.fns.load(std::memory_order_relaxed) / 1000);
                 f.h0 = u32(t.h0.load(std::memory_order_relaxed));
                 f.h1 = u32(t.h1.load(std::memory_order_relaxed));
                 f.h2 = u32(t.h2.load(std::memory_order_relaxed));
@@ -2807,6 +2834,17 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.coldmiss.node = fig(sp.hist.node);
             out.coldmiss_static = {u32(sp.hist.acc.stat.load(std::memory_order_relaxed)), out.coldmiss.acc.n,
                                    u32(sp.hist.code.stat.load(std::memory_order_relaxed)), out.coldmiss.code.n};
+            if (cfg_.spec_scout == Config::Scout::kAuto) {
+                uint64_t fns = 0, flt = 0;  // faulting reads only: a read that took no fault says nothing of the drive
+                for (const MissHistTotals::Table* t : {&sp.hist.acc, &sp.hist.slot, &sp.hist.code}) {
+                    fns += t->fns.load(std::memory_order_relaxed);
+                    flt += t->h1.load(std::memory_order_relaxed) + 2 * t->h2.load(std::memory_order_relaxed) +
+                           3 * t->h3.load(std::memory_order_relaxed);
+                }
+                scout_auto_.store(scout_auto_step(scout_auto_.load(std::memory_order_relaxed), fns, flt,
+                                                  cfg_.spec_scout_auto_us),
+                                  std::memory_order_relaxed);
+            }
             // flat_miss_absent (M2): the metered misses that found no row, split by who
             // read. engine = the serial backend's own (the check's included); awaited = the
             // awaited runs'; other = the rest of the hist (the workers, the re-speculation,

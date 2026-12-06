@@ -77,6 +77,7 @@ strict thresholds), printed so the windows stop re-deriving it. 1 = stalled,
 | `fixed_off` | 0 or 1: the block's `--fixed-off-path random` draw. Present only under `random`; 1: commit on the parked worker, recorders swapped and freed by the reaper |
 | `job_gas` | 0 or 1: the block's `--respec-job-gas random` draw (a hash of its number, independent of the others'). Present only under `random`, on speculated blocks; 1: the second captures were admitted on the gas the first capture used, 0: on the gas the transaction declares |
 | `certain` | 0 or 1: the block's `--p4-certain` arm (on: 1; random: a hash of its number, independent of the others'). Present with the flag on or random and a front pass, i.e. with `--front-overlap`; 1: the block's certain keys (its transactions' senders, `to`s and their code, access lists and EIP-7702 targets, nothing for a transaction the pool pre-executed) were handed to a pool of readers beside execution. Followed by `us.parts` `certain_n` / `certain_hit` / `certain_us` |
+| `scout` | 0 or 1: the block's `--spec-scout` arm (random: a hash of its number, independent of the others'; auto: the arm of the EWMA of the faulting reads' us per fault -- on at >= 1000, off below 500, each held >= 32 blocks; us.parts `scout_ewma_us`). Present with the flag random or auto. 1: chains with a transaction the pool did not pre-execute ran first on a non-blocking backend (flat misses queued to the certain readers, placeholders answered); a run that saw a placeholder was discarded and run again |
 | `srace_n`, `srace_ser`, `srace_wkr`, `srace_tie`, `srace_drop`, `srace_ser_us`, `srace_wkr_us` | `--spec-race-serial` on for the block: captures being made that the pass raced instead of waiting; won by the pass (worker cancelled) / by the worker's publish / tie (pass's run ended first and is used, the worker published before the cancel); worker runs that saw the cancel (by line time); pass run time in races it won / lost (us). A lost race's time is what the pass would have waited |
 | `spec_left` | speculated transactions not yet run when the serial execution was released (0 = it waited for all of them) |
 | `witness_code_fallback` | the witness the run assembled had a code entry whose bytes did not hash to its key, and the block was re-run without reuse for it (one per block; set next to `reuse.fallback`, which the same fallback sets) |
@@ -309,6 +310,7 @@ the wall time over all of it. In none of the sums.
 | `exit_stats_us` / `exit_pin_us` | after the pipeline's clock stops: the shared/code cache stats dtors; then the guards and the unpin |
 | `dbl_n` / `dbl_first_us` / `dbl_second_us` | `--p4-double-read on` (TEMP, default off): serial-pass flat-cache hits, the first read's wall and an immediate second lookup of the same key |
 | `certain_n` / `certain_hit` / `certain_us` | `--p4-certain`: the certain-key reads the pool issued (an account's code follow-up counts one), of them the flat cache answered, and the readers' time over the keys, in none of the sums (the readers run beside the engine) |
+| `scout_runs` / `scout_keys` / `scout_hit` / `scout_discard` / `scout_us` / `scout_ewma_us` | `--spec-scout` on the block: scout runs (one per transaction a scouting chain ran on the scout backend), distinct keys queued to the readers, queued keys the chain's real run then read, scout runs discarded (saw a placeholder, or ran after one), the scout runs' wall on the workers, with the rebuild and clean-prefix replay after a discard (in no sum); `scout_ewma_us` the EWMA the block was judged by (acc+slot+code coldmiss `fus` / (h1+2h2+3h3), each block clipped at 2000, 1/8 a block; auto needs --log-detail) |
 
 ### The warming (warm_queue.hpp)
 
@@ -599,6 +601,7 @@ have no line to land in and are not counted.
 |---|---|
 | `n` | reads that reached mdbx for that table, all threads |
 | `us` | what they waited, in microseconds -- the mean is `us`/`n`: the drive's latency under the node's real queue depth (the misses alone, here and in the flat `db_*` members, which are the serial pass's share of the same reads) |
+| `fus` | of `us`, the reads that took a major fault (h1..h3); `--spec-scout auto` reads acc+slot+code `fus` / (h1+2h2+3h3) |
 | `h` | `[h0,h1,h2,h3]`: reads that took 0, 1, 2, 3-or-more major faults of the reading thread. A 0 is a read that waited without faulting (the page was mapped already, or another thread's read brought it in); 1 is one page; 2-3+ are the leaf plus interior pages, or the storage table's main-tree leaf |
 
 Zero with the flag off: nothing is sampled around any read.
