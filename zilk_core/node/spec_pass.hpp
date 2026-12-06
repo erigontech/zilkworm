@@ -100,6 +100,7 @@ struct alignas(64) SpecSlot {
     std::chrono::steady_clock::time_point end{};  //!< when it finished its last run; unset for a thread that ran no transaction
     std::chrono::nanoseconds busy{};              //!< the time inside the chains it was given
     uint32_t txs{0};                              //!< transactions it ran
+    uint32_t overcap_txs{0};                      //!< of them, those of a chain admitted over the cap (--overcap-chains)
     uint64_t max_tx_gas{0};                       //!< the heaviest gas limit among them
 };
 
@@ -134,6 +135,11 @@ inline bool map3_async_for(const BlockPipeline::Config& c, uint64_t number) noex
 //! The block's fed-defer arm: the flag, or under --fed-defer random a draw by the number.
 inline bool fed_defer_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
     return c.fed_defer_random ? fed_defer_arm(number) : c.fed_defer;
+}
+
+//! The block's over-cap-chains arm: the flag, or under --overcap-chains random a draw by the number.
+inline bool overcap_chains_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
+    return c.overcap_chains || (c.overcap_chains_random && overcap_chains_arm(number));
 }
 
 //! The block's job-gas arm: the flag, or under --respec-job-gas random a draw by the number (1 = used).

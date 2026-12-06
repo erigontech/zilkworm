@@ -872,6 +872,15 @@ void usage() {
         "                         one readahead (no copy; a value in one page, no call).\n"
         "                         Default off; random per block, VALID line code_ra 0/1,\n"
         "                         us.parts code_ra_n/code_ra_pages\n"
+        "  --overcap-chains <on|off|random>\n"
+        "                         a sender chain whose declared gas sums over the block's\n"
+        "                         limit is left out of the speculative pass whole; admit it\n"
+        "                         with its gas clamped to the limit on one fresh worker, which\n"
+        "                         stops the chain once its gas used passes the limit (a\n"
+        "                         valid block never trips it; captures only for the\n"
+        "                         transactions it ran). Default off; random per block,\n"
+        "                         VALID line overcap 0/1, us.parts overcap_chains/\n"
+        "                         overcap_txs_run\n"
         "  --hot-warm <on|off>\n"
         "                         pick the contracts the txpool keeps hitting and walk\n"
         "                         their storage into the page cache between payloads,\n"
@@ -1106,6 +1115,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool p4_certain = false, p4_certain_random = false;
     auto spec_scout = BlockPipeline::Config::Scout::kOff;
     bool code_readahead = false, code_readahead_random = false;
+    bool overcap_chains = false, overcap_chains_random = false;
     bool hot_warm = false;
     double hot_warm_gib = 20.0;
     double hot_warm_top_frac = 0.2;
@@ -1345,6 +1355,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (!k) { std::fprintf(stderr, "--code-readahead: on, off or random\n"); return 2; }
             code_readahead = *k == Knob::On;
             code_readahead_random = *k == Knob::Random;
+        }
+        else if (a == "--overcap-chains") {
+            const auto k = parse_knob(next("--overcap-chains"), /*allow_random=*/true);
+            if (!k) { std::fprintf(stderr, "--overcap-chains: on, off or random\n"); return 2; }
+            overcap_chains = *k == Knob::On;
+            overcap_chains_random = *k == Knob::Random;
         }
         else if (a == "--hot-warm") {
             const std::string v = next("--hot-warm");
@@ -2166,6 +2182,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.spec_scout = spec_scout;
     pc.code_readahead = code_readahead;
     pc.code_readahead_random = code_readahead_random;
+    pc.overcap_chains = overcap_chains;
+    pc.overcap_chains_random = overcap_chains_random;
     pc.hot_warm = hot_warm;
     pc.hot_warm_bytes = static_cast<uint64_t>(hot_warm_gib * static_cast<double>(1ull << 30));
     pc.hot_warm_top_frac = hot_warm_top_frac;

@@ -2387,12 +2387,14 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             std::chrono::nanoseconds busy{};
             std::chrono::nanoseconds straggler{};
             uint64_t max_tx_gas = 0;
+            uint64_t overcap_txs = 0;
             clock::time_point last{};
             for (const SpecSlot& sl : sp.spec_slots) {
                 busy += sl.busy;
                 if (sl.busy > straggler) straggler = sl.busy;
                 if (sl.txs > 0 && sl.end > last) last = sl.end;
                 if (sl.max_tx_gas > max_tx_gas) max_tx_gas = sl.max_tx_gas;
+                overcap_txs += sl.overcap_txs;
             }
             auto saturate = [](uint64_t v) { return static_cast<uint32_t>(std::min<uint64_t>(v, UINT32_MAX)); };
             auto ms = [&](std::chrono::nanoseconds d) {  // rounded to the nearest millisecond
@@ -2406,6 +2408,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             u.spec_left_out = saturate(spec_chains->left_out_chains());
             u.spec_max_chain_txs = saturate(spec_chains->max_chain_txs());
             u.spec_max_chain_gas = saturate(spec_chains->max_chain_gas());
+            u.overcap_chains = saturate(spec_chains->admitted_over_cap_chains());
+            u.overcap_txs_run = saturate(overcap_txs);
             u.spec_max_tx_gas = saturate(max_tx_gas);
             u.spec_straggler_ms = ms(straggler);
             u.spec_last_index = saturate(sp.spec_last_index.load(std::memory_order_relaxed));
