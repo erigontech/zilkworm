@@ -2804,13 +2804,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.coldmiss_static = {u32(sp.hist.acc.stat.load(std::memory_order_relaxed)), out.coldmiss.acc.n,
                                    u32(sp.hist.code.stat.load(std::memory_order_relaxed)), out.coldmiss.code.n};
             if (cfg_.spec_scout == Config::Scout::kAuto) {
-                uint64_t ns = 0, faults = 0;
+                uint64_t ns = 0, flt = 0;
                 for (const MissHistTotals::Table* t : {&sp.hist.acc, &sp.hist.slot, &sp.hist.code}) {
                     ns += t->ns.load(std::memory_order_relaxed);
-                    faults += t->h1.load(std::memory_order_relaxed) + 2 * t->h2.load(std::memory_order_relaxed) +
+                    flt += t->h1.load(std::memory_order_relaxed) + 2 * t->h2.load(std::memory_order_relaxed) +
                               3 * t->h3.load(std::memory_order_relaxed);
                 }
-                scout_ewma_us_.store(scout_fault_ewma(scout_ewma_us_.load(std::memory_order_relaxed), ns, faults),
+                scout_ewma_us_.store(scout_fault_ewma(scout_ewma_us_.load(std::memory_order_relaxed), ns, flt),
                                      std::memory_order_relaxed);
             }
             // flat_miss_absent (M2): the metered misses that found no row, split by who
