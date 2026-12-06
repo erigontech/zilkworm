@@ -466,6 +466,13 @@ size_t WarmRecorder::rewarm_some(size_t max_keys) {
     return did;
 }
 
+std::vector<evmc::bytes32> WarmRecorder::code_keys() const {
+    std::vector<evmc::bytes32> out;
+    for (const auto& n : plan_)
+        if (n.key.kind == WarmKey::kCode) out.push_back(n.key.word());
+    return out;
+}
+
 WarmRecorder::Load WarmRecorder::start(bool threads) {
     if (started_) return {};
     started_ = true;

@@ -1420,8 +1420,10 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 (detail ? poolfill_json(job.out) : std::string{}) +
                                 (detail && job.out.refault.valid ? refault_json(job.out) : std::string{}) +
                                 (detail && job.out.mem.valid ? mem_json(job.out) : std::string{}) +
-                                // the hotter-contract warmer's tally, "" with --hot-warm off
-                                pipe_.hotwarm_json() + pipe_.warmrec_json() + pipe_.pressure_json() +
+                                // the hot-contract and warm-record tallies, "" with their flags off;
+                                // the fill's only under --log-detail (--fill-warm)
+                                pipe_.hotwarm_json() + pipe_.warmrec_json() +
+                                (detail ? pipe_.fill_json() : std::string{}) + pipe_.pressure_json() +
                                 // --absent-filter: the block's cumulative probes, "absent" answers,
                                 // verify false negatives, state and GiB; "" with the flag off
                                 (detail ? pipe_.absent_json() : std::string{}) +

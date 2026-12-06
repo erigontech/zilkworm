@@ -564,9 +564,30 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
                     ",\"budget_mib\":" + std::to_string(l.budget >> 20) + ",\"ms\":" + std::to_string(l.ms) +
                     ",\"why\":\"" + dbtrace::json_escape(l.why) + "\"}");
     }
+    if (cfg_.fill_warm) {
+        std::vector<evmc::bytes32> recorded;
+        if (warm_rec_) recorded = warm_rec_->code_keys();
+        std::string cursor;  // beside the warm record; without one there is nothing to resume
+        if (!cfg_.warm_record.empty())
+            cursor = (std::filesystem::path{cfg_.warm_record} / "fill.cursor").string();
+        const size_t n_recorded = recorded.size();
+        fill_warm_ = std::make_unique<FillWarm>(
+            db_, FillWarm::Config{.free_bytes = cfg_.fill_warm_free_bytes, .mibps = cfg_.fill_warm_mibps,
+                                    .psi_max10 = cfg_.fill_warm_psi, .max_bytes = cfg_.fill_warm_max_bytes,
+                                    .cursor_path = cursor, .engine_cpu = cfg_.engine_cpu},
+            &busy_, &pool_round_, std::move(recorded));
+        char mibps[24];
+        std::snprintf(mibps, sizeof mibps, "%.2f", cfg_.fill_warm_mibps);
+        sys_println(std::string{"{\"fillwarm\":\"start\",\"recorded\":"} + std::to_string(n_recorded) +
+                    ",\"free_mib\":" + std::to_string(cfg_.fill_warm_free_bytes >> 20) +
+                    ",\"mibps\":" + mibps +
+                    ",\"max_mib\":" + std::to_string(cfg_.fill_warm_max_bytes >> 20) +
+                    ",\"cursor\":\"" + dbtrace::json_escape(cursor) + "\"}");
+    }
 }
 
 BlockPipeline::~BlockPipeline() {
+    fill_warm_.reset();  // joins its thread and persists the cursor before anything it reads goes
     hotwarm_.reset();  // joins the warmer before the store it walks goes away
     certain_.reset();  // joins the certain readers before the cache and the store they read go away
     if (absent_thread_.joinable()) {
@@ -637,6 +658,10 @@ void BlockPipeline::set_txpool(TxPool* pool) {
 
 std::string BlockPipeline::hotwarm_json() const {
     return hotwarm_ ? hotwarm_->json() : std::string{};
+}
+
+std::string BlockPipeline::fill_json() const {
+    return fill_warm_ ? fill_warm_->json() : std::string{};
 }
 
 void BlockPipeline::absent_loop_(const std::filesystem::path& file) noexcept {
