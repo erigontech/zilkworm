@@ -1681,16 +1681,16 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             backend.set_static(&sp.stat_bloom);
         }
         if (cfg_.spec_scout != Config::Scout::kOff && certain_ != nullptr && block.header.number != 0) {
-            const uint32_t ewma = scout_ewma_us_.load(std::memory_order_relaxed);
+            const ScoutAuto sa = ScoutAuto::unpack(scout_auto_.load(std::memory_order_relaxed));
             switch (cfg_.spec_scout) {
                 case Config::Scout::kOn: sp.scout = true; break;
                 case Config::Scout::kRandom: sp.scout = scout_arm(block.header.number); break;
-                case Config::Scout::kAuto: sp.scout = ewma >= cfg_.spec_scout_auto_us; break;
+                case Config::Scout::kAuto: sp.scout = sa.on; break;
                 case Config::Scout::kOff: break;
             }
             sp.scout_pool = certain_.get();
             if (cfg_.spec_scout != Config::Scout::kOn) out.scout_arm = sp.scout;
-            out.us.scout_ewma_us = ewma;
+            out.us.scout_ewma_us = sa.ewma_us;
         }
         auto& spec_jobs = held->spec_jobs;  // the workers' read set, consumed by the prefetch below
         // Nodes the warming threads read go straight into the per-block
@@ -2796,6 +2796,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 BlockPipeline::Outcome::ColdMiss f;
                 f.n = u32(t.n.load(std::memory_order_relaxed));
                 f.ns_us = u32(t.ns.load(std::memory_order_relaxed) / 1000);
+                f.fns_us = u32(t.fns.load(std::memory_order_relaxed) / 1000);
                 f.h0 = u32(t.h0.load(std::memory_order_relaxed));
                 f.h1 = u32(t.h1.load(std::memory_order_relaxed));
                 f.h2 = u32(t.h2.load(std::memory_order_relaxed));
@@ -2809,14 +2810,15 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.coldmiss_static = {u32(sp.hist.acc.stat.load(std::memory_order_relaxed)), out.coldmiss.acc.n,
                                    u32(sp.hist.code.stat.load(std::memory_order_relaxed)), out.coldmiss.code.n};
             if (cfg_.spec_scout == Config::Scout::kAuto) {
-                uint64_t ns = 0, flt = 0;
+                uint64_t fns = 0, flt = 0;  // faulting reads only: a read that took no fault says nothing of the drive
                 for (const MissHistTotals::Table* t : {&sp.hist.acc, &sp.hist.slot, &sp.hist.code}) {
-                    ns += t->ns.load(std::memory_order_relaxed);
+                    fns += t->fns.load(std::memory_order_relaxed);
                     flt += t->h1.load(std::memory_order_relaxed) + 2 * t->h2.load(std::memory_order_relaxed) +
-                              3 * t->h3.load(std::memory_order_relaxed);
+                           3 * t->h3.load(std::memory_order_relaxed);
                 }
-                scout_ewma_us_.store(scout_fault_ewma(scout_ewma_us_.load(std::memory_order_relaxed), ns, flt),
-                                     std::memory_order_relaxed);
+                scout_auto_.store(scout_auto_step(scout_auto_.load(std::memory_order_relaxed), fns, flt,
+                                                  cfg_.spec_scout_auto_us),
+                                  std::memory_order_relaxed);
             }
             // flat_miss_absent (M2): the metered misses that found no row, split by who
             // read. engine = the serial backend's own (the check's included); awaited = the

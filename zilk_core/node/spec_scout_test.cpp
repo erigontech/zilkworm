@@ -28,7 +28,7 @@ using Bytes = silkworm::Bytes;  // host_backend.hpp names it unqualified without
 #include <zilk_core/node/host_backend_db.hpp>
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/scout_backend.hpp>
-#include <zilk_core/node/spec_pass.hpp>  // scout_fault_ewma
+#include <zilk_core/node/spec_pass.hpp>  // scout_auto_step
 
 using namespace zilkworm::host;
 using namespace zilkworm::host::fork_test;
@@ -199,6 +199,31 @@ TEST_CASE("certain readers: scout keys survive a publish of their block, and die
     CHECK(pool.scout_add(5, late) == 1);  // a re-execution of a finished number queues again
 }
 
+// A reader whose read transaction fails gives its scout keys back; they are read once the readers wake again.
+TEST_CASE("certain readers: scout keys survive a failed read transaction", "[scout][prefetch]") {
+    Store s{"scout_read_fail"};
+    const auto a1 = addr(51), a2 = addr(52), a3 = addr(53);
+    CertainPrefetch pool{*s.db, s.flat, 1};
+    std::atomic<int> fails{0};
+    std::atomic<bool> fail_reads{true};
+    pool.begin_read_for_test = [&]() -> Result<HostDb::Txn> {
+        if (fail_reads.load()) {
+            fails.fetch_add(1);
+            return std::unexpected(Error::kDbIo);
+        }
+        return s.db->begin_read_overlay();
+    };
+    REQUIRE(pool.scout_add(12, std::vector<CertainJob>{{WarmKey::account(a1), false}, {WarmKey::account(a2), false}}) == 2);
+    REQUIRE(wait_for([&] { return fails.load() >= 1; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    CHECK(fails.load() == 1);  // no retry storm: a failed read does not wake the readers
+    CHECK(pool.stats().scout_n == 0);
+    fail_reads.store(false);
+    REQUIRE(pool.scout_add(12, std::vector<CertainJob>{{WarmKey::account(a3), false}}) == 1);  // wakes them
+    REQUIRE(wait_for([&] { return pool.stats().scout_n >= 3; }));  // the two given back, and the new one
+    CHECK(pool.finish(12).scout_n == 3);
+}
+
 // As the certain list: the chunk's reader is taken before its read transaction, so a head move between them leaves
 // its fills stale and they are dropped.
 TEST_CASE("certain readers: a head move after a scout chunk's reader is taken admits no stale row", "[scout][prefetch]") {
@@ -215,14 +240,35 @@ TEST_CASE("certain readers: a head move after a scout chunk's reader is taken ad
     CHECK(s.flat.stats().fill(FlatCache::Src::kBlock, FlatCache::Kind::kAccount, FlatCache::FillOut::kDropped) >= 1);
 }
 
-TEST_CASE("spec-scout auto: the us per fault EWMA", "[scout]") {
-    CHECK(scout_fault_ewma(0, 8'000'000, 8) == 1000);    // the first sample seeds it
-    CHECK(scout_fault_ewma(1000, 1'000'000, 7) == 1000);  // under 8 faults: kept
-    CHECK(scout_fault_ewma(1000, 8 * 200'000, 8) == 900);  // 1/8 of the way to 200
-    CHECK(scout_fault_ewma(400, 80 * 1'400'000, 80) == 525);
-    uint32_t e = 300;
-    for (int i = 0; i < 40; ++i) e = scout_fault_ewma(e, 16 * 3'000'000, 16);  // an episode
-    CHECK(e >= 600);
+TEST_CASE("spec-scout auto: EWMA of the faulting reads' us per fault, clipped, with hysteresis and dwell", "[scout]") {
+    constexpr uint32_t kOn = 1000;
+    auto st = [](uint64_t p) { return ScoutAuto::unpack(p); };
+    uint64_t p = scout_auto_step(0, 8'000'000, 8, kOn);  // the first sample seeds it; no dwell owed at start
+    CHECK(st(p).ewma_us == 1000);
+    CHECK(st(p).on);
+    CHECK(st(scout_auto_step(p, 1'000'000, 7, kOn)).ewma_us == 1000);  // under 8 faults: kept
+    // A calm drive: the EWMA falls below half at once, but the arm holds kDwell blocks.
+    int held = 0;
+    while (st(p).on) {
+        p = scout_auto_step(p, 16 * 100'000, 16, kOn);
+        ++held;
+        REQUIRE(held < 200);
+    }
+    CHECK(held == static_cast<int>(ScoutAuto::kDwell));
+    // One stalled block (18 ms a fault) is clipped at 2 on_us: the EWMA moves by at most on_us / 4, never on.
+    for (int i = 0; i < 64; ++i) p = scout_auto_step(p, 16 * 100'000, 16, kOn);
+    const uint32_t calm = st(p).ewma_us;
+    p = scout_auto_step(p, 16 * 18'000'000, 16, kOn);
+    CHECK(st(p).ewma_us <= calm + kOn / 4);
+    CHECK_FALSE(st(p).on);
+    // Between half and on_us: off stays off.
+    for (int i = 0; i < 100; ++i) p = scout_auto_step(p, 16 * 800'000, 16, kOn);
+    CHECK_FALSE(st(p).on);
+    // A sustained slow drive turns it on, and a dip to the band above half keeps it on.
+    for (int i = 0; i < 40; ++i) p = scout_auto_step(p, 16 * 3'000'000, 16, kOn);
+    CHECK(st(p).on);
+    for (int i = 0; i < 100; ++i) p = scout_auto_step(p, 16 * 600'000, 16, kOn);
+    CHECK(st(p).on);
 }
 
 namespace {

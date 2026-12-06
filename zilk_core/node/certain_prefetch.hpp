@@ -245,6 +245,8 @@ class CertainPrefetch {
     //! Test only: runs after a chunk's reader is taken and before its read transaction opens -- the
     //! window a head move must not slip through.
     std::function<void()> on_chunk_for_test;
+    //! Test only: opens the chunk's read transaction in place of the database (a failure path).
+    std::function<Result<HostDb::Txn>()> begin_read_for_test;
 
   private:
     static constexpr size_t kChunk = 64;  //!< keys per read transaction
@@ -266,15 +268,17 @@ class CertainPrefetch {
         std::shared_ptr<ScoutQ> scout;  //!< never null; shared with a re-publish of the same block
     };
 
-    //! Scout jobs a stopped reader took and did not read: back on the queue, which a re-publish of the block shares.
-    void requeue_scout_(const Block& b, std::span<const CertainJob> rest) noexcept {
+    //! Scout jobs a reader took and did not read: back on the queue, which a re-publish of the block shares. A stop
+    //! wakes the readers; a failed read does not (a retry would fail alike: the next scout_add wakes them).
+    void requeue_scout_(const Block& b, std::span<const CertainJob> rest, bool wake) noexcept {
+        if (rest.empty()) return;
         try {
             std::lock_guard lk{mu_};
             b.scout->jobs.insert(b.scout->jobs.end(), rest.begin(), rest.end());
-            ++gen_;
+            if (wake) ++gen_;
         } catch (...) {
         }
-        cv_.notify_all();
+        if (wake) cv_.notify_all();
     }
 
     //! Up to kChunk scout jobs of `b`, taken under mu_.
@@ -316,23 +320,30 @@ class CertainPrefetch {
             // The reader comes first (FlatCache's rule: a handle for reads that begin now, before the
             // transaction that serves its misses, so a head move after this point drops its fills), and
             // the tag is checked after the transaction: a mismatch leaves it inert.
+            auto fail = [&] { requeue_scout_(*b, scout, false); };
             FlatCache::Reader candidate;
             try {
                 candidate = flat_.reader(FlatCache::Src::kBlock);
                 if (on_chunk_for_test) on_chunk_for_test();  // a test moves the head here
             } catch (...) {
+                fail();
                 return;
             }
             std::optional<HostDb::Txn> rt;
             try {
                 // The pipeline's own reader: a batched catch-up's overlay when one is live, the
                 // database's rows otherwise -- the same answer the workers read.
-                auto r = db_.begin_read_overlay();
-                if (!r) return;
+                auto r = begin_read_for_test ? begin_read_for_test() : db_.begin_read_overlay();
+                if (!r) {
+                    fail();
+                    return;
+                }
                 rt.emplace(std::move(*r));
             } catch (...) {
+                fail();
                 return;
             }
+            size_t done = 0;
             try {
                 const Meta m = db_.get_meta(*rt);
                 const auto tag = flat_.tag();
@@ -353,9 +364,12 @@ class CertainPrefetch {
                         std::memory_order_relaxed);
                 };
                 // One source a chunk, so its counts are that source's.
-                size_t done = 0;
                 for (; done < scout.size() && !b->stop.load(std::memory_order_relaxed); ++done) timed(scout[done]);
-                if (done < scout.size()) requeue_scout_(*b, std::span<const CertainJob>{scout}.subspan(done));
+                if (done < scout.size()) {
+                    const size_t from = done;
+                    done = scout.size();
+                    requeue_scout_(*b, std::span<const CertainJob>{scout}.subspan(from), true);
+                }
                 for (size_t k = 0; scout.empty() && k < kChunk; ++k) {
                     const size_t i = b->next.fetch_add(1);
                     if (i >= b->jobs.size() || b->stop.load(std::memory_order_relaxed)) break;
@@ -374,6 +388,7 @@ class CertainPrefetch {
                     b->hit.fetch_add(calls - db, std::memory_order_relaxed);
                 }
             } catch (...) {
+                if (done < scout.size()) requeue_scout_(*b, std::span<const CertainJob>{scout}.subspan(done), false);
             }
         }
     }

@@ -319,6 +319,7 @@ struct Outcome {
     struct ColdMiss {
         uint32_t n{0};
         uint32_t ns_us{0};
+        uint32_t fns_us{0};  //!< of ns_us, the reads that took a major fault
         uint32_t h0{0}, h1{0}, h2{0}, h3{0};
     };
     struct ColdMissFig {

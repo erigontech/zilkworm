@@ -38,9 +38,9 @@ class ScoutBackend final : public ::zilkworm::HostBackend {
     enum class Mode : uint8_t { kScout, kReal };
     ScoutBackend(const ::zilkworm::HostBackend& inner, const HostDb& db, const HostDb::Txn& txn,
                  FlatCache::Reader flat, CertainPrefetch* pool, uint64_t block_number,
-                 const std::function<void()>* on_placeholder) noexcept
+                 const std::function<void()>* on_placeholder, bool code_miss_for_test = false) noexcept
         : inner_{inner}, db_{db}, txn_{txn}, flat_{flat}, pool_{pool}, block_{block_number},
-          on_placeholder_{on_placeholder} {}
+          on_placeholder_{on_placeholder}, code_miss_for_test_{code_miss_for_test} {}
 
     void set_mode(Mode m) noexcept { mode_ = m; }
     Mode mode() const noexcept { return mode_; }
@@ -132,6 +132,10 @@ class ScoutBackend final : public ::zilkworm::HostBackend {
             hit_(WarmKey::code(h));
             return inner_.get_code(h);
         }
+        if (code_miss_for_test_) {
+            miss_(WarmKey::code(h), false);
+            return {};
+        }
         std::shared_ptr<const Bytes> body = flat_.code(h);
         if (body == nullptr) {
             if (const auto* o = txn_.overlay(); o != nullptr) body = o->code(h);
@@ -191,6 +195,7 @@ class ScoutBackend final : public ::zilkworm::HostBackend {
     CertainPrefetch* const pool_;
     const uint64_t block_;
     const std::function<void()>* const on_placeholder_;
+    const bool code_miss_for_test_;  //!< TestHooks::scout_code_miss_for_test
     Mode mode_{Mode::kReal};
     mutable uint64_t misses_{0}, hits_{0};
     mutable std::unordered_set<WarmKey, WarmKeyHash> queued_;  //!< this chain's placeholder keys

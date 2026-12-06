@@ -98,6 +98,8 @@ class BlockPipeline {
         std::function<void(unsigned, const evmc::address&, const evmc::bytes32&)> spec_read_probe_for_test;
         //! --spec-scout: called on the reading thread for every placeholder a scout run is answered. Must not throw.
         std::function<void()> scout_placeholder_for_test;
+        //! --spec-scout: every scout-mode code read is a placeholder, even a cached one (accounts stay real).
+        bool scout_code_miss_for_test{false};
         //! Treat every Nth block whose execution applied captures (or used the node cache)
         //! as failed after the fold, so the re-run path is exercised on real blocks. 0 = never.
         uint32_t reuse_fallback_every{0};
@@ -549,11 +551,11 @@ class BlockPipeline {
         //! --spec-scout: a chain with a non-pool transaction runs first on a backend that never blocks -- a flat
         //! miss queues the key to the certain readers and answers a placeholder -- and a run that saw one is
         //! discarded and run again (spec_pass.cpp). Random: per block (VALID `scout`); auto: on while the EWMA of
-        //! the cold reads' us per major fault is >= spec_scout_auto_us (needs log_detail).
+        //! the faulting cold reads' us per major fault, with hysteresis (scout_auto_step; needs log_detail).
         enum class Scout : uint8_t { kOff, kOn, kRandom, kAuto };
         Scout spec_scout{Scout::kOff};
         unsigned spec_scout_readers{8};  //!< the certain pool's readers with the scout on (4 otherwise); in the reader budget
-        uint32_t spec_scout_auto_us{600};
+        uint32_t spec_scout_auto_us{1000};  //!< auto: on at >= this, off below half, each state held >= 32 blocks
     };
 
     BlockPipeline(HostDb& db, Config cfg);
@@ -1075,8 +1077,8 @@ class BlockPipeline {
     //! executing_block_ names the block execute() is running, so a different payload's dispatch does not
     //! take the readers from it.
     std::unique_ptr<CertainPrefetch> certain_;
-    //! --spec-scout auto: scout_fault_ewma over the blocks so far (us per major fault).
-    std::atomic<uint32_t> scout_ewma_us_{0};
+    //! --spec-scout auto: ScoutAuto::pack of the state scout_auto_step keeps over the blocks so far.
+    std::atomic<uint64_t> scout_auto_{0};
     std::mutex certain_skip_mu_;
     std::condition_variable certain_skip_cv_;
     std::vector<evmc::bytes32> certain_skip_;

@@ -43,13 +43,16 @@ inline void (*probe_slow_hook_for_test)() = nullptr;
 struct MissHist {
     uint64_t n{0};
     uint64_t ns{0};      //!< the reads' wall: the brackets around the database calls, the meter's own cost outside them
+    uint64_t fns{0};     //!< of ns, the reads that took a major fault
     uint64_t own_ns{0};  //!< the meter's own measured cost: the wall around each read's fault sample
     uint64_t absent{0};  //!< of the reads, the ones whose lookup found no row (flat_miss_absent's total)
     uint64_t stat{0};    //!< of the reads, a block tx's sender/`to` (acc) or such an account's code (code)
     uint32_t h[4]{0, 0, 0, 0};
     void add(uint64_t a_wall, uint64_t b_wall, uint64_t own, uint64_t mf) noexcept {
         ++n;
-        ns += b_wall >= a_wall ? b_wall - a_wall : 0;
+        const uint64_t wall = b_wall >= a_wall ? b_wall - a_wall : 0;
+        ns += wall;
+        if (mf != 0) fns += wall;
         own_ns += own;
         ++h[mf > 3 ? 3 : static_cast<size_t>(mf)];
     }
@@ -59,11 +62,12 @@ struct MissHist {
 //! sums are read, and only after every thread that held a backend has been joined.
 struct MissHistTotals {
     struct Table {
-        std::atomic<uint64_t> n{0}, ns{0}, h0{0}, h1{0}, h2{0}, h3{0}, absent{0}, stat{0};
+        std::atomic<uint64_t> n{0}, ns{0}, fns{0}, h0{0}, h1{0}, h2{0}, h3{0}, absent{0}, stat{0};
         void add(const MissHist& m) noexcept {
             n.fetch_add(m.n, std::memory_order_relaxed);
             stat.fetch_add(m.stat, std::memory_order_relaxed);
             ns.fetch_add(m.ns, std::memory_order_relaxed);
+            fns.fetch_add(m.fns, std::memory_order_relaxed);
             h0.fetch_add(m.h[0], std::memory_order_relaxed);
             h1.fetch_add(m.h[1], std::memory_order_relaxed);
             h2.fetch_add(m.h[2], std::memory_order_relaxed);

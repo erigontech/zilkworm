@@ -267,7 +267,8 @@ void SpecPass::worker(unsigned t) {
             std::optional<ScoutBackend> scout_be;
             if (scout) {
                 scout_be.emplace(base, db, *rt, flat_reader, scout_pool, block.header.number,
-                                 th ? &th->scout_placeholder_for_test : nullptr);
+                                 th ? &th->scout_placeholder_for_test : nullptr,
+                                 th != nullptr && th->scout_code_miss_for_test);
             }
             const ::zilkworm::HostBackend& host =
                 scout_be ? static_cast<const ::zilkworm::HostBackend&>(*scout_be) : base;
@@ -492,6 +493,7 @@ void SpecPass::worker(unsigned t) {
                         scout_be->set_mode(ScoutBackend::Mode::kReal);
                         k = stopped || dropped ? run.size() : first_dirty;
                         if (k < run.size()) {
+                            const auto t_re = clock::now();  // the rebuild and the clean prefix's replay are the scout's cost
                             if (!build()) return;
                             unpublished = false;
                             for (size_t s = 0; s < k; ++s) {
@@ -499,6 +501,8 @@ void SpecPass::worker(unsigned t) {
                                 proc->execute_transaction(block.transactions[run[s]], r);
                             }
                             mark_published();
+                            scout_ns.fetch_add(static_cast<uint64_t>((clock::now() - t_re).count()),
+                                               std::memory_order_relaxed);
                         }
                     }
                 }

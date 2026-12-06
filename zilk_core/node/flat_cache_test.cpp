@@ -6075,11 +6075,15 @@ TEST_CASE("BlockPipeline with the hot-state flags on answers transactions as it 
 // witness, header, accounts), a wrong root is INVALID on both with the same computed root, and no block falls back.
 // The independent block's transfers must all hold: a published placeholder capture (sender absent, no cache) would
 // fail its check. Placeholders are answered on the workers, never on the thread that runs the serial pass.
+// code_miss: every scout code read is a placeholder while the accounts are real, so a worker that kept its VM
+// (evmone's per-VM CodeCache, keyed by code hash) would run the contract as empty code after the discard.
 TEST_CASE("BlockPipeline with --spec-scout on: transfers and contract calls end as they do off",
           "[node][flatcache][pipeline][scout]") {
-    const size_t flat = GENERATE(as<size_t>{}, size_t{0}, kAmple);
+    const int shape = GENERATE(0, 1, 2);  // flat 0; flat kAmple; flat kAmple with code_miss
+    const size_t flat = shape == 0 ? 0 : kAmple;
+    const bool code_miss = shape == 2;
     const bool respec = GENERATE(false, true);
-    CAPTURE(flat, respec);
+    CAPTURE(flat, code_miss, respec);
     std::atomic<uint64_t> placeholders{0};
     std::atomic<bool> on_engine{false};
     const auto engine_thread = std::this_thread::get_id();
@@ -6091,6 +6095,7 @@ TEST_CASE("BlockPipeline with --spec-scout on: transfers and contract calls end 
         placeholders.fetch_add(1, std::memory_order_relaxed);
         if (std::this_thread::get_id() == engine_thread) on_engine.store(true);
     };
+    on.hooks.scout_code_miss_for_test = code_miss;
     const Signer creator{61};
     const std::vector<Signer> callers{Signer{62}, Signer{63}, Signer{64}};
     const std::vector<Signer> payers{Signer{65}, Signer{66}, Signer{67}};

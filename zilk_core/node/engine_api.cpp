@@ -743,7 +743,7 @@ std::string coldmiss_json(const BlockPipeline::Outcome& out) {
     // depth, and which tables fault. Glossary: docs/host-exec/valid-line.md.
     auto table = [](const BlockPipeline::Outcome::ColdMiss& t) {
         return "{\"n\":" + std::to_string(t.n) + ",\"us\":" + std::to_string(t.ns_us) +
-               ",\"h\":[" + std::to_string(t.h0) + "," + std::to_string(t.h1) + "," +
+               ",\"fus\":" + std::to_string(t.fns_us) + ",\"h\":[" + std::to_string(t.h0) + "," + std::to_string(t.h1) + "," +
                std::to_string(t.h2) + "," + std::to_string(t.h3) + "]}";
     };
     return ",\"coldmiss\":{\"acc\":" + table(out.coldmiss.acc) + ",\"slot\":" + table(out.coldmiss.slot) +

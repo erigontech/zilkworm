@@ -141,14 +141,38 @@ inline bool job_gas_used_for(const BlockPipeline::Config& c, uint64_t number) no
     return c.respec_job_gas_random ? job_gas_used_arm(number) : c.respec_job_gas_used;
 }
 
-//! --spec-scout auto: the EWMA (1/8 a block, seeded by the first sample) of the cold reads' us per major fault,
-//! faults = h1 + 2 h2 + 3 h3 (3+ as 3). A block with fewer than 8 faults leaves it.
-inline uint32_t scout_fault_ewma(uint32_t ewma_us, uint64_t read_ns, uint64_t faults) noexcept {
-    if (faults < 8) return ewma_us;
-    const auto x = static_cast<int64_t>(std::min<uint64_t>(read_ns / 1000 / faults, UINT32_MAX));
-    if (ewma_us == 0) return static_cast<uint32_t>(x);
-    const auto e = static_cast<int64_t>(ewma_us);
-    return static_cast<uint32_t>(e + (x - e) / 8);
+//! --spec-scout auto's state: the EWMA of us per fault, the arm, and blocks since the arm last changed.
+struct ScoutAuto {
+    static constexpr uint32_t kDwell = 32;  //!< blocks each state is held at least
+    uint32_t ewma_us{0};
+    bool on{false};
+    uint32_t since{kDwell};
+    static ScoutAuto unpack(uint64_t v) noexcept {
+        return {static_cast<uint32_t>(v), (v >> 63) != 0, static_cast<uint32_t>((v >> 32) & 0x7fffffffu)};
+    }
+    uint64_t pack() const noexcept {
+        return uint64_t{ewma_us} | (uint64_t{std::min<uint32_t>(since, 0x7fffffffu)} << 32) | (uint64_t{on} << 63);
+    }
+};
+
+//! One block into --spec-scout auto: x = fault_ns / 1000 / faults (the faulting reads' us; faults = h1 + 2 h2 +
+//! 3 h3), clipped at 2 on_us so one stalled block moves the EWMA by at most on_us / 4; EWMA 1/8, seeded by the
+//! first x; a block under 8 faults leaves it. On at ewma >= on_us, off below on_us / 2, each held >= kDwell blocks.
+inline uint64_t scout_auto_step(uint64_t packed, uint64_t fault_ns, uint64_t faults, uint32_t on_us) noexcept {
+    ScoutAuto s = packed == 0 ? ScoutAuto{} : ScoutAuto::unpack(packed);
+    if (faults >= 8) {
+        const uint64_t cap = uint64_t{on_us} * 2;
+        const auto x = static_cast<int64_t>(std::min<uint64_t>(fault_ns / 1000 / faults, cap));
+        const auto e = static_cast<int64_t>(s.ewma_us);
+        s.ewma_us = static_cast<uint32_t>(e == 0 ? x : e + (x - e) / 8);
+    }
+    if (s.since < ScoutAuto::kDwell) ++s.since;
+    const bool want = s.on ? s.ewma_us >= on_us / 2 : s.ewma_us >= on_us;
+    if (want != s.on && s.since >= ScoutAuto::kDwell) {
+        s.on = want;
+        s.since = 0;
+    }
+    return s.pack();
 }
 
 //! One block's speculative pass, owned by the block (BlockHeld's last member, so its destructor joins the
