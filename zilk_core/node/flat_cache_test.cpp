@@ -5297,12 +5297,16 @@ TEST_CASE("BlockPipeline with --code-readahead on answers and commits as it does
     run({}, {create_tx_big(creator, 0)});
     {
         // The store holds the create's body, over several pages, for the call to read.
-        const auto code_hash = std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{big}));
         auto rt = rig.on.db->begin_read();
         REQUIRE(rt.has_value());
-        const auto held = rig.on.db->get_code(*rt, code_hash);
-        REQUIRE(held.has_value());
-        CHECK(held->size() == big.size());
+        const auto row = rig.on.db->get_account(*rt, contract);
+        REQUIRE(row.has_value());
+        const auto ours = std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{big}));
+        const auto held = rig.on.db->get_code(*rt, row->code_hash);
+        INFO("account hash is ours " << (row->code_hash == ours) << ", stored body "
+             << (held ? static_cast<long>(held->size()) : -1L) << " bytes, ours " << big.size());
+        CHECK(held.has_value());
+        CHECK(Bytes{held->data(), held->size()} == big);
     }
     // The call's body is read from the store: on, one advice over its pages; off, none.
     run({}, {call_tx_big(caller, 0, contract)});
