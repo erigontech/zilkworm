@@ -1760,9 +1760,11 @@ TEST_CASE("BlockPipeline: --overcap-chains admits a chain whose declared gas is 
 TEST_CASE("BlockPipeline: --overcap-chains stops a chain once its gas used passes the cap", "[node][spec][pipeline][cap]") {
     // Block 1 holds 50,000 gas. The block below claims 1,000 used -- a header that lies -- but its one sender's six transfers
     // use 21,000 each: an invalid block whose chain burns past the cap. The worker runs three (63,000 > 50,000) and stops; the
-    // three after are not run, and the block still answers.
+    // three after are not run, and the block still answers. No ancestor cache: a root mismatch against a kept set is re-run,
+    // and the second run would hide the first's stop.
     Rigs rigs;
-    rigs.add("overcap_stop", {.workers = 2, .reuse = 1, .overcap = true, .base_gas_limit = 50'000});
+    rigs.add("overcap_stop", {.workers = 2, .reuse = 1, .witness = false, .ancestor_cache = false, .overcap = true,
+                              .base_gas_limit = 50'000});
     const evmc::address X = acct(800);
     rigs.universe = {X};
     rigs.fund({X});
