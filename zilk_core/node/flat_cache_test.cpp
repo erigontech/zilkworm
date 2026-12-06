@@ -36,6 +36,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -5260,6 +5261,7 @@ TEST_CASE("BlockPipeline with --code-readahead on answers and commits as it does
         (void)proc.execute_block(receipts);
         uint64_t prev = 0;
         for (const auto& r : receipts) {
+            REQUIRE(r.success);
             used.push_back(r.cumulative_gas_used - prev);
             prev = r.cumulative_gas_used;
         }
@@ -5293,8 +5295,18 @@ TEST_CASE("BlockPipeline with --code-readahead on answers and commits as it does
                                                 {1, 1, caller.address, 100'000'000}};
     run(fund, {});
     run({}, {create_tx_big(creator, 0)});
+    {
+        // The store holds the create's body, over several pages, for the call to read.
+        const auto code_hash = std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{big}));
+        auto rt = rig.on.db->begin_read();
+        REQUIRE(rt.has_value());
+        const auto held = rig.on.db->get_code(*rt, code_hash);
+        REQUIRE(held.has_value());
+        CHECK(held->size() == big.size());
+    }
     // The call's body is read from the store: on, one advice over its pages; off, none.
     run({}, {call_tx_big(caller, 0, contract)});
+    INFO("cold code reads off " << last_off.coldmiss.code.n << " on " << last_on.coldmiss.code.n);
     CHECK(last_off.us.code_ra_n == 0);
     CHECK(last_off.us.code_ra_pages == 0);
     CHECK(last_on.us.code_ra_n > 0);
