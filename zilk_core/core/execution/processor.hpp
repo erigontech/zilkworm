@@ -97,6 +97,8 @@ class ExecutionProcessor {
     ValidationResult execute_block(std::vector<Receipt>& receipts) noexcept;
 
     uint64_t available_gas() const noexcept;
+    //! The gas every transaction run on this processor has used so far (the last receipt's cumulative_gas_used).
+    uint64_t cumulative_gas_used() const noexcept { return cumulative_gas_used_; }
 
 #ifdef HOST_EXEC
     //! The next execute_transaction records its observations and results into

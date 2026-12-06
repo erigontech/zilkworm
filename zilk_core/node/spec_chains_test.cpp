@@ -5,7 +5,8 @@
 //
 // The first half drives SpecChains alone: the chains of a block (one per sender, its transactions in index order), their
 // claim order (heaviest first by the sum of their gas limits, ties by the first index), the bound of e1a1a585 held at the
-// claim (a worker never takes more than the cap of gas limits; a chain whose own sum is over it is left out as a whole; one
+// claim (a worker never takes more than the cap of gas limits; a chain whose own sum is over it is left out as a whole -- or,
+// admitted, charged the cap, so that only a fresh worker takes it and its gas used is what stops it; one
 // that does not fit what is left of a worker's cap is left for another, and only one that no worker could take is left out
 // and counted), and the claim under threads: across thousands of random blocks, with workers that stop at random, every
 // transaction of a chain that was claimed is run once, in order, on one thread, or is given back (unqueued) -- none is lost,
@@ -112,8 +113,9 @@ Expected expect(const std::vector<Tx>& txs, uint64_t cap) {
 }
 
 //! A plan over `txs`, offered in `order`.
-std::unique_ptr<SpecChains> plan_of(const std::vector<Tx>& txs, uint64_t cap, std::mt19937_64* shuffle = nullptr) {
-    auto p = std::make_unique<SpecChains>(cap);
+std::unique_ptr<SpecChains> plan_of(const std::vector<Tx>& txs, uint64_t cap, std::mt19937_64* shuffle = nullptr,
+                                     bool admit_over_cap = false) {
+    auto p = std::make_unique<SpecChains>(cap, admit_over_cap);
     std::vector<Tx> offered = txs;
     if (shuffle != nullptr) std::shuffle(offered.begin(), offered.end(), *shuffle);
     for (const Tx& t : offered) p->add(t.index, who(t.sender), t.gas);
@@ -216,6 +218,46 @@ TEST_CASE("SpecChains: the plan is what the plain way of grouping says, for rand
     }
 }
 
+TEST_CASE("SpecChains: admitting the chains over the cap keeps every chain claimable, charged the cap and marked",
+          "[node][spec][chains][cap]") {
+    std::mt19937_64 rng{silkworm::test::soak_seed(1001)};
+    size_t rounds_with_over = 0;
+    for (int round = 0; round < 300; ++round) {
+        const size_t n = rng() % 150;
+        const size_t senders = 1 + rng() % 40;
+        const uint64_t cap = 1 + rng() % 1'000'000;
+        const auto txs = random_block(rng, n, senders, 500'000);
+        const auto want = expect(txs, cap);
+        const auto p = plan_of(txs, cap, &rng, /*admit_over_cap=*/true);
+        INFO("round " << round << ", " << n << " transactions, " << senders << " senders, cap " << cap);
+        CHECK(p->chains() == want.built);
+        CHECK(p->over_cap_chains() == 0);
+        CHECK(p->claimable_chains() == want.built);
+        CHECK(p->claimable_txs() == n);
+        CHECK(p->admitted_over_cap_chains() == want.over.size());
+        // Every chain is in the order once, charged the lesser of its declared gas and the cap, marked exactly when it
+        // was over it, its transactions in index order; the order is by the charged gas.
+        std::map<size_t, const Expected::Chain*> by_first;
+        for (const auto& c : want.claimable) by_first[c.first] = &c;
+        for (const auto& c : want.over) by_first[c.first] = &c;
+        const auto order = p->in_claim_order();
+        REQUIRE(order.size() == by_first.size());
+        for (size_t k = 0; k < order.size(); ++k) {
+            const auto& c = order[k];
+            const auto* w = by_first.at(c.first);
+            CHECK(c.gas == std::min<uint64_t>(w->gas, cap));
+            CHECK(c.over_cap == (w->gas > cap));
+            CHECK(to_vec(p->indices(c)) == w->indices);
+            if (k > 0) {
+                const auto& a = order[k - 1];
+                CHECK((a.gas > c.gas || (a.gas == c.gas && a.first < c.first)));
+            }
+        }
+        if (!want.over.empty()) ++rounds_with_over;
+    }
+    CHECK(rounds_with_over > 100);
+}
+
 TEST_CASE("SpecChains: no transactions, one transaction, and gas limits that overflow a sum", "[node][spec][chains]") {
     SECTION("nothing offered") {
         const auto p = plan_of({}, 100);
@@ -271,6 +313,46 @@ TEST_CASE("SpecChains: a chain over the cap is left out as a whole, and counted"
     CHECK(p->claim(other) == nullptr);
     CHECK(p->unclaimed_chains() == 0);
     CHECK(p->left_out_chains() == 1);
+}
+
+TEST_CASE("SpecChains: a chain over the cap is admitted charged the whole cap, so only a fresh worker takes it",
+          "[node][spec][chains][cap]") {
+    // X: 60 + 70 = 130 over a cap of 100, though each transaction is within it. Y: 40, Z: 60. Admitting X gives it to the
+    // first worker with nothing taken, and its gas is the cap: that worker can take nothing else.
+    const auto p = plan_of({{0, 1, 60}, {1, 2, 40}, {2, 1, 70}, {3, 3, 60}}, 100, nullptr, /*admit_over_cap=*/true);
+    CHECK(p->chains() == 3);
+    CHECK(p->over_cap_chains() == 0);
+    CHECK(p->over_cap_txs() == 0);
+    CHECK(p->admitted_over_cap_chains() == 1);
+    CHECK(p->claimable_chains() == 3);
+    CHECK(p->claimable_txs() == 4);
+    // First in claim order (the cap), marked, its transactions in index order; charged the cap.
+    const auto& x = p->in_claim_order()[0];
+    CHECK(x.over_cap);
+    CHECK(x.gas == 100);
+    CHECK(x.first == 0);
+    CHECK(to_vec(p->indices(x)) == std::vector<size_t>{0, 2});
+    SpecChains::Claimer fresh;
+    const auto* got = p->claim(fresh);
+    REQUIRE(got != nullptr);
+    CHECK(got->first == x.first);
+    CHECK(fresh.gas == 100);
+    CHECK(p->claim(fresh) == nullptr);  // no room left at all
+    // A worker that has taken something never takes X: the second claims what it fits, the third gets the rest.
+    SpecChains::Claimer second, third;
+    const auto* y = p->claim(second);
+    REQUIRE(y != nullptr);
+    CHECK(y->first == 3);  // Z 60, then Y 40 makes exactly the cap
+    const auto* y2 = p->claim(second);
+    REQUIRE(y2 != nullptr);
+    CHECK(y2->first == 1);
+    CHECK(p->claim(second) == nullptr);
+    CHECK(p->claim(third) == nullptr);
+    CHECK(p->unclaimed_chains() == 0);
+    CHECK(p->left_out_chains() == 0);
+    // The stop's rule: used gas past the cap, exactly the cap not.
+    CHECK_FALSE(SpecChains::used_past_cap(100, 100));
+    CHECK(SpecChains::used_past_cap(101, 100));
 }
 
 TEST_CASE("SpecChains: a chain that does not fit what is left of a worker's cap is left for another worker",
@@ -406,11 +488,13 @@ TEST_CASE("SpecChains: across thousands of random blocks, with workers that stop
           "[node][spec][chains][race]") {
     constexpr int kRounds = 2500;
     std::mt19937_64 rng{silkworm::test::soak_seed(12345)};
-    size_t with_cancel = 0, with_left_out = 0, with_unclaimed = 0, with_over_cap = 0, rounds_all_ran = 0;
+    size_t with_cancel = 0, with_left_out = 0, with_unclaimed = 0, with_over_cap = 0, admitted_rounds = 0,
+        rounds_all_ran = 0;
     for (int round = 0; round < kRounds; ++round) {
         const size_t n = 1 + rng() % 120;
         const size_t senders = 1 + rng() % 30;
         const unsigned workers = 1 + static_cast<unsigned>(rng() % 12);
+        const bool admit = round % 3 == 1;  // --overcap-chains: a third of the blocks admit the chains over the cap
         // A cap that holds everything, one that holds a few chains, and one that holds less than a chain.
         const uint64_t cap = round % 4 == 0   ? UINT64_MAX
                              : round % 4 == 1 ? 100'000 + rng() % 400'000
@@ -418,7 +502,7 @@ TEST_CASE("SpecChains: across thousands of random blocks, with workers that stop
                                               : 21'000 + rng() % 90'000;
         const auto txs = random_block(rng, n, senders, cap == UINT64_MAX ? 500'000 : cap);
         const auto want = expect(txs, cap);
-        const auto plan = plan_of(txs, cap, &rng);
+        const auto plan = plan_of(txs, cap, &rng, admit);
         // 0: no stop; 1: a stop before any worker starts; 2: a stop after some transaction, by whichever runs it
         const int cancel_mode = round % 5 == 3 ? 2 : round % 17 == 0 ? 1 : 0;
         const size_t cancel_after = 1 + rng() % (n + 1);
@@ -496,6 +580,8 @@ TEST_CASE("SpecChains: across thousands of random blocks, with workers that stop
         // A chain is run by one thread, in order, from its first transaction on: what ran is a prefix of it.
         for (const auto& c : plan->in_claim_order()) {
             const auto idx = plan->indices(c);
+            CHECK_FALSE((c.over_cap && !admit));  // only an admitting plan has them
+            if (c.over_cap) CHECK(c.gas == cap);  // charged the cap: one fresh worker's whole share
             bool gap = false;
             int thread = -1, seq = -1;
             for (const size_t i : idx) {
@@ -526,7 +612,9 @@ TEST_CASE("SpecChains: across thousands of random blocks, with workers that stop
         }
         CHECK(taken + plan->unclaimed_chains() == plan->claimable_chains());
         CHECK(plan->left_out_chains() == plan->over_cap_chains() + plan->unclaimed_chains());
-        if (plan->over_cap_chains() != 0) ++with_over_cap;
+        CHECK(plan->admitted_over_cap_chains() == (admit ? want.over.size() : 0u));
+        if (!want.over.empty()) ++with_over_cap;
+        if (admit && !want.over.empty()) ++admitted_rounds;
         if (plan->unclaimed_chains() != 0) ++with_unclaimed;
         if (plan->left_out_chains() != 0) ++with_left_out;
         if (cancel_mode != 0) ++with_cancel;
@@ -546,10 +634,12 @@ TEST_CASE("SpecChains: across thousands of random blocks, with workers that stop
         if (cancel_mode == 1) CHECK(ran == 0);
     }
     // The generator exercised what it was meant to.
-    INFO(with_cancel << " with a stop, " << with_over_cap << " with a chain over the cap, " << with_unclaimed
-                     << " with a chain nobody could take, " << rounds_all_ran << " in which everything ran");
+    INFO(with_cancel << " with a stop, " << with_over_cap << " with a chain over the cap, " << admitted_rounds
+                     << " of them admitted, " << with_unclaimed << " with a chain nobody could take, " << rounds_all_ran
+                     << " in which everything ran");
     CHECK(with_cancel > 300);
     CHECK(with_over_cap > 100);
+    CHECK(admitted_rounds > 30);
     CHECK(with_unclaimed > 50);
     CHECK(rounds_all_ran > 500);
 }
@@ -849,6 +939,9 @@ struct RigOptions {
     uint32_t max_readers{0}; //!< the database's reader table (0: the default)
     bool race_serial{false};         //!< Config::spec_race_serial
     bool race_serial_random{false};  //!< Config::spec_race_serial_random
+    bool overcap{false};             //!< Config::overcap_chains
+    bool overcap_random{false};      //!< Config::overcap_chains_random
+    uint64_t base_gas_limit{0};      //!< block 1's gas limit (0: base_header's 30,000,000)
 };
 
 //! A pipeline as the node runs it (speculative workers with reuse and deltas), over a database that holds block 1.
@@ -864,6 +957,10 @@ struct Rig {
         db = tmp.open(o.max_readers);
         auto ws = make_ws(1, evmc::bytes32{}, evmc::bytes32{});
         ws.header = base_header();
+        if (o.base_gas_limit != 0) {
+            ws.header.gas_limit = o.base_gas_limit;
+            ws.header.gas_used = 0;
+        }
         ws.block_hash = ws.header.hash();
         ws.state_root = ws.header.state_root;
         commit(*db, ws);
@@ -892,6 +989,8 @@ struct Rig {
         pc.respec_claim_grace_us = o.respec_claim_grace_us;
         pc.spec_race_serial = o.race_serial;
         pc.spec_race_serial_random = o.race_serial_random;
+        pc.overcap_chains = o.overcap;
+        pc.overcap_chains_random = o.overcap_random;
         pc.ancestor_cache = o.ancestor_cache;
         pc.test_hooks = &hooks;
         hooks.spec_run_probe_for_test = [p = probe](size_t i) { p->ran(i); };
@@ -1628,6 +1727,95 @@ TEST_CASE("BlockPipeline: a chain beyond a worker's share is left out whole, one
         }
         CHECK(top == std::set<uint32_t>{2, 3, 5});
     }
+}
+
+TEST_CASE("BlockPipeline: --overcap-chains admits a chain whose declared gas is over the limit, clamped, and the block is "
+          "the one without it",
+          "[node][spec][pipeline][cap]") {
+    // Three workers. X's two transfers declare 20,000,000 each (40,000,000 together, over the block's 30,000,000) but use
+    // 21,000: a valid block. Off, X is left out whole and has no capture; on, one fresh worker takes it charged the whole
+    // limit, runs both and captures both. Random draws the arm by the block's number.
+    Rigs rigs;
+    rigs.add("overcap_off", {.workers = 3});
+    rigs.add("overcap_on", {.workers = 3, .overcap = true});
+    rigs.add("overcap_random", {.workers = 3, .overcap_random = true});
+    std::vector<evmc::address> who_;
+    for (uint64_t i = 0; i < 6; ++i) who_.push_back(acct(700 + i));
+    const evmc::address &X = who_[0], &A = who_[1], &B = who_[2], &L = who_[3], &M = who_[4], &N = who_[5];
+    rigs.universe = who_;
+    rigs.fund(who_);
+    constexpr uint64_t kBig = 20'000'000;
+    size_t random_on = 0, random_off = 0;
+    for (int round = 0; round < 6; ++round) {
+        const uint64_t fresh = 9500 + static_cast<uint64_t>(round) * 100;
+        const std::vector<silkworm::Transaction> txs{
+            make_tx(X, static_cast<uint64_t>(round) * 2, acct(fresh + 0), 1, kBig),      // 0: X, 40,000,000 declared
+            make_tx(A, static_cast<uint64_t>(round), acct(fresh + 1), 1, kBig),          // 1
+            make_tx(X, static_cast<uint64_t>(round) * 2 + 1, acct(fresh + 2), 1, kBig),  // 2
+            make_tx(B, static_cast<uint64_t>(round), acct(fresh + 3), 1, kBig),          // 3
+            make_tx(L, static_cast<uint64_t>(round), acct(fresh + 4)),                   // 4
+            make_tx(M, static_cast<uint64_t>(round), acct(fresh + 5)),                   // 5
+            make_tx(N, static_cast<uint64_t>(round), acct(fresh + 6)),                   // 6
+        };
+        const uint64_t number = rigs.number + 1;
+        const auto outs = rigs.run_valid({}, txs);  // every rig: the same root, witness and state
+        INFO("round " << round << ", block " << number);
+        CHECK(outs[0].us.spec_chains == 6);
+        CHECK(outs[0].us.spec_left_out == 1);
+        CHECK(outs[0].us.overcap_chains == 0);
+        CHECK(outs[0].us.overcap_txs_run == 0);
+        CHECK(outs[0].reuse_ready == txs.size() - 2);
+        CHECK(rigs.rigs[0]->probe->times[0].load() == 0);
+        CHECK(rigs.rigs[0]->probe->times[2].load() == 0);
+        CHECK(outs[1].overcap_arm == std::optional<bool>{true});
+        CHECK(outs[1].us.spec_left_out == 0);
+        CHECK(outs[1].us.overcap_chains == 1);
+        CHECK(outs[1].us.overcap_txs_run == 2);
+        CHECK(outs[1].reuse_ready == txs.size());
+        CHECK(rigs.rigs[1]->probe->times[0].load() == 1);
+        CHECK(rigs.rigs[1]->probe->times[2].load() == 1);
+        const bool arm = overcap_chains_arm(number);
+        CHECK(outs[2].overcap_arm == std::optional<bool>{arm});
+        CHECK(outs[2].us.overcap_chains == (arm ? 1u : 0u));
+        CHECK(outs[2].us.overcap_txs_run == (arm ? 2u : 0u));
+        CHECK(outs[2].reuse_ready == txs.size() - (arm ? 0u : 2u));
+        ++(arm ? random_on : random_off);
+    }
+    CHECK(random_on > 0);   // the random rig drew both arms over the six blocks
+    CHECK(random_off > 0);
+}
+
+TEST_CASE("BlockPipeline: --overcap-chains stops a chain once its gas used passes the cap", "[node][spec][pipeline][cap]") {
+    // Block 1 holds 50,000 gas. The block below claims 1,000 used -- a header that lies -- but its one sender's six transfers
+    // use 21,000 each: an invalid block whose chain burns past the cap. On, the worker runs three (63,000 > 50,000) and stops;
+    // off, the chain is left out and nothing runs. The serial pass's own error (the gas inclusion rule) comes after the
+    // barrier, which waits for the worker, so the stop is the only thing that can end the chain at three. The spec figures
+    // are not read here: an insert_block error returns before the pass's meters are written (spec_pass.cpp's figures
+    // share that exit on every block the serial pass rejects early).
+    Rigs rigs;
+    const RigOptions stop{.workers = 2, .reuse = 1, .witness = false, .ancestor_cache = false, .base_gas_limit = 50'000};
+    rigs.add("overcap_stop_off", stop);
+    RigOptions stop_on = stop;
+    stop_on.overcap = true;
+    rigs.add("overcap_stop_on", stop_on);
+    const evmc::address X = acct(800);
+    rigs.universe = {X};
+    rigs.fund({X});
+    const auto parent = rigs.rigs[0]->header(rigs.number);
+    std::vector<silkworm::Transaction> txs;
+    for (uint64_t k = 0; k < 6; ++k) txs.push_back(make_tx(X, k, acct(9800 + k)));
+    auto block = make_block(parent, {}, txs, evmc::bytes32{});
+    block.header.gas_used = 1'000;
+    const auto off = rigs.rigs[0]->run(block);
+    REQUIRE(off.status == BlockPipeline::Outcome::Status::kInvalid);
+    const auto on = rigs.rigs[1]->run(block);
+    REQUIRE(on.status == BlockPipeline::Outcome::Status::kInvalid);
+    for (size_t i = 0; i < txs.size(); ++i) {
+        INFO("transaction " << i);
+        CHECK(rigs.rigs[0]->probe->times[i].load() == 0);       // left out whole: no capture, no run
+        CHECK(rigs.rigs[1]->probe->times[i].load() == (i < 3 ? 1 : 0));  // admitted: the first three, then the stop
+    }
+    CHECK(rigs.rigs[1]->probe->late.load() == 0);  // nothing ran after execute() returned
 }
 
 TEST_CASE("BlockPipeline: with one heavy sender, many light ones and every cold read slow, the pass's tail is the "

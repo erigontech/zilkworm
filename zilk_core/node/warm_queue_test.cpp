@@ -2018,7 +2018,7 @@ TEST_CASE("The VALID line carries the warming's figures after the older parts, a
                                           "reset",          "state",              "spec_setup",         "launch",
                                           "spec_wait",      "spec_chains",        "spec_busy_ms",
                                           "spec_last_ms",   "spec_left_out",      "spec_left_out_over_cap", "spec_left_out_unclaimed",
-                                          "spec_t50_us",    "spec_t90_us",
+                                          "overcap_chains", "overcap_txs_run",    "spec_t50_us",    "spec_t90_us",
                                           "spec_max_chain_txs", "spec_max_chain_gas", "spec_max_tx_gas",
                                           "spec_straggler_ms",  "spec_last_index",    "spec_exec_missing",
                                           "spec_await1_us", "spec_race_run_n",    "spec_race_run_us",

@@ -337,14 +337,27 @@ void SpecPass::worker(unsigned t) {
             };
             // What it runs, a chain at a time: the next one that is free and fits what is left of
             // its cap, until none is (or a stop).
+            const uint64_t cap = spec_chains->cap();
+            const SpecChains::Chain* claimed = nullptr;
             SpecChains::Claimer me;
             auto next_run = [&]() -> std::span<const size_t> {
                 if (spec_cancel.load(std::memory_order_relaxed)) return {};
-                const SpecChains::Chain* c = spec_chains->claim(me);
-                return c != nullptr ? spec_chains->indices(*c) : std::span<const size_t>{};
+                claimed = spec_chains->claim(me);
+                return claimed != nullptr ? spec_chains->indices(*claimed) : std::span<const size_t>{};
             };
             bool unpublished = false;  // the paths of the last transaction run are not on the queue yet
             bool stopped = false;
+            bool over_chain = false;   // the chain in hand was admitted over the cap (--overcap-chains)
+            uint64_t used = 0;         // the gas the chain in hand's transactions have used
+            // The chain used more gas than the cap: it stops here (a valid block's never does), and nothing after it
+            // is awaited.
+            auto stop_chain = [&](std::span<const size_t> run, size_t k) {
+                if (reuse_table) {
+                    for (const size_t i : run.subspan(k + 1)) reuse_table->unqueue(i);
+                }
+                unqueue.mine = {};
+                stopped = true;
+            };
             // One run of transaction i. kReal: as always. kScoutCapture: on the scout backend, the capture kept only
             // if no placeholder was answered; kScoutOnly: on a dirty state, for the keys alone.
             enum class Run : uint8_t { kReal, kScoutCapture, kScoutOnly };
@@ -388,11 +401,14 @@ void SpecPass::worker(unsigned t) {
                 if (scouting) scout_be->begin_run();
                 const auto t_s0 = clock::now();
                 // --spec-race-serial: the run stops if the pass finishes i first (kMarkCancelled).
+                const uint64_t gas0 = proc->cumulative_gas_used();
                 const bool ran = !scouting && reuse_table && reuse_table->serial_race && txn.authorizations.empty()
                                      ? proc->execute_transaction_watched(txn, r, reuse_table->mark(i),
                                                                          silkworm::ReuseTable::kMarkCancelled)
                                      : (proc->execute_transaction(txn, r), true);
                 be.set_cold_log(nullptr);
+                // --overcap-chains: the chain's gas used (a discarded scout run's does not count).
+                if (!scouting && ran) used += r.cumulative_gas_used - gas0;
                 if (scouting) {
                     // --log-detail (plan 6 idea 0): the keys this transaction's scout run queued.
                     if (reuse_table) {
@@ -457,6 +473,7 @@ void SpecPass::worker(unsigned t) {
                     }
                 }
                 ++sslot.txs;
+                if (over_chain) ++sslot.overcap_txs;
                 if (block.transactions[i].gas_limit > sslot.max_tx_gas) sslot.max_tx_gas = block.transactions[i].gas_limit;
                 // The last transaction any worker published: an atomic max, the workers racing (the idiom
                 // of warm_peak below is the same).
@@ -468,6 +485,8 @@ void SpecPass::worker(unsigned t) {
             };
             for (std::span<const size_t> run = next_run(); !run.empty() && !stopped; run = next_run()) {
                 unqueue.mine = run;
+                over_chain = claimed->over_cap;
+                used = 0;
                 const auto t_run = clock::now();
                 if (dirty && !build()) return;
                 size_t k = 0;  // the first of the run's transactions still to run on the real backend
@@ -508,9 +527,16 @@ void SpecPass::worker(unsigned t) {
                             if (!build()) return;
                             unpublished = false;
                             for (size_t s = 0; s < k; ++s) {
+                                const uint64_t gas0 = proc->cumulative_gas_used();
                                 silkworm::Receipt r;
                                 proc->execute_transaction(block.transactions[run[s]], r);
+                                used += r.cumulative_gas_used - gas0;  // --overcap-chains: the replayed prefix's gas
+                                if (SpecChains::used_past_cap(used, cap)) {
+                                    stop_chain(run, s);
+                                    break;
+                                }
                             }
+                            if (stopped) k = run.size();
                             mark_published();
                             scout_ns.fetch_add(static_cast<uint64_t>((clock::now() - t_re).count()),
                                                std::memory_order_relaxed);
@@ -530,6 +556,10 @@ void SpecPass::worker(unsigned t) {
                         unpublished = false;
                     }
                     if (run_tx(run[k], run, Run::kReal) == Ran::kDropped) break;
+                    if (SpecChains::used_past_cap(used, cap)) {  // --overcap-chains: a valid block never gets here
+                        stop_chain(run, k);
+                        break;
+                    }
                 }
                 if (scout_be) scout_hit.fetch_add(scout_be->take_hits(), std::memory_order_relaxed);
                 sslot.end = clock::now();
@@ -562,8 +592,11 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
             scout_pool_warm[i] = std::binary_search(skip.begin(), skip.end(), block.transactions[i].hash()) ? 1 : 0;
         }
     }
-    // The block's sender chains: what the workers claim (spec_chains.hpp).
-    auto& plan = spec_chains.emplace(lim.gas_cap);
+    // The block's sender chains: what the workers claim (spec_chains.hpp). --overcap-chains admits a chain whose declared gas
+    // sums over the cap, clamped to it, on one fresh worker.
+    const bool admit_over_cap = overcap_chains_for(cfg, block.header.number);
+    if (cfg.overcap_chains || cfg.overcap_chains_random) out.overcap_arm = admit_over_cap;
+    auto& plan = spec_chains.emplace(lim.gas_cap, admit_over_cap);
     for (size_t i = 0; i < block.transactions.size(); ++i) {
         if (!reuse_table && !skip.empty() &&
             std::binary_search(skip.begin(), skip.end(), block.transactions[i].hash())) {
@@ -574,7 +607,8 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
     plan.seal();
     // The first `claimers` tasks claim chains (the pool starts the tasks in order, so these are the threads awake
     // first; one that wakes late finds fewer left and is not waited for beyond that). No more of them than there
-    // are chains to take. A chain over the cap is left out as a whole: it is not queued, so no capture is awaited.
+    // are chains to take. A chain over the cap is left out as a whole unless admitted: it is not queued, so no capture is
+    // awaited for it.
     claimers = static_cast<unsigned>(std::min<size_t>(W, plan.claimable_chains()));
     claimers_left.store(claimers);
     spawned = claimers;

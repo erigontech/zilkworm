@@ -1404,6 +1404,8 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                    : std::string{}) +
                                 (job.out.code_ra_arm ? ",\"code_ra\":" + std::to_string(*job.out.code_ra_arm ? 1 : 0)
                                                     : std::string{}) +
+                                (job.out.overcap_arm ? ",\"overcap\":" + std::to_string(*job.out.overcap_arm ? 1 : 0)
+                                                    : std::string{}) +
                                 // --note-after-reply: 1 when the note work ran after the reply (the worker's wall is us.note_after_us).
                                 ",\"note_after\":" + std::to_string(job.out.us.note_after) +
                                 (job.out.code_hits + job.out.code_misses > 0
@@ -1561,6 +1563,9 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 // ones no worker took.
                                 ",\"spec_left_out_over_cap\":" + std::to_string(job.out.us.spec_left_out_over_cap) +
                                 ",\"spec_left_out_unclaimed\":" + std::to_string(job.out.us.spec_left_out_unclaimed) +
+                                // --overcap-chains: the chains admitted clamped to the cap, the txs of them the pass ran.
+                                ",\"overcap_chains\":" + std::to_string(job.out.us.overcap_chains) +
+                                ",\"overcap_txs_run\":" + std::to_string(job.out.us.overcap_txs_run) +
                                 ",\"spec_t50_us\":" + std::to_string(job.out.us.spec_t50_us) +
                                 ",\"spec_t90_us\":" + std::to_string(job.out.us.spec_t90_us) +
                                 // What the pass had to work through, its tail, and the misses.

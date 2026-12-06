@@ -9,7 +9,8 @@
 //
 // The per-worker bound stays and is enforced at the claim: a worker takes at most `cap` gas limits in all. A chain whose own sum exceeds
 // `cap` is left out whole; one that does not fit the claiming worker's room stays for another, and only a chain no worker could take is
-// left out and counted (unclaimed_chains()).
+// left out and counted (unclaimed_chains()). With admit_over_cap a chain over the cap is admitted instead, charged the whole cap: only
+// a worker with nothing taken can claim it, and its gas used (used_past_cap) is what stops it.
 //
 // Claiming: each chain has a flag set by one exchange; a worker scans from where it last stopped, in claim order, taking the first free
 // chain that fits. Flags only get set and a worker's room only shrinks, so a passed position is another worker's or too big for good; a
@@ -40,7 +41,8 @@ class SpecChains {
     //! One sender's transactions of the block, in index order: indices_[begin, end).
     struct Chain {
         size_t first{0};   //!< the index of its first transaction (the lowest)
-        uint64_t gas{0};   //!< the sum of its transactions' gas limits (saturating)
+        uint64_t gas{0};   //!< the sum of its transactions' gas limits (saturating); an admitted over-cap chain: the cap
+        bool over_cap{false};  //!< true: its gas limits sum over the cap and it was admitted clamped to it
         size_t begin{0}, end{0};
         size_t size() const noexcept { return end - begin; }
     };
@@ -52,8 +54,9 @@ class SpecChains {
         size_t pos{0};
     };
 
-    //! `cap`: the most gas limits one worker may be given in all.
-    explicit SpecChains(uint64_t cap) noexcept : cap_{cap} {}
+    //! `cap`: the most gas limits one worker may be given in all. `admit_over_cap`: a chain over it is admitted clamped to it
+    //! (--overcap-chains) instead of left out.
+    explicit SpecChains(uint64_t cap, bool admit_over_cap = false) noexcept : cap_{cap}, admit_over_cap_{admit_over_cap} {}
     SpecChains(const SpecChains&) = delete;
     SpecChains& operator=(const SpecChains&) = delete;
 
@@ -85,15 +88,20 @@ class SpecChains {
             c.end = indices_.size();
             i = j;
             ++built_;
-            if (c.gas > cap_) {
+            if (c.gas > cap_ && !admit_over_cap_) {
                 over_cap_.push_back(c);  // left out as a whole: no worker could take it
-            } else {
-                chains_.push_back(c);
-                // The heaviest chain claimed sets how long the pass can take (the straggler's bound): kept for the
-                // VALID line (Micros::spec_max_chain_*), beside the tail figures that say when it was over.
-                if (c.size() > max_chain_txs_) max_chain_txs_ = c.size();
-                if (c.gas > max_chain_gas_) max_chain_gas_ = c.gas;
+                continue;
             }
+            if (c.gas > cap_) {
+                c.gas = cap_;  // charged the whole cap: only a fresh worker takes it, and it is first in claim order
+                c.over_cap = true;
+                ++admitted_chains_;
+            }
+            chains_.push_back(c);
+            // The heaviest chain claimed sets how long the pass can take (the straggler's bound): kept for the
+            // VALID line (Micros::spec_max_chain_*), beside the tail figures that say when it was over.
+            if (c.size() > max_chain_txs_) max_chain_txs_ = c.size();
+            if (c.gas > max_chain_gas_) max_chain_gas_ = c.gas;
         }
         entries_.clear();
         entries_.shrink_to_fit();
@@ -113,23 +121,28 @@ class SpecChains {
     //! Chains built, those over the cap included; the transactions in all of them.
     size_t chains() const noexcept { return built_; }
     size_t txs() const noexcept { return claimable_txs_ + over_cap_txs_; }
-    //! The chains a worker may take (their sum is within the cap), in claim order; their transactions.
+    //! The chains a worker may take (charged within the cap), in claim order; their transactions.
     size_t claimable_chains() const noexcept { return chains_.size(); }
     size_t claimable_txs() const noexcept { return claimable_txs_; }
-    //! The heaviest chain a worker can take: the most transactions in one, and the sum of its gas limits. The chains over
-    //! the cap are not among them (no worker could take one, so none of it sets the pass's tail).
+    //! The heaviest chain a worker can take: the most transactions in one, and the sum of its gas limits (a chain admitted over the
+    //! cap counts by the cap). Without admission the chains over the cap are not among them: no worker could take one.
     size_t max_chain_txs() const noexcept { return max_chain_txs_; }
     uint64_t max_chain_gas() const noexcept { return max_chain_gas_; }
     //! The chains whose own sum exceeds the cap: left out as a whole, before any worker starts.
     size_t over_cap_chains() const noexcept { return over_cap_.size(); }
     size_t over_cap_txs() const noexcept { return over_cap_txs_; }
+    //! The chains whose own sum exceeds the cap that were admitted clamped to it instead (--overcap-chains).
+    size_t admitted_over_cap_chains() const noexcept { return admitted_chains_; }
     //! The claimable chains in the order they are claimed in, and the transactions of one.
     std::span<const Chain> in_claim_order() const noexcept { return chains_; }
     std::span<const size_t> indices(const Chain& c) const noexcept {
         return std::span<const size_t>{indices_}.subspan(c.begin, c.size());
     }
-    //! The chains over the cap.
+    //! The chains over the cap (only those left out: none with admit_over_cap).
     std::span<const Chain> over_cap() const noexcept { return over_cap_; }
+
+    //! Whether a claimed chain must stop: the gas its transactions have used has passed the cap. A valid block's never does.
+    static constexpr bool used_past_cap(uint64_t used, uint64_t cap) noexcept { return used > cap; }
 
     // ---- claiming (any number of threads)
 
@@ -201,13 +214,14 @@ class SpecChains {
     }
 
     const uint64_t cap_;
+    const bool admit_over_cap_;
     bool sealed_{false};
     std::vector<Entry> entries_;  // until seal()
     std::vector<size_t> indices_;  // the chains' transactions, one chain after another
     std::vector<Chain> chains_;    // within the cap, in claim order
     std::vector<Chain> over_cap_;  // beyond it
     size_t built_{0};
-    size_t claimable_txs_{0}, over_cap_txs_{0};
+    size_t claimable_txs_{0}, over_cap_txs_{0}, admitted_chains_{0};
     size_t max_chain_txs_{0};       //!< the most transactions in one claimable chain
     uint64_t max_chain_gas_{0};     //!< ...and the greatest sum of gas limits one carries
     std::unique_ptr<std::atomic<uint8_t>[]> taken_;  // one flag per entry of chains_
