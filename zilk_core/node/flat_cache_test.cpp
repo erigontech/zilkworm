@@ -3763,7 +3763,8 @@ TEST_CASE("The VALID line of engine_newPayload carries the serial pass's meter a
     const std::vector<std::string> p4{"xt_pre_us",    "xt_insert_us", "xt_respec_us",  "xt_rest_us",
                                       "fin_defer_us", "ent_pin_us",   "ent_fault_us",  "exit_stats_us",
                                       "exit_pin_us",  "dbl_n",        "dbl_first_us",  "dbl_second_us",
-                                      "certain_n",    "certain_hit",  "certain_us"};
+                                      "certain_n",    "certain_hit",  "certain_us",    "code_ra_n",
+                                      "code_ra_pages"};
     const auto xt = std::find(parts.begin(), parts.end(), "xt_pre_us");
     REQUIRE(xt != parts.end());
     REQUIRE(parts.end() - xt > static_cast<std::ptrdiff_t>(p4.size()));
@@ -5202,6 +5203,10 @@ TEST_CASE("BlockPipeline with --code-readahead on answers and commits as it does
     }
     big.append(kInit);
     constexpr uint64_t kPadGas = kPairs * 4;
+    constexpr uint64_t kPadData = 2 * kPairs * 16;  // EIP-2028: 16 gas a non-zero calldata byte
+    // EIP-3860: a create pays 2 gas a 32-byte word of init code; the padding adds words at 32 bytes a pair.
+    const uint64_t pad_words = (big.size() + 31) / 32 - (kInit.size() + 31) / 32;
+    const uint64_t create_gas = kCreateGas + kPadGas + kPadData + pad_words * 2;
     struct Pair {
         TxRig off, on;
         Pair()
@@ -5213,6 +5218,22 @@ TEST_CASE("BlockPipeline with --code-readahead on answers and commits as it does
     const Signer creator{61}, caller{62};
     const evmc::address contract = silkworm::create_address(creator.address, 0);
     const std::vector<evmc::address> universe{contract, creator.address, caller.address, addr(7)};
+    // Gas limits over the 6 KiB body's intrinsic gas: the 15-byte contract's own limits are too low for it.
+    auto create_tx_big = [&](const Signer& from, uint64_t nonce) {
+        auto tx = tx_base(nonce, 400'000);
+        tx.set_data(big);
+        from.sign(tx);
+        return tx;
+    };
+    auto call_tx_big = [&](const Signer& from, uint64_t nonce, const evmc::address& to) {
+        auto tx = tx_base(nonce, 200'000);
+        tx.to = to;
+        Bytes d(32, 0);
+        d[31] = 1;
+        tx.set_data(std::move(d));
+        from.sign(tx);
+        return tx;
+    };
     uint64_t number = 1;
     BlockPipeline::Outcome last_off, last_on;
     auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs,
@@ -5235,9 +5256,9 @@ TEST_CASE("BlockPipeline with --code-readahead on answers and commits as it does
         CHECK(rig.on.state(universe) == rig.off.state(universe));
     };
     run({{0, 1, creator.address, 100'000'000}, {1, 1, caller.address, 100'000'000}}, {}, {});
-    run({}, {create_tx(creator, 0, big)}, {kCreateGas + kPadGas});
+    run({}, {create_tx_big(creator, 0)}, {create_gas});
     // The call's body is read from the store: on, one advice over its pages; off, none.
-    run({}, {call_tx(caller, 0, contract, 1)}, {kSetGas + kPadGas});
+    run({}, {call_tx_big(caller, 0, contract)}, {kSetGas + kPadGas});
     CHECK(last_off.us.code_ra_n == 0);
     CHECK(last_off.us.code_ra_pages == 0);
     CHECK(last_on.us.code_ra_n > 0);
