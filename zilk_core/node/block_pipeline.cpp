@@ -2360,8 +2360,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // --warm-yield: from here to the launcher's join the warming takes no new path, so the payload's prefetch reads are
         // not issued behind warm reads on a slow drive. Off the flag, nothing below runs (the workers' own queue is as it was).
         const bool warm_yield =
-            (cfg_.warm_yield || (cfg_.warm_yield_random && warm_yield_arm(block.header.number))) && sp.shared_warm && warm_queue;
-        if ((cfg_.warm_yield || cfg_.warm_yield_random) && sp.shared_warm) out.warm_yield_arm = warm_yield;
+            (cfg_.warm_yield || (cfg_.warm_yield_random && warm_yield_arm(block.header.number))) && sp.shared_warm && warm_queue &&
+            cfg_.prefetch_threads > 1;  // no prefetch: nothing re-warms the cut paths
+        if ((cfg_.warm_yield || cfg_.warm_yield_random) && sp.shared_warm && cfg_.prefetch_threads > 1) out.warm_yield_arm = warm_yield;
         struct YieldScope {  // the switch is cleared on every way out of the window
             prefetch::WarmQueue* q{nullptr};
             ~YieldScope() {
