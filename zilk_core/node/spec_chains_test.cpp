@@ -580,7 +580,7 @@ TEST_CASE("SpecChains: across thousands of random blocks, with workers that stop
         // A chain is run by one thread, in order, from its first transaction on: what ran is a prefix of it.
         for (const auto& c : plan->in_claim_order()) {
             const auto idx = plan->indices(c);
-            CHECK_FALSE(c.over_cap && !admit);  // only an admitting plan has them
+            CHECK_FALSE((c.over_cap && !admit));  // only an admitting plan has them
             if (c.over_cap) CHECK(c.gas == cap);  // charged the cap: one fresh worker's whole share
             bool gap = false;
             int thread = -1, seq = -1;
