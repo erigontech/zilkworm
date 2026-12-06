@@ -6316,11 +6316,12 @@ TEST_CASE("BlockPipeline with --fold-warm: the same blocks end as they do with t
     for (const auto& c : callers) fund.push_back({wi++, 1, c.address, 100'000'000});
     run(fund, {}, {});
     run({}, {create_tx(creator, 0, kInit)}, {kCreateGas});
-    // Three blocks of one account, 80 fresh slots each: the root grows, then the folds split into parts.
+    // Three blocks of one account, 80 fresh slots each: the root grows, then the folds split into parts. Slot 0 is
+    // skipped: its all-zero calldata would change the intrinsic gas and re-run the block without reuse.
     for (uint8_t k = 0; k < 3; ++k) {
         std::vector<silkworm::Transaction> txs;
         for (uint8_t i = 0; i < 80; ++i)
-            txs.push_back(call_tx(callers[i % 6], nonce[i % 6]++, contract, static_cast<uint8_t>(k * 80 + i)));
+            txs.push_back(call_tx(callers[i % 6], nonce[i % 6]++, contract, static_cast<uint8_t>(k * 80 + i + 1)));
         run({}, txs, std::vector<uint64_t>(80, kSetGas));
     }
     CHECK(warm_slots > 0);
