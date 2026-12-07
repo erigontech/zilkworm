@@ -170,3 +170,20 @@ First accepted range (single-block guest, ELF 69bcee2f): 49621926..49621935 in t
 | Explorer source verification | Not submitted |
 
 First accepted range (multi-block guest, ELF ef8ae343): 49624241..49624250 in tx [`0x209e3ce4d5e51d33d8bab2c1c7dfbc3db32b7184212865ce8b479d16ac814b91`](https://sepolia.etherscan.io/tx/0x209e3ce4d5e51d33d8bab2c1c7dfbc3db32b7184212865ce8b479d16ac814b91), gas 490,140.
+
+## 20261207T214816Z sepolia (11155111)
+
+| Item | Value |
+|---|---|
+| ZiskVerifier | [`0x49c14d81e151488268d2643dd22b0ba64fb553dc`](https://sepolia.etherscan.io/address/0x49c14d81e151488268d2643dd22b0ba64fb553dc), reused (deployed earlier) |
+| ZiskVerifierAdapter | [`0x39f37851f80982f0484f03643afca141b3e1c26f`](https://sepolia.etherscan.io/address/0x39f37851f80982f0484f03643afca141b3e1c26f), reused (deployed earlier) |
+| GnosisRangeVerifier | [`0xdfb529558974d2005dbfecb3870ec52044f67738`](https://sepolia.etherscan.io/address/0xdfb529558974d2005dbfecb3870ec52044f67738), tx [`0xd29e156e67292f403003caa103f89e89a2b066ce0e8d4f30e32ba044e55af56d`](https://sepolia.etherscan.io/tx/0xd29e156e67292f403003caa103f89e89a2b066ce0e8d4f30e32ba044e55af56d), block 12291298, gas 4645881 |
+| Adapter constructor | ziskVerifier `0x49c14d81e151488268d2643dd22b0ba64fb553dc` |
+| Range verifier constructor | chainId 100, programVK `0x61ea941f0861fe8e59c4e03e7d894bc34eb88d67d4df263078d5464b2f223e88`, rootC `0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d`, recurserVK `0x93999d559c475be5716f223603c933fca15c5c29d06461ac8c88c6ec76676bec`, verifier `0x39f37851f80982f0484f03643afca141b3e1c26f`, poster `0xa3cc6116991f3616008ad1ccaec53ee64691f1c9`, anchor 49672329 `0x25e64f4b82c88bfd9e3988ff0908e3245a4c72c276cf0b3f04b03447069e14d1` stateRoot `0xb81d1389099d091f0dcd33b5b11000933c9afe28ee112ed2ee1af39a793c644c` |
+| Guest ELF sha256 | `ebe6c54c8e4a9ffa28987e218c81dbdca48dd144f2b0c8a37bb1e6e14d51f562`; rollup guest program ebe6c54c (Gnosis ranges and EEZ batches) |
+| ZisK | verifier VERSION v1.4.0-alpha, proofSystem zisk-pilfflonk-blake3-v1.4.0, family blake3 |
+| Journal | Resume journal `sepolia-0xa3cc6116991f3616008ad1ccaec53ee64691f1c9-b1253db34efc5a60` kept on the deploying machine, not in the tree |
+| Anchor source | Loopback Gnosis beacon API, slot 31537309 |
+| Explorer source verification | Not submitted |
+
+First accepted range (guest program ebe6c54c, fold of two 5-block proofs): 49672330..49672339 in tx [`0xc5a00514aced8e49fe1b27edc81093495479b6221827db175550a4c8ea9a370a`](https://sepolia.etherscan.io/tx/0xc5a00514aced8e49fe1b27edc81093495479b6221827db175550a4c8ea9a370a), block 12291303, gas 490,188.
