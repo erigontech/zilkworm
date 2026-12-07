@@ -570,16 +570,16 @@ TEST_CASE("extent store: every advice arm answers the same rows and names only i
     REQUIRE(r.has_value());
     std::mt19937_64 rng{5};
     Model m;
+    // Spread over the 256 prefixes, so no 4 KB extent overflows whatever its rows' sizes; the builder wants
+    // the rows in key order, which Model's iteration is.
+    for (int i = 0; i < 200; ++i) {
+        Path p{static_cast<uint8_t>(rng() & 0xF), static_cast<uint8_t>(rng() & 0xF),
+               static_cast<uint8_t>(rng() & 0xF)};
+        m.emplace(p, random_row(rng));
+    }
     {
-        // Spread over the 256 prefixes, so no 4 KB extent overflows whatever its rows' sizes.
         ExtentRegion::Builder b{**r};
-        for (int i = 0; i < 200; ++i) {
-            Path p{static_cast<uint8_t>(rng() & 0xF), static_cast<uint8_t>(rng() & 0xF),
-                   static_cast<uint8_t>(rng() & 0xF)};
-            Bytes row = random_row(rng);
-            if (!m.emplace(p, row).second) continue;
-            REQUIRE(b.add(p, ByteView{m[p]}).has_value());
-        }
+        for (const auto& [p, row] : m) REQUIRE(b.add(p, ByteView{row}).has_value());
         REQUIRE(b.finish().has_value());
     }
     // What each arm must name over one read of every row: the whole extent, or the 64-byte header and the slot table.
