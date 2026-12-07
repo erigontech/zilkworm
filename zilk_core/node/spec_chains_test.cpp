@@ -2875,7 +2875,7 @@ TEST_CASE("chain_warm_plan: later txs of heavy chains only, claimable and left o
     // claim order Z U Y X W, then left-out V
     CHECK(chain_warm_plan(*left, txs, 1'000'000, 4'000'000) == std::vector<size_t>{14, 1, 2, 11});
     CHECK(chain_warm_plan(*left, txs, 0, 0) == std::vector<size_t>{14, 4, 5, 1, 2, 8, 9, 11});
-    CHECK(chain_warm_plan(*left, txs, 2'000'001, 0).empty());
+    CHECK(chain_warm_plan(*left, txs, 2'000'001, 0) == std::vector<size_t>{11});  // only V's 20M later tx
     // admitted over the cap: V is charged the cap, first in claim order
     const auto admitted = plan_of(true);
     CHECK(chain_warm_plan(*admitted, txs, 1'000'000, 4'000'000) == std::vector<size_t>{11, 14, 1, 2});
