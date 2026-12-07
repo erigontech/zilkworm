@@ -277,6 +277,8 @@ struct Outcome {
         //! --code-readahead: the advises HostDb::get_code issued (values crossing a page) and the pages
         //! they covered, none of the sums.
         uint32_t code_ra_n{0}, code_ra_pages{0};
+        //! --extent-prefault: the region lookups that found an extent and the KiB their advises named.
+        uint32_t ext_lookups{0}, ext_willneed_kib{0};
 
         uint64_t phases() const noexcept {
             return uint64_t{sync} + setup + ancestors + senders + pool_note + prewarm + exec + prefetch +
@@ -464,6 +466,8 @@ struct Outcome {
     std::optional<bool> scout_arm;
     //! The block's --code-readahead arm when the flag is on or random; unset otherwise.
     std::optional<bool> code_ra_arm;
+    //! The block's --extent-prefault arm when the flag is off, slots or random (0 = off, 1 = on, 2 = slots).
+    std::optional<uint8_t> extent_pf_arm;
     //! The block's --overcap-chains arm when the flag is on or random and the block was speculated; unset otherwise.
     std::optional<bool> overcap_arm;
     //! The block's --chain-warm arm when the flag is on or random and the block was speculated; unset otherwise.

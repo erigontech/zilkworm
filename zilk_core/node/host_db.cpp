@@ -606,6 +606,7 @@ Result<std::unique_ptr<HostDb>> HostDb::open(const std::filesystem::path& path,
         // do (and cannot run).
         eo.read_only = opts.read_only || opts.never_commit;
         eo.prefault = opts.extent_prefault;
+        eo.map_random = opts.extent_map_random;
         eo.committed_tag = db->extent_seq_.load(std::memory_order_relaxed);
         // A weak head kept after a same-boot crash must be steady before recovery redoes past it and checkpoints.
         if (!eo.read_only) {

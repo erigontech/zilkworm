@@ -38,6 +38,7 @@ inline constexpr uint64_t kOvercapChainsSalt = 0x51ed270b9c4f8a63ull;
 inline constexpr uint64_t kWarmYieldSalt = 0x1b8735931b873593ull;
 inline constexpr uint64_t kChainWarmSalt = 0x2f4a7c15d3e9b861ull;
 inline constexpr uint64_t kWarmReadsSalt = 0x4f1bbcd6c0e7a2d3ull;
+inline constexpr uint64_t kExtentPrefaultSalt = 0x7e2a91c4b3d6508full;
 
 //! --respec-late-sweep random: the block's arm (1 = sweep kept going).
 inline bool late_sweep_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kLateSweepSalt) & 1) != 0; }
@@ -90,6 +91,10 @@ inline bool payload_scan_arm(uint64_t request_counter) noexcept {
 //! --note-after-reply random: the block's arm (1 = the note runs after the reply).
 inline bool note_after_reply_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kNoteAfterSalt) & 1) != 0;
+}
+//! --extent-prefault random: the block's advice arm, 0 = off, 1 = on, 2 = slots (ExtentPrefault).
+inline uint8_t extent_prefault_arm(uint64_t block_number) noexcept {
+    return static_cast<uint8_t>(splitmix64(block_number ^ kExtentPrefaultSalt) % 3);
 }
 
 enum class Knob : uint8_t { Off, On, Random };

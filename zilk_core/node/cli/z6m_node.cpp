@@ -337,8 +337,15 @@ void usage() {
         "  --mdbx-writemap        open mdbx with MDBX_WRITEMAP (dirty pages in the\n"
         "                         mapping, not malloc'd copies): write-path experiment\n"
         "  --mdbx-nordahead       open mdbx with MDBX_NORDAHEAD (no kernel readahead)\n"
-        "  --no-extent-prefault   fault a region extent page by page instead of one\n"
-        "                         madvise per lookup (measurement)\n"
+        "  --extent-prefault <m>  a region lookup's read advice: on = one WILLNEED for\n"
+        "                         the whole extent, slots = the header page and the slot\n"
+        "                         table, off = none, random = per block (on/slots/off);\n"
+        "                         VALID line extent_prefault 0/1/2, us.parts ext_lookups/\n"
+        "                         ext_willneed_kib\n"
+        "  --no-extent-prefault   the same as --extent-prefault off\n"
+        "  --extent-map-random <m>  MADV_RANDOM over the region's mapping at open, so\n"
+        "                         a fault reads one page, not 128 KiB around it\n"
+        "                         (restart-level; off by default)\n"
         "  --verify-stub-reads    recompute keccak of every leaf synthesized from a\n"
         "                         stub row and refuse one that does not match the\n"
         "                         stored hash (unit 18; counted as stub_hash_bad)\n"
@@ -1160,6 +1167,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool p4_certain = false, p4_certain_random = false;
     auto spec_scout = BlockPipeline::Config::Scout::kOff;
     bool code_readahead = false, code_readahead_random = false;
+    bool extent_prefault_random = false;  // --extent-prefault random; the open-time mode stays in dbo.extent_prefault
     bool overcap_chains = false, overcap_chains_random = false;
     bool chain_warm = false, chain_warm_random = false;  // --chain-warm
     uint64_t chain_warm_min_gas = 1'000'000, chain_warm_chain_gas = 8'000'000;
@@ -1217,7 +1225,25 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--extent-dir") dbo.extent_dir = next("--extent-dir");
         else if (a == "--verify-stub-reads") dbo.verify_stub_reads = true;
         else if (a == "--stub-storage-leaves") dbo.stub_storage_leaves = true;
-        else if (a == "--no-extent-prefault") dbo.extent_prefault = false;
+        else if (a == "--no-extent-prefault") dbo.extent_prefault = ExtentPrefault::kOff;
+        else if (a == "--extent-map-random") {
+            const auto k = parse_knob(next("--extent-map-random"), /*allow_random=*/false);
+            if (!k) { std::fprintf(stderr, "--extent-map-random: on or off\n"); return 2; }
+            dbo.extent_map_random = *k == Knob::On;
+        }
+        else if (a == "--extent-prefault") {
+            const std::string v = next("--extent-prefault");
+            if (v == "on") dbo.extent_prefault = ExtentPrefault::kOn;
+            else if (v == "off") dbo.extent_prefault = ExtentPrefault::kOff;
+            else if (v == "slots") dbo.extent_prefault = ExtentPrefault::kSlots;
+            else if (v == "random") {
+                dbo.extent_prefault = ExtentPrefault::kOn;
+                extent_prefault_random = true;
+            } else {
+                std::fprintf(stderr, "--extent-prefault: on, off, slots or random\n");
+                return 2;
+            }
+        }
         else if (a == "--mdbx-writemap") mdbx_writemap = true;
         else if (a == "--mdbx-nordahead") mdbx_nordahead = true;
         else if (a == "--diff-port") { if (!num("--diff-port", diff_port, 0, 65535)) return 2; }
@@ -2288,6 +2314,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.code_readahead_random = code_readahead_random;
     pc.overcap_chains = overcap_chains;
     pc.overcap_chains_random = overcap_chains_random;
+    pc.extent_prefault = dbo.extent_prefault;
+    pc.extent_prefault_random = extent_prefault_random;
     pc.chain_warm = chain_warm;
     pc.chain_warm_random = chain_warm_random;
     pc.chain_warm_min_gas = chain_warm_min_gas;
