@@ -15,7 +15,7 @@ MIN_CUDA="12.9"
 MIN_NODE=18
 # blake3 getRootCVadcopFinal() of the pinned verifier
 ROOTC_B3="0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d"
-GUEST_SHA256="ef8ae343eca1d88179c980e08d70926a0111553d8a9129d33316c290f274db1f"
+GUEST_SHA256="ebe6c54c8e4a9ffa28987e218c81dbdca48dd144f2b0c8a37bb1e6e14d51f562"
 GPU_ONLY="${GPU_ONLY:-1}"
 INSTALL="rollup/scripts/install_zisk_gpu.sh"
 DOC="docs/zisk-docs.md"

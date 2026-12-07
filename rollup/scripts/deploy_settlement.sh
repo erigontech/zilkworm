@@ -5,7 +5,7 @@ set -euo pipefail
 SOURCE_CHAIN_ID=100
 ZISK_VERSION="${ZISK_VERSION:-1.4.0-alpha}"
 HASH_FAMILY=blake3
-GATED_ELF=ef8ae343eca1d88179c980e08d70926a0111553d8a9129d33316c290f274db1f
+GATED_ELF=ebe6c54c8e4a9ffa28987e218c81dbdca48dd144f2b0c8a37bb1e6e14d51f562
 
 usage() {
   cat <<'EOF'
@@ -234,7 +234,7 @@ $(row ZiskVerifierAdapter "$AD" "$AD_OUT")
 $(row GnosisRangeVerifier "$RV" "$RV_OUT")
 | Adapter constructor | ziskVerifier \`$ZV\` |
 | Range verifier constructor | chainId $SOURCE_CHAIN_ID, programVK \`$PROGRAM_VK\`, rootC \`$ROOT_C\`, recurserVK \`$REC_VK\`, verifier \`$AD\`, poster \`$POSTER\`, anchor $AN \`$AH\` stateRoot \`$AS\` |
-| Guest ELF sha256 | \`$ELF_SHA\`$( [ "$ELF_SHA" = "$GATED_ELF" ] && printf "; multi-block block-proof ELF ef8ae343 (MB S1)" ) |
+| Guest ELF sha256 | \`$ELF_SHA\`$( [ "$ELF_SHA" = "$GATED_ELF" ] && printf "; rollup guest program ebe6c54c (Gnosis ranges and EEZ batches)" ) |
 | ZisK | verifier VERSION $zver, proofSystem $PS, family $HASH_FAMILY |
 | Journal | \`$JDIR\` |
 | Anchor source | $ANCHOR_SRC |
