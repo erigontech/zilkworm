@@ -204,14 +204,20 @@ void SpecPass::worker(unsigned t) {
     // Whether this task runs transactions: the first `claimers` do; the rest only warm.
     const bool runs = t < claimers;
     if (!runs) {
-        // Nothing to run (a worker given no transaction, or a task with no chains left to claim): it warms from the
-        // queue like any worker that is done, then runs the warm-only jobs (--chain-warm).
+        // Nothing to run (a worker given no transaction, or a task with no chains left to claim). --chain-warm's jobs
+        // run first: the launcher's join stops them, and behind the blocking drain they would never start. Without
+        // them the drain goes first, so a drain this worker postpones cannot land inside the prefetch's join.
         if (!shared_warm && chain_warm_jobs.empty()) return;
         try {
             auto rt = overlay ? db.begin_read_overlay() : db.begin_read();
             if (!rt) return;
-            if (shared_warm) drain_warm(*rt);
-            chain_warm(*rt);
+            if (chain_warm_jobs.empty()) {
+                if (shared_warm) drain_warm(*rt);
+                chain_warm(*rt);
+            } else {
+                chain_warm(*rt);
+                if (shared_warm) drain_warm(*rt);
+            }
         } catch (...) {
             // Speculation only; nothing to recover.
         }
@@ -626,8 +632,13 @@ void SpecPass::worker(unsigned t) {
             publish_new();
             publish_written();
             publishing.fire();
-            drain_warm(*rt);   // before chain_warm: what the prefetch's join waits for is the warming
-            chain_warm(*rt);  // no chain is left for this worker: nothing real waits on it
+            if (chain_warm_jobs.empty()) {
+                drain_warm(*rt);  // before chain_warm: what the prefetch's join waits for is the warming
+                chain_warm(*rt);
+            } else {
+                chain_warm(*rt);  // while the serial pass runs: the launcher's join stops it
+                drain_warm(*rt);
+            }
         } catch (...) {
             // Speculation only; nothing to recover.
         }

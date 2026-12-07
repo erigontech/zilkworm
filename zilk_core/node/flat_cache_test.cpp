@@ -3781,7 +3781,7 @@ TEST_CASE("The VALID line of engine_newPayload carries the serial pass's meter a
     REQUIRE(parts.end() - xt > static_cast<std::ptrdiff_t>(p4.size()));
     CHECK(std::vector<std::string>(xt, xt + static_cast<std::ptrdiff_t>(p4.size())) == p4);
     CHECK(*(xt + static_cast<std::ptrdiff_t>(p4.size())) == "commit");
-    CHECK(*(xt - 1) == "rwo_ws_unlink");
+    CHECK(*(xt - 1) == "warm_late_us");  // --warm-reads' after-reply figures follow rwo_ws_unlink
     for (const auto& k : p4) CHECK(p[k].is_number_unsigned());
     CHECK(p["dbl_n"] == 0);  // --p4-double-read off
     uint64_t rx_n = 0;
