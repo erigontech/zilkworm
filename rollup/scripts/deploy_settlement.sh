@@ -12,12 +12,15 @@ usage() {
 usage: deploy_settlement.sh [--chain sepolia] [--rpc URL] --poster-key-file PATH
          --guest-elf-sha256 HEX --program-vk 0x.. --root-c 0x.. --recurser-vk 0x..
          --anchor-block N (--gnosis-rpc URL | --beacon-api URL | --anchor-json FILE)
+         [--zisk-verifier ADDR [--adapter ADDR]]
          [--poster ADDR] [--max-fee-gwei 5] [--max-cost-eth 0.05] [--priority-gwei G]
          [--zisk-version 1.4.0-alpha] [--hash-family blake3]
          [--out FILE] [--state-dir DIR] [--record FILE]... [--no-tree-record]
   --chain            entry of rollup/live/settlement_chains.json (sepolia 11155111; local 31337 for tests)
   --rpc              override of the entry's RPC; eth_chainId must equal the entry's chainId
   --poster-key-file  hex key file; only rollup/live/settle_signer.py opens it
+  --zisk-verifier    reuse this deployed ZiskVerifier (its rootC and VERSION are still checked)
+  --adapter          reuse this deployed adapter over --zisk-verifier (its readback is still checked)
   --poster           expected wallet; must equal the chain entry's pinned wallet
   --gnosis-rpc       loopback Gnosis node (chain id 100) to read block N's hash and state root
   --beacon-api       loopback Gnosis beacon API (DEPOSIT_CHAIN_ID 100) to read block N's hash and state root
@@ -39,7 +42,7 @@ EOF
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 C="$ROOT/contracts"
 SIGNER="$ROOT/rollup/live/settle_signer.py"
-CHAIN=sepolia RPC="" KEY_FILE="" ELF_SHA="" PROGRAM_VK="" ROOT_C="" REC_VK="" AN="" GNOSIS_RPC="" BEACON_API="" ANCHOR_JSON="" POSTER=""
+CHAIN=sepolia RPC="" KEY_FILE="" REUSE_ZV="" REUSE_AD="" ELF_SHA="" PROGRAM_VK="" ROOT_C="" REC_VK="" AN="" GNOSIS_RPC="" BEACON_API="" ANCHOR_JSON="" POSTER=""
 MAX_FEE_GWEI=5 MAX_COST_ETH=0.05 PRIO_GWEI="" OUT="" STATE_DIR="" TREE_RECORD=1
 RECORDS=()
 while [ $# -gt 0 ]; do
@@ -56,6 +59,8 @@ while [ $# -gt 0 ]; do
     --beacon-api) BEACON_API="$2"; shift 2 ;;
     --anchor-json) ANCHOR_JSON="$2"; shift 2 ;;
     --poster) POSTER="$2"; shift 2 ;;
+    --zisk-verifier) REUSE_ZV="$2"; shift 2 ;;
+    --adapter) REUSE_AD="$2"; shift 2 ;;
     --max-fee-gwei) MAX_FEE_GWEI="$2"; shift 2 ;;
     --max-cost-eth) MAX_COST_ETH="$2"; shift 2 ;;
     --priority-gwei) PRIO_GWEI="$2"; shift 2 ;;
@@ -79,6 +84,9 @@ PROGRAM_VK=$(lc "$PROGRAM_VK"); ROOT_C=$(lc "$ROOT_C"); REC_VK=$(lc "$REC_VK")
 ELF_SHA=$(lc "${ELF_SHA#0x}")
 [[ "$ELF_SHA" =~ ^[0-9a-f]{64}$ ]] || die "--guest-elf-sha256 is not 32 hex bytes"
 [[ "$AN" =~ ^[0-9]+$ ]] || die "--anchor-block is not decimal: '$AN'"
+for v in "$REUSE_ZV" "$REUSE_AD"; do [ -z "$v" ] || [[ "$v" =~ ^0x[0-9a-fA-F]{40}$ ]] || die "not an address: '$v'"; done
+[ -z "$REUSE_AD" ] || [ -n "$REUSE_ZV" ] || die "--adapter needs --zisk-verifier"
+REUSE_ZV=$(lc "$REUSE_ZV"); REUSE_AD=$(lc "$REUSE_AD")
 [ -f "$KEY_FILE" ] || die "no key file at $KEY_FILE"
 ZISK_TAG="v${ZISK_VERSION#v}"
 case "$HASH_FAMILY" in blake3) FAMILY_ID=0 PROOF_WORDS=211 ;; poseidon1) FAMILY_ID=1 PROOF_WORDS=69 ;;
@@ -106,7 +114,7 @@ if [ -n "$GNOSIS_RPC" ]; then
   blk="$(cast rpc --rpc-url "$GNOSIS_RPC" eth_getBlockByNumber "$(printf '0x%x' "$AN")" false)" || die "cannot read block $AN"
   AH="$(jq -r .hash <<<"$blk")"; AS="$(jq -r .stateRoot <<<"$blk")"
   [ "$(jq -r .number <<<"$blk")" = "$(printf '0x%x' "$AN")" ] || die "Gnosis node returned another block for $AN"
-  ANCHOR_SRC="gnosis rpc $GNOSIS_RPC"
+  ANCHOR_SRC="gnosis rpc $GNOSIS_RPC" ANCHOR_REC="Loopback Gnosis node"
 elif [ -n "$BEACON_API" ]; then
   [[ "$BEACON_API" =~ ^https?://(127\.0\.0\.1|localhost)(:[0-9]+)?(/.*)?$ ]] || die "--beacon-api must be loopback"
   bcid="$(curl -sf --max-time 10 "${BEACON_API%/}/eth/v1/config/spec" | jq -r .data.DEPOSIT_CHAIN_ID)" || die "no beacon API at $BEACON_API"
@@ -114,12 +122,12 @@ elif [ -n "$BEACON_API" ]; then
   blk="$(python3 -I "$ROOT/tools/beacon/beacon_blocks.py" --beacon "$BEACON_API" --number "$AN")" || die "cannot read block $AN from the beacon API"
   AH="$(jq -r .hash <<<"$blk")"; AS="$(jq -r .stateRoot <<<"$blk")"
   [ "$(jq -r .number <<<"$blk")" = "$AN" ] || die "beacon API returned another block for $AN"
-  ANCHOR_SRC="beacon api $BEACON_API slot $(jq -r .slot <<<"$blk")"
+  ANCHOR_SRC="beacon api $BEACON_API slot $(jq -r .slot <<<"$blk")" ANCHOR_REC="Loopback Gnosis beacon API, slot $(jq -r .slot <<<"$blk")"
 else
   [ -f "$ANCHOR_JSON" ] || die "no anchor json at $ANCHOR_JSON"
   [ "$(jq -r .number "$ANCHOR_JSON")" = "$AN" ] || die "anchor json number $(jq -r .number "$ANCHOR_JSON") != --anchor-block $AN"
   AH="$(jq -r .hash "$ANCHOR_JSON")"; AS="$(jq -r .stateRoot "$ANCHOR_JSON")"
-  ANCHOR_SRC="$ANCHOR_JSON"
+  ANCHOR_SRC="$ANCHOR_JSON" ANCHOR_REC="Anchor file"
 fi
 [[ "$AH" =~ ^0x[0-9a-fA-F]{64}$ ]] && [[ "$AS" =~ ^0x[0-9a-fA-F]{64}$ ]] || die "anchor hash or state root is not a bytes32"
 AH=$(lc "$AH"); AS=$(lc "$AS")
@@ -140,7 +148,7 @@ OUT="${OUT:-$C/deployments/$CHAIN-$STAMP.json}"
 mkdir -p "$(dirname "$OUT")"
 STATE_DIR="${STATE_DIR:-$C/deployments}"
 art() { (cd "$C" && FOUNDRY_PROFILE="$FPROFILE" forge inspect "$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import settle_signer; print(settle_signer.CREATES[sys.argv[2]].replace("%s", sys.argv[3]))' "$ROOT/rollup/live" "$1" "$HASH_FAMILY")" bytecode | tail -1); }
-SET_KEY="$( { printf '%s\n' "$CHAIN" "$cid" "$POSTER" "$PROGRAM_VK" "$ROOT_C" "$REC_VK" "$AN" "$AH" "$AS" "$ZISK_TAG" "$HASH_FAMILY"
+SET_KEY="$( { printf '%s\n' "$CHAIN" "$cid" "$POSTER" "$PROGRAM_VK" "$ROOT_C" "$REC_VK" "$AN" "$AH" "$AS" "$ZISK_TAG" "$HASH_FAMILY" "$REUSE_ZV" "$REUSE_AD"
   for n in ZiskVerifier ZiskVerifierAdapter GnosisRangeVerifier; do art "$n"; done; } | sha256sum | cut -c1-16)"
 JDIR="$STATE_DIR/journal/$CHAIN-$POSTER-$SET_KEY"
 mkdir -p "$JDIR"
@@ -168,9 +176,14 @@ deploy() {  # deploy NAME CTOR_SIG [ARGS...]; prints the signer JSON
   echo "$out"
 }
 field() { jq -r ".$2" <<<"$1"; }
+reuse() {  # reuse NAME ADDRESS; prints a signer-shaped JSON
+  [ "$(cast code --rpc-url "$RPC" "$2")" != 0x ] || die "no $1 code at $2 on $CHAIN"
+  echo "deploy_settlement: $1 reused at $2" >&2
+  jq -nc --arg a "$2" '{ok: true, contractAddress: $a, txHash: "reused", blockNumber: null, gasUsed: null, effectiveGasPrice: null}'
+}
 
 echo "deploy_settlement: chain $CHAIN ($cid), poster $POSTER, anchor $AN $AH ($ANCHOR_SRC)"
-ZV_OUT="$(deploy ZiskVerifier "")"; ZV="$(field "$ZV_OUT" contractAddress)"
+if [ -n "$REUSE_ZV" ]; then ZV_OUT="$(reuse ZiskVerifier "$REUSE_ZV")"; else ZV_OUT="$(deploy ZiskVerifier "")"; fi; ZV="$(field "$ZV_OUT" contractAddress)"
 # Gates before any later deploy: rootC, version, then the adapter's family.
 zrc="$(lc "$(call "$ZV" 'getRootCVadcopFinal()(bytes32)')")"
 [ "$zrc" = "$ROOT_C" ] || die "ZiskVerifier $ZV rootC $zrc != --root-c $ROOT_C; not deploying the adapter or GnosisRangeVerifier"
@@ -178,7 +191,7 @@ zver="$(call "$ZV" 'VERSION()(string)' | tr -d '"')"
 [ "v${zver#v}" = "$ZISK_TAG" ] || die "ZiskVerifier $ZV VERSION $zver != ZisK $ZISK_TAG; not deploying the adapter or GnosisRangeVerifier"
 echo "ZiskVerifier $ZV VERSION=$zver rootC=$zrc tx $(field "$ZV_OUT" txHash)"
 
-AD_OUT="$(deploy ZiskVerifierAdapter "constructor(address)" "$ZV")"; AD="$(field "$AD_OUT" contractAddress)"
+if [ -n "$REUSE_AD" ]; then AD_OUT="$(reuse ZiskVerifierAdapter "$REUSE_AD")"; else AD_OUT="$(deploy ZiskVerifierAdapter "constructor(address)" "$ZV")"; fi; AD="$(field "$AD_OUT" contractAddress)"
 pw="$(call "$AD" 'proofWords()(uint256)')"; fam="$(call "$AD" 'FAMILY()(uint8)')"
 azv="$(lc "$(call "$AD" 'zisk()(address)')")"; azver="$(call "$AD" 'ZISK_VERSION()(string)' | tr -d '"')"
 PS="$(cast parse-bytes32-string "$(call "$AD" 'proofSystem()(bytes32)')")"
@@ -219,6 +232,7 @@ link() {  # link TEMPLATE PLACEHOLDER VALUE
   if [ -n "$1" ]; then printf '[`%s`](%s)' "$3" "${1//$2/$3}"; else printf '`%s`' "$3"; fi
 }
 row() {  # row NAME ADDRESS SIGNER_JSON
+  [ "$(field "$3" txHash)" != reused ] || { printf '| %s | %s, reused (deployed earlier) |\n' "$1" "$(link "$EXPLORER_ADDR" '<address>' "$2")"; return; }
   printf '| %s | %s, tx %s, block %s, gas %s |\n' "$1" "$(link "$EXPLORER_ADDR" '<address>' "$2")" \
     "$(link "$EXPLORER_TX" '<hash>' "$(field "$3" txHash)")" "$(field "$3" blockNumber)" "$(field "$3" gasUsed)"
 }
@@ -236,8 +250,8 @@ $(row GnosisRangeVerifier "$RV" "$RV_OUT")
 | Range verifier constructor | chainId $SOURCE_CHAIN_ID, programVK \`$PROGRAM_VK\`, rootC \`$ROOT_C\`, recurserVK \`$REC_VK\`, verifier \`$AD\`, poster \`$POSTER\`, anchor $AN \`$AH\` stateRoot \`$AS\` |
 | Guest ELF sha256 | \`$ELF_SHA\`$( [ "$ELF_SHA" = "$GATED_ELF" ] && printf "; rollup guest program ebe6c54c (Gnosis ranges and EEZ batches)" ) |
 | ZisK | verifier VERSION $zver, proofSystem $PS, family $HASH_FAMILY |
-| Journal | \`$JDIR\` |
-| Anchor source | $ANCHOR_SRC |
+| Journal | Resume journal \`$(basename "$JDIR")\` kept on the deploying machine, not in the tree |
+| Anchor source | $ANCHOR_REC |
 | Explorer source verification | Not submitted |
 EOF
 }
