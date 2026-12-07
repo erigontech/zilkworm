@@ -396,8 +396,10 @@ struct SpecPass {
     bool scout{false};
     CertainPrefetch* scout_pool{nullptr};
     std::vector<uint8_t> scout_pool_warm;
-    //! Scout runs, of them discarded, queued keys the chain's real run read, the runs' wall (ns).
-    std::atomic<uint64_t> scout_runs{0}, scout_discard{0}, scout_hit{0}, scout_ns{0};
+    //! --scout-miss-budget: a scouting chain's flat misses read for real before the first placeholder (0: v1).
+    uint32_t scout_miss_budget{0};
+    //! Scout runs, of them discarded, queued keys the chain's real run read, budget reads, the runs' wall (ns).
+    std::atomic<uint64_t> scout_runs{0}, scout_discard{0}, scout_hit{0}, scout_ns{0}, scout_budget_reads{0};
     //! --chain-warm: the txs to run warm-only (set in launch, read-only after), the next to take, the stop the runs watch
     //! (1: abort, evmone::AbortWatch), and runs started / their mdbx reads / their wall (ns).
     std::vector<size_t> chain_warm_jobs;

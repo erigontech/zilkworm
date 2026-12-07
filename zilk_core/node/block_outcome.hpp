@@ -272,8 +272,10 @@ struct Outcome {
         //! its read time (beside execution: in none of the sums).
         uint32_t certain_n{0}, certain_hit{0}, certain_us{0};
         //! --spec-scout: scout runs, distinct keys queued to the readers, queued keys the run that queued them
-        //! read again, scout runs discarded, the scout runs' wall (workers; in no sum), auto's us/fault EWMA.
+        //! read again, scout runs discarded, the scout runs' wall (workers; in no sum), auto's us/fault EWMA;
+        //! --scout-miss-budget: the block's budget, and the flat misses read for real under it.
         uint32_t scout_runs{0}, scout_keys{0}, scout_hit{0}, scout_discard{0}, scout_us{0}, scout_ewma_us{0};
+        uint32_t scout_budget{0}, scout_budget_reads{0};
         //! --code-readahead: the advises HostDb::get_code issued (values crossing a page) and the pages
         //! they covered, none of the sums.
         uint32_t code_ra_n{0}, code_ra_pages{0};

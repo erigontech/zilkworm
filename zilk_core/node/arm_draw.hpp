@@ -33,6 +33,7 @@ inline constexpr uint64_t kFoldWarmSalt = 0x3f84d5b5b5470917ull;
 inline constexpr uint64_t kRebaseAcctSalt = 0x2f8a3d5c14e9b067ull;
 inline constexpr uint64_t kCertainSalt = 0x4b7a70e9b5b32944ull;
 inline constexpr uint64_t kScoutSalt = 0x61c8864680b583ebull;
+inline constexpr uint64_t kScoutBudgetSalt = 0x2545f4914f6cd917ull;
 inline constexpr uint64_t kCodeReadaheadSalt = 0x6c6f3b1d9a0e4f27ull;
 inline constexpr uint64_t kOvercapChainsSalt = 0x51ed270b9c4f8a63ull;
 inline constexpr uint64_t kWarmYieldSalt = 0x1b8735931b873593ull;
@@ -59,6 +60,10 @@ inline bool fold_warm_arm(uint64_t block_number) noexcept { return (splitmix64(b
 inline bool certain_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kCertainSalt) & 1) != 0; }
 //! --spec-scout random: the block's arm (1 = non-pool chains scout first).
 inline bool scout_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kScoutSalt) & 1) != 0; }
+//! --scout-miss-budget random: the block's arm (1 = 16 budgeted reads, 0 = v1).
+inline bool scout_budget_arm(uint64_t block_number) noexcept {
+    return (splitmix64(block_number ^ kScoutBudgetSalt) & 1) != 0;
+}
 //! --code-readahead random: the block's arm (1 = get_code advises the code value's pages).
 inline bool code_readahead_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kCodeReadaheadSalt) & 1) != 0;

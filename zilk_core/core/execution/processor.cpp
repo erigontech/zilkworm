@@ -796,10 +796,11 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
             const bool rx = spec != nullptr;
             const auto rx_t0 = rx ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const uint64_t rx_gas0 = cumulative_gas_used_;
-            // --log-detail (plan 6 idea 0): a transaction with no capture -- its own reads, faults and run, its
-            // place in the sender chain, and how far a worker was on it when the pass arrived. SerialStats keeps
-            // the block's three costliest.
-            const bool nc_meter = ser != nullptr && reuse_ != nullptr && reuse_->meas && !rx;
+            // Plan 6 idea 0: a transaction with no capture -- its own reads, its place in the sender chain, and how
+            // far a worker was on it when the pass arrived. SerialStats keeps the block's three costliest. Not
+            // behind --log-detail (the serial meter's figures alone rank them); `evm` is, it needs the run's clock.
+            const bool nc_meter = ser != nullptr && reuse_ != nullptr && !rx;
+            const bool nc_evm = nc_meter && reuse_->meas;
             std::optional<SerialStats::Phase> nc0;
             std::optional<silkworm::NocapTx> nc;
             if (nc_meter) {
@@ -816,7 +817,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                 nc->worker_reads = nc->pending == 2 ? reuse_->reads_done(tx_index) : 0;
                 nc->scout_keys = reuse_->scout_keys(tx_index);
             }
-            time_evm_ = rx || nc_meter;
+            time_evm_ = rx || nc_evm;
             evm_ns_ = 0;
             if (reuse_ != nullptr && (reuse_->round_three() || (spec != nullptr && reuse_->wants_fed(tx_index)))) {
                 // The transactions that read from this one are waiting for what it does (they run on its result, not on what its

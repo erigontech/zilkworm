@@ -894,6 +894,13 @@ void usage() {
         "                         fault, on >= 1000, off < 500, 32-block dwell; needs\n"
         "                         --log-detail on;\n"
         "                         us.parts scout_*)\n"
+        "  --scout-miss-budget <0|8|16|random>\n"
+        "                         with --spec-scout: a scouting chain's first N flat misses\n"
+        "                         are read for real (synchronous) and placeholders start at\n"
+        "                         miss N+1, so a chain with <= N misses is never discarded\n"
+        "                         (default 0: every miss a placeholder, v1); random per block\n"
+        "                         0 or 16, VALID line scout_budget 0/16, us.parts\n"
+        "                         scout_budget_reads\n"
         "  --code-readahead <on|off|random>\n"
         "                         HostDb::get_code advises a code value's pages in one madvise\n"
         "                         when the value crosses a page: the 4 KiB serial faults become\n"
@@ -1159,6 +1166,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool p4_double_read = false;
     bool p4_certain = false, p4_certain_random = false;
     auto spec_scout = BlockPipeline::Config::Scout::kOff;
+    uint32_t scout_miss_budget = 0;
+    bool scout_miss_budget_random = false;
     bool code_readahead = false, code_readahead_random = false;
     bool overcap_chains = false, overcap_chains_random = false;
     bool chain_warm = false, chain_warm_random = false;  // --chain-warm
@@ -1406,6 +1415,17 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (!k) { std::fprintf(stderr, "--p4-certain: on, off or random\n"); return 2; }
             p4_certain = *k == Knob::On;
             p4_certain_random = *k == Knob::Random;
+        }
+        else if (a == "--scout-miss-budget") {
+            const std::string v = next("--scout-miss-budget");
+            if (v == "random") {
+                scout_miss_budget_random = true;
+            } else if (v == "0" || v == "8" || v == "16") {
+                scout_miss_budget = static_cast<uint32_t>(std::stoul(v));
+            } else {
+                std::fprintf(stderr, "--scout-miss-budget: 0, 8, 16 or random\n");
+                return 2;
+            }
         }
         else if (a == "--spec-scout") {
             const std::string v = next("--spec-scout");
@@ -2284,6 +2304,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.p4_certain = p4_certain;
     pc.p4_certain_random = p4_certain_random;
     pc.spec_scout = spec_scout;
+    pc.spec_scout_miss_budget = scout_miss_budget;
+    pc.spec_scout_miss_budget_random = scout_miss_budget_random;
     pc.code_readahead = code_readahead;
     pc.code_readahead_random = code_readahead_random;
     pc.overcap_chains = overcap_chains;

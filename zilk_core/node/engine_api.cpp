@@ -590,6 +590,8 @@ std::string p4_parts_json(const BlockPipeline::Outcome& out) {
     put("scout_keys", u.scout_keys);
     put("scout_hit", u.scout_hit);
     put("scout_discard", u.scout_discard);
+    put("scout_budget", u.scout_budget);  // --scout-miss-budget random: the arm armcheck scores (0/16)
+    put("scout_budget_reads", u.scout_budget_reads);
     put("scout_us", u.scout_us);
     put("scout_ewma_us", u.scout_ewma_us);
     put("code_ra_n", u.code_ra_n);
