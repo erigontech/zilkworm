@@ -2574,6 +2574,7 @@ TEST_CASE("BlockPipeline with --warm-reads: a key a later transaction writes is 
         txs.push_back(call_contract(signers[0], nonces[0]++, contracts.ro, 9));
         txs.push_back(transfer(signers[0], nonces[0]++, contracts.ro, 1));
         txs.push_back(call_contract(signers[1], nonces[1]++, contracts.rw, static_cast<uint8_t>(blk + 1)));
+        txs.push_back(transfer(signers[2], nonces[2]++, addr(700000 + static_cast<uint64_t>(blk)), 1));
         const auto parent = now.header(number);
         REQUIRE(late.header(number) == parent);
         const auto probe = now.run(block_of(now, parent, {}, txs));
@@ -2625,11 +2626,11 @@ TEST_CASE("BlockPipeline with --warm-reads late and --prefetch-skip-warmed: only
                  pc.warm_reads_late = true;
              }};
     std::vector<Signer> signers;
-    for (uint64_t i = 1; i <= 2; ++i) signers.emplace_back(i);
+    for (uint64_t i = 1; i <= 3; ++i) signers.emplace_back(i);
     std::vector<uint64_t> nonces(signers.size(), 0);
     Contracts contracts{};
     deploy_contracts(now, signers, nonces, contracts, 1);
-    auto nonces_late = nonces;
+    std::vector<uint64_t> nonces_late(signers.size(), 0);
     Contracts contracts_late{};
     deploy_contracts(late, signers, nonces_late, contracts_late, 1);
     uint64_t number = 3;
@@ -2637,7 +2638,8 @@ TEST_CASE("BlockPipeline with --warm-reads late and --prefetch-skip-warmed: only
     for (int blk = 0; blk < 3; ++blk) {
         std::vector<silkworm::Transaction> txs{call_contract(signers[0], nonces[0]++, contracts.ro, 9),
                                               transfer(signers[0], nonces[0]++, contracts.ro, 1),
-                                              call_contract(signers[1], nonces[1]++, contracts.rw, 9)};
+                                              call_contract(signers[1], nonces[1]++, contracts.rw, 9),
+                                              transfer(signers[2], nonces[2]++, addr(700000 + static_cast<uint64_t>(blk)), 1)};
         const auto parent = now.header(number);
         REQUIRE(late.header(number) == parent);
         const auto probe = now.run(block_of(now, parent, {}, txs));
