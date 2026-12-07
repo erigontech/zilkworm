@@ -2555,7 +2555,7 @@ TEST_CASE("BlockPipeline with --warm-reads: a key a later transaction writes is 
     now.hooks.warm_class_probe_for_test = [p = now_cls](const PathJob& j, uint8_t c) { p->hit(j, c); };
     late.hooks.warm_class_probe_for_test = [p = late_cls](const PathJob& j, uint8_t c) { p->hit(j, c); };
     std::vector<Signer> signers;
-    for (uint64_t i = 1; i <= 2; ++i) signers.emplace_back(i);
+    for (uint64_t i = 1; i <= 3; ++i) signers.emplace_back(i);  // 4 txs in a block are speculated
     std::vector<uint64_t> nonces(signers.size(), 0);
     Contracts contracts{};
     deploy_contracts(now, signers, nonces, contracts, 1);
@@ -2578,8 +2578,6 @@ TEST_CASE("BlockPipeline with --warm-reads: a key a later transaction writes is 
         const auto parent = now.header(number);
         REQUIRE(late.header(number) == parent);
         const auto probe = now.run(block_of(now, parent, {}, txs));
-        INFO("probe " << number << " (parent " << parent.number << "): " << probe.validation_error << " nonces "
-             << nonces[0] << "/" << nonces[1] << "/" << nonces[2]);
         REQUIRE(probe.status == Status::kInvalid);
         REQUIRE(probe.validation_error == "state root mismatch");
         auto block = block_of(now, parent, {}, txs);
