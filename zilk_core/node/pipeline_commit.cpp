@@ -137,6 +137,8 @@ void BlockPipeline::read_commit_phases(Outcome::Micros& us) const noexcept {
     us.rwo_body_us = last_rwo_.body_us.load(std::memory_order_relaxed);
     us.rwo_ws_put = last_rwo_.ws_put.load(std::memory_order_relaxed);
     us.rwo_ws_unlink = last_rwo_.ws_unlink.load(std::memory_order_relaxed);
+    us.warm_late_keys = last_rwo_.warm_late_keys.load(std::memory_order_relaxed);
+    us.warm_late_us = last_rwo_.warm_late_us.load(std::memory_order_relaxed);
 }
 
 // --log-detail (redesign-r2-io.md §1.7.4): the container's own cgroup counters, read

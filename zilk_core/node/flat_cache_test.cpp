@@ -3781,7 +3781,7 @@ TEST_CASE("The VALID line of engine_newPayload carries the serial pass's meter a
     REQUIRE(parts.end() - xt > static_cast<std::ptrdiff_t>(p4.size()));
     CHECK(std::vector<std::string>(xt, xt + static_cast<std::ptrdiff_t>(p4.size())) == p4);
     CHECK(*(xt + static_cast<std::ptrdiff_t>(p4.size())) == "commit");
-    CHECK(*(xt - 1) == "rwo_ws_unlink");
+    CHECK(*(xt - 1) == "warm_late_us");  // --warm-reads' after-reply figures follow rwo_ws_unlink
     for (const auto& k : p4) CHECK(p[k].is_number_unsigned());
     CHECK(p["dbl_n"] == 0);  // --p4-double-read off
     uint64_t rx_n = 0;
@@ -5335,7 +5335,7 @@ TEST_CASE("The VALID line of engine_newPayload carries the re-speculation's figu
                                           "respec_map_us",   "respec_wait_us",   "respec_check_us",  "respec_grace_n",
                                           "respec_grace_claimed", "respec_grace_us", "respec_late_txs",
                                           "respec_late_queued", "respec_late_us"};
-    const auto peak = std::find(parts.begin(), parts.end(), "warm_yield_bypass");  // the last of the warming's
+    const auto peak = std::find(parts.begin(), parts.end(), "warm_wr_mf");  // the last of the warming's (--warm-reads)
     REQUIRE(peak != parts.end());
     REQUIRE(parts.end() - peak > static_cast<std::ptrdiff_t>(respec.size()) + 1);
     CHECK(std::vector<std::string>(std::next(peak), std::next(peak, 1 + static_cast<std::ptrdiff_t>(respec.size()))) == respec);

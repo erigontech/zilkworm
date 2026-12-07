@@ -590,6 +590,16 @@ void usage() {
         "                         off; needs the shared warming and --prefetch-threads > 1). random:\n"
         "                         per block (a hash of its number). VALID line: warm_yield 0/1,\n"
         "                         us.parts warm_yield_us/_jobs/_bypass\n"
+        "  --warm-reads <now|late|random>\n"
+        "                         the speculative warming splits its paths by class: a key the\n"
+        "                         block writes (by any transaction) warms before the reply, a\n"
+        "                         read-only key's path only in the late class. now (the default):\n"
+        "                         both warm before the reply, as always. late: the read-only paths\n"
+        "                         are left in their queue and warmed 32 wide after the reply, before\n"
+        "                         --root-writes-only's after-reply check reads them (needs it).\n"
+        "                         random: per block (a hash of its number). VALID line: warm_reads 0/1 (late or\n"
+        "                         random), us.parts warm_ro_keys/wr_keys/ro_mf/wr_mf, and the previous\n"
+        "                         block's warm_late_keys/us\n"
         "  --early-fold-threads <n>\n"
         "                         the threads the early storage folds run on (default 3)\n"
         "  --rebase-acct <on|off|random>\n"
@@ -1094,6 +1104,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool fold_parts = false, fold_parts_random = false, fold_parts_given = false;  // --fold-parts
     bool fold_warm = false, fold_warm_random = false, fold_warm_given = false;    // --fold-warm
     bool warm_yield = false, warm_yield_random = false;                          // --warm-yield
+    bool warm_reads_late = false, warm_reads_random = false;                     // --warm-reads
     size_t flat_cache_mb = 8192;
     bool flat_cache_mb_given = false;
     bool cache_write_through = false;        // --cache-write-through: rows and nodes in at VALID, not at the commit
@@ -1279,6 +1290,13 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (!k) { std::fprintf(stderr, "--warm-yield: on, off or random\n"); return 2; }
             warm_yield = *k == Knob::On;
             warm_yield_random = *k == Knob::Random;
+        }
+        else if (a == "--warm-reads") {
+            const std::string v = next("--warm-reads");
+            if (v == "now") { warm_reads_late = false; warm_reads_random = false; }
+            else if (v == "late") { warm_reads_late = true; warm_reads_random = false; }
+            else if (v == "random") { warm_reads_late = false; warm_reads_random = true; }
+            else { std::fprintf(stderr, "--warm-reads: now, late or random\n"); return 2; }
         }
         else if (a == "--early-fold-threads") {
             if (!num("--early-fold-threads", early_fold_threads, 0, kMaxThreads)) return 2;
@@ -1873,6 +1891,13 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if ((warm_yield || warm_yield_random) && prefetch_threads <= 1) {
         warn("--warm-yield has no effect with the prefetch off (--prefetch-threads <= 1)");
     }
+    if ((warm_reads_late || warm_reads_random) && prewarm_threads <= 1) {
+        warn("--warm-reads has no effect without a speculative pass (--prewarm-threads above 1)");
+    }
+    if ((warm_reads_late || warm_reads_random) && !root_writes_only) {
+        warn("--warm-reads late warms the read-only paths after the reply, for --root-writes-only's after-reply check; "
+             "without it the prefetch warms those paths before the fold, so the flag has nothing to do");
+    }
     if (!warm_record.empty()) {  // the value caches ride along unless their own flags say where
         if (cache_persist.empty()) cache_persist = warm_record + "/nodes";
         if (flat_cache_persist.empty()) flat_cache_persist = warm_record + "/flat";
@@ -2267,6 +2292,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.chain_warm_random = chain_warm_random;
     pc.chain_warm_min_gas = chain_warm_min_gas;
     pc.chain_warm_chain_gas = chain_warm_chain_gas;
+    pc.warm_reads_late = warm_reads_late;
+    pc.warm_reads_random = warm_reads_random;
     pc.hot_warm = hot_warm;
     pc.hot_warm_bytes = static_cast<uint64_t>(hot_warm_gib * static_cast<double>(1ull << 30));
     pc.hot_warm_top_frac = hot_warm_top_frac;

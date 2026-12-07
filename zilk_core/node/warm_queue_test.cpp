@@ -1087,6 +1087,15 @@ Bytes init_code() {
 //! one other) + the code (2 + 3 + 3 + 2,100 for a cold SLOAD + 2 + 3 + 3 + 20,000 for setting a slot to 1).
 constexpr uint64_t kCreateGas = 55'332;
 constexpr uint64_t kCallGas = 43'256;
+//! A contract that reads the storage slot named by its call data and writes nothing:
+//! PUSH0 CALLDATALOAD DUP1 SLOAD POP STOP, padded to kRuntime's ten bytes (the bytes after STOP never run) so that its
+//! creation costs kCreateGas too. Its cost: 21,000 + 140 for the data + 2 + 3 + 3 + 2,100 for a cold SLOAD + 2 for POP.
+const Bytes kRuntimeRo{0x5f, 0x35, 0x80, 0x54, 0x50, 0x00, 0x50, 0x50, 0x50, 0x50};
+Bytes init_code_ro() {
+    Bytes c{0x60, 0x0a, 0x60, 0x0a, 0x5f, 0x39, 0x60, 0x0a, 0x5f, 0xf3};
+    c += kRuntimeRo;
+    return c;
+}
 
 silkworm::Transaction create_contract(const Signer& from, uint64_t nonce) {
     silkworm::Transaction tx;
@@ -1097,6 +1106,20 @@ silkworm::Transaction create_contract(const Signer& from, uint64_t nonce) {
     tx.max_fee_per_gas = 50'000'000'000ull;
     tx.gas_limit = 100'000;
     tx.set_data(init_code());
+    from.sign(tx);
+    return tx;
+}
+
+//! The creation transaction that deploys the read-only runtime (kRuntimeRo).
+silkworm::Transaction create_contract_ro(const Signer& from, uint64_t nonce) {
+    silkworm::Transaction tx;
+    tx.type = silkworm::TransactionType::kDynamicFee;
+    tx.chain_id = intx::uint256{1337};
+    tx.nonce = nonce;
+    tx.max_priority_fee_per_gas = 1'000'000'000;
+    tx.max_fee_per_gas = 50'000'000'000ull;
+    tx.gas_limit = 100'000;
+    tx.set_data(init_code_ro());
     from.sign(tx);
     return tx;
 }
@@ -1122,6 +1145,38 @@ silkworm::Transaction call_contract(const Signer& from, uint64_t nonce, const ev
 PathJob account_path(const evmc::address& a) {
     return PathJob{evmc::bytes32{}, std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{a.bytes, 20}))};
 }
+
+//! The path of a storage slot of `owner`, as a worker keys it.
+PathJob slot_path(const evmc::address& owner, uint8_t slot) {
+    Bytes key(32, 0);
+    key[31] = slot;
+    return PathJob{account_path(owner).second,
+                   std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{key.data(), key.size()}))};
+}
+
+//! What --warm-reads' class probe saw: the classes each path was warmed in (bit set) and how many paths each class
+//! warmed.
+struct ClassProbe {
+    std::mutex mu;
+    std::map<PathJob, unsigned> mask;  //!< path -> 1 << class
+    std::array<unsigned, 3> n{};       //!< per class: read-only, written, late
+
+    void hit(const PathJob& j, uint8_t c) {
+        std::lock_guard lk{mu};
+        mask[j] |= 1u << c;
+        ++n[c];
+    }
+    bool warmed_as(const PathJob& j, uint8_t c) {
+        std::lock_guard lk{mu};
+        const auto it = mask.find(j);
+        return it != mask.end() && (it->second & (1u << c)) != 0;
+    }
+    void forget() {
+        std::lock_guard lk{mu};
+        mask.clear();
+        n = {};
+    }
+};
 
 //! What the speculative warming did, as BlockPipeline's hook saw it: every path it was about to warm, and a delay in
 //! place of a cold read.
@@ -1177,6 +1232,7 @@ struct Rig {
     BlockPipeline::TestHooks hooks;  // the pipeline points at this: it must outlive the pipeline
     std::unique_ptr<BlockPipeline> pipe;
     unsigned width_asked{0};  //!< the Config::warm_width the pipeline runs at
+    bool async_commit{false};  //!< Config::async_commit; run() joins the commit as the next block's execute does
 
     //! `width` (if not negative): Config::warm_width; otherwise the node's default.
     //! `rounds_asked` (when not 4): Config::pool_prewarm_threads, to ask the reader budget for more than it holds.
@@ -1207,6 +1263,7 @@ struct Rig {
         pc.root_writes_only = rwo;
         if (width >= 0) pc.warm_width = static_cast<unsigned>(width);
         if (tune) tune(pc);
+        async_commit = pc.async_commit;
         width_asked = pc.warm_width;
         pc.test_hooks = &hooks;
         hooks.warm_probe_for_test = [p = probe](const PathJob& j) { p->hit(j); };
@@ -1251,6 +1308,7 @@ struct Rig {
         const auto t0 = Clock::now();
         probe->started = t0;
         auto out = pipe->execute(std::move(copy));
+        if (async_commit) REQUIRE(pipe->sync().has_value());  // the next block's execute joins the commit, as the node's does
         if (took != nullptr) *took = std::chrono::duration_cast<microseconds>(Clock::now() - t0);
         probe->returned.store(true);
         return out;
@@ -2203,7 +2261,8 @@ TEST_CASE("The VALID line carries the warming's figures after the older parts, a
     const std::vector<std::string> warm{"warm_jobs",  "warm_distinct", "warm_done", "warm_threads",
                                         "warm_max",   "warm_mean",     "warm_span", "warm_tail",
                                         "warm_width", "warm_peak",     "warm_yield_us", "warm_yield_jobs",
-                                        "warm_yield_bypass"};
+                                        "warm_yield_bypass", "warm_ro_keys", "warm_wr_keys", "warm_ro_mf",
+                                        "warm_wr_mf"};
     const auto at = std::find(parts.begin(), parts.end(), "warm_jobs");
     REQUIRE(at != parts.end());
     CHECK(std::vector<std::string>(at, at + static_cast<std::ptrdiff_t>(warm.size())) == warm);
@@ -2408,6 +2467,271 @@ TEST_CASE("BlockPipeline with --warm-yield: an INVALID and a SYNCING answer whil
     CHECK(rig.pipe->execute(std::move(lost)).status == Status::kSyncing);
     rig.probe->delay_us.store(0);
     // The next block is answered on the state the last VALID one left.
+    const auto pr = rig.run(make_tx_block(parent, {}, {}, evmc::bytes32{}));
+    CHECK(pr.status == Status::kInvalid);
+    CHECK(pr.validation_error == "state root mismatch");
+}
+
+//! `b`'s receipts, gas and bloom from a real run on `rig`'s state (BhStore::seal's body), so a test needs no gas constants;
+//! the caller finds the state root with a probe run.
+void seal_receipts(Rig& rig, silkworm::Block& b, const silkworm::BlockHeader& parent) {
+    auto rt = rig.db->begin_read();
+    REQUIRE(rt.has_value());
+    auto blob = DirectState::build_blob_from_accounts({}, {}, {});
+    DirectState s{std::span<uint8_t>{blob.data(), blob.size()}};
+    REQUIRE(s.sanitize());
+    DbHostBackend backend{*rig.db, *rt};
+    WitnessRecorder rec;
+    s.attach_host(backend, rec);
+    s.insert_header(parent);
+    auto rules = silkworm::protocol::rule_set_factory(rig.chain);
+    REQUIRE(rules != nullptr);
+    REQUIRE(rules->pre_validate_block_body(b, s) == silkworm::ValidationResult::kOk);
+    silkworm::ExecutionProcessor proc{b, *rules, s, rig.chain};
+    std::vector<silkworm::Receipt> receipts;
+    (void)proc.execute_block(receipts);
+    b.header.gas_used = receipts.empty() ? 0 : receipts.back().cumulative_gas_used;
+    b.header.receipts_root = receipts.empty() ? silkworm::kEmptyRoot
+                                             : silkworm::trie::root_hash(receipts, [](Bytes& to, const silkworm::Receipt& r) {
+                                                   silkworm::rlp::encode(to, r);
+                                               });
+    silkworm::Bloom bloom{};
+    for (const auto& r : receipts) silkworm::join(bloom, r.bloom);
+    b.header.logs_bloom = bloom;
+}
+
+//! The block `parent`, `withdrawals` and `txs`, its receipts sealed by a real run on `rig`.
+silkworm::Block block_of(Rig& rig, const silkworm::BlockHeader& parent,
+                          std::vector<silkworm::Withdrawal> withdrawals, std::vector<silkworm::Transaction> txs) {
+    auto b = make_tx_block(parent, std::move(withdrawals), std::move(txs), evmc::bytes32{});
+    seal_receipts(rig, b, parent);
+    return b;
+}
+
+//! A chain with both the read/write and the read-only contract, on `rig`: `fund` withdrawals, then the two creations. The
+//! read-only contract's slot 9 is read-only until a later transfer to the contract writes its account.
+struct Contracts {
+    evmc::address rw, ro;
+};
+
+void deploy_contracts(Rig& rig, std::vector<Signer>& signers, std::vector<uint64_t>& nonces, Contracts& out,
+                      uint64_t number) {
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < signers.size(); ++i) fund.push_back({i, 1000 + i, signers[i].address, 1'000'000'000});
+    auto parent = rig.header(number);
+    auto fund_probe = rig.run(block_of(rig, parent, fund, {}));
+    REQUIRE(fund_probe.status == Status::kInvalid);
+    REQUIRE(fund_probe.validation_error == "state root mismatch");
+    auto fund_block = block_of(rig, parent, fund, {});
+    fund_block.header.state_root = fund_probe.state_root;
+    REQUIRE(rig.run(fund_block).status == Status::kValid);
+    parent = rig.header(number + 1);
+    out.rw = silkworm::create_address(signers[0].address, nonces[0]);
+    out.ro = silkworm::create_address(signers[0].address, nonces[0] + 1);
+    const std::vector<silkworm::Transaction> creates{create_contract(signers[0], nonces[0]),
+                                                  create_contract_ro(signers[0], nonces[0] + 1)};
+    nonces[0] += 2;
+    const auto create_probe = rig.run(block_of(rig, parent, {}, creates));
+    INFO("creation probe: " << create_probe.validation_error);
+    REQUIRE(create_probe.status == Status::kInvalid);
+    REQUIRE(create_probe.validation_error == "state root mismatch");
+    auto create_block = block_of(rig, parent, {}, creates);
+    create_block.header.state_root = create_probe.state_root;
+    const auto create_out = rig.run(create_block);
+    INFO("creation: " << create_out.validation_error);
+    REQUIRE(create_out.status == Status::kValid);
+}
+
+TEST_CASE("BlockPipeline with --warm-reads: a key a later transaction writes is warmed before the reply, and the late class "
+          "warms after it",
+          "[node][warm][pipeline][warm-reads]") {
+    // The read-only contract: tx 0 (a call) reads the contract's account and slot 9 and writes neither; tx 1 (a transfer to
+    // the contract) writes the account. Both are the same sender's, so one worker runs them in order: the account is first
+    // published as read-only and has to be promoted to the pre-reply class. With late the read-only paths -- the slot --
+    // wait for the after-reply drain, ahead of the --root-writes-only check.
+    Rig now{"wr_now", 4, 0, 2, -1, false, 4, true, /*rwo*/true};
+    Rig late{"wr_late", 4, 0, 2, -1, false, 4, true, /*rwo*/true, [](BlockPipeline::Config& pc) {
+                 pc.warm_reads_late = true;
+             }};
+    Rig async{"wr_async", 4, 0, 2, -1, false, 4, true, /*rwo*/true, [](BlockPipeline::Config& pc) {
+                 pc.warm_reads_late = true;
+                 pc.async_commit = true;
+             }};
+    auto now_cls = std::make_shared<ClassProbe>();
+    auto late_cls = std::make_shared<ClassProbe>();
+    auto async_cls = std::make_shared<ClassProbe>();
+    now.hooks.warm_class_probe_for_test = [p = now_cls](const PathJob& j, uint8_t c) { p->hit(j, c); };
+    late.hooks.warm_class_probe_for_test = [p = late_cls](const PathJob& j, uint8_t c) { p->hit(j, c); };
+    async.hooks.warm_class_probe_for_test = [p = async_cls](const PathJob& j, uint8_t c) { p->hit(j, c); };
+    std::vector<Signer> signers;
+    for (uint64_t i = 1; i <= 3; ++i) signers.emplace_back(i);  // 4 txs in a block are speculated
+    std::vector<uint64_t> nonces(signers.size(), 0);
+    Contracts contracts{};
+    deploy_contracts(now, signers, nonces, contracts, 1);
+    std::vector<uint64_t> nonces_late(signers.size(), 0);
+    Contracts contracts_late{};
+    deploy_contracts(late, signers, nonces_late, contracts_late, 1);
+    CHECK(contracts.ro == contracts_late.ro);
+    std::vector<uint64_t> nonces_async(signers.size(), 0);
+    Contracts contracts_async{};
+    deploy_contracts(async, signers, nonces_async, contracts_async, 1);
+    CHECK(contracts_async.ro == contracts_late.ro);
+    std::vector<evmc::address> universe;
+    for (const auto& s : signers) universe.push_back(s.address);
+    universe.push_back(contracts.rw);
+    universe.push_back(contracts.ro);
+    uint64_t number = 3;
+    uint64_t prev_async_ro = 0;
+    for (int blk = 0; blk < 3; ++blk) {
+        std::vector<silkworm::Transaction> txs;
+        // The call reads slot 9 of the read-only contract; the transfer writes its account.
+        txs.push_back(call_contract(signers[0], nonces[0]++, contracts.ro, 9));
+        txs.push_back(transfer(signers[0], nonces[0]++, contracts.ro, 1));
+        txs.push_back(call_contract(signers[1], nonces[1]++, contracts.rw, static_cast<uint8_t>(blk + 1)));
+        txs.push_back(transfer(signers[2], nonces[2]++, addr(700000 + static_cast<uint64_t>(blk)), 1));
+        const auto parent = now.header(number);
+        REQUIRE(late.header(number) == parent);
+        REQUIRE(async.header(number) == parent);
+        const auto probe = now.run(block_of(now, parent, {}, txs));
+        REQUIRE(probe.status == Status::kInvalid);
+        REQUIRE(probe.validation_error == "state root mismatch");
+        auto block = block_of(now, parent, {}, txs);
+        block.header.state_root = probe.state_root;
+        now_cls->forget();  // the probe run's warms are not the block's
+        late_cls->forget();
+        async_cls->forget();
+        const auto a = now.run(block);
+        const auto b = late.run(block);
+        const auto c = async.run(block);
+        INFO("block " << number << ": " << a.validation_error << " / " << b.validation_error << " / " << c.validation_error);
+        REQUIRE(a.status == Status::kValid);
+        REQUIRE(b.status == Status::kValid);
+        REQUIRE(c.status == Status::kValid);
+        ++number;
+        // The same block, byte for byte, on both arms.
+        CHECK(b.state_root == a.state_root);
+        CHECK(b.witness_bytes == a.witness_bytes);
+        CHECK(now.witness(number) == late.witness(number));
+        CHECK_FALSE(late.witness(number).empty());
+        CHECK(now.state(universe) == late.state(universe));
+        CHECK(now.header(number) == late.header(number));
+        CHECK(b.us.rwo_root_bad == 0);
+        CHECK(b.us.rwo_wit_nodes > 0);  // the after-reply check noted its nodes: the late drain did not take them
+        // The class meter: both classes have paths; the read-only ones are warmed in the late drain.
+        CHECK(a.us.warm_ro_keys > 0);
+        CHECK(a.us.warm_wr_keys > 0);
+        CHECK(a.us.warm_done == a.us.warm_distinct);  // now: every queued path warmed before the reply
+        CHECK_FALSE(a.warm_reads_arm.has_value());
+        CHECK(b.warm_reads_arm == std::optional<bool>{true});
+        CHECK(b.us.warm_late_keys > 0);
+        CHECK(b.us.warm_late_keys == b.us.warm_ro_keys);  // the late drain walked every read-only path
+        CHECK(b.us.warm_done < b.us.warm_distinct);       // the read-only ones were left for it
+        // The contract: its account was published read-only and promoted; the slot stays read-only.
+        CHECK(now_cls->warmed_as(account_path(contracts.ro), 1));
+        CHECK(late_cls->warmed_as(account_path(contracts_late.ro), 1));
+        CHECK(now_cls->warmed_as(slot_path(contracts.ro, 9), 0));
+        CHECK(late_cls->warmed_as(slot_path(contracts_late.ro, 9), 2));
+        CHECK_FALSE(late_cls->warmed_as(slot_path(contracts_late.ro, 9), 0));
+        // The async arm: the reply returns before the commit, so the commit thread drains the read-only queue.
+        CHECK(c.state_root == a.state_root);
+        CHECK(c.witness_bytes == a.witness_bytes);
+        CHECK(async.witness(number) == now.witness(number));
+        CHECK_FALSE(async.witness(number).empty());
+        CHECK(async.state(universe) == now.state(universe));
+        CHECK(async.header(number) == now.header(number));
+        CHECK(c.us.rwo_root_bad == 0);
+        CHECK(c.warm_reads_arm == std::optional<bool>{true});
+        CHECK(c.us.warm_ro_keys > 0);
+        CHECK(c.us.warm_done < c.us.warm_distinct);  // the read-only ones wait for the commit thread
+        CHECK(async_cls->warmed_as(account_path(contracts_async.ro), 1));
+        CHECK(async_cls->warmed_as(slot_path(contracts_async.ro, 9), 2));
+        CHECK_FALSE(async_cls->warmed_as(slot_path(contracts_async.ro, 9), 0));
+        if (blk > 0) {  // this outcome carries the previous block's late drain: the reply preceded it
+            CHECK(c.us.warm_late_keys > 0);
+            CHECK(c.us.warm_late_keys == prev_async_ro);
+        }
+        prev_async_ro = c.us.warm_ro_keys;
+    }
+}
+
+TEST_CASE("BlockPipeline with --warm-reads late and --prefetch-skip-warmed: only paths warmed before the prefetch are left out",
+          "[node][warm][pipeline][prefetch-skip][warm-reads]") {
+    // Without --root-writes-only the prefetch walks every recorded key, read-only ones too: with late they were not warmed
+    // before it, so it must walk them (skipping only the written class's paths).
+    Rig now{"wr_skip_now", 4, 0, 2, -1, /*skip_warmed*/true};
+    Rig late{"wr_skip_late", 4, 0, 2, -1, /*skip_warmed*/true, 4, true, false, [](BlockPipeline::Config& pc) {
+                 pc.warm_reads_late = true;
+             }};
+    std::vector<Signer> signers;
+    for (uint64_t i = 1; i <= 3; ++i) signers.emplace_back(i);
+    std::vector<uint64_t> nonces(signers.size(), 0);
+    Contracts contracts{};
+    deploy_contracts(now, signers, nonces, contracts, 1);
+    std::vector<uint64_t> nonces_late(signers.size(), 0);
+    Contracts contracts_late{};
+    deploy_contracts(late, signers, nonces_late, contracts_late, 1);
+    uint64_t number = 3;
+    size_t now_skipped = 0, late_skipped = 0, ro_keys = 0;
+    for (int blk = 0; blk < 3; ++blk) {
+        std::vector<silkworm::Transaction> txs{call_contract(signers[0], nonces[0]++, contracts.ro, 9),
+                                              transfer(signers[0], nonces[0]++, contracts.ro, 1),
+                                              call_contract(signers[1], nonces[1]++, contracts.rw, 9),
+                                              transfer(signers[2], nonces[2]++, addr(700000 + static_cast<uint64_t>(blk)), 1)};
+        const auto parent = now.header(number);
+        REQUIRE(late.header(number) == parent);
+        const auto probe = now.run(block_of(now, parent, {}, txs));
+        REQUIRE(probe.status == Status::kInvalid);
+        REQUIRE(probe.validation_error == "state root mismatch");
+        auto block = block_of(now, parent, {}, txs);
+        block.header.state_root = probe.state_root;
+        const auto a = now.run(block);
+        const auto b = late.run(block);
+        REQUIRE(a.status == Status::kValid);
+        REQUIRE(b.status == Status::kValid);
+        ++number;
+        CHECK(a.us.pf_skip > 0);              // now: everything the warming walked is skipped
+        CHECK(b.us.pf_skip <= b.us.warm_wr_keys);  // late: only the pre-reply class
+        CHECK(b.us.pf_skip < a.us.pf_skip);       // the read-only paths were walked, not skipped
+        now_skipped += a.us.pf_skip;
+        late_skipped += b.us.pf_skip;
+        ro_keys += b.us.warm_ro_keys;
+    }
+    CHECK(ro_keys > 0);
+    CHECK(now_skipped > late_skipped);
+}
+
+TEST_CASE("BlockPipeline with --warm-reads late: an INVALID and a SYNCING answer while the read-only queue waits never hang",
+          "[node][warm][pipeline][warm-reads][cancel]") {
+    Rig rig{"wr_exit", 8, 0, 2, /*width=*/1, false, 4, true, /*rwo*/true, [](BlockPipeline::Config& pc) {
+                pc.warm_reads_late = true;
+            }};
+    std::vector<Signer> signers;
+    for (uint64_t i = 1; i <= 6; ++i) signers.emplace_back(i);
+    std::vector<uint64_t> nonces(signers.size(), 0);
+    Contracts contracts{};
+    deploy_contracts(rig, signers, nonces, contracts, 1);
+    uint64_t number = 3;
+    rig.probe->delay_us.store(3000);  // the pre-reply (written) warming runs long after the serial pass is done
+    std::vector<silkworm::Transaction> txs;
+    for (int k = 0; k < 24; ++k) {
+        const size_t s = static_cast<size_t>(k) % signers.size();
+        txs.push_back(transfer(signers[s], nonces[s]++, addr(500000 + static_cast<uint64_t>(k)), 1));
+    }
+    txs.push_back(call_contract(signers[0], nonces[0]++, contracts.ro, 9));
+    auto bad = txs;
+    bad.insert(bad.begin(), transfer(signers[0], nonces[0] + 5, addr(7), 1));
+    const auto parent = rig.header(number);
+    const auto t0 = Clock::now();
+    const auto out = rig.run(make_tx_block(parent, {}, bad, evmc::bytes32{}));
+    const auto took = std::chrono::duration_cast<milliseconds>(Clock::now() - t0);
+    CHECK(out.status == Status::kInvalid);
+    CHECK(out.validation_error != "state root mismatch");
+    CHECK(took < milliseconds{2000});  // the read-only queue waited for no one
+    CHECK(out.us.warm_late_keys == 0);  // no after-reply work on a block that was not answered VALID
+    auto lost = make_tx_block(parent, {}, {}, evmc::bytes32{});
+    lost.header.number += 3;
+    CHECK(rig.pipe->execute(std::move(lost)).status == Status::kSyncing);
+    rig.probe->delay_us.store(0);
     const auto pr = rig.run(make_tx_block(parent, {}, {}, evmc::bytes32{}));
     CHECK(pr.status == Status::kInvalid);
     CHECK(pr.validation_error == "state root mismatch");
