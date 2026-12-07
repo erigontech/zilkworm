@@ -1096,7 +1096,6 @@ Bytes init_code_ro() {
     c += kRuntimeRo;
     return c;
 }
-constexpr uint64_t kCallRoGas = 21'000 + 140 + 2 + 3 + 3 + 2'100 + 2;
 
 silkworm::Transaction create_contract(const Signer& from, uint64_t nonce) {
     silkworm::Transaction tx;
@@ -2470,6 +2469,42 @@ TEST_CASE("BlockPipeline with --warm-yield: an INVALID and a SYNCING answer whil
     CHECK(pr.validation_error == "state root mismatch");
 }
 
+//! `b`'s receipts, gas and bloom from a real run on `rig`'s state (BhStore::seal's body), so a test needs no gas constants;
+//! the caller finds the state root with a probe run.
+void seal_receipts(Rig& rig, silkworm::Block& b, const silkworm::BlockHeader& parent) {
+    auto rt = rig.db->begin_read();
+    REQUIRE(rt.has_value());
+    auto blob = DirectState::build_blob_from_accounts({}, {}, {});
+    DirectState s{std::span<uint8_t>{blob.data(), blob.size()}};
+    REQUIRE(s.sanitize());
+    DbHostBackend backend{*rig.db, *rt};
+    WitnessRecorder rec;
+    s.attach_host(backend, rec);
+    s.insert_header(parent);
+    auto rules = silkworm::protocol::rule_set_factory(rig.chain);
+    REQUIRE(rules != nullptr);
+    REQUIRE(rules->pre_validate_block_body(b, s) == silkworm::ValidationResult::kOk);
+    silkworm::ExecutionProcessor proc{b, *rules, s, rig.chain};
+    std::vector<silkworm::Receipt> receipts;
+    (void)proc.execute_block(receipts);
+    b.header.gas_used = receipts.empty() ? 0 : receipts.back().cumulative_gas_used;
+    b.header.receipts_root = receipts.empty() ? silkworm::kEmptyRoot
+                                             : silkworm::trie::root_hash(receipts, [](Bytes& to, const silkworm::Receipt& r) {
+                                                   silkworm::rlp::encode(to, r);
+                                               });
+    silkworm::Bloom bloom{};
+    for (const auto& r : receipts) silkworm::join(bloom, r.bloom);
+    b.header.logs_bloom = bloom;
+}
+
+//! The block `parent`, `withdrawals` and `txs`, its receipts sealed by a real run on `rig`.
+silkworm::Block block_of(Rig& rig, const silkworm::BlockHeader& parent,
+                          std::vector<silkworm::Withdrawal> withdrawals, std::vector<silkworm::Transaction> txs) {
+    auto b = make_tx_block(parent, std::move(withdrawals), std::move(txs), evmc::bytes32{});
+    seal_receipts(rig, b, parent);
+    return b;
+}
+
 //! A chain with both the read/write and the read-only contract, on `rig`: `fund` withdrawals, then the two creations. The
 //! read-only contract's slot 9 is read-only until a later transfer to the contract writes its account.
 struct Contracts {
@@ -2481,19 +2516,26 @@ void deploy_contracts(Rig& rig, std::vector<Signer>& signers, std::vector<uint64
     std::vector<silkworm::Withdrawal> fund;
     for (size_t i = 0; i < signers.size(); ++i) fund.push_back({i, 1000 + i, signers[i].address, 1'000'000'000});
     auto parent = rig.header(number);
-    auto fund_probe = rig.run(make_tx_block(parent, fund, {}, evmc::bytes32{}));
+    auto fund_probe = rig.run(block_of(rig, parent, fund, {}));
     REQUIRE(fund_probe.status == Status::kInvalid);
-    REQUIRE(rig.run(make_tx_block(parent, fund, {}, fund_probe.state_root)).status == Status::kValid);
+    REQUIRE(fund_probe.validation_error == "state root mismatch");
+    auto fund_block = block_of(rig, parent, fund, {});
+    fund_block.header.state_root = fund_probe.state_root;
+    REQUIRE(rig.run(fund_block).status == Status::kValid);
     parent = rig.header(number + 1);
     out.rw = silkworm::create_address(signers[0].address, nonces[0]);
     out.ro = silkworm::create_address(signers[0].address, nonces[0] + 1);
     const std::vector<silkworm::Transaction> creates{create_contract(signers[0], nonces[0]),
                                                   create_contract_ro(signers[0], nonces[0] + 1)};
     nonces[0] += 2;
-    const std::vector<uint64_t> create_gas(creates.size(), kCreateGas);
-    auto create_probe = rig.run(make_tx_block(parent, {}, creates, evmc::bytes32{}, create_gas));
+    const auto create_probe = rig.run(block_of(rig, parent, {}, creates));
+    INFO("creation probe: " << create_probe.validation_error);
     REQUIRE(create_probe.status == Status::kInvalid);
-    const auto create_out = rig.run(make_tx_block(parent, {}, creates, create_probe.state_root, create_gas));
+    REQUIRE(create_probe.validation_error == "state root mismatch");
+    auto create_block = block_of(rig, parent, {}, creates);
+    create_block.header.state_root = create_probe.state_root;
+    const auto create_out = rig.run(create_block);
+    INFO("creation: " << create_out.validation_error);
     REQUIRE(create_out.status == Status::kValid);
 }
 
@@ -2528,20 +2570,17 @@ TEST_CASE("BlockPipeline with --warm-reads: a key a later transaction writes is 
     uint64_t number = 3;
     for (int blk = 0; blk < 3; ++blk) {
         std::vector<silkworm::Transaction> txs;
-        std::vector<uint64_t> gas;
         // The call reads slot 9 of the read-only contract; the transfer writes its account.
         txs.push_back(call_contract(signers[0], nonces[0]++, contracts.ro, 9));
-        gas.push_back(kCallRoGas);
         txs.push_back(transfer(signers[0], nonces[0]++, contracts.ro, 1));
-        gas.push_back(21'000);
         txs.push_back(call_contract(signers[1], nonces[1]++, contracts.rw, static_cast<uint8_t>(blk + 1)));
-        gas.push_back(kCallGas);
         const auto parent = now.header(number);
         REQUIRE(late.header(number) == parent);
-        const auto probe = now.run(make_tx_block(parent, {}, txs, evmc::bytes32{}, gas));
+        const auto probe = now.run(block_of(now, parent, {}, txs));
         REQUIRE(probe.status == Status::kInvalid);
         REQUIRE(probe.validation_error == "state root mismatch");
-        const auto block = make_tx_block(parent, {}, txs, probe.state_root, gas);
+        auto block = block_of(now, parent, {}, txs);
+        block.header.state_root = probe.state_root;
         now_cls->forget();  // the probe run's warms are not the block's
         late_cls->forget();
         const auto a = now.run(block);
@@ -2599,12 +2638,13 @@ TEST_CASE("BlockPipeline with --warm-reads late and --prefetch-skip-warmed: only
         std::vector<silkworm::Transaction> txs{call_contract(signers[0], nonces[0]++, contracts.ro, 9),
                                               transfer(signers[0], nonces[0]++, contracts.ro, 1),
                                               call_contract(signers[1], nonces[1]++, contracts.rw, 9)};
-        const std::vector<uint64_t> gas{kCallRoGas, 21'000, kCallGas};
         const auto parent = now.header(number);
         REQUIRE(late.header(number) == parent);
-        const auto probe = now.run(make_tx_block(parent, {}, txs, evmc::bytes32{}, gas));
+        const auto probe = now.run(block_of(now, parent, {}, txs));
         REQUIRE(probe.status == Status::kInvalid);
-        const auto block = make_tx_block(parent, {}, txs, probe.state_root, gas);
+        REQUIRE(probe.validation_error == "state root mismatch");
+        auto block = block_of(now, parent, {}, txs);
+        block.header.state_root = probe.state_root;
         const auto a = now.run(block);
         const auto b = late.run(block);
         REQUIRE(a.status == Status::kValid);
