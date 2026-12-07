@@ -36,6 +36,7 @@ inline constexpr uint64_t kScoutSalt = 0x61c8864680b583ebull;
 inline constexpr uint64_t kCodeReadaheadSalt = 0x6c6f3b1d9a0e4f27ull;
 inline constexpr uint64_t kOvercapChainsSalt = 0x51ed270b9c4f8a63ull;
 inline constexpr uint64_t kWarmYieldSalt = 0x1b8735931b873593ull;
+inline constexpr uint64_t kChainWarmSalt = 0x2f4a7c15d3e9b861ull;
 
 //! --respec-late-sweep random: the block's arm (1 = sweep kept going).
 inline bool late_sweep_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kLateSweepSalt) & 1) != 0; }
@@ -68,6 +69,10 @@ inline bool overcap_chains_arm(uint64_t block_number) noexcept {
 //! --warm-yield random: the block's arm (1 = the warming yields the drive to the prefetch).
 inline bool warm_yield_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kWarmYieldSalt) & 1) != 0;
+}
+//! --chain-warm random: the block's arm (1 = later txs of heavy chains run warm-only).
+inline bool chain_warm_arm(uint64_t block_number) noexcept {
+    return (splitmix64(block_number ^ kChainWarmSalt) & 1) != 0;
 }
 //! --spec-race-serial random: the block's arm (1 = the pass races).
 inline bool serial_race_arm(uint64_t block_number) noexcept {

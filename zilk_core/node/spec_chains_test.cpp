@@ -861,6 +861,10 @@ struct Probe {
     std::atomic<bool> threw{false};
     std::atomic<size_t> slow_at{SIZE_MAX};  //!< the hook holds this transaction this long before going on
     std::atomic<int> slow_us{0};            //!< (a worker's kRunning mark, for the serial pass to wait under)
+    std::array<std::atomic<int>, kMax> warm{}, warm_done{};  //!< --chain-warm: warm-only runs begun / ended per index
+    std::atomic<uint64_t> warm_late{0};      //!< warm hook calls after execute() returned
+    std::atomic<int> warm_delay_us{0};       //!< each warm-only run waits this long before it runs
+    std::function<void(size_t)> on_warm_done;  //!< called after each warm-only run, on its thread
     std::mutex mu;
     std::set<std::string> cold;
 
@@ -870,6 +874,11 @@ struct Probe {
             thread[i].store(0);
             seq[i].store(-1);
         }
+        for (size_t i = 0; i < std::min(n, kMax); ++i) {
+            warm[i].store(0);
+            warm_done[i].store(0);
+        }
+        warm_late.store(0);
         next_seq.store(0);
         late.store(0);
         returned.store(false);
@@ -896,6 +905,12 @@ struct Probe {
             us += static_cast<int>((salt.load() * 2654435761u + i * 40503u) % static_cast<uint64_t>(jitter + 1));
         }
         if (us > 0) std::this_thread::sleep_for(microseconds{us});
+    }
+    void warmed(size_t i, bool done) {
+        if (returned.load()) warm_late.fetch_add(1);
+        if (i < kMax) (done ? warm_done : warm)[i].fetch_add(1);
+        if (done && on_warm_done) on_warm_done(i);
+        if (!done && warm_delay_us.load() > 0) std::this_thread::sleep_for(microseconds{warm_delay_us.load()});
     }
     void read(unsigned kind, const evmc::address& a, const evmc::bytes32& k) {
         reads.fetch_add(1);
@@ -942,6 +957,10 @@ struct RigOptions {
     bool overcap{false};             //!< Config::overcap_chains
     bool overcap_random{false};      //!< Config::overcap_chains_random
     uint64_t base_gas_limit{0};      //!< block 1's gas limit (0: base_header's 30,000,000)
+    bool chain_warm{false};          //!< Config::chain_warm
+    bool chain_warm_random{false};   //!< Config::chain_warm_random
+    uint64_t chain_warm_min_gas{50'000}, chain_warm_chain_gas{200'000};  //!< test-sized thresholds
+    size_t flat_cache_bytes{0};      //!< Config::flat_cache_bytes (0: off)
 };
 
 //! A pipeline as the node runs it (speculative workers with reuse and deltas), over a database that holds block 1.
@@ -991,9 +1010,15 @@ struct Rig {
         pc.spec_race_serial_random = o.race_serial_random;
         pc.overcap_chains = o.overcap;
         pc.overcap_chains_random = o.overcap_random;
+        pc.chain_warm = o.chain_warm;
+        pc.chain_warm_random = o.chain_warm_random;
+        pc.chain_warm_min_gas = o.chain_warm_min_gas;
+        pc.chain_warm_chain_gas = o.chain_warm_chain_gas;
+        pc.flat_cache_bytes = o.flat_cache_bytes;
         pc.ancestor_cache = o.ancestor_cache;
         pc.test_hooks = &hooks;
         hooks.spec_run_probe_for_test = [p = probe](size_t i) { p->ran(i); };
+        hooks.chain_warm_probe_for_test = [p = probe](size_t i, bool done) { p->warmed(i, done); };
         if (o.read_probe) {
             hooks.spec_read_probe_for_test = [p = probe](unsigned kind, const evmc::address& a, const evmc::bytes32& k) {
                 p->read(kind, a, k);
@@ -2827,4 +2852,262 @@ TEST_CASE("BlockPipeline: --spec-race-serial: a worker that throws mid-chain whi
         CHECK(outs[1].reuse_applied + outs[1].us.spec_exec_missing == txs.size());
         for (auto& r : rigs.rigs) CHECK(r->probe->threw.load());
     }
+}
+
+TEST_CASE("chain_warm_plan: later txs of heavy chains only, claimable and left out alike; the arm is even and its own",
+          "[node][spec][warm]") {
+    std::vector<silkworm::Transaction> txs;
+    auto add = [&](uint64_t from, uint64_t gas) { txs.push_back(make_tx(acct(from), 0, acct(1), 1, gas)); };
+    add(1, 21'000), add(1, 2'000'000), add(1, 2'000'000);       // 0-2 X: sum 4.021M: pos 1, 2
+    add(2, 2'000'000), add(2, 500'000), add(2, 2'000'000);      // 3-5 Y: a later tx under the min
+    add(3, 10'000'000);                                         // 6 Z: one tx
+    add(4, 1'000'000), add(4, 1'000'000), add(4, 1'000'000);    // 7-9 W: sum under the chain's
+    add(5, 20'000'000), add(5, 20'000'000);                     // 10-11 V: over the cap
+    add(6, 2'000'000), add(6, 2'000'000), add(6, 2'000'000);    // 12-14 U: pos 1 has an authorization
+    txs[13].authorizations.emplace_back();
+    auto plan_of = [&](bool admit) {
+        auto p = std::make_unique<SpecChains>(30'000'000, admit);
+        for (size_t i = 0; i < txs.size(); ++i) p->add(i, *txs[i].sender(), txs[i].gas_limit);
+        p->seal();
+        return p;
+    };
+    const auto left = plan_of(false);
+    // claim order Z U Y X W, then left-out V
+    CHECK(chain_warm_plan(*left, txs, 1'000'000, 4'000'000) == std::vector<size_t>{14, 1, 2, 11});
+    CHECK(chain_warm_plan(*left, txs, 0, 0) == std::vector<size_t>{14, 4, 5, 1, 2, 8, 9, 11});
+    CHECK(chain_warm_plan(*left, txs, 2'000'001, 0) == std::vector<size_t>{11});  // only V's 20M later tx
+    // admitted over the cap: V is charged the cap, first in claim order
+    const auto admitted = plan_of(true);
+    CHECK(chain_warm_plan(*admitted, txs, 1'000'000, 4'000'000) == std::vector<size_t>{11, 14, 1, 2});
+    // the arm: even, by the number alone, independent of --overcap-chains'
+    constexpr size_t kBlocks = 10'000;
+    size_t cell[2][2] = {};
+    for (uint64_t n = 24'000'000; n < 24'000'000 + kBlocks; ++n) {
+        CHECK(chain_warm_arm(n) == chain_warm_arm(n));
+        ++cell[overcap_chains_arm(n) ? 1 : 0][chain_warm_arm(n) ? 1 : 0];
+    }
+    for (const auto& row : cell) {
+        for (const size_t k : row) {
+            CHECK(k > kBlocks / 4 * 95 / 100);
+            CHECK(k < kBlocks / 4 * 105 / 100);
+        }
+    }
+}
+
+namespace {
+
+//! The pre-block values of `accounts` and of `contract`'s slots 1..12, as the database has them at the head.
+struct PreState {
+    std::map<evmc::address, std::optional<AccountRow>> accounts;
+    std::map<uint8_t, std::optional<evmc::bytes32>> slots;
+    evmc::address contract{};
+};
+PreState pre_state(const HostDb& db, const std::vector<evmc::address>& accounts, const evmc::address& contract) {
+    PreState p;
+    p.contract = contract;
+    auto rt = db.begin_read();
+    REQUIRE(rt.has_value());
+    for (const auto& a : accounts) p.accounts[a] = db.get_account(*rt, a);
+    for (uint8_t s = 1; s <= 12; ++s) p.slots[s] = db.get_storage(*rt, contract, word(s), /*touch=*/false);
+    return p;
+}
+
+//! Every entry the flat cache answers for these keys equals the pre-block value: `checked` entries looked at, `bad` that differ.
+void check_cache(FlatCache& cache, const PreState& p, std::atomic<uint64_t>& checked, std::atomic<uint64_t>& bad) {
+    const auto r = cache.reader();
+    for (const auto& [a, want] : p.accounts) {
+        AccountRow row;
+        switch (r.account(a, row)) {
+            case FlatCache::Hit::kPresent: checked.fetch_add(1); if (!want || !(row == *want)) bad.fetch_add(1); break;
+            case FlatCache::Hit::kAbsent: checked.fetch_add(1); if (want) bad.fetch_add(1); break;
+            case FlatCache::Hit::kMiss: break;
+        }
+    }
+    for (const auto& [s, want] : p.slots) {
+        evmc::bytes32 v{};
+        switch (r.storage(p.contract, word(s), v)) {
+            case FlatCache::Hit::kPresent: checked.fetch_add(1); if (!want || v != *want) bad.fetch_add(1); break;
+            case FlatCache::Hit::kAbsent: checked.fetch_add(1); if (want) bad.fetch_add(1); break;
+            case FlatCache::Hit::kMiss: break;
+        }
+    }
+}
+
+}  // namespace
+
+TEST_CASE("BlockPipeline: --chain-warm runs a heavy chain's later txs warm-only: nothing published, the cache holds only "
+          "pre-block values, and the block is the one without it",
+          "[node][spec][pipeline][warm][cache]") {
+    // Four workers. X's four calls (60,000 declared each, 240,000 together) are the one qualifying chain; A and B send one
+    // transfer each, so a task is idle from the start. Every real run waits 20 ms first; the warm-only runs do not, so they
+    // run before X's worker reaches their txs. X's calls go in pairs on a fresh slot: the second reads what the first set,
+    // which its warm run (pre-block state, nonce patched) does not see and writes itself, in its own state only.
+    Rigs rigs;
+    const RigOptions base{.workers = 4, .reuse = 2, .flat_cache_bytes = 8u << 20};
+    rigs.add("warm_off", base);
+    RigOptions on = base;
+    on.chain_warm = true;
+    rigs.add("warm_on", on);
+    RigOptions rnd = base;
+    rnd.chain_warm_random = true;
+    rigs.add("warm_random", rnd);
+    const evmc::address X = acct(1100), A = acct(1101), B = acct(1102);
+    const evmc::address contract = silkworm::create_address(X, 0);
+    rigs.universe = {X, A, B, acct(7), contract};
+    rigs.fund({X, A, B});
+    {
+        const auto parent = rigs.rigs[0]->header(rigs.number);
+        const auto creation = [&](const evmc::bytes32& root) {
+            return make_block_using(parent, {create_tx(X, 0)}, {kCreateGas}, root);
+        };
+        const auto probe = rigs.rigs[0]->run(creation(evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        for (auto& r : rigs.rigs) REQUIRE(r->run(creation(probe.state_root)).status == Status::kValid);
+        ++rigs.number;
+    }
+    std::atomic<uint64_t> checked{0}, bad{0};
+    for (auto& r : rigs.rigs) r->probe->run_delay_us.store(20'000);
+    auto bal_of = [](Rig& r, uint64_t n) {
+        auto rt = r.db->begin_read();
+        REQUIRE(rt.has_value());
+        return r.db->get_bal(*rt, n);
+    };
+    auto storage = [&](Rig& r) {
+        const auto p = pre_state(*r.db, {}, contract);
+        std::string s;
+        for (const auto& [k, v] : p.slots) s += v ? silkworm::to_hex(ByteView{v->bytes, 32}) + ";" : "none;";
+        return s;
+    };
+    uint64_t nonce = 1;
+    size_t random_on = 0, random_off = 0;
+    for (int round = 0; round < 6; ++round) {
+        const auto s1 = static_cast<uint8_t>(1 + 2 * round), s2 = static_cast<uint8_t>(2 + 2 * round);
+        const uint64_t fresh = 9700 + static_cast<uint64_t>(round) * 10;
+        const std::vector<silkworm::Transaction> txs{
+            call_tx(X, nonce, contract, s1),                         // 0: X pos 0, sets s1
+            make_tx(A, static_cast<uint64_t>(round), acct(fresh)),   // 1
+            call_tx(X, nonce + 1, contract, s1),                     // 2: X pos 1, reads s1 = 1 (warm run: 0)
+            make_tx(B, static_cast<uint64_t>(round), acct(fresh + 1)),  // 3
+            call_tx(X, nonce + 2, contract, s2),                     // 4: X pos 2
+            call_tx(X, nonce + 3, contract, s2),                     // 5: X pos 3
+        };
+        const std::vector<uint64_t> used{kSetGas, 21'000, kRepeatGas, 21'000, kSetGas, kRepeatGas};
+        nonce += 4;
+        // Odd rounds: X's real worker fails at index 2, so 2, 4, 5 get no capture; a warm run that published one would show.
+        const bool fail = round % 2 == 1;
+        for (auto& r : rigs.rigs) r->probe->throw_at.store(fail ? 2 : SIZE_MAX);
+        const PreState pre = pre_state(*rigs.rigs[0]->db, rigs.universe, contract);
+        for (auto& r : rigs.rigs) {
+            r->probe->on_warm_done = [&cache = r->pipe->flat_cache(), &pre, &checked, &bad](size_t) {
+                check_cache(cache, pre, checked, bad);
+            };
+        }
+        const auto parent = rigs.rigs[0]->header(rigs.number);
+        const auto probe = rigs.rigs[0]->run(make_block_using(parent, txs, used, evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        const auto block = make_block_using(parent, txs, used, probe.state_root);
+        std::vector<BlockPipeline::Outcome> outs;
+        for (auto& r : rigs.rigs) outs.push_back(r->run(block));
+        for (auto& r : rigs.rigs) r->probe->on_warm_done = nullptr;
+        ++rigs.number;
+        const uint64_t number = rigs.number;
+        INFO("round " << round << ", block " << number);
+        for (size_t k = 0; k < outs.size(); ++k) {
+            INFO("rig " << k);
+            REQUIRE(outs[k].status == Status::kValid);
+            CHECK_FALSE(outs[k].reuse_fallback);
+            // the capture table is the off rig's
+            CHECK(outs[k].reuse_ready == outs[0].reuse_ready);
+            CHECK(outs[k].reuse_valid == outs[0].reuse_valid);
+            CHECK(outs[k].reuse_conflict == outs[0].reuse_conflict);
+            CHECK(outs[k].reuse_applied == outs[0].reuse_applied);
+            CHECK(outs[k].us.spec_exec_missing == outs[0].us.spec_exec_missing);
+            CHECK(outs[k].reuse_ready == (fail ? 3u : 6u));
+            // the block is the off rig's
+            CHECK(outs[k].state_root == outs[0].state_root);
+            CHECK(outs[k].witness_bytes == outs[0].witness_bytes);
+            CHECK(rigs.rigs[k]->witness(number) == rigs.rigs[0]->witness(number));
+            CHECK(rigs.rigs[k]->state(rigs.universe) == rigs.rigs[0]->state(rigs.universe));
+            CHECK(storage(*rigs.rigs[k]) == storage(*rigs.rigs[0]));
+            CHECK(rigs.rigs[k]->header(number) == rigs.rigs[0]->header(number));
+            CHECK(bal_of(*rigs.rigs[k], number) == bal_of(*rigs.rigs[0], number));
+        }
+        const bool arm = chain_warm_arm(number);
+        ++(arm ? random_on : random_off);
+        CHECK_FALSE(outs[0].chain_warm_arm.has_value());
+        CHECK(outs[0].us.chain_warm_txs == 0);
+        CHECK(outs[1].chain_warm_arm == std::optional<bool>{true});
+        CHECK(outs[2].chain_warm_arm == std::optional<bool>{arm});
+        for (size_t k = 1; k < outs.size(); ++k) {
+            INFO("rig " << k);
+            const bool warm = k == 1 || arm;
+            const auto& p = *rigs.rigs[k]->probe;
+            CHECK(outs[k].us.chain_warm_txs == (warm ? 3u : 0u));
+            if (warm) CHECK(outs[k].us.chain_warm_reads > 0);
+            for (size_t i = 0; i < txs.size(); ++i) {
+                INFO("tx " << i);
+                const int want = warm && (i == 2 || i == 4 || i == 5) ? 1 : 0;
+                CHECK(p.warm[i].load() == want);
+                CHECK(p.warm_done[i].load() == want);
+            }
+            CHECK(p.warm_late.load() == 0);
+        }
+    }
+    CHECK(random_on > 0);
+    CHECK(random_off > 0);
+    INFO(checked.load() << " cache entries checked");
+    CHECK(checked.load() > 0);
+    CHECK(bad.load() == 0);
+}
+
+TEST_CASE("BlockPipeline: --chain-warm: a block answered INVALID with warm-only runs in flight leaves none running and "
+          "waits for none past the one in hand",
+          "[node][spec][pipeline][warm][cancel]") {
+    // Two workers: one takes X's eight transfers (60,000 declared each: seven warm jobs), the other A's one, then has no
+    // chain left and takes the warm jobs one at a time, each held 30 ms before it runs. X's last real run is held 20 ms so
+    // the barrier waits while the first warm run begins. No reuse (no published capture skips a job), no ancestor cache: the
+    // run that executed the block answers it, with no second run.
+    Rigs rigs;
+    RigOptions o{.workers = 2, .reuse = 0, .witness = false, .ancestor_cache = false};
+    o.chain_warm = true;
+    rigs.add("warm_invalid", o);
+    const evmc::address X = acct(1200), A = acct(1201);
+    rigs.universe = {X, A};
+    rigs.fund({X, A});
+    Rig& rig = *rigs.rigs[0];
+    rig.probe->warm_delay_us.store(30'000);
+    rig.probe->slow_at.store(7);
+    rig.probe->slow_us.store(20'000);
+    std::vector<silkworm::Transaction> txs;
+    for (uint64_t k = 0; k < 8; ++k) txs.push_back(make_tx(X, k, acct(9900 + k), 1, 60'000));
+    txs.push_back(make_tx(A, 0, acct(9910)));
+    auto sum = [](const auto& a) {
+        int n = 0;
+        for (const auto& v : a) n += v.load();
+        return n;
+    };
+    // late: a wrong root, answered after the fold (the launcher's join stops the warm runs)
+    const auto parent = rig.header(rigs.number);
+    const auto wrong = rig.run(make_block(parent, {}, txs, evmc::bytes32{}));
+    REQUIRE(wrong.status == Status::kInvalid);
+    REQUIRE(wrong.validation_error == "state root mismatch");
+    CHECK(rig.probe->warm_late.load() == 0);
+    CHECK(sum(rig.probe->warm) >= 1);
+    CHECK(sum(rig.probe->warm) < 7);
+    CHECK(sum(rig.probe->warm_done) <= sum(rig.probe->warm));
+    CHECK(wrong.us.chain_warm_txs == static_cast<uint32_t>(sum(rig.probe->warm_done)));
+    // early: a header that lies about its gas, refused by the serial pass (the pass's destructor stops them)
+    auto lying = make_block(parent, {}, txs, evmc::bytes32{});
+    lying.header.gas_used = 1'000;
+    const auto early = rig.run(lying);
+    REQUIRE(early.status == Status::kInvalid);
+    CHECK(rig.probe->warm_late.load() == 0);
+    CHECK(sum(rig.probe->warm) < 7);
+    // nothing left behind: the next block is valid
+    rig.probe->warm_delay_us.store(0);
+    rig.probe->slow_at.store(SIZE_MAX);
+    const auto outs = rigs.run_valid({}, txs);
+    CHECK(outs[0].us.chain_warm_txs <= 7);
+    std::this_thread::sleep_for(milliseconds{50});
+    CHECK(rig.probe->warm_late.load() == 0);
 }

@@ -93,6 +93,8 @@ class BlockPipeline {
         //! Called with the index of each transaction a speculative worker is about to run, on the thread that
         //! runs it. A test makes it slow to stand in for what the transaction costs, and counts what ran.
         std::function<void(size_t)> spec_run_probe_for_test;
+        //! --chain-warm: called on a warm-only run's thread with its tx index, before it runs (false) and after (true).
+        std::function<void(size_t, bool)> chain_warm_probe_for_test;
         //! Called by a speculative worker before every read its state sends to the database -- (0: an account,
         //! 1: a slot, 2: code; the address, and the slot or the code hash) -- and by nothing else (not the serial pass, not
         //! the pool's rounds). A test or a harness makes it slow to stand in for a cold read (a drive in a slow state). It
@@ -592,6 +594,12 @@ class BlockPipeline {
         //! on one fresh worker, which stops the chain once its gas used passes the cap (a valid block never trips it).
         //! Random: per block, VALID line `overcap`, meters us.parts overcap_{chains,txs_run}.
         bool overcap_chains{false}, overcap_chains_random{false};
+        //! --chain-warm: each later tx (pos >= 1) of a chain whose later txs each declare >= chain_warm_min_gas and whose
+        //! gas limits sum >= chain_warm_chain_gas also runs warm-only on an idle worker: pre-block state, sender nonce set
+        //! to the tx's, balance raised to the tx's max cost if short; no capture, only cache fills read from the db.
+        //! Random: per block, VALID line `chain_warm`, meters us.parts chain_warm_{txs,reads,us}.
+        bool chain_warm{false}, chain_warm_random{false};
+        uint64_t chain_warm_min_gas{1'000'000}, chain_warm_chain_gas{8'000'000};
     };
 
     BlockPipeline(HostDb& db, Config cfg);

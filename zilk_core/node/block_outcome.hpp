@@ -110,6 +110,8 @@ struct Outcome {
         uint32_t spec_left_out_over_cap{0}, spec_left_out_unclaimed{0};
         //! --overcap-chains: the chains admitted with their declared gas over the cap, and the transactions of them the pass ran.
         uint32_t overcap_chains{0}, overcap_txs_run{0};
+        //! --chain-warm: warm-only runs started, their reads that reached mdbx (the cache fills), their summed wall (us).
+        uint32_t chain_warm_txs{0}, chain_warm_reads{0}, chain_warm_us{0};
         //! The pass's tail: when half and nine tenths of the captures had published (spec_t50_us/spec_t90_us).
         uint32_t spec_t50_us{0}, spec_t90_us{0};
         //! What the pass had to work through, its tail, the misses and the race's waits
@@ -458,6 +460,8 @@ struct Outcome {
     std::optional<bool> code_ra_arm;
     //! The block's --overcap-chains arm when the flag is on or random and the block was speculated; unset otherwise.
     std::optional<bool> overcap_arm;
+    //! The block's --chain-warm arm when the flag is on or random and the block was speculated; unset otherwise.
+    std::optional<bool> chain_warm_arm;
     //! --spec-race-serial on this block: races begun, won by the pass / the worker, ties (pass's run used, worker done
     //! before the cancel), worker runs dropped, the pass's run time in races it won or tied / lost (us).
     struct SerialRace {

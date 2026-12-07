@@ -147,6 +147,31 @@ inline bool job_gas_used_for(const BlockPipeline::Config& c, uint64_t number) no
     return c.respec_job_gas_random ? job_gas_used_arm(number) : c.respec_job_gas_used;
 }
 
+//! --chain-warm's jobs: pos >= 1 of each chain (claimable or left out over the cap) with >= 2 txs, every pos >= 1 declaring
+//! >= min_gas and the chain's own gas limits summing >= chain_gas; in claim order, then left-out order, pos ascending.
+//! A tx with authorizations is skipped (the watched run takes none).
+inline std::vector<size_t> chain_warm_plan(const SpecChains& plan, std::span<const silkworm::Transaction> txs,
+                                           uint64_t min_gas, uint64_t chain_gas) {
+    std::vector<size_t> jobs;
+    auto add = [&](const SpecChains::Chain& c) {
+        const auto idx = plan.indices(c);
+        if (idx.size() < 2) return;
+        uint64_t sum = 0;
+        for (size_t k = 0; k < idx.size(); ++k) {
+            const uint64_t g = txs[idx[k]].gas_limit;
+            if (k >= 1 && g < min_gas) return;
+            sum = g > UINT64_MAX - sum ? UINT64_MAX : sum + g;
+        }
+        if (sum < chain_gas) return;
+        for (size_t k = 1; k < idx.size(); ++k) {
+            if (txs[idx[k]].authorizations.empty()) jobs.push_back(idx[k]);
+        }
+    };
+    for (const auto& c : plan.in_claim_order()) add(c);
+    for (const auto& c : plan.over_cap()) add(c);
+    return jobs;
+}
+
 //! --spec-scout auto's state: the EWMA of us per fault, the arm, and blocks since the arm last changed.
 struct ScoutAuto {
     static constexpr uint32_t kDwell = 32;  //!< blocks each state is held at least
@@ -236,6 +261,7 @@ struct SpecPass {
         }
         if (prewarm_launcher->joinable()) {
             spec_cancel.store(true);
+            chain_warm_stop.store(1, std::memory_order_relaxed);
             if (warm_queue) warm_queue->wake();  // threads waiting for paths stop too
             prewarm_launcher->join();
         }
@@ -267,6 +293,7 @@ struct SpecPass {
     //! Joins the workers' launcher when it is still running: the fold does this before its own prefetch;
     //! the dtor does it on every other way out, after telling the workers to stop.
     void join_launcher() {
+        chain_warm_stop.store(1, std::memory_order_relaxed);  // a warm-only run is moot past the serial pass
         if (prewarm_launcher->joinable()) prewarm_launcher->join();
     }
 
@@ -355,12 +382,19 @@ struct SpecPass {
     std::vector<uint8_t> scout_pool_warm;
     //! Scout runs, of them discarded, queued keys the chain's real run read, the runs' wall (ns).
     std::atomic<uint64_t> scout_runs{0}, scout_discard{0}, scout_hit{0}, scout_ns{0};
+    //! --chain-warm: the txs to run warm-only (set in launch, read-only after), the next to take, the stop the runs watch
+    //! (1: abort, evmone::AbortWatch), and runs started / their mdbx reads / their wall (ns).
+    std::vector<size_t> chain_warm_jobs;
+    std::atomic<size_t> chain_warm_next{0};
+    std::atomic<uint8_t> chain_warm_stop{0};
+    std::atomic<uint64_t> chain_warm_runs{0}, chain_warm_reads{0}, chain_warm_ns{0};
     bool settled_{false};  //!< both joins done before a hand-over: the destructor has nothing to do (see settle)
 
     // The pass's own code (spec_pass.cpp): the workers, the warming, the re-speculation's threads.
   private:
     bool launch_respec(silkworm::RespecRun& run);
     void worker(unsigned t);
+    void chain_warm(const HostDb::Txn& txn);
 };
 
 }  // namespace zilkworm::host

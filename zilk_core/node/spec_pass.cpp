@@ -180,13 +180,14 @@ void SpecPass::worker(unsigned t) {
     // Whether this task runs transactions: the first `claimers` do; the rest only warm.
     const bool runs = t < claimers;
     if (!runs) {
-        // Nothing to run (a worker given no transaction, or a task with no chains left to claim). With a
-        // queue engaged it warms like any worker that is done; without one there was nothing to speculate,
-        // and it has nothing to do.
-        if (!shared_warm) return;
+        // Nothing to run (a worker given no transaction, or a task with no chains left to claim): the warm-only
+        // runs first (--chain-warm), then, with a queue engaged, it warms like any worker that is done.
+        if (!shared_warm && chain_warm_jobs.empty()) return;
         try {
             auto rt = overlay ? db.begin_read_overlay() : db.begin_read();
             if (!rt) return;
+            chain_warm(*rt);
+            if (!shared_warm) return;
             spec_warmed.fetch_add(warm_queue->drain(warm_on(*rt), &wslot.warm,
                                                 cfg.log_detail ? &k_warm : nullptr));
         } catch (...) {
@@ -571,11 +572,65 @@ void SpecPass::worker(unsigned t) {
             if (spec_cancel.load(std::memory_order_relaxed)) return;
             publish_new();
             publishing.fire();
+            chain_warm(*rt);  // no chain is left for this worker: nothing real waits on it
             spec_warmed.fetch_add(warm_queue->drain(warm_on(*rt), &wslot.warm,
                                                 cfg.log_detail ? &k_warm : nullptr));
         } catch (...) {
             // Speculation only; nothing to recover.
         }
+    }
+}
+
+// Safety (--chain-warm): proc has no capture set (no TxCapture written) and nothing here touches reuse_table but two
+// reads, spec_jobs or warm_queue; st, rec and proc are this run's own; the backend's interface is const and its only
+// shared writes are flat-cache fills of what db_ returned at this snapshot (host_backend_db.hpp get_account/get_storage/
+// get_code). Callers: a task with no chain left to claim, so no real run waits for this one.
+void SpecPass::chain_warm(const HostDb::Txn& txn) {
+    if (chain_warm_jobs.empty()) return;
+    const BlockPipeline::TestHooks* const th = cfg.test_hooks;
+    auto stop = [&] {
+        return spec_cancel.load(std::memory_order_relaxed) || chain_warm_stop.load(std::memory_order_relaxed) != 0;
+    };
+    auto rs = silkworm::protocol::rule_set_factory(*cfg.chain);
+    if (!rs) return;
+    for (;;) {
+        if (stop()) return;
+        const size_t j = chain_warm_next.fetch_add(1, std::memory_order_relaxed);
+        if (j >= chain_warm_jobs.size()) return;
+        const size_t i = chain_warm_jobs[j];
+        // Moot: the real run has published, or the serial pass is past i.
+        if (reuse_table && (reuse_table->capture_state(i) == silkworm::ReuseTable::CaptureState::kPublished ||
+                            reuse_table->serial_cursor() > i)) {
+            continue;
+        }
+        if (th && th->chain_warm_probe_for_test) th->chain_warm_probe_for_test(i, false);
+        if (stop()) return;
+        const auto t0 = clock::now();
+        chain_warm_runs.fetch_add(1, std::memory_order_relaxed);
+        DbHostBackend be{db, txn};
+        be.set_flat_cache(flat_reader);
+        std::vector<uint8_t> blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
+        ::zilkworm::DirectState st{std::span<uint8_t>{blob.data(), blob.size()}};
+        if (!st.sanitize()) return;
+        WitnessRecorder rec;
+        st.attach_host(be, rec);
+        st.insert_block_hashes(anc_set->hashes);
+        silkworm::ExecutionProcessor proc{block, *rs, st, *cfg.chain};
+        const auto& txn_i = block.transactions[i];
+        const evmc::address sender = *txn_i.sender();
+        // The patch, in st only: nonce = the tx's (the CREATE address), balance >= its max cost (no wrap in transition).
+        intx::uint256 need = intx::uint256{txn_i.gas_limit} * txn_i.max_fee_per_gas + txn_i.value;
+        if (txn_i.type == silkworm::TransactionType::kBlob) {
+            need += intx::uint256{txn_i.total_blob_gas()} * txn_i.max_fee_per_blob_gas;
+        }
+        if (st.get_balance(sender) < need) st.set_balance(sender, need);
+        st.set_nonce(sender, txn_i.nonce);
+        silkworm::Receipt r;
+        (void)proc.execute_transaction_watched(txn_i, r, &chain_warm_stop, 1);
+        const auto& rd = be.read_stats();
+        chain_warm_reads.fetch_add(rd.accounts + rd.slots + rd.codes, std::memory_order_relaxed);
+        chain_warm_ns.fetch_add(static_cast<uint64_t>((clock::now() - t0).count()), std::memory_order_relaxed);
+        if (th && th->chain_warm_probe_for_test) th->chain_warm_probe_for_test(i, true);
     }
 }
 
@@ -605,6 +660,11 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
         if (const auto& snd = block.transactions[i].sender()) plan.add(i, *snd, block.transactions[i].gas_limit);
     }
     plan.seal();
+    const bool warm_chains = cfg.chain_warm || (cfg.chain_warm_random && chain_warm_arm(block.header.number));
+    if (cfg.chain_warm || cfg.chain_warm_random) out.chain_warm_arm = warm_chains;
+    if (warm_chains) {
+        chain_warm_jobs = chain_warm_plan(plan, block.transactions, cfg.chain_warm_min_gas, cfg.chain_warm_chain_gas);
+    }
     // The first `claimers` tasks claim chains (the pool starts the tasks in order, so these are the threads awake
     // first; one that wakes late finds fewer left and is not waited for beyond that). No more of them than there
     // are chains to take. A chain over the cap is left out as a whole unless admitted: it is not queued, so no capture is

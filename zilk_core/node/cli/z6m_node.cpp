@@ -899,6 +899,19 @@ void usage() {
         "                         transactions it ran). Default off; random per block,\n"
         "                         VALID line overcap 0/1, us.parts overcap_chains/\n"
         "                         overcap_txs_run\n"
+        "  --chain-warm <on|off|random>\n"
+        "                         each later transaction of a heavy sender chain also runs\n"
+        "                         warm-only on an idle speculative worker: pre-block state,\n"
+        "                         the sender's nonce set to the transaction's, its balance\n"
+        "                         raised to the max cost if short; no capture, only cache\n"
+        "                         fills read from the database. Default off; random per\n"
+        "                         block, VALID line chain_warm 0/1, us.parts chain_warm_txs/\n"
+        "                         chain_warm_reads/chain_warm_us\n"
+        "  --chain-warm-min-gas <n>\n"
+        "                         a chain qualifies when each later tx declares >= n gas\n"
+        "                         (default 1000000)\n"
+        "  --chain-warm-chain-gas <n>\n"
+        "                         ...and its gas limits sum >= n (default 8000000)\n"
         "  --hot-warm <on|off>\n"
         "                         pick the contracts the txpool keeps hitting and walk\n"
         "                         their storage into the page cache between payloads,\n"
@@ -1137,6 +1150,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     auto spec_scout = BlockPipeline::Config::Scout::kOff;
     bool code_readahead = false, code_readahead_random = false;
     bool overcap_chains = false, overcap_chains_random = false;
+    bool chain_warm = false, chain_warm_random = false;  // --chain-warm
+    uint64_t chain_warm_min_gas = 1'000'000, chain_warm_chain_gas = 8'000'000;
     bool hot_warm = false;
     double hot_warm_gib = 20.0;
     double hot_warm_top_frac = 0.2;
@@ -1392,6 +1407,18 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (!k) { std::fprintf(stderr, "--code-readahead: on, off or random\n"); return 2; }
             code_readahead = *k == Knob::On;
             code_readahead_random = *k == Knob::Random;
+        }
+        else if (a == "--chain-warm") {
+            const auto k = parse_knob(next("--chain-warm"), /*allow_random=*/true);
+            if (!k) { std::fprintf(stderr, "--chain-warm: on, off or random\n"); return 2; }
+            chain_warm = *k == Knob::On;
+            chain_warm_random = *k == Knob::Random;
+        }
+        else if (a == "--chain-warm-min-gas") {
+            if (!num("--chain-warm-min-gas", chain_warm_min_gas, 0, kAnyValue)) return 2;
+        }
+        else if (a == "--chain-warm-chain-gas") {
+            if (!num("--chain-warm-chain-gas", chain_warm_chain_gas, 0, kAnyValue)) return 2;
         }
         else if (a == "--overcap-chains") {
             const auto k = parse_knob(next("--overcap-chains"), /*allow_random=*/true);
@@ -1837,6 +1864,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (warm_width_given && prewarm_threads <= 1) {
         warn("--warm-width has no effect without a speculative pass (--prewarm-threads above 1)");
     }
+    if ((chain_warm || chain_warm_random) && prewarm_threads <= 1) {
+        warn("--chain-warm has no effect without a speculative pass (--prewarm-threads above 1)");
+    }
     if ((warm_yield || warm_yield_random) && prewarm_threads <= 1) {
         warn("--warm-yield has no effect without a speculative pass (--prewarm-threads above 1)");
     }
@@ -2233,6 +2263,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.code_readahead_random = code_readahead_random;
     pc.overcap_chains = overcap_chains;
     pc.overcap_chains_random = overcap_chains_random;
+    pc.chain_warm = chain_warm;
+    pc.chain_warm_random = chain_warm_random;
+    pc.chain_warm_min_gas = chain_warm_min_gas;
+    pc.chain_warm_chain_gas = chain_warm_chain_gas;
     pc.hot_warm = hot_warm;
     pc.hot_warm_bytes = static_cast<uint64_t>(hot_warm_gib * static_cast<double>(1ull << 30));
     pc.hot_warm_top_frac = hot_warm_top_frac;
