@@ -210,8 +210,8 @@ class ExtentRegion {
     Result<void> open_files_(const std::filesystem::path& dir, const std::string& name);
     Result<void> recover_();
     Result<void> remap_(uint64_t need_bytes);
-    //! Counts the lookup and applies the armed advice to the extent of class `cls`.
-    void advise_(const uint8_t* ext, uint8_t cls) const noexcept;
+    //! Applies the armed advice to the extent of class `cls`; count adds the lookup and its bytes to the meters.
+    void advise_(const uint8_t* ext, uint8_t cls, bool count) const noexcept;
     uint64_t prefix_of_(std::span<const uint8_t> path) const noexcept;
     size_t extent_size_(uint8_t cls) const noexcept { return size_t{1} << (opts_.base_class_log2 + cls); }
     Result<uint64_t> allocate_(uint8_t cls);  //!< new extent at the end; returns unit

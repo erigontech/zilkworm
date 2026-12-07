@@ -379,8 +379,7 @@ Result<void> ExtentRegion::remap_(uint64_t need) {
         if (m == MAP_FAILED) return std::unexpected(Error::kDbIo);
         map_ = static_cast<uint8_t*>(m);
         map_len_ = len;
-        // A lookup reads a few pages spread through an extent; the kernel's 128 KiB read-around only doubles the IO.
-        // A VMA flag, so restart-level: --extent-map-random, off by default (today's behaviour).
+        // A lookup reads a few pages spread through an extent, so the kernel's 128 KiB read-around only doubles the IO; a VMA flag, restart-level: --extent-map-random, off by default.
         if (opts_.map_random) ::madvise(map_, map_len_, MADV_RANDOM);
     }
     if (need > map_len_) return std::unexpected(Error::kMapFull);
@@ -443,25 +442,24 @@ Result<void> ExtentRegion::wal_append_(ByteView rec) {
 
 // ---- reads --------------------------------------------------------------------
 
-void ExtentRegion::advise_(const uint8_t* ext, uint8_t cls) const noexcept {
-    lookups_.fetch_add(1, std::memory_order_relaxed);
+void ExtentRegion::advise_(const uint8_t* ext, uint8_t cls, bool count) const noexcept {
+    if (count) lookups_.fetch_add(1, std::memory_order_relaxed);
     const auto mode = prefault_mode_.load(std::memory_order_relaxed);
     if (mode == static_cast<uint8_t>(ExtentPrefault::kOff)) return;
     const size_t sz = extent_size_(cls);
     if (mode == static_cast<uint8_t>(ExtentPrefault::kOn)) {
         ::madvise(const_cast<uint8_t*>(ext), sz, MADV_WILLNEED);
-        willneed_bytes_.fetch_add(sz, std::memory_order_relaxed);
+        if (count) willneed_bytes_.fetch_add(sz, std::memory_order_relaxed);
         return;
     }
-    // slots: the header page and the slot table, where the binary search probes (nrec is u16, so <= 256 KiB).
-    // The header page is advised before it is read: its first touch would otherwise get the kernel's read-around.
+    // slots: the header page and the slot table the binary search probes (nrec is u16, so <= 256 KiB); the header is advised before its first touch.
     const size_t head = std::min<size_t>(kHeader, sz);
     ::madvise(const_cast<uint8_t*>(ext), head, MADV_WILLNEED);
     const auto* h = reinterpret_cast<const Header*>(ext);
     const size_t room = sz - head;
     const size_t slots = h->magic == kExtMagic ? std::min<size_t>(kSlot * h->nrec, room) : 0;
     if (slots != 0) ::madvise(const_cast<uint8_t*>(ext) + sz - slots, slots, MADV_WILLNEED);
-    willneed_bytes_.fetch_add(head + slots, std::memory_order_relaxed);
+    if (count) willneed_bytes_.fetch_add(head + slots, std::memory_order_relaxed);
 }
 
 std::optional<ByteView> ExtentRegion::get(std::span<const uint8_t> path) const noexcept {
@@ -469,7 +467,7 @@ std::optional<ByteView> ExtentRegion::get(std::span<const uint8_t> path) const n
     const DirEntry e = dir_entry(prefix_of_(path));
     if (e.unit == 0) return std::nullopt;
     const uint8_t* ext = extent_ptr_(e.unit);
-    advise_(ext, e.cls);
+    advise_(ext, e.cls, true);
     const Header* h = reinterpret_cast<const Header*>(ext);
     if (h->magic != kExtMagic) return std::nullopt;
     const size_t sz = extent_size_(h->cls);
@@ -507,7 +505,7 @@ std::optional<size_t> ExtentRegion::get_copy(std::span<const uint8_t> path, uint
         const DirEntry e = dir_entry(prefix);
         if (e.unit == 0) return std::nullopt;
         const uint8_t* ext = extent_ptr_(e.unit);
-        advise_(ext, e.cls);  // before the gen load: the extent's first touch must not get the kernel's read-around
+        advise_(ext, e.cls, spin == 0);  // before the gen load: the extent's first touch must not get the kernel's read-around; the first attempt counts the lookup
         const uint64_t* genp = reinterpret_cast<const uint64_t*>(ext + offsetof(Header, gen));
         const uint64_t g1 = __atomic_load_n(genp, __ATOMIC_ACQUIRE);
         if (g1 & 1) continue;  // a patch is in progress
