@@ -2440,6 +2440,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             u.spec_max_chain_gas = saturate(spec_chains->max_chain_gas());
             u.overcap_chains = saturate(spec_chains->admitted_over_cap_chains());
             u.overcap_txs_run = saturate(overcap_txs);
+            u.chain_warm_txs = saturate(sp.chain_warm_runs.load(std::memory_order_relaxed));
+            u.chain_warm_reads = saturate(sp.chain_warm_reads.load(std::memory_order_relaxed));
+            u.chain_warm_us = saturate(sp.chain_warm_ns.load(std::memory_order_relaxed) / 1000);
             u.spec_max_tx_gas = saturate(max_tx_gas);
             u.spec_straggler_ms = ms(straggler);
             u.spec_last_index = saturate(sp.spec_last_index.load(std::memory_order_relaxed));
