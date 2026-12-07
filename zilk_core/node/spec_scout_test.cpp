@@ -9,9 +9,12 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <thread>
 #include <vector>
+
+#include <intx/intx.hpp>
 
 #include <zilk_core/core/common/bytes.hpp>
 #include <zilk_core/core/common/util.hpp>
@@ -147,6 +150,68 @@ TEST_CASE("scout backend: a flat miss is a placeholder that fills, notes and rea
     sb.set_mode(ScoutBackend::Mode::kReal);
     (void)sb.get_account(cold, acc);
     CHECK(sb.take_hits() == 0);
+    rt->abort();
+}
+
+// --scout-miss-budget: a chain's first N flat misses are real reads -- the database's own values, its fills and its meter
+// -- and a placeholder only from miss N+1, so a chain with <= N misses answers none and its run is clean.
+TEST_CASE("scout backend: --scout-miss-budget reads the first N misses for real", "[scout][prefetch]") {
+    Store s{"scout_budget"};
+    const auto seeded = addr(61), cold = addr(62);
+    const auto slot = word(5), absent_slot = word(6);
+    {
+        AccountRow row{};
+        row.nonce = 7;
+        row.balance = 1'000;
+        auto w = s.db->begin_write();
+        REQUIRE(w.has_value());
+        REQUIRE(s.db->put_account(*w, seeded, row));
+        REQUIRE(s.db->put_storage(*w, seeded, slot, word(9)));
+        REQUIRE(w->commit().has_value());
+    }
+    auto rt = s.db->begin_read();
+    REQUIRE(rt.has_value());
+    DbHostBackend be{*s.db, *rt};
+    be.set_flat_cache(s.flat.reader());
+    Counting inner{be};
+    std::atomic<int> placeholders{0};
+    const std::function<void()> hook = [&] { placeholders.fetch_add(1); };
+    ScoutBackend sb{inner, *s.db, *rt, s.flat.reader(), nullptr, 40, &hook, false, /*miss_budget=*/3};
+    sb.set_mode(ScoutBackend::Mode::kScout);
+    ::zilkworm::Account acc{};
+    CHECK(sb.get_account(seeded, acc));  // the database's real row, where a placeholder answers absent
+    CHECK(acc.nonce == 7);
+    intx::uint256 balance;
+    std::memcpy(&balance, acc.balance, 32);  // Account::balance is native-endian
+    CHECK(balance == 1'000);
+    evmc::bytes32 v{};
+    CHECK(sb.get_storage(seeded, slot, v));  // its real slot value, where a placeholder answers zero
+    CHECK(v == word(9));
+    CHECK_FALSE(sb.get_storage(cold, absent_slot, v));  // a real absent answer, read
+    CHECK(sb.misses() == 0);
+    CHECK(placeholders.load() == 0);
+    CHECK(sb.take_budget_reads() == 3);
+    CHECK(inner.calls == 3);  // every miss was a read of the database
+    // Past the budget: a placeholder again, the key queued, the run dirty.
+    CHECK_FALSE(sb.get_account(cold, acc));
+    CHECK(sb.misses() == 1);
+    CHECK(placeholders.load() == 1);
+    CHECK(sb.take_budget_reads() == 0);
+    CHECK(inner.calls == 3);
+    // A new chain gets the budget anew.
+    sb.begin_chain();
+    const size_t calls0 = inner.calls, misses0 = sb.misses();
+    CHECK_FALSE(sb.get_account(addr(63), acc));
+    CHECK(inner.calls == calls0 + 1);
+    CHECK(sb.take_budget_reads() == 1);
+    CHECK(sb.misses() == misses0);
+    // N = 0 is v1: the first miss is already a placeholder and nothing reaches the database.
+    ScoutBackend v1{inner, *s.db, *rt, s.flat.reader(), nullptr, 40, &hook};
+    v1.set_mode(ScoutBackend::Mode::kScout);
+    CHECK_FALSE(v1.get_account(addr(64), acc));
+    CHECK(v1.misses() == 1);
+    CHECK(v1.take_budget_reads() == 0);
+    CHECK(inner.calls == calls0 + 1);
     rt->abort();
 }
 

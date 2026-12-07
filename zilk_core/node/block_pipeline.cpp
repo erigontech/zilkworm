@@ -1790,6 +1790,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 case Config::Scout::kOff: break;
             }
             sp.scout_pool = certain_.get();
+            // --scout-miss-budget random: its own salt, so the budget arm pairs independently of the scout's.
+            sp.scout_miss_budget = cfg_.spec_scout_miss_budget_random
+                                       ? (scout_budget_arm(block.header.number) ? 16u : 0u)
+                                       : cfg_.spec_scout_miss_budget;
+            out.us.scout_budget = sp.scout_miss_budget;
             if (cfg_.spec_scout != Config::Scout::kOn) out.scout_arm = sp.scout;
             out.us.scout_ewma_us = sa.ewma_us;
         }
@@ -2492,6 +2497,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 out.us.scout_keys = sat(cs.scout_keys);
                 out.us.scout_hit = sat(sp.scout_hit.load(std::memory_order_relaxed));
                 out.us.scout_discard = sat(sp.scout_discard.load(std::memory_order_relaxed));
+                out.us.scout_budget_reads = sat(sp.scout_budget_reads.load(std::memory_order_relaxed));
                 out.us.scout_us = sat(sp.scout_ns.load(std::memory_order_relaxed) / 1000);
             }
         }

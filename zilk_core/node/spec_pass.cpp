@@ -298,7 +298,7 @@ void SpecPass::worker(unsigned t) {
             if (scout) {
                 scout_be.emplace(base, db, *rt, flat_reader, scout_pool, block.header.number,
                                  th ? &th->scout_placeholder_for_test : nullptr,
-                                 th != nullptr && th->scout_code_miss_for_test);
+                                 th != nullptr && th->scout_code_miss_for_test, scout_miss_budget);
             }
             const ::zilkworm::HostBackend& host =
                 scout_be ? static_cast<const ::zilkworm::HostBackend&>(*scout_be) : base;
@@ -553,6 +553,8 @@ void SpecPass::worker(unsigned t) {
                 // --spec-scout: a chain with a non-pool transaction scouts first. Its clean prefix publishes as
                 // always; from the first placeholder on, the rest only scouts, then the state is rebuilt, the
                 // prefix replayed (no capture), and the rest run again, blocking: their keys landed or are in flight.
+                // --scout-miss-budget: the chain's first N flat misses were real reads, so only a miss past N is
+                // a placeholder and only from there is the chain dirty (the backend holds the count).
                 if (scout_be) {
                     scout_be->begin_chain();
                     scout_be->set_mode(ScoutBackend::Mode::kReal);
@@ -621,7 +623,10 @@ void SpecPass::worker(unsigned t) {
                         break;
                     }
                 }
-                if (scout_be) scout_hit.fetch_add(scout_be->take_hits(), std::memory_order_relaxed);
+                if (scout_be) {
+                    scout_hit.fetch_add(scout_be->take_hits(), std::memory_order_relaxed);
+                    scout_budget_reads.fetch_add(scout_be->take_budget_reads(), std::memory_order_relaxed);
+                }
                 sslot.end = clock::now();
                 sslot.busy += sslot.end - t_run;
             }

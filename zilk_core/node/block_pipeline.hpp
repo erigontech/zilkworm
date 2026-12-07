@@ -594,6 +594,11 @@ class BlockPipeline {
         Scout spec_scout{Scout::kOff};
         unsigned spec_scout_readers{8};  //!< the certain pool's readers with the scout on (4 otherwise); in the reader budget
         uint32_t spec_scout_auto_us{1000};  //!< auto: on at >= this, off below half, each state held >= 32 blocks
+        //! --scout-miss-budget: a scouting chain's first N flat misses are read for real (synchronous), placeholders
+        //! only from miss N+1, so a chain with <= N misses never discards (0: v1). Random: per block 0 or 16,
+        //! VALID `scout_budget`; meters us.parts scout_budget_reads.
+        uint32_t spec_scout_miss_budget{0};
+        bool spec_scout_miss_budget_random{false};
         //! --code-readahead: HostDb::get_code advices a code value's pages in one madvise when it crosses
         //! a page, so the drive reads them together. Random: per block, VALID line `code_ra`,
         //! meters us.parts code_ra_{n,pages}.

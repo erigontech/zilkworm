@@ -32,27 +32,33 @@ namespace zilkworm::host {
 //! answer as the database would; anything else is a placeholder (absent, zero, no code), its key queued to the
 //! readers, and the run is dirty (misses() grew). Nothing reaches `inner`: no fill, no warm note, no read meter;
 //! a clean run's notes are replayed by commit(). kReal: every read goes to `inner`; one of the keys this chain's
-//! scout queued counts a hit.
+//! scout queued counts a hit. --scout-miss-budget: a chain's first `miss_budget` flat misses are read through `inner`
+//! for real instead (budget_reads()); only from miss N+1 is there a placeholder, so a chain with <= N misses never
+//! discards.
 class ScoutBackend final : public ::zilkworm::HostBackend {
   public:
     enum class Mode : uint8_t { kScout, kReal };
     ScoutBackend(const ::zilkworm::HostBackend& inner, const HostDb& db, const HostDb::Txn& txn,
                  FlatCache::Reader flat, CertainPrefetch* pool, uint64_t block_number,
-                 const std::function<void()>* on_placeholder, bool code_miss_for_test = false) noexcept
+                 const std::function<void()>* on_placeholder, bool code_miss_for_test = false,
+                 uint32_t miss_budget = 0) noexcept
         : inner_{inner}, db_{db}, txn_{txn}, flat_{flat}, pool_{pool}, block_{block_number},
-          on_placeholder_{on_placeholder}, code_miss_for_test_{code_miss_for_test} {}
+          on_placeholder_{on_placeholder}, code_miss_for_test_{code_miss_for_test}, miss_budget_{miss_budget} {}
 
     void set_mode(Mode m) noexcept { mode_ = m; }
     Mode mode() const noexcept { return mode_; }
     uint64_t misses() const noexcept { return misses_; }
     uint64_t take_hits() noexcept { return std::exchange(hits_, 0); }
+    //! Flat misses of this chain read for real under --scout-miss-budget.
+    uint64_t take_budget_reads() noexcept { return std::exchange(budget_reads_, 0); }
     //! Placeholder keys this chain has queued (monotone; hits do not take them back): --log-detail's per-run scout keys.
     uint64_t queued_total() const noexcept { return queued_total_; }
-    //! A new chain: forget its keys and notes.
+    //! A new chain: forget its keys and notes, and give it the whole budget.
     void begin_chain() noexcept {
         queued_.clear();
         notes_.clear();
         queued_total_ = 0;
+        budget_left_ = miss_budget_;
     }
     //! Before each scout run: the notes are that run's.
     void begin_run() noexcept { notes_.clear(); }
@@ -90,6 +96,7 @@ class ScoutBackend final : public ::zilkworm::HostBackend {
                 } else if (oh == HostDb::Overlay::Hit::kNone && !filter_absent_([&](const AbsenceFilter& f) {
                                return f.probe_account(a);
                            })) {
+                    if (budget_read_()) return inner_.get_account(a, out);
                     miss_(WarmKey::account(a), true);
                     return false;
                 }
@@ -119,6 +126,7 @@ class ScoutBackend final : public ::zilkworm::HostBackend {
                 } else if (oh == HostDb::Overlay::Hit::kNone && !filter_absent_([&](const AbsenceFilter& f) {
                                return f.probe_slot(a, key);
                            })) {
+                    if (budget_read_()) return inner_.get_storage(a, key, out);
                     miss_(WarmKey::slot(a, key), false);
                     out = evmc::bytes32{};
                     return false;
@@ -144,7 +152,9 @@ class ScoutBackend final : public ::zilkworm::HostBackend {
             if (const auto* o = txn_.overlay(); o != nullptr) body = o->code(h);
         }
         if (body == nullptr) {
-            if (!filter_absent_([&](const AbsenceFilter& f) { return f.probe_code(h); })) miss_(WarmKey::code(h), false);
+            if (filter_absent_([&](const AbsenceFilter& f) { return f.probe_code(h); })) return {};
+            if (budget_read_()) return inner_.get_code(h);
+            miss_(WarmKey::code(h), false);
             return {};
         }
         try {
@@ -164,6 +174,13 @@ class ScoutBackend final : public ::zilkworm::HostBackend {
     }
 
   private:
+    //! A flat miss the chain's budget covers: read it for real through `inner` instead of a placeholder.
+    bool budget_read_() const noexcept {
+        if (budget_left_ == 0) return false;
+        --budget_left_;
+        ++budget_reads_;
+        return true;
+    }
     //! The absence filter says absent (and is trusted: mode on); true is the database's own answer.
     template <class Probe>
     bool filter_absent_(Probe&& maybe_present) const noexcept {
@@ -200,8 +217,10 @@ class ScoutBackend final : public ::zilkworm::HostBackend {
     const uint64_t block_;
     const std::function<void()>* const on_placeholder_;
     const bool code_miss_for_test_;  //!< TestHooks::scout_code_miss_for_test
+    const uint32_t miss_budget_;     //!< --scout-miss-budget: a chain's real reads before the first placeholder
     Mode mode_{Mode::kReal};
     mutable uint64_t misses_{0}, hits_{0}, queued_total_{0};
+    mutable uint32_t budget_left_{miss_budget_}, budget_reads_{0};
     mutable std::unordered_set<WarmKey, WarmKeyHash> queued_;  //!< this chain's placeholder keys
     mutable std::vector<std::pair<WarmKey, uint32_t>> notes_;   //!< this run's reads, for commit()
     mutable std::vector<std::shared_ptr<const Bytes>> held_;

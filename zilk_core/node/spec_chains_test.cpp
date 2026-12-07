@@ -961,6 +961,9 @@ struct RigOptions {
     bool chain_warm_random{false};   //!< Config::chain_warm_random
     uint64_t chain_warm_min_gas{50'000}, chain_warm_chain_gas{200'000};  //!< test-sized thresholds
     size_t flat_cache_bytes{0};      //!< Config::flat_cache_bytes (0: off)
+    BlockPipeline::Config::Scout scout{BlockPipeline::Config::Scout::kOff};  //!< Config::spec_scout
+    uint32_t scout_miss_budget{0};   //!< Config::spec_scout_miss_budget
+    bool log_detail{true};           //!< Config::log_detail
 };
 
 //! A pipeline as the node runs it (speculative workers with reuse and deltas), over a database that holds block 1.
@@ -1016,6 +1019,9 @@ struct Rig {
         pc.chain_warm_chain_gas = o.chain_warm_chain_gas;
         pc.flat_cache_bytes = o.flat_cache_bytes;
         pc.ancestor_cache = o.ancestor_cache;
+        pc.spec_scout = o.scout;
+        pc.spec_scout_miss_budget = o.scout_miss_budget;
+        pc.log_detail = o.log_detail;
         pc.test_hooks = &hooks;
         hooks.spec_run_probe_for_test = [p = probe](size_t i) { p->ran(i); };
         hooks.chain_warm_probe_for_test = [p = probe](size_t i, bool done) { p->warmed(i, done); };
@@ -1752,6 +1758,65 @@ TEST_CASE("BlockPipeline: a chain beyond a worker's share is left out whole, one
         }
         CHECK(top == std::set<uint32_t>{2, 3, 5});
     }
+}
+
+TEST_CASE("BlockPipeline: the top-nocap rows are kept without --log-detail", "[node][spec][pipeline][nocap]") {
+    // One sender's two transactions declare 20,000,000 each: over either worker's share, so the pass leaves the chain
+    // out whole and runs both itself. The rows are the serial meter's, not --log-detail's: they must name them with
+    // the reads they made, and no transition time (that clock is --log-detail's alone).
+    Rigs rigs;
+    rigs.add("nocap_nodetail", {.workers = 2, .log_detail = false});
+    std::vector<evmc::address> who_;
+    for (uint64_t i = 0; i < 3; ++i) who_.push_back(acct(700 + i));
+    rigs.universe = who_;
+    rigs.fund(who_);
+    const std::vector<silkworm::Transaction> txs{
+        make_tx(who_[0], 0, acct(9100), 1, 20'000'000),
+        make_tx(who_[0], 1, acct(9101), 1, 20'000'000),
+        make_tx(who_[1], 0, acct(9102), 1, 5'000'000),
+        make_tx(who_[2], 0, acct(9103)),  // the pipeline speculates a block of four or more transactions
+    };
+    const auto outs = rigs.run_valid({}, txs);
+    const auto& o = outs[0];
+    CHECK(o.us.ser.nocap_n == 2);
+    CHECK(o.us.ser.nocap_top_n == 2);
+    for (uint32_t k = 0; k < o.us.ser.nocap_top_n; ++k) {
+        const auto& t = o.us.ser.nocap_top[k];
+        INFO("top " << k << ": tx " << t.index << ", db " << t.db_us << " us, first " << t.first);
+        CHECK(t.index == k);       // the over-cap chain's two, in index order
+        CHECK(t.first > 0);        // its reads reached the backend: nothing was captured for it
+        CHECK(t.mdbx > 0);         // and the database answered them (db_us rounds to 0 on a warm store)
+        CHECK(t.evm_us == 0);      // no --log-detail, so no transition clock
+        if (k > 0) CHECK(o.us.ser.nocap_top[k - 1].cost() >= t.cost());  // costliest first
+    }
+}
+
+TEST_CASE("BlockPipeline with --scout-miss-budget: a chain inside its budget never discards", "[node][spec][pipeline][scout]") {
+    // Four one-transaction chains, cold on every key: a scout run sees only misses, so without a budget it is discarded
+    // (v1); with a budget of 8 its misses are real reads and its capture publishes. All three rigs -- serial, v1, budget -- must
+    // end on the same state, the block's root and witness.
+    Rigs rigs;
+    rigs.add("scout_serial", {.workers = 2});
+    rigs.add("scout_v1", {.workers = 2, .scout = BlockPipeline::Config::Scout::kOn});
+    rigs.add("scout_budget8", {.workers = 2, .scout = BlockPipeline::Config::Scout::kOn, .scout_miss_budget = 8});
+    std::vector<evmc::address> who_;
+    for (uint64_t i = 0; i < 8; ++i) who_.push_back(acct(800 + i));
+    rigs.universe = who_;
+    rigs.fund(who_);
+    std::vector<silkworm::Transaction> txs;
+    for (uint64_t i = 0; i < 4; ++i) txs.push_back(make_tx(who_[i], 0, who_[4 + i], 1));
+    const auto outs = rigs.run_valid({}, txs);
+    const auto& serial = outs[0];
+    const auto& v1 = outs[1];
+    const auto& budgeted = outs[2];
+    CHECK(serial.us.scout_runs == 0);         // nothing scouts
+    CHECK(v1.us.scout_budget == 0);
+    CHECK(v1.us.scout_budget_reads == 0);
+    CHECK(v1.us.scout_discard > 0);            // every placeholder kills its run
+    CHECK(budgeted.us.scout_budget == 8);
+    CHECK(budgeted.us.scout_budget_reads > 0);
+    CHECK(budgeted.us.scout_discard == 0);     // its chains fit the budget: no run and no chain discarded
+    CHECK(budgeted.us.scout_keys < v1.us.scout_keys);  // the budget's misses were read, not queued
 }
 
 TEST_CASE("BlockPipeline: --overcap-chains admits a chain whose declared gas is over the limit, clamped, and the block is "
