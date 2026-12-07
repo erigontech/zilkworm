@@ -566,18 +566,19 @@ TEST_CASE("extent store: a fresh region directory's own entry is synced", "[node
 TEST_CASE("extent store: every advice arm answers the same rows and names only its own bytes", "[node][extent]") {
     TempDir tmp{"advise"};
     auto o = small_opts();
-    o.prefix_nibbles = 1;
     auto r = ExtentRegion::open(tmp.dir, "t", o);
     REQUIRE(r.has_value());
     std::mt19937_64 rng{5};
     Model m;
     {
+        // Spread over the 256 prefixes, so no 4 KB extent overflows whatever its rows' sizes.
         ExtentRegion::Builder b{**r};
         for (int i = 0; i < 200; ++i) {
-            Path p = random_path(rng, 1);
+            Path p{static_cast<uint8_t>(rng() & 0xF), static_cast<uint8_t>(rng() & 0xF),
+                   static_cast<uint8_t>(rng() & 0xF)};
             Bytes row = random_row(rng);
             if (!m.emplace(p, row).second) continue;
-            REQUIRE(b.add(p, ByteView{row}).has_value());
+            REQUIRE(b.add(p, ByteView{m[p]}).has_value());
         }
         REQUIRE(b.finish().has_value());
     }
@@ -585,10 +586,11 @@ TEST_CASE("extent store: every advice arm answers the same rows and names only i
     uint64_t on_bytes = 0, slots_bytes = 0;
     for (const auto& [p, row] : m) {
         (void)row;
-        const auto e = (*r)->dir_entry(p[0]);
+        const uint64_t prefix = (uint64_t{p[0]} << 4) | p[1];
+        const auto e = (*r)->dir_entry(prefix);
         REQUIRE(e.unit != 0);
         on_bytes += size_t{1} << (o.base_class_log2 + e.cls);
-        slots_bytes += 64 + 4 * (*r)->record_count(p[0]);
+        slots_bytes += 64 + 4 * (*r)->record_count(prefix);
     }
     std::array<uint8_t, 512> buf{};
     for (const auto mode : {ExtentPrefault::kOff, ExtentPrefault::kOn, ExtentPrefault::kSlots}) {
