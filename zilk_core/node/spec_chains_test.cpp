@@ -1774,6 +1774,7 @@ TEST_CASE("BlockPipeline: the top-nocap rows are kept without --log-detail", "[n
         make_tx(who_[0], 0, acct(9100), 1, 20'000'000),
         make_tx(who_[0], 1, acct(9101), 1, 20'000'000),
         make_tx(who_[1], 0, acct(9102), 1, 5'000'000),
+        make_tx(who_[2], 0, acct(9103)),  // the pipeline speculates a block of four or more transactions
     };
     const auto outs = rigs.run_valid({}, txs);
     const auto& o = outs[0];
