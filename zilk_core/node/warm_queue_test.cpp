@@ -2578,6 +2578,8 @@ TEST_CASE("BlockPipeline with --warm-reads: a key a later transaction writes is 
         const auto parent = now.header(number);
         REQUIRE(late.header(number) == parent);
         const auto probe = now.run(block_of(now, parent, {}, txs));
+        INFO("probe " << number << " (parent " << parent.number << "): " << probe.validation_error << " nonces "
+             << nonces[0] << "/" << nonces[1] << "/" << nonces[2]);
         REQUIRE(probe.status == Status::kInvalid);
         REQUIRE(probe.validation_error == "state root mismatch");
         auto block = block_of(now, parent, {}, txs);
