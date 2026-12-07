@@ -18,7 +18,6 @@
     "my-service.timer"
   ],
   "disks": {
-    "System": "/",
     "Data": "/var/lib/zilkworm-node"
   },
   "build_tag_file": "/path/to/run/current.tag",

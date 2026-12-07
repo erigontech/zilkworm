@@ -41,6 +41,6 @@ JSON, see `config.example.json`. Flags override it (`--node-log`, `--log NAME=PA
 | `containers` | docker containers listed as services |
 | `container_logs` | inside the node's container (no docker CLI): container -> log name; a container shows running while its log moves |
 | `units` | systemd user units listed as services |
-| `disks` | name to path, disk usage panel (default: `System` = `/`) |
+| `disks` | name to path; the storage panel shows the size of zilkworm's files under each path (no default) |
 
 Run inside the node's container: the runner starts the copy shipped with the build (`node-<tag>/dashboard`) and restarts it at each swap; memory and uptime come from the container's own cgroup and `/proc`, other containers from `container_logs`.
