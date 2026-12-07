@@ -220,7 +220,7 @@ class ScoutBackend final : public ::zilkworm::HostBackend {
     const uint32_t miss_budget_;     //!< --scout-miss-budget: a chain's real reads before the first placeholder
     Mode mode_{Mode::kReal};
     mutable uint64_t misses_{0}, hits_{0}, queued_total_{0};
-    mutable uint32_t budget_left_{miss_budget}, budget_reads_{0};
+    mutable uint32_t budget_left_{miss_budget_}, budget_reads_{0};
     mutable std::unordered_set<WarmKey, WarmKeyHash> queued_;  //!< this chain's placeholder keys
     mutable std::vector<std::pair<WarmKey, uint32_t>> notes_;   //!< this run's reads, for commit()
     mutable std::vector<std::shared_ptr<const Bytes>> held_;
