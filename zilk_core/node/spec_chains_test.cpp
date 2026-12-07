@@ -1785,7 +1785,7 @@ TEST_CASE("BlockPipeline: the top-nocap rows are kept without --log-detail", "[n
         INFO("top " << k << ": tx " << t.index << ", db " << t.db_us << " us, first " << t.first);
         CHECK(t.index == k);       // the over-cap chain's two, in index order
         CHECK(t.first > 0);        // its reads reached the backend: nothing was captured for it
-        CHECK(t.db_us > 0);
+        CHECK(t.mdbx > 0);         // and the database answered them (db_us rounds to 0 on a warm store)
         CHECK(t.evm_us == 0);      // no --log-detail, so no transition clock
         if (k > 0) CHECK(o.us.ser.nocap_top[k - 1].cost() >= t.cost());  // costliest first
     }
