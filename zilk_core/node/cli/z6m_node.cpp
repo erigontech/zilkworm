@@ -1421,6 +1421,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (v == "random") {
                 scout_miss_budget_random = true;
             } else if (v == "0" || v == "8" || v == "16") {
+                scout_miss_budget_random = false;  // a repeated flag: the last value wins, as the other knobs
                 scout_miss_budget = static_cast<uint32_t>(std::stoul(v));
             } else {
                 std::fprintf(stderr, "--scout-miss-budget: 0, 8, 16 or random\n");
@@ -2069,6 +2070,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (spec_scout == BlockPipeline::Config::Scout::kAuto && !log_detail) {
         std::fprintf(stderr, "--spec-scout auto needs --log-detail on (it reads the cold-read histogram)\n");
         return 2;
+    }
+    if (spec_scout == BlockPipeline::Config::Scout::kOff && (scout_miss_budget != 0 || scout_miss_budget_random)) {
+        warn("--scout-miss-budget has no effect without --spec-scout");
     }
     if ((p4_certain || p4_certain_random) && !front_overlap) {
         warn("--p4-certain has no effect without --front-overlap");

@@ -217,8 +217,9 @@ struct BackendReads {
     uint64_t wait_ns{0};       //!< time spent inside them
 };
 
-//! --log-detail (plan 6 idea 0): one transaction the serial pass executed with no capture. SerialStats::note_nocap
-//! keeps a block's three costliest (cost(), then the gas limit); the VALID line carries them as "ser_nocap_top".
+//! Plan 6 idea 0: one transaction the serial pass executed with no capture. SerialStats::note_nocap keeps a block's
+//! three costliest (cost(), then the gas limit); the VALID line carries them as "ser_nocap_top". `evm_us` and
+//! `worker_reads` are --log-detail's alone (0 without it).
 struct NocapTx {
     uint32_t index{0};
     uint32_t chain_n{0}, chain_pos{0};  //!< its sender chain's transactions, and its place in it (0: no chain)
@@ -304,7 +305,7 @@ struct alignas(64) SerialStats {
     BackendReads (*probe)(const void* ctx) noexcept = nullptr;
     const void* probe_ctx{nullptr};
 
-    //! --log-detail (plan 6 idea 0): the block's three costliest no-capture executions, costliest first. Only the
+    //! Plan 6 idea 0: the block's three costliest no-capture executions, costliest first. Only the
     //! serial pass writes or reads it.
     static constexpr size_t kTopNocap = 3;
     NocapTx nocap_top[kTopNocap];
