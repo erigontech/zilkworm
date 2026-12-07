@@ -188,6 +188,8 @@ struct Job {
     std::string range;  // the range job that created it
     std::vector<std::string> members;  // batch: the block jobs it replaced
     std::string merged_into;           // block job proved inside a batch
+    std::string program;               // program jobs: the --program name
+    std::string program_elf_sha;       // program jobs: the ELF the id covers
 };
 
 json opt(const auto& o) { return o ? json(*o) : json(nullptr); }
@@ -215,6 +217,10 @@ json meta_json(const Job& j) {
         m["ok"] = opt(j.ok);
         m["verifyError"] = opt_str(j.verify_error);
     }
+    if (j.kind == "program") {
+        m["program"] = j.program;
+        m["elfSha256"] = j.program_elf_sha;
+    }
     return m;
 }
 
@@ -239,6 +245,8 @@ std::optional<Job> job_from_meta(const json& m) {
         j.proof_sha256 = str("proofSha256");
         j.range = str("range");
         j.merged_into = str("mergedInto");
+        j.program = str("program");
+        j.program_elf_sha = str("elfSha256");
         if (m.contains("members") && m["members"].is_array())
             for (const auto& x : m["members"])
                 if (x.is_string()) j.members.push_back(x.get<std::string>());
@@ -260,7 +268,7 @@ std::optional<Job> job_from_meta(const json& m) {
         j.upload_ms = u64("serverUploadMs");
         j.upload_bytes = u64("uploadBytes");
         j.body_bytes = u64("bodyBytes");
-        const std::set<std::string> kinds = {"leaf", "fold", "wrap", "verify"};
+        const std::set<std::string> kinds = {"leaf", "fold", "wrap", "verify", "program"};
         const std::set<std::string> states = {"queued", "running", "done", "failed", "merged"};
         if (!is_job_id(j.id) || !kinds.contains(j.kind) || !states.contains(j.state)) return std::nullopt;
         for (const auto& in : j.inputs)
@@ -317,6 +325,7 @@ struct Options {
     size_t batch_min = 1;      // adaptive: queued blocks before a batch starts
     GpuPoolOptions pool;  // lock_dir set: cards shared with other processes
     std::string stage_leaf_elf = "auto";  // auto: with a real ZisK tool
+    std::map<std::string, fs::path> programs;  // --program NAME=ELF
 };
 
 struct Outcome {
@@ -432,6 +441,7 @@ private:
     HttpResponse post_fold(const HttpRequest& r);
     HttpResponse post_wrap(const HttpRequest& r);
     HttpResponse post_verify(const HttpRequest& r);
+    HttpResponse post_program(const HttpRequest& r);
     HttpResponse get_job(const std::string& id, uint64_t wait_s);
     HttpResponse get_result(const std::string& id);
     HttpResponse get_proof(const std::string& id);
@@ -534,6 +544,7 @@ private:
     Options o_;
     std::map<std::string, Prover> provers_;
     std::string tool_, zisk_line_, elf_sha_, hardware_id_, fingerprint_;  // the zisk prover's
+    std::map<std::string, std::string> program_sha_;  // --program name to ELF sha256
     json allow_list_elf_ = nullptr;
     json hardware_;
     std::unique_ptr<ExternalCommandLeafExecutor> leaf_;
@@ -644,6 +655,11 @@ Result<void> Service::init() {
         auto elf = read_file(o_.base.leaf_elf);
         if (!elf) return fail("cannot read --leaf-elf " + o_.base.leaf_elf.string());
         elf_sha_ = sha256_hex(*elf);
+        for (const auto& [name, path] : o_.programs) {
+            auto pe = read_file(path);
+            if (!pe) return fail("cannot read --program " + name + " ELF " + path.string());
+            program_sha_[name] = sha256_hex(*pe);
+        }
     }
     std::string leaf_fp = "leafTag:" + o_.leaf.leaf_tag;
     for (const auto& a : o_.leaf.argv) leaf_fp += "\nleafArg:" + a;
@@ -1266,6 +1282,44 @@ Result<Outcome> Service::run_job(const Job& j, std::optional<int> gpu, const std
     fs::create_directories(cfg.work_dir, ec);
     ProofStore store(d / "out", j.chain_id);
     Outcome out;
+    if (j.kind == "program") {
+        const auto it = o_.programs.find(j.program);
+        if (it == o_.programs.end()) return fail("program '" + j.program + "' is not served after the restart");
+        const auto now = program_sha_.find(j.program);
+        if (j.program_elf_sha.empty() || now == program_sha_.end() || now->second != j.program_elf_sha)
+            return fail("program '" + j.program + "' ELF differs from the one this job was submitted for");
+        auto pp = prove_program(cfg, it->second, d / "input.zin", cfg.work_dir);
+        if (!pp) return std::unexpected(pp.error());
+        fs::create_directories(d / "out", ec);
+        const fs::path snark = d / "out" / "program.snark";
+        fs::rename(pp->snark, snark, ec);
+        if (ec) return fail("cannot move the SNARK proof: " + ec.message());
+        const auto size = fs::file_size(snark, ec);
+        const json m = {{"kind", "program"},
+                        {"program", j.program},
+                        {"prover", "zisk"},
+                        {"programVk", to_hex(pp->program_vk)},
+                        {"rootC", to_hex(pp->root_c)},
+                        {"publicValues", to_hex(pp->public_values)},
+                        {"proofBytes", to_hex(pp->proof_bytes)},
+                        {"snarkBytes", ec ? json(nullptr) : json(size)},
+                        {"steps", opt(pp->steps)},
+                        {"proveMs", pp->prove_ms},
+                        {"wrapMs", pp->wrap_ms},
+                        {"exportMs", pp->export_ms},
+                        {"resident", pp->resident},
+                        {"tool", provers_.at("zisk").tool}};
+        if (auto w = write_atomic(d / "out" / "program.json", m.dump(2) + "\n"); !w) return std::unexpected(w.error());
+        out.art.backend = kBackend;
+        out.art.blob = snark;
+        out.art.tool = provers_.at("zisk").tool;
+        out.art.proof_bytes = ec ? std::nullopt : std::optional<uint64_t>(size);
+        out.art.prove_ms = pp->prove_ms + pp->wrap_ms + pp->export_ms;
+        if (pp->resident) out.art.resident = true;
+        if (pp->start_ms) out.art.timing["startMs"] = pp->start_ms;
+        out.steps = pp->steps;
+        return out;
+    }
     if (j.kind == "leaf") {
         Result<PreExec> ex = fail("unset");
         if (!j.members.empty())
@@ -1431,6 +1485,9 @@ HttpResponse Service::health() {
                            {"gpuPool", p.pool ? p.pool->stats() : json(nullptr)}});
         if (p.pool && pool.is_null()) pool = p.pool->stats();
     }
+    json programs = json::array();
+    for (const auto& [name, sha] : program_sha_)
+        programs.push_back({{"name", name}, {"elfSha256", sha}, {"elf", o_.programs.at(name).string()}});
     const std::string detected = version_token(zisk_line_);
     json h = {{"zisk", detected},
               {"ziskVersionLine", zisk_line_},
@@ -1446,6 +1503,7 @@ HttpResponse Service::health() {
                 {"recurserVK", to_hex(o_.base.recurser_vk)}}},
               {"keysFingerprint", fingerprint_},
               {"leafElfSha256", elf_sha_},
+              {"programs", programs},
               {"allowListElf", allow_list_elf_},
               {"provingKey", opt_str(o_.base.proving_key.string())},
               {"provingKeySnark", opt_str(o_.base.proving_key_snark.string())},
@@ -1558,8 +1616,15 @@ Service::Submitted Service::submit_job(const std::string& kind, const json& para
     }
     if (kind == "leaf")
         if (auto r = write_atomic(dir(id) / "input.mfbd", body); !r) return {id, "", r.error().message};
+    if (kind == "program")
+        if (auto r = write_atomic(dir(id) / "input.zin", body); !r) return {id, "", r.error().message};
     std::lock_guard lock(mu_);
     create_locked(id, kind, chain_id, from, to, std::move(inputs), prover, upload, body.size(), range);
+    if (Job& j = jobs_.at(id); kind == "program" && j.program.empty()) {
+        j.program = params.value("name", "");
+        j.program_elf_sha = params.value("elfSha256", "");
+        save(j);
+    }
     return {id, jobs_.at(id).state, ""};
 }
 
@@ -1684,6 +1749,20 @@ HttpResponse Service::post_verify(const HttpRequest& r) {
                   in->to, {id}, in->prover);
 }
 
+HttpResponse Service::post_program(const HttpRequest& r) {
+    if (!media_type_is(r, "application/octet-stream")) return error(415, "/v1/program needs Content-Type: application/octet-stream");
+    if (!provers_.contains("zisk")) return error(400, "program jobs need --prover zisk");
+    const std::string name = r.query.contains("name") ? r.query.at("name") : "";
+    const auto it = program_sha_.find(name);
+    if (it == program_sha_.end()) return error(400, "program '" + name + "' is not served here (see /v1/health programs)");
+    std::string sha = lower(r.query.contains("elfSha256") ? r.query.at("elfSha256") : "");
+    if (!sha.starts_with("0x")) sha = "0x" + sha;
+    if (sha != it->second) return error(400, "elfSha256 " + sha + " differs from the server's " + name + " ELF " + it->second);
+    if (r.body.empty()) return error(400, "body is empty; send the ZisK stdin file");
+    const json params = {{"elfSha256", sha}, {"name", name}, {"prover", "zisk"}};
+    return submit("program", params, r.body, 0, 0, 0, {}, "zisk", Upload{r.body_ms, r.body.size()});
+}
+
 HttpResponse Service::get_job(const std::string& id, uint64_t wait_s) {
     if (wait_s > 0) {
         if (long_polls_.fetch_add(1) >= kMaxLongPolls) {
@@ -1726,6 +1805,18 @@ HttpResponse Service::get_result(const std::string& id) {
     if (j->kind == "verify")
         return reply(200, {{"jobId", id}, {"kind", "verify"}, {"job", j->inputs.at(0)}, {"ok", opt(j->ok)},
                            {"error", opt_str(j->verify_error)}});
+    if (j->kind == "program") {
+        auto text = read_file(dir(id) / "out" / "program.json");
+        auto m = text ? json::parse(*text, nullptr, false) : json();
+        if (!text || m.is_discarded()) return error(500, "program result missing");
+        m["jobId"] = id;
+        m["proofSha256"] = opt_str(j->proof_sha256);
+        m["gpu"] = opt(j->gpu);
+        m["hardwareId"] = hardware_id_;
+        m["real"] = is_real_tool(j->tool);
+        m["stageMs"] = j->stage_ms;
+        return reply(200, m);
+    }
     const ProofStore store(dir(id) / "out", j->chain_id);
     auto text = read_file(store.manifest_path(j->prover == "zisk" ? kBackend : j->prover, stage_of_kind(j->kind), j->from, j->to));
     auto m = text ? json::parse(*text, nullptr, false) : json();
@@ -1751,6 +1842,11 @@ HttpResponse Service::get_proof(const std::string& id) {
     if (!j) return error(404, "no such job");
     if (j->kind == "verify") return error(404, "a verify job has no proof");
     if (j->state != "done") return error(409, "job is " + j->state);
+    if (j->kind == "program") {
+        auto bytes = read_file(dir(id) / "out" / "program.snark");
+        if (!bytes) return error(500, "cannot read program.snark");
+        return {200, "application/octet-stream", std::move(*bytes)};
+    }
     auto a = load_artifact(*j);
     if (!a) return error(500, a.error().message);
     const fs::path p = served_proof(*a, j->kind);
@@ -2606,6 +2702,11 @@ HttpResponse Service::handle(const HttpRequest& r) {
         if (p == "/v1/wrap") return post_wrap(r);
         return post_verify(r);
     }
+    if (p == "/v1/program") {
+        if (r.method != "POST") return error(405, "use POST");
+        if (stopping()) return error(503, "server is stopping");
+        return post_program(r);
+    }
     if (p == "/v1/range" || p.starts_with("/v1/range/")) return handle_range(r);
     if (p.starts_with("/v1/jobs/")) {
         if (r.method != "GET") return error(405, "use GET");
@@ -2636,6 +2737,8 @@ constexpr const char* kUsage =
     "                        --prover NAME:GPUS is the deprecated per-prover card list (not with --gpu-pool)\n"
     "                        [--zisk-version V (else keys.json zisk, else env ZISK_VERSION, else the build default)]\n"
     "                        [--zisk-resident Z6M_PROVER_ZISK [--zisk-resident-idle-s N (30)]]\n"
+    "                        [--program NAME=ELF]...: another guest program for POST /v1/program (prove, wrap, export);\n"
+    "                         the resident sets it up beside --leaf-elf\n"
     "                        --prover airbender: --airbender-bin PATH --airbender-guest PREFIX --airbender-vk FILE\n"
     "                         [--airbender-env NAME=VALUE]... [--airbender-idle-s N (60)] [--airbender-timeout-s N (900)]:\n"
     "                         block proofs only; a resident prove-dir per card; zisk flags below then apply to --prover zisk only\n"
@@ -2666,7 +2769,7 @@ int run_prove_server(const std::vector<std::string>& args, std::ostream& out, st
         return f;
     }();
     std::map<std::string, std::string> opt;
-    std::vector<std::string> leaf_args, prover_args, airbender_env;
+    std::vector<std::string> leaf_args, prover_args, airbender_env, program_args;
     bool fake = false;
     auto usage = [&](const std::string& m) {
         err << "error: " << m << "\n" << kUsage;
@@ -2677,6 +2780,7 @@ int run_prove_server(const std::vector<std::string>& args, std::ostream& out, st
         if (k == "--allow-fake-leaf") fake = true;
         else if (k == "--prover" && i + 1 < args.size()) prover_args.push_back(args[++i]);
         else if (k == "--airbender-env" && i + 1 < args.size()) airbender_env.push_back(args[++i]);
+        else if (k == "--program" && i + 1 < args.size()) program_args.push_back(args[++i]);
         else if (k == "--gpu") opt[k] = "1";
         else if (kValueFlags.contains(k) && i + 1 < args.size()) {
             if (k == "--leaf-arg") leaf_args.push_back(args[++i]);
@@ -2823,6 +2927,20 @@ int run_prove_server(const std::vector<std::string>& args, std::ostream& out, st
         if (!opt.contains("--leaf-elf")) return usage("missing --leaf-elf");
         if (auto r = apply_backend_flags(opt, kBackend, o.base); !r) return usage(r.error().message);
     }
+    for (const auto& pa : program_args) {
+        const auto eq = pa.find('=');
+        const std::string name = pa.substr(0, eq);
+        if (!zisk_served) return usage("--program needs --prover zisk");
+        if (eq == std::string::npos || name.empty() || eq + 1 == pa.size()) return usage("--program wants NAME=ELF, got '" + pa + "'");
+        if (!std::all_of(name.begin(), name.end(), [](char ch) { return std::isalnum(static_cast<unsigned char>(ch)) || ch == '-' || ch == '_'; }))
+            return usage("--program name '" + name + "' must be letters, digits, - or _");
+        if (o.programs.contains(name)) return usage("--program " + name + " given twice");
+        const fs::path elf = pa.substr(eq + 1);
+        std::error_code pec;
+        if (!fs::is_regular_file(elf, pec)) return usage("--program " + name + ": ELF not found: " + elf.string());
+        o.programs[name] = fs::absolute(elf);
+        o.base.extra_elfs.push_back(fs::absolute(elf));
+    }
     if (airbender_served) {
         for (const char* req : {"--airbender-bin", "--airbender-guest", "--airbender-vk"})
             if (!opt.contains(req)) return usage(std::string("--prover airbender needs ") + req);
@@ -2872,7 +2990,7 @@ int run_prove_server(const std::vector<std::string>& args, std::ostream& out, st
         oo.host, oo.port,
         [max_body](const std::string& path) {
             const bool put = path.starts_with("/v1/range/") && path.find("/block/") != std::string::npos;
-            return path == "/v1/leaf" || put ? max_body : kMaxJsonBody;
+            return path == "/v1/leaf" || path == "/v1/program" || put ? max_body : kMaxJsonBody;
         },
         [&svc](const HttpRequest& r) { return svc.handle(r); });
     if (auto r = http.start(); !r) {

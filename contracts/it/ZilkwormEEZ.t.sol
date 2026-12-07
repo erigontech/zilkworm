@@ -146,7 +146,11 @@ contract ZilkwormEEZTest is Base {
     }
 
     function _real() internal returns (ZilkwormProofSystem rzps, string memory j) {
-        j = vm.readFile("it/fixtures/eez_real_proof.json");
+        return _real("it/fixtures/eez_real_proof.json");
+    }
+
+    function _real(string memory path) internal returns (ZilkwormProofSystem rzps, string memory j) {
+        j = vm.readFile(path);
         ZiskVerifier z = new ZiskVerifier();
         require(z.getRootCVadcopFinal() == vm.parseJsonBytes32(j, ".rootC"), "rootC");
         rzps = new ZilkwormProofSystem(
@@ -197,6 +201,26 @@ contract ZilkwormEEZTest is Base {
 
     function test_realProofFlippedByteRevertsOnChain() public {
         (ZilkwormProofSystem rzps, string memory j) = _real();
+        ProofSystemBatchPerVerificationEntries memory b =
+            _batchFromFixture(j, rzps, vm.parseJsonBytes32(j, ".rollupVkey"));
+        b.proofs[0][3000] = bytes1(uint8(b.proofs[0][3000]) ^ 1);
+        vm.expectRevert(EEZ.InvalidProof.selector);
+        rollups.postAndVerifyBatch(b);
+    }
+
+    /// @dev Window 211-216 proved by the prove server's resident ZisK prover (program job), not a one-shot run.
+    function test_residentProofAccepted() public {
+        (ZilkwormProofSystem rzps, string memory j) = _real("it/fixtures/eez_resident_proof.json");
+        assertTrue(rzps.verify(vm.parseJsonBytes(j, ".proof"), vm.parseJsonBytes32(j, ".publicInputsHash")));
+    }
+
+    function test_residentProofSettlesWindowBatch() public {
+        (ZilkwormProofSystem rzps, string memory j) = _real("it/fixtures/eez_resident_proof.json");
+        rollups.postAndVerifyBatch(_batchFromFixture(j, rzps, vm.parseJsonBytes32(j, ".rollupVkey")));
+    }
+
+    function test_residentProofFlippedByteRevertsOnChain() public {
+        (ZilkwormProofSystem rzps, string memory j) = _real("it/fixtures/eez_resident_proof.json");
         ProofSystemBatchPerVerificationEntries memory b =
             _batchFromFixture(j, rzps, vm.parseJsonBytes32(j, ".rollupVkey"));
         b.proofs[0][3000] = bytes1(uint8(b.proofs[0][3000]) ^ 1);

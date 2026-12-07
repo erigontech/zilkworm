@@ -22,6 +22,7 @@ pub enum Job {
     Leaf {
         input: PathBuf,
         out: PathBuf,
+        elf: Option<PathBuf>,
     },
     Fold {
         a: PathBuf,
@@ -59,7 +60,7 @@ fn opt_path(j: &Value, key: &str) -> Result<Option<PathBuf>> {
     }
 }
 
-/// Ops: leaf{input,out}, fold{a,b,out}, wrap{in,out}, verify{proof,setupVk,pilfflonkVk}.
+/// Ops: leaf{input,out,elf?}, fold{a,b,out}, wrap{in,out}, verify{proof,setupVk,pilfflonkVk}.
 pub fn parse_job(line: &str) -> Result<Job> {
     let j: Value = serde_json::from_str(line).map_err(|e| eyre!("job is not JSON: {e}"))?;
     if !j.is_object() {
@@ -70,7 +71,7 @@ pub fn parse_job(line: &str) -> Result<Job> {
         .and_then(Value::as_str)
         .ok_or_else(|| eyre!("job lacks \"op\""))?;
     let allowed: &[&str] = match op {
-        "leaf" => &["op", "input", "out"],
+        "leaf" => &["op", "input", "out", "elf"],
         "fold" => &["op", "a", "b", "out"],
         "wrap" => &["op", "in", "out"],
         "verify" => &["op", "proof", "setupVk", "pilfflonkVk"],
@@ -88,6 +89,7 @@ pub fn parse_job(line: &str) -> Result<Job> {
         "leaf" => Job::Leaf {
             input: path(&j, "input")?,
             out: path(&j, "out")?,
+            elf: opt_path(&j, "elf")?,
         },
         "fold" => Job::Fold {
             a: path(&j, "a")?,
@@ -246,7 +248,16 @@ mod tests {
             parse_job(r#"{"op":"leaf","input":"i.bin","out":"o.proof"}"#).unwrap(),
             Job::Leaf {
                 input: "i.bin".into(),
-                out: "o.proof".into()
+                out: "o.proof".into(),
+                elf: None
+            }
+        );
+        assert_eq!(
+            parse_job(r#"{"op":"leaf","input":"i","out":"o","elf":"eez.elf"}"#).unwrap(),
+            Job::Leaf {
+                input: "i".into(),
+                out: "o".into(),
+                elf: Some("eez.elf".into())
             }
         );
         assert_eq!(
@@ -306,6 +317,7 @@ mod tests {
                 "unknown field",
             ),
             (r#"{"op":"wrap","input":"p","out":"s"}"#, "unknown field"),
+            (r#"{"op":"leaf","input":"i","out":"o","elf":""}"#, "\"elf\""),
             (r#"{"op":"verify","proof":"p","setupVk":[1,2,3]}"#, "4 u64"),
             (
                 r#"{"op":"verify","proof":"p","setupVk":[1,2,3,-4]}"#,

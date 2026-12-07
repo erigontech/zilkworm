@@ -32,7 +32,10 @@ std::unique_ptr<ProofProducer> make_mock_producer(const Hash& program_vk, const 
 std::unique_ptr<ProofProducer> make_tamper_producer(std::shared_ptr<ProofProducer> inner, const std::string& trigger_file);
 
 // Non-empty message when the startup flags contradict each other.
-std::string producer_flag_error(const std::string& producer, bool raw_vkey_set);
+std::string producer_flag_error(const std::string& producer, bool raw_vkey_set, bool program_vk_set);
+
+// sha256 as 0x-prefixed lowercase hex.
+std::string sha256_hex(const std::string& bytes);
 
 inline constexpr size_t kOnChainProofBytes = 6752;
 
@@ -41,5 +44,10 @@ inline constexpr size_t kOnChainProofBytes = 6752;
 // slots 0..7 and zero elsewhere; when program_vk is set the returned VK must equal it. OUT.times is logged if present.
 std::unique_ptr<ProofProducer> make_zisk_gpu_producer(const std::string& prove_cmd, unsigned timeout_s = 120,
                                                       std::optional<Hash> program_vk = std::nullopt);
+
+// Posts req.input_path to the prove server's /v1/program; elf's sha256 is sent as elfSha256.
+std::unique_ptr<ProofProducer> make_zisk_resident_producer(const std::string& prover_url, const std::string& program,
+                                                           const std::string& elf, unsigned timeout_s = 120,
+                                                           std::optional<Hash> program_vk = std::nullopt);
 
 }  // namespace eez

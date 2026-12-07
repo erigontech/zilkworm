@@ -12,6 +12,7 @@ use zisk_sdk::*;
 
 pub struct ResidentArgs {
     pub elf: PathBuf,
+    pub extra_elfs: Vec<PathBuf>,
     pub proving_key: PathBuf,
     pub proving_key_snark: PathBuf,
     pub aggregation_toml: Option<PathBuf>,
@@ -76,6 +77,13 @@ pub fn run(a: ResidentArgs) -> Result<()> {
     let client = builder.build()?;
     let program = sdk(GuestProgram::from_uri(a.elf.to_string_lossy().as_ref()))?;
     client.setup(&program).emulator_only().run_sync()?;
+    // Extra programs share the keys.
+    let mut extra = Vec::new();
+    for e in &a.extra_elfs {
+        let p = sdk(GuestProgram::from_uri(e.to_string_lossy().as_ref()))?;
+        client.setup(&p).emulator_only().run_sync()?;
+        extra.push((e.canonicalize().wrap_err_with(|| format!("{}", e.display()))?, p));
+    }
     let agg = a.aggregation_toml.as_deref().map(recurser).transpose()?;
     if let Some(r) = &agg {
         client.setup(r).run_sync()?;
@@ -87,9 +95,24 @@ pub fn run(a: ResidentArgs) -> Result<()> {
     proto.flush()?;
     serve(BufReader::new(input), &mut proto, |job| -> Result<Done> {
         match job {
-            Job::Leaf { input, out } => {
+            Job::Leaf { input, out, elf } => {
+                let prog = match elf {
+                    None => &program,
+                    Some(e) => {
+                        let want = e.canonicalize().wrap_err_with(|| format!("{}", e.display()))?;
+                        if want == a.elf.canonicalize()? {
+                            &program
+                        } else {
+                            &extra
+                                .iter()
+                                .find(|(p, _)| *p == want)
+                                .ok_or_else(|| eyre!("{} is not set up (--elf or --extra-elf)", e.display()))?
+                                .1
+                        }
+                    }
+                };
                 let r = client
-                    .prove(&program, ZiskStdin::from_file(input)?)
+                    .prove(prog, ZiskStdin::from_file(input)?)
                     .run_sync()?;
                 sdk(r.save_proof(out))?;
                 sdk(r.verify())?;

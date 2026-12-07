@@ -1,6 +1,13 @@
 #include <gtest/gtest.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
+#include <atomic>
 #include <cstdlib>
+#include <functional>
+#include <thread>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -167,10 +174,126 @@ TEST(ZiskGpuProducer, ReadsProofAndChecksPublicValues) {
   EXPECT_FALSE(make_zisk_gpu_producer(script)->produce(req).status.ok());
 }
 
+// Loopback HTTP stub: one reply per connection from handler(method and target).
+class StubServer {
+ public:
+  explicit StubServer(std::function<std::pair<int, std::string>(const std::string&)> h) : handler_(std::move(h)) {
+    fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ::bind(fd_, reinterpret_cast<sockaddr*>(&a), sizeof a);
+    ::listen(fd_, 16);
+    socklen_t n = sizeof a;
+    ::getsockname(fd_, reinterpret_cast<sockaddr*>(&a), &n);
+    port_ = ntohs(a.sin_port);
+    thread_ = std::thread([this] { loop(); });
+  }
+  ~StubServer() {
+    stop_ = true;
+    ::shutdown(fd_, SHUT_RDWR);
+    ::close(fd_);
+    thread_.join();
+  }
+  std::string url() const { return "http://127.0.0.1:" + std::to_string(port_); }
+  std::vector<std::string> seen;
+
+ private:
+  void loop() {
+    while (!stop_) {
+      const int c = ::accept(fd_, nullptr, nullptr);
+      if (c < 0) return;
+      std::string req;
+      char buf[65536];
+      for (ssize_t k; (k = ::recv(c, buf, sizeof buf, 0)) > 0;) {
+        req.append(buf, static_cast<size_t>(k));
+        const auto he = req.find("\r\n\r\n");
+        if (he == std::string::npos) continue;
+        const auto cl = req.find("Content-Length: ");
+        const size_t len = cl == std::string::npos || cl > he ? 0 : std::stoull(req.substr(cl + 16));
+        if (req.size() >= he + 4 + len) break;
+      }
+      const std::string line = req.substr(0, req.find("\r\n"));
+      seen.push_back(line);
+      const auto [status, body] = handler_(line);
+      const std::string resp = "HTTP/1.1 " + std::to_string(status) + " X\r\nContent-Type: application/json\r\nContent-Length: " +
+                               std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+      ::send(c, resp.data(), resp.size(), MSG_NOSIGNAL);
+      ::close(c);
+    }
+  }
+  std::function<std::pair<int, std::string>(const std::string&)> handler_;
+  int fd_ = -1;
+  uint16_t port_ = 0;
+  std::atomic<bool> stop_{false};
+  std::thread thread_;
+};
+
+TEST(ZiskResidentProducer, PostsTheInputAndChecksTheResult) {
+  const std::string dir = std::getenv("EEZ_TEST_WORK") ? std::string(std::getenv("EEZ_TEST_WORK")) : std::string(".");
+  const std::string in = dir + "/resident-input.zin", elf = dir + "/resident-guest.elf";
+  std::ofstream(in) << "input";
+  std::ofstream(elf) << "guest";
+  Hash h;
+  for (size_t i = 0; i < 32; ++i) h[i] = static_cast<uint8_t>(i + 1);
+  std::string pv(1024, '0');
+  for (size_t i = 0; i < 32; ++i) {
+    const char* d = "0123456789abcdef";
+    const size_t o = 2 * (8 * (i / 4) + i % 4);
+    pv[o] = d[h[i] >> 4];
+    pv[o + 1] = d[h[i] & 15];
+  }
+  const std::string job(64, 'c'), vk(64, '1');
+  std::string proof(2 * kOnChainProofBytes, 'a'), state = "done";
+  int post_status = 202;
+  StubServer srv([&](const std::string& line) -> std::pair<int, std::string> {
+    if (line.starts_with("POST /v1/program?name=eez&elfSha256="))
+      return {post_status, post_status == 202 ? R"({"jobId":")" + job + R"(","state":"queued"})" : R"({"error":"no"})"};
+    if (line.starts_with("GET /v1/jobs/" + job + "?wait="))
+      return {200, R"({"state":")" + state + R"(","error":"boom","gpu":0,"resident":true,"stageMs":{"queue":2,"prove":6600,"wrap":3600,"export":40}})"};
+    if (line.starts_with("GET /v1/jobs/" + job + "/result"))
+      return {200, R"({"programVk":"0x)" + vk + R"(","publicValues":"0x)" + pv + R"(","proofBytes":"0x)" + proof + R"("})"};
+    return {404, R"({"error":"no route"})"};
+  });
+  ProofRequest req;
+  req.digest = h;
+  req.input_path = in;
+  Hash want;
+  want.fill(0x11);
+  auto ok = make_zisk_resident_producer(srv.url(), "eez", elf, 30, want)->produce(req);
+  ASSERT_TRUE(ok.status.ok()) << ok.status.message;
+  EXPECT_EQ(ok.proof, std::string(kOnChainProofBytes, '\xaa'));
+  EXPECT_NE(srv.seen.at(0).find("elfSha256=" + sha256_hex("guest")), std::string::npos) << srv.seen.at(0);
+  std::ifstream ph(in + ".prove.proof.hex");
+  std::string kept;
+  ph >> kept;
+  EXPECT_EQ(kept, proof);
+  want[0] = 0x12;
+  EXPECT_FALSE(make_zisk_resident_producer(srv.url(), "eez", elf, 30, want)->produce(req).status.ok());
+  req.digest[0] ^= 1;
+  EXPECT_FALSE(make_zisk_resident_producer(srv.url(), "eez", elf, 30)->produce(req).status.ok());
+  req.digest[0] ^= 1;
+  proof.pop_back();
+  proof.pop_back();
+  EXPECT_FALSE(make_zisk_resident_producer(srv.url(), "eez", elf, 30)->produce(req).status.ok());
+  proof += "aa";
+  state = "failed";
+  auto failed = make_zisk_resident_producer(srv.url(), "eez", elf, 30)->produce(req);
+  EXPECT_NE(failed.status.message.find("boom"), std::string::npos) << failed.status.message;
+  state = "done";
+  post_status = 400;
+  EXPECT_FALSE(make_zisk_resident_producer(srv.url(), "eez", elf, 30)->produce(req).status.ok());
+  EXPECT_EQ(make_zisk_resident_producer("http://10.0.0.1:1", "eez", elf), nullptr);
+  EXPECT_EQ(make_zisk_resident_producer(srv.url(), "eez", dir + "/missing.elf"), nullptr);
+}
+
 TEST(ProducerFlags, RawVkeyRejectedWithZiskGpu) {
-  EXPECT_FALSE(producer_flag_error("zisk-gpu", true).empty());
-  EXPECT_TRUE(producer_flag_error("zisk-gpu", false).empty());
-  EXPECT_TRUE(producer_flag_error("mock", true).empty());
+  EXPECT_FALSE(producer_flag_error("zisk-resident", true, true).empty());
+  EXPECT_FALSE(producer_flag_error("zisk-gpu", true, true).empty());
+  EXPECT_TRUE(producer_flag_error("zisk-gpu", false, false).empty());
+  EXPECT_TRUE(producer_flag_error("mock", true, false).empty());
+  EXPECT_TRUE(producer_flag_error("zisk-resident", false, true).empty());
+  EXPECT_FALSE(producer_flag_error("zisk-resident", false, false).empty());
 }
 
 TEST(TamperProducer, CorruptsOnceWhileTheFileExists) {

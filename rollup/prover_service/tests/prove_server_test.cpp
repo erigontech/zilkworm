@@ -2401,3 +2401,101 @@ TEST_CASE("range job: the driver proves a batched range and reports each proof's
     for (size_t i = leaves.size(); i < again.size(); ++i) CHECK(again[i]["result"] == "skipped");
     CHECK(children_of(s.pid) == 0);
 }
+
+TEST_CASE("prove server: program jobs prove, wrap and export another guest program", "[prove_server][program]") {
+    Fixture fx("program");
+    std::ofstream(fx.dir / "eez.elf") << "fake eez elf";
+    const std::string eez_sha = sha_hex("fake eez elf");
+    setenv("Z6M_FAKE_ZISK_EXEC", "cp {input} {out}", 1);
+    std::string input(100000, '\0');  // over the 64 KiB JSON body cap
+    for (size_t i = 0; i < 256; ++i) input[i] = static_cast<char>(i + 1);
+    CHECK(run_server_exit(with_args(fx.server_args(fx.dir / "bad"), {"--program", "eez"})) == 2);
+    CHECK(run_server_exit(with_args(fx.server_args(fx.dir / "bad"), {"--program", "eez=" + (fx.dir / "none.elf").string()})) == 2);
+    for (const bool resident : {true, false}) {
+        auto args = with_args(fx.server_args(fx.dir / (resident ? "jobs_r" : "jobs_o")), {"--prover", "zisk:0", "--program", "eez=" + (fx.dir / "eez.elf").string()});
+        if (resident) args = with_args(args, {"--zisk-resident", ROLLUP_FAKE_ZISK});
+        Server s(args, fx.dir / (resident ? "srv_r" : "srv_o"));
+        const json h = http(s.port, "GET", "/v1/health").j();
+        REQUIRE(h["programs"].size() == 1);
+        CHECK(h["programs"][0]["name"] == "eez");
+        CHECK(h["programs"][0]["elfSha256"] == eez_sha);
+        CHECK(http(s.port, "POST", "/v1/program?name=eez&elfSha256=" + fx.elf_sha, input, "application/octet-stream").status == 400);
+        CHECK(http(s.port, "POST", "/v1/program?name=other&elfSha256=" + eez_sha, input, "application/octet-stream").status == 400);
+        CHECK(http(s.port, "POST", "/v1/program?name=eez&elfSha256=" + eez_sha, input).status == 415);
+        const Reply r = http(s.port, "POST", "/v1/program?name=eez&elfSha256=" + eez_sha, input, "application/octet-stream");
+        INFO(r.body);
+        REQUIRE(r.status == 202);
+        const std::string id = r.j()["jobId"];
+        const json j = s.wait(id);
+        CHECK(j["kind"] == "program");
+        CHECK(j["program"] == "eez");
+        CHECK(j["resident"] == (resident ? json(true) : json(nullptr)));
+        for (const char* k : {"prove", "wrap", "export"}) CHECK(j["stageMs"].contains(k));
+        const json res = http(s.port, "GET", "/v1/jobs/" + id + "/result").j();
+        CHECK(res["programVk"] == eez_sha);
+        CHECK(res["rootC"] == sha_hex("z6m-fake-rootc"));
+        CHECK(res["proofBytes"].get<std::string>().size() == 2 + 2 * 32 * kPilfflonkBlake3Words);
+        CHECK(res["publicValues"].get<std::string>().size() == 2 + 2 * 512);
+        CHECK(res["resident"] == resident);
+        const Reply proof = http(s.port, "GET", "/v1/jobs/" + id + "/proof");
+        CHECK(proof.status == 200);
+        CHECK(sha_hex(proof.body) == res["proofSha256"].get<std::string>());
+        const Reply again = http(s.port, "POST", "/v1/program?name=eez&elfSha256=" + eez_sha, input, "application/octet-stream");
+        CHECK(again.status == 200);
+        CHECK(again.j()["jobId"] == id);
+    }
+}
+
+TEST_CASE("prove server: a program job fails when its ELF is not the one it was submitted for", "[prove_server][program]") {
+    Fixture fx("program_sha");
+    std::ofstream(fx.dir / "eez.elf") << "fake eez elf";
+    const std::string eez_sha = sha_hex("fake eez elf");
+    setenv("Z6M_FAKE_ZISK_EXEC", "cp {input} {out}", 1);
+    const auto args = with_args(fx.server_args(fx.dir / "jobs"), {"--prover", "zisk:0", "--program", "eez=" + (fx.dir / "eez.elf").string()});
+    const std::string in1(1000, 'a'), in2(1000, 'b');
+    std::string stale, legacy;
+    {
+        Server s(args, fx.dir / "srv1");
+        const std::string url = "/v1/program?name=eez&elfSha256=" + eez_sha;
+        stale = http(s.port, "POST", url, in1, "application/octet-stream").j()["jobId"];
+        legacy = http(s.port, "POST", url, in2, "application/octet-stream").j()["jobId"];
+        s.wait(stale);
+        s.wait(legacy);
+    }
+    const auto requeue = [&](const std::string& id, const std::optional<std::string>& sha) {
+        const fs::path p = fx.dir / "jobs" / id / "meta.json";
+        json m = json::parse(slurp(p));
+        m["state"] = "queued";
+        if (sha) m["elfSha256"] = *sha;
+        else m.erase("elfSha256");
+        std::ofstream(p, std::ios::trunc) << m.dump(2) << "\n";
+    };
+    requeue(stale, "0x" + std::string(64, 'a'));
+    requeue(legacy, std::nullopt);
+    Server s(args, fx.dir / "srv2");
+    for (const std::string& id : {stale, legacy}) {
+        const json j = s.wait(id, "failed");
+        CHECK(j["error"].get<std::string>().find("ELF differs") != std::string::npos);
+    }
+}
+
+TEST_CASE("prove server: a block proof after a program job on the same resident uses the block ELF", "[prove_server][program]") {
+    Fixture fx("program_then_block");
+    std::ofstream(fx.dir / "eez.elf") << "fake eez elf";
+    const std::string eez_sha = sha_hex("fake eez elf");
+    const fs::path pick = fx.dir / "exec_pick.sh";
+    std::ofstream(pick) << "#!/bin/sh\ncase \"$1\" in *eez.elf) cp \"$2\" \"$3\" ;; *) exec " << ROLLUP_FAKE_LEAF << " " << kFakeLeafFlag
+                        << " --mfbd \"$2\" --witness-json \"$(dirname \"$2\")/witness.json\" --out \"$3\" --chain-id 10200 ;; esac\n";
+    fs::permissions(pick, fs::perms::owner_all);
+    setenv("Z6M_FAKE_ZISK_EXEC", (pick.string() + " {elf} {input} {out}").c_str(), 1);
+    auto args = with_args(fx.server_args(fx.dir / "jobs"), {"--prover", "zisk:0", "--program", "eez=" + (fx.dir / "eez.elf").string()});
+    args = with_args(args, {"--zisk-resident", ROLLUP_FAKE_ZISK});
+    Server s(args, fx.dir / "srv");
+    const std::string input(1000, 'c');
+    const std::string pj = http(s.port, "POST", "/v1/program?name=eez&elfSha256=" + eez_sha, input, "application/octet-stream").j()["jobId"];
+    CHECK(s.wait(pj)["resident"] == true);
+    const std::string la = s.post_leaf(kA, fx.elf_sha);
+    CHECK(s.wait(la)["resident"] == true);
+    CHECK(http(s.port, "GET", "/v1/jobs/" + la + "/result").j()["programVk"] == fx.elf_sha);
+    CHECK(http(s.port, "GET", "/v1/jobs/" + pj + "/result").j()["programVk"] == eez_sha);
+}

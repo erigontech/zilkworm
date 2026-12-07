@@ -2,7 +2,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(eez_prover CXX)
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(gRPC REQUIRED CONFIG)
@@ -22,8 +22,9 @@ add_custom_command(
 
 add_library(eez_prover_core STATIC
   src/keccak.cpp src/rlp.cpp src/fake_backend.cpp src/settlement.cpp src/subprocess.cpp src/proof_producer.cpp src/real_backend.cpp src/stream_handler.cpp src/service.cpp
+  ../backend/remote_http.cpp
   ${GEN_DIR}/prove.pb.cc ${GEN_DIR}/prove.grpc.pb.cc)
-target_include_directories(eez_prover_core PUBLIC src ${GEN_DIR})
+target_include_directories(eez_prover_core PUBLIC src ${GEN_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_link_libraries(eez_prover_core PUBLIC gRPC::grpc++ protobuf::libprotobuf)
 target_compile_options(eez_prover_core PRIVATE -Wall -Wextra)
 

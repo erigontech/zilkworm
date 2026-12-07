@@ -468,8 +468,87 @@ std::vector<std::string> resident_argv(const BackendConfig& c) {
     argv.insert(argv.end(), {"--proving-key", resolve_proving_key(c).string()});
     argv.insert(argv.end(), {"--proving-key-snark", resolve_proving_key_snark(c).string()});
     if (!c.aggregation_toml.empty()) argv.insert(argv.end(), {"--aggregation-toml", c.aggregation_toml.string()});
+    for (const auto& e : c.extra_elfs) argv.insert(argv.end(), {"--extra-elf", e.string()});
     if (c.gpu) argv.push_back("--gpu");
     return argv;
+}
+
+Result<ProgramProof> prove_program(const BackendConfig& c, const fs::path& elf, const fs::path& input, const fs::path& work) {
+    std::error_code ec;
+    fs::create_directories(work, ec);
+    if (ec) return fail("cannot create " + work.string() + ": " + ec.message());
+    const fs::path proof = work / "program.proof.bin", snark = work / "program.snark", exp = work / "program.export.json";
+    for (const auto& f : {proof, snark, exp}) fs::remove(f, ec);
+    ProgramProof out;
+    out.snark = snark;
+    auto tool = [&](const std::vector<std::string>& argv, const char* name) -> Result<uint64_t> {
+        if (c.on_command) c.on_command(argv);
+        auto r = run_command_env(argv, work / (std::string(name) + ".log"), c.zisk_timeout, {}, c.stop, c.env);
+        if (!r) return fail(std::string("zisk ") + name + ": " + r.error().message);
+        return r->ms;
+    };
+    bool one_shot = !c.resident_client;
+    if (!one_shot) {
+        auto resident = [&](const json& job, const char* stage) -> std::expected<ResidentReply, ResidentError> {
+            if (c.on_command) c.on_command({c.zisk_resident.string(), stage});
+            return c.resident_client->run(job, c.zisk_timeout, c.stop);
+        };
+        auto p = resident({{"op", "leaf"}, {"input", input.string()}, {"out", proof.string()}, {"elf", elf.string()}}, "prove");
+        if (!p && p.error().kind == ResidentFailure::job) return fail(p.error().message);
+        if (p) {
+            if (!p->ok) return fail("resident prove: " + p->error);
+            out.resident = true;
+            out.start_ms = p->start_ms;
+            out.prove_ms = p->prove_ms.value_or(p->ms);
+            out.steps = p->steps;
+            auto w = resident({{"op", "wrap"}, {"in", proof.string()}, {"out", snark.string()}}, "wrap");
+            if (!w) return fail("resident wrap: " + w.error().message);
+            if (!w->ok) return fail("resident wrap: " + w->error);
+            out.wrap_ms = w->prove_ms.value_or(w->ms);
+        } else {
+            std::ofstream(work / "prove.log", std::ios::app) << "resident prover unavailable, one-shot fallback: " << p.error().message << "\n";
+            // A resident holds about 41 GB of the GPU.
+            if (c.gpu) c.resident_client->stop();
+            one_shot = true;
+        }
+    }
+    if (one_shot) {
+        std::vector<std::string> pa = {c.zisk_cli.string(), "prove", "-e", elf.string(), "-i", input.string(), "-o", proof.string(), "-y"};
+        std::vector<std::string> wa = {c.zisk_cli.string(), "wrap", "-p", proof.string(), "--pilfflonk",
+                                       "-w", resolve_proving_key_snark(c).string(), "-o", snark.string()};
+        for (auto* a : {&pa, &wa}) {
+            if (!c.proving_key.empty()) a->insert(a->end(), {"-k", c.proving_key.string()});
+            if (c.gpu) a->push_back("-g");
+        }
+        auto p = tool(pa, "prove");
+        if (!p) return std::unexpected(p.error());
+        out.prove_ms = *p;
+        auto w = tool(wa, "wrap");
+        if (!w) return std::unexpected(w.error());
+        out.wrap_ms = *w;
+    }
+    auto e = tool({c.zisk_dev_cli.string(), "export-solidity-calldata", "-p", snark.string(), "-o", exp.string()}, "export");
+    if (!e) return std::unexpected(e.error());
+    out.export_ms = *e;
+    auto text = read_file(exp);
+    if (!text) return std::unexpected(text.error());
+    auto j = json::parse(*text, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) return fail("export is not a JSON object: " + exp.string());
+    for (const char* k : {"programVK", "rootCVadcopFinal", "publicValues", "proofBytes"})
+        if (!j.contains(k) || !j[k].is_string()) return fail(std::string("export lacks ") + k + ": " + exp.string());
+    auto vk = bytes32_from_hex(j["programVK"].get<std::string>());
+    auto rc = bytes32_from_hex(j["rootCVadcopFinal"].get<std::string>());
+    auto pv = from_hex(j["publicValues"].get<std::string>());
+    auto pb = from_hex(j["proofBytes"].get<std::string>());
+    const size_t words = c.zisk_hash == "poseidon1" ? kPilfflonkPoseidon1Words : kPilfflonkBlake3Words;
+    if (!vk || !rc) return fail("export keys are not 32 bytes: " + exp.string());
+    if (!pv || pv->size() != 512) return fail("export publicValues is not 512 bytes: " + exp.string());
+    if (!pb || pb->size() != 32 * words) return fail("export proofBytes is not " + std::to_string(words) + " words: " + exp.string());
+    out.program_vk = *vk;
+    out.root_c = *rc;
+    out.public_values = std::move(*pv);
+    out.proof_bytes = std::move(*pb);
+    return out;
 }
 
 Result<std::unique_ptr<ProofBackend>> make_zisk_backend(const BackendConfig& c) {

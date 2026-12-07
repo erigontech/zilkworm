@@ -95,15 +95,19 @@ Blocks are not executed at Block time: `post_state_root` is the header root and 
 | `--ziskemu CMD` | default `ziskemu` |
 | `--raw-vkey 0x..` | fold this vkey word (devnet signer: `0x000..attester`); unset: derived vkey |
 | `--work-dir DIR`, `--keep-work` | scratch per Finalize (default `.`) |
-| `--proof-producer mock\|zisk-gpu` | default `mock` |
+| `--proof-producer mock\|zisk-gpu\|zisk-resident` | default `mock` |
 | `--mock-program-vk`, `--mock-root-c` | 0x hex or `keccak:text`; defaults `keccak:zilkworm-eez-guest`, `keccak:rootc` (as `ZilkwormProofSystem.t.sol`) |
 | `--zisk-prove-cmd CMD` | `zisk-gpu` only: command run as `CMD INPUT.zin OUT`, which writes `OUT.proof.hex` (6,752 bytes), `OUT.pv.hex`, `OUT.vk.hex` (program VK) and optionally `OUT.times` |
-| `--zisk-prove-timeout-s N` | `zisk-gpu` only: kill the prove command after N seconds (default 120) |
-| `--program-vk 0x..` | `zisk-gpu` only: reject a proof whose `OUT.vk.hex` differs; not allowed with `--raw-vkey` |
+| `--prover-url http://127.0.0.1:PORT` | `zisk-resident` only: a `z6m_prove_server` with `--program NAME=ELF` (loopback, usually the SSH tunnel) |
+| `--prover-program NAME` | `zisk-resident` only: the server's program name (default `eez`); the sha256 of `--elf` is sent as `elfSha256` |
+| `--zisk-prove-timeout-s N` | `zisk-gpu`: kill the prove command after N seconds; `zisk-resident`: give up on the job after N seconds (default 120) |
+| `--program-vk 0x..` | `zisk-gpu`: optional; `zisk-resident`: required. Rejects a proof whose program VK differs; not allowed with `--raw-vkey` |
 
 The `mock` proof is the 768-byte word the `MockZiskVerifier` accepts. `zisk-gpu` runs the prove command after the emulator run and returns the on-chain proof it wrote, after checking the
 512-byte public values against the emulator hash. Each Finalize logs `input_bytes`, `emu_steps`, `emu_ms` to stderr; the
-`zisk-gpu` producer logs `prove_cmd_ms` and the command's `OUT.times`.
+`zisk-gpu` producer logs `prove_cmd_ms` and the command's `OUT.times`. `zisk-resident` posts `input.zin` to `POST /v1/program`,
+long-polls the job and reads its result; it applies the same checks, leaves the same `OUT.*.hex` files beside the input and logs
+`resident_ms` (post to result) with the server's stage timers (`queue_ms`, `gpuLock_ms`, `start_ms`, `prove_ms`, `wrap_ms`, `export_ms`).
 
 Tests: `real_backend_test.cpp` always checks the settlement decoder and mock proof; the window tests run with
 `EEZ_TEST_EEZ_INPUT`, `EEZ_TEST_ZISKEMU`, `EEZ_TEST_ELF` (devnet window 211-216, `zilk_core/dev/eez/testdata`).

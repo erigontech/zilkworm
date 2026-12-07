@@ -254,6 +254,9 @@ enum Command {
         /// Guest ELF
         #[arg(long)]
         elf: PathBuf,
+        /// Extra guest ELF; jobs pick it with "elf"
+        #[arg(long)]
+        extra_elf: Vec<PathBuf>,
         /// Proving key dir
         #[arg(long)]
         proving_key: PathBuf,
@@ -459,17 +462,17 @@ async fn main() -> Result<()> {
         Some(Command::Inspect { proof_path }) => {
             println!("{}", inspect::inspect_json(&proof_path)?);
         }
-        Some(Command::Resident { elf, proving_key, proving_key_snark, aggregation_toml, gpu }) => {
+        Some(Command::Resident { elf, extra_elf, proving_key, proving_key_snark, aggregation_toml, gpu }) => {
             #[cfg(feature = "resident")]
             {
-                let a = resident_sdk::ResidentArgs { elf, proving_key, proving_key_snark, aggregation_toml, gpu };
+                let a = resident_sdk::ResidentArgs { elf, extra_elfs: extra_elf, proving_key, proving_key_snark, aggregation_toml, gpu };
                 std::thread::spawn(move || resident_sdk::run(a))
                     .join()
                     .map_err(|_| eyre!("resident thread panicked"))??;
             }
             #[cfg(not(feature = "resident"))]
             {
-                let _ = (elf, proving_key, proving_key_snark, aggregation_toml, gpu);
+                let _ = (elf, extra_elf, proving_key, proving_key_snark, aggregation_toml, gpu);
                 bail!("built without the `resident` feature (needs the ZisK 1.4.0-alpha SDK)");
             }
         }

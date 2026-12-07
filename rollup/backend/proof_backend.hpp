@@ -92,6 +92,7 @@ struct BackendConfig {
     std::string zisk_hash;                  // keys.json hash; empty: blake3
     std::optional<Bytes32> pilfflonk_vk_sha256;  // keys.json pilfflonkVk
     std::filesystem::path zisk_resident;    // z6m_prover_zisk for the resident prover; empty: one-shot
+    std::vector<std::filesystem::path> extra_elfs;  // other guest programs the resident sets up
     std::chrono::seconds zisk_resident_idle{30};
     std::shared_ptr<ZiskResidentClient> resident_client;  // shared across jobs; empty: the backend makes one
     std::shared_ptr<VersionCache> version_cache;

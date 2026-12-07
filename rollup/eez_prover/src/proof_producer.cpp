@@ -5,7 +5,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <thread>
 
+#include "backend/remote_http.hpp"
 #include "subprocess.hpp"
 
 namespace eez {
@@ -109,6 +111,68 @@ bool read_hex_file(const std::string& path, std::string* out) {
   return !out->empty();
 }
 
+// Checks size, VK, and public values (digest in slots 0..7).
+Status check_proof(const ProofRequest& req, const std::string& proof, const std::string& pv, const std::string& vk,
+                   const std::optional<Hash>& want_vk) {
+  if (proof.size() != kOnChainProofBytes)
+    return {kInternal, "on-chain proof is " + std::to_string(proof.size()) + " bytes, want " + std::to_string(kOnChainProofBytes)};
+  if (want_vk && (vk.size() != 32 || std::memcmp(vk.data(), want_vk->data(), 32) != 0))
+    return {kInternal, "program VK from the prover differs from --program-vk"};
+  bool ok = pv.size() == 512;
+  for (size_t i = 0; ok && i < 512; ++i) {
+    const size_t slot = i / 8, byte = i % 8;
+    const uint8_t want = slot < 8 && byte < 4 ? req.digest[4 * slot + byte] : 0;
+    ok = static_cast<uint8_t>(pv[i]) == want;
+  }
+  if (!ok) return {kInternal, "proof public values differ from the emulator hash"};
+  return {};
+}
+
+bool hex_to_bytes(const std::string& t, std::string* out) {
+  auto nib = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+  const size_t i0 = t.rfind("0x", 0) == 0 ? 2 : 0;
+  if ((t.size() - i0) % 2) return false;
+  out->clear();
+  for (size_t i = i0; i < t.size(); i += 2) {
+    const int hi = nib(t[i]), lo = nib(t[i + 1]);
+    if (hi < 0 || lo < 0) return false;
+    out->push_back(static_cast<char>(hi << 4 | lo));
+  }
+  return true;
+}
+
+std::string hex_of(const std::string& b) {
+  static const char* d = "0123456789abcdef";
+  std::string s;
+  for (unsigned char c : b) {
+    s.push_back(d[c >> 4]);
+    s.push_back(d[c & 15]);
+  }
+  return s;
+}
+
+// Flat lookups in the server's JSON replies; values carry no escapes.
+std::string json_str(const std::string& body, const std::string& key, size_t from = 0) {
+  const std::string k = "\"" + key + "\":";
+  size_t p = body.find(k, from);
+  if (p == std::string::npos) return "";
+  p += k.size();
+  while (p < body.size() && body[p] == ' ') ++p;
+  if (p >= body.size() || body[p] != '"') return "";
+  const size_t e = body.find('"', p + 1);
+  return e == std::string::npos ? "" : body.substr(p + 1, e - p - 1);
+}
+
+std::optional<uint64_t> json_u64(const std::string& body, const std::string& key, size_t from = 0) {
+  const std::string k = "\"" + key + "\":";
+  size_t p = body.find(k, from);
+  if (p == std::string::npos) return std::nullopt;
+  p += k.size();
+  while (p < body.size() && body[p] == ' ') ++p;
+  if (p >= body.size() || body[p] < '0' || body[p] > '9') return std::nullopt;
+  return std::strtoull(body.c_str() + p, nullptr, 10);
+}
+
 class ZiskGpuProducer final : public ProofProducer {
  public:
   ZiskGpuProducer(std::string cmd, unsigned timeout_s, std::optional<Hash> vk)
@@ -140,27 +204,9 @@ class ZiskGpuProducer final : public ProofProducer {
       r.status = {kInternal, "zisk prove command wrote no proof or public values"};
       return r;
     }
-    if (proof.size() != kOnChainProofBytes) {
-      r.status = {kInternal, "on-chain proof is " + std::to_string(proof.size()) + " bytes, want " + std::to_string(kOnChainProofBytes)};
-      return r;
-    }
-    if (vk_) {
-      std::string vk;
-      if (!read_hex_file(out + ".vk.hex", &vk) || vk.size() != 32 || std::memcmp(vk.data(), vk_->data(), 32) != 0) {
-        r.status = {kInternal, "program VK from the prove command differs from --program-vk"};
-        return r;
-      }
-    }
-    bool ok = pv.size() == 512;
-    for (size_t i = 0; ok && i < 512; ++i) {
-      const size_t slot = i / 8, byte = i % 8;
-      const uint8_t want = slot < 8 && byte < 4 ? req.digest[4 * slot + byte] : 0;
-      ok = static_cast<uint8_t>(pv[i]) == want;
-    }
-    if (!ok) {
-      r.status = {kInternal, "proof public values differ from the emulator hash"};
-      return r;
-    }
+    std::string vk;
+    if (vk_ && !read_hex_file(out + ".vk.hex", &vk)) vk.clear();
+    if (r.status = check_proof(req, proof, pv, vk, vk_); !r.status.ok()) return r;
     std::ifstream tf(out + ".times");
     std::string times((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
     for (char& c : times)
@@ -173,6 +219,84 @@ class ZiskGpuProducer final : public ProofProducer {
 
  private:
   std::string cmd_;
+  unsigned timeout_s_;
+  std::optional<Hash> vk_;
+};
+
+class ZiskResidentProducer final : public ProofProducer {
+ public:
+  ZiskResidentProducer(zilk::rollup::HttpUrl url, std::string program, std::string elf_sha, unsigned timeout_s, std::optional<Hash> vk)
+      : url_(std::move(url)), program_(std::move(program)), elf_sha_(std::move(elf_sha)), timeout_s_(timeout_s), vk_(vk) {}
+  ProofResult produce(const ProofRequest& req) override {
+    using namespace std::chrono;
+    ProofResult r;
+    auto bad = [&](const std::string& m) {
+      r.status = {kInternal, m};
+      return r;
+    };
+    std::ifstream f(req.input_path, std::ios::binary);
+    if (req.input_path.empty() || !f) return bad("zisk-resident producer needs an input file");
+    const std::string body((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    const auto t0 = steady_clock::now(), deadline = t0 + seconds(timeout_s_);
+    auto left = [&] { return duration_cast<milliseconds>(deadline - steady_clock::now()); };
+    auto call = [&](std::string_view method, const std::string& target, std::string_view type, std::string_view data,
+                    milliseconds cap) {
+      zilk::rollup::HttpLimits lim;
+      lim.timeout = std::max(milliseconds(1000), std::min(cap, left()));
+      lim.max_body = size_t{4} << 20;
+      return zilk::rollup::http_request(url_, method, target, type, data, lim);
+    };
+    std::string id;
+    while (id.empty()) {
+      auto p = call("POST", "/v1/program?name=" + program_ + "&elfSha256=" + elf_sha_, "application/octet-stream", body, seconds(60));
+      if (p && (p->status == 200 || p->status == 202)) id = json_str(p->body, "jobId");
+      else if (p && p->status < 500) return bad("prover server refused the program job (" + std::to_string(p->status) + "): " + p->body);
+      if (id.empty() && left() <= milliseconds(0)) return bad("prover server unreachable: " + (p ? p->body : p.error().message));
+      if (id.empty()) std::this_thread::sleep_for(milliseconds(500));
+    }
+    const auto posted = steady_clock::now();
+    std::string job;
+    for (;;) {
+      if (left() <= milliseconds(0)) return bad("program job " + id + " not done after " + std::to_string(timeout_s_) + " s");
+      auto s = call("GET", "/v1/jobs/" + id + "?wait=20", "", "", seconds(30));
+      if (!s || s->status >= 500) {
+        std::this_thread::sleep_for(milliseconds(500));
+        continue;
+      }
+      if (s->status != 200) return bad("program job " + id + " status " + std::to_string(s->status) + ": " + s->body);
+      const std::string state = json_str(s->body, "state");
+      if (state == "failed") return bad("program job " + id + " failed: " + json_str(s->body, "error"));
+      if (state == "done") {
+        job = s->body;
+        break;
+      }
+    }
+    auto res = call("GET", "/v1/jobs/" + id + "/result", "", "", seconds(30));
+    if (!res || res->status != 200) return bad("cannot read the result of program job " + id);
+    std::string proof, pv, vk;
+    if (!hex_to_bytes(json_str(res->body, "proofBytes"), &proof) || !hex_to_bytes(json_str(res->body, "publicValues"), &pv) ||
+        !hex_to_bytes(json_str(res->body, "programVk"), &vk))
+      return bad("program job " + id + " result lacks proofBytes, publicValues or programVk");
+    if (r.status = check_proof(req, proof, pv, vk, vk_); !r.status.ok()) return r;
+    // Same files as the zisk-gpu prove command leaves, for replay tools.
+    for (const auto& [ext, v] : {std::pair{".proof.hex", &proof}, std::pair{".pv.hex", &pv}, std::pair{".vk.hex", &vk}})
+      std::ofstream(req.input_path + ".prove" + ext) << hex_of(*v) << "\n";
+    const auto ms = duration_cast<milliseconds>(steady_clock::now() - t0).count();
+    const auto post_ms = duration_cast<milliseconds>(posted - t0).count();
+    const size_t sm = job.find("\"stageMs\":");
+    std::cerr << "eez_prover prove " << req.from_block << ".." << req.to_block << " resident_ms=" << ms << " post_ms=" << post_ms
+              << " proof_bytes=" << proof.size() << " job=" << id.substr(0, 16);
+    for (const char* k : {"queue", "gpuLock", "start", "prove", "wrap", "export"})
+      if (auto v = sm == std::string::npos ? std::nullopt : json_u64(job, k, sm)) std::cerr << " " << k << "_ms=" << *v;
+    if (auto g = json_u64(job, "gpu")) std::cerr << " gpu=" << *g;
+    std::cerr << " resident=" << (job.find("\"resident\":true") != std::string::npos ? 1 : 0) << "\n";
+    r.proof = std::move(proof);
+    return r;
+  }
+
+ private:
+  zilk::rollup::HttpUrl url_;
+  std::string program_, elf_sha_;
   unsigned timeout_s_;
   std::optional<Hash> vk_;
 };
@@ -197,9 +321,10 @@ class TamperProducer final : public ProofProducer {
 
 }  // namespace
 
-std::string producer_flag_error(const std::string& producer, bool raw_vkey_set) {
-  if (raw_vkey_set && producer == "zisk-gpu")
-    return "--raw-vkey cannot be combined with --proof-producer zisk-gpu: the real proof binds the guest-derived vkey";
+std::string producer_flag_error(const std::string& producer, bool raw_vkey_set, bool program_vk_set) {
+  if (producer == "zisk-resident" && !program_vk_set) return "--proof-producer zisk-resident needs --program-vk";
+  if (raw_vkey_set && (producer == "zisk-gpu" || producer == "zisk-resident"))
+    return "--raw-vkey cannot be combined with --proof-producer " + producer + ": the real proof binds the guest-derived vkey";
   return "";
 }
 std::unique_ptr<ProofProducer> make_tamper_producer(std::shared_ptr<ProofProducer> inner, const std::string& file) {
@@ -210,6 +335,25 @@ std::unique_ptr<ProofProducer> make_mock_producer(const Hash& vk, const Hash& ro
 }
 std::unique_ptr<ProofProducer> make_zisk_gpu_producer(const std::string& cmd, unsigned timeout_s, std::optional<Hash> program_vk) {
   return std::make_unique<ZiskGpuProducer>(cmd, timeout_s, program_vk);
+}
+std::unique_ptr<ProofProducer> make_zisk_resident_producer(const std::string& prover_url, const std::string& program,
+                                                           const std::string& elf, unsigned timeout_s, std::optional<Hash> program_vk) {
+  auto url = zilk::rollup::check_prover_url(prover_url, false);
+  if (!url) return nullptr;
+  std::ifstream f(elf, std::ios::binary);
+  if (!f) return nullptr;
+  const std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  return std::make_unique<ZiskResidentProducer>(*url, program, sha256_hex(bytes), timeout_s, program_vk);
+}
+std::string sha256_hex(const std::string& bytes) {
+  const Hash h = sha256(bytes);
+  static const char* d = "0123456789abcdef";
+  std::string s = "0x";
+  for (uint8_t b : h) {
+    s.push_back(d[b >> 4]);
+    s.push_back(d[b & 15]);
+  }
+  return s;
 }
 
 }  // namespace eez

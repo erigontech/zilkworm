@@ -643,6 +643,14 @@ int cmd_inspect(int argc, char** argv) {
 
 // Fake of `z6m_prover_zisk resident`: one JSON job per stdin line.
 int cmd_resident(int argc, char** argv) {
+    std::set<std::string> extra;
+    std::vector<char*> kept;
+    for (int i = 0; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--extra-elf" && i + 1 < argc) extra.insert(argv[++i]);
+        else kept.push_back(argv[i]);
+    }
+    argc = static_cast<int>(kept.size());
+    argv = kept.data();
     auto a = parse("resident",
                    {{0, "elf", true}, {0, "proving-key", true}, {0, "proving-key-snark", true}, {0, "aggregation-toml", true},
                     {0, "gpu", false}, {'v', "verbose", false}},
@@ -684,14 +692,16 @@ int cmd_resident(int argc, char** argv) {
             std::vector<std::string> args = {"cargo-zisk"};
             const std::string op = j["op"];
             auto s = [&](const char* k) { return j.contains(k) && j[k].is_string() ? j[k].get<std::string>() : std::string(); };
-            if (op == "leaf") args.insert(args.end(), {"prove", "-e", elf, "-i", s("input"), "-o", s("out"), "-y"});
+            const std::string pick = s("elf").empty() ? elf : s("elf");
+            if (op == "leaf" && pick != elf && !extra.contains(pick)) why = pick + " is not set up (--elf or --extra-elf)";
+            else if (op == "leaf") args.insert(args.end(), {"prove", "-e", pick, "-i", s("input"), "-o", s("out"), "-y"});
             else if (op == "fold") args.insert(args.end(), {"aggregate", "-a", toml, "--proof-a", s("a"), "--proof-b", s("b"), "-o", s("out")});
             else if (op == "wrap") args.insert(args.end(), {"wrap", "-p", s("in"), "--pilfflonk", "-o", s("out")});
             else if (op == "verify") {
                 args.insert(args.end(), {"verify", "-p", s("proof")});
                 if (!s("setupVk").empty()) args.insert(args.end(), {"--setup-vk", s("setupVk")});
                 if (!s("pilfflonkVk").empty()) args.insert(args.end(), {"--pilfflonk-vk", s("pilfflonkVk")});
-            } else why = "unknown op '" + op + "'";
+            } else if (why.empty()) why = "unknown op '" + op + "'";
             if (why.empty()) {
                 std::vector<char*> cargv;
                 for (auto& x : args) cargv.push_back(x.data());
