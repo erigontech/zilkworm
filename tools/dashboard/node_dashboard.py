@@ -182,21 +182,6 @@ def _pid_ages(name=None):
     return out
 
 
-def fs_root(path):
-    """True if path is a filesystem's own root; a bind mount of a subdirectory (as inside a container) is not."""
-    if not os.path.ismount(path):
-        return False
-    rp = os.path.realpath(path)
-    try:
-        for l in open("/proc/self/mountinfo"):
-            f = l.split()
-            if len(f) > 4 and f[4] == rp:
-                root = f[3]  # last entry wins (stacked mounts)
-        return root == "/"
-    except (OSError, UnboundLocalError):
-        return True
-
-
 def fs_key(path):
     """Same disk = same statvfs totals (a container's overlay root reports its upper filesystem's)."""
     v = os.statvfs(path)
@@ -235,7 +220,7 @@ def _kv(text):
 
 
 class Usage:
-    """Node container (cgroup v2) and host CPU/memory: sampled every SAMPLE_S, averaged over AVG_S."""
+    """Node container (cgroup v2) CPU/memory only, sampled every SAMPLE_S, averaged over AVG_S; host = RAM size for the no-cap case."""
 
     SAMPLE_S, AVG_S, SERIES_S = 2.0, 60.0, 300.0  # 60 s = five slots
 
@@ -261,10 +246,8 @@ class Usage:
         return self.cg
 
     def _sample(self):
-        cpu = [int(x) for x in _read("/proc/stat").split("\n", 1)[0].split()[1:9]] or [0]
         mi = {l.split(":")[0]: int(l.split()[1]) << 10 for l in _read("/proc/meminfo").splitlines() if l.split()[1:2]}
-        out = dict(t=time.monotonic(), h_busy=sum(cpu) - sum(cpu[3:5]), h_all=sum(cpu),  # idle+iowait = not busy
-                   h_used=mi.get("MemTotal", 0) - mi.get("MemAvailable", 0), h_total=mi.get("MemTotal", 0), cg=None)
+        out = dict(t=time.monotonic(), h_total=mi.get("MemTotal", 0), cg=None)
         cg = self._cgroup()
         if cg:
             st, mx = _kv(_read(cg + "/memory.stat")), _read(cg + "/memory.max").strip()
@@ -295,10 +278,8 @@ class Usage:
             return None
         a, b, g = s[0], s[-1], 1 << 30
         dt, mean = b["t"] - a["t"], lambda k: sum(x[k] for x in s) / len(s)
-        ncpu, hd = os.cpu_count() or 1, b["h_all"] - a["h_all"]
-        out = dict(window_s=round(dt), samples=len(s), cores=ncpu, cpu_model=self.model, sample_s=self.SAMPLE_S,
-                   host=dict(cpu_pct=round(100 * (b["h_busy"] - a["h_busy"]) / hd, 1) if hd > 0 else None,
-                             mem_gib=round(mean("h_used") / g, 1), mem_total_gib=round(b["h_total"] / g, 1)))
+        out = dict(window_s=round(dt), samples=len(s), cores=os.cpu_count() or 1, cpu_model=self.model, sample_s=self.SAMPLE_S,
+                   host=dict(mem_total_gib=round(b["h_total"] / g, 1)))
         if b["cg"] and b["n_usec"] is not None and a["n_usec"] is not None and dt > 0:
             cores = (b["n_usec"] - a["n_usec"]) / 1e6 / dt
             out["node"] = dict(cpu_pct=round(100 * cores, 1),  # 100% = one core busy
@@ -320,7 +301,7 @@ def _feed_line(l):
 
 
 class PathSize:
-    """Allocated bytes under each disk path (a mount point counts as its filesystem's used space); walked on a thread every WALK_S."""
+    """Allocated bytes under each disk path (its own files only, never the whole filesystem); walked on a thread every WALK_S."""
 
     WALK_S = 120
 
@@ -353,10 +334,9 @@ class PathSize:
         while True:
             for name, path in self.paths.items():
                 try:
-                    root = fs_root(path)
-                    b = shutil.disk_usage(path).used if root else self._walk(path)
+                    b = self._walk(path)
                     with self.lock:
-                        self.v[name] = (b, root)
+                        self.v[name] = b
                 except OSError:
                     pass
             time.sleep(self.WALK_S)
@@ -435,11 +415,10 @@ class Status:
         for name, path in self.cfg["disks"].items():
             try:
                 du = shutil.disk_usage(path)
-                disk[name] = dict(pct=round(100 * du.used / (du.used + du.free)), free_g=du.free >> 30,
-                                  dev=fs_key(path), used_gib=round(du.used / (1 << 30), 1), total_gib=round((du.used + du.free) / (1 << 30), 1))
+                disk[name] = dict(dev=fs_key(path), full_pct=round(100 * du.used / (du.used + du.free)))  # full_pct: alert only
                 sz = self.sizes.get(name)
-                if sz:
-                    disk[name].update(size_gib=round(sz[0] / (1 << 30), 1), mount=sz[1])  # size of the path's contents
+                if sz is not None:
+                    disk[name]["size_gib"] = round(sz / (1 << 30), 1)  # zilkworm's files under the path
             except OSError:
                 pass
         self.v = dict(containers=cont, units=units, disk=disk, txfeed=self._txfeed())
@@ -574,14 +553,12 @@ def render(S, width):
     L.append("")
     sv = " ".join(f"{(C['g'] if c['status'] == 'running' else C['r'])}{clean(k)}{C['x']}" for k, c in st_.get("containers", {}).items())
     un = " ".join(f"{(C['g'] if v == 'active' else C['y'])}{clean(k)}{C['x']}" for k, v in st_.get("units", {}).items())
-    dk = "  ".join(f"{clean(k)} {v['pct']}% ({v['free_g']}G free)" for k, v in st_.get("disk", {}).items())
+    dk = "  ".join(f"{clean(k)} {v['size_gib']} GiB" for k, v in st_.get("disk", {}).items() if v.get("size_gib") is not None)
     us, ru = st_.get("usage"), ""
     if us:
-        nd, hs = us.get("node"), us["host"]
-        ru = ((f"node cpu {nd['cpu_pct']}% (100% = 1 core)  mem {nd['mem_gib']}"
-               + (f"/{nd['max_gib']}" if nd["max_gib"] else "") + f" GiB (anon {nd['anon_gib']}, page cache {nd['file_gib']})   " if nd else "")
-              + f"host cpu {hs['cpu_pct']}% of {us['cores']}  mem {hs['mem_gib']}/{hs['mem_total_gib']} GiB"
-              + f"  {C['d']}({us['window_s']} s avg){C['x']}")
+        nd = us.get("node")
+        ru = (f"node cpu {nd['cpu_pct']}% (100% = 1 core)  mem {nd['mem_gib']}" + (f"/{nd['max_gib']}" if nd["max_gib"] else "")
+              + f" GiB (anon {nd['anon_gib']}, page cache {nd['file_gib']})  {C['d']}({us['window_s']} s avg){C['x']}") if nd else ""
     tf, pl, ic = st_.get("txfeed"), S.get("pool"), S.get("incl")
     tx = " ".join(x for x in (
         pl and f"pool {pl.get('pending', '?')} pending, {pl.get('blobs', '?')} blobs",
@@ -803,7 +780,7 @@ def load_config(a):
         containers=names((c.get("containers") or []) + a.container),
         units=names((c.get("units") or []) + a.unit),
         allowed_hosts=[],
-        disks={**(c.get("disks") or {"System": "/"}), **pairs(a.disk, "--disk")},
+        disks={**(c.get("disks") or {}), **pairs(a.disk, "--disk")},
         build_tag_file=c.get("build_tag_file"),
         container_logs={str(k): str(v) for k, v in (c.get("container_logs") or {}).items()},  # inside: container -> log name
     )
