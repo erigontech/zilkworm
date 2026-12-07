@@ -596,10 +596,10 @@ TEST_CASE("extent store: every advice arm answers the same rows and names only i
         (*r)->set_prefault_mode(mode);
         (*r)->reset_meter();
         for (const auto& [p, row] : m) {
-            const auto got = (*r).get(p);
+            const auto got = (*r)->get(p);
             REQUIRE(got.has_value());
             CHECK(*got == ByteView{row});
-            const auto n = (*r).get_copy(p, buf.data(), buf.size());
+            const auto n = (*r)->get_copy(p, buf.data(), buf.size());
             REQUIRE(n.has_value());
             CHECK(*n == row.size());
             CHECK(std::memcmp(buf.data(), row.data(), row.size()) == 0);
