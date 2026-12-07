@@ -1232,6 +1232,7 @@ struct Rig {
     BlockPipeline::TestHooks hooks;  // the pipeline points at this: it must outlive the pipeline
     std::unique_ptr<BlockPipeline> pipe;
     unsigned width_asked{0};  //!< the Config::warm_width the pipeline runs at
+    bool async_commit{false};  //!< Config::async_commit; run() joins the commit as the next block's execute does
 
     //! `width` (if not negative): Config::warm_width; otherwise the node's default.
     //! `rounds_asked` (when not 4): Config::pool_prewarm_threads, to ask the reader budget for more than it holds.
@@ -1262,6 +1263,7 @@ struct Rig {
         pc.root_writes_only = rwo;
         if (width >= 0) pc.warm_width = static_cast<unsigned>(width);
         if (tune) tune(pc);
+        async_commit = pc.async_commit;
         width_asked = pc.warm_width;
         pc.test_hooks = &hooks;
         hooks.warm_probe_for_test = [p = probe](const PathJob& j) { p->hit(j); };
@@ -1306,6 +1308,7 @@ struct Rig {
         const auto t0 = Clock::now();
         probe->started = t0;
         auto out = pipe->execute(std::move(copy));
+        if (async_commit) REQUIRE(pipe->sync().has_value());  // the next block's execute joins the commit, as the node's does
         if (took != nullptr) *took = std::chrono::duration_cast<microseconds>(Clock::now() - t0);
         probe->returned.store(true);
         return out;
@@ -2550,10 +2553,16 @@ TEST_CASE("BlockPipeline with --warm-reads: a key a later transaction writes is 
     Rig late{"wr_late", 4, 0, 2, -1, false, 4, true, /*rwo*/true, [](BlockPipeline::Config& pc) {
                  pc.warm_reads_late = true;
              }};
+    Rig async{"wr_async", 4, 0, 2, -1, false, 4, true, /*rwo*/true, [](BlockPipeline::Config& pc) {
+                 pc.warm_reads_late = true;
+                 pc.async_commit = true;
+             }};
     auto now_cls = std::make_shared<ClassProbe>();
     auto late_cls = std::make_shared<ClassProbe>();
+    auto async_cls = std::make_shared<ClassProbe>();
     now.hooks.warm_class_probe_for_test = [p = now_cls](const PathJob& j, uint8_t c) { p->hit(j, c); };
     late.hooks.warm_class_probe_for_test = [p = late_cls](const PathJob& j, uint8_t c) { p->hit(j, c); };
+    async.hooks.warm_class_probe_for_test = [p = async_cls](const PathJob& j, uint8_t c) { p->hit(j, c); };
     std::vector<Signer> signers;
     for (uint64_t i = 1; i <= 3; ++i) signers.emplace_back(i);  // 4 txs in a block are speculated
     std::vector<uint64_t> nonces(signers.size(), 0);
@@ -2563,11 +2572,16 @@ TEST_CASE("BlockPipeline with --warm-reads: a key a later transaction writes is 
     Contracts contracts_late{};
     deploy_contracts(late, signers, nonces_late, contracts_late, 1);
     CHECK(contracts.ro == contracts_late.ro);
+    std::vector<uint64_t> nonces_async(signers.size(), 0);
+    Contracts contracts_async{};
+    deploy_contracts(async, signers, nonces_async, contracts_async, 1);
+    CHECK(contracts_async.ro == contracts_late.ro);
     std::vector<evmc::address> universe;
     for (const auto& s : signers) universe.push_back(s.address);
     universe.push_back(contracts.rw);
     universe.push_back(contracts.ro);
     uint64_t number = 3;
+    uint64_t prev_async_ro = 0;
     for (int blk = 0; blk < 3; ++blk) {
         std::vector<silkworm::Transaction> txs;
         // The call reads slot 9 of the read-only contract; the transfer writes its account.
@@ -2577,6 +2591,7 @@ TEST_CASE("BlockPipeline with --warm-reads: a key a later transaction writes is 
         txs.push_back(transfer(signers[2], nonces[2]++, addr(700000 + static_cast<uint64_t>(blk)), 1));
         const auto parent = now.header(number);
         REQUIRE(late.header(number) == parent);
+        REQUIRE(async.header(number) == parent);
         const auto probe = now.run(block_of(now, parent, {}, txs));
         REQUIRE(probe.status == Status::kInvalid);
         REQUIRE(probe.validation_error == "state root mismatch");
@@ -2584,11 +2599,14 @@ TEST_CASE("BlockPipeline with --warm-reads: a key a later transaction writes is 
         block.header.state_root = probe.state_root;
         now_cls->forget();  // the probe run's warms are not the block's
         late_cls->forget();
+        async_cls->forget();
         const auto a = now.run(block);
         const auto b = late.run(block);
-        INFO("block " << number << ": " << a.validation_error << " / " << b.validation_error);
+        const auto c = async.run(block);
+        INFO("block " << number << ": " << a.validation_error << " / " << b.validation_error << " / " << c.validation_error);
         REQUIRE(a.status == Status::kValid);
         REQUIRE(b.status == Status::kValid);
+        REQUIRE(c.status == Status::kValid);
         ++number;
         // The same block, byte for byte, on both arms.
         CHECK(b.state_root == a.state_root);
@@ -2614,6 +2632,25 @@ TEST_CASE("BlockPipeline with --warm-reads: a key a later transaction writes is 
         CHECK(now_cls->warmed_as(slot_path(contracts.ro, 9), 0));
         CHECK(late_cls->warmed_as(slot_path(contracts_late.ro, 9), 2));
         CHECK_FALSE(late_cls->warmed_as(slot_path(contracts_late.ro, 9), 0));
+        // The async arm: the reply returns before the commit, so the commit thread drains the read-only queue.
+        CHECK(c.state_root == a.state_root);
+        CHECK(c.witness_bytes == a.witness_bytes);
+        CHECK(async.witness(number) == now.witness(number));
+        CHECK_FALSE(async.witness(number).empty());
+        CHECK(async.state(universe) == now.state(universe));
+        CHECK(async.header(number) == now.header(number));
+        CHECK(c.us.rwo_root_bad == 0);
+        CHECK(c.warm_reads_arm == std::optional<bool>{true});
+        CHECK(c.us.warm_ro_keys > 0);
+        CHECK(c.us.warm_done < c.us.warm_distinct);  // the read-only ones wait for the commit thread
+        CHECK(async_cls->warmed_as(account_path(contracts_async.ro), 1));
+        CHECK(async_cls->warmed_as(slot_path(contracts_async.ro, 9), 2));
+        CHECK_FALSE(async_cls->warmed_as(slot_path(contracts_async.ro, 9), 0));
+        if (blk > 0) {  // this outcome carries the previous block's late drain: the reply preceded it
+            CHECK(c.us.warm_late_keys > 0);
+            CHECK(c.us.warm_late_keys == prev_async_ro);
+        }
+        prev_async_ro = c.us.warm_ro_keys;
     }
 }
 
