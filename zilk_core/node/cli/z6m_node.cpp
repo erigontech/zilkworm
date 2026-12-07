@@ -1225,7 +1225,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--extent-dir") dbo.extent_dir = next("--extent-dir");
         else if (a == "--verify-stub-reads") dbo.verify_stub_reads = true;
         else if (a == "--stub-storage-leaves") dbo.stub_storage_leaves = true;
-        else if (a == "--no-extent-prefault") dbo.extent_prefault = ExtentPrefault::kOff;
+        else if (a == "--no-extent-prefault") {
+            dbo.extent_prefault = ExtentPrefault::kOff;
+            extent_prefault_random = false;
+        }
         else if (a == "--extent-map-random") {
             const auto k = parse_knob(next("--extent-map-random"), /*allow_random=*/false);
             if (!k) { std::fprintf(stderr, "--extent-map-random: on or off\n"); return 2; }
@@ -1233,12 +1236,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--extent-prefault") {
             const std::string v = next("--extent-prefault");
+            extent_prefault_random = v == "random";  // last one given wins
             if (v == "on") dbo.extent_prefault = ExtentPrefault::kOn;
             else if (v == "off") dbo.extent_prefault = ExtentPrefault::kOff;
             else if (v == "slots") dbo.extent_prefault = ExtentPrefault::kSlots;
-            else if (v == "random") {
+            else if (extent_prefault_random) {
                 dbo.extent_prefault = ExtentPrefault::kOn;
-                extent_prefault_random = true;
             } else {
                 std::fprintf(stderr, "--extent-prefault: on, off, slots or random\n");
                 return 2;
