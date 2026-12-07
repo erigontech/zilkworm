@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """EEZ guest vectors: native runner and ziskemu against the stdlib Python oracle.
 
-Positive vectors must give the oracle's publicInputsHash natively and in the emulator (bytes 0..31 of the
-256-byte output, the rest zero). Negative inputs must fail natively and commit nothing in the emulator.
+Positive vectors must give the oracle's publicInputsHash natively and in the emulator, in the 256-byte EEZ
+frame (schema 0x455A5631 in slot 0, the hash in bytes 156..187, the rest zero). Negative inputs must fail
+natively and commit nothing in the emulator.
 """
 import argparse
 import importlib.util
@@ -15,6 +16,13 @@ import sys
 
 REGISTRY = "0xe78b82b3fee32649dae86645e6a0a3b051038730"
 L1 = 7331
+EEZ_SCHEMA = 0x455A5631
+GNOSIS_SCHEMA = 0x474E5631
+HASH_AT = 156
+
+
+def frame(p):
+    return EEZ_SCHEMA.to_bytes(4, "little") + bytes(HASH_AT - 4) + p + bytes(256 - HASH_AT - 32)
 
 
 def load_oracle(path):
@@ -69,14 +77,26 @@ class Runner:
 
     def positive(self, name, path, expected):
         rc, pv, log = self.native(path)
-        ok = rc == 0 and pv == expected.hex()
-        detail = f"native={pv[:16]}.. oracle={expected.hex()[:16]}.."
+        ok = rc == 0 and pv == frame(expected).hex()
+        got = pv[2 * HASH_AT:2 * HASH_AT + 16]
+        detail = f"native={got}.. oracle={expected.hex()[:16]}.."
         e = self.emu(path, name)
         if e is not None:
             erc, blob = e
-            eok = erc == 0 and len(blob) == 256 and blob[:32] == expected and not any(blob[32:])
-            detail += f" emu={blob[:8].hex()}.. rc={erc}"
+            eok = erc == 0 and blob == frame(expected)
+            detail += f" emu={blob[HASH_AT:HASH_AT + 8].hex()}.. rc={erc}"
             ok = ok and eok
+        self.record(name, ok, detail)
+
+    def gnosis(self, name, path):
+        rc, pv, log = self.native(path)
+        ok = rc == 0 and pv[:8] == GNOSIS_SCHEMA.to_bytes(4, "little").hex() and not any(bytes.fromhex(pv[2 * HASH_AT:]))
+        detail = f"native rc={rc} schema={pv[:8]}"
+        e = self.emu(path, name)
+        if e is not None:
+            erc, blob = e
+            ok = ok and erc == 0 and blob.hex() == pv
+            detail += f" emu rc={erc} same={blob.hex() == pv}"
         self.record(name, ok, detail)
 
     def negative(self, name, path):
@@ -140,6 +160,7 @@ def main():
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--elf")
     ap.add_argument("--ziskemu", default="ziskemu")
+    ap.add_argument("--gnosis-mfbd", help="a Gnosis MFBD input: the same guest program must prove its range")
     ap.add_argument("--devnet-fixtures", help="dir holding devnet-211-216 and devnet-217-222 (signer windows with transactions)")
     ap.add_argument("--provers-fixtures", help="dir holding nonzero-outbound-630, stateless-checkpoint-2175, stateless-block-13")
     a = ap.parse_args()
@@ -265,6 +286,14 @@ def main():
         i = b.find(b"eez", 192)
         b[i:i + 3] = b"ees"
     R.negative("neg_network", mutate(base, os.path.join(a.out_dir, "neg_network.eez1"), net))
+
+    # The input magic selects the statement, the envelope the rules.
+    R.negative("neg_mfbd_named_eez", mutate(base, os.path.join(a.out_dir, "neg_mfbd_named_eez.mfbd"), lambda b: b[176:]))
+    if a.gnosis_mfbd:
+        g = open(a.gnosis_mfbd, "rb").read()
+        R.gnosis("gnosis_range", a.gnosis_mfbd)
+        R.negative("neg_eez1_wraps_gnosis", mutate(base, os.path.join(a.out_dir, "neg_eez1_wraps_gnosis.eez1"),
+                                                   lambda b: bytearray(b[:176] + g)))
 
     if a.provers_fixtures:
         pf = a.provers_fixtures

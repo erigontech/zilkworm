@@ -146,7 +146,7 @@ contract ZilkwormEEZTest is Base {
     }
 
     function _real() internal returns (ZilkwormProofSystem rzps, string memory j) {
-        return _real("it/fixtures/eez_real_proof.json");
+        return _real("it/fixtures/eez_resident_proof.json");
     }
 
     function _real(string memory path) internal returns (ZilkwormProofSystem rzps, string memory j) {
@@ -160,7 +160,7 @@ contract ZilkwormEEZTest is Base {
         );
     }
 
-    /// @dev Real GPU proof of devnet window 211-216 (6 blocks, 2 txs) over the real ZisK verifier.
+    /// @dev Real GPU proof of devnet window 211-216 (6 blocks, 2 txs) by the rollup guest program, real ZisK verifier.
     function test_realProofAccepted() public {
         (ZilkwormProofSystem rzps, string memory j) = _real();
         assertTrue(rzps.verify(vm.parseJsonBytes(j, ".proof"), vm.parseJsonBytes32(j, ".publicInputsHash")));

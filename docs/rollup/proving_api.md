@@ -156,11 +156,11 @@ Transport statuses (408, 411, 413, 501) are in the transport table above.
 
 ## Program jobs prove another guest program on the same resident
 
-A program job is one queue entry that runs `prove`, `wrap` and `export` back to back for a guest program other than the block guest program, for example the EEZ guest program. It is picked before block proofs (as folds are), never batched, and never joins a range.
+A program job is one queue entry that runs `prove`, `wrap` and `export` back to back for one named ELF, for example an EEZ batch on the rollup guest program (`--program eez=ELF` with the `--leaf-elf` ELF) or another guest program. It is picked before block proofs (as folds are), never batched, and never joins a range.
 
 | Item | Rule |
 |---|---|
-| Resident | `z6m_prover_zisk resident --elf BLOCK_ELF --extra-elf ELF...`: the ZisK 1.4 SDK keeps one ROM per program (`EmuProver` program cache) and registers the job's ROM before each prove; keys, GPU buffers and the pilfflonk key are shared. Job `{"op":"leaf","input","out","elf"}` names the program; `elf` absent is `--elf` |
+| Resident | `z6m_prover_zisk resident --elf BLOCK_ELF --extra-elf ELF...`: the ZisK 1.4 SDK keeps one ROM per program (`EmuProver` program cache) and registers the job's ROM before each prove; keys, GPU buffers and the pilfflonk key are shared. An extra ELF equal to `--elf` is not set up twice. Job `{"op":"leaf","input","out","elf"}` names the program; `elf` absent is `--elf` |
 | Wrap | The resident's `wrap` op: the wrap takes no program, and both programs share rootC and the pilfflonk key |
 | Without a resident | One-shot `cargo-zisk prove -e ELF`, `cargo-zisk wrap --pilfflonk`, then `export-solidity-calldata` |
 | Stage timers | `queue`, `gpuLock`, `start` (resident start, taken out of `prove`), `prove`, `wrap`, `export` |

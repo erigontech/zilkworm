@@ -5,8 +5,12 @@ import {IProofSystem} from "./eez/IProofSystem.sol";
 import {IZkProgramVerifier} from "./IZkProgramVerifier.sol";
 
 /// @title EEZ proof system over a ZisK pilfflonk program verifier
-/// @dev The guest commits the 32-byte publicInputsHash in public slots 0..7 and zero in slots 8..63.
+/// @dev The rollup guest program commits, for an EEZ batch, schema SCHEMA in public slot 0, the 32-byte
+/// publicInputsHash in slots 39..46 and zero elsewhere (docs/rollup/public_inputs.md).
 contract ZilkwormProofSystem is IProofSystem {
+    /// @notice Slot 0 of the EEZ statement; a Gnosis range carries 0x474E5631 there.
+    uint32 public constant SCHEMA = 0x455A5631;
+
     IZkProgramVerifier public immutable verifier;
     bytes32 public immutable programVK;
     bytes32 public immutable rootC;
@@ -27,14 +31,17 @@ contract ZilkwormProofSystem is IProofSystem {
         }
     }
 
-    /// @notice 512-byte verifier form: hash byte i at offset 8*(i/4) + i%4, other bytes zero.
+    /// @notice 512-byte verifier form: u32 slot k at bytes 8k..8k+3, little-endian; schema in slot 0,
+    /// hash byte i at offset 312 + 8*(i/4) + i%4, other bytes zero.
     function publicValues(bytes32 publicInputsHash) public pure returns (bytes memory out) {
         out = new bytes(512);
         assembly ("memory-safe") {
             let dst := add(out, 32)
+            // SCHEMA little-endian
+            mstore(dst, shl(224, 0x31565A45))
             let m := shl(224, 0xFFFFFFFF)
             for { let k := 0 } lt(k, 8) { k := add(k, 1) } {
-                mstore(add(dst, shl(3, k)), and(shl(shl(5, k), publicInputsHash), m))
+                mstore(add(dst, add(312, shl(3, k))), and(shl(shl(5, k), publicInputsHash), m))
             }
         }
     }

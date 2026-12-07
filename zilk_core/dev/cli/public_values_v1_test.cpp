@@ -92,5 +92,22 @@ int main() {
     uint8_t zero[public_values_v1::kSize] = {};
     check(std::memcmp(got, zero, sizeof(got)) == 0, "failed result packs to zeros");
 
+#ifdef Z6M_ROLLUP_EEZ
+    StateTransition::Result e;
+    e.success = true;
+    e.eez = true;
+    e.chain_id = 6290;
+    e.block_number = 84;
+    for (size_t i = 0; i < 32; ++i) e.public_inputs_hash.bytes[i] = static_cast<uint8_t>(i + 1);
+    std::memset(got, 0xAA, sizeof(got));
+    public_values_v1::pack(e, got);
+    uint8_t want[public_values_v1::kSize] = {0x31, 0x56, 0x5A, 0x45};
+    std::memcpy(want + public_values_v1::kEezHashOffset, e.public_inputs_hash.bytes, 32);
+    check(std::memcmp(got, want, sizeof(got)) == 0, "EEZ frame: schema, hash in slots 39..46, rest zero");
+    e.success = false;
+    public_values_v1::pack(e, got);
+    check(std::memcmp(got, zero, sizeof(got)) == 0, "failed EEZ result packs to zeros");
+#endif
+
     return g_failures;
 }

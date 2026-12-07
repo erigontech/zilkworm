@@ -79,7 +79,12 @@ pub fn run(a: ResidentArgs) -> Result<()> {
     client.setup(&program).emulator_only().run_sync()?;
     // Extra programs share the keys.
     let mut extra = Vec::new();
+    let main_elf = a.elf.canonicalize().wrap_err_with(|| format!("{}", a.elf.display()))?;
     for e in &a.extra_elfs {
+        // The block ELF is already set up.
+        if e.canonicalize().ok().as_ref() == Some(&main_elf) {
+            continue;
+        }
         let p = sdk(GuestProgram::from_uri(e.to_string_lossy().as_ref()))?;
         client.setup(&p).emulator_only().run_sync()?;
         extra.push((e.canonicalize().wrap_err_with(|| format!("{}", e.display()))?, p));

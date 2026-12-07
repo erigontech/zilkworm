@@ -17,7 +17,7 @@ Zilkworm as a validity-proof system for EEZ rollups (Rollup0 profile). EEZ calls
 | Component | Where | Doc |
 |---|---|---|
 | Rules | `zilk_core/core/protocol/eez*.cpp`, `zilk_core/core/chain/config.*` (`Z6M_EEZ`) | `design.md`, `prd_differences.md` |
-| Guest program | `prover/guest_zisk` built with `Z6M_EEZ_GUEST=ON`; `zilk_core/dev/eez/` | `docs/rollup/eez_guest.md`, `design.md` |
+| Guest program | the rollup guest program (`prover/guest_zisk`, `Z6M_ROLLUP=ON`), EEZ statement for an `EEZ1` input; `zilk_core/dev/eez/` | `docs/rollup/eez_guest.md`, `design.md` |
 | Witness path | `eez_input` host tool: `debug_executionWitness` to MFBD to `EEZ1` envelope | `design.md` |
 | ProveStream server | `rollup/eez_prover/` | `rollup/eez_prover/README.md` |
 | ZilkwormProofSystem | `contracts/src/ZilkwormProofSystem.sol`, integration test `contracts/it/` | `design.md` |

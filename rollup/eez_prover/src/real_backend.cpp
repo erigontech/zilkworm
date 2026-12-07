@@ -151,10 +151,11 @@ FinalizeOutcome RealSession::finalize(const FinalizeInput& in) {
     return fail(kInternal, "cannot run ziskemu");
   const auto t2 = std::chrono::steady_clock::now();
   std::string pv;
-  if (emu.exit_code != 0 || !read_file(outp, &pv) || pv.size() < 32)
+  if (emu.exit_code != 0 || !read_file(outp, &pv))
     return fail(kFailedPrecondition, "guest rejected the window (ziskemu exit " + std::to_string(emu.exit_code) + ")");
-  Hash guest_p;
-  std::memcpy(guest_p.data(), pv.data(), 32);
+  const auto frame_p = eez_hash_from_output(pv);
+  if (!frame_p) return fail(kFailedPrecondition, "guest output is not an EEZ public values frame");
+  const Hash guest_p = *frame_p;
 
   const Hash expected = settlement_digest(s, derived);
   if (guest_p != expected) return fail(kFailedPrecondition, "guest publicInputsHash differs from the settlement input");

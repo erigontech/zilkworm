@@ -1,10 +1,17 @@
-# EEZ guest
+# EEZ statement of the rollup guest program
 
-The EEZ guest is the Zilkworm ZisK program that proves one EEZ `publicInputsHash` for a window of Rollup0 blocks. It is a separate build (`Z6M_EEZ_GUEST=ON`); the Gnosis rollup guest is unchanged.
+The rollup guest program is one ZisK ELF with one program VK. Given an MFBD input it proves a Gnosis range ([public_inputs.md](public_inputs.md)); given an `EEZ1` envelope it proves one EEZ `publicInputsHash` for a window of Rollup0 blocks. The input magic selects the statement, and the chain config the input carries selects the rules.
+
+| Input | Statement | Rules | Networks accepted in the bundles |
+|---|---|---|---|
+| `MFBD` | Gnosis range, schema `0x474E5631` | Gnosis allow-list (`chiado`, `gnosis`) | `chiado`, `gnosis` |
+| `EEZ1` | EEZ batch, schema `0x455A5631` | built from the envelope's rules record | `eez` |
+
+The chain id alone does not identify an EEZ rollup: fork times, block time, gas limit and fee collector come from the rules record, so the envelope carries them.
 
 ## Statement
 
-The guest accepts an `EEZ1` envelope and commits the 32-byte `P` only if every row holds. Otherwise it exits nonzero and commits nothing.
+For an `EEZ1` envelope the guest commits the 32-byte `P` only if every row holds. Otherwise it exits nonzero and commits nothing.
 
 | # | Claim |
 |---|---|
@@ -57,17 +64,23 @@ The deriver (`eez-deriver` deriver.rs:843-877, `BUILDER_GAS_LIMIT` in eez-driver
 
 ## Public values
 
+The EEZ statement uses the same 64-slot frame as a Gnosis range, with its own schema word, so a proof of one statement never verifies as the other.
+
 | Slots | Content |
 |---|---|
-| 0 to 7 | `P`, bytes `4k..4k+3` in slot `k` little-endian, so the output stream bytes equal the hash bytes |
-| 8 to 63 | zero |
+| 0 | schema `0x455A5631` |
+| 1 to 38 | zero |
+| 39 to 46 | `P`, bytes `4k..4k+3` in slot `39+k` little-endian, so stream bytes 156..187 equal the hash bytes |
+| 47 to 63 | zero |
+
+`ZilkwormProofSystem.publicValues(P)` rebuilds this frame in the 512-byte verifier form; `GnosisRangeVerifier` and the fold circuit require schema `0x474E5631` and reject it.
 
 ## Build and run
 
 | Step | Command |
 |---|---|
-| Guest ELF | `make z6m_guest_zisk_eez` (`prover/guest_zisk/build-eez/z6m_guest.elf`) |
-| Native runner and host tools | `make zisk-eez-ref` (`state_transition`, `eez_input` in `build-zisk-ref-eez/zilk_core/dev/cli`) |
+| Guest ELF | `make z6m_guest_zisk_rollup` (`prover/guest_zisk/build-rollup/z6m_guest.elf`), the same ELF as for Gnosis ranges |
+| Native runner and host tools | `make zisk-rollup-ref` (`state_transition`, `eez_input` in `build-zisk-ref-rollup/zilk_core/dev/cli`) |
 | Input from a signer window | `eez_input --fixture DIR --rollup-id N --l1-chain-id N --registry 0x.. --l2-block-time S [--l2-gas-limit G] --out FILE [--zisk-frame]` (the chain config keys `l2BlockTimeSecs` and `l2GasLimit` are read when the flags are absent; gas limit defaults to 30,000,000) |
 | Execute | `ziskemu -e z6m_guest.elf -i FILE.zin -o out.bin -m` (`.zin` is `--zisk-frame` output) |
 | Vector check | `tools/scripts/eez_guest_check.py` |
@@ -82,13 +95,13 @@ The host converts each `debug_executionWitness` result to MFBD with `z6m_json_wi
 |---|---|---|
 | `mock` | 768-byte word for `MockZiskVerifier`, no GPU | about 1.3 s (emulator only) |
 | `zisk-gpu` | runs `--zisk-prove-cmd` per batch: a fresh `cargo-zisk prove` and `wrap`, keys loaded every time | 34.0 s / 35.1 s |
-| `zisk-resident` | posts the input to a `z6m_prove_server` started with `--program eez=ELF`; the resident ZisK prover already holding the block proof guest program also holds the EEZ guest program, so no prover starts per batch | 16.0 s / 30.7 s |
+| `zisk-resident` | posts the input to a `z6m_prove_server` started with `--program eez=ELF`, ELF being the rollup guest program the server already proves block ranges with; the resident ZisK prover holds it, so no prover starts per batch | 16.0 s / 30.7 s |
 
 | Flag | Producer | Meaning |
 |---|---|---|
 | `--prover-url http://127.0.0.1:PORT` | `zisk-resident` | the prove server, loopback only (usually an SSH tunnel) |
 | `--prover-program NAME` | `zisk-resident` | the server's `--program` name (default `eez`); the sha256 of `--elf` is sent and the server refuses another ELF |
-| `--program-vk 0x..` | `zisk-gpu` (optional), `zisk-resident` (required) | reject a proof whose program VK differs |
+| `--program-vk 0x..` | `zisk-gpu` (optional), `zisk-resident` (required) | reject a proof whose program VK differs; it is the rollup guest program's VK, the same one `GnosisRangeVerifier` pins |
 | `--zisk-prove-timeout-s N` | `zisk-gpu`, `zisk-resident` | give up after N seconds (default 120) |
 
 The resident stages on the devnet (14 batches): queue 4.1 s p50 (18.9 s max, waiting behind a Gnosis block proof), prove 6.8 s, wrap 3.7 s, export 0.06 s, against 18.0 s prove and 14.0 s wrap for the per-batch prover. The program job API is in [proving_api.md](proving_api.md).

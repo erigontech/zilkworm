@@ -22,6 +22,36 @@
 using namespace eez;
 using prove::v1::ClientFrame;
 
+static std::string lower_hex(const std::string& b) {
+  static const char* d = "0123456789abcdef";
+  std::string s;
+  for (unsigned char c : b) {
+    s.push_back(d[c >> 4]);
+    s.push_back(d[c & 15]);
+  }
+  return s;
+}
+
+TEST(EezFrame, VerifierFormAndOutput) {
+  Hash h;
+  for (size_t i = 0; i < 32; ++i) h[i] = static_cast<uint8_t>(0xa0 + i);
+  const std::string form = eez_verifier_form(h);
+  ASSERT_EQ(form.size(), 512u);
+  EXPECT_EQ(form.substr(0, 8), std::string("\x31\x56\x5a\x45\0\0\0\0", 8));
+  EXPECT_EQ(static_cast<uint8_t>(form[312]), 0xa0);
+  EXPECT_EQ(static_cast<uint8_t>(form[8 * 46 + 3]), 0xbf);
+  std::string out(256, '\0');
+  for (size_t k = 0; k < 64; ++k) out.replace(4 * k, 4, form.substr(8 * k, 4));
+  ASSERT_TRUE(eez_hash_from_output(out).has_value());
+  EXPECT_EQ(*eez_hash_from_output(out), h);
+  std::string gnosis = out;
+  gnosis[0] = 0x31, gnosis[1] = 0x56, gnosis[2] = 0x4e, gnosis[3] = 0x47;
+  EXPECT_FALSE(eez_hash_from_output(gnosis).has_value());
+  out[200] = 1;
+  EXPECT_FALSE(eez_hash_from_output(out).has_value());
+  EXPECT_FALSE(eez_hash_from_output(std::string(32, '\x01')).has_value());
+}
+
 namespace {
 const std::string kDir = EEZ_TESTDATA_DIR "/devnet-211-216";
 const std::string kRegistry = "0x5fbdb2315678afecb367f032d93f642f64180aa3";
@@ -123,7 +153,7 @@ TEST(MockProducer, MatchesSolidityForm) {
   ASSERT_TRUE(p.status.ok());
   ASSERT_EQ(p.proof.size(), 768u);
   EXPECT_EQ(p.proof.substr(0, 18), "GNL3-MOCK-PROOF-V1");
-  EXPECT_EQ(p.proof.substr(32, 32), unhex("1958684b9a41a5e4e0fe9fce1d7386a60f1d3b24aeefcdc4946c8fe143cd1f71"));
+  EXPECT_EQ(p.proof.substr(32, 32), unhex("0ac862d2856f245e4735b776b0f0838d341b6206db761ee4953ce3d6084d9f46"));
   EXPECT_EQ(p.proof.find_first_not_of('\0', 64), std::string::npos);
   EXPECT_FALSE(make_zisk_gpu_producer("/nonexistent/prove")->produce({}).status.ok());
 }
@@ -134,13 +164,7 @@ TEST(ZiskGpuProducer, ReadsProofAndChecksPublicValues) {
   const std::string script = dir + "/fake-prove.sh", in = dir + "/fake-input.zin";
   Hash h;
   for (size_t i = 0; i < 32; ++i) h[i] = static_cast<uint8_t>(i + 1);
-  std::string pv(1024, '0');
-  for (size_t i = 0; i < 32; ++i) {
-    const char* d = "0123456789abcdef";
-    const size_t o = 2 * (8 * (i / 4) + i % 4);
-    pv[o] = d[h[i] >> 4];
-    pv[o + 1] = d[h[i] & 15];
-  }
+  std::string pv = lower_hex(eez_verifier_form(h));
   std::ofstream(in) << "x";
   const std::string good_proof(2 * kOnChainProofBytes, 'a');
   std::string vk_hex(64, '1');
@@ -236,13 +260,7 @@ TEST(ZiskResidentProducer, PostsTheInputAndChecksTheResult) {
   std::ofstream(elf) << "guest";
   Hash h;
   for (size_t i = 0; i < 32; ++i) h[i] = static_cast<uint8_t>(i + 1);
-  std::string pv(1024, '0');
-  for (size_t i = 0; i < 32; ++i) {
-    const char* d = "0123456789abcdef";
-    const size_t o = 2 * (8 * (i / 4) + i % 4);
-    pv[o] = d[h[i] >> 4];
-    pv[o + 1] = d[h[i] & 15];
-  }
+  std::string pv = lower_hex(eez_verifier_form(h));
   const std::string job(64, 'c'), vk(64, '1');
   std::string proof(2 * kOnChainProofBytes, 'a'), state = "done";
   int post_status = 202;

@@ -39,9 +39,19 @@ std::string sha256_hex(const std::string& bytes);
 
 inline constexpr size_t kOnChainProofBytes = 6752;
 
+// EEZ statement of the rollup guest program: schema in slot 0, the hash in slots 39..46, zero elsewhere.
+inline constexpr uint32_t kEezSchema = 0x455A5631;
+inline constexpr size_t kEezHashSlot = 39;
+
+// The 512-byte verifier form of that frame (u32 slot k at bytes 8k..8k+3), as ZilkwormProofSystem.publicValues.
+std::string eez_verifier_form(const Hash& digest);
+
+// The hash from the guest's 256-byte public output, or nullopt unless it is an EEZ frame.
+std::optional<Hash> eez_hash_from_output(const std::string& out);
+
 // Runs `prove_cmd INPUT OUT` under `timeout timeout_s` and reads OUT.proof.hex (exactly kOnChainProofBytes),
-// OUT.pv.hex (512-byte public values) and OUT.vk.hex (program VK). The public values must carry req.digest in
-// slots 0..7 and zero elsewhere; when program_vk is set the returned VK must equal it. OUT.times is logged if present.
+// OUT.pv.hex (512-byte public values) and OUT.vk.hex (program VK). The public values must equal
+// eez_verifier_form(req.digest); when program_vk is set the returned VK must equal it. OUT.times is logged if present.
 std::unique_ptr<ProofProducer> make_zisk_gpu_producer(const std::string& prove_cmd, unsigned timeout_s = 120,
                                                       std::optional<Hash> program_vk = std::nullopt);
 

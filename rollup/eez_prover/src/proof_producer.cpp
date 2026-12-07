@@ -73,13 +73,33 @@ void mod_r(Hash& x) {
   }
 }
 
+}  // namespace
+
+std::string eez_verifier_form(const Hash& digest) {
+  std::string pv(512, '\0');
+  for (size_t i = 0; i < 4; ++i) pv[i] = static_cast<char>(kEezSchema >> (8 * i));
+  for (size_t i = 0; i < 32; ++i) pv[8 * (kEezHashSlot + i / 4) + i % 4] = static_cast<char>(digest[i]);
+  return pv;
+}
+
+std::optional<Hash> eez_hash_from_output(const std::string& out) {
+  if (out.size() != 256) return std::nullopt;
+  Hash h;
+  std::memcpy(h.data(), out.data() + 4 * kEezHashSlot, 32);
+  std::string want(256, '\0');
+  for (size_t i = 0; i < 4; ++i) want[i] = static_cast<char>(kEezSchema >> (8 * i));
+  std::memcpy(want.data() + 4 * kEezHashSlot, h.data(), 32);
+  if (out != want) return std::nullopt;
+  return h;
+}
+
+namespace {
+
 class MockProducer final : public ProofProducer {
  public:
   MockProducer(const Hash& vk, const Hash& root_c) : vk_(vk), root_c_(root_c) {}
   ProofResult produce(const ProofRequest& req) override {
-    // ZilkwormProofSystem.publicValues: hash byte i at offset 8*(i/4) + i%4 of 512 bytes.
-    std::string pv(512, '\0');
-    for (size_t i = 0; i < 32; ++i) pv[8 * (i / 4) + i % 4] = static_cast<char>(req.digest[i]);
+    const std::string pv = eez_verifier_form(req.digest);
     std::string in(reinterpret_cast<const char*>(vk_.data()), 32);
     in += pv;
     in.append(reinterpret_cast<const char*>(root_c_.data()), 32);
@@ -111,20 +131,14 @@ bool read_hex_file(const std::string& path, std::string* out) {
   return !out->empty();
 }
 
-// Checks size, VK, and public values (digest in slots 0..7).
+// Checks size, VK, and public values (the EEZ frame of the digest).
 Status check_proof(const ProofRequest& req, const std::string& proof, const std::string& pv, const std::string& vk,
                    const std::optional<Hash>& want_vk) {
   if (proof.size() != kOnChainProofBytes)
     return {kInternal, "on-chain proof is " + std::to_string(proof.size()) + " bytes, want " + std::to_string(kOnChainProofBytes)};
   if (want_vk && (vk.size() != 32 || std::memcmp(vk.data(), want_vk->data(), 32) != 0))
     return {kInternal, "program VK from the prover differs from --program-vk"};
-  bool ok = pv.size() == 512;
-  for (size_t i = 0; ok && i < 512; ++i) {
-    const size_t slot = i / 8, byte = i % 8;
-    const uint8_t want = slot < 8 && byte < 4 ? req.digest[4 * slot + byte] : 0;
-    ok = static_cast<uint8_t>(pv[i]) == want;
-  }
-  if (!ok) return {kInternal, "proof public values differ from the emulator hash"};
+  if (pv != eez_verifier_form(req.digest)) return {kInternal, "proof public values differ from the emulator hash"};
   return {};
 }
 

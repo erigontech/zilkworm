@@ -44,7 +44,8 @@ if(Z6M_POST_MERGE_ONLY)
 endif()
 
 option(Z6M_EEZ "Compile the Rollup0 (EEZ) execution rules" OFF)
-if(Z6M_EEZ)
+# The rollup guest program also proves EEZ batches.
+if(Z6M_EEZ OR Z6M_ROLLUP)
     add_compile_definitions(Z6M_EEZ)
 endif()
 

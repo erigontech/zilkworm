@@ -75,7 +75,7 @@ INVALID_ARGUMENT, any other mismatch is FAILED_PRECONDITION. Real ABI checks bel
 ## Real backend
 
 `--backend real` (default when no `--oracle`) stores each block with its witness and, on Finalize, builds the EEZ1
-envelope for the range with `eez_input`, runs the EEZ guest in `ziskemu`, and checks the result against the settlement.
+envelope for the range with `eez_input`, runs the rollup guest program in `ziskemu`, and checks the result against the settlement.
 
 | Step at Finalize | Refusal |
 |---|---|
@@ -90,7 +90,7 @@ Blocks are not executed at Block time: `post_state_root` is the header root and 
 | Flag (env `EEZ_PROVER_<FLAG>`) | Meaning |
 |---|---|
 | `--backend fake\|real` | default `fake` with `--oracle`, else `real` |
-| `--eez-input BIN`, `--elf ELF`, `--chain-config FILE` | host envelope tool, EEZ guest ELF, L2 `chain-config.json` |
+| `--eez-input BIN`, `--elf ELF`, `--chain-config FILE` | host envelope tool, rollup guest program ELF, L2 `chain-config.json` |
 | `--l1-chain-id N`, `--registry 0x..` | bound into the derived vkey; the registry is the postBatch target |
 | `--ziskemu CMD` | default `ziskemu` |
 | `--raw-vkey 0x..` | fold this vkey word (devnet signer: `0x000..attester`); unset: derived vkey |
@@ -104,7 +104,7 @@ Blocks are not executed at Block time: `post_state_root` is the header root and 
 | `--program-vk 0x..` | `zisk-gpu`: optional; `zisk-resident`: required. Rejects a proof whose program VK differs; not allowed with `--raw-vkey` |
 
 The `mock` proof is the 768-byte word the `MockZiskVerifier` accepts. `zisk-gpu` runs the prove command after the emulator run and returns the on-chain proof it wrote, after checking the
-512-byte public values against the emulator hash. Each Finalize logs `input_bytes`, `emu_steps`, `emu_ms` to stderr; the
+512-byte public values against the EEZ frame of the emulator hash (schema `0x455A5631` in slot 0, hash in slots 39..46). Each Finalize logs `input_bytes`, `emu_steps`, `emu_ms` to stderr; the
 `zisk-gpu` producer logs `prove_cmd_ms` and the command's `OUT.times`. `zisk-resident` posts `input.zin` to `POST /v1/program`,
 long-polls the job and reads its result; it applies the same checks, leaves the same `OUT.*.hex` files beside the input and logs
 `resident_ms` (post to result) with the server's stage timers (`queue_ms`, `gpuLock_ms`, `start_ms`, `prove_ms`, `wrap_ms`, `export_ms`).

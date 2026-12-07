@@ -16,12 +16,12 @@ Paths are relative to the repository root. Heavy builds are not run by CI for th
 
 | Item | Command | Output |
 |---|---|---|
-| Guest ELF | `make z6m_guest_zisk_eez` | `prover/guest_zisk/build-eez/z6m_guest.elf` |
-| Native runner and `eez_input` | `make zisk-eez-ref` | `build-zisk-ref-eez/zilk_core/dev/cli/{state_transition,eez_input}` |
+| Guest ELF (the rollup guest program) | `make z6m_guest_zisk_rollup` | `prover/guest_zisk/build-rollup/z6m_guest.elf` |
+| Native runner and `eez_input` | `make zisk-rollup-ref` | `build-zisk-ref-rollup/zilk_core/dev/cli/{state_transition,eez_input}` |
 | Golden tool, statement test | `cmake -DCMAKE_BUILD_TYPE=Release -B build -G Ninja -S . && cmake --build build --target eez_golden eez_statement_test` (Z6M_EEZ is ON natively) | `build/zilk_core/dev/cli/` |
 | ProveStream server | `conan install rollup/eez_prover ...` then cmake, as in `rollup/eez_prover/README.md` | `eez_prover`, `eez_prover_tests` |
 
-The Gnosis rollup guest (`make z6m_guest_zisk_rollup`) is unaffected; its ELF hash must not change.
+One ELF proves Gnosis ranges and EEZ batches; a Gnosis range input gives the same public values as before the merge.
 
 ## Golden fixtures
 
@@ -96,10 +96,10 @@ Result: 10 consecutive batches settled on the devnet L1 with a real ZisK proof b
 | Item | Value |
 |---|---|
 | Producer | `eez_prover --proof-producer zisk-gpu --zisk-prove-cmd rollup/eez_prover/tools/zisk_prove_remote.sh` |
-| Flow | emulator run, calldata check, prove command, public slots 0..7 checked against the emulator hash, proof returned |
+| Flow | emulator run, calldata check, prove command, public values checked against the EEZ frame of the emulator hash, proof returned |
 | Prove command | copies `input.zin` to the GPU box, runs `tools/box_prove.sh` under the card lock (prove, wrap, export), copies back `export.json`; writes `OUT.proof.hex`, `OUT.pv.hex`, `OUT.times` |
 | Connection details | `EEZ_BOX_ENV` names an untracked env file defining `SSHB`, `SCPB`, `BOX_TARGET`, `BOX_DIR`, optional `BOX_LOCK_CMD` (card lock wrapper, empty means none) and `BOX_GPU_ORDER`; the box has `box_prove.sh` and `box_env.sh` (ZisK environment, `PKS`, `ELF`) |
-| L1 contracts | `DeployZilkwormProofSystem.s.sol` with `REAL_ZISK=1`: `ZiskVerifier`, adapter, `ZilkwormProofSystem(programVK 0x5ea93288..1c66, rootC 0xedf3a1f8..cb2d)`; vkey from `eez_input --print-vkey`; threshold 2 |
+| L1 contracts | `DeployZilkwormProofSystem.s.sol` with `REAL_ZISK=1`: `ZiskVerifier`, adapter, `ZilkwormProofSystem(programVK, rootC 0xedf3a1f8..cb2d)` with the rollup guest program VK (`0x61ea941f..3e88` for ELF `ebe6c54c..f562`, the same VK `GnosisRangeVerifier` pins); vkey from `eez_input --print-vkey`; threshold 2 |
 | Gas | about 550,000 per `postAndVerifyBatch` with the real proof and the signer |
 | Latency per Finalize | emulator 1.2 to 1.4 s, prove 17.4 to 18.5 s, wrap 13.6 to 14.8 s, export 0.04 s, transfer 0.4 s, total 33.4 to 35.1 s |
 

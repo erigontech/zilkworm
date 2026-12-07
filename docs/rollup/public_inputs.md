@@ -39,6 +39,23 @@ One leaf guest, one fold circuit and one settlement contract serve every chain. 
 
 Stream offsets (256 bytes): schema 0..3, chainId 4..11, anchorNumber 12..19, anchorHash 20..51, anchorStateRoot 52..83, terminalNumber 84..91, terminalHash 92..123, terminalStateRoot 124..155, zero 156..255. The stream bytes of a 32-byte field are the field itself, so `anchorHash == bytes32(stream[20:52])`.
 
+## Two statements share the frame
+
+The rollup guest program is one ELF with one program VK. The input magic selects the statement; slot 0 tells the two apart, so no consumer of one accepts the other.
+
+| Slot | Gnosis range (`MFBD` input) | EEZ batch (`EEZ1` input, [eez_guest.md](eez_guest.md)) |
+|---|---|---|
+| 0 | `0x474E5631` | `0x455A5631` |
+| 1..38 | the fields above | zero |
+| 39..46 | zero | EEZ `publicInputsHash` (stream bytes 156..187) |
+| 47..63 | zero | zero |
+| failed run | all zero | all zero |
+
+| Consumer | Pins |
+|---|---|
+| `GnosisRangeVerifier`, fold circuit, prove server range jobs | schema `0x474E5631`, zero slots 39..63 |
+| `ZilkwormProofSystem` | rebuilds schema `0x455A5631` and the hash from `publicInputsHash` |
+
 ## Multi-block input
 
 The leaf guest takes one MFBD envelope holding K blocks. Each block keeps its own single-block bundle, so a K-block input is K one-block MFBD files framed together (`mfbd_chain OUT IN...`, `zilk_core/dev/cli/mfbd_chain.cpp`).

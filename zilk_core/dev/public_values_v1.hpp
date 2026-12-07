@@ -13,6 +13,8 @@ namespace silkworm::cmd::state_transition::public_values_v1 {
 
 inline constexpr size_t kSize = 256;
 inline constexpr uint32_t kSchema = 0x474E5631;
+inline constexpr uint32_t kSchemaEez = 0x455A5631;
+inline constexpr size_t kEezHashOffset = 156;  // slots 39..46
 
 namespace detail {
 
@@ -25,6 +27,13 @@ inline void store_le(uint8_t* dst, uint64_t value, size_t n) noexcept {
 inline void pack(const StateTransition::Result& r, uint8_t (&out)[kSize]) noexcept {
     std::memset(out, 0, kSize);
     if (!r.success) return;
+#ifdef Z6M_ROLLUP_EEZ
+    if (r.eez) {
+        detail::store_le(out + 0, kSchemaEez, 4);
+        std::memcpy(out + kEezHashOffset, r.public_inputs_hash.bytes, 32);
+        return;
+    }
+#endif
     detail::store_le(out + 0, kSchema, 4);
     detail::store_le(out + 4, r.chain_id, 8);
     detail::store_le(out + 12, r.parent_number, 8);

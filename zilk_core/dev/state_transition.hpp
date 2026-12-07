@@ -13,7 +13,9 @@
 #include <zilk_core/core/common/bytes.hpp>
 #include <zilk_core/core/protocol/rule_set.hpp>
 #include <zilk_core/core/types_zz/flat_bundle.hpp>
-#ifdef Z6M_EEZ_GUEST
+#if defined(Z6M_ROLLUP) && defined(Z6M_EEZ)
+// One rollup guest program: Gnosis ranges and EEZ batches.
+#define Z6M_ROLLUP_EEZ 1
 #include <optional>
 #include <zilk_core/dev/eez/eez_statement.hpp>
 #endif
@@ -45,9 +47,9 @@ class StateTransition {
     uint64_t bundle_index_{0};
     evmc::bytes32 checked_prev_root_{};
 #endif
-#ifdef Z6M_EEZ_GUEST
+#ifdef Z6M_ROLLUP_EEZ
     std::optional<ChainConfig> eez_config_{};
-    zilkworm::eez::Window eez_window_{};
+    std::optional<zilkworm::eez::Window> eez_window_{};
     evmc::bytes32 public_inputs_hash_{};
 #endif
     // A statelessInputBytes run: the StatelessValidationResult it commits instead of the fields above.
@@ -81,7 +83,8 @@ class StateTransition {
         evmc::bytes32 new_payload_request_root{};
         bool successful_validation{false};
         uint16_t schema_id{0};
-#ifdef Z6M_EEZ_GUEST
+#ifdef Z6M_ROLLUP_EEZ
+        bool eez{false};                     // EEZ1 input: the EEZ statement
         evmc::bytes32 public_inputs_hash{};  // EEZ publicInputsHash of the window's batch
 #endif
     };
@@ -97,7 +100,7 @@ class StateTransition {
   private:
     uint64_t run_ejsn();
     uint64_t run_mfbd();
-#ifdef Z6M_EEZ_GUEST
+#ifdef Z6M_ROLLUP_EEZ
     uint64_t run_eez();
 #endif
     uint64_t run_sib();

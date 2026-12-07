@@ -131,9 +131,11 @@ std::pair<uint64_t, bool> StateTransition::run_one_bundle(::zilkworm::FlatBundle
         bundle.direct.insert_header(h);
     }
 
-#if defined(Z6M_EEZ_GUEST)
+#if defined(Z6M_ROLLUP_EEZ)
+    // EEZ1 input: its rules record; MFBD: the Gnosis list.
     const ChainConfig* const chain_cfg =
-        bundle.network == zilkworm::eez::kNetworkName && eez_config_ ? &*eez_config_ : nullptr;
+        eez_config_ ? (bundle.network == zilkworm::eez::kNetworkName ? &*eez_config_ : nullptr)
+                    : rollup_chain_config(bundle.network);
 #elif defined(Z6M_ROLLUP)
     const ChainConfig* const chain_cfg = rollup_chain_config(bundle.network);
 #elif defined(Z6M_CHAIN)
@@ -273,8 +275,8 @@ std::pair<uint64_t, bool> StateTransition::run_one_bundle(::zilkworm::FlatBundle
             failed_ = true;
             return {0, false};
         }
-#ifdef Z6M_EEZ_GUEST
-        if (!eez_window_.add_block(block, blockchain.receipts())) [[unlikely]] {
+#ifdef Z6M_ROLLUP_EEZ
+        if (eez_window_ && !eez_window_->add_block(block, blockchain.receipts())) [[unlikely]] {
             sys_println(("ERROR: block " + std::to_string(i) + " is outside the EEZ ordinary-only profile").c_str());
             failed_ = true;
             return {0, false};
@@ -397,15 +399,14 @@ StateTransition::Result StateTransition::run() {
             gas = run_ejsn();
             break;
 #endif
-#ifdef Z6M_EEZ_GUEST
+#ifdef Z6M_ROLLUP_EEZ
         case ::zilkworm::eez::kInputMagicEEZ1:
             gas = run_eez();
             break;
-#else
+#endif
         case ::zilkworm::kInputMagicMFBD:
             gas = run_mfbd();
             break;
-#endif
         default:
 #if defined(Z6M_HASH_STATE) && !defined(Z6M_ROLLUP)
             // The HashState guest answers any other input, too short or of another schema, as an
@@ -446,7 +447,8 @@ StateTransition::Result StateTransition::run() {
         .new_payload_request_root = new_payload_request_root_,
         .successful_validation = successful_validation_,
         .schema_id = schema_id_,
-#ifdef Z6M_EEZ_GUEST
+#ifdef Z6M_ROLLUP_EEZ
+        .eez = eez_config_.has_value(),
         .public_inputs_hash = public_inputs_hash_,
 #endif
     };
@@ -458,7 +460,7 @@ StateTransition::Result StateTransition::run() {
 }
 #endif
 
-#ifdef Z6M_EEZ_GUEST
+#ifdef Z6M_ROLLUP_EEZ
 uint64_t StateTransition::run_eez() {
     const auto env = ::zilkworm::eez::parse_envelope(envelope_);
     if (!env) [[unlikely]] {
@@ -474,16 +476,17 @@ uint64_t StateTransition::run_eez() {
         return kRunFailure;
     }
     eez_config_ = ::zilkworm::eez::chain_config(env->rules);
+    eez_window_.emplace();
     envelope_ = env->mfbd;
     const uint64_t gas = run_mfbd();
     if (failed_ || gas == kRunFailure) [[unlikely]] return kRunFailure;
-    if (!eez_window_.terminal_empty()) [[unlikely]] {
+    if (!eez_window_->terminal_empty()) [[unlikely]] {
         sys_println("ERROR: the terminal block of an EEZ window must be empty");
         failed_ = true;
         return kRunFailure;
     }
     const auto vkey = ::zilkworm::eez::derive_vkey(env->l1_chain_id, env->registry, env->rules_hash);
-    const auto da = eez_window_.call_data(env->rollup_id);
+    const auto da = eez_window_->call_data(env->rollup_id);
     public_inputs_hash_ = ::zilkworm::eez::public_inputs(env->rollup_id, vkey, parent_hash_, block_hash_, da);
     return gas;
 }
