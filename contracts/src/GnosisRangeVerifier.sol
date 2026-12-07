@@ -15,7 +15,7 @@ contract GnosisRangeVerifier {
     error DuplicateKeys();
     error ZeroChainId();
     error ZeroKey();
-    error LeafKeysEqual();
+    error ProgramKeysEqual();
     error NotPoster();
     error ChainIdMismatch();
     error AnchorMismatch();
@@ -32,8 +32,8 @@ contract GnosisRangeVerifier {
     );
 
     uint64 public immutable chainId;
-    bytes32 public immutable leafProgramVK;
-    bytes32 public immutable leafRootC;
+    bytes32 public immutable programVK;
+    bytes32 public immutable rootC;
     bytes32 public immutable recurserVK;
     IZkProgramVerifier public immutable verifier;
     address public immutable poster;
@@ -45,8 +45,8 @@ contract GnosisRangeVerifier {
 
     constructor(
         uint64 chainId_,
-        bytes32 leafProgramVK_,
-        bytes32 leafRootC_,
+        bytes32 programVK_,
+        bytes32 rootC_,
         bytes32 recurserVK_,
         IZkProgramVerifier verifier_,
         address poster_,
@@ -56,13 +56,13 @@ contract GnosisRangeVerifier {
     ) {
         if (address(verifier_) == address(0)) revert ZeroVerifier();
         if (chainId_ == 0) revert ZeroChainId();
-        if (leafProgramVK_ == 0 || leafRootC_ == 0 || recurserVK_ == 0) revert ZeroKey();
-        if (leafProgramVK_ == leafRootC_) revert LeafKeysEqual();
-        if (leafProgramVK_ == recurserVK_ || leafRootC_ == recurserVK_) revert DuplicateKeys();
+        if (programVK_ == 0 || rootC_ == 0 || recurserVK_ == 0) revert ZeroKey();
+        if (programVK_ == rootC_) revert ProgramKeysEqual();
+        if (programVK_ == recurserVK_ || rootC_ == recurserVK_) revert DuplicateKeys();
         if (poster_ == address(0)) revert ZeroPoster();
         chainId = chainId_;
-        leafProgramVK = leafProgramVK_;
-        leafRootC = leafRootC_;
+        programVK = programVK_;
+        rootC = rootC_;
         recurserVK = recurserVK_;
         verifier = verifier_;
         poster = poster_;
@@ -74,7 +74,7 @@ contract GnosisRangeVerifier {
 
     /// @param publicValues 256-byte v1 public-values stream.
     /// @param proof Proof bytes in the verifier's encoding, forwarded unchanged.
-    /// @param isAggregate True for a fold proof (recurser keys), false for a leaf proof.
+    /// @param isAggregate True for a fold proof (recurser keys), false for a block proof.
     function submitRange(bytes calldata publicValues, bytes calldata proof, bool isAggregate) external {
         if (msg.sender != poster) revert NotPoster();
         PublicValuesV1.Range memory r = PublicValuesV1.decode(publicValues);
@@ -85,8 +85,8 @@ contract GnosisRangeVerifier {
         ) revert AnchorMismatch();
         if (r.terminalNumber <= r.anchorNumber) revert NotAscending();
 
-        (bytes32 vk, bytes32 rootC) = isAggregate ? (recurserVK, recurserVK) : (leafProgramVK, leafRootC);
-        verifier.verify(vk, rootC, PublicValuesV1.toVerifierForm(publicValues), proof);
+        (bytes32 vk, bytes32 root) = isAggregate ? (recurserVK, recurserVK) : (programVK, rootC);
+        verifier.verify(vk, root, PublicValuesV1.toVerifierForm(publicValues), proof);
 
         terminalNumber = r.terminalNumber;
         terminalHash = r.terminalHash;

@@ -2,11 +2,11 @@
 [workspace]
 
 [package]
-name = "z6m_gnosis_leaf_workspace"
+name = "z6m_rollup_guest_workspace"
 version = "0.0.0"
 edition = "2021"
 publish = false
 
 [[bin]]
-name = "z6m_gnosis_leaf"
-path = "leaf_stub/main.rs"
+name = "z6m_rollup_guest"
+path = "guest_stub/main.rs"

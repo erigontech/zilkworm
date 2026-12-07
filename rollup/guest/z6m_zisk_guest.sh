@@ -2,10 +2,10 @@
 # Copyright 2026 The Zilkworm Authors
 # SPDX-License-Identifier: Apache-2.0
 
-# Rollup leaf (Chiado 10200, Gnosis 100): ziskemu on the rollup ELF, writes the 256-byte v1 stream.
+# Rollup guest (Chiado 10200, Gnosis 100): ziskemu on the rollup ELF, writes the 256-byte v1 stream.
 set -eu
 
-die() { echo "z6m_zisk_leaf: $1" >&2; exit "${2:-1}"; }
+die() { echo "z6m_zisk_guest: $1" >&2; exit "${2:-1}"; }
 
 elf=${Z6M_ZISK_ELF:-}; mfbd=""; out=""; chain=""
 while [ $# -gt 0 ]; do
@@ -86,4 +86,4 @@ if [ "$magic" != "$want" ]; then
 fi
 mv "$out.tmp.$$" "$out"
 steps=$(sed -n 's/^process_rom() steps=\([0-9][0-9]*\).*/\1/p' "$emu_log" | tail -n 1)
-[ -z "$steps" ] || echo "z6m_zisk_leaf: steps $steps"
+[ -z "$steps" ] || echo "z6m_zisk_guest: steps $steps"

@@ -10,17 +10,12 @@
 #include <fstream>
 #include <iterator>
 
+#include "file_util.hpp"
 #include "subprocess.hpp"
 
 namespace zilk::rollup {
 
 namespace {
-
-std::optional<std::string> slurp(const std::filesystem::path& p) {
-    std::ifstream in(p, std::ios::binary);
-    if (!in) return std::nullopt;
-    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-}
 
 uint64_t ms_since(std::chrono::steady_clock::time_point t) {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t).count());
@@ -48,7 +43,7 @@ std::optional<uint64_t> GpuPool::mem_used(int gpu) {
     const std::filesystem::path out = o_.work_dir / ("mem-gpu" + std::to_string(gpu) + ".txt");
     auto ran = run_command(argv, o_.work_dir / ("mem-gpu" + std::to_string(gpu) + ".log"), std::chrono::seconds(30), out);
     if (!ran) return std::nullopt;
-    auto text = slurp(out);
+    auto text = read_file(out);
     if (!text) return std::nullopt;
     std::string digits;
     for (char ch : *text)

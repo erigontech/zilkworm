@@ -1,9 +1,5 @@
 // Airbender zkVM guest — Ethereum block execution.
 
-#ifdef Z6M_ROLLUP
-#error "rollup guest has no public output layout yet"
-#endif
-
 #include <zilk_core/dev/state_transition.hpp>
 #include <cstdint>
 #include <cstring>

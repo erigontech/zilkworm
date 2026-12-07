@@ -8,7 +8,6 @@
 #include <thread>
 
 #include "backend/remote_http.hpp"
-#include "subprocess.hpp"
 
 namespace eez {
 namespace {
@@ -116,21 +115,6 @@ class MockProducer final : public ProofProducer {
   Hash vk_, root_c_;
 };
 
-bool read_hex_file(const std::string& path, std::string* out) {
-  std::ifstream f(path);
-  if (!f) return false;
-  std::string t((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-  size_t i = t.rfind("0x", 0) == 0 ? 2 : 0;
-  out->clear();
-  auto nib = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
-  for (; i + 1 < t.size() && nib(t[i]) >= 0; i += 2) {
-    const int hi = nib(t[i]), lo = nib(t[i + 1]);
-    if (lo < 0) return false;
-    out->push_back(static_cast<char>(hi << 4 | lo));
-  }
-  return !out->empty();
-}
-
 // Checks size, VK, and public values (the EEZ frame of the digest).
 Status check_proof(const ProofRequest& req, const std::string& proof, const std::string& pv, const std::string& vk,
                    const std::optional<Hash>& want_vk) {
@@ -187,60 +171,10 @@ std::optional<uint64_t> json_u64(const std::string& body, const std::string& key
   return std::strtoull(body.c_str() + p, nullptr, 10);
 }
 
-class ZiskGpuProducer final : public ProofProducer {
- public:
-  ZiskGpuProducer(std::string cmd, unsigned timeout_s, std::optional<Hash> vk)
-      : cmd_(std::move(cmd)), timeout_s_(timeout_s), vk_(vk) {}
-  ProofResult produce(const ProofRequest& req) override {
-    ProofResult r;
-    if (req.input_path.empty()) {
-      r.status = {kInternal, "zisk-gpu producer needs an input file"};
-      return r;
-    }
-    const std::string out = req.input_path + ".prove";
-    const auto t0 = std::chrono::steady_clock::now();
-    RunResult run;
-    if (!run_process({"timeout", std::to_string(timeout_s_), cmd_, req.input_path, out}, &run)) {
-      r.status = {kInternal, "cannot run the zisk prove command"};
-      return r;
-    }
-    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-    if (run.exit_code == 124) {
-      r.status = {kInternal, "zisk prove command timed out after " + std::to_string(timeout_s_) + " s"};
-      return r;
-    }
-    if (run.exit_code != 0) {
-      r.status = {kInternal, "zisk prove command failed (exit " + std::to_string(run.exit_code) + "): " + run.output.substr(run.output.size() > 400 ? run.output.size() - 400 : 0)};
-      return r;
-    }
-    std::string proof, pv;
-    if (!read_hex_file(out + ".proof.hex", &proof) || !read_hex_file(out + ".pv.hex", &pv)) {
-      r.status = {kInternal, "zisk prove command wrote no proof or public values"};
-      return r;
-    }
-    std::string vk;
-    if (vk_ && !read_hex_file(out + ".vk.hex", &vk)) vk.clear();
-    if (r.status = check_proof(req, proof, pv, vk, vk_); !r.status.ok()) return r;
-    std::ifstream tf(out + ".times");
-    std::string times((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
-    for (char& c : times)
-      if (c == '\n') c = ' ';
-    std::cerr << "eez_prover prove " << req.from_block << ".." << req.to_block << " prove_cmd_ms=" << ms << " proof_bytes=" << proof.size()
-              << " " << times << "\n";
-    r.proof = std::move(proof);
-    return r;
-  }
-
- private:
-  std::string cmd_;
-  unsigned timeout_s_;
-  std::optional<Hash> vk_;
-};
-
 class ZiskResidentProducer final : public ProofProducer {
  public:
-  ZiskResidentProducer(zilk::rollup::HttpUrl url, std::string program, std::string elf_sha, unsigned timeout_s, std::optional<Hash> vk)
-      : url_(std::move(url)), program_(std::move(program)), elf_sha_(std::move(elf_sha)), timeout_s_(timeout_s), vk_(vk) {}
+  ZiskResidentProducer(zilk::rollup::HttpUrl url, std::string elf_sha, unsigned timeout_s, std::optional<Hash> vk)
+      : url_(std::move(url)), elf_sha_(std::move(elf_sha)), timeout_s_(timeout_s), vk_(vk) {}
   ProofResult produce(const ProofRequest& req) override {
     using namespace std::chrono;
     ProofResult r;
@@ -262,7 +196,7 @@ class ZiskResidentProducer final : public ProofProducer {
     };
     std::string id;
     while (id.empty()) {
-      auto p = call("POST", "/v1/program?name=" + program_ + "&elfSha256=" + elf_sha_, "application/octet-stream", body, seconds(60));
+      auto p = call("POST", "/v1/program?elfSha256=" + elf_sha_, "application/octet-stream", body, seconds(60));
       if (p && (p->status == 200 || p->status == 202)) id = json_str(p->body, "jobId");
       else if (p && p->status < 500) return bad("prover server refused the program job (" + std::to_string(p->status) + "): " + p->body);
       if (id.empty() && left() <= milliseconds(0)) return bad("prover server unreachable: " + (p ? p->body : p.error().message));
@@ -292,7 +226,7 @@ class ZiskResidentProducer final : public ProofProducer {
         !hex_to_bytes(json_str(res->body, "programVk"), &vk))
       return bad("program job " + id + " result lacks proofBytes, publicValues or programVk");
     if (r.status = check_proof(req, proof, pv, vk, vk_); !r.status.ok()) return r;
-    // Same files as the zisk-gpu prove command leaves, for replay tools.
+    // Keep the proof files for replay tools.
     for (const auto& [ext, v] : {std::pair{".proof.hex", &proof}, std::pair{".pv.hex", &pv}, std::pair{".vk.hex", &vk}})
       std::ofstream(req.input_path + ".prove" + ext) << hex_of(*v) << "\n";
     const auto ms = duration_cast<milliseconds>(steady_clock::now() - t0).count();
@@ -310,7 +244,7 @@ class ZiskResidentProducer final : public ProofProducer {
 
  private:
   zilk::rollup::HttpUrl url_;
-  std::string program_, elf_sha_;
+  std::string elf_sha_;
   unsigned timeout_s_;
   std::optional<Hash> vk_;
 };
@@ -337,7 +271,7 @@ class TamperProducer final : public ProofProducer {
 
 std::string producer_flag_error(const std::string& producer, bool raw_vkey_set, bool program_vk_set) {
   if (producer == "zisk-resident" && !program_vk_set) return "--proof-producer zisk-resident needs --program-vk";
-  if (raw_vkey_set && (producer == "zisk-gpu" || producer == "zisk-resident"))
+  if (raw_vkey_set && producer == "zisk-resident")
     return "--raw-vkey cannot be combined with --proof-producer " + producer + ": the real proof binds the guest-derived vkey";
   return "";
 }
@@ -347,17 +281,14 @@ std::unique_ptr<ProofProducer> make_tamper_producer(std::shared_ptr<ProofProduce
 std::unique_ptr<ProofProducer> make_mock_producer(const Hash& vk, const Hash& root_c) {
   return std::make_unique<MockProducer>(vk, root_c);
 }
-std::unique_ptr<ProofProducer> make_zisk_gpu_producer(const std::string& cmd, unsigned timeout_s, std::optional<Hash> program_vk) {
-  return std::make_unique<ZiskGpuProducer>(cmd, timeout_s, program_vk);
-}
-std::unique_ptr<ProofProducer> make_zisk_resident_producer(const std::string& prover_url, const std::string& program,
-                                                           const std::string& elf, unsigned timeout_s, std::optional<Hash> program_vk) {
+std::unique_ptr<ProofProducer> make_zisk_resident_producer(const std::string& prover_url, const std::string& elf,
+                                                           unsigned timeout_s, std::optional<Hash> program_vk) {
   auto url = zilk::rollup::check_prover_url(prover_url, false);
   if (!url) return nullptr;
   std::ifstream f(elf, std::ios::binary);
   if (!f) return nullptr;
   const std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-  return std::make_unique<ZiskResidentProducer>(*url, program, sha256_hex(bytes), timeout_s, program_vk);
+  return std::make_unique<ZiskResidentProducer>(*url, sha256_hex(bytes), timeout_s, program_vk);
 }
 std::string sha256_hex(const std::string& bytes) {
   const Hash h = sha256(bytes);

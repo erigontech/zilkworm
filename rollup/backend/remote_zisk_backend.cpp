@@ -7,9 +7,9 @@
 #include <mutex>
 #include <thread>
 
-#include <evmone_precompiles/sha256.hpp>
 #include <nlohmann/json.hpp>
 
+#include "file_util.hpp"
 #include "mock_backend.hpp"
 #include "remote_http.hpp"
 #include "subprocess.hpp"
@@ -25,26 +25,6 @@ using Clock = std::chrono::steady_clock;
 
 constexpr std::string_view kWrapper = "pilfflonk";
 constexpr int kMaxResubmits = 3;
-
-Result<std::string> read_file(const fs::path& p) {
-    std::ifstream in(p, std::ios::binary);
-    if (!in) return fail("cannot read " + p.string());
-    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-}
-
-Result<void> write_file(const fs::path& p, std::string_view bytes) {
-    std::ofstream f(p, std::ios::binary | std::ios::trunc);
-    f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    f.close();
-    if (!f) return fail("cannot write " + p.string());
-    return {};
-}
-
-Bytes32 sha256_of(std::string_view s) {
-    Bytes32 h;
-    evmone::crypto::sha256(reinterpret_cast<std::byte*>(h.data()), reinterpret_cast<const std::byte*>(s.data()), s.size());
-    return h;
-}
 
 bool zero(const Bytes32& b) {
     for (uint8_t x : b)
@@ -140,16 +120,16 @@ public:
         const json& src = own ? *entry : *h;
         if (!src.contains("keys") || !src["keys"].is_object()) return fail("prover health has no keys");
         const json& k = src["keys"];
-        for (const auto& [name, want] : {std::pair{"leafProgramVK", &cfg_.leaf_program_vk}, std::pair{"leafRootC", &cfg_.root_c},
+        for (const auto& [name, want] : {std::pair{"programVK", &cfg_.program_vk}, std::pair{"rootC", &cfg_.root_c},
                                          std::pair{"recurserVK", &cfg_.recurser_vk}}) {
             auto got = bytes32_from_hex(str_or(k, name));
             if (!got || *got != *want)
                 return fail(std::string("prover ") + name + " differs from the local keys (server " +
                             (k.contains(name) ? k[name].dump() : "none") + ", local " + to_hex(*want) + ")");
         }
-        const std::string elf = str_or(src, "leafElfSha256");
-        if (elf.empty()) return fail("prover health has no leafElfSha256");
-        if (lower_hex(elf) != elf_sha_) return fail("prover leaf ELF sha256 " + elf + " differs from the local " + elf_sha_);
+        const std::string elf = str_or(src, "guestElfSha256");
+        if (elf.empty()) return fail("prover health has no guestElfSha256");
+        if (lower_hex(elf) != elf_sha_) return fail("prover guest ELF sha256 " + elf + " differs from the local " + elf_sha_);
         tool_ = entry ? str_or(*entry, "tool") : str_or(*h, "tool");
         keys_fp_ = entry ? str_or(*entry, "keysFingerprint") : str_or(*h, "keysFingerprint");
         if (tool_.empty()) return fail("prover health has no tool");
@@ -173,18 +153,18 @@ public:
     bool prefetches() const override { return true; }
     bool defers_fold_verify() const override { return cfg_.defer_fold_verify; }
 
-    Result<void> prepare_leaf(const LeafInput& in) override {
-        auto lb = leaf_body(in);
+    Result<void> prepare_block(const BlockInput& in) override {
+        auto lb = block_body(in);
         if (!lb) return std::unexpected(lb.error());
-        auto sub = submit_leaf(*lb);
+        auto sub = submit_block(*lb);
         if (!sub) return std::unexpected(sub.error());
         std::lock_guard lock(ahead_mu_);
         ahead_[lb->block] = std::move(*sub);
         return {};
     }
 
-    Result<ProofArtifact> prove_leaf(const LeafInput& in) override {
-        auto lb = leaf_body(in);
+    Result<ProofArtifact> prove_block(const BlockInput& in) override {
+        auto lb = block_body(in);
         if (!lb) return std::unexpected(lb.error());
         const uint64_t n = lb->block;
         std::optional<Submitted> sub;
@@ -200,30 +180,30 @@ public:
             timing = sub->timing;
             timing["uploadAhead"] = 1;
         } else {
-            auto s2 = submit_leaf(*lb);
+            auto s2 = submit_block(*lb);
             if (!s2) return std::unexpected(s2.error());
             sub = std::move(*s2);
             timing = sub->timing;
         }
         auto job = run_job(lb->target, "application/octet-stream", lb->body, sub->id, &timing);
-        if (!job) return fail("remote leaf " + std::to_string(n) + ": " + job.error().message);
+        if (!job) return fail("remote block proof " + std::to_string(n) + ": " + job.error().message);
         auto& [id, st, m] = *job;
         auto got = read_manifest(m);
         if (!got) return std::unexpected(got.error());
-        if (got->kind != "leaf" || got->is_aggregate) return fail("remote leaf result is a " + got->kind + " artifact");
-        if (got->program_vk != cfg_.leaf_program_vk) return fail("leaf proof program VK differs from the configured leaf VK");
-        if (got->root_c != cfg_.root_c) return fail("leaf proof rootC differs from the configured rootC");
-        if (lb->expected && got->publics != *lb->expected) return fail("leaf proof publics differ from the emulator stream");
+        if (got->kind != "block" || got->is_aggregate) return fail("remote block proof result is a " + got->kind + " artifact");
+        if (got->program_vk != cfg_.program_vk) return fail("block proof program VK differs from the configured program VK");
+        if (got->root_c != cfg_.root_c) return fail("block proof rootC differs from the configured rootC");
+        if (lb->expected && got->publics != *lb->expected) return fail("block proof publics differ from the emulator stream");
         auto range = decode(got->publics, cfg_.chain_id);
-        if (!range) return fail("leaf publics rejected: " + std::string(to_string(range.error())));
-        if (range->anchor.number + 1 != range->terminal.number) return fail("a leaf covers exactly one block");
+        if (!range) return fail("block proof publics rejected: " + std::string(to_string(range.error())));
+        if (range->anchor.number + 1 != range->terminal.number) return fail("a block proof covers exactly one block");
         if (range->terminal.number != n) return fail("block number does not match the proof's terminalNumber");
-        const std::string tag = "leaf-" + std::to_string(n);
+        const std::string tag = "block-" + std::to_string(n);
         const fs::path proof = work_ / (tag + ".proof.bin");
         auto size = fetch_proof(id, m, proof, &timing);
         if (!size) return std::unexpected(size.error());
         if (auto r = inspect_local(proof, tag, "vadcop_final", *got, &timing); !r) return std::unexpected(r.error());
-        ProofArtifact a = artifact(ArtifactKind::leaf, *got, proof, id, st, m, *size);
+        ProofArtifact a = artifact(ArtifactKind::block, *got, proof, id, st, m, *size);
         a.local_inspect = local_inspect_;
         a.timing = std::move(timing);
         return a;
@@ -404,12 +384,12 @@ public:
         if (!pub || pub->size() != kStreamBytes || !std::equal(pub->begin(), pub->end(), expected.begin()))
             return fail("block " + std::to_string(n) + " proof publics differ from the emulator stream");
         Manifest got;
-        got.kind = "leaf";
-        got.program_vk = cfg_.leaf_program_vk;
+        got.kind = "block";
+        got.program_vk = cfg_.program_vk;
         got.root_c = cfg_.root_c;
         got.publics = expected;
         std::map<std::string, uint64_t> timing;
-        const std::string tag = "leaf-" + std::to_string(n);
+        const std::string tag = "block-" + std::to_string(n);
         std::error_code ec;
         fs::create_directories(work_, ec);
         const fs::path proof = work_ / (tag + ".proof.bin");
@@ -424,7 +404,7 @@ public:
         if (bytes->empty() || to_hex(sha256_of(*bytes)) != want) return fail("proof of block " + std::to_string(n) + " does not match its proofSha256");
         if (auto w = write_file(proof, *bytes); !w) return std::unexpected(w.error());
         if (auto r = inspect_local(proof, tag, "vadcop_final", got, &timing); !r) return std::unexpected(r.error());
-        ProofArtifact a = artifact(ArtifactKind::leaf, got, proof, id, e, e, bytes->size());
+        ProofArtifact a = artifact(ArtifactKind::block, got, proof, id, e, e, bytes->size());
         a.local_inspect = local_inspect_;
         a.timing = std::move(timing);
         return a;
@@ -439,7 +419,7 @@ public:
         if (str_or(*m, "wrapperId", std::string(kWrapper)) != kWrapper) return fail("range result used another wrapper");
         if (got->publics != expected) return fail("range proof publics differ from the expected range publics");
         aggregate = got->is_aggregate;
-        const Bytes32& vk = aggregate ? cfg_.recurser_vk : cfg_.leaf_program_vk;
+        const Bytes32& vk = aggregate ? cfg_.recurser_vk : cfg_.program_vk;
         const Bytes32& root = aggregate ? cfg_.recurser_vk : cfg_.root_c;
         if (got->program_vk != vk || got->root_c != root) return fail("range proof keys differ from the configured keys");
         const std::string id = str_or(*m, "jobId");
@@ -525,7 +505,7 @@ private:
         return std::move(r->body);
     }
 
-    struct LeafBody {
+    struct BlockBody {
         uint64_t block = 0;
         std::string target, body, body_sha;
         std::optional<Stream> expected;
@@ -536,21 +516,21 @@ private:
         std::map<std::string, uint64_t> timing;
     };
 
-    Result<LeafBody> leaf_body(const LeafInput& in) const {
+    Result<BlockBody> block_body(const BlockInput& in) const {
         std::error_code ec;
         if (in.input.empty() || !fs::is_regular_file(in.input, ec))
-            return fail("zisk leaf needs the framed guest input, got '" + in.input.string() + "'");
+            return fail("zisk block proof needs the framed guest input, got '" + in.input.string() + "'");
         if (!in.elf.empty()) {
             auto bytes = read_file(in.elf);
             if (!bytes) return std::unexpected(bytes.error());
             if (to_hex(sha256_of(*bytes)) != elf_sha_)
-                return fail("guest ELF " + in.elf.string() + " differs from the prover's leaf ELF " + elf_sha_);
+                return fail("guest ELF " + in.elf.string() + " differs from the prover's guest ELF " + elf_sha_);
         }
         auto framed = read_file(in.input);
         if (!framed) return std::unexpected(framed.error());
         auto body = unframe_zisk_input(*framed);
         if (!body) return fail(in.input.string() + ": " + body.error().message);
-        LeafBody lb;
+        BlockBody lb;
         if (!in.slots_file.empty()) {
             auto s = read_slots_file(in.slots_file);
             if (!s) return std::unexpected(s.error());
@@ -559,8 +539,8 @@ private:
         lb.block = in.block_number;
         if (lb.block == 0 && lb.expected)
             if (auto r = decode(*lb.expected, cfg_.chain_id)) lb.block = r->terminal.number;
-        if (lb.block == 0) return fail("remote leaf needs the block number");
-        lb.target = "/v1/leaf?chainId=" + std::to_string(cfg_.chain_id) + "&block=" + std::to_string(lb.block) +
+        if (lb.block == 0) return fail("remote block proof needs the block number");
+        lb.target = "/v1/block?chainId=" + std::to_string(cfg_.chain_id) + "&block=" + std::to_string(lb.block) +
                     "&elfSha256=" + elf_sha_ + "&prover=" + cfg_.prover;
         lb.body = std::move(*body);
         lb.body_sha = to_hex(sha256_of(lb.body));
@@ -568,7 +548,7 @@ private:
     }
 
     // Own connection: polls never queue behind it.
-    Result<Submitted> submit_leaf(const LeafBody& lb) const {
+    Result<Submitted> submit_block(const BlockBody& lb) const {
         Submitted out;
         out.body_sha = lb.body_sha;
         std::string wire;
@@ -589,7 +569,7 @@ private:
             auto r = http_request(url_, "POST", lb.target, "application/octet-stream", body,
                                   limits(transfer_timeout(body.size()), cfg_.prover_max_json), extra, &t);
             if (r && r->status < 500) {
-                auto j = expect_json(*r, "/v1/leaf", {200, 202});
+                auto j = expect_json(*r, "/v1/block", {200, 202});
                 if (!j) return std::unexpected(j.error());
                 out.id = str_or(*j, "jobId");
                 if (!is_job_id(out.id)) return fail("prover returned a bad job id '" + out.id + "'");
@@ -601,7 +581,7 @@ private:
             }
             if (!r && r.error().stopped) return fail("interrupted");
             const std::string last = r ? "HTTP " + std::to_string(r->status) + ": " + error_text(*r) : r.error().message;
-            if (Clock::now() >= deadline) return fail("prover POST /v1/leaf failed: " + last);
+            if (Clock::now() >= deadline) return fail("prover POST /v1/block failed: " + last);
             if (!pause(deadline)) return fail("interrupted");
         }
     }
@@ -624,7 +604,7 @@ private:
         fs::create_directories(work_, ec);
         if (ec) return fail("cannot create " + work_.string() + ": " + ec.message());
         const auto deadline = Clock::now() + cfg_.zisk_timeout;
-        const bool leaf = ctype == "application/octet-stream";
+        const bool block_upload = ctype == "application/octet-stream";
         std::string id_text = known;
         if (id_text.empty()) {
             auto id = submit(target, ctype, body);
@@ -636,9 +616,9 @@ private:
         auto again = [&](const std::string& why) -> Result<void> {
             if (++resubmits > kMaxResubmits) return fail("job " + *id + " lost " + std::to_string(kMaxResubmits) + " times: " + why);
             Result<std::string> again_id = fail("unset");
-            if (leaf) {
-                auto lb = LeafBody{0, target, std::string(body), {}, {}};
-                auto sub = submit_leaf(lb);
+            if (block_upload) {
+                auto lb = BlockBody{0, target, std::string(body), {}, {}};
+                auto sub = submit_block(lb);
                 if (!sub) return std::unexpected(sub.error());
                 again_id = sub->id;
             } else {
@@ -781,10 +761,10 @@ private:
             return fail("artifact comes from prover '" + a.prover + "', this client proves with '" + cfg_.prover + "'");
         if (!is_job_id(a.remote_job)) return fail("artifact has no remote job id (made by a local prover)");
         if (auto r = artifact_range(a, cfg_.chain_id); !r) return std::unexpected(r.error());
-        const Bytes32& want_vk = a.is_aggregate ? cfg_.recurser_vk : cfg_.leaf_program_vk;
+        const Bytes32& want_vk = a.is_aggregate ? cfg_.recurser_vk : cfg_.program_vk;
         const Bytes32& want_root = a.is_aggregate ? cfg_.recurser_vk : cfg_.root_c;
         if (a.program_vk != want_vk || a.root_c != want_root) return fail("artifact keys differ from the configured keys");
-        if (a.kind == ArtifactKind::leaf && a.is_aggregate) return fail("a leaf cannot be an aggregate");
+        if (a.kind == ArtifactKind::block && a.is_aggregate) return fail("a block proof cannot be an aggregate");
         if (a.kind == ArtifactKind::fold && !a.is_aggregate) return fail("a fold must be an aggregate");
         return {};
     }
@@ -819,21 +799,21 @@ Result<std::string> unframe_zisk_input(std::string_view framed) {
 Result<std::unique_ptr<ProofBackend>> make_remote_zisk_backend(const BackendConfig& c) {
     auto url = check_prover_url(c.prover_url, c.prover_url_allow_remote);
     if (!url) return std::unexpected(url.error());
-    if (zero(c.leaf_program_vk) || zero(c.root_c) || zero(c.recurser_vk))
-        return fail("zisk backend needs real keys (--keys-json or --leaf-vk, --root-c, --recurser-vk); it has no example keys");
+    if (zero(c.program_vk) || zero(c.root_c) || zero(c.recurser_vk))
+        return fail("zisk backend needs real keys (--keys-json or --program-vk, --root-c, --recurser-vk); it has no example keys");
     if (c.work_dir.empty()) return fail("zisk backend needs a work directory");
     std::string sha;
-    if (!c.leaf_elf.empty()) {
-        auto bytes = read_file(c.leaf_elf);
-        if (!bytes) return fail("guest ELF not found: " + c.leaf_elf.string());
+    if (!c.guest_elf.empty()) {
+        auto bytes = read_file(c.guest_elf);
+        if (!bytes) return fail("guest ELF not found: " + c.guest_elf.string());
         const Bytes32 h = sha256_of(*bytes);
-        if (c.leaf_elf_sha256 && h != *c.leaf_elf_sha256)
-            return fail("guest ELF " + c.leaf_elf.string() + " sha256 differs from keys.json leafElfSha256");
+        if (c.guest_elf_sha256 && h != *c.guest_elf_sha256)
+            return fail("guest ELF " + c.guest_elf.string() + " sha256 differs from keys.json guestElfSha256");
         sha = to_hex(h);
-    } else if (c.leaf_elf_sha256) {
-        sha = to_hex(*c.leaf_elf_sha256);
+    } else if (c.guest_elf_sha256) {
+        sha = to_hex(*c.guest_elf_sha256);
     } else {
-        return fail("remote zisk needs --leaf-elf or keys.json with leafElfSha256");
+        return fail("remote zisk needs --guest-elf or keys.json with guestElfSha256");
     }
     BackendConfig cfg = c;
     bool inspect = false;

@@ -49,15 +49,9 @@ std::string eez_verifier_form(const Hash& digest);
 // The hash from the guest's 256-byte public output, or nullopt unless it is an EEZ frame.
 std::optional<Hash> eez_hash_from_output(const std::string& out);
 
-// Runs `prove_cmd INPUT OUT` under `timeout timeout_s` and reads OUT.proof.hex (exactly kOnChainProofBytes),
-// OUT.pv.hex (512-byte public values) and OUT.vk.hex (program VK). The public values must equal
-// eez_verifier_form(req.digest); when program_vk is set the returned VK must equal it. OUT.times is logged if present.
-std::unique_ptr<ProofProducer> make_zisk_gpu_producer(const std::string& prove_cmd, unsigned timeout_s = 120,
-                                                      std::optional<Hash> program_vk = std::nullopt);
-
 // Posts req.input_path to the prove server's /v1/program; elf's sha256 is sent as elfSha256.
-std::unique_ptr<ProofProducer> make_zisk_resident_producer(const std::string& prover_url, const std::string& program,
-                                                           const std::string& elf, unsigned timeout_s = 120,
+std::unique_ptr<ProofProducer> make_zisk_resident_producer(const std::string& prover_url, const std::string& elf,
+                                                           unsigned timeout_s = 120,
                                                            std::optional<Hash> program_vk = std::nullopt);
 
 }  // namespace eez

@@ -184,7 +184,7 @@ z6m_prover_airbender --service --gpu --rpc-url ... \
 
 The service posts `queued` when it picks a block, before fetching its witness, `proving` when proving starts, and `proved` with `{block_number, cluster_id, proving_time, proving_cycles, proof}`: `proving_time` in ms is the prover's time on the block, from handing it the input to the proof (the pipeline's simulation and trace generation feeding the GPUs, and the GPUs' proving through the recursion layers), not fetching the block and its witness, converting it, or the preflight; `proving_cycles` is the guest's cycle count; `proof` is `proof.bin` in standard base64.
 
-### `prove-dir` — resident prover over a spool directory
+### `prove-dir`: resident prover over a spool directory
 
 Builds the prover once, then preflights, proves and verifies every `flatWitnessBundle<N>.mfbd` renamed into `--in-dir` (write it under another name first, e.g. `.<name>.part`), deleting each input when done. SIGTERM or SIGINT ends it after the current block's event.
 

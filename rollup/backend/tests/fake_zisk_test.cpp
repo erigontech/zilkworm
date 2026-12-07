@@ -82,10 +82,10 @@ json vectors() {
     return json::parse(in);
 }
 
-std::string leaf_hex(const json& v, const std::string& name) {
-    for (const auto& l : v["leaves"])
+std::string block_hex(const json& v, const std::string& name) {
+    for (const auto& l : v["block_proofs"])
         if (l["name"] == name) return l["stream_hex"];
-    FAIL("no leaf " << name);
+    FAIL("no block proof " << name);
     return {};
 }
 
@@ -96,8 +96,8 @@ std::string fold_hex(const json& v, const std::string& name, const char* field) 
     return {};
 }
 
-Stream stream_of_leaf(const json& v, const std::string& name) {
-    const auto b = from_hex(leaf_hex(v, name)).value();
+Stream stream_of_block(const json& v, const std::string& name) {
+    const auto b = from_hex(block_hex(v, name)).value();
     Stream s{};
     std::copy(b.begin(), b.end(), s.begin());
     return s;
@@ -142,11 +142,11 @@ TEST_CASE("fake zisk: setup, prove, aggregate, wrap, export, verify, inspect", "
     const fs::path d = fresh("fake_zisk");
     Env env(d / "home", "cp {input} {out}");
     const json v = vectors();
-    const fs::path elf = d / "leaf.elf", toml = d / "gnosis.toml";
+    const fs::path elf = d / "guest.elf", toml = d / "gnosis.toml";
     put(elf, "not really an elf");
     put(toml, "n-publics-agg = 64\n");
-    put_stream(d / "l1.in", leaf_hex(v, "L1"));
-    put_stream(d / "l2.in", leaf_hex(v, "L2"));
+    put_stream(d / "l1.in", block_hex(v, "L1"));
+    put_stream(d / "l2.in", block_hex(v, "L2"));
     const Bytes32 vk = sha("not really an elf"), root_c = sha("z6m-fake-rootc"), rec = sha("z6m-fake-recurser");
 
     SECTION("setup writes the verkeys") {
@@ -165,14 +165,14 @@ TEST_CASE("fake zisk: setup, prove, aggregate, wrap, export, verify, inspect", "
     REQUIRE(fake(d, {"prove", "-e", elf.string(), "-i", (d / "l1.in").string(), "-o", p1, "-y", "-k", "pk", "-g"}).code == 0);
     REQUIRE(fake(d, {"prove", "-e", elf.string(), "-i", "file://" + (d / "l2.in").string(), "-o", p2, "-y"}).code == 0);
 
-    SECTION("leaf inspect") {
+    SECTION("block proof inspect") {
         const auto r = fake(d, {"inspect", "--proof-path", p1});
         REQUIRE(r.code == 0);
         const json j = json::parse(r.out);
         CHECK(j["kind"] == "vadcop_final");
         CHECK(j["programVk"] == to_hex(vk));
         CHECK(j["rootC"] == to_hex(root_c));
-        CHECK(j["publics"] == leaf_hex(v, "L1"));
+        CHECK(j["publics"] == block_hex(v, "L1"));
         CHECK(j["proofBytes"] == fs::file_size(p1));
         put(d / "rootc.json", limbs_json(root_c));
         put(d / "other.json", limbs_json(rec));
@@ -231,11 +231,11 @@ TEST_CASE("fake zisk: setup, prove, aggregate, wrap, export, verify, inspect", "
         CHECK(fake(d, {"wrap", "-p", p1, "--pilfflonk", "-o", (d / "w").string()}).code == 1);
         const std::string text = slurp(p2);
         const auto at = text.find("publics=0x") + 10;
-        const auto wide = to_hex(to_verifier_form(stream_of_leaf(v, "L2"))).substr(2);
+        const auto wide = to_hex(to_verifier_form(stream_of_block(v, "L2"))).substr(2);
         put(p2, text.substr(0, at) + wide + text.substr(at + 2 * kStreamBytes));
         const auto ok = fake(d, {"inspect", "--proof-path", p2});
         REQUIRE(ok.code == 0);
-        CHECK(json::parse(ok.out)["publics"] == leaf_hex(v, "L2"));
+        CHECK(json::parse(ok.out)["publics"] == block_hex(v, "L2"));
         put(p2, text.substr(0, at) + wide.substr(0, 8) + "01" + wide.substr(10) + text.substr(at + 2 * kStreamBytes));
         CHECK(fake(d, {"inspect", "--proof-path", p2}).code == 1);
         put(p2, "garbage\n");
@@ -274,14 +274,14 @@ TEST_CASE("fake zisk: executor failures fail prove", "[fakezisk]") {
     CHECK_FALSE(fs::exists(d / "p"));
 }
 
-TEST_CASE("fake zisk: ziskemu on the real leaf ELF", "[fakezisk][ziskemu]") {
+TEST_CASE("fake zisk: ziskemu on the real guest ELF", "[fakezisk][ziskemu]") {
     const char* elf = std::getenv("Z6M_TEST_ZISK_ELF");
     const char* input = std::getenv("Z6M_TEST_ZISK_INPUT");
     if (!elf || !*elf || !input || !*input) SKIP("set Z6M_TEST_ZISK_ELF and Z6M_TEST_ZISK_INPUT (framed input)");
     const fs::path d = fresh("fake_zisk_emu");
     setenv("ZISK_HOME", (d / "home").c_str(), 1);
     unsetenv("Z6M_FAKE_ZISK_EXEC");
-    const std::string p = (d / "leaf.proof").string();
+    const std::string p = (d / "block.proof").string();
     REQUIRE(fake(d, {"prove", "-e", elf, "-i", input, "-o", p, "-y"}).code == 0);
     const json j = json::parse(fake(d, {"inspect", "--proof-path", p}).out);
     unsetenv("ZISK_HOME");

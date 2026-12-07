@@ -66,8 +66,8 @@ endif()
 
 get_filename_component(Z6M_REPO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
 # EEZ guest input builder and the statement unit test.
-if(Z6M_EEZ AND NOT Z6M_HASH_STATE AND EXISTS "${Z6M_REPO_DIR}/rollup/driver/leaf_input.cpp")
-    add_executable(eez_input "eez_input.cpp" "${Z6M_REPO_DIR}/rollup/driver/leaf_input.cpp")
+if(Z6M_EEZ AND NOT Z6M_HASH_STATE AND EXISTS "${Z6M_REPO_DIR}/rollup/driver/guest_input.cpp")
+    add_executable(eez_input "eez_input.cpp" "${Z6M_REPO_DIR}/rollup/driver/guest_input.cpp")
     target_link_libraries(eez_input PRIVATE ${ZILK_CLI_TRIE_LIBS})
     add_executable(eez_statement_test "eez_statement_test.cpp")
     target_link_libraries(eez_statement_test PRIVATE ${ZILK_CLI_TRIE_LIBS})
@@ -112,8 +112,8 @@ if(Z6M_ROLLUP AND BUILD_TESTING)
     target_link_libraries(witness_forge PRIVATE ${ZILK_CLI_TRIE_LIBS})
     set(ZILK_ROLLUP_SAMPLES_DIR "" CACHE PATH
         "Directory of L4-style witness samples <n>/{block,raw_block,witness_raw,witness}.json for the rollup tests")
-    set(ZILK_ROLLUP_FORK chiado CACHE STRING "Chain name (witness fork) of the rollup leaf under test")
-    set(ZILK_ROLLUP_SAMPLE_BLOCK 24294613 CACHE STRING "Sample block the rollup leaf and negative tests run")
+    set(ZILK_ROLLUP_FORK chiado CACHE STRING "Chain name (witness fork) of the rollup guest under test")
+    set(ZILK_ROLLUP_SAMPLE_BLOCK 24294613 CACHE STRING "Sample block the rollup guest and negative tests run")
     option(ZILK_ROLLUP_NEGATIVES_REQUIRED "Fail rollup_witness_negatives instead of skipping when inputs are missing" OFF)
     set(_neg_required 0)
     if(ZILK_ROLLUP_NEGATIVES_REQUIRED)
@@ -129,11 +129,11 @@ if(Z6M_ROLLUP AND BUILD_TESTING)
     set(ZILK_ROLLUP_OTHER_SAMPLES_DIR "" CACHE PATH "Witness samples of the other chain, for the mixed-chain multi-block case")
     set(ZILK_ROLLUP_OTHER_SAMPLE_BLOCK 24294613 CACHE STRING "Block of the other chain in the mixed-chain case")
     set(ZILK_ROLLUP_OTHER_FORK chiado CACHE STRING "Fork name of the other chain")
-    set(ZILK_ROLLUP_MB_LEAF_ELF "" CACHE FILEPATH "Rollup guest ELF; with ZILK_ROLLUP_MB_ZISKEMU the multi-block test also runs the emulator")
+    set(ZILK_ROLLUP_MB_GUEST_ELF "" CACHE FILEPATH "Rollup guest ELF; with ZILK_ROLLUP_MB_ZISKEMU the multi-block test also runs the emulator")
     set(ZILK_ROLLUP_MB_ZISKEMU "" CACHE STRING "ziskemu command or path for rollup_multiblock")
     add_test(NAME rollup_multiblock
-             COMMAND ${CMAKE_COMMAND} -E env "ZISK_LEAF=${Z6M_REPO_DIR}/rollup/leaf/z6m_zisk_leaf.sh"
-                     "ZISK_ELF=${ZILK_ROLLUP_MB_LEAF_ELF}" "ZISKEMU=${ZILK_ROLLUP_MB_ZISKEMU}"
+             COMMAND ${CMAKE_COMMAND} -E env "ZISK_GUEST=${Z6M_REPO_DIR}/rollup/guest/z6m_zisk_guest.sh"
+                     "ZISK_ELF=${ZILK_ROLLUP_MB_GUEST_ELF}" "ZISKEMU=${ZILK_ROLLUP_MB_ZISKEMU}"
                      sh ${CMAKE_CURRENT_SOURCE_DIR}/rollup_multiblock_test.sh
                      $<TARGET_FILE:state_transition> $<TARGET_FILE:json_witness_to_flat_bundle>
                      $<TARGET_FILE:witness_forge> $<TARGET_FILE:mfbd_chain> "${ZILK_ROLLUP_SAMPLES_DIR}" ${ZILK_ROLLUP_SAMPLE_BLOCK}

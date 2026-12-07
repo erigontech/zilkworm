@@ -39,8 +39,8 @@ struct ProgramProof {
 };
 
 // Prove, wrap, export; uses the resident client if set.
-Result<ProgramProof> prove_program(const BackendConfig& config, const std::filesystem::path& elf,
-                                   const std::filesystem::path& input, const std::filesystem::path& work);
+Result<ProgramProof> prove_program(const BackendConfig& config, const std::filesystem::path& input,
+                                   const std::filesystem::path& work);
 
 struct InspectedProof {
     std::string kind;  // vadcop_final, recurser or pilfflonk
@@ -62,7 +62,7 @@ struct AllowListElf {
     std::string program;  // empty: the TOML has no allow-list
     std::filesystem::path path;
     std::string sha256;
-    bool staged = false;  // copied from the leaf ELF now
+    bool staged = false;  // copied from the guest ELF now
 };
 
 // Copies elf there if absent; needs cargo.

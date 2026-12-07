@@ -155,47 +155,6 @@ TEST(MockProducer, MatchesSolidityForm) {
   EXPECT_EQ(p.proof.substr(0, 18), "GNL3-MOCK-PROOF-V1");
   EXPECT_EQ(p.proof.substr(32, 32), unhex("0ac862d2856f245e4735b776b0f0838d341b6206db761ee4953ce3d6084d9f46"));
   EXPECT_EQ(p.proof.find_first_not_of('\0', 64), std::string::npos);
-  EXPECT_FALSE(make_zisk_gpu_producer("/nonexistent/prove")->produce({}).status.ok());
-}
-
-// A shell script stands in for the prove command; it echoes the digest into the public values.
-TEST(ZiskGpuProducer, ReadsProofAndChecksPublicValues) {
-  const std::string dir = std::getenv("EEZ_TEST_WORK") ? std::string(std::getenv("EEZ_TEST_WORK")) : std::string(".");
-  const std::string script = dir + "/fake-prove.sh", in = dir + "/fake-input.zin";
-  Hash h;
-  for (size_t i = 0; i < 32; ++i) h[i] = static_cast<uint8_t>(i + 1);
-  std::string pv = lower_hex(eez_verifier_form(h));
-  std::ofstream(in) << "x";
-  const std::string good_proof(2 * kOnChainProofBytes, 'a');
-  std::string vk_hex(64, '1');
-  auto write_script = [&](const std::string& pvhex, const std::string& proofhex, const std::string& body = "") {
-    std::ofstream(script) << "#!/bin/sh\n" << body << "echo " << proofhex << " > \"$2.proof.hex\"\necho " << pvhex
-                          << " > \"$2.pv.hex\"\necho 0x" << vk_hex << " > \"$2.vk.hex\"\n";
-    std::filesystem::permissions(script, std::filesystem::perms::owner_all);
-  };
-  ProofRequest req;
-  req.digest = h;
-  req.input_path = in;
-  write_script(pv, good_proof);
-  auto ok = make_zisk_gpu_producer(script)->produce(req);
-  ASSERT_TRUE(ok.status.ok()) << ok.status.message;
-  EXPECT_EQ(ok.proof, std::string(kOnChainProofBytes, '\xaa'));
-  Hash vk;
-  vk.fill(0x11);
-  EXPECT_TRUE(make_zisk_gpu_producer(script, 120, vk)->produce(req).status.ok());
-  vk[0] = 0x12;
-  EXPECT_FALSE(make_zisk_gpu_producer(script, 120, vk)->produce(req).status.ok());
-  write_script(pv, std::string(2 * (kOnChainProofBytes - 1), 'a'));
-  EXPECT_FALSE(make_zisk_gpu_producer(script)->produce(req).status.ok());
-  write_script(pv, "deadbeef");
-  EXPECT_FALSE(make_zisk_gpu_producer(script)->produce(req).status.ok());
-  write_script(pv, good_proof, "sleep 5\n");
-  auto slow = make_zisk_gpu_producer(script, 1)->produce(req);
-  EXPECT_FALSE(slow.status.ok());
-  EXPECT_NE(slow.status.message.find("timed out"), std::string::npos) << slow.status.message;
-  pv[0] = pv[0] == '0' ? '1' : '0';
-  write_script(pv, good_proof);
-  EXPECT_FALSE(make_zisk_gpu_producer(script)->produce(req).status.ok());
 }
 
 // Loopback HTTP stub: one reply per connection from handler(method and target).
@@ -265,7 +224,7 @@ TEST(ZiskResidentProducer, PostsTheInputAndChecksTheResult) {
   std::string proof(2 * kOnChainProofBytes, 'a'), state = "done";
   int post_status = 202;
   StubServer srv([&](const std::string& line) -> std::pair<int, std::string> {
-    if (line.starts_with("POST /v1/program?name=eez&elfSha256="))
+    if (line.starts_with("POST /v1/program?elfSha256="))
       return {post_status, post_status == 202 ? R"({"jobId":")" + job + R"(","state":"queued"})" : R"({"error":"no"})"};
     if (line.starts_with("GET /v1/jobs/" + job + "?wait="))
       return {200, R"({"state":")" + state + R"(","error":"boom","gpu":0,"resident":true,"stageMs":{"queue":2,"prove":6600,"wrap":3600,"export":40}})"};
@@ -278,7 +237,7 @@ TEST(ZiskResidentProducer, PostsTheInputAndChecksTheResult) {
   req.input_path = in;
   Hash want;
   want.fill(0x11);
-  auto ok = make_zisk_resident_producer(srv.url(), "eez", elf, 30, want)->produce(req);
+  auto ok = make_zisk_resident_producer(srv.url(), elf, 30, want)->produce(req);
   ASSERT_TRUE(ok.status.ok()) << ok.status.message;
   EXPECT_EQ(ok.proof, std::string(kOnChainProofBytes, '\xaa'));
   EXPECT_NE(srv.seen.at(0).find("elfSha256=" + sha256_hex("guest")), std::string::npos) << srv.seen.at(0);
@@ -287,28 +246,26 @@ TEST(ZiskResidentProducer, PostsTheInputAndChecksTheResult) {
   ph >> kept;
   EXPECT_EQ(kept, proof);
   want[0] = 0x12;
-  EXPECT_FALSE(make_zisk_resident_producer(srv.url(), "eez", elf, 30, want)->produce(req).status.ok());
+  EXPECT_FALSE(make_zisk_resident_producer(srv.url(), elf, 30, want)->produce(req).status.ok());
   req.digest[0] ^= 1;
-  EXPECT_FALSE(make_zisk_resident_producer(srv.url(), "eez", elf, 30)->produce(req).status.ok());
+  EXPECT_FALSE(make_zisk_resident_producer(srv.url(), elf, 30)->produce(req).status.ok());
   req.digest[0] ^= 1;
   proof.pop_back();
   proof.pop_back();
-  EXPECT_FALSE(make_zisk_resident_producer(srv.url(), "eez", elf, 30)->produce(req).status.ok());
+  EXPECT_FALSE(make_zisk_resident_producer(srv.url(), elf, 30)->produce(req).status.ok());
   proof += "aa";
   state = "failed";
-  auto failed = make_zisk_resident_producer(srv.url(), "eez", elf, 30)->produce(req);
+  auto failed = make_zisk_resident_producer(srv.url(), elf, 30)->produce(req);
   EXPECT_NE(failed.status.message.find("boom"), std::string::npos) << failed.status.message;
   state = "done";
   post_status = 400;
-  EXPECT_FALSE(make_zisk_resident_producer(srv.url(), "eez", elf, 30)->produce(req).status.ok());
-  EXPECT_EQ(make_zisk_resident_producer("http://10.0.0.1:1", "eez", elf), nullptr);
-  EXPECT_EQ(make_zisk_resident_producer(srv.url(), "eez", dir + "/missing.elf"), nullptr);
+  EXPECT_FALSE(make_zisk_resident_producer(srv.url(), elf, 30)->produce(req).status.ok());
+  EXPECT_EQ(make_zisk_resident_producer("http://10.0.0.1:1", elf), nullptr);
+  EXPECT_EQ(make_zisk_resident_producer(srv.url(), dir + "/missing.elf"), nullptr);
 }
 
-TEST(ProducerFlags, RawVkeyRejectedWithZiskGpu) {
+TEST(ProducerFlags, X) {
   EXPECT_FALSE(producer_flag_error("zisk-resident", true, true).empty());
-  EXPECT_FALSE(producer_flag_error("zisk-gpu", true, true).empty());
-  EXPECT_TRUE(producer_flag_error("zisk-gpu", false, false).empty());
   EXPECT_TRUE(producer_flag_error("mock", true, false).empty());
   EXPECT_TRUE(producer_flag_error("zisk-resident", false, true).empty());
   EXPECT_FALSE(producer_flag_error("zisk-resident", false, false).empty());

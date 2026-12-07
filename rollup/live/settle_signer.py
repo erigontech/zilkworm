@@ -36,7 +36,7 @@ CREATES = {"ZiskVerifier": "lib/zisk-contracts/%s/ZiskVerifier.sol:ZiskVerifier"
            "GnosisRangeVerifier": "src/GnosisRangeVerifier.sol:GnosisRangeVerifier"}
 ERRORS = ("InvalidProof", "BadProofLength", "BadMockProof", "AnchorMismatch", "ChainIdMismatch", "NotAscending",
           "NotPoster", "BadLength", "BadSchema", "NonZeroPadding", "NoVerifierCode", "ZeroVerifier", "ZeroPoster",
-          "DuplicateKeys", "ZeroChainId", "ZeroKey", "LeafKeysEqual")
+          "DuplicateKeys", "ZeroChainId", "ZeroKey", "ProgramKeysEqual")
 ERROR_SEL = {"0x" + ethtx.selector(e + "()").hex(): e for e in ERRORS}
 EXIT = {"ok": 0, "revert": 1, "reverted": 1, "usage": 2, "chain_id": 3, "fee_cap": 4, "cost_cap": 4,
         "low_balance": 5, "stuck": 6, "pending_other": 7, "refused": 7, "rpc": 8}

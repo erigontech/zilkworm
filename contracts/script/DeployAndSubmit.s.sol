@@ -6,8 +6,8 @@ import {GnosisRangeVerifier} from "../src/GnosisRangeVerifier.sol";
 import {MockZiskVerifier} from "../src/MockZiskVerifier.sol";
 import {IZkProgramVerifier} from "../src/IZkProgramVerifier.sol";
 
-/// @notice Local deployment and submission. Env: VERIFIER (optional), POSTER, LEAF_VK, LEAF_ROOTC,
-/// RECURSER_VK, CHAIN_ID (default 10200 Chiado; 100 Gnosis), VECTOR_FILE (submitVectorLeaf only), and either ANCHOR_JSON (file with number, hash, stateRoot) or
+/// @notice Local deployment and submission. Env: VERIFIER (optional), POSTER, PROGRAM_VK, ROOT_C,
+/// RECURSER_VK, CHAIN_ID (default 10200 Chiado; 100 Gnosis), VECTOR_FILE (submitVectorBlockProof only), and either ANCHOR_JSON (file with number, hash, stateRoot) or
 /// ANCHOR_NUMBER, ANCHOR_HASH, ANCHOR_STATE_ROOT.
 contract DeployAndSubmit is Script {
     string constant VECTORS = "../rollup/vectors/public_values_v1.json";
@@ -34,8 +34,8 @@ contract DeployAndSubmit is Script {
         }
         GnosisRangeVerifier g = new GnosisRangeVerifier(
             uint64(vm.envOr("CHAIN_ID", uint256(10200))),
-            vm.envBytes32("LEAF_VK"),
-            vm.envBytes32("LEAF_ROOTC"),
+            vm.envBytes32("PROGRAM_VK"),
+            vm.envBytes32("ROOT_C"),
             vm.envBytes32("RECURSER_VK"),
             IZkProgramVerifier(verifier),
             vm.envAddress("POSTER"),
@@ -57,13 +57,13 @@ contract DeployAndSubmit is Script {
         _submit(vm.parseJsonBytes(j, ".publicValues"), proof, vm.parseJsonBool(j, ".isAggregate"));
     }
 
-    /// @notice Submits leaf VECTOR_LEAF (index) of the shared vector file with its mock proof.
-    function submitVectorLeaf() external {
+    /// @notice Submits block proof VECTOR_BLOCK_PROOF (index) of the shared vector file with its mock proof.
+    function submitVectorBlockProof() external {
         string memory j = vm.readFile(vm.envOr("VECTOR_FILE", VECTORS));
-        string memory b = string.concat(".leaves[", vm.toString(vm.envUint("VECTOR_LEAF")), "].");
+        string memory b = string.concat(".block_proofs[", vm.toString(vm.envUint("VECTOR_BLOCK_PROOF")), "].");
         _submit(
             vm.parseJsonBytes(j, string.concat(b, "stream_hex")),
-            _words(vm.parseJsonBytes32Array(j, string.concat(b, "mock_proof_words.leaf_pair"))),
+            _words(vm.parseJsonBytes32Array(j, string.concat(b, "mock_proof_words.program_pair"))),
             false
         );
     }

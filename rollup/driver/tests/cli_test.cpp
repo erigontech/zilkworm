@@ -23,9 +23,7 @@
 #include "circom_witness.hpp"
 #include "driver.hpp"
 #include "file_source.hpp"
-#include "live_rpc.hpp"
 #include "proof_store.hpp"
-#include "rpc_source.hpp"
 #include "stub_prove_server.hpp"
 
 using namespace zilk::rollup;
@@ -63,12 +61,12 @@ fs::path script(const fs::path& dir, const std::string& name, const std::string&
     return p;
 }
 
-std::vector<std::string> base_args(const fs::path& store, uint64_t from, uint64_t to, const std::string& leaf = ROLLUP_FAKE_LEAF,
+std::vector<std::string> base_args(const fs::path& store, uint64_t from, uint64_t to, const std::string& guest = ROLLUP_FAKE_GUEST,
                                    bool fake = true) {
     std::vector<std::string> a = {"--chain", "chiado", "--from", std::to_string(from), "--to", std::to_string(to), "--backend",
-                                  "mock", "--store", store.string(), "--witness-dir", samples().string(), "--leaf-cmd", leaf,
+                                  "mock", "--store", store.string(), "--witness-dir", samples().string(), "--guest-cmd", guest,
                                   "--test-keys", "--witness-generator", ROLLUP_WITNESS_GENERATOR};
-    if (fake) a.push_back("--allow-fake-leaf");
+    if (fake) a.push_back("--allow-fake-guest");
     return a;
 }
 
@@ -108,7 +106,7 @@ size_t check_proof_events(const fs::path& store, const std::string& tool) {
     for (const auto& e : events(store)) {
         const std::string kind = e["kind"];
         if (e["event"] != "job" || (e["result"] != "done" && e["result"] != "skipped") ||
-            (kind != "leaf" && kind != "fold" && kind != "wrap" && kind != "calldata"))
+            (kind != "block" && kind != "fold" && kind != "wrap" && kind != "calldata"))
             continue;
         INFO(e.dump());
         CHECK(e["tool"] == tool);
@@ -153,7 +151,7 @@ void check_calldata(const fs::path& store, uint64_t a, uint64_t b) {
     CHECK(r->terminal.hash == last.hash);
     CHECK(r->terminal.state_root == last.state_root);
     CHECK(parsed->is_aggregate == (b > a));
-    CHECK(cd["leaf"] == "fake");
+    CHECK(cd["guest"] == "fake");
     const json anchor = read_json(range_dir(store, a, b) / "anchor.json");
     const BlockFacts prev = facts_of(a - 1);
     CHECK(anchor["number"] == prev.number);
@@ -161,7 +159,7 @@ void check_calldata(const fs::path& store, uint64_t a, uint64_t b) {
     CHECK(anchor["stateRoot"] == to_hex(prev.state_root));
     CHECK(r->anchor.hash == prev.hash);
     CHECK(r->anchor.state_root == prev.state_root);
-    CHECK(anchor["leaf"] == "fake");
+    CHECK(anchor["guest"] == "fake");
 }
 
 std::vector<size_t> level_sizes(const fs::path& store, uint64_t a, uint64_t b) {
@@ -176,23 +174,23 @@ DriverOptions slice_opts(const fs::path& store, uint64_t from, uint64_t to) {
     o.to = to;
     o.store = store;
     o.keys.witness_generator = ROLLUP_WITNESS_GENERATOR;
-    o.keys.leaf_program_vk = *bytes32_from_hex("0xe750ad0a415e87749048607583b2d8826082e8517d98eacf97e27a499873dfe4");
+    o.keys.program_vk = *bytes32_from_hex("0xe750ad0a415e87749048607583b2d8826082e8517d98eacf97e27a499873dfe4");
     o.keys.root_c = *bytes32_from_hex("0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d");
     o.keys.recurser_vk = *bytes32_from_hex("0x83ed6067e3c172f3ab69524144b7f0f5f43192e2b471545120a01182a1864c31");
     return o;
 }
 
-ExternalCommandLeafExecutor fake_leaf(const std::string& cmd = ROLLUP_FAKE_LEAF) {
+ExternalCommandGuestExecutor fake_guest(const std::string& cmd = ROLLUP_FAKE_GUEST) {
     ExternalCommandOptions lo;
-    lo.argv = {cmd, kFakeLeafFlag};
-    lo.leaf_tag = "fake";
+    lo.argv = {cmd, kFakeGuestFlag};
+    lo.guest_tag = "fake";
     lo.timeout = std::chrono::seconds(60);
-    return ExternalCommandLeafExecutor(lo);
+    return ExternalCommandGuestExecutor(lo);
 }
 
-Run run_slice_in(const DriverOptions& o, WitnessSource& src, LeafExecutor& leaf) {
+Run run_slice_in(const DriverOptions& o, WitnessSource& src, GuestExecutor& guest) {
     std::ostringstream out, err;
-    const int code = run_slice(o, src, leaf, out, err);
+    const int code = run_slice(o, src, guest, out, err);
     return {code, out.str(), err.str()};
 }
 
@@ -264,12 +262,12 @@ private:
 class FaultyBackend final : public ProofBackend {
 public:
     explicit FaultyBackend(std::unique_ptr<ProofBackend> inner) : inner_(std::move(inner)) {}
-    bool bad_leaf_publics = false, fail_fold = false;
+    bool bad_block_publics = false, fail_fold = false;
     std::string_view id() const override { return inner_->id(); }
     std::string_view tool() const override { return inner_->tool(); }
-    Result<ProofArtifact> prove_leaf(const LeafInput& i) override {
-        auto r = inner_->prove_leaf(i);
-        if (r && bad_leaf_publics) r->publics[100] ^= 1;
+    Result<ProofArtifact> prove_block(const BlockInput& i) override {
+        auto r = inner_->prove_block(i);
+        if (r && bad_block_publics) r->publics[100] ^= 1;
         return r;
     }
     Result<ProofArtifact> fold(const ProofArtifact& a, const ProofArtifact& b) override {
@@ -295,11 +293,11 @@ TEST_CASE("driver ranges produce decodable calldata", "[driver][cli]") {
         check_calldata(store, kA, b);
         const auto ev = events(store);
         CHECK(count(ev, "witness", "done") == len);
-        CHECK(count(ev, "leaf", "done") == len);
+        CHECK(count(ev, "block", "done") == len);
         CHECK(count(ev, "fold", "done") == len - 1);
         CHECK(count(ev, "wrap", "done") == 1);
         CHECK(count(ev, "calldata", "done") == 1);
-        for (const auto& e : ev) CHECK(e["leaf"] == "fake");
+        for (const auto& e : ev) CHECK(e["guest"] == "fake");
         const std::map<uint64_t, std::vector<size_t>> shapes = {
             {1, {1}}, {2, {2, 1}}, {3, {3, 2, 1}}, {5, {5, 3, 2, 1}}, {8, {8, 4, 2, 1}}};
         CHECK(level_sizes(store, kA, b) == shapes.at(len));
@@ -309,13 +307,13 @@ TEST_CASE("driver ranges produce decodable calldata", "[driver][cli]") {
 TEST_CASE("driver job events carry tool, proof size, prove time and hardware", "[driver][cli][events]") {
     const fs::path store = fresh("events_mock");
     REQUIRE(run(base_args(store, kA, kA + 1)).code == 0);
-    // 2 leaves, 1 fold, wrap, calldata
+    // 2 block proofs, 1 fold, wrap, calldata
     CHECK(check_proof_events(store, "mock") == 5);
     REQUIRE(run(base_args(store, kA, kA + 1)).code == 0);
     CHECK(check_proof_events(store, "mock") == 10);
     const auto ev = events(store);
     for (const auto& e : ev)
-        if (e["kind"] == "leaf" && e["result"] == "done") CHECK(e["proofBytes"] == 64);
+        if (e["kind"] == "block" && e["result"] == "done") CHECK(e["proofBytes"] == 64);
     std::map<std::string, json> done;
     for (const auto& e : ev)
         if (e["result"] == "done" && e["kind"] == "wrap") done["wrap"] = e;
@@ -332,7 +330,7 @@ TEST_CASE("driver tree carries an odd node up", "[driver][cli]") {
     const json root = read_json(range_dir(store, kA, kA + 4) / "tree.json")["root"];
     CHECK(root["anchor"] == kA - 1);
     CHECK(root["terminal"] == kA + 4);
-    // root = (A-1..A+2) + leaf A+4 carried through two levels: its sibling covers A-1..A+3
+    // root = (A-1..A+2) + block proof A+4 carried through two levels: its sibling covers A-1..A+3
     CHECK(root["children"][0]["terminal"] == kA + 3);
     CHECK(root["children"][1]["terminal"] == kA + 4);
     CHECK_FALSE(root["children"][1].contains("children"));
@@ -356,22 +354,22 @@ TEST_CASE("driver restart redoes only damaged jobs", "[driver][cli]") {
         size_t done = 0;
         for (size_t i = before; i < ev.size(); ++i) done += ev[i]["result"] == "done" && ev[i]["kind"] != "run";
         CHECK(done == 0);
-        CHECK(count(ev, "leaf", "skipped") == 5);
+        CHECK(count(ev, "block", "skipped") == 5);
         CHECK(count(ev, "fold", "skipped") == 4);
         CHECK(count(ev, "wrap", "skipped") == 1);
         CHECK(count(ev, "calldata", "skipped") == 1);
         for (const auto& [p, t] : mtimes) CHECK(fs::last_write_time(p) == t);
     }
 
-    // Kill points: truncated leaf stream, deleted fold manifest, truncated witness mfbd, stray temp file.
-    const uint64_t leaf_hit = kA + 2, mfbd_hit = kA + 4;
-    fs::resize_file(job_dir(store, leaf_hit) / "leaf.stream", 100);
+    // Kill points: truncated block stream, deleted fold manifest, truncated witness mfbd, stray temp file.
+    const uint64_t block_hit = kA + 2, mfbd_hit = kA + 4;
+    fs::resize_file(job_dir(store, block_hit) / "block.stream", 100);
     fs::resize_file(job_dir(store, mfbd_hit) / "block.mfbd", 10);
     const fs::path fold_dir = store / "10200" / "mock" / "fold";
     fs::remove(fold_dir / (std::to_string(kA - 1) + "-" + std::to_string(kA + 1) + ".json"));
-    const std::string stray = "leaf.stream.leaf.tmp." + std::to_string(dead_pid()) + ".0";
+    const std::string stray = "block.stream.guest.tmp." + std::to_string(dead_pid()) + ".0";
     std::ofstream(job_dir(store, kA) / stray) << "partial";
-    const std::string live_name = "leaf.stream.tmp." + std::to_string(getppid()) + ".0";  // owner is alive
+    const std::string live_name = "block.stream.tmp." + std::to_string(getppid()) + ".0";  // owner is alive
     std::ofstream(job_dir(store, kA) / live_name) << "partial";
     fs::remove(range_dir(store, kA, b) / "calldata.json");
 
@@ -381,8 +379,8 @@ TEST_CASE("driver restart redoes only damaged jobs", "[driver][cli]") {
     std::vector<json> second(ev.begin() + static_cast<std::ptrdiff_t>(before), ev.end());
     CHECK(count(second, "witness", "done") == 1);   // block with the truncated mfbd
     CHECK(count(second, "witness", "skipped") == 4);
-    CHECK(count(second, "leaf", "done") == 1);      // the damaged stream; the redone witness is byte-identical
-    CHECK(count(second, "leaf", "skipped") == 4);
+    CHECK(count(second, "block", "done") == 1);      // the damaged stream; the redone witness is byte-identical
+    CHECK(count(second, "block", "skipped") == 4);
     CHECK(count(second, "fold", "done") == 1);
     CHECK(count(second, "fold", "skipped") == 3);
     CHECK(count(second, "wrap", "skipped") == 1);  // the root publics are unchanged
@@ -393,46 +391,46 @@ TEST_CASE("driver restart redoes only damaged jobs", "[driver][cli]") {
     CHECK(fs::exists(job_dir(store, kA) / live_name));
     fs::remove(job_dir(store, kA) / live_name);
     // Untouched jobs keep their mtimes.
-    CHECK(fs::last_write_time(job_dir(store, kA) / "leaf.json") == mtimes[job_dir(store, kA) / "leaf.json"]);
+    CHECK(fs::last_write_time(job_dir(store, kA) / "block.json") == mtimes[job_dir(store, kA) / "block.json"]);
     CHECK(fs::last_write_time(job_dir(store, kA + 1) / "facts.json") == mtimes[job_dir(store, kA + 1) / "facts.json"]);
-    CHECK(fs::file_size(job_dir(store, leaf_hit) / "leaf.stream") == 256);
+    CHECK(fs::file_size(job_dir(store, block_hit) / "block.stream") == 256);
     CHECK(fs::file_size(job_dir(store, mfbd_hit) / "block.mfbd") > 10);
 }
 
-TEST_CASE("driver stops the range at a block the leaf cannot prove", "[driver][cli]") {
-    const fs::path store = fresh("failleaf");
+TEST_CASE("driver stops the range at a block the guest cannot prove", "[driver][cli]") {
+    const fs::path store = fresh("failguest");
     const uint64_t bad = kA + 2;
-    const fs::path leaf = script(store, "leaf.sh",
+    const fs::path guest = script(store, "guest.sh",
                                  "case \"$*\" in *\"/block/" + std::to_string(bad) + "/\"*) echo boom >&2; exit 3;; esac\nexec " +
-                                     std::string(ROLLUP_FAKE_LEAF) + " \"$@\"");
-    const Run r = run(base_args(store, kA, kA + 4, leaf.string()));
+                                     std::string(ROLLUP_FAKE_GUEST) + " \"$@\"");
+    const Run r = run(base_args(store, kA, kA + 4, guest.string()));
     CHECK(r.code != 0);
-    CHECK(fs::exists(job_dir(store, kA) / "leaf.json"));
-    CHECK(fs::exists(job_dir(store, kA + 1) / "leaf.json"));
-    CHECK_FALSE(fs::exists(job_dir(store, bad) / "leaf.json"));
-    CHECK_FALSE(fs::exists(job_dir(store, bad + 1) / "leaf.json"));
+    CHECK(fs::exists(job_dir(store, kA) / "block.json"));
+    CHECK(fs::exists(job_dir(store, kA + 1) / "block.json"));
+    CHECK_FALSE(fs::exists(job_dir(store, bad) / "block.json"));
+    CHECK_FALSE(fs::exists(job_dir(store, bad + 1) / "block.json"));
     CHECK_FALSE(fs::exists(range_dir(store, kA, kA + 4) / "calldata.json"));
     const auto ev = events(store);
     CHECK(count(ev, "fold", "done") == 0);
     bool named = false;
     for (const auto& e : ev)
-        if (e["kind"] == "leaf" && e["result"] == "not_provable" && e["block"] == bad && e["error"].get<std::string>().find("boom") != std::string::npos)
+        if (e["kind"] == "block" && e["result"] == "not_provable" && e["block"] == bad && e["error"].get<std::string>().find("boom") != std::string::npos)
             named = true;
     CHECK(named);
     CHECK(r.err.find(std::to_string(bad)) != std::string::npos);
 }
 
-TEST_CASE("driver refuses the fake leaf without --allow-fake-leaf", "[driver][cli]") {
+TEST_CASE("driver refuses the fake guest without --allow-fake-guest", "[driver][cli]") {
     const fs::path store = fresh("nofake");
-    const Run r = run(base_args(store, kA, kA + 1, ROLLUP_FAKE_LEAF, false));
+    const Run r = run(base_args(store, kA, kA + 1, ROLLUP_FAKE_GUEST, false));
     CHECK(r.code == 1);
     bool refused = false;
     for (const auto& e : events(store))
-        if (e["kind"] == "leaf" && e["result"] == "not_provable" && e["leaf"] == "external" &&
+        if (e["kind"] == "block" && e["result"] == "not_provable" && e["guest"] == "external" &&
             e["error"].get<std::string>().find("refusing") != std::string::npos)
             refused = true;
     CHECK(refused);
-    CHECK_FALSE(fs::exists(job_dir(store, kA) / "leaf.json"));
+    CHECK_FALSE(fs::exists(job_dir(store, kA) / "block.json"));
 }
 
 TEST_CASE("driver rejects bad arguments", "[driver][cli]") {
@@ -467,23 +465,23 @@ std::string sha_hex(std::string_view s) {
     return to_hex(h);
 }
 
-// Driver args with every zisk role on z6m_fake_zisk and z6m_fake_leaf as its executor.
+// Driver args with every zisk role on z6m_fake_zisk and z6m_fake_guest as its executor.
 std::vector<std::string> zisk_args(const fs::path& store, uint64_t from, uint64_t to) {
     fs::create_directories(store);
-    std::ofstream(store / "leaf.elf") << "fake leaf elf";
+    std::ofstream(store / "guest.elf") << "fake guest elf";
     std::ofstream(store / "gnosis.toml") << "n-publics-agg = 64\n";
     const json keys = {{"zisk", "1.4.0-alpha"},
                        {"hash", "blake3"},
-                       {"leafElfSha256", sha_hex("fake leaf elf")},
-                       {"leafProgramVK", sha_hex("fake leaf elf")},
-                       {"leafRootC", sha_hex("z6m-fake-rootc")},
+                       {"guestElfSha256", sha_hex("fake guest elf")},
+                       {"programVK", sha_hex("fake guest elf")},
+                       {"rootC", sha_hex("z6m-fake-rootc")},
                        {"recurserVK", sha_hex("z6m-fake-recurser")}};
     std::ofstream(store / "keys.json") << keys.dump();
     setenv("ZISK_HOME", (store / "zisk_home").c_str(), 1);
     fs::create_directories(store / "zisk_home" / "provingKeySnark" / "final" / "provingKey" / "final" / "pilfflonk");
     std::ofstream(store / "zisk_home" / "provingKeySnark" / "final" / "provingKey" / "final" / "pilfflonk" / "pilfflonk.vkey.json") << "{}";
     setenv("Z6M_FAKE_ZISK_EXEC",
-           (std::string(ROLLUP_FAKE_LEAF) + " " + kFakeLeafFlag +
+           (std::string(ROLLUP_FAKE_GUEST) + " " + kFakeGuestFlag +
             " --mfbd {input} --witness-json {dir}/witness.json --out {out} --chain-id 10200")
                .c_str(),
            1);
@@ -495,7 +493,7 @@ std::vector<std::string> zisk_args(const fs::path& store, uint64_t from, uint64_
              {"--zisk-cli", ROLLUP_FAKE_ZISK},
              {"--zisk-dev-cli", ROLLUP_FAKE_ZISK},
              {"--zisk-host", ROLLUP_FAKE_ZISK},
-             {"--leaf-elf", (store / "leaf.elf").string()},
+             {"--guest-elf", (store / "guest.elf").string()},
              {"--aggregation-toml", (store / "gnosis.toml").string()}})
         a.insert(a.end(), {k, v});
     return a;
@@ -523,69 +521,69 @@ TEST_CASE("driver zisk backend proves a range with the fake toolchain", "[driver
     CHECK(wm["proofBytes"].get<uint64_t>() == fs::file_size(chain / "wrap" / (top + ".snark.bin")));
     CHECK(wm.contains("proveMs"));
     CHECK(fs::exists(chain / "wrap" / (top + ".export.json")));
-    const std::string leaf0 = std::to_string(kA - 1) + "-" + std::to_string(kA);
-    CHECK(read_json(chain / "leaf" / (leaf0 + ".json"))["tool"] == "fake");
+    const std::string block0 = std::to_string(kA - 1) + "-" + std::to_string(kA);
+    CHECK(read_json(chain / "block" / (block0 + ".json"))["tool"] == "fake");
     CHECK(fs::exists(job_dir(store, kA) / "zisk.input"));
 
     // A rerun reuses every artifact after verifying it.
-    // 3 leaves, 2 folds, wrap, calldata
+    // 3 block proofs, 2 folds, wrap, calldata
     CHECK(check_proof_events(store, "fake") == 7);
     for (const auto& e : events(store))
-        if (e["kind"] == "leaf" && e["result"] == "done" && e["block"] == kA)
-            CHECK(e["proofBytes"].get<uint64_t>() == fs::file_size(chain / "leaf" / (leaf0 + ".bin")));
+        if (e["kind"] == "block" && e["result"] == "done" && e["block"] == kA)
+            CHECK(e["proofBytes"].get<uint64_t>() == fs::file_size(chain / "block" / (block0 + ".bin")));
     const Run again = run(zisk_args(store, kA, kA + 2));
     REQUIRE(again.code == 0);
     CHECK(check_proof_events(store, "fake") == 14);
     const auto ev = events(store);
-    CHECK(count(ev, "leaf", "skipped") == 3);
+    CHECK(count(ev, "block", "skipped") == 3);
     CHECK(count(ev, "wrap", "skipped") == 1);
     unsetenv("Z6M_FAKE_ZISK_EXEC");
     unsetenv("ZISK_HOME");
 }
 
-TEST_CASE("driver --stop-after leaf proves the leaves only", "[driver][cli]") {
-    const fs::path store = fresh("stop_after_leaf");
+TEST_CASE("driver --stop-after block proves the block proofs only", "[driver][cli]") {
+    const fs::path store = fresh("stop_after_block");
     auto args = base_args(store, kA, kA + 1);
-    args.insert(args.end(), {"--stop-after", "leaf"});
+    args.insert(args.end(), {"--stop-after", "block"});
     const Run r = run(args);
     INFO(r.err);
     REQUIRE(r.code == 0);
-    CHECK(r.out.find("stopped after leaf") != std::string::npos);
+    CHECK(r.out.find("stopped after block") != std::string::npos);
     CHECK_FALSE(fs::exists(range_dir(store, kA, kA + 1) / "calldata.json"));
     auto ev = events(store);
-    CHECK(count(ev, "leaf", "done") == 2);
+    CHECK(count(ev, "block", "done") == 2);
     CHECK(count(ev, "fold", "done") + count(ev, "wrap", "done") + count(ev, "calldata", "done") == 0);
     CHECK(count(ev, "run", "done") == 1);
     for (const auto& e : ev)
-        if (e["kind"] == "run" && e["result"] == "done") CHECK(e["stopAfter"] == "leaf");
+        if (e["kind"] == "run" && e["result"] == "done") CHECK(e["stopAfter"] == "block");
 
-    // The full range afterwards reuses both leaves.
+    // The full range afterwards reuses both block proofs.
     const Run full = run(base_args(store, kA, kA + 1));
     REQUIRE(full.code == 0);
     check_calldata(store, kA, kA + 1);
     ev = events(store);
-    CHECK(count(ev, "leaf", "skipped") == 2);
+    CHECK(count(ev, "block", "skipped") == 2);
     CHECK(count(ev, "wrap", "done") == 1);
 
     auto bad = base_args(store, kA, kA);
     bad.insert(bad.end(), {"--stop-after", "fold"});
     const Run b = run(bad);
     CHECK(b.code == 2);
-    CHECK(b.err.find("--stop-after must be leaf or calldata") != std::string::npos);
+    CHECK(b.err.find("--stop-after must be block or calldata") != std::string::npos);
 }
 
-TEST_CASE("driver zisk backend with --stop-after leaf runs no wrap", "[driver][cli][zisk]") {
-    const fs::path store = fresh("zisk_stop_after_leaf");
+TEST_CASE("driver zisk backend with --stop-after block runs no wrap", "[driver][cli][zisk]") {
+    const fs::path store = fresh("zisk_stop_after_block");
     auto args = zisk_args(store, kA, kA);
-    args.insert(args.end(), {"--stop-after", "leaf"});
+    args.insert(args.end(), {"--stop-after", "block"});
     const Run r = run(args);
     INFO(r.err);
     REQUIRE(r.code == 0);
     const auto ev = events(store);
-    CHECK(count(ev, "leaf", "done") == 1);
+    CHECK(count(ev, "block", "done") == 1);
     CHECK(count(ev, "wrap", "done") + count(ev, "calldata", "done") == 0);
     const fs::path chain = store / "10200" / "zisk";
-    CHECK(fs::exists(chain / "leaf" / (std::to_string(kA - 1) + "-" + std::to_string(kA) + ".json")));
+    CHECK(fs::exists(chain / "block" / (std::to_string(kA - 1) + "-" + std::to_string(kA) + ".json")));
     CHECK_FALSE(fs::exists(chain / "wrap"));
     CHECK_FALSE(fs::exists(store / "10200" / "work" / "zisk" / ("wrap-" + std::to_string(kA - 1) + "-" + std::to_string(kA) + ".log")));
     unsetenv("Z6M_FAKE_ZISK_EXEC");
@@ -595,23 +593,23 @@ TEST_CASE("driver zisk backend with --stop-after leaf runs no wrap", "[driver][c
 TEST_CASE("a range of 10 is one fold tree, one wrap and one calldata", "[driver][cli][zisk][range10]") {
     const fs::path store = fresh("zisk_range10");
     const uint64_t b = kA + 9;
-    // Tip proving: one block job per block, leaves only.
+    // Tip proving: one block job per block, block proofs only.
     for (uint64_t n = kA; n <= b; ++n) {
         auto args = zisk_args(store, n, n);
-        args.insert(args.end(), {"--stop-after", "leaf"});
+        args.insert(args.end(), {"--stop-after", "block"});
         const Run r = run(args);
         INFO(r.err);
         REQUIRE(r.code == 0);
     }
     auto ev = events(store);
-    CHECK(count(ev, "leaf", "done") == 10);
+    CHECK(count(ev, "block", "done") == 10);
     CHECK(count(ev, "fold", "done") + count(ev, "wrap", "done") + count(ev, "calldata", "done") == 0);
 
     const Run r = run(zisk_args(store, kA, b));
     INFO(r.err);
     REQUIRE(r.code == 0);
     ev = events(store);
-    CHECK(count(ev, "leaf", "skipped") == 10);
+    CHECK(count(ev, "block", "skipped") == 10);
     CHECK(count(ev, "fold", "done") == 9);
     CHECK(count(ev, "wrap", "done") == 1);
     CHECK(count(ev, "calldata", "done") == 1);
@@ -638,18 +636,18 @@ TEST_CASE("driver zisk backend refuses test keys and a wrong ELF", "[driver][cli
     auto with_test_keys = args;
     with_test_keys.push_back("--test-keys");
     CHECK(run(with_test_keys).code == 2);
-    std::ofstream(store / "leaf.elf") << "another elf";
+    std::ofstream(store / "guest.elf") << "another elf";
     const Run r = run(args);
     CHECK(r.code == 2);
-    CHECK(r.err.find("leafElfSha256") != std::string::npos);
+    CHECK(r.err.find("guestElfSha256") != std::string::npos);
     auto drop = [](std::vector<std::string> v, const std::string& flag) {
         const auto it = std::find(v.begin(), v.end(), flag);
         v.erase(it, it + 2);
         return v;
     };
-    const Run no_elf = run(drop(args, "--leaf-elf"));
+    const Run no_elf = run(drop(args, "--guest-elf"));
     CHECK(no_elf.code == 2);
-    CHECK(no_elf.err.find("--leaf-elf") != std::string::npos);
+    CHECK(no_elf.err.find("--guest-elf") != std::string::npos);
     const Run no_toml = run(drop(zisk_args(store, kA, kA + 1), "--aggregation-toml"));
     CHECK(no_toml.code == 2);
     CHECK(no_toml.err.find("--aggregation-toml") != std::string::npos);
@@ -665,11 +663,11 @@ TEST_CASE("driver remote zisk proves a range through the stub prover", "[driver]
     BackendConfig sc;
     sc.chain_id = kChiadoChainId;
     sc.zisk_cli = sc.zisk_dev_cli = sc.zisk_host = ROLLUP_FAKE_ZISK;
-    sc.leaf_elf = store / "leaf.elf";
+    sc.guest_elf = store / "guest.elf";
     sc.aggregation_toml = store / "gnosis.toml";
     REQUIRE(load_keys_json(store / "keys.json", sc).has_value());
     stubtest::StubOptions so;
-    so.prepare_leaf = [&](uint64_t n, const fs::path& dir) { fs::copy_file(job_dir(store, n) / "witness.json", dir / "witness.json"); };
+    so.prepare_block = [&](uint64_t n, const fs::path& dir) { fs::copy_file(job_dir(store, n) / "witness.json", dir / "witness.json"); };
     stubtest::StubServer server(sc, store / "server", so);
     for (const char* flag : {"--zisk-cli", "--zisk-dev-cli", "--zisk-host", "--aggregation-toml"}) {
         const auto it = std::find(args.begin(), args.end(), flag);
@@ -689,7 +687,7 @@ TEST_CASE("driver remote zisk proves a range through the stub prover", "[driver]
     for (const auto& e : events(store)) {
         if (e["event"] != "job" || e["result"] != "done") continue;
         const std::string kind = e["kind"];
-        if (kind != "leaf" && kind != "fold" && kind != "wrap" && kind != "calldata") continue;
+        if (kind != "block" && kind != "fold" && kind != "wrap" && kind != "calldata") continue;
         INFO(e.dump());
         CHECK(e["tool"] == "fake");
         CHECK(e["hardwareId"] == "host:stub/gpu:TestGPUx2/cuda:12.8");
@@ -700,11 +698,11 @@ TEST_CASE("driver remote zisk proves a range through the stub prover", "[driver]
         ++n;
     }
     CHECK(n == 7);
-    const std::string leaf0 = std::to_string(kA - 1) + "-" + std::to_string(kA);
-    CHECK(read_json(store / "10200" / "zisk" / "leaf" / (leaf0 + ".json"))["remoteJob"].get<std::string>().size() == 64);
+    const std::string block0 = std::to_string(kA - 1) + "-" + std::to_string(kA);
+    CHECK(read_json(store / "10200" / "zisk" / "block" / (block0 + ".json"))["remoteJob"].get<std::string>().size() == 64);
     const Run again = run(args);
     REQUIRE(again.code == 0);
-    CHECK(count(events(store), "leaf", "skipped") == 3);
+    CHECK(count(events(store), "block", "skipped") == 3);
     unsetenv("Z6M_FAKE_ZISK_EXEC");
     unsetenv("ZISK_HOME");
 }
@@ -728,20 +726,20 @@ TEST_CASE("driver refuses a non-loopback or misplaced --prover-url", "[driver][c
     unsetenv("ZISK_HOME");
 }
 
-TEST_CASE("driver fold step rejects non-contiguous leaves", "[driver][cli]") {
+TEST_CASE("driver fold step rejects non-contiguous block proofs", "[driver][cli]") {
     const fs::path store = fresh("gap");
     const uint64_t bad = kA + 1;
-    // The second leaf's anchor state root is corrupted: each stream still decodes, the fold must reject.
-    const fs::path leaf = script(store, "leaf.sh",
-                                 std::string(ROLLUP_FAKE_LEAF) + " \"$@\" || exit $?\nprev=\nfor a in \"$@\"; do [ \"$prev\" = --out ] && out=$a; prev=$a; done\n"
+    // The second block proof's anchor state root is corrupted: each stream still decodes, the fold must reject.
+    const fs::path guest = script(store, "guest.sh",
+                                 std::string(ROLLUP_FAKE_GUEST) + " \"$@\" || exit $?\nprev=\nfor a in \"$@\"; do [ \"$prev\" = --out ] && out=$a; prev=$a; done\n"
                                  "case \"$*\" in *\"/block/" + std::to_string(bad) +
                                      "/\"*) printf '\\377' | dd of=\"$out\" bs=1 seek=60 conv=notrunc 2>/dev/null;; esac");
-    const Run r = run(base_args(store, kA, kA + 1, leaf.string()));
+    const Run r = run(base_args(store, kA, kA + 1, guest.string()));
     CHECK(r.code == 1);
     CHECK_FALSE(fs::exists(range_dir(store, kA, kA + 1) / "calldata.json"));
     CHECK_FALSE(fs::exists(range_dir(store, kA, kA + 1) / "anchor.json"));
     const auto ev = events(store);
-    CHECK(count(ev, "leaf", "done") == 2);
+    CHECK(count(ev, "block", "done") == 2);
     CHECK(count(ev, "fold", "done") == 0);
     bool named = false;
     for (const auto& e : ev)
@@ -751,18 +749,18 @@ TEST_CASE("driver fold step rejects non-contiguous leaves", "[driver][cli]") {
     CHECK(r.err.find("fold") != std::string::npos);
 }
 
-TEST_CASE("driver refuses the fake-leaf flag smuggled through --leaf-arg", "[driver][cli]") {
+TEST_CASE("driver refuses the fake-guest flag smuggled through --guest-arg", "[driver][cli]") {
     const fs::path store = fresh("smuggle");
-    auto args = base_args(store, kA, kA, ROLLUP_FAKE_LEAF, false);
-    args.insert(args.end(), {"--leaf-arg", kFakeLeafFlag});
+    auto args = base_args(store, kA, kA, ROLLUP_FAKE_GUEST, false);
+    args.insert(args.end(), {"--guest-arg", kFakeGuestFlag});
     const Run r = run(args);
     CHECK(r.code == 2);
-    CHECK(r.err.find("--allow-fake-leaf") != std::string::npos);
+    CHECK(r.err.find("--allow-fake-guest") != std::string::npos);
     CHECK_FALSE(fs::exists(store / "events.jsonl"));
     CHECK_FALSE(fs::exists(store / "10200"));
     // With the acknowledgement the duplicate is dropped; the run works.
     auto ok = base_args(fresh("smuggle_ok"), kA, kA);
-    ok.insert(ok.end(), {"--leaf-arg", kFakeLeafFlag});
+    ok.insert(ok.end(), {"--guest-arg", kFakeGuestFlag});
     CHECK(run(ok).code == 0);
 }
 
@@ -777,10 +775,10 @@ TEST_CASE("driver rejects unknown and repeated flags", "[driver][cli]") {
     b.insert(b.end(), {"--from", "5"});
     CHECK(run(b).code == 2);
     auto c = base_args(store, kA, kA);
-    c.push_back("--allow-fake-leaf");
+    c.push_back("--allow-fake-guest");
     CHECK(run(c).code == 2);
     auto d = base_args(store, kA, kA);
-    d.insert(d.end(), {"--leaf-arg", "x", "--leaf-arg", "y"});  // repeatable, reaches the leaf
+    d.insert(d.end(), {"--guest-arg", "x", "--guest-arg", "y"});  // repeatable, reaches the guest
     CHECK(run(d).code != 2);
 }
 
@@ -816,13 +814,13 @@ TEST_CASE("driver rejects an absurd range before allocating", "[driver][cli]") {
     CHECK_FALSE(fs::exists(store / "events.jsonl"));
 }
 
-TEST_CASE("driver does not leak its fds into the leaf child", "[driver][cli]") {
+TEST_CASE("driver does not leak its fds into the guest child", "[driver][cli]") {
     const fs::path store = fresh("cloexec");
     const fs::path marker = store / "fds.txt";
-    const fs::path leaf = script(store, "leaf.sh",
+    const fs::path guest = script(store, "guest.sh",
                                  "for f in /proc/$$/fd/*; do readlink \"$f\"; done > " + marker.string() + "\nexec " +
-                                     std::string(ROLLUP_FAKE_LEAF) + " \"$@\"");
-    REQUIRE(run(base_args(store, kA, kA, leaf.string())).code == 0);
+                                     std::string(ROLLUP_FAKE_GUEST) + " \"$@\"");
+    REQUIRE(run(base_args(store, kA, kA, guest.string())).code == 0);
     std::ifstream in(marker);
     std::string line, all;
     while (std::getline(in, line)) all += line + "\n";
@@ -832,7 +830,7 @@ TEST_CASE("driver does not leak its fds into the leaf child", "[driver][cli]") {
     CHECK(all.find(store.string() + "/10200") == std::string::npos);
 }
 
-TEST_CASE("leaf.json binds the MFBD", "[driver][cli]") {
+TEST_CASE("block.json binds the MFBD", "[driver][cli]") {
     const fs::path store = fresh("mfbdbind");
     const uint64_t b = kA + 3, hit = kA + 1;
     REQUIRE(run(base_args(store, kA, b)).code == 0);
@@ -855,37 +853,37 @@ TEST_CASE("leaf.json binds the MFBD", "[driver][cli]") {
     const auto ev = events(store);
     std::vector<json> second(ev.begin() + static_cast<std::ptrdiff_t>(before), ev.end());
     CHECK(count(second, "witness", "skipped") == 4);
-    CHECK(count(second, "leaf", "done") == 1);
-    CHECK(count(second, "leaf", "skipped") == 3);
+    CHECK(count(second, "block", "done") == 1);
+    CHECK(count(second, "block", "skipped") == 3);
     for (const auto& e : second)
-        if (e["kind"] == "leaf" && e["result"] == "done") CHECK(e["block"] == hit);
-    // The leaf output is the same stream, so the folds above it validate by content.
+        if (e["kind"] == "block" && e["result"] == "done") CHECK(e["block"] == hit);
+    // The guest output is the same stream, so the folds above it validate by content.
     CHECK(count(second, "fold", "done") == 0);
-    CHECK(read_json(job_dir(store, hit) / "leaf.json")["mfbdSha256"] == to_hex(h));
+    CHECK(read_json(job_dir(store, hit) / "block.json")["mfbdSha256"] == to_hex(h));
 }
 
-TEST_CASE("fake-tagged artifacts are not reused by another leaf tag", "[driver][cli]") {
+TEST_CASE("fake-tagged artifacts are not reused by another guest tag", "[driver][cli]") {
     const fs::path store = fresh("tagswitch");
     const uint64_t b = kA + 2;
     REQUIRE(run(base_args(store, kA, b)).code == 0);
     // Same fake binary behind a script that acknowledges the flag and hides the banner: tag "external".
-    const fs::path leaf = script(store, "leaf.sh",
-                                 "exec " + std::string(ROLLUP_FAKE_LEAF) + " \"$@\" " + kFakeLeafFlag + " 2>/dev/null");
+    const fs::path guest = script(store, "guest.sh",
+                                 "exec " + std::string(ROLLUP_FAKE_GUEST) + " \"$@\" " + kFakeGuestFlag + " 2>/dev/null");
     const size_t before = events(store).size();
-    const Run r = run(base_args(store, kA, b, leaf.string(), false));
+    const Run r = run(base_args(store, kA, b, guest.string(), false));
     INFO(r.err);
     REQUIRE(r.code == 0);
     const auto ev = events(store);
     std::vector<json> second(ev.begin() + static_cast<std::ptrdiff_t>(before), ev.end());
-    CHECK(count(second, "leaf", "done") == 3);
-    CHECK(count(second, "leaf", "skipped") == 0);
+    CHECK(count(second, "block", "done") == 3);
+    CHECK(count(second, "block", "skipped") == 0);
     CHECK(count(second, "fold", "done") == 2);
     CHECK(count(second, "fold", "skipped") == 0);
     CHECK(count(second, "wrap", "done") == 1);
     CHECK(count(second, "calldata", "done") == 1);
-    for (const auto& e : second) CHECK(e["leaf"] == "external");
-    CHECK(read_json(range_dir(store, kA, b) / "calldata.json")["leaf"] == "external");
-    CHECK(read_json(range_dir(store, kA, b) / "anchor.json")["leaf"] == "external");
+    for (const auto& e : second) CHECK(e["guest"] == "external");
+    CHECK(read_json(range_dir(store, kA, b) / "calldata.json")["guest"] == "external");
+    CHECK(read_json(range_dir(store, kA, b) / "anchor.json")["guest"] == "external");
 }
 
 TEST_CASE("a failed rerun removes the previous calldata and anchor", "[driver][cli]") {
@@ -894,8 +892,8 @@ TEST_CASE("a failed rerun removes the previous calldata and anchor", "[driver][c
     REQUIRE(run(base_args(store, kA, b)).code == 0);
     REQUIRE(fs::exists(range_dir(store, kA, b) / "calldata.json"));
     REQUIRE(fs::exists(range_dir(store, kA, b) / "anchor.json"));
-    // No acknowledgement: the fake leaf refuses, the range stops.
-    const Run r = run(base_args(store, kA, b, ROLLUP_FAKE_LEAF, false));
+    // No acknowledgement: the fake guest refuses, the range stops.
+    const Run r = run(base_args(store, kA, b, ROLLUP_FAKE_GUEST, false));
     CHECK(r.code == 1);
     CHECK_FALSE(fs::exists(range_dir(store, kA, b) / "calldata.json"));
     CHECK_FALSE(fs::exists(range_dir(store, kA, b) / "anchor.json"));
@@ -915,43 +913,21 @@ TEST_CASE("a failing events write makes the run fail", "[driver][cli]") {
     CHECK_FALSE(fs::exists(range_dir(store, kA, kA) / "calldata.json"));
 }
 
-TEST_CASE("driver runs a 3-block range live against Erigon", "[driver][rpc]") {
-    const auto live = test::live_rpc_or_skip();
-    const uint64_t from = live.head - 200, to = from + 2;
-    const fs::path store = fresh("rpc");
-    auto args = base_args(store, from, to);
-    args[1] = chain_name_from_id(live.chain_id);
-    args[10] = "--rpc";
-    args[11] = live.url;
-    args.insert(args.end(), {"--rpc-concurrency", "4"});
-    const Run r = run(args);
-    INFO(r.err);
-    REQUIRE(r.code == 0);
-    const json cd = read_json(range_dir(store, from, to) / "calldata.json");
-    auto parsed = calldata_from_json(cd.dump());
-    REQUIRE(parsed.has_value());
-    auto rp = decode(parsed->public_values, live.chain_id);
-    REQUIRE(rp.has_value());
-    CHECK(rp->anchor.number == from - 1);
-    CHECK(rp->terminal.number == to);
-    CHECK(count(events(store), "witness", "done") == 3);
-}
-
-TEST_CASE("the first leaf's anchor is checked against the parent header", "[driver][cli][anchor]") {
+TEST_CASE("the first block proof's anchor is checked against the parent header", "[driver][cli][anchor]") {
     for (uint64_t len : {1u, 2u}) {
         const fs::path store = fresh("anchor" + std::to_string(len));
         // Flip one byte of the anchor stateRoot (slots 13..20) in block A's stream only.
-        const fs::path leaf = script(store, "leaf.sh",
-                                     std::string(ROLLUP_FAKE_LEAF) + " \"$@\" || exit $?\nprev=\nfor a in \"$@\"; do [ \"$prev\" = --out ] && out=$a; prev=$a; done\n"
+        const fs::path guest = script(store, "guest.sh",
+                                     std::string(ROLLUP_FAKE_GUEST) + " \"$@\" || exit $?\nprev=\nfor a in \"$@\"; do [ \"$prev\" = --out ] && out=$a; prev=$a; done\n"
                                      "case \"$*\" in *\"/block/" + std::to_string(kA) +
                                          "/\"*) printf '\\377' | dd of=\"$out\" bs=1 seek=60 conv=notrunc 2>/dev/null;; esac");
-        const Run r = run(base_args(store, kA, kA + len - 1, leaf.string()));
+        const Run r = run(base_args(store, kA, kA + len - 1, guest.string()));
         CHECK(r.code == 1);
         CHECK_FALSE(fs::exists(range_dir(store, kA, kA + len - 1) / "calldata.json"));
         CHECK_FALSE(fs::exists(range_dir(store, kA, kA + len - 1) / "anchor.json"));
         bool named = false;
         for (const auto& e : events(store))
-            if (e["kind"] == "leaf" && e["result"] == "not_provable" && e["block"] == kA &&
+            if (e["kind"] == "block" && e["result"] == "not_provable" && e["block"] == kA &&
                 e["error"].get<std::string>().find("parent header") != std::string::npos)
                 named = true;
         CHECK(named);
@@ -962,10 +938,10 @@ TEST_CASE("run_slice refuses an unsupported chain id", "[driver][chain]") {
     for (const uint64_t id : {uint64_t{0}, uint64_t{1}, uint64_t{11155111}}) {
         const fs::path store = fresh("bad_chain_" + std::to_string(id));
         DoubleSource src(samples());
-        auto leaf = fake_leaf();
+        auto guest = fake_guest();
         DriverOptions o = slice_opts(store, kA, kA + 1);
         o.chain_id = id;
-        const Run r = run_slice_in(o, src, leaf);
+        const Run r = run_slice_in(o, src, guest);
         CHECK(r.code == 2);
         CHECK(r.err.find("unsupported chain id " + std::to_string(id)) != std::string::npos);
         CHECK_FALSE(fs::exists(range_dir(store, kA, kA + 1) / "calldata.json"));
@@ -973,21 +949,21 @@ TEST_CASE("run_slice refuses an unsupported chain id", "[driver][chain]") {
 }
 
 TEST_CASE("a source without witness JSON supplies the parent header", "[driver][anchor]") {
-    const std::string leaf_body =
-        "n=$(basename \"$(dirname \"$2\")\")\nexec " + std::string(ROLLUP_FAKE_LEAF) + " --mfbd \"$2\" --witness-json " + samples().string() +
-        "/$n/witness.json --out \"$6\" --chain-id \"$8\" " + kFakeLeafFlag + " 2>/dev/null";
-    auto leaf_for = [&](const fs::path& store) {
+    const std::string block_body =
+        "n=$(basename \"$(dirname \"$2\")\")\nexec " + std::string(ROLLUP_FAKE_GUEST) + " --mfbd \"$2\" --witness-json " + samples().string() +
+        "/$n/witness.json --out \"$6\" --chain-id \"$8\" " + kFakeGuestFlag + " 2>/dev/null";
+    auto guest_for = [&](const fs::path& store) {
         ExternalCommandOptions lo;
-        lo.argv = {script(store, "leaf.sh", leaf_body).string()};
+        lo.argv = {script(store, "guest.sh", block_body).string()};
         lo.timeout = std::chrono::seconds(60);
-        return ExternalCommandLeafExecutor(lo);
+        return ExternalCommandGuestExecutor(lo);
     };
     {
         const fs::path store = fresh("mfbdonly_ok");
         DoubleSource src(samples());
         src.mfbd_only = true;
-        auto leaf = leaf_for(store);
-        const Run r = run_slice_in(slice_opts(store, kA, kA + 1), src, leaf);
+        auto guest = guest_for(store);
+        const Run r = run_slice_in(slice_opts(store, kA, kA + 1), src, guest);
         INFO(r.err);
         CHECK(r.code == 0);
     }
@@ -996,8 +972,8 @@ TEST_CASE("a source without witness JSON supplies the parent header", "[driver][
         DoubleSource src(samples());
         src.mfbd_only = true;
         src.flip_state_root[kA - 1] = 1;
-        auto leaf = leaf_for(store);
-        const Run r = run_slice_in(slice_opts(store, kA, kA + 1), src, leaf);
+        auto guest = guest_for(store);
+        const Run r = run_slice_in(slice_opts(store, kA, kA + 1), src, guest);
         CHECK(r.code == 1);
         CHECK_FALSE(fs::exists(range_dir(store, kA, kA + 1) / "calldata.json"));
         CHECK(r.err.find("anchor is not the parent header") != std::string::npos);
@@ -1007,8 +983,8 @@ TEST_CASE("a source without witness JSON supplies the parent header", "[driver][
         DoubleSource src(samples());
         src.mfbd_only = true;
         src.flip_hash[kA - 1] = 1;
-        auto leaf = leaf_for(store);
-        const Run r = run_slice_in(slice_opts(store, kA, kA + 1), src, leaf);
+        auto guest = guest_for(store);
+        const Run r = run_slice_in(slice_opts(store, kA, kA + 1), src, guest);
         CHECK(r.code == 1);
         CHECK(r.err.find("does not match its parentHash") != std::string::npos);
     }
@@ -1018,13 +994,13 @@ TEST_CASE("a stop signal ends the run through the failure path", "[driver][cli][
     const int sig = GENERATE(SIGINT, SIGTERM);
     const fs::path store = fresh("sig" + std::to_string(sig));
     const fs::path pids = store / "pids.txt";
-    const fs::path leaf = script(store, "leaf.sh", "sleep 60 &\necho $$ $! > " + pids.string() + "\nwait");
+    const fs::path guest = script(store, "guest.sh", "sleep 60 &\necho $$ $! > " + pids.string() + "\nwait");
     std::thread t([&] {
         wait_text(pids);
         kill(getpid(), sig);
     });
     const auto t0 = std::chrono::steady_clock::now();
-    const Run r = run(base_args(store, kA, kA + 1, leaf.string()));
+    const Run r = run(base_args(store, kA, kA + 1, guest.string()));
     t.join();
     CHECK(r.code == 128 + sig);
     CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(30));
@@ -1040,15 +1016,15 @@ TEST_CASE("a stop signal ends the run through the failure path", "[driver][cli][
     CHECK(ev.back()["result"] == "stopped");
     CHECK(ev.back().contains("removedOutputs"));
     CHECK_FALSE(fs::exists(range_dir(store, kA, kA + 1) / "calldata.json"));
-    CHECK(count(ev, "leaf", "not_provable") == 0);  // an interrupt is not a block verdict
-    CHECK(count(ev, "leaf", "interrupted") == 1);
+    CHECK(count(ev, "block", "not_provable") == 0);  // an interrupt is not a block verdict
+    CHECK(count(ev, "block", "interrupted") == 1);
 }
 
 TEST_CASE("an ignored SIGHUP stays ignored and the run completes", "[driver][cli][signal]") {
     const fs::path store = fresh("nohup");
     const fs::path pid = store / "pid.txt";
-    const fs::path leaf = script(store, "leaf.sh", "echo $$ > " + pid.string() + "\nsleep 1\nexec " + std::string(ROLLUP_FAKE_LEAF) + " \"$@\"");
-    const auto args = base_args(store, kA, kA, leaf.string());
+    const fs::path guest = script(store, "guest.sh", "echo $$ > " + pid.string() + "\nsleep 1\nexec " + std::string(ROLLUP_FAKE_GUEST) + " \"$@\"");
+    const auto args = base_args(store, kA, kA, guest.string());
     const pid_t driver = fork();
     REQUIRE(driver >= 0);
     if (driver == 0) {
@@ -1065,11 +1041,11 @@ TEST_CASE("an ignored SIGHUP stays ignored and the run completes", "[driver][cli
     CHECK(fs::exists(range_dir(store, kA, kA) / "calldata.json"));
 }
 
-TEST_CASE("killing the driver kills the direct leaf child", "[driver][cli][signal]") {
+TEST_CASE("killing the driver kills the direct guest child", "[driver][cli][signal]") {
     const fs::path store = fresh("sigkill");
     const fs::path pids = store / "pid.txt";
-    const fs::path leaf = script(store, "leaf.sh", "echo $$ > " + pids.string() + "\nexec sleep 60");
-    const auto args = base_args(store, kA, kA, leaf.string());
+    const fs::path guest = script(store, "guest.sh", "echo $$ > " + pids.string() + "\nexec sleep 60");
+    const auto args = base_args(store, kA, kA, guest.string());
     const pid_t driver = fork();
     REQUIRE(driver >= 0);
     if (driver == 0) {
@@ -1086,50 +1062,50 @@ TEST_CASE("killing the driver kills the direct leaf child", "[driver][cli][signa
     CHECK(gone_within(child, 3000));
 }
 
-TEST_CASE("the driver passes the chain id to the leaf", "[driver][cli]") {
+TEST_CASE("the driver passes the chain id to the guest", "[driver][cli]") {
     const fs::path store = fresh("chainarg");
     const fs::path seen = store / "argv.txt";
-    const fs::path leaf = script(store, "leaf.sh", "echo \"$@\" > " + seen.string() + "\nexec " + std::string(ROLLUP_FAKE_LEAF) + " \"$@\"");
-    REQUIRE(run(base_args(store, kA, kA, leaf.string())).code == 0);
+    const fs::path guest = script(store, "guest.sh", "echo \"$@\" > " + seen.string() + "\nexec " + std::string(ROLLUP_FAKE_GUEST) + " \"$@\"");
+    REQUIRE(run(base_args(store, kA, kA, guest.string())).code == 0);
     std::ifstream in(seen);
     std::string line;
     std::getline(in, line);
     CHECK(line.find("--chain-id 10200") != std::string::npos);
 }
 
-TEST_CASE("a leaf behind a non-fake tag cannot pass as external", "[driver][cli]") {
+TEST_CASE("a guest behind a non-fake tag cannot pass as external", "[driver][cli]") {
     const fs::path store = fresh("spoof");
-    const fs::path leaf = script(store, "leaf.sh", "exec " + std::string(ROLLUP_FAKE_LEAF) + " \"$@\" " + kFakeLeafFlag);
-    const Run r = run(base_args(store, kA, kA, leaf.string(), false));
+    const fs::path guest = script(store, "guest.sh", "exec " + std::string(ROLLUP_FAKE_GUEST) + " \"$@\" " + kFakeGuestFlag);
+    const Run r = run(base_args(store, kA, kA, guest.string(), false));
     CHECK(r.code == 1);
     bool named = false;
     for (const auto& e : events(store))
-        if (e["kind"] == "leaf" && e["result"] == "not_provable" && e["error"].get<std::string>().find("fake_untagged") != std::string::npos)
+        if (e["kind"] == "block" && e["result"] == "not_provable" && e["error"].get<std::string>().find("fake_untagged") != std::string::npos)
             named = true;
     CHECK(named);
-    CHECK_FALSE(fs::exists(job_dir(store, kA) / "leaf.json"));
+    CHECK_FALSE(fs::exists(job_dir(store, kA) / "block.json"));
 }
 
-TEST_CASE("the backend's publics must equal the leaf stream", "[driver][backend]") {
+TEST_CASE("the backend's publics must equal the block stream", "[driver][backend]") {
     const fs::path store = fresh("badpublics");
     FaultyBackend* faulty = nullptr;
     auto o = slice_opts(store, kA, kA + 1);
     o.backend_hook = [&](std::unique_ptr<ProofBackend> inner) {
         auto f = std::make_unique<FaultyBackend>(std::move(inner));
-        f->bad_leaf_publics = true;
+        f->bad_block_publics = true;
         faulty = f.get();
         return f;
     };
     FileWitnessSource src(samples());
-    auto leaf = fake_leaf();
-    const Run r = run_slice_in(o, src, leaf);
+    auto guest = fake_guest();
+    const Run r = run_slice_in(o, src, guest);
     CHECK(faulty != nullptr);
     CHECK(r.code == 1);
-    CHECK_FALSE(fs::exists(job_dir(store, kA) / "leaf.json"));
+    CHECK_FALSE(fs::exists(job_dir(store, kA) / "block.json"));
     CHECK_FALSE(fs::exists(range_dir(store, kA, kA + 1) / "calldata.json"));
     bool named = false;
     for (const auto& e : events(store))
-        if (e["kind"] == "leaf" && e["result"] == "failed" && e["error"].get<std::string>().find("differ from the leaf stream") != std::string::npos)
+        if (e["kind"] == "block" && e["result"] == "failed" && e["error"].get<std::string>().find("differ from the block stream") != std::string::npos)
             named = true;
     CHECK(named);
 }
@@ -1149,21 +1125,21 @@ TEST_CASE("a failed fold removes its old tag sidecar", "[driver][backend]") {
         return f;
     };
     FileWitnessSource src(samples());
-    auto leaf = fake_leaf();
-    CHECK(run_slice_in(o, src, leaf).code == 1);
+    auto guest = fake_guest();
+    CHECK(run_slice_in(o, src, guest).code == 1);
     CHECK_FALSE(fs::exists(fold_dir / (name + ".driver.json")));
 }
 
 TEST_CASE("every non-zero exit after the lock drops outputs and reports them", "[driver][cli][exit]") {
     const uint64_t b = kA + 1;
     FileWitnessSource src(samples());
-    auto leaf = fake_leaf();
+    auto guest = fake_guest();
     SECTION("uncaught exception") {
         const fs::path store = fresh("exc");
         REQUIRE(run(base_args(store, kA, b)).code == 0);
         auto o = slice_opts(store, kA, b);
         o.point_hook = [](std::string_view) { throw std::runtime_error("injected"); };
-        const Run r = run_slice_in(o, src, leaf);
+        const Run r = run_slice_in(o, src, guest);
         CHECK(r.code == 1);
         CHECK(r.err.find("injected") != std::string::npos);
         CHECK_FALSE(fs::exists(range_dir(store, kA, b) / "calldata.json"));
@@ -1180,7 +1156,7 @@ TEST_CASE("every non-zero exit after the lock drops outputs and reports them", "
         REQUIRE(run(base_args(store, kA, b)).code == 0);
         fs::remove(store / "events.jsonl");
         fs::create_directory(store / "events.jsonl");
-        const Run r = run_slice_in(slice_opts(store, kA, b), src, leaf);
+        const Run r = run_slice_in(slice_opts(store, kA, b), src, guest);
         CHECK(r.code == 1);
         CHECK_FALSE(fs::exists(range_dir(store, kA, b) / "calldata.json"));
         CHECK_FALSE(fs::exists(range_dir(store, kA, b) / "anchor.json"));
@@ -1191,7 +1167,7 @@ TEST_CASE("every non-zero exit after the lock drops outputs and reports them", "
         REQUIRE(run(base_args(store, kA, b)).code == 0);
         auto o = slice_opts(store, kA, b);
         o.backend = "nonesuch";
-        const Run r = run_slice_in(o, src, leaf);
+        const Run r = run_slice_in(o, src, guest);
         CHECK(r.code == 2);
         CHECK_FALSE(fs::exists(range_dir(store, kA, b) / "calldata.json"));
         const auto ev = events(store);
@@ -1225,7 +1201,7 @@ TEST_CASE("a torn last events line is closed before new events", "[driver][cli]"
         else if (lines > first_lines) ++good_after;
     }
     CHECK(bad == 1);
-    // The second run emits witness, leaf, wrap, calldata (skipped) and run (done), each on its own line.
+    // The second run emits witness, block, wrap, calldata (skipped) and run (done), each on its own line.
     CHECK(good_after == lines - first_lines);
     CHECK(good_after == 5);
 }
@@ -1235,8 +1211,8 @@ TEST_CASE("cached witnesses are dropped when the canonical chain moved", "[drive
     const fs::path store = fresh("reorg");
     DoubleSource src(samples());
     src.canonical = true;
-    auto leaf = fake_leaf();
-    REQUIRE(run_slice_in(slice_opts(store, kA, b), src, leaf).code == 0);
+    auto guest = fake_guest();
+    REQUIRE(run_slice_in(slice_opts(store, kA, b), src, guest).code == 0);
     auto warnings = [&] {
         size_t n = 0;
         for (const auto& e : events(store)) n += e["event"] == "warning" && e["code"] == "reorg_detected";
@@ -1244,7 +1220,7 @@ TEST_CASE("cached witnesses are dropped when the canonical chain moved", "[drive
     };
     SECTION("unchanged chain keeps the cache") {
         const size_t before = events(store).size();
-        REQUIRE(run_slice_in(slice_opts(store, kA, b), src, leaf).code == 0);
+        REQUIRE(run_slice_in(slice_opts(store, kA, b), src, guest).code == 0);
         const auto ev = events(store);
         std::vector<json> second(ev.begin() + static_cast<std::ptrdiff_t>(before), ev.end());
         CHECK(count(second, "witness", "skipped") == 3);
@@ -1253,7 +1229,7 @@ TEST_CASE("cached witnesses are dropped when the canonical chain moved", "[drive
     SECTION("block B moved") {
         src.flip_hash[b] = 1;
         const size_t before = events(store).size();
-        REQUIRE(run_slice_in(slice_opts(store, kA, b), src, leaf).code == 0);
+        REQUIRE(run_slice_in(slice_opts(store, kA, b), src, guest).code == 0);
         const auto ev = events(store);
         std::vector<json> second(ev.begin() + static_cast<std::ptrdiff_t>(before), ev.end());
         CHECK(count(second, "witness", "done") == 3);
@@ -1263,7 +1239,7 @@ TEST_CASE("cached witnesses are dropped when the canonical chain moved", "[drive
     SECTION("block A-1 moved") {
         src.flip_hash[kA - 1] = 1;
         const size_t before = events(store).size();
-        REQUIRE(run_slice_in(slice_opts(store, kA, b), src, leaf).code == 0);
+        REQUIRE(run_slice_in(slice_opts(store, kA, b), src, guest).code == 0);
         const auto ev = events(store);
         std::vector<json> second(ev.begin() + static_cast<std::ptrdiff_t>(before), ev.end());
         CHECK(count(second, "witness", "done") == 3);
@@ -1272,7 +1248,7 @@ TEST_CASE("cached witnesses are dropped when the canonical chain moved", "[drive
     SECTION("a cache that does not reach block B is anchored at its highest block") {
         fs::remove(job_dir(store, b) / "facts.json");
         const size_t before = events(store).size();
-        REQUIRE(run_slice_in(slice_opts(store, kA, b), src, leaf).code == 0);
+        REQUIRE(run_slice_in(slice_opts(store, kA, b), src, guest).code == 0);
         const auto ev = events(store);
         std::vector<json> second(ev.begin() + static_cast<std::ptrdiff_t>(before), ev.end());
         CHECK(count(second, "witness", "skipped") == 2);
@@ -1283,7 +1259,7 @@ TEST_CASE("cached witnesses are dropped when the canonical chain moved", "[drive
         fs::remove(job_dir(store, b) / "facts.json");
         src.flip_hash[b - 1] = 1;
         const size_t before = events(store).size();
-        REQUIRE(run_slice_in(slice_opts(store, kA, b), src, leaf).code == 0);
+        REQUIRE(run_slice_in(slice_opts(store, kA, b), src, guest).code == 0);
         const auto ev = events(store);
         std::vector<json> second(ev.begin() + static_cast<std::ptrdiff_t>(before), ev.end());
         CHECK(count(second, "witness", "done") == 3);
@@ -1291,7 +1267,7 @@ TEST_CASE("cached witnesses are dropped when the canonical chain moved", "[drive
     }
     SECTION("a header error deletes nothing and fails the run") {
         src.fail_header = true;
-        const Run r = run_slice_in(slice_opts(store, kA, b), src, leaf);
+        const Run r = run_slice_in(slice_opts(store, kA, b), src, guest);
         CHECK(r.code == 1);
         CHECK(r.err.find("cannot confirm the canonical chain") != std::string::npos);
         for (uint64_t n = kA; n <= b; ++n) CHECK(fs::exists(job_dir(store, n) / "facts.json"));
@@ -1302,39 +1278,18 @@ TEST_CASE("cached witnesses are dropped when the canonical chain moved", "[drive
     SECTION("a file source never checks") {
         FileWitnessSource plain(samples());
         const size_t before = events(store).size();
-        REQUIRE(run_slice_in(slice_opts(store, kA, b), plain, leaf).code == 0);
+        REQUIRE(run_slice_in(slice_opts(store, kA, b), plain, guest).code == 0);
         const auto ev = events(store);
         std::vector<json> second(ev.begin() + static_cast<std::ptrdiff_t>(before), ev.end());
         CHECK(count(second, "witness", "skipped") == 3);
     }
 }
 
-TEST_CASE("driver does not leak sockets into the leaf child live", "[driver][rpc]") {
-    const auto live = test::live_rpc_or_skip();
-    const uint64_t from = live.head - 220;
-    const fs::path store = fresh("rpcfds");
-    const fs::path marker = store / "fds.txt";
-    const fs::path leaf = script(store, "leaf.sh",
-                                 "for f in /proc/$$/fd/*; do readlink \"$f\"; done > " + marker.string() + "\nexec " +
-                                     std::string(ROLLUP_FAKE_LEAF) + " \"$@\"");
-    auto args = base_args(store, from, from, leaf.string());
-    args[1] = chain_name_from_id(live.chain_id);
-    args[10] = "--rpc";
-    args[11] = live.url;
-    const Run r = run(args);
-    INFO(r.err);
-    REQUIRE(r.code == 0);
-    std::ifstream in(marker);
-    std::string all((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    CHECK_FALSE(all.empty());
-    CHECK(all.find("socket:") == std::string::npos);
-}
-
-TEST_CASE("an unusable --leaf-cmd is a usage error before the lock", "[driver][cli]") {
-    const fs::path store = fresh("badleafcmd");
-    const Run missing = run(base_args(store, kA, kA, (store / "no_such_leaf").string()));
+TEST_CASE("an unusable --guest-cmd is a usage error before the lock", "[driver][cli]") {
+    const fs::path store = fresh("badguestcmd");
+    const Run missing = run(base_args(store, kA, kA, (store / "no_such_guest").string()));
     CHECK(missing.code == 2);
-    CHECK(missing.err.find("--leaf-cmd") != std::string::npos);
+    CHECK(missing.err.find("--guest-cmd") != std::string::npos);
     CHECK_FALSE(fs::exists(store / "driver.lock"));
     CHECK_FALSE(fs::exists(store / "events.jsonl"));
     const fs::path plain = store / "plain.txt";
@@ -1344,21 +1299,21 @@ TEST_CASE("an unusable --leaf-cmd is a usage error before the lock", "[driver][c
     CHECK_FALSE(fs::exists(store / "driver.lock"));
 }
 
-TEST_CASE("a source without witness JSON leaves no stale witness.json for the leaf", "[driver][anchor]") {
+TEST_CASE("a source without witness JSON leaves no stale witness.json for the guest", "[driver][anchor]") {
     const fs::path store = fresh("stalewitness");
     const fs::path seen = store / "seen.txt";
     const std::string body = "if [ -e \"$4\" ]; then echo present >> " + seen.string() + "; else echo absent >> " + seen.string() +
-                             "; fi\nn=$(basename \"$(dirname \"$2\")\")\nexec " + std::string(ROLLUP_FAKE_LEAF) +
-                             " --mfbd \"$2\" --witness-json " + samples().string() + "/$n/witness.json --out \"$6\" --chain-id \"$8\" " + kFakeLeafFlag + " 2>/dev/null";
+                             "; fi\nn=$(basename \"$(dirname \"$2\")\")\nexec " + std::string(ROLLUP_FAKE_GUEST) +
+                             " --mfbd \"$2\" --witness-json " + samples().string() + "/$n/witness.json --out \"$6\" --chain-id \"$8\" " + kFakeGuestFlag + " 2>/dev/null";
     ExternalCommandOptions lo;
-    lo.argv = {script(store, "leaf.sh", body).string()};
+    lo.argv = {script(store, "guest.sh", body).string()};
     lo.timeout = std::chrono::seconds(60);
-    ExternalCommandLeafExecutor leaf(lo);
+    ExternalCommandGuestExecutor guest(lo);
     fs::create_directories(job_dir(store, kA));
     std::ofstream(job_dir(store, kA) / "witness.json") << "stale";
     DoubleSource src(samples());
     src.mfbd_only = true;
-    const Run r = run_slice_in(slice_opts(store, kA, kA), src, leaf);
+    const Run r = run_slice_in(slice_opts(store, kA, kA), src, guest);
     INFO(r.err);
     CHECK(r.code == 0);
     std::ifstream in(seen);
@@ -1372,8 +1327,8 @@ TEST_CASE("a hole in the witness cache splits it into separately anchored segmen
     const fs::path store = fresh("reorghole");
     DoubleSource src(samples());
     src.canonical = true;
-    auto leaf = fake_leaf();
-    REQUIRE(run_slice_in(slice_opts(store, kA, b), src, leaf).code == 0);
+    auto guest = fake_guest();
+    REQUIRE(run_slice_in(slice_opts(store, kA, b), src, guest).code == 0);
     fs::remove(job_dir(store, kA + 2) / "facts.json");
     auto warnings = [&] {
         size_t n = 0;
@@ -1382,7 +1337,7 @@ TEST_CASE("a hole in the witness cache splits it into separately anchored segmen
     };
     SECTION("both segments canonical: nothing dropped, only the hole refetched") {
         const size_t before = events(store).size();
-        REQUIRE(run_slice_in(slice_opts(store, kA, b), src, leaf).code == 0);
+        REQUIRE(run_slice_in(slice_opts(store, kA, b), src, guest).code == 0);
         const auto ev = events(store);
         std::vector<json> second(ev.begin() + static_cast<std::ptrdiff_t>(before), ev.end());
         CHECK(count(second, "witness", "skipped") == 4);
@@ -1392,7 +1347,7 @@ TEST_CASE("a hole in the witness cache splits it into separately anchored segmen
     SECTION("the lower segment moved: only it is dropped") {
         src.flip_hash[kA + 1] = 1;
         const size_t before = events(store).size();
-        REQUIRE(run_slice_in(slice_opts(store, kA, b), src, leaf).code == 0);
+        REQUIRE(run_slice_in(slice_opts(store, kA, b), src, guest).code == 0);
         const auto ev = events(store);
         std::vector<json> second(ev.begin() + static_cast<std::ptrdiff_t>(before), ev.end());
         CHECK(count(second, "witness", "skipped") == 2);
@@ -1406,8 +1361,8 @@ TEST_CASE("the segment anchors are each checked", "[driver][reorg]") {
     const fs::path store = fresh("reorgseg");
     DoubleSource src(samples());
     src.canonical = true;
-    auto leaf = fake_leaf();
-    REQUIRE(run_slice_in(slice_opts(store, kA, b), src, leaf).code == 0);
+    auto guest = fake_guest();
+    REQUIRE(run_slice_in(slice_opts(store, kA, b), src, guest).code == 0);
     fs::remove(job_dir(store, kA + 2) / "facts.json");  // lower segment kA..kA+1, upper segment kA+3..kA+4
     auto warnings = [&] {
         size_t n = 0;
@@ -1417,7 +1372,7 @@ TEST_CASE("the segment anchors are each checked", "[driver][reorg]") {
     SECTION("the upper segment moved: only it is dropped") {
         src.flip_hash[kA + 4] = 1;
         const size_t before = events(store).size();
-        REQUIRE(run_slice_in(slice_opts(store, kA, b), src, leaf).code == 0);
+        REQUIRE(run_slice_in(slice_opts(store, kA, b), src, guest).code == 0);
         const auto ev = events(store);
         std::vector<json> second(ev.begin() + static_cast<std::ptrdiff_t>(before), ev.end());
         CHECK(count(second, "witness", "skipped") == 2);
@@ -1427,7 +1382,7 @@ TEST_CASE("the segment anchors are each checked", "[driver][reorg]") {
     SECTION("block A-1 moved: the lower segment is dropped, the upper stays") {
         src.flip_hash[kA - 1] = 1;
         const size_t before = events(store).size();
-        REQUIRE(run_slice_in(slice_opts(store, kA, b), src, leaf).code == 0);
+        REQUIRE(run_slice_in(slice_opts(store, kA, b), src, guest).code == 0);
         const auto ev = events(store);
         std::vector<json> second(ev.begin() + static_cast<std::ptrdiff_t>(before), ev.end());
         CHECK(count(second, "witness", "skipped") == 2);
@@ -1453,19 +1408,19 @@ TEST_CASE("fold, wrap and calldata events carry the terminal hash", "[driver][cl
     CHECK(seen >= 3);
 }
 
-TEST_CASE("witness and leaf events carry txCount, and leaf events the steps line", "[driver][cli]") {
+TEST_CASE("witness and block events carry txCount, and block events the steps line", "[driver][cli]") {
     const fs::path store = fresh("txsteps");
-    const std::string fake = ROLLUP_FAKE_LEAF;
-    const fs::path leaf = script(store, "leaf.sh", "echo 'z6m_zisk_leaf: steps 123456'\nexec " + fake + " \"$@\"");
+    const std::string fake = ROLLUP_FAKE_GUEST;
+    const fs::path guest = script(store, "guest.sh", "echo 'z6m_zisk_guest: steps 123456'\nexec " + fake + " \"$@\"");
     const uint64_t b = kA + 1;
-    auto check = [&](const std::vector<json>& ev, const std::string& witness, const std::string& leaf_result, bool steps) {
+    auto check = [&](const std::vector<json>& ev, const std::string& witness, const std::string& block_result, bool steps) {
         size_t seen = 0;
         for (const auto& e : ev) {
-            if (e["kind"] != "witness" && e["kind"] != "leaf") continue;
-            if (e["result"] != (e["kind"] == "witness" ? witness : leaf_result)) continue;
+            if (e["kind"] != "witness" && e["kind"] != "block") continue;
+            if (e["result"] != (e["kind"] == "witness" ? witness : block_result)) continue;
             REQUIRE(e.contains("txCount"));
             CHECK(e["txCount"].get<uint64_t>() == facts_of(e["block"].get<uint64_t>()).tx_count);
-            if (e["kind"] == "leaf") {
+            if (e["kind"] == "block") {
                 CHECK(e.contains("steps") == steps);
                 if (steps) CHECK(e["steps"].get<uint64_t>() == 123456);
             } else {
@@ -1475,45 +1430,45 @@ TEST_CASE("witness and leaf events carry txCount, and leaf events the steps line
         }
         CHECK(seen == 4);
     };
-    REQUIRE(run(base_args(store, kA, b, leaf.string())).code == 0);
+    REQUIRE(run(base_args(store, kA, b, guest.string())).code == 0);
     check(events(store), "done", "done", true);
-    CHECK(read_json(job_dir(store, kA) / "leaf.json")["steps"] == 123456);
+    CHECK(read_json(job_dir(store, kA) / "block.json")["steps"] == 123456);
     const size_t before = events(store).size();
-    REQUIRE(run(base_args(store, kA, b, leaf.string())).code == 0);
+    REQUIRE(run(base_args(store, kA, b, guest.string())).code == 0);
     auto ev = events(store);
     check(std::vector<json>(ev.begin() + static_cast<std::ptrdiff_t>(before), ev.end()), "skipped", "skipped", true);
 
     const fs::path plain = fresh("txsteps_plain");
     REQUIRE(run(base_args(plain, kA, kA)).code == 0);
     for (const auto& e : events(plain)) {
-        if (e["kind"] == "leaf") CHECK_FALSE(e.contains("steps"));
-        CHECK_FALSE(read_json(job_dir(plain, kA) / "leaf.json").contains("steps"));
+        if (e["kind"] == "block") CHECK_FALSE(e.contains("steps"));
+        CHECK_FALSE(read_json(job_dir(plain, kA) / "block.json").contains("steps"));
     }
 
     const fs::path bad = fresh("txsteps_bad");
-    const fs::path fail = script(bad, "leaf.sh", "exit 3");
+    const fs::path fail = script(bad, "guest.sh", "exit 3");
     REQUIRE(run(base_args(bad, kA, kA, fail.string())).code == 1);
     size_t failed = 0;
     for (const auto& e : events(bad))
-        if (e["kind"] == "leaf" && e["result"] == "not_provable") {
+        if (e["kind"] == "block" && e["result"] == "not_provable") {
             CHECK(e["txCount"].get<uint64_t>() == facts_of(kA).tx_count);
             ++failed;
         }
     CHECK(failed == 1);
 }
 
-TEST_CASE("a leaf.json without steps still skips on rerun", "[driver][cli]") {
+TEST_CASE("a block.json without steps still skips on rerun", "[driver][cli]") {
     const fs::path store = fresh("nosteps_skip");
     REQUIRE(run(base_args(store, kA, kA)).code == 0);
-    json lj = read_json(job_dir(store, kA) / "leaf.json");
+    json lj = read_json(job_dir(store, kA) / "block.json");
     lj.erase("steps");
-    std::ofstream(job_dir(store, kA) / "leaf.json", std::ios::trunc) << lj.dump(2) << "\n";
+    std::ofstream(job_dir(store, kA) / "block.json", std::ios::trunc) << lj.dump(2) << "\n";
     const size_t before = events(store).size();
     REQUIRE(run(base_args(store, kA, kA)).code == 0);
     const auto ev = events(store);
     size_t skipped = 0;
     for (size_t i = before; i < ev.size(); ++i)
-        if (ev[i]["kind"] == "leaf") {
+        if (ev[i]["kind"] == "block") {
             CHECK(ev[i]["result"] == "skipped");
             CHECK_FALSE(ev[i].contains("steps"));
             CHECK(ev[i].contains("txCount"));
@@ -1524,8 +1479,8 @@ TEST_CASE("a leaf.json without steps still skips on rerun", "[driver][cli]") {
 
 namespace {
 
-std::vector<std::string> gnosis_args(const fs::path& store, uint64_t from, uint64_t to, const std::string& leaf) {
-    auto a = base_args(store, from, to, leaf);
+std::vector<std::string> gnosis_args(const fs::path& store, uint64_t from, uint64_t to, const std::string& guest) {
+    auto a = base_args(store, from, to, guest);
     a[1] = "gnosis";
     return a;
 }
@@ -1535,8 +1490,8 @@ std::vector<std::string> gnosis_args(const fs::path& store, uint64_t from, uint6
 TEST_CASE("--chain gnosis runs the slice under chain id 100 with the one fold circuit", "[driver][cli][chain]") {
     const fs::path store = fresh("gnosis");
     const fs::path seen = store / "argv.txt";
-    const fs::path leaf = script(store, "leaf.sh", "echo \"$@\" > " + seen.string() + "\nexec " + std::string(ROLLUP_FAKE_LEAF) + " \"$@\"");
-    const Run r = run(gnosis_args(store, kA, kA + 2, leaf.string()));
+    const fs::path guest = script(store, "guest.sh", "echo \"$@\" > " + seen.string() + "\nexec " + std::string(ROLLUP_FAKE_GUEST) + " \"$@\"");
+    const Run r = run(gnosis_args(store, kA, kA + 2, guest.string()));
     INFO(r.err);
     REQUIRE(r.code == 0);
     std::ifstream in(seen);
@@ -1555,10 +1510,10 @@ TEST_CASE("--chain gnosis runs the slice under chain id 100 with the one fold ci
     CHECK(read_json(dir / "tree.json")["chainId"] == kGnosisChainId);
 }
 
-TEST_CASE("a leaf of the other chain stops a range", "[driver][cli][chain]") {
-    const fs::path store = fresh("gnosis_wrong_leaf");
-    // Leaf pinned to chain 10200.
-    const fs::path pin = script(store, "pin.sh", std::string("exec ") + ROLLUP_FAKE_LEAF + " \"$@\" --chain-id 10200");
+TEST_CASE("a guest of the other chain stops a range", "[driver][cli][chain]") {
+    const fs::path store = fresh("gnosis_wrong_guest");
+    // Guest pinned to chain 10200.
+    const fs::path pin = script(store, "pin.sh", std::string("exec ") + ROLLUP_FAKE_GUEST + " \"$@\" --chain-id 10200");
     const Run r = run(gnosis_args(store, kA, kA + 2, pin.string()));
     CHECK(r.code == 1);
     CHECK_FALSE(fs::exists(store / "100" / "ranges" / (std::to_string(kA) + "-" + std::to_string(kA + 2)) / "calldata.json"));
@@ -1595,10 +1550,10 @@ std::unique_ptr<stubtest::StubServer> remote_stub(const fs::path& store, std::ve
     BackendConfig sc;
     sc.chain_id = kChiadoChainId;
     sc.zisk_cli = sc.zisk_dev_cli = sc.zisk_host = ROLLUP_FAKE_ZISK;
-    sc.leaf_elf = store / "leaf.elf";
+    sc.guest_elf = store / "guest.elf";
     sc.aggregation_toml = store / "gnosis.toml";
     REQUIRE(load_keys_json(store / "keys.json", sc).has_value());
-    so.prepare_leaf = [store](uint64_t n, const fs::path& dir) { fs::copy_file(job_dir(store, n) / "witness.json", dir / "witness.json"); };
+    so.prepare_block = [store](uint64_t n, const fs::path& dir) { fs::copy_file(job_dir(store, n) / "witness.json", dir / "witness.json"); };
     auto server = std::make_unique<stubtest::StubServer>(sc, store / "server", so);
     for (const char* flag : {"--zisk-cli", "--zisk-dev-cli", "--zisk-host", "--aggregation-toml"}) {
         const auto it = std::find(args.begin(), args.end(), flag);
@@ -1616,7 +1571,7 @@ std::optional<size_t> event_at(const std::vector<json>& ev, const std::string& k
 
 }  // namespace
 
-TEST_CASE("remote leaves upload ahead, and --no-pipeline does not", "[driver][cli][zisk][remote][pipeline]") {
+TEST_CASE("remote block proofs upload ahead, and --no-pipeline does not", "[driver][cli][zisk][remote][pipeline]") {
     for (const bool pipeline : {true, false}) {
         const fs::path store = fresh(pipeline ? "pipeline_on" : "pipeline_off");
         auto args = zisk_args(store, kA, kA + 2);
@@ -1627,7 +1582,7 @@ TEST_CASE("remote leaves upload ahead, and --no-pipeline does not", "[driver][cl
         REQUIRE(r.code == 0);
         const auto ev = events(store);
         for (uint64_t n = kA; n <= kA + 2; ++n) {
-            const auto i = event_at(ev, "leaf", "done", n);
+            const auto i = event_at(ev, "block", "done", n);
             REQUIRE(i.has_value());
             INFO(n << " " << ev[*i].dump());
             CHECK(ev[*i].contains("uploadAhead") == (pipeline && n > kA));
@@ -1640,20 +1595,20 @@ TEST_CASE("remote leaves upload ahead, and --no-pipeline does not", "[driver][cl
 TEST_CASE("a block N+1 that fails while N proves stops the range after N's done", "[driver][cli][zisk][remote][pipeline]") {
     const fs::path store = fresh("pipeline_fail_next");
     auto args = zisk_args(store, kA, kA + 2);
-    const fs::path leaf = script(store, "fail_next.sh",
+    const fs::path guest = script(store, "fail_next.sh",
                                  "case \"$*\" in *\"/" + std::to_string(kA + 1) + "/block.mfbd\"*) echo refused >&2; exit 3;; esac\nexec " +
-                                     std::string(ROLLUP_FAKE_LEAF) + " \"$@\"");
-    *std::next(std::find(args.begin(), args.end(), "--leaf-cmd")) = leaf.string();
+                                     std::string(ROLLUP_FAKE_GUEST) + " \"$@\"");
+    *std::next(std::find(args.begin(), args.end(), "--guest-cmd")) = guest.string();
     auto server = remote_stub(store, args);
     const Run r = run(args);
     CHECK(r.code == 1);
     const auto ev = events(store);
-    const auto done_n = event_at(ev, "leaf", "done", kA);
-    const auto fail_n1 = event_at(ev, "leaf", "not_provable", kA + 1);
+    const auto done_n = event_at(ev, "block", "done", kA);
+    const auto fail_n1 = event_at(ev, "block", "not_provable", kA + 1);
     REQUIRE(done_n.has_value());
     REQUIRE(fail_n1.has_value());
     CHECK(*done_n < *fail_n1);
-    CHECK_FALSE(event_at(ev, "leaf", "done", kA + 2).has_value());
+    CHECK_FALSE(event_at(ev, "block", "done", kA + 2).has_value());
     CHECK(count(ev, "fold", "done") == 0);
     CHECK(count(ev, "run", "done") == 0);
     unsetenv("Z6M_FAKE_ZISK_EXEC");
@@ -1669,7 +1624,7 @@ TEST_CASE("a failed deferred fold verify stops the run before wrap", "[driver][c
     const Run r = run(args);
     CHECK(r.code == 1);
     const auto ev = events(store);
-    CHECK(count(ev, "leaf", "done") == 3);
+    CHECK(count(ev, "block", "done") == 3);
     CHECK(count(ev, "fold", "failed") == 1);
     CHECK(count(ev, "fold", "done") == 0);
     CHECK(count(ev, "wrap", "done") + count(ev, "wrap", "failed") == 0);
@@ -1735,9 +1690,9 @@ TEST_CASE("a cached fold's event follows the pending fresh fold's", "[driver][cl
 
 namespace {
 
-struct ThrowingTagLeaf final : LeafExecutor {
-    std::expected<Stream256, LeafError> run(const LeafJob&) override {
-        return std::unexpected(LeafError{LeafErrorKind::spawn_failed, "unused"});
+struct ThrowingTagGuest final : GuestExecutor {
+    std::expected<Stream256, GuestError> run(const GuestRun&) override {
+        return std::unexpected(GuestError{GuestErrorKind::spawn_failed, "unused"});
     }
     std::string_view tag() const override {
         kill(getpid(), SIGTERM);
@@ -1750,8 +1705,8 @@ struct ThrowingTagLeaf final : LeafExecutor {
 TEST_CASE("an exception under a pending stop signal exits 128 + signal", "[driver][cli][signal][exit]") {
     const fs::path store = fresh("exc_sig");
     FileWitnessSource src(samples());
-    ThrowingTagLeaf leaf;
-    const Run r = run_slice_in(slice_opts(store, kA, kA + 1), src, leaf);
+    ThrowingTagGuest guest;
+    const Run r = run_slice_in(slice_opts(store, kA, kA + 1), src, guest);
     CHECK(r.code == 128 + SIGTERM);
     CHECK(r.err.find("tag injected") != std::string::npos);
 }

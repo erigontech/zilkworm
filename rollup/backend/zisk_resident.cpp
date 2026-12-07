@@ -318,7 +318,8 @@ std::expected<ResidentReply, ResidentError> ZiskResidentClient::run(const nlohma
             }
             start_failures_ = 0;
             backoff_ = std::chrono::milliseconds(0);
-            start_ms += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - s0).count());
+            // A start under 1 ms still counts.
+            start_ms += std::max<uint64_t>(1, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - s0).count()));
         }
         bool sent = true;
         for (size_t off = 0; off < text.size();) {

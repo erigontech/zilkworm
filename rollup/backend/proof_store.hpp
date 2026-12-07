@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Layout: <root>/<chain_id>/<backend>/{leaf,fold,wrap,calldata}/<anchorNumber>-<terminalNumber>.<ext>
+// Layout: <root>/<chain_id>/<backend>/{block,fold,wrap,calldata}/<anchorNumber>-<terminalNumber>.<ext>
 #pragma once
 
 #include <filesystem>
@@ -8,7 +8,7 @@
 
 namespace zilk::rollup {
 
-enum class Stage { leaf, fold, wrap, calldata };
+enum class Stage { block, fold, wrap, calldata };
 
 std::string_view to_string(Stage);
 Stage stage_of(ArtifactKind);

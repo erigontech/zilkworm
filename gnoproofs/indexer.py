@@ -18,7 +18,7 @@ GRACE_S = 120
 # keccak256("RangeVerified(uint64,uint64,bytes32,bytes32,bytes32,bool,bytes32)"), read from a settle receipt
 RANGE_VERIFIED_TOPIC = "0x6820bddede4971a1d7e83db8f6e5e06e47fdfc2b3c414a07b36f42156091e544"
 SCHEMA_MAGIC = 0x474E5631
-RANGE_STAGES = ("witness", "leaf", "fold", "wrap", "calldata", "settle", "range")
+RANGE_STAGES = ("witness", "block", "fold", "wrap", "calldata", "settle", "range")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS block(number INTEGER PRIMARY KEY, hash TEXT, parent_hash TEXT, state_root TEXT,
@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS settlement(tx_hash TEXT PRIMARY KEY, contract TEXT, a
 CREATE TABLE IF NOT EXISTS incident(id INTEGER PRIMARY KEY, key TEXT UNIQUE, type TEXT, prover_id TEXT,
   block_from INTEGER, block_to INTEGER, status TEXT, opened_at REAL, resolved_at REAL, detail TEXT);
 CREATE TABLE IF NOT EXISTS job_time(prover_id TEXT, block_number INTEGER, block_hash TEXT, witness_ms INTEGER,
-  leaf_ms INTEGER, PRIMARY KEY(prover_id, block_number, block_hash));
+  block_ms INTEGER, PRIMARY KEY(prover_id, block_number, block_hash));
 CREATE TABLE IF NOT EXISTS cursor(name TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS segment(prover_id TEXT, run TEXT, first_block INTEGER, last_block INTEGER, PRIMARY KEY(prover_id, run));
 CREATE TABLE IF NOT EXISTS skipped_span(prover_id TEXT, run TEXT, first_block INTEGER, last_block INTEGER, at REAL, reason TEXT,
@@ -187,6 +187,9 @@ class Indexer:
                       "sources": {}}
         self.lock = threading.Lock()
         db = connect(cfg["db"])
+        jt = {r[1] for r in db.execute("PRAGMA table_info(job_time)")}
+        if "leaf_ms" in jt and "block_ms" not in jt:
+            db.execute("ALTER TABLE job_time RENAME COLUMN leaf_ms TO block_ms")
         db.executescript(SCHEMA)
         have = {r[1] for r in db.execute("PRAGMA table_info(proof)")}
         for col, typ in (("tool", "TEXT"), ("hardware_id", "TEXT"), ("engine", "TEXT"), ("prover_verified", "INTEGER"),
@@ -284,21 +287,21 @@ class Indexer:
         self.cur_set(db, name, {"ino": st.st_ino, "off": off + end})
         return True
 
-    # driver job log: per-block witness and emulator (leaf) times
+    # driver job log: per-block witness and emulator (block) times
     def read_driver(self, db, src):
         pr = src["prover"]
 
         def fn(e):
-            if e.get("event") != "job" or e.get("result") != "done" or e.get("kind") not in ("witness", "leaf"):
+            if e.get("event") != "job" or e.get("result") != "done" or e.get("kind") not in ("witness", "block"):
                 return
             if e.get("from") != e.get("to") or not e.get("blockHash"):
                 return
-            col = "witness_ms" if e["kind"] == "witness" else "leaf_ms"
+            col = "witness_ms" if e["kind"] == "witness" else "block_ms"
             db.execute(f"""INSERT INTO job_time(prover_id,block_number,block_hash,{col}) VALUES(?,?,?,?)
                 ON CONFLICT(prover_id,block_number,block_hash) DO UPDATE SET {col}=excluded.{col}""",
                        (pr, e["from"], e["blockHash"].lower(), e.get("durationMs")))
         if self.tail(db, "driver:" + pr, src.get("driver_events"), fn):
-            db.execute("""UPDATE proof SET exec_ms=(SELECT leaf_ms FROM job_time j WHERE j.prover_id=proof.prover_id
+            db.execute("""UPDATE proof SET exec_ms=(SELECT block_ms FROM job_time j WHERE j.prover_id=proof.prover_id
                 AND j.block_number=proof.block_number AND j.block_hash=proof.claimed_hash),
                 witness_ms=(SELECT witness_ms FROM job_time j WHERE j.prover_id=proof.prover_id
                 AND j.block_number=proof.block_number AND j.block_hash=proof.claimed_hash)
@@ -368,7 +371,7 @@ class Indexer:
                 attempt=max(coalesce(attempt,0),excluded.attempt)""",
                        (prover, f, to, e.get("attempt"), backend, mock))
             upd = {}
-            if stage == "leaf" and status == "done" and not mock:
+            if stage == "block" and status == "done" and not mock:
                 self.run_meta[(prover, run)] = (e.get("tool"), ev(e, "hardwareId", "hardware_id"), e.get("prover"))
                 db.execute("""UPDATE proof SET tool=coalesce(tool,?), hardware_id=coalesce(hardware_id,?), engine=coalesce(engine,?)
                     WHERE prover_id=? AND block_number BETWEEN ? AND ?""",
@@ -454,7 +457,7 @@ class Indexer:
         if not store:
             return
         pdir = os.path.join(self.proofs_dir, prover)
-        for d in ("leaf", "final"):
+        for d in ("block", "final"):
             os.makedirs(os.path.join(pdir, d), exist_ok=True)
         bdir = os.path.join(store, "jobs", "block")
         try:
@@ -467,27 +470,27 @@ class Indexer:
             if not name.isdigit():
                 continue
             try:
-                leaf = json.load(open(os.path.join(bdir, name, "leaf.json")))
+                blk = json.load(open(os.path.join(bdir, name, "block.json")))
             except (OSError, ValueError):
                 continue
-            h = (leaf.get("terminal") or {}).get("hash", "").lower()
-            dst = os.path.join(pdir, "leaf", f"{name}-{h}.json")
+            h = (blk.get("terminal") or {}).get("hash", "").lower()
+            dst = os.path.join(pdir, "block", f"{name}-{h}.json")
             if not h or os.path.exists(dst):
                 continue
-            anchor = (leaf.get("anchor") or {}).get("number")
+            anchor = (blk.get("anchor") or {}).get("number")
             for sub in ("mock", "zisk", "real"):
                 try:
-                    mj = json.load(open(os.path.join(store, sub, "leaf", f"{anchor}-{name}.json")))
+                    mj = json.load(open(os.path.join(store, sub, "block", f"{anchor}-{name}.json")))
                 except (OSError, ValueError):
                     continue
-                if mj.get("publics") == leaf.get("publics"):
-                    binsrc = os.path.join(store, sub, "leaf", mj.get("blob") or f"{anchor}-{name}.bin")
+                if mj.get("publics") == blk.get("publics"):
+                    binsrc = os.path.join(store, sub, "block", mj.get("blob") or f"{anchor}-{name}.bin")
                     if os.path.exists(binsrc):
                         shutil.copyfile(binsrc, dst[:-5] + ".bin")
-                    leaf["programVk"] = mj.get("programVk")
+                    blk["programVk"] = mj.get("programVk")
                     break
             with open(dst + ".part", "w") as fo:
-                json.dump(leaf, fo, indent=1)
+                json.dump(blk, fo, indent=1)
             os.replace(dst + ".part", dst)
         aggs = [(r[0], r[1]) for r in db.execute(
             "SELECT range_from, range_to FROM aggregate WHERE prover_id=? AND public_values IS NULL", (prover,))]
@@ -503,14 +506,14 @@ class Indexer:
                            (cd.get("publicValues"), dst, prover, f, t))
         for r in db.execute("SELECT id, block_number, claimed_hash FROM proof WHERE prover_id=? AND public_values IS NULL",
                             (prover,)).fetchall():
-            p = os.path.join(pdir, "leaf", f"{r['block_number']}-{r['claimed_hash']}.json")
+            p = os.path.join(pdir, "block", f"{r['block_number']}-{r['claimed_hash']}.json")
             if os.path.exists(p):
-                leaf = json.load(open(p))
+                blk = json.load(open(p))
                 b = p[:-5] + ".bin"
                 size = os.path.getsize(b) if os.path.exists(b) else None
                 db.execute("UPDATE proof SET public_values=?, program_vk=?, proof_path=?, "
                            "proof_size_bytes=coalesce(proof_size_bytes, ?) WHERE id=?",
-                           (leaf.get("publics"), leaf.get("programVk"), b if size else None, size, r["id"]))
+                           (blk.get("publics"), blk.get("programVk"), b if size else None, size, r["id"]))
 
     # public values per real proof (one store file per span)
     def scan_spans(self, db, src, pdir):
@@ -523,7 +526,7 @@ class Indexer:
             if not os.path.exists(dst):
                 for sub in ("zisk", "real"):
                     try:
-                        j = json.load(open(os.path.join(store, sub, "leaf", f"{f - 1}-{l}.json")))
+                        j = json.load(open(os.path.join(store, sub, "block", f"{f - 1}-{l}.json")))
                     except (OSError, ValueError):
                         continue
                     with open(dst + ".part", "w") as fo:
@@ -629,7 +632,7 @@ class Indexer:
                 out.append(dict(c, chain=ch["name"], chain_id=ch["chain_id"], rpc=ch["rpc"], explorer_tx=ch.get("explorer_tx"),
                                 explorer_address=ch.get("explorer_address"), address=c["address"].lower(),
                                 verifier=(dep.get("ziskVerifier") or {}).get("address") or c.get("verifier"),
-                                elf_sha256=dep.get("leafElfSha256") or c.get("elf_sha256"),
+                                elf_sha256=dep.get("guestElfSha256") or c.get("elf_sha256"),
                                 anchor=dep.get("anchor") or c.get("anchor"), deployed_tx=(dep.get("rangeVerifier") or {}).get("txHash")))
         return out
 
@@ -740,7 +743,7 @@ class Indexer:
                 continue
             if notes:
                 detail += "; " + "; ".join(notes)
-            vs, vd = verify_proof("leaf", p["is_mock"], p["backend"], p["public_values"], p["proof_path"],
+            vs, vd = verify_proof("block", p["is_mock"], p["backend"], p["public_values"], p["proof_path"],
                                   None if p["prover_verified"] is None else bool(p["prover_verified"]))
             if vs == "prover_verify_failed":
                 self.incident(db, f"prover_verify_failed:{pr}:{n}:{p['claimed_hash']}", "prover_verify_failed", pr, n, n,

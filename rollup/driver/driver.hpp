@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Slice driver: witnesses, leaves, fold tree, wrap, calldata for one block range, restart safe.
+// Slice driver: witnesses, block proofs, fold tree, wrap, calldata for one block range, restart safe.
 #pragma once
 
 #include <filesystem>
@@ -10,13 +10,13 @@
 #include <string>
 #include <vector>
 
-#include "leaf_executor.hpp"
+#include "guest_executor.hpp"
 #include "proof_backend.hpp"
 #include "witness_source.hpp"
 
 namespace zilk::rollup {
 
-inline constexpr const char* kFakeLeafFlag = "--fake-leaf-i-understand-this-proves-nothing";
+inline constexpr const char* kFakeGuestFlag = "--fake-guest-i-understand-this-proves-nothing";
 
 inline constexpr uint64_t kMaxRangeBlocks = 10000;
 
@@ -28,7 +28,7 @@ struct DriverOptions {
     std::filesystem::path store;
     BackendConfig keys;  // chain_id, keys and witness_generator; work_dir is set by the driver
     unsigned witness_concurrency = 1;
-    bool stop_after_leaf = false;
+    bool stop_after_block = false;
     bool no_pipeline = false;  // remote: no upload ahead, fold verify in line
     bool range_job = false;    // remote: one server-side range job (POST /v1/range)
     // Test seams: wrap the backend after construction; run at named points, may throw.
@@ -37,7 +37,7 @@ struct DriverOptions {
 };
 
 // Exit codes: 0 done, 1 range not completed (error printed), 2 usage or unknown backend, 3 store locked.
-int run_slice(const DriverOptions& options, WitnessSource& source, LeafExecutor& leaf, std::ostream& out,
+int run_slice(const DriverOptions& options, WitnessSource& source, GuestExecutor& guest, std::ostream& out,
               std::ostream& err);
 
 // stage-report STORE [--from A --to B]: the stage table of one range.

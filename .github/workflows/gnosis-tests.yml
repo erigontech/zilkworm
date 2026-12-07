@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # What of the Gnosis stack can be checked without a GPU, on every push to som/gnosis-zkrollup:
-# the node's host tests, the rollup suites on the fake ZisK toolchain, the contracts, the Python
-# live loop and settlement suites, and the image supervisor. Real proofs need the GPU machine
+# the node's host tests, the rollup suites on the fake ZisK toolchain, the contracts, and the Python
+# suites (live loop, settlement, image supervisor, dashboard, tracker). Real proofs need the GPU machine
 # (docs/rollup/z6m-container.md). There is no pull_request trigger, so forks never run it.
 name: Gnosis Tests
 
@@ -15,6 +15,9 @@ on:
       - rollup/**
       - contracts/**
       - docker/z6m/**
+      - tools/dashboard/**
+      - tools/beacon/**
+      - gnoproofs/**
       - third_party/**
       - tests/**
       - cmake/**
@@ -90,11 +93,11 @@ jobs:
         run: |
           cmake -S . -B build-rollup -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DZILK_ROLLUP_BACKEND=ON
           cmake --build build-rollup --target rollup_backend.tests rollup_driver.tests rollup_prove_server.tests \
-            rollup_leaf.tests z6m_fake_zisk z6m_fake_leaf z6m_stub_node z6m_rollup z6m_prove_server z6m_rollup_backend
+            rollup_guest.tests z6m_fake_zisk z6m_fake_guest z6m_rollup z6m_prove_server
 
       - name: Run
         working-directory: build-rollup
-        # The driver, prove server and leaf suites need the Chiado samples (not in the repo): built, run locally.
+        # The driver, prove server and guest suites need the Chiado samples (not in the repo): built, run locally.
         run: rollup/backend/rollup_backend.tests
 
   contracts:
@@ -119,7 +122,7 @@ jobs:
         run: forge test
 
   python:
-    name: Live loop, settlement and supervisor suites
+    name: Python suites
     if: github.repository == 'erigontech/zilkworm'
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -139,3 +142,8 @@ jobs:
       - name: Image supervisor
         working-directory: docker/z6m
         run: python3 -m unittest -v test_supervisor
+
+      - name: Dashboard and tracker
+        run: |
+          python3 -m unittest discover -v -s tools/dashboard -p 'test_*.py'
+          python3 -m unittest discover -v -s gnoproofs -p 'test_*.py'

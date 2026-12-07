@@ -17,8 +17,8 @@ namespace {
 void usage() {
   std::cerr << "eez_prover_server (--oracle FILE | --backend real --eez-input BIN --elf ELF --chain-config FILE\n"
                "  --l1-chain-id N --registry 0x.. [--ziskemu CMD] [--work-dir DIR] [--raw-vkey 0x..] [--keep-work]\n"
-               "  [--proof-producer mock|zisk-gpu|zisk-resident] [--mock-program-vk 0x..] [--mock-root-c 0x..] [--zisk-prove-cmd CMD]\n"
-               "  [--prover-url http://127.0.0.1:PORT] [--prover-program NAME (eez)] [--zisk-prove-timeout-s N] [--program-vk 0x..] [--tamper-file PATH])\n"
+               "  [--proof-producer mock|zisk-resident] [--mock-program-vk 0x..] [--mock-root-c 0x..]\n"
+               "  [--prover-url http://127.0.0.1:PORT] [--zisk-prove-timeout-s N] [--program-vk 0x..] [--tamper-file PATH])\n"
                "  [--listen ADDR] [--rollup-id N]\n"
                "  [--max-message-bytes N] [--max-request-blocks N] [--max-request-bytes N]\n"
                "  [--max-request-witness-items N] [--max-sessions N]\n";
@@ -28,7 +28,7 @@ void usage() {
 int main(int argc, char** argv) {
   eez::ServerConfig cfg;
   eez::RealBackendConfig rb;
-  std::string backend, producer = "mock", prove_cmd, prove_program_vk, prover_url, prover_program = "eez";
+  std::string backend, producer = "mock", prove_program_vk, prover_url;
   unsigned prove_timeout_s = 120;
   std::string program_vk = "keccak:zilkworm-eez-guest", root_c = "keccak:rootc";
   rb.ziskemu = "ziskemu";
@@ -43,8 +43,8 @@ int main(int argc, char** argv) {
   size_t max_message = 64u << 20;
   for (const char* f : {"--listen", "--oracle", "--backend", "--eez-input", "--ziskemu", "--elf", "--chain-config",
                         "--work-dir", "--l1-chain-id", "--registry", "--raw-vkey", "--proof-producer", "--mock-program-vk",
-                        "--mock-root-c", "--zisk-prove-cmd", "--zisk-prove-timeout-s", "--program-vk", "--tamper-file",
-                        "--prover-url", "--prover-program"}) {
+                        "--mock-root-c", "--zisk-prove-timeout-s", "--program-vk", "--tamper-file",
+                        "--prover-url"}) {
     const char* v = env(f);
     if (!v) continue;
     const std::string a = f;
@@ -66,8 +66,6 @@ int main(int argc, char** argv) {
     else if (a == "--zisk-prove-timeout-s") prove_timeout_s = static_cast<unsigned>(std::strtoul(v, nullptr, 10));
     else if (a == "--program-vk") prove_program_vk = v;
     else if (a == "--prover-url") prover_url = v;
-    else if (a == "--prover-program") prover_program = v;
-    else prove_cmd = v;
   }
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -93,11 +91,9 @@ int main(int argc, char** argv) {
     else if (a == "--proof-producer") producer = next();
     else if (a == "--mock-program-vk") program_vk = next();
     else if (a == "--mock-root-c") root_c = next();
-    else if (a == "--zisk-prove-cmd") prove_cmd = next();
     else if (a == "--zisk-prove-timeout-s") prove_timeout_s = static_cast<unsigned>(std::strtoul(next(), nullptr, 10));
     else if (a == "--program-vk") prove_program_vk = next();
     else if (a == "--prover-url") prover_url = next();
-    else if (a == "--prover-program") prover_program = next();
     else if (a == "--tamper-file") tamper_file = next();
     else return usage(), 2;
   }
@@ -142,8 +138,8 @@ int main(int argc, char** argv) {
       eez::Hash vk, rc;
       if (!parse(program_vk, &vk) || !parse(root_c, &rc)) return usage(), 2;
       rb.producer = eez::make_mock_producer(vk, rc);
-    } else if (producer == "zisk-gpu" || producer == "zisk-resident") {
-      if (producer == "zisk-gpu" ? prove_cmd.empty() : prover_url.empty() || prover_program.empty()) return usage(), 2;
+    } else if (producer == "zisk-resident") {
+      if (prover_url.empty()) return usage(), 2;
       std::optional<eez::Hash> vk;
       if (!prove_program_vk.empty()) {
         eez::Hash h;
@@ -151,14 +147,10 @@ int main(int argc, char** argv) {
         vk = h;
       }
       if (prove_timeout_s == 0) return usage(), 2;
-      if (producer == "zisk-gpu") {
-        rb.producer = eez::make_zisk_gpu_producer(prove_cmd, prove_timeout_s, vk);
-      } else {
-        rb.producer = eez::make_zisk_resident_producer(prover_url, prover_program, rb.elf, prove_timeout_s, vk);
-        if (!rb.producer) {
-          std::cerr << "--prover-url must be a loopback http://HOST:PORT and --elf readable\n";
-          return 2;
-        }
+      rb.producer = eez::make_zisk_resident_producer(prover_url, rb.elf, prove_timeout_s, vk);
+      if (!rb.producer) {
+        std::cerr << "--prover-url must be a loopback http://HOST:PORT and --elf readable\n";
+        return 2;
       }
     } else {
       return usage(), 2;

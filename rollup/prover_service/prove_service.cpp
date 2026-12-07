@@ -24,14 +24,14 @@
 #include <thread>
 #include <tuple>
 
-#include <evmone_precompiles/sha256.hpp>
 #include <nlohmann/json.hpp>
 
+#include "file_util.hpp"
 #include "gpu_pool.hpp"
 #include "hardware.hpp"
 #include "http.hpp"
-#include "leaf_executor.hpp"
-#include "leaf_input.hpp"
+#include "guest_executor.hpp"
+#include "guest_input.hpp"
 #include "parse_u64.hpp"
 #include "proof_store.hpp"
 #include "range_plan.hpp"
@@ -52,7 +52,7 @@ using Clock = std::chrono::system_clock;
 constexpr const char* kBackend = "zisk";
 constexpr size_t kLogTail = 4096;
 constexpr size_t kMaxJsonBody = 64 * 1024;
-constexpr const char* kFakeLeafFlag = "--fake-leaf-i-understand-this-proves-nothing";
+constexpr const char* kFakeGuestFlag = "--fake-guest-i-understand-this-proves-nothing";
 constexpr uint64_t kMaxWaitS = 30;
 // Half the HTTP handler threads.
 constexpr size_t kMaxLongPolls = 16;
@@ -61,53 +61,6 @@ constexpr uint64_t kMaxRangeSize = 10000;
 constexpr size_t kServerZstdRatio = 8;
 // zstd decode budget, in max bodies.
 constexpr uint64_t kZstdBudgetBodies = 2;
-
-std::string sha256_hex(std::string_view s) {
-    Bytes32 h;
-    evmone::crypto::sha256(reinterpret_cast<std::byte*>(h.data()), reinterpret_cast<const std::byte*>(s.data()), s.size());
-    return to_hex(h);
-}
-
-std::optional<std::string> read_file(const fs::path& p) {
-    std::ifstream in(p, std::ios::binary);
-    if (!in) return std::nullopt;
-    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-}
-
-std::atomic<unsigned> g_seq{0};
-
-Result<void> write_atomic(const fs::path& target, std::string_view bytes) {
-    std::error_code ec;
-    fs::create_directories(target.parent_path(), ec);
-    const fs::path tmp = target.string() + ".tmp." + std::to_string(getpid()) + "." + std::to_string(g_seq++);
-    auto bail = [&](const std::string& why) {
-        std::error_code rm;
-        fs::remove(tmp, rm);
-        return fail(why);
-    };
-    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0) return bail("cannot create " + tmp.string());
-    for (size_t done = 0; done < bytes.size();) {
-        const ssize_t n = ::write(fd, bytes.data() + done, bytes.size() - done);
-        if (n <= 0) {
-            ::close(fd);
-            return bail("cannot write " + tmp.string());
-        }
-        done += static_cast<size_t>(n);
-    }
-    if (::fsync(fd) != 0) {
-        ::close(fd);
-        return bail("cannot fsync " + tmp.string());
-    }
-    ::close(fd);
-    fs::rename(tmp, target, ec);
-    if (ec) return bail("cannot rename to " + target.string());
-    if (const int dfd = ::open(target.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); dfd >= 0) {
-        ::fsync(dfd);
-        ::close(dfd);
-    }
-    return {};
-}
 
 uint64_t now_ms() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count());
@@ -188,7 +141,6 @@ struct Job {
     std::string range;  // the range job that created it
     std::vector<std::string> members;  // batch: the block jobs it replaced
     std::string merged_into;           // block job proved inside a batch
-    std::string program;               // program jobs: the --program name
     std::string program_elf_sha;       // program jobs: the ELF the id covers
 };
 
@@ -206,7 +158,7 @@ json meta_json(const Job& j) {
               {"prover", j.prover}, {"real", is_real_tool(j.tool)}, {"resident", opt(j.resident)},
               {"endedAtMs", j.ended_ms == 0 ? json(nullptr) : json(j.ended_ms)}, {"serverUploadMs", opt(j.upload_ms)},
               {"uploadBytes", opt(j.upload_bytes)}, {"bodyBytes", opt(j.body_bytes)}, {"range", opt_str(j.range)}};
-    if (j.kind == "leaf") {
+    if (j.kind == "block") {
         m["firstBlock"] = j.from + 1;
         m["lastBlock"] = j.to;
         m["blocks"] = j.to - j.from;
@@ -218,7 +170,6 @@ json meta_json(const Job& j) {
         m["verifyError"] = opt_str(j.verify_error);
     }
     if (j.kind == "program") {
-        m["program"] = j.program;
         m["elfSha256"] = j.program_elf_sha;
     }
     return m;
@@ -245,7 +196,6 @@ std::optional<Job> job_from_meta(const json& m) {
         j.proof_sha256 = str("proofSha256");
         j.range = str("range");
         j.merged_into = str("mergedInto");
-        j.program = str("program");
         j.program_elf_sha = str("elfSha256");
         if (m.contains("members") && m["members"].is_array())
             for (const auto& x : m["members"])
@@ -268,7 +218,7 @@ std::optional<Job> job_from_meta(const json& m) {
         j.upload_ms = u64("serverUploadMs");
         j.upload_bytes = u64("uploadBytes");
         j.body_bytes = u64("bodyBytes");
-        const std::set<std::string> kinds = {"leaf", "fold", "wrap", "verify", "program"};
+        const std::set<std::string> kinds = {"block", "fold", "wrap", "verify", "program"};
         const std::set<std::string> states = {"queued", "running", "done", "failed", "merged"};
         if (!is_job_id(j.id) || !kinds.contains(j.kind) || !states.contains(j.state)) return std::nullopt;
         for (const auto& in : j.inputs)
@@ -280,7 +230,7 @@ std::optional<Job> job_from_meta(const json& m) {
 }
 
 Stage stage_of_kind(const std::string& kind) {
-    return kind == "leaf" ? Stage::leaf : kind == "fold" ? Stage::fold : Stage::wrap;
+    return kind == "block" ? Stage::block : kind == "fold" ? Stage::fold : Stage::wrap;
 }
 
 std::string stage_of_command(const std::vector<std::string>& argv) {
@@ -314,7 +264,7 @@ struct Options {
     fs::path keys_json;
     size_t max_body = 512ull << 20;
     BackendConfig base;
-    ExternalCommandOptions leaf;
+    ExternalCommandOptions guest;
     size_t range_retain = 64;
     uint64_t range_retain_bytes = 50ull << 30;
     uint64_t range_client_ttl_s = 1800;
@@ -324,8 +274,7 @@ struct Options {
     uint64_t batch_steps = 0;  // 0: no step budget
     size_t batch_min = 1;      // adaptive: queued blocks before a batch starts
     GpuPoolOptions pool;  // lock_dir set: cards shared with other processes
-    std::string stage_leaf_elf = "auto";  // auto: with a real ZisK tool
-    std::map<std::string, fs::path> programs;  // --program NAME=ELF
+    std::string stage_guest_elf = "auto";  // auto: with a real ZisK tool
 };
 
 struct Outcome {
@@ -421,7 +370,7 @@ private:
     };
     // Replaces `first` and the queued blocks of its range that follow it by one block proof job.
     std::optional<Batched> batch_locked(const Job& first);
-    Result<void> init_prover(Prover& p, const std::string& leaf_fp);
+    Result<void> init_prover(Prover& p, const std::string& block_fp);
     bool stale(const Job& j) const;
     void set_stage(const std::string& id, const std::string& stage);
     void add_stage_ms(const std::string& id, const std::string& name, uint64_t ms);
@@ -437,7 +386,7 @@ private:
     HttpResponse submit(const std::string& kind, const json& params, const std::string& body, uint64_t chain_id,
                         uint64_t from, uint64_t to, std::vector<std::string> inputs, const std::string& prover,
                         std::optional<Upload> upload = std::nullopt);
-    HttpResponse post_leaf(const HttpRequest& r);
+    HttpResponse post_block(const HttpRequest& r);
     HttpResponse post_fold(const HttpRequest& r);
     HttpResponse post_wrap(const HttpRequest& r);
     HttpResponse post_verify(const HttpRequest& r);
@@ -464,12 +413,12 @@ private:
         std::optional<uint64_t> steps;
         uint64_t ms = 0;
     };
-    // Caller holds leaf_mu_.
-    Result<PreExec> execute_leaf(const Job& j);
-    Result<void> stage_leaf_inputs(const Job& j, const Stream& stream);
+    // Caller holds block_mu_.
+    Result<PreExec> execute_guest(const Job& j);
+    Result<void> stage_block_inputs(const Job& j, const Stream& stream);
     // Writes the batch's framed input from its members' bodies.
     Result<void> frame_batch(const Job& j);
-    // Batch stream from the members' pre-executed streams; caller holds leaf_mu_.
+    // Batch stream from the members' pre-executed streams; caller holds block_mu_.
     std::optional<PreExec> batch_pre_executed(const Job& j);
     void pre_execute_loop();
 
@@ -544,12 +493,11 @@ private:
     Options o_;
     std::map<std::string, Prover> provers_;
     std::string tool_, zisk_line_, elf_sha_, hardware_id_, fingerprint_;  // the zisk prover's
-    std::map<std::string, std::string> program_sha_;  // --program name to ELF sha256
     json allow_list_elf_ = nullptr;
     json hardware_;
-    std::unique_ptr<ExternalCommandLeafExecutor> leaf_;
-    std::mutex leaf_mu_;  // executor tracks one process group
-    std::atomic<int> exec_waiters_{0};  // workers waiting for leaf_mu_
+    std::unique_ptr<ExternalCommandGuestExecutor> guest_;
+    std::mutex block_mu_;  // executor tracks one process group
+    std::atomic<int> exec_waiters_{0};  // workers waiting for block_mu_
     std::mutex mu_;
     std::condition_variable cv_;
     std::condition_variable changed_;  // any save(); long polls wait on it
@@ -572,7 +520,7 @@ private:
     std::condition_variable verify_cv_;
     std::map<std::string, Snapshot> range_pending_;
     std::set<std::string> pre_tried_;      // mu_
-    std::map<std::string, PreExec> pre_;   // leaf_mu_
+    std::map<std::string, PreExec> pre_;   // block_mu_
     std::thread pre_exec_;
     std::vector<std::thread> verifiers_;
 };
@@ -591,7 +539,7 @@ bool Service::stale(const Job& j) const {
     return j.kind != "verify" && is_real_tool(p->second.tool) && !is_real_tool(j.tool);
 }
 
-Result<void> Service::init_prover(Prover& p, const std::string& leaf_fp) {
+Result<void> Service::init_prover(Prover& p, const std::string& block_fp) {
     BackendConfig c = o_.base;
     c.work_dir = o_.jobs_dir / ".server" / p.spec.name;
     c.gpu = o_.base.gpu || !p.spec.gpus.empty();
@@ -599,7 +547,7 @@ Result<void> Service::init_prover(Prover& p, const std::string& leaf_fp) {
         auto id = airbender_identity(c);
         if (!id) return fail("prover airbender: " + id.error().message);
         p.tool = id->tool;
-        p.fingerprint = sha256_hex("prover:airbender\ntool:" + p.tool + "\nguest:" + id->guest_sha256 + "\nvk:" + id->vk_sha256 + "\n" + leaf_fp);
+        p.fingerprint = sha256_hex("prover:airbender\ntool:" + p.tool + "\nguest:" + id->guest_sha256 + "\nvk:" + id->vk_sha256 + "\n" + block_fp);
         p.cfg = c;
         p.keys = {{"airbenderVkSha256", id->vk_sha256}};
         p.elf_sha = id->guest_sha256;
@@ -608,9 +556,9 @@ Result<void> Service::init_prover(Prover& p, const std::string& leaf_fp) {
     auto be = make_zisk_backend(c);
     if (!be) return std::unexpected(be.error());
     p.tool = std::string((*be)->tool());
-    const std::string& mode = o_.stage_leaf_elf;
+    const std::string& mode = o_.stage_guest_elf;
     if (!o_.base.aggregation_toml.empty() && (mode == "on" || (mode == "auto" && is_real_tool(p.tool)))) {
-        auto st = stage_allow_list_elf(o_.base.aggregation_toml, o_.base.leaf_elf, c.work_dir / "allow-list");
+        auto st = stage_allow_list_elf(o_.base.aggregation_toml, o_.base.guest_elf, c.work_dir / "allow-list");
         if (!st) return std::unexpected(st.error());
         if (!st->program.empty()) {
             allow_list_elf_ = {{"program", st->program}, {"path", st->path.string()}, {"sha256", st->sha256}, {"staged", st->staged}};
@@ -622,7 +570,7 @@ Result<void> Service::init_prover(Prover& p, const std::string& leaf_fp) {
         auto t = read_file(ver);
         p.zisk_line = t ? t->substr(0, t->find('\n')) : "";
     }
-    std::string fp = "vk:" + to_hex(o_.base.leaf_program_vk) + ":" + to_hex(o_.base.root_c) + ":" + to_hex(o_.base.recurser_vk);
+    std::string fp = "vk:" + to_hex(o_.base.program_vk) + ":" + to_hex(o_.base.root_c) + ":" + to_hex(o_.base.recurser_vk);
     if (!o_.keys_json.empty()) {
         auto k = read_file(o_.keys_json);
         if (!k) return fail("cannot read --keys-json " + o_.keys_json.string());
@@ -636,10 +584,10 @@ Result<void> Service::init_prover(Prover& p, const std::string& leaf_fp) {
     if (!o_.base.aggregation_toml.empty())
         if (auto t = read_file(o_.base.aggregation_toml)) toml_sha = sha256_hex(*t);
     fp += "\npk:" + o_.base.proving_key.string() + "\nsnark:" + o_.base.proving_key_snark.string() + "\ntoml:" + toml_sha +
-          "\nzisk:" + p.zisk_line + "\nexpected:" + expected_zisk_version(o_.base) + "\n" + leaf_fp;
+          "\nzisk:" + p.zisk_line + "\nexpected:" + expected_zisk_version(o_.base) + "\n" + block_fp;
     p.fingerprint = sha256_hex(fp);
     p.cfg = c;
-    p.keys = {{"leafProgramVK", to_hex(o_.base.leaf_program_vk)}, {"leafRootC", to_hex(o_.base.root_c)},
+    p.keys = {{"programVK", to_hex(o_.base.program_vk)}, {"rootC", to_hex(o_.base.root_c)},
               {"recurserVK", to_hex(o_.base.recurser_vk)}};
     p.elf_sha = elf_sha_;
     return {};
@@ -652,21 +600,16 @@ Result<void> Service::init() {
     if (ec) return fail("cannot create " + o_.jobs_dir.string() + ": " + ec.message());
     const bool zisk_served = std::any_of(o_.provers.begin(), o_.provers.end(), [](const ProverSpec& s) { return s.name == "zisk"; });
     if (zisk_served) {
-        auto elf = read_file(o_.base.leaf_elf);
-        if (!elf) return fail("cannot read --leaf-elf " + o_.base.leaf_elf.string());
+        auto elf = read_file(o_.base.guest_elf);
+        if (!elf) return fail("cannot read --guest-elf " + o_.base.guest_elf.string());
         elf_sha_ = sha256_hex(*elf);
-        for (const auto& [name, path] : o_.programs) {
-            auto pe = read_file(path);
-            if (!pe) return fail("cannot read --program " + name + " ELF " + path.string());
-            program_sha_[name] = sha256_hex(*pe);
-        }
     }
-    std::string leaf_fp = "leafTag:" + o_.leaf.leaf_tag;
-    for (const auto& a : o_.leaf.argv) leaf_fp += "\nleafArg:" + a;
+    std::string block_fp = "guestTag:" + o_.guest.guest_tag;
+    for (const auto& a : o_.guest.argv) block_fp += "\nguestArg:" + a;
     for (const auto& spec : o_.provers) {
         Prover p;
         p.spec = spec;
-        if (auto r = init_prover(p, leaf_fp); !r) return r;
+        if (auto r = init_prover(p, block_fp); !r) return r;
         provers_[spec.name] = std::move(p);
     }
     if (const auto z = provers_.find("zisk"); z != provers_.end()) {
@@ -676,7 +619,7 @@ Result<void> Service::init() {
     }
     hardware_ = probe_hardware(o_.jobs_dir / ".server" / "hardware", tool_);
     hardware_id_ = hardware_id(hardware_);
-    leaf_ = std::make_unique<ExternalCommandLeafExecutor>(o_.leaf);
+    guest_ = std::make_unique<ExternalCommandGuestExecutor>(o_.guest);
 
     for (fs::directory_iterator it(o_.jobs_dir, ec), end; !ec && it != end; it.increment(ec)) {
         const std::string name = it->path().filename().string();
@@ -839,9 +782,9 @@ void Service::set_stage(const std::string& id, const std::string& stage) {
     if (!stage.empty()) save(j);
 }
 
-// Caller holds mu_. Ready folds go before leaves.
+// Caller holds mu_. Ready folds go before block proofs.
 std::optional<uint64_t> Service::pick_locked(const std::string& prover) {
-    std::optional<uint64_t> pick, first_leaf;
+    std::optional<uint64_t> pick, first_block;
     for (auto it = queue_.begin(); it != queue_.end() && !pick;) {
         Job& j = jobs_.at(it->second);
         if (j.prover != prover) {
@@ -864,14 +807,14 @@ std::optional<uint64_t> Service::pick_locked(const std::string& prover) {
             it = queue_.erase(it);
             continue;
         }
-        if (ready && j.kind == "leaf" && !j.range.empty() && !o_.batch_adaptive && j.members.empty() && !range_all_put(j.range))
+        if (ready && j.kind == "block" && !j.range.empty() && !o_.batch_adaptive && j.members.empty() && !range_all_put(j.range))
             ready = false;
-        if (ready && j.kind == "leaf" && o_.batch_adaptive && o_.batch_min > 1 && !batch_min_ready(j)) ready = false;
-        if (ready && j.kind != "leaf") pick = it->first;
-        else if (ready && !first_leaf) first_leaf = it->first;
+        if (ready && j.kind == "block" && o_.batch_adaptive && o_.batch_min > 1 && !batch_min_ready(j)) ready = false;
+        if (ready && j.kind != "block") pick = it->first;
+        else if (ready && !first_block) first_block = it->first;
         ++it;
     }
-    return pick ? pick : first_leaf;
+    return pick ? pick : first_block;
 }
 
 bool Service::batch_min_ready(const Job& j) const {
@@ -885,7 +828,7 @@ bool Service::batch_min_ready(const Job& j) const {
         const auto it = jobs_.find(rg.blocks[i].job);
         if (it == jobs_.end()) return "missing";
         const Job& m = it->second;
-        if (m.state == "queued" && m.kind == "leaf" && m.members.empty()) return "queued";
+        if (m.state == "queued" && m.kind == "block" && m.members.empty()) return "queued";
         return m.state;
     };
     if (j.to < rg.first || j.to >= rg.first + rg.size) return true;
@@ -915,7 +858,7 @@ bool Service::range_all_put(const std::string& id) const {
 }
 
 std::optional<Service::Batched> Service::batch_locked(const Job& first) {
-    if (first.kind != "leaf" || first.range.empty() || first.prover != "zisk" || o_.max_blocks < 2 || !first.members.empty())
+    if (first.kind != "block" || first.range.empty() || first.prover != "zisk" || o_.max_blocks < 2 || !first.members.empty())
         return std::nullopt;
     const auto rit = ranges_.find(first.range);
     if (rit == ranges_.end() || rit->second.state == "failed" || rit->second.state == "dropped") return std::nullopt;
@@ -931,7 +874,7 @@ std::optional<Service::Batched> Service::batch_locked(const Job& first) {
         Job& m = it->second;
         const auto users = job_ranges_.find(m.id);
         if (users != job_ranges_.end() && (users->second.size() != 1 || !users->second.contains(rg.id))) return nullptr;
-        return m.kind == "leaf" && m.state == "queued" && m.range == rg.id && m.prover == first.prover && m.members.empty() ? &m : nullptr;
+        return m.kind == "block" && m.state == "queued" && m.range == rg.id && m.prover == first.prover && m.members.empty() ? &m : nullptr;
     };
     size_t at = first.to - rg.first;
     while (at > 0 && mergeable(at - 1) != nullptr) --at;
@@ -953,7 +896,7 @@ std::optional<Service::Batched> Service::batch_locked(const Job& first) {
         ids += m->id;
         members.push_back(m->id);
     }
-    const std::string id = job_id("leaf", params, ids);
+    const std::string id = job_id("block", params, ids);
     bool reused = false;
     if (const auto old = jobs_.find(id); old != jobs_.end()) {
         if (old->second.state == "done" && !stale(old->second)) reused = true;
@@ -963,7 +906,7 @@ std::optional<Service::Batched> Service::batch_locked(const Job& first) {
     if (!reused) {
         Job b;
         b.id = id;
-        b.kind = "leaf";
+        b.kind = "block";
         b.chain_id = rg.chain_id;
         b.from = lo - 1;
         b.to = hi;
@@ -1081,7 +1024,7 @@ void Service::worker(const std::string& prover) {
         try {
             if (r && job.kind != "verify") {
                 const fs::path pf = served_proof(r->art, job.kind);
-                auto bytes = pf.empty() ? std::nullopt : read_file(pf);
+                auto bytes = pf.empty() ? Result<std::string>(fail("")) : read_file(pf);
                 if (bytes) r->proof_sha256 = sha256_hex(*bytes);
                 else r = fail("cannot read the proof file of job " + job.id);
             }
@@ -1138,46 +1081,46 @@ Result<ProofArtifact> Service::load_artifact(const Job& j) const {
     return store.load(j.prover == "zisk" ? kBackend : j.prover, stage_of_kind(j.kind), j.from, j.to);
 }
 
-Result<Service::PreExec> Service::execute_leaf(const Job& j) {
+Result<Service::PreExec> Service::execute_guest(const Job& j) {
     const fs::path d = dir(j.id);
     const fs::path work = d / "work";
     std::error_code ec;
     fs::create_directories(work, ec);
-    LeafJob lj;
+    GuestRun lj;
     lj.mfbd = d / "input.mfbd";
     lj.witness_json = d / "witness.json";
-    lj.out = work / "leaf.stream";
+    lj.out = work / "block.stream";
     lj.chain_id = j.chain_id;
     PreExec p;
     lj.steps = &p.steps;
     const auto t0 = std::chrono::steady_clock::now();
-    auto stream = leaf_->run(lj);
+    auto stream = guest_->run(lj);
     p.ms = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
     if (!stream) {
         const std::string m = std::string(to_string(stream.error().kind)) + ": " + stream.error().message;
         if (auto r = write_atomic(d / "log" / "execute.log", m + "\n" + stream.error().stderr_tail); !r)
             std::cerr << "z6m_prove_server: " << r.error().message << std::endl;
-        return fail("leaf executor " + m);
+        return fail("guest executor " + m);
     }
     auto range = decode(*stream, j.chain_id);
-    if (!range) return fail("leaf stream does not decode: " + std::string(to_string(range.error())));
+    if (!range) return fail("block stream does not decode: " + std::string(to_string(range.error())));
     if (range->terminal.number != j.to || range->anchor.number != j.from) {
         if (j.to - j.from == 1)
-            return fail("leaf stream describes block " + std::to_string(range->terminal.number) + ", not " + std::to_string(j.to));
-        return fail("leaf stream describes blocks " + std::to_string(range->anchor.number + 1) + ".." +
+            return fail("block stream describes block " + std::to_string(range->terminal.number) + ", not " + std::to_string(j.to));
+        return fail("block stream describes blocks " + std::to_string(range->anchor.number + 1) + ".." +
                     std::to_string(range->terminal.number) + ", not " + std::to_string(j.from + 1) + ".." + std::to_string(j.to));
     }
     std::copy(stream->begin(), stream->end(), p.stream.begin());
-    if (auto r = stage_leaf_inputs(j, p.stream); !r) return std::unexpected(r.error());
+    if (auto r = stage_block_inputs(j, p.stream); !r) return std::unexpected(r.error());
     return p;
 }
 
-Result<void> Service::stage_leaf_inputs(const Job& j, const Stream& stream) {
+Result<void> Service::stage_block_inputs(const Job& j, const Stream& stream) {
     const fs::path d = dir(j.id);
     const fs::path work = d / "work";
     std::error_code ec;
     fs::create_directories(work, ec);
-    if (auto r = write_atomic(work / "leaf.slots", to_hex(stream) + "\n"); !r) return std::unexpected(r.error());
+    if (auto r = write_atomic(work / "block.slots", to_hex(stream) + "\n"); !r) return std::unexpected(r.error());
     auto mfbd = read_file(d / "input.mfbd");
     if (!mfbd) return fail("cannot read " + (d / "input.mfbd").string());
     if (auto r = write_atomic(d / "zisk.input", frame_zisk_input(*mfbd)); !r) return std::unexpected(r.error());
@@ -1230,7 +1173,7 @@ std::optional<Service::PreExec> Service::batch_pre_executed(const Job& j) {
     out.stream = to_stream(acc);
     auto range = decode(out.stream, j.chain_id);
     if (!range || range->anchor.number != j.from || range->terminal.number != j.to) return std::nullopt;
-    if (!stage_leaf_inputs(j, out.stream)) return std::nullopt;
+    if (!stage_block_inputs(j, out.stream)) return std::nullopt;
     return out;
 }
 
@@ -1244,7 +1187,7 @@ void Service::pre_execute_loop() {
                 if (stopping()) return;
                 for (const auto& [seq, id] : queue_) {
                     const Job& j = jobs_.at(id);
-                    if (j.kind == "leaf" && !j.range.empty() && !pre_tried_.contains(id)) {
+                    if (j.kind == "block" && !j.range.empty() && !pre_tried_.contains(id)) {
                         pick = id;
                         break;
                     }
@@ -1256,7 +1199,7 @@ void Service::pre_execute_loop() {
         }
         // A worker waiting to prove goes first.
         while (exec_waiters_.load() > 0 && !stopping()) std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        std::lock_guard leaf_lock(leaf_mu_);
+        std::lock_guard block_lock(block_mu_);
         {
             std::lock_guard lock(mu_);
             const auto it = jobs_.find(job.id);
@@ -1264,7 +1207,7 @@ void Service::pre_execute_loop() {
         }
         if (stopping()) return;
         try {
-            if (auto r = execute_leaf(job)) {
+            if (auto r = execute_guest(job)) {
                 pre_[job.id] = *r;
                 std::lock_guard lock(mu_);
                 if (const auto it = jobs_.find(job.id); it != jobs_.end() && it->second.state == "queued") it->second.steps = r->steps;
@@ -1283,12 +1226,8 @@ Result<Outcome> Service::run_job(const Job& j, std::optional<int> gpu, const std
     ProofStore store(d / "out", j.chain_id);
     Outcome out;
     if (j.kind == "program") {
-        const auto it = o_.programs.find(j.program);
-        if (it == o_.programs.end()) return fail("program '" + j.program + "' is not served after the restart");
-        const auto now = program_sha_.find(j.program);
-        if (j.program_elf_sha.empty() || now == program_sha_.end() || now->second != j.program_elf_sha)
-            return fail("program '" + j.program + "' ELF differs from the one this job was submitted for");
-        auto pp = prove_program(cfg, it->second, d / "input.zin", cfg.work_dir);
+        if (j.program_elf_sha != elf_sha_) return fail("the guest program ELF differs from the one this job was submitted for");
+        auto pp = prove_program(cfg, d / "input.zin", cfg.work_dir);
         if (!pp) return std::unexpected(pp.error());
         fs::create_directories(d / "out", ec);
         const fs::path snark = d / "out" / "program.snark";
@@ -1296,7 +1235,6 @@ Result<Outcome> Service::run_job(const Job& j, std::optional<int> gpu, const std
         if (ec) return fail("cannot move the SNARK proof: " + ec.message());
         const auto size = fs::file_size(snark, ec);
         const json m = {{"kind", "program"},
-                        {"program", j.program},
                         {"prover", "zisk"},
                         {"programVk", to_hex(pp->program_vk)},
                         {"rootC", to_hex(pp->root_c)},
@@ -1320,14 +1258,14 @@ Result<Outcome> Service::run_job(const Job& j, std::optional<int> gpu, const std
         out.steps = pp->steps;
         return out;
     }
-    if (j.kind == "leaf") {
+    if (j.kind == "block") {
         Result<PreExec> ex = fail("unset");
         if (!j.members.empty())
             if (auto f = frame_batch(j); !f) return std::unexpected(f.error());
         {
             const auto w0 = std::chrono::steady_clock::now();
             ++exec_waiters_;
-            std::lock_guard lock(leaf_mu_);
+            std::lock_guard lock(block_mu_);
             --exec_waiters_;
             add_stage_ms(j.id, "executeWait",
                          static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1343,23 +1281,23 @@ Result<Outcome> Service::run_job(const Job& j, std::optional<int> gpu, const std
                 add_stage_ms(j.id, "preExecute", ex->ms);
             } else {
                 set_stage(j.id, "execute");
-                ex = execute_leaf(j);
+                ex = execute_guest(j);
             }
         }
         if (!ex) return std::unexpected(ex.error());
-        const fs::path slots = cfg.work_dir / "leaf.slots";
+        const fs::path slots = cfg.work_dir / "block.slots";
         set_stage(j.id, "prove");
         auto be = make_backend(j.prover, cfg);
         if (!be) return std::unexpected(be.error());
-        LeafInput li;
+        BlockInput li;
         li.block_number = j.to;
         li.slots_file = slots;
         li.input = d / "zisk.input";
         li.mfbd = d / "input.mfbd";
-        auto proved = (*be)->prove_leaf(li);
+        auto proved = (*be)->prove_block(li);
         if (!proved) return std::unexpected(proved.error());
-        if (proved->publics != ex->stream) return fail("backend returned publics that differ from the leaf stream");
-        if (j.prover == "airbender" && o_.leaf.leaf_tag == "fake" && proved->tool.find("fake") == std::string::npos)
+        if (proved->publics != ex->stream) return fail("backend returned publics that differ from the block stream");
+        if (j.prover == "airbender" && o_.guest.guest_tag == "fake" && proved->tool.find("fake") == std::string::npos)
             proved->tool += " fake";
         auto saved = store.save(*proved);
         if (!saved) return std::unexpected(saved.error());
@@ -1474,7 +1412,7 @@ HttpResponse Service::health() {
                            {"gpus", p.spec.gpus},
                            {"keysFingerprint", p.fingerprint},
                            {"keys", p.keys},
-                           {"leafElfSha256", p.elf_sha.empty() ? json(nullptr) : json(p.elf_sha)},
+                           {"guestElfSha256", p.elf_sha.empty() ? json(nullptr) : json(p.elf_sha)},
                            {"queue", {{"queued", per[n].first}, {"running", per[n].second}}},
                            {"residentConfigured", !p.residents.empty() || !p.airbender_on.empty()},
                            {"residentDisabled", disabled},
@@ -1485,9 +1423,6 @@ HttpResponse Service::health() {
                            {"gpuPool", p.pool ? p.pool->stats() : json(nullptr)}});
         if (p.pool && pool.is_null()) pool = p.pool->stats();
     }
-    json programs = json::array();
-    for (const auto& [name, sha] : program_sha_)
-        programs.push_back({{"name", name}, {"elfSha256", sha}, {"elf", o_.programs.at(name).string()}});
     const std::string detected = version_token(zisk_line_);
     json h = {{"zisk", detected},
               {"ziskVersionLine", zisk_line_},
@@ -1498,12 +1433,11 @@ HttpResponse Service::health() {
               {"provers", provers},
               {"queue", {{"queued", queued}, {"running", running}}},
               {"keys",
-               {{"leafProgramVK", to_hex(o_.base.leaf_program_vk)},
-                {"leafRootC", to_hex(o_.base.root_c)},
+               {{"programVK", to_hex(o_.base.program_vk)},
+                {"rootC", to_hex(o_.base.root_c)},
                 {"recurserVK", to_hex(o_.base.recurser_vk)}}},
               {"keysFingerprint", fingerprint_},
-              {"leafElfSha256", elf_sha_},
-              {"programs", programs},
+              {"guestElfSha256", elf_sha_},
               {"allowListElf", allow_list_elf_},
               {"provingKey", opt_str(o_.base.proving_key.string())},
               {"provingKeySnark", opt_str(o_.base.proving_key_snark.string())},
@@ -1614,14 +1548,13 @@ Service::Submitted Service::submit_job(const std::string& kind, const json& para
             return {id, jobs_.at(id).state, ""};
         }
     }
-    if (kind == "leaf")
+    if (kind == "block")
         if (auto r = write_atomic(dir(id) / "input.mfbd", body); !r) return {id, "", r.error().message};
     if (kind == "program")
         if (auto r = write_atomic(dir(id) / "input.zin", body); !r) return {id, "", r.error().message};
     std::lock_guard lock(mu_);
     create_locked(id, kind, chain_id, from, to, std::move(inputs), prover, upload, body.size(), range);
-    if (Job& j = jobs_.at(id); kind == "program" && j.program.empty()) {
-        j.program = params.value("name", "");
+    if (Job& j = jobs_.at(id); kind == "program" && j.program_elf_sha.empty()) {
         j.program_elf_sha = params.value("elfSha256", "");
         save(j);
     }
@@ -1636,8 +1569,8 @@ HttpResponse Service::submit(const std::string& kind, const json& params, const 
     return reply(s.state == "done" ? 200 : 202, {{"jobId", s.id}, {"state", s.state}});
 }
 
-HttpResponse Service::post_leaf(const HttpRequest& r) {
-    if (!media_type_is(r, "application/octet-stream")) return error(415, "/v1/leaf needs Content-Type: application/octet-stream");
+HttpResponse Service::post_block(const HttpRequest& r) {
+    if (!media_type_is(r, "application/octet-stream")) return error(415, "/v1/block needs Content-Type: application/octet-stream");
     auto q = [&](const char* k) { return r.query.contains(k) ? r.query.at(k) : std::string(); };
     uint64_t chain = 0, block = 0;
     if (!parse_u64(q("chainId"), chain) || (chain != kChiadoChainId && chain != 100))
@@ -1655,7 +1588,7 @@ HttpResponse Service::post_leaf(const HttpRequest& r) {
     const auto pit = provers_.find(prover);
     if (pit == provers_.end()) return error(400, "prover '" + prover + "' is not served here (see /v1/health provers)");
     const std::string& want_elf = prover == "zisk" ? elf_sha_ : pit->second.elf_sha;
-    if (sha != want_elf) return error(400, "elfSha256 " + sha + " differs from the server's " + (prover == "zisk" ? "leaf ELF " : prover + " guest ") + want_elf);
+    if (sha != want_elf) return error(400, "elfSha256 " + sha + " differs from the server's " + (prover == "zisk" ? "guest ELF " : prover + " guest ") + want_elf);
     std::string enc = r.headers.contains("content-encoding") ? lower(r.headers.at("content-encoding")) : "";
     if (enc == "identity") enc.clear();
     std::string decoded;
@@ -1692,7 +1625,7 @@ HttpResponse Service::post_leaf(const HttpRequest& r) {
             return error(400, "body holds " + std::to_string(bundles) + " bundles, first.." + std::to_string(block) + " is " + std::to_string(span) + " blocks");
         params["first"] = first;
     }
-    return submit("leaf", params, body, chain, first - 1, block, {}, prover, Upload{r.body_ms, r.body.size()});
+    return submit("block", params, body, chain, first - 1, block, {}, prover, Upload{r.body_ms, r.body.size()});
 }
 
 Result<json> Service::body_json(const HttpRequest& r) const {
@@ -1711,7 +1644,7 @@ HttpResponse Service::post_fold(const HttpRequest& r) {
     const auto ja = find_job(a), jb = find_job(c);
     if (!ja || !jb) return error(400, "fold inputs must be jobs on this server");
     for (const Job* j : {&*ja, &*jb})
-        if (j->kind != "leaf" && j->kind != "fold") return error(400, "fold inputs must be leaf or fold jobs");
+        if (j->kind != "block" && j->kind != "fold") return error(400, "fold inputs must be block or fold jobs");
     if (ja->chain_id != jb->chain_id) return error(400, "fold inputs belong to different chains");
     if (ja->prover != jb->prover) return error(400, "fold inputs come from different provers");
     if (!provers_.contains(ja->prover)) return error(400, "prover '" + ja->prover + "' of job " + a + " is not served here");
@@ -1729,7 +1662,7 @@ HttpResponse Service::post_wrap(const HttpRequest& r) {
     const std::string id = (*b)["job"];
     const auto in = find_job(id);
     if (!in) return error(400, "wrap input must be a job on this server");
-    if (in->kind != "leaf" && in->kind != "fold") return error(400, "wrap input must be a leaf or fold job");
+    if (in->kind != "block" && in->kind != "fold") return error(400, "wrap input must be a block or fold job");
     if (!provers_.contains(in->prover)) return error(400, "prover '" + in->prover + "' of job " + id + " is not served here");
     return submit("wrap", {{"job", id}, {"prover", in->prover}}, id, in->chain_id, in->from, in->to, {id}, in->prover);
 }
@@ -1741,8 +1674,8 @@ HttpResponse Service::post_verify(const HttpRequest& r) {
     const std::string id = (*b)["job"];
     const auto in = find_job(id);
     if (!in) return error(404, "no such job");
-    if (in->kind != "leaf" && in->kind != "fold" && in->kind != "wrap")
-        return error(400, "verify input must be a leaf, fold or wrap job");
+    if (in->kind != "block" && in->kind != "fold" && in->kind != "wrap")
+        return error(400, "verify input must be a block, fold or wrap job");
     const auto p = provers_.find(in->prover);
     if (p == provers_.end()) return error(400, "prover '" + in->prover + "' of job " + id + " is not served here");
     return submit("verify", {{"job", id}, {"keys", p->second.fingerprint}, {"prover", in->prover}}, id, in->chain_id, in->from,
@@ -1752,14 +1685,11 @@ HttpResponse Service::post_verify(const HttpRequest& r) {
 HttpResponse Service::post_program(const HttpRequest& r) {
     if (!media_type_is(r, "application/octet-stream")) return error(415, "/v1/program needs Content-Type: application/octet-stream");
     if (!provers_.contains("zisk")) return error(400, "program jobs need --prover zisk");
-    const std::string name = r.query.contains("name") ? r.query.at("name") : "";
-    const auto it = program_sha_.find(name);
-    if (it == program_sha_.end()) return error(400, "program '" + name + "' is not served here (see /v1/health programs)");
     std::string sha = lower(r.query.contains("elfSha256") ? r.query.at("elfSha256") : "");
     if (!sha.starts_with("0x")) sha = "0x" + sha;
-    if (sha != it->second) return error(400, "elfSha256 " + sha + " differs from the server's " + name + " ELF " + it->second);
+    if (sha != elf_sha_) return error(400, "elfSha256 " + sha + " differs from the server's guest program ELF " + elf_sha_);
     if (r.body.empty()) return error(400, "body is empty; send the ZisK stdin file");
-    const json params = {{"elfSha256", sha}, {"name", name}, {"prover", "zisk"}};
+    const json params = {{"elfSha256", sha}, {"prover", "zisk"}};
     return submit("program", params, r.body, 0, 0, 0, {}, "zisk", Upload{r.body_ms, r.body.size()});
 }
 
@@ -2129,7 +2059,7 @@ bool Service::advance_range_once(Range& r) {
         if (publics.empty()) {
             const Job& j = jobs_.at(job);
             const ProofStore store(dir(j.id) / "out", j.chain_id);
-            auto text = read_file(store.manifest_path(j.prover == "zisk" ? kBackend : j.prover, Stage::leaf, j.from, j.to));
+            auto text = read_file(store.manifest_path(j.prover == "zisk" ? kBackend : j.prover, Stage::block, j.from, j.to));
             auto m = text ? json::parse(*text, nullptr, false) : json();
             auto pub = m.is_object() && m.contains("publics") && m["publics"].is_string() ? from_hex(m["publics"].get<std::string>())
                                                                                          : std::nullopt;
@@ -2265,7 +2195,7 @@ json Service::job_brief(const Job& j) const {
               {"stageMs", j.stage_ms},   {"error", opt_str(j.error)}, {"from", j.from},
               {"to", j.to},              {"endedAtMs", j.ended_ms == 0 ? json(nullptr) : json(j.ended_ms)},
               {"startedAt", opt_str(j.started_at)}, {"endedAt", opt_str(j.ended_at)}};
-    if (j.kind == "leaf") {
+    if (j.kind == "block") {
         b["serverUploadMs"] = opt(j.upload_ms);
         b["uploadBytes"] = opt(j.upload_bytes);
         b["bodyBytes"] = opt(j.body_bytes);
@@ -2392,7 +2322,7 @@ HttpResponse Service::post_range(const HttpRequest& r) {
     if (prover == "airbender") return error(400, "airbender produces block proofs only: no range jobs");
     std::string sha = lower(str("elfSha256"));
     if (!sha.starts_with("0x")) sha = "0x" + sha;
-    if (sha != elf_sha_) return error(400, "elfSha256 " + sha + " differs from the server's leaf ELF " + elf_sha_);
+    if (sha != elf_sha_) return error(400, "elfSha256 " + sha + " differs from the server's guest ELF " + elf_sha_);
     const auto p = provers_.find(prover);
     if (p == provers_.end()) return error(400, "prover '" + prover + "' is not served here (see /v1/health provers)");
     const std::string keys = str("keysFingerprint");
@@ -2462,7 +2392,7 @@ HttpResponse Service::put_range_block(const HttpRequest& r, const std::string& i
     std::string enc = r.headers.contains("content-encoding") ? lower(r.headers.at("content-encoding")) : "";
     if (enc == "identity") enc.clear();
     std::string decoded;
-    // Same caps and decode budget as /v1/leaf.
+    // Same caps and decode budget as /v1/block.
     struct Held {
         std::atomic<uint64_t>* n = nullptr;
         uint64_t v = 0;
@@ -2488,7 +2418,7 @@ HttpResponse Service::put_range_block(const HttpRequest& r, const std::string& i
     const std::string& body = enc.empty() ? r.body : decoded;
     if (body.size() < 16 || body.compare(0, 4, "MFBD") != 0) return error(400, "body is not an MFBD witness bundle");
     const json params = {{"block", n}, {"chainId", snap.chain_id}, {"elfSha256", snap.elf_sha}, {"prover", snap.prover}};
-    const Submitted sub = submit_job("leaf", params, body, snap.chain_id, n - 1, n, {}, snap.prover, Upload{r.body_ms, r.body.size()}, id);
+    const Submitted sub = submit_job("block", params, body, snap.chain_id, n - 1, n, {}, snap.prover, Upload{r.body_ms, r.body.size()}, id);
     if (!sub.error.empty()) return error(500, sub.error);
     FlushOnExit f{this};
     std::lock_guard lock(mu_);
@@ -2693,10 +2623,10 @@ void Service::housekeeping() {
 HttpResponse Service::handle(const HttpRequest& r) {
     const std::string& p = r.path;
     if (p == "/v1/health") return r.method == "GET" ? health() : error(405, "use GET");
-    if (p == "/v1/leaf" || p == "/v1/fold" || p == "/v1/wrap" || p == "/v1/verify") {
+    if (p == "/v1/block" || p == "/v1/fold" || p == "/v1/wrap" || p == "/v1/verify") {
         if (r.method != "POST") return error(405, "use POST");
         if (stopping()) return error(503, "server is stopping");
-        if (p == "/v1/leaf") return post_leaf(r);
+        if (p == "/v1/block") return post_block(r);
         if (!media_type_is(r, "application/json")) return error(415, p + " needs Content-Type: application/json");
         if (p == "/v1/fold") return post_fold(r);
         if (p == "/v1/wrap") return post_wrap(r);
@@ -2737,21 +2667,19 @@ constexpr const char* kUsage =
     "                        --prover NAME:GPUS is the deprecated per-prover card list (not with --gpu-pool)\n"
     "                        [--zisk-version V (else keys.json zisk, else env ZISK_VERSION, else the build default)]\n"
     "                        [--zisk-resident Z6M_PROVER_ZISK [--zisk-resident-idle-s N (30)]]\n"
-    "                        [--program NAME=ELF]...: another guest program for POST /v1/program (prove, wrap, export);\n"
-    "                         the resident sets it up beside --leaf-elf\n"
     "                        --prover airbender: --airbender-bin PATH --airbender-guest PREFIX --airbender-vk FILE\n"
     "                         [--airbender-env NAME=VALUE]... [--airbender-idle-s N (60)] [--airbender-timeout-s N (900)]:\n"
     "                         block proofs only; a resident prove-dir per card; zisk flags below then apply to --prover zisk only\n"
-    "                        --leaf-cmd PATH [--leaf-arg ARG]... [--allow-fake-leaf] [--leaf-timeout SECONDS]\n"
-    "                        --zisk-cli PATH --zisk-dev-cli PATH --zisk-host PATH --leaf-elf PATH [--aggregation-toml PATH]\n"
-    "                        (--keys-json FILE | --leaf-vk HEX --root-c HEX --recurser-vk HEX)\n"
+    "                        --guest-cmd PATH [--guest-arg ARG]... [--allow-fake-guest] [--guest-timeout SECONDS]\n"
+    "                        --zisk-cli PATH --zisk-dev-cli PATH --zisk-host PATH --guest-elf PATH [--aggregation-toml PATH]\n"
+    "                        (--keys-json FILE | --program-vk HEX --root-c HEX --recurser-vk HEX)\n"
     "                        [--proving-key DIR] [--proving-key-snark DIR] [--gpu] [--zisk-timeout-s N (3600)]\n"
     "                        [--range-retain N (64)] [--range-retain-gb N (50)] [--range-client-ttl-s N (1800)]\n"
     "                        [--range-verify-threads N (2)]\n"
     "                        [--max-blocks-per-proof N (10, at most 64)] [--range-batching adaptive|fixed (adaptive)]\n"
     "                        [--range-batch-min N (1)]: adaptive waits for N consecutive queued blocks, or the range's tail\n"
     "                        [--range-batch-steps N (0: no budget)]: range jobs prove the pending blocks of a range together\n"
-    "                        [--stage-leaf-elf auto|on|off (auto: on with a real ZisK)]: put --leaf-elf where cargo-zisk\n"
+    "                        [--stage-guest-elf auto|on|off (auto: on with a real ZisK)]: put --guest-elf where cargo-zisk\n"
     "                         aggregate looks up the TOML's allow-listed program; refuse a different file there\n"
     "exit codes: 128 + signal when stopped by one, 1 runtime error, 2 usage or configuration\n";
 
@@ -2760,16 +2688,16 @@ constexpr const char* kUsage =
 int run_prove_server(const std::vector<std::string>& args, std::ostream& out, std::ostream& err) {
     static const std::set<std::string> kValueFlags = [] {
         std::set<std::string> f = {"--listen", "--jobs-dir", "--gpus", "--max-body-mib", "--zisk-version",
-                                   "--leaf-cmd", "--leaf-arg", "--leaf-timeout", "--range-retain", "--range-retain-gb",
+                                   "--guest-cmd", "--guest-arg", "--guest-timeout", "--range-retain", "--range-retain-gb",
                                    "--range-client-ttl-s", "--range-verify-threads", "--gpu-pool", "--gpu-free-mib",
-                                   "--gpu-mem-cmd", "--gpu-pool-poll-ms", "--stage-leaf-elf", "--airbender-bin",
+                                   "--gpu-mem-cmd", "--gpu-pool-poll-ms", "--stage-guest-elf", "--airbender-bin",
                                    "--airbender-guest", "--airbender-vk", "--airbender-idle-s", "--airbender-timeout-s",
                                    "--max-blocks-per-proof", "--range-batching", "--range-batch-steps", "--range-batch-min"};
         f.insert(std::begin(kBackendValueFlags), std::end(kBackendValueFlags));
         return f;
     }();
     std::map<std::string, std::string> opt;
-    std::vector<std::string> leaf_args, prover_args, airbender_env, program_args;
+    std::vector<std::string> guest_args, prover_args, airbender_env;
     bool fake = false;
     auto usage = [&](const std::string& m) {
         err << "error: " << m << "\n" << kUsage;
@@ -2777,20 +2705,19 @@ int run_prove_server(const std::vector<std::string>& args, std::ostream& out, st
     };
     for (size_t i = 0; i < args.size(); ++i) {
         const std::string& k = args[i];
-        if (k == "--allow-fake-leaf") fake = true;
+        if (k == "--allow-fake-guest") fake = true;
         else if (k == "--prover" && i + 1 < args.size()) prover_args.push_back(args[++i]);
         else if (k == "--airbender-env" && i + 1 < args.size()) airbender_env.push_back(args[++i]);
-        else if (k == "--program" && i + 1 < args.size()) program_args.push_back(args[++i]);
         else if (k == "--gpu") opt[k] = "1";
         else if (kValueFlags.contains(k) && i + 1 < args.size()) {
-            if (k == "--leaf-arg") leaf_args.push_back(args[++i]);
+            if (k == "--guest-arg") guest_args.push_back(args[++i]);
             else if (opt.contains(k)) return usage(k + " given twice");
             else opt[k] = args[++i];
         } else {
             return usage("unknown or incomplete argument '" + k + "'");
         }
     }
-    for (const char* req : {"--jobs-dir", "--leaf-cmd"})
+    for (const char* req : {"--jobs-dir", "--guest-cmd"})
         if (!opt.contains(req)) return usage(std::string("missing ") + req);
     Options o;
     if (opt.contains("--listen")) {
@@ -2915,31 +2842,17 @@ int run_prove_server(const std::vector<std::string>& args, std::ostream& out, st
         o.batch_min = static_cast<size_t>(v);
     }
     for (const char* f : {"--max-blocks-per-proof", "--range-batching", "--range-batch-steps", "--range-batch-min"}) opt.erase(f);
-    if (opt.contains("--stage-leaf-elf")) {
-        o.stage_leaf_elf = opt["--stage-leaf-elf"];
-        if (o.stage_leaf_elf != "auto" && o.stage_leaf_elf != "on" && o.stage_leaf_elf != "off")
-            return usage("--stage-leaf-elf must be auto, on or off");
-        opt.erase("--stage-leaf-elf");
+    if (opt.contains("--stage-guest-elf")) {
+        o.stage_guest_elf = opt["--stage-guest-elf"];
+        if (o.stage_guest_elf != "auto" && o.stage_guest_elf != "on" && o.stage_guest_elf != "off")
+            return usage("--stage-guest-elf must be auto, on or off");
+        opt.erase("--stage-guest-elf");
     }
     const bool zisk_served = std::any_of(o.provers.begin(), o.provers.end(), [](const ProverSpec& s) { return s.name == "zisk"; });
     const bool airbender_served = std::any_of(o.provers.begin(), o.provers.end(), [](const ProverSpec& s) { return s.name == "airbender"; });
     if (zisk_served) {
-        if (!opt.contains("--leaf-elf")) return usage("missing --leaf-elf");
+        if (!opt.contains("--guest-elf")) return usage("missing --guest-elf");
         if (auto r = apply_backend_flags(opt, kBackend, o.base); !r) return usage(r.error().message);
-    }
-    for (const auto& pa : program_args) {
-        const auto eq = pa.find('=');
-        const std::string name = pa.substr(0, eq);
-        if (!zisk_served) return usage("--program needs --prover zisk");
-        if (eq == std::string::npos || name.empty() || eq + 1 == pa.size()) return usage("--program wants NAME=ELF, got '" + pa + "'");
-        if (!std::all_of(name.begin(), name.end(), [](char ch) { return std::isalnum(static_cast<unsigned char>(ch)) || ch == '-' || ch == '_'; }))
-            return usage("--program name '" + name + "' must be letters, digits, - or _");
-        if (o.programs.contains(name)) return usage("--program " + name + " given twice");
-        const fs::path elf = pa.substr(eq + 1);
-        std::error_code pec;
-        if (!fs::is_regular_file(elf, pec)) return usage("--program " + name + ": ELF not found: " + elf.string());
-        o.programs[name] = fs::absolute(elf);
-        o.base.extra_elfs.push_back(fs::absolute(elf));
     }
     if (airbender_served) {
         for (const char* req : {"--airbender-bin", "--airbender-guest", "--airbender-vk"})
@@ -2962,20 +2875,20 @@ int run_prove_server(const std::vector<std::string>& args, std::ostream& out, st
     if (const char* v = std::getenv("ZISK_VERSION"); v != nullptr && *v != '\0' && !opt.contains("--zisk-version") && o.base.zisk_version != v)
         err << "warning: env ZISK_VERSION=" << v << " ignored; keys.json says " << o.base.zisk_version << "\n";
     uint64_t timeout = 600;
-    if (opt.contains("--leaf-timeout") && (!parse_u64(opt["--leaf-timeout"], timeout) || timeout == 0 || timeout > 86400 * 365))
-        return usage("bad --leaf-timeout");
-    if (resolve_command(opt["--leaf-cmd"]).empty())
-        return usage("--leaf-cmd '" + opt["--leaf-cmd"] + "' is not an executable file or a command on PATH");
-    o.leaf.argv.push_back(opt["--leaf-cmd"]);
-    for (auto& a : leaf_args) {
-        if (a.starts_with("--fake-leaf")) return usage("--leaf-arg may not carry the fake-leaf flag; use --allow-fake-leaf");
-        o.leaf.argv.push_back(a);
+    if (opt.contains("--guest-timeout") && (!parse_u64(opt["--guest-timeout"], timeout) || timeout == 0 || timeout > 86400 * 365))
+        return usage("bad --guest-timeout");
+    if (resolve_command(opt["--guest-cmd"]).empty())
+        return usage("--guest-cmd '" + opt["--guest-cmd"] + "' is not an executable file or a command on PATH");
+    o.guest.argv.push_back(opt["--guest-cmd"]);
+    for (auto& a : guest_args) {
+        if (a.starts_with("--fake-guest")) return usage("--guest-arg may not carry the fake-guest flag; use --allow-fake-guest");
+        o.guest.argv.push_back(a);
     }
     if (fake) {
-        o.leaf.argv.push_back(kFakeLeafFlag);
-        o.leaf.leaf_tag = "fake";
+        o.guest.argv.push_back(kFakeGuestFlag);
+        o.guest.guest_tag = "fake";
     }
-    o.leaf.timeout = std::chrono::seconds(static_cast<int64_t>(timeout));
+    o.guest.timeout = std::chrono::seconds(static_cast<int64_t>(timeout));
 
     ensure_sigchld_default();
     const ScopedStopHandlers handlers;
@@ -2990,7 +2903,7 @@ int run_prove_server(const std::vector<std::string>& args, std::ostream& out, st
         oo.host, oo.port,
         [max_body](const std::string& path) {
             const bool put = path.starts_with("/v1/range/") && path.find("/block/") != std::string::npos;
-            return path == "/v1/leaf" || path == "/v1/program" || put ? max_body : kMaxJsonBody;
+            return path == "/v1/block" || path == "/v1/program" || put ? max_body : kMaxJsonBody;
         },
         [&svc](const HttpRequest& r) { return svc.handle(r); });
     if (auto r = http.start(); !r) {

@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "proof_store.hpp"
 
-#include <fcntl.h>
-#include <unistd.h>
-
 #include <fstream>
 #include <iterator>
 #include <map>
 
 #include <nlohmann/json.hpp>
+
+#include "file_util.hpp"
 
 namespace zilk::rollup {
 namespace {
@@ -19,55 +18,15 @@ std::string range_name(uint64_t anchor, uint64_t terminal) {
     return std::to_string(anchor) + "-" + std::to_string(terminal);
 }
 
-Result<void> atomic_write(const fs::path& target, const std::string& bytes) {
-    const fs::path tmp = target.string() + ".tmp." + std::to_string(getpid());
-    auto cleanup_fail = [&](const std::string& why) {
-        std::error_code rm;
-        fs::remove(tmp, rm);
-        return fail(why);
-    };
-    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) return cleanup_fail("cannot create " + tmp.string());
-    size_t done = 0;
-    while (done < bytes.size()) {
-        const ssize_t n = ::write(fd, bytes.data() + done, bytes.size() - done);
-        if (n <= 0) {
-            ::close(fd);
-            return cleanup_fail("cannot write " + tmp.string());
-        }
-        done += static_cast<size_t>(n);
-    }
-    if (::fsync(fd) != 0) {
-        ::close(fd);
-        return cleanup_fail("cannot fsync " + tmp.string());
-    }
-    ::close(fd);
-    std::error_code ec;
-    fs::rename(tmp, target, ec);
-    if (ec) return cleanup_fail("cannot rename to " + target.string() + ": " + ec.message());
-    const int dfd = ::open(target.parent_path().c_str(), O_RDONLY | O_DIRECTORY);
-    if (dfd >= 0) {
-        ::fsync(dfd);
-        ::close(dfd);
-    }
-    return {};
-}
-
 bool sidecar_suffix_ok(const std::string& s) {
     return !s.empty() && s != "bin" && s != "json" && s.find('/') == std::string::npos && s.find("..") == std::string::npos;
-}
-
-Result<std::string> read_text(const fs::path& p) {
-    std::ifstream in(p, std::ios::binary);
-    if (!in) return fail("cannot read " + p.string());
-    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 }
 
 }  // namespace
 
 std::string_view to_string(Stage s) {
     switch (s) {
-        case Stage::leaf: return "leaf";
+        case Stage::block: return "block";
         case Stage::fold: return "fold";
         case Stage::wrap: return "wrap";
         case Stage::calldata: return "calldata";
@@ -77,11 +36,11 @@ std::string_view to_string(Stage s) {
 
 Stage stage_of(ArtifactKind k) {
     switch (k) {
-        case ArtifactKind::leaf: return Stage::leaf;
+        case ArtifactKind::block: return Stage::block;
         case ArtifactKind::fold: return Stage::fold;
         case ArtifactKind::wrapped: return Stage::wrap;
     }
-    return Stage::leaf;
+    return Stage::block;
 }
 
 fs::path ProofStore::dir(std::string_view backend, Stage s) const {
@@ -105,16 +64,16 @@ Result<ProofArtifact> ProofStore::save(const ProofArtifact& a) {
     std::ifstream in(a.blob, std::ios::binary);
     if (!in) return fail("cannot read blob " + a.blob.string());
     const std::string blob((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if (auto r = atomic_write(d / (name + ".bin"), blob); !r) return std::unexpected(r.error());
+    if (auto r = write_atomic(d / (name + ".bin"), blob); !r) return std::unexpected(r.error());
     nlohmann::json files = nlohmann::json::object();
     std::map<std::string, fs::path> stored;
     for (const auto& [suffix, path] : a.sidecars) {
         if (!sidecar_suffix_ok(suffix))
             return fail("bad sidecar suffix '" + suffix + "'");
-        auto bytes = read_text(path);
+        auto bytes = read_file(path);
         if (!bytes) return std::unexpected(bytes.error());
         const std::string file = name + "." + suffix;
-        if (auto r = atomic_write(d / file, *bytes); !r) return std::unexpected(r.error());
+        if (auto r = write_atomic(d / file, *bytes); !r) return std::unexpected(r.error());
         files[suffix] = file;
         stored[suffix] = d / file;
     }
@@ -145,7 +104,7 @@ Result<ProofArtifact> ProofStore::save(const ProofArtifact& a) {
     if (!a.timing.empty()) j["timing"] = a.timing;
     if (!a.block_hash.empty()) j["blockHash"] = a.block_hash;
     if (a.verified) j["verified"] = *a.verified;
-    if (auto r = atomic_write(d / (name + ".json"), j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n"); !r) return std::unexpected(r.error());
+    if (auto r = write_atomic(d / (name + ".json"), j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n"); !r) return std::unexpected(r.error());
 
     ProofArtifact out = a;
     out.blob = d / (name + ".bin");
@@ -155,7 +114,7 @@ Result<ProofArtifact> ProofStore::save(const ProofArtifact& a) {
 
 Result<ProofArtifact> ProofStore::load(std::string_view backend, Stage s, uint64_t anchor, uint64_t terminal) const {
     const fs::path manifest = manifest_path(backend, s, anchor, terminal);
-    auto text = read_text(manifest);
+    auto text = read_file(manifest);
     if (!text) return std::unexpected(text.error());
     auto j = nlohmann::json::parse(*text, nullptr, false);
     if (j.is_discarded() || !j.is_object()) return fail("manifest is not a JSON object: " + manifest.string());
@@ -226,12 +185,12 @@ Result<fs::path> ProofStore::save_calldata(const SubmitCalldata& c, uint64_t anc
     fs::create_directories(d, ec);
     if (ec) return fail("cannot create " + d.string() + ": " + ec.message());
     const fs::path file = manifest_path(c.backend, Stage::calldata, anchor, terminal);
-    if (auto r = atomic_write(file, calldata_to_json(c)); !r) return std::unexpected(r.error());
+    if (auto r = write_atomic(file, calldata_to_json(c)); !r) return std::unexpected(r.error());
     return file;
 }
 
 Result<SubmitCalldata> ProofStore::load_calldata(std::string_view backend, uint64_t anchor, uint64_t terminal) const {
-    auto text = read_text(manifest_path(backend, Stage::calldata, anchor, terminal));
+    auto text = read_file(manifest_path(backend, Stage::calldata, anchor, terminal));
     if (!text) return std::unexpected(text.error());
     auto c = calldata_from_json(*text);
     if (!c) return c;

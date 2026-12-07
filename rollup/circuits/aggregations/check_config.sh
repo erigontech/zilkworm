@@ -21,7 +21,7 @@ progs = cfg.get("programs", [])
 if not isinstance(progs, list) or not all(isinstance(x, str) for x in progs):
     errs.append("programs must be a list of strings")
 elif len(progs) != 1:
-    errs.append(f"programs must have exactly one entry (empty allows any leaf), got {len(progs)}")
+    errs.append(f"programs must have exactly one entry (empty allows any guest program), got {len(progs)}")
 elif "PLACEHOLDER" in progs[0]:
     errs.append(f"programs entry is still the placeholder: {progs[0]}")
 else:

@@ -109,7 +109,7 @@ int run_stage_report(const std::vector<std::string>& args, std::ostream& out, st
             }
     };
     json range_done;
-    uint64_t wall = 0, verify_wait = 0, ahead = 0, upload_bytes = 0, raw_bytes = 0, leaves = 0, wait_ms = 0, waits = 0;
+    uint64_t wall = 0, verify_wait = 0, ahead = 0, upload_bytes = 0, raw_bytes = 0, block_proofs = 0, wait_ms = 0, waits = 0;
     uint64_t covered = 0, prove_ms = 0, max_blocks = 0;
     std::map<std::string, unsigned> sources;
     for (size_t i = begin; i < events.size(); ++i) {
@@ -133,8 +133,8 @@ int run_stage_report(const std::vector<std::string>& args, std::ostream& out, st
             add("download", u64(e, "downloadMs"));
             add("inspect", u64(e, "inspectMs"));
         }
-        if (kind == "leaf") {
-            ++leaves;
+        if (kind == "block") {
+            ++block_proofs;
             const uint64_t k_blocks = std::max<uint64_t>(1, u64(e, "blocks"));
             covered += k_blocks;
             max_blocks = std::max(max_blocks, k_blocks);
@@ -174,7 +174,7 @@ int run_stage_report(const std::vector<std::string>& args, std::ostream& out, st
     }
     uint64_t total = 0;
     for (const auto& r : rows) total += r.ms;
-    out << "range " << from << "-" << to << ": " << leaves << " block proofs covering " << covered << " blocks, range wall " << fixed(static_cast<double>(wall) / 1000.0, 1) << " s\n\n";
+    out << "range " << from << "-" << to << ": " << block_proofs << " block proofs covering " << covered << " blocks, range wall " << fixed(static_cast<double>(wall) / 1000.0, 1) << " s\n\n";
     out << "| Stage | Scope | Count | Total s | Mean s | Share |\n|---|---|---|---|---|---|\n";
     for (const auto& r : rows)
         out << "| " << r.name << " | " << r.scope << " | " << r.jobs << " | " << fixed(static_cast<double>(r.ms) / 1000.0, 2) << " | "
@@ -192,14 +192,14 @@ int run_stage_report(const std::vector<std::string>& args, std::ostream& out, st
             << " card-s (prove, aggregate, wrap, start); GPU lock wait " << fixed(lock, 1) << " s; wall less lock wait "
             << fixed(server > lock ? server - lock : 0.0, 1) << " s; cards " << range_done.value("gpus", json::array()).dump() << ".\n";
     }
-    if (leaves > 0)
-        out << "Block proofs: " << leaves << " covering " << covered << " blocks (largest " << max_blocks << "); GPU prove "
-            << fixed(static_cast<double>(prove_ms) / 1000.0 / static_cast<double>(leaves), 2) << " s per proof, "
+    if (block_proofs > 0)
+        out << "Block proofs: " << block_proofs << " covering " << covered << " blocks (largest " << max_blocks << "); GPU prove "
+            << fixed(static_cast<double>(prove_ms) / 1000.0 / static_cast<double>(block_proofs), 2) << " s per proof, "
             << fixed(static_cast<double>(prove_ms) / 1000.0 / static_cast<double>(std::max<uint64_t>(covered, 1)), 2) << " s per block.\n";
     out << "Witness sources:";
     for (const auto& [src, n] : sources) out << " " << src << " " << n;
     out << (sources.empty() ? " none fetched\n" : "\n");
-    out << "Uploads ahead: " << ahead << " of " << leaves << "; upload bytes " << upload_bytes << " (raw " << raw_bytes
+    out << "Uploads ahead: " << ahead << " of " << block_proofs << "; upload bytes " << upload_bytes << " (raw " << raw_bytes
         << "); fold verify blocking " << fixed(static_cast<double>(verify_wait) / 1000.0, 2) << " s.\n";
     out << "Stages overlap under the upload-ahead pipeline, so the sum can exceed the wall time.\n";
     return 0;

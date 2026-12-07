@@ -51,10 +51,10 @@ const json& vectors() {
     return v;
 }
 
-std::string leaf_hex(const std::string& name) {
-    for (const auto& l : vectors()["leaves"])
+std::string block_hex(const std::string& name) {
+    for (const auto& l : vectors()["block_proofs"])
         if (l["name"] == name) return l["stream_hex"];
-    FAIL("no leaf " << name);
+    FAIL("no block proof " << name);
     return {};
 }
 
@@ -74,7 +74,7 @@ void tamper(const fs::path& p) {
     put(p, s);
 }
 
-const char* const kElfText = "fake leaf elf";
+const char* const kElfText = "fake guest elf";
 
 struct Fixture {
     fs::path d;
@@ -89,18 +89,18 @@ struct Fixture {
         put(d / "home" / "provingKeySnark" / "final" / "provingKey" / "final" / "pilfflonk" / "pilfflonk.vkey.json", "{}");
         setenv("Z6M_FAKE_ZISK_EXEC", exec.c_str(), 1);
         unsetenv("Z6M_FAKE_ZISK_SLEEP_MS");
-        put(d / "leaf.elf", kElfText);
+        put(d / "guest.elf", kElfText);
         put(d / "gnosis.toml", "n-publics-agg = 64\n");
         for (const char* n : {"L1", "L2", "L3"}) {
-            const auto b = from_hex(leaf_hex(n)).value();
+            const auto b = from_hex(block_hex(n)).value();
             put(d / (std::string(n) + ".in"), std::string(b.begin(), b.end()));
-            put(d / (std::string(n) + ".slots"), leaf_hex(n) + "\n");
+            put(d / (std::string(n) + ".slots"), block_hex(n) + "\n");
         }
         cfg.chain_id = kChiadoChainId;
         cfg.zisk_cli = cfg.zisk_dev_cli = cfg.zisk_host = ROLLUP_FAKE_ZISK;
-        cfg.leaf_elf = d / "leaf.elf";
+        cfg.guest_elf = d / "guest.elf";
         cfg.aggregation_toml = d / "gnosis.toml";
-        cfg.leaf_program_vk = sha(kElfText);
+        cfg.program_vk = sha(kElfText);
         cfg.root_c = sha("z6m-fake-rootc");
         cfg.recurser_vk = sha("z6m-fake-recurser");
         cfg.work_dir = d / "work";
@@ -118,8 +118,8 @@ struct Fixture {
         return std::move(*b);
     }
 
-    LeafInput leaf(const std::string& input, const std::string& slots = "") const {
-        LeafInput in;
+    BlockInput block_input(const std::string& input, const std::string& slots = "") const {
+        BlockInput in;
         in.input = d / (input + ".in");
         in.slots_file = d / ((slots.empty() ? input : slots) + ".slots");
         return in;
@@ -128,39 +128,39 @@ struct Fixture {
 
 }  // namespace
 
-TEST_CASE("zisk backend over the fake: leaf, fold, wrap, verify, calldata", "[zisk][fakezisk]") {
+TEST_CASE("zisk backend over the fake: block, fold, wrap, verify, calldata", "[zisk][fakezisk]") {
     Fixture f("zisk_e2e");
     auto be = f.backend();
     ProofStore store(f.d / "store", f.cfg.chain_id);
 
-    std::map<std::string, ProofArtifact> leaf;
+    std::map<std::string, ProofArtifact> block_proof;
     for (const char* n : {"L1", "L2", "L3"}) {
-        auto a = be->prove_leaf(f.leaf(n));
+        auto a = be->prove_block(f.block_input(n));
         REQUIRE(a.has_value());
         CHECK(a->backend == "zisk");
         CHECK(a->tool == "fake");
-        CHECK(to_hex(a->publics) == leaf_hex(n));
+        CHECK(to_hex(a->publics) == block_hex(n));
         CHECK(a->proof_bytes == fs::file_size(a->blob));
         CHECK(a->prove_ms.has_value());
         REQUIRE(be->verify(*a).has_value());
         auto saved = store.save(*a);
         REQUIRE(saved.has_value());
-        leaf[n] = *saved;
+        block_proof[n] = *saved;
     }
-    const json lm = json::parse(slurp(fs::path(leaf["L1"].blob).replace_extension(".json")));
+    const json lm = json::parse(slurp(fs::path(block_proof["L1"].blob).replace_extension(".json")));
     CHECK(lm["tool"] == "fake");
-    CHECK(lm["proofBytes"] == fs::file_size(leaf["L1"].blob));
+    CHECK(lm["proofBytes"] == fs::file_size(block_proof["L1"].blob));
     CHECK(lm.contains("proveMs"));
 
-    auto f12 = be->fold(leaf["L1"], leaf["L2"]);
+    auto f12 = be->fold(block_proof["L1"], block_proof["L2"]);
     REQUIRE(f12.has_value());
     CHECK(f12->is_aggregate);
     CHECK(f12->program_vk == f.cfg.recurser_vk);
     REQUIRE(be->verify(*f12).has_value());
-    auto f123 = be->fold(*f12, leaf["L3"]);
+    auto f123 = be->fold(*f12, block_proof["L3"]);
     REQUIRE(f123.has_value());
     CHECK(to_hex(f123->publics) == fold_hex("(L1+L2)+L3"));
-    CHECK_FALSE(be->fold(leaf["L2"], leaf["L1"]).has_value());
+    CHECK_FALSE(be->fold(block_proof["L2"], block_proof["L1"]).has_value());
     auto sf = store.save(*f123);
     REQUIRE(sf.has_value());
 
@@ -196,10 +196,10 @@ TEST_CASE("zisk backend over the fake: leaf, fold, wrap, verify, calldata", "[zi
     CHECK(cd->is_aggregate);
 
     SECTION("tampered artifacts fail verify, fold and wrap") {
-        tamper(leaf["L3"].blob);
-        CHECK_FALSE(be->verify(leaf["L3"]).has_value());
-        CHECK_FALSE(be->fold(*f12, leaf["L3"]).has_value());
-        CHECK_FALSE(be->wrap(leaf["L3"], "pilfflonk").has_value());
+        tamper(block_proof["L3"].blob);
+        CHECK_FALSE(be->verify(block_proof["L3"]).has_value());
+        CHECK_FALSE(be->fold(*f12, block_proof["L3"]).has_value());
+        CHECK_FALSE(be->wrap(block_proof["L3"], "pilfflonk").has_value());
         tamper(sf->blob);
         CHECK_FALSE(be->verify(*sf).has_value());
         tamper(loaded->sidecars.at("snark.bin"));
@@ -212,30 +212,30 @@ TEST_CASE("zisk backend over the fake: leaf, fold, wrap, verify, calldata", "[zi
         CHECK_FALSE(be->verify(*loaded).has_value());
     }
     SECTION("an artifact relabelled with other publics fails verify") {
-        ProofArtifact a = leaf["L1"];
-        a.publics = leaf["L2"].publics;
+        ProofArtifact a = block_proof["L1"];
+        a.publics = block_proof["L2"].publics;
         CHECK_FALSE(be->verify(a).has_value());
     }
 }
 
 TEST_CASE("zisk backend refuses key mismatches", "[zisk][fakezisk]") {
     Fixture f("zisk_keys");
-    SECTION("leaf VK") {
-        f.cfg.leaf_program_vk[0] ^= 1;
-        auto r = f.backend()->prove_leaf(f.leaf("L1"));
+    SECTION("program VK") {
+        f.cfg.program_vk[0] ^= 1;
+        auto r = f.backend()->prove_block(f.block_input("L1"));
         REQUIRE_FALSE(r.has_value());
         CHECK(r.error().message.find("program VK") != std::string::npos);
     }
     SECTION("rootC") {
         f.cfg.root_c[0] ^= 1;
-        auto r = f.backend()->prove_leaf(f.leaf("L1"));
+        auto r = f.backend()->prove_block(f.block_input("L1"));
         REQUIRE_FALSE(r.has_value());
         CHECK(r.error().message.find("rootC") != std::string::npos);
     }
     SECTION("recurser VK") {
         auto good = f.backend();
-        auto a = good->prove_leaf(f.leaf("L1"));
-        auto b = good->prove_leaf(f.leaf("L2"));
+        auto a = good->prove_block(f.block_input("L1"));
+        auto b = good->prove_block(f.block_input("L2"));
         REQUIRE((a && b));
         f.cfg.recurser_vk[0] ^= 1;
         auto r = f.backend()->fold(*a, *b);
@@ -244,16 +244,16 @@ TEST_CASE("zisk backend refuses key mismatches", "[zisk][fakezisk]") {
         CHECK(r.error().message.find("recurser VK") != std::string::npos);
     }
     SECTION("artifact keys differ from the configured keys") {
-        auto a = f.backend()->prove_leaf(f.leaf("L1"));
+        auto a = f.backend()->prove_block(f.block_input("L1"));
         REQUIRE(a.has_value());
-        f.cfg.leaf_program_vk[0] ^= 1;
+        f.cfg.program_vk[0] ^= 1;
         CHECK_FALSE(f.backend()->verify(*a).has_value());
     }
 }
 
 TEST_CASE("zisk backend refuses publics that differ from the emulator stream", "[zisk][fakezisk]") {
     Fixture f("zisk_publics");
-    auto r = f.backend()->prove_leaf(f.leaf("L1", "L2"));
+    auto r = f.backend()->prove_block(f.block_input("L1", "L2"));
     REQUIRE_FALSE(r.has_value());
     CHECK(r.error().message.find("emulator stream") != std::string::npos);
 }
@@ -261,30 +261,30 @@ TEST_CASE("zisk backend refuses publics that differ from the emulator stream", "
 TEST_CASE("zisk backend refuses a missing or wrong ELF", "[zisk][fakezisk]") {
     Fixture f("zisk_elf");
     SECTION("missing configured ELF") {
-        f.cfg.leaf_elf = f.d / "nope.elf";
+        f.cfg.guest_elf = f.d / "nope.elf";
         CHECK_FALSE(make_backend("zisk", f.cfg).has_value());
     }
     SECTION("wrong sha256 in keys.json") {
-        f.cfg.leaf_elf_sha256 = sha("other");
+        f.cfg.guest_elf_sha256 = sha("other");
         auto b = make_backend("zisk", f.cfg);
         REQUIRE_FALSE(b.has_value());
-        CHECK(b.error().message.find("leafElfSha256") != std::string::npos);
+        CHECK(b.error().message.find("guestElfSha256") != std::string::npos);
     }
     SECTION("right sha256 passes") {
-        f.cfg.leaf_elf_sha256 = sha(kElfText);
-        CHECK(f.backend()->prove_leaf(f.leaf("L1")).has_value());
+        f.cfg.guest_elf_sha256 = sha(kElfText);
+        CHECK(f.backend()->prove_block(f.block_input("L1")).has_value());
     }
-    SECTION("leaf input ELF missing") {
-        auto in = f.leaf("L1");
+    SECTION("block input ELF missing") {
+        auto in = f.block_input("L1");
         in.elf = f.d / "nope.elf";
-        auto r = f.backend()->prove_leaf(in);
+        auto r = f.backend()->prove_block(in);
         REQUIRE_FALSE(r.has_value());
         CHECK(r.error().message.find("not found") != std::string::npos);
     }
     SECTION("no framed input") {
-        auto in = f.leaf("L1");
+        auto in = f.block_input("L1");
         in.input.clear();
-        CHECK_FALSE(f.backend()->prove_leaf(in).has_value());
+        CHECK_FALSE(f.backend()->prove_block(in).has_value());
     }
 }
 
@@ -295,14 +295,14 @@ TEST_CASE("zisk backend reports timeouts and non-zero exits with the log", "[zis
         auto be = f.backend();
         setenv("Z6M_FAKE_ZISK_SLEEP_MS", "5000", 1);
         const auto t0 = std::chrono::steady_clock::now();
-        auto r = be->prove_leaf(f.leaf("L1"));
+        auto r = be->prove_block(f.block_input("L1"));
         REQUIRE_FALSE(r.has_value());
         CHECK(r.error().message.find("timed out") != std::string::npos);
         CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(4));
     }
     SECTION("non-zero exit") {
         Fixture f("zisk_exit", "false");
-        auto r = f.backend()->prove_leaf(f.leaf("L1"));
+        auto r = f.backend()->prove_block(f.block_input("L1"));
         REQUIRE_FALSE(r.has_value());
         CHECK(r.error().message.find("exited 1") != std::string::npos);
         const auto at = r.error().message.find("log ");
@@ -335,18 +335,18 @@ TEST_CASE("keys.json loads the keys, the ELF hash, version and pilfflonk VK", "[
               {"hash", "blake3"},
               {"snark", "pilfflonk"},
               {"pilfflonkVk", to_hex(sha("{}"))},
-              {"leafElfSha256", to_hex(sha(kElfText))},
-              {"leafProgramVK", to_hex(f.cfg.leaf_program_vk)},
-              {"leafRootC", to_hex(f.cfg.root_c)},
+              {"guestElfSha256", to_hex(sha(kElfText))},
+              {"programVK", to_hex(f.cfg.program_vk)},
+              {"rootC", to_hex(f.cfg.root_c)},
               {"recurserVK", to_hex(f.cfg.recurser_vk)}};
     put(f.d / "keys.json", j.dump());
     BackendConfig c;
     std::map<std::string, std::string> opt = {{"--keys-json", (f.d / "keys.json").string()}};
     REQUIRE(apply_backend_flags(opt, "zisk", c).has_value());
-    CHECK(c.leaf_program_vk == f.cfg.leaf_program_vk);
+    CHECK(c.program_vk == f.cfg.program_vk);
     CHECK(c.root_c == f.cfg.root_c);
     CHECK(c.recurser_vk == f.cfg.recurser_vk);
-    CHECK(c.leaf_elf_sha256 == sha(kElfText));
+    CHECK(c.guest_elf_sha256 == sha(kElfText));
     CHECK(c.zisk_version == "1.4.0-alpha");
     CHECK(c.zisk_hash == "blake3");
     CHECK(c.pilfflonk_vk_sha256 == sha("{}"));
@@ -409,7 +409,7 @@ TEST_CASE("zisk backend: a stop request ends the running command", "[zisk][fakez
     f.cfg.stop = [t0] { return std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(300); };
     auto be = f.backend();
     setenv("Z6M_FAKE_ZISK_SLEEP_MS", "10000", 1);
-    const std::string m = fail_of(be->prove_leaf(f.leaf("L1")));
+    const std::string m = fail_of(be->prove_block(f.block_input("L1")));
     CHECK(m.find("interrupted") != std::string::npos);
     CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3));
 }
@@ -470,7 +470,7 @@ TEST_CASE("zisk backend: pilfflonk key dir defaults to $ZISK_HOME, then ~/.zisk"
     c.zisk_cli = f.d / "argv.sh";
     auto be = make_backend("zisk", c);
     REQUIRE(be.has_value());
-    auto a = (*be)->prove_leaf(f.leaf("L1"));
+    auto a = (*be)->prove_block(f.block_input("L1"));
     REQUIRE(a.has_value());
     auto w = (*be)->wrap(*a, "pilfflonk");
     REQUIRE(w.has_value());
@@ -481,7 +481,7 @@ TEST_CASE("zisk backend: pilfflonk key dir defaults to $ZISK_HOME, then ~/.zisk"
           std::string::npos);
     CHECK(log.find("verify -p " + w->sidecars.at("snark.bin").string() + " --pilfflonk-vk " + vk + "\n") != std::string::npos);
     CHECK(log.find("--plonk") == std::string::npos);
-    auto b = (*be)->prove_leaf(f.leaf("L2"));
+    auto b = (*be)->prove_block(f.block_input("L2"));
     REQUIRE(b.has_value());
     auto f12 = (*be)->fold(*a, *b);
     REQUIRE(f12.has_value());
@@ -519,8 +519,8 @@ TEST_CASE("zisk backend: pilfflonk key dir defaults to $ZISK_HOME, then ~/.zisk"
 TEST_CASE("zisk backend: fold inspects its input blobs", "[zisk][fakezisk]") {
     Fixture f("zisk_fold_inputs");
     auto be = f.backend();
-    auto a = be->prove_leaf(f.leaf("L1"));
-    auto b = be->prove_leaf(f.leaf("L2"));
+    auto a = be->prove_block(f.block_input("L1"));
+    auto b = be->prove_block(f.block_input("L2"));
     REQUIRE((a && b));
     fs::copy_file(b->blob, a->blob, fs::copy_options::overwrite_existing);
     CHECK(fail_of(be->fold(*a, *b)).find("fold input a rejected") != std::string::npos);
@@ -529,8 +529,8 @@ TEST_CASE("zisk backend: fold inspects its input blobs", "[zisk][fakezisk]") {
 TEST_CASE("zisk backend: each inspect and export compare refuses on its own", "[zisk][fakezisk]") {
     Fixture f("zisk_shims");
     auto good = f.backend();
-    auto l1 = good->prove_leaf(f.leaf("L1"));
-    auto l2 = good->prove_leaf(f.leaf("L2"));
+    auto l1 = good->prove_block(f.block_input("L1"));
+    auto l2 = good->prove_block(f.block_input("L2"));
     REQUIRE((l1 && l2));
     auto host = [&](const std::string& sed) {
         BackendConfig c = f.cfg;
@@ -542,10 +542,10 @@ TEST_CASE("zisk backend: each inspect and export compare refuses on its own", "[
         c.zisk_dev_cli = shim(f.d, "dev.sh", sed);
         return make_backend("zisk", c).value();
     };
-    CHECK(fail_of(host("s/\"vadcop_final\"/\"minimal\"/")->prove_leaf(f.leaf("L1"))).find("expected vadcop_final") !=
+    CHECK(fail_of(host("s/\"vadcop_final\"/\"minimal\"/")->prove_block(f.block_input("L1"))).find("expected vadcop_final") !=
           std::string::npos);
-    CHECK(fail_of(host("s/\\{/[/")->prove_leaf(f.leaf("L1"))).find("not a JSON object") != std::string::npos);
-    CHECK(fail_of(host("s/\"publics\":\"0x31/\"publics\":\"0x32/")->prove_leaf(f.leaf("L1"))).find("emulator stream") !=
+    CHECK(fail_of(host("s/\\{/[/")->prove_block(f.block_input("L1"))).find("not a JSON object") != std::string::npos);
+    CHECK(fail_of(host("s/\"publics\":\"0x31/\"publics\":\"0x32/")->prove_block(f.block_input("L1"))).find("emulator stream") !=
           std::string::npos);
     {
         auto be = host("s/\"kind\":\"recurser\"/\"kind\":\"vadcop_final\"/");
@@ -569,7 +569,7 @@ TEST_CASE("zisk backend: each inspect and export compare refuses on its own", "[
 TEST_CASE("proof store refuses a sidecar suffix with a path", "[zisk]") {
     Fixture f("zisk_sidecar");
     auto be = f.backend();
-    auto a = be->prove_leaf(f.leaf("L1"));
+    auto a = be->prove_block(f.block_input("L1"));
     REQUIRE(a.has_value());
     ProofStore store(f.d / "store", f.cfg.chain_id);
     ProofArtifact bad = *a;
@@ -582,7 +582,7 @@ TEST_CASE("proof store refuses a sidecar suffix with a path", "[zisk]") {
     j["files"] = {{"../x", "y"}};
     put(m, j.dump());
     auto r = artifact_range(*a, f.cfg.chain_id).value();
-    CHECK_FALSE(store.load("zisk", Stage::leaf, r.anchor.number, r.terminal.number).has_value());
+    CHECK_FALSE(store.load("zisk", Stage::block, r.anchor.number, r.terminal.number).has_value());
 }
 
 TEST_CASE("zisk backend: resident prover spawn, idle stop, crash fallback", "[zisk][fakezisk][resident]") {
@@ -596,12 +596,12 @@ TEST_CASE("zisk backend: resident prover spawn, idle stop, crash fallback", "[zi
         f.cfg.resident_client = client;
         auto be = f.backend();
         CHECK_FALSE(client->pid().has_value());
-        auto a = be->prove_leaf(f.leaf("L1"));
+        auto a = be->prove_block(f.block_input("L1"));
         REQUIRE(a.has_value());
         CHECK(a->resident == true);
         const auto pid = client->pid();
         REQUIRE(pid.has_value());
-        auto b = be->prove_leaf(f.leaf("L2"));
+        auto b = be->prove_block(f.block_input("L2"));
         REQUIRE(b.has_value());
         CHECK(client->pid() == pid);
         auto f12 = be->fold(*a, *b);
@@ -615,7 +615,7 @@ TEST_CASE("zisk backend: resident prover spawn, idle stop, crash fallback", "[zi
         for (int i = 0; i < 50 && client->pid(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
         CHECK_FALSE(client->pid().has_value());
         CHECK_FALSE(alive(*pid));
-        REQUIRE(be->prove_leaf(f.leaf("L3")).has_value());
+        REQUIRE(be->prove_block(f.block_input("L3")).has_value());
         CHECK(client->spawns() == 2);
         const auto pid2 = client->pid();
         REQUIRE(pid2.has_value());
@@ -629,11 +629,11 @@ TEST_CASE("zisk backend: resident prover spawn, idle stop, crash fallback", "[zi
                                                            f.d / "resident.log", std::string(kZiskVersionDefault));
         f.cfg.resident_client = client;
         auto be = f.backend();
-        auto a = be->prove_leaf(f.leaf("L1"));
+        auto a = be->prove_block(f.block_input("L1"));
         REQUIRE(a.has_value());
         CHECK(a->resident == true);
         CHECK_FALSE(client->pid().has_value());
-        auto b = be->prove_leaf(f.leaf("L2"));
+        auto b = be->prove_block(f.block_input("L2"));
         REQUIRE(b.has_value());
         CHECK(client->spawns() == 2);
         CHECK_FALSE(client->pid().has_value());
@@ -648,14 +648,14 @@ TEST_CASE("zisk backend: resident prover spawn, idle stop, crash fallback", "[zi
         auto client = own();
         auto be = f.backend();
         setenv(env, value, 1);
-        auto a = be->prove_leaf(f.leaf("L1"));
+        auto a = be->prove_block(f.block_input("L1"));
         unsetenv(env);
         REQUIRE(a.has_value());
         CHECK_FALSE(a->resident.has_value());
         CHECK(client->spawns() == 1);
         CHECK(client->disabled());
         CHECK_FALSE(client->pid().has_value());
-        CHECK(to_hex(a->publics) == to_hex(be->prove_leaf(f.leaf("L1")).value().publics));
+        CHECK(to_hex(a->publics) == to_hex(be->prove_block(f.block_input("L1")).value().publics));
         CHECK(client->spawns() == 1);  // sticky: no reload per job
     };
     SECTION("garbage on stdout before ready: one-shot") { one_shot("Z6M_FAKE_RESIDENT_PRE", "Loading proving key..."); }
@@ -667,7 +667,7 @@ TEST_CASE("zisk backend: resident prover spawn, idle stop, crash fallback", "[zi
         setenv("Z6M_FAKE_ZISK_VERSION", (std::string("v") + kZiskVersionDefault).c_str(), 1);
         auto client = own();
         auto be = f.backend();
-        auto a = be->prove_leaf(f.leaf("L1"));
+        auto a = be->prove_block(f.block_input("L1"));
         unsetenv("Z6M_FAKE_ZISK_VERSION");
         REQUIRE(a.has_value());
         CHECK(a->resident == true);
@@ -676,23 +676,23 @@ TEST_CASE("zisk backend: resident prover spawn, idle stop, crash fallback", "[zi
     SECTION("the job that starts the resident reports startMs") {
         auto client = own();
         auto be = f.backend();
-        auto a = be->prove_leaf(f.leaf("L1"));
+        auto a = be->prove_block(f.block_input("L1"));
         REQUIRE(a.has_value());
         CHECK(a->timing.contains("startMs"));
-        auto b = be->prove_leaf(f.leaf("L2"));
+        auto b = be->prove_block(f.block_input("L2"));
         REQUIRE(b.has_value());
         CHECK_FALSE(b->timing.contains("startMs"));
     }
     SECTION("a crash mid-job restarts the resident for that job") {
         auto client = own();
         auto be = f.backend();
-        REQUIRE(be->prove_leaf(f.leaf("L1")).has_value());
+        REQUIRE(be->prove_block(f.block_input("L1")).has_value());
         const auto pid = client->pid();
         REQUIRE(pid.has_value());
         put(f.d / "crash", "1");
         setenv("Z6M_FAKE_RESIDENT_CRASH_FILE", (f.d / "crash").c_str(), 1);
         client->stop();
-        auto b = be->prove_leaf(f.leaf("L2"));
+        auto b = be->prove_block(f.block_input("L2"));
         unsetenv("Z6M_FAKE_RESIDENT_CRASH_FILE");
         REQUIRE(b.has_value());
         CHECK(b->resident == true);
@@ -703,7 +703,7 @@ TEST_CASE("zisk backend: resident prover spawn, idle stop, crash fallback", "[zi
         setenv("Z6M_FAKE_RESIDENT_BIG", "1", 1);
         auto client = own();
         auto be = f.backend();
-        auto a = be->prove_leaf(f.leaf("L1"));
+        auto a = be->prove_block(f.block_input("L1"));
         unsetenv("Z6M_FAKE_RESIDENT_BIG");
         REQUIRE_FALSE(a.has_value());
         CHECK(a.error().message.find("line over 1 MiB") != std::string::npos);
@@ -716,7 +716,7 @@ TEST_CASE("zisk backend: resident prover spawn, idle stop, crash fallback", "[zi
         std::atomic<bool> done{false};
         bool proved = false;
         std::thread t([&] {
-            proved = be->prove_leaf(f.leaf("L1")).has_value();
+            proved = be->prove_block(f.block_input("L1")).has_value();
             done = true;
         });
         // Time every call: a pid() that waited on the job's lock would take about 1.5 s.
@@ -749,14 +749,14 @@ TEST_CASE("zisk backend: resident prover spawn, idle stop, crash fallback", "[zi
                                                            f.d / "resident.log", std::string(kZiskVersionDefault));
         f.cfg.resident_client = client;
         auto be = f.backend();
-        auto a = be->prove_leaf(f.leaf("L1"));
+        auto a = be->prove_block(f.block_input("L1"));
         unsetenv("Z6M_FAKE_RESIDENT_CRASH_FILE");
         REQUIRE(a.has_value());
         CHECK(a->resident == true);
         CHECK(client->spawns() == 2);
         setenv("Z6M_FAKE_RESIDENT_CRASH", "1", 1);
         client->stop();
-        auto b = be->prove_leaf(f.leaf("L2"));
+        auto b = be->prove_block(f.block_input("L2"));
         unsetenv("Z6M_FAKE_RESIDENT_CRASH");
         REQUIRE(b.has_value());
         CHECK_FALSE(b->resident.has_value());
@@ -766,23 +766,23 @@ TEST_CASE("zisk backend: resident prover spawn, idle stop, crash fallback", "[zi
     SECTION("a failed job is reported, not retried one-shot") {
         setenv("Z6M_FAKE_ZISK_EXEC", "false", 1);
         auto be = f.backend();
-        auto bad = be->prove_leaf(f.leaf("L1"));
+        auto bad = be->prove_block(f.block_input("L1"));
         REQUIRE_FALSE(bad.has_value());
         unsetenv("Z6M_FAKE_ZISK_EXEC");
-        CHECK(bad.error().message.find("resident leaf: leaf failed") != std::string::npos);
+        CHECK(bad.error().message.find("resident block: block failed") != std::string::npos);
     }
 }
 
 TEST_CASE("zisk backend: inspect refuses another hash family; empty keys hash means blake3", "[zisk][fakezisk]") {
     Fixture f("zisk_hash_family");
     auto be = f.backend();
-    REQUIRE(be->prove_leaf(f.leaf("L1")).has_value());
+    REQUIRE(be->prove_block(f.block_input("L1")).has_value());
     setenv("Z6M_FAKE_INSPECT_HASH", "poseidon1", 1);
-    auto bad = be->prove_leaf(f.leaf("L2"));
+    auto bad = be->prove_block(f.block_input("L2"));
     REQUIRE_FALSE(bad.has_value());
     CHECK(bad.error().message.find("is a poseidon1 proof, the keys are blake3") != std::string::npos);
     f.cfg.zisk_hash = "poseidon1";
-    CHECK(f.backend()->prove_leaf(f.leaf("L2")).has_value());
+    CHECK(f.backend()->prove_block(f.block_input("L2")).has_value());
     unsetenv("Z6M_FAKE_INSPECT_HASH");
 }
 
@@ -880,7 +880,7 @@ TEST_CASE("a resident that exits before its ready line names its exit and error 
 TEST_CASE("the resident gets both proving keys, defaulting under ZISK_HOME", "[zisk][resident]") {
     BackendConfig c;
     c.zisk_resident = "/bin/true";
-    c.leaf_elf = "/x/leaf.elf";
+    c.guest_elf = "/x/guest.elf";
     const char* had = std::getenv("ZISK_HOME");
     const std::string saved = had ? had : "";
     setenv("ZISK_HOME", "/zh", 1);

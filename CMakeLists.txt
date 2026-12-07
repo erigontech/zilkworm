@@ -59,11 +59,6 @@ option(SILKWORM_FUZZER_SANITIZERS "CLang sanitizer options for fuzzers" OFF)
 option(SILKWORM_USE_MIMALLOC "Enable using mimalloc for dynamic memory management" ON)
 option(SILKWORM_ALLOW_UNUSED_VAR_WARNINGS "Turn unused variable errors into warnings" OFF)
 
-set(Z6M_CHAIN "" CACHE STRING "Chain config to compile in (not with Z6M_ROLLUP); the network named by an MFBD input is then ignored")
-if(Z6M_CHAIN)
-  add_compile_definitions(Z6M_CHAIN="${Z6M_CHAIN}")
-endif()
-
 # Compile-time selection of the trie fold's read-side state backend. OFF (default) =>
 # ActiveState is DirectState and the build is byte/behaviour-identical to today. ON =>
 # ActiveState is HashState (the SSZ/slib input path). Defines the Z6M_HASH_STATE macro
@@ -74,11 +69,6 @@ if(Z6M_HASH_STATE)
 endif()
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/z6m_rollup.cmake)
-
-option(Z6M_SINGLE_BUNDLE "Reject an MFBD input that holds more than one bundle" OFF)
-if(Z6M_SINGLE_BUNDLE)
-  add_compile_definitions(Z6M_SINGLE_BUNDLE)
-endif()
 
 # Host-execution / witness-generator node. HOST_EXEC changes the layout of
 # DirectState, so it is attached PUBLIC to silkworm_core and silkworm_dev and
@@ -106,11 +96,6 @@ endif()
 
 get_filename_component(SILKWORM_MAIN_DIR . ABSOLUTE)
 set(SILKWORM_MAIN_SRC_DIR "${SILKWORM_MAIN_DIR}/zilk_core")
-
-option(Z6M_POST_MERGE_ONLY "Leave out the pre-merge rules: reject every block with a non-zero difficulty" OFF)
-if(Z6M_POST_MERGE_ONLY)
-  add_compile_definitions(Z6M_POST_MERGE_ONLY)
-endif()
 
 option(Z6M_EEZ "Compile the Rollup0 (EEZ) execution rules; a chain config selects them at run time" ON)
 if(Z6M_EEZ)
@@ -152,7 +137,7 @@ if(ZILK_ROLLUP_BACKEND)
   endif()
   add_subdirectory(rollup/backend)
   add_subdirectory(rollup/driver)
-  add_subdirectory(rollup/leaf)
+  add_subdirectory(rollup/guest)
   add_subdirectory(rollup/prover_service)
 endif()
 

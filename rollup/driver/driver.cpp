@@ -26,20 +26,19 @@
 #include <set>
 #include <thread>
 
-#include <evmone_precompiles/sha256.hpp>
 #include <nlohmann/json.hpp>
 
 #include "chain_defaults.hpp"
 #include "dump_source.hpp"
+#include "file_util.hpp"
 #include "file_source.hpp"
 #include "hardware.hpp"
-#include "leaf_input.hpp"
+#include "guest_input.hpp"
 #include "node_source.hpp"
 #include "parse_u64.hpp"
 #include "proof_store.hpp"
 #include "range_plan.hpp"
 #include "remote_zisk_backend.hpp"
-#include "rpc_source.hpp"
 #include "shaping.hpp"
 
 namespace zilk::rollup {
@@ -57,68 +56,12 @@ void block_stop_signals() {
     pthread_sigmask(SIG_BLOCK, &set, nullptr);
 }
 
-std::string sha256_hex(std::span<const uint8_t> bytes) {
-    Bytes32 h;
-    evmone::crypto::sha256(reinterpret_cast<std::byte*>(h.data()), reinterpret_cast<const std::byte*>(bytes.data()),
-                           bytes.size());
-    return to_hex(h);
-}
-
-std::string sha256_hex(const std::string& s) {
-    return sha256_hex(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(s.data()), s.size()));
-}
-
-std::optional<std::string> read_file(const fs::path& p) {
-    std::ifstream in(p, std::ios::binary);
-    if (!in) return std::nullopt;
-    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-}
-
 std::optional<json> read_json(const fs::path& p) {
     auto t = read_file(p);
     if (!t) return std::nullopt;
     auto j = json::parse(*t, nullptr, false);
     if (j.is_discarded() || !j.is_object()) return std::nullopt;
     return j;
-}
-
-std::atomic<unsigned> g_tmp_seq{0};
-
-// Temp name in the same directory, fsync, rename, fsync of the directory.
-Result<void> write_atomic(const fs::path& target, std::string_view bytes) {
-    std::error_code ec;
-    fs::create_directories(target.parent_path(), ec);
-    if (ec) return fail("cannot create " + target.parent_path().string() + ": " + ec.message());
-    const fs::path tmp = target.string() + ".tmp." + std::to_string(getpid()) + "." + std::to_string(g_tmp_seq++);
-    auto bail = [&](const std::string& why) {
-        std::error_code rm;
-        fs::remove(tmp, rm);
-        return fail(why);
-    };
-    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0) return bail("cannot create " + tmp.string());
-    size_t done = 0;
-    while (done < bytes.size()) {
-        const ssize_t n = ::write(fd, bytes.data() + done, bytes.size() - done);
-        if (n <= 0) {
-            ::close(fd);
-            return bail("cannot write " + tmp.string());
-        }
-        done += static_cast<size_t>(n);
-    }
-    if (::fsync(fd) != 0) {
-        ::close(fd);
-        return bail("cannot fsync " + tmp.string());
-    }
-    ::close(fd);
-    fs::rename(tmp, target, ec);
-    if (ec) return bail("cannot rename to " + target.string() + ": " + ec.message());
-    const int dfd = ::open(target.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dfd >= 0) {
-        ::fsync(dfd);
-        ::close(dfd);
-    }
-    return {};
 }
 
 Result<void> write_framed_input(const fs::path& mfbd, const fs::path& out) {
@@ -199,8 +142,8 @@ std::string range_name(uint64_t a, uint64_t b) { return std::to_string(a) + "-" 
 
 class Driver {
 public:
-    Driver(const DriverOptions& o, WitnessSource& s, LeafExecutor& l, std::ostream& out, std::ostream& err)
-        : o_(o), source_(s), leaf_(l), out_(out), err_(err), chain_dir_(o.store / std::to_string(o.chain_id)),
+    Driver(const DriverOptions& o, WitnessSource& s, GuestExecutor& l, std::ostream& out, std::ostream& err)
+        : o_(o), source_(s), guest_(l), out_(out), err_(err), chain_dir_(o.store / std::to_string(o.chain_id)),
           tag_(std::string(l.tag())), pstore_(o.store, o.chain_id) {}
 
     int run();
@@ -232,12 +175,12 @@ private:
         e["to"] = o_.to;
         e["backend"] = o_.backend;
         e["prover"] = o_.backend == "mock" ? "mock" : o_.keys.prover;
-        e["leaf"] = tag_;
+        e["guest"] = tag_;
         e["startedAt"] = iso_time(sp.start);
         e["endedAt"] = iso_time(end);
         e["durationMs"] = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - sp.s0).count();
         if (!hardware_id_.empty()) e["hardwareId"] = hardware_id_;
-        if (backend_ && (kind == "leaf" || kind == "fold" || kind == "wrap" || kind == "calldata"))
+        if (backend_ && (kind == "block" || kind == "fold" || kind == "wrap" || kind == "calldata"))
             e["tool"] = std::string(backend_->tool());
         if (e.contains("tool")) e["real"] = is_real_tool(e["tool"].get<std::string>());
         return e;
@@ -296,14 +239,14 @@ private:
     static bool earlier_than(const json& j, std::optional<uint64_t> t) {
         return t && j.is_object() && j.contains("endedAtMs") && j["endedAtMs"].is_number_unsigned() && j["endedAtMs"].get<uint64_t>() < *t;
     }
-    struct LocalLeaf {
+    struct LocalBlock {
         Stream stream{};
         std::optional<uint64_t> steps;
         uint64_t ms = 0;
         bool cached = false;
         std::string error, result;
     };
-    LocalLeaf local_leaf(uint64_t n, const JobFacts& jf, const BlockRef* anchor);
+    LocalBlock local_block(uint64_t n, const JobFacts& jf, const BlockRef* anchor);
     int range_job_run();
     int calldata_stage(const ProofArtifact& wrapped, const BlockRef& anchor_ref, bool aggregate, uint64_t ra, uint64_t rb);
 
@@ -323,20 +266,20 @@ private:
     std::optional<JobFacts> load_witness_job(uint64_t n, std::string* why) const;
     Result<JobFacts> do_witness(uint64_t n, bool* skipped, const Span& sp, json& ev);
     void witness_phase(std::vector<std::optional<JobFacts>>& facts, std::vector<std::string>& errors);
-    bool leaf_valid(uint64_t n, const JobFacts& jf, const BlockRef* anchor, ProofArtifact* art, std::string* why,
+    bool block_valid(uint64_t n, const JobFacts& jf, const BlockRef* anchor, ProofArtifact* art, std::string* why,
                     std::optional<uint64_t>* steps) const;
-    struct LeafPrep {
+    struct BlockPrep {
         bool skipped = false;
         ProofArtifact art;
         std::optional<uint64_t> steps;
         std::string stop_result, stop_reason;
         Stream stream{};
         RangePublics range{};
-        LeafInput li;
+        BlockInput li;
         std::map<std::string, uint64_t> timing;
     };
-    LeafPrep prepare_leaf(uint64_t n, const JobFacts& jf, const BlockRef* anchor);
-    bool leaf_phase(const std::vector<JobFacts>& facts, std::vector<ProofArtifact>& arts);
+    BlockPrep prepare_block(uint64_t n, const JobFacts& jf, const BlockRef* anchor);
+    bool block_phase(const std::vector<JobFacts>& facts, std::vector<ProofArtifact>& arts);
     bool tag_ok(Stage s, uint64_t a, uint64_t b) const;
     Result<void> write_tag(Stage s, uint64_t a, uint64_t b);
     bool fold_valid(const TNode& n, const ProofArtifact& l, const ProofArtifact& r, ProofArtifact* art) const;
@@ -347,7 +290,7 @@ private:
 
     const DriverOptions& o_;
     WitnessSource& source_;
-    LeafExecutor& leaf_;
+    GuestExecutor& guest_;
     std::ostream& out_;
     std::ostream& err_;
     fs::path chain_dir_;
@@ -409,7 +352,7 @@ std::optional<JobFacts> Driver::load_witness_job(uint64_t n, std::string* why) c
             *why = "facts.json holds another block";
             return std::nullopt;
         }
-        auto w = f.witness_bytes == 0 ? std::optional<std::string>("") : read_file(d / "witness.json");
+        auto w = f.witness_bytes == 0 ? Result<std::string>("") : read_file(d / "witness.json");
         auto m = read_file(d / "block.mfbd");
         if (!w || !m || w->size() != f.witness_bytes || m->size() != f.mfbd_bytes || m->empty() ||
             sha256_hex(*w) != f.witness_sha || sha256_hex(*m) != f.mfbd_sha) {
@@ -440,7 +383,7 @@ Result<JobFacts> Driver::do_witness(uint64_t n, bool* skipped, const Span&, json
     if (auto l = label_network(*w, network); !l)
         return fail(std::string(to_string(l.error().kind)) + ": " + l.error().message);
     if (w->witness_json.empty() && tag_ == "fake")
-        return fail("the fake leaf needs witness JSON and this source supplies none");
+        return fail("the fake guest needs witness JSON and this source supplies none");
     const fs::path d = job_dir(n);
     JobFacts f;
     f.facts = w->facts;
@@ -619,32 +562,32 @@ void Driver::witness_phase(std::vector<std::optional<JobFacts>>& facts, std::vec
 
 bool Driver::tag_ok(Stage s, uint64_t a, uint64_t b) const {
     auto j = read_json(sidecar(s, a, b));
-    return j && j->contains("leaf") && (*j)["leaf"].is_string() && (*j)["leaf"].get<std::string>() == tag_;
+    return j && j->contains("guest") && (*j)["guest"].is_string() && (*j)["guest"].get<std::string>() == tag_;
 }
 
 Result<void> Driver::write_tag(Stage s, uint64_t a, uint64_t b) {
-    return write_atomic(sidecar(s, a, b), json{{"leaf", tag_}}.dump() + "\n");
+    return write_atomic(sidecar(s, a, b), json{{"guest", tag_}}.dump() + "\n");
 }
 
-bool Driver::leaf_valid(uint64_t n, const JobFacts& jf, const BlockRef* anchor, ProofArtifact* art, std::string* why,
+bool Driver::block_valid(uint64_t n, const JobFacts& jf, const BlockRef* anchor, ProofArtifact* art, std::string* why,
                         std::optional<uint64_t>* steps) const {
     const fs::path d = job_dir(n);
-    auto j = read_json(d / "leaf.json");
-    auto stream = read_file(d / "leaf.stream");
+    auto j = read_json(d / "block.json");
+    auto stream = read_file(d / "block.stream");
     if (!j || !stream || stream->size() != kStreamBytes) {
-        *why = "leaf.json or leaf.stream missing or wrong size";
+        *why = "block.json or block.stream missing or wrong size";
         return false;
     }
     try {
-        if (j->at("leaf").get<std::string>() != tag_ || j->at("backend").get<std::string>() != o_.backend ||
+        if (j->at("guest").get<std::string>() != tag_ || j->at("backend").get<std::string>() != o_.backend ||
             j->at("streamSha256").get<std::string>() != sha256_hex(*stream) ||
             j->at("witnessSha256").get<std::string>() != jf.witness_sha ||
             j->at("mfbdSha256").get<std::string>() != jf.mfbd_sha || j->at("block").get<uint64_t>() != n) {
-            *why = "leaf.json does not match the stream, witness, backend or leaf tag";
+            *why = "block.json does not match the stream, witness, backend or guest tag";
             return false;
         }
     } catch (const json::exception&) {
-        *why = "leaf.json field error";
+        *why = "block.json field error";
         return false;
     }
     Stream s;
@@ -652,20 +595,20 @@ bool Driver::leaf_valid(uint64_t n, const JobFacts& jf, const BlockRef* anchor, 
     auto range = decode(s, o_.chain_id);
     if (!range || range->terminal.number != n || range->anchor.number + 1 != n || range->terminal.hash != jf.facts.hash ||
         range->terminal.state_root != jf.facts.state_root || range->anchor.hash != jf.facts.parent_hash) {
-        *why = "leaf.stream does not decode to block " + std::to_string(n);
+        *why = "block.stream does not decode to block " + std::to_string(n);
         return false;
     }
     if (anchor != nullptr && range->anchor != *anchor) {
-        *why = "leaf.stream anchor is not the parent header of block " + std::to_string(n);
+        *why = "block.stream anchor is not the parent header of block " + std::to_string(n);
         return false;
     }
-    auto a = pstore_.load(o_.backend, Stage::leaf, n - 1, n);
-    if (!a || a->publics != s || !tag_ok(Stage::leaf, n - 1, n)) {
-        *why = "leaf artifact missing in the proof store";
+    auto a = pstore_.load(o_.backend, Stage::block, n - 1, n);
+    if (!a || a->publics != s || !tag_ok(Stage::block, n - 1, n)) {
+        *why = "block artifact missing in the proof store";
         return false;
     }
     if (auto v = backend_->verify(*a); !v) {
-        *why = "leaf artifact fails verify: " + v.error().message;
+        *why = "block artifact fails verify: " + v.error().message;
         return false;
     }
     *art = *a;
@@ -673,8 +616,8 @@ bool Driver::leaf_valid(uint64_t n, const JobFacts& jf, const BlockRef* anchor, 
     return true;
 }
 
-Driver::LeafPrep Driver::prepare_leaf(uint64_t n, const JobFacts& jf, const BlockRef* anchor) {
-    LeafPrep p;
+Driver::BlockPrep Driver::prepare_block(uint64_t n, const JobFacts& jf, const BlockRef* anchor) {
+    BlockPrep p;
     std::error_code ec;
     const fs::path d = job_dir(n);
     auto stop = [&](std::string_view result, std::string reason) {
@@ -683,44 +626,44 @@ Driver::LeafPrep Driver::prepare_leaf(uint64_t n, const JobFacts& jf, const Bloc
         return std::move(p);
     };
     std::string why;
-    if (leaf_valid(n, jf, anchor, &p.art, &why, &p.steps)) {
+    if (block_valid(n, jf, anchor, &p.art, &why, &p.steps)) {
         p.skipped = true;
         return p;
     }
-    fs::remove(d / "leaf.json", ec);
-    fs::remove(d / "leaf.stream", ec);
-    LeafJob lj;
+    fs::remove(d / "block.json", ec);
+    fs::remove(d / "block.stream", ec);
+    GuestRun lj;
     lj.mfbd = d / "block.mfbd";
     lj.witness_json = d / "witness.json";
     if (jf.witness_bytes == 0) fs::remove(lj.witness_json, ec);  // a source without witness JSON leaves no stale file
-    lj.out = d / "leaf.stream";
+    lj.out = d / "block.stream";
     lj.chain_id = o_.chain_id;
     lj.steps = &p.steps;
     lj.cancel = &cancel_ahead_;
     const auto x0 = std::chrono::steady_clock::now();
-    auto stream = leaf_.run(lj);
+    auto stream = guest_.run(lj);
     p.timing["localExecuteMs"] = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - x0).count());
     if (!stream)
-        return stop(stream.error().kind == LeafErrorKind::interrupted ? "interrupted" : "not_provable", std::string(to_string(stream.error().kind)) + ": " + stream.error().message +
+        return stop(stream.error().kind == GuestErrorKind::interrupted ? "interrupted" : "not_provable", std::string(to_string(stream.error().kind)) + ": " + stream.error().message +
                                               (stream.error().stderr_tail.empty() ? "" : " | " + stream.error().stderr_tail));
     auto range = decode(*stream, o_.chain_id);
-    if (!range) return stop("not_provable", "leaf stream does not decode: " + std::string(to_string(range.error())));
+    if (!range) return stop("not_provable", "block stream does not decode: " + std::string(to_string(range.error())));
     if (range->terminal.number != n || range->anchor.number + 1 != n || range->terminal.hash != jf.facts.hash ||
         range->terminal.state_root != jf.facts.state_root || range->anchor.hash != jf.facts.parent_hash)
-        return stop("not_provable", "leaf stream does not describe block " + std::to_string(n) + " of its witness");
+        return stop("not_provable", "block stream does not describe block " + std::to_string(n) + " of its witness");
     if (anchor && range->anchor != *anchor)
-        return stop("not_provable", "leaf stream anchor is not the parent header of block " + std::to_string(n));
+        return stop("not_provable", "block stream anchor is not the parent header of block " + std::to_string(n));
     p.stream = *stream;
     p.range = *range;
-    clear_tag(Stage::leaf, n - 1, n);
+    clear_tag(Stage::block, n - 1, n);
     const auto f0 = std::chrono::steady_clock::now();
-    const fs::path slots = chain_dir_ / "work" / ("leaf-" + std::to_string(n) + ".slots");
+    const fs::path slots = chain_dir_ / "work" / ("block-" + std::to_string(n) + ".slots");
     if (auto r = write_atomic(slots, to_hex(*stream) + "\n"); !r) return stop("failed", r.error().message);
     p.li.block_number = n;
     p.li.slots_file = slots;
     if (o_.backend == "zisk") {
-        p.li.elf = o_.keys.leaf_elf;
+        p.li.elf = o_.keys.guest_elf;
         p.li.input = d / "zisk.input";
         if (auto r = write_framed_input(d / "block.mfbd", p.li.input); !r) return stop("failed", r.error().message);
     }
@@ -729,17 +672,17 @@ Driver::LeafPrep Driver::prepare_leaf(uint64_t n, const JobFacts& jf, const Bloc
     return p;
 }
 
-bool Driver::leaf_phase(const std::vector<JobFacts>& facts, std::vector<ProofArtifact>& arts) {
+bool Driver::block_phase(const std::vector<JobFacts>& facts, std::vector<ProofArtifact>& arts) {
     // Block i+1 uploads while block i proves.
     const bool ahead = backend_->prefetches() && !o_.no_pipeline;
-    std::future<LeafPrep> next;
+    std::future<BlockPrep> next;
     for (size_t i = 0; i < facts.size(); ++i) {
         const uint64_t n = o_.from + i;
         const JobFacts& jf = facts[i];
         const fs::path d = job_dir(n);
         Span sp;
         auto stop = [&](std::string_view result, const std::string& reason) {
-            json e = base_event("leaf", result, sp);
+            json e = base_event("block", result, sp);
             e["block"] = n;
             e["blockHash"] = to_hex(jf.facts.hash);
             e["gasUsed"] = jf.facts.gas_used;
@@ -751,7 +694,7 @@ bool Driver::leaf_phase(const std::vector<JobFacts>& facts, std::vector<ProofArt
             cancel_ahead_.store(true);  // N+1 must not prove for nothing
             return false;
         };
-        LeafPrep p;
+        BlockPrep p;
         if (next.valid()) {
             p = next.get();
             sp = Span();  // the event times the proving of this block
@@ -765,7 +708,7 @@ bool Driver::leaf_phase(const std::vector<JobFacts>& facts, std::vector<ProofArt
                 if (!anchor) return stop("not_provable", why);
             }
             try {
-                p = prepare_leaf(n, jf, anchor ? &*anchor : nullptr);
+                p = prepare_block(n, jf, anchor ? &*anchor : nullptr);
             } catch (const std::exception& ex) {
                 return stop("failed", std::string("exception: ") + ex.what());
             }
@@ -773,7 +716,7 @@ bool Driver::leaf_phase(const std::vector<JobFacts>& facts, std::vector<ProofArt
         if (ScopedStopHandlers::stop_requested() && p.stop_result.empty() && !p.skipped) return stop("interrupted", "interrupted");
         if (!p.stop_result.empty()) return stop(p.stop_result, p.stop_reason);
         if (p.skipped) {
-            json e = base_event("leaf", "skipped", sp);
+            json e = base_event("block", "skipped", sp);
             e["block"] = n;
             e["blockHash"] = to_hex(jf.facts.hash);
             e["gasUsed"] = jf.facts.gas_used;
@@ -789,13 +732,13 @@ bool Driver::leaf_phase(const std::vector<JobFacts>& facts, std::vector<ProofArt
             const JobFacts* jf1 = &facts[i + 1];
             next = std::async(std::launch::async, [this, n1, jf1] {
                 block_stop_signals();
-                LeafPrep q;
+                BlockPrep q;
                 try {
-                    q = prepare_leaf(n1, *jf1, nullptr);
+                    q = prepare_block(n1, *jf1, nullptr);
                     if (q.stop_result.empty() && !q.skipped && !ScopedStopHandlers::stop_requested()) {
                         const auto u0 = std::chrono::steady_clock::now();
-                        // A failed upload ahead is retried by prove_leaf.
-                        if (backend_->prepare_leaf(q.li))
+                        // A failed upload ahead is retried by prove_block.
+                        if (backend_->prepare_block(q.li))
                             q.timing["aheadMs"] = static_cast<uint64_t>(
                                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - u0).count());
                     }
@@ -806,16 +749,16 @@ bool Driver::leaf_phase(const std::vector<JobFacts>& facts, std::vector<ProofArt
                 return q;
             });
         }
-        auto proved = backend_->prove_leaf(p.li);
+        auto proved = backend_->prove_block(p.li);
         if (!proved) return stop(ScopedStopHandlers::stop_requested() ? "interrupted" : "failed", proved.error().message);
-        if (proved->publics != p.stream) return stop("failed", "backend returned publics that differ from the leaf stream");
+        if (proved->publics != p.stream) return stop("failed", "backend returned publics that differ from the block stream");
         for (const auto& [k, v] : p.timing) proved->timing[k] = v;
         auto saved = pstore_.save(*proved);
         if (!saved) return stop("failed", saved.error().message);
-        if (auto r = write_tag(Stage::leaf, n - 1, n); !r) return stop("failed", r.error().message);
+        if (auto r = write_tag(Stage::block, n - 1, n); !r) return stop("failed", r.error().message);
         json lj_json;
         lj_json["block"] = n;
-        lj_json["leaf"] = tag_;
+        lj_json["guest"] = tag_;
         lj_json["backend"] = o_.backend;
         lj_json["streamSha256"] = sha256_hex(std::span<const uint8_t>(p.stream.data(), p.stream.size()));
         lj_json["witnessSha256"] = jf.witness_sha;
@@ -824,8 +767,8 @@ bool Driver::leaf_phase(const std::vector<JobFacts>& facts, std::vector<ProofArt
         lj_json["anchor"] = ref_json(p.range.anchor);
         lj_json["terminal"] = ref_json(p.range.terminal);
         if (p.steps) lj_json["steps"] = *p.steps;
-        if (auto r = write_atomic(d / "leaf.json", lj_json.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n"); !r) return stop("failed", r.error().message);
-        json e = base_event("leaf", "done", sp);
+        if (auto r = write_atomic(d / "block.json", lj_json.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n"); !r) return stop("failed", r.error().message);
+        json e = base_event("block", "done", sp);
         e["block"] = n;
         e["blockHash"] = to_hex(jf.facts.hash);
         e["gasUsed"] = jf.facts.gas_used;
@@ -868,7 +811,7 @@ int Driver::finish(int code, const std::string& note) {
     }
     json e = base_event("run", code == 0 ? "done" : "stopped", run_span_);
     if (!note.empty()) e["error"] = note;
-    if (o_.stop_after_leaf) e["stopAfter"] = "leaf";
+    if (o_.stop_after_block) e["stopAfter"] = "block";
     if (!range_id_.empty()) e["rangeId"] = range_id_;
     if (code != 0) e["removedOutputs"] = drop_outputs();
     events_.emit(std::move(e));
@@ -964,18 +907,18 @@ int Driver::run_locked() {
     for (size_t i = 0; i < wf.size(); ++i) {
         if (!wf[i]) {
             err_ << "block " << (o_.from + i) << " stops the range (witness): " << werr[i] << "\n";
-            // blocks before the failing one still get their leaves
+            // blocks before the failing one still get their block proofs
             std::vector<ProofArtifact> arts;
-            leaf_phase(facts, arts);
+            block_phase(facts, arts);
             return finish(1, "witness for block " + std::to_string(o_.from + i) + ": " + werr[i]);
         }
         facts.push_back(*wf[i]);
     }
     std::vector<ProofArtifact> arts;
-    if (!leaf_phase(facts, arts)) return finish(1, ScopedStopHandlers::stop_requested() ? "interrupted" : "a block is not provable");
-    if (o_.point_hook) o_.point_hook("after_leaves");
-    if (o_.stop_after_leaf) {
-        out_ << "range " << o_.from << "-" << o_.to << " leaf=" << tag_ << " backend=" << o_.backend << " stopped after leaf\n";
+    if (!block_phase(facts, arts)) return finish(1, ScopedStopHandlers::stop_requested() ? "interrupted" : "a block is not provable");
+    if (o_.point_hook) o_.point_hook("after_block_proofs");
+    if (o_.stop_after_block) {
+        out_ << "range " << o_.from << "-" << o_.to << " guest=" << tag_ << " backend=" << o_.backend << " stopped after block\n";
         return finish(0, "");
     }
 
@@ -1012,7 +955,7 @@ int Driver::run_locked() {
     tree["from"] = o_.from;
     tree["to"] = o_.to;
     tree["backend"] = o_.backend;
-    tree["leaf"] = tag_;
+    tree["guest"] = tag_;
     tree["levels"] = json::array();
     for (const auto& lv : levels) {
         json l = json::array();
@@ -1190,7 +1133,7 @@ int Driver::run_locked() {
         return finish(1, anchor_range.error().message);
     }
     if (const int rc = calldata_stage(wrapped, anchor_range->anchor, aggregate, ra, rb); rc != 0) return rc;
-    out_ << "range " << o_.from << "-" << o_.to << " leaf=" << tag_ << " backend=" << o_.backend << "\n";
+    out_ << "range " << o_.from << "-" << o_.to << " guest=" << tag_ << " backend=" << o_.backend << "\n";
     out_ << "calldata: " << (range_dir() / "calldata.json").string() << "\n";
     out_ << "anchor: " << (range_dir() / "anchor.json").string() << "\n";
     out_ << "tree: " << (range_dir() / "tree.json").string() << "\n";
@@ -1205,9 +1148,9 @@ int Driver::calldata_stage(const ProofArtifact& wrapped, const BlockRef& anchor_
     }
     json anchor = ref_json(anchor_ref);
     anchor["chainId"] = o_.chain_id;
-    anchor["leaf"] = tag_;
+    anchor["guest"] = tag_;
     json calldata = *cd;
-    calldata["leaf"] = tag_;
+    calldata["guest"] = tag_;
     {
         Span sp;
         auto ev = [&](std::string_view result) {
@@ -1254,21 +1197,21 @@ int Driver::calldata_stage(const ProofArtifact& wrapped, const BlockRef& anchor_
     return 0;
 }
 
-Driver::LocalLeaf Driver::local_leaf(uint64_t n, const JobFacts& jf, const BlockRef* anchor) {
-    LocalLeaf out;
+Driver::LocalBlock Driver::local_block(uint64_t n, const JobFacts& jf, const BlockRef* anchor) {
+    LocalBlock out;
     const fs::path d = job_dir(n);
     auto valid = [&](const Stream& s) -> std::string {
         auto range = decode(s, o_.chain_id);
-        if (!range) return "leaf stream does not decode: " + std::string(to_string(range.error()));
+        if (!range) return "block stream does not decode: " + std::string(to_string(range.error()));
         if (range->terminal.number != n || range->anchor.number + 1 != n || range->terminal.hash != jf.facts.hash ||
             range->terminal.state_root != jf.facts.state_root || range->anchor.hash != jf.facts.parent_hash)
-            return "leaf stream does not describe block " + std::to_string(n) + " of its witness";
-        if (anchor && range->anchor != *anchor) return "leaf stream anchor is not the parent header of block " + std::to_string(n);
+            return "block stream does not describe block " + std::to_string(n) + " of its witness";
+        if (anchor && range->anchor != *anchor) return "block stream anchor is not the parent header of block " + std::to_string(n);
         return "";
     };
-    auto j = read_json(d / "leaf.json");
-    auto cached = read_file(d / "leaf.stream");
-    if (j && cached && cached->size() == kStreamBytes && j->value("leaf", "") == tag_ && j->value("backend", "") == o_.backend &&
+    auto j = read_json(d / "block.json");
+    auto cached = read_file(d / "block.stream");
+    if (j && cached && cached->size() == kStreamBytes && j->value("guest", "") == tag_ && j->value("backend", "") == o_.backend &&
         j->value("witnessSha256", "") == jf.witness_sha && j->value("mfbdSha256", "") == jf.mfbd_sha &&
         j->value("streamSha256", "") == sha256_hex(*cached)) {
         std::memcpy(out.stream.data(), cached->data(), kStreamBytes);
@@ -1279,20 +1222,20 @@ Driver::LocalLeaf Driver::local_leaf(uint64_t n, const JobFacts& jf, const Block
         }
     }
     std::error_code ec;
-    fs::remove(d / "leaf.json", ec);
-    LeafJob lj;
+    fs::remove(d / "block.json", ec);
+    GuestRun lj;
     lj.mfbd = d / "block.mfbd";
     lj.witness_json = d / "witness.json";
     if (jf.witness_bytes == 0) fs::remove(lj.witness_json, ec);
-    lj.out = d / "leaf.stream";
+    lj.out = d / "block.stream";
     lj.chain_id = o_.chain_id;
     lj.steps = &out.steps;
     lj.cancel = &cancel_ahead_;
     const auto x0 = std::chrono::steady_clock::now();
-    auto stream = leaf_.run(lj);
+    auto stream = guest_.run(lj);
     out.ms = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - x0).count());
     if (!stream) {
-        out.result = stream.error().kind == LeafErrorKind::interrupted ? "interrupted" : "not_provable";
+        out.result = stream.error().kind == GuestErrorKind::interrupted ? "interrupted" : "not_provable";
         out.error = std::string(to_string(stream.error().kind)) + ": " + stream.error().message +
                     (stream.error().stderr_tail.empty() ? "" : " | " + stream.error().stderr_tail);
         return out;
@@ -1336,7 +1279,7 @@ int Driver::range_job_run() {
     std::mutex mu;
     std::condition_variable cv;
     std::vector<std::optional<JobFacts>> facts(count);
-    std::vector<std::optional<LocalLeaf>> local(count);
+    std::vector<std::optional<LocalBlock>> local(count);
     std::vector<std::map<std::string, uint64_t>> put_timing(count);
     std::vector<Span> put_span(count);
     std::string fatal, fatal_result, fatal_kind;
@@ -1392,7 +1335,7 @@ int Driver::range_job_run() {
             const Span ps;
             auto put = mfbd ? rp->put_range_block(range_id_, n, r->facts.hash, *mfbd) : Result<RangeProver::Put>(fail("cannot read block.mfbd"));
             if (!put) {
-                set_fatal("leaf", ScopedStopHandlers::stop_requested() ? "interrupted" : "failed",
+                set_fatal("block", ScopedStopHandlers::stop_requested() ? "interrupted" : "failed",
                           "upload of block " + std::to_string(n) + ": " + put.error().message);
                 break;
             }
@@ -1424,19 +1367,19 @@ int Driver::range_job_run() {
                 std::string why;
                 anchor = first_anchor(jf, &why);
                 if (!anchor) {
-                    set_fatal("leaf", "not_provable", "block " + std::to_string(n) + ": " + why);
+                    set_fatal("block", "not_provable", "block " + std::to_string(n) + ": " + why);
                     return;
                 }
             }
-            LocalLeaf l;
+            LocalBlock l;
             try {
-                l = local_leaf(n, jf, anchor ? &*anchor : nullptr);
+                l = local_block(n, jf, anchor ? &*anchor : nullptr);
             } catch (const std::exception& ex) {
                 l.result = "failed";
                 l.error = std::string("exception: ") + ex.what();
             }
             if (!l.error.empty()) {
-                set_fatal("leaf", l.result, "block " + std::to_string(n) + ": " + l.error);
+                set_fatal("block", l.result, "block " + std::to_string(n) + ": " + l.error);
                 return;
             }
             std::lock_guard lock(mu);
@@ -1470,12 +1413,12 @@ int Driver::range_job_run() {
             const Stream& want = job.want;
             const Span sp;
             const json entry = json::parse(job.entry);
-            auto have = pstore_.load(o_.backend, Stage::leaf, anchor_n, n);
-            if (have && have->remote_job == entry.value("jobId", "") && have->publics == want && tag_ok(Stage::leaf, anchor_n, n)) continue;
-            clear_tag(Stage::leaf, anchor_n, n);
+            auto have = pstore_.load(o_.backend, Stage::block, anchor_n, n);
+            if (have && have->remote_job == entry.value("jobId", "") && have->publics == want && tag_ok(Stage::block, anchor_n, n)) continue;
+            clear_tag(Stage::block, anchor_n, n);
             auto art = rp->fetch_range_block(range_id_, job.entry, want);
             Result<ProofArtifact> saved = art ? pstore_.save(*art) : Result<ProofArtifact>(std::unexpected(art.error()));
-            Result<void> tagged = saved ? write_tag(Stage::leaf, anchor_n, n) : Result<void>(std::unexpected(saved.error()));
+            Result<void> tagged = saved ? write_tag(Stage::block, anchor_n, n) : Result<void>(std::unexpected(saved.error()));
             for (size_t k = job.lo; tagged && k <= job.hi; ++k) {
                 const uint64_t bn = o_.from + k;
                 const bool top = k == job.hi;
@@ -1483,7 +1426,7 @@ int Driver::range_job_run() {
                 auto range = decode(bs, o_.chain_id);
                 json lj;
                 lj["block"] = bn;
-                lj["leaf"] = tag_;
+                lj["guest"] = tag_;
                 lj["backend"] = o_.backend;
                 lj["streamSha256"] = sha256_hex(std::span<const uint8_t>(bs.data(), bs.size()));
                 lj["witnessSha256"] = facts[k]->witness_sha;
@@ -1500,7 +1443,7 @@ int Driver::range_job_run() {
                     lj["proofBlocks"] = k_blocks;
                 }
                 lj["rangeId"] = range_id_;
-                tagged = write_atomic(job_dir(bn) / "leaf.json", lj.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n");
+                tagged = write_atomic(job_dir(bn) / "block.json", lj.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n");
             }
             json e = base_event("proof_fetch", tagged ? "done" : "failed", sp);
             e["event"] = "proof_fetch";
@@ -1549,7 +1492,7 @@ int Driver::range_job_run() {
         return finish(1, why);
     };
 
-    std::vector<bool> leaf_seen(count, false);
+    std::vector<bool> block_seen(count, false);
     std::set<std::string> fold_seen;
     std::string version;
     std::optional<uint64_t> server_t0;  // server clock at this run's first status
@@ -1594,12 +1537,12 @@ int Driver::range_job_run() {
         const json& blocks = last["blocks"];
         for (size_t i = 0; i < count && i < blocks.size(); ++i) {
             const json& b = blocks[i];
-            if (leaf_seen[i] || b.value("state", "") != "done") continue;
+            if (block_seen[i] || b.value("state", "") != "done") continue;
             const uint64_t pf = b.value("proofFirst", o_.from + i), pl = b.value("proofLast", o_.from + i);
             if (pf < o_.from || pl < pf || pl > o_.to || o_.from + i < pf || o_.from + i > pl)
-                return stop_range("leaf", "failed", "block " + std::to_string(o_.from + i) + ": the block proof span is malformed");
+                return stop_range("block", "failed", "block " + std::to_string(o_.from + i) + ": the block proof span is malformed");
             const size_t lo = static_cast<size_t>(pf - o_.from), hi = static_cast<size_t>(pl - o_.from);
-            std::vector<LocalLeaf> ls;
+            std::vector<LocalBlock> ls;
             std::vector<JobFacts> jfs;
             Span sp;
             {
@@ -1619,18 +1562,18 @@ int Driver::range_job_run() {
             Slots acc = to_slots(ls.front().stream);
             for (size_t k = 1; k < k_blocks; ++k) {
                 auto f = zilk::rollup::fold(acc, to_slots(ls[k].stream), o_.chain_id);
-                if (!f) return stop_range("leaf", "failed", "blocks " + std::to_string(pf) + ".." + std::to_string(pl) + ": the emulator streams do not chain at block " + std::to_string(pf + k));
+                if (!f) return stop_range("block", "failed", "blocks " + std::to_string(pf) + ".." + std::to_string(pl) + ": the emulator streams do not chain at block " + std::to_string(pf + k));
                 acc = *f;
             }
             const Stream want = to_stream(acc);
             if (b.value("publics", "") != to_hex(want))
-                return stop_range("leaf", "failed", (k_blocks == 1 ? "block " + std::to_string(n) : "blocks " + std::to_string(pf) + ".." + std::to_string(pl)) +
+                return stop_range("block", "failed", (k_blocks == 1 ? "block " + std::to_string(n) : "blocks " + std::to_string(pf) + ".." + std::to_string(pl)) +
                                                         ": block proof publics differ from the emulator stream");
             for (size_t k = lo; k <= hi; ++k)
                 if (blocks[k].value("hash", "") != to_hex(jfs[k - lo].facts.hash))
-                    return stop_range("leaf", "failed", "block " + std::to_string(o_.from + k) + ": the server holds another block hash");
-            for (size_t k = lo; k <= hi; ++k) leaf_seen[k] = true;
-            json e = base_event("leaf", earlier_than(b, server_t0) ? "skipped" : "done", sp);
+                    return stop_range("block", "failed", "block " + std::to_string(o_.from + k) + ": the server holds another block hash");
+            for (size_t k = lo; k <= hi; ++k) block_seen[k] = true;
+            json e = base_event("block", earlier_than(b, server_t0) ? "skipped" : "done", sp);
             e["block"] = n;
             e["firstBlock"] = pf;
             e["lastBlock"] = pl;
@@ -1701,7 +1644,7 @@ int Driver::range_job_run() {
         }
         if (state == "done") {
             bool all = true;
-            for (bool s : leaf_seen) all = all && s;
+            for (bool s : block_seen) all = all && s;
             if (all) break;
             waiting_local = true;
         }
@@ -1723,7 +1666,7 @@ int Driver::range_job_run() {
     }
     cv.notify_all();
     join_all();
-    if (!fetch_error.empty()) return stop_range("leaf", "failed", fetch_error);
+    if (!fetch_error.empty()) return stop_range("block", "failed", fetch_error);
 
     std::vector<Stream> streams;
     for (const auto& l : local) streams.push_back(l->stream);
@@ -1773,10 +1716,10 @@ int Driver::range_job_run() {
         if (wj.contains("gpu") && wj["gpu"].is_number_integer()) e["gpu"] = wj["gpu"];
         events_.emit(std::move(e));
     }
-    json tree = {{"chainId", o_.chain_id}, {"from", o_.from}, {"to", o_.to}, {"backend", o_.backend}, {"leaf", tag_},
-                 {"rangeId", range_id_}, {"order", "binary-counter"}, {"leaves", json::array()}, {"folds", json::array()}};
+    json tree = {{"chainId", o_.chain_id}, {"from", o_.from}, {"to", o_.to}, {"backend", o_.backend}, {"guest", tag_},
+                 {"rangeId", range_id_}, {"order", "binary-counter"}, {"blockProofs", json::array()}, {"folds", json::array()}};
     for (const auto& p : last["proofs"])
-        tree["leaves"].push_back({{"anchor", p.value("first", uint64_t{0}) - 1}, {"terminal", p.value("last", uint64_t{0})},
+        tree["blockProofs"].push_back({{"anchor", p.value("first", uint64_t{0}) - 1}, {"terminal", p.value("last", uint64_t{0})},
                                   {"blocks", p.value("blocks", uint64_t{1})}});
     for (const auto& f : last["folds"])
         tree["folds"].push_back({{"anchor", f.value("anchor", uint64_t{0})}, {"terminal", f.value("terminal", uint64_t{0})},
@@ -1805,7 +1748,7 @@ int Driver::range_job_run() {
     done["gpuLockMs"] = lock_wait;
     done["gpus"] = cards;
     events_.emit(std::move(done));
-    out_ << "range " << o_.from << "-" << o_.to << " leaf=" << tag_ << " backend=" << o_.backend << " rangeId=" << range_id_ << "\n";
+    out_ << "range " << o_.from << "-" << o_.to << " guest=" << tag_ << " backend=" << o_.backend << " rangeId=" << range_id_ << "\n";
     out_ << "calldata: " << (range_dir() / "calldata.json").string() << "\n";
     out_ << "anchor: " << (range_dir() / "anchor.json").string() << "\n";
     out_ << "tree: " << (range_dir() / "tree.json").string() << "\n";
@@ -1814,13 +1757,13 @@ int Driver::range_job_run() {
 
 constexpr const char* kUsage =
     "usage: z6m_rollup --chain chiado|gnosis --from A --to B --backend mock|zisk --store DIR\n"
-    "                  [--witness-source node|rpc|dir] [--node URL | --rpc URL | --witness-dir DIR]\n"
+    "                  [--witness-source node|dir] [--node URL | --witness-dir DIR]\n"
     "                  (a --witness-dir holding index.jsonl is a node witness dump; --node is then its fallback)\n"
-    "                  --leaf-cmd PATH [--leaf-arg ARG]... [--allow-fake-leaf]\n"
-    "                  [--leaf-timeout SECONDS] [--rpc-concurrency N<=4] [--witness-generator PATH]\n"
-    "                  [--stop-after leaf|calldata (default calldata; leaf: no fold, wrap or calldata)]\n"
-    "                  (--keys-json FILE | --leaf-vk HEX --root-c HEX --recurser-vk HEX | --test-keys (mock))\n"
-    "  zisk backend:    --zisk-cli PATH --zisk-dev-cli PATH --zisk-host PATH --leaf-elf PATH --aggregation-toml PATH\n"
+    "                  --guest-cmd PATH [--guest-arg ARG]... [--allow-fake-guest]\n"
+    "                  [--guest-timeout SECONDS] [--rpc-concurrency N<=4] [--witness-generator PATH]\n"
+    "                  [--stop-after block|calldata (default calldata; block: no fold, wrap or calldata)]\n"
+    "                  (--keys-json FILE | --program-vk HEX --root-c HEX --recurser-vk HEX | --test-keys (mock))\n"
+    "  zisk backend:    --zisk-cli PATH --zisk-dev-cli PATH --zisk-host PATH --guest-elf PATH --aggregation-toml PATH\n"
     "                  [--proving-key DIR] [--proving-key-snark DIR] [--gpu] [--zisk-timeout-s N (3600)]\n"
     "                   [--zisk-version V (else keys.json zisk, else env ZISK_VERSION, else the build default)] [--zisk-resident Z6M_PROVER_ZISK [--zisk-resident-idle-s N (30)]]\n"
     "  remote zisk:     --prover-url http://127.0.0.1:PORT [--prover-poll-ms N (2000)] [--prover-url-allow-remote]\n"
@@ -1834,7 +1777,7 @@ constexpr const char* kUsage =
 
 }  // namespace
 
-int run_slice(const DriverOptions& options, WitnessSource& source, LeafExecutor& leaf, std::ostream& out,
+int run_slice(const DriverOptions& options, WitnessSource& source, GuestExecutor& guest, std::ostream& out,
               std::ostream& err) {
     if (options.from == 0 || options.to < options.from) {
         err << "error: need 1 <= from <= to\n";
@@ -1851,7 +1794,7 @@ int run_slice(const DriverOptions& options, WitnessSource& source, LeafExecutor&
     ensure_sigchld_default();
     const ScopedStopHandlers handlers;
     try {
-        return Driver(options, source, leaf, out, err).run();
+        return Driver(options, source, guest, out, err).run();
     } catch (const std::exception& e) {
         err << "error: " << e.what() << "\n";
         const int sig = ScopedStopHandlers::stop_signal();
@@ -1864,29 +1807,29 @@ namespace {
 int run_cli_impl(const std::vector<std::string>& args, std::ostream& out, std::ostream& err) {
     static const std::set<std::string> kValueFlags = [] {
         std::set<std::string> f = {"--chain",          "--from",         "--to",          "--backend",
-                                   "--store",          "--rpc",          "--witness-dir", "--leaf-cmd",
-                                   "--node",           "--witness-source", "--leaf-arg",  "--leaf-timeout",
+                                   "--store",          "--witness-dir", "--guest-cmd",
+                                   "--node",           "--witness-source", "--guest-arg",  "--guest-timeout",
                                    "--rpc-concurrency", "--witness-generator", "--stop-after"};
         f.insert(std::begin(kBackendValueFlags), std::end(kBackendValueFlags));
         return f;
     }();
     std::map<std::string, std::string> opt;
-    std::vector<std::string> leaf_args;
+    std::vector<std::string> guest_args;
     bool fake = false;
     for (size_t i = 0; i < args.size(); ++i) {
         const std::string& k = args[i];
-        if (k == "--allow-fake-leaf" || k == "--test-keys" || k == "--gpu" || k == "--prover-url-allow-remote" ||
+        if (k == "--allow-fake-guest" || k == "--test-keys" || k == "--gpu" || k == "--prover-url-allow-remote" ||
             k == "--remote-no-local-inspect" || k == "--no-pipeline" || k == "--range-job") {
-            const bool given = k == "--allow-fake-leaf" ? fake : opt.contains(k);
+            const bool given = k == "--allow-fake-guest" ? fake : opt.contains(k);
             if (given) {
                 err << "error: " << k << " given twice\n" << kUsage;
                 return 2;
             }
-            if (k == "--allow-fake-leaf") fake = true;
+            if (k == "--allow-fake-guest") fake = true;
             else opt[k] = "1";
         } else if (kValueFlags.contains(k) && i + 1 < args.size()) {
-            if (k == "--leaf-arg") {
-                leaf_args.push_back(args[++i]);
+            if (k == "--guest-arg") {
+                guest_args.push_back(args[++i]);
             } else if (opt.contains(k)) {
                 err << "error: " << k << " given twice\n" << kUsage;
                 return 2;
@@ -1902,7 +1845,7 @@ int run_cli_impl(const std::vector<std::string>& args, std::ostream& out, std::o
         err << "error: " << m << "\n" << kUsage;
         return 2;
     };
-    for (const char* req : {"--chain", "--from", "--to", "--store", "--leaf-cmd"})
+    for (const char* req : {"--chain", "--from", "--to", "--store", "--guest-cmd"})
         if (!opt.contains(req)) return usage(std::string("missing ") + req);
     DriverOptions o;
     o.chain_id = chain_id_from_name(opt["--chain"]);
@@ -1914,18 +1857,18 @@ int run_cli_impl(const std::vector<std::string>& args, std::ostream& out, std::o
     if (o.backend != "mock" && o.backend != "zisk") return usage("--backend must be mock or zisk");
     o.store = opt["--store"];
     const bool dump = opt.contains("--witness-dir") && DumpWitnessSource::is_dump_dir(opt["--witness-dir"]);
-    const int urls = static_cast<int>(opt.contains("--node") && !dump) + static_cast<int>(opt.contains("--rpc")) + static_cast<int>(opt.contains("--witness-dir"));
-    if (urls > 1) return usage("give at most one of --node, --rpc and --witness-dir (a dump dir may add --node as its fallback)");
+    const int urls = static_cast<int>(opt.contains("--node") && !dump) + static_cast<int>(opt.contains("--witness-dir"));
+    if (urls > 1) return usage("give at most one of --node and --witness-dir (a dump dir may add --node as its fallback)");
     std::string wsrc = opt.contains("--witness-source") ? opt["--witness-source"] : "";
-    if (!wsrc.empty() && wsrc != "node" && wsrc != "rpc" && wsrc != "dir") return usage("--witness-source must be node, rpc or dir");
-    const std::string implied = opt.contains("--rpc") ? "rpc" : opt.contains("--witness-dir") ? "dir" : opt.contains("--node") ? "node" : "";
+    if (!wsrc.empty() && wsrc != "node" && wsrc != "dir") return usage("--witness-source must be node or dir");
+    const std::string implied = opt.contains("--witness-dir") ? "dir" : opt.contains("--node") ? "node" : "";
     if (!wsrc.empty() && !implied.empty() && wsrc != implied) return usage("--witness-source " + wsrc + " contradicts --" + (implied == "dir" ? "witness-dir" : implied));
     if (wsrc.empty()) wsrc = implied.empty() ? "node" : implied;  // the live z6m_node is the default
     if (wsrc == "dir" && !opt.contains("--witness-dir")) return usage("--witness-source dir needs --witness-dir");
     if (opt.contains("--stop-after")) {
         const std::string& s = opt["--stop-after"];
-        if (s != "leaf" && s != "calldata") return usage("--stop-after must be leaf or calldata, got '" + s + "'");
-        o.stop_after_leaf = s == "leaf";
+        if (s != "block" && s != "calldata") return usage("--stop-after must be block or calldata, got '" + s + "'");
+        o.stop_after_block = s == "block";
     }
 
     o.no_pipeline = opt.contains("--no-pipeline");
@@ -1934,13 +1877,13 @@ int run_cli_impl(const std::vector<std::string>& args, std::ostream& out, std::o
     opt.erase("--range-job");
     if (o.range_job && (o.backend != "zisk" || !opt.contains("--prover-url")))
         return usage("--range-job needs --backend zisk and --prover-url");
-    if (o.range_job && o.stop_after_leaf) return usage("--range-job proves the whole range; --stop-after leaf does not apply");
+    if (o.range_job && o.stop_after_block) return usage("--range-job proves the whole range; --stop-after block does not apply");
     BackendConfig& k = o.keys;
     if (auto r = apply_backend_flags(opt, o.backend, k); !r) return usage(r.error().message);
     if (o.backend == "zisk" && !k.prover_url.empty()) {
-        if (!opt.contains("--leaf-elf") && !k.leaf_elf_sha256) return usage("--prover-url needs --leaf-elf or --keys-json with leafElfSha256");
+        if (!opt.contains("--guest-elf") && !k.guest_elf_sha256) return usage("--prover-url needs --guest-elf or --keys-json with guestElfSha256");
     } else if (o.backend == "zisk") {
-        if (!opt.contains("--leaf-elf")) return usage("--backend zisk needs --leaf-elf");
+        if (!opt.contains("--guest-elf")) return usage("--backend zisk needs --guest-elf");
         if (o.to > o.from && !opt.contains("--aggregation-toml")) return usage("--backend zisk needs --aggregation-toml for a range of more than one block");
     }
     if (opt.contains("--witness-generator")) {
@@ -1949,42 +1892,32 @@ int run_cli_impl(const std::vector<std::string>& args, std::ostream& out, std::o
     }
 
     uint64_t timeout = 600, conc = 4;
-    if (opt.contains("--leaf-timeout") && (!parse_u64(opt["--leaf-timeout"], timeout) || timeout == 0 || timeout > 86400 * 365))
-        return usage("bad --leaf-timeout");
-    if (opt.contains("--rpc-concurrency") && (!parse_u64(opt["--rpc-concurrency"], conc) || conc == 0 || conc > kMaxRpcInFlight))
+    if (opt.contains("--guest-timeout") && (!parse_u64(opt["--guest-timeout"], timeout) || timeout == 0 || timeout > 86400 * 365))
+        return usage("bad --guest-timeout");
+    if (opt.contains("--rpc-concurrency") && (!parse_u64(opt["--rpc-concurrency"], conc) || conc == 0 || conc > 4))
         return usage("--rpc-concurrency must be 1..4");
 
     ExternalCommandOptions lo;
-    if (resolve_command(opt["--leaf-cmd"]).empty())
-        return usage("--leaf-cmd '" + opt["--leaf-cmd"] + "' is not an executable file or a command on PATH");
-    lo.argv.push_back(opt["--leaf-cmd"]);
-    for (auto& a : leaf_args) {
-        if (a.starts_with("--fake-leaf") && !fake) return usage("--leaf-arg may not carry the fake-leaf flag; use --allow-fake-leaf");
-        if (a == kFakeLeafFlag) continue;  // the driver adds it itself
+    if (resolve_command(opt["--guest-cmd"]).empty())
+        return usage("--guest-cmd '" + opt["--guest-cmd"] + "' is not an executable file or a command on PATH");
+    lo.argv.push_back(opt["--guest-cmd"]);
+    for (auto& a : guest_args) {
+        if (a.starts_with("--fake-guest") && !fake) return usage("--guest-arg may not carry the fake-guest flag; use --allow-fake-guest");
+        if (a == kFakeGuestFlag) continue;  // the driver adds it itself
         lo.argv.push_back(a);
     }
     if (fake) {
-        lo.argv.push_back(kFakeLeafFlag);
-        lo.leaf_tag = "fake";
+        lo.argv.push_back(kFakeGuestFlag);
+        lo.guest_tag = "fake";
     }
     lo.timeout = std::chrono::seconds(static_cast<int64_t>(timeout));
-    ExternalCommandLeafExecutor leaf(lo);
+    ExternalCommandGuestExecutor guest(lo);
 
     std::unique_ptr<WitnessSource> source;
     if (wsrc == "node") {
         NodeSourceOptions no;
         no.url = opt.contains("--node") ? opt["--node"] : default_node_url(o.chain_id);
         auto r = NodeWitnessSource::open(no);
-        if (!r) {
-            err << "error: " << r.error().message << "\n";
-            return 1;
-        }
-        source = std::move(*r);
-        o.witness_concurrency = static_cast<unsigned>(conc);
-    } else if (wsrc == "rpc") {
-        RpcSourceOptions ro;
-        ro.url = opt.contains("--rpc") ? opt["--rpc"] : default_rpc_url(o.chain_id);
-        auto r = RpcWitnessSource::open(ro);
         if (!r) {
             err << "error: " << r.error().message << "\n";
             return 1;
@@ -2007,7 +1940,7 @@ int run_cli_impl(const std::vector<std::string>& args, std::ostream& out, std::o
         source = std::make_unique<FileWitnessSource>(opt["--witness-dir"]);
         o.witness_concurrency = 1;
     }
-    return run_slice(o, *source, leaf, out, err);
+    return run_slice(o, *source, guest, out, err);
 }
 
 }  // namespace

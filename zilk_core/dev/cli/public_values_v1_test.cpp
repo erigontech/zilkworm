@@ -49,10 +49,10 @@ void check_vectors(const char* path, [[maybe_unused]] const char* network, uint6
     if (g_failures) return;
 
     uint8_t got[public_values_v1::kSize];
-    for (const auto& leaf : doc["leaves"]) {
-        const auto& fl = leaf["fields"];
+    for (const auto& block_proof : doc["block_proofs"]) {
+        const auto& fl = block_proof["fields"];
         uint8_t want[public_values_v1::kSize];
-        check(hex_to_bytes(leaf["stream_hex"], want, sizeof(want)), "stream_hex is 256 bytes");
+        check(hex_to_bytes(block_proof["stream_hex"], want, sizeof(want)), "stream_hex is 256 bytes");
 
         StateTransition::Result r;
         r.success = true;
@@ -68,7 +68,7 @@ void check_vectors(const char* path, [[maybe_unused]] const char* network, uint6
 
         std::memset(got, 0xAA, sizeof(got));
         public_values_v1::pack(r, got);
-        check(std::memcmp(got, want, sizeof(got)) == 0, "leaf stream equals the vector");
+        check(std::memcmp(got, want, sizeof(got)) == 0, "block stream equals the vector");
         bool le = r.chain_id == chain_id;
         for (size_t i = 0; i < 8; ++i) le = le && got[4 + i] == ((chain_id >> (8 * i)) & 0xFF);
         check(le, "chainId of the vector set in the stream");
@@ -92,7 +92,7 @@ int main() {
     uint8_t zero[public_values_v1::kSize] = {};
     check(std::memcmp(got, zero, sizeof(got)) == 0, "failed result packs to zeros");
 
-#ifdef Z6M_ROLLUP_EEZ
+#ifdef Z6M_ROLLUP
     StateTransition::Result e;
     e.success = true;
     e.eez = true;

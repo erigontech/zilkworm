@@ -119,8 +119,8 @@ check "TERM during backoff starts no new ssh" [ "$(wc -l <"$CALLS")" = 1 ]
 for sig in INT HUP; do
   rm -f "$W/ssh_term" "$W/ssh_pid"
   : >"$CALLS"
-  # background jobs start with INT ignored; restore it
-  FAKE_SSH_MODE=hang python3 -c 'import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execv(sys.argv[1], sys.argv[1:])' \
+  # INT is ignored in background jobs, HUP under nohup
+  FAKE_SSH_MODE=hang python3 -c 'import os, signal, sys; [signal.signal(s, signal.SIG_DFL) for s in (signal.SIGINT, signal.SIGHUP)]; os.execv(sys.argv[1], sys.argv[1:])' \
     "$TUNNEL" "${BASE[@]}" --log "$W/t4$sig.log" 2>/dev/null &
   TP=$!
   for _ in $(seq 100); do [ -s "$W/ssh_pid" ] && break; sleep 0.05; done

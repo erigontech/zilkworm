@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 The Zilkworm Authors
 # SPDX-License-Identifier: Apache-2.0
-"""Live proving loop: leaf-proves every block at the tip, settles ranges on a local anvil."""
+"""Live proving loop: proves every block at the tip, settles ranges on a local anvil."""
 import argparse
 import collections
 import hashlib
@@ -23,7 +23,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 SETTLE_SIG = "submitRange(bytes,bytes,bool)"
-STAGES = ("witness", "leaf", "fold", "wrap", "calldata")
+STAGES = ("witness", "block", "fold", "wrap", "calldata")
 BACKOFF = (10, 30, 60)
 BLOCK_BACKOFF = (2, 5, 10)
 MAX_UNSETTLED = 2000
@@ -32,10 +32,10 @@ EVENTS_KEEP_BYTES = 20 << 20
 EVENTS_ROTATE_BYTES = 50 << 20
 LOG_KEEP_FILES = 500
 LOCAL_CHAIN_ID = 31337
-# leaf, fold, wrap s; 0 keeps the job-time watchdog.
+# block, fold, wrap s; 0 keeps the job-time watchdog.
 TIMEOUTS = {"mock": (100, 0, 0), "zisk": (1800, 1800, 3600)}
 WITNESS_MARGIN_S = 300
-ZISK_PATH_FLAGS = ("zisk_cli", "zisk_dev_cli", "zisk_host", "leaf_elf", "aggregation_toml", "proving_key",
+ZISK_PATH_FLAGS = ("zisk_cli", "zisk_dev_cli", "zisk_host", "guest_elf", "aggregation_toml", "proving_key",
                    "proving_key_snark", "keys_json")
 ZISK_TOOL_FLAGS = ("zisk_cli", "zisk_dev_cli", "zisk_host", "aggregation_toml")
 FORWARD = ("tool", "hardwareId", "remoteJob", "prover")
@@ -45,8 +45,8 @@ FORWARD_BOOL = ("localInspect", "real", "resident")
 REMOTE_MARGIN_S = 300
 BYTES32 = re.compile(r"^0x[0-9a-fA-F]{64}$")
 # Mirrors rollup/driver/chain_defaults.hpp.
-CHAINS = {"chiado": (10200, "http://127.0.0.1:18545", "http://127.0.0.1:18572"),
-          "gnosis": (100, "http://127.0.0.1:28545", "http://127.0.0.1:28572")}
+CHAINS = {"chiado": (10200, "http://127.0.0.1:18572"),
+          "gnosis": (100, "http://127.0.0.1:28572")}
 # Node witness dumps: <dir>/<n>.mfbd plus index.jsonl; read only.
 DUMP_DIRS = {"gnosis": os.path.expanduser("~/nodes/gnosis/witness_dump")}
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -79,13 +79,6 @@ def http_json(url, payload=None, timeout=5):
         return json.loads(r.read())
 
 
-def rpc(url, method, params=(), timeout=5):
-    j = http_json(url, {"jsonrpc": "2.0", "id": 1, "method": method, "params": list(params)}, timeout)
-    if "error" in j:
-        raise RuntimeError("rpc %s: %s" % (method, j["error"]))
-    return j["result"]
-
-
 def host_port(url):
     return urlparse(url).netloc
 
@@ -116,11 +109,11 @@ class Job:
         self.tmin, self.tmax = {}, {}
         self.running, self.done = set(), set()
         self.ms = {}
-        self.leaf_steps = {}
-        self.leaf_spans = []  # [first, last] of every block proof
+        self.block_steps = {}
+        self.block_spans = []  # [first, last] of every block proof
         self.fold_events = 0
         self.fwd = {}
-        self.leaf_fwd = {}
+        self.block_fwd = {}
         self.job_error = self.job_failed_kind = self.run_error = None
         self.durations = {}
         self.range_id = None  # --range-job: the server's range id
@@ -208,13 +201,12 @@ class Loop:
         self.head_seen = None
         self.tip_ts = None
         self.node_head = None
-        self.erigon_ok = True
         self.node_ok = True
         self.anvil_ok = True
         self.last_error = None
         self.state = "starting"
         self.elf_sha = sha256_file(a.elf) if a.elf and os.path.isfile(a.elf) else ""
-        self.leaf_ms = collections.deque(maxlen=64)
+        self.block_ms = collections.deque(maxlen=64)
         self.job_ms = collections.deque(maxlen=64)
         self.ts_samples = collections.deque(maxlen=64)
         self.lag_samples = collections.deque(maxlen=4000)
@@ -292,18 +284,15 @@ class Loop:
         return sum(d) / len(d) if d else None
 
     def sources(self):
-        if self.a.witness_source in ("node", "dir", "dump"):
-            src = self.a.witness_source
-            return {"tip": src, "hashes": src, "timestamps": "store", "witness": src, "settlement": self.a.settle_chain}
-        return {"tip": "erigon", "hashes": "erigon", "timestamps": "store", "witness": "erigon",
-                "settlement": self.a.settle_chain}
+        src = self.a.witness_source
+        return {"tip": src, "hashes": src, "timestamps": "store", "witness": src, "settlement": self.a.settle_chain}
 
     def witness_url(self):
         if self.a.witness_source == "dir":
             return self.a.witness_dir
         if self.a.witness_source == "dump":
             return self.a.dump_dir
-        return host_port(self.a.node_url if self.a.witness_source == "node" else self.a.erigon_rpc)
+        return host_port(self.a.node_url)
 
     def lags(self):
         if self.tip is None or self.terminal is None:
@@ -317,7 +306,7 @@ class Loop:
         in_flight = [] if job is None else [{"range": job.name, "stage": job.stage, "since": iso(job.stage_since),
                                              "attempt": job.attempt, "rangeId": job.range_id,
                                              "blocksProven": len(job.hashes) if job.range_id else None}]
-        pb = self.avg(self.leaf_ms)
+        pb = self.avg(self.block_ms)
         pl, sl = self.lags()
         s = {"v": 1, "updatedAt": iso(), "pid": os.getpid(), "state": self.compute_state(), "backend": a.backend,
              "rangeSize": a.range_size, "depth": a.settle_depth, "settleDepth": a.settle_depth, "parallel": 1,
@@ -359,7 +348,7 @@ class Loop:
             return "anchoring"
         if self.halted:
             return "settle_halted"
-        src_ok = {"node": self.node_ok, "rpc": self.erigon_ok, "dir": True, "dump": self.dump_ok}[self.a.witness_source]
+        src_ok = {"node": self.node_ok, "dir": True, "dump": self.dump_ok}[self.a.witness_source]
         if not src_ok or not self.anvil_ok:
             return "retrying"
         if any(self.attempts.get(k, 0) and v > time.time() for k, v in list(self.retry_at.items())):
@@ -442,19 +431,6 @@ class Loop:
             ok = True
         if a.witness_source == "dump":
             ok = self.poll_dump_head()
-        if a.witness_source == "rpc":
-            try:
-                b = rpc(a.erigon_rpc, "eth_getBlockByNumber", ["latest", False])
-                self.set_head(int(b["number"], 16), b["hash"], b["stateRoot"])
-                self.tip_ts = int(b["timestamp"], 16)
-                self.erigon_ok = True
-                self.mark_outage("erigon", True)
-                self.clear_error("erigon:")
-                ok = True
-            except Exception as ex:
-                self.erigon_ok = False
-                self.mark_outage("erigon", False, str(ex))
-                self.last_error = "erigon: %s" % ex
         return ok
 
     def note_root(self, n, h, root):
@@ -570,14 +546,14 @@ class Loop:
             self.loop_event("warning", message="behind: %s. %s" % (self.behind_reason, self.recommend()))
 
     def recommend(self):
-        pj, lm, bt = self.avg(self.job_ms), self.avg(self.leaf_ms), self.block_time
+        pj, lm, bt = self.avg(self.job_ms), self.avg(self.block_ms), self.block_time
         if not (pj and bt):
             return "no timing data yet for a recommendation"
         util = pj / (bt * 1000.0)
-        msg = "a block job takes %.0f ms (leaf %.0f ms) against a block every %.1f s, %.0f%% of one sequential driver; " % (
+        msg = "a block job takes %.0f ms (block proof %.0f ms) against a block every %.1f s, %.0f%% of one sequential driver; " % (
             pj, lm or 0, bt, 100 * util)
         if util > 0.8:
-            return msg + "one driver cannot keep up: speed up the leaf or add parallel catch-up (not implemented)"
+            return msg + "one driver cannot keep up: speed up the block proof or add parallel catch-up (not implemented)"
         return msg + "proving capacity is not the limit, check node and settlement delays"
 
     def measure_block_time(self):
@@ -665,22 +641,22 @@ class Loop:
                     kj = json.load(f)
             except (OSError, ValueError) as ex:
                 raise Fatal("cannot read --keys-json %s: %s" % (a.keys_json, ex))
-            for flag, key in (("leaf_vk", "leafProgramVK"), ("root_c", "leafRootC"), ("recurser_vk", "recurserVK")):
+            for flag, key in (("program_vk", "programVK"), ("root_c", "rootC"), ("recurser_vk", "recurserVK")):
                 got, mine = kj.get(key), getattr(a, flag)
                 if not (isinstance(got, str) and BYTES32.match(got)):
                     raise Fatal("keys.json %s is not a bytes32: %r" % (key, got))
                 if mine and mine.lower() != got.lower():
                     raise Fatal("--%s %s differs from keys.json %s %s" % (flag.replace("_", "-"), mine, key, got))
-            pinned = str(kj.get("leafElfSha256") or "").lower().removeprefix("0x")
-            if pinned and a.leaf_elf:
+            pinned = str(kj.get("guestElfSha256") or "").lower().removeprefix("0x")
+            if pinned and a.guest_elf:
                 try:
-                    got = sha256_file(a.leaf_elf)
+                    got = sha256_file(a.guest_elf)
                 except OSError as ex:
-                    raise Fatal("cannot read --leaf-elf %s: %s" % (a.leaf_elf, ex))
+                    raise Fatal("cannot read --guest-elf %s: %s" % (a.guest_elf, ex))
                 if got != pinned:
-                    raise Fatal("keys.json leafElfSha256 %s differs from --leaf-elf sha256 %s" % (pinned, got))
+                    raise Fatal("keys.json guestElfSha256 %s differs from --guest-elf sha256 %s" % (pinned, got))
             elif pinned and a.elf_sha256 and pinned != a.elf_sha256.lower().removeprefix("0x"):
-                raise Fatal("keys.json leafElfSha256 %s differs from --elf-sha256 %s" % (pinned, a.elf_sha256))
+                raise Fatal("keys.json guestElfSha256 %s differs from --elf-sha256 %s" % (pinned, a.elf_sha256))
         k = {}
         if a.backend == "mock":
             vec = {}
@@ -688,13 +664,13 @@ class Loop:
                 with open(a.vectors) as f:
                     vec = json.load(f)
             k = vec.get("constants", {}).get("example_keys", {})
-        self.leaf_vk = a.leaf_vk or kj.get("leafProgramVK") or k.get("leaf_program_vk")
-        self.root_c = a.root_c or kj.get("leafRootC") or k.get("root_c_vadcop_final")
+        self.program_vk = a.program_vk or kj.get("programVK") or k.get("program_vk")
+        self.root_c = a.root_c or kj.get("rootC") or k.get("root_c_vadcop_final")
         self.recurser_vk = a.recurser_vk or kj.get("recurserVK") or k.get("recurser_vk")
-        if not (self.leaf_vk and self.root_c and self.recurser_vk):
+        if not (self.program_vk and self.root_c and self.recurser_vk):
             if a.backend == "zisk":
-                raise Fatal("zisk keys missing: pass --keys-json or --leaf-vk --root-c --recurser-vk")
-            raise Fatal("keys missing: pass --leaf-vk --root-c --recurser-vk or --vectors")
+                raise Fatal("zisk keys missing: pass --keys-json or --program-vk --root-c --recurser-vk")
+            raise Fatal("keys missing: pass --program-vk --root-c --recurser-vk or --vectors")
 
     def ensure_settle_chain(self):
         a, s = self.a, self.settle
@@ -706,7 +682,7 @@ class Loop:
             raise Fatal("contract %s is for source chain %d, the config says %d" % (s.contract, info["chainId"], a.chain_id))
         if not info["proofSystem"].startswith("zisk"):
             raise Fatal("contract %s has proofSystem %r, not zisk" % (s.contract, info["proofSystem"]))
-        for k, mine in (("leafProgramVK", self.leaf_vk), ("leafRootC", self.root_c), ("recurserVK", self.recurser_vk)):
+        for k, mine in (("programVK", self.program_vk), ("rootC", self.root_c), ("recurserVK", self.recurser_vk)):
             if info[k] != mine.lower():
                 raise Fatal("contract %s %s %s differs from the loop's %s" % (s.contract, k, info[k], mine))
         try:
@@ -792,7 +768,7 @@ class Loop:
             if not a.verifier_address:
                 raise Fatal("--verifier-address is required for backend %s" % a.backend)
             self.require_real_verifier(a.verifier_address)
-        env = dict(os.environ, POSTER=self.poster, LEAF_VK=self.leaf_vk, LEAF_ROOTC=self.root_c,
+        env = dict(os.environ, POSTER=self.poster, PROGRAM_VK=self.program_vk, ROOT_C=self.root_c,
                    RECURSER_VK=self.recurser_vk, CHAIN_ID=str(a.chain_id), ANCHOR_NUMBER=str(anchor),
                    ANCHOR_HASH=ahash, ANCHOR_STATE_ROOT=aroot,
                    FOUNDRY_BROADCAST=str(self.logs / "broadcast"), TMPDIR=str(self.tmp))
@@ -859,7 +835,7 @@ class Loop:
                 m = re.match(r"(\d+)-(\d+)$", d.name)
                 if m and int(m.group(2)) < keep:
                     self.safe_rmtree(d)
-            for sub in ("leaf", "fold", "wrap", "calldata"):
+            for sub in ("block", "fold", "wrap", "calldata"):
                 for f in (base / self.a.backend / sub).iterdir():
                     m = re.match(r"(\d+)-(\d+)\.", f.name)
                     if m and int(m.group(2)) < keep:
@@ -897,20 +873,18 @@ class Loop:
     def driver_cmd(self, f, t, kind="range"):
         a = self.a
         cmd = ["nice", "-n", "10", a.driver, "--chain", a.chain, "--from", str(f), "--to", str(t),
-               "--store", self.store, "--leaf-cmd", a.leaf_cmd, "--backend", a.backend,
-               "--leaf-vk", self.leaf_vk, "--root-c", self.root_c, "--recurser-vk", self.recurser_vk,
+               "--store", self.store, "--guest-cmd", a.guest_cmd, "--backend", a.backend,
+               "--program-vk", self.program_vk, "--root-c", self.root_c, "--recurser-vk", self.recurser_vk,
                "--witness-source", "dir" if a.witness_source == "dump" else a.witness_source,
-               "--leaf-timeout", str(a.leaf_timeout_s)]
+               "--guest-timeout", str(a.block_timeout_s)]
         if kind == "block":
-            cmd += ["--stop-after", "leaf"]
+            cmd += ["--stop-after", "block"]
         if a.witness_source == "node":
             cmd += ["--node", a.node_url]
         elif a.witness_source == "dump":
             cmd += ["--witness-dir", a.dump_dir, "--node", a.node_url, "--rpc-concurrency", str(a.rpc_concurrency)]
-        elif a.witness_source == "dir":
-            cmd += ["--witness-dir", a.witness_dir]
         else:
-            cmd += ["--rpc", a.erigon_rpc, "--rpc-concurrency", str(a.rpc_concurrency)]
+            cmd += ["--witness-dir", a.witness_dir]
         if a.witness_generator:
             cmd += ["--witness-generator", a.witness_generator]
         if a.backend == "zisk":
@@ -938,7 +912,7 @@ class Loop:
         if a.range_job and job.kind == "range":
             # Blocks arrive meanwhile; ZisK timeout per job.
             z = a.zisk_timeout_s + REMOTE_MARGIN_S
-            return float(WITNESS_MARGIN_S + n * (a.leaf_timeout_s + (self.block_time or 10)) + (2 * n + 1) * z)
+            return float(WITNESS_MARGIN_S + n * (a.block_timeout_s + (self.block_time or 10)) + (2 * n + 1) * z)
         if a.fold_timeout_s or a.wrap_timeout_s:
             z = a.zisk_timeout_s if a.backend == "zisk" else 0
             remote = bool(z and a.prover_url)
@@ -946,10 +920,10 @@ class Loop:
                 z += REMOTE_MARGIN_S
             # remote fold and wrap each run a verify job too
             per = 2 if remote else 1
-            leaf = a.leaf_timeout_s + z
+            blk = a.block_timeout_s + z
             if job.kind == "block":
-                return float(WITNESS_MARGIN_S + leaf)
-            return float(WITNESS_MARGIN_S + n * leaf + (n - 1) * max(a.fold_timeout_s, per * z) +
+                return float(WITNESS_MARGIN_S + blk)
+            return float(WITNESS_MARGIN_S + n * blk + (n - 1) * max(a.fold_timeout_s, per * z) +
                          max(a.wrap_timeout_s, per * z) + z)
         return max(120.0, 10 * (self.avg(self.job_ms) or 1500) / 1000.0 * n)
 
@@ -988,7 +962,7 @@ class Loop:
             if res == "open":
                 self.emit("range", "open", job, rangeId=e.get("rangeId"))
             return
-        if kind == "leaf" and res in ("done", "skipped") and self.a.range_job and job.kind == "range":
+        if kind == "block" and res in ("done", "skipped") and self.a.range_job and job.kind == "range":
             self.range_block(job, e)
         if kind == "run":
             if res == "stopped":
@@ -997,9 +971,9 @@ class Loop:
         if kind not in STAGES:
             return
         if res in ("done", "skipped"):
-            job.counts[kind] += span_blocks(e) if kind == "leaf" else 1
-            if kind == "leaf":
-                job.leaf_spans.append(list(span_of(e)))
+            job.counts[kind] += span_blocks(e) if kind == "block" else 1
+            if kind == "block":
+                job.block_spans.append(list(span_of(e)))
             if kind == "fold":
                 job.fold_events += 1
             st, en = parse_iso(e.get("startedAt")), parse_iso(e.get("endedAt"))
@@ -1009,15 +983,15 @@ class Loop:
                 job.tmax[kind] = max(job.tmax.get(kind, en), en)
             if res == "done":
                 job.ms[kind] = job.ms.get(kind, 0) + e.get("durationMs", 0)
-            if kind == "leaf":
+            if kind == "block":
                 per = e.get("blockSteps")
                 first, last = span_of(e)
                 if isinstance(per, list) and len(per) == last - first + 1:
                     for i, v in enumerate(per):
                         if as_int(v) is not None:
-                            job.leaf_steps[first + i] = v
+                            job.block_steps[first + i] = v
                 elif e.get("steps") is not None and first == last:
-                    job.leaf_steps[e.get("block")] = e["steps"]
+                    job.block_steps[e.get("block")] = e["steps"]
             self.collect_forward(job, kind, res, e)
             if job.kind == "block":
                 nxt = STAGES[min(STAGES.index(kind) + 1, len(STAGES) - 1)]
@@ -1047,7 +1021,7 @@ class Loop:
             rec = {"hash": h, "parentHash": f.get("parentHash", "").lower(), "timestamp": int(f.get("timestamp") or 0),
                    "txs": int(f.get("txCount") or 0), "gasUsed": int(f.get("gasUsed") or 0), "steps": steps,
                    "startedAt": job.started, "provenAt": time.time(), "witnessBytes": self.wbytes(f),
-                   "leafMs": share_of(as_int(e.get("durationMs")) or 0, k, i)}
+                   "blockMs": share_of(as_int(e.get("durationMs")) or 0, k, i)}
             self.blocks[n] = rec
             extra = {}
             if k > 1:
@@ -1073,7 +1047,7 @@ class Loop:
     def prefeed_next(self, job):
         """--range-job, dump source: open the next range and PUT its blocks while this one wraps."""
         a = self.a
-        if self.dump is None or job.counts["leaf"] < self.expected(job, "leaf"):
+        if self.dump is None or job.counts["block"] < self.expected(job, "block"):
             return
         nf, nt = job.t + 1, job.t + a.range_size
         st = self.prefeed
@@ -1087,7 +1061,7 @@ class Loop:
                 pv = next((x for x in h.get("provers", []) if x.get("name") == a.prover), None)
                 if not pv:
                     raise RuntimeError("the server does not serve prover %s" % a.prover)
-                body = {"chainId": a.chain_id, "first": nf, "size": a.range_size, "elfSha256": h.get("leafElfSha256"),
+                body = {"chainId": a.chain_id, "first": nf, "size": a.range_size, "elfSha256": h.get("guestElfSha256"),
                         "keysFingerprint": pv.get("keysFingerprint"), "prover": a.prover}
                 st["id"] = http_json(a.prover_url.rstrip("/") + "/v1/range", body, timeout=10)["rangeId"]
                 self.emit("range", "prefeed", rangeId=st["id"], range="%d-%d" % (nf, nt), **{"from": nf, "to": nt})
@@ -1124,7 +1098,7 @@ class Loop:
         if "proveMs" in got:
             got["proveMs"] += fw.get("proveMs", 0)
         fw.update(got)
-        if kind == "leaf" and res in ("done", "skipped") and as_int(e.get("block")) is not None:
+        if kind == "block" and res in ("done", "skipped") and as_int(e.get("block")) is not None:
             first, last = span_of(e)
             k = last - first + 1
             for i, n in enumerate(range(first, last + 1)):
@@ -1134,8 +1108,8 @@ class Loop:
                 if "remoteStageMs" in one:
                     one["remoteStageMs"] = {kk: share_of(v, k, i) for kk, v in one["remoteStageMs"].items()}
                 if res == "skipped":
-                    one = dict(job.leaf_fwd.get(n, {}), **one)
-                job.leaf_fwd[n] = one
+                    one = dict(job.block_fwd.get(n, {}), **one)
+                job.block_fwd[n] = one
 
     def wrap_tags(self, job):
         return {k: v for k, v in job.fwd.get("wrap", {}).items() if k in FORWARD + FORWARD_INT + FORWARD_BOOL}
@@ -1143,14 +1117,14 @@ class Loop:
     def forwarded(self, job, k):
         if k == "calldata":
             return dict(self.wrap_tags(job), **job.fwd.get(k, {}))
-        if k != "leaf":
+        if k != "block":
             return dict(job.fwd.get(k, {}))
         keep = ("backend", "proofBytes") + FORWARD + FORWARD_INT + FORWARD_BOOL
-        out = {kk: v for kk, v in job.fwd.get("leaf", {}).items() if kk in keep}
+        out = {kk: v for kk, v in job.fwd.get("block", {}).items() if kk in keep}
         ms, jobs, stage_ms, inspected = [], [], {}, []
         for n in range(job.f, job.t + 1):
-            one = dict((self.blocks.get(n) or {}).get("leafFwd") or {})
-            one.update(job.leaf_fwd.get(n, {}))
+            one = dict((self.blocks.get(n) or {}).get("blockFwd") or {})
+            one.update(job.block_fwd.get(n, {}))
             out.update({kk: v for kk, v in one.items() if kk not in ("proveMs", "remoteStageMs")})
             if one.get("proveMs") is not None:
                 ms.append(one["proveMs"])
@@ -1173,7 +1147,7 @@ class Loop:
 
     def expected(self, job, kind):
         n = job.t - job.f + 1
-        return {"witness": n, "leaf": n, "fold": n - 1, "wrap": 1, "calldata": 1}[kind]
+        return {"witness": n, "block": n, "fold": n - 1, "wrap": 1, "calldata": 1}[kind]
 
     def advance(self, job):
         prev_done = True
@@ -1193,7 +1167,7 @@ class Loop:
 
     def stage_done(self, job, k):
         nums = list(range(job.f, job.t + 1))
-        if k in ("witness", "leaf") and all("%sMs" % k in self.blocks.get(n, {}) for n in nums):
+        if k in ("witness", "block") and all("%sMs" % k in self.blocks.get(n, {}) for n in nums):
             d = sum(self.blocks[n]["%sMs" % k] for n in nums)
         else:
             d = int(round((job.tmax.get(k, 0) - job.tmin.get(k, 0)) * 1000)) if k in job.tmin and k in job.tmax else 0
@@ -1204,16 +1178,16 @@ class Loop:
             extra = {"blocks": len(fs), "txs": sum(int(f.get("txs", f.get("txCount")) or 0) for f in fs),
                      "gasUsed": sum(int(f.get("gasUsed") or 0) for f in fs),
                      "witnessBytes": sum(self.wbytes(self.facts(n)) for n in nums)}
-        elif k == "leaf":
+        elif k == "block":
             per = []
             for n in nums:
                 s = (self.blocks.get(n) or {}).get("steps")
-                s = s if s is not None else job.leaf_steps.get(n)
+                s = s if s is not None else job.block_steps.get(n)
                 if s is not None:
                     per.append({"block": n, "steps": int(s)})
             extra = {"blocks": len(nums), "stepsTotal": sum(p["steps"] for p in per) if per else None,
-                     "stepsPerBlock": per, "proofs": len(job.leaf_spans) or len(nums),
-                     "proofSpans": sorted(job.leaf_spans) or [[n, n] for n in nums]}
+                     "stepsPerBlock": per, "proofs": len(job.block_spans) or len(nums),
+                     "proofSpans": sorted(job.block_spans) or [[n, n] for n in nums]}
         elif k == "fold":
             extra = {"folds": job.fold_events or job.counts["fold"]}
         elif k == "wrap":
@@ -1266,23 +1240,23 @@ class Loop:
         f = self.facts(n) if rc == 0 else {}
         if rc != 0 or f.get("number") != n or not f.get("hash"):
             return self.fail_job(job, rc if rc != 0 else 1, error=None if rc != 0 else "no facts for block %d" % n)
-        steps = job.leaf_steps.get(n)
+        steps = job.block_steps.get(n)
         rec = {"hash": f["hash"].lower(), "parentHash": f.get("parentHash", "").lower(),
                "timestamp": int(f.get("timestamp") or 0), "txs": int(f.get("txCount") or 0),
                "gasUsed": int(f.get("gasUsed") or 0), "steps": steps, "startedAt": job.started,
-               "provenAt": time.time(), "witnessMs": job.ms.get("witness", 0), "leafMs": job.ms.get("leaf", 0),
-               "witnessBytes": self.wbytes(f), "leafFwd": job.leaf_fwd.get(n, {})}
+               "provenAt": time.time(), "witnessMs": job.ms.get("witness", 0), "blockMs": job.ms.get("block", 0),
+               "witnessBytes": self.wbytes(f), "blockFwd": job.block_fwd.get(n, {})}
         self.attempts.pop(("block", n), None)
         self.retry_at.pop(("block", n), None)
         self.clear_error("block ")
         self.blocks[n] = rec
         self.job_ms.append(wall)
-        if job.ms.get("leaf"):
-            self.leaf_ms.append(job.ms["leaf"])
+        if job.ms.get("block"):
+            self.block_ms.append(job.ms["block"])
         self.ts_samples.append((n, rec["timestamp"]))
         self.measure_block_time()
         self.emit("block", "proven", block=n, hash=rec["hash"], txs=rec["txs"], gasUsed=rec["gasUsed"], steps=steps,
-                  durationMs=wall, attempt=job.attempt, **rec["leafFwd"])
+                  durationMs=wall, attempt=job.attempt, **rec["blockFwd"])
         self.verify_links(n)
 
     def verify_links(self, n):
@@ -1455,11 +1429,11 @@ class Loop:
         if a.witness_source == "dir":
             b = self.dir_block(n)
             return b.get("hash") if isinstance(b, dict) else None
+        if not a.beacon_api:
+            return None
         try:
-            if a.beacon_api and a.witness_source != "rpc":
-                b = Beacon(a.beacon_api).at_number(n)
-                return b["hash"] if b else None
-            return rpc(a.erigon_rpc, "eth_getBlockByNumber", [hex(n), False])["hash"]
+            b = Beacon(a.beacon_api).at_number(n)
+            return b["hash"] if b else None
         except Exception:
             return None
 
@@ -1967,14 +1941,13 @@ def parse_args(argv):
     p.add_argument("--chain", help="source chain: %s" % " or ".join(CHAINS))
     p.add_argument("--chain-id", type=int, help="source chain id; must match --chain")
     p.add_argument("--driver", default=str(repo / "build_rollup/rollup/driver/z6m_rollup"))
-    p.add_argument("--leaf-cmd", default=str(repo / "rollup/leaf/z6m_zisk_leaf.sh"))
+    p.add_argument("--guest-cmd", default=str(repo / "rollup/guest/z6m_zisk_guest.sh"))
     p.add_argument("--elf", default=str(repo / "prover/guest_zisk/build-rollup/z6m_guest.elf"))
     p.add_argument("--elf-sha256", default="", help="refuse to start unless the ELF has this sha256")
     p.add_argument("--ziskemu", default="ziskemu")
-    p.add_argument("--erigon-rpc", help="default per chain (CHAINS)")
-    p.add_argument("--beacon-api", default="", help="beacon API for canonical hashes outside rpc mode, instead of --erigon-rpc")
+    p.add_argument("--beacon-api", default="", help="beacon API for canonical hashes; without it (and without a dump or dir) they are unconfirmed")
     p.add_argument("--node-url", help="default per chain (CHAINS)")
-    p.add_argument("--witness-source", choices=("auto", "dump", "node", "rpc", "dir"), default="auto",
+    p.add_argument("--witness-source", choices=("auto", "dump", "node", "dir"), default="auto",
                    help="auto: the node's witness dump when it exists, else node")
     p.add_argument("--dump-dir", default="", help="dump source: <dir>/<n>.mfbd and index.jsonl; default per chain (DUMP_DIRS)")
     p.add_argument("--dump-max-lag", type=int, default=16, help="auto: leave the dump when its head lags the node head by more than this, return at half")
@@ -1990,7 +1963,7 @@ def parse_args(argv):
     p.add_argument("--contracts-dir", default=str(repo / "contracts"))
     p.add_argument("--vectors", default=str(repo / "rollup/vectors/public_values_v1.json"))
     p.add_argument("--witness-generator", default="")
-    p.add_argument("--leaf-vk")
+    p.add_argument("--program-vk")
     p.add_argument("--root-c")
     p.add_argument("--recurser-vk")
     p.add_argument("--keys-json", default="", help="keys.json from zisk_keys.sh; zisk needs it or the three key flags")
@@ -2001,7 +1974,7 @@ def parse_args(argv):
     p.add_argument("--zisk-cli", default="")
     p.add_argument("--zisk-dev-cli", default="")
     p.add_argument("--zisk-host", default="")
-    p.add_argument("--leaf-elf", default="")
+    p.add_argument("--guest-elf", default="")
     p.add_argument("--aggregation-toml", default="")
     p.add_argument("--proving-key", default="")
     p.add_argument("--proving-key-snark", default="")
@@ -2016,7 +1989,7 @@ def parse_args(argv):
                    help="stream each range to the server as one range job; with the dump source the next range is fed while the current one wraps")
     p.add_argument("--prover", choices=("zisk", "airbender"), default="zisk", help="the server's prover (needs --prover-url)")
     p.add_argument("--rpc-concurrency", type=int, default=2)
-    p.add_argument("--leaf-timeout-s", type=int, default=0, help="default per backend (TIMEOUTS)")
+    p.add_argument("--block-timeout-s", type=int, default=0, help="default per backend (TIMEOUTS)")
     p.add_argument("--fold-timeout-s", type=int, default=0, help="default per backend (TIMEOUTS)")
     p.add_argument("--wrap-timeout-s", type=int, default=0, help="default per backend (TIMEOUTS)")
     p.add_argument("--watchdog-s", type=int, default=0, help="driver wall limit per job; default scales with the timeouts")
@@ -2054,10 +2027,9 @@ def parse_args(argv):
         p.error("--parallel: the tip loop runs one driver on one store")
     if a.chain not in CHAINS:
         p.error("--chain must be %s, got %r" % (" or ".join(CHAINS), a.chain))
-    cid, rpc_url, node_url = CHAINS[a.chain]
+    cid, node_url = CHAINS[a.chain]
     if a.chain_id != cid:
         p.error("--chain-id %d does not match --chain %s (%d)" % (a.chain_id, a.chain, cid))
-    a.erigon_rpc = a.erigon_rpc or rpc_url
     a.node_url = a.node_url or node_url
     if os.environ.get("Z6M_WITNESS_DUMP_DIR"):
         p.error("Z6M_WITNESS_DUMP_DIR names no chain and is not read; set Z6M_WITNESS_DUMP_DIR_%s or --dump-dir" % a.chain.upper())
@@ -2066,6 +2038,8 @@ def parse_args(argv):
     if a.witness_source == "auto":
         a.dump_auto = bool(a.dump_dir) and os.path.isfile(os.path.join(a.dump_dir, "index.jsonl"))
         a.witness_source = "dump" if a.dump_auto else "node"
+    if a.witness_source not in ("dump", "node", "dir"):
+        p.error("--witness-source must be auto, dump, node or dir, got %r" % a.witness_source)
     if a.witness_source == "dump" and not a.dump_dir:
         p.error("--witness-source dump needs --dump-dir")
     if a.witness_source == "dir" and not (a.witness_dir and a.dir_from > 0):
@@ -2078,14 +2052,14 @@ def parse_args(argv):
         got = sha256_file(a.elf)
         if got != a.elf_sha256.lower():
             p.error("--elf sha256 %s differs from the pinned --elf-sha256 %s" % (got, a.elf_sha256))
-    leaf_t, fold_t, wrap_t = TIMEOUTS[a.backend]
-    a.leaf_timeout_s = a.leaf_timeout_s or leaf_t
+    block_t, fold_t, wrap_t = TIMEOUTS[a.backend]
+    a.block_timeout_s = a.block_timeout_s or block_t
     a.fold_timeout_s = a.fold_timeout_s or fold_t
     a.wrap_timeout_s = a.wrap_timeout_s or wrap_t
     if a.backend == "zisk":
-        a.zisk_timeout_s = a.zisk_timeout_s or max(a.leaf_timeout_s, a.fold_timeout_s, a.wrap_timeout_s)
-        if not (a.keys_json or (a.leaf_vk and a.root_c and a.recurser_vk)):
-            p.error("--backend zisk needs --keys-json or --leaf-vk --root-c --recurser-vk (no fallback to the example vector keys)")
+        a.zisk_timeout_s = a.zisk_timeout_s or max(a.block_timeout_s, a.fold_timeout_s, a.wrap_timeout_s)
+        if not (a.keys_json or (a.program_vk and a.root_c and a.recurser_vk)):
+            p.error("--backend zisk needs --keys-json or --program-vk --root-c --recurser-vk (no fallback to the example vector keys)")
         if a.deploy_verifier and not a.keys_json:
             p.error("--deploy-verifier zisk needs --keys-json")
         if a.verifier_address and a.deploy_verifier:
@@ -2097,13 +2071,13 @@ def parse_args(argv):
         missing = [] if a.prover_url else ["--" + k.replace("_", "-") for k in ZISK_TOOL_FLAGS if not getattr(a, k)]
         if missing:
             p.error("--backend zisk needs %s (flag or config)" % ", ".join(missing))
-        if not a.leaf_elf:
-            a.leaf_elf = a.elf
+        if not a.guest_elf:
+            a.guest_elf = a.elf
         elif os.path.isfile(a.elf):
-            if not os.path.isfile(a.leaf_elf):
-                p.error("--leaf-elf %s not found" % a.leaf_elf)
-            if sha256_file(a.leaf_elf) != sha256_file(a.elf):
-                p.error("--leaf-elf %s differs from --elf %s (sha256)" % (a.leaf_elf, a.elf))
+            if not os.path.isfile(a.guest_elf):
+                p.error("--guest-elf %s not found" % a.guest_elf)
+            if sha256_file(a.guest_elf) != sha256_file(a.elf):
+                p.error("--guest-elf %s differs from --elf %s (sha256)" % (a.guest_elf, a.elf))
     elif a.deploy_verifier:
         p.error("--deploy-verifier zisk needs --backend zisk")
     if a.prover_url:

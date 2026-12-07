@@ -1,6 +1,6 @@
 # Sepolia settlement runbook and deployment records
 
-This file holds the runbook for deploying the settlement contracts to Sepolia and posting range proofs, then the records that `rollup/scripts/deploy_settlement.sh` appends below the last line. No key material. The long reference (gas, guards, signer design, rehearsal results) is `live_proving.md`, "Settlement on Sepolia posts one submitRange per range of 10". Contract trust model: `settlement.md`.
+This file holds the runbook for deploying the settlement contracts to Sepolia and posting range proofs, then the records that `rollup/scripts/deploy_settlement.sh` appends below the last line. No key material. The loop flags, events and status files are in `live_loop.md`. Contract trust model: `settlement.md`.
 
 | Item | Value |
 |---|---|
@@ -21,7 +21,7 @@ export POSTER=<the pinned wallet address of the sepolia entry>
 export GNOSIS_RPC=http://127.0.0.1:<loopback Gnosis node port>
 export ANCHOR=<Gnosis block number the contract starts from>
 export KEYS=<keys.json of the proving box>
-export ELF_SHA=$(jq -r .leafElfSha256 $KEYS)
+export ELF_SHA=$(jq -r .guestElfSha256 $KEYS)
 export CALLDATA=<a range's calldata.json>
 mkdir -p $STATE
 ```
@@ -32,7 +32,7 @@ mkdir -p $STATE
 |---|---|---|
 | Gnosis node is up | `cast chain-id --rpc-url $GNOSIS_RPC` | `100` |
 | Anchor block readable | `cast block $ANCHOR --rpc-url $GNOSIS_RPC` | hash and state root; they become the contract anchor |
-| Keys match the ELF | `jq -c '{leafProgramVK,leafRootC,recurserVK,leafElfSha256}' $KEYS` | The values you pass in step 2 |
+| Keys match the ELF | `jq -c '{programVK,rootC,recurserVK,guestElfSha256}' $KEYS` | The values you pass in step 2 |
 | Sepolia reachable | `cast chain-id --rpc-url https://ethereum-sepolia-rpc.publicnode.com` | `11155111` |
 | Tools | `cast`, `forge`, `python3` on `PATH` | Foundry 1.x |
 | Balance | wallet balance on Sepolia | Above 2 ETH |
@@ -43,8 +43,8 @@ The deploy reads the anchor's hash and state root from the loopback Gnosis node 
 
 ```
 $T/rollup/scripts/deploy_settlement.sh --chain sepolia --poster-key-file $POSTER_KEY_FILE --poster $POSTER \
-  --leaf-elf-sha256 $ELF_SHA \
-  --leaf-vk $(jq -r .leafProgramVK $KEYS) --leaf-root-c $(jq -r .leafRootC $KEYS) --recurser-vk $(jq -r .recurserVK $KEYS) \
+  --guest-elf-sha256 $ELF_SHA \
+  --program-vk $(jq -r .programVK $KEYS) --root-c $(jq -r .rootC $KEYS) --recurser-vk $(jq -r .recurserVK $KEYS) \
   --zisk-version 1.4.0-alpha --hash-family blake3 \
   --anchor-block $ANCHOR --gnosis-rpc $GNOSIS_RPC \
   --out $STATE/sepolia_deployment.json --state-dir $STATE --record $STATE/settlement_deployments.md --no-tree-record
@@ -56,7 +56,7 @@ $T/rollup/scripts/deploy_settlement.sh --chain sepolia --poster-key-file $POSTER
 |---|---|
 | `eth_chainId` of the RPC equals the entry's 11155111 | Exit 1 before any transaction |
 | Key file derives to the entry's wallet; `--poster` equals it | Exit 1 |
-| After `ZiskVerifier`: `getRootCVadcopFinal()` equals `--leaf-root-c`, `VERSION()` equals `--zisk-version` | Exit 1 before the adapter |
+| After `ZiskVerifier`: `getRootCVadcopFinal()` equals `--root-c`, `VERSION()` equals `--zisk-version` | Exit 1 before the adapter |
 | After the adapter: `FAMILY()` and `proofSystem()` match `--hash-family`, `proofWords()` is 211 (69 for poseidon1), `zisk()` is the verifier | Exit 1 before `GnosisRangeVerifier` |
 | Range verifier readback: chain id, three keys, verifier, poster, terminal number, hash, state root, `proofSystem()` | Exit 1 |
 | Fee and cost caps hold for each transaction | `fee_cap` or `cost_cap`, exit 4, nothing sent |
@@ -68,16 +68,16 @@ Same command with `--hash-family poseidon1` and the poseidon1 keys. The script b
 
 | Poseidon1 key | Value |
 |---|---|
-| Leaf programVK | `0xfa748ad20f11a0485806b5e8790a8add7e3addc7fcf8f3b220139f61227e6dc1` |
-| Leaf rootC | `0xe9414e134bb6945a148a79d44c8e850e5ef582a2b0e8dbfb2428ff0a515a6e66` |
+| Program VK | `0xfa748ad20f11a0485806b5e8790a8add7e3addc7fcf8f3b220139f61227e6dc1` |
+| rootC | `0xe9414e134bb6945a148a79d44c8e850e5ef582a2b0e8dbfb2428ff0a515a6e66` |
 | Recurser VK | `0x23e49291989dc0cde509ccbb42589b4aa7be8741c0a5071ba6ec7a12f32824c7` |
 
 ```
 export KEYS_P1=<keys.json of the poseidon1 proving run>
 $T/rollup/scripts/deploy_settlement.sh --chain sepolia --poster-key-file $POSTER_KEY_FILE --poster $POSTER \
-  --leaf-elf-sha256 $ELF_SHA \
-  --leaf-vk 0xfa748ad20f11a0485806b5e8790a8add7e3addc7fcf8f3b220139f61227e6dc1 \
-  --leaf-root-c 0xe9414e134bb6945a148a79d44c8e850e5ef582a2b0e8dbfb2428ff0a515a6e66 \
+  --guest-elf-sha256 $ELF_SHA \
+  --program-vk 0xfa748ad20f11a0485806b5e8790a8add7e3addc7fcf8f3b220139f61227e6dc1 \
+  --root-c 0xe9414e134bb6945a148a79d44c8e850e5ef582a2b0e8dbfb2428ff0a515a6e66 \
   --recurser-vk 0x23e49291989dc0cde509ccbb42589b4aa7be8741c0a5071ba6ec7a12f32824c7 \
   --zisk-version 1.4.0-alpha --hash-family poseidon1 \
   --anchor-block $ANCHOR --gnosis-rpc $GNOSIS_RPC \
@@ -106,7 +106,7 @@ Expect the last block of the submitted range in `terminalNumber`.
 
 ## 5. Settle from the live loop instead
 
-Add `--settle-chain sepolia --settle-contract $RV --poster-key-file $POSTER_KEY_FILE --range-size 10` to the live loop flags (`live_proving.md`, "The loop settles on Sepolia with three flags"). `--deploy-verifier` and `--verifier-address` are refused in that mode. The loop resumes from the contract terminal.
+Add `--settle-chain sepolia --settle-contract $RV --poster-key-file $POSTER_KEY_FILE --range-size 10` to the live loop flags (flags in `live_loop.md`). `--deploy-verifier` and `--verifier-address` are refused in that mode. The loop resumes from the contract terminal.
 
 ## Rehearse on an anvil that reports 11155111
 
@@ -116,7 +116,7 @@ The `sepolia-rehearsal` entry has the same chain id, accepts only a loopback RPC
 anvil --host 127.0.0.1 --port 28910 --chain-id 11155111 --hardfork osaka > $STATE/anvil.log 2>&1 &
 printf '<anvil dev account 1 private key>\n' > $STATE/anvil_dev1.key && chmod 600 $STATE/anvil_dev1.key
 $T/rollup/scripts/deploy_settlement.sh --chain sepolia-rehearsal --rpc http://127.0.0.1:28910 \
-  --poster-key-file $STATE/anvil_dev1.key <the same --leaf-elf-sha256, key, version, anchor flags as step 2> \
+  --poster-key-file $STATE/anvil_dev1.key <the same --guest-elf-sha256, key, version, anchor flags as step 2> \
   --out $STATE/rehearsal.json --state-dir $STATE/rehearsal --no-tree-record
 python3 $T/rollup/live/settle_poster.py submit --chain sepolia-rehearsal --rpc http://127.0.0.1:28910 \
   --contract $(jq -r .rangeVerifier.address $STATE/rehearsal.json) --key-file $STATE/anvil_dev1.key --calldata $CALLDATA \
@@ -169,4 +169,4 @@ First accepted range (single-block guest, ELF 69bcee2f): 49621926..49621935 in t
 | Anchor source | Loopback Gnosis node |
 | Explorer source verification | Not submitted |
 
-First accepted range (multi-block guest, ELF ef8ae343, current): 49624241..49624250 in tx [`0x209e3ce4d5e51d33d8bab2c1c7dfbc3db32b7184212865ce8b479d16ac814b91`](https://sepolia.etherscan.io/tx/0x209e3ce4d5e51d33d8bab2c1c7dfbc3db32b7184212865ce8b479d16ac814b91), gas 490,140.
+First accepted range (multi-block guest, ELF ef8ae343): 49624241..49624250 in tx [`0x209e3ce4d5e51d33d8bab2c1c7dfbc3db32b7184212865ce8b479d16ac814b91`](https://sepolia.etherscan.io/tx/0x209e3ce4d5e51d33d8bab2c1c7dfbc3db32b7184212865ce8b479d16ac814b91), gas 490,140.

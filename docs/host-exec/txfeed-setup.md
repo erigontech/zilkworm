@@ -63,14 +63,14 @@ Two feeds work; pick one per node.
 | Feed | Pending txs from | Needs |
 |---|---|---|
 | `z6m-txfeed -chain gnosis` plus a standalone sentry | Gnosis p2p gossip (public peers) | Sentry and txfeed built from an Erigon 3.7.x checkout; the head from the beacon API of the CL driving the node (`-cl`, Lighthouse on Gnosis) or an EL RPC (`-el`) |
-| `tools/txfeed/rpc_feed.py` ([README](../../tools/txfeed/README.md#rpc-poller-for-gnosis-chains)) | The local Erigon's own txpool over HTTP RPC | Erigon `--http.api` with `txpool` and `eth` |
+| `tools/txfeed/rpc_feed.py` ([README](../../tools/txfeed/README.md#rpc-poller-for-gnosis-chains)) | The local execution client's own txpool over HTTP RPC | The client's `--http.api` with `txpool` and `eth` |
 
 ### Go feeder: per-chain values
 
 | Item | mainnet (1) | Gnosis (100) | Chiado (10200) |
 |---|---|---|---|
 | txfeed `-chain` | `mainnet` (default) | `gnosis` | `chiado` |
-| Head | `-cl` beacon API | `-cl` beacon API of Lighthouse (`-el` EL RPC when only an Erigon/Caplin node with no beacon API is at hand) | `-el` EL RPC |
+| Head | `-cl` beacon API | `-cl` beacon API of Lighthouse (`-el` EL RPC when only an execution client with no beacon API is at hand) | `-el` EL RPC |
 | Sentry peers | Mainnet DNS list plus static peers (above) | `--discovery.dns=` and Erigon's Gnosis bootnodes as `--staticpeers` (they listen on TCP 30303; `execution/chain/spec/bootnodes.go` `gnosisBootnodes`) | `--discovery.dns=` and a Chiado EL enode with a TCP port as `--staticpeers`: the built-in Chiado bootnodes are discovery-only (`:0?discport=30303`) |
 | Sentry protocol | eth/69 (default `--p2p.protocol`) | eth/69 | eth/69 |
 
@@ -80,7 +80,7 @@ The standalone sentry has no `--chain` and no `--bootnodes`: it learns genesis, 
 
 ### Go feeder on Gnosis: commands
 
-Ports: sentry p2p 30334 (tcp+udp; the Gnosis Erigon uses 30323), sentry gRPC 127.0.0.1:29091, Lighthouse beacon API 127.0.0.1:25052, node diff port 127.0.0.1:28572. `GNOSIS_PEERS` is the comma-joined `gnosisBootnodes` list.
+Ports: sentry p2p 30334 (tcp+udp), sentry gRPC 127.0.0.1:29091, Lighthouse beacon API 127.0.0.1:25052, node diff port 127.0.0.1:28572. `GNOSIS_PEERS` is the comma-joined `gnosisBootnodes` list.
 
 ```
 # build (Go 1.26, Erigon v3.7.1 checkout)
@@ -101,7 +101,7 @@ setsid nohup <ops-dir>/bin/z6m-txfeed -chain gnosis -sentry 127.0.0.1:29091 \
 
 | Step | Check |
 |---|---|
-| Start order | Erigon and node up, then sentry, then txfeed. Not strict: txfeed retries the sentry, the EL and the node, and buffers posts while the node is down |
+| Start order | Node up, then sentry, then txfeed. Not strict: txfeed retries the sentry, the EL and the node, and buffers posts while the node is down |
 | txfeed log | `status set; listening`, then counters every 30 s: `received` and `requested` rising means peers accept the Gnosis status and gossip; `posted` and `accepted` rising means the node takes them |
 | Wrong chain | Peers drop the sentry: `received` stays 0 |
 | Node | `txpool_status` on the diff port; VALID line `pool_hits` / `pool_warmed` on blocks with txs |
@@ -111,7 +111,7 @@ setsid nohup <ops-dir>/bin/z6m-txfeed -chain gnosis -sentry 127.0.0.1:29091 \
 
 | Piece | Gnosis 100 |
 |---|---|
-| Source | Erigon `--chain=gnosis` HTTP RPC with `txpool` in `--http.api` |
+| Source | The Gnosis execution client's HTTP RPC with `txpool` in `--http.api` |
 | Feeder | `python3 -I tools/txfeed/rpc_feed.py --el http://127.0.0.1:28545 --node http://127.0.0.1:28572` |
 | Node | Pool and pre-execution on by default; needs `--diff-port`; `--no-txpool` turns both off; needs a chain-100 entry in `kKnownChainConfigs` |
 | Start order | Node, then feeder (the feeder retries the node) |

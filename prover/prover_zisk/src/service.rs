@@ -154,14 +154,14 @@ impl PublicValuesV1 {
         })
     }
 
-    /// Schema magic and the configured chain id, the claim a successful leaf makes.
-    pub fn is_valid_leaf(&self) -> bool {
+    /// Schema magic and the configured chain id, the claim a successful block proof makes.
+    pub fn is_valid_block_proof(&self) -> bool {
         self.schema == V1_SCHEMA && self.chain_id == v1_chain_id()
     }
 
     /// Err for an all-zero or non-v1 stream, which a failed run commits.
-    pub fn require_leaf(self) -> Result<Self> {
-        if !self.is_valid_leaf() {
+    pub fn require_block_proof(self) -> Result<Self> {
+        if !self.is_valid_block_proof() {
             bail!(
                 "not a v1 stream for chain {}: schema=0x{:08x} chain_id={} (an all-zero stream is a failed run)",
                 v1_chain_id(),
@@ -208,7 +208,7 @@ impl RunReport {
             }
             // All-zero v1 stream is a failed run.
             return match PublicValuesV1::parse(&self.pv) {
-                Ok(v) if v.is_valid_leaf() => Outcome::Passed,
+                Ok(v) if v.is_valid_block_proof() => Outcome::Passed,
                 _ => Outcome::Failed,
             };
         }
@@ -861,7 +861,7 @@ pub fn verify_proof_v1(program: &GuestProgram, proof_path: &Path) -> Result<Publ
         .map_err(|e| eyre!("proof verification failed: {e}"))?;
     let mut pv = [0u8; PV_LEN_V1];
     proof.publics().read_slice(&mut pv);
-    PublicValuesV1::parse(&pv)?.require_leaf()
+    PublicValuesV1::parse(&pv)?.require_block_proof()
 }
 
 pub async fn run_service(engine: &mut Engine, service: ServiceConfig) -> Result<()> {
@@ -1379,11 +1379,11 @@ mod v1_tests {
         let chiado = V1_CHAIN_ID_CHIADO;
         let gnosis = V1_CHAIN_ID_GNOSIS;
         set_v1_chain_id(chiado).unwrap();
-        assert!(PublicValuesV1::parse(&stream(0, 0)).unwrap().require_leaf().is_err());
-        assert!(PublicValuesV1::parse(&stream(V1_SCHEMA, 1)).unwrap().require_leaf().is_err());
-        assert!(PublicValuesV1::parse(&stream(V1_SCHEMA + 1, chiado)).unwrap().require_leaf().is_err());
-        assert!(PublicValuesV1::parse(&stream(V1_SCHEMA, chiado)).unwrap().require_leaf().is_ok());
-        assert!(PublicValuesV1::parse(&stream(V1_SCHEMA, gnosis)).unwrap().require_leaf().is_err());
+        assert!(PublicValuesV1::parse(&stream(0, 0)).unwrap().require_block_proof().is_err());
+        assert!(PublicValuesV1::parse(&stream(V1_SCHEMA, 1)).unwrap().require_block_proof().is_err());
+        assert!(PublicValuesV1::parse(&stream(V1_SCHEMA + 1, chiado)).unwrap().require_block_proof().is_err());
+        assert!(PublicValuesV1::parse(&stream(V1_SCHEMA, chiado)).unwrap().require_block_proof().is_ok());
+        assert!(PublicValuesV1::parse(&stream(V1_SCHEMA, gnosis)).unwrap().require_block_proof().is_err());
 
         set_v1_mode(true);
         let report = |pv| RunReport { steps: 0, cost: 0, pv, halted_with_error: false };
@@ -1392,8 +1392,8 @@ mod v1_tests {
         assert_eq!(report(stream(V1_SCHEMA, gnosis)).outcome(), Outcome::Failed);
 
         set_v1_chain_id(gnosis).unwrap();
-        assert!(PublicValuesV1::parse(&stream(V1_SCHEMA, gnosis)).unwrap().require_leaf().is_ok());
-        assert!(PublicValuesV1::parse(&stream(V1_SCHEMA, chiado)).unwrap().require_leaf().is_err());
+        assert!(PublicValuesV1::parse(&stream(V1_SCHEMA, gnosis)).unwrap().require_block_proof().is_ok());
+        assert!(PublicValuesV1::parse(&stream(V1_SCHEMA, chiado)).unwrap().require_block_proof().is_err());
         assert_eq!(report(stream(V1_SCHEMA, gnosis)).outcome(), Outcome::Passed);
         assert_eq!(report(stream(V1_SCHEMA, chiado)).outcome(), Outcome::Failed);
         assert!(set_v1_chain_id(1).is_err());

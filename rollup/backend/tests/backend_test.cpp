@@ -100,7 +100,7 @@ fs::path require_generator() {
 
 BackendConfig test_config(const fs::path& work, const fs::path& generator) {
     BackendConfig c;
-    c.leaf_program_vk = example_key("leaf_program_vk");
+    c.program_vk = example_key("program_vk");
     c.root_c = example_key("root_c_vadcop_final");
     c.recurser_vk = example_key("recurser_vk");
     c.work_dir = work;
@@ -122,14 +122,14 @@ void write_file(const fs::path& p, const std::string& text) {
     REQUIRE(f.good());
 }
 
-// L1..L3 slots files as the leaf prover would hand them over.
-std::map<std::string, fs::path> write_leaf_files(const fs::path& dir) {
+// L1..L3 slots files as the block prover would hand them over.
+std::map<std::string, fs::path> write_block_files(const fs::path& dir) {
     std::map<std::string, fs::path> out;
-    for (const auto& leaf : vectors()["leaves"]) {
-        const std::string name = leaf["name"];
+    for (const auto& block_proof : vectors()["block_proofs"]) {
+        const std::string name = block_proof["name"];
         if (name != "L1" && name != "L2" && name != "L3") continue;
         out[name] = dir / (name + ".json");
-        write_file(out[name], leaf["slots"].dump());
+        write_file(out[name], block_proof["slots"].dump());
     }
     return out;
 }
@@ -147,34 +147,34 @@ TEST_CASE("constants match the vector file", "[codec]") {
     CHECK(std::stoull(c["schema_u32"]["decimal"].get<std::string>()) == kSchemaV1);
 }
 
-TEST_CASE("leaves: encode, decode, slots, verifier form, digest, mock words", "[codec]") {
+TEST_CASE("block proofs: encode, decode, slots, verifier form, digest, mock words", "[codec]") {
     const UseVectors use(GENERATE(0, 1));
     INFO((vec_chain() == kChiadoChainId ? "chiado vectors" : "gnosis vectors"));
-    const Bytes32 leaf_vk = example_key("leaf_program_vk"), root_c = example_key("root_c_vadcop_final");
+    const Bytes32 program_vk = example_key("program_vk"), root_c = example_key("root_c_vadcop_final");
     const Bytes32 rec = example_key("recurser_vk");
-    for (const auto& leaf : vectors()["leaves"]) {
-        INFO(leaf["name"]);
-        const auto& f = leaf["fields"];
+    for (const auto& block_proof : vectors()["block_proofs"]) {
+        INFO(block_proof["name"]);
+        const auto& f = block_proof["fields"];
         RangePublics p;
         p.chain_id = std::stoull(f["chain_id"].get<std::string>());
         p.anchor = {std::stoull(f["anchor_number"].get<std::string>()), b32(f["anchor_hash"]), b32(f["anchor_state_root"])};
         p.terminal = {std::stoull(f["terminal_number"].get<std::string>()), b32(f["terminal_hash"]),
                       b32(f["terminal_state_root"])};
-        const Stream expected = stream_of_hex(leaf["stream_hex"]);
+        const Stream expected = stream_of_hex(block_proof["stream_hex"]);
         const Stream s = encode(p);
         CHECK(s == expected);
         auto d = decode(s, p.chain_id);
         REQUIRE(d.has_value());
         CHECK(*d == p);
-        CHECK(to_slots(s) == slots_of(leaf["slots"]));
+        CHECK(to_slots(s) == slots_of(block_proof["slots"]));
         CHECK(to_stream(to_slots(s)) == s);
         const VerifierForm form = to_verifier_form(s);
-        CHECK(to_hex(form) == leaf["verifier_hex"].get<std::string>());
-        const Bytes32 dl = snark_digest(leaf_vk, form, root_c), da = snark_digest(rec, form, rec);
-        CHECK(to_hex(dl) == leaf["mock_digest"]["leaf_pair"].get<std::string>());
-        CHECK(to_hex(da) == leaf["mock_digest"]["aggregate_pair"].get<std::string>());
-        check_words(leaf["mock_proof_words"]["leaf_pair"], dl);
-        check_words(leaf["mock_proof_words"]["aggregate_pair"], da);
+        CHECK(to_hex(form) == block_proof["verifier_hex"].get<std::string>());
+        const Bytes32 dl = snark_digest(program_vk, form, root_c), da = snark_digest(rec, form, rec);
+        CHECK(to_hex(dl) == block_proof["mock_digest"]["program_pair"].get<std::string>());
+        CHECK(to_hex(da) == block_proof["mock_digest"]["aggregate_pair"].get<std::string>());
+        check_words(block_proof["mock_proof_words"]["program_pair"], dl);
+        check_words(block_proof["mock_proof_words"]["aggregate_pair"], da);
     }
 }
 
@@ -183,7 +183,7 @@ TEST_CASE("folds: C++ rule equals the expected slots", "[codec]") {
     INFO((vec_chain() == kChiadoChainId ? "chiado vectors" : "gnosis vectors"));
     const Bytes32 rec = example_key("recurser_vk");
     std::map<std::string, Slots> known;
-    for (const auto& leaf : vectors()["leaves"]) known[leaf["name"]] = slots_of(leaf["slots"]);
+    for (const auto& block_proof : vectors()["block_proofs"]) known[block_proof["name"]] = slots_of(block_proof["slots"]);
     size_t n = 0;
     for (const auto& fo : vectors()["folds"]) {
         INFO(fo["name"]);
@@ -262,7 +262,7 @@ TEST_CASE("decode_rejects: exact C++ error code", "[codec]") {
 TEST_CASE("wrong chain id is rejected on decode and fold", "[codec]") {
     const UseVectors use(GENERATE(0, 1));
     INFO((vec_chain() == kChiadoChainId ? "chiado vectors" : "gnosis vectors"));
-    const auto& l1 = vectors()["leaves"][0];
+    const auto& l1 = vectors()["block_proofs"][0];
     CHECK(decode(stream_of_hex(l1["stream_hex"]), other_chain()).error() == DecodeError::chain);
     const Slots s = slots_of(l1["slots"]);
     CHECK(fold(s, s, other_chain()).error() == FoldError::chain_a);
@@ -270,7 +270,7 @@ TEST_CASE("wrong chain id is rejected on decode and fold", "[codec]") {
 }
 
 TEST_CASE("zisk publics conversion", "[zisk]") {
-    const auto& l1 = vectors()["leaves"][0];
+    const auto& l1 = vectors()["block_proofs"][0];
     auto form = from_hex(l1["verifier_hex"].get<std::string>()).value();
     auto s = publics_from_solidity_form(form);
     REQUIRE(s.has_value());
@@ -290,7 +290,7 @@ TEST_CASE("zisk backend refuses a config without tools or keys", "[zisk]") {
 
 TEST_CASE("slots file accepts JSON array and hex stream", "[mock]") {
     const fs::path dir = fresh_dir("slots_file");
-    const auto& l1 = vectors()["leaves"][0];
+    const auto& l1 = vectors()["block_proofs"][0];
     write_file(dir / "a.json", l1["slots"].dump());
     write_file(dir / "b.hex", l1["stream_hex"].get<std::string>() + "\n");
     auto a = read_slots_file(dir / "a.json"), b = read_slots_file(dir / "b.hex");
@@ -312,15 +312,15 @@ TEST_CASE("slots file accepts JSON array and hex stream", "[mock]") {
     }
 }
 
-TEST_CASE("mock leaf rejects bad input and the M5 path", "[mock]") {
-    const fs::path dir = fresh_dir("leaf_reject");
+TEST_CASE("mock block proof rejects bad input and the M5 path", "[mock]") {
+    const fs::path dir = fresh_dir("block_reject");
     auto b = make_backend("mock", test_config(dir / "work", {}));
     REQUIRE(b.has_value());
-    CHECK_FALSE((*b)->prove_leaf({17000001, {}, "x.elf", "in.bin"}).has_value());
-    json slots = vectors()["leaves"][0]["slots"];
+    CHECK_FALSE((*b)->prove_block({17000001, {}, "x.elf", "in.bin"}).has_value());
+    json slots = vectors()["block_proofs"][0]["slots"];
     slots[0] = "1196316210";
     write_file(dir / "bad.json", slots.dump());
-    auto r = (*b)->prove_leaf({0, dir / "bad.json", {}, {}});
+    auto r = (*b)->prove_block({0, dir / "bad.json", {}, {}});
     REQUIRE_FALSE(r.has_value());
     CHECK(r.error().message.find("schema") != std::string::npos);
 }
@@ -334,35 +334,35 @@ void run_end_to_end(const fs::path& generator, const std::string& tag) {
     REQUIRE(made.has_value());
     ProofBackend& be = **made;
     ProofStore store(dir / "store", cfg.chain_id);
-    const auto files = write_leaf_files(dir);
+    const auto files = write_block_files(dir);
 
-    std::map<std::string, ProofArtifact> leaf;
+    std::map<std::string, ProofArtifact> block_proof;
     for (const char* name : {"L1", "L2", "L3"}) {
-        auto a = be.prove_leaf({0, files.at(name), {}, {}});
+        auto a = be.prove_block({0, files.at(name), {}, {}});
         REQUIRE(a.has_value());
         CHECK(a->backend == "mock");
         CHECK_FALSE(a->is_aggregate);
-        CHECK(a->program_vk == cfg.leaf_program_vk);
+        CHECK(a->program_vk == cfg.program_vk);
         CHECK(a->root_c == cfg.root_c);
         REQUIRE(be.verify(*a).has_value());
         auto saved = store.save(*a);
         REQUIRE(saved.has_value());
-        leaf[name] = *saved;
+        block_proof[name] = *saved;
     }
 
-    auto f12 = be.fold(leaf["L1"], leaf["L2"]);
+    auto f12 = be.fold(block_proof["L1"], block_proof["L2"]);
     REQUIRE(f12.has_value());
     CHECK(f12->is_aggregate);
     CHECK(f12->program_vk == cfg.recurser_vk);
     CHECK(f12->root_c == cfg.recurser_vk);
     REQUIRE(store.save(*f12).has_value());
-    auto f123 = be.fold(*f12, leaf["L3"]);
+    auto f123 = be.fold(*f12, block_proof["L3"]);
     REQUIRE(f123.has_value());
     // expected output of (L1+L2)+L3 from the vectors
     for (const auto& fo : vectors()["folds"])
         if (fo["name"] == "(L1+L2)+L3") CHECK(to_stream(slots_of(fo["expected"]["slots"])) == f123->publics);
-    CHECK_FALSE(be.fold(leaf["L2"], leaf["L1"]).has_value());
-    CHECK_FALSE(be.fold(leaf["L1"], leaf["L3"]).has_value());
+    CHECK_FALSE(be.fold(block_proof["L2"], block_proof["L1"]).has_value());
+    CHECK_FALSE(be.fold(block_proof["L1"], block_proof["L3"]).has_value());
 
     auto saved_fold = store.save(*f123);
     REQUIRE(saved_fold.has_value());
@@ -376,10 +376,10 @@ void run_end_to_end(const fs::path& generator, const std::string& tag) {
     auto saved_wrap = store.save(*wrapped);
     REQUIRE(saved_wrap.has_value());
 
-    auto leaf_wrapped = be.wrap(leaf["L1"], "mock");
-    REQUIRE(leaf_wrapped.has_value());
-    CHECK_FALSE(leaf_wrapped->is_aggregate);
-    REQUIRE(be.verify(*leaf_wrapped).has_value());
+    auto block_wrapped = be.wrap(block_proof["L1"], "mock");
+    REQUIRE(block_wrapped.has_value());
+    CHECK_FALSE(block_wrapped->is_aggregate);
+    REQUIRE(be.verify(*block_wrapped).has_value());
 
     auto calldata = export_calldata(*saved_wrap);
     REQUIRE(calldata.has_value());
@@ -538,9 +538,9 @@ TEST_CASE("mock fold with a linked-wrong pair reports the C++ code", "[circom]")
     const BackendConfig cfg = test_config(dir / "work", gen);
     auto made = make_backend("mock", cfg);
     REQUIRE(made.has_value());
-    const auto files = write_leaf_files(dir);
-    auto l1 = (*made)->prove_leaf({0, files.at("L1"), {}, {}});
-    auto l3 = (*made)->prove_leaf({0, files.at("L3"), {}, {}});
+    const auto files = write_block_files(dir);
+    auto l1 = (*made)->prove_block({0, files.at("L1"), {}, {}});
+    auto l3 = (*made)->prove_block({0, files.at("L3"), {}, {}});
     REQUIRE(l1.has_value());
     REQUIRE(l3.has_value());
     auto r = (*made)->fold(*l1, *l3);
@@ -600,9 +600,9 @@ TEST_CASE("mock fold with a generator that dies without assert text is a hard er
     BackendConfig cfg = test_config(dir / "work", "/bin/false");
     auto made = make_backend("mock", cfg);
     REQUIRE(made.has_value());
-    const auto files = write_leaf_files(dir);
-    auto l1 = (*made)->prove_leaf({0, files.at("L1"), {}, {}});
-    auto l3 = (*made)->prove_leaf({0, files.at("L3"), {}, {}});
+    const auto files = write_block_files(dir);
+    auto l1 = (*made)->prove_block({0, files.at("L1"), {}, {}});
+    auto l3 = (*made)->prove_block({0, files.at("L3"), {}, {}});
     REQUIRE(l1.has_value());
     REQUIRE(l3.has_value());
     auto r = (*made)->fold(*l1, *l3);  // C++ rejects this pair; /bin/false must not be read as a circuit reject
@@ -616,19 +616,19 @@ TEST_CASE("manifest blob name must match the range", "[mock]") {
     auto made = make_backend("mock", cfg);
     REQUIRE(made.has_value());
     ProofStore store(dir / "store", cfg.chain_id);
-    const auto files = write_leaf_files(dir);
-    auto l1 = (*made)->prove_leaf({0, files.at("L1"), {}, {}});
+    const auto files = write_block_files(dir);
+    auto l1 = (*made)->prove_block({0, files.at("L1"), {}, {}});
     REQUIRE(l1.has_value());
     REQUIRE(store.save(*l1).has_value());
-    const fs::path manifest = store.manifest_path("mock", Stage::leaf, 17000000, 17000001);
+    const fs::path manifest = store.manifest_path("mock", Stage::block, 17000000, 17000001);
     const json original = json::parse(std::ifstream(manifest));
-    REQUIRE(store.load("mock", Stage::leaf, 17000000, 17000001).has_value());
+    REQUIRE(store.load("mock", Stage::block, 17000000, 17000001).has_value());
     for (const char* bad : {"../17000000-17000001.bin", "/etc/passwd", "sub/17000000-17000001.bin", "other.bin", ""}) {
         INFO(bad);
         json m = original;
         m["blob"] = bad;
         write_file(manifest, m.dump());
-        CHECK_FALSE(store.load("mock", Stage::leaf, 17000000, 17000001).has_value());
+        CHECK_FALSE(store.load("mock", Stage::block, 17000000, 17000001).has_value());
     }
 }
 

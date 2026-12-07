@@ -9,6 +9,7 @@ add_library(
   airbender_backend.cpp
   airbender_resident.cpp
   circom_witness.cpp
+  file_util.cpp
   hex.cpp
   mock_backend.cpp
   proof_backend.cpp
@@ -42,9 +43,6 @@ if(NOT ZILK_ROLLUP_ZSTD STREQUAL "OFF")
     message(STATUS "rollup: zstd uploads off (no zstd.h or libzstd; install libzstd-dev)")
   endif()
 endif()
-
-add_executable(z6m_rollup_backend cli.cpp)
-target_link_libraries(z6m_rollup_backend PRIVATE zilk_rollup_backend)
 
 if(BUILD_TESTING)
   set(ZILK_FAKE_ZISK_ZISKEMU "ziskemu" CACHE FILEPATH "Default executor of z6m_fake_zisk prove (env ZISKEMU overrides)")

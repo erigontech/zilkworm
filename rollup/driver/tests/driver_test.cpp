@@ -19,10 +19,9 @@
 #include <nlohmann/json.hpp>
 
 #include "file_source.hpp"
-#include "leaf_executor.hpp"
-#include "leaf_input.hpp"
-#include "live_rpc.hpp"
-#include "rpc_source.hpp"
+#include "guest_executor.hpp"
+#include "guest_input.hpp"
+#include "rpc_transport.hpp"
 #include "shaping.hpp"
 
 using namespace zilk::rollup;
@@ -66,31 +65,6 @@ std::vector<uint64_t> sample_numbers() {
 }
 
 std::string hex_of(const Bytes32& b) { return to_hex(b); }
-
-// Serves canned responses; counts concurrent calls.
-class FakeTransport : public RpcTransport {
-public:
-    std::atomic<unsigned> in_flight{0}, peak{0}, calls{0}, fail_first{0};
-    std::chrono::milliseconds delay{0};
-    WitnessResult<std::string> call(std::string_view method, std::string_view) override {
-        const unsigned now = ++in_flight;
-        unsigned p = peak.load();
-        while (now > p && !peak.compare_exchange_weak(p, now)) {}
-        std::this_thread::sleep_for(delay);
-        --in_flight;
-        ++calls;
-        if (fail_first.load() > 0) {
-            --fail_first;
-            return witness_fail(WitnessErrorKind::unreachable, "refused");
-        }
-        if (method == "eth_blockNumber") return std::string(R"({"jsonrpc":"2.0","id":1,"result":"0x10"})");
-        if (method == "eth_getBlockByNumber") {
-            const std::string h = "0x" + std::string(64, 'a');
-            return std::string(R"({"jsonrpc":"2.0","id":1,"result":{"hash":")" + h + R"("}})");
-        }
-        return std::string(R"({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"nope"}})");
-    }
-};
 
 // One-thread HTTP server on loopback; every connection gets `response` (or silence when empty).
 class LoopbackServer {
@@ -187,16 +161,6 @@ TEST_CASE("HttpRpcTransport against a loopback server", "[http]") {
         REQUIRE_FALSE(r.has_value());
         CHECK(r.error().kind == WitnessErrorKind::unreachable);
         CHECK(s < 6.0);
-    }
-    {
-        LoopbackServer srv(http_ok(body));
-        RpcSourceOptions o;
-        o.url = "http://127.0.0.1:" + std::to_string(srv.endpoint().port);
-        auto src = RpcWitnessSource::open(o);
-        REQUIRE(src.has_value());
-        auto n = (*src)->latest_block_number();
-        REQUIRE(n.has_value());
-        CHECK(*n == 1);
     }
 }
 
@@ -304,115 +268,12 @@ TEST_CASE("RPC responses map to the probe's error classes", "[errors]") {
     CHECK(parse_rpc_response("m", R"({"result":null})").error().kind == WitnessErrorKind::null_result);
     CHECK(parse_rpc_response("m", R"({"result":"0x1"})").has_value());
     CHECK(shape_witness_json(R"({"result":"0xzz"})", "{}").error().kind == WitnessErrorKind::bad_json);
-    CHECK(probe_exit_code(WitnessErrorKind::unreachable) == 3);
-    CHECK(probe_exit_code(WitnessErrorKind::not_synced) == 9);
     CHECK(convert_to_mfbd("{}").error().kind == WitnessErrorKind::convert_failed);
     CHECK(parse_http_url("http://127.0.0.1:18545/")->port == 18545);
     CHECK_FALSE(parse_http_url("https://x:1").has_value());
 }
 
-TEST_CASE("transport errors retry, RPC errors do not", "[retry]") {
-    auto t = std::make_shared<FakeTransport>();
-    RpcSourceOptions o;
-    o.backoff = std::chrono::milliseconds(1);
-    RpcWitnessSource src(t, o);
-
-    t->fail_first = 2;
-    auto n = src.latest_block_number();
-    REQUIRE(n.has_value());
-    CHECK(*n == 0x10);
-    CHECK(t->calls == 3);
-
-    t->calls = 0;
-    t->fail_first = 5;
-    auto dead = src.latest_block_number();
-    REQUIRE_FALSE(dead.has_value());
-    CHECK(dead.error().kind == WitnessErrorKind::unreachable);
-    CHECK(t->calls == 3);
-    t->fail_first = 0;
-
-    t->calls = 0;
-    auto r = src.fetch(5);  // block ok, both raw-block methods answer with an RPC error
-    REQUIRE_FALSE(r.has_value());
-    CHECK(r.error().kind == WitnessErrorKind::no_raw_block);
-    CHECK(t->calls == 3);
-}
-
-TEST_CASE("never more than 4 requests in flight", "[concurrency]") {
-    auto t = std::make_shared<FakeTransport>();
-    t->delay = std::chrono::milliseconds(25);
-    RpcSourceOptions o;
-    o.backoff = std::chrono::milliseconds(1);
-    RpcWitnessSource src(t, o);
-
-    std::vector<std::thread> threads;
-    for (int i = 0; i < 16; ++i) threads.emplace_back([&, i] { (void)src.fetch(static_cast<uint64_t>(100 + i)); });
-    for (auto& th : threads) th.join();
-    CHECK(t->peak <= 4);
-    CHECK(t->peak >= 2);
-    CHECK(src.peak_in_flight() <= 4);
-
-    t->peak = 0;
-    auto out = src.fetch_range(1, 20, 64);
-    CHECK(out.size() == 20);
-    CHECK(t->peak <= 4);
-}
-
-TEST_CASE("the cap is shared by all instances", "[concurrency]") {
-    auto t = std::make_shared<FakeTransport>();
-    t->delay = std::chrono::milliseconds(25);
-    RpcSourceOptions o;
-    o.backoff = std::chrono::milliseconds(1);
-    RpcWitnessSource a(t, o), b(t, o);
-    std::vector<std::thread> threads;
-    for (int i = 0; i < 16; ++i) {
-        threads.emplace_back([&, i] { (void)(i % 2 == 0 ? a : b).fetch(static_cast<uint64_t>(200 + i)); });
-    }
-    for (auto& th : threads) th.join();
-    CHECK(t->peak <= 4);
-    CHECK(t->peak >= 2);
-}
-
-TEST_CASE("the call deadline stops retries", "[retry]") {
-    auto t = std::make_shared<FakeTransport>();
-    t->delay = std::chrono::milliseconds(50);
-    t->fail_first = 1000;
-    RpcSourceOptions o;
-    o.backoff = std::chrono::milliseconds(100);
-    o.max_attempts = 20;
-    o.call_deadline = std::chrono::seconds(1);
-    RpcWitnessSource src(t, o);
-    const auto t0 = std::chrono::steady_clock::now();
-    auto r = src.latest_block_number();
-    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    REQUIRE_FALSE(r.has_value());
-    CHECK(s < 2.5);
-    CHECK(t->calls < 20);
-}
-
-TEST_CASE("live Erigon: two consecutive recent blocks", "[rpc]") {
-    auto live = test::live_rpc_or_skip();
-    auto& src = live.source;
-    const uint64_t from = live.head - 50;  // inside the ~20000-block witness window
-    const auto t0 = std::chrono::steady_clock::now();
-    auto blocks = src->fetch_range(from, from + 1, 4);
-    const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    REQUIRE(blocks.size() == 2);
-    for (size_t i = 0; i < 2; ++i) {
-        if (!blocks[i].has_value()) { UNSCOPED_INFO(blocks[i].error().message); }
-        REQUIRE(blocks[i].has_value());
-        CHECK(blocks[i]->facts.number == from + i);
-        CHECK_FALSE(blocks[i]->mfbd.empty());
-        CHECK_FALSE(blocks[i]->witness_json.empty());
-        WARN("block " << blocks[i]->facts.number << " txs=" << blocks[i]->facts.tx_count << " witness_json=" << blocks[i]->witness_json.size()
-                      << " mfbd=" << blocks[i]->mfbd.size() << " fetch_s=" << blocks[i]->fetch_seconds);
-    }
-    CHECK(blocks[1]->facts.parent_hash == blocks[0]->facts.hash);
-    CHECK(src->peak_in_flight() <= 4);
-    WARN("wall for 2 blocks, concurrency 2: " << wall << " s");
-}
-
-TEST_CASE("frame_mfbd_chain: K single-block files make one K-bundle envelope", "[leaf_input]") {
+TEST_CASE("frame_mfbd_chain: K single-block files make one K-bundle envelope", "[guest_input]") {
     constexpr uint64_t kBase = 24301127;
     const std::string a = slurp(samples_dir() / std::to_string(kBase) / "witness.mfbd");
     const std::string b = slurp(samples_dir() / std::to_string(kBase + 1) / "witness.mfbd");
@@ -449,7 +310,7 @@ TEST_CASE("frame_mfbd_chain: K single-block files make one K-bundle envelope", "
     REQUIRE(from_frame);
     CHECK(from_frame->terminal == want_c.value().terminal);
 
-    // Blocks that do not extend each other are refused by the fake leaf, as the guest refuses them.
+    // Blocks that do not extend each other are refused by the fake guest, as the guest refuses them.
     CHECK_FALSE(pub(zilk::rollup::frame_mfbd_chain(std::vector<std::string>{a, c}).value()));
     CHECK_FALSE(pub(zilk::rollup::frame_mfbd_chain(std::vector<std::string>{b, a}).value()));
 

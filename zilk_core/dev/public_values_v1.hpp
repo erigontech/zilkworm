@@ -27,7 +27,7 @@ inline void store_le(uint8_t* dst, uint64_t value, size_t n) noexcept {
 inline void pack(const StateTransition::Result& r, uint8_t (&out)[kSize]) noexcept {
     std::memset(out, 0, kSize);
     if (!r.success) return;
-#ifdef Z6M_ROLLUP_EEZ
+#ifdef Z6M_ROLLUP
     if (r.eez) {
         detail::store_le(out + 0, kSchemaEez, 4);
         std::memcpy(out + kEezHashOffset, r.public_inputs_hash.bytes, 32);

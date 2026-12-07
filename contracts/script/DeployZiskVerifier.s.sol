@@ -20,8 +20,8 @@ contract DeployZiskVerifier is Script {
     struct Config {
         bool mock;
         uint64 chainId;
-        bytes32 leafProgramVK;
-        bytes32 leafRootC;
+        bytes32 programVK;
+        bytes32 rootC;
         bytes32 recurserVK;
         address poster;
         uint64 anchorNumber;
@@ -55,8 +55,8 @@ contract DeployZiskVerifier is Script {
         require(c.mock || keccak256(bytes(kind)) == keccak256("zisk"), "VERIFIER_KIND must be zisk or mock");
         c.chainId = uint64(vm.envOr("CHAIN_ID", uint256(10200)));
         string memory k = vm.readFile(vm.envString("KEYS_JSON"));
-        c.leafProgramVK = vm.parseJsonBytes32(k, ".leafProgramVK");
-        c.leafRootC = vm.parseJsonBytes32(k, ".leafRootC");
+        c.programVK = vm.parseJsonBytes32(k, ".programVK");
+        c.rootC = vm.parseJsonBytes32(k, ".rootC");
         c.recurserVK = vm.parseJsonBytes32(k, ".recurserVK");
         c.poster = vm.envAddress("POSTER");
         c.anchorNumber = uint64(vm.envUint("ANCHOR_NUMBER"));
@@ -71,7 +71,7 @@ contract DeployZiskVerifier is Script {
             d.verifier = address(new MockZiskVerifier());
         } else {
             ZiskVerifier z = new ZiskVerifier();
-            if (z.getRootCVadcopFinal() != c.leafRootC) revert RootCMismatch(c.leafRootC, z.getRootCVadcopFinal());
+            if (z.getRootCVadcopFinal() != c.rootC) revert RootCMismatch(c.rootC, z.getRootCVadcopFinal());
             if (bytes(c.ziskVersion).length != 0 && keccak256(bytes(z.VERSION())) != keccak256(bytes(c.ziskVersion))) {
                 revert VersionMismatch(c.ziskVersion, z.VERSION());
             }
@@ -81,8 +81,8 @@ contract DeployZiskVerifier is Script {
         d.rangeVerifier = address(
             new GnosisRangeVerifier(
                 c.chainId,
-                c.leafProgramVK,
-                c.leafRootC,
+                c.programVK,
+                c.rootC,
                 c.recurserVK,
                 IZkProgramVerifier(d.verifier),
                 c.poster,
@@ -114,8 +114,8 @@ contract DeployZiskVerifier is Script {
         vm.serializeAddress(o, "ziskVerifier", d.ziskVerifier);
         vm.serializeAddress(o, "rangeVerifier", d.rangeVerifier);
         vm.serializeAddress(o, "poster", c.poster);
-        vm.serializeBytes32(o, "leafProgramVK", c.leafProgramVK);
-        vm.serializeBytes32(o, "leafRootC", c.leafRootC);
+        vm.serializeBytes32(o, "programVK", c.programVK);
+        vm.serializeBytes32(o, "rootC", c.rootC);
         vm.serializeBytes32(o, "recurserVK", c.recurserVK);
         string memory a = "anchor";
         vm.serializeUint(a, "number", c.anchorNumber);

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Proving service: leaf, fold and wrap jobs over ZiskBackend.
+// Proving service: block, fold and wrap jobs over ZiskBackend.
 #pragma once
 
 #include <iosfwd>

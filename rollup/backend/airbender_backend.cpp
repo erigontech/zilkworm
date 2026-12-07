@@ -6,10 +6,10 @@
 #include <fstream>
 #include <iterator>
 
-#include <evmone_precompiles/sha256.hpp>
 #include <nlohmann/json.hpp>
 
 #include "airbender_resident.hpp"
+#include "file_util.hpp"
 #include "hex.hpp"
 #include "mock_backend.hpp"
 
@@ -20,13 +20,11 @@ namespace fs = std::filesystem;
 
 constexpr const char* kOnlyBlocks = "airbender produces block proofs only";
 
+
 Result<std::string> sha256_file(const fs::path& p) {
-    std::ifstream in(p, std::ios::binary);
-    if (!in) return fail("cannot read " + p.string());
-    const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    Bytes32 h;
-    evmone::crypto::sha256(reinterpret_cast<std::byte*>(h.data()), reinterpret_cast<const std::byte*>(bytes.data()), bytes.size());
-    return to_hex(h);
+    auto bytes = read_file(p);
+    if (!bytes) return std::unexpected(bytes.error());
+    return sha256_hex(*bytes);
 }
 
 uint64_t ms_since(std::chrono::steady_clock::time_point t0) {
@@ -40,16 +38,16 @@ public:
     std::string_view id() const override { return "airbender"; }
     std::string_view tool() const override { return id_.tool; }
 
-    Result<ProofArtifact> prove_leaf(const LeafInput& in) override {
+    Result<ProofArtifact> prove_block(const BlockInput& in) override {
         const auto t0 = std::chrono::steady_clock::now();
         if (!cfg_.airbender_resident) return fail("airbender backend has no resident prover (z6m_prove_server provides one)");
-        if (in.mfbd.empty()) return fail("airbender proves from the MFBD witness: LeafInput.mfbd is empty");
-        if (in.slots_file.empty()) return fail("airbender leaf needs the slots file of the leaf executor");
+        if (in.mfbd.empty()) return fail("airbender proves from the MFBD witness: BlockInput.mfbd is empty");
+        if (in.slots_file.empty()) return fail("airbender block proof needs the slots file of the guest executor");
         auto stream = read_slots_file(in.slots_file);
         if (!stream) return std::unexpected(stream.error());
         auto range = decode(*stream, cfg_.chain_id);
-        if (!range) return fail("leaf publics rejected: " + std::string(to_string(range.error())));
-        if (range->anchor.number + 1 != range->terminal.number) return fail("a leaf covers exactly one block");
+        if (!range) return fail("block proof publics rejected: " + std::string(to_string(range.error())));
+        if (range->anchor.number + 1 != range->terminal.number) return fail("a block proof covers exactly one block");
         const uint64_t block = range->terminal.number;
         if (in.block_number != 0 && in.block_number != block) return fail("block number does not match the slots' terminalNumber");
         auto ev = cfg_.airbender_resident->run(block, in.mfbd, cfg_.airbender_timeout, cfg_.stop);
@@ -64,7 +62,7 @@ public:
         std::string proven = e.value("hash", "");
         for (char& c : proven) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         if (proven != to_hex(range->terminal.hash))
-            return fail("airbender proved block hash " + proven + " but the leaf publics end at " + to_hex(range->terminal.hash));
+            return fail("airbender proved block hash " + proven + " but the block proof publics end at " + to_hex(range->terminal.hash));
         const fs::path proof = cfg_.airbender_resident->out_dir() / std::to_string(block) / "proof.bin";
         std::error_code ec;
         fs::create_directories(cfg_.work_dir, ec);
@@ -80,7 +78,7 @@ public:
         ProofArtifact a;
         a.backend = "airbender";
         a.prover = "airbender";
-        a.kind = ArtifactKind::leaf;
+        a.kind = ArtifactKind::block;
         a.publics = *stream;
         if (auto vk = bytes32_from_hex(id_.vk_sha256)) a.program_vk = *vk;
         a.blob = blob;

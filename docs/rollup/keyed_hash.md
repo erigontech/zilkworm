@@ -72,7 +72,7 @@ ziskemu 1.3.2, option ON against OFF, public values equal on every block. Not re
 
 | Corpus | Blocks | Steps OFF | Steps ON | Delta | Worst block |
 |---|---|---|---|---|---|
-| Chiado 24294600..24294799 (`-DZ6M_CHAIN=chiado`, non-rollup) | 200 | 102,062,620 | 103,585,836 | +1.49% | 24294768, +2.82% |
+| Chiado 24294600..24294799 (non-rollup build for that chain) | 200 | 102,062,620 | 103,585,836 | +1.49% | 24294768, +2.82% |
 | Mainnet `corpus_v_port1` (default chain) | 200 | 10,163,556,610 | 10,305,219,761 | +1.39% | 24493143, +2.15% |
 
 | Block | Steps | Cost units | Hash calls | Cost units per call |

@@ -13,18 +13,15 @@
 namespace zilk::rollup {
 
 enum class WitnessErrorKind {
-    unreachable,   // transport failure (probe exit 3); the only retried kind
-    bad_json,      // non-JSON or malformed response (4)
-    rpc_error,     // JSON-RPC error object (5)
-    null_result,   // unknown block or out of witness window (6)
-    no_raw_block,  // neither raw-block method answered (7)
-    convert_failed,  // witness JSON to MFBD failed (8)
-    not_synced,    // eth_blockNumber is 0 (9)
+    unreachable,   // transport failure
+    bad_json,      // non-JSON or malformed response
+    rpc_error,     // JSON-RPC error object
+    null_result,   // unknown block or out of witness window
+    convert_failed,  // witness JSON to MFBD failed
     bad_input,     // local files missing or malformed
 };
 
 std::string_view to_string(WitnessErrorKind);
-int probe_exit_code(WitnessErrorKind);  // L4/probe_witness.sh exit code, 10 for bad_input
 
 // Slices to rollup::Error for plain Result<T>.
 struct WitnessError : Error {
@@ -70,8 +67,6 @@ public:
     virtual bool tracks_canonical_chain() const { return false; }
     // Closes idle keep-alive connections; a fetch thread calls it when it runs out of blocks.
     virtual void release_connections() {}
-    // Results in block order; at most max_concurrency fetches at once.
-    virtual std::vector<WitnessResult<BlockWitness>> fetch_range(uint64_t from, uint64_t to, unsigned max_concurrency);
 };
 
 }  // namespace zilk::rollup

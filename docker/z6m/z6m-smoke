@@ -18,7 +18,7 @@ answers() {  # program answers --help/--version without a loader error
   fi
 }
 
-for p in z6m_node z6m_import z6m_export z6m_reconcile z6m_diff z6m_prove_server z6m_rollup_backend; do answers "$p" --help; done
+for p in z6m_node z6m_import z6m_export z6m_reconcile z6m_diff z6m_prove_server; do answers "$p" --help; done
 answers z6m_rollup
 answers mfbd_chain
 answers z6m_prover_airbender --help
@@ -45,6 +45,7 @@ got=$(sha256sum "$Z6M_ZISK_ELF" | cut -d' ' -f1)
   || bad "Airbender recursion programs differ from fsv.sha256"
 python3 -I -c 'import ast, sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' "$OPT"/src/rollup/live/*.py "$OPT"/bin/*.py \
   && ok "Python sources parse" || bad "Python sources parse"
+python3 -I "$OPT"/src/rollup/live/z6m_live.py --help > /dev/null && ok "live loop imports" || bad "live loop imports"
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/z6m-smoke.XXXXXX")
 export Z6M__data_dir=$T Z6M__log_dir=$T/logs Z6M__node__db=$T/node/state.mdbx Z6M_STATE=$T/run/supervisor/state.json

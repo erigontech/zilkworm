@@ -50,7 +50,7 @@ inline Bytes32 stub_sha(std::string_view s) {
 
 
 struct StubOptions {
-    bool fail_leaf = false;
+    bool fail_block = false;
     bool never_done = false;
     bool tamper_publics = false;
     std::string tamper;
@@ -64,7 +64,7 @@ struct StubOptions {
     int drop_posts = 0;  // job created, reply dropped
     int restart_at_poll = 0;
     int polls_before_done = 2;
-    std::function<void(uint64_t block, const fs::path& dir)> prepare_leaf;
+    std::function<void(uint64_t block, const fs::path& dir)> prepare_block;
 };
 
 class StubServer {
@@ -74,7 +74,7 @@ public:
         auto be = make_zisk_backend(cfg_);
         REQUIRE(be.has_value());
         be_ = std::move(*be);
-        elf_sha_ = to_hex(stub_sha(stub_slurp(cfg_.leaf_elf)));
+        elf_sha_ = to_hex(stub_sha(stub_slurp(cfg_.guest_elf)));
         listen_on(0);
         thread_ = std::thread([this] { loop(); });
     }
@@ -204,7 +204,7 @@ private:
             flip(v, 10);
             j.manifest[k] = v;
         } else if (t == "kind") {
-            j.manifest["kind"] = j.kind == "leaf" ? "fold" : "leaf";
+            j.manifest["kind"] = j.kind == "block" ? "fold" : "block";
         } else if (t == "aggregate") {
             j.manifest["isAggregate"] = !j.manifest["isAggregate"].get<bool>();
         } else if (t == "sha") {
@@ -236,15 +236,15 @@ private:
             nj = Job{};
             nj.kind = kind;
             j = &nj;
-            if (kind == "leaf") {
+            if (kind == "block") {
                 const fs::path in = dir_ / id / "input.mfbd";
                 fs::create_directories(in.parent_path());
                 stub_put(in, body);
-                LeafInput li;
+                BlockInput li;
                 li.block_number = params["block"];
-                if (o_.prepare_leaf) o_.prepare_leaf(li.block_number, in.parent_path());
+                if (o_.prepare_block) o_.prepare_block(li.block_number, in.parent_path());
                 li.input = in;
-                finish(nj, o_.fail_leaf ? Result<ProofArtifact>(fail("cargo-zisk exited 1, log prove.log")) : be_->prove_leaf(li));
+                finish(nj, o_.fail_block ? Result<ProofArtifact>(fail("cargo-zisk exited 1, log prove.log")) : be_->prove_block(li));
             } else if (kind == "verify") {
                 ++verifies;
                 const std::string of = params["job"];
@@ -252,7 +252,7 @@ private:
                 nj.manifest = {{"jobId", id}, {"kind", "verify"}, {"job", of}, {"ok", v.has_value()},
                                {"error", v ? json(nullptr) : json(v.error().message)}};
                 if (o_.verify_reply == "fail") nj.manifest = {{"jobId", id}, {"kind", "verify"}, {"job", of}, {"ok", false}, {"error", nullptr}};
-                if (o_.verify_reply == "kind") nj.manifest["kind"] = "leaf";
+                if (o_.verify_reply == "kind") nj.manifest["kind"] = "block";
                 if (o_.verify_reply == "job") nj.manifest["job"] = id;
             } else if (kind == "fold") {
                 finish(nj, be_->fold(jobs_.at(params["a"]).art, jobs_.at(params["b"]).art));
@@ -277,20 +277,20 @@ private:
         if (!host.starts_with("127.0.0.1:") && !host.starts_with("localhost:") && !host.starts_with("[::1]:"))
             return err(c, 400, "Host must be a loopback address");
         if (method == "POST") {
-            const std::string want = path == "/v1/leaf" ? "application/octet-stream" : "application/json";
+            const std::string want = path == "/v1/block" ? "application/octet-stream" : "application/json";
             if (header(head, "Content-Type") != want) return err(c, 415, "Content-Type must be " + want);
         }
         if (method == "GET" && path == "/v1/health") {
             json h{{"zisk", kZiskVersionDefault}, {"tool", o_.health_tool}, {"workers", 2}, {"hardwareId", "host:stub/gpu:TestGPUx2/cuda:12.8"},
                    {"hardware", {{"hostname", "stub"}, {"gpus", json::array({{{"model", "TestGPU"}}, {{"model", "TestGPU"}}})}, {"cuda", "12.8"}}},
-                   {"leafElfSha256", elf_sha_},
-                   {"keys", {{"leafProgramVK", to_hex(cfg_.leaf_program_vk)}, {"leafRootC", to_hex(cfg_.root_c)},
+                   {"guestElfSha256", elf_sha_},
+                   {"keys", {{"programVK", to_hex(cfg_.program_vk)}, {"rootC", to_hex(cfg_.root_c)},
                              {"recurserVK", to_hex(cfg_.recurser_vk)}}}};
             if (o_.health_no_tool) h["tool"] = nullptr;
             if (o_.health_no_hwid) h.erase("hardwareId");
             if (!o_.health_provers.is_null()) h["provers"] = o_.health_provers;
             reply(c, 200, h.dump());
-        } else if (method == "POST" && path == "/v1/leaf") {
+        } else if (method == "POST" && path == "/v1/block") {
             std::map<std::string, std::string> q;
             for (std::string_view rest = std::string_view(target).substr(target.find('?') + 1); !rest.empty();) {
                 const auto amp = rest.find('&');
@@ -299,7 +299,7 @@ private:
                 rest = amp == std::string_view::npos ? std::string_view() : rest.substr(amp + 1);
             }
             if (q["elfSha256"] != elf_sha_) return err(c, 400, "elfSha256 differs");
-            submit(c, "leaf", {{"block", std::stoull(q["block"])}, {"chainId", std::stoull(q["chainId"])}, {"elfSha256", q["elfSha256"]}}, body);
+            submit(c, "block", {{"block", std::stoull(q["block"])}, {"chainId", std::stoull(q["chainId"])}, {"elfSha256", q["elfSha256"]}}, body);
         } else if (method == "POST" && (path == "/v1/fold" || path == "/v1/wrap")) {
             const json b = json::parse(body);
             for (const auto& [k, v] : b.items())

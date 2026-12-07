@@ -3,7 +3,7 @@
 
 //! `resident` runner over the ZisK 1.4 SDK `EmbeddedClient` (feature `resident`).
 
-use crate::resident::{ready_line, serve, take_stdio, Done, Job, SetupVk};
+use crate::resident::{ready_line, serve, take_stdio, Done, Job};
 use eyre::{eyre, Result, WrapErr};
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -12,7 +12,6 @@ use zisk_sdk::*;
 
 pub struct ResidentArgs {
     pub elf: PathBuf,
-    pub extra_elfs: Vec<PathBuf>,
     pub proving_key: PathBuf,
     pub proving_key_snark: PathBuf,
     pub aggregation_toml: Option<PathBuf>,
@@ -54,14 +53,6 @@ fn recurser(toml: &Path) -> Result<Recurser> {
     Ok(b.build()?)
 }
 
-fn read_limbs(file: &Path) -> Result<[u64; 4]> {
-    let text = std::fs::read_to_string(file).wrap_err_with(|| format!("{}", file.display()))?;
-    let v: Vec<u64> = serde_json::from_str(&text)
-        .map_err(|e| eyre!("{} is not a JSON array of u64: {e}", file.display()))?;
-    v.try_into()
-        .map_err(|_| eyre!("{} must hold 4 limbs", file.display()))
-}
-
 /// Blocking: call off any tokio runtime thread.
 pub fn run(a: ResidentArgs) -> Result<()> {
     let t0 = Instant::now();
@@ -77,18 +68,6 @@ pub fn run(a: ResidentArgs) -> Result<()> {
     let client = builder.build()?;
     let program = sdk(GuestProgram::from_uri(a.elf.to_string_lossy().as_ref()))?;
     client.setup(&program).emulator_only().run_sync()?;
-    // Extra programs share the keys.
-    let mut extra = Vec::new();
-    let main_elf = a.elf.canonicalize().wrap_err_with(|| format!("{}", a.elf.display()))?;
-    for e in &a.extra_elfs {
-        // The block ELF is already set up.
-        if e.canonicalize().ok().as_ref() == Some(&main_elf) {
-            continue;
-        }
-        let p = sdk(GuestProgram::from_uri(e.to_string_lossy().as_ref()))?;
-        client.setup(&p).emulator_only().run_sync()?;
-        extra.push((e.canonicalize().wrap_err_with(|| format!("{}", e.display()))?, p));
-    }
     let agg = a.aggregation_toml.as_deref().map(recurser).transpose()?;
     if let Some(r) = &agg {
         client.setup(r).run_sync()?;
@@ -100,24 +79,9 @@ pub fn run(a: ResidentArgs) -> Result<()> {
     proto.flush()?;
     serve(BufReader::new(input), &mut proto, |job| -> Result<Done> {
         match job {
-            Job::Leaf { input, out, elf } => {
-                let prog = match elf {
-                    None => &program,
-                    Some(e) => {
-                        let want = e.canonicalize().wrap_err_with(|| format!("{}", e.display()))?;
-                        if want == a.elf.canonicalize()? {
-                            &program
-                        } else {
-                            &extra
-                                .iter()
-                                .find(|(p, _)| *p == want)
-                                .ok_or_else(|| eyre!("{} is not set up (--elf or --extra-elf)", e.display()))?
-                                .1
-                        }
-                    }
-                };
+            Job::Block { input, out } => {
                 let r = client
-                    .prove(prog, ZiskStdin::from_file(input)?)
+                    .prove(&program, ZiskStdin::from_file(input)?)
                     .run_sync()?;
                 sdk(r.save_proof(out))?;
                 sdk(r.verify())?;
@@ -157,31 +121,6 @@ pub fn run(a: ResidentArgs) -> Result<()> {
                     prove_ms: Some(t.elapsed().as_millis() as u64),
                     steps: None,
                 })
-            }
-            Job::Verify {
-                proof,
-                setup_vk,
-                pilfflonk_vk,
-            } => {
-                let p = Proof::load(proof)?;
-                let limbs = match setup_vk {
-                    None => None,
-                    Some(SetupVk::Limbs(l)) => Some(*l),
-                    Some(SetupVk::File(f)) => Some(read_limbs(f)?),
-                };
-                let vkey = pilfflonk_vk
-                    .as_deref()
-                    .map(|f| {
-                        std::fs::read_to_string(f).wrap_err_with(|| format!("{}", f.display()))
-                    })
-                    .transpose()?;
-                match (&limbs, vkey.as_deref()) {
-                    (None, None) => p.verify()?,
-                    (None, Some(k)) => p.with_pilfflonk_vkey(k).verify()?,
-                    (Some(l), None) => p.with_setup_vk(l).verify()?,
-                    (Some(l), Some(k)) => p.with_setup_vk(l).with_pilfflonk_vkey(k).verify()?,
-                }
-                Ok(Done::default())
             }
         }
     })?;

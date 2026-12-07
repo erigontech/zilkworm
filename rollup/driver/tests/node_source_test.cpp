@@ -275,7 +275,7 @@ std::string slurp_text(const fs::path& p) {
 }
 
 fs::path script(const fs::path& dir, const std::string& body) {
-    const fs::path p = dir / "leaf.sh";
+    const fs::path p = dir / "guest.sh";
     std::ofstream(p) << "#!/bin/sh\n" << body << "\n";
     chmod(p.c_str(), 0755);
     return p;
@@ -292,9 +292,9 @@ Run cli(const std::vector<std::string>& args) {
     return {code, o.str(), e.str()};
 }
 
-std::vector<std::string> args(const fs::path& store, const fs::path& leaf, uint64_t a, uint64_t b, std::vector<std::string> source) {
+std::vector<std::string> args(const fs::path& store, const fs::path& guest, uint64_t a, uint64_t b, std::vector<std::string> source) {
     std::vector<std::string> v = {"--chain", "chiado", "--from", std::to_string(a), "--to", std::to_string(b), "--backend", "mock", "--store",
-                                  store.string(), "--leaf-cmd", leaf.string(), "--test-keys", "--witness-generator", ROLLUP_WITNESS_GENERATOR};
+                                  store.string(), "--guest-cmd", guest.string(), "--test-keys", "--witness-generator", ROLLUP_WITNESS_GENERATOR};
     v.insert(v.end(), source.begin(), source.end());
     return v;
 }
@@ -308,14 +308,14 @@ fs::path fresh(const std::string& name) {
 
 }  // namespace
 
-TEST_CASE("driver runs a range from a node and never asks Erigon", "[node][driver][cli]") {
+TEST_CASE("driver runs a range from a node and makes no other call", "[node][driver][cli]") {
     const BlockWitness w1 = sample(kN), w2 = sample(kN + 1);
     FakeNode node([&](uint64_t n) { return n == kN ? node_reply(n, w1) : n == kN + 1 ? node_reply(n, w2) : std::string(kNull); });
     const fs::path store = fresh("node_cli");
-    const std::string body = "n=$(basename \"$(dirname \"$2\")\")\nexec " + std::string(ROLLUP_FAKE_LEAF) + " --mfbd \"$2\" --witness-json " + samples().string() +
-                             "/$n/witness.json --out \"$6\" --chain-id \"$8\" " + kFakeLeafFlag + " 2>/dev/null";
-    const fs::path leaf = script(store, body);
-    const Run r = cli(args(store, leaf, kN, kN + 1, {"--node", node.url()}));
+    const std::string body = "n=$(basename \"$(dirname \"$2\")\")\nexec " + std::string(ROLLUP_FAKE_GUEST) + " --mfbd \"$2\" --witness-json " + samples().string() +
+                             "/$n/witness.json --out \"$6\" --chain-id \"$8\" " + kFakeGuestFlag + " 2>/dev/null";
+    const fs::path guest = script(store, body);
+    const Run r = cli(args(store, guest, kN, kN + 1, {"--node", node.url()}));
     INFO(r.err);
     REQUIRE(r.code == 0);
     const fs::path job = store / "10200" / "jobs" / "block" / std::to_string(kN);
@@ -330,8 +330,8 @@ TEST_CASE("driver stops with a clear error when the node misses a block", "[node
     const BlockWitness w1 = sample(kN);
     FakeNode node([&](uint64_t n) { return n == kN ? node_reply(n, w1) : std::string(kNull); });
     const fs::path store = fresh("node_miss");
-    const fs::path leaf = script(store, "exit 1");
-    const Run r = cli(args(store, leaf, kN, kN + 1, {"--witness-source", "node", "--node", node.url()}));
+    const fs::path guest = script(store, "exit 1");
+    const Run r = cli(args(store, guest, kN, kN + 1, {"--witness-source", "node", "--node", node.url()}));
     CHECK(r.code == 1);
     CHECK(r.err.find("not retained by the node") != std::string::npos);
     CHECK(r.err.find("block " + std::to_string(kN + 1)) != std::string::npos);
@@ -340,14 +340,14 @@ TEST_CASE("driver stops with a clear error when the node misses a block", "[node
 
 TEST_CASE("witness source flags are validated", "[node][cli]") {
     const fs::path store = fresh("node_flags");
-    const fs::path leaf = script(store, "exit 1");
+    const fs::path guest = script(store, "exit 1");
     FakeNode node([](uint64_t) { return std::string(kNull); });
-    auto err_of = [&](std::vector<std::string> src) { return cli(args(store, leaf, kN, kN, std::move(src))); };
+    auto err_of = [&](std::vector<std::string> src) { return cli(args(store, guest, kN, kN, std::move(src))); };
     CHECK(err_of({"--witness-source", "bogus"}).code == 2);
     CHECK(err_of({"--witness-source", "rpc", "--node", node.url()}).code == 2);
     CHECK(err_of({"--witness-source", "node", "--rpc", "http://127.0.0.1:1"}).code == 2);
     CHECK(err_of({"--witness-source", "dir"}).code == 2);
-    CHECK(err_of({"--node", node.url(), "--rpc", "http://127.0.0.1:1"}).code == 2);
+    CHECK(err_of({"--node", node.url(), "--witness-dir", store.string()}).code == 2);
     CHECK(err_of({"--node", "ftp://x"}).code == 1);
     const Run d = err_of({"--node", node.url()});
     CHECK(d.code == 1);
@@ -356,6 +356,24 @@ TEST_CASE("witness source flags are validated", "[node][cli]") {
     CHECK(s.code == 1);
     CHECK(s.err.find("not retained by the node") != std::string::npos);
     CHECK(node.other_calls.load() == 0);
+}
+
+TEST_CASE("driver does not leak sockets into the guest child", "[node][driver][cli]") {
+    const BlockWitness w1 = sample(kN);
+    FakeNode node([&](uint64_t n) { return n == kN ? node_reply(n, w1) : std::string(kNull); });
+    const fs::path store = fresh("node_fds");
+    const fs::path marker = store / "fds.txt";
+    const std::string body = "for f in /proc/$$/fd/*; do readlink \"$f\"; done > " + marker.string() + "\nn=$(basename \"$(dirname \"$2\")\")\nexec " +
+                             std::string(ROLLUP_FAKE_GUEST) + " --mfbd \"$2\" --witness-json " + samples().string() +
+                             "/$n/witness.json --out \"$6\" --chain-id \"$8\" " + kFakeGuestFlag + " 2>/dev/null";
+    const fs::path guest = script(store, body);
+    const Run r = cli(args(store, guest, kN, kN, {"--node", node.url()}));
+    INFO(r.err);
+    REQUIRE(r.code == 0);
+    std::ifstream in(marker);
+    std::string all((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK_FALSE(all.empty());
+    CHECK(all.find("socket:") == std::string::npos);
 }
 
 TEST_CASE("witness phase does not stall behind idle keep-alive connections (W1)", "[node][driver][cli]") {
@@ -374,11 +392,11 @@ TEST_CASE("witness phase does not stall behind idle keep-alive connections (W1)"
     REQUIRE(node.ok());
     std::this_thread::sleep_for(std::chrono::milliseconds(300));  // the poster holds its worker
     const fs::path store = fresh("node_keepalive");
-    const std::string body = "n=$(basename \"$(dirname \"$2\")\")\nexec " + std::string(ROLLUP_FAKE_LEAF) + " --mfbd \"$2\" --witness-json " + samples().string() +
-                             "/$n/witness.json --out \"$6\" --chain-id \"$8\" " + kFakeLeafFlag + " 2>/dev/null";
-    const fs::path leaf = script(store, body);
+    const std::string body = "n=$(basename \"$(dirname \"$2\")\")\nexec " + std::string(ROLLUP_FAKE_GUEST) + " --mfbd \"$2\" --witness-json " + samples().string() +
+                             "/$n/witness.json --out \"$6\" --chain-id \"$8\" " + kFakeGuestFlag + " 2>/dev/null";
+    const fs::path guest = script(store, body);
     const auto t0 = std::chrono::steady_clock::now();
-    const Run r = cli(args(store, leaf, kN, kN + 5, {"--node", node.url(), "--rpc-concurrency", "4", "--stop-after", "leaf"}));
+    const Run r = cli(args(store, guest, kN, kN + 5, {"--node", node.url(), "--rpc-concurrency", "4", "--stop-after", "block"}));
     const auto secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     INFO(r.err);
     REQUIRE(r.code == 0);
@@ -575,10 +593,10 @@ TEST_CASE("driver reads a node witness dump and falls back to the node below its
                   index_line(kN + 1, to_hex(w1.facts.hash), w1.mfbd.size()));
     FakeNode node([&](uint64_t n) { return n == kN ? node_reply(n, w0) : std::string(kNull); });
     const fs::path store = fresh("dump_cli");
-    const std::string body = "n=$(basename \"$(dirname \"$2\")\")\nexec " + std::string(ROLLUP_FAKE_LEAF) + " --mfbd \"$2\" --witness-json " + samples().string() +
-                             "/$n/witness.json --out \"$6\" --chain-id \"$8\" " + kFakeLeafFlag + " 2>/dev/null";
-    const fs::path leaf = script(store, body);
-    const Run r = cli(args(store, leaf, kN, kN + 1, {"--witness-source", "dir", "--witness-dir", d.string(), "--node", node.url(), "--stop-after", "leaf"}));
+    const std::string body = "n=$(basename \"$(dirname \"$2\")\")\nexec " + std::string(ROLLUP_FAKE_GUEST) + " --mfbd \"$2\" --witness-json " + samples().string() +
+                             "/$n/witness.json --out \"$6\" --chain-id \"$8\" " + kFakeGuestFlag + " 2>/dev/null";
+    const fs::path guest = script(store, body);
+    const Run r = cli(args(store, guest, kN, kN + 1, {"--witness-source", "dir", "--witness-dir", d.string(), "--node", node.url(), "--stop-after", "block"}));
     INFO(r.err);
     REQUIRE(r.code == 0);
     const fs::path jobs = store / "10200" / "jobs" / "block";

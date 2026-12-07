@@ -27,11 +27,6 @@ add_executable(z6m_guest
 # without it they fall back to the iostream host implementation.
 target_compile_definitions(z6m_guest PRIVATE AIRBENDER)
 
-option(Z6M_ROLLUP "Rollup guest (no public output layout yet)" OFF)
-if(Z6M_ROLLUP)
-  target_compile_definitions(z6m_guest PRIVATE Z6M_ROLLUP)
-endif()
-
 option(USE_HASH_KEY "Enable node-store account recovery for witness preimage gaps" ON)
 if(USE_HASH_KEY)
   # Must match the zilkworm subbuild: the flag gates header code compiled

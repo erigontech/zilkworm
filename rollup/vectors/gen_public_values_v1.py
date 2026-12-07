@@ -113,10 +113,10 @@ def digest(program_vk, pv512, root_c):
 
 
 def key_pairs():
-    leaf_vk = sha(b"gnosis-l3-test-leaf-vk")
+    program_vk = sha(b"gnosis-l3-test-leaf-vk")
     rec_vk = sha(b"gnosis-l3-test-recurser-vk")
     root_c = ROOT_C_VADCOP_FINAL.to_bytes(32, "big")
-    return {"leaf_pair": (leaf_vk, root_c), "aggregate_pair": (rec_vk, rec_vk)}
+    return {"program_pair": (program_vk, root_c), "aggregate_pair": (rec_vk, rec_vk)}
 
 
 KEYS = key_pairs()
@@ -210,7 +210,7 @@ def decode_failures(stream):
 
 # ---- vector construction ----
 
-def leaf_fields(anchor, terminal):
+def block_fields(anchor, terminal):
     return {
         "schema": SCHEMA, "chain_id": CHAIN_ID,
         "anchor_number": anchor, "anchor_hash": block_hash(anchor),
@@ -237,20 +237,20 @@ def slots_json(sl):
 
 
 def build():
-    leaves_def = []
+    block_proof_defs = []
     base = 17_000_000
     for i in range(5):
-        leaves_def.append(("L%d" % (i + 1), base + i, base + i + 1))
-    leaves_def.append(("hi_limb", U32 + 5, U32 + 6))
-    leaves_def.append(("limb_cross", 0xFFFFFFFF, 0x100000000))
-    leaves_def.append(("limb_cross_next", 0x100000000, 0x100000001))
-    leaves_def.append(("ff_1", 18_000_000, 18_000_001))
-    leaves_def.append(("ff_2", 18_000_001, 18_000_002))
+        block_proof_defs.append(("L%d" % (i + 1), base + i, base + i + 1))
+    block_proof_defs.append(("hi_limb", U32 + 5, U32 + 6))
+    block_proof_defs.append(("limb_cross", 0xFFFFFFFF, 0x100000000))
+    block_proof_defs.append(("limb_cross_next", 0x100000000, 0x100000001))
+    block_proof_defs.append(("ff_1", 18_000_000, 18_000_001))
+    block_proof_defs.append(("ff_2", 18_000_001, 18_000_002))
 
-    leaf_slots = {}
-    leaves = []
-    for name, a, t in leaves_def:
-        f = leaf_fields(a, t)
+    block_slots = {}
+    block_proofs = []
+    for name, a, t in block_proof_defs:
+        f = block_fields(a, t)
         if name == "ff_1":
             f["terminal_hash"] = ff_prefix(f["terminal_hash"])
             f["terminal_state_root"] = ff_prefix(f["terminal_state_root"])
@@ -261,23 +261,23 @@ def build():
         sl = slots_from_stream(stream)
         assert fields_from_slots(sl) == f
         assert not input_failures(sl, "a"), name
-        leaf_slots[name] = sl
-        leaves.append({
+        block_slots[name] = sl
+        block_proofs.append({
             "name": name,
             "fields": fields_json(f),
             "slots": slots_json(sl),
             "stream_hex": hx(stream),
             "verifier_hex": hx(verifier_form(sl)),
-            "mock_digest": digests(sl, ("leaf_pair", "aggregate_pair")),
-            "mock_proof_words": mock_proof_words(sl, ("leaf_pair", "aggregate_pair")),
+            "mock_digest": digests(sl, ("program_pair", "aggregate_pair")),
+            "mock_proof_words": mock_proof_words(sl, ("program_pair", "aggregate_pair")),
         })
 
     fold_slots = {}
     folds = []
 
     def add_fold(name, ra, rb):
-        a = fold_slots.get(ra) or leaf_slots[ra]
-        b = fold_slots.get(rb) or leaf_slots[rb]
+        a = fold_slots.get(ra) or block_slots[ra]
+        b = fold_slots.get(rb) or block_slots[rb]
         assert not fold_failures(a, b), name
         out = fold(a, b)
         assert not input_failures(out, "a"), name
@@ -307,7 +307,7 @@ def build():
     add_fold("limb_cross+limb_cross_next", "limb_cross", "limb_cross_next")
     add_fold("ff_1+ff_2", "ff_1", "ff_2")
 
-    L1, L2, L3 = leaf_slots["L1"], leaf_slots["L2"], leaf_slots["L3"]
+    L1, L2, L3 = block_slots["L1"], block_slots["L2"], block_slots["L3"]
 
     def mod(sl, **edits):
         out = list(sl)
@@ -342,11 +342,11 @@ def build():
     rej("b_padding_nonzero", "padding_b", L1, mod(L2, s63=1), both)
     rej("a_slot_out_of_range", "slot_range_a", mod(L1, s5=U32), L2, ["circuit"])
     rej("b_slot_out_of_range", "slot_range_b", L1, mod(L2, s23=P_GOLDILOCKS - 1), ["circuit"])
-    return build_rest(leaves, folds, rejects, leaf_slots, rej, mod, both)
+    return build_rest(block_proofs, folds, rejects, block_slots, rej, mod, both)
 
 
-def build_rest(leaves, folds, rejects, leaf_slots, rej, mod, both):
-    L1, L2, L3 = leaf_slots["L1"], leaf_slots["L2"], leaf_slots["L3"]
+def build_rest(block_proofs, folds, rejects, block_slots, rej, mod, both):
+    L1, L2, L3 = block_slots["L1"], block_slots["L2"], block_slots["L3"]
     a_eq = mod(L1)
     a_eq[21:23] = a_eq[3:5]
     a_eq[23:31] = a_eq[5:13]
@@ -413,7 +413,7 @@ def build_rest(leaves, folds, rejects, leaf_slots, rej, mod, both):
     rej("b_padding_first_slot_nonzero", "padding_b", L1, mod(L2, s39=1), both)
 
     dec = []
-    good = slots_from_stream(bytes.fromhex(leaves[0]["stream_hex"][2:]))
+    good = slots_from_stream(bytes.fromhex(block_proofs[0]["stream_hex"][2:]))
     good_stream = b"".join(v.to_bytes(4, "little") for v in good)
 
     def drej(name, reason, stream):
@@ -455,9 +455,9 @@ def build_rest(leaves, folds, rejects, leaf_slots, rej, mod, both):
             "mock_proof_layout": "uint256[24]: word 0 = bytes32(mock_proof_tag), left-aligned, "
                                  "zero-padded right; word 1 = mock digest; words 2..23 zero",
             "example_keys": {
-                "leaf_program_vk": hx(KEYS["leaf_pair"][0]),
-                "leaf_program_vk_label": "fake: sha256(\"gnosis-l3-test-leaf-vk\")",
-                "root_c_vadcop_final": hx(KEYS["leaf_pair"][1]),
+                "program_vk": hx(KEYS["program_pair"][0]),
+                "program_vk_label": "fake: sha256(\"gnosis-l3-test-leaf-vk\")",
+                "root_c_vadcop_final": hx(KEYS["program_pair"][1]),
                 "root_c_vadcop_final_label": f"real: {ZISK_FAMILY} getRootCVadcopFinal() at {ZISK_VERSION}",
                 "recurser_vk": hx(KEYS["aggregate_pair"][0]),
                 "recurser_vk_label": "fake: sha256(\"gnosis-l3-test-recurser-vk\")",
@@ -466,7 +466,7 @@ def build_rest(leaves, folds, rejects, leaf_slots, rej, mod, both):
         },
         "slot_map": [{"name": n, "first_slot": s, "n_slots": c, "encoding": e}
                      for n, s, c, e in SLOT_MAP],
-        "leaves": leaves,
+        "block_proofs": block_proofs,
         "folds": folds,
         "fold_rejects": rejects,
         "decode_rejects": dec,

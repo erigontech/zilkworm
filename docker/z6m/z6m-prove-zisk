@@ -9,7 +9,7 @@ z6m_zisk_keys_ok || z6m_die "ZisK keys missing under $ZISK_HOME: run 'z6m zisk-k
 export TMPDIR=${TMPDIR:-/data/run/tmp} CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-/data/run/zisk-target}
 mkdir -p "$TMPDIR" "$CARGO_TARGET_DIR"
 exec z6m_prove_server --prover zisk --zisk-version "$ZISK_VERSION" \
-  --leaf-cmd "$OPT/src/rollup/leaf/z6m_zisk_leaf.sh" --keys-json "$OPT/guest/zisk/keys.json" \
+  --guest-cmd "$OPT/src/rollup/guest/z6m_zisk_guest.sh" --keys-json "$OPT/guest/zisk/keys.json" \
   --zisk-cli "$ZISK_BIN/cargo-zisk" --zisk-dev-cli "$ZISK_BIN/cargo-zisk-dev" --zisk-host "$PROVER_ZISK" \
-  --leaf-elf "$Z6M_ZISK_ELF" --aggregation-toml "$OPT/src/rollup/circuits/aggregations/gnosis.toml" \
+  --guest-elf "$Z6M_ZISK_ELF" --aggregation-toml "$OPT/src/rollup/circuits/aggregations/gnosis.toml" \
   --zisk-resident "$PROVER_ZISK" "$@"

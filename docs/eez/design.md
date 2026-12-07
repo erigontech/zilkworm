@@ -25,12 +25,12 @@ Timeless, ordinary-only windows that end in an empty Sync block. The reference s
 
 | Item | State |
 |---|---|
-| Ordinary transactions, calldata DA, single anchor | In scope (B1, B2) |
+| Ordinary transactions, calldata DA, single anchor | In scope |
 | Terminal block empty | Required (S7): a non-empty terminal block without a 0x45 transaction fails the signer's effect binding |
 | Windows over 64 blocks | Rejected by the guest and the server (RESOURCE_EXHAUSTED); `kRollupMaxBlocks` stays 64 |
-| Blob DA, KZG | B3: `blobHashes = []` in `P` |
-| Inbound and outbound calls, 0x45 transactions, sourceHash, Sync reconstruction | B4: S5 to S7 reject any window that could carry them |
-| Live profile (`customData` for `uint64.max`, posting context) | B4: `customData` is empty in `P`; the server answers UNIMPLEMENTED when posting context is present |
+| Blob DA, KZG | Not built: `blobHashes = []` in `P` |
+| Inbound and outbound calls, 0x45 transactions, sourceHash, Sync reconstruction | Not built: S5 to S7 reject any window that could carry them |
+| Live profile (`customData` for `uint64.max`, posting context) | Not built: `customData` is empty in `P`; the server answers UNIMPLEMENTED when posting context is present |
 | Single-proof-system pin (`proofSystems == [configured]`) | Service admission only, not in the statement; lets Zilkworm and ECDSA share a batch |
 
 ## publicInputsHash
@@ -64,7 +64,6 @@ Hash equality on L1 forces the posted batch to equal the canonical one, so the g
 | `vkey` | `keccak256(DOMAIN_V2 ‖ u256(l1ChainId) ‖ u256(uint160(eezRegistry)) ‖ keccak256(rules record))` |
 | Registered as | The rollup manager's `verificationKey` for `ZilkwormProofSystem`; `eez_input --print-vkey` prints it |
 | Why derived in the guest | EEZ's hash binds no chain id, registry or L2 rules; the vkey is the only per-deployment slot. Deriving it binds them without one ELF per deployment and without a circular program VK |
-| V1 to V2 | The review added the deriver's header rules to the rules record (below), which changes the statement, so the tag moved to V2 |
 
 `programVK` is a constant of the deployed `ZilkwormProofSystem` and is not part of the vkey.
 
@@ -108,12 +107,16 @@ The deriver fixes these header fields; the guest checks each for every block (bl
 
 ## Public-values layout
 
+The statement uses the 64-slot frame of `docs/rollup/public_inputs.md` with its own schema word.
+
 | ZisK slots | Content |
 |---|---|
-| 0 to 7 | `P`, bytes `4k..4k+3` in slot `k`, little-endian; output stream bytes equal the hash bytes |
-| 8 to 63 | zero |
+| 0 | schema `0x455A5631` |
+| 1 to 38 | zero |
+| 39 to 46 | `P`, bytes `4k..4k+3` in slot `39+k`, little-endian; output stream bytes 156..187 equal the hash bytes |
+| 47 to 63 | zero |
 
-Nothing is committed on failure. `ZilkwormProofSystem.publicValues` rebuilds the 512-byte verifier form from `P` (hash byte `i` at offset `8*(i/4) + i%4`). Keccak output is never all zero, so an empty output cannot match a real digest.
+Nothing is committed on failure. `ZilkwormProofSystem.publicValues` rebuilds the 512-byte verifier form from `P`, with the schema word, in the layout of the Gnosis frame. Keccak output is never all zero, so an empty output cannot match a real digest.
 
 ## Proof bytes
 
@@ -122,7 +125,7 @@ Nothing is committed on failure. `ZilkwormProofSystem.publicValues` rebuilds the
 | Format | The ZisK pilfflonk calldata the program verifier takes (`docs/rollup/wrapper.md`); 6,752 bytes for the real verifier, 24 words (768 bytes) for the mock verifier |
 | Verifier call | `verifier.verify(programVK, rootC, publicValues(P), proof)` |
 | Failure | A rejecting verifier makes `verify` return false (EEZ reverts `InvalidProof`); a missing verifier still reverts |
-| Server | `--proof-producer mock` returns the mock word; `zisk-gpu` runs `--zisk-prove-cmd`, requires a 6,752-byte proof, checks the public values against the emulator hash and the program VK against `--program-vk`, and kills the command after `--zisk-prove-timeout-s` (default 120) |
+| Server | `--proof-producer mock` returns the mock word; `zisk-resident` posts the input to `POST /v1/program` of a `z6m_prove_server` (`--prover-url`), requires a 6,752-byte proof, checks the public values against the emulator hash and the program VK against `--program-vk`, and gives up after `--zisk-prove-timeout-s` (default 120) |
 | Size | Fits the Composer's 64 KiB reply cap |
 
 ## Trust and soundness notes
@@ -133,11 +136,11 @@ Nothing is committed on failure. `ZilkwormProofSystem.publicValues` rebuilds the
 | Skipped signer checks | Each is either inside `P`, so any deviation fails `verify`, or an unhashed admission rule the signer itself treats as policy |
 | Service checks | The server decodes `abi_calldata`, requires the canonical single-anchor shape, and recomputes the digest from it with the same vkey; this is a diagnostic and a refusal path, `P` already binds the calldata on L1 |
 | Host untrusted | Witness conversion and `eez_input` are outside the proof; the guest re-checks MFBD, state roots and every rule |
-| Review finding M1 | The deriver's timestamp, prev_randao and gas_limit rules were not checked; added to the guest with the V2 rules record |
-| Review finding, requests hash | Under Prague the header's `requests_hash` must equal sha256 of no requests |
+| Header rules | The deriver's timestamp, prev_randao and gas_limit rules are checked in the guest, from the rules record |
+| Requests hash | Under Prague the header's `requests_hash` must equal sha256 of no requests |
 | Type 0x45 | Admitted only under a Rollup0 chain config; the mempool and spec paths reject it |
 | Type 0x7e | Rejected because the decoder refuses unknown types, no rule names it |
 | chainId 6290 | Selects the Rollup0 rules unless the config sets `"eez": false`, because the captured fixtures carry no flag |
-| Window ownership | The statement `Window` owns the transaction bytes it commits (review m1) instead of viewing the caller's buffer |
-| Mock verifier | B2 on the devnet uses `MockZiskVerifier`; it accepts a word derived from `programVK`, `publicValues` and `rootC`, so it proves nothing |
-| Timing | A real ZisK proof (about 35 s) cannot meet the Composer's proof-time budget on a 12 s L1 slot; the devnet run uses 48 s slots (`running.md`) |
+| Window ownership | The statement `Window` owns the transaction bytes it commits instead of viewing the caller's buffer |
+| Mock verifier | A devnet run with `MockZiskVerifier` accepts a word derived from `programVK`, `publicValues` and `rootC`, so it proves nothing; real ZisK proofs settle on the devnet with the real verifier (`running.md`) |
+| Timing | A real ZisK proof (up to about 31 s with the resident prover) cannot meet the Composer's proof-time budget on a 12 s L1 slot; the devnet run uses 48 s slots (`running.md`) |

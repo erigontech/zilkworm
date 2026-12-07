@@ -13,9 +13,8 @@
 #include <zilk_core/core/common/bytes.hpp>
 #include <zilk_core/core/protocol/rule_set.hpp>
 #include <zilk_core/core/types_zz/flat_bundle.hpp>
-#if defined(Z6M_ROLLUP) && defined(Z6M_EEZ)
+#ifdef Z6M_ROLLUP
 // One rollup guest program: Gnosis ranges and EEZ batches.
-#define Z6M_ROLLUP_EEZ 1
 #include <optional>
 #include <zilk_core/dev/eez/eez_statement.hpp>
 #endif
@@ -46,8 +45,6 @@ class StateTransition {
 #ifdef Z6M_ROLLUP
     uint64_t bundle_index_{0};
     evmc::bytes32 checked_prev_root_{};
-#endif
-#ifdef Z6M_ROLLUP_EEZ
     std::optional<ChainConfig> eez_config_{};
     std::optional<zilkworm::eez::Window> eez_window_{};
     evmc::bytes32 public_inputs_hash_{};
@@ -83,7 +80,7 @@ class StateTransition {
         evmc::bytes32 new_payload_request_root{};
         bool successful_validation{false};
         uint16_t schema_id{0};
-#ifdef Z6M_ROLLUP_EEZ
+#ifdef Z6M_ROLLUP
         bool eez{false};                     // EEZ1 input: the EEZ statement
         evmc::bytes32 public_inputs_hash{};  // EEZ publicInputsHash of the window's batch
 #endif
@@ -100,7 +97,7 @@ class StateTransition {
   private:
     uint64_t run_ejsn();
     uint64_t run_mfbd();
-#ifdef Z6M_ROLLUP_EEZ
+#ifdef Z6M_ROLLUP
     uint64_t run_eez();
 #endif
     uint64_t run_sib();
@@ -109,12 +106,7 @@ class StateTransition {
 
 #ifdef Z6M_ROLLUP
 //! Most blocks one rollup input may chain.
-inline constexpr uint64_t kRollupMaxBlocks =
-#ifdef Z6M_ROLLUP_MAX_BLOCKS
-    Z6M_ROLLUP_MAX_BLOCKS;
-#else
-    64;
-#endif
+inline constexpr uint64_t kRollupMaxBlocks = 64;
 
 //! Allow-list: chiado, gnosis; else nullptr.
 const ChainConfig* rollup_chain_config(std::string_view network) noexcept;

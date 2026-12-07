@@ -32,7 +32,7 @@
 #include "gpu_pool.hpp"
 #include "hex.hpp"
 #include "http.hpp"
-#include "leaf_input.hpp"
+#include "guest_input.hpp"
 #include "range_plan.hpp"
 #include "subprocess.hpp"
 #include "zstd_codec.hpp"
@@ -143,18 +143,18 @@ struct Fixture {
     fs::path dir;
     std::string elf_sha;
     explicit Fixture(const std::string& name) : dir(fresh(name)) {
-        std::ofstream(dir / "leaf.elf") << "fake leaf elf";
+        std::ofstream(dir / "guest.elf") << "fake guest elf";
         std::ofstream(dir / "gnosis.toml") << "n-publics-agg = 64\n";
-        elf_sha = sha_hex("fake leaf elf");
+        elf_sha = sha_hex("fake guest elf");
         const json keys = {{"zisk", "1.4.0-alpha"},          {"hash", "blake3"},
-                           {"leafElfSha256", elf_sha},       {"leafProgramVK", elf_sha},
-                           {"leafRootC", sha_hex("z6m-fake-rootc")}, {"recurserVK", sha_hex("z6m-fake-recurser")}};
+                           {"guestElfSha256", elf_sha},       {"programVK", elf_sha},
+                           {"rootC", sha_hex("z6m-fake-rootc")}, {"recurserVK", sha_hex("z6m-fake-recurser")}};
         std::ofstream(dir / "keys.json") << keys.dump();
         fs::create_directories(dir / "zisk_home" / "provingKeySnark" / "final" / "provingKey" / "final" / "pilfflonk");
         std::ofstream(dir / "zisk_home" / "provingKeySnark" / "final" / "provingKey" / "final" / "pilfflonk" / "pilfflonk.vkey.json") << "{}";
         setenv("ZISK_HOME", (dir / "zisk_home").c_str(), 1);
         setenv("Z6M_FAKE_ZISK_EXEC",
-               (std::string(ROLLUP_FAKE_LEAF) + " " + kFakeLeafFlag +
+               (std::string(ROLLUP_FAKE_GUEST) + " " + kFakeGuestFlag +
                 " --mfbd {input} --witness-json {dir}/witness.json --out {out} --chain-id 10200")
                    .c_str(),
                1);
@@ -177,9 +177,9 @@ struct Fixture {
     // One block per proof unless the test gives its own batching flags.
     std::vector<std::string> server_args(const fs::path& jobs, const std::string& zisk = ROLLUP_FAKE_ZISK,
                                          const std::vector<std::string>& extra = {"--max-blocks-per-proof", "1"}) const {
-        std::vector<std::string> a = {"--listen", "127.0.0.1:0", "--jobs-dir", jobs.string(), "--leaf-cmd", ROLLUP_FAKE_LEAF, "--allow-fake-leaf",
+        std::vector<std::string> a = {"--listen", "127.0.0.1:0", "--jobs-dir", jobs.string(), "--guest-cmd", ROLLUP_FAKE_GUEST, "--allow-fake-guest",
                 "--zisk-cli", zisk, "--zisk-dev-cli", zisk, "--zisk-host", zisk,
-                "--leaf-elf", (dir / "leaf.elf").string(), "--aggregation-toml", (dir / "gnosis.toml").string(),
+                "--guest-elf", (dir / "guest.elf").string(), "--aggregation-toml", (dir / "gnosis.toml").string(),
                 "--keys-json", (dir / "keys.json").string()};
         a.insert(a.end(), extra.begin(), extra.end());
         return a;
@@ -252,12 +252,12 @@ struct Server {
     }
     ~Server() { stop(); }
 
-    Reply leaf(uint64_t n, const std::string& elf_sha, uint64_t sample = 0) const {
-        return http(port, "POST", "/v1/leaf?chainId=10200&block=" + std::to_string(n) + "&elfSha256=" + elf_sha,
+    Reply block(uint64_t n, const std::string& elf_sha, uint64_t sample = 0) const {
+        return http(port, "POST", "/v1/block?chainId=10200&block=" + std::to_string(n) + "&elfSha256=" + elf_sha,
                     slurp(samples() / std::to_string(sample ? sample : n) / "witness.mfbd"), "application/octet-stream");
     }
-    std::string post_leaf(uint64_t n, const std::string& elf_sha, int want = 202) const {
-        const Reply r = leaf(n, elf_sha);
+    std::string post_block(uint64_t n, const std::string& elf_sha, int want = 202) const {
+        const Reply r = block(n, elf_sha);
         INFO(r.body);
         REQUIRE(r.status == want);
         return r.j()["jobId"];
@@ -320,7 +320,7 @@ size_t count_of(const std::string& text, const std::string& what) {
 
 }  // namespace
 
-TEST_CASE("prove server: leaves, fold, wrap match the local driver", "[prove_server]") {
+TEST_CASE("prove server: block proofs, fold, wrap match the local driver", "[prove_server]") {
     Fixture fx("flow");
     Server s(fx.server_args(fx.dir / "jobs"), fx.dir / "srv");
 
@@ -337,14 +337,14 @@ TEST_CASE("prove server: leaves, fold, wrap match the local driver", "[prove_ser
     CHECK(h["provers"][0]["real"] == false);
     CHECK(h["provers"][0]["keysFingerprint"] == h["keysFingerprint"]);
     CHECK(h["provers"][0]["gpuResident"] == false);
-    CHECK(h["leafElfSha256"] == fx.elf_sha);
+    CHECK(h["guestElfSha256"] == fx.elf_sha);
     CHECK(h["keys"]["recurserVK"] == sha_hex("z6m-fake-recurser"));
     CHECK(h["queue"]["queued"] == 0);
 
-    const std::string la = s.post_leaf(kA, fx.elf_sha), lb = s.post_leaf(kA + 1, fx.elf_sha);
+    const std::string la = s.post_block(kA, fx.elf_sha), lb = s.post_block(kA + 1, fx.elf_sha);
     const json ja = s.wait(la);
     s.wait(lb);
-    CHECK(ja["kind"] == "leaf");
+    CHECK(ja["kind"] == "block");
     CHECK(ja["from"] == kA - 1);
     CHECK(ja["to"] == kA);
     CHECK(ja["tool"] == "fake");
@@ -356,9 +356,9 @@ TEST_CASE("prove server: leaves, fold, wrap match the local driver", "[prove_ser
     CHECK(children_of(s.pid) == 0);
 
     // Resubmit proves nothing.
-    const fs::path prove_log = fx.dir / "jobs" / la / "work" / "zisk" / ("prove_leaf-" + std::to_string(kA) + ".log");
+    const fs::path prove_log = fx.dir / "jobs" / la / "work" / "zisk" / ("prove_block-" + std::to_string(kA) + ".log");
     const std::string log_before = slurp(prove_log);
-    CHECK(s.post_leaf(kA, fx.elf_sha, 200) == la);
+    CHECK(s.post_block(kA, fx.elf_sha, 200) == la);
     CHECK(slurp(prove_log) == log_before);
     CHECK(s.job(la)["startedAt"] == ja["startedAt"]);
 
@@ -370,18 +370,18 @@ TEST_CASE("prove server: leaves, fold, wrap match the local driver", "[prove_ser
     const std::string w = s.post("/v1/wrap", {{"job", f}});
     s.wait(w);
 
-    const json leaf_result = http(s.port, "GET", "/v1/jobs/" + la + "/result").j();
-    CHECK(leaf_result["kind"] == "leaf");
-    CHECK(leaf_result["programVk"] == fx.elf_sha);
-    CHECK(leaf_result["isAggregate"] == false);
-    CHECK(leaf_result["prover"] == "zisk");
-    CHECK(leaf_result["real"] == false);
-    CHECK(leaf_result.contains("hardwareId"));
-    const Reply leaf_proof = http(s.port, "GET", "/v1/jobs/" + la + "/proof");
-    CHECK(leaf_proof.status == 200);
-    CHECK(leaf_proof.body.starts_with("Z6M-FAKE-ZISK-PROOF-V1"));
-    CHECK(leaf_result["proofSha256"] == sha_hex(leaf_proof.body));
-    CHECK(s.job(la)["proofSha256"] == sha_hex(leaf_proof.body));
+    const json block_result = http(s.port, "GET", "/v1/jobs/" + la + "/result").j();
+    CHECK(block_result["kind"] == "block");
+    CHECK(block_result["programVk"] == fx.elf_sha);
+    CHECK(block_result["isAggregate"] == false);
+    CHECK(block_result["prover"] == "zisk");
+    CHECK(block_result["real"] == false);
+    CHECK(block_result.contains("hardwareId"));
+    const Reply block_proof = http(s.port, "GET", "/v1/jobs/" + la + "/proof");
+    CHECK(block_proof.status == 200);
+    CHECK(block_proof.body.starts_with("Z6M-FAKE-ZISK-PROOF-V1"));
+    CHECK(block_result["proofSha256"] == sha_hex(block_proof.body));
+    CHECK(s.job(la)["proofSha256"] == sha_hex(block_proof.body));
     const json wr = http(s.port, "GET", "/v1/jobs/" + w + "/result").j();
     REQUIRE(wr.contains("calldata"));
     const Reply wrap_proof = http(s.port, "GET", "/v1/jobs/" + w + "/proof");
@@ -404,10 +404,10 @@ TEST_CASE("prove server: leaves, fold, wrap match the local driver", "[prove_ser
     const fs::path store = fx.dir / "driver_store";
     std::vector<std::string> args = {"--chain", "chiado", "--from", std::to_string(kA), "--to", std::to_string(kA + 1),
                                      "--backend", "zisk", "--store", store.string(), "--witness-dir", samples().string(),
-                                     "--leaf-cmd", ROLLUP_FAKE_LEAF, "--allow-fake-leaf", "--keys-json",
+                                     "--guest-cmd", ROLLUP_FAKE_GUEST, "--allow-fake-guest", "--keys-json",
                                      (fx.dir / "keys.json").string(), "--zisk-cli", ROLLUP_FAKE_ZISK, "--zisk-dev-cli",
-                                     ROLLUP_FAKE_ZISK, "--zisk-host", ROLLUP_FAKE_ZISK, "--leaf-elf",
-                                     (fx.dir / "leaf.elf").string(), "--aggregation-toml", (fx.dir / "gnosis.toml").string()};
+                                     ROLLUP_FAKE_ZISK, "--zisk-host", ROLLUP_FAKE_ZISK, "--guest-elf",
+                                     (fx.dir / "guest.elf").string(), "--aggregation-toml", (fx.dir / "gnosis.toml").string()};
     std::ostringstream o, e;
     const int code = run_cli(args, o, e);
     INFO(e.str());
@@ -421,9 +421,9 @@ TEST_CASE("prove server: leaves, fold, wrap match the local driver", "[prove_ser
 TEST_CASE("prove server: verify job fails on a tampered proof", "[prove_server]") {
     Fixture fx("tamper");
     Server s(fx.server_args(fx.dir / "jobs"), fx.dir / "srv");
-    const std::string la = s.post_leaf(kA, fx.elf_sha);
+    const std::string la = s.post_block(kA, fx.elf_sha);
     s.wait(la);
-    const fs::path blob = fx.dir / "jobs" / la / "out" / "10200" / "zisk" / "leaf" /
+    const fs::path blob = fx.dir / "jobs" / la / "out" / "10200" / "zisk" / "block" /
                           (std::to_string(kA - 1) + "-" + std::to_string(kA) + ".bin");
     const std::string good = slurp(blob);
     std::string text = good;
@@ -448,16 +448,16 @@ TEST_CASE("prove server: refuses bad requests", "[prove_server]") {
     args.insert(args.end(), {"--max-body-mib", "1"});
     Server s(args, fx.dir / "srv");
     const std::string mfbd = slurp(samples() / std::to_string(kA) / "witness.mfbd");
-    auto leaf = [&](const std::string& q, const std::string& body) {
-        return http(s.port, "POST", "/v1/leaf?" + q, body, "application/octet-stream");
+    auto post_block = [&](const std::string& q, const std::string& body) {
+        return http(s.port, "POST", "/v1/block?" + q, body, "application/octet-stream");
     };
     const std::string ok_q = "chainId=10200&block=" + std::to_string(kA);
-    CHECK(leaf(ok_q + "&elfSha256=0x" + std::string(64, '0'), mfbd).status == 400);
-    CHECK(leaf(ok_q, mfbd).status == 400);
-    CHECK(leaf("chainId=1&block=" + std::to_string(kA) + "&elfSha256=" + fx.elf_sha, mfbd).status == 400);
-    CHECK(leaf(ok_q + "&elfSha256=" + fx.elf_sha, "not an mfbd bundle at all").status == 400);
-    CHECK(http(s.port, "POST", "/v1/leaf?" + ok_q + "&elfSha256=" + fx.elf_sha, mfbd, "text/plain").status == 415);
-    const std::string la = s.post_leaf(kA, fx.elf_sha), lc = s.post_leaf(kA + 2, fx.elf_sha);
+    CHECK(post_block(ok_q + "&elfSha256=0x" + std::string(64, '0'), mfbd).status == 400);
+    CHECK(post_block(ok_q, mfbd).status == 400);
+    CHECK(post_block("chainId=1&block=" + std::to_string(kA) + "&elfSha256=" + fx.elf_sha, mfbd).status == 400);
+    CHECK(post_block(ok_q + "&elfSha256=" + fx.elf_sha, "not an mfbd bundle at all").status == 400);
+    CHECK(http(s.port, "POST", "/v1/block?" + ok_q + "&elfSha256=" + fx.elf_sha, mfbd, "text/plain").status == 415);
+    const std::string la = s.post_block(kA, fx.elf_sha), lc = s.post_block(kA + 2, fx.elf_sha);
     CHECK(http(s.port, "POST", "/v1/fold", json{{"a", la}, {"b", lc}}.dump()).status == 400);
     CHECK(http(s.port, "POST", "/v1/fold", json{{"a", la}, {"b", std::string(64, 'a')}}.dump()).status == 400);
     CHECK(http(s.port, "POST", "/v1/wrap", json{{"job", la}}.dump(), "text/plain").status == 415);
@@ -465,7 +465,7 @@ TEST_CASE("prove server: refuses bad requests", "[prove_server]") {
     CHECK(http(s.port, "GET", "/v1/jobs/" + std::string(64, 'a')).status == 404);
     CHECK(http(s.port, "GET", "/v1/jobs/%2e%2e/result").status == 404);
     CHECK(http(s.port, "GET", "/v1/jobs/../../etc/passwd").status == 404);
-    CHECK(http(s.port, "GET", "/v1/leaf").status == 405);
+    CHECK(http(s.port, "GET", "/v1/block").status == 405);
 
     const std::string host = "Host: 127.0.0.1\r\n";
     auto req = [&](const std::string& headers) { return raw(s.port, "POST /v1/fold HTTP/1.1\r\n" + headers + "\r\n"); };
@@ -481,7 +481,7 @@ TEST_CASE("prove server: refuses bad requests", "[prove_server]") {
     CHECK(req(host + "Host: localhost\r\nContent-Length: 0\r\n").status == 400);
     CHECK(raw(s.port, "GET /v1/health HTTP/1.1\r\nHost: localhost:9999\r\n\r\n").status == 200);
     CHECK(raw(s.port, "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").status == 200);
-    CHECK(raw(s.port, "POST /v1/leaf?" + ok_q + "&elfSha256=" + fx.elf_sha +
+    CHECK(raw(s.port, "POST /v1/block?" + ok_q + "&elfSha256=" + fx.elf_sha +
                           " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/octet-stream\r\nContent-Length: " +
                           std::to_string(2u << 20) + "\r\n\r\n")
               .status == 413);
@@ -500,7 +500,7 @@ TEST_CASE("prove server: a stalled client gets 408 and does not block SIGTERM", 
     CHECK(r.status == 408);
     CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(15));
     const auto t2 = std::chrono::steady_clock::now();
-    const Reply slow = raw(s.port, "POST /v1/leaf?chainId=10200 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: "
+    const Reply slow = raw(s.port, "POST /v1/block?chainId=10200 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: "
                                    "application/octet-stream\r\nContent-Length: 4194304\r\n\r\n" +
                                        std::string(1024, 'x'));
     CHECK(slow.status == 408);
@@ -569,14 +569,14 @@ TEST_CASE("prove server: ZisK version in health", "[prove_server]") {
     CHECK_FALSE(h.contains("warning"));
 }
 
-TEST_CASE("prove server: two GPU workers prove two leaves concurrently", "[prove_server]") {
+TEST_CASE("prove server: two GPU workers prove two block proofs concurrently", "[prove_server]") {
     Fixture fx("gpus");
     setenv("Z6M_FAKE_ZISK_SLEEP_MS", "1500", 1);
     auto args = fx.server_args(fx.dir / "jobs", fx.wrapper().string());
     args.insert(args.end(), {"--gpus", "0,1", "--gpu"});
     Server s(args, fx.dir / "srv");
     CHECK(http(s.port, "GET", "/v1/health").j()["workers"] == 2);
-    const std::string la = s.post_leaf(kA, fx.elf_sha), lb = s.post_leaf(kA + 1, fx.elf_sha);
+    const std::string la = s.post_block(kA, fx.elf_sha), lb = s.post_block(kA + 1, fx.elf_sha);
     const json ja = s.wait(la), jb = s.wait(lb);
     CHECK(std::set<int>{ja["gpu"].get<int>(), jb["gpu"].get<int>()} == std::set<int>{0, 1});
     CHECK(ja["startedAt"].get<std::string>() < jb["endedAt"].get<std::string>());
@@ -597,7 +597,7 @@ TEST_CASE("prove server: two GPU workers prove two leaves concurrently", "[prove
     const std::string v = s.post("/v1/verify", {{"job", la}});
     const json jv = s.wait(v);
     const std::string vlog = slurp(fx.dir / "jobs" / v / "work" / "zisk" /
-                                   ("verify-leaf-" + std::to_string(kA - 1) + "-" + std::to_string(kA) + ".log"));
+                                   ("verify-block-" + std::to_string(kA - 1) + "-" + std::to_string(kA) + ".log"));
     CHECK(vlog.find("cuda=" + std::to_string(jv["gpu"].get<int>())) != std::string::npos);
     CHECK(children_of(s.pid) == 0);
 }
@@ -609,8 +609,8 @@ TEST_CASE("prove server: job dependencies and concurrent submits", "[prove_serve
 
     // Two identical concurrent submits.
     std::string id1, id2;
-    std::thread t1([&] { id1 = s.leaf(kA, fx.elf_sha).j()["jobId"]; });
-    std::thread t2([&] { id2 = s.leaf(kA, fx.elf_sha).j()["jobId"]; });
+    std::thread t1([&] { id1 = s.block(kA, fx.elf_sha).j()["jobId"]; });
+    std::thread t2([&] { id2 = s.block(kA, fx.elf_sha).j()["jobId"]; });
     t1.join();
     t2.join();
     CHECK(id1 == id2);
@@ -618,7 +618,7 @@ TEST_CASE("prove server: job dependencies and concurrent submits", "[prove_serve
     s.wait_stage(la, "prove");
 
     // Inputs not done yet: jobs wait.
-    const std::string lb = s.post_leaf(kA + 1, fx.elf_sha);
+    const std::string lb = s.post_block(kA + 1, fx.elf_sha);
     const std::string f = s.post("/v1/fold", {{"a", la}, {"b", lb}});
     const std::string w = s.post("/v1/wrap", {{"job", f}});
     CHECK(s.job(f)["state"] == "queued");
@@ -626,11 +626,11 @@ TEST_CASE("prove server: job dependencies and concurrent submits", "[prove_serve
     fs::remove(fx.dir / "slow");
     s.wait(la);
     s.wait(w);
-    const std::string prove_log = slurp(fx.dir / "jobs" / la / "work" / "zisk" / ("prove_leaf-" + std::to_string(kA) + ".log"));
+    const std::string prove_log = slurp(fx.dir / "jobs" / la / "work" / "zisk" / ("prove_block-" + std::to_string(kA) + ".log"));
     CHECK(count_of(prove_log, "$ ") == 1);
 
-    // Wrong-block leaf fails its fold.
-    const Reply bad = s.leaf(kA + 2, fx.elf_sha, kA + 5);
+    // Wrong-block block proof fails its fold.
+    const Reply bad = s.block(kA + 2, fx.elf_sha, kA + 5);
     REQUIRE(bad.status == 202);
     const std::string lbad = bad.j()["jobId"];
     const std::string fbad = s.post("/v1/fold", {{"a", lb}, {"b", lbad}});
@@ -651,11 +651,11 @@ TEST_CASE("prove server: SIGTERM, restart, stale keys and corrupt meta", "[prove
     std::string done_id, slow_id, queued_id;
     {
         Server s(fx.server_args(jobs, zisk), fx.dir / "srv1");
-        done_id = s.post_leaf(kA, fx.elf_sha);
+        done_id = s.post_block(kA, fx.elf_sha);
         s.wait(done_id);
         std::ofstream(fx.dir / "slow") << "1";
-        slow_id = s.post_leaf(kA + 1, fx.elf_sha);
-        queued_id = s.post_leaf(kA + 2, fx.elf_sha);
+        slow_id = s.post_block(kA + 1, fx.elf_sha);
+        queued_id = s.post_block(kA + 2, fx.elf_sha);
         s.wait_stage(slow_id, "prove");
         CHECK(s.job(queued_id)["state"] == "queued");
         const auto t0 = std::chrono::steady_clock::now();
@@ -687,7 +687,7 @@ TEST_CASE("prove server: SIGTERM, restart, stale keys and corrupt meta", "[prove
         CHECK(s.job(done_id)["state"] == "done");
         CHECK(http(s.port, "GET", "/v1/jobs/" + done_id + "/result").status == 200);
         s.wait(queued_id);
-        CHECK(s.post_leaf(kA + 1, fx.elf_sha) == slow_id);
+        CHECK(s.post_block(kA + 1, fx.elf_sha) == slow_id);
         s.wait(slow_id);
     }
     CHECK(slurp(fx.dir / "srv2" / "server.err").find(corrupt) != std::string::npos);
@@ -698,7 +698,7 @@ TEST_CASE("prove server: SIGTERM, restart, stale keys and corrupt meta", "[prove
         Server s(fx.server_args(jobs, zisk), fx.dir / "srv3");
         CHECK(s.job(done_id)["state"] == "failed");
         CHECK(s.job(done_id)["error"] == "stale: server keys changed");
-        CHECK(s.post_leaf(kA, fx.elf_sha) == done_id);
+        CHECK(s.post_block(kA, fx.elf_sha) == done_id);
         s.wait(done_id);
     }
     // So does a changed pilfflonk verkey.
@@ -706,20 +706,20 @@ TEST_CASE("prove server: SIGTERM, restart, stale keys and corrupt meta", "[prove
     {
         Server s(fx.server_args(jobs, zisk), fx.dir / "srv4");
         CHECK(s.job(done_id)["error"] == "stale: server keys changed");
-        CHECK(s.post_leaf(kA, fx.elf_sha) == done_id);
+        CHECK(s.post_block(kA, fx.elf_sha) == done_id);
         s.wait(done_id);
     }
-    // A different leaf executor makes fake done jobs stale.
+    // A different guest executor makes fake done jobs stale.
     {
         auto args = fx.server_args(jobs, zisk);
-        args.erase(std::find(args.begin(), args.end(), "--allow-fake-leaf"));
+        args.erase(std::find(args.begin(), args.end(), "--allow-fake-guest"));
         Server s(args, fx.dir / "srv5");
         CHECK(s.job(done_id)["error"] == "stale: server keys changed");
     }
     // A real tool never reuses a fake job.
     {
         Server s(fx.server_args(jobs, zisk), fx.dir / "srv6");
-        CHECK(s.post_leaf(kA, fx.elf_sha) == done_id);
+        CHECK(s.post_block(kA, fx.elf_sha) == done_id);
         CHECK(s.wait(done_id)["tool"] == "fake");
     }
     const std::string real = script(fx.dir, "real.sh",
@@ -751,16 +751,16 @@ TEST_CASE("prove server: --prover NAME:GPUS and the prover parameter", "[prove_s
         const json h = http(s.port, "GET", "/v1/health").j();
         CHECK(h["provers"][0]["gpus"] == json::array({0}));
         CHECK(h["workers"] == 1);
-        const std::string la = s.post_leaf(kA, fx.elf_sha);
+        const std::string la = s.post_block(kA, fx.elf_sha);
         CHECK(s.wait(la)["gpu"] == 0);
-        CHECK(slurp(fx.dir / "jobs" / la / "work" / "zisk" / ("prove_leaf-" + std::to_string(kA) + ".log"))
+        CHECK(slurp(fx.dir / "jobs" / la / "work" / "zisk" / ("prove_block-" + std::to_string(kA) + ".log"))
                   .find("cuda=0 order=PCI_BUS_ID") != std::string::npos);
     }
     Server s(with({"--prover", "zisk:0,1"}), fx.dir / "srv2");
     const json h = http(s.port, "GET", "/v1/health").j();
     CHECK(h["workers"] == 2);
     CHECK(h["provers"][0]["gpus"] == json::array({0, 1}));
-    const std::string q = "/v1/leaf?chainId=10200&block=" + std::to_string(kA) + "&elfSha256=" + fx.elf_sha;
+    const std::string q = "/v1/block?chainId=10200&block=" + std::to_string(kA) + "&elfSha256=" + fx.elf_sha;
     const std::string mfbd = slurp(samples() / std::to_string(kA) / "witness.mfbd");
     const Reply ab = http(s.port, "POST", q + "&prover=airbender", mfbd, "application/octet-stream");
     CHECK(ab.status == 400);
@@ -768,13 +768,13 @@ TEST_CASE("prove server: --prover NAME:GPUS and the prover parameter", "[prove_s
     const Reply z = http(s.port, "POST", q + "&prover=zisk", mfbd, "application/octet-stream");
     REQUIRE((z.status == 200 || z.status == 202));
     const std::string id = z.j()["jobId"];
-    CHECK(s.post_leaf(kA, fx.elf_sha, 200) == id);
+    CHECK(s.post_block(kA, fx.elf_sha, 200) == id);
     const json j = s.wait(id);
     CHECK(j["prover"] == "zisk");
     json meta = json::parse(slurp(fx.dir / "jobs" / id / "meta.json"));
     CHECK(meta["prover"] == "zisk");
-    CHECK(h["provers"][0]["keys"]["leafProgramVK"] == h["keys"]["leafProgramVK"]);
-    CHECK(h["provers"][0]["leafElfSha256"] == fx.elf_sha);
+    CHECK(h["provers"][0]["keys"]["programVK"] == h["keys"]["programVK"]);
+    CHECK(h["provers"][0]["guestElfSha256"] == fx.elf_sha);
     REQUIRE(s.stop() == 128 + SIGTERM);
     // A queued job of a prover this restart does not serve.
     const std::string ab_id = std::string(64, 'a');
@@ -783,7 +783,7 @@ TEST_CASE("prove server: --prover NAME:GPUS and the prover parameter", "[prove_s
     meta["state"] = "queued";
     fs::create_directories(fx.dir / "jobs" / ab_id);
     std::ofstream(fx.dir / "jobs" / ab_id / "meta.json") << meta.dump();
-    // Two finished airbender leaves, adjacent: only the unserved-prover check refuses their fold.
+    // Two finished airbender block proofs, adjacent: only the unserved-prover check refuses their fold.
     const std::string ab1 = std::string(64, 'b'), ab2 = std::string(64, 'c');
     for (const auto& [jid, from] : {std::pair{ab1, kA - 1}, std::pair{ab2, kA}}) {
         json m = meta;
@@ -818,22 +818,22 @@ TEST_CASE("prove server: airbender serves block proofs only", "[prove_server][ai
     for (const uint64_t n : {kA, kA + 1})
         std::ofstream(fx.dir / "hashes" / std::to_string(n))
             << json::parse(slurp(samples() / std::to_string(n) / "block.json"))["result"]["hash"].get<std::string>();
-    std::vector<std::string> args = {"--listen", "127.0.0.1:0", "--jobs-dir", (fx.dir / "jobs").string(), "--leaf-cmd", ROLLUP_FAKE_LEAF,
-                                     "--allow-fake-leaf", "--prover", "airbender:0", "--airbender-bin", ROLLUP_FAKE_AIRBENDER,
+    std::vector<std::string> args = {"--listen", "127.0.0.1:0", "--jobs-dir", (fx.dir / "jobs").string(), "--guest-cmd", ROLLUP_FAKE_GUEST,
+                                     "--allow-fake-guest", "--prover", "airbender:0", "--airbender-bin", ROLLUP_FAKE_AIRBENDER,
                                      "--airbender-guest", (fx.dir / "guest").string(), "--airbender-vk", (fx.dir / "vk.bin").string(),
                                      "--airbender-env", "FAKE_AB_LOG=" + ablog.string(), "--airbender-env", "FAKE_AB_HASH_DIR=" + (fx.dir / "hashes").string(),
                                      "--airbender-idle-s", "1"};
-    CHECK(run_server_exit({"--listen", "127.0.0.1:0", "--jobs-dir", (fx.dir / "j2").string(), "--leaf-cmd", ROLLUP_FAKE_LEAF,
-                           "--allow-fake-leaf", "--prover", "airbender:0", "--airbender-bin", ROLLUP_FAKE_AIRBENDER}) == 2);
+    CHECK(run_server_exit({"--listen", "127.0.0.1:0", "--jobs-dir", (fx.dir / "j2").string(), "--guest-cmd", ROLLUP_FAKE_GUEST,
+                           "--allow-fake-guest", "--prover", "airbender:0", "--airbender-bin", ROLLUP_FAKE_AIRBENDER}) == 2);
     Server s(args, fx.dir / "srv");
     const json h = http(s.port, "GET", "/v1/health").j();
     REQUIRE(h["provers"].size() == 1);
     CHECK(h["provers"][0]["name"] == "airbender");
     CHECK(h["provers"][0]["real"] == true);
     CHECK(h["provers"][0]["gpus"] == json::array({0}));
-    CHECK(h["provers"][0]["leafElfSha256"] == guest_sha);
+    CHECK(h["provers"][0]["guestElfSha256"] == guest_sha);
     CHECK(h["provers"][0]["gpuResident"] == false);
-    const std::string q = "/v1/leaf?chainId=10200&block=" + std::to_string(kA) + "&elfSha256=";
+    const std::string q = "/v1/block?chainId=10200&block=" + std::to_string(kA) + "&elfSha256=";
     const std::string mfbd = slurp(samples() / std::to_string(kA) / "witness.mfbd");
     CHECK(http(s.port, "POST", q + fx.elf_sha + "&prover=airbender", mfbd, "application/octet-stream").status == 400);
     const Reply r = http(s.port, "POST", q + guest_sha + "&prover=airbender", mfbd, "application/octet-stream");
@@ -845,7 +845,7 @@ TEST_CASE("prove server: airbender serves block proofs only", "[prove_server][ai
     CHECK(j["proveMs"] == 11);
     CHECK(j["proofBytes"] == 2048);
     CHECK(j["gpu"] == 0);
-    CHECK(j["real"] == false);  // the leaf executor is the fake one
+    CHECK(j["real"] == false);  // the guest executor is the fake one
     const json res = http(s.port, "GET", "/v1/jobs/" + id + "/result").j();
     CHECK(res["prover"] == "airbender");
     CHECK(res["verified"] == true);
@@ -853,7 +853,7 @@ TEST_CASE("prove server: airbender serves block proofs only", "[prove_server][ai
     CHECK(http(s.port, "GET", "/v1/jobs/" + id + "/proof").body.size() == 2048);
     CHECK(http(s.port, "GET", "/v1/health").j()["provers"][0]["gpuResident"] == true);
     const std::string next = std::to_string(kA + 1);
-    const Reply r2 = http(s.port, "POST", "/v1/leaf?chainId=10200&block=" + next + "&elfSha256=" + guest_sha + "&prover=airbender",
+    const Reply r2 = http(s.port, "POST", "/v1/block?chainId=10200&block=" + next + "&elfSha256=" + guest_sha + "&prover=airbender",
                           slurp(samples() / next / "witness.mfbd"), "application/octet-stream");
     REQUIRE(r2.status == 202);
     const std::string id2 = r2.j()["jobId"];
@@ -882,9 +882,9 @@ TEST_CASE("prove server: --gpu alone pins zisk to GPU 0", "[prove_server]") {
     Server s(args, fx.dir / "srv");
     const json h = http(s.port, "GET", "/v1/health").j();
     CHECK(h["provers"][0]["gpus"] == json::array({0}));
-    const std::string la = s.post_leaf(kA, fx.elf_sha);
+    const std::string la = s.post_block(kA, fx.elf_sha);
     CHECK(s.wait(la)["gpu"] == 0);
-    CHECK(slurp(fx.dir / "jobs" / la / "work" / "zisk" / ("prove_leaf-" + std::to_string(kA) + ".log"))
+    CHECK(slurp(fx.dir / "jobs" / la / "work" / "zisk" / ("prove_block-" + std::to_string(kA) + ".log"))
               .find("cuda=0 order=PCI_BUS_ID") != std::string::npos);
 }
 
@@ -894,7 +894,7 @@ TEST_CASE("prove server: resident prover per worker, idle stop, no leftovers", "
     args.insert(args.end(), {"--prover", "zisk:0", "--zisk-resident", ROLLUP_FAKE_ZISK, "--zisk-resident-idle-s", "2"});
     Server s(args, fx.dir / "srv");
     CHECK(http(s.port, "GET", "/v1/health").j()["provers"][0]["gpuResident"] == false);
-    const std::string la = s.post_leaf(kA, fx.elf_sha), lb = s.post_leaf(kA + 1, fx.elf_sha);
+    const std::string la = s.post_block(kA, fx.elf_sha), lb = s.post_block(kA + 1, fx.elf_sha);
     const json ja = s.wait(la);
     s.wait(lb);
     CHECK(ja["resident"] == true);
@@ -1002,7 +1002,7 @@ TEST_CASE("prove server: keep-alive, long polls, upload timers and zstd bodies",
     // Long poll: returns at the timeout while the job runs, at once when it ends.
     std::ofstream(fx.dir / "slow") << "1";
     const std::string mfbd = slurp(samples() / std::to_string(kA) / "witness.mfbd");
-    const std::string q = "/v1/leaf?chainId=10200&block=" + std::to_string(kA) + "&elfSha256=" + fx.elf_sha;
+    const std::string q = "/v1/block?chainId=10200&block=" + std::to_string(kA) + "&elfSha256=" + fx.elf_sha;
     const Reply posted = http(s.port, "POST", q, mfbd, "application/octet-stream");
     REQUIRE(posted.status == 202);
     const std::string id = posted.j()["jobId"];
@@ -1049,7 +1049,7 @@ TEST_CASE("prove server: long polls past the cap get 503", "[prove_server][trans
     Fixture fx("longpoll_cap");
     Server s(fx.server_args(fx.dir / "jobs", fx.wrapper().string()), fx.dir / "srv");
     std::ofstream(fx.dir / "slow") << "1";
-    const std::string id = s.post_leaf(kA, fx.elf_sha);
+    const std::string id = s.post_block(kA, fx.elf_sha);
     s.wait_stage(id, "prove");
     std::vector<int> held;
     for (int i = 0; i < 16; ++i) {
@@ -1208,8 +1208,8 @@ struct RangeClient {
 
 std::vector<std::string> range_driver_args(const Fixture& fx, const fs::path& store, uint64_t a, uint64_t b, uint16_t port) {
     return {"--chain", "chiado", "--from", std::to_string(a), "--to", std::to_string(b), "--backend", "zisk", "--store", store.string(),
-            "--witness-dir", samples().string(), "--leaf-cmd", ROLLUP_FAKE_LEAF, "--allow-fake-leaf", "--keys-json",
-            (fx.dir / "keys.json").string(), "--zisk-host", ROLLUP_FAKE_ZISK, "--leaf-elf", (fx.dir / "leaf.elf").string(),
+            "--witness-dir", samples().string(), "--guest-cmd", ROLLUP_FAKE_GUEST, "--allow-fake-guest", "--keys-json",
+            (fx.dir / "keys.json").string(), "--zisk-host", ROLLUP_FAKE_ZISK, "--guest-elf", (fx.dir / "guest.elf").string(),
             "--prover-url", "http://127.0.0.1:" + std::to_string(port), "--prover-poll-ms", "50", "--range-job"};
 }
 
@@ -1261,7 +1261,7 @@ fs::path range_wrapper(const Fixture& fx) {
                   "fi\n"
                   "if [ \"$1\" = verify ] && [ -f '" + (fx.dir / "badverify").string() + "' ]; then\n"
                   "  bad=$(cat '" + (fx.dir / "badverify").string() + "')\n"
-                  "  case \"$*\" in *verify-leaf-$bad.*) echo 'fake verify refused' >&2; exit 1;; esac\n"
+                  "  case \"$*\" in *verify-block-$bad.*) echo 'fake verify refused' >&2; exit 1;; esac\n"
                   "fi\nexec " + std::string(ROLLUP_FAKE_ZISK) + " \"$@\"");
 }
 
@@ -1341,8 +1341,8 @@ TEST_CASE("range job: driver streams a 10-block range, folds interleave", "[prov
     CHECK(done["result"] == "done");
     CHECK(done["serverWallMs"].is_number_unsigned());
     CHECK(done["gpuMs"].get<uint64_t>() > 0);
-    CHECK(range_events(store, id, "leaf").size() == 10);
-    for (const auto& e : range_events(store, id, "leaf")) {
+    CHECK(range_events(store, id, "block").size() == 10);
+    for (const auto& e : range_events(store, id, "block")) {
         CHECK(e["result"] == "done");
         CHECK(e.contains("proveMs"));
     }
@@ -1359,10 +1359,10 @@ TEST_CASE("range job: driver streams a 10-block range, folds interleave", "[prov
     const fs::path local_store = fx.dir / "local";
     std::vector<std::string> local = {"--chain", "chiado", "--from", std::to_string(kA), "--to", std::to_string(kA + 9),
                                       "--backend", "zisk", "--store", local_store.string(), "--witness-dir", samples().string(),
-                                      "--leaf-cmd", ROLLUP_FAKE_LEAF, "--allow-fake-leaf", "--keys-json",
+                                      "--guest-cmd", ROLLUP_FAKE_GUEST, "--allow-fake-guest", "--keys-json",
                                       (fx.dir / "keys.json").string(), "--zisk-cli", ROLLUP_FAKE_ZISK, "--zisk-dev-cli",
-                                      ROLLUP_FAKE_ZISK, "--zisk-host", ROLLUP_FAKE_ZISK, "--leaf-elf",
-                                      (fx.dir / "leaf.elf").string(), "--aggregation-toml", (fx.dir / "gnosis.toml").string()};
+                                      ROLLUP_FAKE_ZISK, "--zisk-host", ROLLUP_FAKE_ZISK, "--guest-elf",
+                                      (fx.dir / "guest.elf").string(), "--aggregation-toml", (fx.dir / "gnosis.toml").string()};
     REQUIRE(run_driver(local) == 0);
     const json lc = json::parse(slurp(local_store / "10200" / "ranges" / (std::to_string(kA) + "-" + std::to_string(kA + 9)) / "calldata.json"));
     CHECK(lc["publicValues"] == calldata["publicValues"]);
@@ -1373,9 +1373,9 @@ TEST_CASE("range job: driver streams a 10-block range, folds interleave", "[prov
     CHECK(json::parse(slurp(rdir / "range_job.json"))["rangeId"] == id);
     const json again = rc.status();
     for (size_t i = 0; i < 10; ++i) CHECK(again["blocks"][i]["startedAt"] == st["blocks"][i]["startedAt"]);
-    const auto leaves = range_events(store, id, "leaf");
-    REQUIRE(leaves.size() == 20);
-    for (size_t i = 10; i < 20; ++i) CHECK(leaves[i]["result"] == "skipped");
+    const auto block_proofs = range_events(store, id, "block");
+    REQUIRE(block_proofs.size() == 20);
+    for (size_t i = 10; i < 20; ++i) CHECK(block_proofs[i]["result"] == "skipped");
     CHECK(fs::exists(rdir / "calldata.json"));
     CHECK(children_of(s.pid) == 0);
     CHECK(s.stop() == 128 + SIGTERM);
@@ -1585,10 +1585,10 @@ TEST_CASE("range job: resume after a client disconnect", "[prove_server][range]"
     CHECK(after["state"] == "done");
     for (size_t i = 0; i < 3; ++i) CHECK(after["blocks"][i]["startedAt"] == before["blocks"][i]["startedAt"]);
     CHECK(after["folds"][0]["startedAt"] == before["folds"][0]["startedAt"]);
-    const auto leaves = range_events(store, id, "leaf");
-    REQUIRE(leaves.size() == 6);
-    for (size_t i = 0; i < 3; ++i) CHECK(leaves[i]["result"] == "skipped");
-    for (size_t i = 3; i < 6; ++i) CHECK(leaves[i]["result"] == "done");
+    const auto block_proofs = range_events(store, id, "block");
+    REQUIRE(block_proofs.size() == 6);
+    for (size_t i = 0; i < 3; ++i) CHECK(block_proofs[i]["result"] == "skipped");
+    for (size_t i = 3; i < 6; ++i) CHECK(block_proofs[i]["result"] == "done");
     CHECK(fs::exists(rdir / "calldata.json"));
 }
 
@@ -1652,7 +1652,7 @@ TEST_CASE("range job: retention keeps the newest finished ranges", "[prove_serve
     r1.open(kA, 1, fx.elf_sha);
     REQUIRE(r1.put(kA).status / 100 == 2);
     const json d1 = r1.wait("done");
-    const std::string leaf1 = d1["blocks"][0]["jobId"];
+    const std::string block1 = d1["blocks"][0]["jobId"];
     r2.open(kA + 5, 1, fx.elf_sha);
     REQUIRE(r2.put(kA + 5).status / 100 == 2);
     r2.wait("done");
@@ -1660,8 +1660,8 @@ TEST_CASE("range job: retention keeps the newest finished ranges", "[prove_serve
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     CHECK(http(s.port, "GET", "/v1/range/" + r1.id).status == 404);
     CHECK_FALSE(fs::exists(fx.dir / "jobs" / "ranges" / r1.id));
-    CHECK_FALSE(fs::exists(fx.dir / "jobs" / leaf1));
-    CHECK(http(s.port, "GET", "/v1/jobs/" + leaf1).status == 404);
+    CHECK_FALSE(fs::exists(fx.dir / "jobs" / block1));
+    CHECK(http(s.port, "GET", "/v1/jobs/" + block1).status == 404);
     CHECK(r2.status()["state"] == "done");
     CHECK(http(s.port, "GET", "/v1/range/" + r2.id + "/result").status == 200);
 }
@@ -1756,17 +1756,17 @@ TEST_CASE("gpu pool: two cards prove in parallel, a busy card is skipped", "[pro
     CHECK(h["gpuPool"]["cards"].size() == 2);
     CHECK(h["provers"][0]["gpus"] == json::array({0, 1}));
     std::ofstream(fx.dir / "slow") << "1";
-    const std::string la = s.post_leaf(kA, fx.elf_sha), lb = s.post_leaf(kA + 1, fx.elf_sha);
+    const std::string la = s.post_block(kA, fx.elf_sha), lb = s.post_block(kA + 1, fx.elf_sha);
     const json ja = s.wait(la), jb = s.wait(lb);
     CHECK(overlap(ja, jb));
     CHECK(std::set<int>{ja["gpu"].get<int>(), jb["gpu"].get<int>()} == std::set<int>{0, 1});
     CHECK(ja["stageMs"].contains("gpuLock"));
-    const std::string log = slurp(fx.dir / "jobs" / lb / "work" / "zisk" / ("prove_leaf-" + std::to_string(kA + 1) + ".log"));
+    const std::string log = slurp(fx.dir / "jobs" / lb / "work" / "zisk" / ("prove_block-" + std::to_string(kA + 1) + ".log"));
     CHECK(log.find("cuda=" + std::to_string(jb["gpu"].get<int>()) + " ") != std::string::npos);
     // Card 0 busy without the lock: card 1 proves.
     fs::remove(fx.dir / "slow");
     std::ofstream(fx.dir / "mem0") << "41000";
-    const std::string lc = s.post_leaf(kA + 2, fx.elf_sha);
+    const std::string lc = s.post_block(kA + 2, fx.elf_sha);
     CHECK(s.wait(lc)["gpu"] == 1);
     const json after = http(s.port, "GET", "/v1/health").j();
     CHECK(after["gpuPool"]["cards"][0]["lastRefusal"] == "41000 MiB in use");
@@ -1780,8 +1780,8 @@ TEST_CASE("gpu pool: two servers sharing a lock dir take turns on a card", "[pro
     std::ofstream(fx.dir / "slow") << "1";
     Server a(with_args(fx.server_args(fx.dir / "jobs_a", fx.wrapper().string()), pool_args(fx, locks, "0")), fx.dir / "srv_a");
     Server b(with_args(fx.server_args(fx.dir / "jobs_b", fx.wrapper().string()), pool_args(fx, locks, "0")), fx.dir / "srv_b");
-    const std::string ja = a.post_leaf(kA, fx.elf_sha);
-    const std::string jb = b.post_leaf(kA, fx.elf_sha);
+    const std::string ja = a.post_block(kA, fx.elf_sha);
+    const std::string jb = b.post_block(kA, fx.elf_sha);
     const json ra = a.wait(ja), rb = b.wait(jb);
     CHECK_FALSE(overlap(ra, rb));
     const uint64_t waited = std::max(ra["stageMs"]["gpuLock"].get<uint64_t>(), rb["stageMs"]["gpuLock"].get<uint64_t>());
@@ -1800,7 +1800,7 @@ TEST_CASE("gpu pool: a resident prover keeps its card until it exits idle", "[pr
                        with_args(pool_args(fx, locks, "0"), {"--zisk-resident", ROLLUP_FAKE_ZISK, "--zisk-resident-idle-s", "3"})),
              fx.dir / "srv_a");
     Server b(with_args(fx.server_args(fx.dir / "jobs_b"), pool_args(fx, locks, "0")), fx.dir / "srv_b");
-    const std::string ja = a.post_leaf(kA, fx.elf_sha);
+    const std::string ja = a.post_block(kA, fx.elf_sha);
     const json ra = a.wait(ja);
     CHECK(ra["resident"] == true);
     // The card returns just after done.
@@ -1813,7 +1813,7 @@ TEST_CASE("gpu pool: a resident prover keeps its card until it exits idle", "[pr
     CHECK(held["gpuPool"]["cards"][0]["busy"] == false);
     const pid_t rp = held["provers"][0]["residentPid"].get<pid_t>();
     // B waits for A's resident to exit on idle.
-    const std::string jb = b.post_leaf(kA, fx.elf_sha);
+    const std::string jb = b.post_block(kA, fx.elf_sha);
     const json rb = b.wait(jb);
     CHECK(rb["stageMs"]["gpuLock"].get<uint64_t>() >= 1000);
     CHECK_FALSE(alive(rp));
@@ -1824,8 +1824,8 @@ TEST_CASE("gpu pool: a resident prover keeps its card until it exits idle", "[pr
 TEST_CASE("range job: the pre-executor yields to a worker waiting to prove", "[prove_server][range]") {
     Fixture fx("range_preexec_yield");
     auto args = fx.server_args(fx.dir / "jobs", range_wrapper(fx).string());
-    const fs::path leaf = script(fx.dir, "slow_leaf.sh", "sleep 0.5\nexec " + std::string(ROLLUP_FAKE_LEAF) + " \"$@\"");
-    *(std::find(args.begin(), args.end(), "--leaf-cmd") + 1) = leaf.string();
+    const fs::path guest = script(fx.dir, "slow_guest.sh", "sleep 0.5\nexec " + std::string(ROLLUP_FAKE_GUEST) + " \"$@\"");
+    *(std::find(args.begin(), args.end(), "--guest-cmd") + 1) = guest.string();
     Server s(args, fx.dir / "srv");
     RangeClient rc{s, ""};
     rc.open(kA, 8, fx.elf_sha);
@@ -1871,10 +1871,10 @@ TEST_CASE("range job: two cards, block proofs finish out of order, folds stay ad
     const fs::path store = fx.dir / "local";
     std::vector<std::string> local = {"--chain", "chiado", "--from", std::to_string(kA), "--to", std::to_string(kA + 3),
                                       "--backend", "zisk", "--store", store.string(), "--witness-dir", samples().string(),
-                                      "--leaf-cmd", ROLLUP_FAKE_LEAF, "--allow-fake-leaf", "--keys-json",
+                                      "--guest-cmd", ROLLUP_FAKE_GUEST, "--allow-fake-guest", "--keys-json",
                                       (fx.dir / "keys.json").string(), "--zisk-cli", ROLLUP_FAKE_ZISK, "--zisk-dev-cli",
-                                      ROLLUP_FAKE_ZISK, "--zisk-host", ROLLUP_FAKE_ZISK, "--leaf-elf",
-                                      (fx.dir / "leaf.elf").string(), "--aggregation-toml", (fx.dir / "gnosis.toml").string()};
+                                      ROLLUP_FAKE_ZISK, "--zisk-host", ROLLUP_FAKE_ZISK, "--guest-elf",
+                                      (fx.dir / "guest.elf").string(), "--aggregation-toml", (fx.dir / "gnosis.toml").string()};
     REQUIRE(run_driver(local) == 0);
     const json lc = json::parse(slurp(store / "10200" / "ranges" / (std::to_string(kA) + "-" + std::to_string(kA + 3)) / "calldata.json"));
     CHECK(r["calldata"]["publicValues"] == lc["publicValues"]);
@@ -1885,13 +1885,13 @@ TEST_CASE("prove server: the allow-list ELF is staged where cargo-zisk aggregate
     Fixture fx("stage_elf");
     const fs::path ws = fx.dir / "ws";
     fs::create_directories(ws / "aggregations");
-    fs::create_directories(ws / "leaf_stub");
+    fs::create_directories(ws / "guest_stub");
     std::ofstream(ws / "Cargo.toml") << "[workspace]\n[package]\nname = \"ws\"\nversion = \"0.0.0\"\nedition = \"2021\"\n"
-                                        "[[bin]]\nname = \"z6m_gnosis_leaf\"\npath = \"leaf_stub/main.rs\"\n";
-    std::ofstream(ws / "leaf_stub" / "main.rs") << "fn main() {}\n";
-    std::ofstream(ws / "aggregations" / "gnosis.toml") << "programs = [\"z6m_gnosis_leaf\"]\nn-publics-agg = 64\n";
+                                        "[[bin]]\nname = \"z6m_rollup_guest\"\npath = \"guest_stub/main.rs\"\n";
+    std::ofstream(ws / "guest_stub" / "main.rs") << "fn main() {}\n";
+    std::ofstream(ws / "aggregations" / "gnosis.toml") << "programs = [\"z6m_rollup_guest\"]\nn-publics-agg = 64\n";
     const fs::path target = fx.dir / "target";
-    const fs::path staged = target / "elf" / "riscv64ima-zisk-zkvm-elf" / "release" / "z6m_gnosis_leaf";
+    const fs::path staged = target / "elf" / "riscv64ima-zisk-zkvm-elf" / "release" / "z6m_rollup_guest";
     const char* old = std::getenv("CARGO_TARGET_DIR");
     const std::string saved = old ? old : "";
     setenv("CARGO_TARGET_DIR", target.c_str(), 1);
@@ -1903,14 +1903,14 @@ TEST_CASE("prove server: the allow-list ELF is staged where cargo-zisk aggregate
         CHECK(http(s.port, "GET", "/v1/health").j()["allowListElf"].is_null());
         CHECK_FALSE(fs::exists(staged));
     }
-    const auto on = with_args(args, {"--stage-leaf-elf", "on"});
+    const auto on = with_args(args, {"--stage-guest-elf", "on"});
     {
         Server s(on, fx.dir / "srv1");
         const json a = http(s.port, "GET", "/v1/health").j()["allowListElf"];
-        CHECK(a["program"] == "z6m_gnosis_leaf");
+        CHECK(a["program"] == "z6m_rollup_guest");
         CHECK(a["staged"] == true);
         CHECK(a["path"] == staged.string());
-        CHECK(slurp(staged) == "fake leaf elf");
+        CHECK(slurp(staged) == "fake guest elf");
     }
     {
         Server s(on, fx.dir / "srv2");
@@ -1919,17 +1919,17 @@ TEST_CASE("prove server: the allow-list ELF is staged where cargo-zisk aggregate
     std::ofstream(staged, std::ios::trunc) << "another program";
     const auto [rc, text] = run_server_out(on, fx.dir / "differs.out");
     CHECK(rc == 2);
-    CHECK(text.find("differs from --leaf-elf") != std::string::npos);
-    CHECK(text.find("stage_leaf_elf.sh") != std::string::npos);
+    CHECK(text.find("differs from --guest-elf") != std::string::npos);
+    CHECK(text.find("stage_guest_elf.sh") != std::string::npos);
     CHECK(slurp(staged) == "another program");
     // A TOML outside <workspace>/aggregations/ is refused with the layout.
     auto loose = on;
     *(std::find(loose.begin(), loose.end(), "--aggregation-toml") + 1) = (fx.dir / "gnosis.toml").string();
-    std::ofstream(fx.dir / "gnosis.toml", std::ios::trunc) << "programs = [\"z6m_gnosis_leaf\"]\n";
+    std::ofstream(fx.dir / "gnosis.toml", std::ios::trunc) << "programs = [\"z6m_rollup_guest\"]\n";
     const auto [rc2, text2] = run_server_out(loose, fx.dir / "loose.out");
     CHECK(rc2 == 2);
     CHECK(text2.find("<guest workspace>/aggregations/") != std::string::npos);
-    CHECK(run_server_exit(with_args(args, {"--stage-leaf-elf", "always"})) == 2);
+    CHECK(run_server_exit(with_args(args, {"--stage-guest-elf", "always"})) == 2);
     if (old) setenv("CARGO_TARGET_DIR", saved.c_str(), 1);
     else unsetenv("CARGO_TARGET_DIR");
 }
@@ -1983,7 +1983,7 @@ std::string chain_of(const std::vector<uint64_t>& blocks) {
 
 Reply post_span(const Server& s, const std::string& elf, uint64_t first, uint64_t last, const std::string& body, const std::string& extra = "") {
     return http(s.port, "POST",
-                "/v1/leaf?chainId=10200&block=" + std::to_string(last) + "&first=" + std::to_string(first) + "&elfSha256=" + elf + extra, body,
+                "/v1/block?chainId=10200&block=" + std::to_string(last) + "&first=" + std::to_string(first) + "&elfSha256=" + elf + extra, body,
                 "application/octet-stream");
 }
 
@@ -2048,7 +2048,7 @@ TEST_CASE("block proof endpoint: spans of several blocks", "[prove_server][batch
     CHECK(h["rangeJobs"]["batching"] == "adaptive");
 
     // K = 1 keeps its request shape and job id (no first parameter in the id).
-    const std::string one = s.post_leaf(kA, fx.elf_sha);
+    const std::string one = s.post_block(kA, fx.elf_sha);
     const json oj = s.wait(one);
     CHECK(oj["blocks"] == 1);
     CHECK(oj["firstBlock"] == kA);
@@ -2090,16 +2090,16 @@ TEST_CASE("block proof endpoint: spans of several blocks", "[prove_server][batch
     // The right number of bundles for blocks that do not chain: the executor refuses them.
     const Reply gap = post_span(s, fx.elf_sha, kA, kA + 1, chain_of({kA, kA + 2}));
     REQUIRE(gap.status == 202);
-    CHECK(s.wait(gap.j()["jobId"], "failed")["error"].get<std::string>().find("leaf executor") != std::string::npos);
+    CHECK(s.wait(gap.j()["jobId"], "failed")["error"].get<std::string>().find("guest executor") != std::string::npos);
     const Reply swapped = post_span(s, fx.elf_sha, kA, kA + 1, chain_of({kA + 1, kA}));
     REQUIRE(swapped.status == 202);
-    CHECK(s.wait(swapped.j()["jobId"], "failed")["error"].get<std::string>().find("leaf executor") != std::string::npos);
+    CHECK(s.wait(swapped.j()["jobId"], "failed")["error"].get<std::string>().find("guest executor") != std::string::npos);
 
     // Chained blocks labelled with another span: the stream check names both spans.
     const Reply moved = post_span(s, fx.elf_sha, kA + 1, kA + 2, body2);
     REQUIRE(moved.status == 202);
     const std::string err = s.wait(moved.j()["jobId"], "failed")["error"];
-    CHECK(err == "leaf stream describes blocks " + std::to_string(kA) + ".." + std::to_string(kA + 1) + ", not " + std::to_string(kA + 1) +
+    CHECK(err == "block stream describes blocks " + std::to_string(kA) + ".." + std::to_string(kA + 1) + ", not " + std::to_string(kA + 1) +
                      ".." + std::to_string(kA + 2));
 
     // Multi-block proofs fold, and the fold wraps.
@@ -2216,10 +2216,10 @@ TEST_CASE("range job: the cap and the range boundary limit a batch", "[prove_ser
 
 TEST_CASE("range job: a step budget ends a batch", "[prove_server][range][batch]") {
     Fixture fx("batch_steps");
-    const fs::path leaf = script(fx.dir, "leaf_steps.sh", "echo 'z6m_zisk_leaf: steps 100' >&2\nexec '" + std::string(ROLLUP_FAKE_LEAF) + "' \"$@\"");
+    const fs::path guest = script(fx.dir, "block_steps.sh", "echo 'z6m_zisk_guest: steps 100' >&2\nexec '" + std::string(ROLLUP_FAKE_GUEST) + "' \"$@\"");
     std::vector<std::string> args = fx.server_args(fx.dir / "jobs", range_wrapper(fx).string(), {"--max-blocks-per-proof", "10", "--range-batch-steps", "250"});
     for (size_t i = 0; i + 1 < args.size(); ++i)
-        if (args[i] == "--leaf-cmd") args[i + 1] = leaf.string();
+        if (args[i] == "--guest-cmd") args[i + 1] = guest.string();
     Server s(args, fx.dir / "srv");
     CHECK(http(s.port, "GET", "/v1/health").j()["rangeJobs"]["batchSteps"] == 250);
     RangeClient rc{s, ""};
@@ -2350,10 +2350,10 @@ TEST_CASE("range job: the driver proves a batched range and reports each proof's
     const std::string id = json::parse(slurp(rdir / "range_job.json"))["rangeId"];
     const json st = RangeClient{s, id}.status();
     CHECK(st["state"] == "done");
-    const auto leaves = range_events(store, id, "leaf");
+    const auto block_proofs = range_events(store, id, "block");
     uint64_t covered = 0, widest = 0;
     uint64_t next = kA;
-    for (const auto& e : leaves) {
+    for (const auto& e : block_proofs) {
         CHECK(e["result"] == "done");
         CHECK(e["firstBlock"].get<uint64_t>() == next);
         CHECK(e["block"] == e["lastBlock"]);
@@ -2365,24 +2365,24 @@ TEST_CASE("range job: the driver proves a batched range and reports each proof's
     }
     CHECK(covered == 10);
     CHECK(widest > 1);
-    CHECK(leaves.size() == st["proofs"].size());
+    CHECK(block_proofs.size() == st["proofs"].size());
     CHECK(range_events(store, id, "fold").size() == st["folds"].size());
-    CHECK(range_events(store, id, "proof_fetch").size() == leaves.size());
+    CHECK(range_events(store, id, "proof_fetch").size() == block_proofs.size());
     for (const auto& e : range_events(store, id, "proof_fetch")) CHECK(e["blocks"].get<uint64_t>() >= 1);
     CHECK(range_events(store, id, "wrap").back()["result"] == "done");
     const json tree = json::parse(slurp(rdir / "tree.json"));
-    CHECK(tree["leaves"].size() == leaves.size());
+    CHECK(tree["blockProofs"].size() == block_proofs.size());
     CHECK(tree["folds"].size() == st["folds"].size());
-    for (uint64_t n = kA; n < kA + 10; ++n) CHECK(fs::exists(store / "10200" / "jobs" / "block" / std::to_string(n) / "leaf.json"));
+    for (uint64_t n = kA; n < kA + 10; ++n) CHECK(fs::exists(store / "10200" / "jobs" / "block" / std::to_string(n) / "block.json"));
 
     // Same publics as the local, unbatched fold.
     const fs::path local_store = fx.dir / "local";
     std::vector<std::string> local = {"--chain", "chiado", "--from", std::to_string(kA), "--to", std::to_string(kA + 9),
                                       "--backend", "zisk", "--store", local_store.string(), "--witness-dir", samples().string(),
-                                      "--leaf-cmd", ROLLUP_FAKE_LEAF, "--allow-fake-leaf", "--keys-json",
+                                      "--guest-cmd", ROLLUP_FAKE_GUEST, "--allow-fake-guest", "--keys-json",
                                       (fx.dir / "keys.json").string(), "--zisk-cli", ROLLUP_FAKE_ZISK, "--zisk-dev-cli",
-                                      ROLLUP_FAKE_ZISK, "--zisk-host", ROLLUP_FAKE_ZISK, "--leaf-elf",
-                                      (fx.dir / "leaf.elf").string(), "--aggregation-toml", (fx.dir / "gnosis.toml").string()};
+                                      ROLLUP_FAKE_ZISK, "--zisk-host", ROLLUP_FAKE_ZISK, "--guest-elf",
+                                      (fx.dir / "guest.elf").string(), "--aggregation-toml", (fx.dir / "gnosis.toml").string()};
     REQUIRE(run_driver(local) == 0);
     const fs::path ld = local_store / "10200" / "ranges" / (std::to_string(kA) + "-" + std::to_string(kA + 9));
     CHECK(json::parse(slurp(ld / "calldata.json"))["publicValues"] == json::parse(slurp(rdir / "calldata.json"))["publicValues"]);
@@ -2396,43 +2396,35 @@ TEST_CASE("range job: the driver proves a batched range and reports each proof's
     // Rerun: nothing proved again, every proof skipped.
     fs::remove(rdir / "calldata.json");
     REQUIRE(run_driver(range_driver_args(fx, store, kA, kA + 9, s.port)) == 0);
-    const auto again = range_events(store, id, "leaf");
-    REQUIRE(again.size() == 2 * leaves.size());
-    for (size_t i = leaves.size(); i < again.size(); ++i) CHECK(again[i]["result"] == "skipped");
+    const auto again = range_events(store, id, "block");
+    REQUIRE(again.size() == 2 * block_proofs.size());
+    for (size_t i = block_proofs.size(); i < again.size(); ++i) CHECK(again[i]["result"] == "skipped");
     CHECK(children_of(s.pid) == 0);
 }
 
-TEST_CASE("prove server: program jobs prove, wrap and export another guest program", "[prove_server][program]") {
+TEST_CASE("prove server: a program job proves, wraps and exports a raw input of the guest program", "[prove_server][program]") {
     Fixture fx("program");
-    std::ofstream(fx.dir / "eez.elf") << "fake eez elf";
-    const std::string eez_sha = sha_hex("fake eez elf");
     setenv("Z6M_FAKE_ZISK_EXEC", "cp {input} {out}", 1);
     std::string input(100000, '\0');  // over the 64 KiB JSON body cap
     for (size_t i = 0; i < 256; ++i) input[i] = static_cast<char>(i + 1);
-    CHECK(run_server_exit(with_args(fx.server_args(fx.dir / "bad"), {"--program", "eez"})) == 2);
-    CHECK(run_server_exit(with_args(fx.server_args(fx.dir / "bad"), {"--program", "eez=" + (fx.dir / "none.elf").string()})) == 2);
+    const std::string url = "/v1/program?elfSha256=" + fx.elf_sha;
     for (const bool resident : {true, false}) {
-        auto args = with_args(fx.server_args(fx.dir / (resident ? "jobs_r" : "jobs_o")), {"--prover", "zisk:0", "--program", "eez=" + (fx.dir / "eez.elf").string()});
+        auto args = with_args(fx.server_args(fx.dir / (resident ? "jobs_r" : "jobs_o")), {"--prover", "zisk:0"});
         if (resident) args = with_args(args, {"--zisk-resident", ROLLUP_FAKE_ZISK});
         Server s(args, fx.dir / (resident ? "srv_r" : "srv_o"));
-        const json h = http(s.port, "GET", "/v1/health").j();
-        REQUIRE(h["programs"].size() == 1);
-        CHECK(h["programs"][0]["name"] == "eez");
-        CHECK(h["programs"][0]["elfSha256"] == eez_sha);
-        CHECK(http(s.port, "POST", "/v1/program?name=eez&elfSha256=" + fx.elf_sha, input, "application/octet-stream").status == 400);
-        CHECK(http(s.port, "POST", "/v1/program?name=other&elfSha256=" + eez_sha, input, "application/octet-stream").status == 400);
-        CHECK(http(s.port, "POST", "/v1/program?name=eez&elfSha256=" + eez_sha, input).status == 415);
-        const Reply r = http(s.port, "POST", "/v1/program?name=eez&elfSha256=" + eez_sha, input, "application/octet-stream");
+        CHECK(http(s.port, "POST", "/v1/program?elfSha256=0x" + std::string(64, 'a'), input, "application/octet-stream").status == 400);
+        CHECK(http(s.port, "POST", "/v1/program", input, "application/octet-stream").status == 400);
+        CHECK(http(s.port, "POST", url, input).status == 415);
+        const Reply r = http(s.port, "POST", url, input, "application/octet-stream");
         INFO(r.body);
         REQUIRE(r.status == 202);
         const std::string id = r.j()["jobId"];
         const json j = s.wait(id);
         CHECK(j["kind"] == "program");
-        CHECK(j["program"] == "eez");
         CHECK(j["resident"] == (resident ? json(true) : json(nullptr)));
         for (const char* k : {"prove", "wrap", "export"}) CHECK(j["stageMs"].contains(k));
         const json res = http(s.port, "GET", "/v1/jobs/" + id + "/result").j();
-        CHECK(res["programVk"] == eez_sha);
+        CHECK(res["programVk"] == fx.elf_sha);
         CHECK(res["rootC"] == sha_hex("z6m-fake-rootc"));
         CHECK(res["proofBytes"].get<std::string>().size() == 2 + 2 * 32 * kPilfflonkBlake3Words);
         CHECK(res["publicValues"].get<std::string>().size() == 2 + 2 * 512);
@@ -2440,23 +2432,21 @@ TEST_CASE("prove server: program jobs prove, wrap and export another guest progr
         const Reply proof = http(s.port, "GET", "/v1/jobs/" + id + "/proof");
         CHECK(proof.status == 200);
         CHECK(sha_hex(proof.body) == res["proofSha256"].get<std::string>());
-        const Reply again = http(s.port, "POST", "/v1/program?name=eez&elfSha256=" + eez_sha, input, "application/octet-stream");
+        const Reply again = http(s.port, "POST", url, input, "application/octet-stream");
         CHECK(again.status == 200);
         CHECK(again.j()["jobId"] == id);
     }
 }
 
-TEST_CASE("prove server: a program job fails when its ELF is not the one it was submitted for", "[prove_server][program]") {
+TEST_CASE("prove server: a program job fails when the guest program ELF is not the one it was submitted for", "[prove_server][program]") {
     Fixture fx("program_sha");
-    std::ofstream(fx.dir / "eez.elf") << "fake eez elf";
-    const std::string eez_sha = sha_hex("fake eez elf");
     setenv("Z6M_FAKE_ZISK_EXEC", "cp {input} {out}", 1);
-    const auto args = with_args(fx.server_args(fx.dir / "jobs"), {"--prover", "zisk:0", "--program", "eez=" + (fx.dir / "eez.elf").string()});
+    const auto args = with_args(fx.server_args(fx.dir / "jobs"), {"--prover", "zisk:0"});
     const std::string in1(1000, 'a'), in2(1000, 'b');
     std::string stale, legacy;
     {
         Server s(args, fx.dir / "srv1");
-        const std::string url = "/v1/program?name=eez&elfSha256=" + eez_sha;
+        const std::string url = "/v1/program?elfSha256=" + fx.elf_sha;
         stale = http(s.port, "POST", url, in1, "application/octet-stream").j()["jobId"];
         legacy = http(s.port, "POST", url, in2, "application/octet-stream").j()["jobId"];
         s.wait(stale);
@@ -2477,25 +2467,4 @@ TEST_CASE("prove server: a program job fails when its ELF is not the one it was 
         const json j = s.wait(id, "failed");
         CHECK(j["error"].get<std::string>().find("ELF differs") != std::string::npos);
     }
-}
-
-TEST_CASE("prove server: a block proof after a program job on the same resident uses the block ELF", "[prove_server][program]") {
-    Fixture fx("program_then_block");
-    std::ofstream(fx.dir / "eez.elf") << "fake eez elf";
-    const std::string eez_sha = sha_hex("fake eez elf");
-    const fs::path pick = fx.dir / "exec_pick.sh";
-    std::ofstream(pick) << "#!/bin/sh\ncase \"$1\" in *eez.elf) cp \"$2\" \"$3\" ;; *) exec " << ROLLUP_FAKE_LEAF << " " << kFakeLeafFlag
-                        << " --mfbd \"$2\" --witness-json \"$(dirname \"$2\")/witness.json\" --out \"$3\" --chain-id 10200 ;; esac\n";
-    fs::permissions(pick, fs::perms::owner_all);
-    setenv("Z6M_FAKE_ZISK_EXEC", (pick.string() + " {elf} {input} {out}").c_str(), 1);
-    auto args = with_args(fx.server_args(fx.dir / "jobs"), {"--prover", "zisk:0", "--program", "eez=" + (fx.dir / "eez.elf").string()});
-    args = with_args(args, {"--zisk-resident", ROLLUP_FAKE_ZISK});
-    Server s(args, fx.dir / "srv");
-    const std::string input(1000, 'c');
-    const std::string pj = http(s.port, "POST", "/v1/program?name=eez&elfSha256=" + eez_sha, input, "application/octet-stream").j()["jobId"];
-    CHECK(s.wait(pj)["resident"] == true);
-    const std::string la = s.post_leaf(kA, fx.elf_sha);
-    CHECK(s.wait(la)["resident"] == true);
-    CHECK(http(s.port, "GET", "/v1/jobs/" + la + "/result").j()["programVk"] == fx.elf_sha);
-    CHECK(http(s.port, "GET", "/v1/jobs/" + pj + "/result").j()["programVk"] == eez_sha);
 }

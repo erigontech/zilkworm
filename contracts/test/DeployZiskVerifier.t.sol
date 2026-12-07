@@ -25,13 +25,13 @@ contract DeployZiskVerifierTest is UpstreamPilfflonkFixture {
 
     function _vectorConfig() internal view returns (DeployZiskVerifier.Config memory c) {
         c.chainId = uint64(vm.parseJsonUint(vec, ".constants.chain_id"));
-        c.leafProgramVK = vm.parseJsonBytes32(vec, ".constants.example_keys.leaf_program_vk");
-        c.leafRootC = vm.parseJsonBytes32(vec, ".constants.example_keys.root_c_vadcop_final");
+        c.programVK = vm.parseJsonBytes32(vec, ".constants.example_keys.program_vk");
+        c.rootC = vm.parseJsonBytes32(vec, ".constants.example_keys.root_c_vadcop_final");
         c.recurserVK = vm.parseJsonBytes32(vec, ".constants.example_keys.recurser_vk");
         c.poster = address(this);
-        c.anchorNumber = uint64(vm.parseJsonUint(vec, ".leaves[0].fields.anchor_number"));
-        c.anchorHash = vm.parseJsonBytes32(vec, ".leaves[0].fields.anchor_hash");
-        c.anchorStateRoot = vm.parseJsonBytes32(vec, ".leaves[0].fields.anchor_state_root");
+        c.anchorNumber = uint64(vm.parseJsonUint(vec, ".block_proofs[0].fields.anchor_number"));
+        c.anchorHash = vm.parseJsonBytes32(vec, ".block_proofs[0].fields.anchor_hash");
+        c.anchorStateRoot = vm.parseJsonBytes32(vec, ".block_proofs[0].fields.anchor_state_root");
     }
 
     function test_deploysRealVerifier() public {
@@ -44,22 +44,22 @@ contract DeployZiskVerifierTest is UpstreamPilfflonkFixture {
         GnosisRangeVerifier g = GnosisRangeVerifier(d.rangeVerifier);
         assertEq(address(g.verifier()), d.verifier);
         assertEq(g.proofSystem(), KIND);
-        assertEq(g.leafProgramVK(), c.leafProgramVK);
-        assertEq(g.leafRootC(), c.leafRootC);
+        assertEq(g.programVK(), c.programVK);
+        assertEq(g.rootC(), c.rootC);
         assertEq(g.recurserVK(), c.recurserVK);
         assertEq(g.terminalNumber(), c.anchorNumber);
     }
 
     function test_upstreamFixtureAcceptedThroughDeployedAdapter() public {
         DeployZiskVerifier.Config memory c = _vectorConfig();
-        c.leafProgramVK = programVK;
+        c.programVK = programVK;
         DeployZiskVerifier.Deployment memory d = s.deploy(c);
         IZkProgramVerifier(d.verifier).verify(programVK, rootC, publicValues, proof);
     }
 
     function test_garbageProofSubmitReverts() public {
         DeployZiskVerifier.Deployment memory d = s.deploy(_vectorConfig());
-        bytes memory stream = vm.parseJsonBytes(vec, ".leaves[0].stream_hex");
+        bytes memory stream = vm.parseJsonBytes(vec, ".block_proofs[0].stream_hex");
         bytes32[211] memory words;
         for (uint256 i = 0; i < 211; i++) {
             words[i] = bytes32(uint256(keccak256(abi.encode(i))) % 1000003);
@@ -85,8 +85,8 @@ contract DeployZiskVerifierTest is UpstreamPilfflonkFixture {
 
     function test_refusesRootCMismatch() public {
         DeployZiskVerifier.Config memory c = _vectorConfig();
-        c.leafRootC = bytes32(uint256(c.leafRootC) ^ 1);
-        vm.expectRevert(abi.encodeWithSelector(DeployZiskVerifier.RootCMismatch.selector, c.leafRootC, ROOT_C));
+        c.rootC = bytes32(uint256(c.rootC) ^ 1);
+        vm.expectRevert(abi.encodeWithSelector(DeployZiskVerifier.RootCMismatch.selector, c.rootC, ROOT_C));
         s.deploy(c);
     }
 
@@ -115,10 +115,10 @@ contract DeployZiskVerifierTest is UpstreamPilfflonkFixture {
         vm.writeFile(
             keys,
             string.concat(
-                '{"zisk":"1.4.0-alpha","hash":"blake3","snark":"pilfflonk","leafElfSha256":"0x00","leafProgramVK":"',
-                vm.toString(c.leafProgramVK),
-                '","leafRootC":"',
-                vm.toString(c.leafRootC),
+                '{"zisk":"1.4.0-alpha","hash":"blake3","snark":"pilfflonk","guestElfSha256":"0x00","programVK":"',
+                vm.toString(c.programVK),
+                '","rootC":"',
+                vm.toString(c.rootC),
                 '","recurserVK":"',
                 vm.toString(c.recurserVK),
                 '"}'
@@ -139,7 +139,7 @@ contract DeployZiskVerifierTest is UpstreamPilfflonkFixture {
         assertEq(vm.parseJsonUint(j, ".chainId"), 31337);
         assertEq(vm.parseJsonUint(j, ".sourceChainId"), c.chainId);
         assertEq(vm.parseJsonUint(j, ".anchor.number"), c.anchorNumber);
-        assertEq(vm.parseJsonBytes32(j, ".leafProgramVK"), c.leafProgramVK);
+        assertEq(vm.parseJsonBytes32(j, ".programVK"), c.programVK);
         GnosisRangeVerifier g = GnosisRangeVerifier(vm.parseJsonAddress(j, ".rangeVerifier"));
         assertEq(address(g.verifier()), vm.parseJsonAddress(j, ".verifier"));
         assertEq(g.recurserVK(), c.recurserVK);

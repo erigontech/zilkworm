@@ -28,14 +28,14 @@ struct VersionCache {
     std::map<std::string, std::string> lines;
 };
 
-enum class ArtifactKind { leaf, fold, wrapped };
+enum class ArtifactKind { block, fold, wrapped };
 
 std::string_view to_string(ArtifactKind);
 std::optional<ArtifactKind> artifact_kind_from_string(std::string_view);
 
 struct ProofArtifact {
     std::string backend;
-    ArtifactKind kind = ArtifactKind::leaf;
+    ArtifactKind kind = ArtifactKind::block;
     std::string wrapper_id;  // empty unless wrapped
     Stream publics{};
     Bytes32 program_vk{};
@@ -61,17 +61,17 @@ struct ProofArtifact {
 // True only for a known real proving tool, never mock or fake.
 bool is_real_tool(std::string_view tool);
 
-struct LeafInput {
+struct BlockInput {
     uint64_t block_number = 0;
     std::filesystem::path slots_file;  // M4: JSON array of 64 u32, or the 256-byte stream as hex
-    std::filesystem::path elf;         // zisk: empty means BackendConfig::leaf_elf
+    std::filesystem::path elf;         // zisk: empty means BackendConfig::guest_elf
     std::filesystem::path input;       // zisk: framed guest input
     std::filesystem::path mfbd;        // airbender: raw MFBD witness
 };
 
 struct BackendConfig {
     uint64_t chain_id = kChiadoChainId;
-    Bytes32 leaf_program_vk{};
+    Bytes32 program_vk{};
     Bytes32 root_c{};  // rootCVadcopFinal
     Bytes32 recurser_vk{};
     std::filesystem::path work_dir;           // blobs and scratch
@@ -81,8 +81,8 @@ struct BackendConfig {
     std::filesystem::path zisk_cli;      // cargo-zisk
     std::filesystem::path zisk_dev_cli;  // cargo-zisk-dev
     std::filesystem::path zisk_host;     // z6m_prover_zisk
-    std::filesystem::path leaf_elf;
-    std::optional<Bytes32> leaf_elf_sha256;
+    std::filesystem::path guest_elf;
+    std::optional<Bytes32> guest_elf_sha256;
     std::filesystem::path aggregation_toml;
     std::filesystem::path proving_key;
     std::filesystem::path proving_key_snark;
@@ -92,7 +92,6 @@ struct BackendConfig {
     std::string zisk_hash;                  // keys.json hash; empty: blake3
     std::optional<Bytes32> pilfflonk_vk_sha256;  // keys.json pilfflonkVk
     std::filesystem::path zisk_resident;    // z6m_prover_zisk for the resident prover; empty: one-shot
-    std::vector<std::filesystem::path> extra_elfs;  // other guest programs the resident sets up
     std::chrono::seconds zisk_resident_idle{30};
     std::shared_ptr<ZiskResidentClient> resident_client;  // shared across jobs; empty: the backend makes one
     std::shared_ptr<VersionCache> version_cache;
@@ -118,14 +117,14 @@ struct BackendConfig {
     bool defer_fold_verify = false;  // remote: fold() leaves its fresh verify to the caller
 };
 
-// keys.json of rollup/scripts/zisk_keys.sh: keys, leaf_elf_sha256, version, hash, pilfflonk VK.
+// keys.json of rollup/scripts/zisk_keys.sh: keys, guest_elf_sha256, version, hash, pilfflonk VK.
 Result<void> load_keys_json(const std::filesystem::path& file, BackendConfig& config);
 
-// Shared CLI flags of the backend CLI and the driver.
+// Backend flags of the driver CLI.
 inline constexpr const char* kBackendValueFlags[] = {"--zisk-cli",     "--zisk-dev-cli",     "--zisk-host",
-                                                     "--leaf-elf",     "--aggregation-toml", "--proving-key",
+                                                     "--guest-elf",     "--aggregation-toml", "--proving-key",
                                                      "--proving-key-snark", "--zisk-timeout-s", "--keys-json",
-                                                     "--leaf-vk",      "--root-c",           "--recurser-vk",
+                                                     "--program-vk",      "--root-c",           "--recurser-vk",
                                                      "--prover-url",   "--prover-poll-ms",   "--prover-max-proof-mib",
                                                      "--zisk-version", "--zisk-resident",    "--zisk-resident-idle-s", "--prover"};
 
@@ -141,12 +140,12 @@ public:
     virtual std::string_view tool() const { return id(); }
     virtual std::string_view hardware_id() const { return {}; }
     virtual std::string hardware_json() const { return {}; }
-    virtual Result<ProofArtifact> prove_leaf(const LeafInput&) = 0;
+    virtual Result<ProofArtifact> prove_block(const BlockInput&) = 0;
     virtual Result<ProofArtifact> fold(const ProofArtifact& a, const ProofArtifact& b) = 0;
     virtual Result<ProofArtifact> wrap(const ProofArtifact& p, std::string_view wrapper_id) = 0;
     virtual Result<void> verify(const ProofArtifact&) = 0;
-    // Upload ahead: starts the job early; a later prove_leaf of the same input reuses it.
-    virtual Result<void> prepare_leaf(const LeafInput&) { return {}; }
+    // Upload ahead: starts the job early; a later prove_block of the same input reuses it.
+    virtual Result<void> prepare_block(const BlockInput&) { return {}; }
     virtual bool prefetches() const { return false; }
     // Caller must verify() each fresh fold.
     virtual bool defers_fold_verify() const { return false; }

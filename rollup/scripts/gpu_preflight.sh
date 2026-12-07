@@ -15,7 +15,7 @@ MIN_CUDA="12.9"
 MIN_NODE=18
 # blake3 getRootCVadcopFinal() of the pinned verifier
 ROOTC_B3="0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d"
-LEAF_SHA256="ef8ae343eca1d88179c980e08d70926a0111553d8a9129d33316c290f274db1f"
+GUEST_SHA256="ef8ae343eca1d88179c980e08d70926a0111553d8a9129d33316c290f274db1f"
 GPU_ONLY="${GPU_ONLY:-1}"
 INSTALL="rollup/scripts/install_zisk_gpu.sh"
 DOC="docs/zisk-docs.md"
@@ -49,7 +49,7 @@ while [ $# -gt 0 ]; do
     --zisk-host) need "$@"; ZHOST="$2"; shift 2 ;;
     --anvil-port) need "$@"; ANVIL_PORT="$2"; shift 2 ;;
     --json) need "$@"; JSON_OUT="$2"; shift 2 ;;
-    --elf-sha256) need "$@"; LEAF_SHA256="${2#0x}"; shift 2 ;;
+    --elf-sha256) need "$@"; GUEST_SHA256="${2#0x}"; shift 2 ;;
     --zisk-gpu) need "$@"; ZGPU="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "gpu_preflight: unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -347,16 +347,16 @@ zisk_row cargo-zisk
 zisk_row cargo-zisk-dev
 zisk_row ziskemu
 
-# Leaf ELF
+# Guest ELF
 if [ -f "$ELF" ]; then
   sha="$(sha256sum "$ELF" | awk '{print $1}')"
-  if [ "$sha" = "$LEAF_SHA256" ]; then
-    record elf "Leaf ELF" PASS "sha256 ${sha:0:16}... ($ELF)"
+  if [ "$sha" = "$GUEST_SHA256" ]; then
+    record elf "Guest ELF" PASS "sha256 ${sha:0:16}... ($ELF)"
   else
-    record elf "Leaf ELF" FAIL "sha256 $sha, want $LEAF_SHA256 ($ELF)" "make z6m_guest_zisk_rollup at the pinned commit, or pass --elf (rollup/README.md)"
+    record elf "Guest ELF" FAIL "sha256 $sha, want $GUEST_SHA256 ($ELF)" "make z6m_guest_zisk_rollup at the pinned commit, or pass --elf (rollup/README.md)"
   fi
 else
-  record elf "Leaf ELF" FAIL "missing $ELF" "make z6m_guest_zisk_rollup, or pass --elf (rollup/README.md)"
+  record elf "Guest ELF" FAIL "missing $ELF" "make z6m_guest_zisk_rollup, or pass --elf (rollup/README.md)"
 fi
 
 # Host tools

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "leaf_input.hpp"
+#include "guest_input.hpp"
 
 #include <cstdint>
 #include <cstring>

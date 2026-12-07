@@ -54,18 +54,18 @@ Bytes32 sha(std::string_view s) {
     return h;
 }
 
-std::string leaf_hex(const std::string& name) {
+std::string block_hex(const std::string& name) {
     static const json v = [] {
         std::ifstream in(ROLLUP_VECTORS_PATH);
         return json::parse(in);
     }();
-    for (const auto& l : v["leaves"])
+    for (const auto& l : v["block_proofs"])
         if (l["name"] == name) return l["stream_hex"];
-    FAIL("no leaf " << name);
+    FAIL("no block proof " << name);
     return {};
 }
 
-const char* const kElfText = "fake leaf elf";
+const char* const kElfText = "fake guest elf";
 
 std::string frame(const std::string& raw) {
     std::string f(8, '\0');
@@ -88,27 +88,27 @@ struct RemoteFixture {
         fs::create_directories(d / "home" / "provingKeySnark" / "final" / "provingKey" / "final" / "pilfflonk");
         put(d / "home" / "provingKeySnark" / "final" / "provingKey" / "final" / "pilfflonk" / "pilfflonk.vkey.json", "{}");
         setenv("Z6M_FAKE_ZISK_EXEC", "cp {input} {out}", 1);
-        put(d / "leaf.elf", kElfText);
+        put(d / "guest.elf", kElfText);
         put(d / "gnosis.toml", "n-publics-agg = 64\n");
         for (const char* n : {"L1", "L2", "L3"}) {
-            const auto b = from_hex(leaf_hex(n)).value();
+            const auto b = from_hex(block_hex(n)).value();
             put(d / (std::string(n) + ".in"), frame(std::string(b.begin(), b.end())));
-            put(d / (std::string(n) + ".slots"), leaf_hex(n) + "\n");
+            put(d / (std::string(n) + ".slots"), block_hex(n) + "\n");
         }
         local.chain_id = kChiadoChainId;
         local.zisk_cli = local.zisk_dev_cli = local.zisk_host = ROLLUP_FAKE_ZISK;
-        local.leaf_elf = d / "leaf.elf";
+        local.guest_elf = d / "guest.elf";
         local.aggregation_toml = d / "gnosis.toml";
-        local.leaf_program_vk = sha(kElfText);
+        local.program_vk = sha(kElfText);
         local.root_c = sha("z6m-fake-rootc");
         local.recurser_vk = sha("z6m-fake-recurser");
         local.zisk_timeout = std::chrono::seconds(60);
         server = std::make_unique<StubServer>(local, d / "server", o);
         client.chain_id = local.chain_id;
-        client.leaf_program_vk = local.leaf_program_vk;
+        client.program_vk = local.program_vk;
         client.root_c = local.root_c;
         client.recurser_vk = local.recurser_vk;
-        client.leaf_elf = d / "leaf.elf";
+        client.guest_elf = d / "guest.elf";
         client.work_dir = d / "client";
         client.prover_url = server->url();
         client.prover_poll = std::chrono::milliseconds(10);
@@ -128,8 +128,8 @@ struct RemoteFixture {
         return std::move(*b);
     }
 
-    LeafInput leaf(const std::string& input, const std::string& slots = "") const {
-        LeafInput in;
+    BlockInput block_input(const std::string& input, const std::string& slots = "") const {
+        BlockInput in;
         in.input = d / (input + ".in");
         in.slots_file = d / ((slots.empty() ? input : slots) + ".slots");
         return in;
@@ -140,7 +140,7 @@ bool has(const Error& e, std::string_view s) { return e.message.find(s) != std::
 
 }  // namespace
 
-TEST_CASE("remote zisk: leaf, fold, wrap, verify and calldata through the stub server", "[remote][fakezisk]") {
+TEST_CASE("remote zisk: block, fold, wrap, verify and calldata through the stub server", "[remote][fakezisk]") {
     RemoteFixture f("remote_e2e");
     auto be = f.backend();
     CHECK(be->id() == "zisk");
@@ -148,11 +148,11 @@ TEST_CASE("remote zisk: leaf, fold, wrap, verify and calldata through the stub s
     CHECK(be->hardware_id() == "host:stub/gpu:TestGPUx2/cuda:12.8");
     CHECK(json::parse(be->hardware_json())["hostname"] == "stub");
     ProofStore store(f.d / "store", f.client.chain_id);
-    std::map<std::string, ProofArtifact> leaf;
+    std::map<std::string, ProofArtifact> block_proof;
     for (const char* n : {"L1", "L2", "L3"}) {
-        auto a = be->prove_leaf(f.leaf(n));
+        auto a = be->prove_block(f.block_input(n));
         REQUIRE(a.has_value());
-        CHECK(to_hex(a->publics) == leaf_hex(n));
+        CHECK(to_hex(a->publics) == block_hex(n));
         CHECK(a->tool == "fake");
         CHECK(a->remote_job.size() == 64);
         CHECK(a->gpu == 1);
@@ -161,27 +161,27 @@ TEST_CASE("remote zisk: leaf, fold, wrap, verify and calldata through the stub s
         CHECK(a->proof_bytes == fs::file_size(a->blob));
         auto saved = store.save(*a);
         REQUIRE(saved.has_value());
-        leaf[n] = *saved;
+        block_proof[n] = *saved;
     }
-    const json lm = json::parse(slurp(fs::path(leaf["L1"].blob).replace_extension(".json")));
-    CHECK(lm["remoteJob"] == leaf["L1"].remote_job);
+    const json lm = json::parse(slurp(fs::path(block_proof["L1"].blob).replace_extension(".json")));
+    CHECK(lm["remoteJob"] == block_proof["L1"].remote_job);
     CHECK(lm["gpu"] == 1);
     CHECK(lm["hardwareId"] == "host:stub/gpu:TestGPUx2/cuda:12.8");
-    auto loaded = store.load("zisk", Stage::leaf, artifact_range(leaf["L1"], f.client.chain_id)->anchor.number,
-                             artifact_range(leaf["L1"], f.client.chain_id)->terminal.number);
+    auto loaded = store.load("zisk", Stage::block, artifact_range(block_proof["L1"], f.client.chain_id)->anchor.number,
+                             artifact_range(block_proof["L1"], f.client.chain_id)->terminal.number);
     REQUIRE(loaded.has_value());
-    CHECK(loaded->remote_job == leaf["L1"].remote_job);
+    CHECK(loaded->remote_job == block_proof["L1"].remote_job);
     CHECK(loaded->gpu == 1);
     REQUIRE(be->verify(*loaded).has_value());
 
-    auto f12 = be->fold(leaf["L1"], leaf["L2"]);
+    auto f12 = be->fold(block_proof["L1"], block_proof["L2"]);
     REQUIRE(f12.has_value());
     CHECK(f12->is_aggregate);
     CHECK(f12->program_vk == f.client.recurser_vk);
     REQUIRE(be->verify(*f12).has_value());
-    auto f123 = be->fold(*f12, leaf["L3"]);
+    auto f123 = be->fold(*f12, block_proof["L3"]);
     REQUIRE(f123.has_value());
-    CHECK_FALSE(be->fold(leaf["L2"], leaf["L1"]).has_value());
+    CHECK_FALSE(be->fold(block_proof["L2"], block_proof["L1"]).has_value());
     auto sf = store.save(*f123);
     REQUIRE(sf.has_value());
     auto w = be->wrap(*sf, "pilfflonk");
@@ -203,15 +203,15 @@ TEST_CASE("remote zisk: leaf, fold, wrap, verify and calldata through the stub s
         words[40] ^= 1;
         put(sw->blob, words);
         CHECK_FALSE(be->verify(*sw).has_value());
-        std::string p = slurp(leaf["L3"].blob);
+        std::string p = slurp(block_proof["L3"].blob);
         p.back() ^= 1;
-        put(leaf["L3"].blob, p);
-        CHECK_FALSE(be->verify(leaf["L3"]).has_value());
+        put(block_proof["L3"].blob, p);
+        CHECK_FALSE(be->verify(block_proof["L3"]).has_value());
     }
     SECTION("an artifact without a remote job is refused") {
-        ProofArtifact a = leaf["L1"];
+        ProofArtifact a = block_proof["L1"];
         a.remote_job.clear();
-        auto r = be->fold(a, leaf["L2"]);
+        auto r = be->fold(a, block_proof["L2"]);
         REQUIRE_FALSE(r.has_value());
         CHECK(has(r.error(), "no remote job"));
     }
@@ -220,23 +220,23 @@ TEST_CASE("remote zisk: leaf, fold, wrap, verify and calldata through the stub s
 TEST_CASE("remote zisk: publics that differ from the emulator stream are refused", "[remote][fakezisk]") {
     SECTION("server result publics tampered") {
         RemoteFixture f("remote_tamper", StubOptions{.tamper_publics = true});
-        auto r = f.backend()->prove_leaf(f.leaf("L1"));
+        auto r = f.backend()->prove_block(f.block_input("L1"));
         REQUIRE_FALSE(r.has_value());
         CHECK(has(r.error(), "differ from the emulator stream"));
     }
     SECTION("local stream of another block") {
         RemoteFixture f("remote_wrong_slots");
-        LeafInput in = f.leaf("L1", "L2");
+        BlockInput in = f.block_input("L1", "L2");
         in.block_number = decode(read_slots_file(f.d / "L1.slots").value(), f.client.chain_id)->terminal.number;
-        auto r = f.backend()->prove_leaf(in);
+        auto r = f.backend()->prove_block(in);
         REQUIRE_FALSE(r.has_value());
-        CHECK(r.error().message == "leaf proof publics differ from the emulator stream");
+        CHECK(r.error().message == "block proof publics differ from the emulator stream");
     }
 }
 
 TEST_CASE("remote zisk: a failed job reports the server's error and log tail", "[remote][fakezisk]") {
-    RemoteFixture f("remote_failed", StubOptions{.fail_leaf = true});
-    auto r = f.backend()->prove_leaf(f.leaf("L1"));
+    RemoteFixture f("remote_failed", StubOptions{.fail_block = true});
+    auto r = f.backend()->prove_block(f.block_input("L1"));
     REQUIRE_FALSE(r.has_value());
     CHECK(has(r.error(), "failed: cargo-zisk exited 1"));
     CHECK(has(r.error(), "stub log tail"));
@@ -246,7 +246,7 @@ TEST_CASE("remote zisk: a job that never finishes times out", "[remote][fakezisk
     RemoteFixture f("remote_timeout", StubOptions{.never_done = true});
     f.client.zisk_timeout = std::chrono::seconds(1);
     const auto t0 = std::chrono::steady_clock::now();
-    auto r = f.backend()->prove_leaf(f.leaf("L1"));
+    auto r = f.backend()->prove_block(f.block_input("L1"));
     REQUIRE_FALSE(r.has_value());
     CHECK(has(r.error(), "timed out after 1 s"));
     CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(10));
@@ -256,7 +256,7 @@ TEST_CASE("remote zisk: a stop request ends the poll", "[remote][fakezisk]") {
     RemoteFixture f("remote_stop", StubOptions{.never_done = true});
     std::atomic<int> calls{0};
     f.client.stop = [&] { return ++calls > 50; };
-    auto r = f.backend()->prove_leaf(f.leaf("L1"));
+    auto r = f.backend()->prove_block(f.block_input("L1"));
     REQUIRE_FALSE(r.has_value());
     CHECK(has(r.error(), "interrupted"));
 }
@@ -264,11 +264,11 @@ TEST_CASE("remote zisk: a stop request ends the poll", "[remote][fakezisk]") {
 TEST_CASE("remote zisk: a dropped post is retried and proves once", "[remote][fakezisk]") {
     RemoteFixture f("remote_idem", StubOptions{.drop_posts = 1});
     auto be = f.backend();
-    auto a = be->prove_leaf(f.leaf("L1"));
+    auto a = be->prove_block(f.block_input("L1"));
     REQUIRE(a.has_value());
     CHECK(f.server->posts == 2);
     CHECK(f.server->proves == 1);
-    auto b = be->prove_leaf(f.leaf("L1"));
+    auto b = be->prove_block(f.block_input("L1"));
     REQUIRE(b.has_value());
     CHECK(b->remote_job == a->remote_job);
     CHECK(f.server->posts == 3);
@@ -277,9 +277,9 @@ TEST_CASE("remote zisk: a dropped post is retried and proves once", "[remote][fa
 
 TEST_CASE("remote zisk: a server restart mid-poll is survived", "[remote][fakezisk]") {
     RemoteFixture f("remote_restart", StubOptions{.restart_at_poll = 1});
-    auto a = f.backend()->prove_leaf(f.leaf("L1"));
+    auto a = f.backend()->prove_block(f.block_input("L1"));
     REQUIRE(a.has_value());
-    CHECK(to_hex(a->publics) == leaf_hex("L1"));
+    CHECK(to_hex(a->publics) == block_hex("L1"));
     CHECK(f.server->proves == 2);
     CHECK(f.server->polls >= 3);
 }
@@ -298,7 +298,7 @@ TEST_CASE("remote zisk: non-loopback URLs are refused", "[remote]") {
     BackendConfig c;
     std::map<std::string, std::string> opt{{"--test-keys", "1"}, {"--prover-url", "http://127.0.0.1:8080"}};
     CHECK_FALSE(apply_backend_flags(opt, "mock", c).has_value());
-    std::map<std::string, std::string> zopt{{"--leaf-vk", to_hex(sha("a"))}, {"--root-c", to_hex(sha("b"))},
+    std::map<std::string, std::string> zopt{{"--program-vk", to_hex(sha("a"))}, {"--root-c", to_hex(sha("b"))},
                                             {"--recurser-vk", to_hex(sha("c"))}, {"--prover-url", "http://10.1.1.1:8080"}};
     auto r = apply_backend_flags(zopt, "zisk", c);
     REQUIRE_FALSE(r.has_value());
@@ -312,22 +312,22 @@ TEST_CASE("remote zisk: non-loopback URLs are refused", "[remote]") {
 
 TEST_CASE("remote zisk: construction checks the server keys and ELF", "[remote][fakezisk]") {
     RemoteFixture f("remote_keys");
-    SECTION("leaf VK") {
-        f.client.leaf_program_vk[0] ^= 1;
+    SECTION("program VK") {
+        f.client.program_vk[0] ^= 1;
         auto b = make_backend("zisk", f.client);
         REQUIRE_FALSE(b.has_value());
-        CHECK(has(b.error(), "leafProgramVK differs"));
+        CHECK(has(b.error(), "programVK differs"));
     }
     SECTION("ELF") {
         put(f.d / "other.elf", "another elf");
-        f.client.leaf_elf = f.d / "other.elf";
+        f.client.guest_elf = f.d / "other.elf";
         auto b = make_backend("zisk", f.client);
         REQUIRE_FALSE(b.has_value());
-        CHECK(has(b.error(), "leaf ELF sha256"));
+        CHECK(has(b.error(), "guest ELF sha256"));
     }
     SECTION("ELF by keys.json hash only") {
-        f.client.leaf_elf.clear();
-        f.client.leaf_elf_sha256 = sha(kElfText);
+        f.client.guest_elf.clear();
+        f.client.guest_elf_sha256 = sha(kElfText);
         CHECK(make_backend("zisk", f.client).has_value());
     }
     SECTION("no server: connection refused until the retry window ends") {
@@ -342,11 +342,11 @@ TEST_CASE("remote zisk: construction checks the server keys and ELF", "[remote][
 TEST_CASE("remote zisk: each prover is checked against its own keys", "[remote][fakezisk]") {
     StubOptions o;
     RemoteFixture base("remote_provers_keys");
-    const json zisk_keys = {{"leafProgramVK", to_hex(base.client.leaf_program_vk)}, {"leafRootC", to_hex(base.client.root_c)},
+    const json zisk_keys = {{"programVK", to_hex(base.client.program_vk)}, {"rootC", to_hex(base.client.root_c)},
                             {"recurserVK", to_hex(base.client.recurser_vk)}};
     const std::string elf = to_hex(sha(kElfText));
     SECTION("a prover entry without keys does not borrow the zisk keys") {
-        o.health_provers = json::array({{{"name", "zisk"}, {"tool", "fake"}, {"keys", zisk_keys}, {"leafElfSha256", elf}},
+        o.health_provers = json::array({{{"name", "zisk"}, {"tool", "fake"}, {"keys", zisk_keys}, {"guestElfSha256", elf}},
                                         {{"name", "airbender"}, {"tool", "airbender 0.1"}}});
         RemoteFixture f("remote_provers_nokeys", o);
         f.client.prover = "airbender";
@@ -356,14 +356,14 @@ TEST_CASE("remote zisk: each prover is checked against its own keys", "[remote][
     }
     SECTION("a prover's own keys must match") {
         json other = zisk_keys;
-        other["leafProgramVK"] = to_hex(sha("airbender leaf"));
-        o.health_provers = json::array({{{"name", "zisk"}, {"tool", "fake"}, {"keys", zisk_keys}, {"leafElfSha256", elf}},
-                                        {{"name", "airbender"}, {"tool", "airbender 0.1"}, {"keys", other}, {"leafElfSha256", elf}}});
+        other["programVK"] = to_hex(sha("airbender program"));
+        o.health_provers = json::array({{{"name", "zisk"}, {"tool", "fake"}, {"keys", zisk_keys}, {"guestElfSha256", elf}},
+                                        {{"name", "airbender"}, {"tool", "airbender 0.1"}, {"keys", other}, {"guestElfSha256", elf}}});
         RemoteFixture f("remote_provers_other", o);
         f.client.prover = "airbender";
         auto b = make_backend("zisk", f.client);
         REQUIRE_FALSE(b.has_value());
-        CHECK(has(b.error(), "leafProgramVK differs"));
+        CHECK(has(b.error(), "programVK differs"));
         f.client.prover = "zisk";
         CHECK(make_backend("zisk", f.client).has_value());
     }
@@ -376,8 +376,8 @@ TEST_CASE("remote zisk: each prover is checked against its own keys", "[remote][
     }
     SECTION("inputs from another prover are refused before the round trip") {
         auto be = base.backend();
-        auto a = be->prove_leaf(base.leaf("L1"));
-        auto c = be->prove_leaf(base.leaf("L2"));
+        auto a = be->prove_block(base.block_input("L1"));
+        auto c = be->prove_block(base.block_input("L2"));
         REQUIRE(a.has_value());
         REQUIRE(c.has_value());
         a->prover = "airbender";
@@ -407,7 +407,7 @@ TEST_CASE("remote zisk: the stub enforces the content types and loopback Host th
     REQUIRE(ok.has_value());
     CHECK(ok->status == 200);
     auto be = f.backend();
-    auto a = be->prove_leaf(f.leaf("L1"));
+    auto a = be->prove_block(f.block_input("L1"));
     REQUIRE(a.has_value());
     REQUIRE(be->verify(*a).has_value());
     REQUIRE(be->verify(*a).has_value());
@@ -534,7 +534,7 @@ TEST_CASE("remote http: reply caps, framing and timeouts", "[remote]") {
     SECTION("an early 413 during an upload is that status") {
         RawServer s([](int fd, int) { send_text(fd, "HTTP/1.1 413 X\r\nContent-Length: 17\r\n\r\n{\"error\":\"large\"}"); });
         const std::string body(32u << 20, 'm');
-        auto r = http_request(s.url(), "POST", "/v1/leaf", "application/octet-stream", body, small);
+        auto r = http_request(s.url(), "POST", "/v1/block", "application/octet-stream", body, small);
         REQUIRE(r.has_value());
         CHECK(r->status == 413);
     }
@@ -549,16 +549,16 @@ TEST_CASE("remote http: reply caps, framing and timeouts", "[remote]") {
 
 TEST_CASE("remote zisk: 5xx is retried, 4xx is not", "[remote]") {
     BackendConfig c;
-    c.leaf_program_vk = sha("a");
+    c.program_vk = sha("a");
     c.root_c = sha("b");
     c.recurser_vk = sha("c");
-    c.leaf_elf_sha256 = sha(kElfText);
+    c.guest_elf_sha256 = sha(kElfText);
     c.work_dir = fs::path(ROLLUP_TEST_TMP) / "remote_retry";
     c.prover_poll = std::chrono::milliseconds(10);
     c.prover_retry = std::chrono::seconds(5);
     c.remote_no_local_inspect = true;
-    const json health{{"tool", "fake"}, {"hardwareId", "h"}, {"leafElfSha256", to_hex(sha(kElfText))},
-                      {"keys", {{"leafProgramVK", to_hex(sha("a"))}, {"leafRootC", to_hex(sha("b"))}, {"recurserVK", to_hex(sha("c"))}}}};
+    const json health{{"tool", "fake"}, {"hardwareId", "h"}, {"guestElfSha256", to_hex(sha(kElfText))},
+                      {"keys", {{"programVK", to_hex(sha("a"))}, {"rootC", to_hex(sha("b"))}, {"recurserVK", to_hex(sha("c"))}}}};
     SECTION("503 then 200") {
         RawServer s([&](int fd, int n) {
             const std::string b = n == 1 ? "{\"error\":\"busy\"}" : health.dump();
@@ -580,7 +580,7 @@ TEST_CASE("remote zisk: 5xx is retried, 4xx is not", "[remote]") {
         CHECK(s.conns == 1);
     }
     SECTION("health without tool or hardwareId") {
-        for (const char* drop : {"tool", "hardwareId", "leafElfSha256"}) {
+        for (const char* drop : {"tool", "hardwareId", "guestElfSha256"}) {
             json h = health;
             h[drop] = nullptr;
             RawServer s([&](int fd, int) {
@@ -600,11 +600,11 @@ TEST_CASE("remote zisk: tampered results are refused", "[remote][fakezisk]") {
         std::string tamper, kind, stage, error;
     };
     for (const Case& t : std::vector<Case>{
-             {"vk", "leaf", "leaf", "leaf proof program VK differs from the configured leaf VK"},
-             {"rootc", "leaf", "leaf", "leaf proof rootC differs from the configured rootC"},
-             {"kind", "leaf", "leaf", "remote leaf result is a fold artifact"},
-             {"aggregate", "leaf", "leaf", "remote leaf result is a leaf artifact"},
-             {"sha", "leaf", "leaf", "does not match its proofSha256"},
+             {"vk", "block", "block", "block proof program VK differs from the configured program VK"},
+             {"rootc", "block", "block", "block proof rootC differs from the configured rootC"},
+             {"kind", "block", "block", "remote block proof result is a fold artifact"},
+             {"aggregate", "block", "block", "remote block proof result is a block artifact"},
+             {"sha", "block", "block", "does not match its proofSha256"},
              {"vk", "fold", "fold", "fold proof keys differ from the configured recurser VK"},
              {"aggregate", "fold", "fold", "remote fold result is a fold artifact"},
              {"publics", "fold", "fold", "fold proof publics differ from the C++ fold rule"},
@@ -618,10 +618,10 @@ TEST_CASE("remote zisk: tampered results are refused", "[remote][fakezisk]") {
             o.tamper_kind = t.kind;
             RemoteFixture f("remote_tamper_" + t.tamper + "_" + t.kind, o);
             auto be = f.backend();
-            Result<ProofArtifact> r = be->prove_leaf(f.leaf("L1"));
-            if (t.stage != "leaf") {
+            Result<ProofArtifact> r = be->prove_block(f.block_input("L1"));
+            if (t.stage != "block") {
                 REQUIRE(r.has_value());
-                auto l2 = be->prove_leaf(f.leaf("L2"));
+                auto l2 = be->prove_block(f.block_input("L2"));
                 REQUIRE(l2.has_value());
                 r = be->fold(*r, *l2);
                 if (t.stage == "wrap") {
@@ -640,7 +640,7 @@ TEST_CASE("remote zisk: verify replies are checked", "[remote][fakezisk]") {
         DYNAMIC_SECTION(mode) {
             RemoteFixture f(std::string("remote_verify_") + mode, StubOptions{.verify_reply = mode});
             auto be = f.backend();
-            auto a = be->prove_leaf(f.leaf("L1"));
+            auto a = be->prove_block(f.block_input("L1"));
             REQUIRE(a.has_value());
             auto v = be->verify(*a);
             REQUIRE_FALSE(v.has_value());
@@ -651,16 +651,16 @@ TEST_CASE("remote zisk: verify replies are checked", "[remote][fakezisk]") {
 
 TEST_CASE("remote zisk: local inspect of the fetched proof", "[remote][fakezisk]") {
     SECTION("a swapped proof with a matching sha passes without local inspect") {
-        RemoteFixture f("remote_inspect_off", StubOptions{.tamper = "proof", .tamper_kind = "leaf"});
-        auto a = f.backend()->prove_leaf(f.leaf("L1"));
+        RemoteFixture f("remote_inspect_off", StubOptions{.tamper = "proof", .tamper_kind = "block"});
+        auto a = f.backend()->prove_block(f.block_input("L1"));
         REQUIRE(a.has_value());
         CHECK(a->local_inspect == false);
     }
     SECTION("and fails with it") {
-        RemoteFixture f("remote_inspect_on", StubOptions{.tamper = "proof", .tamper_kind = "leaf"});
+        RemoteFixture f("remote_inspect_on", StubOptions{.tamper = "proof", .tamper_kind = "block"});
         f.client.remote_no_local_inspect = false;
         f.client.zisk_host = ROLLUP_FAKE_ZISK;
-        auto r = f.backend()->prove_leaf(f.leaf("L1"));
+        auto r = f.backend()->prove_block(f.block_input("L1"));
         REQUIRE_FALSE(r.has_value());
         CHECK(has(r.error(), "local inspect: proof publics differ"));
     }
@@ -669,7 +669,7 @@ TEST_CASE("remote zisk: local inspect of the fetched proof", "[remote][fakezisk]
         f.client.remote_no_local_inspect = false;
         f.client.zisk_host = ROLLUP_FAKE_ZISK;
         f.client.zisk_hash = "poseidon1";
-        auto r = f.backend()->prove_leaf(f.leaf("L1"));
+        auto r = f.backend()->prove_block(f.block_input("L1"));
         REQUIRE_FALSE(r.has_value());
         CHECK(has(r.error(), "is a blake3 proof, the keys are poseidon1"));
     }
@@ -678,10 +678,10 @@ TEST_CASE("remote zisk: local inspect of the fetched proof", "[remote][fakezisk]
         f.client.remote_no_local_inspect = false;
         f.client.zisk_host = ROLLUP_FAKE_ZISK;
         auto be = f.backend();
-        auto a = be->prove_leaf(f.leaf("L1"));
+        auto a = be->prove_block(f.block_input("L1"));
         REQUIRE(a.has_value());
         CHECK(a->local_inspect == true);
-        auto b = be->prove_leaf(f.leaf("L2"));
+        auto b = be->prove_block(f.block_input("L2"));
         REQUIRE(b.has_value());
         auto fo = be->fold(*a, *b);
         REQUIRE(fo.has_value());
@@ -694,18 +694,18 @@ TEST_CASE("remote zisk: local inspect of the fetched proof", "[remote][fakezisk]
     }
 }
 
-TEST_CASE("remote zisk: a leaf without a slots file", "[remote][fakezisk]") {
+TEST_CASE("remote zisk: a block proof without a slots file", "[remote][fakezisk]") {
     RemoteFixture f("remote_no_slots");
-    LeafInput in = f.leaf("L1");
+    BlockInput in = f.block_input("L1");
     in.block_number = decode(read_slots_file(f.d / "L1.slots").value(), f.client.chain_id)->terminal.number;
     in.slots_file.clear();
-    auto a = f.backend()->prove_leaf(in);
+    auto a = f.backend()->prove_block(in);
     REQUIRE(a.has_value());
-    CHECK(to_hex(a->publics) == leaf_hex("L1"));
+    CHECK(to_hex(a->publics) == block_hex("L1"));
     in.block_number = 0;
-    auto r = f.backend()->prove_leaf(in);
+    auto r = f.backend()->prove_block(in);
     REQUIRE_FALSE(r.has_value());
-    CHECK(r.error().message == "remote leaf needs the block number");
+    CHECK(r.error().message == "remote block proof needs the block number");
 }
 
 TEST_CASE("remote zisk: URL edge cases", "[remote]") {
@@ -721,7 +721,7 @@ TEST_CASE("remote zisk: URL edge cases", "[remote]") {
 
 TEST_CASE("remote zisk: a stored remoteJob must be a job id", "[remote][fakezisk]") {
     RemoteFixture f("remote_store_id");
-    auto a = f.backend()->prove_leaf(f.leaf("L1"));
+    auto a = f.backend()->prove_block(f.block_input("L1"));
     REQUIRE(a.has_value());
     ProofStore store(f.d / "store", f.client.chain_id);
     auto saved = store.save(*a);
@@ -731,7 +731,7 @@ TEST_CASE("remote zisk: a stored remoteJob must be a job id", "[remote][fakezisk
     j["remoteJob"] = "../../etc";
     put(m, j.dump());
     const auto range = artifact_range(*a, f.client.chain_id).value();
-    auto l = store.load("zisk", Stage::leaf, range.anchor.number, range.terminal.number);
+    auto l = store.load("zisk", Stage::block, range.anchor.number, range.terminal.number);
     REQUIRE_FALSE(l.has_value());
     CHECK(has(l.error(), "remoteJob is not 64 lowercase hex"));
 }

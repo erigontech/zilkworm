@@ -8,10 +8,10 @@ import {IZkProgramVerifier} from "../src/IZkProgramVerifier.sol";
 import {ZiskVerifierAdapter} from "../src/ZiskVerifierAdapter.sol";
 
 /// @notice Calldata exported on the GPU box by cargo-zisk-dev 1.4.0-alpha (blake3, pilfflonk).
-/// Fold: Gnosis 49612127..49612128, leaf ELF 69bcee2f. Leaf a: upstream recurser/l2 example guest.
+/// Fold: Gnosis 49612127..49612128, guest ELF 69bcee2f. Block proof a: upstream recurser/l2 example guest.
 contract RealZisk14CalldataTest is Test {
     string constant FOLD = "test/fixtures/zisk14_gnosis_fold_49612127_49612128.export.json";
-    string constant LEAF_A = "test/fixtures/zisk14_example_leaf_a.export.json";
+    string constant BLOCK_PROOF_A = "test/fixtures/zisk14_example_block_proof_a.export.json";
     uint64 constant GNOSIS = 100;
 
     event RangeVerified(
@@ -72,8 +72,8 @@ contract RealZisk14CalldataTest is Test {
     function _range(bytes32 recurserVK, bytes memory stream) internal returns (GnosisRangeVerifier) {
         return new GnosisRangeVerifier(
             GNOSIS,
-            keccak256("leaf vk"),
-            keccak256("leaf rootC"),
+            keccak256("program vk"),
+            keccak256("rootC"),
             recurserVK,
             IZkProgramVerifier(address(adapter)),
             address(this),
@@ -125,7 +125,7 @@ contract RealZisk14CalldataTest is Test {
         g.submitRange(s, e.proof, true);
     }
 
-    function test_realFoldAsLeafReverts() public {
+    function test_realFoldAsBlockProofReverts() public {
         Export memory e = _load(FOLD);
         bytes memory s = _stream(e.form);
         GnosisRangeVerifier g = _range(e.programVK, s);
@@ -133,14 +133,14 @@ contract RealZisk14CalldataTest is Test {
         g.submitRange(s, e.proof, false);
     }
 
-    function test_exampleLeafThroughAdapter() public view {
-        Export memory e = _load(LEAF_A);
+    function test_exampleBlockProofThroughAdapter() public view {
+        Export memory e = _load(BLOCK_PROOF_A);
         assertEq(e.rootC, zisk.getRootCVadcopFinal());
         adapter.verify(e.programVK, e.rootC, e.form, e.proof);
     }
 
-    function test_exampleLeafFlippedProofByteReverts() public {
-        Export memory e = _load(LEAF_A);
+    function test_exampleBlockProofFlippedProofByteReverts() public {
+        Export memory e = _load(BLOCK_PROOF_A);
         e.proof[1000] = bytes1(uint8(e.proof[1000]) ^ 1);
         vm.expectRevert(ZiskVerifier.InvalidProof.selector);
         adapter.verify(e.programVK, e.rootC, e.form, e.proof);

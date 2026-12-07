@@ -10,7 +10,7 @@ GATED_ELF=ef8ae343eca1d88179c980e08d70926a0111553d8a9129d33316c290f274db1f
 usage() {
   cat <<'EOF'
 usage: deploy_settlement.sh [--chain sepolia] [--rpc URL] --poster-key-file PATH
-         --leaf-elf-sha256 HEX --leaf-vk 0x.. --leaf-root-c 0x.. --recurser-vk 0x..
+         --guest-elf-sha256 HEX --program-vk 0x.. --root-c 0x.. --recurser-vk 0x..
          --anchor-block N (--gnosis-rpc URL | --beacon-api URL | --anchor-json FILE)
          [--poster ADDR] [--max-fee-gwei 5] [--max-cost-eth 0.05] [--priority-gwei G]
          [--zisk-version 1.4.0-alpha] [--hash-family blake3]
@@ -39,7 +39,7 @@ EOF
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 C="$ROOT/contracts"
 SIGNER="$ROOT/rollup/live/settle_signer.py"
-CHAIN=sepolia RPC="" KEY_FILE="" ELF_SHA="" LEAF_VK="" LEAF_RC="" REC_VK="" AN="" GNOSIS_RPC="" BEACON_API="" ANCHOR_JSON="" POSTER=""
+CHAIN=sepolia RPC="" KEY_FILE="" ELF_SHA="" PROGRAM_VK="" ROOT_C="" REC_VK="" AN="" GNOSIS_RPC="" BEACON_API="" ANCHOR_JSON="" POSTER=""
 MAX_FEE_GWEI=5 MAX_COST_ETH=0.05 PRIO_GWEI="" OUT="" STATE_DIR="" TREE_RECORD=1
 RECORDS=()
 while [ $# -gt 0 ]; do
@@ -47,9 +47,9 @@ while [ $# -gt 0 ]; do
     --chain) CHAIN="$2"; shift 2 ;;
     --rpc) RPC="$2"; shift 2 ;;
     --poster-key-file) KEY_FILE="$2"; shift 2 ;;
-    --leaf-elf-sha256) ELF_SHA="$2"; shift 2 ;;
-    --leaf-vk) LEAF_VK="$2"; shift 2 ;;
-    --leaf-root-c) LEAF_RC="$2"; shift 2 ;;
+    --guest-elf-sha256) ELF_SHA="$2"; shift 2 ;;
+    --program-vk) PROGRAM_VK="$2"; shift 2 ;;
+    --root-c) ROOT_C="$2"; shift 2 ;;
     --recurser-vk) REC_VK="$2"; shift 2 ;;
     --anchor-block) AN="$2"; shift 2 ;;
     --gnosis-rpc) GNOSIS_RPC="$2"; shift 2 ;;
@@ -71,13 +71,13 @@ while [ $# -gt 0 ]; do
 done
 die() { echo "deploy_settlement: $*" >&2; exit 1; }
 lc() { printf '%s' "$1" | tr 'A-F' 'a-f'; }
-[ -n "$KEY_FILE" ] && [ -n "$ELF_SHA" ] && [ -n "$LEAF_VK" ] && [ -n "$LEAF_RC" ] && [ -n "$REC_VK" ] && [ -n "$AN" ] || usage
+[ -n "$KEY_FILE" ] && [ -n "$ELF_SHA" ] && [ -n "$PROGRAM_VK" ] && [ -n "$ROOT_C" ] && [ -n "$REC_VK" ] && [ -n "$AN" ] || usage
 n_anchor=0; for v in "$GNOSIS_RPC" "$BEACON_API" "$ANCHOR_JSON"; do [ -n "$v" ] && n_anchor=$((n_anchor + 1)); done
 [ "$n_anchor" = 1 ] || die "give exactly one of --gnosis-rpc, --beacon-api, --anchor-json"
-for v in "$LEAF_VK" "$LEAF_RC" "$REC_VK"; do [[ "$v" =~ ^0x[0-9a-fA-F]{64}$ ]] || die "not a bytes32: '$v'"; done
-LEAF_VK=$(lc "$LEAF_VK"); LEAF_RC=$(lc "$LEAF_RC"); REC_VK=$(lc "$REC_VK")
+for v in "$PROGRAM_VK" "$ROOT_C" "$REC_VK"; do [[ "$v" =~ ^0x[0-9a-fA-F]{64}$ ]] || die "not a bytes32: '$v'"; done
+PROGRAM_VK=$(lc "$PROGRAM_VK"); ROOT_C=$(lc "$ROOT_C"); REC_VK=$(lc "$REC_VK")
 ELF_SHA=$(lc "${ELF_SHA#0x}")
-[[ "$ELF_SHA" =~ ^[0-9a-f]{64}$ ]] || die "--leaf-elf-sha256 is not 32 hex bytes"
+[[ "$ELF_SHA" =~ ^[0-9a-f]{64}$ ]] || die "--guest-elf-sha256 is not 32 hex bytes"
 [[ "$AN" =~ ^[0-9]+$ ]] || die "--anchor-block is not decimal: '$AN'"
 [ -f "$KEY_FILE" ] || die "no key file at $KEY_FILE"
 ZISK_TAG="v${ZISK_VERSION#v}"
@@ -140,7 +140,7 @@ OUT="${OUT:-$C/deployments/$CHAIN-$STAMP.json}"
 mkdir -p "$(dirname "$OUT")"
 STATE_DIR="${STATE_DIR:-$C/deployments}"
 art() { (cd "$C" && FOUNDRY_PROFILE="$FPROFILE" forge inspect "$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import settle_signer; print(settle_signer.CREATES[sys.argv[2]].replace("%s", sys.argv[3]))' "$ROOT/rollup/live" "$1" "$HASH_FAMILY")" bytecode | tail -1); }
-SET_KEY="$( { printf '%s\n' "$CHAIN" "$cid" "$POSTER" "$LEAF_VK" "$LEAF_RC" "$REC_VK" "$AN" "$AH" "$AS" "$ZISK_TAG" "$HASH_FAMILY"
+SET_KEY="$( { printf '%s\n' "$CHAIN" "$cid" "$POSTER" "$PROGRAM_VK" "$ROOT_C" "$REC_VK" "$AN" "$AH" "$AS" "$ZISK_TAG" "$HASH_FAMILY"
   for n in ZiskVerifier ZiskVerifierAdapter GnosisRangeVerifier; do art "$n"; done; } | sha256sum | cut -c1-16)"
 JDIR="$STATE_DIR/journal/$CHAIN-$POSTER-$SET_KEY"
 mkdir -p "$JDIR"
@@ -173,7 +173,7 @@ echo "deploy_settlement: chain $CHAIN ($cid), poster $POSTER, anchor $AN $AH ($A
 ZV_OUT="$(deploy ZiskVerifier "")"; ZV="$(field "$ZV_OUT" contractAddress)"
 # Gates before any later deploy: rootC, version, then the adapter's family.
 zrc="$(lc "$(call "$ZV" 'getRootCVadcopFinal()(bytes32)')")"
-[ "$zrc" = "$LEAF_RC" ] || die "ZiskVerifier $ZV rootC $zrc != --leaf-root-c $LEAF_RC; not deploying the adapter or GnosisRangeVerifier"
+[ "$zrc" = "$ROOT_C" ] || die "ZiskVerifier $ZV rootC $zrc != --root-c $ROOT_C; not deploying the adapter or GnosisRangeVerifier"
 zver="$(call "$ZV" 'VERSION()(string)' | tr -d '"')"
 [ "v${zver#v}" = "$ZISK_TAG" ] || die "ZiskVerifier $ZV VERSION $zver != ZisK $ZISK_TAG; not deploying the adapter or GnosisRangeVerifier"
 echo "ZiskVerifier $ZV VERSION=$zver rootC=$zrc tx $(field "$ZV_OUT" txHash)"
@@ -189,12 +189,12 @@ echo "checks passed before GnosisRangeVerifier: rootC $zrc, VERSION $zver, famil
 echo "ZiskVerifierAdapter $AD proofWords=$pw proofSystem=$PS tx $(field "$AD_OUT" txHash)"
 
 GRV_SIG="constructor(uint64,bytes32,bytes32,bytes32,address,address,uint64,bytes32,bytes32)"
-RV_OUT="$(deploy GnosisRangeVerifier "$GRV_SIG" "$SOURCE_CHAIN_ID" "$LEAF_VK" "$LEAF_RC" "$REC_VK" "$AD" "$POSTER" "$AN" "$AH" "$AS")"
+RV_OUT="$(deploy GnosisRangeVerifier "$GRV_SIG" "$SOURCE_CHAIN_ID" "$PROGRAM_VK" "$ROOT_C" "$REC_VK" "$AD" "$POSTER" "$AN" "$AH" "$AS")"
 RV="$(field "$RV_OUT" contractAddress)"
 chk() { local got; got="$(lc "$(call "$RV" "$1" | awk '{print $1}')")"; [ "$got" = "$(lc "$2")" ] || die "range verifier $1 = $got, want $2"; }
 chk 'chainId()(uint64)' "$SOURCE_CHAIN_ID"
-chk 'leafProgramVK()(bytes32)' "$LEAF_VK"
-chk 'leafRootC()(bytes32)' "$LEAF_RC"
+chk 'programVK()(bytes32)' "$PROGRAM_VK"
+chk 'rootC()(bytes32)' "$ROOT_C"
 chk 'recurserVK()(bytes32)' "$REC_VK"
 chk 'verifier()(address)' "$AD"
 chk 'poster()(address)' "$POSTER"
@@ -207,12 +207,12 @@ echo "GnosisRangeVerifier $RV proofSystem=$RPS terminal=$AN tx $(field "$RV_OUT"
 
 tx() { jq -c "{address: .contractAddress, txHash, blockNumber, gasUsed, effectiveGasPrice}" <<<"$1"; }
 jq -n --argjson zv "$(tx "$ZV_OUT")" --argjson ad "$(tx "$AD_OUT")" --argjson rv "$(tx "$RV_OUT")" \
-  --arg poster "$POSTER" --arg lvk "$LEAF_VK" --arg lrc "$LEAF_RC" --arg rvk "$REC_VK" --arg elf "$ELF_SHA" \
+  --arg poster "$POSTER" --arg lvk "$PROGRAM_VK" --arg lrc "$ROOT_C" --arg rvk "$REC_VK" --arg elf "$ELF_SHA" \
   --arg zisk "$zver" --arg ps "$PS" --arg ah "$AH" --arg as "$AS" --arg src "$ANCHOR_SRC" --arg at "$STAMP" --arg chain "$CHAIN" --arg etx "$EXPLORER_TX" \
   --argjson an "$AN" --argjson cid "$cid" --argjson scid "$SOURCE_CHAIN_ID" '{
     chain: $chain, chainId: $cid, explorerTx: $etx, deployedAt: $at, sourceChainId: $scid, poster: $poster,
     ziskVerifier: $zv, verifier: $ad, rangeVerifier: $rv, verifierKind: $ps, ziskVersion: $zisk,
-    leafElfSha256: $elf, leafProgramVK: $lvk, leafRootC: $lrc, recurserVK: $rvk,
+    guestElfSha256: $elf, programVK: $lvk, rootC: $lrc, recurserVK: $rvk,
     anchor: {number: $an, hash: $ah, stateRoot: $as, source: $src}}' > "$OUT"
 
 link() {  # link TEMPLATE PLACEHOLDER VALUE
@@ -233,8 +233,8 @@ $(row ZiskVerifier "$ZV" "$ZV_OUT")
 $(row ZiskVerifierAdapter "$AD" "$AD_OUT")
 $(row GnosisRangeVerifier "$RV" "$RV_OUT")
 | Adapter constructor | ziskVerifier \`$ZV\` |
-| Range verifier constructor | chainId $SOURCE_CHAIN_ID, leafProgramVK \`$LEAF_VK\`, leafRootC \`$LEAF_RC\`, recurserVK \`$REC_VK\`, verifier \`$AD\`, poster \`$POSTER\`, anchor $AN \`$AH\` stateRoot \`$AS\` |
-| Leaf ELF sha256 | \`$ELF_SHA\`$( [ "$ELF_SHA" = "$GATED_ELF" ] && printf "; multi-block block-proof ELF ef8ae343 (MB S1)" ) |
+| Range verifier constructor | chainId $SOURCE_CHAIN_ID, programVK \`$PROGRAM_VK\`, rootC \`$ROOT_C\`, recurserVK \`$REC_VK\`, verifier \`$AD\`, poster \`$POSTER\`, anchor $AN \`$AH\` stateRoot \`$AS\` |
+| Guest ELF sha256 | \`$ELF_SHA\`$( [ "$ELF_SHA" = "$GATED_ELF" ] && printf "; multi-block block-proof ELF ef8ae343 (MB S1)" ) |
 | ZisK | verifier VERSION $zver, proofSystem $PS, family $HASH_FAMILY |
 | Journal | \`$JDIR\` |
 | Anchor source | $ANCHOR_SRC |

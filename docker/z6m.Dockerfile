@@ -74,11 +74,11 @@ RUN j=$([ "$JOBS" -gt 0 ] && echo "$JOBS" || nproc) \
 RUN j=$([ "$JOBS" -gt 0 ] && echo "$JOBS" || nproc) \
     && cmake -S . -B /build/rollup -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DZILK_ROLLUP_BACKEND=ON \
          -DZILK_ROLLUP_ZSTD=ON -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
-    && cmake --build /build/rollup -j"$j" --target z6m_rollup z6m_prove_server z6m_rollup_backend mfbd_chain
+    && cmake --build /build/rollup -j"$j" --target z6m_rollup z6m_prove_server mfbd_chain
 RUN mkdir -p /out/bin \
     && for t in z6m_node z6m_import z6m_export z6m_reconcile z6m_diff; do cp /build/host/zilk_core/node/cli/$t /out/bin/; done \
     && cp /build/rollup/rollup/driver/z6m_rollup /build/rollup/rollup/prover_service/z6m_prove_server \
-          /build/rollup/rollup/backend/z6m_rollup_backend /build/rollup/zilk_core/dev/cli/mfbd_chain /out/bin/ \
+          /build/rollup/zilk_core/dev/cli/mfbd_chain /out/bin/ \
     && strip --strip-unneeded /out/bin/*
 
 # ═══ ZisK tools at the pinned tag: cargo-zisk, cargo-zisk-dev, ziskemu, proofman setup files, pilfflonk-js ═══
@@ -205,9 +205,10 @@ COPY --from=foundry /opt/foundry/bin/ /opt/foundry/bin/
 COPY --from=guest-check /out/z6m_guest.elf /opt/z6m/guest/zisk/z6m_guest.elf
 COPY docker/z6m/keys-ef8ae343.json /opt/z6m/guest/zisk/keys.json
 COPY rollup/live /opt/z6m/src/rollup/live
-COPY rollup/leaf/z6m_zisk_leaf.sh /opt/z6m/src/rollup/leaf/
+COPY tools/beacon /opt/z6m/src/tools/beacon
+COPY rollup/guest/z6m_zisk_guest.sh /opt/z6m/src/rollup/guest/
 COPY rollup/circuits/Cargo.toml rollup/circuits/aggregate_publics.circom /opt/z6m/src/rollup/circuits/
-COPY rollup/circuits/leaf_stub /opt/z6m/src/rollup/circuits/leaf_stub
+COPY rollup/circuits/guest_stub /opt/z6m/src/rollup/circuits/guest_stub
 COPY rollup/circuits/aggregations /opt/z6m/src/rollup/circuits/aggregations
 COPY rollup/vectors /opt/z6m/src/rollup/vectors
 COPY rollup/scripts/install_zisk_gpu.sh rollup/scripts/zisk_keys.sh rollup/scripts/gpu_preflight.sh /opt/z6m/src/rollup/scripts/

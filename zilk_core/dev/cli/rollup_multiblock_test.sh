@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # K-block rollup inputs: valid windows match the folded single-block streams; broken chains commit nothing.
-# Native runner always; the emulator too when ZISK_LEAF, ZISK_ELF and ZISKEMU are set. Skips (77) unless required.
+# Native runner always; the emulator too when ZISK_GUEST, ZISK_ELF and ZISKEMU are set. Skips (77) unless required.
 set -u
 runner=$1; conv=$2; forge=$3; chain=$4; samples=$5; block=$6; work=$7; required=${8:-0}; fork=${9:-gnosis}
 other_samples=${10:-}; other_block=${11:-}; other_fork=${12:-chiado}
@@ -19,7 +19,7 @@ for b in "$block" "$n1" "$n2" "$n3"; do
 done
 command -v jq >/dev/null 2>&1 || skip "jq missing"
 emu=0
-if [ -n "${ZISK_LEAF:-}" ] && [ -f "${ZISK_ELF:-}" ] && command -v "${ZISKEMU:-ziskemu}" >/dev/null 2>&1; then emu=1; fi
+if [ -n "${ZISK_GUEST:-}" ] && [ -f "${ZISK_ELF:-}" ] && command -v "${ZISKEMU:-ziskemu}" >/dev/null 2>&1; then emu=1; fi
 [ "$emu" = 1 ] || echo "NOTE: emulator leg not run, no ELF or ziskemu"
 
 mkdir -p "$work" || fail "cannot create $work"
@@ -37,10 +37,10 @@ frame() { out=$1; shift; "$chain" "$out" "$@" || fail "framing $out"; }
 # native NAME FILE: exit code in NAME.rc, output in NAME.out
 native() { "$runner" "$2" > "$work/$1.out" 2>&1; echo $? > "$work/$1.rc"; }
 nonzero_stream() { grep -Eq '^Public Values: 0x[0-9a-f]*[1-9a-f]' "$1"; }
-# emulate NAME FILE: leaf output in NAME.emu (absent on rejection), message in NAME.emu.err
+# emulate NAME FILE: guest output in NAME.emu (absent on rejection), message in NAME.emu.err
 emulate() {
     rm -f "$work/$1.emu"
-    ZISKEMU=${ZISKEMU:-ziskemu} sh "$ZISK_LEAF" --elf "$ZISK_ELF" --mfbd "$2" --witness-json "$work/none.json" \
+    ZISKEMU=${ZISKEMU:-ziskemu} sh "$ZISK_GUEST" --elf "$ZISK_ELF" --mfbd "$2" --witness-json "$work/none.json" \
         --out "$work/$1.emu" --chain-id "$chain_id" 2> "$work/$1.emu.err"
 }
 

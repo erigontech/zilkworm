@@ -97,7 +97,7 @@ pub fn parse_stark(bytes: &[u8]) -> Result<Inspected> {
         match publics[0] {
             1 => ("vadcop_final", &publics[1..]),
             0 => ("recurser", &publics[1..]),
-            v => bail!("leaf flag {v} is not 0 or 1"),
+            v => bail!("block-proof flag {v} is not 0 or 1"),
         }
     };
     let (program_vk, slots) = split_flag_free(flag_free)?;
@@ -251,7 +251,7 @@ mod tests {
 
     const BLAKE3_ROOT_C: &str =
         "0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d";
-    const LEAF_VK: &str = "0x3a2b72d7132979c1911c5e9263599f3a6451cab1f09e11d66fe4964777b33e83";
+    const PROGRAM_VK: &str = "0x3a2b72d7132979c1911c5e9263599f3a6451cab1f09e11d66fe4964777b33e83";
     const FOLD_VK: &str = "0x4b33d3a609f831a420c676f9f83890b9b63e632b10aa62e22116494b2f2c5ec8";
 
     fn le(words: &[u64]) -> Vec<u8> {
@@ -316,7 +316,7 @@ mod tests {
     fn stark_rejects() {
         let err = |b: &[u8]| parse(b).unwrap_err().to_string();
         assert!(err(&stark(Some(1), (1 << 32) | 5, true)).contains("slot 0 exceeds 32 bits"));
-        assert!(err(&stark(Some(2), 1, true)).contains("leaf flag 2"));
+        assert!(err(&stark(Some(2), 1, true)).contains("block-proof flag 2"));
         let good = stark(Some(1), 1, true);
         assert!(err(&good[..good.len() - 3]).contains("whole number"));
         assert!(err(&good[..good.len() - 16]).contains("hash family tag"));
@@ -433,7 +433,7 @@ mod tests {
         (j, format!("0x{}", hex::encode(s)))
     }
 
-    /// Every `*.proof` / `*.snark` parses; leaf, fold and SNARK agree with their sidecars.
+    /// Every `*.proof` / `*.snark` parses; block proof, fold and SNARK agree with their sidecars.
     #[test]
     fn real_artifacts() {
         let Some(dir) = artifacts() else { return };
@@ -456,7 +456,7 @@ mod tests {
             match kind {
                 "vadcop_final" => assert_eq!(json["rootC"], BLAKE3_ROOT_C, "{name}"),
                 "recurser" => assert_eq!(json["programVk"], json["rootC"], "{name}"),
-                // SNARK of a leaf or of a fold
+                // SNARK of a block proof or of a fold
                 _ => assert!(
                     json["rootC"] == BLAKE3_ROOT_C || json["rootC"] == json["programVk"],
                     "{name}"
@@ -475,9 +475,9 @@ mod tests {
                 assert_eq!(json["rootC"], j["rootCVadcopFinal"], "{name}");
                 assert_eq!(json["publics"], stream, "{name}");
             }
-            if name.starts_with("leaf_") {
+            if name.starts_with("block_") {
                 assert_eq!(kind, "vadcop_final");
-                assert_eq!(json["programVk"], LEAF_VK, "{name}");
+                assert_eq!(json["programVk"], PROGRAM_VK, "{name}");
             }
             if name.starts_with("fold_") {
                 assert!(kind == "recurser" || kind == "pilfflonk", "{name}");
@@ -497,11 +497,11 @@ mod tests {
         assert!(seen > 0, "no .proof or .snark in {}", dir.display());
     }
 
-    /// One flipped byte in a real leaf: a publics word changes or the file is refused.
+    /// One flipped byte in a real block proof: a publics word changes or the file is refused.
     #[test]
-    fn real_leaf_tamper() {
+    fn real_block_proof_tamper() {
         let Some(dir) = artifacts() else { return };
-        let Some(leaf) = std::fs::read_dir(&dir)
+        let Some(block_proof) = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().path())
             .find(|p| {
@@ -513,7 +513,7 @@ mod tests {
             skipped!("no block proof in {}", dir.display());
             return;
         };
-        let bytes = std::fs::read(&leaf).unwrap();
+        let bytes = std::fs::read(&block_proof).unwrap();
         let base = parse(&bytes).unwrap();
         let mut bad = bytes.clone();
         bad[8 * 7] ^= 1;

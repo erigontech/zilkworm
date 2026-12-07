@@ -8,15 +8,15 @@ ZISK_TAG="v${ZISK_VERSION}"
 usage() {
   cat <<EOF
 usage: zisk_keys.sh --out keys.json --elf ELF
-         (--leaf-proof FILE | --leaf-verkey FILE | setup -e)
+         (--block-proof FILE | --program-verkey FILE | setup -e)
          (--fold-proof FILE | --recurser-verkey FILE | --recurser-id ID | --aggregation-toml TOML)
          [--zisk-home DIR] [--proving-key DIR] [--root-c-verkey FILE] [--hash blake3|poseidon1]
          [--proving-key-snark DIR | --pilfflonk-vkey FILE]
          [--zisk-cli PATH] [--zisk-verifier-sol FILE | --no-sol-check] [--dry-run]
 ZisK $ZISK_TAG (env ZISK_VERSION overrides), final SNARK pilfflonk.
-  --elf               leaf ELF (required, gives leafElfSha256)
-  --leaf-proof        leaf VK from a leaf STARK proof file (words 3..6; word 2 must be 1); no setup; the proof is not verified here
-  --leaf-verkey       leaf VK from this 32-byte verkey.bin; no setup
+  --elf               guest ELF (required, gives guestElfSha256)
+  --block-proof        program VK from a block proof file (words 3..6; word 2 must be 1); no setup; the proof is not verified here
+  --program-verkey       program VK from this 32-byte verkey.bin; no setup
                       neither: runs \`setup -e ELF [-k PK]\` (writes about 83 GB .consttree; avoid on a GPU box)
   --fold-proof        recurser VK from a fold STARK proof file (words 3..6; word 2 must be 0)
   --recurser-verkey   recurser VK from this 32-byte verkey.bin
@@ -33,10 +33,10 @@ ZisK $ZISK_TAG (env ZISK_VERSION overrides), final SNARK pilfflonk.
   --no-sol-check      skip the rootC cross-check
   --dry-run           print the commands and paths, run nothing
 Path rules (zisk $ZISK_TAG, measured on the GPU box):
-  leaf VK     \${ZISK_CACHE_DIR:-\$ZISK_HOME/cache}/<Hash ID>_<keyhash>_<rows>_<hash>_2_2.verkey.bin
-  leaf rootC  <proving key>/zisk/vadcop_final/vadcop_final.verkey.bin (or .json)
+  program VK     \${ZISK_CACHE_DIR:-\$ZISK_HOME/cache}/<Hash ID>_<keyhash>_<rows>_<hash>_2_2.verkey.bin
+  rootC  <proving key>/zisk/vadcop_final/vadcop_final.verkey.bin (or .json)
   recurser VK \$ZISK_HOME/recurser/provingKey/recurser/<Recurser ID>/recurser_aggregator.verkey.bin
-  STARK proof flat u64 LE words: [0] minimal [1] n_publics [2] leaf flag [3..6] programVK [7..70] user slots
+  STARK proof flat u64 LE words: [0] minimal [1] n_publics [2] block-proof flag [3..6] programVK [7..70] user slots
   verkey.bin is 4 u64 little-endian; bytes32 = each limb big-endian, limb 0 first.
   pilfflonkVk is the sha256 of the pilfflonk.vkey.json bytes.
 EOF
@@ -44,14 +44,14 @@ EOF
 }
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-OUT="" ELF="" LEAF_PROOF="" LEAF_VK_FILE="" FOLD_PROOF="" TOML="" REC_VK_FILE="" REC_ID="" ZH="${ZISK_HOME:-$HOME/.zisk}"
+OUT="" ELF="" BLOCK_PROOF="" PROGRAM_VK_FILE="" FOLD_PROOF="" TOML="" REC_VK_FILE="" REC_ID="" ZH="${ZISK_HOME:-$HOME/.zisk}"
 PK="" ROOTC_FILE="" HASH=blake3 PKS="" PF_VK="" CLI=cargo-zisk SOL="" SOLCHECK=1 DRY=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --out) OUT="$2"; shift 2 ;;
     --elf) ELF="$2"; shift 2 ;;
-    --leaf-proof) LEAF_PROOF="$2"; shift 2 ;;
-    --leaf-verkey) LEAF_VK_FILE="$2"; shift 2 ;;
+    --block-proof) BLOCK_PROOF="$2"; shift 2 ;;
+    --program-verkey) PROGRAM_VK_FILE="$2"; shift 2 ;;
     --fold-proof) FOLD_PROOF="$2"; shift 2 ;;
     --aggregation-toml) TOML="$2"; shift 2 ;;
     --recurser-verkey) REC_VK_FILE="$2"; shift 2 ;;
@@ -75,7 +75,7 @@ warn() { echo "zisk_keys: WARNING: $*" >&2; }
 [ -n "$OUT" ] || usage
 [ -n "$ELF" ] || usage
 case "$HASH" in blake3|poseidon1) ;; *) die "--hash must be blake3 or poseidon1, got '$HASH'" ;; esac
-[ -z "$LEAF_PROOF" ] || [ -z "$LEAF_VK_FILE" ] || die "give --leaf-proof or --leaf-verkey, not both"
+[ -z "$BLOCK_PROOF" ] || [ -z "$PROGRAM_VK_FILE" ] || die "give --block-proof or --program-verkey, not both"
 n=0; for v in "$FOLD_PROOF" "$REC_VK_FILE" "$REC_ID" "$TOML"; do [ -z "$v" ] || n=$((n + 1)); done
 [ "$n" = 1 ] || die "give exactly one of --fold-proof, --recurser-verkey, --recurser-id, --aggregation-toml"
 [ -f "$ELF" ] || die "no ELF at $ELF"
@@ -112,7 +112,7 @@ vk_file() {
     *) vk_bin "$1" ;;
   esac
 }
-# STARK proof file, expected leaf flag -> programVK (words 3..6)
+# STARK proof file, expected block-proof flag -> programVK (words 3..6)
 vk_proof() {
   local f=$1 flag=$2 w
   [ -f "$f" ] || die "no proof file $f"
@@ -120,7 +120,7 @@ vk_proof() {
   mapfile -t w < <(od -An -v -t u8 -N 56 --endian=little "$f" | tr -s ' ' '\n' | grep -v '^$')
   [ "${#w[@]}" = 7 ] || die "cannot read the header words of $f"
   [ "${w[1]}" = 69 ] || die "$f: n_publics is ${w[1]}, expected 69 (not a $ZISK_TAG STARK proof?)"
-  [ "${w[2]}" = "$flag" ] || die "$f: leaf flag is ${w[2]}, expected $flag ($([ "$flag" = 1 ] && echo leaf || echo fold) proof)"
+  [ "${w[2]}" = "$flag" ] || die "$f: block-proof flag is ${w[2]}, expected $flag ($([ "$flag" = 1 ] && echo block || echo fold) proof)"
   vk_limbs "${w[3]}" "${w[4]}" "${w[5]}" "${w[6]}"
 }
 strip_ansi() { sed -E 's/\x1b\[[0-9;]*m//g'; }
@@ -139,13 +139,13 @@ check_cli() {
 
 if [ "$DRY" = 1 ]; then
   echo "export ZISK_HOME=$ZH"
-  if [ -n "$LEAF_PROOF" ]; then echo "leaf VK      <- $LEAF_PROOF words 3..6"
-  elif [ -n "$LEAF_VK_FILE" ]; then echo "leaf VK      <- $LEAF_VK_FILE"
+  if [ -n "$BLOCK_PROOF" ]; then echo "program VK      <- $BLOCK_PROOF words 3..6"
+  elif [ -n "$PROGRAM_VK_FILE" ]; then echo "program VK      <- $PROGRAM_VK_FILE"
   else
     echo "$CLI setup -e $ELF ${KARG[*]}"
-    echo "leaf VK      <- $CACHE/<Hash ID>_*_${HASH}_*.verkey.bin"
+    echo "program VK      <- $CACHE/<Hash ID>_*_${HASH}_*.verkey.bin"
   fi
-  echo "leaf rootC   <- $ROOTC_FILE (cross-check $([ "$SOLCHECK" = 1 ] && echo "$SOL" || echo off))"
+  echo "rootC   <- $ROOTC_FILE (cross-check $([ "$SOLCHECK" = 1 ] && echo "$SOL" || echo off))"
   if [ -n "$FOLD_PROOF" ]; then echo "recurser VK  <- $FOLD_PROOF words 3..6"
   elif [ -n "$REC_VK_FILE" ]; then echo "recurser VK  <- $REC_VK_FILE"
   else
@@ -162,23 +162,23 @@ mkdir -p "$LOGDIR"
 marker="$STEM.setup-start"
 : >"$marker"
 
-if [ -n "$LEAF_PROOF" ]; then
-  LEAF_VK="$(vk_proof "$LEAF_PROOF" 1)"; LEAF_SRC="$LEAF_PROOF"
+if [ -n "$BLOCK_PROOF" ]; then
+  PROGRAM_VK="$(vk_proof "$BLOCK_PROOF" 1)"; PROGRAM_VK_SRC="$BLOCK_PROOF"
 else
-  if [ -z "$LEAF_VK_FILE" ]; then
+  if [ -z "$PROGRAM_VK_FILE" ]; then
     check_cli
-    log="$(run_setup leaf -e "$ELF" "${KARG[@]}")"
+    log="$(run_setup guest -e "$ELF" "${KARG[@]}")"
     hid="$(strip_ansi <"$log" | sed -n 's/.*Hash ID: *\([0-9a-fA-F]\+\).*/\1/p' | tail -1)"
     if [ -n "$hid" ]; then
       mapfile -t m < <(find "$CACHE" -maxdepth 1 -name "${hid}_*_${HASH}_*.verkey.bin" 2>/dev/null)
     else
       mapfile -t m < <(find "$CACHE" -maxdepth 1 -name "*_${HASH}_*.verkey.bin" -newer "$marker" 2>/dev/null)
     fi
-    [ "${#m[@]}" = 1 ] || die "need exactly one $HASH leaf verkey in $CACHE (hash id '${hid:-none}'), found ${#m[@]}; log $log"
-    LEAF_VK_FILE="${m[0]}"
-    [ -f "$LEAF_VK_FILE" ] || die "no leaf verkey in $CACHE (hash id '${hid:-}'), log $log"
+    [ "${#m[@]}" = 1 ] || die "need exactly one $HASH program verkey in $CACHE (hash id '${hid:-none}'), found ${#m[@]}; log $log"
+    PROGRAM_VK_FILE="${m[0]}"
+    [ -f "$PROGRAM_VK_FILE" ] || die "no program verkey in $CACHE (hash id '${hid:-}'), log $log"
   fi
-  LEAF_VK="$(vk_bin "$LEAF_VK_FILE")"; LEAF_SRC="$LEAF_VK_FILE"
+  PROGRAM_VK="$(vk_bin "$PROGRAM_VK_FILE")"; PROGRAM_VK_SRC="$PROGRAM_VK_FILE"
 fi
 
 [ -f "$ROOTC_FILE" ] || die "no rootC verkey at $ROOTC_FILE"
@@ -218,11 +218,11 @@ rm -f "$marker"
 
 SHA="0x$(sha256sum "$ELF" | cut -d' ' -f1)"
 PFH="0x$(sha256sum "$PF_VK" | cut -d' ' -f1)"
-jq -n --arg z "$ZISK_VERSION" --arg h "$HASH" --arg sha "$SHA" --arg l "$LEAF_VK" --arg r "$ROOTC" --arg a "$REC_VK" \
+jq -n --arg z "$ZISK_VERSION" --arg h "$HASH" --arg sha "$SHA" --arg l "$PROGRAM_VK" --arg r "$ROOTC" --arg a "$REC_VK" \
   --arg p "$PFH" \
-  '{zisk:$z,hash:$h,leafElfSha256:$sha,leafProgramVK:$l,leafRootC:$r,recurserVK:$a,snark:"pilfflonk",pilfflonkVk:$p}' >"$OUT"
-echo "leafProgramVK $LEAF_VK  <- $LEAF_SRC"
-echo "leafRootC     $ROOTC  <- $ROOTC_FILE"
+  '{zisk:$z,hash:$h,guestElfSha256:$sha,programVK:$l,rootC:$r,recurserVK:$a,snark:"pilfflonk",pilfflonkVk:$p}' >"$OUT"
+echo "programVK $PROGRAM_VK  <- $PROGRAM_VK_SRC"
+echo "rootC     $ROOTC  <- $ROOTC_FILE"
 echo "recurserVK    $REC_VK  <- $REC_SRC"
 echo "pilfflonkVk   $PFH  <- $PF_VK"
 echo "keys.json: $OUT"

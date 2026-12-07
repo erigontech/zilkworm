@@ -22,17 +22,17 @@ Zilkworm as a validity-proof system for EEZ rollups (Rollup0 profile). EEZ calls
 | ProveStream server | `rollup/eez_prover/` | `rollup/eez_prover/README.md` |
 | ZilkwormProofSystem | `contracts/src/ZilkwormProofSystem.sol`, integration test `contracts/it/` | `design.md` |
 | Public input vectors | `zilk_core/core/eez/testdata/`, `rollup/vectors/gen_eez_public_inputs_v1.py` | `docs/rollup/eez_guest.md` |
-| Devnet | Kurtosis enclave of eez-rollup0 at pin `4c20a5bb`, B1 shadow runner `tools/scripts/eez_b1_shadow.py` | `running.md` |
-| Tracker page | `gnoproofs/` `/eez`, fed by the B1 shadow JSONL | `gnoproofs/README.md` |
+| Devnet | Kurtosis enclave of eez-rollup0 at pin `4c20a5bb`, shadow runner `tools/scripts/eez_b1_shadow.py` | `running.md` |
+| Tracker page | `gnoproofs/` `/eez`, fed by the shadow JSONL | `gnoproofs/README.md` |
 
 ## Phase status
 
 | Phase | Scope | State |
 |---|---|---|
-| B1 | Shadow: re-execute settled devnet batches, compare with the signer's digest | Done (first run): 123 batches, 122 match, 1 out of scope (180 blocks, over the 64-block cap), 0 mismatches |
-| B2 | On-chain: `ZilkwormProofSystem` in a devnet rollup's proof system set, ordinary-only calldata batches | Done on the local devnet. Mock ZisK verifier: 41 batches settled with signer and Zilkworm proofs at threshold 2. Real ZisK proofs: 10 batches settled on the devnet with 48 s L1 slots (`running.md`) |
-| B3 | Blob settlement: blob contents bound to versioned hashes in the guest | Not started |
-| B4 | Live cross-chain batches | Not started; needs proof latency below one L1 slot |
+| Shadow | Re-execute settled devnet batches, compare with the signer's digest | Done: 123 batches, 122 match, 1 out of scope (180 blocks, over the 64-block cap), 0 mismatches |
+| On-chain | `ZilkwormProofSystem` in a devnet rollup's proof system set, ordinary-only calldata batches | Done on the local devnet. Mock ZisK verifier: 41 batches settled with signer and Zilkworm proofs at threshold 2. Real ZisK proofs: 10 batches settled on the devnet with 48 s L1 slots (`running.md`) |
+| Blob settlement | Blob contents bound to versioned hashes in the guest | Not started |
+| Live cross-chain | Batches with cross-chain calls | Not started; needs proof latency below one L1 slot |
 
 ## Links
 

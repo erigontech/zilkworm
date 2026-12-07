@@ -7,7 +7,7 @@
 #include <vector>
 #include <nlohmann/json.hpp>
 
-#include "leaf_executor.hpp"
+#include "guest_executor.hpp"
 
 namespace zilk::rollup {
 namespace {

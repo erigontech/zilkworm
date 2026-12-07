@@ -18,7 +18,7 @@ namespace zilk::rollup {
 
 std::string_view to_string(ArtifactKind k) {
     switch (k) {
-        case ArtifactKind::leaf: return "leaf";
+        case ArtifactKind::block: return "block";
         case ArtifactKind::fold: return "fold";
         case ArtifactKind::wrapped: return "wrapped";
     }
@@ -26,7 +26,7 @@ std::string_view to_string(ArtifactKind k) {
 }
 
 std::optional<ArtifactKind> artifact_kind_from_string(std::string_view s) {
-    if (s == "leaf") return ArtifactKind::leaf;
+    if (s == "block") return ArtifactKind::block;
     if (s == "fold") return ArtifactKind::fold;
     if (s == "wrapped") return ArtifactKind::wrapped;
     return std::nullopt;
@@ -56,10 +56,10 @@ Result<void> load_keys_json(const std::filesystem::path& file, BackendConfig& co
     if (j.contains("hash") && j["hash"] != "blake3" && j["hash"] != "poseidon1")
         return fail("keys file hash is not blake3 or poseidon1");
     if (j.contains("snark") && j["snark"] != "pilfflonk") return fail("keys file snark is not pilfflonk");
-    auto vk = key("leafProgramVK"), rc = key("leafRootC"), rec = key("recurserVK");
+    auto vk = key("programVK"), rc = key("rootC"), rec = key("recurserVK");
     for (const auto* k : {&vk, &rc, &rec})
         if (!*k) return std::unexpected(k->error());
-    config.leaf_program_vk = *vk;
+    config.program_vk = *vk;
     config.root_c = *rc;
     config.recurser_vk = *rec;
     if (!zv.empty() && config.zisk_version.empty()) config.zisk_version = zv;
@@ -69,17 +69,17 @@ Result<void> load_keys_json(const std::filesystem::path& file, BackendConfig& co
         if (!pv) return std::unexpected(pv.error());
         config.pilfflonk_vk_sha256 = *pv;
     }
-    if (j.contains("leafElfSha256")) {
-        auto sha = key("leafElfSha256");
+    if (j.contains("guestElfSha256")) {
+        auto sha = key("guestElfSha256");
         if (!sha) return std::unexpected(sha.error());
-        config.leaf_elf_sha256 = *sha;
+        config.guest_elf_sha256 = *sha;
     }
     return {};
 }
 
 namespace {
-// rollup/vectors/public_values_v1.json constants.example_keys (leaf and recurser VKs are fake)
-constexpr const char* kTestLeafVk = "0xe750ad0a415e87749048607583b2d8826082e8517d98eacf97e27a499873dfe4";
+// rollup/vectors/public_values_v1.json constants.example_keys (program and recurser VKs are fake)
+constexpr const char* kTestProgramVk = "0xe750ad0a415e87749048607583b2d8826082e8517d98eacf97e27a499873dfe4";
 constexpr const char* kTestRootC = "0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d";
 constexpr const char* kTestRecurserVk = "0x83ed6067e3c172f3ab69524144b7f0f5f43192e2b471545120a01182a1864c31";
 }  // namespace
@@ -98,7 +98,7 @@ Result<void> apply_backend_flags(const std::map<std::string, std::string>& opt, 
         const char* test;
         Bytes32* dst;
     };
-    for (const K& k : {K{"--leaf-vk", kTestLeafVk, &c.leaf_program_vk}, K{"--root-c", kTestRootC, &c.root_c},
+    for (const K& k : {K{"--program-vk", kTestProgramVk, &c.program_vk}, K{"--root-c", kTestRootC, &c.root_c},
                        K{"--recurser-vk", kTestRecurserVk, &c.recurser_vk}}) {
         if (has(k.flag)) {
             auto v = bytes32_from_hex(get(k.flag));
@@ -107,14 +107,14 @@ Result<void> apply_backend_flags(const std::map<std::string, std::string>& opt, 
         } else if (test_keys) {
             *k.dst = *bytes32_from_hex(k.test);
         } else if (!has("--keys-json")) {
-            return fail("keys needed: --keys-json, or --leaf-vk, --root-c, --recurser-vk (32-byte hex)" +
+            return fail("keys needed: --keys-json, or --program-vk, --root-c, --recurser-vk (32-byte hex)" +
                         std::string(backend == "mock" ? ", or --test-keys" : ""));
         }
     }
     if (has("--zisk-cli")) c.zisk_cli = get("--zisk-cli");
     if (has("--zisk-dev-cli")) c.zisk_dev_cli = get("--zisk-dev-cli");
     if (has("--zisk-host")) c.zisk_host = get("--zisk-host");
-    if (has("--leaf-elf")) c.leaf_elf = get("--leaf-elf");
+    if (has("--guest-elf")) c.guest_elf = get("--guest-elf");
     if (has("--aggregation-toml")) c.aggregation_toml = get("--aggregation-toml");
     if (has("--proving-key")) c.proving_key = get("--proving-key");
     if (has("--proving-key-snark")) c.proving_key_snark = get("--proving-key-snark");

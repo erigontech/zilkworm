@@ -4,7 +4,7 @@
 # Airbender block proofs on the GPU pool; computes the verification key once per guest. Extra flags are passed on.
 set -euo pipefail
 . /opt/z6m/bin/z6m-env.sh
-z6m_zisk_tools  # the block executor (--leaf-cmd) runs ziskemu for the publics
+z6m_zisk_tools  # the block executor (--guest-cmd) runs ziskemu for the publics
 G=$OPT/guest/airbender/z6m_guest
 D=${Z6M_AIRBENDER_DIR:-/data/run/airbender}
 id=$(cat "$G.bin" "$G.text" "$FSV_DIR"/fsv_*.bin "$FSV_DIR"/fsv_*.text | sha256sum | cut -c1-16)
@@ -16,7 +16,7 @@ if [ ! -s "$VK" ]; then
   mv "$VK.tmp" "$VK"
 fi
 echo "z6m: Airbender verification key $VK sha256 $(sha256sum "$VK" | cut -d' ' -f1)"
-exec z6m_prove_server --prover airbender --leaf-cmd "$OPT/src/rollup/leaf/z6m_zisk_leaf.sh" \
+exec z6m_prove_server --prover airbender --guest-cmd "$OPT/src/rollup/guest/z6m_zisk_guest.sh" \
   --airbender-bin "$OPT/bin/z6m_prover_airbender" --airbender-guest "$G" --airbender-vk "$VK" \
   --airbender-env "FSV_DIR=$FSV_DIR" --airbender-env RISCV_MERGE_WINDOW=0 --airbender-env RUST_MIN_STACK=1073741824 \
   --airbender-env RECURSION_UNROLLED_BLAKE=blake2_with_compression \

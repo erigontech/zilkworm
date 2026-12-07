@@ -25,7 +25,7 @@
 #include <zilk_core/core/eez/public_inputs.hpp>
 #include <zilk_core/dev/eez/eez_statement.hpp>
 #include <zilk_core/dev/witness_converter.hpp>
-#include <rollup/driver/leaf_input.hpp>
+#include <rollup/driver/guest_input.hpp>
 
 #ifndef Z6M_EEZ
 int main() {

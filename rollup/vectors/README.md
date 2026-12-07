@@ -9,7 +9,7 @@
 | Regenerate | `python3 rollup/vectors/gen_public_values_v1.py [--family blake3\|poseidon1]` (writes both files; the family sets the example `rootC`, default blake3) |
 | Check | `python3 rollup/vectors/gen_public_values_v1.py --check` (exit 1 if a file on disk differs) |
 | Consumers | Circom witness tests (fold circuit), `forge test` (`submitRange`, digest), C++ backend tests (encode, decode, mock verifier) |
-| Sections | `constants`, `slot_map`, `leaves`, `folds`, `fold_rejects` (layers `circuit`, `cpp`), `decode_rejects` (layers `cpp`, `solidity`) |
+| Sections | `constants`, `slot_map`, `block_proofs`, `folds`, `fold_rejects` (layers `circuit`, `cpp`), `decode_rejects` (layers `cpp`, `solidity`) |
 
 Do not edit the JSON by hand. Keys with `example_keys` labelled fake are test values, not real program or recurser keys.
 

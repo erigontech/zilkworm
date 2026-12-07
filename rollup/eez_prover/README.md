@@ -51,7 +51,7 @@ No system grpc++. The user's conan cache already holds static grpc 1.67.1 and pr
 
 `conan_profile` pins gcc 11 / Release only to match the cached package ids; the code itself is built
 with the local compiler. The same conanfile works with the conancenter remote (public packages,
-user-space `~/.conan2`) if the cache is empty. protoc and `grpc_cpp_plugin` come from the conan packages,
+user-space conan home) if the cache is empty. protoc and `grpc_cpp_plugin` come from the conan packages,
 never from `/usr/bin/protoc` (3.21).
 
 `proto/prove.proto` is a verbatim copy from eez-rollup0 4c20a5bb (see `proto/SOURCE.md`; the checkout has no
@@ -95,19 +95,17 @@ Blocks are not executed at Block time: `post_state_root` is the header root and 
 | `--ziskemu CMD` | default `ziskemu` |
 | `--raw-vkey 0x..` | fold this vkey word (devnet signer: `0x000..attester`); unset: derived vkey |
 | `--work-dir DIR`, `--keep-work` | scratch per Finalize (default `.`) |
-| `--proof-producer mock\|zisk-gpu\|zisk-resident` | default `mock` |
+| `--proof-producer mock\|zisk-resident` | default `mock` |
 | `--mock-program-vk`, `--mock-root-c` | 0x hex or `keccak:text`; defaults `keccak:zilkworm-eez-guest`, `keccak:rootc` (as `ZilkwormProofSystem.t.sol`) |
-| `--zisk-prove-cmd CMD` | `zisk-gpu` only: command run as `CMD INPUT.zin OUT`, which writes `OUT.proof.hex` (6,752 bytes), `OUT.pv.hex`, `OUT.vk.hex` (program VK) and optionally `OUT.times` |
-| `--prover-url http://127.0.0.1:PORT` | `zisk-resident` only: a `z6m_prove_server` with `--program NAME=ELF` (loopback, usually the SSH tunnel) |
-| `--prover-program NAME` | `zisk-resident` only: the server's program name (default `eez`); the sha256 of `--elf` is sent as `elfSha256` |
-| `--zisk-prove-timeout-s N` | `zisk-gpu`: kill the prove command after N seconds; `zisk-resident`: give up on the job after N seconds (default 120) |
-| `--program-vk 0x..` | `zisk-gpu`: optional; `zisk-resident`: required. Rejects a proof whose program VK differs; not allowed with `--raw-vkey` |
+| `--prover-url http://127.0.0.1:PORT` | `zisk-resident` only: a `z6m_prove_server` whose guest program is `--elf` (loopback, usually the SSH tunnel); the sha256 of `--elf` is sent as `elfSha256` |
+| `--zisk-prove-timeout-s N` | `zisk-resident`: give up on the job after N seconds (default 120) |
+| `--program-vk 0x..` | `zisk-resident`: required. Rejects a proof whose program VK differs; not allowed with `--raw-vkey` |
 
-The `mock` proof is the 768-byte word the `MockZiskVerifier` accepts. `zisk-gpu` runs the prove command after the emulator run and returns the on-chain proof it wrote, after checking the
-512-byte public values against the EEZ frame of the emulator hash (schema `0x455A5631` in slot 0, hash in slots 39..46). Each Finalize logs `input_bytes`, `emu_steps`, `emu_ms` to stderr; the
-`zisk-gpu` producer logs `prove_cmd_ms` and the command's `OUT.times`. `zisk-resident` posts `input.zin` to `POST /v1/program`,
-long-polls the job and reads its result; it applies the same checks, leaves the same `OUT.*.hex` files beside the input and logs
+The `mock` proof is the 768-byte word the `MockZiskVerifier` accepts. `zisk-resident` posts `input.zin` to `POST /v1/program`,
+long-polls the job and reads its result. It checks the 6,752-byte proof and the 512-byte public values against the EEZ frame of the emulator hash
+(schema `0x455A5631` in slot 0, hash in slots 39..46), writes `OUT.proof.hex`, `OUT.pv.hex` and `OUT.vk.hex` beside the input and logs
 `resident_ms` (post to result) with the server's stage timers (`queue_ms`, `gpuLock_ms`, `start_ms`, `prove_ms`, `wrap_ms`, `export_ms`).
+Each Finalize logs `input_bytes`, `emu_steps`, `emu_ms` to stderr.
 
 Tests: `real_backend_test.cpp` always checks the settlement decoder and mock proof; the window tests run with
 `EEZ_TEST_EEZ_INPUT`, `EEZ_TEST_ZISKEMU`, `EEZ_TEST_ELF` (devnet window 211-216, `zilk_core/dev/eez/testdata`).

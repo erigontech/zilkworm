@@ -28,7 +28,7 @@ endif
         host-build host-tests guest-build guest-tests dual-build layering host-asan \
         replay-fixture \
         z6m_guest_zisk zisk-emu-check \
-        z6m_guest_zisk_rollup zisk-rollup-ref zisk-corpus-chiado zisk-corpus-gnosis zisk-emu-check-rollup rollup-leaf-test rollup-negatives-test \
+        z6m_guest_zisk_rollup zisk-rollup-ref zisk-corpus-chiado zisk-corpus-gnosis zisk-emu-check-rollup rollup-guest-test rollup-negatives-test \
         z6m_prover_zisk zisk-eest zisk-benchmark
 
 # ---- HOST_EXEC (witness-generator node) ----------------------------------
@@ -104,22 +104,13 @@ clean:
 # USE_HASH_KEY=ON enables node-store account recovery. For the hypercube guest only: the
 # Airbender and ZisK guests default it ON via their own build files (don't export this one,
 # which would turn them off).
-USE_HASH_KEY ?= $(if $(filter ON,$(Z6M_ROLLUP)),ON,OFF)
-Z6M_POST_MERGE_ONLY ?= OFF
-Z6M_ROLLUP ?= OFF
-Z6M_KEYED_HASH ?= $(if $(filter ON,$(Z6M_ROLLUP)),ON,OFF)
-Z6M_CHAIN ?=
-Z6M_SINGLE_BUNDLE ?= OFF
+USE_HASH_KEY ?= OFF
 z6m_guest:
 	cmake -S prover/guest_hypercube -B prover/guest_hypercube/build \
 		-DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/prover/guest_hypercube/cmake/riscv64im-sp1.cmake \
 		-DCMAKE_BUILD_TYPE=Release \
 		-DSP1=ON \
-		-DUSE_HASH_KEY=$(USE_HASH_KEY) \
-		-DZ6M_POST_MERGE_ONLY=$(Z6M_POST_MERGE_ONLY) \
-		-DZ6M_ROLLUP=$(Z6M_ROLLUP) \
-		-DZ6M_CHAIN=$(Z6M_CHAIN) \
-		-DZ6M_SINGLE_BUNDLE=$(Z6M_SINGLE_BUNDLE)
+		-DUSE_HASH_KEY=$(USE_HASH_KEY)
 	cmake --build prover/guest_hypercube/build -j$$(nproc)
 
 z6m_prover: z6m_guest
@@ -140,6 +131,8 @@ ZISK_REF_BUILD_DIR ?= build-zisk-ref
 ZISK_ENV := $(if $(ZISK_GCC_BIN),PATH=$(ZISK_GCC_BIN):$$PATH,)
 # Native reference must match the guest.
 ZISK_USE_HASH_KEY ?= ON
+Z6M_ROLLUP        ?= OFF
+Z6M_KEYED_HASH    ?= $(if $(filter ON,$(Z6M_ROLLUP)),ON,OFF)
 
 z6m_guest_zisk:
 	$(ZISK_ENV) cmake -S prover/guest_zisk -B $(ZISK_BUILD_DIR) \
@@ -147,25 +140,19 @@ z6m_guest_zisk:
 		-DCMAKE_BUILD_TYPE=Release \
 		-DZISK=ON \
 		-DUSE_HASH_KEY=$(ZISK_USE_HASH_KEY) \
-		-DZ6M_POST_MERGE_ONLY=$(Z6M_POST_MERGE_ONLY) \
 		-DZ6M_ROLLUP=$(Z6M_ROLLUP) \
-		-DZ6M_KEYED_HASH=$(Z6M_KEYED_HASH) \
-		-DZ6M_CHAIN=$(Z6M_CHAIN) \
-		-DZ6M_SINGLE_BUNDLE=$(Z6M_SINGLE_BUNDLE)
+		-DZ6M_KEYED_HASH=$(Z6M_KEYED_HASH)
 	$(ZISK_ENV) cmake --build $(ZISK_BUILD_DIR) -j$$(nproc)
 
 # ziskemu vs native public values on BENCH_CORPUS_DIR.
 zisk-emu-check: z6m_guest_zisk
 	cmake -DCMAKE_BUILD_TYPE=Release -B $(ZISK_REF_BUILD_DIR) -G Ninja -S . \
-		-DUSE_HASH_KEY=$(ZISK_USE_HASH_KEY) \
-		-DZ6M_POST_MERGE_ONLY=$(Z6M_POST_MERGE_ONLY) \
-		-DZ6M_CHAIN=$(Z6M_CHAIN) \
-		-DZ6M_SINGLE_BUNDLE=$(Z6M_SINGLE_BUNDLE)
+		-DUSE_HASH_KEY=$(ZISK_USE_HASH_KEY)
 	cmake --build $(ZISK_REF_BUILD_DIR) --target state_transition -j$$(nproc)
 	python3 tools/scripts/zisk_execute.py --elf $(ZISK_BUILD_DIR)/z6m_guest.elf \
 		--dir $(BENCH_CORPUS_DIR) --native $(ZISK_REF_BUILD_DIR)/zilk_core/dev/cli/state_transition --ziskemu "$(ZISKEMU)" -j $(ZISK_EMU_JOBS)
 
-# Usage: docs/zisk-docs.md, rollup leaf table.
+# Usage: docs/zisk-docs.md, rollup guest table.
 ZISK_ROLLUP_BUILD_DIR     ?= prover/guest_zisk/build-rollup
 ZISK_ROLLUP_REF_BUILD_DIR ?= build-zisk-ref-rollup
 ZISK_ROLLUP_LOG_DIR       ?=
@@ -191,7 +178,7 @@ z6m_guest_zisk_rollup:
 zisk-rollup-ref:
 	cmake -DCMAKE_BUILD_TYPE=Release -B $(ZISK_ROLLUP_REF_BUILD_DIR) -G Ninja -S . \
 		-DUSE_HASH_KEY=$(ZISK_USE_HASH_KEY) \
-		-DZ6M_ROLLUP=ON -DZ6M_CHAIN=
+		-DZ6M_ROLLUP=ON
 	cmake --build $(ZISK_ROLLUP_REF_BUILD_DIR) --target state_transition json_witness_to_flat_bundle eez_input -j$$(nproc)
 
 zisk-corpus-chiado: zisk-rollup-ref
@@ -207,18 +194,18 @@ zisk-emu-check-rollup: z6m_guest_zisk_rollup zisk-rollup-ref
 		--dir $(BENCH_CORPUS_DIR) --native $(ZISK_ROLLUP_REF_BUILD_DIR)/zilk_core/dev/cli/state_transition \
 		--ziskemu "$(ZISKEMU)" -j $(ZISK_EMU_JOBS) $(if $(ZISK_ROLLUP_LOG_DIR),--log-dir $(ZISK_ROLLUP_LOG_DIR),)
 
-ROLLUP_LEAF_TEST_BUILD_DIR ?= build-rollup-leaf-test
+ROLLUP_GUEST_TEST_BUILD_DIR ?= build-rollup-guest-test
 ZISK_DEFAULT_ELF           ?= prover/guest_zisk/build/z6m_guest.elf
 
-rollup-leaf-test: z6m_guest_zisk z6m_guest_zisk_rollup zisk-rollup-ref
-	cmake -S . -B $(ROLLUP_LEAF_TEST_BUILD_DIR) -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+rollup-guest-test: z6m_guest_zisk z6m_guest_zisk_rollup zisk-rollup-ref
+	cmake -S . -B $(ROLLUP_GUEST_TEST_BUILD_DIR) -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
 		-DZILK_ROLLUP_BACKEND=ON -DZILK_ROLLUP_SAMPLES_DIR="$(ROLLUP_SAMPLES)" \
 		-DZILK_ROLLUP_CHAIN_ID=$(ROLLUP_CHAIN_ID) -DZILK_ROLLUP_FORK=$(ROLLUP_CHAIN) \
 		-DZILK_ROLLUP_SAMPLE_BLOCK=$(ROLLUP_SAMPLE_BLOCK) \
-		-DZILK_ZISK_LEAF_REQUIRED=ON -DZILK_ZISK_LEAF_ELF="$(abspath $(ZISK_ROLLUP_BUILD_DIR))/z6m_guest.elf" \
-		-DZILK_ZISK_LEAF_NATIVE_DIR="$(abspath $(ZISK_ROLLUP_REF_BUILD_DIR))" -DZILK_ZISK_LEAF_ZISKEMU="$(ZISKEMU)" \
-		-DZILK_ZISK_LEAF_DEFAULT_ELF="$(abspath $(ZISK_DEFAULT_ELF))"
-	ctest --test-dir $(ROLLUP_LEAF_TEST_BUILD_DIR) -R rollup_zisk_leaf.test --output-on-failure
+		-DZILK_ZISK_GUEST_REQUIRED=ON -DZILK_ZISK_GUEST_ELF="$(abspath $(ZISK_ROLLUP_BUILD_DIR))/z6m_guest.elf" \
+		-DZILK_ZISK_GUEST_NATIVE_DIR="$(abspath $(ZISK_ROLLUP_REF_BUILD_DIR))" -DZILK_ZISK_GUEST_ZISKEMU="$(ZISKEMU)" \
+		-DZILK_ZISK_GUEST_DEFAULT_ELF="$(abspath $(ZISK_DEFAULT_ELF))"
+	ctest --test-dir $(ROLLUP_GUEST_TEST_BUILD_DIR) -R rollup_zisk_guest.test --output-on-failure
 
 ROLLUP_NEG_BUILD_DIR ?= build-rollup-negatives
 ROLLUP_OTHER_FORK    := $(if $(filter gnosis,$(ROLLUP_CHAIN)),chiado,gnosis)
@@ -227,11 +214,11 @@ ROLLUP_OTHER_BLOCK   ?= $(if $(filter gnosis,$(ROLLUP_CHAIN)),24294613,$(GNOSIS_
 
 rollup-negatives-test:
 	cmake -S . -B $(ROLLUP_NEG_BUILD_DIR) -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
-		-DZ6M_ROLLUP=ON -DZ6M_CHAIN= -DZILK_ROLLUP_SAMPLES_DIR="$(ROLLUP_SAMPLES)" \
+		-DZ6M_ROLLUP=ON -DZILK_ROLLUP_SAMPLES_DIR="$(ROLLUP_SAMPLES)" \
 		-DZILK_ROLLUP_FORK=$(ROLLUP_CHAIN) -DZILK_ROLLUP_SAMPLE_BLOCK=$(ROLLUP_SAMPLE_BLOCK) \
 		-DZILK_ROLLUP_NEGATIVES_REQUIRED=ON -DZILK_ROLLUP_OTHER_SAMPLES_DIR="$(ROLLUP_OTHER_SAMPLES)" \
 		-DZILK_ROLLUP_OTHER_SAMPLE_BLOCK=$(ROLLUP_OTHER_BLOCK) -DZILK_ROLLUP_OTHER_FORK=$(ROLLUP_OTHER_FORK) \
-		-DZILK_ROLLUP_MB_LEAF_ELF="$(abspath $(ZISK_ROLLUP_BUILD_DIR))/z6m_guest.elf" -DZILK_ROLLUP_MB_ZISKEMU="$(ZISKEMU)"
+		-DZILK_ROLLUP_MB_GUEST_ELF="$(abspath $(ZISK_ROLLUP_BUILD_DIR))/z6m_guest.elf" -DZILK_ROLLUP_MB_ZISKEMU="$(ZISKEMU)"
 	cmake --build $(ROLLUP_NEG_BUILD_DIR) --target state_transition json_witness_to_flat_bundle witness_forge mfbd_chain public_values_v1_test
 	ctest --test-dir $(ROLLUP_NEG_BUILD_DIR) -R '^(rollup_witness_negatives|rollup_multiblock|public_values_v1_test)$$' --output-on-failure
 
@@ -521,11 +508,7 @@ z6m_guest_slib:
 		-DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/prover/guest_hypercube/cmake/riscv64im-sp1.cmake \
 		-DCMAKE_BUILD_TYPE=Release \
 		-DSP1=ON \
-		-DZ6M_HASH_STATE=ON \
-		-DZ6M_POST_MERGE_ONLY=$(Z6M_POST_MERGE_ONLY) \
-		-DZ6M_ROLLUP=$(Z6M_ROLLUP) \
-		-DZ6M_CHAIN=$(Z6M_CHAIN) \
-		-DZ6M_SINGLE_BUNDLE=$(Z6M_SINGLE_BUNDLE)
+		-DZ6M_HASH_STATE=ON
 	cmake --build $(GUEST_SLIB_BUILD) -j$$(nproc)
 
 # Z6M_GUEST_ELF: staging a copy blocks z6m_guest relinks.

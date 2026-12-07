@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "file_util.hpp"
 #include "subprocess.hpp"
 
 namespace zilk::rollup {
@@ -39,13 +40,6 @@ std::vector<std::string> split(const std::string& s, char sep) {
     return out;
 }
 
-std::string read_text(const fs::path& p) {
-    std::ifstream in(p);
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    return ss.str();
-}
-
 bool all_digits(const std::string& s) {
     return !s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c); });
 }
@@ -54,7 +48,7 @@ bool all_digits(const std::string& s) {
 std::string run_text(const std::vector<std::string>& argv, const fs::path& scratch, const std::string& name) {
     const fs::path out = scratch / (name + ".out");
     if (!run_command(argv, scratch / (name + ".log"), std::chrono::seconds(10), out)) return "";
-    return read_text(out);
+    return read_file(out).value_or("");
 }
 
 }  // namespace
@@ -66,7 +60,7 @@ json probe_hardware(const fs::path& scratch, std::string_view zisk_tool) {
 
     std::string cpu_model, hardware;
     unsigned cores = 0;
-    std::istringstream cpuinfo(read_text("/proc/cpuinfo"));
+    std::istringstream cpuinfo(read_file("/proc/cpuinfo").value_or(""));
     for (std::string line; std::getline(cpuinfo, line);) {
         const auto colon = line.find(':');
         if (colon == std::string::npos) continue;
@@ -82,7 +76,7 @@ json probe_hardware(const fs::path& scratch, std::string_view zisk_tool) {
     hw["cpuCores"] = cores;
 
     double mem_gib = 0;
-    std::istringstream meminfo(read_text("/proc/meminfo"));
+    std::istringstream meminfo(read_file("/proc/meminfo").value_or(""));
     for (std::string line; std::getline(meminfo, line);)
         if (line.starts_with("MemTotal:")) {
             mem_gib = std::strtod(line.c_str() + 9, nullptr) / (1024.0 * 1024.0);

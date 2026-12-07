@@ -52,11 +52,6 @@ void HttpRpcTransport::close_idle() {
     for (auto& c : drop) c->close();
 }
 
-size_t HttpRpcTransport::idle_count() const {
-    std::lock_guard lock(impl_->mu);
-    return impl_->idle.size();
-}
-
 WitnessResult<std::string> HttpRpcTransport::call(std::string_view method, std::string_view params_json) {
     std::unique_ptr<zilkworm::host::HttpClient> client;
     {

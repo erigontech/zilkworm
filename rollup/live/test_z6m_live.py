@@ -56,15 +56,26 @@ class ConfigTest(unittest.TestCase):
     def test_example_is_gnosis_mainnet(self):
         a = z6m_live.parse_args(self.config())
         self.assertEqual((a.chain, a.chain_id), ("gnosis", 100))
-        self.assertEqual((a.erigon_rpc, a.node_url), ("http://127.0.0.1:28545", "http://127.0.0.1:28572"))
+        self.assertEqual(a.node_url, "http://127.0.0.1:28572")
 
     def test_gnosis_endpoints_default_per_chain(self):
-        a = z6m_live.parse_args(self.config(erigon_rpc=None, node_url=None))
-        self.assertEqual((a.erigon_rpc, a.node_url), ("http://127.0.0.1:28545", "http://127.0.0.1:28572"))
+        a = z6m_live.parse_args(self.config(node_url=None))
+        self.assertEqual(a.node_url, "http://127.0.0.1:28572")
 
     def test_chiado_still_accepted(self):
-        a = z6m_live.parse_args(self.config(chain="chiado", chain_id=10200, erigon_rpc=None, node_url=None))
+        a = z6m_live.parse_args(self.config(chain="chiado", chain_id=10200, node_url=None))
         self.assertEqual((a.chain_id, a.node_url), (10200, "http://127.0.0.1:18572"))
+
+    def test_erigon_rpc_source_is_gone(self):
+        self.assertIn("--witness-source must be", self.refused(self.config(witness_source="rpc")))
+        self.assertIn("invalid choice", self.refused(self.config() + ["--witness-source", "rpc"]))
+        self.assertIn("unknown config keys: erigon_rpc", self.refused(self.config(erigon_rpc="http://127.0.0.1:1")))
+        self.assertIn("--erigon-rpc", self.refused(self.config() + ["--erigon-rpc", "http://127.0.0.1:1"]))
+
+    def test_canonical_hash_is_unknown_without_dump_dir_or_beacon(self):
+        loop = z6m_live.Loop(z6m_live.parse_args(self.config()))
+        self.addCleanup(loop.events.close)
+        self.assertIsNone(loop.canonical_hash(7))
 
     def test_mismatched_id_refused(self):
         self.assertIn("does not match --chain gnosis", self.refused(self.config(chain_id=10200)))
@@ -251,7 +262,7 @@ class DumpSourceTest(unittest.TestCase):
         self.line(5, removed=True)
         loop.poll_dump_head()
         self.assertIsNone(loop.dump.hashes[5])
-        loop.leaf_vk = loop.root_c = loop.recurser_vk = "0x" + "01" * 32
+        loop.program_vk = loop.root_c = loop.recurser_vk = "0x" + "01" * 32
         cmd = loop.driver_cmd(6, 6)
         self.assertEqual(cmd[cmd.index("--witness-source") + 1], "dir")
         self.assertEqual(cmd[cmd.index("--witness-dir") + 1], str(self.dump))
@@ -347,8 +358,8 @@ class DumpSourceTest(unittest.TestCase):
         self.assertEqual(a.dump_dir, "")
 
 
-KEYS = {"zisk": "1.3.2-alpha", "hash": "poseidon1", "leafElfSha256": "0x" + hashlib.sha256(b"leaf").hexdigest(),
-        "leafProgramVK": "0x" + "01" * 32, "leafRootC": "0x" + "02" * 32, "recurserVK": "0x" + "03" * 32}
+KEYS = {"zisk": "1.3.2-alpha", "hash": "poseidon1", "guestElfSha256": "0x" + hashlib.sha256(b"block").hexdigest(),
+        "programVK": "0x" + "01" * 32, "rootC": "0x" + "02" * 32, "recurserVK": "0x" + "03" * 32}
 PS_MOCK = "0x" + b"mock".hex() + "00" * 28
 PS_ZISK = "0x" + b"zisk-plonk-v1.3.2-alpha".hex() + "00" * 9
 
@@ -359,8 +370,8 @@ class ZiskBase(unittest.TestCase):
         self.dir = Path(self.tmp.name)
         self.keys = self.dir / "keys.json"
         self.keys.write_text(json.dumps(KEYS))
-        self.elf = self.dir / "leaf.elf"
-        self.elf.write_bytes(b"leaf")
+        self.elf = self.dir / "guest.elf"
+        self.elf.write_bytes(b"block")
         self.loops = []
 
     def tearDown(self):
@@ -420,40 +431,40 @@ class ZiskKeysTest(ZiskBase):
         self.assertIn("the mock verifier is refused", self.refused(self.argv("--keys-json", str(self.keys))))
         self.assertIn("exclusive", self.refused(self.zisk_argv("--deploy-verifier", "zisk")))
         self.assertIn("needs --keys-json", self.refused(self.argv(
-            "--leaf-vk", "0x1", "--root-c", "0x2", "--recurser-vk", "0x3", "--deploy-verifier", "zisk")))
+            "--program-vk", "0x1", "--root-c", "0x2", "--recurser-vk", "0x3", "--deploy-verifier", "zisk")))
         self.assertIn("needs --backend zisk", self.refused(self.argv("--deploy-verifier", "zisk", backend="mock")))
 
     def test_zisk_keys_come_from_keys_json_not_vectors(self):
         loop = self.loop(self.zisk_argv())
         loop.load_keys()
-        self.assertEqual((loop.leaf_vk, loop.root_c, loop.recurser_vk),
-                         (KEYS["leafProgramVK"], KEYS["leafRootC"], KEYS["recurserVK"]))
+        self.assertEqual((loop.program_vk, loop.root_c, loop.recurser_vk),
+                         (KEYS["programVK"], KEYS["rootC"], KEYS["recurserVK"]))
 
     def test_bad_or_mismatched_keys_json_refused(self):
-        self.keys.write_text(json.dumps(dict(KEYS, leafRootC="0x12")))
-        with self.assertRaisesRegex(z6m_live.Fatal, "leafRootC is not a bytes32"):
+        self.keys.write_text(json.dumps(dict(KEYS, rootC="0x12")))
+        with self.assertRaisesRegex(z6m_live.Fatal, "rootC is not a bytes32"):
             self.loop(self.zisk_argv()).load_keys()
         self.keys.write_text(json.dumps(KEYS))
-        with self.assertRaisesRegex(z6m_live.Fatal, "differs from keys.json leafProgramVK"):
-            self.loop(self.zisk_argv("--leaf-vk", "0x" + "09" * 32)).load_keys()
+        with self.assertRaisesRegex(z6m_live.Fatal, "differs from keys.json programVK"):
+            self.loop(self.zisk_argv("--program-vk", "0x" + "09" * 32)).load_keys()
 
-    def test_leaf_elf_hashed_against_keys_json(self):
+    def test_guest_elf_hashed_against_keys_json(self):
         loop = self.loop(self.zisk_argv())
         loop.a.elf_sha256 = "cd" * 32
         loop.load_keys()
-        self.keys.write_text(json.dumps(dict(KEYS, leafElfSha256="0x" + "ab" * 32)))
-        with self.assertRaisesRegex(z6m_live.Fatal, "differs from --leaf-elf sha256"):
+        self.keys.write_text(json.dumps(dict(KEYS, guestElfSha256="0x" + "ab" * 32)))
+        with self.assertRaisesRegex(z6m_live.Fatal, "differs from --guest-elf sha256"):
             self.loop(self.zisk_argv()).load_keys()
 
-    def test_leaf_elf_defaults_to_elf_and_must_match_it(self):
-        self.assertEqual(z6m_live.parse_args(self.zisk_argv()).leaf_elf, str(self.elf))
+    def test_guest_elf_defaults_to_elf_and_must_match_it(self):
+        self.assertEqual(z6m_live.parse_args(self.zisk_argv()).guest_elf, str(self.elf))
         same = self.dir / "same.elf"
-        same.write_bytes(b"leaf")
-        self.assertEqual(z6m_live.parse_args(self.zisk_argv("--leaf-elf", str(same))).leaf_elf, str(same))
+        same.write_bytes(b"block")
+        self.assertEqual(z6m_live.parse_args(self.zisk_argv("--guest-elf", str(same))).guest_elf, str(same))
         other = self.dir / "other.elf"
         other.write_bytes(b"other")
-        self.assertIn("differs from --elf", self.refused(self.zisk_argv("--leaf-elf", str(other))))
-        self.assertIn("not found", self.refused(self.zisk_argv("--leaf-elf", str(self.dir / "nope.elf"))))
+        self.assertIn("differs from --elf", self.refused(self.zisk_argv("--guest-elf", str(other))))
+        self.assertIn("not found", self.refused(self.zisk_argv("--guest-elf", str(self.dir / "nope.elf"))))
 
     def test_zisk_tools_required(self):
         base = self.argv("--keys-json", str(self.keys), "--verifier-address", "0x" + "cc" * 20)
@@ -469,7 +480,7 @@ class ZiskKeysTest(ZiskBase):
     def test_mock_still_falls_back_to_vectors(self):
         vec = self.dir / "vec.json"
         vec.write_text(json.dumps({"constants": {"example_keys": {
-            "leaf_program_vk": "0xaa", "root_c_vadcop_final": "0xbb", "recurser_vk": "0xcc"}}}))
+            "program_vk": "0xaa", "root_c_vadcop_final": "0xbb", "recurser_vk": "0xcc"}}}))
         loop = self.loop(self.argv("--vectors", str(vec), backend="mock"))
         loop.load_keys()
         self.assertEqual(loop.root_c, "0xbb")
@@ -477,12 +488,12 @@ class ZiskKeysTest(ZiskBase):
 
 class ZiskDriverArgvTest(ZiskBase):
     FLAGS = {"zisk_cli": "/z/cargo-zisk", "zisk_dev_cli": "/z/cargo-zisk-dev", "zisk_host": "/z/z6m_prover_zisk",
-             "leaf_elf": "/z/leaf.elf", "aggregation_toml": "/z/gnosis.toml", "proving_key": "/z/pk",
+             "guest_elf": "/z/guest.elf", "aggregation_toml": "/z/gnosis.toml", "proving_key": "/z/pk",
              "proving_key_snark": "/z/pks", "gpu": True, "zisk_timeout_s": 900}
 
     def test_config_passthrough_builds_driver_argv(self):
         elf = self.elf
-        cfg = dict(self.FLAGS, leaf_elf=str(elf), keys_json=str(self.keys), verifier_address="0x" + "cc" * 20)
+        cfg = dict(self.FLAGS, guest_elf=str(elf), keys_json=str(self.keys), verifier_address="0x" + "cc" * 20)
         path = self.dir / "cfg.json"
         path.write_text(json.dumps(cfg))
         loop = self.loop(self.argv("--config", str(path)))
@@ -490,12 +501,12 @@ class ZiskDriverArgvTest(ZiskBase):
         cmd = loop.driver_cmd(7, 9)
         tail = cmd[cmd.index("--witness-dir") + 2:]
         self.assertEqual(tail, ["--zisk-cli", "/z/cargo-zisk", "--zisk-dev-cli", "/z/cargo-zisk-dev",
-                                "--zisk-host", "/z/z6m_prover_zisk", "--leaf-elf", str(elf),
+                                "--zisk-host", "/z/z6m_prover_zisk", "--guest-elf", str(elf),
                                 "--aggregation-toml", "/z/gnosis.toml", "--proving-key", "/z/pk",
                                 "--proving-key-snark", "/z/pks", "--keys-json", str(self.keys), "--gpu",
                                 "--zisk-timeout-s", "900"])
         self.assertEqual(cmd[cmd.index("--backend") + 1], "zisk")
-        self.assertEqual(cmd[cmd.index("--leaf-vk") + 1], KEYS["leafProgramVK"])
+        self.assertEqual(cmd[cmd.index("--program-vk") + 1], KEYS["programVK"])
 
     def test_flags_override_config_and_unset_paths_are_omitted(self):
         path = self.dir / "cfg.json"
@@ -504,11 +515,11 @@ class ZiskDriverArgvTest(ZiskBase):
         loop.load_keys()
         cmd = loop.driver_cmd(7, 7)
         self.assertEqual(cmd[cmd.index("--zisk-cli") + 1], "/flag/cargo-zisk")
-        self.assertEqual(cmd[cmd.index("--leaf-elf") + 1], str(self.elf))
+        self.assertEqual(cmd[cmd.index("--guest-elf") + 1], str(self.elf))
         for absent in ("--gpu", "--proving-key", "--proving-key-snark"):
             self.assertNotIn(absent, cmd)
 
-    def test_block_jobs_stop_after_leaf_range_jobs_run_through(self):
+    def test_block_jobs_stop_after_block_range_jobs_run_through(self):
         for loop in (self.loop(self.zisk_argv()), self.loop(self.argv(backend="mock"))):
             loop.load_keys()
             started = []
@@ -520,19 +531,19 @@ class ZiskDriverArgvTest(ZiskBase):
                 loop.start_job("block", 7, 7)
                 loop.start_job("range", 7, 9)
             block, rng = started
-            self.assertEqual(block[block.index("--stop-after") + 1], "leaf")
+            self.assertEqual(block[block.index("--stop-after") + 1], "block")
             self.assertNotIn("--stop-after", rng)
             self.assertNotIn("--stop-after", loop.driver_cmd(7, 9))
 
     def test_mock_argv_has_no_zisk_flags(self):
         vec = self.dir / "vec.json"
         vec.write_text(json.dumps({"constants": {"example_keys": {
-            "leaf_program_vk": "0xaa", "root_c_vadcop_final": "0xbb", "recurser_vk": "0xcc"}}}))
+            "program_vk": "0xaa", "root_c_vadcop_final": "0xbb", "recurser_vk": "0xcc"}}}))
         loop = self.loop(self.argv("--vectors", str(vec), "--zisk-cli", "/z/cargo-zisk", backend="mock"))
         loop.load_keys()
         cmd = loop.driver_cmd(7, 7)
         self.assertFalse([c for c in cmd if c.startswith("--zisk") or c in ("--gpu", "--keys-json")])
-        self.assertEqual(cmd[cmd.index("--leaf-timeout") + 1], "100")
+        self.assertEqual(cmd[cmd.index("--guest-timeout") + 1], "100")
 
 
 class TimeoutTest(ZiskBase):
@@ -542,7 +553,7 @@ class TimeoutTest(ZiskBase):
     def test_mock_keeps_todays_values(self):
         loop = self.loop(self.argv(backend="mock"))
         a = loop.a
-        self.assertEqual((a.leaf_timeout_s, a.fold_timeout_s, a.wrap_timeout_s), (100, 0, 0))
+        self.assertEqual((a.block_timeout_s, a.fold_timeout_s, a.wrap_timeout_s), (100, 0, 0))
         self.assertEqual(loop.watchdog_s(self.job("range", 1, 4)), 120.0)
         loop.job_ms.extend([20000, 20000])
         self.assertEqual(loop.watchdog_s(self.job("range", 1, 4)), 800.0)
@@ -550,28 +561,28 @@ class TimeoutTest(ZiskBase):
     def test_zisk_defaults_and_scaled_watchdog(self):
         loop = self.loop(self.zisk_argv())
         a = loop.a
-        self.assertEqual((a.leaf_timeout_s, a.fold_timeout_s, a.wrap_timeout_s, a.zisk_timeout_s),
+        self.assertEqual((a.block_timeout_s, a.fold_timeout_s, a.wrap_timeout_s, a.zisk_timeout_s),
                          (1800, 1800, 3600, 3600))
         self.assertEqual(loop.watchdog_s(self.job("block", 5, 5)), 300 + 1800 + 3600)
         self.assertEqual(loop.watchdog_s(self.job("range", 5, 8)), 300 + 4 * (1800 + 3600) + 3 * 3600 + 3600 + 3600)
         loop.load_keys()
         cmd = loop.driver_cmd(5, 5)
-        self.assertEqual(cmd[cmd.index("--leaf-timeout") + 1], "1800")
+        self.assertEqual(cmd[cmd.index("--guest-timeout") + 1], "1800")
 
     def test_overrides_by_flag_and_config(self):
         path = self.dir / "cfg.json"
-        path.write_text(json.dumps({"leaf_timeout_s": 600, "wrap_timeout_s": 1200}))
+        path.write_text(json.dumps({"block_timeout_s": 600, "wrap_timeout_s": 1200}))
         loop = self.loop(self.zisk_argv("--config", str(path), "--fold-timeout-s", "60"))
         a = loop.a
-        self.assertEqual((a.leaf_timeout_s, a.fold_timeout_s, a.wrap_timeout_s, a.zisk_timeout_s),
+        self.assertEqual((a.block_timeout_s, a.fold_timeout_s, a.wrap_timeout_s, a.zisk_timeout_s),
                          (600, 60, 1200, 1200))
         self.assertEqual(loop.watchdog_s(self.job("range", 1, 2)), 300 + 2 * (600 + 1200) + 1200 + 1200 + 1200)
         loop = self.loop(self.zisk_argv("--fold-timeout-s", "5000", "--zisk-timeout-s", "100"))
         self.assertEqual(loop.watchdog_s(self.job("range", 1, 2)), 300 + 2 * (1800 + 100) + 5000 + 3600 + 100)
         loop = self.loop(self.zisk_argv("--watchdog-s", "42"))
         self.assertEqual(loop.watchdog_s(self.job("range", 1, 2)), 42.0)
-        loop = self.loop(self.argv("--leaf-timeout-s", "7", backend="mock"))
-        self.assertEqual(loop.a.leaf_timeout_s, 7)
+        loop = self.loop(self.argv("--block-timeout-s", "7", backend="mock"))
+        self.assertEqual(loop.a.block_timeout_s, 7)
 
 
 class ForwardTest(ZiskBase):
@@ -589,16 +600,16 @@ class ForwardTest(ZiskBase):
     def test_new_fields_forwarded_per_stage(self):
         loop, job = self.range_loop()
         hw = {"hardwareId": "host:h/gpu:L40Sx1/cuda:12.4", "tool": "cargo-zisk 1.3.2-alpha"}
-        loop.blocks[5] = {"leafFwd": dict(hw, backend="zisk", proveMs=1000, proofBytes=500000)}
-        loop.blocks[6] = {"leafFwd": dict(hw, backend="zisk", proveMs=2000, proofBytes=500001)}
-        for e in (self.ev("leaf", "skipped", block=5, **hw), self.ev("leaf", "skipped", block=6, **hw),
+        loop.blocks[5] = {"blockFwd": dict(hw, backend="zisk", proveMs=1000, proofBytes=500000)}
+        loop.blocks[6] = {"blockFwd": dict(hw, backend="zisk", proveMs=2000, proofBytes=500001)}
+        for e in (self.ev("block", "skipped", block=5, **hw), self.ev("block", "skipped", block=6, **hw),
                   self.ev("fold", proveMs=700, proofBytes=90000, **hw),
                   self.ev("wrap", proveMs=3000, proofBytes=1200, **hw), self.ev("calldata", **hw)):
             loop.handle_driver_event(job, e)
-        for k in ("leaf", "fold", "wrap", "calldata"):
+        for k in ("block", "fold", "wrap", "calldata"):
             loop.stage_done(job, k)
-        leaf = self.done(loop, "leaf")
-        self.assertEqual((leaf["proveMs"], leaf["proofBytes"], leaf["tool"], leaf["hardwareId"], leaf["backend"]),
+        blk = self.done(loop, "block")
+        self.assertEqual((blk["proveMs"], blk["proofBytes"], blk["tool"], blk["hardwareId"], blk["backend"]),
                          (3000, 500001, hw["tool"], hw["hardwareId"], "zisk"))
         fold = self.done(loop, "fold")
         self.assertEqual((fold["proveMs"], fold["proofBytes"], fold["tool"]), (700, 90000, hw["tool"]))
@@ -647,23 +658,23 @@ class ForwardTest(ZiskBase):
 
     def test_absent_and_malformed_fields_do_not_break(self):
         loop, job = self.range_loop()
-        for e in (self.ev("leaf", block=5, steps=10), self.ev("leaf", block=6, proveMs="x", proofBytes=None),
+        for e in (self.ev("block", block=5, steps=10), self.ev("block", block=6, proveMs="x", proofBytes=None),
                   {"event": "job", "kind": "fold", "result": "done"}, self.ev("wrap", tool=7)):
             loop.handle_driver_event(job, e)
-        for k in ("leaf", "fold", "wrap"):
+        for k in ("block", "fold", "wrap"):
             loop.stage_done(job, k)
-        for k in ("leaf", "fold", "wrap"):
+        for k in ("block", "fold", "wrap"):
             e = self.done(loop, k)
             for f in ("tool", "hardwareId", "proveMs", "proofBytes"):
                 self.assertNotIn(f, e)
         with open(loop.live / "events.jsonl") as f:
             self.assertTrue(all(json.loads(l)["backend"] == "zisk" for l in f))
 
-    def test_block_job_leaf_fields_reach_block_and_range(self):
+    def test_block_job_block_fields_reach_block_and_range(self):
         loop = self.loop(self.zisk_argv())
         job = z6m_live.Job("block", 5, 5, 1, loop.store)
-        loop.handle_driver_event(job, self.ev("leaf", block=5, proveMs=1234, proofBytes=777, tool="fake"))
-        self.assertEqual(job.leaf_fwd[5], {"backend": "zisk", "tool": "fake", "proveMs": 1234, "proofBytes": 777})
+        loop.handle_driver_event(job, self.ev("block", block=5, proveMs=1234, proofBytes=777, tool="fake"))
+        self.assertEqual(job.block_fwd[5], {"backend": "zisk", "tool": "fake", "proveMs": 1234, "proofBytes": 777})
 
     def test_hardware_in_status(self):
         loop = self.loop(self.zisk_argv())
@@ -712,7 +723,7 @@ class RemoteProverTest(ZiskBase):
         job = z6m_live.Job("range", 5, 8, 1, "")
         a = remote.a
         z = a.zisk_timeout_s + z6m_live.REMOTE_MARGIN_S
-        want = (z6m_live.WITNESS_MARGIN_S + 4 * (a.leaf_timeout_s + z) + 3 * max(a.fold_timeout_s, 2 * z) +
+        want = (z6m_live.WITNESS_MARGIN_S + 4 * (a.block_timeout_s + z) + 3 * max(a.fold_timeout_s, 2 * z) +
                 max(a.wrap_timeout_s, 2 * z) + z)
         self.assertEqual(z6m_live.REMOTE_MARGIN_S, 300)
         self.assertEqual(remote.watchdog_s(job), want)
@@ -726,22 +737,22 @@ class RemoteProverTest(ZiskBase):
         r = {"tool": "fake", "hardwareId": "host:gpu/gpu:L40Sx2/cuda:12.8", "remoteJob": "ab" * 32, "gpu": 1,
              "remoteStageMs": {"execute": 4, "prove": 90}, "localInspect": True}
         ev = lambda kind, res="done", **kw: dict(dict({"event": "job", "kind": kind, "result": res, "backend": "zisk"}, **r), **kw)
-        for e in (ev("leaf", block=5, proveMs=90, proofBytes=1000, remoteJob="01" * 32, remoteStageMs={"execute": 1, "prove": 10}),
-                  ev("leaf", block=6, proveMs=80, proofBytes=1001, remoteJob="02" * 32, remoteStageMs={"prove": 20, "queue": 5}),
+        for e in (ev("block", block=5, proveMs=90, proofBytes=1000, remoteJob="01" * 32, remoteStageMs={"execute": 1, "prove": 10}),
+                  ev("block", block=6, proveMs=80, proofBytes=1001, remoteJob="02" * 32, remoteStageMs={"prove": 20, "queue": 5}),
                   ev("fold", proveMs=70, proofBytes=900), ev("wrap", proveMs=60, proofBytes=768), ev("calldata")):
             loop.handle_driver_event(job, e)
-        for k in ("leaf", "fold", "wrap", "calldata"):
+        for k in ("block", "fold", "wrap", "calldata"):
             loop.stage_done(job, k)
         done = lambda st: [e for e in loop.emitted if e["stage"] == st and e["status"] == "done"][-1]
         for st in ("fold", "wrap"):
             e = done(st)
             self.assertEqual((e["remoteJob"], e["gpu"], e["hardwareId"], e["tool"]), (r["remoteJob"], 1, r["hardwareId"], "fake"))
             self.assertIs(e["localInspect"], True)
-        leaf = done("leaf")
-        self.assertEqual(leaf["remoteJobs"], ["01" * 32, "02" * 32])
-        self.assertNotIn("remoteJob", leaf)
-        self.assertEqual(leaf["remoteStageMs"], {"execute": 1, "prove": 30, "queue": 5})
-        self.assertEqual((leaf["gpu"], leaf["tool"], leaf["localInspect"]), (1, "fake", True))
+        blk = done("block")
+        self.assertEqual(blk["remoteJobs"], ["01" * 32, "02" * 32])
+        self.assertNotIn("remoteJob", blk)
+        self.assertEqual(blk["remoteStageMs"], {"execute": 1, "prove": 30, "queue": 5})
+        self.assertEqual((blk["gpu"], blk["tool"], blk["localInspect"]), (1, "fake", True))
         self.assertEqual(done("fold")["remoteStageMs"], {"execute": 4, "prove": 90})
         self.assertEqual(done("calldata")["gpu"], 1)
 
@@ -753,7 +764,7 @@ class RemoteProverTest(ZiskBase):
 
 
 class RangeJobTest(ZiskBase):
-    """--range-job: one driver per range, blocks recorded from its leaf events, next range fed ahead."""
+    """--range-job: one driver per range, blocks recorded from its block events, next range fed ahead."""
     URL = ("--prover-url", "http://127.0.0.1:8080")
 
     def range_loop(self, *extra):
@@ -776,7 +787,7 @@ class RangeJobTest(ZiskBase):
         self.assertIn("--range-job", loop.driver_cmd(5, 14))
         self.assertNotIn("--range-job", loop.driver_cmd(5, 5, "block"))
 
-    def test_range_starts_at_its_first_block_and_records_leaf_events(self):
+    def test_range_starts_at_its_first_block_and_records_block_events(self):
         loop = self.range_loop("--range-size", "3")
         started = []
         loop.start_job = lambda kind, f, t: started.append((kind, f, t))
@@ -789,7 +800,7 @@ class RangeJobTest(ZiskBase):
         job = z6m_live.Job("range", 5, 7, 1, loop.store)
         for n in (5, 6, 7):
             self.facts(loop, n)
-            loop.handle_driver_event(job, {"event": "job", "kind": "leaf", "result": "done", "block": n, "rangeId": "ab" * 32,
+            loop.handle_driver_event(job, {"event": "job", "kind": "block", "result": "done", "block": n, "rangeId": "ab" * 32,
                                            "gpu": n % 2, "proveMs": 7000, "durationMs": 10})
         self.assertEqual(job.range_id, "ab" * 32)
         self.assertEqual(sorted(loop.blocks), [5, 6, 7])
@@ -828,7 +839,7 @@ class RangeJobTest(ZiskBase):
                 self.wfile.write(b)
 
             def do_GET(self):
-                self.reply(200, {"leafElfSha256": "0x11", "provers": [{"name": "zisk", "keysFingerprint": "0x22"}]})
+                self.reply(200, {"guestElfSha256": "0x11", "provers": [{"name": "zisk", "keysFingerprint": "0x22"}]})
 
             def do_POST(self):
                 seen.append(("POST", self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
@@ -850,13 +861,13 @@ class RangeJobTest(ZiskBase):
                 (dump / ("%d.mfbd" % n)).write_bytes(b"MFBD%d" % n)
         url = "http://127.0.0.1:%d" % srv.server_address[1]
         loop = self.loop(self.zisk_argv("--prover-url", url, "--range-job", "--range-size", "3", "--witness-source", "dump",
-                                        "--dump-dir", str(dump), "--elf-sha256", hashlib.sha256(b"leaf").hexdigest()))
+                                        "--dump-dir", str(dump), "--elf-sha256", hashlib.sha256(b"block").hexdigest()))
         loop.load_keys()
         loop.dump.refresh()
         job = z6m_live.Job("range", 5, 7, 1, loop.store)
         loop.prefeed_next(job)
         self.assertEqual(seen, [])  # block proofs still running
-        job.counts["leaf"] = 3
+        job.counts["block"] = 3
         for _ in range(4):
             loop.prefeed_next(job)
         self.assertEqual(seen[0][:2], ("POST", "/v1/range"))
@@ -949,13 +960,13 @@ class TipLagTest(ZiskBase):
 
 
 class MultiBlockProofEventsTest(ZiskBase):
-    """A block proof that covers several blocks arrives as one leaf event with its first and last block."""
+    """A block proof that covers several blocks arrives as one block event with its first and last block."""
     URL = RangeJobTest.URL
     range_loop = RangeJobTest.range_loop
     facts = RangeJobTest.facts
 
-    def leaf(self, **kw):
-        return dict({"event": "job", "kind": "leaf", "result": "done", "backend": "zisk", "rangeId": "ab" * 32, "tool": "fake"}, **kw)
+    def block_event(self, **kw):
+        return dict({"event": "job", "kind": "block", "result": "done", "backend": "zisk", "rangeId": "ab" * 32, "tool": "fake"}, **kw)
 
     def setUp(self):
         super().setUp()
@@ -974,15 +985,15 @@ class MultiBlockProofEventsTest(ZiskBase):
 
     def test_a_batch_counts_every_block_and_keeps_totals(self):
         loop, job = self.loop_, self.job
-        loop.handle_driver_event(job, self.leaf(block=5, proveMs=8000, durationMs=40, steps=11, proofBytes=9,
+        loop.handle_driver_event(job, self.block_event(block=5, proveMs=8000, durationMs=40, steps=11, proofBytes=9,
                                                 remoteJob="a" * 64, remoteStageMs={"prove": 7000, "queue": 10}))
-        loop.handle_driver_event(job, self.leaf(block=9, firstBlock=6, lastBlock=9, blocks=4, proveMs=12001, durationMs=82,
+        loop.handle_driver_event(job, self.block_event(block=9, firstBlock=6, lastBlock=9, blocks=4, proveMs=12001, durationMs=82,
                                                 steps=40, blockSteps=[10, 10, 10, 10], proofBytes=9, remoteJob="b" * 64,
                                                 remoteStageMs={"prove": 11000, "queue": 3}))
-        self.assertEqual(job.counts["leaf"], 5)
-        self.assertEqual(job.leaf_spans, [[5, 5], [6, 9]])
+        self.assertEqual(job.counts["block"], 5)
+        self.assertEqual(job.block_spans, [[5, 5], [6, 9]])
         self.assertEqual(sorted(loop.blocks), [5, 6, 7, 8, 9])
-        self.assertEqual(job.leaf_steps[7], 10)
+        self.assertEqual(job.block_steps[7], 10)
         proven = [e for e in loop.emitted if e["stage"] == "block" and e["status"] == "proven"]
         self.assertEqual([e["block"] for e in proven], [5, 6, 7, 8, 9])
         self.assertEqual([e["rangeProgress"] for e in proven], ["1/5", "2/5", "3/5", "4/5", "5/5"])
@@ -990,58 +1001,58 @@ class MultiBlockProofEventsTest(ZiskBase):
         self.assertEqual(sum(e["proveMs"] for e in proven[1:]), 12001)
         self.assertEqual(proven[1]["proofProveMs"], 12001)
         self.assertEqual(proven[1]["proofFirst"], 6)
-        out = loop.forwarded(job, "leaf")
+        out = loop.forwarded(job, "block")
         self.assertEqual(out["proveMs"], 20001)
         self.assertEqual(out["remoteStageMs"], {"prove": 18000, "queue": 13})
         self.assertEqual(out["remoteJobs"], ["a" * 64, "b" * 64])
-        loop.stage_done(job, "leaf")
-        leaf = [e for e in loop.emitted if e["stage"] == "leaf" and e["status"] == "done"][-1]
-        self.assertEqual((leaf["blocks"], leaf["proofs"]), (5, 2))
-        self.assertEqual(leaf["proofSpans"], [[5, 5], [6, 9]])
-        self.assertEqual(leaf["stepsTotal"], 11 + 40)
+        loop.stage_done(job, "block")
+        blk = [e for e in loop.emitted if e["stage"] == "block" and e["status"] == "done"][-1]
+        self.assertEqual((blk["blocks"], blk["proofs"]), (5, 2))
+        self.assertEqual(blk["proofSpans"], [[5, 5], [6, 9]])
+        self.assertEqual(blk["stepsTotal"], 11 + 40)
 
     def test_one_proof_for_the_whole_range_and_no_folds(self):
         loop, job = self.loop_, self.job
-        loop.handle_driver_event(job, self.leaf(block=9, firstBlock=5, lastBlock=9, blocks=5, proveMs=20000, durationMs=100))
-        self.assertEqual(job.counts["leaf"], loop.expected(job, "leaf"))
+        loop.handle_driver_event(job, self.block_event(block=9, firstBlock=5, lastBlock=9, blocks=5, proveMs=20000, durationMs=100))
+        self.assertEqual(job.counts["block"], loop.expected(job, "block"))
         self.assertEqual(len(job.hashes), 5)
-        loop.handle_driver_event(job, dict(self.leaf(), kind="wrap", proveMs=1))
+        loop.handle_driver_event(job, dict(self.block_event(), kind="wrap", proveMs=1))
         job.counts["fold"] = 0
         loop.stage_done(job, "fold")
         fold = [e for e in loop.emitted if e["stage"] == "fold" and e["status"] == "done"][-1]
         self.assertEqual(fold["folds"], 0)
-        loop.handle_driver_event(job, dict(self.leaf(), kind="fold", result="done"))
+        loop.handle_driver_event(job, dict(self.block_event(), kind="fold", result="done"))
         self.assertEqual(job.fold_events, 1)
 
     def test_a_skipped_batch_fills_every_block_without_prove_ms(self):
         loop, job = self.loop_, self.job
-        loop.handle_driver_event(job, self.leaf(result="skipped", block=7, firstBlock=5, lastBlock=7, blocks=3, proveMs=99, proofBytes=701))
-        self.assertEqual(sorted(job.leaf_fwd), [5, 6, 7])
-        self.assertNotIn("proveMs", job.leaf_fwd[6])
-        self.assertEqual(job.leaf_fwd[6]["proofBytes"], 701)
+        loop.handle_driver_event(job, self.block_event(result="skipped", block=7, firstBlock=5, lastBlock=7, blocks=3, proveMs=99, proofBytes=701))
+        self.assertEqual(sorted(job.block_fwd), [5, 6, 7])
+        self.assertNotIn("proveMs", job.block_fwd[6])
+        self.assertEqual(job.block_fwd[6]["proofBytes"], 701)
 
 
-class SkippedLeafForwardTest(ZiskBase):
-    def test_skipped_leaf_fills_leaf_fwd_without_prove_ms(self):
+class SkippedBlockForwardTest(ZiskBase):
+    def test_skipped_block_fills_block_fwd_without_prove_ms(self):
         loop = self.loop(self.zisk_argv())
         job = z6m_live.Job("range", 5, 6, 1, loop.store)
         hw = {"tool": "fake", "hardwareId": "host:h/cpu:x"}
         for n, b in ((5, 700), (6, 701)):
-            loop.handle_driver_event(job, dict({"event": "job", "kind": "leaf", "result": "skipped", "backend": "zisk",
+            loop.handle_driver_event(job, dict({"event": "job", "kind": "block", "result": "skipped", "backend": "zisk",
                                                 "block": n, "proveMs": 99, "proofBytes": b}, **hw))
-        self.assertEqual(job.leaf_fwd[6], {"backend": "zisk", "tool": "fake", "hardwareId": "host:h/cpu:x", "proofBytes": 701})
-        loop.stage_done(job, "leaf")
-        leaf = [e for e in loop.emitted if e["stage"] == "leaf" and e["status"] == "done"][-1]
-        self.assertEqual((leaf["proofBytes"], leaf["tool"]), (701, "fake"))
-        self.assertNotIn("proveMs", leaf)
+        self.assertEqual(job.block_fwd[6], {"backend": "zisk", "tool": "fake", "hardwareId": "host:h/cpu:x", "proofBytes": 701})
+        loop.stage_done(job, "block")
+        blk = [e for e in loop.emitted if e["stage"] == "block" and e["status"] == "done"][-1]
+        self.assertEqual((blk["proofBytes"], blk["tool"]), (701, "fake"))
+        self.assertNotIn("proveMs", blk)
 
     def test_skipped_after_done_keeps_prove_ms(self):
         loop = self.loop(self.zisk_argv())
         job = z6m_live.Job("range", 5, 5, 1, loop.store)
-        base = {"event": "job", "kind": "leaf", "backend": "zisk", "block": 5, "tool": "fake"}
+        base = {"event": "job", "kind": "block", "backend": "zisk", "block": 5, "tool": "fake"}
         loop.handle_driver_event(job, dict(base, result="done", proveMs=50, proofBytes=10))
         loop.handle_driver_event(job, dict(base, result="skipped", proveMs=0, proofBytes=10))
-        self.assertEqual(job.leaf_fwd[5]["proveMs"], 50)
+        self.assertEqual(job.block_fwd[5]["proveMs"], 50)
 
 
 class DeploymentRecordTest(ZiskBase):
@@ -1143,7 +1154,7 @@ class DeploymentRecordTest(ZiskBase):
         loop = self.loop(self.argv(backend="mock"))
         self.fresh(loop, None)
         loop.load_keys = lambda: None
-        loop.leaf_vk = loop.root_c = loop.recurser_vk = "0x" + "01" * 32
+        loop.program_vk = loop.root_c = loop.recurser_vk = "0x" + "01" * 32
         loop.deploy_forge = lambda *_: ("0x" + "44" * 20, "0x" + "55" * 20, "mock", {})
         loop.ensure_deployment()
         d = json.loads((loop.live / "deployment.json").read_text())
@@ -1157,7 +1168,7 @@ class TestModeTest(ZiskBase):
         if driver:
             argv += ["--driver", str(driver)]
         loop = self.loop(argv)
-        loop.leaf_vk = loop.root_c = loop.recurser_vk = "0x" + "01" * 32
+        loop.program_vk = loop.root_c = loop.recurser_vk = "0x" + "01" * 32
         loop.deployed = []
 
         def deploy_forge(anchor, ahash, aroot):

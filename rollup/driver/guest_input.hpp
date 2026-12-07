@@ -9,7 +9,7 @@
 
 namespace zilk::rollup {
 
-// [u64 LE length][bytes][zero pad to 8], as z6m_zisk_leaf.sh writes it.
+// [u64 LE length][bytes][zero pad to 8], as z6m_zisk_guest.sh writes it.
 std::string frame_zisk_input(std::string_view mfbd);
 
 // K single-block MFBD files framed as one K-bundle envelope: docs/rollup/public_inputs.md "Multi-block input".

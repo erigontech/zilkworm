@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "leaf_executor.hpp"
+#include "guest_executor.hpp"
 
 #include <fcntl.h>
 #include <poll.h>
@@ -24,31 +24,31 @@ extern char** environ;
 
 namespace zilk::rollup {
 
-std::string_view to_string(LeafErrorKind k) {
+std::string_view to_string(GuestErrorKind k) {
     switch (k) {
-        case LeafErrorKind::spawn_failed: return "spawn_failed";
-        case LeafErrorKind::exit_nonzero: return "exit_nonzero";
-        case LeafErrorKind::timeout: return "timeout";
-        case LeafErrorKind::no_output: return "no_output";
-        case LeafErrorKind::wrong_size: return "wrong_size";
-        case LeafErrorKind::all_zero: return "all_zero";
-        case LeafErrorKind::decode_failed: return "decode_failed";
-        case LeafErrorKind::io_failed: return "io_failed";
-        case LeafErrorKind::fake_untagged: return "fake_untagged";
-        case LeafErrorKind::interrupted: return "interrupted";
+        case GuestErrorKind::spawn_failed: return "spawn_failed";
+        case GuestErrorKind::exit_nonzero: return "exit_nonzero";
+        case GuestErrorKind::timeout: return "timeout";
+        case GuestErrorKind::no_output: return "no_output";
+        case GuestErrorKind::wrong_size: return "wrong_size";
+        case GuestErrorKind::all_zero: return "all_zero";
+        case GuestErrorKind::decode_failed: return "decode_failed";
+        case GuestErrorKind::io_failed: return "io_failed";
+        case GuestErrorKind::fake_untagged: return "fake_untagged";
+        case GuestErrorKind::interrupted: return "interrupted";
     }
     return "unknown";
 }
 
 namespace {
 
-std::unexpected<LeafError> err(LeafErrorKind k, std::string msg, std::string tail = {}, int code = -1) {
-    return std::unexpected(LeafError{k, std::move(msg), code, std::move(tail)});
+std::unexpected<GuestError> err(GuestErrorKind k, std::string msg, std::string tail = {}, int code = -1) {
+    return std::unexpected(GuestError{k, std::move(msg), code, std::move(tail)});
 }
 
 std::atomic<bool> g_stop{false};
 std::atomic<int> g_stop_sig{0};
-std::atomic<pid_t> g_leaf_pgid{0};
+std::atomic<pid_t> g_guest_pgid{0};
 std::atomic<int> g_killing{0};
 std::atomic<unsigned> g_tmp_seq{0};
 static_assert(std::atomic<pid_t>::is_always_lock_free && std::atomic<int>::is_always_lock_free);
@@ -58,7 +58,7 @@ void on_stop_signal(int sig) {
     g_stop_sig.compare_exchange_strong(none, sig);
     g_stop.store(true);
     g_killing.fetch_add(1);
-    if (const pid_t g = g_leaf_pgid.exchange(0); g > 0) kill(-g, SIGKILL);
+    if (const pid_t g = g_guest_pgid.exchange(0); g > 0) kill(-g, SIGKILL);
     g_killing.fetch_sub(1);
 }
 
@@ -70,8 +70,8 @@ void cloexec_from_3() {
     for (long fd = 3; fd < max; ++fd) fcntl(static_cast<int>(fd), F_SETFD, FD_CLOEXEC);
 }
 
-constexpr std::string_view kFakeBanner = "FAKE LEAF: proves nothing";
-constexpr std::string_view kStepsPrefix = "z6m_zisk_leaf: steps ";
+constexpr std::string_view kFakeBanner = "FAKE GUEST: proves nothing";
+constexpr std::string_view kStepsPrefix = "z6m_zisk_guest: steps ";
 
 std::optional<uint64_t> parse_steps(const std::string& out) {
     std::optional<uint64_t> found;
@@ -152,13 +152,13 @@ void ScopedStopHandlers::clear() {
     g_stop_sig.store(0);
 }
 
-std::expected<Stream256, LeafError> ExternalCommandLeafExecutor::run(const LeafJob& job) {
-    if (opt_.argv.empty()) return err(LeafErrorKind::spawn_failed, "empty command");
+std::expected<Stream256, GuestError> ExternalCommandGuestExecutor::run(const GuestRun& job) {
+    if (opt_.argv.empty()) return err(GuestErrorKind::spawn_failed, "empty command");
 
-    if (g_stop.load()) return err(LeafErrorKind::interrupted, "driver interrupted before the leaf started");
+    if (g_stop.load()) return err(GuestErrorKind::interrupted, "driver interrupted before the guest started");
     ensure_sigchld_default();
     const std::filesystem::path tmp =
-        job.out.string() + ".leaf.tmp." + std::to_string(getpid()) + "." + std::to_string(g_tmp_seq++);
+        job.out.string() + ".guest.tmp." + std::to_string(getpid()) + "." + std::to_string(g_tmp_seq++);
     std::error_code ec;
     std::filesystem::remove(tmp, ec);
     std::filesystem::remove(job.out, ec);  // no stale result after a failed rerun
@@ -171,17 +171,17 @@ std::expected<Stream256, LeafError> ExternalCommandLeafExecutor::run(const LeafJ
     cargv.push_back(nullptr);
 
     const std::string program = resolve_command(args[0]);
-    if (program.empty()) return err(LeafErrorKind::spawn_failed, "exec " + args[0] + ": not found or not executable");
+    if (program.empty()) return err(GuestErrorKind::spawn_failed, "exec " + args[0] + ": not found or not executable");
     cargv[0] = program.data();
     int fds[2];
-    if (pipe2(fds, O_CLOEXEC) != 0) return err(LeafErrorKind::spawn_failed, std::string("pipe2: ") + strerror(errno));
+    if (pipe2(fds, O_CLOEXEC) != 0) return err(GuestErrorKind::spawn_failed, std::string("pipe2: ") + strerror(errno));
 
     int ep[2];
     if (pipe2(ep, O_CLOEXEC) != 0) {
         const int e = errno;
         close(fds[0]);
         close(fds[1]);
-        return err(LeafErrorKind::spawn_failed, std::string("pipe2: ") + strerror(e));
+        return err(GuestErrorKind::spawn_failed, std::string("pipe2: ") + strerror(e));
     }
     const pid_t parent = getpid();
     // Other threads may run: child is async-signal-safe.
@@ -189,7 +189,7 @@ std::expected<Stream256, LeafError> ExternalCommandLeafExecutor::run(const LeafJ
     if (pid < 0) {
         const int e = errno;
         for (const int fd : {fds[0], fds[1], ep[0], ep[1]}) close(fd);
-        return err(LeafErrorKind::spawn_failed, std::string("fork: ") + strerror(e));
+        return err(GuestErrorKind::spawn_failed, std::string("fork: ") + strerror(e));
     }
     if (pid == 0) {
         setpgid(0, 0);
@@ -219,16 +219,16 @@ std::expected<Stream256, LeafError> ExternalCommandLeafExecutor::run(const LeafJ
         while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
         close(fds[0]);
         close(fds[1]);
-        return err(LeafErrorKind::spawn_failed, "exec " + args[0] + ": " + strerror(exec_errno));
+        return err(GuestErrorKind::spawn_failed, "exec " + args[0] + ": " + strerror(exec_errno));
     }
     setpgid(pid, pid);  // also set by the child; whichever runs first wins
-    g_leaf_pgid.store(pid);
+    g_guest_pgid.store(pid);
     if (g_stop.load()) kill(-pid, SIGKILL);  // a signal between the check and the store
     close(fds[1]);
 
     fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK);
     std::string captured;
-    int out_fd = fds[0];  // -1 once the leaf closed its output
+    int out_fd = fds[0];  // -1 once the guest closed its output
     auto drain = [&] {
         char buf[4096];
         while (out_fd >= 0) {
@@ -280,7 +280,7 @@ std::expected<Stream256, LeafError> ExternalCommandLeafExecutor::run(const LeafJ
     if (pidfd >= 0) close(pidfd);
     int status = 0;
     // Unreaped, the group id stays ours until no handler holds it.
-    g_leaf_pgid.exchange(0);
+    g_guest_pgid.exchange(0);
     while (g_killing.load() != 0) sched_yield();
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     close(fds[0]);
@@ -288,39 +288,39 @@ std::expected<Stream256, LeafError> ExternalCommandLeafExecutor::run(const LeafJ
     auto drop = [&] { std::filesystem::remove(tmp, ec); };
     if (g_stop.load() || cancelled) {
         drop();
-        return err(LeafErrorKind::interrupted, "driver interrupted; leaf executor killed", std::move(captured));
+        return err(GuestErrorKind::interrupted, "driver interrupted; guest executor killed", std::move(captured));
     }
     if (wait_errno != 0) {
         drop();
-        return err(LeafErrorKind::io_failed, std::string("waiting for the leaf failed: ") + strerror(wait_errno), std::move(captured));
+        return err(GuestErrorKind::io_failed, std::string("waiting for the guest failed: ") + strerror(wait_errno), std::move(captured));
     }
     if (timed_out) {
         drop();
-        return err(LeafErrorKind::timeout, "leaf executor exceeded " + std::to_string(opt_.timeout.count()) + " s",
+        return err(GuestErrorKind::timeout, "guest executor exceeded " + std::to_string(opt_.timeout.count()) + " s",
                    std::move(captured));
     }
     if (WIFSIGNALED(status)) {
         drop();
-        return err(LeafErrorKind::exit_nonzero, "leaf executor killed by signal " + std::to_string(WTERMSIG(status)),
+        return err(GuestErrorKind::exit_nonzero, "guest executor killed by signal " + std::to_string(WTERMSIG(status)),
                    std::move(captured), 128 + WTERMSIG(status));
     }
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         drop();
         const int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-        return err(LeafErrorKind::exit_nonzero, "leaf executor exit code " + std::to_string(code), std::move(captured),
+        return err(GuestErrorKind::exit_nonzero, "guest executor exit code " + std::to_string(code), std::move(captured),
                    code);
     }
 
-    if (opt_.leaf_tag != "fake" && captured.find(kFakeBanner) != std::string::npos) {
+    if (opt_.guest_tag != "fake" && captured.find(kFakeBanner) != std::string::npos) {
         drop();
-        return err(LeafErrorKind::fake_untagged, "leaf output carries the fake-leaf banner but the leaf tag is not fake",
+        return err(GuestErrorKind::fake_untagged, "guest output carries the fake-guest banner but the guest tag is not fake",
                    std::move(captured));
     }
     const auto size = std::filesystem::file_size(tmp, ec);
-    if (ec) return err(LeafErrorKind::no_output, "no output file " + tmp.string(), std::move(captured));
+    if (ec) return err(GuestErrorKind::no_output, "no output file " + tmp.string(), std::move(captured));
     if (size != kStreamBytes) {
         drop();
-        return err(LeafErrorKind::wrong_size, "output is " + std::to_string(size) + " bytes, want 256",
+        return err(GuestErrorKind::wrong_size, "output is " + std::to_string(size) + " bytes, want 256",
                    std::move(captured));
     }
     std::vector<uint8_t> data(kStreamBytes);
@@ -329,16 +329,16 @@ std::expected<Stream256, LeafError> ExternalCommandLeafExecutor::run(const LeafJ
         in.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size()));
         if (!in || in.gcount() != static_cast<std::streamsize>(kStreamBytes)) {
             drop();
-            return err(LeafErrorKind::wrong_size, "short read of output", std::move(captured));
+            return err(GuestErrorKind::wrong_size, "short read of output", std::move(captured));
         }
     }
     if (std::all_of(data.begin(), data.end(), [](uint8_t b) { return b == 0; })) {
         drop();
-        return err(LeafErrorKind::all_zero, "output stream is all zero", std::move(captured));
+        return err(GuestErrorKind::all_zero, "output stream is all zero", std::move(captured));
     }
     if (auto d = decode(data, job.chain_id); !d) {
         drop();
-        return err(LeafErrorKind::decode_failed, "decode: " + std::string(to_string(d.error())), std::move(captured));
+        return err(GuestErrorKind::decode_failed, "decode: " + std::string(to_string(d.error())), std::move(captured));
     }
     Stream s;
     std::copy(data.begin(), data.end(), s.begin());
@@ -351,7 +351,7 @@ std::expected<Stream256, LeafError> ExternalCommandLeafExecutor::run(const LeafJ
     std::filesystem::rename(tmp, job.out, ec);
     if (ec) {
         drop();
-        return err(LeafErrorKind::io_failed, "cannot move output to " + job.out.string() + ": " + ec.message(),
+        return err(GuestErrorKind::io_failed, "cannot move output to " + job.out.string() + ": " + ec.message(),
                    std::move(captured));
     }
     const std::filesystem::path dir = job.out.has_parent_path() ? job.out.parent_path() : std::filesystem::path(".");

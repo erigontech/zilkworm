@@ -100,7 +100,7 @@ WitnessResult<BlockWitness> NodeWitnessSource::fetch(uint64_t number) {
     if (j.is_discarded() || !j.is_object()) return witness_fail(WitnessErrorKind::bad_json, at + ": not a JSON object");
     if (j.contains("error")) return witness_fail(WitnessErrorKind::rpc_error, at + ": RPC error: " + j["error"].dump());
     if (!j.contains("result") || j["result"].is_null())
-        return witness_fail(WitnessErrorKind::null_result, at + ": block " + std::to_string(number) + " is not retained by the node (outside its witness window or not imported); no fallback to Erigon");
+        return witness_fail(WitnessErrorKind::null_result, at + ": block " + std::to_string(number) + " is not retained by the node (outside its witness window or not imported); no fallback");
     const json& r = j["result"];
     if (!r.is_object() || !r.contains("witness") || !r["witness"].is_string() || !r.contains("block") || !r["block"].is_number_unsigned() ||
         !r.contains("bytes") || !r["bytes"].is_number_unsigned())

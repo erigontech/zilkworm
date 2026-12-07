@@ -5,7 +5,7 @@
 # Tests gpu_preflight.sh with stub tools.
 set -euo pipefail
 
-[ $# -ge 1 ] || { echo "usage: $0 WORKDIR [LEAF_ELF]   (WORKDIR/stub is wiped and refilled)" >&2; exit 2; }
+[ $# -ge 1 ] || { echo "usage: $0 WORKDIR [GUEST_ELF]   (WORKDIR/stub is wiped and refilled)" >&2; exit 2; }
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFLIGHT="$HERE/../gpu_preflight.sh"
 W="$1"
@@ -33,7 +33,7 @@ mkdir -p "$BIN/build/proofman-starks-lib-c-0"
 HOST_OUT="$BIN/build/proofman-starks-lib-c-0/output"
 echo "cargo:warning=[BUILD INFO] STARKS compiled with GPU support" > "$HOST_OUT"
 cp "$BIN/ziskemu" "$W/stub/build/rollup/driver/z6m_rollup"
-printf 'not the leaf' > "$W/stub/wrong.elf"
+printf 'not the guest' > "$W/stub/wrong.elf"
 
 # blake3 1.4.0-alpha rootC, stored as 4 u64 LE limbs.
 VK="$ZH/provingKey/zisk/vadcop_final/vadcop_final.verkey.bin"
@@ -75,7 +75,7 @@ for r in GPU Driver "ZisK GPU" "CUDA toolkit" "Proving key" "Key rootC" "Const t
   cargo-zisk cargo-zisk-dev ziskemu z6m_prover_zisk "Host GPU build" z6m_rollup "Anvil port"; do
   expect PASS "$r"
 done
-[ -n "$ELF" ] && expect PASS "Leaf ELF"
+[ -n "$ELF" ] && expect PASS "Guest ELF"
 if [ -n "$ELF" ]; then
   check grep -q "WARN, 0 FAIL" <<<"$OUT"
   check test "$RC" -eq 0
@@ -96,7 +96,7 @@ expect FAIL Driver; expect FAIL "CUDA toolkit"; expect FAIL cargo-zisk; check te
 
 CASE="wrong ELF"
 run_pf --elf "$W/stub/wrong.elf"
-expect FAIL "Leaf ELF"
+expect FAIL "Guest ELF"
 
 CASE="CPU host build"
 echo "cargo:warning=[BUILD INFO] STARKS compiled with CPU-only support (CUDA not detected)" > "$HOST_OUT"

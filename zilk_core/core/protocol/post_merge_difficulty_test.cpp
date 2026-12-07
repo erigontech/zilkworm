@@ -159,18 +159,8 @@ TEST_CASE("a child of a proof-of-stake parent with a non-zero difficulty is reje
     CHECK(validate_header(kMainnetConfig, before_shanghai, 1, 17'000'000, 0) == ValidationResult::kPoWBlockAfterMerge);
 }
 
-#ifdef Z6M_POST_MERGE_ONLY
-TEST_CASE("without the pre-merge rules every non-zero difficulty is rejected", "[merge_rule_set]") {
-    const uint64_t mainnet_shanghai{*kMainnetConfig.shanghai_time};
-    CHECK(validate_header(kMainnetConfig, mainnet_shanghai - 1, 0, 18'000'000) == ValidationResult::kOk);
-    CHECK(validate_header(kMainnetConfig, mainnet_shanghai - 1, 1, 18'000'000) == ValidationResult::kPoWBlockAfterMerge);
-    CHECK(validate_header(kMainnetConfig, mainnet_shanghai - 1, 1, 13'000'000) == ValidationResult::kPoWBlockAfterMerge);
-    CHECK(validate_header(test::kLondonConfig, 1000, 0x20000) == ValidationResult::kPoWBlockAfterMerge);
-}
-#else
 TEST_CASE("a pre-merge header keeps its difficulty", "[merge_rule_set]") {
     CHECK(validate_header(test::kLondonConfig, 1000, 0x20000) == ValidationResult::kOk);
 }
-#endif
 
 }  // namespace silkworm::protocol

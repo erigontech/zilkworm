@@ -4,6 +4,7 @@
 """The supervisor against fake processes: blocked start, crash restart, Airbender yield, clean stop."""
 import json
 import os
+import shutil
 import signal
 import socket
 import stat
@@ -146,6 +147,30 @@ class SupervisorTest(unittest.TestCase):
             json.dump({"provenLag": 1}, f)
         self.wait_for(lambda s: s["procs"]["airbender-feed"]["state"] == "running", 60)
         self.stop()
+
+
+class ImageLayoutTest(unittest.TestCase):
+    def test_live_loop_starts_from_the_image_source_layout(self):
+        repo = os.path.dirname(os.path.dirname(HERE))
+        prefix = "/opt/z6m/src/"
+        with open(os.path.join(repo, "docker", "z6m.Dockerfile")) as f, tempfile.TemporaryDirectory(prefix="z6m-img-") as d:
+            for line in f:
+                words = line.split()
+                if not words or words[0] != "COPY" or not words[-1].startswith(prefix):
+                    continue
+                srcs = [w for w in words[1:-1] if not w.startswith("--")]
+                dst = os.path.join(d, words[-1][len(prefix):])
+                for src in srcs:
+                    src = os.path.join(repo, src)
+                    if os.path.isdir(src):
+                        shutil.copytree(src, dst, dirs_exist_ok=True)
+                    else:
+                        into_dir = words[-1].endswith("/") or len(srcs) > 1
+                        os.makedirs(dst if into_dir else os.path.dirname(dst), exist_ok=True)
+                        shutil.copy(src, dst)
+            r = subprocess.run([sys.executable, "-I", os.path.join(d, "rollup", "live", "z6m_live.py"), "--help"],
+                               capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr[-400:])
 
 
 if __name__ == "__main__":

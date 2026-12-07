@@ -65,8 +65,8 @@ class FakeChain:
         self.call_tags = []
         sel = lambda s: "0x" + ethtx.selector(s).hex()  # noqa: E731
         self.sel = {sel(s): s for s in ("poster()", "proofSystem()", "terminalNumber()", "terminalHash()",
-                                         "terminalStateRoot()", "chainId()", "verifier()", "leafProgramVK()",
-                                         "leafRootC()", "recurserVK()")}
+                                         "terminalStateRoot()", "chainId()", "verifier()", "programVK()",
+                                         "rootC()", "recurserVK()")}
 
     def eth_call(self, tx, _tag):
         self.call_tags.append(_tag)
@@ -74,7 +74,7 @@ class FakeChain:
         return {"poster()": word(self.poster[2:]), "proofSystem()": "0x" + self.proof_system.ljust(32, b"\0").hex(),
                 "terminalNumber()": word(self.terminal[0]), "terminalHash()": self.terminal[1],
                 "terminalStateRoot()": self.terminal[2], "chainId()": word(self.source_chain),
-                "verifier()": word("ad" * 20), "leafProgramVK()": self.keys[0], "leafRootC()": self.keys[1],
+                "verifier()": word("ad" * 20), "programVK()": self.keys[0], "rootC()": self.keys[1],
                 "recurserVK()": self.keys[2]}[s]
 
     def handle(self, method, params):
@@ -532,13 +532,13 @@ class PosterTest(SignerBase):
 
 
 class LoopSettleTest(SignerBase):
-    KEYS = {"leafProgramVK": "0x" + "01" * 32, "leafRootC": "0x" + "02" * 32, "recurserVK": "0x" + "03" * 32}
+    KEYS = {"programVK": "0x" + "01" * 32, "rootC": "0x" + "02" * 32, "recurserVK": "0x" + "03" * 32}
 
     def argv(self, *extra):
         keys = self.dir / "keys.json"
         keys.write_text(json.dumps(self.KEYS))
-        elf = self.dir / "leaf.elf"
-        elf.write_bytes(b"leaf")
+        elf = self.dir / "guest.elf"
+        elf.write_bytes(b"block")
         return ["--run-dir", str(self.dir / "run"), "--chain", "gnosis", "--chain-id", "100", "--witness-source", "dir",
                 "--witness-dir", str(self.dir), "--dir-from", "5", "--backend", "zisk", "--elf", str(elf),
                 "--keys-json", str(keys), "--zisk-cli", "/z/c", "--zisk-dev-cli", "/z/d", "--zisk-host", "/z/h",

@@ -82,7 +82,7 @@ class SettlePoster:
         return {"chainId": int(self.call("chainId()"), 16), "poster": "0x" + self.call("poster()")[-40:].lower(),
                 "verifier": "0x" + self.call("verifier()")[-40:].lower(),
                 "proofSystem": ethtx.hexb(self.call("proofSystem()")).rstrip(b"\0").decode("ascii", "replace"),
-                "leafProgramVK": word("leafProgramVK()"), "leafRootC": word("leafRootC()"), "recurserVK": word("recurserVK()")}
+                "programVK": word("programVK()"), "rootC": word("rootC()"), "recurserVK": word("recurserVK()")}
 
     def address(self):
         if self._address is None:

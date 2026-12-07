@@ -256,8 +256,8 @@ class Supervisor:
         elf = os.path.join(OPT, "guest/zisk/z6m_guest.elf")
         live = {"run_dir": lp["run_dir"], "chain": "gnosis", "chain_id": 100, "witness_source": "dump",
                 "dump_dir": c["node"]["witness_dump_dir"], "node_url": "http://%s" % c["node"]["diff"],
-                "driver": "/opt/z6m/bin/z6m_rollup", "leaf_cmd": os.path.join(OPT, "src/rollup/leaf/z6m_zisk_leaf.sh"),
-                "elf": elf, "elf_sha256": os.environ.get("Z6M_GUEST_SHA256", ""), "leaf_elf": elf,
+                "driver": "/opt/z6m/bin/z6m_rollup", "guest_cmd": os.path.join(OPT, "src/rollup/guest/z6m_zisk_guest.sh"),
+                "elf": elf, "elf_sha256": os.environ.get("Z6M_GUEST_SHA256", ""), "guest_elf": elf,
                 "ziskemu": "ziskemu", "backend": "zisk", "keys_json": os.path.join(OPT, "guest/zisk/keys.json"),
                 "zisk_host": "z6m_prover_zisk", "prover_url": "http://%s" % c["provers"]["zisk"]["listen"],
                 "prover": "zisk", "range_job": True, "range_size": lp["range_size"], "settle_depth": lp["settle_depth"],

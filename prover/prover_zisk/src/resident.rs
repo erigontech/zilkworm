@@ -12,17 +12,10 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum SetupVk {
-    File(PathBuf),
-    Limbs([u64; 4]),
-}
-
-#[derive(Debug, PartialEq, Eq)]
 pub enum Job {
-    Leaf {
+    Block {
         input: PathBuf,
         out: PathBuf,
-        elf: Option<PathBuf>,
     },
     Fold {
         a: PathBuf,
@@ -32,11 +25,6 @@ pub enum Job {
     Wrap {
         input: PathBuf,
         out: PathBuf,
-    },
-    Verify {
-        proof: PathBuf,
-        setup_vk: Option<SetupVk>,
-        pilfflonk_vk: Option<PathBuf>,
     },
 }
 
@@ -53,14 +41,7 @@ fn path(j: &Value, key: &str) -> Result<PathBuf> {
     }
 }
 
-fn opt_path(j: &Value, key: &str) -> Result<Option<PathBuf>> {
-    match j.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(_) => path(j, key).map(Some),
-    }
-}
-
-/// Ops: leaf{input,out,elf?}, fold{a,b,out}, wrap{in,out}, verify{proof,setupVk,pilfflonkVk}.
+/// Ops: block{input,out}, fold{a,b,out}, wrap{in,out}.
 pub fn parse_job(line: &str) -> Result<Job> {
     let j: Value = serde_json::from_str(line).map_err(|e| eyre!("job is not JSON: {e}"))?;
     if !j.is_object() {
@@ -71,10 +52,9 @@ pub fn parse_job(line: &str) -> Result<Job> {
         .and_then(Value::as_str)
         .ok_or_else(|| eyre!("job lacks \"op\""))?;
     let allowed: &[&str] = match op {
-        "leaf" => &["op", "input", "out", "elf"],
+        "block" => &["op", "input", "out"],
         "fold" => &["op", "a", "b", "out"],
         "wrap" => &["op", "in", "out"],
-        "verify" => &["op", "proof", "setupVk", "pilfflonkVk"],
         _ => bail!("unknown op {op:?}"),
     };
     if let Some(k) = j
@@ -86,41 +66,19 @@ pub fn parse_job(line: &str) -> Result<Job> {
         bail!("unknown field {k:?} for op {op}");
     }
     Ok(match op {
-        "leaf" => Job::Leaf {
+        "block" => Job::Block {
             input: path(&j, "input")?,
             out: path(&j, "out")?,
-            elf: opt_path(&j, "elf")?,
         },
         "fold" => Job::Fold {
             a: path(&j, "a")?,
             b: path(&j, "b")?,
             out: path(&j, "out")?,
         },
-        "wrap" => Job::Wrap {
+        _ => Job::Wrap {
             input: path(&j, "in")?,
             out: path(&j, "out")?,
         },
-        _ => {
-            let setup_vk = match j.get("setupVk") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(s)) if !s.is_empty() => Some(SetupVk::File(PathBuf::from(s))),
-                Some(Value::Array(a)) => {
-                    let l: Vec<u64> = a.iter().filter_map(Value::as_u64).collect();
-                    let l: [u64; 4] = l
-                        .try_into()
-                        .ok()
-                        .filter(|_| a.len() == 4)
-                        .ok_or_else(|| eyre!("setupVk array must hold 4 u64"))?;
-                    Some(SetupVk::Limbs(l))
-                }
-                Some(_) => bail!("setupVk must be null, a path or 4 u64"),
-            };
-            Job::Verify {
-                proof: path(&j, "proof")?,
-                setup_vk,
-                pilfflonk_vk: opt_path(&j, "pilfflonkVk")?,
-            }
-        }
     })
 }
 
@@ -245,19 +203,10 @@ mod tests {
     #[test]
     fn parses_every_op() {
         assert_eq!(
-            parse_job(r#"{"op":"leaf","input":"i.bin","out":"o.proof"}"#).unwrap(),
-            Job::Leaf {
+            parse_job(r#"{"op":"block","input":"i.bin","out":"o.proof"}"#).unwrap(),
+            Job::Block {
                 input: "i.bin".into(),
-                out: "o.proof".into(),
-                elf: None
-            }
-        );
-        assert_eq!(
-            parse_job(r#"{"op":"leaf","input":"i","out":"o","elf":"eez.elf"}"#).unwrap(),
-            Job::Leaf {
-                input: "i".into(),
-                out: "o".into(),
-                elf: Some("eez.elf".into())
+                out: "o.proof".into()
             }
         );
         assert_eq!(
@@ -275,32 +224,6 @@ mod tests {
                 out: "s".into()
             }
         );
-        assert_eq!(
-            parse_job(r#"{"op":"verify","proof":"p","setupVk":null,"pilfflonkVk":null}"#).unwrap(),
-            Job::Verify {
-                proof: "p".into(),
-                setup_vk: None,
-                pilfflonk_vk: None
-            }
-        );
-        assert_eq!(
-            parse_job(r#"{"op":"verify","proof":"p","setupVk":"r.json","pilfflonkVk":"k.json"}"#)
-                .unwrap(),
-            Job::Verify {
-                proof: "p".into(),
-                setup_vk: Some(SetupVk::File("r.json".into())),
-                pilfflonk_vk: Some("k.json".into())
-            }
-        );
-        assert_eq!(
-            parse_job(r#"{"op":"verify","proof":"p","setupVk":[1,2,3,18446744073709551615]}"#)
-                .unwrap(),
-            Job::Verify {
-                proof: "p".into(),
-                setup_vk: Some(SetupVk::Limbs([1, 2, 3, u64::MAX])),
-                pilfflonk_vk: None
-            }
-        );
     }
 
     #[test]
@@ -310,24 +233,15 @@ mod tests {
             ("[1]", "not a JSON object"),
             (r#"{"input":"i"}"#, "lacks \"op\""),
             (r#"{"op":"prove"}"#, "unknown op"),
-            (r#"{"op":"leaf","input":"i"}"#, "\"out\""),
-            (r#"{"op":"leaf","input":"","out":"o"}"#, "\"input\""),
+            (r#"{"op":"block","input":"i"}"#, "\"out\""),
+            (r#"{"op":"block","input":"","out":"o"}"#, "\"input\""),
             (
-                r#"{"op":"leaf","input":"i","out":"o","gpu":1}"#,
+                r#"{"op":"block","input":"i","out":"o","gpu":1}"#,
                 "unknown field",
             ),
             (r#"{"op":"wrap","input":"p","out":"s"}"#, "unknown field"),
-            (r#"{"op":"leaf","input":"i","out":"o","elf":""}"#, "\"elf\""),
-            (r#"{"op":"verify","proof":"p","setupVk":[1,2,3]}"#, "4 u64"),
-            (
-                r#"{"op":"verify","proof":"p","setupVk":[1,2,3,-4]}"#,
-                "4 u64",
-            ),
-            (r#"{"op":"verify","proof":"p","setupVk":7}"#, "setupVk"),
-            (
-                r#"{"op":"verify","proof":"p","pilfflonkVk":3}"#,
-                "pilfflonkVk",
-            ),
+            (r#"{"op":"block","input":"i","out":"o","elf":"x"}"#, "unknown field"),
+            (r#"{"op":"verify","proof":"p"}"#, "unknown op"),
         ] {
             let e = parse_job(line).unwrap_err().to_string();
             assert!(e.contains(want), "{line}: {e}");
@@ -337,7 +251,7 @@ mod tests {
     #[test]
     fn serve_replies_per_line_and_continues() {
         let input = concat!(
-            "{\"op\":\"leaf\",\"input\":\"i\",\"out\":\"o\"}\n",
+            "{\"op\":\"block\",\"input\":\"i\",\"out\":\"o\"}\n",
             "\n",
             "garbage\n",
             "{\"op\":\"wrap\",\"in\":\"p\",\"out\":\"s\"}\n",
@@ -348,7 +262,7 @@ mod tests {
         serve(input.as_bytes(), &mut out, |job| {
             seen.push(format!("{job:?}"));
             match job {
-                Job::Leaf { .. } => Ok(Done {
+                Job::Block { .. } => Ok(Done {
                     prove_ms: Some(7),
                     steps: Some(14),
                 }),
@@ -384,7 +298,7 @@ mod tests {
     fn long_and_non_utf8_lines_do_not_stop_the_loop() {
         let mut input = vec![b'x'; MAX_LINE + 10];
         input.push(b'\n');
-        input.extend_from_slice(b"{\"op\":\"leaf\",\"input\":\"i\xff\",\"out\":\"o\"}\n");
+        input.extend_from_slice(b"{\"op\":\"block\",\"input\":\"i\xff\",\"out\":\"o\"}\n");
         input.extend_from_slice(b"{\"op\":\"wrap\",\"in\":\"p\",\"out\":\"s\"}\n");
         let mut out = Vec::new();
         let mut seen = Vec::new();

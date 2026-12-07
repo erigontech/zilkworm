@@ -7,31 +7,24 @@
 #include <fstream>
 #include <iterator>
 
-#include <evmone_precompiles/sha256.hpp>
 #include <nlohmann/json.hpp>
 
 #include "circom_witness.hpp"
+#include "file_util.hpp"
 
 namespace zilk::rollup {
 namespace {
 
 namespace fs = std::filesystem;
 
-constexpr std::string_view kLeafTag = "GNL3-MOCK-LEAF-V1";
+constexpr std::string_view kBlockTag = "GNL3-MOCK-LEAF-V1";
 constexpr std::string_view kFoldTag = "GNL3-MOCK-FOLD-V1";
-
-Bytes32 sha256_of(std::span<const uint8_t> in) {
-    Bytes32 h;
-    evmone::crypto::sha256(reinterpret_cast<std::byte*>(h.data()), reinterpret_cast<const std::byte*>(in.data()),
-                           in.size());
-    return h;
-}
 
 // Label blob: tag padded to 32 bytes, then sha256 of the publics.
 std::vector<uint8_t> label_blob(std::string_view tag, const Stream& publics) {
     std::vector<uint8_t> b(64, 0);
     std::memcpy(b.data(), tag.data(), tag.size());
-    const Bytes32 h = sha256_of(publics);
+    const Bytes32 h = sha256_of(std::string_view(reinterpret_cast<const char*>(publics.data()), publics.size()));
     std::copy(h.begin(), h.end(), b.begin() + 32);
     return b;
 }
@@ -42,36 +35,30 @@ std::vector<uint8_t> proof_blob(const ProofWords& words) {
     return b;
 }
 
-Result<std::vector<uint8_t>> read_file(const fs::path& p) {
-    std::ifstream in(p, std::ios::binary);
-    if (!in) return fail("cannot read " + p.string());
-    return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-}
-
 class MockBackend final : public ProofBackend {
 public:
     explicit MockBackend(BackendConfig c) : cfg_(std::move(c)) {}
 
     std::string_view id() const override { return "mock"; }
 
-    Result<ProofArtifact> prove_leaf(const LeafInput& in) override {
+    Result<ProofArtifact> prove_block(const BlockInput& in) override {
         const auto t0 = std::chrono::steady_clock::now();
         if (in.slots_file.empty())
-            return fail("mock backend proves leaves from a slots file only; ELF + input proving is --backend zisk");
+            return fail("mock backend proves block proofs from a slots file only; ELF + input proving is --backend zisk");
         auto stream = read_slots_file(in.slots_file);
         if (!stream) return std::unexpected(stream.error());
         auto range = decode(*stream, cfg_.chain_id);
-        if (!range) return fail("leaf publics rejected: " + std::string(to_string(range.error())));
+        if (!range) return fail("block proof publics rejected: " + std::string(to_string(range.error())));
         if (in.block_number != 0 && in.block_number != range->terminal.number)
             return fail("block number does not match the slots' terminalNumber");
         ProofArtifact a;
         a.backend = "mock";
-        a.kind = ArtifactKind::leaf;
+        a.kind = ArtifactKind::block;
         a.publics = *stream;
-        a.program_vk = cfg_.leaf_program_vk;
+        a.program_vk = cfg_.program_vk;
         a.root_c = cfg_.root_c;
         a.is_aggregate = false;
-        if (auto r = write_blob(a, label_blob(kLeafTag, a.publics), *range, t0); !r) return std::unexpected(r.error());
+        if (auto r = write_blob(a, label_blob(kBlockTag, a.publics), *range, t0); !r) return std::unexpected(r.error());
         return a;
     }
 
@@ -125,16 +112,16 @@ public:
     Result<void> verify(const ProofArtifact& a) override {
         if (a.backend != "mock") return fail("artifact belongs to backend '" + a.backend + "'");
         if (auto r = artifact_range(a, cfg_.chain_id); !r) return std::unexpected(r.error());
-        const Bytes32& want_vk = a.is_aggregate ? cfg_.recurser_vk : cfg_.leaf_program_vk;
+        const Bytes32& want_vk = a.is_aggregate ? cfg_.recurser_vk : cfg_.program_vk;
         const Bytes32& want_root = a.is_aggregate ? cfg_.recurser_vk : cfg_.root_c;
         if (a.program_vk != want_vk || a.root_c != want_root) return fail("artifact keys differ from the configured keys");
-        if (a.kind == ArtifactKind::leaf && a.is_aggregate) return fail("a leaf cannot be an aggregate");
+        if (a.kind == ArtifactKind::block && a.is_aggregate) return fail("a block proof cannot be an aggregate");
         if (a.kind == ArtifactKind::fold && !a.is_aggregate) return fail("a fold must be an aggregate");
         auto blob = read_file(a.blob);
         if (!blob) return std::unexpected(blob.error());
         std::vector<uint8_t> want;
         switch (a.kind) {
-            case ArtifactKind::leaf: want = label_blob(kLeafTag, a.publics); break;
+            case ArtifactKind::block: want = label_blob(kBlockTag, a.publics); break;
             case ArtifactKind::fold: want = label_blob(kFoldTag, a.publics); break;
             case ArtifactKind::wrapped: {
                 if (a.wrapper_id != "mock") return fail("unknown wrapper id '" + a.wrapper_id + "'");
@@ -142,7 +129,7 @@ public:
                 break;
             }
         }
-        if (*blob != want) return fail("mock proof does not match the publics and keys");
+        if (*blob != std::string(want.begin(), want.end())) return fail("mock proof does not match the publics and keys");
         return {};
     }
 
@@ -176,7 +163,7 @@ Result<std::unique_ptr<ProofBackend>> make_mock_backend(const BackendConfig& con
 Result<Stream> read_slots_file(const fs::path& file) {
     auto raw = read_file(file);
     if (!raw) return std::unexpected(raw.error());
-    std::string text(raw->begin(), raw->end());
+    std::string text = std::move(*raw);
     const auto first = text.find_first_not_of(" \t\r\n");
     if (first == std::string::npos) return fail("empty slots file " + file.string());
     if (text[first] == '[') {

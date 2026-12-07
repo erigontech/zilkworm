@@ -19,15 +19,13 @@ from indexer import GRACE_S, connect, decode_publics  # noqa: E402
 CSP = ("default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; "
        "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 PAGES = re.compile(r"^/(|provers|prover/[A-Za-z0-9._-]+|settlement|eez|incidents|method|block/\d+)$")
-EXEC_BASIS = "emulator execution time: the driver's leaf job for the block, the guest run in ziskemu; not proving time"
+EXEC_BASIS = "emulator execution time: the driver's block job for the block, the guest run in ziskemu; not proving time"
 WALL_BASIS = "block job wall time from the loop event (witness fetch, emulator run, overhead)"
 PROVING_BASIS = "proving time reported by the prover for real proofs (self-reported)"
 SETTLE_LABEL = "anvil-local, chain 31337: a local test chain on this machine, not Gnosis"
 HIST_EDGES = [0, 500, 1000, 1500, 2000, 2500, 3000, 4000, 5000, 7500, 10000, 15000, 20000]
 SEG = "EXISTS (SELECT 1 FROM segment g WHERE g.prover_id=? AND {c} BETWEEN g.first_block AND coalesce(g.last_block, 1<<62))"
 ANY_SEG = "EXISTS (SELECT 1 FROM segment g WHERE {c} BETWEEN g.first_block AND coalesce(g.last_block, 1<<62))"
-UI_DIR = os.path.join(os.path.dirname(HERE), "tools", "dashboard", "ui")
-UI_TYPES = {"css": "text/css; charset=utf-8", "js": "text/javascript; charset=utf-8"}
 SERIES_COLS = ["block", "mock", "proving_ms", "exec_ms", "steps", "first", "last", "proof_prove_ms", "proven_at", "block_ts", "check", "gas"]
 SHARE_BASIS = "per-block share: the span proof time divided by the blocks it covers; the proof itself was one run over the whole span"
 
@@ -443,7 +441,7 @@ class Api:
             ["Verification", "Mock proofs get no cryptographic verification and are never shown as verified. For real proofs the verifier result the prover's event carries (`verified`) is shown as 'verified by prover' or 'prover verify FAILED' (an incident): it is self-reported, run on the prover's machine. gno-proofs runs no verifier itself yet; verify_proof in gnoproofs/indexer.py is the place to call one."],
             ["Airbender fields", "One event per block: `event` proof or skipped (skipped blocks get no proof and count as missed once past the grace period), `cycles` (shown where ZisK rows show emulator steps; the two units are not comparable), `timings.proveMs` (real GPU proving time), `timings.totalMs` (shown as wall time), queue, preflight and verify times, `proofBytes`, `gpu`, `verified`, `real`. Airbender publishes no public values in its events, so its rows compare the claimed block hash with Erigon."],
             ["Coverage", f"Per prover. Tracked window: from the first block that prover proved to the Erigon head. A block counts once it is {GRACE_S} s older than its header timestamp. Covered: a proof for the canonical hash whose public values check is not MISMATCH. Missed: no such proof. Coverage = covered / counted blocks (1 h, 24 h, all)."],
-            ["Latency", "Separate measures, never mixed. Emulator execution time: durationMs of the driver's leaf job for that block (stores/tip/events.jsonl, kind leaf), the guest run in ziskemu, not proving time. Block job wall time: the loop's block event durationMs (witness fetch, emulator run, overhead). Proving time: the event's proveMs on real proofs, self-reported by the prover; 'not available' until real proofs arrive. Shares inside 2 s and 5 s are over proofs for canonical blocks."],
+            ["Latency", "Separate measures, never mixed. Emulator execution time: durationMs of the driver's block job for that block (stores/tip/events.jsonl, kind block), the guest run in ziskemu, not proving time. Block job wall time: the loop's block event durationMs (witness fetch, emulator run, overhead). Proving time: the event's proveMs on real proofs, self-reported by the prover; 'not available' until real proofs arrive. Shares inside 2 s and 5 s are over proofs for canonical blocks."],
             ["Block to proof", "Proof event time minus the block header timestamp (1 s resolution). Includes waiting for the block, witness fetch and the run."],
             ["Milliseconds per million gas", "Emulator exec_ms / (gas_used / 1e6) per block; zero-gas blocks excluded. 'aggregate' is total exec_ms over total Mgas."],
             ["Ranges and settlement", "Ranges fold block proofs and wrap them to one proof submitted to a GnosisRangeVerifier. The mock loop does this on a local anvil (chain 31337), a test chain on this machine; the real ZisK runs did it on their own local anvil (event data only) and two ranges on Sepolia. The settled terminal hash and state root are compared with Erigon. Range public values are compared with Erigon like block proofs. Provers without aggregation have no ranges."],
@@ -552,13 +550,6 @@ def make_handler(cfg, api):
                             return self.deny(404)
                         return self.send(json.dumps(res).encode(), "application/json")
                 return self.deny(404)
-            m = re.match(r"^/ui/([a-z0-9_-]+)\.(css|js)$", u.path)
-            if m:
-                try:
-                    with open(os.path.join(UI_DIR, m.group(1) + "." + m.group(2)), "rb") as f:
-                        return self.send(f.read(), UI_TYPES[m.group(2)])
-                except OSError:
-                    return self.deny(404)
             if PAGES.match(u.path):
                 host = host_of(self.headers.get("Host"))
                 m = re.match(r"^/block/(\d+)$", u.path)

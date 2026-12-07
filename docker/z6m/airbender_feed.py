@@ -101,9 +101,9 @@ def main():
             if elf_sha is None:
                 _, h = call("GET", a.server + "/v1/health", timeout=10)
                 p = [x for x in (h or {}).get("provers", []) if x.get("name") == "airbender"]
-                elf_sha = p[0]["leafElfSha256"] if p and p[0].get("leafElfSha256") else None
+                elf_sha = p[0]["guestElfSha256"] if p and p[0].get("guestElfSha256") else None
                 if elf_sha is None:
-                    raise RuntimeError("server lists no airbender prover with leafElfSha256")
+                    raise RuntimeError("server lists no airbender prover with guestElfSha256")
             for n, (jid, hsh, t0) in list(inflight.items()):
                 code, j = call("GET", "%s/v1/jobs/%s?wait=1" % (a.server, jid), timeout=30)
                 state = (j or {}).get("state")
@@ -143,7 +143,7 @@ def main():
                             body = f.read()
                     except OSError:
                         continue
-                    url = "%s/v1/leaf?prover=airbender&chainId=%d&block=%d&elfSha256=%s" % (a.server, a.chain_id, n, elf_sha)
+                    url = "%s/v1/block?prover=airbender&chainId=%d&block=%d&elfSha256=%s" % (a.server, a.chain_id, n, elf_sha)
                     code, j = call("POST", url, body, "application/octet-stream", timeout=120)
                     if code in (200, 202) and j and j.get("jobId"):
                         inflight[n] = (j["jobId"], hsh, time.time())

@@ -22,9 +22,9 @@
 #include <thread>
 #include <vector>
 
-#include <evmone_precompiles/sha256.hpp>
 #include <nlohmann/json.hpp>
 
+#include "file_util.hpp"
 #include "public_values.hpp"
 #include "result.hpp"
 #include "zisk_backend.hpp"
@@ -44,12 +44,6 @@ constexpr const char* kNoPlonk = "PLONK needs a self-built poseidon key; ZisK 1.
 
 // clap exits 2 on a usage error
 constexpr int kUsage = 2;
-
-Bytes32 sha256_of(std::string_view s) {
-    Bytes32 h;
-    evmone::crypto::sha256(reinterpret_cast<std::byte*>(h.data()), reinterpret_cast<const std::byte*>(s.data()), s.size());
-    return h;
-}
 
 const Bytes32& fake_root_c() {
     static const Bytes32 k = sha256_of("z6m-fake-rootc");
@@ -78,20 +72,10 @@ Bytes32 bytes_of(const std::array<uint64_t, 4>& l) {
     return b;
 }
 
-Result<std::string> read_text(const fs::path& p) {
-    std::ifstream in(p, std::ios::binary);
-    if (!in) return fail("cannot read " + p.string());
-    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-}
-
 Result<void> write_text(const fs::path& p, std::string_view text) {
     std::error_code ec;
     if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
-    std::ofstream f(p, std::ios::binary | std::ios::trunc);
-    f.write(text.data(), static_cast<std::streamsize>(text.size()));
-    f.close();
-    if (!f) return fail("cannot write " + p.string());
-    return {};
+    return write_file(p, text);
 }
 
 struct FakeProof {
@@ -118,7 +102,7 @@ bool known_kind(std::string_view k) { return k == "vadcop_final" || k == "recurs
 
 // Parses only; verify_proof checks the seal.
 Result<FakeProof> load_proof(const fs::path& path) {
-    auto text = read_text(path);
+    auto text = read_file(path);
     if (!text) return std::unexpected(text.error());
     std::vector<std::string> lines;
     std::istringstream in(*text);
@@ -285,7 +269,7 @@ fs::path default_output() { return std::to_string(std::time(nullptr)) + "-proof.
 Result<Bytes32> program_vk_of(const fs::path& elf) {
     std::error_code ec;
     if (!fs::is_regular_file(elf, ec)) return fail("ELF file not found: " + elf.string());
-    auto bytes = read_text(elf);
+    auto bytes = read_file(elf);
     if (!bytes) return std::unexpected(bytes.error());
     return sha256_of(*bytes);
 }
@@ -299,7 +283,7 @@ std::string verkey_bin(const Bytes32& key) {
 }
 
 Result<Bytes32> read_setup_vk(const fs::path& p) {
-    auto text = read_text(p);
+    auto text = read_file(p);
     if (!text) return std::unexpected(text.error());
     auto j = nlohmann::json::parse(*text, nullptr, false);
     if (j.is_discarded() || !j.is_array() || j.size() != 4)
@@ -380,7 +364,7 @@ Result<Stream> execute_guest(const fs::path& elf, const fs::path& input, const f
         cleanup();
         return fail("executor " + args[0] + " failed with status " + std::to_string(status));
     }
-    auto bytes = read_text(out);
+    auto bytes = read_file(out);
     cleanup();
     if (!bytes) return fail("executor wrote no output");
     if (bytes->size() < kStreamBytes) return fail("executor output shorter than 256 bytes");
@@ -411,7 +395,7 @@ int cmd_setup(int argc, char** argv) {
         conflicts.emplace_back("aggregation", x);
     if (!relations_ok(*a, conflicts, {{"hints", "asm"}, {"unlock-mapped-memory", "asm"}})) return kUsage;
     if (auto toml = a->get("aggregation")) {
-        auto text = read_text(*toml);
+        auto text = read_file(*toml);
         if (!text) return error("aggregation file not found: " + *toml);
         const std::string id = hex_bare(sha256_of(*text));
         const fs::path dir = zisk_home() / "recurser" / "provingKey" / "recurser" / id;
@@ -643,14 +627,6 @@ int cmd_inspect(int argc, char** argv) {
 
 // Fake of `z6m_prover_zisk resident`: one JSON job per stdin line.
 int cmd_resident(int argc, char** argv) {
-    std::set<std::string> extra;
-    std::vector<char*> kept;
-    for (int i = 0; i < argc; ++i) {
-        if (std::string_view(argv[i]) == "--extra-elf" && i + 1 < argc) extra.insert(argv[++i]);
-        else kept.push_back(argv[i]);
-    }
-    argc = static_cast<int>(kept.size());
-    argv = kept.data();
     auto a = parse("resident",
                    {{0, "elf", true}, {0, "proving-key", true}, {0, "proving-key-snark", true}, {0, "aggregation-toml", true},
                     {0, "gpu", false}, {'v', "verbose", false}},
@@ -692,16 +668,10 @@ int cmd_resident(int argc, char** argv) {
             std::vector<std::string> args = {"cargo-zisk"};
             const std::string op = j["op"];
             auto s = [&](const char* k) { return j.contains(k) && j[k].is_string() ? j[k].get<std::string>() : std::string(); };
-            const std::string pick = s("elf").empty() ? elf : s("elf");
-            if (op == "leaf" && pick != elf && !extra.contains(pick)) why = pick + " is not set up (--elf or --extra-elf)";
-            else if (op == "leaf") args.insert(args.end(), {"prove", "-e", pick, "-i", s("input"), "-o", s("out"), "-y"});
+            if (op == "block") args.insert(args.end(), {"prove", "-e", elf, "-i", s("input"), "-o", s("out"), "-y"});
             else if (op == "fold") args.insert(args.end(), {"aggregate", "-a", toml, "--proof-a", s("a"), "--proof-b", s("b"), "-o", s("out")});
             else if (op == "wrap") args.insert(args.end(), {"wrap", "-p", s("in"), "--pilfflonk", "-o", s("out")});
-            else if (op == "verify") {
-                args.insert(args.end(), {"verify", "-p", s("proof")});
-                if (!s("setupVk").empty()) args.insert(args.end(), {"--setup-vk", s("setupVk")});
-                if (!s("pilfflonkVk").empty()) args.insert(args.end(), {"--pilfflonk-vk", s("pilfflonkVk")});
-            } else if (why.empty()) why = "unknown op '" + op + "'";
+            else why = "unknown op '" + op + "'";
             if (why.empty()) {
                 std::vector<char*> cargv;
                 for (auto& x : args) cargv.push_back(x.data());
@@ -709,7 +679,7 @@ int cmd_resident(int argc, char** argv) {
                 cargv.push_back(nullptr);
                 const std::string cmd = args[1];
                 rc = cmd == "prove" ? cmd_prove(n, cargv.data()) : cmd == "aggregate" ? cmd_aggregate(n, cargv.data())
-                   : cmd == "wrap" ? cmd_wrap(n, cargv.data()) : cmd_verify(n, cargv.data());
+                   : cmd_wrap(n, cargv.data());
                 std::fflush(stdout);
                 if (rc != 0) why = op + " failed (fake rc " + std::to_string(rc) + ")";
             }

@@ -15,12 +15,12 @@
 | Path | Programs | Built from |
 |---|---|---|
 | `/opt/z6m/bin` | `z6m_node`, `z6m_import`, `z6m_export`, `z6m_reconcile`, `z6m_diff` | CMake, `ZILK_HOST_EXEC=ON ZILK_NODE=ON` |
-| `/opt/z6m/bin` | `z6m_rollup`, `z6m_prove_server`, `z6m_rollup_backend`, `mfbd_chain` | CMake, `ZILK_ROLLUP_BACKEND=ON` (guest layout) |
+| `/opt/z6m/bin` | `z6m_rollup`, `z6m_prove_server`, `mfbd_chain` | CMake, `ZILK_ROLLUP_BACKEND=ON` (guest layout) |
 | `/opt/z6m/bin` | `z6m_prover_zisk` (resident mode, `inspect` is the proof inspector) | Cargo, `--features gpu,resident`; `ZISK_BUNDLE=bake` only |
 | `/opt/zisk/bin` | `cargo-zisk`, `cargo-zisk-dev`, `ziskemu`, proofman setup files; `/opt/zisk/home/zisk` (pilfflonk-js) | ZisK `v1.4.0-alpha` (commit `64a1f166`) via `rollup/scripts/install_zisk_gpu.sh`; `ZISK_BUNDLE=bake` only |
 | `/opt/z6m/bin` | `z6m_prover_airbender`; `/opt/z6m/guest/airbender/z6m_guest.{bin,text}`; `/opt/z6m/fsv` | Airbender `bd0d5153`, guest `make z6m_guest USE_HASH_KEY=ON`, fsv checked against `prover/docker/fsv.sha256` |
-| `/opt/z6m/guest/zisk` | `z6m_guest.elf` (sha256 `ef8ae343...74db1f`), `keys.json` | Private release asset, sha256 checked at build |
-| `/opt/z6m/src/rollup` | `live/z6m_live.py`, `settle_signer.py`, `settle_poster.py`, `leaf/z6m_zisk_leaf.sh`, `circuits/aggregations/gnosis.toml` | The tree |
+| `/opt/z6m/guest/zisk` | `z6m_guest.elf` (sha256 `ef8ae343...74db1f`), `keys.json` | Private release asset, sha256 checked at build. The image files (`docker/z6m.Dockerfile`, `docker/z6m/keys-ef8ae343.json`, `z6m-gnosis-image.yml`) pin guest program `ef8ae343` on purpose until the keys of the current guest program are generated |
+| `/opt/z6m/src/rollup` | `live/z6m_live.py`, `settle_signer.py`, `settle_poster.py`, `guest/z6m_zisk_guest.sh`, `circuits/aggregations/gnosis.toml`; `/opt/z6m/src/tools/beacon` (the live loop needs it for canonical hashes) | The tree |
 | `/opt/foundry/bin` | `cast`, `forge`, `anvil` 1.10.1 | Release tarball, sha256 `577ba554...ad06bc` |
 | `/opt/z6m/bin` | `z6m`, `z6m_supervisor.py`, `z6m_health.py`, `z6m-airbender-feed`, `z6m-zisk-keys`, `z6m-zisk-bootstrap`, `z6m-smoke` | `docker/z6m/` |
 
@@ -74,7 +74,7 @@ Every listener binds 127.0.0.1. With `network_mode: host`, Lighthouse reaches th
 |---|---|---|
 | ZisK in the image | `cargo-zisk`, `cargo-zisk-dev`, `ziskemu`, setup files, pilfflonk-js, `z6m_prover_zisk` | None: no ZisK binary, source or crate |
 | First start | Nothing to build | `z6m zisk-bootstrap` (called by `z6m zisk-keys` or the first prover start): clones `github.com/0xPolygonHermez/zisk` at `v1.4.0-alpha`, checks the commit, builds it with `CUDA_ARCHS` of the cards, then builds `z6m_prover_zisk` from the image's copy of this tree against crates.io's `zisk-sdk 1.4.0-alpha` (`Cargo.lock` checksums) |
-| First-start time | 0 | About 2.3 min for ZisK and 1.7 min for the prover on the 32-core GPU box (measured there, `live_proving.md`), plus rustup, crate and git downloads; budget 10 to 20 minutes |
+| First-start time | 0 | Compiling ZisK and then the prover, plus rustup, crate and git downloads; budget 10 to 20 minutes |
 | First-start network | None | GitHub (ZisK, pil2-proofman), crates.io, rustup, npm |
 | Toolchain in the image | Runtime only (plus `g++`, `make` for the recurser setup) | CUDA devel, `nvcc`, xPack GCC 15, clang, protobuf, MPI and GMP headers |
 | Image size | See "Sizes" | See "Sizes" (CUDA devel base 10.8 GB alone) |

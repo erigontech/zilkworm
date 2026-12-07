@@ -4,8 +4,9 @@
 #include <algorithm>
 #include <cstring>
 
-#include <evmone_precompiles/sha256.hpp>
 #include <intx/intx.hpp>
+
+#include "file_util.hpp"
 
 namespace zilk::rollup {
 namespace {
@@ -171,9 +172,7 @@ Bytes32 snark_digest(const Bytes32& program_vk, const VerifierForm& form, const 
     std::copy(program_vk.begin(), program_vk.end(), in.begin());
     std::copy(form.begin(), form.end(), in.begin() + 32);
     std::copy(root_c.begin(), root_c.end(), in.begin() + 32 + kVerifierBytes);
-    Bytes32 h;
-    evmone::crypto::sha256(reinterpret_cast<std::byte*>(h.data()), reinterpret_cast<const std::byte*>(in.data()),
-                           in.size());
+    const Bytes32 h = sha256_of(std::string_view(reinterpret_cast<const char*>(in.data()), in.size()));
     static const intx::uint256 r = intx::from_string<intx::uint256>(kBn254R);
     intx::uint256 big = 0;
     for (uint8_t byte : h) big = (big << 8) | byte;

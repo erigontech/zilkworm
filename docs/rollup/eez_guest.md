@@ -89,22 +89,20 @@ The host converts each `debug_executionWitness` result to MFBD with `z6m_json_wi
 
 ## Proof producers
 
-`eez_prover_server` runs the guest program in `ziskemu` on Finalize, then a producer turns the same `.zin` input into the on-chain proof. `mock` returns a 768-byte word for `MockZiskVerifier`; the two ZisK producers return the 6,752-byte proof the `ZilkwormProofSystem` verifies, after checking the public values against the emulator hash.
+`eez_prover` runs the guest program in `ziskemu` on Finalize, then a producer turns the same `.zin` input into the on-chain proof. `mock` returns a 768-byte word for `MockZiskVerifier`; `zisk-resident` returns the 6,752-byte proof the `ZilkwormProofSystem` verifies, after checking the public values against the emulator hash.
 
 | Producer | How it proves | Finalize to proof, devnet (p50 / max) |
 |---|---|---|
 | `mock` | 768-byte word for `MockZiskVerifier`, no GPU | about 1.3 s (emulator only) |
-| `zisk-gpu` | runs `--zisk-prove-cmd` per batch: a fresh `cargo-zisk prove` and `wrap`, keys loaded every time | 34.0 s / 35.1 s |
-| `zisk-resident` | posts the input to a `z6m_prove_server` started with `--program eez=ELF`, ELF being the rollup guest program the server already proves block ranges with; the resident ZisK prover holds it, so no prover starts per batch | 16.0 s / 30.7 s |
+| `zisk-resident` | posts the input to `POST /v1/program` of a `z6m_prove_server` whose `--guest-elf` is the rollup guest program (the one it proves block ranges with); the resident ZisK prover holds it, so no prover starts per batch | 16.0 s / 30.7 s |
 
 | Flag | Producer | Meaning |
 |---|---|---|
-| `--prover-url http://127.0.0.1:PORT` | `zisk-resident` | the prove server, loopback only (usually an SSH tunnel) |
-| `--prover-program NAME` | `zisk-resident` | the server's `--program` name (default `eez`); the sha256 of `--elf` is sent and the server refuses another ELF |
-| `--program-vk 0x..` | `zisk-gpu` (optional), `zisk-resident` (required) | reject a proof whose program VK differs; it is the rollup guest program's VK, the same one `GnosisRangeVerifier` pins |
-| `--zisk-prove-timeout-s N` | `zisk-gpu`, `zisk-resident` | give up after N seconds (default 120) |
+| `--prover-url http://127.0.0.1:PORT` | `zisk-resident` | the prove server, loopback only (usually an SSH tunnel); the sha256 of `--elf` is sent and the server refuses another ELF |
+| `--program-vk 0x..` | `zisk-resident` (required) | reject a proof whose program VK differs; it is the rollup guest program's VK, the same one `GnosisRangeVerifier` pins |
+| `--zisk-prove-timeout-s N` | `zisk-resident` | give up after N seconds (default 120) |
 
-The resident stages on the devnet (14 batches): queue 4.1 s p50 (18.9 s max, waiting behind a Gnosis block proof), prove 6.8 s, wrap 3.7 s, export 0.06 s, against 18.0 s prove and 14.0 s wrap for the per-batch prover. The program job API is in [proving_api.md](proving_api.md).
+The resident stages on the devnet (14 batches): queue 4.1 s p50 (18.9 s max, waiting behind a Gnosis block proof), prove 6.8 s, wrap 3.7 s, export 0.06 s. The program job API is in [proving_api.md](proving_api.md).
 
 ## Vectors
 

@@ -7,14 +7,14 @@ SUBMIT_SIG = "submitRange(bytes,bytes,bool)"
 SELECTORS = {
     "terminalNumber()": "642eab5d", "terminalHash()": "43b1f01f", "terminalStateRoot()": "0b4e2829",
     "chainId()": "9a8a0592", "poster()": "80959721", "verifier()": "2b7ac3f3", "proofSystem()": "020e2489",
-    "leafProgramVK()": "fe92210e", "leafRootC()": "313ec230", "recurserVK()": "a6ebe518",
+    "programVK()": "412623b9", "rootC()": "d118bcb6", "recurserVK()": "a6ebe518",
     SUBMIT_SIG: "b0a95b82",
     "InvalidProof()": "09bde339", "BadProofLength()": "c82db074", "BadMockProof()": "aec15111",
     "AnchorMismatch()": "53be431d", "ChainIdMismatch()": "a179f8c9", "NotAscending()": "4781fe9b",
     "NotPoster()": "1dba048e", "BadLength()": "5aed9cff", "BadSchema()": "df9fc833", "NonZeroPadding()": "b6c52eba",
     "NoVerifierCode()": "599fbc41", "ZeroVerifier()": "4a8bdce3", "ZeroPoster()": "4a6c99b8",
     "DuplicateKeys()": "a600c312", "ZeroChainId()": "c84885d4", "ZeroKey()": "fbd849c6",
-    "LeafKeysEqual()": "91998646",
+    "ProgramKeysEqual()": "e1ed2767",
 }
 
 

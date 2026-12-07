@@ -4,7 +4,7 @@
 
 ## What the circuit enforces
 
-Core template `GnosisFoldPublics()`; `AggregatePublics(nPublicsAgg)` asserts `nPublicsAgg == 64` and instantiates it. The chain id is not a parameter: one circuit serves Chiado (10200) and Gnosis (100) and any other id a leaf carries. The leaf guest accepts only its two chains and the leaf program allow-list keeps other programs out; the contract pins one chain per deployment.
+Core template `GnosisFoldPublics()`; `AggregatePublics(nPublicsAgg)` asserts `nPublicsAgg == 64` and instantiates it. The chain id is not a parameter: one circuit serves Chiado (10200) and Gnosis (100) and any other id a block proof carries. The guest program accepts only its two chains and the guest program allow-list keeps other programs out; the contract pins one chain per deployment.
 
 | Rule | Applies to | Constraint |
 |---|---|---|
@@ -32,10 +32,10 @@ Circom 2.2.3, `--O2`, goldilocks.
 
 | Question | Answer |
 |---|---|
-| Why no `normalize-publics` | Leaf and fold publics share one layout, so leaves need no rewriting. Omitting the key keeps the config minimal |
-| Allow-list | `programs` bakes the leaf program VKs into the circuit as constants. They are part of `recurser_id`, so the recurser VK commits to the list. Folds are exempt from the list. The final verifier pins `programVK = rootC = recurser VK` |
-| `terminalNumber > anchorNumber` at fold level | Enforced per input. It costs 138 of the 2634 constraints (5%) and means a fold of valid inputs can never describe an empty or reversed range, even if a leaf guest were wrong |
-| Template cannot see flags or VKs | Inputs are the 64 user slots only, so leaf and fold inputs are checked identically |
+| Why no `normalize-publics` | Block proof and fold publics share one layout, so block proofs need no rewriting. Omitting the key keeps the config minimal |
+| Allow-list | `programs` bakes the program VKs into the circuit as constants. They are part of `recurser_id`, so the recurser VK commits to the list. Folds are exempt from the list. The final verifier pins `programVK = rootC = recurser VK` |
+| `terminalNumber > anchorNumber` at fold level | Enforced per input. It costs 138 of the 2634 constraints (5%) and means a fold of valid inputs can never describe an empty or reversed range, even if a guest program were wrong |
+| Template cannot see flags or VKs | Inputs are the 64 user slots only, so block proof and fold inputs are checked identically |
 | Naming | Every helper is prefixed `Gnosis`. Checked against `circuits.gl/{bitify,iszero,mux1}.circom` and `recurser/circom_helpers/publics_helpers.circom` at `v1.3.2-alpha` and again at `v1.4.0-alpha` (all four files unchanged): no clash |
 | Dependencies | None: bit decomposition is the local `GnosisNum2Bits(n)`, used with n at most 33 |
 
@@ -45,7 +45,7 @@ Circom 2.2.3, `--O2`, goldilocks.
 
 | Key | Value |
 |---|---|
-| `programs` | `["z6m_gnosis_leaf"]`, the bin target of `rollup/circuits/Cargo.toml` (stub `leaf_stub/main.rs`). The rollup ELF is placed under that name by `stage_leaf_elf.sh <ELF>`; stage again after any cargo build in this directory |
+| `programs` | `["z6m_rollup_guest"]`, the bin target of `rollup/circuits/Cargo.toml` (stub `guest_stub/main.rs`). The rollup ELF is placed under that name by `stage_guest_elf.sh <ELF>`; stage again after any cargo build in this directory |
 | `aggregate-publics` | `../aggregate_publics.circom`, relative to the TOML |
 | `n-publics-agg` | 64 |
 | `free-inputs` | 0 |
@@ -54,7 +54,7 @@ Upstream requires the TOML at `<guest workspace>/aggregations/<name>.toml`, and 
 
 ## Config check (mandatory before setup)
 
-`rollup/circuits/aggregations/check_config.sh [toml [circuit]]` passes on the committed TOML. It resolves `aggregate-publics` relative to the TOML's directory and compares the file byte for byte with the repo circuit (or the optional second argument). It also checks that the `programs` entry is a bin target of `../Cargo.toml`; with no arguments that manifest is required. `stage_leaf_elf.sh` runs it. ZisK 1.4 refuses an empty or absent `programs` list unless `any-program = true` opts into leaves of any program (`ziskbuild/src/aggregation.rs@v1.4.0-alpha:10-18,197-207`); the script rejects `any-program` (not an allowed key) and fails unless:
+`rollup/circuits/aggregations/check_config.sh [toml [circuit]]` passes on the committed TOML. It resolves `aggregate-publics` relative to the TOML's directory and compares the file byte for byte with the repo circuit (or the optional second argument). It also checks that the `programs` entry is a bin target of `../Cargo.toml`; with no arguments that manifest is required. `stage_guest_elf.sh` runs it. ZisK 1.4 refuses an empty or absent `programs` list unless `any-program = true` opts into block proofs of any program (`ziskbuild/src/aggregation.rs@v1.4.0-alpha:10-18,197-207`); the script rejects `any-program` (not an allowed key) and fails unless:
 
 | Check | Rule |
 |---|---|
@@ -65,15 +65,15 @@ Upstream requires the TOML at `<guest workspace>/aggregations/<name>.toml`, and 
 | `aggregate-publics` | Resolves to a file identical to `rollup/circuits/aggregate_publics.circom` |
 | Keys and types | Only `programs`, `aggregate-publics`, `normalize-publics`, `free-inputs`, `n-publics-agg`; `programs` is a list of strings; integers are not booleans |
 
-The check covers the name only, not the VK. The VK of the allow-listed program must equal the contract's `leafProgramVK`. The script is not part of `run_vectors.sh`.
+The check covers the name only, not the VK. The VK of the allow-listed program must equal the contract's `programVK`. The script is not part of `run_vectors.sh`.
 
 ## GPU box setup
 
-The full runbook is `docs/rollup/live_proving.md`. Commands for the pinned ZisK version, `v1.4.0-alpha` (`$CARGO_ZISK` = `cargo-zisk`; leaf ELF `$ELF`):
+The full runbook is `docs/rollup/live_proving.md`. Commands for the pinned ZisK version, `v1.4.0-alpha` (`$CARGO_ZISK` = `cargo-zisk`; guest ELF `$ELF`):
 
 ```
 $CARGO_ZISK setup -e "$ELF"
-rollup/circuits/stage_leaf_elf.sh "$ELF"
+rollup/circuits/stage_guest_elf.sh "$ELF"
 $CARGO_ZISK setup --aggregation rollup/circuits/aggregations/gnosis.toml
 $CARGO_ZISK prove -g -e "$ELF" -i file://a.bin -o a.proof
 $CARGO_ZISK prove -g -e "$ELF" -i file://b.bin -o b.proof
@@ -83,7 +83,7 @@ $CARGO_ZISK wrap -g --proof ab.proof --pilfflonk -o ab.snark.proof
 cargo-zisk-dev export-solidity-calldata -p ab.snark.proof -o ab.calldata.json
 ```
 
-Notes: the leaf must be set up (`setup -e`) before the recurser setup, since the resolver reads the cached VK. `-g/--gpu` is a flag of `prove`, `aggregate` and `wrap` (`cli/src/commands/user/embedded/{prove,aggregate,wrap}.rs@v1.4.0-alpha`; `prove.rs:89-96`); `prove` and `wrap` accept it only in non-`cpu-only` builds. `setup --aggregation` needs the vadcop_final proving key (the default ZisK proving key, or `-k <path>`). `wrap` needs the pilfflonk SNARK key (`ziskup setup_snark`, `-w/--proving-key-snark`); PLONK is not used (1.4 ships no PLONK key). The release keys are blake3 by default; with `ziskup --poseidon1` every key, VK and the verifier contract change family. `setup --aggregation` writes artifacts to `$ZISK_HOME/recurser/provingKey/recurser/<recurser-id>/`; the recurser VK is `recurser_aggregator.verkey.{json,bin}` there and becomes the contract constant. Changing the TOML, the circuit or the allow-list changes the VK.
+Notes: the block proof must be set up (`setup -e`) before the recurser setup, since the resolver reads the cached VK. `-g/--gpu` is a flag of `prove`, `aggregate` and `wrap` (`cli/src/commands/user/embedded/{prove,aggregate,wrap}.rs@v1.4.0-alpha`; `prove.rs:89-96`); `prove` and `wrap` accept it only in non-`cpu-only` builds. `setup --aggregation` needs the vadcop_final proving key (the default ZisK proving key, or `-k <path>`). `wrap` needs the pilfflonk SNARK key (`ziskup setup_snark`, `-w/--proving-key-snark`); PLONK is not used (1.4 ships no PLONK key). The release keys are blake3 by default; with `ziskup --poseidon1` every key, VK and the verifier contract change family. `setup --aggregation` writes artifacts to `$ZISK_HOME/recurser/provingKey/recurser/<recurser-id>/`; the recurser VK is `recurser_aggregator.verkey.{json,bin}` there and becomes the contract constant. Changing the TOML, the circuit or the allow-list changes the VK.
 
 ## Local tests
 

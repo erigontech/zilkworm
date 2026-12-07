@@ -68,46 +68,45 @@ One ELF proves Gnosis ranges and EEZ batches; a Gnosis range input gives the sam
 
 RUNBOOK is `devnet/RUNBOOK.md` in the EEZ work directory (not in this repository).
 
-## B1 shadow
+## Shadow run
 
 | Step | Command |
 |---|---|
-| Run | `python3 tools/scripts/eez_b1_shadow.py --l1-rpc URL --l2-rpc URL --deployments <devnet/deployments> --eez-input BIN --native BIN --elf ELF --oracle rollup/vectors/gen_eez_public_inputs_v1.py --work DIR --out b1_shadow.jsonl` |
+| Run | `python3 tools/scripts/eez_b1_shadow.py --l1-rpc URL --l2-rpc URL --deployments <devnet/deployments> --eez-input BIN --native BIN --elf ELF --oracle rollup/vectors/gen_eez_public_inputs_v1.py --work DIR --out shadow.jsonl` |
 | Output | One JSONL row per settled batch: `window`, `blocks`, `txs`, `status` (`match` or `out_of_scope`), `emu_steps`, `emu_ms`, native, emulator and calldata-derived digests |
 | Show | The tracker page `/eez` (`gnoproofs/README.md`) reads the file |
-| Result | first run 123 batches, 122 match; through 2026-12-06 312 batches, 311 match, 1 out of scope (180 blocks), 0 mismatches |
+| Result | Through 2026-12-06: 312 batches, 311 match, 1 out of scope (180 blocks), 0 mismatches |
 
-## B2 attach
+## Attach as an extra prover
 
-Full steps are in the RUNBOOK B2 section; the runbook is not in this repository.
+The RUNBOOK (not in this repository) holds the full steps.
 
 | Step | Pointer |
 |---|---|
 | Composer patch (`EEZ_PROVERS ...=snark`, `EEZ_PROVER_EXCHANGE_TIMEOUT_MS`) | RUNBOOK "Attach an extra prover", image `eez-node:zilk` |
 | Deploy `ZilkwormProofSystem` over the mock verifier | `ALLOW_MOCK=1` with `contracts/script/DeployZilkwormProofSystem.s.sol` |
-| Register the vkey (`eez_input --print-vkey`), threshold 2 | RUNBOOK B2; raise to 2 after the first catch-up window (over 64 blocks) settles |
+| Register the vkey (`eez_input --print-vkey`), threshold 2 | RUNBOOK; raise to 2 after the first catch-up window (over 64 blocks) settles |
 | Server | `eez_prover --backend real --proof-producer mock`, bound to the enclave bridge gateway |
-| Result (first run) | 43 batches settled, 41 with signer and Zilkworm proofs (7 with transactions), Finalize median 1.2 s; a tampered proof makes the batch revert `InvalidProof` and the composer re-proves the window |
+| Result | 43 batches settled, 41 with signer and Zilkworm proofs (7 with transactions), Finalize median 1.2 s; a tampered proof makes the batch revert `InvalidProof` and the composer re-proves the window |
 
-## Real proofs on the devnet
+## Real proofs run through the resident prover
 
-Result: 10 consecutive batches settled on the devnet L1 with a real ZisK proof beside the ECDSA signer's (threshold 2). A tampered real proof reverted on L1 with `InvalidProof` and the window was re-proved and settled.
+Real proofs settle on the devnet: 10 consecutive batches settled on the devnet L1 with a real ZisK proof beside the ECDSA signer's (threshold 2). A tampered real proof reverted on L1 with `InvalidProof` and the window was re-proved and settled.
 
 | Item | Value |
 |---|---|
-| Producer | `eez_prover --proof-producer zisk-gpu --zisk-prove-cmd rollup/eez_prover/tools/zisk_prove_remote.sh` |
-| Flow | emulator run, calldata check, prove command, public values checked against the EEZ frame of the emulator hash, proof returned |
-| Prove command | copies `input.zin` to the GPU box, runs `tools/box_prove.sh` under the card lock (prove, wrap, export), copies back `export.json`; writes `OUT.proof.hex`, `OUT.pv.hex`, `OUT.times` |
-| Connection details | `EEZ_BOX_ENV` names an untracked env file defining `SSHB`, `SCPB`, `BOX_TARGET`, `BOX_DIR`, optional `BOX_LOCK_CMD` (card lock wrapper, empty means none) and `BOX_GPU_ORDER`; the box has `box_prove.sh` and `box_env.sh` (ZisK environment, `PKS`, `ELF`) |
+| Prove server | `z6m_prove_server` on the GPU machine with the rollup guest program as `--guest-elf` and a resident prover (`docs/rollup/live_proving.md`, steps 8 and 9 give the server and the tunnel); its `POST /v1/program` proves, wraps and exports one `EEZ1` input |
+| Producer | `eez_prover --proof-producer zisk-resident --prover-url http://127.0.0.1:PORT --elf <rollup guest ELF> --program-vk 0x..` |
+| Flow | emulator run, calldata check, post `input.zin` to the server, long-poll the job, public values checked against the EEZ frame of the emulator hash, proof returned |
 | L1 contracts | `DeployZilkwormProofSystem.s.sol` with `REAL_ZISK=1`: `ZiskVerifier`, adapter, `ZilkwormProofSystem(programVK, rootC 0xedf3a1f8..cb2d)` with the rollup guest program VK (`0x61ea941f..3e88` for ELF `ebe6c54c..f562`, the same VK `GnosisRangeVerifier` pins); vkey from `eez_input --print-vkey`; threshold 2 |
 | Gas | about 550,000 per `postAndVerifyBatch` with the real proof and the signer |
-| Latency per Finalize | emulator 1.2 to 1.4 s, prove 17.4 to 18.5 s, wrap 13.6 to 14.8 s, export 0.04 s, transfer 0.4 s, total 33.4 to 35.1 s |
+| Latency per Finalize | 16.0 s p50, 30.7 s max (`docs/rollup/eez_guest.md`) |
 
 ### Timing change
 
 | Item | Setting | Reason |
 |---|---|---|
-| L1 slot | `seconds_per_slot` and `slot_duration_ms` 48 s (ethereum-package args, no package change) | composer requires `proof_time + slack < L1 slot` and `proof_time <= (K-1) * L2 block time`; the proof needs about 35 s |
+| L1 slot | `seconds_per_slot` and `slot_duration_ms` 48 s (ethereum-package args, no package change) | composer requires `proof_time + slack < L1 slot` and `proof_time <= (K-1) * L2 block time`; the proof takes up to about 31 s |
 | Composer | `l1_block_time_ms` 48000, `proof_time_ms` 44000, slack 500, K = 24; `EEZ_PROVER_EXCHANGE_TIMEOUT_MS` 70000; `EEZ_MAX_BLOCKS_PER_BATCH` 48 | the composer's proof attempt is bounded by `proof_time`, not by the exchange deadline; chunks stay under the 64-block guest cap |
 | Builder | `eez.builder_rpc_url` points at `el-1-reth-lighthouse:8545` (plain execution RPC) | the composer then posts the batch through the mempool (`bundle.mempool_fallback`) |
 
@@ -115,15 +114,12 @@ The composer validation was not touched. Why the builder is bypassed: the pinned
 
 ### Steps
 
-```
-cd EEZ/devnet/r1     # work directory, not in this repository
-./run_r1_start.sh                         # fresh enclave, 48 s slots (about 5 min)
-GW=<kt-zilk-eez-dev gateway> ./start_server.sh &   # eez_prover on the bridge gateway, zisk-gpu producer
-./register.sh                             # real verifier + proof system, threshold 2
-python3 watch.py <L1 rpc> ../../logs/r1_l1_raw.jsonl &
-../send_txs.sh <L2 rpc>                   # a few ordinary transactions
-python3 negative.py <L1 rpc>              # tampered real proof, replayed as eth_call
-python3 report.py <L2 rpc>                # logs/r1_onchain.jsonl
-```
+The devnet scripts are in the EEZ work directory, not in this repository. In order:
 
-The bridge gateway of the next enclave is the previous one plus one; the address is part of `EEZ_PROVERS` in `args-r1.yaml`. The GPU card must be free (`BOX_GPU_ORDER` names the card). Register and the first batches race: a batch attested at threshold 1 and posted after `setThreshold(2)` is included without a state transition and is re-proved.
+1. Start a fresh enclave with 48 s slots (about 5 minutes).
+2. Start `eez_prover` on the bridge gateway of the enclave with the `zisk-resident` producer above.
+3. Register the real verifier and the proof system, threshold 2.
+4. Send a few ordinary L2 transactions and watch the L1 batches settle.
+5. Replay a tampered real proof as `eth_call`: it must revert `InvalidProof`.
+
+The bridge gateway of the next enclave is the previous one plus one; the address is part of `EEZ_PROVERS`. The GPU card must be free. Register and the first batches race: a batch attested at threshold 1 and posted after `setThreshold(2)` is included without a state transition and is re-proved.

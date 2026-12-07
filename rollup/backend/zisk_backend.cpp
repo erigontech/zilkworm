@@ -5,9 +5,9 @@
 #include <fstream>
 #include <iterator>
 
-#include <evmone_precompiles/sha256.hpp>
 #include <nlohmann/json.hpp>
 
+#include "file_util.hpp"
 #include "mock_backend.hpp"
 #include "subprocess.hpp"
 #include "zisk_resident.hpp"
@@ -19,26 +19,6 @@ namespace fs = std::filesystem;
 using nlohmann::json;
 
 constexpr std::string_view kWrapper = "pilfflonk";
-
-Result<std::string> read_file(const fs::path& p) {
-    std::ifstream in(p, std::ios::binary);
-    if (!in) return fail("cannot read " + p.string());
-    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-}
-
-Result<void> write_file(const fs::path& p, std::string_view bytes) {
-    std::ofstream f(p, std::ios::binary | std::ios::trunc);
-    f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    f.close();
-    if (!f) return fail("cannot write " + p.string());
-    return {};
-}
-
-Bytes32 sha256_of(std::string_view s) {
-    Bytes32 h;
-    evmone::crypto::sha256(reinterpret_cast<std::byte*>(h.data()), reinterpret_cast<const std::byte*>(s.data()), s.size());
-    return h;
-}
 
 // setup-vk JSON: 4 big-endian limbs
 std::string limbs_json(const Bytes32& b) {
@@ -109,12 +89,12 @@ public:
     std::string_view id() const override { return "zisk"; }
     std::string_view tool() const override { return tool_; }
 
-    Result<ProofArtifact> prove_leaf(const LeafInput& in) override {
-        const fs::path elf = in.elf.empty() ? cfg_.leaf_elf : in.elf;
+    Result<ProofArtifact> prove_block(const BlockInput& in) override {
+        const fs::path elf = in.elf.empty() ? cfg_.guest_elf : in.elf;
         if (auto r = check_elf(elf); !r) return std::unexpected(r.error());
         std::error_code ec;
         if (in.input.empty() || !fs::is_regular_file(in.input, ec))
-            return fail("zisk leaf needs the framed guest input, got '" + in.input.string() + "'");
+            return fail("zisk block proof needs the framed guest input, got '" + in.input.string() + "'");
         std::optional<Stream> expected;
         if (!in.slots_file.empty()) {
             auto s = read_slots_file(in.slots_file);
@@ -125,31 +105,31 @@ public:
         uint64_t n = in.block_number;
         if (n == 0 && expected)
             if (auto r = decode(*expected, cfg_.chain_id)) n = r->terminal.number;
-        const std::string tag = "leaf-" + std::to_string(n);
+        const std::string tag = "block-" + std::to_string(n);
         const fs::path proof = work_ / (tag + ".proof.bin");
         fs::remove(proof, ec);
         std::vector<std::string> argv = {cfg_.zisk_cli.string(), "prove", "-e", elf.string(), "-i", in.input.string(),
                                          "-o", proof.string(), "-y"};
         add_common(argv);
         bool resident = false;
-        const json job = {{"op", "leaf"}, {"input", in.input.string()}, {"out", proof.string()}};
-        auto ran = step(fs::equivalent(elf, cfg_.leaf_elf, ec) ? &job : nullptr, argv,
-                        work_ / ("prove_leaf-" + std::to_string(n) + ".log"), resident);
+        const json job = {{"op", "block"}, {"input", in.input.string()}, {"out", proof.string()}};
+        auto ran = step(fs::equivalent(elf, cfg_.guest_elf, ec) ? &job : nullptr, argv,
+                        work_ / ("prove_block-" + std::to_string(n) + ".log"), resident);
         if (!ran) return fail("zisk prove: " + ran.error().message);
         auto got = inspect(proof, tag);
         if (!got) return std::unexpected(got.error());
-        if (got->kind != "vadcop_final") return fail("leaf proof kind is " + got->kind + ", expected vadcop_final");
-        if (got->program_vk != cfg_.leaf_program_vk) return fail("leaf proof program VK differs from the configured leaf VK");
-        if (got->root_c != cfg_.root_c) return fail("leaf proof rootC differs from the configured rootC");
-        if (expected && got->publics != *expected) return fail("leaf proof publics differ from the emulator stream");
+        if (got->kind != "vadcop_final") return fail("block proof kind is " + got->kind + ", expected vadcop_final");
+        if (got->program_vk != cfg_.program_vk) return fail("block proof program VK differs from the configured program VK");
+        if (got->root_c != cfg_.root_c) return fail("block proof rootC differs from the configured rootC");
+        if (expected && got->publics != *expected) return fail("block proof publics differ from the emulator stream");
         auto range = decode(got->publics, cfg_.chain_id);
-        if (!range) return fail("leaf publics rejected: " + std::string(to_string(range.error())));
+        if (!range) return fail("block proof publics rejected: " + std::string(to_string(range.error())));
         if (in.block_number != 0 && in.block_number != range->terminal.number)
             return fail("block number does not match the proof's terminalNumber");
-        ProofArtifact a = artifact(ArtifactKind::leaf, *got, proof, ran->ms);
+        ProofArtifact a = artifact(ArtifactKind::block, *got, proof, ran->ms);
         if (resident) a.resident = true;
         if (start_ms_) a.timing["startMs"] = start_ms_;
-        a.program_vk = cfg_.leaf_program_vk;
+        a.program_vk = cfg_.program_vk;
         a.root_c = cfg_.root_c;
         return a;
     }
@@ -276,7 +256,7 @@ public:
         if (!ran) return fail("zisk verify: " + ran.error().message);
         auto got = inspect(a.blob, op);
         if (!got) return std::unexpected(got.error());
-        const std::string want_kind = a.kind == ArtifactKind::leaf ? "vadcop_final" : "recurser";
+        const std::string want_kind = a.kind == ArtifactKind::block ? "vadcop_final" : "recurser";
         if (got->kind != want_kind) return fail("proof kind is " + got->kind + ", expected " + want_kind);
         if (got->program_vk != a.program_vk || got->root_c != a.root_c) return fail("proof keys differ from the artifact");
         if (got->publics != a.publics) return fail("proof publics differ from the artifact");
@@ -298,13 +278,13 @@ private:
 
     Result<void> check_elf(const fs::path& elf) const {
         std::error_code ec;
-        if (elf.empty()) return fail("zisk leaf needs the guest ELF (--leaf-elf)");
+        if (elf.empty()) return fail("zisk block proof needs the guest ELF (--guest-elf)");
         if (!fs::is_regular_file(elf, ec)) return fail("guest ELF not found: " + elf.string());
-        if (cfg_.leaf_elf_sha256) {
+        if (cfg_.guest_elf_sha256) {
             auto bytes = read_file(elf);
             if (!bytes) return std::unexpected(bytes.error());
-            if (sha256_of(*bytes) != *cfg_.leaf_elf_sha256)
-                return fail("guest ELF " + elf.string() + " sha256 differs from keys.json leafElfSha256");
+            if (sha256_of(*bytes) != *cfg_.guest_elf_sha256)
+                return fail("guest ELF " + elf.string() + " sha256 differs from keys.json guestElfSha256");
         }
         return {};
     }
@@ -313,10 +293,10 @@ private:
     Result<void> check_static(const ProofArtifact& a) const {
         if (a.backend != "zisk") return fail("artifact belongs to backend '" + a.backend + "'");
         if (auto r = artifact_range(a, cfg_.chain_id); !r) return std::unexpected(r.error());
-        const Bytes32& want_vk = a.is_aggregate ? cfg_.recurser_vk : cfg_.leaf_program_vk;
+        const Bytes32& want_vk = a.is_aggregate ? cfg_.recurser_vk : cfg_.program_vk;
         const Bytes32& want_root = a.is_aggregate ? cfg_.recurser_vk : cfg_.root_c;
         if (a.program_vk != want_vk || a.root_c != want_root) return fail("artifact keys differ from the configured keys");
-        if (a.kind == ArtifactKind::leaf && a.is_aggregate) return fail("a leaf cannot be an aggregate");
+        if (a.kind == ArtifactKind::block && a.is_aggregate) return fail("a block proof cannot be an aggregate");
         if (a.kind == ArtifactKind::fold && !a.is_aggregate) return fail("a fold must be an aggregate");
         return {};
     }
@@ -463,17 +443,16 @@ fs::path pilfflonk_vk_path(const fs::path& pks) {
 }
 
 std::vector<std::string> resident_argv(const BackendConfig& c) {
-    std::vector<std::string> argv = {c.zisk_resident.string(), "resident", "--elf", c.leaf_elf.string()};
+    std::vector<std::string> argv = {c.zisk_resident.string(), "resident", "--elf", c.guest_elf.string()};
     // The resident requires both key paths.
     argv.insert(argv.end(), {"--proving-key", resolve_proving_key(c).string()});
     argv.insert(argv.end(), {"--proving-key-snark", resolve_proving_key_snark(c).string()});
     if (!c.aggregation_toml.empty()) argv.insert(argv.end(), {"--aggregation-toml", c.aggregation_toml.string()});
-    for (const auto& e : c.extra_elfs) argv.insert(argv.end(), {"--extra-elf", e.string()});
     if (c.gpu) argv.push_back("--gpu");
     return argv;
 }
 
-Result<ProgramProof> prove_program(const BackendConfig& c, const fs::path& elf, const fs::path& input, const fs::path& work) {
+Result<ProgramProof> prove_program(const BackendConfig& c, const fs::path& input, const fs::path& work) {
     std::error_code ec;
     fs::create_directories(work, ec);
     if (ec) return fail("cannot create " + work.string() + ": " + ec.message());
@@ -493,7 +472,7 @@ Result<ProgramProof> prove_program(const BackendConfig& c, const fs::path& elf, 
             if (c.on_command) c.on_command({c.zisk_resident.string(), stage});
             return c.resident_client->run(job, c.zisk_timeout, c.stop);
         };
-        auto p = resident({{"op", "leaf"}, {"input", input.string()}, {"out", proof.string()}, {"elf", elf.string()}}, "prove");
+        auto p = resident({{"op", "block"}, {"input", input.string()}, {"out", proof.string()}}, "prove");
         if (!p && p.error().kind == ResidentFailure::job) return fail(p.error().message);
         if (p) {
             if (!p->ok) return fail("resident prove: " + p->error);
@@ -513,7 +492,7 @@ Result<ProgramProof> prove_program(const BackendConfig& c, const fs::path& elf, 
         }
     }
     if (one_shot) {
-        std::vector<std::string> pa = {c.zisk_cli.string(), "prove", "-e", elf.string(), "-i", input.string(), "-o", proof.string(), "-y"};
+        std::vector<std::string> pa = {c.zisk_cli.string(), "prove", "-e", c.guest_elf.string(), "-i", input.string(), "-o", proof.string(), "-y"};
         std::vector<std::string> wa = {c.zisk_cli.string(), "wrap", "-p", proof.string(), "--pilfflonk",
                                        "-w", resolve_proving_key_snark(c).string(), "-o", snark.string()};
         for (auto* a : {&pa, &wa}) {
@@ -554,19 +533,19 @@ Result<ProgramProof> prove_program(const BackendConfig& c, const fs::path& elf, 
 Result<std::unique_ptr<ProofBackend>> make_zisk_backend(const BackendConfig& c) {
     if (c.zisk_cli.empty() || c.zisk_dev_cli.empty() || c.zisk_host.empty())
         return fail("zisk backend needs --zisk-cli, --zisk-dev-cli and --zisk-host");
-    if (zero(c.leaf_program_vk) || zero(c.root_c) || zero(c.recurser_vk))
-        return fail("zisk backend needs real keys (--keys-json or --leaf-vk, --root-c, --recurser-vk); it has no example keys");
+    if (zero(c.program_vk) || zero(c.root_c) || zero(c.recurser_vk))
+        return fail("zisk backend needs real keys (--keys-json or --program-vk, --root-c, --recurser-vk); it has no example keys");
     if (c.work_dir.empty()) return fail("zisk backend needs a work directory");
     if (!c.zisk_hash.empty() && c.zisk_hash != "blake3" && c.zisk_hash != "poseidon1")
         return fail("zisk hash family must be blake3 or poseidon1, got '" + c.zisk_hash + "'");
-    if (!c.leaf_elf.empty()) {
+    if (!c.guest_elf.empty()) {
         std::error_code ec;
-        if (!fs::is_regular_file(c.leaf_elf, ec)) return fail("guest ELF not found: " + c.leaf_elf.string());
-        if (c.leaf_elf_sha256) {
-            auto bytes = read_file(c.leaf_elf);
+        if (!fs::is_regular_file(c.guest_elf, ec)) return fail("guest ELF not found: " + c.guest_elf.string());
+        if (c.guest_elf_sha256) {
+            auto bytes = read_file(c.guest_elf);
             if (!bytes) return std::unexpected(bytes.error());
-            if (sha256_of(*bytes) != *c.leaf_elf_sha256)
-                return fail("guest ELF " + c.leaf_elf.string() + " sha256 differs from keys.json leafElfSha256");
+            if (sha256_of(*bytes) != *c.guest_elf_sha256)
+                return fail("guest ELF " + c.guest_elf.string() + " sha256 differs from keys.json guestElfSha256");
         }
     }
     for (const auto& [tool, flag] : {std::pair{&c.zisk_cli, "--zisk-cli"}, std::pair{&c.zisk_dev_cli, "--zisk-dev-cli"},
@@ -575,7 +554,7 @@ Result<std::unique_ptr<ProofBackend>> make_zisk_backend(const BackendConfig& c) 
     if (!c.zisk_resident.empty()) {
         if (!c.resident_client && !is_executable_command(c.zisk_resident.string()))
             return fail("--zisk-resident is not executable: " + c.zisk_resident.string());
-        if (c.leaf_elf.empty()) return fail("--zisk-resident needs --leaf-elf (the resident prover loads one ELF)");
+        if (c.guest_elf.empty()) return fail("--zisk-resident needs --guest-elf (the resident prover loads one ELF)");
     }
     std::error_code ec;
     if (!c.aggregation_toml.empty() && !fs::is_regular_file(c.aggregation_toml, ec))
@@ -686,7 +665,7 @@ Result<AllowListElf> stage_allow_list_elf(const fs::path& toml, const fs::path& 
                              log_dir / "cargo-metadata.log", std::chrono::seconds(120), meta);
         !r)
         return fail("cannot locate the allow-list ELF of " + toml.string() + ": cargo metadata failed (" + r.error().message +
-                    "); put cargo on PATH or run rollup/circuits/stage_leaf_elf.sh <ELF>");
+                    "); put cargo on PATH or run rollup/circuits/stage_guest_elf.sh <ELF>");
     auto mtext = read_file(meta);
     const json m = mtext ? json::parse(*mtext, nullptr, false) : json();
     if (!m.is_object() || !m.contains("target_directory") || !m["target_directory"].is_string())
@@ -699,9 +678,9 @@ Result<AllowListElf> stage_allow_list_elf(const fs::path& toml, const fs::path& 
         auto have = read_file(out.path);
         if (!have) return std::unexpected(have.error());
         if (*have == *want) return out;
-        return fail("allow-list ELF " + out.path.string() + " (sha256 " + to_hex(sha256_of(*have)) + ") differs from --leaf-elf " +
+        return fail("allow-list ELF " + out.path.string() + " (sha256 " + to_hex(sha256_of(*have)) + ") differs from --guest-elf " +
                     elf.string() + " (sha256 " + out.sha256 + "); the recurser would bind another program. Stage it: " +
-                    "rollup/circuits/stage_leaf_elf.sh " + elf.string());
+                    "rollup/circuits/stage_guest_elf.sh " + elf.string());
     }
     fs::create_directories(out.path.parent_path(), ec);
     const fs::path tmp = out.path.string() + ".tmp";

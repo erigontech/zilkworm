@@ -52,7 +52,7 @@ struct Fixture {
         cfg.version_cache = std::make_shared<VersionCache>();
         std::ifstream vin(ROLLUP_VECTORS_PATH);
         const json v = json::parse(vin);
-        for (const auto& l : v["leaves"])
+        for (const auto& l : v["block_proofs"])
             if (l["name"] == "L1") {
                 slots = d / "slots.hex";
                 std::ofstream(slots) << l["stream_hex"].get<std::string>();
@@ -85,11 +85,11 @@ struct Fixture {
     Result<ProofArtifact> prove() {
         auto be = make_backend("airbender", cfg);
         REQUIRE(be);
-        LeafInput li;
+        BlockInput li;
         li.block_number = block;
         li.slots_file = slots;
         li.mfbd = mfbd;
-        return (*be)->prove_leaf(li);
+        return (*be)->prove_block(li);
     }
 };
 
@@ -105,7 +105,7 @@ TEST_CASE("airbender backend: a block proof from the resident prover", "[airbend
     REQUIRE(a);
     CHECK(a->backend == "airbender");
     CHECK(is_real_tool(a->tool));
-    CHECK(a->kind == ArtifactKind::leaf);
+    CHECK(a->kind == ArtifactKind::block);
     CHECK(a->verified == true);
     CHECK(a->block_hash.size() == 66);
     CHECK(a->proof_bytes == 2048);
@@ -124,18 +124,18 @@ TEST_CASE("airbender backend: a block proof from the resident prover", "[airbend
     ProofStore store(fx.d / "store", fx.cfg.chain_id);
     auto saved = store.save(*a);
     REQUIRE(saved);
-    auto loaded = store.load("airbender", Stage::leaf, fx.block - 1, fx.block);
+    auto loaded = store.load("airbender", Stage::block, fx.block - 1, fx.block);
     REQUIRE(loaded);
     CHECK(loaded->block_hash == a->block_hash);
     CHECK(loaded->verified == true);
 }
 
-TEST_CASE("airbender backend: a proven hash that differs from the leaf publics is refused", "[airbender]") {
+TEST_CASE("airbender backend: a proven hash that differs from the block proof publics is refused", "[airbender]") {
     Fixture fx("ab_hash");
     std::ofstream(fx.d / "hashes" / std::to_string(fx.block)) << "0x" << std::string(64, 'a');
     auto a = fx.prove();
     REQUIRE(!a);
-    CHECK(a.error().message.find("leaf publics end at") != std::string::npos);
+    CHECK(a.error().message.find("block proof publics end at") != std::string::npos);
 }
 
 TEST_CASE("airbender backend: an event that is not real makes a fake-tagged artifact", "[airbender]") {
@@ -181,10 +181,10 @@ TEST_CASE("airbender backend: configuration errors", "[airbender]") {
     c.airbender_resident.reset();
     auto be = make_backend("airbender", c);
     REQUIRE(be);
-    LeafInput li;
+    BlockInput li;
     li.slots_file = fx.slots;
     li.mfbd = fx.mfbd;
-    CHECK(!(*be)->prove_leaf(li));
+    CHECK(!(*be)->prove_block(li));
     li.mfbd.clear();
 }
 

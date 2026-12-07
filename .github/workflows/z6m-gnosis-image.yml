@@ -20,6 +20,7 @@ on:
       - docker/gnosis/fetch-guest.sh
       - prover/**
       - rollup/**
+      - tools/beacon/**
       - zilk_core/**
       - third_party/**
       - tests/**
@@ -39,10 +40,6 @@ concurrency:
 env:
   IMAGE: ghcr.io/erigontech/zilkworm-gnosis
   ZISK_GUEST_SHA256: ef8ae343eca1d88179c980e08d70926a0111553d8a9129d33316c290f274db1f
-  # Local and machine builds fetch the pinned guest program from a private release (fetch-guest.sh).
-  GUEST_REPO: ${{ vars.Z6M_GUEST_REPO || 'erigontech/z6m-state-gnosis' }}
-  GUEST_TAG: ${{ vars.Z6M_GUEST_TAG || 'guest-programs' }}
-  GUEST_ASSET: ${{ vars.Z6M_GUEST_ASSET || 'z6m_guest_rollup-ef8ae343.elf' }}
   # 120: RTX PRO 5000 Blackwell; set the variable to "80;89;90;120" for upstream's list.
   CUDA_ARCHS: ${{ vars.Z6M_CUDA_ARCHS || '120' }}
 

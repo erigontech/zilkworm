@@ -137,6 +137,7 @@ The rollup build commits the 256-byte v1 stream (64 u32 LE slots, fields in
 | Run outcome | Output slots |
 |---|---|
 | Success (`!st.failed()` and `Result::success`) | One `zisk_commit_public` call: schema `0x474E5631`, chainId (from the chain config the input names), anchor triple from the parent header, terminal triple from the executed block, slots 39..63 zero |
+| Success on an `EEZ1` input | One `zisk_commit_public` call: schema `0x455A5631`, the EEZ `publicInputsHash` in slots 39..46, every other slot zero ([rollup/eez_guest.md](rollup/eez_guest.md)) |
 | Failed, skipped or rejected input | No commit: all 64 slots stay zero |
 
 `zisk_commit_public` is the only writer of the output region. The native runner prints the same stream

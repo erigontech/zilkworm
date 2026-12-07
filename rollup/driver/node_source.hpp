@@ -32,7 +32,7 @@ struct NodeSourceOptions {
     unsigned io_timeout_s = 0;  // 0 derives call_deadline / 2
 };
 
-// Witnesses from z6m_node's z6m_getWitness; no Erigon call is made.
+// Witnesses from z6m_node's z6m_getWitness.
 class NodeWitnessSource final : public WitnessSource {
 public:
     static WitnessResult<std::unique_ptr<NodeWitnessSource>> open(NodeSourceOptions options);

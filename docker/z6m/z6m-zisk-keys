@@ -13,7 +13,7 @@ fi
 df -h "$Z6M_KEYS_DIR" | tail -1
 CUDA_ARCHS=${CUDA_ARCHS:-120} WORK=$Z6M_KEYS_DIR bash "$OPT/src/rollup/scripts/install_zisk_gpu.sh" keys snarkkeys checksetup gpuonly
 K=$OPT/guest/zisk/keys.json
-want_root=$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["leafRootC"][2:])' "$K")
+want_root=$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["rootC"][2:])' "$K")
 got_root=$(od -An -v -t x8 -N32 --endian=little "$ZISK_HOME/provingKey/zisk/vadcop_final/vadcop_final.verkey.bin" | tr -d ' \n')
 [ "$got_root" = "$want_root" ] || z6m_die "rootC $got_root differs from keys.json $want_root: wrong key family or version"
 want_pf=$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["pilfflonkVk"][2:])' "$K")

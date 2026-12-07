@@ -270,7 +270,7 @@ RuleSetPtr rule_set_factory(const ChainConfig& chain_config) {
 #ifdef Z6M_EEZ
     if (chain_config.eez) [[unlikely]] return std::make_unique<EezRuleSet>(chain_config);
 #endif
-#ifdef Z6M_POST_MERGE_ONLY
+#ifdef Z6M_ROLLUP  // post-merge chains only
     return std::make_unique<MergeRuleSet>(nullptr, chain_config);
 #else
     return std::make_unique<MergeRuleSet>(std::make_unique<EthashRuleSet>(chain_config), chain_config);

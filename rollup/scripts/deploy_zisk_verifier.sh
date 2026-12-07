@@ -62,7 +62,7 @@ cid="$(cast chain-id --rpc-url "$RPC")" || die "no RPC at $RPC"
 
 [[ "$CHAIN_ID" =~ ^[1-9][0-9]*$ ]] || die "--chain-id must be a positive integer"
 [ -f "$KEYS" ] || die "no keys.json at $KEYS"
-for k in leafProgramVK leafRootC recurserVK; do
+for k in programVK rootC recurserVK; do
   v="$(jq -r ".$k // empty" "$KEYS")"
   [[ "$v" =~ ^0x[0-9a-fA-F]{64}$ ]] || die "keys.json $k is not a bytes32: '$v'"
 done
@@ -120,7 +120,7 @@ if [ "$KIND" = zisk ]; then
   [ "$zver" = "$ZISK_TAG" ] || die "ZiskVerifier VERSION $zver != $ZISK_TAG"
   case "$(cast parse-bytes32-string "$ps")" in *"-$FAMILY-"*) ;; *) die "proofSystem $(cast parse-bytes32-string "$ps") is not family $FAMILY" ;; esac
   rc="$(cast call "$zv" 'getRootCVadcopFinal()(bytes32)' --rpc-url "$RPC")"
-  [ "${rc,,}" = "$(jq -r '.leafRootC | ascii_downcase' "$OUT")" ] || die "on-chain rootC $rc != keys.json leafRootC"
+  [ "${rc,,}" = "$(jq -r '.rootC | ascii_downcase' "$OUT")" ] || die "on-chain rootC $rc != keys.json rootC"
 fi
 echo "VERIFIER=$v"
 echo "RANGE_VERIFIER=$rv"

@@ -47,10 +47,6 @@
 #include <zilk_core/dev/check_root_hashstate.hpp>      // check_root_hashstate gather overload
 #endif
 
-#if defined(Z6M_ROLLUP) && defined(Z6M_CHAIN)
-#error "Z6M_ROLLUP takes the chain from the input"
-#endif
-
 namespace silkworm::cmd::state_transition {
 
 using silkworm::protocol::Blockchain;
@@ -131,16 +127,11 @@ std::pair<uint64_t, bool> StateTransition::run_one_bundle(::zilkworm::FlatBundle
         bundle.direct.insert_header(h);
     }
 
-#if defined(Z6M_ROLLUP_EEZ)
+#ifdef Z6M_ROLLUP
     // EEZ1 input: its rules record; MFBD: the Gnosis list.
     const ChainConfig* const chain_cfg =
         eez_config_ ? (bundle.network == zilkworm::eez::kNetworkName ? &*eez_config_ : nullptr)
                     : rollup_chain_config(bundle.network);
-#elif defined(Z6M_ROLLUP)
-    const ChainConfig* const chain_cfg = rollup_chain_config(bundle.network);
-#elif defined(Z6M_CHAIN)
-    const auto cfg_it = test::kNetworkConfig.find(Z6M_CHAIN);
-    const ChainConfig* const chain_cfg = cfg_it == test::kNetworkConfig.end() ? nullptr : &cfg_it->second;
 #else
     const auto cfg_it = test::kNetworkConfig.find(std::string{bundle.network});
     const ChainConfig* const chain_cfg = cfg_it == test::kNetworkConfig.end() ? nullptr : &cfg_it->second;
@@ -275,7 +266,7 @@ std::pair<uint64_t, bool> StateTransition::run_one_bundle(::zilkworm::FlatBundle
             failed_ = true;
             return {0, false};
         }
-#ifdef Z6M_ROLLUP_EEZ
+#ifdef Z6M_ROLLUP
         if (eez_window_ && !eez_window_->add_block(block, blockchain.receipts())) [[unlikely]] {
             sys_println(("ERROR: block " + std::to_string(i) + " is outside the EEZ ordinary-only profile").c_str());
             failed_ = true;
@@ -398,8 +389,7 @@ StateTransition::Result StateTransition::run() {
         case ::zilkworm::kInputMagicEJSN:
             gas = run_ejsn();
             break;
-#endif
-#ifdef Z6M_ROLLUP_EEZ
+#else
         case ::zilkworm::eez::kInputMagicEEZ1:
             gas = run_eez();
             break;
@@ -447,7 +437,7 @@ StateTransition::Result StateTransition::run() {
         .new_payload_request_root = new_payload_request_root_,
         .successful_validation = successful_validation_,
         .schema_id = schema_id_,
-#ifdef Z6M_ROLLUP_EEZ
+#ifdef Z6M_ROLLUP
         .eez = eez_config_.has_value(),
         .public_inputs_hash = public_inputs_hash_,
 #endif
@@ -458,9 +448,7 @@ StateTransition::Result StateTransition::run() {
 [[gnu::noinline]] static std::optional<::zilkworm::FlatBundle> load_bundle(std::span<uint8_t> tail) {
     return ::zilkworm::load_flat_bundle(tail);
 }
-#endif
 
-#ifdef Z6M_ROLLUP_EEZ
 uint64_t StateTransition::run_eez() {
     const auto env = ::zilkworm::eez::parse_envelope(envelope_);
     if (!env) [[unlikely]] {
@@ -490,7 +478,6 @@ uint64_t StateTransition::run_eez() {
     public_inputs_hash_ = ::zilkworm::eez::public_inputs(env->rollup_id, vkey, parent_hash_, block_hash_, da);
     return gas;
 }
-
 #endif
 
 uint64_t StateTransition::run_mfbd() {
@@ -524,13 +511,6 @@ uint64_t StateTransition::run_mfbd() {
         return kRunFailure;
     }
 #endif
-#if defined(Z6M_SINGLE_BUNDLE) && !defined(Z6M_ROLLUP)
-    if (n_bundles > 1) [[unlikely]] {
-        sys_println("ERROR: MFBD envelope holds more than one bundle");
-        failed_ = true;
-        return kRunFailure;
-    }
-#endif
 
     const std::size_t end = envelope_.size();
     std::size_t cursor = ::zilkworm::kInputHeaderSizeMFBD;
@@ -547,8 +527,6 @@ uint64_t StateTransition::run_mfbd() {
         std::span<uint8_t> tail{envelope_.data() + cursor, end - cursor};
 #ifdef Z6M_ROLLUP
         bundle_index_ = i;
-#endif
-#ifdef Z6M_ROLLUP
         auto fb = load_bundle(tail);
 #else
         auto fb = ::zilkworm::load_flat_bundle(tail);
