@@ -9,9 +9,12 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <thread>
 #include <vector>
+
+#include <intx/intx.hpp>
 
 #include <zilk_core/core/common/bytes.hpp>
 #include <zilk_core/core/common/util.hpp>
@@ -178,7 +181,9 @@ TEST_CASE("scout backend: --scout-miss-budget reads the first N misses for real"
     ::zilkworm::Account acc{};
     CHECK(sb.get_account(seeded, acc));  // the database's real row, where a placeholder answers absent
     CHECK(acc.nonce == 7);
-    CHECK(acc.balance == 1'000);
+    intx::uint256 balance;
+    std::memcpy(&balance, acc.balance, 32);  // Account::balance is native-endian
+    CHECK(balance == 1'000);
     evmc::bytes32 v{};
     CHECK(sb.get_storage(seeded, slot, v));  // its real slot value, where a placeholder answers zero
     CHECK(v == word(9));
