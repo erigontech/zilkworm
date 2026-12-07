@@ -607,8 +607,9 @@ TEST_CASE("extent store: every advice arm answers the same rows and names only i
             CHECK(std::memcmp(buf.data(), row.data(), row.size()) == 0);
         }
         CHECK((*r)->lookups() == 2 * m.size());
+        // Two lookups per row (get and get_copy), each advising the row's extent.
         const uint64_t want = mode == ExtentPrefault::kOff ? 0
-                              : (mode == ExtentPrefault::kOn ? on_bytes : slots_bytes);
+                              : 2 * (mode == ExtentPrefault::kOn ? on_bytes : slots_bytes);
         CHECK((*r)->willneed_bytes() == want);
     }
     // slots names a fraction of the whole extent: the header page and a few hundred slot bytes, not the extent.
