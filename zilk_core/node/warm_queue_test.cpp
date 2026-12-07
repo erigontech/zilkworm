@@ -2491,9 +2491,9 @@ void deploy_contracts(Rig& rig, std::vector<Signer>& signers, std::vector<uint64
                                                   create_contract_ro(signers[0], nonces[0] + 1)};
     nonces[0] += 2;
     const std::vector<uint64_t> create_gas(creates.size(), kCreateGas);
-    auto create_probe = rig.run(make_tx_block(parent, creates, {}, evmc::bytes32{}, create_gas));
+    auto create_probe = rig.run(make_tx_block(parent, {}, creates, evmc::bytes32{}, create_gas));
     REQUIRE(create_probe.status == Status::kInvalid);
-    const auto create_out = rig.run(make_tx_block(parent, creates, {}, create_probe.state_root, create_gas));
+    const auto create_out = rig.run(make_tx_block(parent, {}, creates, create_probe.state_root, create_gas));
     REQUIRE(create_out.status == Status::kValid);
 }
 
@@ -2557,8 +2557,8 @@ TEST_CASE("BlockPipeline with --warm-reads: a key a later transaction writes is 
         CHECK_FALSE(late.witness(number).empty());
         CHECK(now.state(universe) == late.state(universe));
         CHECK(now.header(number) == late.header(number));
-        CHECK(b.rwo_root_bad == 0);
-        CHECK(b.rwo_wit_nodes > 0);  // the after-reply check noted its nodes: the late drain did not take them
+        CHECK(b.us.rwo_root_bad == 0);
+        CHECK(b.us.rwo_wit_nodes > 0);  // the after-reply check noted its nodes: the late drain did not take them
         // The class meter: both classes have paths; the read-only ones are warmed in the late drain.
         CHECK(a.us.warm_ro_keys > 0);
         CHECK(a.us.warm_wr_keys > 0);
