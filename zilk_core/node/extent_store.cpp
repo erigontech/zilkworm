@@ -454,11 +454,12 @@ void ExtentRegion::advise_(const uint8_t* ext, uint8_t cls) const noexcept {
         return;
     }
     // slots: the header page and the slot table, where the binary search probes (nrec is u16, so <= 256 KiB).
-    const auto* h = reinterpret_cast<const Header*>(ext);
+    // The header page is advised before it is read: its first touch would otherwise get the kernel's read-around.
     const size_t head = std::min<size_t>(kHeader, sz);
+    ::madvise(const_cast<uint8_t*>(ext), head, MADV_WILLNEED);
+    const auto* h = reinterpret_cast<const Header*>(ext);
     const size_t room = sz - head;
     const size_t slots = h->magic == kExtMagic ? std::min<size_t>(kSlot * h->nrec, room) : 0;
-    ::madvise(const_cast<uint8_t*>(ext), head, MADV_WILLNEED);
     if (slots != 0) ::madvise(const_cast<uint8_t*>(ext) + sz - slots, slots, MADV_WILLNEED);
     willneed_bytes_.fetch_add(head + slots, std::memory_order_relaxed);
 }
@@ -506,10 +507,10 @@ std::optional<size_t> ExtentRegion::get_copy(std::span<const uint8_t> path, uint
         const DirEntry e = dir_entry(prefix);
         if (e.unit == 0) return std::nullopt;
         const uint8_t* ext = extent_ptr_(e.unit);
+        advise_(ext, e.cls);  // before the gen load: the extent's first touch must not get the kernel's read-around
         const uint64_t* genp = reinterpret_cast<const uint64_t*>(ext + offsetof(Header, gen));
         const uint64_t g1 = __atomic_load_n(genp, __ATOMIC_ACQUIRE);
         if (g1 & 1) continue;  // a patch is in progress
-        advise_(ext, e.cls);
         const Header* h = reinterpret_cast<const Header*>(ext);
         bool sane = h->magic == kExtMagic && h->cls <= opts_.max_class;
         std::optional<size_t> found;
