@@ -1896,7 +1896,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     if ((warm_reads_late || warm_reads_random) && !root_writes_only) {
         warn("--warm-reads late warms the read-only paths after the reply, for --root-writes-only's after-reply check; "
-             "without it the full pre-reply fold reads them cold");
+             "without it the prefetch warms those paths before the fold, so the flag has nothing to do");
     }
     if (!warm_record.empty()) {  // the value caches ride along unless their own flags say where
         if (cache_persist.empty()) cache_persist = warm_record + "/nodes";

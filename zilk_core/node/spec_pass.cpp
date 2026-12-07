@@ -774,12 +774,11 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
     spec_slots.resize(W);
     if (shared_warm) {
         warm_queue.emplace(spawned, W, &spec_cancel, cfg.warm_width);  // the written keys' paths: before the reply
-        // --warm-reads: the read-only keys' paths, on their own queue. The after-reply drain runs on every pool
-        // thread at once, which is also the queue's width, so the late class is 32-wide when the pool has that
-        // many.
-        const unsigned late_w = std::min<unsigned>(kWarmLateWidth, pool_threads.size());
-        warm_late.emplace(spawned, late_w, &spec_cancel, late_w);
+        // --warm-reads: the read-only keys' paths, on their own queue. A width at or above the drainers binds nothing,
+        // so late mode is 32-wide when the pool is larger; now-mode keeps warm_queue's geometry.
         late_class = warm_reads_late_for(cfg, block.header.number);
+        if (late_class) warm_late.emplace(spawned, pool_threads.size(), &spec_cancel, kWarmLateWidth);
+        else warm_late.emplace(spawned, W, &spec_cancel, cfg.warm_width);  // now-mode: the one queue's width
         if (cfg.warm_reads_late || cfg.warm_reads_random) out.warm_reads_arm = late_class;
     }
     // One launcher thread drives the pool, so the caller can go on to
