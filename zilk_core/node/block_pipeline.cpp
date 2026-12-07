@@ -3305,15 +3305,14 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         auto late_work = [this, plan](BlockHeld& h, Block& blk, evmc_revision rev2, Bytes bal_row) -> BlockWriteSet {
             const dbtrace::RoleScope late_role{dbtrace::kRoleLateWork};
             // --warm-reads late: the read-only keys' paths, 32 wide on the pool, before the check below reads them.
-            // The pool has no other caller here: the next block's execute() joins this commit in sync() before
-            // it first uses the pool.
+            // No other thread uses the pool here: the next block's execute() joins this commit in sync() first.
             {
                 uint32_t late_keys = 0, late_us = 0;
                 if (h.spec_pass && h.spec_pass->late_class && h.warm_late_queue) {
                     const auto t_late0 = std::chrono::steady_clock::now();
                     std::atomic<uint32_t> warmed{0};
                     const unsigned nt = std::min<unsigned>(pool_threads_->size(), kWarmLateWidth);
-                    pool_threads_->parallel_for(nt, [this, plan, &h](unsigned) {
+                    pool_threads_->parallel_for(nt, [this, plan, &h, &warmed](unsigned) {
                         const dbtrace::RoleScope warm_role{dbtrace::kRoleWarmQueue};
                         auto rt = plan.on_overlay() ? db_.begin_read_overlay() : db_.begin_read();
                         if (!rt) return;

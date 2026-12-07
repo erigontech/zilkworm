@@ -560,12 +560,10 @@ class BlockPipeline {
         //! Random: per block, VALID line warm_yield, meters us.parts warm_yield_us/_jobs/_bypass. Needs shared warming
         //! (a speculated block) and the prefetch.
         bool warm_yield{false}, warm_yield_random{false};
-        //! --warm-reads: the paths the speculative workers warm are split by class: a key the block writes (any transaction)
-        //! goes in the pre-reply warm, a read-only key's path only in the late class. now (default): both warm before the
-        //! reply, as always. late: the read-only paths are left in their queue and warmed 32 wide after the reply, before
-        //! --root-writes-only's after-reply check (needs it; without it nothing warms them before the full fold).
-        //! Random: per block, VALID line warm_reads 0/1. Meters us.parts warm_ro_keys/wr_keys/ro_mf/wr_mf, and
-        //! warm_late_keys/us for the late drain.
+        //! --warm-reads: written keys' paths warm before the reply, read-only keys' paths in a second class. now (default):
+        //! both before the reply, as one queue did. late: the read-only queue waits and is drained after the reply, before
+        //! --root-writes-only's after-reply check. random: per block. VALID line warm_reads 0/1; us.parts warm_ro/wr_keys/mf,
+        //! warm_late_keys/us.
         bool warm_reads_late{false}, warm_reads_random{false};
         //! How much of the VALID line to print (--log-detail): true, the full line (the
         //! default, and the tests' line); false, the short one -- verdict, block,

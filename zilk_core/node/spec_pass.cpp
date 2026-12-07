@@ -177,9 +177,8 @@ void SpecPass::worker(unsigned t) {
     const BlockPipeline::TestHooks* const th = cfg.test_hooks;  // read once: the probes below are per transaction and per read
     prefetch::WarmSlot& wslot = warm_slots[t];
     SpecSlot& sslot = spec_slots[t];
-    // The warming a done worker does before it leaves: the written keys' paths first, then (now) the read-only ones.
-    // --warm-reads late leaves the read-only queue for the after-reply drain. Runs before chain_warm, so a drain this
-    // worker postpones cannot land inside the prefetch's join.
+    // A done worker's warming: the written keys' paths, then (now) the read-only ones. Before chain_warm, so a
+    // postponed drain cannot land inside the prefetch's join; late leaves the read-only queue for after the reply.
     auto drain_warm = [&](const HostDb::Txn& txn) {
         const auto on = warm_on(txn);
         auto classed = [on, th](uint8_t klass) {
@@ -329,8 +328,8 @@ void SpecPass::worker(unsigned t) {
                 size_t slots{0};
             };
             std::unordered_map<evmc::address, Published> published;
-            // --warm-reads: what this worker has written so far is its state's change journal; a key in it is written
-            // in the block and goes to the pre-reply queue, the others to the read-only one.
+            // --warm-reads: a key in this worker's change journal is written in the block; it goes to the pre-reply
+            // queue, the others to the read-only one.
             std::vector<prefetch::PathJob> fresh_wr, fresh_ro;
             auto publish_new = [&] {
                 if (dirty) return;  // a placeholder run's keys are never warmed
