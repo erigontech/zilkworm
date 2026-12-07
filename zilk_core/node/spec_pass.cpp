@@ -177,19 +177,42 @@ void SpecPass::worker(unsigned t) {
     const BlockPipeline::TestHooks* const th = cfg.test_hooks;  // read once: the probes below are per transaction and per read
     prefetch::WarmSlot& wslot = warm_slots[t];
     SpecSlot& sslot = spec_slots[t];
+    // The warming a done worker does before it leaves: the written keys' paths first, then (now) the read-only ones.
+    // --warm-reads late leaves the read-only queue for the after-reply drain. Runs before chain_warm, so a drain this
+    // worker postpones cannot land inside the prefetch's join.
+    auto drain_warm = [&](const HostDb::Txn& txn) {
+        const auto on = warm_on(txn);
+        auto classed = [on, th](uint8_t klass) {
+            return [on, th, klass](const prefetch::PathJob& j) -> size_t {
+                if (th && th->warm_class_probe_for_test) th->warm_class_probe_for_test(j, klass);
+                return on(j);
+            };
+        };
+        {
+            const uint64_t mf0 = thread_major_faults();
+            const uint32_t jobs0 = wslot.warm.jobs;
+            spec_warmed.fetch_add(warm_queue->drain(classed(1), &wslot.warm, cfg.log_detail ? &k_warm : nullptr));
+            warm_wr_done.fetch_add(wslot.warm.jobs - jobs0);
+            warm_wr_mf.fetch_add(static_cast<uint32_t>(thread_major_faults() - mf0));
+        }
+        if (late_class) return;
+        const uint64_t mf0 = thread_major_faults();
+        const uint32_t jobs0 = wslot.warm.jobs;
+        spec_warmed.fetch_add(warm_late->drain(classed(0), &wslot.warm, cfg.log_detail ? &k_warm : nullptr));
+        warm_ro_done.fetch_add(wslot.warm.jobs - jobs0);
+        warm_ro_mf.fetch_add(static_cast<uint32_t>(thread_major_faults() - mf0));
+    };
     // Whether this task runs transactions: the first `claimers` do; the rest only warm.
     const bool runs = t < claimers;
     if (!runs) {
-        // Nothing to run (a worker given no transaction, or a task with no chains left to claim): the warm-only
-        // runs first (--chain-warm), then, with a queue engaged, it warms like any worker that is done.
+        // Nothing to run (a worker given no transaction, or a task with no chains left to claim): it warms from the
+        // queue like any worker that is done, then runs the warm-only jobs (--chain-warm).
         if (!shared_warm && chain_warm_jobs.empty()) return;
         try {
             auto rt = overlay ? db.begin_read_overlay() : db.begin_read();
             if (!rt) return;
+            if (shared_warm) drain_warm(*rt);
             chain_warm(*rt);
-            if (!shared_warm) return;
-            spec_warmed.fetch_add(warm_queue->drain(warm_on(*rt), &wslot.warm,
-                                                cfg.log_detail ? &k_warm : nullptr));
         } catch (...) {
             // Speculation only; nothing to recover.
         }
@@ -233,15 +256,16 @@ void SpecPass::worker(unsigned t) {
         // is done waits for every worker, and one that never said so would be waited for for ever.
         struct Publishing {
             prefetch::WarmQueue* q;
+            prefetch::WarmQueue* q_late;
             bool fired{false};
             void fire() {
-                if (q != nullptr && !fired) {
-                    fired = true;
-                    q->producer_done();
-                }
+                if (q == nullptr || fired) return;
+                fired = true;
+                q->producer_done();
+                q_late->producer_done();
             }
             ~Publishing() { fire(); }
-        } publishing{shared_warm ? &*warm_queue : nullptr};
+        } publishing{shared_warm ? &*warm_queue : nullptr, shared_warm ? &*warm_late : nullptr};
         try {
             auto rt = overlay ? db.begin_read_overlay() : db.begin_read();
             if (!rt) return;
@@ -305,27 +329,57 @@ void SpecPass::worker(unsigned t) {
                 size_t slots{0};
             };
             std::unordered_map<evmc::address, Published> published;
-            std::vector<prefetch::PathJob> fresh;
+            // --warm-reads: what this worker has written so far is its state's change journal; a key in it is written
+            // in the block and goes to the pre-reply queue, the others to the read-only one.
+            std::vector<prefetch::PathJob> fresh_wr, fresh_ro;
             auto publish_new = [&] {
                 if (dirty) return;  // a placeholder run's keys are never warmed
-                fresh.clear();
+                fresh_wr.clear();
+                fresh_ro.clear();
+                const auto& waddrs = st->changed_addresses_journal();
+                const auto& wslots = st->changed_storage_journal();
                 for (const auto& [addr, ar] : rec->accounts()) {
                     const auto [it, first] = published.try_emplace(addr);
                     Published& pub = it->second;
                     if (first) {
                         pub.owner = hash_address(addr);
-                        fresh.emplace_back(evmc::bytes32{}, pub.owner);
+                        (waddrs.contains(addr) ? fresh_wr : fresh_ro).emplace_back(evmc::bytes32{}, pub.owner);
                     }
+                    const auto wt = wslots.find(addr);
                     for (; pub.slots < ar.slots.size(); ++pub.slots) {
-                        fresh.emplace_back(pub.owner, hash_slot(ar.slots[pub.slots].first));
+                        const auto& slot = ar.slots[pub.slots].first;
+                        (wt != wslots.end() && wt->second.contains(slot) ? fresh_wr : fresh_ro)
+                            .emplace_back(pub.owner, hash_slot(slot));
                     }
                 }
-                if (fresh.empty()) return;
+                if (fresh_wr.empty() && fresh_ro.empty()) return;
                 {
                     std::lock_guard lk{jobs_mu};
-                    spec_jobs.insert(spec_jobs.end(), fresh.begin(), fresh.end());
+                    spec_jobs.insert(spec_jobs.end(), fresh_wr.begin(), fresh_wr.end());
+                    spec_jobs.insert(spec_jobs.end(), fresh_ro.begin(), fresh_ro.end());
                 }
-                warm_queue->publish(fresh);
+                if (!fresh_wr.empty()) warm_queue->publish(fresh_wr);
+                if (!fresh_ro.empty()) warm_late->publish(fresh_ro);
+            };
+            // The paths of everything this worker wrote, published at its end: a key that was read-only when it was
+            // published and a later transaction wrote it is promoted here, before the drain can end.
+            std::vector<prefetch::PathJob> journal_jobs;
+            auto publish_written = [&] {
+                if (dirty) return;  // a placeholder run's writes are not the block's
+                const auto& waddrs = st->changed_addresses_journal();
+                const auto& wslots = st->changed_storage_journal();
+                if (waddrs.empty() && wslots.empty()) return;
+                journal_jobs.clear();
+                for (const auto& addr : waddrs) journal_jobs.emplace_back(evmc::bytes32{}, hash_address(addr));
+                for (const auto& [addr, keys] : wslots) {
+                    const auto owner = hash_address(addr);
+                    for (const auto& k : keys) journal_jobs.emplace_back(owner, hash_slot(k));
+                }
+                {
+                    std::lock_guard lk{jobs_mu};
+                    spec_jobs.insert(spec_jobs.end(), journal_jobs.begin(), journal_jobs.end());
+                }
+                warm_queue->publish(journal_jobs);
             };
             // After a rebuild's replay: what the recorder holds was published by the runs it replays.
             auto mark_published = [&] {
@@ -571,10 +625,10 @@ void SpecPass::worker(unsigned t) {
             done.fire();
             if (spec_cancel.load(std::memory_order_relaxed)) return;
             publish_new();
+            publish_written();
             publishing.fire();
+            drain_warm(*rt);   // before chain_warm: what the prefetch's join waits for is the warming
             chain_warm(*rt);  // no chain is left for this worker: nothing real waits on it
-            spec_warmed.fetch_add(warm_queue->drain(warm_on(*rt), &wslot.warm,
-                                                cfg.log_detail ? &k_warm : nullptr));
         } catch (...) {
             // Speculation only; nothing to recover.
         }
@@ -709,15 +763,23 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
     warm_slots.resize(W);
     spec_slots.resize(W);
     if (shared_warm) {
-        warm_queue.emplace(spawned, W, &spec_cancel, cfg.warm_width);
+        warm_queue.emplace(spawned, W, &spec_cancel, cfg.warm_width);  // the written keys' paths: before the reply
+        // --warm-reads: the read-only keys' paths, on their own queue. The after-reply drain runs on every pool
+        // thread at once, which is also the queue's width, so the late class is 32-wide when the pool has that
+        // many.
+        const unsigned late_w = std::min<unsigned>(kWarmLateWidth, pool_threads.size());
+        warm_late.emplace(spawned, late_w, &spec_cancel, late_w);
+        late_class = warm_reads_late_for(cfg, block.header.number);
+        if (cfg.warm_reads_late || cfg.warm_reads_random) out.warm_reads_arm = late_class;
     }
     // One launcher thread drives the pool, so the caller can go on to
     // the real execution while the workers are still warming paths.
     //
-    // After each transaction a worker publishes the paths of what it first touched to the one queue, a path two
-    // workers touched is queued once, and a thread that is done -- a worker that has run its transactions, or one
-    // that was given none -- warms from the queue until it is empty and every worker has finished publishing, at
-    // most Config::warm_width of them at a time (the others wait for a place).
+    // After each transaction a worker publishes the paths of what it first touched to the queue of their class, a path
+    // two workers touched is queued once, and a thread that is done -- a worker that has run its transactions, or one
+    // that was given none -- warms from the queues until they are empty and every worker has finished publishing, at
+    // most Config::warm_width of them at a time (the others wait for a place). With --warm-reads late the read-only
+    // queue is left for the after-reply drain.
     t_launch0 = clock::now();
     *prewarm_launcher = std::thread([this, W] {
         leave_engine_cpu(cfg.engine_cpu);  // not the engine's pin

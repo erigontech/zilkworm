@@ -5335,7 +5335,7 @@ TEST_CASE("The VALID line of engine_newPayload carries the re-speculation's figu
                                           "respec_map_us",   "respec_wait_us",   "respec_check_us",  "respec_grace_n",
                                           "respec_grace_claimed", "respec_grace_us", "respec_late_txs",
                                           "respec_late_queued", "respec_late_us"};
-    const auto peak = std::find(parts.begin(), parts.end(), "warm_yield_bypass");  // the last of the warming's
+    const auto peak = std::find(parts.begin(), parts.end(), "warm_wr_mf");  // the last of the warming's (--warm-reads)
     REQUIRE(peak != parts.end());
     REQUIRE(parts.end() - peak > static_cast<std::ptrdiff_t>(respec.size()) + 1);
     CHECK(std::vector<std::string>(std::next(peak), std::next(peak, 1 + static_cast<std::ptrdiff_t>(respec.size()))) == respec);

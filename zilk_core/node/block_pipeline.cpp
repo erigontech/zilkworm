@@ -280,7 +280,9 @@ struct BlockHeld final : Reapable {
     std::optional<silkworm::RespecRun> respec;
     // The speculative workers' trie-path warming (warm_queue.hpp): each holds a set with a node per path, some 3 thousand
     // on a mainnet block. Joined before any of this is destroyed, like the rest.
-    std::optional<prefetch::WarmQueue> warm_queue;  // engaged when the warming is shared
+    std::optional<prefetch::WarmQueue> warm_queue;  // engaged when the warming is shared: the written keys' paths
+    // --warm-reads: the read-only keys' paths, on their own queue; with late they wait for the after-reply drain.
+    std::optional<prefetch::WarmQueue> warm_late_queue;
     std::optional<silkworm::protocol::Blockchain> chain;
     std::optional<RootChecker> rc;
     // The speculative pass (spec_pass.hpp): the workers, their bookkeeping and the re-speculation's threads.
@@ -1770,7 +1772,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                            respec_pool_.get(), block, flat_reader, out,
                                            shared_nodes_.enabled() ? &shared_nodes_ : nullptr, skip_prewarm_,
                                            held->spec_jobs, held->spec_chains, held->node_cache, held->reuse_table,
-                                           held->warm_queue, held->respec, held->anc_set,
+                                           held->warm_queue, held->warm_late_queue, held->respec, held->anc_set,
                                            plan.on_overlay() ? db_.overlay() : nullptr);
         if (cfg_.log_detail) {
             for (const auto& tx : block.transactions) {
@@ -2186,6 +2188,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             sp.stop_respec();  // before the block moves: its threads read it
             sp.spec_cancel.store(true);  // this run's speculation is moot; the re-run speculates for itself
             if (sp.warm_queue) sp.warm_queue->wake();  // threads waiting for paths stop too
+            if (sp.warm_late) sp.warm_late->wake();
             sp.join_launcher();
             note_poolsplit();  // the workers are joined: the first run's split (§1.7.5)
             w->abort();  // one read transaction per thread; the re-run opens its own
@@ -2365,15 +2368,23 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         if ((cfg_.warm_yield || cfg_.warm_yield_random) && sp.shared_warm && cfg_.prefetch_threads > 1) out.warm_yield_arm = warm_yield;
         struct YieldScope {  // the switch is cleared on every way out of the window
             prefetch::WarmQueue* q{nullptr};
+            prefetch::WarmQueue* q_ro{nullptr};  // the read-only queue, only when this block warms it before the reply
             ~YieldScope() {
                 if (q != nullptr) q->set_yield(false);
+                if (q_ro != nullptr) q_ro->set_yield(false);
             }
-        } yield_scope{warm_yield ? &*warm_queue : nullptr};
+        } yield_scope{warm_yield ? &*warm_queue : nullptr,
+                       warm_yield && !sp.late_class && sp.warm_late ? &*sp.warm_late : nullptr};
         if (yield_scope.q != nullptr) yield_scope.q->set_yield(true);
+        if (yield_scope.q_ro != nullptr) yield_scope.q_ro->set_yield(true);
         sp.join_launcher();
         if (yield_scope.q != nullptr) {
             yield_scope.q->set_yield(false);  // the join: the warming may go on (what it left is counted, not walked)
             yield_scope.q = nullptr;
+        }
+        if (yield_scope.q_ro != nullptr) {
+            yield_scope.q_ro->set_yield(false);
+            yield_scope.q_ro = nullptr;
         }
         // The workers' classes are complete here: the launcher has joined them (§1.7.1).
         // Relaxed loads of sums of relaxed adds; nothing copied with --log-detail off.
@@ -2393,8 +2404,15 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             const auto sm = prefetch::summarize(sp.warm_slots, sp.t_launch0);
             auto& u = out.us;
             u.warm_jobs = static_cast<uint32_t>(std::min<size_t>(spec_jobs.size(), UINT32_MAX));
-            u.warm_distinct = static_cast<uint32_t>(
+            // A path a later transaction wrote is a copy in each class's queue (and is warmed in each).
+            u.warm_wr_keys = static_cast<uint32_t>(
                 std::min<size_t>(sp.shared_warm ? warm_queue->distinct() : 0, UINT32_MAX));
+            u.warm_ro_keys = static_cast<uint32_t>(
+                std::min<size_t>(sp.shared_warm && sp.warm_late ? sp.warm_late->distinct() : 0, UINT32_MAX));
+            u.warm_distinct = static_cast<uint32_t>(
+                std::min<uint64_t>(uint64_t{u.warm_wr_keys} + u.warm_ro_keys, UINT32_MAX));
+            u.warm_ro_mf = sp.warm_ro_mf.load(std::memory_order_relaxed);
+            u.warm_wr_mf = sp.warm_wr_mf.load(std::memory_order_relaxed);
             u.warm_done = sm.done;
             u.warm_threads = sm.threads;
             u.warm_max = sm.max_us;
@@ -2407,6 +2425,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 u.warm_yield_us = warm_queue->yield_us();
                 u.warm_yield_jobs = warm_queue->yield_jobs();
                 u.warm_yield_bypass = warm_queue->yield_bypass();
+                if (sp.warm_late) {  // the read-only queue's, 0 unless this block warmed it before the reply
+                    u.warm_yield_us += sp.warm_late->yield_us();
+                    u.warm_yield_jobs += sp.warm_late->yield_jobs();
+                    u.warm_yield_bypass += sp.warm_late->yield_bypass();
+                }
             }
         }
         if (sp.t_launch1 != clock::time_point{}) {
@@ -2486,11 +2509,18 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 evmc::bytes32 slot{};
             };
             std::vector<RawJob> raw;
-            // The paths the shared warming walked are in the node cache already; skip them only if it walked all it
-            // was given (a cancelled or cut drain leaves some unwalked, and which ones is not recorded).
-            const prefetch::WarmQueue* const warmed =
-                cfg_.prefetch_skip_warmed && sp.shared_warm && warm_queue && out.us.warm_done >= out.us.warm_distinct
+            // The paths the shared warming walked are in the node cache already; skip them only if it walked every path
+            // of their class (a cancelled or cut drain leaves some unwalked, and which ones is not recorded). With
+            // --warm-reads late the read-only queue was not walked before this prefetch: its paths are warmed here.
+            const prefetch::WarmQueue* const warmed_wr =
+                cfg_.prefetch_skip_warmed && sp.shared_warm && warm_queue &&
+                        sp.warm_wr_done.load(std::memory_order_relaxed) >= warm_queue->distinct()
                     ? &*warm_queue
+                    : nullptr;
+            const prefetch::WarmQueue* const warmed_ro =
+                cfg_.prefetch_skip_warmed && sp.shared_warm && sp.warm_late && !sp.late_class &&
+                        sp.warm_ro_done.load(std::memory_order_relaxed) >= sp.warm_late->distinct()
+                    ? &*sp.warm_late
                     : nullptr;
             if (root_writes_only) {
                 // The fold ahead reads only the written keys' paths (the read-only
@@ -2577,7 +2607,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                 r.is_slot ? std::bit_cast<evmc::bytes32>(::silkworm::keccak256(ByteView{r.slot.bytes, 32}))
                                           : owner_of(r.addr);
                             const prefetch::PathJob j2{r.is_slot ? owner_of(r.addr) : evmc::bytes32{}, key};
-                            if (warmed != nullptr && warmed->published(j2)) {
+                            if ((warmed_wr != nullptr && warmed_wr->published(j2)) ||
+                                (warmed_ro != nullptr && warmed_ro->published(j2))) {
                                 ++mine_skipped;
                                 continue;
                             }
@@ -3273,6 +3304,42 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // write set, undo journal and body RLP. `h` is the block's state, node cache and sink; the caller keeps it alive.
         auto late_work = [this, plan](BlockHeld& h, Block& blk, evmc_revision rev2, Bytes bal_row) -> BlockWriteSet {
             const dbtrace::RoleScope late_role{dbtrace::kRoleLateWork};
+            // --warm-reads late: the read-only keys' paths, 32 wide on the pool, before the check below reads them.
+            // The pool has no other caller here: the next block's execute() joins this commit in sync() before
+            // it first uses the pool.
+            {
+                uint32_t late_keys = 0, late_us = 0;
+                if (h.spec_pass && h.spec_pass->late_class && h.warm_late_queue) {
+                    const auto t_late0 = std::chrono::steady_clock::now();
+                    std::atomic<uint32_t> warmed{0};
+                    const unsigned nt = std::min<unsigned>(pool_threads_->size(), kWarmLateWidth);
+                    pool_threads_->parallel_for(nt, [this, plan, &h](unsigned) {
+                        const dbtrace::RoleScope warm_role{dbtrace::kRoleWarmQueue};
+                        auto rt = plan.on_overlay() ? db_.begin_read_overlay() : db_.begin_read();
+                        if (!rt) return;
+                        prefetch::WarmTimes t{};
+                        try {
+                            (void)h.warm_late_queue->drain(
+                                [this, &h, snap = &*rt](const prefetch::PathJob& j) -> size_t {
+                                    if (cfg_.test_hooks && cfg_.test_hooks->warm_class_probe_for_test)
+                                        cfg_.test_hooks->warm_class_probe_for_test(j, 2);
+                                    return prefetch::warm_path(db_, *snap, j.first, j.second, nullptr, &h.node_cache,
+                                                              shared_nodes_.enabled() ? &shared_nodes_ : nullptr);
+                                },
+                                &t);
+                        } catch (...) {
+                            // Speculation only: the check reads what was not warmed.
+                        }
+                        warmed.fetch_add(t.jobs, std::memory_order_relaxed);
+                    });
+                    late_keys = warmed.load(std::memory_order_relaxed);
+                    late_us = static_cast<uint32_t>(std::min<uint64_t>(
+                        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - t_late0).count()), UINT32_MAX));
+                }
+                last_rwo_.warm_late_keys.store(late_keys, std::memory_order_relaxed);
+                last_rwo_.warm_late_us.store(late_us, std::memory_order_relaxed);
+            }
             auto& state2 = *h.state;
             auto& rc2 = *h.rc;
             const auto t_fold = std::chrono::steady_clock::now();

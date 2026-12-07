@@ -136,6 +136,9 @@ struct Outcome {
         //! --warm-yield: the drains' time in the switch's way, the paths it left unwarmed, and the paths warmed after
         //! it went on (the reads in flight). 0 with the flag off.
         uint32_t warm_yield_us{0}, warm_yield_jobs{0}, warm_yield_bypass{0};
+        //! --warm-reads: the paths of each class (written in the block / read-only) and the warming threads' own major
+        //! faults over each class's pre-reply drain. A key a later transaction writes is in the written class.
+        uint32_t warm_ro_keys{0}, warm_wr_keys{0}, warm_ro_mf{0}, warm_wr_mf{0};
         //! The re-speculation of the transactions the serial pass would find stale
         //! (Config::respec, respec.hpp), in none of the sums.
         //! Glossary: docs/host-exec/valid-line.md.
@@ -217,6 +220,9 @@ struct Outcome {
         //! Glossary: docs/host-exec/valid-line.md.
         uint32_t rwo{0}, rwo_nodes_before{0}, rwo_late_us{0}, rwo_nodes_after{0}, rwo_wit_nodes{0}, rwo_root_bad{0},
                  rwo_ws_us{0}, rwo_undo_us{0}, rwo_body_us{0}, rwo_ws_put{0}, rwo_ws_unlink{0};
+        //! --warm-reads late: the previous block's read-only paths warmed after its reply, before the check above
+        //! (keys warmed, us).
+        uint32_t warm_late_keys{0}, warm_late_us{0};
         //! tail: releasing the snapshot; the head and the staged witness; starting the commit thread.
         uint32_t release{0}, stage{0}, commit{0};
         uint32_t probe{0};  //!< the major-fault samples themselves, inside the stretches around them
@@ -462,6 +468,9 @@ struct Outcome {
     std::optional<bool> overcap_arm;
     //! The block's --chain-warm arm when the flag is on or random and the block was speculated; unset otherwise.
     std::optional<bool> chain_warm_arm;
+    //! The block's --warm-reads arm when the flag is late or random (1 = the read-only paths warm after the reply); unset
+    //! otherwise.
+    std::optional<bool> warm_reads_arm;
     //! --spec-race-serial on this block: races begun, won by the pass / the worker, ties (pass's run used, worker done
     //! before the cancel), worker runs dropped, the pass's run time in races it won or tied / lost (us).
     struct SerialRace {

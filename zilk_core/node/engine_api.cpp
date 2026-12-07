@@ -1410,6 +1410,8 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                     : std::string{}) +
                                 (job.out.chain_warm_arm ? ",\"chain_warm\":" + std::to_string(*job.out.chain_warm_arm ? 1 : 0)
                                                        : std::string{}) +
+                                (job.out.warm_reads_arm ? ",\"warm_reads\":" + std::to_string(*job.out.warm_reads_arm ? 1 : 0)
+                                                        : std::string{}) +
                                 // --note-after-reply: 1 when the note work ran after the reply (the worker's wall is us.note_after_us).
                                 ",\"note_after\":" + std::to_string(job.out.us.note_after) +
                                 (job.out.code_hits + job.out.code_misses > 0
@@ -1686,6 +1688,9 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 ",\"rwo_body_us\":" + std::to_string(job.out.us.rwo_body_us) +
                                 ",\"rwo_ws_put\":" + std::to_string(job.out.us.rwo_ws_put) +
                                 ",\"rwo_ws_unlink\":" + std::to_string(job.out.us.rwo_ws_unlink) +
+                                // --warm-reads late: the previous block's read-only paths warmed before that check.
+                                ",\"warm_late_keys\":" + std::to_string(job.out.us.warm_late_keys) +
+                                ",\"warm_late_us\":" + std::to_string(job.out.us.warm_late_us) +
                                 // Plan 4 clocks: exec tail, finish_deferred, execute() entry/exit, --p4-double-read.
                                 p4_parts_json(job.out) +
                                 ",\"commit\":" + std::to_string(job.out.us.commit) +
@@ -1706,6 +1711,12 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 ",\"warm_yield_us\":" + std::to_string(job.out.us.warm_yield_us) +
                                 ",\"warm_yield_jobs\":" + std::to_string(job.out.us.warm_yield_jobs) +
                                 ",\"warm_yield_bypass\":" + std::to_string(job.out.us.warm_yield_bypass) +
+                                // --warm-reads: the paths of each class and the warming threads' own faults over each
+                                // class's pre-reply drain.
+                                ",\"warm_ro_keys\":" + std::to_string(job.out.us.warm_ro_keys) +
+                                ",\"warm_wr_keys\":" + std::to_string(job.out.us.warm_wr_keys) +
+                                ",\"warm_ro_mf\":" + std::to_string(job.out.us.warm_ro_mf) +
+                                ",\"warm_wr_mf\":" + std::to_string(job.out.us.warm_wr_mf) +
                                 // The re-speculation (respec.hpp); its r3 members are there only when the
                                 // block ran a third round.
                                 respec_parts_json(job.out) +

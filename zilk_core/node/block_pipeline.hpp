@@ -90,6 +90,9 @@ class BlockPipeline {
         //! Called with each path the speculative warming is about to warm, on the thread that warms it (the
         //! second pass, over the serial pass's keys, is not hooked). A test makes it slow to stand in for a cold read.
         std::function<void(const prefetch::PathJob&)> warm_probe_for_test;
+        //! --warm-reads: called beside warm_probe_for_test with the class a path is warmed in (0 read-only, 1 written in
+        //! the block, 2 the read-only paths after the reply); the late drain's calls are this hook alone.
+        std::function<void(const prefetch::PathJob&, uint8_t)> warm_class_probe_for_test;
         //! Called with the index of each transaction a speculative worker is about to run, on the thread that
         //! runs it. A test makes it slow to stand in for what the transaction costs, and counts what ran.
         std::function<void(size_t)> spec_run_probe_for_test;
@@ -557,6 +560,13 @@ class BlockPipeline {
         //! Random: per block, VALID line warm_yield, meters us.parts warm_yield_us/_jobs/_bypass. Needs shared warming
         //! (a speculated block) and the prefetch.
         bool warm_yield{false}, warm_yield_random{false};
+        //! --warm-reads: the paths the speculative workers warm are split by class: a key the block writes (any transaction)
+        //! goes in the pre-reply warm, a read-only key's path only in the late class. now (default): both warm before the
+        //! reply, as always. late: the read-only paths are left in their queue and warmed 32 wide after the reply, before
+        //! --root-writes-only's after-reply check (needs it; without it nothing warms them before the full fold).
+        //! Random: per block, VALID line warm_reads 0/1. Meters us.parts warm_ro_keys/wr_keys/ro_mf/wr_mf, and
+        //! warm_late_keys/us for the late drain.
+        bool warm_reads_late{false}, warm_reads_random{false};
         //! How much of the VALID line to print (--log-detail): true, the full line (the
         //! default, and the tests' line); false, the short one -- verdict, block,
         //! arrival/exec, gas, witness bytes, txs, the cache hit/miss and reuse totals,
@@ -1018,6 +1028,8 @@ class BlockPipeline {
     struct {
         std::atomic<uint32_t> late_us{0}, nodes_after{0}, wit_nodes{0}, root_bad{0}, ws_us{0}, undo_us{0},
                               body_us{0}, ws_put{0}, ws_unlink{0};
+        //! --warm-reads late: the read-only paths warmed before that check (keys warmed, us). Same hand-over.
+        std::atomic<uint32_t> warm_late_keys{0}, warm_late_us{0};
     } last_rwo_;
     //! Assembles a deferred witness on the thread that commits `number` (Config::witness_defer) and stages it (or puts it
     //! in `ws` without a witness store), setting `staged` and `dump_due` as the pre-reply path would have.
@@ -1041,6 +1053,8 @@ class BlockPipeline {
         last_rwo_.body_us.store(0, std::memory_order_relaxed);
         last_rwo_.ws_put.store(0, std::memory_order_relaxed);
         last_rwo_.ws_unlink.store(0, std::memory_order_relaxed);
+        last_rwo_.warm_late_keys.store(0, std::memory_order_relaxed);
+        last_rwo_.warm_late_us.store(0, std::memory_order_relaxed);
     }
     //! The write-coalescing meter's tables. Written by the thread that commits, after a commit has landed; read by
     //! execute() once it has joined that thread (the report is also under a lock of its own).

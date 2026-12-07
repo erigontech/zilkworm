@@ -147,6 +147,15 @@ inline bool job_gas_used_for(const BlockPipeline::Config& c, uint64_t number) no
     return c.respec_job_gas_random ? job_gas_used_arm(number) : c.respec_job_gas_used;
 }
 
+//! The block's --warm-reads arm (1 = the read-only paths warm after the reply), a draw by the number under random.
+inline bool warm_reads_late_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
+    return c.warm_reads_late || (c.warm_reads_random && warm_reads_late_arm(number));
+}
+
+//! The threads (and so the queue width) of the after-reply read-only drain: every pool thread that is free takes
+//! a path at once.
+inline constexpr unsigned kWarmLateWidth = 32;
+
 //! --chain-warm's jobs: pos >= 1 of each chain (claimable or left out over the cap) with >= 2 txs, every pos >= 1 declaring
 //! >= min_gas and the chain's own gas limits summing >= chain_gas; in claim order, then left-out order, pos ascending.
 //! A tx with authorizations is skipped (the watched run takes none).
@@ -220,7 +229,8 @@ struct SpecPass {
              BlockPipeline::Outcome& outcome, prefetch::SharedNodeCache* cross_cache,
              std::vector<evmc::bytes32>& skip_source, std::vector<prefetch::PathJob>& jobs,
              std::optional<SpecChains>& chains, prefetch::NodeCache& cache, std::optional<silkworm::ReuseTable>& table,
-             std::optional<prefetch::WarmQueue>& queue, std::optional<silkworm::RespecRun>& rerun,
+             std::optional<prefetch::WarmQueue>& queue, std::optional<prefetch::WarmQueue>& queue_late,
+             std::optional<silkworm::RespecRun>& rerun,
              const std::shared_ptr<const AncestorSet>& ancestors, const HostDb::Overlay* overlay_p)
         : prewarm_launcher{launcher},
           respec_launcher{respec_thread},
@@ -238,6 +248,7 @@ struct SpecPass {
           node_cache{cache},
           reuse_table{table},
           warm_queue{queue},
+          warm_late{queue_late},
           respec{rerun},
           anc_set{ancestors},
           overlay{overlay_p} {}
@@ -263,6 +274,7 @@ struct SpecPass {
             spec_cancel.store(true);
             chain_warm_stop.store(1, std::memory_order_relaxed);
             if (warm_queue) warm_queue->wake();  // threads waiting for paths stop too
+            if (warm_late) warm_late->wake();
             prewarm_launcher->join();
         }
     }
@@ -322,7 +334,8 @@ struct SpecPass {
     std::optional<SpecChains>& spec_chains;     //!< the block's sender chains, claimed by the workers
     prefetch::NodeCache& node_cache;            //!< the per-block node cache the warming fills
     std::optional<silkworm::ReuseTable>& reuse_table;
-    std::optional<prefetch::WarmQueue>& warm_queue;  //!< engaged when the warming is shared
+    std::optional<prefetch::WarmQueue>& warm_queue;  //!< engaged when the warming is shared: the written keys' paths
+    std::optional<prefetch::WarmQueue>& warm_late;   //!< engaged with it: the read-only keys' paths (--warm-reads)
     std::optional<silkworm::RespecRun>& respec;
     const std::shared_ptr<const AncestorSet>& anc_set;
     //! The batch's overlay when this block executes on it (a batched catch-up
@@ -344,12 +357,15 @@ struct SpecPass {
     std::atomic<int64_t> spec_t50_ns{0}, spec_t90_ns{0};
     //! The index of the last transaction any worker published, for the tail's place in the block (Micros::spec_last_index).
     std::atomic<size_t> spec_last_index{0};
-    std::atomic<size_t> spec_warmed{0};
+    std::atomic<size_t> spec_warmed{0};           //!< positions read by the pre-reply drains (both classes)
+    //! --warm-reads: the paths each class's pre-reply drain warmed, and the workers' own major faults over them.
+    std::atomic<uint32_t> warm_ro_done{0}, warm_wr_done{0}, warm_ro_mf{0}, warm_wr_mf{0};
     //! Set when the block is answered without the rest of the speculation: the workers stop at their next transaction.
     std::atomic<bool> spec_cancel{false};
     unsigned spawned = 0;
     bool spec_race{false};                       //!< the barrier releases at the cap and the serial pass runs beside the workers
     bool shared_warm{false};                     //!< the shared queue runs, and every worker can warm from it at once
+    bool late_class{false};                      //!< --warm-reads late for this block: the read-only paths warm after the reply
     std::vector<prefetch::WarmSlot> warm_slots;  //!< each worker's own times, read after the join
     std::vector<SpecSlot> spec_slots;            //!< each worker's own figures, read after the join
     unsigned claimers = 0;
