@@ -116,15 +116,25 @@ private:
 
 Result<AirbenderIdentity> airbender_identity(const BackendConfig& c) {
     if (c.airbender_bin.empty()) return fail("airbender needs --airbender-bin");
-    if (c.airbender_guest.empty()) return fail("airbender needs --airbender-guest (path without .bin)");
-    if (c.airbender_vk.empty()) return fail("airbender needs --airbender-vk");
+    const bool block = !c.airbender_guest.empty() || !c.airbender_vk.empty();
+    if (!block && c.airbender_range_guest.empty())
+        return fail("airbender needs --airbender-guest and --airbender-vk, or --airbender-range-guest");
+    if (block && c.airbender_guest.empty()) return fail("airbender needs --airbender-guest (path without .bin)");
+    if (block && c.airbender_vk.empty()) return fail("airbender needs --airbender-vk");
     AirbenderIdentity id;
-    auto guest = sha256_file(fs::path(c.airbender_guest.string() + ".bin"));
-    if (!guest) return std::unexpected(guest.error());
-    auto vk = sha256_file(c.airbender_vk);
-    if (!vk) return std::unexpected(vk.error());
-    id.guest_sha256 = *guest;
-    id.vk_sha256 = *vk;
+    if (block) {
+        auto guest = sha256_file(fs::path(c.airbender_guest.string() + ".bin"));
+        if (!guest) return std::unexpected(guest.error());
+        auto vk = sha256_file(c.airbender_vk);
+        if (!vk) return std::unexpected(vk.error());
+        id.guest_sha256 = *guest;
+        id.vk_sha256 = *vk;
+    }
+    if (!c.airbender_range_guest.empty()) {
+        auto rg = sha256_file(fs::path(c.airbender_range_guest.string() + ".bin"));
+        if (!rg) return std::unexpected(rg.error());
+        id.range_guest_sha256 = *rg;
+    }
     const std::string key = "airbender:" + c.airbender_bin.string();
     std::string line;
     if (c.version_cache) {
@@ -148,6 +158,22 @@ std::vector<std::string> airbender_argv(const BackendConfig& c, const fs::path& 
                                         const std::string& gpu_label) {
     std::vector<std::string> a = {c.airbender_bin.string(), "--guest-bin", c.airbender_guest.string(), "prove-dir", "--in-dir",
                                   in_dir.string(), "--out-dir", out_dir.string(), "--vk", c.airbender_vk.string(), "--keep-proofs", "8"};
+    if (!gpu_label.empty()) {
+        a.push_back("--gpu-label");
+        a.push_back(gpu_label);
+    }
+    return a;
+}
+
+std::vector<std::string> airbender_range_argv(const BackendConfig& c, const fs::path& in_dir, const fs::path& out_dir,
+                                              const std::string& gpu_label) {
+    std::vector<std::string> a = {c.airbender_bin.string(), "--guest-bin", c.airbender_range_guest.string(), "prove-range-dir",
+                                  "--in-dir", in_dir.string(), "--out-dir", out_dir.string(), "--max-blocks",
+                                  std::to_string(c.airbender_range_max_blocks), "--keep", "16"};
+    if (!c.airbender_calldata.empty()) {
+        a.push_back("--calldata-bin");
+        a.push_back(c.airbender_calldata.string());
+    }
     if (!gpu_label.empty()) {
         a.push_back("--gpu-label");
         a.push_back(gpu_label);

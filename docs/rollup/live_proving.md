@@ -221,6 +221,34 @@ Watch `$RUNDIR/run/live/events.jsonl` for `block` (block proof) events and, per 
 | Loop | `kill $(cat $RUNDIR/run/live.pid)` |
 | Anvil | `kill $(cat $RUNDIR/run/anvil.pid)` |
 
+## 11a. Two legs settle each range 2 of 2
+
+The same loop proves every range with Airbender as well and settles it through `GnosisRangeVerifierMulti` (threshold 2). The server holds one card per prover.
+
+```
+# on the GPU machine: the step 8 server plus the Airbender range prover on its own card
+  --prover zisk:0 --prover airbender:1 --gpus 0,1 \
+  --airbender-bin <z6m_prover_airbender> --airbender-range-guest <rollup guest prefix> \
+  --airbender-calldata <airbender_l1_calldata> --airbender-range-max-blocks 20 --airbender-idle-s 86400 \
+  --airbender-env FSV_DIR=<full_statement_verifiers> --airbender-env RISCV_MERGE_WINDOW=0 \
+  --airbender-env RUST_MIN_STACK=1073741824
+# on the local side: the step 11 loop plus
+  --legs zisk,airbender --airbender-program-vk <auxInput> --airbender-elf-sha256 <sha256 of the guest .bin> \
+  --contracts-dir $T/contracts
+```
+
+| Item | Behaviour |
+|---|---|
+| Deploy | `deploy_zisk_verifier.sh` for the ZisK leg, then the Airbender verifier stack (setup data, null registry, wrap verifier, adapter; reused across test-mode jumps) and the Multi contract, by JSON-RPC from the loop |
+| Airbender leg | Once every block of a range is in the dump, the loop frames them into one MFBD envelope and posts it as an Airbender range job; the next range is posted ahead |
+| Settle | Waits for both proofs, refuses when their 256-byte public values differ, then sends `submitRange(publicValues, [zisk, airbender], mask)` by `eth_sendTransaction` (the calldata is over the 128 KiB argument limit of `cast`) |
+| Failure | An Airbender failure, or no proof `--airbender-timeout-s` (600) after the last witness, fails the range: test mode jumps, strict mode retries both legs |
+| Events | `settle done` adds `legs`, `threshold`, `verifiedLegs`, `airbenderJob`, `airbenderProveMs`, `airbenderWaitMs`; `live/airbender_events.jsonl` holds the Airbender leg's block, wrap, settle and range events for the tracker |
+| Status | `legs`, `threshold`, `airbenderProgramVk` and the last Airbender ranges |
+| Single leg | `--legs zisk` (the default) is the ZisK-only loop of step 11 |
+
+`--range-size` may be up to `--airbender-max-blocks` (20). Sepolia stays a manual step: `submit_range_multi.sh` posts one chosen range to a deployed Multi contract (`two_of_two.md`).
+
 ## 12. Stop everything and confirm the cards are free
 
 ```

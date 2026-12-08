@@ -1,0 +1,12 @@
+--- a/riscv_transpiler/src/jit/impls.rs
++++ b/riscv_transpiler/src/jit/impls.rs
+@@ -711,7 +711,8 @@
+ /// same-opcode, same-base word accesses with immediate stride exactly +4
+ /// starting at `i`. Returns 1 when nothing fuses.
+ fn merged_word_run_g(program: &[Instruction], is_static_target: &[bool], i: usize) -> usize {
+-    const MAX_GROUP_SIZE: usize = 4;
++    // Off: our guests jump into word-store runs.
++    const MAX_GROUP_SIZE: usize = 1;
+ 
+     use InstructionName as Op;
+     let a = &program[i];

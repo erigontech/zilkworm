@@ -145,7 +145,8 @@ def model(d, head, now, window="7d"):
             proofs=len(spans), multi=sum(1 for x in spans if x[1] > x[0]),
             prove_ms=sum(pms) if pms and len(pms) == len(spans) and not a.get("is_mock") else None,
             public=[dict(chain=c.get("chain"), url=c.get("explorer_url"), tx=c.get("tx_hash")) for c in a.get("public_chain") or []],
-            local_tx=a.get("tx_hash")))
+            local_tx=a.get("tx_hash"), total_ms=a.get("total_ms")))
+    ranges = merge_legs(ranges, [p["id"] for p in provers], {s.get("tx_hash"): s for s in sett})
     kinds = {p["id"]: False for p in provers} | {m["id"]: True for m in mock_loops}
     incidents = [dict(type=i.get("type"), prover=i.get("prover_id"), mock=kinds.get(i.get("prover_id")), first=i.get("block_from"),
                       last=i.get("block_to"), opened_at=i.get("opened_at"), detail=i.get("detail"))
@@ -234,6 +235,29 @@ class Tracker:
             return self.data, self.t, self.err
 
 
+def merge_legs(ranges, order, sett):
+    """Range proofs of one range settled in one transaction become one row with a leg per prover."""
+    rank = {p: i for i, p in enumerate(order)}
+    by, out = {}, []
+    for r in ranges:
+        k = (r["first"], r["last"], r["local_tx"]) if r["local_tx"] and not r["mock"] else None
+        if k in by:
+            by[k]["legs"].append(r)
+            continue
+        out.append(r)
+        if k:
+            by[k] = r
+            r["legs"] = [r]
+    for r in out:
+        legs = sorted(r.pop("legs", [r]), key=lambda x: rank.get(x["prover"], len(rank)))
+        ps = (sett.get(r["local_tx"]) or {}).get("proof_system") or ""
+        r["legs"] = [dict(prover=x["prover"], status=x["status"], prove_ms=x["prove_ms"], total_ms=x["total_ms"]) for x in legs]
+        r["threshold"] = int(ps[0]) if ps.endswith("of2") and ps[0].isdigit() else (len(legs) if len(legs) > 1 else None)
+        if len(legs) > 1:
+            r.update(prover=legs[0]["prover"], proofs=legs[0]["proofs"], multi=legs[0]["multi"], prove_ms=legs[0]["prove_ms"])
+    return out
+
+
 def metric_samples(d, head, now, tracker_age):
     """Prometheus samples (name, labels, value) from the tracker data; absent fields give no sample."""
     if not d:
@@ -303,6 +327,8 @@ def metric_samples(d, head, now, tracker_age):
         out += [("z6m_settlement_last_settled_block", lab, top.get("terminal_number")),
                 ("z6m_settlement_last_timestamp_seconds", lab, top.get("anvil_time")),
                 ("z6m_settlement_gas_used", lab, top.get("gas_used")),
+                ("z6m_settlement_verified_legs", lab, int(top["proof_system"][0]) if str(top.get("proof_system") or "").endswith("of2")
+                 else 1 if top.get("proof_system") else None),
                 ("z6m_settlement_unconfirmed", lab, sum(1 for s in items if s.get("status") != "confirmed"))]
     return [x for x in out if x]
 

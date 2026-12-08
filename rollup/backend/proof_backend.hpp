@@ -103,6 +103,9 @@ struct BackendConfig {
     std::chrono::seconds airbender_idle{60};
     std::chrono::seconds airbender_timeout{900};
     std::shared_ptr<AirbenderResident> airbender_resident;  // the card's resident, set per job
+    std::filesystem::path airbender_range_guest;  // rollup guest program prefix: range proofs (prove-range-dir)
+    std::filesystem::path airbender_calldata;     // airbender_l1_calldata
+    uint64_t airbender_range_max_blocks = 20;
     std::string prover = "zisk";            // remote: the server's prover
     std::function<bool()> stop;  // true ends the running command
     std::vector<std::string> env;  // NAME=VALUE added to every tool command

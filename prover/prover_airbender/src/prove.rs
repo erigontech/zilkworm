@@ -61,10 +61,8 @@ impl ProverSettings {
     }
 
     fn build(&self) -> Result<ProgramProver, String> {
-        let source = ProgramSource::from_paths(
-            self.guest.bin_str().map_err(|e| e.to_string())?,
-            Some(self.guest.text_str().map_err(|e| e.to_string())?),
-        );
+        require_patched_build()?;
+        let source = ProgramSource::legacy_binaries(&self.guest.bin, &self.guest.text);
         ProgramProver::new(
             source,
             ProgramProverConfig {
@@ -75,6 +73,14 @@ impl ProverSettings {
                 ..ProgramProverConfig::default()
             },
         )
+    }
+}
+
+/// Proving needs the patched pinned checkout that `cargo_44g.sh` builds against.
+pub fn require_patched_build() -> Result<(), String> {
+    match option_env!("Z6M_AIRBENDER_PATCHED") {
+        Some(_) => Ok(()),
+        None => Err("unpatched build: it cannot replay our guest programs; build with ./cargo_44g.sh".to_string()),
     }
 }
 

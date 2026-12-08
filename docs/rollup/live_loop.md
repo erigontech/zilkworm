@@ -198,6 +198,18 @@ Event fields (version 1): `v`, `ts`, `stage`, `status`, `backend`. Range lines a
 | Settlement | Local anvil only: `--settle-chain` other than `anvil` and a non-loopback `--anvil-rpc` are refused |
 | Server side | An abandoned range job is never deleted; the server drops it after `--range-client-ttl-s`, so run the server with a short TTL (60 s) in test mode |
 
+## Two legs settle a range 2 of 2 (`--legs zisk,airbender`)
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--legs` | `zisk` | `zisk,airbender` proves each range with both zkVMs and settles through `GnosisRangeVerifierMulti` (threshold 2) |
+| `--airbender-program-vk` | required with two legs | The Airbender leg's program key (the L1 wrap's `auxInput`), pinned in the contract |
+| `--airbender-elf-sha256` | required with two legs | sha256 of the Airbender rollup guest program's `.bin`; the server's must match |
+| `--airbender-timeout-s` | 600 | Seconds after the range's last witness before a missing Airbender proof fails the range |
+| `--airbender-max-blocks` | 20 | Most blocks per Airbender range; `--range-size` must not exceed it |
+
+Two legs need `--range-job`, the dump witness source, `--deploy-verifier zisk` and the local anvil. The steps, events and failure rules are in `live_proving.md` step 11a.
+
 ## Behind means the lag is large or growing
 
 | Signal | Rule |

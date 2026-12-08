@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -357,6 +358,8 @@ private:
         std::vector<std::shared_ptr<ZiskResidentClient>> residents;
         std::map<int, std::shared_ptr<ZiskResidentClient>> resident_on;  // by card
         std::map<int, std::shared_ptr<AirbenderResident>> airbender_on;  // by card
+        std::map<int, std::shared_ptr<AirbenderResident>> airbender_range_on;  // by card: range proofs
+        std::string range_elf_sha;  // airbender: the rollup guest program of range proofs
         std::shared_ptr<GpuPool> pool;
     };
     BackendConfig backend_config(const Job& j, std::optional<int> gpu, const std::shared_ptr<ZiskResidentClient>& resident);
@@ -375,6 +378,7 @@ private:
     void set_stage(const std::string& id, const std::string& stage);
     void add_stage_ms(const std::string& id, const std::string& name, uint64_t ms);
     Result<Outcome> run_job(const Job& j, std::optional<int> gpu, const std::shared_ptr<ZiskResidentClient>& resident);
+    Result<Outcome> run_airbender_range(const Job& j, std::optional<int> gpu);
     Result<ProofArtifact> load_artifact(const Job& j) const;
     std::string log_tail(const std::string& id) const;
     std::optional<Job> find_job(const std::string& id);
@@ -547,10 +551,13 @@ Result<void> Service::init_prover(Prover& p, const std::string& block_fp) {
         auto id = airbender_identity(c);
         if (!id) return fail("prover airbender: " + id.error().message);
         p.tool = id->tool;
-        p.fingerprint = sha256_hex("prover:airbender\ntool:" + p.tool + "\nguest:" + id->guest_sha256 + "\nvk:" + id->vk_sha256 + "\n" + block_fp);
+        p.fingerprint = sha256_hex("prover:airbender\ntool:" + p.tool + "\nguest:" + id->guest_sha256 + "\nvk:" + id->vk_sha256 + "\n" +
+                                   (id->range_guest_sha256.empty() ? "" : "rangeGuest:" + id->range_guest_sha256 + "\n") + block_fp);
         p.cfg = c;
-        p.keys = {{"airbenderVkSha256", id->vk_sha256}};
+        p.keys = {{"airbenderVkSha256", id->vk_sha256.empty() ? json(nullptr) : json(id->vk_sha256)}};
+        if (!id->range_guest_sha256.empty()) p.keys["rangeGuestSha256"] = id->range_guest_sha256;
         p.elf_sha = id->guest_sha256;
+        p.range_elf_sha = id->range_guest_sha256;
         return {};
     }
     auto be = make_zisk_backend(c);
@@ -686,7 +693,7 @@ void Service::start_workers() {
         if (!p.spec.gpus.empty()) {
             // One pool for all provers on a shared lock dir.
             GpuPoolOptions po = o_.pool;
-            po.gpus = p.spec.gpus;
+            po.gpus = po.lock_dir.empty() || po.gpus.empty() ? p.spec.gpus : po.gpus;
             po.work_dir = o_.jobs_dir / ".server" / "gpu_pool";
             if (!po.lock_dir.empty() && !shared) shared = std::make_shared<GpuPool>(po);
             p.pool = po.lock_dir.empty() ? std::make_shared<GpuPool>(po) : shared;
@@ -712,10 +719,19 @@ void Service::start_workers() {
                 if (g) rc.env.insert(rc.env.begin(), {"CUDA_VISIBLE_DEVICES=" + std::to_string(*g), "CUDA_DEVICE_ORDER=PCI_BUS_ID"});
                 const std::string tag = g ? "gpu" + std::to_string(*g) : "cpu";
                 const fs::path root = o_.jobs_dir / ".server" / name / tag;
-                auto res = std::make_shared<AirbenderResident>(airbender_argv(rc, root / "in", root / "out", g ? std::to_string(*g) : ""), rc.env,
-                                                               rc.airbender_idle, root / "in", root / "out", root / "resident.log");
-                if (g && p.pool) res->set_lifecycle([pool = p.pool, c = *g, n = name] { pool->hold(c, n); }, [pool = p.pool, c = *g] { pool->unhold(c); });
-                p.airbender_on[g.value_or(-1)] = res;
+                if (!rc.airbender_guest.empty()) {
+                    auto res = std::make_shared<AirbenderResident>(airbender_argv(rc, root / "in", root / "out", g ? std::to_string(*g) : ""),
+                                                                   rc.env, rc.airbender_idle, root / "in", root / "out", root / "resident.log");
+                    if (g && p.pool) res->set_lifecycle([pool = p.pool, c = *g, n = name] { pool->hold(c, n); }, [pool = p.pool, c = *g] { pool->unhold(c); });
+                    p.airbender_on[g.value_or(-1)] = res;
+                }
+                if (!rc.airbender_range_guest.empty()) {
+                    auto res = std::make_shared<AirbenderResident>(
+                        airbender_range_argv(rc, root / "range-in", root / "range-out", g ? std::to_string(*g) : ""), rc.env, rc.airbender_idle,
+                        root / "range-in", root / "range-out", root / "range-resident.log");
+                    if (g && p.pool) res->set_lifecycle([pool = p.pool, c = *g, n = name] { pool->hold(c, n); }, [pool = p.pool, c = *g] { pool->unhold(c); });
+                    p.airbender_range_on[g.value_or(-1)] = res;
+                }
             }
             workers_.emplace_back([this, n = name] { worker(n); });
         }
@@ -739,8 +755,10 @@ void Service::stop() {
         if (v.joinable()) v.join();
     for (auto& [name, p] : provers_)
         for (auto& r : p.residents) r->stop();
-    for (auto& [name, p] : provers_)
+    for (auto& [name, p] : provers_) {
         for (auto& [card, r] : p.airbender_on) r->stop();
+        for (auto& [card, r] : p.airbender_range_on) r->stop();
+    }
 }
 
 BackendConfig Service::backend_config(const Job& j, std::optional<int> gpu, const std::shared_ptr<ZiskResidentClient>& resident) {
@@ -965,7 +983,7 @@ void Service::worker(const std::string& prover) {
         // Lease the card only with work in hand.
         std::optional<GpuPool::Lease> lease;
         if (pool) {
-            auto l = pool->take([this] { return stopping(); }, prover);
+            auto l = pool->take([this] { return stopping(); }, prover, provers_.at(prover).spec.gpus);
             if (!l) return;
             lease = *l;
         }
@@ -1074,6 +1092,76 @@ void Service::worker(const std::string& prover) {
         if (lease) pool->give_back(lease->gpu);
         cv_.notify_all();
     }
+}
+
+// Airbender range proof: the rollup guest program's input proved to the L1 wrap by the card's prove-range-dir.
+Result<Outcome> Service::run_airbender_range(const Job& j, std::optional<int> gpu) {
+    const Prover& p = provers_.at("airbender");
+    if (p.range_elf_sha.empty()) return fail("airbender range proofs need --airbender-range-guest");
+    if (j.program_elf_sha != p.range_elf_sha) return fail("the rollup guest program differs from the one this job was submitted for");
+    const auto it = p.airbender_range_on.find(gpu.value_or(-1));
+    if (it == p.airbender_range_on.end()) return fail("no airbender range prover on this card");
+    if (const auto b = p.airbender_on.find(gpu.value_or(-1)); b != p.airbender_on.end()) b->second->stop();
+    const fs::path d = dir(j.id);
+    set_stage(j.id, "prove");
+    auto ev = it->second->run_job(j.id, d / "input.zin", p.cfg.airbender_timeout, [this] { return stopping(); });
+    if (!ev) return fail(ev.error());
+    const json& e = *ev;
+    auto str = [&](const char* k) { return e.contains(k) && e[k].is_string() ? e[k].get<std::string>() : std::string(); };
+    if (str("event") != "proof") return fail("airbender range proof failed: " + (str("error").empty() ? std::string("no error given") : str("error")));
+    const fs::path src = it->second->out_dir() / j.id;
+    auto calldata = read_file(src / "calldata.hex");
+    if (!calldata) return fail("airbender range proof has no calldata.hex (is --airbender-calldata set?)");
+    std::string hex = *calldata;
+    while (!hex.empty() && std::isspace(static_cast<unsigned char>(hex.back()))) hex.pop_back();
+    if (hex.starts_with("0x")) hex.erase(0, 2);
+    std::string bytes;
+    bytes.reserve(hex.size() / 2);
+    auto nib = [](char c) { return c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10; };
+    if (hex.empty() || hex.size() % 2 != 0 || hex.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)
+        return fail("calldata.hex is not hex");
+    for (size_t i = 0; i < hex.size(); i += 2) bytes.push_back(static_cast<char>(nib(hex[i]) * 16 + nib(hex[i + 1])));
+    std::error_code ec;
+    fs::create_directories(d / "out", ec);
+    const fs::path blob = d / "out" / "program.calldata";
+    if (auto w = write_atomic(blob, bytes); !w) return std::unexpected(w.error());
+    fs::copy_file(src / "statement.json", d / "out" / "statement.json", fs::copy_options::overwrite_existing, ec);
+    const json t = e.contains("timings") && e["timings"].is_object() ? e["timings"] : json::object();
+    auto ms = [&](const char* k) { return t.contains(k) && t[k].is_number_unsigned() ? t[k].get<uint64_t>() : uint64_t{0}; };
+    for (const auto& [k, name] : {std::pair{"executeMs", "execute"}, std::pair{"baseMs", "base"}, std::pair{"recursionMs", "recursion"},
+                                  std::pair{"compressionMs", "compression"}, std::pair{"l1WrapMs", "l1Wrap"}, std::pair{"calldataMs", "calldata"}})
+        if (t.contains(k) && t[k].is_number_unsigned()) add_stage_ms(j.id, name, t[k].get<uint64_t>());
+    const std::string pv = str("publicValues");
+    const json m = {{"kind", "program"},
+                    {"prover", "airbender"},
+                    {"programVk", e.value("auxInput", json(nullptr))},
+                    {"publicInput", e.value("publicInput", json(nullptr))},
+                    {"publicValues", pv.empty() ? json(nullptr) : json(pv)},
+                    {"publicValuesKeccak", e.value("publicValuesKeccak", json(nullptr))},
+                    {"proofBytes", "0x" + hex},
+                    {"calldataBytes", bytes.size()},
+                    {"artifactBytes", e.value("artifactBytes", json(nullptr))},
+                    {"blocks", e.value("blocks", json(nullptr))},
+                    {"cycles", e.value("cycles", json(nullptr))},
+                    {"proveMs", ms("proveMs")},
+                    {"executeMs", ms("executeMs")},
+                    {"calldataMs", ms("calldataMs")},
+                    {"setupMs", e.value("setupMs", json(nullptr))},
+                    {"timings", t},
+                    {"resident", true},
+                    {"tool", e.value("real", true) ? p.tool : p.tool + " fake"}};
+    if (auto w = write_atomic(d / "out" / "program.json", m.dump(2) + "\n"); !w) return std::unexpected(w.error());
+    Outcome out;
+    out.art.backend = "airbender";
+    out.art.prover = "airbender";
+    out.art.blob = blob;
+    out.art.tool = m["tool"].get<std::string>();
+    out.art.proof_bytes = bytes.size();
+    out.art.prove_ms = ms("proveMs") + ms("calldataMs");
+    out.art.resident = true;
+    if (e.contains("setupMs") && e["setupMs"].is_number_unsigned()) out.art.timing["startMs"] = e["setupMs"].get<uint64_t>();
+    if (e.contains("cycles") && e["cycles"].is_number_unsigned()) out.steps = e["cycles"].get<uint64_t>();
+    return out;
 }
 
 Result<ProofArtifact> Service::load_artifact(const Job& j) const {
@@ -1225,6 +1313,7 @@ Result<Outcome> Service::run_job(const Job& j, std::optional<int> gpu, const std
     fs::create_directories(cfg.work_dir, ec);
     ProofStore store(d / "out", j.chain_id);
     Outcome out;
+    if (j.kind == "program" && j.prover == "airbender") return run_airbender_range(j, gpu);
     if (j.kind == "program") {
         if (j.program_elf_sha != elf_sha_) return fail("the guest program ELF differs from the one this job was submitted for");
         auto pp = prove_program(cfg, d / "input.zin", cfg.work_dir);
@@ -1289,6 +1378,8 @@ Result<Outcome> Service::run_job(const Job& j, std::optional<int> gpu, const std
         set_stage(j.id, "prove");
         auto be = make_backend(j.prover, cfg);
         if (!be) return std::unexpected(be.error());
+        if (j.prover == "airbender")
+            if (const auto& on = provers_.at("airbender").airbender_range_on; on.contains(gpu.value_or(-1))) on.at(gpu.value_or(-1))->stop();
         BlockInput li;
         li.block_number = j.to;
         li.slots_file = slots;
@@ -1404,6 +1495,12 @@ HttpResponse Service::health() {
         }
         for (const auto& [card, r] : p.airbender_on)
             if (auto pid = r->pid()) pids.push_back(*pid);
+        json range_pids = json::array();
+        for (const auto& [card, r] : p.airbender_range_on)
+            if (auto pid = r->pid()) {
+                pids.push_back(*pid);
+                range_pids.push_back(*pid);
+            }
         any_resident = any_resident || !pids.empty();
         workers += p.spec.gpus.empty() ? 1 : p.spec.gpus.size();
         provers.push_back({{"name", n},
@@ -1414,7 +1511,10 @@ HttpResponse Service::health() {
                            {"keys", p.keys},
                            {"guestElfSha256", p.elf_sha.empty() ? json(nullptr) : json(p.elf_sha)},
                            {"queue", {{"queued", per[n].first}, {"running", per[n].second}}},
-                           {"residentConfigured", !p.residents.empty() || !p.airbender_on.empty()},
+                           {"residentConfigured", !p.residents.empty() || !p.airbender_on.empty() || !p.airbender_range_on.empty()},
+                           {"rangeProofs", n == "airbender" ? json(!p.range_elf_sha.empty()) : json(true)},
+                           {"rangeGuestSha256", p.range_elf_sha.empty() ? json(nullptr) : json(p.range_elf_sha)},
+                           {"rangeResidentPids", range_pids},
                            {"residentDisabled", disabled},
                            {"residentStartError", start_error.empty() ? json(nullptr) : json(start_error)},
                            {"gpuResident", !pids.empty()},
@@ -1684,9 +1784,29 @@ HttpResponse Service::post_verify(const HttpRequest& r) {
 
 HttpResponse Service::post_program(const HttpRequest& r) {
     if (!media_type_is(r, "application/octet-stream")) return error(415, "/v1/program needs Content-Type: application/octet-stream");
-    if (!provers_.contains("zisk")) return error(400, "program jobs need --prover zisk");
+    const std::string prover = r.query.contains("prover") ? r.query.at("prover") : "zisk";
     std::string sha = lower(r.query.contains("elfSha256") ? r.query.at("elfSha256") : "");
     if (!sha.starts_with("0x")) sha = "0x" + sha;
+    if (prover == "airbender") {
+        const auto it = provers_.find("airbender");
+        if (it == provers_.end() || it->second.range_elf_sha.empty())
+            return error(400, "airbender range proofs need --prover airbender with --airbender-range-guest");
+        if (sha != it->second.range_elf_sha)
+            return error(400, "elfSha256 " + sha + " differs from the server's Airbender rollup guest program " + it->second.range_elf_sha);
+        if (r.body.size() < 16) return error(400, "body is not an MFBD envelope or an EEZ1 batch");
+        uint32_t magic = 0;
+        uint64_t n = 0;
+        std::memcpy(&magic, r.body.data(), 4);
+        std::memcpy(&n, r.body.data() + 8, 8);
+        if (magic == 0x4442464Du && (n == 0 || n > it->second.cfg.airbender_range_max_blocks))
+            return error(400, "the range holds " + std::to_string(n) + " blocks; 1 to " + std::to_string(it->second.cfg.airbender_range_max_blocks) +
+                                  " are allowed (--airbender-range-max-blocks)");
+        if (magic != 0x4442464Du && magic != 0x315A4545u) return error(400, "body is not an MFBD envelope or an EEZ1 batch");
+        const json params = {{"elfSha256", sha}, {"prover", "airbender"}};
+        return submit("program", params, r.body, 0, 0, 0, {}, "airbender", Upload{r.body_ms, r.body.size()});
+    }
+    if (prover != "zisk") return error(400, "program jobs run on prover zisk or airbender");
+    if (!provers_.contains("zisk")) return error(400, "program jobs need --prover zisk");
     if (sha != elf_sha_) return error(400, "elfSha256 " + sha + " differs from the server's guest program ELF " + elf_sha_);
     if (r.body.empty()) return error(400, "body is empty; send the ZisK stdin file");
     const json params = {{"elfSha256", sha}, {"prover", "zisk"}};
@@ -1773,8 +1893,9 @@ HttpResponse Service::get_proof(const std::string& id) {
     if (j->kind == "verify") return error(404, "a verify job has no proof");
     if (j->state != "done") return error(409, "job is " + j->state);
     if (j->kind == "program") {
-        auto bytes = read_file(dir(id) / "out" / "program.snark");
-        if (!bytes) return error(500, "cannot read program.snark");
+        const std::string file = j->prover == "airbender" ? "program.calldata" : "program.snark";
+        auto bytes = read_file(dir(id) / "out" / file);
+        if (!bytes) return error(500, "cannot read " + file);
         return {200, "application/octet-stream", std::move(*bytes)};
     }
     auto a = load_artifact(*j);
@@ -2692,6 +2813,7 @@ int run_prove_server(const std::vector<std::string>& args, std::ostream& out, st
                                    "--range-client-ttl-s", "--range-verify-threads", "--gpu-pool", "--gpu-free-mib",
                                    "--gpu-mem-cmd", "--gpu-pool-poll-ms", "--stage-guest-elf", "--airbender-bin",
                                    "--airbender-guest", "--airbender-vk", "--airbender-idle-s", "--airbender-timeout-s",
+                                   "--airbender-range-guest", "--airbender-calldata", "--airbender-range-max-blocks",
                                    "--max-blocks-per-proof", "--range-batching", "--range-batch-steps", "--range-batch-min"};
         f.insert(std::begin(kBackendValueFlags), std::end(kBackendValueFlags));
         return f;
@@ -2758,8 +2880,6 @@ int run_prove_server(const std::vector<std::string>& args, std::ostream& out, st
             if (std::string(f) == "--gpu-free-mib") o.pool.free_mib = v;
             else o.pool.poll = std::chrono::milliseconds(v);
         }
-        for (const auto& pa : prover_args)
-            if (pa.find(':') != std::string::npos) return usage("--prover " + pa + ": with --gpu-pool give the cards with --gpus");
         opt["--gpu"] = "1";
     } else {
         for (const char* f : {"--gpu-free-mib", "--gpu-mem-cmd", "--gpu-pool-poll-ms"})
@@ -2786,6 +2906,14 @@ int run_prove_server(const std::vector<std::string>& args, std::ostream& out, st
             if (pooled) ps.gpus = o.pool.gpus;
             else if (ps.name != "zisk") return usage("--prover " + pa + " needs :GPUS or --gpu-pool");
             else ps.gpus = {0};
+        } else if (pooled) {
+            // A pooled prover may keep to some of the pool's cards.
+            auto g = parse_gpu_list(pa.substr(colon + 1));
+            if (!g) return usage("--prover " + pa + ": " + g.error().message);
+            for (int c : *g)
+                if (std::find(o.pool.gpus.begin(), o.pool.gpus.end(), c) == o.pool.gpus.end())
+                    return usage("--prover " + pa + ": card " + std::to_string(c) + " is not in --gpus");
+            ps.gpus = *g;
         } else {
             const std::string rest = pa.substr(colon + 1);
             if (rest.find(':') != std::string::npos) return usage("--prover " + pa + ": flags after GPUS are not supported");
@@ -2855,11 +2983,26 @@ int run_prove_server(const std::vector<std::string>& args, std::ostream& out, st
         if (auto r = apply_backend_flags(opt, kBackend, o.base); !r) return usage(r.error().message);
     }
     if (airbender_served) {
-        for (const char* req : {"--airbender-bin", "--airbender-guest", "--airbender-vk"})
-            if (!opt.contains(req)) return usage(std::string("--prover airbender needs ") + req);
+        if (!opt.contains("--airbender-bin")) return usage("--prover airbender needs --airbender-bin");
+        if (!opt.contains("--airbender-range-guest"))
+            for (const char* req : {"--airbender-guest", "--airbender-vk"})
+                if (!opt.contains(req)) return usage(std::string("--prover airbender needs ") + req + " (or --airbender-range-guest)");
+        if (opt.contains("--airbender-guest") != opt.contains("--airbender-vk"))
+            return usage("--airbender-guest and --airbender-vk go together");
         o.base.airbender_bin = opt["--airbender-bin"];
-        o.base.airbender_guest = opt["--airbender-guest"];
-        o.base.airbender_vk = opt["--airbender-vk"];
+        if (opt.contains("--airbender-guest")) o.base.airbender_guest = opt["--airbender-guest"];
+        if (opt.contains("--airbender-vk")) o.base.airbender_vk = opt["--airbender-vk"];
+        if (opt.contains("--airbender-range-guest")) o.base.airbender_range_guest = opt["--airbender-range-guest"];
+        if (opt.contains("--airbender-calldata")) {
+            if (!opt.contains("--airbender-range-guest")) return usage("--airbender-calldata needs --airbender-range-guest");
+            o.base.airbender_calldata = opt["--airbender-calldata"];
+        }
+        if (opt.contains("--airbender-range-max-blocks")) {
+            uint64_t v = 0;
+            if (!parse_u64(opt["--airbender-range-max-blocks"], v) || v == 0 || v > kGuestMaxBlocks)
+                return usage("--airbender-range-max-blocks must be 1.." + std::to_string(kGuestMaxBlocks));
+            o.base.airbender_range_max_blocks = v;
+        }
         for (const auto& e : airbender_env)
             if (e.find('=') == std::string::npos || e.starts_with('=')) return usage("--airbender-env wants NAME=VALUE, got '" + e + "'");
         o.base.airbender_env = airbender_env;

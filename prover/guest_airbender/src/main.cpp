@@ -1,6 +1,9 @@
 // Airbender zkVM guest — Ethereum block execution.
 
 #include <zilk_core/dev/state_transition.hpp>
+#ifdef Z6M_ROLLUP
+#include <zilk_core/dev/public_values_v1.hpp>
+#endif
 #include <cstdint>
 #include <cstring>
 #include <span>
@@ -36,6 +39,26 @@ int main()
     std::string msg = "[state_transition] run successful, gas used: " + std::to_string(result);
     sys_println(msg.c_str());
 
+#ifdef Z6M_ROLLUP
+    // keccak256 of the v1 public values.
+    namespace pv1 = silkworm::cmd::state_transition::public_values_v1;
+    if (!r.success) [[unlikely]] {
+        airbender::finish_error();
+    }
+    uint8_t pv[pv1::kSize];
+    pv1::pack(r, pv);
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string line = "[rollup] public values: ";
+    for (const uint8_t b : pv) {
+        line += kHex[b >> 4];
+        line += kHex[b & 15];
+    }
+    sys_println(line);
+    const ethash_hash256 digest = ethash_keccak256(pv, sizeof(pv));
+    uint32_t out[8];
+    std::memcpy(out, digest.bytes, sizeof(out));
+    airbender::finish_success(out);
+#else
     // The public output is the hash of the last block the run validated, its bytes in order as
     // little-endian words (zero when no block was validated: an EJSN success, or an MFBD whose
     // every block is flagged expected-invalid). The hash binds that block's chain: its bundle's
@@ -45,4 +68,5 @@ int main()
     uint32_t out[8];
     std::memcpy(out, r.block_hash.bytes, sizeof(out));
     airbender::finish_success(out);
+#endif
 }

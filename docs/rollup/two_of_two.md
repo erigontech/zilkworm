@@ -1,0 +1,208 @@
+# A range is accepted only when a ZisK proof and an Airbender proof agree
+
+The settlement contract `contracts/src/GnosisRangeVerifierMulti.sol` accepts a Gnosis block range only when two independent proof systems, ZisK and Airbender, each verify a proof of the same 256-byte public values. Public values: `public_inputs.md`. Single-leg contract: `settlement.md`. ZisK leg: `wrapper.md`.
+
+## Both legs prove one statement
+
+| Item | ZisK leg | Airbender leg |
+|---|---|---|
+| Guest program | `prover/guest_zisk` with `Z6M_ROLLUP=ON` | `prover/guest_airbender` with `Z6M_ROLLUP=ON` (`make z6m_guest_airbender_rollup`) |
+| Shared code | `zilk_core` state transition, `public_values_v1::pack`, chain read from the input at run time | Same sources, same selection |
+| Input | MFBD range (up to 64 blocks) or EEZ1 batch | Same files; `prove-range` admits 10 blocks by default (`--max-blocks`) |
+| Failed run | Commits nothing | Commits nothing (`finish_error`) |
+| Committed output | The 64 public-values slots | `keccak256` of the 256-byte stream as eight LE u32 words (x10..x17) |
+| Program identity | `programVK`, `rootC` of the ZisK program | The recursion chain hash the wrap reports as `auxInput` (x18..x25) |
+| L1 proof | pilfflonk over BN254 | GKR + WHIR over Proth120 (zksync-airbender `verifier_evm`, PR #609 split) |
+
+## The two guest programs commit identical public values
+
+Each input ran in both emulators: ziskemu 1.4.0 on the ZisK rollup guest program and the Airbender simulator on the Airbender rollup guest program. The 256 bytes matched byte for byte, and `keccak256` of the ZisK output equalled the Airbender output words.
+
+| Input | Blocks | Airbender cycles | keccak256(public values) |
+|---|---:|---:|---|
+| Gnosis range 49671300..49671309 | 10 | 449,930,505 | `0xccdc6e2a...1cc8` |
+| Gnosis range 49671310..49671311 | 2 | 89,904,675 | `0x4ec8ad7c...09e0` |
+| Gnosis range of 5 blocks | 5 | 247,700,729 | `0x0c6f2da0...76cf` |
+| Gnosis block 49669471 | 1 | 43,706,450 | `0x2816c00b...489d` |
+| EEZ1 batch 211..216 | 0 | 1,265,193 | `0x11704d4c...d1fc` |
+| Blocks 49671300 and 49671302 (gap) | 2 | fails | nothing committed |
+
+The prover's cycle limit is 1,073,741,822, so a range holds about 20 Gnosis blocks of this size. The guest program accepts up to 64.
+
+## The settlement contract counts legs against a threshold
+
+| Property | Detail |
+|---|---|
+| Legs | 1 to 8; each `(verifier, programVK, rootC, recurserVK)`, immutable |
+| Threshold | Immutable; 2 of 2 for ZisK plus Airbender |
+| State machine | As `GnosisRangeVerifier`: stored terminal triple, anchor must match, terminal must ascend, permissioned poster, no admin |
+| `submitRange(publicValues, proofs[], aggregateMask)` | One proof per leg in leg order; an empty entry skips the leg; any supplied proof that fails reverts |
+| Event | `RangeVerified` with bitmasks of verified and aggregate legs |
+| Constructor checks | Zero chain, poster, verifier or key; equal keys; duplicate verifier; duplicate `proofSystem()` |
+| ZisK adapter | `ZiskVerifierAdapter` plugs in unchanged |
+
+## The Airbender adapter binds program and statement
+
+`contracts/src/AirbenderVerifierAdapter.sol` implements `IZkProgramVerifier`.
+
+| Check | Error |
+|---|---|
+| `rootC` equals the wrap verifier's code hash (covers registry, setup address, setup hash, final PC) | `WrapVerifierMismatch` |
+| Public values are the 512-byte verifier form with zero padding | `BadPublicValuesLength`, `NonZeroPadding` |
+| The wrap verifier accepts the proof under `staticcall` | `ProofRejected`, `BadVerifierReturn` |
+| `auxInput` equals `programVK` | `ProgramMismatch` |
+| `publicInput` equals `keccak256` of the 256-byte stream | `PublicValuesMismatch` |
+
+The wrap verifier reports each proof to a registry. `AirbenderNullRegistry` accepts every mark without storage, so the verifier runs under `staticcall`; the settlement contract keeps the state.
+
+## The wrap verifier is vendored from PR #609
+
+| Item | Value |
+|---|---|
+| Source | `matter-labs/zksync-airbender` PR #609, head `7c1e2691e05d7ee6ee71d221a9b9f4494c7e56af`, `verifier_evm/generated_contracts/pessimistic_conjecture/merged/` |
+| Files | `contracts/airbender/src/GkrWhirVerifier.sol`, `contracts/airbender/setup.json`, `contracts/airbender/test/fixtures/{single_tx_calldata,verified_mark}.hex`, copied unchanged |
+| Licence | Repository `MIT OR Apache-2.0`; the generated files carry `SPDX-License-Identifier: UNLICENSED` |
+| Upstream status | Unmerged, changes requested; the head can move. The pinned commit is the head of an open upstream pull request and a local mirror is kept outside the tree |
+| Compiler | solc 0.8.38, `via_ir`, 1 optimizer run, EVM `osaka`: `FOUNDRY_PROFILE=airbender` |
+| Soundness mode | Pessimistic conjecture, 2^21 wrap |
+| Prover crates | The same commit in `prover/prover_airbender/Cargo.toml` and `prover/airbender_l1_calldata/Cargo.toml` |
+
+## Gas and sizes
+
+| Item | Value |
+|---|---:|
+| Wrap verifier runtime | 20,287 B |
+| Setup data contract runtime | 16,410 B |
+| `AirbenderVerifierAdapter` runtime (0.8.38 / 0.8.20) | 1,095 B / 1,366 B |
+| `GnosisRangeVerifierMulti` runtime | 3,191 B |
+| `AirbenderNullRegistry` runtime | 144 B |
+| Upstream proof calldata | 64,726 B |
+| Upstream proof, one transaction to the verifier (Osaka, anvil receipt) | 3,176,329 gas |
+| Verifier execution under `staticcall` | 2,132,150 gas |
+| Through the adapter, execution | 2,311,859 gas |
+| Setup data contract creation | 3,594,276 gas |
+| Wrap verifier creation | 4,444,625 gas |
+| `submitRange`, 2 of 2 with mock legs | 108,549 gas |
+| Real range proof, wrap verifier execution (forge) | 3,180,813 gas |
+| Real range proof through the adapter, `staticcall` (forge) | 2,195,405 gas |
+| Real 2 of 2 `submitRange`, execution (forge) | 3,737,015 gas |
+| Real 2 of 2 `submitRange`, Osaka anvil receipt | 3,695,605 gas |
+| Real 2 of 2 `submitRange`, Sepolia receipt | 4,625,304 gas |
+| Airbender leg alone, Sepolia `eth_estimateGas` | 4,191,627 gas |
+| Range proof artifact (zlib) / calldata / ZisK proof | 505 KB / 64,726 B / 6,752 B |
+
+Every runtime is under the 24,576-byte limit. The receipt figure uses `AirbenderNullRegistry`; upstream reports 3,289,095 gas with a registry that stores the mark. Sepolia prices code deposit and calldata above Osaka, so its receipts run higher.
+
+## The range prover runs one bundle through every stage
+
+| Step | Command | Output |
+|---|---|---|
+| Execute | `z6m_prover_airbender --guest-bin <rollup guest> execute-range --file-name range.mfbd` | Public values, keccak, cycles |
+| Prove | `z6m_prover_airbender --guest-bin <rollup guest> prove-range --file-name range.mfbd --target l1` | `range.l1.json.zlib`, `public_values.bin`, `statement.json` |
+| Resume | `prove-range --target <stage> --resume <earlier artifact>` | Next stage from a stored artifact |
+| Calldata | `airbender_l1_calldata range.l1.json.zlib <dir>` | `calldata.hex`, `verified_mark.hex` |
+
+The pinned prover crates carry three patches applied by `cargo_44g.sh`: the 44 GiB GPU arena preset, a 256 MiB worker stack, and `airbender_no_word_fusion.patch`. At 7c1e269 the JIT fuses runs of word stores, and the guest program jumps into such runs (evmone keccak, `memset`), so the replayer panics with `expected zero timestamp for non-determinism record`. The patch sets `MAX_GROUP_SIZE` to 1.
+
+Stages are base, unrolled recursion, unified recursion, compression and the L1 wrap. `prove-range` checks that the wrap's `publicInput` equals `keccak256` of the executed public values. `airbender_l1_calldata` is a separate crate because the encoder's crate enables `deterministic_pow`, which must stay off in the prover. On upstream's own L1 artifact it reproduces upstream's calldata and verified mark byte for byte.
+
+## A real Gnosis range proves in about 32 seconds
+
+Range proofs ran on one GPU with the 44 GiB arena (45.5 GB VRAM at every size, peak host RSS 47.4 GB). Times in milliseconds.
+
+| Blocks | Cycles | Base | Recursion and compression | L1 wrap | Total | Wall with setup |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 54.2M | 3,212 | 4,212 | 11,941 | 19,365 | 48.8 s |
+| 2 | 95.0M | 4,269 | 4,534 | 11,972 | 20,775 | 48.7 s |
+| 5 | 221.0M | 7,258 | 4,584 | 12,700 | 24,542 | 53.5 s |
+| 10 | 438.8M | 11,835 | 6,671 | 13,189 | 31,695 | 61.9 s |
+
+The wrap costs about 12 s at any size; base proving grows with cycles. Setup (about 20 s) is paid once per process. The per-block guest program on the same pin proves block 49672610 (54.2M cycles) in a median 3,706 ms.
+
+## The Airbender program identity is the recursion chain hash
+
+| Item | Value |
+|---|---|
+| `programVK` of the Airbender leg | `0x46414bf7c4765cdcd58ab161d1dd2c50c6cf95b25f29f1f75bf774b63a41d05a` |
+| Source | Registers x18..x25 of the L1 wrap's final state (`auxInput`) |
+| Depends on | Rollup guest program b7afee01, the 7c1e269 pessimistic verifier programs, and zero unrolled recursion layers |
+| Reproduce | Any `prove-range` or `prove-range-dir` with that guest program (`statement.json` or event field `auxInput`) |
+
+The key is the recursion chain hash the host computes for the guest program (its .bin and .text, the recursion verifier programs and the recursion depth). The wrap's `auxInput` equals it, and `prove-range` refuses a proof whose `auxInput` differs from the artifact's chain hash. Upstream's `compute_trusted_params` stops before the L1 wrap, so setups alone do not give it; the chain hash of the artifact at the pinned depth does.
+
+The key also depends on the recursion depth. Left to itself the pipeline adds one unrolled recursion layer once the base proof is large (about 440M cycles and up for this guest program), and that depth wraps to `0x0ccdc5b815da1e328ed4e8ca0b9aace15866f722889070106402970d747d14e3`. Live 10-block ranges cross that size, so the range commands default `RECURSION_UNROLLED_LAYERS` to 0 and every range carries the key above.
+
+| Unrolled layers | Base proof | `auxInput` |
+|---|---|---|
+| 0 (pinned) | Any size | `0x46414bf7...d05a` |
+| 1 (pipeline's own choice) | About 440M cycles and up | `0x0ccdc5b8...14e3` |
+
+## Range 49672610..49672619 is accepted on Sepolia by both legs
+
+The range was already settled by ZisK. The Airbender range proof commits the same `keccak256` of the public values, `0x78e14a02e8...9a4b`.
+
+| Item | Value |
+|---|---|
+| Contracts | `settlement_deployments.md`, record 20261207T224259Z |
+| `GnosisRangeVerifierMulti` | `0x8cdbdc8e0f645b5479546f22f1cd3213391e9234`, 2 of 2, anchor 49672609 |
+| Submission | tx `0xa2a528ec524e1085eb15622de2f24c46b952a72bf57d7345b307b840d0dd579c`, block 12291549, gas 4,625,304 |
+| Deploy | `rollup/scripts/deploy_settlement.sh --airbender-program <auxInput>` reuses an existing ZisK verifier and adapter |
+| Submit | `rollup/scripts/submit_range_multi.sh --public-values pv.hex --proof zisk.hex --proof airbender.hex --aggregate-mask 1` |
+
+Calldata above the 128 KiB argument limit is signed by digest in `settle_signer.py`.
+
+| Posting another range to this contract | Rule |
+|---|---|
+| Anchor | The contract accepts only a range whose first block is its stored terminal plus one: today 49672620 |
+| Live loop ranges | They follow the chain head and jump in test mode, so they do not start at that terminal |
+| A range at the head | Needs a new `GnosisRangeVerifierMulti` anchored just before it (`deploy_settlement.sh --airbender-program <auxInput>`) |
+| Tool | `submit_range_multi.sh`, by hand; the live loop settles on the local anvil only |
+
+## The live loop settles every range 2 of 2 on a local anvil
+
+`z6m_live.py --legs zisk,airbender` (`live_proving.md` step 11a) proves each 10-block range with ZisK on one card and with the resident Airbender range prover on the other, checks that the two 256-byte public values are equal, and sends both proofs to `GnosisRangeVerifierMulti` (threshold 2).
+
+| Part | Design |
+|---|---|
+| Airbender prover | `prove-range-dir`: setup once (about 21 s), then one range per input file; the simulator run overlaps the GPU proof |
+| Proving service | The Airbender range proof is a program job (`POST /v1/program?prover=airbender`) on the same job API, store and GPU pool as ZisK; `--prover zisk:0 --prover airbender:1` keeps each prover on its own card |
+| Loop | Posts the Airbender range once every block of it is in the witness dump, one range ahead; settlement waits for both |
+| Contracts | The loop deploys the Airbender verifier stack once per anvil and a Multi contract per anchor |
+
+Measured over 31 minutes on two 48 GB cards, 35 ranges of 10 blocks, all settled with both legs verified. Seconds unless noted.
+
+| Measure | Median | p90 | Max |
+|---|---:|---:|---:|
+| Range's last block to 2 of 2 settlement | 31.7 | 35.0 | 40.4 |
+| ZisK: block proofs of the range | 19.5 | 22.5 | 35.0 |
+| Airbender: last witness to wrapped proof | 29.1 | 31.4 | 34.4 |
+| Airbender: execute (overlaps the proof) | 2.1 | 2.4 | 2.6 |
+| Airbender: base | 11.2 | 12.4 | 14.3 |
+| Airbender: recursion and compression | 4.5 | 4.9 | 5.3 |
+| Airbender: L1 wrap | 12.6 | 13.7 | 13.8 |
+| Settlement waiting for Airbender | 6.6 | 9.1 | 10.3 |
+| Settlement gas | 3,698,014 | 3,698,979 | 3,699,744 |
+
+| Resource | Peak |
+|---|---|
+| Card 0 (ZisK) | 42.5 GB VRAM |
+| Card 1 (Airbender) | 45.6 GB VRAM |
+| ZisK resident RSS | 29.7 GB |
+| Airbender range prover RSS | 47.7 GB |
+| Container anon plus shmem | about 80 GB of a 94 GB limit |
+
+Ranges held 339M to 585M cycles. The only jump in the window was a planned prove server restart. Ten-block ranges keep up with the chain, so 20-block ranges were not needed; the loop allows them (`--range-size 20`).
+
+## Tests
+
+| Suite | Tests | Covers |
+|---|---:|---|
+| `contracts/test/GnosisRangeVerifierMulti.t.sol` | 23 | Both legs, either leg alone, 1 of 2, 2 of 3, wrong and tampered public values, replay, poster, proof count, aggregate mask, program and wrap mismatch, constructor checks, adapter statement, gas, sizes |
+| `contracts/airbender/test/AirbenderTwoOfTwo.t.sol` | 9 | Real ZisK and Airbender proofs of range 49672610..49672619: wrap, adapter, tampered proof, 2 of 2 accepted, either leg missing, Airbender leg of another range, ZisK leg against another range |
+| `contracts/airbender/test/AirbenderWrap.t.sol` | 6 | Upstream proof by call and `staticcall`, tampered proofs, adapter reaching `PublicValuesMismatch` and `ProgramMismatch`, adapter gas, sizes |
+| `prover/prover_airbender` unit tests | 21 | Statement parsing, output byte order, envelope header, the resident's input order and pruning |
+| `rollup/prover_service` prove server | 53 | Airbender range proofs as program jobs on the prover's own card, a failed range proof failing its job (fake prover `rollup/backend/tests/fake_airbender.sh`) |
+| `rollup/live/test_z6m_live.py` | 94 | Airbender leg against a fake service, envelope framing, two-leg flags, settlement waiting, failing and sending both proofs, the Airbender event feed |
+| `gnoproofs/test_incidents.py`, `tools/dashboard` | 9, 23 | Multi `RangeVerified` logs as `2of2`, one range row per range with a leg per prover, `z6m_settlement_verified_legs` |
+
+Run `forge build`, `forge test` and `FOUNDRY_PROFILE=airbender forge test` in `contracts/`; the 2 of 2 test loads the default `ZiskVerifier` artifact.

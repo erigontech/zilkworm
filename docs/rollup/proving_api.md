@@ -404,6 +404,27 @@ Local mode runs inspect and verify on the same host as the prover. Remote mode w
 | Failed block | Job fails with the event's `error` (preflight, prove or verify stage) |
 | Health | Lists the prover with `guestElfSha256` (guest sha), `keys.airbenderVkSha256`, `gpuResident` |
 
+## Airbender range proofs are program jobs on the prover's own cards
+
+With `--airbender-range-guest`, `POST /v1/program?prover=airbender&elfSha256=<sha256 of PREFIX.bin>` takes one MFBD envelope of up to `--airbender-range-max-blocks` blocks (or an `EEZ1` batch) and returns one range proof wrapped for L1. Each held card runs one resident `z6m_prover_airbender prove-range-dir`: setup about 20 s once, then about 30 s per 10-block range. The job is the same program job kind as ZisK's, on the same job API, store and GPU pool.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--airbender-range-guest PREFIX` | off | Rollup guest program path without `.bin`/`.text`; turns on Airbender range proofs. The block guest, `--airbender-guest` and `--airbender-vk`, become optional |
+| `--airbender-calldata PATH` | none | `airbender_l1_calldata`; without it the result has no proof bytes |
+| `--airbender-range-max-blocks N` | 20 | Most blocks in one range, 1 to 64 |
+| `--prover airbender:1` | none | With `--gpu-pool`, the cards the prover may lease, within `--gpus`; `--prover zisk:0 --prover airbender:1 --gpus 0,1` keeps each prover on its own card |
+
+| Behavior | Detail |
+|---|---|
+| Input check | `elfSha256` must equal the range guest's; the body must start with `MFBD` (1 to max blocks) or `EEZ1`; otherwise 400 |
+| Card | A range job stops the card's block resident first, and a block job stops the range resident |
+| Result | `program.json`: `programVk` (the wrap's `auxInput`), `publicInput`, `publicValues` (256 bytes), `publicValuesKeccak`, `proofBytes` (wrap verifier calldata), `blocks`, `cycles`, `proveMs`, `timings` |
+| Proof | `GET /v1/jobs/{id}/proof` returns the calldata bytes |
+| Stage timers | `queue`, `gpuLock`, `start` (setup, first job only), `execute`, `base`, `recursion`, `compression`, `l1Wrap`, `calldata` |
+| Program key | The range commands default `RECURSION_UNROLLED_LAYERS` to 0, so every range wraps to one `auxInput` |
+| Health | The prover lists `rangeProofs`, `rangeGuestSha256` and `rangeResidentPids` |
+
 ## The server takes the backend's flags
 
 ```
@@ -422,7 +443,7 @@ z6m_prove_server --jobs-dir DIR [--listen 127.0.0.1:8080] [--prover NAME]... [--
 |---|---|---|
 | `--jobs-dir` | required | Job store, survives restarts |
 | `--listen` | `127.0.0.1:8080` | Loopback only |
-| `--prover NAME` | `zisk` | Repeatable; selects a backend, each with its own backend config and keys fingerprint. `airbender` serves block proofs only, see Airbender block proofs. `NAME:GPUS` is deprecated: per-prover cards without a pool, refused with `--gpu-pool` |
+| `--prover NAME` | `zisk` | Repeatable; selects a backend, each with its own backend config and keys fingerprint. `airbender` serves block proofs and, with `--airbender-range-guest`, range proofs as program jobs. `NAME:GPUS` picks the prover's cards; with `--gpu-pool` they must be within `--gpus` |
 | `--gpu-pool DIR` | off | Absolute lock directory, created if missing; turns on `--gpu`. See GPU scheduling |
 | `--gpus LIST` | env `GPU_ORDER`, else `0,1` with a pool | Pool cards in preference order; without a pool, needs `--gpu` |
 | `--gpu-free-mib`, `--gpu-mem-cmd`, `--gpu-pool-poll-ms` | 2000, `nvidia-smi ... -i {gpu}`, 3000 | Pool only: free below this many MiB in use, the command that prints them (`{gpu}` replaced, first number read; a failed check counts as busy), retry interval |

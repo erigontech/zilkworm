@@ -18,5 +18,17 @@ out = "out-poseidon1"
 cache_path = "cache-poseidon1"
 remappings = ["forge-std/=lib/forge-std/src/", "zisk/=lib/zisk-contracts/poseidon1/", "family/=family/poseidon1/"]
 
+# Airbender L1 wrap verifier (PR #609 split), compiled as upstream compiles it.
+[profile.airbender]
+src = "airbender/src"
+test = "airbender/test"
+out = "out-airbender"
+cache_path = "cache-airbender"
+solc_version = "0.8.38"
+evm_version = "osaka"
+via_ir = true
+optimizer_runs = 1
+fs_permissions = [{ access = "read", path = "airbender" }, { access = "read", path = "out" }]
+
 [fuzz]
 runs = 1024

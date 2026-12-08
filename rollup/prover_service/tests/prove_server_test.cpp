@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstring>
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
@@ -1747,7 +1748,7 @@ TEST_CASE("gpu pool: two cards prove in parallel, a busy card is skipped", "[pro
     Fixture fx("pool_two");
     const fs::path locks = fx.dir / "locks";
     CHECK(run_server_exit(with_args(fx.server_args(fx.dir / "jobs"), {"--gpu-pool", "rel/locks"})) == 2);
-    CHECK(run_server_exit(with_args(fx.server_args(fx.dir / "jobs"), {"--gpu-pool", locks.string(), "--prover", "zisk:0"})) == 2);
+    CHECK(run_server_exit(with_args(fx.server_args(fx.dir / "jobs"), {"--gpu-pool", locks.string(), "--prover", "zisk:2"})) == 2);
     CHECK(run_server_exit(with_args(fx.server_args(fx.dir / "jobs"), {"--gpu-free-mib", "10"})) == 2);
     Server s(with_args(fx.server_args(fx.dir / "jobs", fx.wrapper().string()), pool_args(fx, locks, "0,1")), fx.dir / "srv");
     const json h = http(s.port, "GET", "/v1/health").j();
@@ -2467,4 +2468,107 @@ TEST_CASE("prove server: a program job fails when the guest program ELF is not t
         const json j = s.wait(id, "failed");
         CHECK(j["error"].get<std::string>().find("ELF differs") != std::string::npos);
     }
+}
+
+namespace {
+
+// MFBD envelope header for `n` bundles, then filler.
+std::string range_envelope(uint64_t n, size_t extra = 64) {
+    std::string b(16 + extra, '\x11');
+    const uint32_t magic = 0x4442464D, version = 1;
+    std::memcpy(b.data(), &magic, 4);
+    std::memcpy(b.data() + 4, &version, 4);
+    std::memcpy(b.data() + 8, &n, 8);
+    return b;
+}
+
+}  // namespace
+
+TEST_CASE("prove server: airbender range proofs are program jobs on the prover's own card", "[prove_server][airbender][program]") {
+    Fixture fx("ab_range");
+    std::ofstream(fx.dir / "rguest.bin") << "rollup guest";
+    std::ofstream(fx.dir / "rguest.text") << "text";
+    const std::string rsha = sha_hex("rollup guest");
+    const fs::path ablog = fx.dir / "ab.log", locks = fx.dir / "locks";
+    const std::string pv = "0x" + std::string(512, 'c');
+    setenv("FAKE_AB_PV", pv.c_str(), 1);
+    const std::vector<std::string> ab = {"--prover", "zisk:0", "--prover", "airbender:1", "--airbender-bin", ROLLUP_FAKE_AIRBENDER,
+                                         "--airbender-range-guest", (fx.dir / "rguest").string(), "--airbender-calldata", "/bin/true",
+                                         "--airbender-env", "FAKE_AB_LOG=" + ablog.string(), "--airbender-idle-s", "1"};
+    CHECK(run_server_exit(with_args(fx.server_args(fx.dir / "j0"), {"--prover", "airbender:1", "--airbender-bin", ROLLUP_FAKE_AIRBENDER,
+                                                                    "--airbender-guest", (fx.dir / "rguest").string()})) == 2);
+    CHECK(run_server_exit(with_args(with_args(fx.server_args(fx.dir / "j1"), pool_args(fx, locks, "0,1")),
+                                    {"--prover", "airbender:2", "--airbender-bin", ROLLUP_FAKE_AIRBENDER, "--airbender-range-guest",
+                                     (fx.dir / "rguest").string()})) == 2);
+    Server s(with_args(with_args(fx.server_args(fx.dir / "jobs"), pool_args(fx, locks, "0,1")), ab), fx.dir / "srv");
+    const json h = http(s.port, "GET", "/v1/health").j();
+    REQUIRE(h["provers"].size() == 2);
+    const json pa = h["provers"][0]["name"] == "airbender" ? h["provers"][0] : h["provers"][1];
+    const json pz = h["provers"][0]["name"] == "zisk" ? h["provers"][0] : h["provers"][1];
+    CHECK(pa["gpus"] == json::array({1}));
+    CHECK(pz["gpus"] == json::array({0}));
+    CHECK(pa["rangeProofs"] == true);
+    CHECK(pa["rangeGuestSha256"] == rsha);
+    CHECK(pa["keys"]["rangeGuestSha256"] == rsha);
+    CHECK(h["workers"] == 2);
+    const std::string url = "/v1/program?prover=airbender&elfSha256=" + rsha;
+    CHECK(http(s.port, "POST", "/v1/program?prover=airbender&elfSha256=" + fx.elf_sha, range_envelope(10), "application/octet-stream").status == 400);
+    CHECK(http(s.port, "POST", url, range_envelope(21), "application/octet-stream").status == 400);
+    CHECK(http(s.port, "POST", url, range_envelope(0), "application/octet-stream").status == 400);
+    CHECK(http(s.port, "POST", url, std::string(40, 'x'), "application/octet-stream").status == 400);
+    CHECK(http(s.port, "POST", "/v1/program?prover=foo&elfSha256=" + rsha, range_envelope(10), "application/octet-stream").status == 400);
+    CHECK(http(s.port, "POST", "/v1/block?chainId=10200&block=" + std::to_string(kA) + "&prover=airbender&elfSha256=" + rsha,
+               slurp(samples() / std::to_string(kA) / "witness.mfbd"), "application/octet-stream")
+              .status == 400);
+    const Reply r = http(s.port, "POST", url, range_envelope(10), "application/octet-stream");
+    INFO(r.body);
+    REQUIRE(r.status == 202);
+    const std::string id = r.j()["jobId"];
+    const json j = s.wait(id);
+    CHECK(j["kind"] == "program");
+    CHECK(j["prover"] == "airbender");
+    CHECK(j["gpu"] == 1);
+    CHECK(j["resident"] == true);
+    CHECK(j["stageMs"]["l1Wrap"] == 13);
+    CHECK(j["stageMs"]["base"] == 11);
+    CHECK(j["stageMs"]["calldata"] == 5);
+    CHECK(j["stageMs"]["start"] == 21);
+    CHECK(j["steps"] == 10000);
+    const json res = http(s.port, "GET", "/v1/jobs/" + id + "/result").j();
+    CHECK(res["prover"] == "airbender");
+    CHECK(res["publicValues"] == pv);
+    CHECK(res["programVk"] == "0x" + std::string(63, '0') + "9");
+    CHECK(res["blocks"] == 10);
+    CHECK(res["proofBytes"].get<std::string>().rfind("0xc0de", 0) == 0);
+    const Reply proof = http(s.port, "GET", "/v1/jobs/" + id + "/proof");
+    CHECK(proof.status == 200);
+    CHECK(proof.body.size() == 34);
+    CHECK(sha_hex(proof.body) == res["proofSha256"].get<std::string>());
+    CHECK(http(s.port, "POST", url, range_envelope(10), "application/octet-stream").status == 200);
+    // A second range reuses the resident: setup is paid once.
+    const Reply r2 = http(s.port, "POST", url, range_envelope(20), "application/octet-stream");
+    REQUIRE(r2.status == 202);
+    const json j2 = s.wait(r2.j()["jobId"].get<std::string>());
+    CHECK(!j2["stageMs"].contains("start"));
+    const std::string log = slurp(ablog);
+    CHECK(count_of(log, "mode=range cuda=1 order=PCI_BUS_ID") == 1);
+    CHECK(s.stop() == 128 + SIGTERM);
+    unsetenv("FAKE_AB_PV");
+}
+
+TEST_CASE("prove server: a failed airbender range proof fails its job", "[prove_server][airbender][program]") {
+    Fixture fx("ab_range_fail");
+    std::ofstream(fx.dir / "rguest.bin") << "rollup guest";
+    setenv("FAKE_AB_FAIL_JOB", "1", 1);
+    Server s(with_args(fx.server_args(fx.dir / "jobs"), {"--prover", "airbender:0", "--airbender-bin", ROLLUP_FAKE_AIRBENDER,
+                                                        "--airbender-range-guest", (fx.dir / "rguest").string(), "--airbender-calldata",
+                                                        "/bin/true", "--airbender-range-max-blocks", "5"}),
+             fx.dir / "srv");
+    const std::string url = "/v1/program?prover=airbender&elfSha256=" + sha_hex("rollup guest");
+    CHECK(http(s.port, "POST", url, range_envelope(6), "application/octet-stream").status == 400);
+    const Reply r = http(s.port, "POST", url, range_envelope(5), "application/octet-stream");
+    REQUIRE(r.status == 202);
+    const json j = s.wait(r.j()["jobId"].get<std::string>(), "failed");
+    CHECK(j["error"].get<std::string>().find("execute: fake failure") != std::string::npos);
+    unsetenv("FAKE_AB_FAIL_JOB");
 }

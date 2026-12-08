@@ -453,9 +453,16 @@ function lane(svg, p, color, yMax){
 function settleCell(r){
   if (r.public && r.public.length) return h("td", {class:"l"}, ...r.public.map(c => h("a", {href:c.url, target:"_blank", rel:"noopener noreferrer"}, `${c.chain} ↗`)));
   if (r.status === "abandoned") return h("td", {class:"l mut"}, "abandoned");
-  if (r.local_tx) return h("td", {class:"l mut"}, "local test chain");
+  if (r.local_tx) return h("td", {class:"l mut"}, r.threshold === 2 ? "2 of 2, local test chain" : "local test chain");
   return h("td", {class:"l mut"}, r.status === "done" ? "not settled" : r.status || "not available");
 }
+function legsCell(r){
+  const ls = r.legs || [];
+  if (ls.length < 2) return h("td", {class:"l mut"}, ls.length ? shortProver(ls[0].prover) : "");
+  return h("td", {class:"l", title:"each leg's range proof, from the last witness to the wrapped proof"},
+    ls.map(l => `${shortProver(l.prover)} ${l.total_ms != null ? secs(l.total_ms) : "…"}`).join(" · "));
+}
+function shortProver(id){ return String(id || "").replace(/^zilkworm-/, "").replace(/^zisk$/, "ZisK").replace(/^airbender$/, "Airbender"); }
 function renderRanges(){
   const all = P.ranges || [], rs = RK === "real" ? all.filter(r => !r.mock) : all;
   const pub = rs.filter(r => r.public && r.public.length).length;
@@ -468,16 +475,17 @@ function renderRanges(){
     const tr = h("tr", {class:"rg" + (r.status === "abandoned" ? " muted" : "") + (open.has(key) ? " open" : ""), tabindex:"0", "aria-expanded":String(open.has(key))},
       h("td", null, range(r.first, r.last)), h("td", null, int(r.blocks)),
       h("td", null, r.mock ? h("span", {class:"tag"}, "MOCK") : `${r.proofs}` + (r.multi ? ` (${r.multi} multi)` : "")),
-      h("td", null, r.mock ? h("span", {class:"mut"}, "no proof") : secs(r.prove_ms)), settleCell(r));
+      h("td", null, r.mock ? h("span", {class:"mut"}, "no proof") : secs(r.prove_ms)), legsCell(r), settleCell(r));
     const toggle = () => { if (open.has(key)) open.delete(key); else open.add(key); renderRanges(); };
     tr.onclick = e => { if (!e.target.closest("a")) toggle(); };
     tr.onkeydown = e => { if (e.key === "Enter" || e.key === " "){ e.preventDefault(); toggle(); } };
     body.append(tr);
-    if (open.has(key)){ const cell = h("td", {colspan:"5"}, h("div", {class:"empty", style:"padding:8px"}, "Loading blocks…")); body.append(h("tr", {class:"sub"}, cell)); subRows(cell, r); }
+    if (open.has(key)){ const cell = h("td", {colspan:"6"}, h("div", {class:"empty", style:"padding:8px"}, "Loading blocks…")); body.append(h("tr", {class:"sub"}, cell)); subRows(cell, r); }
   }
   host.append(h("table", null, h("thead", null, h("tr", null, h("th", null, "Range"), h("th", null, "Blocks"),
     h("th", {title:"block proofs folded into this range proof; multi = proofs over several blocks"}, "Proofs"),
-    h("th", {title:"sum of the block proofs' proving time; folding and wrapping not included"}, "Proving time"), h("th", {class:"l"}, "Settlement"))), body));
+    h("th", {title:"sum of the block proofs' proving time; folding and wrapping not included"}, "Proving time"),
+    h("th", {class:"l", title:"range proofs of this range, one per zkVM"}, "Legs"), h("th", {class:"l"}, "Settlement"))), body));
 }
 async function subRows(cell, r){
   try {

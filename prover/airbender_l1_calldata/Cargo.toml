@@ -1,0 +1,24 @@
+# Standalone workspace: verifier_evm turns on the prover crate's deterministic_pow and cs_debug
+# defaults, which the proving binary (../prover_airbender) must not get through feature unification.
+[workspace]
+
+[package]
+name = "airbender_l1_calldata"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "airbender_l1_calldata"
+path = "src/main.rs"
+
+# Same rev as ../prover_airbender: PR #609 head on av_gkr_compiler, whose calldata layout the split
+# verifier reads.
+[dependencies]
+verifier_evm = { git = "https://github.com/matter-labs/zksync-airbender", rev = "7c1e2691e05d7ee6ee71d221a9b9f4494c7e56af" }
+prover = { git = "https://github.com/matter-labs/zksync-airbender", rev = "7c1e2691e05d7ee6ee71d221a9b9f4494c7e56af" }
+unified_reduced_machine_proth120_2_21 = { git = "https://github.com/matter-labs/zksync-airbender", rev = "7c1e2691e05d7ee6ee71d221a9b9f4494c7e56af" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+flate2 = "=1.1.11"
+eyre = "0.6"
+hex = "0.4"

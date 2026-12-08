@@ -34,6 +34,11 @@ if(USE_HASH_KEY)
   target_compile_definitions(z6m_guest PRIVATE USE_HASH_KEY=1)
 endif()
 
+# Must match the zilkworm subbuild's Z6M_ROLLUP.
+option(Z6M_ROLLUP "Rollup guest program: commits keccak256 of the v1 public values" OFF)
+if(Z6M_ROLLUP)
+  target_compile_definitions(z6m_guest PRIVATE Z6M_ROLLUP Z6M_EEZ)
+endif()
 
 # ====== For Zilkworm project at .. ===============
 set(SW_INSTALL_DIR ${CMAKE_BINARY_DIR}/zilkworm-install CACHE PATH "")

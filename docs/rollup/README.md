@@ -5,6 +5,7 @@
 | `public_inputs.md` | The 64-slot public values v1: slot map, byte order at every boundary, schema magic, fold rule, mock proof encoding, test vectors |
 | `aggregator.md` | p block proofs, p-1 folds and one wrap per submission; binary order-sensitive folds; tree shape; the recurser VK rule; program allow-list; scheduler parameters |
 | `wrapper.md` | Pinned ZisK version (one row); pilfflonk on BN254 instead of Groth16; the one public signal; pinned fetched verifier; hash family switch; verify gas; licences; replaceability; status |
+| `two_of_two.md` | The 2 of 2 range proof: ZisK and Airbender legs over one statement, emulator equivalence, `GnosisRangeVerifierMulti`, the Airbender adapter and vendored wrap verifier, gas, sizes, upstream status |
 | `settlement.md` | What `GnosisRangeVerifier` accepts and what it does not prove; poster model; initial anchor; attack table; mock guard; ABI |
 | `gnosis_differences.md` | Every place Gnosis (Chiado) executes a block differently from Ethereum, with upstream source, implementation and test for each |
 | `keyed_hash.md` | The `Z6M_KEYED_HASH` option: universal keyed hash for the ZisK guest's address and bytes32 containers, its bound, seed, order audit, cost and reversal |

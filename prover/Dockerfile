@@ -80,18 +80,14 @@ WORKDIR /build/prover/prover_airbender
 ARG CUDA_ARCHS="80;89;90;120"
 ENV CUDAARCHS=${CUDA_ARCHS} \
     RUST_MIN_STACK=1073741824
-RUN Z6M_STATIC_LIBSTDCXX=1 cargo build --release
+# cargo_44g.sh patches the pinned rev (44 GiB preset, worker stacks, no word fusion).
+ENV AIRBENDER_44G_SRC=/build/airbender-44g
+RUN Z6M_STATIC_LIBSTDCXX=1 ./cargo_44g.sh
 
-# The recursion verifier programs (fsv) the prover loads at run time, from the zksync-airbender
-# checkout the build used. Together with the guest they define the verification key, so they are
-# checked against the hashes recorded in prover/docker/fsv.sha256 (the files of zksync-airbender
-# bd0d5153's tools/gkr_verifier: three programs, .bin and .text each, all for the default
-# Blake2s-with-compression recursion).
+# Recursion verifier programs (FSV_DIR), checked against prover/docker/fsv.sha256.
 RUN set -eu; \
-    src=$(ls -d "${CARGO_HOME:-/root/.cargo}"/git/checkouts/zksync-airbender-*/bd0d515*/tools/gkr_verifier); \
-    [ "$(echo "$src" | wc -l)" = 1 ] || { echo "expected one zksync-airbender bd0d515 checkout, found: $src" >&2; exit 1; }; \
-    mkdir -p /opt/z6m/fsv; \
-    for f in $(awk '{print $2}' /build/prover/docker/fsv.sha256); do cp "$src/$f" /opt/z6m/fsv/; done; \
+    src=$AIRBENDER_44G_SRC/tools/gkr_verifier/full_statement_verifiers; \
+    for f in $(awk '{print $2}' /build/prover/docker/fsv.sha256); do mkdir -p "/opt/z6m/fsv/$(dirname "$f")"; cp "$src/$f" "/opt/z6m/fsv/$f"; done; \
     cd /opt/z6m/fsv && sha256sum --strict -c /build/prover/docker/fsv.sha256
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -111,13 +107,10 @@ COPY prover/docker/airbender-entrypoint.sh /usr/local/bin/airbender-entrypoint
 # What the prover needs at run time, and what must not change under it:
 # - FSV_DIR: the recursion verifier programs (without it the prover looks for them in the
 #   builder's cargo checkout).
-# - RISCV_MERGE_WINDOW=0: the guest jumps into runs of word stores, which the prover's JIT would
-#   otherwise fuse (the prover sets it too when it is unset).
 # - RUST_MIN_STACK: 1 GiB for every thread; the prover runs the recursion verifiers natively.
 # - RECURSION_*_BLAKE: the recursion verifiers' Blake2s mode, which the verification key depends
 #   on; these are the defaults, and the prover refuses any other.
 ENV FSV_DIR=/opt/z6m/fsv \
-    RISCV_MERGE_WINDOW=0 \
     RUST_MIN_STACK=1073741824 \
     RECURSION_UNROLLED_BLAKE=blake2_with_compression \
     RECURSION_BRIDGE_BLAKE=blake2_with_compression \

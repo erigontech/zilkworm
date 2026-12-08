@@ -6,15 +6,17 @@
 
 use eyre::{bail, eyre, Result};
 use field::baby_bear::base::BabyBearField;
-use riscv_transpiler::abstractions::non_determinism::QuasiUARTSource;
+use riscv_transpiler::abstractions::non_determinism::UartFrame;
+use riscv_transpiler::elf::ProgramSource;
 use riscv_transpiler::common_constants::rom::ROM_SECOND_WORD_BITS;
 use riscv_transpiler::common_constants::{INITIAL_TIMESTAMP, TIMESTAMP_STEP};
 use riscv_transpiler::ir::simple_instruction_set::{preprocess_bytecode, Instruction};
 use riscv_transpiler::ir::FullUnsignedMachineDecoderConfig;
 use riscv_transpiler::vm::{
-    DelegationsCounters, FlamegraphConfig, RamWithRomRegion, SimpleTape, State,
-    VmFlamegraphProfiler, VM,
+    DelegationsCounters, FlamegraphConfig, NonDeterminismCSRSource, RamPeek, RamWithRomRegion,
+    SimpleTape, State, VmFlamegraphProfiler, VM,
 };
+use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -55,20 +57,6 @@ impl GuestFiles {
         }
         Ok(files)
     }
-
-    pub fn bin_str(&self) -> Result<String> {
-        utf8(&self.bin)
-    }
-
-    pub fn text_str(&self) -> Result<String> {
-        utf8(&self.text)
-    }
-}
-
-fn utf8(path: &Path) -> Result<String> {
-    path.to_str()
-        .map(str::to_owned)
-        .ok_or_else(|| eyre!("path {} is not valid UTF-8", path.display()))
 }
 
 /// The guest, decoded once for any number of simulator runs.
@@ -91,6 +79,8 @@ pub struct RunOutcome {
     /// The guest's public output: registers a0..a7.
     pub output: [u32; 8],
     pub elapsed: Duration,
+    /// The guest's UART messages, in order.
+    pub messages: Vec<String>,
 }
 
 impl RunOutcome {
@@ -111,8 +101,8 @@ impl RunOutcome {
 
 impl Guest {
     pub fn load(files: GuestFiles) -> Result<Self> {
-        let (_, bin_words) = setups::read_binary(&files.bin);
-        let (_, text_words) = setups::read_binary(&files.text);
+        let (bin_words, text_words) =
+            ProgramSource::legacy_binaries(&files.bin, &files.text).load_unpadded();
         let instructions = preprocess_bytecode::<
             FullUnsignedMachineDecoderConfig,
             PROTECT_AGAINST_MID_DELEGATION_JUMPS,
@@ -138,7 +128,11 @@ impl Guest {
         max_cycles: usize,
         flamegraph: Option<&Path>,
     ) -> Result<RunOutcome> {
-        let mut source = QuasiUARTSource::new_with_reads(oracle);
+        let mut source = CapturingSource {
+            oracle: VecDeque::from(oracle),
+            frame: UartFrame::Idle,
+            messages: Vec::new(),
+        };
         let tape = SimpleTape::new(&self.instructions);
         let mut ram = RamWithRomRegion::<{ ROM_SECOND_WORD_BITS }>::from_rom_content(
             &self.bin_words,
@@ -213,7 +207,43 @@ impl Guest {
             final_pc: state.pc,
             output: std::array::from_fn(|i| state.registers[10 + i].value),
             elapsed,
+            messages: source.messages,
         })
+    }
+}
+
+/// The input words, and the guest's UART messages printed and kept.
+struct CapturingSource {
+    oracle: VecDeque<u32>,
+    frame: UartFrame,
+    messages: Vec<String>,
+}
+
+impl CapturingSource {
+    fn process_write(&mut self, value: u32) {
+        if let Some(message) = self.frame.process_write(value) {
+            let message = String::from_utf8_lossy(&message).into_owned();
+            println!("UART: `{message}`");
+            self.messages.push(message);
+        }
+    }
+}
+
+impl NonDeterminismCSRSource for CapturingSource {
+    fn read(&mut self) -> u32 {
+        self.oracle.pop_front().expect("the guest read past its input")
+    }
+
+    fn write_with_memory_access<R: RamPeek + ?Sized>(&mut self, _ram: &R, value: u32) {
+        self.process_write(value);
+    }
+
+    fn write_with_memory_access_raw(&mut self, _ram: &[u32], value: u32) {
+        self.process_write(value);
+    }
+
+    fn write_with_memory_access_dyn(&mut self, _ram: &dyn RamPeek, value: u32) {
+        self.process_write(value);
     }
 }
 

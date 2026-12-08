@@ -66,7 +66,8 @@ class FakeChain:
         sel = lambda s: "0x" + ethtx.selector(s).hex()  # noqa: E731
         self.sel = {sel(s): s for s in ("poster()", "proofSystem()", "terminalNumber()", "terminalHash()",
                                          "terminalStateRoot()", "chainId()", "verifier()", "programVK()",
-                                         "rootC()", "recurserVK()")}
+                                         "rootC()", "recurserVK()", "legCount()", "threshold()")}
+        self.legs = (2, 2)
 
     def eth_call(self, tx, _tag):
         self.call_tags.append(_tag)
@@ -75,7 +76,7 @@ class FakeChain:
                 "terminalNumber()": word(self.terminal[0]), "terminalHash()": self.terminal[1],
                 "terminalStateRoot()": self.terminal[2], "chainId()": word(self.source_chain),
                 "verifier()": word("ad" * 20), "programVK()": self.keys[0], "rootC()": self.keys[1],
-                "recurserVK()": self.keys[2]}[s]
+                "recurserVK()": self.keys[2], "legCount()": word(self.legs[0]), "threshold()": word(self.legs[1])}[s]
 
     def handle(self, method, params):
         self.calls.append(method)
@@ -175,6 +176,13 @@ class EthTxTest(unittest.TestCase):
     def test_calldata_matches_cast_calldata(self):
         d = ethtx.submit_calldata(b"\x11" * 256, b"\x22" * 70, True)
         out = subprocess.run(["cast", "calldata", ethtx.SUBMIT_SIG, "0x" + "11" * 256, "0x" + "22" * 70, "true"],
+                             capture_output=True, text=True, timeout=30).stdout.strip()
+        self.assertEqual(out, "0x" + d.hex())
+
+    def test_multi_calldata_matches_cast_calldata(self):
+        d = ethtx.submit_multi_calldata(b"\x11" * 256, [b"\x22" * 70, b"", b"\x33" * 33], 5)
+        out = subprocess.run(["cast", "calldata", ethtx.SUBMIT_MULTI_SIG, "0x" + "11" * 256,
+                              "[0x" + "22" * 70 + ",0x,0x" + "33" * 33 + "]", "5"],
                              capture_output=True, text=True, timeout=30).stdout.strip()
         self.assertEqual(out, "0x" + d.hex())
 
@@ -357,6 +365,15 @@ class SignerGuardTest(SignerBase):
         self.assertIn("is not zisk", out["message"])
         self.assertEqual(self.chain.sent, [])
 
+    def test_multi_submit_needs_a_threshold_of_two(self):
+        multi = self.dir / "multi.hex"
+        multi.write_text("0x" + ethtx.selector(ethtx.SUBMIT_MULTI_SIG).hex() + "00" * 96)
+        self.assertEqual(self.sign(data=multi)[0], 0)
+        self.chain.legs = (2, 1)
+        rc, out = self.sign(data=multi)
+        self.assertIn("k >= 2", out["message"])
+        self.assertEqual(len(self.chain.sent), 1)
+
     def test_key_file_must_be_private_and_a_regular_file(self):
         self.key.chmod(0o640)
         rc, out = self.sign()
@@ -414,6 +431,14 @@ class SignerGuardTest(SignerBase):
                          (3, 2 * GWEI, 4 * GWEI))
         self.assertEqual((tx_int(tx, "gas"), tx["to"], tx_int(tx, "value")), (600000, CONTRACT, 0))
 
+    def test_calldata_over_the_argv_limit_is_signed_by_digest(self):
+        big = self.dir / "big.hex"
+        big.write_text("0x" + ethtx.submit_multi_calldata(b"\x01" * 256, [b"\x02" * 6752, b"\x03" * 64726], 1).hex())
+        rc, out = self.sign(data=big)
+        self.assertEqual(rc, 0, out)
+        (h, tx), = self.chain.sent
+        self.assertEqual((tx["type"], tx["signer"], tx["to"], tx["input"]), ("0x2", DEV_ADDR, CONTRACT, big.read_text()))
+
 
 class HashFamilyInitcodeTest(unittest.TestCase):
     CONTRACTS = HERE.parent.parent / "contracts"
@@ -426,6 +451,11 @@ class HashFamilyInitcodeTest(unittest.TestCase):
             p1 = settle_signer.initcode(str(self.CONTRACTS), name, "poseidon1")
             self.assertNotEqual(b3, p1)
         self.assertEqual(settle_signer.FAMILIES, ("blake3", "poseidon1"))
+
+    def test_airbender_setup_data_comes_from_the_manifest(self):
+        code = settle_signer.initcode(str(self.CONTRACTS), "AirbenderSetupData", "poseidon1")
+        manifest = json.loads((self.CONTRACTS / "airbender/setup.json").read_text())
+        self.assertEqual(code, ethtx.hexb(manifest["contract"]["initcode"]))
 
 
 class SignerJournalTest(SignerBase):

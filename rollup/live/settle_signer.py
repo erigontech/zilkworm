@@ -2,7 +2,7 @@
 # Copyright 2026 The Zilkworm Authors
 # SPDX-License-Identifier: Apache-2.0
 """The only process that reads the settlement poster key. Has foundry (`cast mktx --interactive`) sign deploys of
-the three verifier contracts and submitRange on the configured settlement chain, after the chain-id, spend and balance
+the settlement contracts (ZisK, Airbender, range verifiers) and submitRange on the configured settlement chain, after the chain-id, spend and balance
 guards. The key reaches cast through a pty, never argv or the environment. Prints one JSON line."""
 import argparse
 import ctypes
@@ -33,10 +33,20 @@ CHAINS_JSON = str(Path(__file__).resolve().parent / "settlement_chains.json")
 FAMILIES = ("blake3", "poseidon1")
 CREATES = {"ZiskVerifier": "lib/zisk-contracts/%s/ZiskVerifier.sol:ZiskVerifier",
            "ZiskVerifierAdapter": "src/ZiskVerifierAdapter.sol:ZiskVerifierAdapter",
-           "GnosisRangeVerifier": "src/GnosisRangeVerifier.sol:GnosisRangeVerifier"}
+           "GnosisRangeVerifier": "src/GnosisRangeVerifier.sol:GnosisRangeVerifier",
+           "AirbenderSetupData": "airbender/setup.json",
+           "AirbenderNullRegistry": "src/AirbenderNullRegistry.sol:AirbenderNullRegistry",
+           "GkrWhirVerifier": "airbender/src/GkrWhirVerifier.sol:GkrWhirVerifier",
+           "AirbenderVerifierAdapter": "src/AirbenderVerifierAdapter.sol:AirbenderVerifierAdapter",
+           "GnosisRangeVerifierMulti": "src/GnosisRangeVerifierMulti.sol:GnosisRangeVerifierMulti"}
+# Built under their own foundry profile, whatever the ZisK family.
+CREATE_PROFILES = {"GkrWhirVerifier": "airbender"}
 ERRORS = ("InvalidProof", "BadProofLength", "BadMockProof", "AnchorMismatch", "ChainIdMismatch", "NotAscending",
           "NotPoster", "BadLength", "BadSchema", "NonZeroPadding", "NoVerifierCode", "ZeroVerifier", "ZeroPoster",
-          "DuplicateKeys", "ZeroChainId", "ZeroKey", "ProgramKeysEqual")
+          "DuplicateKeys", "ZeroChainId", "ZeroKey", "ProgramKeysEqual", "BelowThreshold", "ProgramMismatch",
+          "PublicValuesMismatch", "ProofRejected", "BadPublicValuesLength", "WrapVerifierMismatch",
+          "BadVerifierReturn", "ProofCountMismatch", "BadAggregateMask", "NoAggregateKey", "BadLegCount",
+          "BadThreshold", "DuplicateVerifier", "DuplicateProofSystem")
 ERROR_SEL = {"0x" + ethtx.selector(e + "()").hex(): e for e in ERRORS}
 EXIT = {"ok": 0, "revert": 1, "reverted": 1, "usage": 2, "chain_id": 3, "fee_cap": 4, "cost_cap": 4,
         "low_balance": 5, "stuck": 6, "pending_other": 7, "refused": 7, "rpc": 8}
@@ -205,21 +215,49 @@ def key_address(key):
     return addr[-1].lower()
 
 
+# Linux caps one argv string at 128 KiB; larger hex goes through stdin.
+ARG_LIMIT = 120000
+
+
+def cast_stdin(args, text):
+    return subprocess.run([tool("cast")] + args, input=text, capture_output=True, text=True, timeout=60,
+                          env=child_env())
+
+
 def decode_tx(raw_hex):
-    p = subprocess.run([tool("cast"), "decode-transaction", raw_hex], capture_output=True, text=True, timeout=60,
-                       env=child_env())
+    p = cast_stdin(["decode-transaction"], raw_hex)
     if p.returncode != 0:
         raise Stop("refused", "cast decode-transaction failed: %s" % p.stderr.strip()[-300:])
     return json.loads(p.stdout)
 
 
+def sign_hashed(key, chain_id, nonce, prio, max_fee, gas_limit, to, data):
+    """EIP-1559 call whose calldata is too long for cast mktx: cast hashes the envelope and signs the digest."""
+    fields = ethtx.eip1559_fields(chain_id, nonce, prio, max_fee, gas_limit, to, data)
+    p = cast_stdin(["keccak"], "0x" + (b"\x02" + ethtx.rlp(fields)).hex())
+    digest = p.stdout.strip()
+    if p.returncode != 0 or not re.match(r"^0x[0-9a-f]{64}$", digest):
+        raise Stop("refused", "cast keccak failed: %s" % p.stderr.strip()[-300:])
+    text = cast_with_key(["wallet", "sign", "--no-hash", "--interactive", digest], key)
+    sig = [w for w in text.split() if re.match(r"^0x[0-9a-fA-F]{130}$", w)]
+    if not sig:
+        raise Stop("refused", "cast wallet sign printed no signature")
+    sig = ethtx.hexb(sig[-1])
+    y = sig[64] - 27 if sig[64] >= 27 else sig[64]
+    r, s = int.from_bytes(sig[:32], "big"), int.from_bytes(sig[32:64], "big")
+    return "0x" + (b"\x02" + ethtx.rlp(fields + [y, r, s])).hex()
+
+
 def sign_tx(key, rpc_url, chain_id, nonce, prio, max_fee, gas_limit, to, data, sender):
     """cast mktx with every field given; the decoded tx must match before it is returned as (raw hex, hash)."""
-    args = ["mktx", "--interactive", "--rpc-url", rpc_url, "--chain", str(chain_id), "--nonce", str(nonce), "--gas-limit", str(gas_limit),
-            "--gas-price", str(max_fee), "--priority-gas-price", str(prio)]
-    args += [to, "0x" + data.hex()] if to else ["--create", "0x" + data.hex()]
-    text = cast_with_key(args, key)
-    raw = [w for w in text.split() if w.startswith("0x02")]
+    if to and 2 * len(data) > ARG_LIMIT:
+        raw = [sign_hashed(key, chain_id, nonce, prio, max_fee, gas_limit, to, data)]
+    else:
+        args = ["mktx", "--interactive", "--rpc-url", rpc_url, "--chain", str(chain_id), "--nonce", str(nonce),
+                "--gas-limit", str(gas_limit), "--gas-price", str(max_fee), "--priority-gas-price", str(prio)]
+        args += [to, "0x" + data.hex()] if to else ["--create", "0x" + data.hex()]
+        text = cast_with_key(args, key)
+        raw = [w for w in text.split() if w.startswith("0x02")]
     if not raw:
         raise Stop("refused", "cast mktx printed no signed transaction")
     d = decode_tx(raw[-1])
@@ -279,10 +317,15 @@ def call(rpc, to, sig):
 
 
 def initcode(contracts_dir, name, family="blake3"):
-    env = child_env()
-    if family != "blake3":
-        env["FOUNDRY_PROFILE"] = family
     target = CREATES[name].replace("%s", family)
+    if target.endswith(".json"):
+        # Upstream's setup data contract: initcode recorded in the vendored manifest.
+        with open(os.path.join(contracts_dir, target)) as f:
+            return ethtx.hexb(json.load(f)["contract"]["initcode"])
+    env = child_env()
+    profile = CREATE_PROFILES.get(name, family)
+    if profile != "blake3":
+        env["FOUNDRY_PROFILE"] = profile
     p = subprocess.run([tool("forge"), "inspect", target, "bytecode"], cwd=contracts_dir, capture_output=True,
                        text=True, timeout=600, env=env)
     code = p.stdout.strip().splitlines()[-1] if p.stdout.strip() else ""
@@ -298,13 +341,19 @@ def check_target(a, rpc, data, sender):
         if not data.startswith(initcode(a.contracts_dir, a.create, a.hash_family)):
             raise Stop("refused", "initcode is not the %s artifact" % a.create)
         return
-    if data[:4] != ethtx.selector(ethtx.SUBMIT_SIG):
-        raise Stop("refused", "only %s may be called" % ethtx.SUBMIT_SIG)
+    multi = data[:4] == ethtx.selector(ethtx.SUBMIT_MULTI_SIG)
+    if data[:4] != ethtx.selector(ethtx.SUBMIT_SIG) and not multi:
+        raise Stop("refused", "only %s or %s may be called" % (ethtx.SUBMIT_SIG, ethtx.SUBMIT_MULTI_SIG))
     if rpc("eth_getCode", a.to, "latest") in ("0x", "", None):
         raise Stop("refused", "no code at %s" % a.to)
     poster = "0x" + call(rpc, a.to, "poster()")[-40:]
     if poster.lower() != sender.lower():
         raise Stop("refused", "contract poster %s is not this wallet %s" % (poster, sender))
+    if multi:
+        legs, threshold = (int(call(rpc, a.to, s), 16) for s in ("legCount()", "threshold()"))
+        if not 2 <= threshold <= legs:
+            raise Stop("refused", "contract is not a k of n range verifier with k >= 2 (%d of %d)" % (threshold, legs))
+        return
     ps = ethtx.hexb(call(rpc, a.to, "proofSystem()")).rstrip(b"\0").decode("ascii", "replace")
     if not ps.startswith("zisk"):
         raise Stop("refused", "contract proofSystem %r is not zisk" % ps)
@@ -525,7 +574,7 @@ def parse(argv):
     s.add_argument("--key-file", required=True)
     s.add_argument("--data-file", required=True, help="hex calldata or initcode")
     tgt = s.add_mutually_exclusive_group(required=True)
-    tgt.add_argument("--to", help="the GnosisRangeVerifier; only submitRange is signed")
+    tgt.add_argument("--to", help="the GnosisRangeVerifier or GnosisRangeVerifierMulti; only submitRange is signed")
     tgt.add_argument("--create", choices=sorted(CREATES))
     s.add_argument("--contracts-dir", help="for --create: forge project to check the initcode against")
     s.add_argument("--hash-family", choices=FAMILIES, default="blake3", help="for --create: foundry profile of the artifact")

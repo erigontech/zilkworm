@@ -1,18 +1,50 @@
 #!/bin/bash
 # Fake `z6m_prover_airbender prove-dir`: one event per witness. Env: FAKE_AB_FAIL_BLOCK, FAKE_AB_SLEEP, FAKE_AB_LOG, FAKE_AB_HASH_DIR (file per block), FAKE_AB_REAL=0.
-in=; out=; gpu=
+# Fake `prove-range-dir`: one event per <job>.range. Env: FAKE_AB_PV (256-byte hex), FAKE_AB_FAIL_JOB (1 fails every job), FAKE_AB_SLEEP, FAKE_AB_LOG.
+in=; out=; gpu=; mode=block; calldata=
 while [ $# -gt 0 ]; do
     case "$1" in
         --in-dir) in=$2; shift 2 ;;
         --out-dir) out=$2; shift 2 ;;
         --gpu-label) gpu=$2; shift 2 ;;
+        --calldata-bin) calldata=$2; shift 2 ;;
+        prove-range-dir) mode=range; shift ;;
         *) shift ;;
     esac
 done
-[ -n "$FAKE_AB_LOG" ] && echo "start pid=$$ cuda=$CUDA_VISIBLE_DEVICES order=$CUDA_DEVICE_ORDER label=$gpu fsv=$FSV_DIR" >> "$FAKE_AB_LOG"
+[ -n "$FAKE_AB_LOG" ] && echo "start pid=$$ mode=$mode cuda=$CUDA_VISIBLE_DEVICES order=$CUDA_DEVICE_ORDER label=$gpu fsv=$FSV_DIR" >> "$FAKE_AB_LOG"
 mkdir -p "$in" "$out"
 stop=0
 trap 'stop=1' TERM
+if [ $mode = range ]; then
+    setup=',"setupMs":21'
+    pv=${FAKE_AB_PV:-0x$(printf 'ab%.0s' $(seq 256))}
+    while [ $stop = 0 ]; do
+        for f in "$in"/*.range; do
+            [ -e "$f" ] || continue
+            job=$(basename "$f" .range)
+            [ -n "$FAKE_AB_SLEEP" ] && sleep "$FAKE_AB_SLEEP"
+            n=$(od -An -tu8 -j8 -N8 "$f" | tr -d ' ')
+            real=true; [ "$FAKE_AB_REAL" = 0 ] && real=false
+            mkdir -p "$out/$job"
+            if [ -n "$FAKE_AB_FAIL_JOB" ]; then
+                ev="{\"prover\":\"zilkworm-airbender\",\"event\":\"failed\",\"job\":\"$job\",\"timings\":{},\"gpu\":\"$gpu\",\"real\":$real,\"error\":\"execute: fake failure\"$setup}"
+            else
+                printf 'c0de%064x' "$n" > "$out/$job/calldata.hex"
+                echo "{\"publicValues\":\"$pv\"}" > "$out/$job/statement.json"
+                ev="{\"prover\":\"zilkworm-airbender\",\"event\":\"proof\",\"job\":\"$job\",\"blocks\":$n,\"cycles\":$((n * 1000)),\"publicValues\":\"$pv\",\"publicValuesKeccak\":\"0x$(printf '%064d' 7)\",\"publicInput\":\"0x$(printf '%064d' 7)\",\"auxInput\":\"0x$(printf '%064d' 9)\",\"artifactBytes\":505,\"calldataBytes\":34,\"timings\":{\"queueMs\":1,\"executeMs\":3,\"proveMs\":30,\"baseMs\":11,\"recursionMs\":4,\"compressionMs\":2,\"l1WrapMs\":13,\"calldataMs\":5,\"totalMs\":40},\"gpu\":\"$gpu\",\"real\":$real$setup}"
+            fi
+            setup=
+            echo "$ev" > "$out/$job/result.json"
+            echo "$ev" >> "$out/events.jsonl"
+            rm -f "$f"
+        done
+        sleep 0.05 &
+        wait $!
+    done
+    [ -n "$FAKE_AB_LOG" ] && echo "stop pid=$$" >> "$FAKE_AB_LOG"
+    exit 0
+fi
 while [ $stop = 0 ]; do
     for f in "$in"/flatWitnessBundle*.mfbd; do
         [ -e "$f" ] || continue

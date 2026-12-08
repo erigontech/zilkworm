@@ -5,6 +5,7 @@
 #include <sys/file.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <fstream>
@@ -92,7 +93,7 @@ void GpuPool::drop_locked(Card& c) {
     c.owner.clear();
 }
 
-Result<GpuPool::Lease> GpuPool::take(const std::function<bool()>& stop, const std::string& prover) {
+Result<GpuPool::Lease> GpuPool::take(const std::function<bool()>& stop, const std::string& prover, const std::vector<int>& only) {
     const auto t0 = std::chrono::steady_clock::now();
     std::unique_lock lock(mu_);
     ++waiting_;
@@ -104,9 +105,10 @@ Result<GpuPool::Lease> GpuPool::take(const std::function<bool()>& stop, const st
     for (;;) {
         if (stop && stop()) return fail("interrupted");
         // Warm first: cards this process already locks.
+        auto allowed = [&](int g) { return only.empty() || std::find(only.begin(), only.end(), g) != only.end(); };
         for (int g : o_.gpus) {
             Card& c = cards_.at(g);
-            if (!c.busy && c.holds > 0 && c.owner == prover) {
+            if (allowed(g) && !c.busy && c.holds > 0 && c.owner == prover) {
                 c.busy = true;
                 ++c.holds;
                 ++c.leases;
@@ -121,7 +123,7 @@ Result<GpuPool::Lease> GpuPool::take(const std::function<bool()>& stop, const st
         }
         for (int g : o_.gpus) {
             Card& c = cards_.at(g);
-            if (c.busy || c.holds > 0) continue;
+            if (!allowed(g) || c.busy || c.holds > 0) continue;
             if (!try_lock_locked(g, c)) continue;
             c.busy = true;
             c.holds = 1;

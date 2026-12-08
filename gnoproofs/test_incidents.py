@@ -102,3 +102,32 @@ class Resolve(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TwoOfTwoSettlement(unittest.TestCase):
+    """GnosisRangeVerifierMulti logs land in the settlement table as 2of2."""
+
+    def test_multi_log_is_read_next_to_the_single_leg_log(self):
+        db, ix = mkdb(), Fake()
+        ix.anvil, ix.lock = "http://127.0.0.1:1", __import__("threading").Lock()
+        ix.state["deployment"] = {"rangeVerifier": "0x" + "dd" * 20}
+        multi = {"topics": [indexer.RANGE_VERIFIED_MULTI_TOPIC, "0x%064x" % 4, "0x%064x" % 14], "blockNumber": "0x5",
+                 "logIndex": "0x0", "transactionHash": H("e"),
+                 "data": "0x" + "11" * 32 + "22" * 32 + "33" * 32 + "%064x" % 3 + "%064x" % 1}
+        seen = []
+
+        def rpc(url, method, params, timeout=10):
+            seen.append((method, params))
+            return {"eth_blockNumber": "0x5", "eth_getLogs": [multi], "eth_getBlockByNumber": {"timestamp": "0x10"},
+                    "eth_getTransactionReceipt": {"gasUsed": "0x3900000", "status": "0x1"}}[method]
+        orig, indexer.rpc = indexer.rpc, rpc
+        try:
+            ix.read_anvil(db)
+        finally:
+            indexer.rpc = orig
+        logs = [p for m, p in seen if m == "eth_getLogs"][0][0]
+        self.assertEqual(logs["topics"], [[indexer.RANGE_VERIFIED_TOPIC, indexer.RANGE_VERIFIED_MULTI_TOPIC]])
+        r = db.execute("SELECT anchor_number, terminal_number, terminal_hash, is_aggregate, proof_system, status FROM settlement").fetchone()
+        self.assertEqual(tuple(r), (4, 14, "0x" + "22" * 32, 1, "2of2", "confirmed"))
+        single = {"topics": [indexer.RANGE_VERIFIED_TOPIC], "data": "0x" + "00" * 96 + "%064x" % 1 + b"zisk".hex() + "00" * 28}
+        self.assertEqual(indexer.range_log_fields(single)[1:], (1, "zisk"))

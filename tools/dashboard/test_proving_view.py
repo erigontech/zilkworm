@@ -75,6 +75,23 @@ class Model(unittest.TestCase):
         self.assertIsNone(mock["prove_ms"])
         self.assertEqual((m["settled"]["first"], m["settled"]["last"], m["settled"]["contract"]), (101, 103, "multi-block guest"))
 
+    def test_two_legs_of_one_range_are_one_row(self):
+        d = data()
+        d["series"]["provers"]["zilkworm-airbender"] += [row(n, share=3000, first=120, last=121, total=6000) for n in (120, 121)]
+        d["series"]["provers"]["zilkworm-zisk"] += [row(n, share=4000, first=120, last=121, total=8000) for n in (120, 121)]
+        for pid, ms in (("zilkworm-airbender", 31700), ("zilkworm-zisk", 52000)):
+            d["aggregates"]["items"].insert(0, dict(prover_id=pid, range_from=120, range_to=121, is_mock=0, status="done",
+                                                    proven_at=NOW - 20, spans=[[120, 121]], tx_hash="0x2of2", total_ms=ms))
+        d["settlements"]["items"].append(dict(chain="anvil", chain_id=31337, anchor_number=119, terminal_number=121, anvil_time=NOW - 19,
+                                              tx_hash="0x2of2", proof_system="2of2"))
+        rs = [r for r in pv.model(d, 230, NOW, "7d")["ranges"] if r["first"] == 120]
+        self.assertEqual(len(rs), 1)
+        self.assertEqual((rs[0]["prover"], rs[0]["threshold"], rs[0]["prove_ms"]), ("zilkworm-zisk", 2, 8000))
+        self.assertEqual([(x["prover"], x["total_ms"]) for x in rs[0]["legs"]],
+                         [("zilkworm-zisk", 52000), ("zilkworm-airbender", 31700)])
+        one = next(r for r in pv.model(data(), 230, NOW, "7d")["ranges"] if r["first"] == 101)
+        self.assertEqual((len(one["legs"]), one["threshold"]), (1, None))
+
     def test_lists(self):
         b = pv.block_rows(data(), 102, 103)
         self.assertEqual([(x["block"], x["first"], x["last"]) for x in b], [(102, 102, 103), (103, 102, 103)])

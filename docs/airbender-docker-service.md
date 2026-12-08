@@ -22,7 +22,7 @@ Contents:
 - `/usr/local/bin/airbender-entrypoint` — the entrypoint (`prover/docker/airbender-entrypoint.sh`)
 
 Environment baked into the image, which the verification key depends on or the prover needs:
-`FSV_DIR=/opt/z6m/fsv`, `RISCV_MERGE_WINDOW=0`, `RUST_MIN_STACK=1073741824`, and
+`FSV_DIR=/opt/z6m/fsv`, `RUST_MIN_STACK=1073741824`, and
 `RECURSION_UNROLLED_BLAKE`, `RECURSION_BRIDGE_BLAKE`, `RECURSION_FINAL_BLAKE` set to their default
 `blake2_with_compression` (the prover refuses other values). Don't override them.
 

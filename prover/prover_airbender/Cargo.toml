@@ -11,16 +11,17 @@ edition = "2021"
 name = "z6m_prover_airbender"
 path = "src/main.rs"
 
-# Airbender v3: matter-labs/zksync-airbender bd0d5153, which no upstream branch head contains;
-# somnergy/zksync-airbender's v3/bd0d5153 branch keeps the commit fetchable. The rev pins it.
-#
-# prover_pipeline's default `deterministic_pow` feature must stay off for production proofs.
+# zksync-airbender 7c1e2691e0, head of open PR #609. Build with ./cargo_44g.sh (patches).
+# Keep prover_pipeline's `deterministic_pow` off.
 [dependencies]
-prover_pipeline = { git = "https://github.com/somnergy/zksync-airbender", rev = "bd0d515335062aee176bc41abe340701679279ff", default-features = false }
-full_statement_verifier = { git = "https://github.com/somnergy/zksync-airbender", rev = "bd0d515335062aee176bc41abe340701679279ff", default-features = false, features = ["host_utils", "unified_verifier_only"] }
-riscv_transpiler = { git = "https://github.com/somnergy/zksync-airbender", rev = "bd0d515335062aee176bc41abe340701679279ff", features = ["jit", "flamegraph"] }
-setups = { git = "https://github.com/somnergy/zksync-airbender", rev = "bd0d515335062aee176bc41abe340701679279ff" }
-field = { git = "https://github.com/somnergy/zksync-airbender", rev = "bd0d515335062aee176bc41abe340701679279ff" }
+prover_pipeline = { git = "https://github.com/matter-labs/zksync-airbender", rev = "7c1e2691e05d7ee6ee71d221a9b9f4494c7e56af", default-features = false }
+full_statement_verifier = { git = "https://github.com/matter-labs/zksync-airbender", rev = "7c1e2691e05d7ee6ee71d221a9b9f4494c7e56af", default-features = false, features = ["host_utils", "unified_verifier_only"] }
+riscv_transpiler = { git = "https://github.com/matter-labs/zksync-airbender", rev = "7c1e2691e05d7ee6ee71d221a9b9f4494c7e56af", features = ["jit", "flamegraph"] }
+setups = { git = "https://github.com/matter-labs/zksync-airbender", rev = "7c1e2691e05d7ee6ee71d221a9b9f4494c7e56af" }
+field = { git = "https://github.com/matter-labs/zksync-airbender", rev = "7c1e2691e05d7ee6ee71d221a9b9f4494c7e56af" }
+# The L1 wrap's statement registers. Its defaults turn on deterministic_pow and cs_debug: keep them
+# off. The calldata encoder (verifier_evm) needs them on, so it is its own crate: ../airbender_l1_calldata.
+prover = { git = "https://github.com/matter-labs/zksync-airbender", rev = "7c1e2691e05d7ee6ee71d221a9b9f4494c7e56af", default-features = false }
 
 # Shared z6m prover infrastructure (block fetching, RLP encoding)
 z6m_common = { path = "../common" }

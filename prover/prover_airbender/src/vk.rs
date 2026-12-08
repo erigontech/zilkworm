@@ -13,15 +13,19 @@ use crate::guest::GuestFiles;
 use crate::proof_format::proof_words_from_file;
 use alloy_primitives::keccak256;
 use eyre::{ensure, eyre, Result};
-use full_statement_verifier::unified_circuit_statement::verify_unified_circuit_recursion_layer_sec_100;
+use full_statement_verifier::unified_circuit_statement::verify_unified_circuit_recursion_layer;
 use full_statement_verifier::verifier_common::errors::DebugErrorCreator;
 use full_statement_verifier::verifier_common::fsv_binaries::BlakeMode;
+use full_statement_verifier::verifier_common::prover::definitions::SecurityLevel;
 use full_statement_verifier::verifier_common::USE_REDUCED_BLAKE2_ROUNDS;
-use prover_pipeline::{unified_verification_chain_hashes, ProgramSource};
+use prover_pipeline::{unified_verification_chain_hashes_in_mode, ProgramSource, SoundnessMode};
 
 pub const VERIFICATION_KEY_MAGIC: [u8; 8] = *b"EVKEY001";
 const VERIFICATION_KEY_FORMAT_VERSION: u8 = 2;
 const VERIFICATION_KEY_SECURITY: u8 = 100;
+
+/// Soundness mode of every proof and key here; the L1 wrap verifier is generated for it.
+pub const SOUNDNESS_MODE: SoundnessMode = SoundnessMode::PessimisticConjecture;
 
 /// Stack of the threads that recompute setups (the key) and run the unified verifier.
 const SETUPS_STACK_SIZE: usize = 1 << 30;
@@ -87,11 +91,11 @@ impl VerificationKey {
         check_recursion_environment()?;
         let app_bin_keccak = keccak256(std::fs::read(&guest.bin)?).0;
         let app_text_keccak = keccak256(std::fs::read(&guest.text)?).0;
-        let source = ProgramSource::from_paths(guest.bin_str()?, Some(guest.text_str()?));
+        let source = ProgramSource::legacy_binaries(&guest.bin, &guest.text);
         let hashes = std::thread::Builder::new()
             .name("verification key".to_string())
             .stack_size(SETUPS_STACK_SIZE)
-            .spawn(move || unified_verification_chain_hashes(&source))?
+            .spawn(move || unified_verification_chain_hashes_in_mode(&source, SOUNDNESS_MODE))?
             .join()
             .map_err(|p| {
                 eyre!(
@@ -113,11 +117,11 @@ pub fn verify_proof_file(proof_file: &[u8], key: &VerificationKey) -> Result<[u3
         .stack_size(VERIFIER_STACK_SIZE)
         .spawn(move || -> Result<[u32; 16]> {
             let mut words = words.into_iter();
-            let output = verify_unified_circuit_recursion_layer_sec_100::<
+            let output = verify_unified_circuit_recursion_layer::<
                 _,
                 DebugErrorCreator,
                 USE_REDUCED_BLAKE2_ROUNDS,
-            >(&mut words)
+            >(&mut words, SecurityLevel::Sec100, SOUNDNESS_MODE)
             .map_err(|err| eyre!("the proof does not verify: {err:?}"))?;
             ensure!(words.next().is_none(), "words left after the proof");
             Ok(output)

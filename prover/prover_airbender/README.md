@@ -38,7 +38,7 @@ Ethereum block (MFBD flat witness bundle)
 
 - **Prover** (`prover_pipeline::ProgramProver`): precomputes the setups of the guest and of the recursion verifier programs once, then proves any number of blocks. It runs on a thread of its own with a 1 GiB stack; a panic while proving fails the block and the prover is rebuilt.
 
-- **Recursion verifier programs** (`fsv_*_sec_100_blake2_with_compression.{bin,text}`): loaded at run time from `FSV_DIR` (default: `tools/gkr_verifier` of the zksync-airbender checkout the prover was built from). They and the guest determine the verification key. `prover/docker/fsv.sha256` records their hashes.
+- **Recursion verifier programs** (`pessimistic_conjecture/fsv_*.elf`): loaded at run time from `FSV_DIR` (default: `tools/gkr_verifier/full_statement_verifiers` of the zksync-airbender checkout the prover was built from). The prover runs in the pessimistic-conjecture soundness mode, the mode of the generated L1 verifier. They and the guest determine the verification key. `prover/docker/fsv.sha256` records their hashes.
 
 ### Proof and verification key
 
@@ -53,7 +53,6 @@ Both formats are matter-labs/ethereum-prover's (`proof_format.rs`, `verification
 | Variable | Value | Why |
 |---|---|---|
 | `FSV_DIR` | directory with the six `fsv_*` files | the recursion verifier programs; required when the build's cargo checkout is not on the machine (e.g. in the image) |
-| `RISCV_MERGE_WINDOW` | `0` (set by the prover when unset) | the guest jumps into runs of word stores (keccak.c, memset), which the JIT's word-run fusion assumes never happens |
 | `RECURSION_UNROLLED_BLAKE`, `RECURSION_BRIDGE_BLAKE`, `RECURSION_FINAL_BLAKE` (legacy `RECURSION_UNIFIED_BLAKE`) | unset or `blake2_with_compression` | they select the recursion verifier programs and so the verification key; the prover refuses anything else |
 | `RUST_MIN_STACK` | `1073741824` in the image | the prover thread has a 1 GiB stack of its own; this covers threads the pipeline spawns |
 
@@ -70,19 +69,23 @@ Both formats are matter-labs/ethereum-prover's (`proof_format.rs`, `verification
 # From this directory (prover/prover_airbender/)
 # GPU is the default feature; CUDAARCHS selects the GPU architectures (e.g. "89;90;120"),
 # its default "native" needs a GPU at build time
-CUDAARCHS="80;89;90;120" cargo build --release
+CUDAARCHS="80;89;90;120" ./cargo_44g.sh
 
-# Without GPU (execute, vk, verify, CPU proving)
-cargo build --release --no-default-features
+# Without GPU (execute, vk, verify)
+./cargo_44g.sh --no-default-features
 ```
 
-### 48 GB cards: the 44 GiB memory preset
+`cargo_44g.sh` is the only supported build: a plain `cargo build` produces a binary that refuses to prove (it lacks the patches below, and the guest programs fail to replay without them).
 
-Airbender sizes its GPU arena from offline presets and picks the largest that fits the free memory; bd0d5153 ships 21 and 30 GiB only. `patches/airbender_preset_44g.patch` adds a 44 GiB preset (every circuit keeps its GKR layers and witness cosets resident), generated with Airbender's `gpu_memory_sweep` on an RTX PRO 5000 (48.9 GB). Cards with less free memory fall back to 30 GiB; the verification key is unchanged.
+### Patches and the 44 GiB memory preset
+
+Airbender sizes its GPU arena from offline presets and picks the largest that fits the free memory; 7c1e269 ships 21 and 30 GiB only. `patches/airbender_preset_44g.patch` adds a 44 GiB preset (every circuit keeps its GKR layers and witness cosets resident), generated with Airbender's `gpu_memory_sweep` on an RTX PRO 5000 (48.9 GB). Cards with less free memory fall back to 30 GiB; the verification key is unchanged.
 
 ```bash
 CUDAARCHS=120 ./cargo_44g.sh     # same cargo args as above; fetches matter-labs/zksync-airbender at the pinned rev
 ```
+
+`cargo_44g.sh` also applies `patches/airbender_worker_stack.patch`: 7c1e269 gives its x86_64 simulator thread a fixed 8 MiB stack, which overflows on our guest programs (`RUST_MIN_STACK` does not reach it); the patch raises it to 256 MiB. `patches/airbender_no_word_fusion.patch` turns off the JIT's fusion of runs of word loads and stores: the guest programs jump into such runs (evmone's keccak.c, memset), and 7c1e269 has no `RISCV_MERGE_WINDOW` switch, so an unpatched build fails in the replayer ("expected zero timestamp for non-determinism record"). The 44 GiB patch is regenerated for 7c1e269 with the policies measured at the previous pin (bd0d5153); the table below is from that pin.
 
 | RTX PRO 5000, 215 Gnosis blocks, resident prover | 30 GiB | 44 GiB |
 |---|---|---|
@@ -151,6 +154,45 @@ Builds the prover once, then proves the block `--iterations` times (default 5) a
 z6m_prover_airbender bench --file-name path/to/flatWitnessBundle12345.mfbd --iterations 5
 ```
 
+### `execute-range` and `prove-range`: range proofs for L1
+
+The rollup guest program (`make z6m_guest_airbender_rollup` from the project root, output `guest_airbender/build-rollup/z6m_guest`) proves a multi-block MFBD range or an EEZ1 batch and commits `keccak256` of the 256-byte public values (`docs/rollup/public_inputs.md`).
+
+```bash
+z6m_prover_airbender --guest-bin <rollup guest> execute-range --file-name range.mfbd
+z6m_prover_airbender --guest-bin <rollup guest> prove-range --file-name range.mfbd --target l1 --output-dir range
+cd ../airbender_l1_calldata && cargo run --release -- ../prover_airbender/range/range.l1.json.zlib range
+```
+
+| Option | Meaning |
+|---|---|
+| `--target` | Last stage: `base`, `recursion-unrolled`, `recursion-unified`, `compression`, `l1` (default) |
+| `--resume` | Continue an artifact of an earlier stage |
+| `--max-blocks` | Most blocks in the range (default 10) |
+| `--backend` | `gpu` (default) or `cpu` |
+| `--worker-threads` | Prover worker threads |
+
+`prove-range` writes `range.<target>.json.zlib`, `public_values.bin` and `statement.json` (public values, keccak, the wrap's `publicInput` and `auxInput`). `airbender_l1_calldata` turns an `l1` artifact into the wrap verifier's calldata; it is its own crate because the encoder's crate turns on `deterministic_pow`, which must stay off in the prover. Set `RUST_MIN_STACK=1073741824` as the image does. The 2 of 2 settlement: `docs/rollup/two_of_two.md`.
+
+The wrap's `auxInput` is the Airbender leg's program key, and it depends on how many unrolled recursion layers sit above the base proof. Left to itself the pipeline picks 0 layers for a small base proof and 1 or more for a large one (about 440M cycles and up for the rollup guest program), so ranges of different sizes would wrap to different keys. The range commands therefore set `RECURSION_UNROLLED_LAYERS=0` when it is unset, and every range proof carries the one key the contracts pin.
+
+### `prove-range-dir`: the resident range prover
+
+```bash
+z6m_prover_airbender --guest-bin <rollup guest> prove-range-dir --in-dir in --out-dir out \
+  --max-blocks 20 --calldata-bin <airbender_l1_calldata>
+```
+
+| Item | Behaviour |
+|---|---|
+| Setup | Built once at start (about 20 s); a `ready` event with `setupMs` goes to `out/events.jsonl` |
+| Input | Each `<job>.range` (MFBD envelope or EEZ1 batch) renamed into `--in-dir`, oldest first |
+| Proof | Simulator run and GPU proof overlap; artifact, `statement.json` and `calldata.hex` go to `out/<job>/` |
+| Event | One JSON line per job in `out/events.jsonl` and `out/<job>/result.json`: public values, `auxInput`, stage timings |
+| Stop | SIGTERM finishes the current job first |
+
+The proving service runs it as the Airbender range job kind (`docs/rollup/proving_api.md`).
+
 ### `--service` — continuous proving service
 
 Builds the GPU prover **once** at startup and reuses it for every block (it is rebuilt only after a panic). Fetches blocks and execution witnesses over RPC, converts them to MFBD bundles, and executes and/or proves them.
@@ -217,13 +259,14 @@ See [docs/airbender-docker-service.md](../../docs/airbender-docker-service.md): 
 ```
 prover/prover_airbender/
   src/
-    main.rs          — CLI: execute, vk, prove, verify, bench, service, test-service
+    main.rs          : CLI: execute, vk, prove, verify, bench, execute-range, prove-range, prove-dir, service
+    range.rs         : range proofs of the rollup guest program to the L1 wrap
     guest.rs         — the guest on Airbender's simulator (full-unsigned decoding)
     prove.rs         — ProgramProver on its own thread, rebuilt after a panic
     proof_format.rs  — proof.bin: gzip(EPROOF01 v2)
     vk.rs            — vk.bin (EVKEY001 v2) and proof verification
     public_output.rs — the block hash an input's proof must commit
     service.rs       — continuous proving service with a persistent prover
-  Cargo.toml         — zksync-airbender v3 (somnergy/zksync-airbender at bd0d5153) from git
+  Cargo.toml         : zksync-airbender v3 (matter-labs/zksync-airbender at 7c1e269, PR #609 head) from git
   rust-toolchain.toml — nightly-2026-08-09
 ```

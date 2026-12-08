@@ -50,12 +50,16 @@ CHAINS = {"chiado": (10200, "http://127.0.0.1:18572"),
 # Node witness dumps: <dir>/<n>.mfbd plus index.jsonl; read only.
 DUMP_DIRS = {"gnosis": os.path.expanduser("~/nodes/gnosis/witness_dump")}
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import airbender_leg  # noqa: E402
+import ethtx  # noqa: E402
 import settle_poster  # noqa: E402
 import settle_signer  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "beacon"))
 from beacon_blocks import Beacon  # noqa: E402
 
 LOW_BALANCE_EXIT = 5
+TWO_LEGS = "zisk,airbender"
+MULTI_SIG = "constructor(uint64,(address,bytes32,bytes32,bytes32)[],uint256,address,uint64,bytes32,bytes32)"
 BREAKER_REVERTS, BREAKER_BUMPS = 2, 3
 ADDRESS = re.compile(r"^0x[0-9a-fA-F]{40}$")
 
@@ -117,6 +121,7 @@ class Job:
         self.job_error = self.job_failed_kind = self.run_error = None
         self.durations = {}
         self.range_id = None  # --range-job: the server's range id
+        self.ab_waiting = None  # 2 of 2: when settlement began waiting for the Airbender leg
         self.hashes = {}
 
 
@@ -244,6 +249,17 @@ class Loop:
         self.need_anchor = False
         self.jump_info = None
         self.anchored_at = None
+        self.two = a.legs == TWO_LEGS
+        self.ab = None
+        self.rv_single = None
+        self.ab_events = None
+        self.ab_stack = None  # Airbender verifier stack on this anvil, reused across jumps
+        self.initcodes = {}
+        if self.two:
+            self.ab_events = open(self.live / "airbender_events.jsonl", "a")
+            self.ab = airbender_leg.AirbenderLeg(a.prover_url, a.dump_dir, a.airbender_elf_sha256, a.airbender_program_vk,
+                                                 self.emit_leg, lambda n: self.dump.hashes.get(n) if self.dump else None,
+                                                 a.airbender_max_blocks)
         if a.settle_chain != "anvil":
             self.settle = settle_poster.SettlePoster(
                 a.settle_chain_cfg, a.settle_rpc, a.settle_contract, a.poster_key_file,
@@ -268,6 +284,38 @@ class Loop:
         with self.emit_lock:
             self.events.write(json.dumps(e, separators=(",", ":")) + "\n")
             self.events.flush()
+
+    def emit_leg(self, stage, status, **kw):
+        """Airbender leg events: the loop's feed, and block and range events in the Airbender prover's feed."""
+        self.emit(stage, status, **kw)
+        if stage != "airbender" or status not in ("done", "failed"):
+            return
+        f, t = kw.get("from"), kw.get("to")
+        base = {"backend": self.a.backend, "prover": "airbender", "tool": kw.get("tool"), "real": kw.get("real"), "gpu": kw.get("gpu")}
+        if status == "failed":
+            return self.emit_ab("range", "failed", f, t, error=kw.get("error"), failedStage="airbender")
+        k = t - f + 1
+        for i, n in enumerate(range(f, t + 1)):
+            h = self.dump.hashes.get(n) if self.dump else None
+            if h:
+                self.emit_ab("block", "proven", None, None, block=n, hash=h, proofFirst=f, proofLast=t, proofBlocks=k,
+                             proofProveMs=kw.get("proveMs"), proveMs=share_of(kw.get("proveMs"), k, i),
+                             steps=share_of(kw.get("cycles"), k, i), **base)
+        self.emit_ab("wrap", "done", f, t, wrapper="airbender-l1", proveMs=kw.get("proveMs"), proofBytes=kw.get("proofBytes"),
+                     remoteJob=kw.get("jobId"), remoteStageMs=kw.get("remoteStageMs"), **base)
+
+    def emit_ab(self, stage, status, f, t, **kw):
+        if self.ab_events is None:
+            return
+        e = {"v": 1, "ts": iso(), "stage": stage, "status": status, "backend": self.a.backend}
+        if self.test:
+            e["mode"] = "test"
+        if f is not None:
+            e.update(range="%d-%d" % (f, t), **{"from": f, "to": t}, attempt=1)
+        e.update({k: v for k, v in kw.items() if v is not None})
+        with self.emit_lock:
+            self.ab_events.write(json.dumps(e, separators=(",", ":")) + "\n")
+            self.ab_events.flush()
 
     def lag_fields(self, t):
         ts = (self.blocks.get(t) or {}).get("timestamp")
@@ -327,6 +375,9 @@ class Loop:
              "behind": self.behind, "behindReason": self.behind_reason, "lastError": self.last_error}
         if self.test:
             s.update(mode="test", testMaxLag=a.test_max_lag, jumps=self.jumps)
+        s["legs"] = a.legs.split(",")
+        if self.ab:
+            s.update(threshold=2, airbenderProgramVk=a.airbender_program_vk, airbender=self.ab.summary())
         atomic_write(str(self.live / "status.json"), json.dumps(s))
 
     def read_hardware(self):
@@ -741,9 +792,14 @@ class Loop:
             rv, verifier, kind, extra = self.deploy_zisk(anchor, ahash, aroot)
         else:
             rv, verifier, kind, extra = self.deploy_forge(anchor, ahash, aroot)
-        self.rv, self.verifier, self.verifier_kind = rv, verifier, kind
         if a.backend == "zisk":
-            self.require_real_verifier(rv)
+            self.require_real_verifier(verifier if self.two else rv)
+        if self.two:
+            self.check_airbender_server()
+            rv, multi = self.deploy_multi(verifier, anchor, ahash, aroot)
+            extra = dict(extra, singleRangeVerifier=extra.get("singleRangeVerifier") or self.rv_single, **multi)
+            kind = "2of2:" + kind
+        self.rv, self.verifier, self.verifier_kind = rv, verifier, kind
         if self.read_terminal() != anchor:
             raise Fatal("deployed terminalNumber %s != anchor %d" % (self.terminal, anchor))
         atomic_write(str(dep), json.dumps(dict({
@@ -804,7 +860,89 @@ class Loop:
             raise RuntimeError("deploy_zisk_verifier.sh output %s unreadable: %s" % (out, ex))
         if kind == "mock":
             raise Fatal("deploy_zisk_verifier.sh deployed the mock verifier")
+        self.rv_single = rv
         return rv, verifier, kind, {"ziskVerifier": d.get("ziskVerifier")}
+
+    # ---- 2 of 2: Airbender verifier stack and GnosisRangeVerifierMulti on the local anvil ----
+    def rpc(self, method, *params, timeout=30):
+        req = urllib.request.Request(self.a.anvil_rpc, data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
+                                                                       "params": list(params)}).encode(),
+                                     headers={"content-type": "application/json"})
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout) as r:
+            out = json.loads(r.read())
+        if "error" in out:
+            raise RuntimeError("%s: %s" % (method, out["error"].get("message") or out["error"]))
+        return out["result"]
+
+    def send_tx(self, to, data, gas=None):
+        """eth_sendTransaction from the unlocked poster; returns the receipt (anvil mines at once)."""
+        tx = {"from": self.poster, "data": "0x" + data.hex()}
+        if to:
+            tx["to"] = to
+        if gas:
+            tx["gas"] = hex(gas)
+        h = self.rpc("eth_sendTransaction", tx, timeout=120)
+        for _ in range(240):
+            rc = self.rpc("eth_getTransactionReceipt", h)
+            if rc:
+                return rc
+            time.sleep(0.25)
+        raise RuntimeError("no receipt for %s" % h)
+
+    def create(self, name, args=b""):
+        if name not in self.initcodes:
+            try:
+                self.initcodes[name] = settle_signer.initcode(self.a.contracts_dir, name)
+            except settle_signer.Stop as ex:
+                raise Fatal("initcode of %s: %s" % (name, ex))
+        rc = self.send_tx(None, self.initcodes[name] + args, gas=29_000_000)
+        if int(rc["status"], 16) != 1 or not rc.get("contractAddress"):
+            raise RuntimeError("%s deploy reverted: %s" % (name, rc.get("transactionHash")))
+        return rc["contractAddress"].lower()
+
+    def deploy_airbender_stack(self):
+        st = self.ab_stack
+        if st and all(self.rpc("eth_getCode", st[k], "latest") not in ("0x", "") for k in ("setupData", "registry", "wrapVerifier", "adapter")):
+            return st
+        manifest = json.load(open(os.path.join(self.a.contracts_dir, "airbender", "setup.json")))
+        sd = self.create("AirbenderSetupData")
+        sd_hash = self.cast("codehash", sd, "--rpc-url", self.a.anvil_rpc).lower()
+        if sd_hash != manifest["contract"]["runtime_hash"].lower():
+            raise Fatal("Airbender setup data code hash %s is not the manifest's" % sd_hash)
+        nr = self.create("AirbenderNullRegistry")
+        wv = self.create("GkrWhirVerifier", ethtx.hexb(self.cast("abi-encode", "constructor(address,address,bytes32,uint32)", nr, sd,
+                                                                 sd_hash, str(manifest["final_pc"]))))
+        aa = self.create("AirbenderVerifierAdapter", ethtx.hexb(self.cast("abi-encode", "constructor(address)", wv)))
+        root = self.cast("codehash", wv, "--rpc-url", self.a.anvil_rpc).lower()
+        ps = bytes32_str(self.cast("call", aa, "proofSystem()(bytes32)", "--rpc-url", self.a.anvil_rpc))
+        self.ab_stack = {"setupData": sd, "registry": nr, "wrapVerifier": wv, "adapter": aa, "rootC": root, "proofSystem": ps}
+        self.loop_event("deployed", message="Airbender verifier stack: wrap verifier %s (code hash %s), adapter %s (%s)" % (
+            wv, root, aa, ps))
+        return self.ab_stack
+
+    def deploy_multi(self, zisk_adapter, anchor, ahash, aroot):
+        a, st = self.a, self.deploy_airbender_stack()
+        legs = "[(%s,%s,%s,%s),(%s,%s,%s,0x%064x)]" % (zisk_adapter, self.program_vk, self.root_c, self.recurser_vk,
+                                                     st["adapter"], a.airbender_program_vk, st["rootC"], 0)
+        args = ethtx.hexb(self.cast("abi-encode", MULTI_SIG, str(a.chain_id), legs, "2", self.poster, str(anchor), ahash, aroot))
+        rv = self.create("GnosisRangeVerifierMulti", args)
+        for sig, want in (("threshold()(uint256)", "2"), ("legCount()(uint256)", "2"), ("terminalNumber()(uint64)", str(anchor))):
+            got = self.cast("call", rv, sig, "--rpc-url", a.anvil_rpc).split()[0]
+            if got != want:
+                raise Fatal("GnosisRangeVerifierMulti %s %s = %s, want %s" % (rv, sig, got, want))
+        return rv, {"threshold": 2, "legs": ["zisk", "airbender"], "airbender": dict(st, programVK=a.airbender_program_vk)}
+
+    def check_airbender_server(self):
+        try:
+            h = http_json(self.a.prover_url.rstrip("/") + "/v1/health", timeout=10)
+        except Exception as ex:
+            raise RuntimeError("proving service health: %s" % ex)
+        p = next((x for x in h.get("provers", []) if x.get("name") == "airbender"), None)
+        want = self.a.airbender_elf_sha256.lower().removeprefix("0x")
+        if not p or not p.get("rangeProofs"):
+            raise Fatal("the proving service has no Airbender range prover (--airbender-range-guest)")
+        if str(p.get("rangeGuestSha256") or "").lower().removeprefix("0x") != want:
+            raise Fatal("the service's Airbender rollup guest program %s is not the pinned %s" % (p.get("rangeGuestSha256"), want))
 
     # ---- store helpers ----
     def chain_dir(self):
@@ -1440,6 +1578,8 @@ class Loop:
     def next_range_job(self, now):
         """--range-job: one driver per range, started when its first block exists; no per-block runs."""
         if self.pending is not None:
+            if self.ab:
+                self.prefeed_next(self.pending)
             seen = (self.tip, self.head_hash, self.proven_head)
             if seen != self.pending_seen or now - self.pending_at >= 3:
                 self.pending_seen, self.pending_at = seen, now
@@ -1450,6 +1590,10 @@ class Loop:
         f = self.terminal + 1
         if self.tip < f or self.retry_at.get(("range", f), 0) > now:
             return
+        if self.ab:
+            n = self.a.range_size
+            self.ab.want(f, f + n - 1)
+            self.ab.want(f + n, f + 2 * n - 1)
         self.start_job("range", f, f + self.a.range_size - 1)
 
     def fail_job(self, job, rc, error=None):
@@ -1499,6 +1643,8 @@ class Loop:
         self.halted, self.halt_reason, self.revert_streak, self.settle_bumps = False, "", 0, 0
         self.terminal = self.terminal_hash = self.terminal_root = self.proven_head = None
         self.rv = self.verifier = self.verifier_kind = None
+        if self.ab:
+            self.ab.clear()
         self.retire_deployment()
         self.jumps += 1
         self.need_anchor = True
@@ -1587,6 +1733,25 @@ class Loop:
         if not self.settle_ready(job):
             self.pending = job
             return
+        if self.ab:
+            ab = self.ab.get(job.f, job.t)
+            if ab is None:
+                self.ab.want(job.f, job.t)
+                self.pending = job
+                return
+            if ab["state"] == "failed":
+                self.ab.forget(job.f, job.t)
+                return self.fail_job(job, "settle", error="airbender leg: %s" % ab.get("error"))
+            if ab["state"] != "done":
+                if ab.get("readyAt") and time.time() - ab["readyAt"] > self.a.airbender_timeout_s:
+                    self.ab.forget(job.f, job.t)
+                    return self.fail_job(job, "settle", error="airbender leg: no range proof %d s after the range's last witness" % (
+                        self.a.airbender_timeout_s))
+                if not job.ab_waiting:
+                    job.ab_waiting = time.time()
+                    self.emit("settle", "waiting", job, waitingFor="airbender", airbenderState=ab["state"], airbenderJob=ab.get("jobId"))
+                self.pending = job
+                return
         tags = self.wrap_tags(job)
         if self.settle_chain_id() != LOCAL_CHAIN_ID and (tags.get("real") is False or "fake" in str(tags.get("tool") or "")):
             return self.fail_job(job, "settle", error="refusing to settle a fake wrap (real=%s, tool=%s) on chain %d" % (
@@ -1600,7 +1765,10 @@ class Loop:
                 raise RuntimeError("calldata terminal hash differs from the proven block %d" % job.t)
             proof = settle_poster.proof_of(cd)
             read_ms = int((time.time() - t0) * 1000)
-            if self.settle:
+            if self.ab:
+                rc = self.settle_two(job, cd, proof, ab)
+                rc["calldataMs"] = read_ms
+            elif self.settle:
                 rc = self.settle.submit(cd["publicValues"], proof, cd["isAggregate"], job.name)
                 rc["calldataMs"] = read_ms + (rc.get("calldataMs") or 0)
                 (self.logs / ("%s.settle.attempt%d.json" % (job.name, job.attempt))).write_text(json.dumps(rc))
@@ -1634,13 +1802,44 @@ class Loop:
         self.save_breaker()
         ms = int((time.time() - t0) * 1000)
         job.durations["settle"] = ms
+        legs = {}
+        if self.ab:
+            legs = dict(legs=["zisk", "airbender"], threshold=2, verifiedLegs=rc.get("verifiedLegs"), airbenderJob=ab.get("jobId"),
+                        airbenderProveMs=ab.get("proveMs"), airbenderJobMs=ab.get("jobMs"), airbenderGpu=ab.get("gpu"),
+                        airbenderWaitMs=int(((job.ab_waiting and time.time() - job.ab_waiting) or 0) * 1000),
+                        airbenderDoneAgoMs=int((time.time() - ab["doneAt"]) * 1000))
         self.emit("settle", "done", job, durationMs=ms, txHash=rc.get("transactionHash"), settleGas=gas,
                   settledTerminal=self.terminal, terminalHash=self.terminal_hash, **self.chain_fields(),
                   gasUsed=gas, effectiveGasPrice=as_hex_int(rc.get("effectiveGasPrice")),
                   blockNumber=as_hex_int(rc.get("blockNumber")), explorerUrl=rc.get("explorerUrl"), calldataMs=rc.get("calldataMs"),
-                  submitMs=rc.get("submitMs"), confirmMs=rc.get("confirmMs"), **self.settle_tags(job))
+                  submitMs=rc.get("submitMs"), confirmMs=rc.get("confirmMs"), **self.settle_tags(job), **legs)
+        if self.ab:
+            self.emit_ab("settle", "done", job.f, job.t, txHash=rc.get("transactionHash"), settleGas=gas, terminalHash=self.terminal_hash,
+                         prover="airbender", real=ab.get("real"))
+            self.emit_ab("range", "done", job.f, job.t, prover="airbender", real=ab.get("real"), txHash=rc.get("transactionHash"),
+                         totalMs=ab.get("readyToProofMs"), durations={"upload": ab.get("uploadMs"), "proof": ab.get("jobMs")},
+                         blocks=job.t - job.f + 1)
         self.store_settle_event(job, t0, ms, rc)
         self.finish_range(job, rc.get("transactionHash"), None, gas)
+
+    def settle_two(self, job, cd, zisk_proof, ab):
+        """submitRange(publicValues, [ZisK wrap, Airbender wrap], mask) on GnosisRangeVerifierMulti."""
+        pv = str(cd["publicValues"]).lower()
+        if pv != ab["publicValues"]:
+            raise RuntimeError("the Airbender range proof's public values differ from the ZisK range proof's")
+        data = ethtx.submit_multi_calldata(ethtx.hexb(pv), [ethtx.hexb(zisk_proof), ethtx.hexb(ab["proof"])],
+                                           1 if cd["isAggregate"] else 0)
+        t_send = time.time()
+        rc = self.send_tx(self.rv, data, gas=15_000_000)
+        (self.logs / ("%s.settle.attempt%d.json" % (job.name, job.attempt))).write_text(json.dumps(rc))
+        if int(str(rc.get("status")), 16) != 1:
+            raise RuntimeError("settle transaction reverted: %s" % rc.get("transactionHash"))
+        topic = "0x60be8f266e0335c62521b62dec8d655fe4add5d6e6053f090d89043305897116"
+        lg = next((x for x in rc.get("logs") or [] if x.get("topics", [None])[0] == topic), None)
+        if lg is None:
+            raise RuntimeError("settle transaction %s has no 2 of 2 RangeVerified log" % rc.get("transactionHash"))
+        rc.update(submitMs=None, confirmMs=int((time.time() - t_send) * 1000), verifiedLegs=int(lg["data"][2 + 3 * 64: 2 + 4 * 64], 16))
+        return rc
 
     def store_settle_event(self, job, t0, ms, rc):
         """Driver-schema settle line, read by `z6m_rollup stage-report`."""
@@ -2010,6 +2209,12 @@ def parse_args(argv):
     p.add_argument("--mode", choices=("strict", "test"), default="strict",
                    help="test: start at the head, skip failures and jump to the head past --test-max-lag; local anvil only")
     p.add_argument("--test-max-lag", type=int, default=30, help="test mode: proven lag in blocks that triggers a jump")
+    p.add_argument("--legs", choices=("zisk", TWO_LEGS), default="zisk",
+                   help="zisk: settle ZisK range proofs; %s: 2 of 2, an Airbender range proof of the same range too" % TWO_LEGS)
+    p.add_argument("--airbender-program-vk", default="", help="2 of 2: the Airbender leg's program key (the L1 wrap's auxInput)")
+    p.add_argument("--airbender-elf-sha256", default="", help="2 of 2: sha256 of the Airbender rollup guest program (.bin)")
+    p.add_argument("--airbender-timeout-s", type=int, default=600, help="2 of 2: wait for the Airbender proof after the last witness")
+    p.add_argument("--airbender-max-blocks", type=int, default=20, help="2 of 2: most blocks in one Airbender range proof")
     pre, _ = p.parse_known_args(argv)
     if pre.config:
         with open(pre.config) as f:
@@ -2099,6 +2304,17 @@ def parse_args(argv):
         p.error("--range-size must be at least 1")
     if a.range_job and not a.prover_url:
         p.error("--range-job needs --backend zisk and --prover-url")
+    if a.legs == TWO_LEGS:
+        if not (a.range_job and a.witness_source == "dump" and a.settle_chain == "anvil" and a.deploy_verifier == "zisk"):
+            p.error("--legs %s needs --range-job, the dump witness source, --deploy-verifier zisk and the local anvil" % TWO_LEGS)
+        if not BYTES32.match(a.airbender_program_vk or ""):
+            p.error("--legs %s needs --airbender-program-vk 0x<64 hex>" % TWO_LEGS)
+        if not re.match(r"^(0x)?[0-9a-fA-F]{64}$", a.airbender_elf_sha256 or ""):
+            p.error("--legs %s needs --airbender-elf-sha256 (the Airbender rollup guest program's .bin)" % TWO_LEGS)
+        if not 1 <= a.range_size <= a.airbender_max_blocks:
+            p.error("--range-size %d is over --airbender-max-blocks %d" % (a.range_size, a.airbender_max_blocks))
+        if a.airbender_timeout_s < 1:
+            p.error("--airbender-timeout-s must be positive")
     if a.mode == "test":
         if a.settle_chain != "anvil":
             p.error("--mode test settles only on the local anvil; refusing --settle-chain %s" % a.settle_chain)

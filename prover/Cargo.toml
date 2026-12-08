@@ -12,6 +12,7 @@ members = [
 exclude = [
     "stateless_validator",
     "prover_airbender",
+    "airbender_l1_calldata",
     "prover_zisk",
 ]
 resolver = "2"

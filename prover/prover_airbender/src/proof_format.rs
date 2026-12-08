@@ -8,6 +8,7 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use prover_pipeline::{ProofArtifact, ProofTarget, SecurityLevel};
+use full_statement_verifier::verifier_common::fsv_binaries::BlakeMode;
 use std::io::{Read, Write};
 
 pub const PROOF_MAGIC: [u8; 8] = *b"EPROOF01";
@@ -42,6 +43,7 @@ pub fn proof_file_bytes(artifact: &ProofArtifact) -> Result<Vec<u8>> {
     let words = full_statement_verifier::host_utils::build_unified_stream(
         &artifact.setups,
         &artifact.proof,
+        BlakeMode::Compression,
     );
     gzip(&encode_envelope(words)?)
 }

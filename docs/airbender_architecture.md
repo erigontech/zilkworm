@@ -253,9 +253,9 @@ the image and service.
 
 The `fsv_*` verifier programs are binaries shipped in zksync-airbender's `tools/gkr_verifier`; the
 prover loads them from `FSV_DIR`. The guest's run is limited to 1,073,741,822 cycles (the prover's
-JIT keeps timestamps in 32 bits), and `RISCV_MERGE_WINDOW=0` must turn off the JIT's fusion of
-word load/store runs, because the guest jumps into such runs (keccak's `buf_zero_state_from`,
-`memset`'s jump table).
+JIT keeps timestamps in 32 bits), and the JIT's fusion of word load/store runs must be off, because
+the guest jumps into such runs (keccak's `buf_zero_state_from`, `memset`'s jump table): the build
+applies `prover/prover_airbender/patches/airbender_no_word_fusion.patch`.
 
 ### Statement and public output
 

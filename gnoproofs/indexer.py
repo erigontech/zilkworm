@@ -17,6 +17,19 @@ from beacon_blocks import Beacon  # noqa: E402
 GRACE_S = 120
 # keccak256("RangeVerified(uint64,uint64,bytes32,bytes32,bytes32,bool,bytes32)"), read from a settle receipt
 RANGE_VERIFIED_TOPIC = "0x6820bddede4971a1d7e83db8f6e5e06e47fdfc2b3c414a07b36f42156091e544"
+# GnosisRangeVerifierMulti: RangeVerified(uint64,uint64,bytes32,bytes32,bytes32,uint256 verifiedLegs,uint256 aggregateLegs)
+RANGE_VERIFIED_MULTI_TOPIC = "0x60be8f266e0335c62521b62dec8d655fe4add5d6e6053f090d89043305897116"
+RANGE_TOPICS = [[RANGE_VERIFIED_TOPIC, RANGE_VERIFIED_MULTI_TOPIC]]
+
+
+def range_log_fields(lg):
+    """(data words, is_aggregate, proof system) of a single-leg or 2 of 2 RangeVerified log."""
+    d = lg["data"][2:]
+    w = [d[i:i + 64] for i in range(0, len(d), 64)]
+    if lg["topics"][0].lower() == RANGE_VERIFIED_MULTI_TOPIC:
+        legs = bin(int(w[3], 16)).count("1") if len(w) > 3 else 0
+        return w, int(int(w[4], 16) != 0) if len(w) > 4 else 0, "%dof2" % legs
+    return w, int(w[3], 16), bytes.fromhex(w[4]).rstrip(b"\0").decode("ascii", "replace") if len(w) > 4 else None
 SCHEMA_MAGIC = 0x474E5631
 RANGE_STAGES = ("witness", "block", "fold", "wrap", "calldata", "settle", "range")
 
@@ -600,22 +613,20 @@ class Indexer:
         if latest == last:
             return
         logs = rpc(self.anvil, "eth_getLogs", [{"fromBlock": hex(last + 1), "toBlock": hex(latest), "address": addr,
-                                                 "topics": [RANGE_VERIFIED_TOPIC]}])
+                                                 "topics": RANGE_TOPICS}])
         times = {}
         for lg in logs:
             bn = hexint(lg["blockNumber"])
             if bn not in times:
                 times[bn] = hexint(rpc(self.anvil, "eth_getBlockByNumber", [hex(bn), False])["timestamp"])
             rc = rpc(self.anvil, "eth_getTransactionReceipt", [lg["transactionHash"]])
-            d = lg["data"][2:]
-            w = [d[i:i + 64] for i in range(0, len(d), 64)]
-            ps = bytes.fromhex(w[4]).rstrip(b"\0").decode("ascii", "replace") if len(w) > 4 else None
+            w, agg, ps = range_log_fields(lg)
             db.execute("""INSERT OR REPLACE INTO settlement(tx_hash,contract,anvil_block,log_index,anvil_time,
                 anchor_number,terminal_number,anchor_hash,terminal_hash,terminal_state_root,is_aggregate,proof_system,
                 gas_used,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
                 lg["transactionHash"].lower(), addr, bn, hexint(lg["logIndex"]), times[bn],
                 int(lg["topics"][1], 16), int(lg["topics"][2], 16), "0x" + w[0], "0x" + w[1], "0x" + w[2],
-                int(w[3], 16), ps, hexint(rc["gasUsed"]) if rc else None,
+                agg, ps, hexint(rc["gasUsed"]) if rc else None,
                 "confirmed" if rc and hexint(rc["status"]) == 1 else "failed"))
         self.cur_set(db, name, latest)
 
@@ -649,22 +660,20 @@ class Indexer:
             while last < latest:
                 to = min(latest, last + step)
                 logs = rpc(url, "eth_getLogs", [{"fromBlock": hex(last + 1), "toBlock": hex(to), "address": c["address"],
-                                                  "topics": [RANGE_VERIFIED_TOPIC]}], timeout=30)
+                                                  "topics": RANGE_TOPICS}], timeout=30)
                 for lg in logs:
                     bn = hexint(lg["blockNumber"])
                     tm = hexint(lg["blockTimestamp"]) if lg.get("blockTimestamp") else hexint(
                         rpc(url, "eth_getBlockByNumber", [hex(bn), False])["timestamp"])
                     rc = rpc(url, "eth_getTransactionReceipt", [lg["transactionHash"]])
-                    d = lg["data"][2:]
-                    w = [d[i:i + 64] for i in range(0, len(d), 64)]
-                    ps = bytes.fromhex(w[4]).rstrip(b"\0").decode("ascii", "replace") if len(w) > 4 else None
+                    w, agg, ps = range_log_fields(lg)
                     tx = lg["transactionHash"].lower()
                     db.execute("""INSERT OR REPLACE INTO settlement(tx_hash,contract,anvil_block,log_index,anvil_time,
                         anchor_number,terminal_number,anchor_hash,terminal_hash,terminal_state_root,is_aggregate,proof_system,
                         gas_used,status,chain,chain_id,explorer_url,block_hash,terminal_check) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
                         coalesce((SELECT terminal_check FROM settlement WHERE tx_hash=?), 'pending'))""", (
                         tx, c["address"], bn, hexint(lg["logIndex"]), tm, int(lg["topics"][1], 16), int(lg["topics"][2], 16),
-                        "0x" + w[0], "0x" + w[1], "0x" + w[2], int(w[3], 16), ps, hexint(rc["gasUsed"]) if rc else None,
+                        "0x" + w[0], "0x" + w[1], "0x" + w[2], agg, ps, hexint(rc["gasUsed"]) if rc else None,
                         "confirmed" if rc and hexint(rc["status"]) == 1 else "failed", c["chain"], c["chain_id"],
                         c["explorer_tx"].replace("<hash>", tx) if c.get("explorer_tx") else None, lg.get("blockHash"), tx))
                 last = to

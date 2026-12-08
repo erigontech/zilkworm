@@ -187,3 +187,25 @@ First accepted range (multi-block guest, ELF ef8ae343): 49624241..49624250 in tx
 | Explorer source verification | Not submitted |
 
 First accepted range (guest program ebe6c54c, fold of two 5-block proofs): 49672330..49672339 in tx [`0xc5a00514aced8e49fe1b27edc81093495479b6221827db175550a4c8ea9a370a`](https://sepolia.etherscan.io/tx/0xc5a00514aced8e49fe1b27edc81093495479b6221827db175550a4c8ea9a370a), block 12291303, gas 490,188.
+
+## 20261207T224259Z sepolia (11155111)
+
+| Item | Value |
+|---|---|
+| ZiskVerifier | [`0x49c14d81e151488268d2643dd22b0ba64fb553dc`](https://sepolia.etherscan.io/address/0x49c14d81e151488268d2643dd22b0ba64fb553dc), reused (deployed earlier) |
+| ZiskVerifierAdapter | [`0x39f37851f80982f0484f03643afca141b3e1c26f`](https://sepolia.etherscan.io/address/0x39f37851f80982f0484f03643afca141b3e1c26f), reused (deployed earlier) |
+| AirbenderSetupData | [`0x10c963273eff6c6175ce5be7b9929ac9b6a8a7de`](https://sepolia.etherscan.io/address/0x10c963273eff6c6175ce5be7b9929ac9b6a8a7de), tx [`0x183dc45253d0bea075c1e651979074b4557abea3ca51e0bc861cba4e03b891ab`](https://sepolia.etherscan.io/tx/0x183dc45253d0bea075c1e651979074b4557abea3ca51e0bc861cba4e03b891ab), block 12291540, gas 25577254 |
+| AirbenderNullRegistry | [`0x430113b35dc405f645ad81f7894163254194adf7`](https://sepolia.etherscan.io/address/0x430113b35dc405f645ad81f7894163254194adf7), tx [`0xc7a347c010fb37d5a61772055f82e942b0e25cc155891d1c14f5b6e484465aad`](https://sepolia.etherscan.io/tx/0xc7a347c010fb37d5a61772055f82e942b0e25cc155891d1c14f5b6e484465aad), block 12291541, gas 430729 |
+| GkrWhirVerifier | [`0x6f9fb703e4cf752a4a5ce985eed3811d7fab6e4a`](https://sepolia.etherscan.io/address/0x6f9fb703e4cf752a4a5ce985eed3811d7fab6e4a), tx [`0x093fe21989106d81b5adf2b8c6600dfd929ff97b8f87059aa5745e0d5393928f`](https://sepolia.etherscan.io/tx/0x093fe21989106d81b5adf2b8c6600dfd929ff97b8f87059aa5745e0d5393928f), block 12291542, gas 31585239 |
+| AirbenderVerifierAdapter | [`0xcd4f815894b61e061bd18aa2a0f81e4fea7b7fad`](https://sepolia.etherscan.io/address/0xcd4f815894b61e061bd18aa2a0f81e4fea7b7fad), tx [`0xf0712093c7a03d2a2311d29ec5ff1aa0fbd2824e3b9583c08389b17a290bf530`](https://sepolia.etherscan.io/tx/0xf0712093c7a03d2a2311d29ec5ff1aa0fbd2824e3b9583c08389b17a290bf530), block 12291546, gas 2325246 |
+| GnosisRangeVerifierMulti | [`0x8cdbdc8e0f645b5479546f22f1cd3213391e9234`](https://sepolia.etherscan.io/address/0x8cdbdc8e0f645b5479546f22f1cd3213391e9234), tx [`0x6c7644e37b6a7c2d78bf1d7dcff4fc98c1df951758138b9795b30a0f53f7fd69`](https://sepolia.etherscan.io/tx/0x6c7644e37b6a7c2d78bf1d7dcff4fc98c1df951758138b9795b30a0f53f7fd69), block 12291547, gas 6397980 |
+| Adapter constructor | ziskVerifier `0x49c14d81e151488268d2643dd22b0ba64fb553dc` |
+| Wrap verifier constructor | registry `0x430113b35dc405f645ad81f7894163254194adf7`, setup `0x10c963273eff6c6175ce5be7b9929ac9b6a8a7de`, setupHash `0x472fae200436f46ef61c0639942254a120424d59ac293dd323824aa9ac722fed`, finalPc 261596; code hash (Airbender rootC) `0x11e036fdfd62490ff03b6fc143b288159e74f4211177355d4d517e6d55a12feb` |
+| Range verifier constructor | 2 of 2; chainId 100; ZisK leg (`0x39f37851f80982f0484f03643afca141b3e1c26f`, programVK `0x61ea941f0861fe8e59c4e03e7d894bc34eb88d67d4df263078d5464b2f223e88`, rootC `0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d`, recurserVK `0x93999d559c475be5716f223603c933fca15c5c29d06461ac8c88c6ec76676bec`); Airbender leg (`0xcd4f815894b61e061bd18aa2a0f81e4fea7b7fad`, programVK `0x46414bf7c4765cdcd58ab161d1dd2c50c6cf95b25f29f1f75bf774b63a41d05a`, rootC `0x11e036fdfd62490ff03b6fc143b288159e74f4211177355d4d517e6d55a12feb`, no aggregate key); poster `0xa3cc6116991f3616008ad1ccaec53ee64691f1c9`, anchor 49672609 `0xbd78965456d1933dd22a4cf3c0074cb9741a5041b9cf04742ce868776c3bf194` stateRoot `0x5b78fe44339282f503ec2fff1e7afb77f7a58f170c1d0ed923480f1f7d1b5afc` |
+| Guest ELF sha256 | `ebe6c54c8e4a9ffa28987e218c81dbdca48dd144f2b0c8a37bb1e6e14d51f562`; rollup guest program ebe6c54c (Gnosis ranges and EEZ batches) |
+| ZisK | verifier VERSION v1.4.0-alpha, proofSystem zisk-pilfflonk-blake3-v1.4.0, family blake3 |
+| Airbender | proofSystem airbender-l1-pessimistic-7c1e269, zksync-airbender 7c1e269 (PR #609 head), pessimistic conjecture |
+| Airbender guest program | Rollup guest program `b7afee01d8b8318a4545901016e0c71da85938d1cd70009ea3c04e0d2f4cc106` (.bin sha256), programVK above is its L1 wrap chain hash |
+| Journal | Resume journal `sepolia-0xa3cc6116991f3616008ad1ccaec53ee64691f1c9-f4914cdda30af62a` kept on the deploying machine, not in the tree |
+| Anchor source | Loopback Gnosis beacon API, slot 31537594 |
+| Explorer source verification | Not submitted |

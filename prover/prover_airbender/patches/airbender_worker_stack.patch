@@ -1,0 +1,11 @@
+--- a/worker/src/lib.rs
++++ b/worker/src/lib.rs
+@@ -16,7 +16,7 @@
+ }
+ 
+ // For some reason stack size is different in debug/release, and in rust-analyzer and without it, so we enforce it
+-pub const REQUIRED_STACK_SIZE: usize = 8 * 1024 * 1024;
++pub const REQUIRED_STACK_SIZE: usize = 256 * 1024 * 1024;
+ 
+ // the reason for introducing this structure is the following:
+ /// Work split for a `scope`: `num_chunks` contiguous chunks whose sizes

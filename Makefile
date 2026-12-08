@@ -15,7 +15,7 @@ export PATH := $(XPACKS_LINUX):$(PATH)
 endif
 
 .PHONY: test-fixtures \
-        z6m_guest z6m_guest_airbender z6m_prover z6m_prover_airbender \
+        z6m_guest z6m_guest_airbender z6m_guest_airbender_rollup z6m_prover z6m_prover_airbender \
         eest-prover-test z6m_eest_convert eest-blockchain-tests \
         execute-block selftest tests eest-mfbd-build \
         eest-blockchain-tests-json eest-prover-test-json tests-json \
@@ -119,8 +119,12 @@ z6m_prover: z6m_guest
 z6m_guest_airbender:
 	$(MAKE) -C prover/guest_airbender z6m_guest
 
+# Rollup guest program for Airbender; per-block guest above is unchanged.
+z6m_guest_airbender_rollup:
+	$(MAKE) -C prover/guest_airbender z6m_guest Z6M_ROLLUP=ON BUILD_DIR=$(CURDIR)/prover/guest_airbender/build-rollup
+
 z6m_prover_airbender: z6m_guest_airbender
-	cd prover/prover_airbender && cargo build --release
+	cd prover/prover_airbender && ./cargo_44g.sh
 
 # ZisK v1.4.0-alpha. ZISK_GCC_BIN: xPack bin dir.
 ZISK_GCC_BIN   ?=

@@ -167,6 +167,25 @@ bool AirbenderResident::spawn_locked(std::string& why) {
 std::expected<nlohmann::json, std::string> AirbenderResident::run(uint64_t block, const fs::path& mfbd,
                                                                   std::chrono::seconds timeout,
                                                                   const std::function<bool()>& stop) {
+    return run_staged("flatWitnessBundle" + std::to_string(block) + ".mfbd", mfbd,
+                      [block](const nlohmann::json& j) {
+                          return j.contains("block") && j["block"].is_number_unsigned() && j["block"].get<uint64_t>() == block;
+                      },
+                      "block " + std::to_string(block), timeout, stop);
+}
+
+std::expected<nlohmann::json, std::string> AirbenderResident::run_job(const std::string& job, const fs::path& input,
+                                                                      std::chrono::seconds timeout,
+                                                                      const std::function<bool()>& stop) {
+    return run_staged(job + ".range", input,
+                      [&job](const nlohmann::json& j) { return j.contains("job") && j["job"].is_string() && j["job"].get<std::string>() == job; },
+                      "job " + job, timeout, stop);
+}
+
+std::expected<nlohmann::json, std::string> AirbenderResident::run_staged(const std::string& name, const fs::path& input,
+                                                                         const std::function<bool(const nlohmann::json&)>& match,
+                                                                         const std::string& what, std::chrono::seconds timeout,
+                                                                         const std::function<bool()>& stop) {
     std::lock_guard lock(mu_);
     busy_ = true;
     struct Done {
@@ -178,7 +197,6 @@ std::expected<nlohmann::json, std::string> AirbenderResident::run(uint64_t block
             c->cv_.notify_all();
         }
     } done{this};
-    const std::string name = "flatWitnessBundle" + std::to_string(block) + ".mfbd";
     const fs::path events = out_ / "events.jsonl";
     std::string why;
     for (int attempt = 0; attempt < 2; ++attempt) {
@@ -188,14 +206,14 @@ std::expected<nlohmann::json, std::string> AirbenderResident::run(uint64_t block
         std::uintmax_t offset = fs::exists(events, ec) ? fs::file_size(events, ec) : 0;
         const fs::path part = in_ / ("." + name + ".part");
         fs::remove(in_ / name, ec);
-        fs::copy_file(mfbd, part, fs::copy_options::overwrite_existing, ec);
+        fs::copy_file(input, part, fs::copy_options::overwrite_existing, ec);
         if (!ec) fs::rename(part, in_ / name, ec);
-        if (ec) return std::unexpected("cannot stage " + mfbd.string() + " for the airbender prover: " + ec.message());
+        if (ec) return std::unexpected("cannot stage " + input.string() + " for the airbender prover: " + ec.message());
         const auto deadline = Clock::now() + timeout;
         for (;;) {
             for (const auto& line : new_lines(events, offset)) {
                 auto j = nlohmann::json::parse(line, nullptr, false);
-                if (j.is_object() && j.contains("block") && j["block"].is_number_unsigned() && j["block"].get<uint64_t>() == block) return j;
+                if (j.is_object() && match(j)) return j;
             }
             if (stop && stop()) {
                 stop_locked(false);
@@ -208,7 +226,7 @@ std::expected<nlohmann::json, std::string> AirbenderResident::run(uint64_t block
             }
             if (Clock::now() >= deadline) {
                 stop_locked(false);
-                return std::unexpected("airbender prover timed out on block " + std::to_string(block) + ", log " + log_.string());
+                return std::unexpected("airbender prover timed out on " + what + ", log " + log_.string());
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }

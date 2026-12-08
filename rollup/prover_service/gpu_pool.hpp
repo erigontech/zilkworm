@@ -39,8 +39,8 @@ public:
         int gpu = -1;
         uint64_t wait_ms = 0;
     };
-    // Blocks until a card is free; a warm card is taken only by the prover that holds it.
-    Result<Lease> take(const std::function<bool()>& stop, const std::string& prover = "");
+    // Blocks until a card is free; a warm card is taken only by the prover that holds it. `only`: these cards, empty all.
+    Result<Lease> take(const std::function<bool()>& stop, const std::string& prover = "", const std::vector<int>& only = {});
     void give_back(int gpu);
     // A resident prover holds the card from spawn to exit.
     void hold(int gpu, const std::string& prover = "");

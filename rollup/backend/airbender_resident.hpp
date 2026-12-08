@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Resident Airbender prover: `z6m_prover_airbender prove-dir`, witnesses in a spool dir, one event line each.
+// Resident Airbender prover: `z6m_prover_airbender prove-dir` or `prove-range-dir`, inputs in a spool dir, one event line each.
 #pragma once
 
 #include <sys/types.h>
@@ -33,6 +33,9 @@ public:
     // The event line of this block from events.jsonl; its proof is out_dir()/<block>/proof.bin.
     std::expected<nlohmann::json, std::string> run(uint64_t block, const std::filesystem::path& mfbd,
                                                    std::chrono::seconds timeout, const std::function<bool()>& stop);
+    // Range prover (prove-range-dir): stages <job>.range, returns the event line whose "job" is `job`.
+    std::expected<nlohmann::json, std::string> run_job(const std::string& job, const std::filesystem::path& input,
+                                                       std::chrono::seconds timeout, const std::function<bool()>& stop);
     void stop();
     std::optional<pid_t> pid() const;
     uint64_t spawns() const { return spawns_.load(); }
@@ -41,6 +44,10 @@ public:
     void set_lifecycle(std::function<void()> spawned, std::function<void()> exited);
 
 private:
+    std::expected<nlohmann::json, std::string> run_staged(const std::string& name, const std::filesystem::path& input,
+                                                          const std::function<bool(const nlohmann::json&)>& match,
+                                                          const std::string& what, std::chrono::seconds timeout,
+                                                          const std::function<bool()>& stop);
     bool spawn_locked(std::string& why);
     void stop_locked(bool graceful = true);
     void idle_loop();

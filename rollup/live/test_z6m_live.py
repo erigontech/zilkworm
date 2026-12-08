@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import types
 import unittest
 import unittest.mock
@@ -1310,3 +1311,203 @@ class TestModeTest(ZiskBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+AB_VK = "0x" + "46" * 32
+AB_SHA = "ab" * 32
+
+
+def mfbd(n):
+    body = b"B%d" % n
+    return b"MFBD" + (1).to_bytes(4, "little") + (1).to_bytes(8, "little") + body
+
+
+class FakeAirbenderService:
+    """The proving service's Airbender range job: POST /v1/program, GET /v1/jobs/{id}, /result."""
+
+    def __init__(self, test, pv="0x" + "77" * 256, vk=AB_VK, refuse=None, fail=False):
+        import http.server
+        import threading
+        svc = self
+        self.posts, self.pv, self.vk, self.refuse, self.fail = [], pv, vk, refuse, fail
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def reply(self, code, body):
+                b = json.dumps(body).encode()
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                svc.posts.append((self.path, body))
+                if svc.refuse:
+                    return self.reply(400, {"error": svc.refuse})
+                self.reply(202, {"jobId": "j%d" % len(svc.posts), "state": "queued"})
+
+            def do_GET(self):
+                if self.path.endswith("/result"):
+                    return self.reply(200, {"programVk": svc.vk, "publicValues": svc.pv, "proofBytes": "0xc0de", "proveMs": 30000,
+                                            "cycles": 100, "blocks": 2, "calldataBytes": 2, "tool": "fake", "real": False})
+                if svc.fail:
+                    return self.reply(200, {"state": "failed", "error": "fake airbender failed", "gpu": 1})
+                self.reply(200, {"state": "done", "gpu": 1, "stageMs": {"l1Wrap": 13}})
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        test.addCleanup(self.srv.shutdown)
+        self.url = "http://127.0.0.1:%d" % self.srv.server_address[1]
+
+
+class AirbenderLegTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dump = Path(self.tmp.name)
+        for n in (5, 6):
+            (self.dump / ("%d.mfbd" % n)).write_bytes(mfbd(n))
+        self.events = []
+
+    def leg(self, svc, hashes=None):
+        import airbender_leg
+        hs = {5: "0x05", 6: "0x06"} if hashes is None else hashes
+        return airbender_leg.AirbenderLeg(svc.url, str(self.dump), AB_SHA, AB_VK, lambda *a, **k: self.events.append((a, k)),
+                                          hs.get, max_blocks=20, start=False)
+
+    def test_envelope_frames_k_bundles(self):
+        import airbender_leg
+        env = airbender_leg.frame_envelope([mfbd(5), mfbd(6)])
+        self.assertEqual(env[:16], b"MFBD" + (1).to_bytes(4, "little") + (2).to_bytes(8, "little"))
+        self.assertEqual(env[16:], b"B5" + b"\0" * 6 + b"B6" + b"\0" * 6)
+        with self.assertRaises(ValueError):
+            airbender_leg.frame_envelope([b"MFBD" + (1).to_bytes(4, "little") + (2).to_bytes(8, "little") + b"x"])
+
+    def test_range_is_submitted_once_every_witness_is_in_and_kept_when_done(self):
+        svc = FakeAirbenderService(self)
+        leg = self.leg(svc, hashes={5: "0x05"})
+        leg.want(5, 6)
+        leg.step()
+        self.assertEqual(svc.posts, [])
+        leg.hashes = {5: "0x05", 6: "0x06"}.get
+        leg.step()
+        self.assertEqual(svc.posts[0][0], "/v1/program?prover=airbender&elfSha256=0x" + AB_SHA)
+        self.assertEqual(int.from_bytes(svc.posts[0][1][8:16], "little"), 2)
+        leg.step()
+        r = leg.get(5, 6)
+        self.assertEqual((r["state"], r["publicValues"], r["proof"], r["gpu"]), ("done", svc.pv, "0xc0de", 1))
+        self.assertEqual([a[1] for a, _ in self.events], ["submitted", "done"])
+
+    def test_refused_failed_or_foreign_proofs_fail_the_range(self):
+        for kw, want in (({"refuse": "too many blocks"}, "submit refused"), ({"fail": True}, "fake airbender failed"),
+                         ({"vk": "0x" + "99" * 32}, "program key"), ({"pv": "0x1234"}, "256-byte")):
+            leg = self.leg(FakeAirbenderService(self, **kw))
+            leg.want(5, 6)
+            leg.step()
+            leg.step()
+            self.assertEqual(leg.get(5, 6)["state"], "failed", kw)
+            self.assertIn(want, leg.get(5, 6)["error"])
+            leg.forget(5, 6)
+            self.assertIsNone(leg.get(5, 6))
+
+    def test_clear_drops_results_of_the_old_epoch(self):
+        svc = FakeAirbenderService(self)
+        leg = self.leg(svc)
+        leg.want(5, 6)
+        leg.step()
+        r = leg.get(5, 6)
+        leg.clear()
+        leg.want(5, 6)
+        leg.poll(5, 6, r, 0)
+        self.assertEqual(leg.get(5, 6)["state"], "waiting")
+
+
+class TwoOfTwoTest(ZiskBase):
+    def two_argv(self, *extra):
+        dump = self.dir / "dump"
+        dump.mkdir(exist_ok=True)
+        (dump / "index.jsonl").touch()
+        return self.argv("--keys-json", str(self.keys), *self.TOOLS, "--prover-url", "http://127.0.0.1:9", "--range-job",
+                         "--witness-source", "dump",
+                              "--dump-dir", str(dump), "--elf-sha256", hashlib.sha256(b"block").hexdigest(),
+                              "--deploy-verifier", "zisk", *extra)
+
+    LEGS = ("--legs", "zisk,airbender", "--airbender-program-vk", AB_VK, "--airbender-elf-sha256", AB_SHA)
+
+    def two_loop(self, *extra):
+        loop = self.loop(self.two_argv(*self.LEGS, *extra))
+        loop.ab.stop()
+        self.addCleanup(loop.ab_events.close)
+        loop.load_keys()
+        return loop
+
+    def test_two_legs_need_the_range_job_pins_and_size(self):
+        self.assertIn("--airbender-program-vk", self.refused(self.two_argv("--legs", "zisk,airbender")))
+        self.assertIn("needs --range-job", self.refused(self.zisk_argv(*self.LEGS)))
+        self.assertIn("over --airbender-max-blocks", self.refused(self.two_argv(*self.LEGS, "--range-size", "12",
+                                                                                "--airbender-max-blocks", "10")))
+        self.assertEqual(z6m_live.parse_args(self.two_argv()).legs, "zisk")
+
+    def settle_loop(self, ab_state, pv="0x" + "77" * 256, ready_ago=5):
+        loop = self.two_loop("--mode", "test")
+        job = z6m_live.Job("range", 5, 6, 1, loop.store)
+        job.hashes = {5: "0x05", 6: "0x06"}
+        loop.blocks = {5: {"hash": "0x05"}, 6: {"hash": "0x06"}}
+        loop.anvil_guard = loop.set_anvil = lambda *a: None
+        loop.read_terminal = lambda: 4
+        loop.poll_head = loop.settle_ready = lambda *a: True
+        loop.wrap_tags = lambda job: {}
+        state = {"f": 5, "t": 6, "state": ab_state, "publicValues": pv, "proof": "0xc0de", "gpu": 1, "proveMs": 30000,
+                 "jobMs": 31000, "doneAt": 0, "readyAt": time.time() - ready_ago, "jobId": "j1", "error": "boom"}
+        loop.ab = types.SimpleNamespace(get=lambda f, t: dict(state), want=lambda f, t: None, forget=lambda f, t: None,
+                                        clear=lambda: None, summary=lambda: [])
+        loop.failed = []
+        loop.fail_job = lambda job, rc, error=None: loop.failed.append(error)
+        return loop, job
+
+    def test_settlement_waits_for_the_airbender_leg_and_fails_with_it(self):
+        loop, job = self.settle_loop("running")
+        loop.settle_job(job)
+        self.assertIs(loop.pending, job)
+        self.assertEqual(loop.emitted[-1]["waitingFor"], "airbender")
+        loop, job = self.settle_loop("failed")
+        loop.settle_job(job)
+        self.assertIn("airbender leg: boom", loop.failed[0])
+        loop, job = self.settle_loop("running", ready_ago=601)
+        loop.settle_job(job)
+        self.assertIn("no range proof 600 s", loop.failed[0])
+
+    def test_both_wraps_go_to_the_multi_contract_with_matching_public_values(self):
+        import ethtx
+        loop, job = self.settle_loop("done")
+        sent = []
+        topic = "0x60be8f266e0335c62521b62dec8d655fe4add5d6e6053f090d89043305897116"
+
+        def send_tx(to, data, gas=None):
+            sent.append((to, data))
+            return {"status": "0x1", "transactionHash": "0x" + "aa" * 32, "gasUsed": "0x10",
+                    "logs": [{"topics": [topic], "data": "0x" + "00" * 96 + "%064x" % 3 + "00" * 32}]}
+        loop.send_tx, loop.rv = send_tx, "0x" + "dd" * 20
+        cd = {"publicValues": "0x" + "77" * 256, "isAggregate": True}
+        rc = loop.settle_two(job, cd, "0xbeef", loop.ab.get(5, 6))
+        self.assertEqual(sent[0], ("0x" + "dd" * 20, ethtx.submit_multi_calldata(
+            ethtx.hexb(cd["publicValues"]), [ethtx.hexb("0xbeef"), ethtx.hexb("0xc0de")], 1)))
+        self.assertEqual(rc["verifiedLegs"], 3)
+        with self.assertRaisesRegex(RuntimeError, "public values differ"):
+            loop.settle_two(job, dict(cd, publicValues="0x" + "78" * 256), "0xbeef", loop.ab.get(5, 6))
+
+    def test_airbender_proof_lands_in_its_own_prover_feed(self):
+        loop = self.two_loop()
+        loop.dump.hashes.update({5: "0x05", 6: "0x06"})
+        loop.emit_leg("airbender", "done", range="5-6", **{"from": 5, "to": 6}, proveMs=30000, cycles=100, gpu=1, jobId="j1",
+                      real=True, tool="z6m_prover_airbender")
+        rows = [json.loads(x) for x in (loop.live / "airbender_events.jsonl").read_text().splitlines()]
+        self.assertEqual([(r["stage"], r.get("block")) for r in rows], [("block", 5), ("block", 6), ("wrap", None)])
+        self.assertEqual((rows[0]["proofFirst"], rows[0]["proofLast"], rows[0]["prover"]), (5, 6, "airbender"))
+        self.assertEqual(rows[2]["range"], "5-6")
+        loop.write_status()
+        st = json.loads((loop.live / "status.json").read_text())
+        self.assertEqual((st["legs"], st["threshold"]), (["zisk", "airbender"], 2))

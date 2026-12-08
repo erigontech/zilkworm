@@ -12,6 +12,8 @@ mod proof_format;
 mod prove;
 mod prove_dir;
 mod public_output;
+mod range;
+mod range_dir;
 mod service;
 mod vk;
 
@@ -221,6 +223,92 @@ enum Command {
         /// Hash of the block the proof must cover, when its input is not at hand
         #[arg(long, conflicts_with = "file_name")]
         block_hash: Option<alloy_primitives::B256>,
+    },
+
+    /// Run the rollup guest program on a multi-block MFBD in the simulator and print its
+    /// statement: the v1 public values and their keccak256, the guest's output
+    ExecuteRange {
+        /// MFBD envelope with one bundle per block
+        #[arg(long)]
+        file_name: PathBuf,
+
+        /// Most blocks the range may hold
+        #[arg(long, default_value_t = range::DEFAULT_MAX_BLOCKS)]
+        max_blocks: u64,
+
+        /// Write the statement as JSON here
+        #[arg(long)]
+        out_json: Option<PathBuf>,
+    },
+
+    /// Prove a range (the rollup guest program on a multi-block MFBD) through base, recursion
+    /// and compression to the L1 wrap; writes the artifact, public_values.bin and
+    /// statement.json. `airbender_l1_calldata` turns an l1 artifact into verifier calldata
+    ProveRange {
+        /// MFBD envelope with one bundle per block
+        #[arg(long)]
+        file_name: PathBuf,
+
+        /// Most blocks the range may hold
+        #[arg(long, default_value_t = range::DEFAULT_MAX_BLOCKS)]
+        max_blocks: u64,
+
+        /// Last stage to prove
+        #[arg(long, value_enum, default_value = "l1")]
+        target: prover_pipeline::ProofTarget,
+
+        /// Continue this artifact (an earlier stage of the same input) instead of proving from
+        /// the base layer
+        #[arg(long)]
+        resume: Option<PathBuf>,
+
+        /// Proving backend
+        #[arg(long, value_enum, default_value = "gpu")]
+        backend: ProverBackend,
+
+        /// Output directory
+        #[arg(long, default_value = "range")]
+        output_dir: PathBuf,
+
+        /// Prover worker threads (default: every core)
+        #[arg(long)]
+        worker_threads: Option<usize>,
+    },
+
+    /// Resident range prover over a spool directory: setup once, then each `<job>.range` dropped
+    /// into --in-dir is proved to the L1 wrap into <out-dir>/<job>/, one JSON event per job
+    ProveRangeDir {
+        /// Directory the range inputs (<job>.range: MFBD envelope or EEZ1 batch) are renamed into
+        #[arg(long)]
+        in_dir: PathBuf,
+
+        /// Artifacts, statement.json, calldata.hex and result.json per job, and events.jsonl
+        #[arg(long)]
+        out_dir: PathBuf,
+
+        /// Most blocks a range may hold
+        #[arg(long, default_value_t = range::DEFAULT_MAX_BLOCKS)]
+        max_blocks: u64,
+
+        /// `airbender_l1_calldata`, run on each L1 artifact for calldata.hex
+        #[arg(long)]
+        calldata_bin: Option<PathBuf>,
+
+        /// GPU label in the events (the CUDA_VISIBLE_DEVICES the prover runs with)
+        #[arg(long, env = "CUDA_VISIBLE_DEVICES", default_value = "all")]
+        gpu_label: String,
+
+        /// Job directories to keep in --out-dir; 0 keeps all
+        #[arg(long, default_value_t = 16)]
+        keep: usize,
+
+        /// Proving backend
+        #[arg(long, value_enum, default_value = "gpu")]
+        backend: ProverBackend,
+
+        /// Prover worker threads (default: every core)
+        #[arg(long)]
+        worker_threads: Option<usize>,
     },
 
     /// Resident prover over a spool directory: proves and verifies each `*.mfbd` dropped into
@@ -532,21 +620,16 @@ fn fsv_dir_note() -> String {
     }
 }
 
-/// The variable that controls the prover JIT's fusion of word load/store runs.
-const MERGE_WINDOW_VAR: &str = "RISCV_MERGE_WINDOW";
+/// Unrolled recursion layers above the base proof: unset, the pipeline picks 0, 1 or more by
+/// the base proof's size, and each depth wraps to a different L1 auxInput (program key).
+const UNROLLED_LAYERS_VAR: &str = "RECURSION_UNROLLED_LAYERS";
 
 fn main() -> Result<()> {
-    // Airbender v3's JIT fuses runs of consecutive same-base word loads or stores (immediate
-    // stride +4) into groups of RISCV_MERGE_WINDOW (default 4), on the assumption that no jump
-    // lands inside a run. The guest breaks that assumption: keccak.c's buf_zero_state_from
-    // (evmone) and mem_builtins.cpp's memset jump into the middle of runs of `sw`, and a jump past
-    // a group's head would run the group from its head, storing below the target. 0 turns the
-    // fusion off. The JIT reads the variable once, from any thread, so it is set here, before
-    // the runtime or any other thread starts.
-    if std::env::var_os(MERGE_WINDOW_VAR).is_none() {
-        std::env::set_var(MERGE_WINDOW_VAR, "0");
+    // Range proofs pin depth 0: one program key for every range size.
+    let range_command = std::env::args().any(|a| a == "prove-range" || a == "prove-range-dir");
+    if range_command && std::env::var_os(UNROLLED_LAYERS_VAR).is_none() {
+        std::env::set_var(UNROLLED_LAYERS_VAR, "0");
     }
-
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -560,14 +643,6 @@ async fn run() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-
-    if let Ok(window) = std::env::var(MERGE_WINDOW_VAR) {
-        eyre::ensure!(
-            window == "0",
-            "{MERGE_WINDOW_VAR}={window}: the guest jumps into runs of word stores, which the \
-             prover's JIT would then fuse, proving a wrong execution. Unset it or set it to 0."
-        );
-    }
 
     let args = Args::parse();
 
@@ -693,6 +768,73 @@ async fn run() -> Result<()> {
                     log.cycle_count, MAX_PROVABLE_CYCLES
                 );
             }
+        }
+
+        Some(Command::ExecuteRange {
+            file_name,
+            max_blocks,
+            out_json,
+        }) => {
+            let guest = Guest::load(guest_files(args.guest_bin.as_deref())?)?;
+            let st = range::execute_range(&guest, &file_name, args.cycles, max_blocks)?;
+            println!(
+                "Executed range: {} blocks, {} cycles\npublic values: 0x{}\nkeccak256 (output): {}",
+                st.blocks.map_or("EEZ1 batch, no".to_string(), |b| b.to_string()),
+                st.cycles,
+                alloy_primitives::hex::encode(&st.public_values),
+                st.digest
+            );
+            if st.cycles > MAX_PROVABLE_CYCLES as u64 {
+                println!(
+                    "warning: {} cycles exceed the {} the prover takes; this range cannot be proved",
+                    st.cycles, MAX_PROVABLE_CYCLES
+                );
+            }
+            if let Some(path) = out_json {
+                let json = serde_json::json!({
+                    "blocks": st.blocks,
+                    "cycles": st.cycles,
+                    "publicValues": alloy_primitives::hex::encode_prefixed(&st.public_values),
+                    "publicValuesKeccak": st.digest,
+                });
+                fs::write(path, serde_json::to_string_pretty(&json)? + "\n")?;
+            }
+        }
+
+        Some(Command::ProveRange {
+            file_name,
+            max_blocks,
+            target,
+            resume,
+            backend,
+            output_dir,
+            worker_threads,
+        }) => {
+            if backend == ProverBackend::Gpu && !cfg!(feature = "gpu") {
+                bail!("this prover was built without the gpu feature: no GPU backend (--backend cpu)");
+            }
+            let files = guest_files(args.guest_bin.as_deref())?;
+            let guest = Guest::load(files.clone())?;
+            let st = range::execute_range(&guest, &file_name, args.cycles, max_blocks)?;
+            println!(
+                "Range of {} blocks executed ({} cycles), public values keccak {}; {}",
+                st.blocks.map_or("EEZ1 batch, no".to_string(), |b| b.to_string()),
+                st.cycles,
+                st.digest,
+                fsv_dir_note()
+            );
+            let settings = range::RangeProveSettings {
+                files: &files,
+                backend,
+                target,
+                cycles_bound: args.cycles.min(MAX_PROVABLE_CYCLES) as u32,
+                replay_threads: args.replay_threads,
+                worker_threads,
+            };
+            let report = tokio::task::block_in_place(|| {
+                range::prove_range(&settings, &file_name, &st, resume.as_deref(), &output_dir)
+            })?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
 
         Some(Command::Vk { output }) => {
@@ -894,6 +1036,41 @@ async fn run() -> Result<()> {
             };
             public_output::check(&expected, &output[..8].try_into().unwrap())?;
             println!("PUBLIC OUTPUT OK: output[0..8] commits block hash {}", expected);
+        }
+
+        Some(Command::ProveRangeDir {
+            in_dir,
+            out_dir,
+            max_blocks,
+            calldata_bin,
+            gpu_label,
+            keep,
+            backend,
+            worker_threads,
+        }) => {
+            if backend == ProverBackend::Gpu && !cfg!(feature = "gpu") {
+                bail!("this prover was built without the gpu feature: no GPU backend (--backend cpu)");
+            }
+            let files = guest_files(args.guest_bin.as_deref())?;
+            let settings = range::RangeProveSettings {
+                files: &files,
+                backend,
+                target: prover_pipeline::ProofTarget::L1,
+                cycles_bound: args.cycles.min(MAX_PROVABLE_CYCLES) as u32,
+                replay_threads: args.replay_threads,
+                worker_threads,
+            };
+            let config = range_dir::Config {
+                in_dir,
+                out_dir,
+                gpu: gpu_label,
+                max_blocks,
+                max_cycles: args.cycles,
+                calldata_bin,
+                keep,
+                poll: std::time::Duration::from_millis(100),
+            };
+            tokio::task::block_in_place(|| range_dir::run(config, files.clone(), &settings))?;
         }
 
         Some(Command::ProveDir {

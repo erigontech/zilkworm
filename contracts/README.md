@@ -22,6 +22,9 @@ forge test -vv --gas-report
 | `src/ZiskVerifierAdapter.sol` | Forwards to a deployed ZisK pilfflonk verifier through our own one-function interface; rejects a proof whose length is not that of its hash family |
 | `test/UpstreamPilfflonkProof.t.sol` | Parses the upstream pilfflonk fixture of the selected family (`ZISKPLNK` + bincode) in Solidity, verifies it directly and via the adapter, plus negative cases; checks that the remapping and `FAMILY` agree. Skips the fixture cases when upstream ships no fixture for the family (poseidon1) |
 | `deps.lock` | Pinned URL, SHA-256, licence per fetched file; `@zisk_ref` holds the ZisK commit once |
+| `src/GnosisRangeVerifierMulti.sol` | Range settlement over a list of proof-system legs and a threshold (2 of 2 for ZisK plus Airbender): `docs/rollup/two_of_two.md` |
+| `src/AirbenderVerifierAdapter.sol`, `src/AirbenderNullRegistry.sol` | Airbender leg: binds `auxInput` to `programVK` and `publicInput` to `keccak256` of the public values |
+| `airbender/` | Vendored Airbender L1 wrap verifier (PR #609 split), its `setup.json`, upstream's test proof, and `AirbenderWrap.t.sol`; built by `FOUNDRY_PROFILE=airbender` |
 | `lib/` | Fetched, git-ignored |
 
 ## Pins
@@ -32,6 +35,7 @@ forge test -vv --gas-report
 | forge-std | commit `f3dae6e6ee381f25eb6a246f7da9b85c91a68219` (tag `v1.17.0`) |
 | solc | 0.8.20, optimizer on, 200 runs, `viaIR` off, as the upstream `zisk-contracts/hardhat.config.js` |
 | EVM version | `shanghai` (default for 0.8.20; Gnosis supports it) |
+| Airbender wrap verifier | `matter-labs/zksync-airbender` PR #609 head `7c1e2691e05d7ee6ee71d221a9b9f4494c7e56af`, `verifier_evm/generated_contracts/pessimistic_conjecture/merged/`, vendored unchanged; solc 0.8.38, `via_ir`, 1 run, `osaka` (`FOUNDRY_PROFILE=airbender`) |
 
 ## Tool versions
 
@@ -50,6 +54,7 @@ forge test -vv --gas-report
 | ZisK `ZiskVerifier.sol`, `IZiskVerifier.sol` | AGPL-3.0 | Fetched into `lib/`, never vendored or imported by `src/` |
 | ZisK `PilfflonkVerifier.sol` | MIT OR Apache-2.0 | Same |
 | forge-std | MIT OR Apache-2.0 | Fetched |
+| Airbender `GkrWhirVerifier.sol`, `setup.json`, test proof | Repository MIT OR Apache-2.0; the generated `.sol` carries `SPDX-License-Identifier: UNLICENSED` | Vendored unchanged in `airbender/` |
 
 The adapter declares its own interface for the external ABI. Only the test imports the ZisK contracts, and only to deploy them.
 

@@ -44,6 +44,7 @@ META = {
     "z6m_settlement_last_settled_block": ("gauge", "Terminal block of the newest settlement."),
     "z6m_settlement_last_timestamp_seconds": ("gauge", "Unix time of the newest settlement."),
     "z6m_settlement_gas_used": ("gauge", "Gas used by the newest settlement transaction."),
+    "z6m_settlement_verified_legs": ("gauge", "Proofs the newest settlement verified: 2 for a 2 of 2 range."),
     "z6m_settlement_unconfirmed": ("gauge", "Settlements not confirmed among the newest 10."),
     "z6m_settlements_total": ("counter", "Settlements recorded by the tracker."),
     "z6m_settlement_lag_blocks": ("gauge", "Chain tip minus settled terminal block, from the live loop."),
