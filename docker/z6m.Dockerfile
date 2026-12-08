@@ -18,8 +18,8 @@ ARG ZISK_BUNDLE=bake
 ARG CUDA_IMAGE_TAG=13.1.0
 ARG ZISK_VERSION=1.4.0-alpha
 ARG ZISK_GUEST_SHA256=ebe6c54c8e4a9ffa28987e218c81dbdca48dd144f2b0c8a37bb1e6e14d51f562
-# matter-labs/zksync-airbender bd0d5153 (prover/prover_airbender/Cargo.toml)
-ARG AIRBENDER_REV=bd0d515335062aee176bc41abe340701679279ff
+# matter-labs/zksync-airbender 7c1e2691 (prover/prover_airbender/Cargo.toml)
+ARG AIRBENDER_REV=7c1e2691e05d7ee6ee71d221a9b9f4494c7e56af
 
 # ═══ The pinned rollup guest program, from the named build context `guest` ═══
 # Without `--build-context guest=DIR` this stage runs and stops the build with the reason.
@@ -149,12 +149,12 @@ WORKDIR /src/prover/guest_airbender
 RUN make z6m_guest USE_HASH_KEY=ON
 WORKDIR /src/prover/prover_airbender
 ENV RUST_MIN_STACK=1073741824
-RUN CUDAARCHS="${CUDA_ARCHS}" Z6M_STATIC_LIBSTDCXX=1 cargo build --release --locked
+ENV AIRBENDER_44G_SRC=/src/airbender-44g
+RUN CUDAARCHS="${CUDA_ARCHS}" Z6M_STATIC_LIBSTDCXX=1 ./cargo_44g.sh
 RUN set -eu; \
-    src=$(ls -d "${CARGO_HOME:-/root/.cargo}"/git/checkouts/zksync-airbender-*/bd0d515*/tools/gkr_verifier); \
-    [ "$(echo "$src" | wc -l)" = 1 ] || { echo "expected one zksync-airbender bd0d515 checkout, found: $src" >&2; exit 1; }; \
+    src=$AIRBENDER_44G_SRC/tools/gkr_verifier/full_statement_verifiers; \
     mkdir -p /out/fsv /out/guest /out/bin; \
-    for f in $(awk '{print $2}' /src/prover/docker/fsv.sha256); do cp "$src/$f" /out/fsv/; done; \
+    for f in $(awk '{print $2}' /src/prover/docker/fsv.sha256); do mkdir -p "/out/fsv/$(dirname "$f")"; cp "$src/$f" "/out/fsv/$f"; done; \
     cp /src/prover/docker/fsv.sha256 /out/fsv/; \
     cd /out/fsv && sha256sum --strict -c fsv.sha256; \
     cp /src/prover/guest_airbender/build/z6m_guest.bin /src/prover/guest_airbender/build/z6m_guest.text /out/guest/; \

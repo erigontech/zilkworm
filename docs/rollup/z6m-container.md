@@ -18,7 +18,7 @@
 | `/opt/z6m/bin` | `z6m_rollup`, `z6m_prove_server`, `mfbd_chain` | CMake, `ZILK_ROLLUP_BACKEND=ON` (guest layout) |
 | `/opt/z6m/bin` | `z6m_prover_zisk` (resident mode, `inspect` is the proof inspector) | Cargo, `--features gpu,resident`; `ZISK_BUNDLE=bake` only |
 | `/opt/zisk/bin` | `cargo-zisk`, `cargo-zisk-dev`, `ziskemu`, proofman setup files; `/opt/zisk/home/zisk` (pilfflonk-js) | ZisK `v1.4.0-alpha` (commit `64a1f166`) via `rollup/scripts/install_zisk_gpu.sh`; `ZISK_BUNDLE=bake` only |
-| `/opt/z6m/bin` | `z6m_prover_airbender`; `/opt/z6m/guest/airbender/z6m_guest.{bin,text}`; `/opt/z6m/fsv` | Airbender `bd0d5153`, guest `make z6m_guest USE_HASH_KEY=ON`, fsv checked against `prover/docker/fsv.sha256` |
+| `/opt/z6m/bin` | `z6m_prover_airbender`; `/opt/z6m/guest/airbender/z6m_guest.{bin,text}`; `/opt/z6m/fsv` | Airbender `7c1e2691`, guest `make z6m_guest USE_HASH_KEY=ON`, fsv checked against `prover/docker/fsv.sha256` |
 | `/opt/z6m/guest/zisk` | `z6m_guest.elf` (sha256 `ebe6c54c...51f562`), `keys.json` | Rebuilt from the tree by the image workflow's `guest-repro` job and checked against `ZISK_GUEST_SHA256`; `keys.json` is `docker/z6m/keys-ebe6c54c.json` (program VK `0x61ea941f..`, recurser VK `0x93999d55..`) |
 | `/opt/z6m/src/rollup` | `live/z6m_live.py`, `settle_signer.py`, `settle_poster.py`, `guest/z6m_zisk_guest.sh`, `circuits/aggregations/gnosis.toml`; `/opt/z6m/src/tools/beacon` (the live loop needs it for canonical hashes) | The tree |
 | `/opt/foundry/bin` | `cast`, `forge`, `anvil` 1.10.1 | Release tarball, sha256 `577ba554...ad06bc` |
