@@ -1944,10 +1944,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if ((warm_reads_late || warm_reads_random) && prewarm_threads <= 1) {
         warn("--warm-reads has no effect without a speculative pass (--prewarm-threads above 1)");
     }
-    if ((warm_reads_late || warm_reads_random) && !root_writes_only) {
-        warn("--warm-reads late warms the read-only paths after the reply, for --root-writes-only's after-reply check; "
-             "without it the prefetch warms those paths before the fold, so the flag has nothing to do");
-    }
     if (!warm_record.empty()) {  // the value caches ride along unless their own flags say where
         if (cache_persist.empty()) cache_persist = warm_record + "/nodes";
         if (flat_cache_persist.empty()) flat_cache_persist = warm_record + "/flat";
@@ -2081,6 +2077,17 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         } else {
             warn("--root-writes-only has no effect without --witness-defer on");
         }
+    }
+    if ((warm_reads_late || warm_reads_random) && (!root_writes_only || !rwo_live)) {
+        warn("--warm-reads late warms the read-only paths after the reply, for the after-reply check of --root-writes-only "
+             "(with the deferred witness); without it the prefetch warms those paths before the fold, so the flag has "
+             "nothing to do");
+    }
+    if (dbo.extent_dir.empty() && (dbo.extent_prefault != ExtentPrefault::kOn || extent_prefault_random)) {
+        warn("--extent-prefault has no effect without --extent-dir");
+    }
+    if (dbo.extent_dir.empty() && dbo.extent_map_random) {
+        warn("--extent-map-random has no effect without --extent-dir");
     }
     if (early_storage_fold && (parallel_folds == 0 || reuse_mode == 0 || !root_writes_only || !rwo_live)) {
         if (!early_fold_given) early_storage_fold = false;  // default on: off quietly where it cannot run
