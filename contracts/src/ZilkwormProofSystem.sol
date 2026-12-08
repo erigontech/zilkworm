@@ -4,8 +4,8 @@ pragma solidity ^0.8.20;
 import {IProofSystem} from "./eez/IProofSystem.sol";
 import {IZkProgramVerifier} from "./IZkProgramVerifier.sol";
 
-/// @title EEZ proof system over a ZisK pilfflonk program verifier
-/// @dev The rollup guest program commits, for an EEZ batch, schema SCHEMA in public slot 0, the 32-byte
+/// @title EEZ proof system over an IZkProgramVerifier: ZisK (ZiskVerifierAdapter) or Airbender (AirbenderVerifierAdapter)
+/// @dev One deployment per leg; a 2 of 2 rollup registers both. The rollup guest program commits, for an EEZ batch, schema SCHEMA in public slot 0, the 32-byte
 /// publicInputsHash in slots 39..46 and zero elsewhere (docs/rollup/public_inputs.md).
 contract ZilkwormProofSystem is IProofSystem {
     /// @notice Slot 0 of the EEZ statement; a Gnosis range carries 0x474E5631 there.

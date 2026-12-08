@@ -12,6 +12,7 @@ struct Settlement {
   Hash anchor{};    // current root of the anchor entry: the window's parent block hash
   Hash terminal{};  // new root: the window's last block hash
   std::string call_data;
+  std::string proof_system;  // 20-byte address of the single proof system asked
   Hash shared{};  // sharedPublicInput, independent of the vkey
 };
 

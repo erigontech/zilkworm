@@ -7,11 +7,16 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; SRC="$(cd "$HERE/../src" &
 mkdir -p "$IT_DIR/test"
 cp "$HERE/ZilkwormEEZ.t.sol" "$IT_DIR/test/"
 mkdir -p "$IT_DIR/it" && rm -rf "$IT_DIR/it/fixtures" && cp -r "$HERE/fixtures" "$IT_DIR/it/fixtures"
+# Airbender wrap verifier: 0.8.38 artifact, deployed by bytecode (EEZ pins 0.8.34).
+AB_ART="$CT/out-airbender/GkrWhirVerifier.sol/GkrWhirVerifier.json"
+[ -f "$AB_ART" ] || (cd "$CT" && FOUNDRY_PROFILE=airbender forge build --skip test --skip script >/dev/null)
+mkdir -p "$IT_DIR/it/airbender" && cp "$AB_ART" "$CT/airbender/setup.json" "$CT/airbender/test/fixtures/eez_two_of_two.json" "$IT_DIR/it/airbender/"
 cat >"$IT_DIR/foundry.toml" <<TOML
 [profile.default]
 src = "src"
 test = "test"
 solc = "0.8.34"
+evm_version = "osaka"
 optimizer = true
 optimizer_runs = 1
 via_ir = true

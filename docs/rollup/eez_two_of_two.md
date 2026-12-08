@@ -1,0 +1,111 @@
+# An EEZ batch is accepted only with a ZisK proof and an Airbender proof
+
+An EEZ rollup can require several proof systems per batch. Zilkworm provides two over one statement: the rollup guest program proved by ZisK, and the same guest program proved by Airbender to its L1 wrap in one pass over the whole batch (the range proof path of [two_of_two.md](two_of_two.md), no block proofs and no folds). The rollup registers both with threshold 2. Statement: [eez_guest.md](eez_guest.md).
+
+## Both legs prove one statement
+
+| Item | ZisK leg | Airbender leg |
+|---|---|---|
+| Guest program | rollup guest program, ELF `ebe6c54c...f562` | rollup guest program, `.bin` `b7afee01...cc106` |
+| Input | the `EEZ1` envelope in a ZisK stdin frame | the same envelope, unframed |
+| Committed output | the 64 public values slots: schema `0x455A5631` in slot 0, `P` in slots 39..46 | `keccak256` of the same 256 bytes as eight words |
+| Program identity | program VK `0x61ea941f...3e88`, rootC `0xedf3a1f8...cb2d` | program key `0x46414bf7...d05a` (L1 wrap `auxInput`), rootC = code hash of the wrap verifier |
+| Proof on L1 | 6,752 bytes | 64,726 bytes |
+
+Both guest programs ran on devnet windows 211..216 and 217..222 in their emulators (ziskemu, Airbender simulator) and on the GPU: the 256 bytes are identical and the Airbender public input equals their `keccak256`.
+
+| Window | Airbender cycles | ZisK steps | `P` | `keccak256` of the frame |
+|---|---:|---:|---|---|
+| 211..216 | 1,265,193 | 409,035 | `0x93c62c2b...d41e` | `0x11704d4c...d1fc` |
+| 217..222 | 1,277,975 | 415,542 | `0x9a9517f1...1577` | `0x4bc7e137...c78f` |
+
+## One contract serves both legs
+
+`ZilkwormProofSystem` implements EEZ's `IProofSystem.verify(proof, publicInputsHash)` over any `IZkProgramVerifier`. It rebuilds the 512-byte verifier form of the EEZ frame from `P` and hands it to the verifier with its pinned program key and rootC; a revert becomes `false`, which EEZ turns into `InvalidProof`.
+
+| Deployment | Verifier | Program key | rootC |
+|---|---|---|---|
+| ZisK proof system | `ZiskVerifierAdapter` over `ZiskVerifier` | ZisK program VK | ZisK rootC |
+| Airbender proof system | `AirbenderVerifierAdapter` over `GkrWhirVerifier` | Airbender program key | wrap verifier code hash |
+
+The Airbender adapter checks the wrap verifier's code hash, calls it with the proof, and requires `auxInput` equal to the program key and `publicInput` equal to `keccak256` of the 256-byte frame. `DeployZilkwormProofSystem.s.sol` with `AIRBENDER=1` deploys the setup data contract, null registry, wrap verifier, adapter and proof system.
+
+| Rejected | Why |
+|---|---|
+| Another batch's proof, or a wrong `P` | The frame rebuilt from `P` differs, so the keccak (Airbender) or public values (ZisK) differ |
+| A proof under another program key | The adapter compares `auxInput` (Airbender) or the verifier binds the program VK (ZisK) |
+| A Gnosis range proof as an EEZ batch | No `P` rebuilds a frame with schema `0x474E5631` in slot 0 |
+| An EEZ batch proof as a Gnosis range | `GnosisRangeVerifierMulti` refuses schema `0x455A5631` (`BadSchema`) |
+
+## The rollup registers both proof systems with one vkey
+
+EEZ derives one `publicInputsHash` per proof system: `P_k = keccak(shared, keccak(0, rollupId, vkey_k))`. The guest program derives the rollup's vkey from the domain, L1 chain id, registry and rules record, so both proof systems are registered with that vkey and `P` is the same for both: one guest run serves both legs.
+
+| Rollup contract call | Value |
+|---|---|
+| `addProofSystem(zisk, vkey)`, `addProofSystem(airbender, vkey)` | vkey from `eez_input --print-vkey` |
+| `setThreshold(2)` | both proofs required |
+| `postAndVerifyBatch` | `proofSystems` ascending by address, `proofs` aligned, the rollup's `proofSystemIndexes` `[0, 1]` |
+
+## The Composer asks each proof system separately
+
+The Composer's attestation quorum (`EEZ_PROVERS`, one entry per proof system) sends each member a copy of the batch naming that member's proof system only, collects proofs until the on-chain threshold is met, and posts them sorted by proof system. `eez_prover_server --proof-producer zisk-airbender` is listed twice, once per proof system, at the same URL.
+
+| Step | Server |
+|---|---|
+| Finalize of a batch | Builds the `EEZ1` envelope, runs the guest program in ziskemu, checks `P` against the settlement |
+| First Finalize of that `P` | Posts the ZisK program job and the Airbender range job to the proving service in parallel |
+| Each Finalize | Returns the proof of the proof system its settlement names; the other member's request finds its job already running |
+| Checks | ZisK: 6,752 bytes, program VK, public values. Airbender: program key, the 256-byte frame, `publicInput = keccak256(frame)`, at most 65,280 bytes (the Composer's frame limit) |
+
+On the proving service the ZisK job runs on the ZisK card, the Airbender job on the shared Airbender process, ahead of Airbender block proofs.
+
+## A local devnet settled 14 batches 2 of 2
+
+Kurtosis EEZ devnet: L1 chain 7331 (Prague, 48 s slots, 60M gas limit), Composer with two snark members at one `eez_prover_server --proof-producer zisk-airbender`, proving service on one GPU machine (ZisK card 0, shared Airbender process card 1) while the live Gnosis loop kept proving on the same machine. Each batch is 24 L2 blocks with a light transfer load. Times are from the server's Finalize to the proof returned.
+
+| Measure (14 batches) | Median | p90 |
+|---|---:|---:|
+| Request to both proofs returned | 31.4 s | 44.1 s |
+| ZisK leg | 18.7 s | 30.3 s |
+| ZisK queue wait / prove / wrap | 8.6 s / 6.8 s / 3.7 s | 19.7 s / 6.8 s / 3.8 s |
+| Airbender leg | 29.0 s | 42.7 s |
+| Airbender queue wait / base, recursion, compression / L1 wrap | 10.9 s / 4.6 s / 12.7 s | 25.3 s / 4.7 s / 13.5 s |
+| `postAndVerifyBatch` gas | 3,778,208 | 3,780,592 |
+| `postAndVerifyBatch` calldata | 73,284 B | 73,316 B |
+
+Queue wait is time behind Gnosis block proofs on the same card. The Airbender L1 wrap is the longest fixed stage.
+
+| Gas (forge, real proofs) | Gas |
+|---|---:|
+| Airbender proof system `verify` | 2,221,815 |
+| ZisK proof system `verify` | 321,849 |
+| `postAndVerifyBatch` 2 of 2, execution only | 3,802,553 |
+
+| Airbender proof system deploy (anvil) | Gas |
+|---|---:|
+| Setup data contract | 3,594,276 |
+| Wrap verifier `GkrWhirVerifier` | 4,444,625 |
+| `AirbenderVerifierAdapter` | 353,084 |
+| `ZilkwormProofSystem` | 281,114 |
+
+Every rejection below was an `eth_call` of `postAndVerifyBatch` on the devnet against a settled batch's real proofs.
+
+| Case | Result |
+|---|---|
+| Both proofs | accepted |
+| Airbender proof only | `ThresholdNotMet` |
+| ZisK proof only | `ThresholdNotMet` |
+| Airbender proof of another batch | `InvalidProof` |
+| ZisK proof of another batch | `InvalidProof` |
+| Proofs swapped between the proof systems | `InvalidProof` |
+| Airbender proof system pinning another program key | `InvalidProof` |
+| Airbender proof with one byte flipped | `InvalidProof` |
+
+## Tests
+
+| Suite | Tests | Covers |
+|---|---:|---|
+| `contracts/airbender/test/AirbenderEEZ.t.sol` | 7 | Both legs on two real batches, keccak of the frame, wrong hash, wrong program key and wrap, tampered proof, Gnosis range versus EEZ batch in both directions |
+| `contracts/it/ZilkwormEEZ.t.sol` (2 of 2 part) | 6 | `postAndVerifyBatch` with both real proofs at threshold 2; one proof, another batch's proof (each leg), another program key, swapped proofs |
+| `rollup/eez_prover` | 3 | Airbender producer checks, the 2 of 2 producer's routing, reuse and retry, ZisK frame removal |

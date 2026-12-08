@@ -95,17 +95,29 @@ Blocks are not executed at Block time: `post_state_root` is the header root and 
 | `--ziskemu CMD` | default `ziskemu` |
 | `--raw-vkey 0x..` | fold this vkey word (devnet signer: `0x000..attester`); unset: derived vkey |
 | `--work-dir DIR`, `--keep-work` | scratch per Finalize (default `.`) |
-| `--proof-producer mock\|zisk-resident` | default `mock` |
+| `--proof-producer mock\|zisk-resident\|airbender\|zisk-airbender` | default `mock` |
 | `--mock-program-vk`, `--mock-root-c` | 0x hex or `keccak:text`; defaults `keccak:zilkworm-eez-guest`, `keccak:rootc` (as `ZilkwormProofSystem.t.sol`) |
 | `--prover-url http://127.0.0.1:PORT` | `zisk-resident` only: a `z6m_prove_server` whose guest program is `--elf` (loopback, usually the SSH tunnel); the sha256 of `--elf` is sent as `elfSha256` |
 | `--zisk-prove-timeout-s N` | `zisk-resident`: give up on the job after N seconds (default 120) |
-| `--program-vk 0x..` | `zisk-resident`: required. Rejects a proof whose program VK differs; not allowed with `--raw-vkey` |
+| `--program-vk 0x..` | `zisk-resident`, `zisk-airbender`: required. Rejects a proof whose program VK differs; not allowed with `--raw-vkey` |
+| `--airbender-guest BIN` | `airbender`, `zisk-airbender`: the Airbender rollup guest program `.bin`; its sha256 is sent as `elfSha256` |
+| `--airbender-program-vk 0x..` | `airbender`, `zisk-airbender`: required. The L1 wrap's `auxInput` (`0x46414bf7...d05a` for b7afee01) |
+| `--airbender-prove-timeout-s N` | Give up on the Airbender job after N seconds (default 180) |
+| `--zisk-proof-system 0x..`, `--airbender-proof-system 0x..` | `zisk-airbender`: required. Which proof the server returns to a request, read from the settlement's proof system |
 
 The `mock` proof is the 768-byte word the `MockZiskVerifier` accepts. `zisk-resident` posts `input.zin` to `POST /v1/program`,
 long-polls the job and reads its result. It checks the 6,752-byte proof and the 512-byte public values against the EEZ frame of the emulator hash
 (schema `0x455A5631` in slot 0, hash in slots 39..46), writes `OUT.proof.hex`, `OUT.pv.hex` and `OUT.vk.hex` beside the input and logs
 `resident_ms` (post to result) with the server's stage timers (`queue_ms`, `gpuLock_ms`, `start_ms`, `prove_ms`, `wrap_ms`, `export_ms`).
 Each Finalize logs `input_bytes`, `emu_steps`, `emu_ms` to stderr.
+
+`airbender` posts the EEZ1 envelope (the `.zin` without its ZisK frame) to `POST /v1/program?prover=airbender` and checks
+the 256-byte public values against the EEZ frame, `publicInput` against their `keccak256`, the program key, and that the
+calldata fits the Composer's 65,280-byte SNARK cap (a real proof is 64,726 bytes). `zisk-airbender` is the 2 of 2 server:
+the Composer asks each quorum member with a copy of the batch naming that member's proof system only, so one server
+listed twice in `EEZ_PROVERS` serves both. The first Finalize of a batch starts the ZisK and the Airbender job in parallel;
+each request returns the proof of the proof system its settlement names, a repeat is served from the started job, and a
+retry after a failure proves again. Design and numbers: `docs/rollup/eez_two_of_two.md`.
 
 Tests: `real_backend_test.cpp` always checks the settlement decoder and mock proof; the window tests run with
 `EEZ_TEST_EEZ_INPUT`, `EEZ_TEST_ZISKEMU`, `EEZ_TEST_ELF` (devnet window 211-216, `zilk_core/dev/eez/testdata`).

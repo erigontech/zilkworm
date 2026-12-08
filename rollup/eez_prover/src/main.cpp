@@ -17,8 +17,10 @@ namespace {
 void usage() {
   std::cerr << "eez_prover_server (--oracle FILE | --backend real --eez-input BIN --elf ELF --chain-config FILE\n"
                "  --l1-chain-id N --registry 0x.. [--ziskemu CMD] [--work-dir DIR] [--raw-vkey 0x..] [--keep-work]\n"
-               "  [--proof-producer mock|zisk-resident] [--mock-program-vk 0x..] [--mock-root-c 0x..]\n"
-               "  [--prover-url http://127.0.0.1:PORT] [--zisk-prove-timeout-s N] [--program-vk 0x..] [--tamper-file PATH])\n"
+               "  [--proof-producer mock|zisk-resident|airbender|zisk-airbender] [--mock-program-vk 0x..] [--mock-root-c 0x..]\n"
+               "  [--prover-url http://127.0.0.1:PORT] [--zisk-prove-timeout-s N] [--program-vk 0x..] [--tamper-file PATH]\n"
+               "  [--airbender-guest BIN] [--airbender-program-vk 0x..] [--airbender-prove-timeout-s N]\n"
+               "  [--zisk-proof-system 0x..] [--airbender-proof-system 0x..])\n"
                "  [--listen ADDR] [--rollup-id N]\n"
                "  [--max-message-bytes N] [--max-request-blocks N] [--max-request-bytes N]\n"
                "  [--max-request-witness-items N] [--max-sessions N]\n";
@@ -29,7 +31,8 @@ int main(int argc, char** argv) {
   eez::ServerConfig cfg;
   eez::RealBackendConfig rb;
   std::string backend, producer = "mock", prove_program_vk, prover_url;
-  unsigned prove_timeout_s = 120;
+  unsigned prove_timeout_s = 120, ab_timeout_s = 180;
+  std::string ab_guest, ab_vk, zisk_ps, ab_ps;
   std::string program_vk = "keccak:zilkworm-eez-guest", root_c = "keccak:rootc";
   rb.ziskemu = "ziskemu";
   rb.work_dir = ".";
@@ -44,7 +47,8 @@ int main(int argc, char** argv) {
   for (const char* f : {"--listen", "--oracle", "--backend", "--eez-input", "--ziskemu", "--elf", "--chain-config",
                         "--work-dir", "--l1-chain-id", "--registry", "--raw-vkey", "--proof-producer", "--mock-program-vk",
                         "--mock-root-c", "--zisk-prove-timeout-s", "--program-vk", "--tamper-file",
-                        "--prover-url"}) {
+                        "--prover-url", "--airbender-guest", "--airbender-program-vk", "--airbender-prove-timeout-s",
+                        "--zisk-proof-system", "--airbender-proof-system"}) {
     const char* v = env(f);
     if (!v) continue;
     const std::string a = f;
@@ -66,6 +70,11 @@ int main(int argc, char** argv) {
     else if (a == "--zisk-prove-timeout-s") prove_timeout_s = static_cast<unsigned>(std::strtoul(v, nullptr, 10));
     else if (a == "--program-vk") prove_program_vk = v;
     else if (a == "--prover-url") prover_url = v;
+    else if (a == "--airbender-guest") ab_guest = v;
+    else if (a == "--airbender-program-vk") ab_vk = v;
+    else if (a == "--airbender-prove-timeout-s") ab_timeout_s = static_cast<unsigned>(std::strtoul(v, nullptr, 10));
+    else if (a == "--zisk-proof-system") zisk_ps = v;
+    else if (a == "--airbender-proof-system") ab_ps = v;
   }
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -95,6 +104,11 @@ int main(int argc, char** argv) {
     else if (a == "--program-vk") prove_program_vk = next();
     else if (a == "--prover-url") prover_url = next();
     else if (a == "--tamper-file") tamper_file = next();
+    else if (a == "--airbender-guest") ab_guest = next();
+    else if (a == "--airbender-program-vk") ab_vk = next();
+    else if (a == "--airbender-prove-timeout-s") ab_timeout_s = static_cast<unsigned>(std::strtoul(next(), nullptr, 10));
+    else if (a == "--zisk-proof-system") zisk_ps = next();
+    else if (a == "--airbender-proof-system") ab_ps = next();
     else return usage(), 2;
   }
   if (backend.empty()) backend = oracle.empty() ? "real" : "fake";
@@ -125,7 +139,9 @@ int main(int argc, char** argv) {
       }
       return true;
     };
-    if (const std::string e = eez::producer_flag_error(producer, !raw_vkey.empty(), !prove_program_vk.empty()); !e.empty()) {
+    if (const std::string e = eez::producer_flag_error(producer, !raw_vkey.empty(), !prove_program_vk.empty(), !ab_vk.empty(),
+                                                       !zisk_ps.empty() && !ab_ps.empty());
+        !e.empty()) {
       std::cerr << e << "\n";
       return 2;
     }
@@ -138,19 +154,47 @@ int main(int argc, char** argv) {
       eez::Hash vk, rc;
       if (!parse(program_vk, &vk) || !parse(root_c, &rc)) return usage(), 2;
       rb.producer = eez::make_mock_producer(vk, rc);
-    } else if (producer == "zisk-resident") {
-      if (prover_url.empty()) return usage(), 2;
-      std::optional<eez::Hash> vk;
-      if (!prove_program_vk.empty()) {
+    } else if (producer == "zisk-resident" || producer == "airbender" || producer == "zisk-airbender") {
+      if (prover_url.empty() || prove_timeout_s == 0 || ab_timeout_s == 0) return usage(), 2;
+      std::shared_ptr<eez::ProofProducer> zisk, ab;
+      if (producer != "airbender") {
         eez::Hash h;
         if (!parse(prove_program_vk, &h)) return usage(), 2;
-        vk = h;
+        zisk = eez::make_zisk_resident_producer(prover_url, rb.elf, prove_timeout_s, h);
+        if (!zisk) {
+          std::cerr << "--prover-url must be a loopback http://HOST:PORT and --elf readable\n";
+          return 2;
+        }
       }
-      if (prove_timeout_s == 0) return usage(), 2;
-      rb.producer = eez::make_zisk_resident_producer(prover_url, rb.elf, prove_timeout_s, vk);
-      if (!rb.producer) {
-        std::cerr << "--prover-url must be a loopback http://HOST:PORT and --elf readable\n";
-        return 2;
+      if (producer != "zisk-resident") {
+        eez::Hash h;
+        if (!parse(ab_vk, &h)) return usage(), 2;
+        ab = eez::make_airbender_producer(prover_url, ab_guest, h, ab_timeout_s);
+        if (!ab) {
+          std::cerr << "--prover-url must be a loopback http://HOST:PORT and --airbender-guest readable\n";
+          return 2;
+        }
+      }
+      if (producer == "zisk-airbender") {
+        auto addr = [](const std::string& v, std::string* out) {
+          if (v.size() != 42 || v[0] != '0' || v[1] != 'x') return false;
+          out->clear();
+          for (size_t i = 0; i < 20; ++i) {
+            unsigned b;
+            if (std::sscanf(v.c_str() + 2 + 2 * i, "%2x", &b) != 1) return false;
+            out->push_back(static_cast<char>(b));
+          }
+          return true;
+        };
+        std::string zp, ap;
+        if (!addr(zisk_ps, &zp) || !addr(ab_ps, &ap)) return usage(), 2;
+        rb.producer = eez::make_two_of_two_producer(zisk, zp, ab, ap);
+        if (!rb.producer) {
+          std::cerr << "--zisk-proof-system and --airbender-proof-system must differ\n";
+          return 2;
+        }
+      } else {
+        rb.producer = zisk ? zisk : ab;
       }
     } else {
       return usage(), 2;

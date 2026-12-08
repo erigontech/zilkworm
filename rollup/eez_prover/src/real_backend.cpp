@@ -167,6 +167,7 @@ FinalizeOutcome RealSession::finalize(const FinalizeInput& in) {
   req.digest = digest;
   req.from_block = in.from_block;
   req.to_block = in.to_block;
+  req.proof_system = s.proof_system;
   req.input_path = zin.string();
   read_file(zin, &req.envelope);
   ProofResult pr = cfg_.producer->produce(req);

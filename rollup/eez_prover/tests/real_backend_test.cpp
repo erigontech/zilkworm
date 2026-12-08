@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <functional>
 #include <thread>
@@ -111,6 +112,8 @@ TEST(Settlement, DevnetWindowDigest) {
   EXPECT_EQ(str(s.anchor), unhex(json_field(oracle, "window_pre_block_hash")));
   EXPECT_EQ(str(s.terminal), unhex(json_field(oracle, "window_post_block_hash")));
   EXPECT_EQ(str(settlement_digest(s, kAttesterVkey)), unhex(json_field(oracle, "public_inputs_hash")));
+  EXPECT_EQ(s.proof_system, calldata.substr(4 + 34 * 32 + 12, 20));
+  EXPECT_NE(s.proof_system, std::string(20, '\0'));
 }
 
 TEST(Settlement, Rejections) {
@@ -264,11 +267,136 @@ TEST(ZiskResidentProducer, PostsTheInputAndChecksTheResult) {
   EXPECT_EQ(make_zisk_resident_producer(srv.url(), dir + "/missing.elf"), nullptr);
 }
 
+namespace {
+// 256-byte stream of the EEZ frame of h.
+std::string eez_stream(const Hash& h) {
+  const std::string form = eez_verifier_form(h);
+  std::string out(256, '\0');
+  for (size_t k = 0; k < 64; ++k) out.replace(4 * k, 4, form, 8 * k, 4);
+  return out;
+}
+}  // namespace
+
+TEST(UnframeZiskInput, StripsTheFrameOnly) {
+  const std::string env = "EEZ1" + std::string(13, '\x07');
+  std::string framed(8, '\0');
+  framed[0] = static_cast<char>(env.size());
+  framed += env + std::string(7, '\0');
+  EXPECT_EQ(unframe_zisk_input(framed), env);
+  EXPECT_EQ(unframe_zisk_input(env), env);
+  framed.back() = 1;
+  EXPECT_EQ(unframe_zisk_input(framed), framed);
+}
+
+TEST(AirbenderProducer, PostsTheEnvelopeAndChecksTheStatement) {
+  const std::string dir = std::getenv("EEZ_TEST_WORK") ? std::string(std::getenv("EEZ_TEST_WORK")) : std::string(".");
+  const std::string bin = dir + "/airbender-guest.bin";
+  std::ofstream(bin) << "airbender";
+  Hash h;
+  for (size_t i = 0; i < 32; ++i) h[i] = static_cast<uint8_t>(0x40 + i);
+  std::string pv = lower_hex(eez_stream(h));
+  const std::string s = eez_stream(h);
+  std::string input = lower_hex(str(keccak256(reinterpret_cast<const uint8_t*>(s.data()), s.size())));
+  const std::string job(64, 'd'), key(64, '4');
+  std::string proof(2 * 64726, 'b');
+  std::string body_seen;
+  StubServer srv([&](const std::string& line) -> std::pair<int, std::string> {
+    if (line.starts_with("POST /v1/program?prover=airbender&elfSha256=")) return {202, R"({"jobId":")" + job + R"("})"};
+    if (line.starts_with("GET /v1/jobs/" + job + "?wait="))
+      return {200, R"({"state":"done","gpu":1,"resident":true,"stageMs":{"queue":5,"base":900,"l1Wrap":12000}})"};
+    if (line.starts_with("GET /v1/jobs/" + job + "/result"))
+      return {200, R"({"programVk":"0x)" + key + R"(","publicInput":"0x)" + input + R"(","publicValues":"0x)" + pv +
+                       R"(","proofBytes":"0x)" + proof + R"("})"};
+    return {404, R"({"error":"no route"})"};
+  });
+  ProofRequest req;
+  req.digest = h;
+  req.envelope = std::string(8, '\0') + "EEZ1abcd";
+  req.envelope[0] = 8;
+  Hash want;
+  want.fill(0x44);
+  auto ok = make_airbender_producer(srv.url(), bin, want, 30)->produce(req);
+  ASSERT_TRUE(ok.status.ok()) << ok.status.message;
+  EXPECT_EQ(ok.proof, std::string(64726, '\xbb'));
+  EXPECT_NE(srv.seen.at(0).find("elfSha256=" + sha256_hex("airbender")), std::string::npos) << srv.seen.at(0);
+  Hash other = want;
+  other[31] ^= 1;
+  EXPECT_FALSE(make_airbender_producer(srv.url(), bin, other, 30)->produce(req).status.ok());  // program key
+  req.digest[0] ^= 1;
+  EXPECT_FALSE(make_airbender_producer(srv.url(), bin, want, 30)->produce(req).status.ok());  // other batch
+  req.digest[0] ^= 1;
+  input[0] = input[0] == '0' ? '1' : '0';
+  EXPECT_FALSE(make_airbender_producer(srv.url(), bin, want, 30)->produce(req).status.ok());  // public input
+  input[0] = input[0] == '0' ? '1' : '0';
+  proof.assign(2 * (kMaxSnarkProofBytes + 1), 'b');
+  EXPECT_FALSE(make_airbender_producer(srv.url(), bin, want, 30)->produce(req).status.ok());  // over the composer cap
+  EXPECT_EQ(make_airbender_producer(srv.url(), dir + "/missing.bin", want), nullptr);
+}
+
+namespace {
+class CountingProducer final : public ProofProducer {
+ public:
+  explicit CountingProducer(std::string tag) : tag_(std::move(tag)) {}
+  ProofResult produce(const ProofRequest& req) override {
+    calls++;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    if (fail_next.exchange(false)) return {{kInternal, "boom"}, {}};
+    return {{}, tag_ + str(req.digest)};
+  }
+  std::atomic<int> calls{0};
+  std::atomic<bool> fail_next{false};
+
+ private:
+  std::string tag_;
+};
+}  // namespace
+
+TEST(TwoOfTwoProducer, StartsBothAndRoutesByProofSystem) {
+  auto z = std::make_shared<CountingProducer>("zisk:"), a = std::make_shared<CountingProducer>("ab:");
+  const std::string zps(20, '\x11'), aps(20, '\x22');
+  auto p = make_two_of_two_producer(z, zps, a, aps);
+  ASSERT_NE(p, nullptr);
+  EXPECT_EQ(make_two_of_two_producer(z, zps, a, zps), nullptr);
+  ProofRequest rz, ra;
+  rz.digest.fill(7);
+  rz.proof_system = zps;
+  ra = rz;
+  ra.proof_system = aps;
+  ProofResult got_a;
+  std::thread t([&] { got_a = p->produce(ra); });
+  const ProofResult got_z = p->produce(rz);
+  t.join();
+  EXPECT_EQ(got_z.proof, "zisk:" + str(rz.digest));
+  EXPECT_EQ(got_a.proof, "ab:" + str(rz.digest));
+  EXPECT_EQ(z->calls, 1);
+  EXPECT_EQ(a->calls, 1);
+  EXPECT_EQ(p->produce(ra).proof, got_a.proof);  // a repeat is served from the started job
+  EXPECT_EQ(a->calls, 1);
+  ProofRequest unknown = rz;
+  unknown.proof_system = std::string(20, '\x33');
+  EXPECT_EQ(p->produce(unknown).status.code, kFailedPrecondition);
+  ProofRequest next = rz;
+  next.digest.fill(8);
+  a->fail_next = true;
+  ProofRequest next_a = next;
+  next_a.proof_system = aps;
+  EXPECT_FALSE(p->produce(next_a).status.ok());
+  EXPECT_TRUE(p->produce(next_a).status.ok());  // a retry after a failure proves again
+  EXPECT_TRUE(p->produce(next).status.ok());
+  EXPECT_EQ(z->calls, 2);
+  EXPECT_EQ(a->calls, 3);
+}
+
 TEST(ProducerFlags, X) {
   EXPECT_FALSE(producer_flag_error("zisk-resident", true, true).empty());
   EXPECT_TRUE(producer_flag_error("mock", true, false).empty());
   EXPECT_TRUE(producer_flag_error("zisk-resident", false, true).empty());
   EXPECT_FALSE(producer_flag_error("zisk-resident", false, false).empty());
+  EXPECT_FALSE(producer_flag_error("airbender", false, false, false).empty());
+  EXPECT_TRUE(producer_flag_error("airbender", false, false, true).empty());
+  EXPECT_FALSE(producer_flag_error("zisk-airbender", false, true, true, false).empty());
+  EXPECT_TRUE(producer_flag_error("zisk-airbender", false, true, true, true).empty());
+  EXPECT_FALSE(producer_flag_error("zisk-airbender", true, true, true, true).empty());
 }
 
 TEST(TamperProducer, CorruptsOnceWhileTheFileExists) {

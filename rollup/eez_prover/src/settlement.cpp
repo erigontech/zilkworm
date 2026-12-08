@@ -105,6 +105,7 @@ Status decode_settlement(const std::string& cd, uint64_t rid, Settlement* out) {
     if (cd.size() != tail + 3 * kWord + pad32(plen)) return bad("trailing or missing bytes");
   }
 
+  s.proof_system = fixed[34].substr(12);
   s.shared = shared_input(rid, s.anchor, s.terminal, s.call_data);
   *out = std::move(s);
   return {};

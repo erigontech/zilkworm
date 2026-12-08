@@ -11,7 +11,7 @@ via_ir = false
 auto_detect_solc = false
 # ZisK family switch: one remapping pair selects the verifier source and ZiskVerifierAdapter.FAMILY
 remappings = ["forge-std/=lib/forge-std/src/", "zisk/=lib/zisk-contracts/blake3/", "family/=family/blake3/"]
-fs_permissions = [{ access = "read", path = "lib/zisk-contracts/test" }, { access = "read", path = "test/fixtures" }, { access = "read", path = "../rollup/vectors" }, { access = "read", path = "calldata" }, { access = "read-write", path = "deployments" }]
+fs_permissions = [{ access = "read", path = "lib/zisk-contracts/test" }, { access = "read", path = "test/fixtures" }, { access = "read", path = "../rollup/vectors" }, { access = "read", path = "calldata" }, { access = "read-write", path = "deployments" }, { access = "read", path = "airbender/setup.json" }, { access = "read", path = "out-airbender" }]
 
 [profile.poseidon1]
 out = "out-poseidon1"
