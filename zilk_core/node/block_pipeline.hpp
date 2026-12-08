@@ -603,6 +603,12 @@ class BlockPipeline {
         //! a page, so the drive reads them together. Random: per block, VALID line `code_ra`,
         //! meters us.parts code_ra_{n,pages}.
         bool code_readahead{false}, code_readahead_random{false};
+        //! --extent-prefault: what a region lookup advises before its binary search -- on = the whole extent,
+        //! slots = the header page and the slot table, off = nothing. Random: per block, one of the three by
+        //! its number. VALID line `extent_prefault` 0/1/2 when not left unset; meters us.parts
+        //! ext_lookups/ext_willneed_kib.
+        ExtentPrefault extent_prefault{ExtentPrefault::kOn};
+        bool extent_prefault_random{false};
         //! --overcap-chains: a sender chain whose declared gas sums over the cap is admitted with its gas clamped to it
         //! on one fresh worker, which stops the chain once its gas used passes the cap (a valid block never trips it).
         //! Random: per block, VALID line `overcap`, meters us.parts overcap_{chains,txs_run}.

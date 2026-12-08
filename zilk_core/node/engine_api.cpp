@@ -596,6 +596,8 @@ std::string p4_parts_json(const BlockPipeline::Outcome& out) {
     put("scout_ewma_us", u.scout_ewma_us);
     put("code_ra_n", u.code_ra_n);
     put("code_ra_pages", u.code_ra_pages);
+    put("ext_lookups", u.ext_lookups);
+    put("ext_willneed_kib", u.ext_willneed_kib);
     return j;
 }
 
@@ -1408,6 +1410,8 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                    : std::string{}) +
                                 (job.out.code_ra_arm ? ",\"code_ra\":" + std::to_string(*job.out.code_ra_arm ? 1 : 0)
                                                     : std::string{}) +
+                                (job.out.extent_pf_arm ? ",\"extent_prefault\":" + std::to_string(*job.out.extent_pf_arm)
+                                                       : std::string{}) +
                                 (job.out.overcap_arm ? ",\"overcap\":" + std::to_string(*job.out.overcap_arm ? 1 : 0)
                                                     : std::string{}) +
                                 (job.out.chain_warm_arm ? ",\"chain_warm\":" + std::to_string(*job.out.chain_warm_arm ? 1 : 0)

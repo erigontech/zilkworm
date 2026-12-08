@@ -42,6 +42,13 @@
 
 namespace zilkworm::host {
 
+//! How a lookup readies an extent's pages before the binary search (--extent-prefault).
+enum class ExtentPrefault : uint8_t {
+    kOff = 0,    //!< nothing advised; pages fault as the search reads them
+    kOn = 1,     //!< MADV_WILLNEED the whole extent
+    kSlots = 2,  //!< MADV_WILLNEED the header page and the slot table only
+};
+
 class ExtentRegion {
   public:
     struct Options {
@@ -52,12 +59,15 @@ class ExtentRegion {
         //! the first move to a larger class. 0.5 = the measured 47 % slack.
         double build_fill{0.5};
         bool read_only{false};
-        //! Ask the kernel for the whole extent before searching it. A lookup
-        //! touches the slot table at the extent's end and a handful of
-        //! records spread through it; faulted page by page that is several
-        //! random 4 KB reads, measured slower than mdbx's descent (p50 152 µs
-        //! vs 135 µs). One 64 KB read is the IO the design counts on.
-        bool prefault{true};
+        //! What a lookup advises before searching (ExtentPrefault). A lookup
+        //! needs the slot table at the extent's end and ~log2(nrec) record pages;
+        //! the whole-extent advise is the one 64 KB read the design counted on,
+        //! and costs IO on a drive bound by bytes. The live mode is per block
+        //! (set_prefault_mode); this is the value before any arm sets it.
+        ExtentPrefault prefault{ExtentPrefault::kOn};
+        //! MADV_RANDOM over the whole mapping at open (--extent-map-random): a page fault reads only the page,
+        //! not a kernel 128 KiB around. Restart-level, since it is a VMA flag; off = today's behaviour.
+        bool map_random{false};
         //! Virtual address space reserved for the region at open: the file is
         //! mapped once, this long, and grows into it with ftruncate, so a
         //! reader never holds a pointer into a mapping that moves. Must exceed
@@ -108,6 +118,18 @@ class ExtentRegion {
     //! length, or nullopt for an absent position.
     std::optional<size_t> get_copy(std::span<const uint8_t> path, uint8_t* out,
                                    size_t cap) const noexcept;
+
+    //! The read-advice arm every lookup applies, armed per block by the owner; readers on any thread see it.
+    void set_prefault_mode(ExtentPrefault m) noexcept {
+        prefault_mode_.store(static_cast<uint8_t>(m), std::memory_order_relaxed);
+    }
+    //! The block's lookups that found an extent, and the bytes their advises named.
+    void reset_meter() noexcept {
+        lookups_.store(0, std::memory_order_relaxed);
+        willneed_bytes_.store(0, std::memory_order_relaxed);
+    }
+    uint64_t lookups() const noexcept { return lookups_.load(std::memory_order_relaxed); }
+    uint64_t willneed_bytes() const noexcept { return willneed_bytes_.load(std::memory_order_relaxed); }
 
     //! One logical change: a row (hash ‖ payload) or, with an empty value, a
     //! deletion.
@@ -188,6 +210,8 @@ class ExtentRegion {
     Result<void> open_files_(const std::filesystem::path& dir, const std::string& name);
     Result<void> recover_();
     Result<void> remap_(uint64_t need_bytes);
+    //! Applies the armed advice to the extent of class `cls`; count adds the lookup and its bytes to the meters.
+    void advise_(const uint8_t* ext, uint8_t cls, bool count) const noexcept;
     uint64_t prefix_of_(std::span<const uint8_t> path) const noexcept;
     size_t extent_size_(uint8_t cls) const noexcept { return size_t{1} << (opts_.base_class_log2 + cls); }
     Result<uint64_t> allocate_(uint8_t cls);  //!< new extent at the end; returns unit
@@ -207,6 +231,8 @@ class ExtentRegion {
     bool replaying_{false};
     Stats st_{};
     mutable std::atomic<uint64_t> faults_{0};
+    mutable std::atomic<uint8_t> prefault_mode_{static_cast<uint8_t>(ExtentPrefault::kOn)};
+    mutable std::atomic<uint64_t> lookups_{0}, willneed_bytes_{0};
     friend class Builder;
 };
 

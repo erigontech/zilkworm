@@ -139,7 +139,10 @@ class HostDb {
         //! Region checkpoint (fsync, directory, log truncation) every this
         //! many committed batches.
         uint32_t extent_checkpoint_every{64};
-        bool extent_prefault{true};
+        ExtentPrefault extent_prefault{ExtentPrefault::kOn};
+        //! --extent-map-random: MADV_RANDOM over the region's mapping at open (restart-level; the per-block
+        //! arm is extent_prefault).
+        bool extent_map_random{false};
         //! mdbx environment flags for the write-path experiment (unit 18
         //! §18.6): MDBX_WRITEMAP dirties pages in the mapping instead of in
         //! malloc'd copies; MDBX_NORDAHEAD turns the kernel's readahead off
@@ -437,6 +440,16 @@ class HostDb {
     //! The extent region, when the store is split (Options::extent_dir).
     const ExtentRegion* extent_region() const noexcept { return region_.get(); }
     uint8_t extent_k() const noexcept { return extent_k_; }
+    //! --extent-prefault: the region's advice arm, armed per block; reads on any thread see the arm.
+    void set_extent_prefault(ExtentPrefault m) noexcept {
+        if (region_ != nullptr) region_->set_prefault_mode(m);
+    }
+    //! The block's lookups and the bytes their advises named (us.parts ext_lookups/ext_willneed_kib).
+    void reset_extent_meter() noexcept {
+        if (region_ != nullptr) region_->reset_meter();
+    }
+    uint64_t extent_lookups() const noexcept { return region_ != nullptr ? region_->lookups() : 0; }
+    uint64_t extent_willneed_bytes() const noexcept { return region_ != nullptr ? region_->willneed_bytes() : 0; }
     //! Whether a position's row lives in the region rather than nodes_p.
     bool extent_covers(const evmc::bytes32& owner, std::span<const uint8_t> path) const noexcept {
         return region_ != nullptr && evmc::is_zero(owner) && path.size() >= extent_k_;

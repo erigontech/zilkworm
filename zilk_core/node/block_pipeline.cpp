@@ -1325,6 +1325,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         HostDb& db;
         ~CodeReadahead() { db.set_code_readahead(false); }
     } code_readahead_guard{db_};
+    // --extent-prefault: the block's arm, set once the wait below has joined the previous commit and held until the next block arms its own (the after-reply commit and late warm follow it).
+    const auto ext_pf = block.header.number != 0 && cfg_.extent_prefault_random
+                             ? static_cast<ExtentPrefault>(extent_prefault_arm(block.header.number))
+                             : cfg_.extent_prefault;
+    if (cfg_.extent_prefault != ExtentPrefault::kOn || cfg_.extent_prefault_random) {
+        out.extent_pf_arm = static_cast<uint8_t>(ext_pf);
+    }
     if (cfg_.chain == nullptr) {
         out.status = Outcome::Status::kInternalError;
         out.internal = Error::kBadPayload;
@@ -1425,6 +1432,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     // reclaim on the batch one. (This used to read head first and time
     // nothing: the flag-off line's refresh_head slot was ~0 and its commit_wait
     // had absorbed it.)
+    // The previous commit is joined: this block's advice arm and its meter start here.
+    db_.reset_extent_meter();
+    db_.set_extent_prefault(ext_pf);
     const auto t_refresh = clock::now();
     if (!plan.on_overlay()) refresh_head();
     // Between blocks, no reader older than a landed commit; also after a per-block sync(), so the maps never shadow its commits.
@@ -3544,6 +3554,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // Every reader of the block is joined by here: the code advises it issued are the block's final count.
         out.us.code_ra_n = static_cast<uint32_t>(std::min<uint64_t>(db_.code_ra_n(), UINT32_MAX));
         out.us.code_ra_pages = static_cast<uint32_t>(std::min<uint64_t>(db_.code_ra_pages(), UINT32_MAX));
+        out.us.ext_lookups = static_cast<uint32_t>(std::min<uint64_t>(db_.extent_lookups(), UINT32_MAX));
+        out.us.ext_willneed_kib =
+            static_cast<uint32_t>(std::min<uint64_t>(db_.extent_willneed_bytes() >> 10, UINT32_MAX));
         // The tail ends here; what runs next is the teardown, timed by TotalUs, which reads this point
         // (Micros::teardown): the locals below `held` go out of scope, and then `held` itself -- which is handed
         // to the reaper rather than freed. Every thread of this block has been joined by now (the launcher

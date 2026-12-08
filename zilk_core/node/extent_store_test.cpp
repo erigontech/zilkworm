@@ -17,6 +17,7 @@
 #include <thread>
 #include <vector>
 
+#include <zilk_core/node/arm_draw.hpp>
 #include <zilk_core/node/extent_store.hpp>
 
 using namespace zilkworm::host;
@@ -419,41 +420,47 @@ TEST_CASE("extent store: get_copy never sees a torn patch", "[node][extent]") {
     init[0].row = row_of(0);
     REQUIRE((*r)->apply(init, 0).has_value());
 
-    std::atomic<bool> stop{false};
-    std::atomic<unsigned> bad{0}, reads{0}, absent{0};
-    std::thread reader{[&] {
-        uint8_t buf[256];
-        while (!stop.load(std::memory_order_relaxed)) {
-            auto n = (*r)->get_copy(hot, buf, sizeof buf);
-            ++reads;
-            if (!n) {
-                ++absent;
-                continue;
+    unsigned tag = 0;
+    for (const auto mode : {ExtentPrefault::kOn, ExtentPrefault::kSlots, ExtentPrefault::kOff}) {
+        CAPTURE(static_cast<int>(mode));
+        (*r)->set_prefault_mode(mode);
+        std::atomic<bool> stop{false};
+        std::atomic<unsigned> bad{0}, reads{0}, absent{0};
+        std::thread reader{[&] {
+            uint8_t buf[256];
+            while (!stop.load(std::memory_order_relaxed)) {
+                auto n = (*r)->get_copy(hot, buf, sizeof buf);
+                ++reads;
+                if (!n) {
+                    ++absent;
+                    continue;
+                }
+                if (*n < 16 || *n >= 56) {
+                    ++bad;
+                    continue;
+                }
+                const uint8_t v = buf[0];
+                bool ok = (*n - 16) == v;
+                for (size_t i = 0; ok && i < *n; ++i) ok = buf[i] == v;
+                if (!ok) ++bad;
             }
-            if (*n < 16 || *n >= 56) {
-                ++bad;
-                continue;
-            }
-            const uint8_t v = buf[0];
-            bool ok = (*n - 16) == v;
-            for (size_t i = 0; ok && i < *n; ++i) ok = buf[i] == v;
-            if (!ok) ++bad;
+        }};
+        for (unsigned v = 0; v < 1500; ++v) {
+            ++tag;
+            std::vector<ExtentRegion::Put> p(1);
+            p[0].path_len = 3;
+            std::memcpy(p[0].path.data(), hot.data(), 3);
+            p[0].row = row_of(tag);
+            REQUIRE((*r)->apply(p, tag).has_value());
+            if (tag % 500 == 0) REQUIRE((*r)->checkpoint().has_value());
         }
-    }};
-    for (unsigned v = 1; v <= 3000; ++v) {
-        std::vector<ExtentRegion::Put> p(1);
-        p[0].path_len = 3;
-        std::memcpy(p[0].path.data(), hot.data(), 3);
-        p[0].row = row_of(v);
-        REQUIRE((*r)->apply(p, v).has_value());
-        if (v % 500 == 0) REQUIRE((*r)->checkpoint().has_value());
+        stop = true;
+        reader.join();
+        CAPTURE(reads.load(), bad.load(), absent.load());
+        CHECK(bad == 0);
+        CHECK(absent == 0);
+        CHECK(reads > 100);
     }
-    stop = true;
-    reader.join();
-    CAPTURE(reads.load(), bad.load(), absent.load());
-    CHECK(bad == 0);
-    CHECK(absent == 0);
-    CHECK(reads > 100);
 }
 
 TEST_CASE("extent store: undo_last puts back a prefix that the batch moved to a larger class",
@@ -554,4 +561,70 @@ TEST_CASE("extent store: a fresh region directory's own entry is synced", "[node
     auto r = ExtentRegion::open(tmp.dir / "sub" / "region", "t", small_opts());
     REQUIRE(r.has_value());
     CHECK(ExtentRegion::dir_syncs() == before + 3);  // entries of sub and region, then the files' directory
+}
+
+TEST_CASE("extent store: every advice arm answers the same rows and names only its own bytes", "[node][extent]") {
+    TempDir tmp{"advise"};
+    auto o = small_opts();
+    auto r = ExtentRegion::open(tmp.dir, "t", o);
+    REQUIRE(r.has_value());
+    std::mt19937_64 rng{5};
+    Model m;
+    // Spread over the 256 prefixes, so no 4 KB extent overflows whatever its rows' sizes; the builder wants
+    // the rows in key order, which Model's iteration is.
+    for (int i = 0; i < 200; ++i) {
+        Path p{static_cast<uint8_t>(rng() & 0xF), static_cast<uint8_t>(rng() & 0xF),
+               static_cast<uint8_t>(rng() & 0xF)};
+        m.emplace(p, random_row(rng));
+    }
+    {
+        ExtentRegion::Builder b{**r};
+        for (const auto& [p, row] : m) REQUIRE(b.add(p, ByteView{row}).has_value());
+        REQUIRE(b.finish().has_value());
+    }
+    // What each arm must name over one read of every row: the whole extent, or the 64-byte header and the slot table.
+    uint64_t on_bytes = 0, slots_bytes = 0;
+    for (const auto& [p, row] : m) {
+        (void)row;
+        const uint64_t prefix = (uint64_t{p[0]} << 4) | p[1];
+        const auto e = (*r)->dir_entry(prefix);
+        REQUIRE(e.unit != 0);
+        on_bytes += size_t{1} << (o.base_class_log2 + e.cls);
+        slots_bytes += 64 + 4 * (*r)->record_count(prefix);
+    }
+    std::array<uint8_t, 512> buf{};
+    for (const auto mode : {ExtentPrefault::kOff, ExtentPrefault::kOn, ExtentPrefault::kSlots}) {
+        CAPTURE(static_cast<int>(mode));
+        (*r)->set_prefault_mode(mode);
+        (*r)->reset_meter();
+        for (const auto& [p, row] : m) {
+            const auto got = (*r)->get(p);
+            REQUIRE(got.has_value());
+            CHECK(*got == ByteView{row});
+            const auto n = (*r)->get_copy(p, buf.data(), buf.size());
+            REQUIRE(n.has_value());
+            CHECK(*n == row.size());
+            CHECK(std::memcmp(buf.data(), row.data(), row.size()) == 0);
+        }
+        CHECK((*r)->lookups() == 2 * m.size());
+        // Two lookups per row (get and get_copy), each advising the row's extent.
+        const uint64_t want = mode == ExtentPrefault::kOff ? 0
+                              : 2 * (mode == ExtentPrefault::kOn ? on_bytes : slots_bytes);
+        CHECK((*r)->willneed_bytes() == want);
+    }
+    // slots names a fraction of the whole extent: the header page and a few hundred slot bytes, not the extent.
+    CHECK(slots_bytes * 4 < on_bytes);
+}
+
+TEST_CASE("extent store: --extent-prefault random draws a mode per block", "[node][extent]") {
+    unsigned seen[3]{};
+    for (uint64_t n = 1; n <= 96; ++n) {
+        const uint8_t a = extent_prefault_arm(n);
+        CHECK(a <= 2);
+        CHECK(extent_prefault_arm(n) == a);  // the same block draws the same arm
+        ++seen[a];
+    }
+    CHECK(seen[0] > 0);
+    CHECK(seen[1] > 0);
+    CHECK(seen[2] > 0);
 }
