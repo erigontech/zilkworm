@@ -344,9 +344,13 @@ def check_target(a, rpc, data, sender):
     multi = data[:4] == ethtx.selector(ethtx.SUBMIT_MULTI_SIG)
     if data[:4] != ethtx.selector(ethtx.SUBMIT_SIG) and not multi:
         raise Stop("refused", "only %s or %s may be called" % (ethtx.SUBMIT_SIG, ethtx.SUBMIT_MULTI_SIG))
+    # public RPC backends can lag a block
     if rpc("eth_getCode", a.to, "latest") in ("0x", "", None):
-        raise Stop("refused", "no code at %s" % a.to)
-    poster = "0x" + call(rpc, a.to, "poster()")[-40:]
+        raise Stop("rpc", "no code at %s (yet)" % a.to)
+    raw = call(rpc, a.to, "poster()")
+    if len(raw) < 42:
+        raise Stop("rpc", "poster() of %s read empty" % a.to)
+    poster = "0x" + raw[-40:]
     if poster.lower() != sender.lower():
         raise Stop("refused", "contract poster %s is not this wallet %s" % (poster, sender))
     if multi:

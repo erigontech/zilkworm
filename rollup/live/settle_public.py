@@ -25,6 +25,7 @@ OLD_DEPLOYMENTS_KEEP = 50
 SKIP_ERRORS = {"fee_cap": "gas price", "cost_cap": "cost", "low_balance": "low balance"}
 SKIP_KIND = {"fee_cap": "gas_price", "cost_cap": "cost_cap", "low_balance": "low_balance"}
 RETRY_ERRORS = ("rpc", "pending_other")
+POST_RETRY_ERRORS = RETRY_ERRORS + ("revert",)  # a lagging node reverts the estimate
 
 
 class PublicSettleError(Exception):
@@ -401,7 +402,7 @@ class PublicSettle:
         while True:
             out = self.send(it["epoch"], ethtx.hexb(it["data"]) if isinstance(it["data"], str) else it["data"], to=c,
                             what="range %s" % it["name"])
-            if out.get("ok") or out.get("error") not in RETRY_ERRORS or tries >= 3 or not self.current(it):
+            if out.get("ok") or out.get("error") not in POST_RETRY_ERRORS or tries >= 3 or not self.current(it):
                 break
             tries += 1
             self.resync("%s: %s" % (out.get("error"), out.get("message")))

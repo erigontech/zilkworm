@@ -59,6 +59,7 @@ class FakeChain:
         self.keys = ("0x" + "01" * 32, "0x" + "02" * 32, "0x" + "03" * 32)
         self.source_chain = 100
         self.code = "0x6080"
+        self.empty_call = False
         self.calls = []
         self.dropped = False
         self.block_number = 0x10
@@ -72,6 +73,8 @@ class FakeChain:
     def eth_call(self, tx, _tag):
         self.call_tags.append(_tag)
         s = self.sel[tx["data"][:10]]
+        if self.empty_call:
+            return "0x"
         return {"poster()": word(self.poster[2:]), "proofSystem()": "0x" + self.proof_system.ljust(32, b"\0").hex(),
                 "terminalNumber()": word(self.terminal[0]), "terminalHash()": self.terminal[1],
                 "terminalStateRoot()": self.terminal[2], "chainId()": word(self.source_chain),
@@ -365,6 +368,16 @@ class SignerGuardTest(SignerBase):
         self.assertIn("is not zisk", out["message"])
         self.assertEqual(self.chain.sent, [])
 
+    def test_empty_reads_of_a_new_contract_are_rpc_errors(self):
+        self.chain.code = "0x"
+        rc, out = self.sign()
+        self.assertEqual((rc, out["error"]), (8, "rpc"))
+        self.chain.code, self.chain.empty_call = "0x6080", True
+        rc, out = self.sign()
+        self.assertEqual((rc, out["error"]), (8, "rpc"))
+        self.assertIn("read empty", out["message"])
+        self.assertEqual(self.chain.sent, [])
+
     def test_multi_submit_needs_a_threshold_of_two(self):
         multi = self.dir / "multi.hex"
         multi.write_text("0x" + ethtx.selector(ethtx.SUBMIT_MULTI_SIG).hex() + "00" * 96)
@@ -656,6 +669,13 @@ class PublicSettleTest(unittest.TestCase):
         self.replies = [{"ok": False, "error": "reverted", "message": "tx reverted", "txHash": "0x" + "99" * 32}]
         e = self.post()
         self.assertEqual((e["status"], e["txHash"]), ("failed", "0x" + "99" * 32))
+
+    def test_estimate_revert_from_a_lagging_node_is_retried(self):
+        self.replies = [{"ok": False, "error": "revert", "message": "estimate reverted: AnchorMismatch"}] * 2
+        self.assertEqual(self.post()["status"], "done")
+        self.assertEqual(len(self.sent), 3)
+        self.replies = [{"ok": False, "error": "revert", "message": "estimate reverted: AnchorMismatch"}] * 4
+        self.assertEqual(self.post()["status"], "failed")
 
     def test_pending_other_resyncs_the_nonce_and_retries(self):
         self.ps.nonce = 5
