@@ -31,6 +31,8 @@ ANVIL_DOWN_EXIT_S = 120
 EVENTS_KEEP_BYTES = 20 << 20
 EVENTS_ROTATE_BYTES = 50 << 20
 LOG_KEEP_FILES = 500
+BROADCAST_KEEP_FILES = 20
+WORK_KEEP_S = 86400
 LOCAL_CHAIN_ID = 31337
 # block, fold, wrap s; 0 keeps the job-time watchdog.
 TIMEOUTS = {"mock": (100, 0, 0), "zisk": (1800, 1800, 3600)}
@@ -53,6 +55,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import airbender_leg  # noqa: E402
 import ethtx  # noqa: E402
 import settle_poster  # noqa: E402
+import settle_public  # noqa: E402
 import settle_signer  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "beacon"))
 from beacon_blocks import Beacon  # noqa: E402
@@ -260,7 +263,11 @@ class Loop:
             self.ab = airbender_leg.AirbenderLeg(a.prover_url, a.dump_dir, a.airbender_elf_sha256, a.airbender_program_vk,
                                                  self.emit_leg, lambda n: self.dump.hashes.get(n) if self.dump else None,
                                                  a.airbender_max_blocks)
-        if a.settle_chain != "anvil":
+        self.pub = None
+        self.epoch = 0
+        if self.test and a.settle_chain != "anvil":
+            self.pub = self.public_settle()
+        elif a.settle_chain != "anvil":
             self.settle = settle_poster.SettlePoster(
                 a.settle_chain_cfg, a.settle_rpc, a.settle_contract, a.poster_key_file,
                 int(a.settle_max_fee_gwei * 10 ** 9), int(a.settle_max_cost_eth * 10 ** 18),
@@ -269,7 +276,19 @@ class Loop:
                 a.settle_max_bumps, journal=str(self.live / "settle_journal.json"), tmp_dir=str(self.tmp))
 
     def settle_chain_id(self):
+        if self.pub:
+            return self.pub.chain_id
         return self.settle.chain_id if self.settle else LOCAL_CHAIN_ID
+
+    def public_settle(self):
+        a = self.a
+        caps = {"maxFeeWei": int(round(a.settle_max_fee_gwei * 10 ** 9)), "maxCostWei": int(round(a.settle_max_cost_eth * 10 ** 18)),
+                "minBalanceWei": int(round(a.settle_min_balance_eth * 10 ** 18)), "receiptTimeoutS": a.settle_receipt_timeout_s,
+                "maxBumps": a.settle_max_bumps,
+                "priorityWei": None if a.settle_priority_gwei is None else int(round(a.settle_priority_gwei * 10 ** 9))}
+        return settle_public.PublicSettle(a.settle_chain_cfg, a.settle_rpc, a.poster_key_file, a.contracts_dir, a.settle_reuse_map,
+                                          {"sourceChainId": a.chain_id, "airbenderProgramVK": a.airbender_program_vk},
+                                          caps, str(self.live), str(self.tmp), self.emit, on_done=self.public_done)
 
     # ---- events and status ----
     def emit(self, stage, status, rg=None, **kw):
@@ -364,9 +383,9 @@ class Loop:
              "nextFrom": self.next_from(), "inFlight": in_flight, "rangeVerifier": self.rv,
              "verifier": self.verifier, "verifierKind": self.verifier_kind, "hardware": self.read_hardware(),
              "proverUrl": a.prover_url or None, "prover": a.prover if a.backend == "zisk" else "mock",
-             "anvilRpc": None if self.settle else a.anvil_rpc, "witnessSource": a.witness_source, "sources": self.sources(),
+             "anvilRpc": None if self.settle or self.pub else a.anvil_rpc, "witnessSource": a.witness_source, "sources": self.sources(),
              "settleChain": a.settle_chain, "settleChainId": self.settle_chain_id(),
-             "settleRpcHost": urlparse(a.settle_rpc).hostname if self.settle else None,
+             "settleRpcHost": urlparse(a.settle_rpc or (a.settle_chain_cfg or {}).get("rpc") or "").hostname if self.settle or self.pub else None,
              "settledTerminalStateRoot": self.terminal_root,
              "provenHead": self.proven_head, "provenLag": pl, "settledLag": sl, "reorgs": self.reorgs,
              "pending": None if self.pending is None else self.pending.name, "settleHalted": self.halted, "settleHaltReason": self.halt_reason,
@@ -378,6 +397,9 @@ class Loop:
         s["legs"] = a.legs.split(",")
         if self.ab:
             s.update(threshold=2, airbenderProgramVk=a.airbender_program_vk, airbender=self.ab.summary())
+        if self.pub:
+            ps = self.pub.snapshot()
+            s.update(publicSettle=ps, rangeVerifier=ps["contract"])
         atomic_write(str(self.live / "status.json"), json.dumps(s))
 
     def read_hardware(self):
@@ -622,6 +644,8 @@ class Loop:
         return p.stdout.strip()
 
     def anvil_guard(self):
+        if self.pub:
+            return
         if self.settle:
             try:
                 self.settle.chain_guard()
@@ -636,6 +660,9 @@ class Loop:
             raise Fatal("refusing: settlement RPC chain id is %s, only %d is allowed" % (cid, LOCAL_CHAIN_ID))
 
     def read_terminal(self):
+        if self.pub:
+            self.last_terminal_read = time.time()
+            return self.terminal
         if self.settle:
             n, h, root = self.settle.read_terminal()
             self.terminal, self.terminal_hash, self.terminal_root = n, h, root
@@ -754,8 +781,44 @@ class Loop:
         self.ensure_contracts()
         self.load_breaker()
 
+    def pick_anchor(self):
+        want = (self.tip or 0) - self.a.settle_depth
+        seen = [h for h in self.head_history if want - 3 <= h[0] <= want and h[2]]
+        if not seen:
+            raise RuntimeError("waiting for the head to advance %d blocks (anchor)" % self.a.settle_depth)
+        return seen[-1]
+
+    def ensure_public(self):
+        """Test mode on a public chain: the anchor is local; the worker deploys the Multi over the reused legs."""
+        pub = self.pub
+        if not pub.checked:
+            pub.keys.update(programVK=self.program_vk, rootC=self.root_c, recurserVK=self.recurser_vk)
+            try:
+                info = pub.check()
+            except settle_public.PublicSettleError as ex:
+                raise Fatal(str(ex))
+            try:
+                self.poster = pub.address()
+            except settle_public.PublicSettleError as ex:
+                raise Fatal("poster key: %s" % ex)
+            self.loop_event("warning", message="settling 2 of 2 on %s (%d): reused legs checked, Airbender rootC %s" % (
+                pub.name, pub.chain_id, info["airbenderRootC"]), chain=pub.name, chainId=pub.chain_id)
+            if pub.thread is None:
+                pub.start()
+        self.check_airbender_server()
+        anchor, ahash, aroot = self.pick_anchor()
+        reason = (self.jump_info or {}).get("reason") or "start"
+        self.epoch += 1
+        pub.reanchor(self.epoch, {"number": anchor, "hash": ahash, "stateRoot": aroot}, reason)
+        self.terminal, self.terminal_hash, self.terminal_root = anchor, ahash.lower(), aroot
+        self.rv, self.verifier, self.verifier_kind = None, pub.reuse["ziskAdapter"], "2of2"
+        self.loop_event("anchored", message="anchor %d; GnosisRangeVerifierMulti deploy queued on %s (%s)" % (
+            anchor, pub.name, reason), anchor=anchor, chain=pub.name, chainId=pub.chain_id)
+
     def ensure_contracts(self):
         a = self.a
+        if self.pub:
+            return self.ensure_public()
         if self.settle:
             return self.ensure_settle_chain()
         dep = self.live / "deployment.json"
@@ -783,11 +846,7 @@ class Loop:
                 self.require_real_verifier(self.rv)
                 self.verifier_kind = self.verifier_kind or "zisk"
             return
-        want = (self.tip or 0) - a.settle_depth
-        seen = [h for h in self.head_history if want - 3 <= h[0] <= want and h[2]]
-        if not seen:
-            raise RuntimeError("waiting for the head to advance %d blocks (anchor)" % a.settle_depth)
-        anchor, ahash, aroot = seen[-1]
+        anchor, ahash, aroot = self.pick_anchor()
         if a.deploy_verifier == "zisk":
             rv, verifier, kind, extra = self.deploy_zisk(anchor, ahash, aroot)
         else:
@@ -834,6 +893,7 @@ class Loop:
                             "--broadcast", "--unlocked", "--sender", self.poster], cwd=a.contracts_dir, env=env,
                            capture_output=True, text=True, timeout=600)
         (self.logs / "deploy.log").write_text(p.stdout + p.stderr)
+        self.prune_broadcast()
         if p.returncode != 0:
             raise RuntimeError("forge deploy failed: %s" % last_line(p.stderr or p.stdout))
         m_rv = re.search(r"^\s*RANGE_VERIFIER=(0x[0-9a-fA-F]{40})", p.stdout, re.M)
@@ -850,6 +910,7 @@ class Loop:
                "--chain-id", str(a.chain_id), "--poster", self.poster, "--sender", self.poster, "--kind", "zisk"]
         p = subprocess.run(cmd, env=dict(os.environ, TMPDIR=str(self.tmp)), capture_output=True, text=True, timeout=900)
         (self.logs / "deploy.log").write_text(p.stdout + p.stderr)
+        self.prune_broadcast()
         if p.returncode != 0:
             raise RuntimeError("deploy_zisk_verifier.sh failed: %s" % last_line(p.stderr or p.stdout))
         try:
@@ -962,9 +1023,30 @@ class Loop:
         if rp.startswith(root + os.sep):
             shutil.rmtree(rp, ignore_errors=True)
 
+    def prune_broadcast(self):
+        try:
+            for d in self.logs.iterdir():
+                if not (d.is_dir() and (d.name == "broadcast" or d.name.endswith(".broadcast"))):
+                    continue
+                runs = sorted((f for f in d.glob("*/*/run-*.json") if f.name != "run-latest.json"),
+                              key=lambda f: f.stat().st_mtime, reverse=True)
+                for f in runs[BROADCAST_KEEP_FILES:]:
+                    f.unlink()
+        except OSError:
+            pass
+
     def prune_store(self):
         keep = (self.terminal or 0) - 64
         base = self.chain_dir()
+        now = time.time()
+        try:
+            for f in (base / "work" / "remote").iterdir():
+                m = re.match(r"(?:block|fold|wrap)-(\d+)(?:-(\d+))?[.]", f.name)
+                end = int(m.group(2) or m.group(1)) if m else 0
+                if f.is_file() and ((m and end < keep) or now - f.stat().st_mtime > WORK_KEEP_S):
+                    f.unlink()
+        except OSError:
+            pass
         try:
             for d in (base / "jobs" / "block").iterdir():
                 if d.name.isdigit() and int(d.name) < keep:
@@ -1623,6 +1705,8 @@ class Loop:
     # ---- test mode: gaps allowed ----
     def retire_deployment(self):
         dep = self.live / "deployment.json"
+        if self.pub:
+            return
         if dep.exists():
             old = self.live / "old"
             old.mkdir(exist_ok=True)
@@ -1635,7 +1719,7 @@ class Loop:
         self.kill_job()
         self.job = None
         self.jump_info = {"reason": reason, "provenHead": self.proven_head, "settledTerminal": self.terminal,
-                          "oldContract": self.rv}
+                          "oldContract": self.pub.contract if self.pub else self.rv}
         self.pending = self.prefeed = None
         self.blocks.clear()
         self.attempts.clear()
@@ -1733,25 +1817,13 @@ class Loop:
         if not self.settle_ready(job):
             self.pending = job
             return
+        ab = None
         if self.ab:
-            ab = self.ab.get(job.f, job.t)
+            ab = self.airbender_ready(job)
             if ab is None:
-                self.ab.want(job.f, job.t)
-                self.pending = job
                 return
-            if ab["state"] == "failed":
-                self.ab.forget(job.f, job.t)
-                return self.fail_job(job, "settle", error="airbender leg: %s" % ab.get("error"))
-            if ab["state"] != "done":
-                if ab.get("readyAt") and time.time() - ab["readyAt"] > self.a.airbender_timeout_s:
-                    self.ab.forget(job.f, job.t)
-                    return self.fail_job(job, "settle", error="airbender leg: no range proof %d s after the range's last witness" % (
-                        self.a.airbender_timeout_s))
-                if not job.ab_waiting:
-                    job.ab_waiting = time.time()
-                    self.emit("settle", "waiting", job, waitingFor="airbender", airbenderState=ab["state"], airbenderJob=ab.get("jobId"))
-                self.pending = job
-                return
+        if self.pub:
+            return self.queue_public(job, ab)
         tags = self.wrap_tags(job)
         if self.settle_chain_id() != LOCAL_CHAIN_ID and (tags.get("real") is False or "fake" in str(tags.get("tool") or "")):
             return self.fail_job(job, "settle", error="refusing to settle a fake wrap (real=%s, tool=%s) on chain %d" % (
@@ -1822,6 +1894,76 @@ class Loop:
         self.store_settle_event(job, t0, ms, rc)
         self.finish_range(job, rc.get("transactionHash"), None, gas)
 
+    def airbender_ready(self, job):
+        """The Airbender leg's done record, or None after it queued, waited or failed the range."""
+        ab = self.ab.get(job.f, job.t)
+        if ab is None:
+            self.ab.want(job.f, job.t)
+            self.pending = job
+            return None
+        if ab["state"] == "failed":
+            self.ab.forget(job.f, job.t)
+            self.fail_job(job, "settle", error="airbender leg: %s" % ab.get("error"))
+            return None
+        if ab["state"] != "done":
+            if ab.get("readyAt") and time.time() - ab["readyAt"] > self.a.airbender_timeout_s:
+                self.ab.forget(job.f, job.t)
+                self.fail_job(job, "settle", error="airbender leg: no range proof %d s after the range's last witness" % (
+                    self.a.airbender_timeout_s))
+                return None
+            if not job.ab_waiting:
+                job.ab_waiting = time.time()
+                self.emit("settle", "waiting", job, waitingFor="airbender", airbenderState=ab["state"], airbenderJob=ab.get("jobId"))
+            self.pending = job
+            return None
+        return ab
+
+    # ---- test mode on a public chain ----
+    def queue_public(self, job, ab):
+        tags = self.wrap_tags(job)
+        if tags.get("real") is False or "fake" in str(tags.get("tool") or ""):
+            return self.fail_job(job, "settle", error="refusing to settle a fake wrap (real=%s, tool=%s) on chain %d" % (
+                tags.get("real"), tags.get("tool"), self.settle_chain_id()))
+        try:
+            cd = json.load(open(self.calldata_path(job)))
+            pv = str(cd["publicValues"]).lower()
+            if pv[2 + 2 * 92: 2 + 2 * 124] != self.blocks[job.t]["hash"][2:]:
+                raise RuntimeError("calldata terminal hash differs from the proven block %d" % job.t)
+            if pv != ab["publicValues"]:
+                raise RuntimeError("the Airbender range proof's public values differ from the ZisK range proof's")
+            f = settle_public.pv_fields(pv)
+            if (f["anchorNumber"], f["anchorHash"]) != (job.f - 1, str(self.terminal_hash).lower()):
+                raise RuntimeError("range anchor %d %s is not the local terminal %d %s" % (
+                    f["anchorNumber"], f["anchorHash"], job.f - 1, self.terminal_hash))
+            data = ethtx.submit_multi_calldata(ethtx.hexb(pv), [ethtx.hexb(settle_poster.proof_of(cd)), ethtx.hexb(ab["proof"])],
+                                               1 if cd["isAggregate"] else 0)
+        except Exception as ex:
+            return self.fail_job(job, "settle", error=str(ex))
+        legs = dict(airbenderJob=ab.get("jobId"), airbenderProveMs=ab.get("proveMs"), airbenderJobMs=ab.get("jobMs"),
+                    airbenderGpu=ab.get("gpu"), airbenderWaitMs=int(((job.ab_waiting and time.time() - job.ab_waiting) or 0) * 1000))
+        n = self.pub.post(self.epoch, {"name": job.name, "from": job.f, "to": job.t, "attempt": job.attempt, "pv": pv, "data": data,
+                                       "tags": dict(self.settle_tags(job), **legs), "store": job.store,
+                                       "ab": {"real": ab.get("real"), "readyToProofMs": ab.get("readyToProofMs"),
+                                              "uploadMs": ab.get("uploadMs"), "jobMs": ab.get("jobMs")}})
+        self.emit("settle", "queued", job, queued=n, **self.chain_fields())
+        self.emit_ab("range", "done", job.f, job.t, prover="airbender", real=ab.get("real"), totalMs=ab.get("readyToProofMs"),
+                     durations={"upload": ab.get("uploadMs"), "proof": ab.get("jobMs")}, blocks=job.t - job.f + 1)
+        self.terminal, self.terminal_hash, self.terminal_root = job.t, self.blocks[job.t]["hash"], f["terminalStateRoot"]
+        self.finish_range(job, None, None)
+
+    def public_done(self, it, res):
+        """Worker thread: a queued range was accepted on the public chain."""
+        self.emit_ab("settle", "done", it["from"], it["to"], txHash=res["txHash"], settleGas=res.get("gasUsed"),
+                     terminalHash=res.get("terminalHash"), prover="airbender", real=it["ab"].get("real"),
+                     explorerUrl=res.get("explorerUrl"), chain=self.pub.name, chainId=self.pub.chain_id, threshold=2)
+        e = {"event": "job", "kind": "settle", "result": "done", "chainId": self.a.chain_id, "from": it["from"], "to": it["to"],
+             "backend": self.a.backend, "endedAt": iso(), "txHash": res["txHash"], "settleChainId": self.pub.chain_id}
+        try:
+            with open(Path(it["store"]) / "events.jsonl", "a") as f:
+                f.write(json.dumps(e, separators=(",", ":")) + "\n")
+        except OSError:
+            pass
+
     def settle_two(self, job, cd, zisk_proof, ab):
         """submitRange(publicValues, [ZisK wrap, Airbender wrap], mask) on GnosisRangeVerifierMulti."""
         pv = str(cd["publicValues"]).lower()
@@ -1878,7 +2020,8 @@ class Loop:
         self.retry_at.pop(("range", job.f), None)
 
     def chain_fields(self):
-        return {"chain": self.a.settle_chain, "chainId": self.settle_chain_id(), "contract": self.rv}
+        return {"chain": self.a.settle_chain, "chainId": self.settle_chain_id(),
+                "contract": self.pub.contract if self.pub else self.rv}
 
     def settle_tags(self, job):
         tags = self.wrap_tags(job)
@@ -1944,7 +2087,7 @@ class Loop:
             self.retire_deployment()
         threading.Thread(target=self.head_poller, daemon=True).start()
         threading.Thread(target=self.heartbeat, daemon=True).start()
-        deployed = False
+        deployed, retry_s = False, 3
         while not self.stop and not deployed:
             try:
                 self.ensure_deployment()
@@ -1957,7 +2100,8 @@ class Loop:
             except Exception as ex:
                 self.last_error = str(ex)
                 self.anvil_ok = "anvil" not in str(ex)
-                self.sleep(3)
+                self.sleep(retry_s)
+                retry_s = min(retry_s * 2, 60)
         if self.stop:
             return self.shutdown()
         self.state = "proving"
@@ -2013,6 +2157,7 @@ class Loop:
             for n in [n for n in self.blocks if n <= self.terminal]:
                 del self.blocks[n]
         self.prune_store()
+        self.prune_broadcast()
         now = time.time()
         try:
             for f in (self.chain_dir() / "work").iterdir():
@@ -2048,6 +2193,8 @@ class Loop:
 
     def shutdown(self):
         self.kill_job()
+        if self.pub:
+            self.pub.stop()
         self.loop_event("stopped", message="signal")
         try:
             self.write_status()
@@ -2197,6 +2344,8 @@ def parse_args(argv):
                    help="anvil (local, unlocked cast) or an entry of rollup/live/settlement_chains.json, e.g. sepolia")
     p.add_argument("--settle-rpc", default="", help="override of the chain entry's RPC")
     p.add_argument("--settle-contract", default="", help="GnosisRangeVerifier from deploy_settlement.sh")
+    p.add_argument("--settle-reuse", default="",
+                   help="test mode: JSON of the six reused 2 of 2 verifier contracts (default the chain entry's reuse2of2)")
     p.add_argument("--poster-key-file", default="", help="key file path; only settle_signer.py opens it")
     p.add_argument("--settle-max-fee-gwei", type=float, default=5.0, help="maxFeePerGas cap")
     p.add_argument("--settle-max-cost-eth", type=float, default=0.05, help="gas limit x max fee cap per tx")
@@ -2207,7 +2356,8 @@ def parse_args(argv):
     p.add_argument("--settle-receipt-timeout-s", type=int, default=180, help="wait per tx before a fee bump")
     p.add_argument("--settle-max-bumps", type=int, default=3)
     p.add_argument("--mode", choices=("strict", "test"), default="strict",
-                   help="test: start at the head, skip failures and jump to the head past --test-max-lag; local anvil only")
+                   help="test: start at the head, skip failures and jump to the head past --test-max-lag; on a --settle-chain "
+                        "a GnosisRangeVerifierMulti is deployed per anchor")
     p.add_argument("--test-max-lag", type=int, default=30, help="test mode: proven lag in blocks that triggers a jump")
     p.add_argument("--legs", choices=("zisk", TWO_LEGS), default="zisk",
                    help="zisk: settle ZisK range proofs; %s: 2 of 2, an Airbender range proof of the same range too" % TWO_LEGS)
@@ -2304,9 +2454,12 @@ def parse_args(argv):
         p.error("--range-size must be at least 1")
     if a.range_job and not a.prover_url:
         p.error("--range-job needs --backend zisk and --prover-url")
+    public_test = a.mode == "test" and a.settle_chain != "anvil"
     if a.legs == TWO_LEGS:
-        if not (a.range_job and a.witness_source == "dump" and a.settle_chain == "anvil" and a.deploy_verifier == "zisk"):
-            p.error("--legs %s needs --range-job, the dump witness source, --deploy-verifier zisk and the local anvil" % TWO_LEGS)
+        if not (a.range_job and a.witness_source == "dump"):
+            p.error("--legs %s needs --range-job and the dump witness source" % TWO_LEGS)
+        if not public_test and not (a.settle_chain == "anvil" and a.deploy_verifier == "zisk"):
+            p.error("--legs %s needs --deploy-verifier zisk and the local anvil, or --mode test with a --settle-chain" % TWO_LEGS)
         if not BYTES32.match(a.airbender_program_vk or ""):
             p.error("--legs %s needs --airbender-program-vk 0x<64 hex>" % TWO_LEGS)
         if not re.match(r"^(0x)?[0-9a-fA-F]{64}$", a.airbender_elf_sha256 or ""):
@@ -2316,13 +2469,13 @@ def parse_args(argv):
         if a.airbender_timeout_s < 1:
             p.error("--airbender-timeout-s must be positive")
     if a.mode == "test":
-        if a.settle_chain != "anvil":
-            p.error("--mode test settles only on the local anvil; refusing --settle-chain %s" % a.settle_chain)
-        if not is_loopback_host(urlparse(a.anvil_rpc).hostname or ""):
+        if a.settle_chain != "anvil" and a.legs != TWO_LEGS:
+            p.error("--mode test with --settle-chain %s needs --legs %s (a 2 of 2 Multi per anchor)" % (a.settle_chain, TWO_LEGS))
+        if a.settle_chain == "anvil" and not is_loopback_host(urlparse(a.anvil_rpc).hostname or ""):
             p.error("--mode test needs a loopback --anvil-rpc, got %s" % a.anvil_rpc)
         if a.test_max_lag < 1:
             p.error("--test-max-lag must be at least 1")
-    a.settle_chain_cfg = None
+    a.settle_chain_cfg = a.settle_reuse_map = None
     if a.settle_chain != "anvil":
         try:
             a.settle_chain_cfg = settle_signer.load_chain(a.settle_chain)
@@ -2333,17 +2486,27 @@ def parse_args(argv):
             p.error("--settle-chain %s needs --backend zisk (the real verifier rejects mock proofs)" % c)
         if a.deploy_verifier or a.verifier_address:
             p.error("--settle-chain %s takes --settle-contract, not --deploy-verifier or --verifier-address" % c)
-        if not re.match(r"^https?://", a.settle_rpc or a.settle_chain_cfg.get("rpc") or ""):
+        rpc = a.settle_rpc or a.settle_chain_cfg.get("rpc") or ""
+        if not re.match(r"^https?://", rpc):
             p.error("--settle-chain %s needs an http(s) RPC (--settle-rpc or the chain entry)" % c)
-        if not ADDRESS.match(a.settle_contract or ""):
+        if a.settle_chain_cfg["loopbackOnly"] and not is_loopback_host(urlparse(rpc).hostname or ""):
+            p.error("--settle-chain %s is local only; %s is not loopback" % (c, rpc))
+        if public_test:
+            if a.settle_contract:
+                p.error("--mode test deploys a GnosisRangeVerifierMulti per anchor; drop --settle-contract")
+            try:
+                a.settle_reuse_map = settle_public.load_reuse(a.settle_reuse, a.settle_chain_cfg)
+            except (OSError, ValueError) as ex:
+                p.error("--settle-reuse: %s" % ex)
+        elif not ADDRESS.match(a.settle_contract or ""):
             p.error("--settle-chain %s needs --settle-contract 0x<40 hex>" % c)
         if not (a.poster_key_file and os.path.isfile(a.poster_key_file)):
             p.error("--settle-chain %s needs --poster-key-file naming an existing file" % c)
         if a.settle_max_fee_gwei <= 0 or a.settle_max_cost_eth <= 0 or a.settle_min_balance_submits < 1 \
                 or a.settle_min_balance_eth < 0:
             p.error("--settle-max-fee-gwei, --settle-max-cost-eth and --settle-min-balance-submits must be positive")
-    elif a.settle_rpc or a.settle_contract or a.poster_key_file:
-        p.error("--settle-rpc, --settle-contract and --poster-key-file need a --settle-chain other than anvil")
+    elif a.settle_rpc or a.settle_contract or a.poster_key_file or a.settle_reuse:
+        p.error("--settle-rpc, --settle-contract, --settle-reuse and --poster-key-file need a --settle-chain other than anvil")
     return a
 
 

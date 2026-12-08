@@ -15,6 +15,7 @@ mod public_output;
 mod range;
 mod range_dir;
 mod service;
+mod shared_dir;
 mod vk;
 
 use guest::{Guest, GuestFiles};
@@ -301,6 +302,57 @@ enum Command {
         /// Job directories to keep in --out-dir; 0 keeps all
         #[arg(long, default_value_t = 16)]
         keep: usize,
+
+        /// Proving backend
+        #[arg(long, value_enum, default_value = "gpu")]
+        backend: ProverBackend,
+
+        /// Prover worker threads (default: every core)
+        #[arg(long)]
+        worker_threads: Option<usize>,
+    },
+
+    /// One resident prover for block and range inputs
+    ProveSharedDir {
+        /// The rollup guest program (path without .bin/.text) of range proofs
+        #[arg(long)]
+        range_guest: PathBuf,
+
+        /// Directory both kinds of input are renamed into
+        #[arg(long)]
+        in_dir: PathBuf,
+
+        /// <block>/proof.bin, <job>/ range artifacts, result.json and events.jsonl
+        #[arg(long)]
+        out_dir: PathBuf,
+
+        /// Verification key (from `vk`) of the block guest every block proof is checked against
+        #[arg(long)]
+        vk: PathBuf,
+
+        /// Most blocks a range may hold
+        #[arg(long, default_value_t = range::DEFAULT_MAX_BLOCKS)]
+        max_blocks: u64,
+
+        /// `airbender_l1_calldata`, run on each L1 artifact for calldata.hex
+        #[arg(long)]
+        calldata_bin: Option<PathBuf>,
+
+        /// GPU label in the events (the CUDA_VISIBLE_DEVICES the prover runs with)
+        #[arg(long, env = "CUDA_VISIBLE_DEVICES", default_value = "all")]
+        gpu_label: String,
+
+        /// Range job directories to keep in --out-dir; 0 keeps all
+        #[arg(long, default_value_t = 16)]
+        keep: usize,
+
+        /// Block directories to keep in --out-dir; 0 keeps all
+        #[arg(long, default_value_t = 0)]
+        keep_proofs: usize,
+
+        /// Unrolled recursion layers of block proofs; unset, the pipeline picks them by cost
+        #[arg(long)]
+        block_unrolled_layers: Option<usize>,
 
         /// Proving backend
         #[arg(long, value_enum, default_value = "gpu")]
@@ -1071,6 +1123,52 @@ async fn run() -> Result<()> {
                 poll: std::time::Duration::from_millis(100),
             };
             tokio::task::block_in_place(|| range_dir::run(config, files.clone(), &settings))?;
+        }
+
+        Some(Command::ProveSharedDir {
+            range_guest,
+            in_dir,
+            out_dir,
+            vk,
+            max_blocks,
+            calldata_bin,
+            gpu_label,
+            keep,
+            keep_proofs,
+            block_unrolled_layers,
+            backend,
+            worker_threads,
+        }) => {
+            if backend == ProverBackend::Gpu && !cfg!(feature = "gpu") {
+                bail!("this prover was built without the gpu feature: no GPU backend (--backend cpu)");
+            }
+            let block = guest_files(args.guest_bin.as_deref())?;
+            let range = guest_files(Some(&range_guest))?;
+            let range_unrolled_layers = match std::env::var(UNROLLED_LAYERS_VAR) {
+                Ok(v) => v.parse().map_err(|_| eyre!("{UNROLLED_LAYERS_VAR}={v} is not a number"))?,
+                Err(_) => 0,
+            };
+            let config = shared_dir::Config {
+                in_dir,
+                out_dir,
+                vk,
+                gpu: gpu_label,
+                max_blocks,
+                max_cycles: args.cycles,
+                calldata_bin,
+                keep,
+                keep_proofs,
+                poll: std::time::Duration::from_millis(100),
+                block_unrolled_layers,
+                range_unrolled_layers,
+            };
+            let settings = shared_dir::Settings {
+                backend,
+                cycles_bound: args.cycles.min(MAX_PROVABLE_CYCLES) as u32,
+                replay_threads: args.replay_threads,
+                worker_threads,
+            };
+            tokio::task::block_in_place(|| shared_dir::run(config, block, range, settings))?;
         }
 
         Some(Command::ProveDir {

@@ -2,6 +2,7 @@
 #include "prove_service.hpp"
 
 #include <fcntl.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -38,6 +39,7 @@
 #include "range_plan.hpp"
 #include "subprocess.hpp"
 #include "airbender_backend.hpp"
+#include "airbender_policy.hpp"
 #include "airbender_resident.hpp"
 #include "zisk_backend.hpp"
 #include "zisk_resident.hpp"
@@ -143,6 +145,7 @@ struct Job {
     std::vector<std::string> members;  // batch: the block jobs it replaced
     std::string merged_into;           // block job proved inside a batch
     std::string program_elf_sha;       // program jobs: the ELF the id covers
+    uint64_t disk_bytes = 0;           // finished standalone jobs; not persisted
 };
 
 json opt(const auto& o) { return o ? json(*o) : json(nullptr); }
@@ -276,6 +279,12 @@ struct Options {
     size_t batch_min = 1;      // adaptive: queued blocks before a batch starts
     GpuPoolOptions pool;  // lock_dir set: cards shared with other processes
     std::string stage_guest_elf = "auto";  // auto: with a real ZisK tool
+    AirbenderBlockPolicy ab_policy;
+    bool airbender_shared = false;  // one prove-shared-dir per card for both job kinds
+    size_t ab_block_retain = 200;   // finished airbender block jobs kept; 0 keeps all
+    size_t program_retain = 32;     // finished program (range proof) jobs kept
+    uint64_t orphan_age_s = 3600;   // failed jobs outside any range are removed after this; 0: keep
+    fs::path disk_path;             // usage reported in health; default: the jobs dir's parent
 };
 
 struct Outcome {
@@ -300,11 +309,15 @@ public:
     void stop();
     HttpResponse handle(const HttpRequest& r);
     const Options& options() const { return o_; }
-    // TTL drops and retention of range jobs.
+    // TTL drops and retention of range and standalone jobs.
     void housekeeping();
 
 private:
     fs::path dir(const std::string& id) const { return o_.jobs_dir / id; }
+    // Caller holds mu_: a job no live range still uses.
+    bool standalone(const std::string& id, const Job& j) const {
+        return !job_ranges_.contains(id) && (j.range.empty() || !ranges_.contains(j.range));
+    }
     struct Snapshot {
         uint64_t seq;
         std::string text;
@@ -365,6 +378,10 @@ private:
     BackendConfig backend_config(const Job& j, std::optional<int> gpu, const std::shared_ptr<ZiskResidentClient>& resident);
     void worker(const std::string& prover);
     std::optional<uint64_t> pick_locked(const std::string& prover);
+    // Airbender per-block jobs (no range): candidates, newest first pick, stale drop.
+    std::vector<AirbenderBlockCandidate> ab_candidates_locked() const;
+    std::optional<uint64_t> newest_block_locked() const;
+    void drop_stale_blocks_locked();
     bool range_all_put(const std::string& id) const;
     bool batch_min_ready(const Job& j) const;
     struct Batched {
@@ -516,6 +533,7 @@ private:
     std::map<std::string, std::chrono::steady_clock::time_point> stage_t0_;
     uint64_t next_seq_ = 1;
     std::atomic<bool> stopping_{false};
+    std::atomic<uint64_t> store_bytes_{0}, store_scan_ms_{0};
     std::vector<std::thread> workers_;
     std::map<std::string, Range> ranges_;
     std::map<std::string, std::set<std::string>> job_ranges_;
@@ -648,11 +666,13 @@ Result<void> Service::init() {
             j->state = "failed";
             j->error = "prover '" + j->prover + "' is not served after the restart";
             j->ended_at = iso_now();
+            j->ended_ms = now_ms();
             save(*j);
         } else if (j->state == "running") {
             j->state = "failed";
             j->error = "server restarted";
             j->ended_at = iso_now();
+            j->ended_ms = now_ms();
             save(*j);
         } else if (j->state == "done" && stale(*j)) {
             std::cerr << "z6m_prove_server: job " << name << " is stale (server keys changed)" << std::endl;
@@ -719,13 +739,19 @@ void Service::start_workers() {
                 if (g) rc.env.insert(rc.env.begin(), {"CUDA_VISIBLE_DEVICES=" + std::to_string(*g), "CUDA_DEVICE_ORDER=PCI_BUS_ID"});
                 const std::string tag = g ? "gpu" + std::to_string(*g) : "cpu";
                 const fs::path root = o_.jobs_dir / ".server" / name / tag;
-                if (!rc.airbender_guest.empty()) {
+                if (o_.airbender_shared) {
+                    auto res = std::make_shared<AirbenderResident>(airbender_shared_argv(rc, root / "in", root / "out", g ? std::to_string(*g) : ""),
+                                                                   rc.env, rc.airbender_idle, root / "in", root / "out", root / "resident.log");
+                    if (g && p.pool) res->set_lifecycle([pool = p.pool, c = *g, n = name] { pool->hold(c, n); }, [pool = p.pool, c = *g] { pool->unhold(c); });
+                    p.airbender_on[g.value_or(-1)] = res;
+                    p.airbender_range_on[g.value_or(-1)] = res;
+                } else if (!rc.airbender_guest.empty()) {
                     auto res = std::make_shared<AirbenderResident>(airbender_argv(rc, root / "in", root / "out", g ? std::to_string(*g) : ""),
                                                                    rc.env, rc.airbender_idle, root / "in", root / "out", root / "resident.log");
                     if (g && p.pool) res->set_lifecycle([pool = p.pool, c = *g, n = name] { pool->hold(c, n); }, [pool = p.pool, c = *g] { pool->unhold(c); });
                     p.airbender_on[g.value_or(-1)] = res;
                 }
-                if (!rc.airbender_range_guest.empty()) {
+                if (!o_.airbender_shared && !rc.airbender_range_guest.empty()) {
                     auto res = std::make_shared<AirbenderResident>(
                         airbender_range_argv(rc, root / "range-in", root / "range-out", g ? std::to_string(*g) : ""), rc.env, rc.airbender_idle,
                         root / "range-in", root / "range-out", root / "range-resident.log");
@@ -802,6 +828,7 @@ void Service::set_stage(const std::string& id, const std::string& stage) {
 
 // Caller holds mu_. Ready folds go before block proofs.
 std::optional<uint64_t> Service::pick_locked(const std::string& prover) {
+    if (prover == "airbender") drop_stale_blocks_locked();
     std::optional<uint64_t> pick, first_block;
     for (auto it = queue_.begin(); it != queue_.end() && !pick;) {
         Job& j = jobs_.at(it->second);
@@ -832,7 +859,36 @@ std::optional<uint64_t> Service::pick_locked(const std::string& prover) {
         else if (ready && !first_block) first_block = it->first;
         ++it;
     }
+    if (!pick && first_block && prover == "airbender" && o_.ab_policy.newest_first)
+        if (auto n = newest_block_locked()) return n;
     return pick ? pick : first_block;
+}
+
+std::vector<AirbenderBlockCandidate> Service::ab_candidates_locked() const {
+    std::vector<AirbenderBlockCandidate> c;
+    for (const auto& [seq, id] : queue_) {
+        const Job& j = jobs_.at(id);
+        if (j.prover == "airbender" && j.kind == "block" && j.range.empty() && j.inputs.empty())
+            c.push_back({seq, j.to, j.queued_at_ms});
+    }
+    return c;
+}
+
+std::optional<uint64_t> Service::newest_block_locked() const {
+    return airbender_newest(ab_candidates_locked());
+}
+
+void Service::drop_stale_blocks_locked() {
+    const auto cands = ab_candidates_locked();
+    for (const uint64_t seq : airbender_stale(cands, o_.ab_policy, now_ms())) {
+        Job& j = jobs_.at(queue_.at(seq));
+        j.state = "failed";
+        j.error = "skipped: stale per-block job (newer blocks waiting or queued too long)";
+        j.ended_at = iso_now();
+        j.ended_ms = now_ms();
+        save(j);
+        queue_.erase(seq);
+    }
 }
 
 bool Service::batch_min_ready(const Job& j) const {
@@ -1101,7 +1157,7 @@ Result<Outcome> Service::run_airbender_range(const Job& j, std::optional<int> gp
     if (j.program_elf_sha != p.range_elf_sha) return fail("the rollup guest program differs from the one this job was submitted for");
     const auto it = p.airbender_range_on.find(gpu.value_or(-1));
     if (it == p.airbender_range_on.end()) return fail("no airbender range prover on this card");
-    if (const auto b = p.airbender_on.find(gpu.value_or(-1)); b != p.airbender_on.end()) b->second->stop();
+    if (const auto b = p.airbender_on.find(gpu.value_or(-1)); b != p.airbender_on.end() && b->second != it->second) b->second->stop();
     const fs::path d = dir(j.id);
     set_stage(j.id, "prove");
     auto ev = it->second->run_job(j.id, d / "input.zin", p.cfg.airbender_timeout, [this] { return stopping(); });
@@ -1353,9 +1409,9 @@ Result<Outcome> Service::run_job(const Job& j, std::optional<int> gpu, const std
             if (auto f = frame_batch(j); !f) return std::unexpected(f.error());
         {
             const auto w0 = std::chrono::steady_clock::now();
-            ++exec_waiters_;
+            exec_waiters_ += 1;
             std::lock_guard lock(block_mu_);
-            --exec_waiters_;
+            exec_waiters_ -= 1;
             add_stage_ms(j.id, "executeWait",
                          static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                                    std::chrono::steady_clock::now() - w0)
@@ -1379,7 +1435,8 @@ Result<Outcome> Service::run_job(const Job& j, std::optional<int> gpu, const std
         auto be = make_backend(j.prover, cfg);
         if (!be) return std::unexpected(be.error());
         if (j.prover == "airbender")
-            if (const auto& on = provers_.at("airbender").airbender_range_on; on.contains(gpu.value_or(-1))) on.at(gpu.value_or(-1))->stop();
+            if (const auto& on = provers_.at("airbender").airbender_range_on; on.contains(gpu.value_or(-1)) && on.at(gpu.value_or(-1)) != cfg.airbender_resident)
+                on.at(gpu.value_or(-1))->stop();
         BlockInput li;
         li.block_number = j.to;
         li.slots_file = slots;
@@ -1459,6 +1516,21 @@ std::string Service::log_tail(const std::string& id) const {
     return text->size() > kLogTail ? text->substr(text->size() - kLogTail) : *text;
 }
 
+json fs_usage(const fs::path& p) {
+    struct statvfs sv {};
+    if (statvfs(p.c_str(), &sv) != 0) return nullptr;
+    const uint64_t total = uint64_t{sv.f_blocks} * sv.f_frsize;
+    return {{"totalBytes", total}, {"usedBytes", total - uint64_t{sv.f_bfree} * sv.f_frsize}, {"freeBytes", uint64_t{sv.f_bavail} * sv.f_frsize}};
+}
+
+uint64_t tree_bytes(const fs::path& d) {
+    uint64_t bytes = 0;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(d, ec), end; !ec && it != end; it.increment(ec))
+        if (it->is_regular_file(ec)) bytes += it->file_size(ec);
+    return bytes;
+}
+
 HttpResponse Service::health() {
     json gpus = json::array();
     const json& hw_gpus = hardware_.contains("gpus") && hardware_["gpus"].is_array() ? hardware_["gpus"] : json::array();
@@ -1498,7 +1570,7 @@ HttpResponse Service::health() {
         json range_pids = json::array();
         for (const auto& [card, r] : p.airbender_range_on)
             if (auto pid = r->pid()) {
-                pids.push_back(*pid);
+                if (std::find(pids.begin(), pids.end(), json(*pid)) == pids.end()) pids.push_back(*pid);
                 range_pids.push_back(*pid);
             }
         any_resident = any_resident || !pids.empty();
@@ -1515,6 +1587,8 @@ HttpResponse Service::health() {
                            {"rangeProofs", n == "airbender" ? json(!p.range_elf_sha.empty()) : json(true)},
                            {"rangeGuestSha256", p.range_elf_sha.empty() ? json(nullptr) : json(p.range_elf_sha)},
                            {"rangeResidentPids", range_pids},
+                           {"sharedResident", n == "airbender" && o_.airbender_shared},
+                           {"blockPolicy", n == "airbender" ? airbender_policy_json(o_.ab_policy) : json(nullptr)},
                            {"residentDisabled", disabled},
                            {"residentStartError", start_error.empty() ? json(nullptr) : json(start_error)},
                            {"gpuResident", !pids.empty()},
@@ -1524,7 +1598,12 @@ HttpResponse Service::health() {
         if (p.pool && pool.is_null()) pool = p.pool->stats();
     }
     const std::string detected = version_token(zisk_line_);
-    json h = {{"zisk", detected},
+    const fs::path usage_path = o_.disk_path.empty() ? fs::absolute(o_.jobs_dir).parent_path() : o_.disk_path;
+    json h = {{"disk",
+               {{"jobStoreBytes", store_bytes_.load()}, {"jobStoreScannedAtMs", store_scan_ms_.load()},
+                {"jobsDir", o_.jobs_dir.string()}, {"jobsFs", fs_usage(o_.jobs_dir)},
+                {"usagePath", usage_path.string()}, {"usageFs", fs_usage(usage_path)}}},
+              {"zisk", detected},
               {"ziskVersionLine", zisk_line_},
               {"expectedZiskVersion", expected_zisk_version(o_.base)},
               {"tool", tool_},
@@ -1553,7 +1632,8 @@ HttpResponse Service::health() {
                 {"verifyThreads", o_.range_verify_threads}, {"maxSize", kMaxRangeSize}, {"ranges", ranges},
                 {"maxBlocksPerProof", o_.max_blocks}, {"guestMaxBlocks", kGuestMaxBlocks},
                 {"batching", o_.batch_adaptive ? "adaptive" : "fixed"}, {"batchSteps", o_.batch_steps},
-                {"batchMin", o_.batch_min}}}};
+                {"batchMin", o_.batch_min}, {"programRetain", o_.program_retain}, {"blockRetain", o_.ab_block_retain},
+                {"orphanAgeS", o_.orphan_age_s}}}};
     const std::string want = expected_zisk_version(o_.base);
     if (provers_.contains("zisk") && normalize_version(detected) != normalize_version(want))
         h["warning"] = "detected ZisK " + detected + " differs from the expected " + want;
@@ -1570,6 +1650,7 @@ std::string Service::job_id(const std::string& kind, const json& params, const s
 
 void Service::requeue_locked(Job& j, std::optional<Upload> upload) {
     j.state = "queued";
+    j.disk_bytes = 0;
     j.error.clear();
     j.stage.clear();
     j.started_at.clear();
@@ -1878,6 +1959,10 @@ HttpResponse Service::get_result(const std::string& id) {
     m["hardwareId"] = hardware_id_;
     m["real"] = is_real_tool(j->tool);
     if (j->resident) m["resident"] = *j->resident;
+    if (j->prover == "airbender" && j->kind == "block")
+        if (auto a = load_artifact(*j); a && a->sidecars.contains("airbender.json"))
+            if (auto e = read_file(a->sidecars.at("airbender.json")))
+                if (auto ev = json::parse(*e, nullptr, false); ev.is_object()) m["airbenderEvent"] = ev;
     if (j->kind == "wrap") {
         auto cd = read_file(dir(id) / "calldata.json");
         auto c = cd ? json::parse(*cd, nullptr, false) : json();
@@ -2664,7 +2749,12 @@ HttpResponse Service::handle_range(const HttpRequest& r) {
 
 void Service::housekeeping() {
     const uint64_t now = now_ms();
-    std::vector<std::pair<std::string, std::vector<fs::path>>> sizing;
+    struct Sizing {
+        std::string id;
+        bool range;
+        std::vector<fs::path> dirs;
+    };
+    std::vector<Sizing> sizing;
     {
         FlushOnExit f{this};
         std::lock_guard lock(mu_);
@@ -2680,36 +2770,80 @@ void Service::housekeeping() {
                 std::vector<fs::path> dirs = {o_.jobs_dir / "ranges" / id};
                 for (const auto& j : range_jobs(r))
                     if (const auto jt = jobs_.find(j); jt != jobs_.end() && jt->second.range == id) dirs.push_back(dir(j));
-                sizing.emplace_back(id, std::move(dirs));
+                sizing.push_back({id, true, std::move(dirs)});
             }
         }
+        for (const auto& [id, j] : jobs_)
+            if ((j.state == "done" || j.state == "failed") && j.disk_bytes == 0 && standalone(id, j)) sizing.push_back({id, false, {dir(id)}});
     }
-    for (auto& [id, dirs] : sizing) {
+    for (auto& s : sizing) {
         uint64_t bytes = 0;
-        std::error_code ec;
-        for (const auto& d : dirs)
-            for (fs::recursive_directory_iterator it(d, ec), end; !ec && it != end; it.increment(ec))
-                if (it->is_regular_file(ec)) bytes += it->file_size(ec);
+        for (const auto& d : s.dirs) bytes += tree_bytes(d);
         std::lock_guard lock(mu_);
-        if (auto it = ranges_.find(id); it != ranges_.end()) it->second.disk_bytes = std::max<uint64_t>(bytes, 1);
+        if (s.range) {
+            if (auto it = ranges_.find(s.id); it != ranges_.end()) it->second.disk_bytes = std::max<uint64_t>(bytes, 1);
+        } else if (auto it = jobs_.find(s.id); it != jobs_.end()) {
+            it->second.disk_bytes = std::max<uint64_t>(bytes, 1);
+        }
     }
     std::vector<fs::path> doomed;
     {
         FlushOnExit f{this};
         std::lock_guard lock(mu_);
-        std::vector<const Range*> done;
+        auto ended_of = [&](const Job& j) {
+            if (j.ended_ms != 0) return j.ended_ms;
+            std::error_code ec;
+            const auto t = fs::last_write_time(dir(j.id), ec);
+            if (ec) return now;
+            const auto age = std::chrono::duration_cast<std::chrono::milliseconds>(fs::file_time_type::clock::now() - t).count();
+            return age <= 0 ? now : now - std::min<uint64_t>(now, static_cast<uint64_t>(age));
+        };
+        auto drop_job = [&](const std::string& id) {
+            jobs_.erase(id);
+            pending_.erase(id);
+            written_.erase(id);
+            cpu_verify_.erase(id);
+            doomed.push_back(dir(id));
+        };
+        std::vector<std::string> gone;
+        std::vector<std::pair<uint64_t, std::string>> programs, blocks;
+        for (const auto& [id, j] : jobs_) {
+            if ((j.state != "done" && j.state != "failed") || !standalone(id, j)) continue;
+            const uint64_t ended = ended_of(j);
+            if (j.state == "failed" && o_.orphan_age_s > 0 && now > ended + o_.orphan_age_s * 1000) gone.push_back(id);
+            else if (j.kind == "program") programs.emplace_back(ended, id);
+            else if (o_.ab_block_retain > 0 && j.prover == "airbender" && j.kind == "block" && j.range.empty()) blocks.emplace_back(ended, id);
+        }
+        for (auto* v : {&programs, &blocks}) {
+            std::sort(v->begin(), v->end(), std::greater<>());
+            const size_t keep = v == &programs ? o_.program_retain : o_.ab_block_retain;
+            for (size_t i = keep; i < v->size(); ++i) gone.push_back((*v)[i].second);
+        }
+        for (const auto& id : gone) drop_job(id);
+
+        struct Entry {
+            uint64_t ended, bytes;
+            bool range;
+            std::string id;
+        };
+        std::vector<Entry> all;
         for (const auto& [id, r] : ranges_)
-            if (finished(r)) done.push_back(&r);
-        std::sort(done.begin(), done.end(), [](const Range* a, const Range* b) { return a->ended_ms > b->ended_ms; });
-        size_t kept = 0;
+            if (finished(r)) all.push_back({r.ended_ms, r.disk_bytes, true, id});
+        for (const auto& [id, j] : jobs_)
+            if ((j.state == "done" || j.state == "failed") && standalone(id, j)) all.push_back({ended_of(j), j.disk_bytes, false, id});
+        std::sort(all.begin(), all.end(), [](const Entry& a, const Entry& b) { return a.ended > b.ended; });
+        size_t kept = 0, kept_ranges = 0;
         uint64_t bytes = 0;
         std::vector<std::string> drop;
-        for (const Range* r : done) {
-            if (kept < o_.range_retain && (kept == 0 || bytes + r->disk_bytes <= o_.range_retain_bytes)) {
+        for (const Entry& e : all) {
+            if ((!e.range || kept_ranges < o_.range_retain) && (kept == 0 || bytes + e.bytes <= o_.range_retain_bytes)) {
                 ++kept;
-                bytes += r->disk_bytes;
+                kept_ranges += e.range;
+                bytes += e.bytes;
+            } else if (e.range) {
+                drop.push_back(e.id);
             } else {
-                drop.push_back(r->id);
+                drop_job(e.id);
             }
         }
         for (const auto& rid : drop) {
@@ -2727,17 +2861,17 @@ void Service::housekeeping() {
                 }
                 const auto jt = jobs_.find(j);
                 if (jt == jobs_.end() || jt->second.range != rid || jt->second.state == "queued" || jt->second.state == "running") continue;
-                jobs_.erase(jt);
-                pending_.erase(j);
-                written_.erase(j);
-                cpu_verify_.erase(j);
-                doomed.push_back(dir(j));
+                drop_job(j);
             }
         }
     }
     for (const auto& d : doomed) {
         std::error_code ec;
         fs::remove_all(d, ec);
+    }
+    if (now >= store_scan_ms_.load() + 60000) {
+        store_bytes_ = tree_bytes(o_.jobs_dir);
+        store_scan_ms_ = now;
     }
 }
 
@@ -2791,11 +2925,18 @@ constexpr const char* kUsage =
     "                        --prover airbender: --airbender-bin PATH --airbender-guest PREFIX --airbender-vk FILE\n"
     "                         [--airbender-env NAME=VALUE]... [--airbender-idle-s N (60)] [--airbender-timeout-s N (900)]:\n"
     "                         block proofs only; a resident prove-dir per card; zisk flags below then apply to --prover zisk only\n"
+    "                         [--airbender-range-guest PREFIX [--airbender-calldata PATH] [--airbender-range-max-blocks N (20)]]:\n"
+    "                         range proofs as /v1/program jobs; [--airbender-shared]: with both guests, one prove-shared-dir per\n"
+    "                         card serves both kinds, range jobs first; per-block jobs: [--airbender-block-newest-first]\n"
+    "                         [--airbender-block-max-lag N (0: off)] [--airbender-block-max-age-s N (0: off)] drop stale ones\n"
+    "                         as failed 'skipped: ...'; [--airbender-block-retain N (200; 0: keep all)] finished per-block jobs\n"
+    "                        [--program-retain N (32)] finished program (range proof) jobs; [--orphan-age-s N (3600; 0: keep)]\n"
+    "                         failed jobs outside any range; [--disk-path DIR (the jobs dir's parent)] usage shown in /v1/health\n"
     "                        --guest-cmd PATH [--guest-arg ARG]... [--allow-fake-guest] [--guest-timeout SECONDS]\n"
     "                        --zisk-cli PATH --zisk-dev-cli PATH --zisk-host PATH --guest-elf PATH [--aggregation-toml PATH]\n"
     "                        (--keys-json FILE | --program-vk HEX --root-c HEX --recurser-vk HEX)\n"
     "                        [--proving-key DIR] [--proving-key-snark DIR] [--gpu] [--zisk-timeout-s N (3600)]\n"
-    "                        [--range-retain N (64)] [--range-retain-gb N (50)] [--range-client-ttl-s N (1800)]\n"
+    "                        [--range-retain N (64)] [--range-retain-gb N (50: whole job store)] [--range-client-ttl-s N (1800)]\n"
     "                        [--range-verify-threads N (2)]\n"
     "                        [--max-blocks-per-proof N (10, at most 64)] [--range-batching adaptive|fixed (adaptive)]\n"
     "                        [--range-batch-min N (1)]: adaptive waits for N consecutive queued blocks, or the range's tail\n"
@@ -2814,7 +2955,8 @@ int run_prove_server(const std::vector<std::string>& args, std::ostream& out, st
                                    "--gpu-mem-cmd", "--gpu-pool-poll-ms", "--stage-guest-elf", "--airbender-bin",
                                    "--airbender-guest", "--airbender-vk", "--airbender-idle-s", "--airbender-timeout-s",
                                    "--airbender-range-guest", "--airbender-calldata", "--airbender-range-max-blocks",
-                                   "--max-blocks-per-proof", "--range-batching", "--range-batch-steps", "--range-batch-min"};
+                                   "--airbender-block-max-lag", "--airbender-block-max-age-s", "--airbender-block-retain",
+                                   "--program-retain", "--orphan-age-s", "--disk-path", "--max-blocks-per-proof", "--range-batching", "--range-batch-steps", "--range-batch-min"};
         f.insert(std::begin(kBackendValueFlags), std::end(kBackendValueFlags));
         return f;
     }();
@@ -2830,7 +2972,7 @@ int run_prove_server(const std::vector<std::string>& args, std::ostream& out, st
         if (k == "--allow-fake-guest") fake = true;
         else if (k == "--prover" && i + 1 < args.size()) prover_args.push_back(args[++i]);
         else if (k == "--airbender-env" && i + 1 < args.size()) airbender_env.push_back(args[++i]);
-        else if (k == "--gpu") opt[k] = "1";
+        else if (k == "--gpu" || k == "--airbender-shared" || k == "--airbender-block-newest-first") opt[k] = "1";
         else if (kValueFlags.contains(k) && i + 1 < args.size()) {
             if (k == "--guest-arg") guest_args.push_back(args[++i]);
             else if (opt.contains(k)) return usage(k + " given twice");
@@ -2950,6 +3092,22 @@ int run_prove_server(const std::vector<std::string>& args, std::ostream& out, st
         else o.range_verify_threads = static_cast<unsigned>(v);
         opt.erase(flag);
     }
+    if (opt.contains("--program-retain")) {
+        uint64_t v = 0;
+        if (!parse_u64(opt["--program-retain"], v) || v == 0 || v > 100000) return usage("bad --program-retain");
+        o.program_retain = static_cast<size_t>(v);
+        opt.erase("--program-retain");
+    }
+    if (opt.contains("--orphan-age-s")) {
+        uint64_t v = 0;
+        if (!parse_u64(opt["--orphan-age-s"], v) || v > 86400ull * 365) return usage("bad --orphan-age-s");
+        o.orphan_age_s = v;
+        opt.erase("--orphan-age-s");
+    }
+    if (opt.contains("--disk-path")) {
+        o.disk_path = opt["--disk-path"];
+        opt.erase("--disk-path");
+    }
     if (opt.contains("--max-blocks-per-proof")) {
         uint64_t v = 0;
         if (!parse_u64(opt["--max-blocks-per-proof"], v) || v == 0 || v > kGuestMaxBlocks)
@@ -3013,7 +3171,22 @@ int run_prove_server(const std::vector<std::string>& args, std::ostream& out, st
             if (std::string(f) == "--airbender-idle-s") o.base.airbender_idle = std::chrono::seconds(static_cast<int64_t>(v));
             else o.base.airbender_timeout = std::chrono::seconds(static_cast<int64_t>(v));
         }
+        o.airbender_shared = opt.contains("--airbender-shared");
+        if (o.airbender_shared && (!opt.contains("--airbender-guest") || !opt.contains("--airbender-range-guest")))
+            return usage("--airbender-shared needs --airbender-guest, --airbender-vk and --airbender-range-guest");
+        o.ab_policy.newest_first = opt.contains("--airbender-block-newest-first");
+        for (const char* f : {"--airbender-block-max-lag", "--airbender-block-max-age-s", "--airbender-block-retain"}) {
+            if (!opt.contains(f)) continue;
+            uint64_t v = 0;
+            if (!parse_u64(opt[f], v) || v > 1000000) return usage(std::string("bad ") + f);
+            if (std::string(f) == "--airbender-block-max-lag") o.ab_policy.max_lag = v;
+            else if (std::string(f) == "--airbender-block-max-age-s") o.ab_policy.max_age_s = v;
+            else o.ab_block_retain = static_cast<size_t>(v);
+        }
     }
+    for (const char* f : {"--airbender-shared", "--airbender-block-newest-first", "--airbender-block-max-lag", "--airbender-block-max-age-s",
+                          "--airbender-block-retain"})
+        if (opt.contains(f) && !airbender_served) return usage(std::string(f) + " needs --prover airbender");
     if (opt.contains("--keys-json")) o.keys_json = opt["--keys-json"];
     if (const char* v = std::getenv("ZISK_VERSION"); v != nullptr && *v != '\0' && !opt.contains("--zisk-version") && o.base.zisk_version != v)
         err << "warning: env ZISK_VERSION=" << v << " ignored; keys.json says " << o.base.zisk_version << "\n";

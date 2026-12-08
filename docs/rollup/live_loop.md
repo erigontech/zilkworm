@@ -126,7 +126,14 @@ The default `--witness-source auto` picks `dump` when `<dump-dir>/index.jsonl` e
 
 ## Disk use is bounded on a timer
 
-Every 60 s with no job running: job dirs, proof entries and ranges more than 64 blocks below the terminal are pruned; files in the store `work/` older than 10 minutes are removed; the store `events.jsonl` is cut to its last 20 MB once it passes 40 MB; `<run>/logs/` keeps its newest 500 files; cached block records at or below the terminal are dropped. With 2000 unsettled blocks cached (settlement halted) block proving pauses with a `loop warning`.
+Every 60 s with no job running: job dirs, proof entries and ranges more than 64 blocks below the terminal are pruned; files in the store `work/` older than 10 minutes are removed; the store `events.jsonl` is cut to its last 20 MB once it passes 40 MB; `<run>/logs/` keeps its newest 500 files; cached block records at or below the terminal are dropped. The same pass removes downloaded proofs in `work/remote` more than 64 blocks below the terminal or older than a day, keeps the newest 20 forge broadcast records per deployment under `<run>/logs/`, and keeps the 50 newest retired deployments in `live/old`. A failed startup deploy retries with a pause that doubles from 3 s to 60 s. With 2000 unsettled blocks cached (settlement halted) block proving pauses with a `loop warning`.
+
+| Store | Rule | Where |
+|---|---|---|
+| Block feed `airbender_events.jsonl` | Cut to its last 20 MB once past 40 MB; the feed state keeps 2000 job ids | `airbender_block_feed.py` |
+| Settlement journal `live/settle_journal.json` | One record, overwritten | `settle_signer.py` |
+| Tracker proof copies (`gnoproofs`) | Files older than `retain_proof_files_days` (7) are deleted; block, proof, job time and closed incident rows older than `retain_detail_days` (30); aggregate, settlement and segment rows stay | `gnoproofs/indexer.py` |
+| Prove server job store | `proving_api.md`, "The job store is bounded" | `z6m_prove_server` |
 
 ## Settlement halts when a settled block is replaced
 
@@ -195,7 +202,7 @@ Event fields (version 1): `v`, `ts`, `stage`, `status`, `backend`. Range lines a
 | Block, range or settle failure, dropped range, halted settlement | The failure events are written as usual, then the same jump; nothing is retried |
 | After each jump | One `loop skipped` event: `from`, `to` (the blocks left without a proof, up to the new anchor), `blocks`, `reason`, `anchor`, `contract`, `oldContract`, `jumps`; `from` and `to` are absent when no block was left out |
 | Events and status | Every event carries `"mode": "test"`; `status.json` adds `mode`, `testMaxLag`, `jumps`, and `state` is `anchoring` while a new contract is deployed. Strict mode writes neither |
-| Settlement | Local anvil only: `--settle-chain` other than `anvil` and a non-loopback `--anvil-rpc` are refused |
+| Settlement | The local anvil (loopback `--anvil-rpc` only), or a public chain with two legs: the next section |
 | Server side | An abandoned range job is never deleted; the server drops it after `--range-client-ttl-s`, so run the server with a short TTL (60 s) in test mode |
 
 ## Two legs settle a range 2 of 2 (`--legs zisk,airbender`)
@@ -208,7 +215,41 @@ Event fields (version 1): `v`, `ts`, `stage`, `status`, `backend`. Range lines a
 | `--airbender-timeout-s` | 600 | Seconds after the range's last witness before a missing Airbender proof fails the range |
 | `--airbender-max-blocks` | 20 | Most blocks per Airbender range; `--range-size` must not exceed it |
 
-Two legs need `--range-job`, the dump witness source, `--deploy-verifier zisk` and the local anvil. The steps, events and failure rules are in `live_proving.md` step 11a.
+Two legs need `--range-job` and the dump witness source, and either `--deploy-verifier zisk` with the local anvil or test mode on a `--settle-chain` (next section). The steps, events and failure rules are in `live_proving.md` step 11a.
+
+## Test mode settles 2 of 2 on Sepolia (`--mode test --settle-chain sepolia`)
+
+Only a `GnosisRangeVerifierMulti` is deployed per anchor; the six verifier contracts are reused. Every transaction goes through `settle_signer.py`, which alone opens `--poster-key-file`. Allowed chains: 11155111 and 31337.
+
+| Flag or key | Value | Meaning |
+|---|---|---|
+| `--settle-chain` | `sepolia` | Entry of `rollup/live/settlement_chains.json`; `local` (31337) or `sepolia-rehearsal` with a loopback `--settle-rpc` for rehearsals |
+| `--settle-reuse` | default the entry's `reuse2of2` | JSON with `ziskVerifier`, `ziskAdapter`, `airbenderSetupData`, `airbenderRegistry`, `airbenderWrapVerifier`, `airbenderAdapter` |
+| `--poster-key-file` | path | Passed to the signer only |
+| `--settle-max-fee-gwei` | 0.05 | Gas price cap: base fee plus priority above it skips the range |
+| `--settle-max-cost-eth` | 0.05 | Gas limit x max fee cap per transaction |
+| `--settle-min-balance-eth` | 2 | No transaction below this balance |
+| `--settle-receipt-timeout-s`, `--settle-max-bumps` | 60, 3 | Wait per round; rounds before a tx counts as stuck |
+| `--settle-contract`, `--deploy-verifier` | refused | The loop deploys its own Multi |
+
+| Event | Loop does |
+|---|---|
+| Start | Reads the six reused contracts (code, ZisK `rootC` and adapter link, Airbender adapter link, setup data code hash against `contracts/airbender/setup.json`); the Airbender leg's `rootC` is the wrap verifier's code hash. Anchors at the head minus the settle depth and queues a Multi deploy |
+| Jump | Queues a Multi deploy at the new anchor; queued ranges of the old anchor are skipped as `abandoned`; a signer still waiting for an old-anchor tx is stopped |
+| Range proved by both legs | `settle queued`; the local terminal moves to the range end and proving goes on. A worker thread posts ranges in order and writes `settle done` (`txHash`, `explorerUrl`, `verifiedLegs`, `contract`) |
+| Range anchor is not the contract terminal (after a skip or a failed post) | The worker deploys a Multi at the range's anchor (from its public values), reason `continuity`, then posts |
+| Gas price over the cap | `settle skipped`, reason `skipped: gas price X > cap Y`; no transaction; the next range redeploys for continuity |
+| Balance under the floor | `settle skipped`, reason `skipped: low balance ...`; posting resumes after a refill; proving goes on |
+| Tx not mined in a round | The same signed tx is sent again; a replacement at the same nonce only if the bumped fee stays under both caps |
+| Pending tx for other calldata, or an RPC error | Nonce re-read from the chain (`nonce re-synced` warning), then up to three retries |
+| Deploy | `loop deployed` with `contract`, `txHash`, `explorerAddress`, `reason`; `deployment.json` is the current Multi, the replaced one moves to `live/old/` with `retiredAt` |
+
+`status.json` adds `publicSettle`: `contract`, `contractUrl`, `deployReason`, `state` (`idle`, `deploying`, `posting`, `gas_price`, `cost_cap`, `low_balance`, `error`), `reason`, `queued`, `deploys`, `posted`, `skipped`, `gasPriceWei`, `maxFeeWei`, `balanceWei`, `minBalanceWei`, `nonce`. The tracker scans the `RangeVerified` logs of the current Multi and of those retired in the last two hours (`deployment.json`, `live/old/`); the proving page shows the strip "Settles 2 of 2 on Sepolia" and a settlement note per range.
+
+| Measured on anvil (Osaka) | Gas |
+|---|---:|
+| `GnosisRangeVerifierMulti` deploy | 1,030,542 |
+| 2 of 2 `submitRange`, range 49672610..49672619 | 3,695,605 (Sepolia: 4,625,304) |
 
 ## Behind means the lag is large or growing
 

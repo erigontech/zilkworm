@@ -10,6 +10,7 @@ SELECTORS = {
     "chainId()": "9a8a0592", "poster()": "80959721", "verifier()": "2b7ac3f3", "proofSystem()": "020e2489",
     "programVK()": "412623b9", "rootC()": "d118bcb6", "recurserVK()": "a6ebe518",
     SUBMIT_SIG: "b0a95b82", SUBMIT_MULTI_SIG: "3993736a", "threshold()": "42cde4e8", "legCount()": "39462f5f",
+    "getRootCVadcopFinal()": "57e0f8ea", "zisk()": "98438279", "wrapVerifier()": "e0de0114", "leg(uint256)": "2677d2f7",
     "InvalidProof()": "09bde339", "BadProofLength()": "c82db074", "BadMockProof()": "aec15111",
     "AnchorMismatch()": "53be431d", "ChainIdMismatch()": "a179f8c9", "NotAscending()": "4781fe9b",
     "NotPoster()": "1dba048e", "BadLength()": "5aed9cff", "BadSchema()": "df9fc833", "NonZeroPadding()": "b6c52eba",

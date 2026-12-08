@@ -303,7 +303,7 @@ The range job moves the range's schedule onto the server: the client opens a ran
 |---|---|
 | Fold order | Binary counter over the block proofs (`range_plan.hpp`): a fold is made when two adjacent results of the same level exist; at the end the leftovers fold left to right. Ten one-block proofs: `0-1, 2-3, 0-3, 4-5, 6-7, 4-7, 0-7, 8-9, 0-9` (offsets). Proofs `[0]`, `[1-9]`: `0-9`. One proof of 10: no fold. A fold only runs over proofs that cannot change shape (their jobs are running or done, with no queued block before them), and the closing folds wait until every block of the range is in a proof. `a` is always the earlier range, whatever order the block proofs finish in. A fold needs only `a.terminal == b.anchor` (public values), so proofs of any K fold |
 | Batching | When a card is taken for a queued block of a range, the server joins the queued block jobs of that range around it into one block proof (see the batching table below); other ranges' blocks and running or done blocks are never joined |
-| Scheduling | A ready fold or wrap runs before the next block proof. With two cards, block proofs run in parallel and folds go to whichever card is free. A pre-execute thread runs the block executor for queued range blocks while the GPU proves, and steps aside while a worker waits to execute its own block |
+| Scheduling | A ready fold or wrap runs before the next block proof. With two cards, block proofs run in parallel and folds go to whichever card is free. A pre-execute thread runs the block executor for queued range blocks while the GPU proves, and steps aside while a worker, ZisK or Airbender, waits to execute its own block |
 | Checks | Each done block proof's publics must describe its blocks (anchor the parent of the first, terminal the last) with the last block's `X-Block-Hash`; the driver also checks the publics equal the fold of its own emulator streams. Each block proof and fold is verified on a CPU thread; only a failed check stops the range (`verify of ... failed`) |
 | Reorg | A PUT with a new hash for block `n` replaces its block proof (a batch is dropped and its other blocks are proved again), clears every fold over `n` and the wrap, and cancels those jobs if still queued. A done fold of the old chain stays on disk, so returning to the old hash reuses it. A new hash also revives a failed range |
 | Restart | Ranges (with their batches and fold jobs) are saved under `<jobs-dir>/ranges/<id>/range.json`; finished block proofs survive, and jobs stopped by the restart run again |
@@ -418,19 +418,43 @@ With `--airbender-range-guest`, `POST /v1/program?prover=airbender&elfSha256=<sh
 | Behavior | Detail |
 |---|---|
 | Input check | `elfSha256` must equal the range guest's; the body must start with `MFBD` (1 to max blocks) or `EEZ1`; otherwise 400 |
-| Card | A range job stops the card's block resident first, and a block job stops the range resident |
+| Card | A range job stops the card's block resident first, and a block job stops the range resident; with `--airbender-shared` one resident serves both |
 | Result | `program.json`: `programVk` (the wrap's `auxInput`), `publicInput`, `publicValues` (256 bytes), `publicValuesKeccak`, `proofBytes` (wrap verifier calldata), `blocks`, `cycles`, `proveMs`, `timings` |
 | Proof | `GET /v1/jobs/{id}/proof` returns the calldata bytes |
 | Stage timers | `queue`, `gpuLock`, `start` (setup, first job only), `execute`, `base`, `recursion`, `compression`, `l1Wrap`, `calldata` |
 | Program key | The range commands default `RECURSION_UNROLLED_LAYERS` to 0, so every range wraps to one `auxInput` |
 | Health | The prover lists `rangeProofs`, `rangeGuestSha256` and `rangeResidentPids` |
 
+## One shared Airbender resident serves range and block proofs
+
+With `--airbender-shared` (needs `--airbender-guest`, `--airbender-vk` and `--airbender-range-guest`) each held card runs one `z6m_prover_airbender prove-shared-dir`. It loads both guest programs into one prover: one GPU arena, one host trace pool, the recursion programs once. The job API is unchanged; the server decides the order, the resident proves what it is given.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--airbender-shared` | off | One resident per card for both job kinds; switching kinds costs no setup |
+| `--airbender-block-newest-first` | off | Among queued block jobs, the highest block runs next |
+| `--airbender-block-max-lag N` | 0 (off) | A queued block job more than N blocks below the newest queued one is skipped |
+| `--airbender-block-max-age-s N` | 0 (off) | A block job queued longer than N seconds is skipped |
+| `--airbender-block-retain N` | 200 (0: all) | Keep the newest N finished Airbender block jobs, skipped ones included; older ones are deleted |
+
+| Behavior | Detail |
+|---|---|
+| Priority | A ready range job always runs before any block job; block jobs fill the gaps |
+| Range latency | At most one running block proof ahead of it: about 5 s (preflight, prove, verify), bounded by `--airbender-timeout-s` |
+| Skipped | Applies to `--prover airbender` block jobs; the job fails with an error starting `skipped:` |
+| Program keys | Range proofs keep `RECURSION_UNROLLED_LAYERS` (default 0) and wrap for L1; block proofs keep the automatic unrolled depth and stop at `RecursionUnified` |
+| Result | `result.json` of an Airbender block job adds `airbenderEvent`, the prover's event line |
+| Health | The prover adds `sharedResident` and `blockPolicy` (`newestFirst`, `maxLagBlocks`, `maxAgeS`) |
+| Build | `prove-shared-dir` needs the pipeline patched by `cargo_44g.sh`; a plain build refuses to start it |
+
+`rollup/live/airbender_block_feed.py` posts each new witness of the node's dump as a `/v1/block?prover=airbender` job and writes `airbender_events.jsonl` (`proof`, `skipped`, `failed`) for the tracker.
+
 ## The server takes the backend's flags
 
 ```
 z6m_prove_server --jobs-dir DIR [--listen 127.0.0.1:8080] [--prover NAME]... [--max-body-mib 512] [--zisk-version V]
   [--gpu-pool LOCK_DIR [--gpus 0,1] [--gpu-free-mib 2000] [--gpu-mem-cmd 'CMD {gpu}'] [--gpu-pool-poll-ms 3000]]
-  [--range-retain 64] [--range-retain-gb 50] [--range-client-ttl-s 1800] [--range-verify-threads 2]
+  [--range-retain 64] [--range-retain-gb 50] [--program-retain 32] [--orphan-age-s 3600] [--disk-path DIR] [--range-client-ttl-s 1800] [--range-verify-threads 2]
   [--max-blocks-per-proof 10] [--range-batching adaptive|fixed] [--range-batch-steps 0] [--range-batch-min 1]
   [--stage-guest-elf auto|on|off] [--zisk-resident PATH] [--zisk-resident-idle-s N]
   --guest-cmd PATH [--guest-arg ARG]... [--allow-fake-guest] [--guest-timeout SECONDS]
@@ -447,7 +471,10 @@ z6m_prove_server --jobs-dir DIR [--listen 127.0.0.1:8080] [--prover NAME]... [--
 | `--gpu-pool DIR` | off | Absolute lock directory, created if missing; turns on `--gpu`. See GPU scheduling |
 | `--gpus LIST` | env `GPU_ORDER`, else `0,1` with a pool | Pool cards in preference order; without a pool, needs `--gpu` |
 | `--gpu-free-mib`, `--gpu-mem-cmd`, `--gpu-pool-poll-ms` | 2000, `nvidia-smi ... -i {gpu}`, 3000 | Pool only: free below this many MiB in use, the command that prints them (`{gpu}` replaced, first number read; a failed check counts as busy), retry interval |
-| `--range-retain`, `--range-retain-gb` | 64, 50 | Finished range jobs kept, newest first; the newest is always kept. Older ones are deleted with the jobs they created |
+| `--range-retain`, `--range-retain-gb` | 64, 50 | Finished range jobs kept, newest first; the newest is always kept. Older ones are deleted with the jobs they created. The GB cap counts the whole job store: ranges, standalone program, block and failed jobs together, newest kept |
+| `--program-retain N` | 32 | Finished program jobs (Airbender range proofs, about 30 MB each) kept, newest first |
+| `--orphan-age-s N` | 3600 (0: keep) | A failed job outside every range (failed, stale keys, unreadable `meta.json`) is deleted this long after it ended; queued and running jobs never are |
+| `--disk-path DIR` | the jobs dir's parent | Directory whose filesystem `/v1/health` reports as `usageFs` |
 | `--range-client-ttl-s` | 1800 | An unfinished range job whose client sent nothing for this long is dropped; its queued jobs are cancelled |
 | `--range-verify-threads` | 2 | CPU threads that verify a range job's block proofs and folds |
 | `--max-blocks-per-proof` | 10 | Most blocks in one block proof, for `/v1/block?first=` and for range batches; 1 to 64 (the guest's `kRollupMaxBlocks`). K = 64 measured at 132 s on one card (`MB/logs/S2/CURVE.md`) |
@@ -470,3 +497,15 @@ z6m_prove_server --jobs-dir DIR [--listen 127.0.0.1:8080] [--prover NAME]... [--
 | 128 + signal | Stopped by SIGINT (130), SIGTERM (143) or SIGHUP (129) |
 | 1 | Runtime error |
 | 2 | Usage or configuration |
+
+## The job store is bounded by count, age and bytes
+
+| Job kind | Rule | Flag (default) |
+|---|---|---|
+| Range jobs and the jobs they created | Newest finished ranges | `--range-retain` (64) |
+| Program jobs (Airbender range proofs) | Newest finished | `--program-retain` (32) |
+| Airbender block jobs, done or `skipped: ...` | Newest finished | `--airbender-block-retain` (200) |
+| Failed, stale-key or unreadable jobs outside a range | Age since they ended | `--orphan-age-s` (3600) |
+| Every kind together | Newest kept until the store holds this many bytes | `--range-retain-gb` (50) |
+
+Housekeeping runs every second. `GET /v1/health` reports `disk`: `jobStoreBytes` (rescanned every 60 s), `jobsFs` (total, used and free bytes of the filesystem holding the store) and `usageFs` (the same for `--disk-path`).

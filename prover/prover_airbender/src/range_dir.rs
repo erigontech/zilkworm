@@ -11,7 +11,7 @@ use crate::format_timestamp;
 use crate::guest::{Guest, GuestFiles};
 use crate::range::{self, RangeProveSettings, RangeStatement};
 use eyre::{bail, eyre, Result};
-use prover_pipeline::ProgramProver;
+use prover_pipeline::ProofArtifact;
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -22,6 +22,9 @@ use std::time::{Duration, Instant, SystemTime};
 use tracing::{info, warn};
 
 pub const PROVER_NAME: &str = "zilkworm-airbender";
+
+/// Proves the guest's input words to the L1 wrap.
+pub(crate) type ProveFn<'a> = dyn FnMut(Vec<u32>) -> Result<ProofArtifact, String> + 'a;
 
 /// Set by SIGTERM/SIGINT: finish the current job, flush its event, exit.
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -71,7 +74,7 @@ pub fn run(config: Config, files: GuestFiles, settings: &RangeProveSettings<'_>)
             std::thread::sleep(config.poll);
             continue;
         };
-        let mut event = prove_one(&config, &files, &mut prover, &job, &path);
+        let mut event = prove_one(&config, &files, &mut |oracle| prover.prove_words(0, oracle), &job, &path);
         if let Some(ms) = setup_ms.take() {
             event["setupMs"] = json!(ms);
         }
@@ -85,7 +88,8 @@ pub fn run(config: Config, files: GuestFiles, settings: &RangeProveSettings<'_>)
     Ok(())
 }
 
-fn prove_one(config: &Config, files: &GuestFiles, prover: &mut ProgramProver, job: &str, path: &Path) -> Value {
+/// Proves `<job>.range` with `prove` (base layer to the L1 wrap) and returns its event.
+pub(crate) fn prove_one(config: &Config, files: &GuestFiles, prove: &mut ProveFn<'_>, job: &str, path: &Path) -> Value {
     let mut event = json!({
         "prover": PROVER_NAME,
         "event": "failed",
@@ -104,7 +108,7 @@ fn prove_one(config: &Config, files: &GuestFiles, prover: &mut ProgramProver, jo
         .map_or(0, |d| d.as_millis() as u64);
     event["timings"]["queueMs"] = json!(queue_ms);
     let started = Instant::now();
-    match prove_job(config, files, prover, job, path, &mut event) {
+    match prove_job(config, files, prove, job, path, &mut event) {
         Ok(()) => event["event"] = json!("proof"),
         Err(err) => {
             warn!("range job {job} failed: {err:#}");
@@ -118,7 +122,7 @@ fn prove_one(config: &Config, files: &GuestFiles, prover: &mut ProgramProver, jo
 fn prove_job(
     config: &Config,
     files: &GuestFiles,
-    prover: &mut ProgramProver,
+    prove: &mut ProveFn<'_>,
     job: &str,
     path: &Path,
     event: &mut Value,
@@ -136,8 +140,7 @@ fn prove_job(
             Ok((st, t.elapsed().as_millis() as u64))
         });
         let t = Instant::now();
-        let proved = prover
-            .prove_words(0, oracle)
+        let proved = prove(oracle)
             .map(|a| (a, t.elapsed().as_millis() as u64))
             .map_err(|e| eyre!("prove: {e}"));
         let statement = exec.join().unwrap_or_else(|_| Err(eyre!("the simulator thread panicked")));
@@ -181,7 +184,7 @@ fn prove_job(
 }
 
 /// Waiting `<job>.range` inputs, oldest first.
-fn pending_inputs(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
+pub(crate) fn pending_inputs(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
     let mut inputs: Vec<(SystemTime, String, PathBuf)> = fs::read_dir(dir)?
         .filter_map(|entry| entry.ok().map(|e| e.path()))
         .filter(|path| path.extension().is_some_and(|e| e == "range"))
@@ -198,7 +201,7 @@ fn pending_inputs(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
     Ok(inputs.into_iter().map(|(_, job, path)| (job, path)).collect())
 }
 
-fn write_event(out_dir: &Path, job: Option<&str>, event: &Value) -> Result<()> {
+pub(crate) fn write_event(out_dir: &Path, job: Option<&str>, event: &Value) -> Result<()> {
     let line = serde_json::to_string(event)?;
     if let Some(job) = job {
         fs::create_dir_all(out_dir.join(job))?;
@@ -210,12 +213,13 @@ fn write_event(out_dir: &Path, job: Option<&str>, event: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Keeps the newest `keep` job directories, and `current`.
-fn prune(out_dir: &Path, keep: usize, current: &str) {
+/// Keeps the newest `keep` job directories, and `current`; block directories (numbers) are not jobs.
+pub(crate) fn prune(out_dir: &Path, keep: usize, current: &str) {
     let Ok(entries) = fs::read_dir(out_dir) else { return };
     let mut dirs: Vec<(SystemTime, PathBuf)> = entries
         .filter_map(|e| e.ok())
         .filter(|e| e.path().is_dir() && e.file_name() != current)
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.parse::<u64>().is_err()))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
     dirs.sort();
@@ -256,9 +260,11 @@ mod tests {
             fs::create_dir_all(d.join(j)).unwrap();
             std::thread::sleep(Duration::from_millis(20));
         }
+        fs::create_dir_all(d.join("49673400")).unwrap();
         prune(&d, 2, "j1");
         assert!(d.join("j1").is_dir());
         assert!(d.join("j4").is_dir());
+        assert!(d.join("49673400").is_dir());
         assert!(!d.join("j2").exists() && !d.join("j3").exists());
         let _ = fs::remove_dir_all(&d);
     }

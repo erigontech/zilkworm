@@ -85,4 +85,15 @@ build_rollup/rollup/driver/z6m_rollup --chain gnosis --from <first> --to <last> 
 
 Every block from `<first>` to `<last>` must be in `<samples-dir>`. The output is `<store-dir>/<chain-id>/ranges/<first>-<last>/{calldata,anchor,tree}.json` and the event log `<store-dir>/events.jsonl`. A rerun skips finished jobs. The mock backend and the fake executor prove nothing; they exist for tests and development without a GPU. Real proving is `docs/rollup/live_proving.md`.
 
+## Sepolia live mode deploys a Multi per anchor
+
+| Item | Value |
+|---|---|
+| Loop flags | `--mode test --legs zisk,airbender --settle-chain sepolia --poster-key-file <path>` |
+| Reused contracts | `reuse2of2` of the `sepolia` entry in `rollup/live/settlement_chains.json` |
+| Deployed per anchor | `GnosisRangeVerifierMulti` only, on start, on each jump and after a skipped range |
+| Limits | Gas price 0.05 gwei, 0.05 ETH per tx, no tx below 2 ETH |
+| By hand | `deploy_settlement.sh --airbender-program <auxInput>` with `--zisk-verifier`, `--adapter`, `--airbender-setup`, `--airbender-registry`, `--airbender-wrap-verifier`, `--airbender-adapter` deploys the Multi alone |
+| Details | `docs/rollup/live_loop.md`, section on Sepolia |
+
 Design records and the GPU machine runbook: `docs/rollup/README.md`.

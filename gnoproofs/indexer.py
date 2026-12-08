@@ -22,6 +22,19 @@ RANGE_VERIFIED_MULTI_TOPIC = "0x60be8f266e0335c62521b62dec8d655fe4add5d6e6053f09
 RANGE_TOPICS = [[RANGE_VERIFIED_TOPIC, RANGE_VERIFIED_MULTI_TOPIC]]
 
 
+def settle_note(e):
+    if e.get("status") == "done":
+        if e.get("chainId") in (None, 31337):
+            return None
+        chain = "Sepolia" if e.get("chainId") == 11155111 else e.get("chain")
+        return "2 of 2 on %s" % chain if e.get("threshold") == 2 else "on %s" % chain
+    if e.get("status") == "queued":
+        return "queued for %s" % (e.get("chain") or "settlement")
+    if e.get("status") == "failed":
+        return "failed: %s" % (e.get("error") or "")[:200]
+    return (e.get("reason") or e.get("message") or "skipped")[:200]
+
+
 def range_log_fields(lg):
     """(data words, is_aggregate, proof system) of a single-leg or 2 of 2 RangeVerified log."""
     d = lg["data"][2:]
@@ -211,6 +224,9 @@ class Indexer:
             if col not in have:
                 db.execute(f"ALTER TABLE proof ADD COLUMN {col} {typ}")
         db.execute("UPDATE proof SET proof_prove_ms=proving_ms WHERE proof_prove_ms IS NULL AND proving_ms IS NOT NULL")
+        have = {r[1] for r in db.execute("PRAGMA table_info(aggregate)")}
+        if "settle_note" not in have:
+            db.execute("ALTER TABLE aggregate ADD COLUMN settle_note TEXT")
         have = {r[1] for r in db.execute("PRAGMA table_info(settlement)")}
         for col, typ in (("chain", "TEXT DEFAULT 'local'"), ("chain_id", "INTEGER DEFAULT 31337"), ("explorer_url", "TEXT"),
                          ("block_hash", "TEXT"), ("block_number_l1", "INTEGER")):
@@ -407,14 +423,18 @@ class Indexer:
                     upd["calldata_bytes"] = e.get("calldataBytes")
                 elif stage == "settle":
                     upd.update(tx_hash=e.get("txHash"), settle_gas=e.get("settleGas"),
-                               terminal_hash=(e.get("terminalHash") or "").lower() or None)
+                               terminal_hash=(e.get("terminalHash") or "").lower() or None, settle_note=settle_note(e))
                 elif stage == "range":
                     upd.update(status="done", durations=json.dumps(e.get("durations")), total_ms=e.get("totalMs"),
                                gas_used=e.get("gasUsed"), tx_count=e.get("txs"), steps_total=e.get("stepsTotal"),
                                proven_at=t, tx_hash=e.get("txHash"))
                     self.resolve(db, "type='range_failed' AND prover_id=? AND block_from=? AND block_to=?", (prover, f, to), t)
                     self.resolve(db, "type IN ('loop_warning','loop_retrying') AND prover_id=? AND opened_at<?", (prover, t), t)
-            elif status == "failed":
+            elif stage == "settle" and status in ("queued", "skipped"):
+                upd["settle_note"] = settle_note(e)
+            if stage == "settle" and status == "failed" and e.get("chainId") not in (None, 31337):
+                upd["settle_note"] = settle_note(e)
+            if status == "failed":
                 self.incident(db, f"range_failed:{prover}:{f}-{to}", "range_failed", prover, f, to,
                               f"{stage} failed, attempt {e.get('attempt')}: {e.get('error') or e.get('message') or ''}", t)
                 if stage == "range":
@@ -600,8 +620,9 @@ class Indexer:
 
     # settlement logs on the local anvil
     def read_anvil(self, db):
-        addr = ((self.state.get("deployment") or {}).get("rangeVerifier") or "").lower()
-        if not addr or not self.anvil:
+        dep = self.state.get("deployment") or {}
+        addr = (dep.get("rangeVerifier") or "").lower() if isinstance(dep.get("rangeVerifier"), str) else ""
+        if not addr or not self.anvil or dep.get("chainId", 31337) != 31337:
             return
         latest = hexint(rpc(self.anvil, "eth_blockNumber", []))
         with self.lock:
@@ -645,6 +666,38 @@ class Indexer:
                                 verifier=(dep.get("ziskVerifier") or {}).get("address") or c.get("verifier"),
                                 elf_sha256=dep.get("guestElfSha256") or c.get("elf_sha256"),
                                 anchor=dep.get("anchor") or c.get("anchor"), deployed_tx=(dep.get("rangeVerifier") or {}).get("txHash")))
+        return out + self.loop_contracts({c["address"] for c in out})
+
+    def loop_contracts(self, known, keep_s=7200):
+        """Current and recently retired public-chain Multi contracts."""
+        live = (self.settle_src or {}).get("live_dir")
+        chains = {ch["chain_id"]: ch for ch in self.cfg.get("settlement_chains", [])}
+        if not live or not chains:
+            return []
+        paths = [os.path.join(live, "deployment.json")]
+        try:
+            paths += sorted(os.path.join(live, "old", f) for f in os.listdir(os.path.join(live, "old")) if f.endswith(".json"))
+        except OSError:
+            pass
+        out, now = [], time.time()
+        for p in paths:
+            try:
+                d = json.load(open(p))
+            except (OSError, ValueError):
+                continue
+            ch = chains.get(d.get("chainId"))
+            addr = d.get("rangeVerifier")
+            if not ch or not isinstance(addr, str) or not d.get("deployTx") or addr.lower() in known:
+                continue
+            retired = ts(d["retiredAt"].replace("Z", ".000Z")) if d.get("retiredAt") else None
+            if retired and now - retired > keep_s:
+                continue
+            known.add(addr.lower())
+            out.append(dict(chain=ch["name"], chain_id=ch["chain_id"], rpc=ch["rpc"], explorer_tx=ch.get("explorer_tx"),
+                            explorer_address=ch.get("explorer_address"), address=addr.lower(),
+                            from_block=int(d.get("deployBlock") or 0), label="2 of 2 Multi (%s)" % (d.get("reason") or "loop"),
+                            verifier=d.get("verifier"), anchor=d.get("anchor"), deployed_tx=d.get("deployTx"),
+                            retired=retired is not None, deployed_at=d.get("deployedAt")))
         return out
 
     def read_settle_chains(self, db):
@@ -850,6 +903,29 @@ class Indexer:
             if r[0] not in keys:
                 self.resolve(db, "key=?", (r[0],), now)
 
+    def retention(self, db, now):
+        """Raw proof copies and per-block rows age out; aggregate, settlement and segment rows stay."""
+        if now - self.state.get("retention_at", 0) < 3600:
+            return
+        self.state["retention_at"] = now
+        files_s = self.cfg.get("retain_proof_files_days", 7) * 86400
+        detail_s = self.cfg.get("retain_detail_days", 30) * 86400
+        if files_s > 0:
+            for root, _, names in os.walk(self.proofs_dir):
+                for n in names:
+                    f = os.path.join(root, n)
+                    try:
+                        if now - os.stat(f).st_mtime > files_s:
+                            os.unlink(f)
+                    except OSError:
+                        pass
+        if detail_s > 0:
+            cut = now - detail_s
+            db.execute("DELETE FROM proof WHERE proven_at < ?", (cut,))
+            db.execute("DELETE FROM block WHERE fetched_at < ?", (cut,))
+            db.execute("DELETE FROM job_time WHERE block_number < coalesce((SELECT min(number) FROM block), 0)")
+            db.execute("DELETE FROM incident WHERE status!='open' AND resolved_at < ?", (cut,))
+
     def tick(self):
         t0 = time.time()
         db = connect(self.cfg["db"])
@@ -860,7 +936,8 @@ class Indexer:
                       ("store:" + s["prover"], lambda s=s: self.scan_store(db, s))]
         steps += [("blocks", lambda: self.fetch_blocks(db, t0)), ("anvil", lambda: self.read_anvil(db)),
                   ("sepolia", lambda: self.read_settle_chains(db)), ("segments", lambda: self.segments(db)),
-                  ("check", lambda: self.check(db, t0)), ("reorg", lambda: self.reorg_sweep(db, t0)), ("missed", lambda: self.missed(db, t0))]
+                  ("check", lambda: self.check(db, t0)), ("reorg", lambda: self.reorg_sweep(db, t0)), ("missed", lambda: self.missed(db, t0)),
+                  ("retention", lambda: self.retention(db, t0))]
         try:
             for name, fn in steps:
                 try:

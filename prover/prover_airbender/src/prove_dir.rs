@@ -9,7 +9,7 @@
 //! oldest are dropped with a `skipped` event.
 
 use crate::guest::Guest;
-use crate::prove::{self, BlockProver, ProverSettings};
+use crate::prove::{self, BlockProver, ProvedBlock, ProverSettings};
 use crate::vk::{self, VerificationKey};
 use crate::{block_number_from_filename, build_oracle, execute_block, format_timestamp};
 use crate::{proof_format, public_output};
@@ -42,7 +42,7 @@ pub struct Config {
 }
 
 /// A finished block on its way to the verifier thread, which writes every event.
-enum Job {
+pub(crate) enum Job {
     Proved {
         event: Value,
         block: u64,
@@ -68,28 +68,7 @@ pub fn run(config: Config, guest: Guest, settings: ProverSettings) -> Result<()>
         .name("prove-dir verifier".to_string())
         .spawn(move || {
             while let Ok(job) = job_rx.recv() {
-                let (mut event, block) = match job {
-                    Job::Done { event } => (event, None),
-                    Job::Proved { mut event, block, hash, proof } => {
-                        let started = Instant::now();
-                        let verdict = vk::verify_proof_file(&proof, &key).and_then(|output| {
-                            public_output::check(&hash, &output[..8].try_into().unwrap())
-                        });
-                        event["timings"]["verifyMs"] = json!(started.elapsed().as_millis() as u64);
-                        event["verified"] = json!(verdict.is_ok());
-                        if let Err(err) = verdict {
-                            event["error"] = json!(format!("verify: {err}"));
-                        }
-                        (event, Some(block))
-                    }
-                };
-                event["ts"] = json!(format_timestamp());
-                if let Err(err) = write_event(&out_dir, block, &event) {
-                    error!("writing the event failed: {err}");
-                }
-                if let Some(block) = block.filter(|_| keep_proofs > 0) {
-                    prune(&out_dir, keep_proofs, block);
-                }
+                finish(job, &key, &out_dir, keep_proofs);
             }
         })?;
 
@@ -125,7 +104,7 @@ pub fn run(config: Config, guest: Guest, settings: ProverSettings) -> Result<()>
                 fs::remove_file(&older_path)?;
             }
         }
-        let job = prove_one(&config, &guest, &settings, &mut prover, block, &path);
+        let job = prove_one(&config, &guest, settings.cycles_bound, &mut |oracle| prover.prove(oracle), block, &path);
         jobs.send(job).map_err(|_| eyre!("the verifier thread ended"))?;
         fs::remove_file(&path)?;
         if writer.is_finished() {
@@ -136,11 +115,36 @@ pub fn run(config: Config, guest: Guest, settings: ProverSettings) -> Result<()>
     writer.join().map_err(|_| eyre!("the verifier thread panicked"))
 }
 
-fn prove_one(
+/// Verifies a proved block against the key, then writes its event (and prunes old proofs).
+pub(crate) fn finish(job: Job, key: &VerificationKey, out_dir: &Path, keep_proofs: usize) {
+    let (mut event, block) = match job {
+        Job::Done { event } => (event, None),
+        Job::Proved { mut event, block, hash, proof } => {
+            let started = Instant::now();
+            let verdict = vk::verify_proof_file(&proof, key)
+                .and_then(|output| public_output::check(&hash, &output[..8].try_into().unwrap()));
+            event["timings"]["verifyMs"] = json!(started.elapsed().as_millis() as u64);
+            event["verified"] = json!(verdict.is_ok());
+            if let Err(err) = verdict {
+                event["error"] = json!(format!("verify: {err}"));
+            }
+            (event, Some(block))
+        }
+    };
+    event["ts"] = json!(format_timestamp());
+    if let Err(err) = write_event(out_dir, block, &event) {
+        error!("writing the event failed: {err}");
+    }
+    if let Some(block) = block.filter(|_| keep_proofs > 0) {
+        prune(out_dir, keep_proofs, block);
+    }
+}
+
+pub(crate) fn prove_one(
     config: &Config,
     guest: &Guest,
-    settings: &ProverSettings,
-    prover: &mut BlockProver,
+    cycles_bound: u32,
+    prove: &mut dyn FnMut(Vec<u32>) -> Result<ProvedBlock>,
     block: u64,
     path: &Path,
 ) -> Job {
@@ -159,16 +163,16 @@ fn prove_one(
     };
 
     let t = Instant::now();
-    let preflight = match execute_block(guest, path, block, settings.cycles_bound as usize, false, None) {
+    let preflight = match execute_block(guest, path, block, cycles_bound as usize, false, None) {
         Ok(log) => log,
         Err(err) => return fail(event, "preflight", err.to_string()),
     };
     event["timings"]["preflightMs"] = json!(t.elapsed().as_millis() as u64);
     event["cycles"] = json!(preflight.cycle_count);
-    if !preflight.succeeded || preflight.cycle_count >= settings.cycles_bound as u64 {
+    if !preflight.succeeded || preflight.cycle_count >= cycles_bound as u64 {
         let err = format!(
             "did not finish within {} cycles (final_pc=0x{:08x}, cycles={})",
-            settings.cycles_bound, preflight.final_pc, preflight.cycle_count
+            cycles_bound, preflight.final_pc, preflight.cycle_count
         );
         return fail(event, "preflight", err);
     }
@@ -178,7 +182,7 @@ fn prove_one(
     };
     event["hash"] = json!(hash.to_string());
 
-    let proved = match build_oracle(path, false).and_then(|oracle| prover.prove(oracle)) {
+    let proved = match build_oracle(path, false).and_then(|oracle| prove(oracle)) {
         Ok(proved) => proved,
         Err(err) => return fail(event, "prove", err.to_string()),
     };
@@ -221,7 +225,7 @@ fn base_event(config: &Config, block: u64, kind: &str) -> Value {
 }
 
 /// Waiting inputs, by block number.
-fn pending_inputs(dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
+pub(crate) fn pending_inputs(dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
     let mut inputs: Vec<(u64, PathBuf)> = fs::read_dir(dir)?
         .filter_map(|entry| entry.ok().map(|e| e.path()))
         .filter(|path| {

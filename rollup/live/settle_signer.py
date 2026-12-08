@@ -368,7 +368,7 @@ def fees(a, rpc):
             prio = int(rpc("eth_maxPriorityFeePerGas"), 16)
         except RpcError:
             prio = 10 ** 9
-    prio = min(prio, a.max_fee_wei)
+    prio = min(prio, max(0, a.max_fee_wei - base))
     if base + prio > a.max_fee_wei:
         raise Stop("fee_cap", "base fee %d + priority %d wei exceeds the cap %d wei" % (base, prio, a.max_fee_wei),
                    baseFee=base, priorityFee=prio, maxFeeCap=a.max_fee_wei)
@@ -485,7 +485,7 @@ def send(a):
     check_target(a, rpc, data, sender)
 
     j = load_journal(a.journal) if a.journal else None
-    prev_fees = None
+    prev_fees, replacing = None, None
     latest = int(rpc("eth_getTransactionCount", sender, "latest"), 16)
     pending = int(rpc("eth_getTransactionCount", sender, "pending"), 16)
     if j:
@@ -498,11 +498,13 @@ def send(a):
         if mined or latest > j["nonce"]:
             j = None
         elif j["dataHash"] != data_hash or j["to"] != to:
-            if latest != j["nonce"] or any(rpc("eth_getTransactionByHash", t["hash"]) for t in j["txs"]):
+            known = latest == j["nonce"] and any(rpc("eth_getTransactionByHash", t["hash"]) for t in j["txs"])
+            if latest != j["nonce"] or (known and not a.replace_pending):
                 raise Stop("pending_other", "journal holds pending tx %s for other calldata" % j["txs"][-1]["hash"])
             prev_fees = (j["txs"][-1]["maxFeePerGas"], j["txs"][-1]["priorityFeePerGas"])
+            replacing = j["txs"][-1]["hash"] if known else None
             j = None
-    if j is None and pending > latest:
+    if j is None and pending > latest and not (replacing and pending == latest + 1):
         raise Stop("pending_other", "wallet has %d pending tx not in the journal" % (pending - latest))
 
     if j is None:
@@ -510,6 +512,10 @@ def send(a):
         if prev_fees:
             max_fee = min(max(max_fee, prev_fees[0] * (100 + a.bump_pct) // 100 + 1), a.max_fee_wei)
             prio = min(max(prio, prev_fees[1] * (100 + a.bump_pct) // 100 + 1), max_fee)
+        if replacing and (max_fee * 100 < prev_fees[0] * 110 or prio * 100 < prev_fees[1] * 110
+                          or gas_limit * max_fee > a.max_cost_wei):
+            raise Stop("pending_other", "replacing pending tx %s would pass the caps; it stays pending" % replacing,
+                       txHash=replacing, maxFeePerGas=prev_fees[0])
     else:
         gas_limit, max_fee, prio = j["gasLimit"], j["txs"][-1]["maxFeePerGas"], j["txs"][-1]["priorityFeePerGas"]
         resume_guards(a, rpc, sender, gas_limit, max_fee)
@@ -521,11 +527,13 @@ def send(a):
              "gasLimit": gas_limit}
     else:
         broadcast(rpc, ethtx.hexb(j["txs"][-1]["raw"]), [t["hash"] for t in j["txs"]])
-    bumps = 0
+    bumps = rounds = 0
+    resign = not j["txs"]
     t_hash = time.time() if j["txs"] else None
     submit_ms = None
     while True:
-        if not j["txs"] or bumps:
+        if resign:
+            resign = False
             t0 = time.time()
             check_chain(rpc, a.chain_id)
             raw, h = sign_tx(key, a.rpc, a.chain_id, j["nonce"], prio, max_fee, gas_limit, to, data, sender)
@@ -542,17 +550,19 @@ def send(a):
                 return result(r, j, {"gasLimit": gas_limit, "maxFeePerGas": max_fee, "priorityFeePerGas": prio,
                                      "submitMs": submit_ms, "confirmMs": int((time.time() - t_hash) * 1000), "caps": caps})
             time.sleep(a.poll_s)
-        if bumps >= a.max_bumps:
+        if rounds >= a.max_bumps:
             raise Stop("stuck", "tx %s not mined after %d bumps" % (j["txs"][-1]["hash"], bumps), txHash=j["txs"][-1]["hash"],
                        bumps=bumps)
+        rounds += 1
         base_now = int(rpc("eth_getBlockByNumber", "latest", False)["baseFeePerGas"], 16)
         new_prio = prio * (100 + a.bump_pct) // 100 + 1
         new_max = min(max(max_fee * (100 + a.bump_pct) // 100 + 1, 2 * base_now + new_prio), a.max_fee_wei)
         new_prio = min(new_prio, new_max)
         if new_max * 100 < max_fee * 110 or new_prio * 100 < prio * 110 or gas_limit * new_max > a.max_cost_wei:
-            raise Stop("stuck", "tx %s not mined and a fee bump would pass the caps" % j["txs"][-1]["hash"],
-                       txHash=j["txs"][-1]["hash"], maxFeePerGas=max_fee, bumps=bumps)
-        max_fee, prio, bumps = new_max, new_prio, bumps + 1
+            # Bump would pass the caps: resend it.
+            broadcast(rpc, ethtx.hexb(j["txs"][-1]["raw"]), [t["hash"] for t in j["txs"]])
+            continue
+        max_fee, prio, bumps, resign = new_max, new_prio, bumps + 1, True
 
 
 def wei(s):
@@ -589,6 +599,8 @@ def parse(argv):
     s.add_argument("--poll-s", type=float, default=2)
     s.add_argument("--max-bumps", type=int, default=3)
     s.add_argument("--bump-pct", type=int, default=25)
+    s.add_argument("--replace-pending", action="store_true",
+                   help="replace the journal's pending tx for other calldata at its nonce, if the bump stays under the caps")
     a = p.parse_args(argv)
     if a.cmd == "send":
         if a.create and not a.contracts_dir:

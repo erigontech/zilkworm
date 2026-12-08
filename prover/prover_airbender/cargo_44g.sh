@@ -1,18 +1,17 @@
 #!/bin/bash
-# The supported build: cargo_44g.sh [cargo args]. Applies patches/airbender_*.patch to the pinned rev
-# and points the git dependencies at it for this build only.
+# Patched build: cargo_44g.sh [cargo args]; Z6M_CARGO_CMD=test runs tests.
 set -eo pipefail
 cd "$(dirname "$0")"
 rev=$(grep -o 'rev = "[0-9a-f]*"' Cargo.toml | head -1 | cut -d'"' -f2)
 # Outside every workspace: cargo would take a nested checkout for a member.
 src=${AIRBENDER_44G_SRC:-${XDG_CACHE_HOME:-$HOME/.cache}/z6m/airbender-44g-$rev}
-if [ ! -f "$src/.patched3-$rev" ]; then
+if [ ! -f "$src/.patched4-$rev" ]; then
   rm -rf "$src" && mkdir -p "$src" && git init -q "$src"
   git -C "$src" fetch -q --depth 1 https://github.com/matter-labs/zksync-airbender.git "$rev"
   git -C "$src" checkout -q FETCH_HEAD
   git -C "$src" apply "$PWD/patches/airbender_preset_44g.patch" "$PWD/patches/airbender_worker_stack.patch" \
-    "$PWD/patches/airbender_no_word_fusion.patch"
-  touch "$src/.patched3-$rev"
+    "$PWD/patches/airbender_no_word_fusion.patch" "$PWD/patches/airbender_shared_programs.patch"
+  touch "$src/.patched4-$rev"
 fi
 url=https://github.com/matter-labs/zksync-airbender
 cfg=()
@@ -24,4 +23,4 @@ done
 mkdir -p target && cp Cargo.lock target/Cargo.lock.keep
 trap 'cp target/Cargo.lock.keep Cargo.lock' EXIT
 # Read by option_env! in src/prove.rs: a plain cargo build refuses to prove.
-Z6M_AIRBENDER_PATCHED=1 cargo build --release "${cfg[@]}" "$@"
+Z6M_AIRBENDER_PATCHED=1 cargo "${Z6M_CARGO_CMD:-build}" --release "${cfg[@]}" "$@"

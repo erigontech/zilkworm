@@ -530,6 +530,196 @@ class SignerJournalTest(SignerBase):
         self.assertLessEqual(max(fees), 6 * GWEI)
 
 
+class ReplacePendingTest(SignerBase):
+    def other(self):
+        other = self.dir / "other.hex"
+        other.write_text("0x" + ethtx.submit_calldata(b"\x03" * 256, b"\x04" * 6752, True).hex())
+        return other
+
+    def test_known_pending_tx_is_replaced_at_its_nonce_under_the_cap(self):
+        j = str(self.dir / "j.json")
+        self.chain.mine = False
+        rc, out = self.sign("--journal", j, "--max-bumps", "0", "--priority-fee-wei", "1gwei")
+        self.assertEqual((rc, out["error"]), (6, "stuck"))
+        first = self.chain.sent[0][1]
+        self.chain.pending, self.chain.mine = 4, True
+        rc, out = self.sign("--journal", j, "--replace-pending", "--priority-fee-wei", "1gwei", data=self.other())
+        self.assertEqual(rc, 0, out)
+        new = self.chain.sent[-1][1]
+        self.assertEqual(tx_int(new, "nonce"), tx_int(first, "nonce"))
+        self.assertGreaterEqual(tx_int(new, "maxFeePerGas") * 100, tx_int(first, "maxFeePerGas") * 110)
+
+    def test_replacement_over_the_cap_waits(self):
+        j = str(self.dir / "j.json")
+        self.chain.mine = False
+        rc, out = self.sign("--journal", j, "--max-bumps", "0", "--priority-fee-wei", "1gwei", max_fee="3gwei")
+        self.assertEqual((rc, out["error"]), (6, "stuck"))
+        self.chain.pending = 4
+        rc, out = self.sign("--journal", j, "--replace-pending", "--priority-fee-wei", "1gwei", max_fee="3gwei",
+                            data=self.other())
+        self.assertEqual((rc, out["error"]), (7, "pending_other"))
+        self.assertIn("would pass the caps", out["message"])
+        self.assertEqual(len(self.chain.sent), 1)
+
+
+class PublicSettleTest(unittest.TestCase):
+    """The public-chain worker with the chain and the signer stubbed."""
+    PV = ("0x31564e476400000000000000a1f1f50200000000bd78965456d1933dd22a4cf3c0074cb9741a5041b9cf04742ce868776c3bf194"
+          "5b78fe44339282f503ec2fff1e7afb77f7a58f170c1d0ed923480f1f7d1b5afcabf1f50200000000b25f72b96e43247d0f3084997a36630b"
+          "758fcb157a0785c5a3a161f6d56e07e8f065eb4db1117b19274903be87ab8196196319f0a0f5daac11199aed24a5a061" + "00" * 100)
+
+    def setUp(self):
+        import settle_public
+        self.sp = settle_public
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        d = Path(self.tmp.name)
+        self.events, self.sent = [], []
+        caps = {"maxFeeWei": 5 * 10 ** 7, "maxCostWei": 5 * 10 ** 16, "minBalanceWei": 2 * 10 ** 18, "receiptTimeoutS": 1,
+                "maxBumps": 1, "priorityWei": None}
+        reuse = {k: "0x%040x" % (i + 1) for i, k in enumerate(settle_public.REUSE_KEYS)}
+        self.ps = settle_public.PublicSettle(settle_signer.load_chain("sepolia"), "http://127.0.0.1:9", "/nonexistent", str(d),
+                                             reuse, {"sourceChainId": 100}, caps, str(d), str(d),
+                                             lambda stage, status, **kw: self.events.append(dict(kw, stage=stage, status=status)),
+                                             retry_s=0, poll_s=0)
+        self.base, self.balance, self.term = 10 ** 6, 9 * 10 ** 18, (0, "0x" + "00" * 32)
+
+        def rpc(method, *params):
+            if method == "eth_getBlockByNumber":
+                return {"baseFeePerGas": hex(self.base)}
+            if method == "eth_maxPriorityFeePerGas":
+                return "0x2"
+            if method == "eth_getBalance":
+                return hex(self.balance)
+            if method == "eth_getTransactionCount":
+                return "0x7"
+            if method == "eth_getTransactionReceipt":
+                return {"logs": [{"topics": [settle_public.RANGE_VERIFIED_MULTI], "data": "0x" + "00" * 96 + "%064x" % 3}]}
+            raise AssertionError(method)
+        self.ps.rpc = rpc
+        self.ps.terminal = lambda c: self.term
+        self.deploys = []
+
+        def deploy(anchor, reason, epoch):
+            self.deploys.append((anchor["number"], reason))
+            self.ps.contract = "0x" + "dd" * 20
+            self.term = (anchor["number"], anchor["hash"])
+            return self.ps.contract
+        self.ps.deploy = deploy
+
+        def send(epoch, data, to=None, create=None, what=""):
+            self.sent.append((to, data))
+            return self.replies.pop(0) if self.replies else {"ok": True, "txHash": "0x" + "ab" * 32, "gasUsed": 4625304, "nonce": 7}
+        self.ps.send = send
+        self.replies = []
+
+    def post(self, epoch=0):
+        it = dict(kind="post", epoch=epoch, name="49672610-49672619", **{"from": 49672610, "to": 49672619},
+                  pv=self.PV, data=b"\x01", queuedAt=time.time())
+        self.ps.post_item(it)
+        return [e for e in self.events if e["stage"] == "settle"][-1]
+
+    def test_pv_fields(self):
+        f = self.sp.pv_fields(self.PV)
+        self.assertEqual((f["anchorNumber"], f["terminalNumber"]), (49672609, 49672619))
+        self.assertEqual(f["anchorStateRoot"], "0x5b78fe44339282f503ec2fff1e7afb77f7a58f170c1d0ed923480f1f7d1b5afc")
+
+    def test_continuity_deploys_at_the_range_anchor_then_posts(self):
+        e = self.post()
+        self.assertEqual(self.deploys, [(49672609, "continuity: no contract for anchor 49672609")])
+        self.assertEqual((e["status"], e["verifiedLegs"], e["settleGas"], e["contract"]), ("done", 3, 4625304, "0x" + "dd" * 20))
+        self.assertEqual(e["explorerUrl"], "https://sepolia.etherscan.io/tx/0x" + "ab" * 32)
+        self.term = (49672609, "0x" + "11" * 32)
+        self.post()
+        self.assertEqual(self.deploys[-1][1], "continuity: contract terminal 49672609, range anchor 49672609")
+
+    def test_gas_price_over_the_cap_skips_without_a_tx(self):
+        self.base = 6 * 10 ** 7
+        e = self.post()
+        self.assertEqual((e["status"], e["skip"]), ("skipped", "gas_price"))
+        self.assertEqual(e["reason"], "skipped: gas price 0.06 gwei > cap 0.05 gwei")
+        self.assertEqual((self.sent, self.deploys), ([], []))
+        self.assertEqual(self.ps.snapshot()["state"], "gas_price")
+
+    def test_balance_floor_stops_posting(self):
+        self.balance = 2 * 10 ** 18 - 1
+        e = self.post()
+        self.assertEqual((e["status"], e["skip"]), ("skipped", "low_balance"))
+        self.assertIn("low balance: 2.0000 ETH < 2 ETH", e["reason"])
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.ps.snapshot()["state"], "low_balance")
+
+    def test_signer_fee_refusal_is_a_skip_and_revert_a_failure(self):
+        self.replies = [{"ok": False, "error": "cost_cap", "message": "gas x max fee exceeds the cost cap"}]
+        self.assertEqual(self.post()["skip"], "cost_cap")
+        self.assertEqual(self.ps.snapshot()["state"], "cost_cap")
+        self.replies = [{"ok": False, "error": "reverted", "message": "tx reverted", "txHash": "0x" + "99" * 32}]
+        e = self.post()
+        self.assertEqual((e["status"], e["txHash"]), ("failed", "0x" + "99" * 32))
+
+    def test_pending_other_resyncs_the_nonce_and_retries(self):
+        self.ps.nonce = 5
+        self.replies = [{"ok": False, "error": "pending_other", "message": "pending"}]
+        e = self.post()
+        self.assertEqual(e["status"], "done")
+        self.assertEqual(len(self.sent), 2)
+        warn = [x for x in self.events if x["stage"] == "loop" and "re-synced" in x["message"]]
+        self.assertEqual(len(warn), 1)
+        self.assertIn("local 5, chain 7", warn[0]["message"])
+
+    def test_reanchor_abandons_queued_posts_of_the_old_epoch(self):
+        self.ps.post(1, {"name": "1-10", "from": 1, "to": 10})
+        self.ps.reanchor(2, {"number": 50, "hash": "0x" + "50" * 32, "stateRoot": "0x" + "51" * 32}, "jump")
+        self.assertEqual([x["kind"] for x in self.ps.q], ["deploy"])
+        self.assertEqual(self.events[-1]["skip"], "abandoned")
+        e = self.post(epoch=1)
+        self.assertEqual((e["skip"], self.sent), ("abandoned", []))
+
+    def test_post_waits_for_a_terminal_read_that_lags_our_last_accepted_range(self):
+        c = "0x" + "dd" * 20
+        self.ps.contract = c
+        want = (49672609, "0x" + self.PV[2 + 2 * 20: 2 + 2 * 52])
+        self.ps.expect[c] = want
+        reads = [(49672600, "0x" + "00" * 32), want]
+        self.ps.terminal = lambda c_: reads.pop(0) if len(reads) > 1 else reads[0]
+        self.post()
+        self.assertEqual(self.deploys, [])
+        self.assertEqual(len(self.sent), 1)
+
+    def test_deploy_is_recorded_before_checks_and_retried_on_a_lagging_node(self):
+        sp, ps = self.sp, self.ps
+        ps.checked, ps.initcode, ps.ab_root, ps.keys = True, b"\x00", "0x" + "ee" * 32, {
+            "sourceChainId": 100, "airbenderProgramVK": "0x" + "01" * 32}
+        legs = [("0x" + "01" * 20, "0x" + "02" * 32, "0x" + "03" * 32, "0x" + "04" * 32)] * 2
+        ps.legs = lambda: legs
+        ps.wallet = "0x" + "aa" * 20
+        anchor = {"number": 5, "hash": "0x" + "11" * 32, "stateRoot": "0x" + "22" * 32}
+        lag = [3]
+
+        def call(to, sig, arg=b""):
+            if lag[0]:
+                lag[0] -= 1
+                return "0x"
+            return "0x" + "".join("%064x" % int(x, 16) if i else "%064x" % int(x, 16) for i, x in enumerate(legs[0]))
+        ps.call = call
+        ps.word = lambda to, sig, arg=b"": "0x%064x" % 2
+        ps.terminal = lambda c: (5, "0x" + "11" * 32)
+        calls = []
+        ps.send = lambda epoch, data, to=None, create=None, what="": (calls.append(1) or (
+            {"ok": False, "error": "pending_other", "message": "x"} if len(calls) == 1 else
+            {"ok": True, "txHash": "0x" + "ab" * 32, "contractAddress": "0x" + "cc" * 20, "gasUsed": 1}))
+        c = type(ps).deploy(ps, anchor, "start", 0)
+        self.assertEqual((c, len(calls)), ("0x" + "cc" * 20, 2))
+        self.assertTrue((Path(self.tmp.name) / "deployment.json").exists())
+
+    def test_reused_contracts_are_config(self):
+        r = self.sp.load_reuse("", settle_signer.load_chain("sepolia"))
+        self.assertEqual(r["airbenderAdapter"], "0xcd4f815894b61e061bd18aa2a0f81e4fea7b7fad")
+        self.assertEqual(r["ziskVerifier"], "0x49c14d81e151488268d2643dd22b0ba64fb553dc")
+        with self.assertRaisesRegex(ValueError, "ziskVerifier"):
+            self.sp.load_reuse("", settle_signer.load_chain("local"))
+
+
 class PosterTest(SignerBase):
     def test_terminal_and_calldata_forms(self):
         hp = settle_poster.SettlePoster(CHAIN, self.url, CONTRACT, str(self.key), 20 * GWEI, 10 ** 17)

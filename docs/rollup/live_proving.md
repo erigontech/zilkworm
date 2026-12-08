@@ -111,6 +111,8 @@ $SSHB "jq -c '{zisk, hash, snark, guestElfSha256, programVK, recurserVK}' $DATA/
 $SCPB root@$GPU_HOST:$DATA/keys.json $RUNDIR/keys.json
 ```
 
+When the new ELF replaces another, add `--prune --keep-keys OLD_keys.json` (with the provers stopped). It deletes the ROM cache sets and recurser keys of retired guest programs, keeping the new one and the replaced one for rollback, and every `*.consttree` under the proving key: GPU proving reads `.const_gpu`, and the CPU setup writes about 80 GB of `.consttree` files.
+
 ## 7. The server stages the allow-list program
 
 Folds and the resident prover read the program named in `rollup/circuits/aggregations/gnosis.toml` (`z6m_rollup_guest`) from the cargo target directory of `rollup/circuits`, not from `--guest-elf`. With a real ZisK tool, `--stage-guest-elf auto` (the default) copies `--guest-elf` there at start, keeps an equal file, and refuses to start (exit 2) when a different file sits there. Nothing to do by hand; health `allowListElf.staged` and `.sha256` confirm it in step 8. `rollup/circuits/stage_guest_elf.sh <elf>` does the same copy by hand.
@@ -248,6 +250,23 @@ The same loop proves every range with Airbender as well and settles it through `
 | Single leg | `--legs zisk` (the default) is the ZisK-only loop of step 11 |
 
 `--range-size` may be up to `--airbender-max-blocks` (20). Sepolia stays a manual step: `submit_range_multi.sh` posts one chosen range to a deployed Multi contract (`two_of_two.md`).
+
+### Airbender block proofs share the range card
+
+Adding `--airbender-guest <block guest prefix> --airbender-vk <block vk> --airbender-shared --airbender-block-newest-first --airbender-block-max-lag 8 --airbender-block-max-age-s 60 --airbender-block-retain 200 --program-retain 32 --range-retain-gb 12` to the server runs one resident on card 1 for both kinds (`proving_api.md`). Range jobs keep priority; block proofs fill the gaps.
+
+```
+python3 -I rollup/live/airbender_block_feed.py --prover-url http://127.0.0.1:$PORT \
+  --dump <witness dump> --out <run>/airbender_block --status <run>/live/status.json
+```
+
+| Item | Behaviour |
+|---|---|
+| Input | New lines of `<dump>/index.jsonl` from the head on; feeds only while `status.json` is under 60 s old |
+| Job | `POST /v1/block?prover=airbender` with the block's MFBD; at most `--max-outstanding` (16) open jobs, the rest are skipped |
+| Events | `<out>/airbender_events.jsonl`: `proof` (the prover's event plus `jobId`), `skipped` (`reason`), `failed` (`error`) |
+| State | `<out>/feed_state.json`: open jobs and the index position, so a restart resumes |
+| Tracker | A source with its own prover id (for example `zilkworm-airbender-block`), so block rows do not overwrite range rows; the dashboard shows it in its range prover's colour |
 
 ## 12. Stop everything and confirm the cards are free
 

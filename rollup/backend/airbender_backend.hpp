@@ -25,6 +25,10 @@ std::vector<std::string> airbender_argv(const BackendConfig& config, const std::
 std::vector<std::string> airbender_range_argv(const BackendConfig& config, const std::filesystem::path& in_dir,
                                               const std::filesystem::path& out_dir, const std::string& gpu_label);
 
+// argv of `prove-shared-dir`.
+std::vector<std::string> airbender_shared_argv(const BackendConfig& config, const std::filesystem::path& in_dir,
+                                               const std::filesystem::path& out_dir, const std::string& gpu_label);
+
 Result<std::unique_ptr<ProofBackend>> make_airbender_backend(const BackendConfig& config);
 
 }  // namespace zilk::rollup

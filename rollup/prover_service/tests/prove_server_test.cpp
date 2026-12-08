@@ -29,6 +29,7 @@
 #include <evmone_precompiles/sha256.hpp>
 #include <nlohmann/json.hpp>
 
+#include "airbender_policy.hpp"
 #include "driver.hpp"
 #include "gpu_pool.hpp"
 #include "hex.hpp"
@@ -2571,4 +2572,242 @@ TEST_CASE("prove server: a failed airbender range proof fails its job", "[prove_
     const json j = s.wait(r.j()["jobId"].get<std::string>(), "failed");
     CHECK(j["error"].get<std::string>().find("execute: fake failure") != std::string::npos);
     unsetenv("FAKE_AB_FAIL_JOB");
+}
+
+TEST_CASE("airbender block policy: newest first, stale by lag or age", "[prove_server][airbender][policy]") {
+    using zilk::rollup::AirbenderBlockCandidate;
+    using zilk::rollup::AirbenderBlockPolicy;
+    const std::vector<AirbenderBlockCandidate> c = {{1, 100, 1000}, {2, 103, 2000}, {3, 101, 3000}, {4, 103, 4000}};
+    CHECK(zilk::rollup::airbender_newest(c) == 4u);
+    CHECK(!zilk::rollup::airbender_newest({}));
+    CHECK(zilk::rollup::airbender_stale(c, AirbenderBlockPolicy{}, 99999).empty());
+    CHECK(zilk::rollup::airbender_stale(c, AirbenderBlockPolicy{true, 2, 0}, 0) == std::vector<uint64_t>{1});
+    CHECK(zilk::rollup::airbender_stale(c, AirbenderBlockPolicy{true, 1, 0}, 0) == std::vector<uint64_t>{1, 3});
+    CHECK(zilk::rollup::airbender_stale(c, AirbenderBlockPolicy{true, 0, 2}, 3500) == std::vector<uint64_t>{1});
+    CHECK(zilk::rollup::airbender_stale(c, AirbenderBlockPolicy{true, 2, 2}, 5500) == std::vector<uint64_t>{1, 2, 3});
+    CHECK(zilk::rollup::airbender_policy_json(AirbenderBlockPolicy{true, 8, 60})["maxLagBlocks"] == 8);
+}
+
+TEST_CASE("prove server: one shared airbender resident, range jobs first, newest block next, stale blocks skipped",
+          "[prove_server][airbender][shared]") {
+    Fixture fx("ab_shared");
+    std::ofstream(fx.dir / "guest.bin") << "guest";
+    std::ofstream(fx.dir / "vk.bin") << "vk";
+    std::ofstream(fx.dir / "rguest.bin") << "rollup guest";
+    const std::string guest_sha = sha_hex("guest"), rsha = sha_hex("rollup guest");
+    const fs::path ablog = fx.dir / "ab.log", order = fx.dir / "order.log";
+    fs::create_directories(fx.dir / "hashes");
+    std::vector<uint64_t> blocks = {kA, kA + 1, kA + 2, kA + 3};
+    for (const uint64_t n : blocks)
+        std::ofstream(fx.dir / "hashes" / std::to_string(n))
+            << json::parse(slurp(samples() / std::to_string(n) / "block.json"))["result"]["hash"].get<std::string>();
+    const std::vector<std::string> base = {"--listen", "127.0.0.1:0", "--guest-cmd", ROLLUP_FAKE_GUEST, "--allow-fake-guest",
+                                           "--prover", "airbender:0", "--airbender-bin", ROLLUP_FAKE_AIRBENDER,
+                                           "--airbender-guest", (fx.dir / "guest").string(), "--airbender-vk", (fx.dir / "vk.bin").string()};
+    CHECK(run_server_exit(with_args(with_args(base, {"--jobs-dir", (fx.dir / "j0").string()}), {"--airbender-shared"})) == 2);
+    CHECK(run_server_exit({"--listen", "127.0.0.1:0", "--jobs-dir", (fx.dir / "j1").string(), "--guest-cmd", ROLLUP_FAKE_GUEST,
+                           "--allow-fake-guest", "--airbender-block-max-lag", "2"}) == 2);
+    Server s(with_args(base, {"--jobs-dir", (fx.dir / "jobs").string(), "--airbender-range-guest", (fx.dir / "rguest").string(),
+                              "--airbender-calldata", "/bin/true", "--airbender-shared", "--airbender-block-newest-first",
+                              "--airbender-block-max-lag", "1", "--airbender-block-retain", "2",
+                              "--airbender-env", "FAKE_AB_LOG=" + ablog.string(), "--airbender-env", "FAKE_AB_ORDER=" + order.string(),
+                              "--airbender-env", "FAKE_AB_SLEEP=1", "--airbender-env", "FAKE_AB_HASH_DIR=" + (fx.dir / "hashes").string()}),
+             fx.dir / "srv");
+    const json h = http(s.port, "GET", "/v1/health").j();
+    REQUIRE(h["provers"].size() == 1);
+    CHECK(h["provers"][0]["sharedResident"] == true);
+    CHECK(h["provers"][0]["blockPolicy"]["newestFirst"] == true);
+    CHECK(h["provers"][0]["blockPolicy"]["maxLagBlocks"] == 1);
+    CHECK(h["provers"][0]["guestElfSha256"] == guest_sha);
+    CHECK(h["provers"][0]["rangeGuestSha256"] == rsha);
+    const std::string range = http(s.port, "POST", "/v1/program?prover=airbender&elfSha256=" + rsha, range_envelope(10),
+                                   "application/octet-stream").j()["jobId"];
+    for (int i = 0; i < 200 && s.job(range)["state"] != "running"; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    REQUIRE(s.job(range)["state"] == "running");
+    std::map<uint64_t, std::string> ids;
+    for (const uint64_t n : blocks) {
+        const Reply r = http(s.port, "POST", "/v1/block?chainId=10200&block=" + std::to_string(n) + "&elfSha256=" + guest_sha + "&prover=airbender",
+                             slurp(samples() / std::to_string(n) / "witness.mfbd"), "application/octet-stream");
+        REQUIRE(r.status == 202);
+        ids[n] = r.j()["jobId"];
+    }
+    // A range job submitted behind the blocks still goes before them.
+    const std::string range2 = http(s.port, "POST", "/v1/program?prover=airbender&elfSha256=" + rsha, range_envelope(20),
+                                    "application/octet-stream").j()["jobId"];
+    s.wait(range);
+    s.wait(range2);
+    for (const uint64_t n : {kA, kA + 1})
+        CHECK(s.wait(ids[n], "failed")["error"].get<std::string>().rfind("skipped: stale", 0) == 0);
+    const json newest = s.wait(ids[kA + 3]);
+    CHECK(newest["resident"] == true);
+    s.wait(ids[kA + 2]);
+    const json res = http(s.port, "GET", "/v1/jobs/" + ids[kA + 3] + "/result").j();
+    CHECK(res["airbenderEvent"]["event"] == "proof");
+    CHECK(res["airbenderEvent"]["block"] == kA + 3);
+    const std::string o = slurp(order);
+    const std::string r1 = s.job(range)["jobId"], r2 = s.job(range2)["jobId"];
+    CHECK(o == "range " + r1 + "\nrange " + r2 + "\nblock " + std::to_string(kA + 3) + "\nblock " + std::to_string(kA + 2) + "\n");
+    CHECK(count_of(slurp(ablog), "start pid=") == 1);
+    CHECK(count_of(slurp(ablog), "mode=shared") == 1);
+    for (int i = 0; i < 150 && fs::exists(fx.dir / "jobs" / ids[kA]); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK(!fs::exists(fx.dir / "jobs" / ids[kA]));
+    CHECK(fs::exists(fx.dir / "jobs" / ids[kA + 3]));
+    CHECK(s.stop() == 128 + SIGTERM);
+}
+
+TEST_CASE("prove server: an airbender block job makes the pre-executor yield", "[prove_server][airbender][range]") {
+    Fixture fx("ab_block_yield");
+    std::ofstream(fx.dir / "airbender_guest.bin") << "guest";
+    std::ofstream(fx.dir / "vk.bin") << "vk";
+    const std::string ab_sha = sha_hex("guest");
+    fs::create_directories(fx.dir / "hashes");
+    std::ofstream(fx.dir / "hashes" / std::to_string(kA)) << block_hash(kA);
+    auto args = fx.server_args(fx.dir / "jobs", range_wrapper(fx).string());
+    const fs::path guest = script(fx.dir, "slow_guest.sh", "sleep 0.5\nexec " + std::string(ROLLUP_FAKE_GUEST) + " \"$@\"");
+    *(std::find(args.begin(), args.end(), "--guest-cmd") + 1) = guest.string();
+    args = with_args(args, {"--prover", "zisk:0", "--prover", "airbender:1", "--airbender-bin", ROLLUP_FAKE_AIRBENDER,
+                            "--airbender-guest", (fx.dir / "airbender_guest").string(), "--airbender-vk", (fx.dir / "vk.bin").string(),
+                            "--airbender-env", "FAKE_AB_HASH_DIR=" + (fx.dir / "hashes").string()});
+    Server s(with_args(args, pool_args(fx, fx.dir / "locks", "0,1")), fx.dir / "srv");
+    RangeClient rc{s, ""};
+    std::string zfp;
+    for (const auto& p : http(s.port, "GET", "/v1/health").j()["provers"])
+        if (p["name"] == "zisk") zfp = p["keysFingerprint"].get<std::string>();
+    const Reply ro = http(s.port, "POST", "/v1/range",
+                          json{{"chainId", 10200}, {"first", kA}, {"size", 8}, {"elfSha256", fx.elf_sha}, {"keysFingerprint", zfp},
+                               {"prover", "zisk"}}
+                              .dump());
+    REQUIRE((ro.status == 202 || ro.status == 200));
+    rc.id = ro.j()["rangeId"];
+    for (uint64_t n = kA; n < kA + 8; ++n) REQUIRE(rc.put(n).status / 100 == 2);
+    const Reply r = http(s.port, "POST", "/v1/block?chainId=10200&block=" + std::to_string(kA) + "&elfSha256=" + ab_sha + "&prover=airbender",
+                         slurp(samples() / std::to_string(kA) / "witness.mfbd"), "application/octet-stream");
+    INFO(r.body);
+    REQUIRE(r.status == 202);
+    const json j = s.wait(r.j()["jobId"]);
+    // Behind the whole pre-execute backlog it would be about 4 s.
+    CHECK(j["stageMs"]["executeWait"].get<uint64_t>() < 1500);
+}
+
+namespace {
+
+uint64_t wall_ms() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
+// A finished job dir the server did not write; prover "other" is not served, so it is not marked stale.
+std::string plant_job(const fs::path& jobs, unsigned n, const std::string& kind, const std::string& state, const std::string& prover,
+                      uint64_t ended_ms, uint64_t bytes = 0, const std::string& error = "") {
+    char hex[3];
+    std::snprintf(hex, sizeof hex, "%02x", n >> 8);
+    std::string id = std::string(hex);
+    std::snprintf(hex, sizeof hex, "%02x", n & 255);
+    id += hex;
+    id += std::string(60, 'e');
+    const json m = {{"jobId", id}, {"kind", kind}, {"state", state}, {"chainId", 10200}, {"from", 1}, {"to", 2}, {"seq", n + 1},
+                    {"inputs", json::array()}, {"prover", prover}, {"endedAtMs", ended_ms}, {"error", error.empty() ? json(nullptr) : json(error)},
+                    {"keys", "k"}};
+    fs::create_directories(jobs / id);
+    std::ofstream(jobs / id / "meta.json") << m.dump();
+    if (bytes > 0) {
+        std::ofstream(jobs / id / "blob").put('x');
+        fs::resize_file(jobs / id / "blob", bytes);
+    }
+    return id;
+}
+
+bool gone_soon(const fs::path& p) {
+    for (int i = 0; i < 100 && fs::exists(p); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    return !fs::exists(p);
+}
+
+}  // namespace
+
+TEST_CASE("prove server: finished program jobs keep the newest N", "[prove_server][retention]") {
+    Fixture fx("ret_program");
+    const fs::path jobs = fx.dir / "jobs";
+    const uint64_t now = wall_ms();
+    std::vector<std::string> ids;
+    for (unsigned i = 0; i < 5; ++i) ids.push_back(plant_job(jobs, i, "program", "done", "other", now - (5 - i) * 1000));
+    auto args = fx.server_args(jobs);
+    args.insert(args.end(), {"--program-retain", "2"});
+    Server s(args, fx.dir / "srv");
+    CHECK(gone_soon(jobs / ids[0]));
+    CHECK(gone_soon(jobs / ids[2]));
+    CHECK(fs::exists(jobs / ids[3]));
+    CHECK(fs::exists(jobs / ids[4]));
+    CHECK(http(s.port, "GET", "/v1/health").j()["rangeJobs"]["programRetain"] == 2);
+    CHECK(run_server_exit(with_args(fx.server_args(fx.dir / "j2"), {"--program-retain", "0"})) == 2);
+}
+
+TEST_CASE("prove server: jobs outside any range are removed after an age", "[prove_server][retention]") {
+    Fixture fx("ret_orphan");
+    const fs::path jobs = fx.dir / "jobs";
+    const uint64_t now = wall_ms(), old = now - 2 * 3600 * 1000;
+    const std::string failed_old = plant_job(jobs, 1, "block", "failed", "other", old, 0, "boom");
+    const std::string failed_new = plant_job(jobs, 2, "block", "failed", "other", now, 0, "boom");
+    const std::string done_old = plant_job(jobs, 3, "block", "done", "other", old);
+    const std::string queued_old = plant_job(jobs, 4, "block", "queued", "other", old);
+    const std::string stale_old = plant_job(jobs, 5, "block", "done", "zisk", old);
+    const std::string no_meta_old(64, '1'), no_meta_new(64, '2');
+    fs::create_directories(jobs / no_meta_old);
+    fs::create_directories(jobs / no_meta_new);
+    fs::last_write_time(jobs / no_meta_old, fs::file_time_type::clock::now() - std::chrono::hours(2));
+    Server s(fx.server_args(jobs), fx.dir / "srv");
+    CHECK(gone_soon(jobs / failed_old));
+    CHECK(gone_soon(jobs / no_meta_old));
+    CHECK(gone_soon(jobs / stale_old));
+    CHECK(fs::exists(jobs / failed_new));
+    CHECK(fs::exists(jobs / no_meta_new));
+    CHECK(fs::exists(jobs / done_old));
+    CHECK(fs::exists(jobs / queued_old));  // failed by the restart just now
+    CHECK(http(s.port, "GET", "/v1/jobs/" + failed_old).status == 404);
+    CHECK(http(s.port, "GET", "/v1/health").j()["rangeJobs"]["orphanAgeS"] == 3600);
+}
+
+TEST_CASE("prove server: per-block airbender jobs keep the newest 200 by default", "[prove_server][retention][airbender]") {
+    Fixture fx("ret_blocks");
+    const fs::path jobs = fx.dir / "jobs";
+    const uint64_t now = wall_ms();
+    std::vector<std::string> ids;
+    for (unsigned i = 0; i < 205; ++i)
+        ids.push_back(i % 2 == 0 ? plant_job(jobs, i, "block", "done", "airbender", now - (205 - i) * 10)
+                                 : plant_job(jobs, i, "block", "failed", "airbender", now - (205 - i) * 10, 0, "skipped: stale"));
+    Server s(fx.server_args(jobs), fx.dir / "srv");
+    for (unsigned i = 0; i < 5; ++i) CHECK(gone_soon(jobs / ids[i]));
+    for (unsigned i = 5; i < 205; ++i) CHECK(fs::exists(jobs / ids[i]));
+    CHECK(http(s.port, "GET", "/v1/health").j()["rangeJobs"]["blockRetain"] == 200);
+}
+
+TEST_CASE("prove server: the byte cap covers every kind of job, newest kept", "[prove_server][retention]") {
+    Fixture fx("ret_bytes");
+    const fs::path jobs = fx.dir / "jobs";
+    const uint64_t now = wall_ms(), mb = 600ull << 20;
+    const std::string newest = plant_job(jobs, 1, "program", "done", "other", now - 1000, mb);
+    const std::string mid = plant_job(jobs, 2, "block", "done", "other", now - 2000, mb);
+    const std::string oldest = plant_job(jobs, 3, "block", "done", "airbender", now - 3000, mb);
+    auto args = fx.server_args(jobs);
+    args.insert(args.end(), {"--range-retain-gb", "1", "--disk-path", fx.dir.string()});
+    Server s(args, fx.dir / "srv");
+    CHECK(gone_soon(jobs / mid));
+    CHECK(gone_soon(jobs / oldest));
+    CHECK(fs::exists(jobs / newest));
+}
+
+TEST_CASE("prove server: health reports the job store and filesystem bytes", "[prove_server][retention]") {
+    Fixture fx("ret_health");
+    const fs::path jobs = fx.dir / "jobs";
+    plant_job(jobs, 1, "block", "done", "other", wall_ms(), 5ull << 20);
+    Server s(fx.server_args(jobs), fx.dir / "srv");
+    json d;
+    for (int i = 0; i < 60; ++i) {
+        d = http(s.port, "GET", "/v1/health").j()["disk"];
+        if (d["jobStoreBytes"].get<uint64_t>() >= (5ull << 20)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    CHECK(d["jobStoreBytes"].get<uint64_t>() >= (5ull << 20));
+    CHECK(d["jobsFs"]["totalBytes"].get<uint64_t>() > 0);
+    CHECK(d["jobsFs"]["usedBytes"].get<uint64_t>() + d["jobsFs"]["freeBytes"].get<uint64_t>() <= d["jobsFs"]["totalBytes"].get<uint64_t>());
+    CHECK(d["usagePath"] == fx.dir.string());
+    CHECK(d["usageFs"]["totalBytes"].get<uint64_t>() > 0);
 }

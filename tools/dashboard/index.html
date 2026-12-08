@@ -697,6 +697,16 @@ function render(){
         v0.pct >= 80 ? h("div", {class:"note"}, icon(v0.pct >= 90 ? "critical" : "warning"), `disk ${v0.pct}% full`) : null));
     }
   }
+  const bx = st.box;
+  if (bx){
+    out.push(h("div", {class:out.length ? "sect" : "sect first"}, "Proving box disk"));
+    for (const [nm, f] of [["Job store volume", bx.jobs], ["Box " + (bx.root_path || "/root"), bx.root]].filter(x => x[1]))
+      out.push(h("div", {title:"from the prove server health"}, h("div", {class:"rows"}, h("div", {class:"r"}, h("span", {class:"nm"}, nm),
+        h("span", {class:"m"}, `${fmt(f.total_gib, 0)} GiB · `, h("b", {style:"color:var(--ink)"}, `${fmt(f.free_gib, 0)} GiB free`)))),
+        h("div", {class:"meter", style:"height:8px;margin-top:8px"}, h("div", {style:`width:${f.pct}%;background:var(--s1)`})),
+        f.pct >= 80 ? h("div", {class:"note"}, icon(f.pct >= 90 ? "critical" : "warning"), `box disk ${f.pct}% full`) : null));
+    if (bx.job_store_gib != null) out.push(h("div", {class:"foot"}, `job store ${fmt(bx.job_store_gib, 1)} GiB`));
+  }
   if (!out.length) out.push(h("div", {class:"small"}, "no system data"));
   clear($("svc")).append(...out);
 

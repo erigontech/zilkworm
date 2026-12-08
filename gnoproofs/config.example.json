@@ -5,6 +5,8 @@
   "beacon_api": "http://127.0.0.1:25052",
   "erigon_rpc": "http://127.0.0.1:28545",
   "interval_s": 2.0,
+  "retain_proof_files_days": 7,
+  "retain_detail_days": 30,
   "settle_poll_s": 60,
   "sources": [
     {"prover": "zilkworm-zisk", "run": "S6A", "events": "/path/to/run/live/events.jsonl", "store": "/path/to/run/stores/tip/100",

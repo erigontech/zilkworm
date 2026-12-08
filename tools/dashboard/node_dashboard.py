@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Read-only dashboard for a zilkworm-node: terminal view or a local web page. See README.md."""
-import argparse, calendar, collections, importlib.util, json, os, re, shutil, subprocess, sys, threading, time
+import argparse, calendar, collections, importlib.util, json, os, re, shutil, subprocess, sys, threading, time, urllib.request
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlparse
 
@@ -329,6 +329,28 @@ class PathSize:
             return self.v.get(name)
 
 
+def box_disk(health):
+    """Disk numbers of a prove server's /v1/health, in GiB."""
+    d = (health or {}).get("disk") or {}
+    g = lambda n: None if n is None else round(n / (1 << 30), 1)
+    out = dict(job_store_gib=g(d.get("jobStoreBytes")))
+    for key, fs in (("jobs", d.get("jobsFs")), ("root", d.get("usageFs"))):
+        if fs:
+            out[key] = dict(used_gib=g(fs["usedBytes"]), free_gib=g(fs["freeBytes"]), total_gib=g(fs["totalBytes"]),
+                            pct=round(100 * fs["usedBytes"] / max(1, fs["totalBytes"])))
+    out["root_path"] = d.get("usagePath")
+    return out if len(out) > 2 else None
+
+
+def fetch_box(url):
+    try:
+        req = urllib.request.Request(url)
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=3) as r:
+            return box_disk(json.loads(r.read()))
+    except (OSError, ValueError):
+        return None
+
+
 class Status:
     """Container, unit and disk state, refreshed at most every 10 s; resource use from Usage."""
 
@@ -391,7 +413,8 @@ class Status:
                     disk[name].update(size_gib=round(sz[0] / (1 << 30), 1), mount=sz[1])  # size of the path's contents
             except OSError:
                 pass
-        self.v = dict(containers=cont, units=units, disk=disk, txfeed=self._txfeed())
+        box = fetch_box(self.cfg["box_health_url"]) if self.cfg.get("box_health_url") else None
+        self.v = dict(containers=cont, units=units, disk=disk, txfeed=self._txfeed(), box=box)
         self.t = time.time()
         return dict(self.v, usage=self.usage and self.usage.get())
 
@@ -774,6 +797,7 @@ def load_config(a):
         allowed_hosts=[],
         disks={**(c.get("disks") or {"System": "/"}), **pairs(a.disk, "--disk")},
         build_tag_file=c.get("build_tag_file"),
+        box_health_url=c.get("box_health_url"),
         views=[os.path.expanduser(v) for v in (c.get("views") or []) + a.view],
         view_opts={**(c.get("view_opts") or {}), **pairs(a.view_opt, "--view-opt")},
         node_pid_file=a.node_pid_file or c.get("node_pid_file"),

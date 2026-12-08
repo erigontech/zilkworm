@@ -156,7 +156,7 @@ Calldata above the 128 KiB argument limit is signed by digest in `settle_signer.
 | Anchor | The contract accepts only a range whose first block is its stored terminal plus one: today 49672620 |
 | Live loop ranges | They follow the chain head and jump in test mode, so they do not start at that terminal |
 | A range at the head | Needs a new `GnosisRangeVerifierMulti` anchored just before it (`deploy_settlement.sh --airbender-program <auxInput>`) |
-| Tool | `submit_range_multi.sh`, by hand; the live loop settles on the local anvil only |
+| Tool | `submit_range_multi.sh` by hand, or the live loop in test mode on Sepolia (`live_loop.md`), which deploys a Multi per anchor over the six reused contracts |
 
 ## The live loop settles every range 2 of 2 on a local anvil
 

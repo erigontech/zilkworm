@@ -102,8 +102,7 @@ def model(d, head, now, window="7d"):
             max_span=max((p["blocks"] for p in win), default=0),
             spans=[[p["first"], p["last"], p["share_ms"], p["prove_ms"], p["proven_at"], p["check"]] for p in win]))
     provers.sort(key=lambda p: (not p["aggregates"], p["id"]))
-    for i, p in enumerate(provers):
-        p["slot"] = i + 1
+    entity_slots(provers)
 
     active = [p for p in provers if p["active"]]
     lag = head - latest["block"] if head and latest else None
@@ -145,7 +144,7 @@ def model(d, head, now, window="7d"):
             proofs=len(spans), multi=sum(1 for x in spans if x[1] > x[0]),
             prove_ms=sum(pms) if pms and len(pms) == len(spans) and not a.get("is_mock") else None,
             public=[dict(chain=c.get("chain"), url=c.get("explorer_url"), tx=c.get("tx_hash")) for c in a.get("public_chain") or []],
-            local_tx=a.get("tx_hash"), total_ms=a.get("total_ms")))
+            local_tx=a.get("tx_hash"), total_ms=a.get("total_ms"), settle_note=a.get("settle_note")))
     ranges = merge_legs(ranges, [p["id"] for p in provers], {s.get("tx_hash"): s for s in sett})
     kinds = {p["id"]: False for p in provers} | {m["id"]: True for m in mock_loops}
     incidents = [dict(type=i.get("type"), prover=i.get("prover_id"), mock=kinds.get(i.get("prover_id")), first=i.get("block_from"),
@@ -154,10 +153,33 @@ def model(d, head, now, window="7d"):
     loop = summ.get("loop") or {}
     test = dict(jumps=loop.get("jumps"), max_lag=loop.get("testMaxLag")) if loop.get("mode") == "test" else None
     return dict(now=now, window=window if window in WINDOWS else "7d", head=head, latest=latest, lag=lag, state=state, test_mode=test,
+                public_settle=public_settle(loop),
                 settled=settled, settle_counts=settle_counts, provers=provers, mock_loops=mock_loops, ranges=ranges,
                 incidents=incidents,
                 totals=dict(proofs=sum(p["proofs"] for p in provers), blocks=sum(p["blocks"] for p in provers),
                             multi=sum(p["multi"] for p in provers), mock_blocks=sum(m["in_window"] for m in mock_loops)))
+
+
+def public_settle(loop):
+    """Test mode on a public chain: current Multi contract, posting state and why posting stopped."""
+    ps = loop.get("publicSettle")
+    if not ps:
+        return None
+    wei = lambda v, d: None if v is None else round(v / d, 6)  # noqa: E731
+    return dict(chain="Sepolia" if ps.get("chainId") == 11155111 else ps.get("chain"), chain_id=ps.get("chainId"),
+                contract=ps.get("contract"), contract_url=ps.get("contractUrl"), deploy_tx_url=ps.get("deployTxUrl"),
+                deploy_reason=ps.get("deployReason"), deploys=ps.get("deploys"), posted=ps.get("posted"), skipped=ps.get("skipped"),
+                failed=ps.get("failed"), state=ps.get("state"), reason=ps.get("reason"), queued=ps.get("queued"),
+                gas_price_gwei=wei(ps.get("gasPriceWei"), 1e9), cap_gwei=wei(ps.get("maxFeeWei"), 1e9),
+                balance_eth=wei(ps.get("balanceWei"), 1e18), floor_eth=wei(ps.get("minBalanceWei"), 1e18), last=ps.get("last"))
+
+
+def entity_slots(provers):
+    """Colour slot per zkVM: a per-block feed (id ending in -block) takes its range prover's slot."""
+    base = [re.sub(r"-block$", "", p["id"]) for p in provers]
+    order = list(dict.fromkeys(base))
+    for p, b in zip(provers, base):
+        p["slot"] = order.index(b) + 1
 
 
 def block_rows(d, lo, hi):

@@ -137,7 +137,7 @@ class SettlementGuardTest(unittest.TestCase):
         return loop
 
     def test_non_loopback_refused_before_any_call(self):
-        loop = self.loop(anvil="http://10.0.0.5:8545")
+        loop = self.loop(anvil="http://rpc.invalid:8545")
         with self.assertRaisesRegex(z6m_live.Fatal, "not loopback"):
             loop.anvil_guard()
         self.assertEqual(loop.calls, [])
@@ -706,12 +706,12 @@ class RemoteProverTest(ZiskBase):
         self.assertEqual(json.loads((loop.live / "status.json").read_text())["proverUrl"], "http://127.0.0.1:8080")
 
     def test_non_loopback_and_mock_refused(self):
-        self.assertIn("not loopback", self.refused(self.zisk_argv("--prover-url", "http://10.0.0.5:8080")))
+        self.assertIn("not loopback", self.refused(self.zisk_argv("--prover-url", "http://rpc.invalid:8080")))
         self.assertIn("http://HOST", self.refused(self.zisk_argv("--prover-url", "https://127.0.0.1:8080")))
         self.assertIn("needs --backend zisk", self.refused(self.argv(*self.URL, backend="mock")))
         self.assertIn("needs --prover-url", self.refused(self.zisk_argv("--prover-url-allow-remote")))
         self.assertIn("needs --prover-url", self.refused(self.zisk_argv("--remote-no-local-inspect")))
-        loop = self.loop(self.zisk_argv("--prover-url", "http://10.0.0.5:8080", "--prover-url-allow-remote",
+        loop = self.loop(self.zisk_argv("--prover-url", "http://rpc.invalid:8080", "--prover-url-allow-remote",
                                         "--remote-no-local-inspect"))
         loop.load_keys()
         cmd = loop.driver_cmd(7, 7)
@@ -1196,10 +1196,10 @@ class TestModeTest(ZiskBase):
         loop.anchored_at = 0
 
     def test_refuses_public_settlement_and_remote_anvil(self):
-        self.assertIn("settles only on the local anvil", self.refused(self.zisk_argv(
+        self.assertIn("needs --legs zisk,airbender", self.refused(self.zisk_argv(
             "--mode", "test", "--settle-chain", "sepolia")))
         self.assertIn("loopback --anvil-rpc", self.refused(self.argv(
-            "--mode", "test", "--anvil-rpc", "http://10.0.0.5:8545", backend="mock")))
+            "--mode", "test", "--anvil-rpc", "http://rpc.invalid:8545", backend="mock")))
         self.assertIn("at least 1", self.refused(self.argv("--mode", "test", "--test-max-lag", "0", backend="mock")))
         self.assertEqual(z6m_live.parse_args(self.argv(backend="mock")).mode, "strict")
 
@@ -1307,6 +1307,33 @@ class TestModeTest(ZiskBase):
         self.assertFalse((loop.live / "deployment.json").exists())
         self.anchor(loop, 52)
         self.assertEqual(loop.rv, "0x%040x" % 0x100)
+
+
+class RetentionTests(unittest.TestCase):
+    def test_broadcast_and_remote_work_are_pruned(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            logs, bc = d / "logs", d / "logs" / "x.broadcast" / "S.s.sol" / "31337"
+            remote = d / "chain" / "work" / "remote"
+            bc.mkdir(parents=True)
+            remote.mkdir(parents=True)
+            for i in range(z6m_live.BROADCAST_KEEP_FILES + 5):
+                f = bc / ("run-%d.json" % i)
+                f.write_text("{}")
+                os.utime(f, (1000 + i, 1000 + i))
+            (bc / "run-latest.json").write_text("{}")
+            (remote / "block-100.proof.bin").write_text("x")
+            (remote / "wrap-190-199.snark").write_text("x")
+            (remote / "block-500.proof.bin").write_text("x")
+            me = types.SimpleNamespace(logs=logs, terminal=300, chain_dir=lambda: d / "chain",
+                                       a=types.SimpleNamespace(backend="zisk"))
+            z6m_live.Loop.prune_broadcast(me)
+            z6m_live.Loop.prune_store(me)
+            names = sorted(f.name for f in bc.iterdir())
+            self.assertEqual(len(names), z6m_live.BROADCAST_KEEP_FILES + 1)
+            self.assertIn("run-latest.json", names)
+            self.assertNotIn("run-0.json", names)
+            self.assertEqual(sorted(f.name for f in remote.iterdir()), ["block-500.proof.bin"])
 
 
 if __name__ == "__main__":
@@ -1511,3 +1538,108 @@ class TwoOfTwoTest(ZiskBase):
         loop.write_status()
         st = json.loads((loop.live / "status.json").read_text())
         self.assertEqual((st["legs"], st["threshold"]), (["zisk", "airbender"], 2))
+
+
+class PublicTestModeTest(TwoOfTwoTest):
+    """Test mode on a public chain: one Multi per anchor over reused legs; posts queue, the local terminal moves on."""
+    REUSE = {k: "0x%040x" % (i + 1) for i, k in enumerate(("ziskVerifier", "ziskAdapter", "airbenderSetupData",
+                                                            "airbenderRegistry", "airbenderWrapVerifier", "airbenderAdapter"))}
+
+    def pub_argv(self, *extra, chain="local"):
+        dump = self.dir / "dump"
+        dump.mkdir(exist_ok=True)
+        (dump / "index.jsonl").touch()
+        key = self.dir / "poster.key"
+        key.write_text("00" * 32)
+        key.chmod(0o600)
+        reuse = self.dir / "reuse.json"
+        reuse.write_text(json.dumps(self.REUSE))
+        return self.argv("--keys-json", str(self.keys), *self.TOOLS, "--prover-url", "http://127.0.0.1:9", "--range-job",
+                         "--witness-source", "dump", "--dump-dir", str(dump), "--elf-sha256", hashlib.sha256(b"block").hexdigest(),
+                         *self.LEGS, "--mode", "test", "--settle-chain", chain, "--settle-rpc", "http://127.0.0.1:9",
+                         "--poster-key-file", str(key), "--settle-reuse", str(reuse), *extra)
+
+    def test_public_test_mode_config(self):
+        a = z6m_live.parse_args(self.pub_argv())
+        self.assertEqual((a.mode, a.settle_chain, a.settle_reuse_map["airbenderAdapter"]), ("test", "local", "0x" + "0" * 39 + "6"))
+        self.assertIn("drop --settle-contract", self.refused(self.pub_argv("--settle-contract", "0x" + "cc" * 20)))
+        self.assertIn("is local only", self.refused(self.pub_argv("--settle-rpc", "http://rpc.invalid:8545")))
+        reuse = self.dir / "bad.json"
+        reuse.write_text(json.dumps(dict(self.REUSE, airbenderAdapter="0x12")))
+        self.assertIn("airbenderAdapter", self.refused(self.pub_argv("--settle-reuse", str(reuse))))
+        self.assertIn("needs --legs", self.refused(self.zisk_argv("--mode", "test", "--settle-chain", "local")))
+
+    def pub_loop(self):
+        loop = self.loop(self.pub_argv())
+        loop.ab.stop()
+        self.addCleanup(loop.ab_events.close)
+        loop.load_keys()
+        self.assertIsNone(loop.settle)
+        loop.pub.emit = loop.emit
+        loop.pub.check = lambda: {"airbenderRootC": "0x" + "ee" * 32}
+        loop.pub.address = lambda: "0x" + "aa" * 20
+        loop.pub.start = lambda: None
+        loop.check_airbender_server = lambda: None
+        return loop
+
+    def anchor(self, loop, n, reason=None):
+        loop.tip = n
+        loop.head_history.append((n - 2, "0x%064x" % (n - 2), "0x" + "bb" * 32))
+        loop.jump_info = {"reason": reason} if reason else None
+        loop.ensure_deployment()
+
+    def test_start_and_jump_queue_a_multi_deploy_and_drop_old_posts(self):
+        loop = self.pub_loop()
+        self.anchor(loop, 12)
+        q = list(loop.pub.q)
+        self.assertEqual([(x["kind"], x["epoch"], x["anchor"]["number"], x["reason"]) for x in q], [("deploy", 1, 10, "start")])
+        self.assertEqual((loop.terminal, loop.read_terminal(), loop.terminal_hash), (10, 10, "0x%064x" % 10))
+        loop.pub.q.clear()
+        loop.pub.post(loop.epoch, {"name": "11-20", "from": 11, "to": 20, "pv": "0x", "data": b""})
+        loop.jump("proven lag 31 blocks exceeds 30")
+        self.assertFalse((loop.live / "old").exists())
+        self.anchor(loop, 52, loop.jump_info["reason"])
+        q = list(loop.pub.q)
+        self.assertEqual([(x["kind"], x["epoch"], x["anchor"]["number"]) for x in q], [("deploy", 2, 50)])
+        self.assertIn("proven lag", q[0]["reason"])
+        skipped = [e for e in loop.emitted if e["stage"] == "settle" and e["status"] == "skipped"]
+        self.assertEqual((skipped[0]["range"], skipped[0]["skip"]), ("11-20", "abandoned"))
+
+    def test_range_is_queued_and_the_local_terminal_moves_on(self):
+        import ethtx
+        import settle_public
+        loop = self.pub_loop()
+        self.anchor(loop, 6)
+        loop.pub.q.clear()
+        job = z6m_live.Job("range", 5, 6, 1, loop.store)
+        job.hashes = {5: "0x%064x" % 5, 6: "0x%064x" % 6}
+        loop.blocks = {5: {"hash": job.hashes[5]}, 6: {"hash": job.hashes[6]}}
+        loop.poll_head = loop.settle_ready = lambda *a: True
+        loop.wrap_tags = lambda job: {"real": True}
+        pv = bytearray(256)
+        pv[12:20], pv[20:52] = (4).to_bytes(8, "little"), bytes.fromhex("%064x" % 4)
+        pv[84:92], pv[92:124], pv[124:156] = (6).to_bytes(8, "little"), bytes.fromhex(job.hashes[6][2:]), b"\x66" * 32
+        pv = "0x" + pv.hex()
+        loop.ab = types.SimpleNamespace(get=lambda f, t: {"state": "done", "publicValues": pv, "proof": "0xc0de", "jobId": "j1",
+                                                          "real": True}, want=lambda f, t: None, forget=lambda f, t: None,
+                                        clear=lambda: None, summary=lambda: [])
+        cd = Path(loop.calldata_path(job))
+        cd.parent.mkdir(parents=True, exist_ok=True)
+        cd.write_text(json.dumps({"publicValues": pv, "proofBytes": "0xbeef", "isAggregate": True}))
+        loop.terminal, loop.terminal_hash = 4, "0x%064x" % 4
+        loop.settle_job(job)
+        it = loop.pub.q[0]
+        self.assertEqual((it["kind"], it["epoch"], it["name"], it["data"]), ("post", 1, "5-6", ethtx.submit_multi_calldata(
+            ethtx.hexb(pv), [ethtx.hexb("0xbeef"), ethtx.hexb("0xc0de")], 1)))
+        self.assertEqual((loop.terminal, loop.terminal_hash, loop.terminal_root), (6, job.hashes[6], "0x" + "66" * 32))
+        self.assertEqual(settle_public.pv_fields(pv)["anchorNumber"], 4)
+        st = [(e["stage"], e["status"]) for e in loop.emitted]
+        self.assertIn(("settle", "queued"), st)
+        self.assertIn(("range", "done"), st)
+        loop.public_done(it, {"txHash": "0x" + "ab" * 32, "gasUsed": 4625304, "explorerUrl": None, "terminalHash": job.hashes[6]})
+        rows = [json.loads(x) for x in (loop.live / "airbender_events.jsonl").read_text().splitlines()]
+        self.assertEqual([(r["stage"], r["status"]) for r in rows], [("range", "done"), ("settle", "done")])
+        self.assertEqual(rows[1]["txHash"], "0x" + "ab" * 32)
+        loop.write_status()
+        s = json.loads((loop.live / "status.json").read_text())
+        self.assertEqual((s["settleChain"], s["settleChainId"], s["publicSettle"]["maxFeeWei"]), ("local", 31337, 5 * 10 ** 9))

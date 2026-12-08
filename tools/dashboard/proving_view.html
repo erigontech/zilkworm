@@ -202,6 +202,7 @@ details.about li{margin:3px 0}
         <div><div class="lbl" id="hWinL">Proofs</div><div class="val v-md" id="hWin">–</div><div class="foot" id="hWinF"></div></div>
       </div>
     </section>
+    <div class="strip hidden" id="pubset"></div>
     <div class="strip hidden" id="inc"></div>
     <div class="pgrid">
       <section class="card">
@@ -349,7 +350,22 @@ function render(){
       ...inc.slice(0, 4).map(i => h("span", {title:i.detail || ""}, `${kinds[i.type] || i.type} `, blockLink(i.first), i.last !== i.first ? `–${int(i.last)}` : "", h("span", {class:"i"}, i.mock ? " · MOCK emulator loop" : ` · ${i.prover}`))),
       ...(inc.length > 4 ? [h("span", {class:"i"}, `and ${inc.length - 4} more`)] : []));
   }
-  renderLanes(); renderRanges();
+  renderPublicSettle(); renderLanes(); renderRanges();
+}
+
+// ---------- test mode on a public chain: current Multi contract and posting state
+function renderPublicSettle(){
+  const p = P.public_settle, host = $("pubset");
+  host.classList.toggle("hidden", !p);
+  if (!p) return;
+  const short = a => a ? `${a.slice(0, 8)}…${a.slice(-4)}` : "deploying";
+  const why = {gas_price:"posting skipped: ", cost_cap:"posting skipped: ", low_balance:"posting stopped: ", error:"error: "}[p.state];
+  clear(host).append(h("span", {class:"status"}, icon(why ? "warning" : "good"), h("b", null, `Settles 2 of 2 on ${p.chain}`)),
+    h("span", null, "contract ", p.contract_url ? h("a", {href:p.contract_url, target:"_blank", rel:"noopener noreferrer"}, `${short(p.contract)} ↗`) : short(p.contract),
+      p.deploy_reason ? h("span", {class:"i"}, ` · deployed for ${p.deploy_reason}`) : ""),
+    h("span", null, `${int(p.deploys || 0)} deploy${p.deploys === 1 ? "" : "s"} · ${int(p.posted || 0)} posted · ${int(p.skipped || 0)} skipped`),
+    h("span", {class:"i"}, `gas ${p.gas_price_gwei ?? "–"} gwei (cap ${p.cap_gwei}) · balance ${p.balance_eth ?? "–"} ETH (floor ${p.floor_eth})`),
+    why ? h("span", null, h("b", null, why), p.reason || "") : (p.queued ? h("span", {class:"i"}, `${int(p.queued)} queued`) : ""));
 }
 
 // ---------- prover lanes: blocks with proofs along x, gaps collapsed; y = proving time per block
@@ -451,7 +467,8 @@ function lane(svg, p, color, yMax){
 
 // ---------- range proofs, block rows on demand
 function settleCell(r){
-  if (r.public && r.public.length) return h("td", {class:"l"}, ...r.public.map(c => h("a", {href:c.url, target:"_blank", rel:"noopener noreferrer"}, `${c.chain} ↗`)));
+  if (r.public && r.public.length) return h("td", {class:"l"}, ...r.public.map(c => h("a", {href:c.url, target:"_blank", rel:"noopener noreferrer"}, `${c.chain}${r.threshold === 2 ? " 2 of 2" : ""} ↗`)));
+  if (r.settle_note) return h("td", {class:"l mut", title:r.settle_note}, r.settle_note);
   if (r.status === "abandoned") return h("td", {class:"l mut"}, "abandoned");
   if (r.local_tx) return h("td", {class:"l mut"}, r.threshold === 2 ? "2 of 2, local test chain" : "local test chain");
   return h("td", {class:"l mut"}, r.status === "done" ? "not settled" : r.status || "not available");

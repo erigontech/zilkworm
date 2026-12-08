@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Included from the top-level CMakeLists.txt when ZILK_ROLLUP_BACKEND=ON (host only).
 
-add_library(zilk_rollup_prover_service STATIC gpu_pool.cpp http.cpp prove_service.cpp)
+add_library(zilk_rollup_prover_service STATIC airbender_policy.cpp gpu_pool.cpp http.cpp prove_service.cpp)
 target_include_directories(zilk_rollup_prover_service PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(zilk_rollup_prover_service PUBLIC zilk_rollup_driver_common zilk_rollup_guest zilk_rollup_backend
                                                         nlohmann_json::nlohmann_json)

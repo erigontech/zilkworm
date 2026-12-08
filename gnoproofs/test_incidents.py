@@ -2,6 +2,7 @@
 """Unit tests for reorged incidents and the operator resolve CLI: python3 -m unittest test_incidents."""
 import os
 import sqlite3
+import tempfile
 import sys
 import unittest
 
@@ -31,6 +32,30 @@ def block(db, n, h, parent, fetched=1.0):
 
 def status(db, key):
     return db.execute("SELECT status FROM incident WHERE key=?", (key,)).fetchone()[0]
+
+
+class Retention(unittest.TestCase):
+    def test_old_rows_and_files_go_summaries_stay(self):
+        db, ix = mkdb(), Fake()
+        old, new = NOW - 40 * 86400, NOW - 86400
+        block(db, 1, H("a"), H("0"), old)
+        block(db, 2, H("b"), H("a"), new)
+        for n, t in ((1, old), (2, new)):
+            db.execute("INSERT INTO proof(prover_id,block_number,proven_at) VALUES('p',?,?)", (n, t))
+            db.execute("INSERT INTO job_time VALUES('p',?,?,0,0)", (n, H("a")))
+        db.execute("INSERT INTO aggregate(prover_id,range_from,range_to,proven_at) VALUES('p',1,10,?)", (old,))
+        db.execute("INSERT INTO incident(key,type,status,opened_at,resolved_at) VALUES('k','t','resolved',?,?)", (old, old))
+        with tempfile.TemporaryDirectory() as d:
+            ix.proofs_dir, ix.cfg = d, {}
+            fo, fn = os.path.join(d, "old.json"), os.path.join(d, "new.json")
+            for f, t in ((fo, old), (fn, new)):
+                open(f, "w").close()
+                os.utime(f, (t, t))
+            ix.retention(db, NOW)
+            self.assertFalse(os.path.exists(fo))
+            self.assertTrue(os.path.exists(fn))
+        q = lambda t: db.execute("SELECT count(*) FROM " + t).fetchone()[0]
+        self.assertEqual([q("block"), q("proof"), q("job_time"), q("incident"), q("aggregate")], [1, 1, 1, 0, 1])
 
 
 class ReorgSweep(unittest.TestCase):
@@ -131,3 +156,51 @@ class TwoOfTwoSettlement(unittest.TestCase):
         self.assertEqual(tuple(r), (4, 14, "0x" + "22" * 32, 1, "2of2", "confirmed"))
         single = {"topics": [indexer.RANGE_VERIFIED_TOPIC], "data": "0x" + "00" * 96 + "%064x" % 1 + b"zisk".hex() + "00" * 28}
         self.assertEqual(indexer.range_log_fields(single)[1:], (1, "zisk"))
+
+
+class PublicLoopSettlement(unittest.TestCase):
+    """Test mode on a public chain: the tracker follows every Multi the loop deploys."""
+
+    def setUp(self):
+        import json
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        live = os.path.join(self.tmp.name, "live")
+        os.makedirs(os.path.join(live, "old"))
+
+        def rec(a, b, reason, **kw):
+            return dict(chainId=11155111, rangeVerifier=a, deployTx="0x" + b * 32, deployBlock=100, reason=reason,
+                        anchor={"number": 5}, **kw)
+        json.dump(rec("0x" + "aa" * 20, "a1", "jump"), open(os.path.join(live, "deployment.json"), "w"))
+        json.dump(rec("0x" + "bb" * 20, "b1", "start", retiredAt="2026-12-08T10:00:00Z"),
+                  open(os.path.join(live, "old", "deployment.1.json"), "w"))
+        json.dump(rec("0x" + "cc" * 20, "c1", "start", retiredAt="2020-01-01T00:00:00Z"),
+                  open(os.path.join(live, "old", "deployment.0.json"), "w"))
+        json.dump(dict(chainId=31337, rangeVerifier="0x" + "dd" * 20, anchor={"number": 1}),
+                  open(os.path.join(live, "old", "deployment.2.json"), "w"))
+        self.ix = Fake()
+        self.ix.settle_src = {"live_dir": live}
+        self.ix.cfg = {"settlement_chains": [{"name": "Sepolia", "chain_id": 11155111, "rpc": "https://x",
+                                              "explorer_tx": "https://e/tx/<hash>", "contracts": []}]}
+
+    def test_current_and_recently_retired_contracts_are_scanned(self):
+        import unittest.mock
+        with unittest.mock.patch.object(indexer.time, "time", return_value=indexer.ts("2026-12-08T11:00:00Z")):
+            cs = self.ix.settle_contracts()
+        self.assertEqual([(c["address"][:4], c["label"], c["retired"]) for c in cs],
+                         [("0xaa", "2 of 2 Multi (jump)", False), ("0xbb", "2 of 2 Multi (start)", True)])
+        self.assertEqual((cs[0]["from_block"], cs[0]["deployed_tx"], cs[0]["chain"]), (100, "0x" + "a1" * 32, "Sepolia"))
+
+    def test_settle_notes(self):
+        self.assertEqual(indexer.settle_note({"status": "skipped", "reason": "skipped: gas price 0.06 gwei > cap 0.05 gwei"}),
+                         "skipped: gas price 0.06 gwei > cap 0.05 gwei")
+        self.assertEqual(indexer.settle_note({"status": "queued", "chain": "sepolia"}), "queued for sepolia")
+        self.assertEqual(indexer.settle_note({"status": "done", "chainId": 11155111, "chain": "sepolia", "threshold": 2}),
+                         "2 of 2 on Sepolia")
+        self.assertIsNone(indexer.settle_note({"status": "done", "chainId": 31337}))
+
+    def test_anvil_reader_ignores_a_public_deployment(self):
+        self.ix.anvil = "http://127.0.0.1:9"
+        self.ix.state["deployment"] = {"chainId": 11155111, "rangeVerifier": "0x" + "aa" * 20}
+        self.assertIsNone(self.ix.read_anvil(None))

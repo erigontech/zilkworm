@@ -13,6 +13,7 @@ usage: zisk_keys.sh --out keys.json --elf ELF
          [--zisk-home DIR] [--proving-key DIR] [--root-c-verkey FILE] [--hash blake3|poseidon1]
          [--proving-key-snark DIR | --pilfflonk-vkey FILE]
          [--zisk-cli PATH] [--zisk-verifier-sol FILE | --no-sol-check] [--dry-run]
+         [--prune [--keep-keys OLD_keys.json]]
 ZisK $ZISK_TAG (env ZISK_VERSION overrides), final SNARK pilfflonk.
   --elf               guest ELF (required, gives guestElfSha256)
   --block-proof        program VK from a block proof file (words 3..6; word 2 must be 1); no setup; the proof is not verified here
@@ -32,6 +33,11 @@ ZisK $ZISK_TAG (env ZISK_VERSION overrides), final SNARK pilfflonk.
   --zisk-verifier-sol pinned ZiskVerifier.sol for the rootC cross-check (default contracts/lib/zisk-contracts/<hash>/)
   --no-sol-check      skip the rootC cross-check
   --dry-run           print the commands and paths, run nothing
+  --prune             after writing keys.json, delete per-guest files of retired guest programs:
+                      program cache sets (<Hash ID>_*_gpu.bin, .verkey.bin) and recurser dirs whose VK is
+                      neither this program's nor --keep-keys'; and every *.consttree under the proving key
+                      (CPU setup output; GPU proving reads .const_gpu)
+  --keep-keys         keys.json of the guest program it replaces (one rollback generation), kept by --prune
 Path rules (zisk $ZISK_TAG, measured on the GPU box):
   program VK     \${ZISK_CACHE_DIR:-\$ZISK_HOME/cache}/<Hash ID>_<keyhash>_<rows>_<hash>_2_2.verkey.bin
   rootC  <proving key>/zisk/vadcop_final/vadcop_final.verkey.bin (or .json)
@@ -45,7 +51,7 @@ EOF
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT="" ELF="" BLOCK_PROOF="" PROGRAM_VK_FILE="" FOLD_PROOF="" TOML="" REC_VK_FILE="" REC_ID="" ZH="${ZISK_HOME:-$HOME/.zisk}"
-PK="" ROOTC_FILE="" HASH=blake3 PKS="" PF_VK="" CLI=cargo-zisk SOL="" SOLCHECK=1 DRY=0
+PK="" ROOTC_FILE="" HASH=blake3 PKS="" PF_VK="" CLI=cargo-zisk SOL="" SOLCHECK=1 DRY=0 PRUNE=0 KEEP_KEYS=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --out) OUT="$2"; shift 2 ;;
@@ -66,6 +72,8 @@ while [ $# -gt 0 ]; do
     --zisk-verifier-sol) SOL="$2"; shift 2 ;;
     --no-sol-check) SOLCHECK=0; shift ;;
     --dry-run) DRY=1; shift ;;
+    --prune) PRUNE=1; shift ;;
+    --keep-keys) KEEP_KEYS="$2"; shift 2 ;;
     -h|--help) usage ;;
     *) echo "zisk_keys: unknown argument $1" >&2; usage ;;
   esac
@@ -79,6 +87,8 @@ case "$HASH" in blake3|poseidon1) ;; *) die "--hash must be blake3 or poseidon1,
 n=0; for v in "$FOLD_PROOF" "$REC_VK_FILE" "$REC_ID" "$TOML"; do [ -z "$v" ] || n=$((n + 1)); done
 [ "$n" = 1 ] || die "give exactly one of --fold-proof, --recurser-verkey, --recurser-id, --aggregation-toml"
 [ -f "$ELF" ] || die "no ELF at $ELF"
+[ -z "$KEEP_KEYS" ] || [ "$PRUNE" = 1 ] || die "--keep-keys needs --prune"
+[ -z "$KEEP_KEYS" ] || [ -f "$KEEP_KEYS" ] || die "no keys file at $KEEP_KEYS"
 
 export ZISK_HOME="$ZH"
 CACHE="${ZISK_CACHE_DIR:-$ZH/cache}"
@@ -226,3 +236,31 @@ echo "rootC     $ROOTC  <- $ROOTC_FILE"
 echo "recurserVK    $REC_VK  <- $REC_SRC"
 echo "pilfflonkVk   $PFH  <- $PF_VK"
 echo "keys.json: $OUT"
+
+[ "$PRUNE" = 1 ] || exit 0
+keep_p=("$PROGRAM_VK") keep_r=("$REC_VK")
+if [ -n "$KEEP_KEYS" ]; then
+  keep_p+=("$(jq -r '.programVK // empty' "$KEEP_KEYS")")
+  keep_r+=("$(jq -r '.recurserVK // empty' "$KEEP_KEYS")")
+fi
+kept() {  # vk list...
+  local v=${1,,} k; shift
+  for k in "$@"; do [ "$v" = "${k,,}" ] && return 0; done
+  return 1
+}
+for f in "$CACHE"/*_"$HASH"_*.verkey.bin; do
+  [ -f "$f" ] && [ "$(stat -c %s "$f")" = 32 ] || continue
+  kept "$(vk_bin "$f")" "${keep_p[@]}" && continue
+  rm -f -- "${f%.verkey.bin}_gpu.bin" "$f"
+  echo "pruned program cache $(basename "${f%.verkey.bin}")"
+done
+for d in "$ZH"/recurser/provingKey/recurser/*/; do
+  f="$d/recurser_aggregator.verkey.bin"
+  [ -f "$f" ] && [ "$(stat -c %s "$f")" = 32 ] || continue
+  kept "$(vk_bin "$f")" "${keep_r[@]}" && continue
+  rm -rf -- "$d"
+  echo "pruned recurser $(basename "$d")"
+done
+n=$(find "$PK_DIR" -name '*.consttree' | wc -l)
+find "$PK_DIR" -name '*.consttree' -delete
+echo "pruned $n .consttree files under $PK_DIR"

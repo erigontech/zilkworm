@@ -21,5 +21,6 @@
     "System": "/",
     "Data": "/var/lib/zilkworm-node"
   },
+  "box_health_url": "http://127.0.0.1:18961/v1/health",
   "build_tag_file": "/path/to/run/current.tag"
 }

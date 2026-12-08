@@ -93,6 +93,8 @@ CUDAARCHS=120 ./cargo_44g.sh     # same cargo args as above; fetches matter-labs
 | per block, paired (two runs, both orders) | | -1.1 to -1.3 % median, faster in 206 and 211 of 215 |
 | VRAM | 31.2 GB | 45.5 GB |
 
+`patches/airbender_shared_programs.patch` lets one `ProgramProver` hold several guest programs (`with_programs`, `prove_program_words`) and takes the recursion unrolled depth per proof; `prove-shared-dir` uses it. `build.rs` turns that code on when `Z6M_AIRBENDER_PATCHED` is set, which `cargo_44g.sh` does. `Z6M_CARGO_CMD=test ./cargo_44g.sh` runs the tests against the patched pipeline.
+
 The guest binary must be built separately:
 ```bash
 cd ../guest_airbender && make z6m_guest
@@ -192,6 +194,23 @@ z6m_prover_airbender --guest-bin <rollup guest> prove-range-dir --in-dir in --ou
 | Stop | SIGTERM finishes the current job first |
 
 The proving service runs it as the Airbender range job kind (`docs/rollup/proving_api.md`).
+
+### `prove-shared-dir`: one resident for range and block proofs
+
+```bash
+z6m_prover_airbender --guest-bin <block guest> prove-shared-dir --range-guest <rollup guest> \
+  --in-dir in --out-dir out --vk <block vk> --max-blocks 20 --calldata-bin <airbender_l1_calldata>
+```
+
+| Item | Behaviour |
+|---|---|
+| Setup | Both guest programs in one prover: one GPU arena and host trace pool, recursion programs shared; `ready` event lists `programs` |
+| Input | `<job>.range` as in `prove-range-dir`, `flatWitnessBundle<N>.mfbd` as in `prove-dir`; oldest first, one at a time |
+| Range proof | `ProofTarget::L1`, `RECURSION_UNROLLED_LAYERS` (default 0), same output as `prove-range-dir` |
+| Block proof | `RecursionUnified`, automatic unrolled depth (`--block-unrolled-layers` overrides), verified against `--vk`, same output as `prove-dir` |
+| Build | Needs `./cargo_44g.sh`; other builds exit with an error |
+
+The proving service runs it with `--airbender-shared` and decides the order (`docs/rollup/proving_api.md`).
 
 ### `--service` — continuous proving service
 

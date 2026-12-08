@@ -14,6 +14,7 @@ usage: deploy_settlement.sh [--chain sepolia] [--rpc URL] --poster-key-file PATH
          --guest-elf-sha256 HEX --program-vk 0x.. --root-c 0x.. --recurser-vk 0x..
          --anchor-block N (--gnosis-rpc URL | --beacon-api URL | --anchor-json FILE)
          [--zisk-verifier ADDR [--adapter ADDR]] [--airbender-program 0x..]
+         [--airbender-setup ADDR --airbender-registry ADDR --airbender-wrap-verifier ADDR --airbender-adapter ADDR]
          [--poster ADDR] [--max-fee-gwei 5] [--max-cost-eth 0.05] [--priority-gwei G]
          [--zisk-version 1.4.0-alpha] [--hash-family blake3]
          [--out FILE] [--state-dir DIR] [--record FILE]... [--no-tree-record]
@@ -25,6 +26,9 @@ usage: deploy_settlement.sh [--chain sepolia] [--rpc URL] --poster-key-file PATH
   --airbender-program  2 of 2 mode: deploy the Airbender setup data contract, null registry, wrap verifier and
                      adapter, then GnosisRangeVerifierMulti over the ZisK leg and an Airbender leg whose program
                      key is this auxInput (recursion chain hash of the Airbender rollup guest program's L1 wrap)
+  --airbender-setup, --airbender-registry, --airbender-wrap-verifier, --airbender-adapter
+                     2 of 2 mode: reuse these deployed Airbender contracts (code hash, wrap verifier link still
+                     checked); with all six reuse flags only GnosisRangeVerifierMulti is deployed
   --poster           expected wallet; must equal the chain entry's pinned wallet
   --gnosis-rpc       loopback Gnosis node (chain id 100) to read block N's hash and state root
   --beacon-api       loopback Gnosis beacon API (DEPOSIT_CHAIN_ID 100) to read block N's hash and state root
@@ -46,7 +50,7 @@ EOF
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 C="$ROOT/contracts"
 SIGNER="$ROOT/rollup/live/settle_signer.py"
-AB_PROGRAM="" CHAIN=sepolia RPC="" KEY_FILE="" REUSE_ZV="" REUSE_AD="" ELF_SHA="" PROGRAM_VK="" ROOT_C="" REC_VK="" AN="" GNOSIS_RPC="" BEACON_API="" ANCHOR_JSON="" POSTER=""
+AB_PROGRAM="" AB_SD="" AB_NR="" AB_WV="" AB_AA="" CHAIN=sepolia RPC="" KEY_FILE="" REUSE_ZV="" REUSE_AD="" ELF_SHA="" PROGRAM_VK="" ROOT_C="" REC_VK="" AN="" GNOSIS_RPC="" BEACON_API="" ANCHOR_JSON="" POSTER=""
 MAX_FEE_GWEI=5 MAX_COST_ETH=0.05 PRIO_GWEI="" OUT="" STATE_DIR="" TREE_RECORD=1
 RECORDS=()
 while [ $# -gt 0 ]; do
@@ -66,6 +70,10 @@ while [ $# -gt 0 ]; do
     --zisk-verifier) REUSE_ZV="$2"; shift 2 ;;
     --adapter) REUSE_AD="$2"; shift 2 ;;
     --airbender-program) AB_PROGRAM="$2"; shift 2 ;;
+    --airbender-setup) AB_SD="$2"; shift 2 ;;
+    --airbender-registry) AB_NR="$2"; shift 2 ;;
+    --airbender-wrap-verifier) AB_WV="$2"; shift 2 ;;
+    --airbender-adapter) AB_AA="$2"; shift 2 ;;
     --max-fee-gwei) MAX_FEE_GWEI="$2"; shift 2 ;;
     --max-cost-eth) MAX_COST_ETH="$2"; shift 2 ;;
     --priority-gwei) PRIO_GWEI="$2"; shift 2 ;;
@@ -92,6 +100,11 @@ ELF_SHA=$(lc "${ELF_SHA#0x}")
 for v in "$REUSE_ZV" "$REUSE_AD"; do [ -z "$v" ] || [[ "$v" =~ ^0x[0-9a-fA-F]{40}$ ]] || die "not an address: '$v'"; done
 [ -z "$REUSE_AD" ] || [ -n "$REUSE_ZV" ] || die "--adapter needs --zisk-verifier"
 REUSE_ZV=$(lc "$REUSE_ZV"); REUSE_AD=$(lc "$REUSE_AD")
+for v in "$AB_SD" "$AB_NR" "$AB_WV" "$AB_AA"; do [ -z "$v" ] || [[ "$v" =~ ^0x[0-9a-fA-F]{40}$ ]] || die "not an address: '$v'"; done
+[ -z "$AB_SD$AB_NR$AB_WV$AB_AA" ] || [ -n "$AB_PROGRAM" ] || die "Airbender reuse flags need --airbender-program"
+[ -z "$AB_WV" ] || { [ -n "$AB_SD" ] && [ -n "$AB_NR" ]; } || die "--airbender-wrap-verifier needs --airbender-setup and --airbender-registry"
+[ -z "$AB_AA" ] || [ -n "$AB_WV" ] || die "--airbender-adapter needs --airbender-wrap-verifier"
+AB_SD=$(lc "$AB_SD"); AB_NR=$(lc "$AB_NR"); AB_WV=$(lc "$AB_WV"); AB_AA=$(lc "$AB_AA")
 [ -f "$KEY_FILE" ] || die "no key file at $KEY_FILE"
 ZISK_TAG="v${ZISK_VERSION#v}"
 case "$HASH_FAMILY" in blake3) FAMILY_ID=0 PROOF_WORDS=211 ;; poseidon1) FAMILY_ID=1 PROOF_WORDS=69 ;;
@@ -157,7 +170,7 @@ STATE_DIR="${STATE_DIR:-$C/deployments}"
 # The initcode the signer checks against, so the two cannot disagree.
 art() { python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import settle_signer; print("0x" + settle_signer.initcode(*sys.argv[2:]).hex())' "$ROOT/rollup/live" "$C" "$1" "$HASH_FAMILY"; }
 AB_SET=(); [ -z "$AB_PROGRAM" ] || AB_SET=(AirbenderSetupData AirbenderNullRegistry GkrWhirVerifier AirbenderVerifierAdapter GnosisRangeVerifierMulti)
-SET_KEY="$( { printf '%s\n' "$CHAIN" "$cid" "$POSTER" "$PROGRAM_VK" "$ROOT_C" "$REC_VK" "$AN" "$AH" "$AS" "$ZISK_TAG" "$HASH_FAMILY" "$REUSE_ZV" "$REUSE_AD" "$AB_PROGRAM"
+SET_KEY="$( { printf '%s\n' "$CHAIN" "$cid" "$POSTER" "$PROGRAM_VK" "$ROOT_C" "$REC_VK" "$AN" "$AH" "$AS" "$ZISK_TAG" "$HASH_FAMILY" "$REUSE_ZV" "$REUSE_AD" "$AB_PROGRAM" "$AB_SD" "$AB_NR" "$AB_WV" "$AB_AA"
   for n in ZiskVerifier ZiskVerifierAdapter GnosisRangeVerifier ${AB_SET[@]+"${AB_SET[@]}"}; do art "$n"; done; } | sha256sum | cut -c1-16)"
 JDIR="$STATE_DIR/journal/$CHAIN-$POSTER-$SET_KEY"
 mkdir -p "$JDIR"
@@ -212,15 +225,19 @@ echo "ZiskVerifierAdapter $AD proofWords=$pw proofSystem=$PS tx $(field "$AD_OUT
 
 if [ -n "$AB_PROGRAM" ]; then
   MANIFEST="$C/airbender/setup.json"
-  SD_OUT="$(deploy AirbenderSetupData "")"; SD="$(field "$SD_OUT" contractAddress)"
+  if [ -n "$AB_SD" ]; then SD_OUT="$(reuse AirbenderSetupData "$AB_SD")"; else SD_OUT="$(deploy AirbenderSetupData "")"; fi
+  SD="$(field "$SD_OUT" contractAddress)"
   SD_HASH="$(lc "$(cast codehash --rpc-url "$RPC" "$SD")")"
   [ "$SD_HASH" = "$(lc "$(jq -r .contract.runtime_hash "$MANIFEST")")" ] || die "setup data $SD code hash $SD_HASH is not the manifest's"
-  NR_OUT="$(deploy AirbenderNullRegistry "")"; NR="$(field "$NR_OUT" contractAddress)"
+  if [ -n "$AB_NR" ]; then NR_OUT="$(reuse AirbenderNullRegistry "$AB_NR")"; else NR_OUT="$(deploy AirbenderNullRegistry "")"; fi
+  NR="$(field "$NR_OUT" contractAddress)"
   FINAL_PC="$(jq -r .final_pc "$MANIFEST")"
-  WV_OUT="$(deploy GkrWhirVerifier "constructor(address,address,bytes32,uint32)" "$NR" "$SD" "$SD_HASH" "$FINAL_PC")"
+  if [ -n "$AB_WV" ]; then WV_OUT="$(reuse GkrWhirVerifier "$AB_WV")"
+  else WV_OUT="$(deploy GkrWhirVerifier "constructor(address,address,bytes32,uint32)" "$NR" "$SD" "$SD_HASH" "$FINAL_PC")"; fi
   WV="$(field "$WV_OUT" contractAddress)"
   AB_ROOT="$(lc "$(cast codehash --rpc-url "$RPC" "$WV")")"
-  AA_OUT="$(deploy AirbenderVerifierAdapter "constructor(address)" "$WV")"; AA="$(field "$AA_OUT" contractAddress)"
+  if [ -n "$AB_AA" ]; then AA_OUT="$(reuse AirbenderVerifierAdapter "$AB_AA")"; else AA_OUT="$(deploy AirbenderVerifierAdapter "constructor(address)" "$WV")"; fi
+  AA="$(field "$AA_OUT" contractAddress)"
   [ "$(lc "$(call "$AA" 'wrapVerifier()(address)')")" = "$(lc "$WV")" ] || die "Airbender adapter $AA does not call $WV"
   ABPS="$(cast parse-bytes32-string "$(call "$AA" 'proofSystem()(bytes32)')")"
   echo "Airbender: setup data $SD, registry $NR, wrap verifier $WV (code hash $AB_ROOT), adapter $AA ($ABPS)"

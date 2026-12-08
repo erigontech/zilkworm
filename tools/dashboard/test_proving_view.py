@@ -40,6 +40,20 @@ def data():
 
 
 class Model(unittest.TestCase):
+    def test_per_block_feed_shares_its_range_provers_slot(self):
+        d = data()
+        d["series"]["provers"]["zilkworm-airbender-block"] = [row(205, share=3900), row(207, share=4000)]
+        d["provers"]["items"][1]["prover"]["aggregates"] = True
+        d["provers"]["items"].append(dict(prover=dict(id="zilkworm-airbender-block", name="Zilkworm on Airbender, block proofs",
+                                                      aggregates=False), tools=[dict(gpu="1")]))
+        m = pv.model(d, 230, NOW, "7d")
+        slots = {p["id"]: p["slot"] for p in m["provers"]}
+        self.assertEqual(slots["zilkworm-airbender-block"], slots["zilkworm-airbender"])
+        self.assertNotEqual(slots["zilkworm-zisk"], slots["zilkworm-airbender"])
+        b = next(p for p in m["provers"] if p["id"] == "zilkworm-airbender-block")
+        self.assertEqual((b["name"], b["proofs"], b["aggregates"]), ("Airbender, block proofs", 2, False))
+        self.assertEqual(m["latest"]["block"], 207)
+
     def test_hero_and_state(self):
         m = pv.model(data(), 1103, NOW, "7d")
         self.assertEqual(m["latest"]["block"], 201)  # highest block any real prover proved
@@ -91,6 +105,24 @@ class Model(unittest.TestCase):
                          [("zilkworm-zisk", 52000), ("zilkworm-airbender", 31700)])
         one = next(r for r in pv.model(data(), 230, NOW, "7d")["ranges"] if r["first"] == 101)
         self.assertEqual((len(one["legs"]), one["threshold"]), (1, None))
+
+    def test_public_settle_strip_and_skipped_ranges(self):
+        d = data()
+        self.assertIsNone(pv.model(d, 230, NOW)["public_settle"])
+        d["summary"]["loop"] = dict(mode="test", publicSettle=dict(
+            chain="sepolia", chainId=11155111, contract="0x" + "ab" * 20, contractUrl="https://e/address/0xab",
+            deployReason="proven lag 31 blocks exceeds 30", deploys=3, posted=7, skipped=1, state="gas_price",
+            reason="gas price 0.06 gwei > cap 0.05 gwei", gasPriceWei=6 * 10 ** 7, maxFeeWei=5 * 10 ** 7,
+            balanceWei=9 * 10 ** 18, minBalanceWei=2 * 10 ** 18))
+        d["aggregates"]["items"].insert(0, dict(prover_id="zilkworm-zisk", range_from=130, range_to=139, is_mock=0, status="done",
+                                                proven_at=NOW - 10, spans=[[130, 139]], settle_note="skipped: gas price 0.06 gwei > cap 0.05 gwei"))
+        m = pv.model(d, 230, NOW, "7d")
+        ps = m["public_settle"]
+        self.assertEqual((ps["chain"], ps["state"], ps["gas_price_gwei"], ps["cap_gwei"], ps["balance_eth"], ps["floor_eth"]),
+                         ("Sepolia", "gas_price", 0.06, 0.05, 9.0, 2.0))
+        self.assertEqual((ps["deploys"], ps["deploy_reason"], ps["contract_url"]), (3, "proven lag 31 blocks exceeds 30", "https://e/address/0xab"))
+        r = next(r for r in m["ranges"] if r["first"] == 130)
+        self.assertEqual(r["settle_note"], "skipped: gas price 0.06 gwei > cap 0.05 gwei")
 
     def test_lists(self):
         b = pv.block_rows(data(), 102, 103)
@@ -171,6 +203,17 @@ class Redirect(unittest.TestCase):
                 got = (e.code, e.headers.get("Location"))
             self.assertEqual(got, (code, loc))
         srv.shutdown()
+
+
+class BoxDisk(unittest.TestCase):
+    def test_health_disk_in_gib(self):
+        g = 1 << 30
+        b = nd.box_disk({"disk": {"jobStoreBytes": 3 * g, "jobsFs": {"usedBytes": 50 * g, "freeBytes": 50 * g, "totalBytes": 100 * g},
+                                  "usageFs": {"usedBytes": 80 * g, "freeBytes": 20 * g, "totalBytes": 100 * g}, "usagePath": "/root"}})
+        self.assertEqual(b["job_store_gib"], 3.0)
+        self.assertEqual((b["jobs"]["pct"], b["root"]["free_gib"]), (50, 20.0))
+        self.assertIsNone(nd.box_disk({}))
+        self.assertIsNone(nd.fetch_box("http://127.0.0.1:1/v1/health"))
 
 
 if __name__ == "__main__":

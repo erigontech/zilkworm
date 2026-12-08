@@ -1,0 +1,191 @@
+diff --git a/prover_pipeline/src/lib.rs b/prover_pipeline/src/lib.rs
+index d778530b..698946d5 100644
+--- a/prover_pipeline/src/lib.rs
++++ b/prover_pipeline/src/lib.rs
+@@ -548,6 +548,7 @@ fn advance_to_target(
+     target: ProofTarget,
+     mode: SoundnessMode,
+     batch_id: u64,
++    unrolled_layers: Option<usize>,
+ ) -> RecursionState {
+     if state.stage < target && state.stage < ProofTarget::RecursionUnified {
+         state = advance_standard_stages(
+@@ -556,6 +557,7 @@ fn advance_to_target(
+             state,
+             target.min(ProofTarget::RecursionUnified),
+             batch_id,
++            unrolled_layers,
+         );
+     }
+     if state.stage < ProofTarget::Compression && target >= ProofTarget::Compression {
+@@ -756,6 +758,7 @@ fn advance_standard_stages(
+     mut state: RecursionState,
+     target: ProofTarget,
+     batch_id: u64,
++    unrolled_layers: Option<usize>,
+ ) -> RecursionState {
+     if target == ProofTarget::Base {
+         return state;
+@@ -763,7 +766,6 @@ fn advance_standard_stages(
+ 
+     let mut chain =
+         rebuild_chain(&state.chain_end_params).expect("recursion state has a base layer");
+-    let unrolled_layers = recursion_unrolled_layers();
+     let switch_cycles = unrolled_layers.is_none().then(unified_switch_cycles);
+ 
+     // === Unrolled recursion layers. ===
+@@ -958,13 +960,27 @@ pub struct ProgramProver {
+     config: ProgramProverConfig,
+     backend: BackendImpl,
+     fsv: FsvPrograms,
++    /// Base-layer handle keys of every program this session registered.
++    programs: BTreeSet<HandleKey>,
+ }
+ 
+ impl ProgramProver {
+     pub fn new(source: ProgramSource, config: ProgramProverConfig) -> Result<Self, String> {
++        Self::with_programs(source, Vec::new(), config)
++    }
++
++    /// One backend and device arena for `source` and every `extra` program.
++    pub fn with_programs(
++        source: ProgramSource,
++        extra: Vec<ProgramSource>,
++        config: ProgramProverConfig,
++    ) -> Result<Self, String> {
+         let fsv = FsvPrograms::load(config.target, config.soundness_mode);
+         // Resolve source errors before creating the backend's worker pools and buffers.
+-        let loaded = load_program(&source)?;
++        let mut loaded = vec![load_program(&source)?];
++        for program in &extra {
++            loaded.push(load_program(program)?);
++        }
+         let backend = match config.backend {
+             ProverBackend::Cpu => BackendImpl::Cpu(PipelineBackend::new(&config)),
+             ProverBackend::Gpu => {
+@@ -984,18 +1000,23 @@ impl ProgramProver {
+                 }
+             }
+         };
++        let programs = loaded
++            .iter()
++            .map(|l| handle_key(ExecutionKind::Unrolled, MachineType::FullUnsigned, &l.bin_u32, &l.text_u32))
++            .collect();
+         let mut prover = Self {
+             source,
+             fsv,
+             config,
+             backend,
++            programs,
+         };
+         prover.register_pipeline_binaries(&loaded);
+         Ok(prover)
+     }
+ 
+-    /// Register the complete pipeline from the user program through the target.
+-    fn register_pipeline_binaries(&mut self, loaded: &LoadedProgram) {
++    /// Register the complete pipeline from each user program through the target.
++    fn register_pipeline_binaries(&mut self, loaded: &[LoadedProgram]) {
+         let started = Instant::now();
+         let cycles_bound = self.config.cycles_bound;
+         if let Some(cycles_bound) = cycles_bound {
+@@ -1004,13 +1025,26 @@ impl ProgramProver {
+                 "cycle bound {cycles_bound} exceeds the execution limit {MAX_EXECUTION_CYCLES}"
+             );
+         }
+-        let registrations = pipeline_registrations(
+-            loaded,
+-            self.config.target,
+-            self.config.soundness_mode,
+-            cycles_bound,
+-            &self.fsv,
+-        );
++        let mut registrations = BTreeMap::new();
++        for program in loaded {
++            for (key, registration) in pipeline_registrations(
++                program,
++                self.config.target,
++                self.config.soundness_mode,
++                cycles_bound,
++                &self.fsv,
++            ) {
++                match registrations.entry(key) {
++                    std::collections::btree_map::Entry::Vacant(e) => {
++                        e.insert(registration);
++                    }
++                    std::collections::btree_map::Entry::Occupied(mut e) => {
++                        let r: &mut BinaryRegistration = e.get_mut();
++                        r.profiles.extend(registration.profiles);
++                    }
++                }
++            }
++        }
+         let count = registrations.len();
+         register_pipeline_plan(self.backend.as_dyn(), registrations);
+         log::info!(
+@@ -1083,7 +1117,36 @@ impl ProgramProver {
+         batch_id: u64,
+         input_words: Vec<u32>,
+     ) -> Result<ProofArtifact, String> {
+-        let loaded = load_program(&self.source)?;
++        let source = self.source.clone();
++        let target = self.config.target;
++        self.prove_program_words(&source, target, recursion_unrolled_layers(), batch_id, input_words)
++    }
++
++    /// `prove_words` for any registered program, to any target up to the session's.
++    pub fn prove_program_words(
++        &mut self,
++        source: &ProgramSource,
++        target: ProofTarget,
++        unrolled_layers: Option<usize>,
++        batch_id: u64,
++        input_words: Vec<u32>,
++    ) -> Result<ProofArtifact, String> {
++        if target > self.config.target {
++            return Err(format!(
++                "target {target:?} is past the session's target {:?}",
++                self.config.target
++            ));
++        }
++        let loaded = load_program(source)?;
++        let key = handle_key(
++            ExecutionKind::Unrolled,
++            MachineType::FullUnsigned,
++            &loaded.bin_u32,
++            &loaded.text_u32,
++        );
++        if !self.programs.contains(&key) {
++            return Err(format!("program {source} is not registered in this session"));
++        }
+ 
+         // Base layer: the user program, unrolled, full-unsigned ISA.
+         let start = Instant::now();
+@@ -1123,12 +1186,17 @@ impl ProgramProver {
+             self.backend.as_dyn(),
+             &self.fsv,
+             state,
+-            self.config.target,
++            target,
+             self.config.soundness_mode,
+             batch_id,
++            unrolled_layers,
+         );
+ 
+-        Ok(finalize_artifact(&self.config, batch_id, &loaded, state))
++        let config = ProgramProverConfig {
++            target,
++            ..self.config.clone()
++        };
++        Ok(finalize_artifact(&config, batch_id, &loaded, state))
+     }
+ 
+     /// Verify and continue an artifact using this session's registered pipeline.
+@@ -1160,6 +1228,7 @@ impl ProgramProver {
+             self.config.target,
+             self.config.soundness_mode,
+             batch_id,
++            recursion_unrolled_layers(),
+         );
+ 
+         Ok(finalize_artifact(&self.config, batch_id, &loaded, state))

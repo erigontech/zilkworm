@@ -181,6 +181,23 @@ std::vector<std::string> airbender_range_argv(const BackendConfig& c, const fs::
     return a;
 }
 
+std::vector<std::string> airbender_shared_argv(const BackendConfig& c, const fs::path& in_dir, const fs::path& out_dir,
+                                               const std::string& gpu_label) {
+    std::vector<std::string> a = {c.airbender_bin.string(), "--guest-bin", c.airbender_guest.string(), "prove-shared-dir",
+                                  "--range-guest", c.airbender_range_guest.string(), "--in-dir", in_dir.string(), "--out-dir",
+                                  out_dir.string(), "--vk", c.airbender_vk.string(), "--max-blocks",
+                                  std::to_string(c.airbender_range_max_blocks), "--keep", "16", "--keep-proofs", "8"};
+    if (!c.airbender_calldata.empty()) {
+        a.push_back("--calldata-bin");
+        a.push_back(c.airbender_calldata.string());
+    }
+    if (!gpu_label.empty()) {
+        a.push_back("--gpu-label");
+        a.push_back(gpu_label);
+    }
+    return a;
+}
+
 Result<std::unique_ptr<ProofBackend>> make_airbender_backend(const BackendConfig& config) {
     auto id = airbender_identity(config);
     if (!id) return std::unexpected(id.error());
