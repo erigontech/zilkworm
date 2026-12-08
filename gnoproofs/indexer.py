@@ -74,6 +74,8 @@ CREATE TABLE IF NOT EXISTS job_time(prover_id TEXT, block_number INTEGER, block_
   block_ms INTEGER, PRIMARY KEY(prover_id, block_number, block_hash));
 CREATE TABLE IF NOT EXISTS cursor(name TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS segment(prover_id TEXT, run TEXT, first_block INTEGER, last_block INTEGER, PRIMARY KEY(prover_id, run));
+CREATE TABLE IF NOT EXISTS block_skip(prover_id TEXT, block_number INTEGER, at REAL, reason TEXT,
+  PRIMARY KEY(prover_id, block_number));
 CREATE TABLE IF NOT EXISTS skipped_span(prover_id TEXT, run TEXT, first_block INTEGER, last_block INTEGER, at REAL, reason TEXT,
   PRIMARY KEY(prover_id, first_block));
 """
@@ -216,7 +218,10 @@ class Indexer:
         jt = {r[1] for r in db.execute("PRAGMA table_info(job_time)")}
         if "leaf_ms" in jt and "block_ms" not in jt:
             db.execute("ALTER TABLE job_time RENAME COLUMN leaf_ms TO block_ms")
+        fresh_skip = not db.execute("SELECT 1 FROM sqlite_master WHERE name='block_skip'").fetchone()
         db.executescript(SCHEMA)
+        if fresh_skip:
+            self.backfill_skips(db)
         have = {r[1] for r in db.execute("PRAGMA table_info(proof)")}
         for col, typ in (("tool", "TEXT"), ("hardware_id", "TEXT"), ("engine", "TEXT"), ("prover_verified", "INTEGER"),
                          ("timings", "TEXT"), ("run", "TEXT DEFAULT ''"), ("proof_first", "INTEGER"), ("proof_last", "INTEGER"),
@@ -242,6 +247,24 @@ class Indexer:
                 json.dumps(["team", "zkvm", "execution_client", "proving_mode", "hardware"])))
         db.commit()
         db.close()
+
+    def backfill_skips(self, db):
+        """Per-block skipped events read before block_skip existed."""
+        for src in self.sources:
+            try:
+                with open(src.get("events") or "", "rb") as f:
+                    for line in f:
+                        if b'"skipped"' not in line:
+                            continue
+                        try:
+                            e = json.loads(line)
+                        except ValueError:
+                            continue
+                        if e.get("event") == "skipped" and e.get("block") is not None and e.get("ts"):
+                            db.execute("INSERT OR REPLACE INTO block_skip VALUES(?,?,?,?)",
+                                       (src["prover"], e["block"], ts(e["ts"]), e.get("reason")))
+            except OSError:
+                pass
 
     def cur_get(self, db, name, default=None):
         r = db.execute("SELECT value FROM cursor WHERE name=?", (name,)).fetchone()
@@ -350,6 +373,8 @@ class Indexer:
             elif status == "skipped":
                 sk = self.state.setdefault("skipped", {})
                 sk[prover] = sk.get(prover, 0) + 1
+                if n is not None:
+                    db.execute("INSERT OR REPLACE INTO block_skip VALUES(?,?,?,?)", (prover, n, t, e.get("reason")))
             elif status == "proven":
                 size = ev(e, "proofBytes", "proofSizeBytes", "proofSize")
                 gpu = ev(e, "gpu", "gpuId")
@@ -708,6 +733,7 @@ class Indexer:
             name, url = "chain:%s:%s" % (c["chain_id"], c["address"]), c["rpc"]
             latest = hexint(rpc(url, "eth_blockNumber", []))
             self.state.setdefault("chain_heads", {})[c["chain"]] = latest
+            latest -= 2  # load-balanced RPC nodes lag the head
             last = self.cur_get(db, name, c["from_block"] - 1)
             step = 20000
             while last < latest:
@@ -883,7 +909,8 @@ class Indexer:
                 continue
             rows = db.execute("""SELECT b.number FROM block b WHERE b.timestamp<? AND EXISTS (SELECT 1 FROM segment g
                 WHERE g.prover_id=? AND b.number BETWEEN g.first_block AND coalesce(g.last_block, 1<<62)) AND NOT EXISTS
-                (SELECT 1 FROM skipped_span s WHERE s.prover_id=? AND b.number BETWEEN s.first_block AND s.last_block) AND NOT EXISTS
+                (SELECT 1 FROM skipped_span s WHERE b.number BETWEEN s.first_block AND s.last_block) AND NOT EXISTS
+                (SELECT 1 FROM block_skip k WHERE k.prover_id=? AND k.block_number=b.number) AND NOT EXISTS
                 (SELECT 1 FROM proof p WHERE p.prover_id=? AND p.block_number=b.number AND p.claimed_hash=b.hash
                 AND p.publics_check<>'mismatch') ORDER BY b.number""", (now - GRACE_S, pr, pr, pr)).fetchall()
             runs, cur = [], None
@@ -923,6 +950,7 @@ class Indexer:
             cut = now - detail_s
             db.execute("DELETE FROM proof WHERE proven_at < ?", (cut,))
             db.execute("DELETE FROM block WHERE fetched_at < ?", (cut,))
+            db.execute("DELETE FROM block_skip WHERE at < ?", (cut,))
             db.execute("DELETE FROM job_time WHERE block_number < coalesce((SELECT min(number) FROM block), 0)")
             db.execute("DELETE FROM incident WHERE status!='open' AND resolved_at < ?", (cut,))
 

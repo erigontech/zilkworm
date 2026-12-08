@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, urlparse
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import indexer  # noqa: E402
+import membership  # noqa: E402
 from indexer import GRACE_S, connect, decode_publics  # noqa: E402
 
 CSP = ("default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; "
@@ -219,6 +220,21 @@ class Api:
                 items.append(dict(dict(b), proofs={p: dict(self.proof_brief(bp.get(p), b, now) or {}, status=label(bp.get(p), b, now))
                                                    for p, s in ws.items() if s is not None and inseg(p, b["number"])}))
             return {"provers": list(ws), "items": items, "next_before": rows[-1]["number"] if len(rows) == lim else None}
+        finally:
+            db.close()
+
+    def membership(self, qs):
+        flt = qs.get("filter", "all")
+        if flt not in membership.FILTERS:
+            raise ValueError(flt)
+        lim = max(1, min(500, int(qs.get("limit", 200))))
+        before = int(qs["before"]) if qs.get("before") else 1 << 62
+        db = self.db()
+        try:
+            ex = {c["name"]: c.get("explorer_tx") for c in self.cfg.get("settlement_chains", [])}
+            out = membership.window(db, before, lim, flt, roles=self.cfg.get("block_roles") or membership.ROLES, explorers=ex)
+            out["head"] = self.ix.state.get("erigon_head")
+            return out
         finally:
             db.close()
 
@@ -501,6 +517,7 @@ def host_of(h):
 def make_handler(cfg, api):
     routes = [(re.compile(r"^/api/summary$"), lambda m, q: api.summary(q)),
               (re.compile(r"^/api/blocks$"), lambda m, q: api.blocks(q)),
+              (re.compile(r"^/api/membership$"), lambda m, q: api.membership(q)),
               (re.compile(r"^/api/blocks/(\d+)$"), lambda m, q: api.block(int(m.group(1)))),
               (re.compile(r"^/api/provers$"), lambda m, q: api.prover_list(q)),
               (re.compile(r"^/api/provers/([A-Za-z0-9._-]+)$"), lambda m, q: api.prover(m.group(1))),

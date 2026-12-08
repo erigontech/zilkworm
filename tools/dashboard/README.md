@@ -47,11 +47,11 @@ JSON, see `config.example.json`. Flags override it (`--node-log`, `--log NAME=PA
 
 ## Proving and settlement view
 
-`proving_view.py` adds a Proving tab to the top bar, beside Overview and Logs:
+`proving_view.py` adds Blocks, Proving and Settlement tabs to the top bar, beside Overview and Logs:
 
     tools/dashboard/node_dashboard.py --node-log PATH --web --view tools/dashboard/proving_view.py --view-opt tracker=http://127.0.0.1:8592
 
-It reads the gno-proofs tracker API (`gnoproofs/server.py`) every 15 s and the node head from the node log. `/proving` answers three questions on one screen: how far proving is behind the node head and whether it is running, the last settlement on a public chain, and what each prover proved (time per block over the blocks it proved, multi-block proofs drawn wide, gaps between runs collapsed), with the recent range proofs beside it (click a row for its blocks). MOCK emulator runs are kept out of the proving numbers and named once. `/proving/proofs` lists every proof; `/proving/block/N` shows one block. Data endpoints: `/api/proving?window=24h|7d|30d|all`, `/api/proving/blocks?from=&to=`, `/api/proving/proofs?prover=&offset=&limit=`, `/api/proving/block/N`.
+It reads the gno-proofs tracker API (`gnoproofs/server.py`) every 15 s and the node head from the node log. `/proving` answers three questions on one screen: how far proving is behind the node head and whether it is running, the last settlement on a public chain, and what each prover proved (time per block over the blocks it proved, multi-block proofs drawn wide, gaps between runs collapsed), with the recent range proofs beside it (click a row for its blocks). MOCK emulator runs are kept out of the proving numbers and named once. `/proving/proofs` lists every proof; `/proving/block/N` shows one block. `/blocks` lists the newest blocks live, one row per block with a chip per proof and a bracket per range carrying its range proofs and settlement; hover or click a chip for its details. `/settlement` lists recent settlements with both range proofs, the 2 of 2 result and the transaction. Data endpoints: `/api/proving?window=24h|7d|30d|all`, `/api/proving/blocks?from=&to=`, `/api/proving/proofs?prover=&offset=&limit=`, `/api/proving/block/N`, `/api/proving/membership?filter=all|pending|open&limit=&before=`, `/api/proving/settlement`.
 
 `redirect.py` keeps an old address answering by redirecting it, e.g. `redirect.py --bind 127.0.0.1 --port 8591 --to-port 8590 --to-path /proving`.
 

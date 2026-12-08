@@ -2,8 +2,12 @@
 import calendar, collections, json, os, re, threading, time, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PAGE = re.compile(r"^/proving(/proofs|/block/\d+)?/?$")
+PAGE = re.compile(r"^/(proving(/proofs|/block/\d+)?|blocks|settlement)/?$")
 ICON = "M8 1.8l5 2v4c0 3-2.2 5.2-5 6.4C5.2 13 3 10.8 3 7.8v-4zM5.8 8l1.6 1.6 3-3.2"
+BLOCKS_ICON = "M2 3h12M2 8h12M2 13h12M4.5 3v10"
+SETTLE_ICON = "M3 6.5h10M3 6.5L8 3l5 3.5M4.5 6.5v5M8 6.5v5M11.5 6.5v5M2.5 13.5h11"
+MEMBER_FILTERS = ("all", "pending", "open")
+HEAD_ROWS = 20  # unindexed node blocks shown
 WINDOWS = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400, "all": None}
 ACTIVE_S = 600  # a prover with a proof this recent is proving
 BEHIND = 64  # blocks behind the node head that still count as keeping up
@@ -229,7 +233,7 @@ class Tracker:
 
     EVERY_S = 15
     PATHS = dict(summary="/api/summary", provers="/api/provers", series="/api/series",
-                 aggregates="/api/aggregates?limit=500", settlements="/api/settlements?limit=10")
+                 aggregates="/api/aggregates?limit=500", settlements="/api/settlements?limit=100")
 
     def __init__(self, base, fetch=get_json, start=True):
         self.base, self.fetch = base.rstrip("/"), fetch
@@ -355,6 +359,43 @@ def metric_samples(d, head, now, tracker_age):
     return [x for x in out if x]
 
 
+def membership(raw, node_head, before=None):
+    """Tracker membership rows plus node blocks the tracker has not indexed yet, as pending."""
+    items = list(raw.get("items") or [])
+    top = max([r["number"] for r in items] + [raw.get("head") or 0])
+    if node_head and not before and top and node_head > top:
+        items = [dict(number=n, state="pending", unindexed=True) for n in range(node_head, max(top, node_head - HEAD_ROWS), -1)] + items
+    return dict(items=items, ranges=raw.get("ranges") or {}, next_before=raw.get("next_before"), filter=raw.get("filter"),
+                head=raw.get("head"))
+
+
+def settlement_rows(d, now):
+    """Settlements newest first, each with its range proof legs."""
+    sett = (d.get("settlements") or {}).get("items", [])
+    legs = {}
+    for a in (d.get("aggregates") or {}).get("items", []):
+        if a.get("tx_hash") and not a.get("is_mock"):
+            legs.setdefault(a["tx_hash"], []).append(dict(prover=a["prover_id"], ms=a.get("total_ms"), status=a.get("status"),
+                                                          steps=a.get("durations")))
+    out = []
+    for s in sorted(sett, key=lambda s: s.get("anvil_time") or 0, reverse=True):
+        ps = s.get("proof_system") or ""
+        got, need = (int(ps[0]), 2) if ps.endswith("of2") and ps[0].isdigit() else (1, 1)
+        if ps == "mock":
+            continue
+        out.append(dict(first=s["anchor_number"] + 1, last=s["terminal_number"], chain_id=s.get("chain_id"),
+                        chain="Sepolia" if s.get("chain_id") == 11155111 else "local" if s.get("chain_id") == 31337 else s.get("chain"),
+                        legs=got, threshold=need, status=s.get("status"), check=s.get("terminal_check"), gas=s.get("gas_used"),
+                        at=s.get("anvil_time"), tx=s.get("tx_hash"), url=s.get("explorer_url"),
+                        provers=sorted(legs.get(s.get("tx_hash"), []), key=lambda x: x["prover"], reverse=True)))
+    cons = [dict(chain=c.get("chain"), address=c.get("address"), label=c.get("label"), ranges=c.get("ranges"),
+                 last=c.get("last_terminal"), url=(c.get("explorer_address") or "").replace("<addr>", c.get("address") or "") or None)
+            for c in (d.get("settlements") or {}).get("contracts", [])]
+    loop = (d.get("summary") or {}).get("loop") or {}
+    return dict(items=out, contracts=cons, public_settle=public_settle(loop), settled_terminal=loop.get("settledTerminal"),
+                settled_lag=loop.get("settledLag"), chain_tip=loop.get("chainTip"))
+
+
 def intq(v, lo, hi, default):
     try:
         return min(hi, max(lo, int(v)))
@@ -365,7 +406,8 @@ def intq(v, lo, hi, default):
 class View:
     def __init__(self, cfg, feed, tracker):
         self.cfg, self.feed, self.tracker = cfg, feed, tracker
-        self.nav = [dict(href="/proving", label="Proving", icon=ICON)]
+        self.nav = [dict(href="/blocks", label="Blocks", icon=BLOCKS_ICON), dict(href="/proving", label="Proving", icon=ICON),
+                    dict(href="/settlement", label="Settlement", icon=SETTLE_ICON)]
 
     def head(self):
         with self.feed.lock:
@@ -400,6 +442,18 @@ class View:
         elif path == "/api/proving/proofs" and d:
             pr = qs.get("prover") if re.match(r"^[A-Za-z0-9._-]{1,64}$", qs.get("prover", "")) else None
             out = proof_list(d, pr, intq(qs.get("offset"), 0, 10 ** 6, 0), intq(qs.get("limit"), 1, 500, 100))
+        elif path == "/api/proving/membership":
+            flt = qs.get("filter") if qs.get("filter") in MEMBER_FILTERS else "all"
+            q = "?filter=%s&limit=%d" % (flt, intq(qs.get("limit"), 1, 500, 200))
+            before = intq(qs.get("before"), 1, 1 << 62, None) if qs.get("before") else None
+            if before:
+                q += "&before=%d" % before
+            try:
+                out = membership(get_json(self.tracker.base, "/api/membership" + q, timeout=10), head, before)
+            except Exception as e:
+                out = dict(items=[], ranges={}, error=type(e).__name__)
+        elif path == "/api/proving/settlement" and d:
+            out = settlement_rows(d, now)
         elif re.match(r"^/api/proving/block/\d{1,12}$", path):
             try:
                 out = block_detail(get_json(self.tracker.base, "/api/blocks/" + path.rsplit("/", 1)[1], timeout=10))

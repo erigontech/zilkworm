@@ -165,7 +165,7 @@ class Routes(unittest.TestCase):
             return e.code, b""
 
     def test_pages(self):
-        for p in ("/", "/proving", "/proving/", "/proving/proofs", "/proving/block/123"):
+        for p in ("/", "/proving", "/proving/", "/proving/proofs", "/proving/block/123", "/blocks", "/settlement"):
             code, body = self.get(p)
             self.assertEqual(code, 200, p)
             self.assertIn(b"<!doctype html>", body)
@@ -176,11 +176,42 @@ class Routes(unittest.TestCase):
 
     def test_nav_and_api(self):
         code, body = self.get("/api?n=20")
-        self.assertEqual(json.loads(body)["nav"][0]["href"], "/proving")
+        self.assertEqual([n["href"] for n in json.loads(body)["nav"]], ["/blocks", "/proving", "/settlement"])
+        code, body = self.get("/api/proving/membership?filter=bogus")
+        self.assertEqual((code, json.loads(body)["items"], json.loads(body)["error"] is not None), (200, [], True))
         code, body = self.get("/api/proving")
         d = json.loads(body)
         self.assertEqual((code, d["source"]["ok"], d["network"]), (200, False, "gnosis"))  # tracker down: says so, no crash
         self.assertEqual(self.get("/api/proving/nope")[0], 404)
+
+
+class Blocks(unittest.TestCase):
+    def test_node_blocks_above_the_tracker_are_pending(self):
+        raw = dict(items=[dict(number=100, state="settled"), dict(number=99, state="settled")], ranges={"90-99": {}}, head=101, next_before=99)
+        m = pv.membership(raw, 104)
+        self.assertEqual([(r["number"], r["state"], r.get("unindexed")) for r in m["items"][:3]], [(104, "pending", True), (103, "pending", True), (102, "pending", True)])
+        self.assertEqual((len(m["items"]), m["next_before"]), (5, 99))
+        self.assertEqual(len(pv.membership(raw, 104, before=100)["items"]), 2)  # older pages: tracker rows only
+        self.assertEqual(len(pv.membership(raw, 100)["items"]), 2)
+        self.assertEqual(pv.membership(raw, 10 ** 6)["items"][0]["number"], 10 ** 6)
+        self.assertEqual(len(pv.membership(raw, 10 ** 6)["items"]), pv.HEAD_ROWS + 2)
+
+    def test_settlement_rows_carry_both_range_proofs(self):
+        d = dict(settlements=dict(items=[
+            dict(chain="local", chain_id=31337, anchor_number=99, terminal_number=109, proof_system="2of2", status="confirmed", anvil_time=NOW - 5, tx_hash="0xa"),
+            dict(chain="Sepolia", chain_id=11155111, anchor_number=89, terminal_number=99, proof_system="1of2", status="confirmed", anvil_time=NOW - 50,
+                 tx_hash="0xb", explorer_url="https://e/tx/0xb"),
+            dict(chain="anvil", chain_id=31337, anchor_number=1, terminal_number=4, proof_system="mock", anvil_time=NOW)],
+            contracts=[dict(chain="Sepolia", address="0xc", explorer_address="https://e/address/<addr>", ranges=3)]),
+            aggregates=dict(items=[dict(prover_id="zilkworm-zisk", tx_hash="0xa", total_ms=50000, status="done"),
+                                   dict(prover_id="zilkworm-airbender", tx_hash="0xa", total_ms=36000, status="done")]),
+            summary=dict(loop=dict(settledTerminal=109, settledLag=4, chainTip=113)))
+        m = pv.settlement_rows(d, NOW)
+        a, b = m["items"]
+        self.assertEqual((a["first"], a["last"], a["legs"], a["threshold"], [p["prover"] for p in a["provers"]]),
+                         (100, 109, 2, 2, ["zilkworm-zisk", "zilkworm-airbender"]))
+        self.assertEqual((b["chain"], b["legs"], b["threshold"], b["url"]), ("Sepolia", 1, 2, "https://e/tx/0xb"))
+        self.assertEqual((m["contracts"][0]["url"], m["settled_lag"]), ("https://e/address/0xc", 4))
 
 
 class Redirect(unittest.TestCase):

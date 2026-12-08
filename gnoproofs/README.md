@@ -26,6 +26,7 @@ All GET, JSON.
 |---|---|
 | `/api/summary` | Erigon head, loop state, indexer state and lag, counts, per-prover coverage and latency over the last hour, open incidents |
 | `/api/blocks?limit=&before=` | Newest Erigon blocks in the tracked window, each with one proof status per prover |
+| `/api/membership?limit=&before=&filter=all\|pending\|open` | Newest blocks (paged, 500 at most), each with its ZisK and Airbender block proof (proved, pending, skipped, failed or none with the reason), its ZisK and Airbender range proof and its settlement (chain, legs of threshold, transaction); `ranges` holds each range once. Roles map to prover ids through config key `block_roles` |
 | `/api/blocks/<n>` | Block from Erigon, every proof with decoded public values and checks, the ranges it is in with their settlement, its incidents |
 | `/api/provers` | Every prover with coverage, latency, real and mock counts over the last hour |
 | `/api/provers/<id>` | Prover facts, coverage (1 h, 24 h, all), missed blocks, latency distributions (emulator, wall, proving, block to proof), ms per million gas |
