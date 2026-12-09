@@ -8,6 +8,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstdio>
 #include <filesystem>
@@ -104,7 +105,8 @@ TEST_CASE("slice-mode: the detector folds a stat file's deltas; a closed detecto
     d.open(stat.path.string());
     REQUIRE(d.open_());
     CHECK_FALSE(d.state().seeded);
-    // Calm: 100 reads, 100 ms of await.
+    // Calm: 100 reads, 100 ms of await. A sample needs a non-zero interval: the test's clock is ms.
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
     stat.write(100, 100);
     d.sample();
     CHECK(d.state().ewma_us == 1000);
@@ -112,6 +114,7 @@ TEST_CASE("slice-mode: the detector folds a stat file's deltas; a closed detecto
     // Three slow intervals (100 reads, 1500 ms each).
     for (int i = 0; i < 3; ++i) {
         stat.write(100 * static_cast<uint64_t>(i + 2), 100 + 1500 * static_cast<uint64_t>(i + 1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
         d.sample();
     }
     CHECK(d.state().in_slice);
