@@ -23,6 +23,17 @@ Zilkworm is written in C++ (with a Rust orchestration layer) building on past wo
 zkVM provers with native support for RISC-V targets (e.g. rv32im).
 At the moment, the zkVMs integrated are Succint's SP1 Hypercube and ZisK (`prover/guest_zisk`, `prover/prover_zisk`).
                                                                                                                                                                                             
+## Gnosis rollup prover demo
+
+| Item | State |
+|---|---|
+| What is proved | Execution of Gnosis blocks in 10-block ranges by two proof systems (ZisK and Airbender) over one guest program; consensus and finality are not proved |
+| Where it settles | A `GnosisRangeVerifierMulti` contract on Sepolia, accepted only when both proofs verify (2 of 2) |
+| Mode | Demo and test mode: gaps are allowed and the contract is replaced after a failure or restart |
+| Not production | Strict mode not run, settle depth 2 blocks with no finality wait, alpha-stage ZisK and an unmerged upstream Airbender verifier |
+
+Start page: [docs/rollup/STATUS.md](docs/rollup/STATUS.md) (live state, measured results, gaps, links to every design record). Dashboards: Overview (node and proving at a glance), Logs, Proofs (ranges, settlement, keys, incidents) and EEZ (batches on a local devnet).
+
 ## High-Level Workflow
 
 1. _Fetch_ — Retrieve a block + its execution witness from an Ethereum RPC node (Reth/Geth)
