@@ -234,6 +234,7 @@ WarmRecorder::Dump WarmRecorder::dump() noexcept {
             p += kRecordBytes;
         }
         std::memcpy(buf.data(), kMagic, 8);
+        // --warm-refill off: v1, which builds before v2 still load (they refuse v2 as "bad header").
         put_u32(buf.data() + 8, cfg_.track_writes ? kVersionW : kVersion);
         put_u32(buf.data() + 12, static_cast<uint32_t>(kRecordBytes));
         put_u64(buf.data() + 16, rows.size());

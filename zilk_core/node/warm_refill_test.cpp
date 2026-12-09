@@ -10,6 +10,7 @@
 #include <bit>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <random>
 #include <thread>
@@ -459,6 +460,14 @@ TEST_CASE("warmrefill record v2 carries the w bit; a v1 record still loads, w = 
         CHECK(r.score_of(WarmKey::account(addr(1))) == 4.0);  // a write mark adds no read
         REQUIRE(r.stop().ok);
     }
+    const auto version_of = [](const std::filesystem::path& f) {
+        std::ifstream in{f, std::ios::binary};
+        uint8_t h[12]{};
+        in.read(reinterpret_cast<char*>(h), sizeof h);
+        return uint32_t{h[8]} | uint32_t{h[9]} << 8 | uint32_t{h[10]} << 16 | uint32_t{h[11]} << 24;
+    };
+    CHECK(version_of(v1_dir.path / "keys.wrec") == 1);  // flag off: what older builds load
+    CHECK(version_of(v2_dir.path / "keys.wrec") == 2);
     const auto v1 = read_warm_record(v1_dir.path / "keys.wrec", 10);
     const auto v2 = read_warm_record(v2_dir.path / "keys.wrec", 10);
     REQUIRE(v1.ok);
@@ -822,6 +831,61 @@ TEST_CASE("warmrefill identity: caches equal the store under commits, write-thro
     }
     CHECK(nodes_held > 0);
     (void)r.stop();
+}
+
+TEST_CASE("warmrefill write-through hole: an evicted written key is never refilled from a txn before the commit",
+          "[node][warm][cache]") {
+    // VALID's write-through moves the tag to H+1 and inserts k; the reply is out (not busy); k is evicted; a
+    // refill txn opened before the commit lands sees H. Without the txn-at-tag check the old row is admitted at
+    // the current epoch and apply() (after a write-through: no replay) keeps it past the commit.
+    TempDb tmp{"refill_hole"};
+    TempDir dir;
+    auto db = open_db(tmp);
+    const evmc::address k = addr(1);
+    AccountRow row1{}, row2{};
+    row1.nonce = 1;
+    row2.nonce = 2;
+    const auto b1 = make_block(1, k, row1, word(1), word(5), evmc::bytes32{});
+    commit_block(*db, b1);
+    {
+        WarmRecorder r{*db, rec_cfg(dir.path)};
+        r.start(false);
+        read_account(*db, k, 4);
+        REQUIRE(r.stop().ok);
+    }
+    FlatCache fc{size_t{256} << 10};  // small: k can be pushed out
+    fc.bind(1, b1.block_hash);
+    const auto b2 = make_block(2, k, row2, word(1), word(6), b1.block_hash);
+    fc.write_through(b2);
+    REQUIRE(fc.holds_account(k));
+    {
+        const auto rd = fc.reader();
+        for (uint64_t i = 0; i < 200'000 && fc.holds_account(k); ++i) rd.fill_account(addr(10'000 + i), row1);
+    }
+    REQUIRE_FALSE(fc.holds_account(k));
+    bool committed = false;
+    const auto land = [&] {  // the commit lands; apply() after the write-through replays nothing
+        std::thread{[&] { commit_block(*db, b2); }}.join();
+        fc.apply(b2);
+        committed = true;
+    };
+    auto cfg = refill_cfg(dir.path, {});
+    int sleeps = 0;
+    cfg.sleep = [&](std::chrono::milliseconds d) {  // the refill waits on the tag: the commit lands meanwhile
+        if (++sleeps == 3 && !committed) land();
+        return d;
+    };
+    WarmRefill refill{*db, fc, cfg};
+    refill.start(false);
+    REQUIRE(refill.queue_for_test().size() == 1);
+    CHECK(refill.refill_some(SIZE_MAX) == 1);
+    refill.stop();
+    if (!committed) land();
+    const auto rd = fc.reader();
+    AccountRow out;
+    if (rd.account(k, out) == FlatCache::Hit::kPresent) CHECK(out.nonce == 2);  // never H's row after H+1 landed
+    CHECK(committed);
+    CHECK(sleeps >= 3);  // the refill waited for the commit rather than reading H
 }
 
 #endif  // HOST_EXEC
