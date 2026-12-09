@@ -1172,7 +1172,12 @@ class RespecRun {
             const auto tx = static_cast<uint32_t>(cursor_);
             VersionMap::Prediction p;
             if (late_sweep_) {
-                p = map_.predict_add(tx, *cap, block_.transactions[cursor_], table_.per_field);
+                // --respec-plan worker: the serial pass and the rounds' threads change the map while this sweeps, so
+                // the order-aware query (the late sweep's) is the one to ask: the state before the transaction, with
+                // what the pass already said of a later one left standing. A forward query would see that later
+                // transaction's versions as conflicts and name writers that were never queued.
+                p = plan_worker_ ? map_.predict_insert(tx, *cap, block_.transactions[cursor_], table_.per_field)
+                                  : map_.predict_add(tx, *cap, block_.transactions[cursor_], table_.per_field);
             } else {
                 p = map_.predict(tx, *cap, block_.transactions[cursor_], table_.per_field);
             }
