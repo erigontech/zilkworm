@@ -1044,8 +1044,13 @@ void usage() {
         "                         reclaim pressure (cgroup pages, or within 2 GiB of memory.max)\n"
         "                         and stops a tier that absorbs under 2% of the cold reads in 2\n"
         "                         windows; replaces\n"
-        "                         --warm-record's page-cache rewarm (default off; needs --warm-record)\n"
+        "                         --warm-record's page-cache rewarm (default off; needs --warm-record).\n"
+        "                         Also: written keys' trie paths and a stale --cache-persist dump's\n"
+        "                         positions into the trie-node cache, reads as --crit-read-gate\n"
+        "                         background units, and a rebuild from the record after a cache wipe\n"
         "  --warm-refill-threads <n>  refill readers (default 8; the design runs 4 on node B)\n"
+        "  --warm-refill-slot-window on|off  refill only in the slot's quiet part: from the reply\n"
+        "                         + 50 ms to the next slot start + 400 ms (node B; default off)\n"
         "  --fill-warm on|off     a low-priority thread reads contract code into the\n"
         "                         page cache while the container has headroom: the\n"
         "                         warm record's code keys, then the codes executed\n"
@@ -1262,6 +1267,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     uint32_t warm_record_threads = 8, warm_record_snapshot_s = 600;
     bool warm_refill = false;  // --warm-refill on|off
     uint32_t warm_refill_threads = 8;  // --warm-refill-threads
+    bool warm_refill_slot_window = false;  // --warm-refill-slot-window on|off
     bool fill_warm = false;  // --fill-warm on|off
     double fill_warm_free_gib = 3;  // --fill-warm-free-gib
     double fill_warm_mibps = 8, fill_warm_psi = 5, fill_warm_max_gib = 2;  // --fill-warm-mibps / -psi / -max-gib
@@ -1610,6 +1616,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--warm-refill-threads") {
             if (!num("--warm-refill-threads", warm_refill_threads, 1, 256)) return 2;
+        }
+        else if (a == "--warm-refill-slot-window") {
+            const std::string v = next("--warm-refill-slot-window");
+            if (v == "on") warm_refill_slot_window = true;
+            else if (v == "off") warm_refill_slot_window = false;
+            else { std::fprintf(stderr, "--warm-refill-slot-window: on or off\n"); return 2; }
         }
         else if (a == "--warm-record-gib") {
             if (!dbl_flag("--warm-record-gib", next("--warm-record-gib"), 0.0, 1024.0, warm_record_gib)) return 2;
@@ -2525,6 +2537,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.warm_record_snapshot_s = warm_record_snapshot_s;
     pc.warm_refill = warm_refill;
     pc.warm_refill_threads = warm_refill_threads;
+    pc.warm_refill_slot_window = warm_refill_slot_window;
     pc.fill_warm = fill_warm;
     pc.fill_warm_free_bytes = static_cast<uint64_t>(fill_warm_free_gib * static_cast<double>(1ull << 30));
     pc.fill_warm_mibps = fill_warm_mibps;
@@ -2656,8 +2669,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     // they are for exactly this head. Before the engine exists, so no payload
     // can be served from a cache that is being filled -- and a load that fails
     // part-way leaves it empty, the state a cold start has.
+    bool node_dump_loaded = false;
     if (!cache_persist.empty()) {
         const auto r = pipe->load_shared_nodes(cache_persist);
+        node_dump_loaded = r.ok;
         if (r.ok) {
             std::printf("shared-node-cache: loaded %llu of %llu entries (%.1f MB) in %u ms from %s"
                         " (its dump took %u ms)\n",
@@ -2688,7 +2703,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         std::fflush(stdout);
     }
     // The refill reads what the dump did not bring: after the load, so skip-if-held sees it.
-    if (warm_refill) pipe->start_warm_refill(flat_cache_persist, flat_dump_loaded);
+    if (warm_refill) pipe->start_warm_refill(flat_cache_persist, flat_dump_loaded, cache_persist, node_dump_loaded);
 
     EngineApi engine{*pipe, **db, **cfg};
     if (txpool) {

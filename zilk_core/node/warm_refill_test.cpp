@@ -6,12 +6,21 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
+#include <atomic>
+#include <bit>
+#include <chrono>
 #include <filesystem>
+#include <functional>
+#include <random>
+#include <thread>
 #include <memory>
 #include <optional>
 #include <vector>
 
+#include <zilk_core/core/common/util.hpp>  // keccak256
 #include <zilk_core/node/cache_persist.hpp>
+#include <zilk_core/node/crit_read_gate.hpp>
+#include <zilk_core/node/prefetch.hpp>
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/fork_test_util.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
@@ -116,6 +125,92 @@ void commit_block(HostDb& db, const BlockWriteSet& s) {
     REQUIRE(w.has_value());
     REQUIRE(db.commit_block(*w, s).has_value());
     REQUIRE(w->commit().has_value());
+}
+
+// ---- trie nodes: the account trie (owner 0), a root branch and leaves one nibble down ----
+using prefetch::SharedNodeCache;
+using NodeRow = std::pair<evmc::bytes32, Bytes>;
+
+Bytes rlp_branch(uint8_t child) {
+    Bytes payload;
+    for (uint8_t i = 0; i < 16; ++i) {
+        if (i == child) {
+            payload.push_back(0xA0);
+            payload.append(32, 0x11);
+        } else {
+            payload.push_back(0x80);
+        }
+    }
+    payload.push_back(0x80);
+    Bytes out;
+    out.push_back(static_cast<uint8_t>(0xC0 + payload.size()));
+    out += payload;
+    return out;
+}
+
+Bytes rlp_leaf(uint8_t marker) {
+    const Bytes payload{0x82, 0x20, marker, 0x83, 0x01, 0x02, 0x03};
+    Bytes out;
+    out.push_back(static_cast<uint8_t>(0xC0 + payload.size()));
+    out += payload;
+    return out;
+}
+
+evmc::bytes32 nh(uint64_t n) {  // a node hash
+    evmc::bytes32 h = word(n);
+    h.bytes[0] = 0xA5;
+    return h;
+}
+
+BlockWriteSet::NodePut node_put(std::vector<uint8_t> path, const evmc::bytes32& hash, const Bytes& rlp) {
+    BlockWriteSet::NodePut np{};
+    np.hash = hash;
+    np.rlp = rlp;
+    np.path_len = static_cast<uint8_t>(path.size());
+    std::copy(path.begin(), path.end(), np.path.begin());
+    return np;
+}
+
+//! A block of node writes (and account rows) on `parent`.
+BlockWriteSet node_block(uint64_t n, const evmc::bytes32& parent, std::vector<BlockWriteSet::NodePut> puts,
+                         std::vector<std::pair<evmc::address, AccountRow>> accounts = {}) {
+    BlockWriteSet s{};
+    s.number = n;
+    s.block_hash = word(1000 + n);
+    s.state_root = word(2000 + n);
+    s.header.number = n;
+    s.header.parent_hash = parent;
+    s.header.state_root = s.state_root;
+    s.nodes_put = std::move(puts);
+    for (auto& [a, r] : accounts) s.accounts.emplace_back(a, r);
+    return s;
+}
+
+//! The first nibble of an account's trie path.
+uint8_t nib0(const evmc::address& a) {
+    return silkworm::keccak256(ByteView{a.bytes, 20}).bytes[0] >> 4;
+}
+
+std::optional<NodeRow> cache_node(const SharedNodeCache& c, std::vector<uint8_t> path) {
+    return c.lookup(evmc::bytes32{}, std::span<const uint8_t>{path.data(), path.size()});
+}
+
+std::optional<NodeRow> db_node(const HostDb& db, std::vector<uint8_t> path) {
+    auto rt = db.begin_read();
+    REQUIRE(rt.has_value());
+    const auto n = db.get_node_at(*rt, evmc::bytes32{}, std::span<const uint8_t>{path.data(), path.size()});
+    if (!n) return std::nullopt;
+    return NodeRow{n->first, Bytes{n->second.begin(), n->second.end()}};
+}
+
+bool same_node(const std::optional<NodeRow>& a, const std::optional<NodeRow>& b) {
+    return a && b && node_hash_matches(a->first, b->first) && a->second == b->second;
+}
+
+//! The crit gate's probe runs on the reading thread inside each background unit.
+std::function<void()> g_probe;
+void probe_fn(CritReadGate::Role) {
+    if (g_probe) g_probe();
 }
 
 }  // namespace
@@ -389,6 +484,344 @@ TEST_CASE("warmrefill record v2 carries the w bit; a v1 record still loads, w = 
         for (const auto& [n, score] : ranked) CHECK(n.w == 0);
         (void)r.stop();
     }
+}
+
+TEST_CASE("warmrefill node fill: a path read at H never survives a commit that changed it", "[node][warm][cache][trie]") {
+    TempDb tmp{"refill_nodes"};
+    TempDir dir;
+    auto db = open_db(tmp);
+    const evmc::address a = addr(1);
+    const uint8_t n0 = nib0(a);
+    AccountRow row1{}, row2{};
+    row1.nonce = 1;
+    row2.nonce = 2;
+    const auto b1 = node_block(1, evmc::bytes32{},
+                               {node_put({}, nh(1), rlp_branch(n0)), node_put({n0}, nh(2), rlp_leaf(0xA1))},
+                               {{a, row1}});
+    commit_block(*db, b1);
+    {
+        auto cfg = rec_cfg(dir.path);
+        cfg.track_writes = true;
+        WarmRecorder r{*db, cfg};
+        r.start(false);
+        read_account(*db, a, 4);
+        r.note_written(b1);
+        REQUIRE(r.stop().ok);
+    }
+    // fill_at's rule, alone: a write-through (tag at H+1, store still at H) or an apply refuses a read of H.
+    {
+        SharedNodeCache c{size_t{64} << 20};
+        c.bind(1, b1.block_hash);
+        const auto b2 = node_block(2, b1.block_hash, {node_put({n0}, nh(3), rlp_leaf(0xB2))});
+        c.write_through_nodes(b2);
+        const Bytes stale = rlp_leaf(0xA1);
+        const std::array<uint8_t, 1> leaf{n0};
+        CHECK_FALSE(c.fill_at({1, b1.block_hash}, evmc::bytes32{}, leaf, nh(2), ByteView{stale}));
+        CHECK(same_node(cache_node(c, {n0}), NodeRow{nh(3), rlp_leaf(0xB2)}));
+        c.invalidate();
+        CHECK_FALSE(c.fill_at({2, b2.block_hash}, evmc::bytes32{}, leaf, nh(3), ByteView{stale}));
+        c.bind(2, b2.block_hash);
+        CHECK(c.fill_at({2, b2.block_hash}, evmc::bytes32{}, leaf, nh(3), ByteView{stale}));
+    }
+
+    FlatCache fc{size_t{16} << 20};
+    fc.bind(1, b1.block_hash);
+    SharedNodeCache c{size_t{64} << 20};
+    c.bind(1, b1.block_hash);
+    CritReadGate gate{4};
+    gate.read_probe_for_test = &probe_fn;
+    // Block 2 rewrites the leaf and lands (commit + apply) while the refill's walk holds a txn at block 1:
+    // the probe of the walk's unit (the second unit: the first is the account's flat read).
+    const auto b2 = node_block(2, b1.block_hash, {node_put({n0}, nh(3), rlp_leaf(0xB2))}, {{a, row2}});
+    int units = 0;
+    g_probe = [&] {
+        if (++units != 2) return;
+        std::thread{[&] { commit_block(*db, b2); }}.join();  // this thread holds the refill's read txn
+        fc.apply(b2);
+        c.apply(b2);
+    };
+    auto cfg = refill_cfg(dir.path, {});
+    cfg.nodes = &c;
+    cfg.crit_gate = &gate;
+    WarmRefill refill{*db, fc, cfg};
+    refill.start(false);
+    REQUIRE(refill.queue_for_test().size() == 1);
+    CHECK(refill.queue_for_test()[0].w == 1);
+    CHECK(refill.refill_some(SIZE_MAX) == 1);
+    g_probe = nullptr;
+    refill.stop();
+    CHECK(units == 3);  // the key again from a txn at block 2: its row now held (replayed), its path read
+    CHECK(refill.paths() == 2);
+    CHECK(same_node(cache_node(c, {n0}), NodeRow{nh(3), rlp_leaf(0xB2)}));  // block 2's, never block 1's
+    CHECK(same_node(cache_node(c, {n0}), db_node(*db, {n0})));
+    CHECK(same_node(cache_node(c, {}), db_node(*db, {})));
+    {
+        const auto rd = fc.reader();
+        AccountRow out;
+        CHECK(rd.account(a, out) == FlatCache::Hit::kPresent);
+        CHECK(out.nonce == 2);
+    }
+    // A fill that landed is moved by the next commit that touches it.
+    const auto b3 = node_block(3, b2.block_hash, {node_put({n0}, nh(4), rlp_leaf(0xC3))});
+    commit_block(*db, b3);
+    c.apply(b3);
+    CHECK(same_node(cache_node(c, {n0}), db_node(*db, {n0})));
+    CHECK(same_node(cache_node(c, {n0}), NodeRow{nh(4), rlp_leaf(0xC3)}));
+}
+
+TEST_CASE("warmrefill a stale node dump: positions only, shallowest first, values re-read at the head",
+          "[node][warm][cache][trie]") {
+    TempDb tmp{"refill_nodedump"};
+    TempDir rec_dir, node_dir;
+    auto db = open_db(tmp);
+    const auto b1 = node_block(1, evmc::bytes32{},
+                               {node_put({}, nh(1), rlp_branch(3)), node_put({3}, nh(2), rlp_leaf(0xA1)),
+                                node_put({5}, nh(5), rlp_leaf(0xA5))});
+    commit_block(*db, b1);
+    {
+        SharedNodeCache old{size_t{64} << 20};
+        old.bind(1, b1.block_hash);
+        for (const auto& np : b1.nodes_put) {
+            const std::span<const uint8_t> pos{np.path.data(), np.path_len};
+            old.fill(evmc::bytes32{}, pos, np.hash, ByteView{np.rlp});
+        }
+        REQUIRE(cache_persist::dump(old, node_dir.path, 1, b1.block_hash, b1.state_root).ok);
+    }
+    const auto b2 = node_block(2, b1.block_hash,
+                               {node_put({3}, nh(3), rlp_leaf(0xB2)), node_put({5}, nh(6), rlp_leaf(0xB5))});
+    commit_block(*db, b2);
+
+    SharedNodeCache c{size_t{64} << 20};
+    c.bind(2, b2.block_hash);
+    const auto lr = cache_persist::load(c, node_dir.path, 2, b2.block_hash, b2.state_root, /*keep_others=*/true);
+    CHECK_FALSE(lr.ok);
+    REQUIRE(std::filesystem::exists(cache_persist::file_of(node_dir.path, 1)));  // kept for the refill
+    FlatCache fc{size_t{16} << 20};
+    fc.bind(2, b2.block_hash);
+    auto cfg = refill_cfg(rec_dir.path, {});
+    cfg.nodes = &c;
+    cfg.node_dump_dir = node_dir.path;
+    WarmRefill refill{*db, fc, cfg};
+    refill.start(false);
+    const auto& nodes = refill.nodes_for_test();
+    REQUIRE(nodes.size() == 3);
+    CHECK(nodes[0].nibbles() == 0);  // the root first
+    CHECK(nodes[1].nibbles() == 1);
+    CHECK_FALSE(std::filesystem::exists(cache_persist::file_of(node_dir.path, 1)));  // read, gone
+    CHECK(refill.refill_some(SIZE_MAX) == 3);
+    refill.stop();
+    CHECK(refill.node_reads() == 3);
+    const std::vector<std::vector<uint8_t>> positions{{}, {3}, {5}};
+    for (const auto& p : positions) CHECK(same_node(cache_node(c, p), db_node(*db, p)));
+    CHECK(same_node(cache_node(c, {3}), NodeRow{nh(3), rlp_leaf(0xB2)}));  // the head's node, not the dump's
+    CHECK(same_node(cache_node(c, {5}), NodeRow{nh(6), rlp_leaf(0xB5)}));
+
+    // A shallow cap keeps the root and drops the deepest.
+    std::vector<cache_persist::NodeKeyRow> rows;
+    {
+        SharedNodeCache old{size_t{64} << 20};
+        old.bind(2, b2.block_hash);
+        for (const auto& np : b1.nodes_put) {
+            const std::span<const uint8_t> pos{np.path.data(), np.path_len};
+            old.fill(evmc::bytes32{}, pos, np.hash, ByteView{np.rlp});
+        }
+        REQUIRE(cache_persist::dump(old, node_dir.path, 2, b2.block_hash, b2.state_root).ok);
+    }
+    const auto k = cache_persist::read_node_keys(node_dir.path, rows, 1);
+    REQUIRE(k.ok);
+    CHECK(k.truncated);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].nibbles() == 0);
+}
+
+TEST_CASE("warmrefill slot window: no refill read from the next slot's expected arrival to the reply",
+          "[node][warm][cache]") {
+    using W = WarmRefill;
+    const W::SlotWindow w{};
+    const int64_t t0 = int64_t{1'700'000'004} * 1000;  // the head's slot start
+    const int64_t reply = t0 + 1'500;
+    CHECK_FALSE(W::slot_open(w, reply + 10, t0, reply));  // just answered
+    CHECK(W::slot_open(w, reply + 60, t0, reply));
+    CHECK(W::slot_open(w, t0 + 11'999, t0, reply));
+    CHECK(W::slot_open(w, t0 + 12'000 + 399, t0, reply));        // the next slot, before its payload
+    CHECK_FALSE(W::slot_open(w, t0 + 12'000 + 400, t0, reply));  // expected arrival less the margin
+    CHECK_FALSE(W::slot_open(w, t0 + 12'000 + 3'999, t0, reply));
+    CHECK(W::slot_open(w, t0 + 12'000 + 4'000, t0, reply));      // no payload: a missed slot
+    CHECK_FALSE(W::slot_open(w, t0 + 24'000 + 500, t0, reply));
+
+    TempDb tmp{"refill_slot"};
+    TempDir dir;
+    auto db = open_db(tmp);
+    fill_accounts_slots(*db, 3, 0);
+    {
+        WarmRecorder r{*db, rec_cfg(dir.path)};
+        r.start(false);
+        for (int i = 1; i <= 3; ++i) read_account(*db, addr(static_cast<uint64_t>(i)), 4);
+        REQUIRE(r.stop().ok);
+    }
+    FlatCache fc{size_t{16} << 20};
+    fc.bind(0, evmc::bytes32{});
+    CritReadGate gate{4};
+    gate.read_probe_for_test = &probe_fn;
+    std::atomic<int64_t> now{t0 + 12'000 + 450};  // the payload is due: closed
+    std::atomic<int64_t> reply_ms{reply};
+    std::vector<int64_t> read_at;
+    g_probe = [&] { read_at.push_back(now.load()); };
+    auto cfg = refill_cfg(dir.path, {});
+    cfg.crit_gate = &gate;
+    cfg.slot_window = true;
+    cfg.reply_ms = &reply_ms;
+    cfg.wall_ms = [&] { return now.load(); };
+    cfg.sleep = [&](std::chrono::milliseconds d) {
+        now += d.count();
+        return d;
+    };
+    WarmRefill refill{*db, fc, cfg};
+    refill.set_head_time(static_cast<uint64_t>(t0 / 1000));
+    refill.start(false);
+    CHECK(refill.refill_some(SIZE_MAX) == 3);
+    g_probe = nullptr;
+    refill.stop();
+    REQUIRE(read_at.size() == 3);
+    for (int64_t t : read_at) CHECK(t >= t0 + 12'000 + 4'000);  // waited out the closed part
+    CHECK(refill.reads() == 3);
+}
+
+TEST_CASE("warmrefill a cache wipe rebuilds the queue from the recorder's in-memory ranking", "[node][warm][cache]") {
+    TempDb tmp{"refill_wipe"};
+    TempDir dir, empty;
+    auto db = open_db(tmp);
+    fill_accounts_slots(*db, 3, 0);
+    auto rcfg = rec_cfg(dir.path);
+    rcfg.track_writes = true;
+    WarmRecorder r{*db, rcfg};
+    r.start(false);
+    for (int i = 1; i <= 3; ++i) read_account(*db, addr(static_cast<uint64_t>(i)), 4);
+    FlatCache fc{size_t{16} << 20};
+    fc.bind(0, evmc::bytes32{});
+    auto cfg = refill_cfg(empty.path, {});  // no record file: an empty start
+    cfg.recorder = &r;
+    cfg.rebuild_min_ms = 0;
+    WarmRefill refill{*db, fc, cfg};
+    refill.start(false);
+    CHECK(refill.queue_for_test().empty());
+    CHECK_FALSE(refill.rebuild_if_wiped());  // nothing dropped
+    fc.invalidate();
+    CHECK_FALSE(refill.rebuild_if_wiped());  // untagged: wait for the bind
+    fc.bind(0, evmc::bytes32{});
+    CHECK(refill.rebuild_if_wiped());
+    CHECK(refill.rebuilds() == 1);
+    CHECK(refill.queue_for_test().size() == 3);
+    CHECK(refill.refill_some(SIZE_MAX) == 3);
+    for (int i = 1; i <= 3; ++i) CHECK(fc.holds_account(addr(static_cast<uint64_t>(i))));
+    CHECK_FALSE(refill.rebuild_if_wiped());
+    refill.stop();
+    (void)r.stop();
+}
+
+TEST_CASE("warmrefill identity: caches equal the store under commits, write-throughs and wipes at random refill times",
+          "[node][warm][cache][trie]") {
+    TempDb tmp{"refill_identity"};
+    TempDir dir;
+    auto db = open_db(tmp);
+    constexpr int kAccounts = 1500;
+    std::mt19937_64 rng{0x5EED};
+    std::vector<std::pair<evmc::address, AccountRow>> rows;
+    for (int i = 1; i <= kAccounts; ++i) {
+        AccountRow r{};
+        r.nonce = 1;
+        rows.emplace_back(addr(static_cast<uint64_t>(i)), r);
+    }
+    std::vector<BlockWriteSet::NodePut> puts{node_put({}, nh(1), rlp_branch(0))};
+    for (uint8_t k = 0; k < 16; ++k) puts.push_back(node_put({k}, nh(100 + k), rlp_leaf(k)));
+    auto prev = node_block(1, evmc::bytes32{}, puts, rows);
+    commit_block(*db, prev);
+
+    auto rcfg = rec_cfg(dir.path);
+    rcfg.track_writes = true;
+    WarmRecorder r{*db, rcfg};
+    r.start(false);
+    for (int i = 1; i <= kAccounts; ++i) read_account(*db, addr(static_cast<uint64_t>(i)), 4);
+    r.note_written(prev);
+    REQUIRE(r.dump().ok);
+
+    FlatCache fc{size_t{64} << 20};
+    fc.bind(1, prev.block_hash);
+    SharedNodeCache c{size_t{64} << 20};
+    c.bind(1, prev.block_hash);
+    auto cfg = refill_cfg(dir.path, {});
+    cfg.threads = 3;
+    cfg.nodes = &c;
+    cfg.recorder = &r;
+    cfg.rebuild_min_ms = 0;
+    WarmRefill refill{*db, fc, cfg};
+    refill.start(true);
+    for (uint64_t n = 2; n <= 40; ++n) {
+        std::vector<std::pair<evmc::address, AccountRow>> w;
+        for (int j = 0; j < 50; ++j) {
+            AccountRow ar{};
+            ar.nonce = n * 1000 + static_cast<uint64_t>(j);
+            w.emplace_back(addr(1 + rng() % kAccounts), ar);
+        }
+        std::vector<BlockWriteSet::NodePut> np{node_put({}, nh(n * 100), rlp_branch(static_cast<uint8_t>(rng() % 16)))};
+        for (int j = 0; j < 4; ++j) {
+            const auto k = static_cast<uint8_t>(rng() % 16);
+            np.push_back(node_put({k}, nh(n * 100 + 1 + static_cast<uint64_t>(j)), rlp_leaf(static_cast<uint8_t>(n))));
+        }
+        const auto b = node_block(n, prev.block_hash, np, w);
+        const bool through = rng() % 2 == 0;
+        if (through) {  // VALID's write-through, then the commit lands a little later
+            fc.write_through(b);
+            c.write_through_nodes(b);
+            std::this_thread::sleep_for(std::chrono::microseconds(rng() % 2000));
+        }
+        commit_block(*db, b);
+        std::this_thread::sleep_for(std::chrono::microseconds(rng() % 1000));
+        fc.apply(b);
+        c.apply(b);
+        r.note_written(b);
+        r.set_height(n);
+        refill.set_height(n);
+        if (n % 8 == 0) {  // a wipe: the refill rebuilds from the recorder
+            fc.invalidate();
+            c.invalidate();
+            fc.bind(n, b.block_hash);
+            c.bind(n, b.block_hash);
+        }
+        prev = b;
+        std::this_thread::sleep_for(std::chrono::microseconds(rng() % 5000));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    refill.stop();
+    CHECK(refill.reads() > 0);
+    CHECK(refill.paths() > 0);
+    CHECK(refill.rebuilds() >= 1);
+    size_t held = 0, wrong = 0;
+    {
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        const auto rd = fc.reader();
+        for (int i = 1; i <= kAccounts; ++i) {
+            const evmc::address a = addr(static_cast<uint64_t>(i));
+            AccountRow out;
+            if (rd.account(a, out) != FlatCache::Hit::kPresent) continue;
+            ++held;
+            const auto want = db->get_account(*rt, a);
+            if (!want || !(*want == out)) ++wrong;
+        }
+    }
+    CHECK(held > 0);
+    CHECK(wrong == 0);
+    size_t nodes_held = 0;
+    for (int k = -1; k < 16; ++k) {
+        const std::vector<uint8_t> p = k < 0 ? std::vector<uint8_t>{} : std::vector<uint8_t>{static_cast<uint8_t>(k)};
+        const auto got = cache_node(c, p);
+        if (!got) continue;
+        ++nodes_held;
+        CHECK(same_node(got, db_node(*db, p)));
+    }
+    CHECK(nodes_held > 0);
+    (void)r.stop();
 }
 
 #endif  // HOST_EXEC

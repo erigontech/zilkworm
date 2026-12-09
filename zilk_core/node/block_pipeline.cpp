@@ -661,7 +661,8 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
     }
 }
 
-void BlockPipeline::start_warm_refill(const std::filesystem::path& dump_dir, bool dump_loaded) {
+void BlockPipeline::start_warm_refill(const std::filesystem::path& dump_dir, bool dump_loaded,
+                                      const std::filesystem::path& node_dump_dir, bool node_dump_loaded) {
     if (!cfg_.warm_refill || warm_refill_ != nullptr) return;
     if (!flat_cache_.enabled()) {
         sys_println("{\"warmrefill\":\"off\",\"why\":\"flat cache off\"}");
@@ -679,7 +680,12 @@ void BlockPipeline::start_warm_refill(const std::filesystem::path& dump_dir, boo
             WarmRefill::Config{.record_dir = cfg_.warm_record, .dump_dir = dump_dir,
                               .dump_loaded = dump_loaded, .threads = cfg_.warm_refill_threads,
                               .pressure_pages_per_s = cfg_.warm_refill_pressure,
-                              .engine_cpu = cfg_.engine_cpu},
+                              .engine_cpu = cfg_.engine_cpu,
+                              .nodes = shared_nodes_.enabled() ? &shared_nodes_ : nullptr,
+                              .node_dump_dir = node_dump_dir, .node_dump_loaded = node_dump_loaded,
+                              .crit_gate = &crit_gate_, .slot_window = cfg_.warm_refill_slot_window,
+                              .reply_ms = &reply_ms_, .recorder = warm_rec_.get(),
+                              .overlay = [this] { return batch_.active(); }},
             &busy_, &pool_round_);
         warm_refill_->start();
     } catch (...) {
@@ -1364,7 +1370,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     if (reaper_) out.us.reap = reaper_->last_us();
     const BlockPlan plan = plan_block(cfg_, catchup, batch_.active());
     if (warm_rec_) warm_rec_->set_height(block.header.number);
-    if (warm_refill_) warm_refill_->set_height(block.header.number);
+    if (warm_refill_) {
+        warm_refill_->set_height(block.header.number);
+        warm_refill_->set_head_time(block.header.timestamp);
+    }
 #ifdef __linux__
     // Whichever thread runs the block is pinned for the call, and has its own
     // mask back after it. The pin used to stay for the thread's life, on the

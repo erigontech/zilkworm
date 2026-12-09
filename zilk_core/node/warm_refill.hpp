@@ -15,6 +15,14 @@
 //
 // Values never come from the record or the dump: both hold keys, and every value is read from the store
 // inside a read transaction at the current head. A fill whose epoch moved is dropped by FlatCache.
+//
+// Trie nodes (a SharedNodeCache given): a written (w) key's trie path, and a stale node dump's positions
+// (shallowest first, after the flat dump tier), go into the node cache through fill_at(rt head): taken only
+// while the cache is tagged with the read txn's head, under the tag lock, so a later commit's apply /
+// write-through / unwind moves the entry like any other, and a fill read before a commit never lands after it.
+// Gate on node B: every read is a --crit-read-gate background unit, and slot_window keeps the refill to the
+// slot's quiet part (slot_open). A cache wipe (either cache's clears count moves) rebuilds the queue from the
+// recorder's in-memory ranking.
 
 #pragma once
 
@@ -34,9 +42,12 @@
 #include <vector>
 
 #include <zilk_core/node/absence_filter.hpp>  // AbsentPacer
+#include <zilk_core/node/cache_persist.hpp>    // NodeKeyRow
+#include <zilk_core/node/crit_read_gate.hpp>
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/pipeline_util.hpp>  // CgroupSample
+#include <zilk_core/node/prefetch.hpp>       // SharedNodeCache, warm_path
 #include <zilk_core/node/warm_recorder.hpp>  // WarmKey, WarmNote, WarmRecordFile
 
 namespace zilkworm::host {
@@ -44,6 +55,24 @@ namespace zilkworm::host {
 class WarmRefill {
   public:
     static constexpr unsigned kTiers = static_cast<unsigned>(FlatCache::kTiers);
+
+    //! The slot's quiet part, in unix ms: open from the reply + after_reply until the next slot's start +
+    //! close (the payload's expected arrival less a margin); a slot with no payload by reopen opens again.
+    struct SlotWindow {
+        int64_t slot_ms{12'000};
+        int64_t close_ms{400};       //!< arrival lag p0.1 423 ms
+        int64_t after_reply_ms{50};
+        int64_t reopen_ms{4'000};
+    };
+    //! `head_ts_ms`: the last block's timestamp (its slot start); `reply_ms`: the last reply (0: none).
+    static bool slot_open(const SlotWindow& w, int64_t now_ms, int64_t head_ts_ms, int64_t reply_ms) noexcept {
+        if (reply_ms != 0 && now_ms - reply_ms < w.after_reply_ms) return false;
+        if (head_ts_ms <= 0 || now_ms < head_ts_ms || w.slot_ms <= 0) return true;
+        const int64_t since = now_ms - head_ts_ms;
+        if (since < w.slot_ms) return true;  // the head's own slot, answered
+        const int64_t phase = since % w.slot_ms;
+        return phase < w.close_ms || phase >= w.reopen_ms;
+    }
 
     struct Config {
         std::filesystem::path record_dir;   //!< --warm-record <dir>: keys.wrec
@@ -61,6 +90,18 @@ class WarmRefill {
         int engine_cpu{-1};                 //!< the CPU the readers leave to the engine
         std::function<CgroupSample()> cgroup;  //!< null: read_cgroup_counters()
         std::function<std::chrono::milliseconds(std::chrono::milliseconds)> sleep;  //!< tests: the clock's wait
+        prefetch::SharedNodeCache* nodes{nullptr};  //!< w keys' paths + node dump positions; null: flat only
+        std::filesystem::path node_dump_dir;  //!< --cache-persist <dir>: a node dump of another head, positions only
+        bool node_dump_loaded{false};         //!< the node dump of this head loaded
+        uint64_t max_node_keys{2'000'000};    //!< positions kept from a stale node dump (66 B each)
+        CritReadGate* crit_gate{nullptr};     //!< every refill read is a background unit (inert at width 0)
+        bool slot_window{false};              //!< --warm-refill-slot-window (node B): slot_open gates the reads
+        SlotWindow window{};
+        const std::atomic<int64_t>* reply_ms{nullptr};  //!< unix ms of the last reply (null: none)
+        std::function<int64_t()> wall_ms;     //!< tests: unix ms now (null: system_clock)
+        WarmRecorder* recorder{nullptr};      //!< a cache wipe rebuilds the queue from its ranking (null: never)
+        uint32_t rebuild_min_ms{30'000};      //!< at most one rebuild per this (a diff catch-up drops often)
+        std::function<bool()> overlay;        //!< true: a catch-up overlay holds rows mdbx does not: pause
     };
 
     //! One tier's line: its keys, the store reads they cost, the keys skipped as already held, its own
@@ -88,6 +129,17 @@ class WarmRefill {
 
     //! The block being executed: the hit-rate rule counts its window in blocks.
     void set_height(uint64_t h) noexcept { height_.store(h, std::memory_order_relaxed); }
+    //! The block being executed's timestamp (s): its slot's start, for slot_window.
+    void set_head_time(uint64_t ts) noexcept { head_ts_.store(ts, std::memory_order_relaxed); }
+    //! A cache wipe since the last look: rebuilds the queue from the recorder (the readers are joined
+    //! first and restarted after when threads run). True if it rebuilt.
+    bool rebuild_if_wiped();
+    uint64_t rebuilds() const noexcept { return rebuilds_.load(std::memory_order_relaxed); }
+    const std::vector<cache_persist::NodeKeyRow>& nodes_for_test() const noexcept { return nodes_; }
+    //! Trie paths walked (w keys), node positions read from the store, node dump positions held.
+    uint64_t paths() const noexcept { return paths_.load(std::memory_order_relaxed); }
+    uint64_t node_reads() const noexcept { return node_reads_.load(std::memory_order_relaxed); }
+    uint64_t node_held() const noexcept { return node_held_.load(std::memory_order_relaxed); }
 
     size_t refill_some(size_t max_keys);  //!< claims and refills up to max_keys; returns keys processed
     //! The tier stop rule, pure: a window that absorbed `hits` of `cold` block cold reads is low
@@ -134,7 +186,25 @@ class WarmRefill {
         bool trickle{false};
     };
 
-    bool build_();                            //!< the queue and bounds_; false: nothing to do
+    bool build_(bool from_memory);            //!< the queue and bounds_; false: nothing to do
+    void spawn_readers_();
+    void join_readers_() noexcept;
+    void super_loop_() noexcept;
+    uint64_t clears_now_() const noexcept;
+    bool halted_() const noexcept {
+        return stop_.load(std::memory_order_relaxed) || halt_.load(std::memory_order_relaxed);
+    }
+    bool window_open_() const noexcept;
+    bool overlay_now_() const { return cfg_.overlay && cfg_.overlay(); }
+    //! A read txn whose head the flat cache (and with `nodes` the node cache) is tagged with, after a few
+    //! short retries while a commit lands; the flags say which matched.
+    struct AtTag {
+        bool txn{false}, flat{false}, nodes{false};
+    };
+    AtTag open_at_tag_(std::optional<HostDb::Txn>& txn, prefetch::SharedNodeCache::Head& head, bool nodes);
+    bool node_turn_() const noexcept;
+    size_t node_chunk_(size_t want);
+    void log_nodes_();
     std::optional<std::pair<size_t, size_t>> claim_chunk_(size_t max_chunk);
     void after_chunk_(size_t tier, size_t n, uint64_t reads, uint64_t held);
     void maybe_stop_tier_(size_t tier);
@@ -165,12 +235,21 @@ class WarmRefill {
     std::vector<size_t> bounds_;               //!< kTiers + 1 tier boundaries in queue_
 
     std::vector<TierState> tiers_;
+    std::vector<cache_persist::NodeKeyRow> nodes_;  //!< a stale node dump's positions, shallowest first
+    std::atomic<size_t> nclaim_{0};
 
     std::atomic<size_t> claim_{0};
     std::atomic<uint64_t> height_{0};
     std::atomic<uint64_t> reads_{0}, held_{0};
     std::atomic<uint64_t> throttled_ms_{0};
     std::atomic<bool> stop_{false}, stopped_{false}, finished_{false};
+    std::atomic<bool> halt_{false};            //!< a rebuild joins this generation's readers
+    std::atomic<uint64_t> head_ts_{0};
+    std::atomic<uint64_t> rebuilds_{0}, paths_{0}, node_reads_{0}, node_held_{0}, path_skips_{0};
+    uint64_t seen_clears_{0};
+    int64_t last_rebuild_ms_{0};
+    bool threaded_{false};
+    std::thread super_;
     bool started_{false};
     mutable std::mutex st_mu_;                 //!< tiers_
     std::mutex log_mu_;                        //!< one tier line at a time

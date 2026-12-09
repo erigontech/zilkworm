@@ -475,6 +475,7 @@ class BlockPipeline {
         bool warm_refill{false};
         unsigned warm_refill_threads{8};       //!< --warm-refill-threads (the design: 8 on A, 4 on B)
         uint64_t warm_refill_pressure{AbsentPacer::kPressurePerSec};  //!< cgroup reclaim pages/s that pause it
+        bool warm_refill_slot_window{false};   //!< --warm-refill-slot-window (node B): reads only in the slot's quiet part
         //! --fill-warm on: a low-priority thread reads contract code into the page
         //! cache while the container has headroom (fill_warm.hpp). Off: no thread.
         bool fill_warm{false};
@@ -713,6 +714,11 @@ class BlockPipeline {
     }
     void busy_leave() noexcept {
         if (busy_depth_.fetch_sub(1) == 1) {
+            if (cfg_.warm_refill) {  // the reply: --warm-refill-slot-window opens after it
+                reply_ms_.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::system_clock::now().time_since_epoch()).count(),
+                                std::memory_order_relaxed);
+            }
             busy_.store(false);
             if (busy_depth_.load() > 0) busy_.store(true);  // an enter raced this leave
         }
@@ -942,7 +948,9 @@ class BlockPipeline {
     //! is that load's ok: a same-head dump whose load failed is still walked for its keys); before
     //! the engine serves a payload. Refused with a catch-up batch's overlay: a refill
     //! reads mdbx directly, which the overlay's unlanded rows are not in.
-    void start_warm_refill(const std::filesystem::path& dump_dir, bool dump_loaded);
+    //! `node_dump_dir`/`node_dump_loaded`: the same for the node cache's dump (positions of another head re-read).
+    void start_warm_refill(const std::filesystem::path& dump_dir, bool dump_loaded,
+                           const std::filesystem::path& node_dump_dir = {}, bool node_dump_loaded = false);
     WarmRefill* warm_refill_for_test() const noexcept { return warm_refill_.get(); }
 
     //! What load_shared_nodes() did, for the VALID line and the log.
@@ -1189,6 +1197,7 @@ class BlockPipeline {
     std::atomic<bool> stop_{false};
     //! A payload in flight, and the enters not yet left (guards nest).
     std::atomic<bool> busy_{false};
+    std::atomic<int64_t> reply_ms_{0};  //!< unix ms of the last reply (--warm-refill)
     std::atomic<bool> executing_{false};
     std::atomic<bool> pool_round_{false};  // a pool pre-execution round runs: the hot warmer yields to it  // inside execute() only: the pool prewarm's stop signal
     std::atomic<int> busy_depth_{0};
