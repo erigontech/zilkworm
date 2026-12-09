@@ -294,6 +294,50 @@ TEST_CASE("WarmQueue: after the stop flag no thread begins another path, and not
     CHECK(after_join.load() == 0);
 }
 
+TEST_CASE("WarmQueue: stop() ends a drain at the path in hand and a wait at once; a later drain takes nothing",
+          "[node][warm][queue][cancel]") {
+    // One thread holds a path until stop(); one waits for paths (a 10 s backstop: only the wake-up can end it).
+    WarmQueue q{1, 2, nullptr, 0, std::chrono::milliseconds{10'000}};
+    std::vector<PathJob> all;
+    for (uint64_t i = 0; i < 50; ++i) all.push_back(job(i));
+    q.publish(all);  // the producer never says it is done
+    std::atomic<bool> in_hand{false}, release{false};
+    std::atomic<unsigned> warmed{0};
+    WarmTimes times;
+    std::thread holder([&] {
+        q.drain(
+            [&](const PathJob&) {
+                in_hand.store(true);
+                while (!release.load()) std::this_thread::yield();
+                warmed.fetch_add(1);
+                return size_t{1};
+            },
+            &times);
+    });
+    REQUIRE(eventually([&] { return in_hand.load(); }));
+    std::atomic<bool> waiter_out{false};
+    std::thread waiter([&] {
+        std::vector<PathJob> got;
+        while (q.take(got)) {
+        }
+        waiter_out.store(true);
+    });
+    REQUIRE(eventually([&] { return q.taken() == all.size(); }));  // the waiter took the rest and now waits for more
+    REQUIRE_FALSE(waiter_out.load());
+    const auto t0 = Clock::now();
+    q.stop();
+    release.store(true);
+    holder.join();
+    waiter.join();
+    CHECK(std::chrono::duration_cast<milliseconds>(Clock::now() - t0) < milliseconds{1000});
+    CHECK(warmed.load() == 1);  // the path in hand; its chunk's others are left
+    CHECK(times.jobs == 1);     // counted short of distinct(): the skip-warmed voucher does not fire
+    CHECK(times.jobs < q.distinct());
+    std::atomic<unsigned> after{0};
+    q.drain([&](const PathJob&) { return size_t{after.fetch_add(1) + 1}; });
+    CHECK(after.load() == 0);
+}
+
 TEST_CASE("WarmQueue: --warm-yield stops a drain at the path in hand, and a later drain warms the rest",
           "[node][warm][queue][yield]") {
     WarmQueue q{1, 1, nullptr};
@@ -2239,7 +2283,7 @@ TEST_CASE("The VALID line carries the warming's figures after the older parts, a
                                           "spec_await1_us", "spec_race_run_n",    "spec_race_run_us",
                                           "spec_race_queued_n", "spec_race_fallback_n",
                                           "spec_race_run_caps", "db_account",         "db_slot",
-                                          "db_code",        "pf_join",            "pf_jobs",            "pf_warm",
+                                          "db_code",        "pf_join",            "pf_join_cw",         "pf_jobs",            "pf_warm",
                                           "pf_skip",
                                           "wit_encode",     "wit_assemble"};
     REQUIRE(parts.size() >= before.size() + 11);

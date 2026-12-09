@@ -201,6 +201,13 @@ void SpecPass::worker(unsigned t) {
         warm_ro_done.fetch_add(wslot.warm.jobs - jobs0);
         warm_ro_mf.fetch_add(static_cast<uint32_t>(thread_major_faults() - mf0));
     };
+    auto note_chain_warm_end = [this] {
+        if (!cfg.log_detail) return;
+        const int64_t now = clock::now().time_since_epoch().count();
+        for (int64_t e = chain_warm_end_ns.load(std::memory_order_relaxed);
+             e < now && !chain_warm_end_ns.compare_exchange_weak(e, now, std::memory_order_relaxed);) {
+        }
+    };
     // Whether this task runs transactions: the first `claimers` do; the rest only warm.
     const bool runs = t < claimers;
     if (!runs) {
@@ -216,8 +223,8 @@ void SpecPass::worker(unsigned t) {
                 chain_warm(*rt);
             } else {
                 chain_warm(*rt);
-                // A drain the join's stop postponed would run inside pf_join; the prefetch warms the rest.
-                if (shared_warm && !chain_warm_stop.load(std::memory_order_relaxed)) drain_warm(*rt);
+                if (shared_warm) drain_warm(*rt);  // the join stops it (drains_stop_at_join)
+                note_chain_warm_end();
             }
         } catch (...) {
             // Speculation only; nothing to recover.
@@ -647,8 +654,8 @@ void SpecPass::worker(unsigned t) {
                 chain_warm(*rt);
             } else {
                 chain_warm(*rt);  // while the serial pass runs: the launcher's join stops it
-                // A drain the join's stop postponed would run inside pf_join; the prefetch warms the rest.
-                if (!chain_warm_stop.load(std::memory_order_relaxed)) drain_warm(*rt);
+                drain_warm(*rt);  // the join stops it (drains_stop_at_join)
+                note_chain_warm_end();
             }
         } catch (...) {
             // Speculation only; nothing to recover.

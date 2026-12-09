@@ -126,6 +126,8 @@ struct Outcome {
         uint32_t db_account{0}, db_slot{0}, db_code{0};
         //! prefetch: joining the launcher; building the job list (a keccak per account and slot); warming it.
         uint32_t pf_join{0}, pf_jobs{0}, pf_warm{0};
+        //! --log-detail, --chain-warm: us from the join's stop to the last worker's chain_warm + drain end (pf_join's chain-warm share).
+        uint32_t pf_join_cw{0};
         //! Config::prefetch_skip_warmed: the paths the prefetch left out because the speculative warming had walked them
         //! into the node cache already (0 when off, or when the warming did not drain every path it was given).
         uint32_t pf_skip{0};

@@ -269,6 +269,7 @@ All of the race figures are 0 until a mode has the pass wait.
 |---|---|
 | `db_account` / `db_slot` / `db_code` | the part of `exec` spent waiting on database reads, per kind (DirectState dedups, so only the keys the serial pass fetched). Per kind means per `db.accounts`/`db.slots`/`db.codes` too: these are the misses' waits, the same reads those counts count, so dividing one by the other is the drive's latency. The flat cache's answers cost `DbHostBackend` `*_hit_ns`, which are in `exec` and in no `db_*` figure |
 | `pf_join` | prefetch: joining the launcher |
+| `pf_join_cw` | --chain-warm: us from the join's stop to the last worker's chain_warm + drain end (pf_join's chain-warm share; 0 when none ran past the stop) |
 | `pf_jobs` | building the job list (a keccak per account and slot) |
 | `pf_warm` | warming it |
 | `pf_skip` | Config::prefetch_skip_warmed: the paths the prefetch left out because the speculative warming had walked them into the node cache already (0 when off, or when the warming did not drain every path it was given) |
