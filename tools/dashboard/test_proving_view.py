@@ -258,8 +258,10 @@ class Pages(unittest.TestCase):
         self.assertLess(page.index("What EEZ is"), page.index("How this prover plugs in"))
         self.assertLess(page.index("How this prover plugs in"), page.index("What is live"))
         self.assertLess(page.index("What is live"), page.index('id="batches"'))
-        for want in ("ProveStream", "EEZ1", "guest program", "threshold", "postAndVerifyBatch", "local devnet", "blobs", "0x45", "Devnet not running"):
+        for want in ("ProveStream", "EEZ1", "guest program", "threshold", "postAndVerifyBatch", "local devnet", "status_rows", "public L1", "GPU 0", "Devnet not running"):
             self.assertIn(want, page)
+        self.assertNotIn("card 0", page)
+        self.assertNotIn("In progress", page)
 
 
 class EezModel(unittest.TestCase):
