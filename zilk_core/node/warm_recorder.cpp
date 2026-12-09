@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 
 #include <fcntl.h>
@@ -224,7 +225,7 @@ WarmRecorder::Dump WarmRecorder::dump() noexcept {
         uint8_t* p = buf.data() + kHeaderBytes;
         for (const auto& [n, score] : rows) {
             std::memcpy(p, &n.key, sizeof(WarmKey));
-            if (cfg_.track_writes && n.w != 0) p[4] = 1;  // pad[0]
+            if (cfg_.track_writes && n.w != 0) p[offsetof(WarmKey, pad)] = 1;
             put_u32(p + 56, n.size);
             const float f = static_cast<float>(score);
             uint32_t fb;
