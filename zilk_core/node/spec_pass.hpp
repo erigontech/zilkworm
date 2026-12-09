@@ -318,20 +318,21 @@ struct SpecPass {
 
     //! Joins the workers' launcher when it is still running: the fold does this before its own prefetch;
     //! the dtor does it on every other way out, after telling the workers to stop.
-    void join_launcher() {
+    //! `rwo`: the block is --root-writes-only, so the fold reads no read-only path: a now-mode read-only drain is cut too.
+    void join_launcher(bool rwo = false) {
         if (cfg.log_detail && chain_warm_stop.load(std::memory_order_relaxed) == 0) {
             join_stop_ns.store(clock::now().time_since_epoch().count(), std::memory_order_relaxed);
         }
         chain_warm_stop.store(1, std::memory_order_relaxed);  // a warm-only run is moot past the serial pass
-        if (drains_stop_at_join()) {
-            warm_queue->stop();
-            if (!late_class) warm_late->stop();  // late: drained after the reply
-        }
+        const bool cut = drains_stop_at_join();
+        if (cut) warm_queue->stop();
+        if (shared_warm && !late_class && (cut || rwo)) warm_late->stop();  // late: drained after the reply anyway
         if (prewarm_launcher->joinable()) prewarm_launcher->join();
     }
 
     //! --chain-warm: the join stops the drains; the prefetch warms the paths they left (--root-writes-only: the read-only
-    //! ones in late_work). No prefetch: they finish. Not every block: that cut is --warm-yield, which lost on both nodes.
+    //! ones in late_work). No prefetch: they finish. Not every block: cutting the written class is --warm-yield, which
+    //! lost on both nodes (they are the fold's paths).
     bool drains_stop_at_join() const noexcept {
         return shared_warm && !chain_warm_jobs.empty() && cfg.prefetch_threads > 1;
     }

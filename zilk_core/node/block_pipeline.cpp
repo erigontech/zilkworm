@@ -2461,7 +2461,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                        warm_yield && !sp.late_class && sp.warm_late ? &*sp.warm_late : nullptr};
         if (yield_scope.q != nullptr) yield_scope.q->set_yield(true);
         if (yield_scope.q_ro != nullptr) yield_scope.q_ro->set_yield(true);
-        sp.join_launcher();
+        sp.join_launcher(root_writes_only);  // rwo: late_work warms the read-only paths the cut left, before its check
         if (yield_scope.q != nullptr) {
             yield_scope.q->set_yield(false);  // the join: the warming may go on (what it left is counted, not walked)
             yield_scope.q = nullptr;
