@@ -843,6 +843,9 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
     const auto asked_us = exec_cap_us_for(cfg, block.header.number);
     out.exec_cap_us = asked_us;
     if (cfg.respec_late_sweep_random) out.late_sweep_arm = late_sweep_for(cfg, block.header.number);
+    if (cfg.respec_plan == BlockPipeline::Config::RespecPlan::kRandom) {
+        out.respec_plan_arm = respec_plan_worker_for(cfg, block.header.number);  // every block's arm, mode 2's too
+    }
     if (asked_us) release_cap_us = *asked_us;
     else if (cfg.exec_start_cap_ms != 0) release_cap_us = uint64_t{cfg.exec_start_cap_ms} * 1000;
     else if (spec_race) release_cap_us = 4000;
@@ -910,7 +913,6 @@ silkworm::RespecRun* SpecPass::respec_plan() {
                 cfg.respec_rounds >= 3 && respec_pool->size() > 0 && fed_defer_for(cfg, block.header.number);
             if (cfg.fed_defer_random) out.fed_defer_arm = fed_defer;
             const bool plan_worker = respec_plan_worker_for(cfg, block.header.number);
-            if (cfg.respec_plan == BlockPipeline::Config::RespecPlan::kRandom) out.respec_plan_arm = plan_worker;
             auto& run = respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
                                        (late_sweep_for(cfg, block.header.number) || pipelined) && spec_race, map3_async,
                                        fed_defer, plan_worker);
