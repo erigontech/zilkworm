@@ -3399,11 +3399,15 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // write set, undo journal and body RLP. `h` is the block's state, node cache and sink; the caller keeps it alive.
         auto late_work = [this, plan](BlockHeld& h, Block& blk, evmc_revision rev2, Bytes bal_row) -> BlockWriteSet {
             const dbtrace::RoleScope late_role{dbtrace::kRoleLateWork};
-            // --warm-reads late: the read-only keys' paths, 32 wide on the pool, before the check below reads them.
-            // No other thread uses the pool here: the next block's execute() joins this commit in sync() first.
+            // --warm-reads late: the read-only keys' paths, 32 wide on the pool, before the check below reads them; now: the
+            // ones the join's stop left (the prefetch warms written keys only). No other thread uses the pool here: the
+            // next block's execute() joins this commit in sync() first.
             {
                 uint32_t late_keys = 0, late_us = 0;
-                if (h.spec_pass && h.spec_pass->late_class && h.warm_late_queue) {
+                const bool late_left = h.spec_pass && !h.spec_pass->late_class && h.warm_late_queue &&
+                                       h.warm_late_queue->queued() > 0;
+                if (late_left) h.warm_late_queue->reopen();
+                if (h.spec_pass && (h.spec_pass->late_class || late_left) && h.warm_late_queue) {
                     const auto t_late0 = std::chrono::steady_clock::now();
                     std::atomic<uint32_t> warmed{0};
                     const unsigned nt = std::min<unsigned>(pool_threads_->size(), kWarmLateWidth);
