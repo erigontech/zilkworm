@@ -140,7 +140,7 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
             const auto plan_and_sweep = [&] {
                 if (run.plan_worker()) {
                     run.plan_sweep(respec_cancel);
-                    run.map3_fill();  // --map3-async: after the sweep whose entries it fills from
+                    run.map3_fill(&respec_cancel);  // --map3-async: after the sweep whose entries it fills from
                 }
                 run.sweep_late(respec_cancel);
             };
@@ -149,7 +149,7 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
             } else if (extra != 0) {
                 respec_pool->parallel_for(respec_pool->size() + extra, [&](unsigned unit) {
                     if (fill && unit == 0) {
-                        run.map3_fill();
+                        run.map3_fill(&respec_cancel);
                     } else if (sweep_late && unit == fill_unit) {
                         plan_and_sweep();
                     } else {
