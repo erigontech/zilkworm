@@ -91,11 +91,11 @@ body.stale .content{opacity:.55}
 .intro ul{margin:0 0 9px;padding-left:18px;font-size:13.5px;line-height:1.5;max-width:68ch}
 .intro code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;background:var(--shade);border-radius:4px;padding:0 4px}
 .live{grid-column:1/-1;border-top:1px solid var(--grid);padding-top:10px;margin-top:4px}
-.status{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px 26px;font-size:13.5px;line-height:1.45;margin:0}
-.status div{min-width:0}
-.status dt{white-space:nowrap;font-weight:600}
-.status dd{margin:2px 0 0;color:var(--ink2)}
-@media (max-width:900px){ .status{grid-template-columns:minmax(0,1fr)} }
+.live table td.note{white-space:normal;min-width:16ch}
+p.slot{margin:8px 0 0;font-size:13.5px;line-height:1.5;max-width:100ch}
+p.slot:empty{display:none}
+p.hint{margin:0;max-width:100ch;padding:6px 16px 4px;font-size:13px;color:var(--ink2)}
+p.hint:empty{display:none}
 svg.flow{display:block;width:100%;height:auto;max-height:330px;align-self:center}
 svg.flow text{font:12px system-ui,-apple-system,"Segoe UI",sans-serif;fill:var(--ink)}
 svg.flow text.s{font-size:11px;fill:var(--ink2)}
@@ -184,8 +184,8 @@ details.more li{margin:2px 0}
       <path class="a" d="M95 70v28" marker-end="url(#ah)"/>
       <rect class="b" x="214" y="30" width="414" height="40" rx="8"/><text x="224" y="47">ProveStream service</text><text class="s" x="224" y="62">takes each block with its witness, answers Finalize with a proof</text>
       <rect class="b" x="214" y="88" width="414" height="40" rx="8"/><text x="224" y="105">Guest program, EEZ1 input</text><text class="s" x="224" y="120">one run re-executes the batch and gives its hash P</text>
-      <rect class="b" x="214" y="146" width="201" height="54" rx="8"/><rect x="214" y="154" width="3" height="38" rx="1.5" fill="var(--s2)"/><text x="226" y="164">ZisK proof system</text><text class="s" x="226" y="180">proof of P, <tspan id="fZisk">6.8 kB</tspan></text><text class="s" x="226" y="193">card 0</text>
-      <rect class="b" x="427" y="146" width="201" height="54" rx="8"/><rect x="427" y="154" width="3" height="38" rx="1.5" fill="var(--s1)"/><text x="439" y="164">Airbender proof system</text><text class="s" x="439" y="180">proof of P, <tspan id="fAir">64.7 kB</tspan></text><text class="s" x="439" y="193">card 1</text>
+      <rect class="b" x="214" y="146" width="201" height="54" rx="8"/><rect x="214" y="154" width="3" height="38" rx="1.5" fill="var(--s2)"/><text x="226" y="164">ZisK proof system</text><text class="s" x="226" y="180">proof of P, <tspan id="fZisk">6.8 kB</tspan></text><text class="s" x="226" y="193">GPU 0</text>
+      <rect class="b" x="427" y="146" width="201" height="54" rx="8"/><rect x="427" y="154" width="3" height="38" rx="1.5" fill="var(--s1)"/><text x="439" y="164">Airbender proof system</text><text class="s" x="439" y="180">proof of P, <tspan id="fAir">64.7 kB</tspan></text><text class="s" x="439" y="193">GPU 1</text>
       <path class="a" d="M178 112h12v-62h22" marker-end="url(#ah)"/>
       <path class="a" d="M421 70v16" marker-end="url(#ah)"/>
       <path class="a" d="M314 128v16" marker-end="url(#ah)"/><path class="a" d="M527 128v16" marker-end="url(#ah)"/>
@@ -197,7 +197,7 @@ details.more li{margin:2px 0}
       <rect class="b" x="478" y="244" width="150" height="50" rx="8"/><text x="488" y="264">Entries</text><text class="s" x="488" y="280">run now or queue</text>
       <path class="a" d="M206 269h18" marker-end="url(#ah)"/><path class="a" d="M458 269h18" marker-end="url(#ah)"/>
     </svg>
-    <div class="live"><h2>What is live</h2><dl class="status" id="status"></dl></div>
+    <div class="live"><h2>What is live</h2><div class="tablewrap" id="status"></div><p class="slot" id="slot"></p><p class="slot" id="slotNote"></p></div>
   </section>
   <section class="card tiles" aria-label="Figures of the last run">
     <div class="tile"><div class="lbl">Accepted 2 of 2</div><div class="val" id="tAcc">–</div><div class="foot" id="tAccF">&nbsp;</div></div>
@@ -213,6 +213,7 @@ details.more li{margin:2px 0}
   </section>
   <section class="card tcard">
     <div class="thead"><b>Batches</b><span class="small" id="bSub"></span></div>
+    <p class="hint" id="bHint"></p>
     <div class="tablewrap" id="batches"><div class="empty">Loading…</div></div>
   </section>
   <details class="more"><summary>Earlier phases and notes</summary><ul id="earlier"></ul></details>
@@ -279,10 +280,14 @@ function state(){
   if (dv.configured && dv.up && run.last_at && d.now - run.last_at < 600) label += `, last batch ${ago(d.now - run.last_at)}`;
   clear($("pill")).append(glyph(kind), label);
   $("why").textContent = kind === "good" && run.last_at && d.now - run.last_at < 600 ? "" : last + (dv.label ? ` · ${dv.label}` : "");
-  clear($("status")).append(
-    h("div", null, h("dt", null, g("good", "Done")), h("dd", null, "Calldata batches of ordinary L2 blocks, proved by ZisK and Airbender and accepted 2 of 2 on a local devnet. One proof alone, another batch's proof, swapped proofs and a flipped byte were each rejected.")),
-    h("div", null, h("dt", null, g("pending", "In progress")), h("dd", null, "Batches whose data rides in blobs. Live batches with 0x45 cross-rollup transactions.")),
-    h("div", null, h("dt", null, g("idle", "Not yet")), h("dd", null, "Any public chain. Every figure below is from a local devnet.")));
+  const t = d.timing || {}, rows = d.status_rows || [], pr = t.both_proofs_s || [];
+  clear($("status")).append(rows.length ? h("table", null, h("thead", null, h("tr", null, h("th", null, "Shape"), h("th", {class:"r", title:"batches accepted on the devnet's L1 with every registered proof"}, "Accepted"),
+      h("th", null, "Verifiers"), h("th", {class:"r"}, "L1 slot"), h("th", null, "Note"))),
+    h("tbody", null, rows.map(r => h("tr", null, h("td", null, h("b", {style:"font-weight:600"}, r.shape)), h("td", {class:"r"}, g(r.accepted ? "good" : "idle", int(r.accepted))),
+      h("td", null, r.verifiers || dash()), h("td", {class:"r"}, r.slot_s != null ? `${r.slot_s} s` : dash()), h("td", {class:"note"}, r.note || ""))))) : h("div", {class:"empty"}, "No status rows configured."));
+  $("slot").textContent = t.slot_s ? `L1 slot on this devnet: ${t.slot_s} s; public L1: ${t.public_slot_s || 12} s; both proofs today: ${pr.length === 2 ? `${pr[0]} to ${pr[1]} s` : "n/a"} from request.` : "";
+  $("slotNote").textContent = t.note || "";
+  $("status").append(h("p", {class:"hint", style:"padding-left:0"}, "Every figure on this page is from a local devnet; no public chain yet. One proof alone, another batch's proof, swapped proofs and a flipped byte were each rejected."));
 }
 function tiles(){
   const d = D, t = d.totals || {}, run = d.run || {}, q = (o, f) => o && o.p50 != null ? f(o.p50) : "–";
@@ -298,7 +303,7 @@ function tiles(){
   clear($("tCd")).append(q(t.calldata, v => fmt(v/1e3, 1)), h("small", null, "kB")); $("tCdF").textContent = p90(t.calldata, kb);
   if (ps.ZisK && ps.ZisK.proof_bytes) $("fZisk").textContent = kb(ps.ZisK.proof_bytes);
   if (ps.Airbender && ps.Airbender.proof_bytes) $("fAir").textContent = kb(ps.Airbender.proof_bytes);
-  if (d.threshold) $("fThr").textContent = `threshold ${d.threshold} of ${Math.max(d.threshold, (d.proof_systems || []).length)}`;
+  if (d.threshold) $("fThr").textContent = `threshold ${d.threshold} of ${(d.proof_systems || []).length || d.threshold}`;
 }
 function systems(){
   const d = D, ps = d.proof_systems || [], dv = d.devnet || {};
@@ -323,27 +328,28 @@ function batches(){
   const d = D, rows = d.batches || [], run = d.run || {};
   $("bSub").textContent = rows.length ? `run of ${day(run.last_at)}, newest first` + (run.batches > rows.length ? ` · ${int(rows.length)} of ${int(run.batches)}` : "") : "";
   if (!rows.length){ clear($("batches")).append(h("div", {class:"empty"}, d.configured ? "No batch recorded yet." : "The tracker has no EEZ source configured.")); return; }
-  const body = h("tbody");
+  const body = h("tbody"), anyTx = rows.some(r => r.txs != null), one = rows.some(r => r.status === "accepted" && r.threshold === 1);
   for (const r of rows){
     const can = r.zisk || r.airbender, key = r.key;
     const ver = r.status === "accepted" ? g(r.two_of_two ? "good" : "idle", `${r.proofs ?? "?"} of ${r.threshold ?? r.proofs ?? "?"}`)
       : r.status === "reverted" ? g("critical", "reverted", r.proofs != null && r.threshold ? `${r.proofs} of ${r.threshold}` : null) : g("pending", "proved, not posted");
     const tr = h("tr", {class: can ? "rg" + (open.has(key) ? " open" : "") : "plain", tabindex: can ? "0" : null, "aria-expanded": can ? String(open.has(key)) : null},
       h("td", null, r.l1_block != null ? int(r.l1_block) : "–"), h("td", null, r.first != null ? `${int(r.first)}–${int(r.last)}` : dash(), r.blocks ? h("span", {class:"small"}, ` · ${r.blocks}`) : null),
-      h("td", {class:"r"}, r.txs != null ? int(r.txs) : dash()), legCell(r.zisk), legCell(r.airbender), h("td", {class:"r"}, r.request_ms != null ? secs(r.request_ms) : dash()), h("td", null, ver),
+      anyTx ? h("td", {class:"r"}, r.txs != null ? int(r.txs) : dash()) : null, legCell(r.zisk), legCell(r.airbender), h("td", {class:"r"}, r.request_ms != null ? secs(r.request_ms) : dash()), h("td", null, ver),
       h("td", {class:"r"}, r.gas_used != null ? fmt(r.gas_used/1e6, 2) + " M" : dash()), h("td", {class:"r"}, r.calldata_bytes != null ? kb(r.calldata_bytes) : dash()),
       h("td", null, d.devnet && d.devnet.explorer_tx && r.l1_tx ? h("a", {class:"mono", href:d.devnet.explorer_tx.replace("<hash>", r.l1_tx), target:"_blank", rel:"noopener noreferrer"}, short(r.l1_tx), " ↗") : hexcell(r.l1_tx)),
       h("td", {class:"r small", title:r.at ? stamp(r.at) : null}, r.at ? (d.now - r.at < 7200 ? ago(d.now - r.at) : stamp(r.at).slice(5, 16)) : ""));
     if (can){ const toggle = () => { if (open.has(key)) open.delete(key); else open.add(key); batches(); };
       tr.onclick = e => { if (!e.target.closest("a")) toggle(); }; tr.onkeydown = e => { if (e.key === "Enter" || e.key === " "){ e.preventDefault(); toggle(); } }; }
     body.append(tr);
-    if (can && open.has(key)) body.append(h("tr", {class:"sub"}, h("td", {colspan:"11"}, legLine("ZisK", "--s2", r.zisk), legLine("Airbender", "--s1", r.airbender),
+    if (can && open.has(key)) body.append(h("tr", {class:"sub"}, h("td", {colspan:String(anyTx ? 11 : 10)}, legLine("ZisK", "--s2", r.zisk), legLine("Airbender", "--s1", r.airbender),
       h("div", null, [r.input_bytes ? `guest input ${kb(r.input_bytes)}` : null, r.emu_steps ? `${fmt(r.emu_steps/1e6, 2)} M emulator steps` : null, r.p ? `P ${r.p}` : null,
         r.proof_systems ? `proof systems ${r.proof_systems.map(short).join(", ")}` : null, r.at ? stamp(r.at) : null].filter(Boolean).join(" · ")))));
   }
-  clear($("batches")).append(h("table", null, h("thead", null, h("tr", null, h("th", null, "L1 block"), h("th", null, "L2 blocks"), h("th", {class:"r"}, "Txs"),
+  $("bHint").textContent = one ? "Rows marked 1 of 1 are earlier batches posted at threshold 1 with the reference signer's proof only; rows marked 2 of 2 carry both a ZisK and an Airbender proof." : "";
+  clear($("batches")).append(h("table", null, h("thead", null, h("tr", null, h("th", null, "L1 block"), h("th", null, "L2 blocks"), anyTx ? h("th", {class:"r"}, "Txs") : null,
     h("th", {title:"from the service's request to the proof returned, queue wait included"}, "ZisK proof"), h("th", null, "Airbender proof"),
-    h("th", {class:"r", title:"from Finalize to both proofs returned"}, "Both proofs in"), h("th", {title:"proofs accepted of the rollup's threshold"}, "Verified"), h("th", {class:"r"}, "Gas"),
+    h("th", {class:"r", title:"from Finalize to both proofs returned"}, "Both proofs in"), h("th", {title:"proofs posted of the threshold the rollup had then"}, "Verified"), h("th", {class:"r"}, "Gas"),
     h("th", {class:"r"}, "Calldata"), h("th", null, "Transaction"), h("th", {class:"r", title:"UTC"}, "When"))), body));
 }
 function earlier(){
