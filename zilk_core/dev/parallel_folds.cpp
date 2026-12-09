@@ -804,7 +804,7 @@ namespace {
         uint8_t len{0};
         evmc::bytes32 ref{};
         uint64_t path_checks{0}, path_walk_bad{0}, path_consumed_drift{0}, path_hits{0};
-        AcctMeter::Counts meter{};  //!< the part's fold, when clean
+        ::zilkworm::AcctMeter::Counts meter{};  //!< the part's fold, when clean
     };
 
     struct AcctRun {
@@ -838,7 +838,7 @@ namespace {
             }
             wk.trie->set_node_sink(p.sink.get());
             {
-                AcctMeter::Scope meter_scope{r.cfg.acct_meter};
+                ::zilkworm::AcctMeter::Scope meter_scope{r.cfg.acct_meter};
                 wk.trie->reset(r.prev_root);  // reads and unfolds the root, as every fold of this trie does
                 (void)wk.trie->calc_root_from_updates(r.updates.subspan(p.begin, p.end - p.begin));
                 p.meter = meter_scope.stop();
@@ -917,7 +917,7 @@ namespace {
             b.mask = static_cast<uint16_t>(b.mask | (1u << i));
         }
         encoded = Bytes{::zilkworm::encode_branch(b)};  // the encoder returns a view of its own buffer
-        const AcctMeter::Hash hash_meter;
+        const ::zilkworm::AcctMeter::Hash hash_meter;
         return ::zilkworm::keccak_bytes(encoded);
     }
 

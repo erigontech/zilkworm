@@ -276,7 +276,7 @@ struct AccountFoldOut {
     unsigned missing_nodes{0};  //!< 0 today: a part with anything missing is not kept, it is folded again serially
     uint64_t path_checks{0}, path_walk_bad{0}, path_consumed_drift{0};
     //! The used parts' AcctMeter counts (nanoseconds, reads): what the workers spent folding.
-    AcctMeter::Counts meter{};
+    ::zilkworm::AcctMeter::Counts meter{};
 };
 
 //! The account trie's fold on the workers of `cfg`, if it can be, with the serial fold's every effect (root, rows and unlinks put into

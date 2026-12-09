@@ -754,7 +754,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         out.us.s_post = d(t_fin1, t_acc0);
     }
     // --log-detail: the account fold's split, this thread and (in the parts) the workers'.
-    AcctMeter::Scope acct_meter_scope{acct_meter_};
+    ::zilkworm::AcctMeter::Scope acct_meter_scope{acct_meter_};
 #endif
     // acc_updates already sorted: merge of two sorted hash sequences.
     auto prev_root = direct_state.read_header(header.number - 1, header.parent_hash)->state_root;
