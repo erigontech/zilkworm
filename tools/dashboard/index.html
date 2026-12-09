@@ -684,10 +684,7 @@ function render(){
       const gib = g => g < 10 ? `${fmt(g, 1)} GiB` : `${int(Math.round(g))} GiB`;
       const segs = [["--s1", "database", db]].concat(exp ? [["--s1soft", "exports", exp]] : [], free != null ? [["--grid", "free", free]] : []);
       out.push(h("div", {title:"zilkworm's files only: database = node store + extent dirs; exports = witnesses, diffs, checkpoints; the bar total is zilkworm + free; refreshed every 2 min"},
-        h("div", {class:"rows"}, h("div", {class:"r"}, h("span", {class:"nm"}, v0.label || grp[0][0] + " disk"),
-          h("span", {class:"m"}, h("b", {style:"color:var(--ink)"}, gib(all)), " used",
-            free != null ? [" · ", h("b", {style:"color:var(--ink)"}, gib(free)), " free"] : null,
-            " · ", gib(total), " total"))),
+        h("div", {class:"rows"}, h("div", {class:"r"}, h("span", {class:"nm"}, v0.label || grp[0][0] + " disk"))),
         h("div", {class:"meter", style:"height:8px;margin-top:8px"}, ...segs.filter(x => x[2] > 0).map(([c, , g]) => h("div", {style:`width:${g / Math.max(total, 1e-9) * 100}%;background:var(${c})`}))),
         mkey(segs.map(([c, t, g]) => [c, t, gib(g)])),
         full >= 80 ? h("div", {class:"note"}, icon(full >= 90 ? "critical" : "warning"), `disk ${full}% full`) : null));
