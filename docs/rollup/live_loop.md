@@ -251,6 +251,13 @@ Only a `GnosisRangeVerifierMulti` is deployed per anchor; the six verifier contr
 | `GnosisRangeVerifierMulti` deploy | 1,030,542 |
 | 2 of 2 `submitRange`, range 49672610..49672619 | 3,695,605 (Sepolia: 4,625,304) |
 
+## Known failures
+
+| When (UTC) | Range | Cause | Fix |
+|---|---|---|---|
+| 2026-12-09 16:04 | 49702191-49702200 (blocks 49702196-200 rejected, "guest executor exit code 1") | The driver read the witness of block 49702197 3 s before the node replaced that block in a one-block reorg and uploaded it with the stale hash. Not a guest program bug. The guest's own halt line was not kept, so the exact halt reason is inferred | The loop tags a range failure after a replaced witness as `reorg_detected` |
+| 2026-12-09 21:04 | 49705711-49705720 | The settlement transaction (nonce 2237) was in a Sepolia block that was replaced; the contract stayed at terminal 49705710 and the loop redeployed for continuity. Rate: 1 of 2,358 settle transactions in 48 h. The block hash at confirm time was not recorded, so the L1 reorg is inferred from nonce reuse | The tracker shows such a range as failed (`settle_dropped`) |
+
 ## Behind means the lag is large or growing
 
 | Signal | Rule |

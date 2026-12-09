@@ -34,6 +34,20 @@ State this limit in every public description.
 | Assumption | The deployer picked a real block of the right chain |
 | Advice | Choose a finalized block |
 
+## Finality and settle depth
+
+| Fact | Value |
+|---|---|
+| Settle depth | 2 blocks behind the head; no finality wait |
+| One-block reorgs seen | 3 in 24 h, 6 since 2026-12-07, 13 since the tracker started on 2026-12-04; all one block deep, none deeper |
+| Effect | One reorg (block 49705340) failed a range before settlement; the loop redeployed |
+| Gnosis finality distance (14 samples, 2026-12-09 23:20 to 23:23 UTC) | Head minus finalized 32 to 47 slots, 160 to 235 s at 5 s slots; 40 to 44 execution blocks |
+| Settlement latency (24 h) | Last block to `RangeVerified` p50 53.0 s, p99 93.5 s, so every settlement lands before its range is final |
+| Latency at finalized | Would add about the finality distance, 160 to 235 s, to the 53 s median (derived) |
+| Risk | A reorg deeper than the settle depth after settlement leaves a wrong terminal on chain; the contract has no reset (redeploy only) |
+
+Decision open for the owner: settle depth against the measured reorg depth, and whether to wait for finality. No decision is taken here.
+
 ## Each attack has one stopping check
 
 | Attack | Check | Test |
