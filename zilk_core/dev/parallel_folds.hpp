@@ -155,6 +155,8 @@ struct ParallelFolds {
     //! --parallel-account-fold, for this check: also fold the account trie on the workers (run_account_fold). The
     //! workers are the ones above: `threads` of them, `run`, `open_backend`.
     bool account_fold{false};
+    //! --log-detail: each part's worker times its fold with the AcctMeter; off, it reads no clock.
+    bool acct_meter{false};
     //! Fewer account updates than this in the block and its account fold stays on the calling thread.
     size_t account_min_updates{kParallelAccountFoldMinUpdates};
     //! Folds made before the check; used only with `notes` off (they note no nodes).
@@ -194,6 +196,11 @@ struct RootUs {
     uint32_t storage{0}, acct{0};        //!< in check(): the storage walk, then the account fold
     uint32_t fold_run{0}, fold_merge{0}, acct_run{0}, acct_merge{0};  //!< FoldStats's, under the same names
     uint32_t fold_claim{0}, fold_wait{0}, fold_join{0};  //!< FoldStats's claim_us, early_wait_us, join_us
+    //! The account fold's split (AcctMeter): node-hash time (each node's encoding and keccak) and node-read time, summed over the threads that
+    //! folded (the workers' included), so with --parallel-account-fold the two can exceed the wall `acct`;
+    //! the node reads they made, the ones that reached the store, the account paths folded, and the paths
+    //! already folded during the pass (0: no early account fold exists).
+    uint32_t acct_hash{0}, acct_walk{0}, acct_nodes{0}, acct_db_reads{0}, acct_paths{0}, acct_early{0};
     //! The storage span's own cuts, adding up to `storage`: created-account hashes, set-up and wiped walks, the walk
     //! of the accounts (deferred adds and inline folds), finish_folds, the recovered accounts to the span's end.
     uint32_t s_hash{0}, s_prep{0}, s_walk{0}, s_fin{0}, s_post{0};
@@ -268,6 +275,8 @@ struct AccountFoldOut {
     evmc::bytes32 root{};
     unsigned missing_nodes{0};  //!< 0 today: a part with anything missing is not kept, it is folded again serially
     uint64_t path_checks{0}, path_walk_bad{0}, path_consumed_drift{0};
+    //! The used parts' AcctMeter counts (nanoseconds, reads): what the workers spent folding.
+    ::zilkworm::AcctMeter::Counts meter{};
 };
 
 //! The account trie's fold on the workers of `cfg`, if it can be, with the serial fold's every effect (root, rows and unlinks put into

@@ -1701,6 +1701,13 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 ",\"root_acct_us\":" + std::to_string(job.out.us.root_us.acct) +
                                 ",\"root_acct_run_us\":" + std::to_string(job.out.us.root_us.acct_run) +
                                 ",\"root_acct_merge_us\":" + std::to_string(job.out.us.root_us.acct_merge) +
+                                // The account fold's split (AcctMeter): keccak, node reads, their counts.
+                                ",\"root_acct_hash_us\":" + std::to_string(job.out.us.root_us.acct_hash) +
+                                ",\"root_acct_walk_us\":" + std::to_string(job.out.us.root_us.acct_walk) +
+                                ",\"root_acct_nodes\":" + std::to_string(job.out.us.root_us.acct_nodes) +
+                                ",\"root_acct_db_reads\":" + std::to_string(job.out.us.root_us.acct_db_reads) +
+                                ",\"root_acct_paths\":" + std::to_string(job.out.us.root_us.acct_paths) +
+                                ",\"root_acct_early\":" + std::to_string(job.out.us.root_us.acct_early) +
                                 ",\"root_tail_us\":" + std::to_string(job.out.us.root_us.tail) +
                                 ",\"root_tail_pre_us\":" + std::to_string(job.out.us.root_us.tail_pre) +
                                 ",\"root_tail_print_us\":" + std::to_string(job.out.us.root_us.tail_print) +

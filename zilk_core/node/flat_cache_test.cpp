@@ -3930,6 +3930,12 @@ TEST_CASE("The VALID line's short shape (--log-detail off) keeps the headline fi
         CAPTURE(k);
         CHECK_FALSE(k == "parts");
     }
+    // The account fold's split rides us.parts: none of its members is on the short line.
+    for (const auto& k : {"root_acct_hash_us", "root_acct_walk_us", "root_acct_nodes", "root_acct_db_reads",
+                          "root_acct_paths", "root_acct_early"}) {
+        CAPTURE(k);
+        CHECK(line.find(k) == std::string::npos);
+    }
     // The reuse totals stay (this block had captures to apply); the code cache's do when it saw traffic.
     CHECK(j.contains("reuse"));
     CHECK(j["reuse"].contains("ready"));
@@ -6627,6 +6633,12 @@ TEST_CASE("The VALID line carries the account fold's and the deferred witness's 
         "root_acct_us",
         "root_acct_run_us",
         "root_acct_merge_us",
+        "root_acct_hash_us",
+        "root_acct_walk_us",
+        "root_acct_nodes",
+        "root_acct_db_reads",
+        "root_acct_paths",
+        "root_acct_early",
         "root_tail_us",
         "root_tail_pre_us",
         "root_tail_print_us",
@@ -6659,6 +6671,11 @@ TEST_CASE("The VALID line carries the account fold's and the deferred witness's 
     CHECK(p["wit_tail_us"] <= p["wit_assemble"]);
     CHECK(p["acct_fold_mode"] == 1);
     CHECK(p["acct_fold_parts"].get<uint64_t>() >= 1);
+    // The account fold's split: a block with account updates touched nodes and folded paths; no early account fold
+    // exists, so the early count is 0. hash + walk is per thread (the workers' included) and can pass the wall.
+    CHECK(p["root_acct_nodes"].get<uint64_t>() >= 1);
+    CHECK(p["root_acct_paths"].get<uint64_t>() >= 1);
+    CHECK(p["root_acct_early"] == 0);
     // pre + check + post share their time points with us.root: they add up to it within the three truncations.
     {
         const auto root = j["us"]["root"].get<int64_t>();

@@ -753,6 +753,8 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         out.us.s_fin = d(t_fin0, t_fin1);
         out.us.s_post = d(t_fin1, t_acc0);
     }
+    // --log-detail: the account fold's split, this thread and (in the parts) the workers'.
+    ::zilkworm::AcctMeter::Scope acct_meter_scope{acct_meter_};
 #endif
     // acc_updates already sorted: merge of two sorted hash sequences.
     auto prev_root = direct_state.read_header(header.number - 1, header.parent_hash)->state_root;
@@ -784,6 +786,22 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     }
     const auto t_acc1 = std::chrono::steady_clock::now();
     out.us.acct = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_acc1 - t_acc0).count());
+    {
+        const auto m = acct_meter_scope.stop();
+        auto us = [](uint64_t ns) { return static_cast<uint32_t>(ns / 1000); };
+        out.us.acct_hash = us(m.hash_ns);
+        out.us.acct_walk = us(m.walk_ns);
+        out.us.acct_nodes = static_cast<uint32_t>(m.nodes);
+        out.us.acct_db_reads = static_cast<uint32_t>(m.db_reads);
+        if (split) {  // the used parts' work, summed over the workers
+            out.us.acct_hash += us(on_workers.meter.hash_ns);
+            out.us.acct_walk += us(on_workers.meter.walk_ns);
+            out.us.acct_nodes += static_cast<uint32_t>(on_workers.meter.nodes);
+            out.us.acct_db_reads += static_cast<uint32_t>(on_workers.meter.db_reads);
+        }
+        out.us.acct_paths = static_cast<uint32_t>(acc_updates.size());  // the account trie's leaves folded after the pass
+        out.us.acct_early = 0;  // no early account fold: the early folds are storage-only
+    }
 #else
     auto new_root = acc_trie.calc_root_from_updates({acc_updates.data(), acc_updates.size()});
 #endif

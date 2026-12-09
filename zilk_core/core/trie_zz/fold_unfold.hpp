@@ -397,6 +397,7 @@ inline void GridMPT<DeletionEnabled, StateT>::fold_line(unsigned depth) {
     // and the reference it replaces is unlinked, so the fold takes the plain path -- encode, hash, write the
     // reference -- rather than the hash-only ones below; the hash is the same keccak of the same encoding.
     if (node_sink_ != nullptr) {
+        AcctMeter::Hash hash_meter;  // the node's encoding and its keccak
         const ByteView encoded = encode_line(grid_line);
         bytes32 hash;
         ByteView node_ref;
@@ -418,6 +419,7 @@ inline void GridMPT<DeletionEnabled, StateT>::fold_line(unsigned depth) {
         } else {
             node_ref = encoded;
         }
+        hash_meter.stop();
         // The reference this write replaces. Emitted before the parent slot is
         // overwritten, or the old hash is already gone.
         if (const auto old_ref = child_hash_at(parent, slot)) {
@@ -466,7 +468,13 @@ inline void GridMPT<DeletionEnabled, StateT>::fold_line(unsigned depth) {
     // same way, from a state of the node's blocks before its first dirty slot (take_resume_encoded()).
     const kprefix::Resume r = grid_line.kind == kBranch ? take_resume_encoded(grid_line.branch, depth & (kprefix::kRows - 1))
                                                         : kprefix::Resume{nullptr, 0};
+#ifdef HOST_EXEC
+    AcctMeter::Hash encode_meter;  // the encoding only: set_child_hash() times its own keccak
+#endif
     const ByteView encoded = encode_line(grid_line);
+#ifdef HOST_EXEC
+    encode_meter.stop();
+#endif
     // The line goes before its reference is written into the parent (its encoding is in
     // static_buffer, and the parent does not move): the keccak of an encoding of 32 bytes or more,
     // which returns straight into the parent's slot, then ends fold_line() with nothing live across it.
@@ -874,6 +882,9 @@ inline UnfoldResult GridMPT<DeletionEnabled, StateT>::unfold_slot(unsigned slot)
         sys_println("{\"err\":\"rlp_size_0\"}");
         return UnfoldResult::kMissing;
     }
+#ifdef HOST_EXEC
+    const AcctMeter::Unfold unfold_meter;  // the read's bytes into a grid line
+#endif
     bool success = unfold_node_from_rlp(rlp, slot, depth_);
     if (success)
         grid_line.child_depth[slot] = depth_;

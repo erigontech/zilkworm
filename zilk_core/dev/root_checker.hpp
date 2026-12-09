@@ -122,6 +122,9 @@ class RootChecker {
     //! set, same witness either way; `p` must outlive the check.
     void set_parallel_folds(const ParallelFolds* p) noexcept { parallel_ = p; }
 
+    //! --log-detail: split the account fold into keccak and node-read time (acct_meter.hpp); off, no clock.
+    void set_acct_meter(bool v) noexcept { acct_meter_ = v; }
+
     //! none_reread needs note_nodes off here and on in the later check.
     void set_stamp(Stamp s) noexcept { stamp_ = s; }
 #endif
@@ -143,6 +146,7 @@ class RootChecker {
 #ifdef HOST_EXEC
     ::zilkworm::NodeSink* node_sink_{nullptr};
     bool retain_journal_{false};
+    bool acct_meter_{false};
     ::silkworm::FlatHashMap<evmc::address, evmc::bytes32> storage_roots_;
     const ParallelFolds* parallel_{nullptr};
 #endif

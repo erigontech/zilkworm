@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 #include <zilk_core/core/state_zz/host_backend.hpp>
+#include <zilk_core/core/trie_zz/acct_meter.hpp>
 #include <zilk_core/core/execution/task_meter.hpp>  // steady_wall_ns, thread_major_faults (--log-detail §1.7.3)
 #include <zilk_core/print.hpp>
 #include <zilk_core/node/host_db.hpp>
@@ -463,6 +464,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             }
             ++cache_misses_;
         }
+        AcctMeter::db_read();  // a node read that reached the store: a cache miss, or no cache
         if (const auto* o = txn_.overlay(); o != nullptr && o->node_at(owner, path).rlp != nullptr) {
             const CritReadGate::ReadScope gate_scope{crit_gate_, crit_role_};
             return read();
