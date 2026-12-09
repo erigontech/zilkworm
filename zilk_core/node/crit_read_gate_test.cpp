@@ -67,10 +67,10 @@ TEST_CASE("crit-read-gate: the same blocks with the gate on land the same roots 
     CHECK(on.pipe->config().crit_read_gate == 1);
     feed(off, blocks);
     uint64_t held = 0;
-    for (const auto& b : blocks) {
+    for (const auto& blk : blocks) {
         std::ostringstream buf;
         std::streambuf* const old = std::cout.rdbuf(buf.rdbuf());
-        const json s = on.np(b);
+        const json s = on.np(blk);
         std::cout.rdbuf(old);
         REQUIRE(s["status"] == "VALID");
         held += line_field(buf.str(), "\"crit_held\":");
