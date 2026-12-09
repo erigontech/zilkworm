@@ -279,6 +279,8 @@ WarmRecorder::Dump WarmRecorder::dump() noexcept {
 }
 
 WarmRecordFile read_warm_record(const std::filesystem::path& file, uint64_t store_head) {
+    constexpr size_t kHeaderBytes = WarmRecorder::kHeaderBytes;
+    constexpr size_t kRecordBytes = WarmRecorder::kRecordBytes;
     WarmRecordFile r;
     try {
         const cpd::Fd fd{::open(file.c_str(), O_RDONLY | O_CLOEXEC)};
