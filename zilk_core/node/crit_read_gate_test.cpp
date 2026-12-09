@@ -69,11 +69,14 @@ TEST_CASE("crit-read-gate: the same blocks with the gate on land the same roots 
     CHECK(off.pipe->config().crit_read_gate == 0);
     CHECK(on.pipe->config().crit_read_gate == 1);
     feed(off, blocks);
-    // One long engine lookup: chain-warm units reach the gate while it is in and wait at the width.
+    // The first engine lookup sleeps, and each background unit holds its place a while, so
+    // chain-warm units reach the gate while the engine is in a call and wait at the width.
     slow_first_engine.store(false);
     on.pipe->crit_gate_for_test().read_probe_for_test = [](CritReadGate::Role role) {
-        if (role == CritReadGate::Role::kEngine && !slow_first_engine.exchange(true)) {
-            std::this_thread::sleep_for(50ms);
+        if (role == CritReadGate::Role::kEngine) {
+            if (!slow_first_engine.exchange(true)) std::this_thread::sleep_for(50ms);
+        } else if (role == CritReadGate::Role::kBackground) {
+            std::this_thread::sleep_for(5ms);
         }
     };
     uint64_t held = 0;
@@ -91,6 +94,7 @@ TEST_CASE("crit-read-gate: the same blocks with the gate on land the same roots 
     CHECK(off.head().hash == on.head().hash);
     CHECK(off.head().state_root == on.head().state_root);
     for (const auto& blk : blocks) CHECK(off.witness(blk.header.number) == on.witness(blk.header.number));
+    CHECK(slow_first_engine.load());  // the engine's probe ran
     CHECK(held > 0);  // the gate actually held background units behind the engine's reads
 }
 
