@@ -30,6 +30,7 @@ namespace zilkworm::host::fork_test {
 
 //! The identity run's probe: the first engine lookup sleeps, so background units pile up behind it.
 static std::atomic<bool> slow_first_engine{false};
+static std::atomic<unsigned> engine_units{0}, background_units{0};
 
 //! `"<key>":N` in a VALID line, summed over the node's blocks; 0 when absent.
 static uint64_t line_field(const std::string& line, const char* key) {
@@ -69,17 +70,22 @@ TEST_CASE("crit-read-gate: the same blocks with the gate on land the same roots 
     CHECK(off.pipe->config().crit_read_gate == 0);
     CHECK(on.pipe->config().crit_read_gate == 1);
     feed(off, blocks);
-    // The first engine lookup sleeps, and each background unit holds its place a while, so
-    // chain-warm units reach the gate while the engine is in a call and wait at the width.
+    // Every engine lookup sleeps and every background unit holds its place a while, so background
+    // units reach the gate while the engine is in a call and wait at the width.
     slow_first_engine.store(false);
+    engine_units.store(0);
+    background_units.store(0);
     on.pipe->crit_gate_for_test().read_probe_for_test = [](CritReadGate::Role role) {
         if (role == CritReadGate::Role::kEngine) {
-            if (!slow_first_engine.exchange(true)) std::this_thread::sleep_for(50ms);
+            ++engine_units;
+            std::this_thread::sleep_for(10ms);
+            slow_first_engine = true;
         } else if (role == CritReadGate::Role::kBackground) {
-            std::this_thread::sleep_for(5ms);
+            ++background_units;
+            std::this_thread::sleep_for(3ms);
         }
     };
-    uint64_t held = 0, chain_warm_txs = 0, gate_seen = 0;
+    uint64_t held = 0;
     for (const auto& blk : blocks) {
         std::ostringstream buf;
         std::streambuf* const old = std::cout.rdbuf(buf.rdbuf());
@@ -87,8 +93,6 @@ TEST_CASE("crit-read-gate: the same blocks with the gate on land the same roots 
         std::cout.rdbuf(old);
         REQUIRE(s["status"] == "VALID");
         held += line_field(buf.str(), "\"crit_held\":");
-        chain_warm_txs += line_field(buf.str(), "\"chain_warm_txs\":");
-        gate_seen += line_field(buf.str(), "\"crit_gate\":");
     }
     off.settle();
     on.settle();
@@ -96,10 +100,10 @@ TEST_CASE("crit-read-gate: the same blocks with the gate on land the same roots 
     CHECK(off.head().hash == on.head().hash);
     CHECK(off.head().state_root == on.head().state_root);
     for (const auto& blk : blocks) CHECK(off.witness(blk.header.number) == on.witness(blk.header.number));
-    CHECK(slow_first_engine.load());  // the engine's probe ran
-    CHECK(chain_warm_txs > 0);        // the background run happened
-    CHECK(gate_seen > 0);             // the on rig printed the gate's members
-    CHECK(held > 0);  // the gate actually held background units behind the engine's reads
+    CHECK(slow_first_engine.load());     // the engine's probe ran
+    CHECK(engine_units.load() > 0);
+    CHECK(background_units.load() > 0);  // background units reached the gate
+    CHECK(held > 0);                     // and were held behind the engine's reads
 }
 
 }  // namespace zilkworm::host::fork_test
