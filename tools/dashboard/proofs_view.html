@@ -200,7 +200,7 @@ details.pan p{margin:0;color:var(--ink2);line-height:1.5}
 .seg.mini button{font-size:12px;padding:2px 8px}
 .seg.mini{margin-left:auto}
 .facts .note{color:var(--warntext)}
-@media (max-width:640px){.hm{display:none}.tcard th,.tcard td{padding-left:7px;padding-right:7px}.tcard th:first-child,.tcard td:first-child{padding-left:10px}}
+@media (max-width:640px){.hm{display:none}.tcard th,.tcard td{padding-left:6px;padding-right:6px;font-size:13px}.tcard>.tablewrap>table>tbody>tr>td{white-space:normal}.tcard .g{white-space:normal}.tcard>.tablewrap>table>tbody>tr>td:first-child{white-space:nowrap}.tcard th:first-child,.tcard td:first-child{padding-left:10px}}
 </style>
 </head>
 <body>
@@ -609,7 +609,7 @@ function rangeRow(r, colspan, fixed){
     h("td", null, range(r.first, r.last)),
     legCell(r.zisk, p.zisk != null ? [p.zisk, r.blocks] : null), legCell(r.airbender, p.airbender != null ? [p.airbender, r.blocks] : null),
     settledCell(r),
-    h("td", {class:"r"}, r.settle_s != null ? dur(r.settle_s) : dash()),
+    h("td", {class:"r hm"}, r.settle_s != null ? dur(r.settle_s) : dash()),
     h("td", {class:"r hm"}, st.gas != null ? fmt(st.gas/1e6, 2) + " M" : dash()),
     h("td", {class:"hm"}, st.tx ? (st.url ? ext(st.url, short(st.tx), "mono") : h("span", {class:"mono", title:st.tx}, short(st.tx))) : dash()),
     h("td", {class:"r small hm"}, r.last_ts ? ago(D.now - r.last_ts) : ""));
@@ -619,7 +619,7 @@ function rangeRow(r, colspan, fixed){
   tr.onkeydown = e => { if (e.key === "Enter" || e.key === " "){ e.preventDefault(); toggle(); } };
   return tr;
 }
-const HEADS = [["Range"], ["ZisK range proof"], ["Airbender range proof"], ["Settled"], ["Settled in", "r", "from the range's last block to its settlement transaction"], ["Gas", "r hm"], ["Transaction", "hm"], ["Last block", "r hm"]];
+const HEADS = [["Range"], ["ZisK range proof"], ["Airbender range proof"], ["Settled"], ["Settled in", "r hm", "from the range's last block to its settlement transaction"], ["Gas", "r hm"], ["Transaction", "hm"], ["Last block", "r hm"]];
 function tableOf(items, hit){
   const body = h("tbody");
   let lastLive = null;
