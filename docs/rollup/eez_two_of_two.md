@@ -104,7 +104,7 @@ Every rejection below was an `eth_call` of `postAndVerifyBatch` on the devnet ag
 
 ## Blob and live batches settle 2 of 2 on a local devnet
 
-Kurtosis EEZ devnet with the blob profile: L1 chain 7331, 12 s slots, cross-chain traffic of 2 inbound and 2 outbound calls per wave. Two `ZilkwormProofSystem` contracts at threshold 2, each over a mock verifier that checks the proof carries `P`; `eez_prover_server --backend real` ran `eez_input` and the guest in ziskemu for every Finalize and refused any `P` that differed from its own digest. Real ZisK and Airbender proofs of this guest program need its keys on the proving service.
+Kurtosis EEZ devnet with the blob profile: L1 chain 7331, 12 s slots, cross-chain traffic of 2 inbound and 2 outbound calls per wave. Two `ZilkwormProofSystem` contracts at threshold 2, each over a mock verifier that checks the proof carries `P`; `eez_prover_server --backend real` ran `eez_input` and the guest in ziskemu for every Finalize and refused any `P` that differed from its own digest. The run with real ZisK and Airbender proofs follows below.
 
 | Batches (all 1 blob) | n | Finalize to proof, median / p90 | Guest steps, median | Gas, median / p90 | Calldata, median |
 |---|---:|---:|---:|---:|---:|
@@ -128,6 +128,53 @@ Kurtosis EEZ devnet with the blob profile: L1 chain 7331, 12 s slots, cross-chai
 | One proof byte flipped | `InvalidProof` |
 | Proofs for another L1 parent in `customData` | `InvalidProof` |
 | Correct proofs one L1 block later | `InvalidProof` |
+
+### With real ZisK and Airbender proofs
+
+The same devnet with both proof systems on their real verifiers under the keys of guest program `e7b2144b` / `ea808cc9` (ZisK program VK `0xb97e71d1...ce66`, Airbender program key `0x0b6ee826...6708`), the reference signer removed, threshold 2. `eez_prover_server --proof-producer zisk-airbender` proved every batch on the proving service while the live Gnosis loop shared both cards.
+
+| Setting | Value | Reason |
+|---|---|---|
+| L1 slot | 60 s, not 12 s | the composer refuses `proof_time + slack >= slot`, and real proofs take 18 to 42 s |
+| `proof_time` / `submission_slack` | 44.1 s / 2 s | their sum must not be a multiple of the 2 s L2 block, or the Sync trigger fires exactly at its deadline and every slot is deferred |
+| `EEZ_MAX_BLOCKS_PER_BATCH` | 60 | the cap is rounded down to a multiple of K (30 here) and must exceed K for the backlog to drain; with 2 s L2 blocks and the 64-block guest cap, the slot can be at most 64 s |
+| Bundles | forwarded in order to the L1 execution client's mempool | the pinned rbuilder builds no blocks at slots longer than 12 s |
+
+| Batches accepted 2 of 2 with real proofs | n | Request to both proofs, median / p90 | ZisK leg, median / p90 | Airbender leg, median / p90 | Gas, median / p90 | Calldata |
+|---|---:|---:|---:|---:|---:|---:|
+| Timeless blob | 21 | 29.3 s / 37.5 s | 18.7 s / 32.9 s | 25.4 s / 35.3 s | 3,776,532 / 3,778,028 | 73,124 B |
+| Live, 2 outbound 0x45 groups | 5 | 35.9 s / 39.9 s | 34.4 s / 38.3 s | 21.5 s / 29.1 s | 3,887,496 / 4,212,823 | 74,916 B |
+
+None reverted. Without queueing, the ZisK leg is 7.5 to 8.0 s of proving plus a 3.7 s wrap (proof 6,752 bytes). The Airbender leg is about 17 s, of which the L1 wrap takes 12.2 to 13.0 s. Its proof was 64,726 bytes every time, 554 bytes under the Composer's 65,280-byte limit. The other time is queue wait behind Gnosis block proofs.
+
+| Effect on the Gnosis loop | Proven lag |
+|---|---|
+| No EEZ proving | 4 to 10 |
+| One EEZ batch every 60 s | grows about 2 blocks per minute |
+| One EEZ batch every 120 s | 4 to 8 |
+
+Live batches with inbound deliveries did not settle with real proofs. Keeping the loop's lag in single digits meant pausing EEZ proving, and each pause left a backlog that the Composer settles as timeless chunks before it drains held cross-chain transactions. A cadence the loop can carry (one batch every 120 s) needs a batch cap above 60 blocks, or a longer L2 block time.
+
+| Captured batch as a program job on both provers | ZisK steps | Airbender cycles | Frames equal the EEZ frame of `P` | `verify` on both proof systems |
+|---|---:|---:|---|---|
+| Timeless blob, 205..210 | 1,144,948 | 25,059,396 | yes | true, true |
+| Live, 2 inbound and 1 outbound, 211..216 | 2,536,143 | 28,408,022 | yes | true, true |
+| Live, 1 outbound, 217..222 | 1,482,608 | 26,111,718 | yes | true, true |
+
+| Case (`eth_call`, real proofs) | Live outbound batch | Timeless blob batch |
+|---|---|---|
+| Both proofs | accepted | accepted |
+| One proof only (each leg) | `ThresholdNotMet` | `ThresholdNotMet` |
+| Proofs of another batch (wrong `P`) | `InvalidProof` | `InvalidProof` |
+| One byte flipped (each leg) | `InvalidProof` | `InvalidProof` |
+| Another blob versioned hash | `InvalidProof` | `InvalidProof` |
+| One L1 block later (other L1 parent) | `InvalidProof` | not applicable |
+
+| Gas | Value |
+|---|---:|
+| ZisK proof system `verify` (estimate, calldata included) | 451,634 |
+| Airbender proof system `verify` (estimate, calldata included) | 3,258,452 |
+| ZisK proof system deploy (`ZiskVerifier`, adapter, proof system) | 5,116,093 + 322,154 + 281,114 |
 
 ## Tests
 
