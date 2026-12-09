@@ -111,6 +111,15 @@ input[type=search]{width:220px;max-width:100%}
 .a-hero{grid-area:hero}.a-blocks{grid-area:blocks}.a-stages{grid-area:stages}.a-sys{grid-area:sys}.a-txf{grid-area:txf}
 .card{background:var(--surface);border:1px solid var(--ring);border-radius:14px;padding:16px 18px;min-width:0;box-shadow:var(--shadow)}
 .errcard{margin-bottom:14px}
+.band{margin-bottom:14px;padding:12px 18px}
+.band p{margin:0;font-size:13.5px;line-height:1.5;max-width:110ch}
+.band p+p{margin-top:4px;color:var(--ink2)}
+.pstrip{display:flex;flex-wrap:wrap;gap:6px 28px;margin-top:10px;padding-top:10px;border-top:1px solid var(--grid)}
+.pstrip>div{min-width:0}
+.pstrip .lbl{font-size:12.5px;color:var(--ink2)}
+.pstrip .v{font-size:15px;font-weight:600;font-variant-numeric:tabular-nums}
+.pstrip .v small{font-weight:500;color:var(--ink2);font-size:13px;margin-left:4px}
+.caps{margin:-6px 0 14px;font-size:12.5px;color:var(--ink2);line-height:1.5;max-width:120ch}
 /* spanning cards end in the 1fr row, so a tall right card never pushes the charts below the hero */
 @media (min-width:880px){ .grid{grid-template-columns:3fr 2fr;grid-template-rows:auto auto 1fr auto;grid-template-areas:"hero sys" "blocks sys" "blocks txf" "stages txf"} }
 @media (min-width:1360px){ .grid{grid-template-columns:6fr 3fr 3fr;grid-template-rows:auto auto 1fr;grid-template-areas:"hero sys txf" "blocks sys txf" "blocks stages txf"} }
@@ -255,15 +264,21 @@ th:first-child,td:first-child,.l{text-align:left}
           <button type="button" data-n="600">600 blocks</button>
         </div>
       </div>
+      <section class="card band" id="band">
+        <p><b>What this is.</b> <span id="bandWhat">Gnosis chain execution proved in 10-block ranges by two provers (ZisK and Airbender) over one guest program, settled 2 of 2 on Sepolia, a test network.</span></p>
+        <p id="bandMode"><span id="bandM">Test mode: gaps are allowed and the settlement contract is replaced after a failure.</span> Not proved: consensus and finality; the poster picks the chain. Demo, not production. <a href="/proofs">Proofs</a></p>
+        <div class="pstrip hidden" id="pstrip"></div>
+      </section>
       <div class="strip" id="hcard">
         <span id="status" class="status" role="status"></span>
         <dl class="hkv">
           <div><dt>Errors</dt><dd id="hErr">–</dd></div>
-          <div><dt>Valid</dt><dd id="hValid">–</dd></div>
+          <div title="Blocks the node reported VALID, counted over the node log the dashboard has read: up to the last 32 MiB at its start, then live"><dt>Valid</dt><dd id="hValid">–</dd></div>
           <div><dt>Invalid</dt><dd id="hInv">–</dd></div>
-          <div><dt>Uptime</dt><dd id="hUp">–</dd></div>
+          <div title="Age of the node process. A dash when the node is not running or its process age cannot be read here"><dt>Uptime</dt><dd id="hUp">–</dd></div>
         </dl>
       </div>
+      <p class="caps">Valid: blocks the node reported VALID since the dashboard started reading its log (up to its last 32 MiB). Uptime: age of the node process; a dash when the node is not running or its age cannot be read. Outages: see the transaction feed card.</p>
       <section class="card errcard hidden" id="errCard">
         <div class="cardhead"><h2 id="errH">Recent errors</h2><span class="sub">seen in the last 30 min</span><span class="grow"></span><a class="iconbtn" href="#logs">Open logs</a></div>
         <div id="errList"></div>
@@ -272,7 +287,7 @@ th:first-child,td:first-child,.l{text-align:left}
         <section class="card hero a-hero">
           <div class="hrow">
             <div class="half">
-              <div class="lbl">Throughput</div>
+              <div class="lbl" title="Gas the node executed per second of block execution; this is the node's speed, not proving speed">Throughput <span class="sub2">node execution, not proving</span></div>
               <div class="val v-xl" id="heroV">–</div>
               <div class="sub2" id="heroS"></div>
               <div class="hfoot">
@@ -727,8 +742,9 @@ function render(){
     const g = [];
     if (tf.received_s != null){ g.push(kvc("In", fmt(tf.received_s, 0), "tx/s")); g.push(kvc("Accepted", fmt(tf.accepted_s, 0), "tx/s")); }
     g.push(kvc("Buffered", int(tf.buffered ?? 0), null, "posts held while the node was down"));
-    g.push(kvc("Outages", int(tf.outages ?? 0), null, "node outages seen by the feed"));
+    g.push(kvc("Outages", int(tf.outages ?? 0), null, "Times the feed lost the node and buffered posts, counted since the feed process started"));
     tx.push(h("div", {class:"kv k4"}, ...g));
+    tx.push(h("div", {class:"foot"}, "Outages: node outages the feed buffered through, since the feed started."));
     if (tf.age_s > 120) tx.push(h("div", {class:"note"}, icon("warning"), `feed log quiet for ${dur(tf.age_s)}`));
   }
   if (pl){
@@ -809,6 +825,29 @@ async function loadLogs(reset){
   } finally { LS.busy = false; }
 }
 setInterval(() => { if (view === "logs" && !LS.paused) loadLogs(false); }, 3000);
+
+// ---------- what this is, proving strip
+async function paintProofs(){
+  try {
+    const r = await fetch("api/proofs?limit=1", {cache:"no-store"});
+    if (!r.ok) return;
+    const d = await r.json(), lp = d.loop || {};
+    if (lp.mode || lp.settleChain){
+      $("bandWhat").textContent = `Gnosis chain execution proved in 10-block ranges by two provers (ZisK and Airbender) over one guest program, settled 2 of 2 on ${lp.settleChain ? lp.settleChain[0].toUpperCase() + lp.settleChain.slice(1) : "Sepolia"}, a test network.`;
+      if (lp.mode && lp.mode !== "test") $("bandM").textContent = `Mode: ${lp.mode}.`;
+    }
+    const lag = t => d.head != null && t != null ? Math.max(0, d.head - t) : null;
+    const fails = ((d.incidents || {}).items || []).filter(x => x.kind === "failure").sort((a, b) => b.at - a.at), f = fails[0];
+    const when = f ? (Date.now()/1000 - f.at < 7200 ? dur(Date.now()/1000 - f.at) + " ago" : new Date(f.at*1000).toISOString().replace("T", " ").slice(5, 16) + " UTC") : null;
+    const cell = (lbl, ...v) => h("div", null, h("div", {class:"lbl"}, lbl), h("div", {class:"v"}, ...v));
+    clear($("pstrip")).append(
+      cell("Proved through", d.proved_through != null ? int(d.proved_through) : "–", h("small", null, lag(d.proved_through) != null ? `${int(lag(d.proved_through))} block${lag(d.proved_through) === 1 ? "" : "s"} behind the head` : "")),
+      cell("Settled through", d.settled_through != null ? int(d.settled_through) : "–", h("small", null, lag(d.settled_through) != null ? `${int(lag(d.settled_through))} block${lag(d.settled_through) === 1 ? "" : "s"} behind the head` : "")),
+      cell("Last failure", f ? [when, h("small", null, `${int(f.first)}–${int(f.last)} · ${f.class || f.type}${f.open ? " · open" : ""} · `), h("a", {href:`/proofs?block=${f.first}`}, "open")] : "none recorded"));
+    $("pstrip").classList.remove("hidden");
+  } catch (e) {}
+}
+paintProofs(); setInterval(paintProofs, 10000);
 
 // ---------- start
 setInterval(() => { $("updated").textContent = lastOk ? `Updated ${Math.round((Date.now() - lastOk)/1000)} s ago` : ""; }, 1000);

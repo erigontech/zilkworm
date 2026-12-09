@@ -264,6 +264,15 @@ class Pages(unittest.TestCase):
         self.assertNotIn("In progress", page)
 
 
+class OverviewPage(unittest.TestCase):
+    def test_overview_says_what_this_is_and_captions_the_node_labels(self):
+        with open(os.path.join(pv.HERE, "index.html")) as f:
+            page = f.read()
+        for want in ("What this is", "api/proofs?limit=1", "Proved through", "Settled through", "Last failure", "/proofs?block=",
+                     "node execution, not proving", "Age of the node process", "since the feed process started"):
+            self.assertIn(want, page)
+
+
 class EezModel(unittest.TestCase):
     def test_page_model_joins_the_tracker_and_the_earlier_phases(self):
         import tempfile
