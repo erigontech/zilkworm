@@ -79,7 +79,7 @@ TEST_CASE("crit-read-gate: the same blocks with the gate on land the same roots 
             std::this_thread::sleep_for(5ms);
         }
     };
-    uint64_t held = 0;
+    uint64_t held = 0, chain_warm_txs = 0, gate_seen = 0;
     for (const auto& blk : blocks) {
         std::ostringstream buf;
         std::streambuf* const old = std::cout.rdbuf(buf.rdbuf());
@@ -87,6 +87,8 @@ TEST_CASE("crit-read-gate: the same blocks with the gate on land the same roots 
         std::cout.rdbuf(old);
         REQUIRE(s["status"] == "VALID");
         held += line_field(buf.str(), "\"crit_held\":");
+        chain_warm_txs += line_field(buf.str(), "\"chain_warm_txs\":");
+        gate_seen += line_field(buf.str(), "\"crit_gate\":");
     }
     off.settle();
     on.settle();
@@ -95,6 +97,8 @@ TEST_CASE("crit-read-gate: the same blocks with the gate on land the same roots 
     CHECK(off.head().state_root == on.head().state_root);
     for (const auto& blk : blocks) CHECK(off.witness(blk.header.number) == on.witness(blk.header.number));
     CHECK(slow_first_engine.load());  // the engine's probe ran
+    CHECK(chain_warm_txs > 0);        // the background run happened
+    CHECK(gate_seen > 0);             // the on rig printed the gate's members
     CHECK(held > 0);  // the gate actually held background units behind the engine's reads
 }
 
