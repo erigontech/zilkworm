@@ -216,7 +216,8 @@ void SpecPass::worker(unsigned t) {
                 chain_warm(*rt);
             } else {
                 chain_warm(*rt);
-                if (shared_warm) drain_warm(*rt);
+                // A drain the join's stop postponed would run inside pf_join; the prefetch warms the rest.
+                if (shared_warm && !chain_warm_stop.load(std::memory_order_relaxed)) drain_warm(*rt);
             }
         } catch (...) {
             // Speculation only; nothing to recover.
@@ -646,7 +647,8 @@ void SpecPass::worker(unsigned t) {
                 chain_warm(*rt);
             } else {
                 chain_warm(*rt);  // while the serial pass runs: the launcher's join stops it
-                drain_warm(*rt);
+                // A drain the join's stop postponed would run inside pf_join; the prefetch warms the rest.
+                if (!chain_warm_stop.load(std::memory_order_relaxed)) drain_warm(*rt);
             }
         } catch (...) {
             // Speculation only; nothing to recover.
