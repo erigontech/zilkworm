@@ -629,6 +629,7 @@ std::string respec_parts_json(const BlockPipeline::Outcome& out) {
     put("heavy", r.heavy);
     put("stop_us", r.stop_us);
     put("map_us", r.map_us);
+    put("mapw_us", r.mapw_us);
     put("wait_us", r.wait_us);
     put("check_us", r.check_us);
     put("grace_n", r.grace_n);
@@ -1422,6 +1423,8 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                  ",\"srace_wkr_us\":" + std::to_string(job.out.srace->wkr_us)
                                            : std::string{}) +
                                 (job.out.late_sweep_arm ? ",\"late_sweep\":" + std::to_string(*job.out.late_sweep_arm ? 1 : 0)
+                                                    : std::string{}) +
+                                (job.out.respec_plan_arm ? ",\"respec_plan\":" + std::to_string(*job.out.respec_plan_arm ? 1 : 0)
                                                     : std::string{}) +
                                 (job.out.map3_async_arm ? ",\"map3_async\":" + std::to_string(*job.out.map3_async_arm ? 1 : 0)
                                                     : std::string{}) +

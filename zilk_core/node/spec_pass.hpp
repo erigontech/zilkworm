@@ -122,6 +122,12 @@ inline bool late_sweep_for(const BlockPipeline::Config& c, uint64_t number) noex
     return c.respec_late_sweep_random ? late_sweep_arm(number) : c.respec_late_sweep;
 }
 
+//! The block's --respec-plan arm: true = the plan's sweep runs on a re-speculation worker, not the engine thread.
+inline bool respec_plan_worker_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
+    using P = BlockPipeline::Config::RespecPlan;
+    return c.respec_plan == P::kRandom ? respec_plan_arm(number) : c.respec_plan == P::kWorker;
+}
+
 //! The block's --exec-start arm: true = pipelined.
 inline bool pipelined_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
     using E = BlockPipeline::Config::ExecStart;
