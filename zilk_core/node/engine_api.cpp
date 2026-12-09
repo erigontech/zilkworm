@@ -3143,7 +3143,11 @@ std::string EngineApi::handle(std::string_view body) {
                     auto job = make_note_job(std::move(out), t_reply0);
                     job.valid = true;
                     job.out.us.note_reply_us = note_reply_us;
+                    const uint64_t line_block = job.head_number;
                     post_note_job(std::move(job));
+                    // The line is the note worker's, after this reply: it cannot mark its
+                    // own reply. Mark it here, on the thread that is about to write it.
+                    cl_stamps.block = line_block;
                     return reply;
                 }
                 case BlockPipeline::Outcome::Status::kInvalid: {

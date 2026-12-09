@@ -118,8 +118,8 @@ stamps the first three, the Engine API the rest. The lab sees the CL's round tri
 | `jwt` | the body complete to the bearer check passed; 0 on a port without a secret |
 | `parse` | the same as `us.parse`: the handler's entry to the payload's arrival |
 | `dispatch` | the payload's arrival to the pipeline's entry (the decode, the engine lock, the head check, the pool's stamp): inside `payload`, 0 without --log-detail |
-| `reply` | the previous request's reply on this worker: result ready to the reply fully written (the response's build, the header, the write). This line prints before its own reply is written, so its own leg is the next line's |
-| `reply_block` | the block whose reply `reply` times: `block` - 1 on a sequential CL; any other value means the leg is another request's |
+| `reply` | the previous request's reply on this worker: result ready to the reply fully written (the response's build, the header, the write). This line prints before its own reply is written, so its own leg is the next line's. With `--note-after-reply` the line is the note worker's and prints after its own reply; the engine marks its block before it answers, so the leg still lands on the next request's line |
+| `reply_block` | the block whose reply `reply` times: `block` - 1 on a sequential CL; any other value means the leg is another request's. A JSON-RPC batch answers one reply for several lines: the leg is that reply, attributed to the batch's last block, and the batch's earlier lines carry the previous request's |
 | `total` | the request's first byte to this line's print: `read` + `jwt` + `parse` + `payload` + the note tail. `total` + `reply` is the server-side round trip |
 
 ## us (both shapes): the pipeline's stretches
