@@ -26,6 +26,18 @@ COLS = ("key", "run", "at", "first_block", "last_block", "txs", "terminal_hash",
         "airbender", "l1_tx", "l1_block", "status", "proofs", "threshold", "proof_systems", "gas_used", "calldata_bytes", "source")
 
 
+SLOT_S, PUBLIC_SLOT_S, BOTH_PROOFS_S = 60, 12, (29, 40)
+TIMING_NOTE = ("Measured request to both proofs: timeless blob batches 29.3 s median, 37.5 s p90; live outbound batches 35.9 s median, "
+               "39.9 s p90. A live batch cannot meet a 12 s slot today.")
+HELD = "Not reached: the pacing that protects the Gnosis loop left a backlog, so no slot with this shape came up."
+STATUS_ROWS = [
+    {"shape": "Timeless blob batches", "accepted": 30, "verifiers": "real ZisK and Airbender", "slot_s": 60, "note": "None reverted."},
+    {"shape": "Live outbound", "accepted": 5, "verifiers": "real ZisK and Airbender", "slot_s": 60, "note": "2 outbound groups each; none reverted."},
+    {"shape": "Live inbound", "accepted": 0, "verifiers": "real ZisK and Airbender", "slot_s": 60, "note": HELD},
+    {"shape": "Live mixed", "accepted": 0, "verifiers": "real ZisK and Airbender", "slot_s": 60, "note": HELD},
+]
+
+
 def ts(s):
     return datetime.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
 
@@ -285,10 +297,10 @@ def model(db, cfg, state, now=None, limit=100):
     leg = lambda k, f: [(r[k] or {}).get(f) for r in two]  # noqa: E731
     systems = []
     known = {(s.get("address") or "").lower(): s for s in c.get("proof_systems") or []}
-    for s in start.get("proofSystems") or []:
-        k = known.pop((s.get("address") or "").lower(), {})
+    for s in start.get("proofSystems") or []:  # the run's registered set; config only adds the verifier name and gas
+        k = known.get((s.get("address") or "").lower(), {})
         systems.append(dict(k, name=s.get("name"), address=(s.get("address") or "").lower() or None, program_key=s.get("programKey") or k.get("program_key")))
-    systems += list(known.values())
+    systems = systems or list(known.values())
     names = {"zisk": "ZisK", "airbender": "Airbender"}
     for s in systems:
         key = (s.get("name") or "").lower()
@@ -303,6 +315,9 @@ def model(db, cfg, state, now=None, limit=100):
                        "checked_at": state.get("l1_checked"), "label": c.get("label"), "l1_chain_id": start.get("l1ChainId", c.get("l1_chain_id")),
                        "registry": start.get("registry") or c.get("registry"), "explorer_tx": c.get("explorer_tx")},
             "threshold": thr, "proof_systems": systems,
+            "timing": {"slot_s": c.get("slot_s", SLOT_S), "public_slot_s": c.get("public_slot_s", PUBLIC_SLOT_S),
+                       "both_proofs_s": c.get("both_proofs_s", list(BOTH_PROOFS_S)), "note": c.get("timing_note", TIMING_NOTE)},
+            "status_rows": c.get("status_rows", STATUS_ROWS),
             "run": {"label": run, "batches": every[0], "accepted": every[1] or 0, "reverted": every[2] or 0, "first_at": every[3],
                     "last_at": every[4], "two_of_two": every[5] or 0},
             "totals": {"request_ms": dist([r["request_ms"] for r in two]), "zisk_ms": dist(leg("zisk", "ms")),

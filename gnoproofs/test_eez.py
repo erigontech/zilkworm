@@ -111,6 +111,24 @@ class Service(Base):
                          [("ZisK", ZPS, H(61), "ZiskVerifier", 6752), ("Airbender", APS, H(46), None, 64726)])
         self.assertEqual((m["service"]["producer"], m["service"]["up"], m["devnet"]["l1_chain_id"], m["devnet"]["up"]), ("zisk-airbender", False, 7331, True))
 
+    def test_registered_set_excludes_configured_systems_the_run_did_not_register(self):
+        self.cfg["eez"]["proof_systems"].append({"name": "airbender", "address": "0x" + "ef" * 20, "verify_gas": 1})
+        self.emit(event="start", listen="127.0.0.1:1", producer="zisk-airbender", rollupId=1, l1ChainId=7331, registry=REG,
+                  proofSystems=[{"name": "zisk", "address": ZPS, "programKey": H(61)}, {"name": "airbender", "address": APS, "programKey": H(46)}])
+        self.batch(1, 24)
+        self.rec.step()
+        self.assertEqual([s["name"] for s in self.model()["proof_systems"]], ["ZisK", "Airbender"])
+        self.assertNotIn("0x" + "ef" * 20, [s["address"] for s in self.model()["proof_systems"]])
+
+    def test_timing_and_status_rows_default_and_come_from_config(self):
+        m = self.model()
+        self.assertEqual((m["timing"]["slot_s"], m["timing"]["public_slot_s"], m["timing"]["both_proofs_s"]), (60, 12, [29, 40]))
+        self.assertEqual([(r["shape"], r["accepted"]) for r in m["status_rows"]],
+                         [("Timeless blob batches", 30), ("Live outbound", 5), ("Live inbound", 0), ("Live mixed", 0)])
+        self.cfg["eez"].update(slot_s=48, status_rows=[{"shape": "x", "accepted": 1}])
+        m = self.model()
+        self.assertEqual((m["timing"]["slot_s"], m["status_rows"]), (48, [{"shape": "x", "accepted": 1}]))
+
     def test_events_are_read_once_and_a_failed_finalize_is_kept_as_the_last_error(self):
         self.batch(1, 24)
         self.emit(event="finalize", ok=False, **{"from": 25, "to": 48}, code=13, error="program job x failed")
