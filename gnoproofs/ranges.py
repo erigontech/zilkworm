@@ -40,10 +40,10 @@ def dropped(l1_block, contract, at, now, scanned):
 def failure_class(typ, detail):
     """One word for why a range or block failed."""
     d = (detail or "").lower()
-    if "reorg" in d or "replaced" in d or "not canonical" in d or "continuity" in d:
-        return "reorg"
     if typ in ("settle_dropped", "settle_halted", "settlement_mismatch") or d.startswith(("settle ", "calldata ")):
         return "settlement"
+    if "reorg" in d or "replaced" in d or "not canonical" in d or "continuity" in d:
+        return "reorg"
     if typ == "jump":
         return "lag" if "lag" in d else "restart" if d.startswith(("start", "restart")) else failure_class("range_failed", d)
     if "settle" in d:

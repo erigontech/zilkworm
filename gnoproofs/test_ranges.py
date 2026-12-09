@@ -314,7 +314,7 @@ class Incidents(unittest.TestCase):
     def test_failure_classes(self):
         c = ranges.failure_class
         self.assertEqual([c("range_failed", "block failed, attempt 1: server range failed: blocks 1..5 failed: guest executor exit_nonzero"),
-                          c("range_failed", "reorg_detected: block 5 is now 0xab"), c("settle_dropped", "x"),
+                          c("range_failed", "reorg_detected: block 5 is now 0xab"), c("settle_dropped", "the L1 block that held the transaction was replaced"),
                           c("jump", "proven lag 31 blocks exceeds 30"), c("jump", "restart"), c("range_failed", "wrap failed: timeout"),
                           c("jump", "test mode: range 1-10 failed: reorg_detected: block 5 was replaced")],
                          ["guest program", "reorg", "settlement", "lag", "restart", "prover", "reorg"])
