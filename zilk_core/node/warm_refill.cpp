@@ -40,8 +40,7 @@ constexpr uint64_t kKeyCharge = sizeof(std::pair<WarmNote, float>) + sizeof(Warm
 
 WarmRefill::WarmRefill(HostDb& db, FlatCache& cache, Config cfg, const std::atomic<bool>* busy,
                      const std::atomic<bool>* yield)
-    : db_{db}, cache_{cache}, cfg_{std::move(cfg)}, busy_{busy}, yield_{yield},
-      pacer_{cfg_.pressure_pages_per_s} {
+    : db_{db}, cache_{cache}, cfg_{std::move(cfg)}, busy_{busy}, yield_{yield} {
     tiers_.resize(kTiers);
 }
 
@@ -380,7 +379,7 @@ uint64_t WarmRefill::now_ms_() const noexcept {
         std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
-bool WarmRefill::gate_() {
+bool WarmRefill::gate_(Gate& g) {
     for (;;) {
         if (stop_.load(std::memory_order_relaxed)) return false;
         if (busy_now_()) {
@@ -399,8 +398,8 @@ bool WarmRefill::gate_() {
         } catch (...) {
         }
         AbsentPacer::Act act = AbsentPacer::Act::kRun;
-        act = have ? pacer_.update(s.ok, s.pgsteal, s.workingset_refault_file, now_ms_())
-                     : pacer_.update(false, 0, 0, now_ms_());
+        act = have ? g.pacer.update(s.ok, s.pgsteal, s.workingset_refault_file, now_ms_())
+                     : g.pacer.update(false, 0, 0, now_ms_());
         // The brief's level rule on top of the reclaim counters: inside the headroom is pressure too.
         bool low = false;
         if (have && s.ok && s.max_b != 0 && s.max_b != UINT64_MAX && s.cur_b != 0) {
@@ -408,17 +407,17 @@ bool WarmRefill::gate_() {
             low = hr < cfg_.headroom_bytes;
         }
         if (low) {
-            if (hr_pause_since_ms_ == 0) hr_pause_since_ms_ = now_ms_();
-            if (now_ms_() - hr_pause_since_ms_ >= AbsentPacer::kMaxPauseMs) {
+            if (g.hr_pause_since_ms == 0) g.hr_pause_since_ms = now_ms_();
+            if (now_ms_() - g.hr_pause_since_ms >= AbsentPacer::kMaxPauseMs) {
                 act = AbsentPacer::Act::kSlow;
             } else if (act == AbsentPacer::Act::kRun) {
                 act = AbsentPacer::Act::kPause;
             }
         } else {
-            hr_pause_since_ms_ = 0;
+            g.hr_pause_since_ms = 0;
         }
         if (act == AbsentPacer::Act::kRun) {
-            trickle_ = false;
+            g.trickle = false;
             return true;
         }
         const int64_t t0 = ns_now();
@@ -429,7 +428,7 @@ bool WarmRefill::gate_() {
             continue;
         }
         // kSlow: one short chunk per step, the design's <= 4,000 pages a block.
-        trickle_ = true;
+        g.trickle = true;
         sleep_ms_(static_cast<uint32_t>(AbsentPacer::kSlowStepMs));
         throttled_ms_.fetch_add(static_cast<uint64_t>(std::max<int64_t>(0, (ns_now() - t0) / 1000000)),
                                 std::memory_order_relaxed);
@@ -471,9 +470,10 @@ void WarmRefill::refill_loop_() noexcept {
 
 size_t WarmRefill::refill_some(size_t max_keys) {
     size_t did = 0;
+    Gate gate;  // this reader's own pacing state
     while (did < max_keys && !stop_.load(std::memory_order_relaxed)) {
-        if (!gate_()) break;
-        const bool trickle = std::exchange(trickle_, false);
+        if (!gate_(gate)) break;
+        const bool trickle = std::exchange(gate.trickle, false);
         const auto chunk = claim_chunk_(trickle ? std::max<size_t>(1, cfg_.trickle_keys) : kChunk);
         if (!chunk) {
             maybe_finish_();

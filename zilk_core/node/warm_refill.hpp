@@ -115,6 +115,14 @@ class WarmRefill {
     static constexpr uint32_t kPollMs = 100;
     static constexpr uint64_t kBuildReserve = 512ull << 20;  //!< memory the build leaves to the process
 
+    //! One reader's gate state: the pressure pacer and the headroom pause are per thread (no shared
+    //! mutable pacing), and `trickle` says the last verdict was kSlow: this chunk is a short one.
+    struct Gate {
+        AbsentPacer pacer;
+        uint64_t hr_pause_since_ms{0};
+        bool trickle{false};
+    };
+
     bool build_();                            //!< the queue and bounds_; false: nothing to do
     std::optional<std::pair<size_t, size_t>> claim_chunk_(size_t max_chunk);
     void after_chunk_(size_t tier, size_t n, uint64_t reads, uint64_t held);
@@ -124,7 +132,7 @@ class WarmRefill {
     void maybe_finish_();
     void log_tier_(size_t tier, const Tier& t);
     void refill_loop_() noexcept;
-    bool gate_();                              //!< false: stop; sets trickle_ for a kSlow chunk
+    bool gate_(Gate& g);                       //!< false: stop; g.trickle for a kSlow chunk
     uint64_t headroom_();
     uint64_t now_ms_() const noexcept;
     void sleep_ms_(uint32_t ms);
@@ -141,7 +149,6 @@ class WarmRefill {
     const Config cfg_;
     const std::atomic<bool>* const busy_;
     const std::atomic<bool>* const yield_;
-    AbsentPacer pacer_;
 
     std::vector<WarmNote> queue_;
     std::vector<size_t> bounds_;               //!< kTiers + 1 tier boundaries in queue_
@@ -154,9 +161,6 @@ class WarmRefill {
     std::atomic<uint64_t> throttled_ms_{0};
     std::atomic<bool> stop_{false}, stopped_{false}, finished_{false};
     bool started_{false};
-    bool trickle_{false};                      //!< the gate's last verdict was kSlow: one short chunk
-
-    uint64_t hr_pause_since_ms_{0};            //!< the headroom rule's pause start (0: no pause)
     mutable std::mutex st_mu_;                 //!< tiers_
     std::mutex log_mu_;                        //!< one tier line at a time
     std::vector<std::thread> threads_;

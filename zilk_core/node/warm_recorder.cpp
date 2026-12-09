@@ -281,6 +281,7 @@ WarmRecorder::Dump WarmRecorder::dump() noexcept {
 WarmRecordFile read_warm_record(const std::filesystem::path& file, uint64_t store_head, size_t max_rows) {
     constexpr size_t kHead = WarmRecorder::kHeaderBytes;
     constexpr size_t kRow = WarmRecorder::kRecordBytes;
+    constexpr size_t kRecordBytes = kRow;  // the header names the row size it must match
     constexpr size_t kChunkRows = 16384;  // 1 MiB of records: the file streams, it is not held whole
     WarmRecordFile r;
     try {
