@@ -624,6 +624,16 @@ void usage() {
         "                         drive: the NVMe answers at its usual latency to some\n"
         "                         16-32 reads in flight and slowly past that\n"
         "                         (docs/host-exec/speed-loop.md)\n"
+        "  --crit-read-gate <n>   while the engine thread (the serial pass, its re-speculation\n"
+        "                         and the race runs) is inside a database read, the background\n"
+        "                         readers -- warm walks, the prefetch threads, the scout, the pool's\n"
+        "                         pre-execution -- hold at most <n> key lookups or warm walks in\n"
+        "                         flight; with no such read in, their admission is free. Nothing\n"
+        "                         already in flight is interrupted and the engine never waits. 0 =\n"
+        "                         off (the default): one relaxed load per read unit. Identical results;\n"
+        "                         it only delays background work.\n"
+        "                         VALID line (--log-detail): crit_gate, crit_held,\n"
+        "                         crit_held_us, crit_samples, crit_inflight\n"
         "  --respec <on|off>\n"
         "                         run the transactions whose speculative capture the serial\n"
         "                         pass is predicted to find stale (a hot token balance, a pool,\n"
@@ -1078,6 +1088,7 @@ int main(int argc, char** argv) {
     unsigned prewarm_threads = node_defaults::kPrewarmThreads;
     unsigned warm_width = node_defaults::kWarmWidth;  // BlockPipeline::Config::warm_width stays 24
     bool warm_width_given = false;
+    unsigned crit_read_gate = 0;  // --crit-read-gate: 0 off, one relaxed load per read unit
     bool respec = node_defaults::kRespec;  // --respec: the node's default on (Config's is off)
     bool respec_given = false;  // the warnings below are for an explicit --respec only: it is on by default
     unsigned respec_threads = node_defaults::kRespecThreads;
@@ -1597,6 +1608,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--warm-width") {
             if (!num("--warm-width", warm_width, 0, kMaxThreads)) return 2;
             warm_width_given = true;
+        }
+        else if (a == "--crit-read-gate") {
+            if (!num("--crit-read-gate", crit_read_gate, 0, kMaxThreads)) return 2;
         }
         else if (a == "--respec") {
             const std::string v = next("--respec");
@@ -2302,6 +2316,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.prewarm_threads = prewarm_threads;
     pc.prefetch_skip_warmed = prefetch_skip_warmed;
     pc.warm_width = warm_width;
+    pc.crit_read_gate = crit_read_gate;
     pc.respec = respec;
     pc.respec_threads = respec_threads;
     pc.respec_rounds = static_cast<uint8_t>(respec_rounds);
