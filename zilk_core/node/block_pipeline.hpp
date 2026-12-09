@@ -576,12 +576,12 @@ class BlockPipeline {
         //! per-mechanism figures) are what the analysis reads; docs/host-exec/valid-line.md
         //! lists both shapes member by member.
         bool log_detail{true};
-        //! --crit-read-gate <n>: while the engine thread (the serial pass, the re-speculation, the
-        //! race runs) is inside a database call, the background readers -- warm walks, the prefetch
-        //! threads, the scout, the pool's pre-execution -- hold at most n units (one key lookup or
-        //! warm walk) in flight. 0 (the default, off): one relaxed load per unit. Results are
-        //! identical; the gate only delays background work. VALID line (--log-detail): crit_gate
-        //! and the gate's members.
+        //! --crit-read-gate <n>: the background readers -- warm walks, the prefetch threads, the
+        //! scout, the pool's pre-execution -- hold at most n units (one key lookup or warm walk)
+        //! in flight while the gate is on, so the engine thread's, its re-speculation's and the
+        //! race runs' database lookups never face a deeper background queue. 0 (the default,
+        //! off): one relaxed load per unit. Results are identical; the gate only delays background
+        //! work. VALID line (--log-detail): crit_gate and the gate's members.
         unsigned crit_read_gate{0};
         //! --fa-episode-us: fa.dev.ep is 1 when the store device's mean read await over the block is
         //! at least this, microseconds (plan 5's episode label).

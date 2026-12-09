@@ -1,13 +1,14 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Critical-read gate (--crit-read-gate n): while the engine thread (the serial pass,
-// its re-speculation and the race runs it waits on) is inside a database call, the
-// background readers -- warm walks, the prefetch threads, the scout, the pool's
-// pre-execution -- hold at most `n` units in flight. A unit is one key lookup or one
-// warm walk, taken before it starts and given back after: nothing already in flight
-// is interrupted, and the engine never waits on the gate. Results are identical; the
-// gate only delays background work.
+// Critical-read gate (--crit-read-gate n): the background readers -- warm walks, the
+// prefetch threads, the scout, the pool's pre-execution -- hold at most `n` units in flight
+// whenever the gate is on, so the engine thread's (and its re-speculation's and race runs')
+// database lookups never face a deeper background queue. A unit is one key lookup or one
+// warm walk, taken before it starts and given back after: nothing already in flight is
+// interrupted, and a critical reader never waits on the gate. Results are identical; the
+// gate only delays background work. The critical count records the engine's lookups for
+// the device meter.
 //
 // Off (width 0) every scope costs one relaxed atomic load.
 
@@ -26,8 +27,8 @@ namespace zilkworm::host {
 class CritReadGate {
   public:
     //! kEngine: the serial pass (its lookups also sample the device meter). kCritical:
-    //! the re-speculation's and the race runs' lookups: the engine may be waiting on them.
-    //! kBackground: the readers the gate holds.
+    //! the re-speculation's, the race runs' and the joined prefetch's lookups.
+    //! kBackground: the readers the gate holds at its width.
     enum class Role : uint8_t { kNone, kEngine, kCritical, kBackground };
     static constexpr unsigned kBuckets = 8;  // 0, 1-2, 3-4, 5-8, 9-16, 17-32, 33-64, 65+
 
@@ -63,9 +64,8 @@ class CritReadGate {
     unsigned inflight_count() const noexcept { return inflight_.load(std::memory_order_relaxed); }
 
     //! One database call or warm walk. The constructor may wait (a background unit while the
-    //! critical readers are inside a call and `width` units are out); the destructor gives
-    //! the place back. Inert with the gate off; a unit inside another unit of the same thread
-    //! rides the outer place (no second wait).
+    //! gate's width is taken); the destructor gives the place back. Inert with the gate off;
+    //! a unit inside another unit of the same thread rides the outer place (no second wait).
     class ReadScope {
       public:
         ReadScope() noexcept {}
@@ -106,8 +106,8 @@ class CritReadGate {
             if (counted_) {
                 --t_depth;
                 gate_->leave_background_();
-            } else if (critical_ && gate_->critical_.fetch_sub(1, std::memory_order_relaxed) == 1) {
-                gate_->wake_all_();
+            } else if (critical_) {
+                gate_->critical_.fetch_sub(1, std::memory_order_relaxed);  // the engine's lookups never wait
             }
         }
         CritReadGate* gate_{nullptr};
@@ -137,13 +137,10 @@ class CritReadGate {
     }
 
     void enter_background_(unsigned n) noexcept {
-        // Fast path: no critical reader, so no width. Re-check after taking the place: a lookup
-        // that began in between sends this unit through the gate instead of past it.
-        if (critical_.load(std::memory_order_relaxed) == 0) {
-            inflight_.fetch_add(1, std::memory_order_relaxed);
-            if (critical_.load(std::memory_order_relaxed) == 0) return;
-            inflight_.fetch_sub(1, std::memory_order_relaxed);
-        }
+        // A hard cap at n while the gate is on: the engine's next lookup never faces a deeper
+        // background queue. Units already in flight are not interrupted.
+        if (inflight_.fetch_add(1, std::memory_order_relaxed) < n) return;  // took a place under the cap
+        inflight_.fetch_sub(1, std::memory_order_relaxed);                  // over the cap: give it back and wait
         uint64_t t0 = 0;
         bool listed = false;
         try {
@@ -151,8 +148,7 @@ class CritReadGate {
             // Listed before the predicate check, so a wake cannot slip between the two.
             waiters_.fetch_add(1, std::memory_order_relaxed);
             listed = true;
-            while (critical_.load(std::memory_order_relaxed) != 0 &&
-                   inflight_.load(std::memory_order_relaxed) >= n) {
+            while (inflight_.load(std::memory_order_relaxed) >= n) {
                 if (t0 == 0) t0 = now_ns_();
                 cv_.wait(lk);
             }
@@ -172,24 +168,13 @@ class CritReadGate {
 
     void leave_background_() noexcept {
         const unsigned before = inflight_.fetch_sub(1, std::memory_order_relaxed);
-        // One freed place under an active critical read lets one waiter start; and nothing waits
-        // unless a critical read is in, so no other release takes the lock.
-        if (before <= width_.load(std::memory_order_relaxed) && critical_.load(std::memory_order_relaxed) != 0 &&
-            waiters_.load(std::memory_order_relaxed) != 0) {
+        // A freed place lets one waiter start; no other release takes the lock.
+        if (before <= width_.load(std::memory_order_relaxed) && waiters_.load(std::memory_order_relaxed) != 0) {
             try {
                 std::lock_guard lk{mu_};
                 cv_.notify_one();
             } catch (...) {
             }
-        }
-    }
-
-    void wake_all_() noexcept {
-        if (waiters_.load(std::memory_order_relaxed) == 0) return;  // the common case: no lock on the engine's reads
-        try {
-            std::lock_guard lk{mu_};
-            cv_.notify_all();
-        } catch (...) {
         }
     }
 
