@@ -1,5 +1,7 @@
 """Range lines for the Proofs page: each range with its two range proofs and its settlement; its blocks on demand."""
+import bisect
 import json
+import math
 import re
 import time
 
@@ -106,6 +108,43 @@ def work_of(system, a, durations, sr):
     return {k: v for k, v in w.items() if v not in (None, 0) or k == "chainMs"}
 
 
+def l1_bytes(system, a, sr):
+    """Bytes the leg puts on L1: ZisK posts its calldata file (the wrap file is larger); the Airbender wrap event reports its calldata size."""
+    if system == "zisk":
+        return a["calldata_bytes"]
+    return (sr.get("wrap") or {}).get("proofBytes")
+
+
+def gpu_work_ms(system, work, batches=()):
+    """GPU work of one range proof in ms, the sum of its work stages; None when the stages were not recorded."""
+    if system == "zisk":
+        return sum(work.get(k) or 0 for k in ("blockMs", "foldMs", "wrapMs")) or None
+    if work.get("wrapMs"):
+        bm = work.get("batchMs")
+        return sum(bm if isinstance(bm, list) else batches) + (work.get("joinMs") or 0) + work["wrapMs"]
+    return work.get("proveMs") or None
+
+
+def pctl(xs, q):
+    """Nearest-rank percentile of a list, None when empty."""
+    xs = sorted(xs)
+    return xs[max(0, math.ceil(q * len(xs)) - 1)] if xs else None
+
+
+def spread(xs):
+    return {"n": len(xs), "p50": pctl(xs, .5), "p90": pctl(xs, .9), "p99": pctl(xs, .99), "max": max(xs) if xs else None}
+
+
+def batch_proofs(db, roles, lo, hi):
+    """Airbender proofs of part of a range, as (first, last, ms), by first block."""
+    ids = [i for i, n in ids_of(roles, None).items() if n == "airbender"]
+    if not ids:
+        return []
+    return db.execute(f"""SELECT proof_first, proof_last, max(coalesce(proof_prove_ms, proving_ms)) FROM proof WHERE is_mock=0
+        AND prover_id IN ({",".join("?" * len(ids))}) AND block_number BETWEEN ? AND ? AND proof_last>proof_first
+        GROUP BY proof_first, proof_last ORDER BY proof_first""", (*ids, lo, hi)).fetchall()
+
+
 def leg(a, full=False, system="zisk"):
     r = mb.range_proof(a)
     out = {"state": r["state"], "ms": r["ms"], "at": r["at"], "check": r["check"], "reason": r.get("reason"), "attempt": a["attempt"]}
@@ -114,6 +153,7 @@ def leg(a, full=False, system="zisk"):
         wrap = sr.get("wrap") or {}
         stages = {("block" if k == "leaf" else k): v for k, v in (r["steps"] or {}).items()} or None  # older events' name
         out.update(work=work_of(system, a, json.loads(a["durations"] or "null"), sr), stages=stages, size=r["size"], gpu=wrap.get("gpu"), tool=wrap.get("tool"), wrapper=a["wrapper"],
+                   l1_bytes=l1_bytes(system, a, sr), file_bytes=wrap.get("proofBytes") if system == "zisk" else None,
                    steps=a["steps_total"], witness_bytes=a["witness_bytes"], calldata_bytes=a["calldata_bytes"],
                    check_detail=a["publics_detail"], verified=a["verification_status"], prover=a["prover_id"])
     return out
@@ -335,6 +375,8 @@ def series(db, window="1h", now=None, roles=mb.ROLES):
     ts = dict(blocks)
     legs, sett, act, sc = best_legs(db, roles, lo, hi + 64), settlements(db, lo, hi + 64), actives(db, roles), scans(db)
     points, done, tot = [], [], {"ranges": 0, "two": 0, "failed": 0, "confirming": 0}
+    parts = batch_proofs(db, roles, lo, hi + 64)
+    firsts = [k[0] for k in sorted(legs)]
     for k in sorted(set(legs) | set(sett), key=lambda k: k[1]):
         if k[1] not in ts:
             continue
@@ -349,8 +391,21 @@ def series(db, window="1h", now=None, roles=mb.ROLES):
         tot["failed"] += int(ln["state"] == "failed")
         if ln["state"] == "settled":
             done.append(k)
+            lg = legs.get(k, {})
+            gpu, ready = [], []
+            for name, _, _ in SYSTEMS:
+                a = lg.get(name)
+                if not a or ln[name]["state"] != "proved":
+                    gpu.append(None)
+                    ready.append(None)
+                    continue
+                inside = [p[2] for p in parts if k[0] <= p[0] and p[1] <= k[1] and (p[0], p[1]) != k and p[2]] if name == "airbender" else []
+                w = work_of(name, a, json.loads(a["durations"] or "null"), json.loads(a["stage_real"] or "{}"))
+                gpu.append(gpu_work_ms(name, w, inside))
+                ready.append(round(a["proven_at"] - ts[k[1]], 1) if a["proven_at"] else None)
+            gas = next((a["gas_used"] for a in lg.values() if a["gas_used"]), None)
             points.append([k[0], k[1], ts[k[1]], (ln["zisk"] or {}).get("ms"), (ln["airbender"] or {}).get("ms"),
-                           ln["proved_s"], ln["settle_s"], st.get("legs"), st.get("threshold"), st.get("gas")])
+                           ln["proved_s"], ln["settle_s"], st.get("legs"), st.get("threshold"), st.get("gas"), *gpu, *ready, gas])
     n0 = int(since // bucket)
     cov = {}
     done.sort(key=lambda k: k[1])
@@ -368,8 +423,27 @@ def series(db, window="1h", now=None, roles=mb.ROLES):
     tot["blocks"], tot["settled_blocks"] = sum(c[0] for c in cov.values()), sum(c[1] for c in cov.values())
     jumps = db.execute("SELECT count(*), coalesce(sum(last_block-first_block+1), 0) FROM skipped_span WHERE at>=?", (since,)).fetchone()
     tot["jumps"], tot["skipped_blocks"] = jumps[0], jumps[1]
+    tot["latency"] = {"settled": spread([p[6] for p in points if p[6] is not None]), "proved": spread([p[5] for p in points if p[5] is not None])}
+    tot["gpu"] = {}
+    for i, name in enumerate(("zisk", "airbender")):
+        work = [(p[10 + i] / 1000, p[14]) for p in points if p[10 + i]]
+        tot["gpu"][name] = {"n": len(work), "range_s": pctl([w for w, _ in work], .5), "per_mgas": pctl([w / (g / 1e6) for w, g in work if g], .5)}
+    tot["ranges_per_day"] = len(points) * 86400 / span if points else None
+    tot["blocks_per_range"] = pctl([p[1] - p[0] + 1 for p in points], .5)
     return {"window": window, "bucket_s": bucket, "since": since, "points": points, "totals": tot,
             "coverage": [[b * bucket, *cov.get(b, [0, 0])] for b in range(n0, int(now // bucket) + 1)]}
+
+
+def cost(tot, gwei=None, usd=None):
+    """Settle gas per block and per day at the window's rate; ETH and USD only when the price is configured."""
+    gas, n, day = tot.get("gas_p50"), tot.get("blocks_per_range"), tot.get("ranges_per_day")
+    out = {"gas_per_range": gas, "gas_per_block": gas / n if gas and n else None, "gas_per_day": gas * day if gas and day else None}
+    if gas and gwei:
+        out["eth_per_range"], out["eth_per_day"] = gas * gwei * 1e-9, out["gas_per_day"] * gwei * 1e-9 if out["gas_per_day"] else None
+        if usd:
+            out["usd_per_range"], out["usd_per_day"] = out["eth_per_range"] * usd, out["eth_per_day"] * usd if out["eth_per_day"] else None
+    out["gas_price_gwei"], out["eth_usd"] = gwei or None, usd if gwei and usd else None
+    return out
 
 
 def incidents(db, now=None, horizon=86400, limit=30):

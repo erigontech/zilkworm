@@ -241,13 +241,51 @@ class Series(unittest.TestCase):
     def test_points_totals_and_coverage(self):
         db = today()
         s = ranges.series(db, "1h", now=NOW)
-        self.assertEqual((s["bucket_s"], s["totals"]), (300, {"ranges": 2, "two": 2, "failed": 0, "confirming": 0, "gas_p50": 4625304,
-                                                              "blocks": 21, "settled_blocks": 11, "jumps": 0, "skipped_blocks": 0}))
-        self.assertEqual(s["points"][-1], [101, 110, last_ts(db, 110), 52000, 31000, 34.0, 49.0, 2, 2, 4625304])
+        t = s["totals"]
+        self.assertEqual((s["bucket_s"], {k: t[k] for k in ("ranges", "two", "failed", "confirming", "gas_p50", "blocks", "settled_blocks", "jumps", "skipped_blocks")}),
+                         (300, {"ranges": 2, "two": 2, "failed": 0, "confirming": 0, "gas_p50": 4625304, "blocks": 21, "settled_blocks": 11, "jumps": 0, "skipped_blocks": 0}))
+        self.assertEqual(s["points"][-1], [101, 110, last_ts(db, 110), 52000, 31000, 34.0, 49.0, 2, 2, 4625304, None, None, 34.0, 30.0, None])
         made, settled = sum(c[1] for c in s["coverage"]), sum(c[2] for c in s["coverage"])
         self.assertEqual((made, settled), (21, 11))  # blocks 81..101 are past the grace period, 91..101 in a settled range
         s = ranges.series(db, "1h", now=NOW + 600)
         self.assertEqual((s["totals"]["ranges"], s["totals"]["two"], sum(c[1] for c in s["coverage"]), sum(c[2] for c in s["coverage"])), (3, 2, 45, 20))
+
+    def test_gpu_work_per_leg_on_one_definition_and_ready_time_on_one_clock(self):
+        db = today()
+        db.execute("UPDATE aggregate SET gas_used=56000000 WHERE range_from=101")
+        db.execute("UPDATE aggregate SET work=? WHERE prover_id=? AND range_from=101", (json.dumps({"blockMs": 36600, "foldMs": 180, "wrapMs": 3770, "witnessMs": 900}), Z))
+        db.execute("UPDATE aggregate SET work=? WHERE prover_id=? AND range_from=101", (json.dumps({"uploadMs": 100, "joinMs": 890, "wrapMs": 15000}), AB))
+        db.execute("DELETE FROM proof WHERE prover_id IN (?,?)", (AB, ABB))
+        proof(db, AB, 101, 105, 7000, "AB3")
+        proof(db, AB, 106, 110, 8000, "AB3")
+        p = ranges.series(db, "1h", now=NOW)["points"]
+        self.assertEqual((p[-1][10], p[-1][11], p[-1][12], p[-1][13], p[-1][14]), (40550, 30890, 34.0, 30.0, 56000000))
+        self.assertEqual((p[0][10], p[0][11]), (None, None))  # no stage data
+        g = ranges.series(db, "1h", now=NOW)["totals"]["gpu"]
+        self.assertEqual((g["zisk"]["n"], g["zisk"]["range_s"], round(g["zisk"]["per_mgas"], 3), g["airbender"]["range_s"]), (1, 40.55, 0.724, 30.89))
+        self.assertEqual(g["airbender"]["n"], 1)
+
+    def test_latency_percentiles_of_the_window(self):
+        t = ranges.series(today(), "1h", now=NOW)["totals"]["latency"]
+        self.assertEqual(t["settled"], {"n": 2, "p50": 49.0, "p90": 49.0, "p99": 49.0, "max": 49.0})
+        self.assertEqual((ranges.pctl([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], .9), ranges.pctl([], .5)), (9, None))
+
+    def test_cost_needs_a_configured_price_for_money(self):
+        tot = {"gas_p50": 4_600_000, "blocks_per_range": 10, "ranges_per_day": 1700}
+        c = ranges.cost(tot)
+        self.assertEqual((c["gas_per_block"], c["gas_per_day"], "eth_per_range" in c, c["gas_price_gwei"]), (460000, 4_600_000 * 1700, False, None))
+        c = ranges.cost(tot, 2.0, 3000)
+        self.assertEqual((round(c["eth_per_range"], 5), round(c["usd_per_range"], 2), round(c["usd_per_day"])), (0.0092, 27.6, 46920))
+        self.assertIsNone(ranges.cost({})["gas_per_block"])
+
+    def test_sizes_on_l1_per_leg(self):
+        db = today()
+        db.execute("UPDATE aggregate SET calldata_bytes=29791, stage_real=? WHERE prover_id=? AND range_from=101", (json.dumps({"wrap": {"proofBytes": 520858}}), Z))
+        db.execute("UPDATE aggregate SET stage_real=? WHERE prover_id=? AND range_from=101", (json.dumps({"wrap": {"proofBytes": 64726}}), AB))
+        d = ranges.detail(db, 101, 110, now=NOW)
+        self.assertEqual((d["zisk"]["l1_bytes"], d["zisk"]["file_bytes"], d["airbender"]["l1_bytes"], d["airbender"]["file_bytes"]), (29791, 520858, 64726, None))
+        old = ranges.detail(db, 91, 100, now=NOW)
+        self.assertIsNone(old["zisk"]["l1_bytes"])  # not recorded
 
     def test_local_only_settlement_and_unknown_window(self):
         db = today()
@@ -301,8 +339,13 @@ class Api(unittest.TestCase):
             dst = sqlite3.connect(path)
             src.backup(dst)
             dst.close()
-            api = server.Api({"db": path, "settlement_chains": [{"name": "Sepolia", "explorer_tx": "https://e/tx/<hash>"}]}, Ix())
+            Ix.state["loop_status"]["hardware"] = {"hostname": "h1", "cpuModel": "CPU", "cpuCores": 128, "memGiB": 246.9, "local": {"hostname": "h2"},
+                                                   "gpus": [{"model": "GPU", "memMiB": 48935}, {"model": "GPU", "memMiB": 48935}]}
+            api = server.Api({"db": path, "settlement_chains": [{"name": "Sepolia", "explorer_tx": "https://e/tx/<hash>"}], "proof_systems": [{"name": "ZisK", "rows": [["a", "b"]]}],
+                              "gas_price_gwei": 2, "eth_usd": 3000}, Ix())
             d = api.ranges({"window": "1h"})
+            self.assertEqual((d["proof_systems"], d["hardware"]["gpu_count"], d["hardware"]["cpu_cores"], "h1" in json.dumps(d), (d["cost"]["gas_price_gwei"], d["cost"]["eth_usd"])),
+                             ([{"name": "ZisK", "rows": [["a", "b"]]}], 2, 128, False, (2, 3000)))
             self.assertEqual((d["head"], d["proved_through"], d["settled_through"], d["last_settlement"]["last"], d["last_settlement"]["legs"]), (125, 115, 110, 110, 2))
             self.assertEqual((d["contract"]["address"], d["contract"]["ranges"], d["contracts_24h"]["count"], d["contracts_24h"]["by_reason"]),
                              ("0xc", 2, 2, {"continuity": 1, "lag jump": 1}))

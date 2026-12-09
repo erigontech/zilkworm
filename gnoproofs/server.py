@@ -296,11 +296,23 @@ class Api:
                 out["contract"], out["contracts_24h"] = self.contracts(db)
                 out["verify"] = self.verify()
                 out["settle_depth"] = loop.get("settleDepth")
+                out["proof_systems"] = self.cfg.get("proof_systems")
+                out["hardware"] = self.hardware(loop.get("hardware"))
             if win:
                 out["series"] = ranges.series(db, win, roles=self.roles())
+                out["cost"] = ranges.cost(out["series"]["totals"], self.cfg.get("gas_price_gwei"), self.cfg.get("eth_usd"))
             return out
         finally:
             db.close()
+
+    @staticmethod
+    def hardware(hw):
+        """The prover host from the loop's status, without its host name."""
+        if not hw:
+            return None
+        gpus = [g.get("model") for g in hw.get("gpus") or []]
+        return {"gpus": gpus, "gpu_count": len(gpus), "gpu_mem_mib": next((g.get("memMiB") for g in hw.get("gpus") or []), None),
+                "cpu_model": hw.get("cpuModel"), "cpu_cores": hw.get("cpuCores"), "mem_gib": hw.get("memGiB")}
 
     def day_totals(self, db):
         """24 h totals shared by the incident line and the tiles, computed at most once a minute."""
