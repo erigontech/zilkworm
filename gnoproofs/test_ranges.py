@@ -25,6 +25,7 @@ def mkdb(path=":memory:"):
     for col in ("tool TEXT", "run TEXT DEFAULT ''", "proof_first INTEGER", "proof_last INTEGER", "proof_prove_ms INTEGER"):
         db.execute("ALTER TABLE proof ADD COLUMN " + col)
     db.execute("ALTER TABLE aggregate ADD COLUMN settle_note TEXT")
+    db.execute("ALTER TABLE aggregate ADD COLUMN work TEXT")
     for c in ("chain TEXT", "chain_id INTEGER", "explorer_url TEXT"):
         db.execute("ALTER TABLE settlement ADD COLUMN " + c)
     return db
@@ -43,11 +44,12 @@ def proof(db, pr, first, last, ms, run="TP", size=412800, steps=1000, check="mat
                    (pr, n, H(n), ms // (last - first + 1), ms, NOW - 50, run, first, last, size, check, steps))
 
 
-def agg(db, pr, f, t, status, ms=None, tx=None, note=None, at=None):
+def agg(db, pr, f, t, status, ms=None, tx=None, note=None, at=None, stages=None, work=None):
     db.execute("""INSERT INTO aggregate(prover_id,range_from,range_to,is_mock,status,total_ms,durations,stage_real,tx_hash,proven_at,
-        settle_note,attempt,steps_total) VALUES(?,?,?,0,?,?,?,?,?,?,?,1,?)""",
+        settle_note,attempt,steps_total,work) VALUES(?,?,?,0,?,?,?,?,?,?,?,1,?,?)""",
                (pr, f, t, status, ms, json.dumps({"witness": 9000, "wrap": 100}) if ms else None,
-                json.dumps({"wrap": {"proofBytes": 520000, "gpu": 0}}), tx, at, note, 5000 if ms else None))
+                json.dumps(stages or {"wrap": {"proofBytes": 520000, "gpu": 0}}), tx, at, note, 5000 if ms else None,
+                json.dumps(work) if work else None))
 
 
 def settle(db, f, t, tx, at, ps="2of2", chain_id=SEPOLIA, status="confirmed"):
@@ -185,6 +187,31 @@ class Detail(unittest.TestCase):
                    (Z, NOW, "attempt 2: executor exit 1"))
         old = {b["number"]: b for b in ranges.detail(db, 111, 120, now=NOW + 3600)["block_rows"]}
         self.assertEqual((old[118]["flag"], old[117]["flag"], "flag" in old[113]), ("no proof", "failed: attempt 2: executor exit 1", False))
+
+    def test_range_from_the_new_loop_carries_work_and_the_wait_apart_from_the_spans(self):
+        db = today()
+        db.execute("UPDATE aggregate SET work=? WHERE prover_id=? AND range_from=101", (json.dumps(
+            {"v": 1, "waitMs": 45000, "witnessMs": 200, "uploadMs": 540, "blockMs": 36600, "foldMs": 180, "wrapMs": 3770}), Z))
+        d = ranges.detail(db, 101, 110, now=NOW)
+        self.assertEqual(d["zisk"]["work"], {"waitMs": 45000, "witnessMs": 200, "uploadMs": 540, "blockMs": 36600, "foldMs": 180, "wrapMs": 3770})
+        self.assertEqual((d["wait_ms"], d["zisk"]["stages"]["witness"]), (45000, 9000))
+
+    def test_range_from_the_old_loop_has_what_its_events_carried_and_the_wait_from_block_times(self):
+        db = today()
+        db.execute("UPDATE aggregate SET stage_real=? WHERE prover_id=? AND range_from=101", (json.dumps({
+            "block": {"proveMs": 36592}, "fold": {"proveMs": 179, "remoteStageMs": {"aggregate": 182, "queue": 4}},
+            "wrap": {"proveMs": 3854, "remoteStageMs": {"wrap": 3770, "export": 186}, "proofBytes": 520000}}), Z))
+        db.execute("UPDATE aggregate SET stage_real=?, durations=? WHERE prover_id=? AND range_from=101", (json.dumps({
+            "wrap": {"proveMs": 24109, "remoteStageMs": {"aggregation": 890, "recursion": 1815, "compression": 1479, "l1Wrap": 12705}}}),
+            json.dumps({"upload": 106, "proof": 24868}), AB))
+        d = ranges.detail(db, 101, 110, now=NOW)
+        self.assertEqual(d["zisk"]["work"], {"blockMs": 36592, "foldMs": 182, "wrapMs": 3770})
+        self.assertEqual(d["airbender"]["work"], {"uploadMs": 106, "joinMs": 890, "wrapMs": 15999})
+        self.assertEqual(d["wait_ms"], 45000)
+        old = ranges.detail(today(), 91, 100, now=NOW)
+        self.assertEqual((old["zisk"]["work"], old["airbender"]["work"]), ({}, {}))
+        db.execute("UPDATE aggregate SET stage_real=? WHERE prover_id=? AND range_from=91", (json.dumps({"wrap": {"proveMs": 24000}}), AB))
+        self.assertEqual(ranges.detail(db, 91, 100, now=NOW)["airbender"]["work"], {"proveMs": 24000})
 
     def test_find_the_range_of_a_block(self):
         db = today()

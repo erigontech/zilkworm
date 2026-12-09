@@ -274,7 +274,6 @@ const stamp = t => new Date(t*1000).toISOString().replace("T", " ").slice(0, 19)
 const ext = (href, text, cls) => h("a", {href, target:"_blank", rel:"noopener noreferrer", class:cls}, text, " ↗");
 const SYS = {zisk:["ZisK", "--s2"], airbender:["Airbender", "--s1"]};
 const CHECK = {match:["good", "public values match"], unavailable:["idle", "block hash matches"], mismatch:["critical", "public values MISMATCH"], pending:["pending", "checking"], superseded:["idle", "superseded by a reorg"]};
-const STAGE = {witness:"witness", block:"block proofs", fold:"fold", wrap:"wrap", calldata:"calldata", settle:"settle", upload:"upload", proof:"prove and wrap"};
 const WLBL = {"1h":"last hour", "6h":"last 6 h", "24h":"last 24 h"};
 
 // theme: shared with the node view
@@ -524,13 +523,35 @@ function blockTable(d, hit){
   return h("table", null, h("thead", null, h("tr", null, h("th", null, "Block"), h("th", {class:"r"}, "Age"), h("th", {class:"r"}, "Mgas"), h("th", {class:"r"}, "Txs"),
     cols.map(k => h("th", null, SYS[k][0] + " proof")), single ? h("th", {title:"an optional proof of one block, made when the prover is idle"}, "Single-block proof") : null)), body);
 }
-function legFacts(k, l){
+function workParts(k, l, d){
+  const w = l.work || {}, mine = (d.proofs || []).filter(p => p.system === k), parts = [];
+  const same = mine.length > 0 && mine.every(p => p.blocks === mine[0].blocks), nb = same ? `${mine.length} × ${mine[0].blocks} blocks` : `${mine.length} proofs`;
+  if (k === "zisk"){
+    const io = (w.witnessMs || 0) + (w.uploadMs || 0);
+    parts.push(["witness read and upload", io], ["block proofs" + (mine.length && w.blockMs ? ` (${nb})` : ""), w.blockMs], ["fold", w.foldMs], ["wrap", w.wrapMs]);
+  } else {
+    parts.push(["upload", w.uploadMs]);
+    const bm = w.batchMs && w.batchMs.length ? w.batchMs : mine.map(p => p.ms);
+    bm.forEach((ms, i) => parts.push([bm.length > 1 ? `batch ${i + 1} proof (${(mine[i] || {}).blocks || "?"} blocks)` : "block proof", ms]));
+    parts.push(["join", w.joinMs], [w.wrapMs ? "wrap" : "prove and wrap", w.wrapMs || w.proveMs]);
+  }
+  return parts.filter(x => x[1] > 0);
+}
+const sec1 = ms => (ms / 1000).toFixed(1) + " s";
+function workLine(k, l, d){
+  const parts = workParts(k, l, d);
+  if (!parts.length) return null;
+  const sum = parts.reduce((a, x) => a + x[1], 0);
+  return h("p", {class:"work", title:"Real work, summed over the stages. Stages of the first batch run while the later blocks are still arriving, so the total can exceed the time shown above."},
+    [h("b", null, sec1(sum)), " work = ", parts.map(x => `${x[0]} ${sec1(x[1])}`).join(" + ")]);
+}
+function legFacts(k, l, d){
   const [name, color] = SYS[k];
   if (!l) return null;
-  const st = l.stages ? Object.keys(l.stages).filter(x => l.stages[x] != null && l.stages[x] >= 50).map(x => `${STAGE[x] || x} ${secs(l.stages[x])}`).join(" · ") : "";
   const chk = l.check === "match" ? "public values match the chain" : l.check === "mismatch" ? "public values MISMATCH" : l.check === "unavailable" ? "public values not recorded; the settled block hash matches" : null;
   return h("div", null, h("h3", null, h("i", {style:`background:var(${color})`}), `${name} range proof`),
-    h("p", null, l.state === "proved" ? [h("b", null, secs(l.ms)), st ? ` · ${st}` : ""] : l.state === "failed" ? [h("b", null, "failed"), l.reason ? ` · ${l.reason}` : ""] : l.state === "none" ? (l.reason || "not proved") : "proving"),
+    h("p", null, l.state === "proved" ? [h("b", null, secs(l.ms)), " total"] : l.state === "failed" ? [h("b", null, "failed"), l.reason ? ` · ${l.reason}` : ""] : l.state === "none" ? (l.reason || "not proved") : "proving"),
+    l.state === "proved" ? workLine(k, l, d) : null,
     l.state === "proved" ? h("p", null, [size(l.size), l.gpu != null ? "GPU " + l.gpu : null, l.steps ? big(l.steps) + " steps" : null, l.witness_bytes ? "witness " + size(l.witness_bytes) : null, l.attempt > 1 ? `attempt ${l.attempt}` : null].filter(Boolean).join(" · ")) : null,
     l.state === "proved" && chk ? h("p", null, chk) : null);
 }
@@ -544,7 +565,8 @@ function detail(d, hit){
         x.url ? ext(x.url, x.tx, "mono tx") : h("span", {class:"mono tx"}, x.tx), h("br"), x.at ? stamp(x.at) + (d.last_ts ? `, ${dur(x.at - d.last_ts)} after the last block` : "") : ""))
       : h("p", null, st && st.status === "reported" ? ["posted, not read on chain yet · ", st.url ? ext(st.url, short(st.tx), "mono") : short(st.tx)] : st && st.reason ? st.reason : d.note ? d.note : d.state === "failed" || d.state === "unsettled" ? "not settled" : "not settled yet"));
   return h("div", {class:"detail"}, h("div", {class:"tablewrap"}, (d.block_rows || []).length ? blockTable(d, hit) : h("div", {class:"empty"}, "Block records of this range are no longer kept.")),
-    h("div", {class:"facts"}, legFacts("zisk", d.zisk), legFacts("airbender", d.airbender), sett));
+    h("div", {class:"facts"}, d.wait_ms ? h("div", null, h("h3", null, "Waiting for blocks"), h("p", null, [h("b", null, secs(d.wait_ms)), " from the first block of the range to the last; proving of the first batch runs meanwhile"])) : null,
+      legFacts("zisk", d.zisk, d), legFacts("airbender", d.airbender, d), sett));
 }
 async function loadDetail(key){
   try { const r = await fetch(`/api/proofs/range/${key}`, {cache:"no-store"}), d = await r.json(); if (open.has(key)){ open.set(key, d); paint(); } }

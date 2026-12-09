@@ -234,6 +234,8 @@ class Indexer:
         have = {r[1] for r in db.execute("PRAGMA table_info(aggregate)")}
         if "settle_note" not in have:
             db.execute("ALTER TABLE aggregate ADD COLUMN settle_note TEXT")
+        if "work" not in have:
+            db.execute("ALTER TABLE aggregate ADD COLUMN work TEXT")
         have = {r[1] for r in db.execute("PRAGMA table_info(settlement)")}
         for col, typ in (("chain", "TEXT DEFAULT 'local'"), ("chain_id", "INTEGER DEFAULT 31337"), ("explorer_url", "TEXT"),
                          ("block_hash", "TEXT"), ("block_number_l1", "INTEGER")):
@@ -371,7 +373,7 @@ class Indexer:
         mock, basis = mock_of(e)
         if stage == "loop" and e.get("elfSha256"):
             self.run_elf[(prover, run)] = e["elfSha256"]
-        if stage == "block":
+        if stage == "block" and not (status == "done" and e.get("block") is None and e.get("from") is not None):  # a range's block stage
             n = e.get("block")
             if status == "running":
                 self.running[(prover, n)] = t
@@ -451,7 +453,8 @@ class Indexer:
                 sr = json.loads(r[0] or "{}")
                 sr[stage] = {"real": not mock, "basis": basis, "gpu": ev(e, "gpu", "gpuId"), "tool": e.get("tool"),
                              "hardwareId": ev(e, "hardwareId", "hardware_id"), "proveMs": ev(e, "proveMs", "provingMs"),
-                             "proofBytes": ev(e, "proofBytes", "proofSizeBytes", "proofSize")}
+                             "proofBytes": ev(e, "proofBytes", "proofSizeBytes", "proofSize"),
+                             "remoteStageMs": e.get("remoteStageMs") if isinstance(e.get("remoteStageMs"), dict) else None}
                 upd["stage_real"] = json.dumps(sr)
                 if stage == "witness":
                     upd["witness_bytes"] = e.get("witnessBytes")
@@ -470,6 +473,8 @@ class Indexer:
                     upd.update(status="done", durations=json.dumps(e.get("durations")), total_ms=e.get("totalMs"),
                                gas_used=e.get("gasUsed"), tx_count=e.get("txs"), steps_total=e.get("stepsTotal"),
                                proven_at=t, tx_hash=e.get("txHash"))
+                    if isinstance(e.get("work"), dict):
+                        upd["work"] = json.dumps(e["work"])
                     self.resolve(db, "type='range_failed' AND prover_id=? AND block_from=? AND block_to=?", (prover, f, to), t)
                     self.resolve(db, "type IN ('loop_warning','loop_retrying') AND prover_id=? AND opened_at<?", (prover, t), t)
             elif stage == "settle" and status in ("queued", "skipped"):

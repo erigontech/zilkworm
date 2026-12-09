@@ -44,14 +44,36 @@ def settlements(db, lo, hi):
     return out
 
 
-def leg(a, full=False):
+def work_of(system, a, durations, sr):
+    """Real work per stage in ms: the loop's own figures, else what older events carry; absent stages are left out."""
+    w = {k: v for k, v in json.loads(a["work"] or "{}").items() if k != "v"} if a["work"] else {}
+    stage = lambda k, *names: next((((sr.get(k) or {}).get("remoteStageMs") or {}).get(n) for n in names
+                                    if ((sr.get(k) or {}).get("remoteStageMs") or {}).get(n) is not None), None)
+    prove = lambda k: (sr.get(k) or {}).get("proveMs")
+    if system == "zisk":
+        for k, v in (("blockMs", prove("block")), ("foldMs", stage("fold", "aggregate") or prove("fold")),
+                     ("wrapMs", stage("wrap", "wrap") or prove("wrap"))):
+            if v and k not in w:
+                w[k] = v
+    else:
+        parts = [stage("wrap", n) for n in ("recursion", "compression", "l1Wrap")]
+        for k, v in (("uploadMs", (durations or {}).get("upload")), ("joinMs", stage("wrap", "aggregation")),
+                     ("wrapMs", sum(parts) if all(x is not None for x in parts) else None)):
+            if v and k not in w:
+                w[k] = v
+        if "wrapMs" not in w and prove("wrap"):
+            w["proveMs"] = prove("wrap")
+    return {k: v for k, v in w.items() if v not in (None, 0) or k == "waitMs"}
+
+
+def leg(a, full=False, system="zisk"):
     r = mb.range_proof(a)
     out = {"state": r["state"], "ms": r["ms"], "at": r["at"], "check": r["check"], "reason": r.get("reason"), "attempt": a["attempt"]}
     if full:
         sr = json.loads(a["stage_real"] or "{}")
         wrap = sr.get("wrap") or {}
         stages = {("block" if k == "leaf" else k): v for k, v in (r["steps"] or {}).items()} or None  # older events' name
-        out.update(stages=stages, size=r["size"], gpu=wrap.get("gpu"), tool=wrap.get("tool"), wrapper=a["wrapper"],
+        out.update(work=work_of(system, a, json.loads(a["durations"] or "null"), sr), stages=stages, size=r["size"], gpu=wrap.get("gpu"), tool=wrap.get("tool"), wrapper=a["wrapper"],
                    steps=a["steps_total"], witness_bytes=a["witness_bytes"], calldata_bytes=a["calldata_bytes"],
                    check_detail=a["publics_detail"], verified=a["verification_status"], prover=a["prover_id"])
     return out
@@ -66,7 +88,7 @@ def line(key, legs, sett, last_ts, now, active, explorers, full=False):
         a = legs.get(name)
         if a:
             row[role] = dict(mb.range_proof(a))
-            out[name] = leg(a, full)
+            out[name] = leg(a, full, name)
         elif active.get(name, 0) >= first - 200 and not sett:
             row[role] = {"state": "pending"}
             out[name] = {"state": "pending"}
@@ -214,6 +236,10 @@ def detail(db, first, last, now=None, roles=mb.ROLES, explorers=None):
     ts = {b["number"]: b["timestamp"] for b in blocks}
     ln = line((first, last), legs, sett, ts.get(last), now, actives(db, roles), explorers or {}, full=True)
     why(db, (first, last), legs, ln)
+    stamp = [ts.get(n) for n in (first, last)]
+    ln["wait_ms"] = next((w["waitMs"] for n in ("zisk", "airbender") for w in [(ln.get(n) or {}).get("work") or {}] if w.get("waitMs")), None)
+    if ln["wait_ms"] is None and None not in stamp and last > first:
+        ln["wait_ms"] = (stamp[1] - stamp[0]) * 1000
     ln["settlements"] = [dict(mb.settlement(s), l1_block=s["anvil_block"], contract=s["contract"]) for s in sett]
     ids = ids_of(roles, None)
     rows = db.execute(f"""SELECT p.* FROM proof p JOIN block b ON b.number=p.block_number AND b.hash=p.claimed_hash

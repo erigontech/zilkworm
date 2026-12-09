@@ -620,6 +620,32 @@ class ForwardTest(ZiskBase):
             written = [json.loads(l) for l in f]
         self.assertEqual([e for e in written if e["stage"] == "fold"][-1]["hardwareId"], hw["hardwareId"])
 
+    def test_range_done_carries_work_apart_from_the_span_and_the_wait(self):
+        loop, job = self.range_loop()
+        loop.blocks[5], loop.blocks[6] = {"timestamp": 1000}, {"timestamp": 1045}
+        for e in (self.ev("witness", block=5, durationMs=153, witnessWaitMs=136), self.ev("witness", block=6, durationMs=4883, witnessWaitMs=4863),
+                  self.ev("block", block=6, firstBlock=5, lastBlock=6, uploadMs=281, queueMs=9822, proveMs=18913, durationMs=20775),
+                  self.ev("fold", foldMs=174, proveMs=171), self.ev("wrap", wrapMs=3737, proveMs=3830)):
+            loop.handle_driver_event(job, e)
+        w = loop.range_work(job)
+        self.assertEqual(w, {"v": 1, "waitMs": 45000, "witnessMs": 37, "uploadMs": 281, "queueMs": 9822, "blockMs": 18913,
+                             "blockProofs": [{"first": 5, "last": 6, "proveMs": 18913}], "foldMs": 174, "wrapMs": 3737})
+        loop.terminal = 6
+        loop.finish_range(job, None, "already settled")
+        rd = self.done(loop, "range")
+        self.assertEqual(rd["work"], w)
+        self.assertIn("durations", rd)
+        loop2, job2 = self.range_loop()
+        self.assertEqual(loop2.range_work(job2), {"v": 1})
+
+    def test_airbender_work_splits_batches_join_and_wrap(self):
+        loop, job = self.range_loop()
+        loop.blocks[5], loop.blocks[6] = {"timestamp": 1000}, {"timestamp": 1005}
+        ab = {"uploadMs": 106, "batchMs": [8682, 8596],
+              "stageMs": {"aggregation": 890, "recursion": 1815, "compression": 1479, "l1Wrap": 12705, "batch": 8596}}
+        self.assertEqual(loop.ab_work(job, ab), {"v": 1, "waitMs": 5000, "uploadMs": 106, "batchMs": [8682, 8596], "joinMs": 890, "wrapMs": 15999})
+        self.assertEqual(loop.ab_work(job, {}), {"v": 1, "waitMs": 5000})
+
     def test_wrap_tags_reach_calldata_and_settle(self):
         loop, job = self.range_loop()
         hw = {"hardwareId": "host:h/gpu:L40Sx1", "tool": "cargo-zisk 1.3.2-alpha"}

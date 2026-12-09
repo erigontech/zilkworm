@@ -23,6 +23,7 @@ def mkdb():
                 "proof_first INTEGER", "proof_last INTEGER", "proof_blocks INTEGER", "proof_prove_ms INTEGER", "elf_sha256 TEXT"):
         db.execute("ALTER TABLE proof ADD COLUMN " + col)
     db.execute("ALTER TABLE aggregate ADD COLUMN settle_note TEXT")
+    db.execute("ALTER TABLE aggregate ADD COLUMN work TEXT")
     for t, cols in (("settlement", ("chain TEXT", "chain_id INTEGER", "explorer_url TEXT")),):
         for c in cols:
             db.execute(f"ALTER TABLE {t} ADD COLUMN {c}")
@@ -240,6 +241,22 @@ class Batches(unittest.TestCase):
             ix.check(db, NOW)
             self.assertEqual(db.execute("SELECT publics_check FROM aggregate").fetchone()[0], want,
                              db.execute("SELECT publics_detail FROM aggregate").fetchone()[0])
+
+    def test_range_work_and_remote_stage_times_are_kept_beside_the_spans(self):
+        db, ix = mkdb(), Ix()
+        base = {"from": 100, "to": 108, "ts": "2027-01-15T08:00:00Z"}
+        ix.on_event(db, AB, dict(base, stage="wrap", status="done", real=True, proveMs=24109, remoteStageMs={"aggregation": 890, "l1Wrap": 12705}), "AB3")
+        ix.on_event(db, Z, dict(base, stage="block", status="done", proveMs=36592, durationMs=40463, backend="zisk", real=True,
+                                remoteStageMs={"prove": 36785, "queue": 32789}), "TP")
+        self.assertEqual(json.loads(db.execute("SELECT stage_real FROM aggregate WHERE prover_id=?", (Z,)).fetchone()[0])["block"]["proveMs"], 36592)
+        ix.on_event(db, AB, dict(base, stage="range", status="done", durations={"upload": 106, "proof": 24868}, totalMs=24974,
+                                 work={"v": 1, "waitMs": 45000, "uploadMs": 106}), "AB3")
+        a = db.execute("SELECT * FROM aggregate").fetchone()
+        self.assertEqual(json.loads(a["work"]), {"v": 1, "waitMs": 45000, "uploadMs": 106})
+        self.assertEqual(json.loads(a["durations"]), {"upload": 106, "proof": 24868})
+        self.assertEqual(json.loads(a["stage_real"])["wrap"]["remoteStageMs"], {"aggregation": 890, "l1Wrap": 12705})
+        ix.on_event(db, AB, dict(base, stage="range", status="done", durations={"upload": 1}, totalMs=1, ts="2027-01-15T08:00:05Z"), "AB3")
+        self.assertEqual(db.execute("SELECT work FROM aggregate").fetchone()[0], a["work"])  # an old-shape event leaves it
 
     def test_batch_does_not_create_a_range(self):
         self.assertEqual(batch_db(pubs(99, 104)).execute("SELECT count(*) FROM aggregate").fetchone()[0], 0)

@@ -227,6 +227,14 @@ class Pages(unittest.TestCase):
                      "Blocks settled", "Single-block proof", "block proof", "range proof"):
             self.assertIn(want, page)
 
+    def test_proofs_page_shows_work_and_the_wait_apart_and_not_the_span_stages(self):
+        page = self.read("proofs_view.html")
+        for want in ("Waiting for blocks", "d.wait_ms", "workParts", "witness read and upload", "block proofs", "batch ${i + 1} proof",
+                     '"join"', "w.joinMs", "w.wrapMs", "w.batchMs"):
+            self.assertIn(want, page)
+        self.assertNotIn("l.stages", page)
+        self.assertNotIn("const STAGE", page)
+
     def test_eez_page_explains_before_it_lists(self):
         page = self.read("eez_view.html")
         self.assertLess(page.index("What EEZ is"), page.index("How this prover plugs in"))

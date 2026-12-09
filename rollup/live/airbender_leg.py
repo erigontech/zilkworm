@@ -235,6 +235,7 @@ class AirbenderLeg:
         s = self.update(f, t, epoch, state="done", doneAt=now, publicValues=pv, proof=res["proofBytes"], gpu=j.get("gpu"),
                         proveMs=res.get("proveMs"), stageMs=sm, cycles=res.get("cycles"), blocks=res.get("blocks"),
                         calldataBytes=res.get("calldataBytes"), tool=res.get("tool"), real=res.get("real"),
+                        batchMs=[b.get("proveMs") for b in batches] if batches else None,
                         jobMs=int((now - r.get("submittedAt", now)) * 1000), readyToProofMs=int((now - r.get("readyAt", now)) * 1000))
         if s:
             self.emit("airbender", "done", range="%d-%d" % (f, t), **{"from": f, "to": t}, jobId=r["jobId"], gpu=j.get("gpu"),

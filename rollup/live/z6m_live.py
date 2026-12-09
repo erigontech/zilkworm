@@ -123,6 +123,7 @@ class Job:
         self.block_fwd = {}
         self.job_error = self.job_failed_kind = self.run_error = None
         self.durations = {}
+        self.work = {}  # real work per stage, as against the first-to-last-event span in durations
         self.range_id = None  # --range-job: the server's range id
         self.ab_waiting = None  # 2 of 2: when settlement began waiting for the Airbender leg
         self.hashes = {}
@@ -1221,6 +1222,7 @@ class Loop:
                 job.tmax[kind] = max(job.tmax.get(kind, en), en)
             if res == "done":
                 job.ms[kind] = job.ms.get(kind, 0) + e.get("durationMs", 0)
+                self.note_work(job, kind, e)
             if kind == "block":
                 per = e.get("blockSteps")
                 first, last = span_of(e)
@@ -1241,6 +1243,30 @@ class Loop:
                 self.emit(kind, "failed", job, durationMs=e.get("durationMs", 0), error=job.job_error)
         elif res == "interrupted":
             job.job_failed_kind = job.job_failed_kind or kind
+
+    def note_work(self, job, kind, e):
+        w = job.work
+        add = lambda k, v: w.__setitem__(k, w.get(k, 0) + v) if v is not None else None
+        if kind == "witness":
+            add("witnessMs", max(0, (as_int(e.get("durationMs")) or 0) - (as_int(e.get("witnessWaitMs")) or 0)))
+        elif kind == "block":
+            add("uploadMs", as_int(e.get("uploadMs")))
+            add("queueMs", as_int(e.get("queueMs")))
+            add("blockMs", as_int(e.get("proveMs")))
+            first, last = span_of(e)
+            w.setdefault("blockProofs", []).append({"first": first, "last": last, "proveMs": as_int(e.get("proveMs"))})
+        elif kind == "fold":
+            add("foldMs", as_int(e.get("foldMs")) if as_int(e.get("foldMs")) is not None else as_int(e.get("proveMs")))
+        elif kind == "wrap":
+            add("wrapMs", as_int(e.get("wrapMs")) if as_int(e.get("wrapMs")) is not None else as_int(e.get("proveMs")))
+
+    def wait_ms(self, f, t):
+        a, b = (self.blocks.get(n) or {} for n in (f, t))
+        return (b["timestamp"] - a["timestamp"]) * 1000 if a.get("timestamp") and b.get("timestamp") else None
+
+    def range_work(self, job):
+        out = {"v": 1, "waitMs": self.wait_ms(job.f, job.t), **job.work}
+        return {k: v for k, v in out.items() if v is not None}
 
     def range_block(self, job, e):
         """--range-job: a block proof of the running range (one or more blocks), as block_finished records a tip block."""
@@ -1912,9 +1938,16 @@ class Loop:
                          prover="airbender", real=ab.get("real"))
             self.emit_ab("range", "done", job.f, job.t, prover="airbender", real=ab.get("real"), txHash=rc.get("transactionHash"),
                          totalMs=ab.get("readyToProofMs"), durations={"upload": ab.get("uploadMs"), "proof": ab.get("jobMs")},
-                         blocks=job.t - job.f + 1)
+                         work=self.ab_work(job, ab), blocks=job.t - job.f + 1)
         self.store_settle_event(job, t0, ms, rc)
         self.finish_range(job, rc.get("transactionHash"), None, gas)
+
+    def ab_work(self, job, ab):
+        sm = ab.get("stageMs") or {}
+        wrap = [sm[k] for k in ("recursion", "compression", "l1Wrap") if sm.get(k) is not None]
+        out = {"v": 1, "waitMs": self.wait_ms(job.f, job.t), "uploadMs": ab.get("uploadMs"), "batchMs": ab.get("batchMs"),
+               "joinMs": sm.get("aggregation"), "wrapMs": sum(wrap) if wrap else None}
+        return {k: v for k, v in out.items() if v is not None}
 
     def airbender_ready(self, job):
         """The Airbender leg's done record, or None after it queued, waited or failed the range."""
@@ -1969,7 +2002,8 @@ class Loop:
                                               "uploadMs": ab.get("uploadMs"), "jobMs": ab.get("jobMs")}})
         self.emit("settle", "queued", job, queued=n, **self.chain_fields())
         self.emit_ab("range", "done", job.f, job.t, prover="airbender", real=ab.get("real"), totalMs=ab.get("readyToProofMs"),
-                     durations={"upload": ab.get("uploadMs"), "proof": ab.get("jobMs")}, blocks=job.t - job.f + 1)
+                     durations={"upload": ab.get("uploadMs"), "proof": ab.get("jobMs")},
+                     work=self.ab_work(job, ab), blocks=job.t - job.f + 1)
         self.terminal, self.terminal_hash, self.terminal_root = job.t, self.blocks[job.t]["hash"], f["terminalStateRoot"]
         self.finish_range(job, None, None)
 
@@ -2071,7 +2105,8 @@ class Loop:
         self.emit("range", "done", job, blocks=len(nums), txs=sum(r.get("txs", 0) for r in recs),
                   gasUsed=sum(r.get("gasUsed", 0) for r in recs),
                   stepsTotal=sum(steps) if all(s is not None for s in steps) else None,
-                  durations=dict(job.durations), totalMs=int((time.time() - started) * 1000), txHash=tx)
+                  durations=dict(job.durations), work=self.range_work(job),
+                  totalMs=int((time.time() - started) * 1000), txHash=tx)
         self.last_error = None
         self.attempts.pop(("range", job.f), None)
         self.retry_at.pop(("range", job.f), None)

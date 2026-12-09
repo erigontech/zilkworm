@@ -130,6 +130,7 @@ class LegTest(unittest.TestCase):
         self.assertEqual([(x["from"], x["to"], x["jobId"], x["publicValues"]) for x in b],
                          [(self.F, self.F + self.N - 1, "job1", PV[1]), (self.F + self.N, self.T, "job2", PV[2])])
         self.assertEqual((done["publicValues"], done["jobId"]), (PV[0], "job2"))
+        self.assertEqual(r["batchMs"], [x.get("proveMs") for x in b])
 
     def test_without_batching_one_job_covers_the_range(self):
         leg = self.leg(0)
