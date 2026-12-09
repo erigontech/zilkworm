@@ -4,7 +4,7 @@ How block proofs (one or several blocks each) become one range proof. Public val
 
 ## Each submission is p K-block proofs, p-1 folds and one wrap
 
-A range of n blocks is covered by p block proofs, 1 <= p <= n. Each K-block proof (a leaf of the fold tree) covers K consecutive blocks, 1 <= K <= `kRollupMaxBlocks` (64), so n = the sum of the K of its p proofs. The proving service picks K per proof (`docs/rollup/proving_api.md`, "Several pending blocks of a range prove as one block proof"); n stays the settlement range size.
+A range of n blocks is covered by p block proofs, 1 <= p <= n. Each K-block proof (an input of the fold tree) covers K consecutive blocks, 1 <= K <= `kRollupMaxBlocks` (64), so n = the sum of the K of its p proofs. The proving service picks K per proof (`docs/rollup/proving_api.md`, "Several pending blocks of a range prove as one block proof"); n stays the settlement range size.
 
 | Stage | Count | Output |
 |---|---|---|
@@ -19,7 +19,7 @@ Folding runs inside the ZisK Recurser, outside the zkVM. The circuit is `Aggrega
 
 | Term | Meaning | ZisK stage name |
 |---|---|---|
-| K-block proof (block proof) | One VadcopFinal proof of K consecutive blocks; K is shown wherever it is quoted. A range often has two 5-block proofs, but that is typical, not a rule | VadcopFinal proof (a "basic proof" stage output, aggregated by ZisK into one VadcopFinal proof); the repo does not name the inner stages |
+| K-block proof (block proof) | One VadcopFinal proof of K consecutive blocks; K is shown wherever it is quoted. A range often has two 5-block proofs, but that is typical, not a rule | VadcopFinal proof (`wrapper.md`); the repo does not name ZisK's inner stages (such as basic proofs) for it |
 | Range proof | The proof of a whole settled range (10 blocks): one wrapped proof per leg | Final SNARK (pilfflonk) for ZisK |
 | Fold | Binary Recurser proof joining two adjacent proofs; checks the link and keeps the outer anchor and terminal | Recurser (aggregation) proof; the repo does not give a finer stage name |
 | Join (Airbender) | The aggregation program that checks two 5-block batch proofs and commits `keccak256` of the range's public values | Not a ZisK stage |
