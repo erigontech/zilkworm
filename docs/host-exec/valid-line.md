@@ -106,6 +106,22 @@ strict thresholds), printed so the windows stop re-deriving it. 1 = stalled,
 | `pressure` | `--mem-pressure-adapt on` (mem_pressure.hpp): `on` 1 while, over the last 8 blocks, memory.events high+max fired at >= 2 a block, or the file cache refaulted >= 128 pages a block and over 3x the container's own EWMA baseline (`rf_base`, pages a block, ~1 h; lost on restart); only with a numeric memory.max. `blocks`/`blocks_on` blocks read / of them under pressure, `entered` times it switched on. While on, the hot warmer halves its pick budget; `hw_churn` contracts held (a re-walk under pressure major-faulted on >= 25% of its pages), `hw_scaled` picks on the halved budget. Without `--log-detail` the figures come a block late (read off the engine thread). Absent with the flag off |
 | `absent` | the absence filter (`--absent-filter`, absence_filter.hpp): `probes` flat-cache misses it was asked about, `hit` of them answered "absent" (the mdbx read skipped; in verify mode the read ran anyway and the answer was checked), `bad` verify false negatives -- an "absent" that mdbx contradicted with a row; 0 is the gate, and each one logs a loud `absent_filter_false_negative` line. `gib` the bits' size, `state` `scan<N>` (the build scan's percent), `ready`, or `off`. Cumulative counters: a block's own figures are the delta against the previous line. Absent with the flag off (the default) |
 
+## cl_us (both shapes): the CL side's legs
+
+The request's own legs outside the payload timer (`cl_stamps.hpp`): the HTTP server
+stamps the first three, the Engine API the rest. The lab sees the CL's round trip; `payload` is only its middle, so the gap the scorers compare (`np_ms - payload_ms`) is
+`read` + `jwt` + `parse` + the note tail + `reply` + the CL's own send and read.
+
+| member | stretch |
+|---|---|
+| `read` | the request's first byte to its body complete (the header parse and the body recvs) |
+| `jwt` | the body complete to the bearer check passed; 0 on a port without a secret |
+| `parse` | the same as `us.parse`: the handler's entry to the payload's arrival |
+| `dispatch` | the payload's arrival to the pipeline's entry (the decode, the engine lock, the head check, the pool's stamp): inside `payload`, 0 without --log-detail |
+| `reply` | the previous request's reply on this worker: result ready to the reply fully written (the response's build, the header, the write). This line prints before its own reply is written, so its own leg is the next line's |
+| `reply_block` | the block whose reply `reply` times: `block` - 1 on a sequential CL; any other value means the leg is another request's |
+| `total` | the request's first byte to this line's print: `read` + `jwt` + `parse` + `payload` + the note tail. `total` + `reply` is the server-side round trip |
+
 ## us (both shapes): the pipeline's stretches
 
 The pipeline's stretches in microseconds. The sixteen up to `teardown` do

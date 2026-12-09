@@ -20,6 +20,7 @@
 #include <vector>
 
 #include <zilk_core/node/host_types.hpp>
+#include <zilk_core/node/jwt.hpp>
 
 namespace zilkworm::host {
 
@@ -82,6 +83,7 @@ class HttpServer {
     ServerConfig cfg_;
     BodyHandler handler_;
     GetHandler get_handler_;
+    std::optional<JwtKey> jwt_key_;  //!< cfg_.jwt_secret's pads, prepared once
     int listen_fd_{-1};
     uint16_t bound_port_{0};
     std::atomic<bool> stopping_{false};

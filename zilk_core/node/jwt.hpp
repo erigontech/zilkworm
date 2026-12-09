@@ -7,6 +7,7 @@
 
 #ifdef HOST_EXEC
 
+#include <array>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -18,6 +19,15 @@ namespace zilkworm::host {
 
 //! HMAC-SHA256. Exposed for testing against published vectors.
 void hmac_sha256(ByteView key, ByteView msg, uint8_t out[32]);
+
+//! The secret's HMAC pads, computed once: a server checking a token per request
+//! then runs its two SHA-256s without touching key material.
+struct JwtKey {
+    std::array<uint8_t, 64> ipad{};
+    std::array<uint8_t, 64> opad{};
+
+    explicit JwtKey(ByteView secret);
+};
 
 //! Byte comparison whose timing does not depend on where the mismatch is.
 //! A short-circuiting compare on a MAC is a forgery oracle, and being on a
@@ -38,6 +48,10 @@ enum class JwtError : uint8_t {
 //! `now_unix` is passed in rather than read from the clock so the skew window is
 //! testable at its exact boundary.
 std::expected<void, JwtError> jwt_verify(std::string_view token, ByteView secret, int64_t now_unix);
+
+//! The same check with the pads prepared once (a server's per-request path).
+//! The rules are jwt_verify's, exactly.
+std::expected<void, JwtError> jwt_verify(std::string_view token, const JwtKey& key, int64_t now_unix);
 
 //! Read a 32-byte hex secret from a file, as --jwt-secret expects. Tolerates
 //! surrounding whitespace and an optional 0x, which is how CLs write it.
