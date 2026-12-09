@@ -344,7 +344,7 @@ function tiles(){
   $("tProved").textContent = int(d.proved_through); $("tProvedF").textContent = behind(d.proved_through);
   $("tSettled").textContent = int(d.settled_through); $("tSettledF").textContent = behind(d.settled_through);
   const dp = clear($("tDepth")), sd = d.settle_depth;
-  if (sd != null){ dp.append(`settle depth: ${int(sd)} block${sd === 1 ? "" : "s"} below the node head, not finalized`);
+  if (sd != null){ dp.append(`settle depth ${int(sd)} blocks, not final`);
     dp.title = "Gnosis finalizes about 40 blocks (160 to 235 s) behind the head; this demo does not wait for finality."; }
   const ls = d.last_settlement;
   if (ls){ $("tLast").textContent = ago(now - ls.at);
