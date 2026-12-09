@@ -69,6 +69,7 @@ strict thresholds), printed so the windows stop re-deriving it. 1 = stalled,
 | `prewarm_keys` | trie paths the speculative pass produced |
 | `cap_us` | the serial-pass release cap asked for this block (`--exec-start-cap-us`, or the one `--exec-start-cap-us-choices` drew), counted from the start of the speculation stage, so read `us.spec_setup` beside it. Absent when neither flag is given, and on a block that is not speculated |
 | `late_sweep` | 0 or 1: the block's `--respec-late-sweep random` draw (a hash of its number, independent of the cap's). Present only under `random`, on blocks that are speculated; the sweep runs only with the race and `--respec` |
+| `respec_plan` | 0 or 1: the block's `--respec-plan random` draw (1 = the plan's sweep runs on a re-speculation worker). Present only under `random`, on speculated blocks |
 | `srace` | 0 or 1: the block's `--spec-race-serial random` draw (hash of its number). Present only under `random`, on speculated blocks |
 | `exec_start` | 0 or 1: the block's `--exec-start random` draw (1 = pipelined). Present only under `random`, on speculated blocks |
 | `pipe_waits` / `pipe_wait_us` | pipelined blocks: the serial pass's waits on a capture still to come before the barrier would have released, and their us (they replace `us.spec_wait`) |
@@ -375,7 +376,8 @@ first capture not published when the serial pass was to start).
 | `respec_gas_in` | jobs queued only because of `--respec-job-gas used`: declared limit over 3 M, first capture used at most 3 M (0 with the default `limit`) |
 | `respec_heavy` | second captures that used more than 3 M gas (what the `stop_respec` join can wait for) |
 | `respec_stop_us` | the `stop_respec()` join after the serial pass, on the engine thread |
-| `respec_map_us` | the sweep (map and prediction) before the serial pass starts |
+| `respec_map_us` | the plan on the engine thread: with `--respec-plan engine` the sweep (map and prediction) before the serial pass starts; with `worker` only its set-up (the table's round-two slots and the maps the pass reads) |
+| `respec_mapw_us` | `--respec-plan worker`: the plan's sweep on the re-speculation worker, beside the serial pass (0 in engine mode) |
 | `respec_wait_us` | the serial pass waiting for second captures that threads were making (kept with the serial meter off, too) |
 | `respec_check_us` | its checks of the second captures it was given (the serial meter's: 0 with the meter off) |
 

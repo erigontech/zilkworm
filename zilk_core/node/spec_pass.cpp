@@ -128,16 +128,29 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
             // the others run the queue it keeps feeding; when the sweep is done its thread claims a task
             // that is left and runs the queue with the rest. Without it, as it always ran. (A pool with no
             // threads has no sweeping either: the plan stands where it stopped, and the pass judges.)
-            const bool sweep_late = run.late_sweep() && respec_pool->size() > 0;
-            const bool fill = run.map3_async() && respec_pool->size() > 0;
+            // --respec-plan worker: the plan's own sweep (respec.hpp plan_sweep) is that task too, before the
+            // late sweep -- the engine has already started the serial pass, and the jobs enter the queue as
+            // the sweep makes them.
+            const bool plan_worker = run.plan_worker() && respec_pool->size() > 0;
+            const bool sweep_late = (run.late_sweep() || run.plan_worker()) && respec_pool->size() > 0;
+            const bool fill = run.map3_async() && respec_pool->size() > 0 && !plan_worker;  // a worker plan fills map3 after its sweep
             const unsigned fill_unit = fill ? 1u : 0u;
             const unsigned extra = fill_unit + (sweep_late ? 1u : 0u);
-            if (extra != 0) {
+            const auto plan_and_sweep = [&] {
+                if (run.plan_worker()) {
+                    run.plan_sweep(respec_cancel);
+                    run.map3_fill();  // --map3-async: after the sweep whose entries it fills from
+                }
+                run.sweep_late(respec_cancel);
+            };
+            if (run.plan_worker() && !plan_worker) {
+                plan_and_sweep();  // a pool with no threads: the launcher plans, still off the engine thread
+            } else if (extra != 0) {
                 respec_pool->parallel_for(respec_pool->size() + extra, [&](unsigned unit) {
                     if (fill && unit == 0) {
                         run.map3_fill();
                     } else if (sweep_late && unit == fill_unit) {
-                        run.sweep_late(respec_cancel);
+                        plan_and_sweep();
                     } else {
                         work_unit(unit);
                     }
@@ -885,15 +898,21 @@ silkworm::RespecRun* SpecPass::respec_plan() {
             const bool fed_defer =
                 cfg.respec_rounds >= 3 && respec_pool->size() > 0 && fed_defer_for(cfg, block.header.number);
             if (cfg.fed_defer_random) out.fed_defer_arm = fed_defer;
+            const bool plan_worker = respec_plan_worker_for(cfg, block.header.number);
+            if (cfg.respec_plan == BlockPipeline::Config::RespecPlan::kRandom) out.respec_plan_arm = plan_worker;
             auto& run = respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
                                        (late_sweep_for(cfg, block.header.number) || pipelined) && spec_race, map3_async,
-                                       fed_defer);
+                                       fed_defer, plan_worker);
             if (cfg.respec_job_gas_random) out.job_gas_arm = job_gas_used_for(cfg, block.header.number);
             run.set_job_gas_by_used(job_gas_used_for(cfg, block.header.number));
             reuse_table->round_two_limit = cfg.respec_wait_limit_us;
             reuse_table->round_two_budget = cfg.respec_wait_budget_us;
             reuse_table->claim_grace_us = cfg.respec_claim_grace_us;
-            run.plan();
+            if (plan_worker) {
+                run.plan_setup();  // --respec-plan worker: the engine sets the table up; the sweep is the launcher's
+            } else {
+                run.plan();
+            }
             out.us.respec.mode = 1;
             (void)launch_respec(run);
             return &run;

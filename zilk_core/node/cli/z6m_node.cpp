@@ -659,6 +659,15 @@ void usage() {
         "                         grows the plan by is checked like any other: a late or wrong\n"
         "                         prediction wastes work, never the block. random: each block draws\n"
         "                         on/off (a hash of its number); its VALID line has late_sweep 0/1\n"
+        "  --respec-plan <engine|worker|random>\n"
+        "                         where the plan (the version map and prediction sweep, ~0.7 ms) is built.\n"
+        "                         engine (default): on the engine thread before the serial pass starts. worker:\n"
+        "                         the table's set-up stays on the engine, the sweep runs on a re-speculation worker\n"
+        "                         beside the pass -- the pass starts at the barrier release without waiting for it,\n"
+        "                         and the jobs enter the queue as the sweep makes them, like the late sweep's. Every\n"
+        "                         capture is checked before it is used, so the block cannot change. random: each block\n"
+        "                         draws; its VALID line has respec_plan 0/1 (map_us is the engine's share, mapw_us the\n"
+        "                         worker's)\n"
         "  --respec-job-gas <limit|used|random>\n"
         "                         what must be under 3 M gas for a transaction to be run again:\n"
         "                         the gas it declares (default limit) or the gas its first\n"
@@ -1088,6 +1097,8 @@ int main(int argc, char** argv) {
     bool respec_late_sweep = false;      // --respec-late-sweep: the plan's sweep kept going after the cap
     bool respec_late_sweep_given = false;
     bool respec_late_sweep_random = false;  // --respec-late-sweep random
+    BlockPipeline::Config::RespecPlan respec_plan = BlockPipeline::Config::RespecPlan::kEngine;  // --respec-plan
+    bool respec_plan_given = false;
     bool map3_async = false;                // --map3-async: the third round's map filled off the engine thread
     bool map3_async_given = false;
     bool map3_async_random = false;  // --map3-async random
@@ -1622,6 +1633,15 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             respec_late_sweep_random = *k == Knob::Random;
             respec_late_sweep_given = true;
         }
+        else if (a == "--respec-plan") {
+            using P = BlockPipeline::Config::RespecPlan;
+            const std::string v = next("--respec-plan");
+            if (v == "engine") respec_plan = P::kEngine;
+            else if (v == "worker") respec_plan = P::kWorker;
+            else if (v == "random") respec_plan = P::kRandom;
+            else { std::fprintf(stderr, "--respec-plan: engine, worker or random\n"); return 2; }
+            respec_plan_given = true;
+        }
         else if (a == "--map3-async") {
             const std::string v = next("--map3-async");
             const auto k = parse_knob(v, true);
@@ -2031,10 +2051,11 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     if (!respec &&
         (respec_threads_given || respec_wait_us != node_defaults::kRespecWaitUs || respec_rounds_given ||
-         respec_claim_grace_us_given || respec_late_sweep_given || map3_async_given || fed_defer_given ||
-         respec_job_gas_given)) {
+         respec_claim_grace_us_given || respec_late_sweep_given || respec_plan_given || map3_async_given ||
+         fed_defer_given || respec_job_gas_given)) {
         warn("--respec-threads, --respec-wait-us, --respec-rounds, --respec-claim-grace-us, "
-             "--respec-late-sweep, --map3-async, --fed-defer and --respec-job-gas have no effect without --respec on");
+             "--respec-late-sweep, --respec-plan, --map3-async, --fed-defer and --respec-job-gas have no effect "
+             "without --respec on");
     } else if (respec_rounds_given && respec_rounds >= 3 && !respec_active) {
         warn("--respec-rounds 3 has no effect without the re-speculation (--respec on, --reuse-speculation, "
              "--prewarm-threads above 1, --respec-threads above 0)");
@@ -2310,6 +2331,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.respec_claim_grace_us = respec_claim_grace_us;
     pc.respec_late_sweep = respec_late_sweep;
     pc.respec_late_sweep_random = respec_late_sweep_random;
+    pc.respec_plan = respec_plan;
     pc.note_after_reply = note_after_reply == Knob::On;
     pc.note_after_reply_random = note_after_reply == Knob::Random;
     pc.rebase_acct = rebase_acct == Knob::On;
