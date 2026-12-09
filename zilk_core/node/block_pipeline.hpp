@@ -40,6 +40,7 @@
 #include <zilk_core/node/memory_budget.hpp>
 #include <zilk_core/node/thread_pool.hpp>
 #include <zilk_core/node/txpool.hpp>
+#include <zilk_core/node/crit_read_gate.hpp>  // --crit-read-gate
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/pipeline_util.hpp>  // CgroupSample (--log-detail §1.7.4)
 #include <zilk_core/node/fault_attrib.hpp>   // the fa meter (plan 4 item 7)
@@ -128,6 +129,8 @@ class BlockPipeline {
         std::string fa_dir;
         //! --log-detail's fa meter reads this device stat file instead of the store's device.
         std::string fa_dev_stat;
+        //! --crit-read-gate's meter reads this device inflight file instead of the store's device.
+        std::string crit_dev_inflight;
     };
 
     struct Config {
@@ -573,6 +576,13 @@ class BlockPipeline {
         //! per-mechanism figures) are what the analysis reads; docs/host-exec/valid-line.md
         //! lists both shapes member by member.
         bool log_detail{true};
+        //! --crit-read-gate <n>: while the engine thread (the serial pass, the re-speculation, the
+        //! race runs) is inside a database call, the background readers -- warm walks, the prefetch
+        //! threads, the scout, the pool's pre-execution -- hold at most n units (one key lookup or
+        //! warm walk) in flight. 0 (the default, off): one relaxed load per unit. Results are
+        //! identical; the gate only delays background work. VALID line (--log-detail): crit_gate
+        //! and the gate's members.
+        unsigned crit_read_gate{0};
         //! --fa-episode-us: fa.dev.ep is 1 when the store device's mean read await over the block is
         //! at least this, microseconds (plan 5's episode label).
         uint32_t fa_episode_us{1500};
@@ -946,6 +956,7 @@ class BlockPipeline {
   private:
     HostDb& db_;
     Config cfg_;
+    CritReadGate crit_gate_;  // --crit-read-gate: the pipeline's one gate, off at width 0
     std::unique_ptr<WarmRecorder> warm_rec_;  //!< --warm-record; early: the reader threads that feed it go first
     std::unique_ptr<FillWarm> fill_warm_;     //!< --fill-warm; beside it, stopped before the store's readers go
     bool no_reuse_once_{false};  //!< set for the re-run after a failed reuse

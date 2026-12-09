@@ -398,6 +398,7 @@ void fit_reader_budget(const HostDb& db, BlockPipeline::Config& cfg) {
 BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
     : db_{db},
       cfg_{std::move(cfg)},
+      crit_gate_{cfg_.crit_read_gate},
       shared_nodes_{cfg_.shared_node_cache_bytes, cfg_.cache_policy,
                     cfg_.cache_owner_cap_pct * cfg_.shared_node_cache_bytes / 100},
       // The cap is a share of the slot table -- the only flat table it bounds
@@ -407,6 +408,11 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
                   cfg_.cache_owner_cap_pct * (cfg_.flat_cache_bytes * FlatCache::kSlotPercent / 100) /
                       100} {
     flat_cache_.set_keep_pool_fills(cfg_.pool_fill_keep);
+    if (cfg_.crit_read_gate > 0 && cfg_.log_detail) {
+        // --crit-read-gate's meter: the store device's inflight file, resolved once here.
+        crit_gate_.open_meter(cfg_.test_hooks != nullptr ? cfg_.test_hooks->crit_dev_inflight : std::string{},
+                               db_.path().string());
+    }
     // Batch mode reads its ancestors out of the window (the headers of blocks
     // the database does not hold exist only there); with the cache off, the
     // first block of the batch would rebuild the set from the database and
@@ -547,7 +553,7 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         // The readers of a block's certain keys (--p4-certain) and of its scout misses (--spec-scout): their own
         // threads, so the reads run beside execution and never on the engine thread. Four for the certain keys:
         // the speculative workers' reads are the other half of the drive's queue depth (see Config::warm_width).
-        certain_ = std::make_unique<CertainPrefetch>(db_, flat_cache_, readers);
+        certain_ = std::make_unique<CertainPrefetch>(db_, flat_cache_, readers, &crit_gate_);
     }
     if (respec_enabled(cfg_)) {
         // The re-speculation's own threads (respec.hpp): the speculative pool runs one batch at a time and its threads are
@@ -1495,10 +1501,25 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         //! --log-detail (§1.7.1): the engine class's entry samples and whether to meter at all.
         bool meas;
         uint64_t eng_wall0, eng_cpu0;
+        //! --crit-read-gate with --log-detail: the gate's counters at execute()'s start.
+        bool crit_meas;
+        CritReadGate::Meters crit0;
         ~TotalUs() {
             const auto t1 = clock::now();
             o.us.pipeline = static_cast<uint32_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+            if (crit_meas) {
+                const auto m1 = crit_gate_.meters();
+                o.us.crit_gate = crit_gate_.width();
+                o.us.crit_held = static_cast<uint32_t>(std::min<uint64_t>(m1.held - crit0.held, UINT32_MAX));
+                o.us.crit_held_us = static_cast<uint32_t>(std::min<uint64_t>(
+                    (m1.held_ns - crit0.held_ns) / 1000, UINT32_MAX));
+                o.us.crit_samples = static_cast<uint32_t>(std::min<uint64_t>(m1.samples - crit0.samples, UINT32_MAX));
+                for (unsigned k = 0; k < CritReadGate::kBuckets; ++k) {
+                    o.us.crit_inflight[k] = static_cast<uint32_t>(std::min<uint64_t>(m1.inflight[k] - crit0.inflight[k],
+                                                                           UINT32_MAX));
+                }
+            }
             // Only a block that reached its success return has a teardown to report. One
             // that fell back keeps the re-run's (it was assigned into `out`), and the
             // total here covers both runs, as it always has.
@@ -1525,7 +1546,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             exit0 = clock::now();
         }
     } total_us{out, t_sync, t_leave, faults, mf_start, mf_thread_start, rb_start, faults_closed, t_exit0, cfg_.log_detail, eng_wall0,
-               eng_cpu0};
+               eng_cpu0, cfg_.crit_read_gate > 0 && cfg_.log_detail,
+               cfg_.crit_read_gate > 0 && cfg_.log_detail ? crit_gate_.meters() : CritReadGate::Meters{}};
 
     // Step 1. The Engine API contract, not an optimisation: a payload whose
     // parent we do not have is SYNCING, which is exactly what a consensus
@@ -1595,6 +1617,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
 
         // Every value the recorder sees is as of the parent block.
         auto& backend = held->backend.emplace(db_, *w, cfg_.verify_account_trie);
+        backend.set_crit_gate(&crit_gate_, CritReadGate::Role::kEngine);  // --crit-read-gate: the serial pass's lookups
         backend.set_flat_cache(flat_reader);
         // --log-detail (§1.7.3): the serial backend's cold reads join the block's histogram
         // when the exec stretch closes (below, at the read counts).
@@ -1783,7 +1806,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                            shared_nodes_.enabled() ? &shared_nodes_ : nullptr, skip_prewarm_,
                                            held->spec_jobs, held->spec_chains, held->node_cache, held->reuse_table,
                                            held->warm_queue, held->warm_late_queue, held->respec, held->anc_set,
-                                           plan.on_overlay() ? db_.overlay() : nullptr);
+                                           plan.on_overlay() ? db_.overlay() : nullptr, &crit_gate_);
         if (cfg_.log_detail) {
             for (const auto& tx : block.transactions) {
                 if (tx.to) sp.stat_bloom.add(*tx.to);
@@ -2628,7 +2651,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                 ++mine_skipped;
                                 continue;
                             }
-                            mine += prefetch::warm_path(db_, *rt, j2.first, j2.second, nullptr, &node_cache, sp.shared);
+                            mine += [&] {
+                                const CritReadGate::ReadScope unit{&crit_gate_, CritReadGate::Role::kBackground};
+                                return prefetch::warm_path(db_, *rt, j2.first, j2.second, nullptr, &node_cache,
+                                                           sp.shared);
+                            }();
                         }
                     }
                     positions.fetch_add(mine);
@@ -3338,6 +3365,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                 [this, &h, snap = &*rt](const prefetch::PathJob& j) -> size_t {
                                     if (cfg_.test_hooks && cfg_.test_hooks->warm_class_probe_for_test)
                                         cfg_.test_hooks->warm_class_probe_for_test(j, 2);
+                                    const CritReadGate::ReadScope unit{&crit_gate_, CritReadGate::Role::kBackground};
                                     return prefetch::warm_path(db_, *snap, j.first, j.second, nullptr, &h.node_cache,
                                                               shared_nodes_.enabled() ? &shared_nodes_ : nullptr);
                                 },

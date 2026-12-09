@@ -231,11 +231,13 @@ struct SpecPass {
              std::optional<SpecChains>& chains, prefetch::NodeCache& cache, std::optional<silkworm::ReuseTable>& table,
              std::optional<prefetch::WarmQueue>& queue, std::optional<prefetch::WarmQueue>& queue_late,
              std::optional<silkworm::RespecRun>& rerun,
-             const std::shared_ptr<const AncestorSet>& ancestors, const HostDb::Overlay* overlay_p)
+             const std::shared_ptr<const AncestorSet>& ancestors, const HostDb::Overlay* overlay_p,
+             CritReadGate* crit_gate_p)
         : prewarm_launcher{launcher},
           respec_launcher{respec_thread},
           cfg{conf},
           db{db_ref},
+          crit_gate{crit_gate_p},
           pool_threads{pool},
           respec_pool{respec_threads},
           block{blk},
@@ -323,6 +325,7 @@ struct SpecPass {
     std::thread* const respec_launcher;   //!< the pipeline's thread that drives the re-speculation's pool
     const BlockPipeline::Config& cfg;
     HostDb& db;
+    CritReadGate* crit_gate;  //!< --crit-read-gate: the pipeline's gate (null off)
     ThreadPool& pool_threads;
     ThreadPool* respec_pool;  //!< null when the re-speculation is off (Config::respec)
     Block& block;

@@ -89,6 +89,7 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
                     auto rt = overlay ? db.begin_read_overlay() : db.begin_read();  // this block's snapshot: on the overlay when the block is a batch block
                     if (!rt) return;
                     DbHostBackend be{db, *rt};
+                    be.set_crit_gate(crit_gate, CritReadGate::Role::kCritical);  // --crit-read-gate: the re-speculation's lookups
                     be.set_detail(cfg.log_detail);
                     be.set_static(cfg.log_detail ? &stat_bloom : nullptr);
                     // --log-detail (§1.7.3): the task's cold-read histogram joins the block's
@@ -171,6 +172,7 @@ void SpecPass::worker(unsigned t) {
                  peak < level && !warm_peak.compare_exchange_weak(peak, level, std::memory_order_relaxed);) {
             }
             if (th && th->warm_probe_for_test) th->warm_probe_for_test(j);
+            const CritReadGate::ReadScope unit{crit_gate, CritReadGate::Role::kBackground};
             return prefetch::warm_path(db, *snap, j.first, j.second, nullptr, &node_cache, shared);
         };
     };
@@ -275,6 +277,7 @@ void SpecPass::worker(unsigned t) {
             auto rt = overlay ? db.begin_read_overlay() : db.begin_read();
             if (!rt) return;
             DbHostBackend be{db, *rt};
+            be.set_crit_gate(crit_gate, CritReadGate::Role::kCritical);  // --crit-read-gate: the race run's lookups
             be.set_detail(cfg.log_detail);
             be.set_static(cfg.log_detail ? &stat_bloom : nullptr);
             // --log-detail (§1.7.3): the worker's cold-read histogram joins the block's on
@@ -563,6 +566,9 @@ void SpecPass::worker(unsigned t) {
                     });
                     if (scouts) {
                         scout_be->set_mode(ScoutBackend::Mode::kScout);
+                        // --crit-read-gate: a scout run's reads are background even though the worker's
+                        // backend is critical (the run is discarded and run again for real).
+                        const CritReadGate::BackgroundThread scout_bg{crit_gate};
                         size_t first_dirty = run.size();
                         bool dropped = false;
                         for (size_t s = 0; s < run.size(); ++s) {
@@ -677,6 +683,7 @@ void SpecPass::chain_warm(const HostDb::Txn& txn) {
         const auto t0 = clock::now();
         chain_warm_runs.fetch_add(1, std::memory_order_relaxed);
         DbHostBackend be{db, txn};
+        be.set_crit_gate(crit_gate, CritReadGate::Role::kBackground);  // --crit-read-gate: a warm-only run's lookups
         be.set_flat_cache(flat_reader);
         std::vector<uint8_t> blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
         ::zilkworm::DirectState st{std::span<uint8_t>{blob.data(), blob.size()}};

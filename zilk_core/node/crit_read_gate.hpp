@@ -1,0 +1,190 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Critical-read gate (--crit-read-gate n): while the engine thread (the serial pass,
+// its re-speculation and the race runs it waits on) is inside a database call, the
+// background readers -- warm walks, the prefetch threads, the scout, the pool's
+// pre-execution -- hold at most `n` units in flight. A unit is one key lookup or one
+// warm walk, taken before it starts and given back after: nothing already in flight
+// is interrupted, and the engine never waits on the gate. Results are identical; the
+// gate only delays background work.
+//
+// Off (width 0) every scope costs one relaxed atomic load.
+
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <mutex>
+#include <string>
+
+namespace zilkworm::host {
+
+class CritReadGate {
+  public:
+    //! kEngine: the serial pass (its lookups also sample the device meter). kCritical:
+    //! the re-speculation's and the race runs' lookups: the engine may be waiting on them.
+    //! kBackground: the readers the gate holds.
+    enum class Role : uint8_t { kNone, kEngine, kCritical, kBackground };
+    static constexpr unsigned kBuckets = 8;  // 0, 1-2, 3-4, 5-8, 9-16, 17-32, 33-64, 65+
+
+    explicit CritReadGate(unsigned width = 0) noexcept : width_{width} {}
+    CritReadGate(const CritReadGate&) = delete;
+    CritReadGate& operator=(const CritReadGate&) = delete;
+    ~CritReadGate();
+
+    unsigned width() const noexcept { return width_.load(std::memory_order_relaxed); }
+
+    //! The store device's inflight file, resolved once: `path` when given (a test's), else
+    //! from `store_path`'s block device. Unreadable or not Linux: nothing is sampled.
+    void open_meter(const std::string& path, const std::string& store_path) noexcept;
+
+    struct Meters {
+        uint64_t held{0};     //!< background units that had to wait
+        uint64_t held_ns{0};  //!< their summed wait
+        uint64_t samples{0};  //!< engine lookups that sampled the device
+        std::array<uint64_t, kBuckets> inflight{};  //!< the samples' reads in flight, by bucket
+    };
+    Meters meters() const noexcept {
+        Meters m;
+        m.held = held_.load(std::memory_order_relaxed);
+        m.held_ns = held_ns_.load(std::memory_order_relaxed);
+        m.samples = samples_.load(std::memory_order_relaxed);
+        for (unsigned k = 0; k < kBuckets; ++k) m.inflight[k] = inflight_h_[k].load(std::memory_order_relaxed);
+        return m;
+    }
+
+    //! Test: the next inflight reading (-1: read the device file).
+    void set_inflight_for_test(int v) noexcept { test_inflight_.store(v, std::memory_order_relaxed); }
+    unsigned critical_count() const noexcept { return critical_.load(std::memory_order_relaxed); }
+    unsigned inflight_count() const noexcept { return inflight_.load(std::memory_order_relaxed); }
+
+    //! One database call or warm walk. The constructor may wait (a background unit while the
+    //! critical readers are inside a call and `width` units are out); the destructor gives
+    //! the place back. Inert with the gate off.
+    class ReadScope {
+      public:
+        ReadScope() noexcept {}
+        ReadScope(CritReadGate* g, Role role) noexcept { acquire_(g, role); }
+        ~ReadScope() { release_(); }
+        ReadScope(const ReadScope&) = delete;
+        ReadScope& operator=(const ReadScope&) = delete;
+
+      private:
+        void acquire_(CritReadGate* g, Role role) noexcept {
+            if (g == nullptr) return;
+            const unsigned n = g->width_.load(std::memory_order_relaxed);
+            if (n == 0 || role == Role::kNone) return;
+            gate_ = g;
+            if (role == Role::kBackground || t_background) {
+                g->enter_background_(n);
+                counted_ = true;
+                return;
+            }
+            g->critical_.fetch_add(1, std::memory_order_relaxed);
+            critical_ = true;
+            if (role == Role::kEngine) g->sample_();
+        }
+        void release_() noexcept {
+            if (gate_ == nullptr) return;
+            if (counted_) {
+                gate_->leave_background_();
+            } else if (critical_ && gate_->critical_.fetch_sub(1, std::memory_order_relaxed) == 1) {
+                gate_->wake_all_();
+            }
+        }
+        CritReadGate* gate_{nullptr};
+        bool counted_{false};
+        bool critical_{false};
+    };
+
+    //! A thread that runs background reads even where its backend is critical (a scout run).
+    class BackgroundThread {
+      public:
+        explicit BackgroundThread(CritReadGate* g) noexcept : prev_{t_background} {
+            if (g != nullptr && g->width_.load(std::memory_order_relaxed) != 0) t_background = true;
+        }
+        ~BackgroundThread() { t_background = prev_; }
+        BackgroundThread(const BackgroundThread&) = delete;
+        BackgroundThread& operator=(const BackgroundThread&) = delete;
+
+      private:
+        bool prev_;
+    };
+
+  private:
+    static uint64_t now_ns_() noexcept {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
+
+    void enter_background_(unsigned n) noexcept {
+        if (critical_.load(std::memory_order_relaxed) == 0) {
+            inflight_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        uint64_t t0 = 0;
+        try {
+            std::unique_lock lk{mu_};
+            while (critical_.load(std::memory_order_relaxed) != 0 &&
+                   inflight_.load(std::memory_order_relaxed) >= n) {
+                if (t0 == 0) t0 = now_ns_();
+                cv_.wait(lk);
+            }
+            inflight_.fetch_add(1, std::memory_order_relaxed);
+        } catch (...) {
+            // A lock that cannot be taken must not fail the read: run it ungated.
+            inflight_.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (t0 != 0) {
+            held_.fetch_add(1, std::memory_order_relaxed);
+            held_ns_.fetch_add(now_ns_() - t0, std::memory_order_relaxed);
+        }
+    }
+
+    void leave_background_() noexcept {
+        const unsigned before = inflight_.fetch_sub(1, std::memory_order_relaxed);
+        // A place given back under an active critical read may let a waiter start. The lock keeps
+        // the notify from racing a waiter's predicate check (a lost wakeup would stall warming).
+        if (before <= width_.load(std::memory_order_relaxed) && critical_.load(std::memory_order_relaxed) != 0) {
+            try {
+                std::lock_guard lk{mu_};
+                cv_.notify_all();
+            } catch (...) {
+            }
+        }
+    }
+
+    void wake_all_() noexcept {
+        try {
+            std::lock_guard lk{mu_};
+            cv_.notify_all();
+        } catch (...) {
+        }
+    }
+
+    //! At most one in sixteen engine lookups reads the device's inflight file.
+    void sample_() noexcept;
+    static unsigned bucket_(unsigned v) noexcept {
+        return v == 0 ? 0 : v <= 2 ? 1 : v <= 4 ? 2 : v <= 8 ? 3 : v <= 16 ? 4 : v <= 32 ? 5 : v <= 64 ? 6 : 7;
+    }
+
+    inline static thread_local bool t_background{false};
+
+    std::atomic<unsigned> width_;
+    std::atomic<unsigned> critical_{0};
+    std::atomic<unsigned> inflight_{0};
+    std::atomic<uint64_t> held_{0}, held_ns_{0};
+    std::atomic<uint32_t> sample_n_{0};
+    std::atomic<uint64_t> samples_{0};
+    std::atomic<uint64_t> inflight_h_[kBuckets]{};
+    std::atomic<int> test_inflight_{-1};
+    int meter_fd_{-1};
+    std::mutex mu_;
+    std::condition_variable cv_;
+};
+
+}  // namespace zilkworm::host
