@@ -434,3 +434,5 @@ std::shared_ptr<AbsenceFilter> AbsenceFilter::open_for_unwind(const HostDb& db, 
     if (!keep) std::filesystem::remove(file, ec);
     return nullptr;
 }
+
+}  // namespace zilkworm::host
