@@ -196,5 +196,3 @@ TEST_CASE("slice-mode: a block that starts in a slice runs the slice's read poli
         CHECK(line.find("\"slice_width\":") == std::string::npos);
     }
 }
-
-}  // namespace
