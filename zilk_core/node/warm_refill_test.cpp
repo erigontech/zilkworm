@@ -157,20 +157,22 @@ TEST_CASE("warmrefill queue: codes first, then score 16, then score 2; a held ke
     WarmRefill refill{*db, fc, refill_cfg(dir.path, {})};
     refill.start(false);
     const auto& q = refill.queue_for_test();
-    CHECK(q.size() == 5);
+    CHECK(q.size() == 6);
     CHECK(q[0].key == WarmKey::code(word(8)));   // codes, by score
     CHECK(q[1].key == WarmKey::code(word(9)));
     CHECK(q[2].key == WarmKey::account(addr(1)));  // score >= 16, by score
     CHECK(q[3].key == WarmKey::slot(addr(1), word(2)));
-    CHECK(q[4].key == WarmKey::account(addr(2)));  // 2 <= score < 16; account 3 (1) is out
+    CHECK(q[4].key == WarmKey::account(addr(2)));  // 2 <= score < 16
+    CHECK(q[5].key == WarmKey::account(addr(3)));  // the single-read tail (score 1)
     const auto bounds = refill.bounds_for_test();
     CHECK(bounds[1] == 2);  // codes
     CHECK(bounds[2] == 4);  // score >= 16
     CHECK(bounds[3] == 5);  // score >= 2
-    CHECK(bounds[4] == 5);  // no dump
+    CHECK(bounds[4] == 5);  // no stale dump
+    CHECK(bounds[5] == 6);  // tail
 
-    CHECK(refill.refill_some(SIZE_MAX) == 5);
-    CHECK(refill.reads() == 4);   // account 1 held; the other four read
+    CHECK(refill.refill_some(SIZE_MAX) == 6);
+    CHECK(refill.reads() == 5);   // account 1 held; the other five read
     CHECK(refill.held() == 1);
     CHECK(fc.holds_account(addr(2)));
     CHECK(fc.holds_slot(addr(1), word(2)));
@@ -186,6 +188,8 @@ TEST_CASE("warmrefill queue: codes first, then score 16, then score 2; a held ke
     CHECK(tiers[2].keys == 1);
     CHECK(tiers[3].keys == 0);
     CHECK(tiers[3].stop == "empty");
+    CHECK(tiers[4].keys == 1);  // the tail
+    CHECK(tiers[4].reads == 1);
 }
 
 TEST_CASE("warmrefill a record at H and a dump at H never put a stale value in the cache at H+1",

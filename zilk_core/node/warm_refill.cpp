@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <numeric>
+#include <utility>
 
 #ifdef __linux__
 #include <pthread.h>
@@ -16,7 +18,7 @@
 #include <unistd.h>
 #endif
 
-#include <zilk_core/node/cache_persist.hpp>  // read_flat_keys
+#include <zilk_core/node/cache_persist.hpp>  // flat_dump_header, read_flat_keys
 #include <zilk_core/node/db_trace.hpp>       // json_escape
 #include <zilk_core/print.hpp>               // sys_println
 
@@ -29,11 +31,17 @@ int64_t ns_now() noexcept {
                std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+//! What the queue's two copies cost per key at its peak: a read row and its queue entry (the build
+//! budget divides the headroom by this).
+constexpr uint64_t kKeyCharge = sizeof(std::pair<WarmNote, float>) + sizeof(WarmNote) +
+                                 sizeof(cache_persist::FlatKeyRow);
+
 }  // namespace
 
 WarmRefill::WarmRefill(HostDb& db, FlatCache& cache, Config cfg, const std::atomic<bool>* busy,
                      const std::atomic<bool>* yield)
-    : db_{db}, cache_{cache}, cfg_{std::move(cfg)}, busy_{busy}, yield_{yield} {
+    : db_{db}, cache_{cache}, cfg_{std::move(cfg)}, busy_{busy}, yield_{yield},
+      pacer_{cfg_.pressure_pages_per_s} {
     tiers_.resize(kTiers);
 }
 
@@ -48,11 +56,20 @@ bool WarmRefill::build_() {
     const Meta meta = db_.get_meta(*rt);
     rt->abort();
 
-    // The record's ranked rows, split into the three tiers: every code, then the non-code rows by
-    // score. The file is score-desc, so each tier keeps its rank.
-    std::vector<WarmNote> codes, score16, score2;
+    // The build's own memory is bounded first: the headroom less a reserve for the process,
+    // and a hard cap. Both lists are the hottest/representative prefix when they do not fit.
+    uint64_t allow = cfg_.max_build_keys;
+    const uint64_t hr = headroom_();
+    if (hr != kUnknownHeadroom) {
+        const uint64_t budget = hr > kBuildReserve ? hr - kBuildReserve : 0;
+        allow = std::min<uint64_t>(allow, budget / kKeyCharge);
+    }
+
+    // The record's ranked rows: every code, then the non-code rows by score, then its single-read tail.
+    std::vector<WarmNote> codes, score16, score2, tail;
     std::string record_why;
-    const WarmRecordFile rec = read_warm_record(cfg_.record_dir / "keys.wrec", meta.head);
+    const WarmRecordFile rec = read_warm_record(cfg_.record_dir / "keys.wrec", meta.head,
+                                               static_cast<size_t>(allow));
     if (rec.ok) {
         for (const auto& [w, score] : rec.rows) {
             if (w.key.kind == WarmKey::kCode) {
@@ -61,6 +78,8 @@ bool WarmRefill::build_() {
                 score16.push_back(w);
             } else if (score >= 2.0f) {
                 score2.push_back(w);
+            } else {
+                tail.push_back(w);
             }
         }
     } else {
@@ -68,32 +87,34 @@ bool WarmRefill::build_() {
     }
 
     // The flat dump of another head: keys only, after the record's. A dump of exactly this head
-    // was loaded (startup's fast path): its keys are held, and the header alone tells us, so
-    // a clean restart does not walk the file.
+    // that loaded has its keys held (skip-if-held): the header alone tells us, no walk of the file.
+    // If that load failed, the dump still names real keys of this head and is walked.
     std::vector<cache_persist::FlatKeyRow> dump;
     std::string dump_why = "off";
-    bool dump_stale = false;
+    bool dump_used = false;
     if (!cfg_.dump_dir.empty()) {
         const cache_persist::FlatKeys header = cache_persist::flat_dump_header(cfg_.dump_dir);
         if (!header.ok) {
             dump_why = header.why;
         } else if (header.head == meta.head && header.head_hash == meta.head_hash &&
-                   header.state_root == meta.state_root) {
+                   header.state_root == meta.state_root && cfg_.dump_loaded) {
             dump_why = "this head: loaded";
         } else {
-            const cache_persist::FlatKeys d = cache_persist::read_flat_keys(cfg_.dump_dir, dump);
+            const uint64_t left = allow > rec.rows.size() ? allow - rec.rows.size() : 0;
+            const cache_persist::FlatKeys d = cache_persist::read_flat_keys(cfg_.dump_dir, dump, left);
             if (!d.ok) {
                 dump_why = d.why;
             } else {
-                dump_stale = true;
-                dump_why = "head " + std::to_string(d.head);
+                dump_used = true;
+                dump_why = "head " + std::to_string(d.head) + (d.truncated ? " (prefix)" : "");
             }
         }
     }
 
     bounds_.assign(kTiers + 1, 0);
     queue_.clear();
-    queue_.reserve(codes.size() + score16.size() + score2.size() + (dump_stale ? dump.size() : 0));
+    queue_.reserve(codes.size() + score16.size() + score2.size() + (dump_used ? dump.size() : 0) +
+                   tail.size());
     const auto append = [this](const std::vector<WarmNote>& v) {
         queue_.insert(queue_.end(), v.begin(), v.end());
     };
@@ -103,8 +124,19 @@ bool WarmRefill::build_() {
     bounds_[2] = queue_.size();
     append(score2);
     bounds_[3] = queue_.size();
-    if (dump_stale) {
-        for (const auto& r : dump) {
+    if (dump_used && !dump.empty()) {
+        // dump_flat walks the cache table by table and shard by shard, so its file order groups the
+        // kinds. A stride over the rows makes the tier's early prefix a sample of all of them: the
+        // stop rule judges a prefix, and it must stand for the tier.
+        const size_t dn = dump.size();
+        size_t step = 1;
+        if (dn > 1) {
+            step = 7919 % dn;
+            if (step == 0) step = 1;
+            while (std::gcd(step, dn) != 1) ++step;
+        }
+        for (size_t k = 0; k < dn; ++k) {
+            const auto& r = dump[(k * step) % dn];
             if (r.kind == 0) {
                 queue_.push_back(WarmNote{WarmKey::account(r.addr), 0});
             } else if (r.kind == 1) {
@@ -114,6 +146,8 @@ bool WarmRefill::build_() {
             }
         }
     }
+    bounds_[4] = queue_.size();
+    append(tail);
     bounds_[kTiers] = queue_.size();
     for (size_t t = 0; t < kTiers; ++t) tiers_[t].keys = bounds_[t + 1] - bounds_[t];
 
@@ -122,8 +156,11 @@ bool WarmRefill::build_() {
                 ",\"score16\":" + std::to_string(tiers_[1].keys) +
                 ",\"score2\":" + std::to_string(tiers_[2].keys) +
                 ",\"dump\":" + std::to_string(tiers_[3].keys) +
+                ",\"tail\":" + std::to_string(tiers_[4].keys) +
                 ",\"head\":" + std::to_string(meta.head) +
+                ",\"build_cap\":" + std::to_string(allow) +
                 ",\"record\":\"" + dbtrace::json_escape(rec.ok ? std::string{"ok"} : record_why) +
+                (rec.ok && rec.truncated ? " (prefix)" : "") +
                 "\",\"dump_state\":\"" + dbtrace::json_escape(dump_why) + "\"}");
     return !queue_.empty();
 }
@@ -160,7 +197,7 @@ size_t WarmRefill::tier_of_(size_t rank) const noexcept {
 }
 
 const char* WarmRefill::tier_name_(size_t tier) const noexcept {
-    static const char* const kNames[kTiers] = {"codes", "score16", "score2", "dump"};
+    static const char* const kNames[kTiers] = {"codes", "score16", "score2", "dump", "tail"};
     return tier < kTiers ? kNames[tier] : "?";
 }
 
@@ -180,14 +217,14 @@ const char* WarmRefill::stop_name_(Stop s, uint64_t keys) const noexcept {
     return keys == 0 ? "empty" : "done";
 }
 
-std::optional<std::pair<size_t, size_t>> WarmRefill::claim_chunk_() {
+std::optional<std::pair<size_t, size_t>> WarmRefill::claim_chunk_(size_t max_chunk) {
     const size_t n = queue_.size();
     for (;;) {
         size_t c = claim_.load(std::memory_order_relaxed);
         if (c >= n) return std::nullopt;
         const size_t tier = tier_of_(c);
         // A chunk never crosses a tier's end: the tiers' meters and stops are per tier.
-        const size_t end = std::min({c + kChunk, n, bounds_[tier + 1]});
+        const size_t end = std::min({c + std::max<size_t>(1, max_chunk), n, bounds_[tier + 1]});
         if (end <= c) {
             return std::nullopt;  // a zero-length tier can only be at c, and tier_of_ skipped it
         }
@@ -195,7 +232,6 @@ std::optional<std::pair<size_t, size_t>> WarmRefill::claim_chunk_() {
             std::lock_guard lk{st_mu_};
             TierState& s = tiers_[tier];
             if (s.t0_ns == 0) s.t0_ns = ns_now();
-            if (s.h0 == kNoHeight) s.h0 = height_.load(std::memory_order_relaxed);
             return std::pair<size_t, size_t>{c, end};
         }
     }
@@ -220,18 +256,32 @@ void WarmRefill::maybe_stop_tier_(size_t tier) {
     if (stop_.load(std::memory_order_relaxed)) return;
     const unsigned t1 = static_cast<unsigned>(tier + 1);
     const uint64_t landed = cache_.refill_landed(t1);
-    if (landed < cfg_.tier_min_keys) return;
-    uint64_t h0 = kNoHeight;
+    const uint64_t hits = cache_.refill_hits(t1);
+    const uint64_t h = height_.load(std::memory_order_relaxed);
+    bool judge = false;
+    uint64_t base = 0, d_hits = 0;
     {
         std::lock_guard lk{st_mu_};
-        if (tiers_[tier].closed) return;
-        h0 = tiers_[tier].h0;
+        TierState& s = tiers_[tier];
+        if (s.closed) return;
+        if (s.h_eval == kNoHeight) {  // the first sample opens the window
+            s.h_eval = h;
+            s.landed_seen = landed;
+            s.hits_seen = hits;
+            return;
+        }
+        if (h < s.h_eval + cfg_.stop_window_blocks) return;
+        // The keys that had the whole window to be read, and the block reads among them.
+        base = s.landed_seen;
+        d_hits = hits - s.hits_seen;
+        s.h_eval = h;
+        s.landed_seen = landed;
+        s.hits_seen = hits;
+        judge = base >= cfg_.tier_min_keys;
     }
-    const uint64_t h = height_.load(std::memory_order_relaxed);
-    if (h0 == kNoHeight || h <= h0) return;  // no block has run since the tier began: no verdict yet
-    const uint64_t hits = cache_.refill_hits(t1);
-    if (100.0 * static_cast<double>(hits) >= cfg_.tier_min_hit_pct * static_cast<double>(landed)) return;
-    stop_tier_(tier, Stop::kHitRate);
+    if (judge && 100.0 * static_cast<double>(d_hits) < cfg_.tier_min_hit_pct * static_cast<double>(base)) {
+        stop_tier_(tier, Stop::kHitRate);
+    }
 }
 
 void WarmRefill::stop_tier_(size_t tier, Stop reason) {
@@ -279,7 +329,7 @@ void WarmRefill::maybe_close_tier_(size_t tier, bool force) {
 
 void WarmRefill::maybe_finish_() {
     for (size_t t = 0; t < kTiers; ++t) {
-        if (tiers_[t].keys == 0) maybe_close_tier_(t);  // reads no locks but st_mu_: cheap idempotent close
+        if (tiers_[t].keys == 0) maybe_close_tier_(t);  // empty tiers close at once; idempotent
     }
     {
         std::lock_guard lk{st_mu_};
@@ -325,6 +375,11 @@ std::vector<WarmRefill::Tier> WarmRefill::tiers() const {
     return out;
 }
 
+uint64_t WarmRefill::now_ms_() const noexcept {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
 bool WarmRefill::gate_() {
     for (;;) {
         if (stop_.load(std::memory_order_relaxed)) return false;
@@ -332,14 +387,53 @@ bool WarmRefill::gate_() {
             sleep_ms_(2);
             continue;
         }
-        const uint64_t hr = headroom_();
-        if (hr == kUnknownHeadroom || hr >= cfg_.headroom_bytes) return true;
-        // Within the headroom of memory.max: wait. The cache's own growth (the fills) is what
-        // the cap sees, so a pause here is the throttle the design asks for.
+        if (cache_.epoch() == 0) {  // nothing is served: a reorg/apply_in_diff is in flight
+            sleep_ms_(50);
+            continue;
+        }
+        CgroupSample s;
+        bool have = false;
+        try {
+            s = cfg_.cgroup ? cfg_.cgroup() : read_cgroup_counters();
+            have = true;
+        } catch (...) {
+        }
+        AbsentPacer::Act act = AbsentPacer::Act::kRun;
+        act = have ? pacer_.update(s.ok, s.pgsteal, s.workingset_refault_file, now_ms_())
+                     : pacer_.update(false, 0, 0, now_ms_());
+        // The brief's level rule on top of the reclaim counters: inside the headroom is pressure too.
+        bool low = false;
+        if (have && s.ok && s.max_b != 0 && s.max_b != UINT64_MAX && s.cur_b != 0) {
+            const uint64_t hr = s.max_b > s.cur_b ? s.max_b - s.cur_b : 0;
+            low = hr < cfg_.headroom_bytes;
+        }
+        if (low) {
+            if (hr_pause_since_ms_ == 0) hr_pause_since_ms_ = now_ms_();
+            if (now_ms_() - hr_pause_since_ms_ >= AbsentPacer::kMaxPauseMs) {
+                act = AbsentPacer::Act::kSlow;
+            } else if (act == AbsentPacer::Act::kRun) {
+                act = AbsentPacer::Act::kPause;
+            }
+        } else {
+            hr_pause_since_ms_ = 0;
+        }
+        if (act == AbsentPacer::Act::kRun) {
+            trickle_ = false;
+            return true;
+        }
         const int64_t t0 = ns_now();
-        sleep_ms_(kPollMs);
+        if (act == AbsentPacer::Act::kPause) {
+            sleep_ms_(kPollMs);
+            throttled_ms_.fetch_add(static_cast<uint64_t>(std::max<int64_t>(0, (ns_now() - t0) / 1000000)),
+                                    std::memory_order_relaxed);
+            continue;
+        }
+        // kSlow: one short chunk per step, the design's <= 4,000 pages a block.
+        trickle_ = true;
+        sleep_ms_(static_cast<uint32_t>(AbsentPacer::kSlowStepMs));
         throttled_ms_.fetch_add(static_cast<uint64_t>(std::max<int64_t>(0, (ns_now() - t0) / 1000000)),
                                 std::memory_order_relaxed);
+        return true;
     }
 }
 
@@ -379,7 +473,8 @@ size_t WarmRefill::refill_some(size_t max_keys) {
     size_t did = 0;
     while (did < max_keys && !stop_.load(std::memory_order_relaxed)) {
         if (!gate_()) break;
-        const auto chunk = claim_chunk_();
+        const bool trickle = std::exchange(trickle_, false);
+        const auto chunk = claim_chunk_(trickle ? std::max<size_t>(1, cfg_.trickle_keys) : kChunk);
         if (!chunk) {
             maybe_finish_();
             break;
@@ -388,6 +483,7 @@ size_t WarmRefill::refill_some(size_t max_keys) {
         const size_t tier = tier_of_(c);
         uint64_t reads = 0, held = 0;
         size_t processed = 0;
+        size_t retry_from = end;
         std::optional<HostDb::Txn> txn;
         FlatCache::Reader reader;
         const auto open = [&] {
@@ -403,13 +499,26 @@ size_t WarmRefill::refill_some(size_t max_keys) {
         if (!open()) {
             fatal = true;
         } else {
-            for (size_t i = c; i < end && !stop_.load(std::memory_order_relaxed); ++i) {
+            for (size_t i = c; i < end;) {
+                if (stop_.load(std::memory_order_relaxed)) {
+                    retry_from = i;
+                    break;
+                }
+                if (reader.epoch() != cache_.epoch()) {  // the world moved: this txn's fills would drop
+                    txn.reset();
+                    retry_from = i;
+                    break;
+                }
                 if (busy_now_()) {
                     txn.reset();  // pins nothing while the payload commits
                     while (busy_now_() && !stop_.load(std::memory_order_relaxed)) sleep_ms_(2);
-                    if (stop_.load(std::memory_order_relaxed)) break;
+                    if (stop_.load(std::memory_order_relaxed) || cache_.epoch() == 0) {
+                        retry_from = i;
+                        break;
+                    }
                     if (!open()) {
                         fatal = true;
+                        retry_from = i;
                         break;
                     }
                 }
@@ -430,6 +539,7 @@ size_t WarmRefill::refill_some(size_t max_keys) {
                         break;
                 }
                 ++processed;
+                ++i;
                 if (is_held) {
                     ++held;
                     continue;
@@ -456,6 +566,10 @@ size_t WarmRefill::refill_some(size_t max_keys) {
                 } catch (...) {
                 }
                 ++reads;
+                if (reader.epoch() != cache_.epoch()) {  // this key's fill may have dropped: read it again
+                    retry_from = i - 1;
+                    break;
+                }
             }
         }
         if (fatal) {
@@ -464,6 +578,10 @@ size_t WarmRefill::refill_some(size_t max_keys) {
                 if (tiers_[tier].stop == Stop::kDone) tiers_[tier].stop = Stop::kNoTxn;
             }
             stop_.store(true);  // no read transaction now: none for the next key either
+        } else if (retry_from < end) {
+            // Give the unread rest back while nobody claimed past it; a lost tail is at most one chunk.
+            size_t expect = end;
+            (void)claim_.compare_exchange_weak(expect, retry_from);
         }
         did += processed;
         if (processed > 0) after_chunk_(tier, processed, reads, held);

@@ -37,8 +37,9 @@ namespace zilkworm::host {
 namespace flat_cache_detail {
 
 constexpr size_t kShards = 64;
-//! Warm-refill tiers (flat_cache.hpp Reader's set_refill_tier): codes, score 16, score 2, stale dump.
-constexpr size_t kRefillTiers = 4;
+//! Warm-refill tiers (flat_cache.hpp Reader's set_refill_tier): codes, score 16, score 2, a stale
+//! dump, then the record's single-read tail.
+constexpr size_t kRefillTiers = 5;
 
 //! std::hash<std::string_view>, which mixes every byte into every bit: the
 //! shard is the hash modulo 64, and a slot key whose only varying byte is its
@@ -156,8 +157,8 @@ class ClockMap {
         std::unordered_map<uint64_t, size_t> owner_bytes;
         uint64_t hits{0}, misses{0}, fills{0}, overwrites{0}, evictions{0}, owner_evictions{0};
         uint64_t pool_hits{0};      //!< block-reader hits on an entry a pool round filled
-        uint64_t refill_hits[5]{};  //!< block-reader hits on an entry a refill filled, by tier
-        uint64_t refill_landed[5]{};  //!< refill fills that went in, by tier
+        uint64_t refill_hits[6]{};  //!< block-reader hits on an entry a refill filled, by tier
+        uint64_t refill_landed[6]{};  //!< refill fills that went in, by tier
         uint64_t fill_out[3][5]{};  //!< [source][FillOut], under `mu`
     };
 
@@ -643,8 +644,8 @@ class FlatCache {
     enum class Kind : uint8_t { kAccount, kSlot, kCode };
     enum class Hit : uint8_t { kMiss, kAbsent, kPresent };
     //! Who a Reader reads for: the block's execution, the txpool's pre-execution rounds, or the warm
-    //! refill (--warm-refill). A refill Reader also names its tier, so a block read of what it filled
-    //! is counted for that tier.
+    //! refill (--warm-refill). A refill Reader also names its tier (1..kRefillTiers), so a block read
+    //! of what it filled is counted for that tier.
     enum class Src : uint8_t { kBlock, kPool, kRefill };
     static constexpr size_t kTiers = flat_cache_detail::kRefillTiers;
     //! What became of a fill: in; dropped (epoch moved or none); in although the epoch moved (keep on, key not
@@ -666,8 +667,8 @@ class FlatCache {
         //! the refill's fills and the block reads that found them, by tier.
         uint64_t fill_out[3][3][5]{};
         uint64_t pool_hits[3]{};
-        uint64_t refill_hits[5]{};
-        uint64_t refill_landed[5]{};
+        uint64_t refill_hits[6]{};
+        uint64_t refill_landed[6]{};
         uint64_t fill(Src s, Kind k, FillOut o) const noexcept {
             return fill_out[static_cast<size_t>(s)][static_cast<size_t>(k)][static_cast<size_t>(o)];
         }
@@ -926,6 +927,9 @@ class FlatCache {
       public:
         Reader() = default;
         bool active() const noexcept { return epoch_ != 0; }
+        //! The cache epoch this reader was taken at: compare with FlatCache::epoch() to see whether
+        //! its fills are still served (a reorg/apply between the two drops them).
+        uint64_t epoch() const noexcept { return epoch_; }
         //! `out` is set only for kPresent. kMiss: ask mdbx, then fill.
         Hit account(const evmc::address& a, AccountRow& out) const noexcept {
             return active() ? cache_->lookup_account(epoch_, src_, a, out) : Hit::kMiss;
