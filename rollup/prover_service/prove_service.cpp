@@ -1191,6 +1191,8 @@ Result<Outcome> Service::run_airbender_range(const Job& j, std::optional<int> gp
         if (!unhex(str("publicValuesKeccak"), want) || want.size() != 32 || std::memcmp(want.data(), h.bytes, 32) != 0)
             return fail("airbender publicValuesKeccak is not the keccak256 of publicValues");
     }
+    if (!batch && lower(str("publicInput")) != lower(str("publicValuesKeccak")))
+        return fail("airbender proof's public input is not the keccak256 of its publicValues");
     const fs::path src = it->second->out_dir() / j.id;
     std::error_code ec;
     fs::create_directories(d / "out", ec);
@@ -1244,7 +1246,7 @@ Result<Outcome> Service::run_airbender_range(const Job& j, std::optional<int> gp
     if (second) {
         m["aggregated"] = true;
         m["prev"] = j.inputs.front();
-        for (const char* k : {"mid", "batchBlocks", "batchPublicValues", "batchPublicValuesKeccak", "batchProveMs"})
+        for (const char* k : {"batchBlocks", "batchPublicValues", "batchPublicValuesKeccak", "batchProveMs"})
             m[k] = e.value(k, json(nullptr));
     }
     if (auto w = write_atomic(d / "out" / "program.json", m.dump(2) + "\n"); !w) return std::unexpected(w.error());

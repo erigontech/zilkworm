@@ -238,8 +238,8 @@ mod session {
             self.prover.prove_program_words(&range, target, layers, self.batch_id, words)
         }
 
-        fn aggregate(&mut self, parts: &[ProofArtifact]) -> Result<ProofArtifact, String> {
-            self.prover.aggregate(parts)
+        fn aggregate(&mut self, parts: &[ProofArtifact], frames: &[[u32; crate::batches::FRAME_WORDS]]) -> Result<ProofArtifact, String> {
+            self.prover.aggregate(parts, frames)
         }
     }
 }
@@ -265,7 +265,7 @@ mod session {
             Err("unpatched build".to_string())
         }
 
-        fn aggregate(&mut self, _: &[ProofArtifact]) -> Result<ProofArtifact, String> {
+        fn aggregate(&mut self, _: &[ProofArtifact], _: &[[u32; crate::batches::FRAME_WORDS]]) -> Result<ProofArtifact, String> {
             Err("unpatched build".to_string())
         }
     }

@@ -991,8 +991,7 @@ class Loop:
         nr = self.create("AirbenderNullRegistry")
         wv = self.create("GkrWhirVerifier", ethtx.hexb(self.cast("abi-encode", "constructor(address,address,bytes32,uint32)", nr, sd,
                                                                  sd_hash, str(manifest["final_pc"]))))
-        kind = "AirbenderBatchAdapter" if self.a.airbender_batch_blocks else "AirbenderVerifierAdapter"
-        aa = self.create(kind, ethtx.hexb(self.cast("abi-encode", "constructor(address)", wv)))
+        aa = self.create("AirbenderVerifierAdapter", ethtx.hexb(self.cast("abi-encode", "constructor(address)", wv)))
         root = self.cast("codehash", wv, "--rpc-url", self.a.anvil_rpc).lower()
         ps = bytes32_str(self.cast("call", aa, "proofSystem()(bytes32)", "--rpc-url", self.a.anvil_rpc))
         self.ab_stack = {"setupData": sd, "registry": nr, "wrapVerifier": wv, "adapter": aa, "rootC": root, "proofSystem": ps}

@@ -193,48 +193,57 @@ Measured over 31 minutes on two 48 GB cards, 35 ranges of 10 blocks, all settled
 
 Ranges held 339M to 585M cycles. The only jump in the window was a planned prove server restart. Ten-block ranges keep up with the chain, so 20-block ranges were not needed; the loop allows them (`--range-size 20`).
 
-## The Airbender leg proves two 5-block batches and aggregates them
+## The Airbender leg joins two 5-block batches inside the proof
 
-With `--airbender-batch-blocks 5` the Airbender leg proves blocks N+1..N+5 while N+6..N+10 arrive, proves N+6..N+10 after the tenth block, aggregates the two batch proofs and wraps once for L1. The aggregation is zksync-airbender PR #586 (closed upstream as application level, head 4e8ed3ab), rebased onto 7c1e269 and shipped as `prover/prover_airbender/patches/airbender_aggregation.patch` with its two rebuilt aggregation guest ELFs.
+With `--airbender-batch-blocks 5` the Airbender leg proves blocks N+1..N+5 while N+6..N+10 arrive, proves N+6..N+10 after the tenth block, joins the two batch proofs in an aggregation program and wraps once for L1. The wrapped proof makes the statement a single proof of the whole range makes, as ZisK's fold does, so the leg uses the plain `AirbenderVerifierAdapter`. The aggregation program is zksync-airbender PR #586 (closed upstream as application level, head 4e8ed3ab) rebased onto 7c1e269, `prover/prover_airbender/patches/airbender_aggregation.patch`, with our frame join on top, `patches/airbender_frame_join.patch`.
 
 | Part | Design |
 |---|---|
-| Batch proof | The rollup guest program over 5 blocks, proved to the final unified recursion layer (`POST /v1/program?prover=airbender&stage=batch`); output `di = keccak256(frame i)` |
-| Second batch | `&after=<batch job>`: proved to the same layer, aggregated with the batch, then compression and the L1 wrap |
-| Aggregation guest | Verifies 2 to 1024 unified proofs whose recursion chains are in this program's accepted set and outputs `keccak256(d1 \|\| d2)`; the aux input is one chain hash per program |
-| Combiner check | `contracts/src/AirbenderBatchAdapter.sol`: `proof = mid \|\| wrap calldata`, mid the 72-byte triple (number, hash, state root) where batch 1 ends; frame 1 is the range frame with terminal = mid, frame 2 the range frame with anchor = mid; requires public input `keccak256(keccak256(f1) \|\| keccak256(f2))` and the pinned aux |
-| Rejected | Non-contiguous batches (no shared mid), swapped order (other digest), one or three batches (64-byte preimage), another program (chain set and aux), a single range proof (other aux) |
-| L1 interface | `GnosisRangeVerifierMulti` and `IZkProgramVerifier` unchanged; the leg's verifier is the batch adapter and its `programVK` the aggregated key |
-| Host checks | The prover refuses to aggregate batches whose frames do not meet, and checks both batch outputs, the wrap's inputs and the claim's batch list; the prove server fails a result whose `publicValues` is not 256 bytes or not the committed keccak |
+| Batch proof | The rollup guest program over 5 blocks, proved to the final unified recursion layer (`POST /v1/program?prover=airbender&stage=batch`); output `keccak256(frame)` |
+| Second batch | `&after=<batch job>`: proved to the same layer, joined with the batch, then compression and the L1 wrap |
+| Aggregation input | Private ND stream: proof count, the program's accepted chain set, then per batch its unified proof and its 256-byte frame (64 words) |
+| Aggregation checks | Exactly 2 proofs; each recursion chain in the accepted set (the rollup guest program's 0, 1 and 2+ unrolled-layer chains); `keccak256(frame i)` equals proof i's output; frame 1 schema GNV1; schema and chain id equal; batch 1's terminal triple equals batch 2's anchor triple; slots 39..63 zero in both |
+| Aggregation output | x10..x17 `keccak256(range frame)` (batch 1's anchor, batch 2's terminal); x18..x25 after the wrap: one chain hash per guest program, whatever the range size or each batch's recursion depth |
+| L1 | `AirbenderVerifierAdapter` (key from the Multi's leg, so the deployed adapter is reused), proof bytes are the wrap calldata; `GnosisRangeVerifierMulti` and `IZkProgramVerifier` unchanged |
+| Host checks | The prover joins the frames before proving and the pipeline checks each frame's keccak against its batch output; after the wrap it checks public input `keccak256(range frame)`, the aux input and the claim's batches and frames; the prove server fails an Airbender range result whose public input is not the keccak of its `publicValues` |
 | Range alignment | `--range-align 10`: every anchor and terminal is a multiple of 10; the blocks before the first aligned anchor are recorded as skipped with reason `range alignment` |
-| Retired | The per-block Airbender feed and shared resident; the box runs `prove-range-dir` only |
+| Retired | `AirbenderBatchAdapter` and its mid triple, `deploy_settlement.sh --airbender-batches`; earlier the per-block Airbender feed and shared resident |
+
+| Negative case | Where it fails |
+|---|---|
+| Batches not contiguous | Prover refuses before aggregating (GPU run: "the batches are not contiguous"); the aggregation program panics, so no proof exists |
+| Swapped order | Same (GPU run with batch 2 proved first) |
+| Frame that does not hash to the batch output | Pipeline pre-check; aggregation program panics |
+| Other chain id or schema, non-zero tail | Prover and aggregation program |
+| Batch proof of another program | Pipeline verification of the batch artifact; chain outside the accepted set in the aggregation program |
+| One or three batches | Pipeline count check; aggregation program proof count |
+| A batch statement, another range, the AB3 key or the single range key on L1 | `AirbenderVerifierAdapter`: `PublicValuesMismatch` or `ProgramMismatch` (real proof, `AirbenderJoinedRange.t.sol`) |
 
 | Key | Value |
 |---|---|
-| Aggregated `programVK` of the Airbender leg | `0xda50dcc5179a301c3d93a1604f6fb99c06d7857a31297208941101111da9d231` |
-| Single range `programVK` (unchanged, EEZ and `--airbender-batch-blocks 0`) | `0x46414bf7c4765cdcd58ab161d1dd2c50c6cf95b25f29f1f75bf774b63a41d05a` |
-| Aggregation guest ELF sha256 (pessimistic) | `744c7c4d28e7b212476a1fede193895e817df6620c76ce845fe8e594c37d3e30` |
-| `AirbenderBatchAdapter` on Sepolia | `0xa0dc487e677c1fb906483bffbdd1ffa269649e3a`, over wrap verifier `0x6f9fb703e4cf752a4a5ce985eed3811d7fab6e4a` |
+| Joined range `programVK` of the Airbender leg (guest b7afee01) | `0x940cc9d174efb2811346c8d98f6b9131a57fdd8a365ee2e03a7a44fb652679df` |
+| Derivation from a guest program | `z6m_prover_airbender --guest-bin <dir>/z6m_guest.bin aggregated-key` (patched build from `cargo_44g.sh`, reads `z6m_guest.bin` and `z6m_guest.text`, CPU, about 1 min) |
+| Replaced AB3 key (keccak of both batch digests) | `0xda50dcc5179a301c3d93a1604f6fb99c06d7857a31297208941101111da9d231` |
+| Single range `programVK` (EEZ and `--airbender-batch-blocks 0`) | `0x46414bf7c4765cdcd58ab161d1dd2c50c6cf95b25f29f1f75bf774b63a41d05a` |
+| Aggregation ELF sha256, pessimistic | `4aa0057e3dc71bd3d9910b970e75315462b3205aaaa03b8d2a8e5a9ecb8053cd` |
+| Aggregation ELF sha256, Ethproofs | `27b13075ae40f3006b3661dc7a8d50b020972df2af0fc58c29255d3e26cf040f` |
+| Rebuild from source | `prover/prover_airbender/rebuild_aggregation_elf.sh`: rev 7c1e2691, the patch stack, `dump_bin.sh --variant caches` on Rust 1.99.1; reproduces both ELFs byte for byte, no host paths inside |
 
-Measured on card 1 over blocks 49701021..49701030, one resident, two runs, seconds.
+Measured on card 1 over blocks 49702701..49702730 (three ranges, one resident), seconds.
 
-| Stage | Batch 1 | Second batch, aggregated | One 10-block range |
-|---|---:|---:|---:|
-| Base | 6.3 / 5.5 | 6.1 / 6.1 | 10.6 / 10.6 |
-| Recursion | 2.2 / 1.6 | 1.7 / 1.7 | 3.0 / 3.0 |
-| Aggregation layer | | 1.1 / 0.9 | |
-| Compression | | 2.1 / 1.5 | 1.4 / 1.4 |
-| L1 wrap | | 13.0 / 12.2 | 12.1 / 13.1 |
-| Job total | 9.2 / 7.8 | 25.2 / 23.5 | 27.7 / 28.7 |
+| Stage | Batch 1 | Second batch, joined |
+|---|---:|---:|
+| Base | 5.9 to 7.4 | 5.2 to 6.2 |
+| Recursion | 1.7 to 2.1 | 1.5 to 1.7 |
+| Aggregation layer and final | | 0.9 to 1.1 |
+| Compression | | 1.4 to 2.1 |
+| L1 wrap | | 12.4 to 12.9 |
+| Job total | 7.6 to 9.2 | 23.0 to 23.1 |
 
-Live on anvil after the switch, ranges 49701321..49701360: tenth block to Airbender proof 21.5 to 26.6, to 2 of 2 settlement 24.8 to 28.4, against 31.7 with one range proof. On Sepolia, 14 consecutive ranges 49701381..49701520 settled 2 of 2 (terminals all multiples of 10, 4,629,400 gas each, lag 4 blocks):
-
-| Tenth block to | One range proof (63 ranges before) | Two batches (14 ranges) |
-|---|---|---|
-| Airbender proof | median 33.2, p90 38.8 | median 24.6, p90 29.4 |
-| ZisK proof | median 25.6, p90 42.4 | median 22.7, p90 24.5 |
-| Sepolia settlement | median 64.5, p90 78.8 | median 56.2, p90 60.5 |
- `deploy_settlement.sh --airbender-batches` deploys the batch adapter in place of `AirbenderVerifierAdapter`.
+| Aggregation layer | Cycles |
+|---|---:|
+| AB3, `keccak256(d1 \|\| d2)` | 4,476,500 |
+| AB4, frame join | 4,567,900 (+91,400, +2.0%) |
 
 ## Tests
 
@@ -242,11 +251,10 @@ Live on anvil after the switch, ranges 49701321..49701360: tenth block to Airben
 |---|---:|---|
 | `contracts/test/GnosisRangeVerifierMulti.t.sol` | 23 | Both legs, either leg alone, 1 of 2, 2 of 3, wrong and tampered public values, replay, poster, proof count, aggregate mask, program and wrap mismatch, constructor checks, adapter statement, gas, sizes |
 | `contracts/airbender/test/AirbenderTwoOfTwo.t.sol` | 9 | Real ZisK and Airbender proofs of range 49672610..49672619: wrap, adapter, tampered proof, 2 of 2 accepted, either leg missing, Airbender leg of another range, ZisK leg against another range |
-| `contracts/test/AirbenderBatchAdapter.t.sol` | 10 | Batch adapter over a fake wrap: accepted pair, split equivalence, non-contiguous, swapped, other program key, other mid, rejected wrap, bad lengths, no code, fuzz |
-| `contracts/airbender/test/AirbenderBatches.t.sol` | 7 | Real aggregated proofs of 49701021..49701030 through the batch adapter: accepted, wrap inputs equal the adapter's statement, other mid, single range key, other range, tampered wrap, single adapter rejecting it |
+| `contracts/airbender/test/AirbenderJoinedRange.t.sol` | 6 | Real joined range proof of 49702701..49702710 through the plain adapter: accepted, wrap inputs equal `keccak256(range frame)` and the key, AB3 and single range keys rejected, another range, both batch statements, tampered wrap |
 | `contracts/airbender/test/AirbenderWrap.t.sol` | 6 | Upstream proof by call and `staticcall`, tampered proofs, adapter reaching `PublicValuesMismatch` and `ProgramMismatch`, adapter gas, sizes |
-| `prover/prover_airbender` unit tests | 32 | Statement parsing, output byte order, envelope header, the resident's input order and pruning, frame combination (contiguity, chain id, padding), the batch `.prev` sidecar, a second batch without its first |
-| `rollup/prover_service` prove server | 64 | Airbender range proofs as program jobs on the prover's own card, a failed range proof failing its job, batch and `after=` jobs, a failed batch failing the second, `publicValues` size and keccak checks (fake prover `rollup/backend/tests/fake_airbender.sh`) |
+| `prover/prover_airbender` unit tests | 31 | Statement parsing, output byte order, envelope header, the resident's input order and pruning, frame join (contiguity, chain id, schema, padding), the batch `.prev` sidecar, a second batch without its first |
+| `rollup/prover_service` prove server | 64 | Airbender range proofs as program jobs on the prover's own card, a failed range proof failing its job, batch and `after=` jobs, a failed batch failing the second, `publicValues` size and keccak checks, public input equal to that keccak (fake prover `rollup/backend/tests/fake_airbender.sh`) |
 | `rollup/live/test_z6m_live.py`, `test_airbender_leg.py` | 110, 4 | Airbender leg against a fake service, envelope framing, two-leg flags, settlement waiting, failing and sending both proofs, the Airbender event feed, batch events, range alignment at start, jump and redeploy; batch 1 before the tenth block, `after=`, a failed second batch, a program key mismatch |
 | `gnoproofs/test_incidents.py`, `tools/dashboard` | 9, 23 | Multi `RangeVerified` logs as `2of2`, one range row per range with a leg per prover, `z6m_settlement_verified_legs` |
 

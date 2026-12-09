@@ -2636,7 +2636,8 @@ TEST_CASE("prove server: airbender batch jobs and a second batch aggregated with
     const json res2 = http(s.port, "GET", "/v1/jobs/" + second + "/result").j();
     CHECK(res2["aggregated"] == true);
     CHECK(res2["prev"] == batch);
-    CHECK(res2["mid"].get<std::string>().rfind("0x", 0) == 0);
+    CHECK(!res2.contains("mid"));
+    CHECK(res2["publicInput"] == res2["publicValuesKeccak"]);
     CHECK(res2["batchBlocks"] == json::array({1, 2}));
     CHECK(res2["batchPublicValues"] == json::array({pv, pv}));
     CHECK(res2["batchPublicValuesKeccak"].size() == 2);

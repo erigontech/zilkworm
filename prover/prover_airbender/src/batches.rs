@@ -1,11 +1,10 @@
 //! Batch proofs of a range: each batch is proved to the final unified layer as its blocks arrive,
-//! then two batches are aggregated (upstream PR #586, `patches/airbender_aggregation.patch`) and
-//! wrapped once for L1.
+//! then the aggregation program (`patches/airbender_aggregation.patch` with
+//! `patches/airbender_frame_join.patch`) joins the two batches and the join is wrapped once for L1.
 //!
-//! The aggregated proof's public input is `keccak256(d1 || d2)`, where `di` is keccak256 of batch
-//! i's 256-byte public values. Batch 1 runs from the range's anchor to the mid block, batch 2 from
-//! the mid block to the range's terminal, so both batch statements follow from the range's public
-//! values and the 72-byte mid triple. The proof the L1 adapter takes is `mid || wrap calldata`.
+//! The aggregation program reads both batches' 256-byte public values, checks each against its
+//! proof's output and that batch 1 ends where batch 2 starts, and commits keccak256 of the range's
+//! public values: the statement a single proof of the whole range makes.
 
 use crate::range::{self, RangeStatement, PUBLIC_VALUES_SIZE};
 use alloy_primitives::{hex, keccak256, B256};
@@ -19,15 +18,19 @@ use std::path::Path;
 const HEAD: std::ops::Range<usize> = 0..12;
 const ANCHOR: std::ops::Range<usize> = 12..84;
 const TERMINAL: std::ops::Range<usize> = 84..156;
-/// Block number (8, LE), block hash, state root.
-pub const MID_BYTES: usize = 72;
+/// `public_values_v1` schema of a Gnosis state transition.
+const SCHEMA: u32 = 0x474E_5631;
+/// Words of one public values frame.
+pub const FRAME_WORDS: usize = PUBLIC_VALUES_SIZE / 4;
 
-/// The range statement of two contiguous batches, and the mid triple between them.
-pub fn combine_frames(first: &[u8], second: &[u8]) -> Result<(Vec<u8>, [u8; MID_BYTES])> {
+/// The range's public values joined from two contiguous batches; the same checks as the
+/// aggregation program, run before proving it.
+pub fn join_frames(first: &[u8], second: &[u8]) -> Result<Vec<u8>> {
     ensure!(
         first.len() == PUBLIC_VALUES_SIZE && second.len() == PUBLIC_VALUES_SIZE,
         "batch public values must be {PUBLIC_VALUES_SIZE} bytes"
     );
+    ensure!(first[..4] == SCHEMA.to_le_bytes(), "batch 1 is not a Gnosis state transition");
     ensure!(first[HEAD] == second[HEAD], "the batches differ in schema or chain id");
     ensure!(
         first[TERMINAL.end..].iter().chain(&second[TERMINAL.end..]).all(|b| *b == 0),
@@ -42,21 +45,13 @@ pub fn combine_frames(first: &[u8], second: &[u8]) -> Result<(Vec<u8>, [u8; MID_
     let mut range = vec![0u8; PUBLIC_VALUES_SIZE];
     range[..TERMINAL.start].copy_from_slice(&first[..TERMINAL.start]);
     range[TERMINAL].copy_from_slice(&second[TERMINAL]);
-    Ok((range, first[TERMINAL].try_into().unwrap()))
+    Ok(range)
 }
 
-/// The two batch statements a range splits into at `mid`.
-pub fn split_frame(range: &[u8], mid: &[u8; MID_BYTES]) -> Result<(Vec<u8>, Vec<u8>)> {
-    ensure!(range.len() == PUBLIC_VALUES_SIZE, "range public values must be {PUBLIC_VALUES_SIZE} bytes");
-    let (mut first, mut second) = (range.to_vec(), range.to_vec());
-    first[TERMINAL].copy_from_slice(mid);
-    second[ANCHOR].copy_from_slice(mid);
-    Ok((first, second))
-}
-
-/// What the aggregation layer commits for batches with these public-values digests.
-pub fn aggregated_digest(digests: &[B256]) -> B256 {
-    keccak256(digests.iter().flat_map(|d| d.0).collect::<Vec<u8>>())
+/// Public values as the aggregation program's input words.
+pub fn frame_words(public_values: &[u8]) -> Result<[u32; FRAME_WORDS]> {
+    ensure!(public_values.len() == PUBLIC_VALUES_SIZE, "public values must be {PUBLIC_VALUES_SIZE} bytes");
+    Ok(std::array::from_fn(|i| u32::from_le_bytes(public_values[4 * i..4 * i + 4].try_into().unwrap())))
 }
 
 fn number(triple: &[u8]) -> u64 {
@@ -71,30 +66,31 @@ pub struct AggregatedReport {
     /// keccak256 of each batch's public values, in order.
     pub batch_public_values_keccak: Vec<B256>,
     pub batch_blocks: Vec<Option<u64>>,
-    pub mid: String,
 }
 
 /// Checks the aggregated L1 proof against both batch statements and writes the artifact, the
-/// range's public_values.bin, mid.bin and statement.json to `out_dir`.
+/// range's public_values.bin and statement.json to `out_dir`.
 pub fn finish_aggregated(
     artifact: &ProofArtifact,
     batches: [&RangeStatement; 2],
     prove_ms: u64,
     out_dir: &Path,
 ) -> Result<AggregatedReport> {
-    let (public_values, mid) = combine_frames(&batches[0].public_values, &batches[1].public_values)?;
+    let public_values = join_frames(&batches[0].public_values, &batches[1].public_values)?;
+    let expected = keccak256(&public_values);
     let digests = [batches[0].digest, batches[1].digest];
-    let expected = aggregated_digest(&digests);
     let l1 = artifact.l1.as_ref().ok_or_else(|| eyre!("the aggregated artifact has no L1 wrap"))?;
     let (pi, aux) = range::wrap_statement(&l1.operation_mode)?;
-    ensure!(pi == expected, "the wrap proof's public input {pi} is not keccak256 of the batch digests {expected}");
+    ensure!(pi == expected, "the wrap proof's public input {pi} is not keccak256 of the range's public values {expected}");
     ensure!(
         aux == range::output_bytes(&artifact.chain_hash),
         "the wrap proof's aux input {aux} is not the aggregated recursion chain hash {}",
         range::output_bytes(&artifact.chain_hash)
     );
+    let (claimed, frames) = claimed_batches(artifact)?;
     ensure!(
-        claimed_batches(artifact)?.iter().map(range::output_bytes).eq(digests),
+        claimed.iter().map(range::output_bytes).eq(digests)
+            && frames.iter().map(Vec::as_slice).eq([batches[0].public_values.as_slice(), batches[1].public_values.as_slice()]),
         "the aggregation claim lists other batches than the two given"
     );
 
@@ -102,7 +98,6 @@ pub fn finish_aggregated(
     let name = format!("range.{}.json.zlib", range::target_name(artifact.target));
     range::write_artifact(artifact, &out_dir.join(&name))?;
     fs::write(out_dir.join("public_values.bin"), &public_values)?;
-    fs::write(out_dir.join("mid.bin"), mid)?;
     let blocks = match (batches[0].blocks, batches[1].blocks) {
         (Some(a), Some(b)) => Some(a + b),
         _ => None,
@@ -114,7 +109,7 @@ pub fn finish_aggregated(
             blocks,
             program_cycles: artifact.program_cycles,
             public_values: hex::encode_prefixed(&public_values),
-            public_values_keccak: keccak256(&public_values),
+            public_values_keccak: expected,
             public_input: Some(pi),
             aux_input: Some(aux),
             chain_hash: format!("{:08x?}", artifact.chain_hash),
@@ -124,39 +119,29 @@ pub fn finish_aggregated(
         },
         batch_public_values_keccak: digests.to_vec(),
         batch_blocks: vec![batches[0].blocks, batches[1].blocks],
-        mid: hex::encode_prefixed(mid),
     };
     fs::write(out_dir.join("statement.json"), serde_json::to_string_pretty(&report)? + "\n")?;
     Ok(report)
 }
 
+/// The claim's batch outputs and frames (as bytes).
 #[cfg(z6m_airbender_patched)]
-fn claimed_batches(artifact: &ProofArtifact) -> Result<Vec<[u32; 8]>> {
+fn claimed_batches(artifact: &ProofArtifact) -> Result<(Vec<[u32; 8]>, Vec<Vec<u8>>)> {
     let claim = artifact.aggregation.as_ref().ok_or_else(|| eyre!("the artifact is not an aggregation"))?;
-    Ok(claim.public_inputs.clone())
+    let frames = claim.frames.iter().map(|f| f.iter().flat_map(|w| w.to_le_bytes()).collect()).collect();
+    Ok((claim.public_inputs.clone(), frames))
 }
 
 #[cfg(not(z6m_airbender_patched))]
-fn claimed_batches(_: &ProofArtifact) -> Result<Vec<[u32; 8]>> {
+fn claimed_batches(_: &ProofArtifact) -> Result<(Vec<[u32; 8]>, Vec<Vec<u8>>)> {
     Err(eyre!("aggregation needs the patched pipeline: build with ./cargo_44g.sh"))
-}
-
-/// Rewrites `<dir>/calldata.hex` (the wrap verifier's calldata) as the adapter's proof
-/// `mid || calldata`; the wrap calldata stays in wrap_calldata.hex.
-pub fn prefix_calldata(dir: &Path, mid: &[u8; MID_BYTES]) -> Result<usize> {
-    let wrap = fs::read_to_string(dir.join("calldata.hex"))?;
-    let wrap = wrap.trim().trim_start_matches("0x");
-    fs::write(dir.join("wrap_calldata.hex"), format!("0x{wrap}\n"))?;
-    let proof = format!("0x{}{wrap}", hex::encode(mid));
-    fs::write(dir.join("calldata.hex"), format!("{proof}\n"))?;
-    Ok(proof.len() / 2 - 1)
 }
 
 /// A proving session of the rollup guest program: proofs to any stage up to the session's
 /// target, and aggregation of final unified-layer proofs.
 pub trait RangeSession {
     fn prove(&mut self, words: Vec<u32>, target: ProofTarget, layers: Option<usize>) -> Result<ProofArtifact, String>;
-    fn aggregate(&mut self, parts: &[ProofArtifact]) -> Result<ProofArtifact, String>;
+    fn aggregate(&mut self, parts: &[ProofArtifact], frames: &[[u32; FRAME_WORDS]]) -> Result<ProofArtifact, String>;
 }
 
 #[cfg(z6m_airbender_patched)]
@@ -201,8 +186,8 @@ mod session {
             self.prover.prove_program_words(&source, target, layers, self.batch_id, words)
         }
 
-        fn aggregate(&mut self, parts: &[ProofArtifact]) -> Result<ProofArtifact, String> {
-            self.prover.aggregate(parts)
+        fn aggregate(&mut self, parts: &[ProofArtifact], frames: &[[u32; FRAME_WORDS]]) -> Result<ProofArtifact, String> {
+            self.prover.aggregate(parts, frames)
         }
     }
 
@@ -233,7 +218,7 @@ mod session {
             Err("unpatched build".to_string())
         }
 
-        fn aggregate(&mut self, _: &[ProofArtifact]) -> Result<ProofArtifact, String> {
+        fn aggregate(&mut self, _: &[ProofArtifact], _: &[[u32; FRAME_WORDS]]) -> Result<ProofArtifact, String> {
             Err("unpatched build".to_string())
         }
     }
@@ -263,54 +248,40 @@ mod tests {
 
     #[test]
     fn contiguous_batches_give_the_range() {
-        let (range, mid) = combine_frames(&frame(100, 10, 15), &frame(100, 15, 20)).unwrap();
-        assert_eq!(range, frame(100, 10, 20));
-        assert_eq!(number(&mid), 15);
-        let (a, b) = split_frame(&range, &mid).unwrap();
-        assert_eq!((a, b), (frame(100, 10, 15), frame(100, 15, 20)));
+        assert_eq!(join_frames(&frame(100, 10, 15), &frame(100, 15, 20)).unwrap(), frame(100, 10, 20));
     }
 
     #[test]
     fn non_contiguous_batches_are_rejected() {
-        let err = combine_frames(&frame(100, 10, 15), &frame(100, 16, 20)).unwrap_err();
+        let err = join_frames(&frame(100, 10, 15), &frame(100, 16, 20)).unwrap_err();
         assert!(err.to_string().contains("not contiguous"), "{err}");
         let mut second = frame(100, 15, 20);
         second[ANCHOR.start + 8] ^= 1;
-        assert!(combine_frames(&frame(100, 10, 15), &second).is_err());
+        assert!(join_frames(&frame(100, 10, 15), &second).is_err());
     }
 
     #[test]
     fn swapped_batches_are_rejected() {
-        assert!(combine_frames(&frame(100, 15, 20), &frame(100, 10, 15)).is_err());
+        assert!(join_frames(&frame(100, 15, 20), &frame(100, 10, 15)).is_err());
     }
 
     #[test]
-    fn other_chain_and_padding_are_rejected() {
-        assert!(combine_frames(&frame(100, 10, 15), &frame(10200, 15, 20)).is_err());
+    fn other_chain_schema_and_padding_are_rejected() {
+        assert!(join_frames(&frame(100, 10, 15), &frame(10200, 15, 20)).is_err());
         let mut second = frame(100, 15, 20);
         second[255] = 1;
-        assert!(combine_frames(&frame(100, 10, 15), &second).is_err());
-        assert!(combine_frames(&frame(100, 10, 15)[..255], &frame(100, 15, 20)).is_err());
+        assert!(join_frames(&frame(100, 10, 15), &second).is_err());
+        assert!(join_frames(&frame(100, 10, 15)[..255], &frame(100, 15, 20)).is_err());
+        let (mut a, mut b) = (frame(100, 10, 15), frame(100, 15, 20));
+        a[..4].copy_from_slice(&0x455A_5631u32.to_le_bytes());
+        b[..4].copy_from_slice(&0x455A_5631u32.to_le_bytes());
+        assert!(join_frames(&a, &b).unwrap_err().to_string().contains("not a Gnosis"));
     }
 
     #[test]
-    fn aggregated_digest_is_keccak_of_the_concatenation() {
-        let (a, b) = (B256::repeat_byte(1), B256::repeat_byte(2));
-        let mut cat = [1u8; 64];
-        cat[32..].fill(2);
-        assert_eq!(aggregated_digest(&[a, b]), keccak256(cat));
-        assert_ne!(aggregated_digest(&[a, b]), aggregated_digest(&[b, a]));
-    }
-
-    #[test]
-    fn calldata_gets_the_mid_prefix() {
-        let d = std::env::temp_dir().join(format!("z6m_batches_cd_{}", std::process::id()));
-        fs::create_dir_all(&d).unwrap();
-        fs::write(d.join("calldata.hex"), "0xabcd\n").unwrap();
-        let mid = [7u8; MID_BYTES];
-        assert_eq!(prefix_calldata(&d, &mid).unwrap(), MID_BYTES + 2);
-        assert_eq!(fs::read_to_string(d.join("calldata.hex")).unwrap().trim(), format!("0x{}abcd", "07".repeat(MID_BYTES)));
-        assert_eq!(fs::read_to_string(d.join("wrap_calldata.hex")).unwrap().trim(), "0xabcd");
-        let _ = fs::remove_dir_all(&d);
+    fn frame_words_are_little_endian_slots() {
+        let w = frame_words(&frame(100, 10, 15)).unwrap();
+        assert_eq!((w[0], w[1], w[3]), (SCHEMA, 100, 10));
+        assert!(frame_words(&[0u8; 255]).is_err());
     }
 }

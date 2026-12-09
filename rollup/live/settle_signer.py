@@ -38,7 +38,6 @@ CREATES = {"ZiskVerifier": "lib/zisk-contracts/%s/ZiskVerifier.sol:ZiskVerifier"
            "AirbenderNullRegistry": "src/AirbenderNullRegistry.sol:AirbenderNullRegistry",
            "GkrWhirVerifier": "airbender/src/GkrWhirVerifier.sol:GkrWhirVerifier",
            "AirbenderVerifierAdapter": "src/AirbenderVerifierAdapter.sol:AirbenderVerifierAdapter",
-           "AirbenderBatchAdapter": "src/AirbenderBatchAdapter.sol:AirbenderBatchAdapter",
            "GnosisRangeVerifierMulti": "src/GnosisRangeVerifierMulti.sol:GnosisRangeVerifierMulti"}
 # Built under their own foundry profile, whatever the ZisK family.
 CREATE_PROFILES = {"GkrWhirVerifier": "airbender"}

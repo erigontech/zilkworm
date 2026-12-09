@@ -1,0 +1,1802 @@
+diff --git a/full_statement_verifier/src/aggregation.rs b/full_statement_verifier/src/aggregation.rs
+index 08b886db5a4dcb402f6a59217e7a5f2e21dfeb21..b242c2b1376da65c5cb9aa1f882aee4b6b47d41e 100644
+--- a/full_statement_verifier/src/aggregation.rs
++++ b/full_statement_verifier/src/aggregation.rs
+@@ -1,17 +1,22 @@
+-//! Multi-batch aggregation: one statement over several final unified-layer proofs.
++//! Range join over two final unified-layer proofs of the zilkworm rollup guest program.
+ //!
+ //! A batch proof leaves the final unified layer with a recursion chain that depends on how many
+ //! unrolled layers its batch needed (zero, one, or at least two), so proofs of the same program
+-//! can carry different chains. The aggregation statement therefore does not require equal
+-//! chains. It reads an accepted chain set from the ND source, checks that every verified proof's
+-//! chain is in that set, and commits to the set in its own output chain:
++//! can carry different chains. The statement reads an accepted chain set from the ND source,
++//! checks that every verified proof's chain is in that set, and commits to the set in its own
++//! output chain.
+ //!
+-//! - `output[0..8]`: keccak-256 over the proofs' outputs `out_i[0..8]`, as little-endian words,
+-//!   in order. Each base program writes its 32-byte public input to x10..x17 as little-endian
+-//!   words, so this equals `keccak256(abi.encodePacked(public_inputs))`.
++//! Each batch proof's output `out_i[0..8]` is keccak-256 of its 256-byte public values frame
++//! (64 little-endian u32 slots: schema, chain id, anchor triple, terminal triple, zero tail).
++//! The ND source supplies both frames; the statement checks each against its proof's output,
++//! checks that batch 1's terminal triple is batch 2's anchor triple under one schema and chain
++//! id, and outputs the range frame (batch 1's anchor, batch 2's terminal):
++//!
++//! - `output[0..8]`: keccak-256 of the range frame, the same words a single proof of the whole
++//!   range commits.
+ //! - `output[8..16]`: `RecursionChain::begin(accepted_chains_commitment(set))`. The layer that
+-//!   verifies this proof extends the chain with the aggregation program's `end_params`, so a
+-//!   verifier that pins the aggregated chain pins both the accepted set and this program.
++//!   verifies this proof extends the chain with this program's `end_params`, so a verifier that
++//!   pins the aggregated chain pins both the accepted set and this program.
+ //!
+ //! The returned chain of a verified proof (`verify_one(..)[8..16]`) already includes the
+ //! `end_params` of the program that proof belongs to, so an input proof of any other program
+@@ -23,16 +28,59 @@ use verifier_common::field::baby_bear::base::BabyBearField;
+ use verifier_common::non_determinism_source::NonDeterminismSource;
+ use verifier_common::transcript::Blake2sBufferingTranscript;
+ 
+-/// Fewest proofs one aggregation statement covers. A single proof needs no aggregation and keeps
+-/// the single-batch public input encoding.
++/// Fewest proofs one aggregation statement covers: exactly two batches per range.
+ pub const MIN_AGGREGATED_PROOFS: u32 = 2;
+ /// Most proofs one aggregation statement covers.
+-pub const MAX_AGGREGATED_PROOFS: u32 = 1024;
++pub const MAX_AGGREGATED_PROOFS: u32 = 2;
++// `verify_aggregated_unified_recursion_layers` joins exactly two frames.
++const _: () = assert!(MIN_AGGREGATED_PROOFS == 2 && MAX_AGGREGATED_PROOFS == 2);
+ /// Most chains the accepted set may hold.
+ pub const MAX_ACCEPTED_CHAINS: u32 = 8;
+ 
+ const CHAIN_WORDS: usize = 8;
+ 
++/// Words of one public values frame (256 bytes).
++pub const FRAME_WORDS: usize = 64;
++/// `public_values_v1` schema of a Gnosis state transition ("GNV1").
++pub const FRAME_SCHEMA: u32 = 0x474E_5631;
++/// Schema and chain id.
++const HEAD: core::ops::Range<usize> = 0..3;
++/// Block number (2 words), block hash, state root.
++const ANCHOR: core::ops::Range<usize> = 3..21;
++const TERMINAL: core::ops::Range<usize> = 21..39;
++
++/// The range frame of two contiguous batch frames, or `None` when they do not join: a schema
++/// other than [`FRAME_SCHEMA`], a different chain id, a non-zero tail, or batch 1's terminal
++/// triple differing from batch 2's anchor triple.
++#[must_use]
++pub fn join_frames(
++    first: &[u32; FRAME_WORDS],
++    second: &[u32; FRAME_WORDS],
++) -> Option<[u32; FRAME_WORDS]> {
++    // Word by word: the verifier runtime has no memcmp.
++    let mut ok = first[0] == FRAME_SCHEMA;
++    for i in HEAD {
++        ok &= first[i] == second[i];
++    }
++    for i in 0..TERMINAL.len() {
++        ok &= first[TERMINAL.start + i] == second[ANCHOR.start + i];
++    }
++    for i in TERMINAL.end..FRAME_WORDS {
++        ok &= (first[i] | second[i]) == 0;
++    }
++    if !ok {
++        return None;
++    }
++    let mut range = [0u32; FRAME_WORDS];
++    for i in 0..TERMINAL.start {
++        range[i] = first[i];
++    }
++    for i in TERMINAL {
++        range[i] = second[i];
++    }
++    Some(range)
++}
++
+ /// Commitment to an accepted chain set: `blake2s(len || chain_0 || .. || chain_{len-1})`, with
+ /// the recursion chain's rounds variant. The order of `chains` is part of the commitment.
+ #[must_use]
+@@ -59,7 +107,7 @@ pub fn aggregated_output_chain<const REDUCED_ROUNDS: bool>(
+ ///
+ /// 1. `num_proofs` (`MIN_AGGREGATED_PROOFS..=MAX_AGGREGATED_PROOFS`);
+ /// 2. `num_chains` (`1..=MAX_ACCEPTED_CHAINS`) followed by that many 8-word chains;
+-/// 3. `num_proofs` proof streams, each consumed by `verify_one`.
++/// 3. per proof: its stream, consumed by `verify_one`, then its [`FRAME_WORDS`] frame words.
+ ///
+ /// `verify_one` is the unified recursion-layer verifier of the guest's soundness mode. Malformed
+ /// framing and a chain outside the accepted set panic, like the other statement-level checks.
+@@ -90,8 +138,8 @@ pub fn verify_aggregated_unified_recursion_layers<
+     }
+     let accepted = &accepted[..num_chains];
+ 
+-    let mut hasher = reduced_keccak::Keccak32::new();
+-    for _ in 0..num_proofs {
++    let mut frames = [[0u32; FRAME_WORDS]; MAX_AGGREGATED_PROOFS as usize];
++    for frame in frames.iter_mut().take(num_proofs as usize) {
+         let output = verify_one(nd_source)?;
+         // Compared word by word: the verifier runtime has no memcmp.
+         let mut is_accepted = false;
+@@ -106,11 +154,21 @@ pub fn verify_aggregated_unified_recursion_layers<
+             is_accepted,
+             "aggregated proof's recursion chain is not in the accepted set"
+         );
+-        hasher.update(&output[..CHAIN_WORDS]);
++        for word in frame.iter_mut() {
++            *word = nd_source.read_word();
++        }
++        let digest = reduced_keccak::keccak256_words(frame);
++        let mut equal = true;
++        for i in 0..CHAIN_WORDS {
++            equal &= digest[i] == output[i];
++        }
++        assert!(equal, "batch frame does not hash to its proof's output");
+     }
++    let range = join_frames(&frames[0], &frames[1]);
++    assert!(range.is_some(), "batch frames do not join into one range");
+ 
+     let mut result = [0u32; 16];
+-    result[..CHAIN_WORDS].copy_from_slice(&hasher.finalize());
++    result[..CHAIN_WORDS].copy_from_slice(&reduced_keccak::keccak256_words(&range.unwrap()));
+     result[CHAIN_WORDS..]
+         .copy_from_slice(&aggregated_output_chain::<REDUCED_ROUNDS>(accepted).hash());
+     Ok(result)
+@@ -124,19 +182,40 @@ mod tests {
+ 
+     const ACCEPTED: [[u32; 8]; 3] = [[1; 8], [2; 8], [3; 8]];
+ 
+-    fn output(public_input: u32, chain: [u32; 8]) -> [u32; 16] {
++    /// A frame of chain `chain` from block `anchor` to block `terminal`.
++    fn frame(chain: u32, anchor: u32, terminal: u32) -> [u32; FRAME_WORDS] {
++        let mut f = [0u32; FRAME_WORDS];
++        f[0] = FRAME_SCHEMA;
++        f[1] = chain;
++        for (at, n) in [(ANCHOR.start, anchor), (TERMINAL.start, terminal)] {
++            f[at] = n;
++            for i in 2..18 {
++                f[at + i] = n.wrapping_mul(0x9E37_79B9) ^ i as u32;
++            }
++        }
++        f
++    }
++
++    fn output(frame: &[u32; FRAME_WORDS], chain: [u32; 8]) -> [u32; 16] {
+         let mut output = [0u32; 16];
+-        output[..8].copy_from_slice(&[public_input; 8]);
++        output[..8].copy_from_slice(&reduced_keccak::keccak256_words(frame));
+         output[8..].copy_from_slice(&chain);
+         output
+     }
+ 
+-    /// Frames `outputs` as an aggregation stream whose proofs are a single marker word each, and
+-    /// runs the statement with a `verify_one` that maps a marker to its output.
+-    fn run(accepted: &[[u32; 8]], outputs: &[[u32; 16]]) -> [u32; 16] {
++    /// Runs the statement over proofs that are a single marker word each, mapped by `verify_one`
++    /// to `outputs`, followed by `frames`.
++    fn run(
++        accepted: &[[u32; 8]],
++        outputs: &[[u32; 16]],
++        frames: &[[u32; FRAME_WORDS]],
++    ) -> [u32; 16] {
+         let mut stream = vec![outputs.len() as u32, accepted.len() as u32];
+         stream.extend(accepted.iter().flatten());
+-        stream.extend(0..outputs.len() as u32);
++        for (i, f) in frames.iter().enumerate() {
++            stream.push(i as u32);
++            stream.extend(f);
++        }
+         let mut it = stream.into_iter();
+         let result = verify_aggregated_unified_recursion_layers::<_, DebugErrorCreator, true>(
+             &mut it,
+@@ -147,26 +226,24 @@ mod tests {
+         result
+     }
+ 
+-    #[test]
+-    fn outputs_hash_matches_keccak_of_le_bytes() {
+-        use sha3::Digest;
+-        let outputs = [output(7, ACCEPTED[0]), output(9, ACCEPTED[2])];
+-        let result = run(&ACCEPTED, &outputs);
++    fn run_frames(frames: &[[u32; FRAME_WORDS]]) -> [u32; 16] {
++        let outputs: Vec<_> = frames.iter().map(|f| output(f, ACCEPTED[0])).collect();
++        run(&ACCEPTED, &outputs, frames)
++    }
+ 
+-        let mut bytes = Vec::new();
+-        for output in &outputs {
+-            for word in &output[..8] {
+-                bytes.extend_from_slice(&word.to_le_bytes());
+-            }
+-        }
++    fn le_keccak(words: &[u32]) -> [u32; 8] {
++        use sha3::Digest;
++        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+         let digest = sha3::Keccak256::digest(&bytes);
+-        let expected: Vec<u32> = digest
+-            .as_chunks::<4>()
+-            .0
+-            .iter()
+-            .map(|chunk| u32::from_le_bytes(*chunk))
+-            .collect();
+-        assert_eq!(&result[..8], expected.as_slice());
++        core::array::from_fn(|i| u32::from_le_bytes(digest[4 * i..4 * i + 4].try_into().unwrap()))
++    }
++
++    #[test]
++    fn contiguous_batches_commit_the_range_frame() {
++        let frames = [frame(100, 10, 15), frame(100, 15, 20)];
++        let outputs = [output(&frames[0], ACCEPTED[0]), output(&frames[1], ACCEPTED[2])];
++        let result = run(&ACCEPTED, &outputs, &frames);
++        assert_eq!(&result[..8], &le_keccak(&frame(100, 10, 20)));
+         assert_eq!(
+             result[8..],
+             aggregated_output_chain::<true>(&ACCEPTED).hash()
+@@ -174,31 +251,102 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn mixed_accepted_chains_aggregate() {
+-        let outputs = [
+-            output(1, ACCEPTED[0]),
+-            output(2, ACCEPTED[1]),
+-            output(3, ACCEPTED[2]),
+-        ];
+-        run(&ACCEPTED, &outputs);
++    fn reduced_keccak_is_keccak_of_le_bytes() {
++        let f = frame(7, 1, 2);
++        assert_eq!(reduced_keccak::keccak256_words(&f), le_keccak(&f));
++    }
++
++    #[test]
++    fn join_matches_the_frame_layout() {
++        let range = join_frames(&frame(100, 10, 15), &frame(100, 15, 20)).unwrap();
++        assert_eq!(range, frame(100, 10, 20));
++    }
++
++    #[test]
++    #[should_panic(expected = "do not join")]
++    fn non_contiguous_batches_are_rejected() {
++        run_frames(&[frame(100, 10, 15), frame(100, 16, 20)]);
++    }
++
++    #[test]
++    #[should_panic(expected = "do not join")]
++    fn a_differing_mid_hash_is_rejected() {
++        let mut second = frame(100, 15, 20);
++        second[ANCHOR.start + 5] ^= 1;
++        run_frames(&[frame(100, 10, 15), second]);
++    }
++
++    #[test]
++    #[should_panic(expected = "do not join")]
++    fn swapped_batches_are_rejected() {
++        run_frames(&[frame(100, 15, 20), frame(100, 10, 15)]);
++    }
++
++    #[test]
++    #[should_panic(expected = "do not join")]
++    fn other_chain_id_is_rejected() {
++        run_frames(&[frame(100, 10, 15), frame(10200, 15, 20)]);
++    }
++
++    #[test]
++    #[should_panic(expected = "do not join")]
++    fn other_schema_is_rejected() {
++        let mut second = frame(100, 15, 20);
++        second[0] = 0x455A_5631;
++        run_frames(&[frame(100, 10, 15), second]);
++    }
++
++    #[test]
++    #[should_panic(expected = "do not join")]
++    fn a_non_gnosis_schema_is_rejected() {
++        let (mut first, mut second) = (frame(100, 10, 15), frame(100, 15, 20));
++        first[0] = 0x455A_5631;
++        second[0] = 0x455A_5631;
++        run_frames(&[first, second]);
++    }
++
++    #[test]
++    #[should_panic(expected = "do not join")]
++    fn a_non_zero_tail_is_rejected() {
++        let mut second = frame(100, 15, 20);
++        second[FRAME_WORDS - 1] = 1;
++        run_frames(&[frame(100, 10, 15), second]);
++    }
++
++    #[test]
++    #[should_panic(expected = "does not hash to its proof's output")]
++    fn a_frame_that_is_not_the_proof_output_is_rejected() {
++        let frames = [frame(100, 10, 15), frame(100, 15, 20)];
++        let outputs = [output(&frames[0], ACCEPTED[0]), output(&frame(100, 15, 21), ACCEPTED[0])];
++        run(&ACCEPTED, &outputs, &frames);
+     }
+ 
+     #[test]
+     #[should_panic(expected = "not in the accepted set")]
+     fn chain_outside_the_set_is_rejected() {
+-        run(&ACCEPTED, &[output(1, ACCEPTED[0]), output(2, [4; 8])]);
++        let frames = [frame(100, 10, 15), frame(100, 15, 20)];
++        let outputs = [output(&frames[0], ACCEPTED[0]), output(&frames[1], [4; 8])];
++        run(&ACCEPTED, &outputs, &frames);
+     }
+ 
+     #[test]
+     #[should_panic(expected = "aggregation covers")]
+     fn single_proof_is_rejected() {
+-        run(&ACCEPTED, &[output(1, ACCEPTED[0])]);
++        run_frames(&[frame(100, 10, 15)]);
++    }
++
++    #[test]
++    #[should_panic(expected = "aggregation covers")]
++    fn three_proofs_are_rejected() {
++        run_frames(&[frame(100, 10, 15), frame(100, 15, 20), frame(100, 20, 25)]);
+     }
+ 
+     #[test]
+     #[should_panic(expected = "aggregation accepts")]
+     fn empty_accepted_set_is_rejected() {
+-        run(&[], &[output(1, ACCEPTED[0]), output(2, ACCEPTED[0])]);
++        let frames = [frame(100, 10, 15), frame(100, 15, 20)];
++        let outputs = [output(&frames[0], ACCEPTED[0]), output(&frames[1], ACCEPTED[0])];
++        run(&[], &outputs, &frames);
+     }
+ 
+     #[test]
+diff --git a/full_statement_verifier/src/host_utils/mod.rs b/full_statement_verifier/src/host_utils/mod.rs
+index 90d7b0cc7cfb9cbead275a2dbe250685a426515e..12e21a4bb97c58a51d14d38eff44e783b2bd5446 100644
+--- a/full_statement_verifier/src/host_utils/mod.rs
++++ b/full_statement_verifier/src/host_utils/mod.rs
+@@ -195,21 +195,27 @@ pub fn native_verify_unified_in_mode(
+ }
+ 
+ /// The ND stream of the aggregation guest: the proof count, the accepted chain set, then each
+-/// aggregated proof's unified stream (see `crate::aggregation`).
++/// aggregated proof's unified stream followed by its public values frame (see
++/// `crate::aggregation`).
+ #[must_use]
+ pub fn build_aggregation_stream(
+     accepted_chains: &[[u32; 8]],
+     proof_streams: impl IntoIterator<Item = Vec<u32>>,
++    frames: &[[u32; crate::aggregation::FRAME_WORDS]],
+ ) -> Vec<u32> {
+     let proof_streams: Vec<Vec<u32>> = proof_streams.into_iter().collect();
++    assert_eq!(proof_streams.len(), frames.len(), "one frame per aggregated proof");
+     let mut stream = Vec::with_capacity(
+-        2 + 8 * accepted_chains.len() + proof_streams.iter().map(Vec::len).sum::<usize>(),
++        2 + 8 * accepted_chains.len()
++            + proof_streams.iter().map(Vec::len).sum::<usize>()
++            + frames.len() * crate::aggregation::FRAME_WORDS,
+     );
+     stream.push(proof_streams.len() as u32);
+     stream.push(accepted_chains.len() as u32);
+     stream.extend(accepted_chains.iter().flatten());
+-    for proof_stream in proof_streams {
++    for (proof_stream, frame) in proof_streams.into_iter().zip(frames) {
+         stream.extend(proof_stream);
++        stream.extend(frame);
+     }
+     stream
+ }
+diff --git a/full_statement_verifier/tests/unified.rs b/full_statement_verifier/tests/unified.rs
+index 6d030243b457f6eb978d6fd6fd60d1173c7727b5..6dc0075962e4ae4d6f3dbf803f456e646d88028b 100644
+--- a/full_statement_verifier/tests/unified.rs
++++ b/full_statement_verifier/tests/unified.rs
+@@ -199,64 +199,29 @@ fn unified_recursion_layer_transpiler_accepts_valid_proof() {
+ }
+ 
+ #[test]
+-#[ignore = "CPU RISC-V execution of the registered FSV guests"]
+-fn aggregation_guest_matches_native_aggregation() {
+-    use common_constants::rom::ROM_SECOND_WORD_BITS;
++fn aggregation_rejects_frames_that_are_not_the_proof_outputs() {
++    use full_statement_verifier::aggregation::{FRAME_SCHEMA, FRAME_WORDS};
+     use full_statement_verifier::host_utils::{
+-        build_aggregation_stream, load_fsv_exact, native_verify_aggregation_in_mode,
++        build_aggregation_stream, native_verify_aggregation_in_mode,
+     };
+-    use riscv_transpiler::abstractions::non_determinism::QuasiUARTSource;
+-    use riscv_transpiler::ir::simple_instruction_set::*;
+-    use riscv_transpiler::ir::ReducedMachineDecoderConfig;
+-    use riscv_transpiler::vm::*;
+-    use verifier_common::field::baby_bear::base::BabyBearField;
+-    use verifier_common::fsv_binaries::{FsvDescriptor, FsvProgram};
+ 
++    let mut frames = [[0u32; FRAME_WORDS]; 2];
++    for (frame, (anchor, terminal)) in frames.iter_mut().zip([(1, 2), (2, 3)]) {
++        frame[0] = FRAME_SCHEMA;
++        frame[3] = anchor;
++        frame[21] = terminal;
++    }
+     for &mode in SoundnessMode::ALL {
+-        let guest = load_fsv_exact(
+-            proof_fixtures::root().join("tools/gkr_verifier/full_statement_verifiers"),
+-            &FsvDescriptor::new(mode, FsvProgram::AggregationLayer, BlakeMode::Compression),
+-        );
+-        // The two fixtures took different recursion paths, so their chains differ; the set also
+-        // holds a chain no input uses.
++        // Both fixtures verify and carry accepted chains; no frame hashes to their outputs.
+         let inputs = ["unified", "unrolled_unified"].map(|chain| ChainArtifact::load(mode, chain));
+-        assert_ne!(inputs[0].chain_hash, inputs[1].chain_hash);
+-        let accepted = [inputs[0].chain_hash, [7; 8], inputs[1].chain_hash];
+-        let stream = |blake| {
+-            build_aggregation_stream(
+-                &accepted,
+-                inputs.iter().map(|artifact| build_stream(artifact, blake)),
+-            )
+-        };
+-        let expected_output =
+-            native_verify_aggregation_in_mode(stream(verifier_common::BLAKE_MODE), mode).unwrap();
+-
+-        let instructions: Vec<Instruction> =
+-            preprocess_bytecode::<ReducedMachineDecoderConfig, true>(guest.text());
+-        let tape = SimpleTape::new(&instructions);
+-        let mut ram =
+-            RamWithRomRegion::<{ ROM_SECOND_WORD_BITS }>::from_rom_content(guest.bin(), 1 << 30);
+-        let cycles_bound = 1 << 26;
+-        let mut state = State::initial_with_counters(DelegationsAndFamiliesCounters::default());
+-        let mut snapshotter = SimpleSnapshotter::<
+-            DelegationsAndFamiliesCounters,
+-            { ROM_SECOND_WORD_BITS },
+-        >::new_with_cycle_limit(cycles_bound, state);
+-        let mut non_determinism = QuasiUARTSource::new_with_reads(stream(BlakeMode::Compression));
+-        let finished =
+-            VM::<DelegationsAndFamiliesCounters>::run_basic_unrolled::<_, _, _, BabyBearField>(
+-                &mut state,
+-                &mut ram,
+-                &mut snapshotter,
+-                &tape,
+-                cycles_bound,
+-                &mut non_determinism,
+-            );
+-        assert!(finished);
+-        let actual_output: [u32; 16] = std::array::from_fn(|i| state.registers[10 + i].value);
+-        assert_eq!(actual_output, expected_output);
+-        let cycles = (state.timestamp - common_constants::INITIAL_TIMESTAMP)
+-            / common_constants::TIMESTAMP_STEP;
+-        println!("FSV aggregation {mode:?} over 2 proofs: {cycles} cycles");
++        let accepted = [inputs[0].chain_hash, inputs[1].chain_hash];
++        let stream = build_aggregation_stream(
++            &accepted,
++            inputs
++                .iter()
++                .map(|artifact| build_stream(artifact, verifier_common::BLAKE_MODE)),
++            &frames,
++        );
++        assert!(native_verify_aggregation_in_mode(stream, mode).is_err(), "{mode:?}");
+     }
+ }
+diff --git a/prover_pipeline/src/aggregation_tests.rs b/prover_pipeline/src/aggregation_tests.rs
+index d18f2f1707e742b11495301bd51a4878da7f5872..d9498d744dac4685a70b55cf0dd320a72248f533 100644
+--- a/prover_pipeline/src/aggregation_tests.rs
++++ b/prover_pipeline/src/aggregation_tests.rs
+@@ -2,7 +2,6 @@
+ //! and `unrolled_unified` took one, so together they cover proofs on different recursion paths.
+ 
+ use super::*;
+-use full_statement_verifier::aggregation::aggregated_output_chain;
+ use full_statement_verifier::host_utils::native_verify_aggregation_in_mode;
+ 
+ fn source() -> ProgramSource {
+@@ -19,6 +18,21 @@ fn mixed_path_inputs(mode: SoundnessMode) -> [ProofArtifact; 2] {
+     [fixture(mode, "unified"), fixture(mode, "unrolled_unified")]
+ }
+ 
++/// A contiguous pair of Gnosis frames: blocks 10..15 and 15..20 of chain 100.
++fn frames() -> [[u32; FRAME_WORDS]; 2] {
++    let frame = |anchor: u32, terminal: u32| {
++        let mut f = [0u32; FRAME_WORDS];
++        f[0] = full_statement_verifier::aggregation::FRAME_SCHEMA;
++        f[1] = 100;
++        for (at, n) in [(3, anchor), (21, terminal)] {
++            f[at] = n;
++            f[at + 2..at + 18].fill(n.wrapping_mul(0x9E37_79B9));
++        }
++        f
++    };
++    [frame(10, 15), frame(15, 20)]
++}
++
+ /// The aggregation stream for this process's native verifier.
+ fn native_stream(accepted: &[[u32; 8]], inputs: &[ProofArtifact]) -> Vec<u32> {
+     build_aggregation_stream(
+@@ -30,37 +44,24 @@ fn native_stream(accepted: &[[u32; 8]], inputs: &[ProofArtifact]) -> Vec<u32> {
+                 verifier_common::BLAKE_MODE,
+             )
+         }),
++        &frames(),
+     )
+ }
+ 
+ #[test]
+-fn native_aggregation_accepts_mixed_recursion_paths() {
++fn native_aggregation_rejects_frames_that_are_not_the_proof_outputs() {
++    // The fixtures are not rollup proofs: both verify and their chains are accepted, but no
++    // frame hashes to a Fibonacci output.
+     for &mode in SoundnessMode::ALL {
+         let accepted = unified_verification_chain_hashes_in_mode(&source(), mode).unwrap();
+         let inputs = mixed_path_inputs(mode);
+-        let outputs = inputs
+-            .iter()
+-            .map(|artifact| verify_artifact_in_mode(artifact, &source(), mode).unwrap())
+-            .collect::<Vec<_>>();
+-        assert_eq!(&outputs[0][8..], accepted[0].as_slice(), "{mode:?}");
+-        assert_eq!(&outputs[1][8..], accepted[1].as_slice(), "{mode:?}");
+-
+-        let output = native_verify_aggregation_in_mode(native_stream(&accepted, &inputs), mode)
+-            .unwrap_or_else(|error| panic!("{mode:?}: {error}"));
+-        let public_inputs = outputs
+-            .iter()
+-            .map(|output| output[..8].try_into().unwrap())
+-            .collect::<Vec<[u32; 8]>>();
+-        assert_eq!(
+-            output[..8],
+-            aggregated_public_input(&public_inputs),
+-            "{mode:?}"
+-        );
+-        assert_eq!(
+-            output[8..],
+-            aggregated_output_chain::<USE_REDUCED_BLAKE2_ROUNDS>(&accepted).hash(),
+-            "{mode:?}"
+-        );
++        for (artifact, chain) in inputs.iter().zip(&accepted) {
++            let output = verify_artifact_in_mode(artifact, &source(), mode).unwrap();
++            assert_eq!(&output[8..], chain.as_slice(), "{mode:?}");
++        }
++        let error = native_verify_aggregation_in_mode(native_stream(&accepted, &inputs), mode)
++            .unwrap_err();
++        assert!(error.contains("panic"), "{mode:?}: {error}");
+     }
+ }
+ 
+@@ -73,8 +74,6 @@ fn native_aggregation_rejects_a_chain_outside_the_set() {
+     let error = native_verify_aggregation_in_mode(native_stream(&accepted[..1], &inputs), mode)
+         .unwrap_err();
+     assert!(error.contains("panic"), "{error}");
+-    // A full set still verifies the same stream, so the rejection is the set's.
+-    native_verify_aggregation_in_mode(native_stream(&accepted, &inputs), mode).unwrap();
+ }
+ 
+ #[test]
+@@ -122,23 +121,39 @@ fn trusted_params_cover_the_aggregated_chain() {
+ }
+ 
+ #[test]
+-fn aggregated_public_input_is_keccak_of_packed_inputs() {
+-    // `keccak256(abi.encodePacked(a, b))` of two bytes32 values, as L1 computes it for a range.
+-    let a: [u8; 32] = std::array::from_fn(|i| i as u8);
+-    let b: [u8; 32] = std::array::from_fn(|i| 0xff - i as u8);
+-    let words = |bytes: &[u8; 32]| -> [u32; 8] {
+-        std::array::from_fn(|i| u32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap()))
+-    };
+-    let expected = keccak256(&[a, b].concat());
++fn joined_public_input_is_keccak_of_the_range_frame() {
++    let [first, second] = frames();
++    let words = |f: &[u32; FRAME_WORDS]| f.to_vec();
++    let public_inputs = [keccak_le_words(&first), keccak_le_words(&second)];
++    let mut range = first;
++    range[21..39].copy_from_slice(&second[21..39]);
++    assert_eq!(
++        joined_public_input(&public_inputs, &[words(&first), words(&second)]).unwrap(),
++        keccak_le_words(&range)
++    );
++    let bytes: Vec<u8> = range.iter().flat_map(|w| w.to_le_bytes()).collect();
++    let digest = keccak256(&bytes);
+     assert_eq!(
+-        aggregated_public_input(&[words(&a), words(&b)]),
+-        words(&expected)
++        keccak_le_words(&range),
++        std::array::from_fn(|i| u32::from_le_bytes(digest[4 * i..4 * i + 4].try_into().unwrap()))
++    );
++
++    let swapped = joined_public_input(
++        &[public_inputs[1], public_inputs[0]],
++        &[words(&second), words(&first)],
+     );
++    assert!(swapped.unwrap_err().contains("do not join"));
++    let unhashed = joined_public_input(&[public_inputs[0], public_inputs[0]], &[words(&first), words(&second)]);
++    assert!(unhashed.unwrap_err().contains("does not hash"));
++    let single = joined_public_input(&public_inputs[..1], &[words(&first)]);
++    assert!(single.unwrap_err().contains("joins two batches"));
++    let short = joined_public_input(&public_inputs, &[words(&first), second[..63].to_vec()]);
++    assert!(short.unwrap_err().contains("63 words"));
+ }
+ 
+ #[test]
+-#[ignore = "proves the aggregation and final unified layers on the CPU (x86-64 JIT host, minutes)"]
+-fn cpu_aggregation_proves_and_verifies() {
++#[ignore = "verifies two batch proofs on the CPU before the frames are checked (minutes)"]
++fn cpu_aggregation_checks_the_frames() {
+     let mode = SoundnessMode::PessimisticConjecture;
+     let inputs = mixed_path_inputs(mode);
+     let mut prover = ProgramProver::new(
+@@ -153,32 +168,9 @@ fn cpu_aggregation_proves_and_verifies() {
+     )
+     .unwrap();
+     assert!(
+-        prover.aggregate(&inputs[..1]).is_err(),
++        prover.aggregate(&inputs[..1], &frames()[..1]).is_err(),
+         "one batch is not aggregated"
+     );
+-
+-    let artifact = prover.aggregate(&inputs).unwrap();
+-    let claim = artifact.aggregation.clone().unwrap();
+-    assert_eq!(claim.public_inputs.len(), 2);
+-    assert_eq!(artifact.batch_id, inputs[0].batch_id);
+-    assert_eq!(artifact.chain_end_params.len(), 3);
+-
+-    let output = verify_artifact_in_mode(&artifact, &source(), mode).unwrap();
+-    assert_eq!(output[..8], aggregated_public_input(&claim.public_inputs));
+-    assert_eq!(output[8..], artifact.chain_hash);
+-    assert_eq!(prover.verify(&artifact).unwrap(), output);
+-
+-    let mut tampered = artifact.clone();
+-    tampered
+-        .aggregation
+-        .as_mut()
+-        .unwrap()
+-        .public_inputs
+-        .swap(0, 1);
+-    let error = verify_artifact_in_mode(&tampered, &source(), mode).unwrap_err();
+-    assert!(error.contains("claimed batch public inputs"), "{error}");
+-
+-    let mut unlabelled = artifact;
+-    unlabelled.aggregation = None;
+-    assert!(verify_artifact_in_mode(&unlabelled, &source(), mode).is_err());
++    let error = prover.aggregate(&inputs, &frames()).unwrap_err();
++    assert!(error.contains("does not hash"), "{error}");
+ }
+diff --git a/prover_pipeline/src/artifact.rs b/prover_pipeline/src/artifact.rs
+index d3d52586bfb2c363ff44826cf5a469f11a0a2a88..5e93b0a77f0bedad250a2455535c44873fd56b63 100644
+--- a/prover_pipeline/src/artifact.rs
++++ b/prover_pipeline/src/artifact.rs
+@@ -53,15 +53,17 @@ pub struct ProofArtifact {
+     pub setups: Setups,
+ }
+ 
+-/// What a multi-batch artifact covers. Untrusted CLAIM data: verification checks the public inputs
+-/// against the proven output and recomputes the accepted chain set from the program. The batches
+-/// are identified by their public inputs only.
++/// What a multi-batch artifact covers. Untrusted CLAIM data: verification checks the frames and
++/// public inputs against the proven output and recomputes the accepted chain set from the
++/// program.
+ #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+ pub struct AggregationClaim {
+     /// Each aggregated proof's output words x10..x17 (its batch public input), in order.
+     pub public_inputs: Vec<[u32; 8]>,
+     /// The accepted recursion chains the aggregation program committed to, in order.
+     pub accepted_chains: Vec<[u32; 8]>,
++    /// Each batch's 64-word public values frame, in order; the proof commits their join.
++    pub frames: Vec<Vec<u32>>,
+ }
+ 
+ fn deserialize_artifact_version<'de, D: serde::Deserializer<'de>>(
+diff --git a/prover_pipeline/src/lib.rs b/prover_pipeline/src/lib.rs
+index c7d0b6f4a5d90b8903a53dbddf02c89984b315de..dcb8025131a26bca0466abeff6fb0ba0432cdd8c 100644
+--- a/prover_pipeline/src/lib.rs
++++ b/prover_pipeline/src/lib.rs
+@@ -57,6 +57,7 @@ use std::path::Path;
+ use std::path::PathBuf;
+ use std::time::Instant;
+ use verifier_common::fsv_binaries::{BlakeMode, FsvDescriptor, FsvProfile, FsvProgram};
++use full_statement_verifier::aggregation::FRAME_WORDS;
+ use verifier_common::USE_REDUCED_BLAKE2_ROUNDS;
+ 
+ #[cfg(feature = "gpu")]
+@@ -1096,11 +1097,16 @@ impl ProgramProver {
+         Ok(output)
+     }
+ 
+-    /// Aggregate final unified-layer artifacts of this session's program, in order, into one
+-    /// proof and continue it to the session's target. Needs a session created with
+-    /// `aggregation`. Every input is verified first; inputs may come from different recursion
+-    /// paths (zero, one, or more unrolled layers).
+-    pub fn aggregate(&mut self, artifacts: &[ProofArtifact]) -> Result<ProofArtifact, String> {
++    /// Join two final unified-layer artifacts of this session's program, in order, into one
++    /// range proof and continue it to the session's target. `frames[i]` is the public values
++    /// frame artifact i commits. Needs a session created with `aggregation`. Every input is
++    /// verified first; inputs may come from different recursion paths (zero, one, or more
++    /// unrolled layers).
++    pub fn aggregate(
++        &mut self,
++        artifacts: &[ProofArtifact],
++        frames: &[[u32; FRAME_WORDS]],
++    ) -> Result<ProofArtifact, String> {
+         use full_statement_verifier::aggregation::{
+             accepted_chains_commitment, MAX_AGGREGATED_PROOFS, MIN_AGGREGATED_PROOFS,
+         };
+@@ -1126,6 +1132,8 @@ impl ProgramProver {
+                 .map_err(|error| format!("aggregated artifact {index}: {error}"))?;
+             public_inputs.push(output[..8].try_into().unwrap());
+         }
++        let frames: Vec<Vec<u32>> = frames.iter().map(|frame| frame.to_vec()).collect();
++        joined_public_input(&public_inputs, &frames)?;
+         let loaded = load_and_validate_program(&self.source, &artifacts[0])?;
+ 
+         let fsv = &self.fsv;
+@@ -1140,6 +1148,7 @@ impl ProgramProver {
+             artifacts
+                 .iter()
+                 .map(|artifact| fsv_input(guest, &artifact.setups, &artifact.proof)),
++            &frame_words(&frames)?,
+         );
+         // Job label for the backend (see `ProofArtifact::batch_id`); not part of the statement.
+         let batch_id = artifacts[0].batch_id;
+@@ -1185,6 +1194,7 @@ impl ProgramProver {
+             aggregation: Some(AggregationClaim {
+                 public_inputs,
+                 accepted_chains: accepted,
++                frames,
+             }),
+         };
+         let state = advance_final_rounds(backend, fsv, state, &mut chain, batch_id);
+@@ -1423,18 +1433,53 @@ pub fn l1_verification_chain_hashes_in_mode(
+     })
+ }
+ 
+-/// The public input words of an aggregated proof over batches with `public_inputs`: keccak-256
+-/// over their little-endian bytes, i.e. `keccak256(abi.encodePacked(public_inputs))` as words.
+-#[must_use]
+-pub fn aggregated_public_input(public_inputs: &[[u32; 8]]) -> [u32; 8] {
++/// keccak-256 of `words` as little-endian bytes, as words.
++fn keccak_le_words(words: &[u32]) -> [u32; 8] {
+     let mut hasher = Keccak256::new();
+-    for word in public_inputs.iter().flatten() {
++    for word in words {
+         hasher.update(word.to_le_bytes());
+     }
+     let digest = hasher.finalize();
+     std::array::from_fn(|i| u32::from_le_bytes(digest[4 * i..4 * i + 4].try_into().unwrap()))
+ }
+ 
++fn frame_words(frames: &[Vec<u32>]) -> Result<Vec<[u32; FRAME_WORDS]>, String> {
++    frames
++        .iter()
++        .map(|frame| {
++            frame
++                .as_slice()
++                .try_into()
++                .map_err(|_| format!("a batch frame has {} words, not {FRAME_WORDS}", frame.len()))
++        })
++        .collect()
++}
++
++/// The public input words of the range proof joined from batches that commit `public_inputs`
++/// with these frames: keccak-256 of the range frame. Fails as the aggregation guest does.
++pub fn joined_public_input(
++    public_inputs: &[[u32; 8]],
++    frames: &[Vec<u32>],
++) -> Result<[u32; 8], String> {
++    use full_statement_verifier::aggregation::join_frames;
++    let frames = frame_words(frames)?;
++    if frames.len() != 2 || public_inputs.len() != 2 {
++        return Err(format!(
++            "a range joins two batches, got {} frames and {} public inputs",
++            frames.len(),
++            public_inputs.len()
++        ));
++    }
++    for (index, (frame, public_input)) in frames.iter().zip(public_inputs).enumerate() {
++        if keccak_le_words(frame) != *public_input {
++            return Err(format!("batch frame {index} does not hash to its proof's output"));
++        }
++    }
++    let range = join_frames(&frames[0], &frames[1])
++        .ok_or_else(|| "batch frames do not join into one range".to_string())?;
++    Ok(keccak_le_words(&range))
++}
++
+ /// Complete caller-trusted verification records for one program and mode.
+ /// Like the binary itself, this file is a trusted input.
+ #[derive(Clone, Debug, Serialize, Deserialize)]
+@@ -1675,12 +1720,9 @@ fn verify_aggregation_claim(artifact: &ProofArtifact, output: &[u32; 16]) -> Res
+     let Some(claim) = &artifact.aggregation else {
+         return Ok(());
+     };
+-    if claim.public_inputs.len() < 2 {
+-        return Err("aggregation claim must list two or more batch public inputs".to_string());
+-    }
+-    if output[..8] != aggregated_public_input(&claim.public_inputs) {
++    if output[..8] != joined_public_input(&claim.public_inputs, &claim.frames)? {
+         return Err(
+-            "aggregated proof output does not match the claimed batch public inputs".to_string(),
++            "aggregated proof output does not match the claimed batch frames".to_string(),
+         );
+     }
+     if artifact.chain_end_params.first()
+diff --git a/tools/cli/README.md b/tools/cli/README.md
+index 060722cbfd8b8793e29812a802ef107547dfb41e..dad238925c26e81b65e4a6ef4b846b01d6125680 100644
+--- a/tools/cli/README.md
++++ b/tools/cli/README.md
+@@ -193,27 +193,29 @@ and says that the Proth proof was not verified.
+ 
+ ## Multi-Batch Proofs
+ 
+-`aggregate` verifies two or more `recursion-unified` artifacts of the same program and proves
+-them as one statement, then continues that proof to `--target` (`recursion-unified`,
+-`compression` or `l1`). The inputs may come from batches that needed different numbers of
+-unrolled layers. The aggregation guest checks that each input's recursion chain is one of the
+-program's three trusted unified chains, outputs the keccak of the inputs' public inputs (what L1
+-computes as `keccak256(abi.encodePacked(publicInputs))`) and starts its chain at a commitment to
+-that chain set. The artifact lists the aggregated batches' public inputs in its `aggregation`
+-field, which `verify` checks against the proven output. The artifact's `batch_id` is an
+-unverified job label, taken from the first input.
++`aggregate` verifies the `recursion-unified` artifacts of two contiguous batches of the zilkworm
++rollup guest program and proves their join as one range statement, then continues that proof to
++`--target` (`recursion-unified`, `compression` or `l1`). The inputs may come from batches that
++needed different numbers of unrolled layers. `--frame` gives each batch's 256-byte public values
++frame. The aggregation guest checks that each input's recursion chain is one of the program's
++three trusted unified chains, that each frame hashes to its input's output, that batch 1's
++terminal triple is batch 2's anchor triple under one schema and chain id, and outputs keccak-256
++of the range frame, the value a single proof of the whole range commits. The artifact lists the
++batches' public inputs and frames in its `aggregation` field, which `verify` checks against the
++proven output. The artifact's `batch_id` is an unverified job label, taken from the first input.
+ 
+ ```bash
+ cargo run --release -p cli -- aggregate \
+   --proof output/batch_1.json --proof output/batch_2.json \
+-  --bin examples/basic_fibonacci/app.bin \
++  --frame output/batch_1.pv --frame output/batch_2.pv \
++  --bin rollup_guest.bin \
+   --target l1 \
+   --output-dir output \
+   --output-file aggregated.json
+ 
+ cargo run --release -p cli -- verify \
+   --proof output/aggregated.json \
+-  --bin examples/basic_fibonacci/app.bin
++  --bin rollup_guest.bin
+ ```
+ 
+ `l1-chain-hashes` prints, for one program and soundness mode, the recursion chain values an L1
+diff --git a/tools/cli/src/main.rs b/tools/cli/src/main.rs
+index dc67b186cfbd9f8698ecae64d8992bc929987b27..54afa5d1857fb87a3222f79a428e470f71c8401e 100644
+--- a/tools/cli/src/main.rs
++++ b/tools/cli/src/main.rs
+@@ -201,11 +201,14 @@ enum Commands {
+         #[clap(flatten)]
+         settings: BackendSettings,
+     },
+-    /// Aggregate final unified-layer artifacts of several batches into one multi-batch proof.
++    /// Join the final unified-layer artifacts of two contiguous batches into one range proof.
+     Aggregate {
+-        /// `recursion-unified` artifacts to aggregate, in batch order (at least two).
++        /// `recursion-unified` artifacts to aggregate, in batch order (two).
+         #[arg(short, long, num_args = 1.., required = true)]
+         proof: Vec<String>,
++        /// Each batch's 256-byte public values frame, in the order of `--proof`.
++        #[arg(long, num_args = 1.., required = true)]
++        frame: Vec<String>,
+         /// Flat ROM image (`objcopy -O binary`); pair with `--text`, or use `--elf` instead.
+         #[arg(short, long, required_unless_present = "elf", conflicts_with = "elf")]
+         bin: Option<String>,
+@@ -552,6 +555,7 @@ fn run_cli() {
+         }
+         Commands::Aggregate {
+             proof,
++            frame,
+             bin,
+             text,
+             elf,
+@@ -568,12 +572,27 @@ fn run_cli() {
+             };
+             let artifacts: Vec<ProofArtifact> =
+                 proof.iter().map(|path| read_artifact(path)).collect();
++            let frames: Vec<[u32; 64]> = frame
++                .iter()
++                .map(|path| {
++                    let bytes = std::fs::read(path)
++                        .unwrap_or_else(|e| panic!("Failed to read frame {path}: {e}"));
++                    assert_eq!(bytes.len(), 256, "Frame {path} is not 256 bytes");
++                    let words: Vec<u32> = bytes
++                        .chunks_exact(4)
++                        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
++                        .collect();
++                    words
++                        .try_into()
++                        .unwrap_or_else(|_| panic!("Frame {path} is not 256 bytes"))
++                })
++                .collect();
+             let source = program_source(bin, text, elf);
+ 
+             let mut prover = ProgramProver::new(source, prover_config)
+                 .unwrap_or_else(|e| panic!("Failed to create prover: {}", e));
+             let artifact = prover
+-                .aggregate(&artifacts)
++                .aggregate(&artifacts, &frames)
+                 .unwrap_or_else(|e| panic!("Aggregation failed: {}", e));
+ 
+             write_artifact(&artifact, &output_dir, &output_file);
+diff --git a/tools/gkr_verifier/full_statement_verifiers/ethproofs_soundcalc/fsv_aggregation_layer_sec_100_blake2_with_compression.elf b/tools/gkr_verifier/full_statement_verifiers/ethproofs_soundcalc/fsv_aggregation_layer_sec_100_blake2_with_compression.elf
+index 303eb5eaa27c882dbbf6dc612b96e3ec1a23e44b..367e9f2d70f15551e39c6c8f2e240f635e449b9c 100755
+GIT binary patch
+delta 34682
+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
+
+delta 33514
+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
+QG-t-wfj^M0MZ7fs2c>^drT_o{
+
+diff --git a/tools/gkr_verifier/full_statement_verifiers/pessimistic_conjecture/fsv_aggregation_layer_sec_100_blake2_with_compression.elf b/tools/gkr_verifier/full_statement_verifiers/pessimistic_conjecture/fsv_aggregation_layer_sec_100_blake2_with_compression.elf
+index d8a2d1be665957f6926f0dfd798a3fb588150075..a353278d8809a39a9570a29910974d417d9aad39 100755
+GIT binary patch
+delta 35121
+zcmbuIe_R~Zx$w{I>@FK5apRJ>jhL*=1~#}MD43unx@%&@NG&S1)S{OZtklv<lo;A#
+z2fC<eX^VGhLoMwE#kk2!{oo50yrnH%QHd|T#fmNVr7ga}mRee|rHYE?KF|DM&-2_r
+zZa<%QKcB;y?|FWlXJ*gLGqW>uSnT<lV-8AtK$&^?0&T13M5+)XqPXC%@Cu<|J!-aj
+zPCWIQ>9h6U6#EpVRm<IYj}~seN6UHm9xZgiQ7!ADqgpU}RLi{ns1`VMRLebl1ms6R
+zenboP9MQ6#I^uIG4Zg$5iWYjx{r63x(dQ0`(_PP%-2D;J7<ayVChlqyr<Vsyw5%St
+z&!wdL++sr<B6+j>#V_0q`dXmJbN9KpkO>P|2dz4*#}l927;siS<lGux+?atbQVore
+zRp(fB*sSBOfY5S#Qmfq0Y_VLY8FgllSqH5;t0yg9aZW~B+?9t0X;qGAHpd&!$p}La
+z8>}A8I>+L$S;t)wG}utJ;Tdmy{G5PpDSM4Nr^l?rW*v8xqO!Lt^%=AKK+ic=IA$HR
+zILoR-R-I$jVY80AD$&n5uv+E@3iPB~espsoXf<S6b;zo7tU7GgaaSEWN{7{T8V&+I
+zn=MCX9ke*hszX+tW7T1+&h6O@U!~vY)<wYlE+4ukewGlvG$FL$1u5|@pAw+p8A!cJ
+ziKi(M-}=#QKKRb#>lFXMgI`kOE|<u^uTR{)8NdJMgzvtq#OXggerC^Y;KSwG3q#=Y
+zJ)4Z>U%^*$IgGW-wHzp6D7ihCgYUw)3;gQt=F4MQO3Is}J%AmkIZ9z{XS7hgu(>c6
+z94l0JD3`{zM=#ZKpK`~xH(#oSu^zir%fVW?OwEd37RzeBOwAs<ES9Z&R1HNx8Vfal
+zG?qE`QJ<=KVwx({+<hXJ8x!iTXGLt6s>A~Ol!0dlME-UEDdPV049~!*PzK)ICgMfu
+zS^ACd`i^W8r=2eIEABoaj4k}ARrgx;ajQ;P^+~Jlv+5_Uy8DE~vN!8qi;r7%!m3YN
+zwcckfJZaV4C(N(<QLFB?>f=_Ou<Dam-DlNLT6Omcw-ta{_gZ}1suNay(yVo@&uVzm
+zs=H5^gZ5FY?zQUUR-LfwlUChl)lXV=_X%^Kf7Ggbt@^lCC#?FUQR|HmfNAigRd=5-
+z_r6E1y4R|YTXn*!Pg-@KRX=If-6zaL!J}5)Yt_fCI$_l(vDRTg_gM{3p4b2bH4?vX
+zop`h9=4^Gl5~<p9)nRpeG*Y$sX{ehcRp;CW^;o28>$krM@@UnT?RSDa3S%^-D*b6_
+zYlh|Kl&Y;y*Mc4_M^mc&PuKd6WQh3J&+_`xyyA4K>v<T<{yjHccePJ<ZK|s3eEbe*
+z2vv1Feg`=7gHZ?^)POTsZVrJ1SdN|#orJ2+G1_5S*-@48^k<<HSdQ+10AX3#3i>;$
+zyto{N<*^-ATb`~4Kd`LiK!C732FuYL@c$Xm-=>2>4s-wz-3A6Z&;cwr!?JQAbWjNf
+zupGS*I)G&*0Qwg~2e2H4<*^H)gIhr#mX$Dc0Lx>r91TMU6`+3s=!d~SEJtB^EDZi(
+zxfzy~o#0=;84M6I)vU3L;LvcfnjO73mL1JhL(Q46YhRpy+i@}Q`j15Z?eB>E*B^&v
+zkCK1e69V)vj%AHys@aMb%U1H?P>>%BMYULFv!-gz`KX)!*<T5?&;R2ep?*RP+~!vd
+zAGh6z_W7|aeM|!fL2yt24hq0Q5F7--LBT)apa230g8g=|zXa?r0sHM>za8u^`6uiz
+ziRoEm+rdE=IM@vic7uZ~aF7KKcK;I&vLFCM54PYQ@RJQ&E*rL7Hu%{Ce)i=5;duc%
+z*{U|S$J~;yTU&9(sP%!@9o8m!*=VRrcU`&X>Dzxi^pB4}?n}LC!T0sYZ`^al^}V6j
+zJ)e)C^;~Pb?MU^WSLQxFbkm0GeQDo*$@h(aWbgUM7mJ2ok8O)Px9^F6<LO6yu4ok;
+z?jheqTyM5-xyrY$xhB3Yx)b)UFF>2yNI~t7-0E{T=}w<(oiKK}_D8PtxtfdOVEks&
+zi+5^)hcDHF(JQpz!}VI`p(9!V&R=p5-wi3@ZY`(zZjeW{%xDzk5iRRb6mm{f%Q+kc
+zc~r}7j%op=1cE4r!R7|rVxPw=pzZp&Tk)tn#@xP?CJ}!?cMCYdQSx2xXw_$4cibsP
+z)%g8xM^)=5)|(2FyzX^J+`nB^oipLc_rRb^c_M-it2U=N?_B!*s?U`I`6XMNc1(Qe
+z+Z+=4_dh4{J)4#I*HVP~m;*ZhEcA6i#J_f>I9=mDqh=|k`Ld(a&Xg6O2a@7;r3A97
+zGylNj3PfI_g~s;7T3xlry$-W<BtG}kjM{+*&IO@TiqZRAZgKjaKfDc5Ec@I`!nY|T
+zsy^dZeeTh-2JU}c_)=URpX(~2b%S2b3m-xUrM^wu1q_&yp{&L^bR56`z-{@iCm_n6
+zlKiWn<4_ND`qF;v@Yv|AW2>%2Ap1tt?B+-;dn}@clqd|cC=9Zws*S<s{-3^%|G%#@
+zUIpJJtZ=cG2_*<63rYw|4wNvITquE_gIea;K`r>&K`ra8gCM_F%h`CX7QX(VmV4+R
+zoO0k6Err^NE9!HtUzJxh9ywprBQZGOt68v`S+JVfu$tM?DC|?Py8rWP!sghkYGZq2
+znsT|C8@)W1+gzmX8Y_zJQufAz(Y;#eQ$ox6oY2Bwf>XOw5Y4NKmiZ?|3%;vpS>J`t
+zfAa~4midfB3!ZXlS+6>@(4QPy&btmRyiV0}Kce~+XKO4lc2o^E9|ea;;f(2MY{%F=
+zYEJV#v7G2V>V?WZu?xqJsBqdJ3rCNrJC!4`on!TIxzI2W*t&VW<B{tJ3NPHf&9P-)
+zyzb!E&0C^A*IT;JwW$t<lGoT1D}QsvK<~j+#j#~qy#LxQj+=K5OkTTLar|cYz<kLA
+zF6GvN+8ci1Rz5LM^r<tKE1!)Qb)L7e8U{*@;lXv5c+>kxRlKJ21?7|Ryzic?+!QPR
+z?gPc&RiHSAiodIlJ*2iD*fEqAbl&B0Y|b2N3OgTnt4;Us84Be)Kc>Rc`9lr6oj*BS
+zt-IenRCvI-)#Lb%bEy0}=cR77^7+6}N0~FlrRc}HKIME&IW!cx+4*p)TKas(&~&x)
+zFK4Tf=L;VguXjRmL2*M#f#Mk&uV455pR0AF`-ZBoOg*Hibxk{mCibO1>UNaw8>&5+
+z`bE`Inmsi8vDANG?`Y2(>il%-EgrSBDQ9S<DmB&Zn7U@jc}J?-<?x1%rQMnO14n7<
+zP~V-Y|C#D2y>h7W%c<FCD|Za_KA8Hp&r#|**7g0=t*Q47!m$uGN7KDS<KIvHv8vC(
+zCEHdl+`JVo$+l{t3%0=}+cqs2-3FIsf%t<i5qG+TZ=JFp4ux>Eh-@;BmENY$!C_3q
+zwvP$*_&O0gevMF{cu>TiI3?7OqQHKr<X`oi7<ld#lq(=tVvjzksE?ge23~*z{nZPg
+z*9?047>u+Y0oQ>-3%v#-@hv>sIAFv(2A-c0`3EMz@j6HBiEA8c;z36&amq39+-)NN
+zs+&YCv)KV78wTPSjNF&-Kmh~wDF@iAV6WyM_`4W*{{Nx93ic`lph5uZz;l}*IF|we
+zs4+b>rfR{LU}S@%5ID#&95}&&GynM&F>nAPePW#x95^8WCj{V>0&qeAPB<z#v|O+c
+z^f(~^Cj{UEdzTb|3+!DGfC~a}NddTY*oR#ZfD;06LI6$(03Eo&fjb{MAAler05>>r
+zLjZ0Fz>RB<LBJMpLjZ2r0#4Whcm#1n0B*2P0sEAESo;Ck3SgfC_9+lR3IvcM1)!%u
+z04Z7!oMgS^h5+1nWdja8;J~9EU+01E&V%0<es8eJJfQEf1JJ^+xwYK4Fr9gzV`!g%
+zz-HhQ4mj&6IL0@NH-*?0zwbd0<kl2St#5k8g+AAuqQNz#&!s!x27w0$m2aK%?Kiy<
+zIKW5O$6YNSs9DdQiDkLqdp#wz%vVAFAY_~S#Od^BK2)<ozTNq@nzjFJHPrHUEHwUh
+zENlM<v25oDvF+m@_-;Q}s2U7V4F+hgqQr8e(Bb^5x@$k!IzNnMwtO&jwrI-NpMO^5
+z?|V!POl*adxHC$A@dhQPIp0xp_rDX%ZFxuCHU3U)SF-{MT8ZsY9BNJ!j)aF`z`~$|
+zkq!rQCI7%FC4WK}1I2GB`Om(J_A6k&0`@ClzXJ9Suy=sH3ihfN2D@Ca4;*snTINO=
+zsg{F@SC#yIZ=i#B!NI%W;9YR=E;vxZfeH?s;J^vlMl}cQMper><XE#$2Jjx(zX$g3
+zf&F`6?*w}%*t@{q1p&aJdkhBbAst5SMpypxy2vkveKQ%r`{3YxaPU4jcpn_Nz<~=K
+zxWR!N#tRHs#ifNdx*!19Q~sO%D%h`rJ#6yvRj_x1y&LRPz&^zsuwWn1H>PNrhur_&
+zL34_lJC+j5g>$1_QI9!5l@#bO1v&(M*tZY-PQ<dCJt_>yfr(qiz*RqkEH(xM5(aW$
+z<2qwNz5wUhS0!LTz6Jxb#~P3k7~sw3!RwP*iW19;Dr$DK63ZTggM#9Sg`y6vyH{wB
+z4hpSzTxiFqg_f8X+R0_1^*I&o$#l4eAKRt|;i?3Vl<E#;TWrVJRyC)2D`d66?M*@q
+zHTI-_`|OmbQ{hzdzV;#iQ>m4y`echkc-tI8e8VAv4>-gsl*0QQ!ud^ySpJqnbUx@1
+zz1<Fxc-$fC{>>rU9(9O}9;lByL{q{cD&eH9>?GLy)FImc1N5No{Fy`4j5tK?vmkrU
+zA*x3mBJ_eoEKaIo^cSjVn^MKZ|4~Kdi>fZVCRDNTJP5{BQSozC6wIn30j2e~s_^_@
+zRkXaSir!zVV&)Z9jK8dkhL?a}cZtzAT%!1|F5zEri6tnZKLEe!5`}NMME{>%qC<6y
+z)fBhzINf3i%CzDZGak1XOm&M9I2UY6gZA^`)V3niEh@LVMe#Pb2xquOq2?CB?QW4C
+zaEs+Ew{U*cEgG(X0(EtfTNGXD7UdDBuXKxoy>L3P-z~;(a*M#tz@Ko7j88(xH$nlP
+zt8j}2;Qm{ov%B1)_9*zc+bv4#p^w9EQF2oQ7=0OxkAR~_2;%E*G4U;k5bC}*2<$<(
+zNVK~}$G^Ho<2T%*uEQ<5-}8vY4?QCNeUDg$va;e46K6c4Raqw{Rz0Fnec+d4sZh>>
+zk_KfxlnqeMhT?^?5z0AGd{EM%Y=W{G%DGVdP(A`>3zYMqWI#C|%2p`bpah^?03{QO
+z1|<k(JCrOa*-%1Ic0kF2av_v3l$}s=q3nW^2jwCt7emR1QUK)=D7&HTfl>(NQYe=}
+z`6!ekD0`t?KJ?46EAF^F^TPA+cV6@36mOl`y~QT19U^nfw{MMX)n`Esez&te4l(1W
+z{LOQPNVmmchWbH?T^ocb1P-l7r|8yXQ^nM;0GZ5luoqdZ8xFndT7!54gi}>Q<ZU+{
+z?sN)K2@Ws_?4S{TxvmGU_=L%I&_39nDoP;>p&SD&#b39LkIA)+3)WaS6+H0srEJi!
+zreMm;8TT_TknC{_V8FINWDMA53~&a1-ZVbC74dw;YOr`^?b|W~m}Hy=PRx%fpJnng
+zCLd;8x7D=Paid{GjaGxr-HaQz(GEk5D;O_CsD2xhcbKe$mKi{wq|oVx<_CpnYE?n%
+z5Ere3<&91;S(E&ZJBnxrwTyciH!xl_82h&ZDBepQwlJ<_+|Ia$@eJd_%c=jg2(ZyV
+z1hDcEA(oYhk_Y>uBAmuoQV^vE#f(D-sN8=g<wd3+X7W{#oBdl`pq?pAGhSfau#a|F
+z#<+!X1>?zmcK=oY;r-O1=OE?jV#<@(P#*ml<)UjTS1?Y$)>?mi43w2ngAg+)W*ww|
+zoaz@bp1F?73rZ<3=}aMfJyq~9hjUC`bOY5dWn9g;fwA7s8WN008P70YWGrr^0i`nz
+zQPxEfZ4jl5s~I;k?qJ-<c%1PpVfg-+NrMocGP(vCjPn>*Fm7c$%y>~|9S*(ApQatI
+zGImx_c^c!XTc~`H@hsyJiH-c9ek*lQ&$yehvy$q27*8^uW;~Z<Gyg9p8;m303S;LX
+zVSUV8;bok`c#v^v6}4~sjLla5A6{!P&tUKb#QZqKK{&A}`La{gKJ9|Tlta9hBE;~n
+zRN;Zmh>ZCila;NH*|h5+%8ih`Z24slAzHtgD#B1Z?EGKRP7R9wjdE8v<zB{pj0YKa
+z{E*srSq$Uf+@!rsp^veDh&t#Trrgaq!MLAs;yJ?}kH2OB{bs`&4>KNRT>J|fz{C{g
+zDaJF5=M2XFtpH|zOC8KHUSPb$xbu(H-v1}c0mdO@qkk)aJg)FIb&$unka2{u$9&WS
+zoS0j<RZ%R5Cbt8d{aXs1Ore``=LYJan{k41KjTh6wfApPtp2S40$Zp;h;bg{P&U=i
+zV_e8M!npV%ojRDfnDP|k8OC#rXRe_3bBq@lFX^noe~>!pyq0n|;{@Y=#))!j-_KYd
+zW(}i^Jyp~}Yc=I|#+{728FwBg_PXe%4I;s~pRvD@I1rupQtoD)VBAj_#$Vzg>Y$(T
+zFym3i#owm(6W^gc#dt<$%>Q$81Mtja)WIC%1;$H^JD;TX{(i~<iH-apk{U33<uMNZ
+zggVG$T*x@W*fT-xTTiXAng8394MzU&WZccT{a0%aOnt`Pj1!F8U$gD4{O>(&H<*V;
+zKjQ%75M%!mwGS{3G0wBu&i{q)QwPJVlt&p)FrH#Ox(?1RjE}iO6O5-UhVgGI%rFJ9
+zi8^T7Ou3bDJL68qts1p&HyMxrW&oW`p_}nSE_G0oN4bu11LG#fb$ij?$UkNP4MqcQ
+zGn1Pbw=!NTW&s?e+`zbraVxUXztv&GC#i!b#;uIo8T+fKeP=c0ZpH~<vwtgqex@*Z
+zm^v6?JkEGh;=}L@*WgPL1uu5&A2jN|O#Ll=3C@4bkGaXKnZoE-sKFeQr!`V}^}Uqq
+z7&kC(xfk|-JAj(Ah3I}IqO?H+MtrUDlUl^u56z!s+FFwOc%;Oe0=7N!Jl-HMKIRJH
+z4FZ{G;6{PWK^^WQ$PIW`LFTf5rHpqOWO*Tz8+RxS1v3D=TOsS?-3pm?ymcWr3^Rx0
+zj3*h-NIbk5ejA4Gyd50c-+6r}^}l?Kur6wt!uWTIf|zG=?;}*+@IA^+j9VFZNZjFt
+z@z*~cQI@2LYr3gJyqP0!p$aCS=}XH0;>Tad>6pQrLb5&H6k21<|B;hY12En>T2laS
+zfICPs<DDd#C!_#y5aJyuS&nz0WX8KuHXHdLZ%f$?=%DzAluH?xGp?5S*Kog}dMcuf
+zf<t=@G(1iHEf21-ng45<!sL(E6pZ}7z~tT`DsLF3+{Cz*ar+v>{(owt5Ops{;K$cw
+z#H&A{4)G?PyoKhNe2H<_sigj6utkd5n82HW#>dY8csEe)0PhUST>dQO>QTzAQiu2z
+z;vGiW9`7*9jCULH1LNO3P~dGx^JB8-Mao{re#QZbW3U&L`so%Oeu?_4GZ~NnW{3V?
+zCKY}TzlM9yr4D8#`4wKcVUZqD@F#p6WCGTB7`Pl<*n_TcI_VF$Ncqc@YYaB>k9DYg
+zg(^gtgIdOojC&dPG0tHAL&!$|))pvW3K5AffGyJc^N2DFHuf5Ne?<dsm-KOsR~T3P
+zn(Ehsz1hDNKqpgJnxO_OjGeDid78u@o+Cu<FC&W6+N)Y1H`KDdprjUVYs-Uf{@+!?
+z{-07V`47rv&n7uP9e%on4y&y(u@_E2+F6Hq>s;=yds3$jcz<117=)YeGUGjXnc>Df
+zVZ2!{%iG~bzRZ1$7j@QvH}+)%d<sBjd?G+*yvZ-~GCT+%Gd>6)^YU*f>-e;Qtgyrs
+z@QDIhj!zlLj87iOJkPlGcT|o~ElB#h@d$&|U_8zs^D=WFeoq{TG{%03KM#lYmUAM?
+ziZuwkVNkYtlRSGKjK9zysKeRUDHlufR2WoUXGfGuh!A(fSA0UO0?TJSwUR#WhBJ%<
+zf0X=V{;!uCfSVY%G47PO8j?%NhKSN&1yl^X**Nfw#TdZCg47|fM`H8$f2jct2LD72
+z(is;pE@xcHc!cpplFj@-ooq1j{hY*4;wcrZQAk>&^gq)8GZ+UMhZ(2;)wYNHk82!Q
+zYcM&?xRCMiTebsJf1L3Y<5|WP%a*;J|7+|9>rh<JxQTJ+J2Ze^#{G;(7|*|F+Qaxa
+z*I>zNuz8iS=Y85?(Fc@^8J97xWZZyh+suDv04-(%w3*z_xQp@pS;<=}_!U;Kr@XQu
+z$y4jGugKb^9Nx0Q=LxL*Yj!x3o-{y*#c<EZ{Fw4NCSPE@#JG41wfCP#c{l)U=0CFo
+zk;N3UDNiykWSqgclyME?-W^Vw{})2E!@wn!BRQ1w7zY_A!c@P3@oLyf^S>V-_Ax%@
+z76~(sFfL<U!?=-gJLAEfI_+>ck8&&Hw2P=b#JGrYDdTF!4LWORW8BSnobmpA8jzoH
+zC*wiJ`Z#NtW<1Y$nX$8g29VA;$k<EAlrEgKK}<+|DP*_yk3<wWwKLM~`H<auCC1&f
+zVmA#S%(!?jm527o4CAkWG{9kkaWUh@qNIc0LuA8JK;MHy%xYVzXoDK>4WESbgGrF%
+z6LxsMa0E_3W+a}){6BwX(jl%<C*xkm&V5P!2%O=}OAgcF%4i9=&g$?LIMP*aNe1vJ
+zTu0POtd~Q2ZIBu;fcdMF9U%J|mlRWZ*Fnm8*HWJS7-i>mYi#EK3Z@WYT+g_T@l4X8
+zk<QCMzSe=kHH?c&ZMl{I>(?6015X3vLB@-WM;J%0w>vQXRWq))+0Oqhb^{C=+~ggM
+zdl?Th9%nqwc=!eyP{QK1{NKeCf@Rd8m2oBGx=&O6@|!4EGp;ikkN@TxH!_99&D6o<
+zt(2!LDf<~$ewNDX8Lt>@<R3GDjN7R}KVuK$${MQgW%9u1sC=Gr81;?*tu0W<9858u
+zVLZ#Yl?Bw!xRY@gu-U&AKq-r`oN*=N8pgGZ^X{NqAi=ov4wnDhm_q1I>R|bclpC3R
+z<S>=b)l;5fJaUBP|M{cTpz<Ed3tvhyo<!nvLFUICLyKRbJP6MT$@0}^DlgO9Xv4@i
+zD33FqWIWBdzmwVzGahBEPq2paZt7sPhw=pDDaJF5XZxuAJY`)h(gv~2xNDF)aQ=vL
+z8sl`v8H@vCvOSFd5NUwB-;4_xi&L@#A!=TvT*tV9ag)rL|65+64%!%ZFz#a9@>^=Z
+z_&dtWj8`Q#uK%6Crv{!kD0><E83!1L|3>XQ{!Y0o$!7lVO*R<WuaEJ_ht$D1<4MNT
+zj75rz?1nWSo2~p`x7J|p#|?~|7<a-uzw&<F%{alhpYiH>mc5<-tIwwnYZ=!wZe-jM
+zqV`>kdl~mx4CCKiWB*0eLDR*QTN$@A?quA*m)Z|A9yJ;Bj~T!OQz$z?9gJK}d7SYi
+z<7vi=H&FX!gN^)W2C&K$oHtT~{!df(-$FUSIK()Qad8dU8~xkq7aNR^8BjUnO2*;C
+zRKMdc%3X|m8TSF3{aXQy-%A}#GM;8U%Xs2`YM<9ixsY+B)n)Z>1yIZsD&y2a4dXh-
+z4UAj5sQu#iDKCFtrwyx2!TAF!&p1Ij$T-ZnfN|yjruGy10Bx9JJi~a7@ybuBz4#er
+z4`VN5y<&nIjGv-B$#|OaEaQw<sC|%en6fSkq=vu2&+9F4F>2q}!z&@rZ>hu9S<0)7
+zD}G1i4a~lm$YK1g{GJ*(=P0K!_Dj4Mo*60mNAjlAm2gftDE-igD}e7{%DZ&~ypOrY
+znEyxqE;Rt-3z};Rz<zj9lkfuN4tR-Emg7sFGUE%NGUH31HXHfBiv@shi`ojf2Kct9
+z%=qT0%;9Cqg^VMNOOmXMLHG$}lzr#n73#3>9m)YFZ+w@^yO?~0$%F6P`d0oAuQiy5
+z-U7x&5`PYUVp&*De&@J_D&ZYkd5hpXv@#bld6~_2{`a1pG?<5<WM<eP!k2VqhxoFt
+z%=qH2%;WF^ugv%&uguFEOos7qWj}ZWSXRI{fMv$Ffn~<Gf@N-$Rsgq13*$D%9VX-P
+zAMQfqZ8R7IEkO3&?a(ILL2o+c3?^^fOy!+SKF;L({itu`A9D+o7!9~iCYLd;l=uhm
+zvs)UBfmtcw!SiVV_=>doG5vKic>>w!-|Db&N7CRC_~mnzje#ZR0N=%yJHYp{We#eT
+z@jY!>UIYD^{aXRx3*NE<zTho0zU(bCzVt2glC%Oi238o09IBs|15*gv4i3UkqfO`0
+z2Z!=5rUrc%Q4TVBXFip8Gx;o&mt6v{wc7z;#1)rNu4Y^(@yihK<lpE+DifDcdwd06
+z_TR_kBRXs7I*>H@3jEp~Fdj=n7v=+q_>R5o5Z|?z8Q;5?c|W{=FEhS}FSFh%b%<L4
+zU*MM&@CAOE@nwFQ@uhy5Jy%oqGWJu}MNn$k1iMuvBcklL?$={L;$zfdQwil|#--O$
+zc^$LwB61jio>FSyW$b4hl-L8wtA8n?WWa+k_JOPQCh8BTIFPqctt`j<-zYZ#=N(EK
+z6u=qLel`Yh4h7jE&ZQtT&Z{8v!p)2&xsm@fqz-YD;{*+|1Dv2iW}K`+W}LJ^<}T*1
+zmvLW`&FlZ+WP|t<oKm%%4|g!6O&Yj^b?`aL=}cb#c`9#b^3gT9o&Uc;4GI_+F)o()
+z0DMK=ixI^Ozfss@VDK*L52vt@w@{}oxAT9(Zm<r;iLWLN&OmmoVPgR2$dDc4Tp2Rs
+zycseVHc-ZCH1GrC-^@-OQinJOZ~_kVV`WF?0O#V6<v1sY%<1gNn!z||G9LfU4)P?0
+zlW-cnybT`3mNsem*JuaR&6G=+ye~%O6HLBr$c_AC22gt+HK=FY$hcMFZ@{5C?e&P#
+z0q=&|V;~J?CXu%Y&QK!r(nG*T|JD`|%)ogpY49RGxx~f*PJtpj#HmnZ#%WPx?r5is
+z)1;XFTLCP8hbrLwDzXEdUqxn|Yei<9bA_<90!D6O+;mLJ|ESO=DIA46l}*8jG7fVX
+z+M9In5!ykRae{GL7u64ak8(wqH0UsZ{_j(T5ylgYrzCzGPTL3PVG0M>1Q>81oWjim
+z%MUKKz5{Dxe9SRdsk4S!&M;+-ZBPb#Mfg_{r4^=JvA0MaOmSn&aRqRS8<|U(yqd9|
+zfLXn4gKtCn?Pr4w=g_g`*a6O^BQwscBl954uOl<gvm<kx)F1eR-~VBP9$5h==#d#G
+z>yf!orR<04CS`e$aUSC$iS;co{tJH`Q6^!{ag+WOl27f4B;y*-cxVT0j8`Py2D@qB
+z_uzRzxV}VxZ@{%;Q4fp>SSR}{^RAQpVg3)x4ZtOg8yGh+o@2boc!jYuH5q_j2FWG8
+zHllRyN=BF`DZBvLt!8ILS+>^TK{(^7*d0-ZFG=dRoRxHlTPz{jBM&kzNn6u5^M4z2
+zFv56}@e<<|#x=<fjQa`ojGNZj%KvR^4GysZ_S;feW7wV7zO&i&YY`g`=NT_CUS-_p
+zrS`)%+xdUoZm<r;Q;ZjV)WHg4XF8R88P{y4@_LJ5{F_IjCZ^EF`6JXpC*xkm{fs9w
+zsQrw|n19Rw=9$70<Fo*E;Ab3UoX5CSqxKaB8~M)+poS^bGj7kK4!Rg87!NX@+(GSU
+zkd6NBEx;6(7&~`T2VTY*j6;m~=TZAoV6%TKfC{Ei!?-D*I%s3u$+(yC$Zl#sv3s4>
+zzZJkVQ<!7Caw&D-yo|D!aR%eUy;OhyUY$0SGKC7p4H2r}!nmDr7vsTw)P7WF4U>##
+z7%v^54ptd^uBP&I#(4*+TrXk`#f-}s*ME#UXky&PxRY^zDY4hZ2yGA(jHekd-bfsX
+z6~@joD)%xDe^Qpi_$wq0aJkL6lyU9NvIF?VgmDYwcE*WYBzw&NgK`7#DC0@S^OceV
+z&|hM_%Gh&=>IbWnY+V26Ne!5<ix?L(uD(6#0QKt_H!^Nz+<nKIy_x^}k_|?B9cDbv
+zc;*Xh4$O4Sc!}{UWB*~>-pc>MwFWa6<S{N{Tvl&8F!d`L*D`Kk+<w%uxAT9O-C!LF
+z6O0ELPkxyOFvEDB@e<>-ubTES{>?S;TMae`8Rs!BX{G^`Gp=S_$GEk{u*c)S89;~G
+zu*Tht`xuWuKm(X!Jj-~2vGeO_Z{!~{0I$&iZB{@Tj6;m~f0G7K%D94Y4dcd#!QSZK
+z>aZ0XjE}WN7<V%s?x6bPjHejSGG0E$^1tY$4$~O>85ewy>PHxtFfM0Y_XC#y8-G9@
+zwleNu+}A_(hZ&DEo?^V%%kuw9FLmgAoU)g3I6>uwjQ2AxWn8QOFY2IyaSP*i##29}
+z_Opx^7%wx{y-!gG8H_`W3mDfAQ2QpvZHzl9>!RaF)Im4nKE}h0r=Fqqvy2xQFB69S
+zFYPDPfuC`ZaUSF1QEFetxRP<L%$WaMo}~`j8Fw*GFdliH+D|Z^W;`dck^fgtQ3uW!
+zDSH`bFfRBx)sHYPVO*YMGym64Q3nl-TNt-9?tPis_cI=0Jh8@B{-6C7b+EvAnX&ja
+z)%X8~a*%Nz<06~w{9pE4>Y$QwE#n5pZFAJVlW{NOev4uJo5^P4G<7h|c#iQRW9J{K
+zy_azY<B-Xi|I7d)Z%_v%jLR8UGj8|`wQphE&bZ59BmbHK^e<5dBa9~)PcvTpJGEb7
+z>|CaDFS60UwFN@&P=x}<5ymBqE8nB`wTv4Ww*Z^{TLE-^Kpi9)4>BHQJR|7S?(>Y7
+z7_W*{tA8tibSHHXU>s&#$hahh+Ltq~W?Yw|Q-ju2${mcm8TT<BUr+6)7|$|Z&{@N(
+zmpbrlq@2z;z_=it>PHxtFxJaiL+!cLK?CC!#_fy~Td4gY<59}Gn4}FN{e0>mz&Omf
+zka5daYTwSdi!hA81ZjZx0k=~Je#RxCq<km*NW33@E4JV7!>i#+rr*N2OJ>af{aHze
+z=wMP-0QNAspYcpKwVz}10F&oQY~=sNFm+Iyn`C@-T7IGt-+IB>Z{-V>r9G5K;0;Jw
+zUcHxc#uaO9=Ks88gK<6Ib@`ft!A*<@8Ba2vj!^pm<Hm!w+`j+6&u%bt!RnQio0z<d
+zaUbIm#*>U^ZMO6OqTOH}30E1X?WX}1UQOA<xQ%gw@vy}({;mAa6lNGNFkWHoDW(DW
+z8CPFJ<pn0=@!t$!m?=y%o@czw*tzzdn*P!m2N@R_Y~&x)U_VoUf8j+&aV6vGYm@R4
+zxLNIl>3QJhm~qd@0mlWu#JF28N&3hm$VUIx7FfI?=@1o0ODIn=o?$%CI4Jo$4G$=U
+zrGUENwq68Sw~t)6Lg*#XU^50#z4mV}%q`?+9Aw-g@ea7JST6ZnhC8g)68{YDjMn`;
+zqOWxrhg+|Wk^%-$c?;bFy%m&4n7pu(%4ZliRZ)3Y70dstpP>qKjMJHeFyp#vYQM;M
+zmGP8*8#VBJmU0^7V#ZC3OBqiyUSX_zZl@jk8HX4bGA?FZ&bWqi4e3u8<+MSRFrNGz
+zF%WroQ1&veI85bfpQr364EtY@G{EC`j63S6gO<A~w;rK9Sx<TYS16atjQM|BZUA0k
+z+=l=1#`u`K;XIQU-Am<*OuowGqhC$x8~NYEI!I^S$9RzOFym_0VJ+kOB%AraA=zN$
+z`>+%t9tR2-7ct(?xR`Mo+s#|n*vkL)YYpZmu3=pMwd5wlfF>D7VpKlJIMhPrT{heK
+z-+LcbXkom<xb}XkKg)QqmC8%LPPwAZWElSr@n;xZqtJj)JlOxy0NMOFL>4TRJ)SC>
+zpho#u;hb;=<Uxz^oDkXkIK*WjpXyB&Es`8(#jxeL1zX@hAixLnpZPBo@LwXBAM-2d
+zZ>QWKF?NWZ+xp1(KcH;B2A&^wekWB7!jn?=3L)F_ZU~?sUfUVP{_W>-633DXy`VV^
+zYankCWZMCDh-+vwu2Cs$A)8T-Tg+yZPf3jOX=Ge~j1d(^k5hxDCn!%b`7GmZ#$jfk
+zVDbu(oBdk>^fQHFi8109<}i|=0gf;(Wn95Hm|)lctxO@zxR-GO<06Ui!ev={m<<`{
+z5i`FMr$8>*pwkANI!#u<x!z>Px!z>P$>e0l$>wCnNh)Q=Nh)Rb>M+Zt+<?<&%8aw$
+z$c(e!$c&TE$c&TC$c&TC$c%Hv$gJaJF>(V=79%rG79%sx6(cjgt|v3T$|W<t)*~~%
+z;vunaJnt_x7|(vojL!kfjL(G1jF;as<D*+L<HKt*<HKu7hVhS2za<;Y=l5jB=l5jB
+z=L2QN=LcoR>j0VYIzVPT4PRp&Mj@VuuQlMPWQ?cLvK&vNWrove!gv-f%W>XNnQ?kv
+zn{{KifH|A(24tMKTV|YAQ)ZmkQ)Zk!S7w}1S!SG7TV{NS)neV)5Am^CSpgrLl^Gwc
+zmKh(nml<EdkQragkr`jrk{Ms$Ga2UpFb)Ke3}gjN4l<j|`1h?dsGt0J#4P}LWGn&;
+zhr=Pz5RdKs79WK}yZym`#E3`IQTsquW*vH$?FL}l!CPnUf@?Q4C<ZUs!8Y3))Lzhk
+z5j*fijexzvB`!Vo!^4qndXv!*F_gW~uc=_ODt=?Ehq<0!cvkf<z;$mY`82TSgn5KV
+z`<D&<WH%o&ejB;}EW5vB*WMM`c)?CX$!LRE-#TOc?+h!}x6T|ncJE!0T^r4RrBi7&
+zr-=DuKe;RN*JGvik&Mk3UGn+cs;Uls{^Cn^|I5)k@2b9A{L2m3-E-{F-I0u;=kAWg
+z&U1K996R`}NT$Q{%+MFV71^S!tGvtnCzj_Nd$>Jvp3-*ghwYJU|3B`Eh}Wbq!{`k{
+F`!9PI0I&c6
+
+delta 34018
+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
+
+diff --git a/tools/gkr_verifier/src/fsv_common/ethproofs_soundcalc/common_fsv_aggregation_sec_100.rs b/tools/gkr_verifier/src/fsv_common/ethproofs_soundcalc/common_fsv_aggregation_sec_100.rs
+index 5ade9be3f5a7d7dd75e2e30d06552c7ce8be0e48..3a6e2706e8e46a3485949ad5bcadc4dcdcf3265f 100644
+--- a/tools/gkr_verifier/src/fsv_common/ethproofs_soundcalc/common_fsv_aggregation_sec_100.rs
++++ b/tools/gkr_verifier/src/fsv_common/ethproofs_soundcalc/common_fsv_aggregation_sec_100.rs
+@@ -11,9 +11,10 @@ unsafe extern "C" fn start_rust() -> ! {
+     main()
+ }
+ 
+-// Multi-batch aggregation: verifies several final unified-layer proofs of this soundness mode
+-// whose recursion chains are in the accepted set read from the ND source, and outputs the keccak
+-// of their outputs and a chain committing to that set (`full_statement_verifier::aggregation`).
++// Range join: verifies two final unified-layer proofs of this soundness mode whose recursion
++// chains are in the accepted set read from the ND source, checks their public values frames join,
++// and outputs keccak of the range frame and a chain committing to that set
++// (`full_statement_verifier::aggregation`).
+ unsafe fn workload() -> ! {
+     let Ok(regs) = full_statement_verifier::aggregation::verify_aggregated_unified_recursion_layers::<
+         CSRBasedSource,
+diff --git a/tools/gkr_verifier/src/fsv_common/pessimistic_conjecture/common_fsv_aggregation_sec_100.rs b/tools/gkr_verifier/src/fsv_common/pessimistic_conjecture/common_fsv_aggregation_sec_100.rs
+index 64a93a139c2bdbf5d93a09fe2f2863514b84b4ac..21a36404f5a730fb98273516cf52ee1cd2355e19 100644
+--- a/tools/gkr_verifier/src/fsv_common/pessimistic_conjecture/common_fsv_aggregation_sec_100.rs
++++ b/tools/gkr_verifier/src/fsv_common/pessimistic_conjecture/common_fsv_aggregation_sec_100.rs
+@@ -11,9 +11,10 @@ unsafe extern "C" fn start_rust() -> ! {
+     main()
+ }
+ 
+-// Multi-batch aggregation: verifies several final unified-layer proofs of this soundness mode
+-// whose recursion chains are in the accepted set read from the ND source, and outputs the keccak
+-// of their outputs and a chain committing to that set (`full_statement_verifier::aggregation`).
++// Range join: verifies two final unified-layer proofs of this soundness mode whose recursion
++// chains are in the accepted set read from the ND source, checks their public values frames join,
++// and outputs keccak of the range frame and a chain committing to that set
++// (`full_statement_verifier::aggregation`).
+ unsafe fn workload() -> ! {
+     let Ok(regs) = full_statement_verifier::aggregation::verify_aggregated_unified_recursion_layers::<
+         CSRBasedSource,

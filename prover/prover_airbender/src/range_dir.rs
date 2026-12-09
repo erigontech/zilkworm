@@ -295,9 +295,10 @@ fn prove_second_batch(
     let (second, artifact, batch_ms) =
         execute_and_prove(config, files, session, path, ProofTarget::RecursionUnified, None, event)?;
     ensure!(proof_output(&artifact) == second.digest, "the batch proof does not commit its public values");
-    batches::combine_frames(&first.public_values, &second.public_values)?;
+    batches::join_frames(&first.public_values, &second.public_values)?;
+    let frames = [batches::frame_words(&first.public_values)?, batches::frame_words(&second.public_values)?];
     let t = Instant::now();
-    let aggregated = session.aggregate(&[prev_artifact, artifact]).map_err(|e| eyre!("aggregate: {e}"))?;
+    let aggregated = session.aggregate(&[prev_artifact, artifact], &frames).map_err(|e| eyre!("aggregate: {e}"))?;
     let aggregate_ms = t.elapsed().as_millis() as u64;
     let prove_ms = batch_ms + aggregate_ms;
     event["timings"]["proveMs"] = json!(prove_ms);
@@ -313,13 +314,7 @@ fn prove_second_batch(
         alloy_primitives::hex::encode_prefixed(&first.public_values),
         alloy_primitives::hex::encode_prefixed(&second.public_values)
     ]);
-    event["mid"] = json!(report.mid);
-    calldata(config, dir, event)?;
-    if config.calldata_bin.is_some() {
-        let mid: [u8; batches::MID_BYTES] = fs::read(dir.join("mid.bin"))?.try_into().map_err(|_| eyre!("bad mid.bin"))?;
-        event["calldataBytes"] = json!(batches::prefix_calldata(dir, &mid)?);
-    }
-    Ok(())
+    calldata(config, dir, event)
 }
 
 fn proof_output(artifact: &ProofArtifact) -> alloy_primitives::B256 {
@@ -496,7 +491,7 @@ mod tests {
             Err("no prover".into())
         }
 
-        fn aggregate(&mut self, _: &[ProofArtifact]) -> Result<ProofArtifact, String> {
+        fn aggregate(&mut self, _: &[ProofArtifact], _: &[[u32; batches::FRAME_WORDS]]) -> Result<ProofArtifact, String> {
             Err("no prover".into())
         }
     }

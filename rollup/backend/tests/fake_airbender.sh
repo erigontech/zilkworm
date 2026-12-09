@@ -23,7 +23,7 @@ setup=',"setupMs":21'
 pv=${FAKE_AB_PV:-0x$(printf 'ab%.0s' $(seq 256))}
 pvk=${FAKE_AB_PV_KECCAK:-0x78b8b933f9f832bc8f522aa3875faad2e3cad2cc35094f0c95566f4995006210}
 range_one() {
-    local f=$1 job n real ev prev= mid kind=range
+    local f=$1 job n real ev prev= kind=range
     job=$(basename "$f" .range)
     case "$f" in *.batch) job=$(basename "$f" .batch); kind=batch ;; esac
     [ -f "$in/$job.prev" ] && prev=$(cat "$in/$job.prev")
@@ -39,14 +39,13 @@ range_one() {
     else
         agg=; aggt=
         if [ -n "$prev" ]; then
-            mid=0x$(printf '%072d' 5)
-            agg=",\"prev\":\"$prev\",\"mid\":\"$mid\",\"batchBlocks\":[1,$n],\"batchPublicValuesKeccak\":[\"$pvk\",\"$pvk\"],\"batchPublicValues\":[\"$pv\",\"$pv\"],\"batchProveMs\":20"
+            agg=",\"prev\":\"$prev\",\"batchBlocks\":[1,$n],\"batchPublicValuesKeccak\":[\"$pvk\",\"$pvk\"],\"batchPublicValues\":[\"$pv\",\"$pv\"],\"batchProveMs\":20"
             aggt=',"batchMs":6,"aggregationMs":8'
             rm -f "$in/$job.prev"
         fi
         printf 'c0de%064x' "$n" > "$out/$job/calldata.hex"
         echo "{\"publicValues\":\"$pv\"}" > "$out/$job/statement.json"
-        ev="{\"prover\":\"zilkworm-airbender\",\"event\":\"proof\",\"job\":\"$job\",\"blocks\":$n,\"cycles\":$((n * 1000)),\"publicValues\":\"$pv\",\"publicValuesKeccak\":\"$pvk\"$agg,\"publicInput\":\"0x$(printf '%064d' 7)\",\"auxInput\":\"0x$(printf '%064d' 9)\",\"artifactBytes\":505,\"calldataBytes\":34,\"timings\":{\"queueMs\":1,\"executeMs\":3,\"proveMs\":30,\"baseMs\":11,\"recursionMs\":4,\"compressionMs\":2,\"l1WrapMs\":13,\"calldataMs\":5,\"totalMs\":40$aggt},\"gpu\":\"$gpu\",\"real\":$real$setup}"
+        ev="{\"prover\":\"zilkworm-airbender\",\"event\":\"proof\",\"job\":\"$job\",\"blocks\":$n,\"cycles\":$((n * 1000)),\"publicValues\":\"$pv\",\"publicValuesKeccak\":\"$pvk\"$agg,\"publicInput\":\"$pvk\",\"auxInput\":\"0x$(printf '%064d' 9)\",\"artifactBytes\":505,\"calldataBytes\":34,\"timings\":{\"queueMs\":1,\"executeMs\":3,\"proveMs\":30,\"baseMs\":11,\"recursionMs\":4,\"compressionMs\":2,\"l1WrapMs\":13,\"calldataMs\":5,\"totalMs\":40$aggt},\"gpu\":\"$gpu\",\"real\":$real$setup}"
     fi
     setup=
     echo "$ev" > "$out/$job/result.json"

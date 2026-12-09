@@ -278,8 +278,8 @@ enum Command {
     },
 
     /// Prove two contiguous batches of a range to the final unified layer, aggregate them and
-    /// wrap once for L1; writes the artifact, the range's public_values.bin, mid.bin, statement.json
-    /// and, with --calldata-bin, calldata.hex (mid || wrap calldata)
+    /// wrap once for L1; writes the artifact, the range's public_values.bin, statement.json and,
+    /// with --calldata-bin, calldata.hex
     ProveBatches {
         /// MFBD envelope of the first batch
         #[arg(long)]
