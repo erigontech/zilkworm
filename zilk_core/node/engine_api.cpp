@@ -1656,7 +1656,7 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 ",\"db_slot\":" + std::to_string(job.out.us.db_slot) +
                                 ",\"db_code\":" + std::to_string(job.out.us.db_code) +
                                 ",\"pf_join\":" + std::to_string(job.out.us.pf_join) +
-                                ",\"pf_join_cw\":" + std::to_string(job.out.us.pf_join_cw) +
+                                ",\"pf_join_warm\":" + std::to_string(job.out.us.pf_join_warm) +
                                 ",\"pf_jobs\":" + std::to_string(job.out.us.pf_jobs) +
                                 ",\"pf_warm\":" + std::to_string(job.out.us.pf_warm) +
                                 ",\"pf_skip\":" + std::to_string(job.out.us.pf_skip) +

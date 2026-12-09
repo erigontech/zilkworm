@@ -2480,9 +2480,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.attrib.race_off_us = us32(sp.k_race.off_ns.load(std::memory_order_relaxed));
             out.attrib.warm_mf = static_cast<uint32_t>(std::min<uint64_t>(sp.k_warm.mf.load(std::memory_order_relaxed), UINT32_MAX));
             out.attrib.warm_off_us = us32(sp.k_warm.off_ns.load(std::memory_order_relaxed));
-            const int64_t cw_stop = sp.chain_warm_stop_ns.load(std::memory_order_relaxed);
-            const int64_t cw_end = sp.chain_warm_end_ns.load(std::memory_order_relaxed);
-            if (cw_stop != 0 && cw_end > cw_stop) out.us.pf_join_cw = us32(static_cast<uint64_t>(cw_end - cw_stop));
+            const int64_t cw_stop = sp.join_stop_ns.load(std::memory_order_relaxed);
+            const int64_t cw_end = sp.warm_end_ns.load(std::memory_order_relaxed);
+            if (cw_stop != 0 && cw_end > cw_stop) out.us.pf_join_warm = us32(static_cast<uint64_t>(cw_end - cw_stop));
         }
         note_poolsplit();  // the workers are joined: the split by the pool's warmed marks (§1.7.5)
         out.prewarm_keys = spec_jobs.size();  // after the join: workers append under jobs_mu

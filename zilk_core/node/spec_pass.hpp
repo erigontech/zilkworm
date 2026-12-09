@@ -320,7 +320,7 @@ struct SpecPass {
     //! the dtor does it on every other way out, after telling the workers to stop.
     void join_launcher() {
         if (cfg.log_detail && chain_warm_stop.load(std::memory_order_relaxed) == 0) {
-            chain_warm_stop_ns.store(clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+            join_stop_ns.store(clock::now().time_since_epoch().count(), std::memory_order_relaxed);
         }
         chain_warm_stop.store(1, std::memory_order_relaxed);  // a warm-only run is moot past the serial pass
         if (drains_stop_at_join()) {
@@ -330,7 +330,8 @@ struct SpecPass {
         if (prewarm_launcher->joinable()) prewarm_launcher->join();
     }
 
-    //! --chain-warm: the join cuts the drains behind chain_warm(); the prefetch warms what they left (no prefetch: they finish).
+    //! --chain-warm: the join stops the drains; the prefetch warms the paths they left (--root-writes-only: the read-only
+    //! ones in late_work). No prefetch: they finish. Not every block: that cut is --warm-yield, which lost on both nodes.
     bool drains_stop_at_join() const noexcept {
         return shared_warm && !chain_warm_jobs.empty() && cfg.prefetch_threads > 1;
     }
@@ -445,8 +446,8 @@ struct SpecPass {
     std::atomic<size_t> chain_warm_next{0};
     std::atomic<uint8_t> chain_warm_stop{0};
     std::atomic<uint64_t> chain_warm_runs{0}, chain_warm_reads{0}, chain_warm_ns{0};
-    //! --log-detail: the join's stop, and the last end of a worker's chain_warm + drain (clock ns); pf_join_cw.
-    std::atomic<int64_t> chain_warm_stop_ns{0}, chain_warm_end_ns{0};
+    //! --log-detail: the join's stop, and the last end of a worker's chain_warm + drain (clock ns); pf_join_warm.
+    std::atomic<int64_t> join_stop_ns{0}, warm_end_ns{0};
     bool settled_{false};  //!< both joins done before a hand-over: the destructor has nothing to do (see settle)
 
     // The pass's own code (spec_pass.cpp): the workers, the warming, the re-speculation's threads.
