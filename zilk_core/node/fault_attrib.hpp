@@ -48,6 +48,10 @@ std::string store_dev_stat_path(const std::string& store_path) noexcept;
 
 //! store_dev_stat_path over a given sysfs root ("/sys" in production; tests use a fake tree).
 std::string store_dev_stat_path_at(const std::string& store_path, const std::string& sysfs_root) noexcept;
+//! The same resolution for the device's inflight counter: /sys/dev/block/<maj:min>/inflight,
+//! the parent disk's file when the partition has none. Empty when absent (containers, tmpfs).
+std::string store_dev_inflight_path(const std::string& store_path) noexcept;
+std::string store_dev_inflight_path_at(const std::string& store_path, const std::string& sysfs_root) noexcept;
 //! resolve_cgroup_dir's core over a /proc/self/cgroup text and a cgroup sysfs root (tests use a fake tree).
 std::string resolve_cgroup_dir_at(std::string_view proc_cgroup, const std::string& root) noexcept;
 

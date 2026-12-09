@@ -1,8 +1,9 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// CritReadGate's device meter: the store device's /sys inflight counter, resolved once
-// and read at one in sixteen of the engine's database lookups (crit_read_gate.hpp).
+// CritReadGate's device meter: the store device's /sys inflight counter (resolved by
+// fault_attrib's store_dev_inflight_path), read at one in sixteen of the engine's
+// database lookups (crit_read_gate.hpp).
 
 #include "crit_read_gate.hpp"
 
@@ -11,53 +12,12 @@
 
 #ifdef __linux__
 #include <fcntl.h>
-#include <limits.h>
-#include <sys/stat.h>
-#include <sys/sysmacros.h>
 #include <unistd.h>
 #endif
 
+#include <zilk_core/node/fault_attrib.hpp>
+
 namespace zilkworm::host {
-
-namespace {
-
-bool readable_(const std::string& path) noexcept {
-#ifdef __linux__
-    return ::access(path.c_str(), R_OK) == 0;
-#else
-    (void)path;
-    return false;
-#endif
-}
-
-//! /sys/dev/block/<maj:min>/inflight of the filesystem device holding `store_path`;
-//! the parent disk's file when the device is a partition without one. Empty when absent.
-std::string store_dev_inflight_path(const std::string& store_path) noexcept {
-#ifdef __linux__
-    try {
-        struct stat st{};
-        if (store_path.empty() || ::stat(store_path.c_str(), &st) != 0) return {};
-        const std::string node = "/sys/dev/block/" + std::to_string(major(st.st_dev)) + ":" + std::to_string(minor(st.st_dev));
-        char real[PATH_MAX];
-        if (::realpath(node.c_str(), real) == nullptr) return {};  // /sys/dev/block absent (some containers, tmpfs)
-        const std::string dir{real};
-        if (readable_(dir + "/inflight")) return dir + "/inflight";
-        const size_t slash = dir.rfind('/');
-        if (slash != std::string::npos && slash > 0) {
-            const std::string parent = dir.substr(0, slash);
-            if (readable_(parent + "/inflight")) return parent + "/inflight";
-        }
-        return {};
-    } catch (...) {
-        return {};
-    }
-#else
-    (void)store_path;
-    return {};
-#endif
-}
-
-}  // namespace
 
 CritReadGate::~CritReadGate() {
 #ifdef __linux__

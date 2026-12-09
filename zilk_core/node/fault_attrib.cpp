@@ -140,6 +140,21 @@ bool readable(const std::string& path) noexcept {
     return ::access(path.c_str(), R_OK) == 0;
 }
 
+//! The realpath of the sysfs node of the filesystem device holding `store_path`; empty when absent.
+std::string store_dev_dir_at(const std::string& store_path, const std::string& sysfs_root) noexcept {
+    try {
+        struct stat st{};
+        if (store_path.empty() || ::stat(store_path.c_str(), &st) != 0) return {};
+        const std::string node = sysfs_root + "/dev/block/" + std::to_string(major(st.st_dev)) + ":" +
+                                  std::to_string(minor(st.st_dev));
+        char real[PATH_MAX];
+        if (::realpath(node.c_str(), real) == nullptr) return {};  // /sys/dev/block absent (some containers, tmpfs)
+        return std::string{real};
+    } catch (...) {
+        return {};
+    }
+}
+
 }  // namespace
 #endif
 
@@ -191,14 +206,10 @@ std::string resolve_cgroup_dir() noexcept {
 std::string store_dev_stat_path_at(const std::string& store_path, const std::string& sysfs_root) noexcept {
 #ifdef __linux__
     try {
-        struct stat st{};
-        if (store_path.empty() || ::stat(store_path.c_str(), &st) != 0) return {};
-        const std::string node = sysfs_root + "/dev/block/" + std::to_string(major(st.st_dev)) + ":" + std::to_string(minor(st.st_dev));
-        char real[PATH_MAX];
-        if (::realpath(node.c_str(), real) == nullptr) return {};  // /sys/dev/block absent (some containers, tmpfs)
+        const std::string path = store_dev_dir_at(store_path, sysfs_root);
+        if (path.empty()) return {};
         // A partition's sysfs node sits in its disk's directory: the disk's stat has the flush counters,
         // a partition's are always 0 (proc_diskstats(5)).
-        const std::string path{real};
         const size_t slash = path.rfind('/');
         if (slash != std::string::npos && slash > 0) {
             const std::string parent = path.substr(0, slash);
@@ -215,8 +226,34 @@ std::string store_dev_stat_path_at(const std::string& store_path, const std::str
 #endif
 }
 
+std::string store_dev_inflight_path_at(const std::string& store_path, const std::string& sysfs_root) noexcept {
+#ifdef __linux__
+    try {
+        const std::string dir = store_dev_dir_at(store_path, sysfs_root);
+        if (dir.empty()) return {};
+        if (readable(dir + "/inflight")) return dir + "/inflight";
+        const size_t slash = dir.rfind('/');
+        if (slash != std::string::npos && slash > 0) {
+            const std::string parent = dir.substr(0, slash);
+            if (readable(parent + "/inflight")) return parent + "/inflight";
+        }
+        return {};
+    } catch (...) {
+        return {};
+    }
+#else
+    (void)store_path;
+    (void)sysfs_root;
+    return {};
+#endif
+}
+
 std::string store_dev_stat_path(const std::string& store_path) noexcept {
     return store_dev_stat_path_at(store_path, "/sys");
+}
+
+std::string store_dev_inflight_path(const std::string& store_path) noexcept {
+    return store_dev_inflight_path_at(store_path, "/sys");
 }
 
 FaDevReader::~FaDevReader() {
