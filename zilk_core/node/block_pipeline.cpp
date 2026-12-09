@@ -2597,18 +2597,19 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 evmc::bytes32 slot{};
             };
             std::vector<RawJob> raw;
-            // The paths the shared warming walked are in the node cache already; skip them only if it walked every path
-            // of their class (a cancelled or cut drain leaves some unwalked, and which ones is not recorded). With
-            // --warm-reads late the read-only queue was not walked before this prefetch: its paths are warmed here.
+            // The paths the shared warming walked are in the node cache already: skip a published path unless it was
+            // left queued (a stopped or yielded drain), and only when warmed + left = distinct (a throw loses paths
+            // unrecorded). With --warm-reads late the read-only queue was not walked before this prefetch: warmed here.
+            const auto voucher = [&](prefetch::WarmQueue& q, uint32_t done) -> const prefetch::WarmQueue* {
+                return done + q.freeze_left() >= q.distinct() ? &q : nullptr;
+            };
             const prefetch::WarmQueue* const warmed_wr =
-                cfg_.prefetch_skip_warmed && sp.shared_warm && warm_queue &&
-                        sp.warm_wr_done.load(std::memory_order_relaxed) >= warm_queue->distinct()
-                    ? &*warm_queue
+                cfg_.prefetch_skip_warmed && sp.shared_warm && warm_queue
+                    ? voucher(*warm_queue, sp.warm_wr_done.load(std::memory_order_relaxed))
                     : nullptr;
             const prefetch::WarmQueue* const warmed_ro =
-                cfg_.prefetch_skip_warmed && sp.shared_warm && sp.warm_late && !sp.late_class &&
-                        sp.warm_ro_done.load(std::memory_order_relaxed) >= sp.warm_late->distinct()
-                    ? &*sp.warm_late
+                cfg_.prefetch_skip_warmed && sp.shared_warm && sp.warm_late && !sp.late_class
+                    ? voucher(*sp.warm_late, sp.warm_ro_done.load(std::memory_order_relaxed))
                     : nullptr;
             if (root_writes_only) {
                 // The fold ahead reads only the written keys' paths (the read-only
@@ -2695,8 +2696,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                 r.is_slot ? std::bit_cast<evmc::bytes32>(::silkworm::keccak256(ByteView{r.slot.bytes, 32}))
                                           : owner_of(r.addr);
                             const prefetch::PathJob j2{r.is_slot ? owner_of(r.addr) : evmc::bytes32{}, key};
-                            if ((warmed_wr != nullptr && warmed_wr->published(j2)) ||
-                                (warmed_ro != nullptr && warmed_ro->published(j2))) {
+                            if ((warmed_wr != nullptr && warmed_wr->published(j2) && !warmed_wr->was_left(j2)) ||
+                                (warmed_ro != nullptr && warmed_ro->published(j2) && !warmed_ro->was_left(j2))) {
                                 ++mine_skipped;
                                 continue;
                             }

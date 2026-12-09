@@ -338,6 +338,49 @@ TEST_CASE("WarmQueue: stop() ends a drain at the path in hand and a wait at once
     CHECK(after.load() == 0);
 }
 
+TEST_CASE("WarmQueue: the paths a stop() leaves stay queued, freeze_left() records exactly them, and reopen() drains them",
+          "[node][warm][queue][cancel][prefetch-skip]") {
+    WarmQueue q{1, 1, nullptr};
+    std::vector<PathJob> all;
+    for (uint64_t i = 0; i < 50; ++i) all.push_back(job(i));
+    q.publish(all);
+    q.producer_done();
+    std::atomic<bool> in_hand{false}, release{false};
+    PathJob first{};
+    WarmTimes times;
+    std::thread holder([&] {
+        q.drain(
+            [&](const PathJob& j) {
+                first = j;
+                in_hand.store(true);
+                while (!release.load()) std::this_thread::yield();
+                return size_t{1};
+            },
+            &times);
+    });
+    REQUIRE(eventually([&] { return in_hand.load(); }));
+    q.stop();
+    release.store(true);
+    holder.join();
+    REQUIRE(times.jobs == 1);
+    CHECK(q.queued() == all.size() - 1);  // the rest of the chunk went back, none dropped
+    CHECK(q.freeze_left() == all.size() - 1);
+    CHECK(times.jobs + q.queued() == q.distinct());  // warmed + left = distinct: the per-path skip may hold
+    CHECK_FALSE(q.was_left(first));
+    size_t left = 0;
+    for (const PathJob& j : all) left += q.was_left(j) ? 1 : 0;
+    CHECK(left == all.size() - 1);
+    q.reopen();
+    std::atomic<unsigned> after{0};
+    q.drain([&](const PathJob& j) {
+        CHECK(!(j == first));
+        after.fetch_add(1);
+        return size_t{1};
+    });
+    CHECK(after.load() == all.size() - 1);
+    CHECK(q.queued() == 0);
+}
+
 TEST_CASE("WarmQueue: --warm-yield stops a drain at the path in hand, and a later drain warms the rest",
           "[node][warm][queue][yield]") {
     WarmQueue q{1, 1, nullptr};
@@ -2283,7 +2326,7 @@ TEST_CASE("The VALID line carries the warming's figures after the older parts, a
                                           "spec_await1_us", "spec_race_run_n",    "spec_race_run_us",
                                           "spec_race_queued_n", "spec_race_fallback_n",
                                           "spec_race_run_caps", "db_account",         "db_slot",
-                                          "db_code",        "pf_join",            "pf_join_cw",         "pf_jobs",            "pf_warm",
+                                          "db_code",        "pf_join",            "pf_join_warm",         "pf_jobs",            "pf_warm",
                                           "pf_skip",
                                           "wit_encode",     "wit_assemble"};
     REQUIRE(parts.size() >= before.size() + 11);
