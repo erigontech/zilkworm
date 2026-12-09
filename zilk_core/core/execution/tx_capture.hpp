@@ -650,6 +650,7 @@ class ReuseTable {
                                   bool* race_it = nullptr) noexcept {
         if (i >= caps_.size()) return nullptr;
         uint8_t s = ready_[i].load(std::memory_order_acquire);
+        if ((s == kQueued || s == kRunning) && pipe_hold) s = wait_held(i);
         if (s == kPublished) return &caps_[i];
         const auto raced = [&] {
             ++srace.n;
@@ -709,7 +710,37 @@ class ReuseTable {
         return s == kPublished ? &caps_[i] : nullptr;
     }
 
+    //! --exec-start pipelined: true while the barrier would still hold the pass back (SpecPass::launch); dropped
+    //! once it says false. Serial side only.
+    std::function<bool()> pipe_hold;
+    uint32_t pipe_waits{0};      //!< waits on a capture still to come while the hold was on
+    uint64_t pipe_waited_us{0};  //!< ... their time
+
   private:
+    //! --exec-start pipelined: waits while i is still to come and the barrier holds; the state it leaves.
+    uint8_t wait_held(size_t i) noexcept {
+        uint8_t s = ready_[i].load(std::memory_order_acquire);
+        if (!pipe_hold()) {
+            pipe_hold = nullptr;
+            return s;
+        }
+        ++pipe_waits;
+        const auto t0 = std::chrono::steady_clock::now();
+        unsigned spins = 0;
+        while ((s = ready_[i].load(std::memory_order_acquire)) == kQueued || s == kRunning) {
+            if (++spins < 64) continue;
+            spins = 0;
+            if (!pipe_hold()) {
+                pipe_hold = nullptr;
+                break;
+            }
+            std::this_thread::yield();
+        }
+        pipe_waited_us += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+        return s;
+    }
+
     //! Waits for transaction i's mark to leave kRunning, until the safety cap `cap`. The mark is cleared on every
     //! way a worker leaves (unqueue), so without the cap the wait is finite; the cap is for a bug, and the state
     //! it returns says which way it ended. Spins and yields for the first millisecond -- a publish wakes it at

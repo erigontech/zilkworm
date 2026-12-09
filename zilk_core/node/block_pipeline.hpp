@@ -348,6 +348,11 @@ class BlockPipeline {
         //! --exec-start-cap-us-choices: each block draws one of these as its cap (a hash of its number, uniform) and
         //! the VALID line says which (cap_us). Wins over exec_start_cap_us. Empty = off.
         std::vector<uint32_t> exec_start_cap_us_choices;
+        //! --exec-start (needs spec_race): kBarrier = the pass starts at the release; kPipelined = it starts at the
+        //! launch and, at a capture still to come, waits until it publishes or the barrier would have released
+        //! (never runs it earlier), then goes on as after the release; kRandom = each block draws (VALID exec_start).
+        enum class ExecStart : uint8_t { kBarrier, kPipelined, kRandom };
+        ExecStart exec_start{ExecStart::kBarrier};
         //! Keep what the speculative pass produced per transaction and let the
         //! serial pass check it: 0 = off, 1 = shadow (validate, execute anyway
         //! and compare; changes nothing), 2 = apply (a capture whose every

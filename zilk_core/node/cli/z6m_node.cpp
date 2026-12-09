@@ -705,6 +705,11 @@ void usage() {
         "  --exec-start-cap-us-choices <a,b,..> each block draws one of these caps (us; a hash of its\n"
         "                         number) and its VALID line has cap_us (none on a block that is\n"
         "                         not speculated). For A/B in one run\n"
+        "  --exec-start <barrier|pipelined|random> (needs --spec-race on) barrier: the serial pass\n"
+        "                         starts at the release (default). pipelined: it starts at the\n"
+        "                         launch and waits at a capture still to come until it publishes or\n"
+        "                         the barrier would have released. random: each block draws; its\n"
+        "                         VALID line has exec_start 0/1\n"
         "  --spec-race <on|off>   with --reuse-speculation on: release the serial pass\n"
         "                         at the cap (--exec-start-cap-ms/-us/-us-choices, 4 ms when unset)\n"
         "                         and let it run beside the workers still going: it\n"
@@ -1132,6 +1137,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     uint32_t exec_start_cap_us = 0;      // --exec-start-cap-us (0 is a value: no wait)
     bool exec_start_cap_us_given = false;
     std::vector<uint32_t> exec_start_cap_us_choices;  // --exec-start-cap-us-choices a,b,c
+    auto exec_start = BlockPipeline::Config::ExecStart::kBarrier;  // --exec-start
+    bool exec_start_given = false;
     uint8_t reuse_mode = node_defaults::kReuseMode;
     bool reuse_given = false;           // --reuse-speculation was given
     bool spec_race = node_defaults::kSpecRace;              // --spec-race: the serial pass released at the cap, running beside the workers
@@ -1677,6 +1684,15 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (!num("--exec-start-cap-us", exec_start_cap_us, 0, kAnyValue)) return 2;
             exec_start_cap_us_given = true;
         }
+        else if (a == "--exec-start") {
+            const std::string v = next("--exec-start");
+            using E = BlockPipeline::Config::ExecStart;
+            if (v == "barrier") exec_start = E::kBarrier;
+            else if (v == "pipelined") exec_start = E::kPipelined;
+            else if (v == "random") exec_start = E::kRandom;
+            else { std::fprintf(stderr, "--exec-start: barrier, pipelined or random\n"); return 2; }
+            exec_start_given = true;
+        }
         else if (a == "--spec-race") {
             spec_race_given = true;
             const std::string v = next("--spec-race");
@@ -1928,6 +1944,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if ((exec_start_cap_ms != 0 || exec_start_cap_us_given || !exec_start_cap_us_choices.empty()) &&
         prewarm_threads <= 1) {
         warn("--exec-start-cap-ms/-us has no effect without a speculative pass (--prewarm-threads above 1)");
+    }
+    if (exec_start_given && exec_start != BlockPipeline::Config::ExecStart::kBarrier && !spec_race) {
+        warn("--exec-start pipelined/random has no effect without --spec-race on: the pass starts at the barrier");
     }
     if (warm_width_given && prewarm_threads <= 1) {
         warn("--warm-width has no effect without a speculative pass (--prewarm-threads above 1)");
@@ -2317,6 +2336,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.exec_start_cap_ms = exec_start_cap_ms;
     if (exec_start_cap_us_given) pc.exec_start_cap_us = exec_start_cap_us;
     pc.exec_start_cap_us_choices = exec_start_cap_us_choices;
+    pc.exec_start = exec_start;
     pc.reuse_mode = reuse_mode;
     pc.spec_race = spec_race;
     pc.spec_race_wait_us = spec_race_wait_us;

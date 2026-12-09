@@ -964,6 +964,7 @@ struct RigOptions {
     BlockPipeline::Config::Scout scout{BlockPipeline::Config::Scout::kOff};  //!< Config::spec_scout
     uint32_t scout_miss_budget{0};   //!< Config::spec_scout_miss_budget
     bool log_detail{true};           //!< Config::log_detail
+    BlockPipeline::Config::ExecStart exec_start{BlockPipeline::Config::ExecStart::kBarrier};  //!< Config::exec_start
 };
 
 //! A pipeline as the node runs it (speculative workers with reuse and deltas), over a database that holds block 1.
@@ -1022,6 +1023,7 @@ struct Rig {
         pc.spec_scout = o.scout;
         pc.spec_scout_miss_budget = o.scout_miss_budget;
         pc.log_detail = o.log_detail;
+        pc.exec_start = o.exec_start;
         pc.test_hooks = &hooks;
         hooks.spec_run_probe_for_test = [p = probe](size_t i) { p->ran(i); };
         hooks.chain_warm_probe_for_test = [p = probe](size_t i, bool done) { p->warmed(i, done); };
@@ -2371,6 +2373,118 @@ TEST_CASE("BlockPipeline: --respec-late-sweep and --respec-claim-grace-us beside
     CHECK(grace_n > 0);      // the pass found queued jobs and gave their threads a moment
     CHECK(grace_claimed > 0);  // ...and a thread took one within it
 #endif
+}
+
+TEST_CASE("BlockPipeline: --exec-start pipelined: the pass starts at launch, never runs a capture still to come "
+          "before the barrier's release, and the block is the barrier's under random capture timing",
+          "[node][spec][pipeline][race][respec]") {
+    // The late-sweep test's block (four chains of calls on fresh slots: predicted conflicts in every block), run on
+    // barrier and pipelined rigs whose every speculated call takes a random 0-1.5 ms (a fresh draw per run, so the
+    // captures publish in a different order on each rig): root, witness, BAL, header and post-state must match.
+    using E = BlockPipeline::Config::ExecStart;
+    Rigs rigs;
+    rigs.add("plain", {.workers = 4, .reuse = 0});
+    const RigOptions live{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 100'000, .exec_start_cap_us = 2000,
+                          .respec = true, .respec_late_sweep = true, .race_serial = true};
+    RigOptions pipe = live;
+    pipe.exec_start = E::kPipelined;
+    RigOptions pipe_nolate = pipe;  // pipelined forces the late sweep on
+    pipe_nolate.respec_late_sweep = false;
+    RigOptions pipe_longcap = pipe;  // the hold outlasts every worker: no capture may be found missing
+    pipe_longcap.exec_start_cap_us = 1'000'000;
+    pipe_longcap.race_serial = false;
+    RigOptions rnd = live;
+    rnd.exec_start = E::kRandom;
+    rigs.add("barrier", live);
+    rigs.add("pipelined", pipe);
+    rigs.add("pipelined_nolate", pipe_nolate);
+    rigs.add("pipelined_longcap", pipe_longcap);
+    rigs.add("random", rnd);
+    for (size_t k = 0; k < rigs.rigs.size(); ++k) {
+        auto draws = std::make_shared<std::atomic<uint64_t>>(k << 32);
+        rigs.rigs[k]->hooks.spec_run_probe_for_test = [p = rigs.rigs[k]->probe, draws](size_t i) {
+            p->ran(i);
+            std::this_thread::sleep_for(std::chrono::microseconds(splitmix64(draws->fetch_add(1) ^ (i << 16)) % 1500));
+        };
+    }
+    std::vector<evmc::address> senders;
+    for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(400 + i));
+    const evmc::address contract = silkworm::create_address(senders[0], 0);
+    rigs.universe = senders;
+    rigs.universe.push_back(acct(7));
+    rigs.universe.push_back(contract);
+    rigs.fund(senders);
+    std::vector<uint64_t> nonces(senders.size(), 0);
+    {
+        const auto parent = rigs.rigs[0]->header(rigs.number);
+        const auto creation = [&](const evmc::bytes32& root) {
+            return make_block_using(parent, {create_tx(senders[0], nonces[0])}, {kCreateGas}, root);
+        };
+        const auto probe = rigs.rigs[0]->run(creation(evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        for (auto& r : rigs.rigs) REQUIRE(r->run(creation(probe.state_root)).status == Status::kValid);
+        ++nonces[0];
+        ++rigs.number;
+    }
+    const auto bal_of = [&](const Rig& r, uint64_t n) {
+        auto rt = r.db->begin_read();
+        REQUIRE(rt.has_value());
+        const auto b = r.db->get_bal(*rt, n);
+        return b ? *b : Bytes{};
+    };
+    std::set<uint8_t> set_slots;
+    uint64_t pipe_waits = 0, late_txs = 0, arms = 0;
+    for (int blk = 0; blk < 8; ++blk) {
+        std::vector<silkworm::Transaction> txs;
+        std::vector<uint64_t> used;
+        const size_t n = 5 * senders.size();
+        for (size_t i = 0; i < n; ++i) {
+            const size_t s = i % senders.size();
+            const auto slot = static_cast<uint8_t>(1 + (blk * 3 + static_cast<int>(i) % 3));
+            txs.push_back(call_tx(senders[s], nonces[s]++, contract, slot));
+            used.push_back(set_slots.insert(slot).second ? kSetGas : kRepeatGas);
+        }
+        const auto parent = rigs.rigs[0]->header(rigs.number);
+        const auto probe = rigs.rigs[0]->run(make_block_using(parent, txs, used, evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        const auto block = make_block_using(parent, txs, used, probe.state_root);
+        std::vector<BlockPipeline::Outcome> outs;
+        for (size_t k = 0; k < rigs.rigs.size(); ++k) {
+            outs.push_back(rigs.rigs[k]->run(block));
+            INFO("rig " << k << ", block " << rigs.number + 1);
+            REQUIRE(outs.back().status == Status::kValid);
+        }
+        const uint64_t num = rigs.number + 1;
+        for (size_t k = 1; k < rigs.rigs.size(); ++k) {
+            INFO("rig " << k << ", block " << num);
+            CHECK(outs[k].state_root == outs[1].state_root);
+            CHECK(outs[k].state_root == outs[0].state_root);
+            CHECK(outs[k].witness_bytes == outs[1].witness_bytes);
+            CHECK(rigs.rigs[k]->witness(num) == rigs.rigs[1]->witness(num));
+            CHECK(rigs.rigs[k]->header(num) == rigs.rigs[1]->header(num));
+            CHECK(rigs.rigs[k]->state(rigs.universe) == rigs.rigs[1]->state(rigs.universe));
+            CHECK(bal_of(*rigs.rigs[k], num) == bal_of(*rigs.rigs[1], num));
+        }
+        CHECK_FALSE(outs[1].pipe_waits.has_value());  // the barrier never waits in the pass
+        CHECK_FALSE(outs[1].exec_start_arm.has_value());
+        REQUIRE(outs[2].pipe_waits.has_value());
+        REQUIRE(outs[4].pipe_waits.has_value());
+        pipe_waits += *outs[2].pipe_waits + *outs[3].pipe_waits + *outs[4].pipe_waits;
+        late_txs += outs[3].us.respec.late_txs;
+        // Held until every worker had run: the pass found every capture, so it ran none that was still to come.
+        CHECK(outs[4].us.spec_exec_missing == 0);
+        CHECK(outs[4].reuse_ready == n);
+        REQUIRE(outs[5].exec_start_arm.has_value());
+        CHECK(*outs[5].exec_start_arm == exec_start_arm(num));
+        CHECK(outs[5].pipe_waits.has_value() == *outs[5].exec_start_arm);
+        if (*outs[5].exec_start_arm) ++arms;
+        ++rigs.number;
+    }
+    INFO("pipe waits " << pipe_waits << ", late txs (late sweep off) " << late_txs << ", pipelined draws " << arms);
+    CHECK(pipe_waits > 0);  // the pass did start before captures it needed
+    CHECK(late_txs > 0);    // the plan at launch left them to the late sweep, on with the flag off
+    CHECK(arms > 0);
+    CHECK(arms < 8);
 }
 
 TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: the pass waits for a monster a worker is running, and the block "

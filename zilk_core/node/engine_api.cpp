@@ -1382,6 +1382,11 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                      : std::string{}) +
                                 (job.out.exec_cap_us ? ",\"cap_us\":" + std::to_string(*job.out.exec_cap_us) : std::string{}) +
                                 (job.out.srace_arm ? ",\"srace\":" + std::to_string(*job.out.srace_arm ? 1 : 0) : std::string{}) +
+                                (job.out.exec_start_arm ? ",\"exec_start\":" + std::to_string(*job.out.exec_start_arm ? 1 : 0)
+                                                        : std::string{}) +
+                                (job.out.pipe_waits ? ",\"pipe_waits\":" + std::to_string(*job.out.pipe_waits) +
+                                                          ",\"pipe_wait_us\":" + std::to_string(job.out.pipe_wait_us.value_or(0))
+                                                    : std::string{}) +
                                 (job.out.srace ? ",\"srace_n\":" + std::to_string(job.out.srace->n) +
                                                  ",\"srace_ser\":" + std::to_string(job.out.srace->ser) +
                                                  ",\"srace_wkr\":" + std::to_string(job.out.srace->wkr) +
