@@ -7,7 +7,7 @@ Demo and test mode, on a testnet. It proves Gnosis execution, not consensus or f
 | Item | State |
 |---|---|
 | Settlement | 2 of 2 on Sepolia through `GnosisRangeVerifierMulti` (threshold 2), 10-block ranges, one range per 50 s of chain time |
-| Live contract | `0x86402d727f1fd95cb38ecd3f1c442a77e01d4823` (deployed 2026-12-09 21:05 UTC); the loop deploys a new one after a restart, failure or gap (`settlement_deployments.md`) |
+| Live contract | `0xe61d096427698ba3a86796b77fc6186c9669fea8` (restart redeploy at 2026-12-09 23:28 UTC, anchor 49707440, 6,397,956 gas; reported by the operator, not in the measurement run). The previous one, `0x86402d727f1fd95cb38ecd3f1c442a77e01d4823`, served 21:05 to 23:29 UTC. Test mode replaces the contract on every restart, failure or gap, so the Proofs page names the contract in use (`settlement_deployments.md`) |
 | ZisK leg | Block proofs of 5 blocks each, folded, then wrapped once (pilfflonk on BN254); guest program `e7b2144b` |
 | Airbender leg | Two 5-block proofs joined inside one aggregation proof, then one L1 wrap; guest program `ea808cc9` |
 | Settled means | The tracker read the contract's `RangeVerified` log for the range; "confirming" until then; a posted transaction with no log after 10 minutes is `settle_dropped` and shows as failed |
