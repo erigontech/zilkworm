@@ -1,7 +1,12 @@
 # Rollup design records
 
+Start with [STATUS.md](STATUS.md): what is live, what is not, measured results, and the gap list.
+
 | Record | What it pins |
 |---|---|
+| `STATUS.md` | Start page: live state, keys, measured results, known failures, document list, change checklist |
+| `adoption.md` | Who it is for, hardware, access, licences, cost, headroom, gaps to production |
+| `security_sheet.md` | Per proof system: field, hash, soundness, setup, upstream state, patches, licences; derive the keys |
 | `public_inputs.md` | The 64-slot public values v1: slot map, byte order at every boundary, schema magic, fold rule, mock proof encoding, test vectors |
 | `aggregator.md` | p block proofs, p-1 folds and one wrap per submission; binary order-sensitive folds; tree shape; the recurser VK rule; program allow-list; scheduler parameters |
 | `wrapper.md` | Pinned ZisK version (one row); pilfflonk on BN254 instead of Groth16; the one public signal; pinned fetched verifier; hash family switch; verify gas; licences; replaceability; status |
