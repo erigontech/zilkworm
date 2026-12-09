@@ -328,4 +328,67 @@ TEST_CASE("warmrefill the tier stop rule reads the cold-load share a tier absorb
     CHECK(run(1));         // 1 of 200 = 0.5%: low, and the second window in a row stops the tier
 }
 
+TEST_CASE("warmrefill record v2 carries the w bit; a v1 record still loads, w = 0", "[node][warm][cache]") {
+    TempDb tmp{"refill_wbit"};
+    TempDir v1_dir, v2_dir;
+    auto db = open_db(tmp);
+    fill_accounts_slots(*db, 3, 2);
+    AccountRow row{};
+    row.nonce = 9;
+    BlockWriteSet ws = make_block(1, addr(1), row, word(1), word(5), evmc::bytes32{});
+    const auto reads = [&] {
+        read_account(*db, addr(1), 4);
+        read_account(*db, addr(2), 4);
+        read_slot(*db, addr(1), word(1), 4);
+    };
+    {  // flag off: version 1, as today
+        WarmRecorder r{*db, rec_cfg(v1_dir.path)};
+        r.start(false);
+        reads();
+        r.note_written(ws);  // ignored without track_writes
+        r.drain();
+        CHECK_FALSE(r.written_for_test(WarmKey::account(addr(1))));
+        REQUIRE(r.stop().ok);
+    }
+    {
+        auto cfg = rec_cfg(v2_dir.path);
+        cfg.track_writes = true;
+        WarmRecorder r{*db, cfg};
+        r.start(false);
+        reads();
+        r.note_written(ws);
+        r.drain();
+        CHECK(r.written_for_test(WarmKey::account(addr(1))));
+        CHECK(r.written_for_test(WarmKey::slot(addr(1), word(1))));
+        CHECK_FALSE(r.written_for_test(WarmKey::account(addr(2))));
+        CHECK(r.score_of(WarmKey::account(addr(1))) == 4.0);  // a write mark adds no read
+        REQUIRE(r.stop().ok);
+    }
+    const auto v1 = read_warm_record(v1_dir.path / "keys.wrec", 10);
+    const auto v2 = read_warm_record(v2_dir.path / "keys.wrec", 10);
+    REQUIRE(v1.ok);
+    REQUIRE(v2.ok);
+    REQUIRE(v1.rows.size() == 3);
+    REQUIRE(v2.rows.size() == 3);
+    for (const auto& [n, score] : v1.rows) CHECK(n.w == 0);
+    for (size_t i = 0; i < 3; ++i) {
+        const WarmNote& n = v2.rows[i].first;
+        CHECK(n.key == v1.rows[i].first.key);  // the flag is not part of the key
+        CHECK(n.key.pad[0] == 0);
+        CHECK(n.w == ((n.key == WarmKey::account(addr(2))) ? 0 : 1));
+    }
+    {  // a v1 record seeds a writes-tracking recorder with w = 0
+        auto cfg = rec_cfg(v1_dir.path);
+        cfg.track_writes = true;
+        WarmRecorder r{*db, cfg};
+        REQUIRE(r.start(false).ok);
+        CHECK_FALSE(r.written_for_test(WarmKey::account(addr(1))));
+        CHECK(r.score_of(WarmKey::account(addr(1))) == 4.0);
+        const auto ranked = r.ranked();
+        REQUIRE(ranked.size() == 3);
+        for (const auto& [n, score] : ranked) CHECK(n.w == 0);
+        (void)r.stop();
+    }
+}
+
 #endif  // HOST_EXEC

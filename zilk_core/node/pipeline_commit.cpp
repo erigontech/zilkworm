@@ -109,6 +109,7 @@ void BlockPipeline::apply_caches(const BlockWriteSet& ws, std::chrono::steady_cl
     if (t_shared != nullptr) *t_shared = std::chrono::steady_clock::now();
     ancestor_cache_.advance(ws.header);
     flat_cache_.apply(ws);
+    if (warm_rec_) warm_rec_->note_written(ws);  // the w bit; nothing without --warm-refill
 }
 
 void BlockPipeline::read_commit_phases(Outcome::Micros& us) const noexcept {

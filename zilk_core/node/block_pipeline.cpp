@@ -628,7 +628,8 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
             db_, WarmRecorder::Config{.dir = cfg_.warm_record, .budget_bytes = cfg_.warm_record_bytes,
                                       .threads = cfg_.warm_record_threads, .halflife_blocks = cfg_.warm_record_halflife,
                                       .snapshot_s = cfg_.warm_record_snapshot_s, .engine_cpu = cfg_.engine_cpu,
-                                      .page_rewarm = !cfg_.warm_refill},  // the refill replaces the page rewarm
+                                      .page_rewarm = !cfg_.warm_refill,  // the refill replaces the page rewarm
+                                      .track_writes = cfg_.warm_refill},
             &busy_, &pool_round_);
         const auto l = warm_rec_->start();
         sys_println(std::string{"{\"warmrec\":\"load\",\"ok\":"} + (l.ok ? "true" : "false") +
