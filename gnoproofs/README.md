@@ -80,3 +80,30 @@ A second thread (`eez.py`) keeps table `eez_batch`, at most `eez.keep` rows.
 | `eez.history[]` | Batches of earlier runs; a file is read again when it changes |
 
 `/api/eez` reports `devnet.up` false when the L1 does not answer and keeps showing the last recorded run.
+
+## PRD T4 features
+
+The tracker is not public (loopback and a private network only), runs no verifier of its own (the on-chain settlement is the check) and has no submission path.
+
+| ID | Requirement or feature | State | Why |
+|---|---|---|---|
+| FR-GNO-1 | Ingest Zilkworm proofs from the proof store | Built | Event logs and proof stores per source |
+| FR-GNO-2 | Signed third-party submissions | Not built | No submission path |
+| FR-GNO-3 | Verify each proof with the prover's verifier | Not built | `verify_proof` is a hook; settlement on chain is the check |
+| FR-GNO-4 | Canonical blocks from an independent node | Partial | Reads Erigon or the beacon API; stale rows after a reorg are read again |
+| FR-GNO-5 | Index settlement contracts and EEZ batches | Built | `RangeVerified` logs of Sepolia and anvil contracts; EEZ batches from service events and the devnet L1 |
+| FR-GNO-6 | Public documented API | Partial | JSON API documented here, but not public |
+| FR-GNO-7 | Label self-reported fields | Partial | `/api/method` generated from the running config; not every field labelled |
+| FR-GNO-8 | Chiado, Gnosis mainnet, then EEZ | Partial | Gnosis mainnet and EEZ devnet; Chiado not stated here |
+| FR-GNO-9 | Publish site and indexer source | Not built | Private repository |
+| T4 1 | Server verifies submitted proofs | Not built | See FR-GNO-3 |
+| T4 2 | Coverage and gaps per prover | Built | Coverage 1 h, 24 h, all; missed blocks listed |
+| T4 3 | Latency distributions | Partial | Percentiles; the 5 s and 2 s shares are not shown as targets |
+| T4 4 | Normalized ms and cost per Mgas | Partial | ms per Mgas; money cost not measured |
+| T4 5 | Security sheet per prover | Partial | `docs/rollup/security_sheet.md` and a Proof systems panel |
+| T4 6 | Hard-block view | Not built | |
+| T4 7 | Aggregates and settlement | Built | Ranges, settlement, L1 transaction, gas |
+| T4 8 | EEZ batches | Built | EEZ page and `/api/eez` |
+| T4 9 | One-click reproduction | Partial | Verify it yourself panel lists keys and derive commands; no in-browser verification |
+| T4 10 | Disagreement alerts between provers | Partial | `publics_mismatch` incidents per prover |
+| T4 11 | Open API, event stream, bulk export | Partial | API only; no stream or export |

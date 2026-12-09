@@ -116,12 +116,24 @@ Present only when `eez_shadow` and `eez_onchain` view options are set.
 
 Validate with `promtool check rules tools/dashboard/telemetry/alerts.yml`.
 
+## What the tracker now reports
+
+| Item | Where |
+|---|---|
+| Settled only when the `RangeVerified` log is read; "confirming" before; `settle_dropped` after 10 minutes | Proofs page, `gnoproofs/README.md` |
+| Incident classes (reorg, guest rejected, prover fault, settlement fault) and stale block rows read again | Proofs page, incidents |
+| Contract in use and contracts of the last 24 h with reasons | Proofs page |
+| On-chain key readback compared with the pinned keys | Proofs page (Verify it yourself) |
+| `/api/method` written from the running config | Method link |
+| Coverage, latency percentiles, cost per range | Proofs page; Overview band |
+
 ## Not covered
 
 | PRD item | Reason |
 |---|---|
 | Reorg count and depth, peer and CL connection health, sync state | Not in the node log or tracker data |
-| GPU utilization, VRAM, temperature, power | The dashboard has no GPU data; only a hardware id string |
+| GPU utilization, VRAM, temperature, power | The dashboard has no GPU data; only a hardware id string. Current-layout figures: not measured |
+| Prove server and signer logs | Not shown on the Logs page (node, lighthouse, txfeed only) |
 | Proving time p95 and p99, share within the slot time per block | Tracker summary gives p50, p90 and the 5 s share |
 | Normalized figures, segments per block, cost | Not exposed by the tracker summary |
 | Wrap time, aggregation time as separate series | Only total range proof time is exposed |
