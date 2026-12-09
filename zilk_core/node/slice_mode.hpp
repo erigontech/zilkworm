@@ -30,20 +30,36 @@ namespace zilkworm::host {
 //! --slice-mode <off|on|random>.
 enum class SliceMode : uint8_t { kOff, kOn, kRandom };
 
-//! The detector's arm and the two series it keeps, us per read and reads per second (both EWMA 1/8).
+//! The detector's arm and the two series it keeps, us per read and reads per second (both EWMA 1/8), and
+//! the quiet time an arm may hold without a usable interval (a slice can idle on the drive's own 5 reads/s,
+//! but a gap across a slice's end must not freeze it).
 struct SliceState {
     uint32_t ewma_us{0};
     uint32_t reads_s{0};
+    uint32_t idle_ms{0};
     bool in_slice{false};
     bool seeded{false};
 };
 
+//! How long an arm may hold with no usable interval (under 8 reads) before it leaves the slice.
+inline constexpr uint32_t kSliceIdleExitMs = 600;
+
 //! One sample interval: `reads` device reads completed over `ms`, their summed await `read_ms` (diskstats
-//! units). Under 8 reads says nothing and the state is kept; x = read_ms * 1000 / reads us, clipped at
-//! 2 on_us. In a slice at ewma_us >= on_us, out below off_us.
+//! units). Under 8 reads says nothing and the state is kept, but the quiet time is counted and the arm
+//! leaves after kSliceIdleExitMs; x = read_ms * 1000 / reads us, clipped at 2 on_us. In a slice at
+//! ewma_us >= on_us, out below off_us.
 inline void slice_step(SliceState& s, uint64_t reads, uint64_t read_ms, uint64_t ms,
                        uint32_t on_us, uint32_t off_us) noexcept {
-    if (reads < 8 || ms == 0) return;
+    if (ms == 0) return;
+    if (reads < 8) {
+        s.idle_ms = static_cast<uint32_t>(std::min<uint64_t>(uint64_t{s.idle_ms} + ms, UINT32_MAX));
+        if (s.in_slice && s.idle_ms >= kSliceIdleExitMs) {
+            s.in_slice = false;
+            s.idle_ms = 0;
+        }
+        return;
+    }
+    s.idle_ms = 0;
     const int64_t x = static_cast<int64_t>(std::min<uint64_t>(read_ms * 1000 / reads, uint64_t{on_us} * 2));
     const int64_t r = static_cast<int64_t>(reads * 1000 / ms);
     if (s.seeded) {

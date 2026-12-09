@@ -42,7 +42,8 @@ void SliceDetector::sample() noexcept {
     prev_reads_ = c.reads;
     prev_read_ms_ = c.read_ms;
     prev_t_ = now;
-    if (reads == 0 || ms == 0) return;
+    if (ms == 0) return;
+    // A zero-read interval still goes in: it times an idle arm out (slice_step).
     slice_step(state_, reads, read_ms, ms, on_us_.load(std::memory_order_relaxed),
                off_us_.load(std::memory_order_relaxed));
 }
