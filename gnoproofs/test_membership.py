@@ -148,7 +148,7 @@ class Membership(unittest.TestCase):
         r = mb.build(db, rows(db, 105, 105), NOW, explorers={"Sepolia": "https://e/tx/<hash>"})["items"][0]
         s = r["settlement"]
         self.assertEqual((s["state"], s["chain"], s["legs"], s["threshold"], s["url"], r["state"]),
-                         ("proved", "Sepolia", 2, 2, "https://e/tx/0xee", "settled"))
+                         ("confirming", "Sepolia", 2, 2, "https://e/tx/0xee", "proving"))
         db.execute("UPDATE aggregate SET settle_note='queued for sepolia', tx_hash=NULL WHERE range_from=100")
         self.assertEqual(mb.build(db, rows(db, 105, 105), NOW)["items"][0]["settlement"], {"state": "pending", "reason": "queued for sepolia"})
 

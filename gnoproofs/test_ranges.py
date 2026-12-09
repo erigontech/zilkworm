@@ -26,6 +26,8 @@ def mkdb(path=":memory:"):
         db.execute("ALTER TABLE proof ADD COLUMN " + col)
     db.execute("ALTER TABLE aggregate ADD COLUMN settle_note TEXT")
     db.execute("ALTER TABLE aggregate ADD COLUMN work TEXT")
+    db.execute("ALTER TABLE aggregate ADD COLUMN settle_block INTEGER")
+    db.execute("ALTER TABLE aggregate ADD COLUMN settle_contract TEXT")
     for c in ("chain TEXT", "chain_id INTEGER", "explorer_url TEXT"):
         db.execute("ALTER TABLE settlement ADD COLUMN " + c)
     return db
@@ -97,11 +99,27 @@ class Lines(unittest.TestCase):
                          (52000, 31000, 2, 2, "Sepolia", 4625304, "https://e/tx/0x101"))
         self.assertEqual((ln["proved_s"], ln["settle_s"]), (34.0, 49.0))
 
-    def test_reported_settlement_counts_as_settled_without_a_delay(self):
+    def test_reported_settlement_is_confirming_not_settled(self):
         db = today()
         db.execute("DELETE FROM settlement WHERE terminal_number=110")
         ln = ranges.lines(db, now=NOW, head=125, explorers={"Sepolia": "https://e/tx/<hash>"})["items"][2]
-        self.assertEqual((ln["state"], ln["settlement"]["status"], ln["settlement"]["url"], ln["settle_s"]), ("settled", "reported", "https://e/tx/0x101", None))
+        self.assertEqual((ln["state"], ln["settlement"]["state"], ln["settlement"]["status"], ln["settlement"]["url"], ln["settle_s"]),
+                         ("settling", "confirming", "reported", "https://e/tx/0x101", None))
+        self.assertEqual(ranges.series(db, "1h", now=NOW)["totals"]["two"], 1)
+
+    def test_posted_then_dropped_transaction_fails_once_the_scan_has_passed_its_block(self):
+        db = today()
+        db.execute("DELETE FROM settlement WHERE terminal_number=110")
+        db.execute("UPDATE aggregate SET settle_block=500, settle_contract='0xc' WHERE range_to=110")
+        cur = lambda b: db.execute("INSERT OR REPLACE INTO cursor VALUES('chain:11155111:0xc', ?)", (json.dumps(b),))
+        later = NOW + ranges.CONFIRM_S + 60
+        cur(505)  # the scan has not passed the block yet
+        self.assertEqual(ranges.lines(db, now=later, head=125)["items"][2]["state"], "settling")
+        cur(520)
+        ln = ranges.lines(db, now=later, head=125)["items"][2]
+        self.assertEqual((ln["state"], ln["settlement"]["state"]), ("failed", "failed"))
+        self.assertIn("no RangeVerified log", ln["settlement"]["reason"])
+        self.assertEqual(ranges.lines(db, now=NOW, head=125)["items"][2]["state"], "settling")  # too young to call
 
     def test_gap_between_ranges_is_one_line_with_the_jump_reason(self):
         db = today()
@@ -223,7 +241,8 @@ class Series(unittest.TestCase):
     def test_points_totals_and_coverage(self):
         db = today()
         s = ranges.series(db, "1h", now=NOW)
-        self.assertEqual((s["bucket_s"], s["totals"]), (300, {"ranges": 2, "two": 2, "failed": 0, "gas_p50": 4625304}))
+        self.assertEqual((s["bucket_s"], s["totals"]), (300, {"ranges": 2, "two": 2, "failed": 0, "confirming": 0, "gas_p50": 4625304,
+                                                              "blocks": 21, "settled_blocks": 11, "jumps": 0, "skipped_blocks": 0}))
         self.assertEqual(s["points"][-1], [101, 110, last_ts(db, 110), 52000, 31000, 34.0, 49.0, 2, 2, 4625304])
         made, settled = sum(c[1] for c in s["coverage"]), sum(c[2] for c in s["coverage"])
         self.assertEqual((made, settled), (21, 11))  # blocks 81..101 are past the grace period, 91..101 in a settled range
@@ -250,6 +269,15 @@ class Incidents(unittest.TestCase):
         i = ranges.incidents(db, NOW)
         self.assertEqual([(x["type"], x["first"], x["last"], x["detail"]) for x in i["items"]], [("jump", 121, 128, "restart"), ("range_failed", 111, 120, "wrap failed")])
         self.assertEqual((i["failures"], i["jumps"], i["behind"], i["older_open"]), (1, 1, 1, 1))
+        self.assertEqual([x["class"] for x in i["items"]], ["restart", "prover"])
+
+    def test_failure_classes(self):
+        c = ranges.failure_class
+        self.assertEqual([c("range_failed", "block failed, attempt 1: server range failed: blocks 1..5 failed: guest executor exit_nonzero"),
+                          c("range_failed", "reorg_detected: block 5 is now 0xab"), c("settle_dropped", "x"),
+                          c("jump", "proven lag 31 blocks exceeds 30"), c("jump", "restart"), c("range_failed", "wrap failed: timeout"),
+                          c("jump", "test mode: range 1-10 failed: reorg_detected: block 5 was replaced")],
+                         ["guest program", "reorg", "settlement", "lag", "restart", "prover", "reorg"])
 
 
 class Api(unittest.TestCase):
@@ -276,8 +304,16 @@ class Api(unittest.TestCase):
             api = server.Api({"db": path, "settlement_chains": [{"name": "Sepolia", "explorer_tx": "https://e/tx/<hash>"}]}, Ix())
             d = api.ranges({"window": "1h"})
             self.assertEqual((d["head"], d["proved_through"], d["settled_through"], d["last_settlement"]["last"], d["last_settlement"]["legs"]), (125, 115, 110, 110, 2))
+            self.assertEqual((d["contract"]["address"], d["contract"]["ranges"], d["contracts_24h"]["count"], d["contracts_24h"]["by_reason"]),
+                             ("0xc", 2, 2, {"continuity": 1, "lag jump": 1}))
+            self.assertEqual(set(d["incidents"]) >= {"failed_ranges", "jumps", "skipped_blocks"}, True)
+            Ix.state["loop_status"]["settledTerminal"] = 120  # the loop's word never moves settled through
+            self.assertEqual(api.ranges({})["settled_through"], 110)
             self.assertEqual((d["loop"]["posting"], d["series"]["window"], d["incidents"]["failures"]), ({"chain": "sepolia", "chainId": None, "contract": None,
                              "contractUrl": None, "state": "idle", "reason": None, "queued": None, "posted": 2, "skipped": None, "failed": None}, "1h", 0))
+            m = api.method({})["items"]
+            self.assertEqual(m[0][0], "What is proved")
+            self.assertTrue(any("does not cover the guest program" in x[1] for x in m))
             older = api.ranges({"before": str(d["items"][1]["first"]), "limit": "5"})
             self.assertEqual(([i["first"] for i in older["items"]], "loop" in older, "series" in older), ([101, 91], False, False))
             self.assertRaises(ValueError, api.ranges, {"window": "7d"})

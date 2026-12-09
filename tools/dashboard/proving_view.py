@@ -179,7 +179,18 @@ def health(d, node_head, now):
         return dict(kind="warning", label="Posting skipped", why=post.get("reason") or post["state"])
     if loop.get("behind") or age > 300:
         return dict(kind="warning", label="Falling behind", why=loop.get("behindReason") or "last settlement %d s ago" % age)
+    items = (d.get("incidents") or {}).get("items") or []
+    fails = {(i.get("first"), i.get("last")) for i in items if i.get("kind") == "failure" and (i.get("open") or now - (i.get("at") or 0) < 3600)}
+    jumps = [i for i in items if i.get("kind") == "jump" and now - (i.get("at") or 0) < 3600]
+    if fails or jumps:
+        part = lambda n, w: "%d %s%s" % (n, w, "" if n == 1 else "s")
+        why = ", ".join(x for x in (part(len(fails), "failure") if fails else "", part(len(jumps), "jump") if jumps else "") if x)
+        return dict(kind="warning", label="Proving and settling, with gaps", why=why + " in the last hour or still open")
     return dict(kind="good", label="Proving and settling" + where, why="")
+
+
+RULE = ("Green: settled within 5 min, no failure or jump in the last hour, none open. Amber: falling behind, a failure or jump "
+        "in the last hour or still open, or posting skipped. Red: nothing settled for 15 min, posting stopped or settlement halted.")
 
 
 def intq(v, lo, hi, default):
@@ -227,7 +238,7 @@ class View:
             out, err = self.tracker.ask("/api/ranges?" + urllib.parse.urlencode(q))
             out = out or {}
             if "loop" in out:
-                out["health"] = health(out, head, out.get("now") or time.time())
+                out["health"] = dict(health(out, head, out.get("now") or time.time()), rule=RULE)
             out.update(source=dict(ok=err is None, error=err), node_head=head)
         else:
             m = re.match(r"^/api/proofs/(range/\d{1,12}-\d{1,12}|block/\d{1,12})$", path)

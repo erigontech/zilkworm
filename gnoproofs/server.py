@@ -287,15 +287,46 @@ class Api:
                                    posting={k: (loop.get("publicSettle") or {}).get(k) for k in self.POST_KEYS} if loop.get("publicSettle") else None)
                 out["proved_through"] = loop.get("provenHead") or db.execute(
                     f"SELECT max(block_number) FROM proof WHERE is_mock=0 AND prover_id IN ({qm})", ids).fetchone()[0]
-                out["settled_through"] = loop.get("settledTerminal") or (last["terminal_number"] if last else None)
+                out["settled_through"] = last["terminal_number"] if last else None  # only from a RangeVerified log read on chain
                 out["last_settlement"] = dict(membership.settlement(last), first=last["anchor_number"] + 1,
                                               last=last["terminal_number"]) if last else None
                 out["incidents"] = ranges.incidents(db)
+                day = self.day_totals(db)
+                out["incidents"].update(failed_ranges=day.get("failed"), jumps=day.get("jumps"), skipped_blocks=day.get("skipped_blocks"))
+                out["contract"], out["contracts_24h"] = self.contracts(db)
+                out["verify"] = self.verify()
+                out["settle_depth"] = loop.get("settleDepth")
             if win:
                 out["series"] = ranges.series(db, win, roles=self.roles())
             return out
         finally:
             db.close()
+
+    def day_totals(self, db):
+        """24 h totals shared by the incident line and the tiles, computed at most once a minute."""
+        c = getattr(self, "_day", None)
+        if not c or time.time() - c[0] > 60:
+            self._day = c = (time.time(), ranges.series(db, "24h", roles=self.roles())["totals"])
+        return c[1]
+
+    def contracts(self, db):
+        """The settlement contract in use and every contract the loop deployed in the last 24 h, with why."""
+        deps = self.ix.deployments(time.time() - 86400)
+        cur = next((d for d in deps if not d.get("retired_at")), None)
+        if cur:
+            cur["ranges"] = db.execute("SELECT count(*) FROM settlement WHERE contract=? AND status='confirmed'",
+                                       (cur["address"],)).fetchone()[0]
+        by = {}
+        for d in deps:
+            by[d["why"]] = by.get(d["why"], 0) + 1
+        return cur, {"count": len(deps), "by_reason": by, "items": deps[:30]}
+
+    def verify(self):
+        """Keys pinned in the tracker config next to what the contract in use holds on chain."""
+        exp = self.cfg.get("settlement_keys") or {}
+        on = self.ix.state.get("onchain") or {}
+        return {"expected": exp, "onchain": on, "ci": self.cfg.get("ci_guest_repro"),
+                "derive": "docs/rollup/security_sheet.md#derive-the-keys"} if exp or on else None
 
     def range(self, first, last):
         db = self.db()

@@ -13,6 +13,8 @@ An Ethproofs-style tracker of block proofs for Gnosis mainnet (chain 100). One P
 | EEZ shadow | `eez_shadow`: path of the shadow runner's JSONL (optional; counted in `/api/eez` under `shadow`) |
 | EEZ batches | `eez`: `events` (the file `eez_prover_server --events-file` writes), `l1_rpc`, `registry`, optional `manager` (threshold) and `l2_rpc` of a devnet, `rollup_id` (1), `label`, `history[]` (JSONL files of earlier runs, one batch per line in the `/api/eez` batch shape with a `run` label), `proof_systems[]` (`name`, `address`, `verifier`, `program_key`, `verify_gas`, shown when the service has not reported them), `notes[]`, `keep` (2000 batches) |
 | Settlement chains | `settlement_chains[]`: `name`, `chain_id`, `rpc` (public JSON-RPC, read only), `explorer_tx` and `explorer_address` (links with `<hash>` or `<addr>`), `contracts[]` (`address`, `from_block`, `label`, `elf_label`, optional `deployment` json). `RangeVerified` logs are scanned from `from_block` in 20,000-block steps, at most every `settle_poll_s` (60) seconds, with a cursor per contract |
+| Contract keys | `settlement_keys`: what the contract in use must hold (`legs` in order, per leg `programVK`, `rootC`, `recurserVK`; `threshold`, `chain_id`, `poster`, `guest_elf_sha256`, `airbender_guest_sha256`). The tracker reads `legCount`, `leg(i)`, `threshold`, `poster` and `chainId` of the contract in `deployment.json` every `onchain_poll_s` (600) seconds and reports both with `match`; `ci_guest_repro` is a link to the CI run that rebuilds the guest program |
+| Retired provers | `retired_provers[]`: prover ids kept in the history but left out of the prover lists |
 | Another prover | Add a source with its own `prover` id and `events` path and restart. Proof rows are per prover and block, so several proofs per block are kept |
 | Multi-block proofs | A `block` event with `proofBlocks` > 1 (`proofFirst`, `proofLast`, `proofProveMs`) is one row per covered block sharing one proof: `proving_ms` is the per-block share, `proof_prove_ms` the whole proof's time. The proof's public values (anchor = parent of `proofFirst`, terminal = `proofLast`) are checked against Erigon for every covered block. Coverage counts every block in the span |
 | Per-block prover events | Lines with `event` proof or skipped (Airbender) map onto block events: `cycles` to steps, `timings.proveMs` to proving time, `timings.totalMs` to wall time, `verified` to the prover-reported verifier result |
@@ -49,7 +51,21 @@ Page URLs (`/`, `/block/<n>`, `/provers`, `/prover/<id>`, `/settlement`, `/eez`,
 |---|---|
 | `open` | Counted on the dashboards and by `z6m_incidents_open` |
 | `resolved` | Cleared by the tracker, or by an operator with `gnoproofs/resolve.py` (reason kept in `detail`) |
-| `reorged` | `publics_mismatch` or `prover_verify_failed` on a block hash that is not canonical (the next block links to the canonical hash, 8 or more blocks behind the head); kept in history, never counted as open |
+| `reorged` | `publics_mismatch` or `prover_verify_failed` on a block hash that is not canonical (the next block links to the canonical hash, 8 or more blocks behind the head), or a mismatch that a fresh read of the chain clears (the tracker had stored a block from a replaced fork); kept in history, never counted as open |
+
+| Type | Opens when |
+|---|---|
+| `settle_dropped` | The loop reported a settlement transaction, but 10 minutes later, with the tracker's scan of that contract past its L1 block, there is no RangeVerified log for the range. Resolved if the log appears |
+
+A stored block whose child names another parent hash is read again, with its child, and every proof, range and settlement that touches it is checked again.
+
+## Settled means read on chain
+
+| State of a range | Rule |
+|---|---|
+| settled | The tracker read the contract's `RangeVerified` log for it; "Settled through" is the terminal of the newest such log |
+| confirming | The loop reported a mined transaction, the log is not read yet |
+| failed | A leg failed, the transaction reverted, or the posted transaction never produced a log (`settle_dropped`) |
 
 `python3 -I gnoproofs/resolve.py --config <config.json> --list` lists open incidents; `--id N --reason TEXT` closes one (`missed_blocks` also records a skipped span; `--recheck` re-verifies a `publics_mismatch` proof against a re-fetched parent block). Local CLI on the database, no API write path.
 

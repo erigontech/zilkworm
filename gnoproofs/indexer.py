@@ -13,6 +13,8 @@ import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "beacon"))
 from beacon_blocks import Beacon  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ranges  # noqa: E402
 
 GRACE_S = 120
 # keccak256("RangeVerified(uint64,uint64,bytes32,bytes32,bytes32,bool,bytes32)"), read from a settle receipt
@@ -236,6 +238,9 @@ class Indexer:
             db.execute("ALTER TABLE aggregate ADD COLUMN settle_note TEXT")
         if "work" not in have:
             db.execute("ALTER TABLE aggregate ADD COLUMN work TEXT")
+        for col, typ in (("settle_block", "INTEGER"), ("settle_contract", "TEXT")):
+            if col not in have:
+                db.execute(f"ALTER TABLE aggregate ADD COLUMN {col} {typ}")
         have = {r[1] for r in db.execute("PRAGMA table_info(settlement)")}
         for col, typ in (("chain", "TEXT DEFAULT 'local'"), ("chain_id", "INTEGER DEFAULT 31337"), ("explorer_url", "TEXT"),
                          ("block_hash", "TEXT"), ("block_number_l1", "INTEGER")):
@@ -468,7 +473,8 @@ class Indexer:
                     upd["calldata_bytes"] = e.get("calldataBytes")
                 elif stage == "settle":
                     upd.update(tx_hash=e.get("txHash"), settle_gas=e.get("settleGas"),
-                               terminal_hash=(e.get("terminalHash") or "").lower() or None, settle_note=settle_note(e))
+                               terminal_hash=(e.get("terminalHash") or "").lower() or None, settle_note=settle_note(e),
+                               settle_block=e.get("blockNumber"), settle_contract=(e.get("contract") or "").lower() or None)
                 elif stage == "range":
                     upd.update(status="done", durations=json.dumps(e.get("durations")), total_ms=e.get("totalMs"),
                                gas_used=e.get("gasUsed"), tx_count=e.get("txs"), steps_total=e.get("stepsTotal"),
@@ -655,15 +661,56 @@ class Indexer:
                     if self.beacon and n == top + 1 and n < head - 64:
                         top = n
                     continue
-                db.execute("INSERT OR REPLACE INTO block VALUES(?,?,?,?,?,?,?,?)", (
-                    n, b["hash"].lower(), b["parentHash"].lower(), b["stateRoot"].lower(), hexint(b["timestamp"]),
-                    hexint(b["gasUsed"]), b["txCount"] if "txCount" in b else len(b.get("transactions") or []), now))
+                self.store_block(db, n, b, now)
                 if n == top + 1:
                     top = n
             self.cur_set(db, "erigon_next", top + 1)
         hb = db.execute("SELECT timestamp FROM block WHERE number=?", (head,)).fetchone()
         with self.lock:
             self.state["erigon_head"], self.state["erigon_head_ts"] = head, hb[0] if hb else None
+
+    def store_block(self, db, n, b, now):
+        old = db.execute("SELECT hash FROM block WHERE number=?", (n,)).fetchone()
+        db.execute("INSERT OR REPLACE INTO block VALUES(?,?,?,?,?,?,?,?)", (
+            n, b["hash"].lower(), b["parentHash"].lower(), b["stateRoot"].lower(), hexint(b["timestamp"]),
+            hexint(b["gasUsed"]), b["txCount"] if "txCount" in b else len(b.get("transactions") or []), now))
+        if old and old[0] != b["hash"].lower():
+            self.recheck(db, n)
+
+    def recheck(self, db, n):
+        """Block n was read again with another hash: check every proof, range and settlement that touches it again."""
+        db.execute("""UPDATE proof SET publics_check='pending' WHERE publics_check<>'pending' AND (block_number=? OR
+            (? BETWEEN coalesce(proof_first, block_number) - 1 AND coalesce(proof_last, block_number)))""", (n, n))
+        db.execute("UPDATE aggregate SET publics_check='pending' WHERE status='done' AND ? BETWEEN range_from - 1 AND range_to", (n,))
+        db.execute("UPDATE settlement SET terminal_check='pending' WHERE terminal_number=?", (n,))
+
+    # a stored block its child does not name as parent was replaced by a reorg
+    def relink(self, db, now, window=20000):
+        if now - self.state.get("relink_at", 0) < 20:
+            return
+        self.state["relink_at"] = now
+        head = self.state.get("erigon_head") or 0
+        bad = [r[0] for r in db.execute("""SELECT a.number FROM block a JOIN block b ON b.number=a.number+1 WHERE a.number>?
+            AND a.hash<>b.parent_hash AND a.fetched_at IS NOT NULL AND b.fetched_at IS NOT NULL""", (head - window,))]
+        for n in bad:
+            db.execute("UPDATE block SET fetched_at=NULL WHERE number IN (?,?)", (n, n + 1))
+        self.state["relinked"] = self.state.get("relinked", 0) + len(bad)
+
+    # posted settlements whose RangeVerified log never appeared
+    def unconfirmed(self, db, now):
+        scanned = ranges.scans(db)
+        rows = db.execute("""SELECT a.* FROM aggregate a WHERE a.tx_hash IS NOT NULL AND a.settle_note LIKE '%on %'
+            AND a.proven_at>? AND NOT EXISTS (SELECT 1 FROM settlement s WHERE s.anchor_number=a.range_from-1
+            AND s.terminal_number=a.range_to AND s.status='confirmed' AND coalesce(s.proof_system,'')<>'mock')""",
+                          (now - 2 * 86400,)).fetchall()
+        for a in rows:
+            k = f"settle_dropped:{a['range_from']}-{a['range_to']}"
+            if ranges.dropped(a["settle_block"], a["settle_contract"], a["proven_at"], now, scanned):
+                self.incident(db, k, "settle_dropped", a["prover_id"], a["range_from"], a["range_to"],
+                              f"transaction {a['tx_hash']} was reported mined" + (f" in L1 block {a['settle_block']}" if a["settle_block"] else "")
+                              + ", but no RangeVerified log for this range is on chain: " + ranges.DROPPED, now)
+        self.resolve(db, """type='settle_dropped' AND EXISTS (SELECT 1 FROM settlement s WHERE s.anchor_number=incident.block_from-1
+            AND s.terminal_number=incident.block_to AND s.status='confirmed')""", (), now)
 
     # settlement logs on the local anvil
     def read_anvil(self, db):
@@ -747,6 +794,72 @@ class Indexer:
                             retired=retired is not None, deployed_at=d.get("deployedAt")))
         return out
 
+    def deployments(self, since):
+        """Settlement contracts the loop deployed since `since`, newest first, each with the reason in one word."""
+        live = (self.settle_src or {}).get("live_dir")
+        if not live:
+            return []
+        paths = [os.path.join(live, "deployment.json")]
+        try:
+            paths += [os.path.join(live, "old", f) for f in os.listdir(os.path.join(live, "old")) if f.endswith(".json")]
+        except OSError:
+            pass
+        out = []
+        for p in paths:
+            try:
+                d = json.load(open(p))
+            except (OSError, ValueError):
+                continue
+            at = ts(d["deployedAt"]) if d.get("deployedAt") else None
+            if not isinstance(d.get("rangeVerifier"), str) or at is None or at < since:
+                continue
+            r = (d.get("reason") or "").lower()
+            why = ("continuity" if "continuity" in r else "reorg" if "reorg" in r else "failed range" if "failed" in r
+                   else "lag jump" if "lag" in r else "start or restart" if r in ("", "start", "restart") or "start" in r else "other")
+            anchor = d.get("anchor") or {}
+            out.append({"address": d["rangeVerifier"].lower(), "chain_id": d.get("chainId"), "deployed_at": at,
+                        "retired_at": ts(d["retiredAt"]) if d.get("retiredAt") else None, "anchor": anchor.get("number"),
+                        "reason": d.get("reason") or "start", "why": why, "deploy_gas": d.get("deployGas"),
+                        "url": d.get("explorerAddress"), "tx_url": d.get("explorerTx"), "threshold": d.get("threshold"),
+                        "legs": d.get("legs")})
+        out.sort(key=lambda d: d["deployed_at"], reverse=True)
+        return out
+
+    # what the contract in use holds on chain: legs, threshold, poster
+    def read_onchain(self, db):
+        dep = self.state.get("deployment") or {}
+        addr, ch = dep.get("rangeVerifier"), next((c for c in self.cfg.get("settlement_chains", [])
+                                                   if c["chain_id"] == dep.get("chainId")), None)
+        if not isinstance(addr, str) or not ch:
+            return
+        cur = self.state.get("onchain") or {}
+        if cur.get("address") == addr.lower() and time.time() - cur.get("checked_at", 0) < self.cfg.get("onchain_poll_s", 600):
+            return
+        call = lambda data: rpc(ch["rpc"], "eth_call", [{"to": addr, "data": data}, "latest"])
+        word = lambda h, i: h[2 + 64 * i:2 + 64 * (i + 1)]
+        n = int(call("0x39462f5f"), 16)  # legCount()
+        legs = []
+        for i in range(min(n, 8)):
+            h = call("0x2677d2f7" + "%064x" % i)  # leg(uint256)
+            legs.append({"verifier": "0x" + word(h, 0)[24:], "programVK": "0x" + word(h, 1), "rootC": "0x" + word(h, 2),
+                         "recurserVK": "0x" + word(h, 3)})
+        got = {"address": addr.lower(), "legs": legs, "threshold": int(call("0x42cde4e8"), 16),
+               "poster": "0x" + call("0x80959721")[-40:], "chain_id": int(call("0x9a8a0592"), 16), "checked_at": time.time()}
+        exp = self.cfg.get("settlement_keys") or {}
+        diffs = []
+        for i, name in enumerate(exp.get("legs") or []):
+            want = exp.get(name) or {}
+            have = legs[i] if i < len(legs) else {}
+            diffs += ["%s %s" % (name, k) for k in ("programVK", "rootC", "recurserVK") if k in want and want[k].lower() != have.get(k, "").lower()]
+        for k in ("threshold", "chain_id"):
+            if k in exp and exp[k] != got[k]:
+                diffs.append(k)
+        if exp.get("poster") and exp["poster"].lower() != got["poster"].lower():
+            diffs.append("poster")
+        got["match"], got["diffs"] = (not diffs) if exp else None, diffs
+        with self.lock:
+            self.state["onchain"] = got
+
     def read_settle_chains(self, db):
         if time.time() - self.state.get("settle_polled", 0) < self.cfg.get("settle_poll_s", 60):
             return
@@ -801,8 +914,10 @@ class Indexer:
             b = blocks(n)
             if not b:
                 continue
-            if p["claimed_hash"] != b["hash"] and db.execute(
-                    "SELECT 1 FROM proof WHERE prover_id=? AND block_number=? AND claimed_hash=?", (pr, n, b["hash"])).fetchone():
+            child = db.execute("SELECT parent_hash FROM block WHERE number=? AND fetched_at IS NOT NULL", (n + 1,)).fetchone()
+            if p["claimed_hash"] != b["hash"] and (db.execute(
+                    "SELECT 1 FROM proof WHERE prover_id=? AND block_number=? AND claimed_hash=?", (pr, n, b["hash"])).fetchone()
+                    or (child and child[0] == b["hash"] and head - n >= 8)):
                 db.execute("UPDATE proof SET superseded=1, publics_check='superseded', publics_detail=? WHERE id=?",
                            (f"proved block hash {p['claimed_hash']}, which {self.ref} replaced with {b['hash']}", p["id"]))
                 continue
@@ -817,6 +932,16 @@ class Indexer:
                     pv = decode_publics(p["public_values"])
                 except ValueError as ex:
                     pv, fails = None, [str(ex)]
+                if pv and span and pv["terminalHash"] != lb["hash"]:
+                    nxt = blocks(last + 1)
+                    own = db.execute("SELECT 1 FROM proof WHERE prover_id=? AND block_number=? AND proof_first=? AND proof_last=? AND claimed_hash=?",
+                                     (pr, last, first, last, pv["terminalHash"])).fetchone()  # the proof claimed the replaced block
+                    if own and nxt and nxt["parent_hash"] == lb["hash"] and head - last >= 8:
+                        why = f"the proof's span ends at block {last} hash {pv['terminalHash']}, which {self.ref} replaced with {lb['hash']}"
+                        db.execute("UPDATE proof SET superseded=1, publics_check='superseded', publics_detail=? WHERE id=?", (why, p["id"]))
+                        db.execute("UPDATE incident SET status='reorged', resolved_at=?, detail=detail || ? WHERE key=? AND status='open'",
+                                   (now, f" ({why})", f"publics_mismatch:{pr}:{n}:{p['claimed_hash']}"))
+                        continue
                 if pv:
                     parent, fb = blocks(first - 1), blocks(first)
                     if parent and fb and parent["hash"] != fb["parent_hash"]:
@@ -861,6 +986,8 @@ class Indexer:
             if status == "mismatch":
                 vs = "failed"
                 self.incident(db, f"publics_mismatch:{pr}:{n}:{p['claimed_hash']}", "publics_mismatch", pr, n, n, detail, now)
+            if status in ("match", "unavailable"):
+                self.stale_closed(db, f"publics_mismatch:{pr}:{n}:{p['claimed_hash']}", n, now)
             db.execute("UPDATE proof SET publics_check=?, publics_detail=?, verification_status=?, verification_detail=? "
                        "WHERE id=?", (status, detail, vs, vd, p["id"]))
         for a in db.execute("SELECT * FROM aggregate WHERE publics_check='pending' AND status='done'").fetchall():
@@ -892,6 +1019,8 @@ class Indexer:
             if fails:
                 vs = "failed"
                 self.incident(db, f"final_mismatch:{pr}:{f}-{t}", "publics_mismatch", pr, f, t, detail, now)
+            if status == "match":
+                self.stale_closed(db, f"final_mismatch:{pr}:{f}-{t}", t, now)
             db.execute("UPDATE aggregate SET publics_check=?, publics_detail=?, verification_status=?, verification_detail=? "
                        "WHERE id=?", (status, detail, vs, vd, a["id"]))
         for s in db.execute("SELECT * FROM settlement WHERE terminal_check='pending'").fetchall():
@@ -906,6 +1035,11 @@ class Indexer:
                 self.incident(db, f"settlement_mismatch:{s['tx_hash']}", "settlement_mismatch", None,
                               s["anchor_number"] + 1, s["terminal_number"],
                               f"settled terminal hash or state root differs from {self.ref}", now)
+
+    def stale_closed(self, db, key, n, now):
+        """A mismatch that a fresh read of the chain clears came from a replaced block in the tracker's own record."""
+        db.execute("UPDATE incident SET status='reorged', resolved_at=?, detail=detail || ? WHERE key=? AND status='open'",
+                   (now, f" (false alarm: the tracker had stored a block from a replaced fork; block {n} read again, the proof matches)", key))
 
     # an incident on a block hash that is not canonical is closed as reorged
     def reorg_sweep(self, db, now):
@@ -985,7 +1119,8 @@ class Indexer:
                       ("driver:" + s["prover"], lambda s=s: self.read_driver(db, s)),
                       ("store:" + s["prover"], lambda s=s: self.scan_store(db, s))]
         steps += [("blocks", lambda: self.fetch_blocks(db, t0)), ("anvil", lambda: self.read_anvil(db)),
-                  ("sepolia", lambda: self.read_settle_chains(db)), ("segments", lambda: self.segments(db)),
+                  ("sepolia", lambda: self.read_settle_chains(db)), ("unconfirmed", lambda: self.unconfirmed(db, t0)),
+                  ("relink", lambda: self.relink(db, t0)), ("onchain", lambda: self.read_onchain(db)), ("segments", lambda: self.segments(db)),
                   ("check", lambda: self.check(db, t0)), ("reorg", lambda: self.reorg_sweep(db, t0)), ("missed", lambda: self.missed(db, t0)),
                   ("retention", lambda: self.retention(db, t0))]
         try:

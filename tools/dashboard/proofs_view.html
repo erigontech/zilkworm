@@ -84,14 +84,14 @@ body.stale .content{opacity:.55}
 .g small{color:var(--ink2);font-size:12.5px}
 
 /* six figures */
-.tiles{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));padding:12px 0}
+.tiles{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));padding:12px 0}
 .tile{padding:0 18px;min-width:0}
 .tile+.tile{border-left:1px solid var(--grid)}
 .tile .lbl{font-size:13px;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tile .val{font-size:22px;font-weight:600;letter-spacing:-.01em;line-height:1.25;white-space:nowrap}
 .tile .val small{font-size:13.5px;font-weight:500;color:var(--ink2);margin-left:5px;letter-spacing:0}
 .tile .foot{font-size:13px;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-@media (max-width:1180px){ .tiles{grid-template-columns:repeat(3,minmax(0,1fr));row-gap:12px} .tile:nth-child(4){border-left:0} }
+@media (max-width:1180px){ .tiles{grid-template-columns:repeat(4,minmax(0,1fr));row-gap:12px} .tile:nth-child(5){border-left:0} }
 @media (max-width:600px){ .tiles{grid-template-columns:repeat(2,minmax(0,1fr))} .tile{border-left:0!important} }
 
 /* three charts */
@@ -116,13 +116,16 @@ svg text{font:11.5px system-ui,-apple-system,"Segoe UI",sans-serif;font-variant-
 
 /* incidents: collapsed */
 details.inc{font-size:13.5px;color:var(--ink2);padding:0 4px}
-details.inc summary{cursor:pointer;width:max-content;max-width:100%}
+details.inc summary{cursor:pointer;max-width:100%}
+details.inc .def{margin:4px 0 2px;max-width:900px}
+p.contract{font-size:13.5px;color:var(--ink2);margin:0;padding:0 4px;max-width:1100px}
+p.contract b{color:var(--ink);font-weight:600}
 details.inc summary b{color:var(--ink);font-weight:600}
-details.inc ul{margin:6px 0 0;padding:0;list-style:none;display:grid;gap:3px}
-details.inc li{display:flex;gap:10px;align-items:baseline}
+details.inc ul{margin:6px 0 0;padding:0;list-style:none;display:grid;grid-template-columns:minmax(0,1fr);gap:3px}
+details.inc li{display:flex;flex-wrap:wrap;gap:2px 10px;align-items:baseline;min-width:0}
 details.inc li .when{min-width:74px;font-variant-numeric:tabular-nums}
 details.inc li .what{color:var(--ink);font-weight:550;white-space:nowrap}
-details.inc li .why{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+details.inc li .why{min-width:0;overflow-wrap:anywhere;flex:1 1 320px}
 
 /* ranges */
 .tcard{padding:4px 0 6px;overflow:hidden}
@@ -207,8 +210,10 @@ tr.sub>td{padding:0;background:var(--plane);white-space:normal}
     <div class="tile"><div class="lbl">Settled through</div><div class="val" id="tSettled">–</div><div class="foot" id="tSettledF">&nbsp;</div></div>
     <div class="tile"><div class="lbl">Last settlement</div><div class="val" id="tLast">–</div><div class="foot" id="tLastF">&nbsp;</div></div>
     <div class="tile"><div class="lbl" id="tTwoL">2 of 2</div><div class="val" id="tTwo">–</div><div class="foot" id="tTwoF">&nbsp;</div></div>
+    <div class="tile"><div class="lbl" id="tCovL">Blocks settled</div><div class="val" id="tCov">–</div><div class="foot" id="tCovF">&nbsp;</div></div>
     <div class="tile"><div class="lbl">Gas per settlement</div><div class="val" id="tGas">–</div><div class="foot" id="tGasF">&nbsp;</div></div>
   </section>
+  <p class="contract" id="contract"></p>
   <section class="charts">
     <figure class="card"><figcaption><b>Last block to settlement</b><span class="sub">seconds</span>
       <span class="legend"><span><i class="lk" style="background:var(--ink)"></i>settled</span><span><i class="lk" style="background:var(--axis)"></i>both proofs</span></span></figcaption>
@@ -307,20 +312,35 @@ function tiles(){
   if (ls){ $("tLast").textContent = ago(now - ls.at);
     clear($("tLastF")).append(`${tail(ls.first, ls.last)} on `, ls.url ? ext(ls.url, ls.chain) : (ls.chain === "local" ? "a local chain" : ls.chain)); }
   else { $("tLast").textContent = "None yet"; $("tLastF").textContent = " "; }
-  if (lo.mode === "test" && lo.jumps) $("tProvedF").textContent += ` · ${int(lo.jumps)} jump${lo.jumps === 1 ? "" : "s"}`;
+  contract();
+}
+const WHY = {"start or restart":"start or restart", "failed range":"failed range", "lag jump":"lag jump", continuity:"continuity", reorg:"reorg", other:"other"};
+function contract(){
+  const c = D.contract, n = D.contracts_24h, e = clear($("contract"));
+  if (!c){ return; }
+  const reasons = n && n.count ? Object.entries(n.by_reason).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${v} ${WHY[k] || k}`).join(", ") : "";
+  e.append("Settlement contract ", c.url ? ext(c.url, short(c.address), "mono") : h("span", {class:"mono"}, short(c.address)),
+    ` · deployed ${ago(D.now - c.deployed_at)} anchored at block ${int(c.anchor)} (${c.reason}) · `, h("b", null, int(c.ranges)), " ranges accepted",
+    n && n.count ? ` · ${int(n.count)} contract${n.count === 1 ? "" : "s"} in the last 24 h: ${reasons}.` : ".",
+    " Each contract proves execution from its own anchor; the anchor block is chosen by the operator and is not proved.");
 }
 function windowTiles(){
   const t = (SER || {}).totals;
   $("tTwoL").textContent = `2 of 2, ${WLBL[W]}`;
   if (!t){ return; }
   clear($("tTwo")).append(int(t.two), h("small", null, `of ${int(t.ranges)} ranges`));
-  $("tTwoF").textContent = !t.ranges ? "no closed range" : t.two === t.ranges ? "every range verified by both" : `${int(t.ranges - t.two)} not 2 of 2` + (t.failed ? `, ${int(t.failed)} failed` : "");
+  $("tTwoF").textContent = !t.ranges ? "no closed range" : t.two === t.ranges ? "every range verified by both" : `${int(t.ranges - t.two)} not 2 of 2` + (t.failed ? `, ${int(t.failed)} failed` : "") + (t.confirming ? `, ${int(t.confirming)} confirming` : "");
+  $("tCovL").textContent = `Blocks settled, ${WLBL[W]}`;
+  if (t.blocks){ clear($("tCov")).append(fmt(100 * t.settled_blocks / t.blocks, t.settled_blocks === t.blocks ? 0 : 1), h("small", null, "%"));
+    $("tCovF").textContent = `${int(t.settled_blocks)} of ${int(t.blocks)} blocks` + (t.jumps ? ` · ${int(t.jumps)} jump${t.jumps === 1 ? "" : "s"}, ${int(t.skipped_blocks)} skipped` : ""); }
+  else { $("tCov").textContent = "–"; $("tCovF").textContent = " "; }
   if (t.gas_p50 != null){ clear($("tGas")).append(fmt(t.gas_p50/1e6, 2), h("small", null, "M gas")); $("tGasF").textContent = `median, ${WLBL[W]}`; }
   else { $("tGas").textContent = "–"; $("tGasF").textContent = " "; }
 }
 function pill(){
   const hl = D.health || {kind:"idle", label:"No data"};
   clear($("pill")).append(glyph(hl.kind), hl.label);
+  $("pill").title = hl.rule || "";
   $("why").textContent = hl.why || "";
 }
 
@@ -419,17 +439,18 @@ function charts(){
 
 // ---------- incidents: the last day, collapsed
 const INC = {range_failed:"Range proof failed", block_failed:"Block proof failed", publics_mismatch:"Public values mismatch", settlement_mismatch:"Settlement mismatch",
-  prover_verify_failed:"Prover verify failed", settle_halted:"Settlement halted", jump:"Jump to the head"};
+  prover_verify_failed:"Prover verify failed", settle_halted:"Settlement halted", settle_dropped:"Settlement not on chain", jump:"Jump to the head"};
 function incidents(){
   const i = D.incidents; if (!i) return;
-  const n = i.failures + i.jumps, parts = [];
-  if (i.failures) parts.push(`${int(i.failures)} failure${i.failures === 1 ? "" : "s"}`);
-  if (i.jumps) parts.push(`${int(i.jumps)} jump${i.jumps === 1 ? "" : "s"}`);
-  clear($("incSum")).append("Incidents, last 24 h: ", h("b", null, n ? parts.join(", ") : "none"),
-    i.behind ? ` · behind ${int(i.behind)} time${i.behind === 1 ? "" : "s"}, recovered` : "", i.older_open ? ` · ${int(i.older_open)} older not shown` : "");
+  const fr = i.failed_ranges ?? i.failures, jp = i.jumps, parts = [];
+  if (fr) parts.push(`${int(fr)} failed range${fr === 1 ? "" : "s"}`);
+  if (jp) parts.push(`${int(jp)} jump${jp === 1 ? "" : "s"}` + (i.skipped_blocks ? ` (${int(i.skipped_blocks)} blocks skipped)` : ""));
+  clear($("incSum")).append("Incidents, last 24 h: ", h("b", null, parts.length ? parts.join(", ") : "none"),
+    i.behind ? ` · behind ${int(i.behind)} time${i.behind === 1 ? "" : "s"}, recovered` : "", i.older_open ? ` · ${int(i.older_open)} older open, not listed` : "");
+  if (!$("incDef")) $("incSum").after(h("p", {class:"def", id:"incDef"}, "A failed range is a range whose proof or settlement failed. A jump is a span of blocks the loop skipped to return to the head (test mode: after a failure, a reorg, a restart or a lag over 30 blocks); those blocks are never proved and the next range settles on a new contract. Each line names its class."));
   clear($("incList")).append(...(i.items.length ? i.items.map(x => h("li", null, h("span", {class:"when"}, ago(D.now - x.at)),
     h("span", {class:"what"}, INC[x.type] || x.type, x.first != null ? [" ", h("a", {href:`/proofs?block=${x.first}`}, x.last != null && x.last !== x.first ? range(x.first, x.last) : int(x.first))] : null),
-    h("span", {class:"why", title:x.detail}, (SYS[String(x.prover || "").replace(/^zilkworm-/, "").replace(/-block$/, "")] || [""])[0], x.detail ? " · " + x.detail : "")))
+    h("span", {class:"why", title:x.detail}, x.class ? h("b", null, x.class) : null, x.class ? " · " : "", (SYS[String(x.prover || "").replace(/^zilkworm-/, "").replace(/-block$/, "")] || [""])[0], x.detail ? " · " + x.detail : "")))
     : [h("li", null, "No failure and no jump in the last 24 h.")]));
 }
 
@@ -443,9 +464,10 @@ function legCell(l, prog){
 }
 function settledCell(r){
   const st = r.settlement;
-  if (r.state === "settled") return h("td", null, g(st.legs >= st.threshold ? "good" : "critical", `${st.legs} of ${st.threshold}`, st.status === "reported" ? "confirming" : st.chain === "local" ? "local" : null));
-  if (r.state === "failed") return h("td", {title:(st && st.reason) || ""}, g("critical", st && st.state === "failed" ? `${st.legs ?? 0} of ${st.threshold ?? 2}, reverted` : "not settled"));
-  if (r.state === "settling") return h("td", {title:(st && st.reason) || ""}, g("pending", st && st.reason ? "queued" : "settling"));
+  if (r.state === "settled") return h("td", null, g(st.legs >= st.threshold ? "good" : "critical", `${st.legs} of ${st.threshold}`, st.chain === "local" ? "local" : null));
+  if (r.state === "failed") return h("td", {title:(st && st.reason) || ""}, g("critical", st && st.status === "reported" ? "not on chain" : st && st.state === "failed" ? `${st.legs ?? 0} of ${st.threshold ?? 2}, reverted` : "not settled"));
+  if (r.state === "settling") return h("td", {title:st && st.status === "reported" ? "posted; settled once the tracker reads its RangeVerified log" : (st && st.reason) || ""},
+    g("pending", st && st.status === "reported" ? "confirming" : st && st.reason ? "queued" : "settling"));
   if (r.state === "unsettled") return h("td", {title:r.note || "a later range settled, or the loop restarted, before this one was posted"}, g("idle", "not settled"));
   return h("td", null, g("pending", "proving"));
 }
@@ -563,7 +585,7 @@ function detail(d, hit){
     ss.length ? ss.map(x => h("p", null, h("b", null, `${x.legs} of ${x.threshold} on ${x.chain === "local" ? "a local test chain" : x.chain}`), x.status !== "confirmed" ? ` · ${x.status}` : "",
         x.l1_block ? ` · block ${int(x.l1_block)}` : "", x.gas != null ? ` · ${int(x.gas)} gas` : "", x.check === "match" ? " · state root matches" : x.check === "mismatch" ? " · state root MISMATCH" : "", h("br"),
         x.url ? ext(x.url, x.tx, "mono tx") : h("span", {class:"mono tx"}, x.tx), h("br"), x.at ? stamp(x.at) + (d.last_ts ? `, ${dur(x.at - d.last_ts)} after the last block` : "") : ""))
-      : h("p", null, st && st.status === "reported" ? ["posted, not read on chain yet · ", st.url ? ext(st.url, short(st.tx), "mono") : short(st.tx)] : st && st.reason ? st.reason : d.note ? d.note : d.state === "failed" || d.state === "unsettled" ? "not settled" : "not settled yet"));
+      : h("p", null, st && st.status === "reported" ? [st.state === "failed" ? st.reason + " · " : "posted, not read on chain yet · ", st.url ? ext(st.url, short(st.tx), "mono") : short(st.tx)] : st && st.reason ? st.reason : d.note ? d.note : d.state === "failed" || d.state === "unsettled" ? "not settled" : "not settled yet"));
   return h("div", {class:"detail"}, h("div", {class:"tablewrap"}, (d.block_rows || []).length ? blockTable(d, hit) : h("div", {class:"empty"}, "Block records of this range are no longer kept.")),
     h("div", {class:"facts"}, d.chain_ms ? h("div", null, h("h3", null, `Chain time, ${d.blocks} blocks`), h("p", {title:"The node writes each witness as its block arrives; the first batch is proved while the later blocks are produced."}, [h("b", null, secs(d.chain_ms)), " from the first block of the range to the last, by block timestamp"])) : null,
       legFacts("zisk", d.zisk, d), legFacts("airbender", d.airbender, d), sett));

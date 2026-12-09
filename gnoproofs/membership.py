@@ -68,6 +68,9 @@ def range_proof(a):
     out = {"state": state, "prover": a["prover_id"], "first": a["range_from"], "last": a["range_to"], "ms": a["total_ms"],
            "steps": json.loads(a["durations"]) if a["durations"] else None, "size": size or a["calldata_bytes"],
            "check": a["publics_check"], "at": a["proven_at"], "tx": a["tx_hash"], "note": a["settle_note"]}
+    keys = a.keys()
+    if a["tx_hash"] and "settle_block" in keys:
+        out.update(l1_block=a["settle_block"], contract=a["settle_contract"])
     if state == "none":
         out["reason"] = "abandoned at a jump"
     return out
@@ -160,14 +163,15 @@ def settlement(s):
 
 
 def reported(row, explorers):
-    """Settlement the loop reported before the tracker read it on chain."""
+    """Settlement the loop reported before the tracker read its RangeVerified log: confirming, never settled."""
     for r in RANGE_ROLES:
         x = row[r]
         m = (x.get("note") or "").split(" on ", 1) if x.get("state") == "proved" else None
         if m and len(m) == 2 and m[0] in ("", "2 of 2") and x.get("tx"):
             url = (explorers.get(m[1]) or "").replace("<hash>", x["tx"]) or None
-            return {"state": "proved", "chain": m[1], "tx": x["tx"], "url": url, "legs": 2 if m[0] else 1,
-                    "threshold": 2 if m[0] else 1, "status": "reported", "at": x.get("at")}
+            return {"state": "confirming", "chain": m[1], "tx": x["tx"], "url": url, "legs": 2 if m[0] else 1,
+                    "threshold": 2 if m[0] else 1, "status": "reported", "at": x.get("at"), "l1_block": x.get("l1_block"),
+                    "contract": x.get("contract")}
         if x.get("state") == "proved" and (x.get("note") or "").startswith("queued"):
             return {"state": "pending", "reason": x["note"]}
     return None
@@ -177,7 +181,7 @@ def settle_state(row, rg, explorers=None):
     ss = (rg or {}).get("settlements") or []
     if not any(s["chain_id"] != 31337 for s in ss):
         got = reported(row, explorers or {})
-        if got and (got["state"] == "proved" or not ss):
+        if got and (got["state"] == "confirming" or not ss):
             return got
     ok = [s for s in ss if s["status"] == "confirmed" and s["legs"] >= s["threshold"]]
     if ok:

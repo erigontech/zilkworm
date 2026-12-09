@@ -93,6 +93,110 @@ class ReorgSweep(unittest.TestCase):
         self.assertEqual(status(self.db, self.k), "reorged")
 
 
+class StaleBlockRow(unittest.TestCase):
+    """The tracker stored block 10 from a fork that lost; the proof of the canonical block 10 must not stay a mismatch."""
+
+    def setUp(self):
+        self.db, self.ix = mkdb(), Fake()
+        self.ix.chain_id = 100
+        for col in ("proof_first INTEGER", "proof_last INTEGER", "prover_verified INTEGER"):
+            self.db.execute("ALTER TABLE proof ADD COLUMN " + col)
+        block(self.db, 9, H("a"), H("9"))
+        block(self.db, 10, H("e"), H("a"))  # stale: the fork block
+        block(self.db, 11, H("c"), H("b"))  # its child names the canonical H("b")
+        self.db.execute("""INSERT INTO proof(prover_id,block_number,claimed_hash,is_mock,publics_check,verification_status)
+            VALUES('z',10,?,0,'mismatch','failed')""", (H("b"),))
+        self.k = f"publics_mismatch:z:10:{H('b')}"
+        self.ix.incident(self.db, self.k, "publics_mismatch", "z", 10, 10, "claimed block hash differs", NOW)
+
+    def test_relink_marks_the_stale_pair_for_a_fresh_read(self):
+        self.ix.relink(self.db, NOW)
+        got = [r[0] for r in self.db.execute("SELECT number FROM block WHERE fetched_at IS NULL ORDER BY number")]
+        self.assertEqual(got, [10, 11])
+
+    def test_fresh_read_rechecks_the_proof_and_closes_the_false_alarm(self):
+        self.ix.store_block(self.db, 10, {"hash": H("b"), "parentHash": H("a"), "stateRoot": H("0"), "timestamp": 0, "gasUsed": 0,
+                                          "txCount": 0}, NOW)
+        self.assertEqual(self.db.execute("SELECT publics_check FROM proof").fetchone()[0], "pending")
+        self.ix.sources, self.ix.state["erigon_head"] = [], 1000
+        self.ix.check(self.db, NOW)
+        self.assertEqual(self.db.execute("SELECT publics_check FROM proof").fetchone()[0], "unavailable")  # claimed hash now matches
+        self.assertEqual(status(self.db, self.k), "reorged")
+        self.assertIn("false alarm", self.db.execute("SELECT detail FROM incident").fetchone()[0])
+
+    def test_proof_of_the_replaced_block_is_superseded_not_a_mismatch(self):
+        self.db.execute("UPDATE block SET hash=? WHERE number=10", (H("b"),))
+        self.db.execute("UPDATE proof SET claimed_hash=?, publics_check='pending'", (H("e"),))
+        self.ix.sources = []
+        self.ix.check(self.db, NOW)
+        self.assertEqual(self.db.execute("SELECT publics_check FROM proof").fetchone()[0], "superseded")
+
+
+    def test_span_proof_ending_on_a_replaced_block_is_superseded_on_every_block(self):
+        import struct
+        pv = struct.pack("<IQ", 0x474E5631, 100) + struct.pack("<Q", 9) + bytes.fromhex(H("a")[2:]) + bytes(32) \
+            + struct.pack("<Q", 11) + bytes.fromhex(H("f")[2:]) + bytes(32)
+        pv = "0x" + (pv + bytes(256 - len(pv))).hex()
+        self.db.execute("UPDATE block SET hash=? WHERE number=10", (H("b"),))
+        block(self.db, 12, H("d"), H("c"))
+        self.db.execute("DELETE FROM proof")
+        self.db.execute("""INSERT INTO proof(prover_id,block_number,claimed_hash,is_mock,publics_check,public_values,proof_first,proof_last)
+            VALUES('z',10,?,0,'pending',?,10,11)""", (H("b"), pv))
+        self.db.execute("""INSERT INTO proof(prover_id,block_number,claimed_hash,is_mock,publics_check,public_values,proof_first,proof_last)
+            VALUES('z',11,?,0,'superseded',?,10,11)""", (H("f"), pv))
+        self.ix.sources = []
+        self.ix.check(self.db, NOW)
+        got = self.db.execute("SELECT publics_check, publics_detail FROM proof WHERE block_number=10").fetchone()
+        self.assertEqual(got[0], "superseded")
+        self.assertIn("ends at block 11", got[1])
+
+
+class Dropped(unittest.TestCase):
+    def test_posted_range_without_a_log_opens_settle_dropped_and_closes_when_it_appears(self):
+        db, ix = mkdb(), Fake()
+        for col in ("settle_note TEXT", "settle_block INTEGER", "settle_contract TEXT"):
+            db.execute("ALTER TABLE aggregate ADD COLUMN " + col)
+        db.execute("""INSERT INTO aggregate(prover_id,range_from,range_to,status,tx_hash,settle_note,settle_block,settle_contract,proven_at)
+            VALUES('z',11,20,'done','0xab','2 of 2 on Sepolia',500,'0xc',?)""", (NOW - 700,))
+        db.execute("INSERT INTO cursor VALUES('chain:11155111:0xc', '530')")
+        ix.unconfirmed(db, NOW)
+        k = "settle_dropped:11-20"
+        self.assertEqual(status(db, k), "open")
+        self.assertIn("0xab", db.execute("SELECT detail FROM incident").fetchone()[0])
+        db.execute("""INSERT INTO settlement(tx_hash,anchor_number,terminal_number,proof_system,status) VALUES('0xcd',10,20,'2of2','confirmed')""")
+        ix.unconfirmed(db, NOW + 60)
+        self.assertEqual(status(db, k), "resolved")
+
+
+class Contracts(unittest.TestCase):
+    def test_deployment_record_with_reasons_and_on_chain_keys(self):
+        import json
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "old"))
+            dep = {"rangeVerifier": "0xC", "chainId": 11155111, "deployedAt": "2026-12-09T21:05:03Z", "anchor": {"number": 20},
+                   "reason": "continuity: contract terminal 10, range anchor 20"}
+            json.dump(dep, open(os.path.join(td, "deployment.json"), "w"))
+            json.dump(dict(dep, rangeVerifier="0xB", deployedAt="2026-12-09T20:32:27Z", retiredAt="2026-12-09T21:05:03Z",
+                           reason="proven lag 31 blocks exceeds 30"), open(os.path.join(td, "old", "a.json"), "w"))
+            ix = Fake()
+            ix.settle_src = {"live_dir": td}
+            got = ix.deployments(0)
+            self.assertEqual([(d["address"], d["why"], d["anchor"], d["retired_at"] is None) for d in got],
+                             [("0xc", "continuity", 20, True), ("0xb", "lag jump", 20, False)])
+            ix.state["deployment"] = dep
+            ix.cfg = {"settlement_chains": [{"chain_id": 11155111, "rpc": "x"}],
+                      "settlement_keys": {"legs": ["zisk"], "zisk": {"programVK": "0x" + "1" * 64}, "threshold": 2}}
+            ix.lock = __import__("threading").Lock()
+            word = lambda v: "%064x" % v
+            answers = {"0x39462f5f": "0x" + word(1), "0x42cde4e8": "0x" + word(2), "0x80959721": "0x" + word(0xab), "0x9a8a0592": "0x" + word(100),
+                       "0x2677d2f7" + word(0): "0x" + word(0xfe) + "1" * 64 + "2" * 64 + "0" * 64}
+            with mock.patch.object(indexer, "rpc", lambda url, m, p, timeout=10: answers[p[0]["data"]]):
+                ix.read_onchain(None)
+            on = ix.state["onchain"]
+            self.assertEqual((on["threshold"], on["chain_id"], on["legs"][0]["programVK"], on["match"]), (2, 100, "0x" + "1" * 64, True))
+
+
 class Resolve(unittest.TestCase):
     def setUp(self):
         self.db, self.ix = mkdb(), Fake()

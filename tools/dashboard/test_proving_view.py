@@ -72,6 +72,16 @@ class Health(unittest.TestCase):
         self.assertEqual(pv.health(d, 125, NOW), dict(kind="critical", label="Settlement halted", why="anchor replaced"))
         self.assertEqual(pv.health(ranges(loop={}, last_settlement=None), 125, NOW)["kind"], "idle")
 
+    def test_recent_or_open_failure_or_jump_is_amber(self):
+        d = ranges()
+        d["incidents"] = {"items": [{"kind": "jump", "at": NOW - 600, "first": 1, "last": 9}]}
+        self.assertEqual(pv.health(d, 125, NOW), dict(kind="warning", label="Proving and settling, with gaps", why="1 jump in the last hour or still open"))
+        d["incidents"]["items"] = [{"kind": "failure", "at": NOW - 9000, "open": True, "first": 1, "last": 10},
+                                   {"kind": "failure", "at": NOW - 9000, "open": True, "first": 1, "last": 10}]
+        self.assertEqual(pv.health(d, 125, NOW)["why"], "1 failure in the last hour or still open")
+        d["incidents"]["items"][0]["open"] = d["incidents"]["items"][1]["open"] = False
+        self.assertEqual(pv.health(d, 125, NOW)["kind"], "good")
+
 
 class Metrics(unittest.TestCase):
     def test_prover_tops_skip_mock_and_honour_the_window(self):
