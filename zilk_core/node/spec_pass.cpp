@@ -819,7 +819,9 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
         late_class = warm_reads_late_for(cfg, block.header.number) || slice;
         if (late_class) warm_late.emplace(spawned, pool_threads.size(), &spec_cancel, kWarmLateWidth);
         else warm_late.emplace(spawned, W, &spec_cancel, cfg.warm_width);  // now-mode: the one queue's width
-        if (cfg.warm_reads_late || cfg.warm_reads_random || slice) out.warm_reads_arm = late_class;
+        // The arm is --warm-reads' own: a slice forcing late must not print as the flag's arm (armcheck pairs
+        // the flag's draws); the slice's policy is the VALID line's slice fields.
+        if (cfg.warm_reads_late || cfg.warm_reads_random) out.warm_reads_arm = warm_reads_late_for(cfg, block.header.number);
     }
     // One launcher thread drives the pool, so the caller can go on to
     // the real execution while the workers are still warming paths.

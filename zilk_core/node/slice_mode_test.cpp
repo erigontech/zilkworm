@@ -204,17 +204,17 @@ TEST_CASE("slice-mode: a block that starts in a slice runs the slice's read poli
     CHECK(today.head().state_root == sliced.head().state_root);
     for (const auto& blk : blocks) CHECK(today.witness(blk.header.number) == sliced.witness(blk.header.number));
 
-    // The detector ran and said in-slice on the blocks that follow the slow reading; the slice's policy is
-    // the late read-only warming (on the speculated blocks) and a width from the measured reads/s.
-    bool policy = false, warm_late = false;
+    // The detector ran and said in-slice on the blocks that follow the slow reading; the slice's policy is the
+    // late read-only warming (on the speculated blocks) at a width from the measured reads/s, and the
+    // --warm-reads arm stays the flag's own: a slice must not print it as one of the flag's draws.
+    bool policy = false;
     for (const auto& line : on_lines) {
         if (line_field(line, "\"slice_in\":") != 1) continue;
         policy = true;
         CHECK(line_field(line, "\"slice_width\":") > 0);
-        if (line_field(line, "\"warm_reads\":") == 1) warm_late = true;
+        CHECK(line.find("\"warm_reads\":") == std::string::npos);
     }
     CHECK(policy);
-    CHECK(warm_late);
     for (const auto& line : off_lines) {
         CHECK(line.find("\"slice_in\":") == std::string::npos);
         CHECK(line.find("\"warm_reads\":") == std::string::npos);
