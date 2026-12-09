@@ -804,6 +804,7 @@ namespace {
         uint8_t len{0};
         evmc::bytes32 ref{};
         uint64_t path_checks{0}, path_walk_bad{0}, path_consumed_drift{0}, path_hits{0};
+        AcctMeter::Counts meter{};  //!< the part's fold, when clean
     };
 
     struct AcctRun {
@@ -836,8 +837,12 @@ namespace {
                 p.sink = std::make_unique<PartSink>(std::move(fork));
             }
             wk.trie->set_node_sink(p.sink.get());
-            wk.trie->reset(r.prev_root);  // reads and unfolds the root, as every fold of this trie does
-            (void)wk.trie->calc_root_from_updates(r.updates.subspan(p.begin, p.end - p.begin));
+            {
+                AcctMeter::Scope meter_scope{r.cfg.acct_meter};
+                wk.trie->reset(r.prev_root);  // reads and unfolds the root, as every fold of this trie does
+                (void)wk.trie->calc_root_from_updates(r.updates.subspan(p.begin, p.end - p.begin));
+                p.meter = meter_scope.stop();
+            }
             p.note_end = wk.notes.size();
             const auto& after = wk.state->node_source_stats();
             const auto rv = wk.trie->root_view();
@@ -912,6 +917,7 @@ namespace {
             b.mask = static_cast<uint16_t>(b.mask | (1u << i));
         }
         encoded = Bytes{::zilkworm::encode_branch(b)};  // the encoder returns a view of its own buffer
+        const AcctMeter::Hash hash_meter;
         return ::zilkworm::keccak_bytes(encoded);
     }
 
@@ -1047,6 +1053,10 @@ bool run_account_fold(DirectState& state, NodeSink* sink, const ParallelFolds& c
         out.path_walk_bad += p.path_walk_bad;
         out.path_consumed_drift += p.path_consumed_drift;
         stats.path_hits += p.path_hits;
+        out.meter.hash_ns += p.meter.hash_ns;
+        out.meter.walk_ns += p.meter.walk_ns;
+        out.meter.nodes += p.meter.nodes;
+        out.meter.db_reads += p.meter.db_reads;
     }
     out.path_checks = checks - (nparts - 1);  // each part's fold of its root is the one the serial walk makes once
     stats.path_hits -= nparts;                // each part's read of the root; the calling thread's own read stands

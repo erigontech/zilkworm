@@ -312,6 +312,9 @@ the wall time over all of it. In none of the sums.
 | `root_fold_join_us` | part of `root_fold_merge_us`: the folds' sink joins and frees (`FoldStats::join_us`) |
 | `root_acct_us` | part of `root_check_us`: the account fold, from after the storage walk: `read_header`, the GridMPT build, the fold (`RootUs::acct`) |
 | `root_acct_run_us` / `root_acct_merge_us` | parts of `root_acct_us`: the account fold's workers' wall time and its merge (`FoldStats::acct_run_us`/`acct_merge_us`); 0 when the fold ran on the engine thread. Not in the sum |
+| `root_acct_hash_us` / `root_acct_walk_us` | how `root_acct_us` splits (`AcctMeter`, only with --log-detail): the fold's keccak time, and its node reads' time (the position lookup, the cache, the store). Summed over the threads that folded -- with the account fold on the workers the two can add up to more than the wall `root_acct_us`; with it off (one thread) their sum is within ~10% of it, the rest being `read_header`, RLP decode and the fold's bookkeeping |
+| `root_acct_nodes` / `root_acct_db_reads` | the node reads behind the two above: nodes touched (one per lookup, the root included) and the ones that missed the prefetch cache and reached the store; both summed over the folding threads |
+| `root_acct_paths` / `root_acct_early` | account paths folded after the pass (the account trie's leaf updates, once) and the paths already folded during the pass: 0 today, the early folds are storage-only |
 | `root_tail_us` | part of `root_check_us`: the end of the account fold to the check's return; the six members below add up to it exactly. What is left of `root_check_us` is the check's locals' destructors |
 | `root_tail_pre_us` | tail: the trie's stats and the `computed_root` store, up to the print |
 | `root_tail_print_us` | tail: the `New Root` line (`to_hex` and `sys_println`) |

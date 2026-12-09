@@ -613,6 +613,9 @@ bytes32 GridMPT<DeletionEnabled, StateT>::calc_root_impl(It updates_it, const It
             return prev_root_;
         }
         const auto encoded = encode_line(grid_[0]);
+#ifdef HOST_EXEC
+        const AcctMeter::Hash hash_meter;
+#endif
         const bytes32 root = keccak_bytes(encoded);
         if (encoded.size() >= 32) {
             node_sink_->put(owner_, {}, root, encoded);  // the root sits at the empty path
@@ -633,6 +636,9 @@ bytes32 GridMPT<DeletionEnabled, StateT>::calc_root_impl(It updates_it, const It
     const kprefix::Resume r =
         grid_[0].kind == kBranch ? take_resume_encoded(grid_[0].branch, 0) : kprefix::Resume{nullptr, 0};
     auto encoded = encode_line(grid_[0]);
+#ifdef HOST_EXEC
+    const AcctMeter::Hash hash_meter;
+#endif
     if (r.blocks != 0) {
         return std::bit_cast<bytes32>(ethash_keccak256_resume(r.state, r.blocks, encoded.data(), encoded.size()));
     }

@@ -401,6 +401,9 @@ inline void GridMPT<DeletionEnabled, StateT>::fold_line(unsigned depth) {
         bytes32 hash;
         ByteView node_ref;
         if (encoded.size() >= 32) {
+#ifdef HOST_EXEC
+            const AcctMeter::Hash hash_meter;
+#endif
             hash = keccak_bytes(encoded);
             // Only >= 32 bytes reaches the sink: shorter nodes are embedded in the
             // parent and have no row of their own (I-9). The sink copies -- encoded

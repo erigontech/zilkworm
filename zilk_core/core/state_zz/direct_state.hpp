@@ -28,6 +28,7 @@
 #include <zilk_core/core/state_zz/host_backend.hpp>
 #include <zilk_core/core/state_zz/pre_state.hpp>
 #include <zilk_core/core/state_zz/probe_slots.hpp>
+#include <zilk_core/core/trie_zz/acct_meter.hpp>
 #include <zilk_core/core/types_zz/account.hpp>
 #include <zilk_core/core/types_zz/flat_kv.hpp>
 #include <zilk_core/core/common/util.hpp>
@@ -1061,6 +1062,9 @@ inline void DirectState::report_missing_node_(const evmc::bytes32& node_hash) co
 inline std::expected<ByteView, TrieFault>
 DirectState::find_node_at(const evmc::bytes32& owner, std::span<const uint8_t> path,
                           const evmc::bytes32& node_hash) const noexcept {
+#ifdef HOST_EXEC
+    const AcctMeter::Walk walk_meter;
+#endif
     // A witness node goes through the guest's lookup, which uses a node only once its keccak matched the hash it
     // was asked for (find_node_rlp_impl): a position read must not be a way around that check.
     if (node_store_map_.find<32, 0, &hash_key8>(node_hash.bytes)) {
