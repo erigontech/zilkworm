@@ -368,7 +368,7 @@ TEST_CASE("WarmQueue: the paths a stop() leaves stay queued, freeze_left() recor
     CHECK(times.jobs + q.queued() == q.distinct());  // warmed + left = distinct: the per-path skip may hold
     CHECK_FALSE(q.was_left(first));
     size_t left = 0;
-    for (const PathJob& j : all) left += q.was_left(j) ? 1 : 0;
+    for (const PathJob& j : all) left += q.was_left(j) ? 1u : 0u;
     CHECK(left == all.size() - 1);
     q.reopen();
     std::atomic<unsigned> after{0};
