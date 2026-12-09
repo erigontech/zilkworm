@@ -6,11 +6,13 @@
 // design-state-checkpoint-format.md §2.
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <string>
 
 #include <zilk_core/core/common/util.hpp>
+#include <zilk_core/node/absence_filter.hpp>
 #include <zilk_core/node/checkpoint.hpp>
 #include <zilk_core/node/snapshot_import.hpp>
 #include <zilk_core/node/cli/uint_flag.hpp>
@@ -26,7 +28,8 @@ void usage() {
         "           [--sort-buffer-mb <n>] [--require-proofs] [--extent-dir <dir> [--extent-k <n>]]\n"
         "           [--import-threads <n>]\n"
         "z6m_import --db <path> --unwind-to <block> [--retention <n>]\n"
-        "           [--extent-dir <dir>] [--stub-storage-leaves]\n"
+        "           [--extent-dir <dir>] [--stub-storage-leaves] [--absent-build]\n"
+        "z6m_import --db <path> --absent-build [--extent-dir <dir>] [--stub-storage-leaves]\n"
         "\n"
         "  --dump <prefix>        reads <prefix>.acct/.stor/.code/.hdrs/.meta.json\n"
         "  --checkpoint <file>    reads a .z6s checkpoint (z6m_export --checkpoint)\n"
@@ -46,7 +49,13 @@ void usage() {
         "  --unwind-to <block>    roll the database back to <block> and exit. A store\n"
         "                         z6m_node runs with --extent-dir / --stub-storage-leaves\n"
         "                         is unwound with the same two flags; the unwind commits\n"
-        "                         in slices, so a killed run loses one slice, not the work\n"
+        "                         in slices, so a killed run loses one slice, not the work.\n"
+        "                         <db>.absent (z6m_node --absent-filter) tagged above\n"
+        "                         <block> gets the keys the unwind restores and is\n"
+        "                         retagged at <block>; one at or below it is left\n"
+        "  --absent-build         make <db>.absent complete at the head (after any\n"
+        "                         unwind): load it, resume a partial one, or scan the\n"
+        "                         store; the node must be stopped\n"
         "  --stub-storage-leaves  --unwind-to only: the store keeps storage leaves as stubs\n"
         "  --retention <n>        --unwind-to only: the undo window the store was run with\n"
         "                         (z6m_node's --retention; default 512). The window is not\n"
@@ -62,6 +71,50 @@ void usage() {
 }
 
 std::string hex32(const evmc::bytes32& h) { return silkworm::to_hex(silkworm::ByteView{h.bytes, 32}); }
+
+//! --absent-build: <db>.absent complete at the head; a partial file every kCheckpointSeconds (a kill keeps the progress).
+int build_absent(HostDb& db) {
+    const auto file = db.absent_filter_path();
+    AbsenceFilter f{AbsenceFilter::Mode::kOn};
+    db.set_absent_filter(nullptr);  // offline: nothing commits, no inserts to arm
+    if (!f.load_and_replay(db, file) && !f.begin_build(db)) {
+        std::fprintf(stderr, "absent filter: cannot read the table counts\n");
+        return 1;
+    }
+    std::printf("{\"absent_build\":\"start\",\"state\":\"%s\",\"pct\":%u}\n",
+                f.state() == AbsenceFilter::State::kReady ? "ready" : "scan", f.scan_pct());
+    auto head = [&db] {
+        auto t = db.begin_read();
+        return t ? db.get_meta(*t) : Meta{};
+    };
+    auto next_ckpt = std::chrono::steady_clock::now() + std::chrono::seconds(AbsenceFilter::kCheckpointSeconds);
+    unsigned errors = 0;
+    while (f.state() == AbsenceFilter::State::kBuilding && !f.scan_done()) {
+        if (f.build_step(db) == AbsenceFilter::kStepError) {
+            if (++errors > 100) {
+                std::fprintf(stderr, "absent filter: scan io errors\n");
+                return 1;
+            }
+            continue;
+        }
+        if (std::chrono::steady_clock::now() >= next_ckpt) {
+            next_ckpt = std::chrono::steady_clock::now() + std::chrono::seconds(AbsenceFilter::kCheckpointSeconds);
+            const Meta m = head();
+            (void)f.save(file, m.head, m.head_hash);
+            std::printf("{\"absent_build\":\"checkpoint\",\"pct\":%u}\n", f.scan_pct());
+            std::fflush(stdout);
+        }
+    }
+    f.finish_build();
+    const Meta m = head();
+    if (!f.save(file, m.head, m.head_hash)) {
+        std::fprintf(stderr, "absent filter: save failed\n");
+        return 1;
+    }
+    std::printf("{\"absent_build\":\"ready\",\"height\":%llu,\"keys\":%llu,\"gib\":%zu}\n",
+                static_cast<unsigned long long>(m.head), static_cast<unsigned long long>(f.keys()), f.gib());
+    return 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -74,6 +127,7 @@ int main(int argc, char** argv) {
     bool require_proofs = false;
     bool stub_storage_leaves = false;
     uint32_t retention = 0;
+    bool absent_build = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> std::string {
@@ -97,6 +151,7 @@ int main(int argc, char** argv) {
             if (!uint_flag("--unwind-to", next("--unwind-to"), 1, UINT64_MAX, unwind_to)) return 2;
         } else if (a == "--require-proofs") require_proofs = true;
         else if (a == "--stub-storage-leaves") stub_storage_leaves = true;
+        else if (a == "--absent-build") absent_build = true;
         else if (a == "--retention") {
             if (!uint_flag("--retention", next("--retention"), 1, UINT32_MAX, retention)) return 2;
         } else if (a == "--extent-dir") extent_dir = next("--extent-dir");
@@ -109,10 +164,12 @@ int main(int argc, char** argv) {
     }
     const bool checkpoint = !checkpoint_file.empty() || !checkpoint_dir.empty();
     if (db_path.empty()) { usage(); return 2; }
-    if (prefix.empty() && !checkpoint && unwind_to == 0) { usage(); return 2; }
+    if (prefix.empty() && !checkpoint && unwind_to == 0 && !absent_build) { usage(); return 2; }
+    if (absent_build && (!prefix.empty() || checkpoint)) { usage(); return 2; }
+    const bool reopen = unwind_to != 0 || absent_build;  // an existing store, opened as the node opens it
     if ((!prefix.empty() + !checkpoint_file.empty() + !checkpoint_dir.empty()) > 1) { usage(); return 2; }
-    if (!extent_dir.empty() && (!(checkpoint || unwind_to != 0) || extent_k == 0 || extent_k > 6)) { usage(); return 2; }
-    if ((stub_storage_leaves || retention != 0) && unwind_to == 0) { usage(); return 2; }
+    if (!extent_dir.empty() && (!(checkpoint || reopen) || extent_k == 0 || extent_k > 6)) { usage(); return 2; }
+    if ((stub_storage_leaves || retention != 0) && !reopen) { usage(); return 2; }
     if (tmp.empty()) tmp = db_path + ".tmp";
 
     HostDb::Options dbo{};
@@ -122,7 +179,7 @@ int main(int argc, char** argv) {
     if (checkpoint) dbo.stub_storage_leaves = true;
     // An unwind opens the store as the node does: with its extent region (the
     // undo journal's trie rows for it are written there) and its storage stubs.
-    if (unwind_to != 0) {
+    if (reopen) {
         dbo.extent_dir = extent_dir;
         dbo.stub_storage_leaves = stub_storage_leaves;
         if (retention != 0) dbo.retention = retention;
@@ -138,6 +195,10 @@ int main(int argc, char** argv) {
     }
 
     if (unwind_to != 0) {
+        // The absence filter's file follows the unwind (open_for_unwind): attached, unwind_to inserts what it restores.
+        const auto absent_file = (*db)->absent_filter_path();
+        const auto absent = AbsenceFilter::open_for_unwind(**db, absent_file, unwind_to);
+        if (absent) (*db)->set_absent_filter(absent);
         // Rolling back rather than re-importing. The undo journal carries the
         // flat rows and, since unit 17 §17.8, the superseded trie rows too, so a
         // database advanced past a known-good point can be returned to it in
@@ -212,8 +273,20 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(before),
                     static_cast<unsigned long long>(m.head),
                     silkworm::to_hex(silkworm::ByteView{m.state_root.bytes, 32}).c_str());
-        return 0;
+        if (absent) {
+            (*db)->set_absent_filter(nullptr);
+            if (absent->save(absent_file, m.head, m.head_hash)) {
+                std::printf("absent filter retagged at %llu\n", static_cast<unsigned long long>(m.head));
+            } else {
+                std::error_code ec;
+                std::filesystem::remove(absent_file, ec);
+                std::fprintf(stderr, "absent filter: save failed, file removed\n");
+            }
+        }
+        if (!absent_build) return 0;
     }
+
+    if (absent_build) return build_absent(**db);
 
     if (checkpoint) {
         checkpoint::ImportOptions co{};

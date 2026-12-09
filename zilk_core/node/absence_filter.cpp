@@ -62,7 +62,7 @@ inline MDBX_val key_val_(const evmc::bytes32& h) noexcept {
 }
 }  // namespace
 
-size_t AbsenceFilter::build_step(const HostDb& db) noexcept {
+size_t AbsenceFilter::build_step(const HostDb& db, size_t max_rows) noexcept {
     if (words_ == nullptr || state_.load(std::memory_order_acquire) != State::kBuilding) return 0;
     auto t = db.begin_read();
     if (!t) return kStepError;
@@ -77,7 +77,7 @@ size_t AbsenceFilter::build_step(const HostDb& db) noexcept {
             int rc = mdbx_cursor_get(c, &k, &v, MDBX_SET_RANGE);
             if (rc == MDBX_SUCCESS && k.iov_len == 20 && std::memcmp(k.iov_base, scan_.acc.bytes, 20) == 0)
                 rc = mdbx_cursor_get(c, &k, &v, MDBX_NEXT);  // the resume key is done
-            while (rc == MDBX_SUCCESS && n < kScanChunk) {
+            while (rc == MDBX_SUCCESS && n < max_rows) {
                 if (k.iov_len == 20) {
                     std::memcpy(scan_.acc.bytes, k.iov_base, 20);
                     insert_account(scan_.acc);
@@ -101,7 +101,7 @@ size_t AbsenceFilter::build_step(const HostDb& db) noexcept {
             int rc = mdbx_cursor_get(c, &k, &v, MDBX_SET_RANGE);
             if (rc == MDBX_SUCCESS && k.iov_len == 32 && std::memcmp(k.iov_base, scan_.code.bytes, 32) == 0)
                 rc = mdbx_cursor_get(c, &k, &v, MDBX_NEXT);
-            while (rc == MDBX_SUCCESS && n < kScanChunk) {
+            while (rc == MDBX_SUCCESS && n < max_rows) {
                 if (k.iov_len == 32) {
                     std::memcpy(scan_.code.bytes, k.iov_base, 32);
                     insert_code(scan_.code);
@@ -129,7 +129,7 @@ size_t AbsenceFilter::build_step(const HostDb& db) noexcept {
             if (rc == MDBX_NOTFOUND)  // this address has no datum at/after the resume slot
                 rc = mdbx_cursor_get(c, &k, &d, MDBX_SET_RANGE);  // the address, or the next one
             bool first = true;
-            while (rc == MDBX_SUCCESS && n < kScanChunk) {
+            while (rc == MDBX_SUCCESS && n < max_rows) {
                 if (k.iov_len == 20 && d.iov_len >= 32) {
                     const bool resume_row = first && k.iov_len == 20 && d.iov_len >= 32 &&
                                             std::memcmp(k.iov_base, scan_.acc.bytes, 20) == 0 &&
@@ -207,7 +207,8 @@ size_t AbsenceFilter::run_checks(const HostDb& db) noexcept {
 // ---- persist -------------------------------------------------------------
 
 namespace {
-constexpr char kMagic[8] = {'Z', '6', 'M', 'A', 'B', 'F', '0', '1'};
+constexpr char kMagicV1[8] = {'Z', '6', 'M', 'A', 'B', 'F', '0', '1'};  // complete, no tail
+constexpr char kMagic[8] = {'Z', '6', 'M', 'A', 'B', 'F', '0', '2'};    // + Tail
 struct Header {
     char magic[8];
     uint64_t n_blocks;
@@ -216,6 +217,17 @@ struct Header {
     evmc::bytes32 head_hash;
 };
 static_assert(sizeof(Header) == 64);
+struct Tail {
+    uint64_t rows_done;
+    uint8_t phase;
+    uint8_t pad0[7];
+    evmc::address acc;
+    uint8_t pad1[12];
+    evmc::bytes32 slot;
+    evmc::bytes32 code;
+    uint8_t reserved[16];
+};
+static_assert(sizeof(Tail) == 128);
 }  // namespace
 
 bool AbsenceFilter::save(const std::filesystem::path& file, uint64_t height, const evmc::bytes32& head_hash,
@@ -230,18 +242,34 @@ bool AbsenceFilter::save(const std::filesystem::path& file, uint64_t height, con
     h.n_keys = rows_total_.load(std::memory_order_relaxed);
     h.height = height;
     h.head_hash = head_hash;
-    bool ok = ::write(fd, &h, sizeof h) == static_cast<ssize_t>(sizeof h);
+    Tail tl{};
+    tl.rows_done = rows_done_.load(std::memory_order_relaxed);
+    tl.phase = scan_.phase;
+    tl.acc = scan_.acc;
+    tl.slot = scan_.slot;
+    tl.code = scan_.code;
+    constexpr off_t kBitsAt = sizeof(Header) + sizeof(Tail);
+    bool ok = ::write(fd, &h, sizeof h) == static_cast<ssize_t>(sizeof h) &&
+              ::write(fd, &tl, sizeof tl) == static_cast<ssize_t>(sizeof tl);
     const uint64_t* bits = reinterpret_cast<const uint64_t*>(words_.get());
     const size_t bytes = n_words_ * 8;
-    size_t off = 0;
+    size_t off = 0, prev_off = 0, prev_len = 0;
     while (ok && off < bytes) {
         if (pause) pause();
         const size_t len = std::min<size_t>(kSaveChunk, bytes - off);
         const ssize_t w = ::write(fd, bits + off / 8, len);
         ok = w > 0 && static_cast<size_t>(w) == len;
-        // writeback per chunk: no GiB of dirty pages, a short final fdatasync
-        if (ok) (void)::sync_file_range(fd, static_cast<off_t>(sizeof h + off), static_cast<off_t>(len),
+        // writeback per chunk; the previous chunk, clean by now, leaves the page cache (~2 chunks resident)
+        if (ok) (void)::sync_file_range(fd, kBitsAt + static_cast<off_t>(off), static_cast<off_t>(len),
                                         SYNC_FILE_RANGE_WRITE);
+        if (ok && prev_len != 0) {
+            (void)::sync_file_range(fd, kBitsAt + static_cast<off_t>(prev_off), static_cast<off_t>(prev_len),
+                                    SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
+            (void)::posix_fadvise(fd, kBitsAt + static_cast<off_t>(prev_off), static_cast<off_t>(prev_len),
+                                  POSIX_FADV_DONTNEED);
+        }
+        prev_off = off;
+        prev_len = len;
         off += len;
     }
     ok = ok && ::fdatasync(fd) == 0;
@@ -258,71 +286,94 @@ bool AbsenceFilter::save(const std::filesystem::path& file, uint64_t height, con
     return ok;
 }
 
-bool AbsenceFilter::load_and_replay(const HostDb& db, const std::filesystem::path& file) noexcept {
+void AbsenceFilter::drop_bits_() noexcept {
+    words_.reset();
+    n_blocks_ = 0;
+    n_words_ = 0;
+    scan_ = Scan{};
+    rows_done_.store(0, std::memory_order_relaxed);
+    rows_total_.store(0, std::memory_order_relaxed);
+}
+
+bool AbsenceFilter::read_tag_(const std::filesystem::path& file, Tag& tag) noexcept {
     const int fd = ::open(file.c_str(), O_RDONLY);
     if (fd < 0) return false;
     Header h{};
-    bool ok = ::read(fd, &h, sizeof h) == static_cast<ssize_t>(sizeof h) &&
-              std::memcmp(h.magic, kMagic, 8) == 0 && h.n_blocks > 0;
+    const bool ok = ::read(fd, &h, sizeof h) == static_cast<ssize_t>(sizeof h) && h.n_blocks > 0 &&
+                    (std::memcmp(h.magic, kMagicV1, 8) == 0 || std::memcmp(h.magic, kMagic, 8) == 0);
+    ::close(fd);
+    if (ok) tag = Tag{h.height, h.head_hash};
+    return ok;
+}
+
+bool AbsenceFilter::load_bits_(const std::filesystem::path& file, Tag& tag) noexcept {
+    const int fd = ::open(file.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    Header h{};
+    Tail tl{};
+    bool ok = ::read(fd, &h, sizeof h) == static_cast<ssize_t>(sizeof h) && h.n_blocks > 0;
+    const bool v1 = ok && std::memcmp(h.magic, kMagicV1, 8) == 0;
+    ok = ok && (v1 || std::memcmp(h.magic, kMagic, 8) == 0);
+    if (ok && !v1) ok = ::read(fd, &tl, sizeof tl) == static_cast<ssize_t>(sizeof tl) && tl.phase <= 3;
+    if (ok && v1) {
+        tl.phase = 3;
+        tl.rows_done = h.n_keys;
+    }
+    const off_t bits_at = static_cast<off_t>(sizeof h + (v1 ? 0 : sizeof tl));
     if (ok) {
         n_blocks_ = h.n_blocks;
         n_words_ = n_blocks_ * kWordsPerBlock;
         words_ = std::make_unique<std::atomic<uint64_t>[]>(n_words_);
-        const uint64_t* bits = reinterpret_cast<const uint64_t*>(words_.get());
+        uint64_t* bits = reinterpret_cast<uint64_t*>(words_.get());
         const size_t bytes = n_words_ * 8;
         size_t off = 0;
         while (ok && off < bytes) {
             const size_t len = std::min<size_t>(32 << 20, bytes - off);
-            const ssize_t r = ::pread(fd, const_cast<uint64_t*>(bits) + off / 8, len, static_cast<off_t>(sizeof h + off));
+            const ssize_t r = ::pread(fd, bits + off / 8, len, bits_at + static_cast<off_t>(off));
             ok = r > 0 && static_cast<size_t>(r) == len;
             off += len;
         }
+        (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);  // the bits are anon now
     }
     ::close(fd);
     if (!ok) {
-        words_.reset();
-        n_blocks_ = 0;
-        n_words_ = 0;
+        drop_bits_();
         return false;
     }
-    // Replay the commits past the file's height from the undo journal: every
-    // key each record names, present or not (a record cannot say create vs
-    // overwrite; an extra bit is a read, never a wrong answer).
+    scan_ = Scan{tl.phase, tl.acc, tl.slot, tl.code};
+    rows_total_.store(h.n_keys, std::memory_order_relaxed);
+    rows_done_.store(tl.rows_done, std::memory_order_relaxed);
+    tag = Tag{h.height, h.head_hash};
+    return true;
+}
+
+bool AbsenceFilter::load_and_replay(const HostDb& db, const std::filesystem::path& file) noexcept {
+    Tag tag{};
+    if (!load_bits_(file, tag)) return false;
     auto t = db.begin_read();
     if (!t) {
-        words_.reset();
-        n_blocks_ = 0;
-        n_words_ = 0;
+        drop_bits_();
         return false;
     }
     const Meta m = db.get_meta(*t);
     // The persist ahead of the head means an unwind happened and the journal's
     // records for the unwound blocks are gone, so the file cannot be repaired —
-    // rebuild.
-    if (h.height > m.head) {
-        words_.reset();
-        n_blocks_ = 0;
-        n_words_ = 0;
+    // rebuild (z6m_import --unwind-to retags it: open_for_unwind).
+    if (tag.height > m.head) {
+        drop_bits_();
         return false;
     }
     // A head that moved to another branch at the file's height (an unclean stop)
     // leaves the file's keys wrong and unrepairable — rebuild.
-    const auto canon = db.get_canonical(*t, h.height);
-    if (!canon || !(*canon == h.head_hash)) {
-        words_.reset();
-        n_blocks_ = 0;
-        n_words_ = 0;
+    const auto canon = db.get_canonical(*t, tag.height);
+    if (!canon || !(*canon == tag.head_hash)) {
+        drop_bits_();
         return false;
     }
-    // The persist behind the head replays the commits after it: every key each
-    // record names, present or not (a record cannot say create vs overwrite; an
-    // extra bit is a read, never a wrong answer).
-    for (uint64_t n = h.height + 1; n <= m.head; ++n) {
+    for (uint64_t n = tag.height + 1; n <= m.head; ++n) {
         const auto u = db.get_undo(*t, n);
         if (!u) {  // outside the journal's retention: rebuild
-            words_.reset();
-            n_blocks_ = 0;
-            n_words_ = 0;
+            drop_bits_();
             return false;
         }
         for (const auto& [addr, row] : u->accounts) insert_account(addr);
@@ -330,7 +381,7 @@ bool AbsenceFilter::load_and_replay(const HostDb& db, const std::filesystem::pat
     }
     // UndoRecord has no code key, so a CREATE in the gap is invisible to the
     // replay. Take the whole code table (small, ~3M rows) — a safe superset.
-    if (h.height < m.head) {
+    if (tag.height < m.head) {
         MDBX_cursor* c = nullptr;
         bool scan_ok = mdbx_cursor_open(t->raw(), db.code_dbi(), &c) == MDBX_SUCCESS;
         MDBX_val k{}, v{};
@@ -345,15 +396,41 @@ bool AbsenceFilter::load_and_replay(const HostDb& db, const std::filesystem::pat
         }
         if (c != nullptr) mdbx_cursor_close(c);
         if (!scan_ok || (rc != MDBX_NOTFOUND && rc != MDBX_SUCCESS)) {
-            words_.reset();
-            n_blocks_ = 0;
-            n_words_ = 0;
+            drop_bits_();
             return false;
         }
     }
     saved_height_.store(m.head, std::memory_order_relaxed);
-    state_.store(State::kReady, std::memory_order_release);
+    state_.store(scan_done() ? State::kReady : State::kBuilding, std::memory_order_release);
     return true;
 }
 
-}  // namespace zilkworm::host
+std::shared_ptr<AbsenceFilter> AbsenceFilter::open_for_unwind(const HostDb& db, const std::filesystem::path& file,
+                                                              uint64_t target) noexcept {
+    std::error_code ec;
+    if (!std::filesystem::exists(file, ec)) return nullptr;
+    std::shared_ptr<AbsenceFilter> f;
+    try {
+        f = std::make_shared<AbsenceFilter>(Mode::kOn);
+    } catch (...) {
+        std::filesystem::remove(file, ec);
+        return nullptr;
+    }
+    Tag tag{};
+    bool keep = false, load = false;
+    if (read_tag_(file, tag)) {
+        if (auto t = db.begin_read()) {
+            const auto canon = db.get_canonical(*t, tag.height);
+            const bool on_chain = tag.height <= db.get_meta(*t).head && canon && *canon == tag.head_hash;
+            keep = on_chain && tag.height <= target;
+            load = on_chain && tag.height > target;
+        }
+    }
+    Tag bits_tag{};
+    if (load && f->load_bits_(file, bits_tag) && bits_tag.height == tag.height && bits_tag.head_hash == tag.head_hash) {
+        f->state_.store(State::kBuilding, std::memory_order_release);  // inserts armed, probes "maybe"
+        return f;
+    }
+    if (!keep) std::filesystem::remove(file, ec);
+    return nullptr;
+}

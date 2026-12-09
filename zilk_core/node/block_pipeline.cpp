@@ -600,9 +600,10 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
                 absent_thread_ = std::thread([this, file] { absent_loop_(file); });
             }
         } else {
-            sys_println(std::string{"{\"absent_filter\":\"loaded\",\"height\":"} +
+            const bool resumed = absent_->state() == AbsenceFilter::State::kBuilding;  // a partial file
+            sys_println(std::string{"{\"absent_filter\":\""} + (resumed ? "resumed" : "loaded") + "\",\"height\":" +
                         std::to_string(absent_->saved_height()) + ",\"gib\":" +
-                        std::to_string(absent_->gib()) + "}");
+                        std::to_string(absent_->gib()) + ",\"pct\":" + std::to_string(absent_->scan_pct()) + "}");
             absent_thread_ = std::thread([this, file] { absent_loop_(file); });
         }
     }
@@ -693,7 +694,7 @@ BlockPipeline::~BlockPipeline() {
     }
     // Every thread that probes or inserts (commit, batch flush, pool, rewarm) is joined:
     // the bits go to the file beside the store, then the filter goes.
-    if (absent_ && absent_->state() == AbsenceFilter::State::kReady)
+    if (absent_ && absent_->state() != AbsenceFilter::State::kOff)  // a building scan saves its partial
         (void)absent_save_(db_.absent_filter_path(), false);
     if (absent_) db_.set_absent_filter(nullptr);
     absent_.reset();
@@ -724,6 +725,10 @@ void BlockPipeline::absent_loop_(const std::filesystem::path& file) noexcept {
     unsigned last_pct = 0;
     bool io_warned = false;
     auto next_save = std::chrono::steady_clock::now();
+    auto next_ckpt = next_save + std::chrono::seconds(AbsenceFilter::kCheckpointSeconds);
+    unsigned ckpt_pct = absent_->scan_pct();
+    auto next_mem = next_save;
+    bool room = true;
     for (;;) {
         const AbsenceFilter::State st = absent_->state();
         if (st == AbsenceFilter::State::kOff) {  // a false negative: the file must not load again
@@ -735,6 +740,16 @@ void BlockPipeline::absent_loop_(const std::filesystem::path& file) noexcept {
         if (st == AbsenceFilter::State::kBuilding) {
             if (busy_.load(std::memory_order_relaxed)) {  // a payload in flight: yield to it
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                continue;
+            }
+            // headroom: the scan faults the store's pages; at the cgroup cap that evicts execution's
+            if (const auto now = std::chrono::steady_clock::now(); now >= next_mem) {
+                next_mem = now + std::chrono::milliseconds(100);
+                room = FillWarm::headroom_ok(read_cgroup_counters(), std::nullopt, cfg_.absent_build_free_bytes);
+                absent_paused_.store(!room, std::memory_order_relaxed);
+            }
+            if (!room) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 continue;
             }
             const size_t n = absent_->build_step(db_);
@@ -753,6 +768,12 @@ void BlockPipeline::absent_loop_(const std::filesystem::path& file) noexcept {
                                 std::to_string(*h) + ",\"gib\":" + std::to_string(absent_->gib()) +
                                 ",\"keys\":" + std::to_string(absent_->keys()) + "}");
                 continue;
+            }
+            // a partial file every kCheckpointSeconds once the scan moved kCheckpointPct: a kill keeps the progress
+            if (const auto now = std::chrono::steady_clock::now(); now >= next_ckpt) {
+                next_ckpt = now + std::chrono::seconds(AbsenceFilter::kCheckpointSeconds);
+                if (absent_->scan_pct() >= ckpt_pct + AbsenceFilter::kCheckpointPct && absent_save_(file, true))
+                    ckpt_pct = absent_->scan_pct();
             }
             // progress, at most every 10%: the scan is tens of minutes
             const unsigned pct = absent_->scan_pct() / 10;
@@ -807,7 +828,9 @@ std::string BlockPipeline::absent_json() const {
                     ",\"gib\":" + std::to_string(absent_->gib()) + ",\"state\":\"";
     switch (st) {
         case AbsenceFilter::State::kOff: s += "off"; break;
-        case AbsenceFilter::State::kBuilding: s += "scan" + std::to_string(absent_->scan_pct()); break;
+        case AbsenceFilter::State::kBuilding:
+            s += (absent_paused_.load(std::memory_order_relaxed) ? "pause" : "scan") + std::to_string(absent_->scan_pct());
+            break;
         case AbsenceFilter::State::kReady: s += "ready"; break;
     }
     s += "\"}";

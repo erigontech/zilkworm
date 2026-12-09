@@ -113,22 +113,30 @@ class AbsenceFilter {
     //! One paced chunk in one short read txn; rows inserted this step. kStepError
     //! = a txn/cursor failure (the caller retries; the scan is not done).
     static constexpr size_t kStepError = static_cast<size_t>(-1);
-    size_t build_step(const HostDb& db) noexcept;
+    size_t build_step(const HostDb& db, size_t max_rows = kScanChunk) noexcept;
     //! The scan has covered all three tables.
     bool scan_done() const noexcept { return scan_.phase == 3; }
     void finish_build() noexcept { state_.store(State::kReady, std::memory_order_release); }
 
     // ---- persist ------------------------------------------------------------
+    // File invariant: bits ⊇ {k present at `height` : the scan's cursor is past k}; complete = phase 3 (past every key).
     //! Loads the file beside the store and replays the commits past its height
     //! from the undo journal (every key a replayed record names: a record cannot
     //! say create vs overwrite, and an extra bit is a read, never a wrong answer);
     //! with a gap the whole code table is taken (a CREATE has no undo key).
+    //! True: state() kReady (a complete file) or kBuilding (a partial one: the scan resumes at its cursor).
     //! False -- no file, bad header, the head moved to another branch, a record
     //! outside the journal's retention -- leaves the filter empty for begin_build.
     bool load_and_replay(const HostDb& db, const std::filesystem::path& file) noexcept;
-    //! Writes the bits + the height they cover (tmp + rename). False on an io error.
+    //! z6m_import --unwind-to, before the unwind to `target`. A file tagged above `target`, canonical at or below the head:
+    //! loaded (kBuilding: inserts armed, probes "maybe") and returned -- attach it so HostDb::unwind_to inserts every key
+    //! it restores (state(U) ⊆ state(F) ∪ keys(undo U+1..F)), then save it at the target. A file at or below `target` is
+    //! left as is (the load replays the journal); any other file is removed. Null when nothing is to be done.
+    static std::shared_ptr<AbsenceFilter> open_for_unwind(const HostDb& db, const std::filesystem::path& file,
+                                                          uint64_t target) noexcept;
+    //! Writes the bits, the scan cursor and the height they cover (tmp + rename). False on an io error.
     //! Inserts only add bits, so bits copied after `height` was read cover it.
-    //! `pause` runs before each kSaveChunk (the caller's yield).
+    //! `pause` runs before each kSaveChunk (the caller's yield). The scan's own thread only (it reads the cursor).
     bool save(const std::filesystem::path& file, uint64_t height, const evmc::bytes32& head_hash,
               const std::function<void()>& pause = {}) const noexcept;
     uint64_t saved_height() const noexcept { return saved_height_.load(std::memory_order_relaxed); }
@@ -138,6 +146,9 @@ class AbsenceFilter {
     static constexpr size_t kSaveChunk = 8u << 20;
     //! Rows per short read txn of the scan.
     static constexpr size_t kScanChunk = 200000;
+    //! A building scan writes a partial file this often (and only after kCheckpointPct more of the scan).
+    static constexpr unsigned kCheckpointSeconds = 600;
+    static constexpr unsigned kCheckpointPct = 5;
     //! The file beside the store: <store> + this suffix.
     static const char* kFileSuffix() noexcept { return ".absent"; }
 
@@ -222,6 +233,14 @@ class AbsenceFilter {
         evmc::bytes32 word;
     };
     void enqueue_check_(Kind k, const evmc::address& a, const evmc::bytes32& w) const noexcept;
+    struct Tag {
+        uint64_t height{0};
+        evmc::bytes32 head_hash{};
+    };
+    //! Reads a file's bits and scan cursor (state untouched); false = no file or a bad one, filter left empty.
+    bool load_bits_(const std::filesystem::path& file, Tag& tag) noexcept;
+    static bool read_tag_(const std::filesystem::path& file, Tag& tag) noexcept;
+    void drop_bits_() noexcept;
     mutable std::mutex chk_mu_;
     mutable std::vector<Check> chk_q_;
 };

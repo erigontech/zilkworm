@@ -448,3 +448,206 @@ TEST_CASE("absent filter: a row committed after a sampled answer is no alarm; 1 
     CHECK(fx.f->counters().bad == 0);
     CHECK(fx.f->run_checks(*fx.db) == 0);
 }
+
+namespace {
+//! Every row of the three flat tables probes "maybe" (the filter must be ready). Returns the rows checked.
+size_t every_row_maybe(const HostDb& db, const AbsenceFilter& f) {
+    REQUIRE(f.state() == AbsenceFilter::State::kReady);
+    auto t = db.begin_read();
+    REQUIRE(t.has_value());
+    size_t rows = 0, bad = 0;
+    for (const MDBX_dbi dbi : {db.account_dbi(), db.code_dbi(), db.storage_dbi()}) {
+        MDBX_cursor* c = nullptr;
+        REQUIRE(mdbx_cursor_open(t->raw(), dbi, &c) == MDBX_SUCCESS);
+        MDBX_val k{}, v{};
+        for (int rc = mdbx_cursor_get(c, &k, &v, MDBX_FIRST); rc == MDBX_SUCCESS;
+             rc = mdbx_cursor_get(c, &k, &v, MDBX_NEXT)) {
+            bool maybe = true;
+            if (dbi == db.account_dbi() && k.iov_len == 20) {
+                evmc::address a;
+                std::memcpy(a.bytes, k.iov_base, 20);
+                maybe = f.probe_account(a);
+            } else if (dbi == db.code_dbi() && k.iov_len == 32) {
+                evmc::bytes32 h;
+                std::memcpy(h.bytes, k.iov_base, 32);
+                maybe = f.probe_code(h);
+            } else if (dbi == db.storage_dbi() && k.iov_len == 20 && v.iov_len >= 32) {
+                evmc::address a;
+                evmc::bytes32 s;
+                std::memcpy(a.bytes, k.iov_base, 20);
+                std::memcpy(s.bytes, v.iov_base, 32);
+                maybe = f.probe_slot(a, s);
+            } else {
+                continue;
+            }
+            ++rows;
+            if (!maybe) ++bad;
+        }
+        mdbx_cursor_close(c);
+    }
+    CHECK(bad == 0);
+    return rows;
+}
+
+//! Rows written past the filter (the import's direct path): a scan is the only way they get in.
+void seed_rows(HostDb& db, uint64_t base, unsigned n) {
+    auto w = db.begin_write();
+    REQUIRE(w.has_value());
+    for (unsigned i = 0; i < n; ++i) {
+        const auto a = addr(base + i);
+        REQUIRE(db.put_account(*w, a, acc_row(i + 1)).has_value());
+        for (unsigned j = 0; j < 3; ++j) REQUIRE(db.put_storage(*w, a, word(base + 50 + j), word(j + 1)).has_value());
+        const Bytes body{0x60, static_cast<uint8_t>(i), 0x00};
+        REQUIRE(db.put_code(*w, word(base + 900 + i), ByteView{body}).has_value());
+    }
+    REQUIRE(w->commit().has_value());
+}
+
+void unwind(Fx& fx, uint64_t to) {
+    auto w = fx.db->begin_write();
+    REQUIRE(w.has_value());
+    REQUIRE(fx.db->unwind_to(*w, to).has_value());
+    REQUIRE(w->commit().has_value());
+}
+}  // namespace
+
+TEST_CASE("absent filter: z6m_import's unwind retags the file; keys deleted in U..H are back in", "[absent][unwind]") {
+    for (const bool partial : {false, true}) {
+        INFO("partial " << partial);
+        Fx fx{partial ? "absent-unw-part" : "absent-unw-full"};
+        const auto A = addr(801), K = addr(802);
+        const auto s1 = word(41), s2 = word(42);
+        seed_rows(*fx.db, 1000, 4);
+        fx.block(2, [&](BlockWriteSet& ws) {
+            ws.accounts.push_back({A, acc_row(1)});
+            ws.accounts.push_back({K, acc_row(2)});
+            ws.storage.push_back({A, s1, word(5)});
+            ws.undo.accounts.push_back({A, std::nullopt});
+            ws.undo.accounts.push_back({K, std::nullopt});
+            ws.undo.storage.push_back({A, s1, evmc::bytes32{}});
+        });
+        // Block 3 deletes K and the slot, and makes s2: at H = 3 they are gone, at U = 2 they are back.
+        fx.block(3, [&](BlockWriteSet& ws) {
+            ws.accounts.push_back({K, std::nullopt});
+            ws.storage.push_back({A, s1, evmc::bytes32{}});
+            ws.storage.push_back({A, s2, word(6)});
+            ws.undo.accounts.push_back({K, acc_row(2)});
+            ws.undo.storage.push_back({A, s1, word(5)});
+            ws.undo.storage.push_back({A, s2, evmc::bytes32{}});
+        });
+        // A fresh scan at H (the full one, or a partial 3 rows in), saved at H.
+        AbsenceFilter g{AbsenceFilter::Mode::kOn};
+        REQUIRE(g.begin_build(*fx.db));
+        if (partial) {
+            (void)g.build_step(*fx.db, 3);
+            CHECK_FALSE(g.scan_done());
+        } else {
+            while (!g.scan_done()) (void)g.build_step(*fx.db);
+            g.finish_build();
+            CHECK_FALSE(g.probe_account(K));  // the control: the scan at H never saw K or s1
+            CHECK_FALSE(g.probe_slot(A, s1));
+        }
+        TempDir dir;
+        const auto file = dir.path / "store.absent";
+        REQUIRE(g.save(file, 3, fx.hash_at(3)));
+        // z6m_import --unwind-to 2.
+        const auto u = AbsenceFilter::open_for_unwind(*fx.db, file, 2);
+        REQUIRE(u != nullptr);
+        CHECK(u->state() == AbsenceFilter::State::kBuilding);  // probes "maybe" during the unwind
+        fx.db->set_absent_filter(u);
+        unwind(fx, 2);
+        fx.db->set_absent_filter(nullptr);
+        REQUIRE(u->save(file, 2, fx.hash_at(2)));
+        // The node's start: loads at the head, no rebuild.
+        AbsenceFilter f2{AbsenceFilter::Mode::kOn};
+        REQUIRE(f2.load_and_replay(*fx.db, file));
+        if (partial) {
+            REQUIRE(f2.state() == AbsenceFilter::State::kBuilding);
+            while (!f2.scan_done()) REQUIRE(f2.build_step(*fx.db, 2) != AbsenceFilter::kStepError);
+            f2.finish_build();
+        }
+        CHECK(f2.state() == AbsenceFilter::State::kReady);
+        CHECK(f2.probe_account(K));
+        CHECK(f2.probe_slot(A, s1));
+        CHECK(every_row_maybe(*fx.db, f2) >= 4 * 5 + 3);
+    }
+}
+
+TEST_CASE("absent filter: open_for_unwind keeps a file at or below the target, drops one off the chain", "[absent][unwind]") {
+    Fx fx{"absent-unw-keep"};
+    for (uint64_t n = 2; n <= 4; ++n) {
+        fx.block(n, [&](BlockWriteSet& ws) {
+            ws.accounts.push_back({addr(850 + n), acc_row(n)});
+            ws.undo.accounts.push_back({addr(850 + n), std::nullopt});
+        });
+    }
+    TempDir dir;
+    const auto file = dir.path / "store.absent";
+    // At the target or below: valid as it is (the load replays the journal), untouched.
+    REQUIRE(fx.f->save(file, 2, fx.hash_at(2)));
+    CHECK(AbsenceFilter::open_for_unwind(*fx.db, file, 3) == nullptr);
+    CHECK(std::filesystem::exists(file));
+    CHECK(AbsenceFilter::open_for_unwind(*fx.db, file, 2) == nullptr);
+    CHECK(std::filesystem::exists(file));
+    // A tag not canonical here (another branch, another store): removed.
+    REQUIRE(fx.f->save(file, 3, word(0xBAD)));
+    CHECK(AbsenceFilter::open_for_unwind(*fx.db, file, 2) == nullptr);
+    CHECK_FALSE(std::filesystem::exists(file));
+    // Ahead of the head (an unwind that did not retag it): removed.
+    REQUIRE(fx.f->save(file, 9, fx.hash_at(4)));
+    CHECK(AbsenceFilter::open_for_unwind(*fx.db, file, 2) == nullptr);
+    CHECK_FALSE(std::filesystem::exists(file));
+    // A partial file for another head: the node's load refuses it too.
+    AbsenceFilter g{AbsenceFilter::Mode::kOn};
+    REQUIRE(g.begin_build(*fx.db));
+    (void)g.build_step(*fx.db, 1);
+    REQUIRE(g.save(file, 3, word(0xBAD)));
+    AbsenceFilter f2{AbsenceFilter::Mode::kOn};
+    CHECK_FALSE(f2.load_and_replay(*fx.db, file));
+    CHECK(f2.state() == AbsenceFilter::State::kOff);
+}
+
+TEST_CASE("absent filter: a build killed at any cursor resumes from its partial file", "[absent]") {
+    Fx fx{"absent-resume"};
+    seed_rows(*fx.db, 2000, 5);  // 5 accounts, 5 codes, 15 slots
+    TempDir dir;
+    const auto file = dir.path / "store.absent";
+    bool finished = false;
+    for (unsigned k = 1; !finished && k < 40; ++k) {
+        INFO("steps " << k);
+        AbsenceFilter g{AbsenceFilter::Mode::kOn};
+        fx.db->set_absent_filter(nullptr);
+        REQUIRE(g.begin_build(*fx.db));
+        for (unsigned i = 0; i < k && !g.scan_done(); ++i) REQUIRE(g.build_step(*fx.db, 2) != AbsenceFilter::kStepError);
+        finished = g.scan_done();
+        const uint64_t h = fx.head();
+        REQUIRE(g.save(file, h, fx.hash_at(h)));
+        // The kill: g is gone. The next block deletes a seeded slot, re-creates nothing, makes a new account,
+        // slot and code -- keys before and after the cursor.
+        const uint64_t n = h + 1;
+        const auto B = addr(3000 + n);
+        const evmc::bytes32 ch = word(4000 + n);
+        fx.block(n, [&](BlockWriteSet& ws) {
+            AccountRow r = acc_row(1);
+            r.code_hash = ch;
+            ws.accounts.push_back({B, r});
+            ws.code.push_back({ch, Bytes{0x60, 0x01}});
+            ws.storage.push_back({addr(2000), word(2000 + 50 + (k % 3)), evmc::bytes32{}});
+            ws.storage.push_back({addr(2004), word(5000 + n), word(9)});
+            ws.undo.accounts.push_back({B, std::nullopt});
+            ws.undo.storage.push_back({addr(2000), word(2000 + 50 + (k % 3)), word((k % 3) + 1)});
+            ws.undo.storage.push_back({addr(2004), word(5000 + n), evmc::bytes32{}});
+        });
+        AbsenceFilter f2{AbsenceFilter::Mode::kOn};
+        fx.db->set_absent_filter(nullptr);
+        REQUIRE(f2.load_and_replay(*fx.db, file));
+        CHECK(f2.state() == (finished ? AbsenceFilter::State::kReady : AbsenceFilter::State::kBuilding));
+        while (!f2.scan_done()) REQUIRE(f2.build_step(*fx.db, 2) != AbsenceFilter::kStepError);
+        f2.finish_build();
+        CHECK(f2.probe_account(B));
+        CHECK(f2.probe_code(ch));
+        CHECK(f2.probe_slot(addr(2004), word(5000 + n)));
+        CHECK(every_row_maybe(*fx.db, f2) >= 5 + 5 + 12);
+    }
+    CHECK(finished);  // the loop reached a complete scan: every cursor position was a kill point
+}

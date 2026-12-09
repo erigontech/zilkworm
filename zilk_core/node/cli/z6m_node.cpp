@@ -983,6 +983,8 @@ void usage() {
         "                         beside the store. verify cross-checks every absent\n"
         "                         in mdbx (the gate; 0 false negatives expected)\n"
         "                         (default off)\n"
+        "  --absent-build-free-gib <g>  the build scan pauses while memory.max -\n"
+        "                         memory.current is below g (0 = never; default 4)\n"
         "  --warm-record <dir>    record the keys execution reads (accounts, slots,\n"
         "                         code; decayed hit score) into <dir>/keys.wrec every\n"
         "                         --warm-record-snapshot-s and at a clean stop, and at\n"
@@ -1197,6 +1199,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool hot_warm_prune_pageout = false;
     std::string hot_warm_persist;  // --hot-warm-persist <path>; empty = off
     std::string absent_filter = "off";  // --absent-filter off|on|verify
+    double absent_build_free_gib = 4;     // --absent-build-free-gib
     std::string warm_record;  // --warm-record <dir>; empty = off
     double warm_record_gib = 0, warm_record_halflife = 300;
     uint32_t warm_record_threads = 8, warm_record_snapshot_s = 600;
@@ -1534,6 +1537,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                 std::fprintf(stderr, "--absent-filter: off, on or verify\n");
                 return 2;
             }
+        }
+        else if (a == "--absent-build-free-gib") {
+            if (!dbl_flag("--absent-build-free-gib", next("--absent-build-free-gib"), 0.0, 1024.0, absent_build_free_gib))
+                return 2;
         }
         else if (a == "--warm-record") warm_record = next("--warm-record");
         else if (a == "--warm-record-gib") {
@@ -2390,6 +2397,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.absent_filter = absent_filter == "on"       ? AbsenceFilter::Mode::kOn
                        : absent_filter == "verify" ? AbsenceFilter::Mode::kVerify
                                                    : AbsenceFilter::Mode::kOff;
+    pc.absent_build_free_bytes = static_cast<uint64_t>(absent_build_free_gib * static_cast<double>(1ull << 30));
     pc.warm_record = warm_record;
     pc.warm_record_bytes = static_cast<uint64_t>(warm_record_gib * static_cast<double>(1ull << 30));
     pc.warm_record_threads = warm_record_threads;
