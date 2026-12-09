@@ -2653,7 +2653,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                 continue;
                             }
                             mine += [&] {
-                                const CritReadGate::ReadScope unit{&crit_gate_, CritReadGate::Role::kBackground};
+                                // --crit-read-gate: the engine joins these threads (pf_join), so their
+                                // reads are awaited work: critical, never held.
+                                const CritReadGate::ReadScope unit{&crit_gate_, CritReadGate::Role::kCritical};
                                 return prefetch::warm_path(db_, *rt, j2.first, j2.second, nullptr, &node_cache,
                                                            sp.shared);
                             }();
