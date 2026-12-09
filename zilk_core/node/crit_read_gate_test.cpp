@@ -8,8 +8,16 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
 #include <thread>
 #include <vector>
+
+#include <unistd.h>
 
 #include <zilk_core/node/crit_read_gate.hpp>
 #include <zilk_core/node/fork_test_util.hpp>  // Rig, build_branch, feed
@@ -20,22 +28,35 @@ using namespace std::chrono_literals;
 
 namespace zilkworm::host::fork_test {
 
+//! `"<key>":N` in a VALID line, summed over the node's blocks; 0 when absent.
+uint64_t line_field(const std::string& line, const char* key) {
+    const std::string k{key};
+    const auto at = line.find(k);
+    if (at == std::string::npos) return 0;
+    return std::strtoull(line.c_str() + at + k.size(), nullptr, 10);
+}
+
 TEST_CASE("crit-read-gate: the same blocks with the gate on land the same roots and witnesses",
           "[warm][crit-read-gate][pipeline]") {
     const Signer a{11}, b{12};
     std::vector<BlockSpec> specs;
     specs.push_back(BlockSpec{{{0, 1000, a.address, 1'000'000'000}, {1, 1001, b.address, 1'000'000'000}}, {}});
-    specs.push_back(BlockSpec{{}, {transfer(a, 0, b.address, 1'000), transfer(b, 0, a.address, 2'000)}});
-    specs.push_back(BlockSpec{{}, {transfer(a, 1, b.address, 3'000)}});
+    specs.push_back(BlockSpec{{}, {transfer(a, 0, b.address, 1'000), transfer(a, 1, b.address, 2'000),
+                               transfer(b, 0, a.address, 3'000), transfer(b, 1, a.address, 4'000)}});
+    specs.push_back(BlockSpec{{}, {transfer(a, 2, b.address, 5'000), transfer(a, 3, b.address, 6'000),
+                               transfer(b, 2, a.address, 7'000), transfer(b, 3, a.address, 8'000)}});
     const auto blocks = build_branch({}, specs);
     const auto tune = [](unsigned gate) {
         return [gate](BlockPipeline::Config& pc) {
             pc.crit_read_gate = gate;
-            pc.flat_cache_bytes = 8u << 20;  // the misses still reach mdbx: the reads the gate orders
+            pc.flat_cache_bytes = 0;  // every read reaches mdbx, so the gate has reads to order
             pc.prewarm_threads = 4;
             pc.prefetch_threads = 4;
             pc.reuse_mode = 2;
             pc.warm_width = 4;  // background units at the width
+            pc.chain_warm = true;  // warm-only runs beside the serial pass: background units
+            pc.chain_warm_min_gas = 0;
+            pc.chain_warm_chain_gas = 0;
         };
     };
     Rig off{"critgate_off", 8, false, 0, false, 1, 0, false, false, false, false, false,
@@ -45,16 +66,26 @@ TEST_CASE("crit-read-gate: the same blocks with the gate on land the same roots 
     CHECK(off.pipe->config().crit_read_gate == 0);
     CHECK(on.pipe->config().crit_read_gate == 1);
     feed(off, blocks);
-    feed(on, blocks);
+    uint64_t held = 0;
+    for (const auto& b : blocks) {
+        std::ostringstream buf;
+        std::streambuf* const old = std::cout.rdbuf(buf.rdbuf());
+        const json s = on.np(b);
+        std::cout.rdbuf(old);
+        REQUIRE(s["status"] == "VALID");
+        held += line_field(buf.str(), "\"crit_held\":");
+    }
     off.settle();
     on.settle();
     CHECK(off.head().number == on.head().number);
     CHECK(off.head().hash == on.head().hash);
     CHECK(off.head().state_root == on.head().state_root);
     for (const auto& blk : blocks) CHECK(off.witness(blk.header.number) == on.witness(blk.header.number));
+    CHECK(held > 0);  // the gate actually held background units behind the engine's reads
 }
 
 }  // namespace zilkworm::host::fork_test
+
 
 namespace {
 
@@ -230,6 +261,63 @@ TEST_CASE("crit-read-gate: the meter samples one engine lookup in sixteen", "[wa
     m = gate.meters();
     CHECK(m.samples == 2);
     CHECK(m.inflight[3] == 2);
+}
+
+TEST_CASE("crit-read-gate: a nested background read rides the outer unit's place", "[warm][crit-read-gate]") {
+    CritReadGate gate{1};
+    std::atomic<bool> release{false};
+    std::thread engine{[&] {
+        const CritReadGate::ReadScope scope{&gate, CritReadGate::Role::kEngine};
+        while (!release.load()) std::this_thread::sleep_for(1ms);
+    }};
+    REQUIRE(wait_until([&] { return gate.critical_count() == 1; }));
+    std::atomic<bool> nested_done{false};
+    std::thread walker{[&] {
+        const CritReadGate::ReadScope walk{&gate, CritReadGate::Role::kBackground};  // the width's one place
+        const CritReadGate::ReadScope read{&gate, CritReadGate::Role::kBackground};  // inside the walk
+        nested_done = true;
+    }};
+    // Without the pass-through the inner read would wait on the place its own thread holds.
+    REQUIRE(wait_until([&] { return nested_done.load(); }));
+    CHECK(gate.inflight_count() == 1);  // one place, not two
+    release = true;
+    engine.join();
+    walker.join();
+    CHECK(gate.inflight_count() == 0);
+    CHECK(gate.meters().held == 0);  // neither scope waited
+}
+
+TEST_CASE("crit-read-gate: the meter reads the device file at one in sixteen", "[warm][crit-read-gate]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("z6m_critgate_" + std::to_string(::getpid()) + "_" + std::to_string(::getpid()));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    const auto path = dir / "inflight";
+    {
+        std::ofstream f{path};
+        f << "7 0\n";  // reads in flight, writes in flight
+    }
+    CritReadGate gate{1};
+    gate.open_meter(path.string(), std::string{});
+    gate.set_inflight_for_test(-1);  // read the file
+    for (unsigned i = 0; i < 16; ++i) {
+        const CritReadGate::ReadScope scope{&gate, CritReadGate::Role::kEngine};
+    }
+    auto m = gate.meters();
+    CHECK(m.samples == 1);
+    CHECK(m.inflight[3] == 1);  // 7 is in the 5-8 bucket
+    {
+        std::ofstream f{path};
+        f << "0 0\n";
+    }
+    for (unsigned i = 0; i < 16; ++i) {
+        const CritReadGate::ReadScope scope{&gate, CritReadGate::Role::kEngine};
+    }
+    m = gate.meters();
+    CHECK(m.samples == 2);
+    CHECK(m.inflight[0] == 1);
+    std::filesystem::remove_all(dir, ec);
 }
 
 }  // namespace
