@@ -7,6 +7,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstdio>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -840,4 +841,30 @@ TEST_CASE("absent filter: z6m_import --absent-build (build_absent) inserts the z
         CHECK(every_row_maybe(*fx.db, f2) == 2 + 3 + 2);
     }
     std::filesystem::remove(file);
+}
+
+TEST_CASE("absent filter: 01/02 files (scans that skipped 0x0) are refused by the load and removed by the unwind", "[absent][unwind]") {
+    for (const char ver : {'1', '2'}) {
+        INFO("version 0" << ver);
+        Fx fx{"absent-old-ver"};
+        chain_with_deletes(fx);
+        const auto file = fx.db->absent_filter_path();
+        auto old_version = [&](uint64_t h) {
+            save_fresh_scan(fx, file, h, fx.hash_at(h));
+            std::FILE* fp = std::fopen(file.c_str(), "r+b");
+            REQUIRE(fp != nullptr);
+            REQUIRE(std::fseek(fp, 7, SEEK_SET) == 0);  // "Z6MABF0?"
+            REQUIRE(std::fputc(ver, fp) == ver);
+            REQUIRE(std::fclose(fp) == 0);
+        };
+        old_version(5);
+        AbsenceFilter f2{AbsenceFilter::Mode::kOn};
+        CHECK_FALSE(f2.load_and_replay(*fx.db, file));  // the node rebuilds
+        CHECK(f2.state() == AbsenceFilter::State::kOff);
+        REQUIRE(unwind_store(*fx.db, 3, 1) == 0);         // tagged above: removed, never retagged as 03
+        CHECK_FALSE(std::filesystem::exists(file));
+        old_version(3);
+        REQUIRE(unwind_store(*fx.db, 3, 1) == 0);         // at the target: removed too
+        CHECK_FALSE(std::filesystem::exists(file));
+    }
 }

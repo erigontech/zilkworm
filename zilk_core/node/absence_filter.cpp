@@ -214,8 +214,8 @@ size_t AbsenceFilter::run_checks(const HostDb& db) noexcept {
 // ---- persist -------------------------------------------------------------
 
 namespace {
-constexpr char kMagicV1[8] = {'Z', '6', 'M', 'A', 'B', 'F', '0', '1'};  // complete, no tail
-constexpr char kMagic[8] = {'Z', '6', 'M', 'A', 'B', 'F', '0', '2'};    // + Tail
+// Only 03 loads: 01/02 came from scans that skipped the all-zero keys (a false "absent" for 0x0).
+constexpr char kMagic[8] = {'Z', '6', 'M', 'A', 'B', 'F', '0', '3'};
 struct Header {
     char magic[8];
     uint64_t n_blocks;
@@ -309,7 +309,7 @@ bool AbsenceFilter::read_tag_(const std::filesystem::path& file, Tag& tag) noexc
     if (fd < 0) return false;
     Header h{};
     const bool ok = ::read(fd, &h, sizeof h) == static_cast<ssize_t>(sizeof h) && h.n_blocks > 0 &&
-                    (std::memcmp(h.magic, kMagicV1, 8) == 0 || std::memcmp(h.magic, kMagic, 8) == 0);
+                    std::memcmp(h.magic, kMagic, 8) == 0;
     ::close(fd);
     if (ok) tag = Tag{h.height, h.head_hash};
     return ok;
@@ -321,14 +321,9 @@ bool AbsenceFilter::load_bits_(const std::filesystem::path& file, Tag& tag) noex
     Header h{};
     Tail tl{};
     bool ok = ::read(fd, &h, sizeof h) == static_cast<ssize_t>(sizeof h) && h.n_blocks > 0;
-    const bool v1 = ok && std::memcmp(h.magic, kMagicV1, 8) == 0;
-    ok = ok && (v1 || std::memcmp(h.magic, kMagic, 8) == 0);
-    if (ok && !v1) ok = ::read(fd, &tl, sizeof tl) == static_cast<ssize_t>(sizeof tl) && tl.phase <= 3;
-    if (ok && v1) {
-        tl.phase = 3;
-        tl.rows_done = h.n_keys;
-    }
-    const off_t bits_at = static_cast<off_t>(sizeof h + (v1 ? 0 : sizeof tl));
+    ok = ok && std::memcmp(h.magic, kMagic, 8) == 0 &&
+         ::read(fd, &tl, sizeof tl) == static_cast<ssize_t>(sizeof tl) && tl.phase <= 3;
+    constexpr off_t bits_at = sizeof(Header) + sizeof(Tail);
     if (ok) {
         n_blocks_ = h.n_blocks;
         n_words_ = n_blocks_ * kWordsPerBlock;
