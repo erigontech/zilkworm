@@ -282,10 +282,10 @@ bool EarlyFolds::fold_done(const evmc::address& addr) const noexcept {
     const auto it = accts_.find(addr);
     if (it == accts_.end() || !covers(addr)) return false;
     const EarlyFoldSet::Task& task = *it->second.task;
-    // parts is written before the split's kDone (release): visible here once the whole is done.
-    if (task.state.load(std::memory_order_acquire) != EarlyFoldSet::kDone) return false;
+    // parts and clean are written before the kDone (release): visible here once done. Unclean: the check refolds.
+    if (task.state.load(std::memory_order_acquire) != EarlyFoldSet::kDone || !task.clean) return false;
     for (const auto* p : task.parts) {
-        if (p->state.load(std::memory_order_acquire) != EarlyFoldSet::kDone) return false;
+        if (p->state.load(std::memory_order_acquire) != EarlyFoldSet::kDone || !p->clean) return false;
     }
     return true;
 }
