@@ -567,26 +567,30 @@ void SpecPass::worker(unsigned t) {
                     if (scouts) {
                         scout_be->set_mode(ScoutBackend::Mode::kScout);
                         // --crit-read-gate: a scout run's reads are background even though the worker's
-                        // backend is critical (the run is discarded and run again for real).
-                        const CritReadGate::BackgroundThread scout_bg{crit_gate};
+                        // backend is critical (the run is discarded and run again for real). The scope ends
+                        // before the clean-prefix replay below: its reads publish the run the serial pass
+                        // waits on, so they must count critical.
                         size_t first_dirty = run.size();
                         bool dropped = false;
-                        for (size_t s = 0; s < run.size(); ++s) {
-                            if (spec_cancel.load(std::memory_order_relaxed)) {
-                                stopped = true;
-                                break;
+                        {
+                            const CritReadGate::BackgroundThread scout_bg{crit_gate};
+                            for (size_t s = 0; s < run.size(); ++s) {
+                                if (spec_cancel.load(std::memory_order_relaxed)) {
+                                    stopped = true;
+                                    break;
+                                }
+                                if (unpublished) {
+                                    publish_new();
+                                    unpublished = false;
+                                }
+                                const bool clean = first_dirty == run.size();
+                                const Ran r = run_tx(run[s], run, clean ? Run::kScoutCapture : Run::kScoutOnly);
+                                if (r == Ran::kDropped) {
+                                    dropped = true;
+                                    break;
+                                }
+                                if (r == Ran::kDirty && clean) first_dirty = s;
                             }
-                            if (unpublished) {
-                                publish_new();
-                                unpublished = false;
-                            }
-                            const bool clean = first_dirty == run.size();
-                            const Ran r = run_tx(run[s], run, clean ? Run::kScoutCapture : Run::kScoutOnly);
-                            if (r == Ran::kDropped) {
-                                dropped = true;
-                                break;
-                            }
-                            if (r == Ran::kDirty && clean) first_dirty = s;
                         }
                         scout_be->set_mode(ScoutBackend::Mode::kReal);
                         k = stopped || dropped ? run.size() : first_dirty;
