@@ -546,6 +546,7 @@ those waits, and the max of the wall and the database wait.
 | `race_tx_db_us` / `race_tx_db_us_max` | sum / max of what those reads waited, in microseconds |
 | `race_tx_start_us` | how long after execute() began the last awaited transaction's worker began its run (microseconds; the run's start is the meter's entry sample, read against the engine class's). 0 when nothing was awaited -- how late the awaited tx starts is the question M2 asks (a late start with high gas argues for trying unseen high-gas transactions first) |
 | `race_tx_gas` / `race_tx_gas_used` | the last awaited transaction's gas limit, and what its capture's run used (0 when nothing was awaited) -- the gas side of the same M2 question, read against `race_tx_start_us` |
+| `pub_us` | --log-detail: per tx index, its first capture's publish time in us after the workers' launch (`-1`: none published by the pass's end) |
 
 The runs' wall and CPU each lose the meter's measured own cost (the wall
 around every read's fault sample, taken out of both alike), so neither

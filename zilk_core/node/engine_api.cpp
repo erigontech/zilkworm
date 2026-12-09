@@ -758,6 +758,12 @@ std::string race_tx_json(const BlockPipeline::Outcome& out) {
                     ",\"race_tx_start_us\":" + std::to_string(r.start_us) +
                     ",\"race_tx_gas\":" + std::to_string(r.gas) +
                     ",\"race_tx_gas_used\":" + std::to_string(r.gas_used);
+    j += ",\"pub_us\":[";  // by tx index, -1: not published
+    for (size_t i = 0; i < out.pub_us.size(); ++i) {
+        if (i != 0) j += ',';
+        j += out.pub_us[i] ? std::to_string(*out.pub_us[i]) : std::string{"-1"};
+    }
+    j += ']';
     return j;
 }
 

@@ -343,6 +343,8 @@ struct Outcome {
         //! The last awaited tx's gas limit, and what its capture's run used. 0 when nothing was awaited.
         uint64_t gas{0}, gas_used{0};
     } race_tx;
+    //! --log-detail: per tx index, its first capture's publish time in us after the workers' launch; nullopt: none.
+    std::vector<std::optional<uint32_t>> pub_us;
     //! --log-detail (redesign-r2-io.md §1.7.3): the block's cold reads that reached
     //! mdbx, by table (accounts, storage, code, nodes): how many, what they waited,
     //! and the histogram of the major faults one read took (0, 1, 2, 3 or more) --

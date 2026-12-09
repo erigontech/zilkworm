@@ -532,6 +532,10 @@ void SpecPass::worker(unsigned t) {
                         if (d == n90) spec_t90_ns.store(now_ns, std::memory_order_relaxed);
                     }
                 }
+                if (meas_tx) {
+                    reuse_table->note_pub(i, static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - t_launch0).count()));
+                }
                 ++sslot.txs;
                 if (over_chain) ++sslot.overcap_txs;
                 if (block.transactions[i].gas_limit > sslot.max_tx_gas) sslot.max_tx_gas = block.transactions[i].gas_limit;

@@ -2074,6 +2074,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                         : 0;
                 out.race_tx.gas = reuse_table->race_tx.last_gas;
                 out.race_tx.gas_used = reuse_table->race_tx.last_gas_used;
+                out.pub_us.resize(reuse_table->size());
+                for (size_t i = 0; i < out.pub_us.size(); ++i) out.pub_us[i] = reuse_table->pub_us(i);
             }
             out.reuse_first_mismatch = rs.first_mismatch;
             out.us.ser = serial_figures(reuse_table->ser);
