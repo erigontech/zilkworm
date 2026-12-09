@@ -296,7 +296,7 @@ class Indexer:
             st = os.stat(path) if path else None
         except OSError:
             st = None
-        self.state["sources"].setdefault(prover, {"events": path, "present": False, "size": 0, "runs": 0})
+        self.state["sources"].setdefault(prover, {"present": False, "size": 0, "runs": 0})
         ss = self.state["sources"][prover]
         if run:
             ss["runs"] = len({s.get("run") for s in self.sources if s["prover"] == prover and s.get("run")})

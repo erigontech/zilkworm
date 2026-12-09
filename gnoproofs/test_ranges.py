@@ -253,11 +253,19 @@ class Incidents(unittest.TestCase):
 
 
 class Api(unittest.TestCase):
+    def test_no_local_path_leaves_the_api(self):
+        self.assertEqual(server.scrub({"a": "/home/u/x/events.jsonl, /root/y/airbender_events.jsonl", "b": ["/api/x", "https://e/tx"], "c": 1}),
+                         {"a": "events.jsonl, airbender_events.jsonl", "b": ["/api/x", "https://e/tx"], "c": 1})
+
     def test_ranges_endpoint(self):
         class Ix:
             state = {"erigon_head": 125, "erigon_head_ts": NOW - 60, "loop_status": {"state": "proving", "provenHead": 115, "settledTerminal": 110,
                      "publicSettle": {"chain": "sepolia", "state": "idle", "posted": 2, "nonce": 7, "balanceWei": 1}}}
-            chain_id = 100
+            chain_id, block_source = 100, "beacon"
+
+            def deployments(self, since):
+                return [{"address": "0xc", "deployed_at": NOW - 600, "retired_at": None, "why": "continuity", "anchor": 90},
+                        {"address": "0xb", "deployed_at": NOW - 9000, "retired_at": NOW - 600, "why": "lag jump", "anchor": 50}]
         with tempfile.TemporaryDirectory() as td:
             path = os.path.join(td, "t.sqlite")
             src = today()

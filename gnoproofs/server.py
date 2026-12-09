@@ -30,6 +30,20 @@ HIST_EDGES = [0, 500, 1000, 1500, 2000, 2500, 3000, 4000, 5000, 7500, 10000, 150
 SEG = "EXISTS (SELECT 1 FROM segment g WHERE g.prover_id=? AND {c} BETWEEN g.first_block AND coalesce(g.last_block, 1<<62))"
 ANY_SEG = "EXISTS (SELECT 1 FROM segment g WHERE {c} BETWEEN g.first_block AND coalesce(g.last_block, 1<<62))"
 SERIES_COLS = ["block", "mock", "proving_ms", "exec_ms", "steps", "first", "last", "proof_prove_ms", "proven_at", "block_ts", "check", "gas"]
+LOCAL_PATH = re.compile(r"^(/home|/root|/tmp|/mnt|/srv|/var|/opt)/")
+
+
+def scrub(v):
+    """No local file paths in any answer: a path keeps its file name only."""
+    if isinstance(v, dict):
+        return {k: scrub(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [scrub(x) for x in v]
+    if isinstance(v, str) and LOCAL_PATH.match(v):
+        return ", ".join(os.path.basename(x.strip()) for x in v.split(","))
+    return v
+
+
 SHARE_BASIS = "per-block share: the span proof time divided by the blocks it covers; the proof itself was one run over the whole span"
 
 
@@ -64,7 +78,8 @@ class Api:
         return connect(self.cfg["db"])
 
     def provers(self, db):
-        return [r[0] for r in db.execute("SELECT id FROM prover ORDER BY id")]
+        gone = set(self.cfg.get("retired_provers") or [])
+        return [r[0] for r in db.execute("SELECT id FROM prover ORDER BY id") if r[0] not in gone]
 
     def window_start(self, db, prover):
         return db.execute("SELECT min(block_number) FROM proof WHERE prover_id=?", (prover,)).fetchone()[0]
@@ -353,6 +368,7 @@ class Api:
         if not r:
             return None
         p = dict(r)
+        p.pop("events_path", None)
         p["hardware"] = json.loads(p["hardware"] or "{}")
         p["self_reported"] = json.loads(p["self_reported"] or "[]")
         p["aggregates"] = bool(p["aggregates"])
@@ -503,27 +519,53 @@ class Api:
             db.close()
 
     def method(self, qs):
+        """How each figure is made, written from the running config and the loop's status."""
+        lp = self.ix.state.get("loop_status") or {}
+        dep = self.ix.state.get("deployment") or {}
+        chain = {11155111: "Sepolia, a public test network", 31337: "a local anvil test chain"}.get(dep.get("chainId"), "no chain yet")
+        live = [x for x in self.cfg.get("sources", []) if x.get("prover") and not x.get("static")]
+        names = ", ".join(dict.fromkeys((x.get("meta") or {}).get("name") or x["prover"] for x in live))
+        src = ("the execution payload header of each canonical beacon block, read from the node's own beacon API"
+               if self.ix.block_source == "beacon" else "the node's eth_getBlockByNumber")
+        rs, depth, lag = lp.get("rangeSize"), lp.get("settleDepth"), lp.get("testMaxLag")
         return {"items": [
-            ["Block data", ("Number, hash, parent hash, state root, timestamp and gas used come from the Lighthouse beacon API at " + str(self.ix.cfg.get("beacon_api")) + " (the execution payload header of each canonical beacon block); the transaction count" " from the full block while Lighthouse still serves its payload, else not available. Independent of every prover." if self.ix.block_source == "beacon" else "Number, hash, parent hash, state root, timestamp, gas used and transaction count come from the Gnosis Erigon node at 127.0.0.1:28545 (eth_getBlockByNumber), independent of every prover.")],
-            ["What is real", "zilkworm-zisk: real ZisK GPU proofs (cargo-zisk 1.4.0-alpha, two NVIDIA RTX PRO 5000 Blackwell cards) from the bounded runs of the rollup line, with real folds and a real SNARK wrap, verified on-chain by the ZisK verifier when a range is settled. zilkworm-airbender: real Airbender GPU proofs per block (verifier result self-reported by the prover). Settlement on Sepolia (chain 11155111) is a public test network, read here over its public JSON-RPC: real transactions, real on-chain verification, a test chain rather than an L1 mainnet."],
-            ["What is mock", "zilkworm (mock emulator): the guest runs in the ZisK emulator (ziskemu), no ZisK STARK is produced, folds of 4 and the final wrap are mock, and its settlements go to a local anvil test chain (chain 31337) on this machine. Its numbers are always labelled MOCK and kept apart from the real ones in every headline."],
-            ["Multi-block proof", "One real proof whose guest run covers K consecutive blocks (K up to 10 here), linked inside the guest: each block's parent hash and parent state root must equal the previous block's result. Its public values are one anchor (the parent of the first block) and one terminal (the last block). It appears on every block it covers, which each count as covered. Total proving time is the proof's own; the per-block figure is a share (total divided by K), not a separate measurement. Single-block proofs are the K = 1 case."],
-            ["Not continuous", "Proving is not running continuously. The feeds here are finished: the mock loop and Airbender stopped, and the ZisK proofs come from eight bounded runs (a few ranges each, then stopped) listed under the prover. The tracker shows what was proved. Coverage is measured inside each run's block span, never against the chain head, so stopping a feed does not turn the chain's later blocks into misses."],
-            ["Provers", "Each prover is one or more event logs in the tracker's config (prover id, optional run label, events path, proof store, static flag). Several proofs per block are kept, one per prover. Connected: zilkworm (mock emulator, ranges of 4, local anvil), zilkworm-zisk (real, eight runs, ranges of 10 settled on local anvils, two ranges also on Sepolia) and zilkworm-airbender (real per-block GPU proofs, no aggregation or settlement)."],
-            ["Sepolia settlement", "RangeVerified logs of two GnosisRangeVerifier contracts on Sepolia, scanned from their deployment blocks with a stored cursor, so a restart does not rescan. For each: transaction (linked to sepolia.etherscan.io), gas used, Sepolia block, the Gnosis range (anchor + 1 to terminal) and the settled terminal hash and state root compared with Erigon (match or MISMATCH). The explorer link is the only place an outside site is named; nothing is fetched from it."],
-            ["Real or mock", "Decided per proof and per range stage from the event itself: a `tool` of mock or fake means mock; else its `real` flag; else its `backend` (anything but `mock` counts as real); an event with none of these counts as mock. Each proof also shows the event's `tool`, `hardwareId` and `gpu`. Never from a global setting."],
-            ["Public values check", "The 256-byte public values v1 of each proof (copied from the prover's store) are decoded and compared with Erigon: schema, chain id 100, terminal block number, hash and state root, anchor number, hash and state root (for a multi-block proof the span's last block and the parent of its first block, and each covered block's own hash). All equal: 'public values match'. Any difference: 'MISMATCH' and an incident. A mismatch within 8 blocks of the Erigon head is re-fetched before it is reported."],
-            ["Public values not captured", "Blocks proven before the indexer started, whose store entries were already pruned, or proofs from a prover that publishes no public values, show 'block hash matches (public values not captured)': only the prover's claimed block hash is compared with Erigon."],
-            ["Verification", "Mock proofs get no cryptographic verification and are never shown as verified. For real proofs the verifier result the prover's event carries (`verified`) is shown as 'verified by prover' or 'prover verify FAILED' (an incident): it is self-reported, run on the prover's machine. gno-proofs runs no verifier itself yet; verify_proof in gnoproofs/indexer.py is the place to call one."],
-            ["Airbender fields", "One event per block: `event` proof or skipped (skipped blocks get no proof and count as missed once past the grace period), `cycles` (shown where ZisK rows show emulator steps; the two units are not comparable), `timings.proveMs` (real GPU proving time), `timings.totalMs` (shown as wall time), queue, preflight and verify times, `proofBytes`, `gpu`, `verified`, `real`. Airbender publishes no public values in its events, so its rows compare the claimed block hash with Erigon."],
-            ["Coverage", f"Per prover. Tracked window: from the first block that prover proved to the Erigon head. A block counts once it is {GRACE_S} s older than its header timestamp. Covered: a proof for the canonical hash whose public values check is not MISMATCH. Missed: no such proof. Coverage = covered / counted blocks (1 h, 24 h, all)."],
-            ["Latency", "Separate measures, never mixed. Emulator execution time: durationMs of the driver's block job for that block (stores/tip/events.jsonl, kind block), the guest run in ziskemu, not proving time. Block job wall time: the loop's block event durationMs (witness fetch, emulator run, overhead). Proving time: the event's proveMs on real proofs, self-reported by the prover; 'not available' until real proofs arrive. Shares inside 2 s and 5 s are over proofs for canonical blocks."],
-            ["Block to proof", "Proof event time minus the block header timestamp (1 s resolution). Includes waiting for the block, witness fetch and the run."],
-            ["Milliseconds per million gas", "Emulator exec_ms / (gas_used / 1e6) per block; zero-gas blocks excluded. 'aggregate' is total exec_ms over total Mgas."],
-            ["Ranges and settlement", "Ranges fold block proofs and wrap them to one proof submitted to a GnosisRangeVerifier. The mock loop does this on a local anvil (chain 31337), a test chain on this machine; the real ZisK runs did it on their own local anvil (event data only) and two ranges on Sepolia. The settled terminal hash and state root are compared with Erigon. Range public values are compared with Erigon like block proofs. Provers without aggregation have no ranges."],
-            ["Self-reported", "Prover team, zkVM, execution client, proving mode, hardware, GPU id and proving time are self-reported. Steps, durations and gas per range come from the prover's own event log."],
-            ["Incidents", "publics_mismatch, missed_blocks (a run of blocks without a proof, per prover), block_failed and range_failed (resolved when a later attempt succeeds), reorg (informational), settlement_mismatch, settle_halted and loop_behind (from the loop's status file), loop_warning and loop_retrying."],
-            ["Not available", "Fields with no data show 'not available'. Nothing is estimated or invented."]]}
+            ["What is proved", f"Execution of Gnosis chain {self.ix.chain_id} blocks, in ranges of {rs or 'N'} blocks, by two proof systems "
+             f"(ZisK and Airbender) over one guest program. Each range proof commits to 256 bytes of public values: chain id, anchor (the "
+             "parent of the first block) and terminal block numbers, hashes and state roots. Consensus, finality and which fork is canonical "
+             "are not proved: the poster chooses the chain."],
+            ["Mode", ("Test mode: gaps allowed. On a failed range, a reorg or a proven lag over %s blocks the loop skips to the head and "
+                      "deploys a new settlement contract anchored %s blocks below the head; the anchor block is the operator's choice and "
+                      "is not proved. Each contract proves execution from its own anchor." % (lag or "N", depth if depth is not None else "N"))
+             if lp.get("mode") == "test" else "Strict mode: no gaps; a failure halts settlement."],
+            ["Settled", f"Ranges settle on {chain}. A range counts as settled only when the tracker has read its RangeVerified log from "
+             f"the contract, scanned every {self.cfg.get('settle_poll_s', 60)} s up to 2 blocks below that chain's head. A transaction the "
+             f"loop reports before that is 'confirming'; if no log appears {ranges.CONFIRM_S // 60} min later and the scan has passed its "
+             "block, the range is failed and an incident settle_dropped opens. Settle depth on Gnosis: the loop proves blocks "
+             f"{depth if depth is not None else 'N'} below the node head, not finalized blocks."],
+            ["2 of 2", "Both proofs verified the same public values in one transaction. This covers a soundness bug in one zkVM, its "
+             "prover or its verifier. It does not cover the guest program (one code base: EVM, Gnosis rules, witness checks) or "
+             "canonicality: both proofs prove the same execution."],
+            ["Provers", f"Live feeds: {names or 'none'}. Each proof row names its prover, GPU and tool from that prover's own events; "
+             "earlier bounded runs stay in the history and are not counted as live."],
+            ["Block data", f"Number, hash, parent hash, state root, timestamp and gas used come from {src}, independent of every prover. "
+             "A stored block whose child names another parent was replaced by a reorg: both are read again and every proof, range "
+             "and settlement touching them is checked again."],
+            ["Public values check", "Each proof's public values are decoded and compared with the block data: schema, chain id, anchor and "
+             "terminal numbers, hashes and state roots. All equal: 'public values match'. A difference opens publics_mismatch; one that a "
+             "fresh read of the chain clears closes as reorged. A proof of a block that a reorg replaced shows 'superseded'."],
+            ["Verification", "The settlement contract verifies both proofs on chain; that transaction is the cryptographic check. The "
+             "tracker runs no verifier of its own; a prover's own verify result is shown as self-reported."],
+            ["Keys", "The contract in use is read on chain (legs, keys, threshold, poster) and compared with the keys pinned for the "
+             "running guest program; the Proofs page shows both."],
+            ["Coverage and jumps", "Blocks settled = chain blocks in a settled range over chain blocks in the window, counted once a block "
+             f"is {ranges.GRACE_S} s old. A jump is one span of blocks the loop skipped to return to the head; those blocks are never proved. "
+             "A failed range is a range whose proof or settlement failed."],
+            ["Times", "Chain time: first to last block of a range by timestamp. Work: GPU and IO time per stage, summed. Wait: time a stage "
+             "spent waiting for the range's blocks. Last block to settlement: from the last block's timestamp to the L1 block that holds "
+             "the RangeVerified log."],
+            ["Incidents", "Each failure carries a class: reorg, guest program, prover, settlement, public values, lag or restart, from its "
+             "error text."],
+            ["Not available", "A field without data shows a dash. Nothing is estimated."]]}
 
     def series(self, qs):
         lim = max(1, min(20000, int(qs.get("limit", 20000))))
@@ -568,7 +610,9 @@ class Api:
         return out
 
     def status(self, qs):
-        return {"indexer": dict(self.ix.state)}
+        st = dict(self.ix.state)
+        st["sources"] = {k: {x: y for x, y in v.items() if x != "events"} for k, v in (st.get("sources") or {}).items()}
+        return {"indexer": st}
 
 
 def host_of(h):
@@ -633,7 +677,7 @@ def make_handler(cfg, api):
                             return self.deny(400)
                         if res is None:
                             return self.deny(404)
-                        return self.send(json.dumps(res).encode(), "application/json")
+                        return self.send(json.dumps(scrub(res)).encode(), "application/json")
                 return self.deny(404)
             if PAGES.match(u.path):
                 host = host_of(self.headers.get("Host"))
