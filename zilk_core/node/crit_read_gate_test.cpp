@@ -28,6 +28,9 @@ using namespace std::chrono_literals;
 
 namespace zilkworm::host::fork_test {
 
+//! The identity run's probe: the first engine lookup sleeps, so background units pile up behind it.
+static std::atomic<bool> slow_first_engine{false};
+
 //! `"<key>":N` in a VALID line, summed over the node's blocks; 0 when absent.
 static uint64_t line_field(const std::string& line, const char* key) {
     const std::string k{key};
@@ -66,6 +69,13 @@ TEST_CASE("crit-read-gate: the same blocks with the gate on land the same roots 
     CHECK(off.pipe->config().crit_read_gate == 0);
     CHECK(on.pipe->config().crit_read_gate == 1);
     feed(off, blocks);
+    // One long engine lookup: chain-warm units reach the gate while it is in and wait at the width.
+    slow_first_engine.store(false);
+    on.pipe->crit_gate_for_test().read_probe_for_test = [](CritReadGate::Role role) {
+        if (role == CritReadGate::Role::kEngine && !slow_first_engine.exchange(true)) {
+            std::this_thread::sleep_for(50ms);
+        }
+    };
     uint64_t held = 0;
     for (const auto& blk : blocks) {
         std::ostringstream buf;
@@ -132,7 +142,8 @@ TEST_CASE("crit-read-gate: critical scopes count and give back", "[warm][crit-re
     CHECK(gate.critical_count() == 0);
 }
 
-TEST_CASE("crit-read-gate: background holds at the width while the engine reads", "[warm][crit-read-gate]") {
+TEST_CASE("crit-read-gate: the (n+1)th unit waits while a critical reader is in and starts on 1->0",
+          "[warm][crit-read-gate]") {
     CritReadGate gate{1};
     std::atomic<bool> release{false};
     std::thread engine{[&] {
@@ -140,7 +151,7 @@ TEST_CASE("crit-read-gate: background holds at the width while the engine reads"
         while (!release.load()) std::this_thread::sleep_for(1ms);
     }};
     REQUIRE(wait_until([&] { return gate.critical_count() == 1; }));
-    std::atomic<bool> second_started{false}, second_finished{false};
+    std::atomic<bool> second_done{false};
     std::thread other;
     // One place out: the first unit starts, the second must wait.
     {
@@ -148,27 +159,26 @@ TEST_CASE("crit-read-gate: background holds at the width while the engine reads"
         CHECK(gate.inflight_count() == 1);
         other = std::thread{[&] {
             const CritReadGate::ReadScope second{&gate, CritReadGate::Role::kBackground};
-            second_started = true;
-            second_finished = true;
+            second_done = true;
         }};
         std::this_thread::sleep_for(20ms);
-        CHECK(second_started == false);  // held before its lookup
+        CHECK(second_done == false);  // held before its lookup
+        // The last lookup ends: every held unit starts, the place is still out.
+        release = true;
+        engine.join();
+        REQUIRE(wait_until([&] { return second_done.load(); }));
+        CHECK(gate.critical_count() == 0);
     }
-    // Giving the place back lets it start, still under the critical read.
-    REQUIRE(wait_until([&] { return second_finished.load(); }));
-    CHECK(gate.critical_count() == 1);
     other.join();
-    release = true;
-    engine.join();
+    CHECK(gate.inflight_count() == 0);
     const auto m = gate.meters();
     CHECK(m.held >= 1);
     CHECK(m.held_ns > 0);
-    CHECK(gate.critical_count() == 0);
-    CHECK(gate.inflight_count() == 0);
 }
 
-TEST_CASE("crit-read-gate: the engine never waits for background units", "[warm][crit-read-gate]") {
-    CritReadGate gate{8};  // eight places: eight units fit
+TEST_CASE("crit-read-gate: with no critical reader, more units than the width run at once",
+          "[warm][crit-read-gate]") {
+    CritReadGate gate{1};
     std::vector<std::thread> units;
     std::atomic<unsigned> started{0};
     std::atomic<bool> release{false};
@@ -179,7 +189,9 @@ TEST_CASE("crit-read-gate: the engine never waits for background units", "[warm]
             while (!release.load()) std::this_thread::sleep_for(1ms);
         });
     }
-    REQUIRE(wait_until([&] { return started == 8; }));
+    REQUIRE(wait_until([&] { return started == 8; }));  // free admission: no critical reader in
+    CHECK(gate.inflight_count() == 8);
+    CHECK(gate.meters().held == 0);
     std::atomic<bool> engine_done{false};
     std::thread engine{[&] {
         const CritReadGate::ReadScope scope{&gate, CritReadGate::Role::kEngine};
@@ -220,20 +232,25 @@ TEST_CASE("crit-read-gate: a storm of units stays inside the width", "[warm][cri
 
 TEST_CASE("crit-read-gate: a scout thread's critical backend reads as background", "[warm][crit-read-gate]") {
     CritReadGate gate{1};
+    std::atomic<bool> release{false};
+    std::thread engine{[&] {
+        const CritReadGate::ReadScope scope{&gate, CritReadGate::Role::kEngine};
+        while (!release.load()) std::this_thread::sleep_for(1ms);
+    }};
+    REQUIRE(wait_until([&] { return gate.critical_count() == 1; }));
+    const CritReadGate::ReadScope place{&gate, CritReadGate::Role::kBackground};  // the width's one place
     std::atomic<bool> done{false};
-    std::thread scout;
-    {
-        const CritReadGate::ReadScope place{&gate, CritReadGate::Role::kBackground};  // the width's one place
-        scout = std::thread{[&] {
-            const CritReadGate::BackgroundThread bg{&gate};
-            const CritReadGate::ReadScope read{&gate, CritReadGate::Role::kCritical};  // forced background
-            done = true;  // a critical role would not wait: the TLS force is what holds it
-        }};
-        std::this_thread::sleep_for(20ms);
-        CHECK(done == false);
-    }  // the place goes back: the forced-background read starts
-    REQUIRE(wait_until([&] { return done.load(); }));
+    std::thread scout{[&] {
+        const CritReadGate::BackgroundThread bg{&gate};
+        const CritReadGate::ReadScope read{&gate, CritReadGate::Role::kCritical};  // forced background
+        done = true;  // a critical role would not wait: the TLS force is what holds it
+    }};
+    std::this_thread::sleep_for(20ms);
+    CHECK(done == false);
+    release = true;  // the last lookup ends: the forced-background read wakes even with the place out
+    engine.join();
     scout.join();
+    CHECK(done == true);
     CHECK(gate.meters().held == 1);
 }
 
