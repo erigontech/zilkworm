@@ -645,6 +645,7 @@ void usage() {
         "                         scout at least --slice-scout-budget (16) real misses, and holds the background\n"
         "                         readers at the drive's measured reads/s x --slice-read-budget-ms\n"
         "                         (10), never under --slice-min-width (2), through the --crit-read-gate's width.\n"
+        "                         A quiet drive holds the arm; --slice-idle-exit-ms (90000) of it ends the arm.\n"
         "                         off (the default): today.\n"
         "                         random: per block (a hash of its number). Results identical: read\n"
         "                         scheduling only. VALID line: slice (random), slice_in, slice_ewma_us,\n"
@@ -1132,6 +1133,7 @@ int main(int argc, char** argv) {
     uint32_t slice_off_us = 2500;            // --slice-off-us: out below this
     uint32_t slice_read_budget_ms = 10;      // --slice-read-budget-ms: background queue budget at the measured reads/s
     uint32_t slice_min_width = 2;            // --slice-min-width: the floor: reads_s is device-wide
+    uint32_t slice_idle_exit_ms = 90000;     // --slice-idle-exit-ms: quiet longer than a P3 slice before the arm ends
     uint32_t slice_scout_budget = 16;        // --slice-scout-budget: the scout's real misses in a slice
     bool respec = node_defaults::kRespec;  // --respec: the node's default on (Config's is off)
     bool respec_given = false;  // the warnings below are for an explicit --respec only: it is on by default
@@ -1685,6 +1687,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--slice-off-us") { if (!num("--slice-off-us", slice_off_us, 0, 1000000)) return 2; }
         else if (a == "--slice-read-budget-ms") { if (!num("--slice-read-budget-ms", slice_read_budget_ms, 1, 1000)) return 2; }
         else if (a == "--slice-min-width") { if (!num("--slice-min-width", slice_min_width, 1, kMaxThreads)) return 2; }
+        else if (a == "--slice-idle-exit-ms") { if (!num("--slice-idle-exit-ms", slice_idle_exit_ms, 1000, 3600000)) return 2; }
         else if (a == "--slice-scout-budget") { if (!num("--slice-scout-budget", slice_scout_budget, 0, 64)) return 2; }
         else if (a == "--respec") {
             const std::string v = next("--respec");
@@ -2423,6 +2426,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.slice_off_us = slice_off_us;
     pc.slice_read_budget_ms = slice_read_budget_ms;
     pc.slice_min_width = slice_min_width;
+    pc.slice_idle_exit_ms = slice_idle_exit_ms;
     pc.slice_scout_budget = slice_scout_budget;
     pc.respec = respec;
     pc.respec_threads = respec_threads;

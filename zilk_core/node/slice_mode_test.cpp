@@ -90,20 +90,27 @@ TEST_CASE("slice-mode: the detector's EWMA of the device's read await, with hyst
     CHECK_FALSE(calm.in_slice);
 }
 
-TEST_CASE("slice-mode: an idle gap times the arm out instead of freezing it in-slice", "[warm][slice]") {
+TEST_CASE("slice-mode: quiet gaps hold the arm; only a stretch past a P3 slice ends it", "[warm][slice]") {
     constexpr uint32_t kOn = 4000, kOff = 2500;
     SliceState s{};
     slice_step(s, 100, 1500, 200, kOn, kOff);  // one slow interval seeds the EWMA at the clip: in
     CHECK(s.in_slice);
-    slice_step(s, 0, 0, 200, kOn, kOff);
-    slice_step(s, 2, 20, 200, kOn, kOff);      // 400 ms quiet, too few reads to measure: the arm holds
+    // A 12 s inter-block gap (node B live): 60 quiet samples hold the arm, so every block in the gap is sliced.
+    for (int i = 0; i < 60; ++i) slice_step(s, 0, 0, 200, kOn, kOff);
     CHECK(s.in_slice);
-    slice_step(s, 0, 0, 200, kOn, kOff);       // 600 ms quiet: out
-    CHECK_FALSE(s.in_slice);
-    CHECK(s.idle_ms == 0);
-    // A usable interval resets the quiet time and the drive can enter again.
+    CHECK(s.idle_ms == 12000);
+    // The next block's own reads are slow again: still in, the quiet time resets.
     slice_step(s, 100, 1500, 200, kOn, kOff);
     CHECK(s.in_slice);
+    CHECK(s.idle_ms == 0);
+    // 90 s of quiet (longer than any P3 slice) ends the arm, and the EWMA drops below off: the next calm
+    // interval cannot carry the old slice back in.
+    for (int i = 0; i < 450; ++i) slice_step(s, 0, 0, 200, kOn, kOff);
+    CHECK_FALSE(s.in_slice);
+    CHECK(s.ewma_us < kOff);
+    slice_step(s, 100, 120, 200, kOn, kOff);  // 1.2 ms a read: calm
+    CHECK_FALSE(s.in_slice);
+    CHECK(s.ewma_us < kOff);
 }
 
 TEST_CASE("slice-mode: the background width is the measured reads/s times the budget, clamped",

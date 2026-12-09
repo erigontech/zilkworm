@@ -30,6 +30,10 @@ void SliceDetector::set_thresholds(uint32_t on_us, uint32_t off_us) noexcept {
     off_us_.store(off_us, std::memory_order_relaxed);
 }
 
+void SliceDetector::set_idle_exit_ms(uint32_t ms) noexcept {
+    idle_exit_ms_.store(ms, std::memory_order_relaxed);
+}
+
 void SliceDetector::sample() noexcept {
     std::lock_guard lk{mu_};
     if (!dev_.open_()) return;
@@ -45,7 +49,7 @@ void SliceDetector::sample() noexcept {
     if (ms == 0) return;
     // A zero-read interval still goes in: it times an idle arm out (slice_step).
     slice_step(state_, reads, read_ms, ms, on_us_.load(std::memory_order_relaxed),
-               off_us_.load(std::memory_order_relaxed));
+               off_us_.load(std::memory_order_relaxed), idle_exit_ms_.load(std::memory_order_relaxed));
 }
 
 SliceState SliceDetector::state() const noexcept {

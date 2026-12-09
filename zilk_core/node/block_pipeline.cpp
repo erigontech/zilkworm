@@ -420,6 +420,7 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
                                    ? cfg_.test_hooks->slice_dev_stat
                                    : store_dev_stat_path(db_.path().string()));
         slice_detector_.set_thresholds(cfg_.slice_on_us, cfg_.slice_off_us);
+        slice_detector_.set_idle_exit_ms(cfg_.slice_idle_exit_ms);
         slice_detector_.start();
     }
     // Batch mode reads its ancestors out of the window (the headers of blocks

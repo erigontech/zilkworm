@@ -606,6 +606,7 @@ class BlockPipeline {
         uint32_t slice_on_us{4000}, slice_off_us{2500};
         uint32_t slice_read_budget_ms{10};
         uint32_t slice_min_width{2};  //!< the floor: reads_s is device-wide, the engine's own reads inflate it
+        uint32_t slice_idle_exit_ms{90'000};  //!< a quiet stretch this long ends the arm; node B's gaps are 1.5-12 s
         uint32_t slice_scout_budget{16};
         //! How much of the VALID line to print (--log-detail): true, the full line (the
         //! default, and the tests' line); false, the short one -- verdict, block,
