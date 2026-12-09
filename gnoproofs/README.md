@@ -10,7 +10,8 @@ An Ethproofs-style tracker of block proofs for Gnosis mainnet (chain 100). One P
 | Config | `run_dir`, `chain_id`, `block_source` (`erigon`, the default, or `beacon`), `erigon_rpc` or `beacon_api`, `interval_s`, `retain_proof_files_days` (7), `retain_detail_days` (30; block, proof, job_time and closed incident rows; aggregate, settlement and segment rows stay), `sources[]`; the database is `<run_dir>/gnoproofs.sqlite`, copied public values go to `<run_dir>/proofs/<prover>/` |
 | Block source | `erigon`: `eth_getBlockByNumber` on `erigon_rpc`. `beacon`: the execution payload header of each canonical block from `beacon_api` (`tools/beacon/beacon_blocks.py`); the transaction count is read from the full block while the beacon node still serves its payload and is `null` after that. The API names the source in place of "Erigon" |
 | Source | `prover` (id), `events` (event log, tailed by inode and offset), optional `run` (label: several sources may share one prover, one per bounded run, each with its own cursor), `driver_events` (per-block witness and emulator times), `store` (proof store whose public values are copied before pruning), `spans` (store keeps one `<anchor>-<last>.json` per real proof, single or multi-block), `static` (feed is finished: coverage stops at its last proof, not the chain head), `live_dir` (status, deployment and the anvil settlement), `aggregates`, `meta` (self-reported prover facts) |
-| EEZ shadow | `eez_shadow`: path of the B1 shadow runner's JSONL (optional; `/api/eez` reports an error when absent) |
+| EEZ shadow | `eez_shadow`: path of the shadow runner's JSONL (optional; counted in `/api/eez` under `shadow`) |
+| EEZ batches | `eez`: `events` (the file `eez_prover_server --events-file` writes), `l1_rpc`, `registry`, optional `manager` (threshold) and `l2_rpc` of a devnet, `rollup_id` (1), `label`, `history[]` (JSONL files of earlier runs, one batch per line in the `/api/eez` batch shape with a `run` label), `proof_systems[]` (`name`, `address`, `verifier`, `program_key`, `verify_gas`, shown when the service has not reported them), `notes[]`, `keep` (2000 batches) |
 | Settlement chains | `settlement_chains[]`: `name`, `chain_id`, `rpc` (public JSON-RPC, read only), `explorer_tx` and `explorer_address` (links with `<hash>` or `<addr>`), `contracts[]` (`address`, `from_block`, `label`, `elf_label`, optional `deployment` json). `RangeVerified` logs are scanned from `from_block` in 20,000-block steps, at most every `settle_poll_s` (60) seconds, with a cursor per contract |
 | Another prover | Add a source with its own `prover` id and `events` path and restart. Proof rows are per prover and block, so several proofs per block are kept |
 | Multi-block proofs | A `block` event with `proofBlocks` > 1 (`proofFirst`, `proofLast`, `proofProveMs`) is one row per covered block sharing one proof: `proving_ms` is the per-block share, `proof_prove_ms` the whole proof's time. The proof's public values (anchor = parent of `proofFirst`, terminal = `proofLast`) are checked against Erigon for every covered block. Coverage counts every block in the span |
@@ -33,12 +34,14 @@ All GET, JSON.
 | `/api/aggregates?limit=&prover=` | Ranges with stage times, real or mock per stage, public values check, the proof spans behind each and any public-chain settlement |
 | `/api/settlements?limit=&before=` | RangeVerified settlements: Sepolia (public test network) and the local anvil (chain 31337, a test chain), each with the range, explorer link, Erigon check and the real proofs behind it; `contracts` lists the scanned Sepolia contracts |
 | `/api/incidents?status=&prover=&limit=` | Incidents, newest first |
-| `/api/eez?limit=` | B1 shadow batches from the JSONL at config key `eez_shadow` (window, blocks, txs, match or out_of_scope, emulator steps and ms) with counts; works without the devnet |
+| `/api/ranges?limit=&before=&window=1h\|6h\|24h` | Range lines, newest first: each range with its ZisK and Airbender range proof, settlement, state and delays after its last block; `gap` lines for blocks never proved and a `head` line for blocks not in a range yet. The first page adds heads, the last settlement and the last day's incidents; `window` adds chart rows (one point per settled range, settled blocks per interval, totals) |
+| `/api/ranges/<first>-<last>`, `/api/ranges/block/<n>` | One range (by bounds, or the one holding block n): range proof stages, sizes and checks, every settlement, its blocks and the distinct proofs that cover them |
+| `/api/eez?limit=` | EEZ batches: service and devnet state, registered proof systems, the last run's batches (L2 blocks, both proofs with stage times and sizes, accepted or reverted, proofs of threshold, gas, calldata, transaction), medians and p90, `shadow` counts |
 | `/api/method` | How each number is computed and what is mock or self-reported |
 | `/api/series?prover=&limit=` | One compact row per canonical block proof (block, mock, proving and emulator ms, steps, span, check, gas) |
 | `/api/status` | Raw indexer state |
 
-Page URLs (`/`, `/block/<n>`, `/provers`, `/prover/<id>`, `/settlement`, `/eez`, `/incidents`, `/method`) redirect to the dashboard.
+Page URLs (`/`, `/block/<n>`, `/provers`, `/prover/<id>`, `/settlement`, `/eez`, `/incidents`, `/method`) redirect to the dashboard's `/proofs` and `/eez`.
 
 ## Incidents
 
@@ -49,3 +52,15 @@ Page URLs (`/`, `/block/<n>`, `/provers`, `/prover/<id>`, `/settlement`, `/eez`,
 | `reorged` | `publics_mismatch` or `prover_verify_failed` on a block hash that is not canonical (the next block links to the canonical hash, 8 or more blocks behind the head); kept in history, never counted as open |
 
 `python3 -I gnoproofs/resolve.py --config <config.json> --list` lists open incidents; `--id N --reason TEXT` closes one (`missed_blocks` also records a skipped span; `--recheck` re-verifies a `publics_mismatch` proof against a re-fetched parent block). Local CLI on the database, no API write path.
+
+## EEZ batch records
+
+A second thread (`eez.py`) keeps table `eez_batch`, at most `eez.keep` rows.
+
+| Source | What it gives |
+|---|---|
+| Service events (`eez.events`) | `start` (proof systems, registry, L1 chain), one `proof` per leg (total, queue wait, stage times, proof size, GPU, job) and `finalize` (L2 block range, `P`, terminal hash, input size, emulator steps); the largest Finalize time of a batch is its request to both proofs |
+| Devnet L1 (`eez.l1_rpc`) | Every `postAndVerifyBatch` to `eez.registry`: accepted or reverted, gas, calldata size, proof systems and proof count, threshold at that block; joined to the service record by the rollup's block hash after the call. A new genesis starts the scan over |
+| `eez.history[]` | Batches of earlier runs; a file is read again when it changes |
+
+`/api/eez` reports `devnet.up` false when the L1 does not answer and keeps showing the last recorded run.

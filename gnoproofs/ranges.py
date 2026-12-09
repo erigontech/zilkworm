@@ -1,0 +1,316 @@
+"""Range lines for the Proofs page: each range with its two range proofs and its settlement; its blocks on demand."""
+import json
+import re
+import time
+
+import membership as mb
+
+SYSTEMS = (("zisk", "zisk_range", "zisk_block"), ("airbender", "airbender_range", "airbender_block"))
+GRACE_S = 180  # a range this young is not late yet
+FAILURES = ("range_failed", "block_failed", "publics_mismatch", "settlement_mismatch", "prover_verify_failed", "settle_halted")
+WINDOWS = {"1h": (3600, 300), "6h": (6 * 3600, 900), "24h": (86400, 3600)}  # span, chart bucket
+WORST = ("mismatch", "pending", "unavailable", "match")
+NOTE_DONE = re.compile(r"^((2 of 2 )?on |queued)")
+
+
+def ids_of(roles, which):
+    """Prover id to system name for range provers (which=1) or every prover of a system (which=None)."""
+    out = {}
+    for sy in SYSTEMS:
+        for role in (sy[which],) if which else sy[1:]:
+            for s in roles.get(role, []):
+                out.setdefault(s.partition(":")[0], sy[0])
+    return out
+
+
+def best_legs(db, roles, lo, hi):
+    """Best real range proof per range and system among ranges ending in [lo, hi]."""
+    ids = ids_of(roles, 1)
+    out = {}
+    for a in db.execute(f"""SELECT * FROM aggregate WHERE is_mock=0 AND prover_id IN ({",".join("?" * len(ids))})
+            AND range_to BETWEEN ? AND ? ORDER BY id DESC""", (*ids, lo, hi)):
+        legs = out.setdefault((a["range_from"], a["range_to"]), {})
+        cur = legs.get(ids[a["prover_id"]])
+        if not cur or mb.RANK.get(a["status"], 9) < mb.RANK.get(cur["status"], 9):
+            legs[ids[a["prover_id"]]] = a
+    return out
+
+
+def settlements(db, lo, hi):
+    out = {}
+    for s in db.execute("""SELECT * FROM settlement WHERE terminal_number BETWEEN ? AND ? AND coalesce(proof_system,'')<>'mock'
+            ORDER BY chain_id DESC, anvil_time""", (lo, hi)):
+        out.setdefault((s["anchor_number"] + 1, s["terminal_number"]), []).append(s)
+    return out
+
+
+def leg(a, full=False):
+    r = mb.range_proof(a)
+    out = {"state": r["state"], "ms": r["ms"], "at": r["at"], "check": r["check"], "reason": r.get("reason"), "attempt": a["attempt"]}
+    if full:
+        sr = json.loads(a["stage_real"] or "{}")
+        wrap = sr.get("wrap") or {}
+        stages = {("block" if k == "leaf" else k): v for k, v in (r["steps"] or {}).items()} or None  # older events' name
+        out.update(stages=stages, size=r["size"], gpu=wrap.get("gpu"), tool=wrap.get("tool"), wrapper=a["wrapper"],
+                   steps=a["steps_total"], witness_bytes=a["witness_bytes"], calldata_bytes=a["calldata_bytes"],
+                   check_detail=a["publics_detail"], verified=a["verification_status"], prover=a["prover_id"])
+    return out
+
+
+def line(key, legs, sett, last_ts, now, active, explorers, full=False):
+    """One range: legs by system, settlement, state and the two delays after its last block."""
+    first, last = key
+    out = {"first": first, "last": last, "blocks": last - first + 1, "last_ts": last_ts}
+    row = {}
+    for name, role, _ in SYSTEMS:
+        a = legs.get(name)
+        if a:
+            row[role] = dict(mb.range_proof(a))
+            out[name] = leg(a, full)
+        elif active.get(name, 0) >= first - 200 and not sett:
+            row[role] = {"state": "pending"}
+            out[name] = {"state": "pending"}
+        else:
+            row[role] = {"state": "none"}
+            out[name] = None
+    stale = last_ts is not None and now - last_ts > mb.STALE_S
+    for name, role, _ in SYSTEMS:
+        if out[name] and out[name]["state"] == "pending" and stale and not sett:
+            out[name] = dict(out[name], state="none", reason="not finished")
+            row[role] = {"state": "none"}
+    st = mb.settle_state(row, {"settlements": [mb.settlement(s) for s in sett]}, explorers)
+    note = next((row[r]["note"] for _, r, _ in SYSTEMS if row[r].get("note") and not NOTE_DONE.match(row[r]["note"])), None)
+    out["note"] = note.replace("skipped: ", "not posted: ") if note else None
+    out["settlement"] = st if st["state"] != "none" or sett else None
+    states = [x["state"] for x in (out[n] for n, _, _ in SYSTEMS) if x]
+    if st["state"] == "proved":
+        out["state"] = "settled"
+    elif st["state"] == "failed" or "failed" in states:
+        out["state"] = "failed"
+    elif not states or all(s == "none" for s in states):
+        out["state"] = "abandoned"
+    elif "none" in states:
+        out["state"] = "failed"
+    elif all(s == "proved" for s in states):
+        out["state"] = "settling"
+    else:
+        out["state"] = "proving"
+    if stale and out["state"] in ("proving", "settling"):
+        out["state"] = "unsettled"
+    at = [x["at"] for x in (out[n] for n, _, _ in SYSTEMS) if x and x["state"] == "proved" and x["at"]]
+    out["proved_s"] = round(max(at) - last_ts, 1) if at and last_ts and len(at) == len(states) else None
+    seen = st["state"] == "proved" and st.get("status") != "reported"  # reported: not read on chain yet
+    out["settle_s"] = round(st["at"] - last_ts, 1) if seen and st.get("at") and last_ts else None
+    return out
+
+
+def actives(db, roles):
+    ids = ids_of(roles, 1)
+    out = {}
+    for pid, top in db.execute("SELECT prover_id, max(range_to) FROM aggregate WHERE is_mock=0 GROUP BY prover_id"):
+        if pid in ids:
+            out[ids[pid]] = max(out.get(ids[pid], 0), top or 0)
+    return out
+
+
+def stamps(db, numbers):
+    numbers = sorted(set(numbers))
+    out = {}
+    for i in range(0, len(numbers), 500):
+        part = numbers[i:i + 500]
+        out.update(db.execute(f"SELECT number, timestamp FROM block WHERE number IN ({','.join('?' * len(part))})", part).fetchall())
+    return out
+
+
+def gap_reason(db, lo, hi):
+    r = db.execute("SELECT reason FROM skipped_span WHERE last_block>=? AND first_block<=? ORDER BY at DESC LIMIT 1", (lo, hi)).fetchone()
+    return (r[0] or "jump to the head") if r else None
+
+
+def lines(db, before=None, limit=40, now=None, roles=mb.ROLES, explorers=None, head=None):
+    """Newest ranges ending below block `before`, with gap lines between them and the unranged blocks at the head."""
+    now = now or time.time()
+    ids = ids_of(roles, 1)
+    qm = ",".join("?" * len(ids))
+    keys = [tuple(r) for r in db.execute(f"""SELECT DISTINCT range_from, range_to FROM aggregate WHERE is_mock=0 AND prover_id IN ({qm})
+        AND status<>'abandoned' AND range_to<? ORDER BY range_to DESC, range_from DESC LIMIT ?""", (*ids, before or 1 << 62, limit))]
+    if not keys:
+        return {"items": [], "next_before": None}
+    lo, hi = min(k[1] for k in keys), max(k[1] for k in keys)
+    legs, sett, act = best_legs(db, roles, lo, hi), settlements(db, lo, hi), actives(db, roles)
+    ts = stamps(db, [k[1] for k in keys])
+    items, prev, newer = [], before or hi + 1, db.execute("""SELECT 1 FROM settlement WHERE terminal_number>? AND status='confirmed'
+        AND coalesce(proof_system,'')<>'mock' LIMIT 1""", (hi,)).fetchone() is not None
+    if not before and head and head > hi:
+        items.append({"kind": "head", "first": hi + 1, "last": head, "blocks": head - hi})
+    for k in keys:
+        ln = line(k, legs.get(k, {}), sett.get(k, []), ts.get(k[1]), now, act, explorers or {})
+        if ln["state"] == "abandoned":  # its blocks show as a gap line
+            continue
+        if ln["state"] in ("proving", "settling") and newer:  # a later range settled: this one never will
+            ln["state"] = "unsettled"
+        newer = newer or ln["state"] == "settled"
+        why(db, k, legs.get(k, {}), ln)
+        if ln["state"] in ("proving", "settling"):
+            got = dict(db.execute(f"""SELECT prover_id, count(DISTINCT block_number) FROM proof WHERE is_mock=0
+                AND block_number BETWEEN ? AND ? GROUP BY prover_id""", k).fetchall())
+            every = ids_of(roles, None)
+            ln["progress"] = {n: max([v for p, v in got.items() if every.get(p) == n] or [0]) for n, _, _ in SYSTEMS}
+        if prev > k[1] + 1:
+            items.append({"kind": "gap", "first": k[1] + 1, "last": prev - 1, "blocks": prev - k[1] - 1,
+                          "reason": gap_reason(db, k[1] + 1, prev - 1)})
+        items.append(ln)
+        prev = min(prev, k[0])
+    low = min(k[0] for k in keys)
+    more = db.execute(f"SELECT 1 FROM aggregate WHERE is_mock=0 AND prover_id IN ({qm}) AND status<>'abandoned' AND range_to<? LIMIT 1",
+                      (*ids, low)).fetchone()
+    return {"items": items, "next_before": low if more else None}
+
+
+def why(db, key, legs, ln):
+    """Failed legs carry the error of their range_failed incident."""
+    for name, a in legs.items():
+        if ln.get(name) and ln[name]["state"] == "failed":
+            r = db.execute("SELECT detail FROM incident WHERE key=?", ("range_failed:%s:%d-%d" % (a["prover_id"], *key),)).fetchone()
+            ln[name]["reason"] = (r[0] or "")[:300] if r else None
+
+
+def proofs_of(rows, ids, first, last):
+    """Distinct proofs behind the block rows of one range, each with the column it is drawn in."""
+    by = {}
+    for p in rows:
+        f, l = p["proof_first"] or p["block_number"], p["proof_last"] or p["block_number"]
+        k = (p["prover_id"], p["run"] or "", f, l)
+        d = by.get(k)
+        if not d:
+            d = by[k] = {"system": ids[p["prover_id"]], "prover": p["prover_id"], "first": f, "last": l, "blocks": l - f + 1,
+                         "ms": p["proof_prove_ms"] or p["proving_ms"], "size": p["proof_size_bytes"], "gpu": p["gpu"], "tool": p["tool"],
+                         "check": p["publics_check"], "verified": p["verification_status"], "at": p["proven_at"], "_steps": [],
+                         "covers": []}
+        d["covers"].append(p["block_number"])
+        d["_steps"].append(p["steps"])
+        d["at"] = max(d["at"] or 0, p["proven_at"] or 0) or None
+        c = p["publics_check"]
+        if c in WORST and (d["check"] not in WORST or WORST.index(c) < WORST.index(d["check"])):
+            d["check"] = c
+    out = []
+    for d in sorted(by.values(), key=lambda d: (d["system"], d["first"], d["blocks"])):
+        st = [s for s in d.pop("_steps") if s is not None]
+        d["steps"] = sum(st) if st else None
+        d["covers"].sort()
+        d["whole"] = d["first"] == first and d["last"] == last
+        out.append(d)
+    return out
+
+
+def detail(db, first, last, now=None, roles=mb.ROLES, explorers=None):
+    """One range: its line with full range proof facts, its blocks newest first and the proofs that cover them."""
+    now = now or time.time()
+    blocks = db.execute("SELECT * FROM block WHERE number BETWEEN ? AND ? ORDER BY number DESC", (first, last)).fetchall()
+    legs = best_legs(db, roles, last, last).get((first, last), {})
+    sett = settlements(db, last, last).get((first, last), [])
+    if not legs and not sett:
+        return None
+    ts = {b["number"]: b["timestamp"] for b in blocks}
+    ln = line((first, last), legs, sett, ts.get(last), now, actives(db, roles), explorers or {}, full=True)
+    why(db, (first, last), legs, ln)
+    ln["settlements"] = [dict(mb.settlement(s), l1_block=s["anvil_block"], contract=s["contract"]) for s in sett]
+    ids = ids_of(roles, None)
+    rows = db.execute(f"""SELECT p.* FROM proof p JOIN block b ON b.number=p.block_number AND b.hash=p.claimed_hash
+        WHERE p.block_number BETWEEN ? AND ? AND p.is_mock=0 AND p.prover_id IN ({",".join("?" * len(ids))})""",
+                      (first, last, *ids)).fetchall()
+    proofs = proofs_of(rows, ids, first, last)
+    failed = {r[0]: r[1] for r in db.execute("""SELECT block_from, detail FROM incident WHERE type='block_failed' AND status='open'
+        AND block_from BETWEEN ? AND ?""", (first, last))}
+    covered = ln["state"] in ("settled", "settling")
+    out = []
+    for b in blocks:
+        n = b["number"]
+        row = {"number": n, "timestamp": b["timestamp"], "gas_used": b["gas_used"], "tx_count": b["tx_count"], "hash": b["hash"]}
+        for name, _, _ in SYSTEMS:
+            mine = [i for i, p in enumerate(proofs) if p["system"] == name and n in p["covers"]]
+            multi = sorted((i for i in mine if proofs[i]["blocks"] > 1), key=lambda i: (proofs[i]["blocks"], -(proofs[i]["at"] or 0)))
+            single = [i for i in mine if proofs[i]["blocks"] == 1]
+            row[name] = multi[0] if multi else single[0] if single else None
+            if multi and single:
+                row["single"] = single[0]
+        has = any(row.get(k) is not None for k in ("zisk", "airbender", "single"))
+        if n in failed:
+            row["flag"] = "failed: " + (failed[n] or "")[:160]
+        elif not has and not covered and b["timestamp"] is not None and now - b["timestamp"] > mb.STALE_S:
+            row["flag"] = "no proof"
+        out.append(row)
+    for p in proofs:
+        del p["covers"]
+    return dict(ln, block_rows=out, proofs=proofs)
+
+
+def find(db, n, roles=mb.ROLES):
+    """The range that holds block n, settled or most advanced first."""
+    ids = ids_of(roles, 1)
+    r = db.execute(f"""SELECT range_from, range_to FROM aggregate WHERE is_mock=0 AND prover_id IN ({",".join("?" * len(ids))})
+        AND ? BETWEEN range_from AND range_to ORDER BY (status='done') DESC, (status='abandoned'), id DESC LIMIT 1""", (*ids, n)).fetchone()
+    return tuple(r) if r else None
+
+
+def series(db, window="1h", now=None, roles=mb.ROLES):
+    """Chart rows and totals for the window: one point per closed range, settled blocks per bucket."""
+    now = now or time.time()
+    span, bucket = WINDOWS.get(window, WINDOWS["1h"])
+    since = now - span
+    blocks = db.execute("SELECT number, timestamp FROM block WHERE timestamp>=? AND timestamp<=? ORDER BY number", (since, now)).fetchall()
+    if not blocks:
+        return {"window": window, "bucket_s": bucket, "since": since, "points": [], "coverage": [], "totals": {"ranges": 0, "two": 0, "failed": 0}}
+    lo, hi = blocks[0][0], blocks[-1][0]
+    ts = dict(blocks)
+    legs, sett, act = best_legs(db, roles, lo, hi + 64), settlements(db, lo, hi + 64), actives(db, roles)
+    points, done, tot = [], [], {"ranges": 0, "two": 0, "failed": 0}
+    for k in sorted(set(legs) | set(sett), key=lambda k: k[1]):
+        if k[1] not in ts:
+            continue
+        ln = line(k, legs.get(k, {}), sett.get(k, []), ts[k[1]], now, act, {})
+        if ln["state"] == "abandoned" or (ln["state"] in ("proving", "settling") and now - ts[k[1]] < GRACE_S):
+            continue
+        st = ln["settlement"] or {}
+        two = ln["state"] == "settled" and st.get("threshold") == 2 and (st.get("legs") or 0) >= 2
+        tot["ranges"] += 1
+        tot["two"] += int(two)
+        tot["failed"] += int(ln["state"] == "failed")
+        if ln["state"] == "settled":
+            done.append(k)
+            points.append([k[0], k[1], ts[k[1]], (ln["zisk"] or {}).get("ms"), (ln["airbender"] or {}).get("ms"),
+                           ln["proved_s"], ln["settle_s"], st.get("legs"), st.get("threshold"), st.get("gas")])
+    n0 = int(since // bucket)
+    cov = {}
+    done.sort(key=lambda k: k[1])
+    i = 0
+    for n, t in blocks:
+        if now - t < GRACE_S:
+            break
+        while i < len(done) and done[i][1] < n:
+            i += 1
+        c = cov.setdefault(int(t // bucket), [0, 0])
+        c[0] += 1
+        c[1] += int(i < len(done) and done[i][0] <= n)
+    gas = sorted(p[9] for p in points if p[9])
+    tot["gas_p50"] = gas[(len(gas) - 1) // 2] if gas else None
+    return {"window": window, "bucket_s": bucket, "since": since, "points": points, "totals": tot,
+            "coverage": [[b * bucket, *cov.get(b, [0, 0])] for b in range(n0, int(now // bucket) + 1)]}
+
+
+def incidents(db, now=None, horizon=86400, limit=30):
+    """Failures and jumps of the last day, newest first; older open incidents are only counted."""
+    now = now or time.time()
+    qm = ",".join("?" * len(FAILURES))
+    items = [{"kind": "failure", "type": r["type"], "prover": r["prover_id"], "first": r["block_from"], "last": r["block_to"],
+              "at": r["opened_at"], "open": r["status"] == "open", "detail": (r["detail"] or "")[:300]}
+             for r in db.execute(f"SELECT * FROM incident WHERE type IN ({qm}) AND opened_at>=? ORDER BY opened_at DESC LIMIT ?",
+                                 (*FAILURES, now - horizon, limit))]
+    items += [{"kind": "jump", "type": "jump", "prover": r["prover_id"], "first": r["first_block"], "last": r["last_block"],
+               "at": r["at"], "open": False, "detail": r["reason"] or "jump to the head"}
+              for r in db.execute("SELECT * FROM skipped_span WHERE at>=? ORDER BY at DESC LIMIT ?", (now - horizon, limit))]
+    behind = db.execute("SELECT count(*) FROM incident WHERE type='loop_behind' AND opened_at>=?", (now - horizon,)).fetchone()[0]
+    older = db.execute("SELECT count(*) FROM incident WHERE status='open' AND opened_at<?", (now - horizon,)).fetchone()[0]
+    items.sort(key=lambda i: i["at"] or 0, reverse=True)
+    return {"items": items[:limit], "failures": sum(1 for i in items if i["kind"] == "failure"),
+            "jumps": sum(1 for i in items if i["kind"] == "jump"), "behind": behind, "older_open": older, "horizon_s": horizon}

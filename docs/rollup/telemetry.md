@@ -7,7 +7,7 @@ The unified dashboard server (`tools/dashboard/node_dashboard.py`) serves Promet
 | File | Use |
 |---|---|
 | `tools/dashboard/prom_metrics.py` | Formatter and node metrics |
-| `tools/dashboard/proving_view.py`, `eez_view.py` | Proving, settlement and EEZ samples |
+| `tools/dashboard/proving_view.py`, `eez_view.py` | Proving, settlement and EEZ samples (the tracker is read every 30 s for them) |
 | `tools/dashboard/telemetry/alerts.yml` | Prometheus rule file |
 | `tools/dashboard/telemetry/grafana_z6m.json` | Grafana dashboard (rows: Node, Proving, Settlement, EEZ; data source is a variable) |
 

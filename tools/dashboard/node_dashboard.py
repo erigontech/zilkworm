@@ -692,7 +692,7 @@ def host_of(h):
 
 
 def load_views(cfg, feed, status):
-    """Extra pages: each --view module's view(cfg, feed, status) gives nav entries and get(path, qs) -> (body, ctype)."""
+    """Extra pages: each --view module's view(cfg, feed, status) gives nav entries and get(path, qs) -> (body, ctype) or (302, location)."""
     out = []
     for i, path in enumerate(cfg["views"]):
         spec = importlib.util.spec_from_file_location(f"dash_view_{i}", path)
@@ -742,6 +742,12 @@ def web(cfg, feed, status, every):
                 got = next((r for r in (v.get(u.path, qs) for v in views) if r), None)
                 if not got:
                     self.send_error(404)
+                    return
+                if isinstance(got[0], int):  # (status, location): a moved page
+                    self.send_response(got[0])
+                    self.send_header("Location", got[1])
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
                     return
                 body, ctype = got
             self.send_response(200)

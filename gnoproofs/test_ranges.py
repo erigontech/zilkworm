@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Unit tests for the range lines of the Proofs page: python3 -m unittest test_ranges."""
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import indexer  # noqa: E402
+import ranges  # noqa: E402
+import server  # noqa: E402
+
+NOW = 1_800_000_000.0
+H = lambda n: "0x%064x" % n
+Z, AB, ABB = "zilkworm-zisk", "zilkworm-airbender", "zilkworm-airbender-block"
+SEPOLIA = 11155111
+
+
+def mkdb(path=":memory:"):
+    db = sqlite3.connect(path)
+    db.row_factory = sqlite3.Row
+    db.executescript(indexer.SCHEMA)
+    for col in ("tool TEXT", "run TEXT DEFAULT ''", "proof_first INTEGER", "proof_last INTEGER", "proof_prove_ms INTEGER"):
+        db.execute("ALTER TABLE proof ADD COLUMN " + col)
+    db.execute("ALTER TABLE aggregate ADD COLUMN settle_note TEXT")
+    for c in ("chain TEXT", "chain_id INTEGER", "explorer_url TEXT"):
+        db.execute("ALTER TABLE settlement ADD COLUMN " + c)
+    return db
+
+
+def chain(db, lo, hi, step=5):
+    """Blocks lo..hi, hi produced 60 s before NOW."""
+    for n in range(lo, hi + 1):
+        db.execute("INSERT INTO block VALUES(?,?,?,?,?,?,?,?)", (n, H(n), H(n - 1), H(0), int(NOW) - 60 - step * (hi - n), 6_000_000, 30, 1.0))
+
+
+def proof(db, pr, first, last, ms, run="TP", size=412800, steps=1000, check="match"):
+    for n in range(first, last + 1):
+        db.execute("""INSERT INTO proof(prover_id,block_number,claimed_hash,is_mock,proving_ms,proof_prove_ms,proven_at,run,proof_first,
+            proof_last,proof_size_bytes,publics_check,verification_status,gpu,steps) VALUES(?,?,?,0,?,?,?,?,?,?,?,?,'unverified','0',?)""",
+                   (pr, n, H(n), ms // (last - first + 1), ms, NOW - 50, run, first, last, size, check, steps))
+
+
+def agg(db, pr, f, t, status, ms=None, tx=None, note=None, at=None):
+    db.execute("""INSERT INTO aggregate(prover_id,range_from,range_to,is_mock,status,total_ms,durations,stage_real,tx_hash,proven_at,
+        settle_note,attempt,steps_total) VALUES(?,?,?,0,?,?,?,?,?,?,?,1,?)""",
+               (pr, f, t, status, ms, json.dumps({"witness": 9000, "wrap": 100}) if ms else None,
+                json.dumps({"wrap": {"proofBytes": 520000, "gpu": 0}}), tx, at, note, 5000 if ms else None))
+
+
+def settle(db, f, t, tx, at, ps="2of2", chain_id=SEPOLIA, status="confirmed"):
+    db.execute("""INSERT INTO settlement(tx_hash,anchor_number,terminal_number,proof_system,status,terminal_check,chain,chain_id,
+        explorer_url,anvil_time,gas_used,anvil_block,contract) VALUES(?,?,?,?,?,'match',?,?,?,?,4625304,77,'0xc')""",
+               (tx, f - 1, t, ps, status, "Sepolia" if chain_id == SEPOLIA else "local", chain_id, "https://e/tx/" + tx, at))
+
+
+def last_ts(db, n):
+    return db.execute("SELECT timestamp FROM block WHERE number=?", (n,)).fetchone()[0]
+
+
+def today():
+    """Blocks 81..125: 91-100 and 101-110 settled 2 of 2, 111-120 proving, 121-125 at the head; one-pass Airbender plus single-block proofs."""
+    db = mkdb()
+    chain(db, 81, 125)
+    for f in (91, 101):
+        t = last_ts(db, f + 9)
+        proof(db, Z, f, f + 4, 16000)
+        proof(db, Z, f + 5, f + 9, 17000)
+        proof(db, AB, f, f + 9, 29000, "AB2", size=None, check="unavailable")
+        agg(db, Z, f, f + 9, "done", 52000, "0x%d" % f, "2 of 2 on Sepolia", t + 34)
+        agg(db, AB, f, f + 9, "done", 31000, "0x%d" % f, "2 of 2 on Sepolia", t + 30)
+        settle(db, f, f + 9, "0x%d" % f, t + 49)
+    proof(db, ABB, 106, 106, 3700, "SL2", size=644000, check="unavailable")
+    db.execute("INSERT INTO block_skip VALUES(?,?,?,?)", (ABB, 107, NOW - 60, "skipped: stale per-block job"))
+    agg(db, Z, 111, 120, "running")
+    proof(db, Z, 111, 115, 16000)
+    return db
+
+
+class Lines(unittest.TestCase):
+    def test_head_then_in_progress_then_settled(self):
+        r = ranges.lines(today(), now=NOW, head=125)
+        kinds = [(i.get("kind") or i["state"], i["first"], i["last"]) for i in r["items"]]
+        self.assertEqual(kinds, [("head", 121, 125), ("proving", 111, 120), ("settled", 101, 110), ("settled", 91, 100)])
+        live = r["items"][1]
+        self.assertEqual((live["zisk"]["state"], live["airbender"]["state"], live["progress"]), ("pending", "pending", {"zisk": 5, "airbender": 0}))
+        self.assertIsNone(r["next_before"])
+
+    def test_settled_line_has_both_legs_the_2_of_2_and_the_delays(self):
+        ln = ranges.lines(today(), now=NOW, head=125)["items"][2]
+        st = ln["settlement"]
+        self.assertEqual((ln["zisk"]["ms"], ln["airbender"]["ms"], st["legs"], st["threshold"], st["chain"], st["gas"], st["url"]),
+                         (52000, 31000, 2, 2, "Sepolia", 4625304, "https://e/tx/0x101"))
+        self.assertEqual((ln["proved_s"], ln["settle_s"]), (34.0, 49.0))
+
+    def test_reported_settlement_counts_as_settled_without_a_delay(self):
+        db = today()
+        db.execute("DELETE FROM settlement WHERE terminal_number=110")
+        ln = ranges.lines(db, now=NOW, head=125, explorers={"Sepolia": "https://e/tx/<hash>"})["items"][2]
+        self.assertEqual((ln["state"], ln["settlement"]["status"], ln["settlement"]["url"], ln["settle_s"]), ("settled", "reported", "https://e/tx/0x101", None))
+
+    def test_gap_between_ranges_is_one_line_with_the_jump_reason(self):
+        db = today()
+        chain(db, 126, 150)
+        agg(db, Z, 121, 130, "abandoned")
+        db.execute("INSERT INTO skipped_span VALUES(?,?,?,?,?,?)", (Z, "TP", 121, 128, NOW - 20, "proven lag 31 blocks exceeds 30"))
+        agg(db, Z, 131, 140, "running")
+        r = ranges.lines(db, now=NOW, head=141)["items"]
+        self.assertEqual([(i.get("kind") or i["state"], i["first"], i["last"]) for i in r[:4]],
+                         [("head", 141, 141), ("proving", 131, 140), ("gap", 121, 130), ("proving", 111, 120)])
+        self.assertEqual((r[2]["blocks"], r[2]["reason"]), (10, "proven lag 31 blocks exceeds 30"))
+
+    def test_proved_range_below_a_settled_one_is_not_settled_and_says_why(self):
+        db = today()
+        db.execute("DELETE FROM settlement WHERE terminal_number=100")
+        db.execute("UPDATE aggregate SET tx_hash=NULL, settle_note='skipped: gas price 0.3 gwei > cap 0.05 gwei' WHERE range_to=100")
+        ln = ranges.lines(db, now=NOW, head=125)["items"][3]
+        self.assertEqual((ln["state"], ln["zisk"]["state"], ln["settlement"]["state"], ln["note"]),
+                         ("unsettled", "proved", "pending", "not posted: gas price 0.3 gwei > cap 0.05 gwei"))
+
+    def test_failed_leg_carries_its_error_and_a_stale_range_is_not_live(self):
+        db = today()
+        db.execute("UPDATE aggregate SET status='failed' WHERE prover_id=? AND range_to=120", (Z,))
+        db.execute("INSERT INTO incident(key,type,prover_id,block_from,block_to,status,opened_at,detail) VALUES(?,?,?,?,?,?,?,?)",
+                   ("range_failed:%s:111-120" % Z, "range_failed", Z, 111, 120, "open", NOW - 30, "wrap failed, attempt 1: out of memory"))
+        ln = ranges.lines(db, now=NOW, head=125)["items"][1]
+        self.assertEqual((ln["state"], ln["zisk"]["state"], ln["zisk"]["reason"]), ("failed", "failed", "wrap failed, attempt 1: out of memory"))
+        db.execute("UPDATE aggregate SET status='running' WHERE range_to=120")
+        gone = ranges.lines(db, now=NOW + 3600, head=125)["items"][1]  # never finished: a gap, not a live line
+        self.assertEqual((gone["kind"], gone["first"], gone["last"]), ("gap", 111, 120))
+
+    def test_pages(self):
+        db = today()
+        a = ranges.lines(db, limit=2, now=NOW, head=125)
+        self.assertEqual(([i["first"] for i in a["items"] if not i.get("kind")], a["next_before"]), ([111, 101], 101))
+        b = ranges.lines(db, before=a["next_before"], limit=2, now=NOW, head=125)
+        self.assertEqual(([i["first"] for i in b["items"]], b["next_before"]), ([91], None))
+
+    def test_mock_ranges_are_left_out(self):
+        db = today()
+        db.execute("INSERT INTO aggregate(prover_id,range_from,range_to,is_mock,status) VALUES('zilkworm',200,203,1,'done')")
+        self.assertNotIn(200, [i["first"] for i in ranges.lines(db, now=NOW, head=125)["items"]])
+
+
+class Detail(unittest.TestCase):
+    def test_todays_shape_each_block_shows_the_proofs_that_cover_it(self):
+        d = ranges.detail(today(), 101, 110, now=NOW)
+        pr, by = d["proofs"], {b["number"]: b for b in d["block_rows"]}
+        self.assertEqual([b["number"] for b in d["block_rows"]], list(range(110, 100, -1)))
+        z, a = pr[by[103]["zisk"]], pr[by[103]["airbender"]]
+        self.assertEqual((z["system"], z["first"], z["last"], z["ms"], z["size"], z["steps"], z["check"], z["whole"]),
+                         ("zisk", 101, 105, 16000, 412800, 5000, "match", False))
+        self.assertEqual((a["system"], a["first"], a["last"], a["ms"], a["whole"]), ("airbender", 101, 110, 29000, True))
+        self.assertEqual(pr[by[108]["zisk"]]["first"], 106)
+        self.assertEqual((pr[by[106]["single"]]["prover"], pr[by[106]["single"]]["ms"]), (ABB, 3700))
+        self.assertNotIn("single", by[107])  # the optional proof that was not made is simply absent
+        self.assertFalse(any("flag" in b for b in d["block_rows"]))
+        self.assertNotIn("skipped", json.dumps(d))
+
+    def test_range_facts_and_settlements(self):
+        d = ranges.detail(today(), 101, 110, now=NOW)
+        self.assertEqual((d["state"], d["zisk"]["stages"], d["zisk"]["size"], d["zisk"]["gpu"], d["zisk"]["steps"], d["zisk"]["prover"]),
+                         ("settled", {"witness": 9000, "wrap": 100}, 520000, 0, 5000, Z))
+        self.assertEqual([(s["chain"], s["legs"], s["threshold"], s["l1_block"], s["tx"]) for s in d["settlements"]], [("Sepolia", 2, 2, 77, "0x101")])
+        self.assertIsNone(ranges.detail(today(), 300, 309, now=NOW))
+
+    def test_batch_shape_two_airbender_proofs_of_five_blocks_and_no_single_column(self):
+        db = today()
+        db.execute("DELETE FROM proof WHERE prover_id IN (?,?)", (AB, ABB))
+        proof(db, AB, 101, 105, 9000, "AB3")
+        proof(db, AB, 106, 110, 9500, "AB3")
+        d = ranges.detail(db, 101, 110, now=NOW)
+        pr, by = d["proofs"], {b["number"]: b for b in d["block_rows"]}
+        self.assertEqual([(pr[by[n]["airbender"]]["first"], pr[by[n]["airbender"]]["last"]) for n in (101, 105, 106, 110)],
+                         [(101, 105), (101, 105), (106, 110), (106, 110)])
+        self.assertFalse(any("single" in b for b in d["block_rows"]))
+
+    def test_only_an_uncovered_or_failed_block_is_flagged(self):
+        db = today()
+        live = {b["number"]: b for b in ranges.detail(db, 111, 120, now=NOW)["block_rows"]}
+        self.assertNotIn("flag", live[118])  # young and pending: not a warning
+        db.execute("INSERT INTO incident(key,type,prover_id,block_from,block_to,status,opened_at,detail) VALUES('k','block_failed',?,117,117,'open',?,?)",
+                   (Z, NOW, "attempt 2: executor exit 1"))
+        old = {b["number"]: b for b in ranges.detail(db, 111, 120, now=NOW + 3600)["block_rows"]}
+        self.assertEqual((old[118]["flag"], old[117]["flag"], "flag" in old[113]), ("no proof", "failed: attempt 2: executor exit 1", False))
+
+    def test_find_the_range_of_a_block(self):
+        db = today()
+        agg(db, Z, 101, 104, "abandoned")
+        self.assertEqual((ranges.find(db, 103), ranges.find(db, 119), ranges.find(db, 500)), ((101, 110), (111, 120), None))
+
+
+class Series(unittest.TestCase):
+    def test_points_totals_and_coverage(self):
+        db = today()
+        s = ranges.series(db, "1h", now=NOW)
+        self.assertEqual((s["bucket_s"], s["totals"]), (300, {"ranges": 2, "two": 2, "failed": 0, "gas_p50": 4625304}))
+        self.assertEqual(s["points"][-1], [101, 110, last_ts(db, 110), 52000, 31000, 34.0, 49.0, 2, 2, 4625304])
+        made, settled = sum(c[1] for c in s["coverage"]), sum(c[2] for c in s["coverage"])
+        self.assertEqual((made, settled), (21, 11))  # blocks 81..101 are past the grace period, 91..101 in a settled range
+        s = ranges.series(db, "1h", now=NOW + 600)
+        self.assertEqual((s["totals"]["ranges"], s["totals"]["two"], sum(c[1] for c in s["coverage"]), sum(c[2] for c in s["coverage"])), (3, 2, 45, 20))
+
+    def test_local_only_settlement_and_unknown_window(self):
+        db = today()
+        db.execute("UPDATE settlement SET chain_id=31337, chain='local', proof_system='zisk-pilfflonk' WHERE terminal_number=100")
+        db.execute("UPDATE aggregate SET settle_note=NULL WHERE range_to=100")
+        s = ranges.series(db, "bogus", now=NOW)
+        self.assertEqual((s["window"], s["totals"]["ranges"], s["totals"]["two"]), ("bogus", 2, 1))
+
+
+class Incidents(unittest.TestCase):
+    def test_last_day_only_failures_and_jumps_older_ones_counted(self):
+        db = today()
+        ins = "INSERT INTO incident(key,type,prover_id,block_from,block_to,status,opened_at,detail) VALUES(?,?,?,?,?,?,?,?)"
+        db.execute(ins, ("a", "range_failed", Z, 111, 120, "resolved", NOW - 600, "wrap failed"))
+        db.execute(ins, ("b", "missed_blocks", ABB, 107, 107, "open", NOW - 500, "1 block(s) without a proof"))
+        db.execute(ins, ("c", "range_failed", Z, 1, 10, "open", NOW - 3 * 86400, "old"))
+        db.execute(ins, ("d", "loop_behind", Z, 100, None, "resolved", NOW - 400, "lag"))
+        db.execute("INSERT INTO skipped_span VALUES(?,?,?,?,?,?)", (Z, "TP", 121, 128, NOW - 200, "restart"))
+        i = ranges.incidents(db, NOW)
+        self.assertEqual([(x["type"], x["first"], x["last"], x["detail"]) for x in i["items"]], [("jump", 121, 128, "restart"), ("range_failed", 111, 120, "wrap failed")])
+        self.assertEqual((i["failures"], i["jumps"], i["behind"], i["older_open"]), (1, 1, 1, 1))
+
+
+class Api(unittest.TestCase):
+    def test_ranges_endpoint(self):
+        class Ix:
+            state = {"erigon_head": 125, "erigon_head_ts": NOW - 60, "loop_status": {"state": "proving", "provenHead": 115, "settledTerminal": 110,
+                     "publicSettle": {"chain": "sepolia", "state": "idle", "posted": 2, "nonce": 7, "balanceWei": 1}}}
+            chain_id = 100
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "t.sqlite")
+            src = today()
+            src.commit()
+            dst = sqlite3.connect(path)
+            src.backup(dst)
+            dst.close()
+            api = server.Api({"db": path, "settlement_chains": [{"name": "Sepolia", "explorer_tx": "https://e/tx/<hash>"}]}, Ix())
+            d = api.ranges({"window": "1h"})
+            self.assertEqual((d["head"], d["proved_through"], d["settled_through"], d["last_settlement"]["last"], d["last_settlement"]["legs"]), (125, 115, 110, 110, 2))
+            self.assertEqual((d["loop"]["posting"], d["series"]["window"], d["incidents"]["failures"]), ({"chain": "sepolia", "chainId": None, "contract": None,
+                             "contractUrl": None, "state": "idle", "reason": None, "queued": None, "posted": 2, "skipped": None, "failed": None}, "1h", 0))
+            older = api.ranges({"before": str(d["items"][1]["first"]), "limit": "5"})
+            self.assertEqual(([i["first"] for i in older["items"]], "loop" in older, "series" in older), ([101, 91], False, False))
+            self.assertRaises(ValueError, api.ranges, {"window": "7d"})
+            self.assertEqual((api.range(101, 110)["first"], api.range_of(118)["first"], api.range_of(999)), (101, 111, None))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -111,6 +111,16 @@ long-polls the job and reads its result. It checks the 6,752-byte proof and the 
 `resident_ms` (post to result) with the server's stage timers (`queue_ms`, `gpuLock_ms`, `start_ms`, `prove_ms`, `wrap_ms`, `export_ms`).
 Each Finalize logs `input_bytes`, `emu_steps`, `emu_ms` to stderr.
 
+With `--events-file PATH` (or `EEZ_PROVER_EVENTS_FILE`) the server also appends one JSON object per line for the dashboard's tracker (`gnoproofs/README.md`, "EEZ batch records"). Past `--events-max-bytes` (8 MiB) the file moves to `PATH.1`, so at most two files exist.
+
+| `event` | Fields |
+|---|---|
+| `start` | `listen`, `backend`, `producer`, `rollupId`, `l1ChainId`, `registry`, `proofSystems[]` (`name`, `address`, `programKey`) |
+| `proof` | `leg` (`zisk` or `airbender`), `from`, `to`, `p`, `ms`, `postMs`, `proofBytes`, `job`, the prove server's stage times as `<stage>Ms`, `gpu` |
+| `finalize` | `ok`; on success `from`, `to`, `p`, `terminalHash`, `proofSystem`, `inputBytes`, `emuSteps`, `emuMs`, `ms`; on a producer failure `code`, `error` |
+
+Every line starts with a UTC `ts`.
+
 `airbender` posts the EEZ1 envelope (the `.zin` without its ZisK frame) to `POST /v1/program?prover=airbender` and checks
 the 256-byte public values against the EEZ frame, `publicInput` against their `keccak256`, the program key, and that the
 calldata fits the Composer's 65,280-byte SNARK cap (a real proof is 64,726 bytes). `zisk-airbender` is the 2 of 2 server:

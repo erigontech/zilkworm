@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Unit tests for the proving view and the dashboard's view hook: python3 -m unittest test_proving_view."""
-import json, os, socket, sys, threading, time, unittest, urllib.error, urllib.request
+"""Unit tests for the Proofs and EEZ views and the dashboard's view hook: python3 -m unittest test_proving_view."""
+import json, os, re, socket, sys, threading, time, unittest, urllib.error, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import eez_view as ev  # noqa: E402
 import node_dashboard as nd  # noqa: E402
 import proving_view as pv  # noqa: E402
 
@@ -39,97 +40,96 @@ def data():
                          contracts=[dict(address="0xc", label="multi-block guest")]))
 
 
-class Model(unittest.TestCase):
-    def test_per_block_feed_shares_its_range_provers_slot(self):
-        d = data()
-        d["series"]["provers"]["zilkworm-airbender-block"] = [row(205, share=3900), row(207, share=4000)]
-        d["provers"]["items"][1]["prover"]["aggregates"] = True
-        d["provers"]["items"].append(dict(prover=dict(id="zilkworm-airbender-block", name="Zilkworm on Airbender, block proofs",
-                                                      aggregates=False), tools=[dict(gpu="1")]))
-        m = pv.model(d, 230, NOW, "7d")
-        slots = {p["id"]: p["slot"] for p in m["provers"]}
-        self.assertEqual(slots["zilkworm-airbender-block"], slots["zilkworm-airbender"])
-        self.assertNotEqual(slots["zilkworm-zisk"], slots["zilkworm-airbender"])
-        b = next(p for p in m["provers"] if p["id"] == "zilkworm-airbender-block")
-        self.assertEqual((b["name"], b["proofs"], b["aggregates"]), ("Airbender, block proofs", 2, False))
-        self.assertEqual(m["latest"]["block"], 207)
+LINE = dict(first=101, last=110, state="settled", zisk=dict(state="proved", ms=52000), airbender=dict(state="proved", ms=31000))
 
-    def test_hero_and_state(self):
-        m = pv.model(data(), 1103, NOW, "7d")
-        self.assertEqual(m["latest"]["block"], 201)  # highest block any real prover proved
-        self.assertEqual(m["lag"], 1103 - 201)
-        self.assertEqual(m["state"]["label"], "Falling behind")
-        self.assertEqual(pv.model(data(), 230, NOW)["state"]["label"], "Keeping up")
-        self.assertEqual(pv.model(data(), 230, NOW + 3600)["state"]["label"], "Idle")
 
-    def test_multi_block_and_window(self):
-        m = pv.model(data(), 230, NOW, "7d")
-        z = next(p for p in m["provers"] if p["id"] == "zilkworm-zisk")
-        self.assertEqual(z["name"], "ZisK")
-        self.assertEqual(z["card"], "2 × RTX PRO 5000 Blackwell")
-        self.assertEqual((z["proofs"], z["blocks"], z["multi"], z["max_span"]), (2, 3, 1, 2))
-        self.assertIn([102, 103, 4000, 8000, NOW - 100, "match"], z["spans"])
-        self.assertEqual(m["provers"][0]["id"], "zilkworm-zisk")  # aggregating provers first: colour follows the entity
-        self.assertEqual(pv.model(data(), 230, NOW, "all")["totals"]["proofs"], 5)
+def ranges(**kw):
+    """A tracker /api/ranges first page."""
+    d = dict(items=[LINE], next_before=None, now=NOW, head=125, proved_through=115, settled_through=110,
+             loop=dict(state="proving", behind=False, settleHalted=False, posting=dict(chain="sepolia", state="idle")),
+             last_settlement=dict(chain="Sepolia", legs=2, threshold=2, at=NOW - 40, first=101, last=110))
+    d.update(kw)
+    return d
 
-    def test_mock_kept_apart(self):
-        m = pv.model(data(), 230, NOW)
-        self.assertNotIn("zilkworm", [p["id"] for p in m["provers"]])
-        self.assertEqual(m["mock_loops"][0]["blocks"], 2)
-        self.assertEqual(m["totals"]["mock_blocks"], 2)
-        self.assertTrue(m["incidents"][0]["mock"])
 
-    def test_ranges_and_settlement(self):
-        m = pv.model(data(), 230, NOW, "7d")
-        real = [r for r in m["ranges"] if not r["mock"]]
-        self.assertEqual(len(real), 1)  # the 40-day-old range is outside the window
-        self.assertEqual((real[0]["proofs"], real[0]["multi"], real[0]["prove_ms"]), (2, 1, 16000))
-        self.assertEqual(real[0]["public"][0]["chain"], "Sepolia")
-        mock = next(r for r in m["ranges"] if r["mock"])
-        self.assertIsNone(mock["prove_ms"])
-        self.assertEqual((m["settled"]["first"], m["settled"]["last"], m["settled"]["contract"]), (101, 103, "multi-block guest"))
+class Health(unittest.TestCase):
+    def test_proving_and_settling(self):
+        self.assertEqual(pv.health(ranges(), 125, NOW), dict(kind="good", label="Proving and settling 2 of 2 on Sepolia", why=""))
 
-    def test_two_legs_of_one_range_are_one_row(self):
-        d = data()
-        d["series"]["provers"]["zilkworm-airbender"] += [row(n, share=3000, first=120, last=121, total=6000) for n in (120, 121)]
-        d["series"]["provers"]["zilkworm-zisk"] += [row(n, share=4000, first=120, last=121, total=8000) for n in (120, 121)]
-        for pid, ms in (("zilkworm-airbender", 31700), ("zilkworm-zisk", 52000)):
-            d["aggregates"]["items"].insert(0, dict(prover_id=pid, range_from=120, range_to=121, is_mock=0, status="done",
-                                                    proven_at=NOW - 20, spans=[[120, 121]], tx_hash="0x2of2", total_ms=ms))
-        d["settlements"]["items"].append(dict(chain="anvil", chain_id=31337, anchor_number=119, terminal_number=121, anvil_time=NOW - 19,
-                                              tx_hash="0x2of2", proof_system="2of2"))
-        rs = [r for r in pv.model(d, 230, NOW, "7d")["ranges"] if r["first"] == 120]
-        self.assertEqual(len(rs), 1)
-        self.assertEqual((rs[0]["prover"], rs[0]["threshold"], rs[0]["prove_ms"]), ("zilkworm-zisk", 2, 8000))
-        self.assertEqual([(x["prover"], x["total_ms"]) for x in rs[0]["legs"]],
-                         [("zilkworm-zisk", 52000), ("zilkworm-airbender", 31700)])
-        one = next(r for r in pv.model(data(), 230, NOW, "7d")["ranges"] if r["first"] == 101)
-        self.assertEqual((len(one["legs"]), one["threshold"]), (1, None))
+    def test_behind_skipped_halted_stopped_idle(self):
+        d = ranges()
+        d["loop"]["behind"], d["loop"]["behindReason"] = True, "proven lag growing"
+        self.assertEqual(pv.health(d, 125, NOW), dict(kind="warning", label="Falling behind", why="proven lag growing"))
+        self.assertEqual(pv.health(ranges(), 125, NOW + 400)["label"], "Falling behind")
+        self.assertEqual(pv.health(ranges(), 125, NOW + 3600), dict(kind="critical", label="Not settling", why="last settlement 60 min ago"))
+        d = ranges()
+        d["loop"]["posting"] = dict(state="gas_price", reason="gas price 0.3 gwei > cap 0.05 gwei")
+        self.assertEqual(pv.health(d, 125, NOW), dict(kind="warning", label="Posting skipped", why="gas price 0.3 gwei > cap 0.05 gwei"))
+        d["loop"]["posting"] = dict(state="low_balance", reason="balance below the floor")
+        self.assertEqual(pv.health(d, 125, NOW)["kind"], "critical")
+        d = ranges()
+        d["loop"].update(settleHalted=True, settleHaltReason="anchor replaced")
+        self.assertEqual(pv.health(d, 125, NOW), dict(kind="critical", label="Settlement halted", why="anchor replaced"))
+        self.assertEqual(pv.health(ranges(loop={}, last_settlement=None), 125, NOW)["kind"], "idle")
 
-    def test_public_settle_strip_and_skipped_ranges(self):
-        d = data()
-        self.assertIsNone(pv.model(d, 230, NOW)["public_settle"])
-        d["summary"]["loop"] = dict(mode="test", publicSettle=dict(
-            chain="sepolia", chainId=11155111, contract="0x" + "ab" * 20, contractUrl="https://e/address/0xab",
-            deployReason="proven lag 31 blocks exceeds 30", deploys=3, posted=7, skipped=1, state="gas_price",
-            reason="gas price 0.06 gwei > cap 0.05 gwei", gasPriceWei=6 * 10 ** 7, maxFeeWei=5 * 10 ** 7,
-            balanceWei=9 * 10 ** 18, minBalanceWei=2 * 10 ** 18))
-        d["aggregates"]["items"].insert(0, dict(prover_id="zilkworm-zisk", range_from=130, range_to=139, is_mock=0, status="done",
-                                                proven_at=NOW - 10, spans=[[130, 139]], settle_note="skipped: gas price 0.06 gwei > cap 0.05 gwei"))
-        m = pv.model(d, 230, NOW, "7d")
-        ps = m["public_settle"]
-        self.assertEqual((ps["chain"], ps["state"], ps["gas_price_gwei"], ps["cap_gwei"], ps["balance_eth"], ps["floor_eth"]),
-                         ("Sepolia", "gas_price", 0.06, 0.05, 9.0, 2.0))
-        self.assertEqual((ps["deploys"], ps["deploy_reason"], ps["contract_url"]), (3, "proven lag 31 blocks exceeds 30", "https://e/address/0xab"))
-        r = next(r for r in m["ranges"] if r["first"] == 130)
-        self.assertEqual(r["settle_note"], "skipped: gas price 0.06 gwei > cap 0.05 gwei")
 
-    def test_lists(self):
-        b = pv.block_rows(data(), 102, 103)
-        self.assertEqual([(x["block"], x["first"], x["last"]) for x in b], [(102, 102, 103), (103, 102, 103)])
-        p = pv.proof_list(data(), "zilkworm-zisk")
-        self.assertEqual(p["total"], 3)
-        self.assertEqual(pv.proof_list(data(), None, 0, 2)["total"], 7)
+class Metrics(unittest.TestCase):
+    def test_prover_tops_skip_mock_and_honour_the_window(self):
+        t = pv.prover_tops(data(), NOW - 86400)
+        self.assertEqual(sorted(t), ["zilkworm-airbender", "zilkworm-zisk"])
+        self.assertEqual((t["zilkworm-zisk"], t["zilkworm-airbender"]), ((NOW - 100, 103), (NOW - 100, 201)))
+        self.assertEqual(pv.prover_tops(data(), NOW)["zilkworm-zisk"], (NOW - 100, None))
+
+
+class Proxy(unittest.TestCase):
+    def view(self, answers):
+        asked = []
+
+        def fetch(base, path, timeout=20):
+            asked.append(path)
+            got = answers.get(path.split("?")[0])
+            if isinstance(got, Exception):
+                raise got
+            return json.loads(json.dumps(got))
+
+        class Feed:
+            lock, rows, version = threading.Lock(), {1: dict(block=126)}, "v1"
+        return pv.View(dict(network="gnosis"), Feed(), pv.Tracker("http://t", fetch, start=False)), asked
+
+    def get(self, v, path, **qs):
+        body, ctype = v.get(path, qs)
+        self.assertEqual(ctype, "application/json")
+        return json.loads(body)
+
+    def test_proofs_api_passes_the_query_and_adds_health_and_the_node_head(self):
+        v, asked = self.view({"/api/ranges": ranges()})
+        d = self.get(v, "/api/proofs", window="6h", limit="900", before="x", junk="1")
+        self.assertEqual(asked, ["/api/ranges?limit=200&before=1&window=6h"])
+        self.assertEqual((d["source"], d["node_head"], d["network"], d["version"], d["health"]["kind"], d["items"][0]["first"]),
+                         (dict(ok=True, error=None), 126, "gnosis", "v1", "good", 101))
+        self.get(v, "/api/proofs", window="7d")
+        self.assertEqual(asked[-1], "/api/ranges?limit=40")
+
+    def test_viewers_share_one_tracker_answer(self):
+        v, asked = self.view({"/api/ranges": ranges()})
+        self.get(v, "/api/proofs")
+        self.get(v, "/api/proofs")
+        self.assertEqual(len(asked), 1)
+
+    def test_tracker_down_says_so(self):
+        v, _ = self.view({"/api/ranges": OSError("refused")})
+        d = self.get(v, "/api/proofs")
+        self.assertEqual((d["source"], d["node_head"], "health" in d), (dict(ok=False, error="OSError"), 126, False))
+
+    def test_range_and_block_lookups(self):
+        v, asked = self.view({"/api/ranges/101-110": dict(LINE, block_rows=[]), "/api/ranges/block/105": dict(LINE, block_rows=[]),
+                              "/api/ranges/block/9": urllib.error.HTTPError("u", 404, "nf", {}, None)})
+        self.assertEqual(self.get(v, "/api/proofs/range/101-110")["first"], 101)
+        self.assertEqual(self.get(v, "/api/proofs/block/105")["last"], 110)
+        self.assertEqual(self.get(v, "/api/proofs/block/9"), dict(missing=True, error="http 404", network="gnosis", version="v1"))
+        self.assertEqual(asked, ["/api/ranges/101-110", "/api/ranges/block/105", "/api/ranges/block/9"])
+        self.assertIsNone(v.get("/api/proofs/range/1-x", {}))
+        self.assertIsNone(v.get("/api/proving", {}))
 
 
 def free_port():
@@ -145,7 +145,7 @@ class Routes(unittest.TestCase):
         here = os.path.dirname(os.path.abspath(__file__))
         cfg = dict(network="gnosis", bind="127.0.0.1", port=cls.port, node_log=os.path.join(here, "no-such.log"), node_container=None,
                    logs={}, containers=[], units=[], allowed_hosts={"127.0.0.1", "dash-host"}, disks={}, build_tag_file=None,
-                   views=[os.path.join(here, "proving_view.py")], view_opts={"tracker": "http://127.0.0.1:1"})
+                   views=[os.path.join(here, "proving_view.py"), os.path.join(here, "eez_view.py")], view_opts={"tracker": "http://127.0.0.1:1"})
         cls.cfg = cfg
         feed, status = nd.Feed(cfg["node_log"]), nd.Status(cfg, usage=False)
         threading.Thread(target=nd.web, args=(cfg, feed, status, 60), daemon=True).start()
@@ -157,61 +157,101 @@ class Routes(unittest.TestCase):
                 time.sleep(.1)
 
     def get(self, path, host=None):
+        class NoFollow(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a):
+                return None
+        op = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoFollow)
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", headers={"Host": host} if host else {})
         try:
-            with pv.NO_PROXY.open(req, timeout=5) as r:
+            with op.open(req, timeout=5) as r:
                 return r.status, r.read()
         except urllib.error.HTTPError as e:
-            return e.code, b""
+            return e.code, (e.headers.get("Location") or "").encode()
 
     def test_pages(self):
-        for p in ("/", "/proving", "/proving/", "/proving/proofs", "/proving/block/123", "/blocks", "/settlement"):
+        for p in ("/", "/proofs", "/proofs/", "/eez"):
             code, body = self.get(p)
             self.assertEqual(code, 200, p)
             self.assertIn(b"<!doctype html>", body)
-        self.assertEqual(self.get("/proving", "dash-host")[0], 200)
-        self.assertEqual(self.get("/proving", "elsewhere")[0], 403)
+        self.assertEqual(self.get("/proofs", "dash-host")[0], 200)
+        self.assertEqual(self.get("/proofs", "elsewhere")[0], 403)
+        self.assertEqual(self.get("/proofsx")[0], 404)
+
+    def test_old_pages_redirect_to_proofs(self):
+        for p in ("/proving", "/proving/", "/proving/proofs", "/blocks", "/settlement"):
+            self.assertEqual(self.get(p), (302, b"/proofs"), p)
+        self.assertEqual(self.get("/proving/block/123"), (302, b"/proofs?block=123"))
         self.assertEqual(self.get("/proving/block/abc")[0], 404)
-        self.assertEqual(self.get("/provingx")[0], 404)
+        self.assertEqual(self.get("/settlement", "elsewhere")[0], 403)
 
     def test_nav_and_api(self):
         code, body = self.get("/api?n=20")
-        self.assertEqual([n["href"] for n in json.loads(body)["nav"]], ["/blocks", "/proving", "/settlement"])
-        code, body = self.get("/api/proving/membership?filter=bogus")
-        self.assertEqual((code, json.loads(body)["items"], json.loads(body)["error"] is not None), (200, [], True))
-        code, body = self.get("/api/proving")
+        self.assertEqual([(n["href"], n["label"]) for n in json.loads(body)["nav"]], [("/proofs", "Proofs"), ("/eez", "EEZ")])
+        code, body = self.get("/api/proofs?window=1h")
         d = json.loads(body)
         self.assertEqual((code, d["source"]["ok"], d["network"]), (200, False, "gnosis"))  # tracker down: says so, no crash
-        self.assertEqual(self.get("/api/proving/nope")[0], 404)
+        self.assertEqual(self.get("/api/proofs/nope")[0], 404)
+        self.assertEqual(self.get("/api/proving")[0], 404)
+        code, body = self.get("/api/eez")
+        self.assertEqual((code, json.loads(body)["source"]["ok"]), (200, False))
 
 
-class Blocks(unittest.TestCase):
-    def test_node_blocks_above_the_tracker_are_pending(self):
-        raw = dict(items=[dict(number=100, state="settled"), dict(number=99, state="settled")], ranges={"90-99": {}}, head=101, next_before=99)
-        m = pv.membership(raw, 104)
-        self.assertEqual([(r["number"], r["state"], r.get("unindexed")) for r in m["items"][:3]], [(104, "pending", True), (103, "pending", True), (102, "pending", True)])
-        self.assertEqual((len(m["items"]), m["next_before"]), (5, 99))
-        self.assertEqual(len(pv.membership(raw, 104, before=100)["items"]), 2)  # older pages: tracker rows only
-        self.assertEqual(len(pv.membership(raw, 100)["items"]), 2)
-        self.assertEqual(pv.membership(raw, 10 ** 6)["items"][0]["number"], 10 ** 6)
-        self.assertEqual(len(pv.membership(raw, 10 ** 6)["items"]), pv.HEAD_ROWS + 2)
+class Pages(unittest.TestCase):
+    """What the pages must and must not say."""
 
-    def test_settlement_rows_carry_both_range_proofs(self):
-        d = dict(settlements=dict(items=[
-            dict(chain="local", chain_id=31337, anchor_number=99, terminal_number=109, proof_system="2of2", status="confirmed", anvil_time=NOW - 5, tx_hash="0xa"),
-            dict(chain="Sepolia", chain_id=11155111, anchor_number=89, terminal_number=99, proof_system="1of2", status="confirmed", anvil_time=NOW - 50,
-                 tx_hash="0xb", explorer_url="https://e/tx/0xb"),
-            dict(chain="anvil", chain_id=31337, anchor_number=1, terminal_number=4, proof_system="mock", anvil_time=NOW)],
-            contracts=[dict(chain="Sepolia", address="0xc", explorer_address="https://e/address/<addr>", ranges=3)]),
-            aggregates=dict(items=[dict(prover_id="zilkworm-zisk", tx_hash="0xa", total_ms=50000, status="done"),
-                                   dict(prover_id="zilkworm-airbender", tx_hash="0xa", total_ms=36000, status="done")]),
-            summary=dict(loop=dict(settledTerminal=109, settledLag=4, chainTip=113)))
-        m = pv.settlement_rows(d, NOW)
-        a, b = m["items"]
-        self.assertEqual((a["first"], a["last"], a["legs"], a["threshold"], [p["prover"] for p in a["provers"]]),
-                         (100, 109, 2, 2, ["zilkworm-zisk", "zilkworm-airbender"]))
-        self.assertEqual((b["chain"], b["legs"], b["threshold"], b["url"]), ("Sepolia", 1, 2, "https://e/tx/0xb"))
-        self.assertEqual((m["contracts"][0]["url"], m["settled_lag"]), ("https://e/address/0xc", 4))
+    def read(self, name):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name)) as f:
+            return f.read()
+
+    def test_one_nav_on_every_page(self):
+        want = ["Overview", "Logs", "Proofs", "EEZ"]
+        for name in ("proofs_view.html", "eez_view.html"):
+            nav = re.search(r"<nav.*?</nav>", self.read(name), re.S).group(0)
+            self.assertEqual(re.findall(r"</svg>([A-Za-z]+)</a>", nav), want, name)
+            self.assertEqual(re.findall(r'href="([^"]+)"', nav), ["/#overview", "/#logs", "/proofs", "/eez"], name)
+        self.assertFalse(os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "proving_view.html")))
+
+    def test_no_external_assets_and_the_agreed_terms(self):
+        for name in ("proofs_view.html", "eez_view.html"):
+            page = self.read(name)
+            urls = set(re.findall(r"https?://[^\s\"'<>)]+", page))
+            self.assertEqual(urls, {"http://www.w3.org/2000/svg"}, name)
+            self.assertNotRegex(page, r"(?i)\bleaf\b", name)
+            self.assertNotRegex(page, r"(?i)<link|@import|src=\"(?!/zilkworm-logo)", name)
+            self.assertIn('data-theme="dark"', page, name)
+
+    def test_proofs_page_has_no_skipped_state(self):
+        page = self.read("proofs_view.html")
+        self.assertNotRegex(page, r"(?i)skipped")
+        for want in ("Proved through", "Settled through", "Last settlement", "Gas per settlement", "Last block to settlement", "Range proof time",
+                     "Blocks settled", "Single-block proof", "block proof", "range proof"):
+            self.assertIn(want, page)
+
+    def test_eez_page_explains_before_it_lists(self):
+        page = self.read("eez_view.html")
+        self.assertLess(page.index("What EEZ is"), page.index("How this prover plugs in"))
+        self.assertLess(page.index("How this prover plugs in"), page.index("What is live"))
+        self.assertLess(page.index("What is live"), page.index('id="batches"'))
+        for want in ("ProveStream", "EEZ1", "guest program", "threshold", "postAndVerifyBatch", "local devnet", "blobs", "0x45", "Devnet not running"):
+            self.assertIn(want, page)
+
+
+class EezModel(unittest.TestCase):
+    def test_page_model_joins_the_tracker_and_the_earlier_phases(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            sh, oc = os.path.join(td, "s.jsonl"), os.path.join(td, "o.jsonl")
+            with open(sh, "w") as f:
+                f.write(json.dumps(dict(status="match")) + "\n" + json.dumps(dict(status="out_of_scope")) + "\n")
+            with open(oc, "w") as f:
+                f.write(json.dumps(dict(settled=True, zilkworm_proof=True)) + "\n")
+            v = ev.View(dict(network="gnosis", view_opts=dict(eez_shadow=sh, eez_onchain=oc, tracker="http://127.0.0.1:1")), None, None)
+            d = v.page_model()
+            self.assertEqual((d["source"]["ok"], d["earlier"]["shadow"]["total"], d["earlier"]["shadow"]["match"], d["earlier"]["single"]["real"]), (False, 2, 1, 1))
+            v.cache = (time.time(), dict(run=dict(batches=14), batches=[dict(l1_block=45)]), None)
+            d = v.page_model()
+            self.assertEqual((d["source"]["ok"], d["run"]["batches"], d["batches"][0]["l1_block"], d["network"]), (True, 14, 45, "gnosis"))
+        self.assertEqual(ev.View(dict(view_opts={}), None, None).page_model()["source"], dict(ok=False, error="not configured"))
 
 
 class Redirect(unittest.TestCase):

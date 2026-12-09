@@ -74,7 +74,7 @@ RUNBOOK is `devnet/RUNBOOK.md` in the EEZ work directory (not in this repository
 |---|---|
 | Run | `python3 tools/scripts/eez_b1_shadow.py --l1-rpc URL --l2-rpc URL --deployments <devnet/deployments> --eez-input BIN --native BIN --elf ELF --oracle rollup/vectors/gen_eez_public_inputs_v1.py --work DIR --out shadow.jsonl` |
 | Output | One JSONL row per settled batch: `window`, `blocks`, `txs`, `status` (`match` or `out_of_scope`), `emu_steps`, `emu_ms`, native, emulator and calldata-derived digests |
-| Show | The tracker page `/eez` (`gnoproofs/README.md`) reads the file |
+| Show | The dashboard's `/eez` page counts the file under "Earlier phases" (`tools/dashboard/README.md`) |
 | Result | Through 2026-12-06: 312 batches, 311 match, 1 out of scope (180 blocks), 0 mismatches |
 
 ## Attach as an extra prover

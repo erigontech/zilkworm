@@ -34,7 +34,7 @@ def main():
     ap.add_argument("--bind", action="append", required=True, help="address to listen on (repeatable, no wildcard)")
     ap.add_argument("--port", type=int, required=True, help="port to listen on")
     ap.add_argument("--to-port", type=int, default=8590, help="port of the page to send visitors to")
-    ap.add_argument("--to-path", default="/proving", help="path on that port")
+    ap.add_argument("--to-path", default="/proofs", help="path on that port")
     ap.add_argument("--allowed-host", action="append", default=[], help="extra Host header value to accept")
     a = ap.parse_args()
     if not a.to_path.startswith("/") or any(c in a.to_path for c in "\r\n"):

@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <memory>
 
+#include "events.hpp"
 #include "fake_backend.hpp"
 #include "proof_producer.hpp"
 #include "real_backend.hpp"
@@ -21,6 +22,7 @@ void usage() {
                "  [--prover-url http://127.0.0.1:PORT] [--zisk-prove-timeout-s N] [--program-vk 0x..] [--tamper-file PATH]\n"
                "  [--airbender-guest BIN] [--airbender-program-vk 0x..] [--airbender-prove-timeout-s N]\n"
                "  [--zisk-proof-system 0x..] [--airbender-proof-system 0x..])\n"
+               "  [--events-file PATH] [--events-max-bytes N]\n"
                "  [--listen ADDR] [--rollup-id N]\n"
                "  [--max-message-bytes N] [--max-request-blocks N] [--max-request-bytes N]\n"
                "  [--max-request-witness-items N] [--max-sessions N]\n";
@@ -42,13 +44,14 @@ int main(int argc, char** argv) {
     for (char c : flag.substr(2)) n.push_back(c == '-' ? '_' : static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
     return std::getenv(n.c_str());
   };
-  std::string listen = "127.0.0.1:50061", oracle, raw_vkey, tamper_file;
+  std::string listen = "127.0.0.1:50061", oracle, raw_vkey, tamper_file, events_file;
+  uint64_t events_max = 8u << 20;
   size_t max_message = 64u << 20;
   for (const char* f : {"--listen", "--oracle", "--backend", "--eez-input", "--ziskemu", "--elf", "--chain-config",
                         "--work-dir", "--l1-chain-id", "--registry", "--raw-vkey", "--proof-producer", "--mock-program-vk",
                         "--mock-root-c", "--zisk-prove-timeout-s", "--program-vk", "--tamper-file",
                         "--prover-url", "--airbender-guest", "--airbender-program-vk", "--airbender-prove-timeout-s",
-                        "--zisk-proof-system", "--airbender-proof-system"}) {
+                        "--zisk-proof-system", "--airbender-proof-system", "--events-file"}) {
     const char* v = env(f);
     if (!v) continue;
     const std::string a = f;
@@ -75,6 +78,7 @@ int main(int argc, char** argv) {
     else if (a == "--airbender-prove-timeout-s") ab_timeout_s = static_cast<unsigned>(std::strtoul(v, nullptr, 10));
     else if (a == "--zisk-proof-system") zisk_ps = v;
     else if (a == "--airbender-proof-system") ab_ps = v;
+    else if (a == "--events-file") events_file = v;
   }
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -109,6 +113,8 @@ int main(int argc, char** argv) {
     else if (a == "--airbender-prove-timeout-s") ab_timeout_s = static_cast<unsigned>(std::strtoul(next(), nullptr, 10));
     else if (a == "--zisk-proof-system") zisk_ps = next();
     else if (a == "--airbender-proof-system") ab_ps = next();
+    else if (a == "--events-file") events_file = next();
+    else if (a == "--events-max-bytes") events_max = std::strtoull(next(), nullptr, 10);
     else return usage(), 2;
   }
   if (backend.empty()) backend = oracle.empty() ? "real" : "fake";
@@ -214,5 +220,17 @@ int main(int argc, char** argv) {
   auto server = builder.BuildAndStart();
   if (!server) return 1;
   std::cerr << "eez_prover_server listening on " << listen << " (" << backend << " backend)\n";
+  eez::events_open(events_file, events_max);
+  const bool zk = producer == "zisk-resident" || producer == "zisk-airbender", ab = producer == "airbender" || producer == "zisk-airbender";
+  std::string systems;
+  if (backend == "real" && zk)
+    systems += "{\"name\":\"zisk\",\"address\":" + eez::json_quote(zisk_ps) + ",\"programKey\":" + eez::json_quote(prove_program_vk) + "}";
+  if (backend == "real" && ab)
+    systems += std::string(systems.empty() ? "" : ",") + "{\"name\":\"airbender\",\"address\":" + eez::json_quote(ab_ps) +
+               ",\"programKey\":" + eez::json_quote(ab_vk) + "}";
+  eez::events_emit("\"event\":\"start\",\"listen\":" + eez::json_quote(listen) + ",\"backend\":" + eez::json_quote(backend) +
+                   ",\"producer\":" + eez::json_quote(backend == "real" ? producer : "") + ",\"rollupId\":" + std::to_string(cfg.rollup_id) +
+                   ",\"l1ChainId\":" + std::to_string(rb.l1_chain_id) + ",\"registry\":" + eez::json_quote(rb.registry) +
+                   ",\"proofSystems\":[" + systems + "]");
   server->Wait();
 }

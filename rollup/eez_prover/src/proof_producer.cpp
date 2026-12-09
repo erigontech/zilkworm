@@ -12,6 +12,7 @@
 #include <thread>
 
 #include "backend/remote_http.hpp"
+#include "events.hpp"
 
 namespace eez {
 namespace {
@@ -237,6 +238,15 @@ void log_job(const char* tag, const ProofRequest& req, const ProgramJob& j, size
     if (auto v = sm == std::string::npos ? std::nullopt : json_u64(j.job, k, sm)) std::cerr << " " << k << "_ms=" << *v;
   if (auto g = json_u64(j.job, "gpu")) std::cerr << " gpu=" << *g;
   std::cerr << " resident=" << (j.job.find("\"resident\":true") != std::string::npos ? 1 : 0) << "\n";
+  std::string ev = "\"event\":\"proof\",\"leg\":\"" + std::string(std::string(tag) == "resident" ? "zisk" : tag) + "\",\"from\":" +
+                   std::to_string(req.from_block) + ",\"to\":" + std::to_string(req.to_block) + ",\"p\":\"0x" +
+                   hex_of(std::string(reinterpret_cast<const char*>(req.digest.data()), 32)) + "\",\"ms\":" + std::to_string(j.total_ms) +
+                   ",\"postMs\":" + std::to_string(j.post_ms) + ",\"proofBytes\":" + std::to_string(proof_bytes) + ",\"job\":" +
+                   json_quote(j.id.substr(0, 16));
+  for (const char* k : stages)
+    if (auto v = sm == std::string::npos ? std::nullopt : json_u64(j.job, k, sm)) ev += ",\"" + std::string(k) + "Ms\":" + std::to_string(*v);
+  if (auto g = json_u64(j.job, "gpu")) ev += ",\"gpu\":" + std::to_string(*g);
+  events_emit(ev);
 }
 
 // The request's input bytes: the in-memory envelope, else the file.

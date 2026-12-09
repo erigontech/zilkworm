@@ -1,0 +1,603 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Proofs · zilkworm-node</title>
+<style>
+/* tokens and shell follow index.html; layout: state, six figures, three charts, then one line per range */
+:root{
+  color-scheme:light;
+  --plane:#f6f6f6;--surface:#ffffff;--side:#fbfbfb;--ink:#191919;--ink2:#666666;--grid:#e7e7e7;--axis:#c2c2c2;
+  --ring:rgba(11,11,11,.10);--hover:rgba(11,11,11,.05);--active:rgba(11,11,11,.07);
+  --s1:#257de0;--s2:#f47230;--shade:#f3f3f3;--link:#1c66b8;--mute:#8f8f8f;
+  --good:#0aac23;--warning:#fbb315;--critical:#dc3c3d;--badtext:#c22f30;--goodtext:#006c10;--warntext:#8a5a00;
+  --goodwash:rgba(10,172,35,.09);--badwash:rgba(220,60,61,.08);--warnwash:rgba(251,179,21,.12);--shadow:0 1px 2px rgba(0,0,0,.04);
+}
+@media (prefers-color-scheme:dark){
+  :root:where(:not([data-theme="light"])){
+    color-scheme:dark;
+    --plane:#0b0b0b;--surface:#191919;--side:#121212;--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;
+    --ring:rgba(255,255,255,.10);--hover:rgba(255,255,255,.05);--active:rgba(255,255,255,.08);
+    --s1:#338ced;--s2:#e76624;--shade:#202020;--link:#6fb0f5;--mute:#707070;
+    --badtext:#eb6263;--goodtext:#53c556;--warntext:#fbb315;
+    --goodwash:rgba(83,197,86,.12);--badwash:rgba(220,60,61,.16);--warnwash:rgba(251,179,21,.10);--shadow:none;
+  }
+}
+:root[data-theme="dark"]{
+  color-scheme:dark;
+  --plane:#0b0b0b;--surface:#191919;--side:#121212;--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;
+  --ring:rgba(255,255,255,.10);--hover:rgba(255,255,255,.05);--active:rgba(255,255,255,.08);
+  --s1:#338ced;--s2:#e76624;--shade:#202020;--link:#6fb0f5;--mute:#707070;
+  --badtext:#eb6263;--goodtext:#53c556;--warntext:#fbb315;
+  --goodwash:rgba(83,197,86,.12);--badwash:rgba(220,60,61,.16);--warnwash:rgba(251,179,21,.10);--shadow:none;
+}
+.logo-d{display:none}
+@media (prefers-color-scheme:dark){ :root:where(:not([data-theme="light"])) .logo-l{display:none} :root:where(:not([data-theme="light"])) .logo-d{display:block} }
+:root[data-theme="dark"] .logo-l{display:none} :root[data-theme="dark"] .logo-d{display:block}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--plane);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.hidden{display:none!important}
+a{color:var(--link)}
+.small{font-size:13px;color:var(--ink2)}
+.grow{flex:1}
+
+.top{position:sticky;top:0;z-index:5;background:var(--side);border-bottom:1px solid var(--ring);display:flex;flex-wrap:wrap;align-items:center;gap:8px 22px;padding:9px 24px}
+.brand{display:flex;flex-direction:column;align-items:flex-start;gap:3px;text-decoration:none;color:inherit;min-width:0}
+.brand img{height:30px;width:auto}
+.ver{font-size:12.5px;line-height:1.2;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:320px}
+.net{font-size:13px;font-weight:600;color:var(--ink2);border:1px solid var(--ring);border-radius:999px;padding:1px 9px;align-self:center}
+.net:empty{display:none}
+nav{display:flex;gap:2px}
+nav a{display:flex;align-items:center;gap:8px;padding:7px 12px;border-radius:8px;color:var(--ink2);text-decoration:none;font-weight:500}
+nav a svg{width:16px;height:16px;flex:none}
+nav a:hover{background:var(--hover);color:var(--ink)}
+nav a[aria-current="page"]{background:var(--active);color:var(--ink);font-weight:600}
+.topend{margin-left:auto;display:flex;align-items:center;gap:12px}
+.iconbtn{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;border-radius:8px;border:1px solid var(--ring);background:var(--surface);color:var(--ink2);font:inherit;font-size:13.5px;cursor:pointer;text-decoration:none;white-space:nowrap}
+.iconbtn:hover{background:var(--hover);color:var(--ink)}
+.iconbtn svg{width:15px;height:15px}
+@media (max-width:600px){
+  .top{padding:8px 12px;gap:8px 12px}
+  .topend .small{display:none}
+  nav{order:3;flex-basis:100%}
+  nav a{flex:1;justify-content:center}
+}
+.content{padding:16px 24px 40px;min-width:0;transition:opacity .2s;max-width:1640px;margin:0 auto;display:grid;gap:12px}
+body.stale .content{opacity:.55}
+@media (max-width:600px){.content{padding:12px 12px 32px}}
+.head{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px}
+.head h1{font-size:21px;margin:0;letter-spacing:-.01em}
+.seg{display:inline-flex;padding:2px;border-radius:9px;background:var(--surface);border:1px solid var(--ring)}
+.seg button{border:0;background:none;color:var(--ink2);font:inherit;font-size:13.5px;padding:4px 12px;border-radius:7px;cursor:pointer}
+.seg button[aria-pressed="true"]{background:var(--plane);color:var(--ink);font-weight:600;box-shadow:0 0 0 1px var(--ring)}
+.seg button:hover{color:var(--ink)}
+.card{background:var(--surface);border:1px solid var(--ring);border-radius:14px;min-width:0;box-shadow:var(--shadow)}
+
+/* state pill and glyphs */
+.pill{display:inline-flex;align-items:center;gap:7px;font-weight:600;font-size:14.5px;padding:3px 12px 3px 8px;border-radius:999px;border:1px solid var(--ring);background:var(--surface)}
+.pill svg,.g svg{width:15px;height:15px;flex:none}
+.g{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.g.mut{color:var(--ink2)}
+.g small{color:var(--ink2);font-size:12.5px}
+
+/* six figures */
+.tiles{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));padding:12px 0}
+.tile{padding:0 18px;min-width:0}
+.tile+.tile{border-left:1px solid var(--grid)}
+.tile .lbl{font-size:13px;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tile .val{font-size:22px;font-weight:600;letter-spacing:-.01em;line-height:1.25;white-space:nowrap}
+.tile .val small{font-size:13.5px;font-weight:500;color:var(--ink2);margin-left:5px;letter-spacing:0}
+.tile .foot{font-size:13px;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+@media (max-width:1180px){ .tiles{grid-template-columns:repeat(3,minmax(0,1fr));row-gap:12px} .tile:nth-child(4){border-left:0} }
+@media (max-width:600px){ .tiles{grid-template-columns:repeat(2,minmax(0,1fr))} .tile{border-left:0!important} }
+
+/* three charts */
+.charts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+@media (max-width:900px){ .charts{grid-template-columns:minmax(0,1fr)} }
+figure{margin:0;padding:11px 14px 8px;display:flex;flex-direction:column}
+figcaption{flex:1;display:flex;flex-wrap:wrap;align-items:baseline;align-content:flex-start;gap:0 10px;margin-bottom:4px;white-space:nowrap}
+figcaption b{font-size:14px;font-weight:650}
+figcaption .sub{font-size:12.5px;color:var(--ink2)}
+.legend{margin-left:auto;display:flex;gap:12px;font-size:12.5px;color:var(--ink2)}
+.legend span{display:inline-flex;align-items:center;gap:5px}
+.lk{width:14px;height:2px;border-radius:2px;flex:none}
+svg.plot{display:block;flex:none;width:100%;height:118px;overflow:visible;outline:none}
+svg.plot:focus-visible{box-shadow:0 0 0 2px var(--s1);border-radius:6px}
+svg text{font:11.5px system-ui,-apple-system,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums;fill:var(--ink2)}
+.tooltip{position:fixed;z-index:10;pointer-events:none;min-width:170px;background:var(--surface);color:var(--ink);border:1px solid var(--ring);border-radius:10px;padding:7px 10px;font-size:13px;box-shadow:0 6px 24px rgba(0,0,0,.14);display:none}
+.tooltip .th{color:var(--ink2);margin-bottom:3px}
+.tooltip .tr{display:flex;align-items:center;gap:8px;line-height:1.6}
+.tooltip .tr b{font-weight:650;font-variant-numeric:tabular-nums}
+.tooltip .tr .lk{width:12px}
+.tooltip .tr span.l{color:var(--ink2)}
+
+/* incidents: collapsed */
+details.inc{font-size:13.5px;color:var(--ink2);padding:0 4px}
+details.inc summary{cursor:pointer;width:max-content;max-width:100%}
+details.inc summary b{color:var(--ink);font-weight:600}
+details.inc ul{margin:6px 0 0;padding:0;list-style:none;display:grid;gap:3px}
+details.inc li{display:flex;gap:10px;align-items:baseline}
+details.inc li .when{min-width:74px;font-variant-numeric:tabular-nums}
+details.inc li .what{color:var(--ink);font-weight:550;white-space:nowrap}
+details.inc li .why{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+
+/* ranges */
+.tcard{padding:4px 0 6px;overflow:hidden}
+.thead{display:flex;align-items:center;gap:12px;padding:8px 16px 4px}
+.thead b{font-size:14.5px;font-weight:650}
+.find{margin-left:auto;display:flex;gap:6px;align-items:center}
+.find input{width:150px;height:28px;border-radius:8px;border:1px solid var(--ring);background:var(--surface);color:var(--ink);font:inherit;font-size:13px;padding:0 9px}
+.tablewrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:13.5px}
+th,td{padding:6px 12px;text-align:left;white-space:nowrap;border-bottom:1px solid var(--grid);font-variant-numeric:tabular-nums}
+th{font-weight:500;color:var(--ink2);font-size:12.5px;padding-top:4px;padding-bottom:5px}
+th.r,td.r{text-align:right}
+th:first-child,td:first-child{padding-left:16px}
+th:last-child,td:last-child{padding-right:16px}
+tr.rg{cursor:pointer}
+tr.rg:hover>td,tr.rg:focus-visible>td{background:var(--hover)}
+tr.rg:focus-visible{outline:none}
+tr.rg>td:first-child{font-weight:600}
+tr.rg>td:first-child::before{content:"▸";display:inline-block;width:15px;color:var(--mute);font-weight:400}
+tr.rg.open>td:first-child::before{content:"▾"}
+tr.live>td{background:var(--shade)}
+tr.lastlive>td{border-bottom-color:var(--axis)}
+tr.note>td{color:var(--ink2);padding-left:31px}
+tr.note.gap>td:first-child{font-weight:550}
+tr.sub>td{padding:0;background:var(--plane);white-space:normal}
+.more{display:flex;justify-content:center;padding:8px 0 2px}
+.empty{padding:22px 10px;color:var(--ink2);text-align:center;font-size:14px}
+
+/* expanded range: blocks left, facts right */
+.detail{display:grid;grid-template-columns:minmax(0,max-content) minmax(280px,1fr);gap:0 22px;padding:10px 16px 14px 31px}
+@media (max-width:1100px){ .detail{grid-template-columns:minmax(0,1fr);gap:12px} }
+.detail table{font-size:13px;background:var(--surface);border:1px solid var(--ring);border-radius:10px;border-collapse:separate;border-spacing:0;overflow:hidden}
+.detail th,.detail td{padding:4px 10px;border-bottom:1px solid var(--grid)}
+.detail tr:last-child td{border-bottom:0}
+.detail td.n{font-weight:600}
+.detail tr.hit td.n{box-shadow:inset 3px 0 0 var(--ink)}
+.detail td.pf{vertical-align:top;border-left:1px solid var(--grid);line-height:1.5}
+.detail td.pf.one{vertical-align:middle;white-space:nowrap}
+.detail td.pf .who{display:flex;align-items:center;gap:6px;font-weight:600;white-space:nowrap}
+.detail td.pf .who i{width:3px;height:13px;border-radius:2px;flex:none}
+.detail td.pf div{color:var(--ink2)}
+.detail td.pf div.who{color:var(--ink)}
+.detail td.dash{color:var(--mute);border-left:1px solid var(--grid)}
+.flag{display:inline-flex;align-items:center;gap:5px;color:var(--badtext);font-weight:600}
+.flag svg{width:13px;height:13px;flex:none}
+.facts{display:grid;gap:10px;align-content:start;font-size:13px}
+.facts h3{font-size:13px;font-weight:650;margin:0 0 2px;display:flex;align-items:center;gap:7px}
+.facts h3 i{width:3px;height:13px;border-radius:2px;flex:none}
+.facts p{margin:0;color:var(--ink2);line-height:1.5;overflow-wrap:anywhere}
+.facts p b{color:var(--ink);font-weight:600}
+.facts .tx{font-size:11.5px;white-space:nowrap}
+.focus{padding:6px 0 0}
+</style>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/" aria-label="zilkworm-node overview"><img class="logo-l" src="/zilkworm-logo.svg" alt="Zilkworm" width="107" height="30"><img class="logo-d" src="/zilkworm-logo-white.svg" alt="Zilkworm" width="107" height="30"><span id="version" class="ver"></span></a>
+  <span id="network" class="net"></span>
+  <nav aria-label="Sections">
+    <a href="/#overview"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="1.5" width="5.5" height="5.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="9" y="1.5" width="5.5" height="5.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="1.5" y="9" width="5.5" height="5.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="9" y="9" width="5.5" height="5.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>Overview</a>
+    <a href="/#logs"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3.5h12M2 6.5h9M2 9.5h12M2 12.5h7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>Logs</a>
+    <a href="/proofs" aria-current="page"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8l5 2v4c0 3-2.2 5.2-5 6.4C5.2 13 3 10.8 3 7.8v-4zM5.8 8l1.6 1.6 3-3.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>Proofs</a>
+    <a href="/eez"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 11l3-4 3 2 3-5 3 3M2 14h12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>EEZ</a>
+  </nav>
+  <div class="topend">
+    <span id="updated" class="small"></span>
+    <button id="theme" class="iconbtn" type="button"></button>
+  </div>
+</header>
+<main class="content">
+  <div class="head">
+    <h1>Proofs</h1>
+    <span class="pill" id="pill"></span><span class="small" id="why"></span>
+    <span class="grow"></span>
+    <div class="seg" id="win" role="group" aria-label="Window for the figures and charts">
+      <button type="button" data-w="1h">1 h</button><button type="button" data-w="6h">6 h</button><button type="button" data-w="24h">24 h</button>
+    </div>
+  </div>
+  <section class="card tiles" aria-label="Headline figures">
+    <div class="tile"><div class="lbl">Head</div><div class="val" id="tHead">–</div><div class="foot" id="tHeadF">&nbsp;</div></div>
+    <div class="tile"><div class="lbl">Proved through</div><div class="val" id="tProved">–</div><div class="foot" id="tProvedF">&nbsp;</div></div>
+    <div class="tile"><div class="lbl">Settled through</div><div class="val" id="tSettled">–</div><div class="foot" id="tSettledF">&nbsp;</div></div>
+    <div class="tile"><div class="lbl">Last settlement</div><div class="val" id="tLast">–</div><div class="foot" id="tLastF">&nbsp;</div></div>
+    <div class="tile"><div class="lbl" id="tTwoL">2 of 2</div><div class="val" id="tTwo">–</div><div class="foot" id="tTwoF">&nbsp;</div></div>
+    <div class="tile"><div class="lbl">Gas per settlement</div><div class="val" id="tGas">–</div><div class="foot" id="tGasF">&nbsp;</div></div>
+  </section>
+  <section class="charts">
+    <figure class="card"><figcaption><b>Last block to settlement</b><span class="sub">seconds</span>
+      <span class="legend"><span><i class="lk" style="background:var(--ink)"></i>settled</span><span><i class="lk" style="background:var(--axis)"></i>both proofs</span></span></figcaption>
+      <svg class="plot" id="cSettle" tabindex="0" role="img" aria-label="Seconds from the last block of each range to both range proofs and to its settlement; the ranges table below holds the same values"></svg></figure>
+    <figure class="card"><figcaption><b>Range proof time</b><span class="sub">seconds</span>
+      <span class="legend"><span><i class="lk" style="background:var(--s2)"></i>ZisK</span><span><i class="lk" style="background:var(--s1)"></i>Airbender</span></span></figcaption>
+      <svg class="plot" id="cProve" tabindex="0" role="img" aria-label="Range proof time of ZisK and of Airbender for each range; the ranges table below holds the same values"></svg></figure>
+    <figure class="card"><figcaption><b>Blocks settled</b><span class="sub" id="cCoverSub">share of blocks</span></figcaption>
+      <svg class="plot" id="cCover" tabindex="0" role="img" aria-label="Share of the chain's blocks covered by a settled range, per interval; unproved blocks appear as gap lines in the table below"></svg></figure>
+  </section>
+  <details class="inc" id="inc"><summary id="incSum">Incidents</summary><ul id="incList"></ul></details>
+  <section class="card tcard hidden" id="focus"></section>
+  <section class="card tcard">
+    <div class="thead"><b>Ranges</b><span class="small" id="rSub">newest first; a line opens to its blocks</span>
+      <form class="find" id="find"><label class="small" for="findN">Block</label><input id="findN" inputmode="numeric" pattern="[0-9]*" placeholder="number" autocomplete="off"><button class="iconbtn" type="submit">Find</button></form></div>
+    <div class="tablewrap" id="ranges"><div class="empty">Loading…</div></div>
+    <div class="more"><button class="iconbtn hidden" id="older" type="button">Older ranges</button></div>
+  </section>
+</main>
+<div class="tooltip" id="tip"></div>
+
+<script>
+"use strict";
+const NS = "http://www.w3.org/2000/svg";
+const $ = id => document.getElementById(id);
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const store = {get(k){try{return localStorage.getItem(k)}catch(e){return null}}, set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
+function h(tag, attrs, ...kids){
+  const e = document.createElement(tag);
+  for (const k in (attrs||{})) { if (attrs[k] == null) continue; if (k === "class") e.className = attrs[k]; else if (k === "style") e.style.cssText = attrs[k]; else e.setAttribute(k, attrs[k]); }
+  for (const c of kids.flat()) if (c != null && c !== false) e.append(c);
+  return e;
+}
+function s(tag, attrs, parent){ const e = document.createElementNS(NS, tag); for (const k in (attrs||{})) e.setAttribute(k, attrs[k]); if (parent) parent.appendChild(e); return e; }
+function clear(e){ while (e.firstChild) e.removeChild(e.firstChild); return e; }
+const GLYPH = {
+  good: '<circle cx="8" cy="8" r="7" fill="var(--good)"/><path d="M4.8 8.2l2.1 2.1 4.3-4.6" stroke="#fff" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
+  warning: '<circle cx="8" cy="8" r="7" fill="var(--warning)"/><path d="M8 4.3v4.4" stroke="#0b0b0b" stroke-width="1.8" stroke-linecap="round"/><circle cx="8" cy="11.3" r="1" fill="#0b0b0b"/>',
+  critical: '<circle cx="8" cy="8" r="7" fill="var(--critical)"/><path d="M5.5 5.5l5 5M10.5 5.5l-5 5" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/>',
+  pending: '<circle cx="8" cy="8" r="5.8" fill="none" stroke="var(--mute)" stroke-width="1.6" stroke-dasharray="2.6 2.2"/>',
+  idle: '<circle cx="8" cy="8" r="6.2" fill="none" stroke="var(--axis)" stroke-width="1.6"/>'
+};
+function glyph(kind){ const e = s("svg", {viewBox:"0 0 16 16", "aria-hidden":"true"}); e.innerHTML = GLYPH[kind] || GLYPH.idle; return e; }
+const g = (kind, text, extra, title) => h("span", {class:"g" + (kind === "pending" || kind === "idle" ? " mut" : ""), title}, glyph(kind), text, extra ? h("small", null, extra) : null);
+const dash = () => h("span", {style:"color:var(--mute)"}, "–");
+
+const int = v => v == null ? "–" : Number(v).toLocaleString("en-US");
+const fmt = (v, d=1) => v == null || isNaN(v) ? "–" : Number(v).toLocaleString("en-US", {minimumFractionDigits:d, maximumFractionDigits:d});
+function dur(sec){ if (sec == null) return "–"; if (sec < 59.5) return fmt(sec, sec < 9.95 ? 1 : 0) + " s";
+  const m = Math.floor(sec/60), r = Math.round(sec%60); return m < 60 ? `${m} m ${String(r).padStart(2, "0")} s` : `${Math.floor(m/60)} h ${m%60} m`; }
+const secs = ms => ms == null ? "–" : dur(ms/1000);
+function ago(sec){ if (sec == null) return "–"; sec = Math.max(0, sec);
+  return sec < 90 ? `${Math.round(sec)} s ago` : sec < 5400 ? `${Math.round(sec/60)} min ago` : sec < 172800 ? `${Math.round(sec/3600)} h ago` : `${Math.round(sec/86400)} d ago`; }
+function range(a, b){ if (a === b) return int(a); const A = int(a), B = int(b); let i = 0;
+  while (i < A.length && A[i] === B[i]) i++; while (i > 0 && /\d/.test(B[i-1]) && i < B.length && /\d/.test(B[i])) i--;
+  return A + "–" + (A.length === B.length && i > 0 ? B.slice(i) : B); }
+const tail = (a, b) => String(a).slice(-3) + "–" + String(b).slice(-3);
+const short = x => x ? `${x.slice(0, 8)}…${x.slice(-4)}` : "";
+const size = b => b == null ? null : b >= 1e6 ? fmt(b/1e6, 1) + " MB" : fmt(b/1e3, 1) + " kB";
+const big = n => n == null ? null : n >= 1e9 ? fmt(n/1e9, 2) + " G" : n >= 1e6 ? fmt(n/1e6, 1) + " M" : int(n);
+const clock = t => new Date(t*1000).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"});
+const stamp = t => new Date(t*1000).toISOString().replace("T", " ").slice(0, 19) + " UTC";
+const ext = (href, text, cls) => h("a", {href, target:"_blank", rel:"noopener noreferrer", class:cls}, text, " ↗");
+const SYS = {zisk:["ZisK", "--s2"], airbender:["Airbender", "--s1"]};
+const CHECK = {match:["good", "public values match"], unavailable:["idle", "block hash matches"], mismatch:["critical", "public values MISMATCH"], pending:["pending", "checking"], superseded:["idle", "superseded by a reorg"]};
+const STAGE = {witness:"witness", block:"block proofs", fold:"fold", wrap:"wrap", calldata:"calldata", settle:"settle", upload:"upload", proof:"prove and wrap"};
+const WLBL = {"1h":"last hour", "6h":"last 6 h", "24h":"last 24 h"};
+
+// theme: shared with the node view
+const THEMES = ["auto","light","dark"];
+const urlq = new URLSearchParams(location.search);
+let theme = THEMES.includes(urlq.get("theme")) ? urlq.get("theme") : store.get("zdash.theme") || "auto";
+function applyTheme(t){
+  if (t === "auto") document.documentElement.removeAttribute("data-theme"); else document.documentElement.setAttribute("data-theme", t);
+  const b = clear($("theme")), ic = s("svg", {viewBox:"0 0 16 16", "aria-hidden":"true"});
+  ic.innerHTML = t === "dark" ? '<path d="M13 9.5A5.5 5.5 0 016.5 3a5.5 5.5 0 106.5 6.5z" fill="currentColor"/>'
+    : t === "light" ? '<circle cx="8" cy="8" r="3" fill="currentColor"/><g stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1"/></g>'
+    : '<circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 2a6 6 0 010 12z" fill="currentColor"/>';
+  b.append(ic, t === "auto" ? "Auto theme" : t === "light" ? "Light" : "Dark");
+  if (D) charts();
+}
+$("theme").onclick = () => { theme = THEMES[(THEMES.indexOf(theme)+1) % 3]; store.set("zdash.theme", theme); applyTheme(theme); };
+
+let D = null, SER = null, lastOk = 0, W = WLBL[store.get("zdash.pwin2")] ? store.get("zdash.pwin2") : "1h";
+const older = [], open = new Map();
+let nextBefore = null, serAt = 0;
+
+// ---------- figures
+function tiles(){
+  const d = D, lo = d.loop || {}, head = d.head, now = d.now;
+  $("tHead").textContent = int(head);
+  $("tHeadF").textContent = d.head_ts ? `block ${ago(now - d.head_ts)}` + (d.node_head != null && head != null && head - d.node_head > 2 ? ` · node ${int(head - d.node_head)} behind` : "") : " ";
+  const behind = n => n == null || head == null ? " " : `${int(Math.max(0, head - n))} behind the head`;
+  $("tProved").textContent = int(d.proved_through); $("tProvedF").textContent = behind(d.proved_through);
+  $("tSettled").textContent = int(d.settled_through); $("tSettledF").textContent = behind(d.settled_through);
+  const ls = d.last_settlement;
+  if (ls){ $("tLast").textContent = ago(now - ls.at);
+    clear($("tLastF")).append(`${tail(ls.first, ls.last)} on `, ls.url ? ext(ls.url, ls.chain) : (ls.chain === "local" ? "a local chain" : ls.chain)); }
+  else { $("tLast").textContent = "None yet"; $("tLastF").textContent = " "; }
+  if (lo.mode === "test" && lo.jumps) $("tProvedF").textContent += ` · ${int(lo.jumps)} jump${lo.jumps === 1 ? "" : "s"}`;
+}
+function windowTiles(){
+  const t = (SER || {}).totals;
+  $("tTwoL").textContent = `2 of 2, ${WLBL[W]}`;
+  if (!t){ return; }
+  clear($("tTwo")).append(int(t.two), h("small", null, `of ${int(t.ranges)} ranges`));
+  $("tTwoF").textContent = !t.ranges ? "no closed range" : t.two === t.ranges ? "every range verified by both" : `${int(t.ranges - t.two)} not 2 of 2` + (t.failed ? `, ${int(t.failed)} failed` : "");
+  if (t.gas_p50 != null){ clear($("tGas")).append(fmt(t.gas_p50/1e6, 2), h("small", null, "M gas")); $("tGasF").textContent = `median, ${WLBL[W]}`; }
+  else { $("tGas").textContent = "–"; $("tGasF").textContent = " "; }
+}
+function pill(){
+  const hl = D.health || {kind:"idle", label:"No data"};
+  clear($("pill")).append(glyph(hl.kind), hl.label);
+  $("why").textContent = hl.why || "";
+}
+
+// ---------- charts
+function niceMax(v){ const p = Math.pow(10, Math.floor(Math.log10(v))), m = v/p; return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 2.5 ? 2.5 : m <= 5 ? 5 : 10) * p; }
+function frame(svg, yMax, yFmt, x0, x1){
+  clear(svg);
+  const w = svg.clientWidth || 400, H = 118, L = 34, R = 10, T = 6, B = 18, pw = w - L - R, ph = H - T - B;
+  svg.setAttribute("viewBox", `0 0 ${w} ${H}`);
+  const y = v => T + ph - ph * Math.min(Math.max(v, 0), yMax)/yMax, x = t => L + pw * (t - x0)/Math.max(1, x1 - x0);
+  for (const v of [0, yMax/2, yMax]){
+    s("line", {x1:L, x2:L+pw, y1:y(v), y2:y(v), stroke: v === 0 ? css("--axis") : css("--grid"), "stroke-width":1}, svg);
+    const t = s("text", {x:L-7, y:y(v)+4, "text-anchor":"end"}, svg); t.textContent = yFmt(v);
+  }
+  [[x0, "start"], [(x0+x1)/2, "middle"], [x1, "end"]].forEach(([t, a]) => { const e = s("text", {x:x(t), y:H-3, "text-anchor":a}, svg); e.textContent = clock(t); });
+  return {w, H, L, T, pw, ph, x, y};
+}
+function emptyPlot(svg, text){ clear(svg); const w = svg.clientWidth || 400; svg.setAttribute("viewBox", `0 0 ${w} 118`);
+  const t = s("text", {x:w/2, y:62, "text-anchor":"middle"}, svg); t.textContent = text; }
+function tipAt(svg, cx, ev, rows, title){
+  const tip = clear($("tip"));
+  tip.append(h("div", {class:"th"}, title), ...rows.map(r => h("div", {class:"tr"}, r[2] ? h("i", {class:"lk", style:`background:${r[2]}`}) : null, h("b", null, r[0]), h("span", {class:"l"}, r[1]))));
+  tip.style.display = "block";
+  const b = svg.getBoundingClientRect(), px = ev ? ev.clientX : b.left + cx, py = ev ? ev.clientY : b.top + 16;
+  tip.style.left = Math.max(8, Math.min(innerWidth - tip.offsetWidth - 8, px + 14)) + "px";
+  tip.style.top = Math.max(8, Math.min(innerHeight - tip.offsetHeight - 8, py + 14)) + "px";
+}
+function hover(svg, f, n, xOf, show){
+  const gx = s("g", {visibility:"hidden"}, svg), ln = s("line", {y1:f.T, y2:f.T+f.ph, stroke:css("--ink2"), "stroke-width":1}, gx);
+  const hit = s("rect", {x:f.L, y:0, width:f.pw, height:f.H, fill:"transparent"}, svg);
+  let cur = null;
+  const set = (i, ev) => { cur = i;
+    if (i == null){ gx.setAttribute("visibility", "hidden"); $("tip").style.display = "none"; return; }
+    ln.setAttribute("x1", xOf(i)); ln.setAttribute("x2", xOf(i)); gx.setAttribute("visibility", "visible"); show(i, ev, gx); };
+  const near = px => { let b = 0, bd = 1e9; for (let i = 0; i < n; i++){ const d = Math.abs(xOf(i) - px); if (d < bd){ bd = d; b = i; } } return b; };
+  hit.addEventListener("pointermove", e => set(near(e.clientX - svg.getBoundingClientRect().left), e));
+  hit.addEventListener("pointerleave", () => set(null));
+  svg.onkeydown = e => { let i = cur == null ? n - 1 : cur;
+    if (e.key === "ArrowLeft") i = Math.max(0, i-1); else if (e.key === "ArrowRight") i = Math.min(n-1, i+1); else if (e.key === "Escape"){ set(null); return; } else return;
+    e.preventDefault(); set(i); };
+  svg.onblur = () => set(null);
+}
+function binned(pts, keys){
+  // past 240 points: 96 slice medians
+  if (pts.length <= 240) return {pts, step:0};
+  const step = (D.now - SER.since) / 96, by = new Map(), med = a => { a.sort((x, y) => x - y); return a[(a.length - 1) >> 1]; };
+  for (const p of pts){ const b = Math.floor((p.t - SER.since) / step); if (!by.has(b)) by.set(b, []); by.get(b).push(p); }
+  return {step, pts:[...by.entries()].sort((a, b) => a[0] - b[0]).map(([b, ps]) => {
+    const o = {t:SER.since + (b + .5) * step, first:ps[0].first, last:ps[ps.length-1].last, n:ps.length};
+    for (const k of keys){ const v = ps.map(p => p[k]).filter(v => v != null); o[k] = v.length ? med(v) : null; }
+    return o; })};
+}
+function lines(svg, raw, series, tipRows){
+  const {pts, step} = binned(raw, series.map(q => q.key)), brk = step ? step * 1.5 : 240;
+  const vals = pts.flatMap(p => series.map(q => p[q.key]).filter(v => v != null)).sort((a, b) => a - b);
+  if (!vals.length) return emptyPlot(svg, "no settled range in this window");
+  const top = vals[Math.min(vals.length - 1, Math.floor(vals.length * .995))];
+  const yMax = niceMax(Math.max(top, 10) * 1.1), f = frame(svg, yMax, v => fmt(v, 0), SER.since, D.now);
+  for (const q of series){
+    let dd = "", last = null;
+    for (const p of pts){ const v = p[q.key]; if (v == null) continue;
+      dd += (last && p.t - last.t <= brk ? "L" : "M") + f.x(p.t).toFixed(1) + " " + f.y(v).toFixed(1); last = p; }
+    s("path", {d:dd, fill:"none", stroke:css(q.color), "stroke-width":2, "stroke-linejoin":"round", "stroke-linecap":"round"}, svg);
+    if (last) s("circle", {cx:f.x(last.t), cy:f.y(last[q.key]), r:4, fill:css(q.color), stroke:css("--surface"), "stroke-width":2}, svg);
+  }
+  hover(svg, f, pts.length, i => f.x(pts[i].t), (i, ev, gx) => {
+    for (const c of gx.querySelectorAll("circle")) c.remove();
+    for (const q of series) if (pts[i][q.key] != null) s("circle", {cx:f.x(pts[i].t), cy:f.y(pts[i][q.key]), r:4, fill:css(q.color), stroke:css("--surface"), "stroke-width":2}, gx);
+    tipAt(svg, f.x(pts[i].t), ev, tipRows(pts[i]).map((r, k) => [r[0], r[1], r[2] ? css(r[2]) : null]),
+      pts[i].n ? `Median of ${pts[i].n} ranges · ${clock(pts[i].t)}` : `Range ${range(pts[i].first, pts[i].last)} · ${clock(pts[i].t)}`);
+  });
+}
+function columns(svg, cov, bucket){
+  const rows = cov.filter(c => c[1] > 0);
+  if (!rows.length) return emptyPlot(svg, "no blocks in this window");
+  const f = frame(svg, 100, v => fmt(v, 0) + "%", SER.since, D.now), bw = Math.max(2, Math.min(12, f.pw * bucket / Math.max(1, D.now - SER.since) - 2));
+  const xc = c => Math.min(f.L + f.pw - bw/2, Math.max(f.L + bw/2, f.x(c[0] + bucket/2)));
+  for (const c of rows){ const pct = 100 * c[2] / c[1], top = f.y(pct), ht = f.y(0) - top, r = Math.min(4, bw/2, ht);
+    if (ht > 0.5) s("path", {d:`M${(xc(c)-bw/2).toFixed(1)} ${f.y(0)}v${-(ht-r)}q0 ${-r} ${r} ${-r}h${(bw-2*r).toFixed(1)}q${r} 0 ${r} ${r}v${ht-r}z`, fill:css("--ink2")}, svg); }
+  hover(svg, f, rows.length, i => xc(rows[i]), (i, ev) => { const c = rows[i];
+    tipAt(svg, xc(c), ev, [[fmt(100 * c[2] / c[1], c[2] === c[1] ? 0 : 1) + "%", "settled"], [`${int(c[2])} of ${int(c[1])}`, "blocks"]], `${clock(c[0])} to ${clock(c[0] + bucket)}`); });
+}
+function charts(){
+  if (!SER) return;
+  const pts = SER.points.map(p => ({first:p[0], last:p[1], t:p[2], zisk:p[3] == null ? null : p[3]/1000, airbender:p[4] == null ? null : p[4]/1000, proved:p[5], settled:p[6], legs:p[7], thr:p[8]}));
+  lines($("cSettle"), pts, [{key:"proved", color:"--axis"}, {key:"settled", color:"--ink"}],
+    p => [[dur(p.settled), `settled, about ${p.settled == null ? "–" : Math.round(p.settled/5)} blocks behind`, "--ink"], [dur(p.proved), "both range proofs", "--axis"]]);
+  lines($("cProve"), pts, [{key:"zisk", color:"--s2"}, {key:"airbender", color:"--s1"}],
+    p => [[dur(p.zisk), "ZisK", "--s2"], [dur(p.airbender), "Airbender", "--s1"]]);
+  const many = SER.points.length > 240, mins = Math.round((D.now - SER.since) / 96 / 60);
+  for (const id of ["cSettle", "cProve"]){ const e = $(id).parentNode.querySelector(".sub");
+    e.textContent = many ? `seconds, median per ${mins} min` : "seconds"; }
+  $("cCoverSub").textContent = `share of blocks, per ${SER.bucket_s >= 3600 ? "hour" : SER.bucket_s/60 + " min"}`;
+  columns($("cCover"), SER.coverage, SER.bucket_s);
+}
+
+// ---------- incidents: the last day, collapsed
+const INC = {range_failed:"Range proof failed", block_failed:"Block proof failed", publics_mismatch:"Public values mismatch", settlement_mismatch:"Settlement mismatch",
+  prover_verify_failed:"Prover verify failed", settle_halted:"Settlement halted", jump:"Jump to the head"};
+function incidents(){
+  const i = D.incidents; if (!i) return;
+  const n = i.failures + i.jumps, parts = [];
+  if (i.failures) parts.push(`${int(i.failures)} failure${i.failures === 1 ? "" : "s"}`);
+  if (i.jumps) parts.push(`${int(i.jumps)} jump${i.jumps === 1 ? "" : "s"}`);
+  clear($("incSum")).append("Incidents, last 24 h: ", h("b", null, n ? parts.join(", ") : "none"),
+    i.behind ? ` · behind ${int(i.behind)} time${i.behind === 1 ? "" : "s"}, recovered` : "", i.older_open ? ` · ${int(i.older_open)} older not shown` : "");
+  clear($("incList")).append(...(i.items.length ? i.items.map(x => h("li", null, h("span", {class:"when"}, ago(D.now - x.at)),
+    h("span", {class:"what"}, INC[x.type] || x.type, x.first != null ? [" ", h("a", {href:`/proofs?block=${x.first}`}, x.last != null && x.last !== x.first ? range(x.first, x.last) : int(x.first))] : null),
+    h("span", {class:"why", title:x.detail}, (SYS[String(x.prover || "").replace(/^zilkworm-/, "").replace(/-block$/, "")] || [""])[0], x.detail ? " · " + x.detail : "")))
+    : [h("li", null, "No failure and no jump in the last 24 h.")]));
+}
+
+// ---------- ranges
+function legCell(l, prog){
+  if (!l) return h("td", null, dash());
+  if (l.state === "proved") return h("td", null, g("good", secs(l.ms)));
+  if (l.state === "failed") return h("td", {title:l.reason || ""}, g("critical", "failed"));
+  if (l.state === "none") return h("td", {title:l.reason || ""}, g("idle", l.reason || "not proved"));
+  return h("td", null, g("pending", prog != null ? `${prog[0]} of ${prog[1]} blocks` : "proving"));
+}
+function settledCell(r){
+  const st = r.settlement;
+  if (r.state === "settled") return h("td", null, g(st.legs >= st.threshold ? "good" : "critical", `${st.legs} of ${st.threshold}`, st.status === "reported" ? "confirming" : st.chain === "local" ? "local" : null));
+  if (r.state === "failed") return h("td", {title:(st && st.reason) || ""}, g("critical", st && st.state === "failed" ? `${st.legs ?? 0} of ${st.threshold ?? 2}, reverted` : "not settled"));
+  if (r.state === "settling") return h("td", {title:(st && st.reason) || ""}, g("pending", st && st.reason ? "queued" : "settling"));
+  if (r.state === "unsettled") return h("td", {title:r.note || "a later range settled, or the loop restarted, before this one was posted"}, g("idle", "not settled"));
+  return h("td", null, g("pending", "proving"));
+}
+function rangeRow(r, colspan, fixed){
+  if (r.kind === "head"){ const pv = D.proved_through == null ? 0 : Math.max(0, Math.min(D.proved_through, r.last) - r.first + 1);
+    return h("tr", {class:"note live"}, h("td", {colspan}, range(r.first, r.last), ` · ${int(r.blocks)} block${r.blocks === 1 ? "" : "s"} at the head, not in a range yet` + (pv ? ` · ${int(pv)} already in a block proof` : ""))); }
+  if (r.kind === "gap") return h("tr", {class:"note gap"}, h("td", null, range(r.first, r.last)), h("td", {colspan: colspan - 1}, `${int(r.blocks)} block${r.blocks === 1 ? "" : "s"} not proved` + (r.reason ? ` · ${r.reason}` : "")));
+  const key = `${r.first}-${r.last}`, st = r.settlement || {}, live = r.state === "proving" || r.state === "settling";
+  const p = r.progress || {};
+  const isOpen = fixed || open.has(key);
+  const tr = h("tr", {class:(fixed ? "" : "rg") + (isOpen ? " open" : "") + (live ? " live" : ""), tabindex:fixed ? null : "0", "aria-expanded":fixed ? null : String(isOpen), "data-key":key},
+    h("td", null, range(r.first, r.last)),
+    legCell(r.zisk, p.zisk != null ? [p.zisk, r.blocks] : null), legCell(r.airbender, p.airbender != null ? [p.airbender, r.blocks] : null),
+    settledCell(r),
+    h("td", {class:"r"}, r.settle_s != null ? dur(r.settle_s) : dash()),
+    h("td", {class:"r"}, st.gas != null ? fmt(st.gas/1e6, 2) + " M" : dash()),
+    h("td", null, st.tx ? (st.url ? ext(st.url, short(st.tx), "mono") : h("span", {class:"mono", title:st.tx}, short(st.tx))) : dash()),
+    h("td", {class:"r small"}, r.last_ts ? ago(D.now - r.last_ts) : ""));
+  if (fixed){ tr.firstChild.style.fontWeight = "600"; return tr; }
+  const toggle = () => { if (open.has(key)) open.delete(key); else { open.set(key, null); loadDetail(key); } paint(); };
+  tr.onclick = e => { if (!e.target.closest("a")) toggle(); };
+  tr.onkeydown = e => { if (e.key === "Enter" || e.key === " "){ e.preventDefault(); toggle(); } };
+  return tr;
+}
+const HEADS = [["Range"], ["ZisK range proof"], ["Airbender range proof"], ["Settled"], ["Settled in", "r", "from the range's last block to its settlement transaction"], ["Gas", "r"], ["Transaction"], ["Last block", "r"]];
+function tableOf(items, hit){
+  const body = h("tbody");
+  let lastLive = null;
+  for (const r of items){
+    const tr = rangeRow(r, HEADS.length, hit != null); body.append(tr);
+    if (tr.classList.contains("live")) lastLive = tr;
+    const key = `${r.first}-${r.last}`;
+    if (hit != null) body.append(h("tr", {class:"sub"}, h("td", {colspan:String(HEADS.length)}, detail(r, hit))));
+    else if (!r.kind && open.has(key)) body.append(h("tr", {class:"sub"}, h("td", {colspan:String(HEADS.length)}, detail(open.get(key)))));
+  }
+  if (lastLive) lastLive.classList.add("lastlive");
+  return h("table", null, h("thead", null, h("tr", null, HEADS.map(c => h("th", {class:c[1], title:c[2]}, c[0])))), body);
+}
+function paint(){
+  const items = (D.items || []).concat(older), host = clear($("ranges"));
+  host.append(items.length ? tableOf(items) : h("div", {class:"empty"}, "No range yet."));
+  $("older").classList.toggle("hidden", !nextBefore);
+}
+
+// ---------- one range: its blocks and the proofs that cover them
+function proofCell(p, span, first, last){
+  const [name, color] = SYS[p.system] || [p.system, "--ink2"], lo = Math.max(p.first, first), hi = Math.min(p.last, last);
+  const chk = CHECK[p.check] || ["idle", p.check || ""];
+  const who = h("div", {class:"who"}, h("i", {style:`background:var(${color})`}), p.blocks === 1 ? secs(p.ms) : `${tail(lo, hi)} · ${secs(p.ms)}`);
+  if (span === 1) return h("td", {class:"pf one", title:[name, size(p.size), p.gpu != null ? "GPU " + p.gpu : null, chk[1], p.steps ? big(p.steps) + " steps" : null].filter(Boolean).join(" · ")}, who);
+  const facts = [size(p.size), p.gpu != null ? "GPU " + p.gpu : null, p.steps ? big(p.steps) + " steps" : null].filter(Boolean).join(" · ");
+  const what = p.whole ? "the whole range in one proof" : `one proof of ${p.blocks} blocks`;
+  return h("td", {class:"pf", rowspan:String(span), title: span < 4 ? [what, facts, chk[1]].join(" · ") : null}, who,
+    span > 2 ? h("div", null, what) : null, h("div", null, facts), span > 3 ? h("div", null, g(chk[0], chk[1])) : null);
+}
+function blockTable(d, hit){
+  const rows = d.block_rows || [], pr = d.proofs || [], cols = ["zisk", "airbender"].filter(k => d[k] || rows.some(r => r[k] != null));
+  const single = rows.some(r => r.single != null), now = D.now;
+  const body = h("tbody");
+  rows.forEach((r, i) => {
+    const tr = h("tr", {class: r.number === hit ? "hit" : null}, h("td", {class:"n"}, int(r.number)), h("td", {class:"r"}, r.timestamp ? ago(now - r.timestamp) : "–"),
+      h("td", {class:"r"}, r.gas_used != null ? fmt(r.gas_used/1e6, 1) : "–"), h("td", {class:"r"}, r.tx_count != null ? int(r.tx_count) : "–"));
+    if (r.flag){ tr.append(h("td", {class:"pf one", colspan:String(cols.length + (single ? 1 : 0))}, h("span", {class:"flag", title:r.flag}, glyph("critical"), r.flag.length > 60 ? r.flag.slice(0, 59) + "…" : r.flag))); body.append(tr); return; }
+    for (const k of cols){
+      const id = r[k], prev = i > 0 && !rows[i-1].flag ? rows[i-1][k] : undefined;
+      if (id == null){ if (i === 0 || prev != null || rows[i-1].flag){ let n = 1; while (i + n < rows.length && rows[i+n][k] == null && !rows[i+n].flag) n++;
+          tr.append(h("td", {class:"dash", rowspan:String(n)}, d.state === "proving" ? g("pending", "pending") : "–")); } continue; }
+      if (prev === id) continue;
+      let n = 1; while (i + n < rows.length && rows[i+n][k] === id && !rows[i+n].flag) n++;
+      tr.append(proofCell(pr[id], n, d.first, d.last));
+    }
+    if (single) tr.append(r.single != null ? proofCell(pr[r.single], 1, d.first, d.last) : h("td", {class:"dash"}, "–"));
+    body.append(tr);
+  });
+  return h("table", null, h("thead", null, h("tr", null, h("th", null, "Block"), h("th", {class:"r"}, "Age"), h("th", {class:"r"}, "Mgas"), h("th", {class:"r"}, "Txs"),
+    cols.map(k => h("th", null, SYS[k][0] + " proof")), single ? h("th", {title:"an optional proof of one block, made when the prover is idle"}, "Single-block proof") : null)), body);
+}
+function legFacts(k, l){
+  const [name, color] = SYS[k];
+  if (!l) return null;
+  const st = l.stages ? Object.keys(l.stages).filter(x => l.stages[x] != null && l.stages[x] >= 50).map(x => `${STAGE[x] || x} ${secs(l.stages[x])}`).join(" · ") : "";
+  const chk = l.check === "match" ? "public values match the chain" : l.check === "mismatch" ? "public values MISMATCH" : l.check === "unavailable" ? "public values not recorded; the settled block hash matches" : null;
+  return h("div", null, h("h3", null, h("i", {style:`background:var(${color})`}), `${name} range proof`),
+    h("p", null, l.state === "proved" ? [h("b", null, secs(l.ms)), st ? ` · ${st}` : ""] : l.state === "failed" ? [h("b", null, "failed"), l.reason ? ` · ${l.reason}` : ""] : l.state === "none" ? (l.reason || "not proved") : "proving"),
+    l.state === "proved" ? h("p", null, [size(l.size), l.gpu != null ? "GPU " + l.gpu : null, l.steps ? big(l.steps) + " steps" : null, l.witness_bytes ? "witness " + size(l.witness_bytes) : null, l.attempt > 1 ? `attempt ${l.attempt}` : null].filter(Boolean).join(" · ")) : null,
+    l.state === "proved" && chk ? h("p", null, chk) : null);
+}
+function detail(d, hit){
+  if (!d) return h("div", {class:"empty"}, "Loading the blocks…");
+  if (d.missing) return h("div", {class:"empty"}, "The tracker has no record of this range.");
+  const ss = d.settlements || [], st = d.settlement;
+  const sett = h("div", null, h("h3", null, "Settlement"),
+    ss.length ? ss.map(x => h("p", null, h("b", null, `${x.legs} of ${x.threshold} on ${x.chain === "local" ? "a local test chain" : x.chain}`), x.status !== "confirmed" ? ` · ${x.status}` : "",
+        x.l1_block ? ` · block ${int(x.l1_block)}` : "", x.gas != null ? ` · ${int(x.gas)} gas` : "", x.check === "match" ? " · state root matches" : x.check === "mismatch" ? " · state root MISMATCH" : "", h("br"),
+        x.url ? ext(x.url, x.tx, "mono tx") : h("span", {class:"mono tx"}, x.tx), h("br"), x.at ? stamp(x.at) + (d.last_ts ? `, ${dur(x.at - d.last_ts)} after the last block` : "") : ""))
+      : h("p", null, st && st.status === "reported" ? ["posted, not read on chain yet · ", st.url ? ext(st.url, short(st.tx), "mono") : short(st.tx)] : st && st.reason ? st.reason : d.note ? d.note : d.state === "failed" || d.state === "unsettled" ? "not settled" : "not settled yet"));
+  return h("div", {class:"detail"}, h("div", {class:"tablewrap"}, (d.block_rows || []).length ? blockTable(d, hit) : h("div", {class:"empty"}, "Block records of this range are no longer kept.")),
+    h("div", {class:"facts"}, legFacts("zisk", d.zisk), legFacts("airbender", d.airbender), sett));
+}
+async function loadDetail(key){
+  try { const r = await fetch(`/api/proofs/range/${key}`, {cache:"no-store"}), d = await r.json(); if (open.has(key)){ open.set(key, d); paint(); } }
+  catch (e) { if (open.has(key)){ open.set(key, {missing:true}); paint(); } }
+}
+
+// ---------- a block asked for by number
+async function focusBlock(n){
+  const host = $("focus"); host.classList.remove("hidden");
+  const close = h("a", {class:"iconbtn", href:"/proofs"}, "Close");
+  clear(host).append(h("div", {class:"thead"}, h("b", null, `Block ${int(n)}`), h("span", {class:"small"}, "looking it up…"), h("span", {class:"grow"}), close));
+  try {
+    const d = await (await fetch(`/api/proofs/block/${n}`, {cache:"no-store"})).json();
+    if (d.missing){ host.querySelector(".small").textContent = "is in no range the tracker knows"; return; }
+    host.querySelector(".small").textContent = `is in range ${range(d.first, d.last)}`;
+    const wait = () => { if (!D) return setTimeout(wait, 200); host.append(h("div", {class:"tablewrap focus"}, tableOf([d], n))); };
+    wait();
+  } catch (e) { host.querySelector(".small").textContent = "tracker not reachable"; }
+}
+$("find").onsubmit = e => { e.preventDefault(); const v = $("findN").value.replace(/[^0-9]/g, ""); if (v) location.href = `/proofs?block=${v}`; };
+
+// ---------- data
+function chrome(d){ $("network").textContent = d.network || ""; if (d.version){ $("version").textContent = d.version; $("version").title = d.version; } }
+async function tick(){
+  const wantSer = !SER || SER.window !== W || Date.now() - serAt > 60000;
+  try {
+    const r = await fetch(`/api/proofs?limit=40${wantSer ? "&window=" + W : ""}`, {cache:"no-store"});
+    if (!r.ok) throw new Error(r.status);
+    const d = await r.json(); chrome(d);
+    if (!d.source || !d.source.ok) throw new Error("tracker");
+    D = d; lastOk = Date.now(); document.body.classList.remove("stale");
+    if (d.series){ SER = d.series; serAt = Date.now(); }
+    if (!older.length) nextBefore = d.next_before;
+    tiles(); pill(); incidents(); paint();
+    if (d.series){ windowTiles(); charts(); }
+    for (const [key, v] of open) if (v && v.state !== "settled" && !v.missing) loadDetail(key);
+  } catch (e) {
+    document.body.classList.add("stale");
+    $("updated").textContent = "Tracker not reachable";
+  }
+}
+$("older").onclick = async () => {
+  if (!nextBefore) return;
+  const d = await (await fetch(`/api/proofs?limit=60&before=${nextBefore}`, {cache:"no-store"})).json();
+  older.push(...(d.items || [])); nextBefore = d.next_before; paint();
+};
+function paintWin(){ for (const b of $("win").querySelectorAll("button")) b.setAttribute("aria-pressed", String(b.dataset.w === W)); }
+$("win").onclick = e => { const b = e.target.closest("button"); if (!b) return; W = b.dataset.w; store.set("zdash.pwin2", W); paintWin(); windowTiles(); tick(); };
+
+applyTheme(theme); paintWin(); windowTiles(); tick(); setInterval(tick, 5000);
+setInterval(() => { if (lastOk) $("updated").textContent = `Updated ${ago((Date.now() - lastOk)/1000)}`; }, 1000);
+let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(charts, 120); });
+if (/^\d{1,12}$/.test(urlq.get("block") || "")) focusBlock(+urlq.get("block"));
+</script>
+</body>
+</html>

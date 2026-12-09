@@ -12,6 +12,7 @@
 #include <cstring>
 #include <regex>
 
+#include "events.hpp"
 #include "settlement.hpp"
 #include "subprocess.hpp"
 
@@ -171,7 +172,11 @@ FinalizeOutcome RealSession::finalize(const FinalizeInput& in) {
   req.input_path = zin.string();
   read_file(zin, &req.envelope);
   ProofResult pr = cfg_.producer->produce(req);
-  if (!pr.status.ok()) return fail(pr.status.code, pr.status.message);
+  if (!pr.status.ok()) {
+    events_emit("\"event\":\"finalize\",\"ok\":false,\"from\":" + std::to_string(in.from_block) + ",\"to\":" + std::to_string(in.to_block) +
+                ",\"code\":" + std::to_string(pr.status.code) + ",\"error\":" + json_quote(pr.status.message.substr(0, 300)));
+    return fail(pr.status.code, pr.status.message);
+  }
   out.proof = std::move(pr.proof);
 
   std::smatch sm;
@@ -179,6 +184,11 @@ FinalizeOutcome RealSession::finalize(const FinalizeInput& in) {
   const auto ms = [](auto a, auto b) { return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count(); };
   std::cerr << "eez_prover finalize " << in.from_block << ".." << in.to_block << " input_bytes=" << req.envelope.size()
             << " emu_steps=" << steps << " emu_ms=" << ms(t1, t2) << " total_ms=" << ms(t0, std::chrono::steady_clock::now()) << " P=" << hex(std::string(reinterpret_cast<const char*>(guest_p.data()), 32)) << " digest_ok=1\n";
+  events_emit("\"event\":\"finalize\",\"ok\":true,\"from\":" + std::to_string(in.from_block) + ",\"to\":" + std::to_string(in.to_block) +
+              ",\"p\":\"" + hex(std::string(reinterpret_cast<const char*>(guest_p.data()), 32)) + "\",\"terminalHash\":\"" +
+              hex(std::string(reinterpret_cast<const char*>(in.terminal_hash.data()), 32)) + "\",\"proofSystem\":\"" + hex(s.proof_system) +
+              "\",\"inputBytes\":" + std::to_string(req.envelope.size()) + ",\"emuSteps\":" + (steps == "?" ? "null" : steps) +
+              ",\"emuMs\":" + std::to_string(ms(t1, t2)) + ",\"ms\":" + std::to_string(ms(t0, std::chrono::steady_clock::now())));
   return out;
 }
 

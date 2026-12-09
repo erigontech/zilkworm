@@ -14,7 +14,9 @@ from urllib.parse import parse_qs, urlparse
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import indexer  # noqa: E402
+import eez  # noqa: E402
 import membership  # noqa: E402
+import ranges  # noqa: E402
 from indexer import GRACE_S, connect, decode_publics  # noqa: E402
 
 CSP = ("default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; "
@@ -55,8 +57,8 @@ def dist(xs):
 
 
 class Api:
-    def __init__(self, cfg, ix):
-        self.cfg, self.ix = cfg, ix
+    def __init__(self, cfg, ix, rec=None):
+        self.cfg, self.ix, self.rec = cfg, ix, rec
 
     def db(self):
         return connect(self.cfg["db"])
@@ -235,6 +237,63 @@ class Api:
             out = membership.window(db, before, lim, flt, roles=self.cfg.get("block_roles") or membership.ROLES, explorers=ex)
             out["head"] = self.ix.state.get("erigon_head")
             return out
+        finally:
+            db.close()
+
+    LOOP_KEYS = ("state", "chainTip", "provenHead", "settledTerminal", "provenLag", "settledLag", "behind", "behindReason",
+                 "settleHalted", "settleHaltReason", "updatedAt", "lastError", "mode", "jumps", "settleChain", "settleChainId")
+    POST_KEYS = ("chain", "chainId", "contract", "contractUrl", "state", "reason", "queued", "posted", "skipped", "failed")
+
+    def roles(self):
+        return self.cfg.get("block_roles") or membership.ROLES
+
+    def explorers(self):
+        return {c["name"]: c.get("explorer_tx") for c in self.cfg.get("settlement_chains", [])}
+
+    def ranges(self, qs):
+        """Range lines, newest first; the first page adds heads, the last settlement and incidents, `window` adds chart rows."""
+        lim = max(1, min(200, int(qs.get("limit", 40))))
+        before = int(qs["before"]) if qs.get("before") else None
+        win = qs.get("window")
+        if win is not None and win not in ranges.WINDOWS:
+            raise ValueError(win)
+        db = self.db()
+        try:
+            st = self.ix.state
+            loop = st.get("loop_status") or {}
+            out = ranges.lines(db, before, lim, roles=self.roles(), explorers=self.explorers(), head=st.get("erigon_head"))
+            out.update(now=time.time(), chain_id=self.ix.chain_id, head=st.get("erigon_head"), head_ts=st.get("erigon_head_ts"))
+            if not before:
+                ids = list(ranges.ids_of(self.roles(), None))
+                qm = ",".join("?" * len(ids))
+                last = db.execute("""SELECT * FROM settlement WHERE coalesce(proof_system,'')<>'mock' AND status='confirmed'
+                    ORDER BY anvil_time DESC LIMIT 1""").fetchone()
+                out["loop"] = dict({k: loop.get(k) for k in self.LOOP_KEYS},
+                                   posting={k: (loop.get("publicSettle") or {}).get(k) for k in self.POST_KEYS} if loop.get("publicSettle") else None)
+                out["proved_through"] = loop.get("provenHead") or db.execute(
+                    f"SELECT max(block_number) FROM proof WHERE is_mock=0 AND prover_id IN ({qm})", ids).fetchone()[0]
+                out["settled_through"] = loop.get("settledTerminal") or (last["terminal_number"] if last else None)
+                out["last_settlement"] = dict(membership.settlement(last), first=last["anchor_number"] + 1,
+                                              last=last["terminal_number"]) if last else None
+                out["incidents"] = ranges.incidents(db)
+            if win:
+                out["series"] = ranges.series(db, win, roles=self.roles())
+            return out
+        finally:
+            db.close()
+
+    def range(self, first, last):
+        db = self.db()
+        try:
+            return ranges.detail(db, first, last, roles=self.roles(), explorers=self.explorers())
+        finally:
+            db.close()
+
+    def range_of(self, n):
+        db = self.db()
+        try:
+            k = ranges.find(db, n, self.roles())
+            return ranges.detail(db, *k, roles=self.roles(), explorers=self.explorers()) if k else None
         finally:
             db.close()
 
@@ -496,12 +555,17 @@ class Api:
                         rows.append(json.loads(ln))
         except (OSError, TypeError, ValueError) as e:
             err = "no B1 shadow file" if path is None else f"cannot read B1 shadow file: {type(e).__name__}"
-        keep = ("l1_block", "l1_tx", "window", "blocks", "txs", "status", "reason", "emu_steps", "emu_ms", "calldata_bytes", "emu_p")
-        items = [{k: r.get(k) for k in keep} for r in rows if isinstance(r, dict)]
         st = {}
-        for r in items:
-            st[r["status"]] = st.get(r["status"], 0) + 1
-        return {"error": err, "total": len(items), "counts": st, "items": items[::-1][:int(qs.get("limit", 300))]}
+        for r in rows:
+            if isinstance(r, dict):
+                st[r.get("status")] = st.get(r.get("status"), 0) + 1
+        db = self.db()
+        try:
+            out = eez.model(db, self.cfg, self.rec.state if self.rec else {}, limit=max(1, min(500, int(qs.get("limit", 100)))))
+        finally:
+            db.close()
+        out["shadow"] = {"error": err, "total": sum(st.values()), "counts": st}
+        return out
 
     def status(self, qs):
         return {"indexer": dict(self.ix.state)}
@@ -519,6 +583,9 @@ def make_handler(cfg, api):
               (re.compile(r"^/api/blocks$"), lambda m, q: api.blocks(q)),
               (re.compile(r"^/api/membership$"), lambda m, q: api.membership(q)),
               (re.compile(r"^/api/blocks/(\d+)$"), lambda m, q: api.block(int(m.group(1)))),
+              (re.compile(r"^/api/ranges$"), lambda m, q: api.ranges(q)),
+              (re.compile(r"^/api/ranges/(\d{1,12})-(\d{1,12})$"), lambda m, q: api.range(int(m.group(1)), int(m.group(2)))),
+              (re.compile(r"^/api/ranges/block/(\d{1,12})$"), lambda m, q: api.range_of(int(m.group(1)))),
               (re.compile(r"^/api/provers$"), lambda m, q: api.prover_list(q)),
               (re.compile(r"^/api/provers/([A-Za-z0-9._-]+)$"), lambda m, q: api.prover(m.group(1))),
               (re.compile(r"^/api/aggregates$"), lambda m, q: api.aggregates(q)),
@@ -571,7 +638,7 @@ def make_handler(cfg, api):
             if PAGES.match(u.path):
                 host = host_of(self.headers.get("Host"))
                 m = re.match(r"^/block/(\d+)$", u.path)
-                to = "/eez" if u.path == "/eez" else f"/proving/block/{m.group(1)}" if m else "/proving"
+                to = "/eez" if u.path == "/eez" else f"/proofs?block={m.group(1)}" if m else "/proofs"
                 self.send_response(302)
                 self.send_header("Location", f"http://{host}:{cfg.get('dashboard_port', 8590)}{to}")
                 self.send_header("Content-Length", "0")
@@ -617,7 +684,9 @@ def main():
     cfg["allowed_hosts"] = {host_of(h) for h in ["127.0.0.1", "localhost"] + binds + a.allowed_host}
     ix = indexer.Indexer(cfg)
     ix.start()
-    api = Api(cfg, ix)
+    rec = eez.Recorder(cfg, connect)
+    rec.start()
+    api = Api(cfg, ix, rec)
     servers = []
     for b in dict.fromkeys(binds):
         try:

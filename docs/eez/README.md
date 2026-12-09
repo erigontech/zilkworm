@@ -23,7 +23,7 @@ Zilkworm as a validity-proof system for EEZ rollups (Rollup0 profile). EEZ calls
 | ZilkwormProofSystem | `contracts/src/ZilkwormProofSystem.sol`, integration test `contracts/it/` | `design.md` |
 | Public input vectors | `zilk_core/core/eez/testdata/`, `rollup/vectors/gen_eez_public_inputs_v1.py` | `docs/rollup/eez_guest.md` |
 | Devnet | Kurtosis enclave of eez-rollup0 at pin `4c20a5bb`, shadow runner `tools/scripts/eez_b1_shadow.py` | `running.md` |
-| Tracker page | `gnoproofs/` `/eez`, fed by the shadow JSONL | `gnoproofs/README.md` |
+| Dashboard page | `/eez` on the node dashboard: what EEZ is, proof systems, one line per batch; records kept by the tracker from the server's `--events-file` and the devnet L1 | `tools/dashboard/README.md`, `gnoproofs/README.md` |
 
 ## Phase status
 

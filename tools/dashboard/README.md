@@ -45,17 +45,30 @@ JSON, see `config.example.json`. Flags override it (`--node-log`, `--log NAME=PA
 | `views` | Python files adding pages to the web view (`--view PATH`); each defines `view(cfg, feed, status)` returning an object with `nav` (top bar links: `href`, `label`, `icon` as an SVG path) and `get(path, qs)` giving `(body, content_type)` or `None` |
 | `view_opts` | options for those pages (`--view-opt NAME=VALUE`) |
 
-## Proving and settlement view
+## Proofs view
 
-`proving_view.py` adds Blocks, Proving and Settlement tabs to the top bar, beside Overview and Logs:
+`proving_view.py` adds one Proofs tab to the top bar, beside Overview and Logs:
 
     tools/dashboard/node_dashboard.py --node-log PATH --web --view tools/dashboard/proving_view.py --view-opt tracker=http://127.0.0.1:8592
 
-It reads the gno-proofs tracker API (`gnoproofs/server.py`) every 15 s and the node head from the node log. `/proving` answers three questions on one screen: how far proving is behind the node head and whether it is running, the last settlement on a public chain, and what each prover proved (time per block over the blocks it proved, multi-block proofs drawn wide, gaps between runs collapsed), with the recent range proofs beside it (click a row for its blocks). MOCK emulator runs are kept out of the proving numbers and named once. `/proving/proofs` lists every proof; `/proving/block/N` shows one block. `/blocks` lists the newest blocks live, one row per block with a chip per proof and a bracket per range carrying its range proofs and settlement; hover or click a chip for its details. `/settlement` lists recent settlements with both range proofs, the 2 of 2 result and the transaction. Data endpoints: `/api/proving?window=24h|7d|30d|all`, `/api/proving/blocks?from=&to=`, `/api/proving/proofs?prover=&offset=&limit=`, `/api/proving/block/N`, `/api/proving/membership?filter=all|pending|open&limit=&before=`, `/api/proving/settlement`.
+`/proofs` (`proofs_view.html`) reads the gno-proofs tracker (`gnoproofs/server.py`, `/api/ranges`) every 5 s and the node head from the node log.
 
-`redirect.py` keeps an old address answering by redirecting it, e.g. `redirect.py --bind 127.0.0.1 --port 8591 --to-port 8590 --to-path /proving`.
+| Part of the page | Answers |
+|---|---|
+| State beside the title | Is the chain being proved and settled right now |
+| Six figures | Head, proved through, settled through (each with blocks behind), age of the last settlement, ranges verified 2 of 2 in the window, gas per settlement |
+| Three charts (window 1 h, 6 h, 24 h) | Seconds from a range's last block to both range proofs and to settlement; range proof time of ZisK and of Airbender; share of blocks in a settled range per interval |
+| Incidents | Failures and jumps of the last 24 hours, collapsed; older open incidents are counted, not listed |
+| Ranges table | One line per range, newest first: ZisK range proof, Airbender range proof, the 2 of 2 result, time from the last block to settlement, gas, transaction. Ranges in flight sit on top; blocks between ranges that were never proved are one line with the reason |
+| An opened line | The range's blocks (age, gas, transactions) with each proof drawn across the blocks it covers: ZisK block proofs, Airbender block proofs or the one-pass range proof, an optional single-block proof. A block is marked only when no proof covers it or a proof failed. Beside them: range proof steps, sizes, public values check, the settlement |
 
-`eez_view.py` adds an EEZ tab (`--view tools/dashboard/eez_view.py --view-opt eez_shadow=<b1 shadow jsonl> --view-opt eez_onchain=<real-proof batches jsonl>`): shadow totals and the batches settled with real proofs.
+`/proofs?block=N` opens the range that holds block N. The old pages (`/blocks`, `/proving`, `/proving/proofs`, `/proving/block/N`, `/settlement`) redirect to `/proofs`. Data endpoints: `/api/proofs?window=1h|6h|24h&limit=&before=`, `/api/proofs/range/<first>-<last>`, `/api/proofs/block/N`.
+
+`redirect.py` keeps an old address answering by redirecting it, e.g. `redirect.py --bind 127.0.0.1 --port 8591 --to-port 8590 --to-path /proofs`.
+
+## EEZ view
+
+`eez_view.py` adds an EEZ tab (`--view tools/dashboard/eez_view.py --view-opt tracker=http://127.0.0.1:8592`). `/eez` (`eez_view.html`) first says what EEZ is and how the prover plugs in, with one diagram, then shows the tracker's `/api/eez`: whether a devnet and the ProveStream service are up, the last run's figures (batches accepted 2 of 2, time to both proofs, gas, calldata), the registered proof systems and one line per batch with both proofs. With no devnet running it says so and shows the last recorded run. `--view-opt eez_shadow=<shadow jsonl>` and `eez_onchain=<single-proof batches jsonl>` feed the "Earlier phases" lines and the EEZ metrics.
 
 Tests: `python3 -m unittest test_proving_view` in `tools/dashboard`.
 
