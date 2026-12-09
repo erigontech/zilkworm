@@ -137,21 +137,31 @@ class CritReadGate {
     }
 
     void enter_background_(unsigned n) noexcept {
+        // Fast path: no critical reader, so no width. Re-check after taking the place: a lookup
+        // that began in between sends this unit through the gate instead of past it.
         if (critical_.load(std::memory_order_relaxed) == 0) {
             inflight_.fetch_add(1, std::memory_order_relaxed);
-            return;
+            if (critical_.load(std::memory_order_relaxed) == 0) return;
+            inflight_.fetch_sub(1, std::memory_order_relaxed);
         }
         uint64_t t0 = 0;
+        bool listed = false;
         try {
             std::unique_lock lk{mu_};
+            // Listed before the predicate check, so a wake cannot slip between the two.
+            waiters_.fetch_add(1, std::memory_order_relaxed);
+            listed = true;
             while (critical_.load(std::memory_order_relaxed) != 0 &&
                    inflight_.load(std::memory_order_relaxed) >= n) {
                 if (t0 == 0) t0 = now_ns_();
                 cv_.wait(lk);
             }
+            waiters_.fetch_sub(1, std::memory_order_relaxed);
+            listed = false;
             inflight_.fetch_add(1, std::memory_order_relaxed);
         } catch (...) {
             // A lock that cannot be taken must not fail the read: run it ungated.
+            if (listed) waiters_.fetch_sub(1, std::memory_order_relaxed);
             inflight_.fetch_add(1, std::memory_order_relaxed);
         }
         if (t0 != 0) {
@@ -162,18 +172,20 @@ class CritReadGate {
 
     void leave_background_() noexcept {
         const unsigned before = inflight_.fetch_sub(1, std::memory_order_relaxed);
-        // A place given back under an active critical read may let a waiter start. The lock keeps
-        // the notify from racing a waiter's predicate check (a lost wakeup would stall warming).
-        if (before <= width_.load(std::memory_order_relaxed) && critical_.load(std::memory_order_relaxed) != 0) {
+        // One freed place under an active critical read lets one waiter start; and nothing waits
+        // unless a critical read is in, so no other release takes the lock.
+        if (before <= width_.load(std::memory_order_relaxed) && critical_.load(std::memory_order_relaxed) != 0 &&
+            waiters_.load(std::memory_order_relaxed) != 0) {
             try {
                 std::lock_guard lk{mu_};
-                cv_.notify_all();
+                cv_.notify_one();
             } catch (...) {
             }
         }
     }
 
     void wake_all_() noexcept {
+        if (waiters_.load(std::memory_order_relaxed) == 0) return;  // the common case: no lock on the engine's reads
         try {
             std::lock_guard lk{mu_};
             cv_.notify_all();
@@ -193,6 +205,7 @@ class CritReadGate {
     std::atomic<unsigned> width_;
     std::atomic<unsigned> critical_{0};
     std::atomic<unsigned> inflight_{0};
+    std::atomic<unsigned> waiters_{0};
     std::atomic<uint64_t> held_{0}, held_ns_{0};
     std::atomic<uint32_t> sample_n_{0};
     std::atomic<uint64_t> samples_{0};
