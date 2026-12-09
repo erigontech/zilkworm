@@ -1,6 +1,16 @@
 # A range is accepted only when a ZisK proof and an Airbender proof agree
 
-The settlement contract `contracts/src/GnosisRangeVerifierMulti.sol` accepts a Gnosis block range only when two independent proof systems, ZisK and Airbender, each verify a proof of the same 256-byte public values. Public values: `public_inputs.md`. Single-leg contract: `settlement.md`. ZisK leg: `wrapper.md`.
+The settlement contract `contracts/src/GnosisRangeVerifierMulti.sol` accepts a Gnosis block range only when two proof systems over one guest program, ZisK and Airbender, each verify a proof of the same 256-byte public values. Public values: `public_inputs.md`. Single-leg contract: `settlement.md`. ZisK leg: `wrapper.md`.
+
+## What 2 of 2 covers
+
+| Covered | Not covered |
+|---|---|
+| A soundness bug in either zkVM, its prover or its verifier: a forged proof must pass both | The guest program: the EVM, the Gnosis rules and the witness checks are one code base, so both legs prove the same wrong execution |
+| | The witness path: both legs get one witness from one node through one proving service |
+| | Canonicality: the poster picks the chain (`settlement.md`) |
+
+2 of 2 is not client diversity. Real diversity needs a second guest program or a second EVM as a third leg (future work).
 
 ## Both legs prove one statement
 
@@ -91,7 +101,7 @@ The wrap verifier reports each proof to a registry. `AirbenderNullRegistry` acce
 | Airbender leg alone, Sepolia `eth_estimateGas` | 4,191,627 gas |
 | Range proof artifact (zlib) / calldata / ZisK proof | 505 KB / 64,726 B / 6,752 B |
 
-Every runtime is under the 24,576-byte limit. The receipt figure uses `AirbenderNullRegistry`; upstream reports 3,289,095 gas with a registry that stores the mark. Sepolia prices code deposit and calldata above Osaka, so its receipts run higher.
+Every runtime is under the 24,576-byte limit. The receipt figure uses `AirbenderNullRegistry`; upstream reports 3,289,095 gas with a registry that stores the mark. The 4,625,304 gas on Sepolia against 3.70M on a local Osaka anvil comes from the calldata floor, not from code deposit (a submit deploys no code). Replaying the same Sepolia transaction with `cast run` gives 3,697,106 gas under `osaka`, `prague` and `cancun` rules and exactly 4,625,304 under `amsterdam` rules. The gas is 15,000 + 64 x calldata bytes: 72,036 bytes give 4,625,304 (two transactions checked) and 72,100 bytes give 4,629,400 (two checked). Execution plus standard calldata cost (3,722,806) is below that, so the floor binds and adds 902,498 gas; opcode repricing adds 25,700 more. Sepolia's fork name is inferred from the replay equality, not read from the node. The Airbender proof is 64,726 of the 72,036 calldata bytes.
 
 ## The range prover runs one bundle through every stage
 
