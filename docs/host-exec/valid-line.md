@@ -69,6 +69,7 @@ strict thresholds), printed so the windows stop re-deriving it. 1 = stalled,
 | `prewarm_keys` | trie paths the speculative pass produced |
 | `cap_us` | the serial-pass release cap asked for this block (`--exec-start-cap-us`, or the one `--exec-start-cap-us-choices` drew), counted from the start of the speculation stage, so read `us.spec_setup` beside it. Absent when neither flag is given, and on a block that is not speculated |
 | `late_sweep` | 0 or 1: the block's `--respec-late-sweep random` draw (a hash of its number, independent of the cap's). Present only under `random`, on blocks that are speculated; the sweep runs only with the race and `--respec` |
+| `respec_plan` | 0 or 1: the block's `--respec-plan random` draw (1 = the plan's sweep runs on a re-speculation worker). Present only under `random`, on speculated blocks |
 | `srace` | 0 or 1: the block's `--spec-race-serial random` draw (hash of its number). Present only under `random`, on speculated blocks |
 | `exec_start` | 0 or 1: the block's `--exec-start random` draw (1 = pipelined). Present only under `random`, on speculated blocks |
 | `pipe_waits` / `pipe_wait_us` | pipelined blocks: the serial pass's waits on a capture still to come before the barrier would have released, and their us (they replace `us.spec_wait`) |
@@ -337,6 +338,7 @@ the wall time over all of it. In none of the sums.
 | `warm_late_keys` / `warm_late_us` | --warm-reads late, the previous block's, as rwo_* are: the read-only paths warmed 32 wide on the pool between the reply and the check above, and that drain's wall |
 | `warm_ro_keys` / `warm_wr_keys` | --warm-reads: the distinct paths of each class in this block's warming, read-only and written; a key a later transaction wrote is in both (a copy per class) and warmed in each |
 | `warm_ro_mf` / `warm_wr_mf` | the warming threads' own major faults over each class's pre-reply drain (warm_ro_mf is 0 with late: the read-only class drains after the reply) |
+| `crit_gate` / `crit_held` / `crit_held_us` / `crit_samples` / `crit_inflight` | --crit-read-gate, with --log-detail; all absent with the gate off. The width the gate ran at; the background units (one key lookup or warm walk each) that had to wait behind the engine's database reads, and their summed wait; the engine lookups that sampled the store device's `inflight` file (one in sixteen); and those readings as a histogram, comma separated, by bucket: 0, 1-2, 3-4, 5-8, 9-16, 17-32, 33-64, 65+ |
 | `xt_pre_us` / `xt_insert_us` / `xt_respec_us` / `xt_rest_us` | exec split (plan 4 1c): exec start to insert_block; insert_block's wall (minus `ser_block` = header/body checks + processor ctor/dtor); early-fold loop end + respec stop/joins; the rest to exec's end |
 | `fin_defer_us` | the root check's finish_deferred join (receipts root + bloom), inside `root` |
 | `ent_pin_us` / `ent_fault_us` | execute() entry (plan 4 1d): the engine pin's get/setaffinity; the fault samples |
@@ -392,7 +394,8 @@ first capture not published when the serial pass was to start).
 | `respec_gas_in` | jobs queued only because of `--respec-job-gas used`: declared limit over 3 M, first capture used at most 3 M (0 with the default `limit`) |
 | `respec_heavy` | second captures that used more than 3 M gas (what the `stop_respec` join can wait for) |
 | `respec_stop_us` | the `stop_respec()` join after the serial pass, on the engine thread |
-| `respec_map_us` | the sweep (map and prediction) before the serial pass starts |
+| `respec_map_us` | the plan on the engine thread: with `--respec-plan engine` the sweep (map and prediction) before the serial pass starts; with `worker` only its set-up (the table's round-two slots and the maps the pass reads) |
+| `respec_mapw_us` | `--respec-plan worker`: the plan's sweep on the re-speculation worker, beside the serial pass (0 in engine mode) |
 | `respec_wait_us` | the serial pass waiting for second captures that threads were making (kept with the serial meter off, too) |
 | `respec_check_us` | its checks of the second captures it was given (the serial meter's: 0 with the meter off) |
 

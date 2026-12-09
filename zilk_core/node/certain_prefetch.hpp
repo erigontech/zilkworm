@@ -115,8 +115,8 @@ class CertainPrefetch {
         uint64_t scout_us{0};    //!< the readers' time over them
     };
 
-    CertainPrefetch(HostDb& db, FlatCache& flat, unsigned threads)
-        : db_{db}, flat_{flat}, readers_{std::max(1u, threads)} {
+    CertainPrefetch(HostDb& db, FlatCache& flat, unsigned threads, CritReadGate* crit_gate = nullptr)
+        : db_{db}, flat_{flat}, crit_gate_{crit_gate}, readers_{std::max(1u, threads)} {
         for (auto& t : readers_) t = std::thread([this] { run_(); });
     }
     ~CertainPrefetch() {
@@ -355,6 +355,8 @@ class CertainPrefetch {
                 auto timed = [&](const CertainJob& j) {
                     const auto t0 = std::chrono::steady_clock::now();
                     try {
+                        // --crit-read-gate: one key (and its code follow-up) is one background unit.
+                        const CritReadGate::ReadScope unit{crit_gate_, CritReadGate::Role::kBackground};
                         read_one_(be, j);
                     } catch (...) {
                     }
@@ -429,6 +431,7 @@ class CertainPrefetch {
 
     HostDb& db_;
     FlatCache& flat_;
+    CritReadGate* crit_gate_{nullptr};  // --crit-read-gate: null, or the pipeline's gate
     std::vector<std::thread> readers_;  //!< last: they start in the constructor
     mutable std::mutex mu_;
     std::condition_variable cv_;

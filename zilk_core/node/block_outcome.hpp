@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -17,6 +18,7 @@
 
 #include <zilk_core/core/execution/tx_capture.hpp>  // NocapTx
 #include <zilk_core/dev/parallel_folds.hpp>  // RootUs
+#include <zilk_core/node/crit_read_gate.hpp>  // --crit-read-gate's buckets
 #include <zilk_core/node/host_types.hpp>  // Error
 #include <zilk_core/node/write_coalescing.hpp>  // CoalesceReport
 
@@ -141,12 +143,19 @@ struct Outcome {
         //! --warm-reads: the paths of each class (written in the block / read-only) and the warming threads' own major
         //! faults over each class's pre-reply drain. A key a later transaction writes is in the written class.
         uint32_t warm_ro_keys{0}, warm_wr_keys{0}, warm_ro_mf{0}, warm_wr_mf{0};
+        //! --crit-read-gate, with --log-detail: the width the gate ran at (0 off; the members below
+        //! print only when on), the background units that had to wait and their summed wait us, and
+        //! the store device's inflight reads at one in sixteen of the engine's database lookups, by
+        //! bucket: 0, 1-2, 3-4, 5-8, 9-16, 17-32, 33-64, 65+.
+        uint32_t crit_gate{0}, crit_held{0}, crit_held_us{0}, crit_samples{0};
+        std::array<uint32_t, CritReadGate::kBuckets> crit_inflight{};
         //! The re-speculation of the transactions the serial pass would find stale
         //! (Config::respec, respec.hpp), in none of the sums.
         //! Glossary: docs/host-exec/valid-line.md.
         struct Respec {
             uint32_t mode{0}, predicted{0}, queued{0}, run{0}, held{0}, failed{0}, missed{0}, false_pred{0}, stolen{0},
-                     late{0}, fed{0}, dead{0}, unmodelled{0}, gas_out{0}, gas_in{0}, heavy{0}, stop_us{0}, map_us{0}, wait_us{0}, check_us{0};
+                     late{0}, fed{0}, dead{0}, unmodelled{0}, gas_out{0}, gas_in{0}, heavy{0}, stop_us{0}, map_us{0}, mapw_us{0},
+                     wait_us{0}, check_us{0};
             //! The grace (--respec-claim-grace-us), beside `stolen`: queued second captures the serial pass gave the
             //! threads a moment to claim (grace_n), of which a thread took within it (grace_claimed -- the pass then
             //! waits for the run instead of executing the transaction), and the time those waits took (grace_us,
@@ -452,6 +461,8 @@ struct Outcome {
     std::optional<uint32_t> pipe_waits, pipe_wait_us;
     //! The block's late-sweep arm under --respec-late-sweep random; unset otherwise.
     std::optional<bool> late_sweep_arm;
+    //! The block's --respec-plan random arm (1 = the plan's sweep on a worker); unset otherwise.
+    std::optional<bool> respec_plan_arm;
     //! The block's --spec-race-serial random arm; unset otherwise.
     std::optional<bool> srace_arm;
     //! The block's --map3-async random arm; unset otherwise.

@@ -311,6 +311,7 @@ if(BUILD_TESTING)
       zilk_core/node/txpool_test.cpp
       zilk_core/node/front_overlap_test.cpp
       zilk_core/node/certain_prefetch_test.cpp
+      zilk_core/node/crit_read_gate_test.cpp
       zilk_core/node/spec_scout_test.cpp
       zilk_core/node/ancestor_cache_test.cpp
       zilk_core/node/reaper_test.cpp

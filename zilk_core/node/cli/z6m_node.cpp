@@ -624,6 +624,16 @@ void usage() {
         "                         drive: the NVMe answers at its usual latency to some\n"
         "                         16-32 reads in flight and slowly past that\n"
         "                         (docs/host-exec/speed-loop.md)\n"
+        "  --crit-read-gate <n>   while the engine thread (the serial pass, its re-speculation\n"
+        "                         and the race runs) is inside a database read, the background\n"
+        "                         readers -- warm walks, the prefetch threads, the scout, the pool's\n"
+        "                         pre-execution -- hold at most <n> key lookups or warm walks in\n"
+        "                         flight; with no such read in, their admission is free. Nothing\n"
+        "                         already in flight is interrupted and the engine never waits. 0 =\n"
+        "                         off (the default): one relaxed load per read unit. Identical results;\n"
+        "                         it only delays background work.\n"
+        "                         VALID line (--log-detail): crit_gate, crit_held,\n"
+        "                         crit_held_us, crit_samples, crit_inflight\n"
         "  --respec <on|off>\n"
         "                         run the transactions whose speculative capture the serial\n"
         "                         pass is predicted to find stale (a hot token balance, a pool,\n"
@@ -659,6 +669,15 @@ void usage() {
         "                         grows the plan by is checked like any other: a late or wrong\n"
         "                         prediction wastes work, never the block. random: each block draws\n"
         "                         on/off (a hash of its number); its VALID line has late_sweep 0/1\n"
+        "  --respec-plan <engine|worker|random>\n"
+        "                         where the plan (the version map and prediction sweep, ~0.7 ms) is built.\n"
+        "                         engine (default): on the engine thread before the serial pass starts. worker:\n"
+        "                         the table's set-up stays on the engine, the sweep runs on a re-speculation worker\n"
+        "                         beside the pass -- the pass starts at the barrier release without waiting for it,\n"
+        "                         and the jobs enter the queue as the sweep makes them, like the late sweep's. Every\n"
+        "                         capture is checked before it is used, so the block cannot change. random: each block\n"
+        "                         draws; its VALID line has respec_plan 0/1 (map_us is the engine's share, mapw_us the\n"
+        "                         worker's)\n"
         "  --respec-job-gas <limit|used|random>\n"
         "                         what must be under 3 M gas for a transaction to be run again:\n"
         "                         the gas it declares (default limit) or the gas its first\n"
@@ -983,6 +1002,9 @@ void usage() {
         "                         beside the store. verify cross-checks every absent\n"
         "                         in mdbx (the gate; 0 false negatives expected)\n"
         "                         (default off)\n"
+        "  --absent-build-pressure <p>  the build scan pauses while the cgroup reclaims\n"
+        "                         more than p pages/s (pgsteal or refaults); after 5 min\n"
+        "                         it goes on at one chunk/s (0 = never; default 2500)\n"
         "  --warm-record <dir>    record the keys execution reads (accounts, slots,\n"
         "                         code; decayed hit score) into <dir>/keys.wrec every\n"
         "                         --warm-record-snapshot-s and at a clean stop, and at\n"
@@ -1078,6 +1100,7 @@ int main(int argc, char** argv) {
     unsigned prewarm_threads = node_defaults::kPrewarmThreads;
     unsigned warm_width = node_defaults::kWarmWidth;  // BlockPipeline::Config::warm_width stays 24
     bool warm_width_given = false;
+    unsigned crit_read_gate = 0;  // --crit-read-gate: 0 off, one relaxed load per read unit
     bool respec = node_defaults::kRespec;  // --respec: the node's default on (Config's is off)
     bool respec_given = false;  // the warnings below are for an explicit --respec only: it is on by default
     unsigned respec_threads = node_defaults::kRespecThreads;
@@ -1088,6 +1111,8 @@ int main(int argc, char** argv) {
     bool respec_late_sweep = false;      // --respec-late-sweep: the plan's sweep kept going after the cap
     bool respec_late_sweep_given = false;
     bool respec_late_sweep_random = false;  // --respec-late-sweep random
+    BlockPipeline::Config::RespecPlan respec_plan = BlockPipeline::Config::RespecPlan::kEngine;  // --respec-plan
+    bool respec_plan_given = false;
     bool map3_async = false;                // --map3-async: the third round's map filled off the engine thread
     bool map3_async_given = false;
     bool map3_async_random = false;  // --map3-async random
@@ -1197,6 +1222,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool hot_warm_prune_pageout = false;
     std::string hot_warm_persist;  // --hot-warm-persist <path>; empty = off
     std::string absent_filter = "off";  // --absent-filter off|on|verify
+    uint64_t absent_build_pressure = AbsentPacer::kPressurePerSec;  // --absent-build-pressure
     std::string warm_record;  // --warm-record <dir>; empty = off
     double warm_record_gib = 0, warm_record_halflife = 300;
     uint32_t warm_record_threads = 8, warm_record_snapshot_s = 600;
@@ -1535,6 +1561,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                 return 2;
             }
         }
+        else if (a == "--absent-build-pressure") {
+            if (!uint_flag("--absent-build-pressure", next("--absent-build-pressure"), 0, UINT32_MAX, absent_build_pressure))
+                return 2;
+        }
         else if (a == "--warm-record") warm_record = next("--warm-record");
         else if (a == "--warm-record-gib") {
             if (!dbl_flag("--warm-record-gib", next("--warm-record-gib"), 0.0, 1024.0, warm_record_gib)) return 2;
@@ -1598,6 +1628,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (!num("--warm-width", warm_width, 0, kMaxThreads)) return 2;
             warm_width_given = true;
         }
+        else if (a == "--crit-read-gate") {
+            if (!num("--crit-read-gate", crit_read_gate, 0, kMaxThreads)) return 2;
+        }
         else if (a == "--respec") {
             const std::string v = next("--respec");
             if (v == "off") respec = false;
@@ -1621,6 +1654,15 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             respec_late_sweep = *k == Knob::On;
             respec_late_sweep_random = *k == Knob::Random;
             respec_late_sweep_given = true;
+        }
+        else if (a == "--respec-plan") {
+            using P = BlockPipeline::Config::RespecPlan;
+            const std::string v = next("--respec-plan");
+            if (v == "engine") respec_plan = P::kEngine;
+            else if (v == "worker") respec_plan = P::kWorker;
+            else if (v == "random") respec_plan = P::kRandom;
+            else { std::fprintf(stderr, "--respec-plan: engine, worker or random\n"); return 2; }
+            respec_plan_given = true;
         }
         else if (a == "--map3-async") {
             const std::string v = next("--map3-async");
@@ -2031,10 +2073,11 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     if (!respec &&
         (respec_threads_given || respec_wait_us != node_defaults::kRespecWaitUs || respec_rounds_given ||
-         respec_claim_grace_us_given || respec_late_sweep_given || map3_async_given || fed_defer_given ||
-         respec_job_gas_given)) {
+         respec_claim_grace_us_given || respec_late_sweep_given || respec_plan_given || map3_async_given ||
+         fed_defer_given || respec_job_gas_given)) {
         warn("--respec-threads, --respec-wait-us, --respec-rounds, --respec-claim-grace-us, "
-             "--respec-late-sweep, --map3-async, --fed-defer and --respec-job-gas have no effect without --respec on");
+             "--respec-late-sweep, --respec-plan, --map3-async, --fed-defer and --respec-job-gas have no effect "
+             "without --respec on");
     } else if (respec_rounds_given && respec_rounds >= 3 && !respec_active) {
         warn("--respec-rounds 3 has no effect without the re-speculation (--respec on, --reuse-speculation, "
              "--prewarm-threads above 1, --respec-threads above 0)");
@@ -2302,6 +2345,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.prewarm_threads = prewarm_threads;
     pc.prefetch_skip_warmed = prefetch_skip_warmed;
     pc.warm_width = warm_width;
+    pc.crit_read_gate = crit_read_gate;
     pc.respec = respec;
     pc.respec_threads = respec_threads;
     pc.respec_rounds = static_cast<uint8_t>(respec_rounds);
@@ -2310,6 +2354,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.respec_claim_grace_us = respec_claim_grace_us;
     pc.respec_late_sweep = respec_late_sweep;
     pc.respec_late_sweep_random = respec_late_sweep_random;
+    pc.respec_plan = respec_plan;
     pc.note_after_reply = note_after_reply == Knob::On;
     pc.note_after_reply_random = note_after_reply == Knob::Random;
     pc.rebase_acct = rebase_acct == Knob::On;
@@ -2390,6 +2435,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.absent_filter = absent_filter == "on"       ? AbsenceFilter::Mode::kOn
                        : absent_filter == "verify" ? AbsenceFilter::Mode::kVerify
                                                    : AbsenceFilter::Mode::kOff;
+    pc.absent_build_pressure = absent_build_pressure;
     pc.warm_record = warm_record;
     pc.warm_record_bytes = static_cast<uint64_t>(warm_record_gib * static_cast<double>(1ull << 30));
     pc.warm_record_threads = warm_record_threads;

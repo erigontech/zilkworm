@@ -948,6 +948,7 @@ struct RigOptions {
     uint32_t respec_wait_budget_us{0};  //!< Config::respec_wait_budget_us (0: the default 6000)
     bool respec_late_sweep{false};     //!< Config::respec_late_sweep (the race's plan kept going beside the pass)
     bool respec_late_sweep_random{false};  //!< Config::respec_late_sweep_random (each block draws on/off)
+    BlockPipeline::Config::RespecPlan respec_plan{BlockPipeline::Config::RespecPlan::kEngine};  //!< Config::respec_plan
     uint32_t respec_claim_grace_us{0};  //!< Config::respec_claim_grace_us (0: the pass takes a queued job at once)
     bool witness{true};
     bool ancestor_cache{true};
@@ -1011,6 +1012,7 @@ struct Rig {
         if (o.respec_wait_budget_us != 0) pc.respec_wait_budget_us = o.respec_wait_budget_us;
         pc.respec_late_sweep = o.respec_late_sweep;
         pc.respec_late_sweep_random = o.respec_late_sweep_random;
+        pc.respec_plan = o.respec_plan;
         pc.respec_claim_grace_us = o.respec_claim_grace_us;
         pc.spec_race_serial = o.race_serial;
         pc.spec_race_serial_random = o.race_serial_random;
@@ -2488,6 +2490,127 @@ TEST_CASE("BlockPipeline: --exec-start pipelined: the pass starts at launch, nev
     INFO("pipe waits " << pipe_waits << ", late txs (late sweep off) " << late_txs << ", pipelined draws " << arms);
     CHECK(pipe_waits > 0);  // the pass did start before captures it needed
     CHECK(late_txs > 0);    // the plan at launch left them to the late sweep, on with the flag off
+    CHECK(arms > 0);
+    CHECK(arms < 8);
+}
+
+TEST_CASE("BlockPipeline: --respec-plan worker: the plan's sweep runs on a re-speculation worker beside the serial pass, "
+          "the engine never waits for it, and the block is the engine mode's under random capture timing",
+          "[node][spec][pipeline][respec]") {
+    // The late-sweep test's block (four chains of calls on fresh slots: predicted conflicts in every block), run
+    // on barrier and race rigs whose every speculated call takes a random 0-1.5 ms (a fresh draw per run, so the
+    // captures publish in a different order in every rig). In worker mode the plan's table set-up stays on the
+    // engine thread (map_us, what the serial pass reads), the sweep runs on a re-speculation worker (mapw_us) and
+    // the jobs enter the queue as it makes them; every capture is checked before it is used, so root, witness,
+    // header, BAL and post-state must be the plain rig's in every mode.
+    using P = BlockPipeline::Config::RespecPlan;
+    Rigs rigs;
+    rigs.add("plain", {.workers = 4, .reuse = 0});
+    const RigOptions engine{.workers = 4, .reuse = 2, .respec = true};
+    RigOptions worker = engine;
+    worker.respec_plan = P::kWorker;
+    RigOptions worker_race = worker;
+    worker_race.race = true;
+    worker_race.exec_start_cap_us = 2000;
+    RigOptions rnd = worker;
+    rnd.respec_plan = P::kRandom;
+    rigs.add("engine", engine);
+    rigs.add("worker", worker);
+    rigs.add("worker_race", worker_race);
+    rigs.add("random", rnd);
+    for (size_t k = 0; k < rigs.rigs.size(); ++k) {
+        auto draws = std::make_shared<std::atomic<uint64_t>>(k << 40);
+        rigs.rigs[k]->hooks.spec_run_probe_for_test = [p = rigs.rigs[k]->probe, draws](size_t i) {
+            p->ran(i);
+            std::this_thread::sleep_for(std::chrono::microseconds(splitmix64(draws->fetch_add(1) ^ (i << 16)) % 1500));
+        };
+    }
+    std::vector<evmc::address> senders;
+    for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(500 + i));
+    const evmc::address contract = silkworm::create_address(senders[0], 0);
+    rigs.universe = senders;
+    rigs.universe.push_back(acct(7));
+    rigs.universe.push_back(contract);
+    rigs.fund(senders);
+    std::vector<uint64_t> nonces(senders.size(), 0);
+    {
+        const auto parent = rigs.rigs[0]->header(rigs.number);
+        const auto creation = [&](const evmc::bytes32& root) {
+            return make_block_using(parent, {create_tx(senders[0], nonces[0])}, {kCreateGas}, root);
+        };
+        const auto probe = rigs.rigs[0]->run(creation(evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        for (auto& r : rigs.rigs) REQUIRE(r->run(creation(probe.state_root)).status == Status::kValid);
+        ++nonces[0];
+        ++rigs.number;
+    }
+    const auto bal_of = [&](const Rig& r, uint64_t n) {
+        auto rt = r.db->begin_read();
+        REQUIRE(rt.has_value());
+        const auto b = r.db->get_bal(*rt, n);
+        return b ? *b : Bytes{};
+    };
+    std::set<uint8_t> set_slots;
+    uint64_t engine_map = 0, worker_map = 0, worker_mapw = 0, worker_queued = 0, worker_run = 0, arms = 0;
+    for (int blk = 0; blk < 8; ++blk) {
+        std::vector<silkworm::Transaction> txs;
+        std::vector<uint64_t> used;
+        const size_t n = 5 * senders.size();
+        for (size_t i = 0; i < n; ++i) {
+            const size_t s = i % senders.size();
+            const auto slot = static_cast<uint8_t>(1 + (blk * 3 + static_cast<int>(i) % 3));
+            txs.push_back(call_tx(senders[s], nonces[s]++, contract, slot));
+            used.push_back(set_slots.insert(slot).second ? kSetGas : kRepeatGas);
+        }
+        const auto parent = rigs.rigs[0]->header(rigs.number);
+        const auto probe = rigs.rigs[0]->run(make_block_using(parent, txs, used, evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        const auto block = make_block_using(parent, txs, used, probe.state_root);
+        std::vector<BlockPipeline::Outcome> outs;
+        for (size_t k = 0; k < rigs.rigs.size(); ++k) {
+            outs.push_back(rigs.rigs[k]->run(block));
+            INFO("rig " << k << ", block " << rigs.number + 1 << ": " << n << " calls");
+            REQUIRE(outs.back().status == Status::kValid);
+            if (k == 0) continue;
+            REQUIRE(outs[k].us.respec.mode == 1);  // the re-speculation ran in every mode
+        }
+        const uint64_t num = rigs.number + 1;
+        for (size_t k = 1; k < rigs.rigs.size(); ++k) {
+            INFO("rig " << k << ", block " << num);
+            CHECK(outs[k].state_root == outs[0].state_root);
+            CHECK(outs[k].witness_bytes == outs[0].witness_bytes);
+            CHECK(rigs.rigs[k]->witness(num) == rigs.rigs[0]->witness(num));
+            CHECK(rigs.rigs[k]->header(num) == rigs.rigs[0]->header(num));
+            CHECK(rigs.rigs[k]->state(rigs.universe) == rigs.rigs[0]->state(rigs.universe));
+            CHECK(bal_of(*rigs.rigs[k], num) == bal_of(*rigs.rigs[0], num));
+            CHECK(outs[k].state_root == outs[1].state_root);
+            CHECK(rigs.rigs[k]->witness(num) == rigs.rigs[1]->witness(num));
+        }
+        // The plan is off the engine thread: the engine-mode rig times the whole plan on the engine, the worker
+        // rigs only the set-up and time the sweep on a worker.
+        CHECK(outs[1].us.respec.mapw_us == 0);
+        CHECK(outs[2].us.respec.mapw_us > 0);
+        CHECK(outs[3].us.respec.mapw_us > 0);
+        CHECK_FALSE(outs[1].respec_plan_arm.has_value());
+        CHECK_FALSE(outs[2].respec_plan_arm.has_value());
+        REQUIRE(outs[4].respec_plan_arm.has_value());
+        CHECK(*outs[4].respec_plan_arm == respec_plan_arm(num));
+        if (*outs[4].respec_plan_arm) ++arms;
+        engine_map += outs[1].us.respec.map_us;
+        worker_map += outs[2].us.respec.map_us;
+        worker_mapw += outs[2].us.respec.mapw_us;
+        worker_queued += outs[2].us.respec.queued;
+        worker_run += outs[2].us.respec.run;
+        ++rigs.number;
+    }
+    INFO("plan: engine rig " << engine_map << " us on the engine; worker rig " << worker_map << " us on the engine, "
+                            << worker_mapw << " us on the worker; queued " << worker_queued << ", run " << worker_run
+                            << "; random draws " << arms);
+    CHECK(worker_queued > 0);  // the sweep queued jobs from the worker...
+    CHECK(worker_run > 0);     // ...and the rounds' threads ran them
+    CHECK(worker_mapw > 0);
+    CHECK(engine_map > 0);
+    CHECK(worker_map < engine_map);  // the plan's time left the engine thread but for its set-up
     CHECK(arms > 0);
     CHECK(arms < 8);
 }

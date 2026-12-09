@@ -40,6 +40,7 @@
 #include <zilk_core/node/memory_budget.hpp>
 #include <zilk_core/node/thread_pool.hpp>
 #include <zilk_core/node/txpool.hpp>
+#include <zilk_core/node/crit_read_gate.hpp>  // --crit-read-gate
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/pipeline_util.hpp>  // CgroupSample (--log-detail §1.7.4)
 #include <zilk_core/node/fault_attrib.hpp>   // the fa meter (plan 4 item 7)
@@ -128,6 +129,8 @@ class BlockPipeline {
         std::string fa_dir;
         //! --log-detail's fa meter reads this device stat file instead of the store's device.
         std::string fa_dev_stat;
+        //! --crit-read-gate's meter reads this device inflight file instead of the store's device.
+        std::string crit_dev_inflight;
     };
 
     struct Config {
@@ -261,6 +264,14 @@ class BlockPipeline {
         //! --respec-late-sweep random: each block draws on/off (a hash of its number) and its VALID line says which
         //! (late_sweep). Wins over respec_late_sweep.
         bool respec_late_sweep_random{false};
+        //! --respec-plan: where the re-speculation's plan is built. kEngine (the default): its sweep runs on the engine
+        //! thread before the serial pass starts, as it always has (respec_map_us). kWorker: the table's set-up stays on
+        //! the engine (the serial pass reads it as it goes) and the sweep runs on a re-speculation worker beside the
+        //! pass, so the pass starts at the barrier release without waiting for it -- the jobs enter the queue as the
+        //! sweep makes them, as the late sweep's always did, and every capture is checked before it is used, so the
+        //! block cannot change. kRandom: each block draws; its VALID line says which (respec_plan 0/1).
+        enum class RespecPlan : uint8_t { kEngine, kWorker, kRandom };
+        RespecPlan respec_plan{RespecPlan::kEngine};
         //! --note-after-reply: the engine API's post-execute bookkeeping (the probe, the notes, the pool's
         //! settled mark, the VALID line) runs after the reply has gone out. random: each block draws.
         bool note_after_reply{false};
@@ -448,6 +459,8 @@ class BlockPipeline {
         //! skips mdbx; verify: that answer is cross-checked in mdbx (0 false
         //! negatives is the gate). Off: no filter, no build, no line member.
         AbsenceFilter::Mode absent_filter{AbsenceFilter::Mode::kOff};
+        //! --absent-build-pressure: cgroup reclaim pages/s above which the build scan pauses (AbsentPacer); 0 = never.
+        uint64_t absent_build_pressure{AbsentPacer::kPressurePerSec};
         std::string warm_record;               //!< --warm-record <dir>: record read keys, rewarm them at start (warm_recorder.hpp); empty = off
         uint64_t warm_record_bytes{0};         //!< --warm-record-gib; 0 = memory total / 4
         unsigned warm_record_threads{8};       //!< --warm-record-threads
@@ -578,6 +591,14 @@ class BlockPipeline {
         //! per-mechanism figures) are what the analysis reads; docs/host-exec/valid-line.md
         //! lists both shapes member by member.
         bool log_detail{true};
+        //! --crit-read-gate <n>: while the engine thread (the serial pass, the re-speculation,
+        //! the race runs) is inside a database call, the background readers -- warm walks, the
+        //! prefetch threads, the scout, the pool's pre-execution -- hold at most n units (one
+        //! key lookup or warm walk) in flight; with no critical reader inside a call their
+        //! admission is free. 0 (the default, off): one relaxed load per unit. Results are
+        //! identical; the gate only delays background work. VALID line (--log-detail): crit_gate
+        //! and the gate's members.
+        unsigned crit_read_gate{0};
         //! --fa-episode-us: fa.dev.ep is 1 when the store device's mean read await over the block is
         //! at least this, microseconds (plan 5's episode label).
         uint32_t fa_episode_us{1500};
@@ -762,6 +783,9 @@ class BlockPipeline {
     //! Test only: pin the auto memory budget's sample (memory_budget.hpp), so
     //! an auto run can be driven to any bound without a real /proc.
     void batch_mem_sample_for_test(const MemSample& s) { mem_budget_.set_sample_for_test(s); }
+
+    //! Test only: the pipeline's --crit-read-gate, to install a read probe and read its meters.
+    CritReadGate& crit_gate_for_test() noexcept { return crit_gate_; }
 
     //! Commit everything a batched catch-up holds, and wait for it. What
     //! sync() and every path that decides on the database's state (a payload
@@ -951,6 +975,7 @@ class BlockPipeline {
   private:
     HostDb& db_;
     Config cfg_;
+    CritReadGate crit_gate_;  // --crit-read-gate: the pipeline's one gate, off at width 0
     std::unique_ptr<WarmRecorder> warm_rec_;  //!< --warm-record; early: the reader threads that feed it go first
     std::unique_ptr<FillWarm> fill_warm_;     //!< --fill-warm; beside it, stopped before the store's readers go
     bool no_reuse_once_{false};  //!< set for the re-run after a failed reuse
@@ -1144,6 +1169,7 @@ class BlockPipeline {
     //! through it) and its build/persist thread; null with the flag off.
     std::shared_ptr<AbsenceFilter> absent_;
     std::thread absent_thread_;
+    std::atomic<AbsentPacer::Act> absent_pace_{AbsentPacer::Act::kRun};  //!< the scan's pace (absent_build_pressure)
     std::atomic<bool> absent_stop_{false};  //!< the filter's thread's own stop (the dtor's stop_ means more)
     //! The filter's thread: the paced scan to ready, then the sampled checks and a
     //! persist every AbsenceFilter::kPersistEveryBlocks heads (under the undo

@@ -89,6 +89,7 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
                     auto rt = overlay ? db.begin_read_overlay() : db.begin_read();  // this block's snapshot: on the overlay when the block is a batch block
                     if (!rt) return;
                     DbHostBackend be{db, *rt};
+                    be.set_crit_gate(crit_gate, CritReadGate::Role::kCritical);  // --crit-read-gate: the re-speculation's lookups
                     be.set_detail(cfg.log_detail);
                     be.set_static(cfg.log_detail ? &stat_bloom : nullptr);
                     // --log-detail (§1.7.3): the task's cold-read histogram joins the block's
@@ -128,16 +129,29 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
             // the others run the queue it keeps feeding; when the sweep is done its thread claims a task
             // that is left and runs the queue with the rest. Without it, as it always ran. (A pool with no
             // threads has no sweeping either: the plan stands where it stopped, and the pass judges.)
-            const bool sweep_late = run.late_sweep() && respec_pool->size() > 0;
-            const bool fill = run.map3_async() && respec_pool->size() > 0;
+            // --respec-plan worker: the plan's own sweep (respec.hpp plan_sweep) is that task too, before the
+            // late sweep -- the engine has already started the serial pass, and the jobs enter the queue as
+            // the sweep makes them.
+            const bool plan_worker = run.plan_worker() && respec_pool->size() > 0;
+            const bool sweep_late = (run.late_sweep() || run.plan_worker()) && respec_pool->size() > 0;
+            const bool fill = run.map3_async() && respec_pool->size() > 0 && !plan_worker;  // a worker plan fills map3 after its sweep
             const unsigned fill_unit = fill ? 1u : 0u;
             const unsigned extra = fill_unit + (sweep_late ? 1u : 0u);
-            if (extra != 0) {
+            const auto plan_and_sweep = [&] {
+                if (run.plan_worker()) {
+                    run.plan_sweep(respec_cancel);
+                    run.map3_fill();  // --map3-async: after the sweep whose entries it fills from
+                }
+                run.sweep_late(respec_cancel);
+            };
+            if (run.plan_worker() && !plan_worker) {
+                plan_and_sweep();  // a pool with no threads: the launcher plans, still off the engine thread
+            } else if (extra != 0) {
                 respec_pool->parallel_for(respec_pool->size() + extra, [&](unsigned unit) {
                     if (fill && unit == 0) {
                         run.map3_fill();
                     } else if (sweep_late && unit == fill_unit) {
-                        run.sweep_late(respec_cancel);
+                        plan_and_sweep();
                     } else {
                         work_unit(unit);
                     }
@@ -171,6 +185,7 @@ void SpecPass::worker(unsigned t) {
                  peak < level && !warm_peak.compare_exchange_weak(peak, level, std::memory_order_relaxed);) {
             }
             if (th && th->warm_probe_for_test) th->warm_probe_for_test(j);
+            const CritReadGate::ReadScope unit{crit_gate, CritReadGate::Role::kBackground};
             return prefetch::warm_path(db, *snap, j.first, j.second, nullptr, &node_cache, shared);
         };
     };
@@ -283,6 +298,7 @@ void SpecPass::worker(unsigned t) {
             auto rt = overlay ? db.begin_read_overlay() : db.begin_read();
             if (!rt) return;
             DbHostBackend be{db, *rt};
+            be.set_crit_gate(crit_gate, CritReadGate::Role::kCritical);  // --crit-read-gate: the race run's lookups
             be.set_detail(cfg.log_detail);
             be.set_static(cfg.log_detail ? &stat_bloom : nullptr);
             // --log-detail (§1.7.3): the worker's cold-read histogram joins the block's on
@@ -575,24 +591,31 @@ void SpecPass::worker(unsigned t) {
                     });
                     if (scouts) {
                         scout_be->set_mode(ScoutBackend::Mode::kScout);
+                        // --crit-read-gate: a scout run's reads are background even though the worker's
+                        // backend is critical (the run is discarded and run again for real). The scope ends
+                        // before the clean-prefix replay below: its reads publish the run the serial pass
+                        // waits on, so they must count critical.
                         size_t first_dirty = run.size();
                         bool dropped = false;
-                        for (size_t s = 0; s < run.size(); ++s) {
-                            if (spec_cancel.load(std::memory_order_relaxed)) {
-                                stopped = true;
-                                break;
+                        {
+                            const CritReadGate::BackgroundThread scout_bg{crit_gate};
+                            for (size_t s = 0; s < run.size(); ++s) {
+                                if (spec_cancel.load(std::memory_order_relaxed)) {
+                                    stopped = true;
+                                    break;
+                                }
+                                if (unpublished) {
+                                    publish_new();
+                                    unpublished = false;
+                                }
+                                const bool clean = first_dirty == run.size();
+                                const Ran r = run_tx(run[s], run, clean ? Run::kScoutCapture : Run::kScoutOnly);
+                                if (r == Ran::kDropped) {
+                                    dropped = true;
+                                    break;
+                                }
+                                if (r == Ran::kDirty && clean) first_dirty = s;
                             }
-                            if (unpublished) {
-                                publish_new();
-                                unpublished = false;
-                            }
-                            const bool clean = first_dirty == run.size();
-                            const Ran r = run_tx(run[s], run, clean ? Run::kScoutCapture : Run::kScoutOnly);
-                            if (r == Ran::kDropped) {
-                                dropped = true;
-                                break;
-                            }
-                            if (r == Ran::kDirty && clean) first_dirty = s;
                         }
                         scout_be->set_mode(ScoutBackend::Mode::kReal);
                         k = stopped || dropped ? run.size() : first_dirty;
@@ -690,6 +713,7 @@ void SpecPass::chain_warm(const HostDb::Txn& txn) {
         const auto t0 = clock::now();
         chain_warm_runs.fetch_add(1, std::memory_order_relaxed);
         DbHostBackend be{db, txn};
+        be.set_crit_gate(crit_gate, CritReadGate::Role::kBackground);  // --crit-read-gate: a warm-only run's lookups
         be.set_flat_cache(flat_reader);
         std::vector<uint8_t> blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
         ::zilkworm::DirectState st{std::span<uint8_t>{blob.data(), blob.size()}};
@@ -892,15 +916,21 @@ silkworm::RespecRun* SpecPass::respec_plan() {
             const bool fed_defer =
                 cfg.respec_rounds >= 3 && respec_pool->size() > 0 && fed_defer_for(cfg, block.header.number);
             if (cfg.fed_defer_random) out.fed_defer_arm = fed_defer;
+            const bool plan_worker = respec_plan_worker_for(cfg, block.header.number);
+            if (cfg.respec_plan == BlockPipeline::Config::RespecPlan::kRandom) out.respec_plan_arm = plan_worker;
             auto& run = respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
                                        (late_sweep_for(cfg, block.header.number) || pipelined) && spec_race, map3_async,
-                                       fed_defer);
+                                       fed_defer, plan_worker);
             if (cfg.respec_job_gas_random) out.job_gas_arm = job_gas_used_for(cfg, block.header.number);
             run.set_job_gas_by_used(job_gas_used_for(cfg, block.header.number));
             reuse_table->round_two_limit = cfg.respec_wait_limit_us;
             reuse_table->round_two_budget = cfg.respec_wait_budget_us;
             reuse_table->claim_grace_us = cfg.respec_claim_grace_us;
-            run.plan();
+            if (plan_worker) {
+                run.plan_setup();  // --respec-plan worker: the engine sets the table up; the sweep is the launcher's
+            } else {
+                run.plan();
+            }
             out.us.respec.mode = 1;
             (void)launch_respec(run);
             return &run;
