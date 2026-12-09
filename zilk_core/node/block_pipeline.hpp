@@ -47,6 +47,7 @@
 #include <zilk_core/node/reaper.hpp>
 #include <zilk_core/node/fill_warm.hpp>
 #include <zilk_core/node/warm_recorder.hpp>
+#include <zilk_core/node/warm_refill.hpp>
 #include <zilk_core/node/witness_recorder.hpp>
 #include <zilk_core/node/witness_store.hpp>
 #include <zilk_core/node/write_coalescing.hpp>
@@ -453,6 +454,10 @@ class BlockPipeline {
         unsigned warm_record_threads{8};       //!< --warm-record-threads
         double warm_record_halflife{300};      //!< --warm-record-halflife, blocks
         uint64_t warm_record_snapshot_s{600};   //!< --warm-record-snapshot-s, 0 = at stop only
+        //! --warm-refill on: at start, fill the in-process flat cache from the warm record's
+        //! ranked keys (warm_refill.hpp); replaces the warm record's page-cache rewarm.
+        bool warm_refill{false};
+        unsigned warm_refill_threads{8};       //!< --warm-refill-threads (the design: 8 on A, 4 on B)
         //! --fill-warm on: a low-priority thread reads contract code into the page
         //! cache while the container has headroom (fill_warm.hpp). Off: no thread.
         bool fill_warm{false};
@@ -886,6 +891,13 @@ class BlockPipeline {
     //! head for this one's.
     SharedNodesIo dump_flat_cache(const std::filesystem::path& dir);
 
+    //! --warm-refill: starts the record-driven refill of the flat cache (warm_refill.hpp).
+    //! After load_flat_cache(), so the skip-if-held rule sees what the dump loaded; before
+    //! the engine serves a payload. Refused with a catch-up batch's overlay: a refill
+    //! reads mdbx directly, which the overlay's unlanded rows are not in.
+    void start_warm_refill(const std::filesystem::path& dump_dir);
+    WarmRefill* warm_refill_for_test() const noexcept { return warm_refill_.get(); }
+
     //! What load_shared_nodes() did, for the VALID line and the log.
     const SharedNodesIo& shared_nodes_load() const noexcept { return shared_nodes_load_; }
 
@@ -952,6 +964,7 @@ class BlockPipeline {
     HostDb& db_;
     Config cfg_;
     std::unique_ptr<WarmRecorder> warm_rec_;  //!< --warm-record; early: the reader threads that feed it go first
+    std::unique_ptr<WarmRefill> warm_refill_;  //!< --warm-refill; started after the flat dump loaded, stopped first
     std::unique_ptr<FillWarm> fill_warm_;     //!< --fill-warm; beside it, stopped before the store's readers go
     bool no_reuse_once_{false};  //!< set for the re-run after a failed reuse
     evmc::bytes32 mismatch_dumped_{};  //!< the block whose failed root is already in mismatch_dir

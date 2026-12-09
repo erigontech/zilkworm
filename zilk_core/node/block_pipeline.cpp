@@ -610,7 +610,8 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         warm_rec_ = std::make_unique<WarmRecorder>(
             db_, WarmRecorder::Config{.dir = cfg_.warm_record, .budget_bytes = cfg_.warm_record_bytes,
                                       .threads = cfg_.warm_record_threads, .halflife_blocks = cfg_.warm_record_halflife,
-                                      .snapshot_s = cfg_.warm_record_snapshot_s, .engine_cpu = cfg_.engine_cpu},
+                                      .snapshot_s = cfg_.warm_record_snapshot_s, .engine_cpu = cfg_.engine_cpu,
+                                      .page_rewarm = !cfg_.warm_refill},  // the refill replaces the page rewarm
             &busy_, &pool_round_);
         const auto l = warm_rec_->start();
         sys_println(std::string{"{\"warmrec\":\"load\",\"ok\":"} + (l.ok ? "true" : "false") +
@@ -642,7 +643,29 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
     }
 }
 
+void BlockPipeline::start_warm_refill(const std::filesystem::path& dump_dir) {
+    if (!cfg_.warm_refill || warm_refill_ != nullptr) return;
+    if (batch_.active()) {
+        // The overlay holds rows mdbx does not, and the refill reads mdbx: a value read there
+        // could disagree with what execution sees. Not run in a batched catch-up.
+        sys_println("{\"warmrefill\":\"off\",\"why\":\"catchup batch overlay\"}");
+        return;
+    }
+    try {
+        warm_refill_ = std::make_unique<WarmRefill>(
+            db_, flat_cache_,
+            WarmRefill::Config{.record_dir = cfg_.warm_record, .dump_dir = dump_dir,
+                              .threads = cfg_.warm_refill_threads, .engine_cpu = cfg_.engine_cpu},
+            &busy_, &pool_round_);
+        warm_refill_->start();
+    } catch (...) {
+        sys_println("{\"warmrefill\":\"start_failed\"}");
+        warm_refill_.reset();
+    }
+}
+
 BlockPipeline::~BlockPipeline() {
+    warm_refill_.reset();  // joins its readers before the cache and the store they read go
     fill_warm_.reset();  // joins its thread and persists the cursor before anything it reads goes
     hotwarm_.reset();  // joins the warmer before the store it walks goes away
     certain_.reset();  // joins the certain readers before the cache and the store they read go away
@@ -1278,6 +1301,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     if (reaper_) out.us.reap = reaper_->last_us();
     const BlockPlan plan = plan_block(cfg_, catchup, batch_.active());
     if (warm_rec_) warm_rec_->set_height(block.header.number);
+    if (warm_refill_) warm_refill_->set_height(block.header.number);
 #ifdef __linux__
     // Whichever thread runs the block is pinned for the call, and has its own
     // mask back after it. The pin used to stay for the thread's life, on the

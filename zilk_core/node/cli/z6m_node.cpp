@@ -997,6 +997,15 @@ void usage() {
         "  --warm-record-threads <n>  rewarm readers (default 8)\n"
         "  --warm-record-halflife <blocks>  score half-life (default 300)\n"
         "  --warm-record-snapshot-s <s>  snapshot period, idle only (default 600, 0 = at stop)\n"
+        "  --warm-refill on|off   at start, fill the in-process flat cache with values read\n"
+        "                         from the store at its head, ranked by the warm record: codes,\n"
+        "                         score >= 16, score >= 2, then a flat dump's keys of another\n"
+        "                         head (values never come from the record or the dump); skips\n"
+        "                         keys the cache holds, runs between payloads, pauses within\n"
+        "                         2 GiB of memory.max and stops a tier whose block-read share\n"
+        "                         is under 5%; replaces --warm-record's page-cache rewarm\n"
+        "                         (default off; needs --warm-record)\n"
+        "  --warm-refill-threads <n>  refill readers (default 8; the design runs 4 on node B)\n"
         "  --fill-warm on|off     a low-priority thread reads contract code into the\n"
         "                         page cache while the container has headroom: the\n"
         "                         warm record's code keys, then the codes executed\n"
@@ -1200,6 +1209,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     std::string warm_record;  // --warm-record <dir>; empty = off
     double warm_record_gib = 0, warm_record_halflife = 300;
     uint32_t warm_record_threads = 8, warm_record_snapshot_s = 600;
+    bool warm_refill = false;  // --warm-refill on|off
+    uint32_t warm_refill_threads = 8;  // --warm-refill-threads
     bool fill_warm = false;  // --fill-warm on|off
     double fill_warm_free_gib = 3;  // --fill-warm-free-gib
     double fill_warm_mibps = 8, fill_warm_psi = 5, fill_warm_max_gib = 2;  // --fill-warm-mibps / -psi / -max-gib
@@ -1536,6 +1547,15 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             }
         }
         else if (a == "--warm-record") warm_record = next("--warm-record");
+        else if (a == "--warm-refill") {
+            const std::string v = next("--warm-refill");
+            if (v == "on") warm_refill = true;
+            else if (v == "off") warm_refill = false;
+            else { std::fprintf(stderr, "--warm-refill: on or off\n"); return 2; }
+        }
+        else if (a == "--warm-refill-threads") {
+            if (!num("--warm-refill-threads", warm_refill_threads, 1, 256)) return 2;
+        }
         else if (a == "--warm-record-gib") {
             if (!dbl_flag("--warm-record-gib", next("--warm-record-gib"), 0.0, 1024.0, warm_record_gib)) return 2;
         }
@@ -1962,6 +1982,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     if ((warm_reads_late || warm_reads_random) && prewarm_threads <= 1) {
         warn("--warm-reads has no effect without a speculative pass (--prewarm-threads above 1)");
+    }
+    if (warm_refill && warm_record.empty()) {
+        std::fprintf(stderr, "--warm-refill needs --warm-record <dir>, the keys it refills\n");
+        return 2;
     }
     if (!warm_record.empty()) {  // the value caches ride along unless their own flags say where
         if (cache_persist.empty()) cache_persist = warm_record + "/nodes";
@@ -2395,6 +2419,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.warm_record_threads = warm_record_threads;
     pc.warm_record_halflife = warm_record_halflife;
     pc.warm_record_snapshot_s = warm_record_snapshot_s;
+    pc.warm_refill = warm_refill;
+    pc.warm_refill_threads = warm_refill_threads;
     pc.fill_warm = fill_warm;
     pc.fill_warm_free_bytes = static_cast<uint64_t>(fill_warm_free_gib * static_cast<double>(1ull << 30));
     pc.fill_warm_mibps = fill_warm_mibps;
@@ -2555,6 +2581,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         std::fflush(stdout);
     }
+    // The refill reads what the dump did not bring: after the load, so skip-if-held sees it.
+    if (warm_refill) pipe->start_warm_refill(flat_cache_persist);
 
     EngineApi engine{*pipe, **db, **cfg};
     if (txpool) {

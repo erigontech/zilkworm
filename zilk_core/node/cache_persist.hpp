@@ -957,6 +957,230 @@ inline Report load_flat(FlatCache& cache, const std::filesystem::path& dir,
     return rep;
 }
 
+//! A flat dump's key, whatever head it was taken at: the warm refill re-reads the value.
+struct FlatKeyRow {
+    uint8_t kind{0};      //!< 0 account, 1 slot, 2 code: the dump's record kinds
+    evmc::address addr{};
+    evmc::bytes32 word{};  //!< slot: the slot; code: the hash
+};
+
+//! What a flat dump's header says (flat_dump_header / read_flat_keys): the one dump in the dir
+//! (dump_flat keeps one), its head, its key count. `ok` false: no dump, or a header this code did
+//! not write, with `why` for the log line.
+struct FlatKeys {
+    bool ok{false};
+    std::filesystem::path file;
+    uint64_t head{0};
+    evmc::bytes32 head_hash{};
+    evmc::bytes32 state_root{};
+    uint64_t count{0};
+    uint64_t payload_bytes{0};
+    uint32_t payload_crc{0};
+    std::string why;
+};
+
+//! The flat dump in `dir` and its header only: a few hundred bytes, so a caller can compare its
+//! head with the store's before paying for a walk of the file.
+inline FlatKeys flat_dump_header(const std::filesystem::path& dir) {
+    FlatKeys rep;
+    try {
+        bool found = false;
+        uint64_t best = 0;
+        std::error_code ec;
+        std::filesystem::directory_iterator it{dir, ec};
+        if (ec) {
+            rep.why = "no dump dir";
+            return rep;
+        }
+        for (const auto& e : it) {
+            const std::string name = e.path().filename().string();
+            if (!flat_ours(name) || name.size() < 10 || name.compare(name.size() - 4, 4, ".dat") != 0) continue;
+            uint64_t h = 0;
+            bool digits = true;
+            for (size_t i = 5; i + 4 < name.size(); ++i) {  // "flat-" then the head, then ".dat"
+                const char c = name[i];
+                if (c < '0' || c > '9') {
+                    digits = false;
+                    break;
+                }
+                h = h * 10 + static_cast<uint64_t>(c - '0');
+            }
+            if (!digits) continue;
+            if (!found || h > best) {
+                found = true;
+                best = h;
+                rep.head = h;
+                rep.file = e.path();
+            }
+        }
+        if (!found) {
+            rep.why = "no flat dump";
+            return rep;
+        }
+        const Fd fd{::open(rep.file.c_str(), O_RDONLY | O_CLOEXEC)};
+        if (fd.fd < 0) {
+            rep.why = "cannot open " + rep.file.string();
+            return rep;
+        }
+        uint8_t h[kHeaderSize];
+        if (int err = read_exact(fd.fd, h, kHeaderSize); err != 0) {
+            rep.why = std::string{"cannot read the header: "} + std::strerror(err);
+            return rep;
+        }
+        if (std::memcmp(h, kFlatMagic, sizeof kFlatMagic) != 0 || get_le16(h + 8) != kVersion ||
+            get_le32(h + 12) != kHeaderSize || get_le32(h + kHeaderCrcAt) != crc32(h, kHeaderCrcAt)) {
+            rep.why = "not a flat dump this code wrote";
+            return rep;
+        }
+        rep.count = get_le64(h + 16);
+        rep.head = get_le64(h + 24);
+        std::memcpy(rep.head_hash.bytes, h + 32, 32);
+        std::memcpy(rep.state_root.bytes, h + 64, 32);
+        rep.payload_bytes = get_le64(h + 96);
+        rep.payload_crc = get_le32(h + 104);
+        if (rep.payload_bytes / kFlatMinRecord < rep.count) {
+            rep.why = "the count cannot fit the payload it names";
+            return rep;
+        }
+        struct stat st{};
+        if (::fstat(fd.fd, &st) != 0 || st.st_size < 0 ||
+            static_cast<uint64_t>(st.st_size) < kHeaderSize ||
+            static_cast<uint64_t>(st.st_size) - kHeaderSize != rep.payload_bytes) {
+            rep.why = "the file is not the size its header names";
+            return rep;
+        }
+        rep.ok = true;
+    } catch (...) {
+        rep.why = "exception";
+    }
+    return rep;
+}
+
+//! A flat dump's keys, values skipped: the warm refill's tail when the dump's head is not this
+//! store's. The file streams through a megabyte of buffer, so the cost is its size, not its
+//! values' memory; a damaged record, size or checksum clears `rows` and refuses the file whole.
+inline FlatKeys read_flat_keys(const std::filesystem::path& dir, std::vector<FlatKeyRow>& rows) {
+    rows.clear();
+    FlatKeys rep = flat_dump_header(dir);
+    if (!rep.ok) return rep;
+    try {
+        const Fd fd{::open(rep.file.c_str(), O_RDONLY | O_CLOEXEC)};
+        if (fd.fd < 0) {
+            rep.why = "cannot open " + rep.file.string();
+            rep.ok = false;
+            return rep;
+        }
+        uint8_t h[kHeaderSize];
+        if (int err = read_exact(fd.fd, h, kHeaderSize); err != 0) {
+            rep.why = std::string{"cannot read the header: "} + std::strerror(err);
+            rep.ok = false;
+            return rep;
+        }
+        // One record at a time out of a megabyte of reads; a record's bytes are checksummed as
+        // they pass, values skipped without a copy.
+        std::vector<uint8_t> buf(kIoBuffer);
+        size_t pos = 0, filled = 0;
+        uint64_t payload_left = rep.payload_bytes;
+        uint32_t crc = 0xFFFFFFFFu;
+        bool corrupt = false;
+        const auto want = [&](size_t n) -> const uint8_t* {
+            if (filled - pos < n) {
+                std::memmove(buf.data(), buf.data() + pos, filled - pos);
+                filled -= pos;
+                pos = 0;
+                const size_t room = buf.size() - filled;
+                const size_t got = static_cast<size_t>(std::min<uint64_t>(room, payload_left));
+                if (got > 0) {
+                    if (int err = read_exact(fd.fd, buf.data() + filled, got); err != 0) {
+                        corrupt = true;
+                        return nullptr;
+                    }
+                    payload_left -= got;
+                    filled += got;
+                }
+                if (filled - pos < n) {
+                    corrupt = true;
+                    return nullptr;
+                }
+            }
+            const uint8_t* p = buf.data() + pos;
+            pos += n;
+            return p;
+        };
+        std::vector<uint8_t> rec;
+        rec.reserve(kFlatMaxRecord);
+        const auto take = [&](size_t n) -> const uint8_t* {
+            const uint8_t* p = want(n);
+            if (p != nullptr) rec.insert(rec.end(), p, p + n);
+            return p;
+        };
+        rows.reserve(static_cast<size_t>(rep.count));
+        for (uint64_t i = 0; !corrupt && i < rep.count; ++i) {
+            rec.clear();
+            if (take(1) == nullptr) break;
+            const uint8_t kind = rec[0];
+            if (kind == 0) {
+                if (take(20 + 1 + 2) == nullptr) break;
+                const size_t rlen = get_le16(rec.data() + 22);
+                if (rlen > kAccountRowMaxEncoded) {
+                    corrupt = true;
+                    break;
+                }
+                if (rlen > 0 && take(rlen) == nullptr) break;
+                crc = crc32_update(crc, rec.data(), rec.size());
+                FlatKeyRow k{};
+                k.kind = 0;
+                std::memcpy(k.addr.bytes, rec.data() + 1, sizeof k.addr.bytes);
+                rows.push_back(k);
+            } else if (kind == 1) {
+                if (take(20 + 32 + 1 + 2) == nullptr) break;
+                const size_t vlen = get_le16(rec.data() + 54);
+                if (vlen != 0 && vlen != 32) {
+                    corrupt = true;
+                    break;
+                }
+                if (vlen > 0 && take(vlen) == nullptr) break;
+                crc = crc32_update(crc, rec.data(), rec.size());
+                FlatKeyRow k{};
+                k.kind = 1;
+                std::memcpy(k.addr.bytes, rec.data() + 1, sizeof k.addr.bytes);
+                std::memcpy(k.word.bytes, rec.data() + 21, sizeof k.word.bytes);
+                rows.push_back(k);
+            } else if (kind == 2) {
+                if (take(32 + 2) == nullptr) break;
+                const size_t clen = get_le16(rec.data() + 33);
+                if (clen >= kFlatMaxCode) {
+                    corrupt = true;
+                    break;
+                }
+                if (clen > 0 && take(clen) == nullptr) break;
+                crc = crc32_update(crc, rec.data(), rec.size());
+                FlatKeyRow k{};
+                k.kind = 2;
+                std::memcpy(k.word.bytes, rec.data() + 1, sizeof k.word.bytes);
+                rows.push_back(k);
+            } else {
+                corrupt = true;
+                break;
+            }
+        }
+        if (!corrupt && (payload_left != 0 || pos != filled)) corrupt = true;
+        if (!corrupt && (crc ^ 0xFFFFFFFFu) != rep.payload_crc) corrupt = true;
+        if (corrupt) {
+            rows.clear();
+            rep.why = "damaged (a record, the size or the checksum is wrong)";
+            rep.ok = false;
+            return rep;
+        }
+        rep.count = rows.size();
+    } catch (...) {
+        rows.clear();
+        rep.why = "exception";
+        rep.ok = false;
+    }
+    return rep;
+}
+
 }  // namespace zilkworm::host::cache_persist
 
 #endif  // HOST_EXEC

@@ -87,6 +87,17 @@ struct WarmNote {
     uint32_t size{0};
 };
 
+//! <dir>/keys.wrec as dump() wrote it: rows in rank order (score desc) with their scores.
+//! `ok` false with a `why` when the file is missing or malformed, or was taken at a head
+//! ahead of `store_head` (an unwound store).
+struct WarmRecordFile {
+    bool ok{false};
+    uint64_t head{0};
+    std::vector<std::pair<WarmNote, float>> rows;
+    std::string why;
+};
+WarmRecordFile read_warm_record(const std::filesystem::path& file, uint64_t store_head);
+
 class WarmRecorder {
   public:
     struct Config {
@@ -98,6 +109,7 @@ class WarmRecorder {
         uint64_t snapshot_s{600};            //!< periodic snapshot, idle only; 0 = only at stop
         std::string mem_root{"/"};           //!< read_mem_sample root (tests: a fake /sys + /proc)
         int engine_cpu{-1};                  //!< the CPU the threads leave to the engine
+        bool page_rewarm{true};              //!< false with --warm-refill: the flat-cache refill replaces it
     };
     //! est bytes of one acct/slot key in the page cache (a leaf page; interiors are shared).
     static constexpr uint64_t kKeyBytes = 4096;

@@ -278,6 +278,69 @@ WarmRecorder::Dump WarmRecorder::dump() noexcept {
     return d;
 }
 
+WarmRecordFile read_warm_record(const std::filesystem::path& file, uint64_t store_head) {
+    WarmRecordFile r;
+    try {
+        const cpd::Fd fd{::open(file.c_str(), O_RDONLY | O_CLOEXEC)};
+        if (fd.fd < 0) {
+            r.why = "no record";
+            return r;
+        }
+        struct stat st{};
+        if (::fstat(fd.fd, &st) != 0 || st.st_size < static_cast<off_t>(kHeaderBytes)) {
+            r.why = "short header";
+            return r;
+        }
+        std::vector<uint8_t> buf(static_cast<size_t>(st.st_size));
+        size_t off = 0;
+        while (off < buf.size()) {
+            const ssize_t got = ::read(fd.fd, buf.data() + off, buf.size() - off);
+            if (got <= 0) break;
+            off += static_cast<size_t>(got);
+        }
+        if (off != buf.size() || std::memcmp(buf.data(), kMagic, 8) != 0 || get_u32(buf.data() + 8) != kVersion ||
+            get_u32(buf.data() + 12) != kRecordBytes ||
+            get_u32(buf.data() + kHeaderCrcAt) != cpd::crc32(buf.data(), kHeaderCrcAt)) {
+            r.why = "bad header";
+            return r;
+        }
+        const uint64_t n = get_u64(buf.data() + 16);
+        r.head = get_u64(buf.data() + 24);
+        if (n > kMaxFileKeys || buf.size() != kHeaderBytes + n * kRecordBytes ||
+            get_u32(buf.data() + 32) != cpd::crc32(buf.data() + kHeaderBytes, buf.size() - kHeaderBytes)) {
+            r.why = "bad payload";
+            return r;
+        }
+        if (r.head > store_head) {  // an unwound store: the record was taken at a head it no longer has
+            r.why = "record head " + std::to_string(r.head) + " ahead of store head " + std::to_string(store_head);
+            return r;
+        }
+        r.rows.reserve(static_cast<size_t>(n));
+        for (uint64_t i = 0; i < n; ++i) {
+            const uint8_t* p = buf.data() + kHeaderBytes + i * kRecordBytes;
+            WarmNote w;
+            std::memcpy(&w.key, p, sizeof(WarmKey));
+            if (w.key.kind >= WarmKey::kKinds) {
+                r.why = "bad kind";
+                return r;
+            }
+            w.size = get_u32(p + 56);
+            const uint32_t fb = get_u32(p + 60);
+            float f;
+            std::memcpy(&f, &fb, 4);
+            if (!std::isfinite(f) || f < 0) {
+                r.why = "bad score";
+                return r;
+            }
+            r.rows.push_back({w, f});
+        }
+        r.ok = true;
+    } catch (...) {
+        r.why = "exception";
+    }
+    return r;
+}
+
 WarmRecorder::Load WarmRecorder::load() noexcept {
     Load l;
     const auto t0 = std::chrono::steady_clock::now();
@@ -289,76 +352,32 @@ WarmRecorder::Load WarmRecorder::load() noexcept {
             return l;
         }
         l.store_head = *head;
-        cpd::Fd fd{::open(file().c_str(), O_RDONLY | O_CLOEXEC)};
-        if (fd.fd < 0) {
-            l.why = "no record";
+        const WarmRecordFile rec = read_warm_record(file(), l.store_head);
+        if (!rec.ok) {
+            l.why = rec.why;
             return l;
         }
-        struct stat st{};
-        if (::fstat(fd.fd, &st) != 0 || st.st_size < static_cast<off_t>(kHeaderBytes)) {
-            l.why = "short header";
-            return l;
-        }
-        std::vector<uint8_t> buf(static_cast<size_t>(st.st_size));
-        size_t off = 0;
-        while (off < buf.size()) {
-            const ssize_t r = ::read(fd.fd, buf.data() + off, buf.size() - off);
-            if (r <= 0) break;
-            off += static_cast<size_t>(r);
-        }
-        if (off != buf.size() || std::memcmp(buf.data(), kMagic, 8) != 0 || get_u32(buf.data() + 8) != kVersion ||
-            get_u32(buf.data() + 12) != kRecordBytes ||
-            get_u32(buf.data() + kHeaderCrcAt) != cpd::crc32(buf.data(), kHeaderCrcAt)) {
-            l.why = "bad header";
-            return l;
-        }
-        const uint64_t n = get_u64(buf.data() + 16);
-        l.head = get_u64(buf.data() + 24);
-        if (n > kMaxFileKeys || buf.size() != kHeaderBytes + n * kRecordBytes ||
-            get_u32(buf.data() + 32) != cpd::crc32(buf.data() + kHeaderBytes, buf.size() - kHeaderBytes)) {
-            l.why = "bad payload";
-            return l;
-        }
-        if (l.head > l.store_head) {  // an unwound store: the record was taken at a head it no longer has
-            l.why = "record head " + std::to_string(l.head) + " ahead of store head " + std::to_string(l.store_head);
-            return l;
-        }
+        l.head = rec.head;
+        l.keys = rec.rows.size();
         std::vector<WarmNote> plan;
-        std::vector<std::pair<WarmNote, float>> all;
-        all.reserve(n);
         uint64_t used = 0;
-        for (uint64_t i = 0; i < n; ++i) {
-            const uint8_t* p = buf.data() + kHeaderBytes + i * kRecordBytes;
-            WarmNote w;
-            std::memcpy(&w.key, p, sizeof(WarmKey));
-            if (w.key.kind >= WarmKey::kKinds) {
-                l.why = "bad kind";
-                return l;
-            }
-            w.size = get_u32(p + 56);
-            const uint32_t fb = get_u32(p + 60);
-            float f;
-            std::memcpy(&f, &fb, 4);
-            if (!std::isfinite(f) || f < 0) {
-                l.why = "bad score";
-                return l;
-            }
-            all.push_back({w, f});
+        for (const auto& [w, score] : rec.rows) {
+            (void)score;
             const uint64_t b = est_bytes(w);
             if (used + b <= l.budget) {  // past one that does not fit, smaller ones still may
                 plan.push_back(w);
                 used += b;
             }
         }
-        l.keys = n;
         l.planned = plan.size();
         l.planned_bytes = used;
         {
             std::lock_guard lk{map_mu_};
-            for (size_t i = 0; i < all.size() && map_.size() < cfg_.max_keys; ++i) {
-                Ent& e = map_[all[i].first.key];
-                e.score = all[i].second;
-                e.size = all[i].first.size;
+            for (const auto& [w, score] : rec.rows) {
+                if (map_.size() >= cfg_.max_keys) break;
+                Ent& e = map_[w.key];
+                e.score = score;
+                e.size = w.size;
                 e.last = l.head;
             }
             keys_.store(map_.size(), std::memory_order_relaxed);
@@ -489,7 +508,7 @@ WarmRecorder::Load WarmRecorder::start(bool threads) {
     }
     if (!threads) return l;
     try {
-        if (!plan_.empty()) {
+        if (!plan_.empty() && cfg_.page_rewarm) {
             const unsigned t = std::max(1u, cfg_.threads);
             for (unsigned i = 0; i < t; ++i) warmers_.emplace_back([this] { warm_loop_(); });
         }
