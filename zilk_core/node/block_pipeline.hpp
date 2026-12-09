@@ -463,6 +463,7 @@ class BlockPipeline {
         //! ranked keys (warm_refill.hpp); replaces the warm record's page-cache rewarm.
         bool warm_refill{false};
         unsigned warm_refill_threads{8};       //!< --warm-refill-threads (the design: 8 on A, 4 on B)
+        uint64_t warm_refill_pressure{AbsentPacer::kPressurePerSec};  //!< cgroup reclaim pages/s that pause it
         //! --fill-warm on: a low-priority thread reads contract code into the page
         //! cache while the container has headroom (fill_warm.hpp). Off: no thread.
         bool fill_warm{false};
@@ -908,10 +909,11 @@ class BlockPipeline {
     SharedNodesIo dump_flat_cache(const std::filesystem::path& dir);
 
     //! --warm-refill: starts the record-driven refill of the flat cache (warm_refill.hpp).
-    //! After load_flat_cache(), so the skip-if-held rule sees what the dump loaded; before
+    //! After load_flat_cache(), so the skip-if-held rule sees what the dump loaded (`dump_loaded`
+    //! is that load's ok: a same-head dump whose load failed is still walked for its keys); before
     //! the engine serves a payload. Refused with a catch-up batch's overlay: a refill
     //! reads mdbx directly, which the overlay's unlanded rows are not in.
-    void start_warm_refill(const std::filesystem::path& dump_dir);
+    void start_warm_refill(const std::filesystem::path& dump_dir, bool dump_loaded);
     WarmRefill* warm_refill_for_test() const noexcept { return warm_refill_.get(); }
 
     //! What load_shared_nodes() did, for the VALID line and the log.

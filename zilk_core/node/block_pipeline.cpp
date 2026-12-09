@@ -650,8 +650,12 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
     }
 }
 
-void BlockPipeline::start_warm_refill(const std::filesystem::path& dump_dir) {
+void BlockPipeline::start_warm_refill(const std::filesystem::path& dump_dir, bool dump_loaded) {
     if (!cfg_.warm_refill || warm_refill_ != nullptr) return;
+    if (!flat_cache_.enabled()) {
+        sys_println("{\"warmrefill\":\"off\",\"why\":\"flat cache off\"}");
+        return;
+    }
     if (batch_.active()) {
         // The overlay holds rows mdbx does not, and the refill reads mdbx: a value read there
         // could disagree with what execution sees. Not run in a batched catch-up.
@@ -662,7 +666,9 @@ void BlockPipeline::start_warm_refill(const std::filesystem::path& dump_dir) {
         warm_refill_ = std::make_unique<WarmRefill>(
             db_, flat_cache_,
             WarmRefill::Config{.record_dir = cfg_.warm_record, .dump_dir = dump_dir,
-                              .threads = cfg_.warm_refill_threads, .engine_cpu = cfg_.engine_cpu},
+                              .dump_loaded = dump_loaded, .threads = cfg_.warm_refill_threads,
+                              .pressure_pages_per_s = cfg_.warm_refill_pressure,
+                              .engine_cpu = cfg_.engine_cpu},
             &busy_, &pool_round_);
         warm_refill_->start();
     } catch (...) {

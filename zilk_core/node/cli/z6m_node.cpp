@@ -1012,12 +1012,13 @@ void usage() {
         "  --warm-record-snapshot-s <s>  snapshot period, idle only (default 600, 0 = at stop)\n"
         "  --warm-refill on|off   at start, fill the in-process flat cache with values read\n"
         "                         from the store at its head, ranked by the warm record: codes,\n"
-        "                         score >= 16, score >= 2, then a flat dump's keys of another\n"
-        "                         head (values never come from the record or the dump); skips\n"
-        "                         keys the cache holds, runs between payloads, pauses within\n"
-        "                         2 GiB of memory.max and stops a tier whose block-read share\n"
-        "                         is under 5%; replaces --warm-record's page-cache rewarm\n"
-        "                         (default off; needs --warm-record)\n"
+        "                         score >= 16, score >= 2, a stale flat dump's keys (a sample\n"
+        "                         order), then the record's single-read tail (values never come\n"
+        "                         from the record or the dump); skips keys the cache holds, runs\n"
+        "                         between payloads, pauses at the cache's reorg and under\n"
+        "                         reclaim pressure (cgroup pages, or within 2 GiB of memory.max)\n"
+        "                         and stops a tier whose block-read share is under 5%; replaces\n"
+        "                         --warm-record's page-cache rewarm (default off; needs --warm-record)\n"
         "  --warm-refill-threads <n>  refill readers (default 8; the design runs 4 on node B)\n"
         "  --fill-warm on|off     a low-priority thread reads contract code into the\n"
         "                         page cache while the container has headroom: the\n"
@@ -2591,8 +2592,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         std::fflush(stdout);
     }
     // The flat rows ride the same rule: one file per head, loaded only at it.
+    bool flat_dump_loaded = false;
     if (!flat_cache_persist.empty()) {
         const auto r = pipe->load_flat_cache(flat_cache_persist);
+        flat_dump_loaded = r.ok;
         if (r.ok) {
             std::printf("flat-cache: loaded %llu of %llu entries (%.1f MB) in %u ms from %s"
                         " (its dump took %u ms)\n",
@@ -2606,7 +2609,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         std::fflush(stdout);
     }
     // The refill reads what the dump did not bring: after the load, so skip-if-held sees it.
-    if (warm_refill) pipe->start_warm_refill(flat_cache_persist);
+    if (warm_refill) pipe->start_warm_refill(flat_cache_persist, flat_dump_loaded);
 
     EngineApi engine{*pipe, **db, **cfg};
     if (txpool) {
