@@ -1504,13 +1504,14 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         //! --crit-read-gate with --log-detail: the gate's counters at execute()'s start.
         bool crit_meas;
         CritReadGate::Meters crit0;
+        CritReadGate& crit_gate;
         ~TotalUs() {
             const auto t1 = clock::now();
             o.us.pipeline = static_cast<uint32_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
             if (crit_meas) {
-                const auto m1 = crit_gate_.meters();
-                o.us.crit_gate = crit_gate_.width();
+                const auto m1 = crit_gate.meters();
+                o.us.crit_gate = crit_gate.width();
                 o.us.crit_held = static_cast<uint32_t>(std::min<uint64_t>(m1.held - crit0.held, UINT32_MAX));
                 o.us.crit_held_us = static_cast<uint32_t>(std::min<uint64_t>(
                     (m1.held_ns - crit0.held_ns) / 1000, UINT32_MAX));
@@ -1547,7 +1548,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         }
     } total_us{out, t_sync, t_leave, faults, mf_start, mf_thread_start, rb_start, faults_closed, t_exit0, cfg_.log_detail, eng_wall0,
                eng_cpu0, cfg_.crit_read_gate > 0 && cfg_.log_detail,
-               cfg_.crit_read_gate > 0 && cfg_.log_detail ? crit_gate_.meters() : CritReadGate::Meters{}};
+               cfg_.crit_read_gate > 0 && cfg_.log_detail ? crit_gate_.meters() : CritReadGate::Meters{}, crit_gate_};
 
     // Step 1. The Engine API contract, not an optimisation: a payload whose
     // parent we do not have is SYNCING, which is exactly what a consensus
