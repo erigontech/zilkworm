@@ -41,6 +41,7 @@
 #include "airbender_backend.hpp"
 #include "airbender_policy.hpp"
 #include "airbender_resident.hpp"
+#include <evmone_precompiles/keccak.hpp>
 #include "zisk_backend.hpp"
 #include "zisk_resident.hpp"
 #include "zstd_codec.hpp"
@@ -145,6 +146,7 @@ struct Job {
     std::vector<std::string> members;  // batch: the block jobs it replaced
     std::string merged_into;           // block job proved inside a batch
     std::string program_elf_sha;       // program jobs: the ELF the id covers
+    std::string program_stage;         // airbender program jobs: "batch" or empty
     uint64_t disk_bytes = 0;           // finished standalone jobs; not persisted
 };
 
@@ -175,6 +177,7 @@ json meta_json(const Job& j) {
     }
     if (j.kind == "program") {
         m["elfSha256"] = j.program_elf_sha;
+        m["programStage"] = opt_str(j.program_stage);
     }
     return m;
 }
@@ -201,6 +204,7 @@ std::optional<Job> job_from_meta(const json& m) {
         j.range = str("range");
         j.merged_into = str("mergedInto");
         j.program_elf_sha = str("elfSha256");
+        j.program_stage = str("programStage");
         if (m.contains("members") && m["members"].is_array())
             for (const auto& x : m["members"])
                 if (x.is_string()) j.members.push_back(x.get<std::string>());
@@ -1158,60 +1162,97 @@ Result<Outcome> Service::run_airbender_range(const Job& j, std::optional<int> gp
     const auto it = p.airbender_range_on.find(gpu.value_or(-1));
     if (it == p.airbender_range_on.end()) return fail("no airbender range prover on this card");
     if (const auto b = p.airbender_on.find(gpu.value_or(-1)); b != p.airbender_on.end() && b->second != it->second) b->second->stop();
+    const bool batch = j.program_stage == "batch";
+    const bool second = !batch && !j.inputs.empty();
     const fs::path d = dir(j.id);
     set_stage(j.id, "prove");
-    auto ev = it->second->run_job(j.id, d / "input.zin", p.cfg.airbender_timeout, [this] { return stopping(); });
+    auto ev = it->second->run_job(j.id, d / "input.zin", p.cfg.airbender_timeout, [this] { return stopping(); }, batch ? "batch" : "range",
+                                  second ? j.inputs.front() : "");
     if (!ev) return fail(ev.error());
     const json& e = *ev;
     auto str = [&](const char* k) { return e.contains(k) && e[k].is_string() ? e[k].get<std::string>() : std::string(); };
     if (str("event") != "proof") return fail("airbender range proof failed: " + (str("error").empty() ? std::string("no error given") : str("error")));
+    auto unhex = [](std::string hex, std::string& bytes) {
+        if (hex.starts_with("0x")) hex.erase(0, 2);
+        bytes.clear();
+        if (hex.size() % 2 != 0 || hex.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) return false;
+        auto nib = [](char ch) { return ch <= '9' ? ch - '0' : (ch | 0x20) - 'a' + 10; };
+        bytes.reserve(hex.size() / 2);
+        for (size_t i = 0; i < hex.size(); i += 2) bytes.push_back(static_cast<char>(nib(hex[i]) * 16 + nib(hex[i + 1])));
+        return true;
+    };
+    const std::string pv = str("publicValues");
+    std::string pv_bytes;
+    if (pv.empty()) return fail("airbender proof event has no publicValues");
+    if (!unhex(pv, pv_bytes) || pv_bytes.size() != 256) return fail("airbender publicValues is not 256 bytes");
+    {
+        std::string want;
+        const auto h = ethash::keccak256(reinterpret_cast<const uint8_t*>(pv_bytes.data()), pv_bytes.size());
+        if (!unhex(str("publicValuesKeccak"), want) || want.size() != 32 || std::memcmp(want.data(), h.bytes, 32) != 0)
+            return fail("airbender publicValuesKeccak is not the keccak256 of publicValues");
+    }
     const fs::path src = it->second->out_dir() / j.id;
-    auto calldata = read_file(src / "calldata.hex");
-    if (!calldata) return fail("airbender range proof has no calldata.hex (is --airbender-calldata set?)");
-    std::string hex = *calldata;
-    while (!hex.empty() && std::isspace(static_cast<unsigned char>(hex.back()))) hex.pop_back();
-    if (hex.starts_with("0x")) hex.erase(0, 2);
-    std::string bytes;
-    bytes.reserve(hex.size() / 2);
-    auto nib = [](char c) { return c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10; };
-    if (hex.empty() || hex.size() % 2 != 0 || hex.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)
-        return fail("calldata.hex is not hex");
-    for (size_t i = 0; i < hex.size(); i += 2) bytes.push_back(static_cast<char>(nib(hex[i]) * 16 + nib(hex[i + 1])));
     std::error_code ec;
     fs::create_directories(d / "out", ec);
-    const fs::path blob = d / "out" / "program.calldata";
+    std::string bytes, hex;
+    fs::path blob;
+    if (batch) {
+        bytes = pv_bytes;
+        blob = d / "out" / "program.batch";
+    } else {
+        auto calldata = read_file(src / "calldata.hex");
+        if (!calldata) return fail("airbender range proof has no calldata.hex (is --airbender-calldata set?)");
+        hex = *calldata;
+        while (!hex.empty() && std::isspace(static_cast<unsigned char>(hex.back()))) hex.pop_back();
+        if (hex.starts_with("0x")) hex.erase(0, 2);
+        if (hex.empty() || !unhex(hex, bytes)) return fail("calldata.hex is not hex");
+        blob = d / "out" / "program.calldata";
+        fs::copy_file(src / "statement.json", d / "out" / "statement.json", fs::copy_options::overwrite_existing, ec);
+    }
     if (auto w = write_atomic(blob, bytes); !w) return std::unexpected(w.error());
-    fs::copy_file(src / "statement.json", d / "out" / "statement.json", fs::copy_options::overwrite_existing, ec);
     const json t = e.contains("timings") && e["timings"].is_object() ? e["timings"] : json::object();
     auto ms = [&](const char* k) { return t.contains(k) && t[k].is_number_unsigned() ? t[k].get<uint64_t>() : uint64_t{0}; };
     for (const auto& [k, name] : {std::pair{"executeMs", "execute"}, std::pair{"baseMs", "base"}, std::pair{"recursionMs", "recursion"},
+                                  std::pair{"batchMs", "batch"}, std::pair{"aggregationMs", "aggregation"},
                                   std::pair{"compressionMs", "compression"}, std::pair{"l1WrapMs", "l1Wrap"}, std::pair{"calldataMs", "calldata"}})
         if (t.contains(k) && t[k].is_number_unsigned()) add_stage_ms(j.id, name, t[k].get<uint64_t>());
-    const std::string pv = str("publicValues");
-    const json m = {{"kind", "program"},
-                    {"prover", "airbender"},
-                    {"programVk", e.value("auxInput", json(nullptr))},
-                    {"publicInput", e.value("publicInput", json(nullptr))},
-                    {"publicValues", pv.empty() ? json(nullptr) : json(pv)},
-                    {"publicValuesKeccak", e.value("publicValuesKeccak", json(nullptr))},
-                    {"proofBytes", "0x" + hex},
-                    {"calldataBytes", bytes.size()},
-                    {"artifactBytes", e.value("artifactBytes", json(nullptr))},
-                    {"blocks", e.value("blocks", json(nullptr))},
-                    {"cycles", e.value("cycles", json(nullptr))},
-                    {"proveMs", ms("proveMs")},
-                    {"executeMs", ms("executeMs")},
-                    {"calldataMs", ms("calldataMs")},
-                    {"setupMs", e.value("setupMs", json(nullptr))},
-                    {"timings", t},
-                    {"resident", true},
-                    {"tool", e.value("real", true) ? p.tool : p.tool + " fake"}};
+    const std::string tool = e.value("real", true) ? p.tool : p.tool + " fake";
+    json m = {{"kind", batch ? "batch" : "program"},
+              {"prover", "airbender"},
+              {"programVk", batch ? json(nullptr) : e.value("auxInput", json(nullptr))},
+              {"publicInput", e.value("publicInput", json(nullptr))},
+              {"publicValues", pv},
+              {"publicValuesKeccak", e.value("publicValuesKeccak", json(nullptr))},
+              {"artifactBytes", e.value("artifactBytes", json(nullptr))},
+              {"blocks", e.value("blocks", json(nullptr))},
+              {"cycles", e.value("cycles", json(nullptr))},
+              {"proveMs", ms("proveMs")},
+              {"executeMs", ms("executeMs")},
+              {"setupMs", e.value("setupMs", json(nullptr))},
+              {"timings", t},
+              {"resident", true},
+              {"tool", tool}};
+    if (batch) {
+        m["stage"] = "batch";
+        m.erase("publicInput");
+        m.erase("artifactBytes");
+    } else {
+        m["proofBytes"] = "0x" + hex;
+        m["calldataBytes"] = bytes.size();
+        m["calldataMs"] = ms("calldataMs");
+    }
+    if (second) {
+        m["aggregated"] = true;
+        m["prev"] = j.inputs.front();
+        for (const char* k : {"mid", "batchBlocks", "batchPublicValues", "batchPublicValuesKeccak", "batchProveMs"})
+            m[k] = e.value(k, json(nullptr));
+    }
     if (auto w = write_atomic(d / "out" / "program.json", m.dump(2) + "\n"); !w) return std::unexpected(w.error());
     Outcome out;
     out.art.backend = "airbender";
     out.art.prover = "airbender";
     out.art.blob = blob;
-    out.art.tool = m["tool"].get<std::string>();
+    out.art.tool = tool;
     out.art.proof_bytes = bytes.size();
     out.art.prove_ms = ms("proveMs") + ms("calldataMs");
     out.art.resident = true;
@@ -1737,6 +1778,7 @@ Service::Submitted Service::submit_job(const std::string& kind, const json& para
     create_locked(id, kind, chain_id, from, to, std::move(inputs), prover, upload, body.size(), range);
     if (Job& j = jobs_.at(id); kind == "program" && j.program_elf_sha.empty()) {
         j.program_elf_sha = params.value("elfSha256", "");
+        j.program_stage = params.value("stage", "");
         save(j);
     }
     return {id, jobs_.at(id).state, ""};
@@ -1883,8 +1925,25 @@ HttpResponse Service::post_program(const HttpRequest& r) {
             return error(400, "the range holds " + std::to_string(n) + " blocks; 1 to " + std::to_string(it->second.cfg.airbender_range_max_blocks) +
                                   " are allowed (--airbender-range-max-blocks)");
         if (magic != 0x4442464Du && magic != 0x315A4545u) return error(400, "body is not an MFBD envelope or an EEZ1 batch");
-        const json params = {{"elfSha256", sha}, {"prover", "airbender"}};
-        return submit("program", params, r.body, 0, 0, 0, {}, "airbender", Upload{r.body_ms, r.body.size()});
+        json params = {{"elfSha256", sha}, {"prover", "airbender"}};
+        std::vector<std::string> after;
+        const bool has_stage = r.query.contains("stage"), has_after = r.query.contains("after");
+        if (has_stage && has_after) return error(400, "stage and after are mutually exclusive");
+        if (has_stage) {
+            if (r.query.at("stage") != "batch") return error(400, "stage must be batch");
+            params["stage"] = "batch";
+        }
+        if (has_after) {
+            const std::string prev = lower(r.query.at("after"));
+            const auto pj = is_job_id(prev) ? find_job(prev) : std::nullopt;
+            if (!pj) return error(400, "after must name a job on this server");
+            if (pj->kind != "program" || pj->prover != "airbender" || pj->program_stage != "batch")
+                return error(400, "after must name an airbender program job with stage batch");
+            if (pj->program_elf_sha != sha) return error(400, "after names a job of another elfSha256");
+            params["after"] = prev;
+            after.push_back(prev);
+        }
+        return submit("program", params, r.body, 0, 0, 0, std::move(after), "airbender", Upload{r.body_ms, r.body.size()});
     }
     if (prover != "zisk") return error(400, "program jobs run on prover zisk or airbender");
     if (!provers_.contains("zisk")) return error(400, "program jobs need --prover zisk");
@@ -1978,7 +2037,7 @@ HttpResponse Service::get_proof(const std::string& id) {
     if (j->kind == "verify") return error(404, "a verify job has no proof");
     if (j->state != "done") return error(409, "job is " + j->state);
     if (j->kind == "program") {
-        const std::string file = j->prover == "airbender" ? "program.calldata" : "program.snark";
+        const std::string file = j->prover != "airbender" ? "program.snark" : j->program_stage == "batch" ? "program.batch" : "program.calldata";
         auto bytes = read_file(dir(id) / "out" / file);
         if (!bytes) return error(500, "cannot read " + file);
         return {200, "application/octet-stream", std::move(*bytes)};

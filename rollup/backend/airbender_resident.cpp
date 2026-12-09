@@ -176,16 +176,19 @@ std::expected<nlohmann::json, std::string> AirbenderResident::run(uint64_t block
 
 std::expected<nlohmann::json, std::string> AirbenderResident::run_job(const std::string& job, const fs::path& input,
                                                                       std::chrono::seconds timeout,
-                                                                      const std::function<bool()>& stop) {
-    return run_staged(job + ".range", input,
+                                                                      const std::function<bool()>& stop, const std::string& ext,
+                                                                      const std::string& prev) {
+    return run_staged(job + "." + ext, input,
                       [&job](const nlohmann::json& j) { return j.contains("job") && j["job"].is_string() && j["job"].get<std::string>() == job; },
-                      "job " + job, timeout, stop);
+                      "job " + job, timeout, stop,
+                      prev.empty() ? std::pair<std::string, std::string>{} : std::pair{job + ".prev", prev});
 }
 
 std::expected<nlohmann::json, std::string> AirbenderResident::run_staged(const std::string& name, const fs::path& input,
                                                                          const std::function<bool(const nlohmann::json&)>& match,
                                                                          const std::string& what, std::chrono::seconds timeout,
-                                                                         const std::function<bool()>& stop) {
+                                                                         const std::function<bool()>& stop,
+                                                                         const std::pair<std::string, std::string>& sidecar) {
     std::lock_guard lock(mu_);
     busy_ = true;
     struct Done {
@@ -206,6 +209,12 @@ std::expected<nlohmann::json, std::string> AirbenderResident::run_staged(const s
         std::uintmax_t offset = fs::exists(events, ec) ? fs::file_size(events, ec) : 0;
         const fs::path part = in_ / ("." + name + ".part");
         fs::remove(in_ / name, ec);
+        if (!sidecar.first.empty()) {
+            const fs::path side_part = in_ / ("." + sidecar.first + ".part");
+            std::ofstream(side_part, std::ios::binary | std::ios::trunc) << sidecar.second;
+            fs::rename(side_part, in_ / sidecar.first, ec);
+            if (ec) return std::unexpected("cannot stage " + sidecar.first + " for the airbender prover: " + ec.message());
+        }
         fs::copy_file(input, part, fs::copy_options::overwrite_existing, ec);
         if (!ec) fs::rename(part, in_ / name, ec);
         if (ec) return std::unexpected("cannot stage " + input.string() + " for the airbender prover: " + ec.message());

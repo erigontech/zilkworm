@@ -4,7 +4,7 @@ import time
 
 # prover ids; "id:run" picks one run
 ROLES = {"zisk_block": ["zilkworm-zisk"],
-         "airbender_block": ["zilkworm-airbender-block", "zilkworm-airbender:TP", "zilkworm-airbender:"],
+         "airbender_block": ["zilkworm-airbender-block", "zilkworm-airbender"],
          "zisk_range": ["zilkworm-zisk"],
          "airbender_range": ["zilkworm-airbender"]}
 BLOCK_ROLES = ("zisk_block", "airbender_block")

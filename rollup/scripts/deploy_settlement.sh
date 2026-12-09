@@ -15,6 +15,7 @@ usage: deploy_settlement.sh [--chain sepolia] [--rpc URL] --poster-key-file PATH
          --anchor-block N (--gnosis-rpc URL | --beacon-api URL | --anchor-json FILE)
          [--zisk-verifier ADDR [--adapter ADDR]] [--airbender-program 0x..]
          [--airbender-setup ADDR --airbender-registry ADDR --airbender-wrap-verifier ADDR --airbender-adapter ADDR]
+         [--airbender-batches]
          [--poster ADDR] [--max-fee-gwei 5] [--max-cost-eth 0.05] [--priority-gwei G]
          [--zisk-version 1.4.0-alpha] [--hash-family blake3]
          [--out FILE] [--state-dir DIR] [--record FILE]... [--no-tree-record]
@@ -29,6 +30,8 @@ usage: deploy_settlement.sh [--chain sepolia] [--rpc URL] --poster-key-file PATH
   --airbender-setup, --airbender-registry, --airbender-wrap-verifier, --airbender-adapter
                      2 of 2 mode: reuse these deployed Airbender contracts (code hash, wrap verifier link still
                      checked); with all six reuse flags only GnosisRangeVerifierMulti is deployed
+  --airbender-batches  2 of 2 mode: the Airbender leg is AirbenderBatchAdapter (two aggregated batch proofs per range,
+                     proof = 72-byte mid triple || wrap calldata); --airbender-program is then the aggregated key
   --poster           expected wallet; must equal the chain entry's pinned wallet
   --gnosis-rpc       loopback Gnosis node (chain id 100) to read block N's hash and state root
   --beacon-api       loopback Gnosis beacon API (DEPOSIT_CHAIN_ID 100) to read block N's hash and state root
@@ -50,7 +53,7 @@ EOF
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 C="$ROOT/contracts"
 SIGNER="$ROOT/rollup/live/settle_signer.py"
-AB_PROGRAM="" AB_SD="" AB_NR="" AB_WV="" AB_AA="" CHAIN=sepolia RPC="" KEY_FILE="" REUSE_ZV="" REUSE_AD="" ELF_SHA="" PROGRAM_VK="" ROOT_C="" REC_VK="" AN="" GNOSIS_RPC="" BEACON_API="" ANCHOR_JSON="" POSTER=""
+AB_PROGRAM="" AB_SD="" AB_NR="" AB_WV="" AB_AA="" AB_ADAPTER=AirbenderVerifierAdapter CHAIN=sepolia RPC="" KEY_FILE="" REUSE_ZV="" REUSE_AD="" ELF_SHA="" PROGRAM_VK="" ROOT_C="" REC_VK="" AN="" GNOSIS_RPC="" BEACON_API="" ANCHOR_JSON="" POSTER=""
 MAX_FEE_GWEI=5 MAX_COST_ETH=0.05 PRIO_GWEI="" OUT="" STATE_DIR="" TREE_RECORD=1
 RECORDS=()
 while [ $# -gt 0 ]; do
@@ -74,6 +77,7 @@ while [ $# -gt 0 ]; do
     --airbender-registry) AB_NR="$2"; shift 2 ;;
     --airbender-wrap-verifier) AB_WV="$2"; shift 2 ;;
     --airbender-adapter) AB_AA="$2"; shift 2 ;;
+    --airbender-batches) AB_ADAPTER=AirbenderBatchAdapter; shift ;;
     --max-fee-gwei) MAX_FEE_GWEI="$2"; shift 2 ;;
     --max-cost-eth) MAX_COST_ETH="$2"; shift 2 ;;
     --priority-gwei) PRIO_GWEI="$2"; shift 2 ;;
@@ -169,7 +173,7 @@ mkdir -p "$(dirname "$OUT")"
 STATE_DIR="${STATE_DIR:-$C/deployments}"
 # The initcode the signer checks against, so the two cannot disagree.
 art() { python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import settle_signer; print("0x" + settle_signer.initcode(*sys.argv[2:]).hex())' "$ROOT/rollup/live" "$C" "$1" "$HASH_FAMILY"; }
-AB_SET=(); [ -z "$AB_PROGRAM" ] || AB_SET=(AirbenderSetupData AirbenderNullRegistry GkrWhirVerifier AirbenderVerifierAdapter GnosisRangeVerifierMulti)
+AB_SET=(); [ -z "$AB_PROGRAM" ] || AB_SET=(AirbenderSetupData AirbenderNullRegistry GkrWhirVerifier "$AB_ADAPTER" GnosisRangeVerifierMulti)
 SET_KEY="$( { printf '%s\n' "$CHAIN" "$cid" "$POSTER" "$PROGRAM_VK" "$ROOT_C" "$REC_VK" "$AN" "$AH" "$AS" "$ZISK_TAG" "$HASH_FAMILY" "$REUSE_ZV" "$REUSE_AD" "$AB_PROGRAM" "$AB_SD" "$AB_NR" "$AB_WV" "$AB_AA"
   for n in ZiskVerifier ZiskVerifierAdapter GnosisRangeVerifier ${AB_SET[@]+"${AB_SET[@]}"}; do art "$n"; done; } | sha256sum | cut -c1-16)"
 JDIR="$STATE_DIR/journal/$CHAIN-$POSTER-$SET_KEY"
@@ -236,7 +240,7 @@ if [ -n "$AB_PROGRAM" ]; then
   else WV_OUT="$(deploy GkrWhirVerifier "constructor(address,address,bytes32,uint32)" "$NR" "$SD" "$SD_HASH" "$FINAL_PC")"; fi
   WV="$(field "$WV_OUT" contractAddress)"
   AB_ROOT="$(lc "$(cast codehash --rpc-url "$RPC" "$WV")")"
-  if [ -n "$AB_AA" ]; then AA_OUT="$(reuse AirbenderVerifierAdapter "$AB_AA")"; else AA_OUT="$(deploy AirbenderVerifierAdapter "constructor(address)" "$WV")"; fi
+  if [ -n "$AB_AA" ]; then AA_OUT="$(reuse "$AB_ADAPTER" "$AB_AA")"; else AA_OUT="$(deploy "$AB_ADAPTER" "constructor(address)" "$WV")"; fi
   AA="$(field "$AA_OUT" contractAddress)"
   [ "$(lc "$(call "$AA" 'wrapVerifier()(address)')")" = "$(lc "$WV")" ] || die "Airbender adapter $AA does not call $WV"
   ABPS="$(cast parse-bytes32-string "$(call "$AA" 'proofSystem()(bytes32)')")"
@@ -304,7 +308,7 @@ row() {  # row NAME ADDRESS SIGNER_JSON
 }
 ab_rows() {
   row AirbenderSetupData "$SD" "$SD_OUT"; row AirbenderNullRegistry "$NR" "$NR_OUT"; row GkrWhirVerifier "$WV" "$WV_OUT"
-  row AirbenderVerifierAdapter "$AA" "$AA_OUT"; row GnosisRangeVerifierMulti "$RV" "$RV_OUT"
+  row "$AB_ADAPTER" "$AA" "$AA_OUT"; row GnosisRangeVerifierMulti "$RV" "$RV_OUT"
 }
 ab_ctor() {
   printf '| Wrap verifier constructor | registry `%s`, setup `%s`, setupHash `%s`, finalPc %s; code hash (Airbender rootC) `%s` |\n' "$NR" "$SD" "$SD_HASH" "$FINAL_PC" "$AB_ROOT"
@@ -324,7 +328,7 @@ $( if [ -n "$AB_PROGRAM" ]; then ab_rows; else row GnosisRangeVerifier "$RV" "$R
 | Adapter constructor | ziskVerifier \`$ZV\` |
 $( if [ -n "$AB_PROGRAM" ]; then ab_ctor; else printf '| Range verifier constructor | chainId %s, programVK `%s`, rootC `%s`, recurserVK `%s`, verifier `%s`, poster `%s`, anchor %s `%s` stateRoot `%s` |' "$SOURCE_CHAIN_ID" "$PROGRAM_VK" "$ROOT_C" "$REC_VK" "$AD" "$POSTER" "$AN" "$AH" "$AS"; fi )
 | Guest ELF sha256 | \`$ELF_SHA\`$( [ "$ELF_SHA" = "$GATED_ELF" ] && printf "; rollup guest program ebe6c54c (Gnosis ranges and EEZ batches)" ) |
-| ZisK | verifier VERSION $zver, proofSystem $PS, family $HASH_FAMILY |$( [ -z "$AB_PROGRAM" ] || printf '\n| Airbender | proofSystem %s, zksync-airbender 7c1e269 (PR #609 head), pessimistic conjecture |' "$ABPS" )
+| ZisK | verifier VERSION $zver, proofSystem $PS, family $HASH_FAMILY |$( [ -z "$AB_PROGRAM" ] || printf '\n| Airbender | proofSystem %s, zksync-airbender 7c1e269 (PR #609 head)%s, pessimistic conjecture |' "$ABPS" "$( [ "$AB_ADAPTER" = AirbenderVerifierAdapter ] || printf ' with PR #586 aggregation, two 5-block batches per range' )" )
 | Journal | Resume journal \`$(basename "$JDIR")\` kept on the deploying machine, not in the tree |
 | Anchor source | $ANCHOR_REC |
 | Explorer source verification | Not submitted |

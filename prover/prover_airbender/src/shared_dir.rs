@@ -1,5 +1,6 @@
 //! One resident prover for block and range proofs.
 
+use crate::batches::RangeSession;
 use crate::guest::{Guest, GuestFiles};
 use crate::prove::ProvedBlock;
 use crate::vk::{self, VerificationKey};
@@ -47,7 +48,7 @@ pub struct Settings {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Input {
     Block(u64),
-    Range(String),
+    Range(String, range_dir::Kind),
 }
 
 /// Waiting inputs of both kinds, oldest first (block number, then job name, on equal times).
@@ -59,14 +60,14 @@ pub(crate) fn pending_inputs(dir: &Path) -> Result<Vec<(Input, PathBuf)>> {
             all.push((t, 0, Input::Block(block), path));
         }
     }
-    for (job, path) in range_dir::pending_inputs(dir)? {
+    for (job, path, kind) in range_dir::pending_inputs(dir)? {
         if let Some(t) = mtime(&path) {
-            all.push((t, 1, Input::Range(job), path));
+            all.push((t, 1, Input::Range(job, kind), path));
         }
     }
     all.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then_with(|| match (&a.2, &b.2) {
         (Input::Block(x), Input::Block(y)) => x.cmp(y),
-        (Input::Range(x), Input::Range(y)) => x.cmp(y),
+        (Input::Range(x, _), Input::Range(y, _)) => x.cmp(y),
         _ => std::cmp::Ordering::Equal,
     }));
     Ok(all.into_iter().map(|(_, _, input, path)| (input, path)).collect())
@@ -139,6 +140,7 @@ fn serve(config: &Config, key: &VerificationKey, block: GuestFiles, range: Guest
         calldata_bin: config.calldata_bin.clone(),
         keep: config.keep,
         poll: config.poll,
+        range_unrolled_layers: config.range_unrolled_layers,
     };
     let mut batch_id = 0u64;
     while !STOP.load(Ordering::SeqCst) {
@@ -148,20 +150,13 @@ fn serve(config: &Config, key: &VerificationKey, block: GuestFiles, range: Guest
         };
         batch_id += 1;
         match input {
-            Input::Range(job) => {
-                let layers = Some(config.range_unrolled_layers);
-                let mut event = range_dir::prove_one(
-                    &range_config,
-                    &range,
-                    &mut |oracle| session.prove(session::Program::Range, layers, batch_id, oracle),
-                    &job,
-                    &path,
-                );
+            Input::Range(job, kind) => {
+                let mut event = range_dir::prove_one(&range_config, &range, &mut session, &job, &path, kind);
                 if let Some(ms) = setup_ms.take() {
                     event["setupMs"] = json!(ms);
                 }
                 event["ts"] = json!(format_timestamp());
-                let _ = fs::remove_file(&path);
+                range_dir::finish_input(&range_config, &job, &path);
                 range_dir::write_event(&config.out_dir, Some(&job), &event)?;
                 if config.keep > 0 {
                     range_dir::prune(&config.out_dir, config.keep, &job);
@@ -176,7 +171,7 @@ fn serve(config: &Config, key: &VerificationKey, block: GuestFiles, range: Guest
                     &mut |oracle| {
                         let t = Instant::now();
                         session
-                            .prove(session::Program::Block, layers, batch_id, oracle)
+                            .prove_block(layers, batch_id, oracle)
                             .map(|artifact| ProvedBlock { artifact, elapsed: t.elapsed() })
                             .map_err(|e| eyre!("proving failed: {e}"))
                     },
@@ -198,17 +193,12 @@ mod session {
     use crate::vk::SOUNDNESS_MODE;
     use prover_pipeline::{ProgramProver, ProgramProverConfig, ProgramSource, ProofTarget, MAX_EXECUTION_CYCLES};
 
-    #[derive(Clone, Copy)]
-    pub enum Program {
-        Block,
-        Range,
-    }
-
     /// One `ProgramProver` with both guests registered on its backend.
     pub struct Session {
         prover: ProgramProver,
         block: ProgramSource,
         range: ProgramSource,
+        batch_id: u64,
     }
 
     impl Session {
@@ -226,20 +216,30 @@ mod session {
                     cycles_bound: Some(s.cycles_bound.min(MAX_EXECUTION_CYCLES as u32)),
                     replay_threads: s.replay_threads,
                     worker_threads: s.worker_threads,
+                    aggregation: true,
                     ..ProgramProverConfig::default()
                 },
             )
             .map_err(|e| eyre!("failed to build the prover: {e}"))?;
-            Ok(Self { prover, block, range })
+            Ok(Self { prover, block, range, batch_id: 0 })
         }
 
-        /// Block proofs stop at the unified recursion layer, range proofs at the L1 wrap.
-        pub fn prove(&mut self, program: Program, layers: Option<usize>, batch_id: u64, words: Vec<u32>) -> Result<ProofArtifact, String> {
-            let (source, target) = match program {
-                Program::Block => (&self.block, ProofTarget::RecursionUnified),
-                Program::Range => (&self.range, ProofTarget::L1),
-            };
-            self.prover.prove_program_words(source, target, layers, batch_id, words)
+        /// Block proofs stop at the unified recursion layer.
+        pub fn prove_block(&mut self, layers: Option<usize>, batch_id: u64, words: Vec<u32>) -> Result<ProofArtifact, String> {
+            let block = self.block.clone();
+            self.prover.prove_program_words(&block, ProofTarget::RecursionUnified, layers, batch_id, words)
+        }
+    }
+
+    impl RangeSession for Session {
+        fn prove(&mut self, words: Vec<u32>, target: ProofTarget, layers: Option<usize>) -> Result<ProofArtifact, String> {
+            self.batch_id += 1;
+            let range = self.range.clone();
+            self.prover.prove_program_words(&range, target, layers, self.batch_id, words)
+        }
+
+        fn aggregate(&mut self, parts: &[ProofArtifact]) -> Result<ProofArtifact, String> {
+            self.prover.aggregate(parts)
         }
     }
 }
@@ -248,12 +248,6 @@ mod session {
 mod session {
     use super::*;
 
-    #[derive(Clone, Copy)]
-    pub enum Program {
-        Block,
-        Range,
-    }
-
     pub struct Session;
 
     impl Session {
@@ -261,7 +255,17 @@ mod session {
             Err(eyre!("prove-shared-dir needs the patched pipeline: build with ./cargo_44g.sh"))
         }
 
-        pub fn prove(&mut self, _: Program, _: Option<usize>, _: u64, _: Vec<u32>) -> Result<ProofArtifact, String> {
+        pub fn prove_block(&mut self, _: Option<usize>, _: u64, _: Vec<u32>) -> Result<ProofArtifact, String> {
+            Err("unpatched build".to_string())
+        }
+    }
+
+    impl RangeSession for Session {
+        fn prove(&mut self, _: Vec<u32>, _: prover_pipeline::ProofTarget, _: Option<usize>) -> Result<ProofArtifact, String> {
+            Err("unpatched build".to_string())
+        }
+
+        fn aggregate(&mut self, _: &[ProofArtifact]) -> Result<ProofArtifact, String> {
             Err("unpatched build".to_string())
         }
     }
@@ -292,7 +296,7 @@ mod tests {
         touch(&d, ".r2.range.part");
         touch(&d, "notes.txt");
         let got: Vec<Input> = pending_inputs(&d).unwrap().into_iter().map(|(i, _)| i).collect();
-        assert_eq!(got, vec![Input::Block(20), Input::Range("r1".into()), Input::Block(10)]);
+        assert_eq!(got, vec![Input::Block(20), Input::Range("r1".into(), range_dir::Kind::Range), Input::Block(10)]);
         let _ = fs::remove_dir_all(&d);
     }
 

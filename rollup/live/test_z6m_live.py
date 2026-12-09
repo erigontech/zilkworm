@@ -1241,6 +1241,69 @@ class TestModeTest(ZiskBase):
         self.assertEqual(len(sk), 1)
         self.assertEqual((sk[0]["from"], sk[0]["to"], sk[0]["blocks"], sk[0]["oldContract"]), (61, 98, 38, first))
 
+    def aligned(self, *extra):
+        return self.tloop("--range-align", "10", *extra)
+
+    def feed(self, loop, n):
+        """The head reaches block n; every block's history entry is kept, as the poller does."""
+        loop.tip = n
+        loop.head_history.append((n, "0x%064x" % n, "0x" + "bb" * 32))
+
+    def test_range_align_rule(self):
+        self.assertEqual(z6m_live.parse_args(self.argv("--range-align", "10", backend="mock")).range_align, 10)
+        self.assertEqual(z6m_live.parse_args(self.argv("--range-align", "5", backend="mock")).range_align, 5)
+        self.assertEqual(z6m_live.parse_args(self.argv(backend="mock")).range_align, 0)
+        self.assertIn("must be 0 or divide", self.refused(self.argv("--range-align", "20", backend="mock")))
+        self.assertIn("must be 0 or divide", self.refused(self.argv("--range-align", "-1", backend="mock")))
+
+    def test_aligned_start_waits_for_a_multiple_and_records_the_gap(self):
+        loop = self.aligned()
+        for n in range(46, 62):
+            self.feed(loop, n)
+            if n >= 53:
+                self.assertFalse(loop.reanchor())
+        self.assertIn("divisible by 10", loop.last_error)
+        self.assertEqual((loop.deployed, loop.anchor_base), ([], 51))
+        self.feed(loop, 62)
+        self.assertTrue(loop.reanchor())
+        self.assertEqual((loop.terminal, loop.proven_head, loop.deployed[-1][0]), (60, 60, 60))
+        sk = [e for e in loop.emitted if e["status"] == "skipped"]
+        self.assertEqual(len(sk), 1)
+        self.assertEqual((sk[0]["from"], sk[0]["to"], sk[0]["reason"], sk[0]["anchor"]), (52, 60, "range alignment", 60))
+        self.assertIsNone(loop.anchor_base)
+        self.assertEqual((loop.terminal + 1, loop.terminal + loop.a.range_size), (61, 70))
+
+    def test_aligned_start_on_a_multiple_records_no_gap(self):
+        loop = self.aligned()
+        for n in range(48, 53):
+            self.feed(loop, n)
+        self.assertTrue(loop.reanchor())
+        self.assertEqual(loop.terminal, 50)
+        self.assertEqual([e for e in loop.emitted if e["status"] == "skipped"], [])
+
+    def test_aligned_jump_reanchors_on_a_multiple_and_records_the_gap(self):
+        loop = self.aligned()
+        for n in range(48, 63):
+            self.feed(loop, n)
+        self.assertTrue(loop.reanchor())
+        self.assertEqual(loop.terminal, 60)
+        loop.proven_head = 65
+        loop.jump("proven lag")
+        self.assertIsNone(loop.anchor_base)
+        for n in range(63, 105):
+            self.feed(loop, n)
+            if loop.reanchor():
+                break
+        self.assertEqual(loop.terminal, 70)
+        sk = [e for e in loop.emitted if e["status"] == "skipped"][-1]
+        self.assertEqual((sk["from"], sk["to"], sk["reason"]), (66, 70, "proven lag"))
+
+    def test_align_zero_anchors_as_before(self):
+        loop = self.tloop()
+        self.anchor(loop, 52)
+        self.assertEqual(loop.terminal, 50)
+        self.assertEqual([e for e in loop.emitted if e["status"] == "skipped"], [])
+
     def test_no_lag_jump_during_the_grace_after_an_anchor(self):
         loop = self.tloop()
         self.anchor(loop, 52)
@@ -1539,6 +1602,27 @@ class TwoOfTwoTest(ZiskBase):
         st = json.loads((loop.live / "status.json").read_text())
         self.assertEqual((st["legs"], st["threshold"]), (["zisk", "airbender"], 2))
 
+    def test_batched_airbender_proof_writes_a_batch_event_per_batch(self):
+        loop = self.two_loop()
+        loop.dump.hashes.update({n: "0x%02x" % n for n in range(11, 21)})
+        pvs = ["0x" + "%02x" % i * 256 for i in (1, 2, 3)]
+        batches = [{"from": 11, "to": 14, "jobId": "j1", "publicValues": pvs[1], "proveMs": 7, "cycles": 40},
+                   {"from": 15, "to": 20, "jobId": "j2", "publicValues": pvs[2], "proveMs": 9, "cycles": 60}]
+        loop.emit_leg("airbender", "done", range="11-20", **{"from": 11, "to": 20}, proveMs=30000, jobId="j2", real=True,
+                      tool="t", publicValues=pvs[0], batches=batches)
+        rows = [json.loads(x) for x in (loop.live / "airbender_events.jsonl").read_text().splitlines()]
+        done = [r for r in rows if r["stage"] == "batch" and r["status"] == "done"]
+        self.assertEqual([(r["from"], r["to"], r["remoteJob"], r["publicValues"]) for r in done],
+                         [(11, 14, "j1", pvs[1]), (15, 20, "j2", pvs[2])])
+        blocks = [r for r in rows if r["stage"] == "block"]
+        self.assertEqual(len(blocks), 10)
+        for r in blocks:
+            span = (11, 14) if r["block"] <= 14 else (15, 20)
+            self.assertEqual((r["proofFirst"], r["proofLast"], r["rangeFirst"], r["rangeLast"]), span + (11, 20))
+        wrap = rows[-1]
+        self.assertEqual((wrap["stage"], wrap["status"], wrap["publicValues"], wrap["aggregated"], wrap["batchJobs"]),
+                         ("wrap", "done", pvs[0], True, ["j1", "j2"]))
+
 
 class PublicTestModeTest(TwoOfTwoTest):
     """Test mode on a public chain: one Multi per anchor over reused legs; posts queue, the local terminal moves on."""
@@ -1604,6 +1688,41 @@ class PublicTestModeTest(TwoOfTwoTest):
         self.assertIn("proven lag", q[0]["reason"])
         skipped = [e for e in loop.emitted if e["stage"] == "settle" and e["status"] == "skipped"]
         self.assertEqual((skipped[0]["range"], skipped[0]["skip"]), ("11-20", "abandoned"))
+
+    def test_aligned_public_anchor_and_redeploy_land_on_multiples(self):
+        loop = self.loop(self.pub_argv("--range-align", "10"))
+        loop.ab.stop()
+        self.addCleanup(loop.ab_events.close)
+        loop.load_keys()
+        loop.pub.emit = loop.emit
+        loop.pub.check = lambda: {"airbenderRootC": "0x" + "ee" * 32}
+        loop.pub.address = lambda: "0x" + "aa" * 20
+        loop.pub.start = lambda: None
+        loop.check_airbender_server = lambda: None
+
+        def feed(n):
+            loop.tip = n
+            loop.head_history.append((n, "0x%064x" % n, "0x" + "bb" * 32))
+        for n in range(48, 56):
+            feed(n)
+        with self.assertRaisesRegex(RuntimeError, "divisible by 10"):
+            loop.ensure_deployment()
+        for n in range(56, 63):
+            feed(n)
+        loop.ensure_deployment()
+        loop.record_skip()
+        self.assertEqual([(x["kind"], x["anchor"]["number"], x["reason"]) for x in loop.pub.q], [("deploy", 60, "start")])
+        sk = [e for e in loop.emitted if e["status"] == "skipped"]
+        self.assertEqual((sk[0]["from"], sk[0]["to"]), (54, 60))
+        loop.proven_head = 62
+        loop.jump("proven lag 31 blocks exceeds 30")
+        for n in range(63, 73):
+            feed(n)
+        loop.ensure_deployment()
+        loop.record_skip()
+        self.assertEqual([x["anchor"]["number"] for x in loop.pub.q][-1], 70)
+        sk = [e for e in loop.emitted if e["status"] == "skipped"][-1]
+        self.assertEqual((sk["from"], sk["to"]), (63, 70))
 
     def test_range_is_queued_and_the_local_terminal_moves_on(self):
         import ethtx

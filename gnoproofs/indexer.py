@@ -78,6 +78,8 @@ CREATE TABLE IF NOT EXISTS block_skip(prover_id TEXT, block_number INTEGER, at R
   PRIMARY KEY(prover_id, block_number));
 CREATE TABLE IF NOT EXISTS skipped_span(prover_id TEXT, run TEXT, first_block INTEGER, last_block INTEGER, at REAL, reason TEXT,
   PRIMARY KEY(prover_id, first_block));
+CREATE TABLE IF NOT EXISTS span_publics(prover_id TEXT, run TEXT, first_block INTEGER, last_block INTEGER, public_values TEXT,
+  PRIMARY KEY(prover_id, run, first_block, last_block));
 """
 
 
@@ -360,7 +362,10 @@ class Indexer:
                 WHERE prover_id=? AND exec_ms IS NULL""", (pr,))
 
     def on_event(self, db, prover, e, run=""):
-        e = normalize(e)
+        if not e.get("stage") and e.get("event") in ("proof", "skipped") and e.get("block") is not None:
+            e = normalize(e)
+            if e["status"] == "skipped":  # retired single-block feed: no new skips
+                return
         stage, status, t = e.get("stage"), e.get("status"), ts(e["ts"])
         backend = e.get("backend")
         mock, basis = mock_of(e)
@@ -406,6 +411,10 @@ class Indexer:
                             None if e.get("verified") is None else int(bool(e["verified"])),
                             json.dumps(e["timings"]) if e.get("timings") else None, run, pf, pl, pb,
                             ppm if ppm is not None else ev(e, "proveMs", "provingMs"), self.run_elf.get((prover, run))))
+                if pf is not None:
+                    db.execute("""UPDATE proof SET public_values=(SELECT public_values FROM span_publics WHERE prover_id=? AND run=?
+                        AND first_block=? AND last_block=?) WHERE prover_id=? AND block_number=? AND claimed_hash=?
+                        AND public_values IS NULL""", (prover, run, pf, pl, prover, n, e["hash"].lower()))
                 self.resolve(db, "type='block_failed' AND prover_id=? AND block_from=?", (prover, n), t)
             elif status == "failed":
                 self.incident(db, f"block_failed:{prover}:{n}", "block_failed", prover, n, n,
@@ -416,6 +425,12 @@ class Indexer:
                 if e.get("oldHash"):
                     db.execute("UPDATE proof SET superseded=1 WHERE prover_id=? AND block_number=? AND claimed_hash=?",
                                (prover, n, e["oldHash"].lower()))
+        elif stage == "batch":
+            f, to, pv = e.get("from"), e.get("to"), e.get("publicValues")
+            if status == "done" and f is not None and to is not None and pv:
+                db.execute("INSERT OR REPLACE INTO span_publics VALUES(?,?,?,?,?)", (prover, run, f, to, pv))
+                db.execute("""UPDATE proof SET public_values=? WHERE prover_id=? AND run=? AND proof_first=? AND proof_last=?
+                    AND public_values IS NULL""", (pv, prover, run, f, to))
         elif stage in RANGE_STAGES:
             f, to = e.get("from"), e.get("to")
             if f is None or status == "prefeed":
@@ -444,6 +459,8 @@ class Indexer:
                     upd["folds"] = e.get("folds")
                 elif stage == "wrap":
                     upd.update(wrapper=e.get("wrapper"), is_mock=mock)
+                    if e.get("publicValues"):
+                        upd["public_values"] = e["publicValues"]
                 elif stage == "calldata":
                     upd["calldata_bytes"] = e.get("calldataBytes")
                 elif stage == "settle":

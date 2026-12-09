@@ -2493,6 +2493,7 @@ TEST_CASE("prove server: airbender range proofs are program jobs on the prover's
     const fs::path ablog = fx.dir / "ab.log", locks = fx.dir / "locks";
     const std::string pv = "0x" + std::string(512, 'c');
     setenv("FAKE_AB_PV", pv.c_str(), 1);
+    setenv("FAKE_AB_PV_KECCAK", "0x5b08ca9b202b53a545d39ec04c6a8fc824c5d11e621b760d41dfcc7f2b6aeb59", 1);
     const std::vector<std::string> ab = {"--prover", "zisk:0", "--prover", "airbender:1", "--airbender-bin", ROLLUP_FAKE_AIRBENDER,
                                          "--airbender-range-guest", (fx.dir / "rguest").string(), "--airbender-calldata", "/bin/true",
                                          "--airbender-env", "FAKE_AB_LOG=" + ablog.string(), "--airbender-idle-s", "1"};
@@ -2555,6 +2556,7 @@ TEST_CASE("prove server: airbender range proofs are program jobs on the prover's
     CHECK(count_of(log, "mode=range cuda=1 order=PCI_BUS_ID") == 1);
     CHECK(s.stop() == 128 + SIGTERM);
     unsetenv("FAKE_AB_PV");
+    unsetenv("FAKE_AB_PV_KECCAK");
 }
 
 TEST_CASE("prove server: a failed airbender range proof fails its job", "[prove_server][airbender][program]") {
@@ -2572,6 +2574,124 @@ TEST_CASE("prove server: a failed airbender range proof fails its job", "[prove_
     const json j = s.wait(r.j()["jobId"].get<std::string>(), "failed");
     CHECK(j["error"].get<std::string>().find("execute: fake failure") != std::string::npos);
     unsetenv("FAKE_AB_FAIL_JOB");
+}
+
+namespace {
+
+std::vector<std::string> ab_batch_args(const Fixture& fx, std::vector<std::string> extra = {}) {
+    std::vector<std::string> a = {"--prover", "airbender:0", "--airbender-bin", ROLLUP_FAKE_AIRBENDER, "--airbender-range-guest",
+                                  (fx.dir / "rguest").string(), "--airbender-calldata", "/bin/true", "--airbender-range-max-blocks", "5"};
+    a.insert(a.end(), extra.begin(), extra.end());
+    return with_args(fx.server_args(fx.dir / "jobs"), a);
+}
+
+}  // namespace
+
+TEST_CASE("prove server: airbender batch jobs and a second batch aggregated with them", "[prove_server][airbender][program][batch]") {
+    Fixture fx("ab_batch");
+    std::ofstream(fx.dir / "rguest.bin") << "rollup guest";
+    std::ofstream(fx.dir / "other.bin") << "other";
+    const std::string rsha = sha_hex("rollup guest");
+    const fs::path order = fx.dir / "order.log";
+    const std::string pv = "0x" + std::string(512, 'c');
+    setenv("FAKE_AB_PV", pv.c_str(), 1);
+    setenv("FAKE_AB_PV_KECCAK", "0x5b08ca9b202b53a545d39ec04c6a8fc824c5d11e621b760d41dfcc7f2b6aeb59", 1);
+    Server s(ab_batch_args(fx, {"--airbender-env", "FAKE_AB_ORDER=" + order.string()}), fx.dir / "srv");
+    const std::string url = "/v1/program?prover=airbender&elfSha256=" + rsha;
+    CHECK(http(s.port, "POST", url + "&stage=range", range_envelope(3), "application/octet-stream").status == 400);
+    CHECK(http(s.port, "POST", url + "&stage=batch", range_envelope(6), "application/octet-stream").status == 400);
+    CHECK(http(s.port, "POST", url + "&after=" + std::string(64, 'a'), range_envelope(3), "application/octet-stream").status == 400);
+    CHECK(http(s.port, "POST", url + "&stage=batch&after=" + std::string(64, 'a'), range_envelope(3), "application/octet-stream").status == 400);
+    const Reply rb = http(s.port, "POST", url + "&stage=batch", range_envelope(3), "application/octet-stream");
+    REQUIRE(rb.status == 202);
+    const std::string batch = rb.j()["jobId"];
+    const Reply plain = http(s.port, "POST", url, range_envelope(3), "application/octet-stream");
+    REQUIRE(plain.status == 202);
+    CHECK(plain.j()["jobId"].get<std::string>() != batch);
+    s.wait(plain.j()["jobId"].get<std::string>());
+    CHECK(http(s.port, "POST", url + "&after=" + plain.j()["jobId"].get<std::string>(), range_envelope(2), "application/octet-stream").status == 400);
+    const json jb = s.wait(batch);
+    CHECK(jb["programStage"] == "batch");
+    const json res = http(s.port, "GET", "/v1/jobs/" + batch + "/result").j();
+    CHECK(res["kind"] == "batch");
+    CHECK(res["stage"] == "batch");
+    CHECK(res["publicValues"] == pv);
+    CHECK(res["publicValuesKeccak"] == "0x5b08ca9b202b53a545d39ec04c6a8fc824c5d11e621b760d41dfcc7f2b6aeb59");
+    CHECK(res["blocks"] == 3);
+    CHECK(res["programVk"].is_null());
+    CHECK(res["stageMs"]["base"] == 11);
+    CHECK(!res.contains("proofBytes"));
+    const Reply blob = http(s.port, "GET", "/v1/jobs/" + batch + "/proof");
+    CHECK(blob.status == 200);
+    CHECK(blob.body == std::string(256, '\xcc'));
+    const Reply r2 = http(s.port, "POST", url + "&after=" + batch, range_envelope(2), "application/octet-stream");
+    REQUIRE(r2.status == 202);
+    const std::string second = r2.j()["jobId"];
+    CHECK(second != batch);
+    const json j2 = s.wait(second);
+    CHECK(j2["inputs"] == json::array({batch}));
+    CHECK(j2["programStage"].is_null());
+    CHECK(j2["stageMs"]["batch"] == 6);
+    CHECK(j2["stageMs"]["aggregation"] == 8);
+    const json res2 = http(s.port, "GET", "/v1/jobs/" + second + "/result").j();
+    CHECK(res2["aggregated"] == true);
+    CHECK(res2["prev"] == batch);
+    CHECK(res2["mid"].get<std::string>().rfind("0x", 0) == 0);
+    CHECK(res2["batchBlocks"] == json::array({1, 2}));
+    CHECK(res2["batchPublicValues"] == json::array({pv, pv}));
+    CHECK(res2["batchPublicValuesKeccak"].size() == 2);
+    CHECK(res2["publicValues"] == pv);
+    CHECK(res2["proofBytes"].get<std::string>().rfind("0xc0de", 0) == 0);
+    CHECK(http(s.port, "GET", "/v1/jobs/" + second + "/proof").body.size() == 34);
+    const std::string o = slurp(order);
+    CHECK(o.find("batch " + batch) < o.find("range " + second));
+    CHECK(o.find("range " + second) != std::string::npos);
+    CHECK(s.stop() == 128 + SIGTERM);
+    unsetenv("FAKE_AB_PV");
+    unsetenv("FAKE_AB_PV_KECCAK");
+}
+
+TEST_CASE("prove server: a failed airbender batch fails the job after it", "[prove_server][airbender][program][batch]") {
+    Fixture fx("ab_batch_fail");
+    std::ofstream(fx.dir / "rguest.bin") << "rollup guest";
+    setenv("FAKE_AB_FAIL_JOB", "1", 1);
+    Server s(ab_batch_args(fx), fx.dir / "srv");
+    const std::string url = "/v1/program?prover=airbender&elfSha256=" + sha_hex("rollup guest");
+    const std::string batch = http(s.port, "POST", url + "&stage=batch", range_envelope(3), "application/octet-stream").j()["jobId"];
+    s.wait(batch, "failed");
+    const Reply r2 = http(s.port, "POST", url + "&after=" + batch, range_envelope(2), "application/octet-stream");
+    REQUIRE(r2.status == 202);
+    const json j2 = s.wait(r2.j()["jobId"].get<std::string>(), "failed");
+    CHECK(j2["error"].get<std::string>().find("failed") != std::string::npos);
+    unsetenv("FAKE_AB_FAIL_JOB");
+}
+
+TEST_CASE("prove server: an airbender result without 256-byte public values of the stated keccak fails", "[prove_server][airbender][program]") {
+    const std::string url_tail = "&elfSha256=" + sha_hex("rollup guest");
+    struct Case {
+        const char* pv;
+        const char* keccak;
+        const char* err;
+    };
+    const std::string ok = "0x" + std::string(512, 'c');
+    for (const Case& c : {Case{"0xabcd", "0x78b8b933f9f832bc8f522aa3875faad2e3cad2cc35094f0c95566f4995006210", "not 256 bytes"},
+                          Case{ok.c_str(), "0x78b8b933f9f832bc8f522aa3875faad2e3cad2cc35094f0c95566f4995006210", "keccak"}}) {
+        Fixture fx("ab_pv_bad");
+        std::ofstream(fx.dir / "rguest.bin") << "rollup guest";
+        setenv("FAKE_AB_PV", c.pv, 1);
+        setenv("FAKE_AB_PV_KECCAK", c.keccak, 1);
+        {
+            Server s(ab_batch_args(fx), fx.dir / "srv");
+            for (const char* stage : {"&stage=batch", ""}) {
+                const Reply r = http(s.port, "POST", std::string("/v1/program?prover=airbender") + url_tail + stage, range_envelope(3),
+                                     "application/octet-stream");
+                REQUIRE(r.status == 202);
+                CHECK(s.wait(r.j()["jobId"].get<std::string>(), "failed")["error"].get<std::string>().find(c.err) != std::string::npos);
+            }
+        }
+        unsetenv("FAKE_AB_PV");
+        unsetenv("FAKE_AB_PV_KECCAK");
+    }
 }
 
 TEST_CASE("airbender block policy: newest first, stale by lag or age", "[prove_server][airbender][policy]") {

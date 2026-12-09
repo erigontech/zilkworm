@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Airbender leg of a 2 of 2 range: once every block of a range is in the witness dump, frames them into one MFBD
 envelope, proves it as an Airbender range job (`POST /v1/program?prover=airbender`) on the proving service and
-keeps the wrapped proof for the settlement. One worker thread; the loop reads `get()`."""
+keeps the wrapped proof for the settlement. With `batch_blocks`, the range's first `batch_blocks` blocks are proved
+as a batch job (`&stage=batch`) as soon as they are in the dump, and the rest as the range job (`&after=<batch job>`)
+that aggregates both and wraps once. One worker thread; the loop reads `get()`."""
 import json
 import os
 import threading
@@ -32,11 +34,11 @@ def frame_envelope(files):
 
 
 class AirbenderLeg:
-    def __init__(self, url, dump_dir, elf_sha, program_vk, emit, hashes, max_blocks=20, start=True):
+    def __init__(self, url, dump_dir, elf_sha, program_vk, emit, hashes, max_blocks=20, start=True, batch_blocks=0):
         self.url, self.dump_dir = url.rstrip("/"), dump_dir
         self.elf_sha = elf_sha.lower() if elf_sha.startswith("0x") else "0x" + elf_sha.lower()
         self.program_vk = program_vk.lower()
-        self.emit, self.hashes, self.max_blocks = emit, hashes, max_blocks
+        self.emit, self.hashes, self.max_blocks, self.batch_blocks = emit, hashes, max_blocks, batch_blocks
         self.ranges = {}  # (f, t) -> state dict
         self.lock = threading.Lock()
         self.wake = threading.Event()
@@ -107,31 +109,66 @@ class AirbenderLeg:
             r.update(kw)
             return dict(r)
 
-    def submit(self, f, t, r, epoch):
-        if t - f + 1 > self.max_blocks:
-            return self.fail(f, t, epoch, "range of %d blocks is over the Airbender limit of %d" % (t - f + 1, self.max_blocks))
+    def split(self, f, t):
+        """(first batch's last block, None) when the range goes as two batches, else None."""
+        if self.batch_blocks and t - f + 1 > self.batch_blocks:
+            return f + self.batch_blocks - 1
+        return None
+
+    def body(self, f, t):
+        """The MFBD envelope of blocks f..t, or None while one is not in the dump."""
         files = []
         for n in range(f, t + 1):
             path = os.path.join(self.dump_dir, "%d.mfbd" % n)
             if not self.hashes(n) or not os.path.isfile(path):
-                return
+                return None
             with open(path, "rb") as fh:
                 files.append(fh.read())
-        ready = time.time()
-        body = frame_envelope(files)
-        req = urllib.request.Request("%s/v1/program?prover=airbender&elfSha256=%s" % (self.url, self.elf_sha), data=body,
+        return frame_envelope(files)
+
+    def post(self, f, t, epoch, body, extra):
+        """Submits a program job; its reply, or None after recording the error."""
+        req = urllib.request.Request("%s/v1/program?prover=airbender&elfSha256=%s%s" % (self.url, self.elf_sha, extra), data=body,
                                      method="POST", headers={"Content-Type": "application/octet-stream"})
         try:
             with NO_PROXY.open(req, timeout=120) as resp:
-                out = json.loads(resp.read())
+                return json.loads(resp.read())
         except urllib.error.HTTPError as ex:
             msg = ex.read().decode("utf-8", "replace")[:300]
             if ex.code == 400:
-                return self.fail(f, t, epoch, "submit refused: %s" % msg)
-            self.update(f, t, epoch, lastError="submit HTTP %d: %s" % (ex.code, msg))
-            return
+                self.fail(f, t, epoch, "submit refused: %s" % msg)
+            else:
+                self.update(f, t, epoch, lastError="submit HTTP %d: %s" % (ex.code, msg))
         except (OSError, ValueError) as ex:
             self.update(f, t, epoch, lastError="submit: %s" % ex)
+        return None
+
+    def submit(self, f, t, r, epoch):
+        if t - f + 1 > self.max_blocks:
+            return self.fail(f, t, epoch, "range of %d blocks is over the Airbender limit of %d" % (t - f + 1, self.max_blocks))
+        m = self.split(f, t)
+        extra = ""
+        if m is not None:
+            if not r.get("batchJob"):
+                ready = time.time()
+                body = self.body(f, m)
+                if body is None:
+                    return
+                out = self.post(f, t, epoch, body, "&stage=batch")
+                if out is None:
+                    return
+                now = time.time()
+                if self.update(f, t, epoch, batchJob=out["jobId"], batchReadyAt=ready, batchSubmittedAt=now):
+                    self.emit("airbender", "submitted", range="%d-%d" % (f, t), **{"from": f, "to": t}, jobId=out["jobId"],
+                              batch="%d-%d" % (f, m), inputBytes=len(body), uploadMs=int((now - ready) * 1000), prover="airbender")
+                r = self.get(f, t) or r
+            extra = "&after=%s" % r["batchJob"]
+        ready = time.time()
+        body = self.body(f if m is None else m + 1, t)
+        if body is None:
+            return
+        out = self.post(f, t, epoch, body, extra)
+        if out is None:
             return
         now = time.time()
         s = self.update(f, t, epoch, state=out.get("state") or "queued", jobId=out["jobId"], readyAt=ready, submittedAt=now,
@@ -141,6 +178,19 @@ class AirbenderLeg:
                       inputBytes=len(body), uploadMs=s["uploadMs"], prover="airbender")
             if s["state"] == "done":
                 self.poll(f, t, s, epoch)
+
+    def batch_record(self, f, t, r):
+        """The first batch's span, job and public values, for the block events; None for a single range job."""
+        m = self.split(f, t)
+        if m is None or not r.get("batchJob"):
+            return None
+        try:
+            with NO_PROXY.open("%s/v1/jobs/%s/result" % (self.url, r["batchJob"]), timeout=60) as resp:
+                res = json.loads(resp.read())
+        except (OSError, ValueError):
+            res = {}
+        return {"from": f, "to": m, "jobId": r["batchJob"], "publicValues": res.get("publicValues"),
+                "publicValuesKeccak": res.get("publicValuesKeccak"), "proveMs": res.get("proveMs"), "cycles": res.get("cycles")}
 
     def poll(self, f, t, r, epoch):
         try:
@@ -173,6 +223,15 @@ class AirbenderLeg:
             return self.fail(f, t, epoch, "Airbender result has no 256-byte public values or no proof", job=j)
         now = time.time()
         sm = j.get("stageMs") or {}
+        batches = None
+        first = self.batch_record(f, t, r)
+        if first:
+            m = first["to"]
+            bpv = (res.get("batchPublicValues") or [None, None])
+            first["publicValues"] = first["publicValues"] or bpv[0]
+            batches = [first, {"from": m + 1, "to": t, "jobId": r["jobId"], "publicValues": bpv[1],
+                               "publicValuesKeccak": (res.get("batchPublicValuesKeccak") or [None, None])[1],
+                               "proveMs": (res.get("timings") or {}).get("batchMs"), "cycles": res.get("cycles")}]
         s = self.update(f, t, epoch, state="done", doneAt=now, publicValues=pv, proof=res["proofBytes"], gpu=j.get("gpu"),
                         proveMs=res.get("proveMs"), stageMs=sm, cycles=res.get("cycles"), blocks=res.get("blocks"),
                         calldataBytes=res.get("calldataBytes"), tool=res.get("tool"), real=res.get("real"),
@@ -182,7 +241,7 @@ class AirbenderLeg:
                       proveMs=res.get("proveMs"), remoteStageMs=sm, cycles=res.get("cycles"), blocks=res.get("blocks"),
                       proofBytes=res.get("calldataBytes"), tool=res.get("tool"), real=res.get("real"), prover="airbender",
                       jobMs=s["jobMs"], readyToProofMs=s["readyToProofMs"], uploadMs=s.get("uploadMs"),
-                      publicValuesKeccak=res.get("publicValuesKeccak"))
+                      publicValuesKeccak=res.get("publicValuesKeccak"), publicValues=pv, batches=batches)
 
     def fail(self, f, t, epoch, error, job=None):
         s = self.update(f, t, epoch, state="failed", error=error, failedAt=time.time())

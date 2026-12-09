@@ -19,7 +19,8 @@ def mkdb():
     db = sqlite3.connect(":memory:")
     db.row_factory = sqlite3.Row
     db.executescript(indexer.SCHEMA)
-    for col in ("run TEXT DEFAULT ''", "proof_first INTEGER", "proof_last INTEGER", "proof_prove_ms INTEGER"):
+    for col in ("tool TEXT", "hardware_id TEXT", "engine TEXT", "prover_verified INTEGER", "timings TEXT", "run TEXT DEFAULT ''",
+                "proof_first INTEGER", "proof_last INTEGER", "proof_blocks INTEGER", "proof_prove_ms INTEGER", "elf_sha256 TEXT"):
         db.execute("ALTER TABLE proof ADD COLUMN " + col)
     db.execute("ALTER TABLE aggregate ADD COLUMN settle_note TEXT")
     for t, cols in (("settlement", ("chain TEXT", "chain_id INTEGER", "explorer_url TEXT")),):
@@ -59,9 +60,9 @@ def setup():
     db.execute("INSERT INTO segment VALUES(?,?,?,?)", (ABB, "SL2", 105, None))
     for n in range(100, 110):
         proof(db, Z, n, 100 if n < 105 else 105, 104 if n < 105 else 109, 20000)
-        proof(db, AB, n, 100, 109, 30000, "AB2")
-    proof(db, ABB, 106, 106, 106, 3600, "SL2")
+        proof(db, AB, n, 100 if n < 105 else 105, 104 if n < 105 else 109, 30000, "AB2")
     db.execute("INSERT INTO block_skip VALUES(?,?,?,?)", (ABB, 107, NOW - 60, "skipped: stale per-block job"))
+    db.execute("INSERT INTO block_skip VALUES(?,?,?,?)", (ABB, 113, NOW - 60, "skipped: stale per-block job"))
     agg(db, Z, 100, 109, "done", 50000, "0xaa")
     agg(db, AB, 100, 109, "done", 36000, "0xaa")
     settle(db, 100, 109, "0xaa")
@@ -85,7 +86,7 @@ class Membership(unittest.TestCase):
     def test_proved_block_shows_every_proof_and_the_2_of_2_settlement(self):
         r = self.by[106]
         self.assertEqual((r["zisk_block"]["state"], r["zisk_block"]["first"], r["zisk_block"]["last"], r["zisk_block"]["ms"]), ("proved", 105, 109, 20000))
-        self.assertEqual((r["airbender_block"]["state"], r["airbender_block"]["ms"]), ("proved", 3600))
+        self.assertEqual((r["airbender_block"]["state"], r["airbender_block"]["first"], r["airbender_block"]["last"]), ("proved", 105, 109))
         self.assertEqual((r["zisk_range"]["state"], r["airbender_range"]["state"], r["range"]), ("proved", "proved", "100-109"))
         s = r["settlement"]
         self.assertEqual((s["state"], s["chain"], s["legs"], s["threshold"], s["url"]), ("proved", "Sepolia", 2, 2, "https://e/tx/0xbb"))
@@ -94,8 +95,12 @@ class Membership(unittest.TestCase):
         self.assertEqual((rg["legs_proved"], len(rg["settlements"]), rg["zisk_range"]["steps"], rg["zisk_range"]["size"]), (2, 2, {"wrap": 100}, 520000))
 
     def test_airbender_block_skipped_and_not_running(self):
-        self.assertEqual(self.by[107]["airbender_block"], {"state": "skipped", "reason": "stale per-block job"})
-        self.assertEqual(self.by[102]["airbender_block"], {"state": "none", "reason": "prover not running"})
+        self.assertEqual(self.by[113]["airbender_block"], {"state": "skipped", "reason": "stale per-block job"})
+        self.assertEqual(self.by[95]["airbender_block"], {"state": "none", "reason": "prover not running"})
+
+    def test_batch_proof_beats_an_old_skip(self):
+        self.assertEqual((self.by[107]["airbender_block"]["state"], self.by[107]["airbender_block"]["first"],
+                          self.by[107]["airbender_block"]["last"]), ("proved", 105, 109))
 
     def test_unproved_block_is_pending_and_its_range_is_running(self):
         r = self.by[112]
@@ -161,15 +166,95 @@ class Window(unittest.TestCase):
         self.assertIn("100-109", mb.window(db, 110, 5, "all", NOW)["ranges"])
 
 
+class Ix(indexer.Indexer):
+    def __init__(self, head=1000):
+        self.state, self.running, self.run_meta, self.run_elf, self.cfg = {"erigon_head": head}, {}, {}, {}, {}
+        self.proofs_dir, self.chain_id, self.ref, self.sources = "/nonexistent", 100, "Erigon", []
+
+
+def pubs(anchor, term, hashes=None, roots=None, chain_id=100):
+    hashes, roots = hashes or {}, roots or {}
+    h = lambda d, n: bytes.fromhex((d.get(n) or H(n))[2:])
+    r = lambda n: bytes.fromhex((roots.get(n) or H(n + 5000))[2:])
+    b = indexer.SCHEMA_MAGIC.to_bytes(4, "little") + chain_id.to_bytes(8, "little") + anchor.to_bytes(8, "little")
+    b += h(hashes, anchor) + r(anchor) + term.to_bytes(8, "little") + h(hashes, term) + r(term)
+    return "0x" + b.ljust(256, b"\0").hex()
+
+
+def chain_roots(db, lo, hi):
+    for n in range(lo, hi + 1):
+        db.execute("UPDATE block SET state_root=? WHERE number=?", (H(n + 5000), n))
+
+
+def batch_db(pv, with_pv=True):
+    db, ix = mkdb(), Ix()
+    chain(db, 99, 110)
+    chain_roots(db, 99, 110)
+    ix.on_event(db, AB, {"stage": "batch", "status": "done", "real": True, "from": 100, "to": 104, "ts": "2027-01-15T08:00:00Z",
+                         **({"publicValues": pv} if with_pv else {})}, "AB3")
+    for n in range(100, 105):
+        ix.on_event(db, AB, {"stage": "block", "status": "proven", "real": True, "block": n, "hash": H(n), "proofFirst": 100, "proofLast": 104,
+                             "proofBlocks": 5, "proveMs": 900, "proofProveMs": 4500, "ts": "2027-01-15T08:00:01Z"}, "AB3")
+    ix.check(db, NOW)
+    return db
+
+
+class Batches(unittest.TestCase):
+    def membership(self, db, n=102):
+        return mb.build(db, rows(db, n, n), NOW)["items"][0]["airbender_block"]
+
+    def test_batch_is_indexed_with_its_span_and_shown(self):
+        db = batch_db(pubs(99, 104))
+        self.assertEqual([tuple(r) for r in db.execute("SELECT DISTINCT proof_first, proof_last, proof_blocks FROM proof")], [(100, 104, 5)])
+        a = self.membership(db)
+        self.assertEqual((a["state"], a["first"], a["last"], a["ms"], a["check"]), ("proved", 100, 104, 4500, "match"))
+        self.assertEqual(db.execute("SELECT count(*) FROM span_publics").fetchone()[0], 1)
+
+    def test_batch_publics_arriving_after_the_blocks_are_applied(self):
+        db, ix = mkdb(), Ix()
+        chain(db, 99, 110)
+        chain_roots(db, 99, 110)
+        ix.on_event(db, AB, {"stage": "block", "status": "proven", "real": True, "block": 100, "hash": H(100), "proofFirst": 100, "proofLast": 104,
+                             "proofBlocks": 5, "ts": "2027-01-15T08:00:01Z"}, "AB3")
+        ix.on_event(db, AB, {"stage": "batch", "status": "done", "from": 100, "to": 104, "publicValues": pubs(99, 104),
+                             "ts": "2027-01-15T08:00:02Z"}, "AB3")
+        ix.check(db, NOW)
+        self.assertEqual(self.membership(db, 100)["check"], "match")
+
+    def test_wrong_terminal_hash_or_state_root_is_a_mismatch(self):
+        for kw in ({"hashes": {104: H(777)}}, {"roots": {104: H(778)}}):
+            a = self.membership(batch_db(pubs(99, 104, **kw)))
+            self.assertEqual(a["check"], "mismatch", kw)
+
+    def test_old_event_without_publics_stays_unavailable(self):
+        self.assertEqual(self.membership(batch_db(None, with_pv=False))["check"], "unavailable")
+
+    def test_wrap_publics_check_the_range(self):
+        for pv, want in ((pubs(99, 108), "match"), (pubs(99, 108, hashes={108: H(9)}), "mismatch"), (None, "unavailable")):
+            db, ix = mkdb(), Ix()
+            chain(db, 99, 110)
+            chain_roots(db, 99, 110)
+            ev = {"stage": "wrap", "status": "done", "real": True, "from": 100, "to": 108, "wrapper": "airbender-l1", "ts": "2027-01-15T08:00:00Z"}
+            ix.on_event(db, AB, dict(ev, **({"publicValues": pv} if pv else {})), "AB3")
+            ix.on_event(db, AB, {"stage": "range", "status": "done", "from": 100, "to": 108, "ts": "2027-01-15T08:00:03Z"}, "AB3")
+            ix.check(db, NOW)
+            self.assertEqual(db.execute("SELECT publics_check FROM aggregate").fetchone()[0], want,
+                             db.execute("SELECT publics_detail FROM aggregate").fetchone()[0])
+
+    def test_batch_does_not_create_a_range(self):
+        self.assertEqual(batch_db(pubs(99, 104)).execute("SELECT count(*) FROM aggregate").fetchone()[0], 0)
+
+
 class Skips(unittest.TestCase):
-    def test_skipped_event_is_stored_and_ages_out(self):
-        class Ix(indexer.Indexer):
-            def __init__(self):
-                self.state, self.running, self.run_meta, self.run_elf, self.cfg = {}, {}, {}, {}, {}
-                self.proofs_dir = "/nonexistent"
+    def test_skipped_event_of_the_retired_feed_is_not_stored(self):
         db, ix = mkdb(), Ix()
         ix.on_event(db, ABB, {"event": "skipped", "block": 7, "ts": "2027-01-15T08:00:00Z", "reason": "skipped: stale"}, "SL2")
-        self.assertEqual(tuple(db.execute("SELECT prover_id, block_number, reason FROM block_skip").fetchone()), (ABB, 7, "skipped: stale"))
+        ix.on_event(db, ABB, {"event": "proof", "block": 8, "ts": "2027-01-15T08:00:00Z"}, "SL2")
+        self.assertEqual(db.execute("SELECT count(*) FROM block_skip").fetchone()[0], 0)
+
+    def test_existing_skip_ages_out(self):
+        db, ix = mkdb(), Ix()
+        db.execute("INSERT INTO block_skip VALUES(?,?,?,?)", (ABB, 7, indexer.ts("2027-01-15T08:00:00Z"), "skipped: stale"))
         ix.retention(db, indexer.ts("2027-03-01T00:00:00Z"))
         self.assertEqual(db.execute("SELECT count(*) FROM block_skip").fetchone()[0], 0)
 

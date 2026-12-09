@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+mod batches;
 mod guest;
 mod proof_format;
 mod prove;
@@ -276,8 +277,46 @@ enum Command {
         worker_threads: Option<usize>,
     },
 
+    /// Prove two contiguous batches of a range to the final unified layer, aggregate them and
+    /// wrap once for L1; writes the artifact, the range's public_values.bin, mid.bin, statement.json
+    /// and, with --calldata-bin, calldata.hex (mid || wrap calldata)
+    ProveBatches {
+        /// MFBD envelope of the first batch
+        #[arg(long)]
+        first: PathBuf,
+
+        /// MFBD envelope of the second batch, starting after the first one's last block
+        #[arg(long)]
+        second: PathBuf,
+
+        /// Most blocks one batch may hold
+        #[arg(long, default_value_t = range::DEFAULT_MAX_BLOCKS)]
+        max_blocks: u64,
+
+        /// `airbender_l1_calldata`, run on the L1 artifact for calldata.hex
+        #[arg(long)]
+        calldata_bin: Option<PathBuf>,
+
+        /// Proving backend
+        #[arg(long, value_enum, default_value = "gpu")]
+        backend: ProverBackend,
+
+        /// Output directory
+        #[arg(long, default_value = "batches")]
+        output_dir: PathBuf,
+
+        /// Prover worker threads (default: every core)
+        #[arg(long)]
+        worker_threads: Option<usize>,
+    },
+
+    /// Print the program key (L1 auxInput) of aggregated range proofs of the guest program
+    AggregatedKey,
+
     /// Resident range prover over a spool directory: setup once, then each `<job>.range` dropped
-    /// into --in-dir is proved to the L1 wrap into <out-dir>/<job>/, one JSON event per job
+    /// into --in-dir is proved to the L1 wrap into <out-dir>/<job>/, one JSON event per job;
+    /// `<job>.batch` inputs stop at the final unified layer and a `<job>.prev` sidecar makes a
+    /// range job the second batch, aggregated with the named batch job
     ProveRangeDir {
         /// Directory the range inputs (<job>.range: MFBD envelope or EEZ1 batch) are renamed into
         #[arg(long)]
@@ -676,9 +715,16 @@ fn fsv_dir_note() -> String {
 /// the base proof's size, and each depth wraps to a different L1 auxInput (program key).
 const UNROLLED_LAYERS_VAR: &str = "RECURSION_UNROLLED_LAYERS";
 
+fn range_unrolled_layers() -> Result<usize> {
+    match std::env::var(UNROLLED_LAYERS_VAR) {
+        Ok(v) => v.parse().map_err(|_| eyre!("{UNROLLED_LAYERS_VAR}={v} is not a number")),
+        Err(_) => Ok(0),
+    }
+}
+
 fn main() -> Result<()> {
     // Range proofs pin depth 0: one program key for every range size.
-    let range_command = std::env::args().any(|a| a == "prove-range" || a == "prove-range-dir");
+    let range_command = std::env::args().any(|a| a == "prove-range" || a == "prove-range-dir" || a == "prove-batches");
     if range_command && std::env::var_os(UNROLLED_LAYERS_VAR).is_none() {
         std::env::set_var(UNROLLED_LAYERS_VAR, "0");
     }
@@ -887,6 +933,53 @@ async fn run() -> Result<()> {
                 range::prove_range(&settings, &file_name, &st, resume.as_deref(), &output_dir)
             })?;
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+
+        Some(Command::ProveBatches {
+            first,
+            second,
+            max_blocks,
+            calldata_bin,
+            backend,
+            output_dir,
+            worker_threads,
+        }) => {
+            if backend == ProverBackend::Gpu && !cfg!(feature = "gpu") {
+                bail!("this prover was built without the gpu feature: no GPU backend (--backend cpu)");
+            }
+            let files = guest_files(args.guest_bin.as_deref())?;
+            let settings = range::RangeProveSettings {
+                files: &files,
+                backend,
+                target: prover_pipeline::ProofTarget::L1,
+                cycles_bound: args.cycles.min(MAX_PROVABLE_CYCLES) as u32,
+                replay_threads: args.replay_threads,
+                worker_threads,
+            };
+            let config = range_dir::Config {
+                in_dir: output_dir.join("in"),
+                out_dir: output_dir.clone(),
+                gpu: "cli".to_string(),
+                max_blocks,
+                max_cycles: args.cycles,
+                calldata_bin,
+                keep: 0,
+                poll: std::time::Duration::from_millis(100),
+                range_unrolled_layers: range_unrolled_layers()?,
+            };
+            let events = tokio::task::block_in_place(|| range_dir::prove_pair(&config, &files, &settings, &first, &second))?;
+            for e in &events {
+                println!("{e}");
+            }
+            if events.iter().any(|e| e["event"] != "proof") {
+                bail!("a batch or the aggregation failed (events above)");
+            }
+        }
+
+        Some(Command::AggregatedKey) => {
+            let files = guest_files(args.guest_bin.as_deref())?;
+            let key = tokio::task::block_in_place(|| batches::aggregated_key(&files))?;
+            println!("{key}");
         }
 
         Some(Command::Vk { output }) => {
@@ -1121,6 +1214,7 @@ async fn run() -> Result<()> {
                 calldata_bin,
                 keep,
                 poll: std::time::Duration::from_millis(100),
+                range_unrolled_layers: range_unrolled_layers()?,
             };
             tokio::task::block_in_place(|| range_dir::run(config, files.clone(), &settings))?;
         }
@@ -1144,10 +1238,7 @@ async fn run() -> Result<()> {
             }
             let block = guest_files(args.guest_bin.as_deref())?;
             let range = guest_files(Some(&range_guest))?;
-            let range_unrolled_layers = match std::env::var(UNROLLED_LAYERS_VAR) {
-                Ok(v) => v.parse().map_err(|_| eyre!("{UNROLLED_LAYERS_VAR}={v} is not a number"))?,
-                Err(_) => 0,
-            };
+            let range_unrolled_layers = range_unrolled_layers()?;
             let config = shared_dir::Config {
                 in_dir,
                 out_dir,

@@ -251,6 +251,7 @@ class Loop:
         self.jumps = 0
         self.need_anchor = False
         self.jump_info = None
+        self.anchor_base = None  # the unaligned anchor point, kept while an aligned anchor is awaited
         self.anchored_at = None
         self.two = a.legs == TWO_LEGS
         self.ab = None
@@ -262,7 +263,7 @@ class Loop:
             self.ab_events = open(self.live / "airbender_events.jsonl", "a")
             self.ab = airbender_leg.AirbenderLeg(a.prover_url, a.dump_dir, a.airbender_elf_sha256, a.airbender_program_vk,
                                                  self.emit_leg, lambda n: self.dump.hashes.get(n) if self.dump else None,
-                                                 a.airbender_max_blocks)
+                                                 a.airbender_max_blocks, batch_blocks=a.airbender_batch_blocks)
         self.pub = None
         self.epoch = 0
         if self.test and a.settle_chain != "anvil":
@@ -313,15 +314,24 @@ class Loop:
         base = {"backend": self.a.backend, "prover": "airbender", "tool": kw.get("tool"), "real": kw.get("real"), "gpu": kw.get("gpu")}
         if status == "failed":
             return self.emit_ab("range", "failed", f, t, error=kw.get("error"), failedStage="airbender")
-        k = t - f + 1
-        for i, n in enumerate(range(f, t + 1)):
-            h = self.dump.hashes.get(n) if self.dump else None
-            if h:
-                self.emit_ab("block", "proven", None, None, block=n, hash=h, proofFirst=f, proofLast=t, proofBlocks=k,
-                             proofProveMs=kw.get("proveMs"), proveMs=share_of(kw.get("proveMs"), k, i),
-                             steps=share_of(kw.get("cycles"), k, i), **base)
+        spans = kw.get("batches") or [{"from": f, "to": t, "jobId": kw.get("jobId"), "proveMs": kw.get("proveMs"),
+                                       "cycles": kw.get("cycles"), "publicValues": kw.get("publicValues")}]
+        for b in spans:
+            bf, bt = b["from"], b["to"]
+            k = bt - bf + 1
+            if kw.get("batches"):
+                self.emit_ab("batch", "done", bf, bt, remoteJob=b.get("jobId"), proveMs=b.get("proveMs"), steps=b.get("cycles"),
+                             publicValues=b.get("publicValues"), publicValuesKeccak=b.get("publicValuesKeccak"),
+                             rangeFirst=f, rangeLast=t, **base)
+            for i, n in enumerate(range(bf, bt + 1)):
+                h = self.dump.hashes.get(n) if self.dump else None
+                if h:
+                    self.emit_ab("block", "proven", None, None, block=n, hash=h, proofFirst=bf, proofLast=bt, proofBlocks=k,
+                                 rangeFirst=f, rangeLast=t, batchJob=b.get("jobId"), proofProveMs=b.get("proveMs"),
+                                 proveMs=share_of(b.get("proveMs"), k, i), steps=share_of(b.get("cycles"), k, i), **base)
         self.emit_ab("wrap", "done", f, t, wrapper="airbender-l1", proveMs=kw.get("proveMs"), proofBytes=kw.get("proofBytes"),
-                     remoteJob=kw.get("jobId"), remoteStageMs=kw.get("remoteStageMs"), **base)
+                     remoteJob=kw.get("jobId"), remoteStageMs=kw.get("remoteStageMs"), publicValues=kw.get("publicValues"),
+                     aggregated=bool(kw.get("batches")), batchJobs=[b.get("jobId") for b in kw.get("batches") or []] or None, **base)
 
     def emit_ab(self, stage, status, f, t, **kw):
         if self.ab_events is None:
@@ -786,7 +796,15 @@ class Loop:
         seen = [h for h in self.head_history if want - 3 <= h[0] <= want and h[2]]
         if not seen:
             raise RuntimeError("waiting for the head to advance %d blocks (anchor)" % self.a.settle_depth)
-        return seen[-1]
+        al = self.a.range_align
+        if not al:
+            return seen[-1]
+        if self.anchor_base is None:
+            self.anchor_base = seen[-1][0]
+        up = [h for h in self.head_history if self.anchor_base <= h[0] <= want and h[0] % al == 0 and h[2]]
+        if not up:
+            raise RuntimeError("waiting for a block divisible by %d to anchor (past %d)" % (al, self.anchor_base))
+        return up[0]
 
     def ensure_public(self):
         """Test mode on a public chain: the anchor is local; the worker deploys the Multi over the reused legs."""
@@ -973,7 +991,8 @@ class Loop:
         nr = self.create("AirbenderNullRegistry")
         wv = self.create("GkrWhirVerifier", ethtx.hexb(self.cast("abi-encode", "constructor(address,address,bytes32,uint32)", nr, sd,
                                                                  sd_hash, str(manifest["final_pc"]))))
-        aa = self.create("AirbenderVerifierAdapter", ethtx.hexb(self.cast("abi-encode", "constructor(address)", wv)))
+        kind = "AirbenderBatchAdapter" if self.a.airbender_batch_blocks else "AirbenderVerifierAdapter"
+        aa = self.create(kind, ethtx.hexb(self.cast("abi-encode", "constructor(address)", wv)))
         root = self.cast("codehash", wv, "--rpc-url", self.a.anvil_rpc).lower()
         ps = bytes32_str(self.cast("call", aa, "proofSystem()(bytes32)", "--rpc-url", self.a.anvil_rpc))
         self.ab_stack = {"setupData": sd, "registry": nr, "wrapVerifier": wv, "adapter": aa, "rootC": root, "proofSystem": ps}
@@ -1721,6 +1740,7 @@ class Loop:
         self.jump_info = {"reason": reason, "provenHead": self.proven_head, "settledTerminal": self.terminal,
                           "oldContract": self.pub.contract if self.pub else self.rv}
         self.pending = self.prefeed = None
+        self.anchor_base = None
         self.blocks.clear()
         self.attempts.clear()
         self.retry_at.clear()
@@ -1761,6 +1781,9 @@ class Loop:
 
     def record_skip(self):
         info, self.jump_info = self.jump_info, None
+        base, self.anchor_base = self.anchor_base, None
+        if info is None and base is not None and self.terminal is not None and base < self.terminal:
+            info = {"reason": "range alignment", "provenHead": base, "settledTerminal": None, "oldContract": None}
         if info:
             last = info["provenHead"] if info["provenHead"] is not None else info["settledTerminal"]
             f = None if last is None else last + 1
@@ -2302,6 +2325,8 @@ def parse_args(argv):
     p.add_argument("--dir-to", type=int, default=0, help="dir source: last block to replay")
     p.add_argument("--anvil-rpc", default="http://127.0.0.1:18595")
     p.add_argument("--range-size", type=int, default=10, help="blocks per settled range: one fold tree, one wrap, one submit")
+    p.add_argument("--range-align", type=int, default=0,
+                   help="0 = off; else settled terminals are multiples of it: anchors land on a multiple (must divide --range-size)")
     p.add_argument("--settle-depth", type=int, default=2)
     p.add_argument("--settle-max-wait-s", type=int, default=60)
     p.add_argument("--parallel", type=int, default=1, help="one driver per store; only 1 is supported")
@@ -2365,6 +2390,8 @@ def parse_args(argv):
     p.add_argument("--airbender-elf-sha256", default="", help="2 of 2: sha256 of the Airbender rollup guest program (.bin)")
     p.add_argument("--airbender-timeout-s", type=int, default=600, help="2 of 2: wait for the Airbender proof after the last witness")
     p.add_argument("--airbender-max-blocks", type=int, default=20, help="2 of 2: most blocks in one Airbender range proof")
+    p.add_argument("--airbender-batch-blocks", type=int, default=0,
+                   help="2 of 2: prove the range's first N blocks as an Airbender batch while the rest arrive, then aggregate (0: one range proof)")
     pre, _ = p.parse_known_args(argv)
     if pre.config:
         with open(pre.config) as f:
@@ -2452,6 +2479,8 @@ def parse_args(argv):
         p.error("--prover-url-allow-remote and --remote-no-local-inspect each needs --prover-url")
     if a.range_size < 1:
         p.error("--range-size must be at least 1")
+    if a.range_align < 0 or (a.range_align and a.range_size % a.range_align):
+        p.error("--range-align %d must be 0 or divide --range-size %d" % (a.range_align, a.range_size))
     if a.range_job and not a.prover_url:
         p.error("--range-job needs --backend zisk and --prover-url")
     public_test = a.mode == "test" and a.settle_chain != "anvil"
@@ -2466,6 +2495,8 @@ def parse_args(argv):
             p.error("--legs %s needs --airbender-elf-sha256 (the Airbender rollup guest program's .bin)" % TWO_LEGS)
         if not 1 <= a.range_size <= a.airbender_max_blocks:
             p.error("--range-size %d is over --airbender-max-blocks %d" % (a.range_size, a.airbender_max_blocks))
+        if a.airbender_batch_blocks < 0 or (a.airbender_batch_blocks and a.airbender_batch_blocks >= a.range_size):
+            p.error("--airbender-batch-blocks %d must be 0 or below --range-size %d" % (a.airbender_batch_blocks, a.range_size))
         if a.airbender_timeout_s < 1:
             p.error("--airbender-timeout-s must be positive")
     if a.mode == "test":
