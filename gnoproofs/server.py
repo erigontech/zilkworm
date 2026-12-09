@@ -292,7 +292,7 @@ class Api:
                                               last=last["terminal_number"]) if last else None
                 out["incidents"] = ranges.incidents(db)
                 day = self.day_totals(db)
-                out["incidents"].update(failed_ranges=day.get("failed"), jumps=day.get("jumps"), skipped_blocks=day.get("skipped_blocks"))
+                out["incidents"].update(failed_ranges=day.get("failed"), jumps=day.get("jumps"), skipped_blocks=day.get("skipped_blocks"), unproved_blocks=day.get("unproved_blocks"))
                 out["contract"], out["contracts_24h"] = self.contracts(db)
                 out["verify"] = self.verify()
                 out["settle_depth"] = loop.get("settleDepth")
@@ -338,7 +338,7 @@ class Api:
         exp = self.cfg.get("settlement_keys") or {}
         on = self.ix.state.get("onchain") or {}
         return {"expected": exp, "onchain": on, "ci": self.cfg.get("ci_guest_repro"),
-                "derive": "docs/rollup/security_sheet.md#derive-the-keys"} if exp or on else None
+                "derive": "docs/rollup/security_sheet.md#derive-the-keys", "derive_url": self.cfg.get("derive_url")} if exp or on else None
 
     def range(self, first, last):
         db = self.db()

@@ -261,6 +261,8 @@ class Series(unittest.TestCase):
         p = ranges.series(db, "1h", now=NOW)["points"]
         self.assertEqual((p[-1][10], p[-1][11], p[-1][12], p[-1][13], p[-1][14]), (40550, 30890, 34.0, 30.0, 56000000))
         self.assertEqual((p[0][10], p[0][11]), (None, None))  # no stage data
+        self.assertIsNone(ranges.gpu_work_ms("zisk", {"wrapMs": 3770}))  # a stage is missing
+        self.assertIsNone(ranges.gpu_work_ms("airbender", {"wrapMs": 15000, "joinMs": 890}, [7000]))
         g = ranges.series(db, "1h", now=NOW)["totals"]["gpu"]
         self.assertEqual((g["zisk"]["n"], g["zisk"]["range_s"], round(g["zisk"]["per_mgas"], 3), g["airbender"]["range_s"]), (1, 40.55, 0.724, 30.89))
         self.assertEqual(g["airbender"]["n"], 1)

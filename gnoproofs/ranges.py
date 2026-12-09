@@ -116,13 +116,12 @@ def l1_bytes(system, a, sr):
 
 
 def gpu_work_ms(system, work, batches=()):
-    """GPU work of one range proof in ms, the sum of its work stages; None when the stages were not recorded."""
+    """GPU work of one range proof in ms, the sum of its work stages; None unless every stage was recorded."""
     if system == "zisk":
-        return sum(work.get(k) or 0 for k in ("blockMs", "foldMs", "wrapMs")) or None
-    if work.get("wrapMs"):
-        bm = work.get("batchMs")
-        return sum(bm if isinstance(bm, list) else batches) + (work.get("joinMs") or 0) + work["wrapMs"]
-    return work.get("proveMs") or None
+        return sum(work[k] for k in ("blockMs", "foldMs", "wrapMs") if work.get(k)) if work.get("blockMs") and work.get("wrapMs") else None
+    bm = work.get("batchMs")
+    bm = bm if isinstance(bm, list) else list(batches)
+    return sum(bm) + (work.get("joinMs") or 0) + work["wrapMs"] if work.get("wrapMs") and len(bm) >= 2 else None
 
 
 def pctl(xs, q):
@@ -423,6 +422,7 @@ def series(db, window="1h", now=None, roles=mb.ROLES):
     tot["blocks"], tot["settled_blocks"] = sum(c[0] for c in cov.values()), sum(c[1] for c in cov.values())
     jumps = db.execute("SELECT count(*), coalesce(sum(last_block-first_block+1), 0) FROM skipped_span WHERE at>=?", (since,)).fetchone()
     tot["jumps"], tot["skipped_blocks"] = jumps[0], jumps[1]
+    tot["unproved_blocks"] = jumps[1]
     tot["latency"] = {"settled": spread([p[6] for p in points if p[6] is not None]), "proved": spread([p[5] for p in points if p[5] is not None])}
     tot["gpu"] = {}
     for i, name in enumerate(("zisk", "airbender")):
