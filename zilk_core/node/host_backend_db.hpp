@@ -340,7 +340,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             MissHist* mh = miss_meter_(miss_code_);
             MissMeter m{mh, &mf_last_};
             const auto tm0 = std::chrono::steady_clock::now();  // the window opens past the cache's probe
-            const ByteView c = [&] {
+            const auto c = [&] {
                 const CritReadGate::ReadScope gate_scope{crit_gate_, crit_role_};
                 return db_.get_code(txn_, code_hash);
             }();
