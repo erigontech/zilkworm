@@ -1315,16 +1315,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         ~Executing() { f.store(false); }
     } executing_guard{executing_};
     // --code-readahead: the block's arm, for every reader of the block (engine, workers, prefetch,
-    // certain); cleared on every exit. A number is what the random draw keys on, as with the other arms.
+    // certain). Like the extent's, applied once the wait below has joined the previous commit and held
+    // until the next block arms its own: that commit's after-reply reads follow their own block's draw.
     const bool code_ra = block.header.number != 0 &&
                           (cfg_.code_readahead || (cfg_.code_readahead_random && code_readahead_arm(block.header.number)));
     if (cfg_.code_readahead || cfg_.code_readahead_random) out.code_ra_arm = code_ra;
-    db_.reset_code_ra_meter();
-    db_.set_code_readahead(code_ra);
-    struct CodeReadahead {
-        HostDb& db;
-        ~CodeReadahead() { db.set_code_readahead(false); }
-    } code_readahead_guard{db_};
     // --extent-prefault: the block's arm, set once the wait below has joined the previous commit and held until the next block arms its own (the after-reply commit and late warm follow it).
     const auto ext_pf = block.header.number != 0 && cfg_.extent_prefault_random
                              ? static_cast<ExtentPrefault>(extent_prefault_arm(block.header.number))
@@ -1435,6 +1430,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     // The previous commit is joined: this block's advice arm and its meter start here.
     db_.reset_extent_meter();
     db_.set_extent_prefault(ext_pf);
+    db_.reset_code_ra_meter();
+    db_.set_code_readahead(code_ra);
     const auto t_refresh = clock::now();
     if (!plan.on_overlay()) refresh_head();
     // Between blocks, no reader older than a landed commit; also after a per-block sync(), so the maps never shadow its commits.

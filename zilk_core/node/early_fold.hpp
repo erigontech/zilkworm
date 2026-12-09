@@ -156,7 +156,7 @@ class EarlyFolds final : public ::silkworm::AppliedObserver, public ::silkworm::
     void end() noexcept;
     //! Whether `addr` has a fold started that no later write voided (the prefetch need not warm its slots).
     bool covers(const evmc::address& addr) const noexcept;
-    //! Whether that fold has read every path of its slots: done, and, run as parts, every part done.
+    //! Whether that fold has read every path of its slots: done and clean, and every part done and clean.
     bool fold_done(const evmc::address& addr) const noexcept;
     //! Tests: waits until every fold started has run (or been taken back).
     void settle() noexcept;

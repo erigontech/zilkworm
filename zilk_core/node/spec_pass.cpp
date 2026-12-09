@@ -216,7 +216,8 @@ void SpecPass::worker(unsigned t) {
                 chain_warm(*rt);
             } else {
                 chain_warm(*rt);
-                if (shared_warm) drain_warm(*rt);
+                // A drain the join's stop postponed would run inside pf_join; the prefetch warms the rest.
+                if (shared_warm && !chain_warm_stop.load(std::memory_order_relaxed)) drain_warm(*rt);
             }
         } catch (...) {
             // Speculation only; nothing to recover.
@@ -646,7 +647,8 @@ void SpecPass::worker(unsigned t) {
                 chain_warm(*rt);
             } else {
                 chain_warm(*rt);  // while the serial pass runs: the launcher's join stops it
-                drain_warm(*rt);
+                // A drain the join's stop postponed would run inside pf_join; the prefetch warms the rest.
+                if (!chain_warm_stop.load(std::memory_order_relaxed)) drain_warm(*rt);
             }
         } catch (...) {
             // Speculation only; nothing to recover.
@@ -750,17 +752,21 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
         for (const auto& c : plan.in_claim_order()) {
             for (const size_t i : plan.indices(c)) reuse_table->queue(i);
         }
-        // --log-detail (plan 6 idea 0): each transaction's place in its chain, the left-out ones' as well.
-        auto note_places = [&](std::span<const SpecChains::Chain> chains, bool over_cap) {
-            for (const auto& c : chains) {
-                const auto idx = plan.indices(c);
-                for (size_t k = 0; k < idx.size(); ++k) {
-                    reuse_table->note_chain(idx[k], static_cast<uint32_t>(c.size()), static_cast<uint32_t>(k), over_cap);
+        // --log-detail (plan 6 idea 0): each transaction's place in its chain, the left-out ones' as well. The serial
+        // pass reads it into the no-capture rows, which print on the detail line only (serial_parts_json).
+        if (cfg.log_detail) {
+            auto note_places = [&](std::span<const SpecChains::Chain> chains, bool over_cap) {
+                for (const auto& c : chains) {
+                    const auto idx = plan.indices(c);
+                    for (size_t k = 0; k < idx.size(); ++k) {
+                        reuse_table->note_chain(idx[k], static_cast<uint32_t>(c.size()), static_cast<uint32_t>(k),
+                                               over_cap);
+                    }
                 }
-            }
-        };
-        note_places(plan.in_claim_order(), /*over_cap=*/false);
-        note_places(plan.over_cap(), /*over_cap=*/true);
+            };
+            note_places(plan.in_claim_order(), /*over_cap=*/false);
+            note_places(plan.over_cap(), /*over_cap=*/true);
+        }
     }
     if (reuse_table) {
         reuse_table->race = spec_race;
