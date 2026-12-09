@@ -139,7 +139,7 @@ class DumpTail:
         self.reset(None)
 
     def reset(self, ident):
-        self.off, self.ident, self.part, self.hashes, self.top = 0, ident, b"", {}, None
+        self.off, self.ident, self.part, self.hashes, self.top, self.replaced = 0, ident, b"", {}, None, {}
 
     def refresh(self):
         st = os.stat(self.path)
@@ -161,6 +161,7 @@ class DumpTail:
                     self.apply(line)
         if len(self.hashes) > 2 * self.KEEP and self.top is not None:
             self.hashes = {n: h for n, h in self.hashes.items() if n >= self.top - self.KEEP}
+            self.replaced = {n: h for n, h in self.replaced.items() if n >= self.top - self.KEEP}
 
     def apply(self, line):
         try:
@@ -169,6 +170,9 @@ class DumpTail:
             h = None if d.get("removed") else d["hash"].lower()
         except (ValueError, KeyError, TypeError, AttributeError):
             return
+        old = self.hashes.get(n)
+        if old and h and old != h:
+            self.replaced[n] = (old, time.time())
         self.hashes[n] = h
         if h and (self.top is None or n > self.top):
             self.top = n
@@ -1737,6 +1741,15 @@ class Loop:
         else:
             stage = job.job_failed_kind or ("settle" if rc == "settle" else job.stage)
             wait = BACKOFF[min(att - 1, len(BACKOFF) - 1)]
+            if self.dump is not None and stage != "settle" and "reorg" not in err:
+                try:
+                    self.dump.refresh()
+                except OSError:
+                    pass
+                rp = [n for n in range(job.f, job.t + 1) if self.dump.replaced.get(n, (None, 0))[1] >= job.started]
+                if rp:  # the node rewrote a witness while the range was read
+                    err = "reorg_detected: block %d was replaced (%s -> %s) while the range was read; %s" % (
+                        rp[0], self.dump.replaced[rp[0]][0], self.dump.hashes.get(rp[0]), err)
             if job.job_failed_kind is None and stage != "settle":
                 self.emit(stage, "failed", job, durationMs=int((time.time() - job.stage_since) * 1000), error=err)
             self.emit("range", "failed", job, failedStage=stage, error=err)

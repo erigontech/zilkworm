@@ -1358,6 +1358,21 @@ class TestModeTest(ZiskBase):
         self.assertEqual((sk["from"], sk["to"]), (51, 68))
         self.assertIn("failed", sk["reason"])
 
+    def test_failure_after_a_witness_was_replaced_is_a_reorg(self):
+        loop = self.tloop()
+        self.anchor(loop, 52)
+        job = z6m_live.Job("range", 51, 60, 1, loop.store)
+        job.log, job.started = self.dir / "none.log", time.time() - 5
+        loop.dump = z6m_live.DumpTail(str(self.dir / "index.jsonl"))
+        with open(self.dir / "index.jsonl", "w") as f:
+            f.write(json.dumps({"block": 55, "hash": "0x" + "aa" * 32}) + "\n")
+        loop.dump.refresh()
+        with open(self.dir / "index.jsonl", "a") as f:
+            f.write(json.dumps({"block": 55, "hash": "0x" + "bb" * 32}) + "\n")
+        loop.fail_job(job, 1, error="server range failed: blocks 51..55 failed: guest executor exit_nonzero")
+        failed = [e for e in loop.emitted if e["stage"] == "range" and e["status"] == "failed"][-1]
+        self.assertTrue(failed["error"].startswith("reorg_detected: block 55 was replaced (0x" + "aa" * 32))
+
     def test_strict_failure_still_retries(self):
         loop = self.loop(self.argv(backend="mock"))
         job = z6m_live.Job("range", 51, 60, 1, loop.store)
