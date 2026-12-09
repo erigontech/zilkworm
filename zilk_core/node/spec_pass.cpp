@@ -532,6 +532,10 @@ void SpecPass::worker(unsigned t) {
                         if (d == n90) spec_t90_ns.store(now_ns, std::memory_order_relaxed);
                     }
                 }
+                if (meas_tx) {
+                    reuse_table->note_pub(i, static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - t_launch0).count()));
+                }
                 ++sslot.txs;
                 if (over_chain) ++sslot.overcap_txs;
                 if (block.transactions[i].gas_limit > sslot.max_tx_gas) sslot.max_tx_gas = block.transactions[i].gas_limit;
@@ -806,23 +810,27 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
     // cap alone bounds the wait: past it the serial pass takes what has published as it
     // goes and executes what no worker has begun.
     // Cap in us from t_pre (the stage's start, setup included): choices, --exec-start-cap-us, else --exec-start-cap-ms, else the race's 4 ms; none: no cap.
-    std::optional<uint64_t> cap_us;
     const auto asked_us = exec_cap_us_for(cfg, block.header.number);
     out.exec_cap_us = asked_us;
     if (cfg.respec_late_sweep_random) out.late_sweep_arm = late_sweep_for(cfg, block.header.number);
-    if (asked_us) cap_us = *asked_us;
-    else if (cfg.exec_start_cap_ms != 0) cap_us = uint64_t{cfg.exec_start_cap_ms} * 1000;
-    else if (spec_race) cap_us = 4000;
-    auto capped = [&] {
-        return cap_us && static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-                                                   clock::now() - t_pre).count()) >= *cap_us;
-    };
+    if (asked_us) release_cap_us = *asked_us;
+    else if (cfg.exec_start_cap_ms != 0) release_cap_us = uint64_t{cfg.exec_start_cap_ms} * 1000;
+    else if (spec_race) release_cap_us = 4000;
+    t_stage0 = t_pre;
     spec_need = spec_total;
-    while (!capped() && exec_done.load() < spawned &&
-           spec_tx_done.load(std::memory_order_relaxed) < spec_need) {
-        std::this_thread::sleep_for(std::chrono::microseconds(100));
-    }
-    {
+    // --exec-start pipelined: no wait here; the pass waits at each capture still to come while barrier_holds().
+    pipelined = spec_race && pipelined_for(cfg, block.header.number);
+    if (cfg.exec_start == BlockPipeline::Config::ExecStart::kRandom) out.exec_start_arm = pipelined;
+    if (pipelined) {
+        out.spec_left = 0;  // else set where the hold opens under a wait
+        reuse_table->pipe_hold = [this] {
+            if (barrier_holds()) return true;
+            const size_t done_now = spec_tx_done.load(std::memory_order_relaxed);
+            out.spec_left = exec_done.load() < spawned && done_now < spec_total ? spec_total - done_now : 0;
+            return false;
+        };
+    } else {
+        while (barrier_holds()) std::this_thread::sleep_for(std::chrono::microseconds(100));
         const size_t done_now = spec_tx_done.load(std::memory_order_relaxed);
         out.spec_left = exec_done.load() < spawned && done_now < spec_total ? spec_total - done_now : 0;
     }
@@ -872,7 +880,8 @@ silkworm::RespecRun* SpecPass::respec_plan() {
                 cfg.respec_rounds >= 3 && respec_pool->size() > 0 && fed_defer_for(cfg, block.header.number);
             if (cfg.fed_defer_random) out.fed_defer_arm = fed_defer;
             auto& run = respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
-                                       late_sweep_for(cfg, block.header.number) && spec_race, map3_async, fed_defer);
+                                       (late_sweep_for(cfg, block.header.number) || pipelined) && spec_race, map3_async,
+                                       fed_defer);
             if (cfg.respec_job_gas_random) out.job_gas_arm = job_gas_used_for(cfg, block.header.number);
             run.set_job_gas_by_used(job_gas_used_for(cfg, block.header.number));
             reuse_table->round_two_limit = cfg.respec_wait_limit_us;

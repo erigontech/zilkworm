@@ -343,6 +343,8 @@ struct Outcome {
         //! The last awaited tx's gas limit, and what its capture's run used. 0 when nothing was awaited.
         uint64_t gas{0}, gas_used{0};
     } race_tx;
+    //! --log-detail: per tx index, its first capture's publish time in us after the workers' launch; nullopt: none.
+    std::vector<std::optional<uint32_t>> pub_us;
     //! --log-detail (redesign-r2-io.md §1.7.3): the block's cold reads that reached
     //! mdbx, by table (accounts, storage, code, nodes): how many, what they waited,
     //! and the histogram of the major faults one read took (0, 1, 2, 3 or more) --
@@ -442,6 +444,10 @@ struct Outcome {
     size_t spec_left{0};
     //! The release cap asked for by --exec-start-cap-us(-choices) for this block; unset when neither is given.
     std::optional<uint32_t> exec_cap_us;
+    //! The block's --exec-start random arm (1 = pipelined); unset otherwise.
+    std::optional<bool> exec_start_arm;
+    //! --exec-start pipelined: the pass's waits on a capture still to come before the barrier's release, and their us.
+    std::optional<uint32_t> pipe_waits, pipe_wait_us;
     //! The block's late-sweep arm under --respec-late-sweep random; unset otherwise.
     std::optional<bool> late_sweep_arm;
     //! The block's --spec-race-serial random arm; unset otherwise.

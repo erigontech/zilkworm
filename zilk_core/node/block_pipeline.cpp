@@ -1993,6 +1993,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         const auto t_ins1 = clock::now();
         backend.set_double_read(nullptr);
         chain.set_applied_observer(nullptr);
+        if (reuse_table && sp.pipelined) {
+            reuse_table->pipe_hold = nullptr;  // it reads the pass, which a re-run does not keep
+            out.pipe_waits = reuse_table->pipe_waits;
+            out.pipe_wait_us = static_cast<uint32_t>(std::min<uint64_t>(reuse_table->pipe_waited_us, UINT32_MAX));
+        }
         if (early) early->finish_loop();
         if (early && cfg_.test_hooks != nullptr && cfg_.test_hooks->early_fold_settle) early->settle();
         // The serial pass is over: what the re-speculation has not run is of no use, and its threads must be gone before
@@ -2074,6 +2079,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                         : 0;
                 out.race_tx.gas = reuse_table->race_tx.last_gas;
                 out.race_tx.gas_used = reuse_table->race_tx.last_gas_used;
+                out.pub_us.resize(reuse_table->size());
+                for (size_t i = 0; i < out.pub_us.size(); ++i) out.pub_us[i] = reuse_table->pub_us(i);
             }
             out.reuse_first_mismatch = rs.first_mismatch;
             out.us.ser = serial_figures(reuse_table->ser);

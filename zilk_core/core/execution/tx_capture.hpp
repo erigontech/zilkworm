@@ -493,10 +493,11 @@ class ReuseTable {
     };
 
     ReuseTable(size_t n, Mode mode)
-        : caps_(n), ready_(n), chain_place_(n), scout_keys_(n), reads_(n), mode_{mode} {
+        : caps_(n), ready_(n), chain_place_(n), scout_keys_(n), reads_(n), pub_us_(n), mode_{mode} {
         awaited_.resize(n);
         for (auto& k : scout_keys_) k.store(0, std::memory_order_relaxed);
         for (auto& r : reads_) r.store(0, std::memory_order_relaxed);
+        for (auto& p : pub_us_) p.store(0, std::memory_order_relaxed);
     }
 
     Mode mode() const noexcept { return mode_; }
@@ -527,6 +528,14 @@ class ReuseTable {
     std::atomic<uint32_t>* reads(size_t i) noexcept { return i < reads_.size() ? &reads_[i] : nullptr; }
     uint32_t reads_done(size_t i) const noexcept {
         return i < reads_.size() ? reads_[i].load(std::memory_order_relaxed) : 0;
+    }
+    //! --log-detail: when a worker published i's first capture, us after the launch; nullopt: never.
+    void note_pub(size_t i, uint64_t us) noexcept {
+        if (i < pub_us_.size()) pub_us_[i].store(static_cast<uint32_t>(std::min<uint64_t>(us, UINT32_MAX - 1)) + 1, std::memory_order_relaxed);
+    }
+    std::optional<uint32_t> pub_us(size_t i) const noexcept {
+        const uint32_t v = i < pub_us_.size() ? pub_us_[i].load(std::memory_order_relaxed) : 0;
+        return v == 0 ? std::nullopt : std::optional<uint32_t>{v - 1};
     }
     //! A worker is on transaction i's capture now (its mark is kRunning).
     bool capture_running(size_t i) const noexcept {
@@ -641,6 +650,7 @@ class ReuseTable {
                                   bool* race_it = nullptr) noexcept {
         if (i >= caps_.size()) return nullptr;
         uint8_t s = ready_[i].load(std::memory_order_acquire);
+        if ((s == kQueued || s == kRunning) && pipe_hold) s = wait_held(i);
         if (s == kPublished) return &caps_[i];
         const auto raced = [&] {
             ++srace.n;
@@ -700,7 +710,37 @@ class ReuseTable {
         return s == kPublished ? &caps_[i] : nullptr;
     }
 
+    //! --exec-start pipelined: true while the barrier would still hold the pass back (SpecPass::launch); dropped
+    //! once it says false. Serial side only.
+    std::function<bool()> pipe_hold;
+    uint32_t pipe_waits{0};      //!< waits on a capture still to come while the hold was on
+    uint64_t pipe_waited_us{0};  //!< ... their time
+
   private:
+    //! --exec-start pipelined: waits while i is still to come and the barrier holds; the state it leaves.
+    uint8_t wait_held(size_t i) noexcept {
+        uint8_t s = ready_[i].load(std::memory_order_acquire);
+        if (!pipe_hold()) {
+            pipe_hold = nullptr;
+            return s;
+        }
+        ++pipe_waits;
+        const auto t0 = std::chrono::steady_clock::now();
+        unsigned spins = 0;
+        while ((s = ready_[i].load(std::memory_order_acquire)) == kQueued || s == kRunning) {
+            if (++spins < 64) continue;
+            spins = 0;
+            if (!pipe_hold()) {
+                pipe_hold = nullptr;
+                break;
+            }
+            std::this_thread::yield();
+        }
+        pipe_waited_us += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+        return s;
+    }
+
     //! Waits for transaction i's mark to leave kRunning, until the safety cap `cap`. The mark is cleared on every
     //! way a worker leaves (unqueue), so without the cap the wait is finite; the cap is for a bug, and the state
     //! it returns says which way it ended. Spins and yields for the first millisecond -- a publish wakes it at
@@ -1124,6 +1164,7 @@ class ReuseTable {
     std::vector<ChainPlace> chain_place_;   //!< --log-detail: written before the workers start
     std::vector<std::atomic<uint32_t>> scout_keys_;  //!< ... the scout's keys, worker-written
     std::vector<std::atomic<uint32_t>> reads_;       //!< ... a run's live read count, worker-written
+    std::vector<std::atomic<uint32_t>> pub_us_;      //!< ... publish time + 1 (0: none), worker-written
     std::vector<TxCapture> caps2_;           //!< round two; empty unless enable_round_two() was called
     std::vector<std::atomic<uint8_t>> r2_;   //!< ... their states
     std::vector<TxCapture> caps3_;           //!< round three; empty unless enable_round_three() was called
