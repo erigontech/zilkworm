@@ -41,6 +41,7 @@
 #include <zilk_core/node/thread_pool.hpp>
 #include <zilk_core/node/txpool.hpp>
 #include <zilk_core/node/crit_read_gate.hpp>  // --crit-read-gate
+#include <zilk_core/node/slice_mode.hpp>     // --slice-mode
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/pipeline_util.hpp>  // CgroupSample (--log-detail §1.7.4)
 #include <zilk_core/node/fault_attrib.hpp>   // the fa meter (plan 4 item 7)
@@ -132,6 +133,8 @@ class BlockPipeline {
         std::string fa_dev_stat;
         //! --crit-read-gate's meter reads this device inflight file instead of the store's device.
         std::string crit_dev_inflight;
+        //! --slice-mode's detector reads this device stat file instead of the store's device.
+        std::string slice_dev_stat;
     };
 
     struct Config {
@@ -589,6 +592,22 @@ class BlockPipeline {
         //! --root-writes-only's after-reply check. random: per block. VALID line warm_reads 0/1; us.parts warm_ro/wr_keys/mf,
         //! warm_late_keys/us.
         bool warm_reads_late{false}, warm_reads_random{false};
+        //! --slice-mode <off|on|random>: the P3's firmware slices (~60 s windows of 4-15x slower 4 KiB reads,
+        //! node B; harness/lessons/opus-nodeb-bimodal.md). off (default): today. A block that starts in a slice
+        //! -- the store device's own read await, EWMA >= slice_on_us, out below slice_off_us -- warms its read-only
+        //! paths after the reply as warm_reads late does, gives the scout at least slice_scout_budget miss-budget
+        //! reads (real reads before the warming), and holds the background readers at the drive's measured reads/s
+        //! times slice_read_budget_ms (at least slice_min_width), through the CritReadGate's width. The node B lesson measures this metric at
+        //! 1.0-1.5 ms calm and 10-17 ms in a slice: the thresholds bracket the gap, on 4000 / off 2500 (the
+        //! scorer's slice line). random: per block (a hash of its number).
+        //! Results identical: read order only. VALID line slice (random), slice_in, slice_ewma_us, slice_reads_s,
+        //! slice_width.
+        SliceMode slice_mode{SliceMode::kOff};
+        uint32_t slice_on_us{4000}, slice_off_us{2500};
+        uint32_t slice_read_budget_ms{10};
+        uint32_t slice_min_width{2};  //!< the floor: reads_s is device-wide, the engine's own reads inflate it
+        uint32_t slice_idle_exit_ms{90'000};  //!< a quiet stretch this long ends the arm; node B's gaps are 1.5-12 s
+        uint32_t slice_scout_budget{16};
         //! How much of the VALID line to print (--log-detail): true, the full line (the
         //! default, and the tests' line); false, the short one -- verdict, block,
         //! arrival/exec, gas, witness bytes, txs, the cache hit/miss and reuse totals,
@@ -792,6 +811,8 @@ class BlockPipeline {
 
     //! Test only: the pipeline's --crit-read-gate, to install a read probe and read its meters.
     CritReadGate& crit_gate_for_test() noexcept { return crit_gate_; }
+    //! Test only: --slice-mode's detector, to seed its state or read it.
+    SliceDetector& slice_detector_for_test() noexcept { return slice_detector_; }
 
     //! Commit everything a batched catch-up holds, and wait for it. What
     //! sync() and every path that decides on the database's state (a payload
@@ -1161,6 +1182,7 @@ class BlockPipeline {
     std::vector<std::pair<int, uint64_t>> rd_prev_;  //!< run delay per tid at the last take_refault (refault_mu_)
     RunDelayReader rd_reader_;  //!< refault_mu_
     FaMeter fa_meter_;  //!< plan 4 item 7's fa window, engine thread
+    SliceDetector slice_detector_;  //!< --slice-mode's device read await, sampled per block and every 200 ms
     mutable std::mutex refault_mu_;  //!< the take_refault writer and the line's pressure_json reader, on any thread
     MemPressure pressure_;  //!< fed by take_refault()
     bool pool_kick_{false};

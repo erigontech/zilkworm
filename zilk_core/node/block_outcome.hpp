@@ -147,6 +147,9 @@ struct Outcome {
         //! bucket: 0, 1-2, 3-4, 5-8, 9-16, 17-32, 33-64, 65+.
         uint32_t crit_gate{0}, crit_held{0}, crit_held_us{0}, crit_samples{0};
         std::array<uint32_t, CritReadGate::kBuckets> crit_inflight{};
+        //! --slice-mode: the detector's us per store-device read and reads/s (EWMA 1/8) at the block's start,
+        //! and the background gate width a slice held the readers at (0 out of a slice).
+        uint32_t slice_ewma_us{0}, slice_reads_s{0}, slice_width{0};
         //! The re-speculation of the transactions the serial pass would find stale
         //! (Config::respec, respec.hpp), in none of the sums.
         //! Glossary: docs/host-exec/valid-line.md.
@@ -494,6 +497,10 @@ struct Outcome {
     //! The block's --warm-reads arm when the flag is late or random (1 = the read-only paths warm after the reply); unset
     //! otherwise.
     std::optional<bool> warm_reads_arm;
+    //! --slice-mode: the detector ran for this block; it said in-slice; and, random, whether the block ran the slice
+    //! policy (unset otherwise).
+    bool slice_ran{false}, slice_in{false};
+    std::optional<bool> slice_arm;
     //! --spec-race-serial on this block: races begun, won by the pass / the worker, ties (pass's run used, worker done
     //! before the cancel), worker runs dropped, the pass's run time in races it won or tied / lost (us).
     struct SerialRace {

@@ -587,7 +587,8 @@ void SpecPass::worker(unsigned t) {
                         // --crit-read-gate: a scout run's reads are background even though the worker's
                         // backend is critical (the run is discarded and run again for real). The scope ends
                         // before the clean-prefix replay below: its reads publish the run the serial pass
-                        // waits on, so they must count critical.
+                        // waits on, so they must count critical. --slice-mode: they stay background there
+                        // too; the engine's join never waits on a discarded run's reads.
                         size_t first_dirty = run.size();
                         bool dropped = false;
                         {
@@ -815,10 +816,12 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
         warm_queue.emplace(spawned, W, &spec_cancel, cfg.warm_width);  // the written keys' paths: before the reply
         // --warm-reads: the read-only keys' paths, on their own queue. A width at or above the drainers binds nothing,
         // so late mode is 32-wide when the pool is larger; now-mode keeps warm_queue's geometry.
-        late_class = warm_reads_late_for(cfg, block.header.number);
+        late_class = warm_reads_late_for(cfg, block.header.number) || slice;
         if (late_class) warm_late.emplace(spawned, pool_threads.size(), &spec_cancel, kWarmLateWidth);
         else warm_late.emplace(spawned, W, &spec_cancel, cfg.warm_width);  // now-mode: the one queue's width
-        if (cfg.warm_reads_late || cfg.warm_reads_random) out.warm_reads_arm = late_class;
+        // The arm is --warm-reads' own: a slice forcing late must not print as the flag's arm (armcheck pairs
+        // the flag's draws); the slice's policy is the VALID line's slice fields.
+        if (cfg.warm_reads_late || cfg.warm_reads_random) out.warm_reads_arm = warm_reads_late_for(cfg, block.header.number);
     }
     // One launcher thread drives the pool, so the caller can go on to
     // the real execution while the workers are still warming paths.

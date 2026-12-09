@@ -413,6 +413,16 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         crit_gate_.open_meter(cfg_.test_hooks != nullptr ? cfg_.test_hooks->crit_dev_inflight : std::string{},
                                db_.path().string());
     }
+    if (cfg_.slice_mode != SliceMode::kOff) {
+        // --slice-mode: the store device's own read await; the path resolves once, the sampler thread runs until
+        // the destructor. A device that cannot be resolved leaves the detector closed: never a slice.
+        slice_detector_.open(cfg_.test_hooks != nullptr && !cfg_.test_hooks->slice_dev_stat.empty()
+                                   ? cfg_.test_hooks->slice_dev_stat
+                                   : store_dev_stat_path(db_.path().string()));
+        slice_detector_.set_thresholds(cfg_.slice_on_us, cfg_.slice_off_us);
+        slice_detector_.set_idle_exit_ms(cfg_.slice_idle_exit_ms);
+        slice_detector_.start();
+    }
     // Batch mode reads its ancestors out of the window (the headers of blocks
     // the database does not hold exist only there); with the cache off, the
     // first block of the batch would rebuild the set from the database and
@@ -1403,6 +1413,29 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     if (cfg_.extent_prefault != ExtentPrefault::kOn || cfg_.extent_prefault_random) {
         out.extent_pf_arm = static_cast<uint8_t>(ext_pf);
     }
+    // --slice-mode: the block's slice arm, from the store device's own read await (the detector's EWMA), set
+    // here so the gate's width covers everything this block and its after-reply work reads. Off, nothing is
+    // sampled and the gate keeps its flag's width.
+    bool slice = false;
+    if (cfg_.slice_mode != SliceMode::kOff && block.header.number != 0) {
+        slice_detector_.sample();
+        const SliceState ss = slice_detector_.state();
+        out.slice_ran = true;
+        out.slice_in = ss.in_slice;
+        out.us.slice_ewma_us = ss.ewma_us;
+        out.us.slice_reads_s = ss.reads_s;
+        slice = ss.in_slice &&
+                (cfg_.slice_mode == SliceMode::kOn ||
+                 (cfg_.slice_mode == SliceMode::kRandom && slice_arm(block.header.number)));
+        if (cfg_.slice_mode != SliceMode::kOn) out.slice_arm = slice;
+        const unsigned cap = cfg_.warm_width != 0 ? cfg_.warm_width : 64;
+        unsigned w = slice ? slice_width(ss.reads_s, cfg_.slice_read_budget_ms, cfg_.slice_min_width, cap) : 0;
+        if (slice && cfg_.crit_read_gate > 0) w = std::min(w, cfg_.crit_read_gate);
+        crit_gate_.set_width(slice ? w : cfg_.crit_read_gate);
+        if (slice) out.us.slice_width = w;
+    } else if (cfg_.slice_mode != SliceMode::kOff) {
+        crit_gate_.set_width(cfg_.crit_read_gate);  // no slice at the genesis block: the gate's own width
+    }
     if (cfg_.chain == nullptr) {
         out.status = Outcome::Status::kInternalError;
         out.internal = Error::kBadPayload;
@@ -1874,7 +1907,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                            shared_nodes_.enabled() ? &shared_nodes_ : nullptr, skip_prewarm_,
                                            held->spec_jobs, held->spec_chains, held->node_cache, held->reuse_table,
                                            held->warm_queue, held->warm_late_queue, held->respec, held->anc_set,
-                                           plan.on_overlay() ? db_.overlay() : nullptr, &crit_gate_);
+                                           plan.on_overlay() ? db_.overlay() : nullptr, &crit_gate_, slice);
         if (cfg_.log_detail) {
             for (const auto& tx : block.transactions) {
                 if (tx.to) sp.stat_bloom.add(*tx.to);
@@ -1895,6 +1928,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             sp.scout_miss_budget = cfg_.spec_scout_miss_budget_random
                                        ? (scout_budget_arm(block.header.number) ? 16u : 0u)
                                        : cfg_.spec_scout_miss_budget;
+            // --slice-mode: the scout's first slice_scout_budget misses are read for real, so its reads are the
+            // drive's (critical, ahead of the warming) before a placeholder sends the key to the background readers.
+            if (slice && sp.scout) sp.scout_miss_budget = std::max(sp.scout_miss_budget, cfg_.slice_scout_budget);
             out.us.scout_budget = sp.scout_miss_budget;
             if (cfg_.spec_scout != Config::Scout::kOn) out.scout_arm = sp.scout;
             out.us.scout_ewma_us = sa.ewma_us;

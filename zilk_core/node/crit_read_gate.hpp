@@ -39,6 +39,8 @@ class CritReadGate {
     ~CritReadGate();
 
     unsigned width() const noexcept { return width_.load(std::memory_order_relaxed); }
+    //! --slice-mode: the pipeline sets each block's width on the engine thread; 0 is off, as the flag's.
+    void set_width(unsigned w) noexcept { width_.store(w, std::memory_order_relaxed); }
 
     //! The store device's inflight file, resolved once: `path` when given (a test's), else
     //! from `store_path`'s block device. Unreadable or not Linux: nothing is sampled.
