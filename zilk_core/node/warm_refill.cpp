@@ -204,8 +204,8 @@ const char* WarmRefill::stop_name_(Stop s, uint64_t keys) const noexcept {
     switch (s) {
         case Stop::kEmpty:
             return "empty";
-        case Stop::kHitRate:
-            return "hit<5%";
+        case Stop::kHitRate:  // named with the configured share in maybe_close_tier_
+            return "low-absorb";
         case Stop::kStopped:
             return "stopped";
         case Stop::kNoTxn:
@@ -253,34 +253,52 @@ void WarmRefill::after_chunk_(size_t tier, size_t n, uint64_t reads, uint64_t he
 
 void WarmRefill::maybe_stop_tier_(size_t tier) {
     if (stop_.load(std::memory_order_relaxed)) return;
-    const unsigned t1 = static_cast<unsigned>(tier + 1);
-    const uint64_t landed = cache_.refill_landed(t1);
-    const uint64_t hits = cache_.refill_hits(t1);
     const uint64_t h = height_.load(std::memory_order_relaxed);
-    bool judge = false;
-    uint64_t base = 0, d_hits = 0;
+    {
+        std::lock_guard lk{st_mu_};
+        const TierState& s = tiers_[tier];
+        if (s.closed) return;
+        // The cheap door: no verdict until the window's blocks have run.
+        if (s.h_eval != kNoHeight && h < s.h_eval + cfg_.stop_window_blocks) return;
+    }
+    const unsigned t1 = static_cast<unsigned>(tier + 1);
+    const uint64_t hits = cache_.refill_hits(t1);
+    const uint64_t cold = cache_.block_misses();
+    const uint64_t landed = cache_.refill_landed(t1);
+    bool stop = false;
     {
         std::lock_guard lk{st_mu_};
         TierState& s = tiers_[tier];
         if (s.closed) return;
         if (s.h_eval == kNoHeight) {  // the first sample opens the window
             s.h_eval = h;
-            s.landed_seen = landed;
             s.hits_seen = hits;
+            s.misses_seen = cold;
             return;
         }
-        if (h < s.h_eval + cfg_.stop_window_blocks) return;
-        // The keys that had the whole window to be read, and the block reads among them.
-        base = s.landed_seen;
-        d_hits = hits - s.hits_seen;
+        if (h < s.h_eval + cfg_.stop_window_blocks) return;  // another reader took the window
+        // The share of the window's cold reads that the tier's entries answered: how much of the
+        // cold-read load the tier absorbed, independent of how many keys it has landed.
+        const uint64_t d_hits = hits - s.hits_seen;
+        const uint64_t d_cold = cold - s.misses_seen;
         s.h_eval = h;
-        s.landed_seen = landed;
         s.hits_seen = hits;
-        judge = base >= cfg_.tier_min_keys;
+        s.misses_seen = cold;
+        if (landed >= cfg_.tier_min_keys && d_cold != 0) {
+            if (window_low(d_hits, d_cold, cfg_.stop_low_pct)) {
+                ++s.low_windows;
+                stop = s.low_windows >= cfg_.stop_low_windows;
+            } else {
+                s.low_windows = 0;
+            }
+        }
     }
-    if (judge && 100.0 * static_cast<double>(d_hits) < cfg_.tier_min_hit_pct * static_cast<double>(base)) {
-        stop_tier_(tier, Stop::kHitRate);
-    }
+    if (stop) stop_tier_(tier, Stop::kHitRate);
+}
+
+bool WarmRefill::tier_stopped_for_test(size_t tier) const {
+    std::lock_guard lk{st_mu_};
+    return tier < kTiers && tiers_[tier].stop == Stop::kHitRate;
 }
 
 void WarmRefill::stop_tier_(size_t tier, Stop reason) {
@@ -319,7 +337,13 @@ void WarmRefill::maybe_close_tier_(size_t tier, bool force) {
         const uint64_t landed = cache_.refill_landed(t1);
         const uint64_t hits = cache_.refill_hits(t1);
         out.hit_pct = landed != 0 ? 100.0 * static_cast<double>(hits) / static_cast<double>(landed) : 0.0;
-        out.stop = stop_name_(s.stop, s.keys);
+        if (s.stop == Stop::kHitRate) {
+            char b[32];
+            std::snprintf(b, sizeof b, "absorb<%.1f%%", cfg_.stop_low_pct);
+            out.stop = b;
+        } else {
+            out.stop = stop_name_(s.stop, s.keys);
+        }
         s.line = out;
         log = true;
     }

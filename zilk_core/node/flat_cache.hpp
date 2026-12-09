@@ -156,6 +156,7 @@ class ClockMap {
         //! counters every thread bumps would be one contended line each.
         std::unordered_map<uint64_t, size_t> owner_bytes;
         uint64_t hits{0}, misses{0}, fills{0}, overwrites{0}, evictions{0}, owner_evictions{0};
+        uint64_t block_misses{0};   //!< of `misses`, the block reader's: its cold-read load
         uint64_t pool_hits{0};      //!< block-reader hits on an entry a pool round filled
         uint64_t refill_hits[6]{};  //!< block-reader hits on an entry a refill filled, by tier
         uint64_t refill_landed[6]{};  //!< refill fills that went in, by tier
@@ -663,6 +664,7 @@ class FlatCache {
         uint64_t clears{0};  //!< times everything was dropped
         uint64_t targeted{0};         //!< targeted unwinds applied (nothing dropped)
         uint64_t write_throughs{0};   //!< blocks written into the cache at VALID
+        uint64_t block_misses{0};     //!< the block reader's misses: the cold-read load a refill tier absorbs
         //! Fills by [source][kind][FillOut]; block-reader hits on entries a pool round filled, by kind;
         //! the refill's fills and the block reads that found them, by tier.
         uint64_t fill_out[3][3][5]{};
@@ -858,6 +860,7 @@ class FlatCache {
                 }
                 k.hits += sh.hits;
                 k.misses += sh.misses;
+                s.block_misses += sh.block_misses;
                 s.fills += sh.fills;
                 s.overwrites += sh.overwrites;
                 s.evictions += sh.evictions;
@@ -874,6 +877,20 @@ class FlatCache {
     //! that went in for it. Cheap enough to poll between refill chunks: one lock per shard, one counter.
     uint64_t refill_hits(unsigned tier) const { return refill_sum_(tier, true); }
     uint64_t refill_landed(unsigned tier) const { return refill_sum_(tier, false); }
+    //! The block reader's misses so far: the cold-read load a refill tier's hits are a share of.
+    uint64_t block_misses() const {
+        uint64_t n = 0;
+        const auto fold = [&](const auto& table) {
+            for (auto& sh : table.shards()) {
+                std::lock_guard lk{sh.mu};
+                n += sh.block_misses;
+            }
+        };
+        fold(accounts_);
+        fold(slots_);
+        fold(codes_);
+        return n;
+    }
     //! A live entry for the key, present or an absence; counts nothing. What the refill skips.
     bool holds_account(const evmc::address& a) const noexcept {
         const auto& sh = accounts_.shard_of(a);
@@ -1106,6 +1123,7 @@ class FlatCache {
         const auto it = sh.map.find(a);
         if (it == sh.map.end() || it->second.dead) {
             ++sh.misses;
+            if (src == Src::kBlock) ++sh.block_misses;
             return Hit::kMiss;
         }
         it->second.used = true;
@@ -1125,6 +1143,7 @@ class FlatCache {
         const auto it = sh.map.find(key);
         if (it == sh.map.end() || it->second.dead) {
             ++sh.misses;
+            if (src == Src::kBlock) ++sh.block_misses;
             return Hit::kMiss;
         }
         it->second.used = true;
@@ -1143,6 +1162,7 @@ class FlatCache {
         const auto it = sh.map.find(h);
         if (it == sh.map.end() || it->second.dead) {
             ++sh.misses;
+            if (src == Src::kBlock) ++sh.block_misses;
             return nullptr;
         }
         it->second.used = true;

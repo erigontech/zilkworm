@@ -263,4 +263,69 @@ TEST_CASE("warmrefill a record at H and a dump at H never put a stale value in t
     CHECK(got == v1);
 }
 
+TEST_CASE("warmrefill the tier stop rule reads the cold-load share a tier absorbs, not its size",
+          "[node][warm][cache]") {
+    // The dump tier's scale: a window of 3M cold reads. 10% absorbed is not low, 0.5% is.
+    CHECK_FALSE(WarmRefill::window_low(300'000, 3'000'000, 2.0));
+    CHECK(WarmRefill::window_low(15'000, 3'000'000, 2.0));
+
+    TempDb tmp{"refill_absorb"};
+    TempDir dir;
+    auto db = open_db(tmp);
+    fill_accounts_slots(*db, 2, 0);
+    {
+        WarmRecorder r{*db, rec_cfg(dir.path)};
+        r.start(false);
+        read_account(*db, addr(1), 20);  // score 20: the score-16 tier
+        REQUIRE(r.stop().ok);
+    }
+    // A landed prefix above the ~120k base the old landed-share rule stopped at: the verdict
+    // must not depend on how many keys the tier has filled.
+    constexpr uint64_t kLanded = 120'000;
+    const auto run = [&](uint64_t hits_per_window) -> bool {
+        FlatCache fc{size_t{256} << 20};
+        fc.bind(0, evmc::bytes32{});
+        {
+            const auto rd = [&] {
+                auto r = fc.reader(FlatCache::Src::kRefill);
+                r.set_refill_tier(2);  // the score-16 tier
+                return r;
+            }();
+            for (uint64_t i = 0; i < kLanded; ++i) rd.fill_account(addr(1'000'000 + i), AccountRow{});
+        }
+        auto cfg = refill_cfg(dir.path, {});
+        cfg.tier_min_keys = 100'000;
+        cfg.stop_window_blocks = 10;
+        cfg.stop_low_pct = 2.0;
+        cfg.stop_low_windows = 2;
+        WarmRefill refill{*db, fc, cfg};
+        refill.start(false);
+        const size_t tier = 1;
+        refill.judge_for_test(tier);  // the sample that opens the first window, at height 0
+        uint64_t next_hit = 0;
+        const auto window = [&](uint64_t h) {
+            {
+                const auto br = fc.reader();  // one block's cold reads
+                AccountRow out;
+                for (uint64_t i = 0; i < 200; ++i) (void)br.account(addr(9'000'000 + i), out);
+            }
+            {
+                const auto br = fc.reader();  // its reads that a refilled entry answered
+                AccountRow out;
+                for (uint64_t i = 0; i < hits_per_window; ++i) {
+                    (void)br.account(addr(1'000'000 + next_hit++), out);
+                }
+            }
+            refill.set_height(h);
+            refill.judge_for_test(tier);
+        };
+        window(10);
+        CHECK_FALSE(refill.tier_stopped_for_test(tier));
+        window(20);
+        return refill.tier_stopped_for_test(tier);
+    };
+    CHECK_FALSE(run(20));  // 20 hits of 200 cold reads = 10% absorbed: never low
+    CHECK(run(1));         // 1 of 200 = 0.5%: low, and the second window in a row stops the tier
+}
+
 #endif  // HOST_EXEC

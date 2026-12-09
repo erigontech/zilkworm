@@ -10,8 +10,8 @@
 //   whose dump loaded reads nothing; runs only between payloads (yields on busy / a pool round);
 //   paused while the cache's epoch is zero (a reorg/apply in flight) or by reclaim pressure (AbsentPacer:
 //   cgroup pgsteal/refault pages, or memory.max - memory.current under the headroom), with a trickle
-//   chunk after the maximum pause; a tier stops when a block read fewer than tier_min_hit_pct of the
-//   keys landed before a stop_window_blocks window.
+//   chunk after the maximum pause; a tier stops when, over stop_low_windows windows of
+//   stop_window_blocks blocks, it absorbed under stop_low_pct of the window's block cold reads.
 //
 // Values never come from the record or the dump: both hold keys, and every value is read from the store
 // inside a read transaction at the current head. A fill whose epoch moved is dropped by FlatCache.
@@ -51,9 +51,10 @@ class WarmRefill {
         bool dump_loaded{false};            //!< the dump of this head loaded: its keys are held, skip the walk
         unsigned threads{8};                //!< --warm-refill-threads: the design runs 8 on A, 4 on B
         uint64_t headroom_bytes{2ull << 30};  //!< pause while memory.max - memory.current is under it
-        uint64_t tier_min_keys{50'000};     //!< a tier's hit-rate rule needs this many keys before a window
-        double tier_min_hit_pct{5.0};
-        uint64_t stop_window_blocks{10};    //!< the hit-rate rule observes this many blocks per verdict
+        uint64_t tier_min_keys{50'000};     //!< a tier needs this many landed keys before a verdict
+        double stop_low_pct{2.0};           //!< a window absorbs under this share of the cold reads: low
+        uint64_t stop_low_windows{2};       //!< consecutive low windows before the tier stops
+        uint64_t stop_window_blocks{10};    //!< the rule observes this many blocks per verdict
         uint64_t max_build_keys{4'000'000};  //!< the queue's hard cap (56 B per key, both sides)
         uint64_t pressure_pages_per_s{AbsentPacer::kPressurePerSec};  //!< reclaim pressure that pauses; 0 off
         size_t trickle_keys{16};            //!< keys a kSlow chunk may read (~32 pages, under 4,000/block)
@@ -89,6 +90,15 @@ class WarmRefill {
     void set_height(uint64_t h) noexcept { height_.store(h, std::memory_order_relaxed); }
 
     size_t refill_some(size_t max_keys);  //!< claims and refills up to max_keys; returns keys processed
+    //! The tier stop rule, pure: a window that absorbed `hits` of `cold` block cold reads is low
+    //! when that share is under `pct` percent.
+    static bool window_low(uint64_t hits, uint64_t cold, double pct) noexcept {
+        return cold != 0 && 100.0 * static_cast<double>(hits) < pct * static_cast<double>(cold);
+    }
+    //! Test: one window verdict for the tier at the current height, as after_chunk_ asks it.
+    void judge_for_test(size_t tier) { maybe_stop_tier_(tier); }
+    //! Test: the tier ended on the absorbed-share rule.
+    bool tier_stopped_for_test(size_t tier) const;
     const std::vector<WarmNote>& queue_for_test() const noexcept { return queue_; }
     std::vector<size_t> bounds_for_test() const { return bounds_; }
     std::vector<Tier> tiers() const;  //!< after stop(), or after refill_some() drained the queue
@@ -101,8 +111,9 @@ class WarmRefill {
     struct TierState {
         uint64_t keys{0};
         uint64_t done{0}, skipped{0}, reads{0}, held{0};
-        uint64_t landed_seen{0}, hits_seen{0};  //!< the counters at the last window's start
-        uint64_t h_eval{UINT64_MAX};           //!< the height at the last window's start
+        uint64_t hits_seen{0}, misses_seen{0};  //!< the counters at the last window's start
+        uint64_t h_eval{UINT64_MAX};            //!< the height at the last window's start
+        uint32_t low_windows{0};                //!< consecutive windows whose absorbed share was low
         int64_t t0_ns{0};
         Stop stop{Stop::kDone};
         bool closed{false};
