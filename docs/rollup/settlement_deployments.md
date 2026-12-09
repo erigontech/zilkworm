@@ -209,3 +209,17 @@ First accepted range (guest program ebe6c54c, fold of two 5-block proofs): 49672
 | Journal | Resume journal `sepolia-0xa3cc6116991f3616008ad1ccaec53ee64691f1c9-f4914cdda30af62a` kept on the deploying machine, not in the tree |
 | Anchor source | Loopback Gnosis beacon API, slot 31537594 |
 | Explorer source verification | Not submitted |
+
+## 20261209T174517Z sepolia (11155111)
+
+Guest program e7b2144b (ZisK) and ea808cc9 (Airbender), Airbender batches joined in the proof. Deployed by the live loop (`z6m_live.py`, test mode, `settle_reuse`): only the range verifier is new, the six verifier contracts of 20261207T224259Z are reused; the loop deploys a new one on every restart or jump, at the same constructor apart from the anchor.
+
+| Item | Value |
+|---|---|
+| GnosisRangeVerifierMulti | [`0xe7d1e1f62c522b79a3e6aee20a41d56a608901dc`](https://sepolia.etherscan.io/address/0xe7d1e1f62c522b79a3e6aee20a41d56a608901dc), tx [`0x76f2f5f9c89266dbb46a1b4a2db791aebcc2cb268dfc0dc35745fd15bb419598`](https://sepolia.etherscan.io/tx/0x76f2f5f9c89266dbb46a1b4a2db791aebcc2cb268dfc0dc35745fd15bb419598), block 12303679, gas 6397980 |
+| Reused | ZiskVerifier `0x49c14d81e151488268d2643dd22b0ba64fb553dc`, ZiskVerifierAdapter `0x39f37851f80982f0484f03643afca141b3e1c26f`, AirbenderSetupData `0x10c963273eff6c6175ce5be7b9929ac9b6a8a7de`, AirbenderNullRegistry `0x430113b35dc405f645ad81f7894163254194adf7`, GkrWhirVerifier `0x6f9fb703e4cf752a4a5ce985eed3811d7fab6e4a`, AirbenderVerifierAdapter `0xcd4f815894b61e061bd18aa2a0f81e4fea7b7fad` |
+| Range verifier constructor | 2 of 2; chainId 100; ZisK leg (`0x39f37851f80982f0484f03643afca141b3e1c26f`, programVK `0xb97e71d121d3e1be08686bf1b639792b957949202d2c1b36f9b0c959b9b5ce66`, rootC `0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d`, recurserVK `0xaacb59144d6955799598d59e13063bbcb8810ce7db827a3c5fc71a6cce55b582`); Airbender leg (`0xcd4f815894b61e061bd18aa2a0f81e4fea7b7fad`, programVK `0x060bc8877e95d9bbc53b4a9de7a5336307b05e5a3174f57346321a413d8cd454`, rootC `0x11e036fdfd62490ff03b6fc143b288159e74f4211177355d4d517e6d55a12feb`); poster `0xa3cc6116991f3616008ad1ccaec53ee64691f1c9`, anchor 49703370 `0xe6a218716c07e2a0db1c08551cd5536e9216e4f87ff853acae5899eb58e54d43` stateRoot `0x6eba9fd7513a5b37b8d634b0894532c96bcf7d5216c6f9c7dd4c14759e3cd9e9` |
+| Guest ELF sha256 | `e7b2144bfbe1a06bdd29a8b101e5132ae0f08ad1739bede9031742c9edc5bb19`; rollup guest program e7b2144b (Gnosis ranges, EEZ calldata, blob and live batches) |
+| Airbender guest program | Rollup guest program `ea808cc964e25d65bd8fa76df8068844c953845ea143a862d14032d977e0056d` (.bin sha256); programVK above is its joined range key (`aggregated-key`); its single range key is `0x0b6ee826bec5a4d6d6bf47fbbbb52389f9a4c7943f99bc5e73d46751100b6708` |
+| First ranges | 49703371..49703490, 12 consecutive ranges 2 of 2, first in tx [`0xc9594ad52a31703ef662d1a77ddd40dbb416c6316f10cba0b0a05f5dfd9fd0f9`](https://sepolia.etherscan.io/tx/0xc9594ad52a31703ef662d1a77ddd40dbb416c6316f10cba0b0a05f5dfd9fd0f9) (block 12303683), 4,625,304 gas each |
+| Explorer source verification | Not submitted |

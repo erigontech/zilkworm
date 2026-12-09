@@ -98,7 +98,7 @@ Real proofs settle on the devnet: 10 consecutive batches settled on the devnet L
 | Prove server | `z6m_prove_server` on the GPU machine with the rollup guest program as `--guest-elf` and a resident prover (`docs/rollup/live_proving.md`, steps 8 and 9 give the server and the tunnel); its `POST /v1/program` proves, wraps and exports one `EEZ1` input |
 | Producer | `eez_prover --proof-producer zisk-resident --prover-url http://127.0.0.1:PORT --elf <rollup guest ELF> --program-vk 0x..` |
 | Flow | emulator run, calldata check, post `input.zin` to the server, long-poll the job, public values checked against the EEZ frame of the emulator hash, proof returned |
-| L1 contracts | `DeployZilkwormProofSystem.s.sol` with `REAL_ZISK=1`: `ZiskVerifier`, adapter, `ZilkwormProofSystem(programVK, rootC 0xedf3a1f8..cb2d)` with the rollup guest program VK (`0x61ea941f..3e88` for ELF `ebe6c54c..f562`, the same VK `GnosisRangeVerifier` pins); vkey from `eez_input --print-vkey`; threshold 2 |
+| L1 contracts | `DeployZilkwormProofSystem.s.sol` with `REAL_ZISK=1`: `ZiskVerifier`, adapter, `ZilkwormProofSystem(programVK, rootC 0xedf3a1f8..cb2d)` with the rollup guest program VK (`0xb97e71d1..ce66` for ELF `e7b2144b..bb19`, the same VK `GnosisRangeVerifier` pins); vkey from `eez_input --print-vkey`; threshold 2 |
 | Gas | about 550,000 per `postAndVerifyBatch` with the real proof and the signer |
 | Latency per Finalize | 16.0 s p50, 30.7 s max (`docs/rollup/eez_guest.md`) |
 

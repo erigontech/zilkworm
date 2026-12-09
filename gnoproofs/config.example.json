@@ -18,7 +18,7 @@
     {"name": "Sepolia", "chain_id": 11155111, "rpc": "https://ethereum-sepolia-rpc.publicnode.com",
      "explorer_tx": "https://sepolia.etherscan.io/tx/<hash>", "explorer_address": "https://sepolia.etherscan.io/address/<addr>",
      "contracts": [{"address": "0x0000000000000000000000000000000000000000", "from_block": 0, "label": "multi-block guest",
-                    "elf_label": "ELF ebe6c54c", "deployment": "/path/to/sepolia_deployment.json"}]}
+                    "elf_label": "ELF e7b2144b", "deployment": "/path/to/sepolia_deployment.json"}]}
   ],
   "eez": {
     "label": "local devnet, L1 chain 7331", "events": "/path/to/eez_prover_events.jsonl", "l1_rpc": "http://127.0.0.1:8545",

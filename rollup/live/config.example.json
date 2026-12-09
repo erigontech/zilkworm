@@ -8,7 +8,7 @@
   "driver": "/path/to/build_rollup/rollup/driver/z6m_rollup",
   "guest_cmd": "/path/to/rollup/guest/z6m_zisk_guest.sh",
   "elf": "/path/to/prover/guest_zisk/build-rollup/z6m_guest.elf",
-  "elf_sha256": "ebe6c54c8e4a9ffa28987e218c81dbdca48dd144f2b0c8a37bb1e6e14d51f562",
+  "elf_sha256": "e7b2144bfbe1a06bdd29a8b101e5132ae0f08ad1739bede9031742c9edc5bb19",
   "ziskemu": "/path/to/ziskemu",
   "contracts_dir": "/path/to/contracts",
   "vectors": "/path/to/rollup/vectors/public_values_v1_gnosis.json",

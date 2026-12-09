@@ -6,7 +6,7 @@ set -euo pipefail
 SOURCE_CHAIN_ID=100
 ZISK_VERSION="${ZISK_VERSION:-1.4.0-alpha}"
 HASH_FAMILY=blake3
-GATED_ELF=ebe6c54c8e4a9ffa28987e218c81dbdca48dd144f2b0c8a37bb1e6e14d51f562
+GATED_ELF=e7b2144bfbe1a06bdd29a8b101e5132ae0f08ad1739bede9031742c9edc5bb19
 
 usage() {
   cat <<'EOF'
@@ -323,7 +323,7 @@ $(row ZiskVerifierAdapter "$AD" "$AD_OUT")
 $( if [ -n "$AB_PROGRAM" ]; then ab_rows; else row GnosisRangeVerifier "$RV" "$RV_OUT"; fi )
 | Adapter constructor | ziskVerifier \`$ZV\` |
 $( if [ -n "$AB_PROGRAM" ]; then ab_ctor; else printf '| Range verifier constructor | chainId %s, programVK `%s`, rootC `%s`, recurserVK `%s`, verifier `%s`, poster `%s`, anchor %s `%s` stateRoot `%s` |' "$SOURCE_CHAIN_ID" "$PROGRAM_VK" "$ROOT_C" "$REC_VK" "$AD" "$POSTER" "$AN" "$AH" "$AS"; fi )
-| Guest ELF sha256 | \`$ELF_SHA\`$( [ "$ELF_SHA" = "$GATED_ELF" ] && printf "; rollup guest program ebe6c54c (Gnosis ranges and EEZ batches)" ) |
+| Guest ELF sha256 | \`$ELF_SHA\`$( [ "$ELF_SHA" = "$GATED_ELF" ] && printf "; rollup guest program e7b2144b (Gnosis ranges, EEZ calldata, blob and live batches)" ) |
 | ZisK | verifier VERSION $zver, proofSystem $PS, family $HASH_FAMILY |$( [ -z "$AB_PROGRAM" ] || printf '\n| Airbender | proofSystem %s, zksync-airbender 7c1e269 (PR #609 head), pessimistic conjecture |' "$ABPS" )
 | Journal | Resume journal \`$(basename "$JDIR")\` kept on the deploying machine, not in the tree |
 | Anchor source | $ANCHOR_REC |

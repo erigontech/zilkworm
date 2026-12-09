@@ -221,10 +221,12 @@ With `--airbender-batch-blocks 5` the Airbender leg proves blocks N+1..N+5 while
 
 | Key | Value |
 |---|---|
-| Joined range `programVK` of the Airbender leg (guest b7afee01) | `0x940cc9d174efb2811346c8d98f6b9131a57fdd8a365ee2e03a7a44fb652679df` |
+| Joined range `programVK` of the Airbender leg, running guest program ea808cc9 | `0x060bc8877e95d9bbc53b4a9de7a5336307b05e5a3174f57346321a413d8cd454` |
+| Single range `programVK`, running guest program ea808cc9 (EEZ and `--airbender-batch-blocks 0`) | `0x0b6ee826bec5a4d6d6bf47fbbbb52389f9a4c7943f99bc5e73d46751100b6708` |
+| Joined range `programVK` of the Airbender leg (guest b7afee01, replaced) | `0x940cc9d174efb2811346c8d98f6b9131a57fdd8a365ee2e03a7a44fb652679df` |
 | Derivation from a guest program | `z6m_prover_airbender --guest-bin <dir>/z6m_guest.bin aggregated-key` (patched build from `cargo_44g.sh`, reads `z6m_guest.bin` and `z6m_guest.text`, CPU, about 1 min) |
 | Replaced AB3 key (keccak of both batch digests) | `0xda50dcc5179a301c3d93a1604f6fb99c06d7857a31297208941101111da9d231` |
-| Single range `programVK` (EEZ and `--airbender-batch-blocks 0`) | `0x46414bf7c4765cdcd58ab161d1dd2c50c6cf95b25f29f1f75bf774b63a41d05a` |
+| Single range `programVK` (guest b7afee01, replaced) | `0x46414bf7c4765cdcd58ab161d1dd2c50c6cf95b25f29f1f75bf774b63a41d05a` |
 | Aggregation ELF sha256, pessimistic | `4aa0057e3dc71bd3d9910b970e75315462b3205aaaa03b8d2a8e5a9ecb8053cd` |
 | Aggregation ELF sha256, Ethproofs | `27b13075ae40f3006b3661dc7a8d50b020972df2af0fc58c29255d3e26cf040f` |
 | Rebuild from source | `prover/prover_airbender/rebuild_aggregation_elf.sh`: rev 7c1e2691, the patch stack, `dump_bin.sh --variant caches` on Rust 1.99.1; reproduces both ELFs byte for byte, no host paths inside |

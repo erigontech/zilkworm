@@ -6,10 +6,10 @@ An EEZ rollup can require several proof systems per batch. Zilkworm provides two
 
 | Item | ZisK leg | Airbender leg |
 |---|---|---|
-| Guest program | rollup guest program, ELF `ebe6c54c...f562` | rollup guest program, `.bin` `b7afee01...cc106` |
+| Guest program | rollup guest program, ELF `e7b2144b...bb19` | rollup guest program, `.bin` `ea808cc9...056d` |
 | Input | the `EEZ1` envelope in a ZisK stdin frame | the same envelope, unframed |
 | Committed output | the 64 public values slots: schema `0x455A5631` in slot 0, `P` in slots 39..46 | `keccak256` of the same 256 bytes as eight words |
-| Program identity | program VK `0x61ea941f...3e88`, rootC `0xedf3a1f8...cb2d` | program key `0x46414bf7...d05a` (L1 wrap `auxInput`), rootC = code hash of the wrap verifier |
+| Program identity | program VK `0xb97e71d1...ce66`, rootC `0xedf3a1f8...cb2d` | program key `0x0b6ee826...6708` (L1 wrap `auxInput`), rootC = code hash of the wrap verifier |
 | Proof on L1 | 6,752 bytes | 64,726 bytes |
 
 Both guest programs ran on devnet windows 211..216 and 217..222 in their emulators (ziskemu, Airbender simulator) and on the GPU: the 256 bytes are identical and the Airbender public input equals their `keccak256`.

@@ -104,7 +104,7 @@ Blocks are not executed at Block time: `post_state_root` is the header root and 
 | `--zisk-prove-timeout-s N` | `zisk-resident`: give up on the job after N seconds (default 120) |
 | `--program-vk 0x..` | `zisk-resident`, `zisk-airbender`: required. Rejects a proof whose program VK differs; not allowed with `--raw-vkey` |
 | `--airbender-guest BIN` | `airbender`, `zisk-airbender`: the Airbender rollup guest program `.bin`; its sha256 is sent as `elfSha256` |
-| `--airbender-program-vk 0x..` | `airbender`, `zisk-airbender`: required. The L1 wrap's `auxInput` (`0x46414bf7...d05a` for b7afee01) |
+| `--airbender-program-vk 0x..` | `airbender`, `zisk-airbender`: required. The L1 wrap's `auxInput` (`0x0b6ee826...6708` for ea808cc9) |
 | `--airbender-prove-timeout-s N` | Give up on the Airbender job after N seconds (default 180) |
 | `--zisk-proof-system 0x..`, `--airbender-proof-system 0x..` | `zisk-airbender`: required. Which proof the server returns to a request, read from the settlement's proof system |
 

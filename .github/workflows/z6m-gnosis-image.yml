@@ -39,7 +39,7 @@ concurrency:
 
 env:
   IMAGE: ghcr.io/erigontech/zilkworm-gnosis
-  ZISK_GUEST_SHA256: ebe6c54c8e4a9ffa28987e218c81dbdca48dd144f2b0c8a37bb1e6e14d51f562
+  ZISK_GUEST_SHA256: e7b2144bfbe1a06bdd29a8b101e5132ae0f08ad1739bede9031742c9edc5bb19
   # 120: RTX PRO 5000 Blackwell; set the variable to "80;89;90;120" for upstream's list.
   CUDA_ARCHS: ${{ vars.Z6M_CUDA_ARCHS || '120' }}
 

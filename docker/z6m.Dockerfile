@@ -17,7 +17,7 @@
 ARG ZISK_BUNDLE=bake
 ARG CUDA_IMAGE_TAG=13.1.0
 ARG ZISK_VERSION=1.4.0-alpha
-ARG ZISK_GUEST_SHA256=ebe6c54c8e4a9ffa28987e218c81dbdca48dd144f2b0c8a37bb1e6e14d51f562
+ARG ZISK_GUEST_SHA256=e7b2144bfbe1a06bdd29a8b101e5132ae0f08ad1739bede9031742c9edc5bb19
 # matter-labs/zksync-airbender 7c1e2691 (prover/prover_airbender/Cargo.toml)
 ARG AIRBENDER_REV=7c1e2691e05d7ee6ee71d221a9b9f4494c7e56af
 
@@ -203,7 +203,7 @@ COPY --from=airbender /out/fsv/ /opt/z6m/fsv/
 COPY --from=zisk-payload / /
 COPY --from=foundry /opt/foundry/bin/ /opt/foundry/bin/
 COPY --from=guest-check /out/z6m_guest.elf /opt/z6m/guest/zisk/z6m_guest.elf
-COPY docker/z6m/keys-ebe6c54c.json /opt/z6m/guest/zisk/keys.json
+COPY docker/z6m/keys-e7b2144b.json /opt/z6m/guest/zisk/keys.json
 COPY rollup/live /opt/z6m/src/rollup/live
 COPY tools/beacon /opt/z6m/src/tools/beacon
 COPY rollup/guest/z6m_zisk_guest.sh /opt/z6m/src/rollup/guest/
