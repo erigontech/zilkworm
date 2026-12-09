@@ -274,9 +274,10 @@ All of the race figures are 0 until a mode has the pass wait.
 |---|---|
 | `db_account` / `db_slot` / `db_code` | the part of `exec` spent waiting on database reads, per kind (DirectState dedups, so only the keys the serial pass fetched). Per kind means per `db.accounts`/`db.slots`/`db.codes` too: these are the misses' waits, the same reads those counts count, so dividing one by the other is the drive's latency. The flat cache's answers cost `DbHostBackend` `*_hit_ns`, which are in `exec` and in no `db_*` figure |
 | `pf_join` | prefetch: joining the launcher |
+| `pf_join_warm` | us from the join's stop to the last worker's chain_warm + drain end (pf_join's warming share; 0 when none ran past the stop) |
 | `pf_jobs` | building the job list (a keccak per account and slot) |
 | `pf_warm` | warming it |
-| `pf_skip` | Config::prefetch_skip_warmed: the paths the prefetch left out because the speculative warming had walked them into the node cache already (0 when off, or when the warming did not drain every path it was given) |
+| `pf_skip` | Config::prefetch_skip_warmed: the paths the prefetch left out because the speculative warming had walked them into the node cache already (0 when off; a path the join's stop left queued is warmed, not skipped; 0 when a throw lost paths) |
 
 ### The witness's assembly
 
@@ -338,7 +339,7 @@ the wall time over all of it. In none of the sums.
 | `rwo_nodes_before` | the node reads the pre-reply fold made (position-served ones, the workers' included -- the same count out.node_path_hits was, before the read-only walks left it) |
 | `rwo_late_us` / `rwo_nodes_after` / `rwo_wit_nodes` / `rwo_root_bad` | the previous block's, read once sync() joined its commit thread, as wit_defer_* are: what the second check -- today's full fold, run on the commit thread for the witness's notes -- took; the node reads it made (position-served); the distinct nodes it noted, the witness's own; and 1 when that check's root was not the block header's (a stale read-only pre-value caught after the reply: logged loudly as root_writes_only_late as it happens) |
 | `rwo_ws_us` / `rwo_undo_us` / `rwo_body_us` / `rwo_ws_put` / `rwo_ws_unlink` | what the write set, its undo journal and the body RLP took in that second check, with the rows they collected |
-| `warm_late_keys` / `warm_late_us` | --warm-reads late, the previous block's, as rwo_* are: the read-only paths warmed 32 wide on the pool between the reply and the check above, and that drain's wall |
+| `warm_late_keys` / `warm_late_us` | the previous block's, as rwo_* are: the read-only paths warmed 32 wide on the pool between the reply and the check above (--warm-reads late: all of them; now: those the join's stop left), and that drain's wall |
 | `warm_ro_keys` / `warm_wr_keys` | --warm-reads: the distinct paths of each class in this block's warming, read-only and written; a key a later transaction wrote is in both (a copy per class) and warmed in each |
 | `warm_ro_mf` / `warm_wr_mf` | the warming threads' own major faults over each class's pre-reply drain (warm_ro_mf is 0 with late: the read-only class drains after the reply) |
 | `crit_gate` / `crit_held` / `crit_held_us` / `crit_samples` / `crit_inflight` | --crit-read-gate, with --log-detail; all absent with the gate off. The width the gate ran at; the background units (one key lookup or warm walk each) that had to wait behind the engine's database reads, and their summed wait; the engine lookups that sampled the store device's `inflight` file (one in sixteen); and those readings as a histogram, comma separated, by bucket: 0, 1-2, 3-4, 5-8, 9-16, 17-32, 33-64, 65+ |

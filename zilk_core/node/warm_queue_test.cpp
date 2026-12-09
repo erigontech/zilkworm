@@ -294,6 +294,93 @@ TEST_CASE("WarmQueue: after the stop flag no thread begins another path, and not
     CHECK(after_join.load() == 0);
 }
 
+TEST_CASE("WarmQueue: stop() ends a drain at the path in hand and a wait at once; a later drain takes nothing",
+          "[node][warm][queue][cancel]") {
+    // One thread holds a path until stop(); one waits for paths (a 10 s backstop: only the wake-up can end it).
+    WarmQueue q{1, 2, nullptr, 0, std::chrono::milliseconds{10'000}};
+    std::vector<PathJob> all;
+    for (uint64_t i = 0; i < 50; ++i) all.push_back(job(i));
+    q.publish(all);  // the producer never says it is done
+    std::atomic<bool> in_hand{false}, release{false};
+    std::atomic<unsigned> warmed{0};
+    WarmTimes times;
+    std::thread holder([&] {
+        q.drain(
+            [&](const PathJob&) {
+                in_hand.store(true);
+                while (!release.load()) std::this_thread::yield();
+                warmed.fetch_add(1);
+                return size_t{1};
+            },
+            &times);
+    });
+    REQUIRE(eventually([&] { return in_hand.load(); }));
+    std::atomic<bool> waiter_out{false};
+    std::thread waiter([&] {
+        std::vector<PathJob> got;
+        while (q.take(got)) {
+        }
+        waiter_out.store(true);
+    });
+    REQUIRE(eventually([&] { return q.taken() == all.size(); }));  // the waiter took the rest and now waits for more
+    REQUIRE_FALSE(waiter_out.load());
+    const auto t0 = Clock::now();
+    q.stop();
+    release.store(true);
+    holder.join();
+    waiter.join();
+    CHECK(std::chrono::duration_cast<milliseconds>(Clock::now() - t0) < milliseconds{1000});
+    CHECK(warmed.load() == 1);  // the path in hand; its chunk's others are left
+    CHECK(times.jobs == 1);     // counted short of distinct(): the skip-warmed voucher does not fire
+    CHECK(times.jobs < q.distinct());
+    std::atomic<unsigned> after{0};
+    q.drain([&](const PathJob&) { return size_t{after.fetch_add(1) + 1}; });
+    CHECK(after.load() == 0);
+}
+
+TEST_CASE("WarmQueue: the paths a stop() leaves stay queued, freeze_left() records exactly them, and reopen() drains them",
+          "[node][warm][queue][cancel][prefetch-skip]") {
+    WarmQueue q{1, 1, nullptr};
+    std::vector<PathJob> all;
+    for (uint64_t i = 0; i < 50; ++i) all.push_back(job(i));
+    q.publish(all);
+    q.producer_done();
+    std::atomic<bool> in_hand{false}, release{false};
+    PathJob first{};
+    WarmTimes times;
+    std::thread holder([&] {
+        q.drain(
+            [&](const PathJob& j) {
+                first = j;
+                in_hand.store(true);
+                while (!release.load()) std::this_thread::yield();
+                return size_t{1};
+            },
+            &times);
+    });
+    REQUIRE(eventually([&] { return in_hand.load(); }));
+    q.stop();
+    release.store(true);
+    holder.join();
+    REQUIRE(times.jobs == 1);
+    CHECK(q.queued() == all.size() - 1);  // the rest of the chunk went back, none dropped
+    CHECK(q.freeze_left() == all.size() - 1);
+    CHECK(times.jobs + q.queued() == q.distinct());  // warmed + left = distinct: the per-path skip may hold
+    CHECK_FALSE(q.was_left(first));
+    size_t left = 0;
+    for (const PathJob& j : all) left += q.was_left(j) ? 1u : 0u;
+    CHECK(left == all.size() - 1);
+    q.reopen();
+    std::atomic<unsigned> after{0};
+    q.drain([&](const PathJob& j) {
+        CHECK(!(j == first));
+        after.fetch_add(1);
+        return size_t{1};
+    });
+    CHECK(after.load() == all.size() - 1);
+    CHECK(q.queued() == 0);
+}
+
 TEST_CASE("WarmQueue: --warm-yield stops a drain at the path in hand, and a later drain warms the rest",
           "[node][warm][queue][yield]") {
     WarmQueue q{1, 1, nullptr};
@@ -2239,7 +2326,7 @@ TEST_CASE("The VALID line carries the warming's figures after the older parts, a
                                           "spec_await1_us", "spec_race_run_n",    "spec_race_run_us",
                                           "spec_race_queued_n", "spec_race_fallback_n",
                                           "spec_race_run_caps", "db_account",         "db_slot",
-                                          "db_code",        "pf_join",            "pf_jobs",            "pf_warm",
+                                          "db_code",        "pf_join",            "pf_join_warm",         "pf_jobs",            "pf_warm",
                                           "pf_skip",
                                           "wit_encode",     "wit_assemble"};
     REQUIRE(parts.size() >= before.size() + 11);
@@ -2620,7 +2707,8 @@ TEST_CASE("BlockPipeline with --warm-reads: a key a later transaction writes is 
         // The class meter: both classes have paths; the read-only ones are warmed in the late drain.
         CHECK(a.us.warm_ro_keys > 0);
         CHECK(a.us.warm_wr_keys > 0);
-        CHECK(a.us.warm_done == a.us.warm_distinct);  // now: every queued path warmed before the reply
+        // now: every queued path warmed before the join, or (read-only, cut by the join) in late_work before the check
+        CHECK(a.us.warm_done + a.us.warm_late_keys == a.us.warm_distinct);
         CHECK_FALSE(a.warm_reads_arm.has_value());
         CHECK(b.warm_reads_arm == std::optional<bool>{true});
         CHECK(b.us.warm_late_keys > 0);
@@ -2629,7 +2717,7 @@ TEST_CASE("BlockPipeline with --warm-reads: a key a later transaction writes is 
         // The contract: its account was published read-only and promoted; the slot stays read-only.
         CHECK(now_cls->warmed_as(account_path(contracts.ro), 1));
         CHECK(late_cls->warmed_as(account_path(contracts_late.ro), 1));
-        CHECK(now_cls->warmed_as(slot_path(contracts.ro, 9), 0));
+        CHECK((now_cls->warmed_as(slot_path(contracts.ro, 9), 0) || now_cls->warmed_as(slot_path(contracts.ro, 9), 2)));
         CHECK(late_cls->warmed_as(slot_path(contracts_late.ro, 9), 2));
         CHECK_FALSE(late_cls->warmed_as(slot_path(contracts_late.ro, 9), 0));
         // The async arm: the reply returns before the commit, so the commit thread drains the read-only queue.

@@ -221,6 +221,28 @@ class WarmQueue {
         cv_.notify_all();
     }
 
+    //! Ends every drain for good, after the path in hand; the paths left are not warmed (the caller's prefetch warms them).
+    void stop() {
+        stop_.store(true, std::memory_order_relaxed);
+        wake();
+    }
+
+    //! Clears stop(): a later drain takes the paths the stopped ones left.
+    void reopen() { stop_.store(false, std::memory_order_relaxed); }
+    //! Paths queued now; after every drain has returned, the ones nobody warmed.
+    size_t queued() const {
+        std::lock_guard lk{mu_};
+        return q_.size();
+    }
+    //! After every drain has returned: records the paths still queued (not warmed) for was_left(). Returns their count.
+    size_t freeze_left() {
+        std::lock_guard lk{mu_};
+        for (const PathJob& j : q_) left_.insert(j);
+        return q_.size();
+    }
+    //! `j` was queued but not warmed (freeze_left()).
+    bool was_left(const PathJob& j) const { return left_.size() != 0 && left_.contains(j); }
+
     //! --warm-yield: while on, no drain takes another path. take() says there is nothing more (a worker returns, and the join
     //! before the prefetch finishes after the path in hand), and drain() puts back the rest of the chunk it holds. Clearing it
     //! leaves the paths nobody warmed for a later drain. Nothing waits on the switch.
@@ -323,7 +345,7 @@ class WarmQueue {
     }
 
     //! Takes and warms until take() says there is nothing more; `warm(job)` returns the positions it read. The paths
-    //! of a chunk that a cancel interrupts are dropped. Returns the sum of what `warm` returned. `times` (optional)
+    //! of a chunk that a cancel or stop() interrupts go back to the queue. Returns the sum of what `warm` returned. `times` (optional)
     //! gets the time inside each call. `klass` (optional, --log-detail §1.7.1) meters each chunk as one warming task:
     //! its own faults and off-CPU time, one sample pair per chunk. A throw from `warm` leaves the rest of its chunk
     //! unwarmed and goes to the caller (the place it held is given back).
@@ -347,7 +369,10 @@ class WarmQueue {
             // sampled when the caller gave no class).
             const TaskMeter tm{klass};
             for (size_t i = 0; i < chunk.size(); ++i) {
-                if (cancelled()) return n;
+                if (cancelled()) {
+                    defer(chunk, i);  // queued again: after the drains, the queue holds exactly the paths not warmed
+                    return n;
+                }
                 if (yield_.load(std::memory_order_relaxed)) {
                     // --warm-yield: the path in hand is done; the rest goes back for a later drain.
                     defer(chunk, i);
@@ -388,7 +413,9 @@ class WarmQueue {
     }
 
   private:
-    bool cancelled() const noexcept { return cancel_ != nullptr && cancel_->load(std::memory_order_relaxed); }
+    bool cancelled() const noexcept {
+        return stop_.load(std::memory_order_relaxed) || (cancel_ != nullptr && cancel_->load(std::memory_order_relaxed));
+    }
 
     static uint32_t saturate_count(size_t n) noexcept {
         return static_cast<uint32_t>(std::min<size_t>(n, UINT32_MAX));
@@ -421,6 +448,8 @@ class WarmQueue {
     unsigned waiting_{0};
     unsigned active_{0};  //!< threads that hold a chunk (counted only while a width is on)
     size_t taken_{0};
+    std::atomic<bool> stop_{false};  //!< stop()
+    JobSet left_;                     //!< freeze_left()
     //! --warm-yield, all relaxed: the switch, when it went on, the drains' time in its way, the paths it left, the paths
     //! warmed after it went on.
     std::atomic<bool> yield_{false};

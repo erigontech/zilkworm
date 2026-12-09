@@ -864,6 +864,8 @@ struct Probe {
     std::array<std::atomic<int>, kMax> warm{}, warm_done{};  //!< --chain-warm: warm-only runs begun / ended per index
     std::atomic<uint64_t> warm_late{0};      //!< warm hook calls after execute() returned
     std::atomic<int> warm_delay_us{0};       //!< each warm-only run waits this long before it runs
+    std::atomic<int> path_delay_us{0};       //!< each warm-queue path waits this long before it is warmed
+    std::atomic<uint64_t> late_drained{0};   //!< paths warmed after the reply (--root-writes-only late_work, class 2)
     std::function<void(size_t)> on_warm_done;  //!< called after each warm-only run, on its thread
     std::mutex mu;
     std::set<std::string> cold;
@@ -954,6 +956,9 @@ struct RigOptions {
     uint32_t respec_claim_grace_us{0};  //!< Config::respec_claim_grace_us (0: the pass takes a queued job at once)
     bool witness{true};
     bool ancestor_cache{true};
+    unsigned prefetch_threads{4};    //!< Config::prefetch_threads
+    bool rwo{false};                 //!< Config::root_writes_only (with witness_defer)
+    bool skip_warmed{false};         //!< Config::prefetch_skip_warmed
     bool read_probe{false};  //!< TestHooks::spec_read_probe_for_test is set (to Probe::read)
     uint32_t max_readers{0}; //!< the database's reader table (0: the default)
     bool race_serial{false};         //!< Config::spec_race_serial
@@ -997,7 +1002,10 @@ struct Rig {
         pc.emit_witness = o.witness;
         pc.keep_witness = 0;
         pc.async_commit = false;
-        pc.prefetch_threads = 4;
+        pc.prefetch_threads = o.prefetch_threads;
+        pc.witness_defer = o.rwo;
+        pc.root_writes_only = o.rwo;
+        pc.prefetch_skip_warmed = o.skip_warmed;
         pc.prewarm_threads = o.workers;
         pc.reuse_mode = static_cast<uint8_t>(o.reuse);
         pc.spec_race = o.race;
@@ -1035,6 +1043,12 @@ struct Rig {
         pc.test_hooks = &hooks;
         hooks.spec_run_probe_for_test = [p = probe](size_t i) { p->ran(i); };
         hooks.chain_warm_probe_for_test = [p = probe](size_t i, bool done) { p->warmed(i, done); };
+        hooks.warm_probe_for_test = [p = probe](const auto&) {
+            if (const int d = p->path_delay_us.load(); d > 0) std::this_thread::sleep_for(microseconds{d});
+        };
+        hooks.warm_class_probe_for_test = [p = probe](const auto&, uint8_t klass) {
+            if (klass == 2) p->late_drained.fetch_add(1);
+        };
         if (o.read_probe) {
             hooks.spec_read_probe_for_test = [p = probe](unsigned kind, const evmc::address& a, const evmc::bytes32& k) {
                 p->read(kind, a, k);
@@ -3434,4 +3448,129 @@ TEST_CASE("BlockPipeline: --chain-warm: a block answered INVALID with warm-only 
     CHECK(outs[0].us.chain_warm_txs <= 7);
     std::this_thread::sleep_for(milliseconds{50});
     CHECK(rig.probe->warm_late.load() == 0);
+}
+
+TEST_CASE("BlockPipeline: --chain-warm: the join stops the drains, so pf_join waits for no queued path past the one in hand, "
+          "and the block is the same",
+          "[node][spec][pipeline][warm][cancel]") {
+    // Two workers: one runs X's eight transfers (seven warm jobs), the other A's one, then the warm jobs, then drains. Every
+    // queued path takes kSlowUs, so a whole drain outlasts the serial pass. "cut" has a prefetch to warm what the drains
+    // leave; "full" has none (prefetch_threads 1), so its drains finish inside pf_join.
+    constexpr int kSlowUs = 5'000;
+    Rigs rigs;
+    RigOptions o;
+    o.workers = 2;
+    o.reuse = 0;
+    o.ancestor_cache = false;
+    o.chain_warm = true;
+    rigs.add("cw_cut", o);
+    o.prefetch_threads = 1;
+    rigs.add("cw_full", o);
+    const evmc::address X = acct(1300), A = acct(1301);
+    rigs.universe = {X, A};
+    rigs.fund({X, A});
+    uint64_t nonce = 0;
+    uint64_t cut_cw = 0, full_cw = 0, cut_left = 0;
+    for (uint64_t blk = 0; blk < 3; ++blk) {
+        std::vector<silkworm::Transaction> txs;
+        for (uint64_t k = 0; k < 8; ++k) {
+            rigs.universe.push_back(acct(9950 + 10 * blk + k));
+            txs.push_back(make_tx(X, nonce++, rigs.universe.back(), 1, 60'000));
+        }
+        rigs.universe.push_back(acct(9990 + blk));
+        txs.push_back(make_tx(A, blk, rigs.universe.back()));
+        for (auto& r : rigs.rigs) r->probe->path_delay_us.store(kSlowUs);
+        const auto outs = rigs.run_valid({}, txs);  // same root, witness and state on both
+        const auto& cut = outs[0];
+        const auto& full = outs[1];
+        INFO("block " << rigs.number << ": cut pf_join " << cut.us.pf_join << " cw " << cut.us.pf_join_warm << " done "
+                      << cut.us.warm_done << "/" << cut.us.warm_distinct << "; full pf_join " << full.us.pf_join << " cw "
+                      << full.us.pf_join_warm << " done " << full.us.warm_done << "/" << full.us.warm_distinct);
+        CHECK(cut.us.warm_distinct == full.us.warm_distinct);
+        CHECK(full.us.warm_done == full.us.warm_distinct);  // no prefetch: nothing is cut
+        CHECK(cut.us.pf_join_warm <= kSlowUs + 20'000);  // the path in hand, never the queue
+        cut_cw += cut.us.pf_join_warm;
+        full_cw += full.us.pf_join_warm;
+        cut_left += cut.us.warm_distinct - cut.us.warm_done;
+    }
+    for (auto& r : rigs.rigs) r->probe->path_delay_us.store(0);
+    INFO("pf_join_warm summed: cut " << cut_cw << " us, full " << full_cw << " us; paths cut " << cut_left);
+    CHECK(cut_left > 0);
+    CHECK(cut_cw * 4 < full_cw);
+}
+
+TEST_CASE("BlockPipeline: --chain-warm with --root-writes-only and --prefetch-skip-warmed: the prefetch skips what the cut "
+          "drains warmed, and the read-only paths they left are warmed after the reply",
+          "[node][spec][pipeline][warm][cancel][prefetch-skip]") {
+    // X calls a contract on slot 50, set beforehand: each call reads the contract's account and the slot and writes neither
+    // (the read-only class), and X's own account (written). Every queued path takes kSlowUs, so the join cuts the drains.
+    constexpr int kSlowUs = 5'000;
+    Rigs rigs;
+    RigOptions o;
+    o.workers = 2;
+    o.reuse = 0;
+    o.ancestor_cache = false;
+    o.rwo = true;
+    o.skip_warmed = true;
+    rigs.add("cwr_off", o);
+    o.chain_warm = true;
+    Rig& cw = rigs.add("cwr_cut", o);
+    const evmc::address X = acct(1400), A = acct(1401);
+    const evmc::address contract = silkworm::create_address(X, 0);
+    rigs.universe = {X, A, contract};
+    rigs.fund({X, A});
+    auto run_all = [&](const std::vector<silkworm::Transaction>& txs, const std::vector<uint64_t>& used) {
+        const auto parent = rigs.rigs[0]->header(rigs.number);
+        const auto probe = rigs.rigs[0]->run(make_block_using(parent, txs, used, evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        const auto block = make_block_using(parent, txs, used, probe.state_root);
+        cw.probe->late_drained.store(0);
+        std::vector<BlockPipeline::Outcome> outs;
+        for (auto& r : rigs.rigs) outs.push_back(r->run(block));
+        ++rigs.number;
+        for (size_t k = 0; k < outs.size(); ++k) {
+            INFO("rig " << k << ", block " << rigs.number);
+            REQUIRE(outs[k].status == Status::kValid);
+            CHECK(outs[k].state_root == outs[0].state_root);
+            CHECK(outs[k].witness_bytes == outs[0].witness_bytes);
+            CHECK(rigs.rigs[k]->witness(rigs.number) == rigs.rigs[0]->witness(rigs.number));
+            CHECK(rigs.rigs[k]->state(rigs.universe) == rigs.rigs[0]->state(rigs.universe));
+            CHECK(outs[k].us.rwo_root_bad == 0);
+        }
+        return outs;
+    };
+    uint64_t nonce = 0;
+    (void)run_all({create_tx(X, nonce)}, {kCreateGas});
+    ++nonce;
+    (void)run_all({call_tx(X, nonce, contract, 50)}, {kSetGas});
+    ++nonce;
+    uint64_t left = 0, skipped = 0, late = 0, ro_keys = 0;
+    for (uint64_t blk = 0; blk < 3; ++blk) {
+        std::vector<silkworm::Transaction> txs;
+        std::vector<uint64_t> used;
+        for (int k = 0; k < 8; ++k) {
+            txs.push_back(call_tx(X, nonce++, contract, 50));
+            used.push_back(kRepeatGas);
+        }
+        rigs.universe.push_back(acct(9970 + blk));
+        txs.push_back(make_tx(A, blk, rigs.universe.back()));
+        used.push_back(21'000);
+        for (auto& r : rigs.rigs) r->probe->path_delay_us.store(kSlowUs);
+        const auto outs = run_all(txs, used);
+        const auto& c = outs[1];
+        INFO("block " << rigs.number << ": done " << c.us.warm_done << "/" << c.us.warm_distinct << " (ro " << c.us.warm_ro_keys
+                      << ") pf_skip " << c.us.pf_skip << " late " << cw.probe->late_drained.load() << " warm_late_keys "
+                      << c.us.warm_late_keys);
+        left += c.us.warm_distinct - c.us.warm_done;
+        skipped += c.us.pf_skip;
+        late += cw.probe->late_drained.load();
+        ro_keys += c.us.warm_ro_keys;
+        CHECK(cw.probe->late_drained.load() <= c.us.warm_distinct - c.us.warm_done);  // only paths the cut left
+    }
+    for (auto& r : rigs.rigs) r->probe->path_delay_us.store(0);
+    INFO("left " << left << ", pf_skip " << skipped << ", late " << late << ", ro keys " << ro_keys);
+    CHECK(ro_keys > 0);
+    CHECK(left > 0);
+    CHECK(skipped > 0);  // a cut drain no longer turns the skip off
+    CHECK(late > 0);     // the read-only paths the cut left were warmed before the after-reply check
 }

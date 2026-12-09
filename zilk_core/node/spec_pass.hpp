@@ -319,9 +319,23 @@ struct SpecPass {
 
     //! Joins the workers' launcher when it is still running: the fold does this before its own prefetch;
     //! the dtor does it on every other way out, after telling the workers to stop.
-    void join_launcher() {
+    //! `rwo`: the block is --root-writes-only, so the fold reads no read-only path: a now-mode read-only drain is cut too.
+    void join_launcher(bool rwo = false) {
+        if (cfg.log_detail && chain_warm_stop.load(std::memory_order_relaxed) == 0) {
+            join_stop_ns.store(clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+        }
         chain_warm_stop.store(1, std::memory_order_relaxed);  // a warm-only run is moot past the serial pass
+        const bool cut = drains_stop_at_join();
+        if (cut) warm_queue->stop();
+        if (shared_warm && !late_class && (cut || rwo)) warm_late->stop();  // late: drained after the reply anyway
         if (prewarm_launcher->joinable()) prewarm_launcher->join();
+    }
+
+    //! --chain-warm: the join stops the drains; the prefetch warms the paths they left (--root-writes-only: the read-only
+    //! ones in late_work). No prefetch: they finish. Not every block: cutting the written class is --warm-yield, which
+    //! lost on both nodes (they are the fold's paths).
+    bool drains_stop_at_join() const noexcept {
+        return shared_warm && !chain_warm_jobs.empty() && cfg.prefetch_threads > 1;
     }
 
     //! The re-speculation's plan and its threads (respec.hpp): execute() calls this where the serial pass is
@@ -435,6 +449,8 @@ struct SpecPass {
     std::atomic<size_t> chain_warm_next{0};
     std::atomic<uint8_t> chain_warm_stop{0};
     std::atomic<uint64_t> chain_warm_runs{0}, chain_warm_reads{0}, chain_warm_ns{0};
+    //! --log-detail: the join's stop, and the last end of a worker's chain_warm + drain (clock ns); pf_join_warm.
+    std::atomic<int64_t> join_stop_ns{0}, warm_end_ns{0};
     bool settled_{false};  //!< both joins done before a hand-over: the destructor has nothing to do (see settle)
 
     // The pass's own code (spec_pass.cpp): the workers, the warming, the re-speculation's threads.

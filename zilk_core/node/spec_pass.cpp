@@ -192,8 +192,8 @@ void SpecPass::worker(unsigned t) {
     const BlockPipeline::TestHooks* const th = cfg.test_hooks;  // read once: the probes below are per transaction and per read
     prefetch::WarmSlot& wslot = warm_slots[t];
     SpecSlot& sslot = spec_slots[t];
-    // A done worker's warming: the written keys' paths, then (now) the read-only ones. Before chain_warm, so a
-    // postponed drain cannot land inside the prefetch's join; late leaves the read-only queue for after the reply.
+    // A done worker's warming: the written keys' paths, then (now) the read-only ones; late leaves the read-only queue
+    // for after the reply.
     auto drain_warm = [&](const HostDb::Txn& txn) {
         const auto on = warm_on(txn);
         auto classed = [on, th](uint8_t klass) {
@@ -216,24 +216,25 @@ void SpecPass::worker(unsigned t) {
         warm_ro_done.fetch_add(wslot.warm.jobs - jobs0);
         warm_ro_mf.fetch_add(static_cast<uint32_t>(thread_major_faults() - mf0));
     };
+    auto note_warm_end = [this] {
+        if (!cfg.log_detail) return;
+        const int64_t now = clock::now().time_since_epoch().count();
+        for (int64_t e = warm_end_ns.load(std::memory_order_relaxed);
+             e < now && !warm_end_ns.compare_exchange_weak(e, now, std::memory_order_relaxed);) {
+        }
+    };
     // Whether this task runs transactions: the first `claimers` do; the rest only warm.
     const bool runs = t < claimers;
     if (!runs) {
         // Nothing to run (a worker given no transaction, or a task with no chains left to claim). --chain-warm's jobs
-        // run first: the launcher's join stops them, and behind the blocking drain they would never start. Without
-        // them the drain goes first, so a drain this worker postpones cannot land inside the prefetch's join.
+        // run first: behind the blocking drain they would never start.
         if (!shared_warm && chain_warm_jobs.empty()) return;
         try {
             auto rt = overlay ? db.begin_read_overlay() : db.begin_read();
             if (!rt) return;
-            if (chain_warm_jobs.empty()) {
-                if (shared_warm) drain_warm(*rt);
-                chain_warm(*rt);
-            } else {
-                chain_warm(*rt);
-                // A drain the join's stop postponed would run inside pf_join; the prefetch warms the rest.
-                if (shared_warm && !chain_warm_stop.load(std::memory_order_relaxed)) drain_warm(*rt);
-            }
+            chain_warm(*rt);                    // the join stops it
+            if (shared_warm) drain_warm(*rt);  // the join stops it too (drains_stop_at_join)
+            note_warm_end();
         } catch (...) {
             // Speculation only; nothing to recover.
         }
@@ -666,14 +667,9 @@ void SpecPass::worker(unsigned t) {
             publish_new();
             publish_written();
             publishing.fire();
-            if (chain_warm_jobs.empty()) {
-                drain_warm(*rt);  // before chain_warm: what the prefetch's join waits for is the warming
-                chain_warm(*rt);
-            } else {
-                chain_warm(*rt);  // while the serial pass runs: the launcher's join stops it
-                // A drain the join's stop postponed would run inside pf_join; the prefetch warms the rest.
-                if (!chain_warm_stop.load(std::memory_order_relaxed)) drain_warm(*rt);
-            }
+            chain_warm(*rt);  // while the serial pass runs: the join stops it
+            drain_warm(*rt);  // the join stops it too (drains_stop_at_join)
+            note_warm_end();
         } catch (...) {
             // Speculation only; nothing to recover.
         }
