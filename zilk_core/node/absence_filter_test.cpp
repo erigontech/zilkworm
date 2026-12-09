@@ -613,12 +613,13 @@ TEST_CASE("absent filter: a build killed at any cursor resumes from its partial 
     TempDir dir;
     const auto file = dir.path / "store.absent";
     bool finished = false;
-    for (unsigned k = 1; !finished && k < 40; ++k) {
+    for (unsigned k = 1; !finished && k < 60; ++k) {
         INFO("steps " << k);
         AbsenceFilter g{AbsenceFilter::Mode::kOn};
         fx.db->set_absent_filter(nullptr);
         REQUIRE(g.begin_build(*fx.db));
-        for (unsigned i = 0; i < k && !g.scan_done(); ++i) REQUIRE(g.build_step(*fx.db, 2) != AbsenceFilter::kStepError);
+        // 5 rows a step: each block adds 3 rows, so step k's cursor moves on; 3-slot accounts put it mid-account too
+        for (unsigned i = 0; i < k && !g.scan_done(); ++i) REQUIRE(g.build_step(*fx.db, 5) != AbsenceFilter::kStepError);
         finished = g.scan_done();
         const uint64_t h = fx.head();
         REQUIRE(g.save(file, h, fx.hash_at(h)));
