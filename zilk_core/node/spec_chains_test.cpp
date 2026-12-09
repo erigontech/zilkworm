@@ -948,6 +948,9 @@ struct RigOptions {
     bool respec_late_sweep{false};     //!< Config::respec_late_sweep (the race's plan kept going beside the pass)
     bool respec_late_sweep_random{false};  //!< Config::respec_late_sweep_random (each block draws on/off)
     BlockPipeline::Config::RespecPlan respec_plan{BlockPipeline::Config::RespecPlan::kEngine};  //!< Config::respec_plan
+    uint8_t respec_rounds{0};           //!< Config::respec_rounds (0: the default 2)
+    bool map3_async{false};             //!< Config::map3_async (needs 3 rounds)
+    bool fed_defer{false};              //!< Config::fed_defer (needs 3 rounds)
     uint32_t respec_claim_grace_us{0};  //!< Config::respec_claim_grace_us (0: the pass takes a queued job at once)
     bool witness{true};
     bool ancestor_cache{true};
@@ -1011,6 +1014,9 @@ struct Rig {
         pc.respec_late_sweep = o.respec_late_sweep;
         pc.respec_late_sweep_random = o.respec_late_sweep_random;
         pc.respec_plan = o.respec_plan;
+        if (o.respec_rounds != 0) pc.respec_rounds = o.respec_rounds;
+        pc.map3_async = o.map3_async;
+        pc.fed_defer = o.fed_defer;
         pc.respec_claim_grace_us = o.respec_claim_grace_us;
         pc.spec_race_serial = o.race_serial;
         pc.spec_race_serial_random = o.race_serial_random;
@@ -2497,7 +2503,8 @@ TEST_CASE("BlockPipeline: --respec-plan worker: the plan's sweep runs on a re-sp
     // captures publish in a different order in every rig). In worker mode the plan's table set-up stays on the
     // engine thread (map_us, what the serial pass reads), the sweep runs on a re-speculation worker (mapw_us) and
     // the jobs enter the queue as it makes them; every capture is checked before it is used, so root, witness,
-    // header, BAL and post-state must be the plain rig's in every mode.
+    // header, BAL and post-state must be the plain rig's in every mode. The third round's two pool branches
+    // (--map3-async's fill after the worker's sweep, --fed-defer's reader) run in worker mode too.
     using P = BlockPipeline::Config::RespecPlan;
     Rigs rigs;
     rigs.add("plain", {.workers = 4, .reuse = 0});
@@ -2509,10 +2516,18 @@ TEST_CASE("BlockPipeline: --respec-plan worker: the plan's sweep runs on a re-sp
     worker_race.exec_start_cap_us = 2000;
     RigOptions rnd = worker;
     rnd.respec_plan = P::kRandom;
+    RigOptions worker_r3_map3 = worker;
+    worker_r3_map3.respec_rounds = 3;
+    worker_r3_map3.map3_async = true;
+    RigOptions worker_r3_fed = worker;
+    worker_r3_fed.respec_rounds = 3;
+    worker_r3_fed.fed_defer = true;
     rigs.add("engine", engine);
     rigs.add("worker", worker);
     rigs.add("worker_race", worker_race);
     rigs.add("random", rnd);
+    rigs.add("worker_r3_map3", worker_r3_map3);
+    rigs.add("worker_r3_fed", worker_r3_fed);
     for (size_t k = 0; k < rigs.rigs.size(); ++k) {
         auto draws = std::make_shared<std::atomic<uint64_t>>(k << 40);
         rigs.rigs[k]->hooks.spec_run_probe_for_test = [p = rigs.rigs[k]->probe, draws](size_t i) {
@@ -2582,10 +2597,17 @@ TEST_CASE("BlockPipeline: --respec-plan worker: the plan's sweep runs on a re-sp
             CHECK(rigs.rigs[k]->witness(num) == rigs.rigs[1]->witness(num));
         }
         // The plan is off the engine thread: the engine-mode rig times the whole plan on the engine, the worker
-        // rigs only the set-up and time the sweep on a worker.
+        // rigs only the set-up and time the sweep on a worker; the worker sweep's job set is compared with the
+        // engine plan's where no pass runs beside it (reuse_test "--respec-plan worker: the sweep off the engine
+        // thread asks the order-aware query") -- here the pass races the sweep, so the sets may differ where
+        // the pass got to a transaction first.
         CHECK(outs[1].us.respec.mapw_us == 0);
         CHECK(outs[2].us.respec.mapw_us > 0);
         CHECK(outs[3].us.respec.mapw_us > 0);
+        CHECK(outs[5].us.respec.r3 == 1);
+        CHECK(outs[6].us.respec.r3 == 1);
+        CHECK(outs[5].us.respec.mapw_us > 0);
+        CHECK(outs[6].us.respec.mapw_us > 0);
         CHECK_FALSE(outs[1].respec_plan_arm.has_value());
         CHECK_FALSE(outs[2].respec_plan_arm.has_value());
         REQUIRE(outs[4].respec_plan_arm.has_value());

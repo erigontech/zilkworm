@@ -3679,6 +3679,52 @@ TEST_CASE("Respec: a first capture that publishes after the plan still gets a ro
     missed();
 }
 
+TEST_CASE("Respec --respec-plan worker: the sweep off the engine thread asks the order-aware query, so a later "
+          "transaction the pass already did does not make the earlier ones conflicts",
+          "[execution][respec][prediction]") {
+    // --respec-plan worker: the plan's sweep runs beside the serial pass, which can have superseded a LATER
+    // transaction's versions in the map before the sweep reaches the earlier ones. The worker sweep asks the
+    // late sweep's order-aware query (predict_at: the state before the transaction), so the later versions are
+    // invisible to it -- the earlier transactions are predicted exactly as the engine-mode plan predicts them,
+    // and only the transaction the pass already did is left out (a run of it would not be used). A forward query
+    // would read the map's final state and call the first transaction a conflict too: one false prediction and
+    // a wasted job.
+    const address hot = addr_of(200);
+    const Scenario sc = token_block(3, {hot});
+    const MemBackend backend{sc.parent};
+    const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
+    Run plain = run_block(backend, make_block(sc, Seal{}), *rules, nullptr);
+    REQUIRE(ran_every_transaction(plain.err));
+    const Block block = make_block(sc, seal_of(plain.receipts));
+    const Captures captured = speculate(backend, sc, block, *rules);
+    for (size_t i = 0; i < captured.size(); ++i) REQUIRE(captured[i].has_value());
+
+    std::vector<uint32_t> engine_jobs;
+    {
+        const auto table = table_of(captured, Mode::kApply);
+        silkworm::RespecRun run{*table, block};  // the engine's plan, before the pass starts
+        run.plan();
+        CHECK(run.predicted() == 2);  // transactions 1 and 2
+        CHECK(run.queued() == 2);
+        engine_jobs = run.jobs();
+    }
+    const auto table = table_of(captured, Mode::kApply);
+    silkworm::RespecRun run{*table, block, /*round3=*/false, /*late=*/false, /*map3_async=*/false,
+                             /*fed_defer=*/false, /*plan_worker=*/true};
+    run.plan_setup();
+    // The serial pass got to transaction 2 before the sweep started: it said what that transaction did.
+    {
+        silkworm::TxCapture real = *table->ready(2);
+        table->on_executed(2, real);
+    }
+    const std::atomic<bool> cancel{false};
+    run.plan_sweep(cancel);
+    CHECK(run.predicted() == 1);  // transaction 1, as the engine's plan has it; 2 is the pass's now
+    CHECK(run.jobs() == std::vector<uint32_t>{1});
+    CHECK(std::vector<uint32_t>(engine_jobs.begin(), engine_jobs.end() - 1) == run.jobs());
+    run.finish();
+}
+
 TEST_CASE("Respec --respec-job-gas used: the late sweep queues a heavy-declared revisit on the gas its capture used",
           "[execution][respec][directed][jobgas]") {
     // The plan has no capture for transaction 1 (it declares 3.5 M and uses a transfer's gas), so only the late sweep's own

@@ -1111,11 +1111,14 @@ class RespecRun {
     //! --map3-async: the second map, filled here on a thread of the rounds' pool, in the order the sweep met the
     //! transactions -- the order, base and marking it gets when the sweep fills it. The map is a help: whatever a
     //! capture says, the third round's checks judge it. A fill that could not be made leaves the map as it stands and
-    //! still says it is ready (nothing may wait for a fill that will not come).
-    void map3_fill() noexcept {
+    //! still says it is ready (nothing may wait for a fill that will not come). `cancel` (the block is over): stop at
+    //! the next 8-entry mark -- the checks judge what the half-filled map says.
+    void map3_fill(const std::atomic<bool>* cancel = nullptr) noexcept {
         if (!map3_async_) return;
         try {
-            for (const FillEntry& e : fill_) {
+            for (size_t k = 0; k < fill_.size(); ++k) {
+                if (cancel != nullptr && (k & 7u) == 0 && cancel->load(std::memory_order_relaxed)) break;
+                const FillEntry& e = fill_[k];
                 if (late_sweep_) {
                     map3_.add_lk(e.tx, *e.cap, e.conflict);
                 } else {
@@ -1157,10 +1160,10 @@ class RespecRun {
     //! threads go on reading after it: predict_add answers and fills as one, add_lk for the second map. One
     //! transaction at a time, in order, as the plan always swept; a capture that never came is passed by,
     //! as it always was -- the late sweep's to revisit when it comes. `cancel` (--respec-plan worker, the block
-    //! over): stop at the next 64-transaction mark -- nobody runs what it would queue.
+    //! over): stop at the next 8-transaction mark -- nobody runs what it would queue.
     void sweep_from(const std::atomic<bool>* cancel = nullptr) {
         for (; cursor_ < n_; ++cursor_) {
-            if (cancel != nullptr && (cursor_ & 63u) == 0 && cancel->load(std::memory_order_relaxed)) break;
+            if (cancel != nullptr && (cursor_ & 7u) == 0 && cancel->load(std::memory_order_relaxed)) break;
             const TxCapture* cap = table_.ready(cursor_);
             if (cap == nullptr) {
                 if (late_sweep_) late_revisit_.push_back(static_cast<uint32_t>(cursor_));
@@ -1169,7 +1172,12 @@ class RespecRun {
             const auto tx = static_cast<uint32_t>(cursor_);
             VersionMap::Prediction p;
             if (late_sweep_) {
-                p = map_.predict_add(tx, *cap, block_.transactions[cursor_], table_.per_field);
+                // --respec-plan worker: the serial pass and the rounds' threads change the map while this sweeps, so
+                // the order-aware query (the late sweep's) is the one to ask: the state before the transaction, with
+                // what the pass already said of a later one left standing. A forward query would see that later
+                // transaction's versions as conflicts and name writers that were never queued.
+                p = plan_worker_ ? map_.predict_insert(tx, *cap, block_.transactions[cursor_], table_.per_field)
+                                  : map_.predict_add(tx, *cap, block_.transactions[cursor_], table_.per_field);
             } else {
                 p = map_.predict(tx, *cap, block_.transactions[cursor_], table_.per_field);
             }
