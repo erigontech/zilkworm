@@ -64,7 +64,8 @@ class CritReadGate {
 
     //! One database call or warm walk. The constructor may wait (a background unit while the
     //! critical readers are inside a call and `width` units are out); the destructor gives
-    //! the place back. Inert with the gate off.
+    //! the place back. Inert with the gate off; a unit inside another unit of the same thread
+    //! rides the outer place (no second wait).
     class ReadScope {
       public:
         ReadScope() noexcept {}
@@ -80,6 +81,14 @@ class CritReadGate {
             if (n == 0 || role == Role::kNone) return;
             gate_ = g;
             if (role == Role::kBackground || t_background) {
+                // A unit inside another unit of this thread (a read inside a warm walk) rides the
+                // outer place: taking a second one would hold the outer unit against itself.
+                if (t_depth != 0) {
+                    ++t_depth;
+                    nested_ = true;
+                    return;
+                }
+                ++t_depth;
                 g->enter_background_(n);
                 counted_ = true;
                 return;
@@ -90,7 +99,12 @@ class CritReadGate {
         }
         void release_() noexcept {
             if (gate_ == nullptr) return;
+            if (nested_) {
+                --t_depth;
+                return;
+            }
             if (counted_) {
+                --t_depth;
                 gate_->leave_background_();
             } else if (critical_ && gate_->critical_.fetch_sub(1, std::memory_order_relaxed) == 1) {
                 gate_->wake_all_();
@@ -99,6 +113,7 @@ class CritReadGate {
         CritReadGate* gate_{nullptr};
         bool counted_{false};
         bool critical_{false};
+        bool nested_{false};
     };
 
     //! A thread that runs background reads even where its backend is critical (a scout run).
@@ -173,6 +188,7 @@ class CritReadGate {
     }
 
     inline static thread_local bool t_background{false};
+    inline static thread_local unsigned t_depth{0};  // background units this thread holds (nested ones ride along)
 
     std::atomic<unsigned> width_;
     std::atomic<unsigned> critical_{0};
