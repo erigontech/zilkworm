@@ -331,7 +331,7 @@ function applyTheme(t){
 $("theme").onclick = () => { theme = THEMES[(THEMES.indexOf(theme)+1) % 3]; store.set("zdash.theme", theme); applyTheme(theme); };
 
 let PV = store.get("zdash.pview") === "ready" ? "ready" : "work";
-let D = null, SER = null, lastOk = 0, W = WLBL[store.get("zdash.pwin2")] ? store.get("zdash.pwin2") : "1h";
+let D = null, SER = null, COST = null, lastOk = 0, W = WLBL[store.get("zdash.pwin2")] ? store.get("zdash.pwin2") : "1h";
 const older = [], open = new Map();
 let nextBefore = null, serAt = 0;
 
@@ -503,10 +503,10 @@ const GLOSS = [
   ["jump", "The blocks passed over to return to the head."],
   ["settled", "The RangeVerified log was read on chain."],
   ["confirming", "Posted, log not read yet."]];
-const dl = rows => h("dl", null, rows.filter(Boolean).map(r => [h("dt", null, r[0]), h("dd", null, r[1])]));
+const dl = rows => h("dl", null, rows.filter(Boolean).flatMap(r => [h("dt", null, r[0]), h("dd", null, r[1])]));
 const gib = m => m == null ? null : fmt(m/1024, 0) + " GiB";
 function costPanel(){
-  const t = (SER || {}).totals, c = D.cost, hw = D.hardware, host = clear($("costBody")), sum = clear($("costSum"));
+  const t = (SER || {}).totals, c = COST, hw = D.hardware, host = clear($("costBody")), sum = clear($("costSum"));
   if (!t || !c){ $("cost").classList.add("hidden"); return; }
   $("cost").classList.remove("hidden");
   const per = (g, k) => g && g.n ? `${fmt(g[k], k === "per_mgas" ? 2 : 1)} s` : nostage, gp = t.gpu || {};
@@ -525,7 +525,7 @@ function costPanel(){
     money ? ["Settle cost per range", `${fmt(c.eth_per_range, 5)} ETH` + (c.usd_per_range != null ? ` · ${fmt(c.usd_per_range, 2)} USD` : "") + ` at ${c.gas_price_gwei} gwei`] : null,
     money ? ["Settle cost per day", `${fmt(c.eth_per_day, 3)} ETH` + (c.usd_per_day != null ? ` · ${fmt(c.usd_per_day, 0)} USD` : "")] : null,
     ["Contract deploys, last 24 h", nd ? `${int(nd)} deploy${nd === 1 ? "" : "s"}` + (dep.length ? `, ${int(dep.reduce((a, b) => a + b, 0))} gas` + (dep.length < nd ? ` (${dep.length} recorded)` : "") : ", deploy gas not recorded") : "none"]]),
-    money ? null : h("p", null, "No gas price is configured, so no money cost is shown."));
+    ...(money ? [] : [h("p", null, "No gas price is configured, so no money cost is shown.")]));
 }
 function proofSystems(){
   const ps = D.proof_systems, host = clear($("psysBody"));
@@ -562,7 +562,7 @@ function verifyIt(){
     h("p", null, "How each key is derived: ", v.derive_url ? ext(v.derive_url, "docs/rollup/security_sheet.md") : "docs/rollup/security_sheet.md"));
 }
 function panels(){ costPanel(); proofSystems(); verifyIt(); }
-clear($("glossBody")).append(...GLOSS.map(g => [h("dt", null, g[0]), h("dd", null, g[1])]));
+clear($("glossBody")).append(...GLOSS.flatMap(g => [h("dt", null, g[0]), h("dd", null, g[1])]));
 
 // ---------- incidents: the last day, collapsed
 const INC = {range_failed:"Range proof failed", block_failed:"Block proof failed", publics_mismatch:"Public values mismatch", settlement_mismatch:"Settlement mismatch",
@@ -752,7 +752,7 @@ async function tick(){
     const d = await r.json(); chrome(d);
     if (!d.source || !d.source.ok) throw new Error("tracker");
     D = d; lastOk = Date.now(); document.body.classList.remove("stale");
-    if (d.series){ SER = d.series; serAt = Date.now(); }
+    if (d.series){ SER = d.series; COST = d.cost; serAt = Date.now(); }
     if (!older.length) nextBefore = d.next_before;
     tiles(); pill(); incidents(); paint();
     if (d.series){ windowTiles(); charts(); costPanel(); }
