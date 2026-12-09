@@ -484,7 +484,7 @@ function panel(svg, data, opt){
   if (opt.clipEl) opt.clipEl.textContent = data.some(r => val(r) != null && val(r) > max) ? `· peaks above ${tickFmt(max)} are cut off (hover for the value)` : "";
   for (let i = n-1; i >= 0; i--){ const v = val(data[i]); if (v == null) continue;
     s("circle", {cx:x(i), cy:y(v), r:4, fill:css("--s1"), stroke:css("--surface"), "stroke-width":2}, svg);
-    if (!(opt.refs||[]).some(rf => rf.v != null && Math.abs(y(rf.v) - y(v)) < 12)){ const t = s("text", {x:L+pw+6, y:y(v)+3.5, fill:css("--ink"), "font-weight":600}, svg); t.textContent = opt.endFmt(v); }
+    if (!(opt.refs||[]).some(rf => rf.v != null && Math.abs(y(rf.v) - y(v)) < 12)){ const t = s("text", {x:L+pw+6, y:y(v)+3.5, fill:css("--ink"), "font-weight":600}, svg); t.textContent = opt.endFmt(opt.endVal ? (opt.endVal(data[i]) ?? v) : v); }  // endVal: the head label's own value
     break; }
   if (opt.showX && n > 1){
     const k = Math.max(2, Math.min(5, n, Math.floor(pw/120) + 1));
@@ -611,11 +611,9 @@ const mkey = items => h("div", {class:"mkey"}, ...items.map(([c, t, v]) => h("sp
 function render(){
   renderChrome();
   const st = S.status || {}, bad = S.bad || [], wn = S.wn, data = rows(); DATA = data;
-  const cur = data.length ? data.slice().reverse().find(r => r.follow && r.pay > 0) : null;  // headline: the latest block's own gas / time
-  clear($("heroV")).append(cur ? fmt(cur.gas * 1000 / cur.pay) : "–", h("small", null, "Mgas/s"));
+  clear($("heroV")).append(wn && wn.mgas_s != null ? fmt(wn.mgas_s) : "–", h("small", null, "Mgas/s"));
   const stl = (S.stalls || []).slice(-3).map(x => `${x[0]} +${x[1]} blocks (${Math.round(x[2] / 60)} min)`).join(", ");
-  $("heroS").textContent = (cur ? "latest block · its own gas / processing time" : "no steady blocks yet")
-    + (wn && wn.mgas_s != null ? ` · mean ${fmt(wn.mgas_s, 0)} Mgas/s over the last ${wn.n} steady blocks` : "")
+  $("heroS").textContent = (wn ? `average over the last ${wn.n} steady blocks` : "no steady blocks yet")
     + (S.warm_left ? ` · warming up: ${S.warm_left} blocks left, not counted` : "") + (stl ? ` · stalled at ${stl}` : "");
   clear($("miniGas")).append(wn ? fmt(wn.mgas_blk) : "–", h("small", null, "Mgas"));
   const live = data.filter(r => r.follow);
@@ -636,7 +634,7 @@ function render(){
     panel($("cPay"), data, {height:200, clipEl:$("clipNote"), gapLabels:true, max: pmax > p99*2.2 ? p99*1.6 : pmax*1.08, value:r => r.sync ? null : r.pay, area:true, endFmt:v => fmt(v) + " ms",
       refs: wn ? [{v:wn.p50, label:`p50 ${fmt(wn.p50)}`}, {v:wn.p95, label:`p95 ${fmt(wn.p95)}`}] : []});
     const rolls = data.map(r => r.roll).filter(v => v != null), r99 = q(rolls, 99) || 1, rmax = Math.max(1, ...rolls);
-    panel($("cMgas"), data, {height:150, max: rmax > r99*1.6 ? r99*1.25 : rmax*1.08, value:r => r.roll, area:true, endFmt:v => fmt(v, 0),
+    panel($("cMgas"), data, {height:150, max: rmax > r99*1.6 ? r99*1.25 : rmax*1.08, value:r => r.roll, area:true, endFmt:v => fmt(v, 0), endVal:r => r.pay > 0 ? r.gas * 1000 / r.pay : null,  // head label = the head block's own Mgas/s
       refs: wn && wn.mgas_s != null ? [{v:wn.mgas_s, label:`avg ${fmt(wn.mgas_s, 0)}`}] : []});
     // faults and disk reads: scale to p99 so one cold block does not flatten the rest
     const sc = vs => { const p = q(vs, 99) || 1, m = Math.max(1, ...vs); return m > p*1.6 ? p*1.25 : m*1.08; };
