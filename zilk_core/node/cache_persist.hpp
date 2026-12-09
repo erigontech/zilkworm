@@ -26,6 +26,7 @@
 #ifdef HOST_EXEC
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -391,10 +392,11 @@ inline Report dump(const prefetch::SharedNodeCache& cache, const std::filesystem
 
 //! Loads <dir>/shared-nodes-<head_number>.dat into `cache` if tagged with exactly this head. Entries go in through restore(), so
 //! the byte budget and eviction hold. Anything else (no file, another head, bad checksum, a damaged record part-way) leaves the cache
-//! as a cold start left it (empty, tagged with this head) and says why; other heads' dumps are deleted. Startup only.
+//! as a cold start left it (empty, tagged with this head) and says why; other heads' dumps are deleted unless `keep_others`
+//! (--warm-refill reads their positions, then deletes them). Startup only.
 inline Report load(prefetch::SharedNodeCache& cache, const std::filesystem::path& dir,
                    uint64_t head_number, const evmc::bytes32& head_hash,
-                   const evmc::bytes32& state_root) {
+                   const evmc::bytes32& state_root, bool keep_others = false) {
     const auto t0 = std::chrono::steady_clock::now();
     Report rep;
     rep.attempted = true;
@@ -406,7 +408,7 @@ inline Report load(prefetch::SharedNodeCache& cache, const std::filesystem::path
     const Fd fd{::open(file.c_str(), O_RDONLY | O_CLOEXEC)};
     if (fd.fd < 0) {
         rep.why = "no dump for head " + std::to_string(head_number) + " in " + dir.string();
-        remove_other_dumps(dir, file);
+        if (!keep_others) remove_other_dumps(dir, file);
         return rep;
     }
     uint8_t h[kHeaderSize];
@@ -546,6 +548,190 @@ inline Report load(prefetch::SharedNodeCache& cache, const std::filesystem::path
     rep.ms = static_cast<uint32_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
     return rep;
+}
+
+}  // namespace zilkworm::host::cache_persist
+
+// ---- a node dump's positions (--warm-refill): values skipped, every node re-read at the store's head ----
+namespace zilkworm::host::cache_persist {
+
+//! One encoded position (encode_mem_key: owner keccak ‖ packed path ‖ nibble count).
+struct NodeKeyRow {
+    std::array<uint8_t, kMemKeyMax> k{};
+    uint8_t len{0};
+    std::string_view key() const noexcept { return {reinterpret_cast<const char*>(k.data()), len}; }
+    evmc::bytes32 owner() const noexcept {
+        evmc::bytes32 o{};
+        std::memcpy(o.bytes, k.data(), 32);
+        return o;
+    }
+    uint8_t nibbles() const noexcept { return k[len - 1]; }
+    //! The nibble path into `out`; its length.
+    size_t path(uint8_t (&out)[64]) const noexcept {
+        const size_t n = nibbles();
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t b = k[32 + i / 2];
+            out[i] = (i % 2 == 0) ? static_cast<uint8_t>(b >> 4) : static_cast<uint8_t>(b & 0x0F);
+        }
+        return n;
+    }
+    //! A key encode_mem_key could have written.
+    static bool well_formed(const uint8_t* p, size_t len) noexcept {
+        if (len < 33 || len > kMemKeyMax) return false;
+        const size_t n = p[len - 1];
+        return n <= 64 && 32 + (n + 1) / 2 + 1 == len;
+    }
+};
+
+//! The newest node dump of a dir and its header. `ok` false: none, or not one this code wrote.
+struct NodeKeys {
+    bool ok{false};
+    std::filesystem::path file;
+    uint64_t head{0};
+    evmc::bytes32 head_hash{};
+    evmc::bytes32 state_root{};
+    uint64_t count{0};
+    uint64_t kept{0};
+    bool truncated{false};  //!< over max_rows: the deepest positions were left out
+    std::string why;
+};
+
+inline NodeKeys node_dump_header(const std::filesystem::path& dir) {
+    NodeKeys r;
+    std::error_code ec;
+    std::filesystem::directory_iterator it{dir, ec};
+    if (ec) {
+        r.why = "no dir";
+        return r;
+    }
+    uint64_t best = 0;
+    for (const auto& e : it) {
+        const std::string name = e.path().filename().string();
+        if (name.rfind("shared-nodes-", 0) != 0 || name.size() < 18 || name.compare(name.size() - 4, 4, ".dat") != 0) {
+            continue;
+        }
+        uint64_t h = 0;
+        bool digits = true;
+        for (size_t i = 13; i + 4 < name.size(); ++i) {
+            if (name[i] < '0' || name[i] > '9') digits = false;
+            else h = h * 10 + static_cast<uint64_t>(name[i] - '0');
+        }
+        if (digits && (r.file.empty() || h > best)) {
+            best = h;
+            r.file = e.path();
+        }
+    }
+    if (r.file.empty()) {
+        r.why = "no node dump";
+        return r;
+    }
+    const Fd fd{::open(r.file.c_str(), O_RDONLY | O_CLOEXEC)};
+    uint8_t h[kHeaderSize];
+    Header hdr{};
+    if (fd.fd < 0 || read_exact(fd.fd, h, kHeaderSize) != 0 || !decode_header(h, hdr)) {
+        r.why = "not a node dump this code wrote";
+        return r;
+    }
+    r.head = hdr.head_number;
+    r.head_hash = hdr.head_hash;
+    r.state_root = hdr.state_root;
+    r.count = hdr.count;
+    r.ok = true;
+    return r;
+}
+
+//! The newest node dump's positions, shallowest first, at most `max_rows` (past it the deepest are dropped). The whole file
+//! streams through a megabyte of buffer; a malformed record, the size or the checksum refuses it (rows cleared).
+inline NodeKeys read_node_keys(const std::filesystem::path& dir, std::vector<NodeKeyRow>& rows, size_t max_rows) {
+    rows.clear();
+    NodeKeys r = node_dump_header(dir);
+    if (!r.ok) return r;
+    r.ok = false;
+    const Fd fd{::open(r.file.c_str(), O_RDONLY | O_CLOEXEC)};
+    uint8_t h[kHeaderSize];
+    Header hdr{};
+    if (fd.fd < 0 || read_exact(fd.fd, h, kHeaderSize) != 0 || !decode_header(h, hdr)) {
+        r.why = "not a node dump this code wrote";
+        return r;
+    }
+    struct stat st{};
+    if (::fstat(fd.fd, &st) != 0 || static_cast<uint64_t>(st.st_size) != kHeaderSize + hdr.payload_bytes) {
+        r.why = "size";
+        return r;
+    }
+    // By depth: past the cap the deepest bucket gives up its newest row.
+    std::array<std::vector<NodeKeyRow>, 65> by_depth;
+    size_t total = 0, deepest = 64;
+    std::vector<uint8_t> buf(kIoBuffer);
+    size_t pos = 0, filled = 0;
+    uint64_t left = hdr.payload_bytes;
+    uint32_t crc = 0xFFFFFFFFu;
+    const auto want = [&](size_t n) -> const uint8_t* {
+        if (filled - pos < n) {
+            std::memmove(buf.data(), buf.data() + pos, filled - pos);
+            filled -= pos;
+            pos = 0;
+            const size_t got = static_cast<size_t>(std::min<uint64_t>(buf.size() - filled, left));
+            if (got > 0) {
+                if (read_exact(fd.fd, buf.data() + filled, got) != 0) return nullptr;
+                left -= got;
+                filled += got;
+            }
+            if (filled - pos < n) return nullptr;
+        }
+        const uint8_t* p = buf.data() + pos;
+        crc = crc32_update(crc, p, n);
+        pos += n;
+        return p;
+    };
+    try {
+        for (uint64_t i = 0; i < hdr.count; ++i) {
+            const uint8_t* p = want(2);
+            if (p == nullptr) break;
+            const size_t klen = get_le16(p);
+            if (klen > kMaxKeyLen || (p = want(klen + 32)) == nullptr || !NodeKeyRow::well_formed(p, klen)) {
+                r.why = "damaged";
+                return r;
+            }
+            NodeKeyRow row;
+            std::memcpy(row.k.data(), p, klen);
+            row.len = static_cast<uint8_t>(klen);
+            if ((p = want(2)) == nullptr) break;
+            const size_t rlen = get_le16(p);
+            if (rlen > kMaxRlpLen || want(rlen) == nullptr) {
+                r.why = "damaged";
+                return r;
+            }
+            const size_t d = row.nibbles();
+            if (d > deepest) continue;
+            by_depth[d].push_back(row);
+            ++total;
+            while (total > max_rows) {
+                auto& deep = by_depth[deepest];
+                if (!deep.empty()) {
+                    deep.pop_back();
+                    --total;
+                    r.truncated = true;
+                }
+                if (deep.empty()) {
+                    if (deepest == 0) break;
+                    --deepest;
+                }
+            }
+        }
+    } catch (...) {
+        r.why = "no memory";
+        return r;
+    }
+    if (left != 0 || pos != filled || (crc ^ 0xFFFFFFFFu) != hdr.payload_crc) {
+        r.why = "damaged";
+        return r;
+    }
+    rows.reserve(total);
+    for (auto& b : by_depth) rows.insert(rows.end(), b.begin(), b.end());
+    r.kept = rows.size();
+    r.ok = true;
+    return r;
 }
 
 }  // namespace zilkworm::host::cache_persist

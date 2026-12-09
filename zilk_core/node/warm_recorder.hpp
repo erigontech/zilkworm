@@ -81,13 +81,16 @@ struct WarmKeyHash {
     size_t operator()(const WarmKey& w) const noexcept { return static_cast<size_t>(w.fp()); }
 };
 
-//! A read as the hook sees it; size = code bytes (0 for acct/slot).
+//! A read as the hook sees it; size = code bytes (0 for acct/slot). w: the key was written (its trie
+//! path is refilled too); as a pending note, a write mark that adds no read.
 struct WarmNote {
     WarmKey key;
     uint32_t size{0};
+    uint8_t w{0};
 };
 
-//! <dir>/keys.wrec as dump() wrote it: rows in rank order (score desc) with their scores.
+//! <dir>/keys.wrec as dump() wrote it: rows in rank order (score desc) with their scores; version 1
+//! rows load with w = 0.
 //! `ok` false with a `why` when the file is missing or malformed, or was taken at a head
 //! ahead of `store_head` (an unwound store). `max_rows` bounds the read (the hottest prefix,
 //! `truncated` says so); the payload checksum is verified only when the whole file is read.
@@ -113,6 +116,7 @@ class WarmRecorder {
         std::string mem_root{"/"};           //!< read_mem_sample root (tests: a fake /sys + /proc)
         int engine_cpu{-1};                  //!< the CPU the threads leave to the engine
         bool page_rewarm{true};              //!< false with --warm-refill: the flat-cache refill replaces it
+        bool track_writes{false};            //!< --warm-refill: keep the w bit and dump version 2 (off: version 1)
     };
     //! est bytes of one acct/slot key in the page cache (a leaf page; interiors are shared).
     static constexpr uint64_t kKeyBytes = 4096;
@@ -163,6 +167,10 @@ class WarmRecorder {
     // The hook's side (warm_note / warm_miss below).
     void take(std::vector<WarmNote>&& v);
     void miss(const WarmKey& k) noexcept;
+    //! The block's written accounts and slots: their entries get the w bit (track_writes only).
+    void note_written(const BlockWriteSet& ws);
+    //! The map ranked as dump() writes it (score desc), at most max_rows: the refill's source after a wipe.
+    std::vector<std::pair<WarmNote, float>> ranked(size_t max_rows = SIZE_MAX);
     uint64_t gen() const noexcept { return gen_; }
 
     // Driven by the threads; public for tests.
@@ -181,6 +189,7 @@ class WarmRecorder {
     };
     Stats stats() const;
     double score_of(const WarmKey& k);  //!< test: decayed to the current height, 0 = absent
+    bool written_for_test(const WarmKey& k);
     size_t size() const;
     //! test: reads this thread's buffered notes into the recorder now.
     static void flush_this_thread();
@@ -190,6 +199,7 @@ class WarmRecorder {
         float score{0};
         uint32_t size{0};
         uint64_t last{0};
+        bool w{false};
     };
     void rec_loop_() noexcept;
     void warm_loop_() noexcept;
@@ -198,6 +208,7 @@ class WarmRecorder {
                (yield_ != nullptr && yield_->load(std::memory_order_relaxed));
     }
     double decayed_(const Ent& e, uint64_t h) const noexcept;
+    std::vector<std::pair<WarmNote, float>> ranked_(uint64_t h, size_t max_rows);
     void prune_(uint64_t h);
     bool warm_one_(const HostDb::Txn& t, const WarmKey& k) const noexcept;
     int64_t rank_of_(uint64_t fp) const noexcept;
