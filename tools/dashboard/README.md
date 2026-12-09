@@ -3,7 +3,7 @@
 Read-only dashboard for a zilkworm-node. It tails the node log and never contacts the node's RPC or engine ports.
 
 Shows:
-- throughput (Mgas/s), block time percentiles, block delay, gas and txs per block, per-stage timings, from the `"newPayload":"VALID"` JSON log lines The recent-blocks throughput graph plots the 20-block rolling mean; its head label is the head block's own gas / processing time.
+- throughput (Mgas/s), block time percentiles, block delay, gas and txs per block, per-stage timings, from the `"newPayload":"VALID"` JSON log lines Every graph's head label is its plotted value at the head (throughput: the 20-block rolling value); a reference label too close to it yields.
 - error detection (`INVALID`, root mismatch, crash lines seen live in the last 30 minutes)
 - a Logs tab (node log plus extra sources) with level filter, search and pause
 - storage: one stacked bar per filesystem: zilkworm's files (database vs exports) plus the filesystem's free space, so the bar total = zilkworm + free; labelled with the disk model (sysfs `/sys/block`, else the mount source and statvfs size). Path size = its contents (allocated bytes, walked on a thread every 2 min); disk fill only as an ≥80% alert. Units and containers feed the terminal view and node status, not web lists
