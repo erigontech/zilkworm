@@ -708,7 +708,7 @@ class Indexer:
             if ranges.dropped(a["settle_block"], a["settle_contract"], a["proven_at"], now, scanned):
                 self.incident(db, k, "settle_dropped", a["prover_id"], a["range_from"], a["range_to"],
                               f"transaction {a['tx_hash']} was reported mined" + (f" in L1 block {a['settle_block']}" if a["settle_block"] else "")
-                              + ", but no RangeVerified log for this range is on chain: " + ranges.DROPPED, now)
+                              + ", but no RangeVerified log for this range is on chain: " + ranges.DROPPED, a["proven_at"])
         self.resolve(db, """type='settle_dropped' AND EXISTS (SELECT 1 FROM settlement s WHERE s.anchor_number=incident.block_from-1
             AND s.terminal_number=incident.block_to AND s.status='confirmed')""", (), now)
 
