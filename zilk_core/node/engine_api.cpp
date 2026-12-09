@@ -31,6 +31,7 @@
 #include <zilk_core/core/trie/vector_root.hpp>
 #include <zilk_core/core/types/eip_7685_requests.hpp>
 #include <zilk_core/node/http_client.hpp>
+#include <zilk_core/node/cl_stamps.hpp>
 #include <zilk_core/node/jwt.hpp>
 #include <zilk_core/node/arm_draw.hpp>
 #include <zilk_core/node/np_scan.hpp>
@@ -1349,6 +1350,16 @@ void EngineApi::print_valid_line(const NoteJob& job) {
         job.t_payload_end - job.t_arrive).count();
     const auto parse_us = std::chrono::duration_cast<std::chrono::microseconds>(
         job.t_arrive - job.t_recv).count();
+    // The CL-side legs (cl_stamps.hpp). "total" ends where this line ends: the reply
+    // write is not yet done, so its leg is the previous request's "reply".
+    // t_pipe_in is the pipeline's entry only under --log-detail; without it the
+    // engine kept no stamp, so the leg is 0, not the decode.
+    const auto dispatch_us = job.detail
+                                  ? std::chrono::duration_cast<std::chrono::microseconds>(
+                                        job.t_pipe_in - job.t_arrive).count()
+                                  : 0;
+    const auto cl_total_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        (job.posted ? job.t_payload_end : std::chrono::steady_clock::now()) - job.t_first_byte).count();
     // The engine's own stretches around the pipeline, from points already in scope:
     // arrival to the pool's stamp (the decode, the engine lock, the head check), and
     // what is left of the payload once that and the pipeline are taken out.
@@ -1361,6 +1372,21 @@ void EngineApi::print_valid_line(const NoteJob& job) {
     const BlockPipeline::SharedNodesIo& sload = job.sload;
     const size_t pool_hits = job.pool_hits, pool_warmed = job.pool_warmed, tx_count = job.tx_count;
     const bool detail = job.detail, fast = job.fast, scanned = job.scanned;
+    // --crit-read-gate (--log-detail): the width, the background units held and their summed wait,
+    // and the store device's inflight reads at the engine's sampled lookups (1 in 16), by bucket.
+    const auto crit_json = [&out] {
+        if (out.us.crit_gate == 0) return std::string{};
+        std::string h;
+        for (unsigned k = 0; k < CritReadGate::kBuckets; ++k) {
+            if (k != 0) h += ',';
+            h += std::to_string(out.us.crit_inflight[k]);
+        }
+        return ",\"crit_gate\":" + std::to_string(out.us.crit_gate) +
+               ",\"crit_held\":" + std::to_string(out.us.crit_held) +
+               ",\"crit_held_us\":" + std::to_string(out.us.crit_held_us) +
+               ",\"crit_samples\":" + std::to_string(out.us.crit_samples) +
+               ",\"crit_inflight\":\"" + h + "\"";
+    }();
     sys_println("{\"newPayload\":\"VALID\",\"block\":" +
                                 std::to_string(job.head_number) +
                                 ",\"arrival_lag_ms\":" + std::to_string(lag) +
@@ -1522,6 +1548,20 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 // "parts" splits sync, setup, prewarm, exec, prefetch, witness and tail, and
                                 // carries the previous block's commit phases and the serial pass's meter.
                                 // The glossary for every member: docs/host-exec/valid-line.md.
+                                // The CL-side legs (cl_stamps.hpp): the HTTP read and the
+                                // JWT check before the handler, the parse, the pipeline's
+                                // entry (inside payload), and the reply leg of the block the
+                                // previous request on this worker wrote -- this line prints
+                                // before its own reply is written. "total" runs from the
+                                // request's first byte to this print; total + reply is the
+                                // server-side round trip.
+                                ",\"cl_us\":{\"read\":" + std::to_string(job.cl_read_us) +
+                                ",\"jwt\":" + std::to_string(job.cl_jwt_us) +
+                                ",\"parse\":" + std::to_string(parse_us) +
+                                ",\"dispatch\":" + std::to_string(dispatch_us) +
+                                ",\"reply\":" + std::to_string(job.cl_reply_us) +
+                                ",\"reply_block\":" + std::to_string(job.cl_reply_block) +
+                                ",\"total\":" + std::to_string(cl_total_us) + "}" +
                                 ",\"us\":{\"sync\":" + std::to_string(job.out.us.sync) +
                                 ",\"setup\":" + std::to_string(job.out.us.setup) +
                                 ",\"ancestors\":" + std::to_string(job.out.us.ancestors) +
@@ -1708,6 +1748,8 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 // --warm-reads late: the previous block's read-only paths warmed before that check.
                                 ",\"warm_late_keys\":" + std::to_string(job.out.us.warm_late_keys) +
                                 ",\"warm_late_us\":" + std::to_string(job.out.us.warm_late_us) +
+                                // --crit-read-gate: nothing when the gate is off.
+                                crit_json +
                                 // Plan 4 clocks: exec tail, finish_deferred, execute() entry/exit, --p4-double-read.
                                 p4_parts_json(job.out) +
                                 ",\"commit\":" + std::to_string(job.out.us.commit) +
@@ -1789,6 +1831,11 @@ void EngineApi::note_valid_tail(NoteJob& job) {
     print_valid_line(job);
     job.out.us.note_line_us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - t2).count());
+    if (!job.posted) {
+        // This line is the reply's: the server stamps its write for the next line
+        // (posted: the line is the note worker's, and the reply is already out).
+        cl_stamps.block = job.head_number;
+    }
     if (job.posted)  // the off arm ran this before the reply: its cost is in note_us/payload_us, not after
         job.out.us.note_after_us =
             job.out.us.note_post_us + job.out.us.note_pool_us + job.out.us.note_line_us;
@@ -2375,6 +2422,13 @@ json EngineApi::forkchoice_to_nolock(const evmc::bytes32& want, const BlockPipel
 
 std::string EngineApi::handle(std::string_view body) {
     const auto t_recv = std::chrono::steady_clock::now();
+    // The CL-side legs the HTTP server stamped for this request (cl_stamps.hpp); zero
+    // when the handler runs without the server (a test, a runner).
+    const auto& cl = cl_stamps;
+    const bool stamped = cl.first_byte != ClStamps::clock::time_point{};
+    const auto t_first_byte = stamped ? cl.first_byte : t_recv;
+    const uint32_t cl_read_us = stamped ? cl_us_between(cl.first_byte, cl.body_done) : 0;
+    const uint32_t cl_jwt_us = stamped ? cl_us_between(cl.body_done, cl.jwt_done) : 0;
     // The fast parse (--payload-sax): one pass over the body, taking only what
     // the newPayload branch reads, so the body is never parsed whole into a DOM
     // (what the branch runs on is rebuilt from the strings the pass took -- a
@@ -3061,6 +3115,11 @@ std::string EngineApi::handle(std::string_view body) {
                 job.t_pipe_in = t_pipe_in;
                 job.t_payload_end = t_payload_end;
                 job.t_exec_ret = t_exec_ret;
+                job.t_first_byte = t_first_byte;
+                job.cl_read_us = cl_read_us;
+                job.cl_jwt_us = cl_jwt_us;
+                job.cl_reply_us = cl_stamps.prev_reply_us;
+                job.cl_reply_block = cl_stamps.prev_reply_block;
                 job.head_number = pipe_.head().number;
                 job.block_ts = block_ts;
                 job.gas_used = gas_used;
@@ -3101,7 +3160,11 @@ std::string EngineApi::handle(std::string_view body) {
                     auto job = make_note_job(std::move(out), t_reply0);
                     job.valid = true;
                     job.out.us.note_reply_us = note_reply_us;
+                    const uint64_t line_block = job.head_number;
                     post_note_job(std::move(job));
+                    // The line is the note worker's, after this reply: it cannot mark its
+                    // own reply. Mark it here, on the thread that is about to write it.
+                    cl_stamps.block = line_block;
                     return reply;
                 }
                 case BlockPipeline::Outcome::Status::kInvalid: {

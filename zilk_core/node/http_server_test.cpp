@@ -12,10 +12,12 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <mutex>
 #include <string>
 #include <thread>
 
 #include <zilk_core/core/common/util.hpp>
+#include <zilk_core/node/cl_stamps.hpp>
 #include <zilk_core/node/http_server.hpp>
 #include <zilk_core/node/jwt.hpp>
 
@@ -250,5 +252,83 @@ TEST_CASE("HttpServer answers a GET route with the status the reply names", "[no
     CHECK(r416.find("Content-Type: application/json") != std::string::npos);
     CHECK(status_of(raw_exchange(p, "GET /bad HTTP/1.1\r\nHost: x\r\n\r\n")) == 400);
     CHECK(status_of(raw_exchange(p, "GET /range HTTP/1.1\r\nHost: x\r\n\r\n")) == 404);  // nullopt, as before
+    s.stop();
+}
+
+TEST_CASE("HttpServer stamps the request's legs and hands the reply leg to the next line",
+          "[node][http]") {
+    struct Seen {
+        int calls{0};
+        bool stamped{false}, ordered{false}, jwt_seen{false};
+        uint64_t reply_block{0};
+        uint32_t reply_us{0};
+    } seen;
+    std::mutex mu;  // the handler runs on the worker, the checks here
+    const auto key = make_secret();
+    ServerConfig cfg{};
+    cfg.port = 0;
+    cfg.workers = 1;  // one connection, one worker: the stamps are that thread's
+    cfg.jwt_secret = key;
+    HttpServer s{cfg, [&seen, &mu](std::string_view) {
+        auto& st = cl_stamps;
+        const std::lock_guard lk{mu};
+        if (seen.calls++ == 0) {
+            seen.stamped = st.first_byte != ClStamps::clock::time_point{};
+            seen.ordered = st.first_byte <= st.body_done && st.body_done <= st.jwt_done;
+            seen.jwt_seen = st.jwt_done > st.body_done;
+            st.block = 7;  // this reply is block 7's
+        } else {
+            seen.reply_block = st.prev_reply_block;
+            seen.reply_us = st.prev_reply_us;
+        }
+        return std::string{"{}"};
+    }};
+    REQUIRE(s.start().has_value());
+
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    REQUIRE(fd >= 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(s.port());
+    ::inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    timeval tv{};
+    tv.tv_sec = 5;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    REQUIRE(::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0);
+    const auto exchange = [fd](const std::string& req) {
+        size_t sent = 0;
+        while (sent < req.size()) {
+            const ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, MSG_NOSIGNAL);
+            if (n <= 0) return std::string{};
+            sent += static_cast<size_t>(n);
+        }
+        std::string out;
+        char buf[4096];
+        while (true) {
+            const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
+            if (n <= 0) break;
+            out.append(buf, static_cast<size_t>(n));
+            if (const size_t hdr = out.find("\r\n\r\n"); hdr != std::string::npos) {
+                const size_t cl = out.find("Content-Length: ");
+                if (cl == std::string::npos) break;
+                if (out.size() - (hdr + 4) >= std::stoul(out.substr(cl + 16))) break;
+            }
+        }
+        return out;
+    };
+    const auto req = post("{}", bearer(ByteView{key.data(), key.size()}));
+    CHECK(status_of(exchange(req)) == 200);
+    CHECK(status_of(exchange(req)) == 200);  // same connection: the same worker, the next line
+    ::close(fd);
+
+    {
+        const std::lock_guard lk{mu};
+        CHECK(seen.calls == 2);
+        CHECK(seen.stamped);
+        CHECK(seen.ordered);
+        CHECK(seen.jwt_seen);
+        CHECK(seen.reply_block == 7);
+        CHECK(seen.reply_us < 1'000'000);
+    }
     s.stop();
 }

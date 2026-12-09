@@ -503,9 +503,9 @@ class ReuseTable {
     Mode mode() const noexcept { return mode_; }
     size_t size() const noexcept { return caps_.size(); }
 
-    //! --log-detail (plan 6 idea 0): transaction i's place in its sender chain, and the --spec-scout keys its
-    //! scout run queued. The pipeline writes the place before any worker starts (SpecPass::launch); the scout's
-    //! worker writes its keys, the serial pass reads them.
+    //! --log-detail (plan 6 idea 0): transaction i's place in its sender chain (SpecPass::launch writes it, detail
+    //! only, before any worker starts), and the --spec-scout keys its scout's worker wrote. The serial pass reads both
+    //! into the no-capture rows.
     struct ChainPlace {
         uint32_t n{0}, pos{0};
         uint8_t over_cap{0};

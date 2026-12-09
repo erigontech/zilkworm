@@ -89,6 +89,7 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
                     auto rt = overlay ? db.begin_read_overlay() : db.begin_read();  // this block's snapshot: on the overlay when the block is a batch block
                     if (!rt) return;
                     DbHostBackend be{db, *rt};
+                    be.set_crit_gate(crit_gate, CritReadGate::Role::kCritical);  // --crit-read-gate: the re-speculation's lookups
                     be.set_detail(cfg.log_detail);
                     be.set_static(cfg.log_detail ? &stat_bloom : nullptr);
                     // --log-detail (§1.7.3): the task's cold-read histogram joins the block's
@@ -171,6 +172,7 @@ void SpecPass::worker(unsigned t) {
                  peak < level && !warm_peak.compare_exchange_weak(peak, level, std::memory_order_relaxed);) {
             }
             if (th && th->warm_probe_for_test) th->warm_probe_for_test(j);
+            const CritReadGate::ReadScope unit{crit_gate, CritReadGate::Role::kBackground};
             return prefetch::warm_path(db, *snap, j.first, j.second, nullptr, &node_cache, shared);
         };
     };
@@ -216,7 +218,8 @@ void SpecPass::worker(unsigned t) {
                 chain_warm(*rt);
             } else {
                 chain_warm(*rt);
-                if (shared_warm) drain_warm(*rt);
+                // A drain the join's stop postponed would run inside pf_join; the prefetch warms the rest.
+                if (shared_warm && !chain_warm_stop.load(std::memory_order_relaxed)) drain_warm(*rt);
             }
         } catch (...) {
             // Speculation only; nothing to recover.
@@ -275,6 +278,7 @@ void SpecPass::worker(unsigned t) {
             auto rt = overlay ? db.begin_read_overlay() : db.begin_read();
             if (!rt) return;
             DbHostBackend be{db, *rt};
+            be.set_crit_gate(crit_gate, CritReadGate::Role::kCritical);  // --crit-read-gate: the race run's lookups
             be.set_detail(cfg.log_detail);
             be.set_static(cfg.log_detail ? &stat_bloom : nullptr);
             // --log-detail (§1.7.3): the worker's cold-read histogram joins the block's on
@@ -567,24 +571,31 @@ void SpecPass::worker(unsigned t) {
                     });
                     if (scouts) {
                         scout_be->set_mode(ScoutBackend::Mode::kScout);
+                        // --crit-read-gate: a scout run's reads are background even though the worker's
+                        // backend is critical (the run is discarded and run again for real). The scope ends
+                        // before the clean-prefix replay below: its reads publish the run the serial pass
+                        // waits on, so they must count critical.
                         size_t first_dirty = run.size();
                         bool dropped = false;
-                        for (size_t s = 0; s < run.size(); ++s) {
-                            if (spec_cancel.load(std::memory_order_relaxed)) {
-                                stopped = true;
-                                break;
+                        {
+                            const CritReadGate::BackgroundThread scout_bg{crit_gate};
+                            for (size_t s = 0; s < run.size(); ++s) {
+                                if (spec_cancel.load(std::memory_order_relaxed)) {
+                                    stopped = true;
+                                    break;
+                                }
+                                if (unpublished) {
+                                    publish_new();
+                                    unpublished = false;
+                                }
+                                const bool clean = first_dirty == run.size();
+                                const Ran r = run_tx(run[s], run, clean ? Run::kScoutCapture : Run::kScoutOnly);
+                                if (r == Ran::kDropped) {
+                                    dropped = true;
+                                    break;
+                                }
+                                if (r == Ran::kDirty && clean) first_dirty = s;
                             }
-                            if (unpublished) {
-                                publish_new();
-                                unpublished = false;
-                            }
-                            const bool clean = first_dirty == run.size();
-                            const Ran r = run_tx(run[s], run, clean ? Run::kScoutCapture : Run::kScoutOnly);
-                            if (r == Ran::kDropped) {
-                                dropped = true;
-                                break;
-                            }
-                            if (r == Ran::kDirty && clean) first_dirty = s;
                         }
                         scout_be->set_mode(ScoutBackend::Mode::kReal);
                         k = stopped || dropped ? run.size() : first_dirty;
@@ -646,7 +657,8 @@ void SpecPass::worker(unsigned t) {
                 chain_warm(*rt);
             } else {
                 chain_warm(*rt);  // while the serial pass runs: the launcher's join stops it
-                drain_warm(*rt);
+                // A drain the join's stop postponed would run inside pf_join; the prefetch warms the rest.
+                if (!chain_warm_stop.load(std::memory_order_relaxed)) drain_warm(*rt);
             }
         } catch (...) {
             // Speculation only; nothing to recover.
@@ -681,6 +693,7 @@ void SpecPass::chain_warm(const HostDb::Txn& txn) {
         const auto t0 = clock::now();
         chain_warm_runs.fetch_add(1, std::memory_order_relaxed);
         DbHostBackend be{db, txn};
+        be.set_crit_gate(crit_gate, CritReadGate::Role::kBackground);  // --crit-read-gate: a warm-only run's lookups
         be.set_flat_cache(flat_reader);
         std::vector<uint8_t> blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
         ::zilkworm::DirectState st{std::span<uint8_t>{blob.data(), blob.size()}};
@@ -750,17 +763,21 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
         for (const auto& c : plan.in_claim_order()) {
             for (const size_t i : plan.indices(c)) reuse_table->queue(i);
         }
-        // --log-detail (plan 6 idea 0): each transaction's place in its chain, the left-out ones' as well.
-        auto note_places = [&](std::span<const SpecChains::Chain> chains, bool over_cap) {
-            for (const auto& c : chains) {
-                const auto idx = plan.indices(c);
-                for (size_t k = 0; k < idx.size(); ++k) {
-                    reuse_table->note_chain(idx[k], static_cast<uint32_t>(c.size()), static_cast<uint32_t>(k), over_cap);
+        // --log-detail (plan 6 idea 0): each transaction's place in its chain, the left-out ones' as well. The serial
+        // pass reads it into the no-capture rows, which print on the detail line only (serial_parts_json).
+        if (cfg.log_detail) {
+            auto note_places = [&](std::span<const SpecChains::Chain> chains, bool over_cap) {
+                for (const auto& c : chains) {
+                    const auto idx = plan.indices(c);
+                    for (size_t k = 0; k < idx.size(); ++k) {
+                        reuse_table->note_chain(idx[k], static_cast<uint32_t>(c.size()), static_cast<uint32_t>(k),
+                                               over_cap);
+                    }
                 }
-            }
-        };
-        note_places(plan.in_claim_order(), /*over_cap=*/false);
-        note_places(plan.over_cap(), /*over_cap=*/true);
+            };
+            note_places(plan.in_claim_order(), /*over_cap=*/false);
+            note_places(plan.over_cap(), /*over_cap=*/true);
+        }
     }
     if (reuse_table) {
         reuse_table->race = spec_race;

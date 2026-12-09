@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstring>
 
+#include <zilk_core/node/cl_stamps.hpp>
 #include <zilk_core/node/jwt.hpp>
 
 namespace zilkworm::host {
@@ -162,7 +163,9 @@ namespace {
 }  // namespace
 
 HttpServer::HttpServer(ServerConfig cfg, BodyHandler handler)
-    : cfg_{std::move(cfg)}, handler_{std::move(handler)} {}
+    : cfg_{std::move(cfg)}, handler_{std::move(handler)} {
+    if (cfg_.jwt_secret.has_value()) jwt_key_.emplace(*cfg_.jwt_secret);
+}
 
 HttpServer::~HttpServer() { stop(); }
 
@@ -258,9 +261,15 @@ void HttpServer::serve(int fd) {
     set_timeout(fd, SO_RCVTIMEO, cfg_.io_timeout_s);
     set_timeout(fd, SO_SNDTIMEO, cfg_.io_timeout_s);
 
-    std::string buf;
+    std::string buf;                 // the request: headers, then the body
+    std::string wire;                // the reply, headers and body, built once and sent once
+    auto& stamps = cl_stamps;
     while (!stopping_.load()) {
         // ---- headers ----
+        stamps.first_byte = {};
+        stamps.block = 0;                // a reply that never got written leaves no claim
+        bool have_first = !buf.empty();  // a previous request's recv already carried these bytes
+        if (have_first) stamps.first_byte = ClStamps::clock::now();
         size_t hdr_end = std::string::npos;
         while (true) {
             hdr_end = buf.find("\r\n\r\n");
@@ -272,6 +281,10 @@ void HttpServer::serve(int fd) {
             char chunk[8192];
             const ssize_t n = ::recv(fd, chunk, sizeof chunk, 0);
             if (n <= 0) return;
+            if (!have_first) {
+                stamps.first_byte = ClStamps::clock::now();
+                have_first = true;
+            }
             buf.append(chunk, static_cast<size_t>(n));
         }
 
@@ -334,21 +347,20 @@ void HttpServer::serve(int fd) {
             if (n <= 0) return;
             buf.append(chunk, static_cast<size_t>(n));
         }
-        const std::string body = buf.substr(0, want);
-        buf.erase(0, want);
+        stamps.body_done = ClStamps::clock::now();
+        const size_t extra = buf.size() - want;  // a pipelined next request: normally none
+        const std::string_view body{buf.data(), want};
 
         // ---- auth ----
-        if (cfg_.jwt_secret.has_value()) {
+        stamps.jwt_done = stamps.body_done;
+        if (jwt_key_.has_value()) {
             std::string_view tok{h.authorization};
             const bool has_bearer = tok.starts_with("Bearer ") || tok.starts_with("bearer ");
             bool ok = false;
             if (has_bearer) {
                 tok.remove_prefix(7);
                 while (!tok.empty() && tok.front() == ' ') tok.remove_prefix(1);
-                ok = jwt_verify(tok,
-                                ByteView{cfg_.jwt_secret->data(), cfg_.jwt_secret->size()},
-                                now_unix())
-                         .has_value();
+                ok = jwt_verify(tok, *jwt_key_, now_unix()).has_value();
             }
             if (!ok) {
                 auth_failures_.fetch_add(1);
@@ -357,6 +369,7 @@ void HttpServer::serve(int fd) {
                 write_all(fd, response(401, "Unauthorized", R"({"error":"unauthorized"})"));
                 return;
             }
+            stamps.jwt_done = ClStamps::clock::now();
         }
 
         requests_.fetch_add(1);
@@ -369,7 +382,26 @@ void HttpServer::serve(int fd) {
             out = R"({"jsonrpc":"2.0","id":null,"error":{"code":-32603,)"
                   R"("message":"internal error"}})";
         }
-        if (!write_all(fd, response(200, "OK", out))) return;
+        const auto t_result = ClStamps::clock::now();  // result ready
+        if (extra == 0) {
+            buf.clear();
+        } else {
+            buf.erase(0, want);
+        }
+        wire.clear();
+        wire.reserve(out.size() + 160);
+        wire += "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ";
+        wire += std::to_string(out.size());
+        wire += "\r\nConnection: keep-alive\r\n\r\n";
+        wire += out;
+        if (!write_all(fd, wire)) return;
+        stamps.reply_done = ClStamps::clock::now();
+        if (stamps.block != 0) {
+            // The line asked for this reply: hand its leg to the next request's line.
+            stamps.prev_reply_us = cl_us_between(t_result, stamps.reply_done);
+            stamps.prev_reply_block = stamps.block;
+            stamps.block = 0;
+        }
         if (!h.keep_alive) return;
     }
 }

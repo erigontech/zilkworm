@@ -16,6 +16,11 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <chrono>
 #include <string>
@@ -25,6 +30,7 @@
 
 #include <zilk_core/node/engine_api.hpp>
 #include <zilk_core/node/fork_test_util.hpp>
+#include <zilk_core/node/http_server.hpp>
 #include <zilk_core/node/side_chain.hpp>
 
 using namespace zilkworm::host;
@@ -1005,4 +1011,83 @@ TEST_CASE("an unwind keeps what it takes off the chain, and a block without a bo
     CHECK(node.engine->side_chain_blocks() == 0);
     CHECK(node.fcu(a[1].header.hash())["status"] == "SYNCING");  // nothing to go back to: the CL sends the blocks again
     CHECK(node.head().number == 4);
+}
+
+TEST_CASE("--note-after-reply: the reply leg still reaches the next block's line",
+          "[node][engine][note][clside]") {
+    // What live node A runs: the VALID line is the note worker's and prints after the
+    // reply. The engine marks its block before it answers, so the HTTP server's write
+    // is still handed to the next request's line -- through a real server here, since
+    // that is the half that measures it.
+    const auto blocks = build_branch({}, {pay(1, 1, 10), pay(2, 1, 20)});
+    CoutCapture capture;  // after the oracle's own lines
+    {
+        Rig rig{"clside-reply", /*retention*/ 8, /*async_commit*/ false, /*keep_witness*/ 0, /*with_pool*/ false,
+                 /*catchup_commit_batch*/ 1, /*catchup_commit_mem_bytes*/ 0, /*catchup_commit_mem_auto*/ false,
+                 /*catchup_commit_batch_auto*/ false, /*front_overlap*/ false, /*witness_defer*/ false,
+                 /*root_writes_only*/ false, BlockPipeline::Config::Bal::kOn, /*fixed_off_path*/ 0,
+                 [](BlockPipeline::Config& pc) { pc.note_after_reply = true; }};
+        ServerConfig sc{};
+        sc.port = 0;
+        sc.workers = 1;  // one connection, one worker: the stamps are its thread's
+        HttpServer server{sc, [&rig](std::string_view body) { return rig.engine->handle(body); }};
+        REQUIRE(server.start().has_value());
+
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        REQUIRE(fd >= 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_port = htons(server.port());
+        ::inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+        timeval tv{};
+        tv.tv_sec = 20;
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+        REQUIRE(::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0);
+        const auto exchange = [fd](const std::string& payload) {
+            const std::string req = "POST / HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: " +
+                                     std::to_string(payload.size()) + "\r\n\r\n" + payload;
+            size_t sent = 0;
+            while (sent < req.size()) {
+                const ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, MSG_NOSIGNAL);
+                if (n <= 0) return std::string{};
+                sent += static_cast<size_t>(n);
+            }
+            std::string out;
+            char buf[4096];
+            while (true) {
+                const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
+                if (n <= 0) break;
+                out.append(buf, static_cast<size_t>(n));
+                if (const size_t hdr = out.find("\r\n\r\n"); hdr != std::string::npos) {
+                    const size_t cl = out.find("Content-Length: ");
+                    if (cl == std::string::npos) break;
+                    if (out.size() - (hdr + 4) >= std::stoul(out.substr(cl + 16))) break;
+                }
+            }
+            return out;
+        };
+        for (const auto& b : blocks) {
+            const std::string reply = exchange(new_payload_request(b).dump());
+            INFO("reply " << reply);
+            CHECK(reply.starts_with("HTTP/1.1 200"));
+            CHECK(reply.find(R"("status":"VALID")") != std::string::npos);
+        }
+        ::close(fd);
+    }  // the server stops, then the engine's note worker drains: every line is printed
+
+    const auto lines = capture.lines_with(R"("newPayload":"VALID")");
+    INFO(capture.text());
+    REQUIRE(lines.size() == blocks.size());
+    const auto line_json = [](const std::string& l) { return json::parse(l.substr(l.find('{'))); };
+    const json l1 = line_json(lines[0]);
+    const json l2 = line_json(lines[1]);
+    CHECK(l1["block"] == blocks[0].header.number);
+    CHECK(l2["block"] == blocks[1].header.number);
+    // The first reply written on this worker had no predecessor; the second's is the
+    // first block's reply, and it took time.
+    CHECK(l1["cl_us"]["reply"] == 0);
+    CHECK(l1["cl_us"]["reply_block"] == 0);
+    CHECK(l2["cl_us"]["reply_block"] == blocks[0].header.number);
+    CHECK(l2["cl_us"]["reply"] > 0);
 }

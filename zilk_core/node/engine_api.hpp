@@ -235,7 +235,11 @@ class EngineApi {
     struct NoteJob {
         BlockPipeline::Outcome out;
         std::chrono::steady_clock::time_point t_recv{}, t_arrive{}, t_note{}, t_pipe_in{}, t_payload_end{},
-                                               t_exec_ret{};
+                                               t_exec_ret{}, t_first_byte{};
+        // The CL-side legs (cl_stamps.hpp), and the reply leg of the block the
+        // previous request on this worker wrote.
+        uint32_t cl_read_us{0}, cl_jwt_us{0}, cl_reply_us{0};
+        uint64_t cl_reply_block{0};
         uint64_t head_number{0}, block_ts{0}, gas_used{0};
         long long arrival_lag_ms{0};
         size_t pool_hits{0}, pool_warmed{0}, tx_count{0};

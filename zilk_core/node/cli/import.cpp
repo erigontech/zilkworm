@@ -11,6 +11,7 @@
 #include <string>
 
 #include <zilk_core/core/common/util.hpp>
+#include <zilk_core/node/store_unwind.hpp>
 #include <zilk_core/node/checkpoint.hpp>
 #include <zilk_core/node/snapshot_import.hpp>
 #include <zilk_core/node/cli/uint_flag.hpp>
@@ -26,7 +27,8 @@ void usage() {
         "           [--sort-buffer-mb <n>] [--require-proofs] [--extent-dir <dir> [--extent-k <n>]]\n"
         "           [--import-threads <n>]\n"
         "z6m_import --db <path> --unwind-to <block> [--retention <n>]\n"
-        "           [--extent-dir <dir>] [--stub-storage-leaves]\n"
+        "           [--extent-dir <dir>] [--stub-storage-leaves] [--absent-build]\n"
+        "z6m_import --db <path> --absent-build [--extent-dir <dir>] [--stub-storage-leaves]\n"
         "\n"
         "  --dump <prefix>        reads <prefix>.acct/.stor/.code/.hdrs/.meta.json\n"
         "  --checkpoint <file>    reads a .z6s checkpoint (z6m_export --checkpoint)\n"
@@ -46,7 +48,13 @@ void usage() {
         "  --unwind-to <block>    roll the database back to <block> and exit. A store\n"
         "                         z6m_node runs with --extent-dir / --stub-storage-leaves\n"
         "                         is unwound with the same two flags; the unwind commits\n"
-        "                         in slices, so a killed run loses one slice, not the work\n"
+        "                         in slices, so a killed run loses one slice, not the work.\n"
+        "                         <db>.absent (z6m_node --absent-filter) tagged above\n"
+        "                         <block> gets the keys the unwind restores and is\n"
+        "                         retagged at <block>; one at or below it is left\n"
+        "  --absent-build         make <db>.absent complete at the head (after any\n"
+        "                         unwind): load it, resume a partial one, or scan the\n"
+        "                         store; the node must be stopped\n"
         "  --stub-storage-leaves  --unwind-to only: the store keeps storage leaves as stubs\n"
         "  --retention <n>        --unwind-to only: the undo window the store was run with\n"
         "                         (z6m_node's --retention; default 512). The window is not\n"
@@ -62,6 +70,7 @@ void usage() {
 }
 
 std::string hex32(const evmc::bytes32& h) { return silkworm::to_hex(silkworm::ByteView{h.bytes, 32}); }
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -74,6 +83,7 @@ int main(int argc, char** argv) {
     bool require_proofs = false;
     bool stub_storage_leaves = false;
     uint32_t retention = 0;
+    bool absent_build = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> std::string {
@@ -97,6 +107,7 @@ int main(int argc, char** argv) {
             if (!uint_flag("--unwind-to", next("--unwind-to"), 1, UINT64_MAX, unwind_to)) return 2;
         } else if (a == "--require-proofs") require_proofs = true;
         else if (a == "--stub-storage-leaves") stub_storage_leaves = true;
+        else if (a == "--absent-build") absent_build = true;
         else if (a == "--retention") {
             if (!uint_flag("--retention", next("--retention"), 1, UINT32_MAX, retention)) return 2;
         } else if (a == "--extent-dir") extent_dir = next("--extent-dir");
@@ -109,10 +120,12 @@ int main(int argc, char** argv) {
     }
     const bool checkpoint = !checkpoint_file.empty() || !checkpoint_dir.empty();
     if (db_path.empty()) { usage(); return 2; }
-    if (prefix.empty() && !checkpoint && unwind_to == 0) { usage(); return 2; }
+    if (prefix.empty() && !checkpoint && unwind_to == 0 && !absent_build) { usage(); return 2; }
+    if (absent_build && (!prefix.empty() || checkpoint)) { usage(); return 2; }
+    const bool reopen = unwind_to != 0 || absent_build;  // an existing store, opened as the node opens it
     if ((!prefix.empty() + !checkpoint_file.empty() + !checkpoint_dir.empty()) > 1) { usage(); return 2; }
-    if (!extent_dir.empty() && (!(checkpoint || unwind_to != 0) || extent_k == 0 || extent_k > 6)) { usage(); return 2; }
-    if ((stub_storage_leaves || retention != 0) && unwind_to == 0) { usage(); return 2; }
+    if (!extent_dir.empty() && (!(checkpoint || reopen) || extent_k == 0 || extent_k > 6)) { usage(); return 2; }
+    if ((stub_storage_leaves || retention != 0) && !reopen) { usage(); return 2; }
     if (tmp.empty()) tmp = db_path + ".tmp";
 
     HostDb::Options dbo{};
@@ -122,7 +135,7 @@ int main(int argc, char** argv) {
     if (checkpoint) dbo.stub_storage_leaves = true;
     // An unwind opens the store as the node does: with its extent region (the
     // undo journal's trie rows for it are written there) and its storage stubs.
-    if (unwind_to != 0) {
+    if (reopen) {
         dbo.extent_dir = extent_dir;
         dbo.stub_storage_leaves = stub_storage_leaves;
         if (retention != 0) dbo.retention = retention;
@@ -138,82 +151,11 @@ int main(int argc, char** argv) {
     }
 
     if (unwind_to != 0) {
-        // Rolling back rather than re-importing. The undo journal carries the
-        // flat rows and, since unit 17 §17.8, the superseded trie rows too, so a
-        // database advanced past a known-good point can be returned to it in
-        // seconds instead of hours.
-        auto txn = (*db)->begin_write();
-        if (!txn) {
-            std::fprintf(stderr, "cannot open a write transaction\n");
-            return 1;
-        }
-        const auto before = (*db)->get_meta(*txn).head;
-        // Pre-flight, before any work: the journal must hold a record for every
-        // block in (target, head]. Walk it down from the head while records
-        // exist -- a gap ends it, the way DiffApi::journal_floor walks it -- so
-        // a --retention above what the store actually kept (or a store that
-        // never journalled, like a fresh import) reports where the journal
-        // really ends here instead of "error 4" after the whole unwind had
-        // already been applied in a transaction.
-        if (unwind_to < before) {
-            uint64_t floor = before;
-            while (floor > unwind_to && (*db)->has_undo(*txn, floor - 1)) --floor;
-            if (floor > unwind_to + 1) {
-                std::fprintf(stderr,
-                             "the undo journal covers blocks %llu..%llu (%llu of the %llu blocks "
-                             "needed); cannot unwind to %llu, deepest reachable is %llu\n",
-                             static_cast<unsigned long long>(floor),
-                             static_cast<unsigned long long>(before),
-                             static_cast<unsigned long long>(before - floor + 1),
-                             static_cast<unsigned long long>(before - unwind_to),
-                             static_cast<unsigned long long>(unwind_to),
-                             static_cast<unsigned long long>(floor - 1));
-                return 1;
-            }
-        }
-        // In committed slices: each slice is its own transaction, and its own
-        // extent-WAL record, so no single record carries a whole deep unwind --
-        // one batch of 1536 blocks was estimated at 3-6 GB, past the u32 length
-        // its record header holds -- and a killed run loses one slice, not the
-        // work. The pre-flight proved every record the slices will touch
-        // exists; a slice that still fails leaves the store valid at the head
-        // it started from, and re-running continues from there.
-        const uint64_t slice = std::min<uint64_t>(dbo.retention, 256);
-        uint64_t head = before;
-        while (true) {
-            const uint64_t slice_to =
-                head > unwind_to ? (head - unwind_to > slice ? head - slice : unwind_to) : unwind_to;
-            if (auto r = (*db)->unwind_to(*txn, slice_to); !r) {
-                std::fprintf(stderr, "unwind to %llu failed at head %llu: error %d (%s)\n",
-                             static_cast<unsigned long long>(slice_to),
-                             static_cast<unsigned long long>(head), static_cast<int>(r.error()),
-                             to_string(r.error()));
-                return 1;
-            }
-            if (auto r = txn->commit(); !r) {
-                std::fprintf(stderr, "commit failed at head %llu\n", static_cast<unsigned long long>(head));
-                return 1;
-            }
-            if (slice_to == unwind_to) break;
-            head = slice_to;
-            txn = (*db)->begin_write();
-            if (!txn) {
-                std::fprintf(stderr, "cannot open a write transaction\n");
-                return 1;
-            }
-        }
-        auto rtxn = (*db)->begin_read();
-        if (!rtxn) {
-            std::fprintf(stderr, "cannot open a read transaction\n");
-            return 1;
-        }
-        const auto m = (*db)->get_meta(*rtxn);
-        std::printf("unwound %llu -> %llu\nstate_root %s\n",
-                    static_cast<unsigned long long>(before),
-                    static_cast<unsigned long long>(m.head),
-                    silkworm::to_hex(silkworm::ByteView{m.state_root.bytes, 32}).c_str());
-        return 0;
+        if (const int rc = unwind_store(**db, unwind_to, std::min<uint64_t>(dbo.retention, 256)); rc != 0 || !absent_build)
+            return rc;
     }
+
+    if (absent_build) return build_absent(**db);
 
     if (checkpoint) {
         checkpoint::ImportOptions co{};
