@@ -108,10 +108,13 @@ def work_of(system, a, durations, sr):
     return {k: v for k, v in w.items() if v not in (None, 0) or k == "chainMs"}
 
 
+ZISK_PROOF_BYTES = 6752
+
+
 def l1_bytes(system, a, sr):
-    """Bytes the leg puts on L1: ZisK posts its calldata file (the wrap file is larger); the Airbender wrap event reports its calldata size."""
+    """Bytes of the leg's proof in the settle calldata; the ZisK calldata file is JSON, its pilfflonk proof is a fixed size."""
     if system == "zisk":
-        return a["calldata_bytes"]
+        return ZISK_PROOF_BYTES if a["calldata_bytes"] else None
     return (sr.get("wrap") or {}).get("proofBytes")
 
 

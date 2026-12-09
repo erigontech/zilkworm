@@ -285,7 +285,7 @@ class Series(unittest.TestCase):
         db.execute("UPDATE aggregate SET calldata_bytes=29791, stage_real=? WHERE prover_id=? AND range_from=101", (json.dumps({"wrap": {"proofBytes": 520858}}), Z))
         db.execute("UPDATE aggregate SET stage_real=? WHERE prover_id=? AND range_from=101", (json.dumps({"wrap": {"proofBytes": 64726}}), AB))
         d = ranges.detail(db, 101, 110, now=NOW)
-        self.assertEqual((d["zisk"]["l1_bytes"], d["zisk"]["file_bytes"], d["airbender"]["l1_bytes"], d["airbender"]["file_bytes"]), (29791, 520858, 64726, None))
+        self.assertEqual((d["zisk"]["l1_bytes"], d["zisk"]["file_bytes"], d["airbender"]["l1_bytes"], d["airbender"]["file_bytes"]), (6752, 520858, 64726, None))
         old = ranges.detail(db, 91, 100, now=NOW)
         self.assertIsNone(old["zisk"]["l1_bytes"])  # not recorded
 
