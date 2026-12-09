@@ -15,6 +15,7 @@
 #include <zilk_core/node/absence_filter.hpp>
 #include <zilk_core/node/catchup_batch.hpp>
 #include <zilk_core/node/fork_test_util.hpp>
+#include <zilk_core/node/store_unwind.hpp>
 #include <zilk_core/print.hpp>
 
 using namespace zilkworm::host;
@@ -745,4 +746,98 @@ TEST_CASE("absent pacer: reclaim pressure pauses the scan, a long pause goes on 
     AbsentPacer off{0};
     CHECK(off.update(true, 0, 0, 1000) == Act::kRun);
     CHECK(off.update(true, 1'000'000'000, 0, 2000) == Act::kRun);
+}
+
+namespace {
+//! Blocks 2..5: block n creates addr(7000+n) with a slot; block n+1 deletes block n's account and slot.
+void chain_with_deletes(Fx& fx) {
+    for (uint64_t n = 2; n <= 5; ++n) {
+        fx.block(n, [&](BlockWriteSet& ws) {
+            const auto a = addr(7000 + n);
+            ws.accounts.push_back({a, acc_row(n)});
+            ws.storage.push_back({a, word(70), word(n)});
+            ws.undo.accounts.push_back({a, std::nullopt});
+            ws.undo.storage.push_back({a, word(70), evmc::bytes32{}});
+            if (n > 2) {
+                const auto p = addr(7000 + n - 1);
+                ws.accounts.push_back({p, std::nullopt});
+                ws.storage.push_back({p, word(70), evmc::bytes32{}});
+                ws.undo.accounts.push_back({p, acc_row(n - 1)});
+                ws.undo.storage.push_back({p, word(70), word(n - 1)});
+            }
+        });
+    }
+}
+void save_fresh_scan(Fx& fx, const std::filesystem::path& file, uint64_t h, const evmc::bytes32& hash) {
+    AbsenceFilter g{AbsenceFilter::Mode::kOn};
+    REQUIRE(g.begin_build(*fx.db));
+    while (!g.scan_done()) (void)g.build_step(*fx.db);
+    g.finish_build();
+    if (h > 2) CHECK_FALSE(g.probe_account(addr(7002)));  // deleted at 3: a scan above 2 never saw it
+    REQUIRE(g.save(file, h, hash));
+}
+}  // namespace
+
+TEST_CASE("absent filter: z6m_import's unwind_store (1-block slices) retags the file at the target", "[absent][unwind]") {
+    Fx fx{"absent-import-unw"};
+    chain_with_deletes(fx);
+    const auto file = fx.db->absent_filter_path();
+    save_fresh_scan(fx, file, 5, fx.hash_at(5));
+    REQUIRE(unwind_store(*fx.db, 2, 1) == 0);
+    CHECK(fx.head() == 2);
+    AbsenceFilter f2{AbsenceFilter::Mode::kOn};
+    REQUIRE(f2.load_and_replay(*fx.db, file));  // a tag left at 5 would be ahead: refused
+    REQUIRE(f2.state() == AbsenceFilter::State::kReady);
+    CHECK(f2.saved_height() == 2);
+    CHECK(f2.probe_account(addr(7002)));
+    CHECK(f2.probe_slot(addr(7002), word(70)));
+    CHECK(every_row_maybe(*fx.db, f2) >= 2);
+    std::filesystem::remove(file);
+}
+
+TEST_CASE("absent filter: unwind_store removes a file it cannot retag (off the chain, or the save fails)", "[absent][unwind]") {
+    Fx fx{"absent-import-rm"};
+    chain_with_deletes(fx);
+    const auto file = fx.db->absent_filter_path();
+    save_fresh_scan(fx, file, 5, word(0xBAD));
+    REQUIRE(unwind_store(*fx.db, 4, 1) == 0);
+    CHECK_FALSE(std::filesystem::exists(file));
+    // The save fails: a directory where its tmp file goes.
+    save_fresh_scan(fx, file, 4, fx.hash_at(4));
+    const std::filesystem::path tmp = file.string() + ".tmp";
+    std::filesystem::create_directory(tmp);
+    REQUIRE(unwind_store(*fx.db, 2, 1) == 0);
+    CHECK(fx.head() == 2);
+    CHECK_FALSE(std::filesystem::exists(file));
+    std::filesystem::remove(tmp);
+    // A file at the target is kept as it is.
+    save_fresh_scan(fx, file, 2, fx.hash_at(2));
+    REQUIRE(unwind_store(*fx.db, 2, 1) == 0);
+    CHECK(std::filesystem::exists(file));
+    std::filesystem::remove(file);
+}
+
+TEST_CASE("absent filter: z6m_import --absent-build (build_absent) inserts the zero keys, fresh and resumed", "[absent]") {
+    Fx fx{"absent-import-build"};
+    seed_zero_keys(*fx.db);
+    const auto file = fx.db->absent_filter_path();
+    const uint64_t h = fx.head();
+    for (const bool resume : {false, true}) {
+        INFO("resume " << resume);
+        std::filesystem::remove(file);
+        if (resume) {  // a partial file at a phase start (cursor zero, not started)
+            AbsenceFilter g{AbsenceFilter::Mode::kOn};
+            REQUIRE(g.begin_build(*fx.db));
+            while (g.scan_pct() == 0) REQUIRE(g.build_step(*fx.db, 2) != AbsenceFilter::kStepError);
+            REQUIRE(g.build_step(*fx.db, 2) != AbsenceFilter::kStepError);
+            REQUIRE(g.save(file, h, fx.hash_at(h)));
+        }
+        REQUIRE(build_absent(*fx.db) == 0);
+        AbsenceFilter f2{AbsenceFilter::Mode::kOn};
+        REQUIRE(f2.load_and_replay(*fx.db, file));
+        REQUIRE(f2.state() == AbsenceFilter::State::kReady);
+        check_zero_keys(f2);
+        CHECK(every_row_maybe(*fx.db, f2) == 2 + 3 + 2);
+    }
+    std::filesystem::remove(file);
 }
