@@ -108,12 +108,14 @@ TEST_CASE("slice-mode: an idle gap times the arm out instead of freezing it in-s
 
 TEST_CASE("slice-mode: the background width is the measured reads/s times the budget, clamped",
           "[warm][slice]") {
-    CHECK(slice_width(500, 10, 24) == 5);
-    CHECK(slice_width(60, 10, 24) == 1);   // 0.6 rounds up to one place
-    CHECK(slice_width(2000, 10, 24) == 20);
-    CHECK(slice_width(5000, 10, 24) == 24);  // never over the warming's own width
-    CHECK(slice_width(5000, 10, 0) == 50);   // no warming width: the 64 place cap is not reached
-    CHECK(slice_width(9000, 10, 0) == 64);
+    CHECK(slice_width(500, 10, 2, 24) == 5);
+    CHECK(slice_width(60, 10, 2, 24) == 2);   // the floor: reads_s is device-wide, the engine's reads inflate it
+    CHECK(slice_width(0, 10, 1, 24) == 1);
+    CHECK(slice_width(0, 10, 4, 24) == 4);
+    CHECK(slice_width(2000, 10, 2, 24) == 20);
+    CHECK(slice_width(5000, 10, 2, 24) == 24);  // never over the warming's own width
+    CHECK(slice_width(5000, 10, 2, 0) == 50);   // no warming width: the 64 place cap is not reached
+    CHECK(slice_width(9000, 10, 2, 0) == 64);
 }
 
 TEST_CASE("slice-mode: the detector folds a stat file's deltas; a closed detector never slices", "[warm][slice]") {

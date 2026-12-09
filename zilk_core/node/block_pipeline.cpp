@@ -1428,7 +1428,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                  (cfg_.slice_mode == SliceMode::kRandom && slice_arm(block.header.number)));
         if (cfg_.slice_mode != SliceMode::kOn) out.slice_arm = slice;
         const unsigned cap = cfg_.warm_width != 0 ? cfg_.warm_width : 64;
-        unsigned w = slice ? slice_width(ss.reads_s, cfg_.slice_read_budget_ms, cap) : 0;
+        unsigned w = slice ? slice_width(ss.reads_s, cfg_.slice_read_budget_ms, cfg_.slice_min_width, cap) : 0;
         if (slice && cfg_.crit_read_gate > 0) w = std::min(w, cfg_.crit_read_gate);
         crit_gate_.set_width(slice ? w : cfg_.crit_read_gate);
         if (slice) out.us.slice_width = w;

@@ -75,10 +75,11 @@ inline void slice_step(SliceState& s, uint64_t reads, uint64_t read_ms, uint64_t
 }
 
 //! The width a slice holds the background readers at: the drive's measured completions per second times a
-//! budget of `budget_ms` queue, at least 1 and never over `cap` (0: no cap, 64).
-inline unsigned slice_width(uint32_t reads_s, uint32_t budget_ms, unsigned cap) noexcept {
+//! budget of `budget_ms` queue, at least `min_w` (1 when 0: reads_s is device-wide, the engine's own reads
+//! inflate it) and never over `cap` (0: no cap, 64).
+inline unsigned slice_width(uint32_t reads_s, uint32_t budget_ms, unsigned min_w, unsigned cap) noexcept {
     const uint64_t w = (uint64_t{reads_s} * budget_ms + 999) / 1000;
-    return static_cast<unsigned>(std::clamp<uint64_t>(w, 1, cap == 0 ? 64 : cap));
+    return static_cast<unsigned>(std::min<uint64_t>(std::max<uint64_t>(w, std::max(1u, min_w)), cap == 0 ? 64 : cap));
 }
 
 //! The store device's read await, sampled. One pread of the stat file per sample; the sampler thread reads
