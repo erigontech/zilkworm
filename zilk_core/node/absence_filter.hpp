@@ -216,9 +216,10 @@ class AbsenceFilter {
     std::unique_ptr<std::atomic<uint64_t>[]> words_;
     uint64_t n_blocks_{0};
     size_t n_words_{0};
-    //! Scan resume: phase + the last key fully processed.
+    //! Scan resume: phase + the last key fully processed (only once `started`: the zero cursor is a real key, 0x0).
     struct Scan {
         uint8_t phase{0};  // 0 accounts, 1 code, 2 storage
+        bool started{false};
         evmc::address acc{};
         evmc::bytes32 slot{};
         evmc::bytes32 code{};

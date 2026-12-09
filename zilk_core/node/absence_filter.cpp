@@ -75,11 +75,13 @@ size_t AbsenceFilter::build_step(const HostDb& db, size_t max_rows) noexcept {
         {
             MDBX_val k = key_val_(scan_.acc), v{};
             int rc = mdbx_cursor_get(c, &k, &v, MDBX_SET_RANGE);
-            if (rc == MDBX_SUCCESS && k.iov_len == 20 && std::memcmp(k.iov_base, scan_.acc.bytes, 20) == 0)
+            if (scan_.started && rc == MDBX_SUCCESS && k.iov_len == 20 &&
+                std::memcmp(k.iov_base, scan_.acc.bytes, 20) == 0)
                 rc = mdbx_cursor_get(c, &k, &v, MDBX_NEXT);  // the resume key is done
             while (rc == MDBX_SUCCESS && n < max_rows) {
                 if (k.iov_len == 20) {
                     std::memcpy(scan_.acc.bytes, k.iov_base, 20);
+                    scan_.started = true;
                     insert_account(scan_.acc);
                     ++n;
                 }
@@ -89,7 +91,8 @@ size_t AbsenceFilter::build_step(const HostDb& db, size_t max_rows) noexcept {
             if (rc != MDBX_NOTFOUND && rc != MDBX_SUCCESS) return kStepError;
             if (rc == MDBX_NOTFOUND) {
                 scan_.phase = 1;
-                scan_.code = evmc::bytes32{};  // the next phase resumes from its own start
+                scan_.started = false;
+                scan_.code = evmc::bytes32{};
             }
         }
     } else if (scan_.phase == 1) {
@@ -99,11 +102,13 @@ size_t AbsenceFilter::build_step(const HostDb& db, size_t max_rows) noexcept {
         {
             MDBX_val k = key_val_(scan_.code), v{};
             int rc = mdbx_cursor_get(c, &k, &v, MDBX_SET_RANGE);
-            if (rc == MDBX_SUCCESS && k.iov_len == 32 && std::memcmp(k.iov_base, scan_.code.bytes, 32) == 0)
+            if (scan_.started && rc == MDBX_SUCCESS && k.iov_len == 32 &&
+                std::memcmp(k.iov_base, scan_.code.bytes, 32) == 0)
                 rc = mdbx_cursor_get(c, &k, &v, MDBX_NEXT);
             while (rc == MDBX_SUCCESS && n < max_rows) {
                 if (k.iov_len == 32) {
                     std::memcpy(scan_.code.bytes, k.iov_base, 32);
+                    scan_.started = true;
                     insert_code(scan_.code);
                     ++n;
                 }
@@ -113,7 +118,8 @@ size_t AbsenceFilter::build_step(const HostDb& db, size_t max_rows) noexcept {
             if (rc != MDBX_NOTFOUND && rc != MDBX_SUCCESS) return kStepError;
             if (rc == MDBX_NOTFOUND) {
                 scan_.phase = 2;
-                scan_.acc = evmc::address{};  // storage scans from its own start
+                scan_.started = false;
+                scan_.acc = evmc::address{};
                 scan_.slot = evmc::bytes32{};
             }
         }
@@ -131,13 +137,14 @@ size_t AbsenceFilter::build_step(const HostDb& db, size_t max_rows) noexcept {
             bool first = true;
             while (rc == MDBX_SUCCESS && n < max_rows) {
                 if (k.iov_len == 20 && d.iov_len >= 32) {
-                    const bool resume_row = first && k.iov_len == 20 && d.iov_len >= 32 &&
+                    const bool resume_row = first && scan_.started &&
                                             std::memcmp(k.iov_base, scan_.acc.bytes, 20) == 0 &&
                                             std::memcmp(d.iov_base, scan_.slot.bytes, 32) == 0;
                     first = false;
                     if (!resume_row) {
                         std::memcpy(scan_.acc.bytes, k.iov_base, 20);
                         std::memcpy(scan_.slot.bytes, d.iov_base, 32);
+                        scan_.started = true;
                         insert_slot(scan_.acc, scan_.slot);
                         ++n;
                     }
@@ -225,7 +232,8 @@ struct Tail {
     uint8_t pad1[12];
     evmc::bytes32 slot;
     evmc::bytes32 code;
-    uint8_t reserved[16];
+    uint8_t started;
+    uint8_t reserved[15];
 };
 static_assert(sizeof(Tail) == 128);
 }  // namespace
@@ -248,6 +256,7 @@ bool AbsenceFilter::save(const std::filesystem::path& file, uint64_t height, con
     tl.acc = scan_.acc;
     tl.slot = scan_.slot;
     tl.code = scan_.code;
+    tl.started = scan_.started ? 1 : 0;
     constexpr off_t kBitsAt = sizeof(Header) + sizeof(Tail);
     bool ok = ::write(fd, &h, sizeof h) == static_cast<ssize_t>(sizeof h) &&
               ::write(fd, &tl, sizeof tl) == static_cast<ssize_t>(sizeof tl);
@@ -340,7 +349,7 @@ bool AbsenceFilter::load_bits_(const std::filesystem::path& file, Tag& tag) noex
         drop_bits_();
         return false;
     }
-    scan_ = Scan{tl.phase, tl.acc, tl.slot, tl.code};
+    scan_ = Scan{tl.phase, tl.started != 0, tl.acc, tl.slot, tl.code};
     rows_total_.store(h.n_keys, std::memory_order_relaxed);
     rows_done_.store(tl.rows_done, std::memory_order_relaxed);
     tag = Tag{h.height, h.head_hash};

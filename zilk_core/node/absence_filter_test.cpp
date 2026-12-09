@@ -652,3 +652,65 @@ TEST_CASE("absent filter: a build killed at any cursor resumes from its partial 
     }
     CHECK(finished);  // the loop reached a complete scan: every cursor position was a kill point
 }
+
+namespace {
+//! The all-zero key in every table (mainnet has account 0x0), written past the filter, plus neighbours.
+void seed_zero_keys(HostDb& db) {
+    const evmc::address z{};
+    const evmc::bytes32 zw{};
+    auto w = db.begin_write();
+    REQUIRE(w.has_value());
+    REQUIRE(db.put_account(*w, z, acc_row(1)).has_value());
+    REQUIRE(db.put_account(*w, addr(6001), acc_row(2)).has_value());
+    REQUIRE(db.put_storage(*w, z, zw, word(1)).has_value());
+    REQUIRE(db.put_storage(*w, z, word(6002), word(2)).has_value());
+    REQUIRE(db.put_storage(*w, addr(6001), zw, word(3)).has_value());
+    REQUIRE(db.put_code(*w, zw, ByteView{Bytes{0x60, 0x00}}).has_value());
+    REQUIRE(db.put_code(*w, word(6003), ByteView{Bytes{0x60, 0x01}}).has_value());
+    REQUIRE(w->commit().has_value());
+}
+void check_zero_keys(const AbsenceFilter& f) {
+    CHECK(f.probe_account(evmc::address{}));
+    CHECK(f.probe_slot(evmc::address{}, evmc::bytes32{}));
+    CHECK(f.probe_slot(addr(6001), evmc::bytes32{}));
+    CHECK(f.probe_code(evmc::bytes32{}));
+}
+}  // namespace
+
+TEST_CASE("absent filter: a fresh scan inserts the all-zero key of every table", "[absent]") {
+    Fx fx{"absent-zero"};
+    seed_zero_keys(*fx.db);
+    for (const size_t chunk : {size_t{1}, size_t{2}, AbsenceFilter::kScanChunk}) {
+        INFO("chunk " << chunk);
+        AbsenceFilter g{AbsenceFilter::Mode::kOn};
+        REQUIRE(g.begin_build(*fx.db));
+        while (!g.scan_done()) REQUIRE(g.build_step(*fx.db, chunk) != AbsenceFilter::kStepError);
+        g.finish_build();
+        check_zero_keys(g);
+        CHECK(every_row_maybe(*fx.db, g) == 2 + 3 + 2);
+    }
+}
+
+TEST_CASE("absent filter: a scan resumed at any cursor (phase starts included) keeps the zero keys", "[absent]") {
+    Fx fx{"absent-zero-resume"};
+    seed_zero_keys(*fx.db);
+    TempDir dir;
+    const auto file = dir.path / "store.absent";
+    const uint64_t h = fx.head();
+    bool done = false;
+    for (unsigned k = 0; !done && k < 20; ++k) {
+        INFO("steps " << k);
+        AbsenceFilter g{AbsenceFilter::Mode::kOn};
+        REQUIRE(g.begin_build(*fx.db));
+        for (unsigned i = 0; i < k && !g.scan_done(); ++i) REQUIRE(g.build_step(*fx.db, 1) != AbsenceFilter::kStepError);
+        done = g.scan_done();
+        REQUIRE(g.save(file, h, fx.hash_at(h)));
+        AbsenceFilter f2{AbsenceFilter::Mode::kOn};
+        REQUIRE(f2.load_and_replay(*fx.db, file));
+        while (!f2.scan_done()) REQUIRE(f2.build_step(*fx.db, 1) != AbsenceFilter::kStepError);
+        f2.finish_build();
+        check_zero_keys(f2);
+        CHECK(every_row_maybe(*fx.db, f2) == 2 + 3 + 2);
+    }
+    CHECK(done);
+}
