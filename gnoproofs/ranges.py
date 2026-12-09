@@ -63,7 +63,7 @@ def work_of(system, a, durations, sr):
                 w[k] = v
         if "wrapMs" not in w and prove("wrap"):
             w["proveMs"] = prove("wrap")
-    return {k: v for k, v in w.items() if v not in (None, 0) or k == "waitMs"}
+    return {k: v for k, v in w.items() if v not in (None, 0) or k == "chainMs"}
 
 
 def leg(a, full=False, system="zisk"):
@@ -237,9 +237,9 @@ def detail(db, first, last, now=None, roles=mb.ROLES, explorers=None):
     ln = line((first, last), legs, sett, ts.get(last), now, actives(db, roles), explorers or {}, full=True)
     why(db, (first, last), legs, ln)
     stamp = [ts.get(n) for n in (first, last)]
-    ln["wait_ms"] = next((w["waitMs"] for n in ("zisk", "airbender") for w in [(ln.get(n) or {}).get("work") or {}] if w.get("waitMs")), None)
-    if ln["wait_ms"] is None and None not in stamp and last > first:
-        ln["wait_ms"] = (stamp[1] - stamp[0]) * 1000
+    ln["chain_ms"] = next((w["chainMs"] for n in ("zisk", "airbender") for w in [(ln.get(n) or {}).get("work") or {}] if w.get("chainMs")), None)
+    if ln["chain_ms"] is None and None not in stamp and last > first:
+        ln["chain_ms"] = (stamp[1] - stamp[0]) * 1000
     ln["settlements"] = [dict(mb.settlement(s), l1_block=s["anvil_block"], contract=s["contract"]) for s in sett]
     ids = ids_of(roles, None)
     rows = db.execute(f"""SELECT p.* FROM proof p JOIN block b ON b.number=p.block_number AND b.hash=p.claimed_hash

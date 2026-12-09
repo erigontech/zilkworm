@@ -1260,12 +1260,13 @@ class Loop:
         elif kind == "wrap":
             add("wrapMs", as_int(e.get("wrapMs")) if as_int(e.get("wrapMs")) is not None else as_int(e.get("proveMs")))
 
-    def wait_ms(self, f, t):
+    def chain_ms(self, f, t):
+        """Chain time: first to last block timestamp."""
         a, b = (self.blocks.get(n) or {} for n in (f, t))
         return (b["timestamp"] - a["timestamp"]) * 1000 if a.get("timestamp") and b.get("timestamp") else None
 
     def range_work(self, job):
-        out = {"v": 1, "waitMs": self.wait_ms(job.f, job.t), **job.work}
+        out = {"v": 1, "chainMs": self.chain_ms(job.f, job.t), **job.work}
         return {k: v for k, v in out.items() if v is not None}
 
     def range_block(self, job, e):
@@ -1945,7 +1946,7 @@ class Loop:
     def ab_work(self, job, ab):
         sm = ab.get("stageMs") or {}
         wrap = [sm[k] for k in ("recursion", "compression", "l1Wrap") if sm.get(k) is not None]
-        out = {"v": 1, "waitMs": self.wait_ms(job.f, job.t), "uploadMs": ab.get("uploadMs"), "batchMs": ab.get("batchMs"),
+        out = {"v": 1, "chainMs": self.chain_ms(job.f, job.t), "uploadMs": ab.get("uploadMs"), "batchMs": ab.get("batchMs"),
                "joinMs": sm.get("aggregation"), "wrapMs": sum(wrap) if wrap else None}
         return {k: v for k, v in out.items() if v is not None}
 

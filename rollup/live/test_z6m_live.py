@@ -628,7 +628,7 @@ class ForwardTest(ZiskBase):
                   self.ev("fold", foldMs=174, proveMs=171), self.ev("wrap", wrapMs=3737, proveMs=3830)):
             loop.handle_driver_event(job, e)
         w = loop.range_work(job)
-        self.assertEqual(w, {"v": 1, "waitMs": 45000, "witnessMs": 37, "uploadMs": 281, "queueMs": 9822, "blockMs": 18913,
+        self.assertEqual(w, {"v": 1, "chainMs": 45000, "witnessMs": 37, "uploadMs": 281, "queueMs": 9822, "blockMs": 18913,
                              "blockProofs": [{"first": 5, "last": 6, "proveMs": 18913}], "foldMs": 174, "wrapMs": 3737})
         loop.terminal = 6
         loop.finish_range(job, None, "already settled")
@@ -643,8 +643,8 @@ class ForwardTest(ZiskBase):
         loop.blocks[5], loop.blocks[6] = {"timestamp": 1000}, {"timestamp": 1005}
         ab = {"uploadMs": 106, "batchMs": [8682, 8596],
               "stageMs": {"aggregation": 890, "recursion": 1815, "compression": 1479, "l1Wrap": 12705, "batch": 8596}}
-        self.assertEqual(loop.ab_work(job, ab), {"v": 1, "waitMs": 5000, "uploadMs": 106, "batchMs": [8682, 8596], "joinMs": 890, "wrapMs": 15999})
-        self.assertEqual(loop.ab_work(job, {}), {"v": 1, "waitMs": 5000})
+        self.assertEqual(loop.ab_work(job, ab), {"v": 1, "chainMs": 5000, "uploadMs": 106, "batchMs": [8682, 8596], "joinMs": 890, "wrapMs": 15999})
+        self.assertEqual(loop.ab_work(job, {}), {"v": 1, "chainMs": 5000})
 
     def test_wrap_tags_reach_calldata_and_settle(self):
         loop, job = self.range_loop()

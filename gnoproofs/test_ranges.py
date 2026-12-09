@@ -191,10 +191,10 @@ class Detail(unittest.TestCase):
     def test_range_from_the_new_loop_carries_work_and_the_wait_apart_from_the_spans(self):
         db = today()
         db.execute("UPDATE aggregate SET work=? WHERE prover_id=? AND range_from=101", (json.dumps(
-            {"v": 1, "waitMs": 45000, "witnessMs": 200, "uploadMs": 540, "blockMs": 36600, "foldMs": 180, "wrapMs": 3770}), Z))
+            {"v": 1, "chainMs": 45000, "witnessMs": 200, "uploadMs": 540, "blockMs": 36600, "foldMs": 180, "wrapMs": 3770}), Z))
         d = ranges.detail(db, 101, 110, now=NOW)
-        self.assertEqual(d["zisk"]["work"], {"waitMs": 45000, "witnessMs": 200, "uploadMs": 540, "blockMs": 36600, "foldMs": 180, "wrapMs": 3770})
-        self.assertEqual((d["wait_ms"], d["zisk"]["stages"]["witness"]), (45000, 9000))
+        self.assertEqual(d["zisk"]["work"], {"chainMs": 45000, "witnessMs": 200, "uploadMs": 540, "blockMs": 36600, "foldMs": 180, "wrapMs": 3770})
+        self.assertEqual((d["chain_ms"], d["zisk"]["stages"]["witness"]), (45000, 9000))
 
     def test_range_from_the_old_loop_has_what_its_events_carried_and_the_wait_from_block_times(self):
         db = today()
@@ -207,7 +207,7 @@ class Detail(unittest.TestCase):
         d = ranges.detail(db, 101, 110, now=NOW)
         self.assertEqual(d["zisk"]["work"], {"blockMs": 36592, "foldMs": 182, "wrapMs": 3770})
         self.assertEqual(d["airbender"]["work"], {"uploadMs": 106, "joinMs": 890, "wrapMs": 15999})
-        self.assertEqual(d["wait_ms"], 45000)
+        self.assertEqual(d["chain_ms"], 45000)
         old = ranges.detail(today(), 91, 100, now=NOW)
         self.assertEqual((old["zisk"]["work"], old["airbender"]["work"]), ({}, {}))
         db.execute("UPDATE aggregate SET stage_real=? WHERE prover_id=? AND range_from=91", (json.dumps({"wrap": {"proveMs": 24000}}), AB))

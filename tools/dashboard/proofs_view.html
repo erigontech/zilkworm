@@ -565,7 +565,7 @@ function detail(d, hit){
         x.url ? ext(x.url, x.tx, "mono tx") : h("span", {class:"mono tx"}, x.tx), h("br"), x.at ? stamp(x.at) + (d.last_ts ? `, ${dur(x.at - d.last_ts)} after the last block` : "") : ""))
       : h("p", null, st && st.status === "reported" ? ["posted, not read on chain yet · ", st.url ? ext(st.url, short(st.tx), "mono") : short(st.tx)] : st && st.reason ? st.reason : d.note ? d.note : d.state === "failed" || d.state === "unsettled" ? "not settled" : "not settled yet"));
   return h("div", {class:"detail"}, h("div", {class:"tablewrap"}, (d.block_rows || []).length ? blockTable(d, hit) : h("div", {class:"empty"}, "Block records of this range are no longer kept.")),
-    h("div", {class:"facts"}, d.wait_ms ? h("div", null, h("h3", null, "Waiting for blocks"), h("p", null, [h("b", null, secs(d.wait_ms)), " from the first block of the range to the last; proving of the first batch runs meanwhile"])) : null,
+    h("div", {class:"facts"}, d.chain_ms ? h("div", null, h("h3", null, `Chain time, ${d.blocks} blocks`), h("p", {title:"The node writes each witness as its block arrives; the first batch is proved while the later blocks are produced."}, [h("b", null, secs(d.chain_ms)), " from the first block of the range to the last, by block timestamp"])) : null,
       legFacts("zisk", d.zisk, d), legFacts("airbender", d.airbender, d), sett));
 }
 async function loadDetail(key){

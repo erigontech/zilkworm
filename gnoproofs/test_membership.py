@@ -250,9 +250,9 @@ class Batches(unittest.TestCase):
                                 remoteStageMs={"prove": 36785, "queue": 32789}), "TP")
         self.assertEqual(json.loads(db.execute("SELECT stage_real FROM aggregate WHERE prover_id=?", (Z,)).fetchone()[0])["block"]["proveMs"], 36592)
         ix.on_event(db, AB, dict(base, stage="range", status="done", durations={"upload": 106, "proof": 24868}, totalMs=24974,
-                                 work={"v": 1, "waitMs": 45000, "uploadMs": 106}), "AB3")
+                                 work={"v": 1, "chainMs": 45000, "uploadMs": 106}), "AB3")
         a = db.execute("SELECT * FROM aggregate").fetchone()
-        self.assertEqual(json.loads(a["work"]), {"v": 1, "waitMs": 45000, "uploadMs": 106})
+        self.assertEqual(json.loads(a["work"]), {"v": 1, "chainMs": 45000, "uploadMs": 106})
         self.assertEqual(json.loads(a["durations"]), {"upload": 106, "proof": 24868})
         self.assertEqual(json.loads(a["stage_real"])["wrap"]["remoteStageMs"], {"aggregation": 890, "l1Wrap": 12705})
         ix.on_event(db, AB, dict(base, stage="range", status="done", durations={"upload": 1}, totalMs=1, ts="2027-01-15T08:00:05Z"), "AB3")
