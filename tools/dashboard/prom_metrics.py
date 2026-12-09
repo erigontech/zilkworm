@@ -30,7 +30,7 @@ META = {
     "z6m_prover_last_proof_timestamp_seconds": ("gauge", "Unix time of the newest real proof."),
     "z6m_prover_lag_blocks": ("gauge", "Reference head minus the newest block a real prover proved."),
     "z6m_prover_prove_seconds": ("gauge", "Block proof time over the last hour."),
-    "z6m_prover_within_5s_ratio": ("gauge", "Share of block proofs in the last hour proved within 5 seconds."),
+    "z6m_prover_block_to_proof_seconds": ("gauge", "Time from a block's timestamp to its proof over the last hour, stat p50 or p90."),
     "z6m_prover_coverage_ratio": ("gauge", "Share of blocks with a proof inside the window."),
     "z6m_prover_range_prove_seconds": ("gauge", "Total time of the newest finished range proof."),
     "z6m_proving_lag_blocks": ("gauge", "Chain tip minus proven head, from the live loop."),

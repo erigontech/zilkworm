@@ -56,11 +56,11 @@ groups:
         annotations:
           summary: "{{ $labels.prover }} proved {{ $value | humanizePercentage }} of blocks in the last hour"
       - alert: Z6mBlockProofsSlow
-        expr: z6m_prover_within_5s_ratio < 0.9
+        expr: z6m_prover_block_to_proof_seconds{stat="p50"} > 90
         for: 15m
         labels: {severity: warning}
         annotations:
-          summary: "Only {{ $value | humanizePercentage }} of {{ $labels.prover }} block proofs finish within 5 s"
+          summary: "{{ $labels.prover }} median block to proof is {{ $value | humanizeDuration }}"
       - alert: Z6mLoopError
         expr: z6m_loop_has_error == 1
         for: 5m

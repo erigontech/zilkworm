@@ -564,7 +564,7 @@
     {
       "id": 19,
       "type": "timeseries",
-      "title": "Share of block proofs within 5 s",
+      "title": "Block to proof, median (1 h)",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -582,13 +582,13 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "z6m_prover_within_5s_ratio{chain_id=~\"$chain_id\"}",
-          "legendFormat": "{{prover}}"
+          "expr": "z6m_prover_block_to_proof_seconds{chain_id=~\"$chain_id\"}",
+          "legendFormat": "{{prover}} {{stat}}"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "percentunit"
+          "unit": "s"
         },
         "overrides": []
       }

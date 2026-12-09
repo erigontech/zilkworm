@@ -124,7 +124,8 @@ def metric_samples(d, head, now, tracker_age):
         pid, lab = p["id"], dict(prover=p["id"])
         lat = (p.get("latency_1h") or {}).get("proving") or {}
         out += [("z6m_prover_prove_seconds", dict(lab, stat=q), lat.get(k) and lat[k] / 1000) for q, k in (("p50", "p50_ms"), ("p90", "p90_ms"))]
-        out.append(("z6m_prover_within_5s_ratio", lab, lat.get("share_le_5s")))
+        l1 = p.get("latency_1h") or {}
+        out += [("z6m_prover_block_to_proof_seconds", dict(lab, stat=q), l1.get(k) and l1[k] / 1000) for q, k in (("p50", "block_to_proof_p50_ms"), ("p90", "block_to_proof_p90_ms"))]
         out += [("z6m_prover_coverage_ratio", dict(lab, window=w), (p.get("coverage_" + k) or {}).get("share")) for w, k in (("1h", "1h"), ("all", "all"))]
     for pid, (last_at, top) in sorted(prover_tops(d, now - 86400).items()):
         lab = dict(prover=pid)

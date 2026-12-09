@@ -80,12 +80,13 @@ class Views(unittest.TestCase):
                                                     settledLag=20, settleHalted=False, lastError=None, updatedAt="2027-01-15T08:00:00.000Z"),
                             headline={"zilkworm-zisk": dict(kind="real", block_proofs=5, ranges_done=2), "_settlements": dict(sepolia=1, local=5)})
         d["summary"]["provers"] = [dict(id="zilkworm-zisk", coverage_all=dict(share=0.9), coverage_1h=dict(share=1.0),
-                                        latency_1h=dict(proving=dict(p50_ms=3500, p90_ms=4000, share_le_5s=0.99)))]
+                                        latency_1h=dict(proving=dict(p50_ms=3500, p90_ms=4000), block_to_proof_p50_ms=29500))]
         d["aggregates"]["items"][0].update(witness_bytes=1000, durations=dict(witness=2500), total_ms=9000)
         d["settlements"]["items"][1].update(proof_system="2of2", tx_hash="0x2of2")
         t = text(pv.metric_samples(d, 1000, NOW, 3.0))
         for want in ['z6m_settlement_verified_legs{chain_id="100",settle_chain_id="31337"} 2','z6m_proving_lag_blocks{chain_id="100"} 10', 'z6m_loop_state{chain_id="100",state="proving"} 1',
                      'z6m_prover_prove_seconds{chain_id="100",prover="zilkworm-zisk",stat="p90"} 4.0',
+                     'z6m_prover_block_to_proof_seconds{chain_id="100",prover="zilkworm-zisk",stat="p50"} 29.5',
                      'z6m_witness_size_bytes{chain_id="100",prover="zilkworm-zisk"} 1000',
                      'z6m_witness_generation_seconds{chain_id="100",prover="zilkworm-zisk"} 2.5',
                      'z6m_settlements_total{chain_id="100",target="public"} 1',
@@ -95,6 +96,8 @@ class Views(unittest.TestCase):
                      'z6m_node_lag_blocks{chain_id="100"} 0']:
             self.assertIn(want, t)
         self.assertNotIn("zilkworm-mock", t)
+        self.assertNotIn("within_5s", t)
+        self.assertNotIn('block_to_proof_seconds{chain_id="100",prover="zilkworm-zisk",stat="p90"}', t)  # absent from the summary
         self.assertNotRegex(t, r'z6m_prover_lag_blocks\{[^}]*prover="zilkworm"\}')  # MOCK loop is not a prover lag
         for ln in t.splitlines():
             self.assertTrue(ln.startswith("#") or LINE.match(ln), ln)

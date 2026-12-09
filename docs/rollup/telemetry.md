@@ -56,7 +56,7 @@ The dashboard accepts only listed `Host` headers. Add the name Prometheus uses w
 | `z6m_prover_block_proofs_total` | counter | Block proofs recorded, labels `prover`, `kind` (real or mock) |
 | `z6m_prover_range_proofs_total` | counter | Range proofs finished, labels `prover`, `kind` |
 | `z6m_prover_prove_seconds` | gauge | Block proof time over the last hour, `stat` p50, p90 |
-| `z6m_prover_within_5s_ratio` | gauge | Share of block proofs in the last hour within 5 s |
+| `z6m_prover_block_to_proof_seconds` | gauge | Block timestamp to block proof ready over the last hour, `stat` p50 (p90 when the tracker reports it) |
 | `z6m_prover_coverage_ratio` | gauge | Share of blocks with a proof, `window` 1h or all |
 | `z6m_prover_range_prove_seconds` | gauge | Total time of the newest finished range proof |
 | `z6m_prover_range_proofs_in_flight` | gauge | Range proofs running, among the newest 500 (queue depth) |
@@ -105,7 +105,7 @@ Present only when `eez_shadow` and `eez_onchain` view options are set.
 | Z6mProvingLagHigh | `z6m_proving_lag_blocks > 64` for 5m |
 | Z6mNoProofRecently | no real proof from a prover for 10 minutes |
 | Z6mCoverageDrop | 1 h coverage below 95% for 15m |
-| Z6mBlockProofsSlow | under 90% of block proofs within 5 s for 15m |
+| Z6mBlockProofsSlow | median block to proof over 90 s for 15m |
 | Z6mLoopError, Z6mLoopStatusStale | loop error for 5m, or heartbeat older than 60 s |
 | Z6mStateRootMismatch | open `publics_mismatch` incident |
 | Z6mSettlementHalted | settlement halted |
