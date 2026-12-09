@@ -15,11 +15,13 @@ An Ethproofs-style tracker of block proofs for Gnosis mainnet (chain 100). One P
 | Settlement chains | `settlement_chains[]`: `name`, `chain_id`, `rpc` (public JSON-RPC, read only), `explorer_tx` and `explorer_address` (links with `<hash>` or `<addr>`), `contracts[]` (`address`, `from_block`, `label`, `elf_label`, optional `deployment` json). `RangeVerified` logs are scanned from `from_block` in 20,000-block steps, at most every `settle_poll_s` (60) seconds, with a cursor per contract |
 | Contract keys | `settlement_keys`: what the contract in use must hold (`legs` in order, per leg `programVK`, `rootC`, `recurserVK`; `threshold`, `chain_id`, `poster`, `guest_elf_sha256`, `airbender_guest_sha256`). The tracker reads `legCount`, `leg(i)`, `threshold`, `poster` and `chainId` of the contract in `deployment.json` every `onchain_poll_s` (600) seconds and reports both with `match`; `ci_guest_repro` is a link to the CI run that rebuilds the guest program |
 | Retired provers | `retired_provers[]`: prover ids kept in the history but left out of the prover lists |
+| Proofs page panels | `proof_systems[]` (`name`, `rows` of label and value; shown as written), `derive_url` (link for the key derivation doc), optional `gas_price_gwei` and `eth_usd` (both absent by default; set, they turn settle gas into ETH and USD per range and per day) |
+| EEZ page | Under `eez`: `slot_s` (60), `public_slot_s` (12), `both_proofs_s` ([29, 40]), `timing_note`, `status_rows[]` (`shape`, `accepted`, `verifiers`, `slot_s`, `note`) |
 | Another prover | Add a source with its own `prover` id and `events` path and restart. Proof rows are per prover and block, so several proofs per block are kept |
 | Multi-block proofs | A `block` event with `proofBlocks` > 1 (`proofFirst`, `proofLast`, `proofProveMs`) is one row per covered block sharing one proof: `proving_ms` is the per-block share, `proof_prove_ms` the whole proof's time. The proof's public values (anchor = parent of `proofFirst`, terminal = `proofLast`) are checked against Erigon for every covered block. Coverage counts every block in the span |
 | Per-block prover events | Lines with `event` proof or skipped (Airbender) map onto block events: `cycles` to steps, `timings.proveMs` to proving time, `timings.totalMs` to wall time, `verified` to the prover-reported verifier result |
 | Real or mock | Per event: a `tool` of `mock` or `fake` is mock, else its `real` flag, else its `backend`; unknown counts as mock. `prover`, `tool`, `proofBytes`, `proveMs` (alias `provingMs`), `gpu` (alias `gpuId`) and `hardwareId` are read when present |
-| Verifier | `verify_proof` in `indexer.py` is the one place to call a real verifier |
+| Verifier | `verify_proof` in `indexer.py` is the one place to call a real verifier; none is wired, the on-chain settlement is the check |
 
 ## Endpoints
 
