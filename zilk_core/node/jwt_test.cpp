@@ -6,6 +6,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <cstring>
 #include <string>
 
@@ -203,4 +204,59 @@ TEST_CASE("constant_time_eq is correct regardless of mismatch position", "[node]
     Bytes shorter(31, 0x5A);
     CHECK_FALSE(
         constant_time_eq(ByteView{a.data(), a.size()}, ByteView{shorter.data(), shorter.size()}));
+}
+
+TEST_CASE("the prepared key answers exactly as the secret does", "[node][jwt]") {
+    // The server path (JwtKey): a prepared key must not change one answer.
+    const auto k = secret();
+    const ByteView kv{k.data(), k.size()};
+    const JwtKey key{kv};
+    const auto tok = mint(R"({"alg":"HS256","typ":"JWT"})", R"({"iat":1000})", kv);
+    const auto none_tok = mint(R"({"alg":"none","typ":"JWT"})", R"({"iat":1000})", kv);
+    auto tampered = tok;
+    tampered.back() = (tampered.back() == 'A') ? 'B' : 'A';
+    const auto reordered = mint(R"({"typ":"JWT", "alg":"HS256"})", R"({"iat":1000})", kv);
+    const auto no_typ = mint(R"({"alg":"HS256"})", R"({"iat":1000})", kv);
+    const std::array<const std::string*, 5> tokens{&tok, &none_tok, &tampered, &reordered, &no_typ};
+    for (const std::string* t : tokens) {
+        for (const int64_t now : {1000, 1059, 1061}) {
+            const auto plain = jwt_verify(*t, kv, now);
+            const auto prepared = jwt_verify(*t, key, now);
+            CHECK(plain.has_value() == prepared.has_value());
+            if (!plain.has_value()) CHECK(plain.error() == prepared.error());
+        }
+    }
+    CHECK(jwt_verify(reordered, key, 1000).has_value());  // a header that is not the literal takes the DOM
+    CHECK(jwt_verify(no_typ, key, 1000).has_value());
+}
+
+TEST_CASE("the iat fast path accepts exactly what the DOM does", "[node][jwt]") {
+    const auto k = secret();
+    const ByteView kv{k.data(), k.size()};
+    struct Case {
+        const char* payload;
+        int64_t now;
+        bool ok;
+        JwtError err;
+    };
+    const Case cases[] = {
+        {R"({"iat":1000})", 1000, true, JwtError::kMalformed},
+        {R"({"iat": 1000})", 1000, true, JwtError::kMalformed},   // whitespace: the DOM
+        {R"({"iat":1000,"x":1})", 1000, true, JwtError::kMalformed},  // another member: the DOM
+        {R"({"iat":01000})", 1000, false, JwtError::kMissingIat},    // not JSON's number
+        {R"({"iat":-5})", 1000, false, JwtError::kStaleIat},         // the DOM's negative integer
+        {R"({"iat":9223372036854775807})", 1000, false, JwtError::kStaleIat},
+        // Past uint64: the DOM throws, as it did before the fast path.
+        {R"({"iat":99999999999999999999999})", 1000, false, JwtError::kMissingIat},
+        {R"({"iat":1000.0})", 1000, false, JwtError::kMissingIat},
+        {R"({"iat":"1000"})", 1000, false, JwtError::kMissingIat},
+    };
+    for (const auto& c : cases) {
+        CAPTURE(c.payload);
+        const auto tok = mint(R"({"alg":"HS256","typ":"JWT"})", c.payload, kv);
+        for (const auto& r : {jwt_verify(tok, kv, c.now), jwt_verify(tok, JwtKey{kv}, c.now)}) {
+            CHECK(r.has_value() == c.ok);
+            if (!r.has_value()) CHECK(r.error() == c.err);
+        }
+    }
 }
