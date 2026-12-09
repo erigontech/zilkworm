@@ -188,6 +188,81 @@ def fs_key(path):
     return f"{v.f_blocks * v.f_frsize}:{v.f_files}"
 
 
+MOUNT_ESC = re.compile(r"\\([0-7]{3})")
+
+
+def mount_of(path):
+    """(source, mount point) of the filesystem holding path, deepest mount point first."""
+    rp = os.path.realpath(path)
+    out = []
+    try:
+        with open("/proc/mounts") as f:
+            for line in f:
+                p = line.split()
+                if len(p) >= 2:
+                    out.append((MOUNT_ESC.sub(lambda m: chr(int(m.group(1), 8)), p[0]),
+                                MOUNT_ESC.sub(lambda m: chr(int(m.group(1), 8)), p[1])))
+    except OSError:
+        pass
+    for src, mp in sorted(out, key=lambda x: -len(x[1])):
+        if rp == mp or rp.startswith(mp.rstrip("/") + "/"):
+            return src, mp
+    return None, None
+
+
+def block_dev(src):
+    """The /sys/block entry behind a /dev mount source: /dev/nvme1n1p2 -> nvme1n1, /dev/dm-0 -> dm-0."""
+    if not src or not src.startswith("/dev/"):
+        return None
+    b = os.path.basename(os.path.realpath(src))
+    while b:
+        if os.path.exists("/sys/block/" + b):
+            return b
+        if b[-1].isdigit():
+            b = b.rstrip("0123456789")
+        elif b[-1] == "p":
+            b = b[:-1]
+        else:
+            return None
+    return None
+
+
+def block_size(dev):
+    """Bytes of a block device: /sys/block/<dev>/size counts 512-byte sectors, device/size is bytes when present."""
+    for p, mult in ((f"/sys/block/{dev}/size", 512), (f"/sys/block/{dev}/device/size", 1)):
+        try:
+            n = int(open(p).read().strip())
+            if n > 0:
+                return n * mult
+        except (OSError, ValueError):
+            pass
+    return 0
+
+
+def disk_label(path):
+    """Disk model and capacity of the filesystem holding path: /sys/block model + size (readable in the container),
+    else the mount source + statvfs size; None when neither is known. Units are explicit binary GiB/TiB."""
+    try:
+        v = os.statvfs(path)
+        total = v.f_blocks * v.f_frsize
+    except OSError:
+        total = 0
+    src, _ = mount_of(path)
+    dev = block_dev(src)
+    model = ""
+    if dev:
+        try:
+            model = open(f"/sys/block/{dev}/device/model").read().strip()
+        except OSError:
+            pass
+    cap = block_size(dev)
+    if not (1 << 30) <= cap <= 100 << 40:
+        cap = total
+    name = model or src or ""
+    cap_s = f"{cap / 2**40:.1f} TiB" if cap >= 1 << 40 else f"{cap / 2**30:.0f} GiB"
+    return f"{name} · {cap_s}" if name and cap else (name or None)
+
+
 def proc_age(cid):
     """Seconds since the container's youngest process started (z6m_node under the runner shell); None if unknown."""
     try:
@@ -415,7 +490,8 @@ class Status:
         for name, path in self.cfg["disks"].items():
             try:
                 du = shutil.disk_usage(path)
-                disk[name] = dict(dev=fs_key(path), full_pct=round(100 * du.used / (du.used + du.free)))  # full_pct: alert only
+                disk[name] = dict(dev=fs_key(path), full_pct=round(100 * du.used / (du.used + du.free)),  # full_pct: alert only
+                                   free_gib=round(du.free / (1 << 30), 1), label=disk_label(path))
                 sz = self.sizes.get(name)
                 if sz is not None:
                     disk[name]["size_gib"] = round(sz / (1 << 30), 1)  # zilkworm's files under the path
@@ -553,7 +629,8 @@ def render(S, width):
     L.append("")
     sv = " ".join(f"{(C['g'] if c['status'] == 'running' else C['r'])}{clean(k)}{C['x']}" for k, c in st_.get("containers", {}).items())
     un = " ".join(f"{(C['g'] if v == 'active' else C['y'])}{clean(k)}{C['x']}" for k, v in st_.get("units", {}).items())
-    dk = "  ".join(f"{clean(k)} {v['size_gib']} GiB" for k, v in st_.get("disk", {}).items() if v.get("size_gib") is not None)
+    dk = "  ".join(f"{clean(k)} {v['size_gib']} GiB used, {v['free_gib']} GiB free" for k, v in st_.get("disk", {}).items()
+                    if v.get("size_gib") is not None and v.get("free_gib") is not None)
     us, ru = st_.get("usage"), ""
     if us:
         nd = us.get("node")

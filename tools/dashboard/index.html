@@ -611,9 +611,11 @@ const mkey = items => h("div", {class:"mkey"}, ...items.map(([c, t, v]) => h("sp
 function render(){
   renderChrome();
   const st = S.status || {}, bad = S.bad || [], wn = S.wn, data = rows(); DATA = data;
-  clear($("heroV")).append(wn && wn.mgas_s != null ? fmt(wn.mgas_s) : "–", h("small", null, "Mgas/s"));
+  const cur = data.length ? data.slice().reverse().find(r => r.follow && r.pay > 0) : null;  // headline: the latest block's own gas / time
+  clear($("heroV")).append(cur ? fmt(cur.gas * 1000 / cur.pay) : "–", h("small", null, "Mgas/s"));
   const stl = (S.stalls || []).slice(-3).map(x => `${x[0]} +${x[1]} blocks (${Math.round(x[2] / 60)} min)`).join(", ");
-  $("heroS").textContent = (wn ? `average over the last ${wn.n} steady blocks` : "no steady blocks yet")
+  $("heroS").textContent = (cur ? "latest block · its own gas / processing time" : "no steady blocks yet")
+    + (wn && wn.mgas_s != null ? ` · mean ${fmt(wn.mgas_s, 0)} Mgas/s over the last ${wn.n} steady blocks` : "")
     + (S.warm_left ? ` · warming up: ${S.warm_left} blocks left, not counted` : "") + (stl ? ` · stalled at ${stl}` : "");
   clear($("miniGas")).append(wn ? fmt(wn.mgas_blk) : "–", h("small", null, "Mgas"));
   const live = data.filter(r => r.follow);
@@ -671,20 +673,22 @@ function render(){
       meter:[{pct:pa, color:sev}, {pct:pf, color:"--s1soft"}],
       key: mkey([[sev, "process", `${fmt(nd.anon_gib, 1)} GiB`], ["--s1soft", "page cache", `${fmt(nd.file_gib, 1)} GiB`], ["--grid", "free", `${fmt(Math.max(0, cp - nd.mem_gib), 1)} GiB`]])}));
   }
-  // storage: zilkworm's own files per disk (database vs exports); the disk's fill shows only as an alert
+  // storage: zilkworm's own files per disk (database vs exports) plus the filesystem's free space; the bar totals both
   const fs = new Map();
   for (const [k, v] of disks){ if (v.size_gib == null) continue; const key = v.dev ?? k; if (!fs.has(key)) fs.set(key, []); fs.get(key).push([k, v]); }
   if (fs.size){
     out.push(h("div", {class:out.length ? "sect" : "sect first"}, "Storage"));
     for (const grp of fs.values()){
       const sz = ex => grp.filter(([k]) => /^export/i.test(k) === ex).reduce((a, [, v]) => a + v.size_gib, 0);
-      const db = sz(false), exp = sz(true), all = db + exp, full = grp[0][1].full_pct;
+      const v0 = grp[0][1], db = sz(false), exp = sz(true), all = db + exp, free = v0.free_gib, total = all + (free || 0), full = v0.full_pct;
       const gib = g => g < 10 ? `${fmt(g, 1)} GiB` : `${int(Math.round(g))} GiB`;
-      const segs = [["--s1", "database", db]].concat(exp ? [["--s1soft", "exports", exp]] : []);
-      out.push(h("div", {title:"zilkworm's files only: database = node store + extent dirs; exports = witnesses, diffs, checkpoints; refreshed every 2 min"},
-        h("div", {class:"rows"}, h("div", {class:"r"}, h("span", {class:"nm"}, grp[0][0] + " disk"),
-          h("span", {class:"m"}, h("b", {style:"color:var(--ink)"}, gib(all)), " used by zilkworm"))),
-        h("div", {class:"meter", style:"height:8px;margin-top:8px"}, ...segs.filter(x => x[2] > 0).map(([c, , g]) => h("div", {style:`width:${g / Math.max(all, 1e-9) * 100}%;background:var(${c})`}))),
+      const segs = [["--s1", "database", db]].concat(exp ? [["--s1soft", "exports", exp]] : [], free != null ? [["--grid", "free", free]] : []);
+      out.push(h("div", {title:"zilkworm's files only: database = node store + extent dirs; exports = witnesses, diffs, checkpoints; the bar total is zilkworm + free; refreshed every 2 min"},
+        h("div", {class:"rows"}, h("div", {class:"r"}, h("span", {class:"nm"}, v0.label || grp[0][0] + " disk"),
+          h("span", {class:"m"}, h("b", {style:"color:var(--ink)"}, gib(all)), " used",
+            free != null ? [" · ", h("b", {style:"color:var(--ink)"}, gib(free)), " free"] : null,
+            " · ", gib(total), " total"))),
+        h("div", {class:"meter", style:"height:8px;margin-top:8px"}, ...segs.filter(x => x[2] > 0).map(([c, , g]) => h("div", {style:`width:${g / Math.max(total, 1e-9) * 100}%;background:var(${c})`}))),
         mkey(segs.map(([c, t, g]) => [c, t, gib(g)])),
         full >= 80 ? h("div", {class:"note"}, icon(full >= 90 ? "critical" : "warning"), `disk ${full}% full`) : null));
     }
