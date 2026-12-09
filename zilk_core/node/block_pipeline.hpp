@@ -576,12 +576,13 @@ class BlockPipeline {
         //! per-mechanism figures) are what the analysis reads; docs/host-exec/valid-line.md
         //! lists both shapes member by member.
         bool log_detail{true};
-        //! --crit-read-gate <n>: the background readers -- warm walks, the prefetch threads, the
-        //! scout, the pool's pre-execution -- hold at most n units (one key lookup or warm walk)
-        //! in flight while the gate is on, so the engine thread's, its re-speculation's and the
-        //! race runs' database lookups never face a deeper background queue. 0 (the default,
-        //! off): one relaxed load per unit. Results are identical; the gate only delays background
-        //! work. VALID line (--log-detail): crit_gate and the gate's members.
+        //! --crit-read-gate <n>: while the engine thread (the serial pass, the re-speculation,
+        //! the race runs) is inside a database call, the background readers -- warm walks, the
+        //! prefetch threads, the scout, the pool's pre-execution -- hold at most n units (one
+        //! key lookup or warm walk) in flight; with no critical reader inside a call their
+        //! admission is free. 0 (the default, off): one relaxed load per unit. Results are
+        //! identical; the gate only delays background work. VALID line (--log-detail): crit_gate
+        //! and the gate's members.
         unsigned crit_read_gate{0};
         //! --fa-episode-us: fa.dev.ep is 1 when the store device's mean read await over the block is
         //! at least this, microseconds (plan 5's episode label).
@@ -767,6 +768,9 @@ class BlockPipeline {
     //! Test only: pin the auto memory budget's sample (memory_budget.hpp), so
     //! an auto run can be driven to any bound without a real /proc.
     void batch_mem_sample_for_test(const MemSample& s) { mem_budget_.set_sample_for_test(s); }
+
+    //! Test only: the pipeline's --crit-read-gate, to install a read probe and read its meters.
+    CritReadGate& crit_gate_for_test() noexcept { return crit_gate_; }
 
     //! Commit everything a batched catch-up holds, and wait for it. What
     //! sync() and every path that decides on the database's state (a payload
