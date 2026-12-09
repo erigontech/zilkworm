@@ -29,7 +29,7 @@ using namespace std::chrono_literals;
 namespace zilkworm::host::fork_test {
 
 //! `"<key>":N` in a VALID line, summed over the node's blocks; 0 when absent.
-uint64_t line_field(const std::string& line, const char* key) {
+static uint64_t line_field(const std::string& line, const char* key) {
     const std::string k{key};
     const auto at = line.find(k);
     if (at == std::string::npos) return 0;
@@ -168,7 +168,7 @@ TEST_CASE("crit-read-gate: background holds at the width while the engine reads"
 }
 
 TEST_CASE("crit-read-gate: the engine never waits for background units", "[warm][crit-read-gate]") {
-    CritReadGate gate{1};
+    CritReadGate gate{8};  // eight places: eight units fit
     std::vector<std::thread> units;
     std::atomic<unsigned> started{0};
     std::atomic<bool> release{false};
@@ -220,25 +220,21 @@ TEST_CASE("crit-read-gate: a storm of units stays inside the width", "[warm][cri
 
 TEST_CASE("crit-read-gate: a scout thread's critical backend reads as background", "[warm][crit-read-gate]") {
     CritReadGate gate{1};
-    std::atomic<bool> release{false};
-    std::thread engine{[&] {
-        const CritReadGate::ReadScope scope{&gate, CritReadGate::Role::kEngine};
-        while (!release.load()) std::this_thread::sleep_for(1ms);
-    }};
-    REQUIRE(wait_until([&] { return gate.critical_count() == 1; }));
-    const CritReadGate::ReadScope place{&gate, CritReadGate::Role::kBackground};  // the width's one place
     std::atomic<bool> done{false};
-    std::thread scout{[&] {
-        const CritReadGate::BackgroundThread bg{&gate};
-        const CritReadGate::ReadScope read{&gate, CritReadGate::Role::kCritical};  // forced background
-        done = true;
-    }};
-    std::this_thread::sleep_for(20ms);
-    CHECK(done == false);
-    release = true;   // the engine leaves: the forced-background read wakes
-    engine.join();
+    std::thread scout;
+    {
+        const CritReadGate::ReadScope place{&gate, CritReadGate::Role::kBackground};  // the width's one place
+        scout = std::thread{[&] {
+            const CritReadGate::BackgroundThread bg{&gate};
+            const CritReadGate::ReadScope read{&gate, CritReadGate::Role::kCritical};  // forced background
+            done = true;  // a critical role would not wait: the TLS force is what holds it
+        }};
+        std::this_thread::sleep_for(20ms);
+        CHECK(done == false);
+    }  // the place goes back: the forced-background read starts
+    REQUIRE(wait_until([&] { return done.load(); }));
     scout.join();
-    CHECK(done == true);
+    CHECK(gate.meters().held == 1);
 }
 
 TEST_CASE("crit-read-gate: the meter samples one engine lookup in sixteen", "[warm][crit-read-gate]") {
@@ -265,24 +261,20 @@ TEST_CASE("crit-read-gate: the meter samples one engine lookup in sixteen", "[wa
 
 TEST_CASE("crit-read-gate: a nested background read rides the outer unit's place", "[warm][crit-read-gate]") {
     CritReadGate gate{1};
-    std::atomic<bool> release{false};
-    std::thread engine{[&] {
-        const CritReadGate::ReadScope scope{&gate, CritReadGate::Role::kEngine};
-        while (!release.load()) std::this_thread::sleep_for(1ms);
-    }};
-    REQUIRE(wait_until([&] { return gate.critical_count() == 1; }));
-    std::atomic<bool> nested_done{false};
+    std::atomic<bool> holding{false}, release{false}, nested_done{false};
     std::thread walker{[&] {
         const CritReadGate::ReadScope walk{&gate, CritReadGate::Role::kBackground};  // the width's one place
         const CritReadGate::ReadScope read{&gate, CritReadGate::Role::kBackground};  // inside the walk
+        holding = true;
+        while (!release.load()) std::this_thread::sleep_for(1ms);
         nested_done = true;
     }};
     // Without the pass-through the inner read would wait on the place its own thread holds.
-    REQUIRE(wait_until([&] { return nested_done.load(); }));
+    REQUIRE(wait_until([&] { return holding.load(); }));
     CHECK(gate.inflight_count() == 1);  // one place, not two
     release = true;
-    engine.join();
     walker.join();
+    CHECK(nested_done == true);
     CHECK(gate.inflight_count() == 0);
     CHECK(gate.meters().held == 0);  // neither scope waited
 }
