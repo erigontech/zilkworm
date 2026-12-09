@@ -25,8 +25,8 @@ TEST_CASE("crit-read-gate: the same blocks with the gate on land the same roots 
     const Signer a{11}, b{12};
     std::vector<BlockSpec> specs;
     specs.push_back(BlockSpec{{{0, 1000, a.address, 1'000'000'000}, {1, 1001, b.address, 1'000'000'000}}, {}});
-    specs.push_back(BlockSpec{{}, {transfer(a, 0, b.address, 1'000), transfer(b, 0, a.address, 2'000)});
-    specs.push_back(BlockSpec{{}, {transfer(a, 1, b.address, 3'000)});
+    specs.push_back(BlockSpec{{}, {transfer(a, 0, b.address, 1'000), transfer(b, 0, a.address, 2'000)}});
+    specs.push_back(BlockSpec{{}, {transfer(a, 1, b.address, 3'000)}});
     const auto blocks = build_branch({}, specs);
     const auto tune = [](unsigned gate) {
         return [gate](BlockPipeline::Config& pc) {
