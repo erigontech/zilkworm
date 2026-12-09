@@ -10,7 +10,7 @@ KEEP = 600
 STALL_MIN = 3  # this many late blocks in a row = a stall (node down, restart, catch-up)
 WARM_N = 50  # head-following blocks after a stall run on cold caches; kept out of the averages
 BAD_TTL_S = 1800  # error lines older than this stop counting
-SKIP_PHASES = {"payload", "pipeline", "parts", "untimed"}
+SKIP_PHASES = {"payload", "pipeline", "parts", "untimed", "note_post_us"}
 POOL_KV = re.compile(r"(\w+)=(\d+)")
 CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 NAME_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@:-]*$")

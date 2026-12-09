@@ -227,6 +227,13 @@ class Pages(unittest.TestCase):
                      "Blocks settled", "Single-block proof", "block proof", "range proof"):
             self.assertIn(want, page)
 
+    def test_overview_stages_leave_out_note_post(self):
+        feed = nd.Feed("unused")
+        us = {"payload": 9000, "exec": 2600, "note_post_us": 9600, "note_pool_us": 500, "note": 300}
+        feed._line(b'{"newPayload":"VALID","block":1,"gas":1,"txs":1,"us":' + json.dumps(us).encode() + b"}", live=False)
+        self.assertNotIn("note_post_us", feed.rows[1]["ph"])
+        self.assertEqual(set(feed.rows[1]["ph"]), {"exec", "note_pool_us", "note"})
+
     def test_proofs_page_shows_work_and_the_wait_apart_and_not_the_span_stages(self):
         page = self.read("proofs_view.html")
         for want in ("Waiting for blocks", "d.wait_ms", "workParts", "witness read and upload", "block proofs", "batch ${i + 1} proof",
