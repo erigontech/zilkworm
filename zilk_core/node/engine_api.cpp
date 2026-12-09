@@ -1455,6 +1455,15 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                        : std::string{}) +
                                 (job.out.warm_reads_arm ? ",\"warm_reads\":" + std::to_string(*job.out.warm_reads_arm ? 1 : 0)
                                                         : std::string{}) +
+                                (job.out.slice_ran
+                                     ? ",\"slice_in\":" + std::to_string(job.out.slice_in ? 1 : 0) +
+                                           ",\"slice_ewma_us\":" + std::to_string(job.out.us.slice_ewma_us) +
+                                           ",\"slice_reads_s\":" + std::to_string(job.out.us.slice_reads_s)
+                                     : std::string{}) +
+                                (job.out.slice_arm ? ",\"slice\":" + std::to_string(*job.out.slice_arm ? 1 : 0)
+                                                   : std::string{}) +
+                                (job.out.us.slice_width != 0
+                                     ? ",\"slice_width\":" + std::to_string(job.out.us.slice_width) : std::string{}) +
                                 // --note-after-reply: 1 when the note work ran after the reply (the worker's wall is us.note_after_us).
                                 ",\"note_after\":" + std::to_string(job.out.us.note_after) +
                                 (job.out.code_hits + job.out.code_misses > 0

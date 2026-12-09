@@ -634,6 +634,20 @@ void usage() {
         "                         it only delays background work.\n"
         "                         VALID line (--log-detail): crit_gate, crit_held,\n"
         "                         crit_held_us, crit_samples, crit_inflight\n"
+        "  --slice-mode <off|on|random>\n"
+        "                         the P3's firmware slices (node B): ~60 s windows of 4-15x slower\n"
+        "                         4 KiB reads, every ~105-300 s. The detector is the node's own view,\n"
+        "                         the store device's diskstats read count and read ticks, sampled per\n"
+        "                         block and every 200 ms (EWMA 1/8 of us per read, clipped at 2x the\n"
+        "                         on threshold): a block that starts in a slice, EWMA >= --slice-on-us\n"
+        "                         (1500), out below --slice-off-us (1000), warms its read-only paths\n"
+        "                         after the reply as --warm-reads late, gives the scout at least\n"
+        "                         --slice-scout-budget (16) real misses, and holds the background\n"
+        "                         readers at the drive's measured reads/s x --slice-read-budget-ms\n"
+        "                         (10) through the --crit-read-gate's width. off (the default): today.\n"
+        "                         random: per block (a hash of its number). Results identical: read\n"
+        "                         scheduling only. VALID line: slice (random), slice_in, slice_ewma_us,\n"
+        "                         slice_reads_s, slice_width\n"
         "  --respec <on|off>\n"
         "                         run the transactions whose speculative capture the serial\n"
         "                         pass is predicted to find stale (a hot token balance, a pool,\n"
@@ -1092,6 +1106,11 @@ int main(int argc, char** argv) {
     unsigned warm_width = node_defaults::kWarmWidth;  // BlockPipeline::Config::warm_width stays 24
     bool warm_width_given = false;
     unsigned crit_read_gate = 0;  // --crit-read-gate: 0 off, one relaxed load per read unit
+    SliceMode slice_mode = SliceMode::kOff;  // --slice-mode
+    uint32_t slice_on_us = 1500;             // --slice-on-us: in a slice at EWMA >= this
+    uint32_t slice_off_us = 1000;            // --slice-off-us: out below this
+    uint32_t slice_read_budget_ms = 10;      // --slice-read-budget-ms: background queue budget at the measured reads/s
+    uint32_t slice_scout_budget = 16;        // --slice-scout-budget: the scout's real misses in a slice
     bool respec = node_defaults::kRespec;  // --respec: the node's default on (Config's is off)
     bool respec_given = false;  // the warnings below are for an explicit --respec only: it is on by default
     unsigned respec_threads = node_defaults::kRespecThreads;
@@ -1620,6 +1639,17 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--crit-read-gate") {
             if (!num("--crit-read-gate", crit_read_gate, 0, kMaxThreads)) return 2;
         }
+        else if (a == "--slice-mode") {
+            const auto k = parse_knob(next("--slice-mode"), /*allow_random=*/true);
+            if (!k) { std::fprintf(stderr, "--slice-mode: off, on or random\n"); return 2; }
+            slice_mode = *k == Knob::On       ? SliceMode::kOn
+                       : *k == Knob::Random ? SliceMode::kRandom
+                                            : SliceMode::kOff;
+        }
+        else if (a == "--slice-on-us") { if (!num("--slice-on-us", slice_on_us, 0, 1000000)) return 2; }
+        else if (a == "--slice-off-us") { if (!num("--slice-off-us", slice_off_us, 0, 1000000)) return 2; }
+        else if (a == "--slice-read-budget-ms") { if (!num("--slice-read-budget-ms", slice_read_budget_ms, 1, 1000)) return 2; }
+        else if (a == "--slice-scout-budget") { if (!num("--slice-scout-budget", slice_scout_budget, 0, 64)) return 2; }
         else if (a == "--respec") {
             const std::string v = next("--respec");
             if (v == "off") respec = false;
@@ -2124,6 +2154,19 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
              "(with the deferred witness); without it the prefetch warms those paths before the fold, so the flag has "
              "nothing to do");
     }
+    if (slice_mode != SliceMode::kOff) {
+        if (slice_off_us >= slice_on_us) {
+            std::fprintf(stderr, "--slice-off-us must be below --slice-on-us (the hysteresis band)\n");
+            return 2;
+        }
+        if (prewarm_threads <= 1) {
+            warn("--slice-mode has no effect without a speculative pass (--prewarm-threads above 1)");
+        }
+        if (!root_writes_only || !rwo_live) {
+            warn("--slice-mode's late read-only warming has nothing to do without --root-writes-only (with the deferred "
+                 "witness); the background width and the scout's budget still apply");
+        }
+    }
     if (dbo.extent_dir.empty() && (dbo.extent_prefault != ExtentPrefault::kOn || extent_prefault_random)) {
         warn("--extent-prefault has no effect without --extent-dir");
     }
@@ -2325,6 +2368,11 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.prefetch_skip_warmed = prefetch_skip_warmed;
     pc.warm_width = warm_width;
     pc.crit_read_gate = crit_read_gate;
+    pc.slice_mode = slice_mode;
+    pc.slice_on_us = slice_on_us;
+    pc.slice_off_us = slice_off_us;
+    pc.slice_read_budget_ms = slice_read_budget_ms;
+    pc.slice_scout_budget = slice_scout_budget;
     pc.respec = respec;
     pc.respec_threads = respec_threads;
     pc.respec_rounds = static_cast<uint8_t>(respec_rounds);
