@@ -21,6 +21,6 @@ PRD sections 3.2 and 8 against the pinned repositories, and what was built. Evid
 | Not in the PRD: header rules | The deriver fixes timestamp, prev_randao and gas_limit | Checked in the guest, a stricter rule than PRD section 8 names (V2 rules record) |
 | Not in the PRD: requests hash | reth compares `requests_hash` with the header from Prague | Guest requires sha256 of no requests |
 | Not in the PRD: terminal block | The signer settles an ordinary-only window only if it ends in an empty block | S7 |
-| 8.5: calldata settlement | Confirmed; blob profile needs KZG in the prover | Blobs return UNIMPLEMENTED |
+| 8.5: calldata settlement | Confirmed; blob profile needs KZG in the prover | Blob batches are built and settled: 30 timeless blob batches accepted 2 of 2 with real proofs on the devnet |
 | 8.2: optional operations may return UNIMPLEMENTED | The Composer falls back to Begin plus backfill, inside the 5 s deadline | Resume, Rewind, Cancel and subrange Finalize are implemented, 21 of 21 conformance cases |
 | 8.2: 64 KiB reply cap | Client decode limit 64 KiB; reference signer replies at most 1024 bytes | Rejected messages kept short; pilfflonk calldata fits |
