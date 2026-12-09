@@ -196,7 +196,7 @@ struct RootUs {
     uint32_t storage{0}, acct{0};        //!< in check(): the storage walk, then the account fold
     uint32_t fold_run{0}, fold_merge{0}, acct_run{0}, acct_merge{0};  //!< FoldStats's, under the same names
     uint32_t fold_claim{0}, fold_wait{0}, fold_join{0};  //!< FoldStats's claim_us, early_wait_us, join_us
-    //! The account fold's split (AcctMeter): keccak time and node-read time, summed over the threads that
+    //! The account fold's split (AcctMeter): node-hash time (each node's encoding and keccak) and node-read time, summed over the threads that
     //! folded (the workers' included), so with --parallel-account-fold the two can exceed the wall `acct`;
     //! the node reads they made, the ones that reached the store, the account paths folded, and the paths
     //! already folded during the pass (0: no early account fold exists).

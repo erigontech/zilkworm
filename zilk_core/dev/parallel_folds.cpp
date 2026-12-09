@@ -916,8 +916,8 @@ namespace {
             std::memcpy(b.child[i].bytes, v.ref[i].bytes, v.len[i]);
             b.mask = static_cast<uint16_t>(b.mask | (1u << i));
         }
+        const ::zilkworm::AcctMeter::Hash hash_meter;  // the root's encoding and its keccak
         encoded = Bytes{::zilkworm::encode_branch(b)};  // the encoder returns a view of its own buffer
-        const ::zilkworm::AcctMeter::Hash hash_meter;
         return ::zilkworm::keccak_bytes(encoded);
     }
 

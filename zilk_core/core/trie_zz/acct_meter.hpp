@@ -1,7 +1,7 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-//! --log-detail: the account fold's split into keccak time and node-read time, per thread.
+//! --log-detail: the account fold's split into node-hash time and node-read time, per thread.
 //! RootChecker holds a Scope over its account fold (and every fold worker over its part);
 //! while no scope is open a site costs one bool read and no clock read.
 
@@ -51,15 +51,20 @@ struct AcctMeter {
         bool prev_;
     };
 
-    //! One keccak of the fold's work.
+    //! A node's hash: its encoding and the keccak of it.
     struct Hash {
         uint64_t t0{0};
-        Hash() noexcept {
-            if (on) t0 = now_ns();
+        bool armed{false};
+        Hash() noexcept : armed(on) {
+            if (armed) t0 = now_ns();
         }
-        ~Hash() noexcept {
-            if (on) hash_ns += now_ns() - t0;
+        void stop() noexcept {  // an early close, or the destructor
+            if (armed) {
+                hash_ns += now_ns() - t0;
+                armed = false;
+            }
         }
+        ~Hash() noexcept { stop(); }
         Hash(const Hash&) = delete;
         Hash& operator=(const Hash&) = delete;
     };
@@ -78,6 +83,19 @@ struct AcctMeter {
         }
         Walk(const Walk&) = delete;
         Walk& operator=(const Walk&) = delete;
+    };
+
+    //! A node read's RLP unfold: the bytes into a grid line. Part of the walk, not a read of its own.
+    struct Unfold {
+        uint64_t t0{0};
+        Unfold() noexcept {
+            if (on) t0 = now_ns();
+        }
+        ~Unfold() noexcept {
+            if (on) walk_ns += now_ns() - t0;
+        }
+        Unfold(const Unfold&) = delete;
+        Unfold& operator=(const Unfold&) = delete;
     };
 
     //! One node read that missed the prefetch cache (or ran without one) and reached the store.
