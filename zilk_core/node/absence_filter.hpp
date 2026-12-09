@@ -25,6 +25,51 @@ namespace zilkworm::host {
 
 class HostDb;
 
+//! The build scan's pace from the cgroup's reclaim counters (pgsteal, workingset_refault_file).
+//! At the cap, benign steal is 3.5-8k pages/blk (~300-700/s), the scan's thrash 96-215k/blk: above
+//! `pressure` pages/s pause; past kMaxPauseMs of pause, one chunk per kSlowStepMs.
+class AbsentPacer {
+  public:
+    enum class Act : uint8_t { kRun, kPause, kSlow };
+    static constexpr uint64_t kPressurePerSec = 2500;  // ~30k pages per 12 s block
+    static constexpr uint64_t kSampleMs = 1000;
+    static constexpr uint64_t kMaxPauseMs = 300000;
+    static constexpr uint64_t kSlowStepMs = 1000;
+    explicit AbsentPacer(uint64_t pressure = kPressurePerSec) noexcept : pressure_(pressure) {}
+    //! One reading at `now_ms` (running counters). !ok (no cgroup v2) or pressure 0: always kRun.
+    Act update(bool ok, uint64_t pgsteal, uint64_t refault, uint64_t now_ms) noexcept {
+        if (!ok || pressure_ == 0) {
+            have_ = false;
+            return act_ = Act::kRun;
+        }
+        if (!have_ || now_ms < last_ms_) {
+            have_ = true;
+        } else {
+            const uint64_t dt = now_ms - last_ms_;
+            if (dt < kSampleMs) return act_;
+            const uint64_t ds = pgsteal > steal_ ? pgsteal - steal_ : 0;
+            const uint64_t dr = refault > refault_ ? refault - refault_ : 0;
+            if ((ds > dr ? ds : dr) * 1000 > pressure_ * dt) {
+                if (act_ == Act::kRun) pause_since_ = now_ms;
+                act_ = now_ms - pause_since_ >= kMaxPauseMs ? Act::kSlow : Act::kPause;
+            } else {
+                act_ = Act::kRun;
+            }
+        }
+        last_ms_ = now_ms;
+        steal_ = pgsteal;
+        refault_ = refault;
+        return act_;
+    }
+    Act act() const noexcept { return act_; }
+
+  private:
+    uint64_t pressure_;
+    Act act_{Act::kRun};
+    bool have_{false};
+    uint64_t last_ms_{0}, steal_{0}, refault_{0}, pause_since_{0};
+};
+
 class AbsenceFilter {
   public:
     enum class Mode : uint8_t { kOff, kOn, kVerify };

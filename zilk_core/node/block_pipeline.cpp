@@ -727,8 +727,9 @@ void BlockPipeline::absent_loop_(const std::filesystem::path& file) noexcept {
     auto next_save = std::chrono::steady_clock::now();
     auto next_ckpt = next_save + std::chrono::seconds(AbsenceFilter::kCheckpointSeconds);
     unsigned ckpt_pct = absent_->scan_pct();
+    AbsentPacer pacer{cfg_.absent_build_pressure};
     auto next_mem = next_save;
-    bool room = true;
+    auto next_slow = next_save;
     for (;;) {
         const AbsenceFilter::State st = absent_->state();
         if (st == AbsenceFilter::State::kOff) {  // a false negative: the file must not load again
@@ -742,15 +743,26 @@ void BlockPipeline::absent_loop_(const std::filesystem::path& file) noexcept {
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 continue;
             }
-            // headroom: the scan faults the store's pages; at the cgroup cap that evicts execution's
-            if (const auto now = std::chrono::steady_clock::now(); now >= next_mem) {
-                next_mem = now + std::chrono::milliseconds(100);
-                room = FillWarm::headroom_ok(read_cgroup_counters(), std::nullopt, cfg_.absent_build_free_bytes);
-                absent_paused_.store(!room, std::memory_order_relaxed);
+            // reclaim pressure: the scan faults the store's pages; at the cgroup cap that evicts execution's
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= next_mem) {
+                next_mem = now + std::chrono::milliseconds(AbsentPacer::kSampleMs);
+                const CgroupSample cs = read_cgroup_counters();
+                const auto ms = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
+                absent_pace_.store(pacer.update(cs.ok, cs.pgsteal, cs.workingset_refault_file, ms),
+                                   std::memory_order_relaxed);
             }
-            if (!room) {
+            if (pacer.act() == AbsentPacer::Act::kPause) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 continue;
+            }
+            if (pacer.act() == AbsentPacer::Act::kSlow) {
+                if (now < next_slow) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    continue;
+                }
+                next_slow = now + std::chrono::milliseconds(AbsentPacer::kSlowStepMs);
             }
             const size_t n = absent_->build_step(db_);
             if (n == AbsenceFilter::kStepError) {
@@ -770,8 +782,8 @@ void BlockPipeline::absent_loop_(const std::filesystem::path& file) noexcept {
                 continue;
             }
             // a partial file every kCheckpointSeconds once the scan moved kCheckpointPct: a kill keeps the progress
-            if (const auto now = std::chrono::steady_clock::now(); now >= next_ckpt) {
-                next_ckpt = now + std::chrono::seconds(AbsenceFilter::kCheckpointSeconds);
+            if (now >= next_ckpt) {
+                next_ckpt = std::chrono::steady_clock::now() + std::chrono::seconds(AbsenceFilter::kCheckpointSeconds);
                 if (absent_->scan_pct() >= ckpt_pct + AbsenceFilter::kCheckpointPct && absent_save_(file, true))
                     ckpt_pct = absent_->scan_pct();
             }
@@ -829,7 +841,12 @@ std::string BlockPipeline::absent_json() const {
     switch (st) {
         case AbsenceFilter::State::kOff: s += "off"; break;
         case AbsenceFilter::State::kBuilding:
-            s += (absent_paused_.load(std::memory_order_relaxed) ? "pause" : "scan") + std::to_string(absent_->scan_pct());
+            switch (absent_pace_.load(std::memory_order_relaxed)) {
+                case AbsentPacer::Act::kPause: s += "pause"; break;
+                case AbsentPacer::Act::kSlow: s += "slow"; break;
+                case AbsentPacer::Act::kRun: s += "scan"; break;
+            }
+            s += std::to_string(absent_->scan_pct());
             break;
         case AbsenceFilter::State::kReady: s += "ready"; break;
     }

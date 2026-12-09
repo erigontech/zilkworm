@@ -714,3 +714,35 @@ TEST_CASE("absent filter: a scan resumed at any cursor (phase starts included) k
     }
     CHECK(done);
 }
+
+TEST_CASE("absent pacer: reclaim pressure pauses the scan, a long pause goes on slow", "[absent]") {
+    using Act = AbsentPacer::Act;
+    AbsentPacer p;  // 2500 pages/s
+    uint64_t ms = 1'000'000, steal = 0, refault = 0;
+    auto tick = [&](uint64_t steal_per_s, uint64_t refault_per_s, uint64_t dt_ms = 1000) {
+        ms += dt_ms;
+        steal += steal_per_s * dt_ms / 1000;
+        refault += refault_per_s * dt_ms / 1000;
+        return p.update(true, steal, refault, ms);
+    };
+    CHECK(p.update(true, steal, refault, ms) == Act::kRun);  // the baseline
+    CHECK(tick(700, 0) == Act::kRun);                        // benign steal at the cap (8k/blk)
+    CHECK(tick(0, 2000) == Act::kRun);
+    CHECK(tick(15000, 0) == Act::kPause);                    // thrash (180k/blk)
+    CHECK(tick(0, 0, 400) == Act::kPause);                   // under kSampleMs: no new reading
+    CHECK(tick(0, 0) == Act::kRun);                          // pressure gone
+    CHECK(tick(0, 16000) == Act::kPause);                    // refaults count too
+    for (int i = 0; i < 299; ++i) REQUIRE(tick(9000, 0) == Act::kPause);  // 299 s after the pause began
+    CHECK(tick(9000, 0) == Act::kSlow);                      // kMaxPauseMs: one chunk/s from here
+    CHECK(tick(9000, 0) == Act::kSlow);
+    CHECK(tick(500, 0) == Act::kRun);
+    CHECK(tick(9000, 0) == Act::kPause);                     // a new pause starts its own clock
+    // no cgroup v2, a counter reset, or the gate off: never stuck
+    CHECK(p.update(false, 0, 0, ms + 1000) == Act::kRun);
+    AbsentPacer q;
+    CHECK(q.update(true, 5'000'000, 0, 10'000) == Act::kRun);
+    CHECK(q.update(true, 10, 0, 11'000) == Act::kRun);
+    AbsentPacer off{0};
+    CHECK(off.update(true, 0, 0, 1000) == Act::kRun);
+    CHECK(off.update(true, 1'000'000'000, 0, 2000) == Act::kRun);
+}

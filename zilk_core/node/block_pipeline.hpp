@@ -448,8 +448,8 @@ class BlockPipeline {
         //! skips mdbx; verify: that answer is cross-checked in mdbx (0 false
         //! negatives is the gate). Off: no filter, no build, no line member.
         AbsenceFilter::Mode absent_filter{AbsenceFilter::Mode::kOff};
-        //! --absent-build-free-gib: the build scan pauses while memory.max - memory.current is below this; 0 = never.
-        uint64_t absent_build_free_bytes{4ull << 30};
+        //! --absent-build-pressure: cgroup reclaim pages/s above which the build scan pauses (AbsentPacer); 0 = never.
+        uint64_t absent_build_pressure{AbsentPacer::kPressurePerSec};
         std::string warm_record;               //!< --warm-record <dir>: record read keys, rewarm them at start (warm_recorder.hpp); empty = off
         uint64_t warm_record_bytes{0};         //!< --warm-record-gib; 0 = memory total / 4
         unsigned warm_record_threads{8};       //!< --warm-record-threads
@@ -1146,7 +1146,7 @@ class BlockPipeline {
     //! through it) and its build/persist thread; null with the flag off.
     std::shared_ptr<AbsenceFilter> absent_;
     std::thread absent_thread_;
-    std::atomic<bool> absent_paused_{false};  //!< the scan waits for cgroup headroom (absent_build_free_bytes)
+    std::atomic<AbsentPacer::Act> absent_pace_{AbsentPacer::Act::kRun};  //!< the scan's pace (absent_build_pressure)
     std::atomic<bool> absent_stop_{false};  //!< the filter's thread's own stop (the dtor's stop_ means more)
     //! The filter's thread: the paced scan to ready, then the sampled checks and a
     //! persist every AbsenceFilter::kPersistEveryBlocks heads (under the undo
