@@ -49,7 +49,8 @@ uint64_t line_field(const std::string& line, const char* key) {
 
 TEST_CASE("slice-mode: the detector's EWMA of the device's read await, with hysteresis and a clip",
           "[warm][slice]") {
-    constexpr uint32_t kOn = 1500, kOff = 1000;
+    // The node B lesson's own numbers: calm 1.0-1.5 ms, slices 10-17 ms; the defaults bracket the gap.
+    constexpr uint32_t kOn = 4000, kOff = 2500;
     SliceState s{};
     // Calm: 100 reads over the interval, 100 ms of await = 1000 us per read. The first sample seeds.
     slice_step(s, 100, 100, 200, kOn, kOff);
@@ -60,30 +61,33 @@ TEST_CASE("slice-mode: the detector's EWMA of the device's read await, with hyst
     // A handful of reads says nothing: a 4-read interval of 40 ms is dropped.
     slice_step(s, 4, 40, 200, kOn, kOff);
     CHECK(s.ewma_us == 1000);
-    // One stalled interval (15000 us a read) is clipped at 2 on_us: 1000 + (3000 - 1000) / 8.
+    // One stalled interval (15000 us a read) is clipped at 2 on_us: 1000 + (8000 - 1000) / 8, still out.
     slice_step(s, 100, 1500, 200, kOn, kOff);
-    CHECK(s.ewma_us == 1250);
+    CHECK(s.ewma_us == 1875);
     CHECK_FALSE(s.in_slice);
-    // Sustained slowness is in a slice from the third interval.
+    // Sustained slowness is in a slice from the fifth interval.
     slice_step(s, 100, 1500, 200, kOn, kOff);
-    CHECK(s.ewma_us == 1468);
+    slice_step(s, 100, 1500, 200, kOn, kOff);
+    slice_step(s, 100, 1500, 200, kOn, kOff);
+    CHECK(s.ewma_us == 3896);
     CHECK_FALSE(s.in_slice);
     slice_step(s, 100, 1500, 200, kOn, kOff);
-    CHECK(s.ewma_us == 1659);
+    CHECK(s.ewma_us == 4409);
     CHECK(s.in_slice);
-    // The band between off and on holds the arm.
-    for (int i = 0; i < 8; ++i) slice_step(s, 100, 120, 200, kOn, kOff);
-    CHECK(s.ewma_us > kOff);
-    CHECK(s.in_slice);
-    // Below off_us the arm leaves, and a fast series stays out.
+    // A calm drive at the lesson's band (1.0-1.5 ms forever) leaves the slice: the old 1500/1000 thresholds
+    // sat inside this band, so the arm stuck in-slice (review item 1).
     int held = 0;
     while (s.in_slice) {
-        slice_step(s, 100, 90, 200, kOn, kOff);
+        slice_step(s, 100, held % 2 == 0 ? 150 : 100, 200, kOn, kOff);
         ++held;
         REQUIRE(held < 64);
     }
     CHECK(s.ewma_us < kOff);
-    CHECK_FALSE(s.in_slice);
+    // And a calm rise to 1500 never enters from out.
+    SliceState calm{};
+    for (int i = 0; i < 32; ++i) slice_step(calm, 100, 150, 200, kOn, kOff);
+    CHECK(calm.ewma_us == 1500);
+    CHECK_FALSE(calm.in_slice);
 }
 
 TEST_CASE("slice-mode: the background width is the measured reads/s times the budget, clamped",

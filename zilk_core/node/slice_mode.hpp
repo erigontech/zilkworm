@@ -97,7 +97,7 @@ class SliceDetector {
     SliceState state_{};
     uint64_t prev_reads_{0}, prev_read_ms_{0};
     std::chrono::steady_clock::time_point prev_t_{};
-    std::atomic<uint32_t> on_us_{1500}, off_us_{1000};
+    std::atomic<uint32_t> on_us_{4000}, off_us_{2500};
     std::thread thread_;
     std::atomic<bool> stop_{false};
     std::condition_variable cv_;

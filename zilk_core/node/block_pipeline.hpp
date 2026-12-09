@@ -597,11 +597,13 @@ class BlockPipeline {
         //! -- the store device's own read await, EWMA >= slice_on_us, out below slice_off_us -- warms its read-only
         //! paths after the reply as warm_reads late does, gives the scout at least slice_scout_budget miss-budget
         //! reads (real reads before the warming), and holds the background readers at the drive's measured reads/s
-        //! times slice_read_budget_ms, through the CritReadGate's width. random: per block (a hash of its number).
+        //! times slice_read_budget_ms, through the CritReadGate's width. The node B lesson measures this metric at
+        //! 1.0-1.5 ms calm and 10-17 ms in a slice: the thresholds bracket the gap, on 4000 / off 2500 (the
+        //! scorer's slice line). random: per block (a hash of its number).
         //! Results identical: read order only. VALID line slice (random), slice_in, slice_ewma_us, slice_reads_s,
         //! slice_width.
         SliceMode slice_mode{SliceMode::kOff};
-        uint32_t slice_on_us{1500}, slice_off_us{1000};
+        uint32_t slice_on_us{4000}, slice_off_us{2500};
         uint32_t slice_read_budget_ms{10};
         uint32_t slice_scout_budget{16};
         //! How much of the VALID line to print (--log-detail): true, the full line (the

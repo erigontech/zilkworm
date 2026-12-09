@@ -640,9 +640,9 @@ void usage() {
         "                         the store device's diskstats read count and read ticks, sampled per\n"
         "                         block and every 200 ms (EWMA 1/8 of us per read, clipped at 2x the\n"
         "                         on threshold): a block that starts in a slice, EWMA >= --slice-on-us\n"
-        "                         (1500), out below --slice-off-us (1000), warms its read-only paths\n"
-        "                         after the reply as --warm-reads late, gives the scout at least\n"
-        "                         --slice-scout-budget (16) real misses, and holds the background\n"
+        "                         (4000; the calm band of this metric is 1.0-1.5 ms), out below --slice-off-us\n"
+        "                         (2500), warms its read-only paths after the reply as --warm-reads late, gives the\n"
+        "                         scout at least --slice-scout-budget (16) real misses, and holds the background\n"
         "                         readers at the drive's measured reads/s x --slice-read-budget-ms\n"
         "                         (10) through the --crit-read-gate's width. off (the default): today.\n"
         "                         random: per block (a hash of its number). Results identical: read\n"
@@ -1127,8 +1127,8 @@ int main(int argc, char** argv) {
     bool warm_width_given = false;
     unsigned crit_read_gate = 0;  // --crit-read-gate: 0 off, one relaxed load per read unit
     SliceMode slice_mode = SliceMode::kOff;  // --slice-mode
-    uint32_t slice_on_us = 1500;             // --slice-on-us: in a slice at EWMA >= this
-    uint32_t slice_off_us = 1000;            // --slice-off-us: out below this
+    uint32_t slice_on_us = 4000;             // --slice-on-us: in a slice at EWMA >= this (node B calm 1.0-1.5 ms, slice 10-17 ms)
+    uint32_t slice_off_us = 2500;            // --slice-off-us: out below this
     uint32_t slice_read_budget_ms = 10;      // --slice-read-budget-ms: background queue budget at the measured reads/s
     uint32_t slice_scout_budget = 16;        // --slice-scout-budget: the scout's real misses in a slice
     bool respec = node_defaults::kRespec;  // --respec: the node's default on (Config's is off)
