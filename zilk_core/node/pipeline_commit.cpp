@@ -358,7 +358,8 @@ BlockPipeline::SharedNodesIo BlockPipeline::load_shared_nodes(const std::filesys
     const auto h = head();
     // The load itself leaves the cache as a cold start left it when its file
     // fails half-way (cache_persist.hpp); the report says which it was.
-    auto r = cache_persist::load(shared_nodes_, dir, h.number, h.hash, h.state_root);
+    auto r = cache_persist::load(shared_nodes_, dir, h.number, h.hash, h.state_root,
+                                 /*keep_others=*/cfg_.warm_refill);  // the refill reads a stale dump's positions
     shared_nodes_load_ = r;
     return r;
 }
