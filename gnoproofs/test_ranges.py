@@ -324,6 +324,7 @@ class Api(unittest.TestCase):
     def test_no_local_path_leaves_the_api(self):
         self.assertEqual(server.scrub({"a": "/home/u/x/events.jsonl, /root/y/airbender_events.jsonl", "b": ["/api/x", "https://e/tx"], "c": 1}),
                          {"a": "events.jsonl, airbender_events.jsonl", "b": ["/api/x", "https://e/tx"], "c": 1})
+        self.assertEqual(server.scrub({"hw": {"hostname": "box", "gpus": 2}, "id": "host:box/gpu:X/cuda:12"}), {"hw": {"gpus": 2}, "id": "gpu:X/cuda:12"})
 
     def test_ranges_endpoint(self):
         class Ix:

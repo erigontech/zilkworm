@@ -33,14 +33,20 @@ SERIES_COLS = ["block", "mock", "proving_ms", "exec_ms", "steps", "first", "last
 LOCAL_PATH = re.compile(r"^(/home|/root|/tmp|/mnt|/srv|/var|/opt)/")
 
 
+HOST_TAG = re.compile(r"\bhost:[^/\s\"]+/?")
+HOST_KEYS = {"host", "hostname", "hostName"}
+
+
 def scrub(v):
-    """No local file paths in any answer: a path keeps its file name only."""
+    """No local file paths or host names in any answer: a path keeps its file name only."""
     if isinstance(v, dict):
-        return {k: scrub(x) for k, x in v.items()}
+        return {k: scrub(x) for k, x in v.items() if k not in HOST_KEYS}
     if isinstance(v, list):
         return [scrub(x) for x in v]
     if isinstance(v, str) and LOCAL_PATH.match(v):
         return ", ".join(os.path.basename(x.strip()) for x in v.split(","))
+    if isinstance(v, str) and "host:" in v:
+        return HOST_TAG.sub("", v)
     return v
 
 
