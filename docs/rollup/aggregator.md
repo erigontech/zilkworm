@@ -2,18 +2,31 @@
 
 How block proofs (one or several blocks each) become one range proof. Public values layout: `docs/rollup/public_inputs.md`. Circuit and commands: `rollup/circuits/README.md`. Pinned ZisK version: `v1.4.0-alpha` (`docs/rollup/wrapper.md`). Citations written `path@v1.4.0-alpha:lines` were re-read at that tag.
 
-## Each submission is p block proofs, p-1 folds and one wrap
+## Each submission is p K-block proofs, p-1 folds and one wrap
 
-A range of n blocks is covered by p block proofs, 1 <= p <= n. Each block proof (a block proof of the fold tree) covers K consecutive blocks, 1 <= K <= `kRollupMaxBlocks` (64), so n = the sum of the K of its p proofs. The proving service picks K per proof (`docs/rollup/proving_api.md`, "Several pending blocks of a range prove as one block proof"); n stays the settlement range size.
+A range of n blocks is covered by p block proofs, 1 <= p <= n. Each K-block proof (a leaf of the fold tree) covers K consecutive blocks, 1 <= K <= `kRollupMaxBlocks` (64), so n = the sum of the K of its p proofs. The proving service picks K per proof (`docs/rollup/proving_api.md`, "Several pending blocks of a range prove as one block proof"); n stays the settlement range size.
 
 | Stage | Count | Output |
 |---|---|---|
-| Block proof (block proof) | p | One VadcopFinal proof per run of K blocks, `terminalNumber = anchorNumber + K` |
+| K-block proof | p | One VadcopFinal proof per run of K blocks, `terminalNumber = anchorNumber + K` |
 | Fold | p-1 | One Recurser proof per binary fold (any tree over p block proofs has p-1 folds) |
 | Wrap | 1 (the "+1") | One pilfflonk proof over BN254, see `docs/rollup/wrapper.md` |
 | Settlement | 1 | One `submitRange` call, see `docs/rollup/settlement.md` |
 
 Folding runs inside the ZisK Recurser, outside the zkVM. The circuit is `AggregatePublics` in `rollup/circuits/aggregate_publics.circom`. For p = 1 the block proof is wrapped directly and `isAggregate` is false, whatever its K (one block proof of all 10 blocks is one proof and one wrap, no fold).
+
+## Glossary
+
+| Term | Meaning | ZisK stage name |
+|---|---|---|
+| K-block proof (block proof) | One VadcopFinal proof of K consecutive blocks; K is shown wherever it is quoted. A range often has two 5-block proofs, but that is typical, not a rule | VadcopFinal proof (a "basic proof" stage output, aggregated by ZisK into one VadcopFinal proof); the repo does not name the inner stages |
+| Range proof | The proof of a whole settled range (10 blocks): one wrapped proof per leg | Final SNARK (pilfflonk) for ZisK |
+| Fold | Binary Recurser proof joining two adjacent proofs; checks the link and keeps the outer anchor and terminal | Recurser (aggregation) proof; the repo does not give a finer stage name |
+| Join (Airbender) | The aggregation program that checks two 5-block batch proofs and commits `keccak256` of the range's public values | Not a ZisK stage |
+| Wrap | The last step that makes an L1-verifiable proof | ZisK: `cargo-zisk wrap --pilfflonk` (final SNARK). Airbender: recursion, compression, L1 wrap |
+| Jump | A test-mode re-anchor: the loop drops its open range and deploys a new contract at the head (`live_loop.md`) | n/a |
+| Settled | The tracker read the contract's `RangeVerified` log for the range | n/a |
+| Confirming | The loop reported a mined settlement transaction; the log is not read yet | n/a |
 
 ## The fold rule is one table
 

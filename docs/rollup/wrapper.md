@@ -75,7 +75,7 @@ The contract picks the pair from the `isAggregate` argument. A proof under one p
 | Example data | `gen_public_values_v1.py` (default `--family blake3`) | `gen_public_values_v1.py --family poseidon1`, then commit the regenerated vectors |
 | Consistency check | `test_familyMatchesRemapping` fails when the remapping and `FAMILY` disagree | same |
 | Fixture tests | Run on `blake3_pilfflonk.bin`; a missing blake3 fixture fails them | 67 tests pass, the 8 fixture cases skip (upstream ships no poseidon1 pilfflonk fixture) |
-| Not covered by the switch | The calldata export, proof inspector and deploy script in `rollup/backend/` and `contracts/script/` still target PLONK and 24 words | same |
+| Not covered by the switch | Nothing targets PLONK: the backend refuses `plonk` keys and exports the pilfflonk proof as `proofBytes` (211 words blake3, 69 poseidon1); the 24-word form is the mock proof only (`rollup/backend/README.md`) | same |
 
 ## One verify costs about 307k gas
 

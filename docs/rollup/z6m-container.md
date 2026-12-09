@@ -29,7 +29,7 @@
 | Role (`Z6M_ROLE` or `role`) | Processes, in start order |
 |---|---|
 | `node` | `node` |
-| `prover` | `prove-zisk`, `prove-airbender`, `airbender-feed` |
+| `prover` | `prove-zisk`, `prove-airbender` (`airbender-feed` only when `provers.airbender.feed` is set; the per-block feed is retired) |
 | `loop` | `live` (needs `loop.enabled`) |
 | `all` | All of the above, plus `txfeed` when enabled |
 | A comma list | For example `node,prover` |
@@ -39,7 +39,7 @@
 | `node` | `z6m_node` with the flags of the running Gnosis node (`--catchup-cl`, `--witness-dump-dir`, `--save-diff ... --retention 1536`, `--stub-storage-leaves`) | authrpc `127.0.0.1:28561`, diff API `127.0.0.1:28572` | State database and JWT present |
 | `prove-zisk` | `z6m_prove_server --prover zisk --gpu-pool /data/run/gpu-locks --gpus 0,1`, resident prover, `--range-batch-min 5` | `127.0.0.1:18931` | Keys in `/keys`, a GPU |
 | `prove-airbender` | `z6m_prove_server --prover airbender --gpus 1`; computes the verification key once per guest | `127.0.0.1:18932` | A GPU |
-| `airbender-feed` | Sends each dumped block to `prove-airbender`, newest first; events and the newest 2048 proofs in `/data/run/airbender` | none | `prove-airbender` |
+| `airbender-feed` (retired; off in the live layout) | Sends each dumped block to `prove-airbender`, newest first; events and the newest 2048 proofs in `/data/run/airbender` | none | `prove-airbender` |
 | `live` | `z6m_live.py --config /data/run/live-config.json` (range jobs on `prove-zisk`, settlement by `settle_signer.py` and `cast`) | none | `node`, `prove-zisk` |
 
 ## The supervisor restarts one process at a time
@@ -50,7 +50,7 @@
 | Missing input | The process is `blocked` with the reason (no database, no JWT, no keys, no GPU, no settlement contract); rechecked every 30 s |
 | Stop | SIGTERM to the container: the loop, feeder and provers stop first, the node last with up to 600 s to flush. Compose gives 15 minutes |
 | Cards | ZisK takes card 0 first and card 1 when free. Airbender uses card 1 only. One process per card (41.6 GB ZisK, 31 to 45 GB Airbender of 48.9 GB) |
-| ZisK falls behind | `provenLag` in the loop's `status.json` at or above 200 blocks: Airbender and its feeder stop, card 1 goes to ZisK's second worker. Back after the lag stays at or below 20 for 600 s |
+| ZisK falls behind | `provenLag` in the loop's `status.json` at or above 200 blocks: Airbender stops, card 1 goes to ZisK's second worker. Back after the lag stays at or below 20 for 600 s |
 | Logs | `/data/logs/<process>.log` and `supervisor.log`, rotated at 256 MB, 3 kept |
 | Health | `z6m health`: exit 0 when every process runs, the node head moved within 120 s, the provers answer `/v1/health` and settlement is not halted. The image's `HEALTHCHECK` runs it every 30 s after 15 minutes |
 | User | uid 10001 by default; compose runs it as `Z6M_UID:Z6M_GID` |
