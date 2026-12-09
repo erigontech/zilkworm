@@ -285,7 +285,8 @@ class Indexer:
     def incident(self, db, key, typ, prover, bfrom, bto, detail, at, status="open"):
         db.execute("""INSERT INTO incident(key,type,prover_id,block_from,block_to,status,opened_at,resolved_at,detail)
                       VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET block_to=excluded.block_to,
-                      detail=excluded.detail, resolved_at=CASE WHEN incident.status='resolved' AND excluded.status='open'
+                      detail=CASE WHEN incident.status='resolved' AND incident.type<>'publics_mismatch' THEN incident.detail
+                      ELSE excluded.detail END, resolved_at=CASE WHEN incident.status='resolved' AND excluded.status='open'
                       AND incident.type='publics_mismatch' THEN NULL ELSE incident.resolved_at END,
                       status=CASE WHEN incident.status='resolved' AND excluded.status='open'
                       AND incident.type='publics_mismatch' THEN 'open' ELSE incident.status END""",

@@ -163,6 +163,11 @@ class Dropped(unittest.TestCase):
         k = "settle_dropped:11-20"
         self.assertEqual(status(db, k), "open")
         self.assertIn("0xab", db.execute("SELECT detail FROM incident").fetchone()[0])
+        db.execute("UPDATE incident SET status='resolved', detail=detail || ' [operator: cause known]'")
+        ix.unconfirmed(db, NOW + 30)
+        self.assertEqual(status(db, k), "resolved")
+        self.assertIn("[operator: cause known]", db.execute("SELECT detail FROM incident").fetchone()[0])
+        db.execute("UPDATE incident SET status='open'")
         db.execute("""INSERT INTO settlement(tx_hash,anchor_number,terminal_number,proof_system,status) VALUES('0xcd',10,20,'2of2','confirmed')""")
         ix.unconfirmed(db, NOW + 60)
         self.assertEqual(status(db, k), "resolved")
