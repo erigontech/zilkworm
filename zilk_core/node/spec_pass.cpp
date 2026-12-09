@@ -587,12 +587,12 @@ void SpecPass::worker(unsigned t) {
                         // --crit-read-gate: a scout run's reads are background even though the worker's
                         // backend is critical (the run is discarded and run again for real). The scope ends
                         // before the clean-prefix replay below: its reads publish the run the serial pass
-                        // waits on, so they must count critical. --slice-mode: in a slice the scout's budget
-                        // reads are not background -- they are the reads that go before the warmed paths.
+                        // waits on, so they must count critical. --slice-mode: they stay background there
+                        // too; the engine's join never waits on a discarded run's reads.
                         size_t first_dirty = run.size();
                         bool dropped = false;
                         {
-                            const CritReadGate::BackgroundThread scout_bg{slice ? nullptr : crit_gate};
+                            const CritReadGate::BackgroundThread scout_bg{crit_gate};
                             for (size_t s = 0; s < run.size(); ++s) {
                                 if (spec_cancel.load(std::memory_order_relaxed)) {
                                     stopped = true;
