@@ -89,14 +89,17 @@ struct WarmNote {
 
 //! <dir>/keys.wrec as dump() wrote it: rows in rank order (score desc) with their scores.
 //! `ok` false with a `why` when the file is missing or malformed, or was taken at a head
-//! ahead of `store_head` (an unwound store).
+//! ahead of `store_head` (an unwound store). `max_rows` bounds the read (the hottest prefix,
+//! `truncated` says so); the payload checksum is verified only when the whole file is read.
 struct WarmRecordFile {
     bool ok{false};
     uint64_t head{0};
     std::vector<std::pair<WarmNote, float>> rows;
+    bool truncated{false};
     std::string why;
 };
-WarmRecordFile read_warm_record(const std::filesystem::path& file, uint64_t store_head);
+WarmRecordFile read_warm_record(const std::filesystem::path& file, uint64_t store_head,
+                                   size_t max_rows = SIZE_MAX);
 
 class WarmRecorder {
   public:

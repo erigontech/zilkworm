@@ -278,9 +278,10 @@ WarmRecorder::Dump WarmRecorder::dump() noexcept {
     return d;
 }
 
-WarmRecordFile read_warm_record(const std::filesystem::path& file, uint64_t store_head) {
-    constexpr size_t kHeaderBytes = WarmRecorder::kHeaderBytes;
-    constexpr size_t kRecordBytes = WarmRecorder::kRecordBytes;
+WarmRecordFile read_warm_record(const std::filesystem::path& file, uint64_t store_head, size_t max_rows) {
+    constexpr size_t kHead = WarmRecorder::kHeaderBytes;
+    constexpr size_t kRow = WarmRecorder::kRecordBytes;
+    constexpr size_t kChunkRows = 16384;  // 1 MiB of records: the file streams, it is not held whole
     WarmRecordFile r;
     try {
         const cpd::Fd fd{::open(file.c_str(), O_RDONLY | O_CLOEXEC)};
@@ -289,27 +290,23 @@ WarmRecordFile read_warm_record(const std::filesystem::path& file, uint64_t stor
             return r;
         }
         struct stat st{};
-        if (::fstat(fd.fd, &st) != 0 || st.st_size < static_cast<off_t>(kHeaderBytes)) {
+        if (::fstat(fd.fd, &st) != 0 || st.st_size < static_cast<off_t>(kHead)) {
             r.why = "short header";
             return r;
         }
-        std::vector<uint8_t> buf(static_cast<size_t>(st.st_size));
-        size_t off = 0;
-        while (off < buf.size()) {
-            const ssize_t got = ::read(fd.fd, buf.data() + off, buf.size() - off);
-            if (got <= 0) break;
-            off += static_cast<size_t>(got);
+        uint8_t h[kHead];
+        if (int err = cpd::read_exact(fd.fd, h, kHead); err != 0) {
+            r.why = std::string{"cannot read the header: "} + std::strerror(err);
+            return r;
         }
-        if (off != buf.size() || std::memcmp(buf.data(), kMagic, 8) != 0 || get_u32(buf.data() + 8) != kVersion ||
-            get_u32(buf.data() + 12) != kRecordBytes ||
-            get_u32(buf.data() + kHeaderCrcAt) != cpd::crc32(buf.data(), kHeaderCrcAt)) {
+        if (std::memcmp(h, kMagic, 8) != 0 || get_u32(h + 8) != kVersion || get_u32(h + 12) != kRecordBytes ||
+            get_u32(h + kHeaderCrcAt) != cpd::crc32(h, kHeaderCrcAt)) {
             r.why = "bad header";
             return r;
         }
-        const uint64_t n = get_u64(buf.data() + 16);
-        r.head = get_u64(buf.data() + 24);
-        if (n > kMaxFileKeys || buf.size() != kHeaderBytes + n * kRecordBytes ||
-            get_u32(buf.data() + 32) != cpd::crc32(buf.data() + kHeaderBytes, buf.size() - kHeaderBytes)) {
+        const uint64_t n = get_u64(h + 16);
+        r.head = get_u64(h + 24);
+        if (n > kMaxFileKeys || static_cast<uint64_t>(st.st_size) != kHead + n * kRow) {
             r.why = "bad payload";
             return r;
         }
@@ -317,25 +314,43 @@ WarmRecordFile read_warm_record(const std::filesystem::path& file, uint64_t stor
             r.why = "record head " + std::to_string(r.head) + " ahead of store head " + std::to_string(store_head);
             return r;
         }
-        r.rows.reserve(static_cast<size_t>(n));
-        for (uint64_t i = 0; i < n; ++i) {
-            const uint8_t* p = buf.data() + kHeaderBytes + i * kRecordBytes;
-            WarmNote w;
-            std::memcpy(&w.key, p, sizeof(WarmKey));
-            if (w.key.kind >= WarmKey::kKinds) {
-                r.why = "bad kind";
+        const uint64_t take = std::min<uint64_t>(n, max_rows);
+        r.rows.reserve(static_cast<size_t>(take));
+        std::vector<uint8_t> buf(kChunkRows * kRow);
+        uint32_t crc = 0xFFFFFFFFu;
+        uint64_t read_rows = 0;
+        while (read_rows < take) {
+            const uint64_t block = std::min<uint64_t>(kChunkRows, take - read_rows);
+            if (int err = cpd::read_exact(fd.fd, buf.data(), static_cast<size_t>(block * kRow)); err != 0) {
+                r.why = "bad payload";
                 return r;
             }
-            w.size = get_u32(p + 56);
-            const uint32_t fb = get_u32(p + 60);
-            float f;
-            std::memcpy(&f, &fb, 4);
-            if (!std::isfinite(f) || f < 0) {
-                r.why = "bad score";
-                return r;
+            for (uint64_t j = 0; j < block; ++j) {
+                const uint8_t* p = buf.data() + j * kRow;
+                WarmNote w;
+                std::memcpy(&w.key, p, sizeof(WarmKey));
+                if (w.key.kind >= WarmKey::kKinds) {
+                    r.why = "bad kind";
+                    return r;
+                }
+                w.size = get_u32(p + 56);
+                const uint32_t fb = get_u32(p + 60);
+                float f;
+                std::memcpy(&f, &fb, 4);
+                if (!std::isfinite(f) || f < 0) {
+                    r.why = "bad score";
+                    return r;
+                }
+                r.rows.push_back({w, f});
             }
-            r.rows.push_back({w, f});
+            if (take == n) crc = cpd::crc32_update(crc, buf.data(), static_cast<size_t>(block * kRow));
+            read_rows += block;
         }
+        if (take == n && get_u32(h + 32) != (crc ^ 0xFFFFFFFFu)) {  // the whole payload: the checksum holds
+            r.why = "bad payload";
+            return r;
+        }
+        r.truncated = take < n;
         r.ok = true;
     } catch (...) {
         r.why = "exception";

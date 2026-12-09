@@ -976,6 +976,7 @@ struct FlatKeys {
     uint64_t count{0};
     uint64_t payload_bytes{0};
     uint32_t payload_crc{0};
+    bool truncated{false};  //!< read_flat_keys stopped at max_rows: a prefix, its checksum not read
     std::string why;
 };
 
@@ -1059,7 +1060,10 @@ inline FlatKeys flat_dump_header(const std::filesystem::path& dir) {
 //! A flat dump's keys, values skipped: the warm refill's tail when the dump's head is not this
 //! store's. The file streams through a megabyte of buffer, so the cost is its size, not its
 //! values' memory; a damaged record, size or checksum clears `rows` and refuses the file whole.
-inline FlatKeys read_flat_keys(const std::filesystem::path& dir, std::vector<FlatKeyRow>& rows) {
+//! `max_rows`: stop after that many keys and say `truncated` (the checksum cannot be read
+//! without walking the rest, so the prefix is validated record by record only).
+inline FlatKeys read_flat_keys(const std::filesystem::path& dir, std::vector<FlatKeyRow>& rows,
+                                 uint64_t max_rows = SIZE_MAX) {
     rows.clear();
     FlatKeys rep = flat_dump_header(dir);
     if (!rep.ok) return rep;
@@ -1114,8 +1118,10 @@ inline FlatKeys read_flat_keys(const std::filesystem::path& dir, std::vector<Fla
             if (p != nullptr) rec.insert(rec.end(), p, p + n);
             return p;
         };
-        rows.reserve(static_cast<size_t>(rep.count));
-        for (uint64_t i = 0; !corrupt && i < rep.count; ++i) {
+        const bool bounded = rep.count > max_rows;
+        const uint64_t want_rows = bounded ? max_rows : rep.count;
+        rows.reserve(static_cast<size_t>(want_rows));
+        for (uint64_t i = 0; !corrupt && i < want_rows; ++i) {
             rec.clear();
             if (take(1) == nullptr) break;
             const uint8_t kind = rec[0];
@@ -1164,14 +1170,15 @@ inline FlatKeys read_flat_keys(const std::filesystem::path& dir, std::vector<Fla
                 break;
             }
         }
-        if (!corrupt && (payload_left != 0 || pos != filled)) corrupt = true;
-        if (!corrupt && (crc ^ 0xFFFFFFFFu) != rep.payload_crc) corrupt = true;
+        if (!bounded && !corrupt && (payload_left != 0 || pos != filled)) corrupt = true;
+        if (!bounded && !corrupt && (crc ^ 0xFFFFFFFFu) != rep.payload_crc) corrupt = true;
         if (corrupt) {
             rows.clear();
             rep.why = "damaged (a record, the size or the checksum is wrong)";
             rep.ok = false;
             return rep;
         }
+        rep.truncated = bounded;
         rep.count = rows.size();
     } catch (...) {
         rows.clear();
