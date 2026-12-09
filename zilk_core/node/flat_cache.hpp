@@ -936,6 +936,8 @@ class FlatCache {
 
     //! The epoch now, 0 while nothing is served. For tests and for Reader.
     uint64_t epoch() const noexcept { return epoch_.load(); }
+    //! Times everything was dropped (a wipe: --warm-refill rebuilds its queue).
+    uint64_t clears() const noexcept { return clears_.load(std::memory_order_relaxed); }
 
     //! What a reader asks and offers. Each call is for the reader's own epoch: it
     //! is answered from the cache, and a fill is taken, only while that epoch is
