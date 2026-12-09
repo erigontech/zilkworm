@@ -258,7 +258,9 @@ def disk_label(path):
     cap = block_size(dev)
     if not (1 << 30) <= cap <= 100 << 40:
         cap = total
-    name = model or src or ""
+    if model:
+        return model  # owner: the model name alone
+    name = src or ""
     cap_s = f"{cap / 2**40:.1f} TiB" if cap >= 1 << 40 else f"{cap / 2**30:.0f} GiB"
     return f"{name} · {cap_s}" if name and cap else (name or None)
 
