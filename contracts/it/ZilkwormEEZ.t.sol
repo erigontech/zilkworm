@@ -366,4 +366,226 @@ contract ZilkwormEEZTest is Base {
         vm.expectRevert(EEZ.InvalidProof.selector);
         rollups.postAndVerifyBatch(b);
     }
+
+    // ---- blob and live batches: vectors written by eez_prover, the blob P is a real guest output ----
+
+    string constant BW = "it/fixtures/eez_blob_window.json";
+    string constant EV = "it/fixtures/eez_effect_vectors.json";
+
+    function _tail(bytes memory cd) internal pure returns (bytes memory body) {
+        body = new bytes(cd.length - 4);
+        for (uint256 i = 0; i < body.length; i++) {
+            body[i] = cd[i + 4];
+        }
+    }
+
+    function _decode(bytes memory cd) internal pure returns (ProofSystemBatchPerVerificationEntries memory) {
+        return abi.decode(_tail(cd), (ProofSystemBatchPerVerificationEntries));
+    }
+
+    /// @dev Mirrors EEZ._verifyProofSystemBatch for one rollup and one proof system.
+    function _p(ProofSystemBatchPerVerificationEntries memory b, bytes32 vk, bytes32[] memory blobs, bytes memory custom)
+        internal
+        pure
+        returns (bytes32)
+    {
+        bytes32[] memory eh = new bytes32[](b.entries.length);
+        for (uint256 i = 0; i < eh.length; i++) {
+            eh[i] = keccak256(abi.encode(b.entries[i]));
+        }
+        bytes32[] memory none = new bytes32[](0);
+        bytes32[] memory cd = new bytes32[](1);
+        uint64 rid = b.rollupIdsWithProofSystems[0].rollupId;
+        cd[0] = keccak256(abi.encode(rid, custom));
+        bytes32 shared = keccak256(
+            abi.encodePacked(abi.encode(eh), abi.encode(none), abi.encode(blobs), keccak256(b.callData), abi.encode(cd), address(0))
+        );
+        return keccak256(abi.encodePacked(shared, keccak256(abi.encode(bytes32(0), uint256(rid), vk))));
+    }
+
+    /// @dev The window batch `key` ("blob", "live", "blobLive") with its rollup registered at the window parent.
+    function _win(string memory key, bytes32 root) internal returns (ProofSystemBatchPerVerificationEntries memory b, bytes32 p) {
+        string memory j = vm.readFile(BW);
+        b = _decode(vm.parseJsonBytes(j, string.concat(".", key, "Calldata")));
+        p = vm.parseJsonBytes32(j, string.concat(".", key, "P"));
+        address[] memory psList = new address[](1);
+        psList[0] = address(zps);
+        bytes32[] memory vks = new bytes32[](1);
+        vks[0] = vm.parseJsonBytes32(j, ".rollupVkey");
+        RollupHandle memory r = _makeRollupCustom(root, psList, vks, 1, defaultOwner);
+        assertEq(r.id, 1);
+        b.proofSystems = psList;
+        b.proofs = new bytes[](1);
+        b.proofs[0] = _mockProof(p);
+    }
+
+    function _parent() internal view returns (bytes32) {
+        return vm.parseJsonBytes32(vm.readFile(BW), ".parentHash");
+    }
+
+    function _versioned() internal view returns (bytes32[] memory v) {
+        v = new bytes32[](1);
+        v[0] = vm.parseJsonBytes32(vm.readFile(BW), ".versionedHash");
+    }
+
+    function _live(bytes32 l1Parent, uint256 ts) internal {
+        vm.warp(ts);
+        vm.roll(1000);
+        vm.setBlockhash(999, l1Parent);
+    }
+
+    function _liveParent() internal view returns (bytes32) {
+        return vm.parseJsonBytes32(vm.readFile(BW), ".liveL1Parent");
+    }
+
+    function _liveTs() internal view returns (uint256) {
+        return vm.parseUint(vm.parseJsonString(vm.readFile(BW), ".liveTimestampDec"));
+    }
+
+    function test_blobBatchSettlesWithTheRealGuestP() public {
+        (ProofSystemBatchPerVerificationEntries memory b,) = _win("blob", _parent());
+        assertEq(b.blobIndices.length, 1);
+        assertEq(b.callData.length, 0);
+        assertEq(b.blockNumber, 0);
+        vm.blobhashes(_versioned());
+        rollups.postAndVerifyBatch(b);
+        assertEq(_getRollupState(1), vm.parseJsonBytes32(vm.readFile(BW), ".terminalHash"));
+    }
+
+    function test_blobBatchWrongBlobHashReverts() public {
+        (ProofSystemBatchPerVerificationEntries memory b,) = _win("blob", _parent());
+        bytes32[] memory other = _versioned();
+        other[0] = other[0] ^ bytes32(uint256(1));
+        vm.blobhashes(other);
+        vm.expectRevert(EEZ.InvalidProof.selector);
+        rollups.postAndVerifyBatch(b);
+    }
+
+    function test_blobBatchWithoutBlobReverts() public {
+        (ProofSystemBatchPerVerificationEntries memory b,) = _win("blob", _parent());
+        vm.expectRevert(abi.encodeWithSelector(EEZ.BlobNotFound.selector, 0));
+        rollups.postAndVerifyBatch(b);
+    }
+
+    function test_blobBatchWithCallDataReverts() public {
+        (ProofSystemBatchPerVerificationEntries memory b,) = _win("blob", _parent());
+        b.callData = hex"01";
+        vm.blobhashes(_versioned());
+        vm.expectRevert(EEZ.InvalidProof.selector);
+        rollups.postAndVerifyBatch(b);
+    }
+
+    function test_blobBatchWrongParentReverts() public {
+        (ProofSystemBatchPerVerificationEntries memory b,) = _win("blob", keccak256("other parent"));
+        vm.blobhashes(_versioned());
+        vm.expectRevert(abi.encodeWithSelector(bytes4(keccak256("AllImmediateL2TxsFailed()"))));
+        rollups.postAndVerifyBatch(b);
+    }
+
+    function test_blobBatchSecondBlobIsNotBound() public {
+        (ProofSystemBatchPerVerificationEntries memory b,) = _win("blob", _parent());
+        bytes32[] memory two = new bytes32[](2);
+        two[0] = _versioned()[0];
+        two[1] = keccak256("second blob");
+        b.blobIndices = new uint256[](2);
+        b.blobIndices[1] = 1;
+        vm.blobhashes(two);
+        vm.expectRevert(EEZ.InvalidProof.selector);
+        rollups.postAndVerifyBatch(b);
+    }
+
+    function test_liveBatchSettles() public {
+        (ProofSystemBatchPerVerificationEntries memory b,) = _win("live", _parent());
+        assertEq(b.blockNumber, type(uint64).max);
+        assertEq(b.callData.length > 0, true);
+        _live(_liveParent(), _liveTs());
+        rollups.postAndVerifyBatch(b);
+        assertEq(_getRollupState(1), vm.parseJsonBytes32(vm.readFile(BW), ".terminalHash"));
+    }
+
+    function test_liveBatchWrongL1ParentReverts() public {
+        (ProofSystemBatchPerVerificationEntries memory b,) = _win("live", _parent());
+        _live(keccak256("reorged parent"), _liveTs());
+        vm.expectRevert(EEZ.InvalidProof.selector);
+        rollups.postAndVerifyBatch(b);
+    }
+
+    function test_liveBatchWrongTimestampReverts() public {
+        (ProofSystemBatchPerVerificationEntries memory b,) = _win("live", _parent());
+        _live(_liveParent(), _liveTs() + 1);
+        vm.expectRevert(EEZ.InvalidProof.selector);
+        rollups.postAndVerifyBatch(b);
+    }
+
+    function test_liveProofUnderTimelessSelectorReverts() public {
+        (ProofSystemBatchPerVerificationEntries memory b,) = _win("live", _parent());
+        b.blockNumber = 0;
+        _live(_liveParent(), _liveTs());
+        vm.expectRevert(EEZ.InvalidProof.selector);
+        rollups.postAndVerifyBatch(b);
+    }
+
+    function test_timelessProofUnderLiveSelectorReverts() public {
+        (ProofSystemBatchPerVerificationEntries memory b,) = _win("blob", _parent());
+        b.blockNumber = type(uint64).max;
+        _live(_liveParent(), _liveTs());
+        vm.blobhashes(_versioned());
+        vm.expectRevert(EEZ.InvalidProof.selector);
+        rollups.postAndVerifyBatch(b);
+    }
+
+    function test_liveBlobBatchSettles() public {
+        (ProofSystemBatchPerVerificationEntries memory b,) = _win("blobLive", _parent());
+        _live(_liveParent(), _liveTs());
+        vm.blobhashes(_versioned());
+        rollups.postAndVerifyBatch(b);
+        assertEq(_getRollupState(1), vm.parseJsonBytes32(vm.readFile(BW), ".terminalHash"));
+    }
+
+    function test_liveBlobBatchWrongBlobHashReverts() public {
+        (ProofSystemBatchPerVerificationEntries memory b,) = _win("blobLive", _parent());
+        _live(_liveParent(), _liveTs());
+        bytes32[] memory other = _versioned();
+        other[0] = ~other[0];
+        vm.blobhashes(other);
+        vm.expectRevert(EEZ.InvalidProof.selector);
+        rollups.postAndVerifyBatch(b);
+    }
+
+    /// @dev eez_prover encodes entries [anchor, outbound, inbound]; Solidity must read, re-encode and hash them identically.
+    function test_effectBatchesEncodeAndHashLikeSolidity() public view {
+        string memory j = vm.readFile(EV);
+        bytes32 vk = vm.parseJsonBytes32(j, ".vkey");
+        bytes memory live = abi.encode(vm.parseJsonUint(j, ".liveTimestamp"), vm.parseJsonBytes32(j, ".liveL1Parent"));
+        string[4] memory names = ["timeless", "blob2", "live", "blobLive"];
+        for (uint256 n = 0; n < 4; n++) {
+            bytes memory cd = vm.parseJsonBytes(j, string.concat(".", names[n], "Calldata"));
+            ProofSystemBatchPerVerificationEntries memory b = _decode(cd);
+            assertEq(abi.encodeCall(rollups.postAndVerifyBatch, (b)), cd, names[n]);
+            assertEq(b.entries.length, 3);
+            bytes32[] memory blobs = n == 0 || n == 2 ? new bytes32[](0) : vm.parseJsonBytes32Array(j, string.concat(".", names[n], "BlobHashes"));
+            bytes32 want = _p(b, vk, blobs, n >= 2 ? live : bytes(""));
+            assertEq(want, vm.parseJsonBytes32(j, string.concat(".", names[n], "P")), names[n]);
+        }
+        bytes32[] memory eh = vm.parseJsonBytes32Array(j, ".entryHashes");
+        ProofSystemBatchPerVerificationEntries memory t = _decode(vm.parseJsonBytes(j, ".timelessCalldata"));
+        for (uint256 i = 0; i < 3; i++) {
+            assertEq(keccak256(abi.encode(t.entries[i])), eh[i]);
+        }
+        assertEq(t.entries[1].l2ToL1Calls.length, 1);
+        assertEq(t.entries[1].l2ToL1Calls[0].data, bytes("abcd"));
+        assertEq(t.entries[1].rollupUpdates[0].etherDelta, -5);
+        assertEq(t.entries[2].rollupUpdates[0].etherDelta, 9);
+        assertEq(t.entries[2].returnData, bytes("xyz"));
+        assertEq(t.immediateEntryCount, 2);
+    }
+
+    /// @dev The same P under the live selector: customData comes from the reference Rollup.getCustomData.
+    function test_referenceCustomDataIsTimestampAndParent() public {
+        (ProofSystemBatchPerVerificationEntries memory b,) = _win("live", _parent());
+        _live(_liveParent(), _liveTs());
+        bytes memory custom = Rollup(_getRollupContract(1)).getCustomData(type(uint64).max);
+        assertEq(custom, abi.encode(_liveTs(), _liveParent()));
+        assertEq(b.blockNumber, type(uint64).max);
+    }
 }

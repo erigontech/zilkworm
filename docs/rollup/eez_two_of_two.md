@@ -53,7 +53,7 @@ The Composer's attestation quorum (`EEZ_PROVERS`, one entry per proof system) se
 
 | Step | Server |
 |---|---|
-| Finalize of a batch | Builds the `EEZ1` envelope, runs the guest program in ziskemu, checks `P` against the settlement |
+| Finalize of a batch | Builds the `EEZ1` envelope (blob and live flags from the request, see `eez_guest.md`), runs the guest program in ziskemu, checks `P` against the settlement |
 | First Finalize of that `P` | Posts the ZisK program job and the Airbender range job to the proving service in parallel |
 | Each Finalize | Returns the proof of the proof system its settlement names; the other member's request finds its job already running |
 | Checks | ZisK: 6,752 bytes, program VK, public values. Airbender: program key, the 256-byte frame, `publicInput = keccak256(frame)`, at most 65,280 bytes (the Composer's frame limit) |
@@ -102,10 +102,38 @@ Every rejection below was an `eth_call` of `postAndVerifyBatch` on the devnet ag
 | Airbender proof system pinning another program key | `InvalidProof` |
 | Airbender proof with one byte flipped | `InvalidProof` |
 
+## Blob and live batches settle 2 of 2 on a local devnet
+
+Kurtosis EEZ devnet with the blob profile: L1 chain 7331, 12 s slots, cross-chain traffic of 2 inbound and 2 outbound calls per wave. Two `ZilkwormProofSystem` contracts at threshold 2, each over a mock verifier that checks the proof carries `P`; `eez_prover_server --backend real` ran `eez_input` and the guest in ziskemu for every Finalize and refused any `P` that differed from its own digest. Real ZisK and Airbender proofs of this guest program need its keys on the proving service.
+
+| Batches (all 1 blob) | n | Finalize to proof, median / p90 | Guest steps, median | Gas, median / p90 | Calldata, median |
+|---|---:|---:|---:|---:|---:|
+| All | 32 | 1.61 s / 2.03 s | 2,379,363 | 307,744 / 319,697 | 5,124 B |
+| Live, 2 inbound and 1 outbound (4 entries) | 16 | 1.61 s | 2,389,318 | 310,556 / 319,697 | 5,188 B |
+| Live, 1 outbound (2 entries) | 7 | 1.60 s | 1,441,198 | 220,870 / 245,882 | 4,036 B |
+| Timeless | 7 | 1.58 s / 1.69 s | 1,150,203 | 157,311 / 157,311 | 3,172 B |
+
+| Check on 26 captured batches (21 live with 0x45 groups, 5 timeless) | Result |
+|---|---|
+| Guest `P`, native and ziskemu, equals the service digest | 26 of 26 |
+| Same calldata with the signer's raw vkey equals the signed `publicInputsHash` | 26 of 26 |
+| Versioned hashes equal the captured blob transaction's | 26 of 26 |
+| Airbender simulator frame equals ziskemu (2 live, 1 timeless) | 3 of 3 |
+
+| Case (`eth_call` before a live 4-entry batch) | Result |
+|---|---|
+| Both proofs | accepted |
+| One proof only (each leg) | `ThresholdNotMet` |
+| Proofs of another batch | `InvalidProof` |
+| One proof byte flipped | `InvalidProof` |
+| Proofs for another L1 parent in `customData` | `InvalidProof` |
+| Correct proofs one L1 block later | `InvalidProof` |
+
 ## Tests
 
 | Suite | Tests | Covers |
 |---|---:|---|
 | `contracts/airbender/test/AirbenderEEZ.t.sol` | 7 | Both legs on two real batches, keccak of the frame, wrong hash, wrong program key and wrap, tampered proof, Gnosis range versus EEZ batch in both directions |
+| `contracts/it/ZilkwormEEZ.t.sol` (blob and live part) | 15 | Blob batch with the real guest `P` through the real EEZ (`vm.blobhashes`), live batches with `Rollup.getCustomData`, wrong blob hash, no blob, calldata with blobs, wrong parent, wrong L1 parent or timestamp, selector mismatch, Solidity encoding and hashing of effect entries |
 | `contracts/it/ZilkwormEEZ.t.sol` (2 of 2 part) | 6 | `postAndVerifyBatch` with both real proofs at threshold 2; one proof, another batch's proof (each leg), another program key, swapped proofs |
 | `rollup/eez_prover` | 3 | Airbender producer checks, the 2 of 2 producer's routing, reuse and retry, ZisK frame removal |

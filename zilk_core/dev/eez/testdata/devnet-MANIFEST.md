@@ -8,3 +8,13 @@ Same format as `captured-devnet-window-84`: `block-N.rlp.hex` (debug_getRawBlock
 | window-217-222 | 217..222 | 2 contract calls (blocks 217, 218) | 0 (block 222) | 0x498309d92371246e5c26ba36d8efcf89d204e5978d1edb0bb4db3a025a383d88 (40) | 0x50e6664c1df05678ac6affcb359c270c23168b4211eb94e1bb6a83a720b3192c |
 
 Checks done: window pre and post block hashes occur in the postBatch calldata; L1 receipt status 1; digest read from the signer log (not committed), not recomputed. Not captured: the signer signature (not logged; it is inside the calldata). The deploy tx is in window 211-216, `oracle.json` lists all tx hashes. Regenerate with `devnet/capture_window.py`.
+
+## Captured blob batches (kurtosis zilk-ez3-dev, 12 s slots, blob profile)
+
+`capture-*` hold every L1 `postAndVerifyBatch` of a live or timeless blob batch: blocks, witnesses, `postbatch.hex`, the physical blob as `blob-0.bin`, and a reduced `oracle.json`. `public_inputs_hash` is what the reference signer signed (raw vkey `bytes32(uint160(attester))`); `guest_p_derived_vkey` is the guest's `P` under the guest-derived vkey, equal to the service digest of `postbatch.hex` (`derived_vkey`, `--l2-block-time 2`, registry `0x5fbd..3aa3`, L1 chain 7331).
+
+| Dir | Window | Kind | 0x45 groups | L1 tx (block) |
+|---|---|---|---|---|
+| capture-timeless-blob-205-210 | 205..210 | timeless blob | none | 0xb323215a..5504 (36) |
+| capture-live-both-211-216 | 211..216 | live blob | 2 inbound deliveries, 1 outbound load+user | 0x326d182b..cd0b (37) |
+| capture-live-out-217-222 | 217..222 | live blob | 1 outbound load+user | 0xc3d5dc87..c114 (38) |

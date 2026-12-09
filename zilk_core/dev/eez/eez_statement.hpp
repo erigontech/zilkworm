@@ -31,6 +31,11 @@ Hash anchor_rolling_hash(uint64_t rollup_id, const Hash& current_root);
 
 ExecutionEntry anchor_entry(uint64_t rollup_id, const Hash& current_root, const Hash& new_root);
 
+//! P for one rollup, any profile.
+Hash public_inputs_batch(uint64_t rollup_id, const Hash& vkey, std::span<const Hash> entry_hashes,
+                         std::span<const Hash> blob_hashes, std::span<const uint8_t> call_data,
+                         std::span<const uint8_t> custom_data);
+
 Hash public_inputs(uint64_t rollup_id, const Hash& vkey, const Hash& current_root, const Hash& new_root,
                    std::span<const uint8_t> call_data);
 

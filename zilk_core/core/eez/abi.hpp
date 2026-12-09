@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <string_view>
 
 #include <zilk_core/core/eez/types.hpp>
 
@@ -174,6 +175,73 @@ inline Buf encode(const StaticExecutionEntry& e) {
     Buf o;
     put_u64(o, 0x20);
     put_static_entry(o, e);
+    return o;
+}
+
+inline void put_l2_entry(Buf& o, const L2ExecutionEntry& e) {
+    Tuple t(o, 6);
+    t.hash(e.proxy_entry_hash);
+    t.dyn();
+    put_dynamic_array<L2ToL1Call>(o, e.incoming_calls, put_call);
+    t.dyn();
+    put_u64(o, 0);
+    t.hash(e.rolling_hash);
+    t.boolean(e.success);
+    t.dyn();
+    put_bytes(o, e.return_data);
+}
+
+// selector || abi.encode(L2ExecutionEntry[]{e}, L2StaticExecutionEntry[]{})
+inline Buf encode_l2_table_call(const uint8_t (&selector)[4], const L2ExecutionEntry& e) {
+    Buf o(selector, selector + 4);
+    Tuple t(o, 2);
+    t.dyn();
+    put_dynamic_array<L2ExecutionEntry>(o, std::span<const L2ExecutionEntry>{&e, 1}, put_l2_entry);
+    t.dyn();
+    put_u64(o, 0);
+    return o;
+}
+
+// abi.encode(bool, address, uint64, address, uint64, uint256, uint64, bytes): the call-hash preimage
+inline Buf encode_call_hash_preimage(bool is_static, const evmc::address& source, uint64_t source_rollup,
+                                     const evmc::address& target, uint64_t target_rollup, const intx::uint256& value,
+                                     uint64_t call_gas, std::span<const uint8_t> data) {
+    Buf o;
+    Tuple t(o, 8);
+    t.boolean(is_static);
+    t.address(source);
+    t.u64(source_rollup);
+    t.address(target);
+    t.u64(target_rollup);
+    t.u256(value);
+    t.u64(call_gas);
+    t.dyn();
+    put_bytes(o, data);
+    return o;
+}
+
+// abi.encode(address, bytes, uint256, uint64): data of the six-field CrossChainCallExecuted
+inline Buf encode_outbound_event_data(const evmc::address& source, std::span<const uint8_t> call_data,
+                                      const intx::uint256& value, uint64_t call_gas) {
+    Buf o;
+    Tuple t(o, 4);
+    t.address(source);
+    t.dyn();
+    put_bytes(o, call_data);
+    t.u256(value);
+    t.u64(call_gas);
+    return o;
+}
+
+// abi.encode(string, uint256, bytes32, uint64)
+inline Buf encode_source_entry(std::string_view tag, uint64_t chain_id, const Hash& parent, uint64_t index) {
+    Buf o;
+    Tuple t(o, 4);
+    t.dyn();
+    put_bytes(o, std::span<const uint8_t>{reinterpret_cast<const uint8_t*>(tag.data()), tag.size()});
+    t.u64(chain_id);
+    t.hash(parent);
+    t.u64(index);
     return o;
 }
 

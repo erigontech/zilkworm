@@ -14,6 +14,7 @@
 #include <sstream>
 
 #include "proof_producer.hpp"
+#include "test_util.hpp"
 #include "real_backend.hpp"
 #include "rlp.hpp"
 #include "settlement.hpp"
@@ -54,53 +55,7 @@ TEST(EezFrame, VerifierFormAndOutput) {
 }
 
 namespace {
-const std::string kDir = EEZ_TESTDATA_DIR "/devnet-211-216";
-const std::string kRegistry = "0x5fbdb2315678afecb367f032d93f642f64180aa3";
-
-std::string slurp(const std::string& p) {
-  std::ifstream f(p, std::ios::binary);
-  std::stringstream ss;
-  ss << f.rdbuf();
-  return ss.str();
-}
-std::string trim(std::string s) {
-  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
-  return s;
-}
-std::string unhex(std::string h) {
-  h = trim(h);
-  if (h.rfind("0x", 0) == 0) h = h.substr(2);
-  std::string o;
-  for (size_t i = 0; i + 1 < h.size(); i += 2) o.push_back(static_cast<char>(std::stoi(h.substr(i, 2), nullptr, 16)));
-  return o;
-}
-Hash hash_of(const std::string& h) {
-  const std::string b = unhex(h);
-  Hash out;
-  std::copy(b.begin(), b.end(), out.begin());
-  return out;
-}
-std::string str(const Hash& h) { return std::string(reinterpret_cast<const char*>(h.data()), 32); }
-
-// Quoted hex strings of the array that follows "key" in a flat JSON object.
-std::vector<std::string> json_list(const std::string& js, const std::string& key) {
-  std::vector<std::string> out;
-  size_t i = js.find("\"" + key + "\"");
-  i = js.find('[', i);
-  const size_t end = js.find(']', i);
-  for (size_t q = js.find('"', i); q != std::string::npos && q < end; q = js.find('"', q + 1)) {
-    const size_t e = js.find('"', q + 1);
-    out.push_back(unhex(js.substr(q + 1, e - q - 1)));
-    q = e;
-  }
-  return out;
-}
-std::string json_field(const std::string& js, const std::string& key) {
-  size_t i = js.find("\"" + key + "\"");
-  i = js.find('"', js.find(':', i));
-  return js.substr(i + 1, js.find('"', i + 1) - i - 1);
-}
-
+using namespace eez_test;
 const Hash kAttesterVkey = hash_of("0x00000000000000000000000070997970C51812dc3A010C7d01b50e0d17dc79C8");
 }  // namespace
 
@@ -145,7 +100,7 @@ TEST(Settlement, EmptyProofsArrayIsAccepted) {
   const size_t tail = calldata.size() - (3 * 32 + 96);  // proofs array: count, offset, length, 65-byte signature padded to 96
   std::string t = calldata.substr(0, tail) + std::string(32, '\0');
   ASSERT_TRUE(decode_settlement(t, 1, &empty).ok());
-  EXPECT_EQ(full.shared, empty.shared);
+  EXPECT_EQ(settlement_digest(full, kAttesterVkey), settlement_digest(empty, kAttesterVkey));
   EXPECT_EQ(decode_settlement(t + "x", 1, &empty).code, kFailedPrecondition);
 }
 

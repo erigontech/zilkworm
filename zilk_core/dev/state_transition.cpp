@@ -46,6 +46,10 @@
 #include <zilk_core/core/state_zz/slib_input.hpp>      // run_slib, SlibRunResult
 #include <zilk_core/dev/check_root_hashstate.hpp>      // check_root_hashstate gather overload
 #endif
+#ifdef Z6M_ROLLUP
+#include <zilk_core/core/eez/public_inputs.hpp>
+#include <zilk_core/dev/eez/eez_blob.hpp>
+#endif
 
 namespace silkworm::cmd::state_transition {
 
@@ -266,13 +270,6 @@ std::pair<uint64_t, bool> StateTransition::run_one_bundle(::zilkworm::FlatBundle
             failed_ = true;
             return {0, false};
         }
-#ifdef Z6M_ROLLUP
-        if (eez_window_ && !eez_window_->add_block(block, blockchain.receipts())) [[unlikely]] {
-            sys_println(("ERROR: block " + std::to_string(i) + " is outside the EEZ ordinary-only profile").c_str());
-            failed_ = true;
-            return {0, false};
-        }
-#endif
         // A bundle is one chain: its first block is anchored at the parent header its parent hash
         // names (check_root), each later block runs on the state the one before it left. So the
         // committed block hash binds the bundle's earlier blocks, and with them its pre-state
@@ -337,6 +334,22 @@ std::pair<uint64_t, bool> StateTransition::run_one_bundle(::zilkworm::FlatBundle
         block_number_ = block.header.number;
         bundle.direct.insert_header(block.header);
         cumulative_gas += block.header.gas_used;
+#ifdef Z6M_ROLLUP
+        if (eez_window_) [[unlikely]] {
+            if (bundle_index_ + 1 == bundle_count_) {
+                // Effects are bound after the run, from the terminal as executed.
+                auto& t = eez_terminal_.emplace();
+                t.proxies = ::zilkworm::eez::read_proxies(blockchain.receipts(), bundle.direct);
+                t.receipts = blockchain.receipts();
+                t.block = std::move(block);
+                t.bundle = std::move(eez_terminal_bundle_);
+            } else if (!eez_window_->add_block(block, blockchain.receipts())) {
+                sys_println(("ERROR: block " + std::to_string(i) + " is outside the EEZ intermediate-block rules").c_str());
+                failed_ = true;
+                return {0, false};
+            }
+        }
+#endif
     }
     return {cumulative_gas, true};
 #endif  // Z6M_HASH_STATE
@@ -465,17 +478,32 @@ uint64_t StateTransition::run_eez() {
     }
     eez_config_ = ::zilkworm::eez::chain_config(env->rules);
     eez_window_.emplace();
+    eez_live_ = env->live();
     envelope_ = env->mfbd;
     const uint64_t gas = run_mfbd();
     if (failed_ || gas == kRunFailure) [[unlikely]] return kRunFailure;
-    if (!eez_window_->terminal_empty()) [[unlikely]] {
-        sys_println("ERROR: the terminal block of an EEZ window must be empty");
+    const ::zilkworm::eez::LiveContext ctx{env->rollup_id, env->rules.l2_chain_id, env->live(), env->l1_parent_hash};
+    ::zilkworm::eez::Batch batch;
+    const char* why = eez_terminal_ ? ::zilkworm::eez::build_batch(*eez_terminal_, *eez_config_, *eez_window_, ctx,
+                                                                   parent_hash_, batch)
+                                    : "no terminal block";
+    if (why != nullptr) [[unlikely]] {
+        sys_println((std::string{"ERROR: EEZ terminal block: "} + why).c_str());
         failed_ = true;
         return kRunFailure;
     }
     const auto vkey = ::zilkworm::eez::derive_vkey(env->l1_chain_id, env->registry, env->rules_hash);
-    const auto da = eez_window_->call_data(env->rollup_id);
-    public_inputs_hash_ = ::zilkworm::eez::public_inputs(env->rollup_id, vkey, parent_hash_, block_hash_, da);
+    std::vector<::zilkworm::eez::Hash> blob_hashes;
+    if (env->blob() && !::zilkworm::eez::verify_blob_stream(batch.stream, env->blob_records, blob_hashes)) [[unlikely]] {
+        sys_println("ERROR: EEZ blob count or KZG proof invalid");
+        failed_ = true;
+        return kRunFailure;
+    }
+    std::vector<::zilkworm::eez::Hash> entry_hashes;
+    for (const auto& e : batch.entries) entry_hashes.push_back(::zilkworm::eez::entry_hash(e));
+    public_inputs_hash_ = ::zilkworm::eez::public_inputs_batch(
+        env->rollup_id, vkey, entry_hashes, blob_hashes,
+        env->blob() ? std::span<const uint8_t>{} : std::span<const uint8_t>{batch.stream}, batch.custom_data);
     return gas;
 }
 #endif
@@ -527,6 +555,11 @@ uint64_t StateTransition::run_mfbd() {
         std::span<uint8_t> tail{envelope_.data() + cursor, end - cursor};
 #ifdef Z6M_ROLLUP
         bundle_index_ = i;
+        bundle_count_ = n_bundles;
+        // A live terminal is re-executed for its checkpoints from these bytes.
+        if (eez_live_ && i + 1 == n_bundles) [[unlikely]] {
+            eez_terminal_bundle_.assign(tail.begin(), tail.end());
+        }
         auto fb = load_bundle(tail);
 #else
         auto fb = ::zilkworm::load_flat_bundle(tail);

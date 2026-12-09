@@ -28,9 +28,9 @@ Timeless, ordinary-only windows that end in an empty Sync block. The reference s
 | Ordinary transactions, calldata DA, single anchor | In scope |
 | Terminal block empty | Required (S7): a non-empty terminal block without a 0x45 transaction fails the signer's effect binding |
 | Windows over 64 blocks | Rejected by the guest and the server (RESOURCE_EXHAUSTED); `kRollupMaxBlocks` stays 64 |
-| Blob DA, KZG | Not built: `blobHashes = []` in `P` |
+| Blob DA, KZG | Built: guest packing and EIP-4844 proofs, `eez_input --blob`, service Finalize with `blobs` |
 | Inbound and outbound calls, 0x45 transactions, sourceHash, Sync reconstruction | Not built: S5 to S7 reject any window that could carry them |
-| Live profile (`customData` for `uint64.max`, posting context) | Not built: `customData` is empty in `P`; the server answers UNIMPLEMENTED when posting context is present |
+| Live profile (`customData` for `uint64.max`, posting context) | Service side built (decode, posting context, digest with customData); the guest live path with effects is pending, so a live `P` is not yet proved |
 | Single-proof-system pin (`proofSystems == [configured]`) | Service admission only, not in the statement; lets Zilkworm and ECDSA share a batch |
 
 ## publicInputsHash
@@ -134,7 +134,7 @@ Nothing is committed on failure. `ZilkwormProofSystem.publicValues` rebuilds the
 |---|---|
 | Accepted set | A subset of the signer's accepted set (D2); anything else commits nothing |
 | Skipped signer checks | Each is either inside `P`, so any deviation fails `verify`, or an unhashed admission rule the signer itself treats as policy |
-| Service checks | The server decodes `abi_calldata`, requires the canonical single-anchor shape, and recomputes the digest from it with the same vkey; this is a diagnostic and a refusal path, `P` already binds the calldata on L1 |
+| Service checks | The server decodes `abi_calldata` (signer profile, entries `[anchor, outbound*, inbound*]`), requires the canonical encoding, and recomputes the digest from it with the same vkey, the versioned hashes and the live customData; this is a diagnostic and a refusal path, `P` already binds the calldata on L1 |
 | Host untrusted | Witness conversion and `eez_input` are outside the proof; the guest re-checks MFBD, state roots and every rule |
 | Header rules | The deriver's timestamp, prev_randao and gas_limit rules are checked in the guest, from the rules record |
 | Requests hash | Under Prague the header's `requests_hash` must equal sha256 of no requests |

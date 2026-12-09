@@ -66,6 +66,9 @@ std::optional<HeaderInfo> parse_header(std::string_view header_rlp) {
   const Item& num = f[8];
   if (num.list || num.payload.size() > 8) return std::nullopt;
   for (char c : num.payload) h.number = (h.number << 8) | static_cast<uint8_t>(c);
+  const Item& ts = f[11];
+  if (ts.list || ts.payload.size() > 8) return std::nullopt;
+  for (char c : ts.payload) h.timestamp = (h.timestamp << 8) | static_cast<uint8_t>(c);
   h.hash = keccak256(reinterpret_cast<const uint8_t*>(header_rlp.data()), header_rlp.size());
   return h;
 }

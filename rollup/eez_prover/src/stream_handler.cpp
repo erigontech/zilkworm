@@ -287,7 +287,7 @@ Reply StreamHandler::on_block(const ClientFrame& f) {
   BlockOutcome out = S.backend->add_block(in);
   if (!out.status.ok()) return reject(f, out.status.code, out.status.message, true);
 
-  S.blocks.push_back({n, hash, parent, out.post_state_root, rlp_hash(d.rlp()), bytes, items});
+  S.blocks.push_back({n, hash, parent, out.post_state_root, rlp_hash(d.rlp()), bytes, items, hdr->timestamp});
   S.used_blocks += 1;
   S.used_bytes += bytes;
   S.used_items += items;
@@ -323,17 +323,26 @@ Reply StreamHandler::on_finalize(const ClientFrame& f) {
   if (fin.to_block() > S.tip_number()) return reject(f, kFailedPrecondition, "range is not fully validated", true);
   if (S.blocks[fin.to_block() - S.anchor.number - 1].hash != terminal)
     return reject(f, kFailedPrecondition, "terminal hash does not match the selected block", true);
-  if (!s.blobs().empty()) {
-    if (!s.abi_calldata().empty()) return reject(f, kFailedPrecondition, "blob carrier must have empty calldata", true);
-    return reject(f, kUnimplemented, "blob settlement is not supported", true);
+  if (backend_.settles_blobs_and_live()) {
+    if (!s.blobs().empty()) {
+      if (s.blobs_size() > 16) return reject(f, kInvalidArgument, "at most 16 blobs", true);
+      for (const auto& b : s.blobs())
+        if (b.size() != 131072) return reject(f, kInvalidArgument, "every blob must be 131072 bytes", true);
+    }
+  } else {
+    if (!s.blobs().empty()) {
+      if (!s.abi_calldata().empty()) return reject(f, kFailedPrecondition, "blob carrier must have empty calldata", true);
+      return reject(f, kUnimplemented, "blob settlement is not supported", true);
+    }
+    if (has_pc) return reject(f, kUnimplemented, "posting context is not supported", true);
   }
-  if (has_pc) return reject(f, kUnimplemented, "posting context is not supported", true);
   if (s.abi_calldata().empty()) return reject(f, kInvalidArgument, "settlement calldata is empty", true);
 
   FinalizeInput in;
   in.from_block = fin.from_block();
   in.to_block = fin.to_block();
   in.terminal_hash = terminal;
+  in.terminal_timestamp = S.blocks[fin.to_block() - S.anchor.number - 1].timestamp;
   in.parent = S.anchor;
   if (fin.from_block() > S.anchor.number + 1) {  // subrange: the predecessor is a validated block
     const SessionEntry& p = S.blocks[fin.from_block() - S.anchor.number - 2];

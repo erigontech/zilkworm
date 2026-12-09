@@ -60,8 +60,11 @@ std::optional<Rules> parse_rules(std::span<const uint8_t> record) noexcept {
 std::optional<Envelope> parse_envelope(std::span<uint8_t> bytes) noexcept {
     if (bytes.size() < kEnvelopeFixedSize) [[unlikely]] return std::nullopt;
     const uint8_t* const p = bytes.data();
-    if (load_u32(p) != kInputMagicEEZ1 || load_u32(p + 4) != kEnvelopeVersion) [[unlikely]] return std::nullopt;
+    const uint32_t version = load_u32(p + 4);
+    if (load_u32(p) != kInputMagicEEZ1 || (version != kEnvelopeVersion && version != kEnvelopeVersion2)) [[unlikely]]
+        return std::nullopt;
     Envelope env;
+    env.version = version;
     env.rollup_id = load_u64(p + 8);
     env.l1_chain_id = load_u64(p + 16);
     env.registry = load_address(p + 24);
@@ -71,7 +74,24 @@ std::optional<Envelope> parse_envelope(std::span<uint8_t> bytes) noexcept {
     if (!rules) [[unlikely]] return std::nullopt;
     env.rules = *rules;
     env.rules_hash = keccak(record);
-    env.mfbd = bytes.subspan(kEnvelopeFixedSize);
+    if (version == kEnvelopeVersion) {
+        env.mfbd = bytes.subspan(kEnvelopeFixedSize);
+        return env;
+    }
+    if (bytes.size() < kEnvelopeFixedSize + kSettlementFixedSize) [[unlikely]] return std::nullopt;
+    const uint8_t* const s = p + kEnvelopeFixedSize;
+    env.flags = s[0];
+    if ((env.flags & ~(kFlagLive | kFlagBlob)) != 0) [[unlikely]] return std::nullopt;
+    std::memcpy(env.l1_parent_hash.bytes, s + 1, 32);
+    if (!env.live() && !evmc::is_zero(env.l1_parent_hash)) [[unlikely]] return std::nullopt;
+    const uint32_t n = load_u32(s + 33);
+    if (env.blob() ? (n == 0 || n > kMaxBlobs) : n != 0) [[unlikely]] return std::nullopt;
+    if ((s[37] | s[38] | s[39]) != 0) [[unlikely]] return std::nullopt;
+    const size_t records = size_t{n} * kBlobRecordSize;
+    const size_t head = kEnvelopeFixedSize + kSettlementFixedSize;
+    if (bytes.size() - head < records) [[unlikely]] return std::nullopt;
+    env.blob_records = std::span<const uint8_t>{p + head, records};
+    env.mfbd = bytes.subspan(head + records);
     return env;
 }
 

@@ -22,9 +22,10 @@ prefix. Per-session quotas (`--max-request-blocks/-bytes/-witness-items`) and th
 Resume (first frame, epoch 0, fences the old attachment with ABORTED), Rewind (anchor or validated
 ancestor, advances the epoch), Cancel (retires the session, closes the stream) and subrange Finalize
 (promotes the selected predecessor to anchor) follow SPEC section 4. Sessions outlive their stream
-(`--max-sessions`, default 64, oldest detached evicted). Unknown operations, live posting context and
-blob-only settlement return `Rejected(UNIMPLEMENTED)` without changing progress. A blob carrier with
-calldata is FAILED_PRECONDITION, which is what the Rollup0 vectors expect.
+(`--max-sessions`, default 64, oldest detached evicted). Unknown operations return `Rejected(UNIMPLEMENTED)`
+without changing progress. With the fake backend, live posting context and blob-only settlement are also
+UNIMPLEMENTED, and a blob carrier with calldata is FAILED_PRECONDITION, which is what the Rollup0 vectors expect.
+The real backend settles blobs and live batches (below).
 
 ## Limits
 
@@ -79,9 +80,11 @@ envelope for the range with `eez_input`, runs the rollup guest program in `ziske
 
 | Step at Finalize | Refusal |
 |---|---|
-| `abi_calldata` equals the canonical single-anchor timeless `postAndVerifyBatch` encoding for (rollup, anchor, terminal, callData), except proof system address and proof bytes (`src/settlement.cpp`) | INVALID_ARGUMENT malformed, FAILED_PRECONDITION other shape |
-| Anchor and terminal of the calldata equal the session parent and the selected terminal | FAILED_PRECONDITION |
-| Guest runs, `P` (derived vkey) equals the digest recomputed from the calldata with the same vkey, so the posted callData is what the guest re-encodes | FAILED_PRECONDITION |
+| `abi_calldata` decodes as `postAndVerifyBatch` of the signer profile: entries `[anchor, outbound*, inbound*]`, canonical re-encoding, rules 1 to 10 (`src/settlement.cpp`) | INVALID_ARGUMENT malformed, FAILED_PRECONDITION other shape |
+| First `currentRoot` and last `newRoot` equal the session parent and the selected terminal | FAILED_PRECONDITION |
+| Blobs: empty `callData`, `blobIndices == [0..n)`, physical blobs equal the guest packing (`eez_input --blob-in`) | FAILED_PRECONDITION; blob size or count INVALID_ARGUMENT |
+| Live: `blockNumber == uint64.max` with `posting_context` (`target_timestamp` is the terminal L2 timestamp), timeless with none | FAILED_PRECONDITION |
+| Guest runs, `P` (derived vkey) equals the digest recomputed from the decoded entries, the versioned hashes and the live customData, so the posted callData is what the guest re-encodes | FAILED_PRECONDITION |
 | Returned digest is the settlement digest under the configured vkey: `--raw-vkey` word, else the derived vkey (= `P`) | |
 | Proof bytes come from the producer for that digest | producer status |
 

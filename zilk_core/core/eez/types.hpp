@@ -56,6 +56,15 @@ struct ExecutionEntry {
     Buf return_data;
 };
 
+// IEEZL2 ExecutionEntry with no expected outgoing calls; incoming calls use the L2ToL1Call layout.
+struct L2ExecutionEntry {
+    Hash proxy_entry_hash;
+    std::vector<L2ToL1Call> incoming_calls;
+    Hash rolling_hash;
+    bool success;
+    Buf return_data;
+};
+
 struct StaticExecutionEntry {
     std::vector<ExpectedRootPerRollup> expected_roots;
     Hash proxy_entry_hash;

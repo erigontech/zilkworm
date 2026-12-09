@@ -52,7 +52,7 @@ One ELF proves Gnosis ranges and EEZ batches; a Gnosis range input gives the sam
 | Suite | Command | Expected |
 |---|---|---|
 | Unit | `cd contracts && ./script/fetch_deps.sh && forge test` | all pass, including `ZilkwormProofSystem.t.sol` (9 tests) |
-| EEZ integration | `EEZ_CP=<core-protocol checkout at f1535a3d> OZ_DIR=<openzeppelin v5.6.1> IT_DIR=<scratch> contracts/it/run.sh` | 10 of 10 cases pass, including the real ZisK proof of window 211-216 |
+| EEZ integration | `EEZ_CP=<core-protocol checkout at f1535a3d> OZ_DIR=<openzeppelin v5.6.1> IT_DIR=<scratch> contracts/it/run.sh` | 31 of 31 cases pass, including the real ZisK proof of window 211-216 and the blob and live batches |
 | Anvil demo | `contracts/script/anvil_zilkworm_ps.sh` | `verify()` via cast on a local anvil with the mock verifier |
 
 ## Devnet

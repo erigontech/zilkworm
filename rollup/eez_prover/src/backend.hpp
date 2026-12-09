@@ -59,6 +59,7 @@ struct FinalizeInput {
   uint64_t from_block = 0;
   uint64_t to_block = 0;
   Hash terminal_hash{};
+  uint64_t terminal_timestamp = 0;      // L2 header timestamp of the terminal block
   SessionAnchor parent;                 // settlement parent: the session anchor
   std::vector<ValidatedBlock> blocks;   // from_block..to_block in order
   const prove::v1::SettlementInput* settlement = nullptr;
@@ -87,6 +88,8 @@ class ProvingBackend {
  public:
   virtual ~ProvingBackend() = default;
   virtual std::unique_ptr<SessionBackend> open_session(const SessionAnchor& anchor) = 0;
+  // Blob carriers and live posting contexts; without it they are UNIMPLEMENTED.
+  virtual bool settles_blobs_and_live() const { return false; }
 };
 
 }  // namespace eez

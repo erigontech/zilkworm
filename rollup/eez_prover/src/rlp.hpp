@@ -12,6 +12,7 @@ struct HeaderInfo {
   Hash parent_hash;
   Hash state_root;
   uint64_t number = 0;
+  uint64_t timestamp = 0;
   Hash hash;
 };
 

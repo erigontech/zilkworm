@@ -26,6 +26,7 @@ class RealBackend final : public ProvingBackend {
  public:
   explicit RealBackend(RealBackendConfig cfg) : cfg_(std::move(cfg)) {}
   std::unique_ptr<SessionBackend> open_session(const SessionAnchor& anchor) override;
+  bool settles_blobs_and_live() const override { return true; }
 
  private:
   RealBackendConfig cfg_;

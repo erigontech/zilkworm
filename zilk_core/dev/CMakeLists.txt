@@ -5,6 +5,7 @@
 include("${SILKWORM_MAIN_DIR}/cmake/common/targets.cmake")
 
 set(LIBS_PRIVATE
+    blst::blst
 )
 
 # cmake-format: off
@@ -19,6 +20,9 @@ silkworm_library(
   PUBLIC ${LIBS_PUBLIC}
   PRIVATE ${LIBS_PRIVATE}
 )
+
+# blst.h uint64_t words vs rv32 uint32_t limbs under LTO.
+set_source_files_properties(eez/eez_blob.cpp PROPERTIES COMPILE_OPTIONS "-fno-strict-aliasing")
 
 
 # set_property(TARGET silkworm_dev APPEND PROPERTY

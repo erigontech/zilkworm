@@ -15,6 +15,7 @@
 #include <utility>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -23,9 +24,11 @@
 #include <zilk_core/core/common/util.hpp>
 #include <zilk_core/core/protocol/eez_param.hpp>
 #include <zilk_core/core/eez/public_inputs.hpp>
+#include <zilk_core/dev/eez/eez_blob.hpp>
 #include <zilk_core/dev/eez/eez_statement.hpp>
 #include <zilk_core/dev/witness_converter.hpp>
 #include <rollup/driver/guest_input.hpp>
+#include <rollup/kzg/blob_kzg.hpp>
 
 #ifndef Z6M_EEZ
 int main() {
@@ -98,15 +101,22 @@ int main(int argc, char** argv) {
     bool zisk_frame = false;
     bool force_eez = false;
     bool print_vkey = false;
+    bool blob = false;
+    bool live = false;
+    bool v2 = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--zisk-frame") zisk_frame = true;
+        else if (a == "--blob") blob = v2 = true;
+        else if (a == "--live") live = v2 = true;
+        else if (a == "--v2") v2 = true;
         else if (a == "--print-vkey") print_vkey = true;
         else if (a == "--force-eez") force_eez = true;
         else if (a == "--pair" && i + 1 < argc) pairs.emplace_back(argv[++i]);
         else if (a.rfind("--", 0) == 0 && i + 1 < argc) opt[a.substr(2)] = argv[++i];
         else return fail("bad argument " + a);
     }
+    if (opt.count("blob-in")) blob = v2 = true;
     for (const char* need : {"fixture", "rollup-id", "l1-chain-id", "registry"}) {
         if (!opt.count(need)) return fail(std::string{"missing --"} + need);
     }
@@ -135,6 +145,13 @@ int main(int argc, char** argv) {
     std::memcpy(registry.bytes, registry_bytes->data(), 20);
     const uint64_t rollup_id = std::stoull(opt["rollup-id"]);
     const uint64_t l1_chain_id = std::stoull(opt["l1-chain-id"]);
+    zilkworm::eez::Hash l1_parent{};
+    if (opt.count("l1-parent")) {
+        const auto b = silkworm::from_hex(opt["l1-parent"]);
+        if (!live || !b || b->size() != 32) return fail("--l1-parent wants 32 bytes and --live");
+        std::memcpy(l1_parent.bytes, b->data(), 32);
+    }
+    if (opt.count("blob-out") && !blob) return fail("--blob-out wants --blob");
 
     const zilkworm::eez::Hash rules_hash = zilkworm::eez::keccak(
         std::span<const uint8_t>{reinterpret_cast<const uint8_t*>(record.data()), record.size()});
@@ -176,6 +193,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> files;
     evmc::bytes32 first_parent{}, last_hash{};
     zilkworm::eez::Window window;
+    bool groups = false;
     std::vector<std::string> raw_blocks;
     raw_blocks.reserve(sources.size());
     for (const auto& [block_path, witness_path] : sources) {
@@ -186,14 +204,18 @@ int main(int argc, char** argv) {
         } else {
             raw = "0x" + silkworm::to_hex(silkworm::ByteView{reinterpret_cast<const uint8_t*>(raw.data()), raw.size()});
         }
-        if (opt.count("raw-vkey")) {
+        if (opt.count("raw-vkey") || blob) {
             const auto bytes = silkworm::from_hex(raw);
             if (!bytes) return fail("block is not hex");
             const std::string& kept = raw_blocks.emplace_back(reinterpret_cast<const char*>(bytes->data()), bytes->size());
             silkworm::ByteView view{reinterpret_cast<const uint8_t*>(kept.data()), kept.size()};
             silkworm::Block block;
             if (!silkworm::rlp::decode(view, block).has_value() || !view.empty()) return fail("block RLP rejected");
-            if (!window.add_block(block, {})) return fail("block rejected by window");
+            if (!window.add_block(block, {})) {
+                // Live groups reach the guest only; their blob is the physical one.
+                if (!live || !opt.count("blob-in") || &block_path != &sources.back().first) return fail("block rejected by window");
+                groups = true;
+            }
             if (files.empty()) first_parent = block.header.parent_hash;
             last_hash = block.header.hash();
         }
@@ -220,13 +242,107 @@ int main(int argc, char** argv) {
     const auto chain = zilk::rollup::frame_mfbd_chain(files);
     if (!chain) return fail(chain.error());
 
+    std::string settlement;
+    if (blob) {
+        if (!groups && !window.terminal_empty()) return fail("terminal block is not empty");
+        zilkworm::eez::Buf stream;
+        zilkworm::eez::Buf blobs;
+        if (groups) {
+            for (size_t i = 0;; ++i) {
+                const fs::path bp = fs::path{opt["blob-in"]} / ("blob-" + std::to_string(i) + ".bin");
+                if (!fs::exists(bp)) break;
+                const std::string got = slurp(bp);
+                blobs.insert(blobs.end(), got.begin(), got.end());
+            }
+            if (blobs.empty() || blobs.size() % zilkworm::eez::kBytesPerBlob != 0) return fail("blob-in holds no whole blob"), 3;
+        } else {
+            stream = window.call_data(rollup_id);
+            blobs = zilkworm::eez::pack_blobs(stream);
+        }
+        const size_t n = blobs.size() / zilkworm::eez::kBytesPerBlob;
+        if (n > zilkworm::eez::kMaxBlobs) return fail("stream needs " + std::to_string(n) + " blobs, at most 16");
+        if (opt.count("blob-in") && !groups) {
+            // Exit 3: the physical blobs are not the guest packing of this window.
+            const fs::path bin = opt["blob-in"];
+            for (size_t i = 0; i <= n; ++i) {
+                const fs::path bp = bin / ("blob-" + std::to_string(i) + ".bin");
+                if (i == n) {
+                    if (fs::exists(bp)) return fail("physical blob " + std::to_string(n) + " is not part of the packing"), 3;
+                    break;
+                }
+                const std::string got = fs::exists(bp) ? slurp(bp) : std::string{};
+                if (got.size() != zilkworm::eez::kBytesPerBlob ||
+                    std::memcmp(got.data(), blobs.data() + i * zilkworm::eez::kBytesPerBlob, zilkworm::eez::kBytesPerBlob) != 0)
+                    return fail("physical blob " + std::to_string(i) + " differs from the guest packing"), 3;
+            }
+        }
+        std::string err;
+        const auto setup = zilk::rollup::kzg::Setup::load(opt.count("kzg-setup") ? opt["kzg-setup"] : "", err);
+        if (!setup) return fail(err);
+        std::string records(n * zilkworm::eez::kBlobRecordSize, '\0');
+        auto* rec = reinterpret_cast<uint8_t*>(records.data());
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t* b = blobs.data() + i * zilkworm::eez::kBytesPerBlob;
+            uint8_t* r = rec + i * zilkworm::eez::kBlobRecordSize;
+            if (!zilk::rollup::kzg::blob_to_kzg_commitment(*setup, b, r) ||
+                !zilk::rollup::kzg::compute_blob_kzg_proof(*setup, b, r, r + 48))
+                return fail("KZG commitment or proof failed");
+        }
+        std::vector<zilkworm::eez::Hash> vh;
+        if (groups) {
+            for (size_t i = 0; i < n; ++i) {
+                const uint8_t* r = rec + i * zilkworm::eez::kBlobRecordSize;
+                if (!zilkworm::eez::verify_blob_kzg_proof(blobs.data() + i * zilkworm::eez::kBytesPerBlob, r, r + 48))
+                    return fail("own blob proofs do not verify");
+                vh.push_back(zilkworm::eez::versioned_hash(r));
+            }
+        } else if (!zilkworm::eez::verify_blob_stream(stream, std::span<const uint8_t>{rec, records.size()}, vh)) {
+            return fail("own blob proofs do not verify");
+        }
+        std::cout << "stream_len " << stream.size() << "\nblob_count " << n << "\n";
+        for (size_t i = 0; i < n; ++i) {
+            std::cout << "blob_commitment 0x" << silkworm::to_hex(silkworm::ByteView{rec + i * 96, 48}) << "\n"
+                      << "blob_versioned_hash 0x" << silkworm::to_hex(silkworm::ByteView{vh[i].bytes, 32}) << "\n";
+        }
+        if (!groups) {
+            zilkworm::eez::Hash a{}, t{};
+            std::memcpy(a.bytes, first_parent.bytes, 32);
+            std::memcpy(t.bytes, last_hash.bytes, 32);
+            const zilkworm::eez::Hash entry = zilkworm::eez::entry_hash(zilkworm::eez::anchor_entry(rollup_id, a, t));
+            const zilkworm::eez::Hash p = zilkworm::eez::public_inputs_batch(
+                rollup_id, vkey, std::span<const zilkworm::eez::Hash>{&entry, 1}, vh, {}, {});
+            std::cout << "blob_public_inputs 0x" << silkworm::to_hex(silkworm::ByteView{p.bytes, 32}) << "\n";
+        }
+        if (opt.count("blob-out")) {
+            fs::create_directories(opt["blob-out"]);
+            for (size_t i = 0; i < n; ++i) {
+                const fs::path bp = fs::path{opt["blob-out"]} / ("blob-" + std::to_string(i) + ".bin");
+                std::ofstream bo(bp, std::ios::binary | std::ios::trunc);
+                bo.write(reinterpret_cast<const char*>(blobs.data() + i * zilkworm::eez::kBytesPerBlob),
+                         static_cast<std::streamsize>(zilkworm::eez::kBytesPerBlob));
+                if (!bo) return fail("cannot write " + bp.string());
+            }
+        }
+        settlement.push_back(static_cast<char>((live ? zilkworm::eez::kFlagLive : 0) | zilkworm::eez::kFlagBlob));
+        settlement.append(reinterpret_cast<const char*>(l1_parent.bytes), 32);
+        const auto n32 = static_cast<uint32_t>(n);
+        for (int i = 0; i < 4; ++i) settlement.push_back(static_cast<char>(n32 >> (8 * i)));
+        settlement.append(3, '\0');
+        settlement += records;
+    } else if (v2) {
+        settlement.push_back(static_cast<char>(live ? zilkworm::eez::kFlagLive : 0));
+        settlement.append(reinterpret_cast<const char*>(l1_parent.bytes), 32);
+        settlement.append(7, '\0');
+    }
+
     std::string env = "EEZ1";
-    env.append("\x01\0\0\0", 4);
+    env.append(v2 ? std::string_view{"\x02\0\0\0", 4} : std::string_view{"\x01\0\0\0", 4});
     put_u64(env, rollup_id);
     put_u64(env, l1_chain_id);
     env.append(reinterpret_cast<const char*>(registry.bytes), 20);
     env.append("\x80\0\0\0", 4);
     env += record;
+    env += settlement;
     env += *chain;
     if (zisk_frame) env = zilk::rollup::frame_zisk_input(env);
 

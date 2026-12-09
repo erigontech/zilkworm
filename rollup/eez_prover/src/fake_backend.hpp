@@ -12,11 +12,13 @@ namespace eez {
 class FakeBackend final : public ProvingBackend {
  public:
   using FinalizeFn = std::function<FinalizeOutcome(const FinalizeInput&)>;
-  explicit FakeBackend(FinalizeFn fn) : fn_(std::move(fn)) {}
+  explicit FakeBackend(FinalizeFn fn, bool settles_blobs_and_live = false) : fn_(std::move(fn)), live_(settles_blobs_and_live) {}
   std::unique_ptr<SessionBackend> open_session(const SessionAnchor&) override;
+  bool settles_blobs_and_live() const override { return live_; }
 
  private:
   FinalizeFn fn_;
+  bool live_;
 };
 
 // Oracle answers loaded from the TSV written by tools/make_oracle.py.

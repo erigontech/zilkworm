@@ -29,6 +29,7 @@ struct SessionEntry {
   Hash hash, parent_hash, post_state_root;
   Hash rlp_hash;  // the RLP itself is not retained
   uint64_t bytes, items;
+  uint64_t timestamp = 0;
 };
 
 // A session survives its stream; a stream owns it until another stream resumes it.

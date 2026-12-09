@@ -8,6 +8,7 @@
 #include <span>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <evmc/evmc.hpp>
 #include <zilk_core/core/common/bytes.hpp>
@@ -16,6 +17,7 @@
 #ifdef Z6M_ROLLUP
 // One rollup guest program: Gnosis ranges and EEZ batches.
 #include <optional>
+#include <zilk_core/dev/eez/eez_checkpoints.hpp>
 #include <zilk_core/dev/eez/eez_statement.hpp>
 #endif
 
@@ -47,6 +49,10 @@ class StateTransition {
     evmc::bytes32 checked_prev_root_{};
     std::optional<ChainConfig> eez_config_{};
     std::optional<zilkworm::eez::Window> eez_window_{};
+    uint64_t bundle_count_{0};
+    bool eez_live_{false};
+    std::optional<zilkworm::eez::TerminalRun> eez_terminal_{};
+    std::vector<uint8_t> eez_terminal_bundle_{};
     evmc::bytes32 public_inputs_hash_{};
 #endif
     // A statelessInputBytes run: the StatelessValidationResult it commits instead of the fields above.

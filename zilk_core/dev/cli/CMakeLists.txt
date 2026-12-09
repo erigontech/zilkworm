@@ -67,14 +67,36 @@ endif()
 get_filename_component(Z6M_REPO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
 # EEZ guest input builder and the statement unit test.
 if(Z6M_EEZ AND NOT Z6M_HASH_STATE AND EXISTS "${Z6M_REPO_DIR}/rollup/driver/guest_input.cpp")
+    # Host-only blob commitments and proofs.
+    add_library(zilk_rollup_kzg STATIC "${Z6M_REPO_DIR}/rollup/kzg/blob_kzg.cpp")
+    target_include_directories(zilk_rollup_kzg PUBLIC "${Z6M_REPO_DIR}")
+    target_link_libraries(zilk_rollup_kzg PUBLIC silkworm_dev blst::blst)
+    target_compile_definitions(zilk_rollup_kzg PRIVATE
+        Z6M_KZG_SETUP_PATH="${Z6M_REPO_DIR}/rollup/kzg/g1_lagrange_4096.bin")
     add_executable(eez_input "eez_input.cpp" "${Z6M_REPO_DIR}/rollup/driver/guest_input.cpp")
-    target_link_libraries(eez_input PRIVATE ${ZILK_CLI_TRIE_LIBS})
+    target_link_libraries(eez_input PRIVATE zilk_rollup_kzg ${ZILK_CLI_TRIE_LIBS})
+    set(EEZ_KZG_VECTORS_DIR "" CACHE PATH "consensus-spec verify_blob_kzg_proof vector directory")
+    add_executable(eez_blob_test "eez_blob_test.cpp")
+    target_link_libraries(eez_blob_test PRIVATE zilk_rollup_kzg ${ZILK_CLI_TRIE_LIBS})
+    target_compile_definitions(eez_blob_test PRIVATE
+        EEZ_TESTDATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../eez/testdata" EEZ_KZG_VECTORS_DIR="${EEZ_KZG_VECTORS_DIR}")
+    add_executable(eez_effects_test "eez_effects_test.cpp")
+    target_link_libraries(eez_effects_test PRIVATE ${ZILK_CLI_TRIE_LIBS})
+    target_compile_definitions(eez_effects_test PRIVATE EEZ_TESTDATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../eez/testdata")
+    add_executable(eez_checkpoint_probe "eez_checkpoint_probe.cpp")
+    target_link_libraries(eez_checkpoint_probe PRIVATE ${ZILK_CLI_TRIE_LIBS})
     add_executable(eez_statement_test "eez_statement_test.cpp")
     target_link_libraries(eez_statement_test PRIVATE ${ZILK_CLI_TRIE_LIBS})
     target_compile_definitions(eez_statement_test PRIVATE
         EEZ_TESTDATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../eez/testdata")
     if(BUILD_TESTING)
         add_test(NAME eez_statement_test COMMAND eez_statement_test)
+        add_test(NAME eez_blob_test COMMAND eez_blob_test)
+        ExternalProject_Get_Property(blst SOURCE_DIR)
+        add_test(NAME eez_blob_limb32_check
+                 COMMAND ${Z6M_REPO_DIR}/tools/scripts/eez_blob_limb32_check.sh ${Z6M_REPO_DIR} ${SOURCE_DIR}
+                         ${CMAKE_CURRENT_BINARY_DIR}/eez_blob_limb32_check)
+        add_test(NAME eez_effects_test COMMAND eez_effects_test)
         if(Z6M_ROLLUP)
             set(EEZ_GUEST_ELF "" CACHE FILEPATH "Rollup guest ELF; with it eez_guest_check also runs ziskemu")
             set(EEZ_GUEST_ZISKEMU "ziskemu" CACHE STRING "ziskemu command for eez_guest_check")

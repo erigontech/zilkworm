@@ -52,14 +52,20 @@ ExecutionEntry anchor_entry(uint64_t rollup_id, const Hash& current_root, const 
     return e;
 }
 
+Hash public_inputs_batch(uint64_t rollup_id, const Hash& vkey, std::span<const Hash> entry_hashes,
+                         std::span<const Hash> blob_hashes, std::span<const uint8_t> call_data,
+                         std::span<const uint8_t> custom_data) {
+    const Hash custom = custom_data_hash(rollup_id, custom_data);
+    const Hash shared = shared_public_input(entry_hashes, {}, blob_hashes, call_data,
+                                            std::span<const Hash>{&custom, 1}, evmc::address{});
+    const RollupVkey rollup{rollup_id, vkey};
+    return public_inputs_hash(shared, vkey_accumulator(std::span<const RollupVkey>{&rollup, 1}));
+}
+
 Hash public_inputs_raw_vkey(uint64_t rollup_id, const Hash& vkey_word, const Hash& current_root,
                             const Hash& new_root, std::span<const uint8_t> call_data) {
     const Hash entry = entry_hash(anchor_entry(rollup_id, current_root, new_root));
-    const Hash custom = custom_data_hash(rollup_id, {});
-    const Hash shared = shared_public_input(std::span<const Hash>{&entry, 1}, {}, {}, call_data,
-                                            std::span<const Hash>{&custom, 1}, evmc::address{});
-    const RollupVkey rollup{rollup_id, vkey_word};
-    return public_inputs_hash(shared, vkey_accumulator(std::span<const RollupVkey>{&rollup, 1}));
+    return public_inputs_batch(rollup_id, vkey_word, std::span<const Hash>{&entry, 1}, {}, call_data, {});
 }
 
 Hash public_inputs(uint64_t rollup_id, const Hash& vkey, const Hash& current_root, const Hash& new_root,

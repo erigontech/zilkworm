@@ -96,6 +96,7 @@ class RealSession final : public SessionBackend {
 };
 
 std::atomic<uint64_t> g_runs{0};
+constexpr int kEezInputBlobMismatch = 3;  // eez_input --blob-in: physical blobs differ from the packing
 
 FinalizeOutcome RealSession::finalize(const FinalizeInput& in) {
   const auto t0 = std::chrono::steady_clock::now();
@@ -106,6 +107,18 @@ FinalizeOutcome RealSession::finalize(const FinalizeInput& in) {
   }
   if (s.anchor != in.parent.hash || s.terminal != in.terminal_hash)
     return fail(kFailedPrecondition, "settlement anchor or terminal differs from the selected range");
+  const auto& set = *in.settlement;
+  Hash l1_parent{};
+  uint64_t target_ts = 0;
+  if (set.has_posting_context()) {
+    std::memcpy(l1_parent.data(), set.posting_context().parent_hash().data(), 32);
+    target_ts = set.posting_context().target_timestamp();
+  }
+  if (Status st = check_carrier(s, {static_cast<size_t>(set.blobs_size()), set.has_posting_context(), target_ts, in.terminal_timestamp});
+      !st.ok())
+    return fail(st.code, st.message);
+  const bool blob = set.blobs_size() > 0;
+  const bool live = s.block_number == kLiveBlockNumber;
 
   const fs::path dir = fs::path(cfg_.work_dir) / ("f" + std::to_string(in.from_block) + "-" + std::to_string(in.to_block) + "-" +
                                                   std::to_string(g_runs.fetch_add(1)));
@@ -134,12 +147,29 @@ FinalizeOutcome RealSession::finalize(const FinalizeInput& in) {
 
   RunResult build;
   const fs::path zin = dir / "input.zin";
-  if (!run_process({cfg_.eez_input, "--fixture", dir.string(), "--rollup-id", std::to_string(anchor_.rollup_id), "--l1-chain-id",
-                    std::to_string(cfg_.l1_chain_id), "--registry", cfg_.registry, "--from", std::to_string(in.from_block), "--to",
-                    std::to_string(in.to_block), "--print-vkey", "--out", zin.string(), "--zisk-frame"},
-                   &build) ||
-      build.exit_code != 0)
-    return fail(kInternal, "eez_input failed: " + build.output.substr(0, 200));
+  std::vector<std::string> args = {cfg_.eez_input, "--fixture", dir.string(), "--rollup-id", std::to_string(anchor_.rollup_id),
+                                   "--l1-chain-id", std::to_string(cfg_.l1_chain_id), "--registry", cfg_.registry, "--from",
+                                   std::to_string(in.from_block), "--to", std::to_string(in.to_block), "--print-vkey", "--out",
+                                   zin.string(), "--zisk-frame"};
+  if (blob) {
+    fs::create_directories(dir / "blobs", ec);
+    for (int i = 0; i < set.blobs_size(); ++i)
+      if (!write_file(dir / "blobs" / ("blob-" + std::to_string(i) + ".bin"), set.blobs(i))) return fail(kInternal, "cannot write blobs");
+    args.insert(args.end(), {"--blob-in", (dir / "blobs").string()});
+  }
+  if (live) args.insert(args.end(), {"--live", "--l1-parent", hex(std::string(reinterpret_cast<const char*>(l1_parent.data()), 32))});
+  if (!run_process(args, &build)) return fail(kInternal, "cannot run eez_input");
+  if (build.exit_code == kEezInputBlobMismatch) return fail(kFailedPrecondition, "physical blobs differ from the guest packing of the window");
+  if (build.exit_code != 0) return fail(kInternal, "eez_input failed: " + build.output.substr(0, 200));
+  std::vector<Hash> blob_hashes;
+  const std::regex vh_re("blob_versioned_hash 0x([0-9a-f]{64})");
+  for (std::sregex_iterator it(build.output.begin(), build.output.end(), vh_re), end; it != end; ++it) {
+    Hash h{};
+    if (!parse_hash((*it)[1], &h)) return fail(kInternal, "eez_input printed a bad versioned hash");
+    blob_hashes.push_back(h);
+  }
+  if (blob_hashes.size() != static_cast<size_t>(set.blobs_size())) return fail(kInternal, "eez_input printed the wrong number of versioned hashes");
+  const std::string custom = live ? live_custom_data(target_ts, l1_parent) : std::string{};
   std::smatch m;
   Hash derived{};
   if (!std::regex_search(build.output, m, std::regex("vkey 0x([0-9a-f]{64})")) || !parse_hash(m[1], &derived))
@@ -158,11 +188,11 @@ FinalizeOutcome RealSession::finalize(const FinalizeInput& in) {
   if (!frame_p) return fail(kFailedPrecondition, "guest output is not an EEZ public values frame");
   const Hash guest_p = *frame_p;
 
-  const Hash expected = settlement_digest(s, derived);
+  const Hash expected = settlement_digest(s, derived, blob_hashes, custom);
   if (guest_p != expected) return fail(kFailedPrecondition, "guest publicInputsHash differs from the settlement input");
 
   FinalizeOutcome out;
-  const Hash digest = cfg_.raw_vkey ? settlement_digest(s, *cfg_.raw_vkey) : guest_p;
+  const Hash digest = cfg_.raw_vkey ? settlement_digest(s, *cfg_.raw_vkey, blob_hashes, custom) : guest_p;
   out.public_inputs_hash.assign(reinterpret_cast<const char*>(digest.data()), 32);
   ProofRequest req;
   req.digest = digest;
