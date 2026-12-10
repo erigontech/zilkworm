@@ -1809,11 +1809,11 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 ",\"rwo_body_us\":" + std::to_string(job.out.us.rwo_body_us) +
                                 ",\"rwo_ws_put\":" + std::to_string(job.out.us.rwo_ws_put) +
                                 ",\"rwo_ws_unlink\":" + std::to_string(job.out.us.rwo_ws_unlink) +
+                                // The device inflight meter's samples (--detail).
+                                crit_json +
                                 // --warm-reads late: the previous block's read-only paths warmed before that check.
                                 ",\"warm_late_keys\":" + std::to_string(job.out.us.warm_late_keys) +
                                 ",\"warm_late_us\":" + std::to_string(job.out.us.warm_late_us) +
-                                // The device inflight meter's samples (--detail).
-                                crit_json +
                                 // Plan 4 clocks: exec tail, finish_deferred, execute() entry/exit, --p4-double-read.
                                 p4_parts_json(job.out) +
                                 ",\"commit\":" + std::to_string(job.out.us.commit) +
