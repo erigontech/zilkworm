@@ -345,7 +345,7 @@ The range job moves the range's schedule onto the server: the client opens a ran
 | Members | Their jobs become `merged` and never run; the batch job lists them in `members` |
 | Policy `adaptive` (default) | The rule above, applied whenever a card frees up |
 | Policy `fixed` | A range's block jobs are not picked until every block of the range has been sent; then the range is proved in blocks of at most `--max-blocks-per-proof` (one proof of 10 with the default cap). Use it to compare latency against `adaptive` |
-| Policy `adaptive` minimum | `--range-batch-min N` (default 1, plain adaptive): a block job is not picked until N consecutive blocks of its range are queued, or the range's remaining blocks (not yet proved) are fewer than N and all queued. N is capped at `--max-blocks-per-proof`; `fixed` ignores it. Reason: the fixed cost of about 6 s per proof makes K of 1 to 4 keep a card busy; N = 5 gives about two proofs per 10-block range |
+| Policy `adaptive` minimum | `--range-batch-min N` (default 1, plain adaptive): a block job is not picked until N consecutive blocks of its range are queued, or the range's remaining blocks (not yet proved) are fewer than N and all queued. N is capped at `--max-blocks-per-proof`; `fixed` ignores it. Reason: the fixed cost of about 6 s per proof makes K of 1 to 4 keep a card busy; N = 5 gives about two proofs per 10-block range, but 9+1 when behind. `rollup/ops` runs N = 10: one proof per range, about 6.5 s less card time per range, the proof starts once the range's last block is queued |
 | Cap 1 | `--max-blocks-per-proof 1` is one block per proof, as before batching |
 | Idempotence | A batch's job id hashes its members' job ids, so the same blocks batched again are the same job and a done one is reused |
 

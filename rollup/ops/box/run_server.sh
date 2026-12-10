@@ -44,7 +44,7 @@ trap '[ $child -gt 0 ] && kill -TERM $child; kill $maint 2>/dev/null; wait $chil
 while true; do
   "$AB/bin/z6m_prove_server" --jobs-dir "$BOX_JOBS" --disk-path "$BOX_DISK_PATH" --listen "127.0.0.1:${PORT:-18961}" \
     --prover zisk:0 --prover airbender:1 --gpu-pool "$BOX_GPU_POOL" --gpus 0,1 --zisk-version "$ZISK_VERSION" \
-    --max-blocks-per-proof 10 --range-batching adaptive --range-batch-min "${BATCHMIN:-5}" --range-client-ttl-s 60 \
+    --max-blocks-per-proof 10 --range-batching adaptive --range-batch-min "${BATCHMIN:-10}" --range-client-ttl-s 60 \
     --guest-cmd "$N/rollup/guest/z6m_zisk_guest.sh" --keys-json "$BOX_KEYS" \
     --zisk-cli "$(command -v cargo-zisk)" --zisk-dev-cli "$(command -v cargo-zisk-dev)" --zisk-host "$P" \
     --guest-elf "$ELF" --aggregation-toml "$N/rollup/circuits/aggregations/gnosis.toml" \
