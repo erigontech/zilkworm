@@ -264,9 +264,9 @@ Only a `GnosisRangeVerifierMulti` is deployed per anchor; the six verifier contr
 
 | Signal | Rule |
 |---|---|
-| Proven lag | Behind above 6 blocks, or growing: the minimum over the newer half of the last 10 minutes exceeds the older half by 2 or more (needs 5 minutes of samples) |
+| Proven lag | Behind above 6 blocks (`--test-max-lag` in test mode), or growing: the minimum over the newer half of the last 10 minutes exceeds the older half by 2 or more, with `--range-job` by `max(2, range-size / 2)` since its lag is a sawtooth one range high (needs 5 minutes of samples) |
 | Settled lag | Behind above `settle-depth + 4 * range-size + settle-max-wait-s / blockTime`, unless settlement is halted |
-| Report | `behind` and `behindReason` in `status.json`; a `loop warning` on the transition and every 5 minutes while behind, with the measured block job time against the block time |
+| Report | `behind` and `behindReason` in `status.json`; a `loop warning` on the transition and every 5 minutes while behind, with the measured block job time against the block time. With `--range-job` it gives instead the time from a range's last block to its range proof (and the fold and wrap work) against the range's chain time, or nothing before the first range |
 
 ## Restart and reset are manual
 

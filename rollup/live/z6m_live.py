@@ -231,6 +231,7 @@ class Loop:
         self.elf_sha = sha256_file(a.elf) if a.elf and os.path.isfile(a.elf) else ""
         self.block_ms = collections.deque(maxlen=64)
         self.job_ms = collections.deque(maxlen=64)
+        self.range_tail = collections.deque(maxlen=32)  # --range-job: (blocks, last block to done ms, fold, wrap, chain ms)
         self.ts_samples = collections.deque(maxlen=64)
         self.lag_samples = collections.deque(maxlen=4000)
         self.block_time = float(a.chain_block_time_s) if a.chain_block_time_s else None
@@ -638,16 +639,21 @@ class Loop:
             mid = now - (now - self.lag_samples[0][0]) / 2
             old = [x[1] for x in self.lag_samples if x[0] <= mid]
             new = [x[1] for x in self.lag_samples if x[0] > mid]
-            if old and new and min(new) - min(old) >= 2:
+            # a range job's lag is a sawtooth one range high
+            grow = max(2, a.range_size // 2) if a.range_job else 2
+            if old and new and min(new) - min(old) >= grow:
                 reasons.append("proven lag growing: minimum %d blocks over the older half, %d over the newer half" % (
                     min(old), min(new)))
         was = self.behind
         self.behind, self.behind_reason = bool(reasons), "; ".join(reasons)
         if self.behind and (not was or now - self.last_behind_warn > 300):
             self.last_behind_warn = now
-            self.loop_event("warning", message="behind: %s. %s" % (self.behind_reason, self.recommend()))
+            rec = self.recommend()
+            self.loop_event("warning", message="behind: %s.%s" % (self.behind_reason, " " + rec if rec else ""))
 
     def recommend(self):
+        if self.a.range_job:
+            return self.recommend_range()
         pj, lm, bt = self.avg(self.job_ms), self.avg(self.block_ms), self.block_time
         if not (pj and bt):
             return "no timing data yet for a recommendation"
@@ -656,6 +662,22 @@ class Loop:
             pj, lm or 0, bt, 100 * util)
         if util > 0.8:
             return msg + "one driver cannot keep up: speed up the block proof or add parallel catch-up (not implemented)"
+        return msg + "proving capacity is not the limit, check node and settlement delays"
+
+    def recommend_range(self):
+        per = [x[4] / (x[0] - 1) / 1000.0 for x in self.range_tail if x[4] and x[0] > 1]
+        bt = self.block_time or self.avg(per)
+        if not (self.range_tail and bt):
+            return ""
+        n = self.avg([x[0] for x in self.range_tail])
+        tail = self.avg([x[1] for x in self.range_tail])
+        fold = self.avg([x[2] for x in self.range_tail if x[2] is not None]) or 0
+        wrap = self.avg([x[3] for x in self.range_tail if x[3] is not None]) or 0
+        util = tail / (n * bt * 1000.0)
+        msg = "a %.0f-block range is proved %.0f s after its last block (fold %.0f s, wrap %.0f s) against %.0f s of chain time " \
+              "per range, %.0f%% of one sequential driver; " % (n, tail / 1000.0, fold / 1000.0, wrap / 1000.0, n * bt, 100 * util)
+        if util > 0.8:
+            return msg + "one driver cannot keep up: speed up the range proof or add parallel ranges (not implemented)"
         return msg + "proving capacity is not the limit, check node and settlement delays"
 
     def measure_block_time(self):
@@ -2360,6 +2382,9 @@ class Loop:
                       terminalHash=self.terminal_hash, message=message, **self.wrap_tags(job))
         nums = list(range(job.f, job.t + 1))
         recs = [self.blocks.get(n) or {} for n in nums]
+        if self.a.range_job and recs[-1].get("timestamp"):
+            self.range_tail.append((len(nums), max(0.0, time.time() - recs[-1]["timestamp"]) * 1000.0, job.work.get("foldMs"),
+                                    job.work.get("wrapMs"), self.chain_ms(job.f, job.t)))
         steps = [r.get("steps") for r in recs]
         started = min([r["startedAt"] for r in recs if "startedAt" in r] or [job.started])
         self.emit("range", "done", job, blocks=len(nums), txs=sum(r.get("txs", 0) for r in recs),

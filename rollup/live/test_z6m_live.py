@@ -1621,6 +1621,49 @@ class ResumeTest(ZiskBase):
         self.assertFalse(self.loop(self.argv("--test-resume", backend="mock")).resume)
 
 
+class LagGrowthTest(ZiskBase):
+    """The proven lag warning: a range job's sawtooth is not growth."""
+    def lag_loop(self, *extra):
+        loop = self.loop(self.zisk_argv("--mode", "test", "--chain-block-time-s", "5", *extra))
+        loop.tip, loop.terminal = 100, 90
+        return loop
+
+    def saw(self, loop, base_old, base_new):
+        """A 4..14 sawtooth over 10 minutes; the newer half starts base_new - base_old higher."""
+        for i in range(61):
+            t = 1000.0 + 10 * i
+            loop.lags = lambda i=i: ((base_old if i < 30 else base_new) + (i * 2) % 11, 0)
+            loop.update_behind(t)
+        return [e["message"] for e in loop.emitted if e["status"] == "warning" and "growing" in e.get("message", "")]
+
+    def test_range_job_sawtooth_noise_is_not_growth(self):
+        loop = self.lag_loop("--prover-url", "http://127.0.0.1:9", "--range-job")
+        self.assertEqual(self.saw(loop, 4, 4), [])
+        self.assertEqual(self.saw(self.lag_loop("--prover-url", "http://127.0.0.1:9", "--range-job"), 4, 7), [])
+
+    def test_range_job_growth_of_half_a_range_warns(self):
+        loop = self.lag_loop("--prover-url", "http://127.0.0.1:9", "--range-job")
+        msgs = self.saw(loop, 4, 9)
+        self.assertEqual(len(msgs), 1)
+        self.assertNotIn("no timing data", msgs[0])
+        self.assertTrue(msgs[0].endswith("over the newer half."), msgs[0])
+
+    def test_block_jobs_keep_the_two_block_rule(self):
+        self.assertEqual(len(self.saw(self.lag_loop(), 4, 6)), 1)
+
+    def test_range_recommendation_uses_the_range_work(self):
+        loop = self.lag_loop("--prover-url", "http://127.0.0.1:9", "--range-job", "--range-size", "10")
+        self.assertEqual(loop.recommend(), "")
+        job = z6m_live.Job("range", 91, 100, 1, loop.store)
+        job.work = {"foldMs": 3000, "wrapMs": 4000}
+        now = time.time()
+        loop.blocks = {n: {"hash": "0x%064x" % n, "timestamp": now - 20 - 5 * (100 - n)} for n in range(91, 101)}
+        loop.finish_range(job, None, None)
+        rec = loop.recommend()
+        self.assertIn("a 10-block range is proved 20 s after its last block (fold 3 s, wrap 4 s) against 50 s", rec)
+        self.assertIn("40% of one sequential driver; proving capacity is not the limit", rec)
+
+
 class RetentionTests(unittest.TestCase):
     def test_broadcast_and_remote_work_are_pruned(self):
         with tempfile.TemporaryDirectory() as d:
