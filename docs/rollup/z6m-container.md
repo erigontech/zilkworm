@@ -118,7 +118,7 @@ Run on the GPU machine as a user in the `docker` group, from a checkout (or copy
 | 4 | `./first-start.sh lighthouse` | `{"data":{"head_slot":...,"is_syncing":...}}` from `127.0.0.1:25052`. Lighthouse checkpoint-syncs and keeps payloads from now on; start it before the download so the node can catch up from the checkpoint block |
 | 5 | `GH_TOKEN=... STATE_REPO_DIR=<clone of erigontech/z6m-state-gnosis> ./first-start.sh fetch` | `fetch.sh` downloads `state-<block>` (about 125 GB, about 30 minutes at 73 MB/s) and every diff, and verifies each sha256 against `manifest.json` |
 | 6 | `./first-start.sh keys` | `z6m zisk-keys`: three tarballs md5-checked, `check-setup` done, `.consttree` removed, then `rootC and pilfflonk vkey match keys.json`; about 20 minutes at 10 MB/s |
-| 7 | `./first-start.sh restore` | `z6m_reconcile` imports the checkpoint (about 1 h 45 min, about 50 GB of memory), applies the diffs, recomputes the root at each file's end, and compares the head with Lighthouse (`--beacon`). Exit 0 |
+| 7 | `./first-start.sh restore` | `z6m_reconcile` imports the checkpoint (about 75 minutes on an idle host, about 50 GB of memory, up to 600 GB of scratch at the peak), applies the diffs, recomputes the root at each file's end, and compares the head with Lighthouse (`--beacon`). Exit 0 |
 | 8 | `rm -rf $Z6M_ROOT/sync` | 125 GB free again |
 | 9 | `./first-start.sh node` | `z6m health` shows `node: running`; `/data/logs/node.log` shows catch-up from Lighthouse, then one block every 5 s |
 | 10 | Shadow run: compare head and roots with the old node for 12 h (`soak.py`) | No mismatch |
