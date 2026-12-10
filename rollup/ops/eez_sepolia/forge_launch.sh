@@ -48,6 +48,6 @@ sub=$1
 if [ "$sub" = script ] || [ "$sub" = create ]; then
   prio=${PRIORITY_FEE_WEI:-10000000}
   [[ $prio =~ ^[0-9]+$ ]] && [ "$prio" -le 10000000 ] || { echo "forge_launch: PRIORITY_FEE_WEI must be at most 10000000" >&2; exit 2; }
-  exec "$FORGE" "$@" --with-gas-price 50000000 --priority-gas-price "$prio"
+  exec "$FORGE" "$@" --rpc-url "$RPC" --with-gas-price 50000000 --priority-gas-price "$prio"
 fi
 exec "$FORGE" "$@"

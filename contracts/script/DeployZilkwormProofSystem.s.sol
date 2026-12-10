@@ -11,7 +11,7 @@ import {AirbenderNullRegistry} from "../src/AirbenderNullRegistry.sol";
 import {AirbenderVerifierAdapter} from "../src/AirbenderVerifierAdapter.sol";
 
 /// @notice Local deploy. Env: PROGRAM_VK, ROOTC, VERIFIER (optional; unset deploys the mock), REAL_ZISK=1 (deploy the ZisK verifier and adapter instead), ALLOW_MOCK=1 (mock off chain 31337).
-/// AIRBENDER=1: the Airbender L1 wrap verifier stack and adapter instead (FOUNDRY_PROFILE=airbender forge build --skip test --skip script first); ROOTC is its code hash.
+/// AIRBENDER=1: the Airbender L1 wrap verifier stack and adapter instead (FOUNDRY_PROFILE=airbender forge build --skip test --skip script first); ROOTC is its code hash, required with VERIFIER. PRIVATE_KEY: broadcast key from the env.
 contract DeployZilkwormProofSystem is Script {
     uint256 constant R = 21888242871839275222246405745257275088548364400416034343698204186575808495617;
 
@@ -19,8 +19,11 @@ contract DeployZilkwormProofSystem is Script {
         address verifier = vm.envOr("VERIFIER", address(0));
         bytes32 vk = vm.envBytes32("PROGRAM_VK");
         bool airbender = vm.envOr("AIRBENDER", uint256(0)) == 1;
-        bytes32 rootC = airbender ? bytes32(0) : vm.envBytes32("ROOTC");
-        vm.startBroadcast();
+        bytes32 rootC = airbender ? vm.envOr("ROOTC", bytes32(0)) : vm.envBytes32("ROOTC");
+        require(!airbender || verifier == address(0) || rootC != bytes32(0), "ROOTC is the wrap verifier code hash");
+        uint256 pk = vm.envOr("PRIVATE_KEY", uint256(0));
+        if (pk != 0) vm.startBroadcast(pk);
+        else vm.startBroadcast();
         bool deployedMock;
         if (verifier == address(0) && airbender) {
             string memory manifest = vm.readFile("airbender/setup.json");

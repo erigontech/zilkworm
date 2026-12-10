@@ -343,7 +343,13 @@ def make_server(guard, ip, port):
         def do_POST(self):
             try:
                 req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
-                out = guard.handle(req) if isinstance(req, dict) else {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "batch not supported"}}
+                bad = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}
+                if isinstance(req, dict):
+                    out = guard.handle(req)
+                elif isinstance(req, list) and 0 < len(req) <= 100:
+                    out = [guard.handle(r) if isinstance(r, dict) else bad for r in req]
+                else:
+                    out = bad
             except ValueError:
                 out = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
             b = json.dumps(out).encode()

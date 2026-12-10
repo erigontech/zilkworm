@@ -193,7 +193,10 @@ class Composer(unittest.TestCase):
         fake = os.path.join(d, "composer")
         Path(fake).write_text("#!/usr/bin/env bash\nenv | sort\necho ARGV:$#\n")
         os.chmod(fake, 0o755)
-        vals = {"EEZ_HOME": d, "REPO": d, "UPSTREAM_RPC_FILE": d, "EEZ_POSTER_KEY_FILE": key, "EEZ_POSTER_ADDRESS": "0x0",
+        os.makedirs(os.path.join(d, "deploy"))
+        Path(d, "deploy", "deployments.env").write_text("ZISK_PS=0x" + "01" * 20 + "\nAIRBENDER_PS=0x" + "02" * 20 +
+                                                        "\nEEZ_REGISTRY_ADDRESS=0x" + "03" * 20 + "\nEEZ_GUEST_VKEY=0x" + "04" * 32 + "\n")
+        vals = {"EEZ_PROVER_URL": "http://127.0.0.1:50083", "EEZ_HOME": d, "REPO": d, "UPSTREAM_RPC_FILE": d, "EEZ_POSTER_KEY_FILE": key, "EEZ_POSTER_ADDRESS": "0x0",
                 "EEZ_COMPOSER_CMD": fake + " a", "EEZ_L1_CHAIN": "remote", "EEZ_L1_RPC_URL": "http://127.0.0.1:18545",
                 "EEZ_L1_BUILDER_RPC_URL": "http://127.0.0.1:18545", "EEZ_L1_BEACON_URL": "http://127.0.0.1:18545", "EEZ_TIMELESS_ONLY": "1", "PROVER_IDENTITY": "/secret/id",
                 "EEZ_L1_MAX_FEE_PER_GAS": "50000000", "EEZ_L1_MAX_HEAD_AGE_SECS": "24", "EEZ_L1_INCLUSION_WINDOW_BLOCKS": "8",
@@ -212,6 +215,10 @@ class Composer(unittest.TestCase):
             self.assertNotIn(bad + "=", r.stdout)
         self.assertNotIn("EEZ_L1_INCLUSION_WINDOW_BLOCKS=", r.stdout)
         self.assertIn("EEZ_TIMELESS_ONLY=1", r.stdout)
+        self.assertIn("EEZ_REGISTRY_ADDRESS=0x" + "03" * 20, r.stdout)
+        self.assertIn("EEZ_PROVERS=http://127.0.0.1:50083=0x%s=0x%s=snark,http://127.0.0.1:50083=0x%s=0x%s=snark"
+                      % ("01" * 20, "01" * 20, "02" * 20, "02" * 20), r.stdout)
+        self.assertNotIn("EEZ_GUEST_VKEY=", r.stdout)
         self.assertIn("ARGV:1", r.stdout)
 
     def test_refusals(self):
@@ -423,6 +430,19 @@ class Beacon(unittest.TestCase):
         self.assertEqual(self.get("%seth/v1/beacon/blobs/123?versioned_hashes=0x01%s" % (base, "00" * 31))[0], 404)
         for p in ("eth/v1/beacon/blobs/123", "eth/v1/beacon/blob_sidecars/123", "eth/v1/beacon/blinded_blocks/123", "eth/v2/x"):
             self.assertEqual(self.get(base + p)[0], 404, p)
+
+    def test_batch_requests_checked_per_element(self):
+        import urllib.request
+        base = self.serve(self.make())
+
+        def post(body):
+            req = urllib.request.Request(base, json.dumps(body).encode(), {"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return json.load(r)
+        out = post([{"jsonrpc": "2.0", "id": 1, "method": "eth_sendTransaction", "params": []}, 5])
+        self.assertEqual([o["error"]["code"] for o in out], [-32601, -32600])
+        self.assertEqual(out[0]["id"], 1)
+        self.assertEqual(post([])["error"]["code"], -32600)
 
     def test_relay_stores_before_sending(self):
         g = self.make()
