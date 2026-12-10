@@ -102,6 +102,28 @@ class ProofsColumn(unittest.TestCase):
         self.assertIn('legFacts("zisk", d.zisk, d), legFacts("airbender", d.airbender, d)', src)
 
 
+class SettledColumn(unittest.TestCase):
+    def test_settlement_state_not_proof_count(self):
+        rs = [dict(state="settled", settlement=dict(legs=2, threshold=2, chain="Sepolia")),
+              dict(state="settled", settlement=dict(legs=2, threshold=2, chain="local")),
+              dict(state="settling", settlement=dict(status="reported")),
+              dict(state="settling", settlement=dict(state="pending", reason="queued for sepolia")),
+              dict(state="failed", settlement=dict(state="failed", legs=1, threshold=2, reason="leg 2 rejected")),
+              dict(state="failed", settlement=dict(status="reported")),
+              dict(state="unsettled", note="loop restarted"),
+              dict(state="proving", settlement=dict(state="pending"))]
+        out = run_js(page(), ["function settleOf"], "%s.map(settleOf)" % json.dumps(rs))
+        self.assertEqual([x and (x["kind"], x["text"], x.get("extra")) for x in out],
+                         [("good", "settled", None), ("good", "settled", "local"), ("pending", "confirming", None), ("pending", "queued", None),
+                          ("critical", "failed", None), ("critical", "failed", None), ("idle", "not settled", None), None])
+        self.assertEqual([x and x["title"] for x in out][:6],
+                         ["2 of 2 on Sepolia", "2 of 2 on a local chain", "posted; settled once the tracker reads its RangeVerified log",
+                          "queued for sepolia", "1 of 2, reverted: leg 2 rejected", "posted, not on chain"])
+        src = page()
+        self.assertNotIn("`${st.legs} of ${st.threshold}`, st.chain", src)
+        self.assertIn('Object.assign(settledCell(r), {className:"st"})', src)
+
+
 class TimeColumn(unittest.TestCase):
     def test_utc_clock_and_date_when_not_today(self):
         # NOW is 2027-01-15 08:00:00 UTC

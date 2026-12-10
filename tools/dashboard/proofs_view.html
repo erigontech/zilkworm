@@ -721,15 +721,17 @@ function proofsOf(r){
   return {kind:"pending", text:r.blocks ? `${Math.min(...ks.map(k => p[k] ?? 0))} of ${r.blocks} blocks` : "proving", title};
 }
 function proofsCell(r){ const x = proofsOf(r); return h("td", {class:"pr", title:x.title}, g(x.kind, x.text)); }
-function settledCell(r){
-  const st = r.settlement;
-  if (r.state === "settled") return h("td", null, g(st.legs >= st.threshold ? "good" : "critical", `${st.legs} of ${st.threshold}`, st.chain === "local" ? "local" : null));
-  if (r.state === "failed") return h("td", {title:(st && st.reason) || ""}, g("critical", st && st.status === "reported" ? "not on chain" : st && st.state === "failed" ? `${st.legs ?? 0} of ${st.threshold ?? 2}, reverted` : "not settled"));
-  if (r.state === "settling") return h("td", {title:st && st.status === "reported" ? "posted; settled once the tracker reads its RangeVerified log" : (st && st.reason) || ""},
-    g("pending", st && st.status === "reported" ? "confirming" : st && st.reason ? "queued" : "settling"));
-  if (r.state === "unsettled") return h("td", {title:r.note || "a later range settled, or the loop restarted, before this one was posted"}, g("idle", "not settled"));
-  return h("td", null, g("pending", "proving"));
+// settlement state only; the proofs have their own column
+function settleOf(r){
+  const st = r.settlement || {}, on = st.chain === "local" ? "a local chain" : st.chain;
+  if (r.state === "settled") return {kind:st.legs >= st.threshold ? "good" : "critical", text:"settled", extra:st.chain === "local" ? "local" : null, title:`${st.legs} of ${st.threshold}` + (on ? ` on ${on}` : "")};
+  if (r.state === "failed") return {kind:"critical", text:"failed", title:[st.status === "reported" ? "posted, not on chain" : st.state === "failed" ? `${st.legs ?? 0} of ${st.threshold ?? 2}, reverted` : "not settled", st.reason].filter(Boolean).join(": ")};
+  if (r.state === "settling") return st.status === "reported" ? {kind:"pending", text:"confirming", title:"posted; settled once the tracker reads its RangeVerified log"}
+    : {kind:"pending", text:"queued", title:st.reason || "both range proofs ready, not posted yet"};
+  if (r.state === "unsettled") return {kind:"idle", text:"not settled", title:r.note || "a later range settled, or the loop restarted, before this one was posted"};
+  return null;
 }
+function settledCell(r){ const x = settleOf(r); return x ? h("td", {title:x.title}, g(x.kind, x.text, x.extra)) : h("td", {title:"settles after both range proofs"}, dash()); }
 // UTC clock; the date only when not today
 function timeOf(t, now){
   if (t == null) return null;
@@ -757,7 +759,7 @@ function rangeRow(r, colspan, fixed){
   tr.onkeydown = e => { if (e.key === "Enter" || e.key === " "){ e.preventDefault(); toggle(); } };
   return tr;
 }
-const HEADS = [["Range"], ["Time", null, "UTC time of the range's last block"], ["Proofs", null, "ZisK and Airbender range proofs; hover a cell for what each is"], ["Proofs ready", "r", "from the range's last block to both range proofs being ready"], ["Settled"], ["Settled in", "r hm", "from the range's last block to its settlement transaction"], ["Transaction", "hm"]];
+const HEADS = [["Range"], ["Time", null, "UTC time of the range's last block"], ["Proofs", null, "ZisK and Airbender range proofs; hover a cell for what each is"], ["Proofs ready", "r", "from the range's last block to both range proofs being ready"], ["Settled", null, "settlement state on L1"], ["Settled in", "r hm", "from the range's last block to its settlement transaction"], ["Transaction", "hm"]];
 function tableOf(items, hit){
   const body = h("tbody");
   let lastLive = null;
