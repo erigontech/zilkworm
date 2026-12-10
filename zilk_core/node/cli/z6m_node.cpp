@@ -691,6 +691,10 @@ void usage() {
         "                         expires costs its time and changes nothing. Unmeasured: a claim\n"
         "                         during the grace starts the transaction from scratch while the\n"
         "                         engine idles -- expect no gain; measure before enabling\n"
+        "  --read-memo <on|off|random>\n"
+        "                         the engine reads the block's speculative workers' backend\n"
+        "                         answers (a lock-free table, same snapshot only) before the shared\n"
+        "                         flat cache (default off; random: a draw per block)\n"
         "  --respec-late-sweep <on|off|random>\n"
         "                         with the race, keep the plan's sweep going after the cap\n"
         "                         (default on): a first capture that publishes late is predicted\n"
@@ -1193,6 +1197,7 @@ int main(int argc, char** argv) {
     bool respec_late_sweep = node_defaults::kRespecLateSweep;  // --respec-late-sweep: the plan's sweep kept going after the cap
     bool respec_late_sweep_given = false;
     bool respec_late_sweep_random = false;  // --respec-late-sweep random
+    bool read_memo = false, read_memo_random = false;  // --read-memo
     BlockPipeline::Config::RespecPlan respec_plan = BlockPipeline::Config::RespecPlan::kEngine;  // --respec-plan
     bool respec_plan_given = false;
     bool map3_async = node_defaults::kMap3Async;  // --map3-async: the third round's map filled off the engine thread
@@ -1795,6 +1800,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--respec-claim-grace-us") {
             if (!num("--respec-claim-grace-us", respec_claim_grace_us, 0, 1000000)) return 2;
             respec_claim_grace_us_given = true;
+        }
+        else if (a == "--read-memo") {
+            const auto k = parse_knob(next("--read-memo"), true);
+            if (!k) { std::fprintf(stderr, "--read-memo: on, off or random\n"); return 2; }
+            read_memo = *k == Knob::On;
+            read_memo_random = *k == Knob::Random;
         }
         else if (a == "--respec-late-sweep") {
             const std::string v = next("--respec-late-sweep");
@@ -2501,6 +2512,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.respec_claim_grace_us = respec_claim_grace_us;
     pc.respec_late_sweep = respec_late_sweep;
     pc.respec_late_sweep_random = respec_late_sweep_random;
+    pc.read_memo = read_memo;
+    pc.read_memo_random = read_memo_random;
     pc.respec_plan = respec_plan;
     const auto knob_or = [](std::optional<Knob> k, bool dflt) { return k.value_or(dflt ? Knob::On : Knob::Off); };
     pc.note_after_reply = knob_or(note_after_reply, node_defaults::kNoteAfterReply) == Knob::On;
@@ -2666,6 +2679,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("prefetch_skip_warmed", pc.prefetch_skip_warmed);
         pr("prefetch_threads", pc.prefetch_threads);
         pr("prewarm_threads", pc.prewarm_threads);
+        pr("read_memo", pc.read_memo + 2 * pc.read_memo_random);
         pr("rebase_acct", pc.rebase_acct + 2 * pc.rebase_acct_random);
         pr("respec", pc.respec);
         pr("respec_job_gas_used", pc.respec_job_gas_used + 2 * pc.respec_job_gas_random);

@@ -43,10 +43,12 @@ inline constexpr uint64_t kExtentPrefaultSalt = 0x7e2a91c4b3d6508full;
 inline constexpr uint64_t kExecStartSalt = 0x1b873593cc9e2d51ull;
 inline constexpr uint64_t kSliceModeSalt = 0x68e31da4b7a1c5f3ull;
 inline constexpr uint64_t kRespecPlanSalt = 0x68e31da4b7c1f0a5ull;
+inline constexpr uint64_t kReadMemoSalt = 0x3a8f05c5d1b7e94dull;
 inline constexpr uint64_t kPrewakeSalt = 0x27d4eb2f165667c5ull;
 
 //! --respec-late-sweep random: the block's arm (1 = sweep kept going).
 inline bool late_sweep_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kLateSweepSalt) & 1) != 0; }
+inline bool read_memo_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kReadMemoSalt) & 1) != 0; }
 //! --map3-async random: the block's arm (1 = the third round's map is filled off the engine thread).
 inline bool map3_async_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kMap3AsyncSalt) & 1) != 0; }
 //! --fed-defer random: the block's arm (1 = the fed hook's third-round supersede waits for map3_'s readers).

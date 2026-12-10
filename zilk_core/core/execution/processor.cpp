@@ -614,7 +614,9 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
     } trace_off{trace_};
 #endif
     for (const auto& txn : block_.transactions) {
+#ifdef HOST_EXEC
         if (reuse_ != nullptr && reuse_->cover.on()) reuse_->cover.cur = static_cast<uint32_t>(tx_index) + 1;  // Z6M_RACE_COVER
+#endif
         if (rev >= EVMC_AMSTERDAM) {
             // EIP-8037 "Transaction validation" rule 2: per-dimension worst-case
             // inclusion check with bare tx.gas_limit (execution-specs#2892).
