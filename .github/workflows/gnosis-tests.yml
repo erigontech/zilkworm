@@ -89,15 +89,32 @@ jobs:
         with:
           token: ${{ secrets.PAT_TOKEN || secrets.GITHUB_TOKEN }}
 
+      - name: Install circom
+        env:
+          CIRCOM_VERSION: v2.2.3
+          CIRCOM_SHA256: 85342c7ff332d948df7c0c50ecf201e6129349aef550ce873f3c811b79fe53a3
+        run: |
+          curl --fail --silent --show-error --location --proto '=https' -o /usr/local/bin/circom \
+            "https://github.com/iden3/circom/releases/download/${CIRCOM_VERSION}/circom-linux-amd64"
+          echo "${CIRCOM_SHA256}  /usr/local/bin/circom" | sha256sum -c -
+          chmod +x /usr/local/bin/circom
+          circom --version
+
+      - name: Fold circuit vectors
+        run: |
+          python3 rollup/vectors/gen_public_values_v1.py --check
+          rollup/circuits/test/run_vectors.sh
+
       - name: Build
         run: |
-          cmake -S . -B build-rollup -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DZILK_ROLLUP_BACKEND=ON
+          cmake -S . -B build-rollup -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DZILK_ROLLUP_BACKEND=ON \
+            -DZILK_ROLLUP_WITNESS_GENERATOR="$PWD/rollup/circuits/build/fold_test_main_cpp/fold_test_main"
           cmake --build build-rollup --target rollup_backend.tests rollup_driver.tests rollup_prove_server.tests \
             rollup_guest.tests z6m_fake_zisk z6m_fake_guest z6m_rollup z6m_prove_server
 
       - name: Run
         working-directory: build-rollup
-        # The cases that need the Chiado samples (not in the repo) or the circom witness generator skip here.
+        # The cases that need the Chiado samples (not in the repo) skip here.
         run: |
           rollup/backend/rollup_backend.tests
           rollup/driver/rollup_driver.tests
