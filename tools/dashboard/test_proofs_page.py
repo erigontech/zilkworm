@@ -65,6 +65,25 @@ class SettleAndReady(unittest.TestCase):
         self.assertIn("l.ready_ms", cell)
 
 
+class TimeColumn(unittest.TestCase):
+    def test_utc_clock_and_date_when_not_today(self):
+        # NOW is 2027-01-15 08:00:00 UTC
+        out = run_js(page(), ["const stamp", "function timeOf"],
+                     "[timeOf(N - 125, N), timeOf(N - 9 * 3600, N), timeOf(N - 40 * 86400, N), timeOf(null, N)]",
+                     prelude="const ago = s => `${s} s ago`; const N = %d;\n" % NOW)
+        self.assertEqual(out[0], {"text": "07:57:55", "title": "125 s ago · 2027-01-15 07:57:55 UTC"})
+        self.assertEqual(out[1]["text"], "Jan 14, 23:00:00")
+        self.assertEqual(out[2]["text"], "Dec 6, 08:00:00")
+        self.assertIsNone(out[3])
+
+    def test_time_is_the_second_column(self):
+        src = page()
+        heads = re.search(r"const HEADS = (\[.*\]);", src).group(1)
+        self.assertEqual(re.findall(r'\["([^"]+)"', heads)[:2], ["Range", "Time"])
+        self.assertNotIn("Block age", src)
+        self.assertIn("range(r.first, r.last)), timeCell(r.last_ts)", src)
+
+
 class OpenIncidents(unittest.TestCase):
     def test_health_counts_ranges_when_the_tracker_sends_them(self):
         self.assertEqual(pv.health(health_input(), 125, NOW)["why"], "2 incidents open, last 24 h")

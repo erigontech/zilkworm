@@ -719,6 +719,14 @@ function settledCell(r){
   if (r.state === "unsettled") return h("td", {title:r.note || "a later range settled, or the loop restarted, before this one was posted"}, g("idle", "not settled"));
   return h("td", null, g("pending", "proving"));
 }
+// UTC clock; the date only when not today
+function timeOf(t, now){
+  if (t == null) return null;
+  const iso = new Date(t*1000).toISOString(), today = new Date(now*1000).toISOString().slice(0, 10);
+  const date = iso.slice(0, 10) === today ? "" : new Date(t*1000).toLocaleDateString("en-US", {month:"short", day:"numeric", timeZone:"UTC"}) + ", ";
+  return {text:date + iso.slice(11, 19), title:`${ago(now - t)} · ${stamp(t)}`};
+}
+function timeCell(t){ const x = timeOf(t, D.now); return x ? h("td", {class:"tm", title:x.title}, x.text) : h("td", null, dash()); }
 function rangeRow(r, colspan, fixed){
   if (r.kind === "head"){ const pv = D.proved_through == null ? 0 : Math.max(0, Math.min(D.proved_through, r.last) - r.first + 1);
     return h("tr", {class:"note live"}, h("td", {colspan}, range(r.first, r.last), ` · ${int(r.blocks)} block${r.blocks === 1 ? "" : "s"} at the head, not in a range yet` + (pv ? ` · ${int(pv)} already in a block proof` : ""))); }
@@ -727,20 +735,19 @@ function rangeRow(r, colspan, fixed){
   const p = r.progress || {};
   const isOpen = fixed || open.has(key);
   const tr = h("tr", {class:(fixed ? "" : "rg") + (isOpen ? " open" : "") + (live ? " live" : ""), tabindex:fixed ? null : "0", "aria-expanded":fixed ? null : String(isOpen), "data-key":key},
-    h("td", null, range(r.first, r.last)),
+    h("td", null, range(r.first, r.last)), timeCell(r.last_ts),
     legCell(r.zisk, p.zisk != null ? [p.zisk, r.blocks] : null), legCell(r.airbender, p.airbender != null ? [p.airbender, r.blocks] : null),
     h("td", {class:"r"}, r.proved_s != null ? dur(r.proved_s) : dash()),
     Object.assign(settledCell(r), {className:"st"}),
     h("td", {class:"r hm"}, r.settle_s != null ? dur(r.settle_s) : dash()),
-    h("td", {class:"hm"}, st.tx ? (st.url ? ext(st.url, short(st.tx), "mono") : h("span", {class:"mono", title:st.tx}, short(st.tx))) : dash()),
-    h("td", {class:"r small hm"}, r.last_ts ? ago(D.now - r.last_ts) : ""));
+    h("td", {class:"hm"}, st.tx ? (st.url ? ext(st.url, short(st.tx), "mono") : h("span", {class:"mono", title:st.tx}, short(st.tx))) : dash()));
   if (fixed){ tr.firstChild.style.fontWeight = "600"; return tr; }
   const toggle = () => { if (open.has(key)) open.delete(key); else { open.set(key, null); loadDetail(key); } paint(); };
   tr.onclick = e => { if (!e.target.closest("a")) toggle(); };
   tr.onkeydown = e => { if (e.key === "Enter" || e.key === " "){ e.preventDefault(); toggle(); } };
   return tr;
 }
-const HEADS = [["Range"], ["ZisK", null, "ZisK range proof"], ["Airbender", null, "Airbender range proof"], ["Proofs ready", "r", "from the range's last block to both range proofs being ready"], ["Settled"], ["Settled in", "r hm", "from the range's last block to its settlement transaction"], ["Transaction", "hm"], ["Block age", "r hm", "age of the range's last block"]];
+const HEADS = [["Range"], ["Time", null, "UTC time of the range's last block"], ["ZisK", null, "ZisK range proof"], ["Airbender", null, "Airbender range proof"], ["Proofs ready", "r", "from the range's last block to both range proofs being ready"], ["Settled"], ["Settled in", "r hm", "from the range's last block to its settlement transaction"], ["Transaction", "hm"]];
 function tableOf(items, hit){
   const body = h("tbody");
   let lastLive = null;
