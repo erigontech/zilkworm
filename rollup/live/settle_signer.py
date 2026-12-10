@@ -469,6 +469,7 @@ def broadcast(rpc, raw, hashes):
 
 
 def send(a):
+    t_start = time.time()
     try:
         chain = load_chain(a.chain)
     except (OSError, ValueError) as ex:
@@ -534,11 +535,12 @@ def send(a):
     bumps = rounds = 0
     resign = not j["txs"]
     t_hash = time.time() if j["txs"] else None
-    submit_ms = None
+    submit_ms = prep_ms = None
     while True:
         if resign:
             resign = False
             t0 = time.time()
+            prep_ms = int((t0 - t_start) * 1000) if prep_ms is None else prep_ms
             check_chain(rpc, a.chain_id)
             raw, h = sign_tx(key, a.rpc, a.chain_id, j["nonce"], prio, max_fee, gas_limit, to, data, sender)
             j["txs"].append({"hash": h, "raw": raw, "maxFeePerGas": max_fee, "priorityFeePerGas": prio,
@@ -552,7 +554,8 @@ def send(a):
             r = receipt_of(rpc, [t["hash"] for t in j["txs"]])
             if r:
                 return result(r, j, {"gasLimit": gas_limit, "maxFeePerGas": max_fee, "priorityFeePerGas": prio,
-                                     "submitMs": submit_ms, "confirmMs": int((time.time() - t_hash) * 1000), "caps": caps})
+                                     "submitMs": submit_ms, "confirmMs": int((time.time() - t_hash) * 1000), "prepMs": prep_ms,
+                                     "caps": caps})
             time.sleep(a.poll_s)
         if rounds >= a.max_bumps:
             raise Stop("stuck", "tx %s not mined after %d bumps" % (j["txs"][-1]["hash"], bumps), txHash=j["txs"][-1]["hash"],

@@ -466,7 +466,8 @@ class PublicSettle:
         self.expect[c] = n, h = (pf["terminalNumber"], pf["terminalHash"].lower())
         res = {"txHash": out["txHash"], "explorerUrl": self.explorer("tx", out["txHash"]), "gasUsed": out.get("gasUsed"),
                "effectiveGasPrice": out.get("effectiveGasPrice"), "blockNumber": out.get("blockNumber"),
-               "submitMs": out.get("submitMs"), "confirmMs": out.get("confirmMs"), "nonce": out.get("nonce"),
+               "prepMs": out.get("prepMs"), "signerMs": ms(receipt_at - send_at), "submitMs": out.get("submitMs"),
+               "confirmMs": out.get("confirmMs"), "nonce": out.get("nonce"),
                "bumps": out.get("bumps"), "verifiedLegs": legs, "settledTerminal": n, "terminalHash": h,
                "waitMs": ms(took - it["queuedAt"]), "preSendMs": ms(send_at - took),
                "postConfirmMs": ms(time.time() - receipt_at), "queuedMs": ms(time.time() - it["queuedAt"])}

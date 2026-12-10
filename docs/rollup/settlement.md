@@ -52,10 +52,12 @@ State this limit in every public description.
 |---|---|
 | `waitMs` | Range queued until the worker takes it |
 | `preSendMs` | Worker takes it until the send starts: gas gate, continuity read, any redeploy |
-| `submitMs` | Signer builds and sends the tx |
+| `signerMs` | Signer process start until its result: `prepMs` + `submitMs` + `confirmMs` + process start |
+| `prepMs` | Signer checks before signing: chain id, target, nonces, gas estimate and caps, key address |
+| `submitMs` | Signer signs and broadcasts the tx |
 | `confirmMs` | Send until the receipt |
 | `postConfirmMs` | Receipt in hand until the done event: the `RangeVerified` log read |
-| `queuedMs` | Queued until the done event; about the sum of the other five |
+| `queuedMs` | Queued until the done event; `waitMs` + `preSendMs` + `signerMs` + `postConfirmMs` |
 
 The settled terminal comes from the range's own public values once the receipt shows `RangeVerified`; a receipt without that log fails the range. The continuity check trusts the terminal this worker confirmed last and reads the chain only when the next range anchors elsewhere. Signer stderr goes to `logs/signer.log` with UTC stamps, rotated at 1 MB with one `.1` kept.
 
