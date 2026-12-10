@@ -970,6 +970,7 @@ struct RigOptions {
     bool chain_warm_random{false};   //!< Config::chain_warm_random
     uint64_t chain_warm_min_gas{50'000}, chain_warm_chain_gas{200'000};  //!< test-sized thresholds
     size_t flat_cache_bytes{0};      //!< Config::flat_cache_bytes (0: off)
+    bool read_memo{false};           //!< Config::read_memo
     BlockPipeline::Config::Scout scout{BlockPipeline::Config::Scout::kOff};  //!< Config::spec_scout
     uint32_t scout_miss_budget{0};   //!< Config::spec_scout_miss_budget
     bool log_detail{true};           //!< Config::log_detail
@@ -1035,6 +1036,7 @@ struct Rig {
         pc.chain_warm_min_gas = o.chain_warm_min_gas;
         pc.chain_warm_chain_gas = o.chain_warm_chain_gas;
         pc.flat_cache_bytes = o.flat_cache_bytes;
+        pc.read_memo = o.read_memo;
         pc.ancestor_cache = o.ancestor_cache;
         pc.spec_scout = o.scout;
         pc.spec_scout_miss_budget = o.scout_miss_budget;
@@ -1354,6 +1356,142 @@ TEST_CASE("BlockPipeline: transactions that depend on each other conflict, are r
     INFO(conflicts << " conflicts, " << applied << " captures applied");
     CHECK(conflicts > 0);                  // the dependencies were real
     if (reuse == 2) CHECK(applied > 0);    // and not every capture failed
+}
+
+TEST_CASE("BlockPipeline --read-memo: reads after writes, reverted and self-destructed state, and re-runs make the same block",
+          "[node][spec][pipeline][read-memo]") {
+    // The memo holds pre-block backend answers; every write of the block lives above it (DirectState). Calls set a
+    // few slots of one contract (a second call reads the first's write: conflicts, re-runs), some run out of gas after
+    // the SLOAD (rolled back), and contracts self-destruct and then receive a wei (deleted, then a plain account).
+    // A memo rig must make the blocks the memo-off rig makes, and serve reads.
+    const bool race = GENERATE(false, true);
+    CAPTURE(race);
+    const RigOptions off{.workers = 4, .reuse = 2, .race = race, .respec = race, .respec_late_sweep = race,
+                         .flat_cache_bytes = size_t{64} << 20};
+    RigOptions on = off;
+    on.read_memo = true;
+    RigOptions on_noflat = on;
+    on_noflat.flat_cache_bytes = 0;
+    Rigs rigs;
+    rigs.add("memo_off", off);
+    rigs.add("memo_on", on);
+    rigs.add("memo_on_noflat", on_noflat);
+    std::vector<evmc::address> senders;
+    for (uint64_t i = 0; i < 8; ++i) senders.push_back(acct(400 + i));
+    const evmc::address store = silkworm::create_address(senders[0], 0);
+    // PUSH2 0x5fff PUSH0 MSTORE PUSH1 2 PUSH1 30 RETURN: deploys PUSH0 SELFDESTRUCT (to 0x0, cold: 5,000 + 2,600 + 2).
+    const Bytes sd_init{0x61, 0x5f, 0xff, 0x5f, 0x52, 0x60, 0x02, 0x60, 0x1e, 0xf3};
+    constexpr uint64_t kSdCreateGas = 53'000 + 160 + 2 + 17 + 400, kSdGas = 21'000 + 7'602, kOogLimit = 30'000;
+    std::vector<evmc::address> doomed;
+    for (uint64_t i = 1; i <= 3; ++i) doomed.push_back(silkworm::create_address(senders[i], 0));
+    rigs.universe = senders;
+    rigs.universe.push_back(store);
+    for (const auto& d : doomed) rigs.universe.push_back(d);
+    rigs.fund(senders);
+    std::vector<uint64_t> nonces(senders.size(), 0);
+
+    size_t memo_hits[3]{}, conflicts = 0;
+    auto run = [&](const std::vector<silkworm::Transaction>& txs, const std::vector<uint64_t>& used,
+                   const std::vector<bool>& ok) {
+        auto build = [&](const silkworm::BlockHeader& parent, const evmc::bytes32& root) {
+            silkworm::Block b = make_block_using(parent, txs, used, root);
+            std::vector<silkworm::Receipt> receipts;
+            uint64_t cumulative = 0;
+            for (size_t i = 0; i < txs.size(); ++i) {
+                cumulative += used[i];
+                silkworm::Receipt r;
+                r.type = b.transactions[i].type;
+                r.success = ok[i];
+                r.cumulative_gas_used = cumulative;
+                receipts.push_back(r);
+            }
+            static constexpr auto kEncoder = [](Bytes& to, const silkworm::Receipt& r) { silkworm::rlp::encode(to, r); };
+            b.header.receipts_root = silkworm::trie::root_hash(receipts, kEncoder);
+            return b;
+        };
+        const auto parent = rigs.rigs[0]->header(rigs.number);
+        const auto probe = rigs.rigs[0]->run(build(parent, evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        const auto block = build(parent, probe.state_root);
+        std::vector<BlockPipeline::Outcome> outs;
+        for (auto& r : rigs.rigs) outs.push_back(r->run(block));
+        ++rigs.number;
+        for (size_t k = 0; k < outs.size(); ++k) {
+            INFO("rig " << k << ", block " << rigs.number << ": " << outs[k].validation_error);
+            REQUIRE(outs[k].status == Status::kValid);
+            CHECK_FALSE(outs[k].reuse_fallback);
+            CHECK(outs[k].state_root == outs[0].state_root);
+            CHECK(outs[k].witness_bytes == outs[0].witness_bytes);
+            CHECK(rigs.rigs[k]->witness(rigs.number) == rigs.rigs[0]->witness(rigs.number));
+            CHECK(rigs.rigs[k]->state(rigs.universe) == rigs.rigs[0]->state(rigs.universe));
+            CHECK(rigs.rigs[k]->header(rigs.number) == rigs.rigs[0]->header(rigs.number));
+            memo_hits[k] += outs[k].memo_hits;
+        }
+        conflicts += outs[1].reuse_conflict;
+    };
+    auto create = [&](size_t s, const Bytes& code) {
+        silkworm::Transaction tx = make_tx(senders[s], nonces[s]++, evmc::address{}, 0, 100'000);
+        tx.to.reset();
+        tx.set_data(code);
+        return tx;
+    };
+    run({create(0, init_code()), create(1, sd_init), create(2, sd_init), create(3, sd_init)},
+        {kCreateGas, kSdCreateGas, kSdCreateGas, kSdCreateGas}, {true, true, true, true});
+
+    std::mt19937_64 rng{race ? 11u : 5u};
+    std::set<uint8_t> set_slots;
+    for (size_t blk = 0; blk < 8; ++blk) {
+        std::vector<silkworm::Transaction> txs;
+        std::vector<uint64_t> used;
+        std::vector<bool> ok;
+        auto push = [&](silkworm::Transaction tx, uint64_t gas, bool success) {
+            txs.push_back(std::move(tx));
+            used.push_back(gas);
+            ok.push_back(success);
+        };
+        if (blk < 3) {
+            // A contract every sender's worker saw with code destroys itself; a wei sent after finds no account.
+            const size_t s = 4 + rng() % 4;
+            push(make_tx(senders[s], nonces[s]++, doomed[blk], 0, 60'000), kSdGas, true);
+        }
+        const size_t n = 10 + rng() % 20;
+        for (size_t i = 0; i < n; ++i) {
+            const size_t s = rng() % senders.size();
+            const unsigned kind = rng() % 10;
+            const auto slot = static_cast<uint8_t>(1 + rng() % 12);
+            if (kind < 6) {  // set or re-set: a read of what an earlier call of the block may have written
+                silkworm::Transaction tx = call_tx(senders[s], nonces[s]++, store, slot);
+                push(std::move(tx), set_slots.insert(slot).second ? kSetGas : kRepeatGas, true);
+            } else if (kind < 8 && !set_slots.contains(slot)) {  // out of gas at the SSTORE: rolled back, slot still 0
+                silkworm::Transaction tx = make_tx(senders[s], nonces[s]++, store, 0, kOogLimit);
+                Bytes d(32, 0);
+                d[31] = slot;
+                tx.set_data(std::move(d));
+                push(std::move(tx), kOogLimit, false);
+            } else {  // a transfer between senders: balances read after the block's writes
+                push(make_tx(senders[s], nonces[s]++, senders[(s + 1) % senders.size()], 1 + rng() % 100), 21'000,
+                     true);
+            }
+        }
+        for (size_t j = 0; j < doomed.size(); ++j) {  // a wei to each destroyed one: this block's, and the recreated
+            if (j > blk) continue;  // still has its code
+            const size_t s = rng() % senders.size();
+            push(make_tx(senders[s], nonces[s]++, doomed[j], 1), 21'000, true);
+        }
+        run(txs, used, ok);
+        if (blk == 4) {
+            // A block whose root is wrong: INVALID on every rig after its re-run (no memo), nothing kept.
+            std::vector<silkworm::Transaction> bad;
+            for (size_t s = 0; s < senders.size(); ++s) bad.push_back(make_tx(senders[s], nonces[s], doomed[0], 5));
+            const auto wrong = rigs.run_wrong(bad);
+            for (const auto& o : wrong) CHECK(o.status == Status::kInvalid);
+        }
+    }
+    INFO(conflicts << " conflicts; memo hits " << memo_hits[1] << " / " << memo_hits[2]);
+    CHECK(memo_hits[0] == 0);
+    CHECK(memo_hits[1] > 0);
+    CHECK(memo_hits[2] > 0);
+    CHECK(conflicts > 0);
 }
 
 TEST_CASE("--ser-trace: a traced block is the untraced one, and its re-executed rows name their writers",
