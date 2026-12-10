@@ -466,6 +466,7 @@ that had the table, as the `reuse` figures are.
 | `ser_wait` | finding the capture (with the race, waiting for one being made) |
 | `ser_acc` / `ser_slot` / `ser_code` | the capture's read-set check: account loop, slot loop, replay of the code reads |
 | `ser_rebase` | rebased_diff: the diff copied and moved onto the current balances |
+| `ser_slot_note` / `ser_code_copy` | the rebase lap's split (`ser_slot_notes` / `ser_code_copies` the first touches they covered): the recorder's slot notes, and the first-touched code bodies' two copies (the recorder's and the state's intern) |
 | `ser_receipt` | the capture's receipt moved into the block's |
 | `ser_apply` | apply_state_diff of the diff |
 | `ser_drop` | the rebased diff's destruction |

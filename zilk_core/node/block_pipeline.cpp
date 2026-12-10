@@ -1866,6 +1866,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             return out;
         }
         state.attach_host(backend, recorder_);
+        state.set_probe_meter(cfg_.log_detail);  // the rebase lap's split rides the detail line
         // --rebase-acct: the block's arm, before its first read; random draws by the number.
         const bool rebase_acct = cfg_.rebase_acct_random ? rebase_acct_arm(block.header.number) : cfg_.rebase_acct;
         if (cfg_.rebase_acct || cfg_.rebase_acct_random) out.rebase_acct_arm = rebase_acct;
@@ -2414,6 +2415,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             }
             out.reuse_first_mismatch = rs.first_mismatch;
             out.us.ser = serial_figures(reuse_table->ser);
+            // The rebase lap's split (DirectState's probe meter, ns -> us like serial_figures).
+            out.us.ser.slot_note = static_cast<uint32_t>(std::min<uint64_t>(state.probe_slot_note_ns() / 1000, UINT32_MAX));
+            out.us.ser.slot_notes = state.probe_slot_notes();
+            out.us.ser.code_copy = static_cast<uint32_t>(std::min<uint64_t>(state.probe_code_copy_ns() / 1000, UINT32_MAX));
+            out.us.ser.code_copies = state.probe_code_copies();
             out.us.ser.mark_ns = serial_mark_ns_;
             out.us.ser.reexec_l = rs.reexec_l;
             out.us.ser.reexec_gap1 = rs.reexec_gap1;

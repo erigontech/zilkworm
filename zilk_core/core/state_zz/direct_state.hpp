@@ -756,6 +756,8 @@ class DirectState : public BlockState {
         host_code_cache_.clear();
         missing_node_hashes_.clear();
         probe_journal_.clear();
+        probe_slot_note_ns_ = probe_code_copy_ns_ = 0;
+        probe_slot_notes_ = probe_code_copies_ = 0;
         flat_slots_.clear();
         flat_probed_.clear();
         flat_resident_.clear();
@@ -764,6 +766,11 @@ class DirectState : public BlockState {
 
     //! The journal of the hold check in progress, if there is one.
     ProbeJournal probe_journal_;
+
+    // The rebase lap's split (set_probe_meter), ns and counts; serial thread only.
+    bool probe_meter_{false};
+    uint64_t probe_slot_note_ns_{0}, probe_code_copy_ns_{0};
+    uint32_t probe_slot_notes_{0}, probe_code_copies_{0};
 
     bool is_db_resident(const evmc::address& a) const noexcept { return resident_contains_(a); }
 
@@ -792,6 +799,14 @@ class DirectState : public BlockState {
     //! journal. Anything the state already holds (or that was materialized in
     //! the meantime) is left alone: it was recorded when it first arrived.
     void commit_probe_journal() noexcept;
+
+    //! --log-detail: time commit_probe_journal's two copies -- the recorder's slot notes and the first-touched code
+    //! bodies (the recorder's copy and the state's intern) -- into the probe_* counters. Off: no clock reads.
+    void set_probe_meter(bool on) noexcept { probe_meter_ = on; }
+    uint64_t probe_slot_note_ns() const noexcept { return probe_slot_note_ns_; }
+    uint32_t probe_slot_notes() const noexcept { return probe_slot_notes_; }
+    uint64_t probe_code_copy_ns() const noexcept { return probe_code_copy_ns_; }
+    uint32_t probe_code_copies() const noexcept { return probe_code_copies_; }
 
     const std::vector<evmc::bytes32>& missing_node_hashes() const noexcept {
         return missing_node_hashes_;

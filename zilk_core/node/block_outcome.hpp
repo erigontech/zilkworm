@@ -259,6 +259,9 @@ struct Outcome {
             uint32_t validate_first{0}, validate_mdbx{0};
             uint32_t reexec_n{0}, reexec_first{0}, reexec_mdbx{0};
             uint32_t nocap_n{0}, nocap_first{0}, nocap_mdbx{0};
+            //! The rebase lap's split (--log-detail): the recorder's slot notes and the first-touched code bodies
+            //! copied twice (the recorder's and the state's intern), and how many each covered.
+            uint32_t slot_note{0}, slot_notes{0}, code_copy{0}, code_copies{0};
             //! Plan 6 idea 0: the block's three costliest no-capture executions (Silkworm::NocapTx,
             //! by db_us + evm_us with --log-detail, db_us alone without), nocap_top_n of them. "ser_nocap_top" on the line.
             ::silkworm::NocapTx nocap_top[::silkworm::SerialStats::kTopNocap];

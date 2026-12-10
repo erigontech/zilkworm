@@ -10,6 +10,7 @@
 #include <bit>
 #include <cassert>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -51,6 +52,21 @@ namespace rlp = ::silkworm::rlp;
 namespace eip7702 = ::silkworm::eip7702;
 
 namespace {
+
+    //! --log-detail: one clock pair around a copy the rebase lap pays for; off, no clock is read (ns() is 0).
+    struct PartTimer {
+        explicit PartTimer(bool on) noexcept
+            : on_{on}, t0_{on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}} {}
+        uint64_t ns() const noexcept {
+            return on_ ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now() - t0_).count())
+                       : 0;
+        }
+
+      private:
+        bool on_;
+        std::chrono::steady_clock::time_point t0_;
+    };
 
     // Bounds + alignment + magic/version checks against malicious blob input.
     // Run once before any field of the blob is dereferenced.
@@ -772,7 +788,14 @@ void DirectState::commit_probe_journal_nested_() noexcept {
             o.overflow = &overflow_slots_[addr];
         }
         if (!o.probed->insert(s.key).second) continue;  // recorded on its first touch
-        if (recorder_ != nullptr) recorder_->note_storage(addr, s.key, s.value);
+        if (recorder_ != nullptr) {
+            const PartTimer note_timer{probe_meter_};
+            recorder_->note_storage(addr, s.key, s.value);
+            if (probe_meter_) {
+                probe_slot_note_ns_ += note_timer.ns();
+                ++probe_slot_notes_;
+            }
+        }
         // Recorded even when zero: the read still has to be provable, and the
         // zero-write rule below keys off the pre-block value.
         (*o.initial)[s.key] = s.value;
@@ -780,11 +803,16 @@ void DirectState::commit_probe_journal_nested_() noexcept {
     }
     for (const auto& acc : j.accs) {
         if (!acc.code_from_db) continue;
+        const PartTimer copy_timer{probe_meter_};
         if (recorder_ != nullptr) recorder_->note_code(acc.code_hash, acc.code_bytes);
         // Interned: the mdbx view dies with its transaction, and evmone
         // expects the bytes to outlive the call.
         auto [it, ins] = host_code_cache_.try_emplace(acc.code_hash);
         if (ins) it->second.assign(acc.code_bytes.data(), acc.code_bytes.size());
+        if (probe_meter_) {
+            probe_code_copy_ns_ += copy_timer.ns();
+            ++probe_code_copies_;
+        }
     }
     j.clear();
 }
@@ -818,17 +846,29 @@ void DirectState::commit_probe_journal_flat_() noexcept {
             acc_leaf = &flat_slots_.leaf_for(addr);
         }
         if (!acc_leaf->probe(s.key, s.value)) continue;  // recorded on its first touch
-        if (recorder_ != nullptr) recorder_->note_storage(addr, s.key, s.value);
+        if (recorder_ != nullptr) {
+            const PartTimer note_timer{probe_meter_};
+            recorder_->note_storage(addr, s.key, s.value);
+            if (probe_meter_) {
+                probe_slot_note_ns_ += note_timer.ns();
+                ++probe_slot_notes_;
+            }
+        }
         // probe() recorded the pre-block value beside the probed mark, and the overlay value
         // when non-zero -- the same values the nested containers hold.
     }
     for (const auto& acc : j.accs) {
         if (!acc.code_from_db) continue;
+        const PartTimer copy_timer{probe_meter_};
         if (recorder_ != nullptr) recorder_->note_code(acc.code_hash, acc.code_bytes);
         // Interned: the mdbx view dies with its transaction, and evmone
         // expects the bytes to outlive the call.
         auto [it, ins] = host_code_cache_.try_emplace(acc.code_hash);
         if (ins) it->second.assign(acc.code_bytes.data(), acc.code_bytes.size());
+        if (probe_meter_) {
+            probe_code_copy_ns_ += copy_timer.ns();
+            ++probe_code_copies_;
+        }
     }
     j.clear();
 }
