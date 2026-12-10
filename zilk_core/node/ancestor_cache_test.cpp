@@ -1306,7 +1306,7 @@ TEST_CASE("BlockPipeline: a verdict of INVALID never rests on the absence filter
     for (size_t i = 0; i + 1 < wrong->hashes.size(); ++i) wrong->hashes[i].block_hash[0] ^= 0xFF;
     cache.set_for_test(wrong);
     const auto o = t.on.run(b);
-    t.on.w.db->set_absent_filter(nullptr);  // the store checks below read past the test's filter
+    bad->set_bypass(true);  // the store checks below must read the store, not the test's filter
     CHECK(o.status == Status::kValid);
     CHECK(o.reuse_fallback);  // the re-run read the store past the lying filter
     CHECK(o.state_root == good.state_root);
