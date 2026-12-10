@@ -585,7 +585,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             (db_.get_node(txn_, r.missing_ref) ? "true" : "false") + "}}");
     }
 
-    void meter_sample_() noexcept {
+    void meter_sample_() const noexcept {
         if (meter_ != nullptr) meter_->sample();
     }
 
