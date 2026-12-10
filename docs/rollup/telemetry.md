@@ -42,7 +42,7 @@ The dashboard accepts only listed `Host` headers. Add the name Prometheus uses w
 | `z6m_node_recent_errors` | gauge | Error lines in the last 30 minutes |
 | `z6m_node_log_age_seconds` | gauge | Seconds since the node log was written |
 | `z6m_node_cpu_cores`, `z6m_node_memory_bytes` | gauge | Node CPU (60 s average) and memory |
-| `z6m_witness_size_bytes`, `z6m_witness_generation_seconds` | gauge | Newest finished range proof's witness, label `prover` |
+| `z6m_witness_size_bytes`, `z6m_range_witness_stage_seconds` | gauge | Newest finished range proof's witness size and the range job's witness stage time (not node witness assembly), label `prover` |
 | `z6m_source_up` | gauge | 1 when a source was read, label `source` (`node_log`, `tracker`, `prove_server`, `eez_shadow`, `eez_onchain`) |
 | `z6m_tracker_age_seconds` | gauge | Seconds since the tracker was polled |
 

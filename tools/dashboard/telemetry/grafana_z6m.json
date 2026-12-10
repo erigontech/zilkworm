@@ -328,7 +328,7 @@
     {
       "id": 11,
       "type": "timeseries",
-      "title": "Witness generation time",
+      "title": "Range job witness stage",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -346,7 +346,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "z6m_witness_generation_seconds{chain_id=~\"$chain_id\"}",
+          "expr": "z6m_range_witness_stage_seconds{chain_id=~\"$chain_id\"}",
           "legendFormat": "{{prover}}"
         }
       ],

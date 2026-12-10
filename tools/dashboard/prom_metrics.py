@@ -22,7 +22,7 @@ META = {
     "z6m_source_up": ("gauge", "1 when a data source behind these metrics was read successfully."),
     "z6m_tracker_age_seconds": ("gauge", "Seconds since the dashboard last polled the tracker."),
     "z6m_witness_size_bytes": ("gauge", "Witness size of the newest finished range proof."),
-    "z6m_witness_generation_seconds": ("gauge", "Witness generation time of the newest finished range proof."),
+    "z6m_range_witness_stage_seconds": ("gauge", "Witness stage of the newest finished range job (not node witness assembly)."),
     "z6m_prover_block_proofs_total": ("counter", "Block proofs recorded by the tracker."),
     "z6m_prover_range_proofs_total": ("counter", "Range proofs finished, recorded by the tracker."),
     "z6m_prover_range_proofs_abandoned": ("gauge", "Abandoned range proofs among the newest 500."),

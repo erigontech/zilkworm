@@ -163,7 +163,7 @@ class Views(unittest.TestCase):
                      'z6m_prover_prove_seconds{chain_id="100",prover="zilkworm-zisk",stat="p90"} 4.0',
                      'z6m_prover_block_to_proof_seconds{chain_id="100",prover="zilkworm-zisk",stat="p50"} 29.5',
                      'z6m_witness_size_bytes{chain_id="100",prover="zilkworm-zisk"} 1000',
-                     'z6m_witness_generation_seconds{chain_id="100",prover="zilkworm-zisk"} 2.5',
+                     'z6m_range_witness_stage_seconds{chain_id="100",prover="zilkworm-zisk"} 2.5',
                      'z6m_settlements_total{chain_id="100",target="public"} 1',
                      'z6m_settlement_last_settled_block{chain_id="100",settle_chain_id="11155111"} 103',
                      'z6m_prover_lag_blocks{chain_id="100",prover="zilkworm-airbender"} 798',

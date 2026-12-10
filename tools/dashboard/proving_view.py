@@ -143,7 +143,7 @@ def metric_samples(d, head, now, tracker_age):
         if a.get("status") == "done" and pid not in seen:  # items are newest first
             seen.add(pid)
             out += [("z6m_witness_size_bytes", lab, a.get("witness_bytes")),
-                    ("z6m_witness_generation_seconds", lab, (a.get("durations") or {}).get("witness") and a["durations"]["witness"] / 1000),
+                    ("z6m_range_witness_stage_seconds", lab, (a.get("durations") or {}).get("witness") and a["durations"]["witness"] / 1000),
                     ("z6m_prover_range_prove_seconds", lab, a.get("total_ms") and a["total_ms"] / 1000)]
     pids = {p for p, _ in runs}
     out += [("z6m_prover_range_proofs_abandoned", dict(prover=p), runs[(p, "abandoned")]) for p in sorted(pids)]
