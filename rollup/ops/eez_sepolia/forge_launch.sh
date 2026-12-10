@@ -2,7 +2,8 @@
 # Copyright 2026 The Zilkworm Authors
 # SPDX-License-Identifier: Apache-2.0
 # usage: forge_launch.sh --key-file FILE --rpc-url GUARD_URL [--forge PATH] -- forge-args...
-# --rpc-url must be the loopback poster guard (GUARD_URL when set); gas flags are forced to the caps.
+# --rpc-url must be the loopback poster guard (GUARD_URL when set); fees come from MAX_FEE_WEI and
+# PRIORITY_FEE_WEI, bounded by the caps (0.05 gwei, 0.01 gwei tip), never from forge flags.
 # Reads the EEZ key into this process's env only, checks the chain, then execs forge. No --private-key on argv.
 set -euo pipefail
 usage() { echo "usage: forge_launch.sh --key-file FILE --rpc-url URL [--forge PATH] -- forge-args..." >&2; exit 2; }
@@ -46,8 +47,10 @@ export ETH_PRIVATE_KEY=0x$key PRIVATE_KEY=0x$key DEPLOYER_KEY=0x$key
 unset key
 sub=$1
 if [ "$sub" = script ] || [ "$sub" = create ]; then
-  prio=${PRIORITY_FEE_WEI:-10000000}
-  [[ $prio =~ ^[0-9]+$ ]] && [ "$prio" -le 10000000 ] || { echo "forge_launch: PRIORITY_FEE_WEI must be at most 10000000" >&2; exit 2; }
-  exec "$FORGE" "$@" --rpc-url "$RPC" --with-gas-price 50000000 --priority-gas-price "$prio"
+  max=${MAX_FEE_WEI:-50000000} prio=${PRIORITY_FEE_WEI:-10000000}
+  [[ $max =~ ^[0-9]+$ ]] && [ "$max" -le 50000000 ] || { echo "forge_launch: MAX_FEE_WEI must be at most 50000000" >&2; exit 2; }
+  [[ $prio =~ ^[0-9]+$ ]] && [ "$prio" -le 10000000 ] && [ "$prio" -le "$max" ] || {
+    echo "forge_launch: PRIORITY_FEE_WEI must be at most 10000000 and MAX_FEE_WEI" >&2; exit 2; }
+  exec "$FORGE" "$@" --rpc-url "$RPC" --with-gas-price "$max" --priority-gas-price "$prio"
 fi
 exec "$FORGE" "$@"

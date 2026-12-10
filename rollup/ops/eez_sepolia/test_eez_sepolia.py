@@ -2,6 +2,7 @@
 # Copyright 2026 The Zilkworm Authors
 # SPDX-License-Identifier: Apache-2.0
 """EEZ Sepolia ops: keygen, fund guards, forge launcher, poster guard, script syntax."""
+import argparse
 import json
 import os
 import stat
@@ -11,6 +12,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -75,6 +77,66 @@ class GnosisPoster(unittest.TestCase):
         h, s = "0x" + "11" * 32, "0x" + "22" * 32
         want = ethlite.keccak256((7).to_bytes(32, "big") + bytes.fromhex("11" * 32) + bytes.fromhex("22" * 32))
         self.assertEqual(gp.root(7, h, s), "0x" + want.hex())
+
+
+class PosterFees(unittest.TestCase):
+    def test_priced_like_the_standalone_poster(self):
+        self.assertEqual(gp.choose_fees(311068, 2), (622138, 2))
+        self.assertEqual(gp.choose_fees(311068, 0), (622137, 1))
+        self.assertEqual(gp.choose_fees(10 ** 6, 10 ** 9), (2 * 10 ** 6 + 10 ** 7, 10 ** 7))  # tip capped
+        self.assertEqual(gp.choose_fees(3 * 10 ** 7, 2), (gp.FEE_CAP_WEI, 2))  # max fee capped
+        self.assertIsNone(gp.choose_fees(gp.FEE_CAP_WEI, 2))  # base fee at the cap: nothing fits
+
+    def test_bump_raises_both_by_a_quarter_under_the_cap(self):
+        self.assertEqual(gp.choose_fees(311068, 2, prev=(622138, 2)), (777673, 3))
+        self.assertEqual(gp.choose_fees(10 ** 6, 2, prev=(10 ** 6 * 3, 10 ** 6)), (3_750_001, 1_250_001))
+        self.assertEqual(gp.choose_fees(10 ** 6, 2, prev=(44_000_000, 2)), (gp.FEE_CAP_WEI, 3))
+        self.assertIsNone(gp.choose_fees(10 ** 6, 2, prev=(48_000_000, 2)))  # under 10% room: wait
+
+    def poster(self, results, nonces):
+        class Rpc:
+            def call(s, m, p, tries=4):
+                if m == "eth_getTransactionCount":
+                    return hex(nonces[0] if p[1] == "latest" else nonces[1])
+                if m == "eth_getBlockByNumber":
+                    return {"baseFeePerGas": hex(311068)}
+                if m == "eth_maxPriorityFeePerGas":
+                    return "0x2"
+                raise AssertionError(m)
+        po = gp.Poster.__new__(gp.Poster)
+        d = tempfile.mkdtemp()
+        po.a = argparse.Namespace(launcher="L", guard_url="G", forge="F", contracts=d, chain_id="11155111", include_s=60,
+                                  fee_cap_wei=gp.FEE_CAP_WEI, poster="0x" + "aa" * 20)
+        po.rpc, po.last, calls = Rpc(), None, []
+        Path(d, "broadcast/GnosisEez.s.sol/11155111").mkdir(parents=True)
+        Path(d, "broadcast/GnosisEez.s.sol/11155111/post-latest.json").write_text(json.dumps(
+            {"receipts": [{"status": "0x1", "transactionHash": "0x" + "cd" * 32, "gasUsed": hex(4727704), "effectiveGasPrice": hex(311070)}]}))
+
+        def run(cmd, **kw):
+            calls.append((kw["env"]["MAX_FEE_WEI"], kw["env"]["PRIORITY_FEE_WEI"], kw["timeout"], "--start-fresh" in cmd))
+            r = results.pop(0)
+            if r == "timeout":
+                nonces[1] = nonces[0] + 1  # sent, still pending
+                raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return po, calls, run
+
+    def test_not_included_is_replaced_at_the_same_nonce_with_a_bump(self):
+        po, calls, run = self.poster(["timeout", "ok"], [7, 7])
+        with mock.patch.dict(os.environ, {"EEZ_POSTER_KEY_FILE": "k"}), mock.patch.object(gp.subprocess, "run", run):
+            with self.assertRaises(gp.NotIncluded):
+                po.forge("post(address,address)")
+            self.assertEqual(po.last, (7, 622138, 2))
+            h, gas, price = po.forge("post(address,address)")
+        self.assertEqual(calls, [("622138", "2", 60, True), ("777673", "3", 60, True)])
+        self.assertEqual((price, po.last, po.sent["bumped"]), (311070, None, True))
+
+    def test_a_pending_tx_it_did_not_send_waits(self):
+        po, calls, run = self.poster(["ok"], [7, 8])
+        with mock.patch.dict(os.environ, {"EEZ_POSTER_KEY_FILE": "k"}), mock.patch.object(gp.subprocess, "run", run):
+            with self.assertRaises(RuntimeError):
+                po.forge("post(address,address)")
+        self.assertEqual(calls, [])
 
 
 class Keygen(unittest.TestCase):
@@ -229,6 +291,10 @@ class Launcher(unittest.TestCase):
         self.assertEqual(self.launch(31337, rpc="https://real.example/key").returncode, 2)
         self.assertEqual(self.launch(31337, env={"GUARD_URL": "http://127.0.0.1:9"}).returncode, 2)
         self.assertEqual(self.launch(31337, env={"PRIORITY_FEE_WEI": "10000001"}).returncode, 2)
+        r = self.launch(31337, env={"MAX_FEE_WEI": "640802", "PRIORITY_FEE_WEI": "2"})
+        self.assertIn("--with-gas-price 640802 --priority-gas-price 2", r.stdout)
+        for env in ({"MAX_FEE_WEI": "50000001"}, {"MAX_FEE_WEI": "5", "PRIORITY_FEE_WEI": "6"}, {"MAX_FEE_WEI": "1e9"}):
+            self.assertEqual(self.launch(31337, env=env).returncode, 2, env)
         for flag in ("--gas-price", "--with-gas-price", "--priority-gas-price", "--legacy", "--rpc-url"):
             self.assertEqual(self.launch(31337, "script", "S", flag, "1").returncode, 2, flag)
 
