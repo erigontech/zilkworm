@@ -1,0 +1,713 @@
+From e9b2b6a8571a93ce2a136dca01e411135f26ed51 Mon Sep 17 00:00:00 2001
+From: somnathb1 <somnathb1@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 17:20:18 +0400
+Subject: [PATCH 4/6] l1: retry a public RPC, skip lagging heads, keep
+ observing a pending post
+
+Always on: every L1 HTTP client (reader, trace, watcher, submitter
+target) retries 429 and 5xx replies up to 10 times, 500 ms apart or as
+Retry-After says. The watcher reads `latest` again next tick when the
+RPC answers below the ring tip (a load-balanced backend behind, not a
+reorg), and reads it once more before treating a same-height different
+hash as a reorg. EEZ_L1_MAX_HEAD_AGE_SECS also skips a head older than
+that by the wall clock; a value that is not a number fails at startup.
+
+An unpinned post (NextBlock, ExactBlock) past its target block counts
+as dropped only when it can no longer land: no receipt, and the poster's
+pending nonce is not past it or its latest nonce is. A mempool post that
+lands late is no longer failed while pending, so recovery does not race
+it for the same nonce. Pinned posts keep the target-block rule.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Cargo.lock                      |   1 +
+ crates/eez-l1/Cargo.toml        |   1 +
+ crates/eez-l1/src/l1_reader.rs  |   6 +-
+ crates/eez-l1/src/l1_watcher.rs | 181 ++++++++++++++++++++++++++++++--
+ crates/eez-l1/src/lib.rs        |   1 +
+ crates/eez-l1/src/rpc.rs        | 142 +++++++++++++++++++++++++
+ crates/eez-l1/src/submitter.rs  | 125 +++++++++++++++++++++-
+ 7 files changed, 444 insertions(+), 13 deletions(-)
+ create mode 100644 crates/eez-l1/src/rpc.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 6db3862f..fa0b5edf 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3624,6 +3624,7 @@ dependencies = [
+  "alloy-json-rpc",
+  "alloy-primitives",
+  "alloy-provider",
++ "alloy-rpc-client",
+  "alloy-rpc-types-eth",
+  "alloy-rpc-types-trace",
+  "alloy-signer-local",
+diff --git a/crates/eez-l1/Cargo.toml b/crates/eez-l1/Cargo.toml
+index ea9d49aa..5048e9a0 100644
+--- a/crates/eez-l1/Cargo.toml
++++ b/crates/eez-l1/Cargo.toml
+@@ -15,6 +15,7 @@ alloy-consensus.workspace     = true
+ alloy-eips.workspace          = true
+ alloy-primitives.workspace    = true
+ alloy-provider.workspace      = true
++alloy-rpc-client.workspace    = true
+ alloy-rpc-types-eth.workspace = true
+ alloy-rpc-types-trace.workspace = true
+ alloy-signer-local.workspace  = true
+diff --git a/crates/eez-l1/src/l1_reader.rs b/crates/eez-l1/src/l1_reader.rs
+index 7a4fde4a..875ccd8f 100644
+--- a/crates/eez-l1/src/l1_reader.rs
++++ b/crates/eez-l1/src/l1_reader.rs
+@@ -310,14 +310,16 @@ impl L1Reader {
+     fn build_provider(&self) -> impl Provider + use<> {
+         ProviderBuilder::new()
+             .disable_recommended_fillers()
+-            .connect_http(self.config.rpc_url.clone())
++            .connect_client(crate::rpc::l1_http_client(self.config.rpc_url.clone()))
+     }
+ 
+     /// Provider for block traces, at [`L1ReaderConfig::trace_rpc_url`].
+     pub(crate) fn build_trace_provider(&self) -> impl Provider + use<> {
+         ProviderBuilder::new()
+             .disable_recommended_fillers()
+-            .connect_http(self.config.trace_rpc_url.clone())
++            .connect_client(crate::rpc::l1_http_client(
++                self.config.trace_rpc_url.clone(),
++            ))
+     }
+ }
+ 
+diff --git a/crates/eez-l1/src/l1_watcher.rs b/crates/eez-l1/src/l1_watcher.rs
+index 99453496..829fabb2 100644
+--- a/crates/eez-l1/src/l1_watcher.rs
++++ b/crates/eez-l1/src/l1_watcher.rs
+@@ -59,6 +59,45 @@ const EVENT_BUFFER: usize = 256;
+ /// short enough to surface one that stopped serving a block it just served.
+ const MAX_SEED_ATTEMPTS: u32 = 150;
+ 
++/// Why a poll's `latest` block is not used.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum LaggingHead {
++    /// Below the ring tip: a load-balanced RPC answered from a backend
++    /// behind the one that served the tip. Not a reorg.
++    BelowTip { latest: u64, tip: u64 },
++    /// Older than `EEZ_L1_MAX_HEAD_AGE_SECS` by the wall clock.
++    Stale { latest: u64, age_secs: u64 },
++}
++
++/// `Some` when `latest` must be read again next tick instead of used.
++fn lagging_head(
++    latest: u64,
++    latest_timestamp: u64,
++    tip: u64,
++    now_secs: u64,
++    max_age_secs: Option<u64>,
++) -> Option<LaggingHead> {
++    if latest < tip {
++        return Some(LaggingHead::BelowTip { latest, tip });
++    }
++    let age_secs = now_secs.saturating_sub(latest_timestamp);
++    max_age_secs
++        .filter(|max| age_secs > *max)
++        .map(|_| LaggingHead::Stale { latest, age_secs })
++}
++
++/// `EEZ_L1_MAX_HEAD_AGE_SECS`: unset, empty or 0 is no age limit; anything
++/// else that is not a number is a configuration error.
++fn parse_max_head_age_secs(raw: Option<&str>) -> L1Result<Option<u64>> {
++    match raw.map(str::trim) {
++        None | Some("") => Ok(None),
++        Some(raw) => raw
++            .parse::<u64>()
++            .map(|secs| (secs > 0).then_some(secs))
++            .map_err(|e| L1Error::Config(format!("EEZ_L1_MAX_HEAD_AGE_SECS={raw:?}: {e}"))),
++    }
++}
++
+ /// Event emitted by the [`L1Watcher`].
+ #[derive(Debug, Clone)]
+ pub enum L1Event {
+@@ -111,6 +150,9 @@ pub struct L1WatcherConfig {
+     /// bound. Configurable so dev / testnet operators can tighten or
+     /// loosen.
+     pub reorg_max_depth: usize,
++    /// A `latest` older than this by the wall clock is read again next tick
++    /// (`EEZ_L1_MAX_HEAD_AGE_SECS`); `None` is no limit.
++    pub max_head_age_secs: Option<u64>,
+ }
+ 
+ impl L1WatcherConfig {
+@@ -162,12 +204,15 @@ impl L1WatcherConfig {
+                 "EEZ_L1_REORG_MAX_DEPTH_BLOCKS must be >= 1 (0 tolerates no reorg at all)".into(),
+             ));
+         }
++        let max_head_age_secs =
++            parse_max_head_age_secs(env::var("EEZ_L1_MAX_HEAD_AGE_SECS").ok().as_deref())?;
+         Ok(Self {
+             rpc_url,
+             trace_rpc_url,
+             eez,
+             rollup_id,
+             reorg_max_depth,
++            max_head_age_secs,
+         })
+     }
+ }
+@@ -227,9 +272,13 @@ impl L1Watcher {
+     }
+ 
+     async fn run(self, seed_number: u64, seed_hash: B256) {
+-        let provider = ProviderBuilder::new().connect_http(self.inner.config.rpc_url.clone());
++        let provider = ProviderBuilder::new().connect_client(crate::rpc::l1_http_client(
++            self.inner.config.rpc_url.clone(),
++        ));
+         // Contract posts are read from block traces, pinned by block hash.
+-        let trace = ProviderBuilder::new().connect_http(self.inner.config.trace_rpc_url.clone());
++        let trace = ProviderBuilder::new().connect_client(crate::rpc::l1_http_client(
++            self.inner.config.trace_rpc_url.clone(),
++        ));
+         let mut state = WatcherState::new(self.inner.config.reorg_max_depth);
+         // Seed fully before polling: a one-entry ring can't walk back a
+         // reorg, trading a retryable error now for ReorgTooDeep later.
+@@ -345,13 +394,38 @@ impl L1Watcher {
+         state: &mut WatcherState,
+         tick_count: u64,
+     ) -> L1Result<()> {
+-        let latest = fetch_block_by_tag(provider, BlockNumberOrTag::Latest).await?;
+-        let latest_number = latest.number;
+-        let latest_hash = latest.hash;
+-        let latest_parent = latest.parent_hash;
++        let mut latest = fetch_block_by_tag(provider, BlockNumberOrTag::Latest).await?;
+         let (tip_number, tip_hash) = state
+             .tip()
+             .expect("ring is seeded at start and never emptied");
++        if latest.number == tip_number && latest.hash != tip_hash {
++            // A load-balanced RPC can answer from a backend on a sibling the
++            // chain already left; read once more before calling it a reorg.
++            latest = fetch_block_by_tag(provider, BlockNumberOrTag::Latest).await?;
++        }
++        let latest_number = latest.number;
++        let latest_hash = latest.hash;
++        let latest_parent = latest.parent_hash;
++        let now_secs = std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .unwrap_or_default()
++            .as_secs();
++        if let Some(lag) = lagging_head(
++            latest_number,
++            latest.timestamp,
++            tip_number,
++            now_secs,
++            self.inner.config.max_head_age_secs,
++        ) {
++            event!(
++                name: "eez.l1_watcher.poll.lagging_head",
++                Level::WARN,
++                tick = tick_count,
++                lag = ?lag,
++                "L1 RPC served a lagging head; reading it again next tick",
++            );
++            return Ok(());
++        }
+         event!(
+             name: "eez.l1_watcher.poll.tick",
+             Level::INFO,
+@@ -920,6 +994,7 @@ mod tests {
+                     eez: alloy_primitives::Address::ZERO,
+                     rollup_id: 1,
+                     reorg_max_depth: 3,
++                    max_head_age_secs: None,
+                 },
+                 event_tx,
+             }),
+@@ -1097,6 +1172,8 @@ mod tests {
+         // must recover via Reorg, not ReorgTooDeep.
+         let replacement_hash = B256::with_last_byte(0xDD);
+         asserter.push_success(&mock_block(50_000, replacement_hash, latest_parent, 5_001));
++        // Same height, new hash: read once more before calling it a reorg.
++        asserter.push_success(&mock_block(50_000, replacement_hash, latest_parent, 5_001));
+         asserter.push_success(&serde_json::json!([])); // BatchPosted logs
+         asserter.push_success(&mock_block(50_000, replacement_hash, latest_parent, 5_001)); // fill_forward by-hash
+ 
+@@ -1492,6 +1569,98 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn a_head_below_the_tip_or_too_old_is_read_again() {
++        const NOW: u64 = 1_700_000_100;
++        // (latest, its timestamp, tip, max age, verdict)
++        let rows = [
++            (100, NOW, 100, None, None),
++            (101, NOW, 100, None, None),
++            (
++                99,
++                NOW,
++                100,
++                None,
++                Some(LaggingHead::BelowTip {
++                    latest: 99,
++                    tip: 100,
++                }),
++            ),
++            (
++                99,
++                NOW,
++                100,
++                Some(24),
++                Some(LaggingHead::BelowTip {
++                    latest: 99,
++                    tip: 100,
++                }),
++            ),
++            (101, NOW - 24, 100, Some(24), None),
++            (
++                101,
++                NOW - 25,
++                100,
++                Some(24),
++                Some(LaggingHead::Stale {
++                    latest: 101,
++                    age_secs: 25,
++                }),
++            ),
++            (101, NOW - 3_600, 100, None, None),
++            // A head stamped ahead of the local clock is not stale.
++            (101, NOW + 5, 100, Some(24), None),
++        ];
++        for (latest, ts, tip, max_age, verdict) in rows {
++            assert_eq!(
++                lagging_head(latest, ts, tip, NOW, max_age),
++                verdict,
++                "latest {latest} ts {ts} tip {tip} max {max_age:?}"
++            );
++        }
++    }
++
++    #[tokio::test]
++    async fn a_sibling_head_that_reads_back_as_the_tip_is_no_reorg() {
++        let (watcher, mut rx) = test_watcher();
++        let asserter = Asserter::new();
++        let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
++        let tip_hash = B256::with_last_byte(0xAA);
++        let mut state = WatcherState::new(3);
++        state.push_canonical(9, B256::with_last_byte(9));
++        state.push_canonical(10, tip_hash);
++        let sibling = B256::with_last_byte(0xCC);
++        asserter.push_success(&mock_block(10, sibling, B256::with_last_byte(9), 10));
++        asserter.push_success(&mock_block(10, tip_hash, B256::with_last_byte(9), 10));
++        watcher
++            .poll_cycle(&provider, &provider, &mut state, 1)
++            .await
++            .expect("re-read settles on the tip");
++        assert_eq!(state.tip(), Some((10, tip_hash)));
++        assert!(rx.try_recv().is_err(), "no Reorg, no NewHead");
++    }
++
++    #[test]
++    fn a_malformed_head_age_is_a_config_error() {
++        assert_eq!(parse_max_head_age_secs(None).unwrap(), None);
++        assert_eq!(parse_max_head_age_secs(Some("")).unwrap(), None);
++        assert_eq!(parse_max_head_age_secs(Some("0")).unwrap(), None);
++        assert_eq!(parse_max_head_age_secs(Some(" 24 ")).unwrap(), Some(24));
++        assert!(parse_max_head_age_secs(Some("24s")).is_err());
++        assert!(parse_max_head_age_secs(Some("-1")).is_err());
++    }
++
++    #[test]
++    fn a_backend_behind_the_tip_is_lagging_not_a_reorg() {
++        // The tip is 101; a backend one block behind answers 100, whose hash
++        // the ring holds. Without the guard the parent walk calls this a reorg.
++        let mut state = WatcherState::new(8);
++        state.push_canonical(100, B256::repeat_byte(100));
++        state.push_canonical(101, B256::repeat_byte(101));
++        let (tip, _) = state.tip().unwrap();
++        assert!(lagging_head(100, 0, tip, 0, None).is_some());
++    }
++
+     #[test]
+     fn watcher_state_seeds_empty() {
+         let state = WatcherState::new(64);
+diff --git a/crates/eez-l1/src/lib.rs b/crates/eez-l1/src/lib.rs
+index 0a5a6bb0..174a5bf0 100644
+--- a/crates/eez-l1/src/lib.rs
++++ b/crates/eez-l1/src/lib.rs
+@@ -23,6 +23,7 @@ pub mod l1_canonical_head;
+ pub mod l1_head_stream;
+ pub mod l1_reader;
+ pub mod l1_watcher;
++pub mod rpc;
+ pub mod scan;
+ pub mod submitter;
+ 
+diff --git a/crates/eez-l1/src/rpc.rs b/crates/eez-l1/src/rpc.rs
+new file mode 100644
+index 00000000..0c901ddd
+--- /dev/null
++++ b/crates/eez-l1/src/rpc.rs
+@@ -0,0 +1,142 @@
++//! HTTP JSON-RPC clients for L1 that retry rate limits and server errors.
++//!
++//! A public L1 endpoint answers 429 under load and 5xx while a backend
++//! restarts. Every L1 read and send goes through [`l1_http_client`], which
++//! retries those replies with a short backoff; any other error reaches the
++//! caller unchanged.
++
++use alloy_provider::transport::layers::{RateLimitRetryPolicy, RetryBackoffLayer, RetryPolicy};
++use alloy_provider::transport::{TransportError, TransportErrorKind};
++use alloy_rpc_client::{ClientBuilder, RpcClient};
++use url::Url;
++
++/// Retries after the first attempt.
++const MAX_RETRIES: u32 = 10;
++/// Wait between retries unless the server sends `Retry-After`.
++const BACKOFF_MS: u64 = 500;
++/// High enough that the layer's compute-unit budget never adds a wait.
++const COMPUTE_UNITS_PER_SECOND: u64 = 1_000_000;
++
++/// The rate-limit policy, plus every 5xx reply.
++#[derive(Debug, Clone, Copy, Default)]
++pub struct RateLimitOrServerError;
++
++impl RetryPolicy for RateLimitOrServerError {
++    fn should_retry(&self, error: &TransportError) -> bool {
++        RateLimitRetryPolicy::default().should_retry(error) || is_server_error(error)
++    }
++
++    fn backoff_hint(&self, error: &TransportError) -> Option<std::time::Duration> {
++        RateLimitRetryPolicy::default().backoff_hint(error)
++    }
++}
++
++fn is_server_error(error: &TransportError) -> bool {
++    match error {
++        TransportError::Transport(kind) => kind
++            .as_http_error()
++            .is_some_and(|http| (500..600).contains(&http.status)),
++        _ => false,
++    }
++}
++
++/// An L1 HTTP client that retries 429 and 5xx replies.
++#[must_use]
++pub fn l1_http_client(url: Url) -> RpcClient {
++    ClientBuilder::default()
++        .layer(RetryBackoffLayer::new_with_policy(
++            MAX_RETRIES,
++            BACKOFF_MS,
++            COMPUTE_UNITS_PER_SECOND,
++            RateLimitOrServerError,
++        ))
++        .http(url)
++}
++
++/// Whether an HTTP reply with `status` is retried.
++#[must_use]
++pub fn is_retried_http_status(status: u16) -> bool {
++    let error = TransportError::Transport(TransportErrorKind::HttpError(
++        alloy_provider::transport::HttpError {
++            status,
++            body: String::new(),
++        },
++    ));
++    RateLimitOrServerError.should_retry(&error)
++}
++
++#[cfg(test)]
++mod tests {
++    use std::sync::Arc;
++    use std::sync::atomic::{AtomicUsize, Ordering};
++
++    use alloy_provider::{Provider, ProviderBuilder};
++
++    use super::*;
++
++    #[test]
++    fn rate_limits_and_server_errors_are_retried_and_nothing_else() {
++        for status in [429, 500, 502, 503, 504] {
++            assert!(is_retried_http_status(status), "{status}");
++        }
++        for status in [400, 401, 403, 404, 405] {
++            assert!(!is_retried_http_status(status), "{status}");
++        }
++    }
++
++    /// An HTTP server that answers `failures` requests with `status`, then a
++    /// block number.
++    async fn flaky(status: u16, failures: usize) -> (Url, Arc<AtomicUsize>) {
++        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
++        let seen = Arc::new(AtomicUsize::new(0));
++        let counter = Arc::clone(&seen);
++        tokio::spawn(async move {
++            loop {
++                let Ok((mut socket, _)) = listener.accept().await else {
++                    return;
++                };
++                let mut buf = vec![0_u8; 4096];
++                let _ = socket.read(&mut buf).await;
++                let n = counter.fetch_add(1, Ordering::SeqCst);
++                let (code, body) = if n < failures {
++                    (status, String::from("busy"))
++                } else {
++                    (
++                        200,
++                        r#"{"jsonrpc":"2.0","id":0,"result":"0x2a"}"#.to_owned(),
++                    )
++                };
++                let reply = format!(
++                    "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
++                    body.len()
++                );
++                let _ = socket.write_all(reply.as_bytes()).await;
++            }
++        });
++        (url, seen)
++    }
++
++    #[tokio::test]
++    async fn a_busy_endpoint_is_read_after_its_retries() {
++        for status in [429, 502] {
++            let (url, seen) = flaky(status, 2).await;
++            let provider = ProviderBuilder::new()
++                .disable_recommended_fillers()
++                .connect_client(l1_http_client(url));
++            assert_eq!(provider.get_block_number().await.unwrap(), 42, "{status}");
++            assert_eq!(seen.load(Ordering::SeqCst), 3, "{status}");
++        }
++    }
++
++    #[tokio::test]
++    async fn a_client_error_is_not_retried() {
++        let (url, seen) = flaky(400, 1).await;
++        let provider = ProviderBuilder::new()
++            .disable_recommended_fillers()
++            .connect_client(l1_http_client(url));
++        assert!(provider.get_block_number().await.is_err());
++        assert_eq!(seen.load(Ordering::SeqCst), 1);
++    }
++}
+diff --git a/crates/eez-l1/src/submitter.rs b/crates/eez-l1/src/submitter.rs
+index 81cbb699..925c0abf 100644
+--- a/crates/eez-l1/src/submitter.rs
++++ b/crates/eez-l1/src/submitter.rs
+@@ -131,6 +131,14 @@ fn partial_consumption_enabled() -> bool {
+     })
+ }
+ 
++/// Whether an unpinned post past its target block can still land: nothing
++/// at its nonce is mined yet, and the mempool still holds a transaction at
++/// it. A builder keeps an unpinned bundle only for its target block, so
++/// outside the mempool the post is gone.
++fn unpinned_post_can_land(latest_nonce: u64, pending_nonce: u64, nonce: u64) -> bool {
++    latest_nonce <= nonce && pending_nonce > nonce
++}
++
+ /// Bundle txs the relay may drop on revert. Index 0 is the postBatch and is
+ /// never whitelisted: if it reverts, nothing settled.
+ fn reverting_whitelist(raw_tx_hexes: &[&str], allow_partial: bool) -> Vec<String> {
+@@ -250,6 +258,7 @@ impl Submitter {
+         let post_batch_hash = eez_blob::post_batch_tx_hash(&raw_txs[0]).map_err(|e| {
+             L1Error::Submission(format!("send_bundle: decode postBatch envelope: {e}"))
+         })?;
++        let post_batch_nonce = post_batch_nonce(&raw_txs[0])?;
+         // Dispatch breadcrumb: correlate this postBatch tx to the L1 block we
+         // aim it at. `SendOutcome::Included` later carries the ACTUAL inclusion
+         // block, so joining on tx_hash gives the N+1 next-slot targeting hit-rate.
+@@ -269,7 +278,13 @@ impl Submitter {
+         // gets only the postBatch, through the mempool, inside
+         // `dispatch_and_observe`.
+         self.inner
+-            .dispatch_and_observe(raw_txs, post_batch_hash, target_block, pin_timestamp)
++            .dispatch_and_observe(
++                raw_txs,
++                post_batch_hash,
++                post_batch_nonce,
++                target_block,
++                pin_timestamp,
++            )
+             .await
+     }
+ 
+@@ -339,7 +354,7 @@ impl Inner {
+             .unwrap_or_else(|| self.reader.rpc_url());
+         ProviderBuilder::new()
+             .disable_recommended_fillers()
+-            .connect_http(url)
++            .connect_client(crate::rpc::l1_http_client(url))
+     }
+ 
+     /// `latest + NEXT_BLOCK_SLACK` from the target provider, read a few times.
+@@ -368,6 +383,7 @@ impl Inner {
+         &self,
+         raw_txs: &[alloy_primitives::Bytes],
+         post_batch_hash: TxHash,
++        post_batch_nonce: u64,
+         target_block: u64,
+         pin_timestamp: Option<u64>,
+     ) -> L1Result<SentBundle> {
+@@ -399,7 +415,12 @@ impl Inner {
+                 // Relay path: the builder honors the min/max timestamp pin, so
+                 // an Exact target's `pin_timestamp` unlocks the early verdict.
+                 let outcome = self
+-                    .observe(post_batch_hash, target_block, pin_timestamp)
++                    .observe(
++                        post_batch_hash,
++                        post_batch_nonce,
++                        target_block,
++                        pin_timestamp,
++                    )
+                     .await;
+                 Ok(SentBundle { reply, outcome })
+             }
+@@ -453,7 +474,9 @@ impl Inner {
+                 }
+                 // No bundle API, no timestamp pin: the postBatch can genuinely
+                 // land in a later block, so the conservative rule is the only one.
+-                let outcome = self.observe(post_batch_hash, target_block, None).await;
++                let outcome = self
++                    .observe(post_batch_hash, post_batch_nonce, target_block, None)
++                    .await;
+                 Ok(SentBundle { reply, outcome })
+             }
+         }
+@@ -470,6 +493,7 @@ impl Inner {
+     async fn observe(
+         &self,
+         tx_hash: TxHash,
++        nonce: u64,
+         target_block: u64,
+         pin_timestamp: Option<u64>,
+     ) -> SendOutcome {
+@@ -490,6 +514,7 @@ impl Inner {
+         // leaves one satisfiable height, so the block there decides it.
+         let start = tokio::time::Instant::now();
+         let target_provider = self.build_target_provider();
++        let mut pending_logged = false;
+         let mut slow_logged = false;
+         let mut settlement_read_warned: Option<tokio::time::Instant> = None;
+         loop {
+@@ -556,7 +581,29 @@ impl Inner {
+                         PinnedVerdict::Included => {}
+                         PinnedVerdict::Pending => match target_provider.get_block_number().await {
+                             Ok(head) if head > target_block => {
+-                                return dropped(tx_hash, target_block, DropReason::TargetPassed);
++                                if pin_timestamp.is_some()
++                                    || self
++                                        .unpinned_post_is_gone(&target_provider, tx_hash, nonce)
++                                        .await
++                                {
++                                    return dropped(
++                                        tx_hash,
++                                        target_block,
++                                        DropReason::TargetPassed,
++                                    );
++                                }
++                                if !pending_logged {
++                                    pending_logged = true;
++                                    event!(
++                                        name: "eez.submitter.observe.pending_past_target",
++                                        Level::WARN,
++                                        tx_hash = %tx_hash,
++                                        target_block,
++                                        head,
++                                        nonce,
++                                        "unpinned postBatch is past its target but still in the mempool; observing until it lands or its nonce moves on",
++                                    );
++                                }
+                             }
+                             Ok(_) => {}
+                             Err(err) => event!(
+@@ -595,6 +642,46 @@ impl Inner {
+         }
+     }
+ 
++    /// Whether an unpinned post past its target can no longer land. A failed
++    /// read is not a verdict, except a JSON-RPC error reply, which a retry
++    /// cannot change (an endpoint without the method), where the target alone
++    /// decides as for a bundle.
++    async fn unpinned_post_is_gone<P: Provider>(
++        &self,
++        provider: &P,
++        tx_hash: TxHash,
++        nonce: u64,
++    ) -> bool {
++        let poster = self.config.poster.address();
++        let (latest, pending) = tokio::join!(
++            provider.get_transaction_count(poster).latest(),
++            provider.get_transaction_count(poster).pending(),
++        );
++        let (latest, pending) = match (latest, pending) {
++            (Ok(latest), Ok(pending)) => (latest, pending),
++            (Err(err), _) | (_, Err(err)) => {
++                let reply = err.is_error_resp();
++                event!(
++                    name: "eez.submitter.observe.nonce_read_failed",
++                    Level::WARN,
++                    tx_hash = %tx_hash,
++                    error = %err,
++                    error_reply = reply,
++                    "poster nonce read failed during bundle observation",
++                );
++                return reply;
++            }
++        };
++        if unpinned_post_can_land(latest, pending, nonce) {
++            return false;
++        }
++        // A lagging backend can serve the nonce ahead of the receipt.
++        !matches!(
++            provider.get_transaction_receipt(tx_hash).await,
++            Ok(Some(_)) | Err(_)
++        )
++    }
++
+     /// How far L1 got with our batch, via the shared scan in [`crate::scan`] —
+     /// one reading of these logs, not a bespoke block scan.
+     async fn observe_settlement<P: Provider>(
+@@ -617,6 +704,15 @@ impl Inner {
+     }
+ }
+ 
++/// Nonce of the 2718-encoded postBatch (network form for a blob post).
++fn post_batch_nonce(raw: &[u8]) -> L1Result<u64> {
++    use alloy_consensus::Transaction as _;
++    use alloy_eips::eip2718::Decodable2718 as _;
++    alloy_consensus::TxEnvelope::decode_2718_exact(raw)
++        .map(|tx| tx.nonce())
++        .map_err(|e| L1Error::Submission(format!("send_bundle: decode postBatch envelope: {e}")))
++}
++
+ /// The relay's answer to one `eth_sendBundle` POST.
+ #[derive(Debug, PartialEq, Eq)]
+ enum PostReply {
+@@ -869,6 +965,25 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn an_unpinned_post_can_land_only_while_its_nonce_is_pending() {
++        // (latest nonce, pending nonce, our nonce, can land)
++        for (latest, pending, nonce, can_land) in [
++            (7, 8, 7, true),  // ours is pending
++            (7, 9, 7, true),  // ours and a later one are pending
++            (7, 7, 7, false), // not in the mempool: the relay dropped it
++            (8, 8, 7, false), // something was mined at our nonce
++            (8, 9, 7, false),
++            (6, 7, 7, false), // an earlier nonce is still pending, ours is not
++        ] {
++            assert_eq!(
++                super::unpinned_post_can_land(latest, pending, nonce),
++                can_land,
++                "latest {latest} pending {pending} nonce {nonce}"
++            );
++        }
++    }
++
+     #[test]
+     fn pinned_verdict_covers_every_arm() {
+         for (case, block, want) in [
+-- 
+2.51.0
+
