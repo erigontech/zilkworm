@@ -59,6 +59,30 @@ class EezPage(unittest.TestCase):
         notes = p[p.index("const NOTES = ["):p.index("NOTES.forEach")]
         self.assertEqual(re.findall(r'\["(\w+)", "', notes), ["reg", "fol", "srcs", "gloss"])
 
+    def test_explainer_follows_the_registry_step_with_six_points_in_order(self):
+        p = page()
+        self.assertLess(p.index('id="cGas"'), p.index('id="howH"'))  # right after The registry step
+        self.assertLess(p.index('id="howH"'), p.index('id="bH"'))
+        self.assertIn('<h2 id="howH">How Gnosis settles through EEZ</h2>', p)
+        how = p[p.index('<dl class="explain" id="how">'):p.index("</dl>", p.index('id="how"'))]
+        self.assertNotIn("<details", how)  # visible, not collapsed
+        self.assertEqual(re.findall(r"<dt>([^<]+)</dt>", how), ["The same proofs", "One batch per range", "2 of 2", "Placeholder data", "Follower check",
+                                                               "What this shows, and what it does not"])
+        for want in ("Nothing is proved again.", 'shown on <a href="/proofs">Proofs</a> are the ones forwarded to the EEZ <span data-x="registry">registry</span> on Sepolia',
+                     "Each range becomes one EEZ batch.", "from the range's anchor, the block just before it, to its last block",
+                     'one for <span data-x="zisk">ZisK</span> and one for <span data-x="airbender">Airbender</span>', 'the chain id is <span id="xChain">100</span>',
+                     "exactly this batch, this rollup and our poster. Both must accept.", "Blobs and call data are placeholders. The block data lives on Gnosis itself.",
+                     "The node gets its blocks from Lighthouse through the Engine API, newPayload.", "Execution is proved; data and consensus are still Gnosis's own.",
+                     'GnosisDAO approved in <span data-x="gip_153">GIP-153</span>', "No guest program change was needed."):
+            self.assertIn(want, how)
+        for bad in ("—", "https://", "leaf", "loop", "rollup 1"):
+            self.assertNotIn(bad, how)
+        self.assertIn('for (const e of document.querySelectorAll("#how span[data-x]")) if (url[e.dataset.x]) e.replaceWith(ext(url[e.dataset.x], e.textContent));', p)
+        with open(os.path.join(HERE, "ui.css")) as f:
+            css = f.read()
+        self.assertIn("dl.explain{display:grid;grid-template-columns:minmax(0,230px) minmax(0,1fr)", css)
+        self.assertIn("  dl.explain{grid-template-columns:minmax(0,1fr)}", css)  # one column on narrow screens
+
     def test_no_proving_story_repeated(self):
         p = page()
         figs = re.findall(r'<span class="cap">([^<]+)</span>', p[p.index('class="figs"'):p.index('class="charts')])

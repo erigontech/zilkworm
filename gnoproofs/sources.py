@@ -8,6 +8,7 @@ GUEST_TEXT = ("One Zilkworm guest program re-executes each block with its witnes
 GUEST_DIRS = (("ZisK guest source", "prover/guest_zisk"), ("Airbender guest source", "prover/guest_airbender"), ("rollup input", "rollup/guest"))
 ZISK_TEXT = "Block proofs are folded into one range proof, then wrapped in a pairing-based SNARK for L1."
 AIRBENDER_TEXT = "Batch proofs are joined inside the proof, then wrapped with a hash-based proof for L1: post-quantum safe."
+GIP_153 = "https://forum.gnosis.io/t/gip-153-should-gnosis-chain-transition-into-the-ethereum-economic-zone/12397"
 SHA = re.compile(r"^[0-9a-f]{7,64}$")
 
 
@@ -84,4 +85,4 @@ def build(cfg, deployed, cur, loop):
     eez = [_put({"name": e["name"]}, url=GH + e["repo"] if _s(e.get("repo")) else None, rev=_s(e.get("rev")),
                 rev_url=GH + e["repo"] + "/tree/" + e["rev"] if _s(e.get("repo")) and _s(e.get("rev")) else None)
            for e in pins.get("eez") or [] if isinstance(e, dict) and _s(e.get("name"))]
-    return {"repo": repo, "guest": guest, "zkvms": zkvms, "contracts": contracts, "eez": eez}
+    return {"repo": repo, "guest": guest, "zkvms": zkvms, "contracts": contracts, "eez": eez, "docs": {"gip_153": GIP_153}}

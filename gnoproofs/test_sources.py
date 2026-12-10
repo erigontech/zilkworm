@@ -50,7 +50,9 @@ class Sources(unittest.TestCase):
         self.assertEqual(d["contracts"], [{"label": "Range verifier (2 of 2)", "address": "0xaa", "url": CUR["url"]},
                                           {"label": "ZisK verifier adapter", "address": "0xbb", "url": "https://sepolia.etherscan.io/address/0xbb"}])
         self.assertEqual(d["eez"], [{"name": "eez-rollup0", "url": "https://github.com/e/r", "rev": "4c20a5bb", "rev_url": "https://github.com/e/r/tree/4c20a5bb"}])
-        u = list(urls(d))
+        self.assertEqual(d["docs"], {"gip_153": sources.GIP_153})
+        self.assertTrue(sources.GIP_153.startswith("https://forum.gnosis.io/t/gip-153-"))
+        u = list(urls(d)) + list(d["docs"].values())
         self.assertTrue(u and all(x.startswith("https://") for x in u))
 
     def test_commit_falls_back_to_pins_then_is_omitted(self):
@@ -66,7 +68,7 @@ class Sources(unittest.TestCase):
         d = sources.build({}, None, None, {})
         self.assertEqual((d["repo"], d["contracts"], d["eez"]), ({}, [], []))
         self.assertEqual([sorted(z) for z in d["zkvms"]], [["name", "pq", "text"], ["name", "pq", "text"]])
-        self.assertEqual(sorted(d), ["contracts", "eez", "guest", "repo", "zkvms"])
+        self.assertEqual(sorted(d), ["contracts", "docs", "eez", "guest", "repo", "zkvms"])
 
     def test_contract_falls_back_to_loop_status(self):
         loop = {"rangeVerifier": "0xcc", "publicSettle": {"contractUrl": "https://s/0xcc"}}
@@ -100,7 +102,7 @@ class Sources(unittest.TestCase):
             d = json.loads(json.dumps(server.scrub(api.sources({}))))
             self.assertEqual(d["repo"]["commit"], FULL)
             self.assertEqual(d["contracts"][0]["address"], "0xdd")
-            self.assertEqual(sorted(d), ["contracts", "eez", "guest", "repo", "zkvms"])
+            self.assertEqual(sorted(d), ["contracts", "docs", "eez", "guest", "repo", "zkvms"])
 
 
 if __name__ == "__main__":

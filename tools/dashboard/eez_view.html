@@ -37,6 +37,18 @@
     </div>
   </section>
 
+  <section class="sec" aria-labelledby="howH">
+    <div class="sech"><h2 id="howH">How Gnosis settles through EEZ</h2></div>
+    <dl class="explain" id="how">
+      <dt>The same proofs</dt><dd>Nothing is proved again. The ZisK and Airbender proofs shown on <a href="/proofs">Proofs</a> are the ones forwarded to the EEZ <span data-x="registry">registry</span> on Sepolia.</dd>
+      <dt>One batch per range</dt><dd>Each range becomes one EEZ batch. It moves Gnosis's root in the registry from the range's anchor, the block just before it, to its last block.</dd>
+      <dt>2 of 2</dt><dd>Two small proof system contracts, one for <span data-x="zisk">ZisK</span> and one for <span data-x="airbender">Airbender</span>, each accept a batch only if the proof verifies, the chain id is <span id="xChain">100</span>, and the proof matches exactly this batch, this rollup and our poster. Both must accept.</dd>
+      <dt>Placeholder data</dt><dd>Blobs and call data are placeholders. The block data lives on Gnosis itself.</dd>
+      <dt>Follower check</dt><dd>It compares the root the registry now holds with the same block as our node executed it. The node gets its blocks from Lighthouse through the Engine API, newPayload.</dd>
+      <dt>What this shows, and what it does not</dt><dd>Execution is proved; data and consensus are still Gnosis's own. The demo proves today's Gnosis blocks as the rollup GnosisDAO approved in <span data-x="gip_153">GIP-153</span>. No guest program change was needed.</dd>
+    </dl>
+  </section>
+
   <section class="sec" aria-labelledby="bH">
     <div class="sech"><h2 id="bH">Accepted ranges</h2><span class="sub">newest first; a line opens to its registry facts</span></div>
     <p class="ctx under">The Gnosis ranges of <a href="/proofs">Proofs</a>, with the same block numbers and the same ZisK and Airbender proofs, forwarded to the registry; nothing is proved again.</p>
@@ -263,6 +275,14 @@ const LEGEND = [["Range", "10 consecutive Gnosis blocks, numbered as on Gnosis a
   ["Registry", "The EEZ contract on Sepolia that registers Gnosis with a rollup ID and a state root"], ["Root before, after", "The Gnosis state root the registry held before and after the range"],
   ["Anchor", "A registry entry that sets the starting root without a proof"], ["Gas per batch", "Gas used by the whole registry transaction"]];
 clear($("glossBody")).append(dl(LEGEND));
+// the explainer's links: contracts from the registry feed, the GIP from the tracker
+const addrUrl = a => a && G && /\/tx\/<hash>$/.test(G.explorer_tx || "") ? G.explorer_tx.replace(/\/tx\/<hash>$/, "/address/" + a) : null;
+function explainLinks(){
+  const ps = Object.fromEntries((feedOk() ? G.proof_systems || [] : []).map(x => [String(x.name).toLowerCase(), x.address]));
+  const url = {registry:addrUrl(feedOk() && G.registry), zisk:addrUrl(ps.zisk), airbender:addrUrl(ps.airbender), gip_153:((srcLast || {}).docs || {}).gip_153};
+  for (const e of document.querySelectorAll("#how span[data-x]")) if (url[e.dataset.x]) e.replaceWith(ext(url[e.dataset.x], e.textContent));
+  if (PR && PR.chain_id != null) $("xChain").textContent = String(PR.chain_id);
+}
 async function sourcesPanel(){ const d = await UI.sources(); if (d === srcLast) return; srcLast = d; UI.refs($("srcsBody"), d, {eez:true}); }
 
 // ---------- polling
@@ -278,7 +298,7 @@ async function tick(){
     if (lastOk){ $("err").textContent = `Dashboard not reachable: ${lastErr}. Showing data from ${new Date(lastOk).toISOString().slice(11, 19)} UTC.`; $("err").classList.remove("hidden"); }
   }
   render();
-  UI.updated(lastOk, 10, lastErr); sourcesPanel();
+  UI.updated(lastOk, 10, lastErr); sourcesPanel().then(explainLinks);
 }
 UI.onTheme(() => charts());
 tick(); setInterval(tick, 10000); pollFlight();
