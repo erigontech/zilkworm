@@ -284,6 +284,9 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
 
 #ifdef HOST_EXEC
     const auto t_walk0 = std::chrono::steady_clock::now();
+    // --log-detail: the storage folds' split over s_walk + s_fin (StorMeter), the deferred workers' summed in finish_folds.
+    ::zilkworm::StorMeter::Scope stor_meter_scope{stor_meter_};
+    uint32_t stor_inline{0};  //!< storage tries folded here in the walk (not deferred)
 #endif
     while (it_existing_hashes != end_it_existing || it_created_hashes != end_created_hashes) {
         // Blob and created addr sets should be disjoint.
@@ -567,6 +570,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
             // account's namespace. It resolved via the hash-keyed fallback, so
             // roots stayed correct and only the path_hash_bad counter showed it.
             storage_trie.set_owner(std::bit_cast<bytes32>(keccak_bytes(addr.bytes)));
+            ++stor_inline;  // the storage fold runs here, in the walk
 #endif
             storage_trie.reset(storage_root);
             const bytes32 walked = storage_trie.calc_root_from_updates(
@@ -659,6 +663,22 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
     const auto t_fin0 = std::chrono::steady_clock::now();
     finish_folds();
     const auto t_fin1 = std::chrono::steady_clock::now();
+    {
+        // The storage folds' split: this thread's, then the deferred workers'.
+        const auto m = stor_meter_scope.stop();
+        auto us = [](uint64_t ns) { return static_cast<uint32_t>(ns / 1000); };
+        out.us.stor_hash = us(m.hash_ns);
+        out.us.stor_walk = us(m.walk_ns);
+        out.us.stor_nodes = static_cast<uint32_t>(m.nodes);
+        out.us.stor_db_reads = static_cast<uint32_t>(m.db_reads);
+        const auto& wm = out.folds.stor_meter;
+        out.us.stor_hash += us(wm.hash_ns);
+        out.us.stor_walk += us(wm.walk_ns);
+        out.us.stor_nodes += static_cast<uint32_t>(wm.nodes);
+        out.us.stor_db_reads += static_cast<uint32_t>(wm.db_reads);
+        out.us.stor_accounts = stor_inline + (out.folds.tasks - out.folds.early);
+        out.us.stor_early = out.folds.early;
+    }
     if (folds_failed) [[unlikely]] {
         // A deferred fold's walk failed, as the serial walk above rejects at once.
         sys_println("ERROR: storage trie walk failed");

@@ -371,6 +371,7 @@ bytes32 GridMPT<DeletionEnabled, StateT>::calc_root_impl(It updates_it, const It
                         }
 #ifdef HOST_EXEC
                         const AcctMeter::Unfold unfold_meter;  // the read's bytes into a grid line
+                        const StorMeter::Unfold stor_unfold_meter;
 #endif
                         if (!unfold_node_from_rlp(rlp, grid_line.ext.path[m - 1], depth_)) [[unlikely]] {
                             // Counted with the missing refs (the walk has no node to go on with), but the row is there.
@@ -617,6 +618,7 @@ bytes32 GridMPT<DeletionEnabled, StateT>::calc_root_impl(It updates_it, const It
         }
 #ifdef HOST_EXEC
         const AcctMeter::Hash hash_meter;  // the root's encoding and its keccak
+        const StorMeter::Hash stor_hash_meter;
 #endif
         const auto encoded = encode_line(grid_[0]);
         const bytes32 root = keccak_bytes(encoded);
@@ -640,6 +642,7 @@ bytes32 GridMPT<DeletionEnabled, StateT>::calc_root_impl(It updates_it, const It
         grid_[0].kind == kBranch ? take_resume_encoded(grid_[0].branch, 0) : kprefix::Resume{nullptr, 0};
 #ifdef HOST_EXEC
     const AcctMeter::Hash hash_meter;  // the root's encoding and its keccak
+    const StorMeter::Hash stor_hash_meter;
 #endif
     auto encoded = encode_line(grid_[0]);
     if (r.blocks != 0) {
@@ -705,6 +708,7 @@ void GridMPT<DeletionEnabled, StateT>::init_from_root(bytes32 previous_root_hash
         }
 #ifdef HOST_EXEC
         const AcctMeter::Unfold unfold_meter;  // the read's bytes into a grid line
+        const StorMeter::Unfold stor_unfold_meter;
 #endif
         root_unfolded_ = unfold_node_from_rlp(*rlp, 0, 0);
         if (!root_unfolded_) [[unlikely]] {

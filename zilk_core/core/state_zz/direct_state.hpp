@@ -1064,6 +1064,7 @@ DirectState::find_node_at(const evmc::bytes32& owner, std::span<const uint8_t> p
                           const evmc::bytes32& node_hash) const noexcept {
 #ifdef HOST_EXEC
     const AcctMeter::Walk walk_meter;
+    const StorMeter::Walk stor_walk_meter;
 #endif
     // A witness node goes through the guest's lookup, which uses a node only once its keccak matched the hash it
     // was asked for (find_node_rlp_impl): a position read must not be a way around that check.
