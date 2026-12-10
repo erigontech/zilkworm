@@ -110,6 +110,7 @@ async function pollFlight(){
     if (!d.source || !d.source.ok) throw new Error("tracker");
     F = d; fOk = Date.now(); wait = d.poll_s || wait; flight();
     if (D && mergeFlight(D.items)) paint();
+    if (D && heroFlight(D)) tiles();
   } catch (e) { flight(); }
   setTimeout(pollFlight, wait * 1000);
 }
@@ -120,6 +121,15 @@ function flight(){
   UI.flights($("flight"), R.items || [], {skew, colors:{ZisK:"z", Airbender:"a"}, title:i => `Range ${range(i.first, i.last)}`,
     state:i => i.error ? `failed: ${i.error}` : FST[i.state] || i.state, sub:"from the range prover's events",
     stale:age > 6 ? `data ${dur(age)} old` : null});
+}
+// settled and proved through never trail the in-flight facts
+function heroFlight(d){
+  const its = ((F && F.ranges) || {}).items || [], top = xs => xs.length ? Math.max(...xs.map(i => i.last)) : null;
+  const s = top(its.filter(i => i.state === "settled")), p = top(its.filter(i => i.legs.zisk && i.legs.airbender));
+  let changed = false;
+  if (s != null && s > (d.settled_through ?? -1)){ d.settled_through = s; changed = true; }
+  if (p != null && p > (d.proved_through ?? -1)){ d.proved_through = p; changed = true; }
+  return changed;
 }
 // table rows take the same in-flight facts, so a row and its stepper agree
 function mergeFlight(rows){
@@ -541,7 +551,7 @@ async function tick(){
     if (!r.ok) throw new Error(r.status);
     const d = await r.json(); UI.chrome(d);
     if (!d.source || !d.source.ok) throw new Error("tracker");
-    fold(d); mergeFlight(d.items); D = d; lastOk = Date.now(); lastErr = null;
+    fold(d); mergeFlight(d.items); heroFlight(d); D = d; lastOk = Date.now(); lastErr = null;
     if (d.series){ SER = d.series; COST = d.cost; serAt = Date.now(); }
     if (!older.length) nextBefore = d.next_before;
     tiles(); pill(); incidents(); paint(); UI.updated(lastOk, 5, null);
