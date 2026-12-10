@@ -8,6 +8,7 @@
 #elif defined(AIRBENDER)
 #include <airbender_csr.hpp>
 #else
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -76,17 +77,21 @@ inline bool debug_json(std::string_view msg) {
 
 //! --debug-log: callers append to an in-memory queue; one writer thread owns the file (append, one rollover to
 //! <path>.1 at the cap). A block thread never takes the stdout lock or makes a syscall for a debug line.
+//! A crash loses at most the lines queued in the last kPeriod plus the batch being written.
 struct DebugLog {
     static constexpr size_t kQueueCap = 16u << 20;  // bytes; beyond it lines are counted and dropped
-    static constexpr auto kPeriod = std::chrono::milliseconds{100};
-    std::mutex mu;  // q, dropped, stop
+    static constexpr auto kPeriod = std::chrono::milliseconds{10};
+    std::mutex mu;  // q, dropped, stop; with no writer thread (sync) also the file
     std::condition_variable cv;
     std::string q;
     uint64_t dropped{0};
     bool stop{false};
+    bool sync{false};  // the writer thread did not start: callers write under mu
+    size_t qcap{kQueueCap};
     std::atomic<bool> on{false};
+    std::atomic<uint64_t> lost{0};  // lines lost to a failed rollover reopen
     std::thread writer;
-    // writer thread only (open/close run while it is not)
+    // the writer thread only (open/close run while it is not)
     std::FILE* f{nullptr};
     std::string path;
     uint64_t bytes{0}, cap{0};
@@ -96,43 +101,54 @@ struct DebugLog {
         std::fwrite(b.data(), 1, b.size(), f);
         bytes += b.size();
     }
-    void roll() {
+    //! False when <path> cannot be reopened: the file is off from here on.
+    bool roll() {
         std::fclose(f);
         const std::string old = path + ".1";
         std::remove(old.c_str());
         std::rename(path.c_str(), old.c_str());
         f = std::fopen(path.c_str(), "ab");
         bytes = 0;
-        if (f == nullptr) on.store(false, std::memory_order_relaxed);
+        if (f != nullptr) return true;
+        on.store(false, std::memory_order_relaxed);
+        return false;
     }
     //! Whole lines; rolls over before the line that would pass the cap (a non-empty file only).
     void write_lines(std::string_view b) {
+        if (f == nullptr || b.empty()) return;
         size_t start = 0, i = 0;
-        while (i < b.size() && f != nullptr) {
+        while (i < b.size()) {
             size_t e = b.find('\n', i);
             e = e == std::string_view::npos ? b.size() : e + 1;
             const uint64_t run = i - start;
             if (bytes + run != 0 && bytes + run + (e - i) > cap) {
                 put(b.substr(start, run));
-                roll();
+                if (!roll()) {
+                    const auto rest = b.substr(i);
+                    const uint64_t n = static_cast<uint64_t>(std::count(rest.begin(), rest.end(), '\n'));
+                    lost.fetch_add(n, std::memory_order_relaxed);
+                    std::fprintf(stderr, "warning: --debug-log: cannot reopen %s after rollover; %llu lines lost, file off\n",
+                                 path.c_str(), static_cast<unsigned long long>(n));
+                    return;
+                }
                 start = i;
             }
             i = e;
         }
         put(b.substr(start));
-        if (f != nullptr) std::fflush(f);
+        std::fflush(f);
     }
     void run() {
         std::string batch;
         std::unique_lock<std::mutex> lk{mu};
         for (;;) {
-            cv.wait_for(lk, kPeriod, [&] { return stop || q.size() >= (kQueueCap >> 2); });
+            cv.wait_for(lk, kPeriod, [&] { return stop; });
             batch.clear();
             batch.swap(q);
-            const uint64_t lost = std::exchange(dropped, 0);
+            const uint64_t n_drop = std::exchange(dropped, 0);
             const bool last = stop;
             lk.unlock();
-            if (lost != 0) batch += "{\"debug_log\":\"queue_full\",\"lines\":" + std::to_string(lost) + "}\n";
+            if (n_drop != 0) batch += "{\"debug_log\":\"queue_full\",\"lines\":" + std::to_string(n_drop) + "}\n";
             write_lines(batch);
             lk.lock();
             if (last && q.empty()) return;
@@ -144,21 +160,25 @@ inline DebugLog& dlog() {
     return *d;
 }
 inline bool debug_log_on() { return dlog().on.load(std::memory_order_relaxed); }
+inline uint64_t debug_log_lost() { return dlog().lost.load(std::memory_order_relaxed); }
 inline void debug_log_close() {
     auto& d = dlog();
     std::lock_guard<std::mutex> g{stdout_mu()};  // serializes open/close
-    if (!d.writer.joinable()) return;
     d.on.store(false, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lk{d.mu};
         d.stop = true;
     }
-    d.cv.notify_one();
-    d.writer.join();  // drains the queue
+    if (d.writer.joinable()) {
+        d.cv.notify_one();
+        d.writer.join();  // drains the queue
+    }
     if (d.f != nullptr) std::fclose(d.f);
     d.f = nullptr;
+    d.sync = false;
 }
-inline bool debug_log_open(const std::string& path, uint64_t cap) {
+//! `queue_cap`: queued bytes beyond which a line is dropped (counted, then one queue_full line in the file).
+inline bool debug_log_open(const std::string& path, uint64_t cap, size_t queue_cap = DebugLog::kQueueCap) {
     debug_log_close();
     auto& d = dlog();
     std::lock_guard<std::mutex> g{stdout_mu()};
@@ -169,25 +189,43 @@ inline bool debug_log_open(const std::string& path, uint64_t cap) {
     d.f = f;
     d.bytes = static_cast<uint64_t>(std::ftell(f));
     d.cap = cap;
+    d.qcap = queue_cap;
+    d.lost.store(0, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lk{d.mu};
         d.q.clear();
         d.dropped = 0;
         d.stop = false;
+        d.sync = false;
     }
+#if __cpp_exceptions
+    try {
+        d.writer = std::thread{[&d] { d.run(); }};
+    } catch (...) {
+        std::fprintf(stderr, "warning: --debug-log: no writer thread; lines are written by the caller\n");
+        d.sync = true;
+    }
+#else
     d.writer = std::thread{[&d] { d.run(); }};
+#endif
     static const bool at_exit = [] { return std::atexit([] { debug_log_close(); }) == 0; }();  // exit drains the queue
     (void)at_exit;
     d.on.store(true, std::memory_order_relaxed);
     return true;
 }
-//! Queued for the writer thread; the file shows it within kPeriod.
+//! Queued for the writer thread (the file shows it within kPeriod); O(1) under mu, never waits on the disk.
 inline void debug_log_write(std::string_view msg) {
     auto& d = dlog();
     if (!d.on.load(std::memory_order_relaxed)) return;
     std::lock_guard<std::mutex> lk{d.mu};
     if (d.stop) return;
-    if (d.q.size() + msg.size() + 1 > DebugLog::kQueueCap) {
+    if (d.sync) {
+        std::string s{msg};
+        s.push_back('\n');
+        d.write_lines(s);
+        return;
+    }
+    if (d.q.size() + msg.size() + 1 > d.qcap) {
         ++d.dropped;
         return;
     }
