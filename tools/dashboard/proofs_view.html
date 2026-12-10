@@ -123,7 +123,7 @@ function flight(){
   if (!F) return;
   const R = F.ranges || {}, skew = F.now - fOk / 1000, gone = (Date.now() - fOk) / 1000;
   const age = R.status_at ? F.now - R.status_at + gone : gone;
-  UI.panels3($("flight"), R.panels, {skew, span:range, live:age <= 6, settleMore:h("p", {class:"ex more"}, viaEez() ? "Settled means accepted by the " : "Settled ranges are then forwarded to the ", h("a", {href:"/eez"}, "EEZ registry"), "."), sub:"each part shows the range it is working on now",
+  UI.panels3($("flight"), R.panels, {skew, span:range, live:age <= 6, settleMore:h("p", {class:"ex more"}, h("span", null, viaEez() ? "Settled means accepted by the " : "Settled ranges are then forwarded to the ", h("a", {href:"/eez"}, "EEZ registry"), ".")), sub:"each part shows the range it is working on now",
     stale:age > 6 ? `data ${dur(age)} old` : null});
 }
 // settled and proved through never trail the in-flight facts
@@ -176,7 +176,7 @@ function windowTiles(){
   if (!t) return;
   clear($("tTwo")).append(int(t.two), h("small", null, `of ${int(t.ranges)}`));
   const miss = t.ranges - t.two;
-  feet($("tTwoF"), !t.ranges ? ["no range finished yet"] : !miss ? ["every range settled with both proofs"] : [t.confirming ? `${int(t.confirming)} confirming` : null, "ranges with both proofs; the others are under Incidents"]);
+  feet($("tTwoF"), !t.ranges ? ["no range finished yet"] : !miss ? ["every range had both proofs"] : [t.confirming ? `${int(t.confirming)} confirming` : null, "ranges; the others are under Incidents"]);
   if (t.blocks){ clear($("tCov")).append(fmt(100 * t.settled_blocks / t.blocks, t.settled_blocks === t.blocks ? 0 : 1), h("small", null, "%")); feet($("tCovF"), [`${int(t.settled_blocks)} of ${int(t.blocks)} blocks`]); }
   else { $("tCov").textContent = "–"; $("tCovF").textContent = " "; }
   if (t.gas_p50 != null){ clear($("tGas")).append(fmt(t.gas_p50/1e6, 2), h("small", null, "M gas")); $("tGasF").textContent = `median, ${WLBL[W]}`; $("tGasF").title = "Median, by nearest rank."; }
@@ -381,7 +381,7 @@ function codeRows(v, names){
   const on = v.onchain || {}, ex = v.expected || {}, diffs = new Set(on.diffs || []), legs = on.legs || [];
   const same = (a, b) => b == null ? null : a != null && String(a).toLowerCase() === String(b).toLowerCase();
   const row = (what, a, b, key) => ({what, a, b, ok:diffs.has(key) ? false : a == null ? null : same(a, b)});
-  const rows = [row("Settlement contract", on.multi_code, ex.multi_code, "multi_code")];
+  const rows = [row("Range verifier", on.multi_code, ex.multi_code, "multi_code")];
   names.forEach((n, i) => { const l = legs[i] || {}, want = ex[n] || {}, nm = (SYS[n] || [n])[0];
     rows.push(row(`${nm} verifier`, l.verifier_code, want.verifier_code, `${n} verifier_code`), row(`${nm} inner verifier` + (want.inner ? ` (${want.inner})` : ""), l.inner_code, want.inner_code, `${n} inner_code`));
     if (diffs.has(`${n} inner`)) rows[rows.length - 1].ok = false; });

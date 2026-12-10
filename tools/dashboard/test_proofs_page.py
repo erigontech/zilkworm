@@ -137,7 +137,8 @@ class SettledColumn(unittest.TestCase):
         self.assertIn('const viaEez = () => !!(D && D.settlement_source && D.settlement_source.source === "eez");', src)
         self.assertIn('const fill = t => t.replace("{where}", viaEez() ? "the EEZ registry on Sepolia" : "the settlement contract on Sepolia");', src)
         for want in ('["settled", "Accepted by {where}."]', '["Settled", "Accepted by {where}."]',
-                     'viaEez() ? "Settled means accepted by the " : "Settled ranges are then forwarded to the "'):
+                     'viaEez() ? "Settled means accepted by the " : "Settled ranges are then forwarded to the "',
+                     '["every range had both proofs"]'):
             self.assertIn(want, src)
         self.assertIn("so = settleOf(r)", ui_src())
         self.assertIn("mark(so.kind, so.text, so.extra)", ui_src())
@@ -251,7 +252,7 @@ class VerifyCode(unittest.TestCase):
         out = run_js(page(), ["function codeLink", "function codeRows"], "[codeRows(V, V.expected.legs), codeLink(V), codeLink({derive_code:'x'})]",
                      prelude='const SYS = {zisk:["ZisK"], airbender:["Airbender"]}; const V = %s;\n' % json.dumps(v))
         rows, link, none = out
-        self.assertEqual([(r["what"], r["ok"]) for r in rows], [("Settlement contract", True), ("ZisK verifier", True), ("ZisK inner verifier (zisk())", False),
+        self.assertEqual([(r["what"], r["ok"]) for r in rows], [("Range verifier", True), ("ZisK verifier", True), ("ZisK inner verifier (zisk())", False),
                                                                ("Airbender verifier", True), ("Airbender inner verifier", False)])
         self.assertEqual((link, none), ("https://h/blob/b/gnoproofs/README.md#code-hashes", None))
         self.assertIn("codeTable(v, names)", page())
