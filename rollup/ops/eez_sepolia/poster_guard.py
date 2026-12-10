@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+# Copyright 2026 The Zilkworm Authors
+# SPDX-License-Identifier: Apache-2.0
+"""JSON-RPC forwarder in front of the L1 RPC for the composer's poster. eth_sendRawTransaction and eth_sendBundle
+are checked before they are relayed (bundles are relayed as ordered raw transactions); everything else passes through.
+Checks: chain id, sender, fee cap, cost per tx, balance floor, pause file. Skips and stops go to the events file.
+usage: poster_guard.py --listen-port N --upstream-file F --poster ADDRESS --events FILE [options]"""
+import argparse
+import hashlib
+import json
+import logging.handlers
+import os
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ethlite  # noqa: E402
+
+ALLOWED_CHAINS = (11155111, 7331, 31337)
+GWEI, ETH = 10 ** 9, 10 ** 18
+DEFAULTS = {"max_fee_wei": GWEI // 20, "max_tx_cost_wei": ETH // 20, "min_balance_wei": 5 * ETH // 1000}
+BLOB_GAS = 131072
+SEPOLIA_GENESIS = 1655733600
+BACKOFF = (1, 2, 4, 8)
+
+
+class Refuse(Exception):
+    def __init__(self, kind, reason, **extra):
+        super().__init__(reason)
+        self.kind, self.reason, self.extra = kind, reason, extra
+
+
+def _int(b):
+    return int.from_bytes(b, "big")
+
+
+def decode_tx(raw):
+    """Fields of a signed tx (legacy, types 1 to 4, blob wrapper)."""
+    if not raw:
+        raise ValueError("empty tx")
+    t = raw[0]
+    if t >= 0xC0:
+        f = ethlite.rlp_decode(raw)
+        if len(f) != 9:
+            raise ValueError("bad legacy tx")
+        v = _int(f[6])
+        chain = (v - 35) // 2 if v >= 35 else None
+        pre = f[:6] + ([chain, 0, 0] if chain is not None else [])
+        digest = ethlite.keccak256(ethlite.rlp_encode(pre))
+        rec = (v - 35) % 2 if v >= 35 else v - 27
+        return dict(chain_id=chain, max_fee=_int(f[1]), gas=_int(f[2]), value=_int(f[4]), blobs=0, max_blob_fee=0,
+                    sender=ethlite.ecrecover(digest, _int(f[7]), _int(f[8]), rec))
+    if t not in (1, 2, 3, 4):
+        raise ValueError("unsupported tx type")
+    f = ethlite.rlp_decode(raw[1:])
+    body = f[0] if f and isinstance(f[0], list) else f
+    if not isinstance(body, list) or len(body) < 11:
+        raise ValueError("bad tx body")
+    digest = ethlite.keccak256(bytes([t]) + ethlite.rlp_encode(body[:-3]))
+    sender = ethlite.ecrecover(digest, _int(body[-2]), _int(body[-1]), _int(body[-3]))
+    if t == 1:
+        fee, gas, value, blobs, bfee = _int(body[2]), _int(body[3]), _int(body[5]), 0, 0
+    else:
+        fee, gas, value, blobs, bfee = _int(body[3]), _int(body[4]), _int(body[6]), 0, 0
+        if t == 3:
+            bfee, blobs = _int(body[9]), len(body[10])
+    return dict(chain_id=_int(body[0]), max_fee=fee, gas=gas, value=value, blobs=blobs, max_blob_fee=bfee, sender=sender)
+
+
+class Guard:
+    def __init__(self, upstream, poster, chain_id, events, max_fee_wei, max_tx_cost_wei, min_balance_wei,
+                 pause_file="", backoff=BACKOFF, clock=time.time):
+        if chain_id not in ALLOWED_CHAINS:
+            raise ValueError("chain id %d not allowed" % chain_id)
+        self.upstream, self.poster, self.chain_id = upstream, poster.lower(), chain_id
+        self.max_fee, self.max_cost, self.floor = max_fee_wei, max_tx_cost_wei, min_balance_wei
+        self.pause_file, self.backoff, self.clock = pause_file, backoff, clock
+        self.stopped = False
+        self.lock = threading.Lock()
+        self.log = logging.getLogger("guard-events-%d" % id(self))
+        self.log.setLevel(logging.INFO)
+        self.log.propagate = False
+        h = logging.handlers.RotatingFileHandler(events, maxBytes=2_000_000, backupCount=5)
+        h.setFormatter(logging.Formatter("%(message)s"))
+        self.log.addHandler(h)
+
+    def event(self, kind, **kw):
+        t = self.clock()
+        rec = {"t": int(t), "slot": int((t - SEPOLIA_GENESIS) // 12), "event": kind}
+        rec.update(kw)
+        self.log.info(json.dumps(rec, sort_keys=True))
+
+    def rpc(self, method, params):
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+        last = None
+        for wait in (0,) + tuple(self.backoff):
+            time.sleep(wait)
+            try:
+                req = urllib.request.Request(self.upstream(), body, {"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    return json.load(r)
+            except urllib.error.HTTPError as ex:
+                last = "HTTP %d" % ex.code
+                if ex.code < 500 and ex.code != 429:
+                    break
+            except (urllib.error.URLError, OSError, ValueError) as ex:
+                last = str(ex)
+        return {"jsonrpc": "2.0", "id": 1, "error": {"code": -32603, "message": "upstream: %s" % last}}
+
+    def result(self, method, params):
+        r = self.rpc(method, params)
+        if "error" in r:
+            raise RuntimeError(r["error"].get("message"))
+        return r["result"]
+
+    def check_chain(self):
+        cid = int(self.result("eth_chainId", []), 16)
+        if cid != self.chain_id:
+            raise ValueError("upstream chain id %d, expected %d" % (cid, self.chain_id))
+
+    def check_txs(self, raws):
+        """Raises Refuse for the first violated limit; records skip or stop events."""
+        if self.pause_file and os.path.exists(self.pause_file):
+            raise Refuse("skip", "paused")
+        try:
+            bal = int(self.result("eth_getBalance", [self.poster, "latest"]), 16)
+            base = int(self.result("eth_getBlockByNumber", ["latest", False])["baseFeePerGas"], 16)
+        except (RuntimeError, KeyError, TypeError, ValueError) as ex:
+            raise Refuse("skip", "upstream unavailable: %s" % ex)
+        with self.lock:
+            if bal < self.floor:
+                if not self.stopped:
+                    self.event("stop", reason="balance below floor", balanceWei=bal, floorWei=self.floor)
+                self.stopped = True
+                raise Refuse("stop", "balance %d wei below the floor %d wei" % (bal, self.floor))
+            if self.stopped:
+                self.stopped = False
+                self.event("resume", balanceWei=bal)
+        if base > self.max_fee:
+            raise Refuse("skip", "base fee %d wei above the cap %d wei" % (base, self.max_fee), baseFeeWei=base)
+        for raw in raws:
+            try:
+                tx = decode_tx(bytes.fromhex(raw[2:] if raw.startswith("0x") else raw))
+            except (ValueError, IndexError, TypeError) as ex:
+                raise Refuse("refuse", "undecodable tx: %s" % ex)
+            if tx["chain_id"] is not None and tx["chain_id"] != self.chain_id:
+                raise Refuse("refuse", "tx chain id %s is not %d" % (tx["chain_id"], self.chain_id))
+            if tx["sender"] != self.poster:
+                raise Refuse("refuse", "tx sender %s is not the poster" % tx["sender"])
+            cost = tx["gas"] * tx["max_fee"] + tx["blobs"] * BLOB_GAS * tx["max_blob_fee"] + tx["value"]
+            if tx["max_fee"] > self.max_fee:
+                raise Refuse("skip", "max fee %d wei above the cap %d wei" % (tx["max_fee"], self.max_fee),
+                             maxFeeWei=tx["max_fee"])
+            if cost > self.max_cost:
+                raise Refuse("skip", "tx cost %d wei above %d wei" % (cost, self.max_cost), costWei=cost)
+
+    def handle(self, req):
+        m, params = req.get("method"), req.get("params") or []
+        rid = req.get("id")
+        if m == "eth_sendRawTransaction" and params:
+            raws = [params[0]]
+        elif m == "eth_sendBundle" and params and isinstance(params[0], dict):
+            raws = list(params[0].get("txs") or [])
+        else:
+            return self.rpc(m, params) | {"id": rid}
+        try:
+            self.check_txs(raws)
+        except Refuse as ex:
+            if ex.kind != "stop":
+                self.event(ex.kind, reason=ex.reason, method=m, **ex.extra)
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "poster_guard: %s" % ex.reason}}
+        sent = []
+        for raw in raws:
+            r = self.rpc("eth_sendRawTransaction", [raw])
+            if "error" in r and "already known" not in str(r["error"].get("message", "")).lower():
+                self.event("error", reason=str(r["error"].get("message"))[:200], method=m)
+                return {"jsonrpc": "2.0", "id": rid, "error": r["error"]}
+            sent.append(r.get("result"))
+        self.event("sent", method=m, n=len(raws), hashes=sent)
+        if m == "eth_sendRawTransaction":
+            return {"jsonrpc": "2.0", "id": rid, "result": sent[0]}
+        return {"jsonrpc": "2.0", "id": rid, "result": {"bundleHash": "0x" + hashlib.sha256("".join(raws).encode()).hexdigest()}}
+
+
+def make_server(guard, ip, port):
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            try:
+                req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                out = guard.handle(req) if isinstance(req, dict) else {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "batch not supported"}}
+            except ValueError:
+                out = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
+            b = json.dumps(out).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+    return ThreadingHTTPServer((ip, port), H)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--listen-ip", default="127.0.0.1")
+    p.add_argument("--listen-port", type=int, required=True)
+    p.add_argument("--upstream-file", required=True, help="file holding the real RPC URL, re-read per request")
+    p.add_argument("--poster", required=True, help="EEZ key address")
+    p.add_argument("--chain-id", type=int, default=11155111)
+    p.add_argument("--events", required=True)
+    p.add_argument("--pause-file", default="")
+    p.add_argument("--max-fee-wei", type=int, default=DEFAULTS["max_fee_wei"])
+    p.add_argument("--max-tx-cost-wei", type=int, default=DEFAULTS["max_tx_cost_wei"])
+    p.add_argument("--min-balance-wei", type=int, default=DEFAULTS["min_balance_wei"])
+    a = p.parse_args(argv)
+    # Limits may be tightened by flags, never loosened past the defaults.
+    a.max_fee_wei = min(a.max_fee_wei, DEFAULTS["max_fee_wei"])
+    a.max_tx_cost_wei = min(a.max_tx_cost_wei, DEFAULTS["max_tx_cost_wei"])
+    a.min_balance_wei = max(a.min_balance_wei, DEFAULTS["min_balance_wei"])
+    g = Guard(lambda: open(a.upstream_file).read().strip(), a.poster, a.chain_id, a.events, a.max_fee_wei,
+              a.max_tx_cost_wei, a.min_balance_wei, a.pause_file)
+    g.check_chain()
+    make_server(g, a.listen_ip, a.listen_port).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

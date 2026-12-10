@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+# Copyright 2026 The Zilkworm Authors
+# SPDX-License-Identifier: Apache-2.0
+"""EEZ Sepolia ops: keygen, fund guards, forge launcher, poster guard, script syntax."""
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent.parent / "live"))
+import ethlite  # noqa: E402
+import fund  # noqa: E402
+import keygen  # noqa: E402
+import poster_guard as pg  # noqa: E402
+import settle_signer as ss  # noqa: E402
+
+GWEI, ETH = 10 ** 9, 10 ** 18
+KEY = 0x1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF
+ADDR = ethlite.address_of_secret(KEY)
+
+
+def signed(t, secret=KEY, chain=11155111, fee=GWEI // 100, gas=100000, value=0, blobs=0, bfee=1, wrap=False, prio=0):
+    to = bytes(20)
+    if t == 0:
+        pre = [1, fee, gas, to, value, b""]
+        d = ethlite.keccak256(ethlite.rlp_encode(pre + [chain, 0, 0]))
+        r, s, rec = ethlite.sign_digest(secret, d, 12345)
+        return "0x" + ethlite.rlp_encode(pre + [chain * 2 + 35 + rec, r, s]).hex()
+    if t == 2:
+        body = [chain, 1, prio, fee, gas, to, value, b"", []]
+    else:
+        body = [chain, 1, prio, fee, gas, to, value, b"", [], bfee, [bytes([1]) + bytes(31)] * blobs]
+    d = ethlite.keccak256(bytes([t]) + ethlite.rlp_encode(body))
+    r, s, rec = ethlite.sign_digest(secret, d, 12345)
+    body = body + [rec, r, s]
+    outer = [body, 1, [b"\1"] * blobs, [b"\2"] * blobs, [b"\3"] * blobs] if wrap else body
+    return "0x" + (bytes([t]) + ethlite.rlp_encode(outer)).hex()
+
+
+class Ethlite(unittest.TestCase):
+    def test_vectors(self):
+        self.assertEqual(ethlite.keccak256(b"").hex(), "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470")
+        self.assertEqual(ethlite.address_of_secret(1), "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf")
+
+    def test_rlp_roundtrip(self):
+        x = [b"a" * 60, [b"", [b"\x01"]], b"\x7f"]
+        self.assertEqual(ethlite.rlp_decode(ethlite.rlp_encode(x)), x)
+        with self.assertRaises(ValueError):
+            ethlite.rlp_decode(b"\xc3\x01")
+
+
+class Keygen(unittest.TestCase):
+    def test_creates_600_and_never_overwrites(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "k.key")
+            addr = keygen.make_key(p)
+            self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o600)
+            k = int(open(p).read().strip(), 16)
+            self.assertEqual(ethlite.address_of_secret(k), addr)
+            before = open(p).read()
+            with self.assertRaises(FileExistsError):
+                keygen.make_key(p)
+            self.assertEqual(open(p).read(), before)
+
+    def test_cli_prints_only_address(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "k.key")
+            out = subprocess.run([sys.executable, "-I", str(HERE / "keygen.py"), p], capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0)
+            self.assertRegex(out.stdout.strip(), r"^0x[0-9a-f]{40}$")
+            self.assertNotIn(open(p).read().strip()[2:], out.stdout + out.stderr)
+            again = subprocess.run([sys.executable, "-I", str(HERE / "keygen.py"), p], capture_output=True, text=True)
+            self.assertNotEqual(again.returncode, 0)
+
+
+class FakeRpc:
+    def __init__(self, chain=11155111, balance=3 * ETH, base=10 ** 7, pending=0):
+        self.chain, self.balance, self.base, self.pending, self.sent, self.mined = chain, balance, base, pending, [], False
+
+    def __call__(self, m, *p):
+        if m == "eth_chainId":
+            return hex(self.chain)
+        if m == "eth_getTransactionCount":
+            return hex(5 + (self.pending if p[1] == "pending" else 0))
+        if m == "eth_getBlockByNumber":
+            return {"baseFeePerGas": hex(self.base)}
+        if m == "eth_getBalance":
+            return hex(self.balance)
+        if m == "eth_sendRawTransaction":
+            self.sent.append(p[0])
+            return "0x" + "ab" * 32
+        if m == "eth_getTransactionReceipt":
+            return {"status": "0x1"} if self.sent else None
+        raise AssertionError(m)
+
+
+class Fund(unittest.TestCase):
+    def args(self, d, **kw):
+        a = fund.parse(["--to", "0x" + "11" * 20, "--key-file", "k", "--work-dir", d])
+        for k, v in kw.items():
+            setattr(a, k, v)
+        return a
+
+    def run_fund(self, d, rpc=None, **kw):
+        calls = []
+
+        def signer(key, url, nonce, prio, max_fee, to, value, sender):
+            calls.append((nonce, value, max_fee))
+            return "0x02aa", "0x" + "cd" * 32
+        wallet = ss.load_chain("sepolia")["wallet"]
+        h = fund.run(self.args(d, **kw), rpc=rpc or FakeRpc(), signer=signer, read_key=lambda p: b"0x" + b"1" * 64,
+                     key_address=lambda k: wallet, sleep=lambda s: None)
+        return h, calls
+
+    def test_one_transfer_then_marker_refuses(self):
+        with tempfile.TemporaryDirectory() as d:
+            rpc = FakeRpc()
+            h, calls = self.run_fund(d, rpc)
+            self.assertEqual(h, "0x" + "cd" * 32)
+            self.assertEqual(calls, [(5, 2 * ETH // 10, 2 * 10 ** 7 + GWEI)])
+            self.assertEqual(len(rpc.sent), 1)
+            with self.assertRaises(ss.Stop):
+                self.run_fund(d, rpc)
+            self.assertEqual(len(rpc.sent), 1)
+
+    def test_refusals_send_nothing(self):
+        for kw, rpc in (({"value_wei": 3 * ETH // 10}, FakeRpc()), ({}, FakeRpc(chain=1)), ({}, FakeRpc(pending=1)),
+                        ({}, FakeRpc(balance=ETH)), ({}, FakeRpc(base=10 * GWEI))):
+            with tempfile.TemporaryDirectory() as d:
+                with self.assertRaises(ss.Stop):
+                    self.run_fund(d, rpc, **kw)
+                self.assertEqual(rpc.sent, [])
+                self.assertFalse(os.path.exists(os.path.join(d, fund.MARKER)))
+
+
+class Launcher(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        for n, body in (("cast", 'echo "$FAKE_CHAIN"\n'),
+                        ("forge", 'echo "ARGS:$*"; echo "KEYS:${ETH_PRIVATE_KEY:+1}${PRIVATE_KEY:+1}${DEPLOYER_KEY:+1}"; echo "MOCK:${ALLOW_MOCK:-}"\n')):
+            p = os.path.join(self.d, n)
+            Path(p).write_text("#!/usr/bin/env bash\n" + body)
+            os.chmod(p, 0o755)
+        self.key = os.path.join(self.d, "k")
+        with open(self.key, "w") as f:
+            f.write("0x" + "ab" * 32 + "\n")
+        os.chmod(self.key, 0o600)
+
+    def launch(self, chain, *extra, env=None, key=None):
+        e = dict(os.environ, FAKE_CHAIN=str(chain), CAST_BIN=os.path.join(self.d, "cast"), **(env or {}))
+        return subprocess.run(["bash", str(HERE / "forge_launch.sh"), "--key-file", key or self.key, "--rpc-url", "http://x",
+                               "--forge", os.path.join(self.d, "forge"), "--"] + list(extra or ["script", "S.s.sol"]),
+                              capture_output=True, text=True, env=e)
+
+    def test_allowed_chains_get_key_in_env_only(self):
+        for c in (11155111, 7331, 31337):
+            r = self.launch(c)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("KEYS:111", r.stdout)
+            self.assertNotIn("ab" * 32, r.stdout + r.stderr)
+
+    def test_refusals(self):
+        self.assertEqual(self.launch(1).returncode, 3)
+        self.assertEqual(self.launch(11155111, env={"ALLOW_MOCK": "1"}).returncode, 3)
+        self.assertEqual(self.launch(31337, env={"ALLOW_MOCK": "1"}).returncode, 0)
+        self.assertEqual(self.launch(31337, "script", "--private-key", "0x1").returncode, 2)
+        os.chmod(self.key, 0o644)
+        self.assertEqual(self.launch(31337).returncode, 2)
+
+
+class Upstream:
+    def __init__(self, balance=ETH // 10, base=10 ** 7, chain=11155111):
+        self.balance, self.base, self.chain, self.sent = balance, base, chain, []
+
+    def __call__(self, method, params):
+        r = {"eth_getBalance": hex(self.balance), "eth_chainId": hex(self.chain),
+             "eth_getBlockByNumber": {"baseFeePerGas": hex(self.base)}, "eth_blockNumber": "0x1"}
+        if method == "eth_sendRawTransaction":
+            self.sent.append(params[0])
+            return {"jsonrpc": "2.0", "id": 1, "result": "0x" + "ee" * 32}
+        return {"jsonrpc": "2.0", "id": 1, "result": r[method]}
+
+
+class GuardTests(unittest.TestCase):
+    def make(self, **kw):
+        d = tempfile.mkdtemp()
+        self.events = os.path.join(d, "ev.jsonl")
+        self.pause = os.path.join(d, "PAUSE")
+        g = pg.Guard(lambda: "http://unused", ADDR, 11155111, self.events, GWEI // 20, ETH // 20, 5 * ETH // 1000,
+                     pause_file=self.pause, backoff=())
+        g.up = Upstream(**kw)
+        g.rpc = g.up
+        return g
+
+    def ev(self):
+        return [json.loads(x) for x in open(self.events)] if os.path.exists(self.events) else []
+
+    def send(self, g, raw, method="eth_sendRawTransaction"):
+        params = [raw] if method == "eth_sendRawTransaction" else [{"txs": [raw], "blockNumber": "0x2"}]
+        return g.handle({"jsonrpc": "2.0", "id": 7, "method": method, "params": params})
+
+    def test_decode_all_types(self):
+        for t, kw in ((0, {}), (2, {}), (3, {"blobs": 1}), (3, {"blobs": 2, "wrap": True})):
+            tx = pg.decode_tx(bytes.fromhex(signed(t, **kw)[2:]))
+            self.assertEqual(tx["sender"], ADDR)
+            self.assertEqual((tx["chain_id"], tx["max_fee"], tx["gas"]), (11155111, GWEI // 100, 100000))
+            self.assertEqual(tx["blobs"], kw.get("blobs", 0))
+
+    def test_allows_within_limits_raw_and_bundle(self):
+        g = self.make()
+        r = self.send(g, signed(3, blobs=1, wrap=True))
+        self.assertEqual(r["result"], "0x" + "ee" * 32)
+        r = self.send(g, signed(2), "eth_sendBundle")
+        self.assertIn("bundleHash", r["result"])
+        self.assertEqual(len(g.up.sent), 2)
+
+    def test_fee_above_cap_skips_and_records_slot(self):
+        g = self.make()
+        r = self.send(g, signed(2, fee=GWEI // 20 + 1))
+        self.assertIn("error", r)
+        self.assertEqual(g.up.sent, [])
+        e = self.ev()[0]
+        self.assertEqual(e["event"], "skip")
+        self.assertIn("slot", e)
+
+    def test_base_fee_above_cap_skips(self):
+        g = self.make(base=GWEI)
+        self.assertIn("error", self.send(g, signed(2)))
+        self.assertEqual(self.ev()[0]["event"], "skip")
+
+    def test_cost_cap(self):
+        g = self.make()
+        self.assertIn("error", self.send(g, signed(2, fee=GWEI // 20, gas=2 * 10 ** 9)))
+        self.assertIn("error", self.send(g, signed(3, fee=GWEI // 100, blobs=6, bfee=10 ** 13, wrap=True)))
+        self.assertIn("result", self.send(g, signed(3, fee=GWEI // 100, blobs=1, bfee=10 ** 6, wrap=True)))
+
+    def test_balance_floor_stops_once_and_resumes(self):
+        g = self.make(balance=4 * ETH // 1000)
+        self.assertIn("error", self.send(g, signed(2)))
+        self.assertIn("error", self.send(g, signed(2)))
+        self.assertEqual([e["event"] for e in self.ev()], ["stop"])
+        g.up.balance = ETH // 10
+        self.assertIn("result", self.send(g, signed(2)))
+        self.assertEqual([e["event"] for e in self.ev()][:2], ["stop", "resume"])
+
+    def test_wrong_sender_chain_and_pause(self):
+        g = self.make()
+        self.assertIn("error", self.send(g, signed(2, secret=KEY + 1)))
+        self.assertIn("error", self.send(g, signed(2, chain=1)))
+        self.assertIn("error", self.send(g, signed(0, chain=1)))
+        open(self.pause, "w").close()
+        self.assertIn("error", self.send(g, signed(2)))
+        self.assertEqual(g.up.sent, [])
+
+    def test_bundle_all_or_nothing(self):
+        g = self.make()
+        r = g.handle({"id": 1, "method": "eth_sendBundle", "params": [{"txs": [signed(2), signed(2, fee=GWEI)]}]})
+        self.assertIn("error", r)
+        self.assertEqual(g.up.sent, [])
+
+    def test_passthrough_and_chain_check(self):
+        g = self.make()
+        self.assertEqual(g.handle({"id": 3, "method": "eth_blockNumber", "params": []})["result"], "0x1")
+        g.check_chain()
+        g.up.chain = 1
+        with self.assertRaises(ValueError):
+            g.check_chain()
+        with self.assertRaises(ValueError):
+            pg.Guard(lambda: "", ADDR, 1, self.events, 1, 1, 1)
+
+
+class Scripts(unittest.TestCase):
+    def test_syntax(self):
+        for f in HERE.glob("*.sh"):
+            self.assertEqual(subprocess.run(["bash", "-n", str(f)]).returncode, 0, f.name)
+
+    def test_logrot(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "l.log")
+            subprocess.run([sys.executable, "-I", str(HERE / "logrot.py"), p, "100", "2"], input="x" * 60 + "\n" * 1 + ("y" * 60 + "\n") * 6,
+                           text=True, check=True)
+            self.assertTrue(os.path.exists(p + ".1"))
+            self.assertFalse(os.path.exists(p + ".3"))
+
+    def test_env_example_has_no_secrets_or_hosts(self):
+        txt = (HERE / "env.example").read_text()
+        for l in txt.splitlines():
+            if "=" in l and not l.startswith("#"):
+                v = l.split("=", 1)[1].strip()
+                self.assertFalse(v.startswith("/") or v.startswith("0x") and len(v) > 40, l)
+
+
+if __name__ == "__main__":
+    unittest.main()
