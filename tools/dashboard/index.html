@@ -3,6 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#f6f6f6" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0b0b0b" media="(prefers-color-scheme: dark)">
 <title>zilkworm-node</title>
 <style>
 :root{
@@ -34,9 +36,12 @@
 :root[data-theme="dark"] .logo-l{display:none} :root[data-theme="dark"] .logo-d{display:block}
 *{box-sizing:border-box}
 html,body{margin:0}
+html{scroll-padding-top:64px}
 body{background:var(--plane);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
+a,button{touch-action:manipulation;-webkit-tap-highlight-color:transparent}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 .hidden{display:none!important}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 .num{font-variant-numeric:tabular-nums}
 
 /* type scale: label 12.5/500 ink2 · value sm 16 · md 22 · lg 32 · xl 52, all 600; units 0.5-0.6em ink2 */
@@ -51,6 +56,8 @@ body{background:var(--plane);color:var(--ink);font:15px/1.45 system-ui,-apple-sy
 .foot{font-size:13px;color:var(--ink2);margin-top:3px}
 
 /* shell: top bar + content */
+.skip{position:fixed;left:8px;top:8px;transform:translateY(-160%);z-index:20;padding:7px 12px;border-radius:8px;background:var(--surface);border:1px solid var(--ring);color:var(--ink);font-size:13.5px;font-weight:600;text-decoration:none;box-shadow:var(--shadow)}
+.skip:focus{transform:none}
 .top{position:sticky;top:0;z-index:5;background:var(--side);border-bottom:1px solid var(--ring);display:flex;flex-wrap:wrap;align-items:center;gap:8px 22px;padding:9px 24px}
 .brand{display:flex;flex-direction:column;align-items:flex-start;gap:3px;text-decoration:none;color:inherit;min-width:0}
 .brand img{height:30px;width:auto}
@@ -188,9 +195,10 @@ svg text{font:12px system-ui,-apple-system,"Segoe UI",sans-serif;font-variant-nu
 .mkey span{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
 .mkey b{color:var(--ink);font-weight:600}
 .kv{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 16px}
+.kv>div{min-width:0}
+.kv .val{margin-top:2px;overflow:hidden;text-overflow:ellipsis}
 .card{container-type:inline-size}
 @container (min-width:330px){ .kv.k4{grid-template-columns:repeat(4,minmax(0,1fr))} }
-.kv .val{margin-top:2px}
 .rows{display:grid;gap:10px;font-size:14px}
 .rows .r{display:flex;align-items:center;gap:8px;min-width:0}
 .rows .r svg{width:15px;height:15px;flex:none}
@@ -201,6 +209,7 @@ svg text{font:12px system-ui,-apple-system,"Segoe UI",sans-serif;font-variant-nu
 
 .tablewrap{overflow-x:auto;max-height:520px}
 table{width:100%;border-collapse:collapse;font-size:13.5px}
+.tablewrap tbody tr{content-visibility:auto;contain-intrinsic-size:auto 27px}
 th,td{padding:7px 10px;text-align:right;white-space:nowrap;border-bottom:1px solid var(--grid);font-variant-numeric:tabular-nums}
 th{font-weight:500;color:var(--ink2);position:sticky;top:0;background:var(--surface)}
 th:first-child,td:first-child,.l{text-align:left}
@@ -209,8 +218,8 @@ th:first-child,td:first-child,.l{text-align:left}
 .logbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:12px}
 .logcard{padding:0;overflow:hidden;display:flex;flex-direction:column;height:calc(100vh - 210px);min-height:360px}
 @media (max-width:600px){.logcard{height:calc(100vh - 250px)}}
-.loglist{flex:1;overflow:auto;font:13.5px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;padding:6px 0}
-.lr{display:grid;grid-template-columns:72px 60px minmax(0,1fr);gap:10px;padding:2px 16px;align-items:baseline;border-left:3px solid transparent}
+.loglist{flex:1;overflow:auto;overscroll-behavior:contain;font:13.5px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;padding:6px 0}
+.lr{display:grid;grid-template-columns:72px 60px minmax(0,1fr);gap:10px;padding:2px 16px;align-items:baseline;border-left:3px solid transparent;content-visibility:auto;contain-intrinsic-size:auto 22px}
 .lr:hover{background:var(--hover)}
 .lr .t{color:var(--ink2)}
 /* level tag: colour + text, so level never rides on colour alone */
@@ -225,6 +234,8 @@ th:first-child,td:first-child,.l{text-align:left}
 .lr.error .m{color:var(--badtext)} .lr.warn .m{color:var(--warntext)} .lr.debug .m{color:var(--ink2)}
 .lr .m{white-space:pre-wrap;word-break:break-word}
 .lr .more{border:0;background:none;color:var(--s1);font:inherit;font-size:12.5px;cursor:pointer;padding:0 0 0 6px}
+.lr .more:hover{color:var(--ink);text-decoration:underline}
+.lr .more:focus-visible{outline:2px solid var(--s1);outline-offset:1px;border-radius:3px}
 .notime .lr{grid-template-columns:60px minmax(0,1fr)}.notime .lr .t{display:none}
 @media (max-width:600px){.lr{grid-template-columns:56px 44px minmax(0,1fr);gap:8px;padding:2px 10px}.lr .lv svg{display:none}.notime .lr{grid-template-columns:44px minmax(0,1fr)}}
 .logfoot{display:flex;align-items:center;gap:10px;padding:8px 16px;border-top:1px solid var(--grid);font-size:13px;color:var(--ink2)}
@@ -232,6 +243,7 @@ th:first-child,td:first-child,.l{text-align:left}
 </style>
 </head>
 <body>
+<a class="skip" href="#main">Skip to content</a>
 <header class="top">
   <a class="brand" href="#overview" aria-label="zilkworm-node overview"><img class="logo-l" src="zilkworm-logo.svg" alt="Zilkworm" width="107" height="30"><img class="logo-d" src="zilkworm-logo-white.svg" alt="Zilkworm" width="107" height="30"></a>
   <span id="network" class="net"></span>
@@ -244,7 +256,7 @@ th:first-child,td:first-child,.l{text-align:left}
     <button id="theme" class="iconbtn" type="button"></button>
   </div>
 </header>
-<main class="content">
+<main id="main" class="content" tabindex="-1">
     <section id="v-overview">
       <div class="head">
         <h1>Overview</h1>
@@ -256,13 +268,13 @@ th:first-child,td:first-child,.l{text-align:left}
         </div>
       </div>
       <div class="strip" id="hcard">
-        <span id="status" class="status" role="status"></span>
+        <span id="status" class="status" role="status">Loading…</span>
         <dl class="hkv">
           <div><dt>Errors</dt><dd id="hErr">–</dd></div>
           <div><dt>Valid</dt><dd id="hValid">–</dd></div>
           <div><dt>Invalid</dt><dd id="hInv">–</dd></div>
           <div><dt>Uptime</dt><dd id="hUp">–</dd></div>
-          <div><dt>Build</dt><dd id="hBuild" class="mono">–</dd></div>
+          <div><dt>Build</dt><dd id="hBuild" class="mono" translate="no">–</dd></div>
         </dl>
       </div>
       <section class="card errcard hidden" id="errCard">
@@ -288,7 +300,7 @@ th:first-child,td:first-child,.l{text-align:left}
             </div>
             <div class="half">
               <div class="lrow"><span class="lbl">Last block processed</span><span class="badge" id="syncBadge"></span></div>
-              <div class="val v-lg blk" id="headV">–</div>
+              <div class="val v-lg blk" id="headV" translate="no">–</div>
               <div class="lastline"><span class="val v-sm" id="lastV">–</span><span class="sub2" id="lastS"></span></div>
               <div class="hfoot duo">
                 <div><div class="lbl">Gas per block, mean</div><div class="val v-md" id="miniGas">–</div><div class="foot">steady blocks</div></div>
@@ -340,24 +352,40 @@ th:first-child,td:first-child,.l{text-align:left}
           <option value="info" selected>Info and above</option>
           <option value="warn">Warnings and errors</option>
         </select>
-        <input type="search" id="lq" placeholder="Filter text" aria-label="Filter text">
+        <input type="search" id="lq" name="q" autocomplete="off" spellcheck="false" placeholder="Filter, e.g. root_mismatch…" aria-label="Filter text">
         <span class="grow"></span>
         <button class="iconbtn" id="lpause" type="button" aria-pressed="false"></button>
       </div>
       <section class="card logcard">
-        <div class="loglist" id="loglist"></div>
+        <div class="loglist" id="loglist" translate="no"></div>
         <div class="logfoot"><span id="lcount"></span><span class="grow"></span><button class="iconbtn hidden" id="ljump" type="button">Jump to latest ↓</button></div>
       </section>
     </section>
   </main>
 <div class="tooltip" id="tip"></div>
+<div class="sr" id="announce" role="status" aria-live="polite"></div>
 
 <script>
 "use strict";
 const NS = "http://www.w3.org/2000/svg";
 const $ = id => document.getElementById(id);
-const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const Q = new URLSearchParams(location.search);
+let cssCS = null, cssC = {};
+function css(n){ if (!(n in cssC)){ cssCS = cssCS || getComputedStyle(document.documentElement); cssC[n] = cssCS.getPropertyValue(n).trim(); } return cssC[n]; }
+function cssReset(){ cssC = {}; cssCS = null; }
 const store = {get(k){try{return localStorage.getItem(k)}catch(e){return null}}, set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
+
+// mirror dashboard state into the query so the page reloads where it was left
+function syncUrl(){
+  const p = new URLSearchParams(location.search);
+  p.set("n", String(N));
+  if (tableView) p.set("table", "1"); else p.delete("table");
+  p.set("src", LS.src);
+  p.set("level", $("llevel").value);
+  const q = $("lq").value;
+  if (q) p.set("q", q); else p.delete("q");
+  try { history.replaceState(history.state, "", location.pathname + "?" + p.toString() + location.hash); } catch (e) {}
+}
 
 // DOM helpers: strings go in as text nodes, never as HTML
 function h(tag, attrs, ...kids){
@@ -393,13 +421,27 @@ function niceTicks(max, count=4){
 const tickFmt = v => v >= 10000 ? (v/1000).toLocaleString() + "K" : v.toLocaleString();
 const sevOf = (p, warn, crit) => p >= crit ? "--critical" : p >= warn ? "--warning" : "--s1";
 
-let netShown = null, S = null, N = +(store.get("zdash.n") || 300), hoverBlock = null, lastOk = 0, tableView = false, view = "overview";
+const qN = +Q.get("n");
+let netShown = null, S = null, N = [100,300,600].includes(qN) ? qN : +(store.get("zdash.n") || 300), hoverBlock = null, lastOk = 0, tableView = Q.get("table") === "1", view = "overview";
 if (![100,300,600].includes(N)) N = 300;
 
 // ---------- theme (?theme=light|dark overrides for this load, not stored)
 const THEMES = ["auto","light","dark"];
+function setThemeColor(t){  // the two media metas in <head> cover auto; a forced theme needs one unconditional meta
+  const ms = document.querySelectorAll('meta[name="theme-color"]');
+  if (t === "auto" && ms.length === 2 && [...ms].every(m => m.media)) return;
+  for (const m of ms) m.remove();
+  if (t === "auto"){
+    for (const [scheme, color] of [["light","#f6f6f6"],["dark","#0b0b0b"]]){
+      const m = document.createElement("meta"); m.name = "theme-color"; m.media = `(prefers-color-scheme: ${scheme})`; m.content = color; document.head.append(m);
+    }
+  } else {
+    const m = document.createElement("meta"); m.name = "theme-color"; m.content = t === "dark" ? "#0b0b0b" : "#f6f6f6"; document.head.append(m);
+  }
+}
 function applyTheme(t){
   if (t === "auto") document.documentElement.removeAttribute("data-theme"); else document.documentElement.setAttribute("data-theme", t);
+  cssReset(); setThemeColor(t);
   const b = $("theme"); clear(b);
   const ic = s("svg", {viewBox:"0 0 16 16", "aria-hidden":"true"});
   ic.innerHTML = t === "dark" ? '<path d="M13 9.5A5.5 5.5 0 016.5 3a5.5 5.5 0 106.5 6.5z" fill="currentColor"/>'
@@ -408,7 +450,7 @@ function applyTheme(t){
   b.append(ic, t === "auto" ? "Auto theme" : t === "light" ? "Light" : "Dark");
   if (S && view === "overview") render();
 }
-const urlTheme = new URLSearchParams(location.search).get("theme");
+const urlTheme = Q.get("theme");
 let theme = THEMES.includes(urlTheme) ? urlTheme : store.get("zdash.theme") || "auto";
 $("theme").onclick = () => { theme = THEMES[(THEMES.indexOf(theme)+1) % 3]; store.set("zdash.theme", theme); applyTheme(theme); };
 
@@ -428,9 +470,14 @@ addEventListener("hashchange", route);
 
 // ---------- overview
 function paintSeg(){ for (const b of $("win").querySelectorAll("button")) b.setAttribute("aria-pressed", String(+b.dataset.n === N)); }
-$("win").onclick = e => { const b = e.target.closest("button"); if (!b) return; N = +b.dataset.n; store.set("zdash.n", String(N)); paintSeg(); tick(); };
-$("tableToggle").onclick = () => { tableView = !tableView; $("tableToggle").setAttribute("aria-pressed", String(tableView));
-  $("tableToggle").textContent = tableView ? "Chart" : "Table"; $("charts").classList.toggle("hidden", tableView); $("perTable").classList.toggle("hidden", !tableView); if (S) render(); };
+function paintTable(){
+  $("tableToggle").setAttribute("aria-pressed", String(tableView));
+  $("tableToggle").textContent = tableView ? "Chart" : "Table";
+  $("charts").classList.toggle("hidden", tableView);
+  $("perTable").classList.toggle("hidden", !tableView);
+}
+$("win").onclick = e => { const b = e.target.closest("button"); if (!b) return; N = +b.dataset.n; store.set("zdash.n", String(N)); paintSeg(); syncUrl(); tick(); };
+$("tableToggle").onclick = () => { tableView = !tableView; paintTable(); syncUrl(); if (S) render(); };
 
 function rows(){
   // sync = catching up (grey, not plotted); follow = in sync and past post-stall warm-up (averages); roll = sum(gas)/sum(time) over the last ROLL in-sync blocks
@@ -446,7 +493,7 @@ function rows(){
 const PANELS = [];
 function panel(svg, data, opt){
   clear(svg);
-  const w = svg.clientWidth || 600, H = opt.height, L = 46, R = 70, T = 8, B = opt.showX ? 24 : 6;
+  const w = opt.w || svg.clientWidth || 600, H = opt.height, L = 46, R = 70, T = 8, B = opt.showX ? 24 : 6;
   svg.setAttribute("viewBox", `0 0 ${w} ${H}`); svg.setAttribute("height", H);
   const n = data.length, pw = w - L - R, ph = H - T - B;
   const x = i => L + (n > 1 ? pw * i/(n-1) : pw/2);
@@ -522,6 +569,7 @@ function setHover(i, ev){
   tip.style.display = "block";
   let px, py;
   if (ev){ px = ev.clientX; py = ev.clientY; } else { const b = $("cPay").getBoundingClientRect(); px = b.left + PANELS[0].x(i); py = b.top + 20; }
+  if (!ev) $("announce").textContent = `Block ${r.block}: ${fmt(r.pay)} ms processing` + (r.roll != null ? `, ${fmt(r.roll, 0)} Mgas/s throughput` : "") + `, ${fmt(r.lag)} s delay`;
   tip.style.left = Math.max(8, Math.min(innerWidth - tip.offsetWidth - 8, px + 14)) + "px";
   tip.style.top = Math.max(8, Math.min(innerHeight - tip.offsetHeight - 8, py + 14)) + "px";
 }
@@ -541,7 +589,10 @@ const STAGES = {exec:"Execution", reap:"Memory cleanup (after reply)", prewarm:"
   cache_merge:"Cache merge", writeset:"Write set", body_enc:"Body encoding", undo_proj:"Undo log", pool_note:"Tx pool", reap_inline:"Commit (inline)",
   note_post_us:"Bookkeeping: probe + notes", note_pool_us:"Bookkeeping: pool cleanup"};
 
+let statusKind = null, statusText = null;
 function setStatus(kind, text){
+  if (kind === statusKind && text === statusText) return;  // role=status re-announces every DOM write
+  statusKind = kind; statusText = text;
   clear($("status")).append(icon(kind), text);
   $("hcard").classList.toggle("crit", kind === "critical");
   $("hcard").classList.toggle("warn", kind === "warning");
@@ -550,10 +601,11 @@ function setStatus(kind, text){
 
 // node CPU % over the last few minutes; hover shows a sample in the value slot
 function cpuChart(svg, vals, step, nowEl, capEl, nowVal, avgLbl){
+  const w = svg.clientWidth || 300;  // width before the clear: no layout read against freshly emptied svg
   clear(svg);
   const paintNow = (v, cap) => { clear(nowEl).append(h("div", {class:"val v-md"}, v, h("small", null, "%")), h("div", {class:"foot"}, cap)); };
   paintNow(nowVal, avgLbl);
-  const n = vals.length, w = svg.clientWidth || 300, H = 64, L = 34, R = 6, T = 4, B = 4, pw = w - L - R, ph = H - T - B;
+  const n = vals.length, H = 64, L = 34, R = 6, T = 4, B = 4, pw = w - L - R, ph = H - T - B;
   svg.setAttribute("viewBox", `0 0 ${w} ${H}`);
   const ago = sec => sec >= 60 ? `${Math.round(sec/60)} min ago` : `${Math.round(sec)} s ago`;
   capEl.firstChild.textContent = n > 1 ? ago((n-1)*step) : ""; capEl.lastChild.textContent = n > 1 ? "now" : "";
@@ -607,10 +659,12 @@ function tile(label, value, unit, opts){
   if (o.key) kids.push(o.key);
   return h("div", {title: o.title || ""}, ...kids);
 }
-const kvc = (label, value, unit, title) => h("div", {title: title || ""}, h("div", {class:"lbl"}, label), h("div", {class:"val v-sm"}, value, unit ? h("small", null, unit) : null));
+const kvc = (label, value, unit, title) => h("div", {title: title || (value + (unit ? " " + unit : ""))}, h("div", {class:"lbl"}, label), h("div", {class:"val v-sm"}, value, unit ? h("small", null, unit) : null));
 const mkey = items => h("div", {class:"mkey"}, ...items.map(([c, t, v]) => h("span", null, h("i", {class:"key-dot", style:`background:var(${c})` + (c === "--grid" ? ";box-shadow:inset 0 0 0 1px var(--axis)" : "")}), t, v != null ? h("b", null, v) : null)));
 
 function render(){
+  cssReset();
+  const cw = $("charts").clientWidth || 600;  // measured before any write: no layout flush between chart clears
   renderChrome();
   const st = S.status || {}, bad = S.bad || [], wn = S.wn, data = rows(); DATA = data;
   clear($("heroV")).append(wn && wn.mgas_s != null ? fmt(wn.mgas_s) : "–", h("small", null, "Mgas/s"));
@@ -633,23 +687,23 @@ function render(){
   $("perSub").textContent = `${data.length} blocks`;
   if (!tableView){
     const ins = data.filter(r => !r.sync), st_ = data.filter(r => r.follow), pays = (st_.length >= 10 ? st_ : ins).map(r => r.pay), p99 = q(pays, 99) || 1, pmax = Math.max(1, ...pays);
-    panel($("cPay"), data, {height:200, clipEl:$("clipNote"), gapLabels:true, max: pmax > p99*2.2 ? p99*1.6 : pmax*1.08, value:r => r.sync ? null : r.pay, area:true, endFmt:v => fmt(v) + " ms",
+    panel($("cPay"), data, {w:cw, height:200, clipEl:$("clipNote"), gapLabels:true, max: pmax > p99*2.2 ? p99*1.6 : pmax*1.08, value:r => r.sync ? null : r.pay, area:true, endFmt:v => fmt(v) + " ms",
       refs: wn ? [{v:wn.p50, label:`p50 ${fmt(wn.p50)}`}, {v:wn.p95, label:`p95 ${fmt(wn.p95)}`}] : []});
     const rolls = data.map(r => r.roll).filter(v => v != null), r99 = q(rolls, 99) || 1, rmax = Math.max(1, ...rolls);
-    panel($("cMgas"), data, {height:150, max: rmax > r99*1.6 ? r99*1.25 : rmax*1.08, value:r => r.roll, area:true, endFmt:v => fmt(v, 0),
+    panel($("cMgas"), data, {w:cw, height:150, max: rmax > r99*1.6 ? r99*1.25 : rmax*1.08, value:r => r.roll, area:true, endFmt:v => fmt(v, 0),
       refs: wn && wn.mgas_s != null ? [{v:wn.mgas_s, label:`avg ${fmt(wn.mgas_s, 0)}`}] : []});
     // faults and disk reads: scale to p99 so one cold block does not flatten the rest
     const sc = vs => { const p = q(vs, 99) || 1, m = Math.max(1, ...vs); return m > p*1.6 ? p*1.25 : m*1.08; };
     const flts = ins.map(r => r.flt).filter(v => v != null), rds = ins.map(r => r.rd).filter(v => v != null);
-    panel($("cFlt"), data, {height:118, max:sc(flts), value:r => r.sync ? null : r.flt, area:true, ticks:3, endFmt:v => int(Math.round(v)), showX:!rds.length});
+    panel($("cFlt"), data, {w:cw, height:118, max:sc(flts), value:r => r.sync ? null : r.flt, area:true, ticks:3, endFmt:v => int(Math.round(v)), showX:!rds.length});
     $("rdNote").textContent = rds.length ? "" : "· not logged by this build yet";
     $("cRd").classList.toggle("hidden", !rds.length);
-    if (rds.length) panel($("cRd"), data, {height:118, max:sc(rds), value:r => r.sync ? null : r.rd, area:true, showX:true, ticks:3, endFmt:v => fmt(v, 1) + " MiB"});
+    if (rds.length) panel($("cRd"), data, {w:cw, height:118, max:sc(rds), value:r => r.sync ? null : r.rd, area:true, showX:true, ticks:3, endFmt:v => fmt(v, 1) + " MiB"});
     if (hoverBlock != null){ const i = data.findIndex(r => r.block === hoverBlock); if (i >= 0) for (const p of PANELS) p.show(i); }
   } else {
     clear($("perTable")).append(h("table", null,
       h("thead", null, h("tr", null, ["Block","Time ms","Throughput Mgas/s","Mgas","Txs","Delay s"].map(c => h("th", null, c)))),
-      h("tbody", null, data.slice().reverse().map(r => h("tr", null, h("td", {class:"mono"}, String(r.block)), h("td", null, fmt(r.pay)), h("td", null, r.roll == null ? "–" : fmt(r.roll, 0)),
+      h("tbody", null, data.slice().reverse().map(r => h("tr", null, h("td", {class:"mono", translate:"no"}, String(r.block)), h("td", null, fmt(r.pay)), h("td", null, r.roll == null ? "–" : fmt(r.roll, 0)),
         h("td", null, fmt(r.gas)), h("td", null, String(r.txs)), h("td", null, fmt(r.lag)))))));
   }
 
@@ -662,7 +716,7 @@ function render(){
   const out = [], disks = Object.entries(st.disk || {}), us = st.usage;
   $("sysSub").textContent = us ? `${us.window_s} s average of ${us.sample_s || 2} s samples` : "";
   if (us && us.node){
-    const nd = us.node, svg = s("svg", {class:"cpu", "aria-label":"Node CPU, last minutes"}), now = h("div", {class:"now"});
+    const nd = us.node, svg = s("svg", {class:"cpu", "aria-hidden":"true"}), now = h("div", {class:"now"});
     const cap = h("div", {class:"capline"}, h("span"), h("span"));
     out.push(h("div", {class:"sect first"}, "CPU"), h("div", {class:"cpurow"}, svg, now), cap,
       h("div", {class:"foot", style:"margin-top:8px"}, [`${us.cores} cores`, us.cpu_model, "100% = one core busy"].filter(Boolean).join(" · ")));
@@ -728,6 +782,7 @@ function render(){
 }
 
 async function tick(){
+  if (document.hidden) return;
   try {
     const r = await fetch("api?n=" + N, {cache:"no-store"});
     if (!r.ok) throw new Error(r.status);
@@ -735,12 +790,12 @@ async function tick(){
     if (view === "overview") render(); else renderChrome();
   } catch (e) {
     document.body.classList.add("stale");
-    setStatus("critical", "Dashboard offline");
+    setStatus("critical", "Dashboard offline · retrying every 2 s");
   }
 }
 
 // ---------- logs
-const LS = {src: store.get("zdash.lsrc") || "node", paused: false, expanded: new Set(), busy: false};
+const LS = {src: Q.get("src") || store.get("zdash.lsrc") || "node", paused: false, expanded: new Set(), busy: false};
 function paintLogSeg(){ for (const b of $("lsrc").querySelectorAll("button")) b.setAttribute("aria-pressed", String(b.dataset.src === LS.src)); }
 let srcKey = "";
 function paintSources(src){
@@ -751,9 +806,9 @@ function paintSources(src){
   clear($("lsrc")).append(...src.map(x => h("button", {type:"button", "data-src":x.id}, x.label)));
   paintLogSeg();
 }
-$("lsrc").onclick = e => { const b = e.target.closest("button"); if (!b) return; LS.src = b.dataset.src; store.set("zdash.lsrc", LS.src); LS.expanded.clear(); paintLogSeg(); loadLogs(true); };
-$("llevel").onchange = () => loadLogs(true);
-let qt; $("lq").oninput = () => { clearTimeout(qt); qt = setTimeout(() => loadLogs(true), 300); };
+$("lsrc").onclick = e => { const b = e.target.closest("button"); if (!b) return; LS.src = b.dataset.src; store.set("zdash.lsrc", LS.src); LS.expanded.clear(); paintLogSeg(); syncUrl(); loadLogs(true); };
+$("llevel").onchange = () => { syncUrl(); loadLogs(true); };
+let qt; $("lq").oninput = () => { clearTimeout(qt); qt = setTimeout(() => { syncUrl(); loadLogs(true); }, 300); };
 function paintPause(){ const b = $("lpause"); b.setAttribute("aria-pressed", String(LS.paused)); b.textContent = LS.paused ? "▶ Resume" : "❚❚ Pause"; }
 $("lpause").onclick = () => { LS.paused = !LS.paused; paintPause(); if (!LS.paused) loadLogs(false); };
 const list = $("loglist");
@@ -763,7 +818,7 @@ $("ljump").onclick = () => { list.scrollTop = list.scrollHeight; };
 const LVLTXT = {error:"ERROR", warn:"WARN", info:"INFO", debug:"DEBUG"};
 
 async function loadLogs(reset){
-  if (view !== "logs" || LS.busy) return;
+  if (view !== "logs" || LS.busy || document.hidden) return;
   LS.busy = true;
   try {
     const p = new URLSearchParams({src: LS.src, level: $("llevel").value, q: $("lq").value, n: "400"});
@@ -788,16 +843,22 @@ async function loadLogs(reset){
     $("ljump").classList.toggle("hidden", atBottom());
     $("lcount").textContent = `${lines.length} lines · newest at the bottom` + (LS.paused ? " · paused" : " · updates every 3 s");
   } catch (e) {
-    $("lcount").textContent = "Could not load logs";
+    $("lcount").textContent = "Could not load logs · retrying every 3 s";
   } finally { LS.busy = false; }
 }
 setInterval(() => { if (view === "logs" && !LS.paused) loadLogs(false); }, 3000);
 
 // ---------- start
 setInterval(() => { $("updated").textContent = lastOk ? `Updated ${Math.round((Date.now() - lastOk)/1000)} s ago` : ""; }, 1000);
-applyTheme(theme); paintSeg(); paintPause(); route();
+if (["all","info","warn"].includes(Q.get("level"))) $("llevel").value = Q.get("level");
+if (Q.get("q") != null) $("lq").value = Q.get("q");
+applyTheme(theme); paintSeg(); paintTable(); paintPause(); setStatus("idle", "Loading…"); route();
+document.querySelector(".skip").addEventListener("click", e => { e.preventDefault(); $("main").focus(); });
 tick(); setInterval(tick, 2000);
-let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => S && view === "overview" && render(), 120); });
+addEventListener("visibilitychange", () => { if (!document.hidden){ tick(); if (view === "logs" && !LS.paused) loadLogs(false); } });
+const setPad = () => { document.documentElement.style.scrollPaddingTop = document.querySelector("header.top").offsetHeight + 8 + "px"; };
+setPad();
+let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => { setPad(); S && view === "overview" && render(); }, 120); });
 </script>
 </body>
 </html>
