@@ -157,7 +157,8 @@ def leg(a, full=False, system="zisk"):
         out.update(work=work_of(system, a, json.loads(a["durations"] or "null"), sr), stages=stages, size=r["size"], gpu=wrap.get("gpu"), tool=wrap.get("tool"), wrapper=a["wrapper"],
                    l1_bytes=l1_bytes(system, a, sr), file_bytes=wrap.get("proofBytes") if system == "zisk" else None,
                    steps=a["steps_total"], witness_bytes=a["witness_bytes"], calldata_bytes=a["calldata_bytes"],
-                   check_detail=a["publics_detail"], verified=a["verification_status"], prover=a["prover_id"])
+                   check_detail=a["publics_detail"], verified=a["verification_status"], verified_detail=a["verification_detail"],
+                   prover=a["prover_id"])
     return out
 
 
@@ -293,7 +294,8 @@ def proofs_of(rows, ids, first, last):
         if not d:
             d = by[k] = {"system": ids[p["prover_id"]], "prover": p["prover_id"], "first": f, "last": l, "blocks": l - f + 1,
                          "ms": p["proof_prove_ms"] or p["proving_ms"], "size": p["proof_size_bytes"], "gpu": p["gpu"], "tool": p["tool"],
-                         "check": p["publics_check"], "verified": p["verification_status"], "at": p["proven_at"], "_steps": [],
+                         "check": p["publics_check"], "verified": p["verification_status"], "verified_detail": p["verification_detail"],
+                         "at": p["proven_at"], "_steps": [],
                          "covers": []}
         d["covers"].append(p["block_number"])
         d["_steps"].append(p["steps"])

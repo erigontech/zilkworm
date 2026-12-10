@@ -148,15 +148,23 @@ def ev(e, *names):
     return next((e[k] for k in names if e.get(k) is not None), None)
 
 
+NO_HOST_VERIFIER = "not verified by the tracker: it runs no host verifier"
+NOT_ON_L1 = {"block": "not inside a range proof verified on L1", "final": "no RangeVerified log for this range read yet"}
+VERIFICATION_LABELS = {"verified_l1": "verified on L1", "verified_via_range": "verified through the range proof",
+                       "unverified": "not verified by the tracker", "prover_verified": "prover's own verifier passed (self-reported)",
+                       "prover_verify_failed": "prover's own verifier FAILED (self-reported)", "mock": "mock proof",
+                       "failed": "public values mismatch", "pending": "checking"}
+
+
 def verify_proof(kind, is_mock, backend, public_values, proof_path, prover_verified=None):
-    """Cryptographic verification hook; plug a real verifier call in here."""
+    """Status before on-chain evidence; verify_onchain upgrades it from RangeVerified logs. Plug a host verifier in here."""
     if is_mock:
         return "mock", "mock proof: no cryptographic verification is performed"
     if prover_verified is not None:
         return ("prover_verified" if prover_verified else "prover_verify_failed",
                 ("passed" if prover_verified else "FAILED") + " the prover's own verifier on its machine "
-                "(self-reported in its event); gno-proofs has no verifier wired yet")
-    return "unverified", f"real proof ({backend}); no verifier is wired into gno-proofs yet"
+                f"(self-reported in its event); {NO_HOST_VERIFIER}; {NOT_ON_L1[kind]}")
+    return "unverified", f"real proof ({backend}); {NO_HOST_VERIFIER}; {NOT_ON_L1[kind]}"
 
 
 def normalize(e):
@@ -255,6 +263,10 @@ class Indexer:
                          ("block_hash", "TEXT"), ("block_number_l1", "INTEGER")):
             if col not in have:
                 db.execute(f"ALTER TABLE settlement ADD COLUMN {col} {typ}")
+        for table, kind in (("proof", "block"), ("aggregate", "final")):
+            for was in ("no verifier is wired into gno-proofs yet", "gno-proofs has no verifier wired yet"):
+                db.execute(f"UPDATE {table} SET verification_detail=replace(verification_detail, ?, ?) WHERE verification_detail LIKE ?",
+                           (was, f"{NO_HOST_VERIFIER}; {NOT_ON_L1[kind]}", f"%{was}%"))
         for pr in self.provers:
             ss = [x for x in self.sources if x["prover"] == pr]
             m = next((x["meta"] for x in ss if x.get("meta")), {})
@@ -991,8 +1003,9 @@ class Indexer:
             if p["claimed_hash"] != b["hash"] and (db.execute(
                     "SELECT 1 FROM proof WHERE prover_id=? AND block_number=? AND claimed_hash=?", (pr, n, b["hash"])).fetchone()
                     or (child and child[0] == b["hash"] and head - n >= 8)):
-                db.execute("UPDATE proof SET superseded=1, publics_check='superseded', publics_detail=? WHERE id=?",
-                           (f"proved block hash {p['claimed_hash']}, which {self.ref} replaced with {b['hash']}", p["id"]))
+                db.execute("UPDATE proof SET superseded=1, publics_check='superseded', publics_detail=?, verification_status=?, "
+                           "verification_detail=? WHERE id=?", (f"proved block hash {p['claimed_hash']}, which {self.ref} replaced with "
+                                                                f"{b['hash']}", *self.unchecked(p), p["id"]))
                 continue
             fails, notes, parent = [], [], None
             first, last = p["proof_first"] or n, p["proof_last"] or n
@@ -1035,7 +1048,8 @@ class Indexer:
                             continue
                         why = (f"the proof's span ends at block {last} hash {pv['terminalHash']}, which {self.ref} replaced with "
                                f"{lb['hash']}; {seen[0]} reported the replacement")
-                        db.execute("UPDATE proof SET superseded=1, publics_check='superseded', publics_detail=? WHERE id=?", (why, p["id"]))
+                        db.execute("UPDATE proof SET superseded=1, publics_check='superseded', publics_detail=?, verification_status=?, "
+                                   "verification_detail=? WHERE id=?", (why, *self.unchecked(p), p["id"]))
                         db.execute("UPDATE incident SET status='reorged', resolved_at=?, detail=detail || ? WHERE key=? AND status='open'",
                                    (now, f" ({why})", f"publics_mismatch:{pr}:{n}:{p['claimed_hash']}"))
                         continue
@@ -1111,6 +1125,37 @@ class Indexer:
                 self.incident(db, f"settlement_mismatch:{s['tx_hash']}", "settlement_mismatch", None,
                               s["anchor_number"] + 1, s["terminal_number"],
                               f"settled terminal hash or state root differs from {self.ref}", now)
+
+    @staticmethod
+    def unchecked(p):
+        return verify_proof("block", p["is_mock"], p["backend"], p["public_values"], p["proof_path"],
+                            None if p["prover_verified"] is None else bool(p["prover_verified"]))
+
+    def verify_onchain(self, db, now, every_s=30):
+        """A range proof with its RangeVerified log is verified on L1; a block proof inside it is verified through it."""
+        if now - self.state.get("verify_at", 0) < every_s:
+            return
+        self.state["verify_at"] = now
+        ok = """s.anchor_number=a.range_from-1 AND s.terminal_number=a.range_to AND s.tx_hash=lower(a.tx_hash)
+            AND s.status='confirmed' AND s.terminal_check='match' AND coalesce(s.proof_system,'')<>'mock'"""
+        db.execute(f"""UPDATE aggregate SET publics_check='pending', verification_status='pending' WHERE verification_status='verified_l1' AND NOT EXISTS
+            (SELECT 1 FROM settlement s, aggregate a WHERE a.id=aggregate.id AND {ok})""")
+        db.execute(f"""UPDATE aggregate SET verification_status='verified_l1', verification_detail=(SELECT 'RangeVerified log on '
+            || s.chain || ' (chain ' || s.chain_id || '), contract ' || s.contract || ', transaction ' || s.tx_hash
+            || ': the settlement contract verified this range proof' FROM settlement s, aggregate a WHERE a.id=aggregate.id AND {ok})
+            WHERE is_mock=0 AND status='done' AND publics_check IN ('match','unavailable')
+            AND verification_status IN ('pending','unverified','prover_verified')
+            AND EXISTS (SELECT 1 FROM settlement s, aggregate a WHERE a.id=aggregate.id AND {ok})""")
+        w = db.execute("SELECT coalesce(max(range_to-range_from), 0) FROM aggregate").fetchone()[0]
+        cover = f"""FROM aggregate a WHERE a.prover_id=proof.prover_id AND a.verification_status='verified_l1'
+            AND a.range_from BETWEEN proof.block_number-{int(w)} AND proof.block_number AND a.range_to>=proof.block_number
+            AND a.range_from<=coalesce(proof.proof_first, proof.block_number) AND a.range_to>=coalesce(proof.proof_last, proof.block_number)"""
+        db.execute(f"""UPDATE proof SET publics_check='pending', verification_status='pending' WHERE verification_status='verified_via_range'
+            AND NOT EXISTS (SELECT 1 {cover})""")
+        db.execute(f"""UPDATE proof SET verification_status='verified_via_range', verification_detail=(SELECT 'inside range proof '
+            || a.range_from || ' to ' || a.range_to || ', which is verified on L1: ' || a.verification_detail {cover} LIMIT 1)
+            WHERE verification_status IN ('unverified','prover_verified') AND is_mock=0 AND superseded=0
+            AND publics_check IN ('match','unavailable') AND EXISTS (SELECT 1 {cover})""")
 
     def stale_closed(self, db, key, n, now):
         """A mismatch that a fresh read of the chain clears came from a replaced block in the tracker's own record."""
@@ -1203,7 +1248,8 @@ class Indexer:
         steps += [("blocks", lambda: self.fetch_blocks(db, t0)), ("anvil", lambda: self.read_anvil(db)),
                   ("sepolia", lambda: self.read_settle_chains(db)), ("unconfirmed", lambda: self.unconfirmed(db, t0)),
                   ("relink", lambda: self.relink(db, t0)), ("onchain", lambda: self.read_onchain(db)), ("segments", lambda: self.segments(db)),
-                  ("check", lambda: self.check(db, t0)), ("reorg", lambda: self.reorg_sweep(db, t0)), ("missed", lambda: self.missed(db, t0)),
+                  ("check", lambda: self.check(db, t0)),
+                  ("verify", lambda: self.verify_onchain(db, t0)), ("reorg", lambda: self.reorg_sweep(db, t0)), ("missed", lambda: self.missed(db, t0)),
                   ("retention", lambda: self.retention(db, t0))]
         try:
             for name, fn in steps:

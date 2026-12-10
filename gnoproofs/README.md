@@ -21,7 +21,7 @@ An Ethproofs-style tracker of block proofs for Gnosis mainnet (chain 100). One P
 | Multi-block proofs | A `block` event with `proofBlocks` > 1 (`proofFirst`, `proofLast`, `proofProveMs`) is one row per covered block sharing one proof: `proving_ms` is the per-block share, `proof_prove_ms` the whole proof's time. The proof's public values (anchor = parent of `proofFirst`, terminal = `proofLast`) are checked against Erigon for every covered block. Coverage counts every block in the span |
 | Per-block prover events | Lines with `event` proof or skipped (Airbender) map onto block events: `cycles` to steps, `timings.proveMs` to proving time, `timings.totalMs` to wall time, `verified` to the prover-reported verifier result |
 | Real or mock | Per event: a `tool` of `mock` or `fake` is mock, else its `real` flag, else its `backend`; unknown counts as mock. `prover`, `tool`, `proofBytes`, `proveMs` (alias `provingMs`), `gpu` (alias `gpuId`) and `hardwareId` are read when present |
-| Verifier | `verify_proof` in `indexer.py` is the one place to call a real verifier; none is wired, the on-chain settlement is the check |
+| Verifier | `verify_proof` in `indexer.py` is the one place to call a real verifier; none is wired. `verify_onchain` derives the status from `RangeVerified` logs (below) |
 
 ## Endpoints
 
@@ -46,6 +46,20 @@ All GET, JSON.
 | `/api/status` | Raw indexer state |
 
 Page URLs (`/`, `/block/<n>`, `/provers`, `/prover/<id>`, `/settlement`, `/eez`, `/incidents`, `/method`) redirect to the dashboard's `/proofs` and `/eez`.
+
+## Verification status
+
+The tracker runs no host verifier. `verification_status` (with `verification_detail`, and `verification_label` in the API) says what was checked.
+
+| Status | Label | Rule |
+|---|---|---|
+| `verified_l1` | verified on L1 | Range proof whose `RangeVerified` log the tracker read: same range, the transaction the loop posted, confirmed, terminal matches the chain, not a mock system. Detail names chain, contract and transaction |
+| `verified_via_range` | verified through the range proof | Real block proof, public values match the chain, not superseded, whose span lies inside a `verified_l1` range proof of the same prover |
+| `unverified` | not verified by the tracker | Real proof without that evidence; the detail says why (no host verifier, no log read yet) |
+| `prover_verified`, `prover_verify_failed` | self-reported | The prover's own verifier result from its event; upgraded by the rules above |
+| `mock`, `failed`, `pending` | | Mock proof; public values mismatch; not checked yet |
+
+A status is downgraded and checked again when its evidence goes (a reorg or a settlement mismatch).
 
 ## Incidents
 
@@ -87,13 +101,13 @@ A second thread (`eez.py`) keeps table `eez_batch`, at most `eez.keep` rows.
 
 ## PRD T4 features
 
-The tracker is not public (loopback and a private network only), runs no verifier of its own (the on-chain settlement is the check) and has no submission path.
+The tracker is not public (loopback and a private network only), runs no host verifier (the on-chain settlement is the check) and has no submission path.
 
 | ID | Requirement or feature | State | Why |
 |---|---|---|---|
 | FR-GNO-1 | Ingest Zilkworm proofs from the proof store | Built | Event logs and proof stores per source |
 | FR-GNO-2 | Signed third-party submissions | Not built | No submission path |
-| FR-GNO-3 | Verify each proof with the prover's verifier | Not built | `verify_proof` is a hook; settlement on chain is the check |
+| FR-GNO-3 | Verify each proof with the prover's verifier | Partial | No host verifier; each proof is marked verified on L1 (its `RangeVerified` log), verified through the range proof, or not verified by the tracker with the reason |
 | FR-GNO-4 | Canonical blocks from an independent node | Partial | Reads Erigon or the beacon API; stale rows after a reorg are read again |
 | FR-GNO-5 | Index settlement contracts and EEZ batches | Built | `RangeVerified` logs of Sepolia and anvil contracts; EEZ batches from service events and the devnet L1 |
 | FR-GNO-6 | Public documented API | Partial | JSON API documented here, but not public |

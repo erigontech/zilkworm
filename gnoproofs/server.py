@@ -17,7 +17,7 @@ import indexer  # noqa: E402
 import eez  # noqa: E402
 import membership  # noqa: E402
 import ranges  # noqa: E402
-from indexer import GRACE_S, connect, decode_publics  # noqa: E402
+from indexer import GRACE_S, VERIFICATION_LABELS, connect, decode_publics  # noqa: E402
 
 CSP = ("default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; "
        "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
@@ -102,7 +102,8 @@ class Api:
         if not p:
             return None
         return {"id": p["id"], "status": label(p, b, now), "publics_check": p["publics_check"],
-                "verification_status": p["verification_status"], "is_mock": bool(p["is_mock"]),
+                "verification_status": p["verification_status"], "verification_detail": p["verification_detail"],
+                "verification_label": VERIFICATION_LABELS.get(p["verification_status"], p["verification_status"]), "is_mock": bool(p["is_mock"]),
                 "mock_basis": p["mock_basis"], "backend": p["backend"], "gpu": p["gpu"], "tool": p["tool"], "hardware_id": p["hardware_id"], "exec_ms": p["exec_ms"],
                 "proving_ms": p["proving_ms"], "wall_ms": p["wall_ms"], "prover_verified": p["prover_verified"], "steps": p["steps"], "proof_size_bytes": p["proof_size_bytes"],
                 "block_to_proof_ms": int((p["proven_at"] - b["timestamp"]) * 1000) if b and p["proven_at"] else None,
@@ -370,6 +371,7 @@ class Api:
             for p in db.execute("SELECT * FROM proof WHERE block_number=? ORDER BY prover_id, id", (n,)):
                 d = dict(p)
                 d["status"] = label(p, b, now)
+                d["verification_label"] = VERIFICATION_LABELS.get(p["verification_status"], p["verification_status"])
                 d["block_to_proof_ms"] = int((p["proven_at"] - b["timestamp"]) * 1000) if b and p["proven_at"] else None
                 try:
                     d["public_values_decoded"] = decode_publics(p["public_values"]) if p["public_values"] else None
@@ -396,6 +398,7 @@ class Api:
                 a.pop("proof_path", None)
                 a["durations"] = json.loads(a["durations"]) if a["durations"] else None
                 a["stage_real"] = json.loads(a["stage_real"]) if a["stage_real"] else None
+                a["verification_label"] = VERIFICATION_LABELS.get(a["verification_status"], a["verification_status"])
                 a["public_values_decoded"] = decode_publics(a["public_values"]) if a["public_values"] else None
                 s = db.execute("SELECT * FROM settlement WHERE tx_hash=?", ((a["tx_hash"] or "").lower(),)).fetchone()
                 a["settlement"] = dict(s, network=SETTLE_LABEL) if s else None
@@ -602,8 +605,12 @@ class Api:
             ["Public values check", "Each proof's public values are decoded and compared with the block data: schema, chain id, anchor and "
              "terminal numbers, hashes and state roots. All equal: 'public values match'. A difference opens publics_mismatch; one that a "
              "fresh read of the chain clears closes as reorged. A proof of a block that a reorg replaced shows 'superseded'."],
-            ["Verification", "The settlement contract verifies both proofs on chain; that transaction is the cryptographic check. The "
-             "tracker runs no verifier of its own; a prover's own verify result is shown as self-reported."],
+            ["Verification", "The tracker runs no host verifier: no proof is verified by the tracker itself. The settlement contract "
+             "verifies the range proof on chain, and the tracker derives each proof's status from that: 'verified on L1' for a range "
+             "proof whose RangeVerified log it read (same range, the transaction the loop posted, terminal matching the chain), naming "
+             "chain, contract and transaction; 'verified through the range proof' for a block proof of the same prover inside such a "
+             "range, with public values that match the chain; 'not verified by the tracker' otherwise, with the reason. A prover's own "
+             "verify result is shown as self-reported; mock proofs are not verified."],
             ["Keys", "The contract in use is read on chain (legs, keys, threshold, poster) and compared with the keys pinned for the "
              "running guest program; the Proofs page shows both."],
             ["Coverage and jumps", "Blocks settled = chain blocks in a settled range over chain blocks in the window, counted once a block "

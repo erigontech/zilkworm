@@ -177,6 +177,7 @@ class StaleBlockRow(unittest.TestCase):
         self.assertEqual(self.row10()[0], "pending")
         self.ix.check(self.db, NOW + 10)
         self.assertEqual(self.row10()[0], "superseded")
+        self.assertEqual(self.db.execute("SELECT verification_status FROM proof WHERE block_number=10").fetchone()[0], "unverified")
         self.assertEqual(status(self.db, self.k), "reorged")
         self.assertIn("reported the replacement", self.db.execute("SELECT detail FROM incident WHERE key=?", (self.k,)).fetchone()[0])
 
@@ -393,6 +394,72 @@ class LagEpisode(unittest.TestCase):
     def test_other_warnings_stay_loop_warning(self):
         self.warn(NOW, msg="settling 2 of 2 on sepolia")
         self.assertEqual(self.rows(), [("loop_warning", "resolved")])
+
+
+class VerificationStatus(unittest.TestCase):
+    """No host verifier: a range proof is verified on L1 by its RangeVerified log, its block proofs through it."""
+
+    def setUp(self):
+        self.db, self.ix = mkdb(), Fake()
+        for col in ("proof_first INTEGER", "proof_last INTEGER", "prover_verified INTEGER"):
+            self.db.execute("ALTER TABLE proof ADD COLUMN " + col)
+        for col in ("chain TEXT", "chain_id INTEGER"):
+            self.db.execute("ALTER TABLE settlement ADD COLUMN " + col)
+        self.db.execute("""INSERT INTO aggregate(prover_id,range_from,range_to,is_mock,status,tx_hash,publics_check,verification_status)
+            VALUES('z',11,20,0,'done','0xAB','match','unverified')""")
+        for f, l in ((11, 15), (16, 20), (19, 23)):
+            for n in range(f, l + 1):
+                self.db.execute("""INSERT INTO proof(prover_id,block_number,claimed_hash,is_mock,publics_check,verification_status,
+                    proof_first,proof_last,superseded) VALUES('z',?,?,0,'match','unverified',?,?,0)""", (n, H("%x" % (n % 16)) + str(f), f, l))
+        self.db.execute("""INSERT INTO proof(prover_id,block_number,claimed_hash,is_mock,publics_check,verification_status,superseded)
+            VALUES('other',12,'x',0,'match','unverified',0)""")
+        self.db.execute("""INSERT INTO proof(prover_id,block_number,claimed_hash,is_mock,publics_check,verification_status,superseded)
+            VALUES('z',13,'m',1,'match','mock',0)""")
+
+    def settle(self, check="match", tx="0xab"):
+        self.db.execute("""INSERT INTO settlement(tx_hash,contract,anchor_number,terminal_number,proof_system,status,terminal_check,chain,chain_id)
+            VALUES(?,'0xc',10,20,'2of2','confirmed',?,'Sepolia',11155111)""", (tx, check))
+
+    def got(self):
+        a = self.db.execute("SELECT verification_status, verification_detail FROM aggregate").fetchone()
+        ps = {}
+        for r in self.db.execute("SELECT verification_status, count(*) FROM proof GROUP BY 1"):
+            ps[r[0]] = r[1]
+        return a[0], ps, a[1]
+
+    def test_no_log_nothing_verified(self):
+        self.ix.verify_onchain(self.db, NOW)
+        self.assertEqual(self.got()[:2], ("unverified", {"unverified": 16, "mock": 1}))
+
+    def test_log_verifies_the_range_and_the_block_proofs_inside_it(self):
+        self.settle()
+        self.ix.verify_onchain(self.db, NOW)
+        st, ps, detail = self.got()
+        self.assertEqual((st, ps), ("verified_l1", {"verified_via_range": 10, "unverified": 6, "mock": 1}))
+        self.assertIn("Sepolia", detail)
+        self.assertIn("0xab", detail)
+        d = self.db.execute("SELECT verification_detail FROM proof WHERE verification_status='verified_via_range'").fetchone()[0]
+        self.assertIn("inside range proof 11 to 20", d)
+
+    def test_another_transaction_or_a_terminal_mismatch_is_no_evidence(self):
+        self.settle(tx="0xcd")
+        self.settle(check="mismatch", tx="0xab")
+        self.db.execute("UPDATE settlement SET tx_hash='0xab2' WHERE tx_hash='0xcd'")
+        self.ix.verify_onchain(self.db, NOW)
+        self.assertEqual(self.got()[0], "unverified")
+
+    def test_evidence_gone_requeues_the_check(self):
+        self.settle()
+        self.ix.verify_onchain(self.db, NOW)
+        self.db.execute("UPDATE settlement SET terminal_check='mismatch'")
+        self.ix.verify_onchain(self.db, NOW + 60)
+        self.assertEqual(self.db.execute("SELECT publics_check FROM aggregate").fetchone()[0], "pending")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM proof WHERE publics_check='pending'").fetchone()[0], 10)
+
+    def test_default_status_says_why(self):
+        st, d = indexer.verify_proof("block", 0, "zisk", None, None)
+        self.assertEqual(st, "unverified")
+        self.assertIn("no host verifier", d)
 
 
 if __name__ == "__main__":
