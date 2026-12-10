@@ -422,7 +422,7 @@ async function paintProofs(){
     $("kSettled").textContent = d.settled_through != null ? int(d.settled_through) : "–"; $("kSettledF").textContent = behind(d.settled_through);
   } catch (e) {}
 }
-paintProofs(); setInterval(paintProofs, 10000);
+UI.poll(paintProofs, 10000);
 
 // ---------- logs
 let src0 = store.get("zdash.lsrc") || "node";
@@ -495,7 +495,7 @@ async function loadLogs(reset){
   } finally { LS.busy = false; if (LS.again){ LS.again = false; loadLogs(true); } }
 }
 
-setInterval(() => { if (view === "logs" && !LS.paused) loadLogs(false); }, 3000);
+UI.poll(() => { if (view === "logs" && !LS.paused) return loadLogs(false); }, 3000, {lazy:true});
 
 // ---------- hash switch: / is Node, /#logs is Logs
 function setTitle(){ document.title = (view === "logs" ? "Logs · " : "Node · ") + "zilkworm-node" + (netShown ? " · " + netShown : ""); }
@@ -509,9 +509,9 @@ function route(){
   if (view === "logs"){ fitSheet(); loadLogs(true); } else if (S) render();
 }
 addEventListener("hashchange", route);
-setInterval(() => view === "logs" ? UI.updated(LS.ok, 3, LS.err) : UI.updated(lastOk, 2, lastErr), 1000);
+setInterval(() => view === "logs" ? UI.updated(LS.ok, UI.every(3000) / 1000, LS.err) : UI.updated(lastOk, UI.every(2000) / 1000, lastErr), 1000);
 UI.onTheme(() => { if (S && view === "node") render(); });
-paintSeg(); paintPause(); route(); tick(); setInterval(tick, 2000);
+paintSeg(); paintPause(); route(); UI.poll(tick, 2000);
 let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => view === "logs" ? fitSheet() : S && render(), 120); });
 </script>
 </body>

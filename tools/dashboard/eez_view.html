@@ -153,11 +153,9 @@ function flight(){
     h("section", {class:"ip ip1", "aria-label":"At the registry"}, cur, done));
 }
 async function pollFlight(){
-  let wait = (F && F.poll_s) || 3;
   try { const r = await fetch("/api/inflight", {cache:"no-store"}); if (!r.ok) throw new Error(r.status);
-    const d = await r.json(); if (!d.source || !d.source.ok) throw new Error("tracker"); F = d; fOk = Date.now(); wait = d.poll_s || wait; } catch (e) {}
+    const d = await r.json(); if (!d.source || !d.source.ok) throw new Error("tracker"); F = d; fOk = Date.now(); } catch (e) {}
   flight();
-  setTimeout(pollFlight, wait * 1000);
 }
 
 // ---------- figures
@@ -286,7 +284,7 @@ async function tick(){
   if (!opened){ opened = true; openNote(); }
   UI.updated(lastOk, 10, lastErr); sourcesPanel().then(explainLinks);
 }
-tick(); setInterval(tick, 10000); pollFlight();
+UI.poll(tick, 10000); UI.poll(pollFlight, () => ((F && F.poll_s) || 3) * 1000, {fast:true});
 setInterval(() => UI.updated(lastOk, 10, lastErr), 1000);
 $("older").onclick = () => { shown += 30; paint(); };
 $("howReg").onclick = () => { $("reg").open = true; };

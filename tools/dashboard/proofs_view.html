@@ -107,17 +107,15 @@ function hero(){
 let F = null, fOk = 0;
 const FST = {collecting:"collecting blocks", proving:"proving", settling:"settling", settled:"settled 2 of 2", failed:"failed"};
 async function pollFlight(){
-  let wait = (F && F.poll_s) || 3;
   try {
     const r = await fetch("/api/inflight", {cache:"no-store"});
     if (!r.ok) throw new Error(r.status);
     const d = await r.json();
     if (!d.source || !d.source.ok) throw new Error("tracker");
-    F = d; fOk = Date.now(); wait = d.poll_s || wait; flight();
+    F = d; fOk = Date.now(); flight();
     if (D && mergeFlight(D.items)) paint();
     if (D && heroFlight(D)) tiles();
   } catch (e) { flight(); }
-  setTimeout(pollFlight, wait * 1000);
 }
 function flight(){
   if (!F) return;
@@ -608,8 +606,8 @@ $("older").onclick = async () => {
 function paintWin(){ for (const b of $("win").querySelectorAll("button")) b.setAttribute("aria-pressed", String(b.dataset.w === W)); }
 $("win").onclick = e => { const b = e.target.closest("button"); if (!b) return; W = b.dataset.w; store.set("zdash.pwin2", W); paintWin(); windowTiles(); tick(); };
 UI.onTheme(() => { if (D) charts(); });
-paintWin(); windowTiles(); tick(); sourcesPanel(); setInterval(tick, 5000); pollFlight();
-setInterval(() => UI.updated(lastOk, 5, lastErr), 1000);
+paintWin(); windowTiles(); UI.poll(tick, 5000); sourcesPanel(); UI.poll(pollFlight, () => ((F && F.poll_s) || 3) * 1000, {fast:true});
+setInterval(() => UI.updated(lastOk, UI.every(5000) / 1000, lastErr), 1000);
 let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(charts, 120); });
 const q = new URLSearchParams(location.search).get("block");
 if (/^\d{1,12}$/.test(q || "")) focusBlock(+q);

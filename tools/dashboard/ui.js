@@ -549,7 +549,21 @@ function tighten(){
 // microtask, so no frame ever shows the untightened text
 if (typeof MutationObserver === "function") new MutationObserver(tighten).observe(document.documentElement, {subtree:true, childList:true, characterData:true});
 
-window.UI = {errors, FIGS, tighten, NS, $, h, s, clear, css, store, svgIcon, ext, int, fmt, ago, short, dur, secs, range, tail, clock, stamp, dayOf, timeOf, nearest, niceMax,
+// ---------- polling: paused while the tab is hidden; the public copy asks no faster than every 10 s
+const isPublic = () => document.documentElement.getAttribute("data-public") != null;
+const every = (ms, fast) => isPublic() && !fast ? Math.max(ms, 10000) : ms;
+function poll(fn, ms, o){
+  o = o || {}; let t = 0, gen = 0;
+  const wait = () => every(typeof ms === "function" ? ms() : ms, o.fast);
+  const run = async () => { clearTimeout(t); const g = ++gen; if (document.hidden) return;
+    try { await fn(); } catch (e) {}
+    if (g === gen && !document.hidden) t = setTimeout(run, wait()); };
+  document.addEventListener("visibilitychange", () => { if (document.hidden){ clearTimeout(t); gen++; } else run(); });
+  if (o.lazy) t = setTimeout(run, wait()); else run();
+  return run;
+}
+
+window.UI = {errors, poll, every, FIGS, tighten, NS, $, h, s, clear, css, store, svgIcon, ext, int, fmt, ago, short, dur, secs, range, tail, clock, stamp, dayOf, timeOf, nearest, niceMax,
   glyph, mark, dash, shell, updated, chrome, applyTheme, cycleTheme, get mode(){ return mode; }, onTheme:f => themeHooks.push(f), get theme(){ return theme; },
   note, tipShow, tipHide, chartTip, copyBtn, hash, refs, sources, endnote, dl, frame, emptyPlot, hover, endLabels, lines, columns, spark, track, stepper, panels3, lane, lanes, niceStep,
   SYS, legState, proofsOf, settleOf, ledger, foldAt, FOLD:15};

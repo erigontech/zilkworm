@@ -186,7 +186,7 @@ console.log(JSON.stringify(res));
     def test_page_polls_the_endpoint_on_its_own_and_rows_follow_it(self):
         p = read("proofs_view.html")
         self.assertIn('await fetch("/api/inflight", {cache:"no-store"})', p)
-        self.assertIn("setTimeout(pollFlight, wait * 1000);", p)
+        self.assertIn("UI.poll(pollFlight, () => ((F && F.poll_s) || 3) * 1000, {fast:true});", p)
         self.assertIn("fold(d); mergeFlight(d.items); heroFlight(d); D = d;", p)
         self.assertIn("if (D && heroFlight(D)) tiles();", p)
         self.assertIn("if (D && mergeFlight(D.items)) paint();", p)
@@ -261,3 +261,47 @@ class PhoneCells(unittest.TestCase):
         self.assertIn('UI.mark("good", [h("span", {class:"lg"}, "accepted "), "2 of 2"])', read("eez_view.html"))  # "2 of 2" on phones
         self.assertIn("#batches table.ledger>thead>tr>th:nth-child(3){width:30%}", phone)
         self.assertIn("table.ledger tr.rg>td:first-child{font-size:12px;white-space:normal!important;overflow-wrap:anywhere}", phone)  # long spans break after the dash
+
+
+POLL_JS = r"""
+const timers = new Map(), seen = {}, out = []; let id = 0, clock = 0;
+const doc = {hidden:false, on:{}, addEventListener(t, f){ (this.on[t] = this.on[t] || []).push(f); }, documentElement:{setAttribute(){}, dataset:{}, getAttribute:k => seen.pub && k === "data-public" ? "" : null},
+  getElementById:() => null, createElement:() => ({}), createElementNS:() => ({}), querySelectorAll:() => []};
+Object.assign(globalThis, {window:globalThis, document:doc, location:{search:""}, addEventListener(){}, setInterval:() => 0, matchMedia:() => ({matches:false, addEventListener(){}}),
+  localStorage:{getItem:() => null, setItem(){}}, setTimeout:(f, ms) => (timers.set(++id, [clock + ms, f]), id), clearTimeout:k => timers.delete(k)});
+%s
+const flush = () => new Promise(r => setImmediate(r));
+async function advance(ms){ const end = clock + ms; for (;;){ const due = [...timers].filter(([, [at]]) => at <= end).sort((a, b) => a[1][0] - b[1][0])[0];
+  if (!due) break; timers.delete(due[0]); clock = due[1][0]; due[1][1](); await flush(); } clock = end; }
+const count = {a:0, f:0};
+(async () => {
+  seen.pub = %s;
+  UI.poll(() => { count.a++; }, 2000); UI.poll(() => { count.f++; }, () => 3000, {fast:true}); await flush();
+  out.push([count.a, count.f]); await advance(30000); out.push([count.a, count.f]);
+  doc.hidden = true; doc.on.visibilitychange.forEach(f => f()); await advance(60000); out.push([count.a, count.f, timers.size]);
+  doc.hidden = false; doc.on.visibilitychange.forEach(f => f()); await flush(); out.push([count.a, count.f]);
+  console.log(JSON.stringify(out));
+})();
+"""
+
+
+class Polling(unittest.TestCase):
+    def run_js(self, public):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        return json.loads(subprocess.run([node, "-e", POLL_JS % (read("ui.js"), json.dumps(public))], capture_output=True, text=True, check=True).stdout)
+
+    def test_hidden_tab_stops_polling_and_visible_refreshes_at_once(self):
+        # private: 2 s and 3 s; nothing while hidden; one immediate request each on return
+        self.assertEqual(self.run_js(False), [[1, 1], [16, 11], [16, 11, 0], [17, 12]])
+
+    def test_public_copy_waits_10_s_except_in_flight(self):
+        self.assertEqual(self.run_js(True), [[1, 1], [4, 11], [4, 11, 0], [5, 12]])
+
+    def test_every_page_polls_through_ui_poll(self):
+        for p in ("index.html", "proofs_view.html", "eez_view.html"):
+            src = read(p)
+            self.assertNotRegex(src, r"setInterval\((tick|paintProofs|pollFlight)|setTimeout\(pollFlight|loadLogs\(false\); \}, 3000\)", p)
+            self.assertIn("UI.poll(tick, ", src, p)
+        self.assertIn('UI.poll(paintProofs, 10000);', read("index.html"))
