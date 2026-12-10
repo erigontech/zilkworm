@@ -299,6 +299,7 @@ if(BUILD_TESTING)
       zilk_core/node/reconcile_test.cpp
       zilk_core/node/flat_cache_test.cpp
       zilk_core/node/jwt_test.cpp
+      zilk_core/node/jwt_equiv_test.cpp
       zilk_core/node/http_server_test.cpp
       zilk_core/node/engine_api_test.cpp
       zilk_core/node/np_parse_bench_test.cpp
