@@ -19,6 +19,7 @@ namespace fs = std::filesystem;
 
 constexpr std::string_view kBlockTag = "GNL3-MOCK-LEAF-V1";
 constexpr std::string_view kFoldTag = "GNL3-MOCK-FOLD-V1";
+constexpr std::chrono::seconds kGeneratorTimeout{120};
 
 // Label blob: tag padded to 32 bytes, then sha256 of the publics.
 std::vector<uint8_t> label_blob(std::string_view tag, const Stream& publics) {
@@ -74,7 +75,7 @@ public:
             std::array<uint64_t, kSlotCount> ua, ub;
             std::copy(sa.begin(), sa.end(), ua.begin());
             std::copy(sb.begin(), sb.end(), ub.begin());
-            auto circ = run_fold_witness(cfg_.witness_generator, cfg_.work_dir, ua, ub, cfg_.generator_timeout);
+            auto circ = run_fold_witness(cfg_.witness_generator, cfg_.work_dir, ua, ub, kGeneratorTimeout);
             if (!circ) return std::unexpected(circ.error());
             const std::string c_said = cpp ? "accept" : "reject " + std::string(to_string(cpp.error()));
             if (cpp.has_value() != circ->has_value())

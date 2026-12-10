@@ -537,6 +537,13 @@ TEST_CASE("prove server: listen and GPU flags", "[prove_server]") {
     auto gpus_only = fx.server_args(fx.dir / "jobs");
     gpus_only.insert(gpus_only.end(), {"--gpus", "0,1"});
     CHECK(run_server_exit(gpus_only) == 2);
+    for (const char* f : {"--prover-url", "--prover-poll-ms", "--prover-max-proof-mib"}) {
+        auto args = fx.server_args(fx.dir / "jobs");
+        args.insert(args.end(), {f, "1"});
+        const auto [rc, out] = run_server_out(args, fx.dir / "remote_flag.out");
+        CHECK(rc == 2);
+        CHECK(out.find(std::string("unknown or incomplete argument '") + f + "'") != std::string::npos);
+    }
     for (const char* host : {"localhost:0", "127.0.0.2:0"}) {
         auto args = fx.server_args(fx.dir / "jobs");
         args[1] = host;

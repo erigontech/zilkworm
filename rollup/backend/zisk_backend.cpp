@@ -175,7 +175,6 @@ public:
     }
 
     Result<ProofArtifact> wrap(const ProofArtifact& p, std::string_view wrapper_id) override {
-        if (wrapper_id == "plonk") return fail("wrapper id 'plonk' is ZisK 1.3.2; ZisK 1.4 wraps with 'pilfflonk'");
         if (wrapper_id != kWrapper) return fail("zisk backend wraps with wrapper id 'pilfflonk' only");
         if (p.kind == ArtifactKind::wrapped) return fail("artifact is already wrapped");
         if (auto v = check_static(p); !v) return fail("wrap input rejected: " + v.error().message);
@@ -227,7 +226,6 @@ public:
         const std::string op = "verify-" + std::string(to_string(a.kind)) + "-" + rn;
         const fs::path log = work_ / (op + ".log");
         if (a.kind == ArtifactKind::wrapped) {
-            if (a.wrapper_id == "plonk") return fail("wrapper id 'plonk' is ZisK 1.3.2; re-wrap with 'pilfflonk' (ZisK 1.4)");
             if (a.wrapper_id != kWrapper) return fail("unknown wrapper id '" + a.wrapper_id + "'");
             const auto it = a.sidecars.find("snark.bin");
             if (it == a.sidecars.end()) return fail("wrapped artifact has no pilfflonk proof file (snark.bin)");

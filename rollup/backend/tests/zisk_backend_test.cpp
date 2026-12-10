@@ -167,7 +167,7 @@ TEST_CASE("zisk backend over the fake: block, fold, wrap, verify, calldata", "[z
     CHECK_FALSE(be->wrap(*sf, "mock").has_value());
     const auto plonk = be->wrap(*sf, "plonk");
     REQUIRE_FALSE(plonk.has_value());
-    CHECK(plonk.error().message == "wrapper id 'plonk' is ZisK 1.3.2; ZisK 1.4 wraps with 'pilfflonk'");
+    CHECK(plonk.error().message == "zisk backend wraps with wrapper id 'pilfflonk' only");
     auto w = be->wrap(*sf, "pilfflonk");
     REQUIRE(w.has_value());
     CHECK(fs::file_size(w->blob) == 32 * kPilfflonkBlake3Words);

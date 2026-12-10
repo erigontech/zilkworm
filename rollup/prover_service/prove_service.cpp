@@ -3107,7 +3107,7 @@ constexpr const char* kUsage =
     "                         [--gpu-mem-cmd 'CMD ARG {gpu}'] [--gpu-pool-poll-ms 3000]]: one worker per card; a worker\n"
     "                         takes a free card per job through LOCK_DIR/gpu<N>.lock, as gpu_run.sh\n"
     "                        without --gpu-pool: one worker per --gpus entry (needs --gpu; --gpu alone: GPU 0), else one CPU worker;\n"
-    "                        --prover NAME:GPUS is the deprecated per-prover card list (not with --gpu-pool)\n"
+    "                        --prover NAME:GPUS: with --gpu-pool the pool cards that prover may lease; without it its own cards\n"
     "                        [--zisk-version V (else keys.json zisk, else env ZISK_VERSION, else the build default)]\n"
     "                        [--zisk-resident Z6M_PROVER_ZISK [--zisk-resident-idle-s N (30)]]\n"
     "                        --prover airbender: --airbender-bin PATH --airbender-guest PREFIX --airbender-vk FILE\n"
@@ -3148,6 +3148,8 @@ int run_prove_server(const std::vector<std::string>& args, std::ostream& out, st
                                    "--airbender-block-max-lag", "--airbender-block-max-age-s", "--airbender-block-retain",
                                    "--program-retain", "--orphan-age-s", "--disk-path", "--gpu-stats-cmd", "--max-blocks-per-proof", "--range-batching", "--range-batch-steps", "--range-batch-min"};
         f.insert(std::begin(kBackendValueFlags), std::end(kBackendValueFlags));
+        // Remote-client flags would make the server forward to another server.
+        for (const char* c : {"--prover-url", "--prover-poll-ms", "--prover-max-proof-mib"}) f.erase(c);
         return f;
     }();
     std::map<std::string, std::string> opt;

@@ -28,7 +28,7 @@ C++ host library, CLI and tests for the Gnosis rollup proof pipeline: public-val
 
 | Field | Content |
 |---|---|
-| `backend`, `wrapperId` | Strings; `wrapperId` `mock` (24 proof words) or `pilfflonk` (211 words blake3, 69 poseidon1). `plonk` is ZisK 1.3.2 and refused |
+| `backend`, `wrapperId` | Strings; `wrapperId` `mock` (24 proof words) or `pilfflonk` (211 words blake3, 69 poseidon1) |
 | `publicValues` | 0x-hex of the 256-byte stream |
 | `proof` | 0x-hex words: 24 mock, 211 or 69 pilfflonk |
 | `proofBytes` | The same words as one 0x-hex string (the contract takes `bytes`) |

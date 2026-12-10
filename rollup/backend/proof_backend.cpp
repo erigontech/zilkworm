@@ -195,7 +195,6 @@ Result<void> check_proof_words(std::string_view wrapper_id, size_t words) {
             return fail("pilfflonk proof is not 211 (blake3) or 69 (poseidon1) words, got " + std::to_string(words));
         return {};
     }
-    if (wrapper_id == "plonk") return fail("wrapper id 'plonk' is ZisK 1.3.2; this build wraps with 'pilfflonk' (ZisK 1.4)");
     return fail("unknown wrapper id '" + std::string(wrapper_id) + "'");
 }
 

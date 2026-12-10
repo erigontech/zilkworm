@@ -76,7 +76,6 @@ struct BackendConfig {
     Bytes32 recurser_vk{};
     std::filesystem::path work_dir;           // blobs and scratch
     std::filesystem::path witness_generator;  // circom C++ generator of AggregatePublics; empty: C++ fold rule only
-    std::chrono::seconds generator_timeout{120};
     // zisk backend only
     std::filesystem::path zisk_cli;      // cargo-zisk
     std::filesystem::path zisk_dev_cli;  // cargo-zisk-dev
