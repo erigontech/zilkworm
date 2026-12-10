@@ -1094,6 +1094,142 @@ TEST_CASE("account fold on workers with deletes (--acct-fold-deletes) changes no
     }
 }
 
+namespace {
+
+//! Every put and unlink in one sequence, forks joined in order: the interleaving the write set sees.
+class SeqSink final : public ::zilkworm::NodeSink {
+  public:
+    struct Op {
+        bool unlink{false};
+        evmc::bytes32 owner{}, hash{};
+        std::vector<uint8_t> path;
+        Bytes rlp;
+        bool operator==(const Op&) const = default;
+    };
+    void put(const evmc::bytes32& owner, std::span<const uint8_t> path, const evmc::bytes32& hash, ByteView rlp) override {
+        ops.push_back(Op{false, owner, hash, {path.begin(), path.end()}, Bytes{rlp}});
+    }
+    void unlink(const evmc::bytes32& old_hash) override { ops.push_back(Op{true, {}, old_hash, {}, {}}); }
+    std::unique_ptr<::zilkworm::NodeSink> fork() override { return std::make_unique<SeqSink>(); }
+    void join(::zilkworm::NodeSink& part) override {
+        auto& p = static_cast<SeqSink&>(part);
+        ops.insert(ops.end(), p.ops.begin(), p.ops.end());
+        p.ops.clear();
+    }
+    std::vector<Op> ops;
+};
+
+struct SeqOut {
+    evmc::bytes32 root{};
+    std::vector<SeqSink::Op> ops;
+    FoldStats fs;
+    bool split{false};
+};
+
+//! fold_block with notes off and a SeqSink: serial (`split` null) or run_account_fold with --acct-fold-deletes.
+SeqOut seq_fold(const Built& b, std::span<const TrieNodeFlat> updates, const Split* split) {
+    SeqOut r;
+    Fold f;
+    MemBackend be{b.nodes};
+    MemRecorder rec;
+    f.state.attach_host(be, rec);
+    f.state.note_nodes(false);
+    SeqSink sink;
+    GridMPT<true> trie{f.state, b.root};
+    trie.set_node_sink(&sink);
+    trie.set_trie_label("account");
+    AccountFoldOut af;
+    if (split != nullptr) {
+        ParallelFolds pf;
+        pf.threads = split->threads;
+        pf.run = [](unsigned n, const std::function<void(unsigned)>& fn) { run_on_threads(n, fn); };
+        pf.open_backend = [&]() -> std::unique_ptr<HostBackend> { return std::make_unique<MemBackend>(b.nodes); };
+        pf.recorder = &rec;
+        pf.account_fold = true;
+        pf.account_min_updates = 0;
+        pf.account_fold_deletes = true;
+        pf.notes = false;
+        r.split = run_account_fold(f.state, &sink, pf, trie, b.root, split->expected, updates, r.fs, af);
+    }
+    r.root = r.split ? af.root : trie.calc_root_from_updates(updates);
+    REQUIRE_FALSE(trie.failed());
+    r.ops = std::move(sink.ops);
+    return r;
+}
+
+}  // namespace
+
+TEST_CASE("account fold with deletes: puts and unlinks interleave as the serial fold's", "[node][account-fold][acct-fold-deletes]") {
+    Totals tot;
+    size_t split = 0, unlinks = 0;
+    for (uint64_t seed = 1; seed <= 24; ++seed) {
+        Rng rng{seed * 3571};
+        const evmc::bytes32 pre = random_key(rng);
+        KeyShape ks;
+        if (seed % 3 == 1) { ks.cluster_bytes = 1 + rng.below(3); ks.cluster_pct = 40 + rng.below(50); }
+        auto leaves = random_leaves(rng, seed % 2 == 0 ? 48 + rng.below(40) : 500 + rng.below(2500), ks, pre);
+        auto built = build(leaves);
+        std::list<Bytes> store;
+        for (int b = 0; b < 3; ++b) {
+            const auto ups = gen_block(rng, leaves, BlockShape{.modify = rng.below(120), .insert = rng.below(60), .erase = 1 + rng.below(12),
+                                                               .insert_keys = ks},
+                                       ks, pre, store);
+            if (ups.empty()) continue;
+            INFO("seed " << seed << " block " << b);
+            const auto ser = seq_fold(built, {ups.data(), ups.size()}, nullptr);
+            Split sp;
+            sp.threads = 1 + rng.below(8);
+            sp.expected = &ser.root;
+            const auto par = seq_fold(built, {ups.data(), ups.size()}, &sp);
+            CHECK(par.root == ser.root);
+            const bool same_seq = par.ops == ser.ops;
+            CHECK(same_seq);
+            split += par.split;
+            for (const auto& op : ser.ops) unlinks += op.unlink;
+            const auto next = fold_block(built, {ups.data(), ups.size()}, nullptr);  // the next block starts from it
+            for (const auto& p : next.puts) built.nodes.put(p);
+            built.root = next.root;
+            ++tot.blocks;
+        }
+    }
+    CHECK(split > tot.blocks / 2);
+    CHECK(unlinks > 0);
+    std::printf("account fold, deletes, interleaving: %zu blocks, %zu split, %zu unlinks\n", tot.blocks, split, unlinks);
+}
+
+TEST_CASE("account fold with deletes: a block that names another root gets the serial fold", "[node][account-fold][acct-fold-deletes]") {
+    // The parts' root is checked before anything of them is written: a wrong one leaves every op and the root the serial fold's.
+    Rng rng{57};
+    size_t declined = 0;
+    for (int round = 0; round < 6; ++round) {
+        auto leaves = random_leaves(rng, round % 2 == 0 ? 200 : 400 + rng.below(1500), KeyShape{}, evmc::bytes32{});
+        auto built = build(leaves);
+        std::list<Bytes> store;
+        const auto ups = gen_block(rng, leaves, BlockShape{.modify = 40, .insert = 20, .erase = 2 + rng.below(6)}, KeyShape{},
+                                   evmc::bytes32{}, store);
+        const auto ser = seq_fold(built, {ups.data(), ups.size()}, nullptr);
+        evmc::bytes32 flip = ser.root;
+        flip.bytes[round % 32] ^= 0x04;
+        const evmc::bytes32* const names[] = {&flip, &built.root};
+        INFO("round " << round);
+        for (const evmc::bytes32* wrong : names) {
+            Split sp;
+            sp.threads = 1 + rng.below(8);
+            sp.expected = wrong;
+            const auto par = seq_fold(built, {ups.data(), ups.size()}, &sp);
+            CHECK_FALSE(par.split);
+            CHECK(static_cast<int>(par.fs.acct_why) == static_cast<int>(AccountFoldWhy::kMismatch));
+            CHECK(par.fs.acct_parts == 0);
+            CHECK(par.fs.acct_dels == 0);
+            CHECK(par.root == ser.root);
+            const bool same_seq = par.ops == ser.ops;
+            CHECK(same_seq);
+            ++declined;
+        }
+    }
+    CHECK(declined == 12);
+}
+
 // ======================================================================================================================
 // What it buys (hidden: run by name, "[.account-fold-bench]"). A trie of a few hundred thousand accounts in a database
 // (on tmpfs, so no drive is read), a block's updates warmed into the per-block node cache the way the prefetch leaves them,
