@@ -420,7 +420,7 @@ class Status:
 
 
 def sources(cfg):
-    return [dict(id="node", label="Node")] + [dict(id=k, label=k) for k, p in cfg["logs"].items() if os.path.exists(p)]
+    return [dict(id="node", label="Node")] + [dict(id=k, label=k[:1].upper() + k[1:]) for k, p in cfg["logs"].items() if os.path.exists(p)]
 
 
 def snapshot(cfg, feed, status, n=300, phase_n=None):
