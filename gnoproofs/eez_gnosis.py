@@ -177,7 +177,7 @@ def model(db, cfg, state, from_block=None, limit=100, node_head=None, fetch=None
     if from_block:
         rows = [r for r in rows if r["first"] is None or r["first"] >= from_block]
     rows.reverse()
-    rows, total = rows[:max(1, min(500, limit))], len(rows)
+    rows, total, nbatch = rows[:max(1, min(500, limit))], len(rows), sum(r["kind"] == "batch" for r in rows)
     ok = bad = 0
     for r in rows:
         r["node_root"] = node_root(db, r["last"], fetch) if r["kind"] == "batch" and r["last"] else None
@@ -192,8 +192,8 @@ def model(db, cfg, state, from_block=None, limit=100, node_head=None, fetch=None
     follower = {"block_source": "Lighthouse, Engine API newPayload", "node_head": node_head, "registry_root": reg,
                 "registry_root_matches_node": top["node_match"] if top and top["kind"] == "batch" and top["root_after"] == reg else None,
                 "l1_block_read": read, "l1_head": l1, "behind_l1_blocks": l1 - read if l1 is not None and read is not None else None,
-                "last_range_checked": checked, "matches": ok, "mismatches": bad}
+                "last_range_checked": checked, "matches": ok, "mismatches": bad, "checked": ok + bad}
     tpl = c.get("explorer_tx")
     return {"label": "Gnosis Chain as an EEZ rollup (GIP-153)", "registry_label": "EEZ registry on Sepolia", "rollup_id": c["rollup_id"],
             "registry": c["registry"], "manager": c.get("manager"), "proof_systems": c.get("proof_systems") or [], "threshold": 2,
-            "explorer_tx": tpl, "l1": dict(state), "follower": follower, "rows": rows, "total": total}
+            "explorer_tx": tpl, "l1": dict(state), "follower": follower, "rows": rows, "total": total, "batches": nbatch}

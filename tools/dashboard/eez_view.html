@@ -164,7 +164,7 @@ async function pollFlight(){
 function put(id, v, foot){ clear($(id)).append(...[].concat(v)); clear($(id + "F")).append(...[].concat(foot ?? " ")); }
 function figures(){
   const bs = batches(), last = bs[0], t = now(), lat = bs.map(acceptIn), gas = bs.map(r => r.gas_used), f = (feedOk() && G.follower) || {};
-  put("tN", feedOk() ? int(bs.length) : "–", feedOk() ? `${int(bs.filter(r => t - r.at < 3600).length)} in the last hour` : null);
+  put("tN", feedOk() ? int(G.batches ?? bs.length) : "–", feedOk() ? `${int(bs.filter(r => t - r.at < 3600).length)} in the last hour` : null);
   const p50 = pctl(lat, .5);
   put("tLat", p50 != null ? dur(p50) : "–", p50 != null ? `median, from both proofs ready · p90 ${dur(pctl(lat, .9))}` : null);
   $("tLatF").title = "Median and p90 by nearest rank";
@@ -238,7 +238,7 @@ function regPanel(){
 function folPanel(){
   const f = (feedOk() && G.follower) || {};
   clear($("folBody")).append(h("p", null, "The node gets its blocks from Lighthouse (Engine API, newPayload). Each accepted range's root is recomputed from the node's own chain and compared with the registry's. No block data is posted to Ethereum, so a full follower is not built."),
-    dl([["Matches", f.matches != null ? `${int(f.matches)} range${f.matches === 1 ? "" : "s"}` : "–"], ["Differences", f.mismatches != null ? int(f.mismatches) : "–"], ["Checked through", f.last_range_checked != null ? `block ${int(f.last_range_checked)}` : "–"],
+    dl([["Matches", f.matches != null ? (f.checked != null && G.batches != null && f.checked < G.batches ? `${int(f.matches)} of the last ${int(f.checked)} ranges` : `${int(f.matches)} range${f.matches === 1 ? "" : "s"}`) : "–"], ["Differences", f.mismatches != null ? int(f.mismatches) : "–"], ["Checked through", f.last_range_checked != null ? `block ${int(f.last_range_checked)}` : "–"],
       ["Node head", f.node_head != null ? `block ${int(f.node_head)}` : "–"],
       ["Registry root", f.registry_root ? h("span", null, hexcell(f.registry_root), f.registry_root_matches_node === true ? " · matches the node" : f.registry_root_matches_node === false ? " · mismatch" : "") : "–"],
       ["Sepolia read through", f.l1_block_read != null ? `block ${int(f.l1_block_read)}` + (f.l1_head != null && f.behind_l1_blocks ? `, ${int(f.behind_l1_blocks)} behind its head ${int(f.l1_head)}` : "") : "–"]]));

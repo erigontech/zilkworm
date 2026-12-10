@@ -339,3 +339,10 @@ class EezForwarding(unittest.TestCase):
         rows = [dict(first=71, last=80, at=990, tx="0xa")]
         got = self.run_flight(rows, dict(state="idle", prev=dict(first=81, last=90, at=999, tx="0xb")))
         self.assertEqual(got, [["idle", "Forwarding", "idle", "nothing to forward", None], ["done", "Last accepted", "81-90", "2 of 2 · <clock>", "0xb"]])
+
+
+class EezTotals(unittest.TestCase):
+    def test_accepted_count_is_the_api_total_and_matches_name_their_window(self):
+        e = read("eez_view.html")
+        self.assertIn('put("tN", feedOk() ? int(G.batches ?? bs.length) : "–",', e)
+        self.assertIn('f.checked < G.batches ? `${int(f.matches)} of the last ${int(f.checked)} ranges`', e)

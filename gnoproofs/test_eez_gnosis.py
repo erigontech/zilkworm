@@ -162,6 +162,14 @@ class Feed(unittest.TestCase):
                           f["registry_root"], f["registry_root_matches_node"]), (1, 0, 109, 29, 50, 21, root(109), None))
         self.assertEqual(f["block_source"], "Lighthouse, Engine API newPayload")
 
+    def test_true_batch_count_and_checked_window_past_the_fetch_cap(self):
+        self.run_feed(Chain([log(12, 0, g.EXEC_SIG, root(109), "0xaa"), log(15, 0, g.EXEC_SIG, root(119), "0xbb")]))
+        db = connect(self.path)
+        full, capped = g.model(db, self.cfg, {}), g.model(db, self.cfg, {}, limit=1)
+        self.assertEqual((full["batches"], full["total"], len(full["rows"])), (2, 2, 2))
+        self.assertEqual((capped["batches"], capped["total"], len(capped["rows"])), (2, 2, 1))
+        self.assertEqual([(m["follower"]["checked"], m["follower"]["matches"]) for m in (full, capped)], [(2, 2), (1, 1)])
+
     def test_follower_falls_back_to_node_rpc_and_is_null_without_block(self):
         db = connect(self.path)
         n, h, s = blk(109)
