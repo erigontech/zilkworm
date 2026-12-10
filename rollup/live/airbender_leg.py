@@ -7,6 +7,7 @@ as a batch job (`&stage=batch`) as soon as they are in the dump, and the rest as
 that aggregates both and wraps once. One worker thread; the loop reads `get()`."""
 import json
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -15,6 +16,8 @@ import urllib.request
 POLL_WAIT_S = 10
 RETRY_S = 5
 KEEP_RANGES = 8
+INPUT_JOB = re.compile(r"^input job (\S+) (failed|missing)\b")
+ERROR_CHARS = 300
 NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -192,6 +195,23 @@ class AirbenderLeg:
         return {"from": f, "to": m, "jobId": r["batchJob"], "publicValues": res.get("publicValues"),
                 "publicValuesKeccak": res.get("publicValuesKeccak"), "proveMs": res.get("proveMs"), "cycles": res.get("cycles")}
 
+    def cause(self, error, depth=0):
+        """A dependent job's bare "input job X failed" with the input job's own error from the prove server."""
+        m = INPUT_JOB.match(error)
+        if not m or error[m.end():].strip() or depth >= 3:
+            return error
+        why = ""
+        try:
+            with NO_PROXY.open("%s/v1/jobs/%s" % (self.url, m.group(1)), timeout=30) as resp:
+                why = str(json.loads(resp.read()).get("error") or "")
+        except urllib.error.HTTPError as ex:
+            why = "lookup HTTP %d" % ex.code
+        except (OSError, ValueError) as ex:
+            why = "lookup: %s" % ex
+        if why:
+            why = self.cause(why, depth + 1)
+        return ("%s: %s" % (error, why))[:ERROR_CHARS] if why else error
+
     def poll(self, f, t, r, epoch):
         try:
             with NO_PROXY.open("%s/v1/jobs/%s?wait=%d" % (self.url, r["jobId"], POLL_WAIT_S), timeout=POLL_WAIT_S + 30) as resp:
@@ -202,7 +222,7 @@ class AirbenderLeg:
             return
         state = j.get("state")
         if state == "failed":
-            return self.fail(f, t, epoch, j.get("error") or "job failed", job=j)
+            return self.fail(f, t, epoch, self.cause(j.get("error") or "job failed"), job=j)
         if state != "done":
             prev = r.get("state")
             s = self.update(f, t, epoch, state=state, gpu=j.get("gpu"), stage=j.get("stage"))

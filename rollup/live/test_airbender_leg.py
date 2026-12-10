@@ -28,6 +28,7 @@ class Fake:
     def __init__(self):
         self.posts, self.jobs, self.lock = [], {}, threading.Lock()
         self.fail_after, self.range_vk = False, VK
+        self.dependent, self.job_errors = None, {}
         fake = self
 
         class H(BaseHTTPRequestHandler):
@@ -51,7 +52,7 @@ class Fake:
                     fake.posts.append({"path": u.path, "query": q, "body": body, "id": jid})
                     stage = q.get("stage", "range")
                     failed = fake.fail_after and "after" in q
-                    fake.jobs[jid] = {"stage": stage, "state": "failed" if failed else "done", "error": "gpu fault" if failed else None}
+                    fake.jobs[jid] = {"stage": stage, "state": "failed" if failed else "done", "error": (fake.dependent or "gpu fault") if failed else None}
                 self.reply(200, {"jobId": jid, "state": "queued"})
 
             def do_GET(self):
@@ -61,7 +62,7 @@ class Fake:
                 if job is None:
                     return self.reply(404, {"error": "no job"})
                 if len(parts) == 3:
-                    return self.reply(200, {"state": job["state"], "error": job["error"], "gpu": 0, "stage": job["stage"]})
+                    return self.reply(200, {"state": job["state"], "error": fake.job_errors.get(parts[2], job["error"]), "gpu": 0, "stage": job["stage"]})
                 if job["stage"] == "batch":
                     return self.reply(200, {"publicValues": PV[1], "publicValuesKeccak": "0x" + "11" * 32, "proveMs": 7,
                                             "cycles": 70, "programVk": VK})
@@ -159,6 +160,30 @@ class LegTest(unittest.TestCase):
         self.assertEqual((r["state"], r["error"]), ("failed", "gpu fault"))
         self.assertEqual(self.event("done"), [])
         self.assertEqual(self.event("failed")[0]["error"], "gpu fault")
+
+    def test_dependent_job_failure_carries_the_input_jobs_error(self):
+        self.fake.fail_after = True
+        self.fake.dependent = "input job job1 failed"
+        self.fake.job_errors = {"job1": "gpu fault: " + "x" * 400}
+        leg = self.leg(self.N)
+        leg.want(self.F, self.T)
+        self.put(self.F, self.T)
+        leg.step()
+        leg.step()
+        err = leg.get(self.F, self.T)["error"]
+        self.assertTrue(err.startswith("input job job1 failed: gpu fault: x"))
+        self.assertEqual(len(err), airbender_leg.ERROR_CHARS)
+        self.assertEqual(self.event("failed")[0]["error"], err)
+
+    def test_input_job_lookup_failure_keeps_the_server_text(self):
+        self.fake.fail_after = True
+        self.fake.dependent = "input job gone failed"
+        leg = self.leg(self.N)
+        leg.want(self.F, self.T)
+        self.put(self.F, self.T)
+        leg.step()
+        leg.step()
+        self.assertEqual(leg.get(self.F, self.T)["error"], "input job gone failed: lookup HTTP 404")
 
     def test_program_key_mismatch_fails(self):
         self.fake.range_vk = "0x" + "ee" * 32
