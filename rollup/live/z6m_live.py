@@ -53,6 +53,7 @@ CHAINS = {"chiado": (10200, "http://127.0.0.1:18572"),
 DUMP_DIRS = {"gnosis": os.path.expanduser("~/nodes/gnosis/witness_dump")}
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import airbender_leg  # noqa: E402
+import deployments  # noqa: E402
 import ethtx  # noqa: E402
 import settle_poster  # noqa: E402
 import settle_public  # noqa: E402
@@ -277,6 +278,7 @@ class Loop:
         self.ab = None
         self.rv_single = None
         self.ab_events = None
+        self.last_create = None
         self.ab_stack = None  # Airbender verifier stack on this anvil, reused across jumps
         self.initcodes = {}
         if self.two:
@@ -1102,11 +1104,16 @@ class Loop:
         self.rv, self.verifier, self.verifier_kind = rv, verifier, kind
         if self.read_terminal() != anchor:
             raise Fatal("deployed terminalNumber %s != anchor %d" % (self.terminal, anchor))
-        atomic_write(str(dep), json.dumps(dict({
+        rec = dict({
             "chainId": LOCAL_CHAIN_ID, "rpc": a.anvil_rpc, "rangeVerifier": self.rv, "verifier": verifier,
             "verifierKind": kind, "anchor": {"number": anchor, "hash": ahash, "stateRoot": aroot},
             "deployedAt": iso(), "backend": a.backend, "chain": a.chain, "settlementChainId": LOCAL_CHAIN_ID,
-            "sourceChainId": a.chain_id}, **extra)))
+            "sourceChainId": a.chain_id, "reason": (self.jump_info or {}).get("reason") or "start"}, **extra)
+        rc = self.last_create if self.two else None
+        if rc:
+            rec["deployTx"], rec["deployGas"] = rc.get("transactionHash"), int(rc.get("gasUsed") or "0x0", 16)
+        atomic_write(str(dep), json.dumps(rec))
+        deployments.deployed(self.live, rec)
         self.loop_event("deployed", message="range verifier %s (verifier %s, %s) anchored at block %d" % (
             self.rv, verifier, kind, anchor))
 
@@ -1200,6 +1207,7 @@ class Loop:
         rc = self.send_tx(None, self.initcodes[name] + args, gas=29_000_000)
         if int(rc["status"], 16) != 1 or not rc.get("contractAddress"):
             raise RuntimeError("%s deploy reverted: %s" % (name, rc.get("transactionHash")))
+        self.last_create = rc
         return rc["contractAddress"].lower()
 
     def deploy_airbender_stack(self):
@@ -2033,9 +2041,7 @@ class Loop:
         if self.pub:
             return
         if dep.exists():
-            old = self.live / "old"
-            old.mkdir(exist_ok=True)
-            os.replace(dep, old / ("deployment.%s.json" % iso().replace(":", "")))
+            deployments.retire_file(self.live, dep, self.live / "old", iso().replace(":", ""))
 
     def jump(self, reason):
         """Drops the open work and re-anchors a fresh contract at the head."""

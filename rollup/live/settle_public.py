@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import deployments  # noqa: E402
 import ethtx  # noqa: E402
 import settle_signer  # noqa: E402
 
@@ -388,23 +389,11 @@ class PublicSettle:
         """deployment.json is the current Multi; the one it replaces moves to live/old with retiredAt."""
         dep, old = self.live / "deployment.json", self.live / "old"
         if dep.exists():
-            try:
-                prev = json.loads(dep.read_text())
-            except (OSError, ValueError):
-                prev = None
-            old.mkdir(exist_ok=True)
-            stamp = time.strftime("%Y-%m-%dT%H%M%SZ", time.gmtime())
-            if isinstance(prev, dict):
-                prev["retiredAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                tmp = old / ("deployment.%s.json.tmp" % stamp)
-                tmp.write_text(json.dumps(prev))
-                os.replace(tmp, old / ("deployment.%s.json" % stamp))
-                dep.unlink()
-            else:
-                os.replace(dep, old / ("deployment.%s.json" % stamp))
+            deployments.retire_file(self.live, dep, old, time.strftime("%Y-%m-%dT%H%M%SZ", time.gmtime()))
         tmp = self.live / "deployment.json.tmp"
         tmp.write_text(json.dumps(rec))
         os.replace(tmp, dep)
+        deployments.deployed(self.live, rec)
         try:
             for f in sorted(old.glob("deployment.*.json"), key=lambda f: f.name)[:-OLD_DEPLOYMENTS_KEEP]:
                 f.unlink()
