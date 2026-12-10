@@ -75,10 +75,12 @@ constexpr std::chrono::seconds kStopDrainBound{60};
 // reads synthesized a leaf, and the two faults -- a stub whose flat row is
 // gone and, with --verify-stub-reads, a synthesized leaf whose keccak is not
 // the stored hash.
-void print_stub_stats(const zilkworm::host::HostDb& db) {
+std::string stub_stats_line(const zilkworm::host::HostDb& db) {
     const auto ss = db.stub_stats();
-    std::printf("stubs: written=%llu full=%llu probed=%llu  reads=%llu unresolved=%llu hash_bad=%llu  "
-                "faults by site: other=%llu prefetch=%llu backend=%llu walk=%llu\n",
+    char buf[320];
+    std::snprintf(buf, sizeof buf,
+                "stubs: written=%llu full=%llu probed=%llu  reads=%llu unresolved=%llu hash_bad=%llu  "
+                "faults by site: other=%llu prefetch=%llu backend=%llu walk=%llu",
                 static_cast<unsigned long long>(ss.leaves_stubbed),
                 static_cast<unsigned long long>(ss.leaves_full_no_preimage),
                 static_cast<unsigned long long>(ss.leaves_probed),
@@ -89,7 +91,10 @@ void print_stub_stats(const zilkworm::host::HostDb& db) {
                 static_cast<unsigned long long>(ss.faults_by_site[1]),
                 static_cast<unsigned long long>(ss.faults_by_site[2]),
                 static_cast<unsigned long long>(ss.faults_by_site[3]));
+    return buf;
 }
+
+void print_stub_stats(const zilkworm::host::HostDb& db) { std::printf("%s\n", stub_stats_line(db).c_str()); }
 
 //! Erigon's name for a chain, as its integration tool's --chain wants it.
 const char* erigon_chain_name(uint64_t chain_id) {
@@ -3187,13 +3192,17 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                         static_cast<unsigned long long>(nr.hash_fallbacks));
             if (diff_saver) {
                 const auto ds = diff_saver->stats();
-                if (sys_debug_on() || ds.failed != 0) {  // a failure is the operator's, a count is a meter
-                    std::printf("diff-saver written=%llu skipped=%llu failed=%llu\n",
-                                static_cast<unsigned long long>(ds.written), static_cast<unsigned long long>(ds.skipped),
-                                static_cast<unsigned long long>(ds.failed));
+                char buf[128];
+                std::snprintf(buf, sizeof buf, "diff-saver written=%llu skipped=%llu failed=%llu",
+                              static_cast<unsigned long long>(ds.written), static_cast<unsigned long long>(ds.skipped),
+                              static_cast<unsigned long long>(ds.failed));
+                if (ds.failed != 0) {
+                    std::printf("%s\n", buf);  // a failure is the operator's
+                } else if (sys_debug_wanted()) {
+                    sys_debugln(buf);  // a count is a meter: stdout at debug, else the --debug-log file
                 }
             }
-            if (sys_debug_on()) print_stub_stats(**db);
+            if (sys_debug_wanted()) sys_debugln(stub_stats_line(**db));
             std::fflush(stdout);
         }
     }

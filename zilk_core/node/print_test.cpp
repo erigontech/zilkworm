@@ -137,6 +137,16 @@ TEST_CASE("debug log: the gated meter goes into the file at info, nothing to std
     REQUIRE(file.find("newPayload") == std::string::npos);
     std::remove(path.c_str());
     std::remove((path + ".1").c_str());
+    // A plain-text debug line (the catch-up trace) takes the same route: not JSON, so only sys_debugln can carry it.
+    const std::string tpath = "print-test-debug-trace.txt";
+    std::remove(tpath.c_str());
+    sys_set_log_level(0);
+    REQUIRE(zilk_print_detail::debug_log_open(tpath, 1u << 20));
+    sys_debugln(std::string_view{"cl-catchup-commit trace: chunk 26490001..26490002 pending 3"});
+    zilk_print_detail::debug_log_close();
+    REQUIRE(out.text.str().find("cl-catchup-commit trace") == std::string::npos);  // info's stdout stays clean
+    REQUIRE(slurp(tpath).find("cl-catchup-commit trace: chunk 26490001..26490002") != std::string::npos);
+    std::remove(tpath.c_str());
     // The other direction: at debug the same gated line goes to stdout and not to the file.
     REQUIRE(zilk_print_detail::debug_log_open(path, 1u << 20));
     out.text.str("");  // the earlier lines are checked above
