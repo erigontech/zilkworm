@@ -5,14 +5,14 @@ cd "$(dirname "$0")"
 rev=$(grep -o 'rev = "[0-9a-f]*"' Cargo.toml | head -1 | cut -d'"' -f2)
 # Outside every workspace: cargo would take a nested checkout for a member.
 src=${AIRBENDER_44G_SRC:-${XDG_CACHE_HOME:-$HOME/.cache}/z6m/airbender-44g-$rev}
-if [ ! -f "$src/.patched6-$rev" ]; then
+patches=("$PWD"/patches/airbender_{preset_44g,worker_stack,no_word_fusion,aggregation,frame_join,shared_programs}.patch)
+mark=.patched-$(cat "${patches[@]}" | sha256sum | cut -c1-16)
+if [ ! -f "$src/$mark" ]; then
   rm -rf "$src" && mkdir -p "$src" && git init -q "$src"
   git -C "$src" fetch -q --depth 1 https://github.com/matter-labs/zksync-airbender.git "$rev"
   git -C "$src" checkout -q FETCH_HEAD
-  git -C "$src" apply "$PWD/patches/airbender_preset_44g.patch" "$PWD/patches/airbender_worker_stack.patch" \
-    "$PWD/patches/airbender_no_word_fusion.patch" "$PWD/patches/airbender_aggregation.patch" \
-    "$PWD/patches/airbender_frame_join.patch" "$PWD/patches/airbender_shared_programs.patch"
-  touch "$src/.patched6-$rev"
+  git -C "$src" apply "${patches[@]}"
+  touch "$src/$mark"
 fi
 url=https://github.com/matter-labs/zksync-airbender
 cfg=()
