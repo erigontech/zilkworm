@@ -114,15 +114,15 @@ span.ok{color:var(--ok);font-weight:600}span.no{color:var(--bad);font-weight:600
     <div class="kpi"><div class="lbl">Gas per settlement</div><div class="val" id="tGas"><span class="skel"></span></div><div class="foot" id="tGasF">&nbsp;</div></div>
   </section>
   <section class="charts">
-    <figure class="card"><figcaption><b>Last block to settlement</b><span class="sub">seconds</span>
+    <figure class="card"><figcaption><b>Last block to settlement</b><span class="sub">seconds, UTC axis</span>
       <span class="legend"><span><i class="lk" style="background:var(--ink)"></i>settled</span><span><i class="lk" style="background:var(--ink3)"></i>both proofs</span></span></figcaption>
       <svg class="plot" id="cSettle" tabindex="0" role="img" aria-label="Seconds from the last block of each range to both range proofs and to its settlement; the ranges table below holds the same values"></svg>
       <table class="pct" id="pct"></table></figure>
-    <figure class="card"><figcaption><b id="pvT">Range proof time</b><span class="sub">seconds</span>
+    <figure class="card"><figcaption><b id="pvT">Range proof time</b><span class="sub">seconds, UTC axis</span>
       <span class="legend"><span><i class="lk" style="background:var(--zisk)"></i>ZisK</span><span><i class="lk" style="background:var(--air)"></i>Airbender</span></span>
       <span class="seg mini" id="pv" role="group" aria-label="What the chart shows"><button type="button" data-v="work" title="GPU work per range, each leg's stages summed">GPU work</button><button type="button" data-v="ready" title="Time from each range's last block to its range proof being ready">Ready after last block</button></span></figcaption>
       <svg class="plot" id="cProve" tabindex="0" role="img" aria-label="GPU work per range of ZisK and of Airbender, or the time from the last block to each proof being ready; the ranges table below holds the same values"></svg></figure>
-    <figure class="card"><figcaption><b>Blocks settled</b><span class="sub" id="cCoverSub">share of blocks</span><span class="legend" id="cCoverKey"></span></figcaption>
+    <figure class="card"><figcaption><b>Blocks settled</b><span class="sub" id="cCoverSub">share of blocks, UTC axis</span><span class="legend" id="cCoverKey"></span></figcaption>
       <svg class="plot" id="cCover" tabindex="0" role="img" aria-label="Share of the chain's blocks covered by a settled range, per interval; unproved blocks appear as lines in the table below"></svg></figure>
   </section>
   <section class="card tcard hidden" id="focus"></section>
@@ -173,7 +173,7 @@ const tail = (a, b) => String(a).slice(-3) + "–" + String(b).slice(-3);
 const short = x => UI.short(x);
 const size = b => b == null ? null : b >= 1e6 ? fmt(b/1e6, 1) + " MB" : fmt(b/1e3, 1) + " kB";
 const big = n => n == null ? null : n >= 1e9 ? fmt(n/1e9, 2) + " G" : n >= 1e6 ? fmt(n/1e6, 1) + " M" : int(n);
-const clock = t => new Date(t*1000).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"});
+const clock = t => new Date(t*1000).toISOString().slice(11, 16);
 const stamp = t => new Date(t*1000).toISOString().replace("T", " ").slice(0, 19) + " UTC";
 const ext = UI.ext;
 const SYS = {zisk:["ZisK", "--zisk"], airbender:["Airbender", "--air"]};
@@ -612,7 +612,7 @@ function rangeRow(r, colspan, fixed){
   tr.onkeydown = e => { if (e.key === "Enter" || e.key === " "){ e.preventDefault(); toggle(); } };
   return tr;
 }
-const HEADS = [["Range"], ["Time", null, "UTC time of the range's last block"], ["Proofs", null, "ZisK and Airbender range proofs; hover a cell for what each is"], ["Proofs ready", "num lowpri", "from the range's last block to both range proofs being ready"], ["Settled", null, "settlement state on L1"], ["Settled in", "num lowpri", "from the range's last block to its settlement transaction"], ["Transaction", "lowpri"]];
+const HEADS = [["Range"], ["Time (UTC)", null, "Time of the range's last block"], ["Proofs", null, "ZisK and Airbender range proofs; hover a cell for what each is"], ["Proofs ready", "num lowpri", "from the range's last block to both range proofs being ready"], ["Settled", null, "settlement state on L1"], ["Settled in", "num lowpri", "from the range's last block to its settlement transaction"], ["Transaction", "lowpri"]];
 function tableOf(items, hit){
   const body = h("tbody");
   let lastLive = null;

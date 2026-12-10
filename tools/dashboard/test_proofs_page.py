@@ -148,10 +148,17 @@ class TimeColumn(unittest.TestCase):
         self.assertEqual(out[2]["text"], "Dec 6, 08:00:00")
         self.assertIsNone(out[3])
 
+    def test_chart_clock_is_utc_and_labelled(self):
+        out = run_js(page(), ["const clock"], "clock(%d)" % (NOW - 3600 * 3 - 300))
+        self.assertEqual(out, "04:55")
+        src = page()
+        self.assertNotIn("toLocaleTimeString", src)
+        self.assertEqual(src.count("UTC axis"), 3)
+
     def test_time_is_the_second_column(self):
         src = page()
         heads = re.search(r"const HEADS = (\[.*\]);", src).group(1)
-        self.assertEqual(re.findall(r'\["([^"]+)"', heads)[:2], ["Range", "Time"])
+        self.assertEqual(re.findall(r'\["([^"]+)"', heads)[:2], ["Range", "Time (UTC)"])
         self.assertNotIn("Block age", src)
         self.assertIn("range(r.first, r.last)), timeCell(r.last_ts)", src)
 

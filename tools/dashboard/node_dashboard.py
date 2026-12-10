@@ -621,13 +621,30 @@ def _node_line(l):
     return ("error" if ERRWORD.search(body) else "info"), body
 
 
+def _utc(mon, day, hms, now=None):
+    """Local wall time of a log line as UTC HH:MM:SS; the year is the latest one not in the future."""
+    now = now or time.time()
+    y = time.localtime(now).tm_year
+    for yy in (y, y - 1):
+        try:
+            t = time.mktime((yy, mon, day, int(hms[0:2]), int(hms[3:5]), int(hms[6:8]), 0, 0, -1))
+        except (ValueError, OverflowError):
+            return hms
+        if t <= now + 86400:
+            return time.strftime("%H:%M:%S", time.gmtime(t))
+    return hms
+
+
+_MON = {m: i + 1 for i, m in enumerate("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split())}
+
+
 def _other_line(l):
-    m = re.match(r"^\[(\w+)\]\s*\[[\d-]+\|([\d:.]+)\]\s*(.*)$", l)  # [INFO] [11-30|20:14:14.728] msg
+    m = re.match(r"^\[(\w+)\]\s*\[(\d+)-(\d+)\|([\d:.]+)\]\s*(.*)$", l)  # [INFO] [11-30|20:14:14.728] msg
     if m:
-        return m.group(2)[:8], LVL.get(m.group(1).upper(), "info"), m.group(3)
-    m = re.match(r"^\w{3} \d+ ([\d:]{8})\.\d+\s+(\w+)\s+(.*)$", l)  # Nov 30 20:20:41.000 INFO  msg
-    if m:
-        return m.group(1), LVL.get(m.group(2).upper(), "info"), m.group(3)
+        return _utc(int(m.group(2)), int(m.group(3)), m.group(4)[:8]), LVL.get(m.group(1).upper(), "info"), m.group(5)
+    m = re.match(r"^(\w{3}) +(\d+) ([\d:]{8})\.\d+\s+(\w+)\s+(.*)$", l)  # Nov 30 20:20:41.000 INFO  msg
+    if m and m.group(1) in _MON:
+        return _utc(_MON[m.group(1)], int(m.group(2)), m.group(3)), LVL.get(m.group(4).upper(), "info"), m.group(5)
     return "", ("error" if ERRWORD.search(l) else "info"), l
 
 

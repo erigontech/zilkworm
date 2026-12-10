@@ -274,7 +274,7 @@ class Pages(unittest.TestCase):
         self.assertIn("title:c.reason", page)
         self.assertNotIn('id="twoNote"', page)
         for want in ('["2 of 2", "Both range proofs', "not the guest program (one code base) or which fork is canonical",
-                     "the anchor is chosen by the operator and is not proved", '"failed range"', '["Time", null',"function gapNote"):
+                     "the anchor is chosen by the operator and is not proved", '"failed range"', '["Time (UTC)", null',"function gapNote"):
             self.assertIn(want, page)
         self.assertNotIn('["Last block"', page)
         self.assertNotIn("the total is below the work", page)
@@ -285,7 +285,7 @@ class Pages(unittest.TestCase):
         page = self.read("proofs_view.html")
         heads = re.search(r"const HEADS = (\[.*\]);", page).group(1)
         names = re.findall(r'\["([^"]+)"', heads)
-        self.assertEqual(names, ["Range", "Time", "Proofs", "Proofs ready", "Settled", "Settled in", "Transaction"])
+        self.assertEqual(names, ["Range", "Time (UTC)", "Proofs", "Proofs ready", "Settled", "Settled in", "Transaction"])
         self.assertIn("r.proved_s", page)
         cell = page[page.index("function legState"):page.index("function settledCell")]
         self.assertNotIn("l.ms", cell)
