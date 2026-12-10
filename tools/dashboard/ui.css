@@ -136,6 +136,7 @@ ol.steps .nt{font-size:13px;color:var(--ink2);line-height:1.35}
 .ip .lane .nm{font:600 12px/1.6 var(--sans);letter-spacing:.09em;text-transform:uppercase}
 .ip .lane .rg{font:500 14px var(--mono)}
 .ip .lane .st{grid-column:2;font:500 13px var(--mono);color:var(--ink)}
+.ip .lane .nw{white-space:nowrap}
 .ip .lane .ex,.ip .ex{grid-column:2;font-size:13px;color:var(--ink2);line-height:1.35;min-height:17px}
 .ip .lane.idle .rg,.ip .lane.idle .st{color:var(--ink2)}
 .ip .lane.done .bar{background:var(--ink)}

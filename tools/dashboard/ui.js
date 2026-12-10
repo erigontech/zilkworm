@@ -391,7 +391,7 @@ function panels3(el, P, o){
   const prover = k => { const x = P[k], nm = SYS[k][0], c = k === "zisk" ? "z" : "a";
     if (x && x.state === "running") return lane(c + " now", nm, sp(x.first, x.last), [x.stage, " ", clockOf(x.start, sk)], [x.note, x.queued ? `${x.queued} queued` : null].filter(Boolean).join(" · "));
     const l = x && x.prev;
-    return lane(c + " idle", nm, "idle", l ? `last finished ${sp(l.first, l.last)}` + (l.ms != null ? ` in ${secs(l.ms)}` : "") : (o.noProver || "nothing finished yet"), x && x.queued ? `${x.queued} queued` : null); };
+    return lane(c + " idle", nm, "idle", l ? [`last finished ${sp(l.first, l.last)}`, l.ms != null ? [" in ", h("span", {class:"nw"}, secs(l.ms))] : null] : (o.noProver || "nothing finished yet"), x && x.queued ? `${x.queued} queued` : null); };
   const s = P.settle || {}, ls = s.prev, WORD = {sending:"sending", confirming:"confirming", queued:"queued", waiting:"waiting"};
   const cur = s.state && s.state !== "idle"
     ? lane("now", "Posting", sp(s.first, s.last), [s.tx ? (s.url ? ext(s.url, short(s.tx), "txbig", s.tx) : short(s.tx)) : null, s.tx ? " " : null, WORD[s.state] || s.state, " ", clockOf(s.start, sk)],

@@ -164,7 +164,7 @@ console.log(JSON.stringify(res));
         self.assertIn("Posting 49720651-49720660", o["text"][2])
         self.assertIn("2 of 2", o["text"][2])
         self.assertIn("idle", out[-1]["text"][1])
-        self.assertIn("last finished 49720661-49720670 in", out[-1]["text"][1])
+        self.assertRegex(out[-1]["text"][1], r"last finished 49720661-49720670 +in +[0-9.]+ s")
 
     def test_hero_figure_then_track_then_in_flight_at_every_width(self):
         for name in ("proofs_view.html", "eez_view.html"):
@@ -375,3 +375,15 @@ const ch = heroFlight(d), d2 = {head:49723040, node_head:49723040};
 console.log(JSON.stringify([ch, d.head, d.node_head, d.head_ts, heroFlight(d2), d2.head]));""" % fn
         self.assertEqual(self.node(js), [True, 49723037, 49723037, 1000, False, 49723040])
         self.assertIn("D.head > b.tip ? Object.assign({}, R.panels, {blocks:Object.assign({}, b, {tip:D.head", src)
+
+
+class SmallFixes(unittest.TestCase):
+    def test_verify_names_the_standalone_verifier_and_lane_time_stays_whole(self):
+        p, ui = read("proofs_view.html"), read("ui.js")
+        self.assertIn('"the standalone range verifier on Sepolia holds the expected keys"', p)
+        self.assertNotRegex(p, r'"the range verifier on Sepolia|`the range verifier differs|"compare the range verifier')
+        self.assertIn('[" in ", h("span", {class:"nw"}, secs(l.ms))]', ui)
+        self.assertIn(".ip .lane .nw{white-space:nowrap}", read("ui.css"))
+
+    def test_not_settled_key_only_when_something_is_unsettled(self):
+        self.assertIn('t.settled_blocks < t.blocks ? h("span", null, h("i", {class:"box", style:"background:var(--rule)"}), "not settled") : null', read("proofs_view.html"))

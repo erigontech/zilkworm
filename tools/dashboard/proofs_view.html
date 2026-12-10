@@ -231,7 +231,7 @@ function charts(){
   $("cShare").textContent = t.blocks ? fmt(100 * t.settled_blocks / t.blocks, t.settled_blocks === t.blocks ? 0 : 1) + "%" : "–";
   $("cShareF").textContent = t.blocks ? `${int(t.settled_blocks)} of ${int(t.blocks)} blocks in a settled range` : "";
   UI.columns($("cCover"), SER.coverage, SER.bucket_s, {x0:SER.since, x1:D.now, now:D.now, H:176});
-  clear($("cCoverKey")).append(h("span", null, h("i", {class:"box", style:"background:var(--ink)"}), "settled"), h("span", null, h("i", {class:"box", style:"background:var(--rule)"}), "not settled"));
+  clear($("cCoverKey")).append(h("span", null, h("i", {class:"box", style:"background:var(--ink)"}), "settled"), t.settled_blocks < t.blocks ? h("span", null, h("i", {class:"box", style:"background:var(--rule)"}), "not settled") : null);
  
   UI.spark($("sGas"), raw.map(p => p.gas));
   percentiles();
@@ -360,7 +360,7 @@ function verifyIt(){
   const same = (a, b) => b == null ? null : a != null && String(a).toLowerCase() === String(b).toLowerCase();
   const mk = r => r == null ? h("span", {class:"small"}, " (not pinned)") : h("span", {class:r ? "ok" : "no"}, r ? " · matches" : " · DIFFERS");
   const hv = (a, b) => h("span", null, h("span", {class:"hash"}, a == null ? "not read yet" : a), a == null ? null : mk(same(a, b)));
-  sumOf("ver", on.match === true ? "the range verifier on Sepolia holds the expected keys" : on.match === false ? `the range verifier differs from the expected keys (${(on.diffs || []).join(", ")})` : "compare the range verifier on Sepolia with the expected keys");
+  sumOf("ver", on.match === true ? "the standalone range verifier on Sepolia holds the expected keys" : on.match === false ? `the standalone range verifier differs from the expected keys (${(on.diffs || []).join(", ")})` : "compare the standalone range verifier on Sepolia with the expected keys");
   const legBlock = i => { const n = names[i] || `leg ${i}`, want = ex[n] || {}, l = legs[i] || {};
     return h("div", null, h("h3", null, `${(SYS[n] || [n])[0]} keys`), dl([["verifier contract", h("span", {class:"hash"}, l.verifier || "not read yet")],
       ["programVK", hv(l.programVK, want.programVK)], ["rootC", hv(l.rootC, want.rootC)], ["recurserVK", hv(l.recurserVK, want.recurserVK)]])); };
