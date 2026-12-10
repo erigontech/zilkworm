@@ -604,6 +604,62 @@ TEST_CASE("prove server: two GPU workers prove two block proofs concurrently", "
     CHECK(children_of(s.pid) == 0);
 }
 
+TEST_CASE("prove server: live GPU fields in health from the stats command", "[prove_server]") {
+    Fixture fx("gpu_stats");
+    const std::vector<std::string> keys = {"utilizationPct", "memUsedMiB", "temperatureC", "powerW"};
+    auto gpu_args = [&](const std::string& cmd) {
+        auto a = fx.server_args(fx.dir / "jobs");
+        a.insert(a.end(), {"--gpus", "0,1", "--gpu", "--gpu-stats-cmd", cmd});
+        return a;
+    };
+    auto sampled = [&](const Server& s) {
+        json g;
+        for (int i = 0; i < 100; ++i) {
+            g = http(s.port, "GET", "/v1/health").j()["gpus"];
+            if (!g[0]["utilizationPct"].is_null()) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        return g;
+    };
+    auto empty = fx.server_args(fx.dir / "jobs");
+    empty.insert(empty.end(), {"--gpu-stats-cmd", " "});
+    CHECK(run_server_exit(empty) == 2);
+    {
+        const fs::path smi = script(fx.dir, "smi.sh", "echo '0, 37, 1234, 55, 210.50'\necho '1, [N/A], 0, 40, [N/A]'");
+        Server s(gpu_args(smi.string() + " --query"), fx.dir / "srv");
+        const json g = sampled(s);
+        INFO(g.dump());
+        REQUIRE(g.size() == 2);
+        CHECK(g[0]["utilizationPct"] == 37);
+        CHECK(g[0]["memUsedMiB"] == 1234);
+        CHECK(g[0]["temperatureC"] == 55);
+        CHECK(g[0]["powerW"].get<double>() == 210.5);
+        CHECK(g[1]["utilizationPct"].is_null());
+        CHECK(g[1]["memUsedMiB"] == 0);
+        CHECK(g[1]["temperatureC"] == 40);
+        CHECK(g[1]["powerW"].is_null());
+    }
+    // Missing or failing command: fields present, null.
+    for (const std::string& cmd : {(fx.dir / "no-such-smi").string(), script(fx.dir, "bad.sh", "echo '0, 1, 2, 3, 4'; exit 1").string()}) {
+        INFO(cmd);
+        Server s(gpu_args(cmd), fx.dir / ("srv_" + fs::path(cmd).stem().string()));
+        const fs::path ran = fx.dir / "jobs" / ".server" / "gpu_stats.log";
+        for (int i = 0; i < 100 && slurp(ran).find(cmd) == std::string::npos; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        REQUIRE(slurp(ran).find(cmd) != std::string::npos);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        const Reply h = http(s.port, "GET", "/v1/health");
+        INFO(h.status << " " << h.body);
+        REQUIRE(h.status == 200);
+        const json g = h.j()["gpus"];
+        REQUIRE(g.size() == 2);
+        for (const auto& e : g)
+            for (const auto& k : keys) {
+                CHECK(e.contains(k));
+                CHECK(e[k].is_null());
+            }
+    }
+}
+
 TEST_CASE("prove server: job dependencies and concurrent submits", "[prove_server]") {
     Fixture fx("deps");
     std::ofstream(fx.dir / "slow") << "1";

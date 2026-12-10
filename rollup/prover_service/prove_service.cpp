@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -65,6 +66,7 @@ constexpr uint64_t kMaxRangeSize = 10000;
 constexpr size_t kServerZstdRatio = 8;
 // zstd decode budget, in max bodies.
 constexpr uint64_t kZstdBudgetBodies = 2;
+constexpr int kGpuStatsPeriodS = 10;
 
 uint64_t now_ms() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count());
@@ -122,6 +124,31 @@ Result<std::vector<int>> parse_gpu_list(std::string_view rest) {
     }
     if (gpus.empty()) return fail("GPU list is empty");
     return gpus;
+}
+
+// nvidia-smi csv rows "index, util, memMiB, tempC, powerW"; a field that is not a number is null.
+std::map<int, json> parse_gpu_stats(const std::string& text) {
+    std::map<int, json> out;
+    std::istringstream lines(text);
+    for (std::string line; std::getline(lines, line);) {
+        std::vector<std::string> f;
+        std::istringstream cells(line);
+        for (std::string c; std::getline(cells, c, ',');) {
+            const auto b = c.find_first_not_of(" \t\r"), e = c.find_last_not_of(" \t\r");
+            f.push_back(b == std::string::npos ? "" : c.substr(b, e - b + 1));
+        }
+        uint64_t idx = 0;
+        if (f.size() != 5 || !parse_u64(f[0], idx) || idx > 63) continue;
+        auto num = [](const std::string& c, bool integral) -> json {
+            char* end = nullptr;
+            const double v = std::strtod(c.c_str(), &end);
+            if (c.empty() || end != c.c_str() + c.size() || !std::isfinite(v)) return nullptr;
+            return integral ? json(static_cast<int64_t>(std::llround(v))) : json(v);
+        };
+        out[static_cast<int>(idx)] = {{"utilizationPct", num(f[1], true)}, {"memUsedMiB", num(f[2], true)},
+                                      {"temperatureC", num(f[3], true)}, {"powerW", num(f[4], false)}};
+    }
+    return out;
 }
 
 HttpResponse reply(int status, const json& j) {
@@ -335,6 +362,8 @@ struct Options {
     size_t program_retain = 32;     // finished program (range proof) jobs kept
     uint64_t orphan_age_s = 3600;   // failed jobs outside any range are removed after this; 0: keep
     fs::path disk_path;             // usage reported in health; default: the jobs dir's parent
+    std::vector<std::string> gpu_stats_cmd = {"nvidia-smi", "--query-gpu=index,utilization.gpu,memory.used,temperature.gpu,power.draw",
+                                              "--format=csv,noheader,nounits"};
 };
 
 struct Outcome {
@@ -455,6 +484,8 @@ private:
     std::optional<Job> find_job(const std::string& id);
 
     HttpResponse health();
+    // Samples gpu_stats_cmd every kGpuStatsPeriodS into gpu_live_.
+    void gpu_stats_loop();
     struct Upload {
         uint64_t ms = 0, wire_bytes = 0;
     };
@@ -601,6 +632,9 @@ private:
     std::map<std::string, PreExec> pre_;   // block_mu_
     std::thread pre_exec_;
     std::vector<std::thread> verifiers_;
+    std::mutex gpu_mu_;
+    std::map<int, json> gpu_live_;  // gpu_mu_; by nvidia-smi index
+    std::thread gpu_stats_;
 };
 
 std::optional<Job> Service::find_job(const std::string& id) {
@@ -820,6 +854,8 @@ void Service::start_workers() {
         }
     }
     pre_exec_ = std::thread([this] { pre_execute_loop(); });
+    const bool any_gpu = std::any_of(provers_.begin(), provers_.end(), [](const auto& p) { return !p.second.spec.gpus.empty(); });
+    if (any_gpu && !o_.gpu_stats_cmd.empty()) gpu_stats_ = std::thread([this] { gpu_stats_loop(); });
     for (unsigned i = 0; i < o_.range_verify_threads; ++i) verifiers_.emplace_back([this] { verify_loop(); });
 }
 
@@ -834,6 +870,7 @@ void Service::stop() {
     for (auto& w : workers_)
         if (w.joinable()) w.join();
     if (pre_exec_.joinable()) pre_exec_.join();
+    if (gpu_stats_.joinable()) gpu_stats_.join();
     for (auto& v : verifiers_)
         if (v.joinable()) v.join();
     for (auto& [name, p] : provers_)
@@ -1629,6 +1666,23 @@ uint64_t tree_bytes(const fs::path& d) {
     return bytes;
 }
 
+void Service::gpu_stats_loop() {
+    const fs::path d = o_.jobs_dir / ".server";
+    while (!stopping()) {
+        std::error_code ec;
+        fs::remove(d / "gpu_stats.log", ec);
+        auto ran = run_command(o_.gpu_stats_cmd, d / "gpu_stats.log", std::chrono::seconds(kGpuStatsPeriodS), d / "gpu_stats.txt",
+                               [this] { return stopping(); });
+        auto text = ran ? read_file(d / "gpu_stats.txt") : Result<std::string>(fail(""));
+        auto live = text ? parse_gpu_stats(*text) : std::map<int, json>();
+        {
+            std::lock_guard lock(gpu_mu_);
+            gpu_live_ = std::move(live);
+        }
+        for (int i = 0; i < kGpuStatsPeriodS * 5 && !stopping(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+}
+
 HttpResponse Service::health() {
     json gpus = json::array();
     const json& hw_gpus = hardware_.contains("gpus") && hardware_["gpus"].is_array() ? hardware_["gpus"] : json::array();
@@ -1637,7 +1691,13 @@ HttpResponse Service::health() {
     for (int g : all_gpus) {
         const bool known = g >= 0 && static_cast<size_t>(g) < hw_gpus.size();
         const json& hg = known ? hw_gpus[static_cast<size_t>(g)] : json::object();
-        gpus.push_back({{"index", g}, {"model", hg.value("model", json(nullptr))}, {"memMiB", hg.value("memMiB", json(nullptr))}});
+        json e = {{"index", g}, {"model", hg.value("model", json(nullptr))}, {"memMiB", hg.value("memMiB", json(nullptr))}};
+        for (const char* k : {"utilizationPct", "memUsedMiB", "temperatureC", "powerW"}) e[k] = nullptr;
+        {
+            std::lock_guard lock(gpu_mu_);
+            if (const auto it = gpu_live_.find(g); it != gpu_live_.end()) e.update(it->second);
+        }
+        gpus.push_back(std::move(e));
     }
     size_t queued = 0, running = 0, workers = 0;
     std::map<std::string, std::pair<size_t, size_t>> per;
@@ -3060,6 +3120,8 @@ constexpr const char* kUsage =
     "                         as failed 'skipped: ...'; [--airbender-block-retain N (200; 0: keep all)] finished per-block jobs\n"
     "                        [--program-retain N (32)] finished program (range proof) jobs; [--orphan-age-s N (3600; 0: keep)]\n"
     "                         failed jobs outside any range; [--disk-path DIR (the jobs dir's parent)] usage shown in /v1/health\n"
+    "                        [--gpu-stats-cmd 'CMD ARG' (nvidia-smi --query-gpu=index,utilization.gpu,...)]: live GPU fields\n"
+    "                         in /v1/health gpus[], sampled every 10 s; null when it fails\n"
     "                        --guest-cmd PATH [--guest-arg ARG]... [--allow-fake-guest] [--guest-timeout SECONDS]\n"
     "                        --zisk-cli PATH --zisk-dev-cli PATH --zisk-host PATH --guest-elf PATH [--aggregation-toml PATH]\n"
     "                        (--keys-json FILE | --program-vk HEX --root-c HEX --recurser-vk HEX)\n"
@@ -3084,7 +3146,7 @@ int run_prove_server(const std::vector<std::string>& args, std::ostream& out, st
                                    "--airbender-guest", "--airbender-vk", "--airbender-idle-s", "--airbender-timeout-s",
                                    "--airbender-range-guest", "--airbender-calldata", "--airbender-range-max-blocks",
                                    "--airbender-block-max-lag", "--airbender-block-max-age-s", "--airbender-block-retain",
-                                   "--program-retain", "--orphan-age-s", "--disk-path", "--max-blocks-per-proof", "--range-batching", "--range-batch-steps", "--range-batch-min"};
+                                   "--program-retain", "--orphan-age-s", "--disk-path", "--gpu-stats-cmd", "--max-blocks-per-proof", "--range-batching", "--range-batch-steps", "--range-batch-min"};
         f.insert(std::begin(kBackendValueFlags), std::end(kBackendValueFlags));
         return f;
     }();
@@ -3156,6 +3218,13 @@ int run_prove_server(const std::vector<std::string>& args, std::ostream& out, st
             if (opt.contains(f)) return usage(std::string(f) + " needs --gpu-pool");
     }
     for (const char* f : {"--gpu-pool", "--gpu-free-mib", "--gpu-mem-cmd", "--gpu-pool-poll-ms"}) opt.erase(f);
+    if (opt.contains("--gpu-stats-cmd")) {
+        o.gpu_stats_cmd.clear();
+        std::istringstream words(opt["--gpu-stats-cmd"]);
+        for (std::string w; words >> w;) o.gpu_stats_cmd.push_back(w);
+        if (o.gpu_stats_cmd.empty()) return usage("--gpu-stats-cmd is empty");
+        opt.erase("--gpu-stats-cmd");
+    }
     if (pooled) {
         legacy_gpus = o.pool.gpus;
     } else if (opt.contains("--gpus")) {
