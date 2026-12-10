@@ -947,18 +947,16 @@ class RespecRun {
     //! for `pick` to see. `map3_async` (--map3-async): the second map's fill is a job of the rounds' pool
     //! (map3_fill), not the plan's sweep's own; the third round and the fed hook wait for it (fill_ready_).
     //! `fed_defer` (--fed-defer): the fed hook's twice-updated supersede is applied by the third round's readers
-    //! (flush_fed3), after the map's own supersede has run on the fed thread. `plan_worker` (--respec-plan worker):
-    //! the plan's sweep is plan_sweep's, on a respec/late-sweep worker, not the engine thread's plan -- the run
-    //! keeps its sweep going then, its queue grows while the rounds pick.
+    //! (flush_fed3), after the map's own supersede has run on the fed thread.
     RespecRun(ReuseTable& table, const Block& block, bool round3 = false, bool late = false, bool map3_async = false,
-              bool fed_defer = false, bool plan_worker = false)
-        : table_{table}, block_{block}, round3_{round3}, late_sweep_{late || plan_worker}, map3_async_{map3_async && round3},
-          fed_defer_{fed_defer && round3}, plan_worker_{plan_worker} {}
+              bool fed_defer = false)
+        : table_{table}, block_{block}, round3_{round3}, late_sweep_{late}, map3_async_{map3_async && round3},
+          fed_defer_{fed_defer && round3} {}
 
     //! The prediction: one sweep over the first captures, in transaction order, that builds the version map, marks the
     //! transactions that are predicted to conflict (ReuseTable::predict) and queues those that can be run again. Before
     //! any thread starts, and before the serial pass reaches the first transaction -- under --respec-late-sweep the
-    //! sweep still stands before the pass (respec_plan makes it there); what keeps going beside the pass is only the
+    //! sweep still stands before the pass; what keeps going beside the pass is only the
     //! part of it the plan could not make yet (sweep_late).
     //!
     //! The map takes the first read of an account by its first writer for the parent's value of it. That holds as long as
@@ -975,9 +973,7 @@ class RespecRun {
     //! plan always swept -- late too (the late flag never covers less than the base
     //! plan's), with the first captures that were not published yet left to `sweep_late` on a thread of the rounds'
     //! pool. `plan` is the whole of it on the calling thread, as it always ran: everything swept to
-    //! the end before any thread of the rounds is started. With --respec-plan worker the set-up is `plan_setup`'s
-    //! (the engine thread) and the sweep is `plan_sweep`'s (a worker of the rounds' pool), while the serial pass
-    //! goes on. The queue is published as it grows (`jobs_end_` over a reserved `jobs_`, so that a job's place in it is
+    //! the end before any thread of the rounds is started. The queue is published as it grows (`jobs_end_` over a reserved `jobs_`, so that a job's place in it is
     //! good for ever), and `pick` waits for the sweep's remainder while it may still queue.
     void plan_begin() {
         table_.enable_round_two();
@@ -1040,38 +1036,11 @@ class RespecRun {
         const auto t0 = Clock::now();
         plan_begin();
         sweep_from();
-        plan_done_.store(true, std::memory_order_release);
         late_ns_ = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count());
         map_ns_ = late_ns_;
         if (!late_sweep_) sweep_done_.store(true, std::memory_order_release);
         plan_predicted_ = predicted_.load(std::memory_order_relaxed);
         plan_queued_ = static_cast<uint32_t>(jobs_end_.load(std::memory_order_acquire));
-    }
-
-    //! --respec-plan worker: the plan's set-up on the engine thread -- what the serial pass reads as it goes (the table's
-    //! round-two slots and callbacks, the maps) -- timed into map_ns_. The sweep itself is plan_sweep's, on a
-    //! re-speculation worker.
-    void plan_setup() {
-        const auto t0 = Clock::now();
-        plan_begin();
-        map_ns_ = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count());
-    }
-
-    //! --respec-plan worker: the plan's sweep on a respec/late-sweep worker, beside the serial pass and the rounds'
-    //! workers. plan_setup has run (the engine thread), so the maps and the table it fills are the pass's to read; the
-    //! jobs it queues are published one by one, as the late sweep's always were. `cancel` (the block is over): the rest of
-    //! the sweep is of no use, and the workers must not wait for it -- what it made stands, and its checks judge what is
-    //! used.
-    void plan_sweep(const std::atomic<bool>& cancel) noexcept {
-        const auto t0 = Clock::now();
-        try {
-            sweep_from(&cancel);
-        } catch (...) {
-        }
-        worker_map_ns_ = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count());
-        plan_predicted_ = predicted_.load(std::memory_order_relaxed);
-        plan_queued_ = static_cast<uint32_t>(jobs_end_.load(std::memory_order_acquire));
-        plan_done_.store(true, std::memory_order_release);
     }
 
     //! The late sweep (--respec-late-sweep, spec_pass.cpp): on a thread of the rounds' pool, beside its workers and the
@@ -1122,14 +1091,11 @@ class RespecRun {
     //! --map3-async: the second map, filled here on a thread of the rounds' pool, in the order the sweep met the
     //! transactions -- the order, base and marking it gets when the sweep fills it. The map is a help: whatever a
     //! capture says, the third round's checks judge it. A fill that could not be made leaves the map as it stands and
-    //! still says it is ready (nothing may wait for a fill that will not come). `cancel` (the block is over): stop at
-    //! the next 8-entry mark -- the checks judge what the half-filled map says.
-    void map3_fill(const std::atomic<bool>* cancel = nullptr) noexcept {
+    //! still says it is ready (nothing may wait for a fill that will not come).
+    void map3_fill() noexcept {
         if (!map3_async_) return;
         try {
-            for (size_t k = 0; k < fill_.size(); ++k) {
-                if (cancel != nullptr && (k & 7u) == 0 && cancel->load(std::memory_order_relaxed)) break;
-                const FillEntry& e = fill_[k];
+            for (const FillEntry& e : fill_) {
                 if (late_sweep_) {
                     map3_.add_lk(e.tx, *e.cap, e.conflict);
                 } else {
@@ -1143,7 +1109,6 @@ class RespecRun {
 
     bool map3_async() const noexcept { return map3_async_; }  //!< --map3-async: the fill is the pool's job
     bool late_sweep() const noexcept { return late_sweep_; }  //!< --respec-late-sweep: the sweep kept going beside the pass
-    bool plan_worker() const noexcept { return plan_worker_; }  //!< --respec-plan worker: the sweep is plan_sweep's, off the engine thread
     //! The late sweep's own figures (--respec-late-sweep): first captures it predicted and queued after the plan, and
     //! the time the sweeping took beside the pass. None of it without the flag. The plan's own sweep is what
     //! these are the difference from: what the plan had predicted and queued by the end of plan().
@@ -1170,11 +1135,9 @@ class RespecRun {
     //! is the late plan's, whose maps the late sweep and the rounds'
     //! threads go on reading after it: predict_add answers and fills as one, add_lk for the second map. One
     //! transaction at a time, in order, as the plan always swept; a capture that never came is passed by,
-    //! as it always was -- the late sweep's to revisit when it comes. `cancel` (--respec-plan worker, the block
-    //! over): stop at the next 8-transaction mark -- nobody runs what it would queue.
-    void sweep_from(const std::atomic<bool>* cancel = nullptr) {
+    //! as it always was -- the late sweep's to revisit when it comes.
+    void sweep_from() {
         for (; cursor_ < n_; ++cursor_) {
-            if (cancel != nullptr && (cursor_ & 7u) == 0 && cancel->load(std::memory_order_relaxed)) break;
             const TxCapture* cap = table_.ready(cursor_);
             if (cap == nullptr) {
                 if (late_sweep_) late_revisit_.push_back(static_cast<uint32_t>(cursor_));
@@ -1188,8 +1151,7 @@ class RespecRun {
                 // the order-aware query (the late sweep's) is the one to ask: the state before the transaction, with
                 // what the pass already said of a later one left standing. A forward query would see that later
                 // transaction's versions as conflicts and name writers that were never queued.
-                p = plan_worker_ ? map_.predict_insert(tx, *cap, block_.transactions[cursor_], table_.per_field)
-                                  : map_.predict_add(tx, *cap, block_.transactions[cursor_], table_.per_field);
+                p = map_.predict_add(tx, *cap, block_.transactions[cursor_], table_.per_field);
             } else {
                 p = map_.predict(tx, *cap, block_.transactions[cursor_], table_.per_field);
             }
@@ -1429,7 +1391,6 @@ class RespecRun {
     }
     uint64_t map_ns() const noexcept { return map_ns_; }
     //! --respec-plan worker: the plan's sweep on the worker, beside map_ns()'s set-up on the engine thread (0 in engine mode).
-    uint64_t worker_map_ns() const noexcept { return worker_map_ns_; }
     const std::vector<uint32_t>& jobs() const noexcept { return jobs_; }
 
     //! --log-detail chain meter: the plan's sweep's predicted-conflict graph. Edge w -> i: w in i's Prediction::deps
@@ -1601,7 +1562,7 @@ class RespecRun {
                     // workers leave it to them, and the third round is not held by it -- whatever it queued after
                     // that is for a transaction the pass executes itself. --respec-plan worker also waits for the
                     // plan's own sweep first: until it is over, no revisit is known and the jobs are still to come.
-                    if (late_sweep_ && plan_done_.load(std::memory_order_acquire) && !late_useful()) return kNoJob;
+                    if (late_sweep_ && !late_useful()) return kNoJob;
                     std::this_thread::sleep_for(std::chrono::microseconds(100));
                     continue;
                 }
@@ -1752,7 +1713,6 @@ class RespecRun {
     const bool late_sweep_;          //!< --respec-late-sweep: the sweep kept going while the pass runs (sweep_late)
     const bool map3_async_;          //!< --map3-async: the second map's fill is the rounds' pool's job (map3_fill)
     const bool fed_defer_;           //!< --fed-defer: the fed hook's twice-updated supersede waits for map3_'s readers
-    const bool plan_worker_;         //!< --respec-plan worker: the sweep is plan_sweep's, on a worker of the rounds' pool
     VersionMap map_;
     VersionMap map3_;                //!< round three: the twice-updated map; empty sweep unless round3_
     std::mutex fed_mu_;              //!< --fed-defer: the fed thread appends, a pool thread swaps (flush_fed3)
@@ -1772,8 +1732,6 @@ class RespecRun {
     std::atomic<size_t> late_pos_{0};     //!< the revisit the late sweep stands on (its own progress, which
                                           //!< pick's wait reads to know when the sweep is out of work)
     std::atomic<bool> sweep_done_{false};  //!< the sweep is complete: no more jobs will be queued
-    std::atomic<bool> plan_done_{false};   //!< the plan's own sweep is over: late_revisit_ is complete and its jobs are out
-                                            //!< (--respec-plan worker: set by plan_sweep, else by plan before the threads start)
     uint32_t n_{0};                  //!< the transactions the plan covers: table_.size() against the block's
     std::atomic<uint32_t> run_{0}, invalid_{0}, late_{0}, stale_{0}, left_{0};
     std::atomic<uint32_t> r3_run_{0}, r3_invalid_{0}, r3_late_{0}, r3_left_{0}, r3_gated_{0};
@@ -1789,7 +1747,6 @@ class RespecRun {
     uint64_t map_ns_{0};
     uint64_t late_ns_{0};    //!< the time the plan's whole sweep took (plan's, so the whole of the map's cost)
     uint64_t late_sweep_ns_{0};      //!< the time the late sweep spent beside the pass (0 without the flag)
-    uint64_t worker_map_ns_{0};      //!< --respec-plan worker: the plan's sweep on the worker (map_ns_'s is the set-up)
     // --log-detail chain meter, written by the plan's sweep only: noted txs, 1 = uncertain-only, their deps (CSR).
     bool cm_on_{false}, cm_ok_{true};
     uint32_t cm_unpub_{0};

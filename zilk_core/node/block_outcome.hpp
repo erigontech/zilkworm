@@ -157,7 +157,7 @@ struct Outcome {
         //! Glossary: docs/host-exec/valid-line.md.
         struct Respec {
             uint32_t mode{0}, predicted{0}, queued{0}, run{0}, held{0}, failed{0}, missed{0}, false_pred{0}, stolen{0},
-                     late{0}, fed{0}, dead{0}, unmodelled{0}, gas_out{0}, gas_in{0}, heavy{0}, stop_us{0}, map_us{0}, mapw_us{0},
+                     late{0}, fed{0}, dead{0}, unmodelled{0}, gas_out{0}, gas_in{0}, heavy{0}, stop_us{0}, map_us{0},
                      wait_us{0}, check_us{0};
             //! The grace (--respec-claim-grace-us), beside `stolen`: queued second captures the serial pass gave the
             //! threads a moment to claim (grace_n), of which a thread took within it (grace_claimed -- the pass then
@@ -477,14 +477,8 @@ struct Outcome {
     size_t spec_left{0};
     //! The release cap asked for by --exec-start-cap-us(-choices) for this block; unset when neither is given.
     std::optional<uint32_t> exec_cap_us;
-    //! The block's --exec-start random arm (1 = pipelined); unset otherwise.
-    std::optional<bool> exec_start_arm;
-    //! --exec-start pipelined: the pass's waits on a capture still to come before the barrier's release, and their us.
-    std::optional<uint32_t> pipe_waits, pipe_wait_us;
     //! The block's late-sweep arm under --respec-late-sweep random; unset otherwise.
     std::optional<bool> late_sweep_arm;
-    //! The block's --respec-plan random arm (1 = the plan's sweep on a worker); unset otherwise.
-    std::optional<bool> respec_plan_arm;
     //! The block's --spec-race-serial random arm; unset otherwise.
     std::optional<bool> srace_arm;
     //! The block's --map3-async random arm; unset otherwise.

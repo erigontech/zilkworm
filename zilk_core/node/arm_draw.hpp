@@ -40,9 +40,7 @@ inline constexpr uint64_t kWarmYieldSalt = 0x1b8735931b873593ull;
 inline constexpr uint64_t kChainWarmSalt = 0x2f4a7c15d3e9b861ull;
 inline constexpr uint64_t kWarmReadsSalt = 0x4f1bbcd6c0e7a2d3ull;
 inline constexpr uint64_t kExtentPrefaultSalt = 0x7e2a91c4b3d6508full;
-inline constexpr uint64_t kExecStartSalt = 0x1b873593cc9e2d51ull;
 inline constexpr uint64_t kSliceModeSalt = 0x68e31da4b7a1c5f3ull;
-inline constexpr uint64_t kRespecPlanSalt = 0x68e31da4b7c1f0a5ull;
 
 //! --respec-late-sweep random: the block's arm (1 = sweep kept going).
 inline bool late_sweep_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kLateSweepSalt) & 1) != 0; }
@@ -92,17 +90,9 @@ inline bool chain_warm_arm(uint64_t block_number) noexcept {
 inline bool serial_race_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kSerialRaceSalt) & 1) != 0;
 }
-//! --exec-start random: the block's arm (1 = pipelined).
-inline bool exec_start_arm(uint64_t block_number) noexcept {
-    return (splitmix64(block_number ^ kExecStartSalt) & 1) != 0;
-}
 //! --slice-mode random: the block's arm (1 = the slice's read policy, where the detector says in-slice).
 inline bool slice_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kSliceModeSalt) & 1) != 0;
-}
-//! --respec-plan random: the block's arm (1 = the plan's sweep on a worker, 0 = the engine thread).
-inline bool respec_plan_arm(uint64_t block_number) noexcept {
-    return (splitmix64(block_number ^ kRespecPlanSalt) & 1) != 0;
 }
 //! --payload-scan random: the arm (1 = scanned) of the request with this counter value.
 inline bool payload_scan_arm(uint64_t request_counter) noexcept {

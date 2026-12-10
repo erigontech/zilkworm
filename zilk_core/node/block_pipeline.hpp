@@ -268,14 +268,6 @@ class BlockPipeline {
         //! --respec-late-sweep random: each block draws on/off (a hash of its number) and its VALID line says which
         //! (late_sweep). Wins over respec_late_sweep.
         bool respec_late_sweep_random{false};
-        //! --respec-plan: where the re-speculation's plan is built. kEngine (the default): its sweep runs on the engine
-        //! thread before the serial pass starts, as it always has (respec_map_us). kWorker: the table's set-up stays on
-        //! the engine (the serial pass reads it as it goes) and the sweep runs on a re-speculation worker beside the
-        //! pass, so the pass starts at the barrier release without waiting for it -- the jobs enter the queue as the
-        //! sweep makes them, as the late sweep's always did, and every capture is checked before it is used, so the
-        //! block cannot change. kRandom: each block draws; its VALID line says which (respec_plan 0/1).
-        enum class RespecPlan : uint8_t { kEngine, kWorker, kRandom };
-        RespecPlan respec_plan{RespecPlan::kEngine};
         //! --note-after-reply: the engine API's post-execute bookkeeping (the probe, the notes, the pool's
         //! settled mark, the VALID line) runs after the reply has gone out. random: each block draws.
         bool note_after_reply{false};
@@ -363,11 +355,6 @@ class BlockPipeline {
         //! --exec-start-cap-us-choices: each block draws one of these as its cap (a hash of its number, uniform) and
         //! the VALID line says which (cap_us). Wins over exec_start_cap_us. Empty = off.
         std::vector<uint32_t> exec_start_cap_us_choices;
-        //! --exec-start (needs spec_race): kBarrier = the pass starts at the release; kPipelined = it starts at the
-        //! launch and, at a capture still to come, waits until it publishes or the barrier would have released
-        //! (never runs it earlier), then goes on as after the release; kRandom = each block draws (VALID exec_start).
-        enum class ExecStart : uint8_t { kBarrier, kPipelined, kRandom };
-        ExecStart exec_start{ExecStart::kBarrier};
         //! Keep what the speculative pass produced per transaction and let the
         //! serial pass check it: 0 = off, 1 = shadow (validate, execute anyway
         //! and compare; changes nothing), 2 = apply (a capture whose every

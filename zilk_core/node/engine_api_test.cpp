@@ -1019,7 +1019,7 @@ TEST_CASE("The re-speculation's figures are written as members of the VALID line
         {"held", &r.held},     {"failed", &r.failed},       {"missed", &r.missed},      {"false", &r.false_pred}, {"stolen", &r.stolen},
         {"late", &r.late},     {"fed", &r.fed},             {"dead", &r.dead},          {"unmodelled", &r.unmodelled},
         {"gas_out", &r.gas_out}, {"gas_in", &r.gas_in},     {"heavy", &r.heavy},        {"stop_us", &r.stop_us},
-        {"map_us", &r.map_us}, {"mapw_us", &r.mapw_us}, {"wait_us", &r.wait_us},
+        {"map_us", &r.map_us}, {"wait_us", &r.wait_us},
         {"check_us", &r.check_us},
         {"grace_n", &r.grace_n}, {"grace_claimed", &r.grace_claimed}, {"grace_us", &r.grace_us},
         {"late_txs", &r.late_txs}, {"late_queued", &r.late_queued}, {"late_us", &r.late_us},

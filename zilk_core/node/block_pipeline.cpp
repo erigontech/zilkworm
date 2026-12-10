@@ -2263,11 +2263,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         backend.set_double_read(nullptr);
         chain.set_applied_observer(nullptr);
         backend.set_cold_keys(nullptr);  // Z6M_RACE_COVER: the runs above are the real run's; nothing after is
-        if (reuse_table && sp.pipelined) {
-            reuse_table->pipe_hold = nullptr;  // it reads the pass, which a re-run does not keep
-            out.pipe_waits = reuse_table->pipe_waits;
-            out.pipe_wait_us = static_cast<uint32_t>(std::min<uint64_t>(reuse_table->pipe_waited_us, UINT32_MAX));
-        }
         if (early) early->finish_loop();
         if (early && cfg_.test_hooks != nullptr && cfg_.test_hooks->early_fold_settle) early->settle();
         // The serial pass is over: what the re-speculation has not run is of no use, and its threads must be gone before
@@ -2458,7 +2453,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 r.heavy = respec->heavy();
                 r.stop_us = us(static_cast<uint64_t>(stop_ns));
                 r.map_us = us(respec->map_ns());
-                r.mapw_us = us(respec->worker_map_ns());  // --respec-plan worker: the sweep's own time, beside the engine's set-up
                 r.wait_us = static_cast<uint32_t>(std::min<uint64_t>(reuse_table->round_two_waited_us, UINT32_MAX));  // kept without the meter
                 r.check_us = us(reuse_table->ser[silkworm::SerialStats::kRespec].ns);                                // the meter's: 0 without it
                 // The grace (--respec-claim-grace-us) and the late sweep (--respec-late-sweep), each beside the figures

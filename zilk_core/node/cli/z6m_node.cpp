@@ -231,6 +231,7 @@ struct RetiredFlag {
     const char* accepted;  // the value that still starts the node, or nullptr for a valueless switch
     const char* also;      // another spelling of `accepted` an old script may pass, or nullptr
     const char* why;       // one line: what the node does now
+    const char* removed_in;  // the commit that removed it (12-10 rows); nullptr for the older rows
 };
 constexpr RetiredFlag kRetiredFlags[] = {
     {"--spec-pcore-lane", "0", nullptr, "the P-core lane was measured neutral and removed"},
@@ -257,6 +258,12 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--pool-nice", "0", nullptr, "the helper threads keep their default priority (measured no gain)"},
     {"--pool-cpus", "", nullptr,
      "the pool's workers keep the startup mask; only the launcher, commit, reaper and BAL threads leave the engine's CPU (--engine-cpu)"},
+    {"--respec-plan", "engine", nullptr,
+     "the plan's sweep runs on the engine thread before the serial pass starts: worker lost +1.04 ms matched on node "
+     "A and nothing on node B (12-10), and its random arm is removed", "the 12-10 cleanup"},
+    {"--exec-start", "barrier", nullptr,
+     "the serial pass starts at the release; pipelined measured no gain in three calls (12-09/12-10) and its "
+     "random arm is removed", "the 12-10 cleanup"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -700,15 +707,6 @@ void usage() {
         "                         grows the plan by is checked like any other: a late or wrong\n"
         "                         prediction wastes work, never the block. random: each block draws\n"
         "                         on/off (a hash of its number); its VALID line has late_sweep 0/1\n"
-        "  --respec-plan <engine|worker|random>\n"
-        "                         where the plan (the version map and prediction sweep, ~0.7 ms) is built.\n"
-        "                         engine (default): on the engine thread before the serial pass starts. worker:\n"
-        "                         the table's set-up stays on the engine, the sweep runs on a re-speculation worker\n"
-        "                         beside the pass -- the pass starts at the barrier release without waiting for it,\n"
-        "                         and the jobs enter the queue as the sweep makes them, like the late sweep's. Every\n"
-        "                         capture is checked before it is used, so the block cannot change. random: each block\n"
-        "                         draws; its VALID line has respec_plan 0/1 (map_us is the engine's share, mapw_us the\n"
-        "                         worker's)\n"
         "  --respec-job-gas <limit|used|random>\n"
         "                         what must be under 3 M gas for a transaction to be run again:\n"
         "                         the gas it declares (default limit) or the gas its first\n"
@@ -755,11 +753,6 @@ void usage() {
         "  --exec-start-cap-us-choices <a,b,..> each block draws one of these caps (us; a hash of its\n"
         "                         number) and its VALID line has cap_us (none on a block that is\n"
         "                         not speculated). For A/B in one run\n"
-        "  --exec-start <barrier|pipelined|random> (needs --spec-race on) barrier: the serial pass\n"
-        "                         starts at the release (default). pipelined: it starts at the\n"
-        "                         launch and waits at a capture still to come until it publishes or\n"
-        "                         the barrier would have released. random: each block draws; its\n"
-        "                         VALID line has exec_start 0/1\n"
         "  --spec-race <on|off>   with --reuse-speculation on: release the serial pass\n"
         "                         at the cap (--exec-start-cap-ms/-us/-us-choices, default 2000 us)\n"
         "                         and let it run beside the workers still going: it\n"
@@ -1181,8 +1174,6 @@ int main(int argc, char** argv) {
     bool respec_late_sweep = node_defaults::kRespecLateSweep;  // --respec-late-sweep: the plan's sweep kept going after the cap
     bool respec_late_sweep_given = false;
     bool respec_late_sweep_random = false;  // --respec-late-sweep random
-    BlockPipeline::Config::RespecPlan respec_plan = BlockPipeline::Config::RespecPlan::kEngine;  // --respec-plan
-    bool respec_plan_given = false;
     bool map3_async = node_defaults::kMap3Async;  // --map3-async: the third round's map filled off the engine thread
     bool map3_async_given = false;
     bool map3_async_random = false;  // --map3-async random
@@ -1234,8 +1225,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     uint32_t exec_start_cap_us = 0;      // --exec-start-cap-us (0 is a value: no wait)
     bool exec_start_cap_us_given = false;
     std::vector<uint32_t> exec_start_cap_us_choices;  // --exec-start-cap-us-choices a,b,c
-    auto exec_start = BlockPipeline::Config::ExecStart::kBarrier;  // --exec-start
-    bool exec_start_given = false;
     uint8_t reuse_mode = node_defaults::kReuseMode;
     bool reuse_given = false;           // --reuse-speculation was given
     bool spec_race = node_defaults::kSpecRace;              // --spec-race: the serial pass released at the cap, running beside the workers
@@ -1792,15 +1781,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             respec_late_sweep_random = *k == Knob::Random;
             respec_late_sweep_given = true;
         }
-        else if (a == "--respec-plan") {
-            using P = BlockPipeline::Config::RespecPlan;
-            const std::string v = next("--respec-plan");
-            if (v == "engine") respec_plan = P::kEngine;
-            else if (v == "worker") respec_plan = P::kWorker;
-            else if (v == "random") respec_plan = P::kRandom;
-            else { std::fprintf(stderr, "--respec-plan: engine, worker or random\n"); return 2; }
-            respec_plan_given = true;
-        }
         else if (a == "--map3-async") {
             const std::string v = next("--map3-async");
             const auto k = parse_knob(v, true);
@@ -1862,15 +1842,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--exec-start-cap-us") {
             if (!num("--exec-start-cap-us", exec_start_cap_us, 0, kAnyValue)) return 2;
             exec_start_cap_us_given = true;
-        }
-        else if (a == "--exec-start") {
-            const std::string v = next("--exec-start");
-            using E = BlockPipeline::Config::ExecStart;
-            if (v == "barrier") exec_start = E::kBarrier;
-            else if (v == "pipelined") exec_start = E::kPipelined;
-            else if (v == "random") exec_start = E::kRandom;
-            else { std::fprintf(stderr, "--exec-start: barrier, pipelined or random\n"); return 2; }
-            exec_start_given = true;
         }
         else if (a == "--spec-race") {
             spec_race_given = true;
@@ -1984,9 +1955,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (r->accepted != nullptr) {
                 const std::string v = next(r->name);
                 if (v != r->accepted && (r->also == nullptr || v != r->also)) {
-                    std::fprintf(stderr, "%s was removed (%s); only '%s'%s is still accepted, got '%s'\n", r->name,
-                                 r->why, r->accepted, r->also == nullptr ? "" : (std::string{"' or '"} + r->also).c_str(),
-                                 v.c_str());
+                    const std::string in = r->removed_in == nullptr ? std::string{} : std::string{" in "} + r->removed_in;
+                    std::fprintf(stderr, "%s was removed%s (%s); only '%s'%s is still accepted, got '%s'\n", r->name,
+                                 in.c_str(), r->why, r->accepted,
+                                 r->also == nullptr ? "" : (std::string{"' or '"} + r->also).c_str(), v.c_str());
                     return 2;
                 }
                 std::fprintf(stderr, "warning: %s %s is ignored: %s\n", r->name, v.c_str(), r->why);
@@ -2144,9 +2116,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         prewarm_threads <= 1) {
         warn("--exec-start-cap-ms/-us has no effect without a speculative pass (--prewarm-threads above 1)");
     }
-    if (exec_start_given && exec_start != BlockPipeline::Config::ExecStart::kBarrier && !spec_race) {
-        warn("--exec-start pipelined/random has no effect without --spec-race on: the pass starts at the barrier");
-    }
     if (warm_width_given && prewarm_threads <= 1) {
         warn("--warm-width has no effect without a speculative pass (--prewarm-threads above 1)");
     }
@@ -2234,10 +2203,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     if (!respec &&
         (respec_threads_given || respec_wait_us != node_defaults::kRespecWaitUs || respec_rounds_given ||
-         respec_claim_grace_us_given || respec_late_sweep_given || respec_plan_given || map3_async_given ||
+         respec_claim_grace_us_given || respec_late_sweep_given || map3_async_given ||
          fed_defer_given || respec_job_gas_given)) {
         warn("--respec-threads, --respec-wait-us, --respec-rounds, --respec-claim-grace-us, "
-             "--respec-late-sweep, --respec-plan, --map3-async, --fed-defer and --respec-job-gas have no effect "
+             "--respec-late-sweep, --map3-async, --fed-defer and --respec-job-gas have no effect "
              "without --respec on");
     } else if (respec_rounds_given && respec_rounds >= 3 && !respec_active) {
         warn("--respec-rounds 3 has no effect without the re-speculation (--respec on, --reuse-speculation, "
@@ -2481,7 +2450,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.respec_claim_grace_us = respec_claim_grace_us;
     pc.respec_late_sweep = respec_late_sweep;
     pc.respec_late_sweep_random = respec_late_sweep_random;
-    pc.respec_plan = respec_plan;
     const auto knob_or = [](std::optional<Knob> k, bool dflt) { return k.value_or(dflt ? Knob::On : Knob::Off); };
     pc.note_after_reply = knob_or(note_after_reply, node_defaults::kNoteAfterReply) == Knob::On;
     pc.note_after_reply_random = note_after_reply == Knob::Random;
@@ -2511,7 +2479,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     else if (spec_race && exec_start_cap_ms == 0 && exec_start_cap_us_choices.empty())
         pc.exec_start_cap_us = node_defaults::kExecStartCapUs;  // the race's cap; an explicit ms/choices cap wins
     pc.exec_start_cap_us_choices = exec_start_cap_us_choices;
-    pc.exec_start = exec_start;
     pc.reuse_mode = reuse_mode;
     pc.spec_race = spec_race;
     pc.spec_race_wait_us = spec_race_wait_us;
@@ -2616,7 +2583,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("code_readahead", pc.code_readahead + 2 * pc.code_readahead_random);
         pr("early_storage_fold", pc.early_storage_fold);
         pr("emit_witness", pc.emit_witness);
-        pr("exec_start", u(pc.exec_start));
         pr("exec_start_cap_ms", pc.exec_start_cap_ms);
         pr("exec_start_cap_us", pc.exec_start_cap_us ? 1 + uint64_t{*pc.exec_start_cap_us} : 0);  // 0 = unset
         pr("exec_start_cap_us_choices", pc.exec_start_cap_us_choices.size());
@@ -2649,7 +2615,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("respec", pc.respec);
         pr("respec_job_gas_used", pc.respec_job_gas_used + 2 * pc.respec_job_gas_random);
         pr("respec_late_sweep", pc.respec_late_sweep + 2 * pc.respec_late_sweep_random);
-        pr("respec_plan", u(pc.respec_plan));
         pr("respec_rounds", pc.respec_rounds);
         pr("respec_threads", pc.respec_threads);
         pr("respec_wait_limit_us", pc.respec_wait_limit_us);

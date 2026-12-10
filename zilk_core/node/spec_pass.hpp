@@ -122,18 +122,6 @@ inline bool late_sweep_for(const BlockPipeline::Config& c, uint64_t number) noex
     return c.respec_late_sweep_random ? late_sweep_arm(number) : c.respec_late_sweep;
 }
 
-//! The block's --respec-plan arm: true = the plan's sweep runs on a re-speculation worker, not the engine thread.
-inline bool respec_plan_worker_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
-    using P = BlockPipeline::Config::RespecPlan;
-    return c.respec_plan == P::kRandom ? respec_plan_arm(number) : c.respec_plan == P::kWorker;
-}
-
-//! The block's --exec-start arm: true = pipelined.
-inline bool pipelined_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
-    using E = BlockPipeline::Config::ExecStart;
-    return c.exec_start == E::kRandom ? exec_start_arm(number) : c.exec_start == E::kPipelined;
-}
-
 //! The block's serial-race arm: the flag, or under --spec-race-serial random a draw by the number.
 inline bool serial_race_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
     return c.spec_race_serial_random ? serial_race_arm(number) : c.spec_race_serial;
@@ -422,8 +410,6 @@ struct SpecPass {
     //! after it is a race execution (the pass runs beside the workers). Relaxed: the
     //! classification of one task tolerates a late store.
     std::atomic<bool> pass_started{false};
-    //! --exec-start pipelined for this block (needs the race): the pass starts at launch; set in launch().
-    bool pipelined{false};
     std::optional<uint64_t> release_cap_us;  //!< the release cap, from t_stage0 (launch)
     clock::time_point t_stage0{};
     //! The barrier's hold: true while it would still keep the serial pass back (no cap reached, workers left).
