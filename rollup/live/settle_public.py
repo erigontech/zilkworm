@@ -53,6 +53,10 @@ def load_reuse(path, chain):
     return {k: r[k].lower() for k in REUSE_KEYS}
 
 
+def ms(seconds):
+    return int(seconds * 1000)
+
+
 def gwei(w):
     return "%.6g gwei" % (w / 1e9)
 
@@ -374,16 +378,12 @@ class PublicSettle:
         if g:
             self.set_state(*g)
             return self.skip(it, g[0], "skipped: " + g[1])
+        took = time.time()
         a = pv_fields(it["pv"])
         c = self.contract
         if c is not None:
             want = (a["anchorNumber"], a["anchorHash"].lower())
-            n, h = self.terminal(c)
-            for _ in range(5):
-                if (n, h) == want or self.expect.get(c) != want:
-                    break
-                time.sleep(self.poll_s)
-                n, h = self.terminal(c)
+            n, h = want if self.expect.get(c) == want else self.terminal(c)  # our own receipt outranks a lagging read
             if (n, h) != want:
                 c = None
                 reason = "continuity: contract terminal %d, range anchor %d" % (n, a["anchorNumber"])
@@ -399,6 +399,7 @@ class PublicSettle:
         self.set_state("posting", "range %s" % it["name"])
         self.emit("settle", "running", **self.rg(it), **self.fields())
         tries = 0
+        send_at = time.time()
         while True:
             out = self.send(it["epoch"], ethtx.hexb(it["data"]) if isinstance(it["data"], str) else it["data"], to=c,
                             what="range %s" % it["name"])
@@ -415,17 +416,20 @@ class PublicSettle:
             return self.skip(it, kind, "skipped: %s" % out.get("message"))
         if not out.get("ok"):
             return self.fail(it, "%s: %s" % (out.get("error"), out.get("message")), out.get("txHash"))
-        rc = self.rpc("eth_getTransactionReceipt", out["txHash"]) or {}
-        lg = next((x for x in rc.get("logs") or [] if (x.get("topics") or [None])[0] == RANGE_VERIFIED_MULTI), None)
-        legs = int(lg["data"][2 + 3 * 64: 2 + 4 * 64], 16) if lg else None
+        receipt_at = time.time()
+        try:
+            lg = self.retry_reads(lambda: self.verified_log(out["txHash"]))
+        except (PublicSettleError, settle_signer.RpcError, ValueError, IndexError) as ex:
+            return self.fail(it, "no RangeVerified log in the receipt of %s: %s" % (out["txHash"], ex), out["txHash"])
+        legs = int(lg["data"][2 + 3 * 64: 2 + 4 * 64], 16)
         pf = pv_fields(it["pv"])
-        self.expect[c] = (pf["terminalNumber"], pf["terminalHash"].lower())
-        n, h = self.settled_terminal(c)
+        self.expect[c] = n, h = (pf["terminalNumber"], pf["terminalHash"].lower())
         res = {"txHash": out["txHash"], "explorerUrl": self.explorer("tx", out["txHash"]), "gasUsed": out.get("gasUsed"),
                "effectiveGasPrice": out.get("effectiveGasPrice"), "blockNumber": out.get("blockNumber"),
                "submitMs": out.get("submitMs"), "confirmMs": out.get("confirmMs"), "nonce": out.get("nonce"),
                "bumps": out.get("bumps"), "verifiedLegs": legs, "settledTerminal": n, "terminalHash": h,
-               "queuedMs": int((time.time() - it["queuedAt"]) * 1000)}
+               "waitMs": ms(took - it["queuedAt"]), "preSendMs": ms(send_at - took),
+               "postConfirmMs": ms(time.time() - receipt_at), "queuedMs": ms(time.time() - it["queuedAt"])}
         self.set_state("idle")
         with self.cv:
             self.counts["posted"] += 1
@@ -436,13 +440,12 @@ class PublicSettle:
         if self.on_done:
             self.on_done(it, res)
 
-    def settled_terminal(self, c):
-        for _ in range(5):
-            t = self.terminal(c)
-            if t == self.expect[c]:
-                break
-            time.sleep(self.poll_s)
-        return t
+    def verified_log(self, tx):
+        rc = self.rpc("eth_getTransactionReceipt", tx) or {}
+        lg = next((x for x in rc.get("logs") or [] if (x.get("topics") or [None])[0] == RANGE_VERIFIED_MULTI), None)
+        if lg is None:
+            raise PublicSettleError("no receipt log yet" if not rc else "receipt has no RangeVerified log")
+        return lg
 
     def rg(self, it):
         return {"range": it["name"], "from": it["from"], "to": it["to"], "attempt": it.get("attempt", 1)}

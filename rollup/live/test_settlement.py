@@ -695,16 +695,53 @@ class PublicSettleTest(unittest.TestCase):
         e = self.post(epoch=1)
         self.assertEqual((e["skip"], self.sent), ("abandoned", []))
 
-    def test_post_waits_for_a_terminal_read_that_lags_our_last_accepted_range(self):
+    def test_post_trusts_its_own_receipt_over_a_lagging_terminal_read(self):
         c = "0x" + "dd" * 20
         self.ps.contract = c
         want = (49672609, "0x" + self.PV[2 + 2 * 20: 2 + 2 * 52])
         self.ps.expect[c] = want
-        reads = [(49672600, "0x" + "00" * 32), want]
-        self.ps.terminal = lambda c_: reads.pop(0) if len(reads) > 1 else reads[0]
+        reads = []
+        self.ps.terminal = lambda c_: reads.append(c_) or (49672600, "0x" + "00" * 32)
         self.post()
-        self.assertEqual(self.deploys, [])
-        self.assertEqual(len(self.sent), 1)
+        self.assertEqual((self.deploys, len(self.sent), reads), ([], 1, []))
+
+    def test_a_real_continuity_mismatch_still_redeploys(self):
+        c = "0x" + "dd" * 20
+        self.ps.contract = c
+        self.ps.expect[c] = (1, "0x" + "01" * 32)
+        self.term = (49672600, "0x" + "00" * 32)
+        self.post()
+        self.assertEqual(self.deploys, [(49672609, "continuity: contract terminal 49672600, range anchor 49672609")])
+
+    def test_done_event_has_the_breakdown_and_no_terminal_poll_after_the_receipt(self):
+        reads, receipts = [], []
+        self.ps.terminal = lambda c: reads.append(c) or self.term
+        rpc = self.ps.rpc
+
+        def counting(m, *a):
+            receipts.append(m) if m == "eth_getTransactionReceipt" else None
+            return rpc(m, *a)
+        self.ps.rpc = counting
+        self.replies = [{"ok": True, "txHash": "0x" + "ab" * 32, "gasUsed": 1, "nonce": 7, "submitMs": 5, "confirmMs": 6}]
+        it = dict(kind="post", epoch=0, name="r", **{"from": 49672610, "to": 49672619}, pv=self.PV, data=b"\x01",
+                  queuedAt=time.time() - 3)
+        self.ps.post_item(it)
+        e = [x for x in self.events if x["stage"] == "settle"][-1]
+        self.assertEqual((e["status"], e["submitMs"], e["confirmMs"]), ("done", 5, 6))
+        self.assertGreaterEqual(e["waitMs"], 3000)
+        self.assertGreaterEqual(e["queuedMs"], e["waitMs"] + e["preSendMs"] + e["postConfirmMs"] - 5)
+        self.assertTrue(all(isinstance(e[k], int) and e[k] >= 0 for k in ("waitMs", "preSendMs", "postConfirmMs")))
+        self.assertEqual(e["settledTerminal"], 49672619)
+        self.assertEqual(reads, [])  # the deploy stub sets the anchor; no read after the receipt
+        self.assertEqual(len(receipts), 1)
+
+    def test_receipt_without_the_log_fails(self):
+        self.ps.poll_s = 0
+        rpc = self.ps.rpc
+        self.ps.rpc = lambda m, *a: {"logs": []} if m == "eth_getTransactionReceipt" else rpc(m, *a)
+        e = self.post()
+        self.assertEqual(e["status"], "failed")
+        self.assertIn("RangeVerified", e["error"])
 
     def test_deploy_is_recorded_before_checks_and_retried_on_a_lagging_node(self):
         sp, ps = self.sp, self.ps
