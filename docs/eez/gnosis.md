@@ -8,7 +8,8 @@ The demo proves today's Gnosis Chain blocks as a rollup in the EEZ registry on S
 |---|---|
 | Rollup root | `keccak256(abi.encode(uint64 number, bytes32 blockHash, bytes32 stateRoot))` of a Gnosis block |
 | Batch | One immediate entry that moves the root from root(anchor) to root(terminal) of one range. No cross-chain calls, no ether, no static entries |
-| Data placeholders | No blobs, empty `callData`, no L1 block context (`blockNumber` 0), no sender binding. The data is Gnosis Chain itself, off Sepolia; the registry only binds data commitments |
+| Data placeholders | No blobs, empty `callData`, no L1 block context (`blockNumber` 0). The data is Gnosis Chain itself, off Sepolia; the registry only binds data commitments |
+| Sender | Bound: the batch sets `bindMsgSenderInPublicInput`, and each proof system pins the poster (the EEZ key) in P |
 | Proof systems | Two `GnosisEezProofSystem` contracts, one over the `ZiskVerifierAdapter`, one over the `AirbenderVerifierAdapter`, with the same keys as the legs of the range verifier (`GnosisRangeVerifierMulti`) |
 | Proof per leg | 256-byte GNV1 public-values frame, one aggregate flag byte, the leg's proof |
 | `verify(proof, P)` | Caller is the manager's registry; frame chain id 100; P equals the registry's hash of the one batch above for (rollup id, this system's vkey, root(anchor), root(terminal)) of the frame; the leg proof verifies over the frame |
@@ -38,6 +39,35 @@ The range prover and its settlement to `GnosisRangeVerifierMulti` run unchanged;
 | Airbender proof system | [`0x673724d4ada93797a8298cf034be65b5dd5e4b7a`](https://sepolia.etherscan.io/address/0x673724d4ada93797a8298cf034be65b5dd5e4b7a) |
 | First range accepted 2 of 2 | Gnosis 49720701..49720710, tx [`0x6443245a...d97a`](https://sepolia.etherscan.io/tx/0x6443245a261d31523bbc0f1fed9d03ad0fb1a25f45c728a6bf97d8355937d97a), block 12310565 |
 | Gas per range | 4,727,704 through the registry; 4,625,304 for the same range on `GnosisRangeVerifierMulti` |
+
+## What "settled" means
+
+With `settlement_source` set to `eez` in the tracker config, a Gnosis range is settled when the EEZ registry on Sepolia has accepted it 2 of 2 for rollup id 2. "Settled 2 of 2" on Proofs is that acceptance, and the registry transaction is the range's transaction.
+
+| Range state | Meaning |
+|---|---|
+| Settled | Batch accepted by the registry (`L2ExecutionPerformed` for rollup 2, root = root(terminal) of the range) |
+| Confirming | Proved; the standalone verifier may have verified it, the registry has not accepted it yet |
+| Proving, posting | As before |
+
+The standalone `GnosisRangeVerifierMulti` posting keeps running as a fallback. Its transaction is a secondary fact in the expanded row (`settlement.standalone`). Setting `settlement_source` to `multi` restores the standalone contract as the settlement. Counts, percentiles and charts follow the setting. The pages start at Gnosis block 49,720,701, the first range of rollup 2.
+
+## Cost and funding
+
+| Path | Signer | Gas per range | Paid per range | Per day (about 1,750 ranges) |
+|---|---|---|---|---|
+| EEZ registry | EEZ key | 4,727,704 | about 0.0000488 ETH at 0.0103 gwei | about 0.085 ETH |
+| `GnosisRangeVerifierMulti` | posting wallet | 4,625,304 | about 0.0000015 ETH at 0.0003 gwei | about 0.0025 ETH |
+
+The EEZ path pays about 30 times more per gas because its launcher sets the fee from the 0.05 gwei cap.
+
+| Funding of the EEZ key | Amount | Transaction |
+|---|---|---|
+| First transfer | 0.2 ETH | [`0x2fe45ae8...a199`](https://sepolia.etherscan.io/tx/0x2fe45ae8a27122076eb26b2d7a571c4a1318a11c350c143d0c57c46b25a7a199) |
+| Top-up, owner approved 2026-12-10 | 1.0 ETH | [`0xc68430bc...5bc8`](https://sepolia.etherscan.io/tx/0xc68430bc40e16a3f5591b0ed6cdeaa9bcf304f445b88df2597a04d3d00ac5bc8), block 12310750 |
+| Cumulative | 1.2 ETH of the 5 ETH allowance | `status.sh` shows it |
+
+After the top-up the EEZ key held 1.195118 ETH. The poster stops below 0.005 ETH. There is no automatic top-up.
 
 ## Follower
 
