@@ -20,6 +20,7 @@ pgo-data.profdata
 
 # Env
 .env
+rollup/ops/ops.env
 
 *.dump
 **/temp

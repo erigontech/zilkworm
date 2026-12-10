@@ -25,6 +25,7 @@ Start with [STATUS.md](STATUS.md): what is live, what is not, measured results, 
 | `eez_guest.md` | The EEZ statement of the rollup guest program: input, public values, vkey, producers |
 | `eez_two_of_two.md` | EEZ batches verified 2 of 2: ZisK and Airbender proof systems over one statement, the 2 of 2 producer, devnet times, gas, calldata and rejected cases |
 | `telemetry.md` | The dashboard and tracker pages that show proving, settlement and EEZ samples |
+| `run.md` | Start, stop, status, deploy and rollback of the 2 of 2 proving loop with `rollup/ops/`; host start order; boot unit proposal |
 | `z6m-container.md` | The container image that runs the node, provers and live loop |
 
 Code: `rollup/circuits/` (fold circuit), `rollup/backend/` (C++ backend), `rollup/driver/` and `rollup/guest/` (driver, quick start in `rollup/README.md`), `contracts/` (settlement contracts), `rollup/vectors/` (shared vectors).
