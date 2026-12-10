@@ -2325,8 +2325,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                     sys_println(std::string{"{\"race_cover\":{\"block\":"} + std::to_string(block.header.number) +
                                 ",\"heavy\":" + std::to_string(heavy) + ",\"real\":" + std::to_string(real_tot) +
                                 ",\"found\":" + std::to_string(found_tot) + ",\"touch\":" + std::to_string(touch_tot) +
-                                ",\"us\":" + std::to_string((steady_wall_ns() - cover_us0) / 1000) + ",\"rows\":" + rows +
-                                "}}");
+                                ",\"us\":" + std::to_string((steady_wall_ns() - cover_us0) / 1000) + ",\"rows\":[" + rows +
+                                "]}}");
                 }
             } catch (...) {
             }
