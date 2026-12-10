@@ -104,6 +104,7 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
                         }
                     } hist_join{be, hist};
                     be.set_flat_cache(flat_reader);
+                    be.set_memo_putter(read_memo);  // --read-memo
                     silkworm::RespecWorker worker{block, *cfg.chain, be, run.map(), anc_set->hashes,
                                          cfg.log_detail ? &k_respec : nullptr};
                     run.work(worker, respec_cancel,
@@ -308,6 +309,7 @@ void SpecPass::worker(unsigned t) {
                 }
             } hist_join{be, hist};
             be.set_flat_cache(flat_reader);
+            be.set_memo_putter(read_memo);  // --read-memo
             // A test's or a harness's probe before every read that reaches the database, if there is one.
             std::optional<ProbedBackend> probed;
             if (th && th->spec_read_probe_for_test) probed.emplace(be, th->spec_read_probe_for_test);
@@ -712,6 +714,7 @@ void SpecPass::chain_warm(const HostDb::Txn& txn) {
         DbHostBackend be{db, txn};
         be.set_crit_gate(crit_gate, CritReadGate::Role::kBackground);  // --crit-read-gate: a warm-only run's lookups
         be.set_flat_cache(flat_reader);
+        be.set_memo_putter(read_memo);  // --read-memo
         std::vector<uint8_t> blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
         ::zilkworm::DirectState st{std::span<uint8_t>{blob.data(), blob.size()}};
         if (!st.sanitize()) return;

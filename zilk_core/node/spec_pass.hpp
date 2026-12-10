@@ -353,6 +353,7 @@ struct SpecPass {
     const BlockPipeline::Config& cfg;
     HostDb& db;
     CritReadGate* crit_gate;  //!< --crit-read-gate: the pipeline's gate (null off)
+    BlockReadMemo* read_memo{nullptr};  //!< --read-memo: the workers put their answers here (null off)
     const bool slice;         //!< --slice-mode: this block runs the slice read policy
     ThreadPool& pool_threads;
     ThreadPool* respec_pool;  //!< null when the re-speculation is off (Config::respec)

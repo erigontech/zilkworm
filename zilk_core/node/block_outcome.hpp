@@ -486,6 +486,10 @@ struct Outcome {
     std::optional<uint32_t> pipe_waits, pipe_wait_us;
     //! The block's late-sweep arm under --respec-late-sweep random; unset otherwise.
     std::optional<bool> late_sweep_arm;
+    //! The block's --read-memo random arm; unset otherwise.
+    std::optional<bool> read_memo_arm;
+    //! --read-memo: the engine's reads the block memo answered; the workers' entries in it.
+    uint32_t memo_hits{0}, memo_puts{0};
     //! The block's --respec-plan random arm (1 = the plan's sweep on a worker); unset otherwise.
     std::optional<bool> respec_plan_arm;
     //! The block's --spec-race-serial random arm; unset otherwise.

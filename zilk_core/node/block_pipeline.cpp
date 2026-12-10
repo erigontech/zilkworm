@@ -682,6 +682,7 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         // wants the same width.
         front_pool_ = std::make_unique<ThreadPool>(n);
     }
+    if (cfg_.read_memo || cfg_.read_memo_random) read_memo_ = std::make_unique<BlockReadMemo>();
     if (const unsigned readers = certain_readers(cfg_); readers != 0) {
         // The readers of a block's certain keys (--p4-certain) and of its scout misses (--spec-scout): their own
         // threads, so the reads run beside execution and never on the engine thread. Four for the certain keys:
@@ -1854,6 +1855,17 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         auto& backend = held->backend.emplace(db_, *w, cfg_.verify_account_trie);
         backend.set_crit_gate(&crit_gate_, CritReadGate::Role::kEngine);  // --crit-read-gate: the serial pass's lookups
         backend.set_flat_cache(flat_reader);
+        // --read-memo: off on the overlay and in a re-run; no putter of the last block is alive (joined at its hand-over).
+        if (read_memo_) {
+            const bool arm = cfg_.read_memo_random ? read_memo_arm(block.header.number) : cfg_.read_memo;
+            if (cfg_.read_memo_random) out.read_memo_arm = arm;
+            if (arm && !no_reuse_once_ && !plan.on_overlay()) {
+                read_memo_->begin(w->id());
+                backend.set_memo_reader(read_memo_.get());
+            } else {
+                read_memo_->end();
+            }
+        }
         // --log-detail (§1.7.3): the serial backend's cold reads join the block's histogram
         // when the exec stretch closes (below, at the read counts).
         backend.set_detail(cfg_.log_detail);
@@ -2044,6 +2056,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                            held->spec_jobs, held->spec_chains, held->node_cache, held->reuse_table,
                                            held->warm_queue, held->warm_late_queue, held->respec, held->anc_set,
                                            plan.on_overlay() ? db_.overlay() : nullptr, &crit_gate_, slice);
+        if (read_memo_ && read_memo_->open()) sp.read_memo = read_memo_.get();
         if (cfg_.log_detail) {
             for (const auto& tx : block.transactions) {
                 if (tx.to) sp.stat_bloom.add(*tx.to);
@@ -2615,7 +2628,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // too. So after the cache has answered anything for this block, any failed check is
         // taken for the cache's until a run from the database says otherwise.
         auto flat_served = [&] {
-            return flat_cache_.enabled() && !no_reuse_once_ && flat_cache_.stats().hits() > flat0.hits();
+            return (flat_cache_.enabled() && !no_reuse_once_ && flat_cache_.stats().hits() > flat0.hits()) ||
+                   backend.read_stats().memo_hits > 0;
         };
         // What the re-run line says besides the failure: that the cache was dropped for it.
         const std::string flat_note = flat_cache_.enabled() ? " (flat cache cleared)" : "";
@@ -2667,6 +2681,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.flat_main_acc_hits = rs.account_hits;
             out.flat_main_slot_hits = rs.slot_hits;
             out.flat_main_code_hits = rs.code_hits;
+            out.memo_hits = static_cast<uint32_t>(rs.memo_hits);
+            out.memo_puts = read_memo_ && read_memo_->open() ? static_cast<uint32_t>(read_memo_->puts()) : 0;
             out.flat_main_acc_hit_us = static_cast<uint32_t>(std::min<uint64_t>(rs.account_hit_ns / 1000, UINT32_MAX));
             out.flat_main_slot_hit_us = static_cast<uint32_t>(std::min<uint64_t>(rs.slot_hit_ns / 1000, UINT32_MAX));
             out.flat_main_code_hit_us = static_cast<uint32_t>(std::min<uint64_t>(rs.code_hit_ns / 1000, UINT32_MAX));

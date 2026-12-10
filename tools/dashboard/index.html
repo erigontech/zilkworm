@@ -209,8 +209,10 @@ svg text{font:12px system-ui,-apple-system,"Segoe UI",sans-serif;font-variant-nu
 
 .tablewrap{overflow-x:auto;max-height:520px}
 table{width:100%;border-collapse:collapse;font-size:13.5px}
-.tablewrap tbody tr{content-visibility:auto;contain-intrinsic-size:auto 27px}
-th,td{padding:7px 10px;text-align:right;white-space:nowrap;border-bottom:1px solid var(--grid);font-variant-numeric:tabular-nums}
+.tablewrap tbody tr{height:35px}  /* 20 line + 14 padding + 1 border: tablePaint's row arithmetic needs it exact */
+.tablewrap tr.sp td{padding:0;border:0;line-height:0}
+.tablewrap:focus-visible{outline:2px solid var(--s1);outline-offset:2px}
+th,td{padding:7px 10px;line-height:20px;text-align:right;white-space:nowrap;border-bottom:1px solid var(--grid);font-variant-numeric:tabular-nums}
 th{font-weight:500;color:var(--ink2);position:sticky;top:0;background:var(--surface)}
 th:first-child,td:first-child,.l{text-align:left}
 
@@ -325,7 +327,7 @@ th:first-child,td:first-child,.l{text-align:left}
                 <div class="ptitle"><b>Disk reads</b>, MiB per block <span id="rdNote"></span></div><svg class="chart" id="cRd"></svg>
               </div>
             </div>
-            <div id="perTable" class="tablewrap hidden"></div>
+            <div id="perTable" class="tablewrap hidden" tabindex="0" role="region" aria-label="Recent blocks table, newest first"></div>
           </section>
           <section class="card a-stages">
             <div class="cardhead"><h2>Processing stages</h2><span class="sub">average ms per block, steady blocks</span></div>
@@ -476,6 +478,41 @@ function paintTable(){
   $("charts").classList.toggle("hidden", tableView);
   $("perTable").classList.toggle("hidden", !tableView);
 }
+
+// table view: only the rows in the 520 px box +- TWIN exist in the DOM; one tall spacer row above and below stands in for the rest,
+// so the scrollbar still spans every block and the sticky header holds. TRH must equal .tablewrap tbody tr's css height.
+const TRH = 35, TWIN = 20, TCOLS = ["Block","Time ms","Throughput Mgas/s","Mgas","Txs","Delay s"];
+const TW = {rows: [], top: -1, table: null, body: null};
+function tableFrame(){
+  if (TW.table && TW.table.parentNode === $("perTable")) return;
+  clear($("perTable")).append(TW.table = h("table", null,
+    h("thead", null, h("tr", {"aria-rowindex":"1"}, TCOLS.map(c => h("th", null, c)))), TW.body = h("tbody", null)));
+  TW.top = -1;
+}
+const tspace = px => h("tr", {class:"sp", "aria-hidden":"true"}, h("td", {colspan:String(TCOLS.length), style:`height:${px}px`}));
+const trow = (r, i) => h("tr", {"aria-rowindex":String(i + 2)}, h("td", {class:"mono", translate:"no"}, String(r.block)), h("td", null, fmt(r.pay)),
+  h("td", null, r.roll == null ? "–" : fmt(r.roll, 0)), h("td", null, fmt(r.gas)), h("td", null, String(r.txs)), h("td", null, fmt(r.lag)));
+function tableSet(data){ TW.rows = data.slice().reverse(); TW.top = -1; tablePaint(); }
+function tablePaint(){
+  tableFrame();
+  const w = $("perTable"), rows = TW.rows, T = rows.length;  // one layout read: the window follows the scroll; clamped for a shorter series
+  const top = Math.min(w.scrollTop, Math.max(0, (T + 1)*TRH - 520));
+  TW.table.setAttribute("aria-rowcount", String(T + 1));  // windowed rows still report their absolute position
+  if (!T){ clear(TW.body); return; }
+  const first = Math.max(0, Math.min(T - 1, Math.floor(top/TRH) - 1 - TWIN));  // -1: the thead occupies the first row
+  if (first === TW.top) return;
+  TW.top = first;
+  const last = Math.min(T - 1, first + Math.ceil(520/TRH) + 2*TWIN), frag = [];  // 520 = .tablewrap max-height
+  if (first) frag.push(tspace(first*TRH));
+  for (let i = first; i <= last; i++) frag.push(trow(rows[i], i));
+  if (last < T - 1) frag.push(tspace((T - 1 - last)*TRH));
+  clear(TW.body).append(...frag);
+}
+let twRAF = 0;
+$("perTable").addEventListener("scroll", () => {
+  if (view !== "overview" || !tableView || twRAF) return;
+  twRAF = requestAnimationFrame(() => { twRAF = 0; tablePaint(); });
+}, {passive:true});
 $("win").onclick = e => { const b = e.target.closest("button"); if (!b) return; N = +b.dataset.n; store.set("zdash.n", String(N)); paintSeg(); syncUrl(); tick(); };
 $("tableToggle").onclick = () => { tableView = !tableView; paintTable(); syncUrl(); if (S) render(); };
 
@@ -701,10 +738,7 @@ function render(){
     if (rds.length) panel($("cRd"), data, {w:cw, height:118, max:sc(rds), value:r => r.sync ? null : r.rd, area:true, showX:true, ticks:3, endFmt:v => fmt(v, 1) + " MiB"});
     if (hoverBlock != null){ const i = data.findIndex(r => r.block === hoverBlock); if (i >= 0) for (const p of PANELS) p.show(i); }
   } else {
-    clear($("perTable")).append(h("table", null,
-      h("thead", null, h("tr", null, ["Block","Time ms","Throughput Mgas/s","Mgas","Txs","Delay s"].map(c => h("th", null, c)))),
-      h("tbody", null, data.slice().reverse().map(r => h("tr", null, h("td", {class:"mono", translate:"no"}, String(r.block)), h("td", null, fmt(r.pay)), h("td", null, r.roll == null ? "–" : fmt(r.roll, 0)),
-        h("td", null, fmt(r.gas)), h("td", null, String(r.txs)), h("td", null, fmt(r.lag)))))));
+    tableSet(data);
   }
 
   const ph = S.phases || [], top = ph.length ? ph[0][1] : 1;

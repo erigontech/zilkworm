@@ -33,6 +33,7 @@
 #include <zilk_core/node/catchup_batch.hpp>
 #include <zilk_core/node/collecting_node_sink.hpp>
 #include <zilk_core/node/commit_runner.hpp>
+#include <zilk_core/node/block_read_memo.hpp>
 #include <zilk_core/node/certain_prefetch.hpp>
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/front_pass.hpp>
@@ -268,6 +269,10 @@ class BlockPipeline {
         //! --respec-late-sweep random: each block draws on/off (a hash of its number) and its VALID line says which
         //! (late_sweep). Wins over respec_late_sweep.
         bool respec_late_sweep_random{false};
+        //! --read-memo: the engine reads the block's worker answers (BlockReadMemo) before the flat cache.
+        bool read_memo{false};
+        //! --read-memo random: each block draws on/off (a hash of its number); the VALID line says which (read_memo).
+        bool read_memo_random{false};
         //! --respec-plan: where the re-speculation's plan is built. kEngine (the default): its sweep runs on the engine
         //! thread before the serial pass starts, as it always has (respec_map_us). kWorker: the table's set-up stays on
         //! the engine (the serial pass reads it as it goes) and the sweep runs on a re-speculation worker beside the
@@ -1243,6 +1248,7 @@ class BlockPipeline {
     //! executing_block_ names the block execute() is running, so a different payload's dispatch does not
     //! take the readers from it.
     std::unique_ptr<CertainPrefetch> certain_;
+    std::unique_ptr<BlockReadMemo> read_memo_;  //!< --read-memo (null off)
     //! --spec-scout auto: ScoutAuto::pack of the state scout_auto_step keeps over the blocks so far.
     std::atomic<uint64_t> scout_auto_{0};
     std::mutex certain_skip_mu_;
