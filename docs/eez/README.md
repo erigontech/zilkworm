@@ -23,7 +23,7 @@ Zilkworm as a validity-proof system for EEZ rollups (Rollup0 profile). EEZ calls
 | ZilkwormProofSystem | `contracts/src/ZilkwormProofSystem.sol`, integration test `contracts/it/` | `design.md` |
 | Public input vectors | `zilk_core/core/eez/testdata/`, `rollup/vectors/gen_eez_public_inputs_v1.py` | `docs/rollup/eez_guest.md` |
 | Devnet | Kurtosis enclave of eez-rollup0 at pin `4c20a5bb` with the composer patches, scripts and runbook in `rollup/eez_prover/devnet/`; shadow runner `tools/scripts/eez_b1_shadow.py` | `running.md`, `rollup/eez_prover/devnet/RUNBOOK.md` |
-| Dashboard page | `/eez` on the node dashboard: what EEZ is, proof systems, one line per batch; records kept by the tracker from the server's `--events-file` and the devnet L1 | `tools/dashboard/README.md`, `gnoproofs/README.md` |
+| Dashboard page | `/eez` on the node dashboard: what EEZ is, proof systems, one line per batch; records kept by the tracker from the server's `--events-file`, the devnet L1 and history files built by `gnoproofs/eez_history.py` from a run's kept records | `tools/dashboard/README.md`, `gnoproofs/README.md` |
 
 ## Status table
 
@@ -31,10 +31,10 @@ Real proofs on the local devnet (guest program `e7b2144b`, Airbender `ea808cc9`)
 
 | Shape | Accepted 2 of 2 | Verifiers | L1 slot |
 |---|---:|---|---|
-| Timeless blob | 30 | Real ZisK and Airbender | 48 s (run 1, 6 batches), 60 s (run 3, 21), 120 s (run 4, 3) |
-| Live outbound | 5 | Real | 60 s |
-| Live inbound | 0 | Real, not reached | n/a |
-| Live mixed | 0 | Real, not reached | n/a |
+| Timeless blob | 38 | Real ZisK and Airbender | 2026-12-09: 48 s (run 1, 6 batches), 60 s (run 3, 21), 120 s (run 4, 3); 2026-12-10: 120 s (8) |
+| Live outbound | 6 | Real | 60 s (2026-12-09 run 3, 5), 120 s (2026-12-10, 1) |
+| Live inbound | 10 | Real | 120 s, 4 s L2 blocks (2026-12-10) |
+| Live mixed | 11 | Real | 120 s, 4 s L2 blocks (2026-12-10) |
 | EEZ on Sepolia | Not started | n/a | 12 s (no key, no funds, owner hold) |
 
 ## Phase status
@@ -43,8 +43,8 @@ Real proofs on the local devnet (guest program `e7b2144b`, Airbender `ea808cc9`)
 |---|---|---|
 | Shadow | Re-execute settled devnet batches, compare with the signer's digest | Done: 123 batches, 122 match, 1 out of scope (180 blocks, over the 64-block cap), 0 mismatches |
 | On-chain | `ZilkwormProofSystem` in a devnet rollup's proof system set, ordinary-only calldata batches | Done on the local devnet. Mock ZisK verifier: 41 batches settled with signer and Zilkworm proofs at threshold 2. Real ZisK proofs: 10 batches settled on the devnet with 48 s L1 slots (`running.md`) |
-| Blob settlement | Blob contents bound to versioned hashes in the guest, service Finalize with blobs | Done on the local devnet: 30 blob batches accepted 2 of 2 with real proofs |
-| Live cross-chain | Batches with cross-chain calls | Outbound: 5 batches accepted 2 of 2 on the local devnet with 60 s L1 slots. Inbound and mixed: not reached. Not possible in a 12 s slot (`latency_budget.md`) |
+| Blob settlement | Blob contents bound to versioned hashes in the guest, service Finalize with blobs | Done on the local devnet: 38 timeless blob batches accepted 2 of 2 with real proofs |
+| Live cross-chain | Batches with cross-chain calls | Done on the local devnet: 6 outbound, 10 inbound and 11 mixed batches accepted 2 of 2 (inbound and mixed with 120 s L1 slots and 4 s L2 blocks). Not possible in a 12 s slot (`latency_budget.md`) |
 
 ## Links
 
