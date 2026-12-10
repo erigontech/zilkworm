@@ -9,7 +9,7 @@ import {ZiskVerifierAdapter} from "../src/ZiskVerifierAdapter.sol";
 
 /// @notice Real fold of two 5-block proofs by the live prove server (cargo-zisk 1.4.0-alpha, blake3, pilfflonk).
 /// Gnosis 49672270..49672279, guest program ebe6c54c, recurser VK 0x93999d55 (replaced keys file keys-ebe6c54c.json).
-contract GuestProgramFoldTest is Test {
+contract GuestProgramEbe6c54cFoldTest is Test {
     string constant FOLD = "test/fixtures/zisk14_gnosis_fold_49672270_49672279.export.json";
     bytes32 constant PROGRAM_VK = 0x61ea941f0861fe8e59c4e03e7d894bc34eb88d67d4df263078d5464b2f223e88;
     bytes32 constant ROOT_C = 0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d;

@@ -13,7 +13,7 @@ import {IZkProgramVerifier} from "../../src/IZkProgramVerifier.sol";
 
 /// EEZ batches proved by both legs: devnet windows 211-216 and 217-222, each a ZisK proof and an Airbender
 /// L1 wrap of the same EEZ statement. ZiskVerifier comes from the default build (`forge build` first).
-contract AirbenderEEZTest is Test {
+contract AirbenderEEZEbe6c54cB7afee01Test is Test {
     string constant EEZ = "airbender/test/fixtures/eez_two_of_two.json";
     string constant GNOSIS = "airbender/test/fixtures/two_of_two_49672610_49672619.json";
     bytes32 constant ZISK_PROGRAM_VK = 0x61ea941f0861fe8e59c4e03e7d894bc34eb88d67d4df263078d5464b2f223e88;

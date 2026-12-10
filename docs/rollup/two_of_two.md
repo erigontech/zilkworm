@@ -231,7 +231,7 @@ Every recorded GPU negative stopped at the host pre-check (`range_dir.rs`, `batc
 | Other chain id or schema, non-zero tail | Prover frame join | Aggregation program |
 | Batch proof of another program | Pipeline verification of the batch artifact | Chain outside the accepted set in the aggregation program |
 | One or three batches | Pipeline count check | Aggregation program proof count |
-| A batch statement, another range, the AB3 key or the single range key on L1 | | `AirbenderVerifierAdapter`: `PublicValuesMismatch` or `ProgramMismatch` (real proof, `AirbenderJoinedRange.t.sol`) |
+| A batch statement, another range, the AB3 key or the single range key on L1 | | `AirbenderVerifierAdapter`: `PublicValuesMismatch` or `ProgramMismatch` (real proof, `AirbenderJoinedRangeB7afee01.t.sol`) |
 
 | Key | Value |
 |---|---|
@@ -266,8 +266,8 @@ Measured on card 1 over blocks 49702701..49702730 (three ranges, one resident), 
 | Suite | Tests | Covers |
 |---|---:|---|
 | `contracts/test/GnosisRangeVerifierMulti.t.sol` | 23 | Both legs, either leg alone, 1 of 2, 2 of 3, wrong and tampered public values, replay, poster, proof count, aggregate mask, program and wrap mismatch, constructor checks, adapter statement, gas, sizes |
-| `contracts/airbender/test/AirbenderTwoOfTwo.t.sol` | 9 | Real ZisK and Airbender proofs of range 49672610..49672619: wrap, adapter, tampered proof, 2 of 2 accepted, either leg missing, Airbender leg of another range, ZisK leg against another range |
-| `contracts/airbender/test/AirbenderJoinedRange.t.sol` | 6 | Real joined range proof of 49702701..49702710 through the plain adapter: accepted, wrap inputs equal `keccak256(range frame)` and the key, AB3 and single range keys rejected, another range, both batch statements, tampered wrap |
+| `contracts/airbender/test/AirbenderTwoOfTwoEbe6c54cB7afee01.t.sol` | 9 | Real ZisK and Airbender proofs of range 49672610..49672619: wrap, adapter, tampered proof, 2 of 2 accepted, either leg missing, Airbender leg of another range, ZisK leg against another range |
+| `contracts/airbender/test/AirbenderJoinedRangeB7afee01.t.sol` | 6 | Real joined range proof of 49702701..49702710 through the plain adapter: accepted, wrap inputs equal `keccak256(range frame)` and the key, AB3 and single range keys rejected, another range, both batch statements, tampered wrap |
 | `contracts/airbender/test/AirbenderWrap.t.sol` | 6 | Upstream proof by call and `staticcall`, tampered proofs, adapter reaching `PublicValuesMismatch` and `ProgramMismatch`, adapter gas, sizes |
 | `prover/prover_airbender` unit tests | 31 | Statement parsing, output byte order, envelope header, the resident's input order and pruning, frame join (contiguity, chain id, schema, padding), the batch `.prev` sidecar, a second batch without its first |
 | `rollup/prover_service` prove server | 64 | Airbender range proofs as program jobs on the prover's own card, a failed range proof failing its job, batch and `after=` jobs, a failed batch failing the second, `publicValues` size and keccak checks, public input equal to that keccak (fake prover `rollup/backend/tests/fake_airbender.sh`) |

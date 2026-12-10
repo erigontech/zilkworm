@@ -11,7 +11,7 @@ import {ZilkwormProofSystem} from "../src/ZilkwormProofSystem.sol";
 
 /// @notice One rollup guest program ELF, one program VK: a Gnosis block proof and an EEZ batch proof,
 /// both proved on the GPU, each accepted by its own contract and rejected by the other.
-contract OneGuestProgramTest is Test {
+contract OneGuestProgramEbe6c54cTest is Test {
     string constant F = "test/fixtures/one_guest_program_proofs.json";
     uint64 constant GNOSIS = 100;
 

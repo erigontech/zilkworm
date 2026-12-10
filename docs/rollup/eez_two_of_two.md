@@ -190,7 +190,7 @@ Live batches with inbound deliveries did not settle with real proofs. Keeping th
 
 | Suite | Tests | Covers |
 |---|---:|---|
-| `contracts/airbender/test/AirbenderEEZ.t.sol` | 7 | Both legs on two real batches, keccak of the frame, wrong hash, wrong program key and wrap, tampered proof, Gnosis range versus EEZ batch in both directions |
+| `contracts/airbender/test/AirbenderEEZEbe6c54cB7afee01.t.sol` | 7 | Both legs on two real batches, keccak of the frame, wrong hash, wrong program key and wrap, tampered proof, Gnosis range versus EEZ batch in both directions |
 | `contracts/it/ZilkwormEEZ.t.sol` (blob and live part) | 15 | Blob batch with the real guest `P` through the real EEZ (`vm.blobhashes`), live batches with `Rollup.getCustomData`, wrong blob hash, no blob, calldata with blobs, wrong parent, wrong L1 parent or timestamp, selector mismatch, Solidity encoding and hashing of effect entries |
 | `contracts/it/ZilkwormEEZ.t.sol` (2 of 2 part) | 6 | `postAndVerifyBatch` with both real proofs at threshold 2; one proof, another batch's proof (each leg), another program key, swapped proofs |
 | `rollup/eez_prover` | 3 | Airbender producer checks, the 2 of 2 producer's routing, reuse and retry, ZisK frame removal |

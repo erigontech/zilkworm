@@ -12,7 +12,7 @@ import {IZkProgramVerifier} from "../../src/IZkProgramVerifier.sol";
 /// Real proofs of Gnosis 49672610..49672619: the live loop's ZisK fold and an Airbender L1 wrap of the
 /// same 256-byte public values (rollup guest program b7afee01, zksync-airbender 7c1e269, GPU).
 /// ZiskVerifier does not compile under this profile: it comes from the default build (`forge build` first).
-contract AirbenderTwoOfTwoTest is Test {
+contract AirbenderTwoOfTwoEbe6c54cB7afee01Test is Test {
     string constant FIXTURE = "airbender/test/fixtures/two_of_two_49672610_49672619.json";
     bytes32 constant ZISK_PROGRAM_VK = 0x61ea941f0861fe8e59c4e03e7d894bc34eb88d67d4df263078d5464b2f223e88;
     bytes32 constant ZISK_ROOT_C = 0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d;

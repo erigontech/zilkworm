@@ -7,7 +7,7 @@ import {AirbenderNullRegistry} from "../../src/AirbenderNullRegistry.sol";
 import {AirbenderVerifierAdapter} from "../../src/AirbenderVerifierAdapter.sol";
 
 /// Real range proof joined in-proof from two 5-block batch proofs (GPU), through the plain adapter.
-contract AirbenderJoinedRangeTest is Test {
+contract AirbenderJoinedRangeB7afee01Test is Test {
     string constant FIXTURE = "airbender/test/fixtures/joined_range.json";
     /// Aggregated recursion chain hash of the rollup guest program b7afee01 with the frame join.
     bytes32 constant JOINED = 0x940cc9d174efb2811346c8d98f6b9131a57fdd8a365ee2e03a7a44fb652679df;

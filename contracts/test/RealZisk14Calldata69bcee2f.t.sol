@@ -9,7 +9,7 @@ import {ZiskVerifierAdapter} from "../src/ZiskVerifierAdapter.sol";
 
 /// @notice Calldata exported on the GPU box by cargo-zisk-dev 1.4.0-alpha (blake3, pilfflonk).
 /// Fold: Gnosis 49612127..49612128, guest ELF 69bcee2f. Block proof a: upstream recurser/l2 example guest.
-contract RealZisk14CalldataTest is Test {
+contract RealZisk14Calldata69bcee2fTest is Test {
     string constant FOLD = "test/fixtures/zisk14_gnosis_fold_49612127_49612128.export.json";
     string constant BLOCK_PROOF_A = "test/fixtures/zisk14_example_block_proof_a.export.json";
     uint64 constant GNOSIS = 100;
