@@ -2665,8 +2665,24 @@ TEST_CASE("The awaited mark and the race sums: note_race_tx", "[execution][reuse
     cap.meas.absent_acc = 2;
     cap.meas.absent_slot = 1;
     cap.gas_used = 21'000;
-    table.note_race_tx(2, cap, 63'000);
+    table.note_run_start(2, 900);
+    table.note_wait(2);
+    table.note_race_tx(2, cap, 63'000, 1'500, 7);
     CHECK(table.awaited(2));
+    CHECK(table.waited(2));
+    // The race meter's row: the awaited run's figures, its start and the arrival's reads, the wait.
+    CHECK(table.stats.race_rows.size() == 1);
+    {
+        const auto& row = table.stats.race_rows.back();
+        CHECK(row.i == 2);
+        CHECK(row.cls == 1);
+        CHECK(row.gas == 21'000);
+        CHECK(row.cold == 5);
+        CHECK(row.read_us == 400);
+        CHECK(row.start_us == 900);
+        CHECK(row.reads_at == 7);
+        CHECK(row.us == 1'500);
+    }
     CHECK_FALSE(table.awaited(1));
     CHECK(table.race_tx.n == 1);
     CHECK(table.race_tx.wall_us == 2'000);
@@ -2684,7 +2700,7 @@ TEST_CASE("The awaited mark and the race sums: note_race_tx", "[execution][reuse
     cap1.meas.t0_ns = 9'999'999;
     cap1.meas.absent_acc = 1;
     cap1.gas_used = 40'000;
-    table.note_race_tx(1, cap1, 80'000);
+    table.note_race_tx(1, cap1, 80'000, 2'500, 3);
     CHECK(table.awaited(1));
     CHECK(table.race_tx.n == 2);
     CHECK(table.race_tx.absent_acc == 3);
@@ -2693,8 +2709,9 @@ TEST_CASE("The awaited mark and the race sums: note_race_tx", "[execution][reuse
     CHECK(table.race_tx.last_gas_used == 40'000);
     // Nothing is marked with the meter off -- the flag's own gate.
     ReuseTable off{4, Mode::kApply};
-    off.note_race_tx(2, off.slot(2), 21'000);
+    off.note_race_tx(2, off.slot(2), 21'000, 0, 0);
     CHECK_FALSE(off.awaited(2));
+    CHECK(off.stats.race_rows.empty());  // nor rows
     CHECK(off.race_tx.n == 0);
     CHECK(off.race_tx.last_gas == 0);
 }
