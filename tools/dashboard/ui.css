@@ -85,10 +85,10 @@ nav.island svg{width:14px;height:14px;flex:none}
 .lede{font:400 22px/1.2 var(--serif);font-variation-settings:"opsz" 30;color:var(--ink2);margin-bottom:4px}
 /* figures: mono, medium weight, tightened, separators narrowed */
 .display{font:500 clamp(54px,6vw,84px)/.98 var(--mono);letter-spacing:-.045em;margin-left:-.04em;white-space:nowrap}
-.display small{font:400 .3em var(--sans);letter-spacing:0;color:var(--ink2);margin-left:12px}
+.display small{font-weight:400;font-size:max(.3em,13px);font-family:var(--sans);letter-spacing:0;color:var(--ink2);margin-left:12px}
 .sep{margin:0 -.15em}
 .sep.pt{margin:0 -.13em}
-.fig .v .w,.display .w{font:400 .56em var(--sans);letter-spacing:0;color:var(--ink2);margin-left:.45em}
+.fig .v .w,.display .w{font-weight:400;font-size:max(.56em,13px);font-family:var(--sans);letter-spacing:0;color:var(--ink2);margin-left:.45em}
 .sub1{font-size:17px;line-height:1.5;margin-top:16px;color:var(--ink)}
 .sub1 b{font-weight:600}
 .ctx{font-size:14px;line-height:1.6;color:var(--ink2);margin-top:14px;max-width:72ch}

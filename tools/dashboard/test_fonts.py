@@ -46,7 +46,8 @@ class Floor(unittest.TestCase):
         with open(os.path.join(HERE, "ui.css")) as f:
             css = f.read()
         self.assertIn(".mono{font-family:var(--mono);font-size:max(.92em,13px)}", css)  # em sizes keep the floor
-        for m in re.finditer(r"font-size:\s*(0?\.\d+)em", css):
+        self.assertIn("font-size:max(.56em,13px)", css)  # units beside a figure
+        for m in re.finditer(r"font-size:\s*(0?\.\d+)em|font:\s*(?:italic\s+)?(?:\d{3}\s+)?(0?\.\d+)em", css):
             self.fail("relative size without a floor: " + css[max(0, m.start() - 40):m.end()])
 
     def test_desktop_running_text_is_13_px_or_more(self):

@@ -251,3 +251,4 @@ class NarrowLayout(unittest.TestCase):
         self.assertIn(".figs.ov .fig:last-child:nth-child(even){grid-column:1/-1;", read("index.html"))  # no lone half tile on Node
         self.assertIn('pf = h("div", {class:"phonefacts"}, "Accepted in "', read("eez_view.html"))  # hidden columns live in the open row
         self.assertIn(".ip.prove,.ip.settle{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))", css)  # two lanes side by side mid width
+        self.assertIn("if (!/\\d/.test(el.textContent)) continue;", read("ui.js"))  # "Matches" stays a value, not a unit

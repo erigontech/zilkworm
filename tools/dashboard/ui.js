@@ -534,6 +534,7 @@ function ledger(host, items, cfg){
 const FIGS = ".display, .fig .v, .trk .mk b, .share b, .cpuv";
 function tighten(){
   for (const el of document.querySelectorAll(FIGS)){
+    if (!/\d/.test(el.textContent)) continue;  // a word alone is the value, not a unit
     const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), todo = [];
     for (let n = w.nextNode(); n; n = w.nextNode()) if (/[,.]|[A-Za-z]/.test(n.nodeValue) && !n.parentElement.closest(".sep, .w, small")) todo.push(n);
     for (const n of todo){ const f = document.createDocumentFragment();
