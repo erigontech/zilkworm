@@ -263,6 +263,10 @@ class View:
         m = MOVED_BLOCK.match(path)
         if m or MOVED.match(path):
             return 302, "/proofs" + ("?block=" + m.group(1) if m else "")
+        if path == "/api/inflight":
+            out, err = self.tracker.ask("/api/inflight", ttl=0.5)
+            poll = self.cfg.get("public_inflight_poll_s", 3) if self.cfg.get("public") else self.cfg.get("inflight_poll_s", 1)
+            return json.dumps(dict(out or {}, poll_s=poll, source=dict(ok=err is None, error=err))).encode(), "application/json"
         if not path.startswith("/api/proofs"):
             return None
         head, version = self.head()

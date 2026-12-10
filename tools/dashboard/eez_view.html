@@ -236,19 +236,27 @@ function figures(){
   if (ps.Airbender && ps.Airbender.proof_bytes) $("fAir").textContent = kb(ps.Airbender.proof_bytes);
   if (d.threshold) $("fThr").textContent = `threshold ${d.threshold} of ${(d.proof_systems || []).length || d.threshold}`;
 }
-// newest batch, as five steps, in seconds from the Finalize request
+// in flight: every batch on its way, from the prover service's events, the L2 head and the L1 record, polled on its own
+let F = null, fOk = 0;
+const FST = {collecting:"collecting L2 blocks", proving:"proving", settling:"posting", settled:"settled 2 of 2", failed:"reverted"};
+async function pollFlight(){
+  let wait = (F && F.poll_s) || 3;
+  try {
+    const r = await fetch("/api/inflight", {cache:"no-store"});
+    if (!r.ok) throw new Error(r.status);
+    const d = await r.json();
+    if (!d.source || !d.source.ok) throw new Error("tracker");
+    F = d; fOk = Date.now(); wait = d.poll_s || wait;
+  } catch (e) {}
+  flight();
+  setTimeout(pollFlight, wait * 1000);
+}
 function flight(){
-  const r = (V.items || [])[0];
-  if (!r) return UI.stepper($("flight"), null);
-  const e = r.eez || {}, st = r.settlement || {};
-  const leg = (k, cls) => { const l = e[k], nm = SYS[k][0] + " proof";
-    return l ? {name:nm, state:"done " + cls, time:secs(l.ms), note:l.proof_bytes != null ? kb(l.proof_bytes) : "returned"} : r.state === "proving" ? {name:nm, state:"now " + cls, time:"proving"} : {name:nm, state:"skip " + cls, time:"–", note:"no proof"}; };
-  const steps = [{name:"Blocks", state:"done", time:r.blocks ? `${int(r.blocks)} L2` : "–", note:r.first != null ? range(r.first, r.last) : null}, leg("zisk", "z"), leg("airbender", "a"),
-    e.status === "accepted" || e.status === "reverted" ? {name:"Posted", state:"done", time:e.l1_tx ? short(e.l1_tx) : "posted", note:e.l1_block != null ? `${l1Block(r)} ${int(e.l1_block)}` : null}
-      : r.state === "proving" || (e.zisk && e.airbender) ? {name:"Posted", state:r.state === "proving" ? "todo" : "now", time:r.state === "proving" ? null : "posting"} : {name:"Posted", state:"skip", time:"–", note:"not posted"},
-    e.status === "accepted" && e.two_of_two ? {name:"Settled 2 of 2", state:"done", time:st.at ? UI.clock(st.at) : "accepted", note:"accepted, UTC"}
-      : e.status === "reverted" ? {name:"Settled 2 of 2", state:"skip", time:"reverted"} : e.status === "accepted" ? {name:"Settled 2 of 2", state:"skip", time:`${e.proofs} of ${e.threshold}`} : {name:"Settled 2 of 2", state:"todo"}];
-  UI.stepper($("flight"), {kicker:"Newest batch", title:`Batch ${batchName(r)}`, sub:"proof times from the Finalize request", steps});
+  if (!F) return;
+  const E = F.eez || {}, skew = F.now - fOk / 1000, age = (Date.now() - fOk) / 1000;
+  const items = (E.items || []).map(i => Object.assign({}, i, {seq:(V && (V.items || []).find(x => x.first === i.first && x.last === i.last) || {eez:{}}).eez.seq}));
+  UI.flights($("flight"), items, {skew, colors:{ZisK:"z", Airbender:"a"}, title:i => `Batch ${i.seq != null ? `#${i.seq} · ` : ""}${span(i)}`,
+    state:i => FST[i.state] || i.state, sub:E.paused ? "paused" : "L2 blocks of the EEZ rollup", stale:age > 6 ? `no update for ${dur(age)}` : null});
 }
 function winSeg(){
   const ch = (V.window || {}).choices || [], sel = (V.window || {}).selected;
@@ -295,7 +303,6 @@ const TWO_NOTE = "The ZisK proof of P and the Airbender proof of P, both verifie
 const BATCH_NOTE = "L2 blocks of the EEZ rollup, a separate chain from Gnosis. Gnosis ranges are on Proofs.\n#N is the batch's place in the run's order on L1.";
 const ord = r => (r.eez || {}).seq;
 const span = r => r.first == null ? "–" : r.first === r.last ? int(r.first) : `${int(r.first)}–${int(r.last)}`;
-const batchName = r => (ord(r) != null ? `#${ord(r)} · ` : "") + span(r);
 const batchLabel = r => ord(r) != null ? [h("span", {class:"ord"}, `#${ord(r)}`), " · ", span(r)] : span(r);
 const l1Block = r => `${PUBLIC_L1[(r.settlement || {}).chain_id] || "L1"} block`;
 const rollName = () => { const id = (D.service || {}).rollup_id, sel = (V.window || {}).selected;
@@ -439,7 +446,7 @@ async function tick(){
   UI.updated(lastOk, 10, lastErr); sourcesPanel();
 }
 UI.onTheme(() => { if (V) charts(); });
-tick(); setInterval(tick, 10000);
+tick(); setInterval(tick, 10000); pollFlight();
 setInterval(() => UI.updated(lastOk, 10, lastErr), 1000);
 $("older").onclick = () => { shown = UI.foldAt(V.items || [], CFG.timeOf, shown) + 30; paint(); };
 let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => V && charts(), 120); });

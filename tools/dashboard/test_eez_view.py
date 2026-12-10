@@ -130,7 +130,7 @@ class EezPage(unittest.TestCase):
         self.assertIn('<p class="notlive hidden" id="notlive"></p>', p)
         with open(os.path.join(HERE, "ui.css")) as f:
             self.assertRegex(f.read(), r"\.notlive\{[^}]*color:var\(--ink2\)")
-        tiles = p[p.index("function figures()"):p.index("// newest batch")]
+        tiles = p[p.index("function figures()"):p.index("// in flight: every batch")]
         self.assertNotRegex(tiles, r"(?i)revert|not posted|fail")
         head = p[p.index("function state()"):p.index("const onChain")]
         self.assertNotRegex(head, r"(?i)revert|fail")

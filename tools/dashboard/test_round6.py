@@ -52,15 +52,16 @@ class EezLabels(unittest.TestCase):
 
 
 class ProofsMirror(unittest.TestCase):
-    def test_header_hover_and_terms_say_gnosis_blocks_batch_and_l2_block(self):
+    def test_header_hover_says_gnosis_blocks_and_terms_carry_no_eez_rollup(self):
         p = read("proofs_view.html")
-        self.assertIn('headNote:"Gnosis block numbers: the first and last block of the range.', p)
+        self.assertIn('headNote:"Gnosis block numbers: the first and last block of the range"', p)
         self.assertIn('<div class="lede">Settled through, Gnosis block</div>', p)
         gloss = p[p.index("const GLOSS = ["):p.index("];", p.index("const GLOSS = ["))]
         terms = re.findall(r'^\s*\["([^"]+)",', gloss, re.M)
-        i = terms.index("range")
-        self.assertEqual(terms[i:i + 3], ["range", "batch", "L2 block"])
-        self.assertIn('"range, batch, L2 block, 2 of 2', p)
+        self.assertIn("range", terms)
+        self.assertNotIn("batch", terms)
+        self.assertNotIn("L2 block", terms)
+        self.assertNotRegex(p, r"(?i)rollup 1|6290|L2 block")
 
     def test_no_banned_words_or_em_dashes_in_the_new_text(self):
         for name in ("eez_view.html", "proofs_view.html"):

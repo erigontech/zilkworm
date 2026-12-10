@@ -48,7 +48,7 @@ def fetch(base, path, method="GET", headers=None):
 def crawl(base):
     """Every page, asset and API answer the public pages reach: {path: (status, body)}."""
     out, todo = {}, ["/", "/proofs", "/eez", "/robots.txt", "/api", "/api/proofs", "/api/proofs?limit=16&window=24h",
-                     "/api/proofs/sources", "/api/proofs/contracts", "/api/eez"] + ["/api/logs?src=%s&n=1000&level=all" % t for t in TABS]
+                     "/api/proofs/sources", "/api/proofs/contracts", "/api/eez", "/api/inflight"] + ["/api/logs?src=%s&n=1000&level=all" % t for t in TABS]
     while todo:
         p = todo.pop(0)
         if p in out:
@@ -80,6 +80,10 @@ def tracker_answer(path):
         return dict(repo=dict(name="zilkworm", link="https://github.com/erigontech/zilkworm"), guest=dict(text=LEAK))
     if path.startswith("/api/contracts"):
         return dict(items=[dict(address="0xc", reason=LEAK)], next_before=None)
+    if path.startswith("/api/inflight"):
+        st = dict(name="Posted", state="fail", start=time.time() - 9, note=LEAK, subs=[dict(name="wrap", state="now", start=time.time() - 3, ms=None)])
+        return dict(now=time.time(), ranges=dict(items=[dict(key="111-120", first=111, last=120, state="failed", error=LEAK, steps=[st],
+                                                             settlement=dict(tx=None, url=None))], status_at=time.time()), eez=dict(items=[]))
     if path.startswith("/api/eez"):
         return dict(now=time.time(), configured=True, service=dict(up=True, listen="127.0.0.1:18960", pid=4242, last_error=dict(error=LEAK)),
                     devnet=dict(configured=True, up=True, label="Sepolia", l1_chain_id=11155111, l2_rpc="http://127.0.0.1:18656"),
@@ -155,7 +159,7 @@ class Public(unittest.TestCase):
             self.assertEqual(code, 200, p)
             hit = rx.search(body.decode(errors="replace"))
             self.assertIsNone(hit, "%s leaks %r" % (p, hit and hit.group(0)))
-        for p in ("/api/proofs", "/api/proofs/block/101", "/api/eez"):
+        for p in ("/api/proofs", "/api/proofs/block/101", "/api/eez", "/api/inflight"):
             self.assertIn("\\u2026", self.pages[p][1].decode(), p)
 
     def test_logs_redacted_and_no_services_or_devices(self):
@@ -195,6 +199,8 @@ class Public(unittest.TestCase):
         self.assertIn("frame-ancestors 'none'", h["Content-Security-Policy"])
         self.assertEqual(h["Server"].split()[0], "dashboard")
         self.assertEqual(self.pages["/robots.txt"][1], b"User-agent: *\nDisallow: /\n")
+        code, h, body = fetch(self.base, "/api/inflight")
+        self.assertEqual((code, h["Cache-Control"], json.loads(body)["poll_s"]), (200, "public, max-age=1", 3))
         self.assertEqual(fetch(self.base, "/overview")[0], 200)  # redirect to /
 
     def test_rate_limit_per_client_and_cloudflare_header_only_from_loopback(self):

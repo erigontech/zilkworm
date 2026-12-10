@@ -67,6 +67,7 @@ const dash = () => h("span", {class:"muted"}, "–");
 
 // ---------- theme and masthead
 const PAGES = [["node", "/", "Node"], ["logs", "/#logs", "Logs"], ["proofs", "/proofs", "Proofs"], ["eez", "/eez", "EEZ"]];
+const shown = () => PAGES.filter(p => p[0] !== "eez" || !document.querySelector('meta[name="eez"][content="off"]'));
 const urlq = new URLSearchParams(location.search);
 // Auto follows the system setting; ?theme= overrides this load only
 const THEMES = [["auto", "Auto"], ["light", "Light"], ["dark", "Dark"]], THEME_KEY = "zdash.b.theme";
@@ -103,7 +104,7 @@ function shell(page){
       h("button", {class:"themes", id:"theme", type:"button"}))));
   document.body.prepend(h("div", {class:"topband", "aria-hidden":"true"}));
   const sc = () => document.body.classList.toggle("scrolled", scrollY > 30); addEventListener("scroll", sc, {passive:true}); sc();
-  document.body.prepend(h("nav", {class:"island", "aria-label":"Pages"}, PAGES.map(([id, href, label]) =>
+  document.body.prepend(h("nav", {class:"island", "aria-label":"Pages"}, shown().map(([id, href, label]) =>
     h("a", {href, "aria-current":id === page ? "page" : null}, svgIcon(ICON[id]), label))));
   $("theme").onclick = cycleTheme;
   applyTheme(mode);
@@ -355,8 +356,29 @@ function stepper(el, o){
       h("span", {class:"tv", "data-since":st.since != null ? String(st.since) : null, "data-pre":st.pre || null}, st.time || (st.state === "todo" ? "–" : "")),
       st.note ? h("span", {class:"nt"}, st.note) : null))));
 }
-setInterval(() => { const now = Date.now() / 1000;
-  for (const e of document.querySelectorAll("[data-since]")) e.textContent = (e.dataset.pre || "") + dur(Math.max(0, now - +e.dataset.since)); }, 1000);
+const tick1 = e => { e.textContent = (e.dataset.pre || "") + dur(Math.max(0, Date.now() / 1000 - +e.dataset.since)); };
+setInterval(() => { for (const e of document.querySelectorAll("[data-since]")) tick1(e); }, 1000);
+// in-flight panel: every range or batch in flight, oldest first, each step from its own event
+const FSTATE = {todo:"todo", wait:"wait", now:"now", done:"done", fail:"skip fail"};
+function clockOf(start, skew){ const e = h("span", {"data-since":String(start - skew)}); tick1(e); return e; }
+function flightStep(st, o){
+  const cls = FSTATE[st.state] + (o.colors && o.colors[st.name] ? " " + o.colors[st.name] : "");
+  const tv = st.state === "now" && st.start != null ? clockOf(st.start, o.skew)
+    : st.state === "done" && st.tx ? (st.url ? ext(st.url, short(st.tx), "mono") : short(st.tx))
+    : st.state === "done" ? (st.ms != null ? secs(st.ms) : "done") : st.state === "wait" ? "queued" : st.state === "fail" ? "failed" : st.state === "now" ? "running" : "–";
+  const subs = (st.subs || []).map(x => h("span", {class:"sb " + x.state}, x.name,
+    x.state === "done" ? (x.ms != null ? " " + secs(x.ms) : " done") : x.state === "now" ? [" ", x.start != null ? clockOf(x.start, o.skew) : "running"] : x.state === "wait" ? " queued" : ""));
+  return h("li", {class:cls}, h("span", {class:"bar", "aria-hidden":"true"}), h("span", {class:"nm"}, st.name), h("span", {class:"tv"}, tv),
+    st.note ? h("span", {class:"nt"}, st.note) : null, subs.length ? h("span", {class:"nt subs"}, subs) : null);
+}
+function flights(el, items, o){
+  clear(el);
+  el.append(h("div", {class:"fh"}, h("span", {class:"cap" + (items.length ? " live" : "")}, o.kicker || "In flight"), o.sub ? h("span", {class:"small"}, o.sub) : null,
+    o.stale ? h("span", {class:"small stale", role:"status"}, o.stale) : null));
+  if (!items.length){ el.append(h("p", {class:"small"}, o.none || "Nothing in flight.")); return; }
+  for (const it of items) el.append(h("div", {class:"fl " + it.state, "data-key":it.key}, h("div", {class:"flh"}, h("b", null, o.title(it)), h("span", {class:"small"}, o.state(it))),
+    h("ol", {class:"steps n" + it.steps.length}, it.steps.map(st => flightStep(st, o)))));
+}
 // lane timeline for one range: seconds from a zero event
 function lanes(host, o){
   const svg = s("svg", {class:"lanes", role:"img", "aria-label":o.label || "timeline"});
@@ -405,6 +427,7 @@ function proofsOf(r){
   if (done === 2) return {kind:"good", text:"2 of 2", legs};
   if (ls.some(l => l.state === "none")) return {kind:"idle", text:`${done} of 2`, legs};
   if (done) return {kind:"pending", text:"1 of 2", legs};
+  if (r.stage) return {kind:"pending", text:r.stage, legs};
   return {kind:"pending", text:r.blocks ? [`${Math.min(...ks.map(k => p[k] ?? 0))}`, h("span", {class:"lg"}, " of "), h("span", {class:"sm"}, "/"), `${r.blocks}`, h("span", {class:"lg"}, " blocks")] : "proving", legs};
 }
 function settleOf(r){
@@ -499,6 +522,6 @@ if (typeof MutationObserver === "function") new MutationObserver(tighten).observ
 
 window.UI = {errors, FIGS, tighten, NS, $, h, s, clear, css, store, svgIcon, ext, int, fmt, ago, short, dur, secs, range, tail, clock, stamp, dayOf, timeOf, nearest, niceMax,
   glyph, mark, dash, shell, updated, chrome, applyTheme, cycleTheme, get mode(){ return mode; }, onTheme:f => themeHooks.push(f), get theme(){ return theme; },
-  note, tipShow, tipHide, chartTip, copyBtn, hash, refs, sources, endnote, dl, frame, emptyPlot, hover, endLabels, lines, columns, spark, track, stepper, lanes, niceStep,
+  note, tipShow, tipHide, chartTip, copyBtn, hash, refs, sources, endnote, dl, frame, emptyPlot, hover, endLabels, lines, columns, spark, track, stepper, flights, lanes, niceStep,
   SYS, legState, proofsOf, settleOf, ledger, foldAt, FOLD:15};
 })();

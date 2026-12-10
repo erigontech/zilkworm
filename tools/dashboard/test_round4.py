@@ -140,7 +140,7 @@ console.log(JSON.stringify([foldAt(a, T, 15), foldAt(a.slice(0, 10), T, 15), fol
         self.assertEqual(node(js), [13, 10, 15, 15])
         p = read("proofs_view.html")
         self.assertIn("/api/proofs?limit=${UI.FOLD + 1}", p)
-        self.assertIn("fold(d); D = d;", p)
+        self.assertIn("fold(d); mergeFlight(d.items); D = d;", p)
         self.assertIn("/api/proofs?limit=60&before=${nextBefore}", p)
         self.assertIn("const items = (D.items || []).concat(older.filter(x => x.first < low));", p)
         e = read("eez_view.html")

@@ -471,7 +471,7 @@ def snapshot(cfg, feed, status, n=300, phase_n=None):
     return dict(now=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), network=cfg["network"],
                 node_container=cfg["node_container"], sources=sources(cfg),
                 last=last and {k: v for k, v in last.items() if k != "ph"},
-                log_age_s=log_age, build=build, version=version, nav=cfg.get("nav", []),
+                log_age_s=log_age, build=build, version=version, nav=cfg["nav_now"]() if "nav_now" in cfg else cfg.get("nav", []),
                 n=n, wn=win(fol[-n:]), w50=win(fol[-50:]), w300=win(fol[-300:]),
                 following=bool(last and last["lag"] < FOLLOW_MS), stalls=stalls, warm_left=warm_left,
                 statuses=stat, bad=bad, phases=phases, series=series, status=status.get(),
@@ -856,6 +856,7 @@ def log_tail(cfg, src, n=300, level="info", text=""):
 STATIC = {"/zilkworm-logo.svg": ("zilkworm-logo.svg", "image/svg+xml"), "/zilkworm-logo-white.svg": ("zilkworm-logo-white.svg", "image/svg+xml"),
           "/ui.css": ("ui.css", "text/css; charset=utf-8"), "/ui.js": ("ui.js", "text/javascript; charset=utf-8")}  # exact paths only
 PUBLIC_HEADERS = [("X-Robots-Tag", "noindex, nofollow"), ("Referrer-Policy", "no-referrer"), ("X-Frame-Options", "DENY")]
+FAST = "/api/inflight"  # polled every 1 to 3 s; cacheable for 1 s
 PUBLIC_MAX = 4 << 20
 CSP = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 
@@ -932,11 +933,14 @@ def load_views(cfg, feed, status):
         spec.loader.exec_module(mod)
         out.append(mod.view(cfg, feed, status))
     cfg["nav"] = [n for v in out for n in v.nav]
+    cfg["nav_now"] = lambda: [n for v in out for n in (v.nav_now() if hasattr(v, "nav_now") else v.nav)]
     return out
 
 
 def web(cfg, feed, status, every):
     views = load_views(cfg, feed, status)
+    eezv = next((v for v in views if hasattr(v, "off")), None)
+    eez_off = lambda: bool(eezv and eezv.off())  # noqa: E731
 
     def loop():
         while True:
@@ -951,12 +955,13 @@ def web(cfg, feed, status, every):
     pub = bool(cfg.get("public"))
     if pub:
         scrub, shared, red = public_mode.scrubber(), public_mode.Cache(), public_mode.Redactor()
+        fast = public_mode.Cache(ttl=1)
         limiter = public_mode.Limiter(cfg.get("public_rate") or 240, cfg.get("public_burst") or 120)
         gate = threading.BoundedSemaphore(32)
 
     def answer(path, qs):
         """(200, body, ctype, cache), (302, location, None, None) or (404, None, None, None)."""
-        cache = "no-store"
+        cache = "public, max-age=1" if path == FAST else "no-store"
         if path in ("/api", "/api/"):
             body, ctype = json.dumps(snapshot(cfg, feed, status, intarg(qs.get("n"), 300, 20, KEEP))).encode(), "application/json"
         elif path == "/metrics":
@@ -987,6 +992,8 @@ def web(cfg, feed, status, every):
             if isinstance(got[0], int):  # (status, location): a moved page
                 return got[0], got[1], None, None
             body, ctype = got
+        if ctype.startswith("text/html") and eez_off():
+            body = body.replace(b"<head>", b'<head>\n<meta name="eez" content="off">', 1)
         return 200, body, ctype, cache
 
     def public_answer(u, qs):
@@ -994,7 +1001,8 @@ def web(cfg, feed, status, every):
             return 200, public_mode.ROBOTS, "text/plain; charset=utf-8", "public, max-age=3600"
         api = u.path.startswith("/api")
         key = u.path + "?" + u.query
-        got = shared.get(key) if api else None
+        box = fast if u.path == FAST else shared
+        got = box.get(key) if api else None
         if got:
             return got
         if u.path == "/api/logs":  # filter after redaction, so the filter cannot probe hidden text
@@ -1010,9 +1018,9 @@ def web(cfg, feed, status, every):
             body = public_mode.filter_body(u.path, got[1], got[2], scrub, red)
             if len(body) > PUBLIC_MAX:
                 return 503, None, None, None
-            got = (200, body, got[2], "public, max-age=3" if api else got[3])
+            got = (200, body, got[2], ("public, max-age=1" if u.path == FAST else "public, max-age=3") if api else got[3])
             if api:
-                shared.put(key, got)
+                box.put(key, got)
         return got
 
     class Handler(BaseHTTPRequestHandler):

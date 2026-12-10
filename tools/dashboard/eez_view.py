@@ -39,6 +39,24 @@ class Jsonl:
             return self.rows, self.err
 
 
+OFF_PAGE = b"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>EEZ \xc2\xb7 zilkworm-node</title>
+<link rel="stylesheet" href="/ui.css">
+<script src="/ui.js"></script>
+</head>
+<body>
+<header id="mast"></header>
+<main class="wrap"><section class="sec first"><p class="ctx">EEZ is coming back as Gnosis in EEZ. <a href="/proofs">Proofs</a> shows the Gnosis ranges now.</p></section></main>
+<script>UI.shell("eez");</script>
+</body>
+</html>
+"""
+
+
 class View:
     def __init__(self, cfg, feed, status):
         o = cfg.get("view_opts", {})
@@ -107,11 +125,23 @@ class View:
                     ("z6m_eez_last_settlement_gas_used", {}, done.get("gas_used"))]
         return out
 
+    def off(self):
+        """The tracker's display.eez is off: no EEZ tab, page or data."""
+        d, _ = self.batches()
+        return bool(d and d.get("off"))
+
+    def nav_now(self):
+        return [] if self.off() else self.nav
+
     def get(self, path, qs):
         if PAGE.match(path):
+            if self.off():
+                return OFF_PAGE, "text/html; charset=utf-8"
             with open(os.path.join(HERE, "eez_view.html"), "rb") as f:
                 return f.read(), "text/html; charset=utf-8"
         if path == "/api/eez":
+            if self.off():
+                return json.dumps({"off": True}).encode(), "application/json"
             return json.dumps(self.page_model((qs or {}).get("run"))).encode(), "application/json"
         return None
 

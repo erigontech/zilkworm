@@ -8,7 +8,7 @@ import time
 
 ROBOTS = b"User-agent: *\nDisallow: /\n"
 PAGES = {"/", "/index.html", "/proofs", "/proofs/", "/eez", "/eez/", "/overview", "/node", "/robots.txt"}
-API = {"/api", "/api/", "/api/proofs", "/api/proofs/sources", "/api/proofs/contracts", "/api/eez", "/api/logs"}
+API = {"/api", "/api/", "/api/proofs", "/api/proofs/sources", "/api/proofs/contracts", "/api/eez", "/api/logs", "/api/inflight"}
 LOG_N = 500  # lines per /api/logs answer
 OPEN_RE = re.compile(r"^/(fonts/[a-z0-9-]{1,40}\.woff2|api/proofs/(range/\d{1,12}-\d{1,12}|block/\d{1,12})|proving(/proofs)?/?|blocks/?|settlement/?|proving/block/\d{1,12}/?)$")
 HTML = [(b'<html lang="en">', b'<html lang="en" data-public>')]

@@ -15,6 +15,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import indexer  # noqa: E402
 import eez  # noqa: E402
+import inflight  # noqa: E402
 import membership  # noqa: E402
 import ranges  # noqa: E402
 import sources  # noqa: E402
@@ -676,6 +677,8 @@ class Api:
             db.close()
 
     def eez(self, qs):
+        if inflight.eez_off(self.cfg):
+            return {"off": True}
         path = self.cfg.get("eez_shadow")
         rows, err = [], None
         try:
@@ -737,7 +740,8 @@ def make_handler(cfg, api):
               (re.compile(r"^/api/method$"), lambda m, q: api.method(q)),
               (re.compile(r"^/api/series$"), lambda m, q: api.series(q)),
               (re.compile(r"^/api/sources$"), lambda m, q: api.sources(q)),
-              (re.compile(r"^/api/status$"), lambda m, q: api.status(q))]
+              (re.compile(r"^/api/status$"), lambda m, q: api.status(q)),
+              (re.compile(r"^/api/inflight$"), lambda m, q: api.flight.get())]
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "gnoproofs"
@@ -830,6 +834,7 @@ def main():
     rec = eez.Recorder(cfg, connect)
     rec.start()
     api = Api(cfg, ix, rec)
+    api.flight = inflight.InFlight(cfg, connect, eez.rpc)
     servers = []
     for b in dict.fromkeys(binds):
         try:

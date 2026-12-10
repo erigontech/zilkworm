@@ -1,0 +1,434 @@
+"""What is in flight right now: each range's stages from the range prover's own events, and each EEZ batch's from the EEZ prover service."""
+import json, os, threading, time
+from datetime import datetime
+
+BACK = 1 << 20   # bytes read back from the end at start
+KEEP = 12        # ranges or batches kept in memory
+LINGER_S = 6     # a settled one stays this long
+FAIL_S = 60      # a failed one stays this long
+EEZ_BLOCKS = 64
+
+
+def ts(s):
+    try:
+        return datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+class Tail:
+    """New lines of a JSONL file since the last read; starts BACK bytes from the end and follows rotation."""
+
+    def __init__(self, path, back=BACK):
+        self.path, self.back, self.ino, self.off, self.buf = path, back, None, 0, b""
+
+    def read(self):
+        try:
+            st = os.stat(self.path)
+        except (OSError, TypeError):
+            return []
+        if st.st_ino != self.ino or st.st_size < self.off:
+            self.ino, self.buf = st.st_ino, b""
+            self.off = max(0, st.st_size - self.back) if self.off == 0 and self.back else 0
+            skip = self.off > 0
+        else:
+            skip = False
+        if st.st_size == self.off:
+            return []
+        with open(self.path, "rb") as f:
+            f.seek(self.off)
+            data = f.read(st.st_size - self.off)
+        self.off += len(data)
+        data = self.buf + data
+        if skip:
+            data = data[data.find(b"\n") + 1:]
+        end = data.rfind(b"\n") + 1
+        self.buf = data[end:]
+        out = []
+        for ln in data[:end].splitlines():
+            try:
+                out.append(json.loads(ln))
+            except ValueError:
+                pass
+        return out
+
+
+def step(name, state="todo", start=None, end=None, ms=None, note=None, **kw):
+    return dict({"name": name, "state": state, "start": start, "end": end, "ms": ms, "note": note}, **kw)
+
+
+def sub(name, state="todo", start=None, ms=None):
+    return {"name": name, "state": state, "start": start, "ms": ms}
+
+
+def group(name, subs, note=None):
+    """A step made of sub-steps: running while any runs, done when all are done."""
+    st = [s["state"] for s in subs]
+    state = ("fail" if "fail" in st else "done" if st and all(s == "done" for s in st) else "now" if any(s in ("now", "done") for s in st)
+             else "wait" if "wait" in st else "todo")
+    starts = [s["start"] for s in subs if s["start"] is not None]
+    ms = sum(s["ms"] or 0 for s in subs) if state == "done" and all(s["ms"] is not None for s in subs) else None
+    return step(name, state, start=min(starts) if starts else None, ms=ms, note=note, subs=subs)
+
+
+class Ranges:
+    """Per-range state from the range prover's events.jsonl, settle_journal.json and status.json."""
+
+    def __init__(self, live_dir, size=10, explorer="https://sepolia.etherscan.io/tx/"):
+        self.dir, self.size, self.explorer = live_dir, size, explorer
+        self.tail = Tail(os.path.join(live_dir, "events.jsonl")) if live_dir else None
+        self.r = {}
+        self.journal = (None, None)
+
+    def get(self, f, t):
+        k = "%d-%d" % (f, t)
+        if k not in self.r:
+            self.r[k] = {"first": f, "last": t, "z": {}, "a": {}, "s": {}, "seen": None}
+            for old in sorted(self.r, key=lambda x: self.r[x]["first"])[:-KEEP]:
+                del self.r[old]
+        return self.r[k]
+
+    def of_block(self, n):
+        return next((r for r in self.r.values() if r["first"] <= n <= r["last"]), None)
+
+    def feed(self, e):
+        t, stg, st = ts(e.get("ts")), e.get("stage"), e.get("status")
+        if t is None:
+            return
+        if stg == "block" and st == "proven" and e.get("block") is not None:
+            r = self.of_block(int(e["block"]))
+            if r:
+                z = r["z"]
+                z.setdefault("first_proof", t)
+                k, _, n = str(e.get("rangeProgress") or "").partition("/")
+                z["proven"] = int(k) if k.isdigit() else z.get("proven", 0) + 1
+                if e.get("proofFirst") is not None and e.get("proofLast") is not None:
+                    z["k"] = int(e["proofLast"]) - int(e["proofFirst"]) + 1
+            return
+        if e.get("from") is None or e.get("to") is None:
+            return
+        r = self.get(int(e["from"]), int(e["to"]))
+        r["seen"] = t
+        z, a, s = r["z"], r["a"], r["s"]
+        if stg == "range":
+            if st in ("prefeed", "open"):
+                r.setdefault("opened", t)
+            elif st == "failed":
+                r["failed"] = (t, e.get("error") or e.get("failedStage") or "failed")
+        elif stg == "witness" and st == "done":
+            r["blocks_at"] = t
+        elif stg == "block" and e.get("range"):
+            if st == "running":
+                z["start"] = t
+            elif st == "done":
+                z["done"], z["ms"] = t, e.get("durationMs")
+            elif st == "failed":
+                r["failed"] = (t, e.get("error") or "ZisK proof failed")
+        elif stg in ("fold", "wrap", "calldata"):
+            z.setdefault(stg, {})["start" if st == "running" else "done" if st == "done" else st] = t
+            if st == "done":
+                z[stg]["ms"] = e.get("durationMs")
+        elif stg == "airbender":
+            if st == "submitted":
+                if e.get("batch"):
+                    a["b1_sub"], a["split"] = t, True
+                else:
+                    a["sub"] = t
+            elif st == "running":
+                a["run"] = t
+            elif st == "done":
+                a["done"], a["ms"], a["sm"] = t, e.get("proveMs"), e.get("remoteStageMs") or {}
+                a["bms"] = [b.get("proveMs") for b in e.get("batches") or []]
+            elif st == "failed":
+                a["failed"] = t
+                r["failed"] = (t, e.get("error") or "Airbender proof failed")
+        elif stg == "settle":
+            if st in ("waiting", "queued", "running"):
+                s.setdefault(st, t)
+            elif st == "posted":
+                s["posted"], s["tx"] = t, e.get("txHash")
+            elif st == "done":
+                s["done"], s["tx"], s["block"] = t, e.get("txHash") or s.get("tx"), e.get("blockNumber")
+                s["url"] = e.get("explorerUrl")
+            elif st == "failed":
+                s["failed"] = t
+                r["failed"] = (t, e.get("error") or "settlement failed")
+
+    def posted_from_journal(self, r):
+        """The transaction the range prover is sending: the journal written while this range settles."""
+        s = r["s"]
+        if not s.get("running") or s.get("tx") or s.get("done"):
+            return
+        p = os.path.join(self.dir, "settle_journal.json")
+        try:
+            m = os.stat(p).st_mtime
+        except OSError:
+            return
+        if m < s["running"]:
+            return
+        if self.journal[0] != m:
+            try:
+                with open(p) as fh:
+                    txs = json.load(fh).get("txs") or []
+                self.journal = (m, txs[-1].get("hash") if txs else None)
+            except (OSError, ValueError, AttributeError):
+                return
+        if self.journal[1]:
+            s["posted"], s["tx"] = m, self.journal[1]
+
+    def status(self):
+        try:
+            with open(os.path.join(self.dir, "status.json")) as fh:
+                return json.load(fh)
+        except (OSError, ValueError, TypeError):
+            return {}
+
+    def view(self, now):
+        if self.tail:
+            for e in self.tail.read():
+                self.feed(e)
+        st = self.status()
+        tip = st.get("chainTip") or st.get("nodeHead")
+        nxt = st.get("nextFrom")
+        if tip is not None and nxt is not None and tip >= nxt:
+            self.get(nxt, nxt + self.size - 1)
+        out = []
+        for r in sorted(self.r.values(), key=lambda x: x["first"]):
+            self.posted_from_journal(r)
+            s = r["s"]
+            if s.get("done") and now - s["done"] > LINGER_S:
+                continue
+            if r.get("failed") and now - r["failed"][0] > FAIL_S:
+                continue
+            if settled_terminal(st) is not None and r["last"] <= settled_terminal(st) and not s.get("done") and not r.get("failed"):
+                continue  # settled before this tail began
+            out.append(self.item(r, tip, now))
+        return {"items": out, "tip": tip, "status_at": ts(st.get("updatedAt")), "events_at": mtime(self.tail.path if self.tail else None)}
+
+    def item(self, r, tip, now):
+        f, t, z, a, s = r["first"], r["last"], r["z"], r["a"], r["s"]
+        n = t - f + 1
+        have = 0 if tip is None else max(0, min(tip, t) - f + 1)
+        if r.get("blocks_at") or have >= n:
+            blocks = step("Blocks", "done", start=r.get("opened"), end=r.get("blocks_at"), note="%d of %d" % (n, n))
+        else:
+            blocks = step("Blocks", "now", start=r.get("opened"), note="%d of %d" % (have, n))
+        zisk = group("ZisK", self.zisk_subs(r, n))
+        air = group("Airbender", self.air_subs(r))
+        both = zisk["state"] == "done" and air["state"] == "done"
+        tx = s.get("tx")
+        url = s.get("url") or (self.explorer + tx if tx else None)
+        if s.get("failed") and not s.get("done"):
+            posted = step("Posted", "fail", start=s.get("running"), note="settlement failed")
+        elif tx:
+            posted = step("Posted", "done", start=s.get("running"), end=s.get("posted") or s.get("done"), tx=tx, url=url,
+                          ms=ms_between(s.get("running"), s.get("posted") or s.get("done")), note="on Sepolia")
+        elif s.get("running"):
+            posted = step("Posted", "now", start=s["running"], note="sending to Sepolia")
+        elif s.get("queued") or s.get("waiting") or both:
+            posted = step("Posted", "now", start=s.get("queued") or s.get("waiting") or max(zisk_end(z), a.get("done") or 0) or None,
+                          note="queued" if s.get("queued") or both else "waiting for the Airbender proof")
+        else:
+            posted = step("Posted")
+        if s.get("done"):
+            settled = step("Settled 2 of 2", "done", start=s.get("posted"), end=s["done"], ms=ms_between(s.get("posted") or s.get("running"), s["done"]),
+                           note="Sepolia block %d" % s["block"] if s.get("block") else "receipt read")
+        elif tx:
+            settled = step("Settled 2 of 2", "now", start=s.get("posted"), note="confirming")
+        else:
+            settled = step("Settled 2 of 2")
+        steps = [blocks, zisk, air, posted, settled]
+        state = ("failed" if r.get("failed") and not s.get("done") else "settled" if s.get("done") else "settling" if s.get("running") or tx
+                 else "proving" if r.get("blocks_at") or have >= n else "collecting")
+        return {"key": "%d-%d" % (f, t), "kind": "range", "first": f, "last": t, "blocks": n, "state": state, "steps": steps,
+                "error": r["failed"][1] if r.get("failed") else None,
+                "legs": {"zisk": zisk["state"] == "done", "airbender": air["state"] == "done"},
+                "settlement": {"tx": tx, "url": url, "status": "confirmed" if s.get("done") else "posted" if tx else None, "at": s.get("done")}}
+
+    def zisk_subs(self, r, n):
+        z = r["z"]
+        k = z.get("k")
+        out = []
+        if k and k < n:  # several block proofs, then a fold
+            start = z.get("first_proof") if z.get("start") is None else min(z["start"], z.get("first_proof") or z["start"])
+            done = z.get("done") is not None
+            out.append(sub("block proofs %d of %d" % (z.get("proven", 0), n) if not done else "%d-block proofs" % k,
+                           "done" if done else "now" if start else "todo", start, ms_between(start, z.get("done")) if done else None))
+        else:
+            out.append(sub("%d-block proof" % n, "done" if z.get("done") else "now" if z.get("start") else "wait" if r.get("blocks_at") else "todo",
+                           z.get("start") or r.get("blocks_at"), z.get("ms") if z.get("done") else None))
+        out += [stage_sub("fold", z.get("fold")), stage_sub("wrap", z.get("wrap"))]
+        return out
+
+    def air_subs(self, r):
+        a = r["a"]
+        sm, done, run = a.get("sm") or {}, a.get("done"), a.get("run")
+        if not a.get("split"):
+            body = sub("%d-block proof" % (r["last"] - r["first"] + 1), "done" if done else "now" if run else "todo", run,
+                       sm.get("batch") if done else None)
+            return [body, sub("wrap", "done" if done else "todo", None, sm.get("l1Wrap") if done else None)]
+        b1s = a.get("b1_sub")
+        if run or done:  # the second job starts only after batch 1
+            b1 = sub("batch 1", "done", b1s, (a.get("bms") or [None])[0] if done else None)
+        else:
+            b1 = sub("batch 1", "wait" if b1s else "todo", b1s)
+        if done:
+            return [b1, sub("batch 2", "done", run, sm.get("batch")), sub("join", "done", None, sm.get("aggregation")), sub("wrap", "done", None, sm.get("l1Wrap"))]
+        if run:  # one prove-server job; its parts are timed only when it ends
+            return [b1, sub("batch 2, join, wrap", "now", run)]
+        return [b1, sub("batch 2"), sub("join"), sub("wrap")]
+
+
+def stage_sub(name, d):
+    d = d or {}
+    return sub(name, "done" if d.get("done") else "now" if d.get("start") else "todo", d.get("start"), d.get("ms") if d.get("done") else None)
+
+
+def zisk_end(z):
+    return (z.get("wrap") or {}).get("done") or z.get("done") or 0
+
+
+def ms_between(a, b):
+    return int(round((b - a) * 1000)) if a is not None and b is not None else None
+
+
+def settled_terminal(st):
+    return st.get("settledTerminal")
+
+
+def mtime(p):
+    try:
+        return os.stat(p).st_mtime
+    except (OSError, TypeError):
+        return None
+
+
+class Eez:
+    """EEZ batches in flight: the prover service's proof events, the L2 head and the tracker's L1 rows."""
+
+    def __init__(self, cfg, connect, rpc):
+        self.c, self.connect, self.rpc = cfg.get("eez") or {}, connect, rpc
+        self.db_path = cfg.get("db")
+        self.tail = Tail(self.c.get("events")) if self.c.get("events") else None
+        self.b, self.l2 = {}, (0, None)
+
+    def feed(self, e):
+        t = ts(e.get("ts"))
+        if t is None or e.get("from") is None:
+            return
+        k = "%d-%d" % (e["from"], e["to"])
+        b = self.b.setdefault(k, {"first": int(e["from"]), "last": int(e["to"])})
+        if e.get("event") == "proof" and e.get("leg") in ("zisk", "airbender"):
+            b[e["leg"]] = (t - (e.get("ms") or 0) / 1000, t, e.get("ms"))
+        for old in sorted(self.b, key=lambda x: self.b[x]["first"])[:-KEEP]:
+            del self.b[old]
+
+    def l2_head(self, now):
+        if now - self.l2[0] < 1 or not self.c.get("l2_rpc"):
+            return self.l2[1]
+        try:
+            self.l2 = (now, int(self.rpc(self.c["l2_rpc"], "eth_blockNumber", []), 16))
+        except Exception:
+            self.l2 = (now, self.l2[1])
+        return self.l2[1]
+
+    def rows(self):
+        if not self.db_path:
+            return []
+        db = self.connect(self.db_path)
+        try:
+            run = (db.execute("SELECT run FROM eez_batch WHERE at IS NOT NULL ORDER BY at DESC LIMIT 1").fetchone() or [None])[0]
+            return [dict(zip(("first", "last", "status", "l1_tx", "l1_block", "at", "proofs", "threshold"), r)) for r in db.execute(
+                "SELECT first_block, last_block, status, l1_tx, l1_block, at, proofs, threshold FROM eez_batch WHERE run=? AND first_block IS NOT NULL "
+                "ORDER BY first_block DESC LIMIT ?", (run, KEEP))]
+        finally:
+            db.close()
+
+    def view(self, now):
+        if not self.c:
+            return {"items": []}
+        if self.tail:
+            for e in self.tail.read():
+                self.feed(e)
+        head = self.l2_head(now)
+        rows = {(r["first"], r["last"]): r for r in self.rows()}
+        acc = [r for r in rows.values() if r["status"] == "accepted"]
+        top = max([r["last"] for r in acc] + [0])
+        paused = bool(self.c.get("pause_file") and os.path.exists(self.c["pause_file"]))
+        explorer = (self.c.get("explorer_tx") or "").replace("<hash>", "")
+        out, keys = [], set(self.b) | {"%d-%d" % k for k in rows}
+        for k in sorted(keys, key=lambda x: int(x.split("-")[0])):
+            f, t = map(int, k.split("-"))
+            b, r = self.b.get(k) or {}, rows.get((f, t)) or {}
+            if r.get("status") == "accepted" and now - (r.get("at") or 0) > LINGER_S:
+                continue
+            if r.get("status") == "reverted" and now - (r.get("at") or 0) > FAIL_S:
+                continue
+            if not b and not r:
+                continue
+            if t <= top and r.get("status") != "accepted":
+                continue  # replaced by an accepted batch
+            out.append(self.item(f, t, b, r, head, explorer, paused))
+        nf = top + 1
+        if head is not None and head >= nf and not any(i["first"] <= nf <= i["last"] for i in out):
+            out.append(self.item(nf, nf + EEZ_BLOCKS - 1, {}, {}, head, explorer, paused, collecting=True))
+        return {"items": out, "l2_head": head, "events_at": mtime(self.tail.path if self.tail else None), "paused": paused}
+
+    def item(self, f, t, b, r, head, explorer, paused, collecting=False):
+        n = t - f + 1
+        have = n if not collecting else 0 if head is None else max(0, min(head, t) - f + 1)
+        full = have >= n
+        blocks = step("L2 blocks", "done" if full else "now", note="%d of %d" % (have, n) if full else "%d of up to %d" % (have, n))
+
+        def leg(name, x):
+            if x:
+                return step(name, "done", start=x[0], end=x[1], ms=x[2])
+            return step(name, "wait", note="paused" if paused else "no Finalize seen yet") if full else step(name)
+        z, a = leg("ZisK", b.get("zisk")), leg("Airbender", b.get("airbender"))
+        for x, other in ((z, b.get("airbender")), (a, b.get("zisk"))):
+            if x["state"] != "done" and other:  # both Finalize requests go out together
+                x.update(state="now", start=other[0], note=None)
+        st = r.get("status")
+        tx = r.get("l1_tx")
+        url = explorer + tx if tx and explorer else None
+        if st in ("accepted", "reverted"):
+            posted = step("Posted", "done", end=r.get("at"), tx=tx, url=url, note="Sepolia block %d" % r["l1_block"] if r.get("l1_block") else None)
+            settled = step("Settled 2 of 2", "done" if st == "accepted" else "fail", end=r.get("at"),
+                           note="accepted %s of %s" % (r.get("proofs"), r.get("threshold")) if st == "accepted" else "reverted")
+            confirm = step("Confirming", "done" if st == "accepted" else "fail", end=r.get("at"), note="in the same block")
+        elif b.get("zisk") and b.get("airbender"):
+            posted = step("Posted", "now", start=max(b["zisk"][1], b["airbender"][1]), note="posting, read from Sepolia when mined")
+            confirm, settled = step("Confirming"), step("Settled 2 of 2")
+        else:
+            posted, confirm, settled = step("Posted"), step("Confirming"), step("Settled 2 of 2")
+        state = "settled" if st == "accepted" else "failed" if st == "reverted" else "settling" if posted["state"] == "now" else "collecting" if collecting else "proving"
+        return {"key": "%d-%d" % (f, t), "kind": "batch", "first": f, "last": t, "blocks": n, "state": state,
+                "steps": [blocks, z, a, posted, confirm, settled],
+                "legs": {"zisk": bool(b.get("zisk")), "airbender": bool(b.get("airbender"))},
+                "settlement": {"tx": tx, "url": url, "status": "confirmed" if st == "accepted" else st, "at": r.get("at")}}
+
+
+def eez_off(cfg):
+    """display.eez: "off" hides EEZ from every page; the records stay."""
+    return str((cfg.get("display") or {}).get("eez", "on")).lower() in ("off", "false", "0")
+
+
+class InFlight:
+    """GET /api/inflight: both panels, read from the files at most every MIN_S."""
+
+    MIN_S = 0.5
+
+    def __init__(self, cfg, connect=None, rpc=None):
+        src = next((s for s in cfg.get("sources") or [] if s.get("live_dir") and not s.get("static")), {})
+        self.ranges = Ranges(src.get("live_dir"))
+        self.eez = Eez(cfg, connect, rpc) if connect and rpc and not eez_off(cfg) else None
+        self.lock, self.last = threading.Lock(), (0, None)
+
+    def get(self, now=None):
+        now = now or time.time()
+        with self.lock:
+            if self.last[1] is not None and now - self.last[0] < self.MIN_S:
+                return self.last[1]
+            out = {"now": now, "ranges": self.ranges.view(now), "eez": self.eez.view(now) if self.eez else {"items": []}}
+            self.last = (now, out)
+            return out

@@ -122,6 +122,18 @@ ol.steps li.todo .nm{color:var(--ink3)}
 ol.steps .tv{font:500 15px var(--mono);color:var(--ink)}
 ol.steps li.todo .tv{color:var(--ink3)}
 ol.steps .nt{font-size:12.5px;color:var(--ink2);line-height:1.35}
+ol.steps.n6{grid-template-columns:repeat(6,minmax(0,1fr))}
+ol.steps li.wait .bar{background:repeating-linear-gradient(90deg,var(--rule2) 0 2px,transparent 2px 5px)}
+ol.steps li.wait .tv{color:var(--ink2)}
+ol.steps .subs{display:flex;flex-direction:column;gap:1px}
+ol.steps .sb.todo{color:var(--ink3)}
+ol.steps .sb.now{color:var(--ink);font-weight:600}
+.flight .fl{padding:10px 0 12px;border-top:1px solid var(--rule)}
+.flight .fl:first-of-type{border-top:0;padding-top:0}
+.flight .flh{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px;margin-bottom:8px}
+.flight .flh b{font:500 17px/1.2 var(--serif);font-variation-settings:"opsz" 30}
+.flight .fl.settled{opacity:.7}
+.flight .stale{margin-left:auto}
 .trk{position:relative;height:132px;margin:8px 0 6px}
 .trk .tl{position:absolute;left:0;right:0;top:66px;height:2px;background:var(--rule2)}
 .trk .tl.s{height:6px;top:64px;background:var(--ink);right:auto}
