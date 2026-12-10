@@ -1,0 +1,42 @@
+{
+ "capture": "capture-timeless-blob-205-210",
+ "P": "0x6ba4ecc7b58d59c2820d9e6bd8dd5db123622230bc57dafbc21bc3c9e1520556",
+ "zisk": {
+  "job": "cee8719a0010",
+  "state": "done",
+  "proveMs": 11333,
+  "stageMs": {
+   "export": 101,
+   "gpuLock": 0,
+   "prove": 7504,
+   "queue": 26403,
+   "wrap": 3742
+  },
+  "steps": 1144948,
+  "proof_bytes": 6752,
+  "frame_equal": true,
+  "verify": "true",
+  "verify_gas_estimate": 451634
+ },
+ "airbender": {
+  "job": "cfec70a4468a",
+  "state": "done",
+  "proveMs": 16986,
+  "stageMs": {
+   "base": 2074,
+   "calldata": 37,
+   "compression": 1495,
+   "execute": 82,
+   "gpuLock": 0,
+   "l1Wrap": 12205,
+   "prove": 17831,
+   "queue": 30637,
+   "recursion": 1132
+  },
+  "steps": 25059396,
+  "proof_bytes": 64726,
+  "frame_equal": true,
+  "verify": "true",
+  "verify_gas_estimate": 3258452
+ }
+}
