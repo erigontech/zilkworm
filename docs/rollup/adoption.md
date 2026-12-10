@@ -50,7 +50,7 @@ Decision open for the owner: the AGPL verifier, the AGPL library in the image an
 |---|---|
 | A public record that a chain of Gnosis blocks executes correctly under the guest program, from each contract's anchor, verified by two proof systems | A consumer: nothing reads the contract |
 | | Consensus or finality; the anchor is chosen by the operator and is not proved |
-| | One continuous chain: test mode replaces the contract about 10 times a day |
+| | One continuous chain: test mode replaces the contract 10 to 15 times a day (10 in the 24 h to 2026-12-09 23:13 UTC, 15 to 2026-12-10 10:00 UTC) |
 
 ## Cost
 
@@ -99,7 +99,7 @@ ZisK runs out first: Gnosis blocks reach 17 Mgas, above its fitted 14.4 Mgas per
 | 1 | Strict mode | Not run; test mode allows gaps and jumps (coverage 97.61% in 24 h) |
 | 2 | Finality depth | Settle depth 2, no finality wait; decision open (`settlement.md`) |
 | 3 | Range size and L1 cost | 462,530 gas per block at 10 blocks; larger ranges need a higher guest cap and cycle limit |
-| 4 | One long-lived contract | About 10 deploys a day, each anchored on the operator's word |
+| 4 | One long-lived contract | 10 to 15 deploys a day, each anchored on the operator's word; `--test-resume` and `--test-retry-reorg` (off by default) target the restart and reorg causes |
 | 5 | Verified explorer sources | Not submitted |
 | 6 | Poster key custody | One permissioned poster key in a file |
 | 7 | Audits | None stated in the repo (`security_sheet.md`) |

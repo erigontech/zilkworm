@@ -135,14 +135,14 @@ python3 $T/rollup/live/settle_poster.py submit --chain sepolia-rehearsal --rpc h
 | `rpc` | 8 | RPC errors after retries |
 | `revert` | 1 | `eth_estimateGas` reverted; the custom error is named (`InvalidProof`, `AnchorMismatch`) |
 
-## The live contract and loop deployments
+## Loop deployments are recorded outside this file
 
 | Item | Value |
 |---|---|
-| Live contract (2026-12-09 21:05 to 23:29 UTC) | `0x86402d727f1fd95cb38ecd3f1c442a77e01d4823`, continuity redeploy after a dropped settlement |
-| Live contract from 23:28 UTC | `0xe61d096427698ba3a86796b77fc6186c9669fea8`, restart, anchor 49707440, 6,397,956 gas (reported by the operator) |
-| Loop deployments | About 10 a day in test mode (10 on Sepolia in the 24 h to 2026-12-09 23:13 UTC). The tracker records every one; the Proofs page shows the contract in use and the contracts of the last 24 h with the reason for each |
-| This file | The hand deployments and the current one; it is not the record of loop deployments |
+| Contract in use | The deployment record on the Proofs page, and `/api/ranges` (`contract`, `contracts_24h`). This file does not name it: test mode replaces it within hours |
+| Loop deployments | One `GnosisRangeVerifierMulti` per anchor in test mode: per restart, failed range, lag jump or continuity gap. 10 on Sepolia in the 24 h to 2026-12-09 23:13 UTC, 15 in the 24 h to 2026-12-10 10:00 UTC |
+| Loop's own copy | `deployment.json` in the run's `live/` directory, each replaced one moved to `live/old/` with `retiredAt` (the 50 newest kept) |
+| This file | The hand deployments; it is not the record of loop deployments |
 
 ## Deployment records
 
