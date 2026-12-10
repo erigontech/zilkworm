@@ -94,6 +94,8 @@ nav.island svg{width:14px;height:14px;flex:none}
 .ctx{font-size:14px;line-height:1.6;color:var(--ink2);margin-top:14px;max-width:72ch}
 .ctx b{color:var(--ink);font-weight:600}
 .ctx.about1{font-size:15px;margin:2px 0 10px}
+.ctx.under{margin:0 0 12px}
+.ord{color:var(--ink2)}
 .notlive{margin-top:14px;font-size:14px;color:var(--ink2);border-left:3px solid var(--ink);padding:2px 0 2px 12px;max-width:72ch}
 .notlive b{color:var(--ink)}
 

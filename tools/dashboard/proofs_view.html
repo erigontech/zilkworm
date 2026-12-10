@@ -13,7 +13,7 @@
   <section class="hero" aria-label="Settlement now">
     <div>
       <div class="kick"><span class="cap">Proofs</span><span class="pill" id="pill"><i></i>Loading</span><span class="upd"></span><span class="why" id="why"></span></div>
-      <div class="lede">Settled through</div>
+      <div class="lede">Settled through, Gnosis block</div>
       <div class="display" id="hSettled"><span class="skel"></span></div>
     </div>
     <div class="flight" id="flight" aria-live="off"></div>
@@ -219,6 +219,9 @@ function percentiles(){
 const GLOSS = [
   ["2 of 2", "Both range proofs verified the same public values in one transaction. It covers a soundness bug in either zkVM, its prover or its verifier; not the guest program (one code base) or which fork is canonical."],
   ["anchor", "The block a contract starts from. Each contract proves execution from its own anchor; the anchor is chosen by the operator and is not proved."],
+  ["range", "10 consecutive Gnosis blocks, numbered as on Gnosis, proved and settled together."],
+  ["batch", "On the EEZ page: consecutive L2 blocks of the EEZ rollup, proved and accepted 2 of 2 on Sepolia. #N is its place in the run."],
+  ["L2 block", "A block of the EEZ rollup's own chain, numbered from 1 when the rollup was registered. Not a Gnosis block."],
   ["block proof", "A proof of one or more consecutive blocks; a proof of K blocks is a K-block proof."],
   ["range proof", "The proof of a 10-block range submitted to L1. ZisK: block proofs folded, then wrapped to a SNARK. Airbender: two 5-block proofs joined inside one aggregation proof, then wrapped for L1."],
   ["fold", "Recursive aggregation of ZisK block proofs."],
@@ -229,7 +232,7 @@ const GLOSS = [
   ["confirming", "Posted, log not read yet."]];
 const NOTES = [["cost", "Cost", ""], ["cons", "Contracts", "every settlement contract, newest first"], ["psys", "Proof systems", "security level and trust base of each leg"],
   ["srcs", "Sources and versions", "guest program, ZisK, Airbender, contracts"], ["ver", "Verify it yourself", ""],
-  ["gloss", "Terms", "2 of 2, anchor, block proof, range proof, fold, join, wrap, jump, settled"], ["inc", "Incidents", "failed ranges and jumps, last 24 h"]];
+  ["gloss", "Terms", "range, batch, L2 block, 2 of 2, anchor, block proof, range proof, fold, join, wrap, jump, settled"], ["inc", "Incidents", "failed ranges and jumps, last 24 h"]];
 for (const [id, t, sub] of NOTES) $("notes").append(UI.endnote(id, "", t, sub));
 function renumber(){ let i = 0; for (const d of $("notes").children) if (!d.classList.contains("hidden")) d.querySelector(".no").textContent = String(++i); }
 const sumOf = (id, ...kids) => clear($(id + "Sum")).append(...kids);
@@ -370,7 +373,7 @@ function incidents(){
 const LEG_WHAT = {zisk:"block proofs folded, SNARK wrap (pairing based)", airbender:"two 5-block batch proofs joined in-proof, hash-based wrap (post-quantum safe)"};
 const TWO_NOTE = "ZisK range proof: block proofs folded, then a pairing-based SNARK wrap.\nAirbender range proof: two 5-block batch proofs joined in-proof, then a hash-based wrap (post-quantum safe).\nThe settlement contract checks both in one transaction.";
 const legTitle = r => ["zisk", "airbender"].map(k => `${SYS[k][0]}: ${LEG_WHAT[k]}. ${UI.legState(r[k], (r.progress || {})[k], r.blocks)}.`).join("\n");
-const CFG = {noun:"Range", twoNote:TWO_NOTE, legTitle, timeOf:r => r.last_ts, keyOf:r => `${r.first}-${r.last}`, open,
+const CFG = {noun:"Range", headNote:"Gnosis block numbers: the first and last block of the range. EEZ batches count L2 blocks of a separate chain", twoNote:TWO_NOTE, legTitle, timeOf:r => r.last_ts, keyOf:r => `${r.first}-${r.last}`, open,
   timeNote:"Time of the range's last block", proofsHead:"ZisK and Airbender range proofs; hover 2 of 2 for what each is",
   readyNote:"from the range's last block to both range proofs being ready", settledNote:"settlement state on L1", settleInNote:"from the range's last block to its settlement transaction",
   headLine:r => { const pv = D.proved_through == null ? 0 : Math.max(0, Math.min(D.proved_through, r.last) - r.first + 1);

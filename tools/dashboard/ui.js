@@ -338,7 +338,7 @@ function track(el, o){
   if (!g1 && !g2) ms.push(mk(xh, "ms", "Head, proved and settled", Hd, o.headFoot));
   else if (!g1) ms.push(mk(xs, "ms", "Proved and settled through", s0, o.settledFoot), mk(xh, "mh", "Head", Hd, o.headFoot));
   else if (!g2) ms.push(mk(xs, "ms", "Settled through", s0, o.settledFoot), mk(xh, "mp", "Head, proved through", Hd, o.headFoot));
-  else ms.push(mk(xs, "ms", "Settled through", s0, o.settledFoot), mk(xp, "mp", "Proved through", p0), mk(xh, "mh", "Head", Hd, o.headFoot));
+  else ms.push(mk(xs, "ms", "Settled through", s0, o.settledFoot), mk(xp, "mp", "Proved through", p0, o.provedFoot), mk(xh, "mh", "Head", Hd, o.headFoot));
   if (g1) gs.push(gap(xs, xp, g1, "proved, not settled")); if (g2) gs.push(gap(xp, xh, g2, "not proved yet"));
   kids.push(...ms, ...gs);
   if (W < 600 && ms.length === 3) for (const k of ms.slice(1)) k.classList.add("end");
@@ -433,7 +433,7 @@ function foldAt(rows, timeOf, n){
 }
 function ledger(host, items, cfg){
   const noun = cfg.noun, nouns = noun.toLowerCase() + (noun === "Batch" ? "es" : "s"), now = cfg.now;
-  const heads = [[noun], [[h("span", {class:"lg"}, "Time (UTC)"), h("span", {class:"sm"}, "UTC")], null, cfg.timeNote], ["Proofs", null, cfg.proofsHead], ["Proofs ready", "num lowpri", cfg.readyNote],
+  const heads = [[cfg.head || noun, null, cfg.headNote], [[h("span", {class:"lg"}, "Time (UTC)"), h("span", {class:"sm"}, "UTC")], null, cfg.timeNote], ["Proofs", null, cfg.proofsHead], ["Proofs ready", "num lowpri", cfg.readyNote],
     ["Settled", null, cfg.settledNote], ["Settled in", "num lowpri", cfg.settleInNote], ["Transaction", "lowpri"]];
   const n = heads.length;
   const vs = items.flatMap(r => [r.proved_s, r.settle_s]).filter(v => v != null);
@@ -458,7 +458,7 @@ function ledger(host, items, cfg){
       : h("span", {class:"pf2", title:cfg.legTitle(r)}, h("span", {class:"sq", "aria-hidden":"true"}, h("i", {class:x.legs[0]}), h("i", {class:x.legs[1]})), x.text);
     const txc = st.tx ? (st.url ? ext(st.url, short(st.tx), "tx", st.tx) : h("span", {class:"tx", title:st.tx}, short(st.tx))) : dash();
     const tr = h("tr", {class:(cfg.fixed ? "" : "rg") + (isOpen ? " open" : ""), tabindex:cfg.fixed ? null : "0", "aria-expanded":cfg.fixed ? null : String(isOpen), "data-key":key},
-      h("td", null, cfg.fixed ? null : h("span", {class:"chev", "aria-hidden":"true"}, "›"), range(r.first, r.last)),
+      h("td", null, cfg.fixed ? null : h("span", {class:"chev", "aria-hidden":"true"}, "›"), cfg.label ? cfg.label(r) : range(r.first, r.last)),
       h("td", {class:"tm", title:tm ? tm.title : null}, tm ? [tm.text.slice(0, -3), h("span", {class:"ss"}, tm.text.slice(-3))] : dash()),
       h("td", null, pcell),
       h("td", {class:"num lowpri"}, microbar(r.proved_s, scale)),

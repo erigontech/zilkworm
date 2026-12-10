@@ -293,7 +293,7 @@ class Pages(unittest.TestCase):
         heads = re.search(r"const heads = (\[.*?\]);\n", ui, re.S).group(1)
         names = re.findall(r'\["([^"]+)"', heads)
         self.assertEqual(names, ["Proofs", "Proofs ready", "Settled", "Settled in", "Transaction"])
-        self.assertTrue(heads.startswith('[[noun], [[h("span", {class:"lg"}, "Time (UTC)")'))
+        self.assertTrue(heads.startswith('[[cfg.head || noun, null, cfg.headNote], [[h("span", {class:"lg"}, "Time (UTC)")'))
         self.assertIn('noun:"Range"', page)
         self.assertIn("microbar(r.proved_s, scale)", ui)
         cell = ui[ui.index("function proofsOf"):ui.index("function settleOf")]

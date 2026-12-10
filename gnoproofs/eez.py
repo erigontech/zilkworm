@@ -295,6 +295,17 @@ def item(r):
             "zisk": json.loads(r["zisk"]) if r["zisk"] else None, "airbender": json.loads(r["airbender"]) if r["airbender"] else None}
 
 
+def number(every):
+    """seq: place of each accepted batch in its run's order on L1, from 1."""
+    order = lambda r: (r["l1_block"] is None, r["l1_block"] or 0, r["at"] or 0, r["first"] or 0)  # noqa: E731
+    n = {}
+    for r in sorted(every, key=order):
+        r["seq"] = None
+        if r["status"] == "accepted":
+            r["seq"] = n[r["run"]] = n.get(r["run"], 0) + 1
+    return every
+
+
 def shown(every, run):
     """Rows of the display run: accepted and reverted, and proved rows no accepted batch replaced."""
     mine = [r for r in every if r["run"] == run]
@@ -356,7 +367,7 @@ def range_item(b, chain, chain_id, explorer):
                 "state": "proved" if st == "accepted" else "failed"}
     state = {"accepted": "settled", "reverted": "reverted", "proved": "not posted"}.get(st, "proving")
     rq = b.get("request_ms")
-    ex = {k: b.get(k) for k in ("key", "run", "shape", "status", "l1_block", "l1_tx", "txs", "request_ms", "input_bytes", "emu_steps", "p", "entries",
+    ex = {k: b.get(k) for k in ("key", "seq", "run", "shape", "status", "l1_block", "l1_tx", "txs", "request_ms", "input_bytes", "emu_steps", "p", "entries",
                                  "out_groups", "in_deliveries", "calldata_bytes", "gas_used", "proofs", "threshold", "proof_systems", "two_of_two")}
     ex.update(signer_only=signer_only, **{n: {k: (b.get(n) or {}).get(k) for k in LEG_KEYS} if b.get(n) else None for n in ("zisk", "airbender")})
     return {"first": b.get("first"), "last": b.get("last"), "blocks": b.get("blocks"), "last_ts": None, "zisk": legs["zisk"], "airbender": legs["airbender"],
@@ -425,7 +436,7 @@ def model(db, cfg, state, now=None, limit=100, window=None):
     c = cfg.get("eez") or {}
     kv = {r[0]: json.loads(r[1]) for r in db.execute("SELECT name, value FROM eez_kv WHERE name IN ('start','last_finalize','last_error') OR name LIKE 'run:%'")}
     start = kv.get("start") or {}
-    every = [item(r) for r in db.execute("SELECT * FROM eez_batch ORDER BY at DESC, last_block DESC")]
+    every = number([item(r) for r in db.execute("SELECT * FROM eez_batch ORDER BY at DESC, last_block DESC")])
     only = (cfg.get("display") or {}).get("eez_run")
     if only:
         every, window = shown(every, only), only

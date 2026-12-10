@@ -425,6 +425,26 @@ class RangesShape(Base):
         del self.cfg["display"]
         self.assertEqual((len(self.model("all")["items"]), self.model()["notes"]), (8, ["earlier phase"]))
 
+    def test_batch_numbers_count_accepted_posts_per_run_in_l1_order_and_survive_the_display_start(self):
+        self.rows()
+        seq = lambda m: {(b["l1_tx"] or b["p"]): b["seq"] for b in m["batches"]}  # noqa: E731
+        want = {"0xa1": 1, "0xb1": 1, "0xb2": 2, "0xb3": 3, "0xb4": None, "0xp9": None, "0xp10": None}
+        self.assertEqual(seq(self.model()), want)
+        self.assertEqual([i["eez"]["seq"] for i in self.model("r2")["items"]], [None, None, None, 3, 2, 1])
+        db = connect(self.path)
+        db.execute("""INSERT INTO eez_batch(key,run,source,at,first_block,last_block,status,proofs,threshold)
+                      VALUES('sup','r2','history',4050,1,28,'proved',2,2)""")  # replaced, then hidden
+        db.commit()
+        try:
+            cut = eez.model(db, self.cfg, {}, now=1_800_010_000, limit=4)
+        finally:
+            db.close()
+        self.assertEqual(seq(cut)["0xb3"], 3)
+        self.cfg["display"] = {"eez_run": "r2"}
+        m = self.model()
+        self.assertEqual(seq(m), {k: v for k, v in want.items() if k != "0xa1"})
+        self.assertEqual([i["eez"]["seq"] for i in m["items"]], [None, None, None, 3, 2, 1])
+
     def test_existing_keys_are_unchanged_and_the_json_output_gives_the_same_view(self):
         self.rows()
         m = self.model()

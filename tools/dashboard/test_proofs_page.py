@@ -168,7 +168,7 @@ class TimeColumn(unittest.TestCase):
     def test_time_is_the_second_column(self):
         src = page()
         heads = re.search(r"const heads = (\[.*?\]);\n", ui_src(), re.S).group(1)
-        self.assertEqual(re.findall(r'\[\[?(noun|h\("span", \{class:"lg"\}, "[^"]+"|"[^"]+")', heads)[:3], ["noun", 'h("span", {class:"lg"}, "Time (UTC)"', '"Proofs"'])
+        self.assertEqual(re.findall(r'\[\[?(cfg\.head \|\| noun|h\("span", \{class:"lg"\}, "[^"]+"|"[^"]+")', heads)[:3], ["cfg.head || noun", 'h("span", {class:"lg"}, "Time (UTC)"', '"Proofs"'])
         self.assertIn('noun:"Range"', src)
         self.assertNotIn("Block age", src)
         self.assertIn("timeOf:r => r.last_ts", src)
