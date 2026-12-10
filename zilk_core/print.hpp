@@ -103,22 +103,23 @@ inline void debug_log_close() {
     if (debug_fp() != nullptr) std::fclose(debug_fp());
     debug_fp() = nullptr;
 }
-//! One line, flushed; at the cap the file rolls over once (<path>.1 keeps the previous run).
+//! One line, flushed; at the cap the file rolls over once (<path>.1 keeps the older lines, <path> the newest).
 inline void debug_log_write(std::string_view msg) {
     if (debug_fp() == nullptr) return;
     std::lock_guard<std::mutex> g{stdout_mu()};
-    std::fwrite(msg.data(), 1, msg.size(), debug_fp());
-    std::fputc('\n', debug_fp());
-    std::fflush(debug_fp());
-    debug_bytes() += msg.size() + 1;
-    if (debug_bytes() >= debug_cap()) {
+    if (debug_bytes() != 0 && debug_bytes() + msg.size() + 1 > debug_cap()) {
         std::fclose(debug_fp());
         const std::string old = debug_path() + ".1";
         std::remove(old.c_str());
         std::rename(debug_path().c_str(), old.c_str());
         debug_fp() = std::fopen(debug_path().c_str(), "ab");
         debug_bytes() = 0;
+        if (debug_fp() == nullptr) return;
     }
+    std::fwrite(msg.data(), 1, msg.size(), debug_fp());
+    std::fputc('\n', debug_fp());
+    std::fflush(debug_fp());
+    debug_bytes() += msg.size() + 1;
 }
 
 //! One write per line: a concurrent writer cannot split this line's bytes.
