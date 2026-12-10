@@ -155,6 +155,7 @@ json opt(const auto& o) { return o ? json(*o) : json(nullptr); }
 json opt_str(const std::string& s) { return s.empty() ? json(nullptr) : json(s); }
 
 constexpr size_t kLogErrorCap = 400;
+constexpr size_t kInputErrorCap = 300;
 
 // Control bytes become spaces; cut at cap bytes.
 std::string one_line(std::string_view s, size_t cap) {
@@ -164,6 +165,10 @@ std::string one_line(std::string_view s, size_t cap) {
         o += static_cast<unsigned char>(c) < 0x20 || c == 0x7f ? ' ' : c;
     }
     return o;
+}
+
+std::string input_failed(const std::string& id, const std::string& error) {
+    return "input job " + id + " failed" + (error.empty() ? "" : ": " + one_line(error, kInputErrorCap));
 }
 
 std::string end_key(const Job& j) {
@@ -893,7 +898,7 @@ std::optional<uint64_t> Service::pick_locked(const std::string& prover) {
         for (const auto& in : j.inputs) {
             const auto f = jobs_.find(in);
             if (f == jobs_.end()) bad = "input job " + in + " missing";
-            else if (f->second.state == "failed") bad = "input job " + in + " failed";
+            else if (f->second.state == "failed") bad = input_failed(in, f->second.error);
             else if (f->second.state != "done") ready = false;
         }
         if (!bad.empty()) {
@@ -1549,6 +1554,7 @@ Result<Outcome> Service::run_job(const Job& j, std::optional<int> gpu, const std
     for (const auto& id : j.inputs) {
         auto in = find_job(id);
         if (!in) return fail("input job " + id + " missing");
+        if (in->state == "failed") return fail(input_failed(id, in->error));
         auto a = load_artifact(*in);
         if (!a) {
             if (j.kind != "verify") return fail("input job " + id + ": " + a.error().message);

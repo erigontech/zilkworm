@@ -638,7 +638,7 @@ TEST_CASE("prove server: job dependencies and concurrent submits", "[prove_serve
     const std::string fbad = s.post("/v1/fold", {{"a", lb}, {"b", lbad}});
     const json jbad = s.wait(lbad, "failed");
     const json jf = s.wait(fbad, "failed");
-    CHECK(jf["error"] == "input job " + lbad + " failed");
+    CHECK(jf["error"] == "input job " + lbad + " failed: " + jbad["error"].get<std::string>());
     // One stderr line per job end.
     const std::string log = slurp(fx.dir / "srv" / "server.err");
     INFO(log);
