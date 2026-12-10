@@ -123,7 +123,7 @@ const span = r => r.first == null ? "–" : r.last == null || r.first === r.last
 const hexcell = x => x ? h("span", {class:"mono", title:x}, short(x)) : UI.dash();
 const feedOk = () => !!(G && !G.error && !G.off && Array.isArray(G.rows));
 const batches = () => feedOk() ? G.rows.filter(r => r.kind === "batch" && r.first != null) : [];
-const top = xs => xs.length ? Math.max(...xs) : null;
+const maxOf = xs => xs.length ? Math.max(...xs) : null;
 const pctl = (xs, q) => { xs = xs.filter(v => v != null).sort((a, b) => a - b); return xs.length ? xs[Math.min(xs.length - 1, Math.max(0, Math.ceil(q * xs.length) - 1))] : null; };
 const txUrl = tx => tx && G && G.explorer_tx ? G.explorer_tx.replace("<hash>", tx) : null;
 const txLink = (tx, cls) => !tx ? UI.dash() : txUrl(tx) ? ext(txUrl(tx), short(tx), cls || "tx", tx) : h("span", {class:"tx", title:tx}, short(tx));
@@ -148,7 +148,7 @@ function state(){
   $("why").textContent = why;
 }
 function hero(){
-  const bs = batches(), acc = top(bs.map(r => r.last)), proved = PR ? PR.proved_through : null;
+  const bs = batches(), acc = maxOf(bs.map(r => r.last)), proved = PR ? PR.proved_through : null;
   clear($("hAcc")).append(acc != null ? int(acc) : "–", ...(feedOk() && G.rollup_id != null ? [h("small", null, `rollup ${G.rollup_id}`)] : []));
   if (acc == null){ clear($("track")).append(h("p", {class:"small trkempty"}, "No range accepted yet" + (proved != null ? `; proved through ${int(proved)} on Proofs.` : "."))); return; }
   UI.track($("track"), {settled:acc, proved, head:Math.max(proved ?? acc, acc), unit:"blocks", tickName:"range", ticks:bs.map(r => r.last), history:60,
@@ -157,7 +157,7 @@ function hero(){
 }
 const clk = (t, sk, post) => h("span", {"data-since":String(t - sk), "data-post":post || null}, dur(Math.max(0, Date.now() / 1000 - (t - sk))) + (post || ""));
 function flight(){
-  const bs = batches(), last = bs[0], acc = top(bs.map(r => r.last)), sk = F ? F.now - fOk / 1000 : 0, age = F ? (Date.now() - fOk) / 1000 : 0;
+  const bs = batches(), last = bs[0], acc = maxOf(bs.map(r => r.last)), sk = F ? F.now - fOk / 1000 : 0, age = F ? (Date.now() - fOk) / 1000 : 0;
   const ps = ((((F || {}).ranges || {}).panels || {}).settle || {}).prev, next = acc != null && ps && ps.last > acc ? ps : null;
   const cur = next ? UI.lane("now", "Forwarding", span(next), ["to the registry ", clk(next.at, sk)], "settled on Proofs, not accepted yet")
     : UI.lane("idle", "Forwarding", "idle", feedOk() ? "nothing to forward" : "registry feed not connected yet", null);

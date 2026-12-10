@@ -142,6 +142,13 @@ class EezPage(unittest.TestCase):
         self.assertNotRegex(p, r"/home/|127\.0\.0\.1")
         self.assertNotRegex(p, r"(?i)\b(seamless|powerful|cutting-edge|revolutionary|robust)\b")
 
+    def test_no_top_level_name_shadows_a_window_property(self):
+        p = page()
+        js = p[p.index('<script>\n"use strict"'):p.rindex("</script>")]
+        names = re.findall(r"^(?:const|let)\s+(?:\{[^}]*\}|([A-Za-z_$][\w$]*))", js, re.M)
+        for bad in ("top", "window", "document", "location"):  # non-configurable in browsers
+            self.assertNotIn(bad, names)
+
     def test_uses_the_shared_layer(self):
         p = page()
         self.assertIn('<link rel="stylesheet" href="/ui.css">', p)
