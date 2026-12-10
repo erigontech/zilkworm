@@ -281,7 +281,7 @@ class Pages(unittest.TestCase):
         self.assertIn("title:c.reason", page)
         self.assertNotIn('id="twoNote"', page)
         for want in ('["2 of 2", "Both range proofs', '"The guest program: both proof systems prove the same code"', "`Consensus and finality: blocks are taken ${",
-                     '"The starting block, or anchor, which the operator chooses"', "chosen by the operator; no proof covers it", '"failed range"', "function gapNote",
+                     '"The anchor: the starting block the operator chooses"', "chosen by the operator; no proof covers it", '"failed range"', "function gapNote",
                      'h("th", null, "Proved"), h("th", null, "Not proved")'):
             self.assertIn(want, page)
         self.assertNotIn('["Last block"', page)
@@ -306,7 +306,7 @@ class Pages(unittest.TestCase):
         page = self.read("proofs_view.html")
         for v in ("work", "ready"):
             self.assertRegex(page, r'data-v="%s" title="[^"]+"' % v)
-        self.assertIn('title="Time from a range\'s last block until each range proof was ready.">Ready</button>', page)
+        self.assertIn('title="Last block to each range proof ready">Ready</button>', page)
         self.assertNotRegex(page, r"\bleg's\b")  # the page says prover or proof system, not leg
         self.assertRegex(self.read("ui.css"), r"table\.ledger>tbody>tr>td\{[^}]*white-space:nowrap")
         self.assertIn("const whyLine", page)
@@ -342,7 +342,7 @@ class Pages(unittest.TestCase):
         self.assertLess(page.index('id="batches"'), page.index('id="notes"'))
         self.assertLess(page.index('id="notes"'), page.index("How a range reaches the registry"))
         self.assertLess(page.index("How a range reaches the registry"), page.index("Exactly what the registry checks"))
-        for want in ("Ethereum Economic Zone (EEZ)", "guest program", "threshold", "postAndVerifyBatch", "Connecting Gnosis", "one 10-block proof", "two 5-block proofs"):
+        for want in ("Ethereum Economic Zone (EEZ)", "Threshold", "postAndVerifyBatch", "Connecting Gnosis", "one 10-block proof", "two 5-block proofs"):
             self.assertIn(want, page)
         self.assertNotIn("card 0", page)
         self.assertNotIn("In progress", page)

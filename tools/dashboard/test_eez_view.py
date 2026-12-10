@@ -127,28 +127,29 @@ class EezPage(unittest.TestCase):
         self.assertEqual(cols, ["Range", "Time (UTC)", "Accepted", "Accepted in", "Transaction", "Follower"])
         self.assertIn("const HEADS = COLS.map(([n, t]) => [n, HCLS[n] || null, t]);", p)  # the header hover
         self.assertIn('h("h3", null, "Columns"), dl(COLS)', p)  # and the Terms note, for screens without hover
-        self.assertIn("equals the root the node computes for the range's last block", p)
+        self.assertIn('["Follower", "Registry root against the node\'s root for the last block."]', p)
         self.assertNotIn("node's state root", p)  # the registry root is a hash of number, block hash and state root
 
     def test_follower_reference_explains_the_check(self):
         p = page()
-        for want in ("The node gets its blocks from Lighthouse (Engine API, newPayload).", "the tracker computes the root of the range's last block from the node's own chain",
-                     "A full follower would rebuild the blocks from data on Ethereum; this demo posts none.", '"Node head"', '"Registry root"', "f.l1_head"):
+        for want in ("The node gets its blocks from Lighthouse (Engine API, newPayload).", "Each accepted range's root is recomputed from the node's own chain and compared with the registry's.",
+                     "No block data is posted to Ethereum, so a full follower is not built.", '"Node head"', '"Registry root"', "f.l1_head"):
             self.assertIn(want, p)
 
     def test_explainer_defines_roles_and_the_statement(self):
         p = page()
         i = p.index("<summary>Exactly what the registry checks")
         d = p[i:p.index("</details>", i)]
-        for want in ("<b>Root.</b>", "keccak256(abi.encode(number, block hash, state root))", "<b>Batch.</b>", "No cross-chain calls, no ether, no blobs, empty call data: the block data stays on Gnosis",
+        for want in ("<b>Root.</b>", "keccak256(abi.encode(number, block hash, state root))", "<b>Batch.</b>", "No calls, no ether, no blobs, empty call data: the block data stays on Gnosis",
                      "<b>P.</b>", "P = keccak256(shared ‖ acc_k)", "<b>verify(proof, P).</b>", "the caller is the registry", "<b>Not proved.</b>",
-                     "Which fork is canonical, finality", 'data-doc="eez_gnosis"'):
+                     "Fork choice, finality, and any root set by hand", 'data-doc="eez_gnosis"'):
             self.assertIn(want, d)
         gloss = p[p.index("const GLOSS = ["):p.index('clear($("glossBody"))')]
-        self.assertEqual(re.findall(r'\["([^"]+)", "', gloss), ["EEZ", "registry", "root", "batch", "proof system", "threshold", "forwarder", "accepted", "anchor"])
+        self.assertEqual(re.findall(r'\["([^"]+)", "', gloss), ["EEZ", "registry", "root", "batch", "proof system", "forwarder", "accepted", "anchor"])
+        self.assertIn('["Threshold", `${int(thr)}: a range needs both proofs`]', p)  # the threshold is a row of the registry note
         steps = p[p.index('<ol class="flowlist">'):p.index("</ol>")]
         self.assertEqual(steps.count("<li>"), 7)
-        self.assertIn("The <b>forwarder</b> reads that transaction and calls the <b>EEZ registry</b> (postAndVerifyBatch).", steps)  # not the range prover
+        self.assertIn("The <b>forwarder</b> passes them to the <b>EEZ registry</b> (postAndVerifyBatch).", steps)  # not the range prover
         self.assertNotRegex(p, r"range prover[^.<]*posts[^.<]*registry")
         with open(os.path.join(HERE, "..", "..", "docs", "eez", "gnosis.md")) as f:
             doc = f.read()
@@ -159,7 +160,7 @@ class EezPage(unittest.TestCase):
         p = page()
         self.assertIn('const WRAP = {zisk:"pairing-based SNARK", airbender:"hash-based, post-quantum safe"};', p)
         self.assertIn("sysName = x => (UI.SYS[sysKey(x)] || [x.name])[0]", p)  # the feed's zisk reads ZisK
-        self.assertIn("The Airbender wrap is post-quantum safe and the ZisK wrap is not, so the 2 of 2 as a whole is not.", p)
+        self.assertIn("The Airbender wrap is post-quantum safe, the ZisK wrap is not, so the 2 of 2 as a whole is not.", p)
         self.assertIn('h("a", {href:"/proofs#psys"}, "Proof systems on Proofs")', p)  # the full comparison is written once
         self.assertNotRegex(p, r'(?i)2 of 2[^."]*is post-quantum')
 

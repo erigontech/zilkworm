@@ -77,8 +77,8 @@ def leg(state, **kw):
 
 class ProofsColumn(unittest.TestCase):
     PRELUDE = 'const secs = ms => (ms / 1000).toFixed(0) + " s";\n'
-    ZW = "ZisK: one 10-block proof, wrapped as a pairing-based SNARK. "
-    AW = "Airbender: two 5-block proofs joined inside a third, wrapped as a hash-based proof (post-quantum safe). "
+    ZW = "ZisK: one 10-block proof, pairing-based SNARK wrap. "
+    AW = "Airbender: two 5-block proofs joined, hash-based wrap (post-quantum safe). "
 
     def of(self, *ranges):
         out = run_js(ui_src(), ["const SYS", "function legState", "function proofsOf"], "%s.map(proofsOf)" % json.dumps(ranges), prelude=self.PRELUDE)
@@ -126,17 +126,17 @@ class SettledColumn(unittest.TestCase):
                          [("good", "settled", None), ("good", "settled", "local"), ("pending", "confirming", None), ("pending", "queued", None),
                           ("critical", "failed", None), ("critical", "failed", None), ("idle", "not settled", None), None])
         self.assertEqual([x and x["title"] for x in out][:6],
-                         ["2 of 2 on Sepolia", "2 of 2 on a local chain", "Sent to Sepolia. It counts as settled once the contract's RangeVerified log is read.",
+                         ["2 of 2 on Sepolia", "2 of 2 on a local chain", "Sent to Sepolia; settled once its RangeVerified log is read.",
                           "queued for sepolia", "1 of 2, reverted: leg 2 rejected", "posted, not on chain"])
         self.assertNotIn("`${st.legs} of ${st.threshold}`, st.chain", page())
         # with the EEZ registry as the settlement, a proved range the registry has not accepted reads confirming, not queued
         eez = run_js(ui_src(), ["function settleOf"], "%s.map(settleOf)" % json.dumps(
             [dict(state="settling", settlement=dict(state="confirming", via="eez", tx=None)), dict(state="settled", settlement=dict(legs=2, threshold=2, chain="Sepolia", via="eez"))]))
-        self.assertEqual([(x["text"], x["title"]) for x in eez], [("confirming", "Proved; the EEZ registry has not accepted it yet."), ("settled", "2 of 2 on Sepolia")])
+        self.assertEqual([(x["text"], x["title"]) for x in eez], [("confirming", "Proved; not yet accepted by the EEZ registry."), ("settled", "2 of 2 on Sepolia")])
         src = page()
         self.assertIn('const viaEez = () => !!(D && D.settlement_source && D.settlement_source.source === "eez");', src)
         self.assertIn('const fill = t => t.replace("{where}", viaEez() ? "the EEZ registry on Sepolia" : "the settlement contract on Sepolia");', src)
-        for want in ('["settled", "Accepted by {where}: both proofs verified there."]', '["Settled", "Whether {where} has accepted the range."]',
+        for want in ('["settled", "Accepted by {where}."]', '["Settled", "Accepted by {where}."]',
                      'viaEez() ? "Settled means accepted by the " : "Settled ranges are then forwarded to the "'):
             self.assertIn(want, src)
         self.assertIn("so = settleOf(r)", ui_src())
@@ -153,7 +153,7 @@ class PostQuantum(unittest.TestCase):
         self.assertIn('["Post-quantum safe", "no", "yes (soundness conjectured, not proven)"]', about)
         self.assertIn('"a pairing-based SNARK (pilfflonk over BN254)", "a hash-based proof (GKR and WHIR over keccak256)"', about)
         self.assertIn('["Trusted setup", "yes: a universal powers-of-tau file", "none"]', about)
-        self.assertIn('airbender:"two 5-block proofs joined inside a third, wrapped as a hash-based proof (post-quantum safe)"', page())
+        self.assertIn('airbender:"two 5-block proofs joined, hash-based wrap (post-quantum safe)"', page())
         self.assertNotRegex(page(), r'(?i)2 of 2[^."]*is post-quantum')
         sheet = open(os.path.join(HERE, "..", "..", "docs", "rollup", "security_sheet.md")).read()
         self.assertIn("| Post-quantum | Yes for the wrap verifier", sheet)
@@ -276,7 +276,7 @@ class NearestRank(unittest.TestCase):
         src = page()
         self.assertIn("UI.nearest(v, 50)", src)
         self.assertIn('pnote(k, "ranges")', src)
-        self.assertIn("took this long or less (nearest rank).`", src)
+        self.assertIn("took this long or less (nearest rank)`", src)
         self.assertIn('const PSHARE = {p50:"half of the", p90:"9 in 10", p99:"99 in 100"};', src)
         eez = page("eez_view.html")
         self.assertIn("by nearest rank", eez)
@@ -367,7 +367,7 @@ class SharedLayer(unittest.TestCase):
         self.assertIn('note("2 of 2", cfg.twoNote)', u)
         self.assertIn("twoNote:TWO_NOTE", src)
         note = re.search(r'const TWO_NOTE = "([^"]+)";', src).group(1)
-        for want in ("Both range proofs are ready.", "ZisK: one 10-block proof", "Airbender: two 5-block proofs", "(post-quantum safe)", "Both must verify on Sepolia for the range to settle."):
+        for want in ("ZisK: one 10-block proof", "Airbender: two 5-block proofs", "(post-quantum safe)", "Both must verify on Sepolia for the range to settle."):
             self.assertIn(want, note)
         heads = re.search(r"const heads = (\[.*?\]);\n", u, re.S).group(1)
         self.assertEqual(re.findall(r'\["(Proofs ready|Settled in|Transaction)", "([^"]*)"', heads),

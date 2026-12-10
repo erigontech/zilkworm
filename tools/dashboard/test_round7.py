@@ -213,7 +213,7 @@ class EezSettlement(unittest.TestCase):
         ui, pv = read("ui.js"), read("proofs_view.html")
         self.assertIn('so.eez ? h("a", {href:"/eez", class:"plain"}', ui)
         self.assertIn('eez:st.via === "eez"', ui)
-        self.assertIn('text:"confirming", eez:true, title:"Proved; the EEZ registry has not accepted it yet."', ui)
+        self.assertIn('text:"confirming", eez:true, title:"Proved; not yet accepted by the EEZ registry."', ui)
         self.assertIn('x.standalone ? h("p", {class:"small"}, "also verified by the standalone range verifier"', pv)
         self.assertIn('ls.via === "eez" ? "acceptance" : "receipt"', ui)
         self.assertIn("a.plain{color:inherit;text-decoration:none}", read("ui.css"))

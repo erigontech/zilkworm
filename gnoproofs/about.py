@@ -20,17 +20,16 @@ def airbender_shape(n):
 
 
 def guest_text():
-    return ("The code being proved: Zilkworm re-executing each block from its witness and stating the range's public values. "
-            "One source, built as an ELF for ZisK and as a .bin for Airbender.")
+    return "Zilkworm re-executing each block from its witness; built as an ELF for ZisK and a .bin for Airbender."
 
 
 def zisk_text(loop):
-    return "One proof covers all %d blocks of a range; it is then wrapped as a pairing-based SNARK for Ethereum." % range_size(loop)
+    return "One proof per %d-block range, wrapped as a pairing-based SNARK." % range_size(loop)
 
 
 def airbender_text(loop):
     s = airbender_shape(range_size(loop))
-    return "%s are joined inside a third, then wrapped as a hash-based proof for Ethereum: post-quantum safe." % (s[0].upper() + s[1:])
+    return "%s joined inside a third, wrapped as a hash-based proof: post-quantum safe." % (s[0].upper() + s[1:])
 
 
 def proof_systems(cfg, loop):

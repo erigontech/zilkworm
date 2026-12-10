@@ -33,8 +33,8 @@ class About(unittest.TestCase):
         other = dict((r[0], r[1:]) for r in about.proof_systems(CFG, {"rangeSize": 20})["rows"])
         self.assertEqual(other["Proves each range as"], ["one 20-block proof", "batch proofs of up to 5 blocks, joined inside a third proof"])
         self.assertEqual(about.range_size({}), 10)
-        self.assertEqual(about.zisk_text({"rangeSize": 10}), "One proof covers all 10 blocks of a range; it is then wrapped as a pairing-based SNARK for Ethereum.")
-        self.assertTrue(about.airbender_text({"rangeSize": 10}).startswith("Two 5-block proofs are joined inside a third"))
+        self.assertEqual(about.zisk_text({"rangeSize": 10}), "One proof per 10-block range, wrapped as a pairing-based SNARK.")
+        self.assertEqual(about.airbender_text({"rangeSize": 10}), "Two 5-block proofs joined inside a third, wrapped as a hash-based proof: post-quantum safe.")
 
     def test_post_quantum_cells(self):
         rows = dict((r[0], r[1:]) for r in about.proof_systems(CFG, {})["rows"])

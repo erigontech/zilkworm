@@ -23,7 +23,7 @@
   <section class="sec hidden" id="focus"></section>
 
   <section class="sec first" aria-labelledby="rH">
-    <div class="sech"><h2 id="rH">Ranges</h2><span class="sub">newest first; select a range for its blocks and proofs</span><span class="grow"></span>
+    <div class="sech"><h2 id="rH">Ranges</h2><span class="sub">newest first; a range opens to its blocks</span><span class="grow"></span>
       <form class="tfind" id="find"><label for="findN">Block</label><input id="findN" inputmode="numeric" pattern="[0-9]*" placeholder="number" autocomplete="off"><button class="btn" type="submit">Find</button></form></div>
     <div id="ranges" aria-busy="true"><div class="empty">Loading the ranges.</div></div>
     <div class="more hidden" id="moreRow"><button class="btn" id="older" type="button">Older ranges</button></div>
@@ -51,7 +51,7 @@
         <svg class="plot" id="cSettle" tabindex="0" role="img" aria-label="Seconds from the last block of each range to both range proofs and to its settlement; the ranges table below holds the same values"></svg>
         <table class="pct" id="pct"></table></figure>
       <figure><figcaption><b id="pvT">GPU work per range</b><span class="sub" id="c2Sub">seconds</span>
-        <span class="seg" id="pv" role="group" aria-label="What the chart shows"><button type="button" data-v="work" title="Time each prover worked on a range, its stages added up.">GPU work</button><button type="button" data-v="ready" title="Time from a range's last block until each range proof was ready.">Ready</button></span></figcaption>
+        <span class="seg" id="pv" role="group" aria-label="What the chart shows"><button type="button" data-v="work" title="Time each prover worked on a range">GPU work</button><button type="button" data-v="ready" title="Last block to each range proof ready">Ready</button></span></figcaption>
         <svg class="plot" id="cProve" tabindex="0" role="img" aria-label="GPU work per range of ZisK and of Airbender, or the time from the last block to each proof being ready; the ranges table below holds the same values"></svg></figure>
       <figure><figcaption><b>Blocks settled</b><span class="sub" id="cCoverSub">share of blocks</span></figcaption>
         <div class="share"><b id="cShare">–</b><span id="cShareF"></span></div>
@@ -76,7 +76,7 @@ const vmark = p => h("span", {title:p.verified_detail || p.verification_detail |
 const CHECK = {match:["good", "public values match"], unavailable:["idle", "block hash matches"], mismatch:["critical", "public values MISMATCH"], pending:["pending", "checking"], superseded:["idle", "superseded by a reorg"]};
 const WLBL = {"1h":"last hour", "6h":"last 6 h", "24h":"last 24 h"}, WH = {"1h":"The last hour", "6h":"The last 6 hours", "24h":"The last 24 hours"};
 const PSHARE = {p50:"half of the", p90:"9 in 10", p99:"99 in 100"};
-const pnote = (k, what) => `${k}: ${PSHARE[k]} ${what} took this long or less (nearest rank).`;
+const pnote = (k, what) => `${k}: ${PSHARE[k]} ${what} took this long or less (nearest rank)`;
 const nostage = "no stage data";
 // what "settled" means follows the tracker: the EEZ registry, or the range verifier alone
 const viaEez = () => !!(D && D.settlement_source && D.settlement_source.source === "eez");
@@ -165,7 +165,7 @@ function tiles(){
   $("tProved").textContent = int(d.proved_through); $("tProvedF").textContent = behind(d.proved_through);
   $("tSettled").textContent = int(d.settled_through);
   const sd = d.settle_depth;
-  feet($("tSettledF"), [behind(d.settled_through), sd != null ? h("span", {title:`The range prover takes blocks ${int(sd)} behind the head. Gnosis finalizes about 40 blocks (160 to 235 s) behind the head; this demo does not wait for that.`}, "not final yet") : null]);
+  feet($("tSettledF"), [behind(d.settled_through), sd != null ? h("span", {title:`Blocks are taken ${int(sd)} behind the head; Gnosis finalizes about 40 blocks (160 to 235 s) back.`}, "not final yet") : null]);
   const ls = d.last_settlement;
   hero(); panels();
 }
@@ -179,7 +179,7 @@ function windowTiles(){
   feet($("tTwoF"), !t.ranges ? ["no range finished yet"] : !miss ? ["every range settled with both proofs"] : [t.confirming ? `${int(t.confirming)} confirming` : null, "ranges with both proofs; the others are under Incidents"]);
   if (t.blocks){ clear($("tCov")).append(fmt(100 * t.settled_blocks / t.blocks, t.settled_blocks === t.blocks ? 0 : 1), h("small", null, "%")); feet($("tCovF"), [`${int(t.settled_blocks)} of ${int(t.blocks)} blocks`]); }
   else { $("tCov").textContent = "–"; $("tCovF").textContent = " "; }
-  if (t.gas_p50 != null){ clear($("tGas")).append(fmt(t.gas_p50/1e6, 2), h("small", null, "M gas")); $("tGasF").textContent = `median, ${WLBL[W]}`; $("tGasF").title = "Median (p50, nearest rank): half of the settlements used this much gas or less."; }
+  if (t.gas_p50 != null){ clear($("tGas")).append(fmt(t.gas_p50/1e6, 2), h("small", null, "M gas")); $("tGasF").textContent = `median, ${WLBL[W]}`; $("tGasF").title = "Median, by nearest rank."; }
   else { $("tGas").textContent = "–"; $("tGasF").textContent = " "; }
   pill(); incidents();
 }
@@ -244,30 +244,26 @@ function percentiles(){
 
 // ---------- about: endnotes
 const GLOSS = [
-  ["range", "10 consecutive Gnosis blocks, proved and settled together; it ends on a block number divisible by 10."],
-  ["guest program", "The code being proved: Zilkworm re-executing the blocks of a range. Both proof systems run it."],
-  ["witness", "The part of the chain state a block reads, written by the node so the block can be re-executed without the whole state."],
-  ["block proof", "A proof of one or more consecutive blocks; a proof of K blocks is a K-block proof."],
-  ["range proof", "The proof of a whole range that goes to Ethereum: from one 10-block proof for ZisK, from two 5-block proofs for Airbender."],
-  ["join", "The Airbender step that combines its two 5-block proofs, checking that the second starts where the first ends."],
+  ["range", "10 consecutive Gnosis blocks, proved and settled together."],
+  ["guest program", "The code being proved: Zilkworm re-executing a range's blocks."],
+  ["block proof", "A proof of one or more consecutive blocks."],
+  ["range proof", "The proof of a whole range that goes to Ethereum."],
   ["wrap", "The small final proof a contract on Ethereum can check."],
-  ["public values", "The 256 bytes both proofs state: chain id, and the number, hash and state root of the block before the range and of its last block."],
-  ["2 of 2", "Both range proofs verified the same public values in one transaction."],
-  ["settled", "Accepted by {where}: both proofs verified there."],
-  ["confirming", "Proved and sent to Sepolia; not yet accepted by {where}."],
-  ["anchor", "The block a run of ranges starts from, chosen by the operator; no proof covers it."],
-  ["jump", "Blocks the range prover passed over to get back to the head; they are never proved."],
-  ["tracker", "The service behind this page; it reads the range prover's events and the contracts on Sepolia."]];
+  ["2 of 2", "Both range proofs verified the same public values."],
+  ["settled", "Accepted by {where}."],
+  ["confirming", "Proved and sent; not yet accepted by {where}."],
+  ["anchor", "The starting block, chosen by the operator; no proof covers it."],
+  ["jump", "Blocks passed over to get back to the head; never proved."]];
 // one text per column: the header hover and the Terms note
-const COLS = [["Range", "First and last Gnosis block of the range."], ["Time (UTC)", "Time of the range's last block."],
-  ["Proofs", "How many of the two range proofs, ZisK and Airbender, are ready."], ["Proofs ready", "From the range's last block until both range proofs were ready."],
-  ["Settled", "Whether {where} has accepted the range."], ["Settled in", "From the range's last block to the Sepolia block that settled it."],
-  ["Transaction", "The transaction on Sepolia that settled the range."]];
+const COLS = [["Range", "First and last Gnosis block."], ["Time (UTC)", "Time of the range's last block."],
+  ["Proofs", "Range proofs ready, of ZisK and Airbender."], ["Proofs ready", "Last block to both range proofs ready."],
+  ["Settled", "Accepted by {where}."], ["Settled in", "Last block to the Sepolia block that settled it."],
+  ["Transaction", "The transaction that settled the range."]];
 const COL = Object.fromEntries(COLS);
 // notes in reading order: title, then the one-line answer
-const NOTES = [["prv", "What is proved", "that each range was executed correctly, twice; not consensus or finality"], ["psys", "Proof systems", "how ZisK and Airbender each prove a range"],
-  ["ver", "Verify it yourself", ""], ["cost", "Cost", ""], ["cons", "Contracts", ""], ["srcs", "Sources and versions", "the code and versions running now"],
-  ["gloss", "Terms", "the words and columns this page uses"], ["inc", "Incidents", "failed ranges and jumps, last 24 h"]];
+const NOTES = [["prv", "What is proved", "execution of each range, twice; not consensus or finality"], ["psys", "Proof systems", "ZisK and Airbender, side by side"],
+  ["ver", "Verify it yourself", ""], ["cost", "Cost", ""], ["cons", "Contracts", ""], ["srcs", "Sources and versions", "the code running now"],
+  ["gloss", "Terms", "words and columns on this page"], ["inc", "Incidents", "failed ranges and jumps, last 24 h"]];
 for (const [id, t, sub] of NOTES) $("notes").append(UI.endnote(id, "", t, sub));
 function renumber(){ let i = 0; for (const d of $("notes").children) if (!d.classList.contains("hidden")) d.querySelector(".no").textContent = String(++i); }
 function openNote(){ const d = /^#\w+$/.test(location.hash) && $(location.hash.slice(1)); if (d && d.classList.contains("en")){ d.open = true; d.scrollIntoView({block:"start"}); } }
@@ -277,12 +273,12 @@ let SRC = null;
 const docLink = (k, text) => SRC && SRC.docs && SRC.docs[k] ? ext(SRC.docs[k], text) : text;
 function docSpans(){ for (const e of document.querySelectorAll("span[data-doc]")){ const u = SRC && SRC.docs && SRC.docs[e.dataset.doc]; if (u) e.replaceWith(ext(u, e.textContent)); } }
 const PROVED = sd => [
-  ["Each block of the range was executed correctly under Gnosis's rules", `Consensus and finality: blocks are taken ${sd != null ? int(sd) : "a few"} behind the head`],
-  ["Each range starts from the state the one before it ended in", "The guest program: both proof systems prove the same code"],
-  ["Two proof systems reach the same result", "The starting block, or anchor, which the operator chooses"]];
+  ["Each block executed correctly under Gnosis's rules", `Consensus and finality: blocks are taken ${sd != null ? int(sd) : "a few"} behind the head`],
+  ["Each range starts where the last one ended", "The guest program: both proof systems prove the same code"],
+  ["The same result from two proof systems", "The anchor: the starting block the operator chooses"]];
 function provedPanel(){
   clear($("prvBody")).append(
-    h("p", null, "Both proofs of a range state the same 256 bytes of public values: the chain id, and the number, hash and state root of the block before the range and of its last block."),
+    h("p", null, "Both proofs state the same 256 bytes of public values: the chain id, and the number, hash and state root of the block before the range and of its last block."),
     h("div", {class:"tablewrap"}, h("table", {class:"ctab prose"}, h("thead", null, h("tr", null, h("th", null, "Proved"), h("th", null, "Not proved"))),
       h("tbody", null, PROVED(D.settle_depth).map(r => h("tr", null, r.map(c => h("td", null, c))))))),
     h("p", null, "In full: ", docLink("public_values", "the public values"), ", ", docLink("two_of_two", "what 2 of 2 covers"), "."));
@@ -294,21 +290,21 @@ function costPanel(){
   if (!t || !c){ $("cost").classList.add("hidden"); renumber(); return; }
   $("cost").classList.remove("hidden");
   const per = (g, k) => g && g.n ? `${fmt(g[k], k === "per_mgas" ? 2 : 1)} s` : nostage, gp = t.gpu || {}, money = c.eth_per_range != null;
-  sumOf("cost", `${WLBL[W]}: `, c.gas_per_range ? `${fmt(c.gas_per_range/1e6, 2)} M gas to settle a range, ${int(Math.round(c.gas_per_block))} per Gnosis block` : "no settled range",
-    gp.zisk && gp.zisk.n ? ` · GPU time per range: ZisK ${per(gp.zisk, "range_s")}, Airbender ${per(gp.airbender, "range_s")}` : "");
+  sumOf("cost", `${WLBL[W]}: `, c.gas_per_range ? `${fmt(c.gas_per_range/1e6, 2)} M gas per range, ${int(Math.round(c.gas_per_block))} per Gnosis block` : "no settled range",
+    gp.zisk && gp.zisk.n ? ` · GPU: ZisK ${per(gp.zisk, "range_s")}, Airbender ${per(gp.airbender, "range_s")}` : "");
   const hwl = hw ? [hw.gpu_count ? `${hw.gpu_count} × ${[...new Set(hw.gpus)].join(", ")}` + (hw.gpu_mem_mib ? ` (${gib(hw.gpu_mem_mib)} each)` : "") : "no GPU",
     hw.cpu_model ? `${hw.cpu_model}, ${hw.cpu_cores} cores` : null, hw.mem_gib ? `${fmt(hw.mem_gib, 0)} GiB RAM` : null].filter(Boolean).join(" · ") : "not reported";
   const dep = ((D.contracts_24h || {}).items || []).map(x => x.deploy_gas).filter(x => x != null), nd = (D.contracts_24h || {}).count || 0;
   host.append(dl([["Gas to settle a range", c.gas_per_range ? `${int(c.gas_per_range)} gas (median)` : "–"],
-    ["Per Gnosis block", c.gas_per_block ? `${int(Math.round(c.gas_per_block))} gas (a range's gas over its ${fmt(t.blocks_per_range, 0)} blocks)` : "–"],
-    ["Gas per day", c.gas_per_day ? `${fmt(c.gas_per_day/1e6, 0)} M gas at this window's rate of ${fmt(t.ranges_per_day, 0)} ranges per day` : "–"],
+    ["Per Gnosis block", c.gas_per_block ? `${int(Math.round(c.gas_per_block))} gas (${fmt(t.blocks_per_range, 0)} blocks per range)` : "–"],
+    ["Gas per day", c.gas_per_day ? `${fmt(c.gas_per_day/1e6, 0)} M gas at ${fmt(t.ranges_per_day, 0)} ranges per day` : "–"],
     money ? ["Cost to settle a range", `${fmt(c.eth_per_range, 5)} ETH` + (c.usd_per_range != null ? ` · ${fmt(c.usd_per_range, 2)} USD` : "") + ` at ${c.gas_price_gwei} gwei`] : null,
     money ? ["Cost per day", `${fmt(c.eth_per_day, 3)} ETH` + (c.usd_per_day != null ? ` · ${fmt(c.usd_per_day, 0)} USD` : "")] : null,
     ["Contract deploys, last 24 h", nd ? `${int(nd)} deploy${nd === 1 ? "" : "s"}` + (dep.length ? `, ${int(dep.reduce((a, b) => a + b, 0))} gas` + (dep.length < nd ? ` (${dep.length} recorded)` : "") : ", deploy gas not recorded") : "none"],
-    ["GPU time per range", `ZisK ${per(gp.zisk, "range_s")} · Airbender ${per(gp.airbender, "range_s")} (median, stages added up)`],
-    ["GPU time per million Gnosis gas", `ZisK ${per(gp.zisk, "per_mgas")} · Airbender ${per(gp.airbender, "per_mgas")} (median per range)`],
+    ["GPU time per range", `ZisK ${per(gp.zisk, "range_s")} · Airbender ${per(gp.airbender, "range_s")} (median)`],
+    ["GPU time per million Gnosis gas", `ZisK ${per(gp.zisk, "per_mgas")} · Airbender ${per(gp.airbender, "per_mgas")} (median)`],
     ["Hardware", hwl], gpuNow(D.gpus)]),
-    ...(money ? [] : [h("p", null, "No gas price is set, so cost is shown in gas only.")]));
+    ...(money ? [] : [h("p", null, "No gas price is set: cost is in gas only.")]));
   renumber();
 }
 function gpuNow(gs){
@@ -331,7 +327,7 @@ function consList(){
   sumOf("cons", c ? `${int(c.ranges)} range${c.ranges === 1 ? "" : "s"} settled on the current contract` : "every settlement contract, newest first",
     ...(n && n.count ? [" · ", h("span", {title:reasons}, `${int(n.count)} deployed in the last 24 h`)] : []));
   if (c) body.append(h("p", null, "Current contract ", c.url ? ext(c.url, short(c.address), "mono", c.address) : h("span", {class:"mono", title:c.address}, short(c.address)), ", deployed ",
-      h("span", {title:c.reason || ""}, `${ago(D.now - c.deployed_at)} ${WHY[c.why] || "for another reason"}`), `, from anchor block ${int(c.anchor)}. In test mode the range prover deploys a new contract when it restarts or jumps ahead.`));
+      h("span", {title:c.reason || ""}, `${ago(D.now - c.deployed_at)} ${WHY[c.why] || "for another reason"}`), `, from anchor block ${int(c.anchor)}. Test mode deploys a new contract at each restart or jump.`));
   if (!d) return;
   if (d.failed) return body.append(h("p", null, "Tracker not reachable."));
   const when = (t, inf) => t == null ? "in use" : h("span", {title:stamp(t) + (inf ? "; inferred from the next deploy" : "")}, (inf ? "about " : "") + ago(D.now - t));
@@ -360,14 +356,14 @@ function verifyIt(){
   $("ver").classList.remove("hidden");
   const on = v.onchain || {}, ex = v.expected || {}, legs = on.legs || [], names = ex.legs || [], c = D.contract;
   const same = (a, b) => b == null ? null : a != null && String(a).toLowerCase() === String(b).toLowerCase();
-  const mk = r => r == null ? h("span", {class:"small"}, " (no pinned value)") : h("span", {class:r ? "ok" : "no"}, r ? " matches the pinned value" : " DIFFERS from the pinned value");
+  const mk = r => r == null ? h("span", {class:"small"}, " (not pinned)") : h("span", {class:r ? "ok" : "no"}, r ? " · matches" : " · DIFFERS");
   const hv = (a, b) => h("span", null, h("span", {class:"hash"}, a == null ? "not read yet" : a), a == null ? null : mk(same(a, b)));
   sumOf("ver", on.match === true ? "the range verifier on Sepolia holds the expected keys" : on.match === false ? `the range verifier differs from the expected keys (${(on.diffs || []).join(", ")})` : "compare the range verifier on Sepolia with the expected keys");
   const legBlock = i => { const n = names[i] || `leg ${i}`, want = ex[n] || {}, l = legs[i] || {};
     return h("div", null, h("h3", null, `${(SYS[n] || [n])[0]} keys`), dl([["verifier contract", h("span", {class:"hash"}, l.verifier || "not read yet")],
       ["programVK", hv(l.programVK, want.programVK)], ["rootC", hv(l.rootC, want.rootC)], ["recurserVK", hv(l.recurserVK, want.recurserVK)]])); };
   host.append(
-    h("p", null, "The tracker reads the keys the range verifier contract holds and compares them with the keys pinned for the running guest program. Derive ",
+    h("p", null, "The range verifier's keys, read from Sepolia, against the keys pinned for the running guest program. Derive ",
       v.derive_url ? ext(v.derive_url, "each key") : "each key", v.derive_code && codeLink(v) ? [" and ", ext(codeLink(v), "the code hashes")] : null, " yourself."),
     dl([["Contract", c ? (c.url ? ext(c.url, c.address, "hash") : h("span", {class:"hash"}, c.address)) : on.address ? h("span", {class:"hash"}, on.address) : "–"],
         ["Read from the chain", on.checked_at ? stamp(on.checked_at) : "not yet"],
@@ -375,8 +371,8 @@ function verifyIt(){
         ["Poster", on.poster ? hv(on.poster, ex.poster) : "not read yet"],
         ["Chain id", on.chain_id != null ? h("span", null, String(on.chain_id), ex.chain_id != null ? mk(ex.chain_id === on.chain_id) : null) : "not read yet"]]),
     ...Array.from({length:Math.max(legs.length, names.length)}, (_, i) => legBlock(i)),
-    dl([["Guest program for ZisK (ELF), sha256", ex.guest_elf_sha256 ? h("span", {class:"hash"}, ex.guest_elf_sha256) : "not pinned"],
-        ["Guest program for Airbender (.bin), sha256", ex.airbender_guest_sha256 ? h("span", {class:"hash"}, ex.airbender_guest_sha256) : "not pinned"],
+    dl([["Guest program, ZisK ELF sha256", ex.guest_elf_sha256 ? h("span", {class:"hash"}, ex.guest_elf_sha256) : "not pinned"],
+        ["Guest program, Airbender .bin sha256", ex.airbender_guest_sha256 ? h("span", {class:"hash"}, ex.airbender_guest_sha256) : "not pinned"],
         ["Rebuilt in CI", v.ci ? ext(v.ci, "the workflow runs") : "no link configured"]]),
     codeTable(v, names));
 }
@@ -418,7 +414,7 @@ function incidents(){
   if (fr) parts.push(`${int(fr)} failed range${fr === 1 ? "" : "s"}`);
   if (jp) parts.push(`${int(jp)} jump${jp === 1 ? "" : "s"}` + (i.unproved_blocks ? ` (${int(i.unproved_blocks)} blocks not proved)` : ""));
   const op = (i.items || []).filter(x => x.kind === "failure" && x.open).length, t = (SER || {}).totals;
-  body.append(h("p", null, "A failed range is one whose proof or settlement failed. A jump is a run of blocks the range prover passed over to get back to the head; they are never proved."),
+  body.append(h("p", null, "A failed range is one whose proof or settlement failed. A jump is a run of blocks passed over to get back to the head; they are never proved."),
     dl([["Last 24 h", (parts.length ? parts.join(", ") : "none") + (i.behind ? ` · behind ${int(i.behind)} time${i.behind === 1 ? "" : "s"}, recovered` : "") + (i.older_open ? ` · ${int(i.older_open)} older open, not listed` : "")],
         t ? [WLBL[W][0].toUpperCase() + WLBL[W].slice(1), gapNote(t, op, i.open_ranges)] : null,
         t && t.ranges > t.two ? ["2 of 2", `${int(t.ranges - t.two)} of ${int(t.ranges)} ranges not 2 of 2` + (t.failed ? `, ${plural(t.failed, "failed range")}` : "")] : null]),
@@ -428,8 +424,8 @@ function incidents(){
 }
 
 // ---------- ranges
-const LEG_WHAT = {zisk:"one 10-block proof, wrapped as a pairing-based SNARK", airbender:"two 5-block proofs joined inside a third, wrapped as a hash-based proof (post-quantum safe)"};
-const TWO_NOTE = "Both range proofs are ready.\nZisK: one 10-block proof, wrapped as a pairing-based SNARK.\nAirbender: two 5-block proofs joined inside a third, wrapped as a hash-based proof (post-quantum safe).\nBoth must verify on Sepolia for the range to settle.";
+const LEG_WHAT = {zisk:"one 10-block proof, pairing-based SNARK wrap", airbender:"two 5-block proofs joined, hash-based wrap (post-quantum safe)"};
+const TWO_NOTE = "ZisK: one 10-block proof, pairing-based SNARK wrap.\nAirbender: two 5-block proofs joined, hash-based wrap (post-quantum safe).\nBoth must verify on Sepolia for the range to settle.";
 const legTitle = r => ["zisk", "airbender"].map(k => `${SYS[k][0]}: ${LEG_WHAT[k]}. ${UI.legState(r[k], (r.progress || {})[k], r.blocks)}.`).join("\n");
 const CFG = {noun:"Range", headNote:COL.Range, twoNote:TWO_NOTE, legTitle, timeOf:r => r.last_ts, keyOf:r => `${r.first}-${r.last}`, open,
   timeNote:COL["Time (UTC)"], proofsHead:COL.Proofs, readyNote:COL["Proofs ready"], settledNote:COL.Settled, settleInNote:COL["Settled in"], txNote:COL.Transaction,
@@ -441,7 +437,7 @@ function paint(){
   const low = Math.min(...(D.items || []).filter(x => !x.kind).map(x => x.first)), host = $("ranges");
   const items = (D.items || []).concat(older.filter(x => x.first < low));
   if (items.length) UI.ledger(host, items, Object.assign(CFG, {now:D.now, fixed:false, settledNote:fill(COL.Settled)}));
-  else clear(host).append(h("div", {class:"empty"}, "No ranges yet. A range closes every 10 Gnosis blocks, about every 50 s."));
+  else clear(host).append(h("div", {class:"empty"}, "No ranges yet. One closes every 10 Gnosis blocks, about 50 s."));
   host.setAttribute("aria-busy", "false");
   $("moreRow").classList.toggle("hidden", !nextBefore);
   const row = want && host.querySelector(`tr[data-key="${want}"]`);
@@ -536,7 +532,7 @@ function detail(d, hit){
   return h("div", null, tl, h("div", {class:"dgrid"}, h("div", {class:"tablewrap"}, (d.block_rows || []).length ? blockTable(d, hit) : h("div", {class:"empty"}, "Block records of this range are no longer kept.")),
     h("div", {class:"facts"}, d.proved_s != null || d.settle_s != null ? h("div", null, h("h3", null, "Range"), h("p", null,
         d.proved_s != null ? [h("b", null, dur(d.proved_s)), " to both range proofs"] : "range proofs not ready", d.settle_s != null ? [" · ", h("b", null, dur(d.settle_s)), " to settlement, from the last block"] : "")) : null,
-      d.chain_ms ? h("div", null, h("h3", null, `Chain time, ${d.blocks} blocks`), h("p", {title:"The node writes a witness for each block as it arrives. Airbender proves the first 5 blocks while the last 5 are produced; ZisK starts once all 10 are in."}, [h("b", null, secs(d.chain_ms)), " from the first block of the range to the last, by block timestamp"])) : null,
+      d.chain_ms ? h("div", null, h("h3", null, `Chain time, ${d.blocks} blocks`), h("p", {title:"Airbender proves the first 5 blocks while the last 5 arrive; ZisK starts once all 10 are in."}, [h("b", null, secs(d.chain_ms)), " from the first block of the range to the last, by block timestamp"])) : null,
       legFacts("zisk", d.zisk, d), legFacts("airbender", d.airbender, d), sett)));
 }
 // four lanes in seconds from the range's last block

@@ -39,15 +39,15 @@ class EezLabels(unittest.TestCase):
 
     def test_terms_define_the_range_and_the_registry(self):
         p = read("eez_view.html")
-        self.assertIn('["Range", "First and last Gnosis block, as on Proofs. The number opens the range there."]', p)
-        self.assertIn('["registry", "The EEZ contract on Sepolia. It holds one root per rollup and moves it when a batch\'s proofs verify."]', p)
-        self.assertIn('["root", "One hash that stands for a Gnosis block: keccak256 of its number, block hash and state root."]', p)
+        self.assertIn('["Range", "Gnosis blocks, as on Proofs; opens the range there."]', p)
+        self.assertIn('["registry", "The EEZ contract on Sepolia; it holds one root per rollup."]', p)
+        self.assertIn('["root", "keccak256 of a Gnosis block\'s number, hash and state root."]', p)
 
 
 class ProofsMirror(unittest.TestCase):
     def test_header_hover_says_gnosis_blocks_and_terms_carry_no_eez_rollup(self):
         p = read("proofs_view.html")
-        self.assertIn('["Range", "First and last Gnosis block of the range."]', p)
+        self.assertIn('["Range", "First and last Gnosis block."]', p)
         self.assertIn("headNote:COL.Range", p)
         self.assertIn('<div class="lede">Settled through, Gnosis block</div>', p)
         gloss = p[p.index("const GLOSS = ["):p.index("];", p.index("const GLOSS = ["))]

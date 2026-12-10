@@ -37,7 +37,7 @@
   </section>
 
   <section class="sec" aria-labelledby="bH">
-    <div class="sech"><h2 id="bH">Accepted ranges</h2><span class="sub">newest first; select a range for its transaction and roots</span></div>
+    <div class="sech"><h2 id="bH">Accepted ranges</h2><span class="sub">newest first; a range opens to its transaction and roots</span></div>
     <p class="ctx under">The same ranges as on <a href="/proofs">Proofs</a>, under the same block numbers.</p>
     <div id="batches" aria-busy="true"><div class="empty">Loading the ranges.</div></div>
     <div class="more hidden" id="moreRow"><button class="btn" id="older" type="button">Older ranges</button></div>
@@ -53,13 +53,13 @@
     <div class="sech"><h2 id="essayH">How a range reaches the registry</h2><span class="sub">from a Gnosis block to a root on Sepolia</span></div>
     <div class="essay">
       <ol class="flowlist">
-        <li><b>Lighthouse</b> hands each Gnosis block to the <b>Zilkworm node</b>, which executes it and writes a witness.</li>
-        <li>The <b>range prover</b> takes 10 blocks with their witnesses and gets a <b>ZisK</b> proof and an <b>Airbender</b> proof of the same guest program run.</li>
-        <li>It sends both to the <b>range verifier</b> on Sepolia in one transaction.</li>
-        <li>The <b>forwarder</b> reads that transaction and calls the <b>EEZ registry</b> (postAndVerifyBatch).</li>
-        <li>The registry calls <b>verify(proof, P)</b> on both proof system contracts.</li>
-        <li>If both return true, it moves the <b>root</b> of <span class="rid">Gnosis</span>.</li>
-        <li>The tracker runs the <b>follower check</b>.</li>
+        <li><b>Lighthouse</b> hands each block to the <b>Zilkworm node</b>, which writes a witness.</li>
+        <li>The <b>range prover</b> takes 10 blocks and gets a <b>ZisK</b> and an <b>Airbender</b> proof.</li>
+        <li>It sends both to the <b>range verifier</b> on Sepolia.</li>
+        <li>The <b>forwarder</b> passes them to the <b>EEZ registry</b> (postAndVerifyBatch).</li>
+        <li>The registry calls <b>verify(proof, P)</b> on both proof systems.</li>
+        <li>Both true: the <b>root</b> of <span class="rid">Gnosis</span> moves.</li>
+        <li>The <b>follower check</b> compares it with the node.</li>
       </ol>
       <div class="flowwrap"><svg class="flow" viewBox="0 0 640 344" role="img" aria-label="Lighthouse hands blocks to the Zilkworm node; the range prover takes 10 blocks and gets a ZisK proof and an Airbender proof; it sends both to the range verifier on Sepolia; the forwarder sends the same proofs to the EEZ registry, which calls verify on both proof systems and then moves the Gnosis root to the range's last block">
         <defs><marker id="ah" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0l8 4-8 4z" fill="var(--ink2)"/></marker></defs>
@@ -85,12 +85,11 @@
       </svg></div>
       <details><summary>Exactly what the registry checks</summary>
         <div class="defs">
-          <p><b>Root.</b> One hash stands for a Gnosis block: <code>keccak256(abi.encode(number, block hash, state root))</code>.</p>
-          <p><b>Batch.</b> One entry that moves the root of <span class="rid">Gnosis</span> from the root of the anchor, the block just before the range, to the root of the range's last block. No cross-chain calls, no ether, no blobs, empty call data: the block data stays on Gnosis.</p>
-          <p><b>P.</b> For proof system k the registry computes <code>P = keccak256(shared ‖ acc_k)</code>. <code>shared</code> binds the entry, the empty call data and the sender; <code>acc_k</code> binds the rollup id and the key the manager holds for k.</p>
-          <p><b>verify(proof, P).</b> A Gnosis proof system contract returns true only if the caller is the registry, the proof's public values name chain <span id="fChain">100</span>, P is the hash of exactly the batch above, built from the anchor and last block in those public values, and the ZisK or Airbender proof verifies over those public values.</p>
-          <p><b>So.</b> A pair of proofs fits one root update of one rollup, in one registry, from one sender. The registry applies it only if its current root is the anchor's.</p>
-          <p><b>Not proved.</b> Which fork is canonical, finality, and any root the operator sets by hand (a row marked anchor not proved).</p>
+          <p><b>Root.</b> <code>keccak256(abi.encode(number, block hash, state root))</code> of a Gnosis block.</p>
+          <p><b>Batch.</b> One entry that moves the root of <span class="rid">Gnosis</span> from the anchor's root to the last block's. No calls, no ether, no blobs, empty call data: the block data stays on Gnosis.</p>
+          <p><b>P.</b> <code>P = keccak256(shared ‖ acc_k)</code>: <code>shared</code> binds the entry, the call data and the sender; <code>acc_k</code> binds the rollup id and the key of proof system k.</p>
+          <p><b>verify(proof, P).</b> True only if the caller is the registry, the public values name chain <span id="fChain">100</span>, P is the hash of exactly this batch, and the proof verifies.</p>
+          <p><b>Not proved.</b> Fork choice, finality, and any root set by hand.</p>
           <p>In full: <span data-doc="eez_gnosis">Gnosis Chain as an EEZ rollup</span>.</p>
         </div>
       </details>
@@ -168,7 +167,7 @@ function figures(){
   put("tN", feedOk() ? int(bs.length) : "–", feedOk() ? `${int(bs.filter(r => t - r.at < 3600).length)} in the last hour` : null);
   const p50 = pctl(lat, .5);
   put("tLat", p50 != null ? dur(p50) : "–", p50 != null ? `median, from both proofs ready · p90 ${dur(pctl(lat, .9))}` : null);
-  $("tLatF").title = "Median: half of the ranges were accepted this soon or sooner. p90: 9 in 10 were. Both by nearest rank.";
+  $("tLatF").title = "Median and p90 by nearest rank";
   const g = pctl(gas, .5);
   put("tGas", g != null ? [fmt(g / 1e6, 2), h("small", null, "M gas")] : "–", g != null ? "median, one registry transaction" : null);
   const m = f.registry_root_matches_node;
@@ -178,9 +177,9 @@ function figures(){
 
 // ---------- accepted ranges
 // one text per column: the header hover and the Terms note
-const COLS = [["Range", "First and last Gnosis block, as on Proofs. The number opens the range there."], ["Time (UTC)", "Time of the Sepolia block that accepted the range."],
-  ["Accepted", "The EEZ registry verified both proofs and moved Gnosis's root."], ["Accepted in", "From both proofs ready, as on Proofs, to the Sepolia block that accepted the range."],
-  ["Transaction", "The registry transaction on Sepolia."], ["Follower", "Whether the registry's root after this range equals the root the node computes for the range's last block."]];
+const COLS = [["Range", "Gnosis blocks, as on Proofs; opens the range there."], ["Time (UTC)", "Time of the Sepolia block that accepted it."],
+  ["Accepted", "Both proofs verified, root moved."], ["Accepted in", "Both proofs ready to accepted."],
+  ["Transaction", "The registry transaction."], ["Follower", "Registry root against the node's root for the last block."]];
 const HCLS = {"Accepted in":"num lowpri", Transaction:"lowpri", Follower:"lowpri"};
 const HEADS = COLS.map(([n, t]) => [n, HCLS[n] || null, t]);
 function toggle(key){ if (open.has(key)) open.delete(key); else open.set(key, 1); paint(); }
@@ -219,8 +218,8 @@ function detail(r){
 
 // ---------- reference
 // notes in reading order: title, then the one-line answer
-const NOTES = [["reg", "Registry and proof systems", "the contracts on Sepolia and what each checks"], ["fol", "Follower check", "does the registry agree with the node?"],
-  ["srcs", "Sources and versions", "the code and versions running now"], ["gloss", "Terms", "the words and columns this page uses"]];
+const NOTES = [["reg", "Registry and proof systems", "the contracts on Sepolia"], ["fol", "Follower check", "does the registry agree with the node?"],
+  ["srcs", "Sources and versions", "the code running now"], ["gloss", "Terms", "words and columns on this page"]];
 NOTES.forEach(([id, t, sub], i) => $("notes").append(UI.endnote(id, String(i + 1), t, sub)));
 function openNote(){ const d = /^#\w+$/.test(location.hash) && $(location.hash.slice(1)); if (d && d.classList.contains("en")){ d.open = true; d.scrollIntoView({block:"start"}); } }
 addEventListener("hashchange", openNote);
@@ -228,29 +227,28 @@ const WRAP = {zisk:"pairing-based SNARK", airbender:"hash-based, post-quantum sa
 const sysKey = x => String(x.name || "").toLowerCase(), sysName = x => (UI.SYS[sysKey(x)] || [x.name])[0];
 function regPanel(){
   const reg = (feedOk() && G.registry) || ((E || {}).devnet || {}).registry, ps = feedOk() ? G.proof_systems || [] : [{name:"ZisK"}, {name:"Airbender"}], thr = (feedOk() && G.threshold) || 2;
-  clear($("regBody")).append(dl([["Registry", [hexcell(reg), " · holds one root per rollup"]], ["Rollup", feedOk() && G.rollup_id != null ? `Gnosis Chain, rollup ${G.rollup_id}` : "Gnosis Chain"],
-      ["Manager", [feedOk() && G.manager ? hexcell(G.manager) : "–", " · names Gnosis's proof systems and the threshold"]], ["Threshold", `${int(thr)}: a range needs both proofs`]]),
+  clear($("regBody")).append(dl([["Registry", hexcell(reg)], ["Rollup", feedOk() && G.rollup_id != null ? `Gnosis Chain, rollup ${G.rollup_id}` : "Gnosis Chain"],
+      ["Manager", [feedOk() && G.manager ? hexcell(G.manager) : "–", " · names the proof systems and the threshold"]], ["Threshold", `${int(thr)}: a range needs both proofs`]]),
     h("div", {class:"tablewrap"}, h("table", {class:"ctab"}, h("thead", null, h("tr", null, h("th", null, "Proof system"), h("th", null, "Contract"), h("th", null, "Wrap"))),
       h("tbody", null, ps.map(x => h("tr", null, h("td", null, h("b", null, sysName(x))), h("td", null, hexcell(x.address)), h("td", {class:"wrap"}, WRAP[sysKey(x)] || "–")))))),
-    h("p", null, "The Airbender wrap is post-quantum safe and the ZisK wrap is not, so the 2 of 2 as a whole is not. The two are compared under ", h("a", {href:"/proofs#psys"}, "Proof systems on Proofs"), "."));
+    h("p", null, "The Airbender wrap is post-quantum safe, the ZisK wrap is not, so the 2 of 2 as a whole is not. Compared under ", h("a", {href:"/proofs#psys"}, "Proof systems on Proofs"), "."));
 }
 function folPanel(){
   const f = (feedOk() && G.follower) || {};
-  clear($("folBody")).append(h("p", null, "The node gets its blocks from Lighthouse (Engine API, newPayload). After each accepted range the tracker computes the root of the range's last block from the node's own chain and compares it with the registry's. A full follower would rebuild the blocks from data on Ethereum; this demo posts none."),
+  clear($("folBody")).append(h("p", null, "The node gets its blocks from Lighthouse (Engine API, newPayload). Each accepted range's root is recomputed from the node's own chain and compared with the registry's. No block data is posted to Ethereum, so a full follower is not built."),
     dl([["Matches", f.matches != null ? `${int(f.matches)} range${f.matches === 1 ? "" : "s"}` : "–"], ["Differences", f.mismatches != null ? int(f.mismatches) : "–"], ["Checked through", f.last_range_checked != null ? `block ${int(f.last_range_checked)}` : "–"],
       ["Node head", f.node_head != null ? `block ${int(f.node_head)}` : "–"],
       ["Registry root", f.registry_root ? h("span", null, hexcell(f.registry_root), f.registry_root_matches_node === true ? " · matches the node" : f.registry_root_matches_node === false ? " · mismatch" : "") : "–"],
       ["Sepolia read through", f.l1_block_read != null ? `block ${int(f.l1_block_read)}` + (f.l1_head != null && f.behind_l1_blocks ? `, ${int(f.behind_l1_blocks)} behind its head ${int(f.l1_head)}` : "") : "–"]]));
 }
-const GLOSS = [["EEZ", "Ethereum Economic Zone: rollups that settle on Ethereum through one registry, so that a contract on one member chain can call a contract on another inside a single transaction."],
-  ["registry", "The EEZ contract on Sepolia. It holds one root per rollup and moves it when a batch's proofs verify."],
-  ["root", "One hash that stands for a Gnosis block: keccak256 of its number, block hash and state root."],
-  ["batch", "What the registry takes in one transaction. Here it is one root update for one range, with its two proofs."],
-  ["proof system", "A contract the registry calls to check one kind of proof. Gnosis has two: one for ZisK, one for Airbender."],
-  ["threshold", "How many proof systems must verify a batch. Here 2 of 2."],
-  ["forwarder", "The process that reads each range the range verifier accepted and sends its public values and proofs to the registry."],
-  ["accepted", "The registry transaction succeeded: both proofs verified and the root moved."],
-  ["anchor", "The block just before a range; the range's proof starts from its state. A row marked anchor not proved is a root the operator set by hand, to start or to skip ahead."]];
+const GLOSS = [["EEZ", "Ethereum Economic Zone: rollups settling on Ethereum through one registry, so their contracts can call each other in one transaction."],
+  ["registry", "The EEZ contract on Sepolia; it holds one root per rollup."],
+  ["root", "keccak256 of a Gnosis block's number, hash and state root."],
+  ["batch", "One registry transaction: here one root update for one range."],
+  ["proof system", "A contract the registry calls to check a proof; one for ZisK, one for Airbender."],
+  ["forwarder", "Sends each range the range verifier accepted on to the registry."],
+  ["accepted", "Both proofs verified and the root moved."],
+  ["anchor", "The block before a range. A row marked anchor not proved is a root set by hand."]];
 clear($("glossBody")).append(h("h3", null, "Words"), dl(GLOSS), h("h3", null, "Columns"), dl(COLS));
 let SRC = null, opened = false;
 function docSpans(){ for (const e of document.querySelectorAll("span[data-doc]")){ const u = SRC && SRC.docs && SRC.docs[e.dataset.doc]; if (u) e.replaceWith(ext(u, e.textContent)); } }
