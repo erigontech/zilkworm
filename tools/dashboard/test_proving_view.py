@@ -75,10 +75,14 @@ class Health(unittest.TestCase):
     def test_recent_or_open_failure_or_jump_is_amber(self):
         d = ranges()
         d["incidents"] = {"items": [{"kind": "jump", "at": NOW - 600, "first": 1, "last": 9}]}
-        self.assertEqual(pv.health(d, 125, NOW), dict(kind="warning", label="Proving and settling, with gaps", why="1 jump in the last hour or still open"))
+        self.assertEqual(pv.health(d, 125, NOW), dict(kind="warning", label="Proving and settling, with gaps", why="1 incident in the last hour",
+                                                      gaps=True, open=0))
         d["incidents"]["items"] = [{"kind": "failure", "at": NOW - 9000, "open": True, "first": 1, "last": 10},
                                    {"kind": "failure", "at": NOW - 9000, "open": True, "first": 1, "last": 10}]
-        self.assertEqual(pv.health(d, 125, NOW)["why"], "1 failure in the last hour or still open")
+        self.assertEqual(pv.health(d, 125, NOW)["why"], "2 incidents open, last 24 h")
+        d["incidents"]["items"].append({"kind": "jump", "at": NOW - 60, "first": 11, "last": 20})
+        self.assertEqual((pv.health(d, 125, NOW)["why"], pv.health(d, 125, NOW)["open"]), ("1 incident in the last hour · 2 incidents open, last 24 h", 2))
+        d["incidents"]["items"].pop()
         d["incidents"]["items"][0]["open"] = d["incidents"]["items"][1]["open"] = False
         self.assertEqual(pv.health(d, 125, NOW)["kind"], "good")
 
@@ -252,6 +256,22 @@ class Pages(unittest.TestCase):
         self.assertNotIn("l.stages", page)
         self.assertNotIn("const STAGE", page)
         self.assertNotRegex(page, r"(?i)waiting for blocks")
+
+    def test_proofs_page_order_header_and_words(self):
+        page = self.read("proofs_view.html")
+        body = page[page.index("<main"):page.index("</main>")]
+        order = ['id="what"', 'id="contract"', 'class="charts"', 'id="inc"', 'id="ranges"', "About this deployment", 'id="cost"', 'id="gloss"']
+        self.assertEqual([body.index(x) for x in order], sorted(body.index(x) for x in order))
+        self.assertNotIn("c.reason}", page)
+        self.assertIn("title:c.reason", page)
+        self.assertNotIn('id="twoNote"', page)
+        for want in ('["2 of 2", "Both range proofs', "not the guest program (one code base) or which fork is canonical",
+                     "the anchor is chosen by the operator and is not proved", '"failed range"', '"Block age"', "function gapNote"):
+            self.assertIn(want, page)
+        self.assertNotIn('["Last block"', page)
+        self.assertNotIn("the total is below the work", page)
+        self.assertNotRegex(page, r"\d+ failures?\b|\"failure\"\)")
+        self.assertNotRegex(page, "—")
 
     def test_eez_page_explains_before_it_lists(self):
         page = self.read("eez_view.html")

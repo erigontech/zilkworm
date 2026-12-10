@@ -90,8 +90,9 @@ body.stale .content{opacity:.55}
 .tile .lbl{font-size:13px;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tile .val{font-size:22px;font-weight:600;letter-spacing:-.01em;line-height:1.25;white-space:nowrap}
 .tile .val small{font-size:13.5px;font-weight:500;color:var(--ink2);margin-left:5px;letter-spacing:0}
-.tile .foot.depth{white-space:normal;font-size:12.5px;cursor:help}
-.tile .foot{font-size:13px;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tile .foot{font-size:13px;color:var(--ink2)}
+.tile .foot span{white-space:nowrap}
+.tile .foot [title]{cursor:help}
 @media (max-width:1180px){ .tiles{grid-template-columns:repeat(4,minmax(0,1fr));row-gap:12px} .tile:nth-child(5){border-left:0} }
 @media (max-width:600px){ .tiles{grid-template-columns:repeat(2,minmax(0,1fr))} .tile{border-left:0!important} }
 
@@ -119,14 +120,17 @@ svg text{font:11.5px system-ui,-apple-system,"Segoe UI",sans-serif;font-variant-
 details.inc{font-size:13.5px;color:var(--ink2);padding:0 4px}
 details.inc summary{cursor:pointer;max-width:100%}
 details.inc .def{margin:4px 0 2px;max-width:900px}
-p.contract{font-size:13.5px;color:var(--ink2);margin:0;padding:0 4px;max-width:1100px}
+p.contract{font-size:13.5px;color:var(--ink2);margin:0;padding:0 4px;max-width:1240px}
 p.contract b{color:var(--ink);font-weight:600}
+p.contract [title]{cursor:help;text-decoration:underline dotted;text-underline-offset:3px}
 details.inc summary b{color:var(--ink);font-weight:600}
 details.inc ul{margin:6px 0 0;padding:0;list-style:none;display:grid;grid-template-columns:minmax(0,1fr);gap:3px}
-details.inc li{display:flex;flex-wrap:wrap;gap:2px 10px;align-items:baseline;min-width:0}
-details.inc li .when{min-width:74px;font-variant-numeric:tabular-nums}
+details.inc li{display:flex;gap:2px 10px;align-items:baseline;min-width:0}
+details.inc li .when{min-width:74px;font-variant-numeric:tabular-nums;white-space:nowrap}
 details.inc li .what{color:var(--ink);font-weight:550;white-space:nowrap}
-details.inc li .why{min-width:0;overflow-wrap:anywhere;flex:1 1 320px}
+details.inc li .why{min-width:0;flex:1 1 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+details.inc li .open{color:var(--warntext);font-weight:550}
+@media (max-width:700px){ details.inc li{flex-wrap:wrap} details.inc li .why{flex-basis:100%} }
 
 /* ranges */
 .tcard{padding:4px 0 6px;overflow:hidden}
@@ -181,7 +185,8 @@ tr.sub>td{padding:0;background:var(--plane);white-space:normal}
 .focus{padding:6px 0 0}
 
 /* panels: collapsed */
-.panels{display:grid;gap:8px}
+.panels{display:grid;gap:8px;margin-top:6px}
+.panels h2{font-size:14px;font-weight:650;margin:0;padding:0 4px}
 details.pan{padding:0 4px;font-size:13.5px;color:var(--ink2)}
 details.pan summary{cursor:pointer;max-width:100%}
 details.pan summary b{color:var(--ink);font-weight:600}
@@ -199,7 +204,6 @@ details.pan p{margin:0;color:var(--ink2);line-height:1.5}
 .pct td{font-variant-numeric:tabular-nums}
 .seg.mini button{font-size:12px;padding:2px 8px}
 .seg.mini{margin-left:auto}
-.facts .note{color:var(--warntext)}
 @media (max-width:640px){.hm{display:none}.tcard th,.tcard td{padding-left:6px;padding-right:6px;font-size:13px}.tcard>.tablewrap>table>tbody>tr>td{white-space:normal}.tcard .g{white-space:normal}.tcard>.tablewrap>table>tbody>tr>td:first-child{white-space:nowrap}.tcard th:first-child,.tcard td:first-child{padding-left:10px}}
 </style>
 </head>
@@ -230,14 +234,13 @@ details.pan p{margin:0;color:var(--ink2);line-height:1.5}
   <section class="card tiles" aria-label="Headline figures">
     <div class="tile"><div class="lbl">Head</div><div class="val" id="tHead">–</div><div class="foot" id="tHeadF">&nbsp;</div></div>
     <div class="tile"><div class="lbl">Proved through</div><div class="val" id="tProved">–</div><div class="foot" id="tProvedF">&nbsp;</div></div>
-    <div class="tile"><div class="lbl">Settled through</div><div class="val" id="tSettled">–</div><div class="foot" id="tSettledF">&nbsp;</div><div class="foot depth" id="tDepth"></div></div>
+    <div class="tile"><div class="lbl">Settled through</div><div class="val" id="tSettled">–</div><div class="foot" id="tSettledF">&nbsp;</div></div>
     <div class="tile"><div class="lbl">Last settlement</div><div class="val" id="tLast">–</div><div class="foot" id="tLastF">&nbsp;</div></div>
     <div class="tile"><div class="lbl" id="tTwoL">2 of 2</div><div class="val" id="tTwo">–</div><div class="foot" id="tTwoF">&nbsp;</div></div>
     <div class="tile"><div class="lbl" id="tCovL">Blocks settled</div><div class="val" id="tCov">–</div><div class="foot" id="tCovF">&nbsp;</div></div>
     <div class="tile"><div class="lbl">Gas per settlement</div><div class="val" id="tGas">–</div><div class="foot" id="tGasF">&nbsp;</div></div>
   </section>
-  <p class="contract" id="what"><b>What this is.</b> Gnosis execution proved in 10-block ranges by ZisK and Airbender over one guest program, settled 2 of 2 on Sepolia, a test network. Test mode: gaps are allowed and the contract is replaced after a failure. Not proved: consensus and finality; the poster picks the chain. Demo, not production.</p>
-  <p class="contract" id="twoNote">2 of 2: both proofs verified the same public values in one transaction. It covers a soundness bug in either zkVM, its prover or its verifier; it does not cover the guest program (one code base) or which fork is canonical.</p>
+  <p class="contract" id="what"><b>What this is.</b> Gnosis execution proved in 10-block ranges by ZisK and Airbender, settled 2 of 2 on Sepolia, a test network. Demo in test mode; consensus and finality are not proved.</p>
   <p class="contract" id="contract"></p>
   <section class="charts">
     <figure class="card"><figcaption><b>Last block to settlement</b><span class="sub">seconds</span>
@@ -252,18 +255,19 @@ details.pan p{margin:0;color:var(--ink2);line-height:1.5}
       <svg class="plot" id="cCover" tabindex="0" role="img" aria-label="Share of the chain's blocks covered by a settled range, per interval; unproved blocks appear as gap lines in the table below"></svg></figure>
   </section>
   <details class="inc" id="inc"><summary id="incSum">Incidents</summary><ul id="incList"></ul></details>
-  <section class="panels" aria-label="Cost, proof systems, verification and terms">
-    <details class="pan hidden" id="cost"><summary id="costSum">Cost</summary><div class="body" id="costBody"></div></details>
-    <details class="pan hidden" id="psys"><summary><b>Proof systems</b>: security level and trust base of each leg</summary><div class="body" id="psysBody"></div></details>
-    <details class="pan hidden" id="ver"><summary id="verSum"><b>Verify it yourself</b></summary><div class="body" id="verBody"></div></details>
-    <details class="pan" id="gloss"><summary><b>Terms</b>: block proof, range proof, fold, join, wrap, jump, settled, confirming</summary><div class="body"><dl id="glossBody"></dl></div></details>
-  </section>
   <section class="card tcard hidden" id="focus"></section>
   <section class="card tcard">
     <div class="thead"><b>Ranges</b><span class="small" id="rSub">newest first; a line opens to its blocks</span>
       <form class="find" id="find"><label class="small" for="findN">Block</label><input id="findN" inputmode="numeric" pattern="[0-9]*" placeholder="number" autocomplete="off"><button class="iconbtn" type="submit">Find</button></form></div>
     <div class="tablewrap" id="ranges"><div class="empty">Loading…</div></div>
     <div class="more"><button class="iconbtn hidden" id="older" type="button">Older ranges</button></div>
+  </section>
+  <section class="panels" aria-labelledby="aboutH">
+    <h2 id="aboutH">About this deployment</h2>
+    <details class="pan hidden" id="cost"><summary id="costSum">Cost</summary><div class="body" id="costBody"></div></details>
+    <details class="pan hidden" id="psys"><summary><b>Proof systems</b>: security level and trust base of each leg</summary><div class="body" id="psysBody"></div></details>
+    <details class="pan hidden" id="ver"><summary id="verSum"><b>Verify it yourself</b></summary><div class="body" id="verBody"></div></details>
+    <details class="pan" id="gloss"><summary><b>Terms</b>: 2 of 2, anchor, block proof, range proof, fold, join, wrap, jump, settled, confirming</summary><div class="body"><dl id="glossBody"></dl></div></details>
   </section>
 </main>
 <div class="tooltip" id="tip"></div>
@@ -343,36 +347,44 @@ function tiles(){
   $("tHeadF").textContent = d.head_ts ? `block ${ago(now - d.head_ts)}` + (d.node_head != null && head != null && head - d.node_head > 2 ? ` · node ${int(head - d.node_head)} behind` : "") : " ";
   const behind = n => n == null || head == null ? " " : `${int(Math.max(0, head - n))} behind the head`;
   $("tProved").textContent = int(d.proved_through); $("tProvedF").textContent = behind(d.proved_through);
-  $("tSettled").textContent = int(d.settled_through); $("tSettledF").textContent = behind(d.settled_through);
-  const dp = clear($("tDepth")), sd = d.settle_depth;
-  if (sd != null){ dp.append(`settle depth ${int(sd)} blocks, not final`);
-    dp.title = "Gnosis finalizes about 40 blocks (160 to 235 s) behind the head; this demo does not wait for finality."; }
+  $("tSettled").textContent = int(d.settled_through);
+  const sd = d.settle_depth;
+  feet($("tSettledF"), [behind(d.settled_through), sd != null ? h("span", {title:"Gnosis finalizes about 40 blocks (160 to 235 s) behind the head; this demo does not wait for finality."}, `depth ${int(sd)}, not final`) : null]);
   const ls = d.last_settlement;
   if (ls){ $("tLast").textContent = ago(now - ls.at);
     clear($("tLastF")).append(`${tail(ls.first, ls.last)} on `, ls.url ? ext(ls.url, ls.chain) : (ls.chain === "local" ? "a local chain" : ls.chain)); }
   else { $("tLast").textContent = "None yet"; $("tLastF").textContent = " "; }
   contract(); panels();
 }
-const WHY = {"start or restart":"start or restart", "failed range":"failed range", "lag jump":"lag jump", continuity:"continuity", reorg:"reorg", other:"other"};
+// tile foot: parts wrap between, never inside
+function feet(e, parts){
+  const els = parts.filter(Boolean).map((x, i) => { const el = typeof x === "string" ? h("span", null, x) : x; if (i) el.prepend("· "); return el; });
+  clear(e).append(...(els.length ? els.flatMap((x, i) => i ? [" ", x] : [x]) : [" "]));
+}
+// deploy reason class from the tracker; the raw reason only in the title
+const WHY = {"start or restart":"at a start or restart", "failed range":"after a failed range", "lag jump":"after a lag jump", continuity:"after a continuity break", reorg:"after a reorg"};
 function contract(){
   const c = D.contract, n = D.contracts_24h, e = clear($("contract"));
   if (!c){ return; }
-  const reasons = n && n.count ? Object.entries(n.by_reason).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${v} ${WHY[k] || k}`).join(", ") : "";
-  e.append("Settlement contract ", c.url ? ext(c.url, short(c.address), "mono") : h("span", {class:"mono"}, short(c.address)),
-    ` · deployed ${ago(D.now - c.deployed_at)} anchored at block ${int(c.anchor)} (${c.reason}) · `, h("b", null, int(c.ranges)), " ranges accepted",
-    n && n.count ? ` · ${int(n.count)} contract${n.count === 1 ? "" : "s"} in the last 24 h: ${reasons}.` : ".",
-    " Each contract proves execution from its own anchor; the anchor block is chosen by the operator and is not proved.");
+  const reasons = n && n.count ? Object.entries(n.by_reason).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${v} ${k}`).join(", ") : "";
+  e.append("Contract ", c.url ? ext(c.url, short(c.address), "mono") : h("span", {class:"mono"}, short(c.address)),
+    " · deployed ", h("span", {title:c.reason || ""}, `${ago(D.now - c.deployed_at)} ${WHY[c.why] || "for another reason"}`),
+    ` · anchored at ${int(c.anchor)} (anchor not proved) · `, h("b", null, int(c.ranges)), " ranges accepted",
+    ...(n && n.count ? [" · ", h("span", {title:`Contracts deployed in the last 24 h: ${reasons}`}, `${int(n.count)} contract${n.count === 1 ? "" : "s"} in 24 h`)] : []));
 }
 function windowTiles(){
   const t = (SER || {}).totals;
   $("tTwoL").textContent = `2 of 2, ${WLBL[W]}`;
   if (!t){ return; }
   clear($("tTwo")).append(int(t.two), h("small", null, `of ${int(t.ranges)} ranges`));
-  $("tTwoF").textContent = !t.ranges ? "no closed range" : t.two === t.ranges ? "every range verified by both" : `${int(t.ranges - t.two)} not 2 of 2` + (t.failed ? `, ${int(t.failed)} failed` : "") + (t.confirming ? `, ${int(t.confirming)} confirming` : "");
+  const miss = t.ranges - t.two, other = miss - (t.failed || 0) - (t.confirming || 0);
+  feet($("tTwoF"), !t.ranges ? ["no closed range"] : !miss ? ["every range verified by both"]
+    : [t.failed ? plural(t.failed, "failed range") : null, t.confirming ? `${int(t.confirming)} confirming` : null, other > 0 ? `${int(other)} not 2 of 2` : null]);
   $("tCovL").textContent = `Blocks settled, ${WLBL[W]}`;
   if (t.blocks){ clear($("tCov")).append(fmt(100 * t.settled_blocks / t.blocks, t.settled_blocks === t.blocks ? 0 : 1), h("small", null, "%"));
-    $("tCovF").textContent = `${int(t.settled_blocks)} of ${int(t.blocks)} blocks` + (t.jumps ? ` · ${int(t.jumps)} jump${t.jumps === 1 ? "" : "s"}, ${int(t.unproved_blocks)} not proved` : ""); }
+    feet($("tCovF"), [`${int(t.settled_blocks)} of ${int(t.blocks)}`, t.jumps ? `${plural(t.jumps, "jump")}, ${int(t.unproved_blocks)} not proved` : null]); }
   else { $("tCov").textContent = "–"; $("tCovF").textContent = " "; }
+  pill();
   if (t.gas_p50 != null){ clear($("tGas")).append(fmt(t.gas_p50/1e6, 2), h("small", null, "M gas")); $("tGasF").textContent = `median, ${WLBL[W]}`; }
   else { $("tGas").textContent = "–"; $("tGasF").textContent = " "; }
 }
@@ -380,7 +392,14 @@ function pill(){
   const hl = D.health || {kind:"idle", label:"No data"};
   clear($("pill")).append(glyph(hl.kind), hl.label);
   $("pill").title = hl.rule || "";
-  $("why").textContent = hl.why || "";
+  const t = (SER || {}).totals;
+  $("why").textContent = hl.gaps && t ? gapNote(t, hl.open) : hl.why || "";
+}
+const plural = (n, w) => `${int(n)} ${w}${n === 1 ? "" : "s"}`;
+// same words and window as the tiles; open incidents apart
+function gapNote(t, open){
+  const p = [t.failed ? plural(t.failed, "failed range") : null, t.jumps ? plural(t.jumps, "jump") : null].filter(Boolean);
+  return (p.length ? `${p.join(", ")} in the ${WLBL[W]}` : `no failed range or jump in the ${WLBL[W]}`) + (open ? ` · ${plural(open, "incident")} open, last 24 h` : "");
 }
 
 // ---------- charts
@@ -496,6 +515,8 @@ function percentiles(){
 
 // ---------- panels: cost, proof systems, verification, terms
 const GLOSS = [
+  ["2 of 2", "Both range proofs verified the same public values in one transaction. It covers a soundness bug in either zkVM, its prover or its verifier; not the guest program (one code base) or which fork is canonical."],
+  ["anchor", "The block a contract starts from. Each contract proves execution from its own anchor; the anchor is chosen by the operator and is not proved."],
   ["block proof", "A proof of one or more consecutive blocks; a proof of K blocks is a K-block proof."],
   ["range proof", "The proof of a 10-block range submitted to L1. ZisK: block proofs folded, then wrapped to a SNARK. Airbender: two 5-block proofs joined inside one aggregation proof, then wrapped for L1."],
   ["fold", "Recursive aggregation of ZisK block proofs."],
@@ -566,6 +587,8 @@ function panels(){ costPanel(); proofSystems(); verifyIt(); }
 clear($("glossBody")).append(...GLOSS.flatMap(g => [h("dt", null, g[0]), h("dd", null, g[1])]));
 
 // ---------- incidents: the last day, collapsed
+// short reason: no repeated range, hashes as 0x572c…55f7
+const shortWhy = t => t.replace(/^(range \d+-\d+ failed|range failed, attempt \d+): /, "").replace(/\b(0x)?([0-9a-fA-F]{4})[0-9a-fA-F]{24,}([0-9a-fA-F]{4})\b/g, "$1$2…$3");
 const INC = {range_failed:"Range proof failed", block_failed:"Block proof failed", publics_mismatch:"Public values mismatch", settlement_mismatch:"Settlement mismatch",
   prover_verify_failed:"Prover verify failed", settle_halted:"Settlement halted", settle_dropped:"Settlement not on chain", jump:"Jump to the head"};
 function incidents(){
@@ -578,7 +601,8 @@ function incidents(){
   if (!$("incDef")) $("incSum").after(h("p", {class:"def", id:"incDef"}, "A failed range is a range whose proof or settlement failed. A jump is a span of blocks the loop passes over to return to the head (test mode: after a failure, a reorg, a restart or a lag over 30 blocks); those blocks are never proved and the next range settles on a new contract. Each line names its class."));
   clear($("incList")).append(...(i.items.length ? i.items.map(x => h("li", null, h("span", {class:"when"}, ago(D.now - x.at)),
     h("span", {class:"what"}, INC[x.type] || x.type, x.first != null ? [" ", h("a", {href:`/proofs?block=${x.first}`}, x.last != null && x.last !== x.first ? range(x.first, x.last) : int(x.first))] : null),
-    h("span", {class:"why", title:x.detail}, x.class ? h("b", null, x.class) : null, x.class ? " · " : "", (SYS[String(x.prover || "").replace(/^zilkworm-/, "").replace(/-block$/, "")] || [""])[0], x.detail ? " · " + x.detail : "")))
+    x.open ? h("span", {class:"open"}, "open") : null,
+    h("span", {class:"why", title:x.detail}, [x.class, (SYS[String(x.prover || "").replace(/^zilkworm-/, "").replace(/-block$/, "")] || [""])[0], shortWhy(x.detail || "")].filter(Boolean).join(" · "))))
     : [h("li", null, "No failure and no jump in the last 24 h.")]));
 }
 
@@ -620,7 +644,7 @@ function rangeRow(r, colspan, fixed){
   tr.onkeydown = e => { if (e.key === "Enter" || e.key === " "){ e.preventDefault(); toggle(); } };
   return tr;
 }
-const HEADS = [["Range"], ["ZisK range proof"], ["Airbender range proof"], ["Settled"], ["Settled in", "r hm", "from the range's last block to its settlement transaction"], ["Gas", "r hm"], ["Transaction", "hm"], ["Last block", "r hm"]];
+const HEADS = [["Range"], ["ZisK range proof"], ["Airbender range proof"], ["Settled"], ["Settled in", "r hm", "from the range's last block to its settlement transaction"], ["Gas", "r hm"], ["Transaction", "hm"], ["Block age", "r hm", "age of the range's last block"]];
 function tableOf(items, hit){
   const body = h("tbody");
   let lastLive = null;
@@ -693,10 +717,12 @@ function workLine(k, l, d){
   const parts = workParts(k, l, d);
   if (!parts.length) return h("p", {class:"note"}, nostage);
   const sum = parts.reduce((a, x) => a + x[1], 0);
-  return [h("p", {title:"Real work, summed over the stages."},
-    [h("b", null, sec1(sum)), " work = ", parts.map(x => `${x[0]} ${sec1(x[1])}`).join(" + ")]),
-    l.ms != null && l.ms < sum ? h("p", {class:"note"}, "stages overlap the wait for blocks: the total is below the work") : null];
+  return h("p", {title:"Real work, summed over the stages."},
+    [h("b", null, sec1(sum)), " work", k === "airbender" && l.ms != null && l.ms < sum ? " (batch 1 ran before the last batch's input)" : "",
+      " = ", parts.map(x => `${x[0]} ${sec1(x[1])}`).join(" + ")]);
 }
+// what each leg's ms measures differs
+const TOTAL = {zisk:"from the first block proof's start to settlement", airbender:"from the last batch's input to the proof"};
 function legFacts(k, l, d){
   const [name, color] = SYS[k];
   if (!l) return null;
@@ -705,7 +731,7 @@ function legFacts(k, l, d){
   const rest = [l.file_bytes != null ? h("span", {title:"intermediate file the L1 calldata is built from; it is not sent to L1"}, "wrap input file " + size(l.file_bytes)) : null,
     l.gpu != null ? "GPU " + l.gpu : null, l.steps ? `${big(l.steps)} ${UNIT[k]}` : null, l.witness_bytes ? "witness file " + size(l.witness_bytes) : null, l.attempt > 1 ? `attempt ${l.attempt}` : null].filter(Boolean);
   return h("div", null, h("h3", null, h("i", {style:`background:var(${color})`}), `${name} range proof`),
-    h("p", null, l.state === "proved" ? [h("b", null, secs(l.ms)), " total"] : l.state === "failed" ? [h("b", null, "failed"), l.reason ? ` · ${l.reason}` : ""] : l.state === "none" ? (l.reason || "not proved") : "proving"),
+    h("p", null, l.state === "proved" ? [h("b", null, secs(l.ms)), " " + TOTAL[k]] : l.state === "failed" ? [h("b", null, "failed"), l.reason ? ` · ${l.reason}` : ""] : l.state === "none" ? (l.reason || "not proved") : "proving"),
     l.state === "proved" ? workLine(k, l, d) : null,
     l.state === "proved" ? h("p", null, l1.concat(rest.flatMap(x => [" · ", x]))) : null,
     l.state === "proved" && chk ? h("p", null, chk) : null);

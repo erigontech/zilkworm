@@ -181,12 +181,14 @@ def health(d, node_head, now):
     if loop.get("behind") or age > 300:
         return dict(kind="warning", label="Falling behind", why=loop.get("behindReason") or "last settlement %d s ago" % age)
     items = (d.get("incidents") or {}).get("items") or []
-    fails = {(i.get("first"), i.get("last")) for i in items if i.get("kind") == "failure" and (i.get("open") or now - (i.get("at") or 0) < 3600)}
-    jumps = [i for i in items if i.get("kind") == "jump" and now - (i.get("at") or 0) < 3600]
-    if fails or jumps:
+    recent = [i for i in items if i.get("kind") in ("failure", "jump") and now - (i.get("at") or 0) < 3600]
+    opened = sum(1 for i in items if i.get("kind") == "failure" and i.get("open"))
+    if recent or opened:
         part = lambda n, w: "%d %s%s" % (n, w, "" if n == 1 else "s")
-        why = ", ".join(x for x in (part(len(fails), "failure") if fails else "", part(len(jumps), "jump") if jumps else "") if x)
-        return dict(kind="warning", label="Proving and settling, with gaps", why=why + " in the last hour or still open")
+        why = " · ".join(x for x in (part(len(recent), "incident") + " in the last hour" if recent else "",
+                                     part(opened, "incident") + " open, last 24 h" if opened else "") if x)
+        # the page rewords the hour part with its window's totals
+        return dict(kind="warning", label="Proving and settling, with gaps", why=why, gaps=True, open=opened)
     return dict(kind="good", label="Proving and settling" + where, why="")
 
 
