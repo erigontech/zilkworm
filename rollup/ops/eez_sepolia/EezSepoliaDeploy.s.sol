@@ -30,4 +30,15 @@ contract EezSepoliaDeploy is Script {
         console.log("ROLLUP_CONTRACT=%s", address(r));
         console.log("L2_ROLLUP_ID=%s", rollupId);
     }
+
+    /// Gnosis rollup manager at threshold 2; its two proof systems are added by contracts/script/GnosisEez.s.sol.
+    function gnosisRollup(address eez, bytes32 initialRoot) external {
+        address owner = vm.addr(vm.envUint("PRIVATE_KEY"));
+        vm.startBroadcast(vm.envUint("PRIVATE_KEY"));
+        Rollup r = deployRollup(eez, owner, 2, new address[](0), new bytes32[](0));
+        uint64 rollupId = EEZ(eez).registerRollup(address(r), initialRoot);
+        vm.stopBroadcast();
+        console.log("ROLLUP_CONTRACT=%s", address(r));
+        console.log("ROLLUP_ID=%s", rollupId);
+    }
 }

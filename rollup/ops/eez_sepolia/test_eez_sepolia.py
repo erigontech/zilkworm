@@ -16,7 +16,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent.parent / "live"))
 import ethlite  # noqa: E402
+import ethtx  # noqa: E402
 import fund  # noqa: E402
+import gnosis_eez_poster as gp  # noqa: E402
 import keygen  # noqa: E402
 import poster_guard as pg  # noqa: E402
 import settle_signer as ss  # noqa: E402
@@ -54,6 +56,25 @@ class Ethlite(unittest.TestCase):
         self.assertEqual(ethlite.rlp_decode(ethlite.rlp_encode(x)), x)
         with self.assertRaises(ValueError):
             ethlite.rlp_decode(b"\xc3\x01")
+
+
+class GnosisPoster(unittest.TestCase):
+    def test_decode_submit_and_frame(self):
+        pv = (b"GNV1" + (100).to_bytes(8, "little") + (10).to_bytes(8, "little") + b"\x01" * 32 + b"\x02" * 32 +
+              (20).to_bytes(8, "little") + b"\x03" * 32 + b"\x04" * 32).ljust(256, b"\0")
+        data = ethtx.submit_multi_calldata(pv, [b"z" * 70, b"a" * 33], 1)
+        got_pv, proofs, mask = gp.decode_submit(data)
+        self.assertEqual((got_pv, proofs, mask), (pv, [b"z" * 70, b"a" * 33], 1))
+        fr = gp.frame_range(pv)
+        self.assertEqual((fr["chainId"], fr["anchorNumber"], fr["terminalNumber"]), (100, 10, 20))
+        self.assertEqual(fr["terminalStateRoot"], "0x" + "04" * 32)
+        with self.assertRaises(ValueError):
+            gp.decode_submit(b"\0" * 4 + data[4:])
+
+    def test_root_is_abi_encoded_triple(self):
+        h, s = "0x" + "11" * 32, "0x" + "22" * 32
+        want = ethlite.keccak256((7).to_bytes(32, "big") + bytes.fromhex("11" * 32) + bytes.fromhex("22" * 32))
+        self.assertEqual(gp.root(7, h, s), "0x" + want.hex())
 
 
 class Keygen(unittest.TestCase):

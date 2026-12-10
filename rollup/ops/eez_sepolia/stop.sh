@@ -14,4 +14,4 @@ stopg() {
   else echo "$1: not running"; fi
   rm -f "$2"
 }
-for n in composer forwarder server tunnel maint; do stopg "$n" "$RUN/$n.pid"; done
+for n in poster composer forwarder server tunnel maint; do stopg "$n" "$RUN/$n.pid"; done

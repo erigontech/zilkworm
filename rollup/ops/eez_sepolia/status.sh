@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Read-only: process state, EEZ key balance, spend cap and total spent, last events.
 . "$(dirname "${BASH_SOURCE[0]}")/common.sh"
-for n in tunnel server forwarder composer maint; do
+for n in tunnel server forwarder composer maint poster; do
   printf '%-10s %s\n' "$n" "$(alive "$RUN/$n.pid" && echo "alive pid $(cat "$RUN/$n.pid")" || echo DOWN)"
 done
 printf '%-10s %s\n' paused "$([ -e "$PAUSE_FILE" ] && echo yes || echo no)"
