@@ -232,3 +232,30 @@ Guest program e7b2144b (ZisK) and ea808cc9 (Airbender), Airbender batches joined
 | Airbender guest program | Rollup guest program `ea808cc964e25d65bd8fa76df8068844c953845ea143a862d14032d977e0056d` (.bin sha256); programVK above is its joined range key (`aggregated-key`); its single range key is `0x0b6ee826bec5a4d6d6bf47fbbbb52389f9a4c7943f99bc5e73d46751100b6708` |
 | First ranges | 49703371..49703490, 12 consecutive ranges 2 of 2, first in tx [`0xc9594ad52a31703ef662d1a77ddd40dbb416c6316f10cba0b0a05f5dfd9fd0f9`](https://sepolia.etherscan.io/tx/0xc9594ad52a31703ef662d1a77ddd40dbb416c6316f10cba0b0a05f5dfd9fd0f9) (block 12303683), 4,625,304 gas each |
 | Explorer source verification | Not submitted |
+
+## 20261210T141050Z sepolia (11155111) EEZ rollup, 2 of 2
+
+Timeless blob batches of an EEZ rollup proved by ZisK and Airbender (`docs/eez/sepolia.md`). Deployed by `rollup/ops/eez_sepolia/deploy.sh` through the poster guard at 0.05 gwei, from a key used only for this rollup. No ECDSA proof system, no mock.
+
+| Step | Contract | Tx | Block | Gas |
+|---|---|---|---|---|
+| Funding, 0.2 ETH from the posting wallet | [`0x8c6fbd03b96cd7e3bd5028c6f465175e53baa099`](https://sepolia.etherscan.io/address/0x8c6fbd03b96cd7e3bd5028c6f465175e53baa099) | [`0x2fe45ae8a27122076eb26b2d7a571c4a1318a11c350c143d0c57c46b25a7a199`](https://sepolia.etherscan.io/tx/0x2fe45ae8a27122076eb26b2d7a571c4a1318a11c350c143d0c57c46b25a7a199) | 12309392 | 204,600 |
+| EEZ registry | [`0x9598d57a9240247fa6f7da9ea9497c92a11053ed`](https://sepolia.etherscan.io/address/0x9598d57a9240247fa6f7da9ea9497c92a11053ed) | [`0xd325928c91da9ad6a038c443e42c318289152e98137ff2748536fb26fc795d64`](https://sepolia.etherscan.io/tx/0xd325928c91da9ad6a038c443e42c318289152e98137ff2748536fb26fc795d64) | 12309420 | 37,257,638 |
+| ZilkwormProofSystem (ZisK) | [`0x053da74882d32a207f1d35ca7021aee6a05be7a5`](https://sepolia.etherscan.io/address/0x053da74882d32a207f1d35ca7021aee6a05be7a5) | [`0xa64d4463735556fb2d038531a8c3e4706fc110b2ddf6a5991a4c7782a3f074fd`](https://sepolia.etherscan.io/tx/0xa64d4463735556fb2d038531a8c3e4706fc110b2ddf6a5991a4c7782a3f074fd) | 12309423 | 1,824,432 |
+| ZilkwormProofSystem (Airbender) | [`0xa37774bc98a454543b07733d076c475348ae7ede`](https://sepolia.etherscan.io/address/0xa37774bc98a454543b07733d076c475348ae7ede) | [`0xf3f46d07d74f19de2265dcc454858e6996cc5eb792f4996aea90bbb6f86c7bee`](https://sepolia.etherscan.io/tx/0xf3f46d07d74f19de2265dcc454858e6996cc5eb792f4996aea90bbb6f86c7bee) | 12309427 | 1,824,432 |
+| Rollup implementation | [`0xc2a263ac70c6a626122c4a7d2a3419aee8ed807b`](https://sepolia.etherscan.io/address/0xc2a263ac70c6a626122c4a7d2a3419aee8ed807b) | [`0x655ca94f6830e3b483bf2bf1900e26a3cee80bb27bdb30436f330f093dcd7ca8`](https://sepolia.etherscan.io/tx/0x655ca94f6830e3b483bf2bf1900e26a3cee80bb27bdb30436f330f093dcd7ca8) | 12309430 | 5,501,251 |
+| Rollup manager (proxy) | [`0x20a0ca3b306af7b88004e02c1ac02645f7cb1525`](https://sepolia.etherscan.io/address/0x20a0ca3b306af7b88004e02c1ac02645f7cb1525) | [`0xbef1f54ade74636a0d8d966770b4f6ec84219652800ff9c4f0faf0589dd1ed25`](https://sepolia.etherscan.io/tx/0xbef1f54ade74636a0d8d966770b4f6ec84219652800ff9c4f0faf0589dd1ed25) | 12309431 | 3,609,389 |
+| registerRollup | [`0x9598d57a9240247fa6f7da9ea9497c92a11053ed`](https://sepolia.etherscan.io/address/0x9598d57a9240247fa6f7da9ea9497c92a11053ed) | [`0x05681aedfe1be9fc30cd033cf91f3d1bd5984196cfcfcd1d00dab02e8d5973e3`](https://sepolia.etherscan.io/tx/0x05681aedfe1be9fc30cd033cf91f3d1bd5984196cfcfcd1d00dab02e8d5973e3) | 12309432 | 473,150 |
+| addProofSystem (ZisK) | [`0x20a0ca3b306af7b88004e02c1ac02645f7cb1525`](https://sepolia.etherscan.io/address/0x20a0ca3b306af7b88004e02c1ac02645f7cb1525) | [`0x71c430fa9286901b128e05e4696b5e3acacfedd8fa05c1e2ca012c228ea7da9d`](https://sepolia.etherscan.io/tx/0x71c430fa9286901b128e05e4696b5e3acacfedd8fa05c1e2ca012c228ea7da9d) | 12309433 | 135,601 |
+| addProofSystem (Airbender) | [`0x20a0ca3b306af7b88004e02c1ac02645f7cb1525`](https://sepolia.etherscan.io/address/0x20a0ca3b306af7b88004e02c1ac02645f7cb1525) | [`0x1f8b2a0d63ad2b469e2bf29867c4763757a22115e83cd1f9c6473f459f899845`](https://sepolia.etherscan.io/tx/0x1f8b2a0d63ad2b469e2bf29867c4763757a22115e83cd1f9c6473f459f899845) | 12309434 | 135,601 |
+| setThreshold(2) | [`0x20a0ca3b306af7b88004e02c1ac02645f7cb1525`](https://sepolia.etherscan.io/address/0x20a0ca3b306af7b88004e02c1ac02645f7cb1525) | [`0x99b909b6048a13620c32503d450d52ce22d85634244d5640ca8e86afd9757295`](https://sepolia.etherscan.io/tx/0x99b909b6048a13620c32503d450d52ce22d85634244d5640ca8e86afd9757295) | 12309435 | 26,111 |
+
+| Item | Value |
+|---|---|
+| Rollup id | 1, threshold 2 |
+| Guest-derived vkey | `0xa1fef9b83c708dc78b414aec15ca4312868a3d6f094c75aa3d37b6196fc848dc` (`eez_input --print-vkey`, this registry, chain 11155111), added to both proof systems |
+| ZisK proof system | programVK `0xb97e71d121d3e1be08686bf1b639792b957949202d2c1b36f9b0c959b9b5ce66`, rootC `0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d`, over `ZiskVerifierAdapter` `0x39f37851f80982f0484f03643afca141b3e1c26f` |
+| Airbender proof system | programVK `0x0b6ee826bec5a4d6d6bf47fbbbb52389f9a4c7943f99bc5e73d46751100b6708` (rollup guest program), rootC `0x11e036fdfd62490ff03b6fc143b288159e74f4211177355d4d517e6d55a12feb` (wrap verifier code hash), over `AirbenderVerifierAdapter` `0xcd4f815894b61e061bd18aa2a0f81e4fea7b7fad` |
+| L2 genesis | state root `0x1b90637345daa215f389594e638fe8e9ff98666f732e117aa9e26693e8c1b718`, block hash `0xf529f91385261a2555c0cf7cc379432ca40a244a113f542bfa1e6c959f1bf312`, L2 block time 6 s |
+| Composer | eez-rollup0 `4c20a5bb` with `rollup/eez_prover/devnet/patches/0001` to `0007` |
+| Explorer source verification | Not submitted |

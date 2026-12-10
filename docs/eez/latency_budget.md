@@ -1,6 +1,6 @@
 # Latency budget: real proofs against a 12 s L1 slot
 
-Source: Phase 3 results on a local devnet (blob profile, Fulu), guest program `e7b2144b`, Airbender `ea808cc9`. A live batch starts all execution at Finalize, so every stage below sits inside the slot. EEZ on Sepolia is not started.
+Source: Phase 3 results on a local devnet (blob profile, Fulu), guest program `e7b2144b`, Airbender `ea808cc9`. A live batch starts all execution at Finalize, so every stage below sits inside the slot. Sepolia runs timeless blob batches only, with a multi-slot proof window (`sepolia.md`).
 
 ## Stages today
 
@@ -32,7 +32,7 @@ Source: Phase 3 results on a local devnet (blob profile, Fulu), guest program `e
 | A different final wrap for live batches | Replace the Airbender L1 wrap (12.2 to 13.0 s) with a faster final proof | Calldata and verify gas change; not built |
 | More cards | Dedicated cards for EEZ and the Gnosis loop | Cuts queue wait only; fixed cost stays about 11.5 s (ZisK) and 17 s (Airbender) |
 | Longer slots on a devnet | 48 to 120 s slots | Not a public L1 |
-| Timeless blob batches only on Sepolia | Multi-slot proof window (option A in `SEPOLIA_PLAN.md`) | Needs patches to the pinned EEZ code; owner decision |
+| Timeless blob batches only on Sepolia | Multi-slot proof window (composer patch 0003) | Built and running (`sepolia.md`); live batches stay on the devnet |
 
 ## Measured non-empty batch
 

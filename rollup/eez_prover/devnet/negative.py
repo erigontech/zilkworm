@@ -49,6 +49,7 @@ def main():
     fz = bytearray(zk); fz[len(fz) // 3] ^= 1
     n = int(tx["blockNumber"], 16); live = u(cd[4:], u(cd[4:], 0) + 320) == 2**64 - 1
     vh = tx["blobVersionedHashes"]; ovh = other["blobVersionedHashes"]
+    if ovh == vh: ovh = [vh[0][:-2] + "%02x" % (int(vh[0][-2:], 16) ^ 1)]  # empty batches share a blob
     cases = [("both proofs, as posted", cd, 0, vh),
              ("Airbender proof only", build(cd, [APS], [ab]), 0, vh),
              ("ZisK proof only", build(cd, [ZPS], [zk]), 0, vh),

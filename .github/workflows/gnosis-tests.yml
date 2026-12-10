@@ -199,6 +199,10 @@ jobs:
         working-directory: rollup/ops
         run: python3 -m unittest -v test_ops
 
+      - name: EEZ Sepolia ops scripts
+        working-directory: rollup/ops/eez_sepolia
+        run: python3 -m unittest -v test_eez_sepolia
+
       - name: Image supervisor
         working-directory: docker/z6m
         run: python3 -m unittest -v test_supervisor

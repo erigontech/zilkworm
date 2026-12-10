@@ -55,6 +55,10 @@ One ELF proves Gnosis ranges and EEZ batches; a Gnosis range input gives the sam
 | EEZ integration | `EEZ_CP=<core-protocol checkout at f1535a3d> OZ_DIR=<openzeppelin v5.6.1> IT_DIR=<scratch> contracts/it/run.sh` | 31 of 31 cases pass, including the real ZisK proof of window 211-216 and the blob and live batches |
 | Anvil demo | `contracts/script/anvil_zilkworm_ps.sh` | `verify()` via cast on a local anvil with the mock verifier |
 
+## Sepolia
+
+Timeless blob batches on Sepolia: `sepolia.md` (processes, limits, steps, rehearsal on a local devnet).
+
 ## Devnet
 
 The devnet tooling is in `rollup/eez_prover/devnet/`: the composer patches (base eez-rollup0 `4c20a5bb`), the `main.star` and ethereum-package patches, the in-order bundle forwarder, the args template, the run scripts and `RUNBOOK.md`. Machine paths, hosts and keys come from one env file (`env.example`).
