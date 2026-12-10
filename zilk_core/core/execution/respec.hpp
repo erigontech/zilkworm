@@ -1099,6 +1099,7 @@ class RespecRun {
             for (size_t k = 0; k < fill_.size(); ++k) {
                 if (cancel != nullptr && (k & 7u) == 0 && cancel->load(std::memory_order_relaxed)) break;
                 const FillEntry& e = fill_[k];
+                if (fill_probe_for_test) fill_probe_for_test(e.tx);
                 if (late_sweep_) {
                     map3_.add_lk(e.tx, *e.cap, e.conflict);
                 } else {
@@ -1110,6 +1111,8 @@ class RespecRun {
         fill_ready_.store(true, std::memory_order_release);
     }
 
+    //! Test only: called per entry map3_fill adds (after the cancel's mark), to count what it filled.
+    std::function<void(uint32_t)> fill_probe_for_test;
     bool map3_async() const noexcept { return map3_async_; }  //!< --map3-async: the fill is the pool's job
     bool late_sweep() const noexcept { return late_sweep_; }  //!< --respec-late-sweep: the sweep kept going beside the pass
     //! The late sweep's own figures (--respec-late-sweep): first captures it predicted and queued after the plan, and

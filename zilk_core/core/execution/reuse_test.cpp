@@ -3257,9 +3257,9 @@ TEST_CASE("Respec: --map3-async fills the third round's map as the sweep does", 
 
 TEST_CASE("Respec: a cancelled --map3-async fill adds nothing and still says it is ready",
           "[execution][respec][round3]") {
-    // The map3 test's block: filled to the end, the third round's first asking predicts; a fill cancelled at
-    // its first mark adds none of it, and fill_ready still lets the rounds run -- nothing waits for a fill
-    // that will not come (the third round then has no prediction to use, never a wrong one).
+    // The map3 test's block: the fill that runs to the end adds every entry the sweep left it; one cancelled
+    // before it starts adds none -- the 8-entry marks stop it instead of letting stop_respec's join finish it --
+    // and fill_ready still lets the rounds run (the work below would wait for ever otherwise).
     const Scenario sc = round3_scenario();
     const MemBackend backend{sc.parent};
     const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
@@ -3268,29 +3268,24 @@ TEST_CASE("Respec: a cancelled --map3-async fill adds nothing and still says it 
     REQUIRE(ran_every_transaction(plain.err));
     const Block block = make_block(sc, seal_of(plain.receipts));
     const Captures caps = speculate(backend, sc, block, *rules);
-    const auto drive = [&](bool async, bool cancelled) {
+    const auto drive = [&](bool cancelled) {
         const auto table = table_of(caps, Mode::kApply);
-        silkworm::RespecRun run{*table, block, /*round3=*/true, /*late=*/false, async};
+        silkworm::RespecRun run{*table, block, /*round3=*/true, /*late=*/false, /*map3_async=*/true};
         run.plan();
+        std::vector<uint32_t> filled;
+        run.fill_probe_for_test = [&](uint32_t tx) { filled.push_back(tx); };
         const std::atomic<bool> cancel{cancelled};
-        if (async) run.map3_fill(&cancel);  // in, or cancelled before its first entry: nothing waits for it either way
+        run.map3_fill(&cancel);
         const std::atomic<bool> work_cancel{false};
         RespecWorker worker{block, silkworm::kMainnetConfig, backend, run.map(), {}};
-        run.work(worker, work_cancel);  // the second round, to its end
-        RespecWorker worker3{block, silkworm::kMainnetConfig, backend, run.map3(), {}};
-        run.work3(worker3, work_cancel);  // the third round's first asking
-        const std::pair<uint32_t, uint32_t> out{run.r3_predicted(), run.r3_clean()};
+        run.work(worker, work_cancel);  // its supersedes wait for the fill: readiness is what lets them run
         run.finish();
-        return out;
+        return filled;
     };
-    const auto sync = drive(false, false);
-    const auto full = drive(true, false);
-    const auto none = drive(true, true);
-    INFO("sync " << sync.first << "/" << sync.second << " full " << full.first << "/" << full.second << " none "
-         << none.first << "/" << none.second);
-    CHECK(full == sync);     // the fill says what the sweep's own map says
-    CHECK(none.first == 0);  // cancelled: no third-round prediction at all
-    CHECK(full != none);
+    const auto full = drive(false);
+    const auto none = drive(true);
+    REQUIRE(!full.empty());  // the block's transactions are the sweep's fill
+    CHECK(none.empty());     // cancelled at the first mark: none added
 }
 
 TEST_CASE("Respec: --fed-defer says what the pass did before the third round asks", "[execution][respec][round3]") {
