@@ -194,5 +194,36 @@ class EezSources(unittest.TestCase):
         self.assertEqual((out["text"], out["links"]), ("Sources not available.", []))
 
 
+class RunForwarding(unittest.TestCase):
+    def setUp(self):
+        import io
+        import sys
+        sys.path.insert(0, HERE)
+        import eez_view
+        self.ev, self.urls = eez_view, []
+
+        class Opener:
+            def open(o, url, timeout=None):
+                self.urls.append(url)
+                return io.BytesIO(json.dumps({"url": url}).encode())
+        self.real, eez_view.NO_PROXY = eez_view.NO_PROXY, Opener()
+        self.addCleanup(setattr, eez_view, "NO_PROXY", self.real)
+        self.v = eez_view.View(dict(view_opts=dict(tracker="http://t/")), None, None)
+
+    def test_valid_run_is_forwarded_and_cached_per_run(self):
+        body = lambda q: json.loads(self.v.get("/api/eez", q)[0])  # noqa: E731
+        self.assertEqual(body({"run": "2026-12-09 run 3"})["url"], "http://t/api/eez?limit=500&run=2026-12-09+run+3")
+        body({"run": "2026-12-09 run 3"})
+        self.assertEqual(body({"run": "all"})["url"], "http://t/api/eez?limit=500&run=all")
+        self.assertEqual(body({})["url"], "http://t/api/eez?limit=500")
+        self.assertEqual(len(self.urls), 3)
+
+    def test_invalid_run_is_not_forwarded(self):
+        for bad in ("a&b=1", "x" * 41, "../x/", "r\n"):
+            self.v.cache.clear()
+            self.v.get("/api/eez", {"run": bad})
+            self.assertEqual(self.urls[-1], "http://t/api/eez?limit=500")
+
+
 if __name__ == "__main__":
     unittest.main()

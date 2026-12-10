@@ -328,5 +328,85 @@ class History(Base):
         self.assertEqual((m["configured"], m["batches"], m["run"]["batches"], m["totals"]["gas"]["p50"]), (False, [], 0, None))
 
 
+class RangesShape(Base):
+    def rows(self):
+        leg = lambda ms: {"ms": ms, "queue_ms": 9000, "prove_ms": 7000, "wrap_ms": 3000, "proof_bytes": 6752, "gpu": 0,  # noqa: E731
+                          "stages": {"queue": 9000, "prove": 7000, "wrap": 3000, "base": 2000, "recursion": 1000, "compression": 1500, "l1Wrap": 12000}}
+        two = dict(status="accepted", proofs=2, threshold=2, zisk=leg(18000), airbender=leg(29000))
+        old = self.write_hist("old.jsonl", [dict(two, run="r1", l1_tx="0xa1", at=1_000, first=1, last=24, request_ms=20_000, gas_used=3_700_000)])
+        new = self.write_hist("new.jsonl", [
+            dict(two, run="r2", l1_tx="0xb1", l1_block=11, at=5_000, first=1, last=30, request_ms=29_312, gas_used=3_800_000, shape="live inbound"),
+            dict(two, run="r2", l1_tx="0xb2", l1_block=12, at=5_100, first=31, last=60, request_ms=31_000, gas_used=3_900_000),
+            dict(run="r2", l1_tx="0xb3", l1_block=13, at=5_200, status="accepted", proofs=1),
+            dict(run="r2", l1_tx="0xb4", l1_block=14, at=5_300, status="reverted", proofs=1, threshold=2, gas_used=57_511),
+            dict(run="r2", at=5_400, status="proved", p="0xp9", first=61, last=90, request_ms=33_000, zisk=leg(19000), airbender=leg(30000)),
+            dict(run="r2", at=5_500, status="proved", p="0xp10", first=91, last=120, request_ms=34_000, zisk=leg(19000))])
+        self.cfg["eez"] = {"history": [old, new], "threshold": 2, "label": "local devnet, L1 chain 7331", "l1_chain_id": 7331}
+        eez.Recorder(self.cfg, connect).step()
+
+    def write_hist(self, name, rows):
+        path = os.path.join(self.td.name, name)
+        with open(path, "w") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in rows))
+        return path
+
+    def model(self, run=None):
+        db = connect(self.path)
+        try:
+            return eez.model(db, self.cfg, {}, now=1_800_010_000, window=run)
+        finally:
+            db.close()
+
+    def test_states_use_the_proofs_words(self):
+        self.rows()
+        m = self.model()
+        by = {i["eez"]["l1_tx"] or i["eez"]["p"]: i for i in m["items"]}
+        self.assertEqual([i["eez"]["l1_tx"] or i["eez"]["p"] for i in m["items"]], ["0xp10", "0xp9", "0xb4", "0xb3", "0xb2", "0xb1"])
+        s = by["0xb1"]
+        self.assertEqual((s["state"], s["first"], s["last"], s["blocks"], s["last_ts"], s["proved_s"], s["settle_s"]), ("settled", 1, 30, 30, None, 29.3, None))
+        self.assertEqual({k: s["settlement"][k] for k in ("chain", "chain_id", "tx", "url", "legs", "threshold", "status", "gas", "at", "state")},
+                         {"chain": "local devnet, L1 chain 7331", "chain_id": 7331, "tx": "0xb1", "url": None, "legs": 2, "threshold": 2,
+                          "status": "confirmed", "gas": 3_800_000, "at": 5_000, "state": "proved"})
+        self.assertEqual((s["zisk"], s["eez"]["zisk"]["wrap_ms"], s["eez"]["shape"], s["eez"]["l1_block"]),
+                         ({"state": "proved", "ms": 18000, "ready_ms": None}, 3000, "live inbound", 11))
+        o = by["0xb3"]
+        self.assertEqual((o["state"], o["settlement"]["legs"], o["settlement"]["threshold"], o["eez"]["signer_only"], o["first"], o["zisk"]),
+                         ("settled", 1, 1, True, None, None))
+        r = by["0xb4"]
+        self.assertEqual((r["state"], r["settlement"]["status"], r["settlement"]["legs"], r["settlement"]["threshold"]), ("reverted", "reverted", 1, 2))
+        self.assertEqual((by["0xp9"]["state"], by["0xp9"]["settlement"], by["0xp10"]["airbender"]), ("not posted", None, None))
+
+    def test_figures_window_and_totals(self):
+        self.rows()
+        m = self.model()
+        self.assertEqual((m["head"], m["proved_through"], m["settled_through"]), (120, 90, 60))
+        self.assertEqual(m["window"], {"selected": "r2", "choices": ["r2", "r1", "all"]})
+        self.assertEqual((m["last_settlement"]["tx"], m["last_settlement"]["legs"], m["last_settlement"]["first"]), ("0xb3", 1, None))
+        self.assertEqual((m["source_label"], m["live"]), ("local devnet, L1 chain 7331", False))
+        s = m["series"]
+        t = s["totals"]
+        self.assertEqual((s["window"], s["bucket_s"], s["since"], len(s["points"])), ("r2", None, 5_000, 2))
+        self.assertEqual(s["points"][0], [1, 30, None, 18000, 29000, 29.3, None, 2, 2, 3_800_000, 10000, 16500, None, None, None])
+        self.assertEqual((t["ranges"], t["two"], t["failed"], t["confirming"], t["gas_p50"], t["blocks"], t["settled_blocks"]),
+                         (6, 2, 1, 0, 3_800_000, 120, 60))
+        self.assertEqual((t["latency"]["proved"]["p50"], t["latency"]["settled"]["n"], t["gpu"]["zisk"]["range_s"], t["blocks_per_range"]), (29.3, 0, 10.0, 30))
+        self.assertEqual(s["coverage"][:2], [[5_000, 30, 30], [5_100, 30, 30]])
+        a = self.model("all")
+        self.assertEqual((a["window"]["selected"], a["series"]["totals"]["ranges"], a["series"]["totals"]["two"], len(a["items"])), ("all", 7, 3, 7))
+        self.assertEqual(self.model("r1")["series"]["totals"]["two"], 1)
+        with self.assertRaises(ValueError):
+            self.model("nope")
+
+    def test_existing_keys_are_unchanged_and_the_json_output_gives_the_same_view(self):
+        self.rows()
+        m = self.model()
+        added = {"items", "series", "head", "proved_through", "settled_through", "last_settlement", "window", "source_label", "live"}
+        base = {k: v for k, v in m.items() if k not in added}
+        again = eez.ranges_view(json.loads(json.dumps(base)), "r2")
+        self.assertEqual({k: again[k] for k in base}, json.loads(json.dumps(base)))
+        self.assertEqual(json.loads(json.dumps({k: m[k] for k in added})), {k: again[k] for k in added})
+        self.assertEqual((base["run"]["two_of_two"], base["all"]["batches"], len(base["batches"])), (2, 7, 7))
+
+
 if __name__ == "__main__":
     unittest.main()

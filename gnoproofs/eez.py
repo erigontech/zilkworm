@@ -306,7 +306,86 @@ def counts(rows):
             "last_at": max((r["at"] for r in rows if r["at"] is not None), default=None)}
 
 
-def model(db, cfg, state, now=None, limit=100):
+PUBLIC_L1 = {1: "Ethereum", 11155111: "Sepolia"}
+LEG_KEYS = ("ms", "queue_ms", "prove_ms", "wrap_ms", "proof_bytes", "gpu", "stages")
+GPU_STAGES = {"zisk": ("prove", "wrap"), "airbender": ("base", "recursion", "compression", "l1Wrap")}
+
+
+def gpu_ms(name, x):
+    """GPU stages of one proof, as ranges.gpu_work_ms counts them; None unless every stage was recorded."""
+    st = (x or {}).get("stages") or {}
+    parts = [st.get(k) for k in GPU_STAGES[name]]
+    return sum(parts) if all(p is not None for p in parts) else None
+
+
+def range_item(b, chain, chain_id, explorer):
+    """One batch in the shape of a ranges.line() item; EEZ-only facts under "eez"."""
+    st, proofs = b.get("status"), b.get("proofs")
+    signer_only = st == "accepted" and (proofs or 0) < 2
+    legs = {}
+    for n in ("zisk", "airbender"):
+        x = b.get(n)
+        legs[n] = {"state": "proved", "ms": x.get("ms"), "ready_ms": None} if x else ({"state": "pending", "ms": None, "ready_ms": None} if st is None else None)
+    sett = None
+    if st in ("accepted", "reverted"):
+        tx = b.get("l1_tx")
+        sett = {"chain": chain, "chain_id": chain_id, "tx": tx, "url": explorer.replace("<hash>", tx) if explorer and tx else None,
+                "legs": 1 if signer_only else proofs, "threshold": 1 if signer_only else b.get("threshold"),
+                "status": "confirmed" if st == "accepted" else "reverted", "gas": b.get("gas_used"), "at": b.get("at"),
+                "state": "proved" if st == "accepted" else "failed"}
+    state = {"accepted": "settled", "reverted": "reverted", "proved": "not posted"}.get(st, "proving")
+    rq = b.get("request_ms")
+    ex = {k: b.get(k) for k in ("key", "run", "shape", "status", "l1_block", "l1_tx", "txs", "request_ms", "input_bytes", "emu_steps", "p", "entries",
+                                 "out_groups", "in_deliveries", "calldata_bytes", "gas_used", "proofs", "threshold", "proof_systems", "two_of_two")}
+    ex.update(signer_only=signer_only, **{n: {k: (b.get(n) or {}).get(k) for k in LEG_KEYS} if b.get(n) else None for n in ("zisk", "airbender")})
+    return {"first": b.get("first"), "last": b.get("last"), "blocks": b.get("blocks"), "last_ts": None, "zisk": legs["zisk"], "airbender": legs["airbender"],
+            "note": None, "settlement": sett, "state": state, "proved_s": round(rq / 1000, 1) if rq is not None else None, "settle_s": None, "eez": ex}
+
+
+def ranges_view(out, run=None):
+    """Adds the /api/ranges keys (items, series, heads, last settlement) for one run or "all"; existing keys stay as they are."""
+    labels = [r["label"] for r in out.get("runs") or []]
+    run = run if run is not None else (out.get("run") or {}).get("label")
+    if run is not None and run != "all" and run not in labels:
+        raise ValueError(run)
+    dv = out.get("devnet") or {}
+    cid = dv.get("l1_chain_id")
+    chain = PUBLIC_L1.get(cid) or dv.get("label")
+    rows = [b for b in out.get("batches") or [] if run == "all" or b.get("run") == run]
+    items = [range_item(b, chain, cid, dv.get("explorer_tx")) for b in rows]
+    two = lambda i: bool(i["eez"]["two_of_two"])  # noqa: E731
+    span = [i for i in items if i["last"] is not None]
+    top = lambda xs: max((i["last"] for i in xs), default=None)  # noqa: E731
+    done = [i for i in items if i["state"] == "settled"]
+    last = max(done, key=lambda i: i["settlement"]["at"] or 0, default=None)
+    ls = dict({k: last["settlement"][k] for k in ("chain", "chain_id", "tx", "url", "legs", "threshold", "status", "at", "gas")},
+              first=last["first"], last=last["last"]) if last else None
+    pts = []
+    for i in sorted((i for i in items if two(i)), key=lambda i: i["settlement"]["at"] or 0):
+        e, s = i["eez"], i["settlement"]
+        pts.append([i["first"], i["last"], None, (e["zisk"] or {}).get("ms"), (e["airbender"] or {}).get("ms"), i["proved_s"], None, s["legs"],
+                    s["threshold"], s["gas"], gpu_ms("zisk", e["zisk"]), gpu_ms("airbender", e["airbender"]), None, None, None])
+    tot = {"ranges": len(items), "two": len(pts), "failed": sum(i["state"] == "reverted" for i in items), "confirming": 0,
+           "gas_p50": ranges.pctl([p[9] for p in pts if p[9]], .5), "blocks": sum(i["blocks"] or 0 for i in span),
+           "settled_blocks": sum(i["blocks"] or 0 for i in span if i["state"] == "settled"),
+           "latency": {"settled": ranges.spread([]), "proved": ranges.spread([p[5] for p in pts if p[5] is not None])},
+           "gpu": {n: {"n": len(w), "range_s": ranges.pctl(w, .5), "per_mgas": None}
+                   for k, n in ((10, "zisk"), (11, "airbender")) for w in [[p[k] / 1000 for p in pts if p[k]]]},
+           "ranges_per_day": None, "blocks_per_range": ranges.pctl([p[1] - p[0] + 1 for p in pts if p[0] is not None], .5)}
+    cov = sorted(([b.get("at"), b.get("blocks"), b.get("blocks") if b.get("status") == "accepted" else 0] for b in rows if b.get("last") is not None),
+                 key=lambda c: c[0] or 0)
+    out.update(items=items, head=top(span), proved_through=top([i for i in span if (i["zisk"] or {}).get("state") == (i["airbender"] or {}).get("state") == "proved"
+                                                                  or (i["eez"]["proofs"] or 0) >= 2]),
+               settled_through=top([i for i in span if two(i)]), last_settlement=ls,
+               series={"window": run, "bucket_s": None, "since": min((b["at"] for b in rows if b.get("at") is not None), default=None),
+                       "points": pts, "totals": tot, "coverage": cov},
+               window={"selected": run, "choices": labels + ["all"]},
+               source_label=dv.get("label") or (f"{chain}, L1 chain {cid}" if cid else None),
+               live=any(i["state"] == "settled" and i["settlement"]["chain_id"] in PUBLIC_L1 for i in items))
+    return out
+
+
+def model(db, cfg, state, now=None, limit=100, window=None):
     """What the EEZ page shows: service and devnet state, proof systems, every recorded batch with its run and shape, per-run and per-shape figures."""
     now = now or time.time()
     c = cfg.get("eez") or {}
@@ -360,4 +439,4 @@ def model(db, cfg, state, now=None, limit=100):
            "batches": rows, "notes": c.get("notes") or []}
     if c.get("status_rows"):
         out["status_rows"] = c["status_rows"]
-    return out
+    return ranges_view(out, window)

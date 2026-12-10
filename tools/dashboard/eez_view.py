@@ -1,11 +1,12 @@
 """EEZ view for node_dashboard.py (--view): what EEZ is, then the tracker's batch records; earlier phases from their JSONL files."""
-import json, os, re, threading, time, urllib.request
+import json, os, re, threading, time, urllib.parse, urllib.request
 
 NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ICON = "M2 11l3-4 3 2 3-5 3 3M2 14h12"
 PAGE = re.compile(r"^/eez/?$")
+RUN = re.compile(r"^[A-Za-z0-9 ._:-]{1,40}$")
 KEEP = ("l1_block", "l1_tx", "window", "blocks", "txs", "status", "reason", "emu_steps", "emu_ms", "calldata_bytes")
 ONCHAIN = ("l1_tx", "l1_block", "window", "blocks", "txs", "proofs", "emu_ms", "finalize_ms", "prove_ms", "wrap_ms", "gas_used")
 
@@ -42,26 +43,31 @@ class View:
     def __init__(self, cfg, feed, status):
         o = cfg.get("view_opts", {})
         self.cfg, self.shadow, self.onchain = cfg, Jsonl(o.get("eez_shadow")), Jsonl(o.get("eez_onchain"))
-        self.tracker, self.cache = (o.get("tracker") or "").rstrip("/"), (0, None, "not configured")
+        self.tracker, self.cache = (o.get("tracker") or "").rstrip("/"), {}
         self.nav = [dict(href="/eez", label="EEZ", icon=ICON)]
 
-    def batches(self, fetch=None):
-        """The tracker's /api/eez, shared by viewers for 3 s: (data, error name)."""
+    def batches(self, run=None):
+        """The tracker's /api/eez for one run, shared by viewers for 3 s: (data, error name)."""
         now = time.time()
         if not self.tracker:
             return None, "not configured"
-        if now - self.cache[0] < 3:
-            return self.cache[1], self.cache[2]
+        run = run if run and RUN.fullmatch(run) else None
+        hit = self.cache.get(run)
+        if hit and now - hit[0] < 3:
+            return hit[1], hit[2]
+        q = "&" + urllib.parse.urlencode({"run": run}) if run else ""
         try:
-            with NO_PROXY.open(self.tracker + "/api/eez?limit=500", timeout=10) as r:
+            with NO_PROXY.open(self.tracker + "/api/eez?limit=500" + q, timeout=10) as r:
                 got = (now, json.load(r), None)
         except Exception as e:
             got = (now, None, type(e).__name__)
-        self.cache = got
+        if len(self.cache) > 32:
+            self.cache.clear()
+        self.cache[run] = got
         return got[1], got[2]
 
-    def page_model(self):
-        d, err = self.batches()
+    def page_model(self, run=None):
+        d, err = self.batches(run)
         m = self.model()
         out = dict(d or {}, source=dict(ok=err is None, error=err), network=self.cfg.get("network"), now=time.time())
         out["earlier"] = dict(shadow={k: m["shadow"][k] for k in ("error", "total", "match", "out_of_scope", "mismatch")},
@@ -104,7 +110,7 @@ class View:
             with open(os.path.join(HERE, "eez_view.html"), "rb") as f:
                 return f.read(), "text/html; charset=utf-8"
         if path == "/api/eez":
-            return json.dumps(self.page_model()).encode(), "application/json"
+            return json.dumps(self.page_model((qs or {}).get("run"))).encode(), "application/json"
         return None
 
 

@@ -679,7 +679,8 @@ class Api:
                 st[r.get("status")] = st.get(r.get("status"), 0) + 1
         db = self.db()
         try:
-            out = eez.model(db, self.cfg, self.rec.state if self.rec else {}, limit=max(1, min(500, int(qs.get("limit", 100)))))
+            out = eez.model(db, self.cfg, self.rec.state if self.rec else {}, limit=max(1, min(500, int(qs.get("limit", 100)))),
+                            window=qs.get("run"))
         finally:
             db.close()
         out["shadow"] = {"error": err, "total": sum(st.values()), "counts": st}

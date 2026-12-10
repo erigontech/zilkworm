@@ -357,7 +357,7 @@ class EezModel(unittest.TestCase):
             v = ev.View(dict(network="gnosis", view_opts=dict(eez_shadow=sh, eez_onchain=oc, tracker="http://127.0.0.1:1")), None, None)
             d = v.page_model()
             self.assertEqual((d["source"]["ok"], d["earlier"]["shadow"]["total"], d["earlier"]["shadow"]["match"], d["earlier"]["single"]["real"]), (False, 2, 1, 1))
-            v.cache = (time.time(), dict(run=dict(batches=14), batches=[dict(l1_block=45)]), None)
+            v.cache[None] = (time.time(), dict(run=dict(batches=14), batches=[dict(l1_block=45)]), None)
             d = v.page_model()
             self.assertEqual((d["source"]["ok"], d["run"]["batches"], d["batches"][0]["l1_block"], d["network"]), (True, 14, 45, "gnosis"))
         self.assertEqual(ev.View(dict(view_opts={}), None, None).page_model()["source"], dict(ok=False, error="not configured"))
