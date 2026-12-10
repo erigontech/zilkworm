@@ -110,7 +110,8 @@ jobs:
           cmake -S . -B build-rollup -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DZILK_ROLLUP_BACKEND=ON \
             -DZILK_ROLLUP_WITNESS_GENERATOR="$PWD/rollup/circuits/build/fold_test_main_cpp/fold_test_main"
           cmake --build build-rollup --target rollup_backend.tests rollup_driver.tests rollup_prove_server.tests \
-            rollup_guest.tests z6m_fake_zisk z6m_fake_guest z6m_rollup z6m_prove_server
+            rollup_guest.tests z6m_fake_zisk z6m_fake_guest z6m_rollup z6m_prove_server \
+            eez_golden eez_statement_test eez_blob_test eez_effects_test
 
       - name: Run
         working-directory: build-rollup
@@ -121,8 +122,12 @@ jobs:
           rollup/prover_service/rollup_prove_server.tests
           rollup/guest/rollup_guest.tests
 
+      - name: EEZ statement, blob and effects tests
+        # eez_golden skips without the provers fixtures; eez_guest_check needs a Z6M_ROLLUP build.
+        run: ctest --test-dir build-rollup -R eez --output-on-failure
+
   contracts:
-    name: Contracts (forge test, both profiles)
+    name: Contracts (forge test, both profiles, EEZ integration)
     if: github.repository == 'erigontech/zilkworm'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -146,6 +151,28 @@ jobs:
         working-directory: contracts
         # Reads out/ZiskVerifier.sol from the default profile build above.
         run: FOUNDRY_PROFILE=airbender forge test
+
+      - name: Fetch the EEZ core protocol and OpenZeppelin
+        env:
+          EEZ_CP_REV: f1535a3d60a249174bf0f3bd73e5b0d0fb10f581
+          OZ_SHA256: 42a8c8e95a6726045ba1b22b260f6645bbba47d25840bfaa4d15854e535341c1
+          OZ_UPGRADEABLE_SHA256: bf016a9f3ff5c6311cec37d8e4c7f8baaaed52f07e380ce950a11e4f72f037c4
+        run: |
+          d="$RUNNER_TEMP/eez"
+          git init -q "$d/core-protocol"
+          git -C "$d/core-protocol" fetch -q --depth 1 https://github.com/eez-association/eez-core-protocol.git "$EEZ_CP_REV"
+          git -C "$d/core-protocol" checkout -q FETCH_HEAD
+          for r in openzeppelin-contracts:$OZ_SHA256 openzeppelin-contracts-upgradeable:$OZ_UPGRADEABLE_SHA256; do
+            name="${r%%:*}"
+            curl --fail --silent --show-error --location --proto '=https' -o "$d/$name.tar.gz" \
+              "https://github.com/OpenZeppelin/$name/archive/refs/tags/v5.6.1.tar.gz"
+            echo "${r#*:}  $d/$name.tar.gz" | sha256sum -c -
+            mkdir -p "$d/oz/$name" && tar -xzf "$d/$name.tar.gz" -C "$d/oz/$name" --strip-components=1
+          done
+
+      - name: Test against the EEZ core protocol
+        working-directory: contracts
+        run: EEZ_CP="$RUNNER_TEMP/eez/core-protocol" OZ_DIR="$RUNNER_TEMP/eez/oz" IT_DIR="$RUNNER_TEMP/eez/it" it/run.sh
 
   python:
     name: Python suites
