@@ -422,6 +422,55 @@ TEST_CASE("warmrefill a record at H and a dump at H never put a stale value in t
     CHECK(got == v1);
 }
 
+TEST_CASE("warmrefill a record ahead of the store (an unwind): used within the bound, values read at the store's head",
+          "[node][warm][cache]") {
+    TempDb tmp{"refill_ahead"};
+    TempDir record_dir;
+    auto db = open_db(tmp);
+    const auto slot_a = word(2), v0 = word(100);
+    AccountRow row{};
+    row.nonce = 1;
+    const auto b1 = make_block(1, addr(1), row, slot_a, v0, evmc::bytes32{});
+    commit_block(*db, b1);
+    {
+        WarmRecorder r{*db, rec_cfg(record_dir.path)};
+        r.start(false);
+        read_slot(*db, addr(1), slot_a, 4);
+        REQUIRE(r.stop().ok);
+    }
+    {  // retag the record as taken 200 blocks past the store head (header head + crc)
+        std::fstream io{record_dir.path / "keys.wrec", std::ios::in | std::ios::out | std::ios::binary};
+        REQUIRE(io.good());
+        uint8_t h[64];
+        io.read(reinterpret_cast<char*>(h), 64);
+        for (int i = 0; i < 8; ++i) h[24 + i] = static_cast<uint8_t>(uint64_t{201} >> (8 * i));
+        const uint32_t c = cache_persist::detail::crc32(h, 36);
+        for (int i = 0; i < 4; ++i) h[36 + i] = static_cast<uint8_t>(c >> (8 * i));
+        io.seekp(0);
+        io.write(reinterpret_cast<const char*>(h), 64);
+    }
+    FlatCache fc{size_t{16} << 20};
+    fc.bind(1, b1.block_hash);
+    SECTION("within: the record's key, the store's value") {
+        WarmRefill refill{*db, fc, refill_cfg(record_dir.path, {})};
+        refill.start(false);
+        CHECK(refill.queue_for_test().size() == 1);
+        CHECK(refill.refill_some(SIZE_MAX) == 1);
+        refill.stop();
+        evmc::bytes32 got{};
+        CHECK(fc.reader().storage(addr(1), slot_a, got) == FlatCache::Hit::kPresent);
+        CHECK(got == v0);
+    }
+    SECTION("beyond: refused, nothing queued") {
+        auto c = refill_cfg(record_dir.path, {});
+        c.record_ahead_max = 199;
+        WarmRefill refill{*db, fc, c};
+        refill.start(false);
+        CHECK(refill.queue_for_test().empty());
+        refill.stop();
+    }
+}
+
 TEST_CASE("warmrefill the tier stop rule reads the cold-load share a tier absorbs, not its size",
           "[node][warm][cache]") {
     // The dump tier's scale: a window of 3M cold reads. 10% absorbed is not low, 0.5% is.

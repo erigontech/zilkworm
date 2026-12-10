@@ -675,7 +675,8 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
                                       .threads = cfg_.warm_record_threads, .halflife_blocks = cfg_.warm_record_halflife,
                                       .snapshot_s = cfg_.warm_record_snapshot_s, .engine_cpu = cfg_.engine_cpu,
                                       .page_rewarm = !cfg_.warm_refill,  // the refill replaces the page rewarm
-                                      .track_writes = cfg_.warm_refill},
+                                      .track_writes = cfg_.warm_refill,
+                                      .record_ahead_max = cfg_.warm_record_ahead_max},
             &busy_, &pool_round_);
         const auto l = warm_rec_->start();
         sys_println(std::string{"{\"warmrec\":\"load\",\"ok\":"} + (l.ok ? "true" : "false") +
@@ -718,7 +719,8 @@ void BlockPipeline::start_warm_refill(const std::filesystem::path& dump_dir, boo
         warm_refill_ = std::make_unique<WarmRefill>(
             db_, flat_cache_,
             WarmRefill::Config{.record_dir = cfg_.warm_record, .dump_dir = dump_dir,
-                              .dump_loaded = dump_loaded, .threads = cfg_.warm_refill_threads,
+                              .dump_loaded = dump_loaded, .record_ahead_max = cfg_.warm_record_ahead_max,
+                              .threads = cfg_.warm_refill_threads,
                               .pressure_pages_per_s = cfg_.warm_refill_pressure,
                               .engine_cpu = cfg_.engine_cpu,
                               .nodes = shared_nodes_.enabled() ? &shared_nodes_ : nullptr,

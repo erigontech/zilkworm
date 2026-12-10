@@ -110,7 +110,7 @@ TEST_CASE("warmrec records backend reads, cache hits too, and ranks by decayed s
     CHECK(r.size() == 6);
 }
 
-TEST_CASE("warmrec snapshot ahead of the head is refused; the dump tags the store's head", "[node][warmrec]") {
+TEST_CASE("warmrec snapshot ahead of the head: used within --warm-record-ahead-max, refused beyond; the dump tags the store's head", "[node][warmrec]") {
     Rig rig{"wr_ahead"};
     TempDir dir;
     {
@@ -129,14 +129,56 @@ TEST_CASE("warmrec snapshot ahead of the head is refused; the dump tags the stor
         CHECK(l.planned == 2);
         r.stop();
     }
-    set_file_head(dir.path / "keys.wrec", rig.db_head() + 1);
-    WarmRecorder r{*rig.db, cfg_at(dir.path)};
-    const auto l = r.start(false);
-    CHECK(!l.ok);
-    CHECK(l.why.find("ahead of store head") != std::string::npos);
-    CHECK(l.planned == 0);
-    CHECK(r.rewarm_some(SIZE_MAX) == 0);
-    CHECK(r.size() == 0);  // nothing seeded from it either
+    const auto f = dir.path / "keys.wrec";
+    const uint64_t h = rig.db_head();
+    const auto saved = dir.path / "keys.saved";
+    std::filesystem::copy_file(f, saved);
+    const auto at_head = [&](uint64_t head) {  // the saved record (a stop rewrites the file), retagged
+        std::filesystem::copy_file(saved, f, std::filesystem::copy_options::overwrite_existing);
+        set_file_head(f, head);
+    };
+    const auto ahead_cfg = [&](uint64_t max) {
+        auto c = cfg_at(dir.path);
+        c.record_ahead_max = max;
+        return c;
+    };
+    SECTION("within the bound: used, keys only") {
+        for (const uint64_t ahead : {uint64_t{1}, kWarmRecordAheadMax}) {
+            at_head(h + ahead);
+            const auto rec = read_warm_record(f, h, SIZE_MAX, kWarmRecordAheadMax);
+            REQUIRE(rec.ok);
+            CHECK(rec.ahead == ahead);
+            CHECK(rec.rows.size() == 2);
+            WarmRecorder r{*rig.db, ahead_cfg(kWarmRecordAheadMax)};
+            const auto l = r.start(false);
+            CHECK(l.ok);
+            CHECK(l.head == h + ahead);
+            CHECK(l.planned == 2);
+            CHECK(r.size() == 2);
+        }
+    }
+    SECTION("beyond the bound, or bound 0: refused") {
+        for (const auto& [ahead, max] : {std::pair<uint64_t, uint64_t>{kWarmRecordAheadMax + 1, kWarmRecordAheadMax},
+                                         {1, 0}}) {
+            at_head(h + ahead);
+            const auto rec = read_warm_record(f, h, SIZE_MAX, max);
+            CHECK(!rec.ok);
+            CHECK(rec.rows.empty());
+            WarmRecorder r{*rig.db, ahead_cfg(max)};
+            const auto l = r.start(false);
+            CHECK(!l.ok);
+            CHECK(l.why.find("ahead of store head") != std::string::npos);
+            CHECK(l.planned == 0);
+            CHECK(r.rewarm_some(SIZE_MAX) == 0);
+            CHECK(r.size() == 0);  // nothing seeded from it either
+        }
+    }
+    SECTION("not ahead: ahead == 0") {
+        at_head(h);
+        const auto rec = read_warm_record(f, h + 5);
+        REQUIRE(rec.ok);
+        CHECK(rec.ahead == 0);
+    }
 }
 
 TEST_CASE("warmrec a missing, truncated or corrupt record starts empty", "[node][warmrec]") {

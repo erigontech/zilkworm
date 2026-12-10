@@ -85,7 +85,8 @@ bool WarmRefill::build_(bool from_memory) {
         rec.rows = cfg_.recorder->ranked(static_cast<size_t>(allow));
         rec.ok = true;
     } else {
-        rec = read_warm_record(cfg_.record_dir / "keys.wrec", meta.head, static_cast<size_t>(allow));
+        rec = read_warm_record(cfg_.record_dir / "keys.wrec", meta.head, static_cast<size_t>(allow),
+                               cfg_.record_ahead_max);
     }
     if (rec.ok) {
         for (const auto& [w, score] : rec.rows) {
@@ -216,7 +217,8 @@ bool WarmRefill::build_(bool from_memory) {
                 ",\"build_cap\":" + std::to_string(allow) +
                 ",\"record\":\"" + dbtrace::json_escape(rec.ok ? std::string{"ok"} : record_why) +
                 (rec.ok && rec.truncated ? " (prefix)" : "") +
-                "\",\"dump_state\":\"" + dbtrace::json_escape(dump_why) +
+                "\",\"record_ahead\":" + std::to_string(rec.ok ? rec.ahead : 0) +
+                ",\"dump_state\":\"" + dbtrace::json_escape(dump_why) +
                 "\",\"node_dump\":\"" + dbtrace::json_escape(node_why) + "\"}");
     return !queue_.empty() || !nodes_.empty();
 }
