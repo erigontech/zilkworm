@@ -4977,7 +4977,9 @@ TEST_CASE("The --log-detail off attribution: the short line carries none of it, 
     CHECK(out.attrib.engine_off_us == 0);
     CHECK(out.race_tx.n == 0);
     CHECK(out.reexec_tx.empty());  // the flag off keeps no re-exec rows
-    CHECK(out.us.ser.reexec_nq_never == 0 && out.us.ser.reexec_nq_skipped == 0 && out.us.ser.reexec_nq_late == 0);
+    CHECK(out.us.ser.reexec_nq_never == 0);
+    CHECK(out.us.ser.reexec_nq_skipped == 0);
+    CHECK(out.us.ser.reexec_nq_late == 0);
     CHECK(out.coldmiss.acc.n == 0);
     CHECK(out.coldmiss.slot.n == 0);
     CHECK(out.coldmiss.code.n == 0);
