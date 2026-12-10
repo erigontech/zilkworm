@@ -89,6 +89,10 @@ body.stale .content{opacity:.55}
 .intro h2{font-size:14.5px;font-weight:650;margin:0 0 3px}
 .intro p{margin:0 0 9px;font-size:13.5px;line-height:1.5;max-width:68ch}
 .intro ul{margin:0 0 9px;padding-left:18px;font-size:13.5px;line-height:1.5;max-width:68ch}
+details.def{margin:2px 0 6px;font-size:13.5px;max-width:68ch}
+details.def summary{cursor:pointer;font-weight:600;color:var(--ink2);width:max-content;max-width:100%}
+details.def h3{font-size:13.5px;font-weight:650;margin:10px 0 2px}
+details.def p{margin:0 0 6px}
 .intro code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;background:var(--shade);border-radius:4px;padding:0 4px}
 .live{grid-column:1/-1;border-top:1px solid var(--grid);padding-top:10px;margin-top:4px}
 .live table td.note{white-space:normal;min-width:24ch}
@@ -179,13 +183,25 @@ details.more li{margin:2px 0}
   <section class="card intro">
     <div>
       <h2>What EEZ is</h2>
-      <p>EEZ is a registry and execution contract on L1 for synchronous rollups, whose calls to each other and to L1 complete inside one L1 block. A rollup posts each batch of its L2 blocks to it with one proof per proof system it registered. EEZ rebuilds one 32-byte hash <code>P</code> of the batch, calls <code>verify(proof, P)</code> on every listed proof system and reverts the batch when fewer than the rollup's threshold are listed or one says no. An accepted batch runs or queues its entries, the calls between rollups and L1.</p>
+      <p>EEZ is a protocol for synchronous composability between Ethereum and participating rollups: a call to a contract on another chain returns its result inside the caller's transaction, resolved against execution tables that a composer prepares in advance (EEZ walkthrough, section 1). On L1 the registry contract <code>EEZ</code> takes a rollup's batch in <code>postAndVerifyBatch</code>, verifies it with the proof systems the rollup selects, and then executes or queues the batch's entries.</p>
       <h2>How this prover plugs in</h2>
-      <ul>
-        <li>The guest program that proves Gnosis ranges also takes an <code>EEZ1</code> input and proves <code>P</code> for a batch.</li>
-        <li>The <code>ProveStream</code> service receives each block with its witness from the rollup's composer and answers Finalize with a proof.</li>
-        <li>ZisK and Airbender both prove that one run. Each is a registered proof system and the threshold is 2, so a batch needs both.</li>
-      </ul>
+      <p>The guest program proves, for a window of 1 to 64 L2 blocks, that each block is valid under the rollup's rules and that <code>P</code> is the public input hash of the one batch those blocks imply. ZisK and Airbender each prove the same run of the guest program. The rollup registers both as proof systems at threshold 2, so a batch is accepted only with both proofs.</p>
+      <details class="def"><summary>Definitions: roles, the statement, batch shapes, timing</summary>
+        <h3>Roles</h3>
+        <p><b>Registry.</b> The L1 contract <code>EEZ</code>. It registers each rollup with an ID and a state root and takes batches in <code>postAndVerifyBatch</code>.</p>
+        <p><b>Rollup contract.</b> The rollup's policy contract on L1. It lists the allowed proof systems, one verification key each, and the threshold; <code>checkProofSystemsAndGetVkeys</code> reverts with <code>ThresholdNotMet</code> when a batch lists fewer proof systems than the threshold (multi-prover specification, "Threshold lives on the manager").</p>
+        <p><b>Proof system.</b> A contract with <code>verify(proof, publicInputsHash)</code>. EEZ calls it once per listed proof system; a false result or a revert aborts the whole batch.</p>
+        <p><b>Threshold.</b> The least number of proof systems a batch must list for the rollup. Every listed proof must verify. Here two proof systems are registered and the threshold is 2.</p>
+        <p><b>Composer.</b> The rollup node's component that builds a batch and its execution tables, streams each L2 block with its witness to the <code>ProveStream</code> service, sends one Finalize per proof system and posts the batch with both proofs in one L1 transaction.</p>
+        <h3>The statement</h3>
+        <p>For proof system k, EEZ computes <code>P = keccak256(shared ‖ acc_k)</code>. <code>shared</code> binds the hashes of all entries and static entries, the selected blob versioned hashes, <code>keccak256(callData)</code>, the per-rollup custom data hashes and an optional bound sender; <code>acc_k</code> binds the rollup IDs and verification keys assigned to k (multi-prover specification, "Per-PS publicInputsHash (two-stage)").</p>
+        <p>The guest program reads an <code>EEZ1</code> input and asserts: 1 to 64 blocks, each linked by hash and state root to its predecessor from the anchor block; each block valid under the rules record R; and <code>P</code> equal to the hash of the canonical batch from the anchor to the last block, under the verification key <code>keccak256(domain ‖ L1 chain ID ‖ registry ‖ keccak256(R))</code>. Both proof systems are registered with this key, so one <code>P</code> serves both.</p>
+        <h3>Batch shapes</h3>
+        <p><b>Timeless.</b> The rollup's custom data is empty, so <code>P</code> binds no L1 block. In these runs the batch data is one blob whose versioned hash <code>P</code> binds. The single entry moves the rollup's root from the anchor block to the last block.</p>
+        <p><b>Live.</b> The custom data is the including L1 block's timestamp and parent hash, so the proofs hold in that L1 block only. The last L2 block carries execution groups of type 0x45 transactions: an outbound group is a <code>loadExecutionTable</code> 0x45 transaction followed by one user transaction that calls out of the rollup; an inbound delivery is an <code>executeIncomingCrossChainCall</code> 0x45 transaction. A mixed batch carries both. Each group adds one entry to the root update entry.</p>
+        <h3>Timing</h3>
+        <p>A live batch binds the parent of the L1 block that includes it, so its proofs cannot start before that parent is known, and both must be back before the composer's posting deadline in the same slot. The composer refuses a configuration whose proof time plus submission slack reaches the slot. The measured times below do not fit the public L1's 12 s slot, so the devnet runs used slots of 48 to 120 s.</p>
+      </details>
     </div>
     <div class="flowwrap"><svg class="flow" viewBox="0 0 640 304" role="img" aria-label="The rollup's composer streams blocks to the ProveStream service, the guest program computes P once, ZisK and Airbender each prove it, the composer posts both proofs in one L1 transaction, and the EEZ contract verifies both against a threshold of 2 before it runs the batch's entries">
       <defs><marker id="ah" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0l8 4-8 4z" fill="var(--ink2)"/></marker></defs>

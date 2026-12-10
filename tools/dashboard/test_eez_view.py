@@ -65,6 +65,15 @@ class EezPage(unittest.TestCase):
         self.assertIn('gas ? h("th"', p)
         self.assertIn('"p90 the same"', p)
 
+    def test_explainer_defines_roles_statement_shapes_and_timing(self):
+        p = page()
+        d = p[p.index('<details class="def">'):p.index("</details>")]
+        for want in ("<h3>Roles</h3>", "<b>Registry.</b>", "<b>Rollup contract.</b>", "<b>Proof system.</b>", "<b>Threshold.</b>", "<b>Composer.</b>",
+                     "<h3>The statement</h3>", "P = keccak256(shared ‖ acc_k)", "<h3>Batch shapes</h3>", "<b>Timeless.</b>", "<b>Live.</b>", "0x45",
+                     "<h3>Timing</h3>", '"Threshold lives on the manager"', '"Per-PS publicInputsHash (two-stage)"', "ThresholdNotMet"):
+            self.assertIn(want, d)
+        self.assertLess(p.index('<details class="def">'), p.index('<div class="flowwrap">'))
+
     def test_wording_rules(self):
         p = page()
         self.assertNotRegex(p, r"(?i)\bleaf\b")
