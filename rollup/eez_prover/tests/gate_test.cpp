@@ -29,13 +29,29 @@ TEST(FinalizeGate, MarkersBlock) {
 TEST(FinalizeGate, CadenceWindowAndRelease) {
   FinalizeGate g("", "", 300);
   std::string why;
+  bool fresh = false;
   const auto t0 = steady_clock::now();
-  EXPECT_TRUE(g.reserve(t0, &why));
-  EXPECT_FALSE(g.reserve(t0 + seconds(299), &why));
+  EXPECT_TRUE(g.reserve(t0, "a", &why, &fresh));
+  EXPECT_TRUE(fresh);
+  EXPECT_FALSE(g.reserve(t0 + seconds(299), "b", &why, &fresh));
   EXPECT_FALSE(why.empty());
-  EXPECT_TRUE(g.reserve(t0 + seconds(300), &why));
+  EXPECT_TRUE(g.reserve(t0 + seconds(300), "c", &why, &fresh));
   g.release();  // the failed attempt gives the window back
-  EXPECT_TRUE(g.reserve(t0 + seconds(301), &why));
-  EXPECT_FALSE(g.reserve(t0 + seconds(600), &why));
-  EXPECT_TRUE(g.reserve(t0 + seconds(601), &why));
+  EXPECT_TRUE(g.reserve(t0 + seconds(301), "d", &why, &fresh));
+  EXPECT_FALSE(g.reserve(t0 + seconds(600), "e", &why, &fresh));
+  EXPECT_TRUE(g.reserve(t0 + seconds(601), "f", &why, &fresh));
+}
+
+TEST(FinalizeGate, EveryAttesterOfTheAdmittedWindowPasses) {
+  FinalizeGate g("", "", 300);
+  std::string why;
+  bool fresh = false;
+  const auto t0 = steady_clock::now();
+  EXPECT_TRUE(g.reserve(t0, "1-60:x", &why, &fresh));
+  EXPECT_TRUE(fresh);
+  EXPECT_TRUE(g.reserve(t0 + seconds(5), "1-60:x", &why, &fresh));
+  EXPECT_FALSE(fresh);
+  EXPECT_FALSE(g.reserve(t0 + seconds(6), "61-120:y", &why, &fresh));
+  EXPECT_TRUE(g.reserve(t0 + seconds(300), "61-120:y", &why, &fresh));
+  EXPECT_TRUE(fresh);
 }

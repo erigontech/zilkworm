@@ -601,5 +601,6 @@ TEST_F(Fixture, GateRefusesFinalizeWithNonRetryableCode) {
   EXPECT_EQ(code_of(h->handle(fin_frame(chain, 11, 14, sid))), kFailedPrecondition);
   ::unlink(stop.c_str());
   EXPECT_TRUE(h->handle(fin_frame(chain, 11, 14, sid)).frame.has_proof());
-  EXPECT_EQ(code_of(h->handle(fin_frame(chain, 11, 14, sid))), kFailedPrecondition);
+  EXPECT_TRUE(h->handle(fin_frame(chain, 11, 14, sid)).frame.has_proof());  // the other attester
+  EXPECT_EQ(code_of(h->handle(fin_frame(chain, 11, 13, sid))), kFailedPrecondition);
 }

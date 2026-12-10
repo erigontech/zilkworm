@@ -363,8 +363,9 @@ Reply StreamHandler::on_finalize(const ClientFrame& f) {
   bool reserved = false;
   if (cfg_.gate) {
     std::string why;
-    if (!cfg_.gate->reserve(std::chrono::steady_clock::now(), &why)) return reject(f, kFailedPrecondition, why, true);
-    reserved = true;
+    const std::string window = std::to_string(in.from_block) + "-" + std::to_string(in.to_block) + ":" + fin.terminal_hash();
+    if (!cfg_.gate->reserve(std::chrono::steady_clock::now(), window, &why, &reserved))
+      return reject(f, kFailedPrecondition, why, true);
   }
   FinalizeOutcome out = S.backend->finalize(in);
   if (!out.status.ok()) {
