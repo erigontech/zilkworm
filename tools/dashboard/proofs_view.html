@@ -29,16 +29,7 @@ svg.plot:focus-visible{outline:2px solid var(--focus);outline-offset:2px;border-
 .thead b{font-size:16px;font-weight:600}
 .find{margin-left:auto;display:flex;gap:6px;align-items:center}
 .find input{width:140px}
-.ranges tr.rg>td:first-child{font-weight:600}
-.ranges tbody>tr>td:first-child:not([colspan]){white-space:nowrap}
-.ranges td{white-space:nowrap}
-.ranges tr.detail>td{white-space:normal}
-.ranges tr.lastlive>td{border-bottom-color:var(--line2)}
-.ranges tr.quiet>td{font-weight:400;padding-left:28px;font-size:13px}
 .more{display:flex;justify-content:center;padding:10px 0}
-.mk{display:inline-flex;align-items:center;white-space:nowrap}
-.mk small{color:var(--ink3);font-size:12px;margin-left:5px}
-.dgrid{display:grid;grid-template-columns:minmax(0,max-content) minmax(280px,1fr);gap:12px 24px;white-space:normal}
 .blk{border-collapse:separate;border-spacing:0;font-size:13px;background:var(--surface);border:1px solid var(--line);border-radius:8px;overflow:hidden}
 table.data .blk th{position:static;font-size:12.5px;padding:5px 10px}
 table.data .blk td{height:auto;padding:4px 10px;background:none;white-space:nowrap}
@@ -52,11 +43,6 @@ table.data .blk td{height:auto;padding:4px 10px;background:none;white-space:nowr
 .blk td.pf div{color:var(--ink2)}
 .blk td.pf div.who{color:var(--ink)}
 .blk td.dash{color:var(--ink3);border-left:1px solid var(--line)}
-.facts{display:grid;gap:10px;align-content:start;font-size:13px}
-.facts h3{font-size:13px;margin-bottom:2px;display:flex;align-items:center;gap:7px}
-.facts p{color:var(--ink2);line-height:1.5;overflow-wrap:anywhere}
-.facts p b{color:var(--ink);font-weight:600}
-.facts .tx{font-size:11.5px}
 details.pan .body{display:grid;gap:12px}
 details.pan .body>*{min-width:0}
 details.pan h3{font-size:13px;margin-bottom:3px}
@@ -76,15 +62,10 @@ span.ok{color:var(--ok);font-weight:600}span.no{color:var(--bad);font-weight:600
 .inc .what{color:var(--ink);white-space:nowrap}
 .inc .why{min-width:0;flex:1 1 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--ink2)}
 .inc .open{color:var(--ink3)}
-@media (max-width:1099px){ .dgrid{grid-template-columns:minmax(0,1fr)} }
 @media (max-width:759px){
   .find input{width:110px}
-  table.data.ranges td,table.data.ranges th{padding-left:6px;padding-right:6px;font-size:13px}
-  table.data.ranges td.pr,table.data.ranges td.st,.ranges .mk{white-space:normal}
-  table.data.ranges tr.rg>td:first-child::before{margin-right:6px}
   /* phone: scroll as a last resort, so no sticky header */
   #ranges.tablewrap{overflow-x:auto}
-  table.data.ranges th{position:static}
   .inc li{flex-wrap:wrap} .inc .why{flex-basis:100%}
   .blk td.pf,.blk td.pf .who{white-space:normal}
   details.pan dl{grid-template-columns:minmax(0,1fr)}
@@ -159,22 +140,18 @@ const GLYPH = {
 };
 function glyph(kind){ const e = s("svg", {viewBox:"0 0 16 16", "aria-hidden":"true"}); e.innerHTML = GLYPH[kind] || GLYPH.idle; return e; }
 // quiet state mark: a small dot and a word; failed is plain text
-const DOT = {good:"dot ok", pending:"dot idle", idle:"dot", critical:null};
-const g = (kind, text, extra, title) => h("span", {class:"mk", title}, DOT[kind] ? h("i", {class:DOT[kind]}) : null, text, extra ? h("small", null, extra) : null);
-const dash = () => h("span", {class:"muted"}, "–");
+const g = UI.rt.mk;
+const dash = UI.rt.dash;
 
-function dur(sec){ if (sec == null) return "–"; if (sec < 59.5) return fmt(sec, sec < 9.95 ? 1 : 0) + " s";
-  const t = Math.round(sec), m = Math.floor(t/60), r = t%60; return m < 60 ? `${m} m ${String(r).padStart(2, "0")} s` : `${Math.floor(m/60)} h ${m%60} m`; }
+const dur = UI.rt.dur;
 const secs = ms => ms == null ? "–" : dur(ms/1000);
-function range(a, b){ if (a === b) return int(a); const A = int(a), B = int(b); let i = 0;
-  while (i < A.length && A[i] === B[i]) i++; while (i > 0 && /\d/.test(B[i-1]) && i < B.length && /\d/.test(B[i])) i--;
-  return A + "–" + (A.length === B.length && i > 0 ? B.slice(i) : B); }
+const range = UI.rt.range;
 const tail = (a, b) => String(a).slice(-3) + "–" + String(b).slice(-3);
 const short = x => UI.short(x);
 const size = b => b == null ? null : b >= 1e6 ? fmt(b/1e6, 1) + " MB" : fmt(b/1e3, 1) + " kB";
 const big = n => n == null ? null : n >= 1e9 ? fmt(n/1e9, 2) + " G" : n >= 1e6 ? fmt(n/1e6, 1) + " M" : int(n);
 const clock = t => new Date(t*1000).toISOString().slice(11, 16);
-const stamp = t => new Date(t*1000).toISOString().replace("T", " ").slice(0, 19) + " UTC";
+const stamp = UI.rt.stamp;
 const ext = UI.ext;
 const SYS = {zisk:["ZisK", "--zisk"], airbender:["Airbender", "--air"]};
 const UNIT = {zisk:"ZisK steps", airbender:"Airbender cycles"};
@@ -552,7 +529,7 @@ function incidents(){
 
 // ---------- ranges
 // what each leg proves, for the Proofs hover
-const LEG_WHAT = {zisk:"block proofs folded, SNARK wrap (pairing based)", airbender:"two 5-block batch proofs joined in-proof, hash-based wrap (post-quantum safe)"};
+const LEG_WHAT = UI.rt.LEG_WHAT;
 function legState(l, n, blocks){
   if (!l) return "no record";
   if (l.state === "proved") return l.ready_ms != null ? `proved, ready ${secs(l.ready_ms)} after the last block` : "proved";
@@ -571,9 +548,6 @@ function proofsOf(r){
   if (done) return {kind:"pending", text:"1 of 2", title};
   return {kind:"pending", text:r.blocks ? `${Math.min(...ks.map(k => p[k] ?? 0))} of ${r.blocks} blocks` : "proving", title};
 }
-const TWO_NOTE = "The ZisK range proof and the Airbender range proof, both checked by the settlement contract in one transaction.";
-function proofsCell(r){ const x = proofsOf(r);
-  return x.kind === "good" ? h("td", {class:"pr"}, h("span", {class:"mk"}, h("i", {class:"dot ok"}), UI.note("2 of 2", TWO_NOTE))) : h("td", {class:"pr", title:x.title}, g(x.kind, x.text)); }
 // settlement state only; the proofs have their own column
 function settleOf(r){
   const st = r.settlement || {}, on = st.chain === "local" ? "a local chain" : st.chain;
@@ -584,15 +558,6 @@ function settleOf(r){
   if (r.state === "unsettled") return {kind:"idle", text:"not settled", title:r.note || "a later range settled, or the range prover restarted, before this one was posted"};
   return null;
 }
-function settledCell(r){ const x = settleOf(r); return x ? h("td", {title:x.title}, g(x.kind, x.text, x.extra)) : h("td", {title:"settles after both range proofs"}, dash()); }
-// UTC clock; the date only when not today
-function timeOf(t, now){
-  if (t == null) return null;
-  const iso = new Date(t*1000).toISOString(), today = new Date(now*1000).toISOString().slice(0, 10);
-  const date = iso.slice(0, 10) === today ? "" : new Date(t*1000).toLocaleDateString("en-US", {month:"short", day:"numeric", timeZone:"UTC"}) + ", ";
-  return {text:date + iso.slice(11, 19), title:`${ago(now - t)} · ${stamp(t)}`};
-}
-function timeCell(t){ const x = timeOf(t, D.now); return x ? h("td", {class:"tm", title:x.title}, x.text) : h("td", null, dash()); }
 function rangeRow(r, colspan, fixed){
   if (r.kind === "head"){ const pv = D.proved_through == null ? 0 : Math.max(0, Math.min(D.proved_through, r.last) - r.first + 1);
     return h("tr", {class:"quiet live"}, h("td", {colspan}, range(r.first, r.last), ` · ${int(r.blocks)} block${r.blocks === 1 ? "" : "s"} at the head, not in a range yet` + (pv ? ` · ${int(pv)} already in a block proof` : ""))); }
@@ -600,19 +565,14 @@ function rangeRow(r, colspan, fixed){
   const key = `${r.first}-${r.last}`, st = r.settlement || {}, live = r.state === "proving" || r.state === "settling";
   const isOpen = fixed || open.has(key);
   const tr = h("tr", {class:(fixed ? "" : "rg") + (isOpen ? " open" : "") + (live ? " live" : ""), tabindex:fixed ? null : "0", "aria-expanded":fixed ? null : String(isOpen), "data-key":key},
-    h("td", null, range(r.first, r.last)), timeCell(r.last_ts),
-    proofsCell(r),
-    h("td", {class:"num lowpri"}, r.proved_s != null ? dur(r.proved_s) : dash()),
-    Object.assign(settledCell(r), {className:"st"}),
-    h("td", {class:"num lowpri"}, r.settle_s != null ? dur(r.settle_s) : dash()),
-    h("td", {class:"lowpri"}, st.tx ? (st.url ? ext(st.url, short(st.tx), "mono") : h("span", {class:"mono", title:st.tx}, short(st.tx))) : dash()));
+    ...UI.rt.cells({label:range(r.first, r.last), t:r.last_ts, now:D.now, proofs:proofsOf(r), ready_s:r.proved_s, settled:settleOf(r), settle_s:r.settle_s, tx:st.tx, url:st.url}));
   if (fixed) return tr;
   const toggle = () => { if (open.has(key)) open.delete(key); else { open.set(key, null); loadDetail(key); } paint(); };
   tr.onclick = e => { if (!e.target.closest("a, button")) toggle(); };
   tr.onkeydown = e => { if (e.key === "Enter" || e.key === " "){ e.preventDefault(); toggle(); } };
   return tr;
 }
-const HEADS = [["Range"], ["Time (UTC)", null, "Time of the range's last block"], ["Proofs", null, "ZisK and Airbender range proofs; hover a cell for what each is"], ["Proofs ready", "num lowpri", "from the range's last block to both range proofs being ready"], ["Settled", null, "settlement state on L1"], ["Settled in", "num lowpri", "from the range's last block to its settlement transaction"], ["Transaction", "lowpri"]];
+const HEADS = UI.rt.HEADS;
 function tableOf(items, hit){
   const body = h("tbody");
   let lastLive = null;
@@ -624,7 +584,7 @@ function tableOf(items, hit){
     else if (!r.kind && open.has(key)) body.append(h("tr", {class:"detail"}, h("td", {colspan:String(HEADS.length)}, detail(open.get(key)))));
   }
   if (lastLive) lastLive.classList.add("lastlive");
-  return h("table", {class:"data ranges"}, h("thead", null, h("tr", null, HEADS.map(c => h("th", {class:c[1], title:c[2]}, c[0])))), body);
+  return h("table", {class:"data ranges"}, UI.rt.head(), body);
 }
 function paint(){
   const items = (D.items || []).concat(older), host = clear($("ranges"));

@@ -274,7 +274,7 @@ class Pages(unittest.TestCase):
         self.assertIn("title:c.reason", page)
         self.assertNotIn('id="twoNote"', page)
         for want in ('["2 of 2", "Both range proofs', "not the guest program (one code base) or which fork is canonical",
-                     "the anchor is chosen by the operator and is not proved", '"failed range"', '["Time (UTC)", null',"function gapNote"):
+                     "the anchor is chosen by the operator and is not proved", '"failed range"', "function gapNote"):
             self.assertIn(want, page)
         self.assertNotIn('["Last block"', page)
         self.assertNotIn("the total is below the work", page)
@@ -283,11 +283,11 @@ class Pages(unittest.TestCase):
 
     def test_ranges_table_is_like_for_like(self):
         page = self.read("proofs_view.html")
-        heads = re.search(r"const HEADS = (\[.*\]);", page).group(1)
+        heads = re.search(r"HEADS: (\[.*\]),\n", self.read("ui.js")).group(1)
         names = re.findall(r'\["([^"]+)"', heads)
         self.assertEqual(names, ["Range", "Time (UTC)", "Proofs", "Proofs ready", "Settled", "Settled in", "Transaction"])
         self.assertIn("r.proved_s", page)
-        cell = page[page.index("function legState"):page.index("function settledCell")]
+        cell = page[page.index("function legState"):page.index("function rangeRow")]
         self.assertNotIn("l.ms", cell)
         self.assertIn('"proved"', cell)
 
@@ -296,7 +296,7 @@ class Pages(unittest.TestCase):
         for v in ("work", "ready"):
             self.assertRegex(page, r'data-v="%s" title="[^"]+"' % v)
         self.assertIn(">Ready after last block<", page)
-        self.assertIn("tbody>tr>td:first-child:not([colspan]){white-space:nowrap}", page)
+        self.assertIn("tbody>tr>td:first-child:not([colspan]){white-space:nowrap}", self.read("ui.css"))
         self.assertIn("const whyLine", page)
 
     def test_settled_chart_marks_open_and_empty_buckets(self):
@@ -324,9 +324,10 @@ class Pages(unittest.TestCase):
 
     def test_eez_page_explains_before_it_lists(self):
         page = self.read("eez_view.html")
+        self.assertLess(page.index('id="tiles"'), page.index('id="batches"'))
+        self.assertLess(page.index('id="batches"'), page.index("Shapes run on the devnet"))
+        self.assertLess(page.index("Shapes run on the devnet"), page.index("What EEZ is"))
         self.assertLess(page.index("What EEZ is"), page.index("How this prover plugs in"))
-        self.assertLess(page.index("How this prover plugs in"), page.index("Shapes run on the devnet"))
-        self.assertLess(page.index("Shapes run on the devnet"), page.index('id="batches"'))
         for want in ("ProveStream", "EEZ1", "guest program", "threshold", "postAndVerifyBatch", "local devnet", "status_rows", "public L1", "GPU 0", "Devnet not running"):
             self.assertIn(want, page)
         self.assertNotIn("card 0", page)

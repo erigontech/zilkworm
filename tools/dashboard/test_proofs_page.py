@@ -17,6 +17,11 @@ def page(name="proofs_view.html"):
         return f.read()
 
 
+def ui_src():
+    with open(os.path.join(HERE, "ui.js")) as f:
+        return f.read()
+
+
 def piece(src, start):
     """One top-level declaration of the page script, from its first line to its closing line."""
     i = src.index("\n" + start) + 1
@@ -71,7 +76,7 @@ def leg(state, **kw):
 
 class ProofsColumn(unittest.TestCase):
     PIECES = ["const SYS", "const LEG_WHAT", "function legState", "function proofsOf"]
-    PRELUDE = 'const secs = ms => (ms / 1000).toFixed(0) + " s";\n'
+    PRELUDE = 'const secs = ms => (ms / 1000).toFixed(0) + " s";\nconst UI = {rt:{LEG_WHAT:%s}};\n' % re.search(r"LEG_WHAT: (\{[^\n]*\}),", ui_src()).group(1)
     ZW = "ZisK: block proofs folded, SNARK wrap (pairing based). "
     AW = "Airbender: two 5-block batch proofs joined in-proof, hash-based wrap (post-quantum safe). "
 
@@ -97,7 +102,7 @@ class ProofsColumn(unittest.TestCase):
 
     def test_one_column_and_detail_kept(self):
         src = page()
-        self.assertIn("proofsCell(r),", src)
+        self.assertIn("UI.rt.cells({label:range(r.first, r.last), t:r.last_ts, now:D.now, proofs:proofsOf(r)", src)
         self.assertNotIn("function legCell", src)
         self.assertIn('legFacts("zisk", d.zisk, d), legFacts("airbender", d.airbender, d)', src)
 
@@ -121,7 +126,7 @@ class SettledColumn(unittest.TestCase):
                           "queued for sepolia", "1 of 2, reverted: leg 2 rejected", "posted, not on chain"])
         src = page()
         self.assertNotIn("`${st.legs} of ${st.threshold}`, st.chain", src)
-        self.assertIn('Object.assign(settledCell(r), {className:"st"})', src)
+        self.assertIn("settled:settleOf(r)", src)
 
 
 class PostQuantum(unittest.TestCase):
@@ -140,9 +145,11 @@ class PostQuantum(unittest.TestCase):
 class TimeColumn(unittest.TestCase):
     def test_utc_clock_and_date_when_not_today(self):
         # NOW is 2027-01-15 08:00:00 UTC
-        out = run_js(page(), ["const stamp", "function timeOf"],
-                     "[timeOf(N - 125, N), timeOf(N - 9 * 3600, N), timeOf(N - 40 * 86400, N), timeOf(null, N)]",
-                     prelude="const ago = s => `${s} s ago`; const N = %d;\n" % NOW)
+        u = ui_src()
+        fn = u[u.index("  timeOf(t, now){"):u.index("\n  },", u.index("  timeOf(t, now){")) + 4]
+        out = run_js(page(), [],
+                     "[rt.timeOf(N - 125, N), rt.timeOf(N - 9 * 3600, N), rt.timeOf(N - 40 * 86400, N), rt.timeOf(null, N)]",
+                     prelude="const ago = s => `${s} s ago`; const N = %d;\n%s\nconst rt = {\n%s\n};\n" % (NOW, re.search(r"const stamp = [^\n]*", u).group(0), fn))
         self.assertEqual(out[0], {"text": "07:57:55", "title": "125 s ago · 2027-01-15 07:57:55 UTC"})
         self.assertEqual(out[1]["text"], "Jan 14, 23:00:00")
         self.assertEqual(out[2]["text"], "Dec 6, 08:00:00")
@@ -157,10 +164,10 @@ class TimeColumn(unittest.TestCase):
 
     def test_time_is_the_second_column(self):
         src = page()
-        heads = re.search(r"const HEADS = (\[.*\]);", src).group(1)
+        heads = re.search(r"HEADS: (\[.*\]),\n", ui_src()).group(1)
         self.assertEqual(re.findall(r'\["([^"]+)"', heads)[:2], ["Range", "Time (UTC)"])
         self.assertNotIn("Block age", src)
-        self.assertIn("range(r.first, r.last)), timeCell(r.last_ts)", src)
+        self.assertIn("t:r.last_ts", src)
 
 
 class OpenIncidents(unittest.TestCase):
@@ -247,7 +254,7 @@ class NearestRank(unittest.TestCase):
         src = page()
         self.assertIn("med = a => nearest(a, 50)", src)
         self.assertIn("`${k}, ${NEAREST}`", src)
-        self.assertEqual(page("eez_view.html").count("by nearest rank"), 10)
+        self.assertEqual(page("eez_view.html").count("by nearest rank"), 2)
         self.assertEqual(len(re.findall(r'class="foot" title="p\d\d, nearest rank', page("index.html"))), 3)
 
 SOURCES = {"repo": {"commit": "acabb58c5d47a835", "commit_url": "https://g/tree/acabb58c5d47a835"},
@@ -328,17 +335,17 @@ class SharedLayer(unittest.TestCase):
 
     def test_quiet_rows_and_low_priority_columns(self):
         src = page()
-        self.assertIn('UI.note("2 of 2", TWO_NOTE)', src)
-        note = re.search(r'const TWO_NOTE = "([^"]+)";', src).group(1)
+        u = ui_src()
+        self.assertIn('note("2 of 2", px.note || rt.TWO_NOTE)', u)
+        note = re.search(r'TWO_NOTE: "([^"]+)"', u).group(1)
         for want in ("ZisK range proof", "Airbender range proof", "settlement contract"):
             self.assertIn(want, note)
-        heads = re.search(r"const HEADS = (\[.*\]);", src).group(1)
+        heads = re.search(r"HEADS: (\[.*\]),\n", u).group(1)
         self.assertEqual(re.findall(r'\["(Proofs ready|Settled in|Transaction)", "([^"]*)"', heads),
                          [("Proofs ready", "num lowpri"), ("Settled in", "num lowpri"), ("Transaction", "lowpri")])
-        out = run_js(src, ["const DOT", "const g ="], '[g("good", "settled"), g("critical", "failed"), g("pending", "confirming")]',
-                     prelude='const STUBDOT = 1;\n')
+        out = run_js(u, ["const DOT", "const mk ="], '[mk("good", "settled"), mk("critical", "failed"), mk("pending", "confirming")]')
         self.assertEqual(out, ["settled", "failed", "confirming"])
-        self.assertIn("DOT = {good:\"dot ok\", pending:\"dot idle\", idle:\"dot\", critical:null}", src)
+        self.assertIn("DOT = {good:\"dot ok\", pending:\"dot idle\", idle:\"dot\", critical:null}", u)
         self.assertIn('h("tr", {class:"quiet gap"}', src)
 
     def test_about_panels_in_order_with_incidents_last(self):

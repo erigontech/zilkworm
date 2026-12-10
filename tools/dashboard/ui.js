@@ -142,10 +142,46 @@ async function sources(){
   catch (e) { return {error:String(e.message || e)}; }
 }
 
+// Range table shared by Proofs and EEZ: same heads, words and cells
+const DOT = {good:"dot ok", pending:"dot idle", idle:"dot", critical:null};
+const mk = (kind, text, extra, title) => h("span", {class:"mk", title}, DOT[kind] ? h("i", {class:DOT[kind]}) : null, text, extra ? h("small", null, extra) : null);
+const dash = () => h("span", {class:"muted"}, "–");
+function dur(sec){ if (sec == null) return "–"; if (sec < 59.5) return fmt(sec, sec < 9.95 ? 1 : 0) + " s";
+  const t = Math.round(sec), m = Math.floor(t/60), r = t%60; return m < 60 ? `${m} m ${String(r).padStart(2, "0")} s` : `${Math.floor(m/60)} h ${m%60} m`; }
+function range(a, b){ if (a === b) return int(a); const A = int(a), B = int(b); let i = 0;
+  while (i < A.length && A[i] === B[i]) i++; while (i > 0 && /\d/.test(B[i-1]) && i < B.length && /\d/.test(B[i])) i--;
+  return A + "–" + (A.length === B.length && i > 0 ? B.slice(i) : B); }
+const stamp = t => new Date(t*1000).toISOString().replace("T", " ").slice(0, 19) + " UTC";
+const rt = {
+  mk, dash, dur, stamp, range,
+  LEG_WHAT: {zisk:"block proofs folded, SNARK wrap (pairing based)", airbender:"two 5-block batch proofs joined in-proof, hash-based wrap (post-quantum safe)"},
+  TWO_NOTE: "The ZisK range proof and the Airbender range proof, both checked by the settlement contract in one transaction.",
+  HEADS: [["Range"], ["Time (UTC)", null, "Time of the range's last block"], ["Proofs", null, "ZisK and Airbender range proofs; hover a cell for what each is"], ["Proofs ready", "num lowpri", "from the range's last block to both range proofs being ready"], ["Settled", null, "settlement state on L1"], ["Settled in", "num lowpri", "from the range's last block to its settlement transaction"], ["Transaction", "lowpri"]],
+  // UTC clock; the date only when not today
+  timeOf(t, now){
+    if (t == null) return null;
+    const iso = new Date(t*1000).toISOString(), today = new Date(now*1000).toISOString().slice(0, 10);
+    const date = iso.slice(0, 10) === today ? "" : new Date(t*1000).toLocaleDateString("en-US", {month:"short", day:"numeric", timeZone:"UTC"}) + ", ";
+    return {text:date + iso.slice(11, 19), title:`${ago(now - t)} · ${stamp(t)}`};
+  },
+  // the seven cells of one row; proofs and settled are {kind, text, extra, title} or null
+  cells(o){
+    const tm = rt.timeOf(o.t, o.now), px = o.proofs, sx = o.settled;
+    return [h("td", null, o.label), tm ? h("td", {class:"tm", title:tm.title}, tm.text) : h("td", null, dash()),
+      px.kind === "good" ? h("td", {class:"pr"}, h("span", {class:"mk"}, h("i", {class:"dot ok"}), note("2 of 2", px.note || rt.TWO_NOTE))) : h("td", {class:"pr", title:px.title}, mk(px.kind, px.text)),
+      h("td", {class:"num lowpri", title:o.readyTitle}, o.ready_s != null ? dur(o.ready_s) : dash()),
+      sx ? h("td", {class:"st", title:sx.title}, mk(sx.kind, sx.text, sx.extra)) : h("td", {class:"st", title:o.unsettledTitle || "settles after both range proofs"}, dash()),
+      h("td", {class:"num lowpri", title:o.settleTitle}, o.settle_s != null ? dur(o.settle_s) : dash()),
+      h("td", {class:"lowpri"}, o.tx ? (o.url ? ext(o.url, short(o.tx), "mono") : h("span", {class:"mono", title:o.tx}, short(o.tx))) : dash())];
+  },
+  // first renames the first column; titles maps a column index to its own hover
+  head: (first, titles) => h("thead", null, h("tr", null, rt.HEADS.map((c, i) => h("th", {class:c[1], title:(titles && titles[i]) || c[2]}, i === 0 && first ? first : c[0]))))
+};
+
 const errors = [];
 addEventListener("error", e => errors.push(String(e.message || e)));
 addEventListener("unhandledrejection", e => errors.push(String((e.reason && e.reason.message) || e.reason)));
 window.UI = {errors, NS, $, h, s, clear, icon, ext, store, shell, current, applyTheme, onTheme: f => themeHooks.push(f), get theme(){ return theme; },
-  updated, int, fmt, ago, short, note, tipShow, tipHide, copyBtn, hash, refs, sources};
+  updated, int, fmt, ago, short, note, tipShow, tipHide, copyBtn, hash, refs, sources, rt};
 shell();
 })();

@@ -24,34 +24,40 @@ class EezPage(unittest.TestCase):
 
     def test_shapes_come_from_the_records_and_say_why_it_is_not_live(self):
         p = page()
-        self.assertLess(p.index("How this prover plugs in"), p.index("Shapes run on the devnet"))
-        self.assertLess(p.index("Shapes run on the devnet"), p.index('id="batches"'))
+        for a, b in (('id="notlive"', 'id="tiles"'), ('id="tiles"', 'id="batches"'), ('id="batches"', 'id="bLegend"'), ('id="bLegend"', 'id="shapes"'),
+                     ('id="shapes"', 'id="psys"'), ('id="psys"', 'id="srcs"'), ('id="srcs"', 'id="expl"'), ('id="expl"', '<div class="flowwrap">')):
+            self.assertLess(p.index(a), p.index(b))
+        self.assertLess(p.index('id="early"'), p.index('id="expl"'))
         self.assertIn("d.status_rows ? d.status_rows.map(", p)
         self.assertIn(": sh;", p)
         self.assertNotIn("statusNote", p)
-        self.assertLess(p.index('id="notlive"'), p.index('class="card intro"'))
         self.assertIn("Every batch on this page ran on a local devnet (L1 chain 7331) that is started for a run and torn down after it. "
                       "EEZ on Sepolia has not started.", p)
         self.assertIn("Slot on the public L1: ${pub} s.", p)
 
-    def test_batch_table_has_run_shape_block_and_time_columns(self):
+    def test_batch_table_has_the_proofs_columns(self):
         p = page()
-        heads = re.findall(r'h\("th", \{[^}]*\}, "([^"]+)"\)', p[p.index("function batches()"):p.index("function earlier()")])
-        self.assertEqual(heads, ["Run", "Shape", "L1 block", "L1 block time (UTC)", "L2 blocks", "Txs", "ZisK proof", "Airbender proof", "Both proofs in",
-                                 "Accepted on L1", "Batch gas", "Transaction"])
+        self.assertIn('UI.rt.head("Batch", HEAD_TITLES)', p)
+        with open(os.path.join(HERE, "ui.js")) as f:
+            u = f.read()
+        heads = re.findall(r'\["([^"]+)"', re.search(r"HEADS: (\[.*\]),\n", u).group(1))
+        self.assertEqual(heads, ["Range", "Time (UTC)", "Proofs", "Proofs ready", "Settled", "Settled in", "Transaction"])
+        with open(os.path.join(HERE, "proofs_view.html")) as f:
+            self.assertIn("UI.rt.head()", f.read())
+        for gone in ('"ZisK proof"', '"Airbender proof"', '"L1 block"', '"Both proofs in"', '"Accepted on L1"', '"Batch gas"', '"Txs"'):
+            self.assertNotIn("h(\"th\"", p[p.index("function batches()"):p.index("function earlier()")])
+            self.assertNotIn("th\", {class:\"num\"}, " + gone, p)
+        self.assertIn("UI.rt.cells({", p)
         self.assertNotIn('"When"', p)
-        self.assertIn('const utc = t => new Date(t*1000).toISOString().replace("T", " ").slice(0, 19);', p)
         self.assertIn('"All runs"', p)
         self.assertIn('aria-label="Figures of every recorded batch"', p)
+        tiles = re.findall(r'<div class="lbl"[^>]*>([^<]+)</div>', p[p.index('id="tiles"'):p.index('</section>', p.index('id="tiles"'))])
+        self.assertEqual(tiles, ["Proved through", "Settled through", "Last settlement", "2 of 2", "Proofs ready", "Gas per settlement"])
 
-    def test_every_column_has_a_definition_and_a_legend(self):
+    def test_every_column_has_a_legend(self):
         p = page()
-        body = p[p.index("function batches()"):p.index("function earlier()")]
-        self.assertEqual(body.count("title:DEF."), 11)
-        for want in ("queue behind the Gnosis range prover included", "the longer of its two Finalize calls, one per proof system",
-                     "every listed proof verified and their number met the threshold", "not the verify call alone"):
+        for want in ("the longer of its two Finalize calls, one per proof system", "Hash of the postAndVerifyBatch transaction", "not posted: proofs made, no transaction"):
             self.assertIn(want, p)
-        self.assertIn('["ZisK, Airbender proof", "From the prover service\'s request to that proof returned', p)
         self.assertIn('<dl class="terms" id="bLegend" aria-label="Column meanings">', p)
         self.assertIn("LEGEND.flatMap(([k, v]) => [h(\"dt\", null, k), h(\"dd\", null, v)])", p)
         self.assertLess(p.index('id="batches"'), p.index('id="bLegend"'))
@@ -72,7 +78,8 @@ class EezPage(unittest.TestCase):
 
     def test_explainer_defines_roles_statement_shapes_and_timing(self):
         p = page()
-        d = p[p.index('<details class="def">'):p.index("</details>")]
+        i = p.index('<details class="def">')
+        d = p[i:p.index("</details>", i)]
         for want in ("<h3>Roles</h3>", "<b>Registry.</b>", "<b>Rollup contract.</b>", "<b>Proof system.</b>", "<b>Threshold.</b>", "<b>Composer.</b>",
                      "<h3>The statement</h3>", "P = keccak256(shared ‖ acc_k)", "<h3>Batch shapes</h3>", "<b>Timeless.</b>", "<b>Live.</b>", "0x45",
                      "<h3>Timing</h3>", '"Threshold lives on the manager"', '"Per-PS publicInputsHash (two-stage)"', "ThresholdNotMet"):
@@ -119,15 +126,14 @@ class EezPage(unittest.TestCase):
         self.assertNotRegex(tiles, r"(?i)revert|not posted|fail")
         head = p[p.index("function state()"):p.index("const t = d.timing")]
         self.assertNotRegex(head, r"(?i)revert|fail")
-        self.assertIn('h("th", {class:"num"}, "Reverted")', p)
-        self.assertIn("(all.reverted ? `; ${int(all.reverted)} reverted` : \"\")", p)
-        self.assertIn('quiet = !(r.status === "accepted" && r.two_of_two)', p)
+        self.assertIn('kind:"plain", text:"failed"', p)
+        self.assertNotIn("quiet", p[p.index("function batchRows("):p.index("function runLine(")])
 
     def test_all_runs_shows_the_newest_run_and_folds_older_ones(self):
         p = page()
         body = p[p.index("function batches()"):p.index("function earlier()")]
         self.assertIn("const fold = runPick === null && runs.length > 1;", body)
-        self.assertIn("if (run.label !== newest) runLine(body, run, every.filter(r => r.run === run.label), anyTx, cols);", body)
+        self.assertIn("if (run.label !== newest) runLine(body, run, every.filter(r => r.run === run.label));", body)
         line = p[p.index("function runLine("):p.index("function batches()")]
         self.assertIn("`${int(run.batches)} batches · ${int(run.two_of_two)} accepted 2 of 2`", line)
         self.assertIn('"aria-expanded":String(on)', line)

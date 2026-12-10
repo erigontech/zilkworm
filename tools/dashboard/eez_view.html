@@ -42,7 +42,8 @@ table.data tbody tr:last-child>td{border-bottom:0}
 table.data tr.plain>td:first-child{padding-left:32px}
 table.data tr.rg>td:first-child,table.data tr.plain>td:first-child{font-weight:600}
 table.data tr.quiet>td,table.data tr.quiet>td .small,table.data tr.quiet>td:first-child{color:var(--ink3);font-weight:400}
-table.data tr.runsum>td{color:var(--ink2)}
+table.data tr.runsum>td{color:var(--ink2);white-space:normal}
+.facts .mono{overflow-wrap:anywhere}
 table.data tr.runsum>td:first-child{color:var(--ink)}
 table.data tr.detail>td{white-space:normal;font-size:13px;color:var(--ink2);line-height:1.6}
 table.data tr.detail b{color:var(--ink);font-weight:600}
@@ -66,6 +67,10 @@ p.hint{margin-top:8px;max-width:100ch;font-size:13px;color:var(--ink2);line-heig
 .refsblock{margin-top:16px;padding-top:14px;border-top:1px solid var(--line)}
 .refsblock h3{font-size:14px;margin-bottom:10px}
 .notice.neutral svg{color:var(--ink2)}
+.panels{grid-template-columns:minmax(0,1fr)}
+.intro{padding:4px 0}
+#batches.tablewrap{overflow:visible}
+@media (max-width:759px){ #batches.tablewrap{overflow-x:auto} }
 details.pan ul{margin:0;padding-left:20px;max-width:100ch;color:var(--ink2)}
 details.pan li{margin:3px 0}
 </style>
@@ -79,7 +84,38 @@ details.pan li{margin:3px 0}
   </div>
   <p class="notice neutral" id="notlive"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 7.2v4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="4.9" r=".9" fill="currentColor"/></svg><span><b>Not live.</b> Every batch on this page ran on a local devnet (L1 chain 7331) that is started for a run and torn down after it. EEZ on Sepolia has not started.</span></p>
   <p class="notice neutral hidden" id="err" role="status"></p>
-  <section class="card intro">
+  <section class="card kpis" aria-label="Figures of every recorded batch" id="tiles" aria-busy="true">
+    <div class="tile"><div class="lbl" title="Highest L2 block of the newest run with both proofs returned">Proved through</div><div class="val" id="tProved"><span class="skel"></span></div><div class="foot" id="tProvedF">&nbsp;</div></div>
+    <div class="tile"><div class="lbl" title="Highest L2 block of the newest run accepted on the devnet L1">Settled through</div><div class="val" id="tSettled"><span class="skel"></span></div><div class="foot" id="tSettledF">&nbsp;</div></div>
+    <div class="tile"><div class="lbl">Last settlement</div><div class="val" id="tLast"><span class="skel"></span></div><div class="foot" id="tLastF">&nbsp;</div></div>
+    <div class="tile"><div class="lbl">2 of 2</div><div class="val" id="tAcc"><span class="skel"></span></div><div class="foot" id="tAccF">&nbsp;</div></div>
+    <div class="tile"><div class="lbl" title="From the composer's Finalize request to both proofs returned">Proofs ready</div><div class="val" id="tReq" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n)."><span class="skel"></span></div><div class="foot" id="tReqF">&nbsp;</div></div>
+    <div class="tile"><div class="lbl" title="Gas used by the whole postAndVerifyBatch transaction">Gas per settlement</div><div class="val" id="tGas" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n)."><span class="skel"></span></div><div class="foot" id="tGasF">&nbsp;</div></div>
+  </section>
+  <section class="card tcard">
+    <div class="cardhead"><h2>Batches</h2><span class="sub" id="bSub"></span></div>
+    <div class="runs" id="runs" role="group" aria-label="Run"></div>
+    <div class="tablewrap" id="batches" aria-busy="true"><div class="empty">Loading batches</div></div>
+    <p class="bfoot" id="bFoot"></p>
+    <dl class="terms" id="bLegend" aria-label="Column meanings"></dl>
+    <p class="hint" id="bHint"></p>
+  </section>
+  <section class="panels" aria-labelledby="refH">
+    <h2 id="refH">Reference</h2>
+  <details class="pan" id="shapes"><summary><span><b>Shapes run on the devnet</b> accepted batches by shape, every run</span></summary><div class="body">
+    <div class="tablewrap" id="status" aria-busy="true"></div>
+    <p class="slot" id="slot"></p>
+    <p class="hint">Negative checks on the same contracts: one proof alone, another batch's proofs, a flipped proof byte, another blob and, for live batches, another L1 parent were each rejected.</p>
+  </div></details>
+  <details class="pan" id="psys"><summary><span><b>Proof systems</b> registered by the rollup, wrap and trust base</span></summary><div class="body">
+    <p class="small" id="psSub"></p>
+    <div class="tablewrap" id="ps"></div>
+    <p class="hint" id="psNote"></p>
+  </div></details>
+  <details class="pan" id="srcs"><summary><span><b>Sources and versions</b> guest program, ZisK, Airbender, contracts</span></summary><div class="body"><div id="sources" aria-busy="true"><p class="small">Loading sources</p></div></div></details>
+  <details class="pan" id="early"><summary><b>Earlier phases and notes</b> before the 2 of 2 runs</summary><div class="body"><ul id="earlier"></ul></div></details>
+  <details class="pan" id="expl"><summary><span><b>What EEZ is</b> how this prover plugs in, definitions, diagram</span></summary><div class="body">
+  <div class="intro">
     <div class="prose">
       <h2>What EEZ is</h2>
       <p>EEZ is a protocol for synchronous composability between Ethereum and participating rollups: a call to a contract on another chain returns its result inside the caller's transaction, resolved against execution tables that a composer prepares in advance (EEZ walkthrough, section 1). On L1 the registry contract <code>EEZ</code> takes a rollup's batch in <code>postAndVerifyBatch</code>, verifies it with the proof systems the rollup selects, and then executes or queues the batch's entries.</p>
@@ -124,43 +160,17 @@ details.pan li{margin:3px 0}
       <rect class="b" x="478" y="244" width="150" height="50" rx="8"/><text x="488" y="264">Entries</text><text class="s" x="488" y="280">run now or queue</text>
       <path class="a" d="M206 269h18" marker-end="url(#ah)"/><path class="a" d="M458 269h18" marker-end="url(#ah)"/>
     </svg></div>
+  </div>
+  </div></details>
   </section>
-  <section class="card kpis" aria-label="Figures of every recorded batch" id="tiles" aria-busy="true">
-    <div class="tile"><div class="lbl">Accepted 2 of 2</div><div class="val" id="tAcc"><span class="skel"></span></div><div class="foot" id="tAccF">&nbsp;</div></div>
-    <div class="tile"><div class="lbl" title="From the composer's Finalize request to both proofs returned">Both proofs in</div><div class="val" id="tReq" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n)."><span class="skel"></span></div><div class="foot" id="tReqF" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n).">&nbsp;</div></div>
-    <div class="tile"><div class="lbl">ZisK proof</div><div class="val" id="tZ" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n)."><span class="skel"></span></div><div class="foot" id="tZF" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n).">&nbsp;</div></div>
-    <div class="tile"><div class="lbl">Airbender proof</div><div class="val" id="tA" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n)."><span class="skel"></span></div><div class="foot" id="tAF" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n).">&nbsp;</div></div>
-    <div class="tile"><div class="lbl" title="Gas used by the whole postAndVerifyBatch transaction">Batch gas</div><div class="val" id="tGas" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n)."><span class="skel"></span></div><div class="foot" id="tGasF" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n).">&nbsp;</div></div>
-    <div class="tile"><div class="lbl">Calldata per batch</div><div class="val" id="tCd" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n)."><span class="skel"></span></div><div class="foot" id="tCdF" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n).">&nbsp;</div></div>
-  </section>
-  <section class="card tcard">
-    <div class="cardhead"><h2>Shapes run on the devnet</h2><span class="sub">accepted batches by shape, every run</span></div>
-    <div class="tablewrap" id="status" aria-busy="true"></div>
-    <p class="slot" id="slot"></p>
-    <p class="hint">Negative checks on the same contracts: one proof alone, another batch's proofs, a flipped proof byte, another blob and, for live batches, another L1 parent were each rejected.</p>
-  </section>
-  <section class="card tcard">
-    <div class="cardhead"><h2>Proof systems</h2><span class="sub" id="psSub"></span></div>
-    <div class="tablewrap" id="ps"></div>
-    <p class="hint" id="psNote"></p>
-    <div class="refsblock"><h3>Sources and versions</h3><div id="sources" aria-busy="true"><p class="small">Loading sources</p></div></div>
-  </section>
-  <section class="card tcard">
-    <div class="cardhead"><h2>Batches</h2><span class="sub" id="bSub"></span></div>
-    <div class="runs" id="runs" role="group" aria-label="Run"></div>
-    <div class="tablewrap" id="batches" aria-busy="true"><div class="empty">Loading batches</div></div>
-    <p class="bfoot" id="bFoot"></p>
-    <dl class="terms" id="bLegend" aria-label="Column meanings"></dl>
-    <p class="hint" id="bHint"></p>
-  </section>
-  <details class="pan"><summary><b>Earlier phases and notes</b> before the 2 of 2 runs</summary><div class="body"><ul id="earlier"></ul></div></details>
 </main>
 
 <script>
 "use strict";
 const {$, h, clear, int, fmt, ago, short} = UI;
 const dash = () => h("span", {class:"muted"}, "–");
-const secs = ms => ms == null ? "–" : fmt(ms/1000, 1) + " s";
+const secs = ms => ms == null ? "–" : UI.rt.dur(ms/1000);
+const {range} = UI.rt;
 const day = t => new Date(t*1000).toISOString().slice(0, 10);
 const utc = t => new Date(t*1000).toISOString().replace("T", " ").slice(0, 19);
 const kb = b => b == null ? "–" : fmt(b/1e3, 1) + " kB";
@@ -192,10 +202,10 @@ const DEF = {
   gas: "Gas used by the whole postAndVerifyBatch transaction: both verify calls, the entries, the blob hash check and calldata, not the verify call alone",
   tx: "Hash of the postAndVerifyBatch transaction"
 };
-const LEGEND = [["Run", DEF.run], ["Shape", DEF.shape], ["L1 block", DEF.l1], ["L1 block time", DEF.l1t], ["L2 blocks", DEF.l2],
-  ["ZisK, Airbender proof", "From the prover service's request to that proof returned, queue behind the Gnosis range prover included, and its size"],
-  ["Both proofs in", DEF.both], ["Accepted on L1", "Proofs in postAndVerifyBatch of the rollup's threshold. Proved, no post: proofs made, no postAndVerifyBatch for the batch in the L1 record"],
-  ["Batch gas", DEF.gas], ["Transaction", DEF.tx]];
+const HEAD_TITLES = {0:DEF.l2, 1:"L1 block time of a posted batch; when the proofs came back for a batch not posted", 3:DEF.both, 4:"settled: postAndVerifyBatch succeeded; failed: it reverted; not posted: proofs made, no transaction in the L1 record", 5:"not recorded for devnet batches", 6:DEF.tx};
+const LEGEND = [["Batch", "First and last L2 block of the batch window"], ["Time", "L1 block time; for a batch not posted, when its proofs came back"],
+  ["Proofs", "2 of 2: a ZisK and an Airbender proof; hover for what each is"], ["Proofs ready", DEF.both], ["Settled", "settled: accepted on L1; failed: reverted; not posted: proofs made, no transaction"],
+  ["Settled in", "not recorded for devnet batches"], ["Transaction", DEF.tx], ["Open a row", "run, shape, L1 block, per-prover time and size, gas, calldata, guest input, P"]];
 
 function state(){
   const d = D, dv = d.devnet || {}, sv = d.service || {}, run = d.run || {}, all = d.all || {};
@@ -225,18 +235,23 @@ function state(){
   $("slot").textContent = `Slot on the public L1: ${pub} s.` + (best != null ? ` The fastest live shape takes ${secs(best)} median from Finalize to both proofs, so a live batch cannot meet a ${pub} s slot today; the devnet runs used longer slots.` : "");
 }
 function tiles(){
-  const d = D, t = d.totals || {}, all = d.all || {}, q = (o, f) => o && o.p50 != null ? f(o.p50) : "–";
+  const d = D, t = d.totals || {}, all = d.all || {}, rows = d.batches || [], label = (d.run || {}).label;
+  const cur = rows.filter(r => r.run === label), nums = xs => xs.filter(x => x != null);
+  const proved = Math.max(...nums(cur.filter(r => r.zisk && r.airbender).map(r => r.last)), -1), settled = Math.max(...nums(cur.filter(r => r.status === "accepted").map(r => r.last)), -1);
+  const q = (o, f) => o && o.p50 != null ? f(o.p50) : "–";
   const p90 = (o, f) => o && o.p90 != null ? (f(o.p90) === f(o.p50) ? "p90 the same" : `p90 ${f(o.p90)}`) : " ";
   $("tiles").removeAttribute("aria-busy");
-  if (all.batches){ clear($("tAcc")).append(int(all.two_of_two), h("small", null, `of ${int(all.accepted)} accepted`));
-    $("tAccF").textContent = `${int(all.runs)} run${all.runs === 1 ? "" : "s"} · ${int(all.batches)} batches recorded`; }
+  $("tProved").textContent = proved >= 0 ? int(proved) : "–"; $("tProvedF").textContent = proved >= 0 ? `L2 block, run ${label}` : " ";
+  $("tSettled").textContent = settled >= 0 ? int(settled) : "–"; $("tSettledF").textContent = settled >= 0 ? `L2 block, run ${label}` : " ";
+  const last = rows.filter(r => r.status === "accepted" && r.at != null).reduce((a, b) => !a || b.at > a.at ? b : a, null);
+  if (last){ $("tLast").textContent = ago(d.now - last.at); $("tLastF").textContent = `${range(last.first, last.last)} on the devnet`; }
+  else { $("tLast").textContent = "None yet"; $("tLastF").textContent = " "; }
+  if (all.batches){ clear($("tAcc")).append(int(all.two_of_two), h("small", null, `of ${int(all.batches)} batches`));
+    $("tAccF").textContent = `${int(all.runs)} run${all.runs === 1 ? "" : "s"}`; }
   else { $("tAcc").textContent = "–"; $("tAccF").textContent = "no run recorded"; }
-  const ps = Object.fromEntries((d.proof_systems || []).map(x => [x.name, x]));
   clear($("tReq")).append(q(t.request_ms, v => fmt(v/1000, 1)), h("small", null, "s median")); $("tReqF").textContent = p90(t.request_ms, secs);
-  clear($("tZ")).append(q(t.zisk_ms, v => fmt(v/1000, 1)), h("small", null, "s median")); $("tZF").textContent = [p90(t.zisk_ms, secs), ps.ZisK && ps.ZisK.proof_bytes ? kb(ps.ZisK.proof_bytes) : null].filter(Boolean).join(" · ");
-  clear($("tA")).append(q(t.airbender_ms, v => fmt(v/1000, 1)), h("small", null, "s median")); $("tAF").textContent = [p90(t.airbender_ms, secs), ps.Airbender && ps.Airbender.proof_bytes ? kb(ps.Airbender.proof_bytes) : null].filter(Boolean).join(" · ");
   clear($("tGas")).append(q(t.gas, v => fmt(v/1e6, 2)), h("small", null, "M gas")); $("tGasF").textContent = p90(t.gas, v => fmt(v/1e6, 2) + " M");
-  clear($("tCd")).append(q(t.calldata, v => fmt(v/1e3, 1)), h("small", null, "kB")); $("tCdF").textContent = p90(t.calldata, kb);
+  const ps = Object.fromEntries((d.proof_systems || []).map(x => [x.name, x]));
   if (ps.ZisK && ps.ZisK.proof_bytes) $("fZisk").textContent = kb(ps.ZisK.proof_bytes);
   if (ps.Airbender && ps.Airbender.proof_bytes) $("fAir").textContent = kb(ps.Airbender.proof_bytes);
   if (d.threshold) $("fThr").textContent = `threshold ${d.threshold} of ${(d.proof_systems || []).length || d.threshold}`;
@@ -267,57 +282,75 @@ async function sourcesBlock(){
   if (!d || d.error) clear($("sources")).append(h("p", {class:"small", title:d && d.error}, "Sources not available."));
   else UI.refs($("sources"), d, {eez:true});
 }
-function legCell(l){ return h("td", null, l ? [secs(l.ms), h("span", {class:"small"}, ` · ${kb(l.proof_bytes)}`)] : dash()); }
-function legLine(name, color, l){
-  if (!l) return null;
-  const st = l.stages || {};
-  return h("div", null, h("i", {style:`background:var(${color})`}), h("b", null, `${name} ${secs(l.ms)}`), " · ", Object.keys(st).filter(k => st[k] >= 50).map(k => `${STAGE[k] || k} ${secs(st[k])}`).join(" · "),
-    l.gpu != null ? ` · GPU ${l.gpu}` : "", l.job ? ` · job ${l.job}` : "");
+// both range proofs, one cell: the same hover words as Proofs
+function proofsOf(r){
+  const ks = ["zisk", "airbender"], n = ks.filter(k => r[k]).length;
+  const title = ks.map(k => `${SYS_NAME[k]}: ${UI.rt.LEG_WHAT[k]}. ` + (r[k] ? `proved, ${secs(r[k].ms)} from the request, ${kb(r[k].proof_bytes)}` : "no record") + ".").join("\n");
+  if (n === 2) return {kind:"good", text:"2 of 2", title};
+  if (!n && r.proofs != null) return {kind:"idle", text:`${r.proofs} of ${r.threshold ?? 2}`, title:r.proofs === 1 ? "One proof, posted by the reference signer (ECDSAProofSystem) before the ZisK and Airbender proof systems were registered." : title};
+  return {kind:"idle", text:`${n} of 2`, title};
 }
-// healthy 2 of 2 gets a quiet dot; every other row states its fact in muted text
-function accepted(r){
-  if (r.status === "accepted") return r.threshold != null ? [r.two_of_two ? dot() : null, `${r.proofs ?? "?"} of ${r.threshold}`]
-    : h("span", {title:"threshold at that block not recorded"}, `${r.proofs ?? "?"} proof${r.proofs === 1 ? "" : "s"}`);
-  if (r.status === "reverted") return ["reverted", r.proofs != null && r.threshold ? h("span", {class:"small"}, `, ${r.proofs} of ${r.threshold}`) : null];
-  return r.zisk && r.airbender ? "proved, no post" : "one proof, no post";
+const SYS_NAME = {zisk:"ZisK", airbender:"Airbender"};
+function settleOf(r){
+  if (r.status === "accepted") return {kind:r.two_of_two ? "good" : "idle", text:"settled", title:`${r.proofs ?? "?"} of ${r.threshold ?? "?"} on the devnet L1`};
+  if (r.status === "reverted") return {kind:"plain", text:"failed", title:`${r.proofs ?? "?"} of ${r.threshold ?? "?"}, reverted`};
+  if (r.status === "proved") return {kind:"idle", text:"not posted", title:"proofs made, no postAndVerifyBatch for this batch in the L1 record"};
+  return null;
 }
 function groups(r){
   const x = [r.out_groups ? `${r.out_groups} outbound group${r.out_groups === 1 ? "" : "s"}` : null, r.in_deliveries ? `${r.in_deliveries} inbound deliver${r.in_deliveries === 1 ? "y" : "ies"}` : null].filter(Boolean);
   return x.length ? x.join(", ") : null;
 }
+function legFacts(name, color, l){
+  if (!l) return null;
+  const st = l.stages || {};
+  return h("div", null, h("h3", null, h("i", {style:`background:var(${color})`}), `${name} proof`),
+    h("p", null, h("b", null, secs(l.ms)), " from the request", ` · ${kb(l.proof_bytes)}`, l.gpu != null ? ` · GPU ${l.gpu}` : "", l.job ? ` · job ${l.job}` : ""),
+    h("p", null, Object.keys(st).filter(k => st[k] >= 50).map(k => `${STAGE[k] || k} ${secs(st[k])}`).join(" · ")));
+}
+function detailOf(r){
+  const d = D, tx = r.l1_tx ? (d.devnet && d.devnet.explorer_tx ? UI.ext(d.devnet.explorer_tx.replace("<hash>", r.l1_tx), r.l1_tx, "mono tx") : h("span", {class:"mono tx"}, r.l1_tx)) : null;
+  const facts = [r.shape ? cap(r.shape) + (groups(r) ? ` · ${groups(r)}` : "") : null, `run ${r.run}`, r.entries != null ? `${r.entries} entr${r.entries === 1 ? "y" : "ies"}` : null,
+    r.input_bytes ? `guest input ${kb(r.input_bytes)}` : null, r.emu_steps ? `${fmt(r.emu_steps/1e6, 2)} M emulator steps` : null].filter(Boolean).join(" · ");
+  return h("div", {class:"dgrid"},
+    h("div", {class:"facts"}, h("div", null, h("h3", null, "Batch"), h("p", null, h("b", null, r.blocks ? `${r.blocks} L2 blocks` : "L2 blocks not recorded"), ` · ${facts}`),
+        r.p ? h("p", null, "P ", h("span", {class:"mono"}, r.p)) : null),
+      h("div", null, h("h3", null, "Settlement"),
+        h("p", null, r.l1_block != null ? [h("b", null, `L1 block ${int(r.l1_block)}`), r.at ? ` · ${UI.rt.stamp(r.at)}` : ""] : "not posted"),
+        r.gas_used != null || r.calldata_bytes ? h("p", null, [r.gas_used != null ? `${int(r.gas_used)} gas` : null, r.calldata_bytes ? `calldata ${kb(r.calldata_bytes)}` : null].filter(Boolean).join(" · ")) : null,
+        r.proof_systems ? h("p", null, `proof systems ${r.proof_systems.map(x => short(x)).join(", ")}`) : null,
+        tx ? h("p", null, tx) : null)),
+    h("div", {class:"facts"}, legFacts("ZisK", "--zisk", r.zisk), legFacts("Airbender", "--air", r.airbender),
+      r.request_ms != null ? h("div", null, h("h3", null, "Proofs ready"), h("p", null, h("b", null, secs(r.request_ms)), " from the composer's Finalize request to both proofs returned")) : null));
+}
 function rowToggle(tr, fn){
   tr.onclick = e => { if (!e.target.closest("a")) fn(); };
   tr.onkeydown = e => { if (e.key === "Enter" || e.key === " "){ e.preventDefault(); fn(); } };
 }
-function batchRows(body, rows, anyTx, cols){
+function batchRows(body, rows){
   const d = D;
   for (const r of rows){
-    const can = r.zisk || r.airbender, key = r.key, quiet = !(r.status === "accepted" && r.two_of_two);
-    const tr = h("tr", {class:(can ? "rg" + (open.has(key) ? " open" : "") : "plain") + (quiet ? " quiet" : ""), "data-key":key, tabindex: can ? "0" : null, "aria-expanded": can ? String(open.has(key)) : null},
-      h("td", null, r.run || dash()), h("td", {title:groups(r)}, r.shape || dash()),
-      h("td", {class:"num"}, r.l1_block != null ? int(r.l1_block) : dash()), h("td", {class:"mono small", title:r.l1_block != null && r.at ? new Date(r.at*1000).toISOString() : null}, r.l1_block != null && r.at ? utc(r.at) : dash()),
-      h("td", null, r.first != null ? `${int(r.first)}–${int(r.last)}` : dash(), r.blocks ? h("span", {class:"small"}, ` · ${r.blocks}`) : null),
-      anyTx ? h("td", {class:"num"}, r.txs != null ? int(r.txs) : dash()) : null, legCell(r.zisk), legCell(r.airbender), h("td", {class:"num"}, r.request_ms != null ? secs(r.request_ms) : dash()), h("td", null, accepted(r)),
-      h("td", {class:"num"}, r.gas_used != null ? fmt(r.gas_used/1e6, 2) + " M" : dash()),
-      h("td", null, d.devnet && d.devnet.explorer_tx && r.l1_tx ? UI.ext(d.devnet.explorer_tx.replace("<hash>", r.l1_tx), [short(r.l1_tx), " ↗"], "mono") : hexcell(r.l1_tx)));
-    if (can) rowToggle(tr, () => { if (open.has(key)) open.delete(key); else open.add(key); batches(); });
+    const key = r.key, on = open.has(key);
+    const tr = h("tr", {class:"rg" + (on ? " open" : ""), "data-key":key, tabindex:"0", "aria-expanded":String(on)},
+      ...UI.rt.cells({label:r.first != null ? range(r.first, r.last) : "–", t:r.at, now:d.now, proofs:proofsOf(r), ready_s:r.request_ms != null ? r.request_ms/1000 : null, readyTitle:DEF.both,
+        settled:settleOf(r), settle_s:null, settleTitle:"not recorded for devnet batches", unsettledTitle:"not posted",
+        tx:r.l1_tx, url:d.devnet && d.devnet.explorer_tx && r.l1_tx ? d.devnet.explorer_tx.replace("<hash>", r.l1_tx) : null}));
+    rowToggle(tr, () => { if (open.has(key)) open.delete(key); else open.add(key); batches(); });
     body.append(tr);
-    if (can && open.has(key)) body.append(h("tr", {class:"detail"}, h("td", {colspan:String(cols)}, legLine("ZisK", "--zisk", r.zisk), legLine("Airbender", "--air", r.airbender),
-      h("div", null, [groups(r), r.entries != null ? `${r.entries} entr${r.entries === 1 ? "y" : "ies"}` : null, r.calldata_bytes ? `calldata ${kb(r.calldata_bytes)}` : null,
-        r.input_bytes ? `guest input ${kb(r.input_bytes)}` : null, r.emu_steps ? `${fmt(r.emu_steps/1e6, 2)} M emulator steps` : null, r.p ? `P ${r.p}` : null,
-        r.proof_systems ? `proof systems ${r.proof_systems.map(x => short(x)).join(", ")}` : null].filter(Boolean).join(" · ")))));
+    if (on) body.append(h("tr", {class:"detail"}, h("td", {colspan:String(COLS)}, detailOf(r))));
   }
 }
-function runLine(body, run, mine, anyTx, cols){
+const COLS = UI.rt.HEADS.length;
+function runLine(body, run, mine){
   const on = openRuns.has(run.label);
   const tr = h("tr", {class:"rg runsum" + (on ? " open" : ""), "data-key":"run:" + run.label, tabindex:"0", "aria-expanded":String(on)},
     h("td", null, run.label || "unnamed"),
-    h("td", {colspan:String(cols - 1)}, `${int(run.batches)} batches · ${int(run.two_of_two)} accepted 2 of 2`,
+    h("td", {colspan:String(COLS - 1)}, `${int(run.batches)} batches · ${int(run.two_of_two)} accepted 2 of 2`,
       h("span", {class:"small"}, [run.l1_slot_s ? ` · L1 slot ${run.l1_slot_s} s` : "", run.l2_block_s ? ` · L2 block ${run.l2_block_s} s` : "",
         run.first_at && run.last_at ? ` · ${utc(run.first_at).slice(0, 16)} to ${utc(run.last_at).slice(11, 16)} UTC` : ""].join(""))));
   rowToggle(tr, () => { if (openRuns.has(run.label)) openRuns.delete(run.label); else openRuns.add(run.label); batches(); });
   body.append(tr);
-  if (on) batchRows(body, mine, anyTx, cols);
+  if (on) batchRows(body, mine);
 }
 function batches(){
   const d = D, every = d.batches || [], runs = d.runs || [], all = d.all || {};
@@ -333,25 +366,21 @@ function batches(){
   const fold = runPick === null && runs.length > 1;
   $("bSub").textContent = rows.length ? [runPick === null ? `${int(runs.length)} run${runs.length === 1 ? "" : "s"}` : runPick,
     fold ? "newest run open, older runs one line each" : null,
-    cur && cur.l1_slot_s ? `L1 slot ${cur.l1_slot_s} s` : null, cur && cur.l2_block_s ? `L2 block ${cur.l2_block_s} s` : null, "newest first",
+    cur && cur.l1_slot_s ? `L1 slot ${cur.l1_slot_s} s` : null, cur && cur.l2_block_s ? `L2 block ${cur.l2_block_s} s` : null, "newest first; a line opens to its facts",
     total > rows.length ? `${int(rows.length)} of ${int(total)}` : null].filter(Boolean).join(" · ") : "";
   $("batches").removeAttribute("aria-busy");
   $("bFoot").textContent = all.batches ? `Recorded: ${int(all.batches)} batches; ${int(all.accepted)} accepted on L1, ${int(all.two_of_two)} of them 2 of 2` +
     (all.proved ? `; ${int(all.proved)} proved, not posted` : "") + (all.reverted ? `; ${int(all.reverted)} reverted` : "") + "." : "";
   if (!rows.length){ clear($("batches")).append(h("div", {class:"empty"}, d.configured ? "No batch recorded yet." : "The tracker has no EEZ source configured.")); clear($("bLegend")); $("bHint").textContent = ""; return; }
-  const body = h("tbody"), anyTx = rows.some(r => r.txs != null), one = rows.some(r => r.status === "accepted" && r.proofs === 1), cols = anyTx ? 12 : 11;
+  const body = h("tbody");
   if (fold){
     const newest = runs.reduce((a, b) => (b.last_at || 0) > (a.last_at || 0) ? b : a).label, known = new Set(runs.map(r => r.label));
-    batchRows(body, every.filter(r => r.run === newest || !known.has(r.run)), anyTx, cols);
-    for (const run of runs) if (run.label !== newest) runLine(body, run, every.filter(r => r.run === run.label), anyTx, cols);
-  } else batchRows(body, rows, anyTx, cols);
+    batchRows(body, every.filter(r => r.run === newest || !known.has(r.run)));
+    for (const run of runs) if (run.label !== newest) runLine(body, run, every.filter(r => r.run === run.label));
+  } else batchRows(body, rows);
   clear($("bLegend")).append(...LEGEND.flatMap(([k, v]) => [h("dt", null, k), h("dd", null, v)]));
-  $("bHint").textContent = one ? "Rows with one proof are posts by the reference signer (ECDSAProofSystem) before the ZisK and Airbender proof systems were registered and the threshold set to 2." : "";
-  clear($("batches")).append(h("table", {class:"data"}, h("thead", null, h("tr", null, h("th", {title:DEF.run}, "Run"), h("th", {title:DEF.shape}, "Shape"), h("th", {class:"num", title:DEF.l1}, "L1 block"),
-    h("th", {title:DEF.l1t}, "L1 block time (UTC)"), h("th", {title:DEF.l2}, "L2 blocks"), anyTx ? h("th", {class:"num"}, "Txs") : null,
-    h("th", {title:DEF.leg("ZisK")}, "ZisK proof"), h("th", {title:DEF.leg("Airbender")}, "Airbender proof"),
-    h("th", {class:"num", title:DEF.both}, "Both proofs in"), h("th", {title:DEF.acc}, "Accepted on L1"), h("th", {class:"num", title:DEF.gas}, "Batch gas"),
-    h("th", {title:DEF.tx}, "Transaction"))), body));
+  $("bHint").textContent = "";
+  clear($("batches")).append(h("table", {class:"data ranges"}, UI.rt.head("Batch", HEAD_TITLES), body));
   if (focusKey) { const t = [...$("batches").querySelectorAll("tr[data-key]")].find(x => x.dataset.key === focusKey); if (t && t.tabIndex >= 0) t.focus(); }
 }
 function earlier(){
