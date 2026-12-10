@@ -33,6 +33,9 @@ struct ServerConfig {
     //! Present => every request must carry a valid bearer token. Absent => open,
     //! which is only ever right for a non-authrpc port on loopback.
     std::optional<Bytes> jwt_secret;
+    //! --prewake: called once, at the first body bytes that name an
+    //! engine_newPayload request (before the body is read). Null: off.
+    std::function<void()> on_new_payload_start;
 };
 
 //! Takes a request body, returns a response body. Called on a worker thread;

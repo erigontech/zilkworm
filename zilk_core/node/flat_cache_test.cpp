@@ -1900,6 +1900,231 @@ TEST_CASE("DbHostBackend with the flat cache answers what it answers without, an
     }
 }
 
+TEST_CASE("get_code hands back the shared body it serves (--loop-code-ref), and none when it holds none",
+          "[node][flatcache][hostdb]") {
+    // The port's promise for the state's code-by-reference: the shared body behind the view, handed out only when the
+    // backend has one, and the very object the cache keeps -- so that keeping it is keeping the same bytes.
+    TempDb tmp{"codeheld"};
+    Universe u;
+    auto db = backend_db(tmp, u);
+    FlatCache c{kAmple};
+    c.bind(1, h32(1));
+    auto rt = db->begin_read();
+    REQUIRE(rt.has_value());
+    {
+        // No cache: the view is mdbx's, and nothing is handed out.
+        DbHostBackend be{*db, *rt};
+        std::shared_ptr<const Bytes> held;
+        const ByteView code = be.get_code(h32(1), &held);
+        CHECK(code.size() == 130);
+        CHECK(held == nullptr);
+    }
+    {
+        DbHostBackend be{*db, *rt};
+        be.set_flat_cache(c.reader());
+        // A miss: the fill's copy, the bytes the view has.
+        std::shared_ptr<const Bytes> filled;
+        const ByteView cold = be.get_code(h32(1), &filled);
+        REQUIRE(filled != nullptr);
+        CHECK(Bytes{cold.begin(), cold.end()} == *filled);
+        // A hit: the very body the cache keeps, no copy.
+        std::shared_ptr<const Bytes> warm;
+        const ByteView hit = be.get_code(h32(1), &warm);
+        CHECK(warm == filled);
+        CHECK(Bytes{hit.begin(), hit.end()} == *warm);
+        // The body the database lacks: no fill, nothing shared.
+        std::shared_ptr<const Bytes> absent;
+        const ByteView none = be.get_code(h32(2), &absent);
+        CHECK(none.empty());
+        CHECK(absent == nullptr);
+    }
+}
+
+TEST_CASE("BlockReadMemo: one value per key per generation; a closed block's ticket puts nothing", "[node][flatcache][read-memo]") {
+    using MH = BlockReadMemo::Hit;
+    BlockReadMemo m{4, 4};  // 16 slots each: probes wrap and fill up
+    AccountRow out;
+    evmc::bytes32 v{};
+    CHECK(m.ticket(5) == 0);  // never opened
+    m.begin(5);
+    CHECK(m.ticket(6) == 0);  // another snapshot
+    CHECK(m.ticket(0) == 0);
+    const uint64_t t1 = m.ticket(5);
+    REQUIRE(t1 != 0);
+    CHECK(m.put_account(t1, addr(1), row(1)));
+    CHECK(m.put_account(t1, addr(2), std::nullopt));
+    CHECK_FALSE(m.put_account(t1, addr(1), row(9)));  // held: the first answer stays (one value per key per block)
+    CHECK(m.put_storage(t1, addr(1), word(1), word(3)));
+    CHECK(m.put_storage(t1, addr(1), word(2), std::nullopt));
+    REQUIRE(m.get_account(addr(1), out) == MH::kPresent);
+    CHECK(out == row(1));
+    CHECK(m.get_account(addr(2), out) == MH::kAbsent);
+    CHECK(m.get_account(addr(3), out) == MH::kMiss);
+    REQUIRE(m.get_storage(addr(1), word(1), v) == MH::kPresent);
+    CHECK(v == word(3));
+    CHECK(m.get_storage(addr(1), word(2), v) == MH::kAbsent);
+    CHECK(m.get_storage(addr(2), word(1), v) == MH::kMiss);  // same slot, other account
+    m.add_puts(t1, 4);
+    CHECK(m.puts() == 4);
+    // Full: 16 slots take at most 16 keys, the rest are dropped and miss.
+    for (uint64_t i = 10; i < 40; ++i) m.put_account(t1, addr(i), row(i));
+    size_t held = 0;
+    for (uint64_t i = 10; i < 40; ++i) {
+        const auto h = m.get_account(addr(i), out);
+        if (h == MH::kMiss) continue;
+        ++held;
+        CHECK(out == row(i));
+    }
+    CHECK(held <= 14);
+    // The next block: nothing of the last one is served, and its ticket puts nothing.
+    m.begin(7);
+    CHECK(m.get_account(addr(1), out) == MH::kMiss);
+    CHECK(m.get_storage(addr(1), word(1), v) == MH::kMiss);
+    CHECK_FALSE(m.put_account(t1, addr(1), row(1)));
+    m.add_puts(t1, 9);  // a closed block's count is not this one's
+    CHECK(m.puts() == 0);
+    CHECK(m.get_account(addr(1), out) == MH::kMiss);
+    const uint64_t t2 = m.ticket(7);
+    REQUIRE(t2 > t1);
+    m.put_account(t2, addr(1), row(2));
+    REQUIRE(m.get_account(addr(1), out) == MH::kPresent);
+    CHECK(out == row(2));
+    // Closed (a re-run, an overlay block): no tickets, no answers.
+    m.end();
+    CHECK(m.ticket(7) == 0);
+    CHECK(m.get_account(addr(1), out) == MH::kMiss);
+    m.put_account(t2, addr(5), row(5));
+    m.begin(7);
+    CHECK(m.get_account(addr(5), out) == MH::kMiss);
+}
+
+TEST_CASE("BlockReadMemo: concurrent putters and a reader see only whole entries", "[node][flatcache][read-memo]") {
+    using MH = BlockReadMemo::Hit;
+    BlockReadMemo m{10, 10};
+    for (uint64_t round = 0; round < 3; ++round) {
+        m.begin(100 + round);
+        const uint64_t t = m.ticket(100 + round);
+        REQUIRE(t != 0);
+        std::atomic<bool> go{false};
+        std::vector<std::thread> th;
+        for (unsigned w = 0; w < 6; ++w) {
+            th.emplace_back([&, w] {
+                while (!go.load()) std::this_thread::yield();
+                for (uint64_t i = 0; i < 600; ++i) {
+                    const uint64_t k = (i * 7 + w * 13) % 600;  // overlapping keys, each worker in its own order
+                    m.put_account(t, addr(k), row(k + round));
+                    m.put_storage(t, addr(k % 50), word(k), word(k * 3 + round));
+                }
+            });
+        }
+        std::atomic<size_t> wrong{0};
+        th.emplace_back([&] {  // the engine: reads while they put
+            while (!go.load()) std::this_thread::yield();
+            for (int pass = 0; pass < 4; ++pass) {
+                for (uint64_t k = 0; k < 600; ++k) {
+                    AccountRow r;
+                    evmc::bytes32 v{};
+                    const auto h = m.get_account(addr(k), r);
+                    if (h == MH::kAbsent || (h == MH::kPresent && !(r == row(k + round)))) ++wrong;
+                    const auto hs = m.get_storage(addr(k % 50), word(k), v);
+                    if (hs == MH::kAbsent || (hs == MH::kPresent && v != word(k * 3 + round))) ++wrong;
+                }
+            }
+        });
+        go.store(true);
+        for (auto& x : th) x.join();
+        CHECK(wrong.load() == 0);
+        size_t acc = 0, slot = 0;
+        for (uint64_t k = 0; k < 600; ++k) {
+            AccountRow r;
+            evmc::bytes32 v{};
+            if (m.get_account(addr(k), r) == MH::kPresent && r == row(k + round)) ++acc;
+            if (m.get_storage(addr(k % 50), word(k), v) == MH::kPresent && v == word(k * 3 + round)) ++slot;
+        }
+        CHECK(acc > 550);  // a few keys may find their probe window full
+        CHECK(slot > 550);
+    }
+}
+
+TEST_CASE("DbHostBackend --read-memo: the engine reads the workers' answers, and only at their snapshot",
+          "[node][flatcache][hostdb][read-memo]") {
+    TempDb tmp{"memo_backend"};
+    Universe u;
+    auto db = backend_db(tmp, u);
+    Answers plain;
+    {
+        auto rt = db->begin_read();
+        REQUIRE(rt.has_value());
+        DbHostBackend be{*db, *rt};
+        plain = ask(be, u);
+    }
+    const bool flat = GENERATE(false, true);
+    CAPTURE(flat);
+    FlatCache c{kAmple};
+    c.bind(1, h32(1));
+    BlockReadMemo m;
+    auto w = db->begin_read();  // the engine's snapshot
+    REQUIRE(w.has_value());
+    REQUIRE(w->id() != 0);
+    m.begin(w->id());
+    // A worker: its own thread and read txn (one per thread); no commit since, so the engine's snapshot.
+    auto worker = [&](bool expect_put, Answers& got, uint64_t& id, size_t& memo_hits) {
+        std::thread([&] {
+            auto rt = db->begin_read();
+            if (!rt) return;
+            id = rt->id();
+            DbHostBackend be{*db, *rt};
+            if (flat) be.set_flat_cache(c.reader());
+            if (be.set_memo_putter(&m) != expect_put) return;
+            got = ask(be, u);
+            memo_hits = be.read_stats().memo_hits;
+        }).join();
+    };
+    {
+        Answers got;
+        uint64_t id = 0;
+        size_t hits = 1;
+        worker(true, got, id, hits);
+        CHECK(id == w->id());
+        CHECK(got == plain);
+        CHECK(hits == 0);  // a putter never reads it
+    }
+    const size_t keys = u.accounts.size() * (1 + u.slots.size());
+    CHECK(m.puts() == keys);
+    DbHostBackend eng{*db, *w};
+    if (flat) eng.set_flat_cache(c.reader());
+    eng.set_memo_reader(&m);
+    CHECK(ask(eng, u) == plain);
+    const auto& rs = eng.read_stats();
+    CHECK(rs.memo_hits == keys);
+    CHECK(rs.accounts == 0);  // nothing reached mdbx but the codes, which the memo does not hold
+    CHECK(rs.slots == 0);
+    CHECK(rs.account_hits + rs.slot_hits == keys);
+
+    // A worker whose snapshot is past a commit does not put: its rows are not the engine's.
+    auto ws = make_ws(2, h32(2), h32(1));
+    ws.accounts.emplace_back(addr(1), row(77));
+    ws.storage.emplace_back(addr(2), word(1), word(66));
+    std::thread([&] { commit(*db, ws); }).join();  // the engine's read txn stays open on this thread
+    c.apply(ws);  // as the pipeline's commit does
+    m.begin(w->id());
+    {
+        Answers got;
+        uint64_t id = 0;
+        size_t hits = 1;
+        worker(false, got, id, hits);
+        CHECK(id != 0);
+        CHECK(id != w->id());
+        CHECK_FALSE(got.lines.empty());
+        CHECK(got != plain);  // block 2's rows
+    }
+    CHECK(m.puts() == 0);
+    DbHostBackend eng2{*db, *w};
+    eng2.set_memo_reader(&m);
+    CHECK(ask(eng2, u) == plain);  // the old snapshot's rows, from mdbx
+    CHECK(eng2.read_stats().memo_hits == 0);
+}
+
 TEST_CASE("the per-kind database waits cover the reads their counts count",
           "[node][flatcache][hostdb]") {
     // The VALID line prints a pair per kind: the reads that reached mdbx
@@ -1996,7 +2221,7 @@ TEST_CASE("a DirectState first-touch run records the same pre-state with the fla
         }
         for (const auto& [k, s] : accounts) out.lines.push_back(k + " " + s);
         std::map<std::string, std::string> codes;
-        for (const auto& [h, b] : rec.codes()) codes[hexs(h.bytes, 32)] = hexs(b.data(), b.size());
+        for (const auto& [h, b] : rec.codes()) codes[hexs(h.bytes, 32)] = hexs(b->data(), b->size());
         for (const auto& [k, s] : codes) out.lines.push_back("code " + k + " " + s);
         return out;
     };

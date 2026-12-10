@@ -34,6 +34,7 @@ compared across runs.
 | `sax` | 1 when this payload's request was parsed by the single-pass SAX parse (`--payload-sax` on, and a body shape it read whole; `EngineApi::payloads_sax_fast()` counts them), 0 the DOM parse -- the flag off, or a shape the pass gave up on (a batch, another method, no method, a repeated key, a value where a string should be) |
 | `scan` | present (1) only when this payload's request was read by the newPayload scanner (`--payload-scan` on; `EngineApi::payloads_scan_fast()` counts them); then `sax` is 0. Absent: the scanner was off or gave up (any shape but the CL's, a transaction not `0x` + an even number of hex digits) and the SAX/DOM parse ran |
 | `scan` (0) | under `--payload-scan random` the line has `scan` 0 or 1 on every block: 1 = this request's draw was the scanner and it took the body, 0 = the draw was the parse, or the scanner gave up (a body outside its shape). Absent without `random` when not scanned |
+| `prewake` | present with `--prewake on` (always 1) or `random` (0/1): the request woke the idle per-block threads at its first body bytes, before the body was read. Absent when the flag is off. After a 1: `prewake_woken` (threads nudged), `prewake_wake_us` (first byte -> wake, what the server spent before waking), `prewake_lead_us` (wake -> this handler's entry, the lead the wake had before anything of the payload ran) |
 | `gas` | the block's gas used |
 | `txs` | the block's transaction count |
 | `witness_bytes` | the size of the block's witness (MFBD), before the log encodes it |
@@ -69,6 +70,9 @@ strict thresholds), printed so the windows stop re-deriving it. 1 = stalled,
 | `prewarm_keys` | trie paths the speculative pass produced |
 | `cap_us` | the serial-pass release cap asked for this block (`--exec-start-cap-us`, or the one `--exec-start-cap-us-choices` drew), counted from the start of the speculation stage, so read `us.spec_setup` beside it. Absent when neither flag is given, and on a block that is not speculated |
 | `late_sweep` | 0 or 1: the block's `--respec-late-sweep random` draw (a hash of its number, independent of the cap's). Present only under `random`, on blocks that are speculated; the sweep runs only with the race and `--respec` |
+| `read_memo` | 0 or 1: the block's `--read-memo random` draw. Present only under `random` |
+| `memo_hits`, `memo_puts` | `--read-memo`: the engine backend's reads the block memo answered (counted in its cache hits too); the entries the workers put. Present when either is non-zero |
+| `flat_main` (detail) | `[acc, slot, code, acc_us, slot_us, code_us]`: the engine backend's cache hits (memo hits included) and their time |
 | `srace` | 0 or 1: the block's `--spec-race-serial random` draw (hash of its number). Present only under `random`, on speculated blocks |
 | `fold_parts` | 0 or 1: the block's `--fold-parts` arm (on: 1; random: a hash of its number), present with the early folds running and the flag on or random; followed by `fold_parts_n` (parts of the early folds taken) and `fold_parts_engine` (of them, run by the engine thread). docs/host-exec/early-fold.md |
 | `fold_warm` | 0 or 1: the block's `--fold-warm` arm (on: 1; random: a hash of its number, independent of the others'), present with the early folds running and the flag on or random; 1: the trie-path prefetch left a covered account's written slots out only once its fold (every part too) was done, and warmed a started-but-not-done fold's slots like any other account's. Followed by `us.parts` `fold_warm_slots` |
@@ -457,6 +461,7 @@ that had the table, as the `reuse` figures are.
 | `ser_wait` | finding the capture (with the race, waiting for one being made) |
 | `ser_acc` / `ser_slot` / `ser_code` | the capture's read-set check: account loop, slot loop, replay of the code reads |
 | `ser_rebase` | rebased_diff: the diff copied and moved onto the current balances |
+| `ser_slot_note` / `ser_code_copy` | the rebase lap's split (`ser_slot_notes` / `ser_code_copies` the first touches they covered): the recorder's slot notes, and the first-touched code bodies' two copies (the recorder's and the state's intern) |
 | `ser_receipt` | the capture's receipt moved into the block's |
 | `ser_apply` | apply_state_diff of the diff |
 | `ser_drop` | the rebased diff's destruction |

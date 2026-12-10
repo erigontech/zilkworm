@@ -63,16 +63,16 @@ namespace {
 
     // One chunk of the check: keccak over every entry's bytes in [from, to). False on the first
     // mismatch, which is recorded (the accounts that carry the key are named once, by the loser).
-    bool verify_code_identity_chunk(const std::vector<std::pair<evmc::bytes32, Bytes>>& codes,
+    bool verify_code_identity_chunk(const std::vector<CodeBody>& codes,
                                     const std::vector<::zilkworm::DirectState::AccountInfo>& accounts,
                                     size_t from, size_t to) noexcept {
         for (size_t i = from; i < to; ++i) {
             const auto& [h, code] = codes[i];
-            if (code.empty()) continue;  // dropped before the store, never looked up
-            const auto got = silkworm::keccak256(ByteView{code.data(), code.size()});
+            if (code == nullptr || code->empty()) continue;  // dropped before the store, never looked up
+            const auto got = silkworm::keccak256(ByteView{*code});
             if (std::memcmp(got.bytes, h.bytes, 32) != 0) [[unlikely]] {
                 record_code_mismatch(h, std::bit_cast<evmc::bytes32>(got),
-                                     static_cast<uint32_t>(code.size()), accounts);
+                                     static_cast<uint32_t>(code->size()), accounts);
                 return false;
             }
         }
@@ -83,11 +83,11 @@ namespace {
     //! keccak pass over the block's code bytes is more than the budget for a big block (a mainnet
     //! block's ~1-4 MB of bytecode is milliseconds of keccak single-threaded), and the check must
     //! stay under half a millisecond. Small stores, the common case, run on the calling thread.
-    bool verify_code_identity(const std::vector<std::pair<evmc::bytes32, Bytes>>& codes,
+    bool verify_code_identity(const std::vector<CodeBody>& codes,
                               const std::vector<::zilkworm::DirectState::AccountInfo>& accounts) noexcept {
         if (codes.empty()) return true;
         uint64_t bytes = 0;
-        for (const auto& [h, code] : codes) bytes += code.size();
+        for (const auto& [h, code] : codes) bytes += code == nullptr ? 0 : code->size();
         // ~1.3 ms of keccak per thread measured (770 MB/s); 512 KB per thread keeps the wall time
         // of the fan-out near the budget. Fewer chunks than entries, and only over a threshold:
         // a small block is cheaper checked where it stands.
@@ -155,7 +155,8 @@ namespace {
     // with the same 64-bit key (those it keeps in arrival order); and
     // build_blob_from_accounts sorts accounts and slots itself -- so the codes
     // and nodes, listed in hash order, are the only sort that is needed.
-    void sort_by_hash(std::vector<std::pair<evmc::bytes32, Bytes>>& v) {
+    template <typename Entry>
+    void sort_by_hash(std::vector<Entry>& v) {  // by .first (a hash): codes and nodes
         std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return hash_less(a.first, b.first); });
     }
 
@@ -293,7 +294,7 @@ namespace {
     // What the chain consumes: the pre-state's accounts and the codes by hash.
     struct Material {
         std::vector<::zilkworm::DirectState::AccountInfo> accounts;  // present accounts only
-        std::vector<std::pair<evmc::bytes32, Bytes>> codes;
+        std::vector<CodeBody> codes;
     };
     // Fills a Material. It runs on the helper, as the chain's first step, so that reading the
     // recorder is not on the path of the node store.
@@ -366,10 +367,10 @@ namespace {
             if (!in.codes.empty()) {
                 ::zilkworm::MphfBuilder<32> cb{::zilkworm::kMphfCodeStoreMagic, ::zilkworm::kMphfMapVersion};
                 for (const auto& [h, code] : in.codes) {
-                    if (code.empty()) continue;  // the guest never looks up empty code
+                    if (code == nullptr || code->empty()) continue;  // the guest never looks up empty code
                     // Body is hash ++ code, the FlatKv wire layout, referenced in place:
                     // in.codes outlives cb.finalize() below.
-                    cb.add_ref(::zilkworm::hash_key8(h), ByteView{h.bytes, 32}, ByteView{code});
+                    cb.add_ref(::zilkworm::hash_key8(h), ByteView{h.bytes, 32}, ByteView{*code});
                 }
                 // The identity check: every entry's bytes must hash to the key they are filed
                 // under, which is what the guest's sanitize will demand of the bundle. Fanned
@@ -401,11 +402,11 @@ namespace {
                     // performs the same execution over the same pre-state, so any code it reads the host read, and the code_hash lives in the leaf RLP either way.
                     continue;
                 }
-                a.account.code_store_len = static_cast<uint32_t>(it->second.size());
+                a.account.code_store_len = static_cast<uint32_t>(it->second->size());
             }
             // The bytecode has been copied into the code store, and nothing reads it again: free it
             // here, where it costs the node store's thread nothing.
-            std::vector<std::pair<evmc::bytes32, Bytes>>{}.swap(in.codes);
+            std::vector<CodeBody>{}.swap(in.codes);
 
             // ---- 3. prestate blob ----------------------------------------------
             std::vector<::zilkworm::BlockHashEntry> block_hashes;

@@ -10,6 +10,7 @@
 #include <chrono>
 
 #include <zilk_core/core/execution/tx_capture.hpp>
+#include <zilk_core/node/block_read_memo.hpp>
 #include <zilk_core/node/read_meter.hpp>
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/prefetch.hpp>
@@ -130,6 +131,9 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     //! the time they cost instead.
     DbHostBackend(const HostDb& db, const HostDb::Txn& txn, bool verify_trie = false) noexcept
         : db_{db}, txn_{txn}, verify_trie_{verify_trie} {}
+    ~DbHostBackend() {
+        if (memo_put_ != nullptr) memo_put_->add_puts(memo_ticket_, memo_puts_);
+    }
 
     //! The read meter samples this backend's lookups (the serial pass's only).
     void set_read_meter(ReadMeter* m) noexcept { meter_ = m; }
@@ -151,6 +155,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         //! Of the misses, the ones whose lookup found no row (flat_miss_absent's engine share;
         //! the engine thread's backend, the check's reads included).
         size_t absent_accounts{0}, absent_slots{0};
+        size_t memo_hits{0};  //!< --read-memo: of the *_hits, the ones the block memo answered
         uint64_t account_ns{0}, slot_ns{0}, code_ns{0};
         uint64_t account_hit_ns{0}, slot_hit_ns{0}, code_hit_ns{0};
     };
@@ -180,6 +185,15 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     //! must have been taken before the transaction was begun (FlatCache). Inert by
     //! default.
     void set_flat_cache(FlatCache::Reader r) noexcept { flat_ = r; }
+    //! --read-memo, the engine's backend: `m` is asked before the flat cache (null: off).
+    void set_memo_reader(const BlockReadMemo* m) noexcept { memo_read_ = m; }
+    //! --read-memo, a worker's backend: every answer is offered to `m` when its snapshot is the engine's
+    //! (BlockReadMemo::ticket). False: not taken.
+    bool set_memo_putter(BlockReadMemo* m) noexcept {
+        memo_ticket_ = m != nullptr && txn_.overlay() == nullptr ? m->ticket(txn_.id()) : 0;
+        memo_put_ = memo_ticket_ != 0 ? m : nullptr;
+        return memo_put_ != nullptr;
+    }
     //! --ser-trace: the database reads from now on are appended to `v` (null: stop).
     void set_cold_log(std::vector<::silkworm::ColdRead>* v) noexcept { cold_log_ = v; }
     //! Z6M_RACE_COVER (rig test hook): every key that reaches mdbx goes to `l` (null: nothing).
@@ -193,7 +207,12 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         uint64_t miss_ns = 0;
         if (probe_slow_hook_for_test != nullptr) probe_slow_hook_for_test();  // the probe's seat
         warm_note_account(addr);
-        switch (flat_.account(addr, held)) {
+        const auto memo = memo_read_ != nullptr ? memo_read_->get_account(addr, held) : BlockReadMemo::Hit::kMiss;
+        if (memo != BlockReadMemo::Hit::kMiss) {
+            if (memo == BlockReadMemo::Hit::kPresent) row = held;
+            ++reads_.account_hits;
+            ++reads_.memo_hits;
+        } else switch (flat_.account(addr, held)) {
             case FlatCache::Hit::kPresent:
                 row = held;
                 ++reads_.account_hits;
@@ -228,6 +247,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
                 break;
             }
         }
+        if (memo_put_ != nullptr) memo_puts_ += memo_put_->put_account(memo_ticket_, addr, row);
         if (verify_trie_) verify_against_trie_(addr, row);
         // The halves pair with the counts: account_hit_ns is the whole window (the cache's probe is the
         // hits' work, the trie cross-check included), account_ns the miss case's -- the mdbx call, the
@@ -272,7 +292,12 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         uint64_t miss_ns = 0;
         if (probe_slow_hook_for_test != nullptr) probe_slow_hook_for_test();  // the probe's seat
         warm_note_slot(addr, key);
-        switch (flat_.storage(addr, key, held)) {
+        const auto memo = memo_read_ != nullptr ? memo_read_->get_storage(addr, key, held) : BlockReadMemo::Hit::kMiss;
+        if (memo != BlockReadMemo::Hit::kMiss) {
+            if (memo == BlockReadMemo::Hit::kPresent) v = held;
+            ++reads_.slot_hits;
+            ++reads_.memo_hits;
+        } else switch (flat_.storage(addr, key, held)) {
             case FlatCache::Hit::kPresent:
                 v = held;
                 ++reads_.slot_hits;
@@ -301,6 +326,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
                 break;
             }
         }
+        if (memo_put_ != nullptr) memo_puts_ += memo_put_->put_storage(memo_ticket_, addr, key, v);
         const auto ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count());
         if (from_db) reads_.slot_ns += miss_ns; else reads_.slot_hit_ns += ns;
         if (dbl_ != nullptr && !from_db) {
@@ -317,7 +343,8 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         return true;
     }
 
-    ByteView get_code(const evmc::bytes32& code_hash) const noexcept override {
+    ByteView get_code(const evmc::bytes32& code_hash,
+                        std::shared_ptr<const Bytes>* keep = nullptr) const noexcept override {
         const auto t0 = std::chrono::steady_clock::now();
         ByteView out{};
         bool from_db = false;
@@ -331,6 +358,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
                 held_codes_.push_back(held);
                 out = ByteView{held->data(), held->size()};
                 ++reads_.code_hits;
+                if (keep != nullptr) *keep = held;
             } catch (...) {
                 // No memory to keep it alive: it is read from mdbx below.
             }
@@ -352,7 +380,9 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             ++reads_.codes;
             from_db = true;
             if (c) {
-                flat_.fill_code(code_hash, *c);
+                // The block's own body, whether the fill copied it or the cache already held one.
+                const auto filled = flat_.fill_code(code_hash, *c);
+                if (keep != nullptr) *keep = filled;
                 out = *c;
             }
         }
@@ -597,6 +627,10 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     bool cache_locked_{false};
     mutable size_t cache_hits_{0}, cache_misses_{0};
     FlatCache::Reader flat_;
+    const BlockReadMemo* memo_read_{nullptr};
+    BlockReadMemo* memo_put_{nullptr};
+    uint64_t memo_ticket_{0};
+    mutable uint64_t memo_puts_{0};
     mutable std::vector<std::shared_ptr<const Bytes>> held_codes_;
     mutable ReadStats reads_{};
     mutable evmc::bytes32 root_{};

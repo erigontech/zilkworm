@@ -809,8 +809,9 @@ class RespecOverlay final : public zilkworm::HostBackend {
         out = v;
         return !evmc::is_zero(v);
     }
-    ByteView get_code(const evmc::bytes32& code_hash) const noexcept override {
-        const ByteView c = code_of(code_hash);
+    ByteView get_code(const evmc::bytes32& code_hash,
+                               std::shared_ptr<const Bytes>* held = nullptr) const noexcept override {
+        const ByteView c = code_of(code_hash, held);
         if (c.empty() && code_hash != evmone::state::Account::EMPTY_CODE_HASH) unserved_ = true;
         return c;
     }
@@ -824,10 +825,10 @@ class RespecOverlay final : public zilkworm::HostBackend {
     //! The bytes of a code hash: what the map holds of the code the block creates, else the inner backend's. What the inner
     //! backend answers is kept (a view of it stays valid as long as the backend does, which the port promises), so that the
     //! question "can this account's code be given?" costs the one read that running it costs.
-    ByteView code_of(const evmc::bytes32& h) const noexcept {
+    ByteView code_of(const evmc::bytes32& h, std::shared_ptr<const Bytes>* held) const noexcept {
         if (const Bytes* c = map_.code(h)) return ByteView{c->data(), c->size()};
         if (const auto it = served_.find(h); it != served_.end()) return it->second;
-        const ByteView v = inner_.get_code(h);
+        const ByteView v = inner_.get_code(h, held);
         try {
             served_.emplace(h, v);
         } catch (...) {
@@ -840,7 +841,7 @@ class RespecOverlay final : public zilkworm::HostBackend {
         return servable(h);
     }
     bool servable(const evmc::bytes32& h) const noexcept {
-        return h == evmone::state::Account::EMPTY_CODE_HASH || !code_of(h).empty();
+        return h == evmone::state::Account::EMPTY_CODE_HASH || !code_of(h, nullptr).empty();
     }
 
     const zilkworm::HostBackend& inner_;

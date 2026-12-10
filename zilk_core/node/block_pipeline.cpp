@@ -300,7 +300,8 @@ class PlaceholderBackend final : public ::zilkworm::HostBackend {
         out = evmc::bytes32{};
         return false;
     }
-    ByteView get_code(const evmc::bytes32& code_hash) const noexcept override {
+    ByteView get_code(const evmc::bytes32& code_hash,
+                               std::shared_ptr<const Bytes>* /*held*/ = nullptr) const noexcept override {
         keys_.push_back({2, {}, code_hash, 0});
         const auto body = db_.get_code(txn_, code_hash);
         return body ? *body : ByteView{};
@@ -657,30 +658,34 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         if (batch_.active()) db_.set_overlay(&batch_);
         overlay_quiet_.store(!batch_.active(), std::memory_order_release);  // a restart begins with a catch-up
     }
-    // The speculative workers.
+    // The speculative workers. The waker is made first; its touch thread skips while executing_.
+    if (cfg_.prewake != Prewake::Mode::kOff) {
+        prewake_ = std::make_unique<Prewake>(cfg_.prewake, cfg_.engine_cpu, &executing_);
+    }
     const unsigned n = std::max({cfg_.prewarm_threads, cfg_.prefetch_threads, 2u});
-    pool_threads_ = std::make_unique<ThreadPool>(n);
+    pool_threads_ = std::make_unique<ThreadPool>(n, prewake_.get());
     if (cfg_.front_overlap) {
         // The front pass's own workers (front_begin): decode, raw-byte hash and
         // senders of one payload while the engine thread goes on. Its size
         // follows the pool's, whose sender pass it takes over -- the same work
         // wants the same width.
-        front_pool_ = std::make_unique<ThreadPool>(n);
+        front_pool_ = std::make_unique<ThreadPool>(n, prewake_.get());
     }
+    if (cfg_.read_memo || cfg_.read_memo_random) read_memo_ = std::make_unique<BlockReadMemo>();
     if (const unsigned readers = certain_readers(cfg_); readers != 0) {
         // The readers of a block's certain keys (--p4-certain) and of its scout misses (--spec-scout): their own
         // threads, so the reads run beside execution and never on the engine thread. Four for the certain keys:
         // the speculative workers' reads are the other half of the drive's queue depth (see Config::warm_width).
-        certain_ = std::make_unique<CertainPrefetch>(db_, flat_cache_, readers);
+        certain_ = std::make_unique<CertainPrefetch>(db_, flat_cache_, readers, prewake_.get());
     }
     if (respec_enabled(cfg_)) {
         // The re-speculation's own threads (respec.hpp): the speculative pool runs one batch at a time and its threads are
         // warming trie paths when the serial pass starts.
         const unsigned t = cfg_.respec_threads;
-        respec_pool_ = std::make_unique<ThreadPool>(t);
+        respec_pool_ = std::make_unique<ThreadPool>(t, prewake_.get());
     }
     // Made here: threads made by the engine thread inherit its one-CPU pin.
-    if (cfg_.early_storage_fold && cfg_.early_fold_threads > 0) early_pool_ = std::make_unique<EarlyFoldPool>(cfg_.early_fold_threads);
+    if (cfg_.early_storage_fold && cfg_.early_fold_threads > 0) early_pool_ = std::make_unique<EarlyFoldPool>(cfg_.early_fold_threads, prewake_.get());
     if (cfg_.absent_filter != AbsenceFilter::Mode::kOff) {
         absent_ = std::make_shared<AbsenceFilter>(cfg_.absent_filter);
         db_.set_absent_filter(absent_);  // reads probe, commit_block/unwind_to insert
@@ -1769,6 +1774,17 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         auto& backend = held->backend.emplace(db_, *w, cfg_.verify_account_trie);
         backend.set_read_meter(&read_meter_);  // the device inflight meter samples the serial pass's lookups
         backend.set_flat_cache(flat_reader);
+        // --read-memo: off on the overlay and in a re-run; no putter of the last block is alive (joined at its hand-over).
+        if (read_memo_) {
+            const bool arm = cfg_.read_memo_random ? read_memo_arm(block.header.number) : cfg_.read_memo;
+            if (cfg_.read_memo_random) out.read_memo_arm = arm;
+            if (arm && !no_reuse_once_ && !plan.on_overlay()) {
+                read_memo_->begin(w->id());
+                backend.set_memo_reader(read_memo_.get());
+            } else {
+                read_memo_->end();
+            }
+        }
         // --log-detail (§1.7.3): the serial backend's cold reads join the block's histogram
         // when the exec stretch closes (below, at the read counts).
         backend.set_detail(cfg_.log_detail);
@@ -1782,10 +1798,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             return out;
         }
         state.attach_host(backend, recorder_);
+        state.set_probe_meter(cfg_.log_detail);  // the rebase lap's split rides the detail line
         // --rebase-acct: the block's arm, before its first read; random draws by the number.
         const bool rebase_acct = cfg_.rebase_acct_random ? rebase_acct_arm(block.header.number) : cfg_.rebase_acct;
         if (cfg_.rebase_acct || cfg_.rebase_acct_random) out.rebase_acct_arm = rebase_acct;
         state.set_rebase_acct(rebase_acct);
+        state.set_code_ref(cfg_.loop_code_ref);  // --loop-code-ref: the block's code bodies by reference
 
         // Ancestors, for BLOCKHASH and for check_root's prev-root lookup. The cache has them from the
         // previous block when its head is this block's parent (ancestor_cache.hpp); otherwise they
@@ -1957,6 +1975,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                            held->spec_jobs, held->spec_chains, held->node_cache, held->reuse_table,
                                            held->warm_queue, held->warm_late_queue, held->respec, held->anc_set,
                                            plan.on_overlay() ? db_.overlay() : nullptr);
+        if (read_memo_ && read_memo_->open()) sp.read_memo = read_memo_.get();
         if (cfg_.log_detail) {
             for (const auto& tx : block.transactions) {
                 if (tx.to) sp.stat_bloom.add(*tx.to);
@@ -2322,6 +2341,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             }
             out.reuse_first_mismatch = rs.first_mismatch;
             out.us.ser = serial_figures(reuse_table->ser);
+            // The rebase lap's split (DirectState's probe meter, ns -> us like serial_figures).
+            out.us.ser.slot_note = static_cast<uint32_t>(std::min<uint64_t>(state.probe_slot_note_ns() / 1000, UINT32_MAX));
+            out.us.ser.slot_notes = state.probe_slot_notes();
+            out.us.ser.code_copy = static_cast<uint32_t>(std::min<uint64_t>(state.probe_code_copy_ns() / 1000, UINT32_MAX));
+            out.us.ser.code_copies = state.probe_code_copies();
             out.us.ser.mark_ns = serial_mark_ns_;
             out.us.ser.reexec_l = rs.reexec_l;
             out.us.ser.reexec_gap1 = rs.reexec_gap1;
@@ -2514,7 +2538,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // too. So after the cache has answered anything for this block, any failed check is
         // taken for the cache's until a run from the database says otherwise.
         auto flat_served = [&] {
-            return flat_cache_.enabled() && !no_reuse_once_ && flat_cache_.stats().hits() > flat0.hits();
+            return (flat_cache_.enabled() && !no_reuse_once_ && flat_cache_.stats().hits() > flat0.hits()) ||
+                   backend.read_stats().memo_hits > 0;
         };
         // What the re-run line says besides the failure: that the cache was dropped for it.
         const std::string flat_note = flat_cache_.enabled() ? " (flat cache cleared)" : "";
@@ -2566,6 +2591,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.flat_main_acc_hits = rs.account_hits;
             out.flat_main_slot_hits = rs.slot_hits;
             out.flat_main_code_hits = rs.code_hits;
+            out.memo_hits = static_cast<uint32_t>(rs.memo_hits);
+            out.memo_puts = read_memo_ && read_memo_->open() ? static_cast<uint32_t>(read_memo_->puts()) : 0;
             out.flat_main_acc_hit_us = static_cast<uint32_t>(std::min<uint64_t>(rs.account_hit_ns / 1000, UINT32_MAX));
             out.flat_main_slot_hit_us = static_cast<uint32_t>(std::min<uint64_t>(rs.slot_hit_ns / 1000, UINT32_MAX));
             out.flat_main_code_hit_us = static_cast<uint32_t>(std::min<uint64_t>(rs.code_hit_ns / 1000, UINT32_MAX));

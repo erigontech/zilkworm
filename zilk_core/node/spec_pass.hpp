@@ -337,6 +337,7 @@ struct SpecPass {
     std::thread* const respec_launcher;   //!< the pipeline's thread that drives the re-speculation's pool
     const BlockPipeline::Config& cfg;
     HostDb& db;
+    BlockReadMemo* read_memo{nullptr};  //!< --read-memo: the workers put their answers here (null off)
     ThreadPool& pool_threads;
     ThreadPool* respec_pool;  //!< null when the re-speculation is off (Config::respec)
     Block& block;

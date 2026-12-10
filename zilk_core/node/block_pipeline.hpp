@@ -33,6 +33,7 @@
 #include <zilk_core/node/catchup_batch.hpp>
 #include <zilk_core/node/collecting_node_sink.hpp>
 #include <zilk_core/node/commit_runner.hpp>
+#include <zilk_core/node/block_read_memo.hpp>
 #include <zilk_core/node/certain_prefetch.hpp>
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/front_pass.hpp>
@@ -41,6 +42,7 @@
 #include <zilk_core/node/thread_pool.hpp>
 #include <zilk_core/node/txpool.hpp>
 #include <zilk_core/node/read_meter.hpp>  // the device inflight meter
+#include <zilk_core/node/prewake.hpp>     // --prewake
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/pipeline_util.hpp>  // CgroupSample (--log-detail §1.7.4)
 #include <zilk_core/node/fault_attrib.hpp>   // the fa meter (plan 4 item 7)
@@ -259,6 +261,10 @@ class BlockPipeline {
         //! --respec-late-sweep random: each block draws on/off (a hash of its number) and its VALID line says which
         //! (late_sweep). Wins over respec_late_sweep.
         bool respec_late_sweep_random{false};
+        //! --read-memo: the engine reads the block's worker answers (BlockReadMemo) before the flat cache.
+        bool read_memo{false};
+        //! --read-memo random: each block draws on/off (a hash of its number); the VALID line says which (read_memo).
+        bool read_memo_random{false};
         //! --note-after-reply: the engine API's post-execute bookkeeping (the probe, the notes, the pool's
         //! settled mark, the VALID line) runs after the reply has gone out. random: each block draws.
         bool note_after_reply{false};
@@ -384,6 +390,11 @@ class BlockPipeline {
         //! balance is its validation threshold, not a read. Off: the exact sender
         //! balance and the strict EIP-7702 check, as before.
         bool reuse_per_field{false};
+        //! --prewake: wake the idle per-block threads (the speculative/front/respec
+        //! pools, the certain readers, the early folds) at a newPayload request's first
+        //! bytes, so their cores have left the deep C-states of an idle wait before the
+        //! work arrives, and touch engine_cpu from a pinned thread. Off: nothing.
+        Prewake::Mode prewake{Prewake::Mode::kOff};
         //! Pin the thread that executes blocks to this CPU (-1 = no pinning)
         //! while it executes one: the serial pass gets a core of its own while
         //! the speculative workers run beside it. The threads it starts leave
@@ -581,6 +592,9 @@ class BlockPipeline {
         //! --rebase-acct: the account path's DB-answered probes sit in the flat stores (probe_slots.hpp) instead
         //! of the nested per-address containers; random: per block, by the number, and the VALID line says which.
         bool rebase_acct{false}, rebase_acct_random{false};
+        //! --loop-code-ref: a first-touched code body is kept by reference (the backend's shared body) in the state and
+        //! the recorder instead of copied twice, and the recorder's slot note resolves the account once per run.
+        bool loop_code_ref{false};
         //! --p4-certain: the front pass hands the certain keys of the transactions the pool did not pre-execute
         //! -- senders, `to`s and their code, access lists, EIP-7702 targets -- to a small pool of readers that
         //! runs beside execution, ahead of the workers (certain_prefetch.hpp). Random: per block, VALID line
@@ -680,6 +694,10 @@ class BlockPipeline {
     //! The config this pipeline was made with (read-only: EngineApi reads
     //! log_detail to shape the VALID line).
     const Config& config() const noexcept { return cfg_; }
+
+    //! --prewake's waker (null when off): the HTTP server calls request_start() at
+    //! the first bytes of an engine_newPayload request.
+    Prewake* prewake() noexcept { return prewake_.get(); }
 
     //! Hashes of transactions in the next block that the pool has already
     //! pre-executed on the current head; execute() leaves them out of its own
@@ -1168,6 +1186,7 @@ class BlockPipeline {
     //! executing_block_ names the block execute() is running, so a different payload's dispatch does not
     //! take the readers from it.
     std::unique_ptr<CertainPrefetch> certain_;
+    std::unique_ptr<BlockReadMemo> read_memo_;  //!< --read-memo (null off)
     //! --spec-scout auto: ScoutAuto::pack of the state scout_auto_step keeps over the blocks so far.
     std::atomic<uint64_t> scout_auto_{0};
     std::mutex certain_skip_mu_;
@@ -1176,6 +1195,8 @@ class BlockPipeline {
     uint64_t certain_skip_block_{0};
     bool certain_skip_set_{false};
     std::atomic<uint64_t> executing_block_{0};
+    //! --prewake's waker, before the pools: they attach to it (null when off).
+    std::unique_ptr<Prewake> prewake_;
     //! Workers for the per-block parallel passes (senders, speculation,
     //! prefetch), kept across blocks.
     std::unique_ptr<ThreadPool> pool_threads_;

@@ -255,6 +255,9 @@ struct Outcome {
             uint32_t validate_first{0}, validate_mdbx{0};
             uint32_t reexec_n{0}, reexec_first{0}, reexec_mdbx{0};
             uint32_t nocap_n{0}, nocap_first{0}, nocap_mdbx{0};
+            //! The rebase lap's split (--log-detail): the recorder's slot notes and the first-touched code bodies
+            //! copied twice (the recorder's and the state's intern), and how many each covered.
+            uint32_t slot_note{0}, slot_notes{0}, code_copy{0}, code_copies{0};
             //! Plan 6 idea 0: the block's three costliest no-capture executions (Silkworm::NocapTx,
             //! by db_us + evm_us with --log-detail, db_us alone without), nocap_top_n of them. "ser_nocap_top" on the line.
             ::silkworm::NocapTx nocap_top[::silkworm::SerialStats::kTopNocap];
@@ -475,6 +478,10 @@ struct Outcome {
     std::optional<uint32_t> exec_cap_us;
     //! The block's late-sweep arm under --respec-late-sweep random; unset otherwise.
     std::optional<bool> late_sweep_arm;
+    //! The block's --read-memo random arm; unset otherwise.
+    std::optional<bool> read_memo_arm;
+    //! --read-memo: the engine's reads the block memo answered; the workers' entries in it.
+    uint32_t memo_hits{0}, memo_puts{0};
     //! The block's --spec-race-serial random arm; unset otherwise.
     std::optional<bool> srace_arm;
     //! The block's --map3-async random arm; unset otherwise.

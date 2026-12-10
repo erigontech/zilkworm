@@ -1805,7 +1805,8 @@ class PfFaulty final : public ::zilkworm::HostBackend {
     bool get_storage(const evmc::address& a, const evmc::bytes32& k, evmc::bytes32& out) const noexcept override {
         return inner_->get_storage(a, k, out);
     }
-    silkworm::ByteView get_code(const evmc::bytes32& h) const noexcept override { return inner_->get_code(h); }
+    silkworm::ByteView get_code(const evmc::bytes32& h,
+                               std::shared_ptr<const Bytes>* held = nullptr) const noexcept override { return inner_->get_code(h, held); }
     std::optional<silkworm::ByteView> get_node(const evmc::bytes32& h) const noexcept override {
         if (mode_ == Mode::kMissing) return std::nullopt;  // no hash table to fall back on
         return inner_->get_node(h);

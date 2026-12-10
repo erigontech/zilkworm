@@ -309,6 +309,10 @@ struct alignas(64) SerialStats {
         uint32_t db_total() const noexcept { return db[0] + db[1] + db[2]; }
     };
     Phase phase[kIds];
+    //! --log-detail: the rebase lap's split (DirectState's probe meter), ns of the recorder's slot notes and of
+    //! the first-touched code bodies' two copies (the recorder's and the state's intern), and how many each covered.
+    uint64_t slot_note_ns{0}, code_copy_ns{0};
+    uint32_t slot_notes{0}, code_copies{0};
     //! Keys the checks asked the state for, by kind: the loops' iterations, a failing check's up to the observation that
     //! failed. A key the state already held cost no backend read (`first` counts those that did).
     uint32_t keys[BackendReads::kKinds]{};

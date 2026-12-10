@@ -55,9 +55,10 @@ class ProbedBackend final : public ::zilkworm::HostBackend {
         probe_(1, a, key);
         return inner_.get_storage(a, key, out);
     }
-    ByteView get_code(const evmc::bytes32& code_hash) const noexcept override {
+    ByteView get_code(const evmc::bytes32& code_hash,
+                               std::shared_ptr<const Bytes>* held = nullptr) const noexcept override {
         probe_(2, evmc::address{}, code_hash);
-        return inner_.get_code(code_hash);
+        return inner_.get_code(code_hash, held);
     }
     std::optional<ByteView> get_node(const evmc::bytes32& h) const noexcept override { return inner_.get_node(h); }
     std::optional<std::pair<evmc::bytes32, ByteView>> get_node_at(const evmc::bytes32& owner,
@@ -102,6 +103,7 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
                         }
                     } hist_join{be, hist};
                     be.set_flat_cache(flat_reader);
+                    be.set_memo_putter(read_memo);  // --read-memo
                     silkworm::RespecWorker worker{block, *cfg.chain, be, run.map(), anc_set->hashes,
                                          cfg.log_detail ? &k_respec : nullptr};
                     run.work(worker, respec_cancel,
@@ -291,6 +293,7 @@ void SpecPass::worker(unsigned t) {
                 }
             } hist_join{be, hist};
             be.set_flat_cache(flat_reader);
+            be.set_memo_putter(read_memo);  // --read-memo
             // A test's or a harness's probe before every read that reaches the database, if there is one.
             std::optional<ProbedBackend> probed;
             if (th && th->spec_read_probe_for_test) probed.emplace(be, th->spec_read_probe_for_test);
@@ -688,6 +691,7 @@ void SpecPass::chain_warm(const HostDb::Txn& txn) {
         chain_warm_runs.fetch_add(1, std::memory_order_relaxed);
         DbHostBackend be{db, txn};
         be.set_flat_cache(flat_reader);
+        be.set_memo_putter(read_memo);  // --read-memo
         std::vector<uint8_t> blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
         ::zilkworm::DirectState st{std::span<uint8_t>{blob.data(), blob.size()}};
         if (!st.sanitize()) return;

@@ -40,9 +40,12 @@ inline constexpr uint64_t kWarmYieldSalt = 0x1b8735931b873593ull;
 inline constexpr uint64_t kChainWarmSalt = 0x2f4a7c15d3e9b861ull;
 inline constexpr uint64_t kWarmReadsSalt = 0x4f1bbcd6c0e7a2d3ull;
 inline constexpr uint64_t kExtentPrefaultSalt = 0x7e2a91c4b3d6508full;
+inline constexpr uint64_t kReadMemoSalt = 0x3a8f05c5d1b7e94dull;
+inline constexpr uint64_t kPrewakeSalt = 0x27d4eb2f165667c5ull;
 
 //! --respec-late-sweep random: the block's arm (1 = sweep kept going).
 inline bool late_sweep_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kLateSweepSalt) & 1) != 0; }
+inline bool read_memo_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kReadMemoSalt) & 1) != 0; }
 //! --map3-async random: the block's arm (1 = the third round's map is filled off the engine thread).
 inline bool map3_async_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kMap3AsyncSalt) & 1) != 0; }
 //! --fed-defer random: the block's arm (1 = the fed hook's third-round supersede waits for map3_'s readers).
@@ -92,6 +95,10 @@ inline bool serial_race_arm(uint64_t block_number) noexcept {
 //! --payload-scan random: the arm (1 = scanned) of the request with this counter value.
 inline bool payload_scan_arm(uint64_t request_counter) noexcept {
     return (splitmix64(request_counter ^ kPayloadScanSalt) & 1) != 0;
+}
+//! --prewake random: the arm (1 = woken) of the newPayload request with this counter value.
+inline bool prewake_arm(uint64_t request_counter) noexcept {
+    return (splitmix64(request_counter ^ kPrewakeSalt) & 1) != 0;
 }
 //! --note-after-reply random: the block's arm (1 = the note runs after the reply).
 inline bool note_after_reply_arm(uint64_t block_number) noexcept {

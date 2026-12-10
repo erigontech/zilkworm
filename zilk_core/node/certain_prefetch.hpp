@@ -115,8 +115,11 @@ class CertainPrefetch {
         uint64_t scout_us{0};    //!< the readers' time over them
     };
 
-    CertainPrefetch(HostDb& db, FlatCache& flat, unsigned threads)
-        : db_{db}, flat_{flat}, readers_{std::max(1u, threads)} {
+    //! `prewake`: --prewake's waker (null when off); an idle reader it nudges spins
+    //! kPrewakeSpinUs on its core and waits again.
+    CertainPrefetch(HostDb& db, FlatCache& flat, unsigned threads, Prewake* prewake = nullptr)
+        : db_{db}, flat_{flat}, prewake_{prewake}, readers_{std::max(1u, threads)} {
+        if (prewake_ != nullptr) prewake_->attach(cv_, static_cast<unsigned>(readers_.size()));
         for (auto& t : readers_) t = std::thread([this] { run_(); });
     }
     ~CertainPrefetch() {
@@ -291,17 +294,32 @@ class CertainPrefetch {
 
     void run_() noexcept {
         cpus::restore_startup();
-        uint64_t seen = 0;
+        uint64_t seen = 0, prewake_seen = 0;
+        const auto nudged = [&] { return prewake_ != nullptr && prewake_->nudged(prewake_seen); };
         for (;;) {
             std::shared_ptr<Block> b;
             {
                 std::unique_lock lk{mu_};
-                cv_.wait(lk, [&] { return stop_all_ || (active_ != nullptr && gen_ != seen); });
+                cv_.wait(lk, [&] { return stop_all_ || (active_ != nullptr && gen_ != seen) || nudged(); });
                 if (stop_all_) return;
+                if (!(active_ != nullptr && gen_ != seen)) {  // nudged and no block: spin
+                    prewake_seen = prewake_->epoch();
+                    prewake_->note_spin();
+                    lk.unlock();  // never spin under the pool's lock
+                    // Poll in slices: a block published mid-spin starts at once, never after the spin.
+                    const auto end = std::chrono::steady_clock::now() + std::chrono::microseconds(kPrewakeSpinUs);
+                    while (gen_.load(std::memory_order_relaxed) == seen &&
+                           std::chrono::steady_clock::now() < end) {
+                        prewake_spin_us(kPrewakeSpinSliceUs);
+                    }
+                    continue;
+                }
                 b = active_;
-                seen = gen_;
+                seen = gen_.load(std::memory_order_relaxed);
             }
             read_block_(b);
+            // A wake that landed while this reader was busy was for nothing: it was runnable all along.
+            if (prewake_ != nullptr) prewake_seen = prewake_->epoch();
         }
     }
 
@@ -429,13 +447,14 @@ class CertainPrefetch {
 
     HostDb& db_;
     FlatCache& flat_;
+    Prewake* prewake_{nullptr};         // --prewake: null when off
     std::vector<std::thread> readers_;  //!< last: they start in the constructor
     mutable std::mutex mu_;
     std::condition_variable cv_;
     std::shared_ptr<Block> active_;
     uint64_t finished_{0};  //!< the last block execute() finished: its late publish is dropped
     uint64_t published_{0};  //!< publishes attempted (a test)
-    uint64_t gen_{0};       //!< one per publish and per finish: a reader waits while it has not changed
+    std::atomic<uint64_t> gen_{0};  //!< one per publish and per finish; atomic so a prewake spin can poll it
     bool stop_all_{false};
 };
 

@@ -136,10 +136,11 @@ class ScoutBackend final : public ::zilkworm::HostBackend {
         return present;
     }
 
-    ByteView get_code(const evmc::bytes32& h) const noexcept override {
+    ByteView get_code(const evmc::bytes32& h,
+                               std::shared_ptr<const Bytes>* held = nullptr) const noexcept override {
         if (mode_ == Mode::kReal) {
             hit_(WarmKey::code(h));
-            return inner_.get_code(h);
+            return inner_.get_code(h, held);
         }
         if (code_miss_for_test_) {
             miss_(WarmKey::code(h), false);
@@ -151,7 +152,7 @@ class ScoutBackend final : public ::zilkworm::HostBackend {
         }
         if (body == nullptr) {
             if (filter_absent_([&](const AbsenceFilter& f) { return f.probe_code(h); })) return {};
-            if (budget_read_()) return inner_.get_code(h);
+            if (budget_read_()) return inner_.get_code(h, held);
             miss_(WarmKey::code(h), false);
             return {};
         }
@@ -161,6 +162,7 @@ class ScoutBackend final : public ::zilkworm::HostBackend {
             miss_(WarmKey::code(h), false);
             return {};
         }
+        if (held != nullptr) *held = body;
         note_(WarmKey::code(h), static_cast<uint32_t>(body->size()));
         return ByteView{body->data(), body->size()};
     }

@@ -76,7 +76,8 @@ class MemBackend final : public HostBackend {
     explicit MemBackend(const MemNodes& n, uint32_t fallback_every = 0) : n_{n}, every_{fallback_every} {}
     bool get_account(const evmc::address&, zilkworm::Account&) const noexcept override { return false; }
     bool get_storage(const evmc::address&, const evmc::bytes32&, evmc::bytes32&) const noexcept override { return false; }
-    ByteView get_code(const evmc::bytes32&) const noexcept override { return {}; }
+    ByteView get_code(const evmc::bytes32&,
+                               std::shared_ptr<const Bytes>* /*held*/ = nullptr) const noexcept override { return {}; }
     std::optional<ByteView> get_node(const evmc::bytes32& h) const noexcept override {
         const auto it = n_.by_hash.find(hkey(h));
         if (it == n_.by_hash.end()) return std::nullopt;

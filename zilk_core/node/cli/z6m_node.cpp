@@ -659,6 +659,13 @@ void usage() {
         "                         per-address hash containers; identical witness, BAL, diff and\n"
         "                         root. default on; random: per block (a hash of its number).\n"
         "                         VALID line: rebase_acct 0/1\n"
+        "  --loop-code-ref <on|off>\n"
+        "                         keep a first-touched code body by reference (the backend's shared\n"
+        "                         body) in the state and the recorder instead of copying it twice in\n"
+        "                         the rebase lap, and resolve the recorder's slot record once per\n"
+        "                         account run instead of once per slot; a copy only when the backend\n"
+        "                         holds no shared body. identical witness, BAL, diff and root.\n"
+        "                         default off. line: ser_code_copy, ser_slot_note\n"
         "  --prewarm-threads <n>  speculatively execute the block's transactions on\n"
         "                         <n> threads first, to pull its read set into\n"
         "                         memory (default 64; 0 = off)\n"
@@ -694,6 +701,10 @@ void usage() {
         "                         expires costs its time and changes nothing. Unmeasured: a claim\n"
         "                         during the grace starts the transaction from scratch while the\n"
         "                         engine idles -- expect no gain; measure before enabling\n"
+        "  --read-memo <on|off|random>\n"
+        "                         the engine reads the block's speculative workers' backend\n"
+        "                         answers (a lock-free table, same snapshot only) before the shared\n"
+        "                         flat cache (default off; random: a draw per block)\n"
         "  --respec-late-sweep <on|off|random>\n"
         "                         with the race, keep the plan's sweep going after the cap\n"
         "                         (default on): a first capture that publishes late is predicted\n"
@@ -808,6 +819,17 @@ void usage() {
         "                         shape takes the parse it would without it (default on). random: each\n"
         "                         newPayload request draws scan or parse (a hash of a counter); its\n"
         "                         VALID line has scan 0/1\n"
+        "  --prewake <off|on|random>\n"
+        "                         at the first bytes of an engine_newPayload request (before\n"
+        "                         its body is read), wake our idle per-block threads -- the\n"
+        "                         speculative/front/respec pools, the certain readers, the\n"
+        "                         early folds -- so their cores have left a deep C-state\n"
+        "                         before the work arrives; each spins <= 200 us and waits\n"
+        "                         again, and a busy thread is not touched. A thread pinned\n"
+        "                         to --engine-cpu touches that core too. Off: no thread,\n"
+        "                         no wake (default off). random: each newPayload request\n"
+        "                         draws wake or not (a hash of a counter); its VALID line\n"
+        "                         has prewake 0/1, prewake_woken and prewake_lead_us\n"
         "  --payload-sax <on|off>\n"
         "                         parse an engine_newPayload body in one pass,\n"
         "                         taking only what the branch reads, instead of\n"
@@ -1121,6 +1143,7 @@ int main(int argc, char** argv) {
     unsigned prewarm_threads = node_defaults::kPrewarmThreads;
     unsigned warm_width = node_defaults::kWarmWidth;  // BlockPipeline::Config::warm_width stays 24
     bool warm_width_given = false;
+    Prewake::Mode prewake = Prewake::Mode::kOff;  // --prewake
     bool respec = node_defaults::kRespec;  // --respec: the node's default on (Config's is off)
     bool respec_given = false;  // the warnings below are for an explicit --respec only: it is on by default
     unsigned respec_threads = node_defaults::kRespecThreads;
@@ -1131,6 +1154,7 @@ int main(int argc, char** argv) {
     bool respec_late_sweep = node_defaults::kRespecLateSweep;  // --respec-late-sweep: the plan's sweep kept going after the cap
     bool respec_late_sweep_given = false;
     bool respec_late_sweep_random = false;  // --respec-late-sweep random
+    bool read_memo = false, read_memo_random = false;  // --read-memo
     bool map3_async = node_defaults::kMap3Async;  // --map3-async: the third round's map filled off the engine thread
     bool map3_async_given = false;
     bool map3_async_random = false;  // --map3-async random
@@ -1144,6 +1168,7 @@ int main(int argc, char** argv) {
     bool respec_job_gas_given = false;
     bool respec_job_gas_random = false;  // --respec-job-gas random
     std::optional<Knob> rebase_acct;  // --rebase-acct: the account path's probes in the flat stores
+    std::optional<Knob> loop_code_ref;  // --loop-code-ref: first-touched code bodies and slot notes by reference
     unsigned respec_rounds = node_defaults::kRespecRounds;  // production runs 3; 2-vs-3 is a later measured step (plan step 15)
     bool respec_rounds_given = false;
     size_t node_cache_mb = 16384;
@@ -1679,6 +1704,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (!num("--respec-claim-grace-us", respec_claim_grace_us, 0, 1000000)) return 2;
             respec_claim_grace_us_given = true;
         }
+        else if (a == "--read-memo") {
+            const auto k = parse_knob(next("--read-memo"), true);
+            if (!k) { std::fprintf(stderr, "--read-memo: on, off or random\n"); return 2; }
+            read_memo = *k == Knob::On;
+            read_memo_random = *k == Knob::Random;
+        }
         else if (a == "--respec-late-sweep") {
             const std::string v = next("--respec-late-sweep");
             const auto k = parse_knob(v, true);
@@ -1714,6 +1745,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--rebase-acct") {
             rebase_acct = parse_knob(next("--rebase-acct"), true);
             if (!rebase_acct) { std::fprintf(stderr, "--rebase-acct: on, off or random\n"); return 2; }
+        }
+        else if (a == "--loop-code-ref") {
+            loop_code_ref = parse_knob(next("--loop-code-ref"), /*allow_random=*/false);
+            if (!loop_code_ref) { std::fprintf(stderr, "--loop-code-ref: on or off\n"); return 2; }
         }
         else if (a == "--note-after-reply") {
             note_after_reply = parse_knob(next("--note-after-reply"), true);
@@ -1769,6 +1804,13 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (v == "on") payload_sax = true;
             else if (v == "off") payload_sax = false;
             else { std::fprintf(stderr, "--payload-sax: on or off\n"); return 2; }
+        }
+        else if (a == "--prewake") {
+            const std::string v = next("--prewake");
+            if (v == "off") prewake = Prewake::Mode::kOff;
+            else if (v == "on") prewake = Prewake::Mode::kOn;
+            else if (v == "random") prewake = Prewake::Mode::kRandom;
+            else { std::fprintf(stderr, "--prewake: off, on or random\n"); return 2; }
         }
         else if (a == "--payload-scan") {
             const std::string v = next("--payload-scan");
@@ -2330,6 +2372,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.prewarm_threads = prewarm_threads;
     pc.prefetch_skip_warmed = prefetch_skip_warmed;
     pc.warm_width = warm_width;
+    pc.prewake = prewake;
     pc.respec = respec;
     pc.respec_threads = respec_threads;
     pc.respec_rounds = static_cast<uint8_t>(respec_rounds);
@@ -2338,11 +2381,14 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.respec_claim_grace_us = respec_claim_grace_us;
     pc.respec_late_sweep = respec_late_sweep;
     pc.respec_late_sweep_random = respec_late_sweep_random;
+    pc.read_memo = read_memo;
+    pc.read_memo_random = read_memo_random;
     const auto knob_or = [](std::optional<Knob> k, bool dflt) { return k.value_or(dflt ? Knob::On : Knob::Off); };
     pc.note_after_reply = knob_or(note_after_reply, node_defaults::kNoteAfterReply) == Knob::On;
     pc.note_after_reply_random = note_after_reply == Knob::Random;
     pc.rebase_acct = knob_or(rebase_acct, node_defaults::kRebaseAcct) == Knob::On;
     pc.rebase_acct_random = rebase_acct == Knob::Random;
+    pc.loop_code_ref = loop_code_ref == Knob::On;  // default off, no node default
     pc.map3_async = map3_async;
     pc.map3_async_random = map3_async_random;
     pc.fed_defer = fed_defer;
@@ -2483,6 +2529,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("parallel_folds", parallel_folds);
         pr("payload_sax", payload_sax);
         pr("payload_scan", payload_scan + 2 * payload_scan_random);
+        pr("prewake", u(prewake));
         pr("pool_fill_keep", pc.pool_fill_keep);
         pr("pool_prewarm_threads", pc.pool_prewarm_threads);
         pr("pool_warm_dump", pc.pool_warm_dump);
@@ -2490,7 +2537,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("prefetch_skip_warmed", pc.prefetch_skip_warmed);
         pr("prefetch_threads", pc.prefetch_threads);
         pr("prewarm_threads", pc.prewarm_threads);
+        pr("read_memo", pc.read_memo + 2 * pc.read_memo_random);
         pr("rebase_acct", pc.rebase_acct + 2 * pc.rebase_acct_random);
+        pr("loop_code_ref", pc.loop_code_ref);
         pr("respec", pc.respec);
         pr("respec_job_gas_used", pc.respec_job_gas_used + 2 * pc.respec_job_gas_random);
         pr("respec_late_sweep", pc.respec_late_sweep + 2 * pc.respec_late_sweep_random);
@@ -2740,6 +2789,11 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     sc.port = port;
     sc.workers = workers;
     sc.jwt_secret = *secret;
+    // --prewake: the server wakes the pipeline's threads at a newPayload request's first bytes.
+    if (auto* pw = pipe->prewake()) {
+        sc.on_new_payload_start = [pw] { pw->request_start(); };
+        std::printf("prewake on (engine cpu %d)\n", pipe->config().engine_cpu);
+    }
     HttpServer server{sc, [&engine](std::string_view body) { return engine.handle(body); }};
     if (auto r = server.start(); !r) {
         std::fprintf(stderr, "cannot bind %s:%u\n", addr.c_str(), port);

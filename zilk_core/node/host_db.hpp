@@ -214,6 +214,8 @@ class HostDb {
 
         bool read_only() const noexcept { return read_only_; }
         MDBX_txn* raw() const noexcept { return txn_; }
+        //! The snapshot's mdbx txn id (0: none). Two read txns with one id see the same rows.
+        uint64_t id() const noexcept { return txn_ != nullptr ? mdbx_txn_id(txn_) : 0; }
         explicit operator bool() const noexcept { return txn_ != nullptr; }
 
         //! Scratch for the views get_node_at synthesizes (a stub leaf's RLP).
