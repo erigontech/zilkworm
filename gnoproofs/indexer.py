@@ -51,6 +51,7 @@ def range_log_fields(lg):
 SCHEMA_MAGIC = 0x474E5631
 REPLACED_RE = re.compile(r"block (\d+) was replaced \((0x[0-9a-fA-F]{64}) -> (0x[0-9a-fA-F]{64})\)")
 TERMINAL_KEYS = {"terminalHash (block hash)", "terminalStateRoot (state root)"}
+SETTLE_MS = ("waitMs", "preSendMs", "submitMs", "confirmMs", "postConfirmMs", "signerMs", "prepMs")
 RANGE_STAGES = ("witness", "block", "fold", "wrap", "calldata", "settle", "range")
 
 SCHEMA = """
@@ -594,6 +595,8 @@ class Indexer:
                              "hardwareId": e.get("hardwareId"), "proveMs": e.get("proveMs"),
                              "proofBytes": e.get("proofBytes"),
                              "remoteStageMs": e.get("remoteStageMs") if isinstance(e.get("remoteStageMs"), dict) else None}
+                if stage == "settle":
+                    sr[stage]["breakdown"] = {k: e[k] for k in SETTLE_MS if e.get(k) is not None} or None
                 upd["stage_real"] = json.dumps(sr)
                 if stage == "witness":
                     upd["witness_bytes"] = e.get("witnessBytes")

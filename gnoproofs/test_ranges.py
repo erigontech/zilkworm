@@ -99,6 +99,14 @@ class Lines(unittest.TestCase):
                          (52000, 31000, 2, 2, "Sepolia", 4625304, "https://e/tx/0x101"))
         self.assertEqual((ln["proved_s"], ln["settle_s"]), (34.0, 49.0))
 
+    def test_settle_breakdown_passes_through(self):
+        db = today()
+        bd = {"waitMs": 1839, "preSendMs": 0, "submitMs": 1854, "confirmMs": 5901, "postConfirmMs": 630, "signerMs": 16625, "prepMs": 8121}
+        db.execute("UPDATE aggregate SET stage_real=? WHERE prover_id=? AND range_from=101", (json.dumps({"settle": {"breakdown": bd}}), Z))
+        self.assertEqual(ranges.detail(db, 101, 110, now=NOW)["settlement"]["breakdown"], bd)
+        ln = ranges.lines(db, now=NOW, head=125)["items"]
+        self.assertEqual((ln[2]["settlement"]["breakdown"], "breakdown" in ln[3]["settlement"]), (bd, False))
+
     def test_ready_ms_per_leg_from_the_last_block(self):
         db = today()
         ln = ranges.lines(db, now=NOW, head=125)["items"]

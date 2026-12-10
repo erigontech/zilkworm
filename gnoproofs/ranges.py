@@ -194,6 +194,9 @@ def line(key, legs, sett, last_ts, now, active, explorers, full=False, scanned=N
     note = next((row[r]["note"] for _, r, _ in SYSTEMS if row[r].get("note") and not NOTE_DONE.match(row[r]["note"])), None)
     out["note"] = note.replace("skipped: ", "not posted: ") if note else None
     out["settlement"] = st if st["state"] != "none" or sett else None
+    bd = next((b for a in legs.values() for b in [(json.loads(a["stage_real"] or "{}").get("settle") or {}).get("breakdown")] if b), None)
+    if out["settlement"] and bd:
+        out["settlement"] = dict(out["settlement"], breakdown=bd)
     states = [x["state"] for x in (out[n] for n, _, _ in SYSTEMS) if x]
     if st["state"] == "proved":
         out["state"] = "settled"

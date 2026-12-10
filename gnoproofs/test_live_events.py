@@ -65,6 +65,7 @@ class LiveSlice(unittest.TestCase):
             if (r["range_from"], r["range_to"]) in settled:
                 self.assertEqual((r["settle_note"], r["settle_contract"][:6]), ("2 of 2 on Sepolia", "0x7ac9"))
                 self.assertTrue(r["tx_hash"] and r["settle_gas"] and r["settle_block"] and r["terminal_hash"], dict(r))
+                self.assertEqual(set(sr["settle"]["breakdown"]), {"submitMs", "confirmMs"})
 
     def test_block_proofs_carry_span_time_and_hardware(self):
         n = sum(1 for e in self.ev if e.get("stage") == "block" and e.get("status") == "proven")
