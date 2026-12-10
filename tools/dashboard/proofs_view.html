@@ -618,8 +618,10 @@ function proofSystems(){
   const ps = D.proof_systems, host = clear($("psysBody"));
   if (!Array.isArray(ps) || !ps.length){ $("psys").classList.add("hidden"); return; }
   $("psys").classList.remove("hidden");
-  host.append(...ps.map(x => h("div", null, h("h3", null, x.name), dl((x.rows || []).map(r => [r[0], r[1]])))));
+  host.append(...ps.map(x => h("div", null, h("h3", null, x.name), dl((x.rows || []).map(r => [r[0], r[1]])))),
+    h("div", null, h("h3", null, "Post-quantum"), h("p", {id:"pq"}, PQ_NOTE)));
 }
+const PQ_NOTE = "The Airbender wrap is post-quantum safe: it is hash-based (keccak256 Merkle commitments and Proth120 field arithmetic), with no pairing and no trusted setup; its soundness is conjectured, not proven. The ZisK wrap is a pairing-based SNARK (pilfflonk over BN254) and is not. The 2 of 2 as a whole is not post-quantum safe: the ZisK leg is not, and L1 settlement relies on ECDSA signatures.";
 function verifyIt(){
   const v = D.verify, host = clear($("verBody")), sum = clear($("verSum"));
   if (!v){ $("ver").classList.add("hidden"); return; }

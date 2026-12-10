@@ -124,6 +124,19 @@ class SettledColumn(unittest.TestCase):
         self.assertIn('Object.assign(settledCell(r), {className:"st"})', src)
 
 
+class PostQuantum(unittest.TestCase):
+    def test_panel_note_scopes_the_claim_to_the_airbender_wrap(self):
+        note = re.search(r'const PQ_NOTE = "([^"]+)";', page()).group(1)
+        self.assertIn("The Airbender wrap is post-quantum safe: it is hash-based", note)
+        self.assertIn("no pairing and no trusted setup; its soundness is conjectured, not proven", note)
+        self.assertIn("The ZisK wrap is a pairing-based SNARK (pilfflonk over BN254) and is not", note)
+        self.assertIn("The 2 of 2 as a whole is not post-quantum safe", note)
+        self.assertIn('h("p", {id:"pq"}, PQ_NOTE)', page())
+        sheet = open(os.path.join(HERE, "..", "..", "docs", "rollup", "security_sheet.md")).read()
+        self.assertIn("| Post-quantum | Yes for the wrap verifier", sheet)
+        self.assertIn("The 2 of 2 as a whole is not post-quantum safe", sheet)
+
+
 class TimeColumn(unittest.TestCase):
     def test_utc_clock_and_date_when_not_today(self):
         # NOW is 2027-01-15 08:00:00 UTC
