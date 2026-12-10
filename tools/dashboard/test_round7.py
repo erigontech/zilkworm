@@ -217,3 +217,15 @@ class EezSettlement(unittest.TestCase):
         self.assertIn('x.standalone ? h("p", {class:"small"}, "also verified by the standalone range verifier"', pv)
         self.assertIn('ls.via === "eez" ? "acceptance" : "receipt"', ui)
         self.assertIn("a.plain{color:inherit;text-decoration:none}", read("ui.css"))
+
+
+class ProofsOrder(unittest.TestCase):
+    def test_last_hour_is_the_last_section(self):
+        p = read("proofs_view.html")
+        main = p[p.index("<main"):p.index("</main>")]
+        order = ['id="track"', 'id="flight"', 'id="ranges"', 'id="aboutH"', 'id="winH"', 'id="win"', 'class="figs', 'id="cSettle"', 'id="cCover"']
+        for a, b in zip(order, order[1:]):
+            self.assertLess(main.index(a), main.index(b), (a, b))
+        self.assertEqual(main.count("<section"), main[:main.index('id="winH"')].count("<section"))  # nothing after it
+        self.assertIn('<section class="sec first" aria-labelledby="rH">', p)
+        self.assertIn('$("win").onclick', p)

@@ -275,7 +275,7 @@ class Pages(unittest.TestCase):
     def test_proofs_page_order_header_and_words(self):
         page = self.read("proofs_view.html")
         body = page[page.index("<main"):page.index("</main>")]
-        order = ['id="pill"', 'id="tHead"', 'class="charts"', 'id="ranges"', "About this deployment", 'id="what"', 'id="notes"']
+        order = ['id="pill"', 'id="ranges"', "About this deployment", 'id="what"', 'id="notes"', 'id="tHead"', 'class="charts"']  # The last hour last (owner)
         self.assertEqual([body.index(x) for x in order], sorted(body.index(x) for x in order))
         self.assertNotIn("c.reason}", page)
         self.assertIn("title:c.reason", page)

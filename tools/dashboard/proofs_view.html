@@ -20,7 +20,22 @@
     <div class="flight inflight" id="flight" aria-live="off"></div>
   </section>
 
-  <section class="sec first" aria-labelledby="winH">
+  <section class="sec hidden" id="focus"></section>
+
+  <section class="sec first" aria-labelledby="rH">
+    <div class="sech"><h2 id="rH">Ranges</h2><span class="sub">newest first; select a range for its blocks and proofs</span><span class="grow"></span>
+      <form class="tfind" id="find"><label for="findN">Block</label><input id="findN" inputmode="numeric" pattern="[0-9]*" placeholder="number" autocomplete="off"><button class="btn" type="submit">Find</button></form></div>
+    <div id="ranges" aria-busy="true"><div class="empty">Loading the ranges.</div></div>
+    <div class="more hidden" id="moreRow"><button class="btn" id="older" type="button">Older ranges</button></div>
+  </section>
+
+  <section class="sec" aria-labelledby="aboutH">
+    <div class="sech"><h2 id="aboutH">About this deployment</h2></div>
+    <p class="ctx about1" id="what">A demo of Gnosis Chain as a rollup that settles on Ethereum, the direction GnosisDAO approved in <span data-doc="gip_153">GIP-153</span>: every 10 Gnosis blocks are proved by both ZisK and Airbender, and a contract on Sepolia settles the range only when both proofs verify. Execution is proved; block data and consensus are still Gnosis's own.</p>
+    <div class="notes" id="notes"></div>
+  </section>
+
+  <section class="sec" aria-labelledby="winH" style="margin-bottom:72px">
     <div class="sech"><h2 id="winH">The last hour</h2><span class="grow"></span>
       <div class="seg" id="win" role="group" aria-label="Window for the figures and charts"><button type="button" data-w="1h">1 h</button><button type="button" data-w="6h">6 h</button><button type="button" data-w="24h">24 h</button></div></div>
     <div class="figs c3" style="--n:6" aria-label="Headline figures">
@@ -43,21 +58,6 @@
         <svg class="plot" id="cCover" style="height:176px" tabindex="0" role="img" aria-label="Share of the chain's blocks covered by a settled range, per interval; unproved blocks appear as lines in the table below"></svg>
         <div class="ckey" id="cCoverKey"></div></figure>
     </div>
-  </section>
-
-  <section class="sec hidden" id="focus"></section>
-
-  <section class="sec" aria-labelledby="rH">
-    <div class="sech"><h2 id="rH">Ranges</h2><span class="sub">newest first; select a range for its blocks and proofs</span><span class="grow"></span>
-      <form class="tfind" id="find"><label for="findN">Block</label><input id="findN" inputmode="numeric" pattern="[0-9]*" placeholder="number" autocomplete="off"><button class="btn" type="submit">Find</button></form></div>
-    <div id="ranges" aria-busy="true"><div class="empty">Loading the ranges.</div></div>
-    <div class="more hidden" id="moreRow"><button class="btn" id="older" type="button">Older ranges</button></div>
-  </section>
-
-  <section class="sec" aria-labelledby="aboutH" style="margin-bottom:72px">
-    <div class="sech"><h2 id="aboutH">About this deployment</h2></div>
-    <p class="ctx about1" id="what">A demo of Gnosis Chain as a rollup that settles on Ethereum, the direction GnosisDAO approved in <span data-doc="gip_153">GIP-153</span>: every 10 Gnosis blocks are proved by both ZisK and Airbender, and a contract on Sepolia settles the range only when both proofs verify. Execution is proved; block data and consensus are still Gnosis's own.</p>
-    <div class="notes" id="notes"></div>
   </section>
 </main>
 
