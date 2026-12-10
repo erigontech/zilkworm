@@ -26,7 +26,8 @@ class EezLabels(unittest.TestCase):
         self.assertIn(line + '<a href="/proofs">Proofs</a>.', sec)
         self.assertIn('const BATCH_NOTE = "' + line + "Proofs.", p)
         self.assertIn('head:"Batch (L2 blocks)", headNote:BATCH_NOTE, label:batchLabel', p)
-        self.assertIn('[h("span", {class:"ord"}, `#${ord(r)}`), " · ", range(r.first, r.last)]', p)
+        self.assertIn('[h("span", {class:"ord"}, `#${ord(r)}`), " · ", span(r)]', p)
+        self.assertIn("`${int(r.first)}–${int(r.last)}`", p)  # full span, no shared-prefix elision
         self.assertIn("const ord = r => (r.eez || {}).seq;", p)
         ui = read("ui.js")
         self.assertIn("[cfg.head || noun, null, cfg.headNote]", ui)

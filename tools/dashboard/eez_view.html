@@ -294,8 +294,9 @@ $("pv").onclick = e => { const b = e.target.closest("button"); if (!b) return; P
 const TWO_NOTE = "The ZisK proof of P and the Airbender proof of P, both verified by the EEZ contract in one postAndVerifyBatch transaction at threshold 2.\nZisK wrap: pairing-based SNARK.\nAirbender wrap: hash-based, post-quantum safe.";
 const BATCH_NOTE = "L2 blocks of the EEZ rollup, a separate chain from Gnosis. Gnosis ranges are on Proofs.\n#N is the batch's place in the run's order on L1.";
 const ord = r => (r.eez || {}).seq;
-const batchName = r => (ord(r) != null ? `#${ord(r)} · ` : "") + range(r.first, r.last);
-const batchLabel = r => ord(r) != null ? [h("span", {class:"ord"}, `#${ord(r)}`), " · ", range(r.first, r.last)] : range(r.first, r.last);
+const span = r => r.first == null ? "–" : r.first === r.last ? int(r.first) : `${int(r.first)}–${int(r.last)}`;
+const batchName = r => (ord(r) != null ? `#${ord(r)} · ` : "") + span(r);
+const batchLabel = r => ord(r) != null ? [h("span", {class:"ord"}, `#${ord(r)}`), " · ", span(r)] : span(r);
 const l1Block = r => `${PUBLIC_L1[(r.settlement || {}).chain_id] || "L1"} block`;
 const rollName = () => { const id = (D.service || {}).rollup_id, sel = (V.window || {}).selected;
   return sel === "all" ? "" : winPub(sel) ? `EEZ rollup${id != null ? " " + id : ""} on ${pubName(sel)}` : "EEZ rollup on a local devnet"; };
