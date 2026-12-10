@@ -343,6 +343,58 @@ class MissedRetiredAndStatic(unittest.TestCase):
         self.assertEqual(self.run_pass({}, static=True), [(3, 3, "open")])
 
 
+class LagEpisode(unittest.TestCase):
+    """One lag episode is one loop_behind incident; the loop's "behind:" warning annotates it."""
+
+    def setUp(self):
+        import json
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.db, self.ix = mkdb(), Fake()
+        self.ix.settle_src = {"prover": "z", "live_dir": self.tmp.name}
+        self.ix.lock = __import__("threading").Lock()
+        self.json = json
+
+    def status(self, behind, at):
+        self.json.dump({"behind": behind, "behindReason": "proven lag growing" if behind else "", "provenHead": 50},
+                       open(os.path.join(self.tmp.name, "status.json"), "w"))
+        self.ix.read_status(self.db, at)
+
+    def warn(self, at, run="TP", msg="behind: proven lag growing: minimum 3 blocks"):
+        iso = indexer.datetime.datetime.fromtimestamp(at, indexer.datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+        self.ix.on_event(self.db, "z", {"ts": iso, "stage": "loop", "status": "warning", "message": msg, "settledTerminal": 40}, run)
+
+    def rows(self):
+        return [tuple(r) for r in self.db.execute("SELECT type, status FROM incident ORDER BY id")]
+
+    def test_status_first_then_warning(self):
+        self.status(True, NOW)
+        self.warn(NOW - 1)
+        self.assertEqual(self.rows(), [("loop_behind", "open")])
+        self.assertIn("loop warned at", self.db.execute("SELECT detail FROM incident").fetchone()[0])
+        self.status(False, NOW + 100)
+        self.assertEqual(self.rows(), [("loop_behind", "resolved")])
+
+    def test_warning_first_then_status_reopens_the_same_incident(self):
+        self.warn(NOW)
+        self.status(True, NOW + 4)
+        self.assertEqual(self.rows(), [("loop_behind", "open")])
+        self.warn(NOW + 300)
+        self.assertEqual(self.rows(), [("loop_behind", "open")])
+        self.assertEqual(self.db.execute("SELECT detail FROM incident").fetchone()[0].count("loop warned at"), 2)
+
+    def test_lone_warning_without_status_opens_loop_behind_closed_by_a_done_range(self):
+        self.ix.settle_src = {"prover": "other"}
+        self.warn(NOW, run="")
+        self.assertEqual(self.rows(), [("loop_behind", "open")])
+        self.ix.on_event(self.db, "z", {"ts": "2027-01-15T08:01:00Z", "stage": "range", "status": "done", "from": 1, "to": 10})
+        self.assertEqual(self.rows(), [("loop_behind", "resolved")])
+
+    def test_other_warnings_stay_loop_warning(self):
+        self.warn(NOW, msg="settling 2 of 2 on sepolia")
+        self.assertEqual(self.rows(), [("loop_warning", "resolved")])
+
+
 if __name__ == "__main__":
     unittest.main()
 

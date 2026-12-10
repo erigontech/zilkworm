@@ -58,6 +58,7 @@ Page URLs (`/`, `/block/<n>`, `/provers`, `/prover/<id>`, `/settlement`, `/eez`,
 
 | Type | Opens when |
 |---|---|
+| `loop_behind` | The settling loop's status says it is behind. One per lag episode: the loop's `behind:` warning is appended to it (or opens it when no status episode is within 5 minutes) and opens no `loop_warning`. A flag raised again within 5 minutes reopens the same incident |
 | `settle_dropped` | The loop reported a settlement transaction, but 10 minutes later, with the tracker's scan of that contract past its L1 block, there is no RangeVerified log for the range. Resolved if the log appears |
 
 A stored block whose child names another parent hash is read again, with its child, and every proof, range and settlement that touches it is checked again.

@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ranges  # noqa: E402
 
 GRACE_S = 120
+BEHIND_JOIN_S = 300  # a "behind:" warning and the status flag of one lag episode
 # keccak256("RangeVerified(uint64,uint64,bytes32,bytes32,bytes32,bool,bytes32)"), read from a settle receipt
 RANGE_VERIFIED_TOPIC = "0x6820bddede4971a1d7e83db8f6e5e06e47fdfc2b3c414a07b36f42156091e544"
 # GnosisRangeVerifierMulti: RangeVerified(uint64,uint64,bytes32,bytes32,bytes32,uint256 verifiedLegs,uint256 aggregateLegs)
@@ -528,6 +529,8 @@ class Indexer:
                         upd["work"] = json.dumps(e["work"])
                     self.resolve(db, "type='range_failed' AND prover_id=? AND block_from=? AND block_to=?", (prover, f, to), t)
                     self.resolve(db, "type IN ('loop_warning','loop_retrying') AND prover_id=? AND opened_at<?", (prover, t), t)
+                    if prover != (getattr(self, "settle_src", None) or {}).get("prover"):
+                        self.resolve(db, "type='loop_behind' AND prover_id=? AND opened_at<?", (prover, t), t)
             elif stage == "settle" and status in ("queued", "skipped"):
                 upd["settle_note"] = settle_note(e)
             if stage == "settle" and status == "failed" and e.get("chainId") not in (None, 31337):
@@ -548,9 +551,24 @@ class Indexer:
             db.execute("UPDATE aggregate SET status='abandoned' WHERE prover_id=? AND status='running' AND tx_hash IS NULL", (prover,))
         elif stage == "loop" and status == "stopped" and run:
             db.execute("UPDATE aggregate SET status='abandoned' WHERE prover_id=? AND status='running' AND tx_hash IS NULL", (prover,))
+        elif stage == "loop" and status == "warning" and (e.get("message") or "").startswith("behind:"):
+            self.behind_warning(db, prover, e, t, run)
         elif stage == "loop" and status in ("warning", "retrying", "stopped"):
             self.incident(db, f"loop_{status}:{prover}:{e['ts']}", f"loop_{status}", prover, None, None,
                           e.get("message") or e.get("error") or "", t, "resolved" if status == "stopped" or run else "open")
+
+    def behind_warning(self, db, prover, e, t, run):
+        """A "behind:" warning annotates its lag episode's loop_behind incident; it opens one only if none is near."""
+        note = f"; loop warned at {e['ts']}: {e['message']}"
+        r = db.execute("""SELECT id, detail FROM incident WHERE type='loop_behind' AND prover_id=? AND opened_at<=?
+            AND (resolved_at IS NULL OR resolved_at>=?) ORDER BY opened_at DESC LIMIT 1""",
+                       (prover, t + BEHIND_JOIN_S, t - BEHIND_JOIN_S)).fetchone()
+        if r:
+            if e["ts"] not in (r[1] or ""):
+                db.execute("UPDATE incident SET detail=coalesce(detail, '') || ? WHERE id=?", (note, r[0]))
+            return
+        self.incident(db, f"loop_behind:{prover}:{t:.0f}", "loop_behind", prover, e.get("settledTerminal"), None,
+                      e["message"][len("behind:"):].strip() + note, t, "resolved" if run else "open")
 
     # status.json and deployment.json of the settling loop
     def read_status(self, db, now):
@@ -577,8 +595,13 @@ class Indexer:
             self.resolve(db, "type='settle_halted'", (), now)
         if st.get("behind"):
             if not db.execute("SELECT 1 FROM incident WHERE type='loop_behind' AND status='open'").fetchone():
-                self.incident(db, f"loop_behind:{p}:{now:.0f}", "loop_behind", p, st.get("provenHead"), None,
-                              st.get("behindReason") or "", now)
+                r = db.execute("""SELECT id FROM incident WHERE type='loop_behind' AND prover_id=? AND resolved_at>=?
+                    ORDER BY opened_at DESC LIMIT 1""", (p, now - BEHIND_JOIN_S)).fetchone()
+                if r:
+                    db.execute("UPDATE incident SET status='open', resolved_at=NULL WHERE id=?", (r[0],))
+                else:
+                    self.incident(db, f"loop_behind:{p}:{now:.0f}", "loop_behind", p, st.get("provenHead"), None,
+                                  st.get("behindReason") or "", now)
         else:
             self.resolve(db, "type='loop_behind'", (), now)
 
