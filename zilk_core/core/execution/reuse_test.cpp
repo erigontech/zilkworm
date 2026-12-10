@@ -3268,12 +3268,12 @@ TEST_CASE("Respec: a cancelled --map3-async fill adds nothing and still says it 
     REQUIRE(ran_every_transaction(plain.err));
     const Block block = make_block(sc, seal_of(plain.receipts));
     const Captures caps = speculate(backend, sc, block, *rules);
-    const auto drive = [&](bool cancelled) {
+    const auto drive = [&](bool async, bool cancelled) {
         const auto table = table_of(caps, Mode::kApply);
-        silkworm::RespecRun run{*table, block, /*round3=*/true, /*late=*/false, /*map3_async=*/true};
+        silkworm::RespecRun run{*table, block, /*round3=*/true, /*late=*/false, async};
         run.plan();
         const std::atomic<bool> cancel{cancelled};
-        run.map3_fill(&cancel);  // in, or cancelled before its first entry: nothing waits for it either way
+        if (async) run.map3_fill(&cancel);  // in, or cancelled before its first entry: nothing waits for it either way
         const std::atomic<bool> work_cancel{false};
         RespecWorker worker{block, silkworm::kMainnetConfig, backend, run.map(), {}};
         run.work(worker, work_cancel);  // the second round, to its end
@@ -3283,9 +3283,12 @@ TEST_CASE("Respec: a cancelled --map3-async fill adds nothing and still says it 
         run.finish();
         return out;
     };
-    const auto full = drive(false);
-    const auto none = drive(true);
-    CHECK(full.first > 0);   // filled: a second capture is predicted stale and asked again
+    const auto sync = drive(false, false);
+    const auto full = drive(true, false);
+    const auto none = drive(true, true);
+    INFO("sync " << sync.first << "/" << sync.second << " full " << full.first << "/" << full.second << " none "
+         << none.first << "/" << none.second);
+    CHECK(full == sync);     // the fill says what the sweep's own map says
     CHECK(none.first == 0);  // cancelled: no third-round prediction at all
     CHECK(full != none);
 }
