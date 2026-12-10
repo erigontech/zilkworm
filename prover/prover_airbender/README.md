@@ -75,7 +75,9 @@ CUDAARCHS="80;89;90;120" ./cargo_44g.sh
 ./cargo_44g.sh --no-default-features
 ```
 
-`cargo_44g.sh` is the only supported build: a plain `cargo build` produces a binary that refuses to prove (it lacks the patches below, and the guest programs fail to replay without them).
+`cargo_44g.sh` is the only supported build: a plain `cargo build` produces a binary that refuses to prove (it lacks the six patches below, and the guest programs fail to replay without them). `patches/SERIES.md` lists them in apply order with base, source and the recipe for a new pin.
+
+`patches/airbender_aggregation.patch` is upstream PR #586 (multi-batch aggregation over final unified proofs, closed unmerged on 2026-12-09) rebased onto the pin with its two aggregation ELFs rebuilt. `patches/airbender_frame_join.patch` is our Gnosis frame join on top of it: it makes the aggregation program check contiguity, chain id and schema of the two batch frames and output the keccak of the range frame, so it is part of the proven statement. `rebuild_aggregation_elf.sh` rebuilds both ELFs and compares them byte for byte.
 
 ### Patches and the 44 GiB memory preset
 

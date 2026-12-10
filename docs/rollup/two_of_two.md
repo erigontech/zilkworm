@@ -69,10 +69,10 @@ The wrap verifier reports each proof to a registry. `AirbenderNullRegistry` acce
 
 | Item | Value |
 |---|---|
-| Source | `matter-labs/zksync-airbender` PR #609, head `7c1e2691e05d7ee6ee71d221a9b9f4494c7e56af`, `verifier_evm/generated_contracts/pessimistic_conjecture/merged/` |
+| Source | `matter-labs/zksync-airbender` PR #609, merged as `1132405b5db980a30dca0bbbeb79d3c365b1d835` (head `7c1e2691e05d7ee6ee71d221a9b9f4494c7e56af`, same tree), `verifier_evm/generated_contracts/pessimistic_conjecture/merged/` |
 | Files | `contracts/airbender/src/GkrWhirVerifier.sol`, `contracts/airbender/setup.json`, `contracts/airbender/test/fixtures/{single_tx_calldata,verified_mark}.hex`, copied unchanged |
 | Licence | Repository `MIT OR Apache-2.0`; the generated files carry `SPDX-License-Identifier: UNLICENSED` |
-| Upstream status | Unmerged, changes requested; the head can move. The pinned commit is the head of an open upstream pull request and a local mirror is kept outside the tree |
+| Upstream status | Merged 2026-12-07 (squash 1132405b on `av_gkr_compiler`); the pin is that commit |
 | Compiler | solc 0.8.38, `via_ir`, 1 optimizer run, EVM `osaka`: `FOUNDRY_PROFILE=airbender` |
 | Soundness mode | Pessimistic conjecture, 2^21 wrap |
 | Prover crates | The same commit in `prover/prover_airbender/Cargo.toml` and `prover/airbender_l1_calldata/Cargo.toml` |
@@ -112,7 +112,7 @@ Every runtime is under the 24,576-byte limit. The receipt figure uses `Airbender
 | Resume | `prove-range --target <stage> --resume <earlier artifact>` | Next stage from a stored artifact |
 | Calldata | `airbender_l1_calldata range.l1.json.zlib <dir>` | `calldata.hex`, `verified_mark.hex` |
 
-The pinned prover crates carry three patches applied by `cargo_44g.sh`: the 44 GiB GPU arena preset, a 256 MiB worker stack, and `airbender_no_word_fusion.patch`. At 7c1e269 the JIT fuses runs of word stores, and the guest program jumps into such runs (evmone keccak, `memset`), so the replayer panics with `expected zero timestamp for non-determinism record`. The patch sets `MAX_GROUP_SIZE` to 1.
+The pinned prover crates carry six patches applied by `cargo_44g.sh` (`prover/prover_airbender/patches/SERIES.md`): the 44 GiB GPU arena preset, a 256 MiB worker stack, `airbender_no_word_fusion.patch`, the aggregation program of upstream PR #586 (closed unmerged), the Gnosis frame join on top of it, and the shared-programs pipeline change. At 7c1e269 the JIT fuses runs of word stores, and the guest program jumps into such runs (evmone keccak, `memset`), so the replayer panics with `expected zero timestamp for non-determinism record`. The patch sets `MAX_GROUP_SIZE` to 1.
 
 Stages are base, unrolled recursion, unified recursion, compression and the L1 wrap. `prove-range` checks that the wrap's `publicInput` equals `keccak256` of the executed public values. `airbender_l1_calldata` is a separate crate because the encoder's crate enables `deterministic_pow`, which must stay off in the prover. On upstream's own L1 artifact it reproduces upstream's calldata and verified mark byte for byte.
 

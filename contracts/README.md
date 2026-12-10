@@ -35,7 +35,7 @@ forge test -vv --gas-report
 | forge-std | commit `f3dae6e6ee381f25eb6a246f7da9b85c91a68219` (tag `v1.17.0`) |
 | solc | 0.8.20, optimizer on, 200 runs, `viaIR` off, as the upstream `zisk-contracts/hardhat.config.js` |
 | EVM version | `shanghai` (default for 0.8.20; Gnosis supports it) |
-| Airbender wrap verifier | `matter-labs/zksync-airbender` PR #609 head `7c1e2691e05d7ee6ee71d221a9b9f4494c7e56af`, `verifier_evm/generated_contracts/pessimistic_conjecture/merged/`, vendored unchanged; solc 0.8.38, `via_ir`, 1 run, `osaka` (`FOUNDRY_PROFILE=airbender`) |
+| Airbender wrap verifier | `matter-labs/zksync-airbender` PR #609, merged as `1132405b5db980a30dca0bbbeb79d3c365b1d835` (head `7c1e2691e05d7ee6ee71d221a9b9f4494c7e56af`, same tree), `verifier_evm/generated_contracts/pessimistic_conjecture/merged/`, vendored unchanged; solc 0.8.38, `via_ir`, 1 run, `osaka` (`FOUNDRY_PROFILE=airbender`) |
 
 ## Tool versions
 
