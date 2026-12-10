@@ -20,7 +20,7 @@ allow=()
 for a in ${ALLOW_TO:-}; do allow+=(--allow-to "$a"); done
 spawn forwarder "$RUN/forwarder.pid" forwarder.log python3 -I "$D/poster_guard.py" --listen-ip "${GUARD_IP:-127.0.0.1}" \
   --listen-port "${GUARD_PORT:-18545}" --upstream-file "$UPSTREAM_RPC_FILE" --poster "$EEZ_POSTER_ADDRESS" --chain-id 11155111 \
-  --events "$EVENTS" --pause-file "$PAUSE_FILE" --stop-file "$STOP_FILE" "${allow[@]}" --max-fee-wei "${FEE_CAP_WEI:-50000000}" \
+  --events "$EVENTS" --blob-dir "$WORK/blobs" --pause-file "$PAUSE_FILE" --stop-file "$STOP_FILE" "${allow[@]}" --max-fee-wei "${FEE_CAP_WEI:-50000000}" \
   --max-tx-cost-wei "${TX_COST_CAP_WEI:-50000000000000000}" --min-balance-wei "${BALANCE_FLOOR_WEI:-5000000000000000}"
 spawn composer "$RUN/composer.pid" composer.log env -i PATH="$PATH" HOME="$HOME" TMPDIR="$TMPDIR" EEZ_SEPOLIA_ENV="$EEZ_SEPOLIA_ENV" \
   bash "$D/composer_launch.sh"

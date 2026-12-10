@@ -18,6 +18,7 @@ done
 for v in EEZ_L1_TARGET_RPC_URL EEZ_L1_TRACE_RPC_URL; do
   [ -z "${!v:-}" ] || [ "${!v}" = "$GUARD_URL" ] || { echo "composer: $v must be unset or the guard URL" >&2; exit 2; }
 done
+[ "${EEZ_L1_BEACON_URL:-}" = "$GUARD_URL" ] || [ "${EEZ_L1_BEACON_URL:-}" = "$GUARD_URL/" ] || { echo "composer: EEZ_L1_BEACON_URL must be the guard URL $GUARD_URL" >&2; exit 2; }
 read_key() {  # file: prints the 0x key after checking it is a regular mode-600 file of ours
   [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%a %u' "$1")" = "600 $(id -u)" ] || { echo "composer: key file must be a regular mode 600 file of ours" >&2; return 1; }
   local k; k=$(tr -d ' \t\r\n' < "$1"); k=${k#0x}

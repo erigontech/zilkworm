@@ -195,7 +195,7 @@ class Composer(unittest.TestCase):
         os.chmod(fake, 0o755)
         vals = {"EEZ_HOME": d, "REPO": d, "UPSTREAM_RPC_FILE": d, "EEZ_POSTER_KEY_FILE": key, "EEZ_POSTER_ADDRESS": "0x0",
                 "EEZ_COMPOSER_CMD": fake + " a", "EEZ_L1_CHAIN": "remote", "EEZ_L1_RPC_URL": "http://127.0.0.1:18545",
-                "EEZ_L1_BUILDER_RPC_URL": "http://127.0.0.1:18545", "EEZ_TIMELESS_ONLY": "1", "PROVER_IDENTITY": "/secret/id",
+                "EEZ_L1_BUILDER_RPC_URL": "http://127.0.0.1:18545", "EEZ_L1_BEACON_URL": "http://127.0.0.1:18545", "EEZ_TIMELESS_ONLY": "1", "PROVER_IDENTITY": "/secret/id",
                 "EEZ_L1_MAX_FEE_PER_GAS": "50000000", "EEZ_L1_MAX_HEAD_AGE_SECS": "24", "EEZ_L1_INCLUSION_WINDOW_BLOCKS": "8",
                 "LAG_CMD": "x", "HOODI_KEY": "nope"}
         vals.update(over)
@@ -219,6 +219,9 @@ class Composer(unittest.TestCase):
         self.assertNotEqual(self.run_launcher(EEZ_L1_BUILDER_RPC_URL="").returncode, 0)
         self.assertNotEqual(self.run_launcher(EEZ_L1_TRACE_RPC_URL="https://real.example").returncode, 0)
         self.assertEqual(self.run_launcher(EEZ_L1_TRACE_RPC_URL="http://127.0.0.1:18545").returncode, 0)
+        self.assertNotEqual(self.run_launcher(EEZ_L1_BEACON_URL="https://beacon.example").returncode, 0)
+        self.assertNotEqual(self.run_launcher(EEZ_L1_BEACON_URL="").returncode, 0)
+        self.assertEqual(self.run_launcher(EEZ_L1_BEACON_URL="http://127.0.0.1:18545/").returncode, 0)
         self.assertNotEqual(self.run_launcher(EEZ_L1_CHAIN="local").returncode, 0)
         self.assertNotEqual(self.run_launcher(EEZ_L1_CHAIN="Remote").returncode, 0)
         self.assertNotEqual(self.run_launcher(EEZ_TIMELESS_ONLY="true").returncode, 0)
@@ -376,6 +379,81 @@ class GuardTests(unittest.TestCase):
             g.check_chain()
         with self.assertRaises(ValueError):
             pg.Guard(lambda: "", ADDR, 1, self.events, 1, 1, 1)
+
+
+class Beacon(unittest.TestCase):
+    make, ev = GuardTests.make, GuardTests.ev
+
+    def blob_tx(self, wrap_version=True, n=2):
+        body = ethlite.rlp_decode(bytes.fromhex(signed(3)[4:]))
+        blobs = [bytes([i + 1]) * 64 for i in range(n)]
+        commits = [bytes([i + 7]) * 48 for i in range(n)]
+        outer = [body, 1] if wrap_version else [body]
+        raw = bytes([3]) + ethlite.rlp_encode(outer + [blobs, commits, [b"\3" * 48] * n])
+        vhs = ["0x01" + __import__("hashlib").sha256(c).hexdigest()[2:] for c in commits]
+        return raw, blobs, vhs
+
+    def serve(self, g):
+        srv = pg.make_server(g, "127.0.0.1", 0)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return "http://127.0.0.1:%d/" % srv.server_address[1]
+
+    def get(self, url):
+        import urllib.error
+        import urllib.request
+        try:
+            with urllib.request.urlopen(url, timeout=5) as r:
+                return r.status, json.load(r)
+        except urllib.error.HTTPError as ex:
+            return ex.code, None
+
+    def test_store_and_serve(self):
+        g = self.make(allow_to=())
+        g.blob_dir = os.path.join(tempfile.mkdtemp(), "blobs")
+        for wrap in (True, False):
+            raw, blobs, vhs = self.blob_tx(wrap)
+            self.assertEqual(g.store_blobs(raw), vhs)
+            for b, vh in zip(blobs, vhs):
+                self.assertEqual(open(os.path.join(g.blob_dir, vh + ".hex")).read(), b.hex())
+        base = self.serve(g)
+        code, out = self.get("%seth/v1/beacon/blobs/123?versioned_hashes=%s,0x01%s" % (base, ",".join(vhs), "00" * 31))
+        self.assertEqual((code, out), (200, {"data": ["0x" + b.hex() for b in blobs]}))
+        self.assertEqual(self.get("%seth/v1/beacon/blobs/123?versioned_hashes=0x01%s" % (base, "00" * 31))[0], 404)
+        for p in ("eth/v1/beacon/blobs/123", "eth/v1/beacon/blob_sidecars/123", "eth/v1/beacon/blinded_blocks/123", "eth/v2/x"):
+            self.assertEqual(self.get(base + p)[0], 404, p)
+
+    def test_relay_stores_before_sending(self):
+        g = self.make()
+        g.blob_dir = tempfile.mkdtemp()
+        raw = signed(3, wrap=True, blobs=1)
+        r = g.handle({"id": 1, "method": "eth_sendRawTransaction", "params": [raw]})
+        self.assertIn("result", r)
+        self.assertEqual(len([f for f in os.listdir(g.blob_dir) if f.endswith(".hex")]), 1)
+
+    def test_genesis_spec_finalized_and_slot(self):
+        g = self.make()
+        g.genesis, g.slot_s = 1000, 5
+        base = self.serve(g)
+        self.assertEqual(self.get(base + "eth/v1/beacon/genesis"), (200, {"data": {"genesis_time": "1000"}}))
+        self.assertEqual(self.get(base + "eth/v1/config/spec"), (200, {"data": {"SECONDS_PER_SLOT": "5"}}))
+        g.rpc = lambda m, p: {"result": {"timestamp": hex(1050)}}
+        self.assertEqual(self.get(base + "eth/v1/beacon/headers/finalized")[1]["data"]["header"]["message"]["slot"], "10")
+        g.rpc = lambda m, p: {"error": {"message": "down"}}
+        self.assertEqual(self.get(base + "eth/v1/beacon/headers/finalized")[0], 503)
+        g.clock = lambda: 1100
+        g.event("x")
+        self.assertEqual(self.ev()[-1]["slot"], 20)
+
+    def test_retention(self):
+        g = self.make()
+        g.blob_dir, g.blob_keep = tempfile.mkdtemp(), 3
+        for i in range(5):
+            raw, _, vhs = self.blob_tx(n=1)
+            raw = raw.replace(bytes([7]) * 48, bytes([20 + i]) * 48)
+            g.store_blobs(raw)
+        self.assertEqual(len(os.listdir(g.blob_dir)), 3)
 
 
 class Scripts(unittest.TestCase):
