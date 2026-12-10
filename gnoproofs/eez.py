@@ -171,10 +171,13 @@ class Recorder:
             return
         self.state.update(l1_up=True, l1_head=head, l1_error=None)
         c = self.kv(db, "cursor:l1", {"genesis": None, "next": 1})
-        n = c["next"] if c["genesis"] == genesis else 1  # a new devnet starts over
+        n = c["next"] if c["genesis"] == genesis else max(1, int(self.cfg.get("start_block") or 1))
+        step = max(1, int(self.cfg.get("max_blocks_per_step") or 200))
         rid = "%064x" % int(self.cfg.get("rollup_id", 1))
-        for n in range(n, min(head, n + 199) + 1):
+        for n in range(n, min(head, n + step - 1) + 1):
             blk = rpc(url, "eth_getBlockByNumber", [hex(n), True])
+            if not blk:
+                break  # a lagging node; retry next tick
             for tx in blk["transactions"]:
                 if (tx.get("to") or "").lower() != reg or not tx["input"].startswith(POST_BATCH):
                     continue

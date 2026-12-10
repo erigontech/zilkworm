@@ -182,6 +182,46 @@ class L1(Base):
         m = self.model()
         self.assertEqual(([(b["l1_tx"], b["run"]) for b in m["batches"]], m["run"]["label"], m["all"]["runs"]), ([("0xn1", "0xg2"), ("0xt1", "0xg1")], "0xg2", 2))
 
+    def test_start_block_applies_only_without_a_cursor_for_this_chain(self):
+        self.chain.add(5, "0xT1", root=H(24))
+        self.chain.add(50, "0xT2", root=H(25))
+        self.cfg["eez"]["start_block"] = 10
+        self.rec.step()
+        self.assertEqual([b["l1_tx"] for b in self.model()["batches"]], ["0xt2"])
+        self.cfg["eez"]["start_block"] = 1
+        self.rec.step()
+        self.assertEqual(self.model()["run"]["batches"], 1)
+        self.cfg["eez"]["start_block"] = 60
+        self.chain.add(55, "0xT3", root=H(26))
+        self.rec.step()
+        self.assertEqual(self.model()["run"]["batches"], 2)
+
+    def test_a_block_the_node_does_not_serve_yet_is_retried(self):
+        self.chain.add(5, "0xT1", root=H(24))
+        self.chain.add(8, "0xT2", root=H(25))
+        real = self.chain.rpc
+        lag = {"on": True}
+
+        def lagging(url, method, params, timeout=4):
+            if method == "eth_getBlockByNumber" and params[0] == "0x6" and lag["on"]:
+                return None
+            return real(url, method, params, timeout)
+        eez.rpc = lagging
+        self.rec.step()
+        self.assertEqual(self.model()["run"]["batches"], 1)
+        lag["on"] = False
+        self.rec.step()
+        self.assertEqual(self.model()["run"]["batches"], 2)
+
+    def test_max_blocks_per_step_bounds_one_scan(self):
+        self.chain.add(5, "0xT1", root=H(24))
+        self.chain.add(8, "0xT2", root=H(25))
+        self.cfg["eez"]["max_blocks_per_step"] = 6
+        self.rec.step()
+        self.assertEqual(self.model()["run"]["batches"], 1)
+        self.rec.step()
+        self.assertEqual(self.model()["run"]["batches"], 2)
+
     def test_devnet_down_keeps_the_last_run(self):
         self.chain.add(5, "0xT1", root=H(24))
         self.rec.step()
