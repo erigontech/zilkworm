@@ -2655,6 +2655,7 @@ TEST_CASE("The awaited mark and the race sums: note_race_tx", "[execution][reuse
     // gas travel with the sums. The run's absent reads ride the same Meas.
     ReuseTable table{4, Mode::kApply};
     table.meas = true;
+    table.enable_race_meter();
     auto& cap = table.slot(2);
     cap.meas.wall_ns = 2'000'000;
     cap.meas.cpu_ns = 1'000'000;

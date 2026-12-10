@@ -439,6 +439,8 @@ struct SpecPass {
     bool scout{false};
     CertainPrefetch* scout_pool{nullptr};
     std::vector<uint8_t> scout_pool_warm;
+    //! Z6M_RACE_COVER and --log-detail: the workers' runs log their cold keys, for the cover meter (launch sets it).
+    bool race_cover{false};
     //! --scout-miss-budget: a scouting chain's flat misses read for real before the first placeholder (0: v1).
     uint32_t scout_miss_budget{0};
     //! Scout runs, of them discarded, queued keys the chain's real run read, budget reads, the runs' wall (ns).

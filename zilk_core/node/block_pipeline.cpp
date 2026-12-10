@@ -2124,8 +2124,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             reuse_table->meas = cfg_.log_detail;
             reuse_table->pool_stamped = pool_stamped;
             reuse_table->rebase_acct = rebase_acct;  // the state's arm, for the capture commit
-            if (race_cover_on()) {
-                // Z6M_RACE_COVER: the serial backend's mdbx answers, by transaction.
+            if (cfg_.log_detail) reuse_table->enable_race_meter();
+            if (race_cover_on() && cfg_.log_detail) {
+                // Z6M_RACE_COVER: the serial backend's mdbx answers, by transaction. Behind --log-detail too
+                // (a measurement mode), never an inherited env on a timed live node.
                 reuse_table->cover.keys.resize(block.transactions.size() + 2);
                 backend.set_cold_keys(&reuse_table->cover);
             }
@@ -2273,7 +2275,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         out.us.dbl_n = static_cast<uint32_t>(std::min<uint64_t>(dbl.n, UINT32_MAX));
         out.us.dbl_first_us = static_cast<uint32_t>(std::min<uint64_t>(dbl.first_ns / 1000, UINT32_MAX));
         out.us.dbl_second_us = static_cast<uint32_t>(std::min<uint64_t>(dbl.second_ns / 1000, UINT32_MAX));
-        if (race_cover_on() && reuse_table && !reuse_table->cover.keys.empty()) {
+        if (race_cover_on() && cfg_.log_detail && reuse_table && !reuse_table->cover.keys.empty()) {
             // Z6M_RACE_COVER, off the clock and after the pass: each transaction whose real run read at least
             // 100 cold keys runs again as a placeholder scout on the block's pre-state, and the keys it touches
             // are compared with the keys the real run read. The rows are (tx, real, found, touched).

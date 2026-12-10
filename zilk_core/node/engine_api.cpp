@@ -783,9 +783,9 @@ std::string race_tx_json(const BlockPipeline::Outcome& out) {
     }
     j += ']';
     // --log-detail race / no-capture meter: one object per transaction the serial pass ran with no capture (c 0)
-    // or waited for (c 1), in tx order: cr its cold (mdbx) reads, rus the time inside them, st the worker run's
-    // start us after the launch (-1: no run), wr the worker's reads when the pass arrived, ps pool-stamped, aw
-    // waited, us its own lap or wait.
+    // or waited for (c 1), in tx order: cr the cold (mdbx) reads of the run that executed it -- c 0 the serial run's,
+    // c 1 the awaited worker capture's -- rus the time inside them, st the worker run's start us after the launch
+    // (-1: no run), wr the worker's reads when the pass arrived, ps pool-stamped, aw waited, us its own lap or wait.
     j += ",\"race_tx\":[";
     for (size_t k = 0; k < out.race_rows.size(); ++k) {
         if (k != 0) j += ',';

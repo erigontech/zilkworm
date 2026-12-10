@@ -474,7 +474,7 @@ void SpecPass::worker(unsigned t) {
                 }
                 const auto& txn = block.transactions[i];
                 const int64_t trace_t0 = ::silkworm::ser_trace_now();
-                if (capture && (trace_t0 != 0 || race_cover_on())) be.set_cold_log(&reuse_table->slot(i).cold);
+                if (capture && (trace_t0 != 0 || race_cover)) be.set_cold_log(&reuse_table->slot(i).cold);
                 const uint64_t miss0 = scouting ? scout_be->misses() : 0;
                 const uint64_t queued0 = scouting ? scout_be->queued_total() : 0;
                 if (scouting) scout_be->begin_run();
@@ -833,6 +833,7 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
     // that was given none -- warms from the queues until they are empty and every worker has finished publishing, at
     // most Config::warm_width of them at a time (the others wait for a place). With --warm-reads late the read-only
     // queue is left for the after-reply drain.
+    race_cover = race_cover_on() && cfg.log_detail;  // Z6M_RACE_COVER: once per block, not per run
     t_launch0 = clock::now();
     *prewarm_launcher = std::thread([this, W] {
         leave_engine_cpu(cfg.engine_cpu);  // not the engine's pin
