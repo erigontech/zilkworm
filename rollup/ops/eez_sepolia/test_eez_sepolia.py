@@ -170,6 +170,22 @@ class Fund(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(d, "fund_reverted_5.json")))
             self.assertEqual(len(rpc.sent), 2)
 
+    def test_one_top_up_after_the_first(self):
+        with tempfile.TemporaryDirectory() as d:
+            rpc = FakeRpc(balance=4 * ETH)
+            with self.assertRaises(ss.Stop):
+                self.run_fund(d, rpc, top_up=True, value_wei=ETH)  # no first transfer yet
+            self.run_fund(d, rpc)
+            for kw in ({"value_wei": ETH + 1}, {"value_wei": ETH, "to": "0x" + "22" * 20}):
+                with self.assertRaises(ss.Stop):
+                    self.run_fund(d, rpc, top_up=True, **kw)
+            h, calls = self.run_fund(d, rpc, top_up=True, value_wei=ETH)
+            self.assertEqual(calls[0][1], ETH)
+            with self.assertRaises(ss.Stop):
+                self.run_fund(d, rpc, top_up=True, value_wei=ETH)
+            self.assertEqual(len(rpc.sent), 2)
+            self.assertTrue(os.path.exists(os.path.join(d, fund.TOPUP_MARKER)))
+
     def test_refusals_send_nothing(self):
         for kw, rpc in (({"value_wei": 3 * ETH // 10}, FakeRpc()), ({}, FakeRpc(chain=1)), ({}, FakeRpc(pending=1)),
                         ({}, FakeRpc(balance=ETH)), ({}, FakeRpc(base=10 * GWEI)),

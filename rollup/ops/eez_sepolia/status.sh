@@ -20,7 +20,7 @@ try:
     bal = int(json.load(urllib.request.urlopen(req, timeout=20))["result"], 16)
     eth = lambda w: "%.6f ETH" % (w / 1e18)
     print("balance    %s (floor %s%s)" % (eth(bal), eth(floor), ", BELOW FLOOR" if bal < floor else ""))
-    print("spend cap  %s, spent %s (funded %s minus balance)" % (eth(cap), eth(max(0, funded - bal)), eth(funded)))
+    print("funding    %s of the %s allowance; spent %s (funded minus balance)" % (eth(funded), eth(cap), eth(max(0, funded - bal))))
 except Exception as ex:
     print("balance    unavailable: %s" % ex)
 try:

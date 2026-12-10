@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """fund.py: exactly one value transfer on Sepolia from the pinned posting wallet, signed by cast on a pty through
 settle_signer's key handling (key read by path, never argv or env). A marker file in --work-dir makes a second
-run refuse; --after-revert moves aside a marker whose transfer reverted with no value moved. Gas comes from
+run refuse; --after-revert moves aside a marker whose transfer reverted with no value moved. --top-up is one further
+transfer of at most 1 ETH, after the first, with its own marker, inside the owner's 5 ETH allowance. Gas comes from
 eth_estimateGas: a transfer that creates an account costs about 207k gas on Sepolia. Prints only the tx hash."""
 import json
 import argparse
@@ -21,6 +22,9 @@ ETH = 10 ** 18
 MAX_VALUE_WEI = 2 * ETH // 10
 DEFAULT_VALUE_WEI = MAX_VALUE_WEI
 MARKER = "fund_done.json"
+TOPUP_MARKER = "topup_done.json"
+MAX_TOPUP_WEI = ETH
+ALLOWANCE_WEI = 5 * ETH
 MAX_GAS = 300000
 MAX_FEE_WEI = 5 * 10 ** 9
 MIN_LEFT_WEI = 2 * ETH
@@ -37,6 +41,7 @@ def parse(argv):
     p.add_argument("--min-left-wei", type=ss.wei, default=MIN_LEFT_WEI, help="wallet balance that must remain")
     p.add_argument("--receipt-timeout-s", type=float, default=240)
     p.add_argument("--after-revert", action="store_true", help="retry once the recorded transfer reverted")
+    p.add_argument("--top-up", action="store_true", help="the one top-up after the first transfer, at most 1 ETH")
     return p.parse_args(argv)
 
 
@@ -76,9 +81,21 @@ def run(a, rpc=None, signer=sign_transfer, read_key=ss.read_key, key_address=ss.
     to = a.to.lower()
     if not ss.ADDRESS.match(to):
         raise ss.Stop("refused", "--to is not an address")
-    if not 0 < a.value_wei <= MAX_VALUE_WEI:
-        raise ss.Stop("cost_cap", "value %d wei is outside (0, %d]" % (a.value_wei, MAX_VALUE_WEI))
-    marker = os.path.join(a.work_dir, MARKER)
+    cap = MAX_TOPUP_WEI if a.top_up else MAX_VALUE_WEI
+    if not 0 < a.value_wei <= cap:
+        raise ss.Stop("cost_cap", "value %d wei is outside (0, %d]" % (a.value_wei, cap))
+    marker = os.path.join(a.work_dir, TOPUP_MARKER if a.top_up else MARKER)
+    if a.top_up:
+        if a.after_revert:
+            raise ss.Stop("refused", "--top-up does not retry")
+        try:
+            first = json.load(open(os.path.join(a.work_dir, MARKER)))
+        except (OSError, ValueError):
+            raise ss.Stop("refused", "--top-up needs the first transfer's marker")
+        if first["to"] != to:
+            raise ss.Stop("refused", "--top-up goes to the first transfer's recipient only")
+        if first["valueWei"] + a.value_wei > ALLOWANCE_WEI:
+            raise ss.Stop("cost_cap", "funding would exceed the %d wei allowance" % ALLOWANCE_WEI)
     if os.path.exists(marker) and not a.after_revert:
         raise ss.Stop("refused", "marker %s exists: the one transfer was already attempted" % marker)
     chain = ss.load_chain(a.chain)
