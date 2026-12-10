@@ -1708,6 +1708,14 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 ",\"root_acct_db_reads\":" + std::to_string(job.out.us.root_us.acct_db_reads) +
                                 ",\"root_acct_paths\":" + std::to_string(job.out.us.root_us.acct_paths) +
                                 ",\"root_acct_early\":" + std::to_string(job.out.us.root_us.acct_early) +
+                                // The storage folds' split (StorMeter): keccak, node reads, their counts, the
+                                // storage tries folded after the pass and the ones folded during it.
+                                ",\"root_stor_fold_hash_us\":" + std::to_string(job.out.us.root_us.stor_hash) +
+                                ",\"root_stor_fold_walk_us\":" + std::to_string(job.out.us.root_us.stor_walk) +
+                                ",\"root_stor_fold_nodes\":" + std::to_string(job.out.us.root_us.stor_nodes) +
+                                ",\"root_stor_fold_db_reads\":" + std::to_string(job.out.us.root_us.stor_db_reads) +
+                                ",\"root_stor_fold_accounts\":" + std::to_string(job.out.us.root_us.stor_accounts) +
+                                ",\"root_stor_fold_early\":" + std::to_string(job.out.us.root_us.stor_early) +
                                 ",\"root_tail_us\":" + std::to_string(job.out.us.root_us.tail) +
                                 ",\"root_tail_pre_us\":" + std::to_string(job.out.us.root_us.tail_pre) +
                                 ",\"root_tail_print_us\":" + std::to_string(job.out.us.root_us.tail_print) +

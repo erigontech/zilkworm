@@ -465,6 +465,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             ++cache_misses_;
         }
         AcctMeter::db_read();  // a node read that reached the store: a cache miss, or no cache
+        StorMeter::db_read();
         if (const auto* o = txn_.overlay(); o != nullptr && o->node_at(owner, path).rlp != nullptr) {
             const CritReadGate::ReadScope gate_scope{crit_gate_, crit_role_};
             return read();

@@ -157,6 +157,8 @@ struct ParallelFolds {
     bool account_fold{false};
     //! --log-detail: each part's worker times its fold with the AcctMeter; off, it reads no clock.
     bool acct_meter{false};
+    //! --log-detail: each storage fold's worker times its fold with the StorMeter; off, it reads no clock.
+    bool stor_meter{false};
     //! Fewer account updates than this in the block and its account fold stays on the calling thread.
     size_t account_min_updates{kParallelAccountFoldMinUpdates};
     //! Folds made before the check; used only with `notes` off (they note no nodes).
@@ -188,6 +190,8 @@ struct FoldStats {
     uint32_t acct_run_us{0};    //!< the workers' wall time
     uint32_t acct_merge_us{0};  //!< the merge: the sink, the recorder, the root
     uint8_t acct_why{0};        //!< AccountFoldWhy; 0 when the fold ran on workers or was not asked for
+    //! The used storage folds' StorMeter counts (nanoseconds, reads): what the workers spent folding.
+    ::zilkworm::StorMeter::Counts stor_meter{};
 };
 
 //! One root check's spans in microseconds: the VALID line's root_* members (docs/host-exec/valid-line.md).
@@ -201,6 +205,9 @@ struct RootUs {
     //! the node reads they made, the ones that reached the store, the account paths folded, and the paths
     //! already folded during the pass (0: no early account fold exists).
     uint32_t acct_hash{0}, acct_walk{0}, acct_nodes{0}, acct_db_reads{0}, acct_paths{0}, acct_early{0};
+    //! The storage folds' split (StorMeter), the same figures over the storage tries folded in the walk and in
+    //! finish_folds: the storage tries folded after the pass, and the ones already folded during it (early folds).
+    uint32_t stor_hash{0}, stor_walk{0}, stor_nodes{0}, stor_db_reads{0}, stor_accounts{0}, stor_early{0};
     //! The storage span's own cuts, adding up to `storage`: created-account hashes, set-up and wiped walks, the walk
     //! of the accounts (deferred adds and inline folds), finish_folds, the recovered accounts to the span's end.
     uint32_t s_hash{0}, s_prep{0}, s_walk{0}, s_fin{0}, s_post{0};

@@ -159,6 +159,7 @@ struct BranchNode {
         // may_alias words, never through a typed access to the bytes array.
 #ifdef HOST_EXEC
         const AcctMeter::Hash hash_meter;
+        const StorMeter::Hash stor_hash_meter;
 #endif
         ::new (static_cast<void*>(child[slot].bytes)) ethash::hash256(silkworm::keccak256(rlp));
     }
@@ -171,6 +172,7 @@ struct BranchNode {
         }
 #ifdef HOST_EXEC
         const AcctMeter::Hash hash_meter;
+        const StorMeter::Hash stor_hash_meter;
 #endif
         [[assume(slot < 16)]];
         dirty |= static_cast<uint16_t>(1u << slot);
@@ -188,6 +190,7 @@ struct BranchNode {
     inline ethash::hash256 full_branch_hash(uint64_t* state, unsigned blocks) const noexcept {
 #ifdef HOST_EXEC
         const AcctMeter::Hash hash_meter;
+        const StorMeter::Hash stor_hash_meter;
 #endif
         return ethash_keccak256_full_branch(state, blocks, orig, dirty, child[0].bytes, child_ptr.data());
     }
@@ -225,6 +228,7 @@ struct ExtensionNode {
     inline void set_child_hash(ByteView rlp) noexcept {
 #ifdef HOST_EXEC
         const AcctMeter::Hash hash_meter;
+        const StorMeter::Hash stor_hash_meter;
 #endif
         const ethash::hash256 h = silkworm::keccak256(rlp);
         // child follows the 68-byte path, so it is only 4-aligned: too little to hold a hash256.
@@ -242,6 +246,7 @@ struct ExtensionNode {
         }
 #ifdef HOST_EXEC
         const AcctMeter::Hash hash_meter;
+        const StorMeter::Hash stor_hash_meter;
 #endif
         const ethash::hash256 h = ethash_keccak256_resume(r.state, r.blocks, rlp.data(), rlp.size());
         typedef uint32_t __attribute__((may_alias)) w32;

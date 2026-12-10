@@ -3932,7 +3932,9 @@ TEST_CASE("The VALID line's short shape (--log-detail off) keeps the headline fi
     }
     // The account fold's split rides us.parts: none of its members is on the short line.
     for (const auto& k : {"root_acct_hash_us", "root_acct_walk_us", "root_acct_nodes", "root_acct_db_reads",
-                          "root_acct_paths", "root_acct_early"}) {
+                          "root_acct_paths", "root_acct_early",
+                          "root_stor_fold_hash_us", "root_stor_fold_walk_us", "root_stor_fold_nodes",
+                          "root_stor_fold_db_reads", "root_stor_fold_accounts", "root_stor_fold_early"}) {
         CAPTURE(k);
         CHECK(line.find(k) == std::string::npos);
     }
@@ -6510,6 +6512,7 @@ TEST_CASE("BlockPipeline with --warm-yield: the same blocks end as they do with 
     uint64_t number = 1;
     uint64_t nonce[6]{};
     uint64_t left = 0;
+    uint32_t stor_nodes = 0, stor_accounts = 0;  // the storage folds' meter over the block
     auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs,
                    const std::vector<uint64_t>& used) {
         const auto parent = off.header(number);
@@ -6538,6 +6541,10 @@ TEST_CASE("BlockPipeline with --warm-yield: the same blocks end as they do with 
         REQUIRE(bal_on.has_value());
         REQUIRE(bal_off.has_value());
         CHECK(*bal_on == *bal_off);
+        // The storage folds' split: the slots' folds run after the pass, none early (no --early-storage-fold).
+        CHECK(b.us.root_us.stor_early == 0);
+        stor_nodes = std::max(stor_nodes, b.us.root_us.stor_nodes);
+        stor_accounts = std::max(stor_accounts, b.us.root_us.stor_accounts);
         // Off: no arm, no figures. On: the arm, and nothing lost between the warmed paths and the left ones.
         CHECK_FALSE(a.warm_yield_arm.has_value());
         CHECK(a.us.warm_yield_us == 0);
@@ -6563,6 +6570,8 @@ TEST_CASE("BlockPipeline with --warm-yield: the same blocks end as they do with 
     }
     off.hooks.warm_probe_for_test = nullptr;
     on.hooks.warm_probe_for_test = nullptr;
+    CHECK(stor_nodes >= 1);  // --log-detail: the slots' storage tries were folded and their nodes read
+    CHECK(stor_accounts >= 1);
     CHECK(left > 0);  // the switch met paths still queued
 }
 
@@ -6639,6 +6648,12 @@ TEST_CASE("The VALID line carries the account fold's and the deferred witness's 
         "root_acct_db_reads",
         "root_acct_paths",
         "root_acct_early",
+        "root_stor_fold_hash_us",
+        "root_stor_fold_walk_us",
+        "root_stor_fold_nodes",
+        "root_stor_fold_db_reads",
+        "root_stor_fold_accounts",
+        "root_stor_fold_early",
         "root_tail_us",
         "root_tail_pre_us",
         "root_tail_print_us",
@@ -6676,6 +6691,13 @@ TEST_CASE("The VALID line carries the account fold's and the deferred witness's 
     CHECK(p["root_acct_nodes"].get<uint64_t>() >= 1);
     CHECK(p["root_acct_paths"].get<uint64_t>() >= 1);
     CHECK(p["root_acct_early"] == 0);
+    // The storage folds' split: this block writes no storage, so there is nothing to fold and nothing early.
+    CHECK(p["root_stor_fold_hash_us"] == 0);
+    CHECK(p["root_stor_fold_walk_us"] == 0);
+    CHECK(p["root_stor_fold_nodes"] == 0);
+    CHECK(p["root_stor_fold_db_reads"] == 0);
+    CHECK(p["root_stor_fold_accounts"] == 0);
+    CHECK(p["root_stor_fold_early"] == 0);
     // pre + check + post share their time points with us.root: they add up to it within the three truncations.
     {
         const auto root = j["us"]["root"].get<int64_t>();

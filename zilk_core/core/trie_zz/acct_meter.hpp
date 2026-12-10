@@ -1,9 +1,9 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-//! --log-detail: the account fold's split into node-hash time and node-read time, per thread.
-//! RootChecker holds a Scope over its account fold (and every fold worker over its part);
-//! while no scope is open a site costs one bool read and no clock read.
+//! --log-detail: a fold's split into node-hash time and node-read time, per thread.
+//! AcctMeter: the account fold (RootChecker and its part workers); StorMeter: the storage folds (the walk's inline folds
+//! and the deferred workers'). While no scope is open a site costs one bool read and no clock read.
 
 #pragma once
 #include <chrono>
@@ -13,7 +13,9 @@ namespace zilkworm {
 
 #ifdef HOST_EXEC
 
-struct AcctMeter {
+//! One meter per tag: the account fold's and the storage folds' thread-local state stay apart.
+template <class Tag>
+struct TrieMeter {
     static inline thread_local bool on{false};
     static inline thread_local uint64_t hash_ns{0}, walk_ns{0};
     static inline thread_local uint64_t nodes{0}, db_reads{0};
@@ -26,6 +28,14 @@ struct AcctMeter {
     struct Counts {
         uint64_t hash_ns{0}, walk_ns{0};
         uint64_t nodes{0}, db_reads{0};
+
+        Counts& operator+=(const Counts& o) noexcept {
+            hash_ns += o.hash_ns;
+            walk_ns += o.walk_ns;
+            nodes += o.nodes;
+            db_reads += o.db_reads;
+            return *this;
+        }
     };
 
     //! The fold's span on this thread: on from construction (when asked for) to stop() or the destructor.
@@ -103,6 +113,11 @@ struct AcctMeter {
         if (on) ++db_reads;
     }
 };
+
+struct AcctMeterTag;
+struct StorMeterTag;
+using AcctMeter = TrieMeter<AcctMeterTag>;
+using StorMeter = TrieMeter<StorMeterTag>;
 
 #endif  // HOST_EXEC
 }  // namespace zilkworm

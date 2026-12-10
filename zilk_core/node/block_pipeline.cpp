@@ -2851,6 +2851,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                             cfg_.log_detail ? &sp.hist : nullptr);
             folds_cfg.account_fold = acct_fold_on;
             folds_cfg.acct_meter = cfg_.log_detail;
+            folds_cfg.stor_meter = cfg_.log_detail;
             folds_cfg.account_min_updates = cfg_.account_fold_min_updates;
             folds_cfg.account_wrong_root = cfg_.test_hooks != nullptr && cfg_.test_hooks->account_fold_wrong_root;
             // --root-writes-only: the workers copy no nodes and the merge replays none;
@@ -2898,6 +2899,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         auto& rc = held->rc.emplace(state);
         rc.set_node_sink(&sink_);
         rc.set_acct_meter(cfg_.log_detail);
+        rc.set_stor_meter(cfg_.log_detail);
         if (fold_threads > 0) rc.set_parallel_folds(&folds_cfg);
         // collect_write_set reads the change journal and must run after the
         // check, which is what computes the storage roots (§8.3).

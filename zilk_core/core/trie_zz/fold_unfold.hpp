@@ -398,6 +398,7 @@ inline void GridMPT<DeletionEnabled, StateT>::fold_line(unsigned depth) {
     // reference -- rather than the hash-only ones below; the hash is the same keccak of the same encoding.
     if (node_sink_ != nullptr) {
         AcctMeter::Hash hash_meter;  // the node's encoding and its keccak
+        StorMeter::Hash stor_hash_meter;
         const ByteView encoded = encode_line(grid_line);
         bytes32 hash;
         ByteView node_ref;
@@ -470,10 +471,12 @@ inline void GridMPT<DeletionEnabled, StateT>::fold_line(unsigned depth) {
                                                         : kprefix::Resume{nullptr, 0};
 #ifdef HOST_EXEC
     AcctMeter::Hash encode_meter;  // the encoding only: set_child_hash() times its own keccak
+    StorMeter::Hash stor_encode_meter;
 #endif
     const ByteView encoded = encode_line(grid_line);
 #ifdef HOST_EXEC
     encode_meter.stop();
+    stor_encode_meter.stop();
 #endif
     // The line goes before its reference is written into the parent (its encoding is in
     // static_buffer, and the parent does not move): the keccak of an encoding of 32 bytes or more,
@@ -884,6 +887,7 @@ inline UnfoldResult GridMPT<DeletionEnabled, StateT>::unfold_slot(unsigned slot)
     }
 #ifdef HOST_EXEC
     const AcctMeter::Unfold unfold_meter;  // the read's bytes into a grid line
+    const StorMeter::Unfold stor_unfold_meter;
 #endif
     bool success = unfold_node_from_rlp(rlp, slot, depth_);
     if (success)

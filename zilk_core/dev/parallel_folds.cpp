@@ -133,6 +133,7 @@ namespace {
         size_t note_begin{0}, note_end{0};  //!< its range in that worker's NoteLog
         EarlyFoldSource::Claim early{EarlyFoldSource::kNone};
         std::unique_ptr<EarlyResult> early_res;  //!< a fold made before the check, taken in finish()
+        ::zilkworm::StorMeter::Counts meter{};  //!< the worker's fold, when clean
     };
 
     //! What one fold adds to the check's totals.
@@ -307,7 +308,11 @@ namespace {
             if (m.sink != nullptr) t.sink = m.sink->fork();
             wk.trie->set_node_sink(t.sink.get());
             FoldOut fo;
-            t.root = fold_account(m.state, t, *wk.trie, wk.spill, fo);
+            {
+                ::zilkworm::StorMeter::Scope meter_scope{m.cfg.stor_meter};
+                t.root = fold_account(m.state, t, *wk.trie, wk.spill, fo);
+                t.meter = meter_scope.stop();
+            }
             t.note_end = wk.notes.size();
             const auto& after = wk.state->node_source_stats();
             // Clean: nothing failed, nothing was missing, and every node came from the
@@ -613,6 +618,7 @@ DeferredFolds::Totals DeferredFolds::finish(std::vector<mpt::TrieNodeFlat>& acc_
             tot.path_consumed_drift += t.path_consumed_drift;
             tot.stats.path_hits += t.path_hits;
             ++tot.stats.parallel;
+            tot.stats.stor_meter += t.meter;
             root = t.root;
         } else {
             // The serial pass's own fold, against the real state and the real sink.
