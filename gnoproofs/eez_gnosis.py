@@ -1,5 +1,6 @@
 """Gnosis Chain batches in the EEZ registry on Sepolia: registry logs mapped onto the Gnosis ranges the tracker knows."""
 import json
+import time
 import threading
 import time
 import traceback
@@ -8,6 +9,7 @@ from eez import rpc
 from keccak import keccak256
 
 KEEP = 3000
+STALE_S = 600
 ROLLUPS = "0xef678d27"  # rollups(uint64)
 EXEC_SIG, ROOT_SIG = "L2ExecutionPerformed(uint64,bytes32,uint256)", "RootUpdated(uint64,bytes32)"
 SCHEMA = """
@@ -120,7 +122,7 @@ def node_root(db, n, fetch):
         return None
 
 
-def model(db, cfg, state, from_block=None, limit=100, node_head=None, fetch=None):
+def model(db, cfg, state, from_block=None, limit=100, node_head=None, fetch=None, now=None):
     c = cfg.get("eez_gnosis")
     if not c:
         return {"off": True}
@@ -149,6 +151,8 @@ def model(db, cfg, state, from_block=None, limit=100, node_head=None, fetch=None
     for r in rows:
         r["node_root"] = node_root(db, r["last"], fetch) if r["kind"] == "batch" and r["last"] else None
         r["node_match"] = r["root_after"] == r["node_root"] if r["node_root"] else None
+        if r["kind"] == "batch" and r["last"] is None and r["at"] and (now or time.time()) - r["at"] > STALE_S:
+            r["node_match"] = False  # no node block has this root, and the node had time to catch up
         ok, bad = ok + (r["node_match"] is True), bad + (r["node_match"] is False)
     checked = next((r["last"] for r in rows if r["node_match"] is not None), None)
     reg = state.get("registry_root")

@@ -159,6 +159,14 @@ class Feed(unittest.TestCase):
         self.assertEqual(g.node_root(db, 500, lambda k: {"hash": h, "stateRoot": s}), g.root_of(500, h, s))
         self.assertIsNone(g.node_root(db, 500, lambda k: 1 / 0))
 
+    def test_unmatched_batch_root_is_a_mismatch_once_older_than_600s(self):
+        self.run_feed(Chain([log(12, 0, g.EXEC_SIG, H(99), "0xaa")]))  # block time 1_800_000_012
+        db = connect(self.path)
+        young = g.model(db, self.cfg, {}, now=1_800_000_012 + 600)
+        old = g.model(db, self.cfg, {}, now=1_800_000_012 + 601)
+        self.assertEqual((young["rows"][0]["node_match"], young["follower"]["mismatches"]), (None, 0))
+        self.assertEqual((old["rows"][0]["node_match"], old["follower"]["mismatches"]), (False, 1))
+
 
 if __name__ == "__main__":
     unittest.main()
