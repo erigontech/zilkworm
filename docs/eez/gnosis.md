@@ -1,0 +1,46 @@
+# Gnosis Chain as an EEZ rollup (GIP-153)
+
+The demo proves today's Gnosis Chain blocks as a rollup in the EEZ registry on Sepolia, the L1 here. Each Gnosis range that the range prover proves with ZisK and Airbender is forwarded to the registry and accepted 2 of 2. Execution is proved; data and consensus are still Gnosis's own.
+
+## What binds what
+
+| Item | Value |
+|---|---|
+| Rollup root | `keccak256(abi.encode(uint64 number, bytes32 blockHash, bytes32 stateRoot))` of a Gnosis block |
+| Batch | One immediate entry that moves the root from root(anchor) to root(terminal) of one range. No cross-chain calls, no ether, no static entries |
+| Data placeholders | No blobs, empty `callData`, no L1 block context (`blockNumber` 0), no sender binding. The data is Gnosis Chain itself, off Sepolia; the registry only binds data commitments |
+| Proof systems | Two `GnosisEezProofSystem` contracts, one over the `ZiskVerifierAdapter`, one over the `AirbenderVerifierAdapter`, with the same keys as the legs of the range verifier (`GnosisRangeVerifierMulti`) |
+| Proof per leg | 256-byte GNV1 public-values frame, one aggregate flag byte, the leg's proof |
+| `verify(proof, P)` | Caller is the manager's registry; frame chain id 100; P equals the registry's hash of the one batch above for (rollup id, this system's vkey, root(anchor), root(terminal)) of the frame; the leg proof verifies over the frame |
+| Manager | EEZ reference `Rollup`, threshold 2, vkeys = each leg's program key, owner = the EEZ key |
+| Re-anchor | When the next range does not start at the current root (range prover jump, poster behind), the owner sets the root to root(anchor) with `setRoot`. Recorded as "anchor not proved" |
+
+A proof pair for one range fits only the batch that moves this rollup's root from that range's anchor to its terminal, in this registry: P carries the rollup id, the vkey and both roots, the proof system checks the caller, and the registry checks the live root before it applies the update. One leg's proof does not pass the other leg's verifier, and the registry needs two distinct proof systems.
+
+## Processes
+
+| Process | Script | Signs |
+|---|---|---|
+| Poster guard | `poster_guard.py` (`start.sh forwarder`) | nothing; EEZ key as only sender, 0.05 gwei, 0.05 ETH per transaction, stops below 0.005 ETH |
+| Deploy | `gnosis_deploy.sh` (manager, registration, both proof systems) | through `forge_launch.sh` |
+| Poster | `gnosis_poster.sh` runs `gnosis_eez_poster.py`: reads each `RangeVerified` and its `submitRange` calldata on Sepolia, posts it with `contracts/script/GnosisEez.s.sol` | through `forge_launch.sh` |
+
+The range prover and its settlement to `GnosisRangeVerifierMulti` run unchanged; the poster only reads them.
+
+## Sepolia deployment
+
+| Item | Value |
+|---|---|
+| Registry | [`0x9598d57a9240247fa6f7da9ea9497c92a11053ed`](https://sepolia.etherscan.io/address/0x9598d57a9240247fa6f7da9ea9497c92a11053ed) |
+| Rollup id | 2, registered 2026-12-10 in Sepolia block 12310556, initial root = Gnosis block 49720700 |
+| Manager | [`0x4f59073d48f2e7c1378c418e1cbf208b5923c5bf`](https://sepolia.etherscan.io/address/0x4f59073d48f2e7c1378c418e1cbf208b5923c5bf), threshold 2 |
+| ZisK proof system | [`0x21964e036dd33937d7ad905ad5051f92767b006c`](https://sepolia.etherscan.io/address/0x21964e036dd33937d7ad905ad5051f92767b006c) |
+| Airbender proof system | [`0x673724d4ada93797a8298cf034be65b5dd5e4b7a`](https://sepolia.etherscan.io/address/0x673724d4ada93797a8298cf034be65b5dd5e4b7a) |
+| First range accepted 2 of 2 | Gnosis 49720701..49720710, tx [`0x6443245a...d97a`](https://sepolia.etherscan.io/tx/0x6443245a261d31523bbc0f1fed9d03ad0fb1a25f45c728a6bf97d8355937d97a), block 12310565 |
+| Gas per range | 4,727,704 through the registry; 4,625,304 for the same range on `GnosisRangeVerifierMulti` |
+
+## Follower
+
+The node's blocks come from Lighthouse through Engine API `newPayload`. The tracker follows the registry: for each accepted batch it computes the root of the same Gnosis block from the node's own chain and records whether the registry root matches (`/api/eez_gnosis`, `follower`). That is what a follower concludes without deriving blocks: L1's accepted state equals the state the node executed.
+
+A deriving EEZ follower is the next step, not built: it needs each range's block data on L1 (blobs instead of the empty placeholder) and a node mode that takes derived blocks through the same `newPayload` path Lighthouse uses. The pinned `eez-follower` derives blocks from blob data under an EEZ L2 genesis, so it cannot follow Gnosis as deployed here.

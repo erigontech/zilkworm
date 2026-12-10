@@ -1,5 +1,7 @@
 # EEZ proof system
 
+Demo status: Gnosis Chain is the EEZ rollup ("Gnosis Chain as an EEZ rollup (GIP-153)", `gnosis.md`): its range proofs are accepted 2 of 2 by the EEZ registry on Sepolia, with execution proved and data and consensus still Gnosis's own. The earlier stand-in rollup (rollup 1, an empty chain sequenced by the EEZ composer) was retired on 2026-12-10 and is kept below as history.
+
 Zilkworm as a validity-proof system for EEZ rollups (Rollup0 profile). EEZ calls `IProofSystem.verify(proof, publicInputsHash)` on each proof system a rollup selects; Zilkworm supplies the program that re-executes the rollup's blocks and the contract that checks that program's proof.
 
 ## What Zilkworm provides
@@ -35,7 +37,8 @@ Real proofs on the local devnet (guest program `e7b2144b`, Airbender `ea808cc9`)
 | Live outbound | 6 | Real | 60 s (2026-12-09 run 3, 5), 120 s (2026-12-10, 1) |
 | Live inbound | 10 | Real | 120 s, 4 s L2 blocks (2026-12-10) |
 | Live mixed | 11 | Real | 120 s, 4 s L2 blocks (2026-12-10) |
-| Timeless blob on Sepolia | Running since 2026-12-10 (first batch block 12309462) | Real ZisK and Airbender | 12 s; one batch per 300 s (`sepolia.md`) |
+| Timeless blob on Sepolia (history, rollup 1) | 2026-12-10, first batch block 12309462, retired 18:01 UTC | Real ZisK and Airbender | 12 s; one batch per 300 s (`sepolia.md`) |
+| Gnosis range on Sepolia | Running since 2026-12-10 (first range block 12310565), one batch per range | Real ZisK and Airbender | `gnosis.md` |
 
 ## Phase status
 
@@ -45,7 +48,8 @@ Real proofs on the local devnet (guest program `e7b2144b`, Airbender `ea808cc9`)
 | On-chain | `ZilkwormProofSystem` in a devnet rollup's proof system set, ordinary-only calldata batches | Done on the local devnet. Mock ZisK verifier: 41 batches settled with signer and Zilkworm proofs at threshold 2. Real ZisK proofs: 10 batches settled on the devnet with 48 s L1 slots (`running.md`) |
 | Blob settlement | Blob contents bound to versioned hashes in the guest, service Finalize with blobs | Done on the local devnet: 38 timeless blob batches accepted 2 of 2 with real proofs |
 | Live cross-chain | Batches with cross-chain calls | Done on the local devnet: 6 outbound, 10 inbound and 11 mixed batches accepted 2 of 2 (inbound and mixed with 120 s L1 slots and 4 s L2 blocks). Not possible in a 12 s slot (`latency_budget.md`) |
-| Sepolia | Timeless blob batches, multi-slot proof window, 2 of 2 over the Sepolia verifier adapters | Running: first batch settled 2026-12-10 in Sepolia block 12309462 (`sepolia.md`, deployment record in `docs/rollup/settlement_deployments.md`) |
+| Sepolia (history) | Rollup 1: timeless blob batches, multi-slot proof window, 2 of 2 over the Sepolia verifier adapters | Retired 2026-12-10 18:01 UTC after batches from block 12309462 (`sepolia.md`) |
+| Gnosis Chain as the rollup | Gnosis range proofs forwarded to the registry, 2 of 2 | Running since 2026-12-10, Sepolia block 12310565 (`gnosis.md`, record in `docs/rollup/settlement_deployments.md`) |
 
 ## Links
 
@@ -55,7 +59,8 @@ Real proofs on the local devnet (guest program `e7b2144b`, Airbender `ea808cc9`)
 | Latency budget against a 12 s slot | `latency_budget.md` |
 | Where the PRD and the pinned code differ | `prd_differences.md` |
 | Build and run | `running.md` |
-| Timeless blob batches on Sepolia | `sepolia.md` |
+| Gnosis Chain as an EEZ rollup (GIP-153) | `gnosis.md` |
+| Timeless blob batches on Sepolia (history) | `sepolia.md` |
 | Guest reference (statement, input, vectors) | `docs/rollup/eez_guest.md` |
 | Server reference | `rollup/eez_prover/README.md` |
 | Wrapper (pilfflonk) | `docs/rollup/wrapper.md` |

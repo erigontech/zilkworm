@@ -1,4 +1,6 @@
-# EEZ on Sepolia: timeless blob batches proved 2 of 2
+# EEZ on Sepolia: timeless blob batches proved 2 of 2 (history)
+
+History: this run (rollup 1, an empty stand-in chain sequenced by the EEZ composer) was retired on 2026-12-10 at 18:01 UTC with `stop.sh`; records kept. Gnosis Chain is now the EEZ rollup on Sepolia (`gnosis.md`).
 
 Timeless blob batches of an EEZ rollup settle on Sepolia (11155111) with a real ZisK proof and a real Airbender proof, threshold 2. Live batches with cross-chain calls stay a devnet feature: both proofs must land inside one 12 s slot (`latency_budget.md`).
 

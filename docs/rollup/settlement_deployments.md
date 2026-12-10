@@ -259,3 +259,18 @@ Timeless blob batches of an EEZ rollup proved by ZisK and Airbender (`docs/eez/s
 | L2 genesis | state root `0x1b90637345daa215f389594e638fe8e9ff98666f732e117aa9e26693e8c1b718`, block hash `0xf529f91385261a2555c0cf7cc379432ca40a244a113f542bfa1e6c959f1bf312`, L2 block time 6 s |
 | Composer | eez-rollup0 `4c20a5bb` with `rollup/eez_prover/devnet/patches/0001` to `0007` |
 | Explorer source verification | Not submitted |
+
+## 20261210T181900Z sepolia (11155111) Gnosis Chain as an EEZ rollup (GIP-153), 2 of 2
+
+Signed by the EEZ key through the poster guard (0.05 gwei cap). Rollup 1 above is retired (2026-12-10 18:01 UTC). Design: `docs/eez/gnosis.md`.
+
+| Item | Value |
+|---|---|
+| Rollup | id 2 in registry `0x9598d57a9240247fa6f7da9ea9497c92a11053ed`, initial root = root of Gnosis block 49720700 `0x7c548257994e640982ab0e4b72d9ed93b51a1de7df27d1c47f36d99e752a2cd8` |
+| Manager | [`0x4f59073d48f2e7c1378c418e1cbf208b5923c5bf`](https://sepolia.etherscan.io/address/0x4f59073d48f2e7c1378c418e1cbf208b5923c5bf) (EEZ reference `Rollup` behind a transparent proxy, threshold 2): impl tx [`0x1bda9cfd...4c1e`](https://sepolia.etherscan.io/tx/0x1bda9cfded1faa17645a67ff203e93e25d25ea655aca6438be2c4b3356134c1e) gas 5,501,251; proxy tx [`0xf183f0f5...bcf4`](https://sepolia.etherscan.io/tx/0xf183f0f54e75925972fb1d77b6b9fe45e3bf2ef1eb87463b3d39de66d2fabcf4) gas 3,609,389; `registerRollup` tx [`0xd64a2966...c090`](https://sepolia.etherscan.io/tx/0xd64a296683e9c290b01b2fb12c7c22ffb03c997a74252a626153abe2e225c090) block 12310556 gas 375,230 |
+| ZisK proof system | [`0x21964e036dd33937d7ad905ad5051f92767b006c`](https://sepolia.etherscan.io/address/0x21964e036dd33937d7ad905ad5051f92767b006c), `GnosisEezProofSystem` over `ZiskVerifierAdapter` `0x39f37851f80982f0484f03643afca141b3e1c26f`; programVK `0xb97e71d121d3e1be08686bf1b639792b957949202d2c1b36f9b0c959b9b5ce66`, rootC `0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d`, recurserVK `0xaacb59144d6955799598d59e13063bbcb8810ce7db827a3c5fc71a6cce55b582`; tx [`0xa2fbbc42...7d84`](https://sepolia.etherscan.io/tx/0xa2fbbc422722e9456bc01ab304cf12621cc8f81242c443d21666166e8e817d84) gas 7,589,484 |
+| Airbender proof system | [`0x673724d4ada93797a8298cf034be65b5dd5e4b7a`](https://sepolia.etherscan.io/address/0x673724d4ada93797a8298cf034be65b5dd5e4b7a), over `AirbenderVerifierAdapter` `0xcd4f815894b61e061bd18aa2a0f81e4fea7b7fad`; programVK `0x060bc8877e95d9bbc53b4a9de7a5336307b05e5a3174f57346321a413d8cd454`, rootC `0x11e036fdfd62490ff03b6fc143b288159e74f4211177355d4d517e6d55a12feb`, no aggregate key; tx [`0x801a75dc...abe5`](https://sepolia.etherscan.io/tx/0x801a75dc0fb56f856b147bc69b170a6f92fa2c81502b2fd5b152e891d226abe5) gas 7,589,100 |
+| Manager vkeys | each proof system's programVK; `addProofSystem` gas 135,589 and 135,601 |
+| Pinned poster | `0x8c6fbd03b96cd7e3bd5028c6f465175e53baa099` (EEZ key; batches are sender-bound) |
+| First accepted range | Gnosis 49720701..49720710, tx [`0x6443245a...d97a`](https://sepolia.etherscan.io/tx/0x6443245a261d31523bbc0f1fed9d03ad0fb1a25f45c728a6bf97d8355937d97a), block 12310565, gas 4,727,704 |
+| Explorer source verification | Not submitted |
