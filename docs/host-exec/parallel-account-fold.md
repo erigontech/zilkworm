@@ -73,6 +73,23 @@ flag, `run_account_fold` (dev/parallel_folds.cpp) splits that fold over the 16 c
 (`kParallelAccountFoldMinUpdates`, 96), no workers, root not a branch, a deletion, unsorted updates, a part failed, the parts'
 root is not the block's own.
 
+## 2. `--acct-fold-deletes <on|off>` (default off)
+
+Rig (50 blk): 6 of 50 blocks had `acct_fold_why` 4 (a deletion) and folded serially, acct 5.1 ms vs 0.86 split.
+
+| rule | why |
+|---|---|
+| notes off only (`--root-writes-only`) | a collapse's reads would replay out of the serial order |
+| each part but the last: `set_part_mark(true, seek)` | the cascade of a run's last delete runs at the seek into the next run, as in the serial walk |
+| `PartSink` strict: after the child row and its unlink, only the part's root | a later row would join the fork out of order |
+| part's slot non-empty, root still a branch, others' slots unchanged | a root collapse is order-dependent: serial |
+| parts' root == header root (`kMismatch`) | unchanged |
+
+A delete below the root's child collapses only inside that run's subtrie (structural rewrites unlink nothing extra,
+node_sink.hpp), so rows and unlinks are the serial fold's. VALID: `acct_fold_why`, `acct_fold_dels`.
+Tests `[acct-fold-deletes]` (account_fold_test.cpp): dense/sparse/clustered tries, root-child collapse, emptied subtrie
+(kPart), notes on (kDeletion), 40 random chains; rows, unlinks, root, counters vs serial.
+
 ## 3. Tests
 
 * `account_fold_test.cpp`: in-memory tries of every shape of root, blocks of changes, inserts, read-only proofs and deletes,
