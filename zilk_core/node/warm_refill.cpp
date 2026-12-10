@@ -208,7 +208,7 @@ bool WarmRefill::build_(bool from_memory) {
     uint64_t path_keys = 0;
     if (node_on && cfg_.paths_max != 0 && nodes_.empty() && node_why != "this head: loaded") {
         size_t i = bounds_[1];
-        for (; i < bounds_[3] && path_keys < cfg_.paths_max; ++i) path_keys += queue_[i].key.kind != WarmKey::kCode ? 1 : 0;
+        for (; i < bounds_[3] && path_keys < cfg_.paths_max; ++i) path_keys += queue_[i].key.kind != WarmKey::kCode ? 1u : 0u;
         path_end_ = i;
     }
 
