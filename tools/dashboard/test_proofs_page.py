@@ -4,6 +4,7 @@ import json, os, re, shutil, subprocess, sys, threading, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import node_dashboard as nd  # noqa: E402
 import proving_view as pv  # noqa: E402
 
 NOW = 1_800_000_000.0
@@ -125,6 +126,28 @@ class VerifyCode(unittest.TestCase):
                                                                ("Airbender verifier", True), ("Airbender inner verifier", False)])
         self.assertEqual((link, none), ("https://h/blob/b/gnoproofs/README.md#code-hashes", None))
         self.assertIn("codeTable(v, names)", page())
+
+
+class NearestRank(unittest.TestCase):
+    CASES = [([1, 2, 3, 4], 50, 2), ([4, 3, 2, 1], 90, 4), ([1, 2, 3, 4, 5], 50, 3), (list(range(1, 101)), 99, 99), ([7], 99, 7), ([1, 2], 0, 1)]
+
+    def test_python(self):
+        for xs, p, want in self.CASES:
+            self.assertEqual(nd.q(xs, p), want, (xs, p))
+        self.assertIsNone(nd.q([], 50))
+
+    def test_browser(self):
+        expr = "%s.map(([xs, p]) => [F(xs, p)])" % json.dumps([[xs, p] for xs, p, _ in self.CASES])
+        want = [[w] for _, _, w in self.CASES]
+        self.assertEqual(run_js(page(), ["function nearest"], expr, prelude="const F = (a, p) => nearest(a, p);\n"), want)
+        self.assertEqual(run_js(page("index.html"), ["function q"], expr, prelude="const F = (a, p) => q(a, p);\n"), want)
+
+    def test_labels_say_nearest_rank(self):
+        src = page()
+        self.assertIn("med = a => nearest(a, 50)", src)
+        self.assertIn("`${k}, ${NEAREST}`", src)
+        self.assertEqual(page("eez_view.html").count("by nearest rank"), 10)
+        self.assertEqual(len(re.findall(r'class="foot" title="p\d\d, nearest rank', page("index.html"))), 3)
 
 
 if __name__ == "__main__":

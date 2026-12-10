@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Read-only dashboard for a zilkworm-node: terminal view or a local web page. See README.md."""
-import argparse, calendar, collections, importlib.util, json, os, re, shutil, subprocess, sys, threading, time, urllib.request
+import argparse, calendar, collections, importlib.util, json, math, os, re, shutil, subprocess, sys, threading, time, urllib.request
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlparse
 
@@ -28,10 +28,11 @@ def clean(t):
 
 
 def q(xs, p):
+    """Nearest rank: value number ceil(p/100 * n) of the sorted values."""
     if not xs:
         return None
     s = sorted(xs)
-    return s[min(len(s) - 1, max(0, round(p / 100 * (len(s) - 1))))]
+    return s[min(len(s) - 1, max(0, math.ceil(p / 100 * len(s)) - 1))]
 
 
 class Feed:

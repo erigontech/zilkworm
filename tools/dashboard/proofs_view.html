@@ -427,7 +427,7 @@ function windowTiles(){
     feet($("tCovF"), [`${int(t.settled_blocks)} of ${int(t.blocks)}`, t.jumps ? `${plural(t.jumps, "jump")}, ${int(t.unproved_blocks)} not proved` : null]); }
   else { $("tCov").textContent = "–"; $("tCovF").textContent = " "; }
   pill();
-  if (t.gas_p50 != null){ clear($("tGas")).append(fmt(t.gas_p50/1e6, 2), h("small", null, "M gas")); $("tGasF").textContent = `median, ${WLBL[W]}`; }
+  if (t.gas_p50 != null){ clear($("tGas")).append(fmt(t.gas_p50/1e6, 2), h("small", null, "M gas")); $("tGasF").textContent = `median, ${WLBL[W]}`; $("tGasF").title = `p50, ${NEAREST}`; }
   else { $("tGas").textContent = "–"; $("tGasF").textContent = " "; }
 }
 function pill(){
@@ -484,10 +484,13 @@ function hover(svg, f, n, xOf, show){
     e.preventDefault(); set(i); };
   svg.onblur = () => set(null);
 }
+// nearest rank, as the tracker
+const NEAREST = "nearest rank: value number ceil(p/100 * n) of the n sorted values";
+function nearest(xs, p){ if (!xs.length) return null; const a = xs.slice().sort((x, y) => x - y); return a[Math.min(a.length - 1, Math.max(0, Math.ceil(p/100*a.length) - 1))]; }
 function binned(pts, keys){
   // past 240 points: 96 slice medians
   if (pts.length <= 240) return {pts, step:0};
-  const step = (D.now - SER.since) / 96, by = new Map(), med = a => { a.sort((x, y) => x - y); return a[(a.length - 1) >> 1]; };
+  const step = (D.now - SER.since) / 96, by = new Map(), med = a => nearest(a, 50);
   for (const p of pts){ const b = Math.floor((p.t - SER.since) / step); if (!by.has(b)) by.set(b, []); by.get(b).push(p); }
   return {step, pts:[...by.entries()].sort((a, b) => a[0] - b[0]).map(([b, ps]) => {
     const o = {t:SER.since + (b + .5) * step, first:ps[0].first, last:ps[ps.length-1].last, n:ps.length};
@@ -566,7 +569,7 @@ $("pv").onclick = e => { const b = e.target.closest("button"); if (!b) return; P
 function percentiles(){
   const l = ((SER || {}).totals || {}).latency, t = clear($("pct"));
   if (!l) return;
-  t.append(h("thead", null, h("tr", null, h("th", null, WLBL[W]), ["p50", "p90", "p99", "max"].map(k => h("th", null, k)))),
+  t.append(h("thead", null, h("tr", null, h("th", null, WLBL[W]), ["p50", "p90", "p99", "max"].map(k => h("th", {title:k === "max" ? null : `${k}, ${NEAREST}`}, k)))),
     h("tbody", null, [["settled", l.settled], ["both proofs", l.proved]].map(([n, x]) => h("tr", null, h("td", null, n), ["p50", "p90", "p99", "max"].map(k => h("td", null, x && x.n ? dur(x[k]) : "–"))))));
 }
 
