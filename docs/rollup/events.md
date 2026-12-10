@@ -17,12 +17,12 @@ One JSON object per line. Every line: `ts` (ISO 8601 UTC), `stage`, `status`. Al
 | `loop` | `warning`, `retrying`, `stopped` | `message` (`error`) | `loop_*` incident |
 | `block` | `running` | `block` | proof start time |
 | `block` | `skipped` | `block`, `reason` | `block_skip` |
-| `block` | `proven` | `block`, `hash`, `attempt`, `txs`, `gasUsed`, `steps`, `durationMs`, `proveMs` (`provingMs`), `startedAt`, `proofBytes` (`proofSizeBytes`, `proofSize`), `gpu` (`gpuId`), `hardwareId` (`hardware_id`), `prover`, `verified`, `timings`, `proofFirst`, `proofLast`, `proofBlocks`, `proofProveMs` | `proof` row |
+| `block` | `proven` | `block`, `hash`, `attempt`, `txs`, `gasUsed`, `steps`, `durationMs`, `proveMs`, `startedAt`, `proofBytes`, `gpu`, `hardwareId` (`hardware_id`), `prover`, `verified`, `timings`, `proofFirst`, `proofLast`, `proofBlocks`, `proofProveMs` | `proof` row |
 | `block` | `failed` | `block`, `attempt`, `error` | `block_failed` incident |
 | `block` | `reorged` | `block`, `hash`, `oldHash` | proof superseded, `reorg` incident |
 | `batch` | `done` | `from`, `to`, `publicValues` | public values of a span proof (`span_publics`) |
 | `witness`, `block`, `fold`, `wrap`, `calldata`, `settle`, `range` | any but `prefeed` | `from`, `to`, `attempt` | `aggregate` row of the range |
-| same | `done` | `gpu` (`gpuId`), `tool`, `hardwareId`, `proveMs` (`provingMs`), `proofBytes` (`proofSizeBytes`, `proofSize`), `remoteStageMs` | per-stage record (`stage_real`) |
+| same | `done` | `gpu`, `tool`, `hardwareId`, `proveMs`, `proofBytes`, `remoteStageMs` | per-stage record (`stage_real`) |
 | `block` (range) | `done` | `tool`, `hardwareId`, `prover` | prover facts of the run |
 | `witness` | `done` | `witnessBytes` | |
 | `fold` | `done` | `folds` | |

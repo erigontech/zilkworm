@@ -21,7 +21,7 @@ An Ethproofs-style tracker of block proofs for Gnosis mainnet (chain 100). One P
 | Another prover | Add a source with its own `prover` id and `events` path and restart. Proof rows are per prover and block, so several proofs per block are kept |
 | Multi-block proofs | A `block` event with `proofBlocks` > 1 (`proofFirst`, `proofLast`, `proofProveMs`) is one row per covered block sharing one proof: `proving_ms` is the per-block share, `proof_prove_ms` the whole proof's time. The proof's public values (anchor = parent of `proofFirst`, terminal = `proofLast`) are checked against Erigon for every covered block. Coverage counts every block in the span |
 | Per-block prover events | Lines with `event` proof or skipped (Airbender) map onto block events: `cycles` to steps, `timings.proveMs` to proving time, `timings.totalMs` to wall time, `verified` to the prover-reported verifier result |
-| Real or mock | Per event: a `tool` of `mock` or `fake` is mock, else its `real` flag, else its `backend`; unknown counts as mock. `prover`, `tool`, `proofBytes`, `proveMs` (alias `provingMs`), `gpu` (alias `gpuId`) and `hardwareId` are read when present |
+| Real or mock | Per event: a `tool` of `mock` or `fake` is mock, else its `real` flag, else its `backend`; unknown counts as mock. `prover`, `tool`, `proofBytes`, `proveMs`, `gpu` and `hardwareId` are read when present |
 | Verifier | `verify_proof` in `indexer.py` is the one place to call a real verifier; none is wired. `verify_onchain` derives the status from `RangeVerified` logs (below) |
 
 ## Code hashes

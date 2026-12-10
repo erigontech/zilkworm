@@ -224,10 +224,6 @@ def mock_of(e):
     return (1 if b in (None, "mock") else 0), "event backend"
 
 
-def ev(e, *names):
-    return next((e[k] for k in names if e.get(k) is not None), None)
-
-
 NO_HOST_VERIFIER = "not verified by the tracker: it runs no host verifier"
 NOT_ON_L1 = {"block": "not inside a range proof verified on L1", "final": "no RangeVerified log for this range read yet"}
 VERIFICATION_LABELS = {"verified_l1": "verified on L1", "verified_via_range": "verified through the range proof",
@@ -526,8 +522,8 @@ class Indexer:
                 if n is not None:
                     db.execute("INSERT OR REPLACE INTO block_skip VALUES(?,?,?,?)", (prover, n, t, e.get("reason")))
             elif status == "proven":
-                size = ev(e, "proofBytes", "proofSizeBytes", "proofSize")
-                gpu = ev(e, "gpu", "gpuId")
+                size = e.get("proofBytes")
+                gpu = e.get("gpu")
                 pf = e.get("proofFirst") if e.get("proofBlocks") else None
                 pl = e.get("proofLast") if e.get("proofBlocks") else None
                 pb = e.get("proofBlocks")
@@ -550,12 +546,12 @@ class Indexer:
                     THEN 'pending' ELSE publics_check END""",
                            (prover, n, e["hash"].lower(), e.get("attempt"), backend, mock, basis,
                             None if gpu is None else str(gpu), e.get("txs"), e.get("gasUsed"), e.get("steps"),
-                            e.get("durationMs"), ev(e, "proveMs", "provingMs"),
+                            e.get("durationMs"), e.get("proveMs"),
                             self.running.pop((prover, n), None) or (ts(e["startedAt"]) if e.get("startedAt") else None), t,
-                            size, e.get("tool") or rm[0], ev(e, "hardwareId", "hardware_id") or rm[1], e.get("prover") or rm[2],
+                            size, e.get("tool") or rm[0], e.get("hardwareId") or rm[1], e.get("prover") or rm[2],
                             None if e.get("verified") is None else int(bool(e["verified"])),
                             json.dumps(e["timings"]) if e.get("timings") else None, run, pf, pl, pb,
-                            ppm if ppm is not None else ev(e, "proveMs", "provingMs"), self.run_elf.get((prover, run))))
+                            ppm if ppm is not None else e.get("proveMs"), self.run_elf.get((prover, run))))
                 if pf is not None:
                     db.execute("""UPDATE proof SET public_values=(SELECT public_values FROM span_publics WHERE prover_id=? AND run=?
                         AND first_block=? AND last_block=?) WHERE prover_id=? AND block_number=? AND claimed_hash=?
@@ -586,17 +582,17 @@ class Indexer:
                        (prover, f, to, e.get("attempt"), backend, mock))
             upd = {}
             if stage == "block" and status == "done" and not mock:
-                self.run_meta[(prover, run)] = (e.get("tool"), ev(e, "hardwareId", "hardware_id"), e.get("prover"))
+                self.run_meta[(prover, run)] = (e.get("tool"), e.get("hardwareId"), e.get("prover"))
                 db.execute("""UPDATE proof SET tool=coalesce(tool,?), hardware_id=coalesce(hardware_id,?), engine=coalesce(engine,?)
                     WHERE prover_id=? AND block_number BETWEEN ? AND ?""",
-                           (e.get("tool"), ev(e, "hardwareId", "hardware_id"), e.get("prover"), prover, f, to))
+                           (e.get("tool"), e.get("hardwareId"), e.get("prover"), prover, f, to))
             if status == "done":
                 r = db.execute("SELECT stage_real FROM aggregate WHERE prover_id=? AND range_from=? AND range_to=?",
                                (prover, f, to)).fetchone()
                 sr = json.loads(r[0] or "{}")
-                sr[stage] = {"real": not mock, "basis": basis, "gpu": ev(e, "gpu", "gpuId"), "tool": e.get("tool"),
-                             "hardwareId": ev(e, "hardwareId", "hardware_id"), "proveMs": ev(e, "proveMs", "provingMs"),
-                             "proofBytes": ev(e, "proofBytes", "proofSizeBytes", "proofSize"),
+                sr[stage] = {"real": not mock, "basis": basis, "gpu": e.get("gpu"), "tool": e.get("tool"),
+                             "hardwareId": e.get("hardwareId"), "proveMs": e.get("proveMs"),
+                             "proofBytes": e.get("proofBytes"),
                              "remoteStageMs": e.get("remoteStageMs") if isinstance(e.get("remoteStageMs"), dict) else None}
                 upd["stage_real"] = json.dumps(sr)
                 if stage == "witness":

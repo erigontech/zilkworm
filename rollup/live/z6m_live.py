@@ -411,7 +411,7 @@ class Loop:
         pb = self.avg(self.block_ms)
         pl, sl = self.lags()
         s = {"v": 1, "updatedAt": iso(), "pid": os.getpid(), "state": self.compute_state(), "backend": a.backend,
-             "rangeSize": a.range_size, "depth": a.settle_depth, "settleDepth": a.settle_depth, "parallel": 1,
+             "rangeSize": a.range_size, "settleDepth": a.settle_depth,
              "chain": a.chain, "chainId": a.chain_id, "elfSha256": self.elf_sha[:16], "witnessUrl": self.witness_url(),
              "chainTip": self.tip, "chainTipTimestamp": self.tip_ts, "nodeHead": self.node_head,
              "settledTerminal": self.terminal, "settledTerminalHash": self.terminal_hash,
@@ -2734,7 +2734,6 @@ def parse_args(argv):
     p.add_argument("--settle-depth", type=int, default=2)
     p.add_argument("--failure-keep", type=int, default=50, help="failed ranges whose witnesses and logs are kept under <run>/failures; 0 = off")
     p.add_argument("--settle-max-wait-s", type=int, default=60)
-    p.add_argument("--parallel", type=int, default=1, help="one driver per store; only 1 is supported")
     p.add_argument("--backend", choices=("mock", "zisk"), default="mock")
     p.add_argument("--contracts-dir", default=str(repo / "contracts"))
     p.add_argument("--vectors", default=str(repo / "rollup/vectors/public_values_v1.json"))
@@ -2814,8 +2813,6 @@ def parse_args(argv):
     for req in ("run_dir", "chain", "chain_id"):
         if getattr(a, req) in (None, ""):
             p.error("--%s is required (flag or --config)" % req.replace("_", "-"))
-    if a.parallel != 1:
-        p.error("--parallel: the tip loop runs one driver on one store")
     if a.chain not in CHAINS:
         p.error("--chain must be %s, got %r" % (" or ".join(CHAINS), a.chain))
     cid, node_url = CHAINS[a.chain]

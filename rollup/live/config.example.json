@@ -17,7 +17,6 @@
   "range_size": 10,
   "settle_max_wait_s": 60,
   "failure_keep": 50,
-  "parallel": 1,
   "backend": "mock",
   "test_retry_reorg": 0,
   "test_resume": false
