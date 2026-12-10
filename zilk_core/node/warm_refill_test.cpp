@@ -5,6 +5,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -1164,6 +1165,59 @@ TEST_CASE("warmrefill identity under batched catch-ups and per-block stretches a
     CHECK(wrong_overlay == 0);
     CHECK(wrong_store == 0);
     CHECK(cache_mismatches(*db, fc, kAccounts, /*overlay=*/false) == 0);
+}
+
+TEST_CASE("warmrefill paths: a cold node cache walks the top tiers' paths, capped; off walks none",
+          "[node][warm][cache][trie]") {
+    TempDb tmp{"refill_paths"};
+    TempDir dir;
+    auto db = open_db(tmp);
+    std::vector<evmc::address> keys;  // three accounts on three different nibbles
+    std::vector<uint8_t> nibs;
+    for (uint64_t i = 1; keys.size() < 3; ++i) {
+        const auto a = addr(i);
+        if (std::find(nibs.begin(), nibs.end(), nib0(a)) != nibs.end()) continue;
+        keys.push_back(a);
+        nibs.push_back(nib0(a));
+    }
+    std::vector<BlockWriteSet::NodePut> puts{node_put({}, nh(1), rlp_branch(0))};
+    for (uint8_t k = 0; k < 16; ++k) puts.push_back(node_put({k}, nh(100 + k), rlp_leaf(k)));
+    std::vector<std::pair<evmc::address, AccountRow>> rows;
+    for (const auto& a : keys) rows.emplace_back(a, AccountRow{});
+    const auto b1 = node_block(1, evmc::bytes32{}, puts, rows);
+    commit_block(*db, b1);
+    {
+        WarmRecorder r{*db, rec_cfg(dir.path)};  // no write tracking: no w bit
+        r.start(false);
+        for (const auto& a : keys) read_account(*db, a, 4);
+        REQUIRE(r.stop().ok);
+    }
+    for (const uint64_t paths_max : {uint64_t{0}, uint64_t{2}, uint64_t{100}}) {
+        CAPTURE(paths_max);
+        FlatCache fc{size_t{16} << 20};
+        fc.bind(1, b1.block_hash);
+        SharedNodeCache c{size_t{64} << 20};
+        c.bind(1, b1.block_hash);
+        auto cfg = refill_cfg(dir.path, {});
+        cfg.nodes = &c;
+        cfg.paths_max = paths_max;
+        WarmRefill refill{*db, fc, cfg};
+        refill.start(false);
+        REQUIRE(refill.queue_for_test().size() == 3);
+        CHECK(refill.refill_some(SIZE_MAX) == 3);
+        refill.stop();
+        const uint64_t want = std::min<uint64_t>(paths_max, 3);
+        CHECK(refill.paths() == want);
+        size_t leaves = 0;
+        for (const uint8_t k : nibs) {
+            const auto got = cache_node(c, {k});
+            if (!got) continue;
+            ++leaves;
+            CHECK(same_node(got, db_node(*db, {k})));
+        }
+        CHECK(leaves == want);
+        CHECK(cache_node(c, {}).has_value() == (want != 0));
+    }
 }
 
 #endif  // HOST_EXEC

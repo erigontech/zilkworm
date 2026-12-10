@@ -725,6 +725,7 @@ void BlockPipeline::start_warm_refill(const std::filesystem::path& dump_dir, boo
                               .engine_cpu = cfg_.engine_cpu,
                               .nodes = shared_nodes_.enabled() ? &shared_nodes_ : nullptr,
                               .node_dump_dir = node_dump_dir, .node_dump_loaded = node_dump_loaded,
+                              .paths_max = cfg_.warm_refill_paths,
                               .crit_gate = &crit_gate_, .slot_window = cfg_.warm_refill_slot_window,
                               .reply_ms = &reply_ms_, .recorder = warm_rec_.get(),
                               // A refill fill = mdbx at the flat tag: overlay empty (this gate, per chunk), txn head ==

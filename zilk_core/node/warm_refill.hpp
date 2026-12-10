@@ -95,6 +95,8 @@ class WarmRefill {
         std::filesystem::path node_dump_dir;  //!< --cache-persist <dir>: a node dump of another head, positions only
         bool node_dump_loaded{false};         //!< the node dump of this head loaded
         uint64_t max_node_keys{2'000'000};    //!< positions kept from a stale node dump (66 B each)
+        uint64_t paths_max{0};                //!< --warm-refill-paths: score16/score2 keys whose trie paths are walked
+                                              //!< when no node dump serves (cold node cache); 0 off
         CritReadGate* crit_gate{nullptr};     //!< every refill read is a background unit (inert at width 0)
         bool slot_window{false};              //!< --warm-refill-slot-window (node B): slot_open gates the reads
         SlotWindow window{};
@@ -239,6 +241,7 @@ class WarmRefill {
 
     std::vector<WarmNote> queue_;
     std::vector<size_t> bounds_;               //!< kTiers + 1 tier boundaries in queue_
+    size_t path_end_{0};                       //!< queue_[< path_end_] walks its path (paths_max); set before readers
 
     std::vector<TierState> tiers_;
     std::vector<cache_persist::NodeKeyRow> nodes_;  //!< a stale node dump's positions, shallowest first

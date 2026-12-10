@@ -68,6 +68,7 @@ void on_signal(int) { g_stop = 1; }
 
 // The clean-stop batch drain's bound: well under test1's 180 s swap wait and the 200 s container stop.
 constexpr std::chrono::seconds kStopDrainBound{60};
+constexpr uint64_t kWarmRefillPaths = 262'144;  // --warm-refill-paths on: keys walked (~8 nodes each)
 
 // Leaf-stub counters (unit 18): how many leaf writes became stubs, how many
 // reads synthesized a leaf, and the two faults -- a stub whose flat row is
@@ -1057,6 +1058,8 @@ void usage() {
         "                         positions into the trie-node cache, reads as --crit-read-gate\n"
         "                         background units, and a rebuild from the record after a cache wipe\n"
         "  --warm-refill-threads <n>  refill readers (default 8; the design runs 4 on node B)\n"
+        "  --warm-refill-paths on|off  with no node dump: also walk the trie paths of the top\n"
+        "                         262,144 score16/score2 keys into the node cache (default off)\n"
         "  --warm-refill-slot-window on|off  refill only in the slot's quiet part: from the reply\n"
         "                         + 50 ms to the next slot start + 400 ms (node B; default off)\n"
         "  --fill-warm on|off     a low-priority thread reads contract code into the\n"
@@ -1278,6 +1281,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool warm_refill = false;  // --warm-refill on|off
     uint32_t warm_refill_threads = 8;  // --warm-refill-threads
     bool warm_refill_slot_window = false;  // --warm-refill-slot-window on|off
+    bool warm_refill_paths = false;  // --warm-refill-paths on|off
     bool fill_warm = false;  // --fill-warm on|off
     double fill_warm_free_gib = 3;  // --fill-warm-free-gib
     double fill_warm_mibps = 8, fill_warm_psi = 5, fill_warm_max_gib = 2;  // --fill-warm-mibps / -psi / -max-gib
@@ -1632,6 +1636,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--warm-refill-threads") {
             if (!num("--warm-refill-threads", warm_refill_threads, 1, 256)) return 2;
+        }
+        else if (a == "--warm-refill-paths") {
+            const std::string v = next("--warm-refill-paths");
+            if (v == "on") warm_refill_paths = true;
+            else if (v == "off") warm_refill_paths = false;
+            else { std::fprintf(stderr, "--warm-refill-paths: on or off\n"); return 2; }
         }
         else if (a == "--warm-refill-slot-window") {
             const std::string v = next("--warm-refill-slot-window");
@@ -2558,6 +2568,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.warm_refill = warm_refill;
     pc.warm_refill_threads = warm_refill_threads;
     pc.warm_refill_slot_window = warm_refill_slot_window;
+    pc.warm_refill_paths = warm_refill_paths ? kWarmRefillPaths : 0;
     pc.fill_warm = fill_warm;
     pc.fill_warm_free_bytes = static_cast<uint64_t>(fill_warm_free_gib * static_cast<double>(1ull << 30));
     pc.fill_warm_mibps = fill_warm_mibps;
