@@ -6,7 +6,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <set>
@@ -157,4 +159,98 @@ TEST_CASE("debug log: the gated meter goes into the file at info, nothing to std
     REQUIRE(out.text.str().find("\"block\":4") != std::string::npos);
     REQUIRE(slurp(path).find("\"block\":4") == std::string::npos);
     std::remove(path.c_str());
+}
+
+TEST_CASE("debug log: concurrent writers queue whole lines; close drains every one into the file", "[print]") {
+    const int before = zilk_print_detail::level();
+    const std::string path = "print-test-debug-mt.txt";
+    std::remove(path.c_str());
+    sys_set_log_level(0);
+    REQUIRE(zilk_print_detail::debug_log_open(path, 1u << 30));
+    constexpr int kThreads = 4, kLines = 2000;
+    std::vector<std::thread> ts;
+    for (int t = 0; t < kThreads; ++t) {
+        ts.emplace_back([t] {
+            for (int i = 0; i < kLines; ++i) {
+                sys_debugln(R"({"flat_cache":{"t":)" + std::to_string(t) + ",\"i\":" + std::to_string(i) + "}}");
+            }
+        });
+    }
+    for (auto& th : ts) th.join();
+    zilk_print_detail::debug_log_close();
+    sys_set_log_level(before);
+    std::ifstream f{path};
+    std::set<std::string> seen;
+    for (std::string l; std::getline(f, l);) {
+        REQUIRE(l.starts_with(R"({"flat_cache":{"t":)"));
+        REQUIRE(l.ends_with("}}"));
+        seen.insert(l);
+    }
+    REQUIRE(seen.size() == size_t{kThreads} * kLines);
+    std::remove(path.c_str());
+}
+
+TEST_CASE("debug log: a full queue drops lines, counts them and says so in the file", "[print]") {
+    const int before = zilk_print_detail::level();
+    const std::string path = "print-test-debug-full.txt";
+    std::remove(path.c_str());
+    sys_set_log_level(0);
+    REQUIRE(zilk_print_detail::debug_log_open(path, 1u << 30, 100));  // ~3 of the 30-byte lines fit
+    constexpr int kLines = 40;
+    for (int i = 0; i < kLines; ++i) sys_debugln(R"({"flat_cache":{"i":)" + std::to_string(1000 + i) + "}}");
+    zilk_print_detail::debug_log_close();
+    sys_set_log_level(before);
+    std::ifstream f{path};
+    int kept = 0, dropped = 0;
+    for (std::string l; std::getline(f, l);) {
+        if (l.starts_with(R"({"debug_log":"queue_full","lines":)")) {
+            dropped += std::stoi(l.substr(l.find(':', 13) + 1));
+        } else {
+            REQUIRE(l.starts_with(R"({"flat_cache":{"i":)"));
+            ++kept;
+        }
+    }
+    REQUIRE(dropped >= 1);
+    REQUIRE(kept + dropped == kLines);
+    std::remove(path.c_str());
+}
+
+TEST_CASE("debug log: a line reaches the file within the writer's period, without a close", "[print]") {
+    const int before = zilk_print_detail::level();
+    const std::string path = "print-test-debug-drain.txt";
+    std::remove(path.c_str());
+    sys_set_log_level(0);
+    REQUIRE(zilk_print_detail::debug_log_open(path, 1u << 20));
+    sys_debugln(std::string_view{R"({"flat_cache":{"block":7}})"});
+    const auto t0 = std::chrono::steady_clock::now();
+    bool seen = false;
+    while (!seen && std::chrono::steady_clock::now() - t0 < std::chrono::seconds{5}) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{2});
+        std::ifstream f{path};
+        const std::string text{std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+        seen = text.find(R"("block":7)") != std::string::npos;
+    }
+    REQUIRE(seen);  // a crash after this point keeps the line
+    zilk_print_detail::debug_log_close();
+    sys_set_log_level(before);
+    std::remove(path.c_str());
+}
+
+TEST_CASE("debug log: a rollover that cannot reopen the file counts the lost lines and turns the file off", "[print]") {
+    const int before = zilk_print_detail::level();
+    const std::filesystem::path dir = "print-test-debug-gone";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directory(dir);
+    sys_set_log_level(0);
+    REQUIRE(zilk_print_detail::debug_log_open((dir / "log").string(), 64));  // the third ~26-byte line rolls over
+    std::filesystem::remove_all(dir);  // rename and reopen both fail now
+    for (int i = 1; i <= 3; ++i) sys_debugln(R"({"flat_cache":{"block":)" + std::to_string(i) + "}}");
+    const auto t0 = std::chrono::steady_clock::now();
+    while (sys_debug_wanted() && std::chrono::steady_clock::now() - t0 < std::chrono::seconds{5}) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{2});
+    }
+    REQUIRE_FALSE(sys_debug_wanted());  // the build sites stop making lines
+    REQUIRE(zilk_print_detail::debug_log_lost() == 1);
+    zilk_print_detail::debug_log_close();
+    sys_set_log_level(before);
 }
