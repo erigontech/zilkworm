@@ -2,13 +2,10 @@
 import os
 import re
 
+import about
+
 GH = "https://github.com/"
-GUEST_TEXT = ("One Zilkworm guest program re-executes each block with its witness and outputs the public values of a range "
-              "(Gnosis range input) or of a batch (EEZ batch profiles). It is built once for ZisK as an ELF and once for Airbender as a .bin.")
 GUEST_DIRS = (("ZisK guest source", "prover/guest_zisk"), ("Airbender guest source", "prover/guest_airbender"), ("rollup input", "rollup/guest"))
-ZISK_TEXT = "Block proofs are folded into one range proof, then wrapped in a pairing-based SNARK for L1."
-AIRBENDER_TEXT = "Batch proofs are joined inside the proof, then wrapped with a hash-based proof for L1: post-quantum safe."
-GIP_153 = "https://forum.gnosis.io/t/gip-153-should-gnosis-chain-transition-into-the-ethereum-economic-zone/12397"
 SHA = re.compile(r"^[0-9a-f]{7,64}$")
 
 
@@ -49,7 +46,8 @@ def build(cfg, deployed, cur, loop):
     commit = deployed or _s(pins.get("commit"))
     tree = (lambda d=None: GH + repo_name + "/tree/" + commit + ("/" + d if d else "")) if repo_name and commit else None
     repo = _put({}, name=repo_name, commit=commit, commit_url=tree() if tree else None)
-    guest = {"text": GUEST_TEXT}
+    blob = (lambda p: GH + repo_name + "/blob/" + commit + "/" + p) if tree else None
+    guest = {"text": about.guest_text()}
     if tree:
         guest["dirs"] = [{"label": lb, "url": tree(d)} for lb, d in GUEST_DIRS]
     _put(guest, zisk_elf_sha256=_s(keys.get("guest_elf_sha256")), airbender_bin_sha256=_s(keys.get("airbender_guest_sha256")))
@@ -58,7 +56,7 @@ def build(cfg, deployed, cur, loop):
     zrepo = _s(z.get("repo"))
     zver = _s(keys.get("zisk_version"))
     zrel = (lambda p: GH + zrepo + "/" + p) if zrepo else None
-    zkvms.append(_put({"name": "ZisK", "text": ZISK_TEXT}, version=zver, commit=_s(z.get("commit")), pq=False,
+    zkvms.append(_put({"name": "ZisK", "text": about.zisk_text(loop)}, version=zver, commit=_s(z.get("commit")), pq=False,
                       version_url=zrel("releases/tag/" + z["tag"]) if zrel and _s(z.get("tag")) else None,
                       commit_url=zrel("tree/" + z["commit"]) if zrel and _s(z.get("commit")) else None,
                       repo_url=GH + zrepo if zrepo else None))
@@ -66,7 +64,7 @@ def build(cfg, deployed, cur, loop):
     arepo, arev = _s(a.get("repo")), _s(a.get("rev"))
     prs = [{"label": p["label"], "url": GH + arepo + "/pull/" + str(p["number"])}
            for p in a.get("prs") or [] if arepo and isinstance(p, dict) and p.get("number") is not None and _s(p.get("label"))]
-    zkvms.append(_put({"name": "Airbender", "text": AIRBENDER_TEXT}, commit=arev, pq=True,
+    zkvms.append(_put({"name": "Airbender", "text": about.airbender_text(loop)}, commit=arev, pq=True,
                       commit_url=GH + arepo + "/tree/" + arev if arepo and arev else None, prs=prs or None,
                       patches_url=tree(a["patches_dir"]) if tree and _s(a.get("patches_dir")) else None,
                       repo_url=GH + arepo if arepo else None))
@@ -85,4 +83,4 @@ def build(cfg, deployed, cur, loop):
     eez = [_put({"name": e["name"]}, url=GH + e["repo"] if _s(e.get("repo")) else None, rev=_s(e.get("rev")),
                 rev_url=GH + e["repo"] + "/tree/" + e["rev"] if _s(e.get("repo")) and _s(e.get("rev")) else None)
            for e in pins.get("eez") or [] if isinstance(e, dict) and _s(e.get("name"))]
-    return {"repo": repo, "guest": guest, "zkvms": zkvms, "contracts": contracts, "eez": eez, "docs": {"gip_153": GIP_153}}
+    return {"repo": repo, "guest": guest, "zkvms": zkvms, "contracts": contracts, "eez": eez, "docs": about.docs(blob)}

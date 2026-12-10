@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import about  # noqa: E402
 import indexer  # noqa: E402
 import eez  # noqa: E402
 import eez_gnosis  # noqa: E402
@@ -312,7 +313,7 @@ class Api:
                 out["contract"], out["contracts_24h"] = self.contracts(db)
                 out["verify"] = self.verify()
                 out["settle_depth"] = loop.get("settleDepth")
-                out["proof_systems"] = self.cfg.get("proof_systems")
+                out["proof_systems"] = about.proof_systems(self.cfg, loop)
                 out["hardware"] = self.hardware(loop.get("hardware"))
             if win:
                 out["series"] = ranges.series(db, win, roles=self.roles(), from_block=fb)

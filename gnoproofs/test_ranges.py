@@ -420,11 +420,11 @@ class Api(unittest.TestCase):
             dst.close()
             Ix.state["loop_status"]["hardware"] = {"hostname": "h1", "cpuModel": "CPU", "cpuCores": 128, "memGiB": 246.9, "local": {"hostname": "h2"},
                                                    "gpus": [{"model": "GPU", "memMiB": 48935}, {"model": "GPU", "memMiB": 48935}]}
-            api = server.Api({"db": path, "settlement_chains": [{"name": "Sepolia", "chain_id": SEPOLIA, "explorer_tx": "https://e/tx/<hash>"}], "proof_systems": [{"name": "ZisK", "rows": [["a", "b"]]}],
+            api = server.Api({"db": path, "settlement_chains": [{"name": "Sepolia", "chain_id": SEPOLIA, "explorer_tx": "https://e/tx/<hash>"}], "proof_systems": [{"name": "ZisK", "rows": [["a", "b"]]}],  # config text is no longer served
                               "gas_price_gwei": 2, "eth_usd": 3000}, Ix())
             d = api.ranges({"window": "1h"})
-            self.assertEqual((d["proof_systems"], d["hardware"]["gpu_count"], d["hardware"]["cpu_cores"], "h1" in json.dumps(d), (d["cost"]["gas_price_gwei"], d["cost"]["eth_usd"])),
-                             ([{"name": "ZisK", "rows": [["a", "b"]]}], 2, 128, False, (2, 3000)))
+            self.assertEqual((d["proof_systems"]["columns"], d["hardware"]["gpu_count"], d["hardware"]["cpu_cores"], "h1" in json.dumps(d), (d["cost"]["gas_price_gwei"], d["cost"]["eth_usd"])),
+                             (["ZisK", "Airbender"], 2, 128, False, (2, 3000)))
             self.assertEqual((d["head"], d["proved_through"], d["settled_through"], d["last_settlement"]["last"], d["last_settlement"]["legs"]), (125, 115, 110, 110, 2))
             self.assertEqual((d["contract"]["address"], d["contract"]["ranges"], d["contracts_24h"]["count"], d["contracts_24h"]["by_reason"]),
                              ("0xc", 2, 2, {"continuity": 1, "lag jump": 1}))

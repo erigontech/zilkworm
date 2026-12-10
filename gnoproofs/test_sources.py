@@ -50,8 +50,8 @@ class Sources(unittest.TestCase):
         self.assertEqual(d["contracts"], [{"label": "Range verifier (2 of 2)", "address": "0xaa", "url": CUR["url"]},
                                           {"label": "ZisK verifier adapter", "address": "0xbb", "url": "https://sepolia.etherscan.io/address/0xbb"}])
         self.assertEqual(d["eez"], [{"name": "eez-rollup0", "url": "https://github.com/e/r", "rev": "4c20a5bb", "rev_url": "https://github.com/e/r/tree/4c20a5bb"}])
-        self.assertEqual(d["docs"], {"gip_153": sources.GIP_153})
-        self.assertTrue(sources.GIP_153.startswith("https://forum.gnosis.io/t/gip-153-"))
+        self.assertEqual(d["docs"]["security_sheet"], "https://github.com/o/z/blob/%s/docs/rollup/security_sheet.md" % FULL)
+        self.assertEqual(sorted(d["docs"]), ["eez_gnosis", "gip_153", "public_values", "security_sheet", "two_of_two"])
         u = list(urls(d)) + list(d["docs"].values())
         self.assertTrue(u and all(x.startswith("https://") for x in u))
 
@@ -60,7 +60,7 @@ class Sources(unittest.TestCase):
         cfg = json.loads(json.dumps(CFG))
         del cfg["pins"]["commit"]
         d = sources.build(cfg, None, CUR, {})
-        self.assertEqual(d["repo"], {"name": "o/z"})
+        self.assertEqual((d["repo"], sorted(d["docs"])), ({"name": "o/z"}, ["gip_153"]))
         self.assertNotIn("dirs", d["guest"])
         self.assertNotIn("patches_url", d["zkvms"][1])
 
