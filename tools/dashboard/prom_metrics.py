@@ -1,5 +1,5 @@
 """Prometheus text exposition for node_dashboard.py: GET /metrics, built from the data the pages already read."""
-import math
+import json, math, threading, time, urllib.request
 
 CHAIN_IDS = {"gnosis": "100", "chiado": "10200"}
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
@@ -40,6 +40,15 @@ META = {
     "z6m_loop_settled_terminal_block": ("gauge", "Last block of the newest settled range proof."),
     "z6m_loop_status_age_seconds": ("gauge", "Seconds since the live loop wrote its status."),
     "z6m_loop_has_error": ("gauge", "1 when the live loop reports a last error."),
+    "z6m_loop_jumps_total": ("counter", "Test mode jumps to the chain tip taken by the live loop."),
+    "z6m_loop_reorgs_total": ("counter", "Reorgs handled by the live loop."),
+    "z6m_loop_settle_failed_total": ("counter", "Failed settlement posts counted by the live loop."),
+    "z6m_loop_settle_abandoned_total": ("counter", "Settlement posts the live loop gave up on."),
+    "z6m_gpu_utilization_ratio": ("gauge", "GPU utilization from the prove server, 0 to 1."),
+    "z6m_gpu_memory_used_bytes": ("gauge", "GPU memory in use, from the prove server."),
+    "z6m_gpu_memory_total_bytes": ("gauge", "GPU memory installed, from the prove server."),
+    "z6m_gpu_temperature_celsius": ("gauge", "GPU temperature from the prove server."),
+    "z6m_gpu_power_watts": ("gauge", "GPU power draw from the prove server."),
     "z6m_incidents_open": ("gauge", "Open incidents in the tracker."),
     "z6m_settlement_last_settled_block": ("gauge", "Terminal block of the newest settlement."),
     "z6m_settlement_last_timestamp_seconds": ("gauge", "Unix time of the newest settlement."),
@@ -114,6 +123,68 @@ def node_samples(snap):
     return out
 
 
+GPU_TTL_S, GPU_TIMEOUT_S = 10, 2
+NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_gpu_cache, _gpu_lock = {}, threading.Lock()
+
+
+def fetch_health(url):
+    with NO_PROXY.open(url.rstrip("/") + "/v1/health", timeout=GPU_TIMEOUT_S) as r:
+        return json.load(r)
+
+
+def scaled(v, k):
+    return v * k if usable(v) and not isinstance(v, bool) else None
+
+
+def gpu_samples(url, fetch=fetch_health, now=time.time):
+    """GPU series from the prove server's /v1/health; a null field gives no series. The result, failures too, is cached GPU_TTL_S."""
+    if not url:
+        return []
+    with _gpu_lock:
+        hit = _gpu_cache.get(url)
+        if hit and now() - hit[0] < GPU_TTL_S:
+            return hit[1]
+    try:
+        out = [("z6m_source_up", {"source": "prove_server"}, 1)]
+        for g in fetch(url).get("gpus") or []:
+            lab = {"gpu": str(g.get("index"))}
+            out += [("z6m_gpu_utilization_ratio", {**lab, "model": g.get("model") or "unknown"}, scaled(g.get("utilizationPct"), 0.01)),
+                    ("z6m_gpu_memory_used_bytes", lab, scaled(g.get("memUsedMiB"), 2**20)),
+                    ("z6m_gpu_memory_total_bytes", lab, scaled(g.get("memMiB"), 2**20)),
+                    ("z6m_gpu_temperature_celsius", lab, scaled(g.get("temperatureC"), 1)),
+                    ("z6m_gpu_power_watts", lab, scaled(g.get("powerW"), 1))]
+    except Exception:
+        out = [("z6m_source_up", {"source": "prove_server"}, 0)]
+    with _gpu_lock:
+        _gpu_cache[url] = (now(), out)
+    return out
+
+
+def loop_of(cfg, views):
+    """Loop status: the tracker's summary, over the loop's own status.json when cfg has loop_status_file."""
+    loop = {}
+    for v in views:
+        t = getattr(v, "tracker", None)
+        if t and hasattr(t, "get"):
+            loop = ((t.get()[0] or {}).get("summary") or {}).get("loop") or {}
+            if loop:
+                break
+    if cfg.get("loop_status_file"):
+        try:
+            with open(cfg["loop_status_file"]) as f:
+                loop = {**loop, **{k: v for k, v in json.load(f).items() if v is not None}}
+        except (OSError, ValueError):
+            pass
+    return loop
+
+
+def loop_counter_samples(loop):
+    ps = loop.get("publicSettle") or {}
+    return [("z6m_loop_jumps_total", {}, loop.get("jumps")), ("z6m_loop_reorgs_total", {}, loop.get("reorgs")),
+            ("z6m_loop_settle_failed_total", {}, ps.get("failed")), ("z6m_loop_settle_abandoned_total", {}, ps.get("abandoned"))]
+
+
 def chain_id_of(cfg, views):
     for v in views:
         f = getattr(v, "chain_id", None)
@@ -128,4 +199,6 @@ def collect(cfg, snap, views):
         f = getattr(v, "samples", None)
         if f:
             samples += f(snap)
+    loop = loop_of(cfg, views)
+    samples += loop_counter_samples(loop) + gpu_samples(cfg.get("prover_url") or loop.get("proverUrl"))
     return render(samples, chain_id_of(cfg, views))

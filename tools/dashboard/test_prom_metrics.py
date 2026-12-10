@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Unit tests for the Prometheus formatter and the view samples: python3 -m unittest test_prom_metrics."""
-import json, os, re, sys, tempfile, unittest
+import json, os, re, sys, tempfile, threading, unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import eez_view as ev  # noqa: E402
@@ -13,6 +13,81 @@ LINE = re.compile(r'^[a-zA-Z_:][a-zA-Z0-9_:]*(\{([a-zA-Z_][a-zA-Z0-9_]*="([^"\\]
 
 def text(samples, cid="100"):
     return pm.render(samples, cid).decode()
+
+
+class FakeHealth:
+    def __init__(self, gpus):
+        import http.server
+        body = json.dumps({"gpus": gpus}).encode()
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200 if self.path == "/v1/health" else 404)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+        self.srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        self.url = "http://127.0.0.1:%d" % self.srv.server_port
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+class Gpu(unittest.TestCase):
+    def setUp(self):
+        pm._gpu_cache.clear()
+
+    def test_series_and_null_fields_omitted(self):
+        fh = FakeHealth([dict(index=0, model="M", memMiB=1024, utilizationPct=50, memUsedMiB=512, temperatureC=70, powerW=250.5),
+                         dict(index=1, model="M", memMiB=1024, utilizationPct=None, memUsedMiB=None, temperatureC=None, powerW=None)])
+        self.addCleanup(fh.close)
+        t = text(pm.gpu_samples(fh.url))
+        self.assertIn('z6m_gpu_utilization_ratio{chain_id="100",gpu="0",model="M"} 0.5', t)
+        self.assertIn('z6m_gpu_memory_used_bytes{chain_id="100",gpu="0"} %d' % (512 * 2**20), t)
+        self.assertIn('z6m_gpu_memory_total_bytes{chain_id="100",gpu="1"} %d' % (1024 * 2**20), t)
+        self.assertIn('z6m_gpu_temperature_celsius{chain_id="100",gpu="0"} 70', t)
+        self.assertIn('z6m_gpu_power_watts{chain_id="100",gpu="0"} 250.5', t)
+        self.assertIn('z6m_source_up{chain_id="100",source="prove_server"} 1', t)
+        for name in ("utilization_ratio", "memory_used_bytes", "temperature_celsius", "power_watts"):
+            self.assertNotIn('z6m_gpu_%s{chain_id="100",gpu="1"' % name, t)
+
+    def test_server_down_gives_source_up_0(self):
+        fh = FakeHealth([])
+        url = fh.url
+        fh.close()
+        t = text(pm.gpu_samples(url))
+        self.assertIn('z6m_source_up{chain_id="100",source="prove_server"} 0', t)
+        self.assertNotIn("z6m_gpu_", t)
+
+    def test_cached_and_no_url(self):
+        calls = []
+        f = lambda u: calls.append(u) or {"gpus": []}
+        pm.gpu_samples("http://x", f, lambda: 100)
+        pm.gpu_samples("http://x", f, lambda: 105)
+        self.assertEqual(len(calls), 1)
+        pm.gpu_samples("http://x", f, lambda: 111)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(pm.gpu_samples(None), [])
+
+
+class LoopCounters(unittest.TestCase):
+    def test_counters_from_status_only_when_present(self):
+        t = text(pm.loop_counter_samples({"jumps": 2, "publicSettle": {"failed": 1, "abandoned": 0}}))
+        self.assertIn('z6m_loop_jumps_total{chain_id="100"} 2', t)
+        self.assertIn('z6m_loop_settle_failed_total{chain_id="100"} 1', t)
+        self.assertIn('z6m_loop_settle_abandoned_total{chain_id="100"} 0', t)
+        self.assertNotIn("reorgs", t)
+
+    def test_status_file_overrides_tracker(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump({"reorgs": 3, "jumps": None}, f)
+        self.addCleanup(os.unlink, f.name)
+        self.assertEqual(pm.loop_of({"loop_status_file": f.name}, []), {"reorgs": 3})
 
 
 class Format(unittest.TestCase):

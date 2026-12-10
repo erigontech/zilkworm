@@ -97,6 +97,14 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: "{{ $value }} settlements not confirmed on chain {{ $labels.settle_chain_id }}"
+  - name: z6m-gpu
+    rules:
+      - alert: Z6mGpuHot
+        expr: z6m_gpu_temperature_celsius > 88
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "GPU {{ $labels.gpu }} at {{ $value }} C (chain {{ $labels.chain_id }})"
   - name: z6m-eez
     rules:
       - alert: Z6mEezMismatch

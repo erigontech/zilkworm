@@ -43,7 +43,7 @@ The dashboard accepts only listed `Host` headers. Add the name Prometheus uses w
 | `z6m_node_log_age_seconds` | gauge | Seconds since the node log was written |
 | `z6m_node_cpu_cores`, `z6m_node_memory_bytes` | gauge | Node CPU (60 s average) and memory |
 | `z6m_witness_size_bytes`, `z6m_witness_generation_seconds` | gauge | Newest finished range proof's witness, label `prover` |
-| `z6m_source_up` | gauge | 1 when a source was read, label `source` (`node_log`, `tracker`, `eez_shadow`, `eez_onchain`) |
+| `z6m_source_up` | gauge | 1 when a source was read, label `source` (`node_log`, `tracker`, `prove_server`, `eez_shadow`, `eez_onchain`) |
 | `z6m_tracker_age_seconds` | gauge | Seconds since the tracker was polled |
 
 ## Proving metrics
@@ -64,7 +64,20 @@ The dashboard accepts only listed `Host` headers. Add the name Prometheus uses w
 | `z6m_loop_state` | gauge | 1 for the live loop's current `state` |
 | `z6m_loop_chain_tip_block`, `z6m_loop_proven_head_block` | gauge | Live loop tip and proven head |
 | `z6m_loop_status_age_seconds`, `z6m_loop_has_error` | gauge | Loop heartbeat age and last-error flag |
+| `z6m_loop_jumps_total`, `z6m_loop_reorgs_total` | counter | Test mode jumps and reorgs counted by the live loop since it started (absent when the loop does not report them) |
+| `z6m_loop_settle_failed_total`, `z6m_loop_settle_abandoned_total` | counter | Failed and abandoned settlement posts counted by the live loop |
 | `z6m_incidents_open` | gauge | Open tracker incidents, labels `type`, `prover` |
+
+## GPU metrics
+
+Read from the prove server's `/v1/health` (2 s timeout, cached 10 s). The URL is `prover_url` in the dashboard config, else `proverUrl` from the loop status. `loop_status_file` in the config optionally points at the loop's `status.json`, which adds fields the tracker summary lacks. A null reading gives no series.
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `z6m_gpu_utilization_ratio` | gauge | Utilization 0 to 1, labels `gpu`, `model` |
+| `z6m_gpu_memory_used_bytes`, `z6m_gpu_memory_total_bytes` | gauge | Memory in use and installed, label `gpu` |
+| `z6m_gpu_temperature_celsius`, `z6m_gpu_power_watts` | gauge | Temperature and power draw, label `gpu` |
+| `z6m_source_up{source="prove_server"}` | gauge | 1 when the health read succeeded |
 
 ## Settlement metrics
 
@@ -111,6 +124,7 @@ Present only when `eez_shadow` and `eez_onchain` view options are set.
 | Z6mSettlementHalted | settlement halted |
 | Z6mSettlementLagHigh | settled block more than 200 behind the tip for 10m |
 | Z6mSettlementUnconfirmed | unconfirmed settlement for 10m |
+| Z6mGpuHot | GPU temperature above 88 C for 10m |
 | Z6mEezMismatch | `z6m_eez_batches_total{result="mismatch"} > 0` |
 | Z6mEezSettlementReverted | EEZ settlement revert within 1h |
 
