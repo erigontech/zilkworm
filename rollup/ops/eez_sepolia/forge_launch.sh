@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Copyright 2026 The Zilkworm Authors
 # SPDX-License-Identifier: Apache-2.0
-# usage: forge_launch.sh --key-file FILE --rpc-url URL [--forge PATH] -- forge-args...
+# usage: forge_launch.sh --key-file FILE --rpc-url GUARD_URL [--forge PATH] -- forge-args...
+# --rpc-url must be the loopback poster guard (GUARD_URL when set); gas flags are forced to the caps.
 # Reads the EEZ key into this process's env only, checks the chain, then execs forge. No --private-key on argv.
 set -euo pipefail
 usage() { echo "usage: forge_launch.sh --key-file FILE --rpc-url URL [--forge PATH] -- forge-args..." >&2; exit 2; }
@@ -20,8 +21,12 @@ for a in "$@"; do
   case "$a" in
     --private-key|--private-key=*|--mnemonic*|--keystore*|--interactive|--ledger|--trezor|-i)
       echo "forge_launch: $a is not allowed; the key comes from the key file" >&2; exit 2 ;;
+    --gas-price*|--with-gas-price*|--priority-gas-price*|--gas-limit*|--legacy|--rpc-url*|--fork-url*|-f)
+      echo "forge_launch: $a is not allowed; fees and the RPC are set here" >&2; exit 2 ;;
   esac
 done
+[[ $RPC =~ ^http://(127\.0\.0\.1|localhost):[0-9]+/?$ ]] || { echo "forge_launch: --rpc-url must be the loopback poster guard" >&2; exit 2; }
+[ -z "${GUARD_URL:-}" ] || [ "${RPC%/}" = "${GUARD_URL%/}" ] || { echo "forge_launch: --rpc-url is not GUARD_URL" >&2; exit 2; }
 export ETH_RPC_URL=$RPC
 chain=$("$CAST" chain-id) || { echo "forge_launch: cannot read the chain id" >&2; exit 3; }
 case "$chain" in
@@ -39,4 +44,10 @@ key=${key#0x}
 [[ $key =~ ^[0-9a-fA-F]{64}$ ]] || { echo "forge_launch: key file is not one 32-byte hex line" >&2; exit 2; }
 export ETH_PRIVATE_KEY=0x$key PRIVATE_KEY=0x$key DEPLOYER_KEY=0x$key
 unset key
+sub=$1
+if [ "$sub" = script ] || [ "$sub" = create ]; then
+  prio=${PRIORITY_FEE_WEI:-10000000}
+  [[ $prio =~ ^[0-9]+$ ]] && [ "$prio" -le 10000000 ] || { echo "forge_launch: PRIORITY_FEE_WEI must be at most 10000000" >&2; exit 2; }
+  exec "$FORGE" "$@" --with-gas-price 50000000 --priority-gas-price "$prio"
+fi
 exec "$FORGE" "$@"

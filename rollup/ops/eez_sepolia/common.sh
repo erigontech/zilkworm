@@ -11,7 +11,7 @@ set +a
 for v in EEZ_HOME REPO UPSTREAM_RPC_FILE EEZ_POSTER_KEY_FILE EEZ_POSTER_ADDRESS; do
   [ -n "${!v:-}" ] || { echo "$v is not set in $EEZ_SEPOLIA_ENV" >&2; exit 2; }
 done
-RUN=$EEZ_HOME/run LOGS=$EEZ_HOME/logs WORK=$EEZ_HOME/work EVENTS=$EEZ_HOME/events.jsonl PAUSE_FILE=$EEZ_HOME/run/PAUSE
+RUN=$EEZ_HOME/run LOGS=$EEZ_HOME/logs WORK=$EEZ_HOME/work EVENTS=$EEZ_HOME/events.jsonl PAUSE_FILE=$EEZ_HOME/run/PAUSE STOP_FILE=$EEZ_HOME/run/STOP
 export TMPDIR=$RUN/tmp
 mkdir -p "$RUN" "$LOGS" "$WORK" "$TMPDIR"
 alive() { [ -f "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }

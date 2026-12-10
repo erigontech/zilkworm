@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "backend.hpp"
+#include "gate.hpp"
 
 namespace eez {
 
@@ -17,6 +18,7 @@ struct ServerConfig {
   uint64_t max_request_witness_items = 2000000;  // state+codes+keys+headers entries over the unproved suffix
   size_t max_sessions = 64;                // retained sessions
   size_t max_reply_bytes = 64 * 1024;      // Composer decoding limit for a ServerFrame
+  FinalizeGate* gate = nullptr;            // optional pause, stop and cadence gate
 };
 
 struct Reply {

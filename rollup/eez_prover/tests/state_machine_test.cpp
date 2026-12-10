@@ -1,7 +1,9 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <fstream>
 #include <future>
+#include <unistd.h>
 #include <map>
 
 #include "fake_backend.hpp"
@@ -586,4 +588,18 @@ TEST(OracleTable, MalformedVersusMismatch) {
   EXPECT_EQ(t.answer(in).status.code, kFailedPrecondition);
   s.set_abi_calldata("xx");
   EXPECT_EQ(t.answer(in).status.code, kInvalidArgument);
+}
+
+TEST_F(Fixture, GateRefusesFinalizeWithNonRetryableCode) {
+  const std::string stop = ::testing::TempDir() + "sm_gate_stop";
+  ::unlink(stop.c_str());
+  FinalizeGate gate("", stop, 300);
+  cfg.gate = &gate;
+  start();
+  for (size_t i = 0; i < 4; ++i) add(i);
+  std::ofstream(stop).put('x');
+  EXPECT_EQ(code_of(h->handle(fin_frame(chain, 11, 14, sid))), kFailedPrecondition);
+  ::unlink(stop.c_str());
+  EXPECT_TRUE(h->handle(fin_frame(chain, 11, 14, sid)).frame.has_proof());
+  EXPECT_EQ(code_of(h->handle(fin_frame(chain, 11, 14, sid))), kFailedPrecondition);
 }

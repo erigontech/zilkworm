@@ -1,6 +1,7 @@
 #include "stream_handler.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <limits>
 #include <random>
@@ -305,6 +306,10 @@ Reply StreamHandler::on_block(const ClientFrame& f) {
 Reply StreamHandler::on_finalize(const ClientFrame& f) {
   Session& S = *s_;
   const auto& fin = f.finalize();
+  if (cfg_.gate) {
+    // FAILED_PRECONDITION is not a retryable code for the composer.
+    if (const std::string why = cfg_.gate->check_markers(); !why.empty()) return reject(f, kFailedPrecondition, why, true);
+  }
   if (fin.from_block() == 0 || fin.to_block() < fin.from_block())
     return reject(f, kInvalidArgument, "range must be nonempty and start above zero", true);
   Hash terminal;
@@ -355,10 +360,21 @@ Reply StreamHandler::on_finalize(const ClientFrame& f) {
     const SessionEntry& e = S.blocks[n - S.anchor.number - 1];
     in.blocks.push_back({e.number, e.hash, e.post_state_root});
   }
+  bool reserved = false;
+  if (cfg_.gate) {
+    std::string why;
+    if (!cfg_.gate->reserve(std::chrono::steady_clock::now(), &why)) return reject(f, kFailedPrecondition, why, true);
+    reserved = true;
+  }
   FinalizeOutcome out = S.backend->finalize(in);
-  if (!out.status.ok()) return reject(f, out.status.code, out.status.message, true);
-  if (out.public_inputs_hash.size() != 32 || out.proof.size() + 64 > cfg_.max_reply_bytes)
+  if (!out.status.ok()) {
+    if (reserved) cfg_.gate->release();
+    return reject(f, out.status.code, out.status.message, true);
+  }
+  if (out.public_inputs_hash.size() != 32 || out.proof.size() + 64 > cfg_.max_reply_bytes) {
+    if (reserved) cfg_.gate->release();
     return reject(f, kInternal, "backend produced an unusable proof", true);
+  }
 
   S.proved_upto = std::max(S.proved_upto, in.to_block);
   if (in.parent.number > S.anchor.number) {  // promote the selected predecessor to anchor

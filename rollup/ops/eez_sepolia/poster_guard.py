@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging.handlers
 import os
+import re
 import sys
 import threading
 import time
@@ -27,6 +28,9 @@ DEFAULTS = {"max_fee_wei": GWEI // 20, "max_tx_cost_wei": ETH // 20, "min_balanc
 BLOB_GAS = 131072
 SEPOLIA_GENESIS = 1655733600
 BACKOFF = (1, 2, 4, 8)
+HANDLED = ("eth_sendRawTransaction", "eth_sendBundle")
+SEND_LIKE = re.compile(r"send|submit|bundle|private|mev|sign|broadcast|builder|relay", re.I)
+HEXTX = re.compile(r"^(0x)?([0-9a-fA-F]{2})+$")
 
 
 class Refuse(Exception):
@@ -37,6 +41,10 @@ class Refuse(Exception):
 
 def _int(b):
     return int.from_bytes(b, "big")
+
+
+def _to(b):
+    return "0x" + b.hex() if len(b) == 20 else None
 
 
 def decode_tx(raw):
@@ -54,7 +62,7 @@ def decode_tx(raw):
         digest = ethlite.keccak256(ethlite.rlp_encode(pre))
         rec = (v - 35) % 2 if v >= 35 else v - 27
         return dict(chain_id=chain, max_fee=_int(f[1]), gas=_int(f[2]), value=_int(f[4]), blobs=0, max_blob_fee=0,
-                    sender=ethlite.ecrecover(digest, _int(f[7]), _int(f[8]), rec))
+                    to=_to(f[3]), sender=ethlite.ecrecover(digest, _int(f[7]), _int(f[8]), rec))
     if t not in (1, 2, 3, 4):
         raise ValueError("unsupported tx type")
     f = ethlite.rlp_decode(raw[1:])
@@ -64,24 +72,26 @@ def decode_tx(raw):
     digest = ethlite.keccak256(bytes([t]) + ethlite.rlp_encode(body[:-3]))
     sender = ethlite.ecrecover(digest, _int(body[-2]), _int(body[-1]), _int(body[-3]))
     if t == 1:
-        fee, gas, value, blobs, bfee = _int(body[2]), _int(body[3]), _int(body[5]), 0, 0
+        fee, gas, value, blobs, bfee, to = _int(body[2]), _int(body[3]), _int(body[5]), 0, 0, _to(body[4])
     else:
-        fee, gas, value, blobs, bfee = _int(body[3]), _int(body[4]), _int(body[6]), 0, 0
+        fee, gas, value, blobs, bfee, to = _int(body[3]), _int(body[4]), _int(body[6]), 0, 0, _to(body[5])
         if t == 3:
             bfee, blobs = _int(body[9]), len(body[10])
-    return dict(chain_id=_int(body[0]), max_fee=fee, gas=gas, value=value, blobs=blobs, max_blob_fee=bfee, sender=sender)
+    return dict(chain_id=_int(body[0]), max_fee=fee, gas=gas, value=value, blobs=blobs, max_blob_fee=bfee, to=to, sender=sender)
 
 
 class Guard:
     def __init__(self, upstream, poster, chain_id, events, max_fee_wei, max_tx_cost_wei, min_balance_wei,
-                 pause_file="", backoff=BACKOFF, clock=time.time):
+                 pause_file="", backoff=BACKOFF, clock=time.time, stop_file="", allow_to=()):
         if chain_id not in ALLOWED_CHAINS:
             raise ValueError("chain id %d not allowed" % chain_id)
         self.upstream, self.poster, self.chain_id = upstream, poster.lower(), chain_id
         self.max_fee, self.max_cost, self.floor = max_fee_wei, max_tx_cost_wei, min_balance_wei
         self.pause_file, self.backoff, self.clock = pause_file, backoff, clock
-        self.stopped = False
-        self.lock = threading.Lock()
+        self.stop_file = stop_file
+        self.allow_to = {a.lower() for a in allow_to}
+        self.stopped = bool(stop_file and os.path.exists(stop_file))
+        self.send_lock = threading.RLock()
         self.log = logging.getLogger("guard-events-%d" % id(self))
         self.log.setLevel(logging.INFO)
         self.log.propagate = False
@@ -132,55 +142,114 @@ class Guard:
             base = int(self.result("eth_getBlockByNumber", ["latest", False])["baseFeePerGas"], 16)
         except (RuntimeError, KeyError, TypeError, ValueError) as ex:
             raise Refuse("skip", "upstream unavailable: %s" % ex)
-        with self.lock:
-            if bal < self.floor:
-                if not self.stopped:
-                    self.event("stop", reason="balance below floor", balanceWei=bal, floorWei=self.floor)
-                self.stopped = True
-                raise Refuse("stop", "balance %d wei below the floor %d wei" % (bal, self.floor))
-            if self.stopped:
-                self.stopped = False
-                self.event("resume", balanceWei=bal)
-        if base > self.max_fee:
-            raise Refuse("skip", "base fee %d wei above the cap %d wei" % (base, self.max_fee), baseFeeWei=base)
+        txs = []
         for raw in raws:
             try:
-                tx = decode_tx(bytes.fromhex(raw[2:] if raw.startswith("0x") else raw))
+                txs.append(decode_tx(bytes.fromhex(raw[2:] if raw.startswith("0x") else raw)))
             except (ValueError, IndexError, TypeError) as ex:
                 raise Refuse("refuse", "undecodable tx: %s" % ex)
-            if tx["chain_id"] is not None and tx["chain_id"] != self.chain_id:
+        total = sum(self.cost(t) for t in txs)
+        if bal - total < self.floor:
+            if not self.stopped:
+                self.event("stop", reason="balance after the tx would be below the floor", balanceWei=bal, costWei=total,
+                           floorWei=self.floor)
+                self.set_stop(True)
+            self.stopped = True
+            raise Refuse("stop", "balance %d wei minus cost %d wei is below the floor %d wei" % (bal, total, self.floor))
+        if self.stopped:
+            self.stopped = False
+            self.set_stop(False)
+            self.event("resume", balanceWei=bal)
+        if base > self.max_fee:
+            raise Refuse("skip", "base fee %d wei above the cap %d wei" % (base, self.max_fee), baseFeeWei=base)
+        for tx in txs:
+            if tx["chain_id"] is None:
+                raise Refuse("refuse", "tx has no EIP-155 chain id")
+            if tx["chain_id"] != self.chain_id:
                 raise Refuse("refuse", "tx chain id %s is not %d" % (tx["chain_id"], self.chain_id))
             if tx["sender"] != self.poster:
                 raise Refuse("refuse", "tx sender %s is not the poster" % tx["sender"])
-            cost = tx["gas"] * tx["max_fee"] + tx["blobs"] * BLOB_GAS * tx["max_blob_fee"] + tx["value"]
+            if self.allow_to and tx["to"] is not None and tx["to"] not in self.allow_to:
+                raise Refuse("refuse", "tx target %s is not allowed" % tx["to"])
+            cost = self.cost(tx)
             if tx["max_fee"] > self.max_fee:
                 raise Refuse("skip", "max fee %d wei above the cap %d wei" % (tx["max_fee"], self.max_fee),
                              maxFeeWei=tx["max_fee"])
             if cost > self.max_cost:
                 raise Refuse("skip", "tx cost %d wei above %d wei" % (cost, self.max_cost), costWei=cost)
 
+    def watch_once(self):
+        """Balance floor to the stop marker, so the prover stops before another proof is made."""
+        try:
+            bal = int(self.result("eth_getBalance", [self.poster, "latest"]), 16)
+        except (RuntimeError, ValueError, TypeError):
+            return
+        with self.send_lock:
+            if bal < self.floor and not self.stopped:
+                self.event("stop", reason="balance below floor", balanceWei=bal, floorWei=self.floor)
+                self.stopped = True
+                self.set_stop(True)
+            elif bal >= self.floor and self.stopped:
+                self.stopped = False
+                self.set_stop(False)
+                self.event("resume", balanceWei=bal)
+
+    @staticmethod
+    def cost(tx):
+        return tx["gas"] * tx["max_fee"] + tx["blobs"] * BLOB_GAS * tx["max_blob_fee"] + tx["value"]
+
+    def set_stop(self, on):
+        if not self.stop_file:
+            return
+        if on:
+            Path(self.stop_file).touch()
+        else:
+            try:
+                os.unlink(self.stop_file)
+            except FileNotFoundError:
+                pass
+
     def handle(self, req):
         m, params = req.get("method"), req.get("params") or []
         rid = req.get("id")
-        if m == "eth_sendRawTransaction" and params:
-            raws = [params[0]]
-        elif m == "eth_sendBundle" and params and isinstance(params[0], dict):
-            raws = list(params[0].get("txs") or [])
-        else:
+
+        def err(code, msg):
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": "poster_guard: %s" % msg}}
+
+        if not isinstance(m, str) or not isinstance(params, list):
+            return err(-32600, "invalid request")
+        if m not in HANDLED:
+            if SEND_LIKE.search(m):
+                self.event("refuse", reason="method not allowed", method=m[:64])
+                return err(-32601, "method %s is not allowed" % m[:64])
             return self.rpc(m, params) | {"id": rid}
-        try:
-            self.check_txs(raws)
-        except Refuse as ex:
-            if ex.kind != "stop":
-                self.event(ex.kind, reason=ex.reason, method=m, **ex.extra)
-            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "poster_guard: %s" % ex.reason}}
-        sent = []
-        for raw in raws:
-            r = self.rpc("eth_sendRawTransaction", [raw])
-            if "error" in r and "already known" not in str(r["error"].get("message", "")).lower():
-                self.event("error", reason=str(r["error"].get("message"))[:200], method=m)
-                return {"jsonrpc": "2.0", "id": rid, "error": r["error"]}
-            sent.append(r.get("result"))
+        if m == "eth_sendRawTransaction":
+            if len(params) != 1 or not isinstance(params[0], str) or not HEXTX.match(params[0]):
+                return err(-32602, "malformed eth_sendRawTransaction params")
+            raws = [params[0]]
+        else:
+            b = params[0] if len(params) == 1 and isinstance(params[0], dict) else None
+            txs = b.get("txs") if b else None
+            if (not isinstance(txs, list) or not 0 < len(txs) <= 8 or
+                    not all(isinstance(x, str) and HEXTX.match(x) for x in txs)):
+                return err(-32602, "malformed eth_sendBundle params")
+            raws = list(txs)
+        with self.send_lock:
+            try:
+                self.check_txs(raws)
+            except Refuse as ex:
+                if ex.kind != "stop":
+                    self.event(ex.kind, reason=ex.reason, method=m, **ex.extra)
+                return err(-32000, ex.reason)
+            sent = []
+            for raw in raws:
+                r = self.rpc("eth_sendRawTransaction", [raw])
+                if "error" in r:
+                    if "already known" not in str(r["error"].get("message", "")).lower():
+                        self.event("error", reason=str(r["error"].get("message"))[:200], method=m)
+                        return {"jsonrpc": "2.0", "id": rid, "error": r["error"]}
+                    r = {"result": "0x" + ethlite.keccak256(bytes.fromhex(raw[2:] if raw.startswith("0x") else raw)).hex()}
+                sent.append(r.get("result"))
         self.event("sent", method=m, n=len(raws), hashes=sent)
         if m == "eth_sendRawTransaction":
             return {"jsonrpc": "2.0", "id": rid, "result": sent[0]}
@@ -218,6 +287,8 @@ def main(argv=None):
     p.add_argument("--pause-file", default="")
     p.add_argument("--max-fee-wei", type=int, default=DEFAULTS["max_fee_wei"])
     p.add_argument("--max-tx-cost-wei", type=int, default=DEFAULTS["max_tx_cost_wei"])
+    p.add_argument("--stop-file", default="", help="created when the balance floor stops posting, removed on resume")
+    p.add_argument("--allow-to", action="append", default=[], help="only these targets (and contract creation) may be sent to")
     p.add_argument("--min-balance-wei", type=int, default=DEFAULTS["min_balance_wei"])
     a = p.parse_args(argv)
     # Limits may be tightened by flags, never loosened past the defaults.
@@ -225,8 +296,14 @@ def main(argv=None):
     a.max_tx_cost_wei = min(a.max_tx_cost_wei, DEFAULTS["max_tx_cost_wei"])
     a.min_balance_wei = max(a.min_balance_wei, DEFAULTS["min_balance_wei"])
     g = Guard(lambda: open(a.upstream_file).read().strip(), a.poster, a.chain_id, a.events, a.max_fee_wei,
-              a.max_tx_cost_wei, a.min_balance_wei, a.pause_file)
+              a.max_tx_cost_wei, a.min_balance_wei, a.pause_file, stop_file=a.stop_file, allow_to=a.allow_to)
     g.check_chain()
+
+    def watch():
+        while True:
+            g.watch_once()
+            time.sleep(30)
+    threading.Thread(target=watch, daemon=True).start()
     make_server(g, a.listen_ip, a.listen_port).serve_forever()
 
 

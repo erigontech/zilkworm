@@ -7,6 +7,7 @@ for n in tunnel server forwarder composer maint; do
   printf '%-10s %s\n' "$n" "$(alive "$RUN/$n.pid" && echo "alive pid $(cat "$RUN/$n.pid")" || echo DOWN)"
 done
 printf '%-10s %s\n' paused "$([ -e "$PAUSE_FILE" ] && echo yes || echo no)"
+printf '%-10s %s\n' stopped "$([ -e "$STOP_FILE" ] && echo "yes (balance floor)" || echo no)"
 python3 -I - "$UPSTREAM_RPC_FILE" "$EEZ_POSTER_ADDRESS" "${SPEND_CAP_WEI:-200000000000000000}" "${FUNDED_WEI:-200000000000000000}" \
   "${BALANCE_FLOOR_WEI:-5000000000000000}" "$EVENTS" <<'PY'
 import json, sys, urllib.request

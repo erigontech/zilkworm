@@ -23,6 +23,7 @@ void usage() {
                "  [--airbender-guest BIN] [--airbender-program-vk 0x..] [--airbender-prove-timeout-s N]\n"
                "  [--zisk-proof-system 0x..] [--airbender-proof-system 0x..])\n"
                "  [--events-file PATH] [--events-max-bytes N]\n"
+               "  [--pause-file PATH] [--stop-file PATH] [--cadence-s N (default 300, at least 120)]\n"
                "  [--listen ADDR] [--rollup-id N]\n"
                "  [--max-message-bytes N] [--max-request-blocks N] [--max-request-bytes N]\n"
                "  [--max-request-witness-items N] [--max-sessions N]\n";
@@ -46,6 +47,8 @@ int main(int argc, char** argv) {
   };
   std::string listen = "127.0.0.1:50061", oracle, raw_vkey, tamper_file, events_file;
   uint64_t events_max = 8u << 20;
+  std::string pause_file, stop_file;
+  unsigned cadence_s = 300;
   size_t max_message = 64u << 20;
   for (const char* f : {"--listen", "--oracle", "--backend", "--eez-input", "--ziskemu", "--elf", "--chain-config",
                         "--work-dir", "--l1-chain-id", "--registry", "--raw-vkey", "--proof-producer", "--mock-program-vk",
@@ -115,6 +118,9 @@ int main(int argc, char** argv) {
     else if (a == "--airbender-proof-system") ab_ps = next();
     else if (a == "--events-file") events_file = next();
     else if (a == "--events-max-bytes") events_max = std::strtoull(next(), nullptr, 10);
+    else if (a == "--pause-file") pause_file = next();
+    else if (a == "--stop-file") stop_file = next();
+    else if (a == "--cadence-s") cadence_s = static_cast<unsigned>(std::strtoul(next(), nullptr, 10));
     else return usage(), 2;
   }
   if (backend.empty()) backend = oracle.empty() ? "real" : "fake";
@@ -210,6 +216,12 @@ int main(int argc, char** argv) {
   } else {
     return usage(), 2;
   }
+  if (cadence_s < eez::FinalizeGate::kMinCadenceS) {
+    std::cerr << "--cadence-s must be at least " << eez::FinalizeGate::kMinCadenceS << "\n";
+    return 2;
+  }
+  eez::FinalizeGate gate(pause_file, stop_file, cadence_s);
+  if (backend == "real") cfg.gate = &gate;
   eez::ProverService service(cfg, *proving);
 
   grpc::ServerBuilder builder;

@@ -153,9 +153,9 @@ class Launcher(unittest.TestCase):
             f.write("0x" + "ab" * 32 + "\n")
         os.chmod(self.key, 0o600)
 
-    def launch(self, chain, *extra, env=None, key=None):
+    def launch(self, chain, *extra, env=None, key=None, rpc="http://127.0.0.1:18545"):
         e = dict(os.environ, FAKE_CHAIN=str(chain), CAST_BIN=os.path.join(self.d, "cast"), **(env or {}))
-        return subprocess.run(["bash", str(HERE / "forge_launch.sh"), "--key-file", key or self.key, "--rpc-url", "http://x",
+        return subprocess.run(["bash", str(HERE / "forge_launch.sh"), "--key-file", key or self.key, "--rpc-url", rpc,
                                "--forge", os.path.join(self.d, "forge"), "--"] + list(extra or ["script", "S.s.sol"]),
                               capture_output=True, text=True, env=e)
 
@@ -166,6 +166,15 @@ class Launcher(unittest.TestCase):
             self.assertIn("KEYS:111", r.stdout)
             self.assertNotIn("ab" * 32, r.stdout + r.stderr)
 
+    def test_gas_flags_forced_and_rpc_must_be_guard(self):
+        r = self.launch(31337)
+        self.assertIn("--with-gas-price 50000000 --priority-gas-price 10000000", r.stdout)
+        self.assertEqual(self.launch(31337, rpc="https://real.example/key").returncode, 2)
+        self.assertEqual(self.launch(31337, env={"GUARD_URL": "http://127.0.0.1:9"}).returncode, 2)
+        self.assertEqual(self.launch(31337, env={"PRIORITY_FEE_WEI": "10000001"}).returncode, 2)
+        for flag in ("--gas-price", "--with-gas-price", "--priority-gas-price", "--legacy", "--rpc-url"):
+            self.assertEqual(self.launch(31337, "script", "S", flag, "1").returncode, 2, flag)
+
     def test_refusals(self):
         self.assertEqual(self.launch(1).returncode, 3)
         self.assertEqual(self.launch(11155111, env={"ALLOW_MOCK": "1"}).returncode, 3)
@@ -173,6 +182,42 @@ class Launcher(unittest.TestCase):
         self.assertEqual(self.launch(31337, "script", "--private-key", "0x1").returncode, 2)
         os.chmod(self.key, 0o644)
         self.assertEqual(self.launch(31337).returncode, 2)
+
+
+class Composer(unittest.TestCase):
+    def run_launcher(self, **over):
+        d = tempfile.mkdtemp()
+        key = os.path.join(d, "k")
+        Path(key).write_text("0x" + "cd" * 32 + "\n")
+        os.chmod(key, 0o600)
+        fake = os.path.join(d, "composer")
+        Path(fake).write_text("#!/usr/bin/env bash\nenv | sort\necho ARGV:$#\n")
+        os.chmod(fake, 0o755)
+        vals = {"EEZ_HOME": d, "REPO": d, "UPSTREAM_RPC_FILE": d, "EEZ_POSTER_KEY_FILE": key, "EEZ_POSTER_ADDRESS": "0x0",
+                "EEZ_COMPOSER_CMD": fake + " a", "EEZ_L1_CHAIN": "remote", "EEZ_L1_RPC_URL": "http://127.0.0.1:18545",
+                "EEZ_L1_BUILDER_RPC_URL": "http://127.0.0.1:18545", "EEZ_TIMELESS_ONLY": "1", "PROVER_IDENTITY": "/secret/id",
+                "LAG_CMD": "x", "HOODI_KEY": "nope"}
+        vals.update(over)
+        envf = os.path.join(d, "env")
+        Path(envf).write_text("".join("%s='%s'\n" % kv for kv in vals.items()))
+        return subprocess.run(["env", "-i", "PATH=" + os.environ["PATH"], "HOME=" + d, "TMPDIR=" + d, "EEZ_SEPOLIA_ENV=" + envf,
+                               "bash", str(HERE / "composer_launch.sh")], capture_output=True, text=True)
+
+    def test_allowlisted_env_and_key(self):
+        r = self.run_launcher()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("EEZ_L1_POSTER_KEY=0x" + "cd" * 32, r.stdout)
+        for bad in ("PROVER_IDENTITY", "LAG_CMD", "HOODI_KEY", "EEZ_POSTER_KEY_FILE", "EEZ_COMPOSER_CMD", "UPSTREAM_RPC_FILE"):
+            self.assertNotIn(bad + "=", r.stdout)
+        self.assertIn("EEZ_TIMELESS_ONLY=1", r.stdout)
+        self.assertIn("ARGV:1", r.stdout)
+
+    def test_refusals(self):
+        self.assertNotEqual(self.run_launcher(EEZ_L1_RPC_URL="https://real.example").returncode, 0)
+        self.assertNotEqual(self.run_launcher(EEZ_L1_BUILDER_RPC_URL="").returncode, 0)
+        self.assertNotEqual(self.run_launcher(EEZ_L1_TRACE_RPC_URL="https://real.example").returncode, 0)
+        self.assertEqual(self.run_launcher(EEZ_L1_TRACE_RPC_URL="http://127.0.0.1:18545").returncode, 0)
+        self.assertNotEqual(self.run_launcher(EEZ_L1_CHAIN="local").returncode, 0)
 
 
 class Upstream:
@@ -189,12 +234,13 @@ class Upstream:
 
 
 class GuardTests(unittest.TestCase):
-    def make(self, **kw):
+    def make(self, allow_to=(), **kw):
         d = tempfile.mkdtemp()
         self.events = os.path.join(d, "ev.jsonl")
         self.pause = os.path.join(d, "PAUSE")
+        self.stop = os.path.join(d, "STOP")
         g = pg.Guard(lambda: "http://unused", ADDR, 11155111, self.events, GWEI // 20, ETH // 20, 5 * ETH // 1000,
-                     pause_file=self.pause, backoff=())
+                     pause_file=self.pause, backoff=(), stop_file=self.stop, allow_to=allow_to)
         g.up = Upstream(**kw)
         g.rpc = g.up
         return g
@@ -246,9 +292,55 @@ class GuardTests(unittest.TestCase):
         self.assertIn("error", self.send(g, signed(2)))
         self.assertIn("error", self.send(g, signed(2)))
         self.assertEqual([e["event"] for e in self.ev()], ["stop"])
+        self.assertTrue(os.path.exists(self.stop))
         g.up.balance = ETH // 10
         self.assertIn("result", self.send(g, signed(2)))
         self.assertEqual([e["event"] for e in self.ev()][:2], ["stop", "resume"])
+        self.assertFalse(os.path.exists(self.stop))
+
+    def test_floor_counts_the_tx_cost(self):
+        g = self.make(balance=5 * ETH // 1000 + 10 ** 12)
+        self.assertIn("error", self.send(g, signed(2, fee=GWEI // 100, gas=10 ** 6)))  # cost 1e13 > margin
+        self.assertIn("result", self.send(g, signed(2, fee=GWEI // 100, gas=1000)))
+
+    def test_watcher_writes_and_clears_stop(self):
+        g = self.make(balance=ETH // 1000)
+        g.watch_once()
+        self.assertTrue(os.path.exists(self.stop))
+        g.up.balance = ETH
+        g.watch_once()
+        self.assertFalse(os.path.exists(self.stop))
+
+    def test_other_send_methods_and_malformed_refused(self):
+        g = self.make()
+        for m in ("eth_sendRawTransactionSync", "eth_sendRawTransactionConditional", "eth_sendPrivateTransaction",
+                  "mev_sendBundle", "eth_sendTransaction", "eth_sign"):
+            self.assertEqual(g.handle({"id": 1, "method": m, "params": ["0x00"]})["error"]["code"], -32601, m)
+        for params in ([], [{}], [{"txs": []}], [{"txs": [5]}], [{"txs": ["zz"]}], ["x"]):
+            self.assertIn("error", g.handle({"id": 1, "method": "eth_sendBundle", "params": params}))
+        self.assertIn("error", g.handle({"id": 1, "method": "eth_sendRawTransaction", "params": []}))
+        self.assertEqual(g.up.sent, [])
+
+    def test_pre_eip155_refused(self):
+        g = self.make()
+        d = ethlite.keccak256(ethlite.rlp_encode([1, GWEI // 100, 100000, bytes(20), 0, b""]))
+        r, s_, rec = ethlite.sign_digest(KEY, d, 777)
+        raw = "0x" + ethlite.rlp_encode([1, GWEI // 100, 100000, bytes(20), 0, b"", 27 + rec, r, s_]).hex()
+        self.assertIn("error", self.send(g, raw))
+        self.assertEqual(g.up.sent, [])
+
+    def test_to_allowlist(self):
+        g = self.make(allow_to=["0x" + "00" * 20])
+        self.assertIn("result", self.send(g, signed(2)))
+        g = self.make(allow_to=["0x" + "11" * 20])
+        self.assertIn("error", self.send(g, signed(2)))
+
+    def test_already_known_returns_tx_hash(self):
+        g = self.make()
+        g.rpc = lambda m, p: ({"error": {"message": "already known"}} if m == "eth_sendRawTransaction" else g.up(m, p))
+        raw = signed(2)
+        r = self.send(g, raw)
+        self.assertEqual(r["result"], "0x" + ethlite.keccak256(bytes.fromhex(raw[2:])).hex())
 
     def test_wrong_sender_chain_and_pause(self):
         g = self.make()
