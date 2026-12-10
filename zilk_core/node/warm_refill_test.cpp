@@ -20,6 +20,7 @@
 
 #include <zilk_core/core/common/util.hpp>  // keccak256
 #include <zilk_core/node/cache_persist.hpp>
+#include <zilk_core/node/catchup_batch.hpp>
 #include <zilk_core/node/crit_read_gate.hpp>
 #include <zilk_core/node/prefetch.hpp>
 #include <zilk_core/node/flat_cache.hpp>
@@ -206,6 +207,68 @@ std::optional<NodeRow> db_node(const HostDb& db, std::vector<uint8_t> path) {
 
 bool same_node(const std::optional<NodeRow>& a, const std::optional<NodeRow>& b) {
     return a && b && node_hash_matches(a->first, b->first) && a->second == b->second;
+}
+
+//! A catch-up batch over db as the overlay, its flush stepped by hand (held at start).
+struct HandBatch {
+    HostDb& db;
+    CatchupBatch b;
+    explicit HandBatch(HostDb& d) : db{d} {
+        CatchupBatch::Deps deps{};
+        deps.db = &db;
+        CatchupBatch::Limits lim{};
+        lim.max_blocks = 64;
+        b.start(std::move(deps), lim);
+        b.set_chunk_blocks_for_test(1);
+        b.step_flush_for_test(0);
+        db.set_overlay(&b);
+    }
+    ~HandBatch() {
+        db.set_overlay(nullptr);
+        b.step_flush_for_test(-1);
+        b.stop();
+    }
+    //! A batched catch-up block, as the pipeline runs it: the caches follow, then the overlay takes the rows.
+    void block(FlatCache& fc, const BlockWriteSet& ws) {
+        fc.apply(ws);
+        b.append(BlockWriteSet{ws}, false);
+    }
+    void land_all() {
+        b.step_flush_for_test(-1);
+        REQUIRE(b.flush_pending().has_value());
+        b.step_flush_for_test(0);
+    }
+};
+
+AccountRow nonce_row(uint64_t n) {
+    AccountRow r{};
+    r.nonce = n;
+    return r;
+}
+
+//! Every account the cache holds equals the store's (overlay: what execution reads) row.
+size_t cache_mismatches(HostDb& db, const FlatCache& fc, int accounts, bool overlay) {
+    auto rt = overlay ? db.begin_read_overlay() : db.begin_read();
+    REQUIRE(rt.has_value());
+    const auto rd = fc.reader();
+    size_t wrong = 0;
+    for (int i = 1; i <= accounts; ++i) {
+        const evmc::address a = addr(static_cast<uint64_t>(i));
+        AccountRow out;
+        if (rd.account(a, out) != FlatCache::Hit::kPresent) continue;
+        const auto want = db.get_account(*rt, a);
+        if (!want || !(*want == out)) ++wrong;
+    }
+    return wrong;
+}
+
+//! Waits until `done` or `ms` pass; the until-loop the tests use for the refill's threads.
+bool wait_for(const std::function<bool()>& done, int ms = 10'000) {
+    for (int i = 0; i < ms / 5; ++i) {
+        if (done()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    }
+    return done();
 }
 
 //! The crit gate's probe runs on the reading thread inside each background unit.
@@ -886,6 +949,172 @@ TEST_CASE("warmrefill write-through hole: an evicted written key is never refill
     if (rd.account(k, out) == FlatCache::Hit::kPresent) CHECK(out.nonce == 2);  // never H's row after H+1 landed
     CHECK(committed);
     CHECK(sleeps >= 3);  // the refill waited for the commit rather than reading H
+}
+
+TEST_CASE("warmrefill under a batched catch-up: deferred while the overlay is held, starts after the drain, a new batch pauses it",
+          "[node][warm][cache]") {
+    TempDb tmp{"refill_batch"};
+    TempDir dir;
+    auto db = open_db(tmp);
+    constexpr int kAccounts = 400;
+    std::vector<std::pair<evmc::address, AccountRow>> rows;
+    for (int i = 1; i <= kAccounts; ++i) rows.emplace_back(addr(static_cast<uint64_t>(i)), nonce_row(1));
+    const auto b1 = node_block(1, evmc::bytes32{}, {}, rows);
+    commit_block(*db, b1);
+    {
+        WarmRecorder r{*db, rec_cfg(dir.path)};
+        r.start(false);
+        for (int i = 1; i <= kAccounts; ++i) read_account(*db, addr(static_cast<uint64_t>(i)), 4);
+        REQUIRE(r.stop().ok);
+    }
+    FlatCache fc{size_t{16} << 20};
+    fc.bind(1, b1.block_hash);
+    HandBatch h{*db};
+    std::atomic<bool> quiet{false};  // BlockPipeline::overlay_quiet_: a restart begins with a catch-up
+    const auto b2 = node_block(2, b1.block_hash, {}, {{addr(1), nonce_row(2)}});
+    h.block(fc, b2);
+
+    CritReadGate gate{4};
+    gate.read_probe_for_test = &probe_fn;
+    std::atomic<int> units{0};
+    std::atomic<bool> at_pause{false}, go{false};
+    g_probe = [&] {  // the 50th read waits while a new catch-up starts
+        if (units.fetch_add(1) + 1 != 50) return;
+        at_pause.store(true);
+        while (!go.load()) std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    };
+    auto cfg = refill_cfg(dir.path, {});  // one reader: the 50th read is inside its first chunk
+    cfg.crit_gate = &gate;
+    cfg.overlay = [&] { return !quiet.load() || h.b.holds_rows(); };  // refill_overlay_held()
+    WarmRefill refill{*db, fc, cfg};
+    refill.start(true);
+    REQUIRE(refill.queue_for_test().size() == kAccounts);
+    CHECK(refill.deferred());
+    std::this_thread::sleep_for(std::chrono::milliseconds{300});
+    CHECK(refill.deferred());
+    CHECK(refill.reads() == 0);
+
+    // Landed and reclaimed, but no per-block start yet: still held.
+    h.land_all();
+    REQUIRE(h.b.reclaim([&] { fc.bump_epoch(); }));
+    REQUIRE_FALSE(h.b.holds_rows());
+    std::this_thread::sleep_for(std::chrono::milliseconds{200});
+    CHECK(refill.deferred());
+    CHECK(refill.reads() == 0);
+
+    quiet.store(true);  // the first per-block start after the drain
+    REQUIRE(wait_for([&] { return at_pause.load(); }));
+    CHECK_FALSE(refill.deferred());
+    // A later catch-up: its first block's start, its caches, its overlay rows (block 3 rewrites accounts 1..50).
+    quiet.store(false);
+    std::vector<std::pair<evmc::address, AccountRow>> w3;
+    for (int i = 1; i <= 50; ++i) w3.emplace_back(addr(static_cast<uint64_t>(i)), nonce_row(3));
+    const auto b3 = node_block(3, b2.block_hash, {}, w3);
+    h.block(fc, b3);
+    go.store(true);
+    uint64_t last = UINT64_MAX;
+    REQUIRE(wait_for([&] {  // the chunks in flight end; then no read while the batch runs
+        const uint64_t r = refill.reads();
+        const bool still = r == last;
+        last = r;
+        if (!still) std::this_thread::sleep_for(std::chrono::milliseconds{300});
+        return still;
+    }));
+    std::this_thread::sleep_for(std::chrono::milliseconds{300});
+    CHECK(refill.reads() == last);
+    CHECK(last < static_cast<uint64_t>(kAccounts));
+    CHECK(cache_mismatches(*db, fc, kAccounts, /*overlay=*/true) == 0);
+
+    h.land_all();
+    REQUIRE(h.b.reclaim([&] { fc.bump_epoch(); }));
+    quiet.store(true);
+    CHECK(wait_for([&] { return refill.reads() + refill.held() >= static_cast<uint64_t>(kAccounts); }));
+    std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    refill.stop();
+    g_probe = nullptr;
+    CHECK(refill.reads() > last);
+    CHECK(cache_mismatches(*db, fc, kAccounts, /*overlay=*/false) == 0);
+    size_t held = 0;
+    for (int i = 1; i <= kAccounts; ++i) held += fc.holds_account(addr(static_cast<uint64_t>(i))) ? 1 : 0;
+    CHECK(held + 64 >= static_cast<size_t>(kAccounts));  // an aborted chunk's lost tail: at most one chunk
+}
+
+TEST_CASE("warmrefill identity under batched catch-ups and per-block stretches at random refill times",
+          "[node][warm][cache]") {
+    TempDb tmp{"refill_batch_identity"};
+    TempDir dir;
+    auto db = open_db(tmp);
+    constexpr int kAccounts = 1500;
+    std::mt19937_64 rng{0xBA7C};
+    std::vector<std::pair<evmc::address, AccountRow>> rows;
+    for (int i = 1; i <= kAccounts; ++i) rows.emplace_back(addr(static_cast<uint64_t>(i)), nonce_row(1));
+    auto prev = node_block(1, evmc::bytes32{}, {}, rows);
+    commit_block(*db, prev);
+    {
+        WarmRecorder r{*db, rec_cfg(dir.path)};
+        r.start(false);
+        for (int i = 1; i <= kAccounts; ++i) read_account(*db, addr(static_cast<uint64_t>(i)), 4);
+        REQUIRE(r.stop().ok);
+    }
+    FlatCache fc{size_t{64} << 20};
+    fc.bind(1, prev.block_hash);
+    HandBatch h{*db};
+    std::atomic<bool> quiet{false};
+    auto cfg = refill_cfg(dir.path, {});
+    cfg.threads = 3;
+    cfg.overlay = [&] { return !quiet.load() || h.b.holds_rows(); };
+    WarmRefill refill{*db, fc, cfg};
+    refill.start(true);
+    CHECK(refill.deferred());
+    const auto next = [&](uint64_t n) {
+        std::vector<std::pair<evmc::address, AccountRow>> w;
+        for (int j = 0; j < 40; ++j) w.emplace_back(addr(1 + rng() % kAccounts), nonce_row(n * 1000 + static_cast<uint64_t>(j)));
+        return node_block(n, prev.block_hash, {}, w);
+    };
+    const auto jitter = [&](uint64_t us) { std::this_thread::sleep_for(std::chrono::microseconds(rng() % us)); };
+    size_t wrong_overlay = 0, wrong_store = 0;
+    uint64_t n = 2;
+    for (int stretch = 0; stretch < 8; ++stretch) {
+        // A batched catch-up: per block, reclaim between blocks, the start, the caches, the overlay; lands at random.
+        const int cblocks = 2 + static_cast<int>(rng() % 6);
+        for (int k = 0; k < cblocks; ++k, ++n) {
+            (void)h.b.reclaim([&] { fc.bump_epoch(); });
+            quiet.store(false);
+            refill.set_height(n);
+            const auto b = next(n);
+            h.block(fc, b);
+            prev = b;
+            if (rng() % 3 == 0) h.b.step_flush_for_test(1);
+            jitter(3000);
+            wrong_overlay += cache_mismatches(*db, fc, kAccounts, /*overlay=*/true);
+        }
+        // Per-block: the first start drains the batch (sync); write-through or not, then commit and apply.
+        h.land_all();
+        (void)h.b.reclaim([&] { fc.bump_epoch(); });
+        quiet.store(!h.b.holds_rows());
+        const int pblocks = 2 + static_cast<int>(rng() % 5);
+        for (int k = 0; k < pblocks; ++k, ++n) {
+            refill.set_height(n);
+            const auto b = next(n);
+            if (rng() % 2 == 0) {
+                fc.write_through(b);
+                jitter(2000);
+            }
+            commit_block(*db, b);
+            jitter(1000);
+            fc.apply(b);
+            prev = b;
+            jitter(8000);
+            wrong_store += cache_mismatches(*db, fc, kAccounts, /*overlay=*/false);
+        }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds{200});
+    refill.stop();
+    CHECK(refill.reads() > 0);
+    CHECK_FALSE(refill.deferred());
+    CHECK(wrong_overlay == 0);
+    CHECK(wrong_store == 0);
+    CHECK(cache_mismatches(*db, fc, kAccounts, /*overlay=*/false) == 0);
 }
 
 #endif  // HOST_EXEC

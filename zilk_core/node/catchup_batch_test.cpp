@@ -290,6 +290,34 @@ TEST_CASE("cl-catchup-commit batch N lands the same store as per-block commits",
     REQUIRE(store_digest(*per_block.db) == store_digest(*batched.db));
 }
 
+TEST_CASE("cl-catchup-commit batch: the refill's overlay gate holds through a catch-up and opens after the drain",
+          "[node][catchup][batch][warm][pipeline]") {
+    const auto chain = withdrawal_chain(8, 3);
+    Rig r{"batch-refill-gate", /*retention=*/512, /*async_commit=*/false, /*keep_witness=*/0, /*with_pool=*/false,
+          /*catchup_commit_batch=*/4};
+    REQUIRE(r.pipe->batch_active());
+    CHECK(r.pipe->refill_overlay_held());  // a restart begins with a catch-up
+    const auto run = [&](size_t i, bool catchup) {
+        const auto out = r.engine->execute_locked(silkworm::Block{chain[i]}, catchup);
+        REQUIRE(out.status == BlockPipeline::Outcome::Status::kValid);
+    };
+    for (size_t i = 0; i < 6; ++i) {
+        run(i, true);
+        CHECK(r.pipe->refill_overlay_held());
+    }
+    REQUIRE(r.pipe->flush_batch().has_value());
+    CHECK(r.pipe->refill_overlay_held());  // landed, but no per-block start yet
+    run(6, false);
+    CHECK_FALSE(r.pipe->refill_overlay_held());
+    CHECK(r.pipe->batch_pending_blocks() == 0);
+    run(7, true);  // a later catch-up
+    CHECK(r.pipe->refill_overlay_held());
+    run(8, false);
+    CHECK_FALSE(r.pipe->refill_overlay_held());
+    Rig per_block{"batch-refill-gate-1", /*retention=*/512};
+    CHECK_FALSE(per_block.pipe->refill_overlay_held());  // no batch: never held
+}
+
 TEST_CASE("cl-catchup-commit batch N keeps witnesses identical", "[node][catchup][batch]") {
     // In the database (keep_witness 0) and in the witness store (16 kept), the
     // witness of every block is what the per-block path produced.

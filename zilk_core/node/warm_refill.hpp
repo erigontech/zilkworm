@@ -101,7 +101,9 @@ class WarmRefill {
         std::function<int64_t()> wall_ms;     //!< tests: unix ms now (null: system_clock)
         WarmRecorder* recorder{nullptr};      //!< a cache wipe rebuilds the queue from its ranking (null: never)
         uint32_t rebuild_min_ms{30'000};      //!< at most one rebuild per this (a diff catch-up drops often)
-        std::function<bool()> overlay;        //!< true: a catch-up overlay holds rows mdbx does not: pause
+        //! true: execution may read rows mdbx does not hold (a batched catch-up or its undrained overlay):
+        //! no refill read; true at start() defers the readers until it turns false.
+        std::function<bool()> overlay;
     };
 
     //! One tier's line: its keys, the store reads they cost, the keys skipped as already held, its own
@@ -135,6 +137,8 @@ class WarmRefill {
     //! first and restarted after when threads run). True if it rebuilt.
     bool rebuild_if_wiped();
     uint64_t rebuilds() const noexcept { return rebuilds_.load(std::memory_order_relaxed); }
+    //! start() found the overlay held: the readers wait for it to clear.
+    bool deferred() const noexcept { return deferred_.load(std::memory_order_acquire); }
     const std::vector<cache_persist::NodeKeyRow>& nodes_for_test() const noexcept { return nodes_; }
     //! Trie paths walked (w keys), node positions read from the store, node dump positions held.
     uint64_t paths() const noexcept { return paths_.load(std::memory_order_relaxed); }
@@ -195,6 +199,7 @@ class WarmRefill {
         return stop_.load(std::memory_order_relaxed) || halt_.load(std::memory_order_relaxed);
     }
     bool window_open_() const noexcept;
+    void reopen_windows_();                   //!< a pause's blocks are not a tier's window
     bool overlay_now_() const { return cfg_.overlay && cfg_.overlay(); }
     //! A read txn whose head the flat cache (and with `nodes` the node cache) is tagged with, after a few
     //! short retries while a commit lands; the flags say which matched.
@@ -244,6 +249,8 @@ class WarmRefill {
     std::atomic<uint64_t> throttled_ms_{0};
     std::atomic<bool> stop_{false}, stopped_{false}, finished_{false};
     std::atomic<bool> halt_{false};            //!< a rebuild joins this generation's readers
+    std::atomic<bool> deferred_{false};
+    uint64_t built_head_{0};                   //!< the store head build_ saw
     std::atomic<uint64_t> head_ts_{0};
     std::atomic<uint64_t> rebuilds_{0}, paths_{0}, node_reads_{0}, node_held_{0}, path_skips_{0};
     uint64_t seen_clears_{0};

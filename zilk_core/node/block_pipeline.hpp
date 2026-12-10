@@ -952,6 +952,10 @@ class BlockPipeline {
     void start_warm_refill(const std::filesystem::path& dump_dir, bool dump_loaded,
                            const std::filesystem::path& node_dump_dir = {}, bool node_dump_loaded = false);
     WarmRefill* warm_refill_for_test() const noexcept { return warm_refill_.get(); }
+    //! The refill's overlay gate: true = no refill read (and a start defers its readers).
+    bool refill_overlay_held() const noexcept {
+        return batch_.active() && (!overlay_quiet_.load(std::memory_order_acquire) || batch_.holds_rows());
+    }
 
     //! What load_shared_nodes() did, for the VALID line and the log.
     const SharedNodesIo& shared_nodes_load() const noexcept { return shared_nodes_load_; }
@@ -1021,6 +1025,7 @@ class BlockPipeline {
     CritReadGate crit_gate_;  // --crit-read-gate: the pipeline's one gate, off at width 0
     std::unique_ptr<WarmRecorder> warm_rec_;  //!< --warm-record; early: the reader threads that feed it go first
     std::unique_ptr<WarmRefill> warm_refill_;  //!< --warm-refill; started after the flat dump loaded, stopped first
+    std::atomic<bool> overlay_quiet_{true};  //!< no batched catch-up block since the last drained per-block start
     std::unique_ptr<FillWarm> fill_warm_;     //!< --fill-warm; beside it, stopped before the store's readers go
     bool no_reuse_once_{false};  //!< set for the re-run after a failed reuse
     evmc::bytes32 mismatch_dumped_{};  //!< the block whose failed root is already in mismatch_dir

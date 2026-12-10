@@ -144,6 +144,8 @@ class CatchupBatch final : public HostDb::Overlay {
     void stop();
     //! True from start() until stop(): the pipeline routes write sets here instead of to the commit thread.
     bool active() const noexcept { return started_.load(std::memory_order_acquire); }
+    //! The maps hold rows, landed or not: an overlay read can differ from a plain store read.
+    bool holds_rows() const noexcept { return nonempty_.load(std::memory_order_relaxed); }
     //! No-commit mode: nothing is ever written, whatever asks.
     bool never_commit() const noexcept { return active() && never_.load(std::memory_order_relaxed); }
 

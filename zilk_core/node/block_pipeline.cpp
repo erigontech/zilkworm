@@ -593,6 +593,7 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         }
         batch_.start(std::move(bd), limits);
         if (batch_.active()) db_.set_overlay(&batch_);
+        overlay_quiet_.store(!batch_.active(), std::memory_order_release);  // a restart begins with a catch-up
     }
     // The speculative workers.
     const unsigned n = std::max({cfg_.prewarm_threads, cfg_.prefetch_threads, 2u});
@@ -713,12 +714,6 @@ void BlockPipeline::start_warm_refill(const std::filesystem::path& dump_dir, boo
         sys_println("{\"warmrefill\":\"off\",\"why\":\"flat cache off\"}");
         return;
     }
-    if (batch_.active()) {
-        // The overlay holds rows mdbx does not, and the refill reads mdbx: a value read there
-        // could disagree with what execution sees. Not run in a batched catch-up.
-        sys_println("{\"warmrefill\":\"off\",\"why\":\"catchup batch overlay\"}");
-        return;
-    }
     try {
         warm_refill_ = std::make_unique<WarmRefill>(
             db_, flat_cache_,
@@ -730,7 +725,9 @@ void BlockPipeline::start_warm_refill(const std::filesystem::path& dump_dir, boo
                               .node_dump_dir = node_dump_dir, .node_dump_loaded = node_dump_loaded,
                               .crit_gate = &crit_gate_, .slot_window = cfg_.warm_refill_slot_window,
                               .reply_ms = &reply_ms_, .recorder = warm_rec_.get(),
-                              .overlay = [this] { return batch_.active(); }},
+                              // A refill fill = mdbx at the flat tag: overlay empty (this gate, per chunk), txn head ==
+                              // tag at open (open_at_tag_), tag unmoved at the fill (the reader epoch, admit_locked).
+                              .overlay = [this] { return refill_overlay_held(); }},
             &busy_, &pool_round_);
         warm_refill_->start();
     } catch (...) {
@@ -1414,6 +1411,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     std::chrono::steady_clock::time_point t_exit0{}, t_exit1{};
     if (reaper_) out.us.reap = reaper_->last_us();
     const BlockPlan plan = plan_block(cfg_, catchup, batch_.active());
+    if (plan.on_overlay()) overlay_quiet_.store(false, std::memory_order_release);  // before its caches move
     if (warm_rec_) warm_rec_->set_height(block.header.number);
     if (warm_refill_) {
         warm_refill_->set_height(block.header.number);
@@ -1600,6 +1598,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     if (!plan.on_overlay()) refresh_head();
     // Between blocks, no reader older than a landed commit; also after a per-block sync(), so the maps never shadow its commits.
     batch_.reclaim([this] { flat_cache_.bump_epoch(); });
+    if (!plan.on_overlay()) overlay_quiet_.store(!batch_.holds_rows(), std::memory_order_release);  // sync() drained it
     const auto t_setup = clock::now();
     out.us.commit_wait = us_between(t_sync, t_refresh);
     out.us.refresh_head = us_between(t_refresh, t_setup);
