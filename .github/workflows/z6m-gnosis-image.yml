@@ -278,3 +278,49 @@ jobs:
           echo "rebuilt sha256 $got: $verdict"
           { echo "### Guest program rebuild"; echo; echo "\`$got\` $verdict (riscv-none-elf-gcc $(riscv-none-elf-gcc -dumpfullversion))"; } >> "$GITHUB_STEP_SUMMARY"
           [ "$got" = "$ZISK_GUEST_SHA256" ]
+
+  # Airbender guest .bin and joined range key against docker/z6m/keys-e7b2144b.json; not a stage dependency.
+  airbender-guest-repro:
+    name: Rebuild the Airbender rollup guest program and its joined range key
+    if: github.repository == 'erigontech/zilkworm'
+    runs-on: ubuntu-latest
+    environment: ci
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ghcr.io/erigontech/zilkworm-ci:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.PAT_TOKEN || github.token }}
+          submodules: false
+
+      - name: Init submodules
+        uses: ./.github/actions/init-submodules
+        with:
+          token: ${{ secrets.PAT_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Build the patched Airbender prover (CPU)
+        env:
+          AIRBENDER_44G_SRC: ${{ runner.temp }}/airbender-44g
+        run: prover/prover_airbender/cargo_44g.sh --no-default-features
+
+      - name: Build the guest program and compare it and its joined range key with the keys file
+        shell: bash
+        env:
+          FSV_DIR: ${{ runner.temp }}/airbender-44g/tools/gkr_verifier/full_statement_verifiers
+        run: |
+          set -o pipefail
+          rollup/scripts/airbender_guest.sh --joined-key prover/prover_airbender/target/release/z6m_prover_airbender 2>&1 | tee guest.log
+
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          { echo "### Airbender guest program rebuild"; echo; echo '```'; grep -E 'sha256|key|MISMATCH|riscv' guest.log || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

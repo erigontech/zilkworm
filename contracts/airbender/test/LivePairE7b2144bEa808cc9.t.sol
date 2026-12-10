@@ -14,7 +14,6 @@ import {GnosisRangeVerifierMulti} from "../../src/GnosisRangeVerifierMulti.sol";
 contract LivePairE7b2144bEa808cc9Test is Test {
     string constant FIXTURE = "airbender/test/fixtures/live_pair_49715211_49715220.json";
     string constant KEYS = "../docker/z6m/keys-e7b2144b.json";
-    bytes32 constant AIRBENDER_JOINED = 0x060bc8877e95d9bbc53b4a9de7a5336307b05e5a3174f57346321a413d8cd454;
     uint64 constant GNOSIS = 100;
 
     GkrWhirVerifier wrap;
@@ -23,6 +22,7 @@ contract LivePairE7b2144bEa808cc9Test is Test {
     bytes32 programVK;
     bytes32 rootC;
     bytes32 recurserVK;
+    bytes32 joinedKey;
     bytes pv;
     bytes ziskProof;
     bytes abProof;
@@ -45,9 +45,11 @@ contract LivePairE7b2144bEa808cc9Test is Test {
         programVK = vm.parseJsonBytes32(k, ".programVK");
         rootC = vm.parseJsonBytes32(k, ".rootC");
         recurserVK = vm.parseJsonBytes32(k, ".recurserVK");
+        joinedKey = vm.parseJsonBytes32(k, ".airbender.joinedProgramVK");
 
         string memory j = vm.readFile(FIXTURE);
         assertEq(vm.parseJsonBytes32(j, ".ziskGuestElfSha256"), vm.parseJsonBytes32(k, ".guestElfSha256"));
+        assertEq(vm.parseJsonBytes32(j, ".airbenderGuestBinSha256"), vm.parseJsonBytes32(k, ".airbender.guestBinSha256"));
         pv = vm.parseJsonBytes(j, ".publicValues");
         ziskProof = vm.parseJsonBytes(j, ".ziskProof");
         abProof = vm.parseJsonBytes(j, ".airbenderProof");
@@ -70,7 +72,7 @@ contract LivePairE7b2144bEa808cc9Test is Test {
     function _multi() internal returns (GnosisRangeVerifierMulti) {
         GnosisRangeVerifierMulti.Leg[] memory legs = new GnosisRangeVerifierMulti.Leg[](2);
         legs[0] = GnosisRangeVerifierMulti.Leg(zisk, programVK, rootC, recurserVK);
-        legs[1] = GnosisRangeVerifierMulti.Leg(airbender, AIRBENDER_JOINED, address(wrap).codehash, 0);
+        legs[1] = GnosisRangeVerifierMulti.Leg(airbender, joinedKey, address(wrap).codehash, 0);
         return new GnosisRangeVerifierMulti(GNOSIS, legs, 2, address(this), _le64(pv, 12), _b32(pv, 20), _b32(pv, 52));
     }
 
@@ -88,7 +90,7 @@ contract LivePairE7b2144bEa808cc9Test is Test {
     function test_wrapReportsTheJoinedKey() public {
         (bool ok, bytes memory ret) = address(wrap).call(abProof);
         assertTrue(ok);
-        assertEq(ret, abi.encode(keccak256(pv), AIRBENDER_JOINED));
+        assertEq(ret, abi.encode(keccak256(pv), joinedKey));
     }
 
     function test_livePairAccepted() public {
@@ -127,6 +129,6 @@ contract LivePairE7b2144bEa808cc9Test is Test {
         }
         bytes32 root = address(wrap).codehash;
         vm.expectRevert(AirbenderVerifierAdapter.PublicValuesMismatch.selector);
-        airbender.verify(AIRBENDER_JOINED, root, f, abProof);
+        airbender.verify(joinedKey, root, f, abProof);
     }
 }

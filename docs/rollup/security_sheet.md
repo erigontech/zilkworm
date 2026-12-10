@@ -49,13 +49,14 @@ Keys of the running guest program are pinned in the tracker config (`settlement_
 | ZisK rootC | Read by `zisk_keys.sh` from `<proving key>/zisk/vadcop_final/vadcop_final.verkey.bin` and cross-checked against the pinned `ZiskVerifier.sol` (skip with `--no-sol-check`) | Proving key |
 | ZisK recurserVK | `rollup/circuits/stage_guest_elf.sh <ELF>`, then `cargo-zisk setup --aggregation rollup/circuits/aggregations/gnosis.toml`; `zisk_keys.sh --aggregation-toml rollup/circuits/aggregations/gnosis.toml` runs it and reads the verkey | About 60 GB at peak, CPU |
 | ZisK pilfflonkVk | sha256 of `pilfflonk.vkey.json` in the SNARK key (`zisk_keys.sh --pilfflonk-vkey FILE`) | SNARK key |
-| Airbender joined key | `z6m_prover_airbender --guest-bin <dir>/z6m_guest.bin aggregated-key` with `FSV_DIR=<airbender tree>/tools/gkr_verifier/full_statement_verifiers` and `RUST_MIN_STACK=1073741824`; needs `z6m_guest.text` beside the `.bin`; patched build from `prover/prover_airbender/cargo_44g.sh`; CPU, about 1 minute | Airbender tree at 7c1e269 with the patch stack |
+| Airbender guest `.bin` sha256 | `rollup/scripts/airbender_guest.sh` (clean `make z6m_guest_airbender_rollup`, compared with `.airbender.guestBinSha256` of `docker/z6m/keys-e7b2144b.json`); CI job `airbender-guest-repro` in `.github/workflows/z6m-gnosis-image.yml` | Toolchain image `zilkworm-ci` |
+| Airbender joined key | `z6m_prover_airbender --guest-bin <dir>/z6m_guest.bin aggregated-key` with `FSV_DIR=<airbender tree>/tools/gkr_verifier/full_statement_verifiers` and `RUST_MIN_STACK=1073741824`; needs `z6m_guest.text` beside the `.bin`; patched build from `prover/prover_airbender/cargo_44g.sh`; CPU, about 1 minute, 7 GB; `airbender_guest.sh --joined-key <prover>` compares it with `.airbender.joinedProgramVK`; CI job `airbender-guest-repro` builds the prover with `cargo_44g.sh --no-default-features` and runs it | Airbender tree at 7c1e269 with the patch stack |
 | Airbender single range key (EEZ) | `auxInput` of any `prove-range` or `prove-range-dir` run with that guest program (`statement.json`), with `RECURSION_UNROLLED_LAYERS` 0 | GPU |
 | Airbender rootC | Code hash of the deployed wrap verifier (`cast codehash <GkrWhirVerifier address>`) | RPC |
 | Airbender aggregation ELF | `prover/prover_airbender/rebuild_aggregation_elf.sh`; reproduces both aggregation ELFs byte for byte (`two_of_two.md`) | Rust 1.99.1 |
 | On-chain readback | `leg(i)`, `legCount`, `threshold`, `poster`, `chainId` of the Multi; the tracker compares them with the pinned keys and shows the result on the Proofs page (Verify it yourself) | RPC |
 
-The CI `guest-repro` job covers the ZisK guest program only; no CI job derives the Airbender key (not stated in the repo).
+CI derives the ZisK guest ELF sha256 (`guest-repro`), the Airbender guest `.bin` sha256 and the Airbender joined key (`airbender-guest-repro`). The ZisK programVK, rootC, recurserVK and pilfflonkVk need the ZisK proving keys (GPU container, about 60 GB) and stay manual: `rollup/scripts/zisk_keys.sh --out keys.json --elf prover/guest_zisk/build-rollup/z6m_guest.elf --block-proof <block proof> --aggregation-toml rollup/circuits/aggregations/gnosis.toml`, then compare with `docker/z6m/keys-e7b2144b.json`.
 
 ## Current keys
 

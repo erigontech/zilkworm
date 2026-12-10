@@ -7,6 +7,8 @@ CMAKE_TOOLCHAIN := $(CURDIR)/cmake/riscv32im.cmake
 USE_HASH_KEY ?= ON
 # Rollup guest program: `make z6m_guest Z6M_ROLLUP=ON BUILD_DIR=$(CURDIR)/build-rollup`.
 Z6M_ROLLUP ?= OFF
+# Build job count; empty means unbounded.
+GUEST_JOBS ?=
 LINKER_SCRIPT := $(CURDIR)/link.x
 START_ASM := start.S
 
@@ -28,7 +30,7 @@ zilkworm:
 		-G "Unix Makefiles" \
 		-DAIRBENDER=ON \
 		-Wno-dev
-	cmake --build $(BUILD_DIR)/zilkworm -j --target install
+	cmake --build $(BUILD_DIR)/zilkworm -j $(GUEST_JOBS) --target install
 
 z6m_guest: zilkworm
 	cmake -B$(BUILD_DIR) -S. \
@@ -43,4 +45,4 @@ z6m_guest: zilkworm
 		-DBUILD_TESTING=ON \
 		-DTESTS_DIR=$(CURDIR)/../third_party/eest-fixtures/blockchain_tests \
 		-Wno-dev
-	cmake --build $(BUILD_DIR) -j --verbose
+	cmake --build $(BUILD_DIR) -j $(GUEST_JOBS) --verbose
