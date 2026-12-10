@@ -277,16 +277,14 @@ class Pages(unittest.TestCase):
         page = self.read("proofs_view.html")
         heads = re.search(r"const HEADS = (\[.*\]);", page).group(1)
         names = re.findall(r'\["([^"]+)"', heads)
-        self.assertEqual(names, ["Range", "Time", "ZisK", "Airbender", "Proofs ready", "Settled", "Settled in", "Transaction"])
+        self.assertEqual(names, ["Range", "Time", "Proofs", "Proofs ready", "Settled", "Settled in", "Transaction"])
         self.assertIn("r.proved_s", page)
-        cell = page[page.index("function legCell"):page.index("function settledCell")]
+        cell = page[page.index("function legState"):page.index("function settledCell")]
         self.assertNotIn("l.ms", cell)
         self.assertIn('"proved"', cell)
 
-    def test_proved_leg_is_a_tick_and_the_chart_toggle_says_what_it_shows(self):
+    def test_the_chart_toggle_says_what_it_shows(self):
         page = self.read("proofs_view.html")
-        self.assertIn('g("good", h("span", {class:"vh"}, "proved"))', page)
-        self.assertRegex(page, r"\.vh\{position:absolute;[^}]*clip:")
         for v in ("work", "ready"):
             self.assertRegex(page, r'data-v="%s" title="[^"]+"' % v)
         self.assertIn(">Ready after last block<", page)
@@ -296,7 +294,6 @@ class Pages(unittest.TestCase):
     def test_settled_chart_marks_open_and_empty_buckets(self):
         page = self.read("proofs_view.html")
         self.assertIn('c.ranges === 1 ? " range accepted" : " ranges accepted"', page)
-        self.assertIn(".g.io{vertical-align:", page)
         node = shutil.which("node")
         if not node:
             self.skipTest("node not installed")

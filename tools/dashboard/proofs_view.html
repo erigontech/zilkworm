@@ -107,7 +107,6 @@ figcaption .sub{font-size:12.5px;color:var(--ink2)}
 .legend span{display:inline-flex;align-items:center;gap:5px}
 .lk{width:14px;height:2px;border-radius:2px;flex:none}
 .lk.box{width:8px;height:10px;border-radius:2px 2px 0 0;box-sizing:border-box}
-.g.io{vertical-align:-3px}
 svg.plot{display:block;flex:none;width:100%;height:118px;overflow:visible;outline:none}
 svg.plot:focus-visible{box-shadow:0 0 0 2px var(--s1);border-radius:6px}
 svg text{font:11.5px system-ui,-apple-system,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums;fill:var(--ink2)}
@@ -209,8 +208,7 @@ details.pan .body>*{min-width:0}.ctab td:first-child{white-space:normal}
 .pct td{font-variant-numeric:tabular-nums}
 .seg.mini button{font-size:12px;padding:2px 8px}
 .seg.mini{margin-left:auto}
-.vh{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
-@media (max-width:640px){.hm{display:none}.tcard .lw{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}.tcard td.st .g{white-space:nowrap}.tcard th{white-space:normal}.tcard th,.tcard td{padding-left:6px;padding-right:6px;font-size:13px}.tcard>.tablewrap>table>tbody>tr>td{white-space:normal}.tcard .g{white-space:normal}.tcard>.tablewrap>table>tbody>tr>td:first-child:not([colspan]){white-space:nowrap}.tcard th:first-child,.tcard td:first-child{padding-left:10px}.detail{padding:10px 10px 14px}.detail td.pf,.detail td.pf .who{white-space:normal}.detail td.pf .g{display:inline}.detail td.pf .g svg{vertical-align:-2px;margin-right:5px}.facts .tx{white-space:normal;overflow-wrap:anywhere}}
+@media (max-width:640px){.hm{display:none}.tcard td.st .g,.tcard td.pr .g{white-space:nowrap}.tcard th{white-space:normal}.tcard th,.tcard td{padding-left:6px;padding-right:6px;font-size:13px}.tcard>.tablewrap>table>tbody>tr>td{white-space:normal}.tcard .g{white-space:normal}.tcard>.tablewrap>table>tbody>tr>td:first-child:not([colspan]){white-space:nowrap}.tcard th:first-child,.tcard td:first-child{padding-left:10px}.detail{padding:10px 10px 14px}.detail td.pf,.detail td.pf .who{white-space:normal}.detail td.pf .g{display:inline}.detail td.pf .g svg{vertical-align:-2px;margin-right:5px}.facts .tx{white-space:normal;overflow-wrap:anywhere}}
 </style>
 </head>
 <body>
@@ -702,14 +700,27 @@ function incidents(){
 }
 
 // ---------- ranges
-function legCell(l, prog){
-  if (!l) return h("td", null, dash());
-  if (l.state === "proved") return h("td", {title:l.ready_ms != null ? `ready ${secs(l.ready_ms)} after the last block` : null}, Object.assign(g("good", h("span", {class:"vh"}, "proved")), {className:"g io"}));
-  if (l.state === "failed") return h("td", {title:l.reason || ""}, g("critical", "failed"));
-  if (l.state === "none") return h("td", {title:l.reason || ""}, g("idle", l.reason || "not proved"));
-  const t = prog != null ? `${prog[0]} of ${prog[1]} blocks` : "proving";
-  return h("td", {title:t}, g("pending", h("span", {class:"lw"}, t)));
+// what each leg proves, for the Proofs hover
+const LEG_WHAT = {zisk:"block proofs folded, SNARK wrap (pairing based)", airbender:"two 5-block batch proofs joined in-proof, hash-based wrap (post-quantum safe)"};
+function legState(l, n, blocks){
+  if (!l) return "no record";
+  if (l.state === "proved") return l.ready_ms != null ? `proved, ready ${secs(l.ready_ms)} after the last block` : "proved";
+  if (l.state === "failed") return "failed" + (l.reason ? `: ${l.reason}` : "");
+  if (l.state === "none") return l.reason || "not proved";
+  return n != null ? `proving, ${n} of ${blocks} blocks` : "proving";
 }
+// both range proofs in one cell
+function proofsOf(r){
+  const p = r.progress || {}, ks = ["zisk", "airbender"], ls = ks.map(k => r[k] || {});
+  const title = ks.map(k => `${SYS[k][0]}: ${LEG_WHAT[k]}. ${legState(r[k], p[k], r.blocks)}.`).join("\n");
+  const done = ls.filter(l => l.state === "proved").length, bad = ks.filter((k, i) => ls[i].state === "failed");
+  if (bad.length) return {kind:"critical", text:bad.length === 2 ? "both failed" : `${SYS[bad[0]][0]} failed`, title};
+  if (done === 2) return {kind:"good", text:"2 of 2", title};
+  if (ls.some(l => l.state === "none")) return {kind:"idle", text:`${done} of 2`, title};
+  if (done) return {kind:"pending", text:"1 of 2", title};
+  return {kind:"pending", text:r.blocks ? `${Math.min(...ks.map(k => p[k] ?? 0))} of ${r.blocks} blocks` : "proving", title};
+}
+function proofsCell(r){ const x = proofsOf(r); return h("td", {class:"pr", title:x.title}, g(x.kind, x.text)); }
 function settledCell(r){
   const st = r.settlement;
   if (r.state === "settled") return h("td", null, g(st.legs >= st.threshold ? "good" : "critical", `${st.legs} of ${st.threshold}`, st.chain === "local" ? "local" : null));
@@ -732,11 +743,10 @@ function rangeRow(r, colspan, fixed){
     return h("tr", {class:"note live"}, h("td", {colspan}, range(r.first, r.last), ` · ${int(r.blocks)} block${r.blocks === 1 ? "" : "s"} at the head, not in a range yet` + (pv ? ` · ${int(pv)} already in a block proof` : ""))); }
   if (r.kind === "gap") return h("tr", {class:"note gap"}, h("td", null, range(r.first, r.last)), h("td", {colspan: colspan - 1}, `${int(r.blocks)} block${r.blocks === 1 ? "" : "s"} not proved` + (r.reason ? ` · ${r.reason}` : "")));
   const key = `${r.first}-${r.last}`, st = r.settlement || {}, live = r.state === "proving" || r.state === "settling";
-  const p = r.progress || {};
   const isOpen = fixed || open.has(key);
   const tr = h("tr", {class:(fixed ? "" : "rg") + (isOpen ? " open" : "") + (live ? " live" : ""), tabindex:fixed ? null : "0", "aria-expanded":fixed ? null : String(isOpen), "data-key":key},
     h("td", null, range(r.first, r.last)), timeCell(r.last_ts),
-    legCell(r.zisk, p.zisk != null ? [p.zisk, r.blocks] : null), legCell(r.airbender, p.airbender != null ? [p.airbender, r.blocks] : null),
+    proofsCell(r),
     h("td", {class:"r"}, r.proved_s != null ? dur(r.proved_s) : dash()),
     Object.assign(settledCell(r), {className:"st"}),
     h("td", {class:"r hm"}, r.settle_s != null ? dur(r.settle_s) : dash()),
@@ -747,7 +757,7 @@ function rangeRow(r, colspan, fixed){
   tr.onkeydown = e => { if (e.key === "Enter" || e.key === " "){ e.preventDefault(); toggle(); } };
   return tr;
 }
-const HEADS = [["Range"], ["Time", null, "UTC time of the range's last block"], ["ZisK", null, "ZisK range proof"], ["Airbender", null, "Airbender range proof"], ["Proofs ready", "r", "from the range's last block to both range proofs being ready"], ["Settled"], ["Settled in", "r hm", "from the range's last block to its settlement transaction"], ["Transaction", "hm"]];
+const HEADS = [["Range"], ["Time", null, "UTC time of the range's last block"], ["Proofs", null, "ZisK and Airbender range proofs; hover a cell for what each is"], ["Proofs ready", "r", "from the range's last block to both range proofs being ready"], ["Settled"], ["Settled in", "r hm", "from the range's last block to its settlement transaction"], ["Transaction", "hm"]];
 function tableOf(items, hit){
   const body = h("tbody");
   let lastLive = null;

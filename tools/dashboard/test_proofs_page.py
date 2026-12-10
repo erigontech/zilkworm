@@ -61,8 +61,45 @@ class SettleAndReady(unittest.TestCase):
         facts = src[src.index("function legFacts"):src.index("function detail")]
         self.assertIn("ready ${secs(l.ready_ms)} after the last block", facts)
         self.assertIn("TOTAL[k]", facts)
-        cell = src[src.index("function legCell"):src.index("function settledCell")]
+        cell = src[src.index("function legState"):src.index("function proofsOf")]
         self.assertIn("l.ready_ms", cell)
+
+
+def leg(state, **kw):
+    return dict(state=state, **kw)
+
+
+class ProofsColumn(unittest.TestCase):
+    PIECES = ["const SYS", "const LEG_WHAT", "function legState", "function proofsOf"]
+    PRELUDE = 'const secs = ms => (ms / 1000).toFixed(0) + " s";\n'
+    ZW = "ZisK: block proofs folded, SNARK wrap (pairing based). "
+    AW = "Airbender: two 5-block batch proofs joined in-proof, hash-based wrap (post-quantum safe). "
+
+    def of(self, *ranges):
+        return run_js(page(), self.PIECES, "%s.map(proofsOf)" % json.dumps(ranges), prelude=self.PRELUDE)
+
+    def test_cell_text(self):
+        both = dict(blocks=10, zisk=leg("proved", ready_ms=21000), airbender=leg("proved", ready_ms=25000))
+        one = dict(blocks=10, zisk=leg("proved"), airbender=leg("pending"), progress=dict(zisk=10, airbender=5))
+        early = dict(blocks=10, zisk=leg("pending"), airbender=leg("pending"), progress=dict(zisk=5, airbender=5))
+        failed = dict(blocks=10, zisk=leg("proved"), airbender=leg("failed", reason="join rejected"))
+        none = dict(blocks=10, zisk=leg("proved"), airbender=leg("none", reason="jumped"))
+        out = self.of(both, one, early, failed, none, dict(blocks=10, zisk=leg("failed"), airbender=leg("failed")))
+        self.assertEqual([(x["kind"], x["text"]) for x in out],
+                         [("good", "2 of 2"), ("pending", "1 of 2"), ("pending", "5 of 10 blocks"), ("critical", "Airbender failed"),
+                          ("idle", "1 of 2"), ("critical", "both failed")])
+
+    def test_hover_says_what_each_proof_is_and_its_state(self):
+        out = self.of(dict(blocks=10, zisk=leg("proved", ready_ms=21000), airbender=leg("pending"), progress=dict(airbender=5)),
+                      dict(blocks=10, zisk=leg("failed", reason="fold timeout"), airbender=leg("none")))
+        self.assertEqual(out[0]["title"], self.ZW + "proved, ready 21 s after the last block.\n" + self.AW + "proving, 5 of 10 blocks.")
+        self.assertEqual(out[1]["title"], self.ZW + "failed: fold timeout.\n" + self.AW + "not proved.")
+
+    def test_one_column_and_detail_kept(self):
+        src = page()
+        self.assertIn("proofsCell(r),", src)
+        self.assertNotIn("function legCell", src)
+        self.assertIn('legFacts("zisk", d.zisk, d), legFacts("airbender", d.airbender, d)', src)
 
 
 class TimeColumn(unittest.TestCase):
