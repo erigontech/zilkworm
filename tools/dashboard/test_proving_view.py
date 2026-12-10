@@ -273,6 +273,16 @@ class Pages(unittest.TestCase):
         self.assertNotRegex(page, r"\d+ failures?\b|\"failure\"\)")
         self.assertNotRegex(page, "—")
 
+    def test_ranges_table_is_like_for_like(self):
+        page = self.read("proofs_view.html")
+        heads = re.search(r"const HEADS = (\[.*\]);", page).group(1)
+        names = re.findall(r'\["([^"]+)"', heads)
+        self.assertEqual(names, ["Range", "ZisK", "Airbender", "Proofs ready", "Settled", "Settled in", "Transaction", "Block age"])
+        self.assertIn("r.proved_s", page)
+        cell = page[page.index("function legCell"):page.index("function settledCell")]
+        self.assertNotIn("l.ms", cell)
+        self.assertIn('"proved"', cell)
+
     def test_eez_page_explains_before_it_lists(self):
         page = self.read("eez_view.html")
         self.assertLess(page.index("What EEZ is"), page.index("How this prover plugs in"))
