@@ -87,6 +87,31 @@ class Tracker:
         return d, None
 
 
+class Gpus:
+    """The prove server's GPU list from <prover_url>/v1/health, polled every EVERY_S; empty when unreachable."""
+
+    EVERY_S = 15
+    KEYS = ("index", "model", "memMiB", "memUsedMiB", "temperatureC", "powerW", "utilizationPct")
+
+    def __init__(self, url, fetch=None, start=True):
+        import prom_metrics
+        self.url, self.fetch, self.items, self.t = url, fetch or prom_metrics.fetch_health, [], None
+        if start:
+            threading.Thread(target=self._run, daemon=True).start()
+
+    def poll(self):
+        try:
+            gs = self.fetch(self.url).get("gpus") or []
+            self.items, self.t = [{k: g.get(k) for k in self.KEYS} for g in gs if isinstance(g, dict)], time.time()
+        except Exception:
+            self.items = []
+
+    def _run(self):
+        while True:
+            self.poll()
+            time.sleep(self.EVERY_S)
+
+
 def metric_samples(d, head, now, tracker_age):
     """Prometheus samples (name, labels, value) from the tracker data; absent fields give no sample."""
     if not d:
@@ -209,8 +234,8 @@ def intq(v, lo, hi, default):
 
 
 class View:
-    def __init__(self, cfg, feed, tracker):
-        self.cfg, self.feed, self.tracker = cfg, feed, tracker
+    def __init__(self, cfg, feed, tracker, gpus=None):
+        self.cfg, self.feed, self.tracker, self.gpus = cfg, feed, tracker, gpus
         self.nav = [dict(href="/proofs", label="Proofs", icon=ICON)]
 
     def head(self):
@@ -244,10 +269,12 @@ class View:
             if qs.get("window") in WINDOWS:
                 q["window"] = qs["window"]
             out, err = self.tracker.ask("/api/ranges?" + urllib.parse.urlencode(q))
-            out = out or {}
+            out = dict(out or {})  # the tracker answer is shared
             if "loop" in out:
                 out["health"] = dict(health(out, head, out.get("now") or time.time()), rule=RULE)
             out.update(source=dict(ok=err is None, error=err), node_head=head)
+            if self.gpus and self.gpus.items:
+                out["gpus"] = self.gpus.items
         else:
             m = re.match(r"^/api/proofs/(range/\d{1,12}-\d{1,12}|block/\d{1,12})$", path)
             if not m:
@@ -261,4 +288,4 @@ class View:
 
 def view(cfg, feed, status):
     base = cfg.get("view_opts", {}).get("tracker", "http://127.0.0.1:8592")
-    return View(cfg, feed, Tracker(base))
+    return View(cfg, feed, Tracker(base), Gpus(cfg["prover_url"]) if cfg.get("prover_url") else None)

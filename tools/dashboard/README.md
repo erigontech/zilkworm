@@ -27,7 +27,7 @@ Python 3 stdlib only; the page loads nothing external. It binds to 127.0.0.1 by 
 
 ## Config
 
-JSON, see `config.example.json`. Flags override it (`--node-log`, `--log NAME=PATH`, `--container`, `--unit`, `--disk NAME=PATH`, `--network`, `--bind`, `--port`, `--allowed-host`).
+JSON, see `config.example.json`. Flags override it (`--node-log`, `--log NAME=PATH`, `--container`, `--unit`, `--disk NAME=PATH`, `--network`, `--bind`, `--port`, `--allowed-host`, `--prover-url`, `--loop-status-file`).
 
 | key | meaning |
 |---|---|
@@ -37,6 +37,8 @@ JSON, see `config.example.json`. Flags override it (`--node-log`, `--log NAME=PA
 | `allowed_hosts` | extra `Host` header values accepted (name or IP); `127.0.0.1`, `localhost`, `[::1]` and `bind` always are, others get 403 (DNS-rebinding guard). Set it when serving on a LAN address |
 | `logs` | name to path, extra sources for the Logs tab |
 | `node_container` | docker container running the node; adds its status and image to the header |
+| `prover_url` | optional: prove server base URL; `/metrics` gets its GPU series from `<prover_url>/v1/health`, and the Proofs page's Cost panel lists each GPU's memory, temperature and power |
+| `loop_status_file` | optional: the loop's `status.json`; its counters (jumps, reorgs, failed and abandoned settlements) go to `/metrics` |
 | `build_tag_file` | optional: file holding the running build tag (written at each swap); shown under the logo with time since the swap |
 | `containers` | docker containers listed as services |
 | `units` | systemd user units listed as services |

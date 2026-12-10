@@ -560,7 +560,7 @@ function costPanel(){
   const hwl = hw ? [hw.gpu_count ? `${hw.gpu_count} × ${[...new Set(hw.gpus)].join(", ")}` + (hw.gpu_mem_mib ? ` (${gib(hw.gpu_mem_mib)} each)` : "") : "no GPU",
     hw.cpu_model ? `${hw.cpu_model}, ${hw.cpu_cores} cores` : null, hw.mem_gib ? `${fmt(hw.mem_gib, 0)} GiB RAM` : null].filter(Boolean).join(" · ") : "not reported";
   const dep = ((D.contracts_24h || {}).items || []).map(x => x.deploy_gas).filter(x => x != null), nd = (D.contracts_24h || {}).count || 0;
-  host.append(dl([["Prover host", hwl],
+  host.append(dl([["Prover host", hwl], gpuNow(D.gpus),
     ["GPU seconds per range", `ZisK ${per(gp.zisk, "range_s")} · Airbender ${per(gp.airbender, "range_s")} (median, sum of stages)`],
     ["GPU seconds per Mgas", `ZisK ${per(gp.zisk, "per_mgas")} · Airbender ${per(gp.airbender, "per_mgas")} (median per range)`],
     ["Settle gas per range", c.gas_per_range ? `${int(c.gas_per_range)} (median)` : "–"],
@@ -570,6 +570,13 @@ function costPanel(){
     money ? ["Settle cost per day", `${fmt(c.eth_per_day, 3)} ETH` + (c.usd_per_day != null ? ` · ${fmt(c.usd_per_day, 0)} USD` : "")] : null,
     ["Contract deploys, last 24 h", nd ? `${int(nd)} deploy${nd === 1 ? "" : "s"}` + (dep.length ? `, ${int(dep.reduce((a, b) => a + b, 0))} gas` + (dep.length < nd ? ` (${dep.length} recorded)` : "") : ", deploy gas not recorded") : "none"]]),
     ...(money ? [] : [h("p", null, "No gas price is configured, so no money cost is shown.")]));
+}
+// live card state from the prove server, when configured
+function gpuNow(gs){
+  if (!Array.isArray(gs) || !gs.length) return null;
+  const one = x => [x.memUsedMiB != null && x.memMiB ? `${fmt(x.memUsedMiB/1024, 0)} of ${gib(x.memMiB)}` : null,
+    x.temperatureC != null ? `${fmt(x.temperatureC, 0)} °C` : null, x.powerW != null ? `${fmt(x.powerW, 0)} W` : null].filter(Boolean).join(", ");
+  return ["GPUs now", gs.map(x => `GPU ${x.index}: ${one(x) || "no readings"}`).join(" · ")];
 }
 function proofSystems(){
   const ps = D.proof_systems, host = clear($("psysBody"));

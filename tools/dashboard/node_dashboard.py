@@ -804,6 +804,8 @@ def load_config(a):
         disks={**(c.get("disks") or {"System": "/"}), **pairs(a.disk, "--disk")},
         build_tag_file=c.get("build_tag_file"),
         box_health_url=c.get("box_health_url"),
+        prover_url=a.prover_url or c.get("prover_url"),
+        loop_status_file=a.loop_status_file or c.get("loop_status_file"),
         views=[os.path.expanduser(v) for v in (c.get("views") or []) + a.view],
         view_opts={**(c.get("view_opts") or {}), **pairs(a.view_opt, "--view-opt")},
         node_pid_file=a.node_pid_file or c.get("node_pid_file"),
@@ -820,10 +822,12 @@ def load_config(a):
     cfg["node_log"] = ex(cfg["node_log"])
     cfg["logs"] = {str(k): ex(str(v)) for k, v in cfg["logs"].items() if k != "node"}
     cfg["disks"] = {str(k): ex(str(v)) for k, v in cfg["disks"].items()}
+    if cfg["loop_status_file"]:
+        cfg["loop_status_file"] = ex(cfg["loop_status_file"])
     return cfg
 
 
-def main():
+def parser():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--config", help="JSON config file (see config.example.json)")
     ap.add_argument("--node-log", help="zilkworm-node log file")
@@ -834,6 +838,8 @@ def main():
     ap.add_argument("--unit", action="append", default=[], help="systemd user unit to list")
     ap.add_argument("--disk", action="append", default=[], metavar="NAME=PATH", help="path whose disk usage to show")
     ap.add_argument("--allowed-host", action="append", default=[], help="extra Host header value to accept (web)")
+    ap.add_argument("--prover-url", help="prove server base URL; GPU series in /metrics and the Proofs page")
+    ap.add_argument("--loop-status-file", help="the loop's status.json; loop counters in /metrics")
     ap.add_argument("--network", help="label shown in the header (default mainnet)")
     ap.add_argument("--bind", help="web bind address (default 127.0.0.1)")
     ap.add_argument("--port", type=int, help="web port (default 8590)")
@@ -842,7 +848,11 @@ def main():
     ap.add_argument("--web", action="store_true", help="serve the web page instead of the terminal view")
     ap.add_argument("--once", action="store_true", help="print one JSON snapshot and exit")
     ap.add_argument("--every", type=float, default=2.0, help="refresh interval in seconds")
-    a = ap.parse_args()
+    return ap
+
+
+def main():
+    a = parser().parse_args()
     cfg = load_config(a)
     feed, status = Feed(cfg["node_log"]), Status(cfg, usage=not a.once)
     feed.poll()
