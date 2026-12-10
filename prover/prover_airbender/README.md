@@ -79,13 +79,13 @@ CUDAARCHS="80;89;90;120" ./cargo_44g.sh
 
 ### Patches and the 44 GiB memory preset
 
-Airbender sizes its GPU arena from offline presets and picks the largest that fits the free memory; 7c1e269 ships 21 and 30 GiB only. `patches/airbender_preset_44g.patch` adds a 44 GiB preset (every circuit keeps its GKR layers and witness cosets resident), generated with Airbender's `gpu_memory_sweep` on an RTX PRO 5000 (48.9 GB). Cards with less free memory fall back to 30 GiB; the verification key is unchanged.
+Airbender sizes its GPU arena from offline presets and picks the largest that fits the free memory; 1132405b ships 21 and 30 GiB only. `patches/airbender_preset_44g.patch` adds a 44 GiB preset (every circuit keeps its GKR layers and witness cosets resident), generated with Airbender's `gpu_memory_sweep` on an RTX PRO 5000 (48.9 GB). Cards with less free memory fall back to 30 GiB; the verification key is unchanged.
 
 ```bash
 CUDAARCHS=120 ./cargo_44g.sh     # same cargo args as above; fetches matter-labs/zksync-airbender at the pinned rev
 ```
 
-`cargo_44g.sh` also applies `patches/airbender_worker_stack.patch`: 7c1e269 gives its x86_64 simulator thread a fixed 8 MiB stack, which overflows on our guest programs (`RUST_MIN_STACK` does not reach it); the patch raises it to 256 MiB. `patches/airbender_no_word_fusion.patch` turns off the JIT's fusion of runs of word loads and stores: the guest programs jump into such runs (evmone's keccak.c, memset), and 7c1e269 has no `RISCV_MERGE_WINDOW` switch, so an unpatched build fails in the replayer ("expected zero timestamp for non-determinism record"). The 44 GiB patch is regenerated for 7c1e269 with the policies measured at the previous pin (bd0d5153); the table below is from that pin.
+`cargo_44g.sh` also applies `patches/airbender_worker_stack.patch`: 1132405b gives its x86_64 simulator thread a fixed 8 MiB stack, which overflows on our guest programs (`RUST_MIN_STACK` does not reach it); the patch raises it to 256 MiB. `patches/airbender_no_word_fusion.patch` turns off the JIT's fusion of runs of word loads and stores: the guest programs jump into such runs (evmone's keccak.c, memset), and 1132405b has no `RISCV_MERGE_WINDOW` switch, so an unpatched build fails in the replayer ("expected zero timestamp for non-determinism record"). The 44 GiB patch is regenerated for 1132405b with the policies measured at the previous pin (bd0d5153); the table below is from that pin.
 
 | RTX PRO 5000, 215 Gnosis blocks, resident prover | 30 GiB | 44 GiB |
 |---|---|---|
@@ -286,6 +286,6 @@ prover/prover_airbender/
     vk.rs            — vk.bin (EVKEY001 v2) and proof verification
     public_output.rs — the block hash an input's proof must commit
     service.rs       — continuous proving service with a persistent prover
-  Cargo.toml         : zksync-airbender v3 (matter-labs/zksync-airbender at 7c1e269, PR #609 head) from git
+  Cargo.toml         : zksync-airbender v3 (matter-labs/zksync-airbender at 1132405b, the squash merge of PR #609) from git
   rust-toolchain.toml — nightly-2026-08-09
 ```

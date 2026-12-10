@@ -18,8 +18,8 @@ ARG ZISK_BUNDLE=bake
 ARG CUDA_IMAGE_TAG=13.1.0
 ARG ZISK_VERSION=1.4.0-alpha
 ARG ZISK_GUEST_SHA256=e7b2144bfbe1a06bdd29a8b101e5132ae0f08ad1739bede9031742c9edc5bb19
-# matter-labs/zksync-airbender 7c1e2691 (prover/prover_airbender/Cargo.toml)
-ARG AIRBENDER_REV=7c1e2691e05d7ee6ee71d221a9b9f4494c7e56af
+# matter-labs/zksync-airbender 1132405b (prover/prover_airbender/Cargo.toml)
+ARG AIRBENDER_REV=1132405b5db980a30dca0bbbeb79d3c365b1d835
 
 # ═══ The pinned rollup guest program, from the named build context `guest` ═══
 # Without `--build-context guest=DIR` this stage runs and stops the build with the reason.

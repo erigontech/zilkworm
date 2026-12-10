@@ -239,7 +239,7 @@ With `--airbender-batch-blocks 5` the Airbender leg proves blocks N+1..N+5 while
 | Single range `programVK` (guest b7afee01, replaced) | `0x46414bf7c4765cdcd58ab161d1dd2c50c6cf95b25f29f1f75bf774b63a41d05a` |
 | Aggregation ELF sha256, pessimistic | `4aa0057e3dc71bd3d9910b970e75315462b3205aaaa03b8d2a8e5a9ecb8053cd` |
 | Aggregation ELF sha256, Ethproofs | `27b13075ae40f3006b3661dc7a8d50b020972df2af0fc58c29255d3e26cf040f` |
-| Rebuild from source | `prover/prover_airbender/rebuild_aggregation_elf.sh`: rev 7c1e2691, the patch stack, `dump_bin.sh --variant caches` on Rust 1.99.1; reproduces both ELFs byte for byte, no host paths inside |
+| Rebuild from source | `prover/prover_airbender/rebuild_aggregation_elf.sh`: rev 1132405b, the patch stack, `dump_bin.sh --variant caches` on Rust 1.99.1; reproduces both ELFs byte for byte, no host paths inside |
 
 Measured on card 1 over blocks 49702701..49702730 (three ranges, one resident), seconds.
 
