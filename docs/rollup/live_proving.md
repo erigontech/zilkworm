@@ -260,10 +260,6 @@ The same loop proves every range with Airbender as well and settles it through `
 
 `--range-size` may be up to `--airbender-max-blocks` (20). On Sepolia the loop settles in test mode (`--mode test --settle-chain sepolia`, `live_loop.md`), deploying a Multi per anchor; `submit_range_multi.sh` posts one chosen range by hand (`two_of_two.md`).
 
-### Retired: Airbender block proofs on the range card
-
-The per-block Airbender feed (`airbender_block_feed.py`) and the shared resident no longer run; card 1 proves Airbender range proofs only.
-
 ## 12. Stop everything and confirm the cards are free
 
 ```

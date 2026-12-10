@@ -137,7 +137,6 @@ Every 60 s with no job running: job dirs, proof entries and ranges more than 64 
 | Store | Rule | Where |
 |---|---|---|
 | `live/airbender_events.jsonl` | Replaced by its last 20 MB once past 50 MB, like `events.jsonl` | `z6m_live.py` |
-| Block feed state | The feed state keeps 2000 job ids | `airbender_block_feed.py` |
 | Settlement journal `live/settle_journal.json` | One record, overwritten | `settle_signer.py` |
 | Tracker proof copies (`gnoproofs`) | Files older than `retain_proof_files_days` (7) are deleted; block, proof, job time and closed incident rows older than `retain_detail_days` (30); aggregate, settlement and segment rows stay | `gnoproofs/indexer.py` |
 | Prove server job store | `proving_api.md`, "The job store is bounded" | `z6m_prove_server` |

@@ -452,8 +452,6 @@ With `--airbender-shared` (needs `--airbender-guest`, `--airbender-vk` and `--ai
 | Health | The prover adds `sharedResident` and `blockPolicy` (`newestFirst`, `maxLagBlocks`, `maxAgeS`) |
 | Build | `prove-shared-dir` needs the pipeline patched by `cargo_44g.sh`; a plain build refuses to start it |
 
-`rollup/live/airbender_block_feed.py` posts each new witness of the node's dump as a `/v1/block?prover=airbender` job and writes `airbender_events.jsonl` (`proof`, `skipped`, `failed`) for the tracker.
-
 ## The server takes the backend's flags
 
 ```

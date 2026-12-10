@@ -193,7 +193,7 @@ jobs:
 
       - name: Live loop and settlement
         working-directory: rollup/live
-        run: python3 -m unittest -v test_z6m_live test_settlement test_airbender_leg test_airbender_block_feed
+        run: python3 -m unittest -v test_z6m_live test_settlement test_airbender_leg
 
       - name: Ops scripts
         working-directory: rollup/ops
