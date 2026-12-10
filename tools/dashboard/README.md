@@ -29,11 +29,12 @@ Python 3 stdlib only; the page loads nothing external. It binds to 127.0.0.1 by 
 
 ## Config
 
-JSON, see `config.example.json`. Flags override it (`--node-log`, `--log NAME=PATH`, `--container`, `--unit`, `--disk NAME=PATH`, `--network`, `--bind`, `--port`, `--allowed-host`, `--prover-url`, `--loop-status-file`).
+JSON, see `config.example.json`. Flags override it (`--node-log`, `--log NAME=PATH`, `--container`, `--unit`, `--disk NAME=PATH`, `--network`, `--bind`, `--port`, `--allowed-host`, `--prover-url`, `--loop-status-file`, `--block-times`).
 
 | key | meaning |
 |---|---|
 | `node_log` | node log file (required) |
+| `block_times` | optional: JSONL of `{"block", "unix_ms"}` per block, e.g. the node's witness `index.jsonl` (`--block-times PATH`); gives node log lines their UTC time |
 | `network` | label in the header, default `mainnet` |
 | `bind`, `port` | web address, default `127.0.0.1:8590` |
 | `allowed_hosts` | extra `Host` header values accepted (name or IP); `127.0.0.1`, `localhost`, `[::1]` and `bind` always are, others get 403 (DNS-rebinding guard). Set it when serving on a LAN address |

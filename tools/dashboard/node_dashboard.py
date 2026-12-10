@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Read-only dashboard for a zilkworm-node: terminal view or a local web page. See README.md."""
-import argparse, calendar, collections, importlib.util, json, math, os, re, shutil, subprocess, sys, threading, time, urllib.request
+import argparse, calendar, collections, datetime, importlib.util, json, math, os, re, shutil, subprocess, sys, threading, time, urllib.request
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlparse
 
@@ -648,14 +648,148 @@ def _utc(mon, day, hms, now=None):
 _MON = {m: i + 1 for i, m in enumerate("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split())}
 
 
+ISO_LEAD = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z?)\s*")
+TS_FIELD = re.compile(r'"ts"\s*:\s*"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)?)"')
+STAGE_LABEL = {"block": "block proof", "airbender": "Airbender", "settle": "settlement"}
+EV_ERROR = {"failed", "error"}
+EV_WARN = {"retry", "skipped", "skip", "stopped", "timeout"}
+
+
+def _iso_hms(s):
+    """ISO 8601 stamp as UTC HH:MM:SS; no offset means UTC."""
+    try:
+        d = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if d.tzinfo:
+        d = d.astimezone(datetime.timezone.utc)
+    return d.strftime("%H:%M:%S")
+
+
+def _event(d):
+    stage, st = str(d.get("stage") or "event"), str(d.get("status") or "")
+    f = []
+    if d.get("from") is not None and d.get("to") is not None:
+        f.append(f"{d['from']}–{d['to']}")
+    elif isinstance(d.get("range"), str):
+        f.append(d["range"].replace("-", "–"))
+    elif d.get("block") is not None:
+        f.append(f"block {d['block']}")
+    if num(d.get("blocks")) is not None:
+        f.append(f"{d['blocks']} blocks")
+    if num(d.get("txs")) is not None:
+        f.append(f"{d['txs']} txs")
+    if num(d.get("gasUsed")) is not None and num(d.get("settleGas")) is None:
+        f.append(f"{d['gasUsed'] / 1e6:.1f} Mgas")
+    steps = num(d.get("steps")) if num(d.get("steps")) is not None else num(d.get("stepsTotal"))
+    if steps is not None:
+        f.append(f"{steps / 1e6:.1f}M steps")
+    ms = num(d.get("durationMs")) if num(d.get("durationMs")) is not None else num(d.get("proveMs"))
+    if ms is not None:
+        f.append(f"{ms / 1000:.1f} s")
+    if d.get("prover") and str(d["prover"]).lower() != stage.lower():
+        f.append(f"prover {d['prover']}")
+    if d.get("gpu") is not None and not isinstance(d.get("gpu"), (dict, list)):
+        f.append(f"GPU {d['gpu']}")
+    if num(d.get("settleGas")) is not None:
+        f.append(f"settle gas {d['settleGas']:,}")
+    legs = d.get("legs")
+    k = len(legs) if isinstance(legs, list) else num(legs)
+    if k is not None:
+        f.append(f"legs {k} of {d['threshold']}" if d.get("threshold") is not None else f"legs {k}")
+    if d.get("chain"):
+        f.append(str(d["chain"]))
+    h = d.get("txHash")
+    if isinstance(h, str) and h:
+        f.append(h[:6] + "…" + h[-4:] if len(h) > 12 else h)
+    for key in ("reason", "error"):
+        if d.get(key):
+            f.append(str(d[key]))
+    lv = "error" if st.lower() in EV_ERROR else "warn" if st.lower() in EV_WARN else "info"
+    return lv, " · ".join([f"{STAGE_LABEL.get(stage, stage)} {st}".strip()] + f)
+
+
 def _other_line(l):
+    """(t, lvl, msg, full) of a non-node log line; full is None unless msg is shortened."""
     m = re.match(r"^\[(\w+)\]\s*\[(\d+)-(\d+)\|([\d:.]+)\]\s*(.*)$", l)  # [INFO] [11-30|20:14:14.728] msg
     if m:
-        return _utc(int(m.group(2)), int(m.group(3)), m.group(4)[:8]), LVL.get(m.group(1).upper(), "info"), m.group(5)
+        return _utc(int(m.group(2)), int(m.group(3)), m.group(4)[:8]), LVL.get(m.group(1).upper(), "info"), m.group(5), None
     m = re.match(r"^(\w{3}) +(\d+) ([\d:]{8})\.\d+\s+(\w+)\s+(.*)$", l)  # Nov 30 20:20:41.000 INFO  msg
     if m and m.group(1) in _MON:
-        return _utc(_MON[m.group(1)], int(m.group(2)), m.group(3)), LVL.get(m.group(4).upper(), "info"), m.group(5)
-    return "", ("error" if ERRWORD.search(l) else "info"), l
+        return _utc(_MON[m.group(1)], int(m.group(2)), m.group(3)), LVL.get(m.group(4).upper(), "info"), m.group(5), None
+    if l.startswith("{"):
+        try:
+            d = json.loads(l)
+        except ValueError:
+            d = None
+        if isinstance(d, dict) and isinstance(d.get("ts"), str) and _iso_hms(d["ts"]):
+            lv, msg = _event(d)
+            return _iso_hms(d["ts"]), lv, msg, l[:4000]
+    m = ISO_LEAD.match(l)
+    if m and _iso_hms(m.group(1)):
+        body = l[m.end():]
+        return _iso_hms(m.group(1)), ("error" if ERRWORD.search(body) else "info"), body, None
+    return "", ("error" if ERRWORD.search(l) else "info"), l, None
+
+
+def _other_time(l):
+    """Cheap time of a non-node line, same rules as _other_line."""
+    if l.startswith("{"):
+        m = TS_FIELD.search(l)
+        return _iso_hms(m.group(1)) if m else ""
+    m = ISO_LEAD.match(l)
+    if m:
+        return _iso_hms(m.group(1))
+    if l[:1] == "[" or l[:3] in _MON:
+        return _other_line(l)[0]
+    return ""
+
+
+BLOCK_REF = re.compile(r'"block"\s*:\s*(\d+)|\bhead (\d+)|cl-catchup: at (\d+)|\bBlock (\d+)')
+BT_SPAN = 1 << 20
+BT_KEEP = 12000
+_bt = {"key": None, "off": 0, "map": {}}
+_bt_lock = threading.Lock()
+
+
+def block_times(path):
+    """Block number to UTC HH:MM:SS from a {"block", "unix_ms"} JSONL file; {} when unreadable."""
+    if not path:
+        return {}
+    try:
+        st = os.stat(path)
+    except OSError:
+        return {}
+    with _bt_lock:
+        key = _bt["key"]
+        if key and key[:2] == (path, st.st_ino) and key[2] == st.st_size:
+            return _bt["map"]
+        grow = bool(key) and key[:2] == (path, st.st_ino) and st.st_size > key[2]
+        start = _bt["off"] if grow else max(0, st.st_size - BT_SPAN)
+        try:
+            with open(path, "rb") as f:
+                f.seek(start)
+                data = f.read(st.st_size - start)
+        except OSError:
+            return {}
+        cut = data.rfind(b"\n") + 1
+        lines = data[:cut].split(b"\n")
+        if start and not grow:
+            lines = lines[1:]
+        mp = dict(_bt["map"]) if grow else {}
+        for b in lines:
+            mb, mt = re.search(rb'"block"\s*:\s*(\d+)', b), re.search(rb'"unix_ms"\s*:\s*(\d+)', b)
+            if mb and mt:
+                mp[int(mb.group(1))] = time.strftime("%H:%M:%S", time.gmtime(int(mt.group(1)) / 1000))
+        if len(mp) > BT_KEEP:
+            mp = dict(sorted(mp.items())[-BT_KEEP:])
+        _bt.update(key=(path, st.st_ino, start + cut), off=start + cut, map=mp)
+        return mp
+
+
+def _node_time(l, bt):
+    m = BLOCK_REF.search(l, 0, 300)
+    return bt.get(int(next(g for g in m.groups() if g)), "") if m else ""
 
 
 def log_sources(cfg):
@@ -682,19 +816,35 @@ def log_tail(cfg, src, n=300, level="info", text=""):
         raw = raw[1:]
     keep = {"all": {"debug", "info", "warn", "error"}, "info": {"info", "warn", "error"}, "warn": {"warn", "error"}}.get(level, {"info", "warn", "error"})
     ql = text.lower()
-    out = []
-    for b in reversed(raw):
-        l = ANSI.sub("", b.decode(errors="replace")).rstrip()
-        if not l.strip():
-            continue
-        if src == "node":
-            t, (lv, msg) = "", _node_line(l)
+    lines = [l for l in (ANSI.sub("", b.decode(errors="replace")).rstrip() for b in raw) if l.strip()]
+    if src == "node":
+        bt = block_times(cfg.get("block_times"))
+        ts = [_node_time(l, bt) for l in lines]
+    else:
+        ts = [_other_time(l) for l in lines]
+    # untimed lines inherit a neighbour's time
+    last = ""
+    for i, t in enumerate(ts):
+        if t:
+            last = t
         else:
-            t, lv, msg = _other_line(l)
+            ts[i] = last
+    first = next((t for t in ts if t), "")
+    for i, t in enumerate(ts):
+        if t:
+            break
+        ts[i] = first
+    out = []
+    for i in range(len(lines) - 1, -1, -1):
+        l = lines[i]
+        if src == "node":
+            (lv, msg), full = _node_line(l), None
+        else:
+            _, lv, msg, full = _other_line(l)
         msg = re.sub(r"\s{2,}", "  ", msg)
         if lv not in keep or (ql and ql not in msg.lower()):
             continue
-        out.append(dict(t=t, lvl=lv, msg=msg[:400], full=msg[:4000] if len(msg) > 400 else None))
+        out.append(dict(t=ts[i], lvl=lv, msg=msg[:400], full=full or (msg[:4000] if len(msg) > 400 else None)))
         if len(out) >= n:
             break
     out.reverse()
@@ -896,6 +1046,7 @@ def load_config(a):
         views=[os.path.expanduser(v) for v in (c.get("views") or []) + a.view],
         view_opts={**(c.get("view_opts") or {}), **pairs(a.view_opt, "--view-opt")},
         node_pid_file=a.node_pid_file or c.get("node_pid_file"),
+        block_times=a.block_times or c.get("block_times"),
     )
     cfg["allowed_hosts"] = {host_of(h) for h in ["127.0.0.1", "localhost", "[::1]", cfg["bind"]] + list(c.get("allowed_hosts") or []) + a.allowed_host}
     nc = a.node_container or c.get("node_container")
@@ -909,8 +1060,9 @@ def load_config(a):
     cfg["node_log"] = ex(cfg["node_log"])
     cfg["logs"] = {LOG_ALIASES.get(str(k), str(k)): ex(str(v)) for k, v in cfg["logs"].items() if k != "node"}
     cfg["disks"] = {str(k): ex(str(v)) for k, v in cfg["disks"].items()}
-    if cfg["loop_status_file"]:
-        cfg["loop_status_file"] = ex(cfg["loop_status_file"])
+    for k in ("loop_status_file", "block_times"):
+        if cfg[k]:
+            cfg[k] = ex(cfg[k])
     return cfg
 
 
@@ -919,6 +1071,7 @@ def parser():
     ap.add_argument("--config", help="JSON config file (see config.example.json)")
     ap.add_argument("--node-log", help="zilkworm-node log file")
     ap.add_argument("--log", action="append", default=[], metavar="NAME=PATH", help="extra log source for the Logs tab")
+    ap.add_argument("--block-times", metavar="PATH", help="JSONL of {block, unix_ms} per block (the witness index); times the node log lines")
     ap.add_argument("--node-container", help="docker container running the node")
     ap.add_argument("--node-pid-file", help="pid file of a node run as a plain process (CPU and memory when there is no container)")
     ap.add_argument("--container", action="append", default=[], help="docker container to list as a service")
