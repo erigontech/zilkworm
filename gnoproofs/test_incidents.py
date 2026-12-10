@@ -234,6 +234,39 @@ class Resolve(unittest.TestCase):
             resolve.resolve(self.db, 1, " ", NOW)
 
 
+class MissedRetiredAndStatic(unittest.TestCase):
+    def setUp(self):
+        self.db, self.ix = mkdb(), Fake()
+        self.db.execute("ALTER TABLE proof ADD COLUMN run TEXT DEFAULT ''")
+        for n in range(1, 21):
+            block(self.db, n, H("%x" % (n % 16)), H("0"))
+        for n in (1, 2, 4, 5):
+            self.db.execute("INSERT INTO proof(prover_id,block_number,claimed_hash,run,publics_check) VALUES(?,?,?,?,'match')",
+                            ("old", n, H("%x" % n), "R"))
+
+    def run_pass(self, cfg, static=False):
+        self.ix.cfg = cfg
+        self.ix.sources = [{"prover": "old", "run": "R", "static": static}]
+        self.ix.provers = ["old"]
+        self.ix.segments(self.db)
+        self.ix.missed(self.db, NOW)
+        return [tuple(r) for r in self.db.execute("SELECT block_from, block_to, status FROM incident ORDER BY id")]
+
+    def test_live_prover_gap_grows_to_the_head(self):
+        self.assertEqual(self.run_pass({}), [(3, 3, "open"), (6, 20, "open")])
+
+    def test_retired_prover_gets_none_and_open_ones_close_with_a_note(self):
+        self.run_pass({})
+        self.assertEqual(self.run_pass({"retired_provers": ["old"]}), [(3, 3, "resolved"), (6, 20, "resolved")])
+        self.assertIn("retired", self.db.execute("SELECT detail FROM incident").fetchone()[0])
+        self.assertEqual(self.db.execute("SELECT last_block FROM segment").fetchone()[0], 5)
+        self.run_pass({"retired_provers": ["old"]})
+        self.assertEqual(self.db.execute("SELECT count(*) FROM incident WHERE status='open'").fetchone()[0], 0)
+
+    def test_static_source_ends_at_its_last_proof(self):
+        self.assertEqual(self.run_pass({}, static=True), [(3, 3, "open")])
+
+
 if __name__ == "__main__":
     unittest.main()
 

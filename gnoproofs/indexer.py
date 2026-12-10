@@ -895,14 +895,19 @@ class Indexer:
                 self.cur_set(db, name, last)
                 db.commit()
 
-    # proving segments: static feeds end at their last proof
+    def retired(self):
+        return set((getattr(self, "cfg", None) or {}).get("retired_provers") or [])
+
+    # proving segments: static feeds and retired provers end at their last proof
     def segments(self, db):
+        gone = self.retired()
         for s in {(x["prover"], x.get("run", "")): x for x in self.sources}.values():
             pr, run = s["prover"], s.get("run", "")
             lo, hi = db.execute("SELECT min(block_number), max(block_number) FROM proof WHERE prover_id=? AND run=?",
                                 (pr, run)).fetchone()
             if lo is not None:
-                db.execute("INSERT OR REPLACE INTO segment VALUES(?,?,?,?)", (pr, run, lo, hi if s.get("static") else None))
+                db.execute("INSERT OR REPLACE INTO segment VALUES(?,?,?,?)",
+                           (pr, run, lo, hi if s.get("static") or pr in gone else None))
 
     # public values against the canonical block source
     def check(self, db, now):
@@ -1060,8 +1065,14 @@ class Indexer:
 
     # missed blocks per prover: no proof GRACE_S after the block timestamp
     def missed(self, db, now):
-        keys = set()
+        keys, gone = set(), self.retired()
+        if gone:
+            db.execute(f"""UPDATE incident SET status='resolved', resolved_at=?, detail=detail || ? WHERE type='missed_blocks'
+                AND status='open' AND prover_id IN ({",".join("?" * len(gone))})""",
+                       (now, " (closed: the prover is retired, its blocks are not tracked)", *gone))
         for pr in self.provers:
+            if pr in gone:
+                continue
             if db.execute("SELECT count(*) FROM proof WHERE prover_id=?", (pr,)).fetchone()[0] == 0:
                 continue
             rows = db.execute("""SELECT b.number FROM block b WHERE b.timestamp<? AND EXISTS (SELECT 1 FROM segment g
