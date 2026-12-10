@@ -1,5 +1,5 @@
 """Proofs view for node_dashboard.py (--view): one page over the gno-proofs tracker's range lines, and the tracker metrics."""
-import calendar, collections, json, os, re, threading, time, urllib.error, urllib.parse, urllib.request
+import calendar, collections, json, math, os, re, threading, time, urllib.error, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ICON = "M8 1.8l5 2v4c0 3-2.2 5.2-5 6.4C5.2 13 3 10.8 3 7.8v-4zM5.8 8l1.6 1.6 3-3.2"
@@ -275,6 +275,18 @@ class View:
             out.update(source=dict(ok=err is None, error=err), node_head=head)
             if self.gpus and self.gpus.items:
                 out["gpus"] = self.gpus.items
+        elif path == "/api/proofs/contracts":
+            q = dict(limit=intq(qs.get("limit"), 1, 200, 50))
+            if qs.get("before"):
+                try:
+                    b = float(qs["before"])
+                    if math.isfinite(b):
+                        q["before"] = repr(b)
+                except ValueError:
+                    pass
+            out, err = self.tracker.ask("/api/contracts?" + urllib.parse.urlencode(q), ttl=30)
+            out = dict(out or dict(items=[], next_before=None))
+            out["source"] = dict(ok=err is None, error=err)
         else:
             m = re.match(r"^/api/proofs/(range/\d{1,12}-\d{1,12}|block/\d{1,12})$", path)
             if not m:

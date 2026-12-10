@@ -200,6 +200,7 @@ details.pan dt{color:var(--ink2)}
 details.pan dd{margin:0;overflow-wrap:anywhere}
 details.pan p{margin:0;color:var(--ink2);line-height:1.5}
 .hash{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;overflow-wrap:anywhere;word-break:break-all;user-select:all}
+.ctab{width:auto;font-size:12.5px}.ctab th,.ctab td{padding:2px 14px 2px 0}.ctab th:first-child,.ctab td:first-child{padding-left:0}
 .ok{color:var(--goodtext);font-weight:600}.no{color:var(--badtext);font-weight:600}
 .pct{border-collapse:collapse;font-size:12.5px;margin:4px 0 0;width:100%}
 .pct th,.pct td{padding:1px 6px;border:0;text-align:right;color:var(--ink2);font-weight:400}
@@ -269,6 +270,7 @@ details.pan p{margin:0;color:var(--ink2);line-height:1.5}
   <section class="panels" aria-labelledby="aboutH">
     <h2 id="aboutH">About this deployment</h2>
     <details class="pan hidden" id="cost"><summary id="costSum">Cost</summary><div class="body" id="costBody"></div></details>
+    <details class="pan hidden" id="cons"><summary id="consSum"><b>Contracts</b></summary><div class="body" id="consBody"></div></details>
     <details class="pan hidden" id="psys"><summary><b>Proof systems</b>: security level and trust base of each leg</summary><div class="body" id="psysBody"></div></details>
     <details class="pan hidden" id="ver"><summary id="verSum"><b>Verify it yourself</b></summary><div class="body" id="verBody"></div></details>
     <details class="pan" id="gloss"><summary><b>Terms</b>: 2 of 2, anchor, block proof, range proof, fold, join, wrap, jump, settled, confirming</summary><div class="body"><dl id="glossBody"></dl></div></details>
@@ -377,8 +379,40 @@ function contract(){
   e.append("Current contract ", c.url ? ext(c.url, short(c.address), "mono") : h("span", {class:"mono"}, short(c.address)),
     " · deployed ", h("span", {title:c.reason || ""}, `${ago(D.now - c.deployed_at)} ${WHY[c.why] || "for another reason"}`),
     ` · anchored at ${int(c.anchor)} (anchor not proved) · `, h("b", null, int(c.ranges)), c.ranges === 1 ? " range accepted" : " ranges accepted",
-    ...(n && n.count ? [" · ", h("span", {title:`Contracts deployed in the last 24 h: ${reasons}`}, `${int(n.count)} contract${n.count === 1 ? "" : "s"} in 24 h`)] : []));
+    ...(n && n.count ? [" · ", h("a", {href:"#cons", title:`Contracts deployed in the last 24 h: ${reasons}. Opens the list of all contracts.`, onclick:"openCons()"}, `${int(n.count)} contract${n.count === 1 ? "" : "s"} in 24 h`)] : []));
 }
+// every recorded contract, newest first; loaded when opened
+let CONS = null;
+function openCons(){ $("cons").open = true; }
+async function loadCons(more){
+  const before = more && CONS && CONS.next_before ? `&before=${CONS.next_before}` : "";
+  try {
+    const d = await (await fetch(`/api/proofs/contracts?limit=50${before}`, {cache:"no-store"})).json();
+    if (!d.source || !d.source.ok) throw new Error("tracker");
+    CONS = more && CONS ? Object.assign(d, {items:CONS.items.concat(d.items || [])}) : d;
+  } catch (e) { if (!CONS) CONS = {items:[], failed:true}; }
+  consList();
+}
+function consList(){
+  const d = CONS, body = clear($("consBody")), sum = clear($("consSum"));
+  sum.append(h("b", null, "Contracts"), d && d.count != null ? `: ${int(d.count)} deployed, ${int(d.retired)} retired` : ": every settlement contract, newest first");
+  if (!d) return;
+  if (d.failed) return body.append(h("p", null, "Tracker not reachable."));
+  const when = (t, inferred) => t == null ? "in use" : h("span", {title:stamp(t) + (inferred ? "; inferred from the next deploy" : "")}, (inferred ? "about " : "") + ago(D.now - t));
+  const rows = d.items.map(c => h("tr", null,
+    h("td", null, c.url ? ext(c.url, short(c.address), "mono") : h("span", {class:"mono"}, short(c.address))),
+    h("td", null, when(c.deployed_at)), h("td", null, when(c.retired_at, c.retired_inferred)),
+    h("td", {title:c.reason || ""}, WHY[c.why] || c.why || "–"),
+    h("td", {class:"r"}, int(c.anchor)),
+    h("td", {class:"r", title:c.scan && c.scan.done === false ? "the chain scan has not finished; more ranges may be counted" : null}, int(c.ranges), c.scan && c.scan.done === false ? "+" : ""),
+    h("td", null, c.first_block != null ? range(c.first_block, c.last_block) : "–"),
+    h("td", {class:"r"}, c.deploy_gas != null ? int(c.deploy_gas) : "–")));
+  body.append(h("div", {class:"tablewrap"}, h("table", {class:"ctab"}, h("thead", null, h("tr", null,
+    [["Contract"], ["Deployed"], ["Retired"], ["Why"], ["Anchor", "r"], ["Ranges", "r"], ["Blocks settled"], ["Deploy gas", "r"]].map(c => h("th", {class:c[1]}, c[0])))),
+    h("tbody", null, rows))));
+  if (d.next_before){ const b = h("button", {class:"iconbtn", type:"button"}, "Older contracts"); b.onclick = () => loadCons(true); body.append(h("div", null, b)); }
+}
+$("cons").addEventListener("toggle", () => { if ($("cons").open && !CONS) loadCons(false); });
 function windowTiles(){
   const t = (SER || {}).totals;
   $("tTwoL").textContent = `2 of 2, ${WLBL[W]}`;
@@ -612,7 +646,7 @@ function verifyIt(){
         ["CI rebuild of the guest program", v.ci ? ext(v.ci, "CI run") : "no link configured"]]),
     h("p", null, "How each key is derived: ", v.derive_url ? ext(v.derive_url, "docs/rollup/security_sheet.md") : "docs/rollup/security_sheet.md"));
 }
-function panels(){ costPanel(); proofSystems(); verifyIt(); }
+function panels(){ costPanel(); proofSystems(); verifyIt(); if (D.contract) $("cons").classList.remove("hidden"); if (!CONS) consList(); }
 clear($("glossBody")).append(...GLOSS.flatMap(g => [h("dt", null, g[0]), h("dd", null, g[1])]));
 
 // ---------- incidents: the last day, collapsed

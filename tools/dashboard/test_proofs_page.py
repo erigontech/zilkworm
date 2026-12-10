@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Proofs page additions, the page's JS run in node where it is installed: python3 -m unittest test_proofs_page."""
-import json, os, re, shutil, subprocess, sys, unittest
+import json, os, re, shutil, subprocess, sys, threading, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -75,6 +75,39 @@ class OpenIncidents(unittest.TestCase):
         self.assertEqual(out, ["1 failed range in the last hour · 2 incidents open (1 range), last 24 h",
                                "no failed range or jump in the last hour · 3 incidents open, last 24 h", "2 jumps in the last hour"])
         self.assertIn("gapNote(t, hl.open, hl.open_ranges)", page())
+
+
+class Contracts(unittest.TestCase):
+    def test_proxied_and_paged(self):
+        asked, page1 = [], dict(count=2, retired=1, items=[dict(address="0xa", retired_at=None, retired_inferred=False)], next_before=17.5)
+
+        def fetch(base, path, timeout=20):
+            asked.append(path)
+            if path.startswith("/api/contracts"):
+                return page1
+            raise OSError("no")
+
+        class Feed:
+            lock, rows, version = threading.Lock(), {}, "v"
+        v = pv.View(dict(network="gnosis"), Feed(), pv.Tracker("http://t", fetch, start=False))
+        d = json.loads(v.get("/api/proofs/contracts", {"before": "17.5", "limit": "999"})[0])
+        self.assertEqual((d["count"], d["next_before"], d["source"]["ok"]), (2, 17.5, True))
+        v.get("/api/proofs/contracts", {"before": "nan"})
+        v.get("/api/proofs/contracts", {"before": "x"})
+        self.assertEqual(asked, ["/api/contracts?limit=200&before=17.5", "/api/contracts?limit=50"])
+        self.assertNotIn("source", page1)
+        v = pv.View(dict(network="gnosis"), Feed(), pv.Tracker("http://t", lambda *a, **k: (_ for _ in ()).throw(OSError("x")), start=False))
+        d = json.loads(v.get("/api/proofs/contracts", {})[0])
+        self.assertEqual((d["items"], d["source"]["ok"]), ([], False))
+
+    def test_page_opens_the_list_from_the_contract_line(self):
+        src = page()
+        self.assertIn('id="cons"', src)
+        self.assertIn('href:"#cons"', src)
+        self.assertIn("/api/proofs/contracts?limit=50", src)
+        self.assertIn("c.retired_inferred", src)
+        self.assertIn('h("td", {title:c.reason || ""}', src)
+        self.assertIn("d.next_before", src)
 
 
 if __name__ == "__main__":

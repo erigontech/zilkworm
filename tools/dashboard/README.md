@@ -64,7 +64,7 @@ JSON, see `config.example.json`. Flags override it (`--node-log`, `--log NAME=PA
 | Ranges table | One line per range, newest first: ZisK range proof, Airbender range proof, the 2 of 2 result, time from the last block to settlement, gas, transaction. Ranges in flight sit on top; blocks between ranges that were never proved are one line with the reason |
 | An opened line | The range's blocks (age, gas, transactions) with each proof drawn across the blocks it covers: ZisK block proofs, Airbender block proofs or the one-pass range proof, an optional single-block proof. A block is marked only when no proof covers it or a proof failed. Beside them: range proof steps, sizes, public values check, the settlement |
 
-`/proofs?block=N` opens the range that holds block N. The old pages (`/blocks`, `/proving`, `/proving/proofs`, `/proving/block/N`, `/settlement`) redirect to `/proofs`. Data endpoints: `/api/proofs?window=1h|6h|24h&limit=&before=`, `/api/proofs/range/<first>-<last>`, `/api/proofs/block/N`.
+`/proofs?block=N` opens the range that holds block N. The old pages (`/blocks`, `/proving`, `/proving/proofs`, `/proving/block/N`, `/settlement`) redirect to `/proofs`. Data endpoints: `/api/proofs?window=1h|6h|24h&limit=&before=`, `/api/proofs/range/<first>-<last>`, `/api/proofs/block/N`, `/api/proofs/contracts?limit=&before=` (every settlement contract, from the tracker's `/api/contracts`; the Contracts panel, opened from the contract line).
 
 `redirect.py` keeps an old address answering by redirecting it, e.g. `redirect.py --bind 127.0.0.1 --port 8591 --to-port 8590 --to-path /proofs`.
 
