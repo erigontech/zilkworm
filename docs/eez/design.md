@@ -1,5 +1,7 @@
 # EEZ proof system design
 
+History: this page records the first design, a timeless ordinary-only guest program. The live and blob profiles are built and proved since (`docs/rollup/eez_guest.md`, `docs/rollup/eez_two_of_two.md`); the statement table below and the scope rows marked not built describe that first version.
+
 Pins: eez-core-protocol `f1535a3d`, eez-rollup0 `4c20a5bb`, provers `a1516ec0`. Field-level reference for the guest is `docs/rollup/eez_guest.md`; this page records what was decided and why.
 
 ## Statement
@@ -21,16 +23,16 @@ Statement in one line: a window of K valid EEZ blocks under rules R, from the st
 
 ## Scope
 
-Timeless, ordinary-only windows that end in an empty Sync block. The reference signer only settles such windows when they hold no effects, so the guest never accepts what the signer would refuse.
+First version: timeless, ordinary-only windows that end in an empty Sync block. The reference signer only settles such windows when they hold no effects, so the guest never accepts what the signer would refuse.
 
 | Item | State |
 |---|---|
 | Ordinary transactions, calldata DA, single anchor | In scope |
 | Terminal block empty | Required (S7): a non-empty terminal block without a 0x45 transaction fails the signer's effect binding |
 | Windows over 64 blocks | Rejected by the guest and the server (RESOURCE_EXHAUSTED); `kRollupMaxBlocks` stays 64 |
-| Blob DA, KZG | Built: guest packing and EIP-4844 proofs, `eez_input --blob`, service Finalize with `blobs` |
-| Inbound and outbound calls, 0x45 transactions, sourceHash, Sync reconstruction | Not built: S5 to S7 reject any window that could carry them |
-| Live profile (`customData` for `uint64.max`, posting context) | Service side built (decode, posting context, digest with customData); the guest live path with effects is pending, so a live `P` is not yet proved |
+| Blob DA, KZG | Built: guest packing and EIP-4844 proofs, `eez_input --blob`, service Finalize with `blobs`; proved 2 of 2 on the devnet |
+| Inbound and outbound calls, 0x45 transactions, sourceHash, Sync reconstruction | History: not built in the first version, where S5 to S7 rejected any such window. Built since: the live profile (`docs/rollup/eez_guest.md`); outbound batches proved 2 of 2, inbound and mixed not reached on the devnet |
+| Live profile (`customData` for `uint64.max`, posting context) | History: service side only in the first version. Built and proved since: 5 live outbound batches accepted 2 of 2 with real proofs |
 | Single-proof-system pin (`proofSystems == [configured]`) | Service admission only, not in the statement; lets Zilkworm and ECDSA share a batch |
 
 ## publicInputsHash

@@ -7,7 +7,7 @@ Zilkworm as a validity-proof system for EEZ rollups (Rollup0 profile). EEZ calls
 | Item | Provided |
 |---|---|
 | Execution rules | Rollup0 L2 rules in the Zilkworm EVM: native type 0x45 transactions, fee collector, no beacon-root, withdrawal or request hooks, Amsterdam rejected |
-| Statement | One `publicInputsHash` for a window of ordinary-only blocks ending in an empty block, computed in the guest |
+| Statement | One `publicInputsHash` for a window of blocks, computed in the guest: timeless ordinary-only windows ending in an empty block, and the live and blob profiles (0x45 effects, live custom data, blob packing and KZG), all built and proved on the devnet |
 | Proof | A ZisK proof of that guest, wrapped to pilfflonk on BN254, and an Airbender proof of the same guest program; a rollup can require both (2 of 2, `docs/rollup/eez_two_of_two.md`) |
 | Service | A gRPC `prove.v1.Prover/ProveStream` server that the EEZ Composer can call |
 | Contract | `ZilkwormProofSystem`, an `IProofSystem` over a ZisK program verifier |
@@ -22,7 +22,7 @@ Zilkworm as a validity-proof system for EEZ rollups (Rollup0 profile). EEZ calls
 | ProveStream server | `rollup/eez_prover/` | `rollup/eez_prover/README.md` |
 | ZilkwormProofSystem | `contracts/src/ZilkwormProofSystem.sol`, integration test `contracts/it/` | `design.md` |
 | Public input vectors | `zilk_core/core/eez/testdata/`, `rollup/vectors/gen_eez_public_inputs_v1.py` | `docs/rollup/eez_guest.md` |
-| Devnet | Kurtosis enclave of eez-rollup0 at pin `4c20a5bb`, shadow runner `tools/scripts/eez_b1_shadow.py` | `running.md` |
+| Devnet | Kurtosis enclave of eez-rollup0 at pin `4c20a5bb` with the composer patches, scripts and runbook in `rollup/eez_prover/devnet/`; shadow runner `tools/scripts/eez_b1_shadow.py` | `running.md`, `rollup/eez_prover/devnet/RUNBOOK.md` |
 | Dashboard page | `/eez` on the node dashboard: what EEZ is, proof systems, one line per batch; records kept by the tracker from the server's `--events-file` and the devnet L1 | `tools/dashboard/README.md`, `gnoproofs/README.md` |
 
 ## Status table
@@ -50,7 +50,7 @@ Real proofs on the local devnet (guest program `e7b2144b`, Airbender `ea808cc9`)
 
 | Topic | Page |
 |---|---|
-| Design record | `design.md` |
+| Design record (first, timeless-only version; history) | `design.md` |
 | Latency budget against a 12 s slot | `latency_budget.md` |
 | Where the PRD and the pinned code differ | `prd_differences.md` |
 | Build and run | `running.md` |

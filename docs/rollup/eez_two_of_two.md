@@ -138,12 +138,22 @@ The same devnet with both proof systems on their real verifiers under the keys o
 | L1 slot | 60 s, not 12 s | the composer refuses `proof_time + slack >= slot`, and real proofs take 18 to 42 s |
 | `proof_time` / `submission_slack` | 44.1 s / 2 s | their sum must not be a multiple of the 2 s L2 block, or the Sync trigger fires exactly at its deadline and every slot is deferred |
 | `EEZ_MAX_BLOCKS_PER_BATCH` | 60 | the cap is rounded down to a multiple of K (30 here) and must exceed K for the backlog to drain; with 2 s L2 blocks and the 64-block guest cap, the slot can be at most 64 s |
-| Bundles | forwarded in order to the L1 execution client's mempool | the pinned rbuilder builds no blocks at slots longer than 12 s |
+| Bundles | forwarded in order to the L1 execution client's mempool by `rollup/eez_prover/devnet/bundle_shim.py` | the pinned rbuilder builds no blocks at slots longer than 12 s |
 
 | Batches accepted 2 of 2 with real proofs | n | Request to both proofs, median / p90 | ZisK leg, median / p90 | Airbender leg, median / p90 | Gas, median / p90 | Calldata |
 |---|---:|---:|---:|---:|---:|---:|
 | Timeless blob | 21 | 29.3 s / 37.5 s | 18.7 s / 32.9 s | 25.4 s / 35.3 s | 3,776,532 / 3,778,028 | 73,124 B |
 | Live, 2 outbound 0x45 groups | 5 | 35.9 s / 39.9 s | 34.4 s / 38.3 s | 21.5 s / 29.1 s | 3,887,496 / 4,212,823 | 74,916 B |
+
+The composer is eez-rollup0 `4c20a5bb` with the two patches in `rollup/eez_prover/devnet/patches/` (SNARK proof mode, signerless quorum members, `EEZ_PROVERS`); the Kurtosis `main.star` and ethereum-package patches are there too. The scripts behind the batch counts, all in `rollup/eez_prover/devnet/` (`RUNBOOK.md` has the order):
+
+| Result | Run | Scripts |
+|---|---|---|
+| 30 timeless blob batches | run 1 (48 s slots, 6), run 3 (60 s, 21), run 4 (120 s, 3) | `run_start.sh`, `start_server.sh`, `register.sh`, `traffic.py`, `pace.sh` (runs 1 and 3), `run_slots.sh` (run 4), `watch.py`, `report.py` |
+| 5 live outbound batches | run 3 (60 s) | the same, with `traffic.py wave 1 0 out` |
+| Negatives | runs 1 and 3 | `negative.py` |
+
+One recorded batch with both proofs is `rollup/eez_prover/devnet/fixtures/`. The run settings other than run 4 are in the table above and `env.example`.
 
 None reverted. Without queueing, the ZisK leg is 7.5 to 8.0 s of proving plus a 3.7 s wrap (proof 6,752 bytes). The Airbender leg is about 17 s, of which the L1 wrap takes 12.2 to 13.0 s. Its proof was 64,726 bytes every time, 554 bytes under the Composer's 65,280-byte limit. The other time is queue wait behind Gnosis block proofs.
 

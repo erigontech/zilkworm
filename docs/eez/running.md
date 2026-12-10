@@ -19,7 +19,7 @@ Paths are relative to the repository root. Heavy builds are not run by CI for th
 | Guest ELF (the rollup guest program) | `make z6m_guest_zisk_rollup` | `prover/guest_zisk/build-rollup/z6m_guest.elf` |
 | Native runner and `eez_input` | `make zisk-rollup-ref` | `build-zisk-ref-rollup/zilk_core/dev/cli/{state_transition,eez_input}` |
 | Golden tool, statement test | `cmake -DCMAKE_BUILD_TYPE=Release -B build -G Ninja -S . && cmake --build build --target eez_golden eez_statement_test` (Z6M_EEZ is ON natively) | `build/zilk_core/dev/cli/` |
-| ProveStream server | `conan install rollup/eez_prover ...` then cmake, as in `rollup/eez_prover/README.md` | `eez_prover`, `eez_prover_tests` |
+| ProveStream server | `conan install rollup/eez_prover ...` then cmake, as in `rollup/eez_prover/README.md` | `eez_prover_server`, `eez_prover_tests` |
 
 One ELF proves Gnosis ranges and EEZ batches; a Gnosis range input gives the same public values as before the merge.
 
@@ -29,7 +29,7 @@ One ELF proves Gnosis ranges and EEZ batches; a Gnosis range input gives the sam
 |---|---|
 | Configure with the fixtures | `cmake -DEEZ_GOLDEN_DIR=<provers>/testing/evm-golden -B build ...` |
 | Run | `ctest --test-dir build -R eez_golden` or `build/zilk_core/dev/cli/eez_golden <dir>` |
-| Expected | 9 of 9 scenarios pass; skipped (code 77) without the directory |
+| Expected | 9 of 9 scenarios passed on 2026-12-07, before the 2026-12-09 Finalize change; not re-run since and not in CI. Skipped (code 77) without the directory |
 
 ## Guest checker
 
@@ -37,15 +37,15 @@ One ELF proves Gnosis ranges and EEZ batches; a Gnosis range input gives the sam
 |---|---|
 | Statement unit test | `ctest --test-dir build -R eez_statement_test` |
 | Vectors, native and emulator | `python3 tools/scripts/eez_guest_check.py --native <state_transition> --eez-input <eez_input> --fixture zilk_core/dev/eez/testdata/window84 --oracle rollup/vectors/gen_eez_public_inputs_v1.py --out-dir <dir> --elf <z6m_guest.elf> --devnet-fixtures zilk_core/dev/eez/testdata [--provers-fixtures <dir>]` |
-| Expected | 43 of 43 checks (positives equal the oracle, negatives commit nothing) |
+| Expected | 43 of 43 checks (positives equal the oracle, negatives give all-zero public values) |
 
 ## Server and conformance replay
 
 | Step | Command |
 |---|---|
 | Unit tests | `$BUILD/b/eez_prover_tests` (window tests read `EEZ_TEST_EEZ_INPUT`, `EEZ_TEST_ZISKEMU`, `EEZ_TEST_ELF`) |
-| Run the real backend | `eez_prover --backend real --eez-input ... --elf ... --chain-config ... --l1-chain-id N --registry 0x..`; flags in `rollup/eez_prover/README.md` |
-| Conformance replay | `rollup/eez_prover/tools/run_conformance.sh` with `SERVER`, `REPLAYER_DIR`, `VECTORS`, `ORACLE`, `WORK` set as in the README; expected 21 of 21 against the fake backend |
+| Run the real backend | `eez_prover_server --backend real --eez-input ... --elf ... --chain-config ... --l1-chain-id N --registry 0x..`; flags in `rollup/eez_prover/README.md` |
+| Conformance replay | `rollup/eez_prover/tools/run_conformance.sh` with `SERVER`, `REPLAYER_DIR`, `VECTORS`, `ORACLE`, `WORK` set as in the README; 21 of 21 against the fake backend on 2026-12-07, before the 2026-12-09 Finalize change; not re-run since and not in CI |
 
 ## Forge tests
 
@@ -57,16 +57,19 @@ One ELF proves Gnosis ranges and EEZ batches; a Gnosis range input gives the sam
 
 ## Devnet
 
+The devnet tooling is in `rollup/eez_prover/devnet/`: the composer patches (base eez-rollup0 `4c20a5bb`), the `main.star` and ethereum-package patches, the in-order bundle forwarder, the args template, the run scripts and `RUNBOOK.md`. Machine paths, hosts and keys come from one env file (`env.example`).
+
 | Step | Where |
 |---|---|
-| Local changes to the pinned worktree | RUNBOOK "Local changes to the pinned worktree" |
-| Build and start (Kurtosis enclave `zilk-eez-dev`) | RUNBOOK "Build and start" |
-| Endpoints | RUNBOOK "Endpoints" |
-| Verify settlement | RUNBOOK "Verify settlement" |
-| Send transactions and capture a window | RUNBOOK "Send ordinary L2 transactions and capture" |
-| Stop only this enclave | RUNBOOK "Stop (only our enclave) and restart" |
+| Prerequisites, patched checkouts, images | `devnet/RUNBOOK.md` "Prerequisites" and "Bring-up" steps 1 to 3 |
+| Build and start (Kurtosis enclave) | `devnet/RUNBOOK.md` "Bring-up" steps 4 to 9 |
+| Register the proof systems | `devnet/register.sh`, `devnet/RUNBOOK.md` "Register" |
+| Traffic and pacing against the Gnosis loop | `devnet/traffic.py`, `devnet/pace.sh`, `devnet/run_slots.sh` |
+| Report and negatives | `devnet/report.py`, `devnet/negative.py` |
+| Teardown (only this enclave) | `devnet/RUNBOOK.md` "Teardown" |
+| A recorded batch of guest program `e7b2144b` with both proofs | `devnet/fixtures/` |
 
-RUNBOOK is `devnet/RUNBOOK.md` in the EEZ work directory (not in this repository).
+The 30 blob and 5 live outbound batches are the runs in `docs/rollup/eez_two_of_two.md`; `devnet/RUNBOOK.md` names the script behind each. What cannot be reproduced from the repository is listed at the end of the RUNBOOK.
 
 ## Shadow run
 
@@ -79,14 +82,14 @@ RUNBOOK is `devnet/RUNBOOK.md` in the EEZ work directory (not in this repository
 
 ## Attach as an extra prover
 
-The RUNBOOK (not in this repository) holds the full steps.
+`rollup/eez_prover/devnet/RUNBOOK.md` holds the full steps.
 
 | Step | Pointer |
 |---|---|
-| Composer patch (`EEZ_PROVERS ...=snark`, `EEZ_PROVER_EXCHANGE_TIMEOUT_MS`) | RUNBOOK "Attach an extra prover", image `eez-node:zilk` |
+| Composer patch (`EEZ_PROVERS ...=snark`, `EEZ_PROVER_EXCHANGE_TIMEOUT_MS`) | `devnet/patches/0001`, `0002`, image `eez-node:zilk` |
 | Deploy `ZilkwormProofSystem` over the mock verifier | `ALLOW_MOCK=1` with `contracts/script/DeployZilkwormProofSystem.s.sol` |
-| Register the vkey (`eez_input --print-vkey`), threshold 2 | RUNBOOK; raise to 2 after the first catch-up window (over 64 blocks) settles |
-| Server | `eez_prover --backend real --proof-producer mock`, bound to the enclave bridge gateway |
+| Register the vkey (`eez_input --print-vkey`), threshold 2 | `devnet/register.sh`; raise to 2 after the first catch-up window (over 64 blocks) settles |
+| Server | `eez_prover_server --backend real --proof-producer mock`, bound to the enclave bridge gateway |
 | Result | 43 batches settled, 41 with signer and Zilkworm proofs (7 with transactions), Finalize median 1.2 s; a tampered proof makes the batch revert `InvalidProof` and the composer re-proves the window |
 
 ## Real proofs run through the resident prover
@@ -96,7 +99,7 @@ Real proofs settle on the devnet: 10 consecutive batches settled on the devnet L
 | Item | Value |
 |---|---|
 | Prove server | `z6m_prove_server` on the GPU machine with the rollup guest program as `--guest-elf` and a resident prover (`docs/rollup/live_proving.md`, steps 8 and 9 give the server and the tunnel); its `POST /v1/program` proves, wraps and exports one `EEZ1` input |
-| Producer | `eez_prover --proof-producer zisk-resident --prover-url http://127.0.0.1:PORT --elf <rollup guest ELF> --program-vk 0x..` |
+| Producer | `eez_prover_server --proof-producer zisk-resident --prover-url http://127.0.0.1:PORT --elf <rollup guest ELF> --program-vk 0x..` |
 | Flow | emulator run, calldata check, post `input.zin` to the server, long-poll the job, public values checked against the EEZ frame of the emulator hash, proof returned |
 | L1 contracts | `DeployZilkwormProofSystem.s.sol` with `REAL_ZISK=1`: `ZiskVerifier`, adapter, `ZilkwormProofSystem(programVK, rootC 0xedf3a1f8..cb2d)` with the rollup guest program VK (`0xb97e71d1..ce66` for ELF `e7b2144b..bb19`, the same VK `GnosisRangeVerifier` pins); vkey from `eez_input --print-vkey`; threshold 2 |
 | Gas | about 550,000 per `postAndVerifyBatch` with the real proof and the signer |
@@ -114,10 +117,10 @@ The composer validation was not touched. Why the builder is bypassed: the pinned
 
 ### Steps
 
-The devnet scripts are in the EEZ work directory, not in this repository. In order:
+The devnet scripts are in `rollup/eez_prover/devnet/`. In order:
 
 1. Start a fresh enclave with 48 s slots (about 5 minutes).
-2. Start `eez_prover` on the bridge gateway of the enclave with the `zisk-resident` producer above.
+2. Start `eez_prover_server` on the bridge gateway of the enclave with the `zisk-resident` producer above.
 3. Register the real verifier and the proof system, threshold 2.
 4. Send a few ordinary L2 transactions and watch the L1 batches settle.
 5. Replay a tampered real proof as `eth_call`: it must revert `InvalidProof`.

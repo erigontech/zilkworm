@@ -11,7 +11,7 @@ The chain id alone does not identify an EEZ rollup: fork times, block time, gas 
 
 ## Statement
 
-For an `EEZ1` envelope the guest commits the 32-byte `P` only if every row holds. Otherwise it exits nonzero and commits nothing.
+For an `EEZ1` envelope the guest commits the 32-byte `P` only if every row holds. Otherwise the committed public values are all zero: the ZisK runtime ignores `main`'s return value and halts 0 (`prover/guest_zisk/src/zisk_runtime.cpp`, the `syscall_halt(0)` after `main()`), so a rejected input is a provable run with no schema word, and every verifier rejects it by the schema word.
 
 | # | Claim |
 |---|---|
@@ -139,7 +139,7 @@ The host converts each `debug_executionWitness` result to MFBD with `z6m_json_wi
 
 ## Proof producers
 
-`eez_prover` runs the guest program in `ziskemu` on Finalize, then a producer turns the same `.zin` input into the on-chain proof. `mock` returns a 768-byte word for `MockZiskVerifier`; `zisk-resident` returns the 6,752-byte proof the `ZilkwormProofSystem` verifies, after checking the public values against the emulator hash.
+`eez_prover_server` runs the guest program in `ziskemu` on Finalize, then a producer turns the same `.zin` input into the on-chain proof. `mock` returns a 768-byte word for `MockZiskVerifier`; `zisk-resident` returns the 6,752-byte proof the `ZilkwormProofSystem` verifies, after checking the public values against the emulator hash.
 
 | Producer | How it proves | Finalize to proof, devnet (p50 / max) |
 |---|---|---|
@@ -156,7 +156,7 @@ The resident stages on the devnet (14 batches): queue 4.1 s p50 (18.9 s max, wai
 
 ## Finalize with blobs and a live context
 
-`eez_prover` serves the blob and live profiles of the signer (SPEC sections 7 and 12) when the real backend is used. The fake backend still answers UNIMPLEMENTED.
+`eez_prover_server` serves the blob and live profiles of the signer (SPEC sections 7 and 12) when the real backend is used. The fake backend still answers UNIMPLEMENTED.
 
 | Request | Service rule | Refusal |
 |---|---|---|
@@ -193,8 +193,8 @@ The service cannot rebuild effects from the window. The guest builds the entries
 | Effects | `eez_effects_test`: a synthetic `[load, user, delivery]` block gives the oracle's entries, actions and `P`; tampered sourceHash, gas or chainId, unpaired load, mixed order, group without live, failed system transaction, unauthorized proxy, nonzero callGas, missing event, 0x45 in an earlier block are rejected |
 | Checkpoints | `eez_checkpoint_probe`: prefix roots of 630 (after tx 2, 4, 5) and 2175 (1, 2, 3) equal the recorded ones |
 | Captured batches | `testdata/capture-*` (timeless blob 205..210, live 211..216 with 2 inbound and 1 outbound group, live 217..222 with 1 outbound group): guest `P` equals the service digest of the signer's calldata under the derived vkey, and that calldata under the signer's raw vkey equals the digest the signer signed (`eez_prover_tests` `Captured*`, `eez_guest_check` `cap_*`) |
-| Captured negatives | one flipped blob byte, other or flipped commitment, flipped proof, other L1 parent, live flag cleared, 0x45 source hash or chain id changed with the transactions root fixed, gas above the system cap, a group in an intermediate block: nonzero exit, nothing committed |
-| Negatives | Link, tampered RLP and witness, bad envelope, K out of range, wrong network, non-empty terminal block, wrong commitment or proof, wrong n, cut record, nonzero flag bits: nonzero exit, nothing committed |
+| Captured negatives | one flipped blob byte, other or flipped commitment, flipped proof, other L1 parent, live flag cleared, 0x45 source hash or chain id changed with the transactions root fixed, gas above the system cap, a group in an intermediate block: all-zero public values |
+| Negatives | Link, tampered RLP and witness, bad envelope, K out of range, wrong network, non-empty terminal block, wrong commitment or proof, wrong n, cut record, nonzero flag bits: all-zero public values |
 
 ## Host builds
 
