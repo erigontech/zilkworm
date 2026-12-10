@@ -2536,14 +2536,16 @@ std::string EngineApi::handle(std::string_view body) {
     // The CL-side legs the HTTP server stamped for this request (cl_stamps.hpp); zero
     // when the handler runs without the server (a test, a runner).
     const auto& cl = cl_stamps;
+    // --prewake: the wake the server gave this request (prewake.hpp), zero without it. Taken
+    // once and cleared, so a stamp can never leak into a later request or another test.
+    PrewakeStamp pws = prewake_stamp;
+    prewake_stamp = {};
     const bool stamped = cl.first_byte != ClStamps::clock::time_point{};
     const auto t_first_byte = stamped ? cl.first_byte : t_recv;
     const uint32_t cl_read_us = stamped ? cl_us_between(cl.first_byte, cl.body_done) : 0;
     const uint32_t cl_jwt_us = stamped ? cl_us_between(cl.body_done, cl.jwt_done) : 0;
-    // --prewake: the wake the server gave this request (prewake.hpp), zero without it. The
-    // two legs: first byte -> wake (what the server spent before waking), wake -> this
-    // handler's entry (the lead the wake had before anything of the payload ran).
-    const PrewakeStamp pws = prewake_stamp;
+    // --prewake's two legs: first byte -> wake (what the server spent before waking) and
+    // wake -> this handler's entry (the lead the wake had before anything of the payload ran).
     const bool woken = pws.mode != 0 && pws.on != 0;
     const uint32_t prewake_wake_us = woken && stamped && pws.at >= cl.first_byte
                                         ? cl_us_between(cl.first_byte, pws.at) : 0;
