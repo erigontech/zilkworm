@@ -46,6 +46,19 @@ State this limit in every public description.
 | Latency at finalized | Would add about the finality distance, 160 to 235 s, to the 53 s median (derived) |
 | Risk | A reorg deeper than the settle depth after settlement leaves a wrong terminal on chain; the contract has no reset (redeploy only) |
 
+## The `settle done` event splits the time to settle
+
+| Field | Span |
+|---|---|
+| `waitMs` | Range queued until the worker takes it |
+| `preSendMs` | Worker takes it until the send starts: gas gate, continuity read, any redeploy |
+| `submitMs` | Signer builds and sends the tx |
+| `confirmMs` | Send until the receipt |
+| `postConfirmMs` | Receipt in hand until the done event: the `RangeVerified` log read |
+| `queuedMs` | Queued until the done event; about the sum of the other five |
+
+The settled terminal comes from the range's own public values once the receipt shows `RangeVerified`; a receipt without that log fails the range. The continuity check trusts the terminal this worker confirmed last and reads the chain only when the next range anchors elsewhere. Signer stderr goes to `logs/signer.log` with UTC stamps, rotated at 1 MB with one `.1` kept.
+
 Decision open for the owner: settle depth against the measured reorg depth, and whether to wait for finality. No decision is taken here.
 
 ## Each attack has one stopping check
