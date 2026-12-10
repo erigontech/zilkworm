@@ -1,0 +1,254 @@
+From e97eb74e91cea9738f474a214a30b92f82780e07 Mon Sep 17 00:00:00 2001
+From: somnathb1 <somnathb1@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 17:20:18 +0400
+Subject: [PATCH 6/6] composer: optional max fee per gas cap for postBatch
+
+EEZ_L1_MAX_FEE_PER_GAS (wei) bounds the postBatch max fee and priority
+fee. A slot whose L1 base fee is over the cap posts nothing and proves
+nothing, as a blob base fee over EEZ_L1_MAX_FEE_PER_BLOB_GAS already
+does. Unset keeps 2 * base + priority; a value that is not a number
+fails composer construction. A rail only: the process that holds the
+key budget enforces its own limits.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/eez-composer/src/composer.rs         |  16 ++-
+ crates/eez-composer/src/composer/batcher.rs |  12 ++-
+ crates/eez-composer/src/composer/fee_cap.rs | 112 ++++++++++++++++++++
+ 3 files changed, 137 insertions(+), 3 deletions(-)
+ create mode 100644 crates/eez-composer/src/composer/fee_cap.rs
+
+diff --git a/crates/eez-composer/src/composer.rs b/crates/eez-composer/src/composer.rs
+index 3c3d04f2..fa96b85c 100644
+--- a/crates/eez-composer/src/composer.rs
++++ b/crates/eez-composer/src/composer.rs
+@@ -50,6 +50,7 @@ mod batcher;
+ mod blob;
+ mod budget;
+ mod compose;
++mod fee_cap;
+ pub(crate) mod nonces;
+ mod post_batch;
+ mod recovery;
+@@ -320,6 +321,9 @@ pub enum ComposerConfigError {
+         /// Account signing the `postAndVerifyBatch` transaction.
+         post_batch_signer: Address,
+     },
++    /// `EEZ_L1_MAX_FEE_PER_GAS` is set but is not a number.
++    #[error("{0}")]
++    FeeCap(String),
+ }
+ 
+ struct Inner<L2: BlockReader> {
+@@ -388,7 +392,9 @@ where
+         let post_batch_signer = posting.l1_poster_signer.address();
+         ensure_submission_identity(submitter_poster, post_batch_signer)?;
+ 
+-        let emission = EmissionLimits::from_env(timing, quorum.len() as u64);
++        let mut emission = EmissionLimits::from_env(timing, quorum.len() as u64);
++        emission.max_fee_per_gas =
++            fee_cap::max_fee_per_gas_from_env().map_err(ComposerConfigError::FeeCap)?;
+         Ok(Self {
+             inner: Arc::new(Inner {
+                 rollups,
+@@ -526,6 +532,14 @@ where
+             Some(config) if !batch_in_flight => blob_fee(&ctx.l1_provider, config).await.err(),
+             _ => None,
+         };
++        // Decided before proving: a post over the gas fee cap cannot be signed.
++        let blob_fee_error = match blob_fee_error {
++            None if !batch_in_flight => {
++                fee_cap::gas_fee_over_cap(&ctx.l1_provider, self.inner.emission.max_fee_per_gas)
++                    .await
++            }
++            other => other,
++        };
+         let emission = slot_emission(SlotInputs {
+             mode,
+             batch_in_flight,
+diff --git a/crates/eez-composer/src/composer/batcher.rs b/crates/eez-composer/src/composer/batcher.rs
+index 5128565c..7e96bbab 100644
+--- a/crates/eez-composer/src/composer/batcher.rs
++++ b/crates/eez-composer/src/composer/batcher.rs
+@@ -170,6 +170,8 @@ pub(super) struct EmissionLimits {
+     pub(super) max_user_txs: usize,
+     /// Configured attesters: a batch may carry a proof from each.
+     pub(super) attesters: u64,
++    /// `EEZ_L1_MAX_FEE_PER_GAS`, set at construction.
++    pub(super) max_fee_per_gas: Option<u128>,
+ }
+ 
+ impl EmissionLimits {
+@@ -210,6 +212,7 @@ impl EmissionLimits {
+             max_gas,
+             max_user_txs,
+             attesters,
++            max_fee_per_gas: None,
+         }
+     }
+ }
+@@ -1454,6 +1457,7 @@ where
+             ctx.l1_chain_id,
+             ctx.l1_post_batch_priority_fee,
+             self.inner.emission.max_gas,
++            self.inner.emission.max_fee_per_gas,
+             carrier,
+         )
+         .await
+@@ -1776,7 +1780,8 @@ pub(super) struct SignedPostBatch {
+ ///
+ /// Sets `max_priority_fee_per_gas` from the caller (so we can order
+ /// the postBatch ahead of the held user_tx) and `max_fee_per_gas` to
+-/// `2 * base_fee + priority_fee` per the standard EIP-1559 formula.
++/// `2 * base_fee + priority_fee` per the standard EIP-1559 formula, both
++/// bounded by `EEZ_L1_MAX_FEE_PER_GAS` when set.
+ ///
+ /// # Errors
+ ///
+@@ -1790,6 +1795,7 @@ async fn sign_post_batch_tx(
+     chain_id: u64,
+     priority_fee: u128,
+     max_gas: u64,
++    max_fee_cap: Option<u128>,
+     blob: Option<BlobCarrier>,
+ ) -> Result<SignedPostBatch, String> {
+     use alloy_consensus::{SignableTransaction as _, TxEip1559, TxEip4844, TxEip4844WithSidecar};
+@@ -1814,7 +1820,8 @@ async fn sign_post_batch_tx(
+         .map_err(|e| format!("get_block latest: {e}"))?
+         .ok_or_else(|| "get_block latest: None".to_string())?;
+     let base_fee = u128::from(latest.header.base_fee_per_gas.unwrap_or(0));
+-    let max_fee_per_gas = base_fee.saturating_mul(2).saturating_add(priority_fee);
++    let (max_fee_per_gas, priority_fee) =
++        super::fee_cap::capped_fees(base_fee, priority_fee, max_fee_cap)?;
+ 
+     // Only gas USED is charged, so sign at the ceiling and let the drain's
+     // projection bound the batch.
+@@ -1944,6 +1951,7 @@ mod tests {
+                 1,
+                 1,
+                 DEFAULT_MAX_POSTBATCH_GAS,
++                None,
+                 Some(BlobCarrier {
+                     sidecar: eez_blob::prepare_blob_sidecar(&blobs, encoding).unwrap(),
+                     max_fee_per_blob_gas: 1,
+diff --git a/crates/eez-composer/src/composer/fee_cap.rs b/crates/eez-composer/src/composer/fee_cap.rs
+new file mode 100644
+index 00000000..f2889c93
+--- /dev/null
++++ b/crates/eez-composer/src/composer/fee_cap.rs
+@@ -0,0 +1,112 @@
++//! Optional cap on a postBatch's max fee per gas, `EEZ_L1_MAX_FEE_PER_GAS` (wei).
++//!
++//! A safety rail for a public L1, not the poster's limit enforcement: the
++//! process that holds the key budget must still check every transaction.
++
++/// The cap from the environment; unset, empty or 0 is none.
++///
++/// # Errors
++///
++/// A value that is not a number.
++pub(super) fn max_fee_per_gas_from_env() -> Result<Option<u128>, String> {
++    parse_max_fee_per_gas(std::env::var("EEZ_L1_MAX_FEE_PER_GAS").ok().as_deref())
++}
++
++fn parse_max_fee_per_gas(raw: Option<&str>) -> Result<Option<u128>, String> {
++    match raw.map(str::trim) {
++        None | Some("") => Ok(None),
++        Some(raw) => raw
++            .parse::<u128>()
++            .map(|cap| (cap > 0).then_some(cap))
++            .map_err(|e| format!("EEZ_L1_MAX_FEE_PER_GAS={raw:?}: {e}")),
++    }
++}
++
++/// `(max_fee_per_gas, max_priority_fee_per_gas)` for a post at `base_fee`:
++/// `2·base + priority` and `priority`, both bounded by `cap`. An error when
++/// the base fee alone is over the cap, since no post could land.
++pub(super) fn capped_fees(
++    base_fee: u128,
++    priority_fee: u128,
++    cap: Option<u128>,
++) -> Result<(u128, u128), String> {
++    let max_fee = base_fee.saturating_mul(2).saturating_add(priority_fee);
++    let Some(cap) = cap else {
++        return Ok((max_fee, priority_fee));
++    };
++    if base_fee > cap {
++        return Err(format!(
++            "L1 base fee {base_fee} exceeds EEZ_L1_MAX_FEE_PER_GAS {cap}; deferring the post"
++        ));
++    }
++    let max_fee = max_fee.min(cap);
++    Ok((max_fee, priority_fee.min(max_fee)))
++}
++
++/// Why no post can land now under the cap, or `None` (always `None` uncapped).
++pub(super) async fn gas_fee_over_cap(
++    l1_provider: &alloy_provider::RootProvider,
++    cap: Option<u128>,
++) -> Option<String> {
++    use alloy_provider::Provider as _;
++    let cap = cap?;
++    let latest = match l1_provider
++        .get_block_by_number(alloy_eips::BlockNumberOrTag::Latest)
++        .await
++    {
++        Ok(Some(block)) => block,
++        Ok(None) => return Some("get_block latest: None".to_owned()),
++        Err(e) => return Some(format!("get_block latest: {e}")),
++    };
++    let base_fee = u128::from(latest.header.base_fee_per_gas.unwrap_or(0));
++    capped_fees(base_fee, 0, Some(cap)).err()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_malformed_cap_is_a_config_error() {
++        assert_eq!(parse_max_fee_per_gas(None), Ok(None));
++        assert_eq!(parse_max_fee_per_gas(Some(" ")), Ok(None));
++        assert_eq!(parse_max_fee_per_gas(Some("0")), Ok(None));
++        assert_eq!(
++            parse_max_fee_per_gas(Some("50000000")),
++            Ok(Some(50_000_000))
++        );
++        assert!(parse_max_fee_per_gas(Some("0.05gwei")).is_err());
++    }
++
++    #[test]
++    fn uncapped_fees_follow_the_eip1559_formula() {
++        assert_eq!(capped_fees(10, 3, None), Ok((23, 3)));
++    }
++
++    #[test]
++    fn the_cap_bounds_both_fees_and_refuses_a_base_fee_over_it() {
++        // 0.05 gwei cap.
++        let cap = Some(50_000_000);
++        assert_eq!(
++            capped_fees(10_000_000, 1_000_000, cap),
++            Ok((21_000_000, 1_000_000))
++        );
++        assert_eq!(
++            capped_fees(30_000_000, 1_000_000, cap),
++            Ok((50_000_000, 1_000_000))
++        );
++        assert_eq!(
++            capped_fees(49_500_000, 1_000_000, cap),
++            Ok((50_000_000, 1_000_000))
++        );
++        assert_eq!(
++            capped_fees(50_000_000, 1_000_000, cap),
++            Ok((50_000_000, 1_000_000))
++        );
++        assert_eq!(
++            capped_fees(0, 60_000_000, cap),
++            Ok((50_000_000, 50_000_000))
++        );
++        assert!(capped_fees(50_000_001, 0, cap).is_err());
++    }
++}
+-- 
+2.51.0
+

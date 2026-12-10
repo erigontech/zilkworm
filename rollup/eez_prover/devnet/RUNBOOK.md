@@ -11,6 +11,7 @@ Local Kurtosis devnet that settled the 30 blob and 5 live outbound batches 2 of 
 | `patches/0003` | Multi-slot proof window for a timeless-only rollup (`EEZ_TIMELESS_ONLY=1`); after 0002 |
 | `patches/0004` | L1 RPC retries on 429 and 5xx, lagging-head skip (`EEZ_L1_MAX_HEAD_AGE_SECS`), unpinned posts observed while their nonce is pending; after 0003 |
 | `patches/0005` | Remote L1 mode without an embedded node (`EEZ_L1_CHAIN=remote`, `EEZ_L1_CHAIN_PATH`, needs `EEZ_TIMELESS_ONLY=1`); after 0004 |
+| `patches/0006` | Optional postBatch max fee per gas cap (`EEZ_L1_MAX_FEE_PER_GAS`); after 0005 |
 | `patches/eez-rollup0-main-star-node-env.patch` | `main.star`: `eez.node_env` entries go into the eez-node environment. Base `4c20a5bb` plus 0001 and 0002 |
 | `patches/eez-rollup0-local-build.patch` | `Dockerfile` job cap and `kurtosis.yml` `replace:` to the local ethereum-package. Base `4c20a5bb` |
 | `patches/ethereum-package-kurtosis-1.15.patch` | Drops `GpuConfig` and `publish_udp` so Kurtosis CLI 1.15.1 accepts the package. Base ethereum-package `199620b2` |
