@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Unit tests for the Overview and Logs pages: python3 -m unittest test_overview."""
-import json, os, socket, sys, tempfile, threading, time, unittest, urllib.request
+import json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time, unittest, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import node_dashboard as nd  # noqa: E402
@@ -73,6 +73,22 @@ class Served(unittest.TestCase):
         self.assertIn('toLocaleString("en-US")', page)
         for s in ('$("headV").textContent = int(L.block)', "t.textContent = int(data[i].block)", 'h("td", {class:"mono"}, int(r.block))'):
             self.assertIn(s, page)
+
+    def test_processing_chart_caps_on_bulk(self):
+        page = self.get("/")
+        self.assertIn("max: bulkMax(pays, pmax)", page)
+        self.assertIn("endLabels(svg, ends, L+pw+6, T, T+ph)", page)
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        fns = "".join(re.search(rf"^function {f}\(.*$", page, re.M).group(0) + "\n" for f in ("q", "bulkMax"))
+        calm = [10 + i % 30 for i in range(300)]
+        spiky = calm[:297] + [420, 610, 900]
+        js = fns + f"console.log(JSON.stringify([bulkMax({calm}, 39), bulkMax({spiky}, 900)]))"
+        out = json.loads(subprocess.run([node, "-e", js], capture_output=True, text=True, check=True).stdout)
+        self.assertAlmostEqual(out[0], 39 * 1.08)
+        self.assertLess(out[1], 120)
+        self.assertGreater(out[1], 2 * 37)
 
     def test_log_tabs_capitalised_ids_kept(self):
         src = json.loads(self.get("/api?n=20"))["sources"]
