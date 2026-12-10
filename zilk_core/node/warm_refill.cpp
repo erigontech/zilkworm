@@ -301,8 +301,8 @@ void WarmRefill::super_loop_() noexcept {
         try {
             if (deferred()) {
                 if (overlay_now_()) continue;
+                deferred_.store(false, std::memory_order_release);  // first: a failed spawn is not retried
                 spawn_readers_();
-                deferred_.store(false, std::memory_order_release);
                 sys_println("{\"warmrefill\":\"start\",\"height\":" +
                             std::to_string(height_.load(std::memory_order_relaxed)) +
                             ",\"keys\":" + std::to_string(queue_.size()) + "}");
