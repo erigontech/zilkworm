@@ -286,7 +286,7 @@ class Recorder:
 def item(r):
     two = r["status"] == "accepted" and (r["proofs"] or 0) >= 2 and (r["threshold"] or 2) >= 2
     f, l = r["first_block"], r["last_block"]
-    return {"key": r["key"], "run": r["run"], "shape": r["shape"], "at": r["at"], "first": f, "last": l,
+    return {"key": r["key"], "run": r["run"], "source": r["source"], "shape": r["shape"], "at": r["at"], "first": f, "last": l,
             "blocks": l - f + 1 if f is not None and l is not None else None, "txs": r["txs"], "status": r["status"], "proofs": r["proofs"],
             "threshold": r["threshold"], "two_of_two": two, "proof_systems": json.loads(r["proof_systems"]) if r["proof_systems"] else None,
             "gas_used": r["gas_used"], "calldata_bytes": r["calldata_bytes"], "l1_tx": r["l1_tx"], "l1_block": r["l1_block"],
@@ -307,6 +307,7 @@ def counts(rows):
 
 
 PUBLIC_L1 = {1: "Ethereum", 11155111: "Sepolia"}
+HISTORY_CHAIN = {"label": "local devnet, L1 chain 7331", "l1_chain_id": 7331}
 LEG_KEYS = ("ms", "queue_ms", "prove_ms", "wrap_ms", "proof_bytes", "gpu", "stages")
 GPU_STAGES = {"zisk": ("prove", "wrap"), "airbender": ("base", "recursion", "compression", "l1Wrap")}
 
@@ -316,6 +317,19 @@ def gpu_ms(name, x):
     st = (x or {}).get("stages") or {}
     parts = [st.get(k) for k in GPU_STAGES[name]]
     return sum(parts) if all(p is not None for p in parts) else None
+
+
+def is_history(b):
+    return b.get("source") == "history" if b.get("source") else str(b.get("key") or "").startswith("h:")
+
+
+def chain_of(b, dv):
+    """(label, chain id, explorer tx url template) of the chain a batch ran on."""
+    if is_history(b):
+        h = dv.get("history_chain") or HISTORY_CHAIN
+        return h.get("label"), h.get("l1_chain_id"), None
+    cid = dv.get("l1_chain_id")
+    return PUBLIC_L1.get(cid) or dv.get("label"), cid, dv.get("explorer_tx")
 
 
 def range_item(b, chain, chain_id, explorer):
@@ -351,8 +365,20 @@ def ranges_view(out, run=None):
     dv = out.get("devnet") or {}
     cid = dv.get("l1_chain_id")
     chain = PUBLIC_L1.get(cid) or dv.get("label")
+    every = out.get("batches") or []
     rows = [b for b in out.get("batches") or [] if run == "all" or b.get("run") == run]
-    items = [range_item(b, chain, cid, dv.get("explorer_tx")) for b in rows]
+    items = [range_item(b, *chain_of(b, dv)) for b in rows]
+    hist = {}
+    for b in every:
+        hist[b.get("run")] = hist.get(b.get("run"), True) and is_history(b)
+    for r in out.get("runs") or []:
+        h = r["history"] if "history" in r else hist.get(r["label"], True)
+        c, i, _ = chain_of({"source": "history"} if h else {}, dv)
+        r.update(chain=c, chain_id=i, public=i in PUBLIC_L1, current=not h)
+        fa = r.get("first_at")
+        day = datetime.datetime.fromtimestamp(fa, datetime.timezone.utc).strftime("%Y-%m-%d") if fa else None
+        r["title"] = f"{c}, from {day}" if not h and r["public"] and day else r["label"]
+    win = [r for r in out.get("runs") or [] if run == "all" or r["label"] == run]
     two = lambda i: bool(i["eez"]["two_of_two"])  # noqa: E731
     span = [i for i in items if i["last"] is not None]
     top = lambda xs: max((i["last"] for i in xs), default=None)  # noqa: E731
@@ -381,7 +407,8 @@ def ranges_view(out, run=None):
                        "points": pts, "totals": tot, "coverage": cov},
                window={"selected": run, "choices": labels + ["all"]},
                source_label=dv.get("label") or (f"{chain}, L1 chain {cid}" if cid else None),
-               live=any(i["state"] == "settled" and i["settlement"]["chain_id"] in PUBLIC_L1 for i in items))
+               live=any(b.get("status") == "accepted" and chain_of(b, dv)[1] in PUBLIC_L1 for b in every),
+               window_public=any(r["public"] for r in win))
     return out
 
 
@@ -401,7 +428,8 @@ def model(db, cfg, state, now=None, limit=100, window=None):
     runs = {}
     for r in every:
         runs.setdefault(r["run"], []).append(r)
-    run_rows = [dict(counts(rs), label=k, shapes=sorted({r["shape"] for r in rs if r["shape"]}), **(kv.get("run:%s" % k) or {}))
+    run_rows = [dict(counts(rs), label=k, shapes=sorted({r["shape"] for r in rs if r["shape"]}),
+                          history=all(is_history(r) for r in rs), **(kv.get("run:%s" % k) or {}))
                 for k, rs in runs.items()]
     run_rows.sort(key=lambda x: x["last_at"] or 0, reverse=True)
     shapes = []
@@ -428,7 +456,8 @@ def model(db, cfg, state, now=None, limit=100, window=None):
                        "last_finalize_at": kv.get("last_finalize"), "last_error": kv.get("last_error")},
            "devnet": {"configured": bool(c.get("l1_rpc")), "up": state.get("l1_up"), "head": state.get("l1_head"),
                       "checked_at": state.get("l1_checked"), "label": c.get("label"), "l1_chain_id": start.get("l1ChainId", c.get("l1_chain_id")),
-                      "registry": start.get("registry") or c.get("registry"), "explorer_tx": c.get("explorer_tx")},
+                      "registry": start.get("registry") or c.get("registry"), "explorer_tx": c.get("explorer_tx"),
+                      "history_chain": dict(HISTORY_CHAIN, **(c.get("history_chain") or {}))},
            "threshold": thr, "proof_systems": systems,
            "timing": {"public_slot_s": c.get("public_slot_s", PUBLIC_SLOT_S)},
            "run": dict(counts(runs.get(run, [])) if last else counts([]), label=run),

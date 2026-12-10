@@ -407,6 +407,63 @@ class RangesShape(Base):
         self.assertEqual(json.loads(json.dumps({k: m[k] for k in added})), {k: again[k] for k in added})
         self.assertEqual((base["run"]["two_of_two"], base["all"]["batches"], len(base["batches"])), (2, 7, 7))
 
+    def sepolia(self, with_settled=True):
+        self.rows()
+        self.cfg["eez"].update(label="Sepolia", l1_chain_id=11155111, explorer_tx="https://sepolia.etherscan.io/tx/<hash>")
+        db = connect(self.path)
+        rec = eez.Recorder(self.cfg, connect)
+        rec.upsert(db, "tx:0xc1", run="cur", at=1_800_000_000, first_block=1, last_block=10, l1_tx="0xc1", status="accepted" if with_settled else "proved",
+                   proofs=2, threshold=2, source="l1")
+        db.commit()
+        db.close()
+
+    def test_history_rows_keep_the_chain_they_ran_on(self):
+        self.sepolia()
+        m = self.model("all")
+        by = {i["eez"]["key"]: i for i in m["items"]}
+        h = next(i for k, i in by.items() if k.startswith("h:") and i["settlement"])
+        self.assertEqual((h["settlement"]["chain"], h["settlement"]["chain_id"], h["settlement"]["url"]), ("local devnet, L1 chain 7331", 7331, None))
+        c = by["tx:0xc1"]["settlement"]
+        self.assertEqual((c["chain"], c["chain_id"], c["url"]), ("Sepolia", 11155111, "https://sepolia.etherscan.io/tx/0xc1"))
+        self.assertEqual(m["source_label"], "Sepolia")
+        self.cfg["eez"]["history_chain"] = {"label": "old net", "l1_chain_id": 9}
+        self.assertEqual(self.model("r2")["items"][-1]["settlement"]["chain"], "old net")
+
+    def test_live_and_window_public(self):
+        self.rows()
+        self.assertEqual((self.model()["live"], self.model()["window_public"]), (False, False))
+        self.sepolia()
+        self.assertEqual((self.model("r2")["live"], self.model("r2")["window_public"], self.model("cur")["window_public"]), (True, False, True))
+        self.assertTrue(self.model("all")["window_public"])
+
+    def test_not_live_without_a_public_settlement(self):
+        self.sepolia(with_settled=False)
+        m = self.model("cur")
+        self.assertEqual((m["live"], m["window_public"]), (False, True))
+
+    def test_runs_fields(self):
+        self.sepolia()
+        runs = {r["label"]: r for r in self.model()["runs"]}
+        self.assertEqual({k: runs["r2"][k] for k in ("chain", "chain_id", "public", "current", "title")},
+                         {"chain": "local devnet, L1 chain 7331", "chain_id": 7331, "public": False, "current": False, "title": "r2"})
+        self.assertEqual({k: runs["cur"][k] for k in ("chain", "chain_id", "public", "current", "title")},
+                         {"chain": "Sepolia", "chain_id": 11155111, "public": True, "current": True, "title": "Sepolia, from 2027-01-15"})
+
+    def test_older_tracker_output_classifies_by_key_prefix(self):
+        self.sepolia()
+        m = json.loads(json.dumps(self.model("all")))
+        for b in m["batches"]:
+            del b["source"]
+        for r in m["runs"]:
+            del r["history"]
+        del m["devnet"]["history_chain"]
+        again = eez.ranges_view(m, "all")
+        by = {i["eez"]["key"]: i for i in again["items"]}
+        self.assertEqual(by["tx:0xc1"]["settlement"]["chain_id"], 11155111)
+        self.assertEqual({i["settlement"]["chain_id"] for k, i in by.items() if k.startswith("h:") and i["settlement"]}, {7331})
+        self.assertEqual({r["label"]: r["current"] for r in again["runs"]}, {"cur": True, "r2": False, "r1": False})
+        self.assertTrue(again["live"])
+
 
 if __name__ == "__main__":
     unittest.main()
