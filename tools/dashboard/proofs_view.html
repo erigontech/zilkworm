@@ -478,7 +478,7 @@ function blockTable(d, hit){
 function workParts(k, l, d){
   const w = l.work || {}, mine = (d.proofs || []).filter(p => p.system === k), parts = [];
   const same = mine.length > 0 && mine.every(p => p.blocks === mine[0].blocks), nb = same ? `${mine.length} × ${kblock(mine[0].blocks)}` : `${mine.length} proofs`;
-  if (k === "zisk") parts.push(["witness read and upload", (w.witnessMs || 0) + (w.uploadMs || 0)], ["block proofs" + (mine.length && w.blockMs ? ` (${nb})` : ""), w.blockMs], ["fold", w.foldMs], ["wrap", w.wrapMs]);
+  if (k === "zisk") parts.push(["witness read and upload", (w.witnessMs || 0) + (w.uploadMs || 0)], mine.length === 1 ? [kblock(mine[0].blocks), w.blockMs] : ["block proofs" + (mine.length && w.blockMs ? ` (${nb})` : ""), w.blockMs], ...(mine.length > 1 ? [["fold", w.foldMs]] : []), ["wrap", w.wrapMs]);
   else { parts.push(["upload", w.uploadMs]);
     const bm = w.batchMs && w.batchMs.length ? w.batchMs : mine.map(p => p.ms);
     const bsp = p => p && p.first != null && p.last != null ? range(p.first, p.last) : `${(p || {}).blocks || "?"} blocks`;

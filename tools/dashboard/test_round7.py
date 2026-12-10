@@ -252,3 +252,9 @@ class NarrowLayout(unittest.TestCase):
         self.assertIn('pf = h("div", {class:"phonefacts"}, "Accepted in "', read("eez_view.html"))  # hidden columns live in the open row
         self.assertIn(".ip.prove,.ip.settle{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))", css)  # two lanes side by side mid width
         self.assertIn("if (!/\\d/.test(el.textContent)) continue;", read("ui.js"))  # "Matches" stays a value, not a unit
+
+
+class PhoneCells(unittest.TestCase):
+    def test_proofs_cell_wraps_instead_of_clipping(self):
+        phone = read("ui.css")[read("ui.css").index("@media (max-width:759px){"):]
+        self.assertIn(".pf2{display:flex;flex-wrap:wrap;gap:2px 6px;align-items:flex-start}", phone)  # "collecting" under the squares

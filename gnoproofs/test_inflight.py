@@ -47,15 +47,18 @@ class Replay(unittest.TestCase):
     def test_one_10_block_zisk_proof(self):
         ev = load("inflight_10.jsonl")
         v = self.play(ev, self.at(ev, "range", "open"))
-        self.assertEqual((v["state"], v["Blocks"][0], v["ZisK"], v["Airbender"]), ("collecting", "now", ("todo", ["todo", "todo", "todo"]), ("wait", ["wait", "todo", "todo", "todo"])))
+        self.assertEqual((v["state"], v["Blocks"][0], v["ZisK"], v["Airbender"]), ("collecting", "now", ("todo", ["todo", "todo"]), ("wait", ["wait", "todo", "todo", "todo"])))
         v = self.play(ev, self.at(ev, "block", "running"))
-        self.assertEqual((v["state"], v["Blocks"][0], v["ZisK"]), ("proving", "done", ("now", ["now", "todo", "todo"])))
+        self.assertEqual((v["state"], v["Blocks"][0], v["ZisK"]), ("proving", "done", ("now", ["now", "todo"])))
+        self.assertEqual([x["name"] for x in self.item(ev)["steps"][1]["subs"]], ["10-block proof", "wrap"])  # one proof, no fold
         v = self.play(ev, self.at(ev, "airbender", "running"))
         self.assertEqual(v["Airbender"], ("now", ["done", "now"]))  # batch 1 done; batch 2, join, wrap running
         v = self.play(ev, self.at(ev, "block", "done"))
-        self.assertEqual(v["ZisK"], ("now", ["done", "todo", "todo"]))
-        v = self.play(ev, self.at(ev, "fold", "running"))
-        self.assertEqual(v["ZisK"], ("now", ["done", "now", "todo"]))
+        self.assertEqual(v["ZisK"], ("now", ["done", "now"]))  # the wrap follows the proof
+        i = self.at(ev, "fold", "running")
+        v = self.play(ev, i)
+        self.assertEqual(v["ZisK"], ("now", ["done", "now"]))
+        self.assertEqual(self.r.view(inflight.ts(ev[i]["ts"]) + 0.5)["panels"]["zisk"]["stage"], "wrapping")  # the fold window is the wrap
         v = self.play(ev, self.at(ev, "airbender", "done"))
         self.assertEqual(v["Airbender"], ("done", ["done", "done", "done", "done"]))
         self.assertEqual(v["Posted"][0], "todo")
@@ -109,9 +112,11 @@ class Replay(unittest.TestCase):
         self.assertEqual(it["steps"][1]["subs"][0]["name"], "block proofs 1 of 10")
         self.play(ev, self.at(ev, "block", "proven", 4))
         self.assertEqual(self.item(ev)["steps"][1]["subs"][0]["name"], "block proofs 5 of 10")
-        v = self.play(ev, self.at(ev, "block", "done"))
+        i = self.at(ev, "block", "done")
+        v = self.play(ev, i)
         self.assertEqual(v["ZisK"], ("now", ["done", "todo", "todo"]))
-        self.assertEqual(self.item(ev)["steps"][1]["subs"][0]["name"], "5-block proofs")
+        self.assertEqual([x["name"] for x in self.item(ev)["steps"][1]["subs"]], ["5-block proofs", "fold", "wrap"])
+        self.assertEqual(self.r.view(inflight.ts(ev[i]["ts"]) + 0.5)["panels"]["zisk"]["stage"], "folding")  # two proofs: a real fold
         v = self.play(ev, self.at(ev, "settle", "waiting"))
         self.assertEqual((v["ZisK"][0], v["Airbender"][0], v["Posted"][0]), ("done", "now", "now"))
         self.assertEqual(self.item(ev)["steps"][3]["note"], "waiting for the Airbender proof")
@@ -225,7 +230,7 @@ class Panels(unittest.TestCase):
         self.assertEqual((lane(p["airbender"]), p["airbender"]["last"], p["airbender"]["note"]), (("running", A + 5, "batch 2"), A + 9, "join, wrap next"))
         p = R.play(R.at("20650", "fold", "running"))  # blocks of the next range arrive while this one folds
         self.assertEqual((p["blocks"]["first"], p["blocks"]["have"], p["blocks"]["tip"]), (B, 5, 49720655))
-        self.assertEqual(lane(p["zisk"]), ("running", A, "folding"))
+        self.assertEqual(lane(p["zisk"]), ("running", A, "wrapping"))  # one 10-block proof: no fold
         self.assertEqual((lane(p["airbender"]), p["airbender"]["last"], p["airbender"]["prev"]["first"]), (("running", B, "batch 1"), B + 4, A))
         p = R.play(R.at("20650", "settle", "running"))
         self.assertEqual((p["settle"]["state"], p["settle"]["first"], p["settle"]["tx"]), ("sending", A, None))

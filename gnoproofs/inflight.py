@@ -238,12 +238,14 @@ class Ranges:
             z = r["z"]
             if zisk_end(z) and (z.get("wrap") or {}).get("done"):
                 return None
-            for k, nm in (("wrap", "wrapping"), ("fold", "folding")):
+            # one range proof: the fold window is the SNARK wrap
+            after = "folding" if z.get("k") and z["k"] < r["last"] - r["first"] + 1 else "wrapping"
+            for k, nm in (("wrap", "wrapping"), ("fold", after)):
                 d = z.get(k) or {}
                 if d.get("start") and not d.get("done"):
                     return nm, d["start"]
             if z.get("done"):
-                return ("folding", z["done"]) if not (z.get("wrap") or {}).get("start") else None
+                return (after, z["done"]) if not (z.get("wrap") or {}).get("start") else None
             if z.get("start") or z.get("first_proof"):
                 k = z.get("k")
                 nm = "block proofs %d of %d" % (z.get("proven", 0), r["last"] - r["first"] + 1) if k and k < r["last"] - r["first"] + 1 else "proving"
@@ -405,11 +407,12 @@ class Ranges:
             done = z.get("done") is not None
             out.append(sub("block proofs %d of %d" % (z.get("proven", 0), n) if not done else "%d-block proofs" % k,
                            "done" if done else "now" if start else "todo", start, ms_between(start, z.get("done")) if done else None))
-        else:
-            out.append(sub("%d-block proof" % n, "done" if z.get("done") else "now" if z.get("start") else "wait" if r.get("blocks_at") else "todo",
-                           z.get("start") or r.get("blocks_at"), z.get("ms") if z.get("done") else None))
-        out += [stage_sub("fold", z.get("fold")), stage_sub("wrap", z.get("wrap"))]
-        return out
+            return out + [stage_sub("fold", z.get("fold")), stage_sub("wrap", z.get("wrap"))]
+        out.append(sub("%d-block proof" % n, "done" if z.get("done") else "now" if z.get("start") else "wait" if r.get("blocks_at") else "todo",
+                       z.get("start") or r.get("blocks_at"), z.get("ms") if z.get("done") else None))
+        f, w = z.get("fold") or {}, z.get("wrap") or {}  # the wrap runs in the fold window
+        st = f.get("start") or w.get("start") or (z.get("done") if z.get("done") else None)
+        return out + [sub("wrap", "done" if w.get("done") else "now" if st else "todo", st, ms_between(st, w.get("done")) if w.get("done") else None)]
 
     def air_subs(self, r):
         a = r["a"]
