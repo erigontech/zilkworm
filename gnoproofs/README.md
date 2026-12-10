@@ -76,6 +76,7 @@ A status is downgraded and checked again when its evidence goes (a reorg or a se
 |---|---|
 | `loop_behind` | The settling loop's status says it is behind. One per lag episode: the loop's `behind:` warning is appended to it (or opens it when no status episode is within 5 minutes) and opens no `loop_warning`. A flag raised again within 5 minutes reopens the same incident |
 | `settle_dropped` | The loop reported a settlement transaction, but 10 minutes later, with the tracker's scan of that contract past its L1 block, there is no RangeVerified log for the range. Resolved if the log appears |
+| `settlement_reorged` | Recorded with status `reorged`: a stored RangeVerified log within `settle_recheck_depth` (64) blocks of the L1 head sits in a block that the chain replaced (the block hash differs and the transaction receipt does not name the stored block) |
 
 A stored block whose child names another parent hash is read again, with its child, and every proof, range and settlement that touches it is checked again.
 
@@ -85,6 +86,7 @@ A stored block whose child names another parent hash is read again, with its chi
 |---|---|
 | settled | The tracker read the contract's `RangeVerified` log for it; "Settled through" is the terminal of the newest such log |
 | confirming | The loop reported a mined transaction, the log is not read yet |
+| L1 reorg | Every settlement poll reads again the block of each stored log within `settle_recheck_depth` (64) blocks of the L1 head. A replaced block drops its logs, rewinds that contract's scan to the block before and records `settlement_reorged`: the range is confirming again, settled when the log is read on the new chain, failed (`settle_dropped`) when the scan passes its block without it |
 | failed | A leg failed, the transaction reverted, or the posted transaction never produced a log (`settle_dropped`) |
 
 `python3 -I gnoproofs/resolve.py --config <config.json> --list` lists open incidents; `--id N --reason TEXT` closes one (`missed_blocks` also records a skipped span; `--recheck` re-verifies a `publics_mismatch` proof against a re-fetched parent block). Local CLI on the database, no API write path.

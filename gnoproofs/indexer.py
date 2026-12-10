@@ -1082,6 +1082,35 @@ class Indexer:
             if c.get("retired"):
                 self.scan_finished(db, c, last, latest, time.time())
                 db.commit()
+        for c in {c["chain_id"]: c for c in self.settle_contracts(db)}.values():
+            if c["chain_id"] in heads:
+                self.recheck_settlements(db, c, heads[c["chain_id"]], time.time())
+                db.commit()
+
+    def recheck_settlements(self, db, ch, head, now):
+        """A RangeVerified log within settle_recheck_depth of the L1 head whose block was replaced is dropped and read again."""
+        depth = self.cfg.get("settle_recheck_depth", SCAN_MARGIN)
+        rows = db.execute("""SELECT DISTINCT anvil_block, block_hash FROM settlement WHERE chain_id=? AND block_hash IS NOT NULL
+            AND anvil_block>=?""", (ch["chain_id"], head - depth)).fetchall()
+        for bn, bh in rows:
+            b = rpc(ch["rpc"], "eth_getBlockByNumber", [hex(bn), False])
+            self.state["settle_rechecked"] = self.state.get("settle_rechecked", 0) + 1
+            if not b or b["hash"].lower() == bh.lower():
+                continue
+            for s in db.execute("SELECT * FROM settlement WHERE chain_id=? AND anvil_block=? AND block_hash=?",
+                                (ch["chain_id"], bn, bh)).fetchall():
+                rc = rpc(ch["rpc"], "eth_getTransactionReceipt", [s["tx_hash"]])
+                if rc and (rc.get("blockHash") or "").lower() == bh.lower():  # that node is behind, the log stands
+                    continue
+                db.execute("DELETE FROM settlement WHERE tx_hash=?", (s["tx_hash"],))
+                name = "chain:%s:%s" % (ch["chain_id"], s["contract"])
+                self.cur_set(db, name, min(self.cur_get(db, name, bn - 1), bn - 1))
+                db.execute("UPDATE contract SET scan_done=0 WHERE chain_id=? AND address=?", (ch["chain_id"], s["contract"]))
+                self.state["settle_reorged"] = self.state.get("settle_reorged", 0) + 1
+                self.incident(db, f"settlement_reorged:{s['tx_hash']}:{bh}", "settlement_reorged", None, s["anchor_number"] + 1,
+                              s["terminal_number"], f"L1 block {bn} {bh} that held the RangeVerified log of transaction {s['tx_hash']} "
+                              f"was replaced by {b['hash'].lower()}; the range is confirming again until the log is read on the new chain",
+                              now, "reorged")
 
     def retired(self):
         return set((getattr(self, "cfg", None) or {}).get("retired_provers") or [])

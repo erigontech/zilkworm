@@ -352,6 +352,78 @@ class Contracts(unittest.TestCase):
                 self.assertEqual([(d["address"], d["ranges"], d["first_block"], d["last_block"]) for d in got], [(cur, 0, None, None), (old, 1, 10, 19)])
 
 
+class SettlementReorg(unittest.TestCase):
+    """A Sepolia reorg after the RangeVerified log was read sends the range back to confirming, then to the dropped path."""
+
+    def setUp(self):
+        from unittest import mock
+        self.db, self.ix = mkdb_chains(), Fake()
+        self.ix.settle_src = None
+        self.addr = "0x" + "aa" * 20
+        self.ix.cfg = {"settlement_chains": [{"name": "Sepolia", "chain_id": 11155111, "rpc": "https://x",
+                                              "contracts": [{"address": self.addr, "from_block": 100}]}]}
+        self.chain = {"head": 182, "blocks": {150: H("e")}, "logs": {150: H("e")}, "receipt": H("e")}
+        self.calls = []
+        p = mock.patch.object(indexer, "rpc", self.rpc)
+        p.start()
+        self.addCleanup(p.stop)
+        self.db.execute("""INSERT INTO aggregate(prover_id,range_from,range_to,status,tx_hash,proven_at,settle_note,settle_block,settle_contract)
+            VALUES('z',10,19,'done',?, ?, '2 of 2 on Sepolia', 150, ?)""", (H("1"), NOW - 3600, self.addr))
+
+    def rpc(self, url, method, params, timeout=10):
+        self.calls.append(method)
+        c = self.chain
+        if method == "eth_blockNumber":
+            return hex(c["head"])
+        if method == "eth_getBlockByNumber":
+            return {"hash": c["blocks"].get(int(params[0], 16), H("0")), "timestamp": "0x10"}
+        if method == "eth_getTransactionReceipt":
+            return {"gasUsed": "0x1", "status": "0x1", "blockHash": c["receipt"]} if c["receipt"] else None
+        lo, hi = int(params[0]["fromBlock"], 16), int(params[0]["toBlock"], 16)
+        return [{"topics": [indexer.RANGE_VERIFIED_MULTI_TOPIC, "0x%064x" % 9, "0x%064x" % 19], "blockNumber": hex(bn), "logIndex": "0x0",
+                 "blockHash": bh, "transactionHash": H("1"), "data": "0x" + "11" * 32 + "22" * 32 + "33" * 32 + "%064x" % 3 + "%064x" % 0}
+                for bn, bh in c["logs"].items() if lo <= bn <= hi]
+
+    def poll(self):
+        self.ix.state["settle_polled"] = 0
+        self.ix.read_settle_chains(self.db)
+
+    def row(self):
+        r = self.db.execute("SELECT anvil_block, block_hash, status FROM settlement").fetchone()
+        return tuple(r) if r else None
+
+    def test_replaced_block_rereads_the_log_on_the_new_chain(self):
+        self.poll()
+        self.assertEqual(self.row(), (150, H("e"), "confirmed"))
+        self.chain.update(blocks={150: H("f"), 152: H("9")}, logs={152: H("9")}, receipt=H("9"))
+        self.poll()
+        self.assertIsNone(self.row())
+        self.assertEqual(status(self.db, f"settlement_reorged:{H('1')}:{H('e')}"), "reorged")
+        self.assertEqual(self.db.execute("SELECT value FROM cursor WHERE name=?", ("chain:11155111:" + self.addr,)).fetchone()[0], "149")
+        self.poll()
+        self.assertEqual(self.row(), (152, H("9"), "confirmed"))
+        self.assertEqual(self.ix.state["settle_reorged"], 1)
+
+    def test_log_gone_for_good_fails_as_dropped(self):
+        self.poll()
+        self.chain.update(blocks={150: H("f")}, logs={}, receipt=None)
+        self.poll()
+        self.poll()
+        self.assertIsNone(self.row())
+        self.ix.unconfirmed(self.db, NOW)
+        self.assertEqual(status(self.db, "settle_dropped:10-19"), "open")
+
+    def test_lagging_node_and_deep_logs_are_left_alone(self):
+        self.poll()
+        self.chain["blocks"] = {150: H("f")}
+        self.poll()
+        self.assertEqual(self.row(), (150, H("e"), "confirmed"))
+        self.chain["head"] = 150 + 64 + 1
+        self.calls.clear()
+        self.poll()
+        self.assertNotIn("eth_getBlockByNumber", self.calls)
+
+
 class Resolve(unittest.TestCase):
     def setUp(self):
         self.db, self.ix = mkdb(), Fake()
