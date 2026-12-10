@@ -305,3 +305,37 @@ class Polling(unittest.TestCase):
             self.assertNotRegex(src, r"setInterval\((tick|paintProofs|pollFlight)|setTimeout\(pollFlight|loadLogs\(false\); \}, 3000\)", p)
             self.assertIn("UI.poll(tick, ", src, p)
         self.assertIn('UI.poll(paintProofs, 10000);', read("index.html"))
+
+
+FLIGHT_JS = r"""
+const lanes = [], UI = {lane:(c, n, w, st, ex) => (lanes.push([c, n, w, [].concat(st).map(x => typeof x === "string" ? x : "<clock>").join(""), ex]), {})};
+const h = () => ({}), clear = () => ({append(){}}), $ = () => null, dur = x => x + " s", span = r => r.first + "-" + r.last, clk = () => "<clock>";
+const txLink = t => t, now = () => 1000, feedOk = () => true;
+let G = {rows:%s}, fOk = Date.now(), F = {now:1000, ranges:{panels:{settle:%s}}};
+const batches = () => G.rows;
+%s
+flight(); console.log(JSON.stringify(lanes));
+"""
+
+
+class EezForwarding(unittest.TestCase):
+    def run_flight(self, rows, settle):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        src = read("eez_view.html")
+        fn = src[src.index("function flight(){"):src.index("async function pollFlight(){")]
+        return json.loads(subprocess.run([node, "-e", FLIGHT_JS % (json.dumps(rows), json.dumps(settle), fn)], capture_output=True, text=True, check=True).stdout)
+
+    def test_confirming_range_shows_while_the_last_accepted_equals_the_registry(self):
+        rows = [dict(first=71, last=80, at=990, tx="0xa")]
+        prev = dict(first=71, last=80, at=990, tx="0xa")
+        got = self.run_flight(rows, dict(state="confirming", first=81, last=90, start=995, note="in the EEZ registry", prev=prev))
+        self.assertEqual(got, [["now", "Forwarding", "81-90", "confirming <clock>", "in the EEZ registry"], ["done", "Last accepted", "71-80", "2 of 2 · <clock>", "0xa"]])
+        got = self.run_flight(rows, dict(state="sending", first=81, last=90, start=995, note="to Sepolia", prev=prev))
+        self.assertEqual(got[0], ["now", "Forwarding", "81-90", "sending <clock>", "to Sepolia"])
+
+    def test_idle_and_a_newer_acceptance_from_the_tracker(self):
+        rows = [dict(first=71, last=80, at=990, tx="0xa")]
+        got = self.run_flight(rows, dict(state="idle", prev=dict(first=81, last=90, at=999, tx="0xb")))
+        self.assertEqual(got, [["idle", "Forwarding", "idle", "nothing to forward", None], ["done", "Last accepted", "81-90", "2 of 2 · <clock>", "0xb"]])

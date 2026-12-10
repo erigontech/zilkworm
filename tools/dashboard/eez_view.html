@@ -142,9 +142,11 @@ function hero(){
 }
 const clk = (t, sk, post) => h("span", {"data-since":String(t - sk), "data-post":post || null}, dur(Math.max(0, Date.now() / 1000 - (t - sk))) + (post || ""));
 function flight(){
-  const bs = batches(), last = bs[0], acc = maxOf(bs.map(r => r.last)), sk = F ? F.now - fOk / 1000 : 0, age = F ? (Date.now() - fOk) / 1000 : 0;
-  const ps = ((((F || {}).ranges || {}).panels || {}).settle || {}).prev, next = acc != null && ps && ps.last > acc ? ps : null;
-  const cur = next ? UI.lane("now", "Forwarding", span(next), ["to the registry ", clk(next.at, sk)], "verified on Sepolia, not accepted yet")
+  const sk = F ? F.now - fOk / 1000 : 0, age = F ? (Date.now() - fOk) / 1000 : 0;
+  // the tracker's settle panel: settled means accepted by the registry
+  const S = (((F || {}).ranges || {}).panels || {}).settle || {}, ps = S.prev, fb = batches()[0];
+  const last = ps && ps.first != null && (!fb || ps.last > fb.last) ? ps : fb;
+  const cur = S.first != null && (S.state === "sending" || S.state === "confirming") ? UI.lane("now", "Forwarding", span(S), [S.state + " ", clk(S.start, sk)], S.note || null)
     : UI.lane("idle", "Forwarding", "idle", feedOk() ? "nothing to forward" : "no data from the registry yet", null);
   const done = last ? UI.lane("done", "Last accepted", span(last), ["2 of 2 · ", clk(last.at, 0, " ago")], txLink(last.tx, "txbig"))
     : UI.lane("idle", "Last accepted", null, "no range accepted yet", null);
