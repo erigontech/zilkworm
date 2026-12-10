@@ -286,7 +286,7 @@ An `interrupted` event has the same fields as the `failed` event of its kind, wi
 
 | Warning `code` | When |
 |---|---|
-| `no_witness_generator` | `--witness-generator` is absent: the circuit cross-check of folds is skipped. Written before any job; the same text goes to stderr |
+| `no_witness_generator` | `--witness-generator` is absent with `--backend mock`, the only backend that runs the check: the circuit cross-check of folds is skipped. Written before any job; the same text goes to stderr |
 | `reorg_detected` | Cached witnesses were dropped because they do not chain to the canonical chain (dump source only); `message` names the blocks and the reason |
 
 ### Stage timers ride on the events and manifests

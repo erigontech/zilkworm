@@ -883,7 +883,7 @@ int Driver::run_locked() {
         err_ << "warning: " << r.error().message << "\n";
     sweep_stray_temps();
 
-    if (o_.keys.witness_generator.empty()) {
+    if (o_.backend == "mock" && o_.keys.witness_generator.empty()) {  // only the mock backend runs the cross-check
         const Span ws;
         json w = base_event("run", "warning", ws);
         w["event"] = "warning";
