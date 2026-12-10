@@ -157,17 +157,19 @@ class TimeColumn(unittest.TestCase):
 
 
 class OpenIncidents(unittest.TestCase):
-    def test_health_counts_ranges_when_the_tracker_sends_them(self):
-        self.assertEqual(pv.health(health_input(), 125, NOW)["why"], "2 incidents open, last 24 h")
+    def test_open_incidents_stay_out_of_the_head(self):
         h = pv.health(health_input(1), 125, NOW)
-        self.assertEqual((h["why"], h["open"], h["open_ranges"]), ("2 incidents open (1 range), last 24 h", 2, 1))
+        self.assertEqual((h["kind"], h["why"], "open" in h), ("good", "", False))
+        src = page()
+        self.assertIn('$("why").textContent = hl.why || "";', src)
+        self.assertNotIn("hl.gaps", src)
 
     def test_page_subtitle(self):
         out = run_js(page(), ["const plural", "function gapNote"], "[gapNote({failed:1}, 2, 1), gapNote({}, 3), gapNote({jumps:2}, 0, 4)]",
                      prelude='const WLBL = {"1h":"last hour"}; let W = "1h";\n')
         self.assertEqual(out, ["1 failed range in the last hour · 2 incidents open (1 range), last 24 h",
                                "no failed range or jump in the last hour · 3 incidents open, last 24 h", "2 jumps in the last hour"])
-        self.assertIn("gapNote(t, hl.open, hl.open_ranges)", page())
+        self.assertIn("gapNote(t, open, i.open_ranges)", page())  # in the Incidents panel
 
 
 class Contracts(unittest.TestCase):
@@ -196,7 +198,8 @@ class Contracts(unittest.TestCase):
     def test_page_opens_the_list_from_the_contract_line(self):
         src = page()
         self.assertIn('id="cons"', src)
-        self.assertIn('href:"#cons"', src)
+        self.assertIn('` ${int(n.count)} in 24 h`', src)  # moved from the contract line
+        self.assertNotIn("in 24 h", src[src.index("function contract()"):src.index("// every recorded contract")])
         self.assertIn("/api/proofs/contracts?limit=50", src)
         self.assertIn("c.retired_inferred", src)
         self.assertIn('h("td", {title:c.reason || ""}', src)
@@ -239,6 +242,104 @@ class NearestRank(unittest.TestCase):
         self.assertIn("`${k}, ${NEAREST}`", src)
         self.assertEqual(page("eez_view.html").count("by nearest rank"), 10)
         self.assertEqual(len(re.findall(r'class="foot" title="p\d\d, nearest rank', page("index.html"))), 3)
+
+SOURCES = {"repo": {"commit": "acabb58c5d47a835", "commit_url": "https://g/tree/acabb58c5d47a835"},
+           "guest": {"text": "One guest program.", "dirs": [{"label": "ZisK guest source", "url": "https://g/zisk"}], "zisk_elf_sha256": "0x" + "e7" * 32},
+           "zkvms": [{"name": "ZisK", "text": "Folded, then wrapped.", "version": "1.4.0-alpha", "version_url": "https://g/v1.4.0", "commit": "64a1f166", "commit_url": "https://g/c/64a1"},
+                     {"name": "Airbender", "text": "Joined, hash-based wrap.", "commit": "1132405b", "commit_url": "https://g/c/1132", "pq": True}],
+           "contracts": [{"label": "Range verifier", "address": "0x878dd6790da59d17e2b3036608aa414a9159d759", "url": "https://e/address/0x878d"}],
+           "eez": [{"name": "eez-rollup0", "url": "https://g/eez"}]}
+
+# minimal DOM for ui.js in node: elements keep tag, attributes and children
+DOM = r"""
+class El { constructor(t){ this.tag = t; this.attrs = {}; this.kids = []; this.style = {}; this.classList = {add(){}, remove(){}, toggle(){}, contains(){ return false; }}; this.dataset = {}; }
+  setAttribute(k, v){ this.attrs[k] = String(v); } removeAttribute(k){ delete this.attrs[k]; } getAttribute(k){ return this.attrs[k]; }
+  set className(v){ this.attrs.class = v; } get className(){ return this.attrs.class || ""; }
+  append(...cs){ for (const c of cs) this.kids.push(typeof c === "object" ? c : String(c)); } appendChild(c){ this.kids.push(c); return c; }
+  get firstChild(){ return this.kids[0]; } removeChild(c){ this.kids.splice(this.kids.indexOf(c), 1); }
+  set textContent(v){ this.kids = [String(v)]; } get textContent(){ return this.kids.map(k => typeof k === "string" ? k : k.textContent).join(""); }
+  set innerHTML(v){ this.kids = []; } }
+const links = e => typeof e === "string" ? [] : (e.tag === "a" ? [[e.attrs.href, e.textContent, e.attrs.target, e.attrs.rel]] : []).concat(...e.kids.map(links));
+globalThis.document = {createElement: t => new El(t), createElementNS: (n, t) => new El(t), getElementById: () => null, body: new El("body"), documentElement: new El("html")};
+globalThis.location = {search: ""}; globalThis.localStorage = {getItem(){ return null; }, setItem(){}}; globalThis.addEventListener = () => {}; globalThis.window = globalThis;
+"""
+
+
+def tracker_view(fetch):
+    class Feed:
+        lock, rows, version = threading.Lock(), {}, "v"
+    return pv.View(dict(network="gnosis"), Feed(), pv.Tracker("http://t", fetch, start=False))
+
+
+class Sources(unittest.TestCase):
+    def test_proxy_caches_and_reports_errors(self):
+        asked = []
+
+        def fetch(base, path, timeout=20):
+            asked.append(path)
+            return SOURCES
+        v = tracker_view(fetch)
+        body, ctype = v.get("/api/proofs/sources", {})
+        self.assertEqual((json.loads(body), ctype), (SOURCES, "application/json"))
+        v.get("/api/proofs/sources", {})
+        self.assertEqual(asked, ["/api/sources"])  # 60 s cache
+        v = tracker_view(lambda *a, **k: (_ for _ in ()).throw(OSError("refused")))
+        self.assertEqual(json.loads(v.get("/api/proofs/sources", {})[0]), {"error": "OSError"})
+
+    def test_page_renders_the_block_from_the_api(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        body = tracker_view(lambda *a, **k: SOURCES).get("/api/proofs/sources", {})[0].decode()
+        src = page()
+        js = (DOM + open(os.path.join(HERE, "ui.js")).read() + "\nconst {$: _unused} = UI; const host = new El('div'); const $ = id => host;\n"
+              + "globalThis.fetch = async () => ({json: async () => (%s)});\n" % body + re.search(r"^async function sourcesPanel.*$", src, re.M).group(0) + "\n"
+              + "sourcesPanel().then(() => console.log(JSON.stringify({text: host.textContent, links: links(host)})));")
+        out = json.loads(subprocess.run([node, "-e", js], capture_output=True, text=True, check=True).stdout)
+        for want in ("Guest program", "One guest program.", "ZisK", "Airbender", "Range verifier", "This deployment"):
+            self.assertIn(want, out["text"])
+        self.assertNotIn("eez-rollup0", out["text"])  # EEZ sources only on the EEZ page
+        self.assertNotIn("https://", out["text"])
+        self.assertIn(["https://g/v1.4.0", "1.4.0-alpha", "_blank", "noopener noreferrer"], out["links"])
+        self.assertIn(["https://e/address/0x878d", "0x878d…d759", "_blank", "noopener noreferrer"], out["links"])
+        self.assertIn('UI.refs($("srcBody"), await UI.sources(), {eez:false})', src)
+
+    def test_no_raw_url_text_in_the_page(self):
+        src = page()
+        self.assertNotIn("https://", src)
+        self.assertNotIn("http://", src)
+
+
+class SharedLayer(unittest.TestCase):
+    def test_page_uses_ui_css_and_ui_js_only(self):
+        src = page()
+        self.assertIn('<link rel="stylesheet" href="/ui.css">', src)
+        self.assertIn('<header class="top" id="top" data-page="proofs"></header><script src="/ui.js"></script>', src)
+        for gone in ("--plane:#", "applyTheme(", "zdash.theme", "<nav", "const NS =", "function h(", "window.UI", "const UI"):
+            self.assertNotIn(gone, src)
+        self.assertIn("UI.onTheme(", src)
+
+    def test_quiet_rows_and_low_priority_columns(self):
+        src = page()
+        self.assertIn('UI.note("2 of 2", TWO_NOTE)', src)
+        note = re.search(r'const TWO_NOTE = "([^"]+)";', src).group(1)
+        for want in ("ZisK range proof", "Airbender range proof", "settlement contract"):
+            self.assertIn(want, note)
+        heads = re.search(r"const HEADS = (\[.*\]);", src).group(1)
+        self.assertEqual(re.findall(r'\["(Proofs ready|Settled in|Transaction)", "([^"]*)"', heads),
+                         [("Proofs ready", "num lowpri"), ("Settled in", "num lowpri"), ("Transaction", "lowpri")])
+        out = run_js(src, ["const DOT", "const g ="], '[g("good", "settled"), g("critical", "failed"), g("pending", "confirming")]',
+                     prelude='const STUBDOT = 1;\n')
+        self.assertEqual(out, ["settled", "failed", "confirming"])
+        self.assertIn("DOT = {good:\"dot ok\", pending:\"dot idle\", idle:\"dot\", critical:null}", src)
+        self.assertIn('h("tr", {class:"quiet gap"}', src)
+
+    def test_about_panels_in_order_with_incidents_last(self):
+        src = page()
+        body = src[src.index('<section class="panels"'):src.index("</main>")]
+        ids = re.findall(r'<details class="pan[^"]*" id="(\w+)"', body)
+        self.assertEqual(ids, ["cost", "cons", "psys", "srcs", "ver", "gloss", "inc"])
+        self.assertNotIn("<b>", src[src.index("function incidents"):src.index("// ---------- ranges")].replace('h("b"', ""))
 
 
 if __name__ == "__main__":

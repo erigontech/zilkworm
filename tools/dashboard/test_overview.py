@@ -43,19 +43,57 @@ class Served(unittest.TestCase):
         with op.open(f"http://127.0.0.1:{self.port}{path}", timeout=5) as r:
             return r.read().decode()
 
-    def test_band_is_one_sentence_with_proofs_link(self):
-        page = self.get("/")
-        self.assertIn("Gnosis execution proved in 10-block ranges by ZisK and Airbender and settled 2 of 2 on Sepolia, a test network; demo, not production.", page)
-        self.assertIn('<a href="/proofs">Proofs</a></p>', page)
-        self.assertNotIn('id="bandMode"', page)
-        self.assertNotIn("—", page)
+    def test_shared_style_and_script_served_same_origin(self):
+        op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        for path, ctype, want in (("/ui.css", "text/css", "--plane"), ("/ui.js", "text/javascript", "window.UI")):
+            with op.open(f"http://127.0.0.1:{self.port}{path}", timeout=5) as r:
+                self.assertTrue(r.headers["Content-Type"].startswith(ctype), path)
+                self.assertIn("style-src 'self'", r.headers["Content-Security-Policy"])
+                self.assertIn(want, r.read().decode())
+        for name in ("ui.css", "ui.js"):
+            with open(os.path.join(HERE, name)) as f:
+                self.assertNotRegex(f.read(), r"https?://(?!www\.w3\.org/2000/svg)", name)
 
-    def test_no_footnote_under_sync_strip(self):
+    def test_page_uses_shared_layer(self):
         page = self.get("/")
-        self.assertNotIn('class="caps"', page)
-        self.assertNotIn("Valid: blocks the node reported", page)
-        for label in ("Errors", "Valid", "Invalid", "Uptime"):
-            self.assertRegex(page, rf'<div [^>]*title="[^"]+"><dt>{label}</dt>')
+        self.assertIn('<link rel="stylesheet" href="/ui.css">', page)
+        self.assertIn('<header class="top" id="top" data-page="overview"></header><script src="/ui.js"></script>', page)
+        self.assertNotIn("--plane:", page)
+        self.assertNotIn("function applyTheme", page)
+        self.assertNotIn('<nav aria-label="Sections">', page)
+        self.assertIn('UI.current(view)', page)
+        self.assertIn('location.hash === "#logs"', page)
+        self.assertIn('(view === "logs" ? "Logs · " : "") + "zilkworm-node"', page)
+
+    def test_overview_starts_with_live_state_no_band_no_failure(self):
+        page = self.get("/")
+        for gone in ("What this is", "bandWhat", 'id="band"', "Last failure", "/proofs?block=", "Errors in the log", "errcard"):
+            self.assertNotIn(gone, page)
+        self.assertNotIn("—", page)
+        head = page[page.index('<div class="head">'):page.index('id="kpis"')]
+        for gone in ("hErr", "hInv", "Errors", "Invalid"):
+            self.assertNotIn(gone, head)
+        self.assertIn('id="status" class="pill"', head)
+
+    def test_kpi_strip_holds_proving_and_node_figures(self):
+        page = self.get("/")
+        strip = page[page.index('id="kpis"'):page.index('class="ovgrid"')]
+        for want in ("Proved through", "Settled through", "Throughput", "Block time, ms", "Last block processed", "Gas per block, mean", "Txs per block, mean",
+                     'id="kProved"', 'id="kSettled"', 'id="heroV"', 'id="btP99"', 'id="headV"', 'id="miniGas"', 'id="miniTxs"', "node execution, not proving"):
+            self.assertIn(want, strip)
+        self.assertIn("behind the head", page)
+        self.assertIn("api/proofs?limit=1", page)
+
+    def test_side_column_order_and_neutral_counts(self):
+        page = self.get("/")
+        side = page[page.index('<div class="side">'):page.index('id="v-logs"')]
+        order = [side.index(x) for x in ("<h2>System</h2>", "<h2>Processing stages</h2>", "<h2>Txfeed</h2>", "Recent errors")]
+        self.assertEqual(order, sorted(order))
+        counts = side[side.index('class="hkv"'):]
+        for label in ("Valid", "Invalid", "Errors", "Uptime"):
+            self.assertRegex(counts, rf'<div [^>]*title="[^"]+"><dt>{label}</dt>')
+        self.assertNotIn('classList.toggle("bad"', page)
+        self.assertNotIn("note_post", page)
 
     def test_uptime_hides_and_one_sync_state(self):
         page = self.get("/")
@@ -63,10 +101,14 @@ class Served(unittest.TestCase):
         self.assertIn('classList.toggle("hidden", upV == null)', page)
         self.assertNotIn("syncBadge", page)
 
-    def test_failure_range_is_the_link(self):
+    def test_log_levels_quiet_info_no_wash(self):
         page = self.get("/")
-        self.assertIn('h("a", {href:`/proofs?block=${f.first}`}, `${int(f.first)}–${int(f.last)}`)', page)
-        self.assertNotIn('"open")]', page)
+        self.assertIn(".lr .lv{font-weight:600;color:var(--ink3)}", page)
+        self.assertIn(".lr.warn .lv{color:var(--warn)}", page)
+        self.assertIn(".lr.error .lv{color:var(--bad)}", page)
+        self.assertNotRegex(page, r"\.lr\.(warn|error)\{[^}]*background")
+        self.assertIn(".logbar{position:sticky;top:var(--bar-h)", page)
+        self.assertIn("font:12.5px/1.5 var(--mono-f)", page)
 
     def test_block_numbers_use_separators(self):
         page = self.get("/")

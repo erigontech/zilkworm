@@ -72,19 +72,18 @@ class Health(unittest.TestCase):
         self.assertEqual(pv.health(d, 125, NOW), dict(kind="critical", label="Settlement halted", why="anchor replaced"))
         self.assertEqual(pv.health(ranges(loop={}, last_settlement=None), 125, NOW)["kind"], "idle")
 
-    def test_recent_or_open_failure_or_jump_is_amber(self):
+    def test_past_failures_jumps_and_open_incidents_leave_the_pill_on_now(self):
+        good = dict(kind="good", label="Proving and settling 2 of 2 on Sepolia", why="")
         d = ranges()
-        d["incidents"] = {"items": [{"kind": "jump", "at": NOW - 600, "first": 1, "last": 9}]}
-        self.assertEqual(pv.health(d, 125, NOW), dict(kind="warning", label="Proving and settling, with gaps", why="1 incident in the last hour",
-                                                      gaps=True, open=0))
+        d["incidents"] = {"items": [{"kind": "jump", "at": NOW - 600, "first": 1, "last": 9}], "open_ranges": 1}
+        self.assertEqual(pv.health(d, 125, NOW), good)
         d["incidents"]["items"] = [{"kind": "failure", "at": NOW - 9000, "open": True, "first": 1, "last": 10},
-                                   {"kind": "failure", "at": NOW - 9000, "open": True, "first": 1, "last": 10}]
-        self.assertEqual(pv.health(d, 125, NOW)["why"], "2 incidents open, last 24 h")
-        d["incidents"]["items"].append({"kind": "jump", "at": NOW - 60, "first": 11, "last": 20})
-        self.assertEqual((pv.health(d, 125, NOW)["why"], pv.health(d, 125, NOW)["open"]), ("1 incident in the last hour · 2 incidents open, last 24 h", 2))
-        d["incidents"]["items"].pop()
-        d["incidents"]["items"][0]["open"] = d["incidents"]["items"][1]["open"] = False
-        self.assertEqual(pv.health(d, 125, NOW)["kind"], "good")
+                                   {"kind": "failure", "at": NOW - 60, "open": True, "first": 11, "last": 20},
+                                   {"kind": "jump", "at": NOW - 60, "first": 21, "last": 30}]
+        self.assertEqual(pv.health(d, 125, NOW), good)
+        d["loop"]["behind"] = True
+        self.assertEqual(pv.health(d, 125, NOW)["kind"], "warning")
+        self.assertNotIn("incident", pv.RULE.split(".")[1] + pv.RULE.split(".")[2])
 
 
 class Metrics(unittest.TestCase):
@@ -219,8 +218,16 @@ class Pages(unittest.TestCase):
 
     def test_one_nav_on_every_page(self):
         want = ["Overview", "Logs", "Proofs", "EEZ"]
+        ui = self.read("ui.js")
+        nav = ui[ui.index("const NAV = ["):ui.index("const THEMES")]
+        self.assertEqual(re.findall(r'"(/[^"]*)", "([A-Za-z]+)"', nav), list(zip(["/#overview", "/#logs", "/proofs", "/eez"], want)))
         for name in ("proofs_view.html", "eez_view.html"):
-            nav = re.search(r"<nav.*?</nav>", self.read(name), re.S).group(0)
+            page = self.read(name)
+            if 'id="top" data-page=' in page:  # shared top bar from ui.js
+                self.assertNotIn("<nav", page, name)
+                self.assertRegex(page, r'<header class="top" id="top" data-page="\w+"></header><script src="/ui.js"></script>', name)
+                continue
+            nav = re.search(r"<nav.*?</nav>", page, re.S).group(0)
             self.assertEqual(re.findall(r"</svg>([A-Za-z]+)</a>", nav), want, name)
             self.assertEqual(re.findall(r'href="([^"]+)"', nav), ["/#overview", "/#logs", "/proofs", "/eez"], name)
         self.assertFalse(os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "proving_view.html")))
@@ -229,10 +236,10 @@ class Pages(unittest.TestCase):
         for name in ("proofs_view.html", "eez_view.html"):
             page = self.read(name)
             urls = set(re.findall(r"https?://[^\s\"'<>)]+", page))
-            self.assertEqual(urls, {"http://www.w3.org/2000/svg"}, name)
+            self.assertLessEqual(urls, {"http://www.w3.org/2000/svg"}, name)
             self.assertNotRegex(page, r"(?i)\bleaf\b", name)
-            self.assertNotRegex(page, r"(?i)<link|@import|src=\"(?!/zilkworm-logo)", name)
-            self.assertIn('data-theme="dark"', page, name)
+            self.assertNotRegex(page, r'(?i)<link(?! rel="stylesheet" href="/ui\.css">)|@import|src="(?!/zilkworm-logo|/ui\.js")', name)
+            self.assertTrue('data-theme="dark"' in page or 'href="/ui.css"' in page, name)
 
     def test_proofs_page_has_no_skipped_state(self):
         page = self.read("proofs_view.html")
@@ -260,7 +267,8 @@ class Pages(unittest.TestCase):
     def test_proofs_page_order_header_and_words(self):
         page = self.read("proofs_view.html")
         body = page[page.index("<main"):page.index("</main>")]
-        order = ['id="what"', 'id="contract"', 'class="charts"', 'id="inc"', 'id="ranges"', "About this deployment", 'id="cost"', 'id="gloss"']
+        order = ['id="pill"', 'id="what"', 'id="contract"', 'id="tHead"', 'class="charts"', 'id="ranges"', "About this deployment", 'id="cost"', 'id="cons"',
+                 'id="psys"', 'id="srcs"', 'id="ver"', 'id="gloss"', 'id="inc"']
         self.assertEqual([body.index(x) for x in order], sorted(body.index(x) for x in order))
         self.assertNotIn("c.reason}", page)
         self.assertIn("title:c.reason", page)
@@ -294,6 +302,9 @@ class Pages(unittest.TestCase):
     def test_settled_chart_marks_open_and_empty_buckets(self):
         page = self.read("proofs_view.html")
         self.assertIn('c.ranges === 1 ? " range accepted" : " ranges accepted"', page)
+        cols = page[page.index("function columns"):page.index("const nostage")]
+        self.assertNotIn("--warning", cols)  # a gap is a plain empty bucket
+        self.assertNotIn("none settled", cols)
         node = shutil.which("node")
         if not node:
             self.skipTest("node not installed")
@@ -323,12 +334,14 @@ class Pages(unittest.TestCase):
 
 
 class OverviewPage(unittest.TestCase):
-    def test_overview_says_what_this_is_and_captions_the_node_labels(self):
+    def test_overview_shows_proving_figures_and_captions_the_node_labels(self):
         with open(os.path.join(pv.HERE, "index.html")) as f:
             page = f.read()
-        for want in ("What this is", "api/proofs?limit=1", "Proved through", "Settled through", "Last failure", "/proofs?block=",
+        for want in ("api/proofs?limit=1", "Proved through", "Settled through",
                      "node execution, not proving", "Age of the node process", "since the feed process started"):
             self.assertIn(want, page)
+        for gone in ("What this is", "Last failure"):
+            self.assertNotIn(gone, page)
 
 
 class EezModel(unittest.TestCase):

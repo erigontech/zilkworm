@@ -205,25 +205,11 @@ def health(d, node_head, now):
         return dict(kind="warning", label="Posting skipped", why=post.get("reason") or post["state"])
     if loop.get("behind") or age > 300:
         return dict(kind="warning", label="Falling behind", why=loop.get("behindReason") or "last settlement %d s ago" % age)
-    items = (d.get("incidents") or {}).get("items") or []
-    recent = [i for i in items if i.get("kind") in ("failure", "jump") and now - (i.get("at") or 0) < 3600]
-    opened = sum(1 for i in items if i.get("kind") == "failure" and i.get("open"))
-    if recent or opened:
-        part = lambda n, w: "%d %s%s" % (n, w, "" if n == 1 else "s")
-        ranges_open = (d.get("incidents") or {}).get("open_ranges")
-        by_range = " (%s)" % part(ranges_open, "range") if opened and isinstance(ranges_open, int) else ""
-        why = " · ".join(x for x in (part(len(recent), "incident") + " in the last hour" if recent else "",
-                                     part(opened, "incident") + " open" + by_range + ", last 24 h" if opened else "") if x)
-        # the page rewords the hour part with its window's totals
-        out = dict(kind="warning", label="Proving and settling, with gaps", why=why, gaps=True, open=opened)
-        if by_range:
-            out["open_ranges"] = ranges_open
-        return out
     return dict(kind="good", label="Proving and settling" + where, why="")
 
 
-RULE = ("Green: settled within 5 min, no failure or jump in the last hour, none open. Amber: falling behind, a failure or jump "
-        "in the last hour or still open, or posting skipped. Red: nothing settled for 15 min, posting stopped or settlement halted.")
+RULE = ("Now only. Green: settled within 5 min. Amber: falling behind or posting skipped. Red: nothing settled for 15 min, "
+        "posting stopped or settlement halted. Past failures, jumps and incidents do not change it.")
 
 
 def intq(v, lo, hi, default):
@@ -253,6 +239,9 @@ class View:
         return metric_samples(d if err is None else None, self.head()[0], now, now - t if t else None)
 
     def get(self, path, qs):
+        if path == "/api/proofs/sources":
+            out, err = self.tracker.ask("/api/sources", ttl=60)
+            return json.dumps(out if err is None else dict(error=err)).encode(), "application/json"
         if path.rstrip("/") == "/proofs":
             with open(os.path.join(HERE, "proofs_view.html"), "rb") as f:
                 return f.read(), "text/html; charset=utf-8"

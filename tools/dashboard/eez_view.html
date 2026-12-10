@@ -4,184 +4,83 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>EEZ · zilkworm-node</title>
+<link rel="stylesheet" href="/ui.css">
 <style>
-/* tokens and shell follow index.html; layout: what EEZ is and a diagram, six figures, proof systems, then one line per batch */
-:root{
-  color-scheme:light;
-  --plane:#f6f6f6;--surface:#ffffff;--side:#fbfbfb;--ink:#191919;--ink2:#666666;--grid:#e7e7e7;--axis:#c2c2c2;
-  --ring:rgba(11,11,11,.10);--hover:rgba(11,11,11,.05);--active:rgba(11,11,11,.07);
-  --s1:#257de0;--s2:#f47230;--shade:#f3f3f3;--link:#1c66b8;--mute:#8f8f8f;
-  --good:#0aac23;--warning:#fbb315;--critical:#dc3c3d;--badtext:#c22f30;--goodtext:#006c10;--warntext:#8a5a00;
-  --goodwash:rgba(10,172,35,.09);--badwash:rgba(220,60,61,.08);--warnwash:rgba(251,179,21,.12);--shadow:0 1px 2px rgba(0,0,0,.04);
-}
-@media (prefers-color-scheme:dark){
-  :root:where(:not([data-theme="light"])){
-    color-scheme:dark;
-    --plane:#0b0b0b;--surface:#191919;--side:#121212;--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;
-    --ring:rgba(255,255,255,.10);--hover:rgba(255,255,255,.05);--active:rgba(255,255,255,.08);
-    --s1:#338ced;--s2:#e76624;--shade:#202020;--link:#6fb0f5;--mute:#707070;
-    --badtext:#eb6263;--goodtext:#53c556;--warntext:#fbb315;
-    --goodwash:rgba(83,197,86,.12);--badwash:rgba(220,60,61,.16);--warnwash:rgba(251,179,21,.10);--shadow:none;
-  }
-}
-:root[data-theme="dark"]{
-  color-scheme:dark;
-  --plane:#0b0b0b;--surface:#191919;--side:#121212;--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;
-  --ring:rgba(255,255,255,.10);--hover:rgba(255,255,255,.05);--active:rgba(255,255,255,.08);
-  --s1:#338ced;--s2:#e76624;--shade:#202020;--link:#6fb0f5;--mute:#707070;
-  --badtext:#eb6263;--goodtext:#53c556;--warntext:#fbb315;
-  --goodwash:rgba(83,197,86,.12);--badwash:rgba(220,60,61,.16);--warnwash:rgba(251,179,21,.10);--shadow:none;
-}
-.logo-d{display:none}
-@media (prefers-color-scheme:dark){ :root:where(:not([data-theme="light"])) .logo-l{display:none} :root:where(:not([data-theme="light"])) .logo-d{display:block} }
-:root[data-theme="dark"] .logo-l{display:none} :root[data-theme="dark"] .logo-d{display:block}
-*{box-sizing:border-box}
-html,body{margin:0}
-body{background:var(--plane);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
-.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-.hidden{display:none!important}
-a{color:var(--link)}
-.small{font-size:13px;color:var(--ink2)}
-.grow{flex:1}
-
-.top{position:sticky;top:0;z-index:5;background:var(--side);border-bottom:1px solid var(--ring);display:flex;flex-wrap:wrap;align-items:center;gap:8px 22px;padding:9px 24px}
-.brand{display:flex;flex-direction:column;align-items:flex-start;gap:3px;text-decoration:none;color:inherit;min-width:0}
-.brand img{height:30px;width:auto}
-.ver{font-size:12.5px;line-height:1.2;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:320px}
-.net{font-size:13px;font-weight:600;color:var(--ink2);border:1px solid var(--ring);border-radius:999px;padding:1px 9px;align-self:center}
-.net:empty{display:none}
-nav{display:flex;gap:2px}
-nav a{display:flex;align-items:center;gap:8px;padding:7px 12px;border-radius:8px;color:var(--ink2);text-decoration:none;font-weight:500}
-nav a svg{width:16px;height:16px;flex:none}
-nav a:hover{background:var(--hover);color:var(--ink)}
-nav a[aria-current="page"]{background:var(--active);color:var(--ink);font-weight:600}
-.topend{margin-left:auto;display:flex;align-items:center;gap:12px}
-.iconbtn{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;border-radius:8px;border:1px solid var(--ring);background:var(--surface);color:var(--ink2);font:inherit;font-size:13.5px;cursor:pointer;text-decoration:none;white-space:nowrap}
-.iconbtn:hover{background:var(--hover);color:var(--ink)}
-.iconbtn svg{width:15px;height:15px}
-@media (max-width:600px){
-  .top{padding:8px 12px;gap:8px 12px}
-  .topend .small{display:none}
-  nav{order:3;flex-basis:100%}
-  nav a{flex:1;justify-content:center}
-}
-.content{padding:16px 24px 40px;min-width:0;transition:opacity .2s;max-width:1640px;margin:0 auto;display:grid;gap:12px}
-body.stale .content{opacity:.55}
-@media (max-width:600px){.content{padding:12px 12px 32px}}
-.head{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px}
-.head h1{font-size:21px;margin:0;letter-spacing:-.01em}
-.seg{display:inline-flex;padding:2px;border-radius:9px;background:var(--surface);border:1px solid var(--ring)}
-.seg button{border:0;background:none;color:var(--ink2);font:inherit;font-size:13.5px;padding:4px 12px;border-radius:7px;cursor:pointer}
-.seg button[aria-pressed="true"]{background:var(--plane);color:var(--ink);font-weight:600;box-shadow:0 0 0 1px var(--ring)}
-.seg button:hover{color:var(--ink)}
-.card{background:var(--surface);border:1px solid var(--ring);border-radius:14px;min-width:0;box-shadow:var(--shadow)}
-
-/* state pill and glyphs */
-.pill{display:inline-flex;align-items:center;gap:7px;font-weight:600;font-size:14.5px;padding:3px 12px 3px 8px;border-radius:999px;border:1px solid var(--ring);background:var(--surface)}
-.pill svg,.g svg{width:15px;height:15px;flex:none}
-.g{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
-.g.mut{color:var(--ink2)}
-.g small{color:var(--ink2);font-size:12.5px}
-
-/* what EEZ is: words left, diagram right */
-.intro{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:6px 26px;padding:14px 18px}
-@media (max-width:1100px){ .intro{grid-template-columns:minmax(0,1fr)} }
-.intro h2{font-size:14.5px;font-weight:650;margin:0 0 3px}
-.intro p{margin:0 0 9px;font-size:13.5px;line-height:1.5;max-width:68ch}
-.intro ul{margin:0 0 9px;padding-left:18px;font-size:13.5px;line-height:1.5;max-width:68ch}
-details.def{margin:2px 0 6px;font-size:13.5px;max-width:68ch}
-details.def summary{cursor:pointer;font-weight:600;color:var(--ink2);width:max-content;max-width:100%}
-details.def h3{font-size:13.5px;font-weight:650;margin:10px 0 2px}
-details.def p{margin:0 0 6px}
-.intro code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;background:var(--shade);border-radius:4px;padding:0 4px}
-.live{grid-column:1/-1;border-top:1px solid var(--grid);padding-top:10px;margin-top:4px}
-.live table td.note{white-space:normal;min-width:24ch}
-.live .hint{padding-left:0}
-p.slot{margin:8px 0 0;font-size:13.5px;line-height:1.5;max-width:100ch}
-p.slot:empty{display:none}
-p.hint{margin:0;max-width:100ch;padding:6px 16px 4px;font-size:13px;color:var(--ink2)}
-p.hint:empty{display:none}
+/* EEZ layout only; tokens and components come from /ui.css */
+.intro{display:grid;grid-template-columns:minmax(0,62ch) minmax(0,1fr);gap:16px 40px;align-items:start;padding:20px 24px}
+@media (max-width:1099px){ .intro{grid-template-columns:minmax(0,1fr)} }
+@media (max-width:759px){ .intro{padding:16px} }
+.prose{max-width:62ch}
+.prose h2{font-size:16px;margin:0 0 6px}
+.prose p{margin:0 0 16px;line-height:1.6}
+.prose code,details.def code{font-size:12.5px;background:var(--sunken);border:1px solid var(--line);border-radius:4px;padding:0 4px}
+details.def{border-top:1px solid var(--line);padding-top:4px}
+details.def>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:10px;min-height:36px;font-size:13px;color:var(--ink2)}
+details.def>summary::-webkit-details-marker{display:none}
+details.def>summary::before{content:"";width:6px;height:6px;flex:none;border-right:1.5px solid var(--ink3);border-bottom:1.5px solid var(--ink3);transform:rotate(-45deg);transition:transform .15s}
+details.def[open]>summary::before{transform:rotate(45deg)}
+details.def>summary b{color:var(--ink);font-weight:600}
+details.def h3{font-size:14px;margin:14px 0 4px}
+details.def p{margin:0 0 8px;line-height:1.6}
 /* below 600 px the diagram scrolls rather than shrinks */
-.flowwrap{overflow-x:auto;align-self:start;min-width:0}
-svg.flow{display:block;width:100%;min-width:600px;height:auto;max-height:330px}
-svg.flow text{font:12px system-ui,-apple-system,"Segoe UI",sans-serif;fill:var(--ink)}
+.flowwrap{overflow-x:auto;min-width:0}
+svg.flow{display:block;width:100%;min-width:600px;height:auto;max-height:360px}
+svg.flow text{font:12px var(--sans);fill:var(--ink)}
 svg.flow text.s{font-size:11px;fill:var(--ink2)}
 svg.flow text.lane{font-size:11px;font-weight:600;fill:var(--ink2);letter-spacing:.04em}
-svg.flow rect.b{fill:var(--surface);stroke:var(--axis);stroke-width:1}
-svg.flow rect.lanebg{fill:var(--shade)}
-svg.flow path.a{fill:none;stroke:var(--ink2);stroke-width:1.4}
-
-/* six figures */
-.tiles{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));padding:12px 0}
-.tile{padding:0 18px;min-width:0}
-.tile+.tile{border-left:1px solid var(--grid)}
-.tile .lbl{font-size:13px;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.tile .val{font-size:22px;font-weight:600;letter-spacing:-.01em;line-height:1.25;white-space:nowrap}
-.tile .val small{font-size:13.5px;font-weight:500;color:var(--ink2);margin-left:5px;letter-spacing:0}
-.tile .foot{font-size:13px;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-@media (max-width:1180px){ .tiles{grid-template-columns:repeat(3,minmax(0,1fr));row-gap:12px} .tile:nth-child(4){border-left:0} }
-@media (max-width:600px){ .tiles{grid-template-columns:repeat(2,minmax(0,1fr))} .tile{border-left:0!important} }
-
-/* tables */
-.tcard{padding:4px 0 6px;overflow:hidden}
-.thead{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 12px;padding:8px 16px 4px}
-.thead b{font-size:14.5px;font-weight:650}
-.tablewrap{overflow-x:auto;background:linear-gradient(to right,var(--surface) 40%,transparent) left/24px 100% no-repeat local,linear-gradient(to left,var(--surface) 40%,transparent) right/24px 100% no-repeat local,linear-gradient(to right,var(--ring),transparent) left/10px 100% no-repeat scroll,linear-gradient(to left,var(--ring),transparent) right/10px 100% no-repeat scroll}
-@media (max-width:600px){ th,td{padding-left:8px;padding-right:8px} th:first-child,td:first-child{padding-left:12px} th:last-child,td:last-child{padding-right:12px} td.wrap{white-space:normal;min-width:14ch} }
-table{width:100%;border-collapse:collapse;font-size:13.5px}
-th,td{padding:6px 12px;text-align:left;white-space:nowrap;border-bottom:1px solid var(--grid);font-variant-numeric:tabular-nums}
-th{font-weight:500;color:var(--ink2);font-size:12.5px;padding-top:4px;padding-bottom:5px}
-th.r,td.r{text-align:right}
-th:first-child,td:first-child{padding-left:16px}
-th:last-child,td:last-child{padding-right:16px}
-tbody tr:last-child td{border-bottom:0}
-tr.rg{cursor:pointer}
-tr.rg:hover>td,tr.rg:focus-visible>td{background:var(--hover)}
-tr.rg:focus-visible{outline:none}
-tr.rg>td:first-child{font-weight:600}
-tr.rg>td:first-child::before{content:"▸";display:inline-block;width:15px;color:var(--mute);font-weight:400}
-tr.rg.open>td:first-child::before{content:"▾"}
-tr.plain>td:first-child{padding-left:31px;font-weight:600}
-tr.sub>td{background:var(--plane);white-space:normal;padding:8px 16px 10px 31px;font-size:13px;color:var(--ink2);line-height:1.55}
-tr.sub b{color:var(--ink);font-weight:600}
-tr.sub i{display:inline-block;width:3px;height:12px;border-radius:2px;margin-right:7px;vertical-align:-1px}
-.empty{padding:22px 10px;color:var(--ink2);text-align:center;font-size:14px}
-p.notlive{margin:0;padding:9px 16px;border-radius:12px;border:1px solid var(--ring);background:var(--warnwash);font-size:14px;line-height:1.5}
-p.notlive b{font-weight:650}
-.runs{display:flex;flex-wrap:wrap;gap:6px;padding:2px 16px 6px}
-.runs button{border:1px solid var(--ring);background:var(--surface);color:var(--ink2);font:inherit;font-size:13px;padding:3px 10px;border-radius:999px;cursor:pointer}
-.runs button[aria-pressed="true"]{background:var(--active);color:var(--ink);font-weight:600}
-.runs button:hover{color:var(--ink)}
-th[title]{text-decoration:underline dotted var(--axis);text-underline-offset:3px;cursor:help}
-details.more{font-size:13.5px;color:var(--ink2);padding:0 4px}
-details.more summary{cursor:pointer;width:max-content;max-width:100%}
-details.more ul{margin:6px 0 0;padding-left:20px;max-width:100ch}
-details.more li{margin:2px 0}
+svg.flow rect.b{fill:var(--surface);stroke:var(--line2);stroke-width:1}
+svg.flow rect.lanebg{fill:var(--sunken);stroke:var(--line);stroke-width:1}
+svg.flow path.a{fill:none;stroke:var(--ink3);stroke-width:1.4}
+.tcard{padding:16px 0 8px}
+.tcard>.cardhead,.tcard>.hint,.tcard>.slot,.tcard>.runs,.tcard>.terms,.tcard>.refsblock,.tcard>.bfoot{margin-left:16px;margin-right:16px}
+.tcard table.data th:first-child,.tcard table.data td:first-child{padding-left:16px}
+.tcard table.data th:last-child,.tcard table.data td:last-child{padding-right:16px}
+table.data td{white-space:nowrap;font-variant-numeric:tabular-nums}
+table.data td.wrap{white-space:normal}
+table.data td.note{white-space:normal;min-width:30ch}
+table.data tbody tr:last-child>td{border-bottom:0}
+table.data tr.plain>td:first-child{padding-left:32px}
+table.data tr.rg>td:first-child,table.data tr.plain>td:first-child{font-weight:600}
+table.data tr.quiet>td,table.data tr.quiet>td .small,table.data tr.quiet>td:first-child{color:var(--ink3);font-weight:400}
+table.data tr.runsum>td{color:var(--ink2)}
+table.data tr.runsum>td:first-child{color:var(--ink)}
+table.data tr.detail>td{white-space:normal;font-size:13px;color:var(--ink2);line-height:1.6}
+table.data tr.detail b{color:var(--ink);font-weight:600}
+table.data tr.detail i{display:inline-block;width:3px;height:12px;border-radius:2px;margin-right:7px;vertical-align:-1px}
+th[title]{text-decoration:underline dotted var(--ink3);text-underline-offset:3px;cursor:help}
+.stripe{display:inline-block;width:3px;height:13px;border-radius:2px;margin-right:8px;vertical-align:-2px}
+p.slot{margin-top:12px;font-size:13.5px;line-height:1.5;max-width:100ch}
+p.slot:empty,p.hint:empty{display:none}
+p.hint{margin-top:8px;max-width:100ch;font-size:13px;color:var(--ink2);line-height:1.5}
+.runs{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}
+.runs button{height:28px;border:1px solid var(--line2);background:var(--surface);color:var(--ink2);font:inherit;font-size:13px;padding:0 11px;border-radius:999px;cursor:pointer}
+.runs button:hover{color:var(--ink);background:var(--hover)}
+.runs button[aria-pressed="true"]{background:var(--sunken);border-color:var(--control);color:var(--ink);font-weight:600}
+.terms{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 16px;margin-top:14px;padding-top:12px;border-top:1px solid var(--line);font-size:13px;max-width:120ch}
+.terms dt{font-weight:600;color:var(--ink);white-space:nowrap}
+.terms dd{margin:0;color:var(--ink2);line-height:1.5}
+.terms:empty{display:none}
+@media (max-width:759px){ .terms{grid-template-columns:minmax(0,1fr)} .terms dd{margin-bottom:6px} }
+.bfoot{margin-top:10px;font-size:12.5px;color:var(--ink3)}
+.bfoot:empty{display:none}
+.refsblock{margin-top:16px;padding-top:14px;border-top:1px solid var(--line)}
+.refsblock h3{font-size:14px;margin-bottom:10px}
+.notice.neutral svg{color:var(--ink2)}
+details.pan ul{margin:0;padding-left:20px;max-width:100ch;color:var(--ink2)}
+details.pan li{margin:3px 0}
 </style>
 </head>
 <body>
-<header class="top">
-  <a class="brand" href="/" aria-label="zilkworm-node overview"><img class="logo-l" src="/zilkworm-logo.svg" alt="Zilkworm" width="107" height="30"><img class="logo-d" src="/zilkworm-logo-white.svg" alt="Zilkworm" width="107" height="30"><span id="version" class="ver"></span></a>
-  <span id="network" class="net"></span>
-  <nav aria-label="Sections">
-    <a href="/#overview"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="1.5" width="5.5" height="5.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="9" y="1.5" width="5.5" height="5.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="1.5" y="9" width="5.5" height="5.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="9" y="9" width="5.5" height="5.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>Overview</a>
-    <a href="/#logs"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3.5h12M2 6.5h9M2 9.5h12M2 12.5h7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>Logs</a>
-    <a href="/proofs"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8l5 2v4c0 3-2.2 5.2-5 6.4C5.2 13 3 10.8 3 7.8v-4zM5.8 8l1.6 1.6 3-3.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>Proofs</a>
-    <a href="/eez" aria-current="page"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 11l3-4 3 2 3-5 3 3M2 14h12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>EEZ</a>
-  </nav>
-  <div class="topend">
-    <span id="updated" class="small"></span>
-    <button id="theme" class="iconbtn" type="button"></button>
-  </div>
-</header>
+<header class="top" id="top" data-page="eez"></header><script src="/ui.js"></script>
 <main class="content">
   <div class="head">
     <h1>EEZ</h1>
-    <span class="pill" id="pill"></span><span class="small" id="why"></span>
+    <span class="pill" id="pill"><span class="skel"></span></span><span class="why" id="why"></span>
   </div>
-  <p class="notlive" id="notlive"><b>Not live.</b> Every batch on this page ran on a local devnet (L1 chain 7331) that is started for a run and torn down after it. EEZ on Sepolia has not started.</p>
+  <p class="notice neutral" id="notlive"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 7.2v4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="4.9" r=".9" fill="currentColor"/></svg><span><b>Not live.</b> Every batch on this page ran on a local devnet (L1 chain 7331) that is started for a run and torn down after it. EEZ on Sepolia has not started.</span></p>
+  <p class="notice neutral hidden" id="err" role="status"></p>
   <section class="card intro">
-    <div>
+    <div class="prose">
       <h2>What EEZ is</h2>
       <p>EEZ is a protocol for synchronous composability between Ethereum and participating rollups: a call to a contract on another chain returns its result inside the caller's transaction, resolved against execution tables that a composer prepares in advance (EEZ walkthrough, section 1). On L1 the registry contract <code>EEZ</code> takes a rollup's batch in <code>postAndVerifyBatch</code>, verifies it with the proof systems the rollup selects, and then executes or queues the batch's entries.</p>
       <h2>How this prover plugs in</h2>
@@ -204,7 +103,7 @@ details.more li{margin:2px 0}
       </details>
     </div>
     <div class="flowwrap"><svg class="flow" viewBox="0 0 640 304" role="img" aria-label="The rollup's composer streams blocks to the ProveStream service, the guest program computes P once, ZisK and Airbender each prove it, the composer posts both proofs in one L1 transaction, and the EEZ contract verifies both against a threshold of 2 before it runs the batch's entries">
-      <defs><marker id="ah" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0l8 4-8 4z" fill="var(--ink2)"/></marker></defs>
+      <defs><marker id="ah" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0l8 4-8 4z" fill="var(--ink3)"/></marker></defs>
       <rect class="lanebg" x="0" y="0" width="190" height="222" rx="10"/><rect class="lanebg" x="202" y="0" width="438" height="222" rx="10"/><rect class="lanebg" x="0" y="234" width="640" height="70" rx="10"/>
       <text class="lane" x="12" y="19">ROLLUP NODE</text><text class="lane" x="214" y="19">ZILKWORM PROVER</text><text class="lane" x="12" y="273">L1</text>
       <rect class="b" x="12" y="30" width="166" height="40" rx="8"/><text x="22" y="47">Sequencer</text><text class="s" x="22" y="62">produces L2 blocks</text>
@@ -212,8 +111,8 @@ details.more li{margin:2px 0}
       <path class="a" d="M95 70v28" marker-end="url(#ah)"/>
       <rect class="b" x="214" y="30" width="414" height="40" rx="8"/><text x="224" y="47">ProveStream service</text><text class="s" x="224" y="62">takes each block with its witness, answers Finalize with a proof</text>
       <rect class="b" x="214" y="88" width="414" height="40" rx="8"/><text x="224" y="105">Guest program, EEZ1 input</text><text class="s" x="224" y="120">one run re-executes the batch and gives its hash P</text>
-      <rect class="b" x="214" y="146" width="201" height="54" rx="8"/><rect x="214" y="154" width="3" height="38" rx="1.5" fill="var(--s2)"/><text x="226" y="164">ZisK proof system</text><text class="s" x="226" y="180">proof of P, <tspan id="fZisk">6.8 kB</tspan></text><text class="s" x="226" y="193">GPU 0</text>
-      <rect class="b" x="427" y="146" width="201" height="54" rx="8"/><rect x="427" y="154" width="3" height="38" rx="1.5" fill="var(--s1)"/><text x="439" y="164">Airbender proof system</text><text class="s" x="439" y="180">proof of P, <tspan id="fAir">64.7 kB</tspan></text><text class="s" x="439" y="193">GPU 1</text>
+      <rect class="b" x="214" y="146" width="201" height="54" rx="8"/><rect x="214" y="154" width="3" height="38" rx="1.5" fill="var(--zisk)"/><text x="226" y="164">ZisK proof system</text><text class="s" x="226" y="180">proof of P, <tspan id="fZisk">6.8 kB</tspan></text><text class="s" x="226" y="193">GPU 0</text>
+      <rect class="b" x="427" y="146" width="201" height="54" rx="8"/><rect x="427" y="154" width="3" height="38" rx="1.5" fill="var(--air)"/><text x="439" y="164">Airbender proof system</text><text class="s" x="439" y="180">proof of P, <tspan id="fAir">64.7 kB</tspan></text><text class="s" x="439" y="193">GPU 1</text>
       <path class="a" d="M178 112h12v-62h22" marker-end="url(#ah)"/>
       <path class="a" d="M421 70v16" marker-end="url(#ah)"/>
       <path class="a" d="M314 128v16" marker-end="url(#ah)"/><path class="a" d="M527 128v16" marker-end="url(#ah)"/>
@@ -225,84 +124,57 @@ details.more li{margin:2px 0}
       <rect class="b" x="478" y="244" width="150" height="50" rx="8"/><text x="488" y="264">Entries</text><text class="s" x="488" y="280">run now or queue</text>
       <path class="a" d="M206 269h18" marker-end="url(#ah)"/><path class="a" d="M458 269h18" marker-end="url(#ah)"/>
     </svg></div>
-    <div class="live"><h2>Shapes run on the devnet</h2><div class="tablewrap" id="status"></div><p class="slot" id="slot"></p>
-      <p class="hint">Negative checks on the same contracts: one proof alone, another batch's proofs, a flipped proof byte, another blob and, for live batches, another L1 parent were each rejected.</p></div>
   </section>
-  <section class="card tiles" aria-label="Figures of every recorded batch">
-    <div class="tile"><div class="lbl">Accepted 2 of 2</div><div class="val" id="tAcc">–</div><div class="foot" id="tAccF">&nbsp;</div></div>
-    <div class="tile"><div class="lbl" title="From the composer's Finalize request to both proofs returned">Both proofs in</div><div class="val" id="tReq" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n).">–</div><div class="foot" id="tReqF" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n).">&nbsp;</div></div>
-    <div class="tile"><div class="lbl">ZisK proof</div><div class="val" id="tZ" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n).">–</div><div class="foot" id="tZF" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n).">&nbsp;</div></div>
-    <div class="tile"><div class="lbl">Airbender proof</div><div class="val" id="tA" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n).">–</div><div class="foot" id="tAF" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n).">&nbsp;</div></div>
-    <div class="tile"><div class="lbl" title="Gas used by the whole postAndVerifyBatch transaction">Batch gas</div><div class="val" id="tGas" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n).">–</div><div class="foot" id="tGasF" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n).">&nbsp;</div></div>
-    <div class="tile"><div class="lbl">Calldata per batch</div><div class="val" id="tCd" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n).">–</div><div class="foot" id="tCdF" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n).">&nbsp;</div></div>
+  <section class="card kpis" aria-label="Figures of every recorded batch" id="tiles" aria-busy="true">
+    <div class="tile"><div class="lbl">Accepted 2 of 2</div><div class="val" id="tAcc"><span class="skel"></span></div><div class="foot" id="tAccF">&nbsp;</div></div>
+    <div class="tile"><div class="lbl" title="From the composer's Finalize request to both proofs returned">Both proofs in</div><div class="val" id="tReq" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n)."><span class="skel"></span></div><div class="foot" id="tReqF" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n).">&nbsp;</div></div>
+    <div class="tile"><div class="lbl">ZisK proof</div><div class="val" id="tZ" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n)."><span class="skel"></span></div><div class="foot" id="tZF" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n).">&nbsp;</div></div>
+    <div class="tile"><div class="lbl">Airbender proof</div><div class="val" id="tA" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n)."><span class="skel"></span></div><div class="foot" id="tAF" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n).">&nbsp;</div></div>
+    <div class="tile"><div class="lbl" title="Gas used by the whole postAndVerifyBatch transaction">Batch gas</div><div class="val" id="tGas" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n)."><span class="skel"></span></div><div class="foot" id="tGasF" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n).">&nbsp;</div></div>
+    <div class="tile"><div class="lbl">Calldata per batch</div><div class="val" id="tCd" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n)."><span class="skel"></span></div><div class="foot" id="tCdF" title="Median and p90 by nearest rank: the p-th percentile of n sorted values is value number ceil(p/100 * n).">&nbsp;</div></div>
   </section>
   <section class="card tcard">
-    <div class="thead"><b>Proof systems</b><span class="small" id="psSub"></span></div>
+    <div class="cardhead"><h2>Shapes run on the devnet</h2><span class="sub">accepted batches by shape, every run</span></div>
+    <div class="tablewrap" id="status" aria-busy="true"></div>
+    <p class="slot" id="slot"></p>
+    <p class="hint">Negative checks on the same contracts: one proof alone, another batch's proofs, a flipped proof byte, another blob and, for live batches, another L1 parent were each rejected.</p>
+  </section>
+  <section class="card tcard">
+    <div class="cardhead"><h2>Proof systems</h2><span class="sub" id="psSub"></span></div>
     <div class="tablewrap" id="ps"></div>
     <p class="hint" id="psNote"></p>
+    <div class="refsblock"><h3>Sources and versions</h3><div id="sources" aria-busy="true"><p class="small">Loading sources</p></div></div>
   </section>
   <section class="card tcard">
-    <div class="thead"><b>Batches</b><span class="small" id="bSub"></span></div>
+    <div class="cardhead"><h2>Batches</h2><span class="sub" id="bSub"></span></div>
     <div class="runs" id="runs" role="group" aria-label="Run"></div>
-    <div class="tablewrap" id="batches"><div class="empty">Loading…</div></div>
-    <p class="hint" id="bLegend"></p>
+    <div class="tablewrap" id="batches" aria-busy="true"><div class="empty">Loading batches</div></div>
+    <p class="bfoot" id="bFoot"></p>
+    <dl class="terms" id="bLegend" aria-label="Column meanings"></dl>
     <p class="hint" id="bHint"></p>
   </section>
-  <details class="more"><summary>Earlier phases and notes</summary><ul id="earlier"></ul></details>
+  <details class="pan"><summary><b>Earlier phases and notes</b> before the 2 of 2 runs</summary><div class="body"><ul id="earlier"></ul></div></details>
 </main>
 
 <script>
 "use strict";
-const NS = "http://www.w3.org/2000/svg";
-const $ = id => document.getElementById(id);
-const store = {get(k){try{return localStorage.getItem(k)}catch(e){return null}}, set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
-function h(tag, attrs, ...kids){
-  const e = document.createElement(tag);
-  for (const k in (attrs||{})) { if (attrs[k] == null) continue; if (k === "class") e.className = attrs[k]; else if (k === "style") e.style.cssText = attrs[k]; else e.setAttribute(k, attrs[k]); }
-  for (const c of kids.flat()) if (c != null && c !== false) e.append(c);
-  return e;
-}
-function s(tag, attrs, parent){ const e = document.createElementNS(NS, tag); for (const k in (attrs||{})) e.setAttribute(k, attrs[k]); if (parent) parent.appendChild(e); return e; }
-function clear(e){ while (e.firstChild) e.removeChild(e.firstChild); return e; }
-const GLYPH = {
-  good: '<circle cx="8" cy="8" r="7" fill="var(--good)"/><path d="M4.8 8.2l2.1 2.1 4.3-4.6" stroke="#fff" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
-  warning: '<circle cx="8" cy="8" r="7" fill="var(--warning)"/><path d="M8 4.3v4.4" stroke="#0b0b0b" stroke-width="1.8" stroke-linecap="round"/><circle cx="8" cy="11.3" r="1" fill="#0b0b0b"/>',
-  critical: '<circle cx="8" cy="8" r="7" fill="var(--critical)"/><path d="M5.5 5.5l5 5M10.5 5.5l-5 5" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/>',
-  pending: '<circle cx="8" cy="8" r="5.8" fill="none" stroke="var(--mute)" stroke-width="1.6" stroke-dasharray="2.6 2.2"/>',
-  past: '<circle cx="8" cy="8" r="7" fill="var(--mute)"/><path d="M8 4.2V8l2.6 1.6" stroke="var(--surface)" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
-  idle: '<circle cx="8" cy="8" r="6.2" fill="none" stroke="var(--axis)" stroke-width="1.6"/>'
-};
-function glyph(kind){ const e = s("svg", {viewBox:"0 0 16 16", "aria-hidden":"true"}); e.innerHTML = GLYPH[kind] || GLYPH.idle; return e; }
-const g = (kind, text, extra, title) => h("span", {class:"g" + (kind === "pending" || kind === "idle" ? " mut" : ""), title}, glyph(kind), text, extra ? h("small", null, extra) : null);
-const dash = () => h("span", {style:"color:var(--mute)"}, "–");
-const int = v => v == null ? "–" : Number(v).toLocaleString("en-US");
-const fmt = (v, d=1) => v == null || isNaN(v) ? "–" : Number(v).toLocaleString("en-US", {minimumFractionDigits:d, maximumFractionDigits:d});
+const {$, h, clear, int, fmt, ago, short} = UI;
+const dash = () => h("span", {class:"muted"}, "–");
 const secs = ms => ms == null ? "–" : fmt(ms/1000, 1) + " s";
-function ago(sec){ if (sec == null) return "–"; sec = Math.max(0, sec);
-  return sec < 90 ? `${Math.round(sec)} s ago` : sec < 5400 ? `${Math.round(sec/60)} min ago` : sec < 172800 ? `${Math.round(sec/3600)} h ago` : `${Math.round(sec/86400)} d ago`; }
 const day = t => new Date(t*1000).toISOString().slice(0, 10);
 const utc = t => new Date(t*1000).toISOString().replace("T", " ").slice(0, 19);
-const short = x => x ? `${x.slice(0, 8)}…${x.slice(-4)}` : "";
 const kb = b => b == null ? "–" : fmt(b/1e3, 1) + " kB";
 const hexcell = x => x ? h("span", {class:"mono", title:x}, short(x)) : dash();
 const STAGE = {queue:"queue", gpuLock:"GPU lock", start:"start", prove:"prove", wrap:"wrap", export:"export", execute:"execute", base:"base", recursion:"recursion", compression:"compression", l1Wrap:"L1 wrap", calldata:"calldata"};
+const PILL = {
+  good: '<circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M5.2 8.2l1.9 1.9 3.8-4.1" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>',
+  past: '<circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 4.6V8l2.4 1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>',
+  idle: '<circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="2.6 2.2"/>'
+};
+const dot = () => h("span", {class:"dot ok", "aria-hidden":"true"});
 
-// theme: shared with the node view
-const THEMES = ["auto","light","dark"];
-const urlTheme = new URLSearchParams(location.search).get("theme");
-let theme = THEMES.includes(urlTheme) ? urlTheme : store.get("zdash.theme") || "auto";
-function applyTheme(t){
-  if (t === "auto") document.documentElement.removeAttribute("data-theme"); else document.documentElement.setAttribute("data-theme", t);
-  const b = clear($("theme")), ic = s("svg", {viewBox:"0 0 16 16", "aria-hidden":"true"});
-  ic.innerHTML = t === "dark" ? '<path d="M13 9.5A5.5 5.5 0 016.5 3a5.5 5.5 0 106.5 6.5z" fill="currentColor"/>'
-    : t === "light" ? '<circle cx="8" cy="8" r="3" fill="currentColor"/><g stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1"/></g>'
-    : '<circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 2a6 6 0 010 12z" fill="currentColor"/>';
-  b.append(ic, t === "auto" ? "Auto theme" : t === "light" ? "Light" : "Dark");
-}
-$("theme").onclick = () => { theme = THEMES[(THEMES.indexOf(theme)+1) % 3]; store.set("zdash.theme", theme); applyTheme(theme); };
-
-let D = null, lastOk = 0;
-const open = new Set();
+let D = null, lastOk = 0, lastErr = null, srcLast;
+const open = new Set(), openRuns = new Set();
 
 let runPick = null;
 const LIVE = sh => (sh || "").startsWith("live");
@@ -320,27 +192,34 @@ const DEF = {
   gas: "Gas used by the whole postAndVerifyBatch transaction: both verify calls, the entries, the blob hash check and calldata, not the verify call alone",
   tx: "Hash of the postAndVerifyBatch transaction"
 };
+const LEGEND = [["Run", DEF.run], ["Shape", DEF.shape], ["L1 block", DEF.l1], ["L1 block time", DEF.l1t], ["L2 blocks", DEF.l2],
+  ["ZisK, Airbender proof", "From the prover service's request to that proof returned, queue behind the Gnosis loop included, and its size"],
+  ["Both proofs in", DEF.both], ["Accepted on L1", "Proofs in postAndVerifyBatch of the rollup's threshold. Proved, no post: proofs made, no postAndVerifyBatch for the batch in the L1 record"],
+  ["Batch gas", DEF.gas], ["Transaction", DEF.tx]];
 
 function state(){
   const d = D, dv = d.devnet || {}, sv = d.service || {}, run = d.run || {}, all = d.all || {};
   const won = all.batches ? `${int(all.two_of_two)} batch${all.two_of_two === 1 ? "" : "es"} accepted 2 of 2 in ${int(all.runs)} run${all.runs === 1 ? "" : "s"}` : "No batch recorded yet";
   let kind = "idle", label = "Devnet not running", last = run.batches ? `Last run ${day(run.last_at)}: ${won}` : won;
-  if (dv.configured && dv.up) [kind, label] = sv.up === false ? ["warning", "Devnet running, ProveStream service down"] : ["good", "Devnet running" + (sv.up ? ", ProveStream service answering" : "")];
+  if (dv.configured && dv.up) [kind, label] = sv.up === false ? ["idle", "Devnet running, ProveStream service down"] : ["good", "Devnet running" + (sv.up ? ", ProveStream service answering" : "")];
   else if (!dv.configured) [kind, label, last] = run.last_at ? ["past", `Devnet run, ${day(run.last_at)}`, `Finished: ${won}`] : ["idle", "No devnet run recorded", won];
   if (dv.configured && dv.up && run.last_at && d.now - run.last_at < 600) label += `, last batch ${ago(d.now - run.last_at)}`;
-  clear($("pill")).append(glyph(kind), label);
+  $("pill").className = "pill" + (kind === "good" ? " ok" : "");
+  clear($("pill")).append(UI.icon(PILL[kind]), label);
   $("why").textContent = kind === "good" && run.last_at && d.now - run.last_at < 600 ? "" : last + (dv.label ? ` · ${dv.label}` : "");
   $("notlive").classList.toggle("hidden", !!(dv.configured && dv.up));
   const t = d.timing || {}, sh = d.shapes || [], pub = t.public_slot_s || 12;
   // a configured status_rows list replaces the computed shapes
   const rows = d.status_rows ? d.status_rows.map(r => ({shape:r.shape, two_of_two:r.accepted, l1_slot_s:r.slot_s != null ? [r.slot_s] : [], note:r.note})) : sh;
   const mid = o => o && o.p50 != null ? [secs(o.p50), h("span", {class:"small"}, o.p90 != null && o.p90 !== o.p50 ? ` · p90 ${secs(o.p90)}` : "")] : dash();
-  clear($("status")).append(rows.length ? h("table", null, h("thead", null, h("tr", null, h("th", {title:DEF.shape}, "Shape"),
-      h("th", {class:"r", title:"Batches accepted on the devnet L1 with both a ZisK and an Airbender proof at threshold 2"}, "Accepted 2 of 2"), h("th", {class:"r"}, "Reverted"),
-      h("th", {class:"r", title:DEF.both + "; median and p90, nearest rank"}, "Both proofs in"), h("th", {class:"r", title:DEF.gas + "; median"}, "Batch gas"),
+  $("status").removeAttribute("aria-busy");
+  clear($("status")).append(rows.length ? h("table", {class:"data"}, h("thead", null, h("tr", null, h("th", {title:DEF.shape}, "Shape"),
+      h("th", {class:"num", title:"Batches accepted on the devnet L1 with both a ZisK and an Airbender proof at threshold 2"}, "Accepted 2 of 2"), h("th", {class:"num"}, "Reverted"),
+      h("th", {class:"num", title:DEF.both + "; median and p90, nearest rank"}, "Both proofs in"), h("th", {class:"num", title:DEF.gas + "; median"}, "Batch gas"),
       h("th", {title:"L1 slot of the devnet runs with this shape"}, "L1 slot"), h("th", null, "Runs"))),
-    h("tbody", null, rows.map(r => h("tr", null, h("td", null, h("b", {style:"font-weight:600"}, cap(r.shape) || "Shape not recorded")), h("td", {class:"r"}, g(r.two_of_two ? "good" : "idle", int(r.two_of_two))),
-      h("td", {class:"r"}, r.reverted != null ? int(r.reverted) : dash()), h("td", {class:"r"}, mid(r.request_ms)), h("td", {class:"r"}, r.gas && r.gas.p50 != null ? fmt(r.gas.p50/1e6, 2) + " M" : dash()),
+    h("tbody", null, rows.map(r => h("tr", null, h("td", null, h("b", {style:"font-weight:600"}, cap(r.shape) || "Shape not recorded")),
+      h("td", {class:"num"}, r.two_of_two ? dot() : null, int(r.two_of_two)),
+      h("td", {class:"num"}, r.reverted != null ? int(r.reverted) : dash()), h("td", {class:"num"}, mid(r.request_ms)), h("td", {class:"num"}, r.gas && r.gas.p50 != null ? fmt(r.gas.p50/1e6, 2) + " M" : dash()),
       h("td", null, slots(r.l1_slot_s)), h("td", {class:"note"}, r.runs ? r.runs.join(", ") : r.note || ""))))) : h("div", {class:"empty"}, "No batch accepted 2 of 2 recorded yet."));
   const live = sh.filter(r => LIVE(r.shape) && r.request_ms && r.request_ms.p50 != null), best = live.length ? Math.min(...live.map(r => r.request_ms.p50)) : null;
   $("slot").textContent = `Slot on the public L1: ${pub} s.` + (best != null ? ` The fastest live shape takes ${secs(best)} median from Finalize to both proofs, so a live batch cannot meet a ${pub} s slot today; the devnet runs used longer slots.` : "");
@@ -348,8 +227,9 @@ function state(){
 function tiles(){
   const d = D, t = d.totals || {}, all = d.all || {}, q = (o, f) => o && o.p50 != null ? f(o.p50) : "–";
   const p90 = (o, f) => o && o.p90 != null ? (f(o.p90) === f(o.p50) ? "p90 the same" : `p90 ${f(o.p90)}`) : " ";
+  $("tiles").removeAttribute("aria-busy");
   if (all.batches){ clear($("tAcc")).append(int(all.two_of_two), h("small", null, `of ${int(all.accepted)} accepted`));
-    $("tAccF").textContent = [`${int(all.runs)} run${all.runs === 1 ? "" : "s"}`, all.reverted ? `${int(all.reverted)} reverted` : null, all.proved ? `${int(all.proved)} not posted` : null].filter(Boolean).join(" · "); }
+    $("tAccF").textContent = `${int(all.runs)} run${all.runs === 1 ? "" : "s"} · ${int(all.batches)} batches recorded`; }
   else { $("tAcc").textContent = "–"; $("tAccF").textContent = "no run recorded"; }
   const ps = Object.fromEntries((d.proof_systems || []).map(x => [x.name, x]));
   clear($("tReq")).append(q(t.request_ms, v => fmt(v/1000, 1)), h("small", null, "s median")); $("tReqF").textContent = p90(t.request_ms, secs);
@@ -369,16 +249,23 @@ function systems(){
   const d = D, ps = d.proof_systems || [], dv = d.devnet || {};
   $("psSub").textContent = [d.threshold ? `registered by the rollup at threshold ${d.threshold}` : "registered by the rollup", dv.registry ? `registry ${short(dv.registry)}` : null,
     dv.l1_chain_id ? `L1 chain ${dv.l1_chain_id}` : null, d.service && d.service.rollup_id ? `rollup ${d.service.rollup_id}` : null].filter(Boolean).join(" · ");
-  const KEY = {ZisK:"--s2", Airbender:"--s1"}, gas = ps.some(x => x.verify_gas);
-  clear($("ps")).append(ps.length ? h("table", null, h("thead", null, h("tr", null, h("th", null, "Proof system"), h("th", null, "Address"), h("th", null, "Verifier contract"),
+  const KEY = {ZisK:"--zisk", Airbender:"--air"}, gas = ps.some(x => x.verify_gas);
+  clear($("ps")).append(ps.length ? h("table", {class:"data"}, h("thead", null, h("tr", null, h("th", null, "Proof system"), h("th", null, "Address"), h("th", null, "Verifier contract"),
       h("th", {title:"The final proof the L1 verifier checks, and what its security rests on"}, "L1 wrap"),
-      h("th", {title:"pinned by the proof system contract: the ZisK program VK, the Airbender program key"}, "Program key"), h("th", {class:"r"}, "Proof"), gas ? h("th", {class:"r", title:"gas of verify(proof, P), forge, real proofs"}, "Verify gas") : null)),
-    h("tbody", null, ps.map(x => h("tr", null, h("td", null, h("span", {class:"g"}, h("i", {style:`display:inline-block;width:3px;height:13px;border-radius:2px;background:var(${KEY[x.name] || "--ink2"})`}), h("b", {style:"font-weight:600"}, x.name))),
+      h("th", {title:"pinned by the proof system contract: the ZisK program VK, the Airbender program key"}, "Program key"), h("th", {class:"num"}, "Proof"), gas ? h("th", {class:"num", title:"gas of verify(proof, P), forge, real proofs"}, "Verify gas") : null)),
+    h("tbody", null, ps.map(x => h("tr", null, h("td", null, h("span", {class:"stripe", style:`background:var(${KEY[x.name] || "--ink2"})`}), h("b", {style:"font-weight:600"}, x.name)),
       h("td", null, hexcell(x.address)), h("td", {class:"wrap"}, x.verifier || dash()),
-      h("td", {class:"wrap", style:"white-space:normal;min-width:30ch;max-width:52ch"}, WRAP[x.name] ? [h("b", {style:"font-weight:600"}, WRAP[x.name][0]), h("div", {class:"small"}, WRAP[x.name][1])] : dash()), h("td", null, hexcell(x.program_key)),
-      h("td", {class:"r"}, x.proof_bytes ? kb(x.proof_bytes) : dash()), gas ? h("td", {class:"r"}, x.verify_gas ? int(x.verify_gas) : dash()) : null))))
+      h("td", {class:"wrap", style:"min-width:30ch;max-width:52ch"}, WRAP[x.name] ? [h("b", {style:"font-weight:600"}, WRAP[x.name][0]), h("div", {class:"small"}, WRAP[x.name][1])] : dash()), h("td", null, hexcell(x.program_key)),
+      h("td", {class:"num"}, x.proof_bytes ? kb(x.proof_bytes) : dash()), gas ? h("td", {class:"num"}, x.verify_gas ? int(x.verify_gas) : dash()) : null))))
     : h("div", {class:"empty"}, "No proof system recorded: the service has not started with an events file and none is configured."));
   $("psNote").textContent = ps.some(x => WRAP[x.name]) ? "Post-quantum safety is stated per wrap; this page makes no such claim for the 2 of 2 as a whole." : "";
+}
+async function sourcesBlock(){
+  const d = await UI.sources();
+  if (d === srcLast) return;
+  srcLast = d; $("sources").removeAttribute("aria-busy");
+  if (!d || d.error) clear($("sources")).append(h("p", {class:"small", title:d && d.error}, "Sources not available."));
+  else UI.refs($("sources"), d, {eez:true});
 }
 function legCell(l){ return h("td", null, l ? [secs(l.ms), h("span", {class:"small"}, ` · ${kb(l.proof_bytes)}`)] : dash()); }
 function legLine(name, color, l){
@@ -387,56 +274,85 @@ function legLine(name, color, l){
   return h("div", null, h("i", {style:`background:var(${color})`}), h("b", null, `${name} ${secs(l.ms)}`), " · ", Object.keys(st).filter(k => st[k] >= 50).map(k => `${STAGE[k] || k} ${secs(st[k])}`).join(" · "),
     l.gpu != null ? ` · GPU ${l.gpu}` : "", l.job ? ` · job ${l.job}` : "");
 }
+// healthy 2 of 2 gets a quiet dot; every other row states its fact in muted text
 function accepted(r){
-  if (r.status === "accepted") return r.threshold != null ? g(r.two_of_two ? "good" : "idle", `${r.proofs ?? "?"} of ${r.threshold}`)
-    : g("idle", `${r.proofs ?? "?"} proof${r.proofs === 1 ? "" : "s"}`, null, "threshold at that block not recorded");
-  if (r.status === "reverted") return g("critical", "reverted", r.proofs != null && r.threshold ? `${r.proofs} of ${r.threshold}` : null);
-  return g("pending", r.zisk && r.airbender ? "proved, no post" : "one proof, no post");
+  if (r.status === "accepted") return r.threshold != null ? [r.two_of_two ? dot() : null, `${r.proofs ?? "?"} of ${r.threshold}`]
+    : h("span", {title:"threshold at that block not recorded"}, `${r.proofs ?? "?"} proof${r.proofs === 1 ? "" : "s"}`);
+  if (r.status === "reverted") return ["reverted", r.proofs != null && r.threshold ? h("span", {class:"small"}, `, ${r.proofs} of ${r.threshold}`) : null];
+  return r.zisk && r.airbender ? "proved, no post" : "one proof, no post";
 }
 function groups(r){
   const x = [r.out_groups ? `${r.out_groups} outbound group${r.out_groups === 1 ? "" : "s"}` : null, r.in_deliveries ? `${r.in_deliveries} inbound deliver${r.in_deliveries === 1 ? "y" : "ies"}` : null].filter(Boolean);
   return x.length ? x.join(", ") : null;
 }
+function rowToggle(tr, fn){
+  tr.onclick = e => { if (!e.target.closest("a")) fn(); };
+  tr.onkeydown = e => { if (e.key === "Enter" || e.key === " "){ e.preventDefault(); fn(); } };
+}
+function batchRows(body, rows, anyTx, cols){
+  const d = D;
+  for (const r of rows){
+    const can = r.zisk || r.airbender, key = r.key, quiet = !(r.status === "accepted" && r.two_of_two);
+    const tr = h("tr", {class:(can ? "rg" + (open.has(key) ? " open" : "") : "plain") + (quiet ? " quiet" : ""), "data-key":key, tabindex: can ? "0" : null, "aria-expanded": can ? String(open.has(key)) : null},
+      h("td", null, r.run || dash()), h("td", {title:groups(r)}, r.shape || dash()),
+      h("td", {class:"num"}, r.l1_block != null ? int(r.l1_block) : dash()), h("td", {class:"mono small", title:r.l1_block != null && r.at ? new Date(r.at*1000).toISOString() : null}, r.l1_block != null && r.at ? utc(r.at) : dash()),
+      h("td", null, r.first != null ? `${int(r.first)}–${int(r.last)}` : dash(), r.blocks ? h("span", {class:"small"}, ` · ${r.blocks}`) : null),
+      anyTx ? h("td", {class:"num"}, r.txs != null ? int(r.txs) : dash()) : null, legCell(r.zisk), legCell(r.airbender), h("td", {class:"num"}, r.request_ms != null ? secs(r.request_ms) : dash()), h("td", null, accepted(r)),
+      h("td", {class:"num"}, r.gas_used != null ? fmt(r.gas_used/1e6, 2) + " M" : dash()),
+      h("td", null, d.devnet && d.devnet.explorer_tx && r.l1_tx ? UI.ext(d.devnet.explorer_tx.replace("<hash>", r.l1_tx), [short(r.l1_tx), " ↗"], "mono") : hexcell(r.l1_tx)));
+    if (can) rowToggle(tr, () => { if (open.has(key)) open.delete(key); else open.add(key); batches(); });
+    body.append(tr);
+    if (can && open.has(key)) body.append(h("tr", {class:"detail"}, h("td", {colspan:String(cols)}, legLine("ZisK", "--zisk", r.zisk), legLine("Airbender", "--air", r.airbender),
+      h("div", null, [groups(r), r.entries != null ? `${r.entries} entr${r.entries === 1 ? "y" : "ies"}` : null, r.calldata_bytes ? `calldata ${kb(r.calldata_bytes)}` : null,
+        r.input_bytes ? `guest input ${kb(r.input_bytes)}` : null, r.emu_steps ? `${fmt(r.emu_steps/1e6, 2)} M emulator steps` : null, r.p ? `P ${r.p}` : null,
+        r.proof_systems ? `proof systems ${r.proof_systems.map(x => short(x)).join(", ")}` : null].filter(Boolean).join(" · ")))));
+  }
+}
+function runLine(body, run, mine, anyTx, cols){
+  const on = openRuns.has(run.label);
+  const tr = h("tr", {class:"rg runsum" + (on ? " open" : ""), "data-key":"run:" + run.label, tabindex:"0", "aria-expanded":String(on)},
+    h("td", null, run.label || "unnamed"),
+    h("td", {colspan:String(cols - 1)}, `${int(run.batches)} batches · ${int(run.two_of_two)} accepted 2 of 2`,
+      h("span", {class:"small"}, [run.l1_slot_s ? ` · L1 slot ${run.l1_slot_s} s` : "", run.l2_block_s ? ` · L2 block ${run.l2_block_s} s` : "",
+        run.first_at && run.last_at ? ` · ${utc(run.first_at).slice(0, 16)} to ${utc(run.last_at).slice(11, 16)} UTC` : ""].join(""))));
+  rowToggle(tr, () => { if (openRuns.has(run.label)) openRuns.delete(run.label); else openRuns.add(run.label); batches(); });
+  body.append(tr);
+  if (on) batchRows(body, mine, anyTx, cols);
+}
 function batches(){
-  const d = D, every = d.batches || [], runs = d.runs || [];
+  const d = D, every = d.batches || [], runs = d.runs || [], all = d.all || {};
+  const had = document.activeElement && document.activeElement.closest && document.activeElement.closest("#batches tr[data-key]");
+  const focusKey = had ? had.dataset.key : null;
   if (runPick && !runs.some(r => r.label === runPick)) runPick = null;
   const pick = l => { runPick = l; batches(); };
   clear($("runs")).append(...(runs.length > 1 ? [h("button", {type:"button", "aria-pressed":String(runPick === null)}, "All runs"),
     ...runs.map(r => h("button", {type:"button", "aria-pressed":String(runPick === r.label), title:[`${int(r.batches)} batches`, r.l1_slot_s ? `L1 slot ${r.l1_slot_s} s` : null, r.l2_block_s ? `L2 block ${r.l2_block_s} s` : null].filter(Boolean).join(" · ")}, r.label || "unnamed"))] : []));
   [...$("runs").children].forEach((b, i) => b.onclick = () => pick(i === 0 ? null : runs[i - 1].label));
   const rows = runPick === null ? every : every.filter(r => r.run === runPick), cur = runs.find(r => r.label === runPick);
-  const total = runPick === null ? (d.all || {}).batches : cur && cur.batches;
-  $("bSub").textContent = rows.length ? [runPick === null ? `every recorded batch, ${int(runs.length)} run${runs.length === 1 ? "" : "s"}` : runPick,
+  const total = runPick === null ? all.batches : cur && cur.batches;
+  const fold = runPick === null && runs.length > 1;
+  $("bSub").textContent = rows.length ? [runPick === null ? `${int(runs.length)} run${runs.length === 1 ? "" : "s"}` : runPick,
+    fold ? "newest run open, older runs one line each" : null,
     cur && cur.l1_slot_s ? `L1 slot ${cur.l1_slot_s} s` : null, cur && cur.l2_block_s ? `L2 block ${cur.l2_block_s} s` : null, "newest first",
     total > rows.length ? `${int(rows.length)} of ${int(total)}` : null].filter(Boolean).join(" · ") : "";
-  if (!rows.length){ clear($("batches")).append(h("div", {class:"empty"}, d.configured ? "No batch recorded yet." : "The tracker has no EEZ source configured.")); $("bLegend").textContent = $("bHint").textContent = ""; return; }
+  $("batches").removeAttribute("aria-busy");
+  $("bFoot").textContent = all.batches ? `Recorded: ${int(all.batches)} batches; ${int(all.accepted)} accepted on L1, ${int(all.two_of_two)} of them 2 of 2` +
+    (all.proved ? `; ${int(all.proved)} proved, not posted` : "") + (all.reverted ? `; ${int(all.reverted)} reverted` : "") + "." : "";
+  if (!rows.length){ clear($("batches")).append(h("div", {class:"empty"}, d.configured ? "No batch recorded yet." : "The tracker has no EEZ source configured.")); clear($("bLegend")); $("bHint").textContent = ""; return; }
   const body = h("tbody"), anyTx = rows.some(r => r.txs != null), one = rows.some(r => r.status === "accepted" && r.proofs === 1), cols = anyTx ? 12 : 11;
-  for (const r of rows){
-    const can = r.zisk || r.airbender, key = r.key;
-    const tr = h("tr", {class: can ? "rg" + (open.has(key) ? " open" : "") : "plain", tabindex: can ? "0" : null, "aria-expanded": can ? String(open.has(key)) : null},
-      h("td", null, r.run || dash()), h("td", {title:groups(r)}, r.shape || dash()),
-      h("td", {class:"r"}, r.l1_block != null ? int(r.l1_block) : dash()), h("td", {class:"mono small", title:r.l1_block != null && r.at ? new Date(r.at*1000).toISOString() : null}, r.l1_block != null && r.at ? utc(r.at) : dash()),
-      h("td", null, r.first != null ? `${int(r.first)}–${int(r.last)}` : dash(), r.blocks ? h("span", {class:"small"}, ` · ${r.blocks}`) : null),
-      anyTx ? h("td", {class:"r"}, r.txs != null ? int(r.txs) : dash()) : null, legCell(r.zisk), legCell(r.airbender), h("td", {class:"r"}, r.request_ms != null ? secs(r.request_ms) : dash()), h("td", null, accepted(r)),
-      h("td", {class:"r"}, r.gas_used != null ? fmt(r.gas_used/1e6, 2) + " M" : dash()),
-      h("td", null, d.devnet && d.devnet.explorer_tx && r.l1_tx ? h("a", {class:"mono", href:d.devnet.explorer_tx.replace("<hash>", r.l1_tx), target:"_blank", rel:"noopener noreferrer"}, short(r.l1_tx), " ↗") : hexcell(r.l1_tx)));
-    if (can){ const toggle = () => { if (open.has(key)) open.delete(key); else open.add(key); batches(); };
-      tr.onclick = e => { if (!e.target.closest("a")) toggle(); }; tr.onkeydown = e => { if (e.key === "Enter" || e.key === " "){ e.preventDefault(); toggle(); } }; }
-    body.append(tr);
-    if (can && open.has(key)) body.append(h("tr", {class:"sub"}, h("td", {colspan:String(cols)}, legLine("ZisK", "--s2", r.zisk), legLine("Airbender", "--s1", r.airbender),
-      h("div", null, [groups(r), r.entries != null ? `${r.entries} entr${r.entries === 1 ? "y" : "ies"}` : null, r.calldata_bytes ? `calldata ${kb(r.calldata_bytes)}` : null,
-        r.input_bytes ? `guest input ${kb(r.input_bytes)}` : null, r.emu_steps ? `${fmt(r.emu_steps/1e6, 2)} M emulator steps` : null, r.p ? `P ${r.p}` : null,
-        r.proof_systems ? `proof systems ${r.proof_systems.map(short).join(", ")}` : null].filter(Boolean).join(" · ")))));
-  }
-  $("bLegend").textContent = "ZisK proof, Airbender proof: from the prover service's request to that proof returned, queue behind the Gnosis loop included, and its size. "
-    + "Both proofs in: from the composer's Finalize request to both proofs returned. Accepted on L1: proofs in postAndVerifyBatch of the rollup's threshold; "
-    + "proved, no post: proofs made, no postAndVerifyBatch for the batch in the L1 record. Batch gas: the whole postAndVerifyBatch transaction, not the verify call alone.";
+  if (fold){
+    const newest = runs.reduce((a, b) => (b.last_at || 0) > (a.last_at || 0) ? b : a).label, known = new Set(runs.map(r => r.label));
+    batchRows(body, every.filter(r => r.run === newest || !known.has(r.run)), anyTx, cols);
+    for (const run of runs) if (run.label !== newest) runLine(body, run, every.filter(r => r.run === run.label), anyTx, cols);
+  } else batchRows(body, rows, anyTx, cols);
+  clear($("bLegend")).append(...LEGEND.flatMap(([k, v]) => [h("dt", null, k), h("dd", null, v)]));
   $("bHint").textContent = one ? "Rows with one proof are posts by the reference signer (ECDSAProofSystem) before the ZisK and Airbender proof systems were registered and the threshold set to 2." : "";
-  clear($("batches")).append(h("table", null, h("thead", null, h("tr", null, h("th", {title:DEF.run}, "Run"), h("th", {title:DEF.shape}, "Shape"), h("th", {class:"r", title:DEF.l1}, "L1 block"),
-    h("th", {title:DEF.l1t}, "L1 block time (UTC)"), h("th", {title:DEF.l2}, "L2 blocks"), anyTx ? h("th", {class:"r"}, "Txs") : null,
+  clear($("batches")).append(h("table", {class:"data"}, h("thead", null, h("tr", null, h("th", {title:DEF.run}, "Run"), h("th", {title:DEF.shape}, "Shape"), h("th", {class:"num", title:DEF.l1}, "L1 block"),
+    h("th", {title:DEF.l1t}, "L1 block time (UTC)"), h("th", {title:DEF.l2}, "L2 blocks"), anyTx ? h("th", {class:"num"}, "Txs") : null,
     h("th", {title:DEF.leg("ZisK")}, "ZisK proof"), h("th", {title:DEF.leg("Airbender")}, "Airbender proof"),
-    h("th", {class:"r", title:DEF.both}, "Both proofs in"), h("th", {title:DEF.acc}, "Accepted on L1"), h("th", {class:"r", title:DEF.gas}, "Batch gas"),
+    h("th", {class:"num", title:DEF.both}, "Both proofs in"), h("th", {title:DEF.acc}, "Accepted on L1"), h("th", {class:"num", title:DEF.gas}, "Batch gas"),
     h("th", {title:DEF.tx}, "Transaction"))), body));
+  if (focusKey) { const t = [...$("batches").querySelectorAll("tr[data-key]")].find(x => x.dataset.key === focusKey); if (t && t.tabIndex >= 0) t.focus(); }
 }
 function earlier(){
   const e = D.earlier || {}, sh = e.shadow || {}, sg = e.single || {}, out = [];
@@ -448,20 +364,22 @@ function earlier(){
 async function tick(){
   try {
     const r = await fetch("/api/eez", {cache:"no-store"});
-    if (!r.ok) throw new Error(r.status);
+    if (!r.ok) throw new Error("HTTP " + r.status);
     const d = await r.json();
     $("network").textContent = d.network || "";
-    if (!d.source || !d.source.ok) throw new Error("tracker");
-    D = d; lastOk = Date.now(); document.body.classList.remove("stale");
+    if (!d.source || !d.source.ok) throw new Error((d.source && d.source.error) || "tracker");
+    D = d; lastOk = Date.now(); lastErr = null; $("err").classList.add("hidden");
     state(); tiles(); systems(); batches(); earlier();
   } catch (e) {
-    document.body.classList.add("stale");
-    $("updated").textContent = "Tracker not reachable";
-    if (!D){ clear($("pill")).append(glyph("idle"), "No data"); clear($("batches")).append(h("div", {class:"empty"}, "The tracker is not reachable.")); }
+    lastErr = String(e.message || e);
+    if (!D){ $("pill").className = "pill"; clear($("pill")).append(UI.icon(PILL.idle), "No data"); clear($("batches")).append(h("div", {class:"empty"}, "The tracker is not reachable.")); }
+    else { $("err").textContent = `Tracker not reachable: ${lastErr}. Showing data from ${new Date(lastOk).toTimeString().slice(0, 8)}.`; $("err").classList.remove("hidden"); }
   }
+  UI.updated(lastOk, 10, lastErr);
+  sourcesBlock();
 }
-applyTheme(theme); tick(); setInterval(tick, 10000);
-setInterval(() => { if (lastOk) $("updated").textContent = `Updated ${ago((Date.now() - lastOk)/1000)}`; }, 1000);
+tick(); setInterval(tick, 10000);
+setInterval(() => UI.updated(lastOk, 10, lastErr), 1000);
 fetch("/api?n=20", {cache:"no-store"}).then(r => r.json()).then(d => { if (d.version){ $("version").textContent = d.version; $("version").title = d.version; } }).catch(() => {});
 </script>
 </body>

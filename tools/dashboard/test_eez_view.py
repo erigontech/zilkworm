@@ -1,6 +1,9 @@
 """What the EEZ page says about a finished devnet run, its request times and narrow screens."""
+import json
 import os
 import re
+import shutil
+import subprocess
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -48,7 +51,9 @@ class EezPage(unittest.TestCase):
         for want in ("queue behind the Gnosis loop included", "the longer of its two Finalize calls, one per proof system",
                      "every listed proof verified and their number met the threshold", "not the verify call alone"):
             self.assertIn(want, p)
-        self.assertIn('$("bLegend").textContent = "ZisK proof, Airbender proof:', p)
+        self.assertIn('["ZisK, Airbender proof", "From the prover service\'s request to that proof returned', p)
+        self.assertIn('<dl class="terms" id="bLegend" aria-label="Column meanings">', p)
+        self.assertIn("LEGEND.flatMap(([k, v]) => [h(\"dt\", null, k), h(\"dd\", null, v)])", p)
         self.assertLess(p.index('id="batches"'), p.index('id="bLegend"'))
 
     def test_legible_at_500_px(self):
@@ -89,6 +94,98 @@ class EezPage(unittest.TestCase):
         self.assertNotRegex(p, r"(?i)waiting")
         self.assertNotRegex(p, r"/home/|127\.0\.0\.1")
         self.assertNotRegex(p, r"(?i)\b(seamless|powerful|cutting-edge|revolutionary|robust)\b")
+
+    def test_uses_the_shared_layer(self):
+        p = page()
+        self.assertIn('<link rel="stylesheet" href="/ui.css">', p)
+        self.assertIn('<header class="top" id="top" data-page="eez"></header><script src="/ui.js"></script>', p)
+        self.assertEqual(re.findall(r"<link[^>]*>", p), ['<link rel="stylesheet" href="/ui.css">'])
+        self.assertEqual(re.findall(r'src="([^"]+)"', p), ["/ui.js"])
+        for gone in ("<nav", ":root{", "--plane:", "const THEMES", "function applyTheme", "zdash.theme", "const UI", "window.UI"):
+            self.assertNotIn(gone, p)
+        self.assertIn("const {$, h, clear, int, fmt, ago, short} = UI;", p)
+
+    def test_no_raw_urls_in_page_copy(self):
+        p = page()
+        self.assertNotIn("https://", p)
+        self.assertEqual(re.findall(r"https?://", p), [])
+
+    def test_no_failure_highlighting(self):
+        p = page()
+        for gone in ('"critical"', '"warning"', "--bad", "--warn", "warnwash", "badwash", 'class="notice"'):
+            self.assertNotIn(gone, p)
+        self.assertIn('<p class="notice neutral" id="notlive">', p)
+        tiles = p[p.index("function tiles()"):p.index("const WRAP")]
+        self.assertNotRegex(tiles, r"(?i)revert|not posted|fail")
+        head = p[p.index("function state()"):p.index("const t = d.timing")]
+        self.assertNotRegex(head, r"(?i)revert|fail")
+        self.assertIn('h("th", {class:"num"}, "Reverted")', p)
+        self.assertIn("(all.reverted ? `; ${int(all.reverted)} reverted` : \"\")", p)
+        self.assertIn('quiet = !(r.status === "accepted" && r.two_of_two)', p)
+
+    def test_all_runs_shows_the_newest_run_and_folds_older_ones(self):
+        p = page()
+        body = p[p.index("function batches()"):p.index("function earlier()")]
+        self.assertIn("const fold = runPick === null && runs.length > 1;", body)
+        self.assertIn("if (run.label !== newest) runLine(body, run, every.filter(r => r.run === run.label), anyTx, cols);", body)
+        line = p[p.index("function runLine("):p.index("function batches()")]
+        self.assertIn("`${int(run.batches)} batches · ${int(run.two_of_two)} accepted 2 of 2`", line)
+        self.assertIn('"aria-expanded":String(on)', line)
+        self.assertIn('if (e.key === "Enter" || e.key === " ")', p)
+
+
+DOM = r"""
+class N { constructor(tag){ this.tagName = tag; this.childNodes = []; this.attrs = {}; this.style = {}; this.dataset = {}; this.className = ""; }
+  append(...k){ for (const c of k) this.childNodes.push(typeof c === "object" ? c : {text:String(c), childNodes:[]}); }
+  appendChild(c){ this.append(c); return c; }
+  get firstChild(){ return this.childNodes[0] || null; }
+  removeChild(c){ this.childNodes.splice(this.childNodes.indexOf(c), 1); return c; }
+  removeAttribute(k){ delete this.attrs[k]; }
+  setAttribute(k, v){ this.attrs[k] = String(v); }
+  get textContent(){ return this.childNodes.map(c => c.text != null ? c.text : c.textContent).join(""); }
+  set textContent(v){ this.childNodes = [{text:String(v), childNodes:[]}]; }
+  set innerHTML(v){ this.html = v; }
+}
+const els = {sources: new N("div")};
+Object.assign(globalThis, {window:globalThis, location:{search:""}, addEventListener(){}, localStorage:{getItem(){ return null; }, setItem(){}},
+  document:{getElementById: id => els[id] || null, createElement: t => new N(t), createElementNS: (ns, t) => new N(t), documentElement: new N("html")}});
+const links = n => (n.tagName === "a" ? [{text:n.textContent, href:n.attrs.href, target:n.attrs.target, rel:n.attrs.rel}] : []).concat(...(n.childNodes || []).map(links));
+"""
+FIXTURE = {"guest": {"text": "One Zilkworm guest program re-executes each block.", "dirs": [{"label": "ZisK guest source", "url": "https://example.org/zisk"}],
+                     "zisk_elf_sha256": "0x" + "ab" * 32},
+           "zkvms": [{"name": "ZisK", "text": "Wrapped in a pairing-based SNARK.", "version": "1.4.0-alpha", "version_url": "https://example.org/v", "pq": False},
+                     {"name": "Airbender", "text": "Wrapped with a hash-based proof for L1: post-quantum safe.", "commit": "1132405b5db980a3", "commit_url": "https://example.org/c", "pq": True}],
+           "contracts": [{"label": "Range verifier", "address": "0x878dd6790da59d17e2b3036608aa414a9159d759", "url": "https://example.org/a"}],
+           "eez": [{"name": "eez-rollup0", "url": "https://example.org/eez", "rev": "4c20a5bb", "rev_url": "https://example.org/eez/4c20a5bb"}]}
+
+
+def sources_block(fetch_js):
+    node = shutil.which("node")
+    if not node:
+        raise unittest.SkipTest("node not installed")
+    p = page()
+    i = p.index("\nasync function sourcesBlock(")
+    fn = p[i:p.index("\n}\n", i) + 3]
+    with open(os.path.join(HERE, "ui.js")) as f:
+        ui = f.read()
+    js = (DOM + "globalThis.fetch = " + fetch_js + ";\n" + ui + "\nconst {$, h, clear} = UI; let srcLast;\n" + fn +
+          "sourcesBlock().then(() => console.log(JSON.stringify({text: els.sources.textContent, links: links(els.sources), busy: els.sources.attrs['aria-busy'] || null})));")
+    return json.loads(subprocess.run([node, "-e", js], capture_output=True, text=True, check=True).stdout)
+
+
+class EezSources(unittest.TestCase):
+    def test_sources_block_renders_from_the_api(self):
+        out = sources_block("async () => ({ok:true, json: async () => (%s)})" % json.dumps(FIXTURE))
+        for want in ("Guest program", "ZisK", "Airbender", "post-quantum safe", "Verifier contracts", "EEZ sources", "eez-rollup0", "1.4.0-alpha"):
+            self.assertIn(want, out["text"])
+        self.assertNotIn("https://", out["text"])
+        self.assertIn({"text": "eez-rollup0", "href": "https://example.org/eez", "target": "_blank", "rel": "noopener noreferrer"}, out["links"])
+        self.assertTrue(all(x["target"] == "_blank" and x["rel"] == "noopener noreferrer" for x in out["links"]))
+        self.assertIsNone(out["busy"])
+
+    def test_sources_not_available_reads_plainly(self):
+        out = sources_block("async () => { throw new Error('HTTP 404'); }")
+        self.assertEqual((out["text"], out["links"]), ("Sources not available.", []))
 
 
 if __name__ == "__main__":
