@@ -260,3 +260,4 @@ class PhoneCells(unittest.TestCase):
         self.assertIn(".pf2{display:flex;flex-wrap:wrap;gap:2px 6px;align-items:flex-start}", phone)  # "collecting" under the squares
         self.assertIn('UI.mark("good", [h("span", {class:"lg"}, "accepted "), "2 of 2"])', read("eez_view.html"))  # "2 of 2" on phones
         self.assertIn("#batches table.ledger>thead>tr>th:nth-child(3){width:30%}", phone)
+        self.assertIn("table.ledger tr.rg>td:first-child{font-size:12px;white-space:normal!important;overflow-wrap:anywhere}", phone)  # long spans break after the dash

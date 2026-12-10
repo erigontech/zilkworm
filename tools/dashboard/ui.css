@@ -515,7 +515,7 @@ svg.cpu{display:block;width:100%;height:56px;overflow:visible}
   #batches table.ledger>thead>tr>th:nth-child(1){width:52%}#batches table.ledger>thead>tr>th:nth-child(2){width:18%}#batches table.ledger>thead>tr>th:nth-child(3){width:30%}
   .sq{margin-top:4px;flex:none}
   table.ledger tr.rg>td:first-child .chev{width:10px}
-  table.ledger tr.rg>td:first-child{font-size:12px}
+  table.ledger tr.rg>td:first-child{font-size:12px;white-space:normal!important;overflow-wrap:anywhere}
   table.ledger td.tm{font-size:12.5px}
   .phonefacts{display:block;padding:6px 0 4px 14px;font-size:13px;color:var(--ink2)}
   .phonefacts b{color:var(--ink);font-weight:600}
