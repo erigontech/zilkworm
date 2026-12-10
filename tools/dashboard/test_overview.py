@@ -86,10 +86,10 @@ class Served(unittest.TestCase):
 
     def test_side_column_order_and_neutral_counts(self):
         page = self.get("/")
-        side = page[page.index('<div class="side">'):page.index('id="v-logs"')]
-        order = [side.index(x) for x in ("<h2>System</h2>", "<h2>Processing stages</h2>", "<h2>Txfeed</h2>", "Recent errors")]
+        grid = page[page.index('<div class="ovgrid">'):page.index('id="v-logs"')]
+        order = [grid.index(x) for x in ("<h2>Recent blocks</h2>", "<h2>System</h2>", "<h2>Processing stages</h2>", "<h2>Txfeed</h2>", "Recent errors")]
         self.assertEqual(order, sorted(order))
-        counts = side[side.index('class="hkv"'):]
+        counts = grid[grid.index('class="hkv"'):]
         for label in ("Valid", "Invalid", "Errors", "Uptime"):
             self.assertRegex(counts, rf'<div [^>]*title="[^"]+"><dt>{label}</dt>')
         self.assertNotIn('classList.toggle("bad"', page)
@@ -131,6 +131,39 @@ class Served(unittest.TestCase):
         self.assertAlmostEqual(out[0], 39 * 1.08)
         self.assertLess(out[1], 120)
         self.assertGreater(out[1], 2 * 37)
+
+    def test_no_explainer_beside_the_status_pill(self):
+        page = self.get("/")
+        self.assertNotIn("Executing each Gnosis block", page)
+        self.assertNotIn("hWhy", page)
+
+    def test_txfeed_and_errors_form_a_row_under_both_columns(self):
+        page = self.get("/")
+        grid = page[page.index('<div class="ovgrid">'):page.index('<div class="pair">')]
+        for s in ('class="card a-blocks"', "a-sys", "a-stages"):
+            self.assertIn(s, grid)
+        self.assertNotIn("a-txf", grid)
+        pair = page[page.index('<div class="pair">'):page.index('id="v-logs"')]
+        self.assertIn("a-txf", pair)
+        self.assertIn('id="errCard"', pair)
+
+    def test_log_times_are_utc(self):
+        self.assertIn("Times are UTC", self.get("/"))
+        old = os.environ.get("TZ")
+        os.environ["TZ"] = "Etc/GMT-4"  # UTC+4
+        time.tzset()
+        try:
+            now = time.mktime((2026, 12, 10, 17, 38, 40, 0, 0, -1))
+            self.assertEqual(nd._utc(12, 10, "17:38:37", now), "13:38:37")
+            self.assertEqual(nd._other_line("Dec 10 17:38:37.500 INFO  Synced")[:2], (nd._utc(12, 10, "17:38:37"), "info"))
+            self.assertEqual(nd._other_line("[INFO] [11-30|20:14:14.728] msg")[2], "msg")
+            self.assertEqual(nd._utc(12, 31, "23:00:00", now), "19:00:00")
+        finally:
+            if old is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old
+            time.tzset()
 
     def test_log_tabs_capitalised_ids_kept(self):
         src = json.loads(self.get("/api?n=20"))["sources"]

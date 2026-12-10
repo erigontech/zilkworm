@@ -16,7 +16,6 @@ body.stale .content{opacity:.6}
 
 /* head */
 .head h1{margin-right:2px}
-#hWhy{color:var(--ink2);font-size:13px}
 
 
 /* KPI strip */
@@ -32,8 +31,9 @@ body.stale .content{opacity:.6}
 /* main grid: charts left, side column right */
 .ovgrid{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:16px;align-items:start}
 .side{display:flex;flex-direction:column;gap:16px;min-width:0}
+.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:start}
 @media (max-width:1099px){ .ovgrid{grid-template-columns:minmax(0,1fr)} .side{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start} }
-@media (max-width:759px){ .side{grid-template-columns:minmax(0,1fr)} .kpi.hero,.kpi.lastb{grid-column:span 2} .kpi.hero .val{font-size:24px} .bt{gap:0 12px} .bt .val{font-size:19px} }
+@media (max-width:759px){ .side,.pair{grid-template-columns:minmax(0,1fr)} .kpi.hero,.kpi.lastb{grid-column:span 2} .kpi.hero .val{font-size:24px} .bt{gap:0 12px} .bt .val{font-size:19px} }
 .card{container-type:inline-size}
 .cardhead .tools{margin-left:auto;display:flex;align-items:center;gap:12px}
 .sect{font-size:12px;font-weight:600;color:var(--ink3);text-transform:uppercase;letter-spacing:.05em;margin:14px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
@@ -125,7 +125,6 @@ svg.cpu{display:block;width:100%;height:64px;overflow:visible}
       <div class="head">
         <h1>Overview</h1>
         <span id="status" class="pill" role="status"></span>
-        <span id="hWhy"></span>
         <span class="grow"></span>
         <div class="seg" id="win" role="group" aria-label="Number of blocks to show">
           <button type="button" data-n="100">100 blocks</button>
@@ -176,21 +175,23 @@ svg.cpu{display:block;width:100%;height:64px;overflow:visible}
               <div class="cardhead"><h2>Processing stages</h2><span class="sub">average ms per block, steady blocks</span></div>
               <div class="bars" id="phases"></div>
             </section>
-            <section class="card a-txf">
-              <div class="cardhead"><h2>Txfeed</h2><span class="sub" id="txfSub"></span></div>
-              <div id="txf"></div>
-            </section>
-            <section class="card" id="errCard">
-              <div class="cardhead"><h2 id="errH">Recent errors</h2><span class="sub">last 30 min</span><span class="grow"></span><a class="iconbtn" href="#logs">Open logs</a></div>
-              <div id="errList"></div>
-              <dl class="hkv" aria-label="Node log counts">
-                <div title="Blocks the node reported VALID since the dashboard started reading its log (up to its last 32 MiB)"><dt>Valid</dt><dd id="hValid">–</dd></div>
-                <div title="Blocks the node reported INVALID, counted over the same log"><dt>Invalid</dt><dd id="hInv">–</dd></div>
-                <div title="Node log lines from the last 30 min that show an INVALID payload, a root mismatch or a crash"><dt>Errors</dt><dd id="hErr">–</dd></div>
-                <div id="hUpItem" title="Age of the node process"><dt>Uptime</dt><dd id="hUp">–</dd></div>
-              </dl>
-            </section>
           </div>
+      </div>
+      <div class="pair">
+        <section class="card a-txf">
+          <div class="cardhead"><h2>Txfeed</h2><span class="sub" id="txfSub"></span></div>
+          <div id="txf"></div>
+        </section>
+        <section class="card" id="errCard">
+          <div class="cardhead"><h2 id="errH">Recent errors</h2><span class="sub">last 30 min</span><span class="grow"></span><a class="iconbtn" href="#logs">Open logs</a></div>
+          <div id="errList"></div>
+          <dl class="hkv" aria-label="Node log counts">
+            <div title="Blocks the node reported VALID since the dashboard started reading its log (up to its last 32 MiB)"><dt>Valid</dt><dd id="hValid">–</dd></div>
+            <div title="Blocks the node reported INVALID, counted over the same log"><dt>Invalid</dt><dd id="hInv">–</dd></div>
+            <div title="Node log lines from the last 30 min that show an INVALID payload, a root mismatch or a crash"><dt>Errors</dt><dd id="hErr">–</dd></div>
+            <div id="hUpItem" title="Age of the node process"><dt>Uptime</dt><dd id="hUp">–</dd></div>
+          </dl>
+        </section>
       </div>
     </section>
 
@@ -437,7 +438,6 @@ function renderChrome(){
   const kind = down ? "critical" : !S.last ? "idle" : stale || !S.following ? "warning" : "good";
   setStatus(kind, down ? "Node " + (node ? node.status : "not found") : !S.last ? "No blocks yet"
     : stale ? "Log is quiet" : S.following ? "In sync" : "Syncing");
-  $("hWhy").textContent = !S.last ? "" : S.following ? "Executing each Gnosis block as it arrives." : "Catching up to the chain head.";
   const stc = S.statuses || {}, inv = stc.INVALID || 0;
   $("hErr").textContent = int(bad.length);
   $("hValid").textContent = int(stc.VALID || 0);
