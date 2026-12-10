@@ -454,7 +454,7 @@ bool WarmRecorder::warm_one_(const HostDb::Txn& t, const WarmKey& k) const noexc
             case WarmKey::kAccount:
                 return db_.get_account(t, k.addr()).has_value();
             case WarmKey::kSlot:
-                return db_.get_storage(t, k.addr(), k.word(), /*touch=*/false).has_value();
+                return db_.get_storage(t, k.addr(), k.word()).has_value();
             case WarmKey::kCode: {
                 const auto c = db_.get_code(t, k.word());
                 if (!c || c->empty()) return false;

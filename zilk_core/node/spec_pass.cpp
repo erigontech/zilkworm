@@ -90,7 +90,6 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
                     auto rt = overlay ? db.begin_read_overlay() : db.begin_read();  // this block's snapshot: on the overlay when the block is a batch block
                     if (!rt) return;
                     DbHostBackend be{db, *rt};
-                    be.set_crit_gate(crit_gate, CritReadGate::Role::kCritical);  // --crit-read-gate: the re-speculation's lookups
                     be.set_detail(cfg.log_detail);
                     be.set_static(cfg.log_detail ? &stat_bloom : nullptr);
                     // --log-detail (§1.7.3): the task's cold-read histogram joins the block's
@@ -173,7 +172,6 @@ void SpecPass::worker(unsigned t) {
                  peak < level && !warm_peak.compare_exchange_weak(peak, level, std::memory_order_relaxed);) {
             }
             if (th && th->warm_probe_for_test) th->warm_probe_for_test(j);
-            const CritReadGate::ReadScope unit{crit_gate, CritReadGate::Role::kBackground};
             return prefetch::warm_path(db, *snap, j.first, j.second, nullptr, &node_cache, shared);
         };
     };
@@ -280,7 +278,6 @@ void SpecPass::worker(unsigned t) {
             auto rt = overlay ? db.begin_read_overlay() : db.begin_read();
             if (!rt) return;
             DbHostBackend be{db, *rt};
-            be.set_crit_gate(crit_gate, CritReadGate::Role::kCritical);  // --crit-read-gate: the race run's lookups
             be.set_detail(cfg.log_detail);
             be.set_static(cfg.log_detail ? &stat_bloom : nullptr);
             // --log-detail (§1.7.3): the worker's cold-read histogram joins the block's on
@@ -578,15 +575,9 @@ void SpecPass::worker(unsigned t) {
                     });
                     if (scouts) {
                         scout_be->set_mode(ScoutBackend::Mode::kScout);
-                        // --crit-read-gate: a scout run's reads are background even though the worker's
-                        // backend is critical (the run is discarded and run again for real). The scope ends
-                        // before the clean-prefix replay below: its reads publish the run the serial pass
-                        // waits on, so they must count critical. --slice-mode: they stay background there
-                        // too; the engine's join never waits on a discarded run's reads.
                         size_t first_dirty = run.size();
                         bool dropped = false;
                         {
-                            const CritReadGate::BackgroundThread scout_bg{crit_gate};
                             for (size_t s = 0; s < run.size(); ++s) {
                                 if (spec_cancel.load(std::memory_order_relaxed)) {
                                     stopped = true;
@@ -696,7 +687,6 @@ void SpecPass::chain_warm(const HostDb::Txn& txn) {
         const auto t0 = clock::now();
         chain_warm_runs.fetch_add(1, std::memory_order_relaxed);
         DbHostBackend be{db, txn};
-        be.set_crit_gate(crit_gate, CritReadGate::Role::kBackground);  // --crit-read-gate: a warm-only run's lookups
         be.set_flat_cache(flat_reader);
         std::vector<uint8_t> blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
         ::zilkworm::DirectState st{std::span<uint8_t>{blob.data(), blob.size()}};
@@ -805,11 +795,10 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
         warm_queue.emplace(spawned, W, &spec_cancel, cfg.warm_width);  // the written keys' paths: before the reply
         // --warm-reads: the read-only keys' paths, on their own queue. A width at or above the drainers binds nothing,
         // so late mode is 32-wide when the pool is larger; now-mode keeps warm_queue's geometry.
-        late_class = warm_reads_late_for(cfg, block.header.number) || slice;
+        late_class = warm_reads_late_for(cfg, block.header.number);
         if (late_class) warm_late.emplace(spawned, pool_threads.size(), &spec_cancel, kWarmLateWidth);
         else warm_late.emplace(spawned, W, &spec_cancel, cfg.warm_width);  // now-mode: the one queue's width
-        // The arm is --warm-reads' own: a slice forcing late must not print as the flag's arm (armcheck pairs
-        // the flag's draws); the slice's policy is the VALID line's slice fields.
+        // The arm is --warm-reads' own: armcheck pairs the flag's draws.
         if (cfg.warm_reads_late || cfg.warm_reads_random) out.warm_reads_arm = warm_reads_late_for(cfg, block.header.number);
     }
     // One launcher thread drives the pool, so the caller can go on to

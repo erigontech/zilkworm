@@ -10,10 +10,9 @@
 #include <chrono>
 
 #include <zilk_core/core/execution/tx_capture.hpp>
-#include <zilk_core/node/crit_read_gate.hpp>
+#include <zilk_core/node/read_meter.hpp>
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/prefetch.hpp>
-#include <zilk_core/node/slot_track.hpp>
 #include <zilk_core/node/fill_warm.hpp>
 #include <zilk_core/node/warm_recorder.hpp>
 
@@ -132,11 +131,8 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     DbHostBackend(const HostDb& db, const HostDb::Txn& txn, bool verify_trie = false) noexcept
         : db_{db}, txn_{txn}, verify_trie_{verify_trie} {}
 
-    //! --crit-read-gate: the role this backend's database calls take in the gate (null: none).
-    void set_crit_gate(CritReadGate* g, CritReadGate::Role role) noexcept {
-        crit_gate_ = g;
-        crit_role_ = role;
-    }
+    //! The read meter samples this backend's lookups (the serial pass's only).
+    void set_read_meter(ReadMeter* m) noexcept { meter_ = m; }
 
     //! What execution asked the database for, and how long it waited. With a
     //! flat cache, `accounts`, `slots` and `codes` count the reads that reached
@@ -212,7 +208,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
                 MissMeter m{mh, &mf_last_};
                 const auto tm0 = std::chrono::steady_clock::now();  // the window opens past the cache's probe
                 {
-                    const CritReadGate::ReadScope gate_scope{crit_gate_, crit_role_};
+                    meter_sample_();
                     row = db_.get_account(txn_, addr);
                 }
                 m.end();
@@ -280,18 +276,16 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             case FlatCache::Hit::kPresent:
                 v = held;
                 ++reads_.slot_hits;
-                slot_touch(addr, key);  // --hot-warm: the cache hides the hottest slots from HostDb
                 break;
             case FlatCache::Hit::kAbsent:
                 ++reads_.slot_hits;
-                slot_touch(addr, key);
                 break;
             case FlatCache::Hit::kMiss: {
                 MissHist* mh = miss_meter_(miss_slot_);
                 MissMeter m{mh, &mf_last_};
                 const auto tm0 = std::chrono::steady_clock::now();  // the window opens past the cache's probe
                 {
-                    const CritReadGate::ReadScope gate_scope{crit_gate_, crit_role_};
+                    meter_sample_();
                     v = db_.get_storage(txn_, addr, key);  // touches the slot itself
                 }
                 m.end();
@@ -346,7 +340,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             MissMeter m{mh, &mf_last_};
             const auto tm0 = std::chrono::steady_clock::now();  // the window opens past the cache's probe
             const auto c = [&] {
-                const CritReadGate::ReadScope gate_scope{crit_gate_, crit_role_};
+                meter_sample_();
                 return db_.get_code(txn_, code_hash);
             }();
             m.end();
@@ -379,11 +373,11 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         // and what it answers is not a cold read. One extra lookup per node read on a batch
         // block, none otherwise (the transaction holds no overlay).
         if (const auto* o = txn_.overlay(); o != nullptr && o->node(h) != nullptr) {
-            const CritReadGate::ReadScope gate_scope{crit_gate_, crit_role_};
+            meter_sample_();
             return db_.get_node(txn_, h);
         }
         MissMeter m{miss_meter_(miss_node_), &mf_last_};
-        const CritReadGate::ReadScope gate_scope{crit_gate_, crit_role_};
+        meter_sample_();
         return db_.get_node(txn_, h);
     }
 
@@ -472,13 +466,13 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         AcctMeter::db_read();  // a node read that reached the store: a cache miss, or no cache
         StorMeter::db_read();
         if (const auto* o = txn_.overlay(); o != nullptr && o->node_at(owner, path).rlp != nullptr) {
-            const CritReadGate::ReadScope gate_scope{crit_gate_, crit_role_};
+            meter_sample_();
             return read();
         }
         HostDb::set_read_site(HostDb::kSiteBackend);
         MissMeter m{miss_meter_(miss_node_), &mf_last_};
         R r = [&] {
-            const CritReadGate::ReadScope gate_scope{crit_gate_, crit_role_};
+            meter_sample_();
             return read();
         }();
         m.end();
@@ -591,11 +585,14 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             (db_.get_node(txn_, r.missing_ref) ? "true" : "false") + "}}");
     }
 
+    void meter_sample_() noexcept {
+        if (meter_ != nullptr) meter_->sample();
+    }
+
     const HostDb& db_;
     const HostDb::Txn& txn_;
     bool verify_trie_{false};
-    CritReadGate* crit_gate_{nullptr};  // --crit-read-gate: null, or the pipeline's gate
-    CritReadGate::Role crit_role_{CritReadGate::Role::kNone};
+    ReadMeter* meter_{nullptr};
     const prefetch::NodeCache* node_cache_{nullptr};
     bool cache_locked_{false};
     mutable size_t cache_hits_{0}, cache_misses_{0};

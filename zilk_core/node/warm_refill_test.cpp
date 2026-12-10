@@ -22,7 +22,6 @@
 #include <zilk_core/core/common/util.hpp>  // keccak256
 #include <zilk_core/node/cache_persist.hpp>
 #include <zilk_core/node/catchup_batch.hpp>
-#include <zilk_core/node/crit_read_gate.hpp>
 #include <zilk_core/node/prefetch.hpp>
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/fork_test_util.hpp>
@@ -272,9 +271,9 @@ bool wait_for(const std::function<bool()>& done, int ms = 10'000) {
     return done();
 }
 
-//! The crit gate's probe runs on the reading thread inside each background unit.
+//! The refill's read probe runs on the reading thread inside each read (tests).
 std::function<void()> g_probe;
-void probe_fn(CritReadGate::Role) {
+void probe_fn() {
     if (g_probe) g_probe();
 }
 
@@ -650,8 +649,6 @@ TEST_CASE("warmrefill node fill: a path read at H never survives a commit that c
     fc.bind(1, b1.block_hash);
     SharedNodeCache c{size_t{64} << 20};
     c.bind(1, b1.block_hash);
-    CritReadGate gate{4};
-    gate.read_probe_for_test = &probe_fn;
     // Block 2 rewrites the leaf and lands (commit + apply) while the refill's walk holds a txn at block 1:
     // the probe of the walk's unit (the second unit: the first is the account's flat read).
     const auto b2 = node_block(2, b1.block_hash, {node_put({n0}, nh(3), rlp_leaf(0xB2))}, {{a, row2}});
@@ -664,7 +661,7 @@ TEST_CASE("warmrefill node fill: a path read at H never survives a commit that c
     };
     auto cfg = refill_cfg(dir.path, {});
     cfg.nodes = &c;
-    cfg.crit_gate = &gate;
+    cfg.read_probe = &probe_fn;
     WarmRefill refill{*db, fc, cfg};
     refill.start(false);
     REQUIRE(refill.queue_for_test().size() == 1);
@@ -783,14 +780,12 @@ TEST_CASE("warmrefill slot window: no refill read from the next slot's expected 
     }
     FlatCache fc{size_t{16} << 20};
     fc.bind(0, evmc::bytes32{});
-    CritReadGate gate{4};
-    gate.read_probe_for_test = &probe_fn;
     std::atomic<int64_t> now{t0 + 12'000 + 450};  // the payload is due: closed
     std::atomic<int64_t> reply_ms{reply};
     std::vector<int64_t> read_at;
     g_probe = [&] { read_at.push_back(now.load()); };
     auto cfg = refill_cfg(dir.path, {});
-    cfg.crit_gate = &gate;
+    cfg.read_probe = &probe_fn;
     cfg.slot_window = true;
     cfg.reply_ms = &reply_ms;
     cfg.wall_ms = [&] { return now.load(); };
@@ -1024,8 +1019,6 @@ TEST_CASE("warmrefill under a batched catch-up: deferred while the overlay is he
     const auto b2 = node_block(2, b1.block_hash, {}, {{addr(1), nonce_row(2)}});
     h.block(fc, b2);
 
-    CritReadGate gate{4};
-    gate.read_probe_for_test = &probe_fn;
     std::atomic<int> units{0};
     std::atomic<bool> at_pause{false}, go{false};
     g_probe = [&] {  // the 50th read waits while a new catch-up starts
@@ -1034,7 +1027,7 @@ TEST_CASE("warmrefill under a batched catch-up: deferred while the overlay is he
         while (!go.load()) std::this_thread::sleep_for(std::chrono::milliseconds{1});
     };
     auto cfg = refill_cfg(dir.path, {});  // one reader: the 50th read is inside its first chunk
-    cfg.crit_gate = &gate;
+    cfg.read_probe = &probe_fn;
     cfg.overlay = [&] { return !quiet.load() || h.b.holds_rows(); };  // refill_overlay_held()
     WarmRefill refill{*db, fc, cfg};
     refill.start(true);

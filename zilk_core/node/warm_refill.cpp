@@ -703,7 +703,7 @@ size_t WarmRefill::node_chunk_(size_t want) {
             const evmc::bytes32 owner = r.owner();
             std::optional<std::pair<evmc::bytes32, ByteView>> node;
             {
-                const CritReadGate::ReadScope unit{cfg_.crit_gate, CritReadGate::Role::kBackground};
+                if (cfg_.read_probe) cfg_.read_probe();
                 try {
                     node = db_.get_node_at(*txn, owner, pos);
                 } catch (...) {
@@ -835,17 +835,17 @@ size_t WarmRefill::refill_some(size_t max_keys) {
                 if (is_held) {
                     ++held;
                 } else {
+                    if (cfg_.read_probe) cfg_.read_probe();
                     try {
                         // The value is the store's at this read transaction's head; a fill whose
                         // epoch moved is dropped by FlatCache, never kept for a stale head.
-                        const CritReadGate::ReadScope unit{cfg_.crit_gate, CritReadGate::Role::kBackground};
                         switch (k.kind) {
                             case WarmKey::kAccount:
                                 reader.fill_account(k.addr(), db_.get_account(*txn, k.addr()));
                                 break;
                             case WarmKey::kSlot:
                                 reader.fill_storage(k.addr(), k.word(),
-                                                    db_.get_storage(*txn, k.addr(), k.word(), /*touch=*/false));
+                                                    db_.get_storage(*txn, k.addr(), k.word()));
                                 break;
                             case WarmKey::kCode: {
                                 const auto body = db_.get_code(*txn, k.word());
@@ -863,11 +863,11 @@ size_t WarmRefill::refill_some(size_t max_keys) {
                     path_skips_.fetch_add(1, std::memory_order_relaxed);
                 } else if (walk) {
                     // The fold's reads: the key's path, account trie or its storage trie, into the node cache.
+                    if (cfg_.read_probe) cfg_.read_probe();
                     const evmc::address a = k.addr();
                     const auto ah = std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{a.bytes, 20}).bytes);
                     size_t n = 0;
                     try {
-                        const CritReadGate::ReadScope unit{cfg_.crit_gate, CritReadGate::Role::kBackground};
                         if (k.kind == WarmKey::kAccount) {
                             n = prefetch::warm_path(db_, *txn, evmc::bytes32{}, ah, nullptr, nullptr, cfg_.nodes, &head);
                         } else {

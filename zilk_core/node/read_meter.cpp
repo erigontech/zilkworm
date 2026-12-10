@@ -1,11 +1,10 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// CritReadGate's device meter: the store device's /sys inflight counter (resolved by
-// fault_attrib's store_dev_inflight_path), read at one in sixteen of the engine's
-// database lookups (crit_read_gate.hpp).
+// ReadMeter (read_meter.hpp): the store device's inflight counter, sampled at one
+// in sixteen of the engine's database lookups.
 
-#include "crit_read_gate.hpp"
+#include "read_meter.hpp"
 
 #include <algorithm>
 #include <string>
@@ -19,13 +18,13 @@
 
 namespace zilkworm::host {
 
-CritReadGate::~CritReadGate() {
+ReadMeter::~ReadMeter() {
 #ifdef __linux__
     if (meter_fd_ >= 0) ::close(meter_fd_);
 #endif
 }
 
-void CritReadGate::open_meter(const std::string& path, const std::string& store_path) noexcept {
+void ReadMeter::open_meter(const std::string& path, const std::string& store_path) noexcept {
     if (meter_fd_ >= 0) return;
     const std::string p = path.empty() ? store_dev_inflight_path(store_path) : path;
     if (p.empty()) return;
@@ -39,7 +38,7 @@ void CritReadGate::open_meter(const std::string& path, const std::string& store_
 #endif
 }
 
-void CritReadGate::sample_() noexcept {
+void ReadMeter::sample() noexcept {
     if (meter_fd_ < 0 && test_inflight_.load(std::memory_order_relaxed) < 0) return;
     if ((sample_n_.fetch_add(1, std::memory_order_relaxed) & 15u) != 0) return;  // at most 1 in 16
     unsigned v = 0;

@@ -23,7 +23,6 @@
 #include <zilk_core/node/certain_prefetch.hpp>
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/host_db.hpp>
-#include <zilk_core/node/slot_track.hpp>
 #include <zilk_core/node/warm_recorder.hpp>
 
 namespace zilkworm::host {
@@ -69,7 +68,6 @@ class ScoutBackend final : public ::zilkworm::HostBackend {
                 case WarmKey::kAccount: warm_note_account(k.addr()); break;
                 case WarmKey::kSlot:
                     warm_note_slot(k.addr(), k.word());
-                    slot_touch(k.addr(), k.word());
                     break;
                 case WarmKey::kCode: warm_note_code(k.word(), size); break;
                 default: break;
@@ -188,7 +186,7 @@ class ScoutBackend final : public ::zilkworm::HostBackend {
         return f != nullptr && f->mode() == AbsenceFilter::Mode::kOn && !maybe_present(*f);
     }
     void note_(const WarmKey& k, uint32_t size) const noexcept {
-        if (!warm_on() && g_slot_track.load(std::memory_order_relaxed) == nullptr) return;
+        if (!warm_on()) return;
         try {
             notes_.emplace_back(k, size);
         } catch (...) {

@@ -333,62 +333,6 @@ TEST_CASE("warmrec rewarm fills no in-process cache: values come from the store 
     CHECK(be.read_stats().slot_hits == 0);
 }
 
-TEST_CASE("warmrec the rewarm's reads score no hot-warm touch", "[node][warmrec]") {
-    TempDb tmp{"wr_notouch"};
-    TempDir dir;
-    auto db = open_db(tmp);
-    {
-        auto w = db->begin_write();
-        REQUIRE(w.has_value());
-        for (int i = 1; i <= 2; ++i) {
-            AccountRow r{};
-            r.nonce = static_cast<uint64_t>(i);
-            REQUIRE(db->put_account(*w, addr(static_cast<uint64_t>(i)), r));
-        }
-        for (int i = 1; i <= 4; ++i) {  // distinct buckets: slot_touch scores by the slot's first 2 bytes
-            evmc::bytes32 s{};
-            s.bytes[1] = static_cast<uint8_t>(i);
-            REQUIRE(db->put_storage(*w, addr(1), s, word(7)));
-        }
-        REQUIRE(w->commit().has_value());
-    }
-    {
-        WarmRecorder r{*db, cfg_at(dir.path)};
-        r.start(false);
-        for (int i = 1; i <= 2; ++i) warm_note_account(addr(static_cast<uint64_t>(i)));
-        for (int i = 1; i <= 4; ++i) {
-            evmc::bytes32 s{};
-            s.bytes[1] = static_cast<uint8_t>(i);
-            warm_note_slot(addr(1), s);
-        }
-        WarmRecorder::flush_this_thread();
-        REQUIRE(r.stop().ok);
-    }
-    SlotTrack st;
-    SlotTrack::Entry* e = st.add(addr(1));
-    REQUIRE(e != nullptr);
-    g_slot_track.store(&st);
-    WarmRecorder r{*db, cfg_at(dir.path)};
-    REQUIRE(r.start(false).planned == 6);
-    CHECK(r.rewarm_some(SIZE_MAX) == 6);
-    g_slot_track.store(nullptr);
-    CHECK(SlotTrack::count(*e) == 0);
-    // The hook is live: an engine-shaped read through a fresh tracker counts.
-    SlotTrack st2;
-    SlotTrack::Entry* e2 = st2.add(addr(1));
-    REQUIRE(e2 != nullptr);
-    g_slot_track.store(&st2);
-    {
-        auto rt = db->begin_read();
-        REQUIRE(rt.has_value());
-        evmc::bytes32 s{};
-        s.bytes[1] = 1;
-        REQUIRE(db->get_storage(*rt, addr(1), s).has_value());
-    }
-    g_slot_track.store(nullptr);
-    CHECK(SlotTrack::count(*e2) >= 1);
-}
-
 TEST_CASE("warmrec a stale record rewarming during execution never changes a block's result", "[node][warmrec]") {
     const auto blocks = common_chain();
     Reference ref{blocks};

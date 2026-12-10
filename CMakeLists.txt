@@ -312,13 +312,11 @@ if(BUILD_TESTING)
       zilk_core/node/txpool_test.cpp
       zilk_core/node/front_overlap_test.cpp
       zilk_core/node/certain_prefetch_test.cpp
-      zilk_core/node/crit_read_gate_test.cpp
-      zilk_core/node/slice_mode_test.cpp
+      zilk_core/node/read_meter_test.cpp
       zilk_core/node/spec_scout_test.cpp
       zilk_core/node/ancestor_cache_test.cpp
       zilk_core/node/reaper_test.cpp
       zilk_core/node/commit_runner_test.cpp
-      zilk_core/node/hot_contracts_test.cpp
       zilk_core/node/fill_warm_test.cpp
       zilk_core/node/warm_recorder_test.cpp
       zilk_core/node/warm_refill_test.cpp

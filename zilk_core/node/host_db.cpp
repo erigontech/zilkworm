@@ -15,8 +15,6 @@
 #include <zilk_core/node/db_trace.hpp>
 #include <zilk_core/node/absence_filter.hpp>
 #include <zilk_core/node/node_key.hpp>
-#include <zilk_core/node/page_track.hpp>
-#include <zilk_core/node/slot_track.hpp>
 
 #include <algorithm>
 #include <bit>
@@ -960,7 +958,7 @@ std::optional<AccountRow> HostDb::get_account(const Txn& t, const evmc::address&
 }
 
 std::optional<evmc::bytes32> HostDb::get_storage(const Txn& t, const evmc::address& a,
-                                                 const evmc::bytes32& slot, bool touch) const {
+                                                 const evmc::bytes32& slot) const {
     if (const auto* o = overlay_of(t)) {
         evmc::bytes32 held{};
         switch (o->storage(a, slot, held)) {
@@ -992,11 +990,6 @@ std::optional<evmc::bytes32> HostDb::get_storage(const Txn& t, const evmc::addre
     const ByteView dv = rc == MDBX_SUCCESS ? view(d) : ByteView{};
     const bool hit = dv.size() >= 32 && std::memcmp(dv.data(), slot.bytes, 32) == 0;
     if (filter_absent && hit) af->note_false_negative("slot", a, slot);
-    if (touch) {
-        if (hit) page_touch(d.iov_base);  // --hot-warm: the warmed leaf page execution used
-        slot_touch(a, slot);  // a miss too: the seek landed on a leaf that must stay
-        if (!hit && dv.size() >= 32) slot_touch(a, dv.data());  // the row the seek landed on
-    }
     if (tr.armed()) tr.record(a.bytes, 20, slot.bytes, 32, (hit ? dbtrace::kFlagFound : 0) | dbtrace_txn_flag(t),
               hit ? dv.size() : 0);
     if (hit) out = pad_left32(dv.substr(32));
@@ -1036,7 +1029,7 @@ Result<void> HostDb::for_each_slot_of(const Txn& t, const evmc::address& a, cons
 //! A value inside one page costs the arm's load and nothing else.
 void HostDb::advise_code_pages_(ByteView v) const noexcept {
     if (v.empty() || !code_ra_.load(std::memory_order_relaxed)) return;
-    constexpr uintptr_t kPg = PageTrack::kPage;
+    constexpr uintptr_t kPg = 4096;  // one 4 KiB page
     const uintptr_t a = reinterpret_cast<uintptr_t>(v.data());
     const uintptr_t first = a & ~(kPg - 1);
     const uintptr_t last = (a + v.size() + kPg - 1) & ~(kPg - 1);
@@ -1223,7 +1216,6 @@ Result<void> HostDb::del_account(Txn& t, const evmc::address& a) {
 
 Result<void> HostDb::put_storage(Txn& t, const evmc::address& a, const evmc::bytes32& slot,
                                  const evmc::bytes32& value) {
-    slot_touch(a, slot);  // --hot-warm: a written slot is a used one
     // Remove any existing datum for this slot first: DUPSORT items are keyed by
     // their bytes, so an update is a delete plus an insert.
     {

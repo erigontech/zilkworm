@@ -2993,7 +2993,7 @@ PreState pre_state(const HostDb& db, const std::vector<evmc::address>& accounts,
     auto rt = db.begin_read();
     REQUIRE(rt.has_value());
     for (const auto& a : accounts) p.accounts[a] = db.get_account(*rt, a);
-    for (uint8_t s = 1; s <= 12; ++s) p.slots[s] = db.get_storage(*rt, contract, word(s), /*touch=*/false);
+    for (uint8_t s = 1; s <= 12; ++s) p.slots[s] = db.get_storage(*rt, contract, word(s));
     return p;
 }
 
