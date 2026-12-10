@@ -17,7 +17,7 @@ Status date 2026-12-10. Numbers are from the 2026-12-09 measurement run (24 h to
 | GPUs | Two 48 GB cards (2 x RTX PRO 5000 Blackwell, 48,935 MiB each): ZisK on card 0, Airbender on card 1 | measurement run |
 | CPU | Threadripper 7980X | tracker `/api/provers` |
 | Disk | 800 GB (node database 353 GB after restore, state download 125 GB, ZisK keys 34.7 GB) | `z6m-container.md` |
-| Container memory | About 80 GB used of a 94 GB limit (Airbender range prover RSS 47.7 GB, ZisK resident 29.7 GB) | `two_of_two.md` |
+| Container memory | About 80 GB used of a 94 GB limit (Airbender range prover RSS 47.7 GB, ZisK resident 29.7 GB) | measurement run, older single-pass layout |
 | Peak VRAM | ZisK 42.5 GB, Airbender 45.5 GB; measured 2026-12-05 on an older layout, not measured for the current one | measurement run |
 
 ## How to get the image and the state
