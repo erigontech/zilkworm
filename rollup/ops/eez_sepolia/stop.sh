@@ -8,8 +8,9 @@ stopg() {
   p=$(cat "$2")
   if kill -0 "$p" 2>/dev/null; then
     kill -TERM -- -"$p" 2>/dev/null || kill -TERM "$p"
-    for _ in $(seq 150); do kill -0 "$p" 2>/dev/null || break; sleep 0.2; done
-    if kill -0 "$p" 2>/dev/null; then echo "$1: pid $p still alive"; else echo "$1: stopped $p"; fi
+    # Wait for the whole group: the composer's node outlives its wrapper.
+    for _ in $(seq 300); do kill -0 -- -"$p" 2>/dev/null || kill -0 "$p" 2>/dev/null || break; sleep 0.2; done
+    if kill -0 -- -"$p" 2>/dev/null || kill -0 "$p" 2>/dev/null; then echo "$1: group $p still alive"; else echo "$1: stopped $p"; fi
   else echo "$1: not running"; fi
   rm -f "$2"
 }

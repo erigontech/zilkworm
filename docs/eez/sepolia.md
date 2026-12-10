@@ -36,7 +36,8 @@ All under `rollup/ops/eez_sepolia/`, started and stopped by PID file. One env fi
 | Balance floor | posting stops below 0.005 ETH | guard (stop marker), prover server refuses Finalize |
 | Sender, chains | the EEZ key only; Sepolia and local chains (7331, 31337) | guard, forge launcher |
 | Cadence | one admitted settlement window per 300 s, never under 120 s; both attesters of that window pass | prover server gate |
-| Gnosis loop priority | proving and posting pause above proven lag 6 and resume at 3 or below; an unknown lag pauses | `maint_loop.sh` writes the pause marker; the server checks it before any prove job is posted |
+| Gnosis loop priority | proving and posting pause when the minimum proven lag over 60 s (the lag a range proof leaves behind) is above 10, and resume at 8 or below; an unknown lag pauses | `maint_loop.sh` samples every 5 s and writes the pause marker; the server checks it before any prove job is posted |
+| Batch size | at most 64 L2 blocks of 6 s (the guest cap), 384 s of L2 time per batch, so the backlog does not grow at the 300 s cadence | composer `EEZ_MAX_BLOCKS_PER_BATCH` |
 | Funding | one 0.2 ETH transfer, no top-up | `fund.py` marker file |
 
 ## Steps
