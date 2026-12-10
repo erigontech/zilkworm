@@ -66,6 +66,8 @@ The default `--witness-source auto` picks `dump` when `<dump-dir>/index.jsonl` e
 | `--anvil-rpc` | `http://127.0.0.1:18595` | Settlement chain; must be loopback and chain id 31337 |
 | `--settle-depth` | 2 | A block settles only when it is at least this far below the tip |
 | `--range-size` | 10 | Maximum blocks per settlement range: one fold tree, one wrap, one submit |
+| `--range-align` | 0 (off) | Settled anchors and terminals land on multiples of it; must divide `--range-size`. The live setup uses 10 |
+| `--range-job` | off | Stream each range to the server as one range job (server-side block proofs and batching); with the dump source the next range is fed while the current one wraps. Needs `--backend zisk` and `--prover-url`; required by two legs |
 | `--settle-max-wait-s` | 60 | Wait before a partial range settles |
 | `--failure-keep` | 50 | Failed ranges kept under `<run>/failures/<range>.<attempt>/` (witness files, dump index lines, driver log, job events, `failure.json`); 0 = off |
 | `--parallel` | 1 | Only 1 is supported (one driver per store) |
@@ -95,6 +97,9 @@ The default `--witness-source auto` picks `dump` when `<dump-dir>/index.jsonl` e
 | `--settle-priority-gwei` | RPC suggestion | Priority fee |
 | `--settle-min-balance-submits` | 50 | Also stop with `low_balance` below this many estimated submits |
 | `--settle-receipt-timeout-s`, `--settle-max-bumps` | 180, 3 | Receipt wait before a fee bump, bumps before `stuck` |
+| `--mode`, `--test-max-lag` | `strict`, 30 | Test mode and its jump threshold ("Test mode allows gaps") |
+| `--test-resume` | off | Test mode: keep the recorded contract on start when it fits this run ("Test mode allows gaps") |
+| `--test-retry-reorg` | 0 (off) | Test mode with `--range-job`: rerun a range that failed with `reorg_detected` up to N times before a jump |
 
 ## Deployment anchors at the head minus the settle depth
 
@@ -219,8 +224,9 @@ Event fields (version 1): `v`, `ts`, `stage`, `status`, `backend`. Range lines a
 | `--airbender-elf-sha256` | required with two legs | sha256 of the Airbender rollup guest program's `.bin`; the server's must match |
 | `--airbender-timeout-s` | 600 | Seconds after the range's last witness before a missing Airbender proof fails the range |
 | `--airbender-max-blocks` | 20 | Most blocks per Airbender range; `--range-size` must not exceed it |
+| `--airbender-batch-blocks` | 0 | 0: one Airbender range proof per range, under the single range key. N: prove the first N blocks as a batch while the rest arrive, then join both inside the proof, under the joined key; must be below `--range-size`. The live setup uses 5 with the joined key; a pinned key of the other kind fails every range ("Airbender program key ... is not the pinned") |
 
-Two legs need `--range-job` and the dump witness source, and either `--deploy-verifier zisk` with the local anvil or test mode on a `--settle-chain` (next section). The steps, events and failure rules are in `live_proving.md` step 11a.
+The live setup adds `--range-job --range-align 10 --airbender-batch-blocks 5` and pins the joined key (`two_of_two.md`). Two legs need `--range-job` and the dump witness source, and either `--deploy-verifier zisk` with the local anvil or test mode on a `--settle-chain` (next section). The steps, events and failure rules are in `live_proving.md` step 11a.
 
 ## Test mode settles 2 of 2 on Sepolia (`--mode test --settle-chain sepolia`)
 

@@ -89,10 +89,10 @@ Every block from `<first>` to `<last>` must be in `<samples-dir>`. The output is
 
 | Item | Value |
 |---|---|
-| Loop flags | `--mode test --legs zisk,airbender --settle-chain sepolia --poster-key-file <path>` |
+| Loop flags | `--mode test --legs zisk,airbender --settle-chain sepolia --poster-key-file <path>`, plus what two legs need: `--backend zisk --prover-url <server> --range-job --witness-source dump`, `--airbender-program-vk`, `--airbender-elf-sha256`; the live setup adds `--range-align 10 --airbender-batch-blocks 5` with the joined key |
 | Reused contracts | `reuse2of2` of the `sepolia` entry in `rollup/live/settlement_chains.json` |
 | Deployed per anchor | `GnosisRangeVerifierMulti` only, on start, on each jump and after a skipped range |
-| Limits | Gas price 0.05 gwei, 0.05 ETH per tx, no tx below 2 ETH |
+| Limits | Live config: gas price cap 0.05 gwei (code default 5), 0.05 ETH per tx, no tx below 2 ETH |
 | By hand | `deploy_settlement.sh --airbender-program <auxInput>` with `--zisk-verifier`, `--adapter`, `--airbender-setup`, `--airbender-registry`, `--airbender-wrap-verifier`, `--airbender-adapter` deploys the Multi alone |
 | Details | `docs/rollup/live_loop.md`, section on Sepolia |
 

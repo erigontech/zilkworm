@@ -235,9 +235,18 @@ The same loop proves every range with Airbender as well and settles it through `
   --airbender-env FSV_DIR=<full_statement_verifiers> --airbender-env RISCV_MERGE_WINDOW=0 \
   --airbender-env RUST_MIN_STACK=1073741824
 # on the local side: the step 11 loop plus
-  --legs zisk,airbender --airbender-program-vk <auxInput> --airbender-elf-sha256 <sha256 of the guest .bin> \
+  --legs zisk,airbender --range-job --range-align 10 --airbender-batch-blocks 5 \
+  --airbender-program-vk <joined range key> --airbender-elf-sha256 <sha256 of the guest .bin> \
   --contracts-dir $T/contracts
 ```
+
+| Loop flag | Live value | Why |
+|---|---|---|
+| `--range-job` | on | Two legs refuse to start without it (and without the dump witness source) |
+| `--range-align` | 10 | Anchors and terminals on multiples of 10 |
+| `--airbender-batch-blocks` | 5 | The leg proves blocks 1..5 while 6..10 arrive and joins them inside the proof; the pinned key must be the joined key (`two_of_two.md`). With 0 every range carries the single range key and fails against the joined key |
+| `--test-resume` | off (default) | Test mode: keep the recorded contract on a restart (`live_loop.md`) |
+| `--test-retry-reorg` | 0 (default) | Test mode: rerun a range after `reorg_detected` instead of jumping |
 
 | Item | Behaviour |
 |---|---|
@@ -249,24 +258,11 @@ The same loop proves every range with Airbender as well and settles it through `
 | Status | `legs`, `threshold`, `airbenderProgramVk` and the last Airbender ranges |
 | Single leg | `--legs zisk` (the default) is the ZisK-only loop of step 11 |
 
-`--range-size` may be up to `--airbender-max-blocks` (20). Sepolia stays a manual step: `submit_range_multi.sh` posts one chosen range to a deployed Multi contract (`two_of_two.md`).
+`--range-size` may be up to `--airbender-max-blocks` (20). On Sepolia the loop settles in test mode (`--mode test --settle-chain sepolia`, `live_loop.md`), deploying a Multi per anchor; `submit_range_multi.sh` posts one chosen range by hand (`two_of_two.md`).
 
-### Airbender block proofs share the range card
+### Retired: Airbender block proofs on the range card
 
-Adding `--airbender-guest <block guest prefix> --airbender-vk <block vk> --airbender-shared --airbender-block-newest-first --airbender-block-max-lag 8 --airbender-block-max-age-s 60 --airbender-block-retain 200 --program-retain 32 --range-retain-gb 12` to the server runs one resident on card 1 for both kinds (`proving_api.md`). Range jobs keep priority; block proofs fill the gaps.
-
-```
-python3 -I rollup/live/airbender_block_feed.py --prover-url http://127.0.0.1:$PORT \
-  --dump <witness dump> --out <run>/airbender_block --status <run>/live/status.json
-```
-
-| Item | Behaviour |
-|---|---|
-| Input | New lines of `<dump>/index.jsonl` from the head on; feeds only while `status.json` is under 60 s old |
-| Job | `POST /v1/block?prover=airbender` with the block's MFBD; at most `--max-outstanding` (16) open jobs, the rest are skipped |
-| Events | `<out>/airbender_events.jsonl`: `proof` (the prover's event plus `jobId`), `skipped` (`reason`), `failed` (`error`) |
-| State | `<out>/feed_state.json`: open jobs and the index position, so a restart resumes |
-| Tracker | A source with its own prover id (for example `zilkworm-airbender-block`), so block rows do not overwrite range rows; the dashboard shows it in its range prover's colour |
+The per-block Airbender feed (`airbender_block_feed.py`) and the shared resident no longer run; card 1 proves Airbender range proofs only.
 
 ## 12. Stop everything and confirm the cards are free
 
