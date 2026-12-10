@@ -10,6 +10,8 @@ ROLES = {"zisk_block": ["zilkworm-zisk"],
 BLOCK_ROLES = ("zisk_block", "airbender_block")
 RANGE_ROLES = ("zisk_range", "airbender_range")
 STALE_S = 1800  # unproved this long: none
+SETTLEMENT = "settlement"  # or eez_gnosis_settlement: the EEZ registry is the settlement (config settlement_source)
+EEZ_LABEL = "accepted by the EEZ registry on Sepolia"
 RANK = {"done": 0, "running": 1, "failed": 2, "abandoned": 3}
 FILTERS = ("all", "pending", "open")
 
@@ -45,7 +47,7 @@ class Window:
                                 (lo, hi, *ids)).fetchall()
         self.aggs = db.execute(f"""SELECT * FROM aggregate WHERE range_to>=? AND range_from<=? AND prover_id IN ({qm})
             AND is_mock=0 ORDER BY id DESC""", (lo, hi, *ids)).fetchall()
-        self.sett = db.execute("""SELECT * FROM settlement WHERE terminal_number>=? AND anchor_number<? AND coalesce(proof_system,'')<>'mock'
+        self.sett = db.execute(f"""SELECT * FROM {SETTLEMENT} WHERE terminal_number>=? AND anchor_number<? AND coalesce(proof_system,'')<>'mock'
             ORDER BY chain_id DESC, anvil_time""", (lo, hi)).fetchall()
         self.spans = db.execute(f"""SELECT first_block, last_block, reason, prover_id FROM skipped_span
             WHERE last_block>=? AND first_block<=? AND prover_id IN ({qm})""", (lo, hi, *ids)).fetchall()
@@ -157,9 +159,12 @@ def build(db, blocks, now=None, roles=ROLES, explorers=None):
 
 def settlement(s):
     got, need = threshold_of(s["proof_system"])
-    return {"chain": "Sepolia" if s["chain_id"] == 11155111 else ("local" if s["chain_id"] == 31337 else s["chain"]),
-            "chain_id": s["chain_id"], "tx": s["tx_hash"], "url": s["explorer_url"], "legs": got, "threshold": need,
-            "status": s["status"], "check": s["terminal_check"], "at": s["anvil_time"], "gas": s["gas_used"]}
+    out = {"chain": "Sepolia" if s["chain_id"] == 11155111 else ("local" if s["chain_id"] == 31337 else s["chain"]),
+           "chain_id": s["chain_id"], "tx": s["tx_hash"], "url": s["explorer_url"], "legs": got, "threshold": need,
+           "status": s["status"], "check": s["terminal_check"], "at": s["anvil_time"], "gas": s["gas_used"]}
+    if "rollup_id" in s.keys():
+        out.update(via="eez", label=EEZ_LABEL, rollup_id=s["rollup_id"], registry=s["contract"])
+    return out
 
 
 def reported(row, explorers):

@@ -103,6 +103,17 @@ class Feed(unittest.TestCase):
         self.assertEqual([s["address"] for s in new["proof_systems"]], [ZPS, APS])
         self.assertTrue(all(s["verified"] for s in new["proof_systems"]))
 
+    def test_accepted_batches_become_settlement_rows_of_their_range(self):
+        chain = Chain([log(12, 0, g.EXEC_SIG, root(109), "0xaa"), log(14, 0, g.ROOT_SIG, root(109), "0xcc"), log(16, 0, g.EXEC_SIG, H(5), "0xdd")])
+        g.rpc = chain.rpc
+        self.feed.step(now=1_800_000_100)
+        db = connect(self.path)
+        rows = [dict(r) for r in db.execute("SELECT * FROM eez_gnosis_settlement")]
+        db.close()
+        self.assertEqual([(r["tx_hash"], r["anchor_number"], r["terminal_number"], r["anchor_hash"], r["terminal_hash"], r["status"],
+                           r["proof_system"], r["chain_id"], r["rollup_id"], r["explorer_url"], r["anvil_time"]) for r in rows],
+                         [("0xaa", 99, 109, H(1099), H(1109), "confirmed", "2of2", 11155111, 7, "https://x/tx/0xaa", 1_800_000_012)])
+
     def test_reanchor_row_is_not_proved_and_changes_root_before(self):
         chain = Chain([log(12, 0, g.EXEC_SIG, root(109), "0xaa"), log(14, 0, g.ROOT_SIG, root(109), "0xcc"), log(16, 0, g.EXEC_SIG, root(119), "0xdd")])
         rows = self.run_feed(chain)["rows"]

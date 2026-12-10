@@ -78,12 +78,33 @@ def best_legs(db, roles, lo, hi):
     return out
 
 
-def settlements(db, lo, hi):
+def settlements(db, lo, hi, table=None):
     out = {}
-    for s in db.execute("""SELECT * FROM settlement WHERE terminal_number BETWEEN ? AND ? AND coalesce(proof_system,'')<>'mock'
+    for s in db.execute(f"""SELECT * FROM {table or mb.SETTLEMENT} WHERE terminal_number BETWEEN ? AND ? AND coalesce(proof_system,'')<>'mock'
             ORDER BY chain_id DESC, anvil_time""", (lo, hi)):
         out.setdefault((s["anchor_number"] + 1, s["terminal_number"]), []).append(s)
     return out
+
+
+def standalone(db, lo, hi):
+    """The standalone contract's settlements, kept as a secondary fact while the EEZ registry is the settlement."""
+    return settlements(db, lo, hi, "settlement") if mb.SETTLEMENT != "settlement" else {}
+
+
+def via_eez(st, std):
+    """The EEZ registry is the settlement: the standalone transaction is a secondary fact, and until the registry accepts, confirming."""
+    ok = [s for s in std or [] if s["status"] == "confirmed"]
+    keys = ("chain", "tx", "url", "gas", "at")
+    if ok:
+        s = mb.settlement(ok[-1])
+        alt = dict({k: s[k] for k in keys}, contract=ok[-1]["contract"])
+    else:
+        alt = dict({k: st.get(k) for k in keys}, contract=st.get("contract")) if st.get("tx") and st.get("via") != "eez" else None
+    if st["state"] == "proved":
+        return dict(st, standalone=alt)
+    if alt or st["state"] == "confirming":
+        return {"state": "confirming", "via": "eez", "label": mb.EEZ_LABEL, "chain": "Sepolia", "tx": None, "url": None, "standalone": alt}
+    return st
 
 
 def work_of(system, a, durations, sr):
@@ -169,7 +190,7 @@ def ready_at(a):
     return w if w is not None else a["proven_at"]
 
 
-def line(key, legs, sett, last_ts, now, active, explorers, full=False, scanned=None):
+def line(key, legs, sett, last_ts, now, active, explorers, full=False, scanned=None, std=None):
     """One range: legs by system, settlement, state and the two delays after its last block."""
     first, last = key
     out = {"first": first, "last": last, "blocks": last - first + 1, "last_ts": last_ts}
@@ -196,8 +217,10 @@ def line(key, legs, sett, last_ts, now, active, explorers, full=False, scanned=N
             at = ready_at(legs[name]) if x.get("state") == "proved" else None
             x["ready_ms"] = round((at - last_ts) * 1000) if at is not None and last_ts is not None else None
     st = mb.settle_state(row, {"settlements": [mb.settlement(s) for s in sett]}, explorers)
-    if st.get("status") == "reported" and dropped(st.get("l1_block"), st.get("contract"), st.get("at"), now, scanned or {}):
+    if st.get("status") == "reported" and mb.SETTLEMENT == "settlement" and dropped(st.get("l1_block"), st.get("contract"), st.get("at"), now, scanned or {}):
         st = dict(st, state="failed", reason="posted, but no RangeVerified log on chain: " + DROPPED)
+    if mb.SETTLEMENT != "settlement":
+        st = via_eez(st, std)
     note = next((row[r]["note"] for _, r, _ in SYSTEMS if row[r].get("note") and not NOTE_DONE.match(row[r]["note"])), None)
     out["note"] = note.replace("skipped: ", "not posted: ") if note else None
     out["settlement"] = st if st["state"] != "none" or sett else None
@@ -262,13 +285,14 @@ def lines(db, before=None, limit=40, now=None, roles=mb.ROLES, explorers=None, h
         return {"items": [], "next_before": None}
     lo, hi = min(k[1] for k in keys), max(k[1] for k in keys)
     legs, sett, act, sc = best_legs(db, roles, lo, hi), settlements(db, lo, hi), actives(db, roles), scans(db)
+    std = standalone(db, lo, hi)
     ts = stamps(db, [k[1] for k in keys])
-    items, prev, newer = [], before or hi + 1, db.execute("""SELECT 1 FROM settlement WHERE terminal_number>? AND status='confirmed'
+    items, prev, newer = [], before or hi + 1, db.execute(f"""SELECT 1 FROM {mb.SETTLEMENT} WHERE terminal_number>? AND status='confirmed'
         AND coalesce(proof_system,'')<>'mock' LIMIT 1""", (hi,)).fetchone() is not None
     if not before and head and head > hi:
         items.append({"kind": "head", "first": hi + 1, "last": head, "blocks": head - hi})
     for k in keys:
-        ln = line(k, legs.get(k, {}), sett.get(k, []), ts.get(k[1]), now, act, explorers or {}, scanned=sc)
+        ln = line(k, legs.get(k, {}), sett.get(k, []), ts.get(k[1]), now, act, explorers or {}, scanned=sc, std=std.get(k))
         if ln["state"] == "abandoned":  # its blocks show as a gap line
             continue
         if ln["state"] in ("proving", "settling") and newer and not (ln["settlement"] or {}).get("status") == "reported":  # a later range settled
@@ -337,13 +361,15 @@ def detail(db, first, last, now=None, roles=mb.ROLES, explorers=None):
     if not legs and not sett:
         return None
     ts = {b["number"]: b["timestamp"] for b in blocks}
-    ln = line((first, last), legs, sett, ts.get(last), now, actives(db, roles), explorers or {}, full=True, scanned=scans(db))
+    std = standalone(db, last, last).get((first, last), [])
+    ln = line((first, last), legs, sett, ts.get(last), now, actives(db, roles), explorers or {}, full=True, scanned=scans(db), std=std)
     why(db, (first, last), legs, ln)
     stamp = [ts.get(n) for n in (first, last)]
     ln["chain_ms"] = next((w["chainMs"] for n in ("zisk", "airbender") for w in [(ln.get(n) or {}).get("work") or {}] if w.get("chainMs")), None)
     if ln["chain_ms"] is None and None not in stamp and last > first:
         ln["chain_ms"] = (stamp[1] - stamp[0]) * 1000
     ln["settlements"] = [dict(mb.settlement(s), l1_block=s["anvil_block"], contract=s["contract"]) for s in sett]
+    ln["settlements"] += [dict(mb.settlement(s), l1_block=s["anvil_block"], contract=s["contract"], standalone=True) for s in std]
     ids = ids_of(roles, None)
     rows = db.execute(f"""SELECT p.* FROM proof p JOIN block b ON b.number=p.block_number AND b.hash=p.claimed_hash
         WHERE p.block_number BETWEEN ? AND ? AND p.is_mock=0 AND p.prover_id IN ({",".join("?" * len(ids))})""",
@@ -403,13 +429,14 @@ def series(db, window="1h", now=None, roles=mb.ROLES, from_block=None):
     lo, hi = blocks[0][0], blocks[-1][0]
     ts = dict(blocks)
     legs, sett, act, sc = best_legs(db, roles, lo, hi + 64), settlements(db, lo, hi + 64), actives(db, roles), scans(db)
+    std = standalone(db, lo, hi + 64)
     points, done, tot = [], [], {"ranges": 0, "two": 0, "failed": 0, "confirming": 0}
     parts = batch_proofs(db, roles, lo, hi + 64)
     firsts = [k[0] for k in sorted(legs)]
     for k in sorted(set(legs) | set(sett), key=lambda k: k[1]):
         if k[1] not in ts or k[0] < (from_block or 0):
             continue
-        ln = line(k, legs.get(k, {}), sett.get(k, []), ts[k[1]], now, act, {}, scanned=sc)
+        ln = line(k, legs.get(k, {}), sett.get(k, []), ts[k[1]], now, act, {}, scanned=sc, std=std.get(k))
         if ln["state"] == "abandoned" or (ln["state"] in ("proving", "settling") and now - ts[k[1]] < GRACE_S):
             continue
         tot["confirming"] += int((ln["settlement"] or {}).get("state") == "confirming")

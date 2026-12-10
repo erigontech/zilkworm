@@ -6,6 +6,7 @@ BACK = 1 << 20   # bytes read back from the end at start
 KEEP = 12        # ranges or batches kept in memory
 LINGER_S = 6     # a settled one stays this long
 FAIL_S = 60      # a failed one stays this long
+CONFIRM_S = 600  # posted, not yet in the EEZ registry: shown this long
 EEZ_BLOCKS = 64
 
 
@@ -79,6 +80,7 @@ class Ranges:
         self.tail = Tail(os.path.join(live_dir, "events.jsonl")) if live_dir else None
         self.r = {}
         self.journal = (None, None)
+        self.accepted = None  # () -> {(first, last): registry row} when the EEZ registry is the settlement
 
     def get(self, f, t):
         k = "%d-%d" % (f, t)
@@ -197,17 +199,23 @@ class Ranges:
         if tip is not None and nxt is not None and tip >= nxt:
             self.get(nxt, nxt + self.size - 1)
         out = []
+        try:
+            acc = self.accepted() if self.accepted else None
+        except Exception:
+            acc = {}
         for r in sorted(self.r.values(), key=lambda x: x["first"]):
             self.posted_from_journal(r)
             s = r["s"]
-            if s.get("done") and now - s["done"] > LINGER_S:
+            reg = (acc or {}).get((r["first"], r["last"]))
+            done = s.get("done") if acc is None else reg and reg["at"]
+            if done and now - done > LINGER_S or acc is not None and not reg and s.get("done") and now - s["done"] > CONFIRM_S:
                 continue
             if r.get("failed") and now - r["failed"][0] > FAIL_S:
                 continue
             seen_settle = any(s.get(k) for k in ("waiting", "queued", "running", "done"))
             if settled_terminal(st) is not None and r["last"] <= settled_terminal(st) and not seen_settle and not r.get("failed"):
                 continue  # settled before this tail began
-            out.append(self.item(r, tip, now))
+            out.append(self.item(r, tip, now, acc))
         return {"items": out, "tip": tip, "status_at": ts(st.get("updatedAt")), "events_at": mtime(self.tail.path if self.tail else None),
                 "panels": self.panels(st, tip, now)}
 
@@ -309,7 +317,7 @@ class Ranges:
                        waiting=len(wait) - 1, note=None if s.get("queued") else "waiting for the Airbender proof")
         return out
 
-    def item(self, r, tip, now):
+    def item(self, r, tip, now, acc=None):
         f, t, z, a, s = r["first"], r["last"], r["z"], r["a"], r["s"]
         n = t - f + 1
         have = 0 if tip is None else max(0, min(tip, t) - f + 1)
@@ -344,10 +352,24 @@ class Ranges:
         steps = [blocks, zisk, air, posted, settled]
         state = ("failed" if r.get("failed") and not s.get("done") else "settled" if s.get("done") else "settling" if s.get("running") or tx
                  else "proving" if r.get("blocks_at") or have >= n else "collecting")
+        sett = {"tx": tx, "url": url, "status": "confirmed" if s.get("done") else "posted" if tx else None, "at": s.get("done")}
+        if acc is not None:
+            reg = acc.get((f, t))
+            if reg:
+                steps[-1] = step("Settled 2 of 2", "done", start=s.get("done"), end=reg["at"], tx=reg["tx"], url=reg["url"],
+                                 ms=ms_between(s.get("done"), reg["at"]), note="accepted by the EEZ registry on Sepolia, block %d" % reg["block"])
+                state, sett = "settled", {"tx": reg["tx"], "url": reg["url"], "status": "confirmed", "at": reg["at"], "via": "eez",
+                                          "standalone": {"tx": tx, "url": url, "at": s.get("done")}}
+            else:
+                if s.get("done"):
+                    steps[-1] = step("Settled 2 of 2", "now", start=s["done"], note="confirming in the EEZ registry")
+                    state = "settling"
+                sett = {"tx": None, "url": None, "status": "posted" if tx else None, "at": None, "via": "eez",
+                        "standalone": {"tx": tx, "url": url, "at": s.get("done")}}
         return {"key": "%d-%d" % (f, t), "kind": "range", "first": f, "last": t, "blocks": n, "state": state, "steps": steps,
                 "error": r["failed"][1] if r.get("failed") else None,
                 "legs": {"zisk": zisk["state"] == "done", "airbender": air["state"] == "done"},
-                "settlement": {"tx": tx, "url": url, "status": "confirmed" if s.get("done") else "posted" if tx else None, "at": s.get("done")}}
+                "settlement": sett}
 
     def zisk_subs(self, r, n):
         z = r["z"]
@@ -512,6 +534,17 @@ class Eez:
                 "settlement": {"tx": tx, "url": url, "status": "confirmed" if st == "accepted" else st, "at": r.get("at")}}
 
 
+def registry_accepted(connect, path, n=50):
+    """Newest ranges the EEZ registry accepted: (first, last) -> tx, url, Sepolia block, time."""
+    db = connect(path)
+    try:
+        return {(r[0] + 1, r[1]): {"tx": r[2], "url": r[3], "block": r[4], "at": r[5]} for r in db.execute(
+            """SELECT anchor_number, terminal_number, tx_hash, explorer_url, anvil_block, anvil_time FROM eez_gnosis_settlement
+            ORDER BY terminal_number DESC LIMIT ?""", (n,))}
+    finally:
+        db.close()
+
+
 def eez_off(cfg):
     """display.eez: "off" hides EEZ from every page; the records stay."""
     return str((cfg.get("display") or {}).get("eez", "on")).lower() in ("off", "false", "0")
@@ -525,6 +558,8 @@ class InFlight:
     def __init__(self, cfg, connect=None, rpc=None):
         src = next((s for s in cfg.get("sources") or [] if s.get("live_dir") and not s.get("static")), {})
         self.ranges = Ranges(src.get("live_dir"))
+        if connect and cfg.get("settlement_source") == "eez" and cfg.get("eez_gnosis"):
+            self.ranges.accepted = lambda: registry_accepted(connect, cfg["db"])
         self.eez = Eez(cfg, connect, rpc) if connect and rpc and not eez_off(cfg) else None
         self.lock, self.last = threading.Lock(), (0, None)
 

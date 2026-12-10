@@ -327,6 +327,41 @@ class Series(unittest.TestCase):
         self.assertEqual((s["window"], s["totals"]["ranges"], s["totals"]["two"]), ("bogus", 2, 1))
 
 
+class EezSettlement(unittest.TestCase):
+    """settlement_source eez: only a range the EEZ registry accepted is settled; the standalone transaction stays a secondary fact."""
+
+    def setUp(self):
+        import eez_gnosis
+        import membership
+        self.db = today()
+        self.db.executescript(eez_gnosis.SCHEMA)
+        self.db.execute("""INSERT INTO eez_gnosis_settlement(tx_hash,contract,anvil_block,anvil_time,anchor_number,terminal_number,proof_system,
+            gas_used,status,terminal_check,chain,chain_id,explorer_url,rollup_id) VALUES('0xreg','0xr',90,?,100,110,'2of2',4727704,'confirmed',
+            'match','Sepolia',11155111,'https://e/tx/0xreg',2)""", (last_ts(self.db, 110) + 80,))
+        patch = mock.patch.object(membership, "SETTLEMENT", "eez_gnosis_settlement")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_registry_acceptance_is_the_settlement(self):
+        items = {i["first"]: i for i in ranges.lines(self.db, now=NOW, head=125)["items"]}
+        acc, old = items[101], items[91]
+        st = acc["settlement"]
+        self.assertEqual((acc["state"], st["tx"], st["via"], st["rollup_id"], st["label"], st["gas"], acc["settle_s"]),
+                         ("settled", "0xreg", "eez", 2, "accepted by the EEZ registry on Sepolia", 4727704, 80.0))
+        self.assertEqual((st["standalone"]["tx"], st["standalone"]["gas"]), ("0x101", 4625304))
+        self.assertEqual((old["state"], old["settlement"]["state"], old["settlement"]["tx"], old["settlement"]["standalone"]["tx"]),
+                         ("unsettled", "confirming", None, "0x91"))  # stale, never settled
+
+    def test_detail_lists_both_transactions(self):
+        d = ranges.detail(self.db, 101, 110, now=NOW)
+        self.assertEqual([(s["tx"], bool(s.get("standalone"))) for s in d["settlements"]], [("0xreg", False), ("0x101", True)])
+        self.assertEqual((d["state"], d["settlement"]["standalone"]["tx"]), ("settled", "0x101"))
+
+    def test_counts_follow_the_registry(self):
+        t = ranges.series(self.db, "1h", now=NOW)["totals"]
+        self.assertEqual((t["two"], t["gas_p50"]), (1, 4727704))
+
+
 class Incidents(unittest.TestCase):
     def test_last_day_only_failures_and_jumps_older_ones_counted(self):
         db = today()

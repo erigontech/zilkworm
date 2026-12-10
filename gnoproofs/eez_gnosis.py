@@ -16,7 +16,12 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS eez_gnosis_event(block INTEGER, log_index INTEGER, kind TEXT, tx TEXT, new_root TEXT, at INTEGER,
   gas_used INTEGER, sender TEXT, PRIMARY KEY(block, log_index));
 CREATE TABLE IF NOT EXISTS eez_gnosis_kv(name TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS eez_gnosis_settlement(tx_hash TEXT PRIMARY KEY, contract TEXT, anvil_block INTEGER, log_index INTEGER,
+  anvil_time INTEGER, anchor_number INTEGER, terminal_number INTEGER, anchor_hash TEXT, terminal_hash TEXT,
+  terminal_state_root TEXT, is_aggregate INTEGER, proof_system TEXT, gas_used INTEGER, status TEXT, terminal_check TEXT,
+  chain TEXT, chain_id INTEGER, explorer_url TEXT, block_hash TEXT, block_number_l1 INTEGER, rollup_id INTEGER);
 """
+RECENT_S = 7200  # unmatched batches older than this are not retried
 
 
 def topic(sig):
@@ -51,8 +56,12 @@ class Feed:
                 db.rollback()
                 self.state.update(l1_up=False, l1_error=type(e).__name__)
                 traceback.print_exc()
+            settle_rows(db, c, now or time.time())
+            keep = int(c.get("keep", KEEP))
             db.execute("""DELETE FROM eez_gnosis_event WHERE (block, log_index) NOT IN
-                (SELECT block, log_index FROM eez_gnosis_event ORDER BY block DESC, log_index DESC LIMIT ?)""", (int(c.get("keep", KEEP)),))
+                (SELECT block, log_index FROM eez_gnosis_event ORDER BY block DESC, log_index DESC LIMIT ?)""", (keep,))
+            db.execute("""DELETE FROM eez_gnosis_settlement WHERE tx_hash NOT IN
+                (SELECT tx_hash FROM eez_gnosis_settlement ORDER BY terminal_number DESC LIMIT ?)""", (keep,))
             db.commit()
         finally:
             db.close()
@@ -108,6 +117,28 @@ def known_roots(db, from_block=None):
         if th and ts:
             out[root_of(t, th, ts)] = (t, f, t)
     return out
+
+
+def settle_rows(db, c, now):
+    """Accepted batches as rows shaped like the standalone contract's settlement rows, keyed by the Gnosis range."""
+    top = db.execute("SELECT coalesce(max(terminal_number), 0) FROM eez_gnosis_settlement").fetchone()[0]
+    ev = db.execute("""SELECT * FROM eez_gnosis_event WHERE kind='batch' AND at>? AND tx NOT IN
+        (SELECT tx_hash FROM eez_gnosis_settlement)""", (now - RECENT_S if top else 0,)).fetchall()
+    if not ev:
+        return
+    roots = known_roots(db, top - 5000 if top else 0)
+    tpl = c.get("explorer_tx") or ""
+    for e in ev:
+        hit = roots.get(e["new_root"])
+        if not hit or hit[1] is None:
+            continue
+        first, last = hit[1], hit[2]
+        a = db.execute("SELECT hash FROM block WHERE number=?", (first - 1,)).fetchone()
+        t = db.execute("SELECT hash, state_root FROM block WHERE number=?", (last,)).fetchone()
+        db.execute("INSERT OR REPLACE INTO eez_gnosis_settlement VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (e["tx"], c["registry"].lower(), e["block"], e["log_index"], e["at"], first - 1, last, a[0] if a else None,
+                    t[0], t[1], 0, "2of2", e["gas_used"], "confirmed", "match", "Sepolia", 11155111,
+                    tpl.replace("<hash>", e["tx"]).replace("{tx}", e["tx"]) or None, None, e["block"], int(c["rollup_id"])))
 
 
 def node_root(db, n, fetch):

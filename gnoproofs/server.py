@@ -291,10 +291,13 @@ class Api:
             fb = self.start()
             out = ranges.lines(db, before, lim, roles=self.roles(), explorers=self.explorers(), head=st.get("erigon_head"), from_block=fb)
             out.update(now=time.time(), chain_id=self.ix.chain_id, head=st.get("erigon_head"), head_ts=st.get("erigon_head_ts"))
+            eez_src = membership.SETTLEMENT != "settlement"
+            out["settlement_source"] = {"source": "eez" if eez_src else "multi", "label": membership.EEZ_LABEL if eez_src else None,
+                                        "rollup_id": (self.cfg.get("eez_gnosis") or {}).get("rollup_id") if eez_src else None}
             if not before:
                 ids = list(ranges.ids_of(self.roles(), None))
                 qm = ",".join("?" * len(ids))
-                last = db.execute("""SELECT * FROM settlement WHERE coalesce(proof_system,'')<>'mock' AND status='confirmed'
+                last = db.execute(f"""SELECT * FROM {membership.SETTLEMENT} WHERE coalesce(proof_system,'')<>'mock' AND status='confirmed'
                     AND anchor_number>=? ORDER BY anvil_time DESC LIMIT 1""", ((fb or 1) - 1,)).fetchone()
                 out["loop"] = dict({k: loop.get(k) for k in self.LOOP_KEYS},
                                    posting={k: (loop.get("publicSettle") or {}).get(k) for k in self.POST_KEYS} if loop.get("publicSettle") else None)
@@ -437,7 +440,7 @@ class Api:
                 a["settlement"] = dict(s, network=SETTLE_LABEL) if s else None
                 aggs.append(a)
             sett = [dict(r) for r in db.execute(
-                "SELECT * FROM settlement WHERE anchor_number<? AND terminal_number>=? ORDER BY chain_id DESC, anvil_block", (n, n))]
+                f"SELECT * FROM {membership.SETTLEMENT} WHERE anchor_number<? AND terminal_number>=? ORDER BY chain_id DESC, anvil_block", (n, n))]
             for r in sett:
                 r["network"] = SETTLE_LABEL if r["chain_id"] == 31337 else r["chain"]
             exp = {"chain_id": self.ix.chain_id, "number": n, "hash": b["hash"], "parent_hash": b["parent_hash"],
@@ -623,6 +626,9 @@ class Api:
                       "deploys a new settlement contract anchored %s blocks below the head; the anchor block is the operator's choice and "
                       "is not proved. Each contract proves execution from its own anchor." % (lag or "N", depth if depth is not None else "N"))
              if lp.get("mode") == "test" else "Strict mode: no gaps; a failure halts settlement."],
+            ["Settled", "A range counts as settled when the EEZ registry on Sepolia has accepted it 2 of 2 as a root update of Gnosis Chain "
+             f"(rollup id {(self.cfg.get('eez_gnosis') or {}).get('rollup_id')}); the registry transaction is the range's transaction. Before that it "
+             "is confirming. The standalone range verifier's transaction stays a secondary fact."] if membership.SETTLEMENT != "settlement" else
             ["Settled", f"Ranges settle on {chain}. A range counts as settled only when the tracker has read its RangeVerified log from "
              f"the contract, scanned every {self.cfg.get('settle_poll_s', 60)} s up to 2 blocks below that chain's head. A transaction the "
              f"range prover reports before that is 'confirming'; if no log appears {ranges.CONFIRM_S // 60} min later and the scan has passed its "
@@ -848,6 +854,8 @@ def main():
     if cfg.get("eez_gnosis"):
         api.gz = eez_gnosis.Feed(cfg, connect)
         api.gz.start()
+        if cfg.get("settlement_source") == "eez":
+            membership.SETTLEMENT = "eez_gnosis_settlement"
     api.flight = inflight.InFlight(cfg, connect, eez.rpc)
     servers = []
     for b in dict.fromkeys(binds):
