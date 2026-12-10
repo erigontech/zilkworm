@@ -14,7 +14,7 @@ One ZisK rollup guest program, one fold circuit and one contract serve both chai
 | Block-proof command | `rollup/guest/z6m_zisk_guest.sh --chain-id 10200` | `rollup/guest/z6m_zisk_guest.sh --chain-id 100` |
 | Vectors | `rollup/vectors/public_values_v1.json` | `rollup/vectors/public_values_v1_gnosis.json` |
 | Default `z6m_node` | `127.0.0.1:18572` | `127.0.0.1:28572` |
-| Make targets | `zisk-corpus-chiado`, `zisk-emu-check-rollup` | `zisk-corpus-gnosis`; the others with `ROLLUP_CHAIN=gnosis`, `GNOSIS_SAMPLES`, `GNOSIS_SAMPLE_BLOCK` |
+| Make targets | `zisk-corpus-chiado`; the others with `ROLLUP_CHAIN=chiado`, `CHIADO_SAMPLES` | `zisk-corpus-gnosis`, `zisk-emu-check-rollup` (`ROLLUP_CHAIN` defaults to `gnosis`), `GNOSIS_SAMPLES`, `GNOSIS_SAMPLE_BLOCK` |
 
 The same ELF also proves an `EEZ1` batch (`docs/rollup/eez_guest.md`).
 

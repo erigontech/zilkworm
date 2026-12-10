@@ -171,7 +171,7 @@ GNOSIS_FROM       ?=
 GNOSIS_TO         ?=
 GNOSIS_CORPUS_DIR ?=
 # Chain the checks expect: chiado or gnosis.
-ROLLUP_CHAIN        ?= chiado
+ROLLUP_CHAIN        ?= gnosis
 ROLLUP_CHAIN_ID     := $(if $(filter chiado,$(ROLLUP_CHAIN)),10200,$(if $(filter gnosis,$(ROLLUP_CHAIN)),100,$(error ROLLUP_CHAIN must be chiado or gnosis, got '$(ROLLUP_CHAIN)')))
 ROLLUP_SAMPLES      ?= $(if $(filter gnosis,$(ROLLUP_CHAIN)),$(GNOSIS_SAMPLES),$(CHIADO_SAMPLES))
 ROLLUP_SAMPLE_BLOCK ?= $(if $(filter gnosis,$(ROLLUP_CHAIN)),$(GNOSIS_SAMPLE_BLOCK),24294613)

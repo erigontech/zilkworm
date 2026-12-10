@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Local demo: anvil + mock verifier + L1, L2 from the shared vectors, replay rejected.
-# ROLLUP_CHAIN=chiado (default) or gnosis selects the vector file and the deployment chain id.
+# ROLLUP_CHAIN=gnosis (default) or chiado selects the vector file and the deployment chain id.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOGS="${LOGS:-$ROOT/out/anvil_demo}"
 mkdir -p "$LOGS" "$ROOT/calldata"
-CHAIN="${ROLLUP_CHAIN:-chiado}"
+CHAIN="${ROLLUP_CHAIN:-gnosis}"
 case "$CHAIN" in
   chiado) VEC="$ROOT/../rollup/vectors/public_values_v1.json" ;;
   gnosis) VEC="$ROOT/../rollup/vectors/public_values_v1_gnosis.json" ;;

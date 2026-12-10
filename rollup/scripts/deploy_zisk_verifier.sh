@@ -13,7 +13,7 @@ usage: deploy_zisk_verifier.sh --rpc-url URL --keys-json FILE --out FILE
   --rpc-url     local anvil (127.0.0.1 or localhost), must report chain id 31337
   --keys-json   keys.json from zisk_keys.sh
   --anchor-json file with number, hash, stateRoot
-  --chain-id    source chain id baked into the range verifier (default 10200)
+  --chain-id    source chain id baked into the range verifier (default 100, Gnosis)
   --poster      submitter address (default: first anvil account)
   --sender      unlocked deployer account (default: first anvil account)
   --kind        zisk (default) deploys zisk-contracts/<family>/ZiskVerifier.sol (family from the
@@ -28,7 +28,7 @@ EOF
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 C="$ROOT/contracts"
-RPC="" KEYS="" OUT="" ANCHOR_JSON_IN="" AN="" AH="" AS="" CHAIN_ID=10200 POSTER="" SENDER="" KIND=zisk PRINT_FAMILY=0
+RPC="" KEYS="" OUT="" ANCHOR_JSON_IN="" AN="" AH="" AS="" CHAIN_ID=100 POSTER="" SENDER="" KIND=zisk PRINT_FAMILY=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --rpc-url) RPC="$2"; shift 2 ;;
