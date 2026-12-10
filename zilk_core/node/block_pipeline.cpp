@@ -1646,6 +1646,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     } shared_stats{out, shared_nodes_, shared_nodes_.stats()};
     // What the flat cache has answered so far: the block's share is the difference.
     const FlatCache::Stats flat0 = flat_cache_.enabled() ? flat_cache_.stats() : FlatCache::Stats{};
+    // The absence filter is a cache of "not in the store" too: a false "absent" is the same
+    // kind of wrong answer, so a block that got one gets a re-run from the database.
+    AbsenceFilter* const absent_filter = db_.absent_filter().get();
+    const uint64_t absent0 = absent_filter != nullptr ? absent_filter->counters().absent : 0;
     struct TotalUs {
         Outcome& o;
         clock::time_point t0;
@@ -2518,7 +2522,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 ~AbsentBypass() {
                     if (f != nullptr) f->set_bypass(false);
                 }
-            } absent_bypass{db_.absent_filter().get()};
+            } absent_bypass{absent_filter};
             no_reuse_once_ = true;
             Outcome again = execute(std::move(block), nullptr, catchup);  // the re-run batches with its first run
             no_reuse_once_ = false;
@@ -2556,6 +2560,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             return (flat_cache_.enabled() && !no_reuse_once_ && flat_cache_.stats().hits() > flat0.hits()) ||
                    backend.read_stats().memo_hits > 0;
         };
+        // The filter answered "absent" for this block: the re-run must read the store past it.
+        auto absent_served = [&] {
+            return !no_reuse_once_ && absent_filter != nullptr &&
+                   absent_filter->counters().absent > absent0;
+        };
         // What the re-run line says besides the failure: that the cache was dropped for it.
         const std::string flat_note = flat_cache_.enabled() ? " (flat cache cleared)" : "";
         if (err != silkworm::ValidationResult::kOk) {
@@ -2569,6 +2578,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 // guards that finish its timings on the way out write into the
                 // object the caller gets (NRVO).
                 out = rerun_without_reuse(std::string{magic_enum::enum_name(err)} + flat_note);
+                return out;
+            }
+            if (absent_served()) {
+                out = rerun_without_reuse(std::string{magic_enum::enum_name(err)} + " (absent filter bypassed)");
                 return out;
             }
             if (anc_how == AncestorCache::How::kHit && !no_reuse_once_) {
@@ -3025,6 +3038,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 out = rerun_without_reuse(std::string{magic_enum::enum_name(derr)} + flat_note);
                 return out;
             }
+            if (absent_served()) {
+                out = rerun_without_reuse(std::string{magic_enum::enum_name(derr)} + " (absent filter bypassed)");
+                return out;
+            }
             if (anc_how == AncestorCache::How::kHit && !no_reuse_once_) {
                 out = rerun_without_reuse(std::string{"ancestors: "} + std::string{magic_enum::enum_name(derr)});
                 return out;
@@ -3150,6 +3167,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             if ((reuse_table && reuse_table->stats.applied > 0) || flat_served()) {
                 out = rerun_without_reuse(
                     std::string{lost ? "missing nodes" : "state root"} + flat_note);
+                return out;
+            }
+            if (absent_served()) {
+                out = rerun_without_reuse(
+                    std::string{lost ? "missing nodes" : "state root"} + " (absent filter bypassed)");
                 return out;
             }
             if (anc_how == AncestorCache::How::kHit && !no_reuse_once_) {

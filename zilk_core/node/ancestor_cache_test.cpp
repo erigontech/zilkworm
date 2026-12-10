@@ -1315,6 +1315,38 @@ TEST_CASE("BlockPipeline: a verdict of INVALID never rests on the absence filter
     t.check_kept();
 }
 
+// The filter's own false "absent" is a re-run trigger by itself: no reuse, no flat hit, the window read
+// from the database -- nothing else in the pipeline can be why this block runs twice.
+TEST_CASE("BlockPipeline: a block that got an absent answer is run again from the database",
+          "[node][ancestors][pipeline][absent]") {
+    Twins t{0};
+    for (uint64_t j = 0; j < 3; ++j) {
+        const auto calls = calls_of(j);
+        t.land(t.make(calls), calls);
+    }
+    t.check_kept();
+
+    auto bad = std::make_shared<AbsenceFilter>(AbsenceFilter::Mode::kOn);
+    REQUIRE(bad->begin_build(*t.on.w.db));
+    bad->finish_build();
+    t.on.w.db->set_absent_filter(bad);
+    t.on.pipe.ancestor_cache_for_test().clear();  // the window is read from the database: not a kHit
+
+    const auto calls = calls_of(50);
+    const auto b = t.make(calls);
+    const auto good = t.off.run(b);
+    REQUIRE(good.status == Status::kValid);
+    t.off.w.landed(b, calls);
+    const auto o = t.on.run(b);
+    bad->set_bypass(true);  // the store checks below must read the store, not the test's filter
+    CHECK(o.status == Status::kValid);
+    CHECK(o.reuse_fallback);  // the filter answered absent for this block, and the re-run read the store
+    CHECK(o.state_root == good.state_root);
+    t.on.w.landed(b, calls);
+    t.compare(b.header.number);
+    t.check_kept();
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // The pool's pre-warm
 // ---------------------------------------------------------------------------------------------------------
