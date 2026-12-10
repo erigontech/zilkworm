@@ -54,6 +54,7 @@ inline constexpr bool kCoalesceMeter = true;
 inline constexpr uint32_t kExecStartCapUs = 2000;  // with the race only; without it the cap stays unset
 inline constexpr uint32_t kPoolWarmMaxAge = 16;
 inline constexpr uint32_t kPoolWarmDump = 10;
+inline constexpr uint32_t kScoutMissBudget = 16;  // inert while --spec-scout is off (its default)
 inline constexpr AbsenceFilter::Mode kAbsentFilter = AbsenceFilter::Mode::kOn;
 inline constexpr bool kPayloadScan = true;      // EngineApi::set_payload_scan, not Config
 inline constexpr bool kSharedCodeCache = true;  // process-wide: silkworm::set_shared_code_cache
@@ -99,6 +100,7 @@ inline void apply(BlockPipeline::Config& pc) noexcept {
     pc.pool_warm_max_age = kPoolWarmMaxAge;
     pc.pool_warm_dump = kPoolWarmDump;
     pc.absent_filter = kAbsentFilter;
+    pc.spec_scout_miss_budget = kScoutMissBudget;
 }
 
 //! z6m_node's quiet demotions of a default that cannot run, for a Config filled by apply() and then edited (the runner's flags).

@@ -1240,6 +1240,7 @@ TEST_CASE("node_defaults::apply sets the node's speed features on a bare Config"
     CHECK(pc.exec_start_cap_us == 2000u);
     CHECK(pc.pool_warm_max_age == 16);
     CHECK(pc.pool_warm_dump == 10);
+    CHECK(pc.spec_scout_miss_budget == 16);
     CHECK(pc.absent_filter == AbsenceFilter::Mode::kOn);
     CHECK(node_defaults::kPayloadScan);
     CHECK(node_defaults::kSharedCodeCache);

@@ -953,7 +953,7 @@ void usage() {
         "                         with --spec-scout: a scouting chain's first N flat misses\n"
         "                         are read for real (synchronous) and placeholders start at\n"
         "                         miss N+1, so a chain with <= N misses is never discarded\n"
-        "                         (default 0: every miss a placeholder, v1); random per block\n"
+        "                         (default 16; 0: every miss a placeholder, v1); random per block\n"
         "                         0 or 16, VALID line scout_budget 0/16, us.parts\n"
         "                         scout_budget_reads\n"
         "  --code-readahead <on|off|random>\n"
@@ -1261,7 +1261,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool p4_double_read = false;
     bool p4_certain = node_defaults::kP4Certain, p4_certain_random = false, p4_certain_given = false;
     auto spec_scout = BlockPipeline::Config::Scout::kOff;
-    uint32_t scout_miss_budget = 0;
+    uint32_t scout_miss_budget = node_defaults::kScoutMissBudget;
+    bool scout_miss_budget_given = false;
     bool scout_miss_budget_random = false;
     bool code_readahead = node_defaults::kCodeReadahead, code_readahead_random = false;
     bool extent_prefault_random = false;  // --extent-prefault random; the open-time mode stays in dbo.extent_prefault
@@ -1551,6 +1552,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--scout-miss-budget") {
             const std::string v = next("--scout-miss-budget");
+            scout_miss_budget_given = true;
             if (v == "random") {
                 scout_miss_budget_random = true;
             } else if (v == "0" || v == "8" || v == "16") {
@@ -2302,7 +2304,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         std::fprintf(stderr, "--spec-scout auto needs --log-detail on (it reads the cold-read histogram)\n");
         return 2;
     }
-    if (spec_scout == BlockPipeline::Config::Scout::kOff && (scout_miss_budget != 0 || scout_miss_budget_random)) {
+    if (scout_miss_budget_given && spec_scout == BlockPipeline::Config::Scout::kOff &&
+        (scout_miss_budget != 0 || scout_miss_budget_random)) {
         warn("--scout-miss-budget has no effect without --spec-scout");
     }
     if (p4_certain_given && (p4_certain || p4_certain_random) && !front_overlap) {
@@ -2560,7 +2563,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.catchup_commit_mem_bytes = catchup_commit_mem_gb << 30;
     pc.catchup_commit_mem_auto = catchup_commit_mem_auto;
     if (print_effective_config) {  // the resolved feature settings, for diffing two command lines; exits before any open
-        const auto pr = [](const char* k, uint64_t v) { std::printf("%s=%llu\n", k, static_cast<unsigned long long>(v)); };
+        const auto pr = [](const char* k, auto v) { std::printf("%s=%llu\n", k, static_cast<unsigned long long>(v)); };
         const auto u = [](auto e) { return static_cast<uint64_t>(e); };
         pr("absent_filter", u(pc.absent_filter));
         pr("acct_fold_deletes", pc.acct_fold_deletes);
@@ -2579,7 +2582,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("exec_start_cap_ms", pc.exec_start_cap_ms);
         pr("exec_start_cap_us", pc.exec_start_cap_us ? 1 + uint64_t{*pc.exec_start_cap_us} : 0);  // 0 = unset
         pr("exec_start_cap_us_choices", pc.exec_start_cap_us_choices.size());
-        pr("extent_prefault", u(pc.extent_prefault) + 8 * pc.extent_prefault_random);
+        pr("extent_prefault", u(pc.extent_prefault) + 8 * u(pc.extent_prefault_random));
         pr("fed_defer", pc.fed_defer + 2 * pc.fed_defer_random);
         pr("fixed_off_path", pc.fixed_off_path + 2 * pc.fixed_off_path_random);
         pr("flat_cache_bytes", pc.flat_cache_bytes);
