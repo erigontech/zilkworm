@@ -77,8 +77,8 @@ def leg(state, **kw):
 
 class ProofsColumn(unittest.TestCase):
     PRELUDE = 'const secs = ms => (ms / 1000).toFixed(0) + " s";\n'
-    ZW = "ZisK: block proofs folded, SNARK wrap (pairing based). "
-    AW = "Airbender: two 5-block batch proofs joined in-proof, hash-based wrap (post-quantum safe). "
+    ZW = "ZisK: one 10-block proof, wrapped as a pairing-based SNARK. "
+    AW = "Airbender: two 5-block proofs joined inside a third, wrapped as a hash-based proof (post-quantum safe). "
 
     def of(self, *ranges):
         out = run_js(ui_src(), ["const SYS", "function legState", "function proofsOf"], "%s.map(proofsOf)" % json.dumps(ranges), prelude=self.PRELUDE)
@@ -126,9 +126,19 @@ class SettledColumn(unittest.TestCase):
                          [("good", "settled", None), ("good", "settled", "local"), ("pending", "confirming", None), ("pending", "queued", None),
                           ("critical", "failed", None), ("critical", "failed", None), ("idle", "not settled", None), None])
         self.assertEqual([x and x["title"] for x in out][:6],
-                         ["2 of 2 on Sepolia", "2 of 2 on a local chain", "posted; settled once the tracker reads its RangeVerified log",
+                         ["2 of 2 on Sepolia", "2 of 2 on a local chain", "Sent to Sepolia. It counts as settled once the contract's RangeVerified log is read.",
                           "queued for sepolia", "1 of 2, reverted: leg 2 rejected", "posted, not on chain"])
         self.assertNotIn("`${st.legs} of ${st.threshold}`, st.chain", page())
+        # with the EEZ registry as the settlement, a proved range the registry has not accepted reads confirming, not queued
+        eez = run_js(ui_src(), ["function settleOf"], "%s.map(settleOf)" % json.dumps(
+            [dict(state="settling", settlement=dict(state="confirming", via="eez", tx=None)), dict(state="settled", settlement=dict(legs=2, threshold=2, chain="Sepolia", via="eez"))]))
+        self.assertEqual([(x["text"], x["title"]) for x in eez], [("confirming", "Proved; the EEZ registry has not accepted it yet."), ("settled", "2 of 2 on Sepolia")])
+        src = page()
+        self.assertIn('const viaEez = () => !!(D && D.settlement_source && D.settlement_source.source === "eez");', src)
+        self.assertIn('const fill = t => t.replace("{where}", viaEez() ? "the EEZ registry on Sepolia" : "the settlement contract on Sepolia");', src)
+        for want in ('["settled", "Accepted by {where}: both proofs verified there."]', '["Settled", "Whether {where} has accepted the range."]',
+                     'viaEez() ? "Settled means accepted by the " : "Settled ranges are then forwarded to the "'):
+            self.assertIn(want, src)
         self.assertIn("so = settleOf(r)", ui_src())
         self.assertIn("mark(so.kind, so.text, so.extra)", ui_src())
 
@@ -136,11 +146,15 @@ class SettledColumn(unittest.TestCase):
 class PostQuantum(unittest.TestCase):
     def test_panel_note_scopes_the_claim_to_the_airbender_wrap(self):
         note = re.search(r'const PQ_NOTE = "([^"]+)";', page()).group(1)
-        self.assertIn("The Airbender wrap is post-quantum safe: it is hash-based", note)
-        self.assertIn("no pairing and no trusted setup; its soundness is conjectured, not proven", note)
-        self.assertIn("The ZisK wrap is a pairing-based SNARK (pilfflonk over BN254) and is not", note)
-        self.assertIn("The 2 of 2 as a whole is not post-quantum safe", note)
-        self.assertIn('h("p", {id:"pq"}, PQ_NOTE)', page())
+        self.assertEqual(note, "The 2 of 2 as a whole is not post-quantum safe: the ZisK wrap is not, and settlement relies on Ethereum's ECDSA signatures.")
+        self.assertIn('h("p", {id:"pq"}, PQ_NOTE, " More in ", docLink("security_sheet", "the security sheet"), ".")', page())
+        # the claim per wrap is one table row, written by the tracker, and the leg hover
+        about = open(os.path.join(HERE, "..", "..", "gnoproofs", "about.py")).read()
+        self.assertIn('["Post-quantum safe", "no", "yes (soundness conjectured, not proven)"]', about)
+        self.assertIn('"a pairing-based SNARK (pilfflonk over BN254)", "a hash-based proof (GKR and WHIR over keccak256)"', about)
+        self.assertIn('["Trusted setup", "yes: a universal powers-of-tau file", "none"]', about)
+        self.assertIn('airbender:"two 5-block proofs joined inside a third, wrapped as a hash-based proof (post-quantum safe)"', page())
+        self.assertNotRegex(page(), r'(?i)2 of 2[^."]*is post-quantum')
         sheet = open(os.path.join(HERE, "..", "..", "docs", "rollup", "security_sheet.md")).read()
         self.assertIn("| Post-quantum | Yes for the wrap verifier", sheet)
         self.assertIn("The 2 of 2 as a whole is not post-quantum safe", sheet)
@@ -216,8 +230,11 @@ class Contracts(unittest.TestCase):
     def test_page_opens_the_list_from_the_contract_line(self):
         src = page()
         self.assertIn('["cons", "Contracts"', src)
-        self.assertIn('`${int(n.count)} in 24 h`', src)  # moved from the contract line
-        self.assertNotIn("in 24 h", src[src.index("function contract()"):src.index("function windowTiles")])
+        self.assertIn('`${int(n.count)} deployed in the last 24 h`', src)  # in the note's one-line answer
+        self.assertNotIn("function contract()", src)  # the current contract is named in the Contracts note
+        cons = src[src.index("function consList"):src.index('$("cons").addEventListener')]
+        for want in ('"Current contract "', "from anchor block ${int(c.anchor)}", "settled on the current contract"):
+            self.assertIn(want, cons)
         self.assertIn("/api/proofs/contracts?limit=50", src)
         self.assertIn("x.retired_inferred", src)
         self.assertIn('h("td", {title:x.reason || ""}', src)
@@ -258,7 +275,9 @@ class NearestRank(unittest.TestCase):
     def test_labels_say_nearest_rank(self):
         src = page()
         self.assertIn("UI.nearest(v, 50)", src)
-        self.assertIn("`${k}, ${NEAREST}`", src)
+        self.assertIn('pnote(k, "ranges")', src)
+        self.assertIn("took this long or less (nearest rank).`", src)
+        self.assertIn('const PSHARE = {p50:"half of the", p90:"9 in 10", p99:"99 in 100"};', src)
         eez = page("eez_view.html")
         self.assertIn("by nearest rank", eez)
         self.assertIn("Math.ceil(q * xs.length) - 1", eez)
@@ -313,7 +332,7 @@ class Sources(unittest.TestCase):
             self.skipTest("node not installed")
         body = tracker_view(lambda *a, **k: SOURCES).get("/api/proofs/sources", {})[0].decode()
         src = page()
-        js = (DOM + open(os.path.join(HERE, "ui.js")).read() + "\nconst {$: _unused} = UI; const host = new El('div'); const $ = id => host;\n"
+        js = (DOM + open(os.path.join(HERE, "ui.js")).read() + "\nconst {$: _unused} = UI; const host = new El('div'); const $ = id => host; let SRC, D = null; const docSpans = () => {};\n"
               + "globalThis.fetch = async () => ({json: async () => (%s)});\n" % body + re.search(r"^async function sourcesPanel.*$", src, re.M).group(0) + "\n"
               + "sourcesPanel().then(() => console.log(JSON.stringify({text: host.textContent, links: links(host)})));")
         out = json.loads(subprocess.run([node, "-e", js], capture_output=True, text=True, check=True).stdout)
@@ -323,7 +342,7 @@ class Sources(unittest.TestCase):
         self.assertNotIn("https://", out["text"])
         self.assertIn(["https://g/v1.4.0", "1.4.0-alpha", "_blank", "noopener noreferrer"], out["links"])
         self.assertIn(["https://e/address/0x878d", "0x878d…d759", "_blank", "noopener noreferrer"], out["links"])
-        self.assertIn('UI.refs($("srcsBody"), await UI.sources(), {eez:false})', src)
+        self.assertIn('SRC = await UI.sources(); UI.refs($("srcsBody"), SRC, {eez:false});', src)
 
     def test_no_raw_url_text_in_the_page(self):
         src = page()
@@ -348,7 +367,7 @@ class SharedLayer(unittest.TestCase):
         self.assertIn('note("2 of 2", cfg.twoNote)', u)
         self.assertIn("twoNote:TWO_NOTE", src)
         note = re.search(r'const TWO_NOTE = "([^"]+)";', src).group(1)
-        for want in ("ZisK range proof", "Airbender range proof", "settlement contract"):
+        for want in ("Both range proofs are ready.", "ZisK: one 10-block proof", "Airbender: two 5-block proofs", "(post-quantum safe)", "Both must verify on Sepolia for the range to settle."):
             self.assertIn(want, note)
         heads = re.search(r"const heads = (\[.*?\]);\n", u, re.S).group(1)
         self.assertEqual(re.findall(r'\["(Proofs ready|Settled in|Transaction)", "([^"]*)"', heads),
@@ -364,7 +383,9 @@ class SharedLayer(unittest.TestCase):
     def test_about_panels_in_order_with_incidents_last(self):
         src = page()
         notes = src[src.index("const NOTES = ["):src.index("for (const [id, t, sub] of NOTES)")]
-        self.assertEqual(re.findall(r'\["(\w+)", "', notes), ["cost", "cons", "psys", "srcs", "ver", "gloss", "inc"])
+        self.assertEqual(re.findall(r'\["(\w+)", "', notes), ["prv", "psys", "ver", "cost", "cons", "srcs", "gloss", "inc"])  # reading order, incidents last
+        self.assertEqual(re.findall(r'\["\w+", "([^"]+)", ', notes), ["What is proved", "Proof systems", "Verify it yourself", "Cost", "Contracts", "Sources and versions", "Terms", "Incidents"])
+        self.assertNotIn("notes, collapsed", src)
         self.assertLess(src.index('id="ranges"'), src.index('id="notes"'))
         self.assertIn('h("details", {class:"en", id}', ui_src())  # collapsed
         inc = src[src.index("function incidents"):src.index("// ---------- ranges")]

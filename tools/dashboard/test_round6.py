@@ -22,7 +22,7 @@ class EezLabels(unittest.TestCase):
     def test_table_quiet_line_and_range_links_say_gnosis_ranges(self):
         p = read("eez_view.html")
         sec = p[p.index('id="bH"'):p.index('id="batches"')]
-        self.assertIn('The Gnosis ranges of <a href="/proofs">Proofs</a>, with the same block numbers and the same ZisK and Airbender proofs', sec)
+        self.assertIn('The same ranges as on <a href="/proofs">Proofs</a>, under the same block numbers.', sec)
         self.assertIn("const onProofs = r => r.first != null && r.last != null ? `/proofs#r=${r.first}-${r.last}` : \"/proofs\";", p)
         self.assertIn("`${int(r.first)}–${int(r.last)}`", p)  # full span
         self.assertNotRegex(p, r"(?i)L2 block|rollup 1\b|rollup ID 1|6290|batchLabel")
@@ -32,21 +32,23 @@ class EezLabels(unittest.TestCase):
     def test_expanded_row_names_the_sepolia_block_and_roots(self):
         p = read("eez_view.html")
         d = p[p.index("function detail(r){"):p.index("// ---------- reference")]
-        for want in ("`Sepolia block ${int(r.l1_block)}`", '"before "', '"after "', "`batch gas ${int(r.gas_used)}`", "Placeholder batch data: no blobs.", "proof times and blocks on Proofs"):
+        for want in ("`Sepolia block ${int(r.l1_block)}`", '"registry root before "', '"registry root after "', "`gas ${int(r.gas_used)}`", "No block data is posted; it stays on Gnosis.", "proof times and blocks on Proofs"):
             self.assertIn(want, d)
         for gone in ("ms", "proof_bytes", "stages"):
             self.assertNotRegex(d, r"\b" + gone + r"\b")
 
     def test_terms_define_the_range_and_the_registry(self):
         p = read("eez_view.html")
-        self.assertIn('["Range", "10 consecutive Gnosis blocks, numbered as on Gnosis and on Proofs"]', p)
-        self.assertIn('["Registry", "The EEZ contract on Sepolia that registers Gnosis with a rollup ID and a state root"]', p)
+        self.assertIn('["Range", "First and last Gnosis block, as on Proofs. The number opens the range there."]', p)
+        self.assertIn('["registry", "The EEZ contract on Sepolia. It holds one root per rollup and moves it when a batch\'s proofs verify."]', p)
+        self.assertIn('["root", "One hash that stands for a Gnosis block: keccak256 of its number, block hash and state root."]', p)
 
 
 class ProofsMirror(unittest.TestCase):
     def test_header_hover_says_gnosis_blocks_and_terms_carry_no_eez_rollup(self):
         p = read("proofs_view.html")
-        self.assertIn('headNote:"Gnosis block numbers: the first and last block of the range"', p)
+        self.assertIn('["Range", "First and last Gnosis block of the range."]', p)
+        self.assertIn("headNote:COL.Range", p)
         self.assertIn('<div class="lede">Settled through, Gnosis block</div>', p)
         gloss = p[p.index("const GLOSS = ["):p.index("];", p.index("const GLOSS = ["))]
         terms = re.findall(r'^\s*\["([^"]+)",', gloss, re.M)

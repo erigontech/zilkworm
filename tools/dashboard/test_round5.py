@@ -21,8 +21,10 @@ class Hero(unittest.TestCase):
             about = p[p.index('id="aboutH"'):p.index('id="notes"')]
             self.assertEqual(p.count('id="what"'), 1, name)
             self.assertIn('id="what"', about, name)
-        self.assertIn('<span id="contract"></span>', read("proofs_view.html")[read("proofs_view.html").index('id="aboutH"'):])
-        self.assertIn('e.append("Current contract ", c.url ? ext(c.url, short(c.address), "mono")', read("proofs_view.html"))
+        self.assertIn('body.append(h("p", null, "Current contract ", c.url ? ext(c.url, short(c.address), "mono", c.address)', read("proofs_view.html"))  # in the Contracts note
+        for name in ("proofs_view.html", "eez_view.html"):  # one short paragraph, then the notes
+            what = re.search(r'<p class="ctx about1" id="what">(.*?)</p>', read(name)).group(1)
+            self.assertLessEqual(len(re.findall(r"\.(?: |$)", re.sub(r"<[^>]+>", "", what))), 2, name)
 
 
 class Track(unittest.TestCase):

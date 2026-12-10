@@ -222,9 +222,8 @@ def health(d, node_head, now):
     return dict(kind="good" if n else "idle", label=label, why=why, running=n)
 
 
-RULE = ("Counts the provers, ZisK and Airbender, with a proof in the last 5 min. Green while one or more runs. "
-        "The line beside it says when settlement lags: falling behind, posting skipped or stopped, nothing settled for 15 min. "
-        "Past failures, jumps and incidents do not change it.")
+RULE = ("How many of the two provers, ZisK and Airbender, finished a proof in the last 5 min. "
+        "When settlement lags, the line beside the pill says why.")
 
 
 def intq(v, lo, hi, default):

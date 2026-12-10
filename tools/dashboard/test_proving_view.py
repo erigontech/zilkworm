@@ -275,13 +275,14 @@ class Pages(unittest.TestCase):
     def test_proofs_page_order_header_and_words(self):
         page = self.read("proofs_view.html")
         body = page[page.index("<main"):page.index("</main>")]
-        order = ['id="pill"', 'id="tHead"', 'class="charts"', 'id="ranges"', "About this deployment", 'id="what"', 'id="contract"', 'id="notes"']
+        order = ['id="pill"', 'id="tHead"', 'class="charts"', 'id="ranges"', "About this deployment", 'id="what"', 'id="notes"']
         self.assertEqual([body.index(x) for x in order], sorted(body.index(x) for x in order))
         self.assertNotIn("c.reason}", page)
         self.assertIn("title:c.reason", page)
         self.assertNotIn('id="twoNote"', page)
-        for want in ('["2 of 2", "Both range proofs', "not the guest program (one code base) or which fork is canonical",
-                     "the anchor is chosen by the operator and is not proved", '"failed range"', "function gapNote"):
+        for want in ('["2 of 2", "Both range proofs', '"The guest program: both proof systems prove the same code"', "`Consensus and finality: blocks are taken ${",
+                     '"The starting block, or anchor, which the operator chooses"', "chosen by the operator; no proof covers it", '"failed range"', "function gapNote",
+                     'h("th", null, "Proved"), h("th", null, "Not proved")'):
             self.assertIn(want, page)
         self.assertNotIn('["Last block"', page)
         self.assertNotIn("the total is below the work", page)
@@ -305,13 +306,14 @@ class Pages(unittest.TestCase):
         page = self.read("proofs_view.html")
         for v in ("work", "ready"):
             self.assertRegex(page, r'data-v="%s" title="[^"]+"' % v)
-        self.assertIn('title="Time from each range\'s last block to its range proof being ready">Ready</button>', page)
+        self.assertIn('title="Time from a range\'s last block until each range proof was ready.">Ready</button>', page)
+        self.assertNotRegex(page, r"\bleg's\b")  # the page says prover or proof system, not leg
         self.assertRegex(self.read("ui.css"), r"table\.ledger>tbody>tr>td\{[^}]*white-space:nowrap")
         self.assertIn("const whyLine", page)
 
     def test_settled_chart_marks_open_and_empty_buckets(self):
         page = self.read("proofs_view.html")
-        self.assertIn('c.ranges === 1 ? " range accepted" : " ranges accepted"', page)
+        self.assertIn('`${int(c.ranges)} range${c.ranges === 1 ? "" : "s"} settled on the current contract`', page)
         ui = self.read("ui.js")
         cols = ui[ui.index("function columns"):ui.index("function spark")]
         self.assertNotIn("--warning", cols)  # a gap is a plain empty bucket
@@ -338,9 +340,9 @@ class Pages(unittest.TestCase):
         page = self.read("eez_view.html")
         self.assertLess(page.index('class="figs"'), page.index('id="batches"'))
         self.assertLess(page.index('id="batches"'), page.index('id="notes"'))
-        self.assertLess(page.index('id="notes"'), page.index("What EEZ is"))
-        self.assertLess(page.index("What EEZ is"), page.index("How this prover plugs in"))
-        for want in ("Gnosis Chain as the rollup", "guest program", "threshold", "postAndVerifyBatch", "GPU 0", "Connecting Gnosis"):
+        self.assertLess(page.index('id="notes"'), page.index("How a range reaches the registry"))
+        self.assertLess(page.index("How a range reaches the registry"), page.index("Exactly what the registry checks"))
+        for want in ("Ethereum Economic Zone (EEZ)", "guest program", "threshold", "postAndVerifyBatch", "Connecting Gnosis", "one 10-block proof", "two 5-block proofs"):
             self.assertIn(want, page)
         self.assertNotIn("card 0", page)
         self.assertNotIn("In progress", page)

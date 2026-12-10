@@ -63,7 +63,7 @@ class GpuLine(unittest.TestCase):
     def test_page_shows_one_row_in_the_cost_panel(self):
         with open(os.path.join(HERE, "proofs_view.html")) as f:
             page = f.read()
-        self.assertIn('[["Prover host", hwl], gpuNow(D.gpus),', page)
+        self.assertIn('["Hardware", hwl], gpuNow(D.gpus)]),', page)
         self.assertIn('"GPUs now"', page)
 
 

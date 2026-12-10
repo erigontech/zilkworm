@@ -458,9 +458,10 @@ function settleOf(r){
   if (r.state === "failed") return {kind:"critical", text:"failed", title:[st.status === "reported" ? "posted, not on chain" : st.state === "failed" ? `${st.legs ?? 0} of ${st.threshold ?? 2}, reverted` : "not settled", st.reason].filter(Boolean).join(": ")};
   if (r.state === "reverted") return {kind:"critical", text:"reverted", title:"the postAndVerifyBatch transaction reverted"};
   if (r.state === "not posted") return {kind:"idle", text:"not posted", title:"proofs made, no postAndVerifyBatch for the batch in the L1 record"};
-  if (r.state === "settling") return st.status === "reported" ? {kind:"pending", text:"confirming", title:"posted; settled once the tracker reads its RangeVerified log"}
-    : {kind:"pending", text:"queued", title:st.reason || "both range proofs ready, not posted yet"};
-  if (r.state === "unsettled") return {kind:"idle", text:"not settled", title:r.note || "a later range settled, or the range prover restarted, before this one was posted"};
+  if (r.state === "settling" && st.via === "eez" && st.state === "confirming") return {kind:"pending", text:"confirming", title:"Proved; the EEZ registry has not accepted it yet."};
+  if (r.state === "settling") return st.status === "reported" ? {kind:"pending", text:"confirming", title:"Sent to Sepolia. It counts as settled once the contract's RangeVerified log is read."}
+    : {kind:"pending", text:"queued", title:st.reason || "Both range proofs are ready; not sent to Sepolia yet."};
+  if (r.state === "unsettled") return {kind:"idle", text:"not settled", title:r.note || "A later range settled, or the range prover restarted, before this one was sent."};
   return null;
 }
 function microbar(v, scale){
@@ -479,7 +480,7 @@ function foldAt(rows, timeOf, n){
 function ledger(host, items, cfg){
   const noun = cfg.noun, nouns = noun.toLowerCase() + (noun === "Batch" ? "es" : "s"), now = cfg.now;
   const heads = [[cfg.head || noun, null, cfg.headNote], [[h("span", {class:"lg"}, "Time (UTC)"), h("span", {class:"sm"}, "UTC")], null, cfg.timeNote], ["Proofs", null, cfg.proofsHead], ["Proofs ready", "num lowpri", cfg.readyNote],
-    ["Settled", null, cfg.settledNote], ["Settled in", "num lowpri", cfg.settleInNote], ["Transaction", "lowpri"]];
+    ["Settled", null, cfg.settledNote], ["Settled in", "num lowpri", cfg.settleInNote], ["Transaction", "lowpri", cfg.txNote]];
   const n = heads.length;
   const vs = items.flatMap(r => [r.proved_s, r.settle_s]).filter(v => v != null);
   const scale = niceMax(Math.max(30, nearest(vs, 95) || 0));

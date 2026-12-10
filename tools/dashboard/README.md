@@ -74,7 +74,16 @@ JSON, see `config.example.json`. Flags override it (`--node-log`, `--log NAME=PA
 
 ## EEZ view
 
-`eez_view.py` adds an EEZ tab (`--view tools/dashboard/eez_view.py --view-opt tracker=http://127.0.0.1:8592`). `/eez` (`eez_view.html`) first says what EEZ is and how the prover plugs in, with one diagram, then shows the tracker's `/api/eez`: whether a devnet and the ProveStream service are up, the last run's figures (batches accepted 2 of 2, time to both proofs, gas, calldata), the registered proof systems and one line per batch with both proofs. With no devnet running it says so and shows the last recorded run. `--view-opt eez_shadow=<shadow jsonl>` and `eez_onchain=<single-proof batches jsonl>` feed the "Earlier phases" lines and the EEZ metrics.
+`eez_view.py` adds an EEZ tab (`--view tools/dashboard/eez_view.py --view-opt tracker=http://127.0.0.1:8592`). `/eez` (`eez_view.html`) shows the registry step of the Proofs ranges from the tracker's `/api/eez_gnosis`: accepted through, the figures and two charts, a two-sentence explainer, one line per accepted range, the About notes, and last the flow diagram with the collapsed "Exactly what the registry checks".
+
+| Text on both pages | Where it comes from |
+|---|---|
+| About paragraph, note titles and one-line answers, Terms (words, then columns) | The page. One constant per column feeds the header hover and Terms; "settled" wording follows `settlement_source` of `/api/proofs` |
+| Proof systems table (Proofs) | The tracker, `gnoproofs/about.py`, as `proof_systems` of `/api/ranges` |
+| Guest program, ZisK and Airbender sentences; links to GIP-153 and to the docs at the running commit | The tracker, `/api/sources` (`docs`) |
+| A note opened from a link | `/proofs#psys` and the like open and scroll to that note |
+
+Copy rules and the inventory behind the wording: notes are numbered in reading order, each with a one-line answer; very little prose; what leaves a page has a home in `docs/rollup` or `docs/eez/gnosis.md`.
 
 Tests: `python3 -m unittest test_proving_view` in `tools/dashboard`.
 

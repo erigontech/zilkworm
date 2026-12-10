@@ -79,11 +79,10 @@ class EezPending(unittest.TestCase):
     def test_empty_states_read_as_waiting_for_gnosis(self):
         e = read("eez_view.html")
         self.assertIn('let kind = "idle", label = "Connecting Gnosis"', e)  # neutral, not Live
-        self.assertIn('"No Gnosis range accepted through the EEZ registry yet"', e)
+        self.assertIn('"No Gnosis range has been accepted by the EEZ registry yet."', e)
         self.assertIn('none:"no data yet"', e)
-        self.assertIn("Gnosis Chain as an EEZ rollup (GIP-153). Its ranges are being registered with the EEZ registry on Sepolia; "
-                      "they will appear here with the same block numbers as Proofs.", e)
-        self.assertIn("<h3>Gnosis Chain as the rollup</h3>", e)
+        self.assertIn('here Gnosis Chain is <span id="whatRid">a rollup</span> in a registry deployed on Sepolia for this demo.', e)
+        self.assertIn('$("whatRid").textContent = rid || "a rollup";', e)  # no rollup number before the feed names it
 
     def test_switch_is_display_only(self):
         sys.path.insert(0, os.path.join(HERE, "..", "..", "gnoproofs"))
