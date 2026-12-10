@@ -71,6 +71,7 @@ TEST_CASE("log level: the component's diagnostic JSON is hidden at info and prin
     sys_println(std::string_view{R"({"fillwarm":"exception"})"});
     sys_println(std::string_view{R"({"db_trace":"off","why":"cannot create dir /x"})"});
     sys_println(std::string_view{R"({"stub_fault":"hash_bad","owner":"0x00"})"});   // a correctness fault: always
+    sys_println(std::string_view{R"({"stub_fault":"unresolved","owner":"0xbadd00d"})"});  // hex "bad" is not a fault
     sys_println(std::string_view{R"({"stub_fault":"unresolved","owner":"0x01"})"});  // the steady-state noise: debug
     sys_println(std::string_view{R"({"warmrec":"load","ok":false,"why":"bad"})"});   // a failed load: always
     sys_println(std::string_view{R"({"newPayload":"VALID","block":1})"});

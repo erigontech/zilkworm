@@ -38,9 +38,10 @@ inline std::mutex& stdout_mu() {
 //! A failure, an off switch or an exception is the operator's line whatever its meter prefix (`fillwarm` can also
 //! fail, `db_trace` can be off, `stub_fault` can be hash_bad).
 inline bool has_failure_marker(std::string_view msg) {
+    //! Not a bare "bad": the hex of an owner or payload contains it by chance (11 stub_fault lines of one rig run did).
     static constexpr std::string_view kBad[]{"failed", "exception", "cannot", "error", "unavailable", "no such",
-                                           "\"off\"", "\"ok\":false", "bad", "mismatch", "invalid", "corrupt",
-                                           "timeout", "dropped", "lost", "refused"};
+                                           "\"off\"", "\"ok\":false", "hash_bad", "false_negative", "mismatch", "invalid",
+                                           "corrupt", "timeout", "dropped", "lost", "refused"};
     for (const auto m : kBad) {
         if (msg.find(m) != std::string_view::npos) return true;
     }
