@@ -13,7 +13,6 @@
 #include <nlohmann/json.hpp>
 
 #include <zilk_core/core/common/util.hpp>
-#include <zilk_core/print.hpp>  // sys_debug_on
 
 namespace zilkworm::host {
 
@@ -89,12 +88,9 @@ void ClCatchup::run(const std::function<bool()>& stop) {
 
 void ClCatchup::report(const std::string& key, uint64_t at, const std::string& message) {
     uint64_t dropped = 0;
-    // The idle wait is progress, not a complaint: at info at most one per 10 s, at debug every park.
-    if (key == "idle") {
-        if (!sys_debug_on() && !idle_limiter_.allow(key, &dropped)) return;
-    } else if (!limiter_.allow(key, &dropped)) {
-        return;
-    }
+    // The idle wait is progress, not a complaint: at least 10 s between lines (report_every if larger).
+    RateLimiter& limiter = key == "idle" ? idle_limiter_ : limiter_;
+    if (!limiter.allow(key, &dropped)) return;
     std::string line = "cl-catchup: at " + num(at) + (key == "idle" ? ", waiting: " : ": ") + message;
     if (dropped != 0) line += " (" + num(dropped) + " like it left out since the last)";
     o_.err(line);
