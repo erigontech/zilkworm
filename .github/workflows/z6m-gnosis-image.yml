@@ -19,6 +19,7 @@ on:
       - docker/z6m.Dockerfile.dockerignore
       - docker/z6m/**
       - docker/gnosis/fetch-guest.sh
+      - contracts/**
       - prover/**
       - rollup/**
       - tools/beacon/**

@@ -22,6 +22,7 @@ for p in z6m_node z6m_import z6m_export z6m_reconcile z6m_diff z6m_prove_server;
 answers z6m_rollup
 answers mfbd_chain
 answers z6m_prover_airbender --help
+answers airbender_l1_calldata
 if [ -x "$PROVER_ZISK" ]; then answers "$PROVER_ZISK" --help; answers "$PROVER_ZISK" inspect --help
 else ok "z6m_prover_zisk not in the image (ZISK_BUNDLE=${ZISK_BUNDLE:-?}): built at first start"; fi
 if [ -x "$ZISK_BIN/cargo-zisk" ]; then
@@ -43,6 +44,13 @@ got=$(sha256sum "$Z6M_ZISK_ELF" | cut -d' ' -f1)
 [ "$got" = "$Z6M_ZISK_ELF_SHA256" ] && ok "ZisK guest program sha256 $got" || bad "ZisK guest program sha256 $got != $Z6M_ZISK_ELF_SHA256"
 (cd /opt/z6m/fsv && sha256sum --quiet --strict -c /opt/z6m/fsv/fsv.sha256) && ok "Airbender recursion programs match fsv.sha256" \
   || bad "Airbender recursion programs differ from fsv.sha256"
+got=$(sha256sum "$OPT/guest/airbender/z6m_guest.bin" | cut -d' ' -f1)
+[ "$got" = "${Z6M_AIRBENDER_GUEST_SHA256:-}" ] && ok "Airbender rollup guest program sha256 $got" \
+  || bad "Airbender rollup guest program sha256 $got != ${Z6M_AIRBENDER_GUEST_SHA256:-unset}"
+if [ "${ZISK_BUNDLE:-bake}" = bake ]; then
+  (cd "$OPT/src/contracts" && forge inspect src/GnosisRangeVerifierMulti.sol:GnosisRangeVerifierMulti bytecode > /dev/null) \
+    && ok "settlement contracts are built (forge inspect, offline compiler)" || bad "forge inspect of GnosisRangeVerifierMulti"
+else ok "settlement contracts not in the image (ZISK_BUNDLE=reference)"; fi
 python3 -I -c 'import ast, sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' "$OPT"/src/rollup/live/*.py "$OPT"/bin/*.py \
   && ok "Python sources parse" || bad "Python sources parse"
 python3 -I "$OPT"/src/rollup/live/z6m_live.py --help > /dev/null && ok "live loop imports" || bad "live loop imports"

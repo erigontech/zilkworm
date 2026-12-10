@@ -1,6 +1,8 @@
 # The Gnosis proving stack runs as one container image on a fresh GPU machine
 
-`ghcr.io/erigontech/zilkworm-gnosis` holds every executable of the stack. One entrypoint, `z6m`, starts the configured processes in order and keeps them running. Lighthouse runs beside it from its upstream image. This runbook takes a fresh machine with two NVIDIA cards and an 800 GB disk to a node at the tip and both provers proving.
+> **Status.** The image runs the node, one prove server with both provers (ZisK range proofs on card 0, Airbender range proofs as 5-block batches joined in-proof on card 1), and the 2 of 2 live loop in test mode with the live config keys. It does not run the tracker, the dashboards, the sentry or the state diff upload. It has never been started with GPUs, a node database or the loop: CI builds it and runs `smoke` without a GPU. The live system runs from `rollup/ops/` ([run.md](run.md)), not from this image.
+
+`ghcr.io/erigontech/zilkworm-gnosis` holds the node, the provers, the live loop and the settlement contracts. One entrypoint, `z6m`, starts the configured processes in order and keeps them running. Lighthouse runs beside it from its upstream image. This runbook takes a fresh machine with two NVIDIA cards and an 800 GB disk to a node at the tip and both provers proving.
 
 | Item | Value |
 |---|---|
@@ -8,7 +10,7 @@
 | Built by | `.github/workflows/z6m-gnosis-image.yml` from `docker/z6m.Dockerfile` |
 | Run files | `docker/gnosis/compose.yaml`, `env.example`, `z6m.example.json`, `first-start.sh` |
 | State release | Private `erigontech/z6m-state-gnosis` (`scripts/fetch.sh`, then `z6m_reconcile`) |
-| Not in the image | Lighthouse, ZisK proving keys, node database, JWT secret, settlement key |
+| Not in the image | Lighthouse, tracker, dashboards, sentry, state diff upload, ZisK proving keys, node database, JWT secret, settlement key, reuse map |
 
 ## The image holds these programs
 
@@ -18,18 +20,19 @@
 | `/opt/z6m/bin` | `z6m_rollup`, `z6m_prove_server`, `mfbd_chain` | CMake, `ZILK_ROLLUP_BACKEND=ON` (guest layout) |
 | `/opt/z6m/bin` | `z6m_prover_zisk` (resident mode, `inspect` is the proof inspector) | Cargo, `--features gpu,resident`; `ZISK_BUNDLE=bake` only |
 | `/opt/zisk/bin` | `cargo-zisk`, `cargo-zisk-dev`, `ziskemu`, proofman setup files; `/opt/zisk/home/zisk` (pilfflonk-js) | ZisK `v1.4.0-alpha` (commit `64a1f166`) via `rollup/scripts/install_zisk_gpu.sh`; `ZISK_BUNDLE=bake` only |
-| `/opt/z6m/bin` | `z6m_prover_airbender`; `/opt/z6m/guest/airbender/z6m_guest.{bin,text}`; `/opt/z6m/fsv` | Airbender `1132405b`, guest `make z6m_guest USE_HASH_KEY=ON`, fsv checked against `prover/docker/fsv.sha256` |
+| `/opt/z6m/bin` | `z6m_prover_airbender`, `airbender_l1_calldata`; `/opt/z6m/guest/airbender/z6m_guest.{bin,text}` (rollup guest program, `.bin` sha256 `ea808cc9...056d`); `/opt/z6m/fsv` | Airbender `1132405b`, guest `make z6m_guest Z6M_ROLLUP=ON` checked against `AIRBENDER_GUEST_SHA256`, fsv checked against `prover/docker/fsv.sha256` |
 | `/opt/z6m/guest/zisk` | `z6m_guest.elf` (sha256 `e7b2144b...c5bb19`), `keys.json` | Rebuilt from the tree by the image workflow's `guest-repro` job and checked against `ZISK_GUEST_SHA256`; `keys.json` is `docker/z6m/keys-e7b2144b.json` (program VK `0xb97e71d1..`, recurser VK `0xaacb5914..`) |
 | `/opt/z6m/src/rollup` | `live/z6m_live.py`, `settle_signer.py`, `settle_poster.py`, `guest/z6m_zisk_guest.sh`, `circuits/aggregations/gnosis.toml`; `/opt/z6m/src/tools/beacon` (the live loop needs it for canonical hashes) | The tree |
 | `/opt/foundry/bin` | `cast`, `forge`, `anvil` 1.10.1 | Release tarball, sha256 `577ba554...ad06bc` |
-| `/opt/z6m/bin` | `z6m`, `z6m_supervisor.py`, `z6m_health.py`, `z6m-airbender-feed`, `z6m-zisk-keys`, `z6m-zisk-bootstrap`, `z6m-smoke` | `docker/z6m/` |
+| `/opt/z6m/src/contracts` (`bake` only) | Settlement contracts with `lib/` (`deps.lock`) and both compiler profiles built; solc 0.8.20 and 0.8.38 in `/opt/z6m/share/svm` | `contracts/script/fetch_deps.sh`, `forge build`; the loop deploys its `GnosisRangeVerifierMulti` from here without network for the compiler |
+| `/opt/z6m/bin` | `z6m`, `z6m_supervisor.py`, `z6m_health.py`, `z6m-prove`, `z6m-zisk-keys`, `z6m-zisk-bootstrap`, `z6m-smoke` | `docker/z6m/` |
 
 ## Roles pick the processes
 
 | Role (`Z6M_ROLE` or `role`) | Processes, in start order |
 |---|---|
 | `node` | `node` |
-| `prover` | `prove-zisk`, `prove-airbender` (`airbender-feed` only when `provers.airbender.feed` is set; the per-block feed is retired) |
+| `prover` | `prove` |
 | `loop` | `live` (needs `loop.enabled`) |
 | `all` | All of the above, plus `txfeed` when enabled |
 | A comma list | For example `node,prover` |
@@ -37,20 +40,17 @@
 | Process | Command | Listens | Waits for |
 |---|---|---|---|
 | `node` | `z6m_node` with the flags of the running Gnosis node (`--catchup-cl`, `--witness-dump-dir`, `--save-diff ... --retention 1536`, `--stub-storage-leaves`) | authrpc `127.0.0.1:28561`, diff API `127.0.0.1:28572` | State database and JWT present |
-| `prove-zisk` | `z6m_prove_server --prover zisk --gpu-pool /data/run/gpu-locks --gpus 0,1`, resident prover, `--range-batch-min 5` | `127.0.0.1:18931` | Keys in `/keys`, a GPU |
-| `prove-airbender` | `z6m_prove_server --prover airbender --gpus 1`; computes the verification key once per guest | `127.0.0.1:18932` | A GPU |
-| `airbender-feed` (retired; off in the live layout) | Sends each dumped block to `prove-airbender`, newest first; events and the newest 2048 proofs in `/data/run/airbender` | none | `prove-airbender` |
-| `live` | `z6m_live.py --config /data/run/live-config.json` (range jobs on `prove-zisk`, settlement by `settle_signer.py` and `cast`) | none | `node`, `prove-zisk` |
+| `prove` | `z6m_prove_server --prover zisk:0 --prover airbender:1 --gpu-pool /data/run/gpu-locks --gpus 0,1`, adaptive range batching (min 5), ZisK resident (idle 3600 s), Airbender range guest (max 20 blocks), retention 12 GB and 32 programs: the flags of the live box server (`rollup/ops/box/run_server.sh`). `provers.zisk.enabled` or `provers.airbender.enabled` false drops that prover | `127.0.0.1:18961` | Keys in `/keys` (ZisK), a GPU |
+| `live` | `z6m_live.py --config /data/run/live-config.json`: test mode, `legs zisk,airbender`, range 10 aligned to 10, Airbender batches of 5, Sepolia with `settle_reuse`, fee and balance caps (the keys of `rollup/ops/config.example.json`) | none | `node`, `prove` |
 
 ## The supervisor restarts one process at a time
 
 | Behaviour | Rule |
 |---|---|
 | Crash | Only that process restarts, after 5 s, doubling to 300 s; the count resets after 10 minutes up. A prover crash never touches the node |
-| Missing input | The process is `blocked` with the reason (no database, no JWT, no keys, no GPU, no settlement contract); rechecked every 30 s |
-| Stop | SIGTERM to the container: the loop, feeder and provers stop first, the node last with up to 600 s to flush. Compose gives 15 minutes |
-| Cards | ZisK takes card 0 first and card 1 when free. Airbender uses card 1 only. One process per card (41.6 GB ZisK, 31 to 45 GB Airbender of 48.9 GB) |
-| ZisK falls behind | `provenLag` in the loop's `status.json` at or above 200 blocks: Airbender stops, card 1 goes to ZisK's second worker. Back after the lag stays at or below 20 for 600 s |
+| Missing input | The process is `blocked` with the reason (no database, no JWT, no keys, no GPU, no poster key, a strict-mode loop without `settle_contract`, a missing reuse map); rechecked every 30 s |
+| Stop | SIGTERM to the container: the loop and the prove server stop first, the node last with up to 600 s to flush. Compose gives 15 minutes |
+| Cards | ZisK on card 0, Airbender on card 1, one prover per card through the GPU pool (41.6 GB ZisK, 31 to 45 GB Airbender of 48.9 GB). Neither prover is stopped when the other lags: 2 of 2 settlement needs both |
 | Logs | `/data/logs/<process>.log` and `supervisor.log`, rotated at 256 MB, 3 kept |
 | Health | `z6m health`: exit 0 when every process runs, the node head moved within 120 s, the provers answer `/v1/health` and settlement is not halted. The image's `HEALTHCHECK` runs it every 30 s after 15 minutes |
 | User | uid 10001 by default; compose runs it as `Z6M_UID:Z6M_GID` |
@@ -61,7 +61,7 @@
 |---|---|
 | `/config/z6m.json` | `docker/gnosis/z6m.example.json` |
 | `Z6M_ROLE` | `node` |
-| `Z6M__<section>__<key>` (JSON or text) | `Z6M__provers__yield__lag_blocks=100`, `Z6M__node__extra_args='["--workers","8"]'` |
+| `Z6M__<section>__<key>` (JSON or text) | `Z6M__loop__settle_max_fee_gwei=0.1`, `Z6M__node__extra_args='["--workers","8"]'` |
 | Inspect the result | `docker compose run --rm z6m config` |
 
 Every listener binds 127.0.0.1. With `network_mode: host`, Lighthouse reaches the node's Engine API on `127.0.0.1:28561` and the node reaches Lighthouse's beacon API on `127.0.0.1:25052`. Only Lighthouse's p2p ports (29100 TCP and UDP, 29101 UDP) face the network.
@@ -80,7 +80,8 @@ Every listener binds 127.0.0.1. With `network_mode: host`, Lighthouse reaches th
 | Image size | See "Sizes" | See "Sizes" (CUDA devel base 10.8 GB alone) |
 | Volume `/keys` | Keys only (about 35 GB) | Keys plus ZisK source, targets, toolchain and the prover (about 12 GB more) |
 | Distributed by whoever pushes or pulls the image | The AGPL-licensed library in compiled form, inside two binaries | Apache-2.0 code of this tree and its build scripts; the AGPL code is fetched from its official source by the machine that runs it |
-| Not changed by the mode | The running service links the same library either way; the settlement verifier contracts (`ZiskVerifier.sol` AGPL-3.0, `PlonkVerifier.sol` GPL-3.0) are not in the image; the CUDA runtime is under NVIDIA's licence |
+| Settlement contracts | Built under `/opt/z6m/src/contracts`; `lib/` holds ZisK's verifier sources (`ZiskVerifier.sol` AGPL-3.0); solc 0.8.20 and 0.8.38 (GPL-3.0) | None: the loop needs a built `contracts/` mounted at `/opt/z6m/src/contracts` |
+| Not changed by the mode | The running service links the same library either way; the CUDA runtime is under NVIDIA's licence |
 
 ## The disk budget fits 800 GB with room for about four weeks of Lighthouse growth
 
@@ -93,8 +94,7 @@ Every listener binds 127.0.0.1. With `network_mode: host`, Lighthouse reaches th
 | Lighthouse `lighthouse/` | 1.5 GB after its first hour (measured) | About 5.7 GB a day with `--prune-payloads false` (measured on the running node) | Re-sync from a checkpoint in a planned window (see below) |
 | Witness dump `/data/witness_dump` | About 2.6 GB (1024 blocks) | Bounded | Never |
 | Saved diffs `/data/diffs` | Unmeasured on Gnosis; 0.2 to 0.6 GB a day estimated | Until uploaded | After the hourly upload to the state release |
-| ZisK job store `/data/run/jobs-zisk` | Up to 50 GB (`--range-retain-gb 50`) | Bounded | Never |
-| Airbender job store and proofs | Jobs removed by the feeder after each proof; newest 2048 proofs, about 2 GB | Bounded | Never |
+| Prove server job store `/data/run/jobs` | Up to 12 GB (`--range-retain-gb 12`, 32 programs) | Bounded | Never |
 | Logs `/data/logs` | Up to 1 GB per process (256 MB times 4) | Bounded | Never |
 | Images | See "Sizes"; Lighthouse about 0.3 GB | One per pulled version | `docker image prune` after an upgrade |
 
@@ -122,14 +122,14 @@ Run on the GPU machine as a user in the `docker` group, from a checkout (or copy
 | 8 | `rm -rf $Z6M_ROOT/sync` | 125 GB free again |
 | 9 | `./first-start.sh node` | `z6m health` shows `node: running`; `/data/logs/node.log` shows catch-up from Lighthouse, then one block every 5 s |
 | 10 | Shadow run: compare head and roots with the old node for 12 h (`soak.py`) | No mismatch |
-| 11 | Enable settlement: put `poster.key` in `secrets/` (owner `Z6M_UID`, mode 0600), set `loop.enabled`, `loop.settle_contract` in `config/z6m.json` (record in `settlement_deployments.md`) | `docker compose run --rm z6m config` lists `live` |
-| 12 | `./first-start.sh all` | `z6m health` exit 0: `prove-zisk` and `prove-airbender` running, `live` `proving`; the first fold takes about 150 s (recurser setup); `/data/run/airbender/events.jsonl` gains one line per block |
+| 11 | Enable settlement: put `poster.key` in `secrets/` (owner `Z6M_UID`, mode 0600) and the reuse map of verifier contracts in `config/reuse_sepolia.json` ([settlement_deployments.md](settlement_deployments.md)); set `loop.enabled` in `config/z6m.json`. Test mode deploys its own `GnosisRangeVerifierMulti`; leave `loop.settle_contract` empty | `docker compose run --rm z6m config` lists `live` |
+| 12 | `./first-start.sh all` | `z6m health` exit 0: `prove` running, `live` `proving`; the first fold takes about 150 s (recurser setup); `/data/run/live/live/events.jsonl` shows ZisK and Airbender legs per range |
 
 | If it fails | Do |
 |---|---|
 | `node blocked: no state database` | Step 7 did not run or wrote elsewhere: the database is `/data/node/state.mdbx` inside the container |
 | `node blocked: .../SYNC_FAILED exists` | Read `/data/logs/node.log`; remove the file only once the cause is fixed |
-| `prove-zisk blocked: ZisK keys missing` | Step 6 |
+| `prove blocked: ZisK keys missing` | Step 6 |
 | `... blocked: no GPU visible` | The NVIDIA container toolkit is not configured, or compose's `deploy.resources` was dropped |
 | `poster key ... missing` or the signer refuses the key | The file must be a regular file owned by the container user with no group or other bits |
 | The node waits for payloads Lighthouse does not have | Lighthouse was started after the checkpoint block or with payload pruning: re-run step 4 with an empty `lighthouse/`, then restart the node |
@@ -140,7 +140,7 @@ Run on the GPU machine as a user in the `docker` group, from a checkout (or copy
 | Task | Command |
 |---|---|
 | State and reasons | `docker compose exec z6m z6m health`, `z6m status` |
-| One process's log | `tail -f $Z6M_ROOT/data/logs/prove-zisk.log` |
+| One process's log | `tail -f $Z6M_ROOT/data/logs/prove.log` |
 | Change the role | `Z6M_ROLE=node,prover docker compose up -d z6m` |
 | Upgrade | `docker compose pull z6m && docker compose up -d z6m` (the node flushes on stop) |
 | Versions | `docker compose run --rm --no-deps z6m version` |

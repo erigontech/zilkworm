@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Copyright 2026 The Zilkworm Authors
+# SPDX-License-Identifier: Apache-2.0
+# One proving service for both legs: ZisK range proofs and Airbender range proofs (batches joined in-proof).
+# The supervisor passes --prover, GPU and retention flags; Z6M_PROVE_ZISK / Z6M_PROVE_AIRBENDER select the paths added here.
+set -euo pipefail
+. /opt/z6m/bin/z6m-env.sh
+args=()
+z6m_zisk_tools  # the guest command runs ziskemu for the publics of both legs
+if [ "${Z6M_PROVE_ZISK:-1}" = 1 ]; then
+  z6m_zisk_keys_ok || z6m_die "ZisK keys missing under $ZISK_HOME: run 'z6m zisk-keys' once (docs/rollup/z6m-container.md)"
+  args+=(--zisk-version "$ZISK_VERSION" --keys-json "$OPT/guest/zisk/keys.json"
+    --zisk-cli "$ZISK_BIN/cargo-zisk" --zisk-dev-cli "$ZISK_BIN/cargo-zisk-dev" --zisk-host "$PROVER_ZISK"
+    --guest-elf "$Z6M_ZISK_ELF" --aggregation-toml "$OPT/src/rollup/circuits/aggregations/gnosis.toml"
+    --zisk-resident "$PROVER_ZISK")
+fi
+if [ "${Z6M_PROVE_AIRBENDER:-1}" = 1 ]; then
+  G=$OPT/guest/airbender/z6m_guest
+  echo "${Z6M_AIRBENDER_GUEST_SHA256:?set by the image}  $G.bin" | sha256sum --quiet -c - \
+    || z6m_die "Airbender guest program $G.bin is not the pinned $Z6M_AIRBENDER_GUEST_SHA256"
+  args+=(--airbender-bin "$OPT/bin/z6m_prover_airbender" --airbender-range-guest "$G"
+    --airbender-calldata "$OPT/bin/airbender_l1_calldata"
+    --airbender-env "FSV_DIR=$FSV_DIR" --airbender-env RISCV_MERGE_WINDOW=0
+    --airbender-env RUST_MIN_STACK=1073741824 --airbender-env RUST_LOG=info)
+fi
+export TMPDIR=${TMPDIR:-/data/run/tmp} CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-/data/run/zisk-target}
+mkdir -p "$TMPDIR" "$CARGO_TARGET_DIR"
+exec z6m_prove_server --guest-cmd "$OPT/src/rollup/guest/z6m_zisk_guest.sh" "${args[@]}" "$@"

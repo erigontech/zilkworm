@@ -13,16 +13,27 @@
     "extra_args": []
   },
   "provers": {
-    "zisk": {"enabled": true, "gpus": [0, 1], "range_batch_min": 5},
-    "airbender": {"enabled": true, "gpus": [1], "feed": true},
-    "yield": {"enabled": true, "lag_blocks": 200, "resume_lag_blocks": 20, "resume_hold_s": 600}
+    "listen": "127.0.0.1:18961",
+    "range_batch_min": 5,
+    "range_retain_gb": 12,
+    "zisk": {"enabled": true, "gpu": 0, "resident_idle_s": 3600},
+    "airbender": {"enabled": true, "gpu": 1, "range_max_blocks": 20}
   },
   "loop": {
     "enabled": false,
+    "mode": "test",
+    "test_max_lag": 30,
+    "legs": "zisk,airbender",
+    "range_size": 10,
+    "range_align": 10,
+    "airbender_batch_blocks": 5,
+    "settle_depth": 2,
     "settle_chain": "sepolia",
     "settle_contract": "",
+    "settle_reuse": "/config/reuse_sepolia.json",
     "poster_key_file": "/secrets/poster.key",
-    "range_size": 10,
-    "settle_depth": 2
+    "settle_max_fee_gwei": 0.05,
+    "settle_max_cost_eth": 0.05,
+    "settle_min_balance_eth": 2
   }
 }

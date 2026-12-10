@@ -30,7 +30,7 @@ def main():
         bad.append("supervisor state is %d s old" % (now - s["ts"]))
     for name, p in s["procs"].items():
         info[name] = p["state"]
-        if p["state"] not in ("running", "yielded"):
+        if p["state"] != "running":
             bad.append("%s %s%s" % (name, p["state"], ": " + p["reason"] if p["reason"] else ""))
     n = s.get("node", {})
     if s["procs"].get("node", {}).get("state") == "running":
@@ -40,14 +40,13 @@ def main():
             bad.append("node diff API %s: %s" % (n["diff"], ex))
         if n.get("headTs") and now - n["headTs"] > n["headMaxAgeS"]:
             bad.append("node head %s unchanged for %d s" % (n.get("head"), now - n["headTs"]))
-    for key in ("zisk", "airbender"):
-        proc = "prove-" + key
-        if key in s and s["procs"].get(proc, {}).get("state") == "running":
-            try:
-                h = get("http://%s/v1/health" % s[key]["listen"])
-                info[proc] = {"gpuResident": h.get("gpuResident"), "queue": h.get("queue"), "warning": h.get("warning")}
-            except Exception as ex:
-                bad.append("%s API %s: %s" % (proc, s[key]["listen"], ex))
+    if "prove" in s and s["procs"].get("prove", {}).get("state") == "running":
+        try:
+            h = get("http://%s/v1/health" % s["prove"]["listen"])
+            info["prove"] = {"queue": h.get("queue"), "warning": h.get("warning"),
+                             "provers": {p.get("name"): p.get("queue") for p in h.get("provers", [])}}
+        except Exception as ex:
+            bad.append("prove API %s: %s" % (s["prove"]["listen"], ex))
     if "live" in s["procs"]:
         try:
             with open(s["loopStatus"]) as f:

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 The Zilkworm Authors
 # SPDX-License-Identifier: Apache-2.0
-"""The supervisor against fake processes: blocked start, crash restart, Airbender yield, clean stop."""
+"""The supervisor against fake processes: blocked start, crash restart, one prove server, live config, clean stop."""
 import json
 import os
 import shutil
@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FAKE = r'''#!/usr/bin/env python3
@@ -54,7 +55,7 @@ class SupervisorTest(unittest.TestCase):
         d = self.d = self.t.name
         for sub in ("bin", "opt/bin", "data/node", "secrets", "data/run/live/live"):
             os.makedirs(os.path.join(d, sub))
-        for name in ("z6m_node", "z6m-prove-zisk", "z6m-prove-airbender", "z6m-airbender-feed"):
+        for name in ("z6m_node", "z6m-prove"):
             self.script(name, FAKE)
         self.script("nvidia-smi", "#!/bin/sh\necho 'GPU 0: fake'\necho 'GPU 1: fake'\n")
         with open(os.path.join(d, "opt/bin/z6m-env.sh"), "w") as f:
@@ -66,16 +67,44 @@ class SupervisorTest(unittest.TestCase):
                         Z6M_STATE=self.state, Z6M__data_dir=os.path.join(d, "data"), Z6M__log_dir=os.path.join(d, "data/logs"),
                         Z6M__node__db=os.path.join(d, "data/node/state.mdbx"), Z6M__node__jwt=os.path.join(d, "secrets/jwt.hex"),
                         Z6M__node__diff="127.0.0.1:%d" % free_port(),
-                        Z6M__provers__zisk__listen="127.0.0.1:%d" % free_port(),
-                        Z6M__provers__airbender__listen="127.0.0.1:%d" % free_port(),
-                        Z6M__loop__run_dir=os.path.join(d, "data/run/live"), Z6M__provers__yield__resume_hold_s="2")
+                        Z6M__provers__listen="127.0.0.1:%d" % free_port(),
+                        Z6M__loop__run_dir=os.path.join(d, "data/run/live"))
         self.sup = None
 
     def tearDown(self):
-        if self.sup and self.sup.poll() is None:
-            self.sup.kill()
-            self.sup.wait()
+        self.reap()
         self.t.cleanup()
+
+    def children(self):
+        """Pids whose command line names this test's directory: the fakes run in their own sessions."""
+        pids = []
+        for p in os.listdir("/proc"):
+            if not p.isdigit() or int(p) == os.getpid():
+                continue
+            try:
+                with open("/proc/%s/cmdline" % p, "rb") as f:
+                    if self.d.encode() in f.read():
+                        pids.append(int(p))
+            except OSError:
+                pass
+        return pids
+
+    def reap(self):
+        if self.sup and self.sup.poll() is None:
+            self.sup.terminate()
+            try:
+                self.sup.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                self.sup.kill()
+                self.sup.communicate()
+        for pid in self.children():
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        end = time.time() + 10
+        while self.children() and time.time() < end:
+            time.sleep(0.2)
 
     def script(self, name, text):
         p = os.path.join(self.d, "bin", name)
@@ -123,30 +152,61 @@ class SupervisorTest(unittest.TestCase):
         self.start("node,prover")
         s = self.wait_for(lambda s: all(p["state"] == "running" for p in s["procs"].values()))
         node_pid = s["procs"]["node"]["pid"]
-        os.kill(s["procs"]["prove-zisk"]["pid"], signal.SIGKILL)
-        s = self.wait_for(lambda s: s["procs"]["prove-zisk"]["restarts"] == 1 and s["procs"]["prove-zisk"]["state"] == "running")
+        os.kill(s["procs"]["prove"]["pid"], signal.SIGKILL)
+        s = self.wait_for(lambda s: s["procs"]["prove"]["restarts"] == 1 and s["procs"]["prove"]["state"] == "running")
         self.assertEqual(s["procs"]["node"]["pid"], node_pid)
         self.assertEqual(s["procs"]["node"]["restarts"], 0)
         self.assertEqual(self.health()[0], 0)
         out = self.stop()
-        self.assertLess(out.index("prove-zisk stopping"), out.index("node stopping"))
+        self.assertLess(out.index("prove stopping"), out.index("node stopping"))
 
-    def test_airbender_yields_to_zisk_and_resumes(self):
-        status = os.path.join(self.d, "data/run/live/live/status.json")
-        with open(status, "w") as f:
-            json.dump({"provenLag": 3}, f)
+    def test_one_prove_server_runs_both_provers(self):
+        open(self.env["Z6M__node__db"], "w").close()
         self.start("prover")
-        self.wait_for(lambda s: s["procs"]["airbender-feed"]["state"] == "running")
-        with open(status, "w") as f:
-            json.dump({"provenLag": 500}, f)
-        s = self.wait_for(lambda s: s["procs"]["prove-airbender"]["state"] == "yielded", 40)
-        self.assertEqual(s["procs"]["airbender-feed"]["state"], "yielded")
-        self.assertEqual(s["procs"]["prove-zisk"]["state"], "running")
-        self.assertEqual(self.health()[0], 0)
-        with open(status, "w") as f:
-            json.dump({"provenLag": 1}, f)
-        self.wait_for(lambda s: s["procs"]["airbender-feed"]["state"] == "running", 60)
-        self.stop()
+        s = self.wait_for(lambda s: s["procs"].get("prove", {}).get("state") == "running")
+        self.assertEqual(list(s["procs"]), ["prove"])
+        with open(s["procs"]["prove"]["log"]) as f:
+            self.assertIn("fake z6m-prove", f.read())
+        out = self.stop()
+        argv = [x for x in out.splitlines() if "prove started" in x][0]
+        self.assertIn("--prover zisk:0 --prover airbender:1 --gpu-pool", argv)
+        self.assertIn("--gpus 0,1", argv)
+        self.assertIn("--airbender-range-max-blocks 20", argv)
+        self.assertIn("--zisk-resident-idle-s 3600", argv)
+
+    def test_sigkill_of_the_supervisor_leaves_no_child_after_teardown(self):
+        open(self.env["Z6M__node__db"], "w").close()
+        self.start("node,prover")
+        self.wait_for(lambda s: all(p["state"] == "running" for p in s["procs"].values()))
+        self.sup.kill()
+        self.sup.communicate()
+        self.assertTrue(self.children(), "the fakes outlive a SIGKILLed supervisor")
+        self.reap()
+        self.assertEqual(self.children(), [])
+
+
+class LiveConfigTest(unittest.TestCase):
+    def test_live_config_has_every_key_of_the_ops_template(self):
+        sys.path.insert(0, HERE)
+        import z6m_supervisor as zs
+        repo = os.path.dirname(os.path.dirname(HERE))
+        with open(os.path.join(repo, "rollup", "ops", "config.example.json")) as f:
+            ops = json.load(f)
+        with tempfile.TemporaryDirectory(prefix="z6m-cfg-") as d:
+            cfg = zs.load_config(None)
+            cfg.update(role="loop", data_dir=d, log_dir=os.path.join(d, "logs"))
+            cfg["loop"].update(enabled=True, settle_reuse="/config/reuse.json")
+            with unittest.mock.patch.dict(os.environ, {"Z6M_AIRBENDER_PROGRAM_VK": "0x06", "Z6M_AIRBENDER_GUEST_SHA256": "ea"}):
+                sup = zs.Supervisor(cfg)
+                sup.slog.close()
+                with open(os.path.join(d, "run", "live-config.json")) as f:
+                    live = json.load(f)
+        self.assertEqual(sorted(set(ops) - set(live)), [])
+        for k, v in ops.items():
+            if "${" not in json.dumps(v):
+                self.assertEqual(live[k], v, k)
+        self.assertEqual((live["airbender_program_vk"], live["airbender_elf_sha256"]), ("0x06", "ea"))
+        self.assertNotIn("settle_contract", live)
 
 
 class ImageLayoutTest(unittest.TestCase):
@@ -156,7 +216,7 @@ class ImageLayoutTest(unittest.TestCase):
         with open(os.path.join(repo, "docker", "z6m.Dockerfile")) as f, tempfile.TemporaryDirectory(prefix="z6m-img-") as d:
             for line in f:
                 words = line.split()
-                if not words or words[0] != "COPY" or not words[-1].startswith(prefix):
+                if not words or words[0] != "COPY" or not words[-1].startswith(prefix) or any(w.startswith("--from=") for w in words):
                     continue
                 srcs = [w for w in words[1:-1] if not w.startswith("--")]
                 dst = os.path.join(d, words[-1][len(prefix):])

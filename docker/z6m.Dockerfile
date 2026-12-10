@@ -2,9 +2,10 @@
 # Copyright 2026 The Zilkworm Authors
 # SPDX-License-Identifier: Apache-2.0
 
-# The Gnosis proving stack in one image: the z6m node and its tools, the rollup tools and proving
-# service, the ZisK and Airbender GPU provers, the live loop and settlement poster (Python with
-# Foundry's cast), and the pinned rollup guest program. One entrypoint (`z6m`) supervises them.
+# The Gnosis proving stack in one image: the z6m node and its tools, the rollup tools and one proving
+# service with both GPU provers (ZisK and Airbender range proofs), the 2 of 2 live loop and settlement
+# poster (Python with Foundry), the built settlement contracts, and both pinned rollup guest programs.
+# One entrypoint (`z6m`) supervises them.
 # Runbook: docs/rollup/z6m-container.md.
 #
 #   docker buildx build -f docker/z6m.Dockerfile --build-context guest=<dir with z6m_guest_rollup.elf> \
@@ -20,6 +21,9 @@ ARG ZISK_VERSION=1.4.0-alpha
 ARG ZISK_GUEST_SHA256=e7b2144bfbe1a06bdd29a8b101e5132ae0f08ad1739bede9031742c9edc5bb19
 # matter-labs/zksync-airbender 1132405b (prover/prover_airbender/Cargo.toml)
 ARG AIRBENDER_REV=1132405b5db980a30dca0bbbeb79d3c365b1d835
+# Airbender rollup guest program .bin (make z6m_guest_airbender_rollup) and its joined range program key
+ARG AIRBENDER_GUEST_SHA256=ea808cc964e25d65bd8fa76df8068844c953845ea143a862d14032d977e0056d
+ARG AIRBENDER_PROGRAM_VK=0x060bc8877e95d9bbc53b4a9de7a5336307b05e5a3174f57346321a413d8cd454
 
 # ═══ The pinned rollup guest program, from the named build context `guest` ═══
 # Without `--build-context guest=DIR` this stage runs and stops the build with the reason.
@@ -119,18 +123,41 @@ RUN j=$([ "$JOBS" -gt 0 ] && echo "$JOBS" || nproc) \
     && grep -q 'STARKS compiled with GPU support' target/release/build/proofman-starks-lib-c-*/output \
     && mkdir -p /out/bin && cp target/release/z6m_prover_zisk /out/bin/
 
+# ═══ Foundry (cast signs settlements; forge and anvil for deploys and rehearsals), pinned and checked ═══
+FROM ubuntu:24.04 AS foundry
+ARG FOUNDRY_VERSION=1.10.1
+ARG FOUNDRY_SHA256=577ba5548f74748c7e75bd324a98084b8812b1a34001b5c9527c832975ad06bc
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL -o /tmp/foundry.tgz "https://github.com/foundry-rs/foundry/releases/download/v${FOUNDRY_VERSION}/foundry_v${FOUNDRY_VERSION}_linux_amd64.tar.gz" \
+    && echo "${FOUNDRY_SHA256}  /tmp/foundry.tgz" | sha256sum -c - \
+    && mkdir -p /opt/foundry/bin && tar xzf /tmp/foundry.tgz -C /opt/foundry/bin cast forge anvil \
+    && /opt/foundry/bin/cast --version | grep -q "Version: ${FOUNDRY_VERSION}"
+
+# ═══ Settlement contracts: pinned libraries (deps.lock) and both compiler profiles, built where the loop reads them ═══
+FROM foundry AS contracts
+COPY contracts /opt/z6m/src/contracts
+WORKDIR /opt/z6m/src/contracts
+RUN ./script/fetch_deps.sh \
+    && /opt/foundry/bin/forge build --skip test --skip script \
+    && FOUNDRY_PROFILE=airbender /opt/foundry/bin/forge build --skip test --skip script \
+    && mkdir -p /opt/z6m/share && cp -a /root/.svm /opt/z6m/share/svm
+
 FROM scratch AS zisk-payload-bake
 COPY --from=zisk-tools /opt/zisk /opt/zisk
 COPY --from=zisk-prover /out/bin/z6m_prover_zisk /opt/z6m/bin/z6m_prover_zisk
+# The contracts' lib/ holds ZisK's AGPL verifier sources, so they ship with the bake bundle only.
+COPY --from=contracts /opt/z6m/src/contracts /opt/z6m/src/contracts
+COPY --from=contracts /opt/z6m/share/svm /opt/z6m/share/svm
 
 FROM scratch AS zisk-payload-reference
 COPY docker/z6m/zisk-reference.txt /opt/zisk/REFERENCE
 
 FROM zisk-payload-${ZISK_BUNDLE} AS zisk-payload
 
-# ═══ Airbender: guest program, GPU prover, recursion verifier programs (as prover/Dockerfile) ═══
+# ═══ Airbender: rollup guest program (pinned), GPU prover, calldata tool, recursion verifier programs ═══
 FROM toolchain AS airbender
 ARG CUDA_ARCHS="120"
+ARG AIRBENDER_GUEST_SHA256
 ARG RISCV_GCC_VERSION=15.2.0-1
 RUN mkdir -p /opt/riscv-gcc \
     && curl -fsSL "https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases/download/v${RISCV_GCC_VERSION}/xpack-riscv-none-elf-gcc-${RISCV_GCC_VERSION}-linux-x64.tar.gz" \
@@ -146,7 +173,11 @@ COPY zilk_core zilk_core
 COPY tests tests
 COPY prover prover
 WORKDIR /src/prover/guest_airbender
-RUN make z6m_guest USE_HASH_KEY=ON
+RUN make z6m_guest Z6M_ROLLUP=ON BUILD_DIR=/src/prover/guest_airbender/build-rollup \
+    && got=$(sha256sum build-rollup/z6m_guest.bin | cut -d' ' -f1) \
+    && { [ "$got" = "$AIRBENDER_GUEST_SHA256" ] || { echo "Airbender rollup guest program sha256 $got is not the pinned $AIRBENDER_GUEST_SHA256" >&2; exit 1; }; }
+WORKDIR /src/prover/airbender_l1_calldata
+RUN cargo build --release --locked
 WORKDIR /src/prover/prover_airbender
 ENV RUST_MIN_STACK=1073741824
 ENV AIRBENDER_44G_SRC=/src/airbender-44g
@@ -157,18 +188,9 @@ RUN set -eu; \
     for f in $(awk '{print $2}' /src/prover/docker/fsv.sha256); do mkdir -p "/out/fsv/$(dirname "$f")"; cp "$src/$f" "/out/fsv/$f"; done; \
     cp /src/prover/docker/fsv.sha256 /out/fsv/; \
     cd /out/fsv && sha256sum --strict -c fsv.sha256; \
-    cp /src/prover/guest_airbender/build/z6m_guest.bin /src/prover/guest_airbender/build/z6m_guest.text /out/guest/; \
-    cp /src/prover/prover_airbender/target/release/z6m_prover_airbender /out/bin/
-
-# ═══ Foundry (cast signs settlements; forge and anvil for deploys and rehearsals), pinned and checked ═══
-FROM ubuntu:24.04 AS foundry
-ARG FOUNDRY_VERSION=1.10.1
-ARG FOUNDRY_SHA256=577ba5548f74748c7e75bd324a98084b8812b1a34001b5c9527c832975ad06bc
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
-RUN curl -fsSL -o /tmp/foundry.tgz "https://github.com/foundry-rs/foundry/releases/download/v${FOUNDRY_VERSION}/foundry_v${FOUNDRY_VERSION}_linux_amd64.tar.gz" \
-    && echo "${FOUNDRY_SHA256}  /tmp/foundry.tgz" | sha256sum -c - \
-    && mkdir -p /opt/foundry/bin && tar xzf /tmp/foundry.tgz -C /opt/foundry/bin cast forge anvil \
-    && /opt/foundry/bin/cast --version | grep -q "Version: ${FOUNDRY_VERSION}"
+    cp /src/prover/guest_airbender/build-rollup/z6m_guest.bin /src/prover/guest_airbender/build-rollup/z6m_guest.text /out/guest/; \
+    cp /src/prover/prover_airbender/target/release/z6m_prover_airbender \
+       /src/prover/airbender_l1_calldata/target/release/airbender_l1_calldata /out/bin/
 
 # ═══ Run-time bases ═══
 # Both carry g++, make and the GMP headers: ZisK's first fold builds the recurser's witness library.
@@ -195,6 +217,8 @@ ARG ZISK_BUNDLE
 ARG ZISK_VERSION
 ARG ZISK_GUEST_SHA256
 ARG AIRBENDER_REV
+ARG AIRBENDER_GUEST_SHA256
+ARG AIRBENDER_PROGRAM_VK
 ARG ZILKWORM_REVISION=local
 COPY --from=cpp /out/bin/ /opt/z6m/bin/
 COPY --from=airbender /out/bin/ /opt/z6m/bin/
@@ -212,23 +236,27 @@ COPY rollup/circuits/guest_stub /opt/z6m/src/rollup/circuits/guest_stub
 COPY rollup/circuits/aggregations /opt/z6m/src/rollup/circuits/aggregations
 COPY rollup/vectors /opt/z6m/src/rollup/vectors
 COPY rollup/scripts/install_zisk_gpu.sh rollup/scripts/zisk_keys.sh rollup/scripts/gpu_preflight.sh /opt/z6m/src/rollup/scripts/
-COPY --chmod=0755 docker/z6m/z6m docker/z6m/z6m-prove-zisk docker/z6m/z6m-prove-airbender docker/z6m/z6m-zisk-keys \
+COPY --chmod=0755 docker/z6m/z6m docker/z6m/z6m-prove docker/z6m/z6m-zisk-keys \
      docker/z6m/z6m-zisk-bootstrap docker/z6m/z6m-smoke /opt/z6m/bin/
 COPY docker/z6m/z6m-env.sh docker/z6m/z6m_supervisor.py docker/z6m/z6m_health.py /opt/z6m/bin/
-COPY --chmod=0755 docker/z6m/airbender_feed.py /opt/z6m/bin/z6m-airbender-feed
 RUN set -eu; \
     if [ -x /opt/zisk/cargo ]; then mv /opt/zisk/cargo /opt/z6m/bin/cargo; fi; \
     rm -rf /opt/z6m/src/rollup/live/__pycache__ /opt/z6m/src/rollup/live/test_*.py; \
     echo "${ZISK_GUEST_SHA256}  /opt/z6m/guest/zisk/z6m_guest.elf" | sha256sum -c -; \
+    echo "${AIRBENDER_GUEST_SHA256}  /opt/z6m/guest/airbender/z6m_guest.bin" | sha256sum -c -; \
     groupadd -g 10001 z6m && useradd -u 10001 -g 10001 -d /data -M -s /usr/sbin/nologin z6m; \
-    mkdir -p /data /keys /config /secrets && chown z6m:z6m /data /keys
+    mkdir -p /data /keys /config /secrets && chown z6m:z6m /data /keys; \
+    if [ -d /opt/z6m/src/contracts ]; then chown -R z6m:z6m /opt/z6m/src/contracts; fi
 ENV PATH=/opt/z6m/bin:/opt/foundry/bin:${PATH} \
     ZISK_BUNDLE=${ZISK_BUNDLE} \
     ZISK_VERSION=${ZISK_VERSION} \
     Z6M_GUEST_SHA256=${ZISK_GUEST_SHA256} \
     AIRBENDER_REV=${AIRBENDER_REV} \
+    Z6M_AIRBENDER_GUEST_SHA256=${AIRBENDER_GUEST_SHA256} \
+    Z6M_AIRBENDER_PROGRAM_VK=${AIRBENDER_PROGRAM_VK} \
     ZILKWORM_REVISION=${ZILKWORM_REVISION} \
     FSV_DIR=/opt/z6m/fsv \
+    XDG_DATA_HOME=/opt/z6m/share \
     RISCV_MERGE_WINDOW=0 \
     NPM_CONFIG_AUDIT=false \
     NPM_CONFIG_FUND=false \
@@ -238,7 +266,8 @@ LABEL org.opencontainers.image.title=zilkworm-gnosis \
       io.zilkworm.zisk.bundle=${ZISK_BUNDLE} \
       io.zilkworm.zisk.version=${ZISK_VERSION} \
       io.zilkworm.zisk.guest.sha256=${ZISK_GUEST_SHA256} \
-      io.zilkworm.airbender.rev=${AIRBENDER_REV}
+      io.zilkworm.airbender.rev=${AIRBENDER_REV} \
+      io.zilkworm.airbender.guest.sha256=${AIRBENDER_GUEST_SHA256}
 USER 10001:10001
 WORKDIR /data
 ENTRYPOINT ["tini", "--", "z6m"]
