@@ -1413,6 +1413,139 @@ class TestModeTest(ZiskBase):
         self.assertEqual(loop.rv, "0x%040x" % 0x100)
 
 
+class RetryReorgTest(ZiskBase):
+    """--test-retry-reorg: a range read across a one-block reorg runs again on the same contract."""
+    DRIVER = """#!/usr/bin/env python3
+import json, os, sys
+a = sys.argv[1:]
+store, f, t = a[a.index("--store") + 1], int(a[a.index("--from") + 1]), int(a[a.index("--to") + 1])
+runs = int(open(%(state)r).read()) + 1 if os.path.exists(%(state)r) else 1
+open(%(state)r, "w").write(str(runs))
+if runs <= %(fails)d:
+    with open(%(index)r, "a") as fh:
+        fh.write(json.dumps({"block": 55, "hash": "0x%%064x" %% (0xbb00 + runs)}) + "\\n")
+    sys.stderr.write("error: server range failed: blocks 51..55 failed: guest executor exit_nonzero\\n")
+    sys.exit(1)
+d = os.path.join(store, "100", "ranges", "%%d-%%d" %% (f, t))
+os.makedirs(d, exist_ok=True)
+json.dump({"publicValues": "0x", "isAggregate": True}, open(os.path.join(d, "calldata.json"), "w"))
+"""
+
+    def rloop(self, fails, *extra):
+        dump = self.dir / "dump"
+        dump.mkdir(exist_ok=True)
+        with open(dump / "index.jsonl", "w") as f:
+            for n in range(45, 61):
+                f.write(json.dumps({"block": n, "hash": "0x%064x" % n}) + "\n")
+                (dump / ("%d.mfbd" % n)).write_bytes(b"MFBD")
+        drv = self.dir / "fake_driver.py"
+        drv.write_text(self.DRIVER % {"state": str(self.dir / "runs"), "fails": fails, "index": str(dump / "index.jsonl")})
+        drv.chmod(0o755)
+        loop = self.loop(self.zisk_argv("--prover-url", "http://127.0.0.1:9", "--range-job", "--mode", "test", "--witness-source",
+                                        "dump", "--dump-dir", str(dump), "--elf-sha256", hashlib.sha256(b"block").hexdigest(),
+                                        "--driver", str(drv), *extra))
+        loop.load_keys()
+        loop.dump.refresh()
+        loop.deployed, loop.settled = [], []
+
+        def deploy_forge(anchor, ahash, aroot):
+            loop.deployed.append(anchor)
+            return "0x%040x" % (0x100 + len(loop.deployed)), "0x" + "55" * 20, "zisk", {}
+        loop.deploy_forge = deploy_forge
+
+        def read_terminal():
+            loop.terminal = loop.deployed[-1]
+            loop.terminal_hash, loop.last_terminal_read = "0x%064x" % loop.terminal, 0
+            return loop.terminal
+        loop.read_terminal = read_terminal
+        loop.settle_job = lambda job: loop.settled.append((job.name, job.attempt, loop.rv))
+        loop.tip = 52
+        loop.head_history.append((50, "0x%064x" % 50, "0x" + "bb" * 32))
+        self.assertTrue(loop.reanchor())
+        loop.anchored_at = time.time()
+        return loop
+
+    def run_range(self, loop):
+        loop.next_job(time.time())
+        self.assertIsNotNone(loop.job)
+        loop.job.proc.wait(20)
+        loop.check_job()
+
+    def test_reorg_retry_keeps_the_contract_and_attempt_two_settles(self):
+        loop = self.rloop(1, "--test-retry-reorg", "1")
+        rv = loop.rv
+        self.run_range(loop)
+        self.assertFalse(loop.need_anchor)
+        rt = [e for e in loop.emitted if e["stage"] == "range" and e["status"] == "retrying"]
+        self.assertEqual(len(rt), 1)
+        self.assertEqual((rt[0]["attempt"], rt[0]["block"], rt[0]["oldHash"], rt[0]["hash"]),
+                         (2, 55, "0x%064x" % 55, "0x%064x" % 0xbb01))
+        self.assertIn("reorg_detected", rt[0]["reason"])
+        self.run_range(loop)
+        self.assertEqual(loop.settled, [("51-60", 2, rv)])
+        self.assertEqual((loop.deployed, loop.jumps), ([50], 0))
+        self.assertEqual([e for e in loop.emitted if e["status"] == "skipped"], [])
+
+    def test_retry_waits_for_the_replacement_witness(self):
+        loop = self.rloop(0, "--test-retry-reorg", "1")
+        job = z6m_live.Job("range", 51, 60, 1, loop.store)
+        job.log = self.dir / "none.log"
+        loop.attempts[("range", 51)] = 1
+        loop.fail_job(job, 1, error="reorg_detected: block 60 is now 0x%064x; rerun to prove the new chain" % 0xcc)
+        self.assertFalse(loop.need_anchor)
+        started = []
+        loop.start_job = lambda kind, f, t: started.append((kind, f, t))
+        loop.next_job(time.time())
+        self.assertEqual(started, [])
+        with open(self.dir / "dump" / "index.jsonl", "a") as f:
+            f.write(json.dumps({"block": 60, "hash": "0x%064x" % 0xcc}) + "\n")
+        loop.next_job(time.time())
+        self.assertEqual(started, [("range", 51, 60)])
+
+    def test_retries_used_up_then_jump(self):
+        loop = self.rloop(5, "--test-retry-reorg", "1")
+        self.run_range(loop)
+        self.assertFalse(loop.need_anchor)
+        self.run_range(loop)
+        self.assertTrue(loop.need_anchor)
+        self.assertEqual(loop.jumps, 1)
+
+    def test_default_keeps_the_jump(self):
+        loop = self.rloop(1)
+        self.assertEqual(loop.a.test_retry_reorg, 0)
+        self.run_range(loop)
+        self.assertTrue(loop.need_anchor)
+        self.assertEqual([e for e in loop.emitted if e["status"] == "retrying"], [])
+
+    def test_other_failures_still_jump(self):
+        loop = self.rloop(0, "--test-retry-reorg", "3")
+        job = z6m_live.Job("range", 51, 60, 1, loop.store)
+        job.log = self.dir / "none.log"
+        loop.fail_job(job, 1, error="server range failed: verify of block 55 failed")
+        self.assertTrue(loop.need_anchor)
+
+    def test_airbender_leg_forgets_the_range_and_drops_a_late_reply(self):
+        import airbender_leg
+        svc = FakeAirbenderService(self)
+        d = Path(self.tmp.name)
+        for n in (5, 6):
+            (d / ("%d.mfbd" % n)).write_bytes(mfbd(n))
+        leg = airbender_leg.AirbenderLeg(svc.url, str(d), AB_SHA, AB_VK, lambda *a, **k: None, {5: "0x05", 6: "0x06"}.get,
+                                         start=False)
+        leg.want(5, 6)
+        leg.step()
+        old = leg.get(5, 6)
+        leg.reset(5, 6)
+        self.assertIsNone(leg.get(5, 6))
+        leg.want(5, 6)
+        leg.poll(5, 6, old, leg.stamp(old))
+        self.assertEqual(leg.get(5, 6)["state"], "waiting")
+        leg.step()
+        self.assertEqual(len(svc.posts), 2)
+        leg.step()
+        self.assertEqual(leg.get(5, 6)["state"], "done")
+
+
 class RetentionTests(unittest.TestCase):
     def test_broadcast_and_remote_work_are_pruned(self):
         with tempfile.TemporaryDirectory() as d:

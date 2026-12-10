@@ -65,6 +65,7 @@ TWO_LEGS = "zisk,airbender"
 MULTI_SIG = "constructor(uint64,(address,bytes32,bytes32,bytes32)[],uint256,address,uint64,bytes32,bytes32)"
 BREAKER_REVERTS, BREAKER_BUMPS = 2, 3
 ADDRESS = re.compile(r"^0x[0-9a-fA-F]{40}$")
+REORG = re.compile(r"reorg_detected: block (\d+)(?: was replaced \((\S+) -> (\S+)\)| is now (0x[0-9a-fA-F]{64}))")
 
 
 def iso(t=None):
@@ -248,6 +249,7 @@ class Loop:
         self.dir_start = None
         self.dump = DumpTail(os.path.join(a.dump_dir, "index.jsonl")) if a.witness_source == "dump" or a.dump_auto else None
         self.prefeed = None
+        self.reorg_wait = {}  # range first block -> (replaced block, old hash, new hash)
         self.dump_ok = True
         self.ck_roots = collections.OrderedDict()
         self.terminal_root = None
@@ -1721,6 +1723,10 @@ class Loop:
         f = self.terminal + 1
         if self.tip < f or self.retry_at.get(("range", f), 0) > now:
             return
+        if f in self.reorg_wait:
+            if not self.replacement_in(*self.reorg_wait[f]):
+                return
+            del self.reorg_wait[f]
         if self.ab:
             n = self.a.range_size
             self.ab.want(f, f + n - 1)
@@ -1757,8 +1763,53 @@ class Loop:
             if "null_result" in err or "outside" in err:
                 self.rate_warn("window", "range %s fell out of the witness window (%s); run reset_anchor.sh (runbook)" % (job.name, err))
         if self.test:
+            if self.retry_reorg(job, err):
+                return
             return self.jump("%s %s failed: %s" % (job.kind, job.name, err))
         self.retry_at[key] = time.time() + wait
+
+    def retry_reorg(self, job, err):
+        """Test mode: a range read across a reorg runs again on the new chain; the contract stays."""
+        m = REORG.search(err)
+        if not (m and self.a.range_job and job.kind == "range" and job.attempt <= self.a.test_retry_reorg):
+            return False
+        n = int(m.group(1))
+        hx = lambda v: v.lower() if v and BYTES32.match(v) else None  # noqa: E731
+        old = hx(m.group(2)) or hx(job.hashes.get(n)) or hx((self.blocks.get(n) or {}).get("hash"))
+        new = hx(m.group(3)) or hx(m.group(4))
+        for b in range(job.f, job.t + 1):
+            rec, cur = self.blocks.get(b), self.dump.hashes.get(b) if self.dump else None
+            if rec and (b == n or (cur and cur != rec["hash"])):
+                self.replace(b, (new if b == n else None) or cur)
+            self.blocks.pop(b, None)
+        try:
+            os.unlink(self.calldata_path(job))
+        except OSError:
+            pass
+        if self.ab:
+            self.ab.reset(job.f, job.t)
+            nxt = self.ab.get(job.t + 1, job.t + self.a.range_size)
+            if nxt and (nxt.get("jobId") or nxt.get("batchJob")):  # may hold blocks of the old chain
+                self.ab.reset(job.t + 1, job.t + self.a.range_size)
+        self.prefeed = None
+        self.reorg_wait[job.f] = (n, old, new)
+        self.retry_at[("range", job.f)] = time.time()
+        self.emit("range", "retrying", job, attempt=job.attempt + 1, failedAttempt=job.attempt, block=n, oldHash=old, hash=new,
+                  reason=err, retriesLeft=self.a.test_retry_reorg - job.attempt)
+        return True
+
+    def replacement_in(self, n, old, new):
+        """The dump holds a witness of block n other than the one the failed attempt read."""
+        if self.dump is None:
+            return True
+        try:
+            self.dump.refresh()
+        except OSError:
+            return False
+        h = self.dump.hashes.get(n)
+        if not h or not os.path.isfile(os.path.join(self.a.dump_dir, "%d.mfbd" % n)):
+            return False
+        return h != old if old else (new is None or h == new)
 
     # ---- test mode: gaps allowed ----
     def retire_deployment(self):
@@ -1779,6 +1830,7 @@ class Loop:
         self.jump_info = {"reason": reason, "provenHead": self.proven_head, "settledTerminal": self.terminal,
                           "oldContract": self.pub.contract if self.pub else self.rv}
         self.pending = self.prefeed = None
+        self.reorg_wait.clear()
         self.anchor_base = None
         self.blocks.clear()
         self.attempts.clear()
@@ -2432,6 +2484,8 @@ def parse_args(argv):
                    help="test: start at the head, skip failures and jump to the head past --test-max-lag; on a --settle-chain "
                         "a GnosisRangeVerifierMulti is deployed per anchor")
     p.add_argument("--test-max-lag", type=int, default=30, help="test mode: proven lag in blocks that triggers a jump")
+    p.add_argument("--test-retry-reorg", type=int, default=0,
+                   help="test mode, --range-job: rerun a range that failed with reorg_detected up to N times before a jump")
     p.add_argument("--legs", choices=("zisk", TWO_LEGS), default="zisk",
                    help="zisk: settle ZisK range proofs; %s: 2 of 2, an Airbender range proof of the same range too" % TWO_LEGS)
     p.add_argument("--airbender-program-vk", default="", help="2 of 2: the Airbender leg's program key (the L1 wrap's auxInput)")
@@ -2554,6 +2608,8 @@ def parse_args(argv):
             p.error("--mode test needs a loopback --anvil-rpc, got %s" % a.anvil_rpc)
         if a.test_max_lag < 1:
             p.error("--test-max-lag must be at least 1")
+    if a.test_retry_reorg < 0:
+        p.error("--test-retry-reorg must be 0 or more")
     a.settle_chain_cfg = a.settle_reuse_map = None
     if a.settle_chain != "anvil":
         try:

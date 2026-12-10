@@ -47,6 +47,7 @@ class AirbenderLeg:
         self.wake = threading.Event()
         self.stopped = False
         self.epoch = 0
+        self.gens = {}  # (f, t) -> times reset
         if start:
             threading.Thread(target=self.run, daemon=True, name="airbender-leg").start()
 
@@ -54,7 +55,7 @@ class AirbenderLeg:
     def want(self, f, t):
         with self.lock:
             if (f, t) not in self.ranges:
-                self.ranges[(f, t)] = {"f": f, "t": t, "state": "waiting", "wantedAt": time.time()}
+                self.ranges[(f, t)] = {"f": f, "t": t, "state": "waiting", "wantedAt": time.time(), "gen": self.gens.get((f, t), 0)}
                 for k in sorted(self.ranges)[:-KEEP_RANGES]:
                     if self.ranges[k]["state"] in ("done", "failed", "waiting"):
                         del self.ranges[k]
@@ -69,10 +70,20 @@ class AirbenderLeg:
         with self.lock:
             self.ranges.pop((f, t), None)
 
+    def reset(self, f, t):
+        """Forgets the range and its batches; a reply still in flight for the old entry is dropped."""
+        with self.lock:
+            self.ranges.pop((f, t), None)
+            self.gens[(f, t)] = self.gens.get((f, t), 0) + 1
+
     def clear(self):
         with self.lock:
             self.ranges.clear()
+            self.gens.clear()
             self.epoch += 1
+
+    def stamp(self, r):
+        return (self.epoch, r["gen"]) if r.get("gen") else self.epoch
 
     def summary(self):
         with self.lock:
@@ -95,7 +106,7 @@ class AirbenderLeg:
 
     def step(self):
         with self.lock:
-            todo = [(k, dict(r), self.epoch) for k, r in sorted(self.ranges.items()) if r["state"] not in ("done", "failed")]
+            todo = [(k, dict(r), self.stamp(r)) for k, r in sorted(self.ranges.items()) if r["state"] not in ("done", "failed")]
         for (f, t), r, epoch in todo:
             if self.stopped:
                 return
@@ -107,7 +118,7 @@ class AirbenderLeg:
     def update(self, f, t, epoch, **kw):
         with self.lock:
             r = self.ranges.get((f, t))
-            if r is None or epoch != self.epoch:
+            if r is None or epoch != self.stamp(r):
                 return None
             r.update(kw)
             return dict(r)
