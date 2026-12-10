@@ -168,7 +168,7 @@ class Served(unittest.TestCase):
     def test_log_tabs_have_proper_names_and_captions(self):
         src = json.loads(self.get("/api?n=20"))["sources"]
         self.assertEqual([(x["id"], x["label"]) for x in src],
-                         [("node", "Node"), ("lighthouse", "Lighthouse"), ("txfeed", "Txfeed"), ("proving", "Proving and settlement")])
+                         [("node", "Node"), ("lighthouse", "Lighthouse"), ("txfeed", "Txfeed"), ("proving", "Proving")])
         notes = {x["id"]: x["note"] for x in src}
         self.assertEqual(notes["proving"], "Events of the range prover: ranges cut, proofs requested and returned by ZisK and Airbender, settlement transactions on Sepolia.")
         self.assertTrue(all(n.endswith(".") and n.count(".") == 1 for n in notes.values()))

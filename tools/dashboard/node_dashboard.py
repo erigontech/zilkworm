@@ -424,7 +424,7 @@ LOG_NAMES = {
     "node": ("Node", "Events of the Gnosis execution node: blocks received, executed and reported valid or invalid."),
     "lighthouse": ("Lighthouse", "Events of the Gnosis consensus client that feeds the node new blocks."),
     "txfeed": ("Txfeed", "Events of the feed that passes pending transactions to the node."),
-    "proving": ("Proving and settlement", "Events of the range prover: ranges cut, proofs requested and returned by ZisK and Airbender, settlement transactions on Sepolia."),
+    "proving": ("Proving", "Events of the range prover: ranges cut, proofs requested and returned by ZisK and Airbender, settlement transactions on Sepolia."),
 }
 LOG_ALIASES = {"loop": "proving"}  # old log source key
 
