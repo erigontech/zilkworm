@@ -97,8 +97,12 @@ jobs:
 
       - name: Run
         working-directory: build-rollup
-        # The driver, prove server and guest suites need the Chiado samples (not in the repo): built, run locally.
-        run: rollup/backend/rollup_backend.tests
+        # The cases that need the Chiado samples (not in the repo) or the circom witness generator skip here.
+        run: |
+          rollup/backend/rollup_backend.tests
+          rollup/driver/rollup_driver.tests
+          rollup/prover_service/rollup_prove_server.tests
+          rollup/guest/rollup_guest.tests
 
   contracts:
     name: Contracts (forge test)
