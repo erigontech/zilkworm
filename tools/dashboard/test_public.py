@@ -21,6 +21,7 @@ LOG_LINES = [
     "Dec 10 16:48:27.000 ERROR open /root/run/secret.json: no such file, see ~/x/y and ./run/z",
     "Dec 10 16:48:28.000 INFO enr:-IS4QHCYrYZbAKWCBRlAy5zzaDZXJBGkcnh4MHcBFZntXNFrdvJjX04jRzjzCBOonrkTfj499SZuOh8R33Ls8RRcy5wBgmlkgnY0 tunnel https://words-here.trycloudflare.com box at x.tail1234.ts.net",
     "Dec 10 16:48:29.000 INFO settled 49,719,741-750 block 0xabc123def tx 0x2fffe94caaedfd864847bbd9db2fc07add10737b https://sepolia.etherscan.io/tx/0x1",
+    'Dec 10 16:48:29.500 INFO flat cache: {"block":49719810,"acc":{"hit":12,"miss":3}} from lighthouse::sync::manager at 12:48:25 :: done',
     "Dec 10 16:48:30.000 ERROR x /home/ y",  # still private after redaction: dropped
 ]
 TABS = ("node", "lighthouse", "txfeed", "proving")
@@ -172,7 +173,7 @@ class Public(unittest.TestCase):
             text = " ".join(i["msg"] for i in got)
             self.assertEqual(len(got), len(LOG_LINES) - 1, t)  # the line still private after redaction is dropped
             for keep in ("49,719,741-750", "0xabc123def", "0x2fffe94caaedfd864847bbd9db2fc07add10737b", "https://sepolia.etherscan.io/tx/0x1",
-                         "context deadline exceeded", "Peer dropped"):
+                         "context deadline exceeded", "Peer dropped", '{"block":49719810,"acc":{"hit":12,"miss":3}}', "lighthouse::sync::manager at 12:48:25 :: done"):
                 self.assertIn(keep, text, t)
             self.assertTrue(any(i["t"].endswith(":48:25") for i in got), t)  # times stay
             self.assertGreaterEqual(text.count("[redacted]"), 12, t)
