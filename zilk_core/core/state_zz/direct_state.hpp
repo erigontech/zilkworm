@@ -155,6 +155,7 @@ struct ProbeJournal {
         bool code_from_db{false};       //!< the database answered the code: recorded on commit
         evmc::bytes32 code_hash{};
         ByteView code_bytes{};          //!< valid for the block (the backend keeps it alive)
+        std::shared_ptr<const Bytes> code_held{};  //!< --loop-code-ref: the shared body behind code_bytes (null: copied at commit)
     };
     //! One slot: `from_db` says the database answered it (a first touch would
     //! have recorded it); else the overlays or the record hold it, or the
@@ -303,13 +304,16 @@ class DirectState : public BlockState {
     // doubling instead of one per entry, the buffers kept across blocks. Off: the containers above and
     // db_probed_/db_resident_.
     bool rebase_acct_{false};
+    // --loop-code-ref: keep a first-touched code body by reference (the backend's shared body) in this state and the
+    // recorder; commit and the code path copy only a backend that hands none out.
+    bool code_ref_{false};
     mutable ProbeStore flat_slots_;
     mutable ProbeAddrSet flat_probed_;
     mutable ProbeAddrSet flat_resident_;
 
-    // Owns code for the block: a mdbx view dies with its transaction, and
-    // evmone expects the bytes to outlive the call.
-    mutable FlatHashMap<evmc::bytes32, Bytes> host_code_cache_;
+    // The block's DB-served code, held: the backend's shared body with --loop-code-ref, else this state's copy. A shared
+    // body is immutable and content-addressed, so keeping it is keeping the same bytes.
+    mutable FlatHashMap<evmc::bytes32, std::shared_ptr<const Bytes>> host_code_cache_;
 
     //! The probe state, by --rebase-acct's arm. One representation is live per block.
     bool probed_insert_(const evmc::address& a) const noexcept {
@@ -736,6 +740,11 @@ class DirectState : public BlockState {
     //! --rebase-acct: the block's probes go to the flat stores (probe_slots.hpp) instead of the nested
     //! containers. Set it before the block's first read; the two forms hold identical values.
     void set_rebase_acct(bool on) noexcept { rebase_acct_ = on; }
+
+    //! --loop-code-ref: a first-touched code body is kept by reference (the backend's shared body) in the state and the
+    //! recorder; only a backend that hands none out is copied. Set before the block's first read.
+    void set_code_ref(bool on) noexcept { code_ref_ = on; }
+    bool code_ref() const noexcept { return code_ref_; }
     bool rebase_acct() const noexcept { return rebase_acct_; }
 
     //! Clear every per-block overlay, keeping capacity. Anything added to the
@@ -1206,15 +1215,21 @@ DirectState::read_code(const Account& pa) const noexcept {
     if (db_ != nullptr && pa.code_store_len == 0) {
         const auto& ch = *reinterpret_cast<const evmc::bytes32*>(pa.code_hash);
         if (const auto it = host_code_cache_.find(ch); it != host_code_cache_.end()) {
-            return ByteView{it->second.data(), it->second.size()};
+            return ByteView{it->second->data(), it->second->size()};
         }
-        const ByteView code = db_->get_code(ch);
+        std::shared_ptr<const Bytes> held;
+        const ByteView code = db_->get_code(ch, code_ref_ ? &held : nullptr);
         if (!code.empty()) {
+            if (held != nullptr) {  // --loop-code-ref: the backend's body, the recorder's and this state's by reference
+                if (recorder_ != nullptr) recorder_->note_code_owned(ch, held);
+                auto [ins, _] = host_code_cache_.try_emplace(ch, std::move(held));
+                return ByteView{ins->second->data(), ins->second->size()};
+            }
             if (recorder_ != nullptr) recorder_->note_code(ch, code);
             // Interned: the mdbx view dies with its transaction, and evmone
             // expects the bytes to outlive the call.
-            auto [ins, _] = host_code_cache_.emplace(ch, Bytes{code.data(), code.size()});
-            return ByteView{ins->second.data(), ins->second.size()};
+            auto [ins, _] = host_code_cache_.try_emplace(ch, std::make_shared<const Bytes>(code.data(), code.size()));
+            return ByteView{ins->second->data(), ins->second->size()};
         }
         // An account whose code_hash is non-empty but whose bytecode is
         // absent means the DB lost it. Empty code here would silently

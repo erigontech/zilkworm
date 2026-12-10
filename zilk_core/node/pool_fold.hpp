@@ -71,7 +71,8 @@ class PoolFoldBackend final : public ::zilkworm::HostBackend {
     bool get_storage(const evmc::address& a, const evmc::bytes32& k, evmc::bytes32& out) const noexcept override {
         return be_.get_storage(a, k, out);
     }
-    ByteView get_code(const evmc::bytes32& h) const noexcept override { return be_.get_code(h); }
+    ByteView get_code(const evmc::bytes32& h,
+                               std::shared_ptr<const Bytes>* held = nullptr) const noexcept override { return be_.get_code(h, held); }
     std::optional<ByteView> get_node(const evmc::bytes32& h) const noexcept override { return be_.get_node(h); }
     std::optional<std::pair<evmc::bytes32, ByteView>>
     get_node_at(const evmc::bytes32& owner, std::span<const uint8_t> path) const noexcept override {

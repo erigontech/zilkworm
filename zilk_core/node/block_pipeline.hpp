@@ -637,6 +637,9 @@ class BlockPipeline {
         //! --rebase-acct: the account path's DB-answered probes sit in the flat stores (probe_slots.hpp) instead
         //! of the nested per-address containers; random: per block, by the number, and the VALID line says which.
         bool rebase_acct{false}, rebase_acct_random{false};
+        //! --loop-code-ref: a first-touched code body is kept by reference (the backend's shared body) in the state and
+        //! the recorder instead of copied twice, and the recorder's slot note resolves the account once per run.
+        bool loop_code_ref{false};
         //! --p4-certain: the front pass hands the certain keys of the transactions the pool did not pre-execute
         //! -- senders, `to`s and their code, access lists, EIP-7702 targets -- to a small pool of readers that
         //! runs beside execution, ahead of the workers (certain_prefetch.hpp). Random: per block, VALID line

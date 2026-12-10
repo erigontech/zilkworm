@@ -119,7 +119,8 @@ std::vector<uint8_t> build_flat_bundle(
     return out;
 }
 
-void sort_by_hash(std::vector<std::pair<evmc::bytes32, Bytes>>& v) {
+template <typename Entry>
+void sort_by_hash(std::vector<Entry>& v) {  // by .first (a hash): codes and nodes
     std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) {
         return std::memcmp(a.first.bytes, b.first.bytes, 32) < 0;
     });
@@ -161,8 +162,8 @@ Result<Bytes> assemble_mfbd(BundleInputs&& in) {
     if (!in.codes.empty()) {
         ::zilkworm::MphfBuilder<32> cb{::zilkworm::kMphfCodeStoreMagic, ::zilkworm::kMphfMapVersion};
         for (const auto& [h, code] : in.codes) {
-            if (code.empty()) continue;  // the guest never looks up empty code
-            cb.add_ref(::zilkworm::hash_key8(h), ByteView{h.bytes, 32}, ByteView{code});
+            if (code == nullptr || code->empty()) continue;  // the guest never looks up empty code
+            cb.add_ref(::zilkworm::hash_key8(h), ByteView{h.bytes, 32}, ByteView{*code});
         }
         code_blob = std::move(cb).finalize();
         if (code_blob.empty()) return std::unexpected(Error::kWitnessIncomplete);
@@ -176,7 +177,7 @@ Result<Bytes> assemble_mfbd(BundleInputs&& in) {
                 return std::memcmp(p.first.bytes, k.bytes, 32) < 0;
             });
         if (it == in.codes.end() || it->first != ch) continue;
-        a.account.code_store_len = static_cast<uint32_t>(it->second.size());
+        a.account.code_store_len = static_cast<uint32_t>(it->second->size());
     }
 
     std::vector<::zilkworm::BlockHashEntry> block_hashes;
@@ -880,7 +881,7 @@ TEST_CASE("the code-identity check refuses a code entry whose bytes do not hash 
         BundleInputs in = make_inputs(777);
         REQUIRE_FALSE(in.codes.empty());
         in.codes.resize(1);  // one pair, so the report names it unambiguously
-        in.codes[0].second = silkworm::Bytes(64, 0xAB);  // any body that is not this key's
+        in.codes[0].second = std::make_shared<const silkworm::Bytes>(64, 0xAB);  // any body that is not this key's
         const auto got = assemble_mfbd(std::move(in));
         REQUIRE(got.error() == Error::kWitnessCodeMismatch);
         const auto m = last_code_mismatch();
@@ -975,8 +976,8 @@ TEST_CASE("the code-identity check costs under half a millisecond beside the nod
         const auto t0 = std::chrono::steady_clock::now();
         for (const auto& [h, code] : rec_a.codes()) {
             ++n_codes;
-            code_bytes += code.size();
-            const auto got = silkworm::keccak256(ByteView{code.data(), code.size()});
+            code_bytes += code->size();
+            const auto got = silkworm::keccak256(ByteView{*code});
             (void)got;
         }
         const auto t1 = std::chrono::steady_clock::now();
@@ -1033,6 +1034,58 @@ TEST_CASE("assemble_from_recorder refuses what the previous assembler refused, w
             else c.chain.ancestors.front().number += 5;  // a parent that is not the block's
         });
     }
+}
+
+TEST_CASE("WitnessRecorder: a shared code body is kept as note_code keeps a copy, and a run of slots notes what the set does",
+          "[node][witness][recorder]") {
+    // --loop-code-ref: note_code_owned keeps the backend's body itself (no copy, the same bytes); note_storage_run_begin /
+    // note_storage_run are note_storage for a run of one account whose keys the caller's probed mark already deduplicated.
+    Gen g{1717};
+    WitnessRecorder copied, owned;
+    std::vector<std::pair<evmc::bytes32, std::shared_ptr<const Bytes>>> codes;
+    for (size_t i = 0; i < 64; ++i) {
+        const evmc::bytes32 h = g.hash();
+        const Bytes body = g.bytes(g.below(600));
+        auto shared_body = std::make_shared<const Bytes>(body);
+        copied.note_code(h, ByteView{body.data(), body.size()});
+        owned.note_code_owned(h, shared_body);
+        codes.emplace_back(h, shared_body);
+    }
+    for (size_t i = 0; i < 16; ++i) {  // repeats: first write wins by either
+        const auto& [h, kept] = codes[g.below(codes.size())];
+        const Bytes body = g.bytes(1 + g.below(80));
+        copied.note_code(h, ByteView{body.data(), body.size()});
+        owned.note_code_owned(h, std::make_shared<const Bytes>(body));
+        (void)kept;
+    }
+    CHECK(copied.read_set_generation() == owned.read_set_generation());
+    CHECK(owned.codes().size() == copied.codes().size());
+    bool same_bodies = true;
+    for (const auto& [h, body] : owned.codes()) {
+        const auto it = copied.codes().find(h);
+        if (it == copied.codes().end() || it->second->size() != body->size() ||
+            std::memcmp(it->second->data(), body->data(), body->size()) != 0) {
+            same_bodies = false;
+        }
+    }
+    CHECK(same_bodies);
+    for (const auto& [h, body] : codes) {  // the recorder holds the backend's very objects, never a copy
+        const auto it = owned.codes().find(h);
+        REQUIRE(it != owned.codes().end());
+        CHECK(it->second == body);
+    }
+
+    const evmc::address a = g.address();
+    std::vector<std::pair<evmc::bytes32, evmc::bytes32>> slots;
+    for (size_t i = 0; i < 40; ++i) slots.emplace_back(g.hash(), g.hash());
+    for (const auto& [k, v] : slots) copied.note_storage(a, k, v);
+    owned.note_storage_run_begin(a);
+    for (const auto& [k, v] : slots) owned.note_storage_run(a, k, v);
+    CHECK(owned.read_set_generation() == copied.read_set_generation());
+    CHECK(owned.accounts().size() == copied.accounts().size());
+    CHECK(owned.accounts().at(a).slots == copied.accounts().at(a).slots);
+    CHECK(owned.accounts().at(a).slot_keys.empty());  // the run path keeps no set: the caller's probe already deduplicated
+    CHECK(copied.accounts().at(a).slot_keys.size() == slots.size());
 }
 
 TEST_CASE("WitnessRecorder::adopt_node keeps a node as note_node does, first write winning", "[node][witness][recorder]") {

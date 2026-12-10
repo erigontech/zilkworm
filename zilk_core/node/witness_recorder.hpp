@@ -58,8 +58,29 @@ class WitnessRecorder final : public ::zilkworm::WitnessSink {
         auto [it, inserted] = codes_.try_emplace(code_hash);
         if (!inserted) return;
         ++read_set_generation_;
-        it->second.assign(code.data(), code.size());
+        it->second = std::make_shared<const Bytes>(code.data(), code.size());
         code_bytes_ += code.size();
+    }
+
+    //! note_code for a body the caller holds shared (--loop-code-ref): kept as it is, no copy.
+    void note_code_owned(const evmc::bytes32& code_hash, const std::shared_ptr<const Bytes>& code) noexcept override {
+        auto [it, inserted] = codes_.try_emplace(code_hash);
+        if (!inserted) return;
+        ++read_set_generation_;
+        it->second = code;
+        code_bytes_ += code->size();
+    }
+
+    //! The run's record, resolved once: the caller's probed mark already deduplicated the run's keys, so no set is
+    //! consulted. `run_rec_` is used only between a begin and its run's calls (an insert rehashes accounts_).
+    void note_storage_run_begin(const evmc::address& a) noexcept override {
+        run_rec_ = &accounts_.try_emplace(a).first->second;
+    }
+
+    void note_storage_run(const evmc::address&, const evmc::bytes32& key,
+                           const evmc::bytes32& pre_value) noexcept override {
+        ++read_set_generation_;
+        run_rec_->slots.emplace_back(key, pre_value);
     }
 
     void note_node(const evmc::bytes32& hash, ByteView rlp) noexcept override {
@@ -92,13 +113,13 @@ class WitnessRecorder final : public ::zilkworm::WitnessSink {
 
     // ---- consumption ------------------------------------------------------
     const FlatHashMap<evmc::address, AccRec>& accounts() const noexcept { return accounts_; }
-    const FlatHashMap<evmc::bytes32, Bytes>& codes() const noexcept { return codes_; }
+    const FlatHashMap<evmc::bytes32, std::shared_ptr<const Bytes>>& codes() const noexcept { return codes_; }
     const FlatHashMap<evmc::bytes32, Bytes>& nodes() const noexcept { return nodes_; }
     //! Two different payloads were served under one hash: at least one is not the node, whatever the first one hashes to.
     bool node_conflict() const noexcept { return node_conflict_; }
     //! Move the recorded bytes out (the recorder is reset before the next
     //! block anyway); saves copying ~8 MB per mainnet block into the witness.
-    FlatHashMap<evmc::bytes32, Bytes> take_codes() noexcept { return std::move(codes_); }
+    FlatHashMap<evmc::bytes32, std::shared_ptr<const Bytes>> take_codes() noexcept { return std::move(codes_); }
     FlatHashMap<evmc::bytes32, Bytes> take_nodes() noexcept { return std::move(nodes_); }
 
     //! Pre-block account, for the undo journal. nullopt when it did not exist.
@@ -132,6 +153,7 @@ class WitnessRecorder final : public ::zilkworm::WitnessSink {
     void reset() noexcept {
         accounts_.clear();
         codes_.clear();
+        run_rec_ = nullptr;
         nodes_.clear();
         node_bytes_ = 0;
         code_bytes_ = 0;
@@ -145,7 +167,8 @@ class WitnessRecorder final : public ::zilkworm::WitnessSink {
     }
 
     FlatHashMap<evmc::address, AccRec> accounts_;
-    FlatHashMap<evmc::bytes32, Bytes> codes_;
+    FlatHashMap<evmc::bytes32, std::shared_ptr<const Bytes>> codes_;  // the backend's shared bodies (or note_code's copies)
+    AccRec* run_rec_{nullptr};  //!< note_storage_run's record, valid between its begin and the run's last call
     FlatHashMap<evmc::bytes32, Bytes> nodes_;
     size_t node_bytes_{0};
     size_t code_bytes_{0};

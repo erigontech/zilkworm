@@ -291,7 +291,8 @@ class MemBackend final : public zilkworm::HostBackend {
         out = s->second;
         return true;
     }
-    ByteView get_code(const bytes32& hash) const noexcept override {
+    ByteView get_code(const bytes32& hash,
+                      std::shared_ptr<const Bytes>* /*held*/ = nullptr) const noexcept override {
         const auto it = codes_.find(hash);
         return it == codes_.end() ? ByteView{} : ByteView{it->second->data(), it->second->size()};
     }
@@ -318,7 +319,8 @@ class CountingBackend final : public zilkworm::HostBackend {
         count(BackendReads::kSlot);
         return inner_.get_storage(a, key, out);
     }
-    ByteView get_code(const bytes32& hash) const noexcept override {
+    ByteView get_code(const bytes32& hash,
+                      std::shared_ptr<const Bytes>* /*held*/ = nullptr) const noexcept override {
         count(BackendReads::kCode);
         return inner_.get_code(hash);
     }
@@ -348,7 +350,8 @@ class HidingBackend final : public zilkworm::HostBackend {
     bool get_storage(const address& a, const bytes32& key, bytes32& out) const noexcept override {
         return inner_.get_storage(a, key, out);
     }
-    ByteView get_code(const bytes32& hash) const noexcept override {
+    ByteView get_code(const bytes32& hash,
+                      std::shared_ptr<const Bytes>* /*held*/ = nullptr) const noexcept override {
         return hidden_.contains(hash) ? ByteView{} : inner_.get_code(hash);
     }
     std::optional<ByteView> get_node(const bytes32& hash) const noexcept override { return inner_.get_node(hash); }
@@ -4482,7 +4485,8 @@ class SlowBackend final : public zilkworm::HostBackend {
         spin();
         return inner_.get_storage(a, key, out);
     }
-    ByteView get_code(const bytes32& hash) const noexcept override {
+    ByteView get_code(const bytes32& hash,
+                      std::shared_ptr<const Bytes>* /*held*/ = nullptr) const noexcept override {
         spin();
         return inner_.get_code(hash);
     }
@@ -4743,7 +4747,10 @@ class PublishOnSlotRead final : public zilkworm::HostBackend {
         if (a == addr_of(12)) (void)t_.publish(i_);
         return inner_.get_storage(a, key, out);
     }
-    ByteView get_code(const bytes32& hash) const noexcept override { return inner_.get_code(hash); }
+    ByteView get_code(const bytes32& hash,
+                      std::shared_ptr<const Bytes>* held = nullptr) const noexcept override {
+        return inner_.get_code(hash, held);
+    }
     std::optional<ByteView> get_node(const bytes32& hash) const noexcept override { return inner_.get_node(hash); }
 
   private:

@@ -302,7 +302,8 @@ class PlaceholderBackend final : public ::zilkworm::HostBackend {
         out = evmc::bytes32{};
         return false;
     }
-    ByteView get_code(const evmc::bytes32& code_hash) const noexcept override {
+    ByteView get_code(const evmc::bytes32& code_hash,
+                               std::shared_ptr<const Bytes>* /*held*/ = nullptr) const noexcept override {
         keys_.push_back({2, {}, code_hash, 0});
         const auto body = db_.get_code(txn_, code_hash);
         return body ? *body : ByteView{};
@@ -1871,6 +1872,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         const bool rebase_acct = cfg_.rebase_acct_random ? rebase_acct_arm(block.header.number) : cfg_.rebase_acct;
         if (cfg_.rebase_acct || cfg_.rebase_acct_random) out.rebase_acct_arm = rebase_acct;
         state.set_rebase_acct(rebase_acct);
+        state.set_code_ref(cfg_.loop_code_ref);  // --loop-code-ref: the block's code bodies by reference
 
         // Ancestors, for BLOCKHASH and for check_root's prev-root lookup. The cache has them from the
         // previous block when its head is this block's parent (ancestor_cache.hpp); otherwise they

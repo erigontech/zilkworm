@@ -113,7 +113,8 @@ class MemBackend final : public HostBackend {
     bool get_storage(const evmc::address&, const evmc::bytes32&, evmc::bytes32&) const noexcept override {
         return false;
     }
-    ByteView get_code(const evmc::bytes32&) const noexcept override { return {}; }
+    ByteView get_code(const evmc::bytes32&,
+                               std::shared_ptr<const Bytes>* /*held*/ = nullptr) const noexcept override { return {}; }
     std::optional<ByteView> get_node(const evmc::bytes32& h) const noexcept override {
         const auto it = n_.by_hash.find(std::string{reinterpret_cast<const char*>(h.bytes), 32});
         if (it == n_.by_hash.end()) return std::nullopt;
@@ -140,7 +141,8 @@ class FaultyBackend final : public HostBackend {
     bool get_storage(const evmc::address& a, const evmc::bytes32& k, evmc::bytes32& o) const noexcept override {
         return inner_->get_storage(a, k, o);
     }
-    ByteView get_code(const evmc::bytes32& h) const noexcept override { return inner_->get_code(h); }
+    ByteView get_code(const evmc::bytes32& h,
+                               std::shared_ptr<const Bytes>* held = nullptr) const noexcept override { return inner_->get_code(h, held); }
     std::optional<ByteView> get_node(const evmc::bytes32& h) const noexcept override {
         if (mode_ == Mode::kMissing) return std::nullopt;
         return inner_->get_node(h);

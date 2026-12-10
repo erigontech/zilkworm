@@ -720,18 +720,21 @@ ByteView DirectState::peek_code(const evmc::address& addr) noexcept {
         const ProbeJournal::Acc& first = j.accs[it->second];
         acc.code_from_db = first.code_from_db;
         acc.code_bytes = first.code_bytes;
+        acc.code_held = first.code_held;
         return acc.code_bytes;
     }
     if (const auto it = host_code_cache_.find(ch); it != host_code_cache_.end()) {
         // Recorded when the cache was filled.
-        acc.code_bytes = ByteView{it->second.data(), it->second.size()};
+        acc.code_bytes = ByteView{it->second->data(), it->second->size()};
         return acc.code_bytes;
     }
     if (db_ == nullptr) return {};
-    const ByteView code = db_->get_code(ch);
+    std::shared_ptr<const Bytes> held;
+    const ByteView code = db_->get_code(ch, code_ref_ ? &held : nullptr);
     if (!code.empty()) {
         acc.code_from_db = true;
         acc.code_bytes = code;
+        acc.code_held = std::move(held);  // --loop-code-ref: commit keeps this instead of copying the view
         j.code_index.emplace(ch, static_cast<uint32_t>(&acc - j.accs.data()));
     }
     return code;
@@ -804,11 +807,18 @@ void DirectState::commit_probe_journal_nested_() noexcept {
     for (const auto& acc : j.accs) {
         if (!acc.code_from_db) continue;
         const PartTimer copy_timer{probe_meter_};
-        if (recorder_ != nullptr) recorder_->note_code(acc.code_hash, acc.code_bytes);
-        // Interned: the mdbx view dies with its transaction, and evmone
-        // expects the bytes to outlive the call.
-        auto [it, ins] = host_code_cache_.try_emplace(acc.code_hash);
-        if (ins) it->second.assign(acc.code_bytes.data(), acc.code_bytes.size());
+        if (acc.code_held != nullptr) {  // --loop-code-ref: the backend's shared body, kept by the recorder and the state
+            if (recorder_ != nullptr) recorder_->note_code_owned(acc.code_hash, acc.code_held);
+            host_code_cache_.try_emplace(acc.code_hash, acc.code_held);
+        } else {
+            if (recorder_ != nullptr) recorder_->note_code(acc.code_hash, acc.code_bytes);
+            // Interned: the mdbx view dies with its transaction, and evmone
+            // expects the bytes to outlive the call.
+            if (!host_code_cache_.contains(acc.code_hash)) {
+                host_code_cache_.emplace(acc.code_hash,
+                                          std::make_shared<const Bytes>(acc.code_bytes.data(), acc.code_bytes.size()));
+            }
+        }
         if (probe_meter_) {
             probe_code_copy_ns_ += copy_timer.ns();
             ++probe_code_copies_;
@@ -838,17 +848,29 @@ void DirectState::commit_probe_journal_flat_() noexcept {
     }
     uint32_t last_acc = UINT32_MAX;
     ProbeLeaf* acc_leaf = nullptr;
+    bool run_begun = false;
     for (const auto& s : j.slots) {
         if (!s.from_db) continue;
         const evmc::address& addr = j.accs[s.acc].addr;
         if (s.acc != last_acc) {  // one leaf lookup per run of slots of the same account (EVM read order)
             last_acc = s.acc;
             acc_leaf = &flat_slots_.leaf_for(addr);
+            run_begun = false;
         }
         if (!acc_leaf->probe(s.key, s.value)) continue;  // recorded on its first touch
         if (recorder_ != nullptr) {
             const PartTimer note_timer{probe_meter_};
-            recorder_->note_storage(addr, s.key, s.value);
+            if (code_ref_) {
+                // --loop-code-ref: the probed mark is the block's first-touch gate, so the recorder's set has nothing left
+                // to dedupe: its record is resolved once per run instead of once per slot.
+                if (!run_begun) {
+                    recorder_->note_storage_run_begin(addr);
+                    run_begun = true;
+                }
+                recorder_->note_storage_run(addr, s.key, s.value);
+            } else {
+                recorder_->note_storage(addr, s.key, s.value);
+            }
             if (probe_meter_) {
                 probe_slot_note_ns_ += note_timer.ns();
                 ++probe_slot_notes_;
@@ -860,11 +882,18 @@ void DirectState::commit_probe_journal_flat_() noexcept {
     for (const auto& acc : j.accs) {
         if (!acc.code_from_db) continue;
         const PartTimer copy_timer{probe_meter_};
-        if (recorder_ != nullptr) recorder_->note_code(acc.code_hash, acc.code_bytes);
-        // Interned: the mdbx view dies with its transaction, and evmone
-        // expects the bytes to outlive the call.
-        auto [it, ins] = host_code_cache_.try_emplace(acc.code_hash);
-        if (ins) it->second.assign(acc.code_bytes.data(), acc.code_bytes.size());
+        if (acc.code_held != nullptr) {  // --loop-code-ref: the backend's shared body, kept by the recorder and the state
+            if (recorder_ != nullptr) recorder_->note_code_owned(acc.code_hash, acc.code_held);
+            host_code_cache_.try_emplace(acc.code_hash, acc.code_held);
+        } else {
+            if (recorder_ != nullptr) recorder_->note_code(acc.code_hash, acc.code_bytes);
+            // Interned: the mdbx view dies with its transaction, and evmone
+            // expects the bytes to outlive the call.
+            if (!host_code_cache_.contains(acc.code_hash)) {
+                host_code_cache_.emplace(acc.code_hash,
+                                          std::make_shared<const Bytes>(acc.code_bytes.data(), acc.code_bytes.size()));
+            }
+        }
         if (probe_meter_) {
             probe_code_copy_ns_ += copy_timer.ns();
             ++probe_code_copies_;
