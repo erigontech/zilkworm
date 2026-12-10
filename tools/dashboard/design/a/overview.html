@@ -1,0 +1,403 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Overview · zilkworm-node</title>
+<link rel="stylesheet" href="/design/a/style.css">
+<style>
+.pulse{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:8px 40px;margin-top:22px;position:relative}
+.big .hv{font:600 64px/1 var(--display);letter-spacing:-.04em;color:var(--lime-text);text-shadow:0 0 42px color-mix(in srgb,var(--lime) 28%,transparent);white-space:nowrap}
+:root[data-theme="light"] .big .hv{text-shadow:none}
+.big .hv small{font:500 20px var(--sans);color:var(--ink2);margin-left:8px}
+.heads{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px 22px;align-content:end}
+.heads .hv{font-size:28px}
+.ticker .hv{color:var(--ink)}
+.ticker .hv.tick{animation:tick .6s ease-out}
+@keyframes tick{0%{color:var(--lime-text)}100%{color:var(--ink)}}
+svg.strip{display:block;width:100%;height:64px;margin-top:18px}
+.bt4{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:8px}
+.bt4 .k{font:600 11px var(--sans);letter-spacing:.07em;text-transform:uppercase;color:var(--ink3)}
+.bt4 .v{font:600 26px/1.15 var(--display);letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+.bt4 .v.dim{color:var(--ink2)}
+.multi .mt{display:flex;align-items:baseline;gap:10px;margin:16px 0 2px;font-size:13px;color:var(--ink3)}
+.multi .mt:first-child{margin-top:0}
+.multi .mt b{font:600 14px var(--display);color:var(--ink);display:inline-flex;align-items:center;gap:8px}
+.multi .mt b i{width:10px;height:10px;border-radius:3px}
+.multi .mt .now{margin-left:auto;font:600 13px var(--mono);color:var(--ink)}
+.rings{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;text-align:center}
+.rings .rw{position:relative;display:flex;justify-content:center}
+.rings .rv{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;font:600 19px var(--display);letter-spacing:-.02em}
+.rings .rv small{font:500 11px var(--sans);margin:0}
+.rings .rl{font:600 11.5px var(--sans);letter-spacing:.07em;text-transform:uppercase;color:var(--ink3);margin-top:6px}
+.rings .rf{font-size:12px;color:var(--ink2)}
+.sub2{font:600 11.5px var(--sans);letter-spacing:.08em;text-transform:uppercase;color:var(--ink3);margin:18px 0 8px;padding-top:14px;border-top:1px solid var(--border)}
+svg.cpu{display:block;width:100%;height:84px}
+.meter{height:8px;border-radius:999px;background:var(--grid);overflow:hidden;display:flex;gap:2px;margin-top:8px}
+.meter>div{height:100%;border-radius:999px}
+.mkey{display:flex;flex-wrap:wrap;gap:2px 14px;font-size:12.5px;color:var(--ink2);margin-top:6px}
+.mkey span{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.mkey span.wrap{white-space:normal}
+.mkey i{width:9px;height:9px;border-radius:3px}
+.mkey b{color:var(--ink);font-weight:600}
+.row{display:flex;align-items:baseline;gap:8px;font-size:13.5px}
+.row .m{margin-left:auto;color:var(--ink2)}
+.bars{display:grid;grid-template-columns:minmax(90px,max-content) minmax(0,1fr) auto;gap:9px 12px;align-items:center;font-size:13px}
+.bars .n{color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bars .bar{height:8px;border-radius:999px;background:linear-gradient(90deg,color-mix(in srgb,var(--air) 50%,transparent),var(--air));min-width:3px}
+.bars .v{font:600 13px var(--mono);text-align:right;white-space:nowrap}
+.bars .v small{font:400 11px var(--sans)}
+.kv{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px 16px}
+.kv .k{font:600 11px var(--sans);letter-spacing:.06em;text-transform:uppercase;color:var(--ink3)}
+.kv .v{font:600 20px/1.2 var(--display);font-variant-numeric:tabular-nums}
+.kv .v small{font:500 12px var(--sans)}
+.errline{font:12.5px/1.5 var(--mono);word-break:break-all;padding:7px 0;border-bottom:1px solid var(--border);color:var(--ink2)}
+.errline:last-child{border-bottom:0}
+.calm{display:flex;align-items:center;gap:10px;color:var(--ink2);font-size:14px;padding:6px 0}
+.calm svg{width:20px;height:20px}
+.hkv{display:flex;flex-wrap:wrap;gap:6px 22px;margin:14px 0 0;padding-top:12px;border-top:1px solid var(--border);font-size:13px}
+.hkv div{display:flex;align-items:baseline;gap:7px}
+.hkv dt{color:var(--ink3)}
+.hkv dd{margin:0;font:600 14px var(--mono)}
+.note2{display:flex;align-items:center;gap:6px;font-size:13px;margin-top:8px;color:var(--amber)}
+#perTable{max-height:560px;overflow:auto}
+#perTable table{width:100%;border-collapse:collapse;font:12.5px var(--mono)}
+#perTable th{position:sticky;top:0;background:var(--panel-solid);font:600 11px var(--sans);letter-spacing:.06em;text-transform:uppercase;color:var(--ink3);text-align:right;padding:6px 8px}
+#perTable td{text-align:right;padding:4px 8px;border-top:1px solid var(--border)}
+#perTable th:first-child,#perTable td:first-child{text-align:left}
+@media (max-width:1180px){ .pulse{grid-template-columns:minmax(0,1fr)} }
+@media (max-width:720px){ .big .hv{font-size:46px}.big .hv small{font-size:15px} .heads{grid-template-columns:repeat(2,minmax(0,1fr))} .heads .ticker{grid-column:1/-1} .heads .hv{font-size:23px}
+  .kv{grid-template-columns:repeat(2,minmax(0,1fr))} .bt4 .v{font-size:20px}
+  .bento.tiles .tile.wide{grid-column:1/-1}
+  .multi .mt{flex-wrap:wrap;gap:2px 8px}.multi .mt b{white-space:nowrap}.multi .mt #clipNote{flex-basis:100%;order:3} }
+</style>
+</head>
+<body>
+<header class="top" id="top" data-page="overview"></header><script src="/design/a/app.js"></script>
+<main>
+  <section class="panel hero" aria-labelledby="pgH">
+    <div class="herotop">
+      <h1 id="pgH">Overview</h1>
+      <span class="pill" id="status" role="status"><span class="pd"></span><span class="t">Loading</span></span>
+      <span class="grow"></span>
+      <div class="segc" id="win" role="group" aria-label="Number of blocks to show"></div>
+    </div>
+    <div class="pulse">
+      <div class="hfig big" title="Gas the node executed per second of block execution; this is the node's speed, not proving speed">
+        <div class="hl">Throughput</div><div class="hv" id="heroV">–</div>
+        <div class="hf"><span>node execution, not proving</span> · <span id="heroS"></span></div>
+      </div>
+      <div class="heads">
+        <div class="hfig ticker"><div class="hl">Last block processed</div><div class="hv" id="headV">–</div><div class="hf"><span id="lastV"></span> <span id="lastS"></span></div></div>
+        <div class="hfig" title="Highest block covered by a range proof from both ZisK and Airbender"><div class="hl">Proved through</div><div class="hv" id="kProved">–</div><div class="hf" id="kProvedF">loading</div></div>
+        <div class="hfig" title="Highest block whose range is settled 2 of 2 on the settlement chain"><div class="hl">Settled through</div><div class="hv" id="kSettled" style="color:var(--lime-text)">–</div><div class="hf" id="kSettledF">loading</div></div>
+      </div>
+    </div>
+    <svg class="strip" id="strip" aria-hidden="true"></svg>
+  </section>
+
+  <section class="bento tiles">
+    <div class="panel tile sp6 wide"><div class="tl">Block time, ms</div>
+      <div class="bt4"><div><div class="k">mean</div><div class="v" id="btMean">–</div></div>
+        <div><div class="k" title="p50, nearest rank: value number ceil(p/100 * n) of the n sorted values">p50</div><div class="v" id="btP50">–</div></div>
+        <div><div class="k" title="p95, nearest rank: value number ceil(p/100 * n) of the n sorted values">p95</div><div class="v" id="btP95">–</div></div>
+        <div><div class="k" title="p99, nearest rank: value number ceil(p/100 * n) of the n sorted values">p99</div><div class="v dim" id="btP99">–</div></div></div><svg class="sp" id="spPay" aria-hidden="true"></svg></div>
+    <div class="panel tile sp3"><div class="tl">Gas per block, mean</div><div class="tv" id="miniGas">–</div><div class="tf">steady blocks</div><svg class="sp" id="spGas" aria-hidden="true"></svg></div>
+    <div class="panel tile sp3"><div class="tl">Txs per block, mean</div><div class="tv" id="miniTxs">–</div><div class="tf">live blocks</div><svg class="sp" id="spTxs" aria-hidden="true"></svg></div>
+  </section>
+
+  <section class="bento">
+    <div class="panel sp8 r2">
+      <div class="ph"><h2>Recent blocks</h2><span class="sub" id="perSub"></span>
+        <span class="tools"><span class="legend"><span><i class="box" style="background:var(--grid);box-shadow:inset 0 0 0 1px var(--border2)"></i>catching up</span></span><button class="ghost" id="tableToggle" type="button" aria-pressed="false">Table</button></span></div>
+      <div id="charts" class="multi" tabindex="0" aria-label="Recent block charts; use the arrow keys to move between blocks">
+        <div class="mt"><b><i style="background:var(--lime)"></i>Block processing time</b>ms <span id="clipNote"></span><span class="now" id="nPay"></span></div><svg class="chart" id="cPay"></svg>
+        <div class="mt"><b><i style="background:var(--air)"></i>Throughput</b>Mgas/s, 20-block rolling<span class="now" id="nMgas"></span></div><svg class="chart" id="cMgas"></svg>
+        <div class="mt"><b><i style="background:var(--violet)"></i>Page-cache faults</b>major faults per block<span class="now" id="nFlt"></span></div><svg class="chart" id="cFlt"></svg>
+        <div class="mt"><b><i style="background:var(--zisk)"></i>Disk reads</b>MiB per block <span id="rdNote"></span><span class="now" id="nRd"></span></div><svg class="chart" id="cRd"></svg>
+      </div>
+      <div id="perTable" class="hidden"></div>
+    </div>
+    <div class="panel sp4"><div class="ph"><h2>System</h2><span class="sub" id="sysSub"></span></div><div id="svc"></div></div>
+    <div class="panel sp4"><div class="ph"><h2>Processing stages</h2><span class="sub">average ms per block, steady blocks</span></div><div class="bars" id="phases"></div></div>
+  </section>
+
+  <section class="bento">
+    <div class="panel sp6"><div class="ph"><h2>Txfeed</h2><span class="sub" id="txfSub"></span></div><div id="txf"></div></div>
+    <div class="panel sp6"><div class="ph"><h2>Recent errors</h2><span class="sub">last 30 min</span><span class="tools"><a class="ghost" href="/#logs">Open logs</a></span></div>
+      <div id="errList"></div>
+      <dl class="hkv" aria-label="Node log counts">
+        <div title="Blocks the node reported VALID since the dashboard started reading its log (up to its last 32 MiB)"><dt>Valid</dt><dd id="hValid">–</dd></div>
+        <div title="Blocks the node reported INVALID, counted over the same log"><dt>Invalid</dt><dd id="hInv">–</dd></div>
+        <div title="Node log lines from the last 30 min that show an INVALID payload, a root mismatch or a crash"><dt>Errors</dt><dd id="hErr">–</dd></div>
+        <div id="hUpItem" title="Age of the node process"><dt>Uptime</dt><dd id="hUp">–</dd></div>
+      </dl></div>
+  </section>
+</main>
+
+<script>
+"use strict";
+const {$, h, s, clear, int, fmt, css, store, nearest:q} = UI;
+function dur(sec){ if (sec == null) return "–"; const d = Math.floor(sec/86400), hh = Math.floor(sec%86400/3600), m = Math.floor(sec%3600/60);
+  return d ? `${d}d ${hh}h` : hh ? `${hh}h ${m}m` : `${m}m ${Math.floor(sec%60)}s`; }
+function bulkMax(vs, m){ const p95 = q(vs, 95), p50 = q(vs, 50); if (p95 == null || !(p95 > 0)) return m*1.08 || 1; return m > p95*3 ? Math.max(p95*2.5, p50*4) : m*1.08; }
+const tickFmt = v => v >= 10000 ? (v/1000).toLocaleString("en-US") + "K" : v.toLocaleString("en-US");
+let S = null, N = +(store.get("zdash.n") || 300), hoverBlock = null, lastOk = 0, lastErr = "", tableView = false, lastHead = null;
+if (![100, 300, 600].includes(N)) N = 300;
+
+function paintSeg(){ UI.seg($("win"), [[100, "100 blocks"], [300, "300"], [600, "600"]], N, v => { N = v; store.set("zdash.n", String(N)); paintSeg(); tick(); }); }
+$("tableToggle").onclick = () => { tableView = !tableView; $("tableToggle").setAttribute("aria-pressed", String(tableView));
+  $("tableToggle").textContent = tableView ? "Chart" : "Table"; $("charts").classList.toggle("hidden", tableView); $("perTable").classList.toggle("hidden", !tableView); if (S) render(); };
+
+function rows(){
+  const ROLL = 20, win = []; let g = 0, t = 0;
+  return (S.series || []).slice(-N).map(p => {
+    const r = {block:p[0], pay:p[1], lag:p[2]/1000, gas:p[3], txs:p[4], follow:p[2] < 12000 && !p[5], warm:!!p[5], roll:null, flt:p[6] ?? null, rd:p[7] ?? null};
+    if (r.follow){ win.push(r); g += r.gas; t += r.pay; if (win.length > ROLL){ const o = win.shift(); g -= o.gas; t -= o.pay; } }
+    if (win.length >= 5 && t > 0) r.roll = g / (t/1000);
+    return r;
+  });
+}
+// small multiples: one x scale by block, synced crosshair
+const PANELS = [];
+function panel(svg, data, opt){
+  clear(svg);
+  const w = svg.clientWidth || 600, H = opt.height, L = 54, R = 12, T = 8, B = opt.showX ? 24 : 6;
+  svg.setAttribute("viewBox", `0 0 ${w} ${H}`); svg.setAttribute("height", H);
+  const n = data.length, pw = w - L - R, ph = H - T - B, color = css(opt.color);
+  const x = i => L + (n > 1 ? pw * i/(n-1) : pw/2);
+  const {max, ticks} = UI.niceTicks(opt.max, opt.ticks || 3);
+  const y = v => T + ph - ph * Math.min(v, max)/max, step = pw/Math.max(1, n-1);
+  let run = null;
+  data.forEach((r, i) => {
+    if (!r.follow && run == null) run = i;
+    if ((r.follow || i === n-1) && run != null){ const end = r.follow ? i-1 : i;
+      s("rect", {x:x(run) - step/2, y:T, width:Math.max(2, x(end) - x(run) + step), height:ph, fill:css("--grid")}, svg); run = null; }
+  });
+  for (let i = 1; i < n; i++){ const gap = data[i].block - data[i-1].block - 1; if (gap <= 0) continue;
+    s("line", {x1:x(i)-step/2, x2:x(i)-step/2, y1:T, y2:T+ph, class:"ax0"}, svg);
+    if (opt.gapLabels){ const t = s("text", {x:x(i)-step/2 - 4, y:T+10, "text-anchor":"end", class:"axt"}, svg); t.textContent = `${int(gap)} blocks synced`; } }
+  for (const v of ticks){
+    s("line", {x1:L, x2:L+pw, y1:y(v), y2:y(v), class:v === 0 ? "ax0" : "grid"}, svg);
+    const t = s("text", {x:L-8, y:y(v)+4, "text-anchor":"end", class:"axt"}, svg); t.textContent = tickFmt(v);
+  }
+  for (const ref of opt.refs || []){
+    if (ref.v == null || ref.v > max) continue;
+    s("line", {x1:L, x2:L+pw, y1:y(ref.v), y2:y(ref.v), class:"ref"}, svg);
+    const t = s("text", {x:L+pw-4, y:y(ref.v)-5, "text-anchor":"end", class:"reft"}, svg); t.textContent = ref.label;
+  }
+  const val = opt.value; let d = "", area = "", seg = [];
+  const flush = () => { if (seg.length > 1) area += "M" + x(seg[0]) + " " + y(0) + seg.map(i => "L" + x(i).toFixed(1) + " " + y(val(data[i])).toFixed(1)).join("") + "L" + x(seg[seg.length-1]) + " " + y(0) + "Z"; seg = []; };
+  data.forEach((r, i) => { const v = val(r); if (v == null){ flush(); return; } d += (seg.length ? "L" : "M") + x(i).toFixed(1) + " " + y(v).toFixed(1); seg.push(i); });
+  flush();
+  if (area) s("path", {d:area, fill:UI.gradient(svg, color, .32, 0)}, svg);
+  s("path", {d, fill:"none", stroke:color, "stroke-width":1.8, "stroke-linejoin":"round", "stroke-linecap":"round"}, svg);
+  if (opt.clipEl) opt.clipEl.textContent = data.some(r => val(r) != null && val(r) > max) ? `· peaks above ${tickFmt(max)} are cut off (hover for the value)` : "";
+  for (let i = n-1; i >= 0; i--){ const v = val(data[i]); if (v == null) continue;
+    s("circle", {cx:x(i), cy:y(v), r:4, fill:color, class:"enddot"}, svg); if (opt.nowEl) opt.nowEl.textContent = opt.endFmt(v); break; }
+  if (opt.showX && n > 1){
+    const k = Math.max(2, Math.min(5, n, Math.floor(pw/120) + 1));
+    for (let j = 0; j < k; j++){ const i = Math.round((n-1) * j/(k-1)); const t = s("text", {x:x(i), y:H-6, "text-anchor":j === 0 ? "start" : j === k-1 ? "end" : "middle", class:"axt"}, svg); t.textContent = int(data[i].block); }
+  }
+  const g = s("g", {visibility:"hidden"}, svg), line = s("line", {y1:T, y2:T+ph, class:"xh"}, g), dot = s("circle", {r:4.5, fill:color, class:"enddot"}, g);
+  const hit = s("rect", {x:L, y:0, width:pw, height:H, fill:"transparent"}, svg);
+  hit.addEventListener("pointermove", e => { const r = svg.getBoundingClientRect(); const i = Math.round(((e.clientX - r.left) * w / r.width - L)/pw * (n-1)); setHover(Math.max(0, Math.min(n-1, i)), e); });
+  hit.addEventListener("pointerleave", () => setHover(null));
+  PANELS.push({svg, show(i){ if (i == null){ g.setAttribute("visibility", "hidden"); return; } const v = val(data[i]);
+    line.setAttribute("x1", x(i)); line.setAttribute("x2", x(i));
+    if (v == null) dot.setAttribute("visibility", "hidden"); else { dot.setAttribute("visibility", "visible"); dot.setAttribute("cx", x(i)); dot.setAttribute("cy", y(v)); }
+    g.setAttribute("visibility", "visible"); }, x, w});
+}
+let DATA = [];
+function setHover(i, ev){
+  hoverBlock = i == null ? null : DATA[i].block;
+  for (const p of PANELS) p.show(i);
+  if (i == null){ UI.tipHide(); return; }
+  const r = DATA[i];
+  const tip = UI.tipRows(`Block ${int(r.block)}` + (r.follow ? "" : " · syncing"), [[fmt(r.pay) + " ms", "processing", css("--lime")], [r.roll == null ? "–" : fmt(r.roll, 0) + " Mgas/s", "throughput", css("--air")],
+    r.flt != null ? [int(r.flt), "page-cache faults", css("--violet")] : null, r.rd != null ? [fmt(r.rd, 1) + " MiB", "disk reads", css("--zisk")] : null, [fmt(r.lag) + " s", "delay"], [`${fmt(r.gas)} Mgas · ${r.txs} txs`, ""]].filter(Boolean));
+  let px, py;
+  if (ev){ px = ev.clientX; py = ev.clientY; } else { const p = PANELS[0], b = p.svg.getBoundingClientRect(); px = b.left + p.x(i) * b.width / p.w; py = b.top + 20; }
+  UI.tipAt(px, py, tip);
+}
+const pnl = $("charts");
+pnl.addEventListener("keydown", e => {
+  if (!DATA.length) return;
+  let i = hoverBlock == null ? DATA.length-1 : DATA.findIndex(r => r.block === hoverBlock);
+  if (e.key === "ArrowLeft") i = Math.max(0, i-1); else if (e.key === "ArrowRight") i = Math.min(DATA.length-1, i+1);
+  else if (e.key === "Home") i = 0; else if (e.key === "End") i = DATA.length-1; else if (e.key === "Escape"){ setHover(null); return; } else return;
+  e.preventDefault(); setHover(i);
+});
+pnl.addEventListener("blur", () => setHover(null));
+
+const STAGES = {exec:"Execution", reap:"Memory cleanup (after reply)", prewarm:"State prewarm", root:"State root", prefetch:"Prefetch", bal:"Access list",
+  front:"Pre-processing", parse:"Parse payload", decode:"Decode", sync:"Sync wait", note:"Bookkeeping", senders:"Sender recovery",
+  setup:"Setup", ancestors:"Ancestors", hdr:"Header checks", tail:"Finalize", witness:"Witness", probe:"Probe", teardown:"Teardown",
+  cache_merge:"Cache merge", writeset:"Write set", body_enc:"Body encoding", undo_proj:"Undo log", pool_note:"Tx pool", reap_inline:"Commit (inline)"};
+function setStatus(kind, text){ const p = $("status"); p.className = "pill " + kind; clear(p).append(h("span", {class:"pd"}), h("span", {class:"t"}, text)); }
+function renderChrome(){
+  const st = S.status || {}, node = S.node_container ? (st.containers || {})[S.node_container] : null, bad = S.bad || [];
+  const down = S.node_container && (!node || node.status !== "running"), stale = S.log_age_s != null && S.log_age_s > 300;
+  const kind = down ? "critical" : !S.last ? "idle" : stale || !S.following ? "warning" : "good";
+  setStatus(kind, down ? "Node " + (node ? node.status : "not found") : !S.last ? "No blocks yet" : stale ? "Log is quiet" : S.following ? "In sync" : "Syncing");
+  const stc = S.statuses || {};
+  $("hErr").textContent = int(bad.length); $("hValid").textContent = int(stc.VALID || 0); $("hInv").textContent = int(stc.INVALID || 0);
+  const upS = node && node.status === "running" ? (node.proc_up_s ?? (S.build ? Math.min(S.build.since_s, node.up_s) : node.up_s)) : null;
+  const upV = upS ?? (S.build ? S.build.since_s : null);
+  $("hUp").textContent = dur(upV); $("hUpItem").classList.toggle("hidden", upV == null);
+  const ver = S.version || (S.build ? `build ${S.build.tag}` : node && node.status === "running" ? node.image || "" : "");
+  $("version").textContent = ver; $("version").title = ver; $("network").textContent = S.network || "";
+}
+const mkey = items => h("div", {class:"mkey"}, ...items.map(([c, t, v]) => h("span", null, h("i", {style:`background:${c.startsWith("--") ? `var(${c})` : c}` + (c === "--grid" ? ";box-shadow:inset 0 0 0 1px var(--border2)" : "")}), t, v != null ? h("b", null, v) : null)));
+const sevOf = (p, warn, crit) => p >= crit ? "--red" : p >= warn ? "--amber" : "--air";
+const kvc = (k, v, unit, title) => h("div", {title:title || null}, h("div", {class:"k"}, k), h("div", {class:"v"}, v, unit ? h("small", null, unit) : null));
+const ringBox = (pct, color, value, unit, label, foot, title) => h("div", {title}, h("div", {class:"rw"}, UI.ring(pct, css(color), 92), h("div", {class:"rv"}, h("span", null, value, unit ? h("small", null, unit) : null))), h("div", {class:"rl"}, label), h("div", {class:"rf"}, foot || " "));
+
+function render(){
+  renderChrome();
+  const st = S.status || {}, bad = S.bad || [], wn = S.wn, data = rows(); DATA = data;
+  clear($("heroV")).append(wn && wn.mgas_s != null ? fmt(wn.mgas_s) : "–", h("small", null, "Mgas/s"));
+  const stl = (S.stalls || []).slice(-3).map(x => `${int(x[0])} +${int(x[1])} blocks (${Math.round(x[2] / 60)} min)`).join(", ");
+  $("heroS").textContent = (wn ? `average over the last ${wn.n} steady blocks` : "no steady blocks yet") + (S.warm_left ? ` · warming up: ${S.warm_left} blocks left, not counted` : "") + (stl ? ` · stalled at ${stl}` : "");
+  clear($("miniGas")).append(wn ? fmt(wn.mgas_blk) : "–", h("small", null, "Mgas"));
+  const live = data.filter(r => r.follow);
+  clear($("miniTxs")).append(live.length ? fmt(live.reduce((a, r) => a + r.txs, 0) / live.length, 0) : "–", h("small", null, "txs"));
+  UI.spark($("spGas"), live.slice(-60).map(r => r.gas), css("--air"));
+  UI.spark($("spTxs"), live.slice(-60).map(r => r.txs), css("--violet"), {bars:true, zero:true});
+  UI.spark($("spPay"), live.slice(-120).map(r => r.pay), css("--lime"), {bars:true, zero:true});
+  UI.spark($("strip"), data.map(r => r.roll), css("--lime"));
+  const L = S.last;
+  if (L){ const hv = $("headV"); hv.textContent = int(L.block);
+    if (lastHead != null && L.block !== lastHead && !UI.reduced()){ hv.classList.remove("tick"); void hv.offsetWidth; hv.classList.add("tick"); } lastHead = L.block;
+    $("lastV").textContent = `${fmt(L.pay)} ms`; $("lastS").textContent = `· ${fmt(L.lag/1000)} s delay · ${fmt(L.gas/1e6)} Mgas · ${L.txs} txs`; }
+  for (const [id, k] of [["btMean", "mean"], ["btP50", "p50"], ["btP95", "p95"], ["btP99", "p99"]]) $(id).textContent = wn ? fmt(wn[k]) : "–";
+
+  PANELS.length = 0;
+  $("perSub").textContent = `${data.length} blocks, by block number`;
+  if (!tableView){
+    const pays = data.filter(r => r.follow).map(r => r.pay), pmax = Math.max(...data.map(r => r.pay), 1);
+    panel($("cPay"), data, {height:210, color:"--lime", clipEl:$("clipNote"), gapLabels:true, max:bulkMax(pays, pmax), value:r => r.pay, nowEl:$("nPay"), endFmt:v => fmt(v) + " ms",
+      refs:wn ? [{v:wn.p50, label:`p50 ${fmt(wn.p50)}`}, {v:wn.p95, label:`p95 ${fmt(wn.p95)}`}] : []});
+    const rolls = data.map(r => r.roll).filter(v => v != null), r99 = q(rolls, 99) || 1, rmax = Math.max(1, ...rolls);
+    panel($("cMgas"), data, {height:150, color:"--air", max:rmax > r99*1.6 ? r99*1.25 : rmax*1.08, value:r => r.roll, nowEl:$("nMgas"), endFmt:v => fmt(v, 0) + " Mgas/s",
+      refs:wn && wn.mgas_s != null ? [{v:wn.mgas_s, label:`avg ${fmt(wn.mgas_s, 0)}`}] : []});
+    const sc = vs => { const p = q(vs, 99) || 1, m = Math.max(1, ...vs); return m > p*1.6 ? p*1.25 : m*1.08; };
+    const flts = data.map(r => r.flt).filter(v => v != null), rds = data.map(r => r.rd).filter(v => v != null);
+    panel($("cFlt"), data, {height:120, color:"--violet", max:sc(flts), value:r => r.flt, ticks:2, nowEl:$("nFlt"), endFmt:v => int(Math.round(v)), showX:!rds.length});
+    $("rdNote").textContent = rds.length ? "" : "· not logged by this build yet";
+    $("cRd").classList.toggle("hidden", !rds.length);
+    if (rds.length) panel($("cRd"), data, {height:140, color:"--zisk", max:sc(rds), value:r => r.rd, showX:true, ticks:2, nowEl:$("nRd"), endFmt:v => fmt(v, 1) + " MiB"});
+    if (hoverBlock != null){ const i = data.findIndex(r => r.block === hoverBlock); if (i >= 0) for (const p of PANELS) p.show(i); }
+  } else {
+    clear($("perTable")).append(h("table", null,
+      h("thead", null, h("tr", null, ["Block", "Time ms", "Throughput Mgas/s", "Mgas", "Txs", "Delay s"].map(c => h("th", null, c)))),
+      h("tbody", null, data.slice().reverse().map(r => h("tr", null, h("td", null, int(r.block)), h("td", null, fmt(r.pay)), h("td", null, r.roll == null ? "–" : fmt(r.roll, 0)),
+        h("td", null, fmt(r.gas)), h("td", null, String(r.txs)), h("td", null, fmt(r.lag)))))));
+  }
+
+  const ph = S.phases || [], top = ph.length ? ph[0][1] : 1;
+  clear($("phases")).append(...ph.flatMap(([k, v]) => [h("span", {class:"n", title:k}, STAGES[k] || k),
+    h("div", null, h("div", {class:"bar", style:`width:${Math.max(0.5, v/top*100)}%`})), h("span", {class:"v"}, fmt(v, 2), h("small", null, " ms"))]));
+  if (!ph.length) $("phases").append(h("span", {class:"n"}, "no steady blocks yet"));
+
+  // system: rings for CPU, memory, disk, then the detail
+  const out = [], disks = Object.entries(st.disk || {}), us = st.usage;
+  $("sysSub").textContent = us ? `${us.window_s} s average of ${us.sample_s || 2} s samples` : "";
+  const fs = new Map();
+  for (const [k, v] of disks){ const key = v.dev ?? k; if (!fs.has(key)) fs.set(key, []); fs.get(key).push([k, v]); }
+  const rings = [];
+  let memDetail = null, cpuDetail = null, cpuDraw = null;
+  if (us && us.node){
+    const nd = us.node, cores = us.cores || 1;
+    rings.push(ringBox(nd.cpu_pct / cores, "--lime", fmt(nd.cpu_pct, 0), "%", "Node CPU", `ring: share of ${cores} cores`, "100% = one core busy; the ring shows the share of all cores"));
+    const svg = s("svg", {class:"cpu", "aria-label":"Node CPU, last minutes"});
+    cpuDetail = [h("div", {class:"sub2"}, "CPU, last minutes"), svg, h("div", {class:"mkey"}, h("span", {class:"wrap"}, [`${us.cores} cores`, us.cpu_model, "100% = one core busy"].filter(Boolean).join(" · ")))];
+    cpuDraw = () => cpuChart(svg, nd.cpu_series || [], us.sample_s || 2);
+    const cp = nd.max_gib || us.host.mem_total_gib, pa = nd.anon_gib / cp * 100, pf = Math.min(100 - pa, nd.file_gib / cp * 100), sev = sevOf(pa, 75, 90);
+    rings.push(ringBox(pa, sev, fmt(nd.anon_gib, 1), "GiB", "Node memory", `of ${fmt(cp, 0)} GiB ${nd.max_gib ? "cap" : "host"}`, "cgroup memory.current; the page cache is reclaimable"));
+    memDetail = [h("div", {class:"sub2"}, "Memory"), h("div", {class:"meter"}, h("div", {style:`width:${pa}%;background:var(${sev})`}), h("div", {style:`width:${pf}%;background:color-mix(in srgb,var(--air) 35%,transparent)`})),
+      mkey([[sev, "process", `${fmt(nd.anon_gib, 1)} GiB`], ["color-mix(in srgb,var(--air) 35%,transparent)", "page cache", `${fmt(nd.file_gib, 1)} GiB`], ["--grid", "free", `${fmt(Math.max(0, cp - nd.mem_gib), 1)} GiB`]])];
+  }
+  const storage = [];
+  for (const grp of fs.values()){
+    const v0 = grp[0][1], free = Math.max(0, 100 - v0.pct), mount = grp.find(([, v]) => v.mount);
+    const total = v0.total_gib ?? v0.free_g * 100 / Math.max(1, v0.pct === 100 ? 1 : 100 - v0.pct), used = v0.used_gib ?? total - v0.free_g;
+    const sz = ex => grp.filter(([k, v]) => !v.mount && v.size_gib != null && /^export/i.test(k) === ex).reduce((a, [, v]) => a + v.size_gib, 0);
+    const db = sz(false), exp = sz(true), gib = g => g < 10 ? `${fmt(g, 1)} GiB` : `${int(Math.round(g))} GiB`, pc = g => g / total * 100;
+    const name = (mount ? mount[0] : grp[0][0]) + " disk";
+    if (rings.length < 3) rings.push(ringBox(v0.pct, v0.pct >= 90 ? "--red" : v0.pct >= 80 ? "--amber" : "--zisk", fmt(v0.pct, 0), "%", name, `${free}% free of ${gib(total)}`, "used share of the filesystem"));
+    const segs = [["--zisk", "database", db]].concat(exp ? [["color-mix(in srgb,var(--zisk) 40%,transparent)", "exports", exp]] : [], [["--grid", "free", Math.max(0, total - used)]]);
+    storage.push(h("div", {title:"database = node store + extent dirs; exports = witnesses, diffs, checkpoints; refreshed every 2 min"},
+      h("div", {class:"row"}, h("span", null, name), h("span", {class:"m"}, `${gib(total)} · `, h("b", {style:"color:var(--ink)"}, `${free}% free`))),
+      h("div", {class:"meter"}, ...segs.slice(0, -1).filter(x => x[2] > 0).map(([c, , g]) => h("div", {style:`width:${pc(g)}%;background:${c.startsWith("--") ? `var(${c})` : c}`}))),
+      mkey(segs.map(([c, t, g]) => [c, t, gib(g)])),
+      v0.pct >= 80 ? h("div", {class:"note2"}, `disk ${v0.pct}% full`) : null));
+  }
+  if (rings.length) out.push(h("div", {class:"rings"}, ...rings));
+  if (cpuDetail) out.push(...cpuDetail);
+  if (memDetail) out.push(...memDetail);
+  if (storage.length) out.push(h("div", {class:"sub2"}, "Storage"), ...storage);
+  const bx = st.box;
+  if (bx){
+    out.push(h("div", {class:"sub2"}, "Proving box disk"));
+    for (const [nm, f] of [["Job store volume", bx.jobs], ["Box " + (bx.root_path || "/root"), bx.root]].filter(x => x[1]))
+      out.push(h("div", {title:"from the prove server health", style:"margin-bottom:10px"}, h("div", {class:"row"}, h("span", null, nm), h("span", {class:"m"}, `${fmt(f.total_gib, 0)} GiB · `, h("b", {style:"color:var(--ink)"}, `${fmt(f.free_gib, 0)} GiB free`))),
+        h("div", {class:"meter"}, h("div", {style:`width:${f.pct}%;background:var(--air)`})), f.pct >= 80 ? h("div", {class:"note2"}, `box disk ${f.pct}% full`) : null));
+    if (bx.job_store_gib != null) out.push(h("div", {class:"mkey"}, `job store ${fmt(bx.job_store_gib, 1)} GiB`));
+  }
+  if (!out.length) out.push(h("div", {class:"muted"}, "no system data"));
+  clear($("svc")).append(...out);
+  if (cpuDraw) cpuDraw();
+
+  const tf = st.txfeed, pl = S.pool, ic = S.incl, il = S.incl_last, tx = [];
+  $("txfSub").textContent = "";
+  if (pl) tx.push(h("div", {class:"sub2", style:"margin-top:0;padding-top:0;border:0"}, "Held now"), h("div", {class:"kv"}, kvc("Pending txs", int(pl.pending ?? 0), null, "txs the pool holds right now"), kvc("Blob txs", int(pl.blobs ?? 0), null, "blob txs held right now"),
+    ic ? kvc("From pool, last block", il ? fmt(il.hits_pct, 1) : "–", "%", "share of each block's txs the pool already held") : null, ic ? kvc(`From pool, avg ${ic.n}`, fmt(ic.hits_pct, 1), "%", "share of each block's txs the pool already held") : null));
+  if (tf){
+    const g = [];
+    if (tf.received_s != null){ g.push(kvc("In", fmt(tf.received_s, 0), "tx/s")); g.push(kvc("Accepted", fmt(tf.accepted_s, 0), "tx/s")); }
+    g.push(kvc("Buffered", int(tf.buffered ?? 0), null, "posts held while the node was down"));
+    g.push(kvc("Outages", int(tf.outages ?? 0), null, "Times the feed lost the node and buffered posts, counted since the feed process started"));
+    tx.push(h("div", {class:"sub2"}, "Gossip"), h("div", {class:"kv"}, ...g), h("div", {class:"mkey"}, "Outages: node outages the feed buffered through, since the feed started."));
+    if (tf.age_s > 120) tx.push(h("div", {class:"note2"}, `feed log quiet for ${dur(tf.age_s)}`));
+  }
+  if (pl) tx.push(h("div", {class:"sub2"}, "Since the node started"), h("div", {class:"kv"}, kvc("Accepted", int(pl.accepted ?? 0)), kvc("Included", int(pl.included ?? 0)), kvc("Expired", int(pl.expired ?? 0)), kvc("Rejected", int(pl.rejected ?? 0))));
+  if (!tx.length) tx.push(h("div", {class:"muted"}, "no pool data in the logs"));
+  clear($("txf")).append(...tx);
+
+  clear($("errList")).append(...bad.slice().reverse().map(b => h("div", {class:"errline"}, `${b[0] === "seed" ? "" : b[0] + "  "}${b[1]}`)));
+  if (!bad.length){ const ok = s("svg", {viewBox:"0 0 16 16", "aria-hidden":"true", class:"glyph"}); ok.innerHTML = '<circle cx="8" cy="8" r="7" class="g-lime"/><path d="M4.8 8.2l2.1 2.1 4.3-4.6" class="g-on-lime"/>';
+    $("errList").append(h("div", {class:"calm"}, ok, "None in the last 30 min.")); }
+}
+function cpuChart(svg, vals, step){
+  const n = vals.length; if (n < 2) return;
+  const f = UI.frame(svg, {yMax:Math.max(100, ...vals), yFmt:v => v + "%", x0:-(n-1)*step, x1:0, height:84, yTicks:2, top:8, bottom:20, left:46, right:8, xTicks:3,
+    xFmt:t => t === 0 ? "now" : `${Math.round(-t/60)} min ago`});
+  const X = i => f.x(-(n-1-i)*step), pts = vals.map((v, i) => X(i).toFixed(1) + " " + f.y(v).toFixed(1));
+  s("path", {d:`M${X(0)} ${f.y(0)}L` + pts.join("L") + `L${X(n-1)} ${f.y(0)}Z`, fill:UI.gradient(svg, css("--lime"), .3, 0)}, svg);
+  s("path", {d:"M" + pts.join("L"), fill:"none", stroke:css("--lime"), "stroke-width":1.6, "stroke-linejoin":"round"}, svg);
+}
+async function tick(){
+  try {
+    const r = await fetch("/api?n=" + N, {cache:"no-store"});
+    if (!r.ok) throw new Error(r.status);
+    S = await r.json(); lastOk = Date.now(); lastErr = ""; render();
+  } catch (e) { lastErr = String(e.message || e); setStatus("warning", "Dashboard not reachable"); }
+}
+async function paintProofs(){
+  try {
+    const r = await fetch("/api/proofs?limit=1", {cache:"no-store"}); if (!r.ok) return;
+    const d = await r.json(), lag = t => d.head != null && t != null ? Math.max(0, d.head - t) : null;
+    const behind = t => lag(t) != null ? `${int(lag(t))} block${lag(t) === 1 ? "" : "s"} behind the head` : "";
+    $("kProved").textContent = d.proved_through != null ? int(d.proved_through) : "–"; $("kProvedF").textContent = behind(d.proved_through);
+    $("kSettled").textContent = d.settled_through != null ? int(d.settled_through) : "–"; $("kSettledF").textContent = behind(d.settled_through);
+  } catch (e) {}
+}
+paintProofs(); setInterval(paintProofs, 10000);
+setInterval(() => UI.updated(lastOk, 2, lastErr), 1000);
+UI.onTheme(() => { if (S) render(); });
+paintSeg(); tick(); setInterval(tick, 2000);
+let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => S && render(), 120); });
+</script>
+</body>
+</html>
