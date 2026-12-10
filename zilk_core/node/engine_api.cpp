@@ -779,7 +779,7 @@ std::string race_tx_json(const BlockPipeline::Outcome& out) {
         if (k != 0) j += ',';
         const auto& t = out.reexec_tx[k];
         j += "{\"i\":" + std::to_string(t.i) + ",\"c\":" + std::to_string(t.cls) + ",\"gu\":" + std::to_string(t.gas) +
-             ",\"a\":" + std::to_string(t.arr_us) + "}";
+             ",\"a\":" + std::to_string(t.arr_us) + (t.nq != 0 ? ",\"q\":" + std::to_string(t.nq) : std::string{}) + "}";
     }
     j += ']';
     // --log-detail chain meter (respec ran): the plan's predicted-conflict graph and its re-exec coverage.
@@ -793,12 +793,12 @@ std::string race_tx_json(const BlockPipeline::Outcome& out) {
             std::vector<std::string> g(n);
             for (size_t t = 0; t < label.size(); ++t) {
                 if (label[t] == 0) continue;
-                auto& s = g[label[t] - 1];
-                s += (s.empty() ? "" : ",") + std::to_string(t);
+                auto& m = g[label[t] - 1];
+                m += (m.empty() ? "" : ",") + std::to_string(t);
             }
-            std::string r = "[";
-            for (uint32_t k = 0; k < n; ++k) r += (k ? ",[" : "[") + g[k] + "]";
-            return r + "]";
+            std::string lists = "[";
+            for (uint32_t k = 0; k < n; ++k) lists += (k ? ",[" : "[") + g[k] + "]";
+            return lists + "]";
         };
         j += ",\"chain_plan\":{\"pred\":" + std::to_string(c.pred) + ",\"unpub\":" + std::to_string(c.unpub) +
              ",\"comps\":" + std::to_string(c.comps) + ",\"members\":" + std::to_string(c.members) +

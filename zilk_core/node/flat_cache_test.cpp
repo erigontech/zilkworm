@@ -3840,6 +3840,8 @@ TEST_CASE("Plan 4 meters over a pipeline: double read, re-exec classes, static c
             CHECK(r.cls < 4);
             CHECK(r.i < 12);
             CHECK(r.arr_us <= o.us.exec + 2);  // both count from the barrier release (t_run)
+            CHECK((r.cls == 2) == (r.nq != 0));
+            CHECK(r.nq <= 3);
         }
         // The chain meter: engaged iff the plan ran; its rows are the re-exec rows, in_ <= uin_ <= all.
         CHECK(o.chain_plan.has_value() == (o.us.respec.mode == 1));
