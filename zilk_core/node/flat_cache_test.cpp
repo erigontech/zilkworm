@@ -6663,6 +6663,7 @@ TEST_CASE("The VALID line carries the account fold's and the deferred witness's 
         "acct_fold_mode",
         "acct_fold_parts",
         "acct_fold_why",
+        "acct_fold_dels",
         "root_pre_us",
         "root_check_us",
         "root_storage_us",

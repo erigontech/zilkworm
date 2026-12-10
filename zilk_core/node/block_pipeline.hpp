@@ -553,6 +553,8 @@ class BlockPipeline {
         //! witness gets and every counter are the serial fold's; a block it cannot split that way (a deleted account, a root
         //! that is not a branch, too few updates) is folded on the engine thread as before.
         bool parallel_account_fold{false};
+        //! --acct-fold-deletes: a block that deletes an account is split too (writes-only fold, notes off).
+        bool acct_fold_deletes{false};
         //! With it: fewer account updates than this in a block and its account fold stays on the engine thread (not a flag of
         //! the node; the tests set it to 0 so that small blocks are split too).
         size_t account_fold_min_updates{::silkworm::cmd::state_transition::kParallelAccountFoldMinUpdates};

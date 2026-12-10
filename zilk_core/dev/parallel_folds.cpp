@@ -675,6 +675,7 @@ namespace {
         void put(const evmc::bytes32& owner, std::span<const uint8_t> path, const evmc::bytes32& hash,
                  ByteView rlp) override {
             after_child_put_ = false;
+            if (strict_ && child_put_ && !path.empty()) bad_ = true;  // strict: after the child only the part's root
             if (path.size() >= 2) {
                 inner_->put(owner, path, hash, rlp);
                 return;
@@ -701,11 +702,15 @@ namespace {
                 child_old_ = old_hash;
                 return;
             }
+            if (strict_ && child_put_) bad_ = true;
             inner_->unlink(old_hash);
         }
 
         void seal() override { inner_->seal(); }
 
+        //! --acct-fold-deletes: nothing but the part's root may follow the child's row and its unlink (a row
+        //! there would join the fork out of the serial order).
+        void set_strict() noexcept { strict_ = true; }
         NodeSink& inner() noexcept { return *inner_; }
         bool bad() const noexcept { return bad_; }
         bool child_put() const noexcept { return child_put_; }
@@ -722,7 +727,7 @@ namespace {
 
       private:
         std::unique_ptr<NodeSink> inner_;
-        bool after_child_put_{false}, child_put_{false}, child_unlink_{false}, bad_{false};
+        bool after_child_put_{false}, child_put_{false}, child_unlink_{false}, bad_{false}, strict_{false};
         evmc::bytes32 child_owner_{}, child_hash_{}, child_old_{};
         uint8_t child_nib_{0};
         Bytes child_rlp_;
@@ -801,6 +806,7 @@ namespace {
     struct AcctPart {
         uint8_t slot{0};
         size_t begin{0}, end{0};  //!< its range in the updates
+        bool last{false};         //!< the last run in key order: no seek into a next one
         enum class Res : uint8_t { kNone, kClean, kRedo } res{Res::kNone};
         unsigned worker{0};
         size_t note_begin{0}, note_end{0};  //!< its range in that worker's NoteLog
@@ -821,6 +827,7 @@ namespace {
         std::span<const mpt::TrieNodeFlat> updates;
         mpt::GridMPT<true>::RootView root;  //!< the pre-state root, as the calling thread unfolded it
         std::vector<AcctPart> parts;
+        bool dels{false};  //!< the updates delete an account: each part makes the serial seek into the next run
     };
 
     bool same_ref(const mpt::GridMPT<true>::RootView& a, const mpt::GridMPT<true>::RootView& b, unsigned i) {
@@ -841,12 +848,16 @@ namespace {
                     return;
                 }
                 p.sink = std::make_unique<PartSink>(std::move(fork));
+                if (r.dels) p.sink->set_strict();
             }
             wk.trie->set_node_sink(p.sink.get());
             {
                 ::zilkworm::AcctMeter::Scope meter_scope{r.cfg.acct_meter};
                 wk.trie->reset(r.prev_root);  // reads and unfolds the root, as every fold of this trie does
+                // A delete's cascade runs at the seek into the next run: the part makes that seek, as fold-parts does.
+                if (r.dels) wk.trie->set_part_mark(true, !p.last);
                 (void)wk.trie->calc_root_from_updates(r.updates.subspan(p.begin, p.end - p.begin));
+                wk.trie->set_part_mark(false, false);
                 p.meter = meter_scope.stop();
             }
             p.note_end = wk.notes.size();
@@ -885,6 +896,7 @@ namespace {
             p.path_hits = after.path_hits - before.path_hits;
             p.res = AcctPart::Res::kClean;
         } catch (...) {
+            wk.trie->set_part_mark(false, false);
             p.sink.reset();
             p.res = AcctPart::Res::kRedo;
         }
@@ -960,11 +972,16 @@ bool run_account_fold(DirectState& state, NodeSink* sink, const ParallelFolds& c
     }
     // The runs: the updates whose keys begin with each nibble. A delete mark anywhere declines the split.
     AcctRun run{state, sink, cfg, prev_root, updates, root, {}};
+    uint32_t dels = 0;
     {
         int last = -1;
         for (size_t i = 0; i < updates.size(); ++i) {
             const auto& u = updates[i];
-            if (is_delete_mark(u)) return why(AccountFoldWhy::kDeletion);
+            if (is_delete_mark(u)) {
+                // Notes off only: a collapse's reads would replay out of the serial order.
+                if (!cfg.account_fold_deletes || cfg.notes) return why(AccountFoldWhy::kDeletion);
+                ++dels;
+            }
             const int slot = u.key.bytes[0] >> 4;
             if (slot < last) return why(AccountFoldWhy::kOrder);
             if (slot != last) {
@@ -976,6 +993,8 @@ bool run_account_fold(DirectState& state, NodeSink* sink, const ParallelFolds& c
             run.parts.back().end = i + 1;
         }
     }
+    run.parts.back().last = true;
+    run.dels = dels > 0;
     const size_t nparts = run.parts.size();
 
     // ---- the parts, on the pool ----------------------------------------------------------
@@ -1069,6 +1088,7 @@ bool run_account_fold(DirectState& state, NodeSink* sink, const ParallelFolds& c
     stats.acct_parts = static_cast<uint32_t>(nparts);
     stats.acct_merge_us = us_since(t_merge);
     stats.acct_why = static_cast<uint8_t>(AccountFoldWhy::kNone);
+    stats.acct_dels = dels;
     if (cfg.account_wrong_root) out.root.bytes[0] ^= 1;
     return true;
 }
