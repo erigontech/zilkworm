@@ -56,6 +56,7 @@ bool WarmRefill::build_(bool from_memory) {
         return false;
     }
     const Meta meta = db_.get_meta(*rt);
+    built_head_ = meta.head;
     if (cfg_.slot_window && head_ts_.load() == 0) {  // the slot clock before the first payload
         if (const auto raw = db_.get_header_rlp(*rt, meta.head)) {
             silkworm::BlockHeader hdr;
@@ -227,9 +228,11 @@ void WarmRefill::start(bool threads) {
     const bool any = build_(false);
     seen_clears_ = clears_now_();
     if (!threads) return;
+    deferred_.store(any && overlay_now_(), std::memory_order_release);
+    if (deferred()) sys_println("{\"warmrefill\":\"deferred\",\"height\":" + std::to_string(built_head_) + "}");
     try {
-        if (any) spawn_readers_();
-        if (cfg_.recorder != nullptr) super_ = std::thread{[this] { super_loop_(); }};
+        if (any && !deferred()) spawn_readers_();
+        if (cfg_.recorder != nullptr || deferred()) super_ = std::thread{[this] { super_loop_(); }};
     } catch (...) {
         sys_println("{\"warmrefill\":\"thread_start_failed\"}");
     }
@@ -296,6 +299,15 @@ void WarmRefill::super_loop_() noexcept {
     while (!stop_.load(std::memory_order_relaxed)) {
         sleep_ms_(kPollMs);
         try {
+            if (deferred()) {
+                if (overlay_now_()) continue;
+                deferred_.store(false, std::memory_order_release);  // first: a failed spawn is not retried
+                spawn_readers_();
+                sys_println("{\"warmrefill\":\"start\",\"height\":" +
+                            std::to_string(height_.load(std::memory_order_relaxed)) +
+                            ",\"keys\":" + std::to_string(queue_.size()) + "}");
+            }
+            if (cfg_.recorder == nullptr) return;
             const uint64_t now = now_ms_();
             if (last_rebuild_ms_ != 0 && now - static_cast<uint64_t>(last_rebuild_ms_) < cfg_.rebuild_min_ms) continue;
             if (rebuild_if_wiped()) last_rebuild_ms_ = static_cast<int64_t>(now_ms_());
@@ -528,7 +540,13 @@ bool WarmRefill::window_open_() const noexcept {
     return slot_open(cfg_.window, now, head_ts, reply);
 }
 
+void WarmRefill::reopen_windows_() {
+    std::lock_guard lk{st_mu_};
+    for (TierState& s : tiers_) s.h_eval = kNoHeight;
+}
+
 bool WarmRefill::gate_(Gate& g) {
+    bool paused = false;
     for (;;) {
         if (halted_()) return false;
         if (busy_now_()) {
@@ -536,9 +554,11 @@ bool WarmRefill::gate_(Gate& g) {
             continue;
         }
         if (cache_.epoch() == 0 || overlay_now_()) {  // nothing is served (a reorg/apply_diff), or an overlay
+            paused = true;
             sleep_ms_(50);
             continue;
         }
+        if (std::exchange(paused, false)) reopen_windows_();
         if (!window_open_()) {
             sleep_ms_(5);
             continue;
