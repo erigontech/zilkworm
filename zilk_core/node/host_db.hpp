@@ -429,6 +429,8 @@ class HostDb {
     Result<uint64_t> ensure_owner(Txn&, const evmc::address&);
     //! Ids allocated so far: the next one is this.
     uint64_t next_owner_id() const noexcept { return next_owner_id_.load(std::memory_order_relaxed); }
+    //! The same as the transaction sees it: another process may have allocated since this handle opened.
+    uint64_t next_owner_id(const Txn&) const;
 
     //! The extent region, when the store is split (Options::extent_dir).
     const ExtentRegion* extent_region() const noexcept { return region_.get(); }

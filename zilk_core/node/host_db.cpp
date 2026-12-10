@@ -1715,6 +1715,14 @@ std::optional<uint64_t> HostDb::owner_id(const Txn& t, const evmc::bytes32& h) c
     return e->id;
 }
 
+uint64_t HostDb::next_owner_id(const Txn& t) const {
+    MDBX_val k = val("next_owner_id", 13), v{};
+    if (mdbx_get(t.raw(), meta_, &k, &v) == MDBX_SUCCESS && v.iov_len == 8) {
+        return std::max(get_be64(static_cast<const uint8_t*>(v.iov_base)), next_owner_id());
+    }
+    return next_owner_id();
+}
+
 std::optional<HostDb::OwnerById> HostDb::owner_by_id(const Txn& t, uint64_t id) const {
     if (id == kAccountTrieId) return OwnerById{};
     if (owners_rev_ == 0) return std::nullopt;

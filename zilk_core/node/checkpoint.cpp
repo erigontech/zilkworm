@@ -3002,6 +3002,7 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
     if (!pool) pres.emplace(tmp / "pres", kPresRec, 32, sort_bytes);
     ExternalSorter codes{tmp / "code", 32, 32, sort_bytes};
     uint64_t addr_no_preimage = 0, slot_no_preimage = 0;
+    uint64_t accounts_with_storage = 0;  // the owners the storage walk must reach
     bool sort_failed = false;
 
     Bytes rec;
@@ -3031,6 +3032,9 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
                 intx::be::store(*reinterpret_cast<uint8_t(*)[32]>(fr + 60), row.balance);
                 std::memcpy(fr + 92, row.code_hash.bytes, 32);
                 std::memcpy(fr + 124, row.storage_root.bytes, 32);
+                if (row.storage_root != ::silkworm::kEmptyRoot && !evmc::is_zero(row.storage_root)) {
+                    ++accounts_with_storage;
+                }
                 if (!flat.add(fr)) {
                     sort_failed = true;
                     return false;
@@ -3161,6 +3165,9 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
                     evmc::bytes32 ch{};
                     std::memcpy(ch.bytes, acc.code_hash, 32);
                     if (ch != ::silkworm::kEmptyHash && !evmc::is_zero(ch) && !codes.add(ch.bytes)) sort_failed = true;
+                    evmc::bytes32 sr{};
+                    std::memcpy(sr.bytes, acc.storage_root, 32);
+                    if (sr != ::silkworm::kEmptyRoot && !evmc::is_zero(sr)) ++accounts_with_storage;
                 }
                 if (!opt.preimages) return;
                 uint8_t pr[kPreaRec];
@@ -3221,7 +3228,7 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
         SectionOut out = section(z6s::kind::kStorRange);
         if (auto r = out.begin(); !r) return std::unexpected(r.error());
         uint64_t count = 0;
-        const uint64_t next_id = db.next_owner_id();
+        const uint64_t next_id = db.next_owner_id(*txn);
         log_json("{\"export\":\"storage walk\",\"threads\":" + std::to_string(storage_threads) +
                  ",\"owners\":" + std::to_string(next_id > 1 ? next_id - 1 : 0) + "}");
         auto stopped_line = [](uint64_t id, const std::string& at) {
@@ -3325,6 +3332,13 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
             }
         }
         rep.storage_ranges = count;
+        // A missed owner leaves its account's root with no trie: the import refuses that file.
+        if (!bounded && rep.incomplete.empty() && rep.owners != accounts_with_storage) {
+            log_json("{\"export\":\"refused\",\"why\":\"storage walk missed owners\",\"owners\":" +
+                     std::to_string(rep.owners) + ",\"accounts_with_storage\":" +
+                     std::to_string(accounts_with_storage) + "}");
+            return std::unexpected(Error::kBadSnapshot);
+        }
         if (auto r = out.end(count); !r) return std::unexpected(r.error());
         rep.files += out.files();
         log_json("{\"export\":\"storage\",\"owners\":" + std::to_string(rep.owners) +
@@ -3477,6 +3491,7 @@ Result<ExportReport> export_checkpoint(const HostDb& db, const ExportOptions& op
     j["accounts"] = rep.accounts;
     j["account_ranges"] = rep.account_ranges;
     j["owners"] = rep.owners;
+    j["accounts_with_storage"] = accounts_with_storage;
     j["slots"] = rep.slots;
     j["storage_ranges"] = rep.storage_ranges;
     j["codes"] = rep.codes;

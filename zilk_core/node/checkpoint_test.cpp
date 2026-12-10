@@ -23,6 +23,9 @@
 #include <unordered_map>
 #include <vector>
 
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include <nlohmann/json.hpp>
 
 #include <zilk_core/core/common/util.hpp>
@@ -2264,6 +2267,85 @@ TEST_CASE("checkpoint: owners the index knows by hash only get their address fro
         for (const auto& a : accts) {
             for (const auto& [slot, value] : a.slots) CHECK((*db2)->get_storage(*rt, a.addr, slot) == value);
         }
+    }
+}
+
+TEST_CASE("checkpoint: an owner allocated after the exporter opened the store is exported", "[node][checkpoint]") {
+    // The release export opens the live store, then waits for a boundary head
+    // while the node allocates owner ids for new contracts.
+    Temp t{"lateowner"};
+    auto accts = make_state(60);
+    SynthAccount late{};
+    late.addr.bytes[19] = 0x1a;
+    late.nonce = 1;
+    late.balance = be32(3);
+    late.code.assign(8, 0x5b);
+    late.slots.emplace(be32(4), be32(0x77));
+    late.slots.emplace(be32(5), be32(0x78));
+    {
+        auto writer = HostDb::open(t.dir / "one.mdbx", store_options());
+        REQUIRE(writer.has_value());
+        (void)populate(**writer, accts, 500);
+    }
+    auto ro = store_options();
+    ro.read_only = true;
+    auto exporter = HostDb::open(t.dir / "one.mdbx", ro);
+    REQUIRE(exporter.has_value());
+    const uint64_t ids_at_open = (*exporter)->next_owner_id();
+    accts.push_back(late);
+    // The node is another process: one store handle per process.
+    const pid_t pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        int rc = 1;
+        try {
+            auto writer = HostDb::open(t.dir / "one.mdbx", store_options());
+            if (writer.has_value()) {
+                (void)populate(**writer, accts, 600);
+                rc = 0;
+            }
+        } catch (...) {
+        }
+        ::_exit(rc);
+    }
+    int status = 0;
+    REQUIRE(::waitpid(pid, &status, 0) == pid);
+    REQUIRE((WIFEXITED(status) && WEXITSTATUS(status) == 0));
+    evmc::bytes32 root{};
+    {
+        auto rt = (*exporter)->begin_read();
+        REQUIRE(rt.has_value());
+        root = (*exporter)->get_meta(*rt).state_root;
+        REQUIRE((*exporter)->get_meta(*rt).head == 600);
+    }
+    REQUIRE((*exporter)->next_owner_id() == ids_at_open);
+    size_t slots = 0;
+    for (const auto& a : accts) slots += a.slots.size();
+
+    for (const unsigned threads : {1u, 3u}) {
+        checkpoint::ExportOptions eo{};
+        eo.range_bytes = 4096;
+        eo.accounts_from_flat = true;
+        eo.storage_threads = threads;
+        eo.out = t.dir / ("late-" + std::to_string(threads) + ".z6s");
+        auto ex = export_checkpoint(**exporter, eo);
+        REQUIRE(ex.has_value());
+        CHECK(ex->block_number == 600);
+        auto db2 = HostDb::open(t.dir / ("two-" + std::to_string(threads) + ".mdbx"), store_options());
+        REQUIRE(db2.has_value());
+        checkpoint::ImportOptions io{};
+        io.in = eo.out;
+        io.tmp_dir = t.dir / ("tmp-" + std::to_string(threads));
+        io.sort_buffer_bytes = 16 * 1024;
+        io.txn_batch_rows = 64;
+        auto im = import_checkpoint(**db2, io);
+        REQUIRE(im.has_value());
+        CHECK(im->root_ok);
+        CHECK(im->computed_root == root);
+        CHECK(im->slots == slots);
+        auto rt = (*db2)->begin_read();
+        REQUIRE(rt.has_value());
+        for (const auto& [slot, value] : late.slots) CHECK((*db2)->get_storage(*rt, late.addr, slot) == value);
     }
 }
 
