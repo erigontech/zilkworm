@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Unit tests for the Proofs and EEZ views and the dashboard's view hook: python3 -m unittest test_proving_view."""
-import json, os, re, socket, sys, threading, time, unittest, urllib.error, urllib.request
+import json, os, re, shutil, socket, subprocess, sys, threading, time, unittest, urllib.error, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import eez_view as ev  # noqa: E402
@@ -292,6 +292,20 @@ class Pages(unittest.TestCase):
         self.assertIn(">Ready after last block<", page)
         self.assertIn("tbody>tr>td:first-child:not([colspan]){white-space:nowrap}", page)
         self.assertIn("const whyLine", page)
+
+    def test_settled_chart_marks_open_and_empty_buckets(self):
+        page = self.read("proofs_view.html")
+        self.assertIn('c.ranges === 1 ? " range accepted" : " ranges accepted"', page)
+        self.assertIn(".g.io{vertical-align:", page)
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        js = re.search(r"^const COVER_GRACE_S = .*$", page, re.M).group(0) + "\n" + re.search(r"^function bucketState\(.*$", page, re.M).group(0) + "\n"
+        now = 10_000
+        cases = [[9_000, 60, 60], [9_000, 60, 0], [9_000, 0, 0], [9_600, 30, 12], [9_900, 0, 0]]
+        js += "console.log(JSON.stringify(%s.map(c => bucketState(c, 300, %d))))" % (json.dumps(cases), now)
+        out = json.loads(subprocess.run([node, "-e", js], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, ["bar", "zero", "none", "open", "pending"])
 
     def test_eez_page_explains_before_it_lists(self):
         page = self.read("eez_view.html")

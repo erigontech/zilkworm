@@ -106,6 +106,8 @@ figcaption .sub{font-size:12.5px;color:var(--ink2)}
 .legend{margin-left:auto;display:flex;gap:12px;font-size:12.5px;color:var(--ink2)}
 .legend span{display:inline-flex;align-items:center;gap:5px}
 .lk{width:14px;height:2px;border-radius:2px;flex:none}
+.lk.box{width:8px;height:10px;border-radius:2px 2px 0 0;box-sizing:border-box}
+.g.io{vertical-align:-3px}
 svg.plot{display:block;flex:none;width:100%;height:118px;overflow:visible;outline:none}
 svg.plot:focus-visible{box-shadow:0 0 0 2px var(--s1);border-radius:6px}
 svg text{font:11.5px system-ui,-apple-system,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums;fill:var(--ink2)}
@@ -252,7 +254,7 @@ details.pan p{margin:0;color:var(--ink2);line-height:1.5}
       <span class="legend"><span><i class="lk" style="background:var(--s2)"></i>ZisK</span><span><i class="lk" style="background:var(--s1)"></i>Airbender</span></span>
       <span class="seg mini" id="pv" role="group" aria-label="What the chart shows"><button type="button" data-v="work" title="GPU work per range, each leg's stages summed">GPU work</button><button type="button" data-v="ready" title="Time from each range's last block to its range proof being ready">Ready after last block</button></span></figcaption>
       <svg class="plot" id="cProve" tabindex="0" role="img" aria-label="GPU work per range of ZisK and of Airbender, or the time from the last block to each proof being ready; the ranges table below holds the same values"></svg></figure>
-    <figure class="card"><figcaption><b>Blocks settled</b><span class="sub" id="cCoverSub">share of blocks</span></figcaption>
+    <figure class="card"><figcaption><b>Blocks settled</b><span class="sub" id="cCoverSub">share of blocks</span><span class="legend" id="cCoverKey"></span></figcaption>
       <svg class="plot" id="cCover" tabindex="0" role="img" aria-label="Share of the chain's blocks covered by a settled range, per interval; unproved blocks appear as gap lines in the table below"></svg></figure>
   </section>
   <details class="inc" id="inc"><summary id="incSum">Incidents</summary><ul id="incList"></ul></details>
@@ -370,7 +372,7 @@ function contract(){
   const reasons = n && n.count ? Object.entries(n.by_reason).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${v} ${k}`).join(", ") : "";
   e.append("Contract ", c.url ? ext(c.url, short(c.address), "mono") : h("span", {class:"mono"}, short(c.address)),
     " · deployed ", h("span", {title:c.reason || ""}, `${ago(D.now - c.deployed_at)} ${WHY[c.why] || "for another reason"}`),
-    ` · anchored at ${int(c.anchor)} (anchor not proved) · `, h("b", null, int(c.ranges)), " ranges accepted",
+    ` · anchored at ${int(c.anchor)} (anchor not proved) · `, h("b", null, int(c.ranges)), c.ranges === 1 ? " range accepted" : " ranges accepted",
     ...(n && n.count ? [" · ", h("span", {title:`Contracts deployed in the last 24 h: ${reasons}`}, `${int(n.count)} contract${n.count === 1 ? "" : "s"} in 24 h`)] : []));
 }
 function windowTiles(){
@@ -472,15 +474,29 @@ function lines(svg, raw, series, tipRows, none, more){
       pts[i].n ? `Median of ${pts[i].n} ranges · ${clock(pts[i].t)}` : `Range ${range(pts[i].first, pts[i].last)} · ${clock(pts[i].t)}`);
   });
 }
+// the tracker counts only blocks older than this
+const COVER_GRACE_S = 180;
+function bucketState(c, bucket, now){ const open = c[0] + bucket > now - COVER_GRACE_S; return !c[1] ? (open ? "pending" : "none") : open ? "open" : c[2] ? "bar" : "zero"; }
 function columns(svg, cov, bucket){
-  const rows = cov.filter(c => c[1] > 0);
-  if (!rows.length) return emptyPlot(svg, "no blocks in this window");
+  const rows = cov.map(c => ({c, st:bucketState(c, bucket, D.now)})), key = clear($("cCoverKey"));
+  if (!rows.some(r => r.c[1] > 0)) return emptyPlot(svg, "no blocks in this window");
   const f = frame(svg, 100, v => fmt(v, 0) + "%", SER.since, D.now), bw = Math.max(2, Math.min(12, f.pw * bucket / Math.max(1, D.now - SER.since) - 2));
   const xc = c => Math.min(f.L + f.pw - bw/2, Math.max(f.L + bw/2, f.x(c[0] + bucket/2)));
-  for (const c of rows){ const pct = 100 * c[2] / c[1], top = f.y(pct), ht = f.y(0) - top, r = Math.min(4, bw/2, ht);
-    if (ht > 0.5) s("path", {d:`M${(xc(c)-bw/2).toFixed(1)} ${f.y(0)}v${-(ht-r)}q0 ${-r} ${r} ${-r}h${(bw-2*r).toFixed(1)}q${r} 0 ${r} ${r}v${ht-r}z`, fill:css("--ink2")}, svg); }
-  hover(svg, f, rows.length, i => xc(rows[i]), (i, ev) => { const c = rows[i];
-    tipAt(svg, xc(c), ev, [[fmt(100 * c[2] / c[1], c[2] === c[1] ? 0 : 1) + "%", "settled"], [`${int(c[2])} of ${int(c[1])}`, "blocks"]], `${clock(c[0])} to ${clock(c[0] + bucket)}`); });
+  const col = (c, pct, attrs) => { const top = f.y(pct), ht = f.y(0) - top, r = Math.min(4, bw/2, ht);
+    if (ht > 0.5) s("path", Object.assign({d:`M${(xc(c)-bw/2).toFixed(1)} ${f.y(0)}v${-(ht-r)}q0 ${-r} ${r} ${-r}h${(bw-2*r).toFixed(1)}q${r} 0 ${r} ${r}v${ht-r}z`}, attrs), svg); };
+  for (const {c, st} of rows){
+    if (st === "bar") col(c, 100 * c[2] / c[1], {fill:css("--ink2")});
+    else if (st === "open"){ col(c, 100, {fill:"none", stroke:css("--axis"), "stroke-width":1, "stroke-dasharray":"2 2"}); col(c, 100 * c[2] / c[1], {fill:css("--ink2"), "fill-opacity":.35}); }
+    else if (st === "zero") s("rect", {x:(xc(c)-bw/2).toFixed(1), y:f.y(0) - 4, width:bw, height:4, rx:1, fill:css("--warning")}, svg);
+  }
+  const has = k => rows.some(r => r.st === k);
+  if (has("open")) key.append(h("span", null, h("i", {class:"lk box", style:"border:1px dashed var(--axis);background:color-mix(in srgb, var(--ink2) 35%, transparent)"}), "in progress"));
+  if (has("zero")) key.append(h("span", null, h("i", {class:"lk", style:"background:var(--warning);height:4px"}), "none settled"));
+  hover(svg, f, rows.length, i => xc(rows[i].c), (i, ev) => { const {c, st} = rows[i], span = `${clock(c[0])} to ${clock(c[0] + bucket)}`;
+    const pct = c[1] ? fmt(100 * c[2] / c[1], c[2] === c[1] ? 0 : 1) + "%" : "–";
+    if (st === "none" || st === "pending") return tipAt(svg, xc(c), ev, [["–", st === "none" ? "no blocks" : "in progress: no blocks counted yet"]], span);
+    tipAt(svg, xc(c), ev, st === "open" ? [["in progress", `${int(c[2])} of ${int(c[1])} blocks so far`], [pct, "settled so far"]]
+      : [[pct, "settled"], [`${int(c[2])} of ${int(c[1])}`, "blocks settled"]], span); });
 }
 const nostage = "no stage data";
 function charts(){
@@ -613,7 +629,7 @@ function incidents(){
 // ---------- ranges
 function legCell(l, prog){
   if (!l) return h("td", null, dash());
-  if (l.state === "proved") return h("td", null, g("good", h("span", {class:"vh"}, "proved")));
+  if (l.state === "proved") return h("td", null, Object.assign(g("good", h("span", {class:"vh"}, "proved")), {className:"g io"}));
   if (l.state === "failed") return h("td", {title:l.reason || ""}, g("critical", "failed"));
   if (l.state === "none") return h("td", {title:l.reason || ""}, g("idle", l.reason || "not proved"));
   const t = prog != null ? `${prog[0]} of ${prog[1]} blocks` : "proving";
