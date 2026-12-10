@@ -69,6 +69,9 @@ strict thresholds), printed so the windows stop re-deriving it. 1 = stalled,
 | `prewarm_keys` | trie paths the speculative pass produced |
 | `cap_us` | the serial-pass release cap asked for this block (`--exec-start-cap-us`, or the one `--exec-start-cap-us-choices` drew), counted from the start of the speculation stage, so read `us.spec_setup` beside it. Absent when neither flag is given, and on a block that is not speculated |
 | `late_sweep` | 0 or 1: the block's `--respec-late-sweep random` draw (a hash of its number, independent of the cap's). Present only under `random`, on blocks that are speculated; the sweep runs only with the race and `--respec` |
+| `read_memo` | 0 or 1: the block's `--read-memo random` draw. Present only under `random` |
+| `memo_hits`, `memo_puts` | `--read-memo`: the engine backend's reads the block memo answered (counted in its cache hits too); the entries the workers put. Present when either is non-zero |
+| `flat_main` (detail) | `[acc, slot, code, acc_us, slot_us, code_us]`: the engine backend's cache hits (memo hits included) and their time |
 | `respec_plan` | 0 or 1: the block's `--respec-plan random` draw (1 = the plan's sweep runs on a re-speculation worker). Present only under `random`, on speculated blocks |
 | `srace` | 0 or 1: the block's `--spec-race-serial random` draw (hash of its number). Present only under `random`, on speculated blocks |
 | `exec_start` | 0 or 1: the block's `--exec-start random` draw (1 = pipelined). Present only under `random`, on speculated blocks |
