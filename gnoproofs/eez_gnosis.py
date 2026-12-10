@@ -8,6 +8,7 @@ from eez import rpc
 from keccak import keccak256
 
 KEEP = 3000
+ROLLUPS = "0xef678d27"  # rollups(uint64)
 EXEC_SIG, ROOT_SIG = "L2ExecutionPerformed(uint64,bytes32,uint256)", "RootUpdated(uint64,bytes32)"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS eez_gnosis_event(block INTEGER, log_index INTEGER, kind TEXT, tx TEXT, new_root TEXT, at INTEGER,
@@ -57,7 +58,9 @@ class Feed:
     def scan(self, db):
         c, url = self.cfg, self.cfg["l1_rpc"]
         head = int(rpc(url, "eth_blockNumber", []), 16)
-        self.state.update(l1_up=True, l1_head=head, l1_error=None)
+        reg = c["registry"]
+        self.state.update(l1_up=True, l1_head=head, l1_error=None,
+                          registry_root="0x" + rpc(url, "eth_call", [{"to": reg, "data": ROLLUPS + "%064x" % int(c["rollup_id"])}, "latest"])[66:130])
         r = db.execute("SELECT value FROM eez_gnosis_kv WHERE name='next'").fetchone()
         n = int(r[0]) if r else int(c.get("start_block") or 0)
         step = max(1, int(c.get("max_blocks_per_step") or 2000))
@@ -73,11 +76,15 @@ class Feed:
             if b not in stamps:
                 blk = rpc(url, "eth_getBlockByNumber", [hex(b), False])
                 stamps[b] = int(blk["timestamp"], 16) if blk else None
+            if not db.execute("SELECT 1 FROM eez_gnosis_kv WHERE name='root0'").fetchone() and not db.execute("SELECT 1 FROM eez_gnosis_event").fetchone():
+                r0 = rpc(url, "eth_call", [{"to": c["registry"], "data": ROLLUPS + "%064x" % int(c["rollup_id"])}, hex(b - 1)])
+                db.execute("INSERT OR REPLACE INTO eez_gnosis_kv VALUES('root0', ?)", ("0x" + r0[66:130],))
             rc = rpc(url, "eth_getTransactionReceipt", [lg["transactionHash"]])
             db.execute("INSERT OR REPLACE INTO eez_gnosis_event VALUES(?,?,?,?,?,?,?,?)",
                        (b, int(lg["logIndex"], 16), "batch" if lg["topics"][0] == topic(EXEC_SIG) else "anchor", lg["transactionHash"].lower(),
                         "0x" + lg["data"][2:66], stamps[b], int(rc["gasUsed"], 16), (rc.get("from") or "").lower()))
         db.execute("INSERT OR REPLACE INTO eez_gnosis_kv VALUES('next', ?)", (str(to + 1),))
+        self.state["l1_block_read"] = to
 
     def start(self):
         def run():
@@ -101,14 +108,27 @@ def known_roots(db, from_block=None):
     return out
 
 
-def model(db, cfg, state, from_block=None, limit=100):
+def node_root(db, n, fetch):
+    """root of the node's own block n: the block table first, then the node RPC; None when it has neither."""
+    r = db.execute("SELECT hash, state_root FROM block WHERE number=?", (n,)).fetchone()
+    if r and r[0] and r[1]:
+        return root_of(n, r[0], r[1])
+    try:
+        b = fetch(n) if fetch else None
+        return root_of(n, b["hash"], b["stateRoot"]) if b else None
+    except Exception:
+        return None
+
+
+def model(db, cfg, state, from_block=None, limit=100, node_head=None, fetch=None):
     c = cfg.get("eez_gnosis")
     if not c:
         return {"off": True}
     roots = known_roots(db, from_block)
     ev = db.execute("SELECT * FROM eez_gnosis_event ORDER BY block, log_index").fetchall()
     systems = [{"name": s.get("name"), "address": s.get("address"), "verified": True} for s in c.get("proof_systems") or []]
-    rows, before = [], None
+    r0 = db.execute("SELECT value FROM eez_gnosis_kv WHERE name='root0'").fetchone()
+    rows, before = [], r0[0] if r0 else None
     for e in ev:
         hit = roots.get(e["new_root"])
         facts = {"rollup_id": c["rollup_id"], "registry": c["registry"], "tx": e["tx"], "l1_block": e["block"], "at": e["at"],
@@ -124,7 +144,21 @@ def model(db, cfg, state, from_block=None, limit=100):
     if from_block:
         rows = [r for r in rows if r["first"] is None or r["first"] >= from_block]
     rows.reverse()
+    rows, total = rows[:max(1, min(500, limit))], len(rows)
+    ok = bad = 0
+    for r in rows:
+        r["node_root"] = node_root(db, r["last"], fetch) if r["kind"] == "batch" and r["last"] else None
+        r["node_match"] = r["root_after"] == r["node_root"] if r["node_root"] else None
+        ok, bad = ok + (r["node_match"] is True), bad + (r["node_match"] is False)
+    checked = next((r["last"] for r in rows if r["node_match"] is not None), None)
+    reg = state.get("registry_root")
+    top = rows[0] if rows else None
+    read, l1 = state.get("l1_block_read"), state.get("l1_head")
+    follower = {"block_source": "Lighthouse, Engine API newPayload", "node_head": node_head, "registry_root": reg,
+                "registry_root_matches_node": top["node_match"] if top and top["kind"] == "batch" and top["root_after"] == reg else None,
+                "l1_block_read": read, "l1_head": l1, "behind_l1_blocks": l1 - read if l1 is not None and read is not None else None,
+                "last_range_checked": checked, "matches": ok, "mismatches": bad}
     tpl = c.get("explorer_tx")
     return {"label": "Gnosis Chain as an EEZ rollup (GIP-153)", "registry_label": "EEZ registry on Sepolia", "rollup_id": c["rollup_id"],
             "registry": c["registry"], "manager": c.get("manager"), "proof_systems": c.get("proof_systems") or [], "threshold": 2,
-            "explorer_tx": tpl, "l1": dict(state), "rows": rows[:max(1, min(500, limit))], "total": len(rows)}
+            "explorer_tx": tpl, "l1": dict(state), "follower": follower, "rows": rows, "total": total}

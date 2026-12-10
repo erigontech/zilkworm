@@ -706,7 +706,8 @@ class Api:
         db = self.db()
         try:
             return eez_gnosis.model(db, self.cfg, self.gz.state if getattr(self, "gz", None) else {}, from_block=self.start(),
-                                    limit=int(qs.get("limit", 100)))
+                                    limit=int(qs.get("limit", 100)), node_head=self.ix.state.get("erigon_head"),
+                                    fetch=lambda n: eez.rpc(self.cfg["erigon_rpc"], "eth_getBlockByNumber", [hex(n), False]) if self.cfg.get("erigon_rpc") else None)
         finally:
             db.close()
 

@@ -37,6 +37,8 @@ class Chain:
         self.calls.append(method)
         if method == "eth_blockNumber":
             return hex(self.head)
+        if method == "eth_call":
+            return "0x" + "00" * 12 + "cf" * 20 + (root(109)[2:] if params[1] == "latest" else H(77)[2:])
         if method == "eth_getLogs":
             f = params[0]
             lo, hi = int(f["fromBlock"], 16), int(f["toBlock"], 16)
@@ -95,7 +97,7 @@ class Feed(unittest.TestCase):
         self.assertEqual((m["rollup_id"], m["threshold"], m["total"], m["label"]), (7, 2, 2, "Gnosis Chain as an EEZ rollup (GIP-153)"))
         new, old = m["rows"]
         self.assertEqual((old["first"], old["last"], old["blocks"], old["kind"], old["accepted"], old["root_before"], old["root_after"]),
-                         (100, 109, 10, "batch", True, None, root(109)))
+                         (100, 109, 10, "batch", True, H(77), root(109)))
         self.assertEqual((new["first"], new["last"], new["root_before"], new["tx"], new["l1_block"], new["gas_used"], new["from_address"], new["at"]),
                          (110, 119, root(109), "0xbb", 15, 210000, FROM, 1_800_000_015))
         self.assertEqual([s["address"] for s in new["proof_systems"]], [ZPS, APS])
@@ -135,6 +137,27 @@ class Feed(unittest.TestCase):
         self.cfg["eez_gnosis"]["keep"] = 1
         m = self.run_feed(Chain([log(12, 0, g.EXEC_SIG, root(109), "0xaa"), log(15, 0, g.EXEC_SIG, root(119), "0xbb")]))
         self.assertEqual([r["tx"] for r in m["rows"]], ["0xbb"])
+
+    def test_follower_compares_node_blocks_and_reads_registry_root(self):
+        db = connect(self.path)
+        db.execute("UPDATE block SET state_root=? WHERE number=119", (H(5),))  # no known range has the batch root
+        db.commit()
+        db.close()
+        m = self.run_feed(Chain([log(12, 0, g.EXEC_SIG, root(109), "0xaa"), log(15, 0, g.EXEC_SIG, root(119), "0xbb")]))
+        new, old = m["rows"]
+        self.assertEqual((old["node_match"], old["node_root"], new["node_match"], old["root_before"]), (True, root(109), None, H(77)))
+        f = m["follower"]
+        self.assertEqual((f["matches"], f["mismatches"], f["last_range_checked"], f["l1_block_read"], f["l1_head"], f["behind_l1_blocks"],
+                          f["registry_root"], f["registry_root_matches_node"]), (1, 0, 109, 29, 50, 21, root(109), None))
+        self.assertEqual(f["block_source"], "Lighthouse, Engine API newPayload")
+
+    def test_follower_falls_back_to_node_rpc_and_is_null_without_block(self):
+        db = connect(self.path)
+        n, h, s = blk(109)
+        self.assertIsNone(g.node_root(db, 500, None))
+        self.assertNotEqual(g.node_root(db, 109, None), g.root_of(109, h, H(5)))
+        self.assertEqual(g.node_root(db, 500, lambda k: {"hash": h, "stateRoot": s}), g.root_of(500, h, s))
+        self.assertIsNone(g.node_root(db, 500, lambda k: 1 / 0))
 
 
 if __name__ == "__main__":
