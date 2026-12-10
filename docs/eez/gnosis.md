@@ -71,10 +71,10 @@ The standalone `GnosisRangeVerifierMulti` posting keeps running as a fallback. I
 
 | Path | Signer | Gas per range | Paid per range | Per day (about 1,750 ranges) |
 |---|---|---|---|---|
-| EEZ registry | EEZ key | 4,727,704 | about 0.0000488 ETH at 0.0103 gwei | about 0.085 ETH |
+| EEZ registry | EEZ key | 4,727,704 | about 0.0000033 ETH at 0.0007 gwei | about 0.006 ETH |
 | `GnosisRangeVerifierMulti` | posting wallet | 4,625,304 | about 0.0000015 ETH at 0.0003 gwei | about 0.0025 ETH |
 
-The EEZ path pays about 30 times more per gas because its launcher sets the fee from the 0.05 gwei cap.
+Both posters price from the base fee: the node's tip (eth_maxPriorityFeePerGas) and a max fee of 2 x base + tip, under the 0.05 gwei cap. The EEZ poster replaces a batch not included within 60 s at the same nonce with both fees raised 25%. Before 2026-12-10 19:17 UTC the EEZ poster paid a 0.01 gwei tip, about 0.0104 gwei per gas and 0.085 ETH per day.
 
 | Funding of the EEZ key | Amount | Transaction |
 |---|---|---|
@@ -82,7 +82,7 @@ The EEZ path pays about 30 times more per gas because its launcher sets the fee 
 | Top-up, owner approved 2026-12-10 | 1.0 ETH | [`0xc68430bc...5bc8`](https://sepolia.etherscan.io/tx/0xc68430bc40e16a3f5591b0ed6cdeaa9bcf304f445b88df2597a04d3d00ac5bc8), block 12310750 |
 | Cumulative | 1.2 ETH of the 5 ETH allowance | `status.sh` shows it |
 
-After the top-up the EEZ key held 1.195118 ETH. The poster stops below 0.005 ETH. There is no automatic top-up.
+After the top-up the EEZ key held 1.195118 ETH. At today's base fee it lasts about 200 days. The poster stops below 0.005 ETH. There is no automatic top-up.
 
 ## Follower
 
