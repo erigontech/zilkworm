@@ -20,6 +20,15 @@
      "contracts": [{"address": "0x0000000000000000000000000000000000000000", "from_block": 0, "label": "multi-block guest",
                     "elf_label": "ELF e7b2144b", "deployment": "/path/to/sepolia_deployment.json"}]}
   ],
+  "pins": {
+    "repo": "erigontech/zilkworm",
+    "commit": "0000000000000000000000000000000000000000",
+    "zisk": {"repo": "0xPolygonHermez/zisk", "tag": "v1.4.0-alpha", "commit": "64a1f1664184e76053686745d50c6b9aaa51b034"},
+    "airbender": {"repo": "matter-labs/zksync-airbender", "rev": "1132405b5db980a30dca0bbbeb79d3c365b1d835",
+                  "prs": [{"number": 609, "label": "upstream PR 609"}, {"number": 586, "label": "PR 586, carried as a patch"}],
+                  "patches_dir": "prover/prover_airbender/patches"},
+    "eez": [{"name": "eez-rollup0", "repo": "eez-association/eez-rollup0", "rev": "4c20a5bbdadea172d6a49f2d283b0848c048c140"}]
+  },
   "settlement_keys": {
     "legs": ["zisk", "airbender"], "threshold": 2, "chain_id": 100, "poster": "0xa3cc6116991f3616008ad1ccaec53ee64691f1c9",
     "multi_code": "0xcad61073c94305f778a5ce17026293b02eb0e85300067f7b04e513a0210741ab",
@@ -33,6 +42,7 @@
                   "recurserVK": "0x0000000000000000000000000000000000000000000000000000000000000000",
                   "verifier_code": "0x637e67666416fa664d629f31c72736eb1c2da095dcc21e2e07748026a4036e1f",
                   "inner": "wrapVerifier()", "inner_code": "0x11e036fdfd62490ff03b6fc143b288159e74f4211177355d4d517e6d55a12feb"},
+    "zisk_version": "1.4.0-alpha",
     "guest_elf_sha256": "0xe7b2144bfbe1a06bdd29a8b101e5132ae0f08ad1739bede9031742c9edc5bb19",
     "airbender_guest_sha256": "0xea808cc964e25d65bd8fa76df8068844c953845ea143a862d14032d977e0056d"
   },

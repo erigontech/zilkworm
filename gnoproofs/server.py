@@ -17,6 +17,7 @@ import indexer  # noqa: E402
 import eez  # noqa: E402
 import membership  # noqa: E402
 import ranges  # noqa: E402
+import sources  # noqa: E402
 from indexer import GRACE_S, VERIFICATION_LABELS, connect, decode_publics  # noqa: E402
 
 CSP = ("default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; "
@@ -75,6 +76,7 @@ def dist(xs):
 class Api:
     def __init__(self, cfg, ix, rec=None):
         self.cfg, self.ix, self.rec = cfg, ix, rec
+        self.deployed = sources.read_deployed(cfg.get("deployed_file") or sources.deployed_path(HERE))
 
     def db(self):
         return connect(self.cfg["db"])
@@ -683,6 +685,14 @@ class Api:
         out["shadow"] = {"error": err, "total": sum(st.values()), "counts": st}
         return out
 
+    def sources(self, qs):
+        db = self.db()
+        try:
+            cur = self.contracts(db)[0]
+        finally:
+            db.close()
+        return sources.build(self.cfg, self.deployed, cur, self.ix.state.get("loop_status") or {})
+
     def status(self, qs):
         st = dict(self.ix.state)
         st["sources"] = {k: {x: y for x, y in v.items() if x != "events"} for k, v in (st.get("sources") or {}).items()}
@@ -713,6 +723,7 @@ def make_handler(cfg, api):
               (re.compile(r"^/api/eez$"), lambda m, q: api.eez(q)),
               (re.compile(r"^/api/method$"), lambda m, q: api.method(q)),
               (re.compile(r"^/api/series$"), lambda m, q: api.series(q)),
+              (re.compile(r"^/api/sources$"), lambda m, q: api.sources(q)),
               (re.compile(r"^/api/status$"), lambda m, q: api.status(q))]
 
     class Handler(BaseHTTPRequestHandler):
