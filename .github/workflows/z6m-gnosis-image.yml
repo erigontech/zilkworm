@@ -1,12 +1,13 @@
 # Copyright 2026 The Zilkworm Authors
 # SPDX-License-Identifier: Apache-2.0
 
-# Publishes the Gnosis proving stack image (docker/z6m.Dockerfile) to the private GHCR package
+# Publishes the Gnosis proving stack image (docker/z6m.Dockerfile) to the GHCR package
 # ghcr.io/erigontech/zilkworm-gnosis for every push to som/gnosis-zkrollup that changes what goes into
 # it (tags :<sha>, :<short sha>, :gnosis) and for every gnosis-v* tag (:<tag>). No GPU is needed:
 # the CUDA kernels are compiled for CUDA_ARCHS. The four compile stages build in parallel jobs into a
 # registry cache; the image job assembles them, pushes and runs the smoke test. Runbook:
-# docs/rollup/z6m-container.md. There is no pull_request trigger, so forks never run it.
+# docs/rollup/z6m-container.md. There is no pull_request trigger, so forks never run it. The package is
+# public (anonymous pull); its visibility is set in the package settings, not here.
 name: Gnosis Image
 
 on:

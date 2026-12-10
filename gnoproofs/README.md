@@ -113,7 +113,7 @@ The tracker is not public (loopback and a private network only), runs no host ve
 | FR-GNO-6 | Public documented API | Partial | JSON API documented here, but not public |
 | FR-GNO-7 | Label self-reported fields | Partial | `/api/method` generated from the running config; not every field labelled |
 | FR-GNO-8 | Chiado, Gnosis mainnet, then EEZ | Partial | Gnosis mainnet and EEZ devnet; Chiado not stated here |
-| FR-GNO-9 | Publish site and indexer source | Not built | Private repository |
+| FR-GNO-9 | Publish site and indexer source | Partial | Source public on the `som/gnosis-zkrollup` branch of `erigontech/zilkworm`; the site is not public |
 | T4 1 | Server verifies submitted proofs | Not built | See FR-GNO-3 |
 | T4 2 | Coverage and gaps per prover | Built | Coverage 1 h, 24 h, all; missed blocks listed |
 | T4 3 | Latency distributions | Partial | Percentiles; the 5 s and 2 s shares are not shown as targets |

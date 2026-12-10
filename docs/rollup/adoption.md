@@ -22,25 +22,27 @@ Status date 2026-12-10. Numbers are from the 2026-12-09 measurement run (24 h to
 
 ## How to get the image and the state
 
-| Item | Access today |
-|---|---|
-| Image `ghcr.io/erigontech/zilkworm-gnosis` | Private package |
-| State release `erigontech/z6m-state-gnosis` | Private repository |
-| Runbook | `z6m-container.md` |
+| Item | Access today | Since |
+|---|---|---|
+| Image `ghcr.io/erigontech/zilkworm-gnosis` | Public package: anonymous pull and tag list work | 2026-12-06, first CI push |
+| Source, branch `som/gnosis-zkrollup` of `erigontech/zilkworm` and of `erigontech/zvm1` (evmone) | Public repositories | 2026-12-06 |
+| Settlement contracts on Sepolia | Public chain | 2026-12-04, first hand deployment (`settlement_deployments.md`) |
+| State release `erigontech/z6m-state-gnosis` | Private repository | |
+| Runbook | `z6m-container.md` | |
 
-Both are private today; a third party cannot run the stack without access granted by the owner.
+A third party can pull the image and read the source and the contracts; the state release needs access granted by the owner.
 
 ## Licences
 
 | Part | Licence | Note |
 |---|---|---|
-| ZisK verifier contracts `ZiskVerifier.sol`, `IZiskVerifier.sol` | AGPL-3.0 | Fetched at build time, never vendored |
-| ZisK library baked into the default image | AGPL-3.0 (compiled form) | `z6m-container.md` |
+| ZisK verifier contracts `ZiskVerifier.sol`, `IZiskVerifier.sol` | AGPL-3.0 | Fetched at build time, never vendored; deployed on Sepolia since 2026-12-04 |
+| ZisK library baked into the default image | AGPL-3.0 (compiled form) | `z6m-container.md`; image public since 2026-12-06 |
 | `PilfflonkVerifier.sol`, rest of ZisK | MIT OR Apache-2.0 | |
 | Contracts and code of this repository | Apache-2.0 | `src/` does not import the ZisK files |
-| Generated Airbender `GkrWhirVerifier.sol` and its generated files | UNLICENSED (upstream repository MIT OR Apache-2.0) | Vendored unchanged |
+| Generated Airbender `GkrWhirVerifier.sol` and its generated files | Our copy: UNLICENSED. Upstream: MIT OR Apache-2.0 since zksync-airbender PR #612 (merged 2026-12-09) | Vendored unchanged before #612, published in this repository since 2026-12-08. Re-vendoring changes the wrap verifier bytecode, so its code hash, the Airbender leg's `rootC`, changes and the Multi must be redeployed |
 
-Decision open for the owner: a deployed contract that includes AGPL code carries those terms. Get a legal reading before publishing the deployment, its source or the image, and decide what to do about the UNLICENSED generated Airbender files (ask upstream, or keep them unpublished).
+Decision open for the owner: the AGPL verifier, the AGPL library in the image and the UNLICENSED Airbender files are already published (dates above). The open questions are whether to keep them public and whether to re-vendor the Airbender verifier under #612.
 
 ## What settled on Sepolia gives Gnosis today
 

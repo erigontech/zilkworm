@@ -90,7 +90,7 @@ The verify figures (`verifySnarkProof` 306,714 gas, the adapter 309,914, the `Zi
 | Rest of ZisK | MIT OR Apache-2.0 | |
 | Our code | Apache-2.0 | `src/` does not import the ZisK files; only the test deploys them |
 
-A deployed contract that includes AGPL code carries those terms. Get a legal reading before publishing the deployment or its source. `zisk-contracts/` has no LICENSE file; the SPDX headers rule.
+A deployed contract that includes AGPL code carries those terms. The deployment and its source are public (`adoption.md`, "Licences"). `zisk-contracts/` has no LICENSE file; the SPDX headers rule.
 
 ## The proof argument is opaque bytes (FR-WRAP-2)
 

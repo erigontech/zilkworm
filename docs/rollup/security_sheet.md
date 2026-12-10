@@ -34,7 +34,7 @@ Every cell comes from a file in this repository. Where the repository does not s
 | Upstream state | `matter-labs/zksync-airbender` PR #609 (wrap verifier), merged 2026-12-07 as `1132405b5db980a30dca0bbbeb79d3c365b1d835` (squash, same tree as the head `7c1e2691`) and pinned there. Aggregation program from PR #586: closed upstream as application level, head `4e8ed3ab`, rebased onto the pin (`prover/prover_airbender/patches/SERIES.md`) |
 | Local patches | `airbender_aggregation.patch` and `airbender_frame_join.patch` (the join program: what it checks is part of the proven statement), `airbender_no_word_fusion.patch` (prover JIT), `airbender_preset_44g.patch` and `airbender_worker_stack.patch` (memory), `airbender_shared_programs.patch` (pipeline, unrolled layers). `GkrWhirVerifier.sol` is copied unchanged, so no patch touches the on-chain verifier; the join and frame patches touch what the proof states |
 | Audits | Not stated in the repo |
-| Licence, verifier | Repository MIT OR Apache-2.0; the generated `GkrWhirVerifier.sol` carries `SPDX-License-Identifier: UNLICENSED` |
+| Licence, verifier | Our vendored `GkrWhirVerifier.sol` carries `SPDX-License-Identifier: UNLICENSED`; upstream relicensed it MIT OR Apache-2.0 in PR #612 (merged 2026-12-09). Re-vendoring changes the Airbender leg's `rootC` (`adoption.md`, "Licences") |
 | Licence, prover | MIT OR Apache-2.0 (upstream repository) |
 | On-chain checks | `AirbenderVerifierAdapter`: `rootC` equals the wrap verifier's code hash, public values are the 512-byte form, `auxInput` equals `programVK`, `publicInput` equals `keccak256` of the 256-byte stream (`two_of_two.md`) |
 

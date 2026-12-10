@@ -71,7 +71,7 @@ The wrap verifier reports each proof to a registry. `AirbenderNullRegistry` acce
 |---|---|
 | Source | `matter-labs/zksync-airbender` PR #609, merged as `1132405b5db980a30dca0bbbeb79d3c365b1d835` (head `7c1e2691e05d7ee6ee71d221a9b9f4494c7e56af`, same tree), `verifier_evm/generated_contracts/pessimistic_conjecture/merged/` |
 | Files | `contracts/airbender/src/GkrWhirVerifier.sol`, `contracts/airbender/setup.json`, `contracts/airbender/test/fixtures/{single_tx_calldata,verified_mark}.hex`, copied unchanged |
-| Licence | Repository `MIT OR Apache-2.0`; the generated files carry `SPDX-License-Identifier: UNLICENSED` |
+| Licence | Our generated files carry `SPDX-License-Identifier: UNLICENSED`; upstream relicensed them `MIT OR Apache-2.0` in PR #612 (merged 2026-12-09), after this copy was vendored |
 | Upstream status | Merged 2026-12-07 (squash 1132405b on `av_gkr_compiler`); the pin is that commit |
 | Compiler | solc 0.8.38, `via_ir`, 1 optimizer run, EVM `osaka`: `FOUNDRY_PROFILE=airbender` |
 | Soundness mode | Pessimistic conjecture, 2^21 wrap |
