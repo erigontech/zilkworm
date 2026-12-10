@@ -22,7 +22,6 @@
 #include <mdbx.h>
 
 #include <zilk_core/node/host_db.hpp>
-#include <zilk_core/node/page_track.hpp>
 
 namespace zilkworm::host {
 
@@ -49,8 +48,6 @@ struct WarmOpts {
     uint64_t max_bytes{0};    //!< budget for this table, 0 = no cap
     std::vector<uint8_t> only_key;  //!< DUPSORT table: walk just this key's dups, nothing else
     WarmPos* resume{nullptr};  //!< resume a stopped walk from here; null: start at the first row
-    PageTrack* track{nullptr};               //!< --hot-warm: mark each leaf page read as warmed
-    std::vector<uint32_t>* pages{nullptr};   //!< and append it here (consecutive duplicates once)
     //! Called per row while its read txn is open (the key and value point into the map).
     std::function<void(const MDBX_val&, const MDBX_val&)> on_row;
     //! Called once per read txn, still open, as the walk leaves it: `at_end` when no row is left
@@ -157,13 +154,6 @@ inline Result<WarmStat> warm_table(HostDb& db, std::string_view table, const War
                 ++out.rows;
                 out.bytes += k.iov_len + v.iov_len;
                 if (o.on_row) o.on_row(k, v);
-                if (o.track != nullptr && o.pages != nullptr && o.track->covers(v.iov_base)) {
-                    const uint32_t pg = o.track->page_of(v.iov_base);
-                    if (o.pages->empty() || o.pages->back() != pg) {
-                        o.pages->push_back(pg);
-                        o.track->warmed(pg);
-                    }
-                }
                 if (v.iov_len >= kOffPage) {  // one byte per page: the rest of the value is never read
                     const auto* p = static_cast<const uint8_t*>(v.iov_base);
                     for (size_t off = 0; off < v.iov_len; off += kWarmPage) touched += p[off];

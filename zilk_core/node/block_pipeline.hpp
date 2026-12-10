@@ -41,9 +41,8 @@
 #include <zilk_core/node/memory_budget.hpp>
 #include <zilk_core/node/thread_pool.hpp>
 #include <zilk_core/node/txpool.hpp>
-#include <zilk_core/node/crit_read_gate.hpp>  // --crit-read-gate
-#include <zilk_core/node/slice_mode.hpp>     // --slice-mode
-#include <zilk_core/node/prewake.hpp>        // --prewake
+#include <zilk_core/node/read_meter.hpp>  // the device inflight meter
+#include <zilk_core/node/prewake.hpp>     // --prewake
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/pipeline_util.hpp>  // CgroupSample (--log-detail §1.7.4)
 #include <zilk_core/node/fault_attrib.hpp>   // the fa meter (plan 4 item 7)
@@ -59,10 +58,6 @@
 namespace zilkworm::host {
 
 class EarlyFoldPool;
-class HotContracts;
-class HotWarm;
-class PageTrack;
-class SlotTrack;
 
 using ::silkworm::Block;
 using ::silkworm::ChainConfig;
@@ -133,10 +128,6 @@ class BlockPipeline {
         std::string fa_dir;
         //! --log-detail's fa meter reads this device stat file instead of the store's device.
         std::string fa_dev_stat;
-        //! --crit-read-gate's meter reads this device inflight file instead of the store's device.
-        std::string crit_dev_inflight;
-        //! --slice-mode's detector reads this device stat file instead of the store's device.
-        std::string slice_dev_stat;
     };
 
     struct Config {
@@ -274,14 +265,6 @@ class BlockPipeline {
         bool read_memo{false};
         //! --read-memo random: each block draws on/off (a hash of its number); the VALID line says which (read_memo).
         bool read_memo_random{false};
-        //! --respec-plan: where the re-speculation's plan is built. kEngine (the default): its sweep runs on the engine
-        //! thread before the serial pass starts, as it always has (respec_map_us). kWorker: the table's set-up stays on
-        //! the engine (the serial pass reads it as it goes) and the sweep runs on a re-speculation worker beside the
-        //! pass, so the pass starts at the barrier release without waiting for it -- the jobs enter the queue as the
-        //! sweep makes them, as the late sweep's always did, and every capture is checked before it is used, so the
-        //! block cannot change. kRandom: each block draws; its VALID line says which (respec_plan 0/1).
-        enum class RespecPlan : uint8_t { kEngine, kWorker, kRandom };
-        RespecPlan respec_plan{RespecPlan::kEngine};
         //! --note-after-reply: the engine API's post-execute bookkeeping (the probe, the notes, the pool's
         //! settled mark, the VALID line) runs after the reply has gone out. random: each block draws.
         bool note_after_reply{false};
@@ -369,11 +352,6 @@ class BlockPipeline {
         //! --exec-start-cap-us-choices: each block draws one of these as its cap (a hash of its number, uniform) and
         //! the VALID line says which (cap_us). Wins over exec_start_cap_us. Empty = off.
         std::vector<uint32_t> exec_start_cap_us_choices;
-        //! --exec-start (needs spec_race): kBarrier = the pass starts at the release; kPipelined = it starts at the
-        //! launch and, at a capture still to come, waits until it publishes or the barrier would have released
-        //! (never runs it earlier), then goes on as after the release; kRandom = each block draws (VALID exec_start).
-        enum class ExecStart : uint8_t { kBarrier, kPipelined, kRandom };
-        ExecStart exec_start{ExecStart::kBarrier};
         //! Keep what the speculative pass produced per transaction and let the
         //! serial pass check it: 0 = off, 1 = shadow (validate, execute anyway
         //! and compare; changes nothing), 2 = apply (a capture whose every
@@ -449,26 +427,13 @@ class BlockPipeline {
         //! --pool-warm-max-age n: leave out of pre-execution a transaction older than n heads since
         //! the pool added it (0 = no cap; the pool keeps it).
         uint32_t pool_warm_max_age{0};
-        //! --mem-pressure-adapt on: read the cgroup once per block (not only with --log-detail) and, while it
-        //! is under pressure (mem_pressure.hpp), shrink the hot warmer.
+        //! --mem-pressure-adapt on: read the cgroup once per block (not only with --log-detail) and keep
+        //! the pressure figures on the VALID line (mem_pressure.hpp).
         bool mem_pressure_adapt{false};
         //! --pool-warm-dump n: at a head whose prewarm budget ran out, print what the rounds selected
         //! (pool_warm_dump.hpp), at most once per n heads, and at the next head which of it left the pool. 0 off.
         uint32_t pool_warm_dump{0};
         std::function<void(const std::string&)> pool_warm_dump_sink;  //!< test only: default is the log
-        //! --hot-warm on: score the pool's accepted transactions against each
-        //! contract's storage size (hot_contracts.hpp) and walk the picked
-        //! contracts' storage into the page cache between payloads. Off (the
-        //! default): no scorer, no thread, nothing on the VALID line.
-        bool hot_warm{false};
-        uint64_t hot_warm_bytes{20ull << 30};  //!< --hot-warm-gib, the walk's RAM budget
-        double hot_warm_top_frac{0.2};         //!< --hot-warm-top-frac, busiest share considered
-        uint64_t hot_warm_halflife_s{600};     //!< --hot-warm-halflife-s, traffic decay
-        uint64_t hot_warm_rewarm_s{1800};      //!< --hot-warm-rewarm-s, re-warm after this long
-        uint64_t hot_warm_report_s{600};       //!< --hot-warm-report-s, page report period
-        uint64_t hot_warm_prune_s{0};          //!< --hot-warm-prune-s, prune pages with no touched slot bucket this long after the first warm, 0 off
-        bool hot_warm_prune_pageout{false};    //!< --hot-warm-prune-mode: pageout (true) or cold (false)
-        std::string hot_warm_persist;          //!< --hot-warm-persist <path>, the walked state across a restart; empty = off
         //! --absent-filter off|on|verify: the absence filter over the store's flat
         //! keys (absence_filter.hpp). on: a flat-cache miss it answers "absent"
         //! skips mdbx; verify: that answer is cross-checked in mdbx (0 false
@@ -608,22 +573,6 @@ class BlockPipeline {
         //! --root-writes-only's after-reply check. random: per block. VALID line warm_reads 0/1; us.parts warm_ro/wr_keys/mf,
         //! warm_late_keys/us.
         bool warm_reads_late{false}, warm_reads_random{false};
-        //! --slice-mode <off|on|random>: the P3's firmware slices (~60 s windows of 4-15x slower 4 KiB reads,
-        //! node B; harness/lessons/opus-nodeb-bimodal.md). off (default): today. A block that starts in a slice
-        //! -- the store device's own read await, EWMA >= slice_on_us, out below slice_off_us -- warms its read-only
-        //! paths after the reply as warm_reads late does, gives the scout at least slice_scout_budget miss-budget
-        //! reads (real reads before the warming), and holds the background readers at the drive's measured reads/s
-        //! times slice_read_budget_ms (at least slice_min_width), through the CritReadGate's width. The node B lesson measures this metric at
-        //! 1.0-1.5 ms calm and 10-17 ms in a slice: the thresholds bracket the gap, on 4000 / off 2500 (the
-        //! scorer's slice line). random: per block (a hash of its number).
-        //! Results identical: read order only. VALID line slice (random), slice_in, slice_ewma_us, slice_reads_s,
-        //! slice_width.
-        SliceMode slice_mode{SliceMode::kOff};
-        uint32_t slice_on_us{4000}, slice_off_us{2500};
-        uint32_t slice_read_budget_ms{10};
-        uint32_t slice_min_width{2};  //!< the floor: reads_s is device-wide, the engine's own reads inflate it
-        uint32_t slice_idle_exit_ms{90'000};  //!< a quiet stretch this long ends the arm; node B's gaps are 1.5-12 s
-        uint32_t slice_scout_budget{16};
         //! How much of the VALID line to print (--log-detail): true, the full line (the
         //! default, and the tests' line); false, the short one -- verdict, block,
         //! arrival/exec, gas, witness bytes, txs, the cache hit/miss and reuse totals,
@@ -632,14 +581,9 @@ class BlockPipeline {
         //! per-mechanism figures) are what the analysis reads; docs/host-exec/valid-line.md
         //! lists both shapes member by member.
         bool log_detail{true};
-        //! --crit-read-gate <n>: while the engine thread (the serial pass, the re-speculation,
-        //! the race runs) is inside a database call, the background readers -- warm walks, the
-        //! prefetch threads, the scout, the pool's pre-execution -- hold at most n units (one
-        //! key lookup or warm walk) in flight; with no critical reader inside a call their
-        //! admission is free. 0 (the default, off): one relaxed load per unit. Results are
-        //! identical; the gate only delays background work. VALID line (--log-detail): crit_gate
-        //! and the gate's members.
-        unsigned crit_read_gate{0};
+        //! --read-meter on: sample the store device's inflight reads (1 in 16 engine DB reads) and print
+        //! crit_samples/crit_inflight. Off (the default): no pread; --log-detail alone prints nothing of it.
+        bool read_meter{false};
         //! --fa-episode-us: fa.dev.ep is 1 when the store device's mean read await over the block is
         //! at least this, microseconds (plan 5's episode label).
         uint32_t fa_episode_us{1500};
@@ -698,15 +642,10 @@ class BlockPipeline {
     AncestorCache& ancestor_cache_for_test() noexcept { return ancestor_cache_; }
     //! Test only: the reaper (null with Config::reap_teardown off), to pause it and to count what it did.
     Reaper* reaper_for_test() noexcept { return reaper_.get(); }
-    //! Test only: the hot warmer (null with Config::hot_warm off), to drive its walk and read its stats.
-    HotWarm* hotwarm_for_test() noexcept { return hotwarm_.get(); }
     //! Test only: the certain-key readers (null with --p4-certain off), to see whether a block's jobs are
     //! still published and to move the cache's head under a chunk.
     CertainPrefetch* certain_for_test() noexcept { return certain_.get(); }
 
-    //! The VALID line's "hotwarm" object with its leading comma (hot_contracts.hpp);
-    //! empty with --hot-warm off, which builds no scorer and no thread.
-    std::string hotwarm_json() const;
     //! The VALID line's "absent" object with its leading comma (absence_filter.hpp):
     //! the block's filter probes, "absent" answers, verify false negatives, the
     //! build state and the filter's size. Empty with --absent-filter off.
@@ -837,10 +776,6 @@ class BlockPipeline {
     //! an auto run can be driven to any bound without a real /proc.
     void batch_mem_sample_for_test(const MemSample& s) { mem_budget_.set_sample_for_test(s); }
 
-    //! Test only: the pipeline's --crit-read-gate, to install a read probe and read its meters.
-    CritReadGate& crit_gate_for_test() noexcept { return crit_gate_; }
-    //! Test only: --slice-mode's detector, to seed its state or read it.
-    SliceDetector& slice_detector_for_test() noexcept { return slice_detector_; }
 
     //! Commit everything a batched catch-up holds, and wait for it. What
     //! sync() and every path that decides on the database's state (a payload
@@ -1044,7 +979,7 @@ class BlockPipeline {
   private:
     HostDb& db_;
     Config cfg_;
-    CritReadGate crit_gate_;  // --crit-read-gate: the pipeline's one gate, off at width 0
+    ReadMeter read_meter_;  // the device inflight meter (--read-meter with --log-detail)
     std::unique_ptr<WarmRecorder> warm_rec_;  //!< --warm-record; early: the reader threads that feed it go first
     std::unique_ptr<WarmRefill> warm_refill_;  //!< --warm-refill; started after the flat dump loaded, stopped first
     std::atomic<bool> overlay_quiet_{true};  //!< no batched catch-up block since the last drained per-block start
@@ -1217,7 +1152,6 @@ class BlockPipeline {
     std::vector<std::pair<int, uint64_t>> rd_prev_;  //!< run delay per tid at the last take_refault (refault_mu_)
     RunDelayReader rd_reader_;  //!< refault_mu_
     FaMeter fa_meter_;  //!< plan 4 item 7's fa window, engine thread
-    SliceDetector slice_detector_;  //!< --slice-mode's device read await, sampled per block and every 200 ms
     mutable std::mutex refault_mu_;  //!< the take_refault writer and the line's pressure_json reader, on any thread
     MemPressure pressure_;  //!< fed by take_refault()
     bool pool_kick_{false};
@@ -1232,12 +1166,6 @@ class BlockPipeline {
     struct {
         std::atomic<uint64_t> rounds{0}, txs{0}, positions{0}, ms{0}, interrupted{0};
     } pool_stats_;
-    //! --hot-warm: the scorer (the pool holds it too, so a pool that outlives
-    //! this is fed by a live scorer) and its warmer, null with the flag off.
-    std::shared_ptr<HotContracts> hot_contracts_;
-    std::unique_ptr<PageTrack> page_track_;  //!< --hot-warm: warmed vs used leaf pages (g_page_track)
-    std::unique_ptr<SlotTrack> slot_track_;  //!< --hot-warm: touched slot buckets (g_slot_track)
-    std::unique_ptr<HotWarm> hotwarm_;
     //! --absent-filter: the filter (shared with HostDb, which probes and inserts
     //! through it) and its build/persist thread; null with the flag off.
     std::shared_ptr<AbsenceFilter> absent_;

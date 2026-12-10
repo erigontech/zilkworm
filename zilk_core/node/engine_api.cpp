@@ -639,7 +639,6 @@ std::string respec_parts_json(const BlockPipeline::Outcome& out) {
     put("heavy", r.heavy);
     put("stop_us", r.stop_us);
     put("map_us", r.map_us);
-    put("mapw_us", r.mapw_us);
     put("wait_us", r.wait_us);
     put("check_us", r.check_us);
     put("grace_n", r.grace_n);
@@ -1435,19 +1434,15 @@ void EngineApi::print_valid_line(const NoteJob& job) {
     const BlockPipeline::SharedNodesIo& sload = job.sload;
     const size_t pool_hits = job.pool_hits, pool_warmed = job.pool_warmed, tx_count = job.tx_count;
     const bool detail = job.detail, fast = job.fast, scanned = job.scanned;
-    // --crit-read-gate (--log-detail): the width, the background units held and their summed wait,
-    // and the store device's inflight reads at the engine's sampled lookups (1 in 16), by bucket.
-    const auto crit_json = [&out] {
-        if (out.us.crit_gate == 0) return std::string{};
+    // --read-meter (--log-detail): the store device's inflight reads at the engine's sampled lookups (1 in 16), by bucket.
+    const auto crit_json = [&out, detail] {
+        if (!detail || !out.us.crit_meter) return std::string{};
         std::string h;
-        for (unsigned k = 0; k < CritReadGate::kBuckets; ++k) {
+        for (unsigned k = 0; k < ReadMeter::kBuckets; ++k) {
             if (k != 0) h += ',';
             h += std::to_string(out.us.crit_inflight[k]);
         }
-        return ",\"crit_gate\":" + std::to_string(out.us.crit_gate) +
-               ",\"crit_held\":" + std::to_string(out.us.crit_held) +
-               ",\"crit_held_us\":" + std::to_string(out.us.crit_held_us) +
-               ",\"crit_samples\":" + std::to_string(out.us.crit_samples) +
+        return ",\"crit_samples\":" + std::to_string(out.us.crit_samples) +
                ",\"crit_inflight\":\"" + h + "\"";
     }();
     sys_println("{\"newPayload\":\"VALID\",\"block\":" +
@@ -1481,11 +1476,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                      : std::string{}) +
                                 (job.out.exec_cap_us ? ",\"cap_us\":" + std::to_string(*job.out.exec_cap_us) : std::string{}) +
                                 (job.out.srace_arm ? ",\"srace\":" + std::to_string(*job.out.srace_arm ? 1 : 0) : std::string{}) +
-                                (job.out.exec_start_arm ? ",\"exec_start\":" + std::to_string(*job.out.exec_start_arm ? 1 : 0)
-                                                        : std::string{}) +
-                                (job.out.pipe_waits ? ",\"pipe_waits\":" + std::to_string(*job.out.pipe_waits) +
-                                                          ",\"pipe_wait_us\":" + std::to_string(job.out.pipe_wait_us.value_or(0))
-                                                    : std::string{}) +
                                 (job.out.srace ? ",\"srace_n\":" + std::to_string(job.out.srace->n) +
                                                  ",\"srace_ser\":" + std::to_string(job.out.srace->ser) +
                                                  ",\"srace_wkr\":" + std::to_string(job.out.srace->wkr) +
@@ -1495,8 +1485,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                  ",\"srace_wkr_us\":" + std::to_string(job.out.srace->wkr_us)
                                            : std::string{}) +
                                 (job.out.late_sweep_arm ? ",\"late_sweep\":" + std::to_string(*job.out.late_sweep_arm ? 1 : 0)
-                                                    : std::string{}) +
-                                (job.out.respec_plan_arm ? ",\"respec_plan\":" + std::to_string(*job.out.respec_plan_arm ? 1 : 0)
                                                     : std::string{}) +
                                 (job.out.map3_async_arm ? ",\"map3_async\":" + std::to_string(*job.out.map3_async_arm ? 1 : 0)
                                                     : std::string{}) +
@@ -1530,15 +1518,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                        : std::string{}) +
                                 (job.out.warm_reads_arm ? ",\"warm_reads\":" + std::to_string(*job.out.warm_reads_arm ? 1 : 0)
                                                         : std::string{}) +
-                                (job.out.slice_ran
-                                     ? ",\"slice_in\":" + std::to_string(job.out.slice_in ? 1 : 0) +
-                                           ",\"slice_ewma_us\":" + std::to_string(job.out.us.slice_ewma_us) +
-                                           ",\"slice_reads_s\":" + std::to_string(job.out.us.slice_reads_s)
-                                     : std::string{}) +
-                                (job.out.slice_arm ? ",\"slice\":" + std::to_string(*job.out.slice_arm ? 1 : 0)
-                                                   : std::string{}) +
-                                (job.out.us.slice_width != 0
-                                     ? ",\"slice_width\":" + std::to_string(job.out.us.slice_width) : std::string{}) +
                                 // --note-after-reply: 1 when the note work ran after the reply (the worker's wall is us.note_after_us).
                                 ",\"note_after\":" + std::to_string(job.out.us.note_after) +
                                 (job.out.code_hits + job.out.code_misses > 0
@@ -1634,9 +1613,8 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 (detail && job.out.refault.valid ? refault_json(job.out) : std::string{}) +
                                 (detail && job.out.mem.valid ? mem_json(job.out) : std::string{}) +
                                 (detail ? fa_json(job.out) : std::string{}) +
-                                // the hot-contract and warm-record tallies, "" with their flags off;
-                                // the fill's only under --log-detail (--fill-warm)
-                                pipe_.hotwarm_json() + pipe_.warmrec_json() +
+                                // the warm record's tally, "" with its flag off; the fill's only under --log-detail
+                                pipe_.warmrec_json() +
                                 (detail ? pipe_.fill_json() : std::string{}) + pipe_.pressure_json() +
                                 // --absent-filter: the block's cumulative probes, "absent" answers,
                                 // verify false negatives, state and GiB; "" with the flag off
@@ -1861,11 +1839,11 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 ",\"rwo_body_us\":" + std::to_string(job.out.us.rwo_body_us) +
                                 ",\"rwo_ws_put\":" + std::to_string(job.out.us.rwo_ws_put) +
                                 ",\"rwo_ws_unlink\":" + std::to_string(job.out.us.rwo_ws_unlink) +
+                                // The device inflight meter's samples (--detail).
+                                crit_json +
                                 // --warm-reads late: the previous block's read-only paths warmed before that check.
                                 ",\"warm_late_keys\":" + std::to_string(job.out.us.warm_late_keys) +
                                 ",\"warm_late_us\":" + std::to_string(job.out.us.warm_late_us) +
-                                // --crit-read-gate: nothing when the gate is off.
-                                crit_json +
                                 // Plan 4 clocks: exec tail, finish_deferred, execute() entry/exit, --p4-double-read.
                                 p4_parts_json(job.out) +
                                 ",\"commit\":" + std::to_string(job.out.us.commit) +

@@ -68,8 +68,6 @@ class MemPressure {
     }
 
     bool active() const noexcept { return on_.load(std::memory_order_relaxed); }
-    //! For the warmer, which polls it.
-    const std::atomic<bool>* flag() const noexcept { return &on_; }
     uint64_t blocks() const noexcept { return blocks_.load(std::memory_order_relaxed); }
     uint64_t blocks_on() const noexcept { return blocks_on_.load(std::memory_order_relaxed); }
     uint64_t entered() const noexcept { return entered_.load(std::memory_order_relaxed); }

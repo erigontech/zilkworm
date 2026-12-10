@@ -91,7 +91,6 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
                     auto rt = overlay ? db.begin_read_overlay() : db.begin_read();  // this block's snapshot: on the overlay when the block is a batch block
                     if (!rt) return;
                     DbHostBackend be{db, *rt};
-                    be.set_crit_gate(crit_gate, CritReadGate::Role::kCritical);  // --crit-read-gate: the re-speculation's lookups
                     be.set_detail(cfg.log_detail);
                     be.set_static(cfg.log_detail ? &stat_bloom : nullptr);
                     // --log-detail (§1.7.3): the task's cold-read histogram joins the block's
@@ -132,29 +131,16 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
             // the others run the queue it keeps feeding; when the sweep is done its thread claims a task
             // that is left and runs the queue with the rest. Without it, as it always ran. (A pool with no
             // threads has no sweeping either: the plan stands where it stopped, and the pass judges.)
-            // --respec-plan worker: the plan's own sweep (respec.hpp plan_sweep) is that task too, before the
-            // late sweep -- the engine has already started the serial pass, and the jobs enter the queue as
-            // the sweep makes them.
-            const bool plan_worker = run.plan_worker() && respec_pool->size() > 0;
-            const bool sweep_late = (run.late_sweep() || run.plan_worker()) && respec_pool->size() > 0;
-            const bool fill = run.map3_async() && respec_pool->size() > 0 && !plan_worker;  // a worker plan fills map3 after its sweep
+            const bool sweep_late = run.late_sweep() && respec_pool->size() > 0;
+            const bool fill = run.map3_async() && respec_pool->size() > 0;
             const unsigned fill_unit = fill ? 1u : 0u;
             const unsigned extra = fill_unit + (sweep_late ? 1u : 0u);
-            const auto plan_and_sweep = [&] {
-                if (run.plan_worker()) {
-                    run.plan_sweep(respec_cancel);
-                    run.map3_fill(&respec_cancel);  // --map3-async: after the sweep whose entries it fills from
-                }
-                run.sweep_late(respec_cancel);
-            };
-            if (run.plan_worker() && !plan_worker) {
-                plan_and_sweep();  // a pool with no threads: the launcher plans, still off the engine thread
-            } else if (extra != 0) {
+            if (extra != 0) {
                 respec_pool->parallel_for(respec_pool->size() + extra, [&](unsigned unit) {
                     if (fill && unit == 0) {
-                        run.map3_fill(&respec_cancel);
+                        run.map3_fill(&respec_cancel);  // --map3-async: the block can be over before it ends
                     } else if (sweep_late && unit == fill_unit) {
-                        plan_and_sweep();
+                        run.sweep_late(respec_cancel);
                     } else {
                         work_unit(unit);
                     }
@@ -188,7 +174,6 @@ void SpecPass::worker(unsigned t) {
                  peak < level && !warm_peak.compare_exchange_weak(peak, level, std::memory_order_relaxed);) {
             }
             if (th && th->warm_probe_for_test) th->warm_probe_for_test(j);
-            const CritReadGate::ReadScope unit{crit_gate, CritReadGate::Role::kBackground};
             return prefetch::warm_path(db, *snap, j.first, j.second, nullptr, &node_cache, shared);
         };
     };
@@ -295,7 +280,6 @@ void SpecPass::worker(unsigned t) {
             auto rt = overlay ? db.begin_read_overlay() : db.begin_read();
             if (!rt) return;
             DbHostBackend be{db, *rt};
-            be.set_crit_gate(crit_gate, CritReadGate::Role::kCritical);  // --crit-read-gate: the race run's lookups
             be.set_detail(cfg.log_detail);
             be.set_static(cfg.log_detail ? &stat_bloom : nullptr);
             // --log-detail (§1.7.3): the worker's cold-read histogram joins the block's on
@@ -594,15 +578,9 @@ void SpecPass::worker(unsigned t) {
                     });
                     if (scouts) {
                         scout_be->set_mode(ScoutBackend::Mode::kScout);
-                        // --crit-read-gate: a scout run's reads are background even though the worker's
-                        // backend is critical (the run is discarded and run again for real). The scope ends
-                        // before the clean-prefix replay below: its reads publish the run the serial pass
-                        // waits on, so they must count critical. --slice-mode: they stay background there
-                        // too; the engine's join never waits on a discarded run's reads.
                         size_t first_dirty = run.size();
                         bool dropped = false;
                         {
-                            const CritReadGate::BackgroundThread scout_bg{crit_gate};
                             for (size_t s = 0; s < run.size(); ++s) {
                                 if (spec_cancel.load(std::memory_order_relaxed)) {
                                     stopped = true;
@@ -712,7 +690,6 @@ void SpecPass::chain_warm(const HostDb::Txn& txn) {
         const auto t0 = clock::now();
         chain_warm_runs.fetch_add(1, std::memory_order_relaxed);
         DbHostBackend be{db, txn};
-        be.set_crit_gate(crit_gate, CritReadGate::Role::kBackground);  // --crit-read-gate: a warm-only run's lookups
         be.set_flat_cache(flat_reader);
         be.set_memo_putter(read_memo);  // --read-memo
         std::vector<uint8_t> blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
@@ -822,11 +799,10 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
         warm_queue.emplace(spawned, W, &spec_cancel, cfg.warm_width);  // the written keys' paths: before the reply
         // --warm-reads: the read-only keys' paths, on their own queue. A width at or above the drainers binds nothing,
         // so late mode is 32-wide when the pool is larger; now-mode keeps warm_queue's geometry.
-        late_class = warm_reads_late_for(cfg, block.header.number) || slice;
+        late_class = warm_reads_late_for(cfg, block.header.number);
         if (late_class) warm_late.emplace(spawned, pool_threads.size(), &spec_cancel, kWarmLateWidth);
         else warm_late.emplace(spawned, W, &spec_cancel, cfg.warm_width);  // now-mode: the one queue's width
-        // The arm is --warm-reads' own: a slice forcing late must not print as the flag's arm (armcheck pairs
-        // the flag's draws); the slice's policy is the VALID line's slice fields.
+        // The arm is --warm-reads' own: armcheck pairs the flag's draws.
         if (cfg.warm_reads_late || cfg.warm_reads_random) out.warm_reads_arm = warm_reads_late_for(cfg, block.header.number);
     }
     // One launcher thread drives the pool, so the caller can go on to
@@ -853,27 +829,13 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
     const auto asked_us = exec_cap_us_for(cfg, block.header.number);
     out.exec_cap_us = asked_us;
     if (cfg.respec_late_sweep_random) out.late_sweep_arm = late_sweep_for(cfg, block.header.number);
-    if (cfg.respec_plan == BlockPipeline::Config::RespecPlan::kRandom) {
-        out.respec_plan_arm = respec_plan_worker_for(cfg, block.header.number);  // every block's arm, mode 2's too
-    }
     if (asked_us) release_cap_us = *asked_us;
     else if (cfg.exec_start_cap_ms != 0) release_cap_us = uint64_t{cfg.exec_start_cap_ms} * 1000;
     else if (spec_race) release_cap_us = 4000;
     t_stage0 = t_pre;
     spec_need = spec_total;
-    // --exec-start pipelined: no wait here; the pass waits at each capture still to come while barrier_holds().
-    pipelined = spec_race && pipelined_for(cfg, block.header.number);
-    if (cfg.exec_start == BlockPipeline::Config::ExecStart::kRandom) out.exec_start_arm = pipelined;
-    if (pipelined) {
-        out.spec_left = 0;  // else set where the hold opens under a wait
-        reuse_table->pipe_hold = [this] {
-            if (barrier_holds()) return true;
-            const size_t done_now = spec_tx_done.load(std::memory_order_relaxed);
-            out.spec_left = exec_done.load() < spawned && done_now < spec_total ? spec_total - done_now : 0;
-            return false;
-        };
-    } else {
-        while (barrier_holds()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    while (barrier_holds()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    {
         const size_t done_now = spec_tx_done.load(std::memory_order_relaxed);
         out.spec_left = exec_done.load() < spawned && done_now < spec_total ? spec_total - done_now : 0;
     }
@@ -922,20 +884,14 @@ silkworm::RespecRun* SpecPass::respec_plan() {
             const bool fed_defer =
                 cfg.respec_rounds >= 3 && respec_pool->size() > 0 && fed_defer_for(cfg, block.header.number);
             if (cfg.fed_defer_random) out.fed_defer_arm = fed_defer;
-            const bool plan_worker = respec_plan_worker_for(cfg, block.header.number);
             auto& run = respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
-                                       (late_sweep_for(cfg, block.header.number) || pipelined) && spec_race, map3_async,
-                                       fed_defer, plan_worker);
+                                       late_sweep_for(cfg, block.header.number) && spec_race, map3_async, fed_defer);
             if (cfg.respec_job_gas_random) out.job_gas_arm = job_gas_used_for(cfg, block.header.number);
             run.set_job_gas_by_used(job_gas_used_for(cfg, block.header.number));
             reuse_table->round_two_limit = cfg.respec_wait_limit_us;
             reuse_table->round_two_budget = cfg.respec_wait_budget_us;
             reuse_table->claim_grace_us = cfg.respec_claim_grace_us;
-            if (plan_worker) {
-                run.plan_setup();  // --respec-plan worker: the engine sets the table up; the sweep is the launcher's
-            } else {
-                run.plan();
-            }
+            run.plan();
             out.us.respec.mode = 1;
             (void)launch_respec(run);
             return &run;

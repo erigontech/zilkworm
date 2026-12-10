@@ -12,7 +12,6 @@
 #include <evmone_precompiles/sha256.hpp>
 
 #include <zilk_core/node/db_trace.hpp>  // --db-trace role 13
-#include <zilk_core/node/hot_contracts.hpp>  // set_hot's scorer
 #include <zilk_core/core/protocol/param.hpp>
 #include <zilk_core/core/protocol/validation.hpp>
 #include <zilk_core/core/rlp/decode.hpp>
@@ -259,8 +258,6 @@ size_t TxPool::add(const std::vector<Submission>& items) {
     txn->abort();
 
     size_t accepted = 0;
-    std::vector<evmc::address> hot_to;  // accepted transactions' to: the scorer's feed
-    std::shared_ptr<HotContracts> hot;  // the scorer, copied under mu_ (set_hot replaces it)
     {
         std::unique_lock lk{mu_};
         merge_rejections(stats_, refused);
@@ -303,24 +300,13 @@ size_t TxPool::add(const std::vector<Submission>& items) {
             // A commit that landed while this batch was being validated may have
             // swept before this entry existed; the next sweep reads its sender.
             if (swept_head_ > head_number) sweep_senders_.push_back(e->sender);
-            if (hot_ != nullptr && e->tx.to.has_value()) hot_to.push_back(*e->tx.to);
             insert_locked_(std::move(e));
             ++accepted;
             ++stats_.accepted;
         }
         evict_locked_();
-        hot = hot_;
-    }
-    // The scorer's feed, outside mu_: its lock is never nested inside the pool's.
-    if (hot != nullptr) {
-        for (const auto& a : hot_to) hot->note_tx(a);
     }
     return accepted;
-}
-
-void TxPool::set_hot(std::shared_ptr<HotContracts> hot) {
-    std::lock_guard lk{mu_};
-    hot_ = std::move(hot);
 }
 
 void TxPool::insert_locked_(std::shared_ptr<Entry> e) {

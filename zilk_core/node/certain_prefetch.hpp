@@ -117,9 +117,8 @@ class CertainPrefetch {
 
     //! `prewake`: --prewake's waker (null when off); an idle reader it nudges spins
     //! kPrewakeSpinUs on its core and waits again.
-    CertainPrefetch(HostDb& db, FlatCache& flat, unsigned threads, CritReadGate* crit_gate = nullptr,
-                    Prewake* prewake = nullptr)
-        : db_{db}, flat_{flat}, crit_gate_{crit_gate}, prewake_{prewake}, readers_{std::max(1u, threads)} {
+    CertainPrefetch(HostDb& db, FlatCache& flat, unsigned threads, Prewake* prewake = nullptr)
+        : db_{db}, flat_{flat}, prewake_{prewake}, readers_{std::max(1u, threads)} {
         if (prewake_ != nullptr) prewake_->attach(cv_, static_cast<unsigned>(readers_.size()));
         for (auto& t : readers_) t = std::thread([this] { run_(); });
     }
@@ -374,8 +373,6 @@ class CertainPrefetch {
                 auto timed = [&](const CertainJob& j) {
                     const auto t0 = std::chrono::steady_clock::now();
                     try {
-                        // --crit-read-gate: one key (and its code follow-up) is one background unit.
-                        const CritReadGate::ReadScope unit{crit_gate_, CritReadGate::Role::kBackground};
                         read_one_(be, j);
                     } catch (...) {
                     }
@@ -450,7 +447,6 @@ class CertainPrefetch {
 
     HostDb& db_;
     FlatCache& flat_;
-    CritReadGate* crit_gate_{nullptr};  // --crit-read-gate: null, or the pipeline's gate
     Prewake* prewake_{nullptr};         // --prewake: null when off
     std::vector<std::thread> readers_;  //!< last: they start in the constructor
     mutable std::mutex mu_;

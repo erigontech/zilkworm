@@ -43,8 +43,6 @@ struct Bytes32Hash {
     }
 };
 
-class HotContracts;
-
 class TxPool {
   public:
     struct Config {
@@ -147,11 +145,6 @@ class TxPool {
     //! replaces the old one. A blob transaction whose sidecar does not match
     //! it is refused whole, so a bad copy cannot shadow the honest one.
     size_t add(const std::vector<Submission>& items);
-
-    //! --hot-warm's scorer: every accepted transaction's `to` goes to it. Set
-    //! before the feeder starts (the pipeline does it in set_txpool); the pool
-    //! keeps it, so a pipeline that goes away leaves a live scorer behind.
-    void set_hot(std::shared_ptr<HotContracts> hot);
 
     //! A block was committed: drop what it included and what it made stale
     //! (any pool transaction whose nonce is now below its sender's).
@@ -317,8 +310,6 @@ class TxPool {
     //! const to_warm can count them. Every write is under mu_ (to_warm holds it
     //! at both of its counting loops), as stats(), which publishes them, does.
     mutable uint64_t warm_skip_fit_{0}, warm_skip_fee_{0}, warm_skip_age_{0};
-    //! --hot-warm's scorer (set_hot), fed by add() outside mu_.
-    std::shared_ptr<HotContracts> hot_;
 };
 
 }  // namespace zilkworm::host

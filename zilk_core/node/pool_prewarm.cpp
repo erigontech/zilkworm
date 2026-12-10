@@ -208,7 +208,6 @@ void BlockPipeline::pool_loop_() {
                         ::zilkworm::DirectState st{std::span<uint8_t>{blob.data(), blob.size()}};
                         if (!st.sanitize()) return;
                         DbHostBackend be{db_, *rt};
-                        be.set_crit_gate(&crit_gate_, CritReadGate::Role::kBackground);  // --crit-read-gate: the pool's pre-execution
                         be.set_flat_cache(round_flat);
                         WitnessRecorder rec;
                         st.attach_host(be, rec);
@@ -252,11 +251,9 @@ void BlockPipeline::pool_loop_() {
                             const auto owner = std::bit_cast<evmc::bytes32>(ahash[ai].bytes);
                             ++ai;
                             {
-                                const CritReadGate::ReadScope unit{&crit_gate_, CritReadGate::Role::kBackground};
                                 n += prefetch::warm_path(db_, *rt, evmc::bytes32{}, owner);
                             }
                             for (size_t k = 0; k < ar.slots.size(); ++k) {
-                                const CritReadGate::ReadScope unit{&crit_gate_, CritReadGate::Role::kBackground};
                                 n += prefetch::warm_path(db_, *rt, owner,
                                                          std::bit_cast<evmc::bytes32>(shash[si++].bytes));
                             }

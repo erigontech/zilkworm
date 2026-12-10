@@ -3981,7 +3981,12 @@ TEST_CASE("The VALID line of engine_newPayload carries the serial pass's meter a
     // ...and say what the block did.
     const auto& p = j["us"]["parts"];
     for (const auto& k : parts) {
-        if (k != "ser_nocap_top") CHECK(p[k].is_number_unsigned());  // the one array
+        if (k == "ser_nocap_top") continue;  // the one array
+        if (k == "crit_inflight") {  // the device inflight histogram: a comma string
+            CHECK(p[k].is_string());
+            continue;
+        }
+        CHECK(p[k].is_number_unsigned());
     }
     REQUIRE(j.contains("reuse"));
     CHECK(j["reuse"].contains("fallback") == (fallback_every != 0));
@@ -5630,8 +5635,7 @@ TEST_CASE("The VALID line of engine_newPayload carries the re-speculation's figu
                                           "respec_stolen",   "respec_late",      "respec_fed",       "respec_dead",
                                           "respec_unmodelled", "respec_gas_out", "respec_gas_in", "respec_heavy",
                                           "respec_stop_us",
-                                          "respec_map_us",   "respec_mapw_us",   "respec_wait_us",   "respec_check_us",
-                                          "respec_grace_n",
+                                          "respec_map_us",   "respec_wait_us",   "respec_check_us",  "respec_grace_n",
                                           "respec_grace_claimed", "respec_grace_us", "respec_late_txs",
                                           "respec_late_queued", "respec_late_us"};
     const auto peak = std::find(parts.begin(), parts.end(), "warm_wr_mf");  // the last of the warming's (--warm-reads)

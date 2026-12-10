@@ -20,9 +20,8 @@
 // (shallowest first, after the flat dump tier), go into the node cache through fill_at(rt head): taken only
 // while the cache is tagged with the read txn's head, under the tag lock, so a later commit's apply /
 // write-through / unwind moves the entry like any other, and a fill read before a commit never lands after it.
-// Gate on node B: every read is a --crit-read-gate background unit, and slot_window keeps the refill to the
-// slot's quiet part (slot_open). A cache wipe (either cache's clears count moves) rebuilds the queue from the
-// recorder's in-memory ranking.
+// slot_window (node B) keeps the refill to the slot's quiet part (slot_open). A cache wipe (either cache's
+// clears count moves) rebuilds the queue from the recorder's in-memory ranking.
 
 #pragma once
 
@@ -43,7 +42,6 @@
 
 #include <zilk_core/node/absence_filter.hpp>  // AbsentPacer
 #include <zilk_core/node/cache_persist.hpp>    // NodeKeyRow
-#include <zilk_core/node/crit_read_gate.hpp>
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/pipeline_util.hpp>  // CgroupSample
@@ -97,7 +95,7 @@ class WarmRefill {
         uint64_t max_node_keys{2'000'000};    //!< positions kept from a stale node dump (66 B each)
         uint64_t paths_max{0};                //!< --warm-refill-paths: score16/score2 keys whose trie paths are walked
                                               //!< when no node dump serves (cold node cache); 0 off
-        CritReadGate* crit_gate{nullptr};     //!< every refill read is a background unit (inert at width 0)
+        std::function<void()> read_probe;    //!< tests: called inside every refill read
         bool slot_window{false};              //!< --warm-refill-slot-window (node B): slot_open gates the reads
         SlotWindow window{};
         const std::atomic<int64_t>* reply_ms{nullptr};  //!< unix ms of the last reply (null: none)

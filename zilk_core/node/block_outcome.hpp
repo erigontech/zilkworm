@@ -18,7 +18,7 @@
 
 #include <zilk_core/core/execution/tx_capture.hpp>  // NocapTx
 #include <zilk_core/dev/parallel_folds.hpp>  // RootUs
-#include <zilk_core/node/crit_read_gate.hpp>  // --crit-read-gate's buckets
+#include <zilk_core/node/read_meter.hpp>  // the device inflight meter's buckets
 #include <zilk_core/node/host_types.hpp>  // Error
 #include <zilk_core/node/write_coalescing.hpp>  // CoalesceReport
 
@@ -143,21 +143,17 @@ struct Outcome {
         //! --warm-reads: the paths of each class (written in the block / read-only) and the warming threads' own major
         //! faults over each class's pre-reply drain. A key a later transaction writes is in the written class.
         uint32_t warm_ro_keys{0}, warm_wr_keys{0}, warm_ro_mf{0}, warm_wr_mf{0};
-        //! --crit-read-gate, with --log-detail: the width the gate ran at (0 off; the members below
-        //! print only when on), the background units that had to wait and their summed wait us, and
-        //! the store device's inflight reads at one in sixteen of the engine's database lookups, by
-        //! bucket: 0, 1-2, 3-4, 5-8, 9-16, 17-32, 33-64, 65+.
-        uint32_t crit_gate{0}, crit_held{0}, crit_held_us{0}, crit_samples{0};
-        std::array<uint32_t, CritReadGate::kBuckets> crit_inflight{};
-        //! --slice-mode: the detector's us per store-device read and reads/s (EWMA 1/8) at the block's start,
-        //! and the background gate width a slice held the readers at (0 out of a slice).
-        uint32_t slice_ewma_us{0}, slice_reads_s{0}, slice_width{0};
+        //! --read-meter with --log-detail: the store device's inflight reads at one in sixteen of the engine's
+        //! database lookups, by bucket: 0, 1-2, 3-4, 5-8, 9-16, 17-32, 33-64, 65+.
+        bool crit_meter{false};
+        uint32_t crit_samples{0};
+        std::array<uint32_t, ReadMeter::kBuckets> crit_inflight{};
         //! The re-speculation of the transactions the serial pass would find stale
         //! (Config::respec, respec.hpp), in none of the sums.
         //! Glossary: docs/host-exec/valid-line.md.
         struct Respec {
             uint32_t mode{0}, predicted{0}, queued{0}, run{0}, held{0}, failed{0}, missed{0}, false_pred{0}, stolen{0},
-                     late{0}, fed{0}, dead{0}, unmodelled{0}, gas_out{0}, gas_in{0}, heavy{0}, stop_us{0}, map_us{0}, mapw_us{0},
+                     late{0}, fed{0}, dead{0}, unmodelled{0}, gas_out{0}, gas_in{0}, heavy{0}, stop_us{0}, map_us{0},
                      wait_us{0}, check_us{0};
             //! The grace (--respec-claim-grace-us), beside `stolen`: queued second captures the serial pass gave the
             //! threads a moment to claim (grace_n), of which a thread took within it (grace_claimed -- the pass then
@@ -480,18 +476,12 @@ struct Outcome {
     size_t spec_left{0};
     //! The release cap asked for by --exec-start-cap-us(-choices) for this block; unset when neither is given.
     std::optional<uint32_t> exec_cap_us;
-    //! The block's --exec-start random arm (1 = pipelined); unset otherwise.
-    std::optional<bool> exec_start_arm;
-    //! --exec-start pipelined: the pass's waits on a capture still to come before the barrier's release, and their us.
-    std::optional<uint32_t> pipe_waits, pipe_wait_us;
     //! The block's late-sweep arm under --respec-late-sweep random; unset otherwise.
     std::optional<bool> late_sweep_arm;
     //! The block's --read-memo random arm; unset otherwise.
     std::optional<bool> read_memo_arm;
     //! --read-memo: the engine's reads the block memo answered; the workers' entries in it.
     uint32_t memo_hits{0}, memo_puts{0};
-    //! The block's --respec-plan random arm (1 = the plan's sweep on a worker); unset otherwise.
-    std::optional<bool> respec_plan_arm;
     //! The block's --spec-race-serial random arm; unset otherwise.
     std::optional<bool> srace_arm;
     //! The block's --map3-async random arm; unset otherwise.
@@ -525,10 +515,6 @@ struct Outcome {
     //! The block's --warm-reads arm when the flag is late or random (1 = the read-only paths warm after the reply); unset
     //! otherwise.
     std::optional<bool> warm_reads_arm;
-    //! --slice-mode: the detector ran for this block; it said in-slice; and, random, whether the block ran the slice
-    //! policy (unset otherwise).
-    bool slice_ran{false}, slice_in{false};
-    std::optional<bool> slice_arm;
     //! --spec-race-serial on this block: races begun, won by the pass / the worker, ties (pass's run used, worker done
     //! before the cancel), worker runs dropped, the pass's run time in races it won or tied / lost (us).
     struct SerialRace {

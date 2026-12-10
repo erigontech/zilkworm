@@ -395,9 +395,7 @@ class HostDb {
     // callers that outlive the txn must (unit 04 §4.3, seam C). An overlay hit
     // is copied into the transaction's scratch, which lives as long.
     std::optional<AccountRow> get_account(const Txn&, const evmc::address&) const;
-    //! touch=false: a warm-up read scores no --hot-warm touch.
-    std::optional<evmc::bytes32> get_storage(const Txn&, const evmc::address&,
-                                             const evmc::bytes32& slot, bool touch = true) const;
+    std::optional<evmc::bytes32> get_storage(const Txn&, const evmc::address&, const evmc::bytes32& slot) const;
     std::optional<ByteView> get_code(const Txn&, const evmc::bytes32& code_hash) const;
     std::optional<ByteView> get_node(const Txn&, const evmc::bytes32& node_hash) const;
 

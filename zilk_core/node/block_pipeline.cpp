@@ -43,8 +43,6 @@
 #include <zilk_core/node/arm_draw.hpp>
 #include <zilk_core/node/bundle_assembler.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
-#include <zilk_core/node/hot_contracts.hpp>
-#include <zilk_core/node/slot_track.hpp>
 #include <zilk_core/node/index_trie.hpp>
 #include <zilk_core/node/np_scan.hpp>
 #include <zilk_core/node/arm_draw.hpp>
@@ -513,7 +511,6 @@ void fit_reader_budget(const HostDb& db, BlockPipeline::Config& cfg) {
 BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
     : db_{db},
       cfg_{std::move(cfg)},
-      crit_gate_{cfg_.crit_read_gate},
       shared_nodes_{cfg_.shared_node_cache_bytes, cfg_.cache_policy,
                     cfg_.cache_owner_cap_pct * cfg_.shared_node_cache_bytes / 100},
       // The cap is a share of the slot table -- the only flat table it bounds
@@ -523,20 +520,9 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
                   cfg_.cache_owner_cap_pct * (cfg_.flat_cache_bytes * FlatCache::kSlotPercent / 100) /
                       100} {
     flat_cache_.set_keep_pool_fills(cfg_.pool_fill_keep);
-    if (cfg_.crit_read_gate > 0 && cfg_.log_detail) {
-        // --crit-read-gate's meter: the store device's inflight file, resolved once here.
-        crit_gate_.open_meter(cfg_.test_hooks != nullptr ? cfg_.test_hooks->crit_dev_inflight : std::string{},
-                               db_.path().string());
-    }
-    if (cfg_.slice_mode != SliceMode::kOff) {
-        // --slice-mode: the store device's own read await; the path resolves once, the sampler thread runs until
-        // the destructor. A device that cannot be resolved leaves the detector closed: never a slice.
-        slice_detector_.open(cfg_.test_hooks != nullptr && !cfg_.test_hooks->slice_dev_stat.empty()
-                                   ? cfg_.test_hooks->slice_dev_stat
-                                   : store_dev_stat_path(db_.path().string()));
-        slice_detector_.set_thresholds(cfg_.slice_on_us, cfg_.slice_off_us);
-        slice_detector_.set_idle_exit_ms(cfg_.slice_idle_exit_ms);
-        slice_detector_.start();
+    if (cfg_.read_meter && cfg_.log_detail) {
+        // The device inflight meter: its file resolves once here (--read-meter; --log-detail prints it).
+        read_meter_.open_meter(std::string{}, db_.path().string());
     }
     // Batch mode reads its ancestors out of the window (the headers of blocks
     // the database does not hold exist only there); with the cache off, the
@@ -690,7 +676,7 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         // The readers of a block's certain keys (--p4-certain) and of its scout misses (--spec-scout): their own
         // threads, so the reads run beside execution and never on the engine thread. Four for the certain keys:
         // the speculative workers' reads are the other half of the drive's queue depth (see Config::warm_width).
-        certain_ = std::make_unique<CertainPrefetch>(db_, flat_cache_, readers, &crit_gate_, prewake_.get());
+        certain_ = std::make_unique<CertainPrefetch>(db_, flat_cache_, readers, prewake_.get());
     }
     if (respec_enabled(cfg_)) {
         // The re-speculation's own threads (respec.hpp): the speculative pool runs one batch at a time and its threads are
@@ -700,33 +686,6 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
     }
     // Made here: threads made by the engine thread inherit its one-CPU pin.
     if (cfg_.early_storage_fold && cfg_.early_fold_threads > 0) early_pool_ = std::make_unique<EarlyFoldPool>(cfg_.early_fold_threads, prewake_.get());
-    if (cfg_.hot_warm) {
-        hot_contracts_ = std::make_shared<HotContracts>(
-            db_, HotContracts::Config{.halflife_s = static_cast<double>(cfg_.hot_warm_halflife_s),
-                                      .top_frac = cfg_.hot_warm_top_frac,
-                                      .budget_bytes = cfg_.hot_warm_bytes,
-                                      .rewarm_s = cfg_.hot_warm_rewarm_s});
-        // The thread walks nothing until a payload has run (HotWarm::run), and
-        // busy_ is what it watches to stop for the next one's arrival.
-        page_track_ = PageTrack::for_map(".mdbx");  // the state map's leaf pages; null: no accounting
-        PageTrack* none = nullptr;
-        if (page_track_ && !g_page_track.compare_exchange_strong(none, page_track_.get())) page_track_.reset();  // one tracker per process
-        sys_println(std::string{"{\"hotwarm\":\"page_track\",\"on\":"} + (page_track_ ? "true" : "false") +
-                    ",\"pages\":" + std::to_string(page_track_ ? page_track_->pages() : 0) + "}");
-        if (cfg_.hot_warm_prune_s > 0) {  // the hook costs a lookup per storage read: only a prune needs it
-            slot_track_ = std::make_unique<SlotTrack>();
-            SlotTrack* no_slots = nullptr;
-            if (!g_slot_track.compare_exchange_strong(no_slots, slot_track_.get())) slot_track_.reset();  // one per process
-        }
-        hotwarm_ = std::make_unique<HotWarm>(db_, hot_contracts_, &busy_, cfg_.engine_cpu, true, page_track_.get(),
-                                             HotWarm::PageOpts{.report_s = cfg_.hot_warm_report_s,
-                                                               .prune_s = cfg_.hot_warm_prune_s,
-                                                               .prune_pageout = cfg_.hot_warm_prune_pageout,
-                                                               .persist = cfg_.hot_warm_persist,
-                                                               .head = [this] { return head().number; }},
-                                             &pool_round_, slot_track_.get(),
-                                             cfg_.mem_pressure_adapt ? pressure_.flag() : nullptr);
-    }
     if (cfg_.absent_filter != AbsenceFilter::Mode::kOff) {
         absent_ = std::make_shared<AbsenceFilter>(cfg_.absent_filter);
         db_.set_absent_filter(absent_);  // reads probe, commit_block/unwind_to insert
@@ -807,7 +766,7 @@ void BlockPipeline::start_warm_refill(const std::filesystem::path& dump_dir, boo
                               .nodes = shared_nodes_.enabled() ? &shared_nodes_ : nullptr,
                               .node_dump_dir = node_dump_dir, .node_dump_loaded = node_dump_loaded,
                               .paths_max = cfg_.warm_refill_paths,
-                              .crit_gate = &crit_gate_, .slot_window = cfg_.warm_refill_slot_window,
+                              .slot_window = cfg_.warm_refill_slot_window,
                               .reply_ms = &reply_ms_, .recorder = warm_rec_.get(),
                               // A refill fill = mdbx at the flat tag: overlay empty (this gate, per chunk), txn head ==
                               // tag at open (open_at_tag_), tag unmoved at the fill (the reader epoch, admit_locked).
@@ -823,19 +782,10 @@ void BlockPipeline::start_warm_refill(const std::filesystem::path& dump_dir, boo
 BlockPipeline::~BlockPipeline() {
     warm_refill_.reset();  // joins its readers before the cache and the store they read go
     fill_warm_.reset();  // joins its thread and persists the cursor before anything it reads goes
-    hotwarm_.reset();  // joins the warmer before the store it walks goes away
     certain_.reset();  // joins the certain readers before the cache and the store they read go away
     if (absent_thread_.joinable()) {
         absent_stop_.store(true);
         absent_thread_.join();
-    }
-    if (slot_track_) {
-        SlotTrack* mine = slot_track_.get();
-        g_slot_track.compare_exchange_strong(mine, nullptr);
-    }
-    if (page_track_) {  // readers stop counting before the bitmaps go; another pipeline's tracker stays
-        PageTrack* mine = page_track_.get();
-        g_page_track.compare_exchange_strong(mine, nullptr);
     }
     {
         std::lock_guard lk{sdrv_mu_};
@@ -887,12 +837,6 @@ void BlockPipeline::set_txpool(TxPool* pool) {
     if (pool_ != nullptr && !pool_thread_.joinable()) {
         pool_thread_ = std::thread([this] { pool_loop_(); });
     }
-    // --hot-warm's feed: the pool hands every accepted transaction's `to` to the scorer.
-    if (pool_ != nullptr && hot_contracts_) pool_->set_hot(hot_contracts_);
-}
-
-std::string BlockPipeline::hotwarm_json() const {
-    return hotwarm_ ? hotwarm_->json() : std::string{};
 }
 
 std::string BlockPipeline::fill_json() const {
@@ -1035,12 +979,10 @@ std::string BlockPipeline::absent_json() const {
 std::string BlockPipeline::pressure_json() const {
     if (!cfg_.mem_pressure_adapt) return {};
     std::lock_guard lk{refault_mu_};  // note() writes plain members; the reader takes the same lock
-    const HotWarm::Stats hw = hotwarm_ ? hotwarm_->stats() : HotWarm::Stats{};
     return std::string{",\"pressure\":{\"on\":"} + (pressure_.active() ? "1" : "0") +
            ",\"blocks\":" + std::to_string(pressure_.blocks()) + ",\"blocks_on\":" + std::to_string(pressure_.blocks_on()) +
            ",\"entered\":" + std::to_string(pressure_.entered()) +
-           ",\"rf_base\":" + std::to_string(static_cast<int64_t>(pressure_.baseline())) +
-           ",\"hw_churn\":" + std::to_string(hw.churn_held) + ",\"hw_scaled\":" + std::to_string(hw.scaled) + "}";
+           ",\"rf_base\":" + std::to_string(static_cast<int64_t>(pressure_.baseline())) + "}";
 }
 
 std::optional<Bytes> BlockPipeline::witness(uint64_t block) const {
@@ -1550,29 +1492,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     if (cfg_.extent_prefault != ExtentPrefault::kOn || cfg_.extent_prefault_random) {
         out.extent_pf_arm = static_cast<uint8_t>(ext_pf);
     }
-    // --slice-mode: the block's slice arm, from the store device's own read await (the detector's EWMA), set
-    // here so the gate's width covers everything this block and its after-reply work reads. Off, nothing is
-    // sampled and the gate keeps its flag's width.
-    bool slice = false;
-    if (cfg_.slice_mode != SliceMode::kOff && block.header.number != 0) {
-        slice_detector_.sample();
-        const SliceState ss = slice_detector_.state();
-        out.slice_ran = true;
-        out.slice_in = ss.in_slice;
-        out.us.slice_ewma_us = ss.ewma_us;
-        out.us.slice_reads_s = ss.reads_s;
-        slice = ss.in_slice &&
-                (cfg_.slice_mode == SliceMode::kOn ||
-                 (cfg_.slice_mode == SliceMode::kRandom && slice_arm(block.header.number)));
-        if (cfg_.slice_mode != SliceMode::kOn) out.slice_arm = slice;
-        const unsigned cap = cfg_.warm_width != 0 ? cfg_.warm_width : 64;
-        unsigned w = slice ? slice_width(ss.reads_s, cfg_.slice_read_budget_ms, cfg_.slice_min_width, cap) : 0;
-        if (slice && cfg_.crit_read_gate > 0) w = std::min(w, cfg_.crit_read_gate);
-        crit_gate_.set_width(slice ? w : cfg_.crit_read_gate);
-        if (slice) out.us.slice_width = w;
-    } else if (cfg_.slice_mode != SliceMode::kOff) {
-        crit_gate_.set_width(cfg_.crit_read_gate);  // no slice at the genesis block: the gate's own width
-    }
     if (cfg_.chain == nullptr) {
         out.status = Outcome::Status::kInternalError;
         out.internal = Error::kBadPayload;
@@ -1739,22 +1658,19 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         //! --log-detail (§1.7.1): the engine class's entry samples and whether to meter at all.
         bool meas;
         uint64_t eng_wall0, eng_cpu0;
-        //! --crit-read-gate with --log-detail: the gate's counters at execute()'s start.
+        //! The device inflight meter's samples at execute()'s start (--read-meter with --log-detail).
         bool crit_meas;
-        CritReadGate::Meters crit0;
-        CritReadGate& crit_gate;
+        ReadMeter::Meters crit0;
+        ReadMeter& meter;
         ~TotalUs() {
             const auto t1 = clock::now();
             o.us.pipeline = static_cast<uint32_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
             if (crit_meas) {
-                const auto m1 = crit_gate.meters();
-                o.us.crit_gate = crit_gate.width();
-                o.us.crit_held = static_cast<uint32_t>(std::min<uint64_t>(m1.held - crit0.held, UINT32_MAX));
-                o.us.crit_held_us = static_cast<uint32_t>(std::min<uint64_t>(
-                    (m1.held_ns - crit0.held_ns) / 1000, UINT32_MAX));
+                const auto m1 = meter.meters();
+                o.us.crit_meter = true;
                 o.us.crit_samples = static_cast<uint32_t>(std::min<uint64_t>(m1.samples - crit0.samples, UINT32_MAX));
-                for (unsigned k = 0; k < CritReadGate::kBuckets; ++k) {
+                for (unsigned k = 0; k < ReadMeter::kBuckets; ++k) {
                     o.us.crit_inflight[k] = static_cast<uint32_t>(std::min<uint64_t>(m1.inflight[k] - crit0.inflight[k],
                                                                            UINT32_MAX));
                 }
@@ -1784,9 +1700,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             o.us.probe = faults.spent_us();
             exit0 = clock::now();
         }
-    } total_us{out, t_sync, t_leave, faults, mf_start, mf_thread_start, rb_start, faults_closed, t_exit0, cfg_.log_detail, eng_wall0,
-               eng_cpu0, cfg_.crit_read_gate > 0 && cfg_.log_detail,
-               cfg_.crit_read_gate > 0 && cfg_.log_detail ? crit_gate_.meters() : CritReadGate::Meters{}, crit_gate_};
+    } total_us{out, t_sync, t_leave, faults, mf_start, mf_thread_start, rb_start, faults_closed, t_exit0, cfg_.log_detail,
+               eng_wall0, eng_cpu0, cfg_.read_meter && cfg_.log_detail,
+               cfg_.read_meter && cfg_.log_detail ? read_meter_.meters() : ReadMeter::Meters{}, read_meter_};
 
     // Step 1. The Engine API contract, not an optimisation: a payload whose
     // parent we do not have is SYNCING, which is exactly what a consensus
@@ -1856,7 +1772,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
 
         // Every value the recorder sees is as of the parent block.
         auto& backend = held->backend.emplace(db_, *w, cfg_.verify_account_trie);
-        backend.set_crit_gate(&crit_gate_, CritReadGate::Role::kEngine);  // --crit-read-gate: the serial pass's lookups
+        backend.set_read_meter(&read_meter_);  // the device inflight meter samples the serial pass's lookups
         backend.set_flat_cache(flat_reader);
         // --read-memo: off on the overlay and in a re-run; no putter of the last block is alive (joined at its hand-over).
         if (read_memo_) {
@@ -2058,7 +1974,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                            shared_nodes_.enabled() ? &shared_nodes_ : nullptr, skip_prewarm_,
                                            held->spec_jobs, held->spec_chains, held->node_cache, held->reuse_table,
                                            held->warm_queue, held->warm_late_queue, held->respec, held->anc_set,
-                                           plan.on_overlay() ? db_.overlay() : nullptr, &crit_gate_, slice);
+                                           plan.on_overlay() ? db_.overlay() : nullptr);
         if (read_memo_ && read_memo_->open()) sp.read_memo = read_memo_.get();
         if (cfg_.log_detail) {
             for (const auto& tx : block.transactions) {
@@ -2080,9 +1996,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             sp.scout_miss_budget = cfg_.spec_scout_miss_budget_random
                                        ? (scout_budget_arm(block.header.number) ? 16u : 0u)
                                        : cfg_.spec_scout_miss_budget;
-            // --slice-mode: the scout's first slice_scout_budget misses are read for real, so its reads are the
-            // drive's (critical, ahead of the warming) before a placeholder sends the key to the background readers.
-            if (slice && sp.scout) sp.scout_miss_budget = std::max(sp.scout_miss_budget, cfg_.slice_scout_budget);
             out.us.scout_budget = sp.scout_miss_budget;
             if (cfg_.spec_scout != Config::Scout::kOn) out.scout_arm = sp.scout;
             out.us.scout_ewma_us = sa.ewma_us;
@@ -2282,11 +2195,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         backend.set_double_read(nullptr);
         chain.set_applied_observer(nullptr);
         backend.set_cold_keys(nullptr);  // Z6M_RACE_COVER: the runs above are the real run's; nothing after is
-        if (reuse_table && sp.pipelined) {
-            reuse_table->pipe_hold = nullptr;  // it reads the pass, which a re-run does not keep
-            out.pipe_waits = reuse_table->pipe_waits;
-            out.pipe_wait_us = static_cast<uint32_t>(std::min<uint64_t>(reuse_table->pipe_waited_us, UINT32_MAX));
-        }
         if (early) early->finish_loop();
         if (early && cfg_.test_hooks != nullptr && cfg_.test_hooks->early_fold_settle) early->settle();
         // The serial pass is over: what the re-speculation has not run is of no use, and its threads must be gone before
@@ -2482,7 +2390,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 r.heavy = respec->heavy();
                 r.stop_us = us(static_cast<uint64_t>(stop_ns));
                 r.map_us = us(respec->map_ns());
-                r.mapw_us = us(respec->worker_map_ns());  // --respec-plan worker: the sweep's own time, beside the engine's set-up
                 r.wait_us = static_cast<uint32_t>(std::min<uint64_t>(reuse_table->round_two_waited_us, UINT32_MAX));  // kept without the meter
                 r.check_us = us(reuse_table->ser[silkworm::SerialStats::kRespec].ns);                                // the meter's: 0 without it
                 // The grace (--respec-claim-grace-us) and the late sweep (--respec-late-sweep), each beside the figures
@@ -3005,9 +2912,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                 continue;
                             }
                             mine += [&] {
-                                // --crit-read-gate: the engine joins these threads (pf_join), so their
-                                // reads are awaited work: critical, never held.
-                                const CritReadGate::ReadScope unit{&crit_gate_, CritReadGate::Role::kCritical};
                                 return prefetch::warm_path(db_, *rt, j2.first, j2.second, nullptr, &node_cache,
                                                            sp.shared);
                             }();
@@ -3732,7 +3636,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                 [this, &h, snap = &*rt](const prefetch::PathJob& j) -> size_t {
                                     if (cfg_.test_hooks && cfg_.test_hooks->warm_class_probe_for_test)
                                         cfg_.test_hooks->warm_class_probe_for_test(j, 2);
-                                    const CritReadGate::ReadScope unit{&crit_gate_, CritReadGate::Role::kBackground};
                                     return prefetch::warm_path(db_, *snap, j.first, j.second, nullptr, &h.node_cache,
                                                               shared_nodes_.enabled() ? &shared_nodes_ : nullptr);
                                 },
