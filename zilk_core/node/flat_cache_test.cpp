@@ -3843,6 +3843,15 @@ TEST_CASE("Plan 4 meters over a pipeline: double read, re-exec classes, static c
             CHECK((r.cls == 2) == (r.nq != 0));
             CHECK(r.nq <= 3);
         }
+        // The race meter's rows tile the no-capture runs and the waits that got a capture (no serial race here).
+        CHECK(o.race_rows.size() == o.us.ser.nocap_n + o.race_tx.n);
+        for (const auto& r : o.race_rows) {
+            CHECK(r.i < 12);
+            CHECK(r.cls <= 1);
+            CHECK(r.pool <= 1);
+            CHECK((r.cls == 1) == (r.waited == 1));
+            CHECK(r.start_us >= -1);
+        }
         // The chain meter: engaged iff the plan ran; its rows are the re-exec rows, in_ <= uin_ <= all.
         CHECK(o.chain_plan.has_value() == (o.us.respec.mode == 1));
         if (o.chain_plan) {
@@ -4931,6 +4940,22 @@ TEST_CASE("The awaited capture's db wait stays read-sized under a slow meter",
     CHECK(db_us < db_n * 1000);
     CHECK(j["race_tx_cpu_us"].get<uint64_t>() <= j["race_tx_wall_us"].get<uint64_t>());
     CHECK(db_us <= j["race_tx_wall_us"].get<uint64_t>());
+    // The race meter's rows: every waited-for capture is a row of class 1, and their cold reads are the
+    // awaited runs' cold reads; the no-capture runs are the rest.
+    const auto& rows = j["race_tx"];
+    CHECK(rows.size() == j["us"]["parts"]["ser_nocap_n"].get<uint64_t>() + n_waits);
+    uint64_t awaited_rows = 0, awaited_cold = 0;
+    for (const auto& r : rows) {
+        CHECK(r["c"].get<unsigned>() <= 1);
+        CHECK(r["ps"].get<unsigned>() <= 1);
+        CHECK(r["st"].get<int64_t>() >= -1);
+        if (r["c"].get<unsigned>() != 1) continue;
+        ++awaited_rows;
+        awaited_cold += r["cr"].get<uint64_t>();
+        CHECK(r["aw"].get<unsigned>() == 1);
+    }
+    CHECK(awaited_rows == n_waits);
+    CHECK(awaited_cold == db_n);
     // The awaited tx's own gas (M2): the last waited-for capture's transaction had a gas
     // limit, and its run used no more of it than the limit allows.
     const auto gas = j["race_tx_gas"].get<uint64_t>();
@@ -4973,7 +4998,7 @@ TEST_CASE("The --log-detail off attribution: the short line carries none of it, 
     const auto j = nlohmann::ordered_json::parse(line.substr(line.find('{')));
     // None of the four members, by name or as a group.
     for (const auto& k : {"tclass", "coldmiss", "cp_cold_us", "flat_miss_absent", "refault", "mem", "race_tx_n",
-                          "race_tx_wall_us", "race_tx_majflt", "reexec_tx", "chain_plan",
+                          "race_tx_wall_us", "race_tx_majflt", "reexec_tx", "race_tx", "chain_plan",
                           "ser_reexec_notqueued_never_n", "ser_reexec_notqueued_late_n", "poolsplit"}) {
         CAPTURE(k);
         CHECK_FALSE(j.contains(k));
@@ -5003,6 +5028,7 @@ TEST_CASE("The --log-detail off attribution: the short line carries none of it, 
     CHECK(out.attrib.engine_off_us == 0);
     CHECK(out.race_tx.n == 0);
     CHECK(out.reexec_tx.empty());  // the flag off keeps no re-exec rows
+    CHECK(out.race_rows.empty());  // nor race meter rows
     CHECK_FALSE(out.chain_plan.has_value());
     CHECK(out.us.ser.reexec_nq_never == 0);
     CHECK(out.us.ser.reexec_nq_skipped == 0);

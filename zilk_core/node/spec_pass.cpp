@@ -24,6 +24,7 @@
 #include <zilk_core/node/pipeline_util.hpp>  // leave_engine_cpu
 #include <zilk_core/node/prefetch.hpp>  // warm_path
 #include <zilk_core/node/scout_backend.hpp>
+#include <zilk_core/node/race_cover.hpp>  // Z6M_RACE_COVER
 
 namespace zilkworm::host {
 
@@ -473,11 +474,16 @@ void SpecPass::worker(unsigned t) {
                 }
                 const auto& txn = block.transactions[i];
                 const int64_t trace_t0 = ::silkworm::ser_trace_now();
-                if (capture && trace_t0 != 0) be.set_cold_log(&reuse_table->slot(i).cold);
+                if (capture && (trace_t0 != 0 || race_cover)) be.set_cold_log(&reuse_table->slot(i).cold);
                 const uint64_t miss0 = scouting ? scout_be->misses() : 0;
                 const uint64_t queued0 = scouting ? scout_be->queued_total() : 0;
                 if (scouting) scout_be->begin_run();
                 const auto t_s0 = clock::now();
+                // --log-detail race meter: the run's start, us after the launch, for the serial pass's rows.
+                if (meas_tx) {
+                    reuse_table->note_run_start(i, static_cast<uint64_t>(std::max<int64_t>(
+                        0, std::chrono::duration_cast<std::chrono::microseconds>(t_s0 - t_launch0).count())));
+                }
                 // --spec-race-serial: the run stops if the pass finishes i first (kMarkCancelled).
                 const uint64_t gas0 = proc->cumulative_gas_used();
                 const bool ran = !scouting && reuse_table && reuse_table->serial_race && txn.authorizations.empty()
@@ -827,6 +833,7 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
     // that was given none -- warms from the queues until they are empty and every worker has finished publishing, at
     // most Config::warm_width of them at a time (the others wait for a place). With --warm-reads late the read-only
     // queue is left for the after-reply drain.
+    race_cover = race_cover_on() && cfg.log_detail;  // Z6M_RACE_COVER: once per block, not per run
     t_launch0 = clock::now();
     *prewarm_launcher = std::thread([this, W] {
         leave_engine_cpu(cfg.engine_cpu);  // not the engine's pin

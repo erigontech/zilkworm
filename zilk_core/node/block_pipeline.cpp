@@ -10,6 +10,7 @@
 #include <cassert>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -56,6 +57,7 @@
 #include <zilk_core/node/spec_chains.hpp>
 #include <zilk_core/node/spec_pass.hpp>
 #include <zilk_core/node/warm_queue.hpp>
+#include <zilk_core/node/race_cover.hpp>
 #include <zilk_core/node/write_set.hpp>
 #include <zilk_core/print.hpp>
 
@@ -260,6 +262,73 @@ BlockPipeline::Outcome::Micros::Serial serial_figures(const silkworm::SerialStat
     for (unsigned i = 0; i < Id::kLaps; ++i) f.marks += st.phase[i].n;
     return f;
 }
+
+//! Z6M_RACE_COVER: one key of a placeholder run's read set, as ColdRead's kind (0 account, 1 slot, 2 code).
+struct CoverKey {
+    uint8_t kind;
+    evmc::address a;
+    evmc::bytes32 k;
+    bool operator==(const CoverKey& o) const noexcept {
+        return kind == o.kind && std::memcmp(&a, &o.a, sizeof a) == 0 && std::memcmp(&k, &o.k, sizeof k) == 0;
+    }
+};
+
+struct CoverKeyHash {
+    size_t operator()(const CoverKey& x) const noexcept {
+        uint64_t h = 1469598103934665603ull ^ x.kind;
+        for (const uint8_t b : x.a.bytes) h = (h ^ b) * 1099511628211ull;
+        for (const uint8_t b : x.k.bytes) h = (h ^ b) * 1099511628211ull;
+        return static_cast<size_t>(h);
+    }
+};
+
+//! Z6M_RACE_COVER: the placeholder run's backend. Every key it touches is recorded; a slot miss is a
+//! placeholder (zero), an account or code read is the pre-state's real row -- a zero balance aborts the
+//! transaction before its slots (m6-scout's scout), and a code must be there to run at all. Reads go
+//! straight to the block's snapshot: no flat cache, no warming, no meter.
+class PlaceholderBackend final : public ::zilkworm::HostBackend {
+  public:
+    PlaceholderBackend(const HostDb& db, const HostDb::Txn& txn, std::vector<::silkworm::ColdRead>& keys) noexcept
+        : db_{db}, txn_{txn}, keys_{keys} {}
+    bool get_account(const evmc::address& addr, ::zilkworm::Account& out) const noexcept override {
+        keys_.push_back({0, addr, {}, 0});
+        const auto row = db_.get_account(txn_, addr);
+        if (!row) return false;
+        out = row->to_pod(addr);
+        return true;
+    }
+    bool get_storage(const evmc::address& addr, const evmc::bytes32& key, evmc::bytes32& out) const noexcept override {
+        keys_.push_back({1, addr, key, 0});
+        out = evmc::bytes32{};
+        return false;
+    }
+    ByteView get_code(const evmc::bytes32& code_hash) const noexcept override {
+        keys_.push_back({2, {}, code_hash, 0});
+        const auto body = db_.get_code(txn_, code_hash);
+        return body ? *body : ByteView{};
+    }
+    std::optional<ByteView> get_node(const evmc::bytes32& hash) const noexcept override {
+        return db_.get_node(txn_, hash);
+    }
+    std::optional<std::pair<evmc::bytes32, ByteView>> get_node_at(const evmc::bytes32& owner,
+                                                              std::span<const uint8_t> path) const noexcept override {
+        return db_.get_node_at(txn_, owner, path);
+    }
+
+  private:
+    const HostDb& db_;
+    const HostDb::Txn& txn_;
+    std::vector<::silkworm::ColdRead>& keys_;
+};
+
+//! Z6M_RACE_COVER: the placeholder runs' witness sink -- nothing of them may leave.
+struct CoverNullSink final : ::zilkworm::WitnessSink {
+    void note_account(const evmc::address&, const ::zilkworm::Account&) noexcept override {}
+    void note_absent_account(const evmc::address&) noexcept override {}
+    void note_storage(const evmc::address&, const evmc::bytes32&, const evmc::bytes32&) noexcept override {}
+    void note_code(const evmc::bytes32&, ByteView) noexcept override {}
+    void note_node(const evmc::bytes32&, ByteView) noexcept override {}
+};
 
 //! The reaper holds at most this many blocks' worth (queued and being freed together); a block that finds
 //! it so busy frees its own on the spot. Two: one being freed while the next block has just been answered.
@@ -2056,6 +2125,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             reuse_table->meas = cfg_.log_detail;
             reuse_table->pool_stamped = pool_stamped;
             reuse_table->rebase_acct = rebase_acct;  // the state's arm, for the capture commit
+            if (cfg_.log_detail) reuse_table->enable_race_meter();
+            if (race_cover_on() && cfg_.log_detail) {
+                // Z6M_RACE_COVER: the serial backend's mdbx answers, by transaction. Behind --log-detail too
+                // (a measurement mode), never an inherited env on a timed live node.
+                reuse_table->cover.keys.resize(block.transactions.size() + 2);
+                backend.set_cold_keys(&reuse_table->cover);
+            }
         }
         auto& warm_queue = held->warm_queue;  // engaged when the warming is shared (SpecPass::launch)
         auto& spec_chains = held->spec_chains;
@@ -2179,6 +2255,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         const auto t_ins1 = clock::now();
         backend.set_double_read(nullptr);
         chain.set_applied_observer(nullptr);
+        backend.set_cold_keys(nullptr);  // Z6M_RACE_COVER: the runs above are the real run's; nothing after is
         if (reuse_table && sp.pipelined) {
             reuse_table->pipe_hold = nullptr;  // it reads the pass, which a re-run does not keep
             out.pipe_waits = reuse_table->pipe_waits;
@@ -2199,6 +2276,64 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         out.us.dbl_n = static_cast<uint32_t>(std::min<uint64_t>(dbl.n, UINT32_MAX));
         out.us.dbl_first_us = static_cast<uint32_t>(std::min<uint64_t>(dbl.first_ns / 1000, UINT32_MAX));
         out.us.dbl_second_us = static_cast<uint32_t>(std::min<uint64_t>(dbl.second_ns / 1000, UINT32_MAX));
+        if (race_cover_on() && cfg_.log_detail && reuse_table && !reuse_table->cover.keys.empty()) {
+            // Z6M_RACE_COVER, off the clock and after the pass: each transaction whose real run read at least
+            // 100 cold keys runs again as a placeholder scout on the block's pre-state, and the keys it touches
+            // are compared with the keys the real run read. The rows are (tx, real, found, touched).
+            // A throw here is the meter's own: the block's answer stands as it was.
+            try {
+                const auto rules_c = silkworm::protocol::rule_set_factory(*cfg_.chain);
+                size_t heavy = 0, real_tot = 0, found_tot = 0, touch_tot = 0;
+                const uint64_t cover_us0 = steady_wall_ns();
+                std::string rows;
+                std::unordered_set<CoverKey, CoverKeyHash> real_set, touch_set;
+                std::vector<::silkworm::ColdRead> touch;
+                for (size_t i = 0; rules_c != nullptr && i < block.transactions.size(); ++i) {
+                    // The real run's cold keys: the pass's own reads (no capture) and the worker's, which the
+                    // hook's cold log records into the capture.
+                    real_set.clear();
+                    for (const auto& k : reuse_table->cover.keys[i + 1]) {
+                        real_set.insert(CoverKey{k.kind, k.addr, k.key});
+                    }
+                    for (const auto& k : reuse_table->slot(i).cold) {
+                        real_set.insert(CoverKey{k.kind, k.addr, k.key});
+                    }
+                    if (real_set.size() < 100) continue;
+                    touch.clear();
+                    auto blob_c = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
+                    ::zilkworm::DirectState state_c{std::span<uint8_t>{blob_c.data(), blob_c.size()}};
+                    if (!state_c.sanitize()) continue;
+                    PlaceholderBackend backend_c{db_, *w, touch};
+                    CoverNullSink sink_c;
+                    state_c.attach_host(backend_c, sink_c);
+                    for (size_t a = 0; a < ancestors.size(); ++a) {
+                        state_c.insert_header(ancestors[a], entry_hash(anc_set->hashes[a]));
+                    }
+                    silkworm::ExecutionProcessor proc_c{block, *rules_c, state_c, *cfg_.chain};
+                    silkworm::Receipt receipt_c;
+                    proc_c.execute_transaction(block.transactions[i], receipt_c);
+                    touch_set.clear();
+                    for (const auto& k : touch) touch_set.insert(CoverKey{k.kind, k.addr, k.key});
+                    size_t found = 0;
+                    for (const auto& k : touch_set) found += real_set.count(k);
+                    ++heavy;
+                    real_tot += real_set.size();
+                    found_tot += found;
+                    touch_tot += touch_set.size();
+                    rows += (heavy == 1 ? "[" : ",[") + std::to_string(i) + "," +
+                            std::to_string(real_set.size()) + "," + std::to_string(found) + "," +
+                            std::to_string(touch_set.size()) + "]";
+                }
+                if (heavy != 0) {
+                    sys_println(std::string{"{\"race_cover\":{\"block\":"} + std::to_string(block.header.number) +
+                                ",\"heavy\":" + std::to_string(heavy) + ",\"real\":" + std::to_string(real_tot) +
+                                ",\"found\":" + std::to_string(found_tot) + ",\"touch\":" + std::to_string(touch_tot) +
+                                ",\"us\":" + std::to_string((steady_wall_ns() - cover_us0) / 1000) + ",\"rows\":[" + rows +
+                                "]}}");
+                }
+            } catch (...) {
+            }
+        }
         if (reuse_table) {
             const auto& rs = reuse_table->stats;
             out.reuse_used = true;
@@ -2268,6 +2403,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 out.pub_us.resize(reuse_table->size());
                 for (size_t i = 0; i < out.pub_us.size(); ++i) out.pub_us[i] = reuse_table->pub_us(i);
                 out.reexec_tx = rs.rx_tx;
+                out.race_rows = rs.race_rows;
             }
             out.reuse_first_mismatch = rs.first_mismatch;
             out.us.ser = serial_figures(reuse_table->ser);
@@ -2449,6 +2585,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             again.reuse_top_conflicts = out.reuse_top_conflicts;
             again.us.ser = out.us.ser;  // the serial pass that had the table, like the figures above
             again.reexec_tx = out.reexec_tx;
+            again.race_rows = out.race_rows;
             again.chain_plan = out.chain_plan;
             again.us.respec = out.us.respec;
             // The re-run ran without the pass (execute() takes no FrontPass),
