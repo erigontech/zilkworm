@@ -430,8 +430,7 @@ def series(db, window="1h", now=None, roles=mb.ROLES):
         c = cov.setdefault(int(t // bucket), [0, 0])
         c[0] += 1
         c[1] += int(i < len(done) and done[i][0] <= n)
-    gas = sorted(p[9] for p in points if p[9])
-    tot["gas_p50"] = gas[(len(gas) - 1) // 2] if gas else None
+    tot["gas_p50"] = pctl([p[9] for p in points if p[9]], .5)
     tot["blocks"], tot["settled_blocks"] = sum(c[0] for c in cov.values()), sum(c[1] for c in cov.values())
     jumps = db.execute("SELECT count(*), coalesce(sum(last_block-first_block+1), 0) FROM skipped_span WHERE at>=?", (since,)).fetchone()
     tot["jumps"], tot["skipped_blocks"] = jumps[0], jumps[1]

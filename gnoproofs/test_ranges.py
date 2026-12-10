@@ -287,6 +287,9 @@ class Series(unittest.TestCase):
         t = ranges.series(today(), "1h", now=NOW)["totals"]["latency"]
         self.assertEqual(t["settled"], {"n": 2, "p50": 49.0, "p90": 49.0, "p99": 49.0, "max": 49.0})
         self.assertEqual((ranges.pctl([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], .9), ranges.pctl([], .5)), (9, None))
+        db = today()
+        db.execute("UPDATE settlement SET gas_used=4000000 WHERE terminal_number=100")
+        self.assertEqual(ranges.series(db, "1h", now=NOW)["totals"]["gas_p50"], 4000000)  # nearest rank of an even count
 
     def test_cost_needs_a_configured_price_for_money(self):
         tot = {"gas_p50": 4_600_000, "blocks_per_range": 10, "ranges_per_day": 1700}
