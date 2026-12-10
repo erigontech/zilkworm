@@ -1595,6 +1595,20 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                              job.out.us.db_code + job.out.race_tx.db_us)
                                         : std::string{}) +
                                 (detail ? tclass_json(job.out) : std::string{}) +
+                                // --log-detail: the engine backend's cache hits (memo hits included) acc,slot,code, then their us
+                                (detail ? ",\"flat_main\":[" + std::to_string(job.out.flat_main_acc_hits) + "," +
+                                              std::to_string(job.out.flat_main_slot_hits) + "," +
+                                              std::to_string(job.out.flat_main_code_hits) + "," +
+                                              std::to_string(job.out.flat_main_acc_hit_us) + "," +
+                                              std::to_string(job.out.flat_main_slot_hit_us) + "," +
+                                              std::to_string(job.out.flat_main_code_hit_us) + "]"
+                                        : std::string{}) +
+                                (job.out.read_memo_arm ? ",\"read_memo\":" + std::to_string(*job.out.read_memo_arm ? 1 : 0)
+                                                       : std::string{}) +
+                                (job.out.memo_puts != 0 || job.out.memo_hits != 0
+                                     ? ",\"memo_hits\":" + std::to_string(job.out.memo_hits) +
+                                           ",\"memo_puts\":" + std::to_string(job.out.memo_puts)
+                                     : std::string{}) +
                                 (detail ? race_tx_json(job.out) : std::string{}) +
                                 (detail ? coldmiss_json(job.out) : std::string{}) +
                                 (detail ? coldmiss_static_json(job.out) : std::string{}) +
