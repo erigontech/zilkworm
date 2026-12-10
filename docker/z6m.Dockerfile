@@ -247,7 +247,7 @@ RUN set -eu; \
     groupadd -g 10001 z6m && useradd -u 10001 -g 10001 -d /data -M -s /usr/sbin/nologin z6m; \
     mkdir -p /data /keys /config /secrets && chown z6m:z6m /data /keys; \
     if [ -d /opt/z6m/src/contracts ]; then chown -R z6m:z6m /opt/z6m/src/contracts; fi
-ENV PATH=/opt/z6m/bin:/opt/foundry/bin:${PATH} \
+ENV PATH=/opt/z6m/bin:/opt/zisk/bin:/opt/foundry/bin:${PATH} \
     ZISK_BUNDLE=${ZISK_BUNDLE} \
     ZISK_VERSION=${ZISK_VERSION} \
     Z6M_GUEST_SHA256=${ZISK_GUEST_SHA256} \
