@@ -86,6 +86,7 @@ class LiveSlice(unittest.TestCase):
             self.assertTrue(ranges.gpu_work_ms("airbender", w), w)
             self.assertTrue(r["public_values"] and indexer.decode_publics(r["public_values"])["schemaOk"], dict(r))
             self.assertTrue((sr["wrap"]["remoteStageMs"] or {}).get("l1Wrap") and sr["wrap"]["proofBytes"], sr)
+            self.assertTrue(sr["wrap"]["at"] < r["proven_at"], sr)
         spans = self.q("SELECT count(*) FROM span_publics WHERE prover_id=?", AB)[0][0]
         self.assertEqual(spans, sum(1 for e in self.ab if e.get("stage") == "batch" and e.get("status") == "done"))
         blocks = self.q("SELECT count(*), sum(public_values IS NOT NULL) FROM proof WHERE prover_id=?", AB)[0]

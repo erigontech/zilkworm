@@ -593,7 +593,7 @@ class Indexer:
                 sr = json.loads(r[0] or "{}")
                 sr[stage] = {"real": not mock, "basis": basis, "gpu": e.get("gpu"), "tool": e.get("tool"),
                              "hardwareId": e.get("hardwareId"), "proveMs": e.get("proveMs"),
-                             "proofBytes": e.get("proofBytes"),
+                             "proofBytes": e.get("proofBytes"), "at": t,
                              "remoteStageMs": e.get("remoteStageMs") if isinstance(e.get("remoteStageMs"), dict) else None}
                 if stage == "settle":
                     sr[stage]["breakdown"] = {k: e[k] for k in SETTLE_MS if e.get(k) is not None} or None

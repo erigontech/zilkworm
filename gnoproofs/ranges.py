@@ -163,6 +163,12 @@ def leg(a, full=False, system="zisk"):
     return out
 
 
+def ready_at(a):
+    """When the leg's own proof was ready: its wrap done event, else the range done time."""
+    w = (json.loads(a["stage_real"] or "{}").get("wrap") or {}).get("at")
+    return w if w is not None else a["proven_at"]
+
+
 def line(key, legs, sett, last_ts, now, active, explorers, full=False, scanned=None):
     """One range: legs by system, settlement, state and the two delays after its last block."""
     first, last = key
@@ -187,7 +193,8 @@ def line(key, legs, sett, last_ts, now, active, explorers, full=False, scanned=N
     for name, _, _ in SYSTEMS:
         x = out[name]
         if x is not None:
-            x["ready_ms"] = round((x["at"] - last_ts) * 1000) if x.get("at") is not None and last_ts is not None else None
+            at = ready_at(legs[name]) if x.get("state") == "proved" else None
+            x["ready_ms"] = round((at - last_ts) * 1000) if at is not None and last_ts is not None else None
     st = mb.settle_state(row, {"settlements": [mb.settlement(s) for s in sett]}, explorers)
     if st.get("status") == "reported" and dropped(st.get("l1_block"), st.get("contract"), st.get("at"), now, scanned or {}):
         st = dict(st, state="failed", reason="posted, but no RangeVerified log on chain: " + DROPPED)

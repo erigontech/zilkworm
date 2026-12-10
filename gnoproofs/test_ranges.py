@@ -115,6 +115,15 @@ class Lines(unittest.TestCase):
         d = ranges.detail(db, 101, 110, now=NOW)
         self.assertEqual((d["zisk"]["ready_ms"], d["airbender"]["ready_ms"]), (34000, 30000))
 
+    def test_ready_ms_from_each_legs_own_wrap_done(self):
+        db = today()
+        t = last_ts(db, 110)
+        db.execute("UPDATE aggregate SET proven_at=? WHERE range_from=101", (t + 40,))
+        db.execute("UPDATE aggregate SET stage_real=? WHERE prover_id=? AND range_from=101", (json.dumps({"wrap": {"at": t + 25.5}}), Z))
+        db.execute("UPDATE aggregate SET stage_real=? WHERE prover_id=? AND range_from=101", (json.dumps({"wrap": {"at": t + 27.2}}), AB))
+        d = ranges.detail(db, 101, 110, now=NOW)
+        self.assertEqual((d["zisk"]["ready_ms"], d["airbender"]["ready_ms"]), (25500, 27200))
+
     def test_reported_settlement_is_confirming_not_settled(self):
         db = today()
         db.execute("DELETE FROM settlement WHERE terminal_number=110")
