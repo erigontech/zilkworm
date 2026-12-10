@@ -193,8 +193,8 @@ The service cannot rebuild effects from the window. The guest builds the entries
 | Effects | `eez_effects_test`: a synthetic `[load, user, delivery]` block gives the oracle's entries, actions and `P`; tampered sourceHash, gas or chainId, unpaired load, mixed order, group without live, failed system transaction, unauthorized proxy, nonzero callGas, missing event, 0x45 in an earlier block are rejected |
 | Checkpoints | `eez_checkpoint_probe`: prefix roots of 630 (after tx 2, 4, 5) and 2175 (1, 2, 3) equal the recorded ones |
 | Captured batches | `testdata/capture-*` (timeless blob 205..210, live 211..216 with 2 inbound and 1 outbound group, live 217..222 with 1 outbound group): guest `P` equals the service digest of the signer's calldata under the derived vkey, and that calldata under the signer's raw vkey equals the digest the signer signed (`eez_prover_tests` `Captured*`, `eez_guest_check` `cap_*`) |
-| Captured negatives | one flipped blob byte, other or flipped commitment, flipped proof, other L1 parent, live flag cleared, 0x45 source hash or chain id changed with the transactions root fixed, gas above the system cap, a group in an intermediate block: all-zero public values |
-| Negatives | Link, tampered RLP and witness, bad envelope, K out of range, wrong network, non-empty terminal block, wrong commitment or proof, wrong n, cut record, nonzero flag bits: all-zero public values |
+| Captured negatives | one flipped blob byte, other or flipped commitment, flipped proof, other L1 parent, live flag cleared, 0x45 source hash or chain id changed with the transactions root fixed, gas above the system cap, a group in an intermediate block: native run exits nonzero; on ZisK, all-zero public values |
+| Negatives | Link, tampered RLP and witness, bad envelope, K out of range, wrong network, non-empty terminal block, wrong commitment or proof, wrong n, cut record, nonzero flag bits: native run exits nonzero; on ZisK, all-zero public values |
 
 ## Host builds
 

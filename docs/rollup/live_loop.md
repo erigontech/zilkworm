@@ -1,6 +1,6 @@
 # The live loop proves every block at the tip and settles on a local anvil or on Sepolia
 
-`rollup/live/z6m_live.py` makes a block proof of each block of a chain as soon as `z6m_node` has it, and settles ranges of proven blocks (10 by default) on `GnosisRangeVerifier`. Only settlement waits. Settlement goes to a local anvil (chain 31337, the default) or, with `--settle-chain sepolia`, to Sepolia (chain 11155111) and nowhere else (`settlement_deployments.md`). Hoodi is not used. The driver is described in `driver.md`; the contract in `settlement.md`.
+`rollup/live/z6m_live.py` makes a block proof of each block of a chain as soon as `z6m_node` has it, and settles ranges of proven blocks (10 by default) on `GnosisRangeVerifier` (one leg) or `GnosisRangeVerifierMulti` (`--legs zisk,airbender`, the live setup). Only settlement waits. Settlement goes to a local anvil (chain 31337, the default) or, with `--settle-chain sepolia`, to Sepolia (chain 11155111) and nowhere else (`settlement_deployments.md`). Hoodi is not used. The driver is described in `driver.md`; the contract in `settlement.md`.
 
 | Source chain | `chain` | `chain_id` | `z6m_node` | Role |
 |---|---|---|---|---|
@@ -320,7 +320,7 @@ A kept `deployment.json` for Chiado stops the loop in state `error` ("deployment
 
 | Do not | Why |
 |---|---|
-| Point `anvil_rpc` at Gnosis mainnet, Chiado or any public RPC | The loop refuses any settlement RPC that is not loopback with chain id 31337; `MockZiskVerifier` refuses off 31337. With `--settle-chain sepolia` the loop posts to Sepolia through the signer's own guards (`settlement_deployments.md`) |
+| Point `anvil_rpc` at Gnosis mainnet, Chiado or any public RPC | The loop refuses any settlement RPC that is not loopback with chain id 31337; `MockZiskVerifier` refuses every chain but 31337 and 7331 (the EEZ devnet L1). With `--settle-chain sepolia` the loop posts to Sepolia through the signer's own guards (`settlement_deployments.md`) |
 | Reuse a Chiado `deployment.json` or store with the Gnosis config | Anchor and terminal hashes belong to the other chain |
 | Pin a different `elf_sha256` without rebuilding | The loop refuses to start, and the guest refuses each block (`Z6M_ZISK_ELF_SHA256`) |
 

@@ -116,7 +116,9 @@ The pinned prover crates carry six patches applied by `cargo_44g.sh` (`prover/pr
 
 Stages are base, unrolled recursion, unified recursion, compression and the L1 wrap. `prove-range` checks that the wrap's `publicInput` equals `keccak256` of the executed public values. `airbender_l1_calldata` is a separate crate because the encoder's crate enables `deterministic_pow`, which must stay off in the prover. On upstream's own L1 artifact it reproduces upstream's calldata and verified mark byte for byte.
 
-## A real Gnosis range proves in about 32 seconds
+## History: a single-pass range proof took about 32 seconds
+
+This section and the next three describe the layout before the in-proof join (guest program b7afee01, one Airbender range proof per range). The live layout is "The Airbender leg joins two 5-block batches inside the proof".
 
 Range proofs ran on one GPU with the 44 GiB arena (45.5 GB VRAM at every size, peak host RSS 47.4 GB). Times in milliseconds.
 
@@ -129,25 +131,25 @@ Range proofs ran on one GPU with the 44 GiB arena (45.5 GB VRAM at every size, p
 
 The wrap costs about 12 s at any size; base proving grows with cycles. Setup (about 20 s) is paid once per process. The per-block guest program on the same pin proves block 49672610 (54.2M cycles) in a median 3,706 ms.
 
-## The Airbender program identity is the recursion chain hash
+## History: the Airbender program identity is the recursion chain hash
 
 | Item | Value |
 |---|---|
-| `programVK` of the Airbender leg | `0x46414bf7c4765cdcd58ab161d1dd2c50c6cf95b25f29f1f75bf774b63a41d05a` |
+| Single range `programVK` of guest b7afee01 (replaced; the live joined key is in the key table below) | `0x46414bf7c4765cdcd58ab161d1dd2c50c6cf95b25f29f1f75bf774b63a41d05a` |
 | Source | Registers x18..x25 of the L1 wrap's final state (`auxInput`) |
 | Depends on | Rollup guest program b7afee01, the 7c1e269 pessimistic verifier programs, and zero unrolled recursion layers |
 | Reproduce | Any `prove-range` or `prove-range-dir` with that guest program (`statement.json` or event field `auxInput`) |
 
 The key is the recursion chain hash the host computes for the guest program (its .bin and .text, the recursion verifier programs and the recursion depth). The wrap's `auxInput` equals it, and `prove-range` refuses a proof whose `auxInput` differs from the artifact's chain hash. Upstream's `compute_trusted_params` stops before the L1 wrap, so setups alone do not give it; the chain hash of the artifact at the pinned depth does.
 
-The key also depends on the recursion depth. Left to itself the pipeline adds one unrolled recursion layer once the base proof is large (about 440M cycles and up for this guest program), and that depth wraps to `0x0ccdc5b815da1e328ed4e8ca0b9aace15866f722889070106402970d747d14e3`. Live 10-block ranges cross that size, so the range commands default `RECURSION_UNROLLED_LAYERS` to 0 and every range carries the key above.
+The key also depends on the recursion depth. Left to itself the pipeline adds one unrolled recursion layer once the base proof is large (about 440M cycles and up for this guest program), and that depth wraps to `0x0ccdc5b815da1e328ed4e8ca0b9aace15866f722889070106402970d747d14e3`. Live 10-block ranges cross that size, so the range commands default `RECURSION_UNROLLED_LAYERS` to 0 and every single range proof of that guest program carried the key above. The joined key of the in-proof join does not depend on the batches' recursion depth.
 
 | Unrolled layers | Base proof | `auxInput` |
 |---|---|---|
 | 0 (pinned) | Any size | `0x46414bf7...d05a` |
 | 1 (pipeline's own choice) | About 440M cycles and up | `0x0ccdc5b8...14e3` |
 
-## Range 49672610..49672619 is accepted on Sepolia by both legs
+## History: range 49672610..49672619 is accepted on Sepolia by both legs
 
 The range was already settled by ZisK. The Airbender range proof commits the same `keccak256` of the public values, `0x78e14a02e8...9a4b`.
 
@@ -168,7 +170,7 @@ Calldata above the 128 KiB argument limit is signed by digest in `settle_signer.
 | A range at the head | Needs a new `GnosisRangeVerifierMulti` anchored just before it (`deploy_settlement.sh --airbender-program <auxInput>`) |
 | Tool | `submit_range_multi.sh` by hand, or the live loop in test mode on Sepolia (`live_loop.md`), which deploys a Multi per anchor over the six reused contracts |
 
-## The live loop settles every range 2 of 2 on a local anvil
+## History: the live loop settled every range 2 of 2 on a local anvil
 
 `z6m_live.py --legs zisk,airbender` (`live_proving.md` step 11a) proves each 10-block range with ZisK on one card and with the resident Airbender range prover on the other, checks that the two 256-byte public values are equal, and sends both proofs to `GnosisRangeVerifierMulti` (threshold 2).
 
@@ -219,15 +221,17 @@ With `--airbender-batch-blocks 5` the Airbender leg proves blocks N+1..N+5 while
 | Range alignment | `--range-align 10`: every anchor and terminal is a multiple of 10; the blocks before the first aligned anchor are recorded as skipped with reason `range alignment` |
 | Retired | `AirbenderBatchAdapter` and its mid triple, `deploy_settlement.sh --airbender-batches`; earlier the per-block Airbender feed and shared resident |
 
-| Negative case | Where it fails |
-|---|---|
-| Batches not contiguous | Prover refuses before aggregating (GPU run: "the batches are not contiguous"); the aggregation program panics, so no proof exists |
-| Swapped order | Same (GPU run with batch 2 proved first) |
-| Frame that does not hash to the batch output | Pipeline pre-check; aggregation program panics |
-| Other chain id or schema, non-zero tail | Prover and aggregation program |
-| Batch proof of another program | Pipeline verification of the batch artifact; chain outside the accepted set in the aggregation program |
-| One or three batches | Pipeline count check; aggregation program proof count |
-| A batch statement, another range, the AB3 key or the single range key on L1 | `AirbenderVerifierAdapter`: `PublicValuesMismatch` or `ProgramMismatch` (real proof, `AirbenderJoinedRange.t.sol`) |
+Every recorded GPU negative stopped at the host pre-check (`range_dir.rs`, `batches.rs`) before the aggregation program ran. The aggregation program's own panics are the backstop, shown by its 16 unit tests, not by a GPU run.
+
+| Negative case | First stop (host) | Backstop |
+|---|---|---|
+| Batches not contiguous | Prover refuses before aggregating (GPU run: "the batches are not contiguous") | Aggregation program panics, so no proof exists |
+| Swapped order | Same (GPU run with batch 2 proved first) | Same |
+| Frame that does not hash to the batch output | Pipeline pre-check | Aggregation program panics |
+| Other chain id or schema, non-zero tail | Prover frame join | Aggregation program |
+| Batch proof of another program | Pipeline verification of the batch artifact | Chain outside the accepted set in the aggregation program |
+| One or three batches | Pipeline count check | Aggregation program proof count |
+| A batch statement, another range, the AB3 key or the single range key on L1 | | `AirbenderVerifierAdapter`: `PublicValuesMismatch` or `ProgramMismatch` (real proof, `AirbenderJoinedRange.t.sol`) |
 
 | Key | Value |
 |---|---|
