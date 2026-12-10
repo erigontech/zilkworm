@@ -365,10 +365,6 @@ dl.refs .meta{display:flex;flex-wrap:wrap;gap:4px 14px;margin-top:4px;font-size:
 .inc .why{min-width:0;flex:1 1 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--ink2)}
 .inc .open{color:var(--ink3)}
 
-dl.explain{display:grid;grid-template-columns:minmax(0,230px) minmax(0,1fr);margin:6px 0 0;max-width:1040px}
-dl.explain dt{font:500 17px/1.35 var(--serif);font-variation-settings:"opsz" 30;padding:11px 24px 11px 0;border-top:1px solid var(--rule)}
-dl.explain dd{margin:0;padding:11px 0;border-top:1px solid var(--rule);color:var(--ink2);font-size:15px;line-height:1.55}
-dl.explain dt:first-of-type,dl.explain dd:first-of-type{border-top:0}
 /* essay (EEZ explainer) */
 .essay{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:28px 56px;margin-top:10px}
 .essay .prose{columns:2;column-gap:40px;font-size:14.5px;line-height:1.65;grid-column:1/-1}
@@ -433,9 +429,6 @@ svg.cpu{display:block;width:100%;height:56px;overflow:visible}
   .front .lb{border-left:0;padding-left:0;border-top:1px solid var(--rule);padding-top:18px}
   .notes{columns:1}
   .essay .prose,.essay details .defs{columns:1}
-  dl.explain{grid-template-columns:minmax(0,1fr)}
-  dl.explain dt{padding-bottom:2px}
-  dl.explain dd{border-top:0;padding-top:0}
   .cols3,.ovgrid{grid-template-columns:minmax(0,1fr)}
 }
 @media (max-width:759px){
