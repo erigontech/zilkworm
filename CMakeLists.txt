@@ -267,6 +267,7 @@ if(BUILD_TESTING)
       zilk_core/node/keccak_memo_batch_test.cpp
       zilk_core/node/db_trace_test.cpp
       zilk_core/node/host_db_test.cpp
+      zilk_core/node/prewake_test.cpp
       zilk_core/node/steady_sync_test.cpp
       zilk_core/node/warm_queue_test.cpp
       zilk_core/node/warm_tool_test.cpp

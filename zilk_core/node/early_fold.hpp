@@ -119,7 +119,7 @@ class EarlyFoldSet {
 //! The fold threads, kept across blocks; one block's set runs on them at a time.
 class EarlyFoldPool {
   public:
-    explicit EarlyFoldPool(unsigned threads) : pool_{threads} {}
+    explicit EarlyFoldPool(unsigned threads, Prewake* prewake = nullptr) : pool_{threads, prewake} {}
     void launch(std::shared_ptr<EarlyFoldSet> set);
 
   private:

@@ -672,31 +672,34 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         if (batch_.active()) db_.set_overlay(&batch_);
         overlay_quiet_.store(!batch_.active(), std::memory_order_release);  // a restart begins with a catch-up
     }
-    // The speculative workers.
+    // The speculative workers. The waker is made first; its touch thread skips while executing_.
+    if (cfg_.prewake != Prewake::Mode::kOff) {
+        prewake_ = std::make_unique<Prewake>(cfg_.prewake, cfg_.engine_cpu, &executing_);
+    }
     const unsigned n = std::max({cfg_.prewarm_threads, cfg_.prefetch_threads, 2u});
-    pool_threads_ = std::make_unique<ThreadPool>(n);
+    pool_threads_ = std::make_unique<ThreadPool>(n, prewake_.get());
     if (cfg_.front_overlap) {
         // The front pass's own workers (front_begin): decode, raw-byte hash and
         // senders of one payload while the engine thread goes on. Its size
         // follows the pool's, whose sender pass it takes over -- the same work
         // wants the same width.
-        front_pool_ = std::make_unique<ThreadPool>(n);
+        front_pool_ = std::make_unique<ThreadPool>(n, prewake_.get());
     }
     if (cfg_.read_memo || cfg_.read_memo_random) read_memo_ = std::make_unique<BlockReadMemo>();
     if (const unsigned readers = certain_readers(cfg_); readers != 0) {
         // The readers of a block's certain keys (--p4-certain) and of its scout misses (--spec-scout): their own
         // threads, so the reads run beside execution and never on the engine thread. Four for the certain keys:
         // the speculative workers' reads are the other half of the drive's queue depth (see Config::warm_width).
-        certain_ = std::make_unique<CertainPrefetch>(db_, flat_cache_, readers, &crit_gate_);
+        certain_ = std::make_unique<CertainPrefetch>(db_, flat_cache_, readers, &crit_gate_, prewake_.get());
     }
     if (respec_enabled(cfg_)) {
         // The re-speculation's own threads (respec.hpp): the speculative pool runs one batch at a time and its threads are
         // warming trie paths when the serial pass starts.
         const unsigned t = cfg_.respec_threads;
-        respec_pool_ = std::make_unique<ThreadPool>(t);
+        respec_pool_ = std::make_unique<ThreadPool>(t, prewake_.get());
     }
     // Made here: threads made by the engine thread inherit its one-CPU pin.
-    if (cfg_.early_storage_fold && cfg_.early_fold_threads > 0) early_pool_ = std::make_unique<EarlyFoldPool>(cfg_.early_fold_threads);
+    if (cfg_.early_storage_fold && cfg_.early_fold_threads > 0) early_pool_ = std::make_unique<EarlyFoldPool>(cfg_.early_fold_threads, prewake_.get());
     if (cfg_.hot_warm) {
         hot_contracts_ = std::make_shared<HotContracts>(
             db_, HotContracts::Config{.halflife_s = static_cast<double>(cfg_.hot_warm_halflife_s),

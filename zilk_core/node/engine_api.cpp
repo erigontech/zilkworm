@@ -34,6 +34,7 @@
 #include <zilk_core/node/cl_stamps.hpp>
 #include <zilk_core/node/jwt.hpp>
 #include <zilk_core/node/arm_draw.hpp>
+#include <zilk_core/node/prewake.hpp>
 #include <zilk_core/node/np_scan.hpp>
 #include <zilk_core/node/pipeline_util.hpp>
 #include <zilk_core/node/witness_store.hpp>
@@ -1461,6 +1462,16 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 ",\"sax\":" + std::to_string(fast && !scanned ? 1 : 0) +
                                 (scanned ? std::string{",\"scan\":1"}
                                          : payload_scan_random_ ? std::string{",\"scan\":0"} : std::string{}) +
+                                // --prewake: the request's arm (random: 0/1), the threads it woke,
+                                // and the lead it had before this handler ran.
+                                (job.prewake_mode != 0
+                                     ? ",\"prewake\":" + std::to_string(job.prewake) +
+                                           (job.prewake
+                                                ? ",\"prewake_wake_us\":" + std::to_string(job.prewake_wake_us) +
+                                                      ",\"prewake_lead_us\":" + std::to_string(job.prewake_lead_us) +
+                                                      ",\"prewake_woken\":" + std::to_string(job.prewake_woken)
+                                                : std::string{})
+                                     : std::string{}) +
                                 // io_stall: the slow-block classifier (glossary: docs/host-exec/valid-line.md).
                                 (detail ? io_stall_json(job.out) : std::string{}) +
                                 (detail
@@ -2530,10 +2541,21 @@ std::string EngineApi::handle(std::string_view body) {
     // The CL-side legs the HTTP server stamped for this request (cl_stamps.hpp); zero
     // when the handler runs without the server (a test, a runner).
     const auto& cl = cl_stamps;
+    // --prewake: the wake the server gave this request (prewake.hpp), zero without it. Taken
+    // once and cleared, so a stamp can never leak into a later request or another test.
+    PrewakeStamp pws = prewake_stamp;
+    prewake_stamp = {};
     const bool stamped = cl.first_byte != ClStamps::clock::time_point{};
     const auto t_first_byte = stamped ? cl.first_byte : t_recv;
     const uint32_t cl_read_us = stamped ? cl_us_between(cl.first_byte, cl.body_done) : 0;
     const uint32_t cl_jwt_us = stamped ? cl_us_between(cl.body_done, cl.jwt_done) : 0;
+    // --prewake's two legs: first byte -> wake (what the server spent before waking) and
+    // wake -> this handler's entry (the lead the wake had before anything of the payload ran).
+    const bool woken = pws.mode != 0 && pws.on != 0;
+    const uint32_t prewake_wake_us = woken && stamped && pws.at >= cl.first_byte
+                                        ? cl_us_between(cl.first_byte, pws.at) : 0;
+    const uint32_t prewake_lead_us = woken && stamped && t_recv >= pws.at
+                                        ? cl_us_between(pws.at, t_recv) : 0;
     // The fast parse (--payload-sax): one pass over the body, taking only what
     // the newPayload branch reads, so the body is never parsed whole into a DOM
     // (what the branch runs on is rebuilt from the strings the pass took -- a
@@ -3225,6 +3247,11 @@ std::string EngineApi::handle(std::string_view body) {
                 job.cl_jwt_us = cl_jwt_us;
                 job.cl_reply_us = cl_stamps.prev_reply_us;
                 job.cl_reply_block = cl_stamps.prev_reply_block;
+                job.prewake_mode = pws.mode;
+                job.prewake = pws.on;
+                job.prewake_woken = pws.woken;
+                job.prewake_wake_us = prewake_wake_us;
+                job.prewake_lead_us = prewake_lead_us;
                 job.head_number = pipe_.head().number;
                 job.block_ts = block_ts;
                 job.gas_used = gas_used;
