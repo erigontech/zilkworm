@@ -34,6 +34,7 @@ compared across runs.
 | `sax` | 1 when this payload's request was parsed by the single-pass SAX parse (`--payload-sax` on, and a body shape it read whole; `EngineApi::payloads_sax_fast()` counts them), 0 the DOM parse -- the flag off, or a shape the pass gave up on (a batch, another method, no method, a repeated key, a value where a string should be) |
 | `scan` | present (1) only when this payload's request was read by the newPayload scanner (`--payload-scan` on; `EngineApi::payloads_scan_fast()` counts them); then `sax` is 0. Absent: the scanner was off or gave up (any shape but the CL's, a transaction not `0x` + an even number of hex digits) and the SAX/DOM parse ran |
 | `scan` (0) | under `--payload-scan random` the line has `scan` 0 or 1 on every block: 1 = this request's draw was the scanner and it took the body, 0 = the draw was the parse, or the scanner gave up (a body outside its shape). Absent without `random` when not scanned |
+| `prewake` | present with `--prewake on` (always 1) or `random` (0/1): the request woke the idle per-block threads at its first body bytes, before the body was read. Absent when the flag is off; `prewake_woken` (threads nudged) and `prewake_lead_us` (first byte -> handler entry, the lead the wake had) follow a 1 |
 | `gas` | the block's gas used |
 | `txs` | the block's transaction count |
 | `witness_bytes` | the size of the block's witness (MFBD), before the log encodes it |
