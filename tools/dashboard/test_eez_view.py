@@ -74,6 +74,14 @@ class EezPage(unittest.TestCase):
             self.assertIn(want, d)
         self.assertLess(p.index('<details class="def">'), p.index('<div class="flowwrap">'))
 
+    def test_wrap_column_says_which_leg_is_post_quantum(self):
+        p = page()
+        self.assertIn('ZisK: ["pilfflonk over BN254", "pairing-based SNARK', p)
+        self.assertIn('Airbender: ["GKR + WHIR over Proth120, keccak256 Merkle commitments", "hash-based: no pairing, no trusted setup, so post-quantum safe.', p)
+        self.assertIn("pessimistic conjecture, not proven", p)
+        self.assertIn("this page makes no such claim for the 2 of 2 as a whole", p)
+        self.assertNotRegex(p, r'(?i)2 of 2[^."]*is post-quantum')
+
     def test_wording_rules(self):
         p = page()
         self.assertNotRegex(p, r"(?i)\bleaf\b")

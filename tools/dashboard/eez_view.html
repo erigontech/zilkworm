@@ -239,6 +239,7 @@ details.more li{margin:2px 0}
   <section class="card tcard">
     <div class="thead"><b>Proof systems</b><span class="small" id="psSub"></span></div>
     <div class="tablewrap" id="ps"></div>
+    <p class="hint" id="psNote"></p>
   </section>
   <section class="card tcard">
     <div class="thead"><b>Batches</b><span class="small" id="bSub"></span></div>
@@ -360,17 +361,24 @@ function tiles(){
   if (ps.Airbender && ps.Airbender.proof_bytes) $("fAir").textContent = kb(ps.Airbender.proof_bytes);
   if (d.threshold) $("fThr").textContent = `threshold ${d.threshold} of ${(d.proof_systems || []).length || d.threshold}`;
 }
+const WRAP = {
+  ZisK: ["pilfflonk over BN254", "pairing-based SNARK on a universal powers-of-tau SRS (trusted setup); not post-quantum safe"],
+  Airbender: ["GKR + WHIR over Proth120, keccak256 Merkle commitments", "hash-based: no pairing, no trusted setup, so post-quantum safe. Soundness under the pessimistic conjecture, not proven"]
+};
 function systems(){
   const d = D, ps = d.proof_systems || [], dv = d.devnet || {};
   $("psSub").textContent = [d.threshold ? `registered by the rollup at threshold ${d.threshold}` : "registered by the rollup", dv.registry ? `registry ${short(dv.registry)}` : null,
     dv.l1_chain_id ? `L1 chain ${dv.l1_chain_id}` : null, d.service && d.service.rollup_id ? `rollup ${d.service.rollup_id}` : null].filter(Boolean).join(" · ");
   const KEY = {ZisK:"--s2", Airbender:"--s1"}, gas = ps.some(x => x.verify_gas);
   clear($("ps")).append(ps.length ? h("table", null, h("thead", null, h("tr", null, h("th", null, "Proof system"), h("th", null, "Address"), h("th", null, "Verifier contract"),
+      h("th", {title:"The final proof the L1 verifier checks, and what its security rests on"}, "L1 wrap"),
       h("th", {title:"pinned by the proof system contract: the ZisK program VK, the Airbender program key"}, "Program key"), h("th", {class:"r"}, "Proof"), gas ? h("th", {class:"r", title:"gas of verify(proof, P), forge, real proofs"}, "Verify gas") : null)),
     h("tbody", null, ps.map(x => h("tr", null, h("td", null, h("span", {class:"g"}, h("i", {style:`display:inline-block;width:3px;height:13px;border-radius:2px;background:var(${KEY[x.name] || "--ink2"})`}), h("b", {style:"font-weight:600"}, x.name))),
-      h("td", null, hexcell(x.address)), h("td", {class:"wrap"}, x.verifier || dash()), h("td", null, hexcell(x.program_key)),
+      h("td", null, hexcell(x.address)), h("td", {class:"wrap"}, x.verifier || dash()),
+      h("td", {class:"wrap", style:"white-space:normal;min-width:30ch;max-width:52ch"}, WRAP[x.name] ? [h("b", {style:"font-weight:600"}, WRAP[x.name][0]), h("div", {class:"small"}, WRAP[x.name][1])] : dash()), h("td", null, hexcell(x.program_key)),
       h("td", {class:"r"}, x.proof_bytes ? kb(x.proof_bytes) : dash()), gas ? h("td", {class:"r"}, x.verify_gas ? int(x.verify_gas) : dash()) : null))))
     : h("div", {class:"empty"}, "No proof system recorded: the service has not started with an events file and none is configured."));
+  $("psNote").textContent = ps.some(x => WRAP[x.name]) ? "Post-quantum safety is stated per wrap; this page makes no such claim for the 2 of 2 as a whole." : "";
 }
 function legCell(l){ return h("td", null, l ? [secs(l.ms), h("span", {class:"small"}, ` · ${kb(l.proof_bytes)}`)] : dash()); }
 function legLine(name, color, l){
