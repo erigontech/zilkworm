@@ -28,7 +28,7 @@ solc_version = "0.8.38"
 evm_version = "osaka"
 via_ir = true
 optimizer_runs = 1
-fs_permissions = [{ access = "read", path = "airbender" }, { access = "read", path = "out" }]
+fs_permissions = [{ access = "read", path = "airbender" }, { access = "read", path = "out" }, { access = "read", path = "../docker/z6m" }]
 
 [fuzz]
 runs = 1024
