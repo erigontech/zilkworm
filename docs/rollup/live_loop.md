@@ -131,7 +131,8 @@ Every 60 s with no job running: job dirs, proof entries and ranges more than 64 
 
 | Store | Rule | Where |
 |---|---|---|
-| Block feed `airbender_events.jsonl` | Cut to its last 20 MB once past 40 MB; the feed state keeps 2000 job ids | `airbender_block_feed.py` |
+| `live/airbender_events.jsonl` | Replaced by its last 20 MB once past 50 MB, like `events.jsonl` | `z6m_live.py` |
+| Block feed state | The feed state keeps 2000 job ids | `airbender_block_feed.py` |
 | Settlement journal `live/settle_journal.json` | One record, overwritten | `settle_signer.py` |
 | Tracker proof copies (`gnoproofs`) | Files older than `retain_proof_files_days` (7) are deleted; block, proof, job time and closed incident rows older than `retain_detail_days` (30); aggregate, settlement and segment rows stay | `gnoproofs/indexer.py` |
 | Prove server job store | `proving_api.md`, "The job store is bounded" | `z6m_prove_server` |
@@ -152,6 +153,7 @@ Every 60 s with no job running: job dirs, proof entries and ranges more than 64 
 | `<run>/live/events.jsonl` | supervisor | Loop events, one JSON object per line; past 50 MB it is replaced atomically by its last 20 MB |
 | `<run>/live/status.json` | supervisor | Heartbeat every 1.5 s from its own thread, independent of node polls, written atomically |
 | `<run>/live/deployment.json` | supervisor | Contract addresses and anchor |
+| `<run>/live/deployments.jsonl` | supervisor | One line per deployment (`address`, `chain`, `chainId`, `anchor`, `reason`, `tx`, `gas`, `deployedAt`) and one per retirement (same fields plus `retiredAt`); append-only, never pruned |
 | `<run>/stores/tip/` | driver | The shared driver store (`driver.md`); job dirs, proof entries and ranges older than 64 blocks below the terminal are pruned after each settle |
 | `<run>/logs/` | supervisor | `block.<n>-<n>.attempt<k>.log`, `range.<f>-<t>.attempt<k>.log`, `<f>-<t>.settle.attempt<k>.{json,err}`, `deploy.log` |
 | `<run>/anvil/` | anvil | State file and log |
