@@ -57,6 +57,7 @@
 #include <zilk_core/node/spec_chains.hpp>
 #include <zilk_core/node/spec_pass.hpp>
 #include <zilk_core/node/warm_queue.hpp>
+#include <zilk_core/node/race_cover.hpp>
 #include <zilk_core/node/write_set.hpp>
 #include <zilk_core/print.hpp>
 
@@ -260,15 +261,6 @@ BlockPipeline::Outcome::Micros::Serial serial_figures(const silkworm::SerialStat
     for (uint32_t i = 0; i < f.nocap_top_n; ++i) f.nocap_top[i] = st.nocap_top[i];
     for (unsigned i = 0; i < Id::kLaps; ++i) f.marks += st.phase[i].n;
     return f;
-}
-
-//! Z6M_RACE_COVER (rig test hook, never the live path): on when the env asks; read once.
-bool race_cover_on() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("Z6M_RACE_COVER");
-        return v != nullptr && v[0] == '1';
-    }();
-    return on;
 }
 
 //! Z6M_RACE_COVER: one key of a placeholder run's read set, as ColdRead's kind (0 account, 1 slot, 2 code).
@@ -2294,8 +2286,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 std::unordered_set<CoverKey, CoverKeyHash> real_set, touch_set;
                 std::vector<::silkworm::ColdRead> touch;
                 for (size_t i = 0; rules_c != nullptr && i < block.transactions.size(); ++i) {
+                    // The real run's cold keys: the pass's own reads (no capture) and the worker's, which the
+                    // hook's cold log records into the capture.
                     real_set.clear();
                     for (const auto& k : reuse_table->cover.keys[i + 1]) {
+                        real_set.insert(CoverKey{k.kind, k.addr, k.key});
+                    }
+                    for (const auto& k : reuse_table->slot(i).cold) {
                         real_set.insert(CoverKey{k.kind, k.addr, k.key});
                     }
                     if (real_set.size() < 100) continue;

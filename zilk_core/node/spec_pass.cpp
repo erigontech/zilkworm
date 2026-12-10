@@ -24,6 +24,7 @@
 #include <zilk_core/node/pipeline_util.hpp>  // leave_engine_cpu
 #include <zilk_core/node/prefetch.hpp>  // warm_path
 #include <zilk_core/node/scout_backend.hpp>
+#include <zilk_core/node/race_cover.hpp>  // Z6M_RACE_COVER
 
 namespace zilkworm::host {
 
@@ -473,7 +474,7 @@ void SpecPass::worker(unsigned t) {
                 }
                 const auto& txn = block.transactions[i];
                 const int64_t trace_t0 = ::silkworm::ser_trace_now();
-                if (capture && trace_t0 != 0) be.set_cold_log(&reuse_table->slot(i).cold);
+                if (capture && (trace_t0 != 0 || race_cover_on())) be.set_cold_log(&reuse_table->slot(i).cold);
                 const uint64_t miss0 = scouting ? scout_be->misses() : 0;
                 const uint64_t queued0 = scouting ? scout_be->queued_total() : 0;
                 if (scouting) scout_be->begin_run();
