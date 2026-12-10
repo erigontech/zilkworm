@@ -500,6 +500,8 @@ struct Outcome {
     std::optional<bool> warm_yield_arm;
     //! The block's --rebase-acct arm when the flag is on or random; unset otherwise.
     std::optional<bool> rebase_acct_arm;
+    //! The block's --loop-code-ref arm when the flag is on or random; unset otherwise.
+    std::optional<bool> loop_code_ref_arm;
     //! The block's --p4-certain arm when the flag is on or random and a front pass ran; unset otherwise.
     std::optional<bool> certain_arm;
     //! The block's --spec-scout arm when the flag is random or auto; unset otherwise.

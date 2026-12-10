@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <cassert>
 #include <cstring>
 #include <vector>
 
@@ -79,6 +80,7 @@ class WitnessRecorder final : public ::zilkworm::WitnessSink {
 
     void note_storage_run(const evmc::address&, const evmc::bytes32& key,
                            const evmc::bytes32& pre_value) noexcept override {
+        assert(run_rec_ != nullptr);  // note_storage_run_begin precedes every run's calls
         ++read_set_generation_;
         run_rec_->slots.emplace_back(key, pre_value);
     }

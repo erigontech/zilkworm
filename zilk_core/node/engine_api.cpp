@@ -1504,6 +1504,9 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                         : std::string{}) +
                                 (job.out.rebase_acct_arm ? ",\"rebase_acct\":" + std::to_string(*job.out.rebase_acct_arm ? 1 : 0)
                                                          : std::string{}) +
+                                (job.out.loop_code_ref_arm ? ",\"loop_code_ref\":" +
+                                                              std::to_string(*job.out.loop_code_ref_arm ? 1 : 0)
+                                                        : std::string{}) +
                                 (job.out.certain_arm ? ",\"certain\":" + std::to_string(*job.out.certain_arm ? 1 : 0)
                                                      : std::string{}) +
                                 (job.out.scout_arm ? ",\"scout\":" + std::to_string(*job.out.scout_arm ? 1 : 0)
