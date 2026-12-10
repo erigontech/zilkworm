@@ -531,6 +531,10 @@ std::string serial_parts_json(const BlockPipeline::Outcome& out) {
     put("reexec_l", s.reexec_l);
     put("reexec_gap1", s.reexec_gap1);
     put("reexec_r", s.reexec_r);
+    // --log-detail: ser_reexec_notqueued by why no second capture was checked.
+    put("reexec_notqueued_never_n", s.reexec_nq_never);
+    put("reexec_notqueued_skipped_n", s.reexec_nq_skipped);
+    put("reexec_notqueued_late_n", s.reexec_nq_late);
     // Re-execs by round-two class: ser_reexec_<class>_{n,us,gas,evm_us}.
     static constexpr const char* kRx[] = {"missed", "failed2", "notqueued", "stolen"};
     static_assert(std::size(kRx) == std::extent_v<decltype(s.rx)>);
@@ -745,7 +749,8 @@ std::string race_tx_json(const BlockPipeline::Outcome& out) {
     // summed over the block's race waits (the wall and the database wait also maxed):
     // the transaction the serial pass waited for, its wall, its thread CPU, its own
     // major faults, the reads that reached mdbx for it and what they waited, and whether
-    // the pool had stamped it. Glossary: docs/host-exec/valid-line.md.
+    // the pool had stamped it, and the serial pass's re-executed transactions, row by row. Glossary:
+    // docs/host-exec/valid-line.md.
     const auto& r = out.race_tx;
     std::string j = ",\"race_tx_n\":" + std::to_string(r.n) +
                     ",\"race_tx_stamped\":" + std::to_string(r.stamped) +
@@ -764,6 +769,17 @@ std::string race_tx_json(const BlockPipeline::Outcome& out) {
     for (size_t i = 0; i < out.pub_us.size(); ++i) {
         if (i != 0) j += ',';
         j += out.pub_us[i] ? std::to_string(*out.pub_us[i]) : std::string{"-1"};
+    }
+    j += ']';
+    // --log-detail: one object per serial re-execution, in tx order: i the tx index, c its class
+    // (ReuseTable::Stats::Rx: 0 missed / 1 failed2 / 2 notqueued / 3 stolen), gu the gas it used, a
+    // the loop's arrival, us after the barrier release.
+    j += ",\"reexec_tx\":[";
+    for (size_t k = 0; k < out.reexec_tx.size(); ++k) {
+        if (k != 0) j += ',';
+        const auto& t = out.reexec_tx[k];
+        j += "{\"i\":" + std::to_string(t.i) + ",\"c\":" + std::to_string(t.cls) + ",\"gu\":" + std::to_string(t.gas) +
+             ",\"a\":" + std::to_string(t.arr_us) + "}";
     }
     j += ']';
     return j;

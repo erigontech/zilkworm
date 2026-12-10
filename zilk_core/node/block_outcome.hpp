@@ -270,6 +270,9 @@ struct Outcome {
             //! sender's nonce (a chain gap), R any other failed check. "none" (no capture) is
             //! spec_exec_missing.
             uint32_t reexec_l{0}, reexec_gap1{0}, reexec_r{0};
+            //! --log-detail: ser_reexec_notqueued split by why no second capture was checked: never queued
+            //! (predicted, no job), skipped (queued, then given up), late (running, not published in time).
+            uint32_t reexec_nq_never{0}, reexec_nq_skipped{0}, reexec_nq_late{0};
             //! Re-execs by round-two class (ReuseTable::Stats::Rx order): count, wall us, gas, us inside transition().
             struct Rx {
                 uint32_t n{0}, us{0}, gas{0}, evm_us{0};
@@ -359,6 +362,9 @@ struct Outcome {
     } race_tx;
     //! --log-detail: per tx index, its first capture's publish time in us after the workers' launch; nullopt: none.
     std::vector<std::optional<uint32_t>> pub_us;
+    //! --log-detail: one row per serial re-execution (ReuseTable::Stats::RxTx): tx index, class, gas, arrival us
+    //! after the barrier release.
+    std::vector<silkworm::ReuseTable::Stats::RxTx> reexec_tx;
     //! --log-detail (redesign-r2-io.md §1.7.3): the block's cold reads that reached
     //! mdbx, by table (accounts, storage, code, nodes): how many, what they waited,
     //! and the histogram of the major faults one read took (0, 1, 2, 3 or more) --

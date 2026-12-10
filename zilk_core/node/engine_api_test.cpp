@@ -932,6 +932,8 @@ TEST_CASE("The serial pass's meter is written as the tail of the VALID line's pa
         {"nocap_n", &s.nocap_n},   {"nocap_first", &s.nocap_first}, {"nocap_mdbx", &s.nocap_mdbx}, {"marks", &s.marks},
         {"mark_ns", &s.mark_ns},
         {"reexec_l", &s.reexec_l}, {"reexec_gap1", &s.reexec_gap1}, {"reexec_r", &s.reexec_r},
+        {"reexec_notqueued_never_n", &s.reexec_nq_never},
+        {"reexec_notqueued_skipped_n", &s.reexec_nq_skipped}, {"reexec_notqueued_late_n", &s.reexec_nq_late},
         {"reexec_missed_n", &s.rx[0].n}, {"reexec_missed_us", &s.rx[0].us}, {"reexec_missed_gas", &s.rx[0].gas},
         {"reexec_missed_evm_us", &s.rx[0].evm_us}, {"reexec_failed2_n", &s.rx[1].n}, {"reexec_failed2_us", &s.rx[1].us},
         {"reexec_failed2_gas", &s.rx[1].gas}, {"reexec_failed2_evm_us", &s.rx[1].evm_us},

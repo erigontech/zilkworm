@@ -2022,6 +2022,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // difference left to pull.
         const uint64_t mf_run = faults.sample();
         const auto t_run = clock::now();
+        // --log-detail: the serial pass starts here; the re-exec rows' arrival times count from it.
+        if (cfg_.log_detail && reuse_table) reuse_table->arr_t0_ns = t_run.time_since_epoch().count();
         dbtrace::mark(dbtrace::kMarkSerial);
         dbtrace::set_role_now(dbtrace::kRoleEngineSerial);
         {
@@ -2218,6 +2220,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 out.race_tx.gas_used = reuse_table->race_tx.last_gas_used;
                 out.pub_us.resize(reuse_table->size());
                 for (size_t i = 0; i < out.pub_us.size(); ++i) out.pub_us[i] = reuse_table->pub_us(i);
+                out.reexec_tx = rs.rx_tx;
             }
             out.reuse_first_mismatch = rs.first_mismatch;
             out.us.ser = serial_figures(reuse_table->ser);
@@ -2225,6 +2228,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.us.ser.reexec_l = rs.reexec_l;
             out.us.ser.reexec_gap1 = rs.reexec_gap1;
             out.us.ser.reexec_r = rs.reexec_r;
+            out.us.ser.reexec_nq_never = rs.rx_nq_never;
+            out.us.ser.reexec_nq_skipped = rs.rx_nq_skipped;
+            out.us.ser.reexec_nq_late = rs.rx_nq_late;
             static_assert(silkworm::ReuseTable::Stats::kRxClasses == std::extent_v<decltype(out.us.ser.rx)>);
             for (unsigned c = 0; c < silkworm::ReuseTable::Stats::kRxClasses; ++c) {
                 const auto& f = rs.rx[c];
@@ -2394,6 +2400,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             again.reuse_first_mismatch = out.reuse_first_mismatch;
             again.reuse_top_conflicts = out.reuse_top_conflicts;
             again.us.ser = out.us.ser;  // the serial pass that had the table, like the figures above
+            again.reexec_tx = out.reexec_tx;
             again.us.respec = out.us.respec;
             // The re-run ran without the pass (execute() takes no FrontPass),
             // so its own us.front is 0: the first run's is the one the VALID
