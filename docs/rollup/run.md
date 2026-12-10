@@ -77,7 +77,7 @@ The tracker config key `display` sets where the pages begin; nothing is deleted 
 
 | Key | Current value | Effect |
 |---|---|---|
-| `display.from_block` | `49718611` | First Gnosis block shown: the block after the anchor (49,718,610) of the settlement contract in use since the 15:20 UTC restart on 2026-12-10, from which every range settled 2 of 2 on Sepolia with no failure or jump. Ranges, gap lines, settlements, contracts (by anchor), incidents, chart series and every count and percentile start there; windows longer than that history show what exists |
+| `display.from_block` | the block after a chosen anchor | First Gnosis block shown. Ranges, gap lines, settlements, contracts, incidents, chart series and every count and percentile start there; windows longer than that history show what exists. Set it to the first range of the settlement in use |
 | `display.eez_run` | `0x25a5cc106eea7138` (the Sepolia run) | EEZ shows that run only: accepted and reverted batches and proved batches no accepted batch replaced; devnet runs, their notes and shape table leave the page |
 | `display.eez` | `"off"` | Gnosis not yet in the EEZ registry: the EEZ page keeps its full layout with empty states and the Sepolia registry facts, and no earlier rollup rows. Remove the key once the Gnosis feed is in |
 

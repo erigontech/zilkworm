@@ -28,11 +28,11 @@ At the moment, the zkVMs integrated are Succint's SP1 Hypercube and ZisK (`prove
 | Item | State |
 |---|---|
 | What is proved | Execution of Gnosis blocks in 10-block ranges by two proof systems (ZisK and Airbender) over one guest program; consensus and finality are not proved |
-| Where it settles | A `GnosisRangeVerifierMulti` contract on Sepolia, accepted only when both proofs verify (2 of 2) |
+| Where it settles | Gnosis Chain is an EEZ rollup (GIP-153), rollup id 2 in the EEZ registry on Sepolia: a range settles when the registry accepts it 2 of 2. The standalone `GnosisRangeVerifierMulti` posting runs as a fallback |
 | Mode | Demo and test mode: gaps are allowed and the contract is replaced after a failure or restart |
 | Not production | Strict mode not run, settle depth 2 blocks with no finality wait, alpha-stage ZisK and an unmerged upstream Airbender verifier |
 
-Start page: [docs/rollup/STATUS.md](docs/rollup/STATUS.md) (live state, measured results, gaps, links to every design record). Dashboards: Overview (node and proving at a glance), Logs, Proofs (ranges, settlement, keys, incidents) and EEZ (batches on a local devnet).
+Start page: [docs/rollup/STATUS.md](docs/rollup/STATUS.md) (live state, measured results, gaps, links to every design record). Dashboards: Node (node and proving at a glance), Logs, Proofs (ranges, settlement, keys, incidents) and EEZ (rollup 2 batches on Sepolia).
 
 ## High-Level Workflow
 

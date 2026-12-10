@@ -271,6 +271,8 @@ Compression stays off: block proof bodies are zstd already. `LogLevel=DEBUG1` is
 
 ## A range of 10 is one to ten block proofs, folds between them and one wrap
 
+Live setting: `--range-batch-min 10`, so a ZisK range is one 10-block proof and one wrap, with no fold. Ten block proofs and nine folds is the setting with `--range-batch-min 1` and a card that proves each block alone, not the default of the live system.
+
 The live loop sends each block of a range as it arrives. The server proves every pending block of the range together when a card frees up (a block proof of K blocks, K = 1 when one block is waiting). When all 10 blocks are covered, the range job posts the folds of the block proofs (`/v1/fold`, ZisK 1.4 `aggregate` is binary) and one `/v1/wrap` of the root (the range proof), then settles once. With P block proofs a range has P - 1 folds; a range proved as one block proof has no fold and its wrap is of the block proof itself (`isAggregate` false, the program VK on chain). Block proof runs of the live loop's single-block mode use `--stop-after block` and never post a fold or wrap.
 
 | Job | Per range of 10 | Posted when |
