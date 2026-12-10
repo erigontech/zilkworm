@@ -16,19 +16,19 @@
 @media (max-width:759px){ .figs.ov{grid-template-columns:repeat(2,minmax(0,1fr))} .figs.ov .fig{border-left:1px solid var(--rule)!important;padding-left:14px!important;border-top:1px solid var(--rule)!important} .figs.ov .fig:nth-child(odd){border-left:0!important;padding-left:0!important} .figs.ov .fig:nth-child(-n+2){border-top:0!important} .figs.ov .fig.bt{grid-column:1/-1;border-left:0!important;padding-left:0!important} .figs.ov .fig.bt~.fig:nth-child(odd){border-left:1px solid var(--rule)!important;padding-left:14px!important} .figs.ov .fig.bt~.fig:nth-child(even){border-left:0!important;padding-left:0!important} .bt4{gap:0 14px} }
 #perTable{max-height:560px;overflow:auto}
 table.pt{width:100%;border-collapse:collapse;font:13px var(--mono)}
-table.pt th{position:sticky;top:0;background:var(--paper);font:600 11px var(--sans);letter-spacing:.1em;text-transform:uppercase;color:var(--ink2);text-align:right;padding:6px 0 4px 10px;border-bottom:1px solid var(--ink)}
+table.pt th{position:sticky;top:0;background:var(--panel);font:600 11px var(--sans);letter-spacing:.1em;text-transform:uppercase;color:var(--ink2);text-align:right;padding:6px 0 4px 10px;border-bottom:1px solid var(--ink)}
 table.pt td{text-align:right;padding:3px 0 3px 10px;border-bottom:1px solid var(--rule)}
 table.pt th:first-child,table.pt td:first-child{text-align:left;padding-left:0}
 .mkey{display:flex;flex-wrap:wrap;gap:2px 14px;font-size:12.5px;color:var(--ink2)}
 .mkey span{display:inline-flex;align-items:center;gap:6px}
 .mkey i{width:9px;height:9px;display:inline-block}
 .mkey b{color:var(--ink);font-weight:600}
-.tt .cpuv{font:520 26px/1 var(--serif);font-variation-settings:"opsz" 48}
-.lhead{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 28px;padding:30px 0 14px}
+.tt .cpuv{font:500 24px/1 var(--mono);letter-spacing:-.04em}
+.lhead{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 28px;padding:24px 0 12px}
 .lhead h1{font:560 64px/.95 var(--serif);font-variation-settings:"opsz" 144;letter-spacing:-.025em}
 .lhead .about{flex:1 1 360px;min-width:0;display:flex;flex-direction:column;gap:4px}
 .lhead .note{font:400 18px/1.35 var(--serif);font-variation-settings:"opsz" 24;color:var(--ink);max-width:84ch;min-height:1.35em}
-.lhead .utc{font-size:13px;color:var(--ink2)}
+.lhead .utc{display:flex;flex-wrap:wrap;align-items:center;gap:4px 18px;font-size:13px;color:var(--ink2)}
 .tabs{display:flex;gap:4px 30px;border-bottom:1px solid var(--ink);overflow-x:auto;scrollbar-width:none}
 .tabs::-webkit-scrollbar{display:none}
 .tabs button{position:relative;border:0;background:none;padding:10px 0 9px;cursor:pointer;font:600 12.5px/1.2 var(--sans);letter-spacing:.11em;text-transform:uppercase;color:var(--ink2);white-space:nowrap}
@@ -36,7 +36,11 @@ table.pt th:first-child,table.pt td:first-child{text-align:left;padding-left:0}
 .tabs button[aria-pressed="true"]{color:var(--ink)}
 .tabs button[aria-pressed="true"]::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:3px;background:var(--ink)}
 .tabs button:focus-visible{outline-offset:-2px}
-.lbar{position:sticky;top:var(--top);z-index:20;display:flex;flex-wrap:wrap;align-items:center;gap:10px 22px;padding:12px 0 11px;background:var(--paper);border-bottom:1px solid var(--rule)}
+/* logs fill the viewport: the page stays put, the sheet scrolls */
+body.logsview{height:100vh;height:100dvh;overflow:hidden;display:flex;flex-direction:column}
+body.logsview>main{flex:1 1 auto;min-height:0;width:100%;display:flex;flex-direction:column}
+body.logsview #v-logs{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;padding-bottom:14px}
+.lbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px 22px;padding:12px 0 11px}
 .lbar .grow{flex:1}
 .fld{display:flex;align-items:center;gap:9px}
 .fld>span{font:600 11px var(--sans);letter-spacing:.1em;text-transform:uppercase;color:var(--ink2)}
@@ -49,35 +53,40 @@ table.pt th:first-child,table.pt td:first-child{text-align:left;padding-left:0}
 .lbar .btn{gap:8px}
 .lbar .btn svg{width:12px;height:12px}
 .lbar .btn[aria-pressed="true"]{background:var(--ink);color:var(--paper)}
-.sheet{height:var(--sheet-h,640px);min-height:300px;overflow-y:auto;overflow-x:hidden;font:12.75px/1.55 var(--mono);padding:8px 0 10px;outline:none;overscroll-behavior:contain}
-.sheet:focus-visible{outline:2px solid var(--accentT);outline-offset:3px}
-.lr{display:grid;grid-template-columns:62px 44px minmax(0,1fr);column-gap:14px;align-items:baseline;padding:2px 0;border-bottom:1px solid color-mix(in srgb,var(--rule) 55%,transparent)}
+.lmeta{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;min-height:38px;padding:4px 0;border-top:1px solid var(--rule);border-bottom:2px solid var(--ink);font-size:13px;color:var(--ink2)}
+.lmeta .grow{flex:1}
+.lmeta .btn{height:28px;padding:0 12px;font-size:12.5px;gap:6px}
+.lhead,.tabs,.lbar,.lmeta{flex:none}
+.sheet{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;font:12.75px/1.55 var(--mono);padding:4px 0 10px;outline:none;overscroll-behavior:contain}
+.sheet:focus-visible{outline:2px solid var(--ink);outline-offset:-2px}
+.lr{display:grid;grid-template-columns:8ch 46px minmax(0,1fr);column-gap:14px;align-items:baseline;padding:2px 0;border-bottom:1px solid color-mix(in srgb,var(--rule) 55%,transparent)}
 .lr:hover{background:var(--band)}
 .lr .t{color:var(--ink3);white-space:nowrap}
+.lr.info .lv{color:var(--info)}
 .lr .lv{font:600 13px/1 var(--sans);font-variant-caps:all-small-caps;letter-spacing:.09em;color:var(--ink3)}
 .lr.warn .lv{color:var(--warn);font-weight:700}
 .lr.error .lv{color:var(--crit);font-weight:700}
 .lr.debug .m{color:var(--ink3)}
 .lr .m{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;color:var(--ink);border-left:1px solid var(--rule);padding-left:14px;min-width:0}
-.lr .more{border:0;background:none;padding:0 0 0 8px;cursor:pointer;font:600 13px/1 var(--sans);font-variant-caps:all-small-caps;letter-spacing:.08em;color:var(--accentT);text-decoration:underline;text-decoration-color:var(--rule2);text-underline-offset:3px}
-.lr .more:hover{text-decoration-color:var(--accentT)}
+.lr .more{border:0;background:none;padding:0 0 0 8px;cursor:pointer;font:600 13px/1 var(--sans);font-variant-caps:all-small-caps;letter-spacing:.08em;color:var(--info);text-decoration:underline;text-decoration-color:var(--rule2);text-underline-offset:3px}
+.lr .more:hover{text-decoration-color:var(--info)}
 .notime .lr{grid-template-columns:44px minmax(0,1fr)}
 .notime .lr .t{display:none}
 .sheet .empty{font-family:var(--sans);text-align:center;padding:48px 0}
-.lfoot{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;padding:10px 0 28px;border-top:2px solid var(--ink);font-size:13px;color:var(--ink2)}
-.lfoot .grow{flex:1}
 @media (max-width:759px){
   .lhead{padding:20px 0 10px}
-  .lhead h1{font-size:48px}
-  .lhead .note{font-size:16px}
+  .lhead .note{font-size:15px}
   .tabs{gap:4px 22px}
   .lbar{gap:10px 16px;padding:10px 0}
   .fld{flex:1 1 auto}
   .fld input{width:auto;flex:1;min-width:0}
   .fld.q>span{display:none}
-  .sheet{font-size:12.5px}
-  .lr{grid-template-columns:40px 40px minmax(0,1fr);column-gap:8px}
-  .lr .t .ss{display:none}
+  .lhead{gap:2px 16px}
+  .lhead h1{font-size:36px}
+  .sheet{font-size:11.5px}
+  .lr{grid-template-columns:8ch 36px minmax(0,1fr);column-gap:8px}
+  .lr .lv{font-size:12px}
+  .lmeta{font-size:12px}
   .lr .m{padding-left:8px}
   .notime .lr{grid-template-columns:40px minmax(0,1fr)}
 }
@@ -89,7 +98,7 @@ table.pt th:first-child,table.pt td:first-child{text-align:left;padding-left:0}
   <div id="v-overview">
     <section class="front" aria-label="Node now">
       <div>
-        <div class="kick" style="display:flex;align-items:center;gap:16px;margin-bottom:20px"><span class="cap">Node · execution</span><span class="pill idle" id="status" role="status"><i></i>Loading</span></div>
+        <div class="kick" style="display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;margin-bottom:20px"><span class="cap">Node · execution</span><span class="pill idle" id="status" role="status"><i></i>Loading</span><span class="upd"></span></div>
         <div class="lede" title="Gas executed per second of block execution: node execution, not proving">Throughput</div>
         <div class="display" id="heroV">–</div>
         <p class="sub1"><span>Node execution, not proving</span><span id="heroS"></span></p>
@@ -117,7 +126,7 @@ table.pt th:first-child,table.pt td:first-child{text-align:left;padding-left:0}
     </div>
 
     <div class="ovgrid">
-      <section class="sec" aria-labelledby="rbH">
+      <section class="sec box" aria-labelledby="rbH">
         <div class="sech"><h2 id="rbH">Recent blocks</h2><span class="sub" id="perSub"></span><span class="grow"></span>
           <div class="seg" id="win" role="group" aria-label="Number of blocks to show"><button type="button" data-n="100">100</button><button type="button" data-n="300">300</button><button type="button" data-n="600">600</button></div>
           <button class="btn" id="tableToggle" type="button" aria-pressed="false">Table</button></div>
@@ -131,13 +140,13 @@ table.pt th:first-child,table.pt td:first-child{text-align:left;padding-left:0}
         <div id="perTable" class="hidden"></div>
       </section>
       <div class="ovside">
-        <section class="sec" aria-labelledby="sysH"><div class="sech"><h2 id="sysH">System</h2><span class="sub" id="sysSub"></span></div><div id="svc"></div></section>
-        <section class="sec" aria-labelledby="stH"><div class="sech"><h2 id="stH">Processing stages</h2><span class="sub">average ms per block, steady blocks</span></div><table class="tt" id="phases"></table></section>
+        <section class="sec box" aria-labelledby="sysH"><div class="sech"><h2 id="sysH">System</h2><span class="sub" id="sysSub"></span></div><div id="svc"></div></section>
+        <section class="sec box" aria-labelledby="stH"><div class="sech"><h2 id="stH">Processing stages</h2><span class="sub">average ms per block, steady blocks</span></div><table class="tt" id="phases"></table></section>
       </div>
     </div>
     <div class="cols3" style="margin-bottom:72px">
-      <section class="sec" aria-labelledby="txH"><div class="sech"><h2 id="txH">Txfeed</h2></div><div id="txf"></div></section>
-      <section class="sec" aria-labelledby="errH"><div class="sech"><h2 id="errH">Recent errors</h2><span class="sub">last 30 min</span><span class="grow"></span><a class="btn" href="/#logs">Open logs</a></div>
+      <section class="sec box" aria-labelledby="txH"><div class="sech"><h2 id="txH">Txfeed</h2></div><div id="txf"></div></section>
+      <section class="sec box" aria-labelledby="errH"><div class="sech"><h2 id="errH">Recent errors</h2><span class="sub">last 30 min</span><span class="grow"></span><a class="btn" href="/#logs">Open logs</a></div>
         <div id="errList"></div>
         <table class="tt" aria-label="Node log counts"><tbody>
           <tr title="Blocks the node reported VALID since the dashboard started reading its log (up to its last 32 MiB)"><td class="k">Valid</td><td class="v" id="hValid2">–</td></tr>
@@ -151,7 +160,7 @@ table.pt th:first-child,table.pt td:first-child{text-align:left;padding-left:0}
   <div id="v-logs" class="hidden">
     <section class="lhead" aria-labelledby="lh">
       <h1 id="lh">Logs</h1>
-      <div class="about"><p class="note" id="lnote" aria-live="polite"></p><p class="utc">Times are UTC</p></div>
+      <div class="about"><p class="note" id="lnote" aria-live="polite"></p><p class="utc">Times are UTC <span class="upd"></span></p></div>
     </section>
     <div class="tabs" id="lsrc" role="group" aria-label="Log source"></div>
     <div class="lbar" id="lbar">
@@ -164,8 +173,8 @@ table.pt th:first-child,table.pt td:first-child{text-align:left;padding-left:0}
       <span class="grow"></span>
       <button class="btn" id="lpause" type="button" aria-pressed="false"></button>
     </div>
-    <div class="sheet" id="loglist" tabindex="0" aria-label="Log lines"></div>
-    <div class="lfoot"><span id="lcount"></span><span class="grow"></span><button class="btn hidden" id="ljump" type="button">Jump to latest ↓</button></div>
+    <div class="lmeta" id="lmeta"><span id="lcount" aria-live="polite"></span><span class="grow"></span><button class="btn hidden" id="ljump" type="button"><span class="lg">Jump to latest</span><span class="sm">Latest</span> ↓</button></div>
+    <div class="sheet" id="loglist" tabindex="0" aria-label="Log lines, newest at the bottom"></div>
   </div>
 </main>
 <script>
@@ -237,14 +246,14 @@ function panel(svg, data, opt){
   s("path", {d, fill:"none", stroke:css("--ink"), "stroke-width":1.4, "stroke-linejoin":"round"}, svg);
   if (opt.clipEl) opt.clipEl.textContent = data.some(r => val(r) != null && val(r) > max) ? `peaks above ${tickFmt(max)} ms are cut off; hover for the value` : "";
   for (let i = n-1; i >= 0; i--){ const v = val(data[i]); if (v == null) continue;
-    s("circle", {cx:x(i), cy:y(v), r:3.5, fill:css("--ink"), stroke:css("--paper"), "stroke-width":1.5}, svg);
+    s("circle", {cx:x(i), cy:y(v), r:3.5, fill:css("--ink"), stroke:css("--panel"), "stroke-width":1.5}, svg);
     ends.push({x:L + pw + 8, y:y(v), text:opt.endFmt(v), color:css("--ink")}); break; }
   UI.endLabels(svg, ends, T, T + ph);
   if (opt.showX && n > 1){
     const k = Math.max(2, Math.min(5, n, Math.floor(pw/120) + 1));
     for (let j = 0; j < k; j++){ const i = Math.round((n-1) * j/(k-1)); const t = s("text", {x:x(i), y:H - 6, "text-anchor":j === 0 ? "start" : j === k-1 ? "end" : "middle"}, svg); t.textContent = int(data[i].block); }
   }
-  const g = s("g", {visibility:"hidden"}, svg), line = s("line", {y1:T, y2:T + ph, stroke:css("--ink"), "stroke-width":1}, g), dot = s("circle", {r:4, fill:css("--ink"), stroke:css("--paper"), "stroke-width":2}, g);
+  const g = s("g", {visibility:"hidden"}, svg), line = s("line", {y1:T, y2:T + ph, stroke:css("--ink"), "stroke-width":1}, g), dot = s("circle", {r:4, fill:css("--ink"), stroke:css("--panel"), "stroke-width":2}, g);
   const hit = s("rect", {x:L, y:0, width:pw, height:H, fill:"transparent"}, svg);
   hit.addEventListener("pointermove", e => { const r = svg.getBoundingClientRect(); setHover(Math.max(0, Math.min(n-1, Math.round((e.clientX - r.left - L)/pw * (n-1)))), e); });
   hit.addEventListener("pointerleave", () => setHover(null));
@@ -289,7 +298,7 @@ function renderChrome(){
 }
 const swatch = c => h("i", {style:`background:var(${c})` + (c === "--rule" ? ";box-shadow:inset 0 0 0 1px var(--rule2)" : "")});
 const mkey = items => h("div", {class:"mkey"}, ...items.map(([c, t, v]) => h("span", null, swatch(c), t, v != null ? h("b", null, v) : null)));
-const trow = (k, v, unit, title) => h("tr", {title:title || null}, h("td", {class:"k"}, k), h("td", {class:"v"}, v, unit ? h("small", null, unit) : null));
+const trow = (k, v, unit, title) => h("tr", {title:title || null}, h("td", {class:"k"}, k), h("td", {class:"v"}, v, h("small", null, unit || "")));
 
 function render(){
   renderChrome();
@@ -309,15 +318,15 @@ function render(){
   if (!tableView){
     const pays = data.filter(r => r.follow).map(r => r.pay), pmax = Math.max(...data.map(r => r.pay), 1);
     const rds = data.map(r => r.rd).filter(v => v != null), flts = data.map(r => r.flt).filter(v => v != null);
-    panel($("cPay"), data, {height:170, clipEl:$("clipNote"), gapLabels:true, max:bulkMax(pays, pmax), value:r => r.pay, ticks:4, endFmt:v => fmt(v) + " ms",
+    panel($("cPay"), data, {height:200, clipEl:$("clipNote"), gapLabels:true, max:bulkMax(pays, pmax), value:r => r.pay, ticks:4, endFmt:v => fmt(v) + " ms",
       refs:wn ? [{v:wn.p50, label:`p50 ${fmt(wn.p50)}`}, {v:wn.p95, label:`p95 ${fmt(wn.p95)}`}] : []});
     const rolls = data.map(r => r.roll).filter(v => v != null), r99 = q(rolls, 99) || 1, rmax = Math.max(1, ...rolls);
-    panel($("cMgas"), data, {height:120, max:rmax > r99*1.6 ? r99*1.25 : rmax*1.08, value:r => r.roll, endFmt:v => fmt(v, 0),
+    panel($("cMgas"), data, {height:150, max:rmax > r99*1.6 ? r99*1.25 : rmax*1.08, value:r => r.roll, endFmt:v => fmt(v, 0),
       refs:wn && wn.mgas_s != null ? [{v:wn.mgas_s, label:`avg ${fmt(wn.mgas_s, 0)}`}] : []});
     const sc = vs => { const p = q(vs, 99) || 1, m = Math.max(1, ...vs); return m > p*1.6 ? p*1.25 : m*1.08; };
-    panel($("cFlt"), data, {height:96, max:sc(flts), value:r => r.flt, ticks:2, endFmt:v => int(Math.round(v)), showX:!rds.length});
+    panel($("cFlt"), data, {height:120, max:sc(flts), value:r => r.flt, ticks:2, endFmt:v => int(Math.round(v)), showX:!rds.length});
     $("rdRow").classList.toggle("hidden", !rds.length);
-    if (rds.length) panel($("cRd"), data, {height:120, max:sc(rds), value:r => r.rd, showX:true, ticks:2, endFmt:v => fmt(v, 1) + " MiB"});
+    if (rds.length) panel($("cRd"), data, {height:150, max:sc(rds), value:r => r.rd, showX:true, ticks:2, endFmt:v => fmt(v, 1) + " MiB"});
     if (hoverBlock != null){ const i = data.findIndex(r => r.block === hoverBlock); if (i >= 0) for (const p of PANELS) p.show(i); }
   } else {
     clear($("perTable")).append(h("table", {class:"pt"}, h("thead", null, h("tr", null, ["Block", "Time ms", "Throughput Mgas/s", "Mgas", "Txs", "Delay s"].map(c => h("th", null, c)))),
@@ -450,18 +459,14 @@ list.addEventListener("scroll", () => $("ljump").classList.toggle("hidden", atBo
 $("ljump").onclick = () => { list.scrollTop = list.scrollHeight; };
 const LVLTXT = {error:"ERROR", warn:"WARN", info:"INFO", debug:"DEBUG"};
 
-function footH(){ const f = document.querySelector(".lfoot"); return f ? f.offsetHeight : 60; }
+// the sheet's height comes from the layout; keep following the tail
 function fitSheet(){
-  const stick = atBottom(), top = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--top")) || 66;
-  const vh = innerHeight / (parseFloat(document.documentElement.style.zoom) || 1);
-  document.documentElement.style.setProperty("--sheet-h", Math.max(300, Math.round(vh - top - $("lbar").offsetHeight - footH() + 18)) + "px");
-  if (stick) list.scrollTop = list.scrollHeight;
+  if (atBottom()) list.scrollTop = list.scrollHeight;
   $("ljump").classList.toggle("hidden", atBottom());
 }
 
 function timeCell(t){
-  if (!t) return h("span", {class:"t"});
-  return h("span", {class:"t", title:t + " UTC"}, t.slice(0, 5), h("span", {class:"ss"}, t.slice(5)));
+  return h("span", {class:"t", title:t ? t + " UTC" : null}, t || "");
 }
 async function loadLogs(reset){
   if (view !== "logs") return;
@@ -505,6 +510,7 @@ function route(){
   for (const a of document.querySelectorAll("nav.island a")){ if (a.getAttribute("href") === (view === "logs" ? "/#logs" : "/")) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); }
   $("v-overview").classList.toggle("hidden", view !== "overview");
   $("v-logs").classList.toggle("hidden", view !== "logs");
+  document.body.classList.toggle("logsview", view === "logs"); if (view === "logs") scrollTo(0, 0);
   setTitle(); setHover(null);
   if (view === "logs"){ fitSheet(); loadLogs(true); } else if (S) render();
 }

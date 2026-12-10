@@ -50,12 +50,13 @@ const ICON = {
   logs:'<path d="M2 3.5h12M2 6.5h9M2 9.5h12M2 12.5h7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>',
   proofs:'<path d="M8 1.8l5 2v4c0 3-2.2 5.2-5 6.4C5.2 13 3 10.8 3 7.8v-4zM5.8 8l1.6 1.6 3-3.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>',
   eez:'<path d="M2 11l3-4 3 2 3-5 3 3M2 14h12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>',
+  auto:'<circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 2a6 6 0 010 12z" fill="currentColor"/>',
   dark:'<path d="M13 9.5A5.5 5.5 0 016.5 3a5.5 5.5 0 106.5 6.5z" fill="currentColor"/>',
   light:'<circle cx="8" cy="8" r="3" fill="currentColor"/><g stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1"/></g>'
 };
 // state glyphs: ink only, never alarm colours
 const GLYPH = {
-  good:'<circle cx="8" cy="8" r="7" fill="var(--ink)"/><path d="M4.8 8.2l2.1 2.1 4.3-4.6" stroke="var(--paper)" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
+  good:'<circle cx="8" cy="8" r="7" fill="var(--live)"/><path d="M4.8 8.2l2.1 2.1 4.3-4.6" stroke="var(--paper)" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
   pending:'<circle cx="8" cy="8" r="6" fill="none" stroke="var(--ink2)" stroke-width="1.6" stroke-dasharray="2.6 2.2"/>',
   idle:'<circle cx="8" cy="8" r="6" fill="none" stroke="var(--ink3)" stroke-width="1.5"/>',
   critical:'<circle cx="8" cy="8" r="6" fill="none" stroke="var(--ink3)" stroke-width="1.5"/><path d="M5.8 10.2l4.4-4.4" stroke="var(--ink3)" stroke-width="1.5" stroke-linecap="round"/>'
@@ -67,38 +68,51 @@ const dash = () => h("span", {class:"muted"}, "–");
 // ---------- theme and masthead
 const PAGES = [["overview", "/", "Overview"], ["logs", "/#logs", "Logs"], ["proofs", "/proofs", "Proofs"], ["eez", "/eez", "EEZ"]];
 const urlq = new URLSearchParams(location.search);
-let theme = ["light", "dark"].includes(urlq.get("theme")) ? urlq.get("theme") : store.get("zdash.b.theme") || "light";
+// Auto follows the system setting; ?theme= overrides this load only
+const THEMES = [["auto", "Auto"], ["light", "Light"], ["dark", "Dark"]], THEME_KEY = "zdash.b.theme";
+const isMode = t => THEMES.some(x => x[0] === t);
+const sysDark = typeof matchMedia === "function" ? matchMedia("(prefers-color-scheme: dark)") : {matches:false, addEventListener(){}};
+let mode = isMode(urlq.get("theme")) ? urlq.get("theme") : isMode(store.get(THEME_KEY)) ? store.get(THEME_KEY) : "auto";
+const resolve = m => m === "auto" ? (sysDark.matches ? "dark" : "light") : m;
+let theme = resolve(mode);
 const themeHooks = [];
-function applyTheme(t){
-  theme = t; document.documentElement.setAttribute("data-theme", t);
-  const b = $("theme");
-  if (b){ clear(b).append(svgIcon(ICON[t === "light" ? "dark" : "light"]), t === "light" ? "Dark" : "Light"); b.setAttribute("aria-label", `Switch to the ${t === "light" ? "dark" : "light"} theme`); }
-  for (const f of themeHooks) try { f(t); } catch (e) { errors.push(String(e.message || e)); }
+function applyTheme(m){
+  mode = m; const t = resolve(m), changed = t !== document.documentElement.getAttribute("data-theme");
+  theme = t; document.documentElement.setAttribute("data-theme", t); document.documentElement.dataset.mode = m;
+  for (const b of document.querySelectorAll("#theme button")) b.setAttribute("aria-pressed", String(b.dataset.mode === m));
+  if (changed) for (const f of themeHooks) try { f(t); } catch (e) { errors.push(String(e.message || e)); }
 }
+sysDark.addEventListener("change", () => { if (mode === "auto") applyTheme("auto"); });
+addEventListener("storage", e => { if (e.key === THEME_KEY && isMode(e.newValue) && !isMode(urlq.get("theme"))) applyTheme(e.newValue); });
 document.documentElement.setAttribute("data-theme", theme);
 function shell(page){
   const m = $("mast"); if (!m || m.dataset.done) return; m.dataset.done = "1";
   m.className = "mast";
   m.append(h("div", {class:"wrap"},
-    h("a", {class:"brand", href:"/", "aria-label":"zilkworm-node overview"}, h("b", null, "Zilkworm"), h("span", {class:"cap", id:"network"}), h("span", {class:"ver", id:"version"})),
+    h("a", {class:"brand", href:"/", "aria-label":"Zilkworm node overview"}, h("img", {class:"logo-l", src:"/zilkworm-logo.svg", alt:"Zilkworm", width:"97", height:"27"}),
+      h("img", {class:"logo-d", src:"/zilkworm-logo-white.svg", alt:"Zilkworm", width:"97", height:"27"}), h("span", {class:"cap", id:"network"}), h("span", {class:"ver", id:"version"})),
     h("span", {class:"grow"}),
-    h("div", {class:"mend"}, h("span", {class:"clock", id:"clock", title:"Coordinated Universal Time"}), h("span", {class:"upd", id:"updated", "aria-live":"polite"}),
-      h("button", {class:"tbtn", id:"theme", type:"button"}))));
+    h("div", {class:"mend"}, h("span", {class:"clock", id:"clock", title:"Coordinated Universal Time"}),
+      h("div", {class:"themes", id:"theme", role:"group", "aria-label":"Theme"}, THEMES.map(([m, label]) =>
+        h("button", {type:"button", "data-mode":m, "aria-pressed":"false", "aria-label":label + " theme", title:m === "auto" ? "Follow the system setting" : label + " theme"}, svgIcon(ICON[m]), label))))));
   document.body.prepend(h("div", {class:"topband", "aria-hidden":"true"}));
   const sc = () => document.body.classList.toggle("scrolled", scrollY > 30); addEventListener("scroll", sc, {passive:true}); sc();
   document.body.prepend(h("nav", {class:"island", "aria-label":"Pages"}, PAGES.map(([id, href, label]) =>
     h("a", {href, "aria-current":id === page ? "page" : null}, svgIcon(ICON[id]), label))));
-  $("theme").onclick = () => { const t = theme === "light" ? "dark" : "light"; store.set("zdash.b.theme", t); applyTheme(t); };
-  applyTheme(theme);
+  $("theme").onclick = e => { const b = e.target.closest("button"); if (!b) return; store.set(THEME_KEY, b.dataset.mode); applyTheme(b.dataset.mode); };
+  applyTheme(mode);
   const tickClock = () => { $("clock").textContent = new Date().toISOString().slice(11, 19) + " UTC"; };
   tickClock(); setInterval(tickClock, 1000);
 }
+// data age beside each page's status pill; neutral when stale
 function updated(lastOkMs, everyS, err){
-  const e = $("updated"); if (!e) return;
-  if (!lastOkMs){ e.textContent = err ? "Not reachable" : "Loading"; e.classList.toggle("stale", !!err); return; }
-  const age = (Date.now() - lastOkMs) / 1000, stale = age > 3 * everyS;
-  e.textContent = stale ? "Stale, " + ago(age).replace(" ago", "") : "Updated " + ago(age);
-  e.classList.toggle("stale", stale); e.title = err ? "Last request failed: " + err : "";
+  for (const e of document.querySelectorAll("main .upd")){
+    e.classList.toggle("wait", !lastOkMs);
+    if (!lastOkMs){ e.textContent = err ? "Not reachable" : "Loading"; e.classList.remove("stale"); continue; }
+    const age = (Date.now() - lastOkMs) / 1000, stale = age > 3 * everyS;
+    e.textContent = (stale ? "Last update " : "Updated ") + ago(age);
+    e.classList.toggle("stale", stale); e.title = err ? "Last request failed: " + err : "";
+  }
 }
 function chrome(d){ if (!d) return; if (d.network) $("network").textContent = d.network; if (d.version){ $("version").textContent = d.version; $("version").title = d.version; } }
 
@@ -251,7 +265,7 @@ function lines(svg, pts, series, o){
       s("stop", {offset:"0", "stop-color":col, "stop-opacity":.24}, gr); s("stop", {offset:"1", "stop-color":col, "stop-opacity":.02}, gr);
       s("path", {d:area, fill:`url(#${id})`}, svg); }
     s("path", {d:dd, fill:"none", stroke:col, "stroke-width":q.area ? 1.8 : 1.5, "stroke-dasharray":q.dash ? "4 3" : "", "stroke-linejoin":"round", "stroke-linecap":"round"}, svg);
-    if (last){ s("circle", {cx:f.x(last.t), cy:f.y(last[q.key]), r:3.5, fill:col, stroke:css("--paper"), "stroke-width":1.5}, svg);
+    if (last){ s("circle", {cx:f.x(last.t), cy:f.y(last[q.key]), r:3.5, fill:col, stroke:css("--panel"), "stroke-width":1.5}, svg);
       ends.push({x:f.L + f.pw + 8, y:f.y(last[q.key]), text:`${q.label} ${o.endFmt ? o.endFmt(last[q.key]) : fmt(last[q.key], 0)}`, color:col}); }
   }
   for (const r of o.refs || []){ if (r.v == null || r.v > yMax) continue;
@@ -260,7 +274,7 @@ function lines(svg, pts, series, o){
   endLabels(svg, ends, f.T, f.T + f.ph);
   hover(svg, f, pts.length, i => f.x(pts[i].t), (i, ev, gx) => {
     for (const c of gx.querySelectorAll("circle")) c.remove();
-    for (const q of series) if (pts[i][q.key] != null) s("circle", {cx:f.x(pts[i].t), cy:f.y(pts[i][q.key]), r:4, fill:css(q.color), stroke:css("--paper"), "stroke-width":2}, gx);
+    for (const q of series) if (pts[i][q.key] != null) s("circle", {cx:f.x(pts[i].t), cy:f.y(pts[i][q.key]), r:4, fill:css(q.color), stroke:css("--panel"), "stroke-width":2}, gx);
     chartTip(ev, svg, f.x(pts[i].t), o.title(pts[i]), o.tip(pts[i]).map(r => [r[0], r[1], r[2] ? css(r[2]) : null]));
   });
 }
@@ -329,7 +343,7 @@ function track(el, o){
 function stepper(el, o){
   clear(el);
   if (!o){ el.append(h("p", {class:"small"}, "Nothing in flight.")); return; }
-  el.append(h("div", {class:"fh"}, h("span", {class:"cap"}, o.kicker), h("b", null, o.title), o.sub ? h("span", {class:"small"}, o.sub) : null),
+  el.append(h("div", {class:"fh"}, h("span", {class:"cap" + (o.live ? " live" : "")}, o.kicker), h("b", null, o.title), o.sub ? h("span", {class:"small"}, o.sub) : null),
     h("ol", {class:"steps"}, o.steps.map(st => h("li", {class:st.state},
       h("span", {class:"bar", "aria-hidden":"true"}), h("span", {class:"nm"}, st.name),
       h("span", {class:"tv", "data-since":st.since != null ? String(st.since) : null, "data-pre":st.pre || null}, st.time || (st.state === "todo" ? "–" : "")),
@@ -451,8 +465,26 @@ function ledger(host, items, cfg){
   clear(host).append(h("table", {class:"ledger" + (cfg.fixed ? " fixed" : "")}, h("thead", null, h("tr", null, heads.map(c => h("th", {class:c[1], title:c[2]}, c[0])))), body));
 }
 
-window.UI = {errors, NS, $, h, s, clear, css, store, svgIcon, ext, int, fmt, ago, short, dur, secs, range, tail, clock, stamp, dayOf, timeOf, nearest, niceMax,
-  glyph, mark, dash, shell, updated, chrome, applyTheme, onTheme:f => themeHooks.push(f), get theme(){ return theme; },
+// ---------- figures: commas and points narrowed inside mono figures
+const FIGS = ".display, .fig .v, .trk .mk b, .share b, .cpuv";
+function tighten(){
+  for (const el of document.querySelectorAll(FIGS)){
+    const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), todo = [];
+    for (let n = w.nextNode(); n; n = w.nextNode()) if (/[,.]|[A-Za-z]/.test(n.nodeValue) && !n.parentElement.closest(".sep, .w, small")) todo.push(n);
+    for (const n of todo){ const f = document.createDocumentFragment();
+      // separators narrowed; words beside a figure set as its unit
+      for (const part of n.nodeValue.split(/(\d[,.](?=\d)| ?[A-Za-z][A-Za-z ]*)/)) if (part){
+        if (/^\d[,.]$/.test(part)) f.append(part[0], h("span", {class:"sep" + (part[1] === "." ? " pt" : "")}, part[1]));
+        else if (/^ ?[A-Za-z]/.test(part)) f.append(h("span", {class:"w"}, part.trim()), part.endsWith(" ") ? " " : "");
+        else f.append(part); }
+      n.replaceWith(f); }
+  }
+}
+// microtask, so no frame ever shows the untightened text
+if (typeof MutationObserver === "function") new MutationObserver(tighten).observe(document.documentElement, {subtree:true, childList:true, characterData:true});
+
+window.UI = {errors, FIGS, tighten, NS, $, h, s, clear, css, store, svgIcon, ext, int, fmt, ago, short, dur, secs, range, tail, clock, stamp, dayOf, timeOf, nearest, niceMax,
+  glyph, mark, dash, shell, updated, chrome, applyTheme, get mode(){ return mode; }, onTheme:f => themeHooks.push(f), get theme(){ return theme; },
   note, tipShow, tipHide, chartTip, copyBtn, hash, refs, sources, endnote, dl, frame, emptyPlot, hover, endLabels, lines, columns, spark, track, stepper, lanes, niceStep,
   SYS, legState, proofsOf, settleOf, ledger};
 })();

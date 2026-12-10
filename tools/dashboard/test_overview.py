@@ -118,7 +118,7 @@ class Served(unittest.TestCase):
         self.assertIn(".lr.warn .lv{color:var(--warn)", page)
         self.assertIn(".lr.error .lv{color:var(--crit)", page)
         self.assertNotRegex(page, r"\.lr\.(warn|error)\{[^}]*background")
-        self.assertIn(".lbar{position:sticky;top:var(--top)", page)
+        self.assertIn(".lr.info .lv{color:var(--info)}", page)
         self.assertRegex(page, r"\.sheet\{[^}]*overflow-y:auto[^}]*var\(--mono\)")
 
     def test_logs_keep_tab_key_and_filter_race_fix(self):

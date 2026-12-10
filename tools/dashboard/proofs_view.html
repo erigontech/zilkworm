@@ -12,7 +12,7 @@
 <main class="wrap">
   <section class="hero" aria-label="Settlement now">
     <div>
-      <div class="kick"><span class="cap">Proofs</span><span class="pill" id="pill"><i></i>Loading</span><span class="why" id="why"></span></div>
+      <div class="kick"><span class="cap">Proofs</span><span class="pill" id="pill"><i></i>Loading</span><span class="upd"></span><span class="why" id="why"></span></div>
       <div class="lede">Settled through</div>
       <div class="display" id="hSettled"><span class="skel"></span></div>
       <p class="sub1" id="hSub">&nbsp;</p>
@@ -122,7 +122,7 @@ function flight(){
       : both ? {name:"Posted", state:"now", since, pre:"+", note:st.reason || "queued"} : {name:"Posted", state:"todo"},
     r.state === "settled" ? {name:"Settled 2 of 2", state:"done", time:r.settle_s != null ? "+" + dur(r.settle_s) : "settled", note:"after the last block"}
       : r.state === "settling" && st.status === "reported" ? {name:"Settled 2 of 2", state:"now", since, pre:"+", note:"RangeVerified log not read yet"} : {name:"Settled 2 of 2", state:"todo"}];
-  UI.stepper($("flight"), {kicker:r.state === "settled" ? "Newest settled" : "In flight", title:`Range ${range(r.first, r.last)}`, sub:"times from the range's last block", steps});
+  UI.stepper($("flight"), {kicker:r.state === "settled" ? "Newest settled" : "In flight", live:r.state !== "settled", title:`Range ${range(r.first, r.last)}`, sub:"times from the range's last block", steps});
 }
 function tiles(){
   const d = D, head = d.head, now = d.now;

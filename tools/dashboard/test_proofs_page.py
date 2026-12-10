@@ -354,7 +354,10 @@ class SharedLayer(unittest.TestCase):
         self.assertEqual(re.findall(r'\["(Proofs ready|Settled in|Transaction)", "([^"]*)"', heads),
                          [("Proofs ready", "num lowpri"), ("Settled in", "num lowpri"), ("Transaction", "lowpri")])
         glyphs = u[u.index("const GLYPH = {"):u.index("const glyph =")]
-        self.assertEqual(set(re.findall(r"var\((--\w+)\)", glyphs)), {"--ink", "--ink2", "--ink3", "--paper"})  # no alarm colour for a failure
+        self.assertEqual(set(re.findall(r"var\((--\w+)\)", glyphs)), {"--live", "--ink2", "--ink3", "--paper"})  # no alarm colour for a failure
+        crit = glyphs[glyphs.index("critical:"):]
+        self.assertEqual(set(re.findall(r"var\((--\w+)\)", crit)), {"--ink3"})
+        self.assertIn("var(--live)", glyphs[glyphs.index("good:"):glyphs.index("pending:")])  # green only for settled
         self.assertIn('h("tr", {class:"quiet"}, h("td", {colspan:String(n)}, `${range(r.first, r.last)} · ${int(r.blocks)} block', u)
         self.assertIn('class:(cfg.fixed ? "" : "rg") + (isOpen ? " open" : "")', u)
 
