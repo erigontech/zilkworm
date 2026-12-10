@@ -1180,7 +1180,18 @@ TEST_CASE("warmrefill paths: a cold node cache walks the top tiers' paths, cappe
         keys.push_back(a);
         nibs.push_back(nib0(a));
     }
-    std::vector<BlockWriteSet::NodePut> puts{node_put({}, nh(1), rlp_branch(0))};
+    Bytes full;  // a root branch with all 16 children (a long list: 529 payload bytes)
+    {
+        Bytes payload;
+        for (int i = 0; i < 16; ++i) {
+            payload.push_back(0xA0);
+            payload.append(32, 0x11);
+        }
+        payload.push_back(0x80);
+        full = Bytes{0xF9, static_cast<uint8_t>(payload.size() >> 8), static_cast<uint8_t>(payload.size() & 0xFF)};
+        full += payload;
+    }
+    std::vector<BlockWriteSet::NodePut> puts{node_put({}, nh(1), full)};
     for (uint8_t k = 0; k < 16; ++k) puts.push_back(node_put({k}, nh(100 + k), rlp_leaf(k)));
     std::vector<std::pair<evmc::address, AccountRow>> rows;
     for (const auto& a : keys) rows.emplace_back(a, AccountRow{});
