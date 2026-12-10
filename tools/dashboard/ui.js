@@ -331,7 +331,7 @@ function track(el, o){
   else if (w1 < MIN){ w1 = MIN; w2 = AV - MIN; } else if (w2 < MIN){ w2 = MIN; w1 = AV - MIN; }
   const xs = H0, xp = H0 + w1, xh = xp + w2, unit = o.unit || "blocks";
   const xb = b => b <= s0 ? H0 - Math.min(H0, (s0 - b) * H0 / Math.max(1, o.history || 40)) : b <= p0 ? xs + (b - s0) / Math.max(1, g1) * w1 : b <= Hd ? xp + (b - p0) / Math.max(1, g2) * w2 : Math.min(100, xh + (b - Hd) * 0.4);
-  const kids = [h("div", {class:"tl"}), h("div", {class:"tl s", style:`width:${xs}%`}), h("div", {class:"tl p", style:`left:${xs}%;width:${xp - xs}%`}), h("div", {class:"tl a", style:`left:${xh}%;width:${100 - xh}%`})];
+  const kids = [h("div", {class:"tl"}), h("div", {class:"tl s", style:`width:${xs}%`}), h("div", {class:"tl p", style:`left:${xs}%;width:${xp - xs}%`}), h("div", {class:"tl h", style:`left:${xp}%;width:${xh - xp}%`}), h("div", {class:"tl a", style:`left:${xh}%;width:${100 - xh}%`})];
   for (const b of o.ticks || []) if (b > s0 - (o.history || 40) && b <= Hd) kids.push(h("i", {class:"tk", style:`left:${xb(b)}%`, title:`${o.tickName || "range"} ends at ${int(b)}`}));
   const mk = (x, cls, name, n, foot) => h("div", {class:"mk " + cls, style:`left:${x}%`}, h("span", {class:"cap"}, name), h("b", null, int(n)), foot ? h("small", null, foot) : null);
   const gap = (a, b, n, what) => h("div", {class:"gp", style:`left:${a}%;width:${b - a}%`}, h("span", null, `${int(n)} ${n === 1 ? unit.replace(/s$/, "") : unit}`, h("em", null, what)));

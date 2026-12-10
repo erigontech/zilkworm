@@ -93,6 +93,7 @@ nav.island svg{width:14px;height:14px;flex:none}
 .sub1 b{font-weight:600}
 .ctx{font-size:14px;line-height:1.6;color:var(--ink2);margin-top:14px;max-width:72ch}
 .ctx b{color:var(--ink);font-weight:600}
+.ctx.about1{font-size:15px;margin:2px 0 10px}
 .notlive{margin-top:14px;font-size:14px;color:var(--ink2);border-left:3px solid var(--ink);padding:2px 0 2px 12px;max-width:72ch}
 .notlive b{color:var(--ink)}
 
@@ -122,7 +123,8 @@ ol.steps .nt{font-size:12.5px;color:var(--ink2);line-height:1.35}
 .trk{position:relative;height:132px;margin:8px 0 6px}
 .trk .tl{position:absolute;left:0;right:0;top:66px;height:2px;background:var(--rule2)}
 .trk .tl.s{height:6px;top:64px;background:var(--ink);right:auto}
-.trk .tl.p{height:6px;top:64px;right:auto;background:repeating-linear-gradient(90deg,var(--ink) 0 2px,transparent 2px 5px)}
+.trk .tl.p{height:6px;top:64px;right:auto;background:repeating-linear-gradient(90deg,var(--ink) 0 6px,transparent 6px 10px);background-size:20px 6px;animation:march 1s linear infinite}
+.trk .tl.h{height:4px;top:65px;right:auto;background:repeating-linear-gradient(90deg,var(--ink3) 0 6px,transparent 6px 10px);background-size:20px 4px;animation:march 1s linear infinite}
 .trk .tl.a{right:auto;background:repeating-linear-gradient(90deg,var(--rule2) 0 4px,transparent 4px 8px)}
 .trk .tk{position:absolute;top:60px;width:1px;height:18px;background:var(--rule2)}
 .trk .mk{position:absolute;top:0;transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;white-space:nowrap}

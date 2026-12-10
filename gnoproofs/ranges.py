@@ -251,13 +251,13 @@ def gap_reason(db, lo, hi):
     return (r[0] or "jump to the head") if r else None
 
 
-def lines(db, before=None, limit=40, now=None, roles=mb.ROLES, explorers=None, head=None):
+def lines(db, before=None, limit=40, now=None, roles=mb.ROLES, explorers=None, head=None, from_block=None):
     """Newest ranges ending below block `before`, with gap lines between them and the unranged blocks at the head."""
     now = now or time.time()
     ids = ids_of(roles, 1)
     qm = ",".join("?" * len(ids))
     keys = [tuple(r) for r in db.execute(f"""SELECT DISTINCT range_from, range_to FROM aggregate WHERE is_mock=0 AND prover_id IN ({qm})
-        AND status<>'abandoned' AND range_to<? ORDER BY range_to DESC, range_from DESC LIMIT ?""", (*ids, before or 1 << 62, limit))]
+        AND status<>'abandoned' AND range_to<? AND range_from>=? ORDER BY range_to DESC, range_from DESC LIMIT ?""", (*ids, before or 1 << 62, from_block or 0, limit))]
     if not keys:
         return {"items": [], "next_before": None}
     lo, hi = min(k[1] for k in keys), max(k[1] for k in keys)
@@ -286,8 +286,8 @@ def lines(db, before=None, limit=40, now=None, roles=mb.ROLES, explorers=None, h
         items.append(ln)
         prev = min(prev, k[0])
     low = min(k[0] for k in keys)
-    more = db.execute(f"SELECT 1 FROM aggregate WHERE is_mock=0 AND prover_id IN ({qm}) AND status<>'abandoned' AND range_to<? LIMIT 1",
-                      (*ids, low)).fetchone()
+    more = db.execute(f"SELECT 1 FROM aggregate WHERE is_mock=0 AND prover_id IN ({qm}) AND status<>'abandoned' AND range_to<? AND range_from>=? LIMIT 1",
+                      (*ids, low, from_block or 0)).fetchone()
     return {"items": items, "next_before": low if more else None}
 
 
@@ -382,12 +382,22 @@ def find(db, n, roles=mb.ROLES):
     return tuple(r) if r else None
 
 
-def series(db, window="1h", now=None, roles=mb.ROLES):
-    """Chart rows and totals for the window: one point per closed range, settled blocks per bucket."""
+def start_time(db, from_block):
+    """Timestamp of the display start block, None without one."""
+    if not from_block:
+        return None
+    r = db.execute("SELECT timestamp FROM block WHERE number>=? ORDER BY number LIMIT 1", (from_block,)).fetchone()
+    return r[0] if r else time.time()
+
+
+def series(db, window="1h", now=None, roles=mb.ROLES, from_block=None):
+    """Chart rows and totals for the window, from the display start on: one point per closed range, settled blocks per bucket."""
     now = now or time.time()
     span, bucket = WINDOWS.get(window, WINDOWS["1h"])
-    since = now - span
-    blocks = db.execute("SELECT number, timestamp FROM block WHERE timestamp>=? AND timestamp<=? ORDER BY number", (since, now)).fetchall()
+    since = max(now - span, start_time(db, from_block) or 0)
+    span = now - since
+    blocks = db.execute("SELECT number, timestamp FROM block WHERE timestamp>=? AND timestamp<=? AND number>=? ORDER BY number",
+                        (since, now, from_block or 0)).fetchall()
     if not blocks:
         return {"window": window, "bucket_s": bucket, "since": since, "points": [], "coverage": [], "totals": {"ranges": 0, "two": 0, "failed": 0}}
     lo, hi = blocks[0][0], blocks[-1][0]
@@ -397,7 +407,7 @@ def series(db, window="1h", now=None, roles=mb.ROLES):
     parts = batch_proofs(db, roles, lo, hi + 64)
     firsts = [k[0] for k in sorted(legs)]
     for k in sorted(set(legs) | set(sett), key=lambda k: k[1]):
-        if k[1] not in ts:
+        if k[1] not in ts or k[0] < (from_block or 0):
             continue
         ln = line(k, legs.get(k, {}), sett.get(k, []), ts[k[1]], now, act, {}, scanned=sc)
         if ln["state"] == "abandoned" or (ln["state"] in ("proving", "settling") and now - ts[k[1]] < GRACE_S):
@@ -439,7 +449,8 @@ def series(db, window="1h", now=None, roles=mb.ROLES):
         c[1] += int(i < len(done) and done[i][0] <= n)
     tot["gas_p50"] = pctl([p[9] for p in points if p[9]], .5)
     tot["blocks"], tot["settled_blocks"] = sum(c[0] for c in cov.values()), sum(c[1] for c in cov.values())
-    jumps = db.execute("SELECT count(*), coalesce(sum(last_block-first_block+1), 0) FROM skipped_span WHERE at>=?", (since,)).fetchone()
+    jumps = db.execute("SELECT count(*), coalesce(sum(last_block-first_block+1), 0) FROM skipped_span WHERE at>=? AND first_block>=?",
+                       (since, from_block or 0)).fetchone()
     tot["jumps"], tot["skipped_blocks"] = jumps[0], jumps[1]
     tot["unproved_blocks"] = jumps[1]
     tot["latency"] = {"settled": spread([p[6] for p in points if p[6] is not None]), "proved": spread([p[5] for p in points if p[5] is not None])}
@@ -465,23 +476,26 @@ def cost(tot, gwei=None, usd=None):
     return out
 
 
-def incidents(db, now=None, horizon=86400, limit=30):
-    """Failures and jumps of the last day, newest first; older open incidents are only counted."""
+def incidents(db, now=None, horizon=86400, limit=30, from_block=None):
+    """Failures and jumps of the last day from the display start on, newest first; older open incidents are only counted."""
     now = now or time.time()
+    t0 = start_time(db, from_block) or 0
+    since, fb = max(now - horizon, t0), from_block or 0
     qm = ",".join("?" * len(FAILURES))
     items = [{"kind": "failure", "type": r["type"], "prover": r["prover_id"], "first": r["block_from"], "last": r["block_to"],
               "at": r["opened_at"], "open": r["status"] == "open", "detail": (r["detail"] or "")[:300],
               "class": failure_class(r["type"], r["detail"])}
              for r in db.execute(f"""SELECT * FROM incident WHERE type IN ({qm}) AND opened_at>=? AND status<>'reorged'
-                                 ORDER BY opened_at DESC LIMIT ?""", (*FAILURES, now - horizon, limit))]
+                                 AND coalesce(block_from, ?)>=? ORDER BY opened_at DESC LIMIT ?""", (*FAILURES, since, fb, fb, limit))]
     items += [{"kind": "jump", "type": "jump", "prover": r["prover_id"], "first": r["first_block"], "last": r["last_block"],
                "at": r["at"], "open": False, "detail": r["reason"] or "jump to the head", "class": failure_class("jump", r["reason"])}
-              for r in db.execute("SELECT * FROM skipped_span WHERE at>=? ORDER BY at DESC LIMIT ?", (now - horizon, limit))]
-    behind = db.execute("SELECT count(*) FROM incident WHERE type='loop_behind' AND opened_at>=?", (now - horizon,)).fetchone()[0]
-    older = db.execute("SELECT count(*) FROM incident WHERE status='open' AND opened_at<?", (now - horizon,)).fetchone()[0]
+              for r in db.execute("SELECT * FROM skipped_span WHERE at>=? AND first_block>=? ORDER BY at DESC LIMIT ?", (since, fb, limit))]
+    behind = db.execute("SELECT count(*) FROM incident WHERE type='loop_behind' AND opened_at>=?", (since,)).fetchone()[0]
+    older = db.execute("SELECT count(*) FROM incident WHERE status='open' AND opened_at<? AND opened_at>=? AND coalesce(block_from, ?)>=?",
+                       (now - horizon, t0, fb, fb)).fetchone()[0]
     items.sort(key=lambda i: i["at"] or 0, reverse=True)
     rows = db.execute(f"""SELECT id, block_from, coalesce(block_to, block_from) FROM incident WHERE type IN ({qm}) AND status='open'
-                      AND opened_at>=?""", (*FAILURES, now - horizon)).fetchall()
+                      AND opened_at>=? AND coalesce(block_from, ?)>=?""", (*FAILURES, since, fb, fb)).fetchall()
     spans = {(r[1], r[2]) if r[1] is not None else ("id", r[0]) for r in rows}
     return {"items": items[:limit], "open_ranges": len(spans), "failures": sum(1 for i in items if i["kind"] == "failure"),
             "jumps": sum(1 for i in items if i["kind"] == "jump"), "behind": behind, "older_open": older, "horizon_s": horizon}

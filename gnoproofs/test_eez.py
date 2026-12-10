@@ -407,6 +407,24 @@ class RangesShape(Base):
         with self.assertRaises(ValueError):
             self.model("nope")
 
+    def test_display_run_shows_only_that_run_without_replaced_rows_or_devnet_notes(self):
+        self.rows()
+        self.cfg["eez"].update(notes=["earlier phase"], status_rows=[{"shape": "timeless"}])
+        db = connect(self.path)
+        db.execute("""INSERT INTO eez_batch(key,run,source,at,first_block,last_block,status,proofs,threshold)
+                      VALUES('sup','r2','history',5050,31,58,'proved',2,2)""")  # replaced by the accepted 31-60
+        db.commit()
+        db.close()
+        self.cfg["display"] = {"eez_run": "r2"}
+        m, picked = self.model(), self.model("r1")
+        self.assertEqual([i["eez"]["l1_tx"] or i["eez"]["p"] for i in m["items"]], ["0xp10", "0xp9", "0xb4", "0xb3", "0xb2", "0xb1"])
+        self.assertEqual((m["window"], m["display"], m["notes"], "status_rows" in m, [r["label"] for r in m["runs"]], m["all"]["runs"]),
+                         ({"selected": "r2", "choices": ["r2", "all"]}, {"run": "r2"}, [], False, ["r2"], 1))
+        self.assertEqual(picked["window"]["selected"], "r2")  # a stored devnet choice cannot bring old runs back
+        self.assertEqual((m["series"]["totals"]["ranges"], m["series"]["totals"]["two"]), (6, 2))
+        del self.cfg["display"]
+        self.assertEqual((len(self.model("all")["items"]), self.model()["notes"]), (8, ["earlier phase"]))
+
     def test_existing_keys_are_unchanged_and_the_json_output_gives_the_same_view(self):
         self.rows()
         m = self.model()

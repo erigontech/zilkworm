@@ -81,6 +81,11 @@ class Api:
     def db(self):
         return connect(self.cfg["db"])
 
+    def start(self):
+        """First Gnosis block the pages show (display.from_block); earlier rows stay in the database."""
+        v = (self.cfg.get("display") or {}).get("from_block")
+        return int(v) if v else None
+
     def provers(self, db):
         gone = set(self.cfg.get("retired_provers") or [])
         return [r[0] for r in db.execute("SELECT id FROM prover ORDER BY id") if r[0] not in gone]
@@ -281,13 +286,14 @@ class Api:
         try:
             st = self.ix.state
             loop = st.get("loop_status") or {}
-            out = ranges.lines(db, before, lim, roles=self.roles(), explorers=self.explorers(), head=st.get("erigon_head"))
+            fb = self.start()
+            out = ranges.lines(db, before, lim, roles=self.roles(), explorers=self.explorers(), head=st.get("erigon_head"), from_block=fb)
             out.update(now=time.time(), chain_id=self.ix.chain_id, head=st.get("erigon_head"), head_ts=st.get("erigon_head_ts"))
             if not before:
                 ids = list(ranges.ids_of(self.roles(), None))
                 qm = ",".join("?" * len(ids))
                 last = db.execute("""SELECT * FROM settlement WHERE coalesce(proof_system,'')<>'mock' AND status='confirmed'
-                    ORDER BY anvil_time DESC LIMIT 1""").fetchone()
+                    AND anchor_number>=? ORDER BY anvil_time DESC LIMIT 1""", ((fb or 1) - 1,)).fetchone()
                 out["loop"] = dict({k: loop.get(k) for k in self.LOOP_KEYS},
                                    posting={k: (loop.get("publicSettle") or {}).get(k) for k in self.POST_KEYS} if loop.get("publicSettle") else None)
                 out["proved_through"] = loop.get("provenHead") or db.execute(
@@ -295,7 +301,7 @@ class Api:
                 out["settled_through"] = last["terminal_number"] if last else None  # only from a RangeVerified log read on chain
                 out["last_settlement"] = dict(membership.settlement(last), first=last["anchor_number"] + 1,
                                               last=last["terminal_number"]) if last else None
-                out["incidents"] = ranges.incidents(db)
+                out["incidents"] = ranges.incidents(db, from_block=fb)
                 day = self.day_totals(db)
                 out["incidents"].update(failed_ranges=day.get("failed"), jumps=day.get("jumps"), skipped_blocks=day.get("skipped_blocks"), unproved_blocks=day.get("unproved_blocks"))
                 out["contract"], out["contracts_24h"] = self.contracts(db)
@@ -304,7 +310,7 @@ class Api:
                 out["proof_systems"] = self.cfg.get("proof_systems")
                 out["hardware"] = self.hardware(loop.get("hardware"))
             if win:
-                out["series"] = ranges.series(db, win, roles=self.roles())
+                out["series"] = ranges.series(db, win, roles=self.roles(), from_block=fb)
                 out["cost"] = ranges.cost(out["series"]["totals"], self.cfg.get("gas_price_gwei"), self.cfg.get("eth_usd"))
             return out
         finally:
@@ -323,7 +329,7 @@ class Api:
         """24 h totals shared by the incident line and the tiles, computed at most once a minute."""
         c = getattr(self, "_day", None)
         if not c or time.time() - c[0] > 60:
-            self._day = c = (time.time(), ranges.series(db, "24h", roles=self.roles())["totals"])
+            self._day = c = (time.time(), ranges.series(db, "24h", roles=self.roles(), from_block=self.start())["totals"])
         return c[1]
 
     def chain_ids(self):
@@ -331,7 +337,8 @@ class Api:
 
     def contracts(self, db):
         """The settlement contract in use and every settlement-chain contract the loop deployed in the last 24 h, with why."""
-        deps = indexer.contract_list(db, self.chain_ids(), since=time.time() - 86400)
+        fb = self.start()
+        deps = indexer.contract_list(db, self.chain_ids(), since=time.time() - 86400, anchor_from=fb - 1 if fb else None)
         addr = ((self.ix.state.get("deployment") or {}).get("rangeVerifier") or "")
         addr = addr.lower() if isinstance(addr, str) else ""
         cur = next((d for d in deps if d["address"] == addr), None) or next((d for d in deps if not d.get("retired_at")), None)
@@ -347,8 +354,9 @@ class Api:
         db = self.db()
         try:
             ids = None if qs.get("local") == "1" else self.chain_ids()
-            items = indexer.contract_list(db, ids, before=before, limit=lim)
-            total = indexer.contract_list(db, ids)
+            fb = self.start()
+            items = indexer.contract_list(db, ids, before=before, limit=lim, anchor_from=fb - 1 if fb else None)
+            total = indexer.contract_list(db, ids, anchor_from=fb - 1 if fb else None)
             by = {}
             for d in total:
                 by[d["why"]] = by.get(d["why"], 0) + 1
@@ -367,6 +375,8 @@ class Api:
                 "derive_code": "gnoproofs/README.md#code-hashes"} if exp or on else None
 
     def range(self, first, last):
+        if first < (self.start() or 0):
+            return None
         db = self.db()
         try:
             return ranges.detail(db, first, last, roles=self.roles(), explorers=self.explorers())
@@ -377,6 +387,8 @@ class Api:
         db = self.db()
         try:
             k = ranges.find(db, n, self.roles())
+            if k and k[0] < (self.start() or 0):
+                return None
             return ranges.detail(db, *k, roles=self.roles(), explorers=self.explorers()) if k else None
         finally:
             db.close()

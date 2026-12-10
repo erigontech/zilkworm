@@ -126,11 +126,13 @@ class Proxy(unittest.TestCase):
     def test_proofs_api_passes_the_query_and_adds_health_and_the_node_head(self):
         v, asked = self.view({"/api/ranges": ranges()})
         d = self.get(v, "/api/proofs", window="6h", limit="900", before="x", junk="1")
-        self.assertEqual(asked, ["/api/ranges?limit=200&before=1&window=6h"])
+        self.assertEqual(asked, ["/api/ranges?limit=200&before=1&window=6h", "/api/ranges?limit=6"])
         self.assertEqual((d["source"], d["node_head"], d["network"], d["version"], d["health"]["kind"], d["items"][0]["first"]),
                          (dict(ok=True, error=None), 126, "gnosis", "v1", "good", 101))
         self.get(v, "/api/proofs", window="7d")
         self.assertEqual(asked[-1], "/api/ranges?limit=40")
+        d = self.get(v, "/api/proofs", limit="1")  # health from the newest six, whatever the page size
+        self.assertEqual((asked[-1], d["health"]["label"]), ("/api/ranges?limit=1", "2 provers running"))  # the six are cached
 
     def test_viewers_share_one_tracker_answer(self):
         v, asked = self.view({"/api/ranges": ranges()})
@@ -272,7 +274,7 @@ class Pages(unittest.TestCase):
     def test_proofs_page_order_header_and_words(self):
         page = self.read("proofs_view.html")
         body = page[page.index("<main"):page.index("</main>")]
-        order = ['id="pill"', 'id="what"', 'id="contract"', 'id="tHead"', 'class="charts"', 'id="ranges"', "About this deployment", 'id="notes"']
+        order = ['id="pill"', 'id="tHead"', 'class="charts"', 'id="ranges"', "About this deployment", 'id="what"', 'id="contract"', 'id="notes"']
         self.assertEqual([body.index(x) for x in order], sorted(body.index(x) for x in order))
         self.assertNotIn("c.reason}", page)
         self.assertIn("title:c.reason", page)

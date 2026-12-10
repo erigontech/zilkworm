@@ -15,8 +15,6 @@
       <div class="kick"><span class="cap">Proofs</span><span class="pill" id="pill"><i></i>Loading</span><span class="upd"></span><span class="why" id="why"></span></div>
       <div class="lede">Settled through</div>
       <div class="display" id="hSettled"><span class="skel"></span></div>
-      <p class="sub1" id="hSub">&nbsp;</p>
-      <p class="ctx" id="what">Gnosis execution proved in 10-block ranges by ZisK and Airbender, settled 2 of 2 on Sepolia (test network, test mode; consensus and finality not proved). <span id="contract"></span></p>
     </div>
     <div class="flight" id="flight" aria-live="off"></div>
     <div id="track" style="grid-column:1/-1"></div>
@@ -59,6 +57,7 @@
 
   <section class="sec" aria-labelledby="aboutH" style="margin-bottom:72px">
     <div class="sech"><h2 id="aboutH">About this deployment</h2><span class="sub">notes, collapsed</span></div>
+    <p class="ctx about1" id="what">Gnosis execution proved in 10-block ranges by ZisK and Airbender, settled 2 of 2 on Sepolia (test network, test mode; consensus and finality not proved). <span id="contract"></span></p>
     <div class="notes" id="notes"></div>
   </section>
 </main>
@@ -93,10 +92,8 @@ function feet(e, parts){
 }
 const onChain = ls => ls.url ? ext(ls.url, ls.chain) : (ls.chain === "local" ? "a local chain" : ls.chain);
 function hero(){
-  const d = D, head = d.head, now = d.now, ls = d.last_settlement;
+  const d = D, head = d.head, now = d.now;
   $("hSettled").textContent = int(d.settled_through);
-  const behind = d.settled_through != null && head != null ? Math.max(0, head - d.settled_through) : null;
-  clear($("hSub")).append(h("span", null, behind != null ? h("b", null, `${int(behind)} behind the head`) : "", ls ? [" · last settlement ", h("b", null, ago(now - ls.at)), " on ", onChain(ls)] : " · no settlement yet"));
   UI.track($("track"), {settled:d.settled_through, proved:d.proved_through, head, ticks:(d.items || []).filter(x => !x.kind).map(x => x.last), history:40,
     headFoot:d.head_ts ? `block ${ago(now - d.head_ts)}` : null, settledFoot:d.settle_depth != null ? `depth ${int(d.settle_depth)}, not final` : null});
   flight();

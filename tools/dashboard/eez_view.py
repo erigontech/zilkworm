@@ -70,6 +70,8 @@ class View:
         d, err = self.batches(run)
         m = self.model()
         out = dict(d or {}, source=dict(ok=err is None, error=err), network=self.cfg.get("network"), now=time.time())
+        if out.get("display"):
+            return out
         out["earlier"] = dict(shadow={k: m["shadow"][k] for k in ("error", "total", "match", "out_of_scope", "mismatch")},
                               single=dict(error=m["onchain"]["error"], real=len(m["onchain"]["real"]), settled=m["onchain"]["settled"],
                                           reverted=m["onchain"]["reverted"]))

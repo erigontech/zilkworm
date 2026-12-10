@@ -15,8 +15,6 @@
       <div class="kick"><span class="cap">EEZ</span><span class="pill" id="pill"><i></i>Loading</span><span class="upd"></span><span class="why" id="why"></span></div>
       <div class="lede">Settled through</div>
       <div class="display" id="hSettled"><span class="skel"></span></div>
-      <p class="sub1" id="hSub">&nbsp;</p>
-      <p class="ctx" id="what">EEZ rollup batches proved by ZisK and Airbender from one guest program run, accepted 2 of 2 by the EEZ contract in one postAndVerifyBatch transaction.</p>
       <p class="notlive hidden" id="notlive"></p>
       <p class="notlive hidden" id="err" role="status"></p>
     </div>
@@ -59,6 +57,7 @@
 
   <section class="sec" aria-labelledby="aboutH">
     <div class="sech"><h2 id="aboutH">About this deployment</h2><span class="sub">notes, collapsed</span></div>
+    <p class="ctx about1" id="what">EEZ rollup batches proved by ZisK and Airbender from one guest program run, accepted 2 of 2 by the EEZ contract in one postAndVerifyBatch transaction.</p>
     <div class="notes" id="notes"></div>
   </section>
 
@@ -215,7 +214,6 @@ function figures(){
   const v = V, d = D, now = d.now, head = v.head, ls = v.last_settlement, t = (v.series || {}).totals || {};
   $("hSettled").textContent = int(v.settled_through);
   const behind = n => n == null || head == null ? null : Math.max(0, head - n);
-  clear($("hSub")).append(h("span", null, behind(v.settled_through) != null ? h("b", null, `${int(behind(v.settled_through))} behind the head`) : "", ls ? [" · last settlement ", h("b", null, ago(now - ls.at)), " on ", onChain(ls)] : " · no settlement yet"));
   UI.track($("track"), {settled:v.settled_through, proved:v.proved_through, head, unit:"L2 blocks", tickName:"batch", ticks:(v.items || []).map(i => i.last).filter(x => x != null), history:60,
     headFoot:"last L2 block in a batch"});
   flight();
@@ -402,6 +400,12 @@ function incPanel(){
   clear($("incBody")).append(h("p", null, "Rows with one proof are posts by the reference signer (ECDSAProofSystem) before the ZisK and Airbender proof systems were registered and the threshold set to 2."),
     h("ul", {class:"inc", style:"display:block;padding-left:18px;list-style:disc"}, ...(out.length ? out : [h("li", null, "Nothing recorded.")])));
 }
+// display start: one run, no devnet results or earlier phases
+function oneRun(){
+  const one = !!D.display;
+  $("win").hidden = one; $("ver").hidden = one; $("inc").hidden = one;
+  let i = 0; for (const e of document.querySelectorAll("#notes details.en:not([hidden]) .no")) e.textContent = String(++i);
+}
 async function sourcesPanel(){ const d = await UI.sources(); if (d === srcLast) return; srcLast = d; UI.refs($("srcsBody"), d, {eez:true}); }
 
 async function tick(){
@@ -414,7 +418,7 @@ async function tick(){
     if (RUN && !labels.includes(RUN)) RUN = null;
     D = d; V = fixChains(d.items && (!RUN || (d.window && d.window.selected === RUN)) ? d : rangesView(d, RUN || (d.run || {}).label || "all"));
     lastOk = Date.now(); lastErr = null; $("err").classList.add("hidden");
-    state(); winSeg(); figures(); charts(); paint(); costPanel(); systems(); verifyPanel(); incPanel();
+    state(); winSeg(); figures(); charts(); paint(); costPanel(); systems(); verifyPanel(); incPanel(); oneRun();
   } catch (e) {
     lastErr = String(e.message || e);
     if (!D){ clear($("pill")).append(h("i"), "No data"); clear($("batches")).append(h("div", {class:"empty"}, "The tracker is not reachable.")); }

@@ -275,7 +275,8 @@ class View:
             out, err = self.tracker.ask("/api/ranges?" + urllib.parse.urlencode(q))
             out = dict(out or {})  # the tracker answer is shared
             if "loop" in out:
-                out["health"] = dict(health(out, head, out.get("now") or time.time()), rule=RULE)
+                recent = out if q["limit"] >= 6 and "before" not in q else dict(out, items=(self.tracker.ask("/api/ranges?limit=6")[0] or {}).get("items") or [])
+                out["health"] = dict(health(recent, head, out.get("now") or time.time()), rule=RULE)
             out.update(source=dict(ok=err is None, error=err), node_head=head)
             if self.gpus and self.gpus.items:
                 out["gpus"] = self.gpus.items

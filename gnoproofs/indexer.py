@@ -149,7 +149,7 @@ def why_of(reason):
             else "lag jump" if "lag" in r else "start or restart" if r in ("", "start", "restart") or "start" in r else "other")
 
 
-def contract_list(db, chain_ids=None, since=None, before=None, limit=None):
+def contract_list(db, chain_ids=None, since=None, before=None, limit=None, anchor_from=None):
     """Recorded settlement contracts, newest first, each with the ranges the tracker read from it."""
     q, args = "SELECT * FROM contract WHERE deployed_at IS NOT NULL", []
     if chain_ids is not None:
@@ -159,6 +159,8 @@ def contract_list(db, chain_ids=None, since=None, before=None, limit=None):
         q, args = q + " AND deployed_at>=?", args + [since]
     if before is not None:
         q, args = q + " AND deployed_at<?", args + [before]
+    if anchor_from is not None:
+        q, args = q + " AND anchor>=?", args + [anchor_from]
     q += " ORDER BY deployed_at DESC" + (" LIMIT %d" % int(limit) if limit else "")
     out = []
     for r in db.execute(q, args).fetchall():

@@ -6,6 +6,8 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import closing
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import indexer  # noqa: E402
@@ -408,6 +410,63 @@ class Api(unittest.TestCase):
             self.assertEqual(([i["first"] for i in older["items"]], "loop" in older, "series" in older), ([101, 91], False, False))
             self.assertRaises(ValueError, api.ranges, {"window": "7d"})
             self.assertEqual((api.range(101, 110)["first"], api.range_of(118)["first"], api.range_of(999)), (101, 111, None))
+
+
+class DisplayStart(unittest.TestCase):
+    """display.from_block: nothing before it reaches the pages; the database keeps it."""
+
+    def setUp(self):
+        clock = mock.patch("time.time", return_value=NOW)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.td = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.td.name, "t.sqlite")
+        src = today()
+        ins = "INSERT INTO incident(key,type,prover_id,block_from,block_to,status,opened_at,detail) VALUES(?,?,?,?,?,?,?,?)"
+        src.execute(ins, ("old", "range_failed", Z, 81, 90, "open", last_ts(src, 95), "x"))
+        src.execute(ins, ("new", "range_failed", Z, 111, 120, "open", NOW - 30, "y"))
+        src.execute("INSERT INTO skipped_span VALUES(?,?,?,?,?,?)", (Z, "TP", 85, 90, last_ts(src, 96), "restart"))
+        settle(src, 81, 90, "0xold", last_ts(src, 92), chain_id=31337)
+        for a, anchor, at in (("0xc", 100, NOW - 600), ("0xb", 80, NOW - 9000)):
+            src.execute("INSERT INTO contract(chain_id,address,anchor,reason,deployed_at,retired_at) VALUES(?,?,?,?,?,NULL)", (SEPOLIA, a, anchor, "x", at))
+        src.commit()
+        dst = sqlite3.connect(self.path)
+        src.backup(dst)
+        dst.close()
+        src.close()
+
+        class Ix:
+            state = {"erigon_head": 125, "erigon_head_ts": NOW - 60, "loop_status": {"state": "proving", "provenHead": 115}}
+            chain_id, block_source = 100, "beacon"
+        self.cfg = {"db": self.path, "settlement_chains": [{"name": "Sepolia", "chain_id": SEPOLIA}]}
+        self.Ix = Ix
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def api(self, fb=None):
+        return server.Api(dict(self.cfg, display={"from_block": fb} if fb else {}), self.Ix())
+
+    def test_every_page_endpoint_starts_at_the_block_and_counts_from_there(self):
+        full, cut = self.api(), self.api(101)
+        a, b = full.ranges({"window": "24h"}), cut.ranges({"window": "24h"})
+        firsts = lambda d: [i["first"] for i in d["items"] if not i.get("kind")]  # noqa: E731
+        self.assertEqual((firsts(a), firsts(b)), ([111, 101, 91], [111, 101]))
+        self.assertIsNone(b["next_before"])
+        self.assertEqual(([i["first"] for i in a["incidents"]["items"]], [i["first"] for i in b["incidents"]["items"]]), ([111, 85, 81], [111]))
+        self.assertEqual((a["incidents"]["older_open"], b["incidents"]["jumps"]), (0, 0))
+        self.assertEqual((a["series"]["totals"]["ranges"], b["series"]["totals"]["ranges"], b["series"]["totals"]["two"]), (3, 1, 1))
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(b["series"]["since"], last_ts(db, 101))
+            self.assertEqual(db.execute("SELECT count(*) FROM aggregate WHERE range_from=91").fetchone()[0], 2)
+        self.assertTrue(all(p[0] >= 101 for p in b["series"]["points"]))
+        self.assertLess(b["series"]["totals"]["blocks"], a["series"]["totals"]["blocks"])
+        self.assertEqual(b["series"]["totals"]["jumps"], 0)
+        self.assertEqual(b["last_settlement"]["first"], 101)
+        self.assertEqual(([c["address"] for c in a["contracts_24h"]["items"]], [c["address"] for c in b["contracts_24h"]["items"]]), (["0xc", "0xb"], ["0xc"]))
+        self.assertEqual((full.contract_page({})["count"], cut.contract_page({})["count"]), (2, 1))
+        self.assertEqual((full.range(91, 100)["first"], cut.range(91, 100), cut.range_of(95), cut.range_of(105)["first"]), (91, None, None, 101))
+        self.assertEqual(cut.ranges({"before": "101"})["items"], [])
 
 
 if __name__ == "__main__":

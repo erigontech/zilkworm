@@ -295,6 +295,13 @@ def item(r):
             "zisk": json.loads(r["zisk"]) if r["zisk"] else None, "airbender": json.loads(r["airbender"]) if r["airbender"] else None}
 
 
+def shown(every, run):
+    """Rows of the display run: accepted and reverted, and proved rows no accepted batch replaced."""
+    mine = [r for r in every if r["run"] == run]
+    acc = [(r["first"], r["last"]) for r in mine if r["status"] == "accepted" and r["first"] is not None]
+    return [r for r in mine if r["status"] != "proved" or r["first"] is None or not any(a <= r["first"] <= b for a, b in acc)]
+
+
 def dist(xs):
     return {"p50": pct(xs, .5), "p90": pct(xs, .9), "n": len([x for x in xs if x is not None])}
 
@@ -419,6 +426,9 @@ def model(db, cfg, state, now=None, limit=100, window=None):
     kv = {r[0]: json.loads(r[1]) for r in db.execute("SELECT name, value FROM eez_kv WHERE name IN ('start','last_finalize','last_error') OR name LIKE 'run:%'")}
     start = kv.get("start") or {}
     every = [item(r) for r in db.execute("SELECT * FROM eez_batch ORDER BY at DESC, last_block DESC")]
+    only = (cfg.get("display") or {}).get("eez_run")
+    if only:
+        every, window = shown(every, only), only
     rows = every[:limit]
     last = next((r for r in every if r["at"] is not None), None)
     run = last["run"] if last else None
@@ -467,7 +477,9 @@ def model(db, cfg, state, now=None, limit=100, window=None):
            "totals": {"request_ms": dist([r["request_ms"] for r in basis]), "zisk_ms": dist(leg(basis, "zisk", "ms")),
                       "airbender_ms": dist(leg(basis, "airbender", "ms")), "gas": dist([r["gas_used"] for r in basis]),
                       "calldata": dist([r["calldata_bytes"] for r in basis])},
-           "batches": rows, "notes": c.get("notes") or []}
-    if c.get("status_rows"):
+           "batches": rows, "notes": [] if only else c.get("notes") or []}
+    if only:
+        out["display"] = {"run": only}
+    elif c.get("status_rows"):
         out["status_rows"] = c["status_rows"]
     return ranges_view(out, window)

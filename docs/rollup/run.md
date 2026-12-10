@@ -71,6 +71,17 @@ A new guest program also needs the box generation (step 4 of first setup), new p
 
 Keep the current and the previous generation in `DEPLOY_ROOT`; delete older ones. The loop's run directory is shared by both generations, so a rollback across a store format change is not supported.
 
+## Display start
+
+The tracker config key `display` sets where the pages begin; nothing is deleted from the database and removing the key shows everything again. It applies to every dashboard that reads the tracker, the public one included.
+
+| Key | Current value | Effect |
+|---|---|---|
+| `display.from_block` | `49718611` | First Gnosis block shown: the block after the anchor (49,718,610) of the settlement contract in use since the 15:20 UTC restart on 2026-12-10, from which every range settled 2 of 2 on Sepolia with no failure or jump. Ranges, gap lines, settlements, contracts (by anchor), incidents, chart series and every count and percentile start there; windows longer than that history show what exists |
+| `display.eez_run` | `0x25a5cc106eea7138` (the Sepolia run) | EEZ shows that run only: accepted and reverted batches and proved batches no accepted batch replaced; devnet runs, their notes and shape table leave the page |
+
+The earlier runs stay in [eez_two_of_two.md](eez_two_of_two.md) and [settlement_deployments.md](settlement_deployments.md).
+
 ## Public instance
 
 A second dashboard with `--public` (config `public: true`) is the one to show outside the machine. Bind it to `127.0.0.1` on port 8600 and reach it only through an outbound tunnel.
