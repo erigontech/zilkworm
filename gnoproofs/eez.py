@@ -20,24 +20,17 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS eez_batch(key TEXT PRIMARY KEY, run TEXT, at REAL, first_block INTEGER, last_block INTEGER, txs INTEGER,
   terminal_hash TEXT, p TEXT, input_bytes INTEGER, emu_steps INTEGER, request_ms INTEGER, zisk TEXT, airbender TEXT,
   l1_tx TEXT, l1_block INTEGER, status TEXT, proofs INTEGER, threshold INTEGER, proof_systems TEXT, gas_used INTEGER,
-  calldata_bytes INTEGER, source TEXT);
+  calldata_bytes INTEGER, source TEXT, shape TEXT, entries INTEGER, out_groups INTEGER, in_deliveries INTEGER);
 CREATE INDEX IF NOT EXISTS eez_batch_hash ON eez_batch(terminal_hash);
 CREATE TABLE IF NOT EXISTS eez_kv(name TEXT PRIMARY KEY, value TEXT);
 """
 COLS = ("key", "run", "at", "first_block", "last_block", "txs", "terminal_hash", "p", "input_bytes", "emu_steps", "request_ms", "zisk",
-        "airbender", "l1_tx", "l1_block", "status", "proofs", "threshold", "proof_systems", "gas_used", "calldata_bytes", "source")
+        "airbender", "l1_tx", "l1_block", "status", "proofs", "threshold", "proof_systems", "gas_used", "calldata_bytes", "source", "shape", "entries",
+        "out_groups", "in_deliveries")
+SHAPES = ("timeless blob", "timeless calldata", "live outbound", "live inbound", "live mixed", "live")
 
 
-SLOT_S, PUBLIC_SLOT_S, BOTH_PROOFS_S = 60, 12, (29, 40)
-TIMING_NOTE = ("Measured request to both proofs: timeless blob batches 29.3 s median, 37.5 s p90; live outbound batches 35.9 s median, "
-               "39.9 s p90. A live batch cannot meet a 12 s slot today.")
-HELD = "Not reached: the pacing that protects the Gnosis loop left a backlog, so no slot with this shape came up."
-STATUS_ROWS = [
-    {"shape": "Timeless blob batches", "accepted": 30, "verifiers": "real ZisK and Airbender", "slot_s": 60, "note": "None reverted."},
-    {"shape": "Live outbound", "accepted": 5, "verifiers": "real ZisK and Airbender", "slot_s": 60, "note": "2 outbound groups each; none reverted."},
-    {"shape": "Live inbound", "accepted": 0, "verifiers": "real ZisK and Airbender", "slot_s": 60, "note": HELD},
-    {"shape": "Live mixed", "accepted": 0, "verifiers": "real ZisK and Airbender", "slot_s": 60, "note": HELD},
-]
+PUBLIC_SLOT_S = 12
 
 
 def ts(s):
@@ -88,6 +81,10 @@ class Recorder:
         self.state = {"l1_up": None, "l1_head": None, "l1_checked": None, "l1_error": None, "service_up": None, "service_checked": None}
         db = connect(self.db_path)
         db.executescript(SCHEMA)
+        have = {r[1] for r in db.execute("PRAGMA table_info(eez_batch)")}
+        for c in ("shape TEXT", "entries INTEGER", "out_groups INTEGER", "in_deliveries INTEGER"):
+            if c.split()[0] not in have:
+                db.execute("ALTER TABLE eez_batch ADD COLUMN " + c)
         db.commit()
         db.close()
 
@@ -217,19 +214,32 @@ class Recorder:
             sig = [st.st_mtime_ns, st.st_size]
             if self.kv(db, "history:" + path) == sig:
                 continue
+            runs = {}
             with open(path) as f:
                 for line in f:
                     if not line.strip():
                         continue
                     r = json.loads(line)
                     run = r.get("run") or os.path.basename(path)
-                    self.upsert(db, "h:%s:%s" % (run, r.get("l1_tx") or "%s-%s" % (r.get("first"), r.get("last"))), run=run, at=r.get("at"),
-                                first_block=r.get("first"), last_block=r.get("last"), txs=r.get("txs"), request_ms=r.get("request_ms"),
-                                zisk=json.dumps(r["zisk"]) if r.get("zisk") else None, airbender=json.dumps(r["airbender"]) if r.get("airbender") else None,
-                                l1_tx=r.get("l1_tx"), l1_block=r.get("l1_block"), status=r.get("status"), proofs=r.get("proofs"),
-                                threshold=r.get("threshold"), proof_systems=json.dumps(r["proof_systems"]) if r.get("proof_systems") else None,
-                                gas_used=r.get("gas_used"), calldata_bytes=r.get("calldata_bytes"), input_bytes=r.get("input_bytes"),
-                                emu_steps=r.get("emu_steps"), source="history")
+                    tx, p = (r.get("l1_tx") or "").lower() or None, (r.get("p") or "").lower() or None
+                    hit = db.execute("SELECT key FROM eez_batch WHERE lower(l1_tx)=?", (tx,)).fetchone() if tx else None
+                    hit = hit or (db.execute("SELECT key FROM eez_batch WHERE lower(p)=?", (p,)).fetchone() if p else None)
+                    key = hit[0] if hit else "h:%s:%s" % (run, tx or "%s-%s" % (r.get("first"), r.get("last")))
+                    self.upsert(db, key, run=run, at=r.get("at"), first_block=r.get("first"), last_block=r.get("last"), txs=r.get("txs"),
+                                request_ms=r.get("request_ms"), zisk=json.dumps(r["zisk"]) if r.get("zisk") else None,
+                                airbender=json.dumps(r["airbender"]) if r.get("airbender") else None, l1_tx=tx, l1_block=r.get("l1_block"),
+                                status=r.get("status"), proofs=r.get("proofs"), threshold=r.get("threshold"),
+                                proof_systems=json.dumps(r["proof_systems"]) if r.get("proof_systems") else None, gas_used=r.get("gas_used"),
+                                calldata_bytes=r.get("calldata_bytes"), input_bytes=r.get("input_bytes"), emu_steps=r.get("emu_steps"), p=p,
+                                terminal_hash=(r.get("terminal_hash") or "").lower() or None, shape=r.get("shape"), entries=r.get("entries"),
+                                out_groups=r.get("out_groups"), in_deliveries=r.get("in_deliveries"), source="history")
+                    info = runs.setdefault(run, {})
+                    for k in ("l1_slot_s", "l2_block_s"):
+                        if r.get(k) is not None:
+                            info[k] = r[k]
+            for run, info in runs.items():
+                if info:
+                    self.kv_set(db, "run:" + run, info)
             self.kv_set(db, "history:" + path, sig)
 
     def probe_service(self, db, now):
@@ -273,28 +283,51 @@ class Recorder:
 def item(r):
     two = r["status"] == "accepted" and (r["proofs"] or 0) >= 2 and (r["threshold"] or 2) >= 2
     f, l = r["first_block"], r["last_block"]
-    return {"key": r["key"], "run": r["run"], "at": r["at"], "first": f, "last": l, "blocks": l - f + 1 if f is not None and l is not None else None,
-            "txs": r["txs"], "status": r["status"], "proofs": r["proofs"], "threshold": r["threshold"], "two_of_two": two,
-            "proof_systems": json.loads(r["proof_systems"]) if r["proof_systems"] else None, "gas_used": r["gas_used"],
-            "calldata_bytes": r["calldata_bytes"], "l1_tx": r["l1_tx"], "l1_block": r["l1_block"], "request_ms": r["request_ms"],
-            "input_bytes": r["input_bytes"], "emu_steps": r["emu_steps"], "p": r["p"],
+    return {"key": r["key"], "run": r["run"], "shape": r["shape"], "at": r["at"], "first": f, "last": l,
+            "blocks": l - f + 1 if f is not None and l is not None else None, "txs": r["txs"], "status": r["status"], "proofs": r["proofs"],
+            "threshold": r["threshold"], "two_of_two": two, "proof_systems": json.loads(r["proof_systems"]) if r["proof_systems"] else None,
+            "gas_used": r["gas_used"], "calldata_bytes": r["calldata_bytes"], "l1_tx": r["l1_tx"], "l1_block": r["l1_block"],
+            "request_ms": r["request_ms"], "input_bytes": r["input_bytes"], "emu_steps": r["emu_steps"], "p": r["p"], "entries": r["entries"],
+            "out_groups": r["out_groups"], "in_deliveries": r["in_deliveries"],
             "zisk": json.loads(r["zisk"]) if r["zisk"] else None, "airbender": json.loads(r["airbender"]) if r["airbender"] else None}
 
 
+def dist(xs):
+    return {"p50": pct(xs, .5), "p90": pct(xs, .9), "n": len([x for x in xs if x is not None])}
+
+
+def counts(rows):
+    return {"batches": len(rows), "accepted": sum(r["status"] == "accepted" for r in rows), "reverted": sum(r["status"] == "reverted" for r in rows),
+            "proved": sum(r["status"] == "proved" for r in rows), "two_of_two": sum(r["two_of_two"] for r in rows),
+            "first_at": min((r["at"] for r in rows if r["at"] is not None), default=None),
+            "last_at": max((r["at"] for r in rows if r["at"] is not None), default=None)}
+
+
 def model(db, cfg, state, now=None, limit=100):
-    """What the EEZ page shows: service and devnet state, proof systems, the last run's batches and their medians."""
+    """What the EEZ page shows: service and devnet state, proof systems, every recorded batch with its run and shape, per-run and per-shape figures."""
     now = now or time.time()
     c = cfg.get("eez") or {}
-    kv = {r[0]: json.loads(r[1]) for r in db.execute("SELECT name, value FROM eez_kv WHERE name IN ('start','last_finalize','last_error')")}
+    kv = {r[0]: json.loads(r[1]) for r in db.execute("SELECT name, value FROM eez_kv WHERE name IN ('start','last_finalize','last_error') OR name LIKE 'run:%'")}
     start = kv.get("start") or {}
-    last = db.execute("SELECT run, at FROM eez_batch WHERE at IS NOT NULL ORDER BY at DESC LIMIT 1").fetchone()
+    every = [item(r) for r in db.execute("SELECT * FROM eez_batch ORDER BY at DESC, last_block DESC")]
+    rows = every[:limit]
+    last = next((r for r in every if r["at"] is not None), None)
     run = last["run"] if last else None
-    rows = [item(r) for r in db.execute("SELECT * FROM eez_batch WHERE run IS ? ORDER BY at DESC, last_block DESC LIMIT ?", (run, limit))]
-    every = db.execute("""SELECT count(*), sum(status='accepted'), sum(status='reverted'), min(at), max(at),
-        sum(status='accepted' AND proofs>=2 AND coalesce(threshold,2)>=2) FROM eez_batch WHERE run IS ?""", (run,)).fetchone()
-    two = [r for r in rows if r["two_of_two"]] or [r for r in rows if r["status"] in ("accepted", "proved")]
-    dist = lambda xs: {"p50": pct(xs, .5), "p90": pct(xs, .9), "n": len([x for x in xs if x is not None])}  # noqa: E731
-    leg = lambda k, f: [(r[k] or {}).get(f) for r in two]  # noqa: E731
+    two = [r for r in every if r["two_of_two"]]
+    basis = two or [r for r in every if r["status"] in ("accepted", "proved")]
+    leg = lambda xs, k, f: [(r[k] or {}).get(f) for r in xs]  # noqa: E731
+    runs = {}
+    for r in every:
+        runs.setdefault(r["run"], []).append(r)
+    run_rows = [dict(counts(rs), label=k, shapes=sorted({r["shape"] for r in rs if r["shape"]}), **(kv.get("run:%s" % k) or {}))
+                for k, rs in runs.items()]
+    run_rows.sort(key=lambda x: x["last_at"] or 0, reverse=True)
+    shapes = []
+    for sh in sorted({r["shape"] for r in two}, key=lambda x: (SHAPES.index(x) if x in SHAPES else len(SHAPES), x or "")):
+        xs = [r for r in two if r["shape"] == sh]
+        shapes.append({"shape": sh, "two_of_two": len(xs), "reverted": sum(r["status"] == "reverted" and r["shape"] == sh for r in every),
+                       "runs": sorted({r["run"] for r in xs}), "request_ms": dist([r["request_ms"] for r in xs]), "gas": dist([r["gas_used"] for r in xs]),
+                       "calldata": dist([r["calldata_bytes"] for r in xs]), "l1_slot_s": sorted({(kv.get("run:%s" % r["run"]) or {}).get("l1_slot_s") for r in xs} - {None})})
     systems = []
     known = {(s.get("address") or "").lower(): s for s in c.get("proof_systems") or []}
     for s in start.get("proofSystems") or []:  # the run's registered set; config only adds the verifier name and gas
@@ -305,22 +338,23 @@ def model(db, cfg, state, now=None, limit=100):
     for s in systems:
         key = (s.get("name") or "").lower()
         s["name"] = names.get(key, s.get("name"))
-        s["proof_bytes"] = pct(leg(key, "proof_bytes"), .5) if key in names else s.get("proof_bytes")
-    thr = next((r["threshold"] for r in rows if r["threshold"]), None) or c.get("threshold")
-    return {"now": now, "configured": bool(c),
-            "service": {"configured": bool(c.get("events")), "up": state.get("service_up"), "started_at": start.get("at"),
-                        "producer": start.get("producer"), "rollup_id": start.get("rollupId", c.get("rollup_id")),
-                        "last_finalize_at": kv.get("last_finalize"), "last_error": kv.get("last_error")},
-            "devnet": {"configured": bool(c.get("l1_rpc")), "up": state.get("l1_up"), "head": state.get("l1_head"),
-                       "checked_at": state.get("l1_checked"), "label": c.get("label"), "l1_chain_id": start.get("l1ChainId", c.get("l1_chain_id")),
-                       "registry": start.get("registry") or c.get("registry"), "explorer_tx": c.get("explorer_tx")},
-            "threshold": thr, "proof_systems": systems,
-            "timing": {"slot_s": c.get("slot_s", SLOT_S), "public_slot_s": c.get("public_slot_s", PUBLIC_SLOT_S),
-                       "both_proofs_s": c.get("both_proofs_s", list(BOTH_PROOFS_S)), "note": c.get("timing_note", TIMING_NOTE)},
-            "status_rows": c.get("status_rows", STATUS_ROWS),
-            "run": {"label": run, "batches": every[0], "accepted": every[1] or 0, "reverted": every[2] or 0, "first_at": every[3],
-                    "last_at": every[4], "two_of_two": every[5] or 0},
-            "totals": {"request_ms": dist([r["request_ms"] for r in two]), "zisk_ms": dist(leg("zisk", "ms")),
-                       "airbender_ms": dist(leg("airbender", "ms")), "gas": dist([r["gas_used"] for r in two]),
-                       "calldata": dist([r["calldata_bytes"] for r in two])},
-            "batches": rows, "notes": c.get("notes") or []}
+        s["proof_bytes"] = pct(leg(basis, key, "proof_bytes"), .5) if key in names else s.get("proof_bytes")
+    thr = next((r["threshold"] for r in every if r["threshold"]), None) or c.get("threshold")
+    out = {"now": now, "configured": bool(c),
+           "service": {"configured": bool(c.get("events")), "up": state.get("service_up"), "started_at": start.get("at"),
+                       "producer": start.get("producer"), "rollup_id": start.get("rollupId", c.get("rollup_id")),
+                       "last_finalize_at": kv.get("last_finalize"), "last_error": kv.get("last_error")},
+           "devnet": {"configured": bool(c.get("l1_rpc")), "up": state.get("l1_up"), "head": state.get("l1_head"),
+                      "checked_at": state.get("l1_checked"), "label": c.get("label"), "l1_chain_id": start.get("l1ChainId", c.get("l1_chain_id")),
+                      "registry": start.get("registry") or c.get("registry"), "explorer_tx": c.get("explorer_tx")},
+           "threshold": thr, "proof_systems": systems,
+           "timing": {"public_slot_s": c.get("public_slot_s", PUBLIC_SLOT_S)},
+           "run": dict(counts(runs.get(run, [])) if last else counts([]), label=run),
+           "all": dict(counts(every), runs=len(runs)), "runs": run_rows, "shapes": shapes,
+           "totals": {"request_ms": dist([r["request_ms"] for r in basis]), "zisk_ms": dist(leg(basis, "zisk", "ms")),
+                      "airbender_ms": dist(leg(basis, "airbender", "ms")), "gas": dist([r["gas_used"] for r in basis]),
+                      "calldata": dist([r["calldata_bytes"] for r in basis])},
+           "batches": rows, "notes": c.get("notes") or []}
+    if c.get("status_rows"):
+        out["status_rows"] = c["status_rows"]
+    return out

@@ -120,14 +120,11 @@ class Service(Base):
         self.assertEqual([s["name"] for s in self.model()["proof_systems"]], ["ZisK", "Airbender"])
         self.assertNotIn("0x" + "ef" * 20, [s["address"] for s in self.model()["proof_systems"]])
 
-    def test_timing_and_status_rows_default_and_come_from_config(self):
+    def test_no_fixed_status_rows_unless_configured(self):
         m = self.model()
-        self.assertEqual((m["timing"]["slot_s"], m["timing"]["public_slot_s"], m["timing"]["both_proofs_s"]), (60, 12, [29, 40]))
-        self.assertEqual([(r["shape"], r["accepted"]) for r in m["status_rows"]],
-                         [("Timeless blob batches", 30), ("Live outbound", 5), ("Live inbound", 0), ("Live mixed", 0)])
-        self.cfg["eez"].update(slot_s=48, status_rows=[{"shape": "x", "accepted": 1}])
-        m = self.model()
-        self.assertEqual((m["timing"]["slot_s"], m["status_rows"]), (48, [{"shape": "x", "accepted": 1}]))
+        self.assertEqual((m["timing"], m["shapes"], "status_rows" in m), ({"public_slot_s": 12}, [], False))
+        self.cfg["eez"].update(status_rows=[{"shape": "x", "accepted": 1}])
+        self.assertEqual(self.model()["status_rows"], [{"shape": "x", "accepted": 1}])
 
     def test_events_are_read_once_and_a_failed_finalize_is_kept_as_the_last_error(self):
         self.batch(1, 24)
@@ -183,7 +180,7 @@ class L1(Base):
         self.chain.add(2, "0xN1", root=H(7))
         self.rec.step()
         m = self.model()
-        self.assertEqual(([b["l1_tx"] for b in m["batches"]], m["run"]["label"]), (["0xn1"], "0xg2"))
+        self.assertEqual(([(b["l1_tx"], b["run"]) for b in m["batches"]], m["run"]["label"], m["all"]["runs"]), ([("0xn1", "0xg2"), ("0xt1", "0xg1")], "0xg2", 2))
 
     def test_devnet_down_keeps_the_last_run(self):
         self.chain.add(5, "0xT1", root=H(24))
@@ -220,6 +217,66 @@ class History(Base):
         self.assertEqual((m["devnet"]["configured"], m["devnet"]["up"], m["service"]["configured"], m["run"]["label"]), (False, None, False, "2026-12-08"))
         self.assertEqual(([b["l1_block"] for b in m["batches"]], m["run"]["two_of_two"]), ([33, 32], 2))  # keep=2: the oldest row aged out
         self.assertEqual((m["totals"]["request_ms"], m["totals"]["zisk_ms"]["p50"]), ({"p50": 31000, "p90": 32000, "n": 2}, 18001))
+
+    def write(self, name, rows):
+        path = os.path.join(self.td.name, name)
+        with open(path, "w") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in rows))
+        return path
+
+    def test_runs_and_shapes_cover_every_history_file(self):
+        two = dict(status="accepted", proofs=2, threshold=2, calldata_bytes=73_124)
+        a = self.write("a.jsonl", [dict(two, run="r1", l1_tx="0xA1", l1_block=19, at=1_000, shape="timeless blob", first=1, last=48, request_ms=21_000,
+                                        gas_used=3_776_000, l1_slot_s=48, l2_block_s=2, zisk={"ms": 15_000, "proof_bytes": 6752}),
+                                   dict(run="r1", l1_tx="0xA0", l1_block=9, at=900, status="accepted", proofs=1, shape="timeless blob", l1_slot_s=48)])
+        b = self.write("b.jsonl", [dict(two, run="r2", l1_tx="0xB1", l1_block=21, at=5_000, shape="live inbound", request_ms=23_000, gas_used=3_871_000,
+                                        entries=3, out_groups=0, in_deliveries=2, l1_slot_s=120, l2_block_s=4),
+                                   dict(two, run="r2", l1_tx="0xB2", l1_block=26, at=5_600, shape="live mixed", request_ms=24_000, gas_used=3_930_000),
+                                   dict(run="r2", at=5_700, status="proved", p="0xP9", first=301, last=360, request_ms=29_000)])
+        self.cfg["eez"] = {"history": [a, b], "threshold": 2}
+        rec = eez.Recorder(self.cfg, connect)
+        rec.step()
+        db = connect(self.path)
+        m = eez.model(db, self.cfg, rec.state, limit=3)
+        db.close()
+        self.assertEqual([(b["run"], b["shape"], b["status"]) for b in m["batches"]],
+                         [("r2", None, "proved"), ("r2", "live mixed", "accepted"), ("r2", "live inbound", "accepted")])  # newest first, limited
+        self.assertEqual((m["all"]["batches"], m["all"]["two_of_two"], m["all"]["proved"], m["all"]["runs"], m["run"]["label"]), (5, 3, 1, 2, "r2"))
+        self.assertEqual([(r["label"], r["batches"], r["two_of_two"], r.get("l1_slot_s"), r.get("l2_block_s")) for r in m["runs"]],
+                         [("r2", 3, 2, 120, 4), ("r1", 2, 1, 48, 2)])
+        self.assertEqual([(s["shape"], s["two_of_two"], s["runs"], s["request_ms"]["p50"], s["l1_slot_s"]) for s in m["shapes"]],
+                         [("timeless blob", 1, ["r1"], 21_000, [48]), ("live inbound", 1, ["r2"], 23_000, [120]), ("live mixed", 1, ["r2"], 24_000, [120])])
+        self.assertEqual((m["totals"]["request_ms"]["n"], m["batches"][2]["in_deliveries"], m["batches"][2]["entries"]), (3, 2, 3))
+
+    def test_history_joins_the_row_the_tracker_already_holds(self):
+        self.chain.add(5, "0xT1", root=H(24))
+        self.batch(1, 24)
+        self.batch(25, 48)  # proved, never posted
+        self.rec.step()
+        hist = self.write("h.jsonl", [{"run": "2026-12-09 run 4", "l1_tx": "0xT1", "l1_block": 5, "at": 1_800_000_240, "status": "accepted", "shape": "timeless blob"},
+                                      {"run": "2026-12-09 run 4", "p": H(25).upper().replace("0X", "0x"), "status": "proved", "first": 25, "last": 48}])
+        self.cfg["eez"]["history"] = [hist]
+        rec = eez.Recorder(self.cfg, connect)
+        rec.step()
+        rec.step()
+        m = self.model()
+        self.assertEqual(sorted(((b["run"], b["shape"], b["first"], b["status"], b["zisk"]["ms"]) for b in m["batches"]), key=lambda x: x[2]),
+                         [("2026-12-09 run 4", "timeless blob", 1, "accepted", 18000), ("2026-12-09 run 4", None, 25, "proved", 18000)])
+
+    def test_an_older_table_gains_the_new_columns(self):
+        path = os.path.join(self.td.name, "old.sqlite")
+        db = connect(path)
+        db.execute("CREATE TABLE eez_batch(key TEXT PRIMARY KEY, run TEXT, at REAL, first_block INTEGER, last_block INTEGER, txs INTEGER, terminal_hash TEXT, "
+                   "p TEXT, input_bytes INTEGER, emu_steps INTEGER, request_ms INTEGER, zisk TEXT, airbender TEXT, l1_tx TEXT, l1_block INTEGER, status TEXT, "
+                   "proofs INTEGER, threshold INTEGER, proof_systems TEXT, gas_used INTEGER, calldata_bytes INTEGER, source TEXT)")
+        db.execute("INSERT INTO eez_batch(key, run, at, status) VALUES('k', 'r', 1, 'accepted')")
+        db.commit()
+        db.close()
+        eez.Recorder({"db": path}, connect)
+        db = connect(path)
+        m = eez.model(db, {"db": path}, {})
+        db.close()
+        self.assertEqual((m["batches"][0]["shape"], m["batches"][0]["run"]), (None, "r"))
 
     def test_not_configured(self):
         cfg = {"db": self.path}
