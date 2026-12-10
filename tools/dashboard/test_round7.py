@@ -386,4 +386,4 @@ class SmallFixes(unittest.TestCase):
         self.assertIn(".ip .lane .nw{white-space:nowrap}", read("ui.css"))
 
     def test_not_settled_key_only_when_something_is_unsettled(self):
-        self.assertIn('t.settled_blocks < t.blocks ? h("span", null, h("i", {class:"box", style:"background:var(--rule)"}), "not settled") : null', read("proofs_view.html"))
+        self.assertIn('...(t.settled_blocks < t.blocks ? [h("span", null, h("i", {class:"box", style:"background:var(--rule)"}), "not settled")] : [])', read("proofs_view.html"))

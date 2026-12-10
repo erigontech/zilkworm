@@ -231,7 +231,7 @@ function charts(){
   $("cShare").textContent = t.blocks ? fmt(100 * t.settled_blocks / t.blocks, t.settled_blocks === t.blocks ? 0 : 1) + "%" : "–";
   $("cShareF").textContent = t.blocks ? `${int(t.settled_blocks)} of ${int(t.blocks)} blocks in a settled range` : "";
   UI.columns($("cCover"), SER.coverage, SER.bucket_s, {x0:SER.since, x1:D.now, now:D.now, H:176});
-  clear($("cCoverKey")).append(h("span", null, h("i", {class:"box", style:"background:var(--ink)"}), "settled"), t.settled_blocks < t.blocks ? h("span", null, h("i", {class:"box", style:"background:var(--rule)"}), "not settled") : null);
+  clear($("cCoverKey")).append(h("span", null, h("i", {class:"box", style:"background:var(--ink)"}), "settled"), ...(t.settled_blocks < t.blocks ? [h("span", null, h("i", {class:"box", style:"background:var(--rule)"}), "not settled")] : []));
  
   UI.spark($("sGas"), raw.map(p => p.gas));
   percentiles();
