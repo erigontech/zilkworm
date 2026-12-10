@@ -105,7 +105,7 @@ jobs:
           rollup/guest/rollup_guest.tests
 
   contracts:
-    name: Contracts (forge test)
+    name: Contracts (forge test, both profiles)
     if: github.repository == 'erigontech/zilkworm'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -124,6 +124,11 @@ jobs:
       - name: Test
         working-directory: contracts
         run: forge test
+
+      - name: Test the Airbender wrap verifier
+        working-directory: contracts
+        # Reads out/ZiskVerifier.sol from the default profile build above.
+        run: FOUNDRY_PROFILE=airbender forge test
 
   python:
     name: Python suites
