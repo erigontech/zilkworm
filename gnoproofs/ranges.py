@@ -184,6 +184,10 @@ def line(key, legs, sett, last_ts, now, active, explorers, full=False, scanned=N
         if out[name] and out[name]["state"] == "pending" and stale and not sett:
             out[name] = dict(out[name], state="none", reason="not finished")
             row[role] = {"state": "none"}
+    for name, _, _ in SYSTEMS:
+        x = out[name]
+        if x is not None:
+            x["ready_ms"] = round((x["at"] - last_ts) * 1000) if x.get("at") is not None and last_ts is not None else None
     st = mb.settle_state(row, {"settlements": [mb.settlement(s) for s in sett]}, explorers)
     if st.get("status") == "reported" and dropped(st.get("l1_block"), st.get("contract"), st.get("at"), now, scanned or {}):
         st = dict(st, state="failed", reason="posted, but no RangeVerified log on chain: " + DROPPED)

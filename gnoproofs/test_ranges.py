@@ -99,6 +99,14 @@ class Lines(unittest.TestCase):
                          (52000, 31000, 2, 2, "Sepolia", 4625304, "https://e/tx/0x101"))
         self.assertEqual((ln["proved_s"], ln["settle_s"]), (34.0, 49.0))
 
+    def test_ready_ms_per_leg_from_the_last_block(self):
+        db = today()
+        ln = ranges.lines(db, now=NOW, head=125)["items"]
+        self.assertEqual((ln[2]["zisk"]["ready_ms"], ln[2]["airbender"]["ready_ms"]), (34000, 30000))
+        self.assertEqual((ln[1]["zisk"]["ready_ms"], ln[1]["airbender"]["ready_ms"]), (None, None))
+        d = ranges.detail(db, 101, 110, now=NOW)
+        self.assertEqual((d["zisk"]["ready_ms"], d["airbender"]["ready_ms"]), (34000, 30000))
+
     def test_reported_settlement_is_confirming_not_settled(self):
         db = today()
         db.execute("DELETE FROM settlement WHERE terminal_number=110")
