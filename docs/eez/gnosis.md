@@ -2,6 +2,21 @@
 
 The demo proves today's Gnosis Chain blocks as a rollup in the EEZ registry on Sepolia, the L1 here. Each Gnosis range that the range prover proves with ZisK and Airbender is forwarded to the registry and accepted 2 of 2. Execution is proved; data and consensus are still Gnosis's own.
 
+## What EEZ is, in short
+
+The Ethereum Economic Zone (EEZ) is a protocol for synchronous composability between Ethereum and the rollups that join it: a call to a contract on another member chain returns its result inside the caller's transaction, resolved against execution tables that a composer prepares in advance. GnosisDAO approved the move of Gnosis Chain into the EEZ as a rollup in [GIP-153](https://forum.gnosis.io/t/gip-153-should-gnosis-chain-transition-into-the-ethereum-economic-zone/12397). The registry used here is EEZ's contract (pinned `eez-rollup0`), deployed on Sepolia for this demo.
+
+| Role | What it is |
+|---|---|
+| Registry | The contract `EEZ`. It registers each rollup with an id and a root, takes a rollup's batch in `postAndVerifyBatch`, verifies it with the proof systems the rollup selects, then applies the batch's entries |
+| Manager | The rollup's policy contract. It lists the allowed proof systems, one verification key each, and the threshold; `checkProofSystemsAndGetVkeys` reverts with `ThresholdNotMet` when a batch lists fewer proof systems than the threshold |
+| Proof system | A contract with `verify(proof, publicInputsHash)`. The registry calls it once per listed proof system; a false result or a revert aborts the whole batch |
+| Threshold | The least number of proof systems a batch must list; every listed proof must verify. Here 2 of 2 |
+| P | For proof system k, `P = keccak256(shared ‖ acc_k)`: `shared` binds the hashes of the batch's entries, its call data and, when bound, the sender; `acc_k` binds the rollup ids and verification keys assigned to k |
+| Forwarder | The poster below: it reads each settled range from Sepolia and posts the same public values and proofs to the registry. The range prover itself posts only to the range verifier |
+
+The EEZ page of the dashboard shows this step only: its About notes hold the short form of this file, and "Exactly what the registry checks" there is the table below in words.
+
 ## What binds what
 
 | Item | Value |

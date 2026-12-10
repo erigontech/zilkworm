@@ -8,7 +8,7 @@ Demo and test mode, on a testnet. It proves Gnosis execution, not consensus or f
 |---|---|
 | Settlement | 2 of 2 on Sepolia through `GnosisRangeVerifierMulti` (threshold 2), 10-block ranges, one range per 50 s of chain time |
 | Contract in use | Test mode replaces the `GnosisRangeVerifierMulti` on every restart, failed range or gap, often several times a day. The deployment record on the Proofs page and the tracker's `/api/ranges` (fields `contract`, `contracts_24h`) name the contract in use and the earlier ones with the reason for each |
-| ZisK leg | Block proofs of 5 blocks each, folded, then wrapped once (pilfflonk on BN254); guest program `e7b2144b` |
+| ZisK leg | One 10-block proof per range since 2026-12-10 15:17 UTC (`--range-batch-min 10`), wrapped once (pilfflonk on BN254), no fold; guest program `e7b2144b` |
 | Airbender leg | Two 5-block proofs joined inside one aggregation proof, then one L1 wrap; guest program `ea808cc9` |
 | Settled means | The tracker read the contract's `RangeVerified` log for the range (2 Sepolia blocks below the head; its block is reread until 64 blocks deep, and a replaced block sends the range back to confirming); "confirming" until then; a posted transaction with no log after 10 minutes is `settle_dropped` and shows as failed |
 | Dashboards | Node (node and proving band), Logs, Proofs (contract in use, contracts of the last 24 h with reasons, incident classes, Proof systems, Verify it yourself, cost and percentiles), EEZ (status table) |
