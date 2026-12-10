@@ -2267,6 +2267,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 out.pub_us.resize(reuse_table->size());
                 for (size_t i = 0; i < out.pub_us.size(); ++i) out.pub_us[i] = reuse_table->pub_us(i);
                 out.reexec_tx = rs.rx_tx;
+                out.race_rows = rs.race_rows;
             }
             out.reuse_first_mismatch = rs.first_mismatch;
             out.us.ser = serial_figures(reuse_table->ser);
@@ -2448,6 +2449,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             again.reuse_top_conflicts = out.reuse_top_conflicts;
             again.us.ser = out.us.ser;  // the serial pass that had the table, like the figures above
             again.reexec_tx = out.reexec_tx;
+            again.race_rows = out.race_rows;
             again.chain_plan = out.chain_plan;
             again.us.respec = out.us.respec;
             // The re-run ran without the pass (execute() takes no FrontPass),

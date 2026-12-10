@@ -498,17 +498,37 @@ class ReuseTable {
             uint32_t nq{0};         //!< kRxNotQueued only: 1 never / 2 skipped / 3 late; else 0
         };
         std::vector<RxTx> rx_tx;
+        //! --log-detail race / no-capture meter (B2), one row per transaction: i index, cls 0 a run with no
+        //! capture / 1 a capture the pass waited for, gas it used, cold the reads that reached mdbx (its
+        //! serial run's, or the awaited worker run's), read_us the time inside them, start_us the worker run's
+        //! start us after the launch (-1: no run), reads_at the worker's reads when the pass arrived, pool 1
+        //! when the transaction pool had stamped it, waited 1 when the pass waited on it, us its own lap
+        //! (no capture) or wait.
+        struct RaceRow {
+            uint32_t i{0};
+            uint8_t cls{0};
+            uint64_t gas{0};
+            uint32_t cold{0}, read_us{0};
+            int64_t start_us{-1};
+            uint32_t reads_at{0};
+            uint8_t pool{0}, waited{0};
+            uint32_t us{0};
+        };
+        std::vector<RaceRow> race_rows;
         std::string first_mismatch;
         //! Which observation failed, by "A:<addr>:<field>" or "S:<addr>" (diagnostics).
         std::map<std::string, uint32_t> conflict_keys;
     };
 
     ReuseTable(size_t n, Mode mode)
-        : caps_(n), ready_(n), chain_place_(n), scout_keys_(n), reads_(n), pub_us_(n), mode_{mode} {
+        : caps_(n), ready_(n), chain_place_(n), scout_keys_(n), reads_(n), pub_us_(n),
+          run_start_us_(n), mode_{mode} {
         awaited_.resize(n);
+        waited_.resize(n);
         for (auto& k : scout_keys_) k.store(0, std::memory_order_relaxed);
         for (auto& r : reads_) r.store(0, std::memory_order_relaxed);
         for (auto& p : pub_us_) p.store(0, std::memory_order_relaxed);
+        for (auto& s : run_start_us_) s.store(0, std::memory_order_relaxed);
     }
 
     Mode mode() const noexcept { return mode_; }
@@ -548,6 +568,19 @@ class ReuseTable {
         const uint32_t v = i < pub_us_.size() ? pub_us_[i].load(std::memory_order_relaxed) : 0;
         return v == 0 ? std::nullopt : std::optional<uint32_t>{v - 1};
     }
+    //! --log-detail race meter: when a worker's run of transaction i began, us after the launch; -1: no run.
+    void note_run_start(size_t i, uint64_t us) noexcept {
+        if (i < run_start_us_.size()) run_start_us_[i].store(static_cast<uint32_t>(std::min<uint64_t>(us, UINT32_MAX - 1)) + 1, std::memory_order_relaxed);
+    }
+    int64_t run_start_us(size_t i) const noexcept {
+        const uint32_t v = i < run_start_us_.size() ? run_start_us_[i].load(std::memory_order_relaxed) : 0;
+        return v == 0 ? -1 : static_cast<int64_t>(v - 1);
+    }
+    //! --log-detail race meter: the pass waited for transaction i's capture, whatever the wait ended with.
+    void note_wait(size_t i) noexcept {
+        if (i < waited_.size()) waited_[i] = 1;
+    }
+    bool waited(size_t i) const noexcept { return i < waited_.size() && waited_[i] != 0; }
     //! A worker is on transaction i's capture now (its mark is kRunning).
     bool capture_running(size_t i) const noexcept {
         return i < ready_.size() && ready_[i].load(std::memory_order_acquire) == kRunning;
@@ -603,7 +636,7 @@ class ReuseTable {
         ++srace.wkr;
         srace.wkr_us += us;
         TxCapture* c = ready(i);
-        if (c != nullptr) note_race_tx(i, *c, gas_limit);
+        if (c != nullptr) note_race_tx(i, *c, gas_limit, 0, reads_done(i));
         return c;
     }
     //! On for the block (the arm): a capture being made is raced, not waited for (capture_for_serial's `race`).
@@ -661,7 +694,19 @@ class ReuseTable {
                                   bool* race_it = nullptr) noexcept {
         if (i >= caps_.size()) return nullptr;
         uint8_t s = ready_[i].load(std::memory_order_acquire);
-        if ((s == kQueued || s == kRunning) && pipe_hold) s = wait_held(i);
+        if ((s == kQueued || s == kRunning) && pipe_hold) {
+            const uint64_t held0 = pipe_waited_us;
+            uint32_t arrival = 0;
+            if (meas) {
+                note_wait(i);
+                arrival = reads_done(i);
+            }
+            s = wait_held(i);
+            if (meas && s == kPublished) {
+                note_race_tx(i, caps_[i], gas_limit,
+                             static_cast<uint32_t>(std::min<uint64_t>(pipe_waited_us - held0, UINT32_MAX)), arrival);
+            }
+        }
         if (s == kPublished) return &caps_[i];
         const auto raced = [&] {
             ++srace.n;
@@ -670,9 +715,19 @@ class ReuseTable {
         };
         if (race_reexec_max_gas != 0 && s == kRunning) {
             if (race_it != nullptr) return raced();
+            uint32_t arrival = 0;
+            if (meas) {
+                note_wait(i);
+                arrival = reads_done(i);
+            }
+            const auto t0 = std::chrono::steady_clock::now();
             s = wait_running_counted(i);
             if (s == kPublished) {
-                note_race_tx(i, caps_[i], gas_limit);
+                note_race_tx(i, caps_[i], gas_limit,
+                             static_cast<uint32_t>(std::min<int64_t>(
+                                 std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count(),
+                                 INT64_MAX)),
+                             arrival);
                 return &caps_[i];
             }
             ++race_fallbacks;
@@ -683,6 +738,11 @@ class ReuseTable {
             const auto left = std::chrono::microseconds{race_budget_us > race_waited_us ? race_budget_us - race_waited_us : 0};
             const auto bound = std::min(limit, left);
             if (bound.count() == 0) return nullptr;  // no budget left: done at once, as a light one
+            uint32_t arrival = 0;
+            if (meas) {
+                note_wait(i);
+                arrival = reads_done(i);
+            }
             ++race_queued_waits;
             unsigned spins = 0;
             while ((s = ready_[i].load(std::memory_order_acquire)) == kQueued) {
@@ -696,7 +756,11 @@ class ReuseTable {
             if (s == kRunning && race_it != nullptr) return raced();
             if (s == kRunning) s = wait_running_counted(i);  // a worker took it under the wait: it is being made now
             if (s == kPublished) {
-                note_race_tx(i, caps_[i], gas_limit);
+                note_race_tx(i, caps_[i], gas_limit,
+                             static_cast<uint32_t>(std::min<int64_t>(
+                                 std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count(),
+                                 INT64_MAX)),
+                             arrival);
                 return &caps_[i];
             }
             ++race_fallbacks;
@@ -704,9 +768,14 @@ class ReuseTable {
         }
         if (s != kRunning) return nullptr;
         const auto t0 = std::chrono::steady_clock::now();
+        uint32_t arrival = 0;
         const auto left = std::chrono::microseconds{race_budget_us > race_waited_us ? race_budget_us - race_waited_us : 0};
         const auto bound = std::min(limit, left);
         if (bound.count() > 0) {
+            if (meas) {
+                note_wait(i);
+                arrival = reads_done(i);
+            }
             unsigned spins = 0;
             while ((s = ready_[i].load(std::memory_order_acquire)) == kRunning) {
                 if (++spins < 64) continue;
@@ -717,7 +786,13 @@ class ReuseTable {
             race_waited_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - t0).count());
         }
-        if (s == kPublished) note_race_tx(i, caps_[i], gas_limit);
+        if (s == kPublished) {
+            note_race_tx(i, caps_[i], gas_limit,
+                         static_cast<uint32_t>(std::min<int64_t>(
+                             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count(),
+                             INT64_MAX)),
+                         arrival);
+        }
         return s == kPublished ? &caps_[i] : nullptr;
     }
 
@@ -1127,13 +1202,16 @@ class ReuseTable {
     const std::vector<uint8_t>* pool_stamped{nullptr};
 
     //! Serial side, at a race wait that got its capture: read what the worker's run of it
-    //! cost (TxCapture::Meas) into race_tx, and mark the transaction awaited. `gas_limit`
-    //! is the awaited transaction's own. Nothing with --log-detail off.
-    void note_race_tx(size_t i, const TxCapture& cap, uint64_t gas_limit) noexcept {
+    //! cost (TxCapture::Meas) into race_tx, mark the transaction awaited, and add its race row. `gas_limit`
+    //! is the awaited transaction's own, `waited_us` the wait's time and `arrival_reads` the worker's reads
+    //! when the pass arrived there. Nothing with --log-detail off.
+    void note_race_tx(size_t i, const TxCapture& cap, uint64_t gas_limit, uint32_t waited_us,
+                      uint32_t arrival_reads) noexcept {
         if (!meas) return;
         ++race_tx.n;
         if (i < awaited_.size()) awaited_[i] = 1;
-        if (pool_stamped != nullptr && i < pool_stamped->size() && (*pool_stamped)[i] != 0) ++race_tx.stamped;
+        const bool stamped = pool_stamped != nullptr && i < pool_stamped->size() && (*pool_stamped)[i] != 0;
+        if (stamped) ++race_tx.stamped;
         const auto& m = cap.meas;
         race_tx.wall_us += m.wall_ns / 1000;
         race_tx.wall_max_us = std::max(race_tx.wall_max_us, m.wall_ns / 1000);
@@ -1147,6 +1225,12 @@ class ReuseTable {
         race_tx.last_t0_ns = m.t0_ns;
         race_tx.last_gas = gas_limit;
         race_tx.last_gas_used = cap.gas_used;
+        try {
+            stats.race_rows.push_back(Stats::RaceRow{static_cast<uint32_t>(i), 1, cap.gas_used, m.db_n, m.db_us,
+                                                     run_start_us(i), arrival_reads, static_cast<uint8_t>(stamped ? 1 : 0), 1,
+                                                     waited_us});
+        } catch (...) {
+        }
     }
 
     //! Serial side: the pass waited for transaction i's capture and got it (a late publish,
@@ -1174,10 +1258,12 @@ class ReuseTable {
     std::vector<TxCapture> caps_;
     std::vector<std::atomic<uint8_t>> ready_;
     std::vector<uint8_t> awaited_;  //!< serial side only: the pass waited for i's capture and got it
+    std::vector<uint8_t> waited_;   //!< serial side only: the pass waited for i's capture, whatever it ended with
     std::vector<ChainPlace> chain_place_;   //!< --log-detail: written before the workers start
     std::vector<std::atomic<uint32_t>> scout_keys_;  //!< ... the scout's keys, worker-written
     std::vector<std::atomic<uint32_t>> reads_;       //!< ... a run's live read count, worker-written
     std::vector<std::atomic<uint32_t>> pub_us_;      //!< ... publish time + 1 (0: none), worker-written
+    std::vector<std::atomic<uint32_t>> run_start_us_;  //!< ... run start time + 1 (0: none), worker-written
     std::vector<TxCapture> caps2_;           //!< round two; empty unless enable_round_two() was called
     std::vector<std::atomic<uint8_t>> r2_;   //!< ... their states
     std::vector<TxCapture> caps3_;           //!< round three; empty unless enable_round_three() was called

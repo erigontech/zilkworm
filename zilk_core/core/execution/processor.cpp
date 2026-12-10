@@ -889,6 +889,20 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                 r.mdbx = p.db_total() - nc0->db_total();
                 r.db_us = static_cast<uint32_t>(std::min<uint64_t>((p.wait_ns - nc0->wait_ns) / 1000, UINT32_MAX));
                 ser->note_nocap(r);
+                if (reuse_->meas) {
+                    // --log-detail race meter: the transaction's own row: its run's reads and time,
+                    // the worker's start and what it had read when the pass arrived, and the pool's stamp.
+                    const bool pool = reuse_->pool_stamped != nullptr && tx_index < reuse_->pool_stamped->size() &&
+                                      (*reuse_->pool_stamped)[tx_index] != 0;
+                    try {
+                        reuse_->stats.race_rows.push_back(
+                            {static_cast<uint32_t>(tx_index), 0, r.gas_used, r.mdbx, r.db_us,
+                             reuse_->run_start_us(tx_index), r.worker_reads, static_cast<uint8_t>(pool ? 1 : 0),
+                             static_cast<uint8_t>(reuse_->waited(tx_index) ? 1 : 0),
+                             static_cast<uint32_t>(std::min<uint64_t>((p.ns - nc0->ns) / 1000, UINT32_MAX))});
+                    } catch (...) {
+                    }
+                }
             }
             if (trace) trace->row.reexec_ns = static_cast<uint64_t>(SerTrace::now() - trace_r0);
         } else if (raced) {

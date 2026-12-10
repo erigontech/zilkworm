@@ -478,6 +478,11 @@ void SpecPass::worker(unsigned t) {
                 const uint64_t queued0 = scouting ? scout_be->queued_total() : 0;
                 if (scouting) scout_be->begin_run();
                 const auto t_s0 = clock::now();
+                // --log-detail race meter: the run's start, us after the launch, for the serial pass's rows.
+                if (meas_tx) {
+                    reuse_table->note_run_start(i, static_cast<uint64_t>(std::max<int64_t>(
+                        0, std::chrono::duration_cast<std::chrono::microseconds>(t_s0 - t_launch0).count())));
+                }
                 // --spec-race-serial: the run stops if the pass finishes i first (kMarkCancelled).
                 const uint64_t gas0 = proc->cumulative_gas_used();
                 const bool ran = !scouting && reuse_table && reuse_table->serial_race && txn.authorizations.empty()
