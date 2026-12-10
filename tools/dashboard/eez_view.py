@@ -53,7 +53,7 @@ class View:
         if now - self.cache[0] < 3:
             return self.cache[1], self.cache[2]
         try:
-            with NO_PROXY.open(self.tracker + "/api/eez?limit=200", timeout=10) as r:
+            with NO_PROXY.open(self.tracker + "/api/eez?limit=500", timeout=10) as r:
                 got = (now, json.load(r), None)
         except Exception as e:
             got = (now, None, type(e).__name__)

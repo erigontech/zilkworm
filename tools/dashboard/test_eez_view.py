@@ -19,22 +19,37 @@ class EezPage(unittest.TestCase):
                      '"Devnet running, ProveStream service down"', ", ProveStream service answering", "last batch ${ago(", "past:"):
             self.assertIn(want, p)
 
-    def test_shapes_heading_and_a_shared_note_once(self):
+    def test_shapes_come_from_the_records_and_say_why_it_is_not_live(self):
         p = page()
-        self.assertNotIn("What is live", p)
         self.assertLess(p.index("How this prover plugs in"), p.index("Shapes run on the devnet"))
         self.assertLess(p.index("Shapes run on the devnet"), p.index('id="batches"'))
-        self.assertIn('id="statusNote"', p)
-        self.assertIn("seen[n] > 1", p)
+        self.assertIn("d.status_rows ? d.status_rows.map(", p)
+        self.assertIn(": sh;", p)
+        self.assertNotIn("statusNote", p)
+        self.assertLess(p.index('id="notlive"'), p.index('class="card intro"'))
+        self.assertIn("Every batch on this page ran on a local devnet (L1 chain 7331) that is started for a run and torn down after it. "
+                      "EEZ on Sepolia has not started.", p)
+        self.assertIn("Slot on the public L1: ${pub} s.", p)
 
-    def test_one_headline_set_of_request_times(self):
+    def test_batch_table_has_run_shape_block_and_time_columns(self):
         p = page()
-        self.assertNotIn("both proofs today", p)
-        self.assertNotIn("both_proofs_s", p)
-        self.assertIn("Request to both proofs in the run of ${day(run.last_at)}", p)
-        self.assertIn("totals || {}).request_ms", p)
-        self.assertIn("These cover every shape run on the devnet", p)
-        self.assertEqual(p.count('$("slotNote")'), 0)
+        heads = re.findall(r'h\("th", \{[^}]*\}, "([^"]+)"\)', p[p.index("function batches()"):p.index("function earlier()")])
+        self.assertEqual(heads, ["Run", "Shape", "L1 block", "L1 block time (UTC)", "L2 blocks", "Txs", "ZisK proof", "Airbender proof", "Both proofs in",
+                                 "Accepted on L1", "Batch gas", "Transaction"])
+        self.assertNotIn('"When"', p)
+        self.assertIn('const utc = t => new Date(t*1000).toISOString().replace("T", " ").slice(0, 19);', p)
+        self.assertIn('"All runs"', p)
+        self.assertIn('aria-label="Figures of every recorded batch"', p)
+
+    def test_every_column_has_a_definition_and_a_legend(self):
+        p = page()
+        body = p[p.index("function batches()"):p.index("function earlier()")]
+        self.assertEqual(body.count("title:DEF."), 11)
+        for want in ("queue behind the Gnosis loop included", "the longer of its two Finalize calls, one per proof system",
+                     "every listed proof verified and their number met the threshold", "not the verify call alone"):
+            self.assertIn(want, p)
+        self.assertIn('$("bLegend").textContent = "ZisK proof, Airbender proof:', p)
+        self.assertLess(p.index('id="batches"'), p.index('id="bLegend"'))
 
     def test_legible_at_500_px(self):
         p = page()
@@ -56,6 +71,7 @@ class EezPage(unittest.TestCase):
         self.assertNotIn("—", p)
         self.assertNotRegex(p, r"(?i)waiting")
         self.assertNotRegex(p, r"/home/|127\.0\.0\.1")
+        self.assertNotRegex(p, r"(?i)\b(seamless|powerful|cutting-edge|revolutionary|robust)\b")
 
 
 if __name__ == "__main__":
