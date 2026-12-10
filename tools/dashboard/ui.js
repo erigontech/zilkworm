@@ -394,7 +394,7 @@ function panels3(el, P, o){
         [s.note, s.waiting ? `${s.waiting} more waiting` : null].filter(Boolean).join(" · "))
     : lane("idle", "Posting", "idle", "nothing to post", null);
   const last = ls ? lane("done", "Last settled", sp(ls.first, ls.last), [`${ls.legs} of ${ls.threshold}`, " · ", clockOf(ls.at, sk, " ago")],
-      ls.tx ? [ls.url ? ext(ls.url, short(ls.tx), "txbig", ls.tx) : short(ls.tx), ls.ms != null ? ` · ${secs(ls.ms)} from sending to receipt` : ""] : null)
+      ls.tx ? [ls.url ? ext(ls.url, short(ls.tx), "txbig", ls.tx) : short(ls.tx), ls.ms != null ? ` · ${secs(ls.ms)} from sending to ${ls.via === "eez" ? "acceptance" : "receipt"}` : ""] : null)
     : lane("idle", "Last settled", null, o.noSettled || "none yet", null);
   const box = (cls, title, kids) => h("section", {class:"ip " + cls, "aria-label":title}, h("h3", {class:"cap"}, title), kids);
   clear(el).append(h("div", {class:"iphead"}, h("span", {class:"cap" + (o.live ? " live" : "")}, o.kicker || "In flight"), o.sub ? h("span", {class:"small"}, o.sub) : null,
@@ -454,11 +454,12 @@ function proofsOf(r){
 }
 function settleOf(r){
   const st = r.settlement || {}, on = st.chain === "local" ? "a local chain" : st.chain;
-  if (r.state === "settled") return {kind:st.legs >= st.threshold ? "good" : "idle", text:"settled", extra:st.chain === "local" ? "local" : null, title:`${st.legs} of ${st.threshold}` + (on ? ` on ${on}` : "")};
+  if (r.state === "settled") return {kind:st.legs >= st.threshold ? "good" : "idle", text:"settled", extra:st.chain === "local" ? "local" : null, eez:st.via === "eez",
+    title:`${st.legs} of ${st.threshold}` + (on ? ` on ${on}` : "")};
   if (r.state === "failed") return {kind:"critical", text:"failed", title:[st.status === "reported" ? "posted, not on chain" : st.state === "failed" ? `${st.legs ?? 0} of ${st.threshold ?? 2}, reverted` : "not settled", st.reason].filter(Boolean).join(": ")};
   if (r.state === "reverted") return {kind:"critical", text:"reverted", title:"the postAndVerifyBatch transaction reverted"};
   if (r.state === "not posted") return {kind:"idle", text:"not posted", title:"proofs made, no postAndVerifyBatch for the batch in the L1 record"};
-  if (r.state === "settling" && st.via === "eez" && st.state === "confirming") return {kind:"pending", text:"confirming", title:"Proved; the EEZ registry has not accepted it yet."};
+  if (r.state === "settling" && st.via === "eez" && st.state === "confirming") return {kind:"pending", text:"confirming", eez:true, title:"Proved; the EEZ registry has not accepted it yet."};
   if (r.state === "settling") return st.status === "reported" ? {kind:"pending", text:"confirming", title:"Sent to Sepolia. It counts as settled once the contract's RangeVerified log is read."}
     : {kind:"pending", text:"queued", title:st.reason || "Both range proofs are ready; not sent to Sepolia yet."};
   if (r.state === "unsettled") return {kind:"idle", text:"not settled", title:r.note || "A later range settled, or the range prover restarted, before this one was sent."};
@@ -508,7 +509,7 @@ function ledger(host, items, cfg){
       h("td", {class:"tm", title:tm ? tm.title : null}, tm ? [tm.text.slice(0, -3), h("span", {class:"ss"}, tm.text.slice(-3))] : dash()),
       h("td", null, pcell),
       h("td", {class:"num lowpri"}, microbar(r.proved_s, scale)),
-      h("td", {title:so ? so.title : cfg.settledNote}, so ? mark(so.kind, so.text, so.extra) : dash()),
+      h("td", {title:so ? so.title : cfg.settledNote}, so ? (so.eez ? h("a", {href:"/eez", class:"plain"}, mark(so.kind, so.text, so.extra)) : mark(so.kind, so.text, so.extra)) : dash()),
       h("td", {class:"num lowpri"}, microbar(r.settle_s, scale)),
       h("td", {class:"lowpri"}, txc));
     body.append(tr);

@@ -517,3 +517,5 @@ svg.cpu{display:block;width:100%;height:56px;overflow:visible}
 table.ledger tr.quiet>td{white-space:normal!important}
 ol.steps li.skip .bar{background:repeating-linear-gradient(90deg,var(--rule2) 0 2px,transparent 2px 5px)}
 ol.steps li.skip .tv{color:var(--ink2)}
+a.plain{color:inherit;text-decoration:none}
+a.plain:hover{text-decoration:underline}

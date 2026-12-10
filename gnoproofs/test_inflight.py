@@ -88,6 +88,19 @@ class Replay(unittest.TestCase):
                          ("settled", "done", "0xreg", "0xreg", "eez"))
         self.assertEqual([i for i in self.r.view(end + 30 + inflight.LINGER_S + 1)["items"] if i["first"] == f], [])
 
+    def test_eez_source_settled_panel_waits_for_the_registry(self):
+        ev = load("inflight_10.jsonl")
+        f, t, end = ev[0]["from"], ev[0]["to"], inflight.ts(ev[-1]["ts"])
+        acc = {(f - 10, f - 1): {"tx": "0xold", "url": "https://e/tx/0xold", "block": 8, "at": end - 60}}
+        self.r.accepted = lambda: acc
+        self.play(ev, self.at(ev, "settle", "done"))
+        p = self.r.view(end + 1)["panels"]["settle"]
+        self.assertEqual((p["state"], p["first"], p["tx"], p["note"]), ("confirming", f, None, "in the EEZ registry"))  # no standalone tx here
+        self.assertEqual((p["prev"]["first"], p["prev"]["tx"], p["prev"]["via"]), (f - 10, "0xold", "eez"))
+        acc[(f, t)] = {"tx": "0xreg", "url": "https://e/tx/0xreg", "block": 9, "at": end + 30}
+        p = self.r.view(end + 31)["panels"]["settle"]
+        self.assertEqual((p["state"], p["prev"]["first"], p["prev"]["tx"], p["prev"]["block"]), ("idle", f, "0xreg", 9))
+
     def test_two_5_block_zisk_proofs(self):
         ev = load("inflight_5.jsonl")
         v = self.play(ev, self.at(ev, "block", "proven"))

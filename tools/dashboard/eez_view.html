@@ -29,12 +29,6 @@
       <div class="fig"><span class="cap">Gas per range</span><div class="v" id="tGas"><span class="skel"></span></div><div class="f" id="tGasF">&nbsp;</div></div>
       <div class="fig"><span class="cap">Follower check</span><div class="v" id="tFol"><span class="skel"></span></div><div class="f" id="tFolF">&nbsp;</div></div>
     </div>
-    <div class="charts two">
-      <figure><figcaption><b>Accepted in</b><span class="sub">seconds from both proofs ready, per range</span></figcaption>
-        <svg class="plot" id="cLat" tabindex="0" role="img" aria-label="Seconds from both proofs ready to acceptance by the EEZ registry, per range; the table below holds the same values"></svg></figure>
-      <figure><figcaption><b>Gas per range</b><span class="sub">million gas per registry transaction</span></figcaption>
-        <svg class="plot" id="cGas" tabindex="0" role="img" aria-label="Gas used by each registry transaction, per range; the table below holds the same values"></svg></figure>
-    </div>
   </section>
 
   <section class="sec" aria-labelledby="howH">
@@ -167,7 +161,7 @@ async function pollFlight(){
   setTimeout(pollFlight, wait * 1000);
 }
 
-// ---------- figures and charts
+// ---------- figures
 function put(id, v, foot){ clear($(id)).append(...[].concat(v)); clear($(id + "F")).append(...[].concat(foot ?? " ")); }
 function figures(){
   const bs = batches(), last = bs[0], t = now(), lat = bs.map(acceptIn), gas = bs.map(r => r.gas_used), f = (feedOk() && G.follower) || {};
@@ -180,15 +174,6 @@ function figures(){
   const m = f.registry_root_matches_node;
   put("tFol", m === true ? "Matches" : m === false ? "Differs" : "–", f.last_range_checked != null
     ? `registry root ${m === false ? "differs from" : "equals"} the node's, through block ${int(f.last_range_checked)}` : null);
-}
-function charts(){
-  const pts = batches().slice().reverse().map(r => ({first:r.first, last:r.last, t:r.at, lat:acceptIn(r), gas:r.gas_used != null ? r.gas_used / 1e6 : null})).filter(p => p.t != null);
-  const ts = pts.map(p => p.t), x0 = ts.length ? Math.min(...ts) : now() - 3600, x1 = ts.length ? Math.max(...ts) : now(), pad = Math.max(60, (x1 - x0) * .03);
-  const base = {x0:x0 - pad, x1:x1 + pad, brk:1800, title:p => `Range ${span(p)} · ${stamp(p.t)}`};
-  UI.lines($("cLat"), pts, [{key:"lat", color:"--ink", label:"accepted", area:true}],
-    Object.assign({}, base, {unit:"s", endFmt:v => dur(v), none:pts.length ? "no proof times for these ranges" : "no data yet", tip:p => [[dur(p.lat), "from both proofs ready to accepted", "--ink"]]}));
-  UI.lines($("cGas"), pts, [{key:"gas", color:"--ink", label:"gas", area:true}],
-    Object.assign({}, base, {unit:"M", min:1, endFmt:v => fmt(v, 2) + " M", none:"no data yet", tip:p => [[fmt(p.gas, 2) + " M gas", "registry transaction", "--ink"]]}));
 }
 
 // ---------- accepted ranges
@@ -287,7 +272,7 @@ async function sourcesPanel(){ const d = await UI.sources(); if (d === srcLast) 
 
 // ---------- polling
 const getJson = async u => { const r = await fetch(u, {cache:"no-store"}); if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); };
-function render(){ state(); hero(); flight(); figures(); charts(); paint(); regPanel(); folPanel(); framing(); }
+function render(){ state(); hero(); flight(); figures(); paint(); regPanel(); folPanel(); framing(); }
 async function tick(){
   try {
     const [g, e, p] = await Promise.all([getJson("/api/eez_gnosis"), getJson("/api/eez").catch(() => null), getJson("/api/proofs?limit=60").catch(() => null)]);
@@ -301,12 +286,10 @@ async function tick(){
   if (!opened){ opened = true; openNote(); }
   UI.updated(lastOk, 10, lastErr); sourcesPanel().then(explainLinks);
 }
-UI.onTheme(() => charts());
 tick(); setInterval(tick, 10000); pollFlight();
 setInterval(() => UI.updated(lastOk, 10, lastErr), 1000);
 $("older").onclick = () => { shown += 30; paint(); };
 $("howReg").onclick = () => { $("reg").open = true; };
-let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(charts, 120); });
 </script>
 </body>
 </html>

@@ -61,7 +61,9 @@ class EezPage(unittest.TestCase):
 
     def test_explainer_follows_the_registry_step_in_two_sentences(self):
         p = page()
-        self.assertLess(p.index('id="cGas"'), p.index('id="howH"'))  # right after The registry step
+        self.assertLess(p.index('class="figs"'), p.index('id="howH"'))  # right after The registry step
+        for gone in ('id="cLat"', 'id="cGas"', "charts two", "UI.lines("):
+            self.assertNotIn(gone, p)  # no charts on EEZ (owner)
         self.assertLess(p.index('id="howH"'), p.index('id="bH"'))
         self.assertIn('<h2 id="howH">How Gnosis settles through EEZ</h2>', p)
         how = p[p.index('<p class="ctx about1" id="how">'):p.index("</p>", p.index('id="how"'))]
@@ -80,15 +82,15 @@ class EezPage(unittest.TestCase):
 
     def test_no_proving_story_repeated(self):
         p = page()
-        figs = re.findall(r'<span class="cap">([^<]+)</span>', p[p.index('class="figs"'):p.index('class="charts')])
+        figs = re.findall(r'<span class="cap">([^<]+)</span>', p[p.index('class="figs"'):p.index('</section>', p.index('class="figs"'))])
         self.assertEqual(figs, ["Ranges accepted", "Accepted in", "Gas per range", "Follower check"])  # the live panel holds the last acceptance
-        self.assertEqual(p.count('<svg class="plot"'), 2)  # at most two charts
+        self.assertEqual(p.count('<svg class="plot"'), 0)  # no charts (owner)
         for gone in ("GPU work", "panels3", "proof_bytes", "Head</span>", "Blocks settled", "ProveStream", "legLine"):
             self.assertNotIn(gone, p)
         self.assertIn('"the proving happens on ", h("a", {href:"/proofs"}, "Proofs")', p)
         self.assertEqual(p.count("forwarded unchanged"), 1)  # said once, in the explainer
         self.assertIn('The same ranges as on <a href="/proofs">Proofs</a>, under the same block numbers.', p)
-        self.assertEqual(p.count("<b>Accepted in</b>") + p.count('<span class="cap">Accepted in</span>') + p.count('["Accepted in", "'), 3)  # one name on tile, chart and column
+        self.assertEqual(p.count('<span class="cap">Accepted in</span>') + p.count('["Accepted in", "'), 2)  # one name on tile and column
 
     def test_live_feed_reads_true_numbers(self):
         o = run_page(FEED, PROOFS)

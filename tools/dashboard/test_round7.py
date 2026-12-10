@@ -67,7 +67,7 @@ class EezPending(unittest.TestCase):
                 self.assertNotIn(b'name="eez" content="off"', body, (base, p))
                 self.assertNotRegex(body.decode(), r"(?i)rollup 1\b|6290|L2 block|rollup ID 1", (base, p))
             body = fetch(base, "/eez")[2].decode()
-            for part in ('id="hAcc"', 'id="track"', 'id="flight"', 'class="figs"', 'id="cLat"', 'id="cGas"', 'id="batches"', 'id="aboutH"', 'id="essayH"'):
+            for part in ('id="hAcc"', 'id="track"', 'id="flight"', 'class="figs"', 'id="batches"', 'id="aboutH"', 'id="essayH"'):
                 self.assertIn(part, body, (base, part))
             self.assertEqual(json.loads(fetch(base, "/api/eez")[2])["display"]["pending"], True)
             nav = json.loads(fetch(base, "/api?n=20")[2]).get("nav") or []
@@ -80,7 +80,6 @@ class EezPending(unittest.TestCase):
         e = read("eez_view.html")
         self.assertIn('let kind = "idle", label = "Connecting Gnosis"', e)  # neutral, not Live
         self.assertIn('"No Gnosis range has been accepted by the EEZ registry yet."', e)
-        self.assertIn('none:"no data yet"', e)
         self.assertIn('here Gnosis Chain is <span id="whatRid">a rollup</span> in a registry deployed on Sepolia for this demo.', e)
         self.assertIn('$("whatRid").textContent = rid || "a rollup";', e)  # no rollup number before the feed names it
 
@@ -205,3 +204,16 @@ console.log(JSON.stringify(res));
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EezSettlement(unittest.TestCase):
+    """Settled means accepted by the EEZ registry; the standalone transaction is secondary."""
+
+    def test_settled_cell_links_to_eez_and_the_registry_tx_leads(self):
+        ui, pv = read("ui.js"), read("proofs_view.html")
+        self.assertIn('so.eez ? h("a", {href:"/eez", class:"plain"}', ui)
+        self.assertIn('eez:st.via === "eez"', ui)
+        self.assertIn('text:"confirming", eez:true, title:"Proved; the EEZ registry has not accepted it yet."', ui)
+        self.assertIn('x.standalone ? h("p", {class:"small"}, "also verified by the standalone range verifier"', pv)
+        self.assertIn('ls.via === "eez" ? "acceptance" : "receipt"', ui)
+        self.assertIn("a.plain{color:inherit;text-decoration:none}", read("ui.css"))

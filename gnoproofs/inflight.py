@@ -217,9 +217,9 @@ class Ranges:
                 continue  # settled before this tail began
             out.append(self.item(r, tip, now, acc))
         return {"items": out, "tip": tip, "status_at": ts(st.get("updatedAt")), "events_at": mtime(self.tail.path if self.tail else None),
-                "panels": self.panels(st, tip, now)}
+                "panels": self.panels(st, tip, now, acc)}
 
-    def panels(self, st, tip, now):
+    def panels(self, st, tip, now, acc=None):
         """Three independent views: blocks coming in, what each prover does now, the settlement side."""
         size, term = self.size, settled_terminal(st)
         rs = [r for r in sorted(self.r.values(), key=lambda x: x["first"]) if term is None or r["last"] > term or any(r["s"].get(k) for k in ("waiting", "queued", "running", "done"))]
@@ -231,7 +231,7 @@ class Ranges:
             blocks = {"first": f, "last": f + size - 1, "have": max(0, min(size, tip - f + 1)), "size": size, "tip": tip,
                       "tip_at": st.get("chainTipTimestamp"), "block_s": st.get("chainBlockTimeS")}
         full = lambda r: bool(r.get("blocks_at")) or (tip is not None and tip >= r["last"])  # noqa: E731
-        return {"blocks": blocks, "zisk": self.zisk_lane(rs, full), "airbender": self.air_lane(rs), "settle": self.settle_lane(rs, now)}
+        return {"blocks": blocks, "zisk": self.zisk_lane(rs, full), "airbender": self.air_lane(rs), "settle": self.settle_lane(rs, now, acc)}
 
     def zisk_lane(self, rs, full):
         def stage(r):
@@ -294,7 +294,9 @@ class Ranges:
             out.update(state="idle")
         return out
 
-    def settle_lane(self, rs, now):
+    def settle_lane(self, rs, now, acc=None):
+        if acc is not None:
+            return self.registry_lane(rs, now, acc)
         live = [r for r in rs if r["s"].get("running") and not r["s"].get("done") and not r["s"].get("failed")]
         wait = [r for r in rs if (r["s"].get("queued") or r["s"].get("waiting")) and not r["s"].get("running") and not r["s"].get("done")]
         done = [r for r in rs if r["s"].get("done")]
@@ -313,6 +315,29 @@ class Ranges:
         elif wait:
             r = wait[0]
             s = r["s"]
+            out.update(state="queued" if s.get("queued") else "waiting", first=r["first"], last=r["last"], start=s.get("queued") or s.get("waiting"),
+                       waiting=len(wait) - 1, note=None if s.get("queued") else "waiting for the Airbender proof")
+        return out
+
+    def registry_lane(self, rs, now, acc):
+        """Settled means accepted by the EEZ registry: sending, then confirming there."""
+        by = {(r["first"], r["last"]): r for r in rs}
+        out = {"waiting": 0, "prev": None, "state": "idle", "via": "eez"}
+        if acc:
+            (f, t), reg = max(acc.items(), key=lambda x: x[0][1])
+            s = (by.get((f, t)) or {}).get("s") or {}
+            out["prev"] = {"first": f, "last": t, "at": reg["at"], "tx": reg["tx"], "url": reg["url"], "block": reg["block"], "via": "eez",
+                           "ms": ms_between(s.get("running"), reg["at"]), "legs": 2, "threshold": 2}
+        top = max((k[1] for k in acc), default=None) if acc else None
+        open_ = [r for r in rs if (r["first"], r["last"]) not in acc and not r["s"].get("failed") and (top is None or r["last"] > top)
+                 and (r["s"].get("running") and not r["s"].get("done") or r["s"].get("done") and now - r["s"]["done"] <= CONFIRM_S)]
+        wait = [r for r in rs if (r["s"].get("queued") or r["s"].get("waiting")) and not r["s"].get("running") and not r["s"].get("done")]
+        if open_:
+            r, s = open_[0], open_[0]["s"]
+            out.update(state="confirming" if s.get("done") else "sending", first=r["first"], last=r["last"], start=s.get("done") or s["running"],
+                       tx=None, url=None, note="in the EEZ registry" if s.get("done") else "to Sepolia", waiting=len(open_) - 1 + len(wait))
+        elif wait:
+            r, s = wait[0], wait[0]["s"]
             out.update(state="queued" if s.get("queued") else "waiting", first=r["first"], last=r["last"], start=s.get("queued") or s.get("waiting"),
                        waiting=len(wait) - 1, note=None if s.get("queued") else "waiting for the Airbender proof")
         return out

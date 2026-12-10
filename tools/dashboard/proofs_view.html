@@ -524,7 +524,9 @@ function detail(d, hit){
   if (d.missing) return h("div", {class:"empty"}, "The tracker has no record of this range.");
   const ss = d.settlements || [], st = d.settlement;
   const sett = h("div", null, h("h3", null, "Settlement"),
-    ss.length ? ss.map(x => h("p", null, h("b", null, `${x.legs} of ${x.threshold} on ${x.chain === "local" ? "a local test chain" : x.chain}`), x.status !== "confirmed" ? ` · ${x.status}` : "",
+    ss.length ? ss.map(x => x.standalone ? h("p", {class:"small"}, "also verified by the standalone range verifier", x.l1_block ? ` · block ${int(x.l1_block)}` : "", x.gas != null ? ` · ${int(x.gas)} gas` : "", h("br"),
+        x.url ? ext(x.url, x.tx, "txl") : h("span", {class:"txl"}, x.tx)) : h("p", null, h("b", null, x.via === "eez" ? `${x.legs} of ${x.threshold}, ` : `${x.legs} of ${x.threshold} on ${x.chain === "local" ? "a local test chain" : x.chain}`),
+        x.via === "eez" ? h("a", {href:"/eez"}, x.label || "accepted by the EEZ registry on Sepolia") : null, x.status !== "confirmed" ? ` · ${x.status}` : "",
         x.l1_block ? ` · block ${int(x.l1_block)}` : "", x.gas != null ? ` · ${int(x.gas)} gas` : "", x.check === "match" ? " · state root matches" : x.check === "mismatch" ? " · state root MISMATCH" : "", h("br"),
         x.url ? ext(x.url, x.tx, "txl") : h("span", {class:"txl"}, x.tx), h("br"), x.at ? stamp(x.at) + (d.last_ts ? `, ${dur(x.at - d.last_ts)} after the last block` : "") : ""))
       : h("p", null, st && st.status === "reported" ? [st.state === "failed" ? st.reason + " · " : "posted, not read on chain yet · ", st.url ? ext(st.url, short(st.tx), "mono") : short(st.tx)] : st && st.reason ? st.reason : d.note ? d.note : d.state === "failed" || d.state === "unsettled" ? "not settled" : "not settled yet"),
