@@ -16,7 +16,10 @@ while true; do
     if [ -n "$lag" ]; then
       # Lifts only a pause it set; a manual pause stays.
       if [ "$lag" -gt "${PAUSE_LAG:-6}" ] && [ ! -e "$PAUSE_FILE" ]; then touch "$PAUSE_FILE.lag" "$PAUSE_FILE"
-      elif [ "$lag" -le "${RESUME_LAG:-3}" ] && [ -e "$PAUSE_FILE.lag" ]; then rm -f "$PAUSE_FILE" "$PAUSE_FILE.lag"; fi
+        echo "$(date -u +%FT%TZ) pause lag=$lag"
+      elif [ "$lag" -le "${RESUME_LAG:-3}" ] && [ -e "$PAUSE_FILE.lag" ]; then rm -f "$PAUSE_FILE" "$PAUSE_FILE.lag"
+        echo "$(date -u +%FT%TZ) resume lag=$lag"
+      fi
     fi
   fi
   sleep 15

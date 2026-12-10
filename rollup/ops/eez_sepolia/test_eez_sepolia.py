@@ -81,7 +81,8 @@ class Keygen(unittest.TestCase):
 
 
 class FakeRpc:
-    def __init__(self, chain=11155111, balance=3 * ETH, base=10 ** 7, pending=0):
+    def __init__(self, chain=11155111, balance=3 * ETH, base=10 ** 7, pending=0, gas=207391, status=1):
+        self.gas, self.status = gas, status
         self.chain, self.balance, self.base, self.pending, self.sent, self.mined = chain, balance, base, pending, [], False
 
     def __call__(self, m, *p):
@@ -92,12 +93,14 @@ class FakeRpc:
         if m == "eth_getBlockByNumber":
             return {"baseFeePerGas": hex(self.base)}
         if m == "eth_getBalance":
-            return hex(self.balance)
+            return hex(self.balance if p[0] != "0x" + "11" * 20 else 0)
+        if m == "eth_estimateGas":
+            return hex(self.gas)
         if m == "eth_sendRawTransaction":
             self.sent.append(p[0])
             return "0x" + "ab" * 32
         if m == "eth_getTransactionReceipt":
-            return {"status": "0x1"} if self.sent else None
+            return {"status": hex(self.status)} if self.sent else None
         raise AssertionError(m)
 
 
@@ -111,8 +114,8 @@ class Fund(unittest.TestCase):
     def run_fund(self, d, rpc=None, **kw):
         calls = []
 
-        def signer(key, url, nonce, prio, max_fee, to, value, sender):
-            calls.append((nonce, value, max_fee))
+        def signer(key, url, nonce, prio, max_fee, to, value, sender, gas):
+            calls.append((nonce, value, max_fee, gas))
             return "0x02aa", "0x" + "cd" * 32
         wallet = ss.load_chain("sepolia")["wallet"]
         h = fund.run(self.args(d, **kw), rpc=rpc or FakeRpc(), signer=signer, read_key=lambda p: b"0x" + b"1" * 64,
@@ -124,15 +127,32 @@ class Fund(unittest.TestCase):
             rpc = FakeRpc()
             h, calls = self.run_fund(d, rpc)
             self.assertEqual(h, "0x" + "cd" * 32)
-            self.assertEqual(calls, [(5, 2 * ETH // 10, 2 * 10 ** 7 + GWEI)])
+            self.assertEqual(calls, [(5, 2 * ETH // 10, 2 * 10 ** 7 + GWEI, 207391 * 6 // 5)])
             self.assertEqual(len(rpc.sent), 1)
             with self.assertRaises(ss.Stop):
                 self.run_fund(d, rpc)
             self.assertEqual(len(rpc.sent), 1)
 
+    def test_after_revert_retries_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            rpc = FakeRpc(status=0)
+            for kw in ({}, {}):
+                with self.assertRaises(ss.Stop):
+                    self.run_fund(d, rpc, **kw)
+            rpc.status = 1
+            with self.assertRaises(ss.Stop):
+                self.run_fund(d, rpc, after_revert=True)
+            self.assertEqual(len(rpc.sent), 1)
+            rpc.status = 0
+            with self.assertRaises(ss.Stop):
+                self.run_fund(d, rpc, after_revert=True)
+            self.assertTrue(os.path.exists(os.path.join(d, "fund_reverted_5.json")))
+            self.assertEqual(len(rpc.sent), 2)
+
     def test_refusals_send_nothing(self):
         for kw, rpc in (({"value_wei": 3 * ETH // 10}, FakeRpc()), ({}, FakeRpc(chain=1)), ({}, FakeRpc(pending=1)),
-                        ({}, FakeRpc(balance=ETH)), ({}, FakeRpc(base=10 * GWEI))):
+                        ({}, FakeRpc(balance=ETH)), ({}, FakeRpc(base=10 * GWEI)),
+                        ({}, FakeRpc(gas=300001))):
             with tempfile.TemporaryDirectory() as d:
                 with self.assertRaises(ss.Stop):
                     self.run_fund(d, rpc, **kw)

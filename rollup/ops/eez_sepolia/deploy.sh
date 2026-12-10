@@ -44,8 +44,9 @@ with open(out, "a") as o:
             sys.exit("deploy: %s reverted" % label)
 EOF
 }
-pinned() { (cd "$EEZ_SRC/contracts" && "${LAUNCH[@]}" --forge "$EEZ_BIN/forge" -- "$@" --broadcast --slow 2>&1) | tee -a "$OUT/forge.log"; }
-ours() { (cd "$REPO/contracts" && "${LAUNCH[@]}" --forge "${HOST_FORGE:-forge}" -- "$@" --broadcast --slow 2>&1) | tee -a "$OUT/forge.log"; }
+# Node estimates gas; forge underprices state creation
+pinned() { (cd "$EEZ_SRC/contracts" && "${LAUNCH[@]}" --forge "$EEZ_BIN/forge" -- "$@" --broadcast --slow --skip-simulation 2>&1) | tee -a "$OUT/forge.log"; }
+ours() { (cd "$REPO/contracts" && "${LAUNCH[@]}" --forge "${HOST_FORGE:-forge}" -- "$@" --broadcast --slow --skip-simulation 2>&1) | tee -a "$OUT/forge.log"; }
 
 if [ "$L1_CHAIN_ID" = 11155111 ]; then
   [ -z "${ZISK_VERIFIER:-}" ] || [ "$("$CAST" call -r "$GURL" "$ZISK_VERIFIER" 'getRootCVadcopFinal()(bytes32)')" = "$ZISK_ROOTC" ] ||

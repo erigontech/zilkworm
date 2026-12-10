@@ -3,7 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """fund.py: exactly one value transfer on Sepolia from the pinned posting wallet, signed by cast on a pty through
 settle_signer's key handling (key read by path, never argv or env). A marker file in --work-dir makes a second
-run refuse. Prints only the tx hash."""
+run refuse; --after-revert moves aside a marker whose transfer reverted with no value moved. Gas comes from
+eth_estimateGas: a transfer that creates an account costs about 207k gas on Sepolia. Prints only the tx hash."""
+import json
 import argparse
 import os
 import sys
@@ -19,7 +21,7 @@ ETH = 10 ** 18
 MAX_VALUE_WEI = 2 * ETH // 10
 DEFAULT_VALUE_WEI = MAX_VALUE_WEI
 MARKER = "fund_done.json"
-GAS = 21000
+MAX_GAS = 300000
 MAX_FEE_WEI = 5 * 10 ** 9
 MIN_LEFT_WEI = 2 * ETH
 
@@ -34,12 +36,13 @@ def parse(argv):
     p.add_argument("--rpc", default="")
     p.add_argument("--min-left-wei", type=ss.wei, default=MIN_LEFT_WEI, help="wallet balance that must remain")
     p.add_argument("--receipt-timeout-s", type=float, default=240)
+    p.add_argument("--after-revert", action="store_true", help="retry once the recorded transfer reverted")
     return p.parse_args(argv)
 
 
-def sign_transfer(key, rpc_url, nonce, prio, max_fee, to, value, sender):
+def sign_transfer(key, rpc_url, nonce, prio, max_fee, to, value, sender, gas):
     args = ["mktx", "--interactive", "--rpc-url", rpc_url, "--chain", str(CHAIN_ID), "--nonce", str(nonce),
-            "--gas-limit", str(GAS), "--gas-price", str(max_fee), "--priority-gas-price", str(prio),
+            "--gas-limit", str(gas), "--gas-price", str(max_fee), "--priority-gas-price", str(prio),
             "--value", str(value), to]
     text = ss.cast_with_key(args, key)
     raw = [w for w in text.split() if w.startswith("0x02")]
@@ -48,9 +51,25 @@ def sign_transfer(key, rpc_url, nonce, prio, max_fee, to, value, sender):
     d = ss.decode_tx(raw[-1])
     got = (int(d["chainId"], 16), int(d["nonce"], 16), int(d["gas"], 16), int(d["value"], 16),
            (d.get("to") or "").lower(), str(d.get("signer")).lower(), d.get("input", "0x") in ("0x", ""))
-    if got != (CHAIN_ID, nonce, GAS, value, to, sender, True):
+    if got != (CHAIN_ID, nonce, gas, value, to, sender, True):
         raise ss.Stop("refused", "cast signed a transaction that differs from the request")
     return raw[-1], d["hash"].lower()
+
+
+def move_reverted(a, rpc, marker, to):
+    try:
+        rec = json.load(open(marker))
+    except (OSError, ValueError):
+        raise ss.Stop("refused", "--after-revert needs a readable marker")
+    r = rpc("eth_getTransactionReceipt", rec["txHash"])
+    if not r or int(r["status"], 16) != 0 or rec["to"] != to:
+        raise ss.Stop("refused", "the recorded transfer did not revert")
+    if int(rpc("eth_getBalance", to, "latest"), 16) >= a.value_wei:
+        raise ss.Stop("refused", "recipient already holds the value")
+    dest = os.path.join(a.work_dir, "fund_reverted_%d.json" % rec["nonce"])
+    if os.path.exists(dest):
+        raise ss.Stop("refused", "%s exists" % dest)
+    os.rename(marker, dest)
 
 
 def run(a, rpc=None, signer=sign_transfer, read_key=ss.read_key, key_address=ss.key_address, sleep=time.sleep):
@@ -60,7 +79,7 @@ def run(a, rpc=None, signer=sign_transfer, read_key=ss.read_key, key_address=ss.
     if not 0 < a.value_wei <= MAX_VALUE_WEI:
         raise ss.Stop("cost_cap", "value %d wei is outside (0, %d]" % (a.value_wei, MAX_VALUE_WEI))
     marker = os.path.join(a.work_dir, MARKER)
-    if os.path.exists(marker):
+    if os.path.exists(marker) and not a.after_revert:
         raise ss.Stop("refused", "marker %s exists: the one transfer was already attempted" % marker)
     chain = ss.load_chain(a.chain)
     if chain["chainId"] != CHAIN_ID:
@@ -80,19 +99,24 @@ def run(a, rpc=None, signer=sign_transfer, read_key=ss.read_key, key_address=ss.
     max_fee = min(2 * base + prio, MAX_FEE_WEI)
     if base + prio > MAX_FEE_WEI:
         raise ss.Stop("fee_cap", "base fee %d wei above the cap" % base)
+    gas = int(rpc("eth_estimateGas", {"from": sender, "to": to, "value": hex(a.value_wei)}), 16) * 6 // 5
+    if gas > MAX_GAS:
+        raise ss.Stop("cost_cap", "transfer estimate %d gas above %d" % (gas, MAX_GAS))
     bal = int(rpc("eth_getBalance", sender, "latest"), 16)
-    if bal - a.value_wei - GAS * max_fee < a.min_left_wei:
+    if bal - a.value_wei - gas * max_fee < a.min_left_wei:
         raise ss.Stop("low_balance", "balance %d wei would drop below %d wei after the transfer" % (bal, a.min_left_wei))
     key = read_key(a.key_file)
     if key_address(key) != sender:
         raise ss.Stop("refused", "key file address is not the pinned wallet")
     os.makedirs(a.work_dir, exist_ok=True)
+    if a.after_revert and os.path.exists(marker):
+        move_reverted(a, rpc, marker, to)
     try:
         fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
         raise ss.Stop("refused", "marker %s exists" % marker)
     ss.check_chain(rpc, CHAIN_ID)
-    raw, h = signer(key, url, latest, prio, max_fee, to, a.value_wei, sender)
+    raw, h = signer(key, url, latest, prio, max_fee, to, a.value_wei, sender, gas)
     os.write(fd, ('{"to":"%s","valueWei":%d,"txHash":"%s","nonce":%d}\n' % (to, a.value_wei, h, latest)).encode())
     os.close(fd)
     ss.broadcast(rpc, ss.ethtx.hexb(raw), [h])
