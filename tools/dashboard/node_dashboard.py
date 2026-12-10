@@ -704,7 +704,53 @@ def log_tail(cfg, src, n=300, level="info", text=""):
 # ---------------------------------------------------------------- web
 STATIC = {"/zilkworm-logo.svg": ("zilkworm-logo.svg", "image/svg+xml"), "/zilkworm-logo-white.svg": ("zilkworm-logo-white.svg", "image/svg+xml"),
           "/ui.css": ("ui.css", "text/css; charset=utf-8"), "/ui.js": ("ui.js", "text/javascript; charset=utf-8")}  # exact paths only
-CSP = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+CSP = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+
+
+FONT_RE = re.compile(r"^/fonts/([a-z0-9-]{1,40})\.woff2$")
+DESIGN_PAGE_RE = re.compile(r"^/design/([abc])/([a-z]{1,12})$")
+DESIGN_ASSET_RE = re.compile(r"^/design/([abc]|shared)/([a-z0-9-]{1,24})\.(css|js)$")
+ASSET_TYPES = {"css": "text/css; charset=utf-8", "js": "text/javascript; charset=utf-8"}
+DESIGN_PAGES = ("overview", "proofs", "eez", "logs")
+
+
+def read_inside(base, rel):
+    """Bytes of base/rel, or None when missing or outside base."""
+    base = os.path.realpath(base)
+    p = os.path.realpath(os.path.join(base, rel))
+    if os.path.dirname(p) != base and not p.startswith(base + os.sep) or not os.path.isfile(p):
+        return None
+    with open(p, "rb") as f:
+        return f.read()
+
+
+def design_index():
+    root = os.path.join(HERE, "design")
+    rows = []
+    for d in ("a", "b", "c"):
+        links = [f'<a href="/design/{d}/{pg}">{pg}</a>' for pg in DESIGN_PAGES if os.path.isfile(os.path.join(root, d, pg + ".html"))]
+        if links:
+            rows.append(f"<li>Direction {d.upper()}: " + " ".join(links) + "</li>")
+    return ("<!DOCTYPE html><meta charset=utf-8><title>Design previews</title><h1>Design previews</h1><ul>" + "".join(rows) + "</ul>").encode()
+
+
+def static_asset(path):
+    """(body, ctype, cache) for fonts and design previews, else None."""
+    m = FONT_RE.match(path)
+    if m:
+        b = read_inside(os.path.join(HERE, "fonts"), m.group(1) + ".woff2")
+        return b and (b, "font/woff2", "public, max-age=86400")
+    if path in ("/design", "/design/"):
+        return design_index(), "text/html; charset=utf-8", "no-store"
+    m = DESIGN_PAGE_RE.match(path)
+    if m:
+        b = read_inside(os.path.join(HERE, "design", m.group(1)), m.group(2) + ".html")
+        return b and (b, "text/html; charset=utf-8", "no-store")
+    m = DESIGN_ASSET_RE.match(path)
+    if m:
+        b = read_inside(os.path.join(HERE, "design", m.group(1)), m.group(2) + "." + m.group(3))
+        return b and (b, ASSET_TYPES[m.group(3)], "no-store")
+    return None
 
 
 def intarg(v, default, lo, hi):
@@ -752,6 +798,7 @@ def web(cfg, feed, status, every):
                 self.send_error(403)
                 return
             u = urlparse(self.path)
+            cache = "no-store"
             qs = {k: v[0] for k, v in parse_qs(u.query).items()}
             if u.path in ("/api", "/api/"):
                 body, ctype = json.dumps(snapshot(cfg, feed, status, intarg(qs.get("n"), 300, 20, KEEP))).encode(), "application/json"
@@ -769,6 +816,12 @@ def web(cfg, feed, status, every):
                 name, ctype = STATIC[u.path]
                 with open(os.path.join(HERE, name), "rb") as f:
                     body = f.read()
+            elif u.path.startswith(("/fonts/", "/design")):
+                got = static_asset(u.path)
+                if not got:
+                    self.send_error(404)
+                    return
+                body, ctype, cache = got
             else:
                 got = next((r for r in (v.get(u.path, qs) for v in views) if r), None)
                 if not got:
@@ -783,7 +836,7 @@ def web(cfg, feed, status, every):
                 body, ctype = got
             self.send_response(200)
             self.send_header("Content-Type", ctype)
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Security-Policy", CSP)
             self.send_header("Content-Length", str(len(body)))

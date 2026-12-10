@@ -14,6 +14,8 @@ Shows:
 - Txfeed: share of block txs the pool held and had pre-executed (`pool_hits`, `pool_warmed` on VALID lines), the current set from the node's `txpool pending=...` status line, and gossip rates from the txfeed log (`logs.txfeed`)
 - Theme: toggle in the sidebar (stored), or `?theme=light|dark` in the URL for one load
 
+Fonts are vendored OFL woff2 under `fonts/` (licences in `fonts/LICENSES`), served at `/fonts/<name>.woff2`. Design previews live under `design/<a|b|c>/` at `/design/<d>/<page>`, shared files in `design/shared/`.
+
 Missing optional sources (logs, containers, units, paths) are hidden.
 
 ## Run
