@@ -110,7 +110,7 @@ TEST_CASE("Prewake: a batch published mid-spin starts in < 20 us", "[node][prewa
         std::this_thread::sleep_for(std::chrono::microseconds(50));
         std::atomic<long long> ran_us{-1};
         const auto t0 = std::chrono::steady_clock::now();
-        pool.parallel_for(1, [&] {
+        pool.parallel_for(1, [&](unsigned) {
             ran_us.store(std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - t0).count());
         });
