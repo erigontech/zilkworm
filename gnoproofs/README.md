@@ -14,7 +14,7 @@ An Ethproofs-style tracker of block proofs for Gnosis mainnet (chain 100). One P
 | EEZ batches | `eez`: `events` (the file `eez_prover_server --events-file` writes), `l1_rpc`, `registry`, optional `manager` (threshold) and `l2_rpc` of a devnet, `rollup_id` (1), `label`, `history[]` (JSONL files of earlier runs, one batch per line in the `/api/eez` batch shape with a `run` label), `proof_systems[]` (`name`, `address`, `verifier`, `program_key`, `verify_gas`, shown when the service has not reported them), `notes[]`, `keep` (2000 batches) |
 | Settlement chains | `settlement_chains[]`: `name`, `chain_id`, `rpc` (public JSON-RPC, read only), `explorer_tx` and `explorer_address` (links with `<hash>` or `<addr>`), `contracts[]` (`address`, `from_block`, `label`, `elf_label`, optional `deployment` json). `RangeVerified` logs are scanned from `from_block` in 20,000-block steps, at most every `settle_poll_s` (60) seconds, with a cursor per contract. Recorded loop contracts are scanned too (below) |
 | Contract record | Table `contract` keeps every contract the loop deployed: address, chain, anchor, reason, deploy transaction, block and gas, deploy and retire time. Read every 30 s from `<live_dir>/deployments.jsonl` (one line per deployment: `address`, `chain`, `chainId`, `anchor`, `reason`, `tx`, `gas`, `deployedAt`; a line with `address` and `retiredAt` retires one) merged with `deployment.json` and `live/old/*.json`. A contract replaced on its chain without `retiredAt` is retired at the next deployment's time (`retired_inferred`). A settlement-chain contract is scanned from its deploy block until the scan is `settle_recheck_depth` (64) L1 blocks past its retirement (the next contract's deploy block, else the head when the retirement was seen) and no range posted to it waits on a later block, at most `retired_scan_s` (7200) seconds after retiring when one does. A rebuilt database rereads the record and every contract's logs |
-| Contract keys | `settlement_keys`: what the contract in use must hold (`legs` in order, per leg `programVK`, `rootC`, `recurserVK`; `threshold`, `chain_id`, `poster`, `guest_elf_sha256`, `airbender_guest_sha256`). The tracker reads `legCount`, `leg(i)`, `threshold`, `poster` and `chainId` of the contract in `deployment.json` every `onchain_poll_s` (600) seconds and reports both with `match`; `ci_guest_repro` is a link to the CI run that rebuilds the guest program |
+| Contract keys | `settlement_keys`: what the contract in use must hold (`legs` in order, per leg `programVK`, `rootC`, `recurserVK`; `threshold`, `chain_id`, `poster`, `guest_elf_sha256`, `airbender_guest_sha256`). Code pins: `multi_code`, per leg `verifier_code` (the leg's verifier address, an adapter), `inner` (the adapter's getter of the verifier behind it: `zisk()`, `wrapVerifier()`) and `inner_code`, each a keccak256 of the runtime code (see Code hashes). The tracker reads `legCount`, `leg(i)`, `threshold`, `poster`, `chainId` and the code of the contract in `deployment.json`, of each leg's verifier and of the contract behind it, every `onchain_poll_s` (600) seconds and reports both with `match` and `diffs`; `ci_guest_repro` is a link to the CI run that rebuilds the guest program |
 | Retired provers | `retired_provers[]`: prover ids kept in the history but left out of the prover lists |
 | Proofs page panels | `proof_systems[]` (`name`, `rows` of label and value; shown as written), `derive_url` (link for the key derivation doc), optional `gas_price_gwei` and `eth_usd` (both absent by default; set, they turn settle gas into ETH and USD per range and per day) |
 | EEZ page | Under `eez`: `slot_s` (60), `public_slot_s` (12), `both_proofs_s` ([29, 40]), `timing_note`, `status_rows[]` (`shape`, `accepted`, `verifiers`, `slot_s`, `note`) |
@@ -23,6 +23,26 @@ An Ethproofs-style tracker of block proofs for Gnosis mainnet (chain 100). One P
 | Per-block prover events | Lines with `event` proof or skipped (Airbender) map onto block events: `cycles` to steps, `timings.proveMs` to proving time, `timings.totalMs` to wall time, `verified` to the prover-reported verifier result |
 | Real or mock | Per event: a `tool` of `mock` or `fake` is mock, else its `real` flag, else its `backend`; unknown counts as mock. `prover`, `tool`, `proofBytes`, `proveMs` (alias `provingMs`), `gpu` (alias `gpuId`) and `hardwareId` are read when present |
 | Verifier | `verify_proof` in `indexer.py` is the one place to call a real verifier; none is wired. `verify_onchain` derives the status from `RangeVerified` logs (below) |
+
+## Code hashes
+
+A code hash is keccak256 of `eth_getCode`, the value `cast keccak $(cast code <addr>)` and `eth_getProof` return. Pinned in `config.example.json` from Sepolia (2026-12-10):
+
+| Contract | Address | Code hash | From the forge artifact |
+|---|---|---|---|
+| GnosisRangeVerifierMulti (every loop Multi) | 0x93f67688cdf9e1fbdf75b95afefc16bd20114c97 | 0xcad61073c94305f778a5ce17026293b02eb0e85300067f7b04e513a0210741ab | `out/`, immutables `chainId` 100, `poster`, `threshold` 2 |
+| ZiskVerifierAdapter (leg 0) | 0x39f37851f80982f0484f03643afca141b3e1c26f | 0x547b6461c381090769d890df95a4d8e6dca4be8ece391584b416250268fb2fc3 | `out/`, immutable `zisk` = the ZiskVerifier |
+| ZiskVerifier (behind leg 0) | 0x49c14d81e151488268d2643dd22b0ba64fb553dc | 0x5795d4e9cc2a76a2e0e4eccb983a502590897f4aa727a31da534b2a1d506e615 | `out/`, no immutables |
+| AirbenderVerifierAdapter (leg 1) | 0xcd4f815894b61e061bd18aa2a0f81e4fea7b7fad | 0x637e67666416fa664d629f31c72736eb1c2da095dcc21e2e07748026a4036e1f | `out/`, immutable `wrapVerifier`; built from the source of its deploy, later sources differ in the metadata hash only |
+| GkrWhirVerifier (behind leg 1) | 0x6f9fb703e4cf752a4a5ce985eed3811d7fab6e4a | 0x11e036fdfd62490ff03b6fc143b288159e74f4211177355d4d517e6d55a12feb | `out-airbender/` (`--profile airbender`), immutables registry, setup data, setup runtime hash, final pc; equals the Airbender leg's `rootC` |
+
+| Step | Command or rule |
+|---|---|
+| Build | `forge build` in `contracts/` (and `FOUNDRY_PROFILE=airbender forge build` for the wrap verifier) at the commit the contract was deployed from |
+| Runtime code | `deployedBytecode.object` of `out/<File>.sol/<Contract>.json` |
+| Immutables | Write each constructor value as a 32-byte word at every `start` of its entry in `deployedBytecode.immutableReferences` |
+| Hash | keccak256 of the bytes; it must equal the live hash. A later source with the same code but other comments changes only the trailing CBOR metadata (its length is the last two bytes) |
+| Live value | `cast keccak $(cast code <addr> --rpc-url <public rpc>)` |
 
 ## Endpoints
 

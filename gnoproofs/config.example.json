@@ -20,6 +20,22 @@
      "contracts": [{"address": "0x0000000000000000000000000000000000000000", "from_block": 0, "label": "multi-block guest",
                     "elf_label": "ELF e7b2144b", "deployment": "/path/to/sepolia_deployment.json"}]}
   ],
+  "settlement_keys": {
+    "legs": ["zisk", "airbender"], "threshold": 2, "chain_id": 100, "poster": "0xa3cc6116991f3616008ad1ccaec53ee64691f1c9",
+    "multi_code": "0xcad61073c94305f778a5ce17026293b02eb0e85300067f7b04e513a0210741ab",
+    "zisk": {"programVK": "0xb97e71d121d3e1be08686bf1b639792b957949202d2c1b36f9b0c959b9b5ce66",
+             "rootC": "0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d",
+             "recurserVK": "0xaacb59144d6955799598d59e13063bbcb8810ce7db827a3c5fc71a6cce55b582",
+             "verifier_code": "0x547b6461c381090769d890df95a4d8e6dca4be8ece391584b416250268fb2fc3",
+             "inner": "zisk()", "inner_code": "0x5795d4e9cc2a76a2e0e4eccb983a502590897f4aa727a31da534b2a1d506e615"},
+    "airbender": {"programVK": "0x060bc8877e95d9bbc53b4a9de7a5336307b05e5a3174f57346321a413d8cd454",
+                  "rootC": "0x11e036fdfd62490ff03b6fc143b288159e74f4211177355d4d517e6d55a12feb",
+                  "recurserVK": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                  "verifier_code": "0x637e67666416fa664d629f31c72736eb1c2da095dcc21e2e07748026a4036e1f",
+                  "inner": "wrapVerifier()", "inner_code": "0x11e036fdfd62490ff03b6fc143b288159e74f4211177355d4d517e6d55a12feb"},
+    "guest_elf_sha256": "0xe7b2144bfbe1a06bdd29a8b101e5132ae0f08ad1739bede9031742c9edc5bb19",
+    "airbender_guest_sha256": "0xea808cc964e25d65bd8fa76df8068844c953845ea143a862d14032d977e0056d"
+  },
   "eez": {
     "label": "local devnet, L1 chain 7331", "events": "/path/to/eez_prover_events.jsonl", "l1_rpc": "http://127.0.0.1:8545",
     "registry": "0x0000000000000000000000000000000000000000", "manager": "0x0000000000000000000000000000000000000000", "rollup_id": 1,

@@ -365,7 +365,8 @@ class Api:
         exp = self.cfg.get("settlement_keys") or {}
         on = self.ix.state.get("onchain") or {}
         return {"expected": exp, "onchain": on, "ci": self.cfg.get("ci_guest_repro"),
-                "derive": "docs/rollup/security_sheet.md#derive-the-keys", "derive_url": self.cfg.get("derive_url")} if exp or on else None
+                "derive": "docs/rollup/security_sheet.md#derive-the-keys", "derive_url": self.cfg.get("derive_url"),
+                "derive_code": "gnoproofs/README.md#code-hashes"} if exp or on else None
 
     def range(self, first, last):
         db = self.db()

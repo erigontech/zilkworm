@@ -284,10 +284,23 @@ class Contracts(unittest.TestCase):
             word = lambda v: "%064x" % v
             answers = {"0x39462f5f": "0x" + word(1), "0x42cde4e8": "0x" + word(2), "0x80959721": "0x" + word(0xab), "0x9a8a0592": "0x" + word(100),
                        "0x2677d2f7" + word(0): "0x" + word(0xfe) + "1" * 64 + "2" * 64 + "0" * 64}
-            with mock.patch.object(indexer, "rpc", lambda url, m, p, timeout=10: answers[p[0]["data"]]):
+            codes = {"0xC": b"\x60\x80", "0x" + "%040x" % 0xfe: b"\x01", "0x" + "%040x" % 0xef: b"\x02"}
+            answers[indexer.selector("zisk()")] = "0x" + word(0xef)
+            fake = lambda url, m, p, timeout=10: "0x" + codes[p[0]].hex() if m == "eth_getCode" else answers[p[0]["data"]]  # noqa: E731
+            h = lambda b: "0x" + indexer.keccak256(b).hex()  # noqa: E731
+            with mock.patch.object(indexer, "rpc", fake):
                 ix.read_onchain(None)
             on = ix.state["onchain"]
             self.assertEqual((on["threshold"], on["chain_id"], on["legs"][0]["programVK"], on["match"]), (2, 100, "0x" + "1" * 64, True))
+            self.assertEqual((on["multi_code"], on["legs"][0]["verifier_code"], on["legs"][0].get("inner")), (h(b"\x60\x80"), h(b"\x01"), None))
+            ix.cfg["settlement_keys"]["zisk"].update(inner="zisk()", verifier_code=h(b"\x01"), inner_code=h(b"\x03"))
+            ix.cfg["settlement_keys"]["multi_code"] = h(b"\x60\x80")
+            ix.state["onchain"] = None
+            with mock.patch.object(indexer, "rpc", fake):
+                ix.read_onchain(None)
+            on = ix.state["onchain"]
+            self.assertEqual((on["legs"][0]["inner"], on["legs"][0]["inner_code"], on["match"], on["diffs"]),
+                             ("0x" + "%040x" % 0xef, h(b"\x02"), False, ["zisk inner_code"]))
 
     def test_jsonl_files_merge_and_replaced_contracts_count_as_retired(self):
         import json

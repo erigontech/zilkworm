@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from beacon_blocks import Beacon  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ranges  # noqa: E402
+from keccak import keccak256, selector  # noqa: E402
 
 GRACE_S = 120
 SCAN_MARGIN = 64  # L1 blocks: a retired contract is scanned this far past its retirement; also the settlement recheck depth
@@ -1021,14 +1022,25 @@ class Indexer:
             h = call("0x2677d2f7" + "%064x" % i)  # leg(uint256)
             legs.append({"verifier": "0x" + word(h, 0)[24:], "programVK": "0x" + word(h, 1), "rootC": "0x" + word(h, 2),
                          "recurserVK": "0x" + word(h, 3)})
-        got = {"address": addr.lower(), "legs": legs, "threshold": int(call("0x42cde4e8"), 16),
-               "poster": "0x" + call("0x80959721")[-40:], "chain_id": int(call("0x9a8a0592"), 16), "checked_at": time.time()}
         exp = self.cfg.get("settlement_keys") or {}
+        code = lambda a: "0x" + keccak256(bytes.fromhex(rpc(ch["rpc"], "eth_getCode", [a, "latest"])[2:])).hex()  # noqa: E731
+        names = exp.get("legs") or []
+        for i, leg in enumerate(legs):
+            leg["verifier_code"] = code(leg["verifier"])
+            getter = (exp.get(names[i]) or {}).get("inner") if i < len(names) else None
+            if getter:
+                leg["inner"] = "0x" + rpc(ch["rpc"], "eth_call", [{"to": leg["verifier"], "data": selector(getter)}, "latest"])[-40:]
+                leg["inner_code"] = code(leg["inner"])
+        got = {"address": addr.lower(), "legs": legs, "threshold": int(call("0x42cde4e8"), 16), "multi_code": code(addr),
+               "poster": "0x" + call("0x80959721")[-40:], "chain_id": int(call("0x9a8a0592"), 16), "checked_at": time.time()}
         diffs = []
-        for i, name in enumerate(exp.get("legs") or []):
+        for i, name in enumerate(names):
             want = exp.get(name) or {}
             have = legs[i] if i < len(legs) else {}
-            diffs += ["%s %s" % (name, k) for k in ("programVK", "rootC", "recurserVK") if k in want and want[k].lower() != have.get(k, "").lower()]
+            diffs += ["%s %s" % (name, k) for k in ("programVK", "rootC", "recurserVK", "verifier_code", "inner_code")
+                      if k in want and want[k].lower() != (have.get(k) or "").lower()]
+        if exp.get("multi_code") and exp["multi_code"].lower() != got["multi_code"]:
+            diffs.append("multi_code")
         for k in ("threshold", "chain_id"):
             if k in exp and exp[k] != got[k]:
                 diffs.append(k)
