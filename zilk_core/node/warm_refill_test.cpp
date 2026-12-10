@@ -247,7 +247,7 @@ AccountRow nonce_row(uint64_t n) {
 }
 
 //! Every account the cache holds equals the store's (overlay: what execution reads) row.
-size_t cache_mismatches(HostDb& db, const FlatCache& fc, int accounts, bool overlay) {
+size_t cache_mismatches(HostDb& db, FlatCache& fc, int accounts, bool overlay) {
     auto rt = overlay ? db.begin_read_overlay() : db.begin_read();
     REQUIRE(rt.has_value());
     const auto rd = fc.reader();
@@ -1035,7 +1035,7 @@ TEST_CASE("warmrefill under a batched catch-up: deferred while the overlay is he
     CHECK(refill.reads() > last);
     CHECK(cache_mismatches(*db, fc, kAccounts, /*overlay=*/false) == 0);
     size_t held = 0;
-    for (int i = 1; i <= kAccounts; ++i) held += fc.holds_account(addr(static_cast<uint64_t>(i))) ? 1 : 0;
+    for (int i = 1; i <= kAccounts; ++i) held += fc.holds_account(addr(static_cast<uint64_t>(i))) ? 1u : 0u;
     CHECK(held + 64 >= static_cast<size_t>(kAccounts));  // an aborted chunk's lost tail: at most one chunk
 }
 
