@@ -148,10 +148,51 @@ struct Job {
     std::string program_elf_sha;       // program jobs: the ELF the id covers
     std::string program_stage;         // airbender program jobs: "batch" or empty
     uint64_t disk_bytes = 0;           // finished standalone jobs; not persisted
+    mutable std::string logged_end;    // end_key of the last job-end log line; not persisted
 };
 
 json opt(const auto& o) { return o ? json(*o) : json(nullptr); }
 json opt_str(const std::string& s) { return s.empty() ? json(nullptr) : json(s); }
+
+constexpr size_t kLogErrorCap = 400;
+
+// Control bytes become spaces; cut at cap bytes.
+std::string one_line(std::string_view s, size_t cap) {
+    std::string o;
+    for (const char c : s) {
+        if (o.size() >= cap) return o + "...";
+        o += static_cast<unsigned char>(c) < 0x20 || c == 0x7f ? ' ' : c;
+    }
+    return o;
+}
+
+std::string end_key(const Job& j) {
+    const bool end = j.state == "done" || j.state == "failed" || j.state == "merged";
+    return end ? j.state + ":" + std::to_string(j.ended_ms) : std::string();
+}
+
+std::string span_text(uint64_t first, uint64_t last) {
+    return " blocks=" + std::to_string(first) + (first == last ? "" : "-" + std::to_string(last));
+}
+
+std::string job_end_line(const Job& j) {
+    std::string l = iso_now() + " z6m_prove_server: job " + j.id.substr(0, 16) + " " + j.prover + " " + j.kind;
+    if (j.to > j.from) l += span_text(j.from + 1, j.to);
+    l += " " + j.state;
+    if (j.ended_ms > 0 && j.queued_at_ms > 0 && j.ended_ms >= j.queued_at_ms) l += " total_ms=" + std::to_string(j.ended_ms - j.queued_at_ms);
+    if (j.stage_ms.is_object() && !j.stage_ms.empty()) {
+        l += " stage_ms=";
+        bool first = true;
+        for (const auto& [k, v] : j.stage_ms.items()) {
+            l += (first ? "" : ",") + k + "=" + v.dump();
+            first = false;
+        }
+    }
+    if (j.gpu) l += " gpu=" + std::to_string(*j.gpu);
+    if (j.state == "merged") l += " into=" + j.merged_into.substr(0, 16);
+    if (j.state == "failed") l += " error: " + one_line(j.error, kLogErrorCap);
+    return l;
+}
 
 json meta_json(const Job& j) {
     json m = {{"jobId", j.id},          {"kind", j.kind},          {"state", j.state},
@@ -326,8 +367,12 @@ private:
         uint64_t seq;
         std::string text;
     };
-    // Caller holds mu_; flush() writes after unlock.
+    // Caller holds mu_; flush() writes after unlock. A new end state logs one line.
     void save(const Job& j) {
+        if (std::string k = end_key(j); k != j.logged_end) {
+            if (!k.empty()) std::cerr << job_end_line(j) << std::endl;
+            j.logged_end = std::move(k);
+        }
         pending_[j.id] = {++save_seq_, meta_json(j).dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n"};
         changed_.notify_all();
     }
@@ -500,7 +545,9 @@ private:
     bool advance_range_once(Range& r);
     void advance_ranges_of(const std::string& job);
     void fail_range(Range& r, const std::string& why);
-    void cancel_jobs(const Range& r, const std::vector<std::string>& ids, const std::string& why);
+    // Fails the queued jobs only this range uses; quiet: no job-end lines. Returns the count.
+    size_t cancel_jobs(const Range& r, const std::vector<std::string>& ids, const std::string& why, bool quiet = false);
+    void log_range_end(const Range& r, size_t cancelled);
     void invalidate_block(Range& r, size_t i, const std::string& old_job, const std::string& new_job);
     void reopen_locked(Range& r);
     // 1 ok, 0 pending, -1 failed (range failed)
@@ -666,6 +713,7 @@ Result<void> Service::init() {
             jobs_[name] = bad;
             continue;
         }
+        j->logged_end = end_key(*j);
         if ((j->state == "queued" || j->state == "running") && !provers_.contains(j->prover)) {
             j->state = "failed";
             j->error = "prover '" + j->prover + "' is not served after the restart";
@@ -852,6 +900,7 @@ std::optional<uint64_t> Service::pick_locked(const std::string& prover) {
             j.state = "failed";
             j.error = bad;
             j.ended_at = iso_now();
+            j.ended_ms = now_ms();
             save(j);
             it = queue_.erase(it);
             continue;
@@ -2180,7 +2229,8 @@ void Service::save_range(const Range& r) {
     changed_.notify_all();
 }
 
-void Service::cancel_jobs(const Range& r, const std::vector<std::string>& ids, const std::string& why) {
+size_t Service::cancel_jobs(const Range& r, const std::vector<std::string>& ids, const std::string& why, bool quiet) {
+    size_t n = 0;
     for (const auto& id : ids) {
         const auto it = jobs_.find(id);
         if (it == jobs_.end() || it->second.state != "queued" || it->second.range != r.id) continue;
@@ -2191,15 +2241,26 @@ void Service::cancel_jobs(const Range& r, const std::vector<std::string>& ids, c
         j.state = "failed";
         j.error = why;
         j.ended_at = iso_now();
+        j.ended_ms = now_ms();
+        if (quiet) j.logged_end = end_key(j);
         save(j);
+        ++n;
     }
+    return n;
+}
+
+void Service::log_range_end(const Range& r, size_t cancelled) {
+    std::string l = iso_now() + " z6m_prove_server: range " + r.id.substr(0, 16) + " " + r.prover;
+    if (r.size > 0) l += span_text(r.first, r.first + r.size - 1);
+    l += " " + r.state + " cancelled_jobs=" + std::to_string(cancelled) + " error: " + one_line(r.error, kLogErrorCap);
+    std::cerr << l << std::endl;
 }
 
 void Service::fail_range(Range& r, const std::string& why) {
     r.state = "failed";
     r.error = why;
     r.ended_ms = now_ms();
-    cancel_jobs(r, range_jobs(r), "range failed");
+    log_range_end(r, cancel_jobs(r, range_jobs(r), "range failed", true));
     save_range(r);
 }
 
@@ -2824,7 +2885,7 @@ void Service::housekeeping() {
                 r.state = "dropped";
                 r.error = "client silent for more than " + std::to_string(o_.range_client_ttl_s) + " s";
                 r.ended_ms = now;
-                cancel_jobs(r, range_jobs(r), "range dropped");
+                log_range_end(r, cancel_jobs(r, range_jobs(r), "range dropped", true));
                 save_range(r);
             }
             if (finished(r) && r.disk_bytes == 0) {

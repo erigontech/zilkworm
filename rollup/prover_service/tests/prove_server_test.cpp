@@ -636,9 +636,21 @@ TEST_CASE("prove server: job dependencies and concurrent submits", "[prove_serve
     REQUIRE(bad.status == 202);
     const std::string lbad = bad.j()["jobId"];
     const std::string fbad = s.post("/v1/fold", {{"a", lb}, {"b", lbad}});
-    s.wait(lbad, "failed");
+    const json jbad = s.wait(lbad, "failed");
     const json jf = s.wait(fbad, "failed");
     CHECK(jf["error"] == "input job " + lbad + " failed");
+    // One stderr line per job end.
+    const std::string log = slurp(fx.dir / "srv" / "server.err");
+    INFO(log);
+    const std::string bad_line = "z6m_prove_server: job " + lbad.substr(0, 16) + " zisk block blocks=" + std::to_string(kA + 2) + " failed total_ms=";
+    CHECK(count_of(log, bad_line) == 1);
+    const auto at = log.find(bad_line);
+    REQUIRE(at != std::string::npos);
+    const std::string line = log.substr(at, log.find('\n', at) - at);
+    CHECK(line.find(" stage_ms=") != std::string::npos);
+    CHECK(line.ends_with(" error: " + jbad["error"].get<std::string>()));
+    CHECK(count_of(log, "z6m_prove_server: job " + la.substr(0, 16) + " zisk block blocks=" + std::to_string(kA) + " done total_ms=") == 1);
+    CHECK(count_of(log, "z6m_prove_server: job " + w.substr(0, 16) + " zisk wrap blocks=" + std::to_string(kA) + "-" + std::to_string(kA + 1) + " done") == 1);
     const Reply again = http(s.port, "POST", "/v1/fold", json{{"a", lb}, {"b", lbad}}.dump());
     CHECK(again.status == 202);
     CHECK(again.j()["jobId"] == fbad);
@@ -1718,6 +1730,11 @@ TEST_CASE("range job: a failed deferred verify stops the range", "[prove_server]
     CHECK(http(s.port, "GET", "/v1/range/" + id + "/result").status == 409);
     CHECK(range_events(store, id, "verify").back()["result"] == "failed");
     CHECK(range_events(store, id, "range").back()["result"] == "failed");
+    const std::string log = slurp(fx.dir / "srv" / "server.err");
+    INFO(log);
+    CHECK(log.find("z6m_prove_server: range " + id.substr(0, 16) + " zisk blocks=" + std::to_string(kA) + "-" + std::to_string(kA + 3) +
+                   " failed cancelled_jobs=") != std::string::npos);
+    CHECK(log.find(" error: verify of block " + std::to_string(kA + 1) + " failed") != std::string::npos);
     CHECK_FALSE(fs::exists(rdir / "calldata.json"));
     // Once verify passes, POST /v1/range retries the failed check.
     fs::remove(fx.dir / "badverify");
