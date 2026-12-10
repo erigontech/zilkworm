@@ -144,6 +144,9 @@ jobs:
         with:
           version: v1.10.1
 
+      - name: Fetch the pinned contract dependencies
+        run: contracts/script/fetch_deps.sh
+
       - name: Live loop and settlement
         working-directory: rollup/live
         run: python3 -m unittest -v test_z6m_live test_settlement test_airbender_leg test_airbender_block_feed
