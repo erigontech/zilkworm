@@ -309,6 +309,8 @@ void usage() {
         "  --version              print the version string and exit\n"
         "  --db <path>            state database (must already be imported)\n"
         "  --jwt-secret <file>    32-byte hex secret shared with the consensus client\n"
+        "  --print-effective-config  print the resolved feature settings (key=value)\n"
+        "                         and exit before the secret or the store is read\n"
         "  --authrpc-port <n>     Engine API port (default 8551)\n"
         "  --authrpc-addr <ip>    bind address (default 127.0.0.1)\n"
         "  --workers <n>          request workers, 1 to 256 (default 4)\n"
@@ -506,7 +508,7 @@ void usage() {
         "                         are kept when a commit moved the cache's epoch\n"
         "                         mid-round, for the keys that commit did not write\n"
         "                         (it was dropped whole); needs --flat-cache-mb.\n"
-        "                         off (the default); poolfill on the VALID line\n"
+        "                         on (the default); poolfill on the VALID line\n"
         "                         (--log-detail) counts the fills either way\n"
         "  --cache-write-through <on|off>\n"
         "                         put the block's written rows and nodes into the\n"
@@ -523,7 +525,7 @@ void usage() {
         "                         an unwind or a reorg brings the keys the rolled-\n"
         "                         back blocks' undo records name back to what the\n"
         "                         database is restored to, and drops nothing else,\n"
-        "                         instead of dropping both caches whole. off (the\n"
+        "                         instead of dropping both caches whole. on (the\n"
         "                         default); cache_targeted_unwind on the log says\n"
         "                         what one did. Measured 2026-11-27 with the\n"
         "                         flags above on: +3.4 ms per payload median; off\n"
@@ -547,12 +549,12 @@ void usage() {
         "                         with --parallel-account-fold and --root-writes-only:\n"
         "                         split a block that deletes an account too (each part\n"
         "                         makes the serial seek; any other shape falls back).\n"
-        "                         off (the default); VALID acct_fold_why, acct_fold_dels\n"
+        "                         on (the default); VALID acct_fold_why, acct_fold_dels\n"
         "  --prefetch-skip-warmed <on|off>\n"
         "                         the trie-path prefetch after the speculative pass skips\n"
         "                         the paths the shared warming already walked into the\n"
         "                         node cache (only when it walked every path it was\n"
-        "                         given). off (the default); pf_skip on the VALID line\n"
+        "                         given). on (the default); pf_skip on the VALID line\n"
         "  --witness-defer <on|off>\n"
         "                         reply VALID once the root and receipts are checked and\n"
         "                         build the witness after it, on the commit thread; it is\n"
@@ -591,14 +593,14 @@ void usage() {
         "                         an early storage fold of >= 64 written slots runs as up to\n"
         "                         16 parts (top nibble of the hashed key) on the fold threads;\n"
         "                         the engine runs any part no thread has begun, then combines\n"
-        "                         (default off; needs --early-storage-fold). random: per block\n"
+        "                         (default on; needs --early-storage-fold). random: per block\n"
         "                         (a hash of its number). VALID line: fold_parts 0/1,\n"
         "                         fold_parts_n, fold_parts_engine\n"
         "  --fold-warm <on|off|random>\n"
         "                         the trie-path prefetch leaves an account's written slots out\n"
         "                         only once its early fold has read them (the fold done, every\n"
         "                         part of --fold-parts too); a fold started but not done has its\n"
-        "                         slots warmed like any other account's, 32 wide (default off;\n"
+        "                         slots warmed like any other account's, 32 wide (default on;\n"
         "                         needs --early-storage-fold and --prefetch-threads > 1). random:\n"
         "                         per block (a hash of its number). VALID line: fold_warm 0/1,\n"
         "                         us.parts fold_warm_slots\n"
@@ -626,7 +628,7 @@ void usage() {
         "                         keep the account path's DB-answered probes in flat per-block\n"
         "                         stores (one allocation per doubling) instead of the nested\n"
         "                         per-address hash containers; identical witness, BAL, diff and\n"
-        "                         root. default off; random: per block (a hash of its number).\n"
+        "                         root. default on; random: per block (a hash of its number).\n"
         "                         VALID line: rebase_acct 0/1\n"
         "  --prewarm-threads <n>  speculatively execute the block's transactions on\n"
         "                         <n> threads first, to pull its read set into\n"
@@ -691,7 +693,7 @@ void usage() {
         "                         engine idles -- expect no gain; measure before enabling\n"
         "  --respec-late-sweep <on|off|random>\n"
         "                         with the race, keep the plan's sweep going after the cap\n"
-        "                         (default off): a first capture that publishes late is predicted\n"
+        "                         (default on): a first capture that publishes late is predicted\n"
         "                         and queued as it comes, on a thread of the re-speculation's pool\n"
         "                         beside its workers, instead of the serial pass executing the\n"
         "                         transaction for having no prediction. Every capture the sweep\n"
@@ -727,20 +729,20 @@ void usage() {
         "  --map3-async <on|off|random>\n"
         "                         fill the third round's map (respec.hpp map3_) on a task of the\n"
         "                         re-speculation's pool, in the sweep's transaction order, instead\n"
-        "                         of on the engine thread (default off); the third round and the\n"
+        "                         of on the engine thread (default on); the third round and the\n"
         "                         fed hook wait for it. No effect without --respec-rounds 3 and\n"
         "                         the re-speculation. random: each block draws on/off (a hash of\n"
         "                         its number); its VALID line has map3_async 0/1\n"
         "  --fed-defer <on|off|random>\n"
         "                         apply the fed hook's twice-updated supersede on the third round's\n"
-        "                         reader, not on the serial pass's thread (default off); the map the\n"
+        "                         reader, not on the serial pass's thread (default on); the map the\n"
         "                         second round reads is still superseded on the fed thread. No effect\n"
         "                         without --respec-rounds 3 and the re-speculation. random: each\n"
         "                         block draws on/off (a hash of its number); its VALID line has\n"
         "                         fed_defer 0/1\n"
         "  --fixed-off-path <on|off|random>\n"
         "                         commit on one parked worker thread (no thread per block) and free\n"
-        "                         the witness/BAL recorders after the reply (default off). random:\n"
+        "                         the witness/BAL recorders after the reply (default on). random:\n"
         "                         each block draws on/off; its VALID line has fixed_off 0/1\n"
         "  --exec-start-cap-ms <n> release the serial execution once the speculation has run <n> ms\n"
         "                         (default 0 = no cap)\n"
@@ -748,8 +750,8 @@ void usage() {
         "  --exec-start-cap-us <n> the same cap in microseconds; 0 = release at once (the workers\n"
         "                         run beside the serial pass). Counted from the start of the\n"
         "                         speculation stage (before its setup: read us.spec_setup with it).\n"
-        "                         Unset: the ms cap, else 4 ms with the race. At most one of the\n"
-        "                         three cap flags\n"
+        "                         Default 2000 with the race (none without it); an explicit\n"
+        "                         ms cap or choices replaces it. At most one of the three cap flags\n"
         "  --exec-start-cap-us-choices <a,b,..> each block draws one of these caps (us; a hash of its\n"
         "                         number) and its VALID line has cap_us (none on a block that is\n"
         "                         not speculated). For A/B in one run\n"
@@ -759,7 +761,7 @@ void usage() {
         "                         the barrier would have released. random: each block draws; its\n"
         "                         VALID line has exec_start 0/1\n"
         "  --spec-race <on|off>   with --reuse-speculation on: release the serial pass\n"
-        "                         at the cap (--exec-start-cap-ms/-us/-us-choices, 4 ms when unset)\n"
+        "                         at the cap (--exec-start-cap-ms/-us/-us-choices, default 2000 us)\n"
         "                         and let it run beside the workers still going: it\n"
         "                         takes each capture as it is published, waits -- at\n"
         "                         most --spec-race-wait-us, and a budget for the block\n"
@@ -788,7 +790,7 @@ void usage() {
         "                         with --spec-race-reexec-max-gas > 0: where the pass\n"
         "                         would wait for a capture a worker is making, it runs\n"
         "                         the transaction itself at once; the first to finish\n"
-        "                         wins and the other's run is dropped (default off).\n"
+        "                         wins and the other's run is dropped (default on).\n"
         "                         random: each block draws on/off; VALID has srace 0/1\n"
         "  --note-after-reply <on|off|random>\n"
         "                         run a VALID block's post-execute bookkeeping -- the\n"
@@ -796,7 +798,7 @@ void usage() {
         "                         mark, the VALID line -- on a worker of its own after\n"
         "                         the reply has gone out; the reply's bytes are the\n"
         "                         same, and the VALID line is written after it (default\n"
-        "                         off). random: each block draws on/off; VALID has\n"
+        "                         on). random: each block draws on/off; VALID has\n"
         "                         note_after 0/1 and the worker's wall in us.note_after_us\n"
         "  --front-overlap <on|off>\n"
         "                         run a newPayload's per-transaction front work --\n"
@@ -814,7 +816,7 @@ void usage() {
         "                         scan an engine_newPayloadV3-V5 body in one strict\n"
         "                         pass, handing each transaction to the front pass\n"
         "                         as it is reached (with --front-overlap); any other\n"
-        "                         shape takes the parse it would without it (default off). random: each\n"
+        "                         shape takes the parse it would without it (default on). random: each\n"
         "                         newPayload request draws scan or parse (a hash of a counter); its\n"
         "                         VALID line has scan 0/1\n"
         "  --payload-sax <on|off>\n"
@@ -842,8 +844,8 @@ void usage() {
         "                         What the code read exactly (BALANCE, SELFBALANCE,\n"
         "                         a SELFDESTRUCT's recipient) is still exact. on (the\n"
         "                         default; bare --reuse-per-field = on)\n"
-        "  --shared-code-cache    one code-analysis cache for every EVM, across\n"
-        "                         blocks and threads (default: per block)\n"
+        "  --shared-code-cache [on|off]  one code-analysis cache for every EVM, across\n"
+        "                         blocks and threads (default on; off: per block)\n"
         "  --reuse-speculation <off|shadow|on>\n"
         "                         keep the speculative pass's per-transaction\n"
         "                         results; shadow validates and compares them\n"
@@ -953,7 +955,7 @@ void usage() {
         "                         `to`s and their code, access lists and EIP-7702 targets\n"
         "                         of the transactions the pool did not pre-execute, on\n"
         "                         a small pool beside execution and ahead of the workers\n"
-        "                         (default off; random per block, VALID line certain 0/1,\n"
+        "                         (default on; random per block, VALID line certain 0/1,\n"
         "                         us.parts certain_n/certain_hit/certain_us). Needs --front-overlap\n"
         "  --spec-scout <on|off|random|auto>\n"
         "                         a speculative chain with a transaction the pool did not\n"
@@ -976,7 +978,7 @@ void usage() {
         "                         HostDb::get_code advises a code value's pages in one madvise\n"
         "                         when the value crosses a page: the 4 KiB serial faults become\n"
         "                         one readahead (no copy; a value in one page, no call).\n"
-        "                         Default off; random per block, VALID line code_ra 0/1,\n"
+        "                         Default on; random per block, VALID line code_ra 0/1,\n"
         "                         us.parts code_ra_n/code_ra_pages\n"
         "  --overcap-chains <on|off|random>\n"
         "                         a sender chain whose declared gas sums over the block's\n"
@@ -992,7 +994,7 @@ void usage() {
         "                         warm-only on an idle speculative worker: pre-block state,\n"
         "                         the sender's nonce set to the transaction's, its balance\n"
         "                         raised to the max cost if short; no capture, only cache\n"
-        "                         fills read from the database. Default off; random per\n"
+        "                         fills read from the database. Default on; random per\n"
         "                         block, VALID line chain_warm 0/1, us.parts chain_warm_txs/\n"
         "                         chain_warm_reads/chain_warm_us\n"
         "  --chain-warm-min-gas <n>\n"
@@ -1041,7 +1043,7 @@ void usage() {
         "                         Built by a background scan on first use, persisted\n"
         "                         beside the store. verify cross-checks every absent\n"
         "                         in mdbx (the gate; 0 false negatives expected)\n"
-        "                         (default off)\n"
+        "                         (default on)\n"
         "  --absent-build-pressure <p>  the build scan pauses while the cgroup reclaims\n"
         "                         more than p pages/s (pgsteal or refaults); after 5 min\n"
         "                         it goes on at one chunk/s (0 = never; default 2500)\n"
@@ -1157,7 +1159,7 @@ int main(int argc, char** argv) {
     bool catchup_commit_batch_given = false;
     bool catchup_commit_mem_gb_given = false;
     unsigned prefetch_threads = node_defaults::kPrefetchThreads;
-    bool prefetch_skip_warmed = false;  // --prefetch-skip-warmed: the prefetch leaves out what the warming walked
+    bool prefetch_skip_warmed = node_defaults::kPrefetchSkipWarmed;  // --prefetch-skip-warmed: the prefetch leaves out what the warming walked
     unsigned prewarm_threads = node_defaults::kPrewarmThreads;
     unsigned warm_width = node_defaults::kWarmWidth;  // BlockPipeline::Config::warm_width stays 24
     bool warm_width_given = false;
@@ -1176,15 +1178,15 @@ int main(int argc, char** argv) {
     unsigned respec_wait_us = node_defaults::kRespecWaitUs;
     uint32_t respec_claim_grace_us = 0;  // --respec-claim-grace-us: the grace a queued second capture gets (0: never)
     bool respec_claim_grace_us_given = false;
-    bool respec_late_sweep = false;      // --respec-late-sweep: the plan's sweep kept going after the cap
+    bool respec_late_sweep = node_defaults::kRespecLateSweep;  // --respec-late-sweep: the plan's sweep kept going after the cap
     bool respec_late_sweep_given = false;
     bool respec_late_sweep_random = false;  // --respec-late-sweep random
     BlockPipeline::Config::RespecPlan respec_plan = BlockPipeline::Config::RespecPlan::kEngine;  // --respec-plan
     bool respec_plan_given = false;
-    bool map3_async = false;                // --map3-async: the third round's map filled off the engine thread
+    bool map3_async = node_defaults::kMap3Async;  // --map3-async: the third round's map filled off the engine thread
     bool map3_async_given = false;
     bool map3_async_random = false;  // --map3-async random
-    bool fed_defer = false;          // --fed-defer: the fed hook's third-round supersede runs on map3's reader
+    bool fed_defer = node_defaults::kFedDefer;  // --fed-defer: the fed hook's third-round supersede runs on map3's reader
     bool fed_defer_given = false;
     bool fed_defer_random = false;  // --fed-defer random
     std::optional<Knob> fixed_off_path;  // --fixed-off-path
@@ -1205,7 +1207,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool db_trace_faults = false;          // --db-trace-faults <on|off>
     unsigned parallel_folds = node_defaults::kParallelFolds;
     bool parallel_account_fold_given = false;
-    bool acct_fold_deletes = false;  // --acct-fold-deletes
+    bool acct_fold_deletes = node_defaults::kAcctFoldDeletes;  // --acct-fold-deletes
     bool parallel_account_fold = node_defaults::kParallelAccountFold;  // --parallel-account-fold: the node's default on (Config's is off)
     bool witness_defer = node_defaults::kWitnessDefer;          // --witness-defer: the witness built after VALID, on the commit thread
     bool witness_defer_given = false;
@@ -1214,15 +1216,16 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool early_storage_fold = node_defaults::kEarlyStorageFold;     // --early-storage-fold: storage folds start under the serial pass
     bool early_fold_given = false;
     unsigned early_fold_threads = 3;  // --early-fold-threads: the threads the early storage folds run on
-    bool fold_parts = false, fold_parts_random = false, fold_parts_given = false;  // --fold-parts
-    bool fold_warm = false, fold_warm_random = false, fold_warm_given = false;    // --fold-warm
+    bool fold_parts = node_defaults::kFoldParts, fold_parts_random = false, fold_parts_given = false;  // --fold-parts
+    bool fold_warm = node_defaults::kFoldWarm, fold_warm_random = false, fold_warm_given = false;    // --fold-warm
     bool warm_yield = false, warm_yield_random = false;                          // --warm-yield
     bool warm_reads_late = false, warm_reads_random = false;                     // --warm-reads
     size_t flat_cache_mb = 8192;
     bool flat_cache_mb_given = false;
     bool cache_write_through = false;        // --cache-write-through: rows and nodes in at VALID, not at the commit
-    bool cache_targeted_unwind = false;      // --cache-targeted-unwind: an unwind restores the keys it names
-    bool pool_fill_keep = false;             // --pool-fill-keep: a pool round's flat-cache fills survive commits that did not write them
+    bool cache_targeted_unwind = node_defaults::kCacheTargetedUnwind;  // --cache-targeted-unwind: an unwind restores the keys it names
+    bool cache_targeted_unwind_given = false;
+    bool pool_fill_keep = node_defaults::kPoolFillKeep;  // --pool-fill-keep: a pool round's flat-cache fills survive commits that did not write them
     std::string cache_policy = "clock";      // --cache-policy clock|s3fifo
     size_t cache_owner_cap_pct = 0;          // --cache-owner-cap <pct>; 0 = no cap (today)
     size_t state_cache_gb = 0;               // --state-cache-gb <n> (>= 1); unset = the per-cache flags stand
@@ -1244,7 +1247,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool front_overlap_given = false;
     bool payload_sax = false;           // --payload-sax: the newPayload body parsed in one pass (default off)
     bool payload_scan_random = false;   // --payload-scan random: each newPayload request draws scan or parse
-    bool payload_scan = false;          // --payload-scan: strict newPayload scan streaming txs to the front pass (default off)
+    bool payload_scan = node_defaults::kPayloadScan;  // --payload-scan: strict newPayload scan streaming txs to the front pass
+    bool shared_code_cache = node_defaults::kSharedCodeCache;  // --shared-code-cache
     bool reuse_per_field = node_defaults::kReusePerField;        // --reuse-per-field: compare a field only where the transaction observed it
     int engine_cpu = -1;
     unsigned pool_prewarm_threads = node_defaults::kPoolPrewarmThreads;
@@ -1274,14 +1278,14 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     std::string debug_log;  // --debug-log: where the lines info drops go; empty = drop them
     uint32_t fa_episode_us = 1500;
     bool p4_double_read = false;
-    bool p4_certain = false, p4_certain_random = false;
+    bool p4_certain = node_defaults::kP4Certain, p4_certain_random = false, p4_certain_given = false;
     auto spec_scout = BlockPipeline::Config::Scout::kOff;
     uint32_t scout_miss_budget = 0;
     bool scout_miss_budget_random = false;
-    bool code_readahead = false, code_readahead_random = false;
+    bool code_readahead = node_defaults::kCodeReadahead, code_readahead_random = false;
     bool extent_prefault_random = false;  // --extent-prefault random; the open-time mode stays in dbo.extent_prefault
     bool overcap_chains = false, overcap_chains_random = false;
-    bool chain_warm = false, chain_warm_random = false;  // --chain-warm
+    bool chain_warm = node_defaults::kChainWarm, chain_warm_random = false, chain_warm_given = false;  // --chain-warm
     uint64_t chain_warm_min_gas = 1'000'000, chain_warm_chain_gas = 8'000'000;
     bool hot_warm = false;
     double hot_warm_gib = 20.0;
@@ -1292,7 +1296,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     uint32_t hot_warm_prune_s = 0;
     bool hot_warm_prune_pageout = false;
     std::string hot_warm_persist;  // --hot-warm-persist <path>; empty = off
-    std::string absent_filter = "off";  // --absent-filter off|on|verify
+    auto absent_filter = node_defaults::kAbsentFilter;  // --absent-filter off|on|verify
     uint64_t absent_build_pressure = AbsentPacer::kPressurePerSec;  // --absent-build-pressure
     std::string warm_record;  // --warm-record <dir>; empty = off
     double warm_record_gib = 0, warm_record_halflife = 300;
@@ -1310,6 +1314,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     size_t txpool_max = 50000;
     bool verify_account_trie = false;
     uint16_t diff_port = 0;
+    bool print_effective_config = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1325,6 +1330,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             return uint_flag(flag, next(flag), lo, hi, dst);
         };
         if (a == "--db") db_path = next("--db");
+        else if (a == "--print-effective-config") print_effective_config = true;
         else if (a == "--jwt-secret") jwt_path = next("--jwt-secret");
         else if (a == "--authrpc-port") { if (!num("--authrpc-port", port, 0, 65535)) return 2; }
         else if (a == "--authrpc-addr") addr = next("--authrpc-addr");
@@ -1512,6 +1518,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (v == "on") cache_targeted_unwind = true;
             else if (v == "off") cache_targeted_unwind = false;
             else { std::fprintf(stderr, "--cache-targeted-unwind: on or off\n"); return 2; }
+            cache_targeted_unwind_given = true;
         }
         else if (a == "--cache-policy") {
             cache_policy = next("--cache-policy");
@@ -1566,6 +1573,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (!k) { std::fprintf(stderr, "--p4-certain: on, off or random\n"); return 2; }
             p4_certain = *k == Knob::On;
             p4_certain_random = *k == Knob::Random;
+            p4_certain_given = true;
         }
         else if (a == "--scout-miss-budget") {
             const std::string v = next("--scout-miss-budget");
@@ -1603,6 +1611,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (!k) { std::fprintf(stderr, "--chain-warm: on, off or random\n"); return 2; }
             chain_warm = *k == Knob::On;
             chain_warm_random = *k == Knob::Random;
+            chain_warm_given = true;
         }
         else if (a == "--chain-warm-min-gas") {
             if (!num("--chain-warm-min-gas", chain_warm_min_gas, 0, kAnyValue)) return 2;
@@ -1644,8 +1653,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             hot_warm_persist = next("--hot-warm-persist");
         }
         else if (a == "--absent-filter") {
-            absent_filter = next("--absent-filter");
-            if (absent_filter != "off" && absent_filter != "on" && absent_filter != "verify") {
+            const std::string v = next("--absent-filter");
+            using M = AbsenceFilter::Mode;
+            absent_filter = v == "on" ? M::kOn : v == "verify" ? M::kVerify : M::kOff;
+            if (v != "off" && v != "on" && v != "verify") {
                 std::fprintf(stderr, "--absent-filter: off, on or verify\n");
                 return 2;
             }
@@ -1908,7 +1919,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (!num("--engine-cpu", n, 0, kMaxCpu)) return 2;
             engine_cpu = static_cast<int>(n);
         }
-        else if (a == "--shared-code-cache") silkworm::set_shared_code_cache(true);
+        else if (a == "--shared-code-cache") {
+            // Bare = on (the old switch); an on|off value rides when given.
+            shared_code_cache = true;
+            if (i + 1 < argc && (std::string_view{argv[i + 1]} == "on" || std::string_view{argv[i + 1]} == "off"))
+                shared_code_cache = std::string_view{argv[++i]} == "on";
+        }
         else if (a == "--reuse-speculation") {
             reuse_given = true;
             const std::string v = next("--reuse-speculation");
@@ -2134,7 +2150,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (warm_width_given && prewarm_threads <= 1) {
         warn("--warm-width has no effect without a speculative pass (--prewarm-threads above 1)");
     }
-    if ((chain_warm || chain_warm_random) && prewarm_threads <= 1) {
+    if (chain_warm_given && (chain_warm || chain_warm_random) && prewarm_threads <= 1) {
         warn("--chain-warm has no effect without a speculative pass (--prewarm-threads above 1)");
     }
     if ((warm_yield || warm_yield_random) && prewarm_threads <= 1) {
@@ -2186,7 +2202,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                              "the write-through rides\n");
         return 2;
     }
-    if (cache_targeted_unwind && flat_cache_mb == 0 && node_cache_mb == 0) {
+    if (cache_targeted_unwind_given && cache_targeted_unwind && flat_cache_mb == 0 && node_cache_mb == 0) {
         warn("--cache-targeted-unwind has no effect without --node-cache-mb or --flat-cache-mb, "
              "the caches it spares");
     }
@@ -2233,7 +2249,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (fed_defer_given && respec_rounds < 3) {
         warn("--fed-defer has no effect without --respec-rounds 3: the supersede it defers is the third round's");
     }
-    if (respec_active && (respec_late_sweep || respec_late_sweep_random) && !spec_race) {
+    if (respec_late_sweep_given && respec_active && (respec_late_sweep || respec_late_sweep_random) && !spec_race) {
         warn("--respec-late-sweep has no effect without --spec-race: the plan waits for every speculative "
              "worker, so every capture it can have is published, and a sweep kept going would find nothing "
              "to revisit");
@@ -2320,7 +2336,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (fold_warm_given && (fold_warm || fold_warm_random) && !early_storage_fold) {
         warn("--fold-warm has no effect without --early-storage-fold");
     }
-    if ((fold_warm || fold_warm_random) && prefetch_threads <= 1) {
+    if (fold_warm_given && (fold_warm || fold_warm_random) && prefetch_threads <= 1) {
         warn("--fold-warm has no effect with the prefetch off (--prefetch-threads <= 1)");
     }
     if (spec_scout == BlockPipeline::Config::Scout::kAuto && !log_detail) {
@@ -2330,7 +2346,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (spec_scout == BlockPipeline::Config::Scout::kOff && (scout_miss_budget != 0 || scout_miss_budget_random)) {
         warn("--scout-miss-budget has no effect without --spec-scout");
     }
-    if ((p4_certain || p4_certain_random) && !front_overlap) {
+    if (p4_certain_given && (p4_certain || p4_certain_random) && !front_overlap) {
         warn("--p4-certain has no effect without --front-overlap");
     }
     if (catchup_commit_batch == 0) {
@@ -2388,6 +2404,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
              "every block (--catchup-commit-batch is 1): nothing pends, so the bound never fires");
     }
     parallel_folds_setting().store(parallel_folds);
+    silkworm::set_shared_code_cache(shared_code_cache);
     if (sync_commit && txpool_on) {
         warn("--sync-commit also runs the txpool's sweep (its nonce re-checks read the database) "
              "on the engine thread before VALID; --no-txpool measures the commit alone");
@@ -2438,6 +2455,222 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
     }
 
+    BlockPipeline::Config pc{};
+    pc.emit_witness = emit_witness;
+    pc.keep_witness = keep_witness;
+    pc.mismatch_dir = std::filesystem::path{db_path}.parent_path() / "root-mismatch";
+    pc.witness_dir = witness_dir.empty() ? std::filesystem::path{db_path}.parent_path() / "witnesses"
+                                         : std::filesystem::path{witness_dir};
+    pc.prefetch_threads = prefetch_threads;
+    pc.prewarm_threads = prewarm_threads;
+    pc.prefetch_skip_warmed = prefetch_skip_warmed;
+    pc.warm_width = warm_width;
+    pc.crit_read_gate = crit_read_gate;
+    pc.slice_mode = slice_mode;
+    pc.slice_on_us = slice_on_us;
+    pc.slice_off_us = slice_off_us;
+    pc.slice_read_budget_ms = slice_read_budget_ms;
+    pc.slice_min_width = slice_min_width;
+    pc.slice_idle_exit_ms = slice_idle_exit_ms;
+    pc.slice_scout_budget = slice_scout_budget;
+    pc.respec = respec;
+    pc.respec_threads = respec_threads;
+    pc.respec_rounds = static_cast<uint8_t>(respec_rounds);
+    pc.respec_wait_limit_us = respec_wait_us;
+    pc.respec_wait_budget_us = 6 * respec_wait_us;
+    pc.respec_claim_grace_us = respec_claim_grace_us;
+    pc.respec_late_sweep = respec_late_sweep;
+    pc.respec_late_sweep_random = respec_late_sweep_random;
+    pc.respec_plan = respec_plan;
+    const auto knob_or = [](std::optional<Knob> k, bool dflt) { return k.value_or(dflt ? Knob::On : Knob::Off); };
+    pc.note_after_reply = knob_or(note_after_reply, node_defaults::kNoteAfterReply) == Knob::On;
+    pc.note_after_reply_random = note_after_reply == Knob::Random;
+    pc.rebase_acct = knob_or(rebase_acct, node_defaults::kRebaseAcct) == Knob::On;
+    pc.rebase_acct_random = rebase_acct == Knob::Random;
+    pc.map3_async = map3_async;
+    pc.map3_async_random = map3_async_random;
+    pc.fed_defer = fed_defer;
+    pc.fed_defer_random = fed_defer_random;
+    pc.fixed_off_path = knob_or(fixed_off_path, node_defaults::kFixedOffPath) == Knob::On;
+    pc.fixed_off_path_random = fixed_off_path == Knob::Random;
+    pc.spec_race_serial = knob_or(spec_race_serial, node_defaults::kSpecRaceSerial) == Knob::On;
+    pc.spec_race_serial_random = spec_race_serial == Knob::Random;
+    pc.respec_job_gas_used = respec_job_gas_used;
+    pc.respec_job_gas_random = respec_job_gas_random;
+    pc.shared_node_cache_bytes = node_cache_mb << 20;
+    pc.record_bal = record_bal;
+    pc.flat_cache_bytes = flat_cache_mb << 20;
+    pc.cache_write_through = cache_write_through;
+    pc.pool_fill_keep = pool_fill_keep;
+    pc.cache_targeted_unwind = cache_targeted_unwind;
+    pc.cache_policy = cache_policy == "s3fifo" ? zilkworm::host::CachePolicy::kS3Fifo
+                                          : zilkworm::host::CachePolicy::kClock;
+    pc.cache_owner_cap_pct = cache_owner_cap_pct;
+    pc.exec_start_cap_ms = exec_start_cap_ms;
+    if (exec_start_cap_us_given) pc.exec_start_cap_us = exec_start_cap_us;
+    else if (spec_race && exec_start_cap_ms == 0 && exec_start_cap_us_choices.empty())
+        pc.exec_start_cap_us = node_defaults::kExecStartCapUs;  // the race's cap; an explicit ms/choices cap wins
+    pc.exec_start_cap_us_choices = exec_start_cap_us_choices;
+    pc.exec_start = exec_start;
+    pc.reuse_mode = reuse_mode;
+    pc.spec_race = spec_race;
+    pc.spec_race_wait_us = spec_race_wait_us;
+    pc.spec_race_budget_us = 3 * spec_race_wait_us;  // thrice the limit, as the defaults are
+    pc.spec_race_reexec_max_gas = spec_race ? spec_race_reexec_max_gas : 0;
+    pc.front_overlap = front_overlap;
+    pc.reuse_per_field = reuse_per_field;
+    pc.engine_cpu = engine_cpu;
+    pc.pool_prewarm_threads = pool_prewarm_threads;
+    pc.pool_prewarm_budget = pool_prewarm_budget;
+    pc.pool_warm_dump = pool_warm_dump;
+    pc.pool_warm_rank_first = pool_warm_rank_first;
+    pc.pool_warm_sender_cap = pool_warm_sender_cap;
+    pc.pool_warm_gas_mult = pool_warm_gas_mult;
+    pc.pool_warm_max_age = pool_warm_max_age;
+    pc.mem_pressure_adapt = mem_pressure_adapt;
+    pc.async_commit = !sync_commit;
+    pc.coalesce_meter = coalesce_meter;
+    pc.sender_batch_hash = sender_batch_hash;
+    pc.reap_teardown = !no_reaper;
+    pc.serial_meter = serial_meter;
+    pc.log_detail = log_detail;
+    pc.fa_episode_us = fa_episode_us;
+    pc.p4_double_read = p4_double_read;
+    pc.p4_certain = p4_certain;
+    pc.p4_certain_random = p4_certain_random;
+    pc.spec_scout = spec_scout;
+    pc.spec_scout_miss_budget = scout_miss_budget;
+    pc.spec_scout_miss_budget_random = scout_miss_budget_random;
+    pc.code_readahead = code_readahead;
+    pc.code_readahead_random = code_readahead_random;
+    pc.overcap_chains = overcap_chains;
+    pc.overcap_chains_random = overcap_chains_random;
+    pc.extent_prefault = dbo.extent_prefault;
+    pc.extent_prefault_random = extent_prefault_random;
+    pc.chain_warm = chain_warm;
+    pc.chain_warm_random = chain_warm_random;
+    pc.chain_warm_min_gas = chain_warm_min_gas;
+    pc.chain_warm_chain_gas = chain_warm_chain_gas;
+    pc.warm_reads_late = warm_reads_late;
+    pc.warm_reads_random = warm_reads_random;
+    pc.hot_warm = hot_warm;
+    pc.hot_warm_bytes = static_cast<uint64_t>(hot_warm_gib * static_cast<double>(1ull << 30));
+    pc.hot_warm_top_frac = hot_warm_top_frac;
+    pc.hot_warm_halflife_s = hot_warm_halflife_s;
+    pc.hot_warm_rewarm_s = hot_warm_rewarm_s;
+    pc.hot_warm_report_s = hot_warm_report_s;
+    pc.hot_warm_prune_s = hot_warm_prune_s;
+    pc.hot_warm_prune_pageout = hot_warm_prune_pageout;
+    pc.hot_warm_persist = hot_warm_persist;
+    pc.absent_filter = absent_filter;
+    pc.absent_build_pressure = absent_build_pressure;
+    pc.warm_record = warm_record;
+    pc.warm_record_bytes = static_cast<uint64_t>(warm_record_gib * static_cast<double>(1ull << 30));
+    pc.warm_record_threads = warm_record_threads;
+    pc.warm_record_halflife = warm_record_halflife;
+    pc.warm_record_snapshot_s = warm_record_snapshot_s;
+    pc.warm_record_ahead_max = warm_record_ahead_max;
+    pc.warm_refill = warm_refill;
+    pc.warm_refill_threads = warm_refill_threads;
+    pc.warm_refill_slot_window = warm_refill_slot_window;
+    pc.warm_refill_paths = warm_refill_paths ? kWarmRefillPaths : 0;
+    pc.fill_warm = fill_warm;
+    pc.fill_warm_free_bytes = static_cast<uint64_t>(fill_warm_free_gib * static_cast<double>(1ull << 30));
+    pc.fill_warm_mibps = fill_warm_mibps;
+    pc.fill_warm_psi = fill_warm_psi;
+    pc.fill_warm_max_bytes = static_cast<uint64_t>(fill_warm_max_gib * static_cast<double>(1ull << 30));
+    pc.parallel_account_fold = parallel_account_fold;
+    pc.acct_fold_deletes = acct_fold_deletes;
+    pc.witness_defer = witness_defer;
+    pc.root_writes_only = root_writes_only;
+    pc.early_storage_fold = early_storage_fold;
+    pc.early_fold_threads = early_fold_threads;
+    pc.fold_parts = fold_parts;
+    pc.fold_parts_random = fold_parts_random;
+    pc.fold_warm = fold_warm;
+    pc.fold_warm_random = fold_warm_random;
+    pc.warm_yield = warm_yield;
+    pc.warm_yield_random = warm_yield_random;
+    pc.catchup_commit_batch = catchup_commit_batch;
+    // The auto shape is the node's own choice: the bare line's default, an
+    // 'auto' on the batch flag, or 'auto' on the mem-gb flag alone (which
+    // turns batching on at the auto cap). An explicit number keeps the flag's
+    // own shape -- batches of N in the background, the flush overlapping the
+    // next blocks -- and holds no block-cap promise at the block starts.
+    pc.catchup_commit_batch_auto = cc.batch_auto;  // resolve_catchup_commit's shape, pinned by [automem]
+    pc.catchup_commit_mem_bytes = catchup_commit_mem_gb << 30;
+    pc.catchup_commit_mem_auto = catchup_commit_mem_auto;
+    if (print_effective_config) {  // the resolved feature settings, for diffing two command lines; exits before any open
+        const auto pr = [](const char* k, auto v) { std::printf("%s=%llu\n", k, static_cast<unsigned long long>(v)); };
+        const auto u = [](auto e) { return static_cast<uint64_t>(e); };
+        pr("absent_filter", u(pc.absent_filter));
+        pr("acct_fold_deletes", pc.acct_fold_deletes);
+        pr("async_commit", pc.async_commit);
+        pr("cache_targeted_unwind", pc.cache_targeted_unwind);
+        pr("catchup_commit_batch", pc.catchup_commit_batch);
+        pr("catchup_commit_batch_auto", pc.catchup_commit_batch_auto);
+        pr("catchup_commit_mem_auto", pc.catchup_commit_mem_auto);
+        pr("catchup_commit_mem_bytes", pc.catchup_commit_mem_bytes);
+        pr("chain_warm", pc.chain_warm + 2 * pc.chain_warm_random);
+        pr("coalesce_meter", pc.coalesce_meter);
+        pr("code_readahead", pc.code_readahead + 2 * pc.code_readahead_random);
+        pr("early_storage_fold", pc.early_storage_fold);
+        pr("emit_witness", pc.emit_witness);
+        pr("exec_start", u(pc.exec_start));
+        pr("exec_start_cap_ms", pc.exec_start_cap_ms);
+        pr("exec_start_cap_us", pc.exec_start_cap_us ? 1 + uint64_t{*pc.exec_start_cap_us} : 0);  // 0 = unset
+        pr("exec_start_cap_us_choices", pc.exec_start_cap_us_choices.size());
+        pr("extent_prefault", u(pc.extent_prefault) + 8 * u(pc.extent_prefault_random));
+        pr("fed_defer", pc.fed_defer + 2 * pc.fed_defer_random);
+        pr("fixed_off_path", pc.fixed_off_path + 2 * pc.fixed_off_path_random);
+        pr("flat_cache_bytes", pc.flat_cache_bytes);
+        pr("fold_parts", pc.fold_parts + 2 * pc.fold_parts_random);
+        pr("fold_warm", pc.fold_warm + 2 * pc.fold_warm_random);
+        pr("front_overlap", pc.front_overlap);
+        pr("hot_warm", pc.hot_warm);
+        pr("map3_async", pc.map3_async + 2 * pc.map3_async_random);
+        pr("mdbx_lifo", mdbx_lifo);
+        pr("mdbx_sync_every", mdbx_sync_every);
+        pr("note_after_reply", pc.note_after_reply + 2 * pc.note_after_reply_random);
+        pr("overcap_chains", pc.overcap_chains + 2 * pc.overcap_chains_random);
+        pr("p4_certain", pc.p4_certain + 2 * pc.p4_certain_random);
+        pr("parallel_account_fold", pc.parallel_account_fold);
+        pr("parallel_folds", parallel_folds);
+        pr("payload_sax", payload_sax);
+        pr("payload_scan", payload_scan + 2 * payload_scan_random);
+        pr("pool_fill_keep", pc.pool_fill_keep);
+        pr("pool_prewarm_threads", pc.pool_prewarm_threads);
+        pr("pool_warm_dump", pc.pool_warm_dump);
+        pr("pool_warm_max_age", pc.pool_warm_max_age);
+        pr("prefetch_skip_warmed", pc.prefetch_skip_warmed);
+        pr("prefetch_threads", pc.prefetch_threads);
+        pr("prewarm_threads", pc.prewarm_threads);
+        pr("rebase_acct", pc.rebase_acct + 2 * pc.rebase_acct_random);
+        pr("respec", pc.respec);
+        pr("respec_job_gas_used", pc.respec_job_gas_used + 2 * pc.respec_job_gas_random);
+        pr("respec_late_sweep", pc.respec_late_sweep + 2 * pc.respec_late_sweep_random);
+        pr("respec_plan", u(pc.respec_plan));
+        pr("respec_rounds", pc.respec_rounds);
+        pr("respec_threads", pc.respec_threads);
+        pr("respec_wait_limit_us", pc.respec_wait_limit_us);
+        pr("reuse_mode", pc.reuse_mode);
+        pr("reuse_per_field", pc.reuse_per_field);
+        pr("root_writes_only", pc.root_writes_only);
+        pr("shared_code_cache", shared_code_cache);
+        pr("shared_node_cache_bytes", pc.shared_node_cache_bytes);
+        pr("spec_race", pc.spec_race);
+        pr("spec_race_reexec_max_gas", pc.spec_race_reexec_max_gas);
+        pr("spec_race_serial", pc.spec_race_serial + 2 * pc.spec_race_serial_random);
+        pr("spec_scout", u(pc.spec_scout));
+        pr("spec_scout_miss_budget", pc.spec_scout_miss_budget);
+        pr("warm_reads", pc.warm_reads_late + 2 * pc.warm_reads_random);
+        pr("warm_width", pc.warm_width);
+        pr("warm_yield", pc.warm_yield + 2 * pc.warm_yield_random);
+        pr("witness_defer", pc.witness_defer);
+        pr("write_hash_nodes", dbo.write_hash_nodes);
+        std::printf("warm_record=%s\n", pc.warm_record.c_str());
+        return 0;
+    }
     auto secret = jwt_secret_from_file(jwt_path);
     if (!secret) {
         std::fprintf(stderr, "cannot read a 32-byte hex secret from %s\n", jwt_path.c_str());
@@ -2492,151 +2725,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         return 1;
     }
 
-    BlockPipeline::Config pc{};
     pc.chain = *cfg;
-    pc.emit_witness = emit_witness;
-    pc.keep_witness = keep_witness;
-    pc.mismatch_dir = std::filesystem::path{db_path}.parent_path() / "root-mismatch";
-    pc.witness_dir = witness_dir.empty() ? std::filesystem::path{db_path}.parent_path() / "witnesses"
-                                         : std::filesystem::path{witness_dir};
-    pc.prefetch_threads = prefetch_threads;
-    pc.prewarm_threads = prewarm_threads;
-    pc.prefetch_skip_warmed = prefetch_skip_warmed;
-    pc.warm_width = warm_width;
-    pc.crit_read_gate = crit_read_gate;
-    pc.slice_mode = slice_mode;
-    pc.slice_on_us = slice_on_us;
-    pc.slice_off_us = slice_off_us;
-    pc.slice_read_budget_ms = slice_read_budget_ms;
-    pc.slice_min_width = slice_min_width;
-    pc.slice_idle_exit_ms = slice_idle_exit_ms;
-    pc.slice_scout_budget = slice_scout_budget;
-    pc.respec = respec;
-    pc.respec_threads = respec_threads;
-    pc.respec_rounds = static_cast<uint8_t>(respec_rounds);
-    pc.respec_wait_limit_us = respec_wait_us;
-    pc.respec_wait_budget_us = 6 * respec_wait_us;
-    pc.respec_claim_grace_us = respec_claim_grace_us;
-    pc.respec_late_sweep = respec_late_sweep;
-    pc.respec_late_sweep_random = respec_late_sweep_random;
-    pc.respec_plan = respec_plan;
-    pc.note_after_reply = note_after_reply == Knob::On;
-    pc.note_after_reply_random = note_after_reply == Knob::Random;
-    pc.rebase_acct = rebase_acct == Knob::On;
-    pc.rebase_acct_random = rebase_acct == Knob::Random;
-    pc.map3_async = map3_async;
-    pc.map3_async_random = map3_async_random;
-    pc.fed_defer = fed_defer;
-    pc.fed_defer_random = fed_defer_random;
-    pc.fixed_off_path = fixed_off_path == Knob::On;
-    pc.fixed_off_path_random = fixed_off_path == Knob::Random;
-    pc.spec_race_serial = spec_race_serial == Knob::On;
-    pc.spec_race_serial_random = spec_race_serial == Knob::Random;
-    pc.respec_job_gas_used = respec_job_gas_used;
-    pc.respec_job_gas_random = respec_job_gas_random;
-    pc.shared_node_cache_bytes = node_cache_mb << 20;
-    pc.record_bal = record_bal;
-    pc.flat_cache_bytes = flat_cache_mb << 20;
-    pc.cache_write_through = cache_write_through;
-    pc.pool_fill_keep = pool_fill_keep;
-    pc.cache_targeted_unwind = cache_targeted_unwind;
-    pc.cache_policy = cache_policy == "s3fifo" ? zilkworm::host::CachePolicy::kS3Fifo
-                                          : zilkworm::host::CachePolicy::kClock;
-    pc.cache_owner_cap_pct = cache_owner_cap_pct;
-    pc.exec_start_cap_ms = exec_start_cap_ms;
-    if (exec_start_cap_us_given) pc.exec_start_cap_us = exec_start_cap_us;
-    pc.exec_start_cap_us_choices = exec_start_cap_us_choices;
-    pc.exec_start = exec_start;
-    pc.reuse_mode = reuse_mode;
-    pc.spec_race = spec_race;
-    pc.spec_race_wait_us = spec_race_wait_us;
-    pc.spec_race_budget_us = 3 * spec_race_wait_us;  // thrice the limit, as the defaults are
-    pc.spec_race_reexec_max_gas = spec_race ? spec_race_reexec_max_gas : 0;
-    pc.front_overlap = front_overlap;
-    pc.reuse_per_field = reuse_per_field;
-    pc.engine_cpu = engine_cpu;
-    pc.pool_prewarm_threads = pool_prewarm_threads;
-    pc.pool_prewarm_budget = pool_prewarm_budget;
-    pc.pool_warm_dump = pool_warm_dump;
-    pc.pool_warm_rank_first = pool_warm_rank_first;
-    pc.pool_warm_sender_cap = pool_warm_sender_cap;
-    pc.pool_warm_gas_mult = pool_warm_gas_mult;
-    pc.pool_warm_max_age = pool_warm_max_age;
-    pc.mem_pressure_adapt = mem_pressure_adapt;
-    pc.async_commit = !sync_commit;
-    pc.coalesce_meter = coalesce_meter;
-    pc.sender_batch_hash = sender_batch_hash;
-    pc.reap_teardown = !no_reaper;
-    pc.serial_meter = serial_meter;
-    pc.log_detail = log_detail;
-    pc.fa_episode_us = fa_episode_us;
-    pc.p4_double_read = p4_double_read;
-    pc.p4_certain = p4_certain;
-    pc.p4_certain_random = p4_certain_random;
-    pc.spec_scout = spec_scout;
-    pc.spec_scout_miss_budget = scout_miss_budget;
-    pc.spec_scout_miss_budget_random = scout_miss_budget_random;
-    pc.code_readahead = code_readahead;
-    pc.code_readahead_random = code_readahead_random;
-    pc.overcap_chains = overcap_chains;
-    pc.overcap_chains_random = overcap_chains_random;
-    pc.extent_prefault = dbo.extent_prefault;
-    pc.extent_prefault_random = extent_prefault_random;
-    pc.chain_warm = chain_warm;
-    pc.chain_warm_random = chain_warm_random;
-    pc.chain_warm_min_gas = chain_warm_min_gas;
-    pc.chain_warm_chain_gas = chain_warm_chain_gas;
-    pc.warm_reads_late = warm_reads_late;
-    pc.warm_reads_random = warm_reads_random;
-    pc.hot_warm = hot_warm;
-    pc.hot_warm_bytes = static_cast<uint64_t>(hot_warm_gib * static_cast<double>(1ull << 30));
-    pc.hot_warm_top_frac = hot_warm_top_frac;
-    pc.hot_warm_halflife_s = hot_warm_halflife_s;
-    pc.hot_warm_rewarm_s = hot_warm_rewarm_s;
-    pc.hot_warm_report_s = hot_warm_report_s;
-    pc.hot_warm_prune_s = hot_warm_prune_s;
-    pc.hot_warm_prune_pageout = hot_warm_prune_pageout;
-    pc.hot_warm_persist = hot_warm_persist;
-    pc.absent_filter = absent_filter == "on"       ? AbsenceFilter::Mode::kOn
-                       : absent_filter == "verify" ? AbsenceFilter::Mode::kVerify
-                                                   : AbsenceFilter::Mode::kOff;
-    pc.absent_build_pressure = absent_build_pressure;
-    pc.warm_record = warm_record;
-    pc.warm_record_bytes = static_cast<uint64_t>(warm_record_gib * static_cast<double>(1ull << 30));
-    pc.warm_record_threads = warm_record_threads;
-    pc.warm_record_halflife = warm_record_halflife;
-    pc.warm_record_snapshot_s = warm_record_snapshot_s;
-    pc.warm_record_ahead_max = warm_record_ahead_max;
-    pc.warm_refill = warm_refill;
-    pc.warm_refill_threads = warm_refill_threads;
-    pc.warm_refill_slot_window = warm_refill_slot_window;
-    pc.warm_refill_paths = warm_refill_paths ? kWarmRefillPaths : 0;
-    pc.fill_warm = fill_warm;
-    pc.fill_warm_free_bytes = static_cast<uint64_t>(fill_warm_free_gib * static_cast<double>(1ull << 30));
-    pc.fill_warm_mibps = fill_warm_mibps;
-    pc.fill_warm_psi = fill_warm_psi;
-    pc.fill_warm_max_bytes = static_cast<uint64_t>(fill_warm_max_gib * static_cast<double>(1ull << 30));
-    pc.parallel_account_fold = parallel_account_fold;
-    pc.acct_fold_deletes = acct_fold_deletes;
-    pc.witness_defer = witness_defer;
-    pc.root_writes_only = root_writes_only;
-    pc.early_storage_fold = early_storage_fold;
-    pc.early_fold_threads = early_fold_threads;
-    pc.fold_parts = fold_parts;
-    pc.fold_parts_random = fold_parts_random;
-    pc.fold_warm = fold_warm;
-    pc.fold_warm_random = fold_warm_random;
-    pc.warm_yield = warm_yield;
-    pc.warm_yield_random = warm_yield_random;
-    pc.catchup_commit_batch = catchup_commit_batch;
-    // The auto shape is the node's own choice: the bare line's default, an
-    // 'auto' on the batch flag, or 'auto' on the mem-gb flag alone (which
-    // turns batching on at the auto cap). An explicit number keeps the flag's
-    // own shape -- batches of N in the background, the flush overlapping the
-    // next blocks -- and holds no block-cap promise at the block starts.
-    pc.catchup_commit_batch_auto = cc.batch_auto;  // resolve_catchup_commit's shape, pinned by [automem]
-    pc.catchup_commit_mem_bytes = catchup_commit_mem_gb << 30;
-    pc.catchup_commit_mem_auto = catchup_commit_mem_auto;
     // Armed before the pipeline exists so no block runs untraced.
     if (!db_trace_dir.empty()) {
         uint8_t db_schema = 0, db_extent_k = 0;
@@ -2800,7 +2889,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     engine.set_witness_store(pipe->witness_store());
     engine.set_payload_sax(payload_sax);  // --payload-sax (default off)
     engine.set_payload_scan_random(payload_scan_random);
-    engine.set_payload_scan(payload_scan);  // --payload-scan (default off)
+    engine.set_payload_scan(payload_scan);  // --payload-scan
 
     ServerConfig sc{};
     sc.host = addr;

@@ -57,6 +57,7 @@
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/core/types/evmc_bytes32.hpp>
 #include <zilk_core/core/types_zz/account.hpp>
+#include <zilk_core/core/execution/processor.hpp>
 #include <zilk_core/dev/state_transition.hpp>
 #include <zilk_core/node/block_pipeline.hpp>
 #include <zilk_core/node/engine_api.hpp>
@@ -412,7 +413,7 @@ struct EngineOptions {
     BlockPipeline::Config::Bal record_bal{BlockPipeline::Config::Bal::kAuto};
     bool reuse_deltas{false};
     bool payload_sax{false};  // --payload-sax: the request body parsed in one pass
-    bool payload_scan{false};  // --payload-scan: the strict newPayload scan
+    bool payload_scan{false};  // --payload-scan: the strict newPayload scan (node default unless --legacy-config)
     std::optional<uint8_t> reuse_mode;
     std::optional<bool> spec_race, front_overlap, root_writes_only, early_storage_fold, parallel_account_fold,
         witness_defer, reuse_per_field, acct_fold_deletes;
@@ -709,6 +710,7 @@ EngineOptions parse_flags(int argc, char** argv, int& first_file) {
     EngineOptions o{};
     for (int i = first_file; i < argc; ++i)  // anywhere: a flag's value is not a file either way
         if (std::string_view{argv[i]} == "--legacy-config") o.legacy = true;
+    o.payload_scan = !o.legacy && zilkworm::host::node_defaults::kPayloadScan;
     const auto val = [&](std::string_view flag) -> std::string {
         if (first_file + 1 >= argc) {
             std::cerr << flag << ": needs a value\n";
@@ -763,6 +765,7 @@ int main(int argc, char** argv) {
     }
 
     zilkworm::host::parallel_folds_setting().store(parallel_folds_of(opts));
+    if (!opts.legacy) silkworm::set_shared_code_cache(zilkworm::host::node_defaults::kSharedCodeCache);
     size_t passed = 0, failed = 0, skipped = 0, files = 0;
     for (int i = first_file; i < argc; ++i) {
         const fs::path p{argv[i]};

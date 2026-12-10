@@ -33,6 +33,27 @@ inline constexpr unsigned kPrefetchThreads = 32;
 inline constexpr unsigned kPrewarmThreads = 64;
 inline constexpr unsigned kWarmWidth = 32;
 inline constexpr unsigned kPoolPrewarmThreads = 16;
+// Node A's feature switches (test1 2G config + fable1210c), result-identical by their reviews.
+inline constexpr bool kAcctFoldDeletes = true;
+inline constexpr bool kFoldParts = true;
+inline constexpr bool kFoldWarm = true;
+inline constexpr bool kRespecLateSweep = true;
+inline constexpr bool kMap3Async = true;
+inline constexpr bool kFedDefer = true;
+inline constexpr bool kFixedOffPath = true;
+inline constexpr bool kSpecRaceSerial = true;
+inline constexpr bool kNoteAfterReply = true;
+inline constexpr bool kRebaseAcct = true;
+inline constexpr bool kP4Certain = true;
+inline constexpr bool kCodeReadahead = true;
+inline constexpr bool kChainWarm = true;
+inline constexpr bool kPrefetchSkipWarmed = true;
+inline constexpr bool kPoolFillKeep = true;
+inline constexpr bool kCacheTargetedUnwind = true;
+inline constexpr uint32_t kExecStartCapUs = 2000;  // the race's cap when no cap is set (demote fills it)
+inline constexpr AbsenceFilter::Mode kAbsentFilter = AbsenceFilter::Mode::kOn;
+inline constexpr bool kPayloadScan = true;      // EngineApi::set_payload_scan, not Config
+inline constexpr bool kSharedCodeCache = true;  // process-wide: silkworm::set_shared_code_cache
 
 //! The pipeline fields of those defaults; the caller also stores kParallelFolds in parallel_folds_setting().
 inline void apply(BlockPipeline::Config& pc) noexcept {
@@ -54,6 +75,23 @@ inline void apply(BlockPipeline::Config& pc) noexcept {
     pc.prewarm_threads = kPrewarmThreads;
     pc.warm_width = kWarmWidth;
     pc.pool_prewarm_threads = kPoolPrewarmThreads;
+    pc.acct_fold_deletes = kAcctFoldDeletes;
+    pc.fold_parts = kFoldParts;
+    pc.fold_warm = kFoldWarm;
+    pc.respec_late_sweep = kRespecLateSweep;
+    pc.map3_async = kMap3Async;
+    pc.fed_defer = kFedDefer;
+    pc.fixed_off_path = kFixedOffPath;
+    pc.spec_race_serial = kSpecRaceSerial;
+    pc.note_after_reply = kNoteAfterReply;
+    pc.rebase_acct = kRebaseAcct;
+    pc.p4_certain = kP4Certain;
+    pc.code_readahead = kCodeReadahead;
+    pc.chain_warm = kChainWarm;
+    pc.prefetch_skip_warmed = kPrefetchSkipWarmed;
+    pc.pool_fill_keep = kPoolFillKeep;
+    pc.cache_targeted_unwind = kCacheTargetedUnwind;
+    pc.absent_filter = kAbsentFilter;
 }
 
 //! z6m_node's quiet demotions of a default that cannot run, for a Config filled by apply() and then edited (the runner's flags).
@@ -61,6 +99,8 @@ inline void demote(BlockPipeline::Config& pc, unsigned parallel_folds) noexcept 
     if (pc.reuse_mode != 0 && pc.prewarm_threads <= 1) pc.reuse_mode = 0;
     if (pc.spec_race && pc.reuse_mode != 2) pc.spec_race = false;
     if (!pc.spec_race) pc.spec_race_reexec_max_gas = 0;
+    if (pc.spec_race && !pc.exec_start_cap_us && pc.exec_start_cap_ms == 0 && pc.exec_start_cap_us_choices.empty())
+        pc.exec_start_cap_us = kExecStartCapUs;
     if (pc.root_writes_only && !pc.witness_defer && pc.emit_witness) pc.root_writes_only = false;
     if (pc.parallel_account_fold && parallel_folds == 0) pc.parallel_account_fold = false;
     const bool rwo_live = pc.witness_defer && pc.emit_witness;

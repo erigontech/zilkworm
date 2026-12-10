@@ -1219,6 +1219,33 @@ TEST_CASE("node_defaults::apply sets the node's speed features on a bare Config"
     CHECK(pc.pool_prewarm_threads == 16);
     CHECK(pc.warm_width == 32);
     CHECK(node_defaults::kParallelFolds == 8);
+    // Node A's switches (test1-run/records/2G-config.cmd + 2G-fable1210c.rest).
+    CHECK(pc.acct_fold_deletes);
+    CHECK(pc.fold_parts);
+    CHECK(pc.fold_warm);
+    CHECK(pc.respec_late_sweep);
+    CHECK(pc.map3_async);
+    CHECK(pc.fed_defer);
+    CHECK(pc.fixed_off_path);
+    CHECK(pc.spec_race_serial);
+    CHECK(pc.note_after_reply);
+    CHECK(pc.rebase_acct);
+    CHECK(pc.p4_certain);
+    CHECK(pc.code_readahead);
+    CHECK(pc.chain_warm);
+    CHECK(pc.prefetch_skip_warmed);
+    CHECK(pc.pool_fill_keep);
+    CHECK(pc.cache_targeted_unwind);
+    CHECK_FALSE(pc.coalesce_meter);  // meters stay explicit
+    CHECK(pc.pool_warm_dump == 0);
+    CHECK(pc.pool_warm_max_age == 0);
+    CHECK(pc.spec_scout_miss_budget == 0);
+    CHECK_FALSE(pc.exec_start_cap_us.has_value());  // demote fills the race's cap
+    CHECK(pc.absent_filter == AbsenceFilter::Mode::kOn);
+    CHECK(node_defaults::kPayloadScan);
+    CHECK(node_defaults::kSharedCodeCache);
+    CHECK_FALSE(pc.respec_late_sweep_random);
+    CHECK_FALSE(pc.fold_parts_random);
 }
 
 TEST_CASE("node_defaults::demote drops what the node's own checks would", "[node][defaults]") {
@@ -1256,6 +1283,39 @@ TEST_CASE("node_defaults::demote drops what the node's own checks would", "[node
         node_defaults::demote(pc, 8);
         CHECK(pc.reuse_mode == 0);
         CHECK_FALSE(pc.spec_race);
+    }
+}
+
+TEST_CASE("node_defaults::demote fills the race's cap only where no cap is set", "[node][defaults]") {
+    BlockPipeline::Config pc{};
+    node_defaults::apply(pc);
+    SECTION("race on, no cap: 2000") {
+        node_defaults::demote(pc, 8);
+        CHECK(pc.exec_start_cap_us == 2000u);
+    }
+    SECTION("race off: unset") {
+        pc.spec_race = false;
+        node_defaults::demote(pc, 8);
+        CHECK_FALSE(pc.exec_start_cap_us.has_value());
+    }
+    SECTION("an explicit cap stays, race or not") {
+        pc.spec_race = false;
+        pc.exec_start_cap_us = 2000;
+        node_defaults::demote(pc, 8);
+        CHECK(pc.exec_start_cap_us == 2000u);
+        pc.spec_race = true;
+        pc.exec_start_cap_us = 750;
+        node_defaults::demote(pc, 8);
+        CHECK(pc.exec_start_cap_us == 750u);
+    }
+    SECTION("an ms cap or choices: no us cap") {
+        pc.exec_start_cap_ms = 3;
+        node_defaults::demote(pc, 8);
+        CHECK_FALSE(pc.exec_start_cap_us.has_value());
+        pc.exec_start_cap_ms = 0;
+        pc.exec_start_cap_us_choices = {250, 500};
+        node_defaults::demote(pc, 8);
+        CHECK_FALSE(pc.exec_start_cap_us.has_value());
     }
 }
 
