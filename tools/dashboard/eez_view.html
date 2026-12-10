@@ -205,7 +205,9 @@ function paint(){
 }
 function detail(r){
   const ps = r.proof_systems || [], txl = r.tx ? (txUrl(r.tx) ? ext(txUrl(r.tx), r.tx, "txl") : h("span", {class:"txl"}, r.tx)) : null;
-  return h("div", {class:"dgrid wide", style:"grid-template-columns:minmax(0,1fr)"}, h("div", {class:"facts"},
+  const ai = acceptIn(r), pf = h("div", {class:"phonefacts"}, "Accepted in ", h("b", null, ai != null ? dur(ai) : "–"), " · ",
+    r.node_match === true ? "registry root matches the node" : r.node_match === false ? "mismatch" : "checking");
+  return h("div", null, pf, h("div", {class:"dgrid wide", style:"grid-template-columns:minmax(0,1fr)"}, h("div", {class:"facts"},
     h("div", null, h("h3", null, `Range ${span(r)}`), h("p", null, `rollup ${r.rollup_id ?? G.rollup_id}`, r.blocks ? ` · ${int(r.blocks)} blocks` : "", r.anchor_block != null ? ` · anchor at block ${int(r.anchor_block)}` : ""),
       h("p", null, h("a", {href:onProofs(r)}, "proof times and blocks on Proofs"))),
     h("div", null, h("h3", null, "On Sepolia"), h("p", null, r.l1_block != null ? `Sepolia block ${int(r.l1_block)}` : "–", r.at ? ` · ${stamp(r.at)}` : ""),
@@ -213,7 +215,7 @@ function detail(r){
     h("div", null, h("h3", null, "Roots"), h("p", null, "registry root before ", h("span", {class:"txl"}, r.root_before || "–")), h("p", null, "registry root after ", h("span", {class:"txl"}, r.root_after || "–")),
       r.node_root ? h("p", null, "node's root for the last block ", h("span", {class:"txl"}, r.node_root)) : null),
     h("div", null, h("h3", null, "Proof systems"), ps.length ? ps.map(x => h("p", null, h("b", null, (UI.SYS[String(x.name || "").toLowerCase()] || [x.name])[0]), " ", hexcell(x.address), x.verified ? " · verified" : "")) : h("p", null, "none: an anchor is set without a proof"),
-      h("p", {class:"small"}, "No block data is posted; it stays on Gnosis."))));
+      h("p", {class:"small"}, "No block data is posted; it stays on Gnosis.")))));
 }
 
 // ---------- reference

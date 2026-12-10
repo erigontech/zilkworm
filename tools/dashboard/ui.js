@@ -359,6 +359,10 @@ function unclash(trk, ms){
     if (box(ms[i]).right + 10 > box(ms[i + 1]).left && !ms[i + 1].classList.contains("end")) on(ms[i + 1], "start", "end");
     if (box(ms[i]).right + 10 > box(ms[i + 1]).left) ms[i + 1].classList.add("low");
   }
+  // a marker's foot gives way to a gap label
+  const hit = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+  const gl = [...trk.querySelectorAll(".gp span")].map(box);
+  for (const k of ms){ const f = k.querySelector("small"); if (f) k.classList.toggle("nf", gl.some(g => hit(box(f), g))); }
 }
 // newest range in flight: five steps, live seconds on the running one
 function stepper(el, o){

@@ -229,3 +229,25 @@ class ProofsOrder(unittest.TestCase):
         self.assertEqual(main.count("<section"), main[:main.index('id="winH"')].count("<section"))  # nothing after it
         self.assertIn('<section class="sec first" aria-labelledby="rH">', p)
         self.assertIn('$("win").onclick', p)
+
+
+class NarrowLayout(unittest.TestCase):
+    """Phones and mid widths: no lone tiles, no sideways tables, no collisions."""
+
+    def test_narrow_rules(self):
+        css = read("ui.css")
+        phone = css[css.index("@media (max-width:759px){"):]
+        self.assertIn(".figs.c3{grid-template-columns:repeat(2,minmax(0,1fr))}", phone)  # six tiles as three rows of two
+        self.assertIn(".pct td{white-space:nowrap;word-spacing:-.3em;padding-left:4px}", phone)
+        self.assertIn("table.ledger>thead>tr>th{white-space:normal!important;vertical-align:bottom}", phone)
+        mid = css[css.index("@media (min-width:760px) and (max-width:1100px){"):]
+        mid = mid[:mid.index("}}") + 2]
+        for want in (".brand .cap,.brand .ver{display:none}", "#ranges table.ledger .lowpri,#batches table.ledger .lowpri{display:none}", "#ranges .phonefacts,#batches .phonefacts{display:block"):
+            self.assertIn(want, mid)  # tag clear of the island; hidden columns move into the open row
+        self.assertIn(".ip .lane{display:grid;grid-template-columns:118px minmax(0,1fr);", css)  # LAST SETTLED on one line
+        self.assertIn(".trk .mk.nf small{visibility:hidden}", css)
+        self.assertIn('k.classList.toggle("nf", gl.some(g => hit(box(f), g)))', read("ui.js"))
+        self.assertIn(".ip p.ex.more{display:block;text-align:center}", css)
+        self.assertIn(".figs.ov .fig:last-child:nth-child(even){grid-column:1/-1;", read("index.html"))  # no lone half tile on Node
+        self.assertIn('pf = h("div", {class:"phonefacts"}, "Accepted in "', read("eez_view.html"))  # hidden columns live in the open row
+        self.assertIn(".ip.prove,.ip.settle{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))", css)  # two lanes side by side mid width
