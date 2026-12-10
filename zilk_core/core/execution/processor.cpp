@@ -864,11 +864,12 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                 if (reuse_->meas) {
                     // The notqueued class's three answers: a job was never queued, was skipped, or was still
                     // running when the loop reached the tx.
+                    uint32_t nq = 0;
                     if (c == S::kRxNotQueued) {
                         switch (reuse_->state2(tx_index)) {
-                            case ReuseTable::kR2None: ++reuse_->stats.rx_nq_never; break;
-                            case ReuseTable::kR2Skipped: ++reuse_->stats.rx_nq_skipped; break;
-                            default: ++reuse_->stats.rx_nq_late; break;
+                            case ReuseTable::kR2None: ++reuse_->stats.rx_nq_never; nq = 1; break;
+                            case ReuseTable::kR2Skipped: ++reuse_->stats.rx_nq_skipped; nq = 2; break;
+                            default: ++reuse_->stats.rx_nq_late; nq = 3; break;
                         }
                     }
                     const uint64_t arr_us = reuse_->arr_t0_ns != 0 && turn_ns > reuse_->arr_t0_ns
@@ -876,7 +877,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                                                 : 0;
                     reuse_->stats.rx_tx.push_back({static_cast<uint32_t>(tx_index), c,
                                                      cumulative_gas_used_ - rx_gas0,
-                                                     static_cast<uint32_t>(std::min<uint64_t>(arr_us, UINT32_MAX))});
+                                                     static_cast<uint32_t>(std::min<uint64_t>(arr_us, UINT32_MAX)), nq});
                 }
             }
             lap.mark(spec != nullptr ? SerialStats::kReexec : SerialStats::kNocap);

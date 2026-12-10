@@ -779,9 +779,35 @@ std::string race_tx_json(const BlockPipeline::Outcome& out) {
         if (k != 0) j += ',';
         const auto& t = out.reexec_tx[k];
         j += "{\"i\":" + std::to_string(t.i) + ",\"c\":" + std::to_string(t.cls) + ",\"gu\":" + std::to_string(t.gas) +
-             ",\"a\":" + std::to_string(t.arr_us) + "}";
+             ",\"a\":" + std::to_string(t.arr_us) + (t.nq != 0 ? ",\"q\":" + std::to_string(t.nq) : std::string{}) + "}";
     }
     j += ']';
+    // --log-detail chain meter (respec ran): the plan's predicted-conflict graph and its re-exec coverage.
+    if (out.chain_plan) {
+        const auto& c = *out.chain_plan;
+        auto arr4 = [](const uint32_t (&v)[4]) {
+            return "[" + std::to_string(v[0]) + "," + std::to_string(v[1]) + "," + std::to_string(v[2]) + "," +
+                   std::to_string(v[3]) + "]";
+        };
+        auto groups = [](const std::vector<uint32_t>& label, uint32_t n) {
+            std::vector<std::string> g(n);
+            for (size_t t = 0; t < label.size(); ++t) {
+                if (label[t] == 0) continue;
+                auto& m = g[label[t] - 1];
+                m += (m.empty() ? "" : ",") + std::to_string(t);
+            }
+            std::string lists = "[";
+            for (uint32_t k = 0; k < n; ++k) lists += (k ? ",[" : "[") + g[k] + "]";
+            return lists + "]";
+        };
+        j += ",\"chain_plan\":{\"pred\":" + std::to_string(c.pred) + ",\"unpub\":" + std::to_string(c.unpub) +
+             ",\"comps\":" + std::to_string(c.comps) + ",\"members\":" + std::to_string(c.members) +
+             ",\"max\":" + std::to_string(c.max) + ",\"ucomps\":" + std::to_string(c.ucomps) +
+             ",\"umembers\":" + std::to_string(c.umembers) + ",\"rx_n\":" + std::to_string(c.rx_n) +
+             ",\"in_n\":" + std::to_string(c.in_n) + ",\"uin_n\":" + std::to_string(c.uin_n) +
+             ",\"rx_us\":" + arr4(c.rx_us) + ",\"in_us\":" + arr4(c.in_us) + ",\"uin_us\":" + arr4(c.uin_us) +
+             ",\"comp\":" + groups(c.comp, c.comps) + ",\"ucomp\":" + groups(c.ucomp, c.ucomps) + "}";
+    }
     return j;
 }
 

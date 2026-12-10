@@ -3821,7 +3821,7 @@ TEST_CASE("Plan 4 meters over a pipeline: double read, re-exec classes, static c
     std::vector<silkworm::Withdrawal> fund;
     for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
     pair.run(fund, {});
-    uint64_t dbl_n = 0, dbl_first = 0, dbl_second = 0, rx_n = 0, reexec_n = 0, st_acc = 0, of_acc = 0;
+    uint64_t dbl_n = 0, dbl_first = 0, dbl_second = 0, rx_n = 0, reexec_n = 0, st_acc = 0, of_acc = 0, plans = 0;
     for (int b = 0; b < 6; ++b) {
         pair.run({}, pair.random_txs(rng, 12));
         const auto& o = pair.last;
@@ -3840,6 +3840,29 @@ TEST_CASE("Plan 4 meters over a pipeline: double read, re-exec classes, static c
             CHECK(r.cls < 4);
             CHECK(r.i < 12);
             CHECK(r.arr_us <= o.us.exec + 2);  // both count from the barrier release (t_run)
+            CHECK((r.cls == 2) == (r.nq != 0));
+            CHECK(r.nq <= 3);
+        }
+        // The chain meter: engaged iff the plan ran; its rows are the re-exec rows, in_ <= uin_ <= all.
+        CHECK(o.chain_plan.has_value() == (o.us.respec.mode == 1));
+        if (o.chain_plan) {
+            const auto& c = *o.chain_plan;
+            plans += 1;
+            CHECK(c.rx_n == o.reexec_tx.size());
+            CHECK(c.in_n <= c.uin_n);
+            CHECK(c.uin_n <= c.rx_n);
+            CHECK(c.members <= c.umembers);
+            CHECK(c.max <= c.members);
+            CHECK(c.comp.size() == 12);
+            CHECK(c.ucomp.size() == 12);
+            for (unsigned k = 0; k < 4; ++k) {
+                CHECK(c.in_us[k] <= c.uin_us[k]);
+                CHECK(c.uin_us[k] <= c.rx_us[k]);
+            }
+            for (size_t t = 0; t < c.comp.size(); ++t) {
+                CHECK(c.comp[t] <= c.comps);
+                if (c.comp[t] != 0) CHECK(c.ucomp[t] != 0);  // a component's edges are in the ucomp graph too
+            }
         }
         reexec_n += o.us.ser.reexec_n;
         st_acc += o.coldmiss_static.acc;
@@ -3857,6 +3880,7 @@ TEST_CASE("Plan 4 meters over a pipeline: double read, re-exec classes, static c
         CHECK(o.us.xt_rest_us <= o.us.exec);
     }
     CHECK(rx_n == reexec_n);
+    CHECK(plans > 0);
     CHECK(dbl_n > 0);  // the cached pipeline's flat cache hits in later blocks
     CHECK(dbl_first > 0);
     CHECK(st_acc <= of_acc);
@@ -4949,7 +4973,7 @@ TEST_CASE("The --log-detail off attribution: the short line carries none of it, 
     const auto j = nlohmann::ordered_json::parse(line.substr(line.find('{')));
     // None of the four members, by name or as a group.
     for (const auto& k : {"tclass", "coldmiss", "cp_cold_us", "flat_miss_absent", "refault", "mem", "race_tx_n",
-                          "race_tx_wall_us", "race_tx_majflt", "reexec_tx",
+                          "race_tx_wall_us", "race_tx_majflt", "reexec_tx", "chain_plan",
                           "ser_reexec_notqueued_never_n", "ser_reexec_notqueued_late_n", "poolsplit"}) {
         CAPTURE(k);
         CHECK_FALSE(j.contains(k));
@@ -4979,6 +5003,7 @@ TEST_CASE("The --log-detail off attribution: the short line carries none of it, 
     CHECK(out.attrib.engine_off_us == 0);
     CHECK(out.race_tx.n == 0);
     CHECK(out.reexec_tx.empty());  // the flag off keeps no re-exec rows
+    CHECK_FALSE(out.chain_plan.has_value());
     CHECK(out.us.ser.reexec_nq_never == 0);
     CHECK(out.us.ser.reexec_nq_skipped == 0);
     CHECK(out.us.ser.reexec_nq_late == 0);

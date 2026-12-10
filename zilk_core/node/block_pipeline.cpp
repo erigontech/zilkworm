@@ -146,6 +146,51 @@ silkworm::BackendReads serial_backend_reads(const void* backend) noexcept {
     return static_cast<const DbHostBackend*>(backend)->backend_reads();
 }
 
+//! --log-detail chain meter: the plan's graph joined with the re-exec rows. nullopt when the graph is not ok.
+std::optional<BlockPipeline::Outcome::ChainPlan> chain_plan_of(const silkworm::RespecRun& run,
+                                                               const silkworm::ReuseTable::Stats& rs) noexcept {
+    try {
+        silkworm::RespecRun::ChainGraph g = run.chain_graph();
+        if (!g.ok) return std::nullopt;
+        BlockPipeline::Outcome::ChainPlan c;
+        c.pred = g.pred;
+        c.unpub = g.unpub;
+        c.comps = g.comps;
+        c.ucomps = g.ucomps;
+        std::vector<uint32_t> sz(g.comps + 1, 0);
+        for (const uint32_t l : g.comp) ++sz[l];
+        for (uint32_t k = 1; k <= g.comps; ++k) {
+            c.members += sz[k];
+            c.max = std::max(c.max, sz[k]);
+        }
+        for (const uint32_t l : g.ucomp) c.umembers += l != 0 ? 1u : 0u;
+        static_assert(silkworm::ReuseTable::Stats::kRxClasses == 4);
+        for (const auto& t : rs.rx_tx) {
+            if (t.cls >= 4) continue;
+            const auto& f = rs.rx[t.cls];
+            const double us = f.gas != 0 ? static_cast<double>(t.gas) * static_cast<double>(f.ns) / 1000.0 / static_cast<double>(f.gas) : 0.0;
+            const auto u = static_cast<uint32_t>(us + 0.5);
+            const bool in = t.i < g.comp.size() && g.comp[t.i] != 0;
+            const bool uin = t.i < g.ucomp.size() && g.ucomp[t.i] != 0;
+            ++c.rx_n;
+            c.rx_us[t.cls] += u;
+            if (in) {
+                ++c.in_n;
+                c.in_us[t.cls] += u;
+            }
+            if (uin) {
+                ++c.uin_n;
+                c.uin_us[t.cls] += u;
+            }
+        }
+        c.comp = std::move(g.comp);
+        c.ucomp = std::move(g.ucomp);
+        return c;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
 //! What one lap mark costs on this machine, in nanoseconds: marks in a row on a scratch table, against a probe that copies
 //! the counters as the node's does, the least of three runs. The VALID line carries it ("ser_mark_ns"), so that the cost of
 //! the meter is read off the line, not taken on faith.
@@ -2247,6 +2292,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 if (i) out.reuse_top_conflicts += ' ';
                 out.reuse_top_conflicts += top[i].second + "x" + std::to_string(top[i].first);
             }
+            if (respec != nullptr && cfg_.log_detail) out.chain_plan = chain_plan_of(*respec, rs);
             if (respec != nullptr) {
                 auto& r = out.us.respec;
                 auto us = [](uint64_t ns) { return static_cast<uint32_t>(std::min<uint64_t>(ns / 1000, UINT32_MAX)); };
@@ -2401,6 +2447,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             again.reuse_top_conflicts = out.reuse_top_conflicts;
             again.us.ser = out.us.ser;  // the serial pass that had the table, like the figures above
             again.reexec_tx = out.reexec_tx;
+            again.chain_plan = out.chain_plan;
             again.us.respec = out.us.respec;
             // The re-run ran without the pass (execute() takes no FrontPass),
             // so its own us.front is 0: the first run's is the one the VALID

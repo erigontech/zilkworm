@@ -3508,6 +3508,42 @@ std::string against_plain(const Scenario& sc, const Run& plain, const Run& run) 
     return out.str();
 }
 
+TEST_CASE("Respec chain meter: the plan's predicted-conflict graph joins each link to the writer it names",
+          "[execution][respec][prediction]") {
+    // Two hot balances: txs 0, 2, 4 pay A and 1, 3, 5 pay B. 2 and 3 conflict on writers whose captures hold (no edge);
+    // 4 and 5 read what the predicted 2 and 3 wrote: components {2, 4} and {3, 5}. The meter changes no job.
+    const Scenario sc = token_block(6, {addr_of(200), addr_of(201)});
+    const MemBackend backend{sc.parent};
+    const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
+    Run plain = run_block(backend, make_block(sc, Seal{}), *rules, nullptr);
+    REQUIRE(ran_every_transaction(plain.err));
+    const Block block = make_block(sc, seal_of(plain.receipts));
+    const Captures captured = speculate(backend, sc, block, *rules);
+    std::vector<uint32_t> jobs_off;
+    {
+        const auto table = table_of(captured, Mode::kApply);
+        silkworm::RespecRun run{*table, block};
+        run.plan();
+        CHECK_FALSE(run.chain_graph().ok);  // --log-detail off: nothing noted
+        jobs_off = run.jobs();
+        run.finish();
+    }
+    const auto table = table_of(captured, Mode::kApply);
+    table->meas = true;
+    silkworm::RespecRun run{*table, block};
+    run.plan();
+    CHECK(run.jobs() == jobs_off);
+    const auto g = run.chain_graph();
+    REQUIRE(g.ok);
+    CHECK(g.pred == 4);
+    CHECK(g.unpub == 0);
+    CHECK(g.comps == 2);
+    CHECK(g.comp == std::vector<uint32_t>{0, 0, 1, 2, 1, 2});
+    CHECK(g.ucomps == 2);
+    CHECK(g.ucomp == g.comp);
+    run.finish();
+}
+
 TEST_CASE("Respec: a queued second capture the threads claim within the grace is not stolen",
           "[execution][respec][directed]") {
     // --respec-claim-grace-us: the serial pass finds transaction 1's round-two job queued and no thread on it, and

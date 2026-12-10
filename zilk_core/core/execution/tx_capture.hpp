@@ -495,6 +495,7 @@ class ReuseTable {
             uint32_t i{0}, cls{0};  //!< tx index, Rx class
             uint64_t gas{0};        //!< gas it used
             uint32_t arr_us{0};     //!< the loop's arrival, us after the barrier release
+            uint32_t nq{0};         //!< kRxNotQueued only: 1 never / 2 skipped / 3 late; else 0
         };
         std::vector<RxTx> rx_tx;
         std::string first_mismatch;
