@@ -630,6 +630,13 @@ void usage() {
         "                         per-address hash containers; identical witness, BAL, diff and\n"
         "                         root. default on; random: per block (a hash of its number).\n"
         "                         VALID line: rebase_acct 0/1\n"
+        "  --loop-code-ref <on|off>\n"
+        "                         keep a first-touched code body by reference (the backend's shared\n"
+        "                         body) in the state and the recorder instead of copying it twice in\n"
+        "                         the rebase lap, and resolve the recorder's slot record once per\n"
+        "                         account run instead of once per slot; a copy only when the backend\n"
+        "                         holds no shared body. identical witness, BAL, diff and root.\n"
+        "                         default off. line: ser_code_copy, ser_slot_note\n"
         "  --prewarm-threads <n>  speculatively execute the block's transactions on\n"
         "                         <n> threads first, to pull its read set into\n"
         "                         memory (default 64; 0 = off)\n"
@@ -1201,6 +1208,7 @@ int main(int argc, char** argv) {
     bool respec_job_gas_given = false;
     bool respec_job_gas_random = false;  // --respec-job-gas random
     std::optional<Knob> rebase_acct;  // --rebase-acct: the account path's probes in the flat stores
+    std::optional<Knob> loop_code_ref;  // --loop-code-ref: first-touched code bodies and slot notes by reference
     unsigned respec_rounds = node_defaults::kRespecRounds;  // production runs 3; 2-vs-3 is a later measured step (plan step 15)
     bool respec_rounds_given = false;
     size_t node_cache_mb = 16384;
@@ -1839,6 +1847,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--rebase-acct") {
             rebase_acct = parse_knob(next("--rebase-acct"), true);
             if (!rebase_acct) { std::fprintf(stderr, "--rebase-acct: on, off or random\n"); return 2; }
+        }
+        else if (a == "--loop-code-ref") {
+            loop_code_ref = parse_knob(next("--loop-code-ref"), /*allow_random=*/false);
+            if (!loop_code_ref) { std::fprintf(stderr, "--loop-code-ref: on or off\n"); return 2; }
         }
         else if (a == "--note-after-reply") {
             note_after_reply = parse_knob(next("--note-after-reply"), true);
@@ -2500,6 +2512,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.note_after_reply_random = note_after_reply == Knob::Random;
     pc.rebase_acct = knob_or(rebase_acct, node_defaults::kRebaseAcct) == Knob::On;
     pc.rebase_acct_random = rebase_acct == Knob::Random;
+    pc.loop_code_ref = loop_code_ref == Knob::On;  // default off, no node default
     pc.map3_async = map3_async;
     pc.map3_async_random = map3_async_random;
     pc.fed_defer = fed_defer;
@@ -2660,6 +2673,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("prewarm_threads", pc.prewarm_threads);
         pr("read_memo", pc.read_memo + 2 * pc.read_memo_random);
         pr("rebase_acct", pc.rebase_acct + 2 * pc.rebase_acct_random);
+        pr("loop_code_ref", pc.loop_code_ref);
         pr("respec", pc.respec);
         pr("respec_job_gas_used", pc.respec_job_gas_used + 2 * pc.respec_job_gas_random);
         pr("respec_late_sweep", pc.respec_late_sweep + 2 * pc.respec_late_sweep_random);

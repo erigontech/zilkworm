@@ -50,9 +50,10 @@ class Counting final : public ::zilkworm::HostBackend {
         ++calls;
         return inner_.get_storage(a, k, out);
     }
-    ByteView get_code(const evmc::bytes32& h) const noexcept override {
+    ByteView get_code(const evmc::bytes32& h,
+                               std::shared_ptr<const Bytes>* held = nullptr) const noexcept override {
         ++calls;
-        return inner_.get_code(h);
+        return inner_.get_code(h, held);
     }
     std::optional<ByteView> get_node(const evmc::bytes32& h) const noexcept override { return inner_.get_node(h); }
     mutable size_t calls{0};

@@ -22,9 +22,13 @@
 
 namespace zilkworm::host {
 
+//! A code body in a bundle: its hash and the shared, immutable body the flat cache served (--loop-code-ref keeps it
+//! by reference; a body with no shared owner is wrapped in one).
+using CodeBody = std::pair<evmc::bytes32, std::shared_ptr<const Bytes>>;
+
 struct BundleInputs {
     std::vector<::zilkworm::DirectState::AccountInfo> accounts;  // present accounts only
-    std::vector<std::pair<evmc::bytes32, Bytes>> codes;          // code_hash -> bytecode
+    std::vector<CodeBody> codes;                                 // code_hash -> bytecode
     std::vector<std::pair<evmc::bytes32, Bytes>> nodes;          // node_hash -> RLP
     std::vector<BlockHeader> ancestors;                          // ascending; back() is the parent
     std::vector<Bytes> block_rlps;

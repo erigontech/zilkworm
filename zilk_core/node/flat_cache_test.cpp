@@ -1900,6 +1900,46 @@ TEST_CASE("DbHostBackend with the flat cache answers what it answers without, an
     }
 }
 
+TEST_CASE("get_code hands back the shared body it serves (--loop-code-ref), and none when it holds none",
+          "[node][flatcache][hostdb]") {
+    // The port's promise for the state's code-by-reference: the shared body behind the view, handed out only when the
+    // backend has one, and the very object the cache keeps -- so that keeping it is keeping the same bytes.
+    TempDb tmp{"codeheld"};
+    Universe u;
+    auto db = backend_db(tmp, u);
+    FlatCache c{kAmple};
+    c.bind(1, h32(1));
+    auto rt = db->begin_read();
+    REQUIRE(rt.has_value());
+    {
+        // No cache: the view is mdbx's, and nothing is handed out.
+        DbHostBackend be{*db, *rt};
+        std::shared_ptr<const Bytes> held;
+        const ByteView code = be.get_code(h32(1), &held);
+        CHECK(code.size() == 130);
+        CHECK(held == nullptr);
+    }
+    {
+        DbHostBackend be{*db, *rt};
+        be.set_flat_cache(c.reader());
+        // A miss: the fill's copy, the bytes the view has.
+        std::shared_ptr<const Bytes> filled;
+        const ByteView cold = be.get_code(h32(1), &filled);
+        REQUIRE(filled != nullptr);
+        CHECK(Bytes{cold.begin(), cold.end()} == *filled);
+        // A hit: the very body the cache keeps, no copy.
+        std::shared_ptr<const Bytes> warm;
+        const ByteView hit = be.get_code(h32(1), &warm);
+        CHECK(warm == filled);
+        CHECK(Bytes{hit.begin(), hit.end()} == *warm);
+        // The body the database lacks: no fill, nothing shared.
+        std::shared_ptr<const Bytes> absent;
+        const ByteView none = be.get_code(h32(2), &absent);
+        CHECK(none.empty());
+        CHECK(absent == nullptr);
+    }
+}
+
 TEST_CASE("BlockReadMemo: one value per key per generation; a closed block's ticket puts nothing", "[node][flatcache][read-memo]") {
     using MH = BlockReadMemo::Hit;
     BlockReadMemo m{4, 4};  // 16 slots each: probes wrap and fill up
@@ -2181,7 +2221,7 @@ TEST_CASE("a DirectState first-touch run records the same pre-state with the fla
         }
         for (const auto& [k, s] : accounts) out.lines.push_back(k + " " + s);
         std::map<std::string, std::string> codes;
-        for (const auto& [h, b] : rec.codes()) codes[hexs(h.bytes, 32)] = hexs(b.data(), b.size());
+        for (const auto& [h, b] : rec.codes()) codes[hexs(h.bytes, 32)] = hexs(b->data(), b->size());
         for (const auto& [k, s] : codes) out.lines.push_back("code " + k + " " + s);
         return out;
     };

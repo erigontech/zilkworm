@@ -19,6 +19,7 @@
 #ifdef HOST_EXEC
 
 #include <expected>
+#include <memory>
 #include <optional>
 #include <utility>
 #include <span>
@@ -46,8 +47,12 @@ struct HostBackend {
     virtual bool get_storage(const evmc::address&, const evmc::bytes32& key,
                              evmc::bytes32& out) const noexcept = 0;
 
-    //! Bytecode by hash. The returned view must stay valid for the block.
-    virtual ByteView get_code(const evmc::bytes32& code_hash) const noexcept = 0;
+    //! Bytecode by hash. The returned view must stay valid for the block. `held`, when given, is the shared body the
+    //! view points into if the backend holds one: the caller may keep that instead of copying the bytes (it is
+    //! content-addressed and immutable, so the two are the same bytes). Left null when the view is the backend's own
+    //! (an mdbx row) or the backend does not say.
+    virtual ByteView get_code(const evmc::bytes32& code_hash,
+                               std::shared_ptr<const Bytes>* held = nullptr) const noexcept = 0;
 
     //! Trie node by hash. Every hit here is a pre-block node by construction --
     //! a node created during the block is folded into its parent and never
@@ -88,6 +93,20 @@ struct WitnessSink {
                               const evmc::bytes32& pre_value) noexcept = 0;
     virtual void note_code(const evmc::bytes32& code_hash, ByteView) noexcept = 0;
     virtual void note_node(const evmc::bytes32& hash, ByteView rlp) noexcept = 0;
+    //! note_code for a body the caller holds shared (immutable, content-addressed): a sink that must keep the bytes
+    //! may keep this instead of a copy. Same first-write-wins; the default copies, as note_code does.
+    virtual void note_code_owned(const evmc::bytes32& code_hash, const std::shared_ptr<const Bytes>& code) noexcept {
+        note_code(code_hash, ByteView{code->data(), code->size()});
+    }
+    //! note_storage for a run of slots of one account whose keys the caller already deduplicated (the state's own
+    //! probed mark gates every slot note of the block). A sink that resolves the account's record per call may
+    //! resolve it once in the begin and write the run with no second lookup; the pointer it keeps is used only
+    //! until the next begin. The default has no shortcut.
+    virtual void note_storage_run_begin(const evmc::address&) noexcept {}
+    virtual void note_storage_run(const evmc::address& a, const evmc::bytes32& key,
+                                  const evmc::bytes32& pre_value) noexcept {
+        note_storage(a, key, pre_value);
+    }
     //! note_node for bytes the caller has no use for any more: a sink that copies what it is given may keep these instead. The
     //! parallel folds' workers copy the nodes they read on their own threads and hand them over, so that the one thread that
     //! merges them does not copy each a second time. Same first-write-wins; the default copies, as note_node does.

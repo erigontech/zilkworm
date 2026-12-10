@@ -970,10 +970,11 @@ class FlatCache {
         std::shared_ptr<const Bytes> code(const evmc::bytes32& code_hash) const noexcept {
             return active() ? cache_->lookup_code(epoch_, src_, code_hash) : nullptr;
         }
-        //! Copies `body` in. An empty body is not kept (DirectState reads it as a
-        //! database that lost the code).
-        void fill_code(const evmc::bytes32& code_hash, ByteView body) const noexcept {
-            if (cache_ != nullptr && !body.empty()) cache_->fill_code(epoch_, src_, tier_, code_hash, body);
+        //! Copies `body` in and returns the body the cache keeps (null: not kept). An empty body is not kept
+        //! (DirectState reads it as a database that lost the code).
+        std::shared_ptr<const Bytes> fill_code(const evmc::bytes32& code_hash, ByteView body) const noexcept {
+            return cache_ != nullptr && !body.empty() ? cache_->fill_code(epoch_, src_, tier_, code_hash, body)
+                                                      : nullptr;
         }
 
       private:
@@ -1279,32 +1280,37 @@ class FlatCache {
         }
     }
 
-    void fill_code(uint64_t ep, Src src, uint8_t tier, const evmc::bytes32& h, ByteView body) noexcept {
+    //! Copies `body` in and returns the body the cache keeps for the hash: what it held, or the copy it just made. Null:
+    //! nothing was kept (an inert reader, a refused admit, no memory).
+    std::shared_ptr<const Bytes> fill_code(uint64_t ep, Src src, uint8_t tier, const evmc::bytes32& h,
+                                            ByteView body) noexcept {
         try {
             auto& sh = codes_.shard_of(h);
             if (ep == 0) {  // an inert reader: counted, and the body is not copied
                 std::lock_guard lk{sh.mu};
                 bool stale = false;
                 admit_locked(sh, ep, src, nullptr, nullptr, stale);
-                return;
+                return nullptr;
             }
             std::lock_guard lk{sh.mu};
             bool stale = false;
-            if (!admit_locked(sh, ep, src, nullptr, nullptr, stale)) return;
+            if (!admit_locked(sh, ep, src, nullptr, nullptr, stale)) return nullptr;
             const auto it = sh.map.find(h);
             if (it != sh.map.end() && !it->second.dead) {
                 // Held: an epoch move makes the reader miss its own entries, and the
                 // body is already cached -- a second ~6 KiB copy would be discarded.
                 note_fill_locked(sh, src, h, false, stale, tier);
-                return;
+                return it->second.bytes;
             }
             auto bytes = std::make_shared<const Bytes>(body.data(), body.size());
-            CodeEntry e{std::move(bytes), true};
+            CodeEntry e{bytes, true};
             e.pool = src == Src::kPool;
             e.refill = src == Src::kRefill ? tier : 0;
             note_fill_locked(sh, src, h, codes_.insert_locked(sh, h, std::move(e)), stale, tier);
+            return bytes;
         } catch (...) {
         }
+        return nullptr;
     }
 
     // ---- the write log: what each epoch move wrote, for --pool-fill-keep ----------

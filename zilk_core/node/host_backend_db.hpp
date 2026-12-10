@@ -350,7 +350,8 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         return true;
     }
 
-    ByteView get_code(const evmc::bytes32& code_hash) const noexcept override {
+    ByteView get_code(const evmc::bytes32& code_hash,
+                        std::shared_ptr<const Bytes>* keep = nullptr) const noexcept override {
         const auto t0 = std::chrono::steady_clock::now();
         ByteView out{};
         bool from_db = false;
@@ -364,6 +365,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
                 held_codes_.push_back(held);
                 out = ByteView{held->data(), held->size()};
                 ++reads_.code_hits;
+                if (keep != nullptr) *keep = held;
             } catch (...) {
                 // No memory to keep it alive: it is read from mdbx below.
             }
@@ -385,7 +387,9 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             ++reads_.codes;
             from_db = true;
             if (c) {
-                flat_.fill_code(code_hash, *c);
+                // The block's own body, whether the fill copied it or the cache already held one.
+                const auto filled = flat_.fill_code(code_hash, *c);
+                if (keep != nullptr) *keep = filled;
                 out = *c;
             }
         }

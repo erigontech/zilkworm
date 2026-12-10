@@ -524,6 +524,11 @@ std::string serial_parts_json(const BlockPipeline::Outcome& out) {
     put("nocap_n", s.nocap_n);
     put("nocap_first", s.nocap_first);
     put("nocap_mdbx", s.nocap_mdbx);
+    // The rebase lap's split (DirectState's probe meter; --log-detail only like the rest of "us").
+    put("slot_note", s.slot_note);
+    put("slot_notes", s.slot_notes);
+    put("code_copy", s.code_copy);
+    put("code_copies", s.code_copies);
     put("marks", s.marks);
     put("mark_ns", s.mark_ns);
     // The re-exec classes (M2): the counts of the lap's why. "none" is ser_nocap's count
