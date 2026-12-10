@@ -204,7 +204,8 @@ details.pan p{margin:0;color:var(--ink2);line-height:1.5}
 .pct td{font-variant-numeric:tabular-nums}
 .seg.mini button{font-size:12px;padding:2px 8px}
 .seg.mini{margin-left:auto}
-@media (max-width:640px){.hm{display:none}.tcard .lw{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}.tcard td.st .g{white-space:nowrap}.tcard th{white-space:normal}.tcard th,.tcard td{padding-left:6px;padding-right:6px;font-size:13px}.tcard>.tablewrap>table>tbody>tr>td{white-space:normal}.tcard .g{white-space:normal}.tcard>.tablewrap>table>tbody>tr>td:first-child{white-space:nowrap}.tcard th:first-child,.tcard td:first-child{padding-left:10px}}
+.vh{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+@media (max-width:640px){.hm{display:none}.tcard .lw{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}.tcard td.st .g{white-space:nowrap}.tcard th{white-space:normal}.tcard th,.tcard td{padding-left:6px;padding-right:6px;font-size:13px}.tcard>.tablewrap>table>tbody>tr>td{white-space:normal}.tcard .g{white-space:normal}.tcard>.tablewrap>table>tbody>tr>td:first-child:not([colspan]){white-space:nowrap}.tcard th:first-child,.tcard td:first-child{padding-left:10px}.detail{padding:10px 10px 14px}.detail td.pf,.detail td.pf .who{white-space:normal}.detail td.pf .g{display:inline}.detail td.pf .g svg{vertical-align:-2px;margin-right:5px}.facts .tx{white-space:normal;overflow-wrap:anywhere}}
 </style>
 </head>
 <body>
@@ -249,7 +250,7 @@ details.pan p{margin:0;color:var(--ink2);line-height:1.5}
       <table class="pct" id="pct"></table></figure>
     <figure class="card"><figcaption><b id="pvT">Range proof time</b><span class="sub">seconds</span>
       <span class="legend"><span><i class="lk" style="background:var(--s2)"></i>ZisK</span><span><i class="lk" style="background:var(--s1)"></i>Airbender</span></span>
-      <span class="seg mini" id="pv" role="group" aria-label="What the chart shows"><button type="button" data-v="work">GPU work</button><button type="button" data-v="ready">Ready</button></span></figcaption>
+      <span class="seg mini" id="pv" role="group" aria-label="What the chart shows"><button type="button" data-v="work" title="GPU work per range, each leg's stages summed">GPU work</button><button type="button" data-v="ready" title="Time from each range's last block to its range proof being ready">Ready after last block</button></span></figcaption>
       <svg class="plot" id="cProve" tabindex="0" role="img" aria-label="GPU work per range of ZisK and of Airbender, or the time from the last block to each proof being ready; the ranges table below holds the same values"></svg></figure>
     <figure class="card"><figcaption><b>Blocks settled</b><span class="sub" id="cCoverSub">share of blocks</span></figcaption>
       <svg class="plot" id="cCover" tabindex="0" role="img" aria-label="Share of the chain's blocks covered by a settled range, per interval; unproved blocks appear as gap lines in the table below"></svg></figure>
@@ -591,6 +592,9 @@ clear($("glossBody")).append(...GLOSS.flatMap(g => [h("dt", null, g[0]), h("dd",
 const shortWhy = t => t.replace(/^(range \d+-\d+ failed|range failed, attempt \d+): /, "").replace(/\b(0x)?([0-9a-fA-F]{4})[0-9a-fA-F]{24,}([0-9a-fA-F]{4})\b/g, "$1$2…$3");
 const INC = {range_failed:"Range proof failed", block_failed:"Block proof failed", publics_mismatch:"Public values mismatch", settlement_mismatch:"Settlement mismatch",
   prover_verify_failed:"Prover verify failed", settle_halted:"Settlement halted", settle_dropped:"Settlement not on chain", jump:"Jump to the head"};
+// drop a reason that repeats the class
+const whyLine = x => { const why = shortWhy(x.detail || "");
+  return [x.class, (SYS[String(x.prover || "").replace(/^zilkworm-/, "").replace(/-block$/, "")] || [""])[0], why.trim().toLowerCase() === String(x.class || "").trim().toLowerCase() ? "" : why].filter(Boolean).join(" · "); };
 function incidents(){
   const i = D.incidents; if (!i) return;
   const fr = i.failed_ranges ?? i.failures, jp = i.jumps, parts = [];
@@ -602,14 +606,14 @@ function incidents(){
   clear($("incList")).append(...(i.items.length ? i.items.map(x => h("li", null, h("span", {class:"when"}, ago(D.now - x.at)),
     h("span", {class:"what"}, INC[x.type] || x.type, x.first != null ? [" ", h("a", {href:`/proofs?block=${x.first}`}, x.last != null && x.last !== x.first ? range(x.first, x.last) : int(x.first))] : null),
     x.open ? h("span", {class:"open"}, "open") : null,
-    h("span", {class:"why", title:x.detail}, [x.class, (SYS[String(x.prover || "").replace(/^zilkworm-/, "").replace(/-block$/, "")] || [""])[0], shortWhy(x.detail || "")].filter(Boolean).join(" · "))))
+    h("span", {class:"why", title:x.detail}, whyLine(x))))
     : [h("li", null, "No failure and no jump in the last 24 h.")]));
 }
 
 // ---------- ranges
 function legCell(l, prog){
   if (!l) return h("td", null, dash());
-  if (l.state === "proved") return h("td", null, g("good", h("span", {class:"lw"}, "proved")));
+  if (l.state === "proved") return h("td", null, g("good", h("span", {class:"vh"}, "proved")));
   if (l.state === "failed") return h("td", {title:l.reason || ""}, g("critical", "failed"));
   if (l.state === "none") return h("td", {title:l.reason || ""}, g("idle", l.reason || "not proved"));
   const t = prog != null ? `${prog[0]} of ${prog[1]} blocks` : "proving";

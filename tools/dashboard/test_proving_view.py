@@ -283,6 +283,16 @@ class Pages(unittest.TestCase):
         self.assertNotIn("l.ms", cell)
         self.assertIn('"proved"', cell)
 
+    def test_proved_leg_is_a_tick_and_the_chart_toggle_says_what_it_shows(self):
+        page = self.read("proofs_view.html")
+        self.assertIn('g("good", h("span", {class:"vh"}, "proved"))', page)
+        self.assertRegex(page, r"\.vh\{position:absolute;[^}]*clip:")
+        for v in ("work", "ready"):
+            self.assertRegex(page, r'data-v="%s" title="[^"]+"' % v)
+        self.assertIn(">Ready after last block<", page)
+        self.assertIn("tbody>tr>td:first-child:not([colspan]){white-space:nowrap}", page)
+        self.assertIn("const whyLine", page)
+
     def test_eez_page_explains_before_it_lists(self):
         page = self.read("eez_view.html")
         self.assertLess(page.index("What EEZ is"), page.index("How this prover plugs in"))
