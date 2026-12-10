@@ -8,6 +8,8 @@ import time
 import traceback
 import urllib.request
 
+import ranges
+
 POST_BATCH = "0xe4a480e4"  # postAndVerifyBatch selector
 ROLLUPS = "0xef678d27"     # rollups(uint64)
 THRESHOLD = "0x42cde4e8"   # threshold()
@@ -51,9 +53,7 @@ def rpc(url, method, params, timeout=4):
     return d["result"]
 
 
-def pct(xs, q):
-    xs = sorted(x for x in xs if x is not None)
-    return xs[min(len(xs) - 1, int(round(q * (len(xs) - 1))))] if xs else None
+pct = ranges.pctl
 
 
 def proof_systems_of(calldata):

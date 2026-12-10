@@ -128,8 +128,9 @@ def gpu_work_ms(system, work, batches=()):
 
 
 def pctl(xs, q):
-    """Nearest-rank percentile of a list, None when empty."""
-    xs = sorted(xs)
+    """Nearest-rank percentile (the smallest value with at least q of the list at or below it), None when empty.
+    The one percentile of the tracker: the Proofs and EEZ pages and /api/summary use it."""
+    xs = sorted(x for x in xs if x is not None)
     return xs[max(0, math.ceil(q * len(xs)) - 1)] if xs else None
 
 

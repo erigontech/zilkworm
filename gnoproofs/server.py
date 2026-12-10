@@ -53,11 +53,7 @@ def scrub(v):
 SHARE_BASIS = "per-block share: the span proof time divided by the blocks it covers; the proof itself was one run over the whole span"
 
 
-def pct(xs, q):
-    if not xs:
-        return None
-    xs = sorted(xs)
-    return xs[min(len(xs) - 1, int(round(q * (len(xs) - 1))))]
+pct = ranges.pctl
 
 
 def label(p, b, now):

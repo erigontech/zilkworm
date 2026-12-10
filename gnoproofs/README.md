@@ -46,7 +46,7 @@ A code hash is keccak256 of `eth_getCode`, the value `cast keccak $(cast code <a
 
 ## Endpoints
 
-All GET, JSON.
+All GET, JSON. Every p50, p90 and p99 is nearest rank (`ranges.pctl`: the smallest value with at least that share of the list at or below it; p50 of 1, 2, 3, 4 is 2). The loop fields read are listed in `docs/rollup/events.md`.
 
 | Path | Returns |
 |---|---|
