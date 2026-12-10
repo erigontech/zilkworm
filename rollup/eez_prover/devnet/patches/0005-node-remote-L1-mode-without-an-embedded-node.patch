@@ -1,0 +1,279 @@
+From 3621953f6094e16e6a83102d6b88b9db1690d8cb Mon Sep 17 00:00:00 2001
+From: somnathb1 <somnathb1@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 17:20:18 +0400
+Subject: [PATCH 5/6] node: remote L1 mode without an embedded node
+
+EEZ_L1_CHAIN=remote launches no embedded L1. Heads, reads and posts
+already go to EEZ_L1_RPC_URL (now through the retrying client); the L1
+chain id and the blob fork schedule come from EEZ_L1_CHAIN_PATH
+(`sepolia` or a genesis file), so blob posts keep the EIP-7594
+cell-proof sidecar on an Osaka L1. L1 source simulation runs over an
+empty provider and the cross-chain fronts are not bound, so the composer
+accepts no cross-chain transaction. Remote mode refuses to start without
+EEZ_TIMELESS_ONLY=1, and an unknown EEZ_L1_CHAIN value is now an error
+instead of silently selecting testing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/eez-node/src/composer.rs    | 18 ++++++-
+ crates/eez-node/src/l1_embedded.rs | 82 ++++++++++++++++++++++++++++--
+ crates/eez-node/src/lib.rs         | 40 ++++++++++++++-
+ 3 files changed, 131 insertions(+), 9 deletions(-)
+
+diff --git a/crates/eez-node/src/composer.rs b/crates/eez-node/src/composer.rs
+index 42bfab67..da0718e1 100644
+--- a/crates/eez-node/src/composer.rs
++++ b/crates/eez-node/src/composer.rs
+@@ -88,7 +88,8 @@ pub(crate) struct ComposerSide {
+ }
+ 
+ impl ComposerSide {
+-    /// Opens the L2 entry client and binds the cross-chain fronts.
++    /// Opens the L2 entry client and binds the cross-chain fronts, unless
++    /// `fronts` is false (remote L1: no source simulation, no user txs).
+     ///
+     /// Bind before the sync and L1 waits, so a restarted node answers
+     /// "starting up" instead of resetting the connection. Submissions are
+@@ -105,6 +106,7 @@ impl ComposerSide {
+         l1_rollup_id: RollupId,
+         l1_entry_client: Arc<LocalChainClient>,
+         front_composer_info: Arc<serde_json::Value>,
++        fronts: bool,
+     ) -> eyre::Result<Self>
+     where
+         P: StateProviderFactory
+@@ -129,7 +131,19 @@ impl ComposerSide {
+         let l2_source_chain_id = shared.chain_spec.chain().id();
+         let xchain_ready = Arc::new(AtomicBool::new(false));
+         let mut xchain_checks = Vec::new();
+-        for spec in xchain_front_specs(shared.l1_source_chain_id, l2_source_chain_id) {
++        if !fronts {
++            event!(
++                name: "eez.node.xchain_fronts.disabled",
++                Level::INFO,
++                "cross-chain fronts are off: this composer accepts no cross-chain transactions",
++            );
++        }
++        let specs = if fronts {
++            xchain_front_specs(shared.l1_source_chain_id, l2_source_chain_id).to_vec()
++        } else {
++            Vec::new()
++        };
++        for spec in specs {
+             let (port, url, parsed) = read_xchain_front_config(spec.port_env, spec.url_env)?;
+             let validation_provider = alloy_provider::RootProvider::new_http(parsed);
+             xchain_checks.push((spec.expected_source_chain_id, validation_provider.clone()));
+diff --git a/crates/eez-node/src/l1_embedded.rs b/crates/eez-node/src/l1_embedded.rs
+index 510efa62..6fe57282 100644
+--- a/crates/eez-node/src/l1_embedded.rs
++++ b/crates/eez-node/src/l1_embedded.rs
+@@ -7,6 +7,11 @@
+ //!     CL. `EEZ_L1_CHAIN=chiado`.
+ //!   - **Testing** (vanilla EthereumNode, 5s auto-mine) — dev mode with the
+ //!     non-atomic mock bundle RPC; the default. `EEZ_L1_CHAIN=testing`.
++//!   - **Remote** — no embedded node: heads, reads and posts go to
++//!     `EEZ_L1_RPC_URL`, the fork schedule comes from `EEZ_L1_CHAIN_PATH`
++//!     (`sepolia` or a genesis file), and L1 source simulation is off, so
++//!     the composer settles batches with no cross-chain transactions.
++//!     `EEZ_L1_CHAIN=remote`.
+ //!
+ //! The `NodeBuilder` launch is inline in [`crate::run_composer`] — the
+ //! nested-generic `NodeHandle` AddOns types resist a typed helper.
+@@ -131,14 +136,29 @@ pub enum L1ChainKind {
+     Devnet,
+     /// Vanilla `EthereumNode` in dev mode (5s auto-mine, --chain dev) with the non-atomic mock bundle RPC.
+     Testing,
++    /// No embedded node: every L1 access goes to `EEZ_L1_RPC_URL`.
++    Remote,
+ }
+ 
+ impl L1ChainKind {
+-    pub fn from_env() -> Self {
+-        match std::env::var("EEZ_L1_CHAIN").as_deref() {
+-            Ok("chiado") => Self::Chiado,
+-            Ok("devnet") => Self::Devnet,
+-            _ => Self::Testing,
++    /// `EEZ_L1_CHAIN`; unset or empty is `testing`.
++    ///
++    /// # Errors
++    ///
++    /// Any other value than the four kinds, spelled in lower case.
++    pub fn from_env() -> eyre::Result<Self> {
++        Self::parse(std::env::var("EEZ_L1_CHAIN").ok().as_deref())
++    }
++
++    fn parse(raw: Option<&str>) -> eyre::Result<Self> {
++        match raw {
++            None | Some("" | "testing") => Ok(Self::Testing),
++            Some("chiado") => Ok(Self::Chiado),
++            Some("devnet") => Ok(Self::Devnet),
++            Some("remote") => Ok(Self::Remote),
++            Some(other) => Err(eyre::eyre!(
++                "EEZ_L1_CHAIN={other:?}: expected testing, devnet, chiado or remote"
++            )),
+         }
+     }
+ }
+@@ -336,6 +356,58 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn remote_is_its_own_kind_and_testing_stays_the_default() {
++        for (raw, kind) in [
++            (Some("remote"), L1ChainKind::Remote),
++            (Some("devnet"), L1ChainKind::Devnet),
++            (Some("chiado"), L1ChainKind::Chiado),
++            (Some("testing"), L1ChainKind::Testing),
++            (Some(""), L1ChainKind::Testing),
++            (None, L1ChainKind::Testing),
++        ] {
++            assert_eq!(L1ChainKind::parse(raw).unwrap(), kind, "{raw:?}");
++        }
++        for raw in ["Remote", "sepolia", " remote"] {
++            assert!(L1ChainKind::parse(Some(raw)).is_err(), "{raw:?}");
++        }
++    }
++
++    /// Remote mode takes its fork schedule from `EEZ_L1_CHAIN_PATH=sepolia`:
++    /// blobs are allowed and posts carry the EIP-7594 cell-proof sidecar.
++    #[test]
++    fn the_sepolia_schedule_posts_cell_proof_blobs() {
++        use reth_chainspec::EthChainSpec as _;
++        use reth_cli::chainspec::ChainSpecParser as _;
++        use reth_ethereum_cli::chainspec::EthereumChainSpecParser;
++        let spec = EthereumChainSpecParser::parse("sepolia").expect("named chain");
++        assert_eq!(spec.chain().id(), 11_155_111);
++        let now = 1_796_860_800; // 2026-12-10
++        assert!(spec.is_osaka_active_at_timestamp(now));
++        let params = spec
++            .blob_params_at_timestamp(now)
++            .expect("blob fork active");
++        assert!(params.max_blobs_per_tx > 0 && params.max_blob_count > 0);
++    }
++
++    /// Without L1 state the entry client resolves no source head, so the
++    /// inbound path cannot simulate or admit a cross-chain transaction.
++    #[test]
++    fn the_remote_entry_client_has_no_source_head() {
++        let spec = reth_chainspec::SEPOLIA.clone();
++        let client = eez_composer::LocalChainClient::new_entry(
++            reth_storage_api::noop::NoopProvider::<reth_chainspec::ChainSpec>::new(spec.clone()),
++            eez_evm::EezEvmConfig::new(spec).expect("evm config"),
++            eez_protocol::rollup_id::RollupId(0),
++            Address::ZERO,
++            eez_protocol::ChainDialect::EvmL1Style,
++        );
++        let err = client
++            .current_declared_tx_gas_limit_cap()
++            .expect_err("no source head");
++        assert!(err.contains("missing"), "{err}");
++    }
++
+     /// The batch scan traces contract-posted batches over HTTP, so every
+     /// embedded L1 serves `debug` beside the standard modules.
+     #[test]
+diff --git a/crates/eez-node/src/lib.rs b/crates/eez-node/src/lib.rs
+index b80e5110..9810b741 100644
+--- a/crates/eez-node/src/lib.rs
++++ b/crates/eez-node/src/lib.rs
+@@ -48,6 +48,8 @@ use tracing::{Level, event};
+ enum EmbeddedL1<Ethereum, Chiado> {
+     Ethereum(Ethereum),
+     Chiado(Chiado),
++    /// No embedded node (`EEZ_L1_CHAIN=remote`); the L1 fork schedule only.
++    Remote(Arc<reth_chainspec::ChainSpec>),
+ }
+ 
+ /// Launch a production composer node.
+@@ -129,6 +131,26 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
+     let embedded_l1: EmbeddedL1<_, _> = {
+         let l1_cfg = build_embedded_l1_config()?;
+         match l1_cfg.kind {
++            l1_embedded::L1ChainKind::Remote => {
++                if env::var_os("EEZ_L1_CHAIN_PATH").is_none() {
++                    return Err(eyre::eyre!(
++                        "EEZ_L1_CHAIN=remote needs EEZ_L1_CHAIN_PATH (sepolia or an L1 genesis file) for the L1 fork schedule"
++                    ));
++                }
++                // No L1 source simulation, so no live 0x45 batch is safe.
++                if !RollupTiming::from_env()?.timeless_only() {
++                    return Err(eyre::eyre!(
++                        "EEZ_L1_CHAIN=remote needs EEZ_TIMELESS_ONLY=1: without an embedded L1 the composer posts timeless batches only"
++                    ));
++                }
++                event!(
++                    name: "eez.node.l1_remote",
++                    Level::INFO,
++                    l1_chain_id = %l1_cfg.dev_chain_spec.chain(),
++                    "no embedded L1: heads, reads and posts go to EEZ_L1_RPC_URL; L1 source simulation is off",
++                );
++                EmbeddedL1::Remote(l1_cfg.dev_chain_spec.clone())
++            }
+             l1_embedded::L1ChainKind::Devnet => {
+                 let node_cfg = l1_embedded::build_devnet_node_config(&l1_cfg)?;
+                 let db = reth_db::init_db(
+@@ -235,6 +257,7 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
+     let l1_source_chain_id = match &embedded_l1 {
+         EmbeddedL1::Ethereum(l1_handle) => l1_handle.node.chain_spec().chain().id(),
+         EmbeddedL1::Chiado(chiado_handle) => chiado_handle.node.chain_spec().inner.chain().id(),
++        EmbeddedL1::Remote(spec) => spec.chain().id(),
+     };
+     let l2_chain_id = builder.config().chain.chain().id();
+     let blob_da = eez_l1::config::blob_da_enabled()?;
+@@ -323,7 +346,18 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
+                 eez_protocol::ChainDialect::EvmL1Style,
+             )
+         }
++        // No L1 state: a source simulation finds no head and fails.
++        EmbeddedL1::Remote(spec) => LocalChainClient::new_entry(
++            reth_storage_api::noop::NoopProvider::<reth_chainspec::ChainSpec>::new(Arc::clone(
++                spec,
++            )),
++            eez_evm::EezEvmConfig::new(Arc::clone(spec))?,
++            l1_rollup_id,
++            eez_registry,
++            eez_protocol::ChainDialect::EvmL1Style,
++        ),
+     };
++    let fronts = !matches!(embedded_l1, EmbeddedL1::Remote(_));
+ 
+     // Submission RPC for postBatch and inbound source-chain reads. This can
+     // differ from the embedded L1 used for local source simulation (the E2E
+@@ -340,7 +374,7 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
+         chain_spec,
+         provider,
+         evm_config,
+-        l1_provider: alloy_provider::RootProvider::new_http(l1_rpc_url),
++        l1_provider: alloy_provider::RootProvider::new(eez_l1::rpc::l1_http_client(l1_rpc_url)),
+         task_executor,
+     };
+     let composer_side = composer::ComposerSide::bind(
+@@ -349,6 +383,7 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
+         l1_rollup_id,
+         l1_entry_client,
+         front_composer_info,
++        fronts,
+     )?;
+ 
+     // The committer reads reth's head, which a resumed backfill is still moving.
+@@ -365,6 +400,7 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
+     let l1_chain_spec: Arc<reth_chainspec::ChainSpec> = match &embedded_l1 {
+         EmbeddedL1::Ethereum(handle) => handle.node.chain_spec(),
+         EmbeddedL1::Chiado(handle) => Arc::new(handle.node.chain_spec().inner.clone()),
++        EmbeddedL1::Remote(spec) => Arc::clone(spec),
+     };
+     let sequencer_side = sequencer::SequencerSide::build(
+         &shared,
+@@ -457,7 +493,7 @@ fn build_embedded_l1_config() -> eyre::Result<l1_embedded::EmbeddedL1Config> {
+     // `devnet` (EthereumNode + external CL), or `chiado`
+     // (reth_gnosis::GnosisNode, real chiado state). The
+     // `dev_chain_spec` is consumed by testing/devnet paths.
+-    let kind = l1_embedded::L1ChainKind::from_env();
++    let kind = l1_embedded::L1ChainKind::from_env()?;
+ 
+     // JWT secret path — required for chiado/devnet (lighthouse engine API
+     // auth); optional for testing mode (no external CL).
+-- 
+2.51.0
+
