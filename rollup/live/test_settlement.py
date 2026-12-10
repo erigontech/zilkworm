@@ -769,6 +769,34 @@ class PublicSettleTest(unittest.TestCase):
         self.assertEqual((c, len(calls)), ("0x" + "cc" * 20, 2))
         self.assertTrue((Path(self.tmp.name) / "deployment.json").exists())
 
+    def test_signer_stderr_is_logged_with_timestamps_and_no_key(self):
+        d = Path(self.tmp.name)
+        key = "ab" * 32
+        (d / "k").write_text("0x" + key + "\n")
+        fake = d / "fake_signer.py"
+        fake.write_text("import sys\nk = open(sys.argv[sys.argv.index('--key-file') + 1]).read().strip()\n"
+                        "print('warn %s and %s' % (k, k[2:]), file=sys.stderr)\n"
+                        "print('{\"ok\": true, \"txHash\": \"0x1\", \"nonce\": 1}')\n")
+        ps = self.ps
+        del ps.send
+        ps.signer, ps.key_file = str(fake), str(d / "k")
+        ps.signer_log = self.sp.SignerLog(d / "logs" / "signer.log", str(d / "k"))
+        out = ps.send(0, b"\x01", to="0x" + "dd" * 20)
+        self.assertTrue(out["ok"])
+        text = (d / "logs" / "signer.log").read_text()
+        self.assertRegex(text, r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ warn <redacted> and <redacted>\n$")
+        self.assertNotIn(key, text)
+
+    def test_signer_log_rotates_at_the_size_limit_and_keeps_one_old_file(self):
+        log = self.sp.SignerLog(Path(self.tmp.name) / "logs" / "signer.log", max_bytes=200)
+        for i in range(40):
+            log.write(["line %d %s" % (i, "x" * 20)])
+        files = sorted(x.name for x in (Path(self.tmp.name) / "logs").iterdir())
+        self.assertEqual(files, ["signer.log", "signer.log.1"])
+        cur = (Path(self.tmp.name) / "logs" / "signer.log").read_text()
+        self.assertLessEqual(len(cur), 200 + 60)
+        self.assertIn("line 39 ", cur)
+
     def test_reused_contracts_are_config(self):
         r = self.sp.load_reuse("", settle_signer.load_chain("sepolia"))
         self.assertEqual(r["airbenderAdapter"], "0xcd4f815894b61e061bd18aa2a0f81e4fea7b7fad")

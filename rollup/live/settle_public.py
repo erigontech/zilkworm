@@ -32,6 +32,45 @@ class PublicSettleError(Exception):
     pass
 
 
+class SignerLog:
+    """Timestamped signer stderr in one file, rotated to .1 at max_bytes; the key never reaches it."""
+
+    def __init__(self, path, key_file="", max_bytes=1 << 20):
+        self.path, self.key_file, self.max_bytes = Path(path), key_file, max_bytes
+        self.lock = threading.Lock()
+        self.secrets = None
+
+    def redact(self, line):
+        if self.secrets is None:
+            try:
+                k = Path(self.key_file).read_text().strip()
+                k = k[2:] if k[:2].lower() == "0x" else k
+                self.secrets = ["0x" + k, k] if len(k) >= 16 else []
+            except (OSError, ValueError):
+                self.secrets = []
+        for k in self.secrets:
+            line = line.replace(k, "<redacted>")
+        return line
+
+    def write(self, lines):
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        text = "".join("%s %s\n" % (stamp, self.redact(ln.rstrip("\r\n"))) for ln in lines if ln.strip())
+        if not text:
+            return
+        try:
+            with self.lock:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    if self.path.stat().st_size >= self.max_bytes:
+                        os.replace(self.path, str(self.path) + ".1")
+                except FileNotFoundError:
+                    pass
+                with open(self.path, "a") as f:
+                    f.write(text)
+        except OSError:
+            pass
+
+
 def pv_fields(pv):
     """Anchor and terminal of a 256-byte v1 public-values stream."""
     b = ethtx.hexb(pv) if isinstance(pv, str) else pv
@@ -63,7 +102,7 @@ def gwei(w):
 
 class PublicSettle:
     def __init__(self, chain, rpc_url, key_file, contracts_dir, reuse, keys, caps, live_dir, tmp_dir, emit, on_done=None,
-                 signer=SIGNER, poll_s=2.0, retry_s=5.0):
+                 signer=SIGNER, poll_s=2.0, retry_s=5.0, log_dir=None):
         self.chain, self.chain_id, self.name = chain, chain["chainId"], chain["name"]
         self.url = rpc_url or chain["rpc"]
         self.wallet = chain["wallet"]
@@ -71,6 +110,7 @@ class PublicSettle:
         self.live, self.tmp = Path(live_dir), Path(tmp_dir)
         self.emit, self.on_done, self.signer, self.poll_s, self.retry_s = emit, on_done, signer, poll_s, retry_s
         self.journal = str(self.live / "settle_journal.json")
+        self.signer_log = SignerLog((Path(log_dir) if log_dir else self.live.parent / "logs") / "signer.log", key_file)
         self.rpc = settle_signer.Rpc(self.url)
         self.cv = threading.Condition()
         self.q = collections.deque()
@@ -475,6 +515,16 @@ class PublicSettle:
         with self.cv:
             self.nonce = chain
 
+    def drain(self, stream, keep, log):
+        """Reads a signer pipe to the end; stderr lines also go to signer.log as they arrive."""
+        try:
+            for ln in stream:
+                keep.append(ln)
+                if log:
+                    self.signer_log.write([ln])
+        except (OSError, ValueError):
+            pass
+
     def send(self, epoch, data, to=None, create=None, what="tx"):
         """One signer run; returns its JSON line, or error abandoned when a jump killed it."""
         try:
@@ -502,11 +552,21 @@ class PublicSettle:
                                              start_new_session=True)
                 self.proc_epoch, proc = epoch, self.proc
                 self.proc_create = bool(create)
+            errs, outs = [], []
+            ths = [threading.Thread(target=self.drain, args=(proc.stderr, errs, True), daemon=True, name="signer-stderr"),
+                   threading.Thread(target=self.drain, args=(proc.stdout, outs, False), daemon=True, name="signer-stdout")]
+            for t in ths:
+                t.start()
             try:
-                so, se = proc.communicate(timeout=limit)
+                proc.wait(timeout=limit)
             except subprocess.TimeoutExpired:
                 os.killpg(proc.pid, signal.SIGKILL)
-                so, se = proc.communicate()
+                proc.wait()
+            for t in ths:
+                t.join(5)
+            proc.stdout.close()
+            proc.stderr.close()
+            so, se = "".join(outs), "".join(errs)
             if proc.returncode in (-signal.SIGTERM, -signal.SIGKILL) and not self.current({"epoch": epoch}):
                 return {"ok": False, "error": "abandoned"}
             line = (so.strip().splitlines() or [""])[-1]
