@@ -5,289 +5,198 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>zilkworm-node</title>
 <link rel="stylesheet" href="/ui.css">
+<script src="/ui.js"></script>
 <style>
-body.stale .content{opacity:.6}
-.content{transition:opacity .2s}
-.view{display:flex;flex-direction:column;gap:16px;min-width:0}
-.val{font-weight:650;line-height:1.2;white-space:nowrap}
-.val small{font-size:13px;font-weight:400;color:var(--ink2);margin-left:3px}
-.lbl{font-size:13px;font-weight:600;color:var(--ink2)}
-.foot{font-size:12px;color:var(--ink3)}
-
-/* head */
-.head h1{margin-right:2px}
-
-
-/* KPI strip */
-.kpis{grid-template-columns:repeat(auto-fit,minmax(160px,1fr))}
-@media (min-width:1100px){ .kpis{grid-template-columns:1fr 1fr 1.45fr 1.6fr 1.1fr 1fr 1fr} }
-@media (max-width:1099px){ .kpi{border-top:1px solid var(--line);margin-top:-1px} .kpi.wide{grid-column:span 2} }
-.kpi.hero .val{font-size:32px;line-height:1.1}
-.bt{display:grid;grid-template-columns:repeat(4,minmax(0,max-content));gap:0 20px;margin-top:2px}
-.bt .val{font-size:22px;margin-top:0}
-.bt .sec{color:var(--ink2)}
-.kpi .foot{white-space:normal}
-
-/* main grid: charts left, side column right */
-.ovgrid{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:16px;align-items:start}
-.side{display:flex;flex-direction:column;gap:16px;min-width:0}
-.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:start}
-@media (max-width:1099px){ .ovgrid{grid-template-columns:minmax(0,1fr)} .side{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start} }
-@media (max-width:759px){ .side,.pair{grid-template-columns:minmax(0,1fr)} .kpi.hero,.kpi.lastb{grid-column:span 2} .kpi.hero .val{font-size:24px} .bt{gap:0 12px} .bt .val{font-size:19px} }
-.card{container-type:inline-size}
-.cardhead .tools{margin-left:auto;display:flex;align-items:center;gap:12px}
-.sect{font-size:12px;font-weight:600;color:var(--ink3);text-transform:uppercase;letter-spacing:.05em;margin:14px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
-.sect.first{margin-top:0;padding-top:0;border-top:0}
-
-/* charts */
-.ckey{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:12px;color:var(--ink2)}
-.ckey span{display:inline-flex;align-items:center;gap:6px}
-.key-line{width:14px;height:2px;border-radius:2px;background:var(--air)}
-.key-rect{width:12px;height:10px;border-radius:2px;background:var(--sunken);box-shadow:inset 0 0 0 1px var(--line2)}
-.key-dot{width:9px;height:9px;border-radius:3px;flex:none}
-.panel{position:relative}
-.ptitle{font-size:13px;color:var(--ink2);margin:14px 0 4px}
-.ptitle:first-child{margin-top:0}
-.ptitle b{color:var(--ink);font-weight:600}
-svg.chart{display:block;width:100%;overflow:visible}
-svg text{font:12px var(--sans);font-variant-numeric:tabular-nums}
-.ctip{min-width:170px;display:none;opacity:1}
-.ctip .th{opacity:.75;margin-bottom:3px}
-.ctip .tr{display:flex;align-items:center;gap:8px;line-height:1.6}
-.ctip .tr b{font-weight:650}
-.ctip .tr span.k{width:10px;height:2px;border-radius:2px;background:currentColor;opacity:.7;flex:none}
-.ctip .tr span.l{opacity:.75}
-#perTable{max-height:520px;overflow:auto}
-#perTable table.data th{top:0}
-
-/* stages */
-.bars{display:grid;grid-template-columns:minmax(90px,max-content) minmax(0,1fr) auto;gap:8px 12px;align-items:center;font-size:13px}
-.bars .n{color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.bars .bar{height:8px;background:var(--air);border-radius:0 4px 4px 0;min-width:2px}
-.bars .v{white-space:nowrap;text-align:right;font-weight:600}
-.bars .v small{color:var(--ink2);font-weight:400;margin-left:2px}
-
-/* system and txfeed */
-.cpurow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:16px;align-items:center}
-svg.cpu{display:block;width:100%;height:64px;overflow:visible}
-.cpurow .now{text-align:right;min-width:64px}
-.cpurow .now .val{font-size:22px}
-.capline{display:flex;justify-content:space-between;gap:8px;font-size:12px;color:var(--ink3);margin-top:4px;padding-right:80px}
-.meter{height:6px;border-radius:999px;background:var(--line);overflow:hidden;margin-top:8px;display:flex;gap:2px}
-.meter>div{height:100%}
-.mkey{display:flex;flex-wrap:wrap;gap:2px 12px;font-size:12.5px;color:var(--ink2);margin-top:6px}
-.mkey span{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.figs.ov{grid-template-columns:repeat(7,minmax(0,1fr))}
+.fig.bt{grid-column:span 2}
+.bt4{display:grid;grid-template-columns:repeat(4,minmax(0,max-content));gap:0 22px;margin-top:8px}
+.bt4 .cap{font-size:11px}
+.bt4 .v{margin-top:2px;font-size:clamp(20px,1.75vw,28px);overflow:visible}
+@media (max-width:1180px){ .figs.ov .fig{border-left:1px solid var(--rule);padding-left:16px;border-top:0} .figs.ov{grid-template-columns:repeat(3,minmax(0,1fr))} .figs.ov .fig:nth-child(3n+1){border-left:0;padding-left:0} .figs.ov .fig.bt{grid-column:span 1} .figs.ov .fig:nth-child(n+4){border-top:1px solid var(--rule)} }
+@media (max-width:759px){ .figs.ov{grid-template-columns:repeat(2,minmax(0,1fr))} .figs.ov .fig{border-left:1px solid var(--rule)!important;padding-left:14px!important;border-top:1px solid var(--rule)!important} .figs.ov .fig:nth-child(odd){border-left:0!important;padding-left:0!important} .figs.ov .fig:nth-child(-n+2){border-top:0!important} .figs.ov .fig.bt{grid-column:1/-1;border-left:0!important;padding-left:0!important} .figs.ov .fig.bt~.fig:nth-child(odd){border-left:1px solid var(--rule)!important;padding-left:14px!important} .figs.ov .fig.bt~.fig:nth-child(even){border-left:0!important;padding-left:0!important} .bt4{gap:0 14px} }
+#perTable{max-height:560px;overflow:auto}
+table.pt{width:100%;border-collapse:collapse;font:13px var(--mono)}
+table.pt th{position:sticky;top:0;background:var(--paper);font:600 11px var(--sans);letter-spacing:.1em;text-transform:uppercase;color:var(--ink2);text-align:right;padding:6px 0 4px 10px;border-bottom:1px solid var(--ink)}
+table.pt td{text-align:right;padding:3px 0 3px 10px;border-bottom:1px solid var(--rule)}
+table.pt th:first-child,table.pt td:first-child{text-align:left;padding-left:0}
+.mkey{display:flex;flex-wrap:wrap;gap:2px 14px;font-size:12.5px;color:var(--ink2)}
+.mkey span{display:inline-flex;align-items:center;gap:6px}
+.mkey i{width:9px;height:9px;display:inline-block}
 .mkey b{color:var(--ink);font-weight:600}
-.kv{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 16px}
-@container (min-width:330px){ .kv.k4{grid-template-columns:repeat(4,minmax(0,1fr))} }
-.kv .val{font-size:17px;margin-top:2px}
-.tile .val{font-size:22px;margin-top:4px}
-.rows{display:grid;gap:10px;font-size:13.5px}
-.rows .r{display:flex;align-items:center;gap:8px;min-width:0}
-.rows .r .nm{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.rows .r .m{color:var(--ink2);margin-left:auto;white-space:nowrap}
-.note{display:flex;align-items:center;gap:6px;font-size:13px;margin-top:10px;color:var(--ink2)}
-.note svg{width:14px;height:14px;flex:none}
-
-/* recent errors and node log facts, neutral */
-.errline{font:12.5px/1.5 var(--mono-f);word-break:break-all;padding:6px 0;border-bottom:1px solid var(--line);color:var(--ink2)}
-.errline:last-child{border-bottom:0}
-.hkv{display:flex;flex-wrap:wrap;gap:4px 18px;margin:12px 0 0;padding-top:10px;border-top:1px solid var(--line);font-size:13px}
-.hkv div{display:flex;align-items:baseline;gap:6px}
-.hkv dt{color:var(--ink3)}
-.hkv dd{margin:0;color:var(--ink2);font-weight:600}
-
-/* logs */
-.logbar .seg{max-width:100%;overflow-x:auto}
-.logbar{position:sticky;top:var(--bar-h);z-index:10;display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:8px 0;margin:-8px 0 0;background:var(--plane)}
-#lq{width:220px;max-width:100%}
-.logcard{padding:0;overflow:hidden;display:flex;flex-direction:column;height:calc(100vh - 200px);min-height:360px}
-@media (max-width:759px){ .logcard{height:calc(100vh - 290px)} }
-.loglist{flex:1;overflow:auto;font:12.5px/1.5 var(--mono-f);padding:6px 0}
-.lr{display:grid;grid-template-columns:72px 56px minmax(0,1fr);gap:10px;padding:1px 16px;align-items:baseline}
-.lr:hover{background:var(--hover)}
-.lr .t{color:var(--ink3)}
-.lr .lv{font-weight:600;color:var(--ink3)}
-.lr.warn .lv{color:var(--warn)}
-.lr.error .lv{color:var(--bad)}
+.tt .cpuv{font:520 26px/1 var(--serif);font-variation-settings:"opsz" 48}
+.lhead{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 28px;padding:30px 0 14px}
+.lhead h1{font:560 64px/.95 var(--serif);font-variation-settings:"opsz" 144;letter-spacing:-.025em}
+.lhead .about{flex:1 1 360px;min-width:0;display:flex;flex-direction:column;gap:4px}
+.lhead .note{font:400 18px/1.35 var(--serif);font-variation-settings:"opsz" 24;color:var(--ink);max-width:84ch;min-height:1.35em}
+.lhead .utc{font-size:13px;color:var(--ink2)}
+.tabs{display:flex;gap:4px 30px;border-bottom:1px solid var(--ink);overflow-x:auto;scrollbar-width:none}
+.tabs::-webkit-scrollbar{display:none}
+.tabs button{position:relative;border:0;background:none;padding:10px 0 9px;cursor:pointer;font:600 12.5px/1.2 var(--sans);letter-spacing:.11em;text-transform:uppercase;color:var(--ink2);white-space:nowrap}
+.tabs button:hover{color:var(--ink)}
+.tabs button[aria-pressed="true"]{color:var(--ink)}
+.tabs button[aria-pressed="true"]::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:3px;background:var(--ink)}
+.tabs button:focus-visible{outline-offset:-2px}
+.lbar{position:sticky;top:var(--top);z-index:20;display:flex;flex-wrap:wrap;align-items:center;gap:10px 22px;padding:12px 0 11px;background:var(--paper);border-bottom:1px solid var(--rule)}
+.lbar .grow{flex:1}
+.fld{display:flex;align-items:center;gap:9px}
+.fld>span{font:600 11px var(--sans);letter-spacing:.1em;text-transform:uppercase;color:var(--ink2)}
+.selw{position:relative;display:inline-flex}
+.selw select{appearance:none;-webkit-appearance:none;height:32px;border:0;border-bottom:1.5px solid var(--ink);border-radius:0;background:transparent;color:var(--ink);font:500 14px var(--sans);padding:0 24px 0 2px;cursor:pointer}
+.selw select option{background:var(--raised);color:var(--ink)}
+.selw svg{position:absolute;right:4px;top:12px;width:10px;height:10px;pointer-events:none;color:var(--ink2)}
+.fld input{width:220px;height:32px;border:0;border-bottom:1.5px solid var(--ink);border-radius:0;background:transparent;font:14px var(--mono);color:var(--ink);padding:0 4px}
+.fld input::placeholder{color:var(--ink3);font-family:var(--sans)}
+.lbar .btn{gap:8px}
+.lbar .btn svg{width:12px;height:12px}
+.lbar .btn[aria-pressed="true"]{background:var(--ink);color:var(--paper)}
+.sheet{height:var(--sheet-h,640px);min-height:300px;overflow-y:auto;overflow-x:hidden;font:12.75px/1.55 var(--mono);padding:8px 0 10px;outline:none;overscroll-behavior:contain}
+.sheet:focus-visible{outline:2px solid var(--accentT);outline-offset:3px}
+.lr{display:grid;grid-template-columns:62px 44px minmax(0,1fr);column-gap:14px;align-items:baseline;padding:2px 0;border-bottom:1px solid color-mix(in srgb,var(--rule) 55%,transparent)}
+.lr:hover{background:var(--band)}
+.lr .t{color:var(--ink3);white-space:nowrap}
+.lr .lv{font:600 13px/1 var(--sans);font-variant-caps:all-small-caps;letter-spacing:.09em;color:var(--ink3)}
+.lr.warn .lv{color:var(--warn);font-weight:700}
+.lr.error .lv{color:var(--crit);font-weight:700}
 .lr.debug .m{color:var(--ink3)}
-.lr .m{white-space:pre-wrap;word-break:break-word}
-.lr .more{border:0;background:none;color:var(--link);font:inherit;font-size:12px;cursor:pointer;padding:0 0 0 6px}
-.notime .lr{grid-template-columns:56px minmax(0,1fr)}.notime .lr .t{display:none}
-@media (max-width:759px){ .lr{grid-template-columns:56px 44px minmax(0,1fr);gap:8px;padding:1px 10px} .notime .lr{grid-template-columns:44px minmax(0,1fr)} }
-.logfoot{display:flex;align-items:center;gap:10px;padding:8px 16px;border-top:1px solid var(--line);font-size:13px;color:var(--ink3)}
-.loglist .empty{text-align:center;font-family:var(--sans)}
+.lr .m{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;color:var(--ink);border-left:1px solid var(--rule);padding-left:14px;min-width:0}
+.lr .more{border:0;background:none;padding:0 0 0 8px;cursor:pointer;font:600 13px/1 var(--sans);font-variant-caps:all-small-caps;letter-spacing:.08em;color:var(--accentT);text-decoration:underline;text-decoration-color:var(--rule2);text-underline-offset:3px}
+.lr .more:hover{text-decoration-color:var(--accentT)}
+.notime .lr{grid-template-columns:44px minmax(0,1fr)}
+.notime .lr .t{display:none}
+.sheet .empty{font-family:var(--sans);text-align:center;padding:48px 0}
+.lfoot{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;padding:10px 0 28px;border-top:2px solid var(--ink);font-size:13px;color:var(--ink2)}
+.lfoot .grow{flex:1}
+@media (max-width:759px){
+  .lhead{padding:20px 0 10px}
+  .lhead h1{font-size:48px}
+  .lhead .note{font-size:16px}
+  .tabs{gap:4px 22px}
+  .lbar{gap:10px 16px;padding:10px 0}
+  .fld{flex:1 1 auto}
+  .fld input{width:auto;flex:1;min-width:0}
+  .fld.q>span{display:none}
+  .sheet{font-size:12.5px}
+  .lr{grid-template-columns:40px 40px minmax(0,1fr);column-gap:8px}
+  .lr .t .ss{display:none}
+  .lr .m{padding-left:8px}
+  .notime .lr{grid-template-columns:40px minmax(0,1fr)}
+}
 </style>
 </head>
 <body>
-<header class="top" id="top" data-page="overview"></header><script src="/ui.js"></script>
-<main class="content">
-    <section id="v-overview" class="view">
-      <div class="head">
-        <h1>Overview</h1>
-        <span id="status" class="pill" role="status"></span>
-        <span class="grow"></span>
-        <div class="seg" id="win" role="group" aria-label="Number of blocks to show">
-          <button type="button" data-n="100">100 blocks</button>
-          <button type="button" data-n="300">300 blocks</button>
-          <button type="button" data-n="600">600 blocks</button>
-        </div>
+<header id="mast"></header>
+<main class="wrap">
+  <div id="v-overview">
+    <section class="front" aria-label="Node now">
+      <div>
+        <div class="kick" style="display:flex;align-items:center;gap:16px;margin-bottom:20px"><span class="cap">Node · execution</span><span class="pill idle" id="status" role="status"><i></i>Loading</span></div>
+        <div class="lede" title="Gas executed per second of block execution: node execution, not proving">Throughput</div>
+        <div class="display" id="heroV">–</div>
+        <p class="sub1"><span>Node execution, not proving</span><span id="heroS"></span></p>
       </div>
-      <section class="card kpis" id="kpis" aria-label="Key figures">
-        <div class="kpi" title="Highest block covered by a range proof from both ZisK and Airbender"><div class="lbl">Proved through</div><div class="val" id="kProved">–</div><div class="foot" id="kProvedF">loading</div></div>
-        <div class="kpi" title="Highest block whose range is settled 2 of 2 on the settlement chain"><div class="lbl">Settled through</div><div class="val" id="kSettled">–</div><div class="foot" id="kSettledF">loading</div></div>
-        <div class="kpi hero" title="Gas the node executed per second of block execution; this is the node's speed, not proving speed"><div class="lbl">Throughput</div><div class="val" id="heroV">–</div><div class="foot"><span>node execution, not proving</span> · <span id="heroS"></span></div></div>
-        <div class="kpi wide"><div class="lbl">Block time, ms</div>
-          <div class="bt">
-            <div><div class="foot">mean</div><div class="val" id="btMean">–</div></div>
-            <div><div class="foot" title="p50, nearest rank: value number ceil(p/100 * n) of the n sorted values">p50</div><div class="val" id="btP50">–</div></div>
-            <div><div class="foot" title="p95, nearest rank: value number ceil(p/100 * n) of the n sorted values">p95</div><div class="val" id="btP95">–</div></div>
-            <div><div class="foot" title="p99, nearest rank: value number ceil(p/100 * n) of the n sorted values">p99</div><div class="val sec" id="btP99">–</div></div>
-          </div>
-        </div>
-        <div class="kpi lastb"><div class="lbl">Last block processed</div><div class="val" id="headV">–</div><div class="foot"><span id="lastV">–</span> <span id="lastS"></span></div></div>
-        <div class="kpi"><div class="lbl">Gas per block, mean</div><div class="val" id="miniGas">–</div><div class="foot">steady blocks</div></div>
-        <div class="kpi"><div class="lbl">Txs per block, mean</div><div class="val" id="miniTxs">–</div><div class="foot">live blocks</div></div>
-      </section>
-      <div class="ovgrid">
-          <section class="card a-blocks">
-            <div class="cardhead">
-              <h2>Recent blocks</h2>
-              <span class="sub" id="perSub"></span>
-              <span class="tools"><span class="ckey"><span><i class="key-line"></i>live</span><span><i class="key-rect"></i>catching up</span></span>
-              <button class="iconbtn" id="tableToggle" type="button" aria-pressed="false">Table</button></span>
-            </div>
-            <div id="charts">
-              <div class="panel" tabindex="0" aria-label="Recent block charts; use the arrow keys to move between blocks">
-                <div class="ptitle"><b>Block processing time</b>, ms <span id="clipNote"></span></div><svg class="chart" id="cPay"></svg>
-                <div class="ptitle"><b>Throughput</b>, Mgas/s · 20-block rolling</div><svg class="chart" id="cMgas"></svg>
-                <div class="ptitle"><b>Page-cache faults</b>, per block · major faults while processing</div><svg class="chart" id="cFlt"></svg>
-                <div class="ptitle"><b>Disk reads</b>, MiB per block <span id="rdNote"></span></div><svg class="chart" id="cRd"></svg>
-              </div>
-            </div>
-            <div id="perTable" class="hidden"></div>
-          </section>
-          <div class="side">
-            <section class="card a-sys">
-              <div class="cardhead"><h2>System</h2><span class="sub" id="sysSub"></span></div>
-              <div id="svc"></div>
-            </section>
-            <section class="card a-stages">
-              <div class="cardhead"><h2>Processing stages</h2><span class="sub">average ms per block, steady blocks</span></div>
-              <div class="bars" id="phases"></div>
-            </section>
-          </div>
-      </div>
-      <div class="pair">
-        <section class="card a-txf">
-          <div class="cardhead"><h2>Txfeed</h2><span class="sub" id="txfSub"></span></div>
-          <div id="txf"></div>
-        </section>
-        <section class="card" id="errCard">
-          <div class="cardhead"><h2 id="errH">Recent errors</h2><span class="sub">last 30 min</span><span class="grow"></span><a class="iconbtn" href="#logs">Open logs</a></div>
-          <div id="errList"></div>
-          <dl class="hkv" aria-label="Node log counts">
-            <div title="Blocks the node reported VALID since the dashboard started reading its log (up to its last 32 MiB)"><dt>Valid</dt><dd id="hValid">–</dd></div>
-            <div title="Blocks the node reported INVALID, counted over the same log"><dt>Invalid</dt><dd id="hInv">–</dd></div>
-            <div title="Node log lines from the last 30 min that show an INVALID payload, a root mismatch or a crash"><dt>Errors</dt><dd id="hErr">–</dd></div>
-            <div id="hUpItem" title="Age of the node process"><dt>Uptime</dt><dd id="hUp">–</dd></div>
-          </dl>
-        </section>
+      <div class="lb">
+        <div class="lede">Last block processed</div>
+        <div class="display" id="headV">–</div>
+        <p class="sub1" id="lastS">&nbsp;</p>
       </div>
     </section>
 
-    <section id="v-logs" class="view hidden">
-      <div class="head"><h1>Logs</h1><span class="sub">Times are UTC</span></div>
-      <div class="logbar">
-        <div class="seg" id="lsrc" role="group" aria-label="Log source">
-        </div>
-        <select id="llevel" aria-label="Level">
-          <option value="all">All levels</option>
-          <option value="info" selected>Info and above</option>
-          <option value="warn">Warnings and errors</option>
-        </select>
-        <input type="search" id="lq" placeholder="Filter text" aria-label="Filter text">
-        <span class="grow"></span>
-        <button class="iconbtn" id="lpause" type="button" aria-pressed="false"></button>
-      </div>
-      <p class="foot" id="lnote"></p>
-      <section class="card logcard">
-        <div class="loglist" id="loglist" tabindex="0" aria-label="Log lines"></div>
-        <div class="logfoot"><span id="lcount"></span><span class="grow"></span><button class="iconbtn hidden" id="ljump" type="button">Jump to latest ↓</button></div>
-      </section>
-    </section>
-  </main>
-<div class="tooltip ctip" id="tip"></div>
+    <div class="figs ov" aria-label="Key figures">
+      <div class="fig" title="Highest block covered by a range proof from both ZisK and Airbender"><span class="cap">Proved through</span><div class="v" id="kProved">–</div><div class="f" id="kProvedF">loading</div></div>
+      <div class="fig" title="Highest block whose range is settled 2 of 2 on the settlement chain"><span class="cap">Settled through</span><div class="v" id="kSettled">–</div><div class="f" id="kSettledF">loading</div></div>
+      <div class="fig bt"><span class="cap">Block time, ms</span>
+        <div class="bt4">
+          <div><span class="cap">mean</span><div class="v" id="btMean">–</div></div>
+          <div><span class="cap" title="p50, nearest rank: value number ceil(p/100 * n) of the n sorted values">p50</span><div class="v" id="btP50">–</div></div>
+          <div><span class="cap" title="p95, nearest rank: value number ceil(p/100 * n) of the n sorted values">p95</span><div class="v" id="btP95">–</div></div>
+          <div><span class="cap" title="p99, nearest rank: value number ceil(p/100 * n) of the n sorted values">p99</span><div class="v" id="btP99" style="color:var(--ink2)">–</div></div>
+        </div></div>
+      <div class="fig"><span class="cap">Gas per block, mean</span><div class="v" id="miniGas">–</div><div class="f">steady blocks</div></div>
+      <div class="fig"><span class="cap">Txs per block, mean</span><div class="v" id="miniTxs">–</div><div class="f">live blocks</div></div>
+      <div class="fig"><span class="cap">Node log</span><div class="v" id="hValid">–</div><div class="f">blocks reported valid</div></div>
+    </div>
 
+    <div class="ovgrid">
+      <section class="sec" aria-labelledby="rbH">
+        <div class="sech"><h2 id="rbH">Recent blocks</h2><span class="sub" id="perSub"></span><span class="grow"></span>
+          <div class="seg" id="win" role="group" aria-label="Number of blocks to show"><button type="button" data-n="100">100</button><button type="button" data-n="300">300</button><button type="button" data-n="600">600</button></div>
+          <button class="btn" id="tableToggle" type="button" aria-pressed="false">Table</button></div>
+        <div class="mkey" style="margin:2px 0 4px"><span><i style="background:var(--ink)"></i>live</span><span><i style="background:var(--band);box-shadow:inset 0 0 0 1px var(--rule2)"></i>catching up</span><span id="clipNote"></span></div>
+        <div id="charts" class="mult" tabindex="0" aria-label="Recent block charts; use the arrow keys to move between blocks">
+          <div class="row"><div class="t">Block processing time<small>ms per block</small></div><svg id="cPay"></svg></div>
+          <div class="row"><div class="t">Throughput<small>Mgas/s, 20-block rolling</small></div><svg id="cMgas"></svg></div>
+          <div class="row"><div class="t">Page-cache faults<small>major faults per block</small></div><svg id="cFlt"></svg></div>
+          <div class="row" id="rdRow"><div class="t">Disk reads<small id="rdNote">MiB per block</small></div><svg id="cRd"></svg></div>
+        </div>
+        <div id="perTable" class="hidden"></div>
+      </section>
+      <div class="ovside">
+        <section class="sec" aria-labelledby="sysH"><div class="sech"><h2 id="sysH">System</h2><span class="sub" id="sysSub"></span></div><div id="svc"></div></section>
+        <section class="sec" aria-labelledby="stH"><div class="sech"><h2 id="stH">Processing stages</h2><span class="sub">average ms per block, steady blocks</span></div><table class="tt" id="phases"></table></section>
+      </div>
+    </div>
+    <div class="cols3" style="margin-bottom:72px">
+      <section class="sec" aria-labelledby="txH"><div class="sech"><h2 id="txH">Txfeed</h2></div><div id="txf"></div></section>
+      <section class="sec" aria-labelledby="errH"><div class="sech"><h2 id="errH">Recent errors</h2><span class="sub">last 30 min</span><span class="grow"></span><a class="btn" href="/#logs">Open logs</a></div>
+        <div id="errList"></div>
+        <table class="tt" aria-label="Node log counts"><tbody>
+          <tr title="Blocks the node reported VALID since the dashboard started reading its log (up to its last 32 MiB)"><td class="k">Valid</td><td class="v" id="hValid2">–</td></tr>
+          <tr title="Blocks the node reported INVALID, counted over the same log"><td class="k">Invalid</td><td class="v" id="hInv">–</td></tr>
+          <tr title="Node log lines from the last 30 min that show an INVALID payload, a root mismatch or a crash"><td class="k">Errors</td><td class="v" id="hErr">–</td></tr>
+          <tr id="hUpItem" title="Age of the node process"><td class="k">Uptime</td><td class="v" id="hUp">–</td></tr>
+        </tbody></table>
+      </section>
+    </div>
+  </div>
+  <div id="v-logs" class="hidden">
+    <section class="lhead" aria-labelledby="lh">
+      <h1 id="lh">Logs</h1>
+      <div class="about"><p class="note" id="lnote" aria-live="polite"></p><p class="utc">Times are UTC</p></div>
+    </section>
+    <div class="tabs" id="lsrc" role="group" aria-label="Log source"></div>
+    <div class="lbar" id="lbar">
+      <label class="fld"><span>Level</span><span class="selw"><select id="llevel">
+        <option value="all">All levels</option>
+        <option value="info" selected>Info and above</option>
+        <option value="warn">Warnings and errors</option>
+      </select><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 3.2L5 6.8l3.5-3.6" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></span></label>
+      <label class="fld q"><span>Filter</span><input type="search" id="lq" placeholder="Filter text" aria-label="Filter text"></label>
+      <span class="grow"></span>
+      <button class="btn" id="lpause" type="button" aria-pressed="false"></button>
+    </div>
+    <div class="sheet" id="loglist" tabindex="0" aria-label="Log lines"></div>
+    <div class="lfoot"><span id="lcount"></span><span class="grow"></span><button class="btn hidden" id="ljump" type="button">Jump to latest ↓</button></div>
+  </div>
+</main>
 <script>
 "use strict";
-const NS = "http://www.w3.org/2000/svg";
-const $ = id => document.getElementById(id);
-const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
-const store = {get(k){try{return localStorage.getItem(k)}catch(e){return null}}, set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
-
-// DOM helpers: strings go in as text nodes, never as HTML
-function h(tag, attrs, ...kids){
-  const e = document.createElement(tag);
-  for (const k in (attrs||{})) { if (k === "class") e.className = attrs[k]; else if (k === "style") e.style.cssText = attrs[k]; else e.setAttribute(k, attrs[k]); }
-  for (const c of kids.flat()) if (c != null) e.append(c);
-  return e;
-}
-function s(tag, attrs, parent){ const e = document.createElementNS(NS, tag); for (const k in (attrs||{})) e.setAttribute(k, attrs[k]); if (parent) parent.appendChild(e); return e; }
-function clear(e){ while (e.firstChild) e.removeChild(e.firstChild); return e; }
-
-const ICON = {
-  good: '<circle cx="8" cy="8" r="7" fill="var(--good)"/><path d="M4.8 8.2l2.1 2.1 4.3-4.6" stroke="#fff" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
-  warning: '<circle cx="8" cy="8" r="7" fill="var(--warning)"/><path d="M8 4.3v4.4" stroke="#0b0b0b" stroke-width="1.8" stroke-linecap="round"/><circle cx="8" cy="11.3" r="1" fill="#0b0b0b"/>',
-  critical: '<circle cx="8" cy="8" r="7" fill="var(--critical)"/><path d="M5.5 5.5l5 5M10.5 5.5l-5 5" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/>',
-  idle: '<circle cx="8" cy="8" r="6.2" fill="none" stroke="var(--ink3)" stroke-width="1.6"/>'
-};
-function icon(kind){ const e = s("svg", {viewBox:"0 0 16 16", "aria-hidden":"true"}); e.innerHTML = ICON[kind]; return e; }
-
-const fmt = (v, d=1) => v == null || isNaN(v) ? "–" : Number(v).toLocaleString("en-US", {minimumFractionDigits:d, maximumFractionDigits:d});
-const int = v => v == null ? "–" : Number(v).toLocaleString("en-US");
-function dur(sec){ if (sec == null) return "–"; const d=Math.floor(sec/86400), hh=Math.floor(sec%86400/3600), m=Math.floor(sec%3600/60);
+const {$, h, s, clear, int, fmt, css, store, svgIcon} = UI;
+UI.shell(location.hash === "#logs" ? "logs" : "overview");
+function dur(sec){ if (sec == null) return "–"; const d = Math.floor(sec/86400), hh = Math.floor(sec%86400/3600), m = Math.floor(sec%3600/60);
   return d ? `${d}d ${hh}h` : hh ? `${hh}h ${m}m` : `${m}m ${Math.floor(sec%60)}s`; }
-// nearest rank, as the tracker
-function q(xs, p){ if (!xs.length) return null; const a = xs.slice().sort((x,y)=>x-y); return a[Math.min(a.length-1, Math.max(0, Math.ceil(p/100*a.length) - 1))]; }
-// rare spikes must not flatten the bulk
+const q = (xs, p) => UI.nearest(xs, p);
 function bulkMax(vs, m){ const p95 = q(vs, 95), p50 = q(vs, 50); if (p95 == null || !(p95 > 0)) return m*1.08 || 1; return m > p95*3 ? Math.max(p95*2.5, p50*4) : m*1.08; }
 function niceTicks(max, count=4){
-  if (!(max > 0)) return {max:1, ticks:[0,1]};
-  const raw = max/count, p = Math.pow(10, Math.floor(Math.log10(raw))), m = raw/p;
-  const step = (m <= 1 ? 1 : m <= 2 ? 2 : m <= 2.5 ? 2.5 : m <= 5 ? 5 : 10) * p;
+  if (!(max > 0)) return {max:1, ticks:[0, 1]};
+  const raw = max/count, p = Math.pow(10, Math.floor(Math.log10(raw))), m = raw/p, step = (m <= 1 ? 1 : m <= 2 ? 2 : m <= 2.5 ? 2.5 : m <= 5 ? 5 : 10) * p;
   const top = Math.ceil(max/step - 1e-9) * step, ticks = [];
   for (let v = 0; v <= top + step/1e6; v += step) ticks.push(+v.toFixed(6));
-  return {max: top, ticks};
+  return {max:top, ticks};
 }
 const tickFmt = v => v >= 10000 ? (v/1000).toLocaleString("en-US") + "K" : v.toLocaleString("en-US");
-const sevOf = (p, warn, crit) => p >= crit ? "--critical" : p >= warn ? "--warning" : "--s1";
+const STAGES = {exec:"Execution", reap:"Memory cleanup (after reply)", prewarm:"State prewarm", root:"State root", prefetch:"Prefetch", bal:"Access list",
+  front:"Pre-processing", parse:"Parse payload", decode:"Decode", sync:"Sync wait", note:"Bookkeeping", senders:"Sender recovery",
+  setup:"Setup", ancestors:"Ancestors", hdr:"Header checks", tail:"Finalize", witness:"Witness", probe:"Probe", teardown:"Teardown",
+  cache_merge:"Cache merge", writeset:"Write set", body_enc:"Body encoding", undo_proj:"Undo log", pool_note:"Tx pool", reap_inline:"Commit (inline)"};
 
-let netShown = null, S = null, N = +(store.get("zdash.n") || 300), hoverBlock = null, lastOk = 0, lastErr = "", tableView = false, view = "overview";
-if (![100,300,600].includes(N)) N = 300;
-
-function setTitle(){ document.title = (view === "logs" ? "Logs · " : "") + "zilkworm-node" + (netShown ? " · " + netShown : ""); }
-
-// ---------- routing (top bar)
-function route(){
-  view = location.hash === "#logs" ? "logs" : "overview";
-  UI.current(view);
-  $("v-overview").classList.toggle("hidden", view !== "overview");
-  $("v-logs").classList.toggle("hidden", view !== "logs");
-  setTitle();
-  setHover(null);
-  if (view === "logs") loadLogs(true); else if (S) render();
-}
-addEventListener("hashchange", route);
-
-// ---------- overview
+let S = null, N = +(store.get("zdash.n") || 300), hoverBlock = null, lastOk = 0, lastErr = "", tableView = false, DATA = [], view = "overview", netShown = null;
+if (![100, 300, 600].includes(N)) N = 300;
 function paintSeg(){ for (const b of $("win").querySelectorAll("button")) b.setAttribute("aria-pressed", String(+b.dataset.n === N)); }
 $("win").onclick = e => { const b = e.target.closest("button"); if (!b) return; N = +b.dataset.n; store.set("zdash.n", String(N)); paintSeg(); tick(); };
-$("tableToggle").onclick = () => { tableView = !tableView; $("tableToggle").setAttribute("aria-pressed", String(tableView));
-  $("tableToggle").textContent = tableView ? "Chart" : "Table"; $("charts").classList.toggle("hidden", tableView); $("perTable").classList.toggle("hidden", !tableView); if (S) render(); };
+$("tableToggle").onclick = () => { tableView = !tableView; $("tableToggle").setAttribute("aria-pressed", String(tableView)); $("tableToggle").textContent = tableView ? "Charts" : "Table";
+  $("charts").classList.toggle("hidden", tableView); $("perTable").classList.toggle("hidden", !tableView); if (S) render(); };
 
 function rows(){
-  // throughput: running sum(gas) / sum(time) over the last ROLL live blocks
   const ROLL = 20, win = []; let g = 0, t = 0;
   return (S.series || []).slice(-N).map(p => {
     const r = {block:p[0], pay:p[1], lag:p[2]/1000, gas:p[3], txs:p[4], follow:p[2] < 12000 && !p[5], warm:!!p[5], roll:null, flt:p[6] ?? null, rd:p[7] ?? null};
@@ -296,95 +205,65 @@ function rows(){
     return r;
   });
 }
-
-// right-edge labels: push apart to stay legible
-function endLabels(svg, ends, x, top, bottom){
-  const GAP = 13; ends.sort((a, b) => a.y - b.y);
-  for (let i = 1; i < ends.length; i++) ends[i].y = Math.max(ends[i].y, ends[i-1].y + GAP);
-  const over = ends.length ? ends[ends.length-1].y - (bottom + 4) : 0;
-  if (over > 0) for (let i = ends.length-1; i >= 0; i--) ends[i].y = Math.min(ends[i].y, i === ends.length-1 ? ends[i].y - over : ends[i+1].y - GAP);
-  for (const e of ends){ const t = s("text", {x, y:Math.max(top + 4, e.y) + 3.5, ...e.a}, svg); t.textContent = e.text; }
-}
+// small multiples on one block axis; only the last shows it
 const PANELS = [];
 function panel(svg, data, opt){
   clear(svg);
-  const w = svg.clientWidth || 600, H = opt.height, L = 46, R = 70, T = 8, B = opt.showX ? 24 : 6;
+  const w = svg.clientWidth || 600, H = opt.height, L = 46, R = 74, T = 8, B = opt.showX ? 24 : 6;
   svg.setAttribute("viewBox", `0 0 ${w} ${H}`); svg.setAttribute("height", H);
-  const n = data.length, pw = w - L - R, ph = H - T - B;
-  const x = i => L + (n > 1 ? pw * i/(n-1) : pw/2);
-  const {max, ticks} = niceTicks(opt.max, opt.ticks || 4);
-  const y = v => T + ph - ph * Math.min(v, max)/max;
-  const step = pw/Math.max(1, n-1);
+  const n = data.length, pw = w - L - R, ph = H - T - B, x = i => L + (n > 1 ? pw * i/(n-1) : pw/2);
+  const {max, ticks} = niceTicks(opt.max, opt.ticks || 3), y = v => T + ph - ph * Math.min(v, max)/max, step = pw/Math.max(1, n-1);
   let run = null;
-  data.forEach((r, i) => {
-    if (!r.follow && run == null) run = i;
-    if ((r.follow || i === n-1) && run != null){ const end = r.follow ? i-1 : i;
-      s("rect", {x: x(run) - step/2, y:T, width: Math.max(2, x(end)-x(run) + step), height:ph, fill:css("--shade")}, svg); run = null; }
-  });
+  data.forEach((r, i) => { if (!r.follow && run == null) run = i;
+    if ((r.follow || i === n-1) && run != null){ const end = r.follow ? i-1 : i; s("rect", {x:x(run) - step/2, y:T, width:Math.max(2, x(end) - x(run) + step), height:ph, fill:css("--band")}, svg); run = null; } });
   for (let i = 1; i < n; i++){ const gap = data[i].block - data[i-1].block - 1; if (gap <= 0) continue;
-    s("rect", {x: x(i) - step/2 - 2, y:T, width: 4, height:ph, fill:css("--shade")}, svg);
-    s("line", {x1:x(i)-step/2, x2:x(i)-step/2, y1:T, y2:T+ph, stroke:css("--axis"), "stroke-width":1}, svg);
-    if (opt.gapLabels){ const t = s("text", {x:x(i)-step/2 - 4, y:T+10, "text-anchor":"end", fill:css("--ink2")}, svg); t.textContent = `${int(gap)} blocks synced`; } }
+    s("line", {x1:x(i) - step/2, x2:x(i) - step/2, y1:T, y2:T + ph, stroke:css("--ink2"), "stroke-width":1, "stroke-dasharray":"2 2"}, svg);
+    if (opt.gapLabels){ const t = s("text", {x:x(i) - step/2 - 4, y:T + 10, "text-anchor":"end", class:"ann"}, svg); t.textContent = `${int(gap)} blocks synced`; } }
   for (const v of ticks){
-    s("line", {x1:L, x2:L+pw, y1:y(v), y2:y(v), stroke: v === 0 ? css("--axis") : css("--grid"), "stroke-width":1}, svg);
-    const t = s("text", {x:L-8, y:y(v)+3.5, "text-anchor":"end", fill:css("--ink2")}, svg); t.textContent = tickFmt(v);
+    s("line", {x1:L, x2:L + pw, y1:y(v), y2:y(v), stroke:v === 0 ? css("--ink") : css("--rule"), "stroke-width":1, "stroke-dasharray":v === 0 ? "" : "1 3"}, svg);
+    const t = s("text", {x:L - 8, y:y(v) + 4, "text-anchor":"end"}, svg); t.textContent = tickFmt(v);
   }
   const ends = [];
-  for (const ref of (opt.refs || [])){
-    if (ref.v == null || ref.v > max) continue;
-    s("line", {x1:L, x2:L+pw, y1:y(ref.v), y2:y(ref.v), stroke:css("--ink2"), "stroke-width":1, "stroke-opacity":.6}, svg);
-    ends.push({y:y(ref.v), text:ref.label, a:{fill:css("--ink2")}});
-  }
+  for (const ref of opt.refs || []){ if (ref.v == null || ref.v > max) continue;
+    s("line", {x1:L, x2:L + pw, y1:y(ref.v), y2:y(ref.v), stroke:css("--ink2"), "stroke-width":1, "stroke-dasharray":"1 3"}, svg);
+    ends.push({x:L + pw + 8, y:y(ref.v), text:ref.label, color:css("--ink2"), cls:"ann"}); }
   const val = opt.value; let d = "", area = "", seg = [];
-  const flush = () => { if (seg.length > 1 && opt.area){ area += "M" + x(seg[0]) + " " + y(0) + seg.map(i => "L" + x(i).toFixed(1) + " " + y(val(data[i])).toFixed(1)).join("") + "L" + x(seg[seg.length-1]) + " " + y(0) + "Z"; } seg = []; };
+  const flush = () => { if (seg.length > 1) area += "M" + x(seg[0]) + " " + y(0) + seg.map(i => "L" + x(i).toFixed(1) + " " + y(val(data[i])).toFixed(1)).join("") + "L" + x(seg[seg.length-1]) + " " + y(0) + "Z"; seg = []; };
   data.forEach((r, i) => { const v = val(r); if (v == null){ flush(); return; } d += (seg.length ? "L" : "M") + x(i).toFixed(1) + " " + y(v).toFixed(1); seg.push(i); });
   flush();
-  if (area) s("path", {d:area, fill:css("--s1"), "fill-opacity":.1, stroke:"none"}, svg);
-  s("path", {d, fill:"none", stroke:css("--s1"), "stroke-width":2, "stroke-linejoin":"round", "stroke-linecap":"round"}, svg);
-  if (opt.clipEl) opt.clipEl.textContent = data.some(r => val(r) != null && val(r) > max) ? `· peaks above ${tickFmt(max)} are cut off (hover for the value)` : "";
+  const id = "ga" + svg.id, gr = s("linearGradient", {id, x1:0, y1:0, x2:0, y2:1}, s("defs", null, svg));
+  s("stop", {offset:"0", "stop-color":css("--ink"), "stop-opacity":.2}, gr); s("stop", {offset:"1", "stop-color":css("--ink"), "stop-opacity":.02}, gr);
+  if (area) s("path", {d:area, fill:`url(#${id})`}, svg);
+  s("path", {d, fill:"none", stroke:css("--ink"), "stroke-width":1.4, "stroke-linejoin":"round"}, svg);
+  if (opt.clipEl) opt.clipEl.textContent = data.some(r => val(r) != null && val(r) > max) ? `peaks above ${tickFmt(max)} ms are cut off; hover for the value` : "";
   for (let i = n-1; i >= 0; i--){ const v = val(data[i]); if (v == null) continue;
-    s("circle", {cx:x(i), cy:y(v), r:4, fill:css("--s1"), stroke:css("--surface"), "stroke-width":2}, svg);
-    ends.push({y:y(v), text:opt.endFmt(v), a:{fill:css("--ink"), "font-weight":600}});
-    break; }
-  endLabels(svg, ends, L+pw+6, T, T+ph);
+    s("circle", {cx:x(i), cy:y(v), r:3.5, fill:css("--ink"), stroke:css("--paper"), "stroke-width":1.5}, svg);
+    ends.push({x:L + pw + 8, y:y(v), text:opt.endFmt(v), color:css("--ink")}); break; }
+  UI.endLabels(svg, ends, T, T + ph);
   if (opt.showX && n > 1){
     const k = Math.max(2, Math.min(5, n, Math.floor(pw/120) + 1));
-    for (let j = 0; j < k; j++){ const i = Math.round((n-1) * j/(k-1)); const t = s("text", {x:x(i), y:H-6, "text-anchor": j === 0 ? "start" : j === k-1 ? "end" : "middle", fill:css("--ink2")}, svg); t.textContent = int(data[i].block); }
+    for (let j = 0; j < k; j++){ const i = Math.round((n-1) * j/(k-1)); const t = s("text", {x:x(i), y:H - 6, "text-anchor":j === 0 ? "start" : j === k-1 ? "end" : "middle"}, svg); t.textContent = int(data[i].block); }
   }
-  const g = s("g", {visibility:"hidden"}, svg);
-  const line = s("line", {y1:T, y2:T+ph, stroke:css("--ink2"), "stroke-width":1}, g);
-  const dot = s("circle", {r:4, fill:css("--s1"), stroke:css("--surface"), "stroke-width":2}, g);
+  const g = s("g", {visibility:"hidden"}, svg), line = s("line", {y1:T, y2:T + ph, stroke:css("--ink"), "stroke-width":1}, g), dot = s("circle", {r:4, fill:css("--ink"), stroke:css("--paper"), "stroke-width":2}, g);
   const hit = s("rect", {x:L, y:0, width:pw, height:H, fill:"transparent"}, svg);
-  hit.addEventListener("pointermove", e => { const r = svg.getBoundingClientRect(); const i = Math.round((e.clientX - r.left - L)/pw * (n-1)); setHover(Math.max(0, Math.min(n-1, i)), e); });
+  hit.addEventListener("pointermove", e => { const r = svg.getBoundingClientRect(); setHover(Math.max(0, Math.min(n-1, Math.round((e.clientX - r.left - L)/pw * (n-1)))), e); });
   hit.addEventListener("pointerleave", () => setHover(null));
-  PANELS.push({show(i){ if (i == null){ g.setAttribute("visibility","hidden"); return; } const v = val(data[i]);
+  PANELS.push({show(i){ if (i == null){ g.setAttribute("visibility", "hidden"); return; } const v = val(data[i]);
     line.setAttribute("x1", x(i)); line.setAttribute("x2", x(i));
-    if (v == null) dot.setAttribute("visibility","hidden"); else { dot.setAttribute("visibility","visible"); dot.setAttribute("cx", x(i)); dot.setAttribute("cy", y(v)); }
-    g.setAttribute("visibility","visible"); }, x});
+    if (v == null) dot.setAttribute("visibility", "hidden"); else { dot.setAttribute("visibility", "visible"); dot.setAttribute("cx", x(i)); dot.setAttribute("cy", y(v)); }
+    g.setAttribute("visibility", "visible"); }, x});
 }
-
-let DATA = [];
 function setHover(i, ev){
   hoverBlock = i == null ? null : DATA[i].block;
   for (const p of PANELS) p.show(i);
-  const tip = $("tip");
-  if (i == null){ tip.style.display = "none"; return; }
+  if (i == null){ UI.tipHide(); return; }
   const r = DATA[i];
-  clear(tip).append(
-    h("div", {class:"th"}, `Block ${int(r.block)}` + (r.follow ? "" : " · syncing")),
-    h("div", {class:"tr"}, h("span", {class:"k"}), h("b", null, fmt(r.pay) + " ms"), h("span", {class:"l"}, "processing")),
-    h("div", {class:"tr"}, h("span", {class:"k"}), h("b", null, r.roll == null ? "–" : fmt(r.roll, 0) + " Mgas/s"), h("span", {class:"l"}, "throughput")),
-    r.flt != null ? h("div", {class:"tr"}, h("span", {class:"k"}), h("b", null, int(r.flt)), h("span", {class:"l"}, "page-cache faults")) : null,
-    r.rd != null ? h("div", {class:"tr"}, h("span", {class:"k"}), h("b", null, fmt(r.rd, 1) + " MiB"), h("span", {class:"l"}, "disk reads")) : null,
-    h("div", {class:"tr"}, h("span", {class:"k"}), h("b", null, fmt(r.lag) + " s"), h("span", {class:"l"}, "delay")),
-    h("div", {class:"th", style:"margin:4px 0 0"}, `${fmt(r.gas)} Mgas · ${r.txs} txs`));
-  tip.style.display = "block";
-  let px, py;
-  if (ev){ px = ev.clientX; py = ev.clientY; } else { const b = $("cPay").getBoundingClientRect(); px = b.left + PANELS[0].x(i); py = b.top + 20; }
-  tip.style.left = Math.max(8, Math.min(innerWidth - tip.offsetWidth - 8, px + 14)) + "px";
-  tip.style.top = Math.max(8, Math.min(innerHeight - tip.offsetHeight - 8, py + 14)) + "px";
+  UI.chartTip(ev, $("cPay"), PANELS[0] ? PANELS[0].x(i) : 0, `Block ${int(r.block)}` + (r.follow ? "" : " · syncing"), [
+    [fmt(r.pay) + " ms", "processing"], [r.roll == null ? "–" : fmt(r.roll, 0) + " Mgas/s", "throughput"],
+    r.flt != null ? [int(r.flt), "page-cache faults"] : null, r.rd != null ? [fmt(r.rd, 1) + " MiB", "disk reads"] : null,
+    [fmt(r.lag) + " s", "delay"], [`${fmt(r.gas)} Mgas`, `${r.txs} txs`]].filter(Boolean));
 }
-const pnl = document.querySelector(".panel");
+const pnl = $("charts");
 pnl.addEventListener("keydown", e => {
   if (!DATA.length) return;
   let i = hoverBlock == null ? DATA.length-1 : DATA.findIndex(r => r.block === hoverBlock);
@@ -394,225 +273,161 @@ pnl.addEventListener("keydown", e => {
 });
 pnl.addEventListener("blur", () => setHover(null));
 
-const STAGES = {exec:"Execution", reap:"Memory cleanup (after reply)", prewarm:"State prewarm", root:"State root", prefetch:"Prefetch", bal:"Access list",
-  front:"Pre-processing", parse:"Parse payload", decode:"Decode", sync:"Sync wait", note:"Bookkeeping", senders:"Sender recovery",
-  setup:"Setup", ancestors:"Ancestors", hdr:"Header checks", tail:"Finalize", witness:"Witness", probe:"Probe", teardown:"Teardown",
-  cache_merge:"Cache merge", writeset:"Write set", body_enc:"Body encoding", undo_proj:"Undo log", pool_note:"Tx pool", reap_inline:"Commit (inline)"};
-
-const TONE = {good:"ok", warning:"warn", critical:"bad", idle:""};
-function setStatus(kind, text){
-  $("status").className = "pill " + TONE[kind];
-  clear($("status")).append(icon(kind), text);
-}
-
-// node CPU % over the last few minutes; hover shows a sample in the value slot
-function cpuChart(svg, vals, step, nowEl, capEl, nowVal, avgLbl){
-  clear(svg);
-  const paintNow = (v, cap) => { clear(nowEl).append(h("div", {class:"val"}, v, h("small", null, "%")), h("div", {class:"foot"}, cap)); };
-  paintNow(nowVal, avgLbl);
-  const n = vals.length, w = svg.clientWidth || 300, H = 64, L = 34, R = 6, T = 4, B = 4, pw = w - L - R, ph = H - T - B;
-  svg.setAttribute("viewBox", `0 0 ${w} ${H}`);
-  const ago = sec => sec >= 60 ? `${Math.round(sec/60)} min ago` : `${Math.round(sec)} s ago`;
-  capEl.firstChild.textContent = n > 1 ? ago((n-1)*step) : ""; capEl.lastChild.textContent = n > 1 ? "now" : "";
-  if (n < 2) return;
-  const {max, ticks} = niceTicks(Math.max(100, ...vals), 2);
-  const x = i => L + pw * i/(n-1), y = v => T + ph - ph * Math.min(v, max)/max;
-  for (const v of ticks){
-    s("line", {x1:L, x2:L+pw, y1:y(v), y2:y(v), stroke: v === 0 ? css("--axis") : css("--grid"), "stroke-width":1}, svg);
-    const t = s("text", {x:L-6, y:y(v)+3.5, "text-anchor":"end", fill:css("--ink2")}, svg); t.textContent = v + "%";
-  }
-  const pts = vals.map((v, i) => x(i).toFixed(1) + " " + y(v).toFixed(1));
-  s("path", {d:`M${x(0)} ${y(0)}L` + pts.join("L") + `L${x(n-1)} ${y(0)}Z`, fill:css("--s1"), "fill-opacity":.1}, svg);
-  s("path", {d:"M" + pts.join("L"), fill:"none", stroke:css("--s1"), "stroke-width":2, "stroke-linejoin":"round", "stroke-linecap":"round"}, svg);
-  s("circle", {cx:x(n-1), cy:y(vals[n-1]), r:4, fill:css("--s1"), stroke:css("--surface"), "stroke-width":2}, svg);
-  const g = s("g", {visibility:"hidden"}, svg), ln = s("line", {y1:T, y2:T+ph, stroke:css("--ink2"), "stroke-width":1}, g);
-  const dot = s("circle", {r:4, fill:css("--s1"), stroke:css("--surface"), "stroke-width":2}, g);
-  const hit = s("rect", {x:L, y:0, width:pw, height:H, fill:"transparent"}, svg);
-  hit.addEventListener("pointermove", e => { const r = svg.getBoundingClientRect(), i = Math.max(0, Math.min(n-1, Math.round((e.clientX - r.left - L)/pw * (n-1))));
-    ln.setAttribute("x1", x(i)); ln.setAttribute("x2", x(i)); dot.setAttribute("cx", x(i)); dot.setAttribute("cy", y(vals[i])); g.setAttribute("visibility", "visible");
-    paintNow(fmt(vals[i], 0), i === n-1 ? "latest 2 s" : ago((n-1-i)*step)); });
-  hit.addEventListener("pointerleave", () => { g.setAttribute("visibility", "hidden"); paintNow(nowVal, avgLbl); });
-}
-
+function setStatus(kind, text){ const e = UI.clear($("status")); e.className = "pill " + (kind === "good" ? "good" : "idle"); e.append(UI.h("i"), text); }
 function renderChrome(){
   const st = S.status || {}, node = S.node_container ? (st.containers || {})[S.node_container] : null, bad = S.bad || [];
   const down = S.node_container && (!node || node.status !== "running"), stale = S.log_age_s != null && S.log_age_s > 300;
   const kind = down ? "critical" : !S.last ? "idle" : stale || !S.following ? "warning" : "good";
-  setStatus(kind, down ? "Node " + (node ? node.status : "not found") : !S.last ? "No blocks yet"
-    : stale ? "Log is quiet" : S.following ? "In sync" : "Syncing");
-  const stc = S.statuses || {}, inv = stc.INVALID || 0;
-  $("hErr").textContent = int(bad.length);
-  $("hValid").textContent = int(stc.VALID || 0);
-  $("hInv").textContent = int(inv);
-  // uptime = the node process's age (resets on swaps, container and crash restarts); else the swap tag's age, else the container's
-  const upS = node && node.status === "running" ? (node.proc_up_s ?? (S.build ? Math.min(S.build.since_s, node.up_s) : node.up_s)) : null;
-  const upV = upS ?? (S.build ? S.build.since_s : null);
+  setStatus(kind, down ? "Node " + (node ? node.status : "not found") : !S.last ? "No blocks yet" : stale ? "Log is quiet" : S.following ? "In sync" : "Syncing");
+  const stc = S.statuses || {};
+  $("hErr").textContent = int(bad.length); $("hValid").textContent = int(stc.VALID || 0); $("hValid2").textContent = int(stc.VALID || 0); $("hInv").textContent = int(stc.INVALID || 0);
+  const upS = node && node.status === "running" ? (node.proc_up_s ?? (S.build ? Math.min(S.build.since_s, node.up_s) : node.up_s)) : null, upV = upS ?? (S.build ? S.build.since_s : null);
   $("hUp").textContent = dur(upV); $("hUpItem").classList.toggle("hidden", upV == null);
-  const ver = S.version || (S.build ? `build ${S.build.tag}` : node && node.status === "running" ? node.image || "" : "");
-  $("version").textContent = ver; $("version").title = ver;
-  $("network").textContent = S.network || "";
   if (S.network !== netShown){ netShown = S.network; setTitle(); }
   paintSources(S.sources || []);
+  UI.chrome({network:S.network, version:S.version || (S.build ? `build ${S.build.tag}` : node && node.status === "running" ? node.image || "" : "")});
 }
-
-// stat tile: label, value with unit, optional meter segments [{pct, color}] and foot
-function tile(label, value, unit, opts){
-  const o = opts || {}, kids = [h("div", {class:"lbl"}, label), h("div", {class:"val"}, value, unit ? h("small", null, unit) : null)];
-  if (o.foot) kids.push(h("div", {class:"foot"}, o.foot));
-  if (o.meter) kids.push(h("div", {class:"meter"}, ...o.meter.filter(m => m.pct > 0).map(m => h("div", {style:`width:${Math.min(100, m.pct)}%;background:var(${m.color})`}))));
-  if (o.key) kids.push(o.key);
-  return h("div", {class:"tile", title: o.title || ""}, ...kids);
-}
-const kvc = (label, value, unit, title) => h("div", {title: title || ""}, h("div", {class:"lbl"}, label), h("div", {class:"val"}, value, unit ? h("small", null, unit) : null));
-const mkey = items => h("div", {class:"mkey"}, ...items.map(([c, t, v]) => h("span", null, h("i", {class:"key-dot", style:`background:var(${c})` + (c === "--grid" ? ";box-shadow:inset 0 0 0 1px var(--line2)" : "")}), t, v != null ? h("b", null, v) : null)));
+const swatch = c => h("i", {style:`background:var(${c})` + (c === "--rule" ? ";box-shadow:inset 0 0 0 1px var(--rule2)" : "")});
+const mkey = items => h("div", {class:"mkey"}, ...items.map(([c, t, v]) => h("span", null, swatch(c), t, v != null ? h("b", null, v) : null)));
+const trow = (k, v, unit, title) => h("tr", {title:title || null}, h("td", {class:"k"}, k), h("td", {class:"v"}, v, unit ? h("small", null, unit) : null));
 
 function render(){
   renderChrome();
   const st = S.status || {}, bad = S.bad || [], wn = S.wn, data = rows(); DATA = data;
   clear($("heroV")).append(wn && wn.mgas_s != null ? fmt(wn.mgas_s) : "–", h("small", null, "Mgas/s"));
   const stl = (S.stalls || []).slice(-3).map(x => `${int(x[0])} +${int(x[1])} blocks (${Math.round(x[2] / 60)} min)`).join(", ");
-  $("heroS").textContent = (wn ? `average over the last ${wn.n} steady blocks` : "no steady blocks yet")
-    + (S.warm_left ? ` · warming up: ${S.warm_left} blocks left, not counted` : "") + (stl ? ` · stalled at ${stl}` : "");
+  $("heroS").textContent = " · " + (wn ? `average over the last ${wn.n} steady blocks` : "no steady blocks yet") + (S.warm_left ? ` · warming up: ${S.warm_left} blocks left, not counted` : "") + (stl ? ` · stalled at ${stl}` : "");
   clear($("miniGas")).append(wn ? fmt(wn.mgas_blk) : "–", h("small", null, "Mgas"));
   const live = data.filter(r => r.follow);
   clear($("miniTxs")).append(live.length ? fmt(live.reduce((a, r) => a + r.txs, 0) / live.length, 0) : "–", h("small", null, "txs"));
-
   const L = S.last;
-  if (L){
-    $("headV").textContent = int(L.block);
-    $("lastV").textContent = `${fmt(L.pay)} ms`;
-    $("lastS").textContent = `· ${fmt(L.lag/1000)} s delay · ${fmt(L.gas/1e6)} Mgas · ${L.txs} txs`;
-  }
-  for (const [id, k] of [["btMean","mean"], ["btP50","p50"], ["btP95","p95"], ["btP99","p99"]]) $(id).textContent = wn ? fmt(wn[k]) : "–";
+  if (L){ $("headV").textContent = int(L.block); $("lastS").textContent = `${fmt(L.pay)} ms · ${fmt(L.lag/1000)} s delay · ${fmt(L.gas/1e6)} Mgas · ${L.txs} txs`; }
+  for (const [id, k] of [["btMean", "mean"], ["btP50", "p50"], ["btP95", "p95"], ["btP99", "p99"]]) $(id).textContent = wn ? fmt(wn[k]) : "–";
 
   PANELS.length = 0;
-  $("perSub").textContent = `${data.length} blocks`;
+  $("perSub").textContent = `last ${data.length} blocks, one shared axis`;
   if (!tableView){
     const pays = data.filter(r => r.follow).map(r => r.pay), pmax = Math.max(...data.map(r => r.pay), 1);
-    panel($("cPay"), data, {height:200, clipEl:$("clipNote"), gapLabels:true, max: bulkMax(pays, pmax), value:r => r.pay, area:true, endFmt:v => fmt(v) + " ms",
-      refs: wn ? [{v:wn.p50, label:`p50 ${fmt(wn.p50)}`}, {v:wn.p95, label:`p95 ${fmt(wn.p95)}`}] : []});
+    const rds = data.map(r => r.rd).filter(v => v != null), flts = data.map(r => r.flt).filter(v => v != null);
+    panel($("cPay"), data, {height:170, clipEl:$("clipNote"), gapLabels:true, max:bulkMax(pays, pmax), value:r => r.pay, ticks:4, endFmt:v => fmt(v) + " ms",
+      refs:wn ? [{v:wn.p50, label:`p50 ${fmt(wn.p50)}`}, {v:wn.p95, label:`p95 ${fmt(wn.p95)}`}] : []});
     const rolls = data.map(r => r.roll).filter(v => v != null), r99 = q(rolls, 99) || 1, rmax = Math.max(1, ...rolls);
-    panel($("cMgas"), data, {height:150, max: rmax > r99*1.6 ? r99*1.25 : rmax*1.08, value:r => r.roll, area:true, endFmt:v => fmt(v, 0),
-      refs: wn && wn.mgas_s != null ? [{v:wn.mgas_s, label:`avg ${fmt(wn.mgas_s, 0)}`}] : []});
-    // faults and disk reads: scale to p99 so one cold block does not flatten the rest
+    panel($("cMgas"), data, {height:120, max:rmax > r99*1.6 ? r99*1.25 : rmax*1.08, value:r => r.roll, endFmt:v => fmt(v, 0),
+      refs:wn && wn.mgas_s != null ? [{v:wn.mgas_s, label:`avg ${fmt(wn.mgas_s, 0)}`}] : []});
     const sc = vs => { const p = q(vs, 99) || 1, m = Math.max(1, ...vs); return m > p*1.6 ? p*1.25 : m*1.08; };
-    const flts = data.map(r => r.flt).filter(v => v != null), rds = data.map(r => r.rd).filter(v => v != null);
-    panel($("cFlt"), data, {height:118, max:sc(flts), value:r => r.flt, area:true, ticks:3, endFmt:v => int(Math.round(v)), showX:!rds.length});
-    $("rdNote").textContent = rds.length ? "" : "· not logged by this build yet";
-    $("cRd").classList.toggle("hidden", !rds.length);
-    if (rds.length) panel($("cRd"), data, {height:118, max:sc(rds), value:r => r.rd, area:true, showX:true, ticks:3, endFmt:v => fmt(v, 1) + " MiB"});
+    panel($("cFlt"), data, {height:96, max:sc(flts), value:r => r.flt, ticks:2, endFmt:v => int(Math.round(v)), showX:!rds.length});
+    $("rdRow").classList.toggle("hidden", !rds.length);
+    if (rds.length) panel($("cRd"), data, {height:120, max:sc(rds), value:r => r.rd, showX:true, ticks:2, endFmt:v => fmt(v, 1) + " MiB"});
     if (hoverBlock != null){ const i = data.findIndex(r => r.block === hoverBlock); if (i >= 0) for (const p of PANELS) p.show(i); }
   } else {
-    clear($("perTable")).append(h("table", {class:"data"},
-      h("thead", null, h("tr", null, ["Block","Time ms","Throughput Mgas/s","Mgas","Txs","Delay s"].map((c, k) => h("th", {class: k ? "num" : null}, c)))),
-      h("tbody", null, data.slice().reverse().map(r => h("tr", null, h("td", {class:"mono"}, int(r.block)), h("td", {class:"num"}, fmt(r.pay)), h("td", {class:"num"}, r.roll == null ? "–" : fmt(r.roll, 0)),
-        h("td", {class:"num"}, fmt(r.gas)), h("td", {class:"num"}, String(r.txs)), h("td", {class:"num"}, fmt(r.lag)))))));
+    clear($("perTable")).append(h("table", {class:"pt"}, h("thead", null, h("tr", null, ["Block", "Time ms", "Throughput Mgas/s", "Mgas", "Txs", "Delay s"].map(c => h("th", null, c)))),
+      h("tbody", null, data.slice().reverse().map(r => h("tr", null, h("td", null, int(r.block)), h("td", null, fmt(r.pay)), h("td", null, r.roll == null ? "–" : fmt(r.roll, 0)), h("td", null, fmt(r.gas)), h("td", null, String(r.txs)), h("td", null, fmt(r.lag)))))));
   }
 
   const ph = S.phases || [], top = ph.length ? ph[0][1] : 1;
-  clear($("phases")).append(...ph.flatMap(([k, v]) => [h("span", {class:"n", title:k}, STAGES[k] || k),
-    h("div", null, h("div", {class:"bar", style:`width:${Math.max(0.5, v/top*100)}%`})), h("span", {class:"v"}, fmt(v, 2), h("small", null, "ms"))]));
-  if (!ph.length) $("phases").append(h("span", {class:"n"}, "no steady blocks yet"));
+  clear($("phases")).append(h("tbody", null, ph.length ? ph.map(([k, v]) => h("tr", null, h("td", {class:"k", title:k}, STAGES[k] || k), h("td", {class:"bar"}, h("i", {style:`width:${Math.max(0.5, v/top*100)}%`})), h("td", {class:"v"}, fmt(v, 2), h("small", null, "ms"))))
+    : h("tr", null, h("td", {class:"k"}, "no steady blocks yet"))));
 
-  // system: node CPU chart, node memory, storage
+  // system: CPU, memory, storage as typeset tables
   const out = [], disks = Object.entries(st.disk || {}), us = st.usage;
   $("sysSub").textContent = us ? `${us.window_s} s average of ${us.sample_s || 2} s samples` : "";
   if (us && us.node){
-    const nd = us.node, svg = s("svg", {class:"cpu", "aria-label":"Node CPU, last minutes"}), now = h("div", {class:"now"});
-    const cap = h("div", {class:"capline"}, h("span"), h("span"));
-    out.push(h("div", {class:"sect first"}, "CPU"), h("div", {class:"cpurow"}, svg, now), cap,
-      h("div", {class:"foot", style:"margin-top:8px"}, [`${us.cores} cores`, us.cpu_model, "100% = one core busy"].filter(Boolean).join(" · ")));
-    requestAnimationFrame(() => cpuChart(svg, nd.cpu_series || [], us.sample_s || 2, now, cap, fmt(nd.cpu_pct, 0), `${us.window_s} s avg`));
+    const nd = us.node, svg = s("svg", {class:"cpu", "aria-label":"Node CPU, last minutes"});
     const cp = nd.max_gib || us.host.mem_total_gib, pa = nd.anon_gib / cp * 100, pf = Math.min(100 - pa, nd.file_gib / cp * 100);
-    const sev = sevOf(pa, 75, 90);  // page cache filling the cap is normal; colour by process memory
-    out.push(h("div", {class:"sect"}, "Memory"), tile("Node memory, process", fmt(nd.anon_gib, 1), `GiB of ${fmt(cp, 0)} GiB ${nd.max_gib ? "cap" : "host"}`, {title:"cgroup memory.current; the page cache is reclaimable",
-      meter:[{pct:pa, color:sev}, {pct:pf, color:"--s1soft"}],
-      key: mkey([[sev, "process", `${fmt(nd.anon_gib, 1)} GiB`], ["--s1soft", "page cache", `${fmt(nd.file_gib, 1)} GiB`], ["--grid", "free", `${fmt(Math.max(0, cp - nd.mem_gib), 1)} GiB`]])}));
+    out.push(h("table", {class:"tt"}, h("thead", null, h("tr", null, h("th", {colspan:"2"}, "CPU"))), h("tbody", null,
+      h("tr", null, h("td", null, svg), h("td", {class:"v", style:"width:90px"}, h("span", {class:"cpuv"}, fmt(nd.cpu_pct, 0)), h("small", null, "%"))),
+      h("tr", null, h("td", {colspan:"2", class:"k", style:"font-size:12.5px"}, [`now: ${us.window_s} s avg`, `${us.cores} cores`, us.cpu_model, "100% = one core busy"].filter(Boolean).join(" · "))))));
+    requestAnimationFrame(() => cpuChart(svg, nd.cpu_series || [], us.sample_s || 2));
+    out.push(h("table", {class:"tt", title:"cgroup memory.current; the page cache is reclaimable"}, h("thead", null, h("tr", null, h("th", {colspan:"2"}, "Memory"))), h("tbody", null,
+      trow("Node memory, process", fmt(nd.anon_gib, 1), `GiB of ${fmt(cp, 0)} GiB ${nd.max_gib ? "cap" : "host"}`),
+      h("tr", null, h("td", {colspan:"2"}, h("div", {class:"meter"}, h("i", {style:`width:${Math.min(100, pa)}%;background:var(--ink)`}), h("i", {style:`width:${pf}%;background:var(--rule2)`})),
+        mkey([["--ink", "process", `${fmt(nd.anon_gib, 1)} GiB`], ["--rule2", "page cache", `${fmt(nd.file_gib, 1)} GiB`], ["--rule", "free", `${fmt(Math.max(0, cp - nd.mem_gib), 1)} GiB`]]))))));
   }
-  // storage per filesystem: size, free share, database vs other files
   const fs = new Map();
   for (const [k, v] of disks){ const key = v.dev ?? k; if (!fs.has(key)) fs.set(key, []); fs.get(key).push([k, v]); }
   if (fs.size){
-    out.push(h("div", {class:out.length ? "sect" : "sect first"}, "Storage"));
+    const body = h("tbody");
     for (const grp of fs.values()){
       const v0 = grp[0][1], free = Math.max(0, 100 - v0.pct), mount = grp.find(([, v]) => v.mount);
       const total = v0.total_gib ?? v0.free_g * 100 / Math.max(1, v0.pct === 100 ? 1 : 100 - v0.pct), used = v0.used_gib ?? total - v0.free_g;
-      // only this node's outputs (config disks: "Export ..." paths = exports, the rest = database) and free space
       const sz = ex => grp.filter(([k, v]) => !v.mount && v.size_gib != null && /^export/i.test(k) === ex).reduce((a, [, v]) => a + v.size_gib, 0);
       const db = sz(false), exp = sz(true), gib = g => g < 10 ? `${fmt(g, 1)} GiB` : `${int(Math.round(g))} GiB`, pc = g => g / total * 100;
-      const segs = [["--s1", "database", db]].concat(exp ? [["--s1soft", "exports", exp]] : [], [["--grid", "free", Math.max(0, total - used)]]);
-      out.push(h("div", {title:"database = node store + extent dirs; exports = witnesses, diffs, checkpoints; refreshed every 2 min"},
-        h("div", {class:"rows"}, h("div", {class:"r"}, h("span", {class:"nm"}, (mount ? mount[0] : grp[0][0]) + " disk"),
-          h("span", {class:"m"}, `${gib(total)} · `, h("b", {style:"color:var(--ink)"}, `${free}% free`)))),
-        h("div", {class:"meter", style:"height:8px;margin-top:8px"}, ...segs.slice(0, -1).filter(x => x[2] > 0).map(([c, , g]) => h("div", {style:`width:${pc(g)}%;background:var(${c})`}))),
-        mkey(segs.map(([c, t, g]) => [c, t, gib(g)])),
-        v0.pct >= 80 ? h("div", {class:"note"}, icon(v0.pct >= 90 ? "critical" : "warning"), `disk ${v0.pct}% full`) : null));
+      const segs = [["--ink", "database", db]].concat(exp ? [["--rule2", "exports", exp]] : [], [["--rule", "free", Math.max(0, total - used)]]);
+      body.append(h("tr", {title:"database = node store + extent dirs; exports = witnesses, diffs, checkpoints; refreshed every 2 min"}, h("td", {class:"k"}, (mount ? mount[0] : grp[0][0]) + " disk"), h("td", {class:"v"}, `${gib(total)} · `, h("b", null, `${free}% free`))),
+        h("tr", null, h("td", {colspan:"2"}, h("div", {class:"meter"}, ...segs.slice(0, -1).filter(x => x[2] > 0).map(([c, , g]) => h("i", {style:`width:${pc(g)}%;background:var(${c})`}))),
+          mkey(segs.map(([c, t, g]) => [c, t, gib(g)])), v0.pct >= 80 ? h("div", {class:"small"}, `disk ${v0.pct}% full`) : null)));
     }
+    out.push(h("table", {class:"tt"}, h("thead", null, h("tr", null, h("th", {colspan:"2"}, "Storage"))), body));
   }
   const bx = st.box;
   if (bx){
-    out.push(h("div", {class:out.length ? "sect" : "sect first"}, "Proving box disk"));
+    const body = h("tbody");
     for (const [nm, f] of [["Job store volume", bx.jobs], ["Box " + (bx.root_path || "/root"), bx.root]].filter(x => x[1]))
-      out.push(h("div", {title:"from the prove server health"}, h("div", {class:"rows"}, h("div", {class:"r"}, h("span", {class:"nm"}, nm),
-        h("span", {class:"m"}, `${fmt(f.total_gib, 0)} GiB · `, h("b", {style:"color:var(--ink)"}, `${fmt(f.free_gib, 0)} GiB free`)))),
-        h("div", {class:"meter", style:"height:8px;margin-top:8px"}, h("div", {style:`width:${f.pct}%;background:var(--s1)`})),
-        f.pct >= 80 ? h("div", {class:"note"}, icon(f.pct >= 90 ? "critical" : "warning"), `box disk ${f.pct}% full`) : null));
-    if (bx.job_store_gib != null) out.push(h("div", {class:"foot"}, `job store ${fmt(bx.job_store_gib, 1)} GiB`));
+      body.append(h("tr", {title:"from the prove server health"}, h("td", {class:"k"}, nm), h("td", {class:"v"}, `${fmt(f.total_gib, 0)} GiB · `, h("b", null, `${fmt(f.free_gib, 0)} GiB free`))),
+        h("tr", null, h("td", {colspan:"2"}, h("div", {class:"meter"}, h("i", {style:`width:${f.pct}%;background:var(--ink)`})), f.pct >= 80 ? h("div", {class:"small"}, `box disk ${f.pct}% full`) : null)));
+    if (bx.job_store_gib != null) body.append(trow("Job store", fmt(bx.job_store_gib, 1), "GiB"));
+    out.push(h("table", {class:"tt"}, h("thead", null, h("tr", null, h("th", {colspan:"2"}, "Proving box disk"))), body));
   }
-  if (!out.length) out.push(h("div", {class:"small"}, "no system data"));
+  if (!out.length) out.push(h("p", {class:"small"}, "no system data"));
   clear($("svc")).append(...out);
 
-  // txfeed: held now, block txs from the pool (last / average), gossip, totals since start
-  const tf = st.txfeed, pl = S.pool, ic = S.incl, il = S.incl_last, tx = [];
-  $("txfSub").textContent = "";
-  if (pl){
-    tx.push(h("div", {class:"sect first"}, "Held now"));
-    tx.push(h("div", {class:"kv"}, kvc("Pending txs", int(pl.pending ?? 0), null, "txs the pool holds right now"), kvc("Blob txs", int(pl.blobs ?? 0), null, "blob txs held right now")));
-  }
-  if (ic){
-    tx.push(h("div", {class:tx.length ? "sect" : "sect first"}, "Block txs from the pool"));
-    tx.push(h("div", {class:"kv", title:"share of each block's txs the pool already held"},
-      kvc("Last block", il ? fmt(il.hits_pct, 1) : "–", "%"), kvc(`Average, last ${ic.n}`, fmt(ic.hits_pct, 1), "%")));
-  }
-  if (tf){
-    tx.push(h("div", {class:"sect"}, "Gossip"));
-    const g = [];
-    if (tf.received_s != null){ g.push(kvc("In", fmt(tf.received_s, 0), "tx/s")); g.push(kvc("Accepted", fmt(tf.accepted_s, 0), "tx/s")); }
-    g.push(kvc("Buffered", int(tf.buffered ?? 0), null, "posts held while the node was down"));
-    g.push(kvc("Outages", int(tf.outages ?? 0), null, "Times the feed lost the node and buffered posts, counted since the feed process started"));
-    tx.push(h("div", {class:"kv k4"}, ...g));
-    tx.push(h("div", {class:"foot"}, "Outages: node outages the feed buffered through, since the feed started."));
-    if (tf.age_s > 120) tx.push(h("div", {class:"note"}, icon("warning"), `feed log quiet for ${dur(tf.age_s)}`));
-  }
-  if (pl){
-    tx.push(h("div", {class:"sect"}, "Since the node started"));
-    tx.push(h("div", {class:"kv k4"}, kvc("Accepted", int(pl.accepted ?? 0)), kvc("Included", int(pl.included ?? 0)),
-      kvc("Expired", int(pl.expired ?? 0)), kvc("Rejected", int(pl.rejected ?? 0))));
-  }
-  if (!tx.length) tx.push(h("div", {class:"small"}, "no pool data in the logs"));
-  clear($("txf")).append(...tx);
+  // txfeed as a typeset table
+  const tf = st.txfeed, pl = S.pool, ic = S.incl, il = S.incl_last, tb = h("tbody");
+  const head = t => h("tr", null, h("th", {colspan:"2"}, t));
+  if (pl){ tb.append(head("Held now"), trow("Pending txs", int(pl.pending ?? 0), null, "txs the pool holds right now"), trow("Blob txs", int(pl.blobs ?? 0), null, "blob txs held right now")); }
+  if (ic){ tb.append(head("Block txs from the pool"), trow("Last block", il ? fmt(il.hits_pct, 1) : "–", "%", "share of each block's txs the pool already held"), trow(`Average, last ${ic.n}`, fmt(ic.hits_pct, 1), "%", "share of each block's txs the pool already held")); }
+  if (tf){ tb.append(head("Gossip"));
+    if (tf.received_s != null) tb.append(trow("In", fmt(tf.received_s, 0), "tx/s"), trow("Accepted", fmt(tf.accepted_s, 0), "tx/s"));
+    tb.append(trow("Buffered", int(tf.buffered ?? 0), null, "posts held while the node was down"), trow("Outages", int(tf.outages ?? 0), null, "Times the feed lost the node and buffered posts, counted since the feed process started"));
+    if (tf.age_s > 120) tb.append(h("tr", null, h("td", {colspan:"2", class:"k"}, `feed log quiet for ${dur(tf.age_s)}`))); }
+  if (pl){ tb.append(head("Since the node started"), trow("Accepted", int(pl.accepted ?? 0)), trow("Included", int(pl.included ?? 0)), trow("Expired", int(pl.expired ?? 0)), trow("Rejected", int(pl.rejected ?? 0))); }
+  clear($("txf")).append(tb.children.length ? h("table", {class:"tt"}, tb) : h("p", {class:"small"}, "no pool data in the logs"),
+    tf ? h("p", {class:"small", style:"margin-top:8px"}, "Outages: node outages the feed buffered through, since the feed started.") : null);
 
-  clear($("errList")).append(...bad.slice().reverse().map(b => h("div", {class:"errline"}, `${b[0] === "seed" ? "" : b[0] + "  "}${b[1]}`)));
-  if (!bad.length) $("errList").append(h("div", {class:"small"}, "None in the last 30 min."));
+  clear($("errList")).append(...bad.slice().reverse().map(b => h("div", {class:"errl"}, `${b[0] === "seed" ? "" : b[0] + "  "}${b[1]}`)));
+  if (!bad.length) $("errList").append(h("p", {class:"small", style:"font-style:italic;padding:6px 0 4px"}, "None in the last 30 min."));
+}
+function cpuChart(svg, vals, step){
+  clear(svg);
+  const n = vals.length, w = svg.clientWidth || 260, H = 56, L = 30, R = 4, T = 4, B = 14, pw = w - L - R, ph = H - T - B;
+  svg.setAttribute("viewBox", `0 0 ${w} ${H}`);
+  if (n < 2) return;
+  const {max, ticks} = niceTicks(Math.max(100, ...vals), 2), x = i => L + pw * i/(n-1), y = v => T + ph - ph * Math.min(v, max)/max;
+  for (const v of ticks){ s("line", {x1:L, x2:L + pw, y1:y(v), y2:y(v), stroke:v === 0 ? css("--ink") : css("--rule"), "stroke-dasharray":v === 0 ? "" : "1 3"}, svg);
+    const t = s("text", {x:L - 5, y:y(v) + 4, "text-anchor":"end"}, svg); t.textContent = v + "%"; }
+  const pts = vals.map((v, i) => x(i).toFixed(1) + " " + y(v).toFixed(1));
+  s("path", {d:`M${x(0)} ${y(0)}L` + pts.join("L") + `L${x(n-1)} ${y(0)}Z`, fill:css("--ink"), "fill-opacity":.1}, svg);
+  s("path", {d:"M" + pts.join("L"), fill:"none", stroke:css("--ink"), "stroke-width":1.4}, svg);
+  const a = s("text", {x:L, y:H - 1}, svg); a.textContent = (n-1)*step >= 60 ? `${Math.round((n-1)*step/60)} min ago` : `${Math.round((n-1)*step)} s ago`;
+  const b = s("text", {x:L + pw, y:H - 1, "text-anchor":"end"}, svg); b.textContent = "now";
 }
 
 async function tick(){
   try {
-    const r = await fetch("api?n=" + N, {cache:"no-store"});
+    const r = await fetch("/api?n=" + N, {cache:"no-store"});
     if (!r.ok) throw new Error(r.status);
-    S = await r.json(); lastOk = Date.now(); lastErr = ""; document.body.classList.remove("stale");
+    S = await r.json(); lastOk = Date.now(); lastErr = "";
     if (view === "overview") render(); else renderChrome();
-  } catch (e) {
-    document.body.classList.add("stale"); lastErr = String(e.message || e);
-    setStatus("warning", "Dashboard not reachable");
-  }
+  } catch (e) { lastErr = String(e.message || e); setStatus("warning", "Dashboard not reachable"); }
 }
+async function paintProofs(){
+  try {
+    const r = await fetch("/api/proofs?limit=1", {cache:"no-store"}); if (!r.ok) return;
+    const d = await r.json(), lag = t => d.head != null && t != null ? Math.max(0, d.head - t) : null;
+    const behind = t => lag(t) != null ? `${int(lag(t))} block${lag(t) === 1 ? "" : "s"} behind the head` : "";
+    $("kProved").textContent = d.proved_through != null ? int(d.proved_through) : "–"; $("kProvedF").textContent = behind(d.proved_through);
+    $("kSettled").textContent = d.settled_through != null ? int(d.settled_through) : "–"; $("kSettledF").textContent = behind(d.settled_through);
+  } catch (e) {}
+}
+paintProofs(); setInterval(paintProofs, 10000);
 
 // ---------- logs
-const LS = {src: store.get("zdash.lsrc") || "node", paused: false, expanded: new Set(), busy: false};
-let srcNotes = {};
+let src0 = store.get("zdash.lsrc") || "node";
+if (src0 === "loop") src0 = "proving";
+const LS = {src: src0, paused: false, expanded: new Set(), busy: false, again: false, ok: 0, err: ""};
+let srcNotes = {}, srcKey = "";
+
 function paintLogSeg(){ for (const b of $("lsrc").querySelectorAll("button")) b.setAttribute("aria-pressed", String(b.dataset.src === LS.src)); $("lnote").textContent = srcNotes[LS.src] || ""; }
-let srcKey = "";
 function paintSources(src){
   const key = JSON.stringify(src);
   if (key === srcKey) return;
@@ -625,65 +440,79 @@ function paintSources(src){
 $("lsrc").onclick = e => { const b = e.target.closest("button"); if (!b) return; LS.src = b.dataset.src; store.set("zdash.lsrc", LS.src); LS.expanded.clear(); paintLogSeg(); loadLogs(true); };
 $("llevel").onchange = () => loadLogs(true);
 let qt; $("lq").oninput = () => { clearTimeout(qt); qt = setTimeout(() => loadLogs(true), 300); };
-function paintPause(){ const b = $("lpause"); b.setAttribute("aria-pressed", String(LS.paused)); b.textContent = LS.paused ? "▶ Resume" : "❚❚ Pause"; }
+const PAUSE = '<path d="M3.5 2h2.6v12H3.5zM9.9 2h2.6v12H9.9z" fill="currentColor"/>', PLAY = '<path d="M4 2l10 6-10 6z" fill="currentColor"/>';
+function paintPause(){ const b = $("lpause"); b.setAttribute("aria-pressed", String(LS.paused)); clear(b).append(svgIcon(LS.paused ? PLAY : PAUSE), LS.paused ? "Resume" : "Pause"); }
 $("lpause").onclick = () => { LS.paused = !LS.paused; paintPause(); if (!LS.paused) loadLogs(false); };
+
 const list = $("loglist");
 const atBottom = () => list.scrollHeight - list.scrollTop - list.clientHeight < 40;
 list.addEventListener("scroll", () => $("ljump").classList.toggle("hidden", atBottom()));
 $("ljump").onclick = () => { list.scrollTop = list.scrollHeight; };
 const LVLTXT = {error:"ERROR", warn:"WARN", info:"INFO", debug:"DEBUG"};
 
+function footH(){ const f = document.querySelector(".lfoot"); return f ? f.offsetHeight : 60; }
+function fitSheet(){
+  const stick = atBottom(), top = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--top")) || 66;
+  const vh = innerHeight / (parseFloat(document.documentElement.style.zoom) || 1);
+  document.documentElement.style.setProperty("--sheet-h", Math.max(300, Math.round(vh - top - $("lbar").offsetHeight - footH() + 18)) + "px");
+  if (stick) list.scrollTop = list.scrollHeight;
+  $("ljump").classList.toggle("hidden", atBottom());
+}
+
+function timeCell(t){
+  if (!t) return h("span", {class:"t"});
+  return h("span", {class:"t", title:t + " UTC"}, t.slice(0, 5), h("span", {class:"ss"}, t.slice(5)));
+}
 async function loadLogs(reset){
-  if (view !== "logs" || LS.busy) return;
+  if (view !== "logs") return;
+  if (LS.busy){ if (reset) LS.again = true; return; }
   LS.busy = true;
   try {
     const p = new URLSearchParams({src: LS.src, level: $("llevel").value, q: $("lq").value, n: "400"});
-    const r = await fetch("api/logs?" + p, {cache:"no-store"});
+    const r = await fetch("/api/logs?" + p, {cache:"no-store"});
     if (!r.ok) throw new Error(r.status);
     const lines = await r.json();
+    LS.ok = Date.now(); LS.err = "";
     const stick = reset || atBottom(), keep = list.scrollTop;
     list.classList.toggle("notime", lines.every(l => !l.t));
-    clear(list);
-    if (!lines.length) list.append(h("div", {class:"empty"}, $("lq").value ? "No lines match the filter." : "No log lines yet."));
+    const frag = document.createDocumentFragment();
+    if (!lines.length) frag.append(h("div", {class:"empty"}, $("lq").value ? "No lines match the filter." : "No log lines yet."));
     for (const l of lines){
       const key = l.t + "|" + l.msg.slice(0, 120), open = LS.expanded.has(key);
-      const lv = h("span", {class:"lv"}, LVLTXT[l.lvl] || l.lvl);
       const text = document.createTextNode(open && l.full ? l.full : l.msg);
       const m = h("span", {class:"m"}, text);
-      if (l.full){ const b = h("button", {class:"more", type:"button"}, open ? "less" : "more");
-        b.onclick = () => { if (LS.expanded.has(key)) LS.expanded.delete(key); else LS.expanded.add(key); const o = LS.expanded.has(key); text.textContent = o ? l.full : l.msg; b.textContent = o ? "less" : "more"; };
+      if (l.full){ const b = h("button", {class:"more", type:"button", "aria-expanded":String(open)}, open ? "less" : "more");
+        b.onclick = () => { if (LS.expanded.has(key)) LS.expanded.delete(key); else LS.expanded.add(key); const o = LS.expanded.has(key); text.textContent = o ? l.full : l.msg; b.textContent = o ? "less" : "more"; b.setAttribute("aria-expanded", String(o)); };
         m.append(b); }
-      list.append(h("div", {class:"lr " + l.lvl}, h("span", {class:"t"}, l.t || ""), lv, m));
+      frag.append(h("div", {class:"lr " + l.lvl}, timeCell(l.t), h("span", {class:"lv"}, LVLTXT[l.lvl] || l.lvl), m));
     }
+    clear(list).append(frag);
     list.scrollTop = stick ? list.scrollHeight : keep;
     $("ljump").classList.toggle("hidden", atBottom());
     $("lcount").textContent = `${lines.length} lines · newest at the bottom` + (LS.paused ? " · paused" : " · updates every 3 s");
   } catch (e) {
+    LS.err = String(e.message || e);
     $("lcount").textContent = "Could not load logs";
-  } finally { LS.busy = false; }
+  } finally { LS.busy = false; if (LS.again){ LS.again = false; loadLogs(true); } }
 }
+
 setInterval(() => { if (view === "logs" && !LS.paused) loadLogs(false); }, 3000);
 
-// ---------- proved and settled through
-async function paintProofs(){
-  try {
-    const r = await fetch("api/proofs?limit=1", {cache:"no-store"});
-    if (!r.ok) return;
-    const d = await r.json();
-    const lag = t => d.head != null && t != null ? Math.max(0, d.head - t) : null;
-    const behind = t => lag(t) != null ? `${int(lag(t))} block${lag(t) === 1 ? "" : "s"} behind the head` : "";
-    $("kProved").textContent = d.proved_through != null ? int(d.proved_through) : "–"; $("kProvedF").textContent = behind(d.proved_through);
-    $("kSettled").textContent = d.settled_through != null ? int(d.settled_through) : "–"; $("kSettledF").textContent = behind(d.settled_through);
-  } catch (e) {}
+// ---------- hash switch: / is Overview, /#logs is Logs
+function setTitle(){ document.title = (view === "logs" ? "Logs · " : "") + "zilkworm-node" + (netShown ? " · " + netShown : ""); }
+function route(){
+  view = location.hash === "#logs" ? "logs" : "overview";
+  for (const a of document.querySelectorAll("nav.island a")){ if (a.getAttribute("href") === (view === "logs" ? "/#logs" : "/")) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); }
+  $("v-overview").classList.toggle("hidden", view !== "overview");
+  $("v-logs").classList.toggle("hidden", view !== "logs");
+  setTitle(); setHover(null);
+  if (view === "logs"){ fitSheet(); loadLogs(true); } else if (S) render();
 }
-paintProofs(); setInterval(paintProofs, 10000);
-
-// ---------- start
-setInterval(() => UI.updated(lastOk, 2, lastErr), 1000);
+addEventListener("hashchange", route);
+setInterval(() => view === "logs" ? UI.updated(LS.ok, 3, LS.err) : UI.updated(lastOk, 2, lastErr), 1000);
 UI.onTheme(() => { if (S && view === "overview") render(); });
-paintSeg(); paintPause(); route();
-tick(); setInterval(tick, 2000);
-let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => S && view === "overview" && render(), 120); });
+paintSeg(); paintPause(); route(); tick(); setInterval(tick, 2000);
+let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => view === "logs" ? fitSheet() : S && render(), 120); });
 </script>
 </body>
 </html>

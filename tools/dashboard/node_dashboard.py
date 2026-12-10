@@ -729,7 +729,10 @@ def design_index():
     rows = []
     for d in ("a", "b", "c"):
         links = [f'<a href="/design/{d}/{pg}">{pg}</a>' for pg in DESIGN_PAGES if os.path.isfile(os.path.join(root, d, pg + ".html"))]
-        if links:
+        if d == "b":
+            links = [f'<a href="{u}">{pg}</a>' for pg, u in (("overview", "/"), ("logs", "/#logs"), ("proofs", "/proofs"), ("eez", "/eez"))]
+            rows.append("<li>B Ledger: live pages " + " ".join(links) + "</li>")
+        elif links:
             rows.append(f"<li>Direction {d.upper()}: " + " ".join(links) + "</li>")
     return ("<!DOCTYPE html><meta charset=utf-8><title>Design previews</title><h1>Design previews</h1><ul>" + "".join(rows) + "</ul>").encode()
 

@@ -5,193 +5,139 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Proofs · zilkworm-node</title>
 <link rel="stylesheet" href="/ui.css">
-<style>
-/* Proofs only: figures, charts, ranges with their blocks, About panels */
-.kpi .foot span{white-space:nowrap}
-.kpi .foot [title]{cursor:help}
-svg.plot{height:124px;outline:none}
-svg.plot:focus-visible{outline:2px solid var(--focus);outline-offset:2px;border-radius:6px}
-.ctip{min-width:170px}
-.ctip .th{opacity:.8;margin-bottom:3px}
-.ctip .tr{display:flex;align-items:center;gap:8px;line-height:1.6}
-.ctip .tr b{font-weight:650}
-.ctip .tr .lk{width:12px;height:2px;display:inline-block}
-.lk.box{width:8px;height:10px;border-radius:2px 2px 0 0}
-.seg.mini{margin-left:auto}
-.pct{border-collapse:collapse;font-size:12.5px;margin-top:6px;width:100%}
-.pct th,.pct td{padding:1px 6px;text-align:right;color:var(--ink2);font-weight:400}
-.pct th:first-child,.pct td:first-child{text-align:left;padding-left:0;color:var(--ink)}
-.tcard{padding:0}
-/* sticky header needs no overflow box around it */
-#ranges.tablewrap{overflow:visible}
-#ranges.tablewrap table.data>thead>tr>th{top:var(--bar-h)}
-.thead{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;padding:12px 16px}
-.thead b{font-size:16px;font-weight:600}
-.find{margin-left:auto;display:flex;gap:6px;align-items:center}
-.find input{width:140px}
-.more{display:flex;justify-content:center;padding:10px 0}
-.blk{border-collapse:separate;border-spacing:0;font-size:13px;background:var(--surface);border:1px solid var(--line);border-radius:8px;overflow:hidden}
-table.data .blk th{position:static;font-size:12.5px;padding:5px 10px}
-table.data .blk td{height:auto;padding:4px 10px;background:none;white-space:nowrap}
-.blk tr:last-child td{border-bottom:0}
-.blk td.n{font-weight:600}
-.blk tr.hit td.n{box-shadow:inset 3px 0 0 var(--ink)}
-.blk td.pf{vertical-align:top;border-left:1px solid var(--line);line-height:1.5}
-.blk td.pf.one{vertical-align:middle}
-.blk td.pf .who{display:flex;align-items:center;gap:6px;font-weight:600}
-.blk td.pf .who i,.facts h3 i{width:3px;height:13px;border-radius:2px;flex:none}
-.blk td.pf div{color:var(--ink2)}
-.blk td.pf div.who{color:var(--ink)}
-.blk td.dash{color:var(--ink3);border-left:1px solid var(--line)}
-details.pan .body{display:grid;gap:12px}
-details.pan .body>*{min-width:0}
-details.pan h3{font-size:13px;margin-bottom:3px}
-details.pan dl{margin:0;display:grid;grid-template-columns:minmax(110px,max-content) minmax(0,1fr);gap:2px 14px}
-details.pan dt{color:var(--ink2)}
-details.pan dd{margin:0;overflow-wrap:anywhere}
-details.pan p{color:var(--ink2);line-height:1.5}
-.hash{font-family:var(--mono-f);font-size:12px;overflow-wrap:anywhere;word-break:break-all}
-.ctab{border-collapse:collapse;font-size:12.5px}
-.ctab th{font-weight:600;color:var(--ink2);text-align:left}
-.ctab th,.ctab td{padding:2px 14px 2px 0;white-space:nowrap}
-.ctab th.num,.ctab td.num{text-align:right}
-span.ok{color:var(--ok);font-weight:600}span.no{color:var(--bad);font-weight:600}
-.inc{margin:0;padding:0;list-style:none;display:grid;gap:3px}
-.inc li{display:flex;gap:2px 10px;align-items:baseline;min-width:0}
-.inc .when{min-width:70px;white-space:nowrap;color:var(--ink3)}
-.inc .what{color:var(--ink);white-space:nowrap}
-.inc .why{min-width:0;flex:1 1 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--ink2)}
-.inc .open{color:var(--ink3)}
-@media (max-width:759px){
-  .find input{width:110px}
-  /* phone: scroll as a last resort, so no sticky header */
-  #ranges.tablewrap{overflow-x:auto}
-  .inc li{flex-wrap:wrap} .inc .why{flex-basis:100%}
-  .blk td.pf,.blk td.pf .who{white-space:normal}
-  details.pan dl{grid-template-columns:minmax(0,1fr)}
-  details.pan dd{margin-bottom:4px}
-}
-</style>
+<script src="/ui.js"></script>
 </head>
 <body>
-<header class="top" id="top" data-page="proofs"></header><script src="/ui.js"></script>
-<main class="content">
-  <div class="head">
-    <h1>Proofs</h1>
-    <span class="pill" id="pill"></span><span class="why" id="why"></span>
-    <span class="grow"></span>
-    <div class="seg" id="win" role="group" aria-label="Window for the figures and charts">
-      <button type="button" data-w="1h">1 h</button><button type="button" data-w="6h">6 h</button><button type="button" data-w="24h">24 h</button>
+<header id="mast"></header>
+<main class="wrap">
+  <section class="hero" aria-label="Settlement now">
+    <div>
+      <div class="kick"><span class="cap">Proofs</span><span class="pill" id="pill"><i></i>Loading</span><span class="why" id="why"></span></div>
+      <div class="lede">Settled through</div>
+      <div class="display" id="hSettled"><span class="skel"></span></div>
+      <p class="sub1" id="hSub">&nbsp;</p>
+      <p class="ctx" id="what">Gnosis execution proved in 10-block ranges by ZisK and Airbender, settled 2 of 2 on Sepolia (test network, test mode; consensus and finality not proved). <span id="contract"></span></p>
     </div>
-  </div>
-  <p class="context" id="what">Gnosis execution proved in 10-block ranges by ZisK and Airbender, settled 2 of 2 on Sepolia (test network, test mode; consensus and finality not proved). <span id="contract"></span></p>
-  <section class="card kpis" aria-label="Headline figures">
-    <div class="kpi"><div class="lbl">Head</div><div class="val" id="tHead"><span class="skel"></span></div><div class="foot" id="tHeadF">&nbsp;</div></div>
-    <div class="kpi"><div class="lbl">Proved through</div><div class="val" id="tProved"><span class="skel"></span></div><div class="foot" id="tProvedF">&nbsp;</div></div>
-    <div class="kpi"><div class="lbl">Settled through</div><div class="val" id="tSettled"><span class="skel"></span></div><div class="foot" id="tSettledF">&nbsp;</div></div>
-    <div class="kpi"><div class="lbl">Last settlement</div><div class="val" id="tLast"><span class="skel"></span></div><div class="foot" id="tLastF">&nbsp;</div></div>
-    <div class="kpi"><div class="lbl" id="tTwoL">2 of 2</div><div class="val" id="tTwo"><span class="skel"></span></div><div class="foot" id="tTwoF">&nbsp;</div></div>
-    <div class="kpi"><div class="lbl" id="tCovL">Blocks settled</div><div class="val" id="tCov"><span class="skel"></span></div><div class="foot" id="tCovF">&nbsp;</div></div>
-    <div class="kpi"><div class="lbl">Gas per settlement</div><div class="val" id="tGas"><span class="skel"></span></div><div class="foot" id="tGasF">&nbsp;</div></div>
+    <div class="flight" id="flight" aria-live="off"></div>
+    <div id="track" style="grid-column:1/-1"></div>
   </section>
-  <section class="charts">
-    <figure class="card"><figcaption><b>Last block to settlement</b><span class="sub">seconds, UTC axis</span>
-      <span class="legend"><span><i class="lk" style="background:var(--ink)"></i>settled</span><span><i class="lk" style="background:var(--ink3)"></i>both proofs</span></span></figcaption>
-      <svg class="plot" id="cSettle" tabindex="0" role="img" aria-label="Seconds from the last block of each range to both range proofs and to its settlement; the ranges table below holds the same values"></svg>
-      <table class="pct" id="pct"></table></figure>
-    <figure class="card"><figcaption><b id="pvT">Range proof time</b><span class="sub">seconds, UTC axis</span>
-      <span class="legend"><span><i class="lk" style="background:var(--zisk)"></i>ZisK</span><span><i class="lk" style="background:var(--air)"></i>Airbender</span></span>
-      <span class="seg mini" id="pv" role="group" aria-label="What the chart shows"><button type="button" data-v="work" title="GPU work per range, each leg's stages summed">GPU work</button><button type="button" data-v="ready" title="Time from each range's last block to its range proof being ready">Ready after last block</button></span></figcaption>
-      <svg class="plot" id="cProve" tabindex="0" role="img" aria-label="GPU work per range of ZisK and of Airbender, or the time from the last block to each proof being ready; the ranges table below holds the same values"></svg></figure>
-    <figure class="card"><figcaption><b>Blocks settled</b><span class="sub" id="cCoverSub">share of blocks, UTC axis</span><span class="legend" id="cCoverKey"></span></figcaption>
-      <svg class="plot" id="cCover" tabindex="0" role="img" aria-label="Share of the chain's blocks covered by a settled range, per interval; unproved blocks appear as lines in the table below"></svg></figure>
+
+  <section class="sec first" aria-labelledby="winH">
+    <div class="sech"><h2 id="winH">The last hour</h2><span class="sub" id="winSub">figures and charts for the window</span><span class="grow"></span>
+      <div class="seg" id="win" role="group" aria-label="Window for the figures and charts"><button type="button" data-w="1h">1 h</button><button type="button" data-w="6h">6 h</button><button type="button" data-w="24h">24 h</button></div></div>
+    <div class="figs" aria-label="Headline figures">
+      <div class="fig"><span class="cap">Head</span><div class="v" id="tHead"><span class="skel"></span></div><div class="f" id="tHeadF">&nbsp;</div></div>
+      <div class="fig"><span class="cap">Proved through</span><div class="v" id="tProved"><span class="skel"></span></div><div class="f" id="tProvedF">&nbsp;</div></div>
+      <div class="fig key"><span class="cap">Settled through</span><div class="v" id="tSettled"><span class="skel"></span></div><div class="f" id="tSettledF">&nbsp;</div></div>
+      <div class="fig"><span class="cap">Last settlement</span><div class="v" id="tLast"><span class="skel"></span></div><div class="f" id="tLastF">&nbsp;</div><svg class="spark" id="sLast"></svg></div>
+      <div class="fig"><span class="cap">2 of 2</span><div class="v" id="tTwo"><span class="skel"></span></div><div class="f" id="tTwoF">&nbsp;</div></div>
+      <div class="fig"><span class="cap">Blocks settled</span><div class="v" id="tCov"><span class="skel"></span></div><div class="f" id="tCovF">&nbsp;</div></div>
+      <div class="fig"><span class="cap">Gas per settlement</span><div class="v" id="tGas"><span class="skel"></span></div><div class="f" id="tGasF">&nbsp;</div><svg class="spark" id="sGas"></svg></div>
+    </div>
+    <div class="charts">
+      <figure><figcaption><b>Last block to settlement</b><span class="sub" id="c1Sub">seconds</span></figcaption>
+        <svg class="plot" id="cSettle" tabindex="0" role="img" aria-label="Seconds from the last block of each range to both range proofs and to its settlement; the ranges table below holds the same values"></svg>
+        <table class="pct" id="pct"></table></figure>
+      <figure><figcaption><b id="pvT">GPU work per range</b><span class="sub" id="c2Sub">seconds</span>
+        <span class="seg" id="pv" role="group" aria-label="What the chart shows"><button type="button" data-v="work" title="GPU work per range, each leg's stages summed">GPU work</button><button type="button" data-v="ready" title="Time from each range's last block to its range proof being ready">Ready</button></span></figcaption>
+        <svg class="plot" id="cProve" tabindex="0" role="img" aria-label="GPU work per range of ZisK and of Airbender, or the time from the last block to each proof being ready; the ranges table below holds the same values"></svg></figure>
+      <figure><figcaption><b>Blocks settled</b><span class="sub" id="cCoverSub">share of blocks</span></figcaption>
+        <div class="share"><b id="cShare">–</b><span id="cShareF"></span></div>
+        <svg class="plot" id="cCover" style="height:176px" tabindex="0" role="img" aria-label="Share of the chain's blocks covered by a settled range, per interval; unproved blocks appear as lines in the table below"></svg>
+        <div class="ckey" id="cCoverKey"></div></figure>
+    </div>
   </section>
-  <section class="card tcard hidden" id="focus"></section>
-  <section class="card tcard">
-    <div class="thead"><b>Ranges</b><span class="sub" id="rSub">newest first; a line opens to its blocks</span>
-      <form class="find" id="find"><label class="small" for="findN">Block</label><input id="findN" inputmode="numeric" pattern="[0-9]*" placeholder="number" autocomplete="off"><button class="btn" type="submit">Find</button></form></div>
-    <div class="tablewrap" id="ranges" aria-busy="true"><div class="empty">Loading the ranges.</div></div>
+
+  <section class="sec hidden" id="focus"></section>
+
+  <section class="sec" aria-labelledby="rH">
+    <div class="sech"><h2 id="rH">Ranges</h2><span class="sub">newest first, in 10-minute bands; a line opens to its blocks</span><span class="grow"></span>
+      <form class="tfind" id="find"><label for="findN">Block</label><input id="findN" inputmode="numeric" pattern="[0-9]*" placeholder="number" autocomplete="off"><button class="btn" type="submit">Find</button></form></div>
+    <div id="ranges" aria-busy="true"><div class="empty">Loading the ranges.</div></div>
     <div class="more hidden" id="moreRow"><button class="btn" id="older" type="button">Older ranges</button></div>
   </section>
-  <section class="panels" aria-labelledby="aboutH">
-    <h2 id="aboutH">About this deployment</h2>
-    <details class="pan hidden" id="cost"><summary id="costSum"><span><b>Cost</b></span></summary><div class="body" id="costBody"></div></details>
-    <details class="pan hidden" id="cons"><summary id="consSum"><span><b>Contracts</b></span></summary><div class="body" id="consBody"></div></details>
-    <details class="pan hidden" id="psys"><summary><span><b>Proof systems</b> security level and trust base of each leg</span></summary><div class="body" id="psysBody"></div></details>
-    <details class="pan" id="srcs"><summary><span><b>Sources and versions</b> guest program, ZisK, Airbender, contracts</span></summary><div class="body" id="srcBody"></div></details>
-    <details class="pan hidden" id="ver"><summary id="verSum"><span><b>Verify it yourself</b></span></summary><div class="body" id="verBody"></div></details>
-    <details class="pan" id="gloss"><summary><span><b>Terms</b> 2 of 2, anchor, block proof, range proof, fold, join, wrap, jump, settled</span></summary><div class="body"><dl id="glossBody"></dl></div></details>
-    <details class="pan" id="inc"><summary id="incSum"><span><b>Incidents</b> failed ranges and jumps, last 24 h</span></summary><div class="body" id="incBody"></div></details>
+
+  <section class="sec" aria-labelledby="aboutH" style="margin-bottom:72px">
+    <div class="sech"><h2 id="aboutH">About this deployment</h2><span class="sub">notes, collapsed</span></div>
+    <div class="notes" id="notes"></div>
   </section>
 </main>
-<div class="tooltip ctip" id="tip" role="tooltip"></div>
 
 <script>
 "use strict";
-const {$, h, s, clear, int, fmt, ago} = UI;
-const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const {$, h, s, clear, int, fmt, ago, dur, secs, range, tail, clock, stamp, css, ext, short, mark, dash, dl, SYS} = UI;
+UI.shell("proofs");
 const store = UI.store;
-const GLYPH = {
-  good: '<circle cx="8" cy="8" r="7" fill="var(--good)"/><path d="M4.8 8.2l2.1 2.1 4.3-4.6" stroke="#fff" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
-  warning: '<circle cx="8" cy="8" r="7" fill="var(--warning)"/><path d="M8 4.3v4.4" stroke="#0b0b0b" stroke-width="1.8" stroke-linecap="round"/><circle cx="8" cy="11.3" r="1" fill="#0b0b0b"/>',
-  critical: '<circle cx="8" cy="8" r="7" fill="var(--critical)"/><path d="M5.5 5.5l5 5M10.5 5.5l-5 5" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/>',
-  pending: '<circle cx="8" cy="8" r="5.8" fill="none" stroke="var(--mute)" stroke-width="1.6" stroke-dasharray="2.6 2.2"/>',
-  idle: '<circle cx="8" cy="8" r="6.2" fill="none" stroke="var(--axis)" stroke-width="1.6"/>'
-};
-function glyph(kind){ const e = s("svg", {viewBox:"0 0 16 16", "aria-hidden":"true"}); e.innerHTML = GLYPH[kind] || GLYPH.idle; return e; }
-// quiet state mark: a small dot and a word; failed is plain text
-const g = UI.rt.mk;
-const dash = UI.rt.dash;
-
-const dur = UI.rt.dur;
-const secs = ms => ms == null ? "–" : dur(ms/1000);
-const range = UI.rt.range;
-const tail = (a, b) => String(a).slice(-3) + "–" + String(b).slice(-3);
-const short = x => UI.short(x);
+const kblock = n => `${n}-block proof`;
 const size = b => b == null ? null : b >= 1e6 ? fmt(b/1e6, 1) + " MB" : fmt(b/1e3, 1) + " kB";
 const big = n => n == null ? null : n >= 1e9 ? fmt(n/1e9, 2) + " G" : n >= 1e6 ? fmt(n/1e6, 1) + " M" : int(n);
-const clock = t => new Date(t*1000).toISOString().slice(11, 16);
-const stamp = UI.rt.stamp;
-const ext = UI.ext;
-const SYS = {zisk:["ZisK", "--zisk"], airbender:["Airbender", "--air"]};
 const UNIT = {zisk:"ZisK steps", airbender:"Airbender cycles"};
-const kblock = n => `${n}-block proof`;
 const VERIFIED = {verified_l1:"verified on L1", verified_via_range:"verified through the range proof"};
 const vlabel = p => p.verification_label || VERIFIED[p.verified] || "not verified by the tracker";
 const vmark = p => h("span", {title:p.verified_detail || p.verification_detail || ""}, vlabel(p));
 const CHECK = {match:["good", "public values match"], unavailable:["idle", "block hash matches"], mismatch:["critical", "public values MISMATCH"], pending:["pending", "checking"], superseded:["idle", "superseded by a reorg"]};
-const WLBL = {"1h":"last hour", "6h":"last 6 h", "24h":"last 24 h"};
-
-const urlq = new URLSearchParams(location.search);
-UI.onTheme(() => { if (D) charts(); });
+const WLBL = {"1h":"last hour", "6h":"last 6 h", "24h":"last 24 h"}, WH = {"1h":"The last hour", "6h":"The last 6 hours", "24h":"The last 24 hours"};
+const NEAREST = "nearest rank: value number ceil(p/100 * n) of the n sorted values";
+const nostage = "no stage data";
+const plural = (n, w) => `${int(n)} ${w}${n === 1 ? "" : "s"}`;
 
 let PV = store.get("zdash.pview") === "ready" ? "ready" : "work";
-let D = null, SER = null, COST = null, lastOk = 0, W = WLBL[store.get("zdash.pwin2")] ? store.get("zdash.pwin2") : "1h";
+let D = null, SER = null, COST = null, lastOk = 0, lastErr = null, W = WLBL[store.get("zdash.pwin2")] ? store.get("zdash.pwin2") : "1h";
 const older = [], open = new Map();
 let nextBefore = null, serAt = 0;
 
-// ---------- figures
+// ---------- hero and figures
+function feet(e, parts){
+  const ps = parts.filter(Boolean), els = ps.map((x, i) => { const el = typeof x === "string" ? h("span", null, x) : x; if (i < ps.length - 1) el.append(" ·"); return el; });
+  clear(e).append(...(els.length ? els.flatMap((x, i) => i ? [" ", x] : [x]) : [" "]));
+}
+const onChain = ls => ls.url ? ext(ls.url, ls.chain) : (ls.chain === "local" ? "a local chain" : ls.chain);
+function hero(){
+  const d = D, head = d.head, now = d.now, ls = d.last_settlement;
+  $("hSettled").textContent = int(d.settled_through);
+  const behind = d.settled_through != null && head != null ? Math.max(0, head - d.settled_through) : null;
+  clear($("hSub")).append(h("span", null, behind != null ? h("b", null, `${int(behind)} behind the head`) : "", ls ? [" · last settlement ", h("b", null, ago(now - ls.at)), " on ", onChain(ls)] : " · no settlement yet"));
+  UI.track($("track"), {settled:d.settled_through, proved:d.proved_through, head, ticks:(d.items || []).filter(x => !x.kind).map(x => x.last), history:40,
+    headFoot:d.head_ts ? `block ${ago(now - d.head_ts)}` : null, settledFoot:d.settle_depth != null ? `depth ${int(d.settle_depth)}, not final` : null});
+  flight();
+}
+// newest range in flight, as five steps; running steps count seconds since the last block
+function flight(){
+  const items = (D.items || []).filter(x => !x.kind), r = items.find(x => x.state === "proving" || x.state === "settling") || items.find(x => x.state === "settled");
+  if (!r) return UI.stepper($("flight"), null);
+  const lt = r.last_ts, since = lt != null ? lt + (Date.now()/1000 - D.now) : null, pr = r.progress || {}, st = r.settlement || {};
+  const leg = (k, cls) => { const l = r[k] || {}, nm = SYS[k][0] + " proof";
+    if (l.state === "proved") return {name:nm, state:"done " + cls, time:l.ready_ms != null ? "+" + secs(l.ready_ms) : secs(l.ms), note:l.ready_ms != null ? "after the last block" : "proved"};
+    if (l.state === "failed") return {name:nm, state:"skip " + cls, time:"failed", note:l.reason || null};
+    if (l.state === "none") return {name:nm, state:"skip " + cls, time:"–", note:l.reason || "not proved"};
+    return {name:nm, state:"now " + cls, since, pre:"+", time:since == null ? "proving" : null, note:pr[k] != null ? `${pr[k]} of ${r.blocks} blocks proved` : "proving"}; };
+  const both = ["zisk", "airbender"].every(k => (r[k] || {}).state === "proved");
+  const posted = r.state === "settled" || st.status === "reported" || st.status === "confirmed";
+  const steps = [
+    lt != null ? {name:"Blocks", state:"done", time:clock(lt), note:`${r.blocks} blocks, last at this UTC time`}
+      : {name:"Blocks", state:"now", time:`${Math.max(0, Math.min(D.head ?? r.first, r.last) - r.first + 1)} of ${r.blocks}`, note:"blocks at the head"},
+    leg("zisk", "z"), leg("airbender", "a"),
+    posted ? {name:"Posted", state:"done", time:st.tx ? short(st.tx) : "posted", note:r.state === "settling" ? "confirming" : "on " + (st.chain || "L1")}
+      : r.state === "unsettled" || r.state === "failed" ? {name:"Posted", state:"skip", time:"–", note:"not posted"}
+      : both ? {name:"Posted", state:"now", since, pre:"+", note:st.reason || "queued"} : {name:"Posted", state:"todo"},
+    r.state === "settled" ? {name:"Settled 2 of 2", state:"done", time:r.settle_s != null ? "+" + dur(r.settle_s) : "settled", note:"after the last block"}
+      : r.state === "settling" && st.status === "reported" ? {name:"Settled 2 of 2", state:"now", since, pre:"+", note:"RangeVerified log not read yet"} : {name:"Settled 2 of 2", state:"todo"}];
+  UI.stepper($("flight"), {kicker:r.state === "settled" ? "Newest settled" : "In flight", title:`Range ${range(r.first, r.last)}`, sub:"times from the range's last block", steps});
+}
 function tiles(){
-  const d = D, lo = d.loop || {}, head = d.head, now = d.now;
+  const d = D, head = d.head, now = d.now;
   $("tHead").textContent = int(head);
-  $("tHeadF").textContent = d.head_ts ? `block ${ago(now - d.head_ts)}` + (d.node_head != null && head != null && head - d.node_head > 2 ? ` · node ${int(head - d.node_head)} behind` : "") : " ";
-  const behind = n => n == null || head == null ? " " : `${int(Math.max(0, head - n))} behind the head`;
+  $("tHeadF").textContent = d.head_ts ? `block ${ago(now - d.head_ts)}` + (d.node_head != null && head != null && head - d.node_head > 2 ? ` · node ${int(head - d.node_head)} behind` : "") : " ";
+  const behind = n => n == null || head == null ? " " : `${int(Math.max(0, head - n))} behind the head`;
   $("tProved").textContent = int(d.proved_through); $("tProvedF").textContent = behind(d.proved_through);
   $("tSettled").textContent = int(d.settled_through);
   const sd = d.settle_depth;
   feet($("tSettledF"), [behind(d.settled_through), sd != null ? h("span", {title:"Gnosis finalizes about 40 blocks (160 to 235 s) behind the head; this demo does not wait for finality."}, `depth ${int(sd)}, not final`) : null]);
   const ls = d.last_settlement;
-  if (ls){ $("tLast").textContent = ago(now - ls.at);
-    clear($("tLastF")).append(`${tail(ls.first, ls.last)} on `, ls.url ? ext(ls.url, ls.chain) : (ls.chain === "local" ? "a local chain" : ls.chain)); }
-  else { $("tLast").textContent = "None yet"; $("tLastF").textContent = " "; }
-  contract(); panels();
+  if (ls){ $("tLast").textContent = ago(now - ls.at); clear($("tLastF")).append(`${tail(ls.first, ls.last)} on `, onChain(ls)); }
+  else { $("tLast").textContent = "None yet"; $("tLastF").textContent = " "; }
+  hero(); contract(); panels();
 }
-// tile foot: parts wrap between, never inside
-function feet(e, parts){
-  const ps = parts.filter(Boolean), els = ps.map((x, i) => { const el = typeof x === "string" ? h("span", null, x) : x; if (i < ps.length - 1) el.append(" ·"); return el; });
-  clear(e).append(...(els.length ? els.flatMap((x, i) => i ? [" ", x] : [x]) : [" "]));
-}
-// deploy reason class from the tracker; the raw reason only in the title
 const WHY = {"start or restart":"at a start or restart", "failed range":"after a failed range", "lag jump":"after a lag jump", continuity:"after a continuity break", reorg:"after a reorg"};
 function contract(){
   const c = D.contract, e = clear($("contract"));
@@ -199,187 +145,69 @@ function contract(){
   e.append("Current contract ", c.url ? ext(c.url, short(c.address), "mono") : h("span", {class:"mono"}, short(c.address)),
     ` · anchor ${int(c.anchor)} (not proved) · `, h("b", null, int(c.ranges)), c.ranges === 1 ? " range accepted" : " ranges accepted");
 }
-// every recorded contract, newest first; loaded when opened
-let CONS = null;
-async function loadCons(more){
-  const before = more && CONS && CONS.next_before ? `&before=${CONS.next_before}` : "";
-  try {
-    const d = await (await fetch(`/api/proofs/contracts?limit=50${before}`, {cache:"no-store"})).json();
-    if (!d.source || !d.source.ok) throw new Error("tracker");
-    CONS = more && CONS ? Object.assign(d, {items:CONS.items.concat(d.items || [])}) : d;
-  } catch (e) { if (!CONS) CONS = {items:[], failed:true}; }
-  consList();
-}
-function consList(){
-  const d = CONS, body = clear($("consBody")), sum = clear($("consSum")), n = D && D.contracts_24h, c = D && D.contract;
-  const reasons = n && n.count ? Object.entries(n.by_reason).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${v} ${k}`).join(", ") : "";
-  sumOf(sum, h("b", null, "Contracts"), n && n.count ? h("span", {title:reasons}, ` ${int(n.count)} in 24 h`) : null,
-    d && d.count != null ? ` · ${int(d.count)} deployed, ${int(d.retired)} retired` : `${n && n.count ? " ·" : ""} every settlement contract, newest first`);
-  if (c) body.append(h("p", null, "Current contract deployed ", h("span", {title:c.reason || ""}, `${ago(D.now - c.deployed_at)} ${WHY[c.why] || "for another reason"}`),
-    reasons ? ` · last 24 h: ${reasons}` : ""));
-  if (!d) return;
-  if (d.failed) return body.append(h("p", null, "Tracker not reachable."));
-  const when = (t, inferred) => t == null ? "in use" : h("span", {title:stamp(t) + (inferred ? "; inferred from the next deploy" : "")}, (inferred ? "about " : "") + ago(D.now - t));
-  const rows = d.items.map(c => h("tr", null,
-    h("td", null, c.url ? ext(c.url, short(c.address), "mono") : h("span", {class:"mono"}, short(c.address))),
-    h("td", null, when(c.deployed_at)), h("td", null, when(c.retired_at, c.retired_inferred)),
-    h("td", {title:c.reason || ""}, WHY[c.why] || c.why || "–"),
-    h("td", {class:"num"}, int(c.anchor)),
-    h("td", {class:"num", title:c.scan && c.scan.done === false ? "the chain scan has not finished; more ranges may be counted" : null}, int(c.ranges), c.scan && c.scan.done === false ? "+" : ""),
-    h("td", null, c.first_block != null ? range(c.first_block, c.last_block) : "–"),
-    h("td", {class:"num"}, c.deploy_gas != null ? int(c.deploy_gas) : "–")));
-  body.append(h("div", {class:"tablewrap"}, h("table", {class:"ctab"}, h("thead", null, h("tr", null,
-    [["Contract"], ["Deployed"], ["Retired"], ["Why"], ["Anchor", "num"], ["Ranges", "num"], ["Blocks settled"], ["Deploy gas", "num"]].map(c => h("th", {class:c[1]}, c[0])))),
-    h("tbody", null, rows))));
-  if (d.next_before){ const b = h("button", {class:"btn", type:"button"}, "Older contracts"); b.onclick = () => loadCons(true); body.append(h("div", null, b)); }
-}
-$("cons").addEventListener("toggle", () => { if ($("cons").open && !CONS) loadCons(false); });
 function windowTiles(){
   const t = (SER || {}).totals;
-  $("tTwoL").textContent = `2 of 2, ${WLBL[W]}`;
-  if (!t){ return; }
-  clear($("tTwo")).append(int(t.two), h("small", null, `of ${int(t.ranges)} ranges`));
+  $("winH").textContent = WH[W];
+  $("winSub").textContent = `figures and charts for the ${WLBL[W]}`;
+  if (!t) return;
+  clear($("tTwo")).append(int(t.two), h("small", null, `of ${int(t.ranges)}`));
   const miss = t.ranges - t.two;
-  feet($("tTwoF"), !t.ranges ? ["no closed range"] : !miss ? ["every range verified by both"]
-    : [t.confirming ? `${int(t.confirming)} confirming` : null, "the rest in Incidents"]);
-  $("tCovL").textContent = `Blocks settled, ${WLBL[W]}`;
-  if (t.blocks){ clear($("tCov")).append(fmt(100 * t.settled_blocks / t.blocks, t.settled_blocks === t.blocks ? 0 : 1), h("small", null, "%"));
-    feet($("tCovF"), [`${int(t.settled_blocks)} of ${int(t.blocks)}`]); }
+  feet($("tTwoF"), !t.ranges ? ["no closed range"] : !miss ? ["every range verified by both"] : [t.confirming ? `${int(t.confirming)} confirming` : null, "ranges; the rest in Incidents"]);
+  if (t.blocks){ clear($("tCov")).append(fmt(100 * t.settled_blocks / t.blocks, t.settled_blocks === t.blocks ? 0 : 1), h("small", null, "%")); feet($("tCovF"), [`${int(t.settled_blocks)} of ${int(t.blocks)}`]); }
   else { $("tCov").textContent = "–"; $("tCovF").textContent = " "; }
-  pill(); incidents();
   if (t.gas_p50 != null){ clear($("tGas")).append(fmt(t.gas_p50/1e6, 2), h("small", null, "M gas")); $("tGasF").textContent = `median, ${WLBL[W]}`; $("tGasF").title = `p50, ${NEAREST}`; }
-  else { $("tGas").textContent = "–"; $("tGasF").textContent = " "; }
+  else { $("tGas").textContent = "–"; $("tGasF").textContent = " "; }
+  pill(); incidents();
 }
 function pill(){
-  const hl = D.health || {kind:"idle", label:"No data"};
-  const p = clear($("pill"));
-  p.className = "pill " + hl.kind; p.append(glyph(hl.kind), hl.label); p.title = hl.rule || "";
+  const hl = D.health || {kind:"idle", label:"No data"}, p = clear($("pill"));
+  p.className = "pill " + hl.kind; p.append(h("i"), hl.label); p.title = hl.rule || "";
   $("why").textContent = hl.why || "";
 }
-const plural = (n, w) => `${int(n)} ${w}${n === 1 ? "" : "s"}`;
-// window counts for the Incidents panel; open incidents apart
-function gapNote(t, open, ranges){
+function gapNote(t, op, ranges){
   const p = [t.failed ? plural(t.failed, "failed range") : null, t.jumps ? plural(t.jumps, "jump") : null].filter(Boolean);
   return (p.length ? `${p.join(", ")} in the ${WLBL[W]}` : `no failed range or jump in the ${WLBL[W]}`)
-    + (open ? ` · ${plural(open, "incident")} open${ranges != null ? ` (${plural(ranges, "range")})` : ""}, last 24 h` : "");
+    + (op ? ` · ${plural(op, "incident")} open${ranges != null ? ` (${plural(ranges, "range")})` : ""}, last 24 h` : "");
 }
 
 // ---------- charts
-function niceMax(v){ const p = Math.pow(10, Math.floor(Math.log10(v))), m = v/p; return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 2.5 ? 2.5 : m <= 5 ? 5 : 10) * p; }
-function frame(svg, yMax, yFmt, x0, x1){
-  clear(svg);
-  const w = svg.clientWidth || 400, H = 124, L = 34, R = 10, T = 6, B = 18, pw = w - L - R, ph = H - T - B;
-  svg.setAttribute("viewBox", `0 0 ${w} ${H}`);
-  const y = v => T + ph - ph * Math.min(Math.max(v, 0), yMax)/yMax, x = t => L + pw * (t - x0)/Math.max(1, x1 - x0);
-  for (const v of [0, yMax/2, yMax]){
-    s("line", {x1:L, x2:L+pw, y1:y(v), y2:y(v), stroke: v === 0 ? css("--line2") : css("--line"), "stroke-width":1}, svg);
-    const t = s("text", {x:L-7, y:y(v)+4, "text-anchor":"end"}, svg); t.textContent = yFmt(v);
-  }
-  [[x0, "start"], [(x0+x1)/2, "middle"], [x1, "end"]].forEach(([t, a]) => { const e = s("text", {x:x(t), y:H-3, "text-anchor":a}, svg); e.textContent = clock(t); });
-  return {w, H, L, T, pw, ph, x, y};
-}
-function emptyPlot(svg, text){ clear(svg); const w = svg.clientWidth || 400; svg.setAttribute("viewBox", `0 0 ${w} 124`);
-  const t = s("text", {x:w/2, y:62, "text-anchor":"middle"}, svg); t.textContent = text; }
-function tipAt(svg, cx, ev, rows, title){
-  const tip = clear($("tip"));
-  tip.append(h("div", {class:"th"}, title), ...rows.map(r => h("div", {class:"tr"}, r[2] ? h("i", {class:"lk", style:`background:${r[2]}`}) : null, h("b", null, r[0]), h("span", {class:"l"}, r[1]))));
-  tip.classList.add("on");
-  const b = svg.getBoundingClientRect(), px = ev ? ev.clientX : b.left + cx, py = ev ? ev.clientY : b.top + 16;
-  tip.style.left = Math.max(8, Math.min(innerWidth - tip.offsetWidth - 8, px + 14)) + "px";
-  tip.style.top = Math.max(8, Math.min(innerHeight - tip.offsetHeight - 8, py + 14)) + "px";
-}
-function hover(svg, f, n, xOf, show){
-  const gx = s("g", {visibility:"hidden"}, svg), ln = s("line", {y1:f.T, y2:f.T+f.ph, stroke:css("--ink2"), "stroke-width":1}, gx);
-  const hit = s("rect", {x:f.L, y:0, width:f.pw, height:f.H, fill:"transparent"}, svg);
-  let cur = null;
-  const set = (i, ev) => { cur = i;
-    if (i == null){ gx.setAttribute("visibility", "hidden"); $("tip").classList.remove("on"); return; }
-    ln.setAttribute("x1", xOf(i)); ln.setAttribute("x2", xOf(i)); gx.setAttribute("visibility", "visible"); show(i, ev, gx); };
-  const near = px => { let b = 0, bd = 1e9; for (let i = 0; i < n; i++){ const d = Math.abs(xOf(i) - px); if (d < bd){ bd = d; b = i; } } return b; };
-  hit.addEventListener("pointermove", e => set(near(e.clientX - svg.getBoundingClientRect().left), e));
-  hit.addEventListener("pointerleave", () => set(null));
-  svg.onkeydown = e => { let i = cur == null ? n - 1 : cur;
-    if (e.key === "ArrowLeft") i = Math.max(0, i-1); else if (e.key === "ArrowRight") i = Math.min(n-1, i+1); else if (e.key === "Escape"){ set(null); return; } else return;
-    e.preventDefault(); set(i); };
-  svg.onblur = () => set(null);
-}
-// nearest rank, as the tracker
-const NEAREST = "nearest rank: value number ceil(p/100 * n) of the n sorted values";
-function nearest(xs, p){ if (!xs.length) return null; const a = xs.slice().sort((x, y) => x - y); return a[Math.min(a.length - 1, Math.max(0, Math.ceil(p/100*a.length) - 1))]; }
 function binned(pts, keys){
-  // past 240 points: 96 slice medians
   if (pts.length <= 240) return {pts, step:0};
-  const step = (D.now - SER.since) / 96, by = new Map(), med = a => nearest(a, 50);
+  const step = (D.now - SER.since) / 96, by = new Map();
   for (const p of pts){ const b = Math.floor((p.t - SER.since) / step); if (!by.has(b)) by.set(b, []); by.get(b).push(p); }
   return {step, pts:[...by.entries()].sort((a, b) => a[0] - b[0]).map(([b, ps]) => {
     const o = {t:SER.since + (b + .5) * step, first:ps[0].first, last:ps[ps.length-1].last, n:ps.length};
-    for (const k of keys){ const v = ps.map(p => p[k]).filter(v => v != null); o[k] = v.length ? med(v) : null; }
+    for (const k of keys){ const v = ps.map(p => p[k]).filter(v => v != null); o[k] = v.length ? UI.nearest(v, 50) : null; }
     return o; })};
 }
-function lines(svg, raw, series, tipRows, none, more){
-  const {pts, step} = binned(raw, series.map(q => q.key).concat(more || [])), brk = step ? step * 1.5 : 240;
-  const vals = pts.flatMap(p => series.map(q => p[q.key]).filter(v => v != null)).sort((a, b) => a - b);
-  if (!vals.length) return emptyPlot(svg, none || "no settled range in this window");
-  const top = vals[Math.min(vals.length - 1, Math.floor(vals.length * .995))];
-  const yMax = niceMax(Math.max(top, 10) * 1.1), f = frame(svg, yMax, v => fmt(v, 0), SER.since, D.now);
-  for (const q of series){
-    let dd = "", last = null;
-    for (const p of pts){ const v = p[q.key]; if (v == null) continue;
-      dd += (last && p.t - last.t <= brk ? "L" : "M") + f.x(p.t).toFixed(1) + " " + f.y(v).toFixed(1); last = p; }
-    s("path", {d:dd, fill:"none", stroke:css(q.color), "stroke-width":2, "stroke-linejoin":"round", "stroke-linecap":"round"}, svg);
-    if (last) s("circle", {cx:f.x(last.t), cy:f.y(last[q.key]), r:4, fill:css(q.color), stroke:css("--surface"), "stroke-width":2}, svg);
-  }
-  hover(svg, f, pts.length, i => f.x(pts[i].t), (i, ev, gx) => {
-    for (const c of gx.querySelectorAll("circle")) c.remove();
-    for (const q of series) if (pts[i][q.key] != null) s("circle", {cx:f.x(pts[i].t), cy:f.y(pts[i][q.key]), r:4, fill:css(q.color), stroke:css("--surface"), "stroke-width":2}, gx);
-    tipAt(svg, f.x(pts[i].t), ev, tipRows(pts[i]).map((r, k) => [r[0], r[1], r[2] ? css(r[2]) : null]),
-      pts[i].n ? `Median of ${pts[i].n} ranges · ${clock(pts[i].t)}` : `Range ${range(pts[i].first, pts[i].last)} · ${clock(pts[i].t)}`);
-  });
-}
-// the tracker counts only blocks older than this
-const COVER_GRACE_S = 180;
-function bucketState(c, bucket, now){ const open = c[0] + bucket > now - COVER_GRACE_S; return !c[1] ? (open ? "pending" : "none") : open ? "open" : c[2] ? "bar" : "zero"; }
-function columns(svg, cov, bucket){
-  const rows = cov.map(c => ({c, st:bucketState(c, bucket, D.now)})), key = clear($("cCoverKey"));
-  if (!rows.some(r => r.c[1] > 0)) return emptyPlot(svg, "no blocks in this window");
-  const f = frame(svg, 100, v => fmt(v, 0) + "%", SER.since, D.now), bw = Math.max(2, Math.min(12, f.pw * bucket / Math.max(1, D.now - SER.since) - 2));
-  const xc = c => Math.min(f.L + f.pw - bw/2, Math.max(f.L + bw/2, f.x(c[0] + bucket/2)));
-  const col = (c, pct, attrs) => { const top = f.y(pct), ht = f.y(0) - top, r = Math.min(4, bw/2, ht);
-    if (ht > 0.5) s("path", Object.assign({d:`M${(xc(c)-bw/2).toFixed(1)} ${f.y(0)}v${-(ht-r)}q0 ${-r} ${r} ${-r}h${(bw-2*r).toFixed(1)}q${r} 0 ${r} ${r}v${ht-r}z`}, attrs), svg); };
-  for (const {c, st} of rows){
-    if (st === "bar") col(c, 100 * c[2] / c[1], {fill:css("--ink2")});
-    else if (st === "open"){ col(c, 100, {fill:"none", stroke:css("--line2"), "stroke-width":1, "stroke-dasharray":"2 2"}); col(c, 100 * c[2] / c[1], {fill:css("--ink2"), "fill-opacity":.35}); }
-  }
-  const has = k => rows.some(r => r.st === k);
-  if (has("open")) key.append(h("span", null, h("i", {class:"lk box", style:"border:1px dashed var(--line2);background:color-mix(in srgb, var(--ink2) 35%, transparent)"}), "in progress"));
-  hover(svg, f, rows.length, i => xc(rows[i].c), (i, ev) => { const {c, st} = rows[i], span = `${clock(c[0])} to ${clock(c[0] + bucket)}`;
-    const pct = c[1] ? fmt(100 * c[2] / c[1], c[2] === c[1] ? 0 : 1) + "%" : "–";
-    if (st === "none" || st === "pending") return tipAt(svg, xc(c), ev, [["–", st === "none" ? "no blocks" : "in progress: no blocks counted yet"]], span);
-    tipAt(svg, xc(c), ev, st === "open" ? [["in progress", `${int(c[2])} of ${int(c[1])} blocks so far`], [pct, "settled so far"]]
-      : [[pct, "settled"], [`${int(c[2])} of ${int(c[1])}`, "blocks settled"]], span); });
-}
-const nostage = "no stage data";
+const ptitle = p => p.n ? `Median of ${p.n} ranges · ${clock(p.t)}` : `Range ${range(p.first, p.last)} · ${clock(p.t)}`;
 function charts(){
   if (!SER) return;
   const sec = v => v == null ? null : v/1000;
-  const pts = SER.points.map(p => ({first:p[0], last:p[1], t:p[2], zisk:sec(p[3]), airbender:sec(p[4]), proved:p[5], settled:p[6], legs:p[7], thr:p[8],
-    zw:sec(p[10]), aw:sec(p[11]), zr:p[12], ar:p[13]}));
-  lines($("cSettle"), pts, [{key:"proved", color:"--ink3"}, {key:"settled", color:"--ink"}],
-    p => [[dur(p.settled), `settled, about ${p.settled == null ? "–" : Math.round(p.settled/5)} blocks behind`, "--ink"], [dur(p.proved), "both range proofs", "--ink3"]]);
+  const raw = SER.points.map(p => ({first:p[0], last:p[1], t:p[2], proved:p[5], settled:p[6], gas:p[9], zw:sec(p[10]), aw:sec(p[11]), zr:p[12], ar:p[13]}));
+  const {pts, step} = binned(raw, ["proved", "settled", "zw", "aw", "zr", "ar"]), brk = step ? step * 1.5 : 240, base = {x0:SER.since, x1:D.now, brk, title:ptitle, unit:"s", endFmt:v => dur(v)};
+  const lat = (SER.totals || {}).latency || {};
+  UI.lines($("cSettle"), pts, [{key:"settled", color:"--ink", label:"settled", area:true}, {key:"proved", color:"--ink2", label:"proofs", dash:true}],
+    Object.assign({}, base, {none:"no settled range in this window", refs:lat.settled && lat.settled.p50 != null ? [{v:lat.settled.p50, label:`p50 ${dur(lat.settled.p50)}`}] : [],
+      tip:p => [[dur(p.settled), `settled, about ${p.settled == null ? "–" : Math.round(p.settled/5)} blocks behind`, "--ink"], [dur(p.proved), "both range proofs", "--ink2"]]}));
   const w = v => v == null ? nostage : dur(v);
-  if (PV === "work") lines($("cProve"), pts, [{key:"zw", color:"--zisk"}, {key:"aw", color:"--air"}],
-    p => [[w(p.zw), "ZisK GPU work", "--zisk"], [w(p.aw), "Airbender GPU work", "--air"], [dur(p.zr), "ZisK ready after the last block"], [dur(p.ar), "Airbender ready after the last block"]],
-    "no stage data in this window", ["zr", "ar"]);
-  else lines($("cProve"), pts, [{key:"zr", color:"--zisk"}, {key:"ar", color:"--air"}],
-    p => [[dur(p.zr), "ZisK ready", "--zisk"], [dur(p.ar), "Airbender ready", "--air"], [w(p.zw), "ZisK GPU work"], [w(p.aw), "Airbender GPU work"]],
-    "no proof time in this window", ["zw", "aw"]);
+  if (PV === "work") UI.lines($("cProve"), pts, [{key:"zw", color:"--zisk", label:"ZisK", area:true}, {key:"aw", color:"--air", label:"Airbender"}],
+    Object.assign({}, base, {none:"no stage data in this window", tip:p => [[w(p.zw), "ZisK GPU work", "--zisk"], [w(p.aw), "Airbender GPU work", "--air"], [dur(p.zr), "ZisK ready after the last block"], [dur(p.ar), "Airbender ready after the last block"]]}));
+  else UI.lines($("cProve"), pts, [{key:"zr", color:"--zisk", label:"ZisK", area:true}, {key:"ar", color:"--air", label:"Airbender"}],
+    Object.assign({}, base, {none:"no proof time in this window", tip:p => [[dur(p.zr), "ZisK ready", "--zisk"], [dur(p.ar), "Airbender ready", "--air"], [w(p.zw), "ZisK GPU work"], [w(p.aw), "Airbender GPU work"]]}));
   const many = SER.points.length > 240, mins = Math.round((D.now - SER.since) / 96 / 60), med = many ? `, median per ${mins} min` : "";
-  $("cSettle").parentNode.querySelector(".sub").textContent = "seconds" + med;
+  $("c1Sub").textContent = "seconds after the last block" + med;
   $("pvT").textContent = PV === "work" ? "GPU work per range" : "Last block to proof ready";
-  $("cProve").parentNode.querySelector(".sub").textContent = (PV === "work" ? "(sum of stages), seconds" : "seconds") + med;
+  $("c2Sub").textContent = (PV === "work" ? "sum of stages, seconds" : "seconds") + med;
   for (const b of $("pv").querySelectorAll("button")) b.setAttribute("aria-pressed", String(b.dataset.v === PV));
   $("cCoverSub").textContent = `share of blocks, per ${SER.bucket_s >= 3600 ? "hour" : SER.bucket_s/60 + " min"}`;
-  columns($("cCover"), SER.coverage, SER.bucket_s);
+  const t = SER.totals || {};
+  $("cShare").textContent = t.blocks ? fmt(100 * t.settled_blocks / t.blocks, t.settled_blocks === t.blocks ? 0 : 1) + "%" : "–";
+  $("cShareF").textContent = t.blocks ? `${int(t.settled_blocks)} of ${int(t.blocks)} blocks in a settled range` : "";
+  UI.columns($("cCover"), SER.coverage, SER.bucket_s, {x0:SER.since, x1:D.now, now:D.now, H:176});
+  clear($("cCoverKey")).append(h("span", null, h("i", {class:"box", style:"background:var(--ink)"}), "settled"), h("span", null, h("i", {class:"box", style:"background:var(--rule)"}), "not settled"));
+ 
+  UI.spark($("sLast"), raw.map(p => p.settled)); UI.spark($("sGas"), raw.map(p => p.gas));
   percentiles();
 }
 $("pv").onclick = e => { const b = e.target.closest("button"); if (!b) return; PV = b.dataset.v; store.set("zdash.pview", PV); charts(); };
@@ -390,7 +218,7 @@ function percentiles(){
     h("tbody", null, [["settled", l.settled], ["both proofs", l.proved]].map(([n, x]) => h("tr", null, h("td", null, n), ["p50", "p90", "p99", "max"].map(k => h("td", null, x && x.n ? dur(x[k]) : "–"))))));
 }
 
-// ---------- panels: cost, proof systems, verification, terms
+// ---------- about: endnotes
 const GLOSS = [
   ["2 of 2", "Both range proofs verified the same public values in one transaction. It covers a soundness bug in either zkVM, its prover or its verifier; not the guest program (one code base) or which fork is canonical."],
   ["anchor", "The block a contract starts from. Each contract proves execution from its own anchor; the anchor is chosen by the operator and is not proved."],
@@ -402,17 +230,19 @@ const GLOSS = [
   ["jump", "The blocks passed over to return to the head."],
   ["settled", "The RangeVerified log was read on chain."],
   ["confirming", "Posted, log not read yet."]];
-// summary words in one span, so they wrap as text
-const sumOf = (e, ...kids) => clear(e).append(h("span", null, ...kids));
-const dl = rows => h("dl", null, rows.filter(Boolean).flatMap(r => [h("dt", null, r[0]), h("dd", null, r[1])]));
+const NOTES = [["cost", "Cost", ""], ["cons", "Contracts", "every settlement contract, newest first"], ["psys", "Proof systems", "security level and trust base of each leg"],
+  ["srcs", "Sources and versions", "guest program, ZisK, Airbender, contracts"], ["ver", "Verify it yourself", ""],
+  ["gloss", "Terms", "2 of 2, anchor, block proof, range proof, fold, join, wrap, jump, settled"], ["inc", "Incidents", "failed ranges and jumps, last 24 h"]];
+for (const [id, t, sub] of NOTES) $("notes").append(UI.endnote(id, "", t, sub));
+function renumber(){ let i = 0; for (const d of $("notes").children) if (!d.classList.contains("hidden")) d.querySelector(".no").textContent = String(++i); }
+const sumOf = (id, ...kids) => clear($(id + "Sum")).append(...kids);
 const gib = m => m == null ? null : fmt(m/1024, 0) + " GiB";
 function costPanel(){
-  const t = (SER || {}).totals, c = COST, hw = D.hardware, host = clear($("costBody")), sum = clear($("costSum"));
-  if (!t || !c){ $("cost").classList.add("hidden"); return; }
+  const t = (SER || {}).totals, c = COST, hw = D.hardware, host = clear($("costBody"));
+  if (!t || !c){ $("cost").classList.add("hidden"); renumber(); return; }
   $("cost").classList.remove("hidden");
-  const per = (g, k) => g && g.n ? `${fmt(g[k], k === "per_mgas" ? 2 : 1)} s` : nostage, gp = t.gpu || {};
-  const money = c.eth_per_range != null;
-  sumOf(sum, h("b", null, "Cost"), ` ${WLBL[W]}: `, c.gas_per_range ? `${fmt(c.gas_per_range/1e6, 2)} M settle gas per range, ${int(Math.round(c.gas_per_block))} per Gnosis block` : "no settled range",
+  const per = (g, k) => g && g.n ? `${fmt(g[k], k === "per_mgas" ? 2 : 1)} s` : nostage, gp = t.gpu || {}, money = c.eth_per_range != null;
+  sumOf("cost", `${WLBL[W]}: `, c.gas_per_range ? `${fmt(c.gas_per_range/1e6, 2)} M settle gas per range, ${int(Math.round(c.gas_per_block))} per Gnosis block` : "no settled range",
     gp.zisk && gp.zisk.n ? ` · GPU ${per(gp.zisk, "range_s")} ZisK, ${per(gp.airbender, "range_s")} Airbender per range` : "");
   const hwl = hw ? [hw.gpu_count ? `${hw.gpu_count} × ${[...new Set(hw.gpus)].join(", ")}` + (hw.gpu_mem_mib ? ` (${gib(hw.gpu_mem_mib)} each)` : "") : "no GPU",
     hw.cpu_model ? `${hw.cpu_model}, ${hw.cpu_cores} cores` : null, hw.mem_gib ? `${fmt(hw.mem_gib, 0)} GiB RAM` : null].filter(Boolean).join(" · ") : "not reported";
@@ -427,45 +257,66 @@ function costPanel(){
     money ? ["Settle cost per day", `${fmt(c.eth_per_day, 3)} ETH` + (c.usd_per_day != null ? ` · ${fmt(c.usd_per_day, 0)} USD` : "")] : null,
     ["Contract deploys, last 24 h", nd ? `${int(nd)} deploy${nd === 1 ? "" : "s"}` + (dep.length ? `, ${int(dep.reduce((a, b) => a + b, 0))} gas` + (dep.length < nd ? ` (${dep.length} recorded)` : "") : ", deploy gas not recorded") : "none"]]),
     ...(money ? [] : [h("p", null, "No gas price is configured, so no money cost is shown.")]));
+  renumber();
 }
-// live card state from the prove server, when configured
 function gpuNow(gs){
   if (!Array.isArray(gs) || !gs.length) return null;
-  const one = x => [x.memUsedMiB != null && x.memMiB ? `${fmt(x.memUsedMiB/1024, 0)} of ${gib(x.memMiB)}` : null,
-    x.temperatureC != null ? `${fmt(x.temperatureC, 0)} °C` : null, x.powerW != null ? `${fmt(x.powerW, 0)} W` : null].filter(Boolean).join(", ");
+  const one = x => [x.memUsedMiB != null && x.memMiB ? `${fmt(x.memUsedMiB/1024, 0)} of ${gib(x.memMiB)}` : null, x.temperatureC != null ? `${fmt(x.temperatureC, 0)} °C` : null, x.powerW != null ? `${fmt(x.powerW, 0)} W` : null].filter(Boolean).join(", ");
   return ["GPUs now", gs.map(x => `GPU ${x.index}: ${one(x) || "no readings"}`).join(" · ")];
 }
+let CONS = null;
+async function loadCons(more){
+  const before = more && CONS && CONS.next_before ? `&before=${CONS.next_before}` : "";
+  try { const d = await (await fetch(`/api/proofs/contracts?limit=50${before}`, {cache:"no-store"})).json();
+    if (!d.source || !d.source.ok) throw new Error("tracker");
+    CONS = more && CONS ? Object.assign(d, {items:CONS.items.concat(d.items || [])}) : d;
+  } catch (e) { if (!CONS) CONS = {items:[], failed:true}; }
+  consList();
+}
+function consList(){
+  const d = CONS, body = clear($("consBody")), n = D && D.contracts_24h, c = D && D.contract;
+  const reasons = n && n.count ? Object.entries(n.by_reason).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${v} ${k}`).join(", ") : "";
+  sumOf("cons", n && n.count ? h("span", {title:reasons}, `${int(n.count)} in 24 h`) : "", d && d.count != null ? `${n && n.count ? " · " : ""}${int(d.count)} deployed, ${int(d.retired)} retired` : `${n && n.count ? " · " : ""}every settlement contract, newest first`);
+  if (c) body.append(h("p", null, "Current contract deployed ", h("span", {title:c.reason || ""}, `${ago(D.now - c.deployed_at)} ${WHY[c.why] || "for another reason"}`), reasons ? ` · last 24 h: ${reasons}` : ""));
+  if (!d) return;
+  if (d.failed) return body.append(h("p", null, "Tracker not reachable."));
+  const when = (t, inf) => t == null ? "in use" : h("span", {title:stamp(t) + (inf ? "; inferred from the next deploy" : "")}, (inf ? "about " : "") + ago(D.now - t));
+  body.append(h("div", {class:"tablewrap"}, h("table", {class:"ctab"}, h("thead", null, h("tr", null,
+    [["Contract"], ["Deployed"], ["Retired"], ["Why"], ["Anchor", "num"], ["Ranges", "num"], ["Blocks settled"], ["Deploy gas", "num"]].map(x => h("th", {class:x[1]}, x[0])))),
+    h("tbody", null, d.items.map(x => h("tr", null,
+      h("td", null, x.url ? ext(x.url, short(x.address), "mono") : h("span", {class:"mono"}, short(x.address))), h("td", null, when(x.deployed_at)), h("td", null, when(x.retired_at, x.retired_inferred)),
+      h("td", {title:x.reason || ""}, WHY[x.why] || x.why || "–"), h("td", {class:"num"}, int(x.anchor)),
+      h("td", {class:"num", title:x.scan && x.scan.done === false ? "the chain scan has not finished; more ranges may be counted" : null}, int(x.ranges), x.scan && x.scan.done === false ? "+" : ""),
+      h("td", null, x.first_block != null ? range(x.first_block, x.last_block) : "–"), h("td", {class:"num"}, x.deploy_gas != null ? int(x.deploy_gas) : "–")))))));
+  if (d.next_before){ const b = h("button", {class:"btn", type:"button"}, "Older contracts"); b.onclick = () => loadCons(true); body.append(h("div", null, b)); }
+}
+$("cons").addEventListener("toggle", () => { if ($("cons").open && !CONS) loadCons(false); });
+const PQ_NOTE = "The Airbender wrap is post-quantum safe: it is hash-based (keccak256 Merkle commitments and Proth120 field arithmetic), with no pairing and no trusted setup; its soundness is conjectured, not proven. The ZisK wrap is a pairing-based SNARK (pilfflonk over BN254) and is not. The 2 of 2 as a whole is not post-quantum safe: the ZisK leg is not, and L1 settlement relies on ECDSA signatures.";
 function proofSystems(){
   const ps = D.proof_systems, host = clear($("psysBody"));
   if (!Array.isArray(ps) || !ps.length){ $("psys").classList.add("hidden"); return; }
   $("psys").classList.remove("hidden");
-  host.append(...ps.map(x => h("div", null, h("h3", null, x.name), dl((x.rows || []).map(r => [r[0], r[1]])))),
-    h("div", null, h("h3", null, "Post-quantum"), h("p", {id:"pq"}, PQ_NOTE)));
+  host.append(...ps.map(x => h("div", null, h("h3", null, x.name), dl((x.rows || []).map(r => [r[0], r[1]])))), h("div", null, h("h3", null, "Post-quantum"), h("p", {id:"pq"}, PQ_NOTE)));
 }
-const PQ_NOTE = "The Airbender wrap is post-quantum safe: it is hash-based (keccak256 Merkle commitments and Proth120 field arithmetic), with no pairing and no trusted setup; its soundness is conjectured, not proven. The ZisK wrap is a pairing-based SNARK (pilfflonk over BN254) and is not. The 2 of 2 as a whole is not post-quantum safe: the ZisK leg is not, and L1 settlement relies on ECDSA signatures.";
 function verifyIt(){
-  const v = D.verify, host = clear($("verBody")), sum = clear($("verSum"));
+  const v = D.verify, host = clear($("verBody"));
   if (!v){ $("ver").classList.add("hidden"); return; }
   $("ver").classList.remove("hidden");
   const on = v.onchain || {}, ex = v.expected || {}, legs = on.legs || [], names = ex.legs || [], c = D.contract;
   const same = (a, b) => b == null ? null : a != null && String(a).toLowerCase() === String(b).toLowerCase();
-  const mark = r => r == null ? h("span", {class:"small"}, " (no pinned value)") : h("span", {class:r ? "ok" : "no"}, r ? " matches the pinned value" : " DIFFERS from the pinned value");
-  const hv = (a, b) => h("span", null, h("span", {class:"hash"}, a == null ? "not read yet" : a), a == null ? null : mark(same(a, b)));
-  sumOf(sum, h("b", null, "Verify it yourself"), on.match === true ? " the contract holds the pinned keys" : on.match === false ? ` the contract differs from the pinned keys (${(on.diffs || []).join(", ")})` : " what the contract holds, against the keys pinned in the tracker");
-  const legBlock = (i) => {
-    const n = names[i] || `leg ${i}`, want = ex[n] || {}, l = legs[i] || {};
-    return h("div", null, h("h3", null, `Leg ${i + 1}: ${(SYS[n] || [n])[0]}`), dl([
-      ["verifier contract", h("span", {class:"hash"}, l.verifier || "not read yet")],
-      ["programVK", hv(l.programVK, want.programVK)], ["rootC", hv(l.rootC, want.rootC)], ["recurserVK", hv(l.recurserVK, want.recurserVK)]]));
-  };
-  const n = Math.max(legs.length, names.length);
+  const mk = r => r == null ? h("span", {class:"small"}, " (no pinned value)") : h("span", {class:r ? "ok" : "no"}, r ? " matches the pinned value" : " DIFFERS from the pinned value");
+  const hv = (a, b) => h("span", null, h("span", {class:"hash"}, a == null ? "not read yet" : a), a == null ? null : mk(same(a, b)));
+  sumOf("ver", on.match === true ? "the contract holds the pinned keys" : on.match === false ? `the contract differs from the pinned keys (${(on.diffs || []).join(", ")})` : "what the contract holds, against the keys pinned in the tracker");
+  const legBlock = i => { const n = names[i] || `leg ${i}`, want = ex[n] || {}, l = legs[i] || {};
+    return h("div", null, h("h3", null, `Leg ${i + 1}: ${(SYS[n] || [n])[0]}`), dl([["verifier contract", h("span", {class:"hash"}, l.verifier || "not read yet")],
+      ["programVK", hv(l.programVK, want.programVK)], ["rootC", hv(l.rootC, want.rootC)], ["recurserVK", hv(l.recurserVK, want.recurserVK)]])); };
   host.append(
     dl([["Contract", c ? (c.url ? ext(c.url, c.address, "hash") : h("span", {class:"hash"}, c.address)) : on.address ? h("span", {class:"hash"}, on.address) : "–"],
         ["Read from the chain", on.checked_at ? stamp(on.checked_at) : "not yet"],
-        ["Threshold", on.threshold != null ? h("span", null, `${on.threshold} of ${legs.length}`, ex.threshold != null ? mark(ex.threshold === on.threshold) : null) : "not read yet"],
+        ["Threshold", on.threshold != null ? h("span", null, `${on.threshold} of ${legs.length}`, ex.threshold != null ? mk(ex.threshold === on.threshold) : null) : "not read yet"],
         ["Poster", on.poster ? hv(on.poster, ex.poster) : "not read yet"],
-        ["Chain id", on.chain_id != null ? h("span", null, String(on.chain_id), ex.chain_id != null ? mark(ex.chain_id === on.chain_id) : null) : "not read yet"]]),
-    ...Array.from({length:n}, (_, i) => legBlock(i)),
+        ["Chain id", on.chain_id != null ? h("span", null, String(on.chain_id), ex.chain_id != null ? mk(ex.chain_id === on.chain_id) : null) : "not read yet"]]),
+    ...Array.from({length:Math.max(legs.length, names.length)}, (_, i) => legBlock(i)),
     dl([["Guest program ELF sha256", ex.guest_elf_sha256 ? h("span", {class:"hash"}, ex.guest_elf_sha256) : "not pinned"],
         ["Airbender guest sha256", ex.airbender_guest_sha256 ? h("span", {class:"hash"}, ex.airbender_guest_sha256) : "not pinned"],
         ["CI rebuild of the guest program", v.ci ? ext(v.ci, "CI run") : "no link configured"]]),
@@ -473,19 +324,16 @@ function verifyIt(){
     h("p", null, "How each key is derived: ", v.derive_url ? ext(v.derive_url, "docs/rollup/security_sheet.md") : "docs/rollup/security_sheet.md",
       v.derive_code ? [" · code hashes: ", codeLink(v) ? ext(codeLink(v), v.derive_code.split("#")[0]) : v.derive_code] : null));
 }
-// derive_code sits beside derive in the same repository
 function codeLink(v){ return v.derive_url && v.derive && v.derive_url.endsWith(v.derive) ? v.derive_url.slice(0, -v.derive.length) + v.derive_code : null; }
-// runtime code hashes on chain against the pinned ones; a diffs entry wins
 function codeRows(v, names){
   const on = v.onchain || {}, ex = v.expected || {}, diffs = new Set(on.diffs || []), legs = on.legs || [];
   const same = (a, b) => b == null ? null : a != null && String(a).toLowerCase() === String(b).toLowerCase();
   const row = (what, a, b, key) => ({what, a, b, ok:diffs.has(key) ? false : a == null ? null : same(a, b)});
-  const out = [row("Settlement contract", on.multi_code, ex.multi_code, "multi_code")];
+  const rows = [row("Settlement contract", on.multi_code, ex.multi_code, "multi_code")];
   names.forEach((n, i) => { const l = legs[i] || {}, want = ex[n] || {}, nm = (SYS[n] || [n])[0];
-    out.push(row(`${nm} verifier`, l.verifier_code, want.verifier_code, `${n} verifier_code`),
-      row(`${nm} inner verifier` + (want.inner ? ` (${want.inner})` : ""), l.inner_code, want.inner_code, `${n} inner_code`));
-    if (diffs.has(`${n} inner`)) out[out.length - 1].ok = false; });
-  return out;
+    rows.push(row(`${nm} verifier`, l.verifier_code, want.verifier_code, `${n} verifier_code`), row(`${nm} inner verifier` + (want.inner ? ` (${want.inner})` : ""), l.inner_code, want.inner_code, `${n} inner_code`));
+    if (diffs.has(`${n} inner`)) rows[rows.length - 1].ok = false; });
+  return rows;
 }
 function codeTable(v, names){
   const rows = codeRows(v, names);
@@ -496,17 +344,13 @@ function codeTable(v, names){
     h("tbody", null, rows.map(r => h("tr", null, h("td", null, r.what), h("td", null, hc(r.a)), h("td", null, hc(r.b)),
       h("td", null, r.ok == null ? h("span", {class:"small"}, r.b == null ? "no pinned value" : "not read yet") : h("span", {class:r.ok ? "ok" : "no"}, r.ok ? "matches" : "DIFFERS"))))))));
 }
-function panels(){ costPanel(); proofSystems(); verifyIt(); if (D.contract) $("cons").classList.remove("hidden"); consList(); }
-// guest program, zkVMs and contracts from the tracker
-async function sourcesPanel(){ UI.refs($("srcBody"), await UI.sources(), {eez:false}); }
-clear($("glossBody")).append(...GLOSS.flatMap(g => [h("dt", null, g[0]), h("dd", null, g[1])]));
+function panels(){ costPanel(); proofSystems(); verifyIt(); $("cons").classList.toggle("hidden", !D.contract); consList(); renumber(); }
+clear($("glossBody")).append(dl(GLOSS));
+async function sourcesPanel(){ UI.refs($("srcsBody"), await UI.sources(), {eez:false}); }
 
-// ---------- incidents: the last day, collapsed
-// short reason: no repeated range, hashes as 0x572c…55f7
 const shortWhy = t => t.replace(/^(range \d+-\d+ failed|range failed, attempt \d+): /, "").replace(/\b(0x)?([0-9a-fA-F]{4})[0-9a-fA-F]{24,}([0-9a-fA-F]{4})\b/g, "$1$2…$3");
 const INC = {range_failed:"Range proof failed", block_failed:"Block proof failed", publics_mismatch:"Public values mismatch", settlement_mismatch:"Settlement mismatch",
   prover_verify_failed:"Prover verify failed", settle_halted:"Settlement halted", settle_dropped:"Settlement not on chain", jump:"Jump to the head"};
-// drop a reason that repeats the class
 const whyLine = x => { const why = shortWhy(x.detail || "");
   return [x.class, (SYS[String(x.prover || "").replace(/^zilkworm-/, "").replace(/-block$/, "")] || [""])[0], why.trim().toLowerCase() === String(x.class || "").trim().toLowerCase() ? "" : why].filter(Boolean).join(" · "); };
 function incidents(){
@@ -515,108 +359,56 @@ function incidents(){
   const fr = i.failed_ranges ?? i.failures, jp = i.jumps, parts = [];
   if (fr) parts.push(`${int(fr)} failed range${fr === 1 ? "" : "s"}`);
   if (jp) parts.push(`${int(jp)} jump${jp === 1 ? "" : "s"}` + (i.unproved_blocks ? ` (${int(i.unproved_blocks)} blocks not proved)` : ""));
-  const open = (i.items || []).filter(x => x.kind === "failure" && x.open).length, t = (SER || {}).totals;
+  const op = (i.items || []).filter(x => x.kind === "failure" && x.open).length, t = (SER || {}).totals;
   body.append(h("p", null, "A failed range is a range whose proof or settlement failed. A jump is a span of blocks the range prover passes over to return to the head (test mode: after a failure, a reorg, a restart or a lag over 30 blocks); those blocks are never proved and the next range settles on a new contract. Each line names its class."),
     dl([["Last 24 h", (parts.length ? parts.join(", ") : "none") + (i.behind ? ` · behind ${int(i.behind)} time${i.behind === 1 ? "" : "s"}, recovered` : "") + (i.older_open ? ` · ${int(i.older_open)} older open, not listed` : "")],
-        t ? [WLBL[W][0].toUpperCase() + WLBL[W].slice(1), gapNote(t, open, i.open_ranges)] : null,
+        t ? [WLBL[W][0].toUpperCase() + WLBL[W].slice(1), gapNote(t, op, i.open_ranges)] : null,
         t && t.ranges > t.two ? ["2 of 2", `${int(t.ranges - t.two)} of ${int(t.ranges)} ranges not 2 of 2` + (t.failed ? `, ${plural(t.failed, "failed range")}` : "")] : null]),
     h("ul", {class:"inc"}, i.items.length ? i.items.map(x => h("li", null, h("span", {class:"when"}, ago(D.now - x.at)),
       h("span", {class:"what"}, INC[x.type] || x.type, x.first != null ? [" ", h("a", {href:`/proofs?block=${x.first}`}, x.last != null && x.last !== x.first ? range(x.first, x.last) : int(x.first))] : null),
-      x.open ? h("span", {class:"open"}, "open") : null,
-      h("span", {class:"why", title:x.detail}, whyLine(x))))
-      : [h("li", null, "No failure and no jump in the last 24 h.")]));
+      x.open ? h("span", {class:"open"}, "open") : null, h("span", {class:"why", title:x.detail}, whyLine(x)))) : [h("li", null, "No failure and no jump in the last 24 h.")]));
 }
 
 // ---------- ranges
-// what each leg proves, for the Proofs hover
-const LEG_WHAT = UI.rt.LEG_WHAT;
-function legState(l, n, blocks){
-  if (!l) return "no record";
-  if (l.state === "proved") return l.ready_ms != null ? `proved, ready ${secs(l.ready_ms)} after the last block` : "proved";
-  if (l.state === "failed") return "failed" + (l.reason ? `: ${l.reason}` : "");
-  if (l.state === "none") return l.reason || "not proved";
-  return n != null ? `proving, ${n} of ${blocks} blocks` : "proving";
-}
-// both range proofs in one cell
-function proofsOf(r){
-  const p = r.progress || {}, ks = ["zisk", "airbender"], ls = ks.map(k => r[k] || {});
-  const title = ks.map(k => `${SYS[k][0]}: ${LEG_WHAT[k]}. ${legState(r[k], p[k], r.blocks)}.`).join("\n");
-  const done = ls.filter(l => l.state === "proved").length, bad = ks.filter((k, i) => ls[i].state === "failed");
-  if (bad.length) return {kind:"critical", text:bad.length === 2 ? "both failed" : `${SYS[bad[0]][0]} failed`, title};
-  if (done === 2) return {kind:"good", text:"2 of 2", title};
-  if (ls.some(l => l.state === "none")) return {kind:"idle", text:`${done} of 2`, title};
-  if (done) return {kind:"pending", text:"1 of 2", title};
-  return {kind:"pending", text:r.blocks ? `${Math.min(...ks.map(k => p[k] ?? 0))} of ${r.blocks} blocks` : "proving", title};
-}
-// settlement state only; the proofs have their own column
-function settleOf(r){
-  const st = r.settlement || {}, on = st.chain === "local" ? "a local chain" : st.chain;
-  if (r.state === "settled") return {kind:st.legs >= st.threshold ? "good" : "critical", text:"settled", extra:st.chain === "local" ? "local" : null, title:`${st.legs} of ${st.threshold}` + (on ? ` on ${on}` : "")};
-  if (r.state === "failed") return {kind:"critical", text:"failed", title:[st.status === "reported" ? "posted, not on chain" : st.state === "failed" ? `${st.legs ?? 0} of ${st.threshold ?? 2}, reverted` : "not settled", st.reason].filter(Boolean).join(": ")};
-  if (r.state === "settling") return st.status === "reported" ? {kind:"pending", text:"confirming", title:"posted; settled once the tracker reads its RangeVerified log"}
-    : {kind:"pending", text:"queued", title:st.reason || "both range proofs ready, not posted yet"};
-  if (r.state === "unsettled") return {kind:"idle", text:"not settled", title:r.note || "a later range settled, or the range prover restarted, before this one was posted"};
-  return null;
-}
-function rangeRow(r, colspan, fixed){
-  if (r.kind === "head"){ const pv = D.proved_through == null ? 0 : Math.max(0, Math.min(D.proved_through, r.last) - r.first + 1);
-    return h("tr", {class:"quiet live"}, h("td", {colspan}, range(r.first, r.last), ` · ${int(r.blocks)} block${r.blocks === 1 ? "" : "s"} at the head, not in a range yet` + (pv ? ` · ${int(pv)} already in a block proof` : ""))); }
-  if (r.kind === "gap") return h("tr", {class:"quiet gap"}, h("td", {colspan}, `${range(r.first, r.last)} · ${int(r.blocks)} block${r.blocks === 1 ? "" : "s"} not proved` + (r.reason ? ` · ${r.reason}` : "")));
-  const key = `${r.first}-${r.last}`, st = r.settlement || {}, live = r.state === "proving" || r.state === "settling";
-  const isOpen = fixed || open.has(key);
-  const tr = h("tr", {class:(fixed ? "" : "rg") + (isOpen ? " open" : "") + (live ? " live" : ""), tabindex:fixed ? null : "0", "aria-expanded":fixed ? null : String(isOpen), "data-key":key},
-    ...UI.rt.cells({label:range(r.first, r.last), t:r.last_ts, now:D.now, proofs:proofsOf(r), ready_s:r.proved_s, settled:settleOf(r), settle_s:r.settle_s, tx:st.tx, url:st.url}));
-  if (fixed) return tr;
-  const toggle = () => { if (open.has(key)) open.delete(key); else { open.set(key, null); loadDetail(key); } paint(); };
-  tr.onclick = e => { if (!e.target.closest("a, button")) toggle(); };
-  tr.onkeydown = e => { if (e.key === "Enter" || e.key === " "){ e.preventDefault(); toggle(); } };
-  return tr;
-}
-const HEADS = UI.rt.HEADS;
-function tableOf(items, hit){
-  const body = h("tbody");
-  let lastLive = null;
-  for (const r of items){
-    const tr = rangeRow(r, HEADS.length, hit != null); body.append(tr);
-    if (tr.classList.contains("live")) lastLive = tr;
-    const key = `${r.first}-${r.last}`;
-    if (hit != null) body.append(h("tr", {class:"detail"}, h("td", {colspan:String(HEADS.length)}, detail(r, hit))));
-    else if (!r.kind && open.has(key)) body.append(h("tr", {class:"detail"}, h("td", {colspan:String(HEADS.length)}, detail(open.get(key)))));
-  }
-  if (lastLive) lastLive.classList.add("lastlive");
-  return h("table", {class:"data ranges"}, UI.rt.head(), body);
-}
+const LEG_WHAT = {zisk:"block proofs folded, SNARK wrap (pairing based)", airbender:"two 5-block batch proofs joined in-proof, hash-based wrap (post-quantum safe)"};
+const TWO_NOTE = "ZisK range proof: block proofs folded, then a pairing-based SNARK wrap.\nAirbender range proof: two 5-block batch proofs joined in-proof, then a hash-based wrap (post-quantum safe).\nThe settlement contract checks both in one transaction.";
+const legTitle = r => ["zisk", "airbender"].map(k => `${SYS[k][0]}: ${LEG_WHAT[k]}. ${UI.legState(r[k], (r.progress || {})[k], r.blocks)}.`).join("\n");
+const CFG = {noun:"Range", twoNote:TWO_NOTE, legTitle, timeOf:r => r.last_ts, keyOf:r => `${r.first}-${r.last}`, open,
+  timeNote:"Time of the range's last block", proofsHead:"ZisK and Airbender range proofs; hover 2 of 2 for what each is",
+  readyNote:"from the range's last block to both range proofs being ready", settledNote:"settlement state on L1", settleInNote:"from the range's last block to its settlement transaction",
+  headLine:r => { const pv = D.proved_through == null ? 0 : Math.max(0, Math.min(D.proved_through, r.last) - r.first + 1);
+    return `${range(r.first, r.last)} · ${int(r.blocks)} block${r.blocks === 1 ? "" : "s"} at the head, not in a range yet` + (pv ? ` · ${int(pv)} already in a block proof` : ""); },
+  toggle:key => { if (open.has(key)) open.delete(key); else { open.set(key, null); loadDetail(key); } paint(); },
+  detail:(r, key) => detail(open.get(key))};
 function paint(){
-  const items = (D.items || []).concat(older), host = clear($("ranges"));
-  host.append(items.length ? tableOf(items) : h("div", {class:"empty"}, "No range yet. The range prover settles one range about every 50 s."));
+  const items = (D.items || []).concat(older), host = $("ranges");
+  if (items.length) UI.ledger(host, items, Object.assign(CFG, {now:D.now, fixed:false}));
+  else clear(host).append(h("div", {class:"empty"}, "No range yet. The range prover settles one range about every 50 s."));
   host.setAttribute("aria-busy", "false");
   $("moreRow").classList.toggle("hidden", !nextBefore);
 }
 
-// ---------- one range: its blocks and the proofs that cover them
+// ---------- one range: blocks and the proofs that cover them
 function proofCell(p, span, first, last){
-  const [name, color] = SYS[p.system] || [p.system, "--ink2"], lo = Math.max(p.first, first), hi = Math.min(p.last, last);
-  const chk = CHECK[p.check] || ["idle", p.check || ""];
-  const who = h("div", {class:"who"}, h("i", {style:`background:var(${color})`}), p.blocks === 1 ? secs(p.ms) : `${tail(lo, hi)} · ${secs(p.ms)}`);
+  const [name] = SYS[p.system] || [p.system], lo = Math.max(p.first, first), hi = Math.min(p.last, last), chk = CHECK[p.check] || ["idle", p.check || ""];
+  const cls = "pf " + (p.system === "zisk" ? "z" : p.system === "airbender" ? "a" : "");
+  const who = h("div", {class:"who"}, p.blocks === 1 ? secs(p.ms) : `${tail(lo, hi)} · ${secs(p.ms)}`);
   const file = p.size != null ? "proof file " + size(p.size) : null, steps = p.steps ? `${big(p.steps)} ${UNIT[p.system] || "steps"}` : null;
-  if (span === 1) return h("td", {class:"pf one", title:[name, kblock(1), file, p.gpu != null ? "GPU " + p.gpu : null, chk[1], vlabel(p), steps].filter(Boolean).join(" · ")}, who);
-  const facts = [file, p.gpu != null ? "GPU " + p.gpu : null, steps].filter(Boolean).join(" · ");
-  const what = p.whole ? `${kblock(p.blocks)}, the whole range` : kblock(p.blocks);
-  return h("td", {class:"pf", rowspan:String(span), title: span < 4 ? [what, facts, chk[1], vlabel(p)].join(" · ") : null}, who,
-    span > 2 ? h("div", null, what) : null, h("div", null, facts), span > 3 ? h("div", null, g(chk[0], chk[1])) : null, span > 3 ? h("div", {class:"vl"}, vmark(p)) : null);
+  if (span === 1) return h("td", {class:cls, title:[name, kblock(1), file, p.gpu != null ? "GPU " + p.gpu : null, chk[1], vlabel(p), steps].filter(Boolean).join(" · ")}, who);
+  const facts = [file, p.gpu != null ? "GPU " + p.gpu : null, steps].filter(Boolean).join(" · "), what = p.whole ? `${kblock(p.blocks)}, the whole range` : kblock(p.blocks);
+  return h("td", {class:cls, rowspan:String(span), title:span < 4 ? [what, facts, chk[1], vlabel(p)].join(" · ") : null}, who,
+    span > 2 ? h("div", null, what) : null, h("div", null, facts), span > 3 ? h("div", null, mark(chk[0], chk[1])) : null, span > 3 ? h("div", null, vmark(p)) : null);
 }
 function blockTable(d, hit){
-  const rows = d.block_rows || [], pr = d.proofs || [], cols = ["zisk", "airbender"].filter(k => d[k] || rows.some(r => r[k] != null));
-  const single = rows.some(r => r.single != null), now = D.now;
-  const body = h("tbody");
+  const rows = d.block_rows || [], pr = d.proofs || [], cols = ["zisk", "airbender"].filter(k => d[k] || rows.some(r => r[k] != null)), single = rows.some(r => r.single != null), now = D.now, body = h("tbody");
   rows.forEach((r, i) => {
-    const tr = h("tr", {class: r.number === hit ? "hit" : null}, h("td", {class:"n"}, int(r.number)), h("td", {class:"num"}, r.timestamp ? ago(now - r.timestamp) : "–"),
+    const tr = h("tr", {class:r.number === hit ? "hit" : null}, h("td", {class:"n"}, int(r.number)), h("td", {class:"num"}, r.timestamp ? ago(now - r.timestamp) : "–"),
       h("td", {class:"num"}, r.gas_used != null ? fmt(r.gas_used/1e6, 1) : "–"), h("td", {class:"num"}, r.tx_count != null ? int(r.tx_count) : "–"));
-    if (r.flag){ tr.append(h("td", {class:"pf one", colspan:String(cols.length + (single ? 1 : 0))}, h("span", {class:"muted", title:r.flag}, r.flag.length > 60 ? r.flag.slice(0, 59) + "…" : r.flag))); body.append(tr); return; }
+    if (r.flag){ tr.append(h("td", {class:"dash", colspan:String(cols.length + (single ? 1 : 0))}, h("span", {title:r.flag}, r.flag.length > 60 ? r.flag.slice(0, 59) + "…" : r.flag))); body.append(tr); return; }
     for (const k of cols){
       const id = r[k], prev = i > 0 && !rows[i-1].flag ? rows[i-1][k] : undefined;
       if (id == null){ if (i === 0 || prev != null || rows[i-1].flag){ let n = 1; while (i + n < rows.length && rows[i+n][k] == null && !rows[i+n].flag) n++;
-          tr.append(h("td", {class:"dash", rowspan:String(n)}, d.state === "proving" ? g("pending", "pending") : "–")); } continue; }
+          tr.append(h("td", {class:"dash", rowspan:String(n)}, d.state === "proving" ? mark("pending", "pending") : "–")); } continue; }
       if (prev === id) continue;
       let n = 1; while (i + n < rows.length && rows[i+n][k] === id && !rows[i+n].flag) n++;
       tr.append(proofCell(pr[id], n, d.first, d.last));
@@ -630,37 +422,28 @@ function blockTable(d, hit){
 function workParts(k, l, d){
   const w = l.work || {}, mine = (d.proofs || []).filter(p => p.system === k), parts = [];
   const same = mine.length > 0 && mine.every(p => p.blocks === mine[0].blocks), nb = same ? `${mine.length} × ${kblock(mine[0].blocks)}` : `${mine.length} proofs`;
-  if (k === "zisk"){
-    const io = (w.witnessMs || 0) + (w.uploadMs || 0);
-    parts.push(["witness read and upload", io], ["block proofs" + (mine.length && w.blockMs ? ` (${nb})` : ""), w.blockMs], ["fold", w.foldMs], ["wrap", w.wrapMs]);
-  } else {
-    parts.push(["upload", w.uploadMs]);
+  if (k === "zisk") parts.push(["witness read and upload", (w.witnessMs || 0) + (w.uploadMs || 0)], ["block proofs" + (mine.length && w.blockMs ? ` (${nb})` : ""), w.blockMs], ["fold", w.foldMs], ["wrap", w.wrapMs]);
+  else { parts.push(["upload", w.uploadMs]);
     const bm = w.batchMs && w.batchMs.length ? w.batchMs : mine.map(p => p.ms);
     bm.forEach((ms, i) => parts.push([bm.length > 1 ? `batch ${i + 1} proof (${(mine[i] || {}).blocks || "?"}-block)` : "block proof", ms]));
-    parts.push(["join", w.joinMs], [w.wrapMs ? "wrap" : "prove and wrap", w.wrapMs || w.proveMs]);
-  }
+    parts.push(["join", w.joinMs], [w.wrapMs ? "wrap" : "prove and wrap", w.wrapMs || w.proveMs]); }
   return parts.filter(x => x[1] > 0);
 }
 const sec1 = ms => (ms / 1000).toFixed(1) + " s";
-// settle steps in order; signerMs only when its parts are absent
 const SETTLE_STEPS = [["waitMs", "queued"], ["preSendMs", "prepare"], ["prepMs", "sign"], ["submitMs", "send"], ["confirmMs", "L1 inclusion"], ["signerMs", "send to receipt"], ["postConfirmMs", "log read"]];
 function settleSteps(b){
   if (!b) return null;
   const split = ["prepMs", "submitMs", "confirmMs"].some(k => b[k] != null);
   const parts = SETTLE_STEPS.filter(([k]) => b[k] != null && !(k === "signerMs" && split)).map(([k, n]) => [n, b[k]]);
   if (!parts.length) return null;
-  return h("p", {title:"Settlement steps after both range proofs, from the range prover's settle event."},
-    [h("b", null, sec1(parts.reduce((a, x) => a + x[1], 0))), " settle = ", parts.map(x => `${x[0]} ${sec1(x[1])}`).join(" + ")]);
+  return h("p", {title:"Settlement steps after both range proofs, from the range prover's settle event."}, [h("b", null, sec1(parts.reduce((a, x) => a + x[1], 0))), " settle = ", parts.map(x => `${x[0]} ${sec1(x[1])}`).join(" + ")]);
 }
 function workLine(k, l, d){
   const parts = workParts(k, l, d);
   if (!parts.length) return h("p", null, nostage);
   const sum = parts.reduce((a, x) => a + x[1], 0);
-  return h("p", {title:"Real work, summed over the stages."},
-    [h("b", null, sec1(sum)), " work", k === "airbender" && l.ms != null && l.ms < sum ? " (batch 1 ran before the last batch's input)" : "",
-      " = ", parts.map(x => `${x[0]} ${sec1(x[1])}`).join(" + ")]);
+  return h("p", {title:"Real work, summed over the stages."}, [h("b", null, sec1(sum)), " work", k === "airbender" && l.ms != null && l.ms < sum ? " (batch 1 ran before the last batch's input)" : "", " = ", parts.map(x => `${x[0]} ${sec1(x[1])}`).join(" + ")]);
 }
-// what each leg's ms measures differs
 const TOTAL = {zisk:"from the first block proof's start to settlement", airbender:"from the last batch's input to the proof"};
 function legFacts(k, l, d){
   const [name, color] = SYS[k];
@@ -676,49 +459,70 @@ function legFacts(k, l, d){
     l.state === "proved" && (chk || l.verified || l.verification_label) ? h("p", null, chk, chk && (l.verified || l.verification_label) ? " · " : null, l.verified || l.verification_label ? vmark(l) : null) : null);
 }
 function detail(d, hit){
-  if (!d) return h("div", {class:"empty"}, "Loading the blocks…");
+  if (!d) return h("div", {class:"empty"}, "Loading the blocks.");
   if (d.missing) return h("div", {class:"empty"}, "The tracker has no record of this range.");
   const ss = d.settlements || [], st = d.settlement;
   const sett = h("div", null, h("h3", null, "Settlement"),
     ss.length ? ss.map(x => h("p", null, h("b", null, `${x.legs} of ${x.threshold} on ${x.chain === "local" ? "a local test chain" : x.chain}`), x.status !== "confirmed" ? ` · ${x.status}` : "",
         x.l1_block ? ` · block ${int(x.l1_block)}` : "", x.gas != null ? ` · ${int(x.gas)} gas` : "", x.check === "match" ? " · state root matches" : x.check === "mismatch" ? " · state root MISMATCH" : "", h("br"),
-        x.url ? ext(x.url, x.tx, "mono tx") : h("span", {class:"mono tx"}, x.tx), h("br"), x.at ? stamp(x.at) + (d.last_ts ? `, ${dur(x.at - d.last_ts)} after the last block` : "") : ""))
+        x.url ? ext(x.url, x.tx, "txl") : h("span", {class:"txl"}, x.tx), h("br"), x.at ? stamp(x.at) + (d.last_ts ? `, ${dur(x.at - d.last_ts)} after the last block` : "") : ""))
       : h("p", null, st && st.status === "reported" ? [st.state === "failed" ? st.reason + " · " : "posted, not read on chain yet · ", st.url ? ext(st.url, short(st.tx), "mono") : short(st.tx)] : st && st.reason ? st.reason : d.note ? d.note : d.state === "failed" || d.state === "unsettled" ? "not settled" : "not settled yet"),
     settleSteps(st && st.breakdown));
-  return h("div", {class:"dgrid"}, h("div", {class:"tablewrap"}, (d.block_rows || []).length ? blockTable(d, hit) : h("div", {class:"empty"}, "Block records of this range are no longer kept.")),
+  const tl = h("div", {class:"dwrap"});
+  laneOf(tl, d);
+  return h("div", null, tl, h("div", {class:"dgrid"}, h("div", {class:"tablewrap"}, (d.block_rows || []).length ? blockTable(d, hit) : h("div", {class:"empty"}, "Block records of this range are no longer kept.")),
     h("div", {class:"facts"}, d.proved_s != null || d.settle_s != null ? h("div", null, h("h3", null, "Range"), h("p", null,
         d.proved_s != null ? [h("b", null, dur(d.proved_s)), " to both range proofs"] : "range proofs not ready", d.settle_s != null ? [" · ", h("b", null, dur(d.settle_s)), " to settlement, from the last block"] : "")) : null,
       d.chain_ms ? h("div", null, h("h3", null, `Chain time, ${d.blocks} blocks`), h("p", {title:"The node writes each witness as its block arrives; the first batch is proved while the later blocks are produced."}, [h("b", null, secs(d.chain_ms)), " from the first block of the range to the last, by block timestamp"])) : null,
-      legFacts("zisk", d.zisk, d), legFacts("airbender", d.airbender, d), sett));
+      legFacts("zisk", d.zisk, d), legFacts("airbender", d.airbender, d), sett)));
+}
+// four lanes in seconds from the range's last block
+function laneOf(host, d){
+  const lt = d.last_ts; if (lt == null) return;
+  const rel = t => t - lt, segs = {zisk:[], airbender:[]}, all = [0];
+  const blocks = (d.block_rows || []).filter(r => r.timestamp).map(r => ({a:rel(r.timestamp) - 4.6, b:rel(r.timestamp) - .4, fill:"--ink", op:.75, title:`block ${int(r.number)}`}));
+  for (const p of d.proofs || []) if (segs[p.system] && p.at && p.ms != null) segs[p.system].push({a:rel(p.at) - p.ms/1000, b:rel(p.at), fill:SYS[p.system][1], op:.45, title:`${SYS[p.system][0]} ${kblock(p.blocks)} ${tail(p.first, p.last)}, ${secs(p.ms)}`});
+  const lane = k => { const l = d[k] || {}, out = {name:SYS[k][0], color:SYS[k][1], segs:segs[k].slice()};
+    if (l.state === "proved" && l.at){ const b = rel(l.at), a = l.ms != null ? b - l.ms/1000 : b; out.segs.unshift({a, b, fill:SYS[k][1], op:.1, stroke:SYS[k][1], title:`${SYS[k][0]} range proof, ${secs(l.ms)}`}); out.marks = [{t:b}]; out.text = `ready +${dur(b)}`; out.textAt = b; all.push(a, b); }
+    else out.text = UI.legState(l), out.textAt = null;
+    for (const g of out.segs) all.push(g.a, g.b);
+    return out; };
+  for (const b of blocks) all.push(b.a);
+  const z = lane("zisk"), a = lane("airbender"), set = {name:"Settlement", segs:[]};
+  if (d.proved_s != null && d.settle_s != null){ set.segs.push({a:d.proved_s, b:d.settle_s, fill:"--ink", title:"from both range proofs to the settlement transaction"}); set.marks = [{t:d.settle_s}]; set.text = `settled +${dur(d.settle_s)}`; set.textAt = d.settle_s; all.push(d.settle_s); }
+  else set.text = d.state === "settling" ? "posting" : d.state === "settled" ? "settled" : "not settled";
+  const x0 = Math.min(...all), x1 = Math.max(...all), pad = (x1 - x0) * .04 + 1;
+  UI.lanes(host, {x0:x0 - pad, x1:x1 + pad * 3, zero:"0 = the range's last block", label:"Timeline of the range: blocks, ZisK proofs, Airbender proofs, settlement",
+    lanes:[{name:`Blocks`, segs:blocks, text:d.chain_ms ? `${d.blocks} blocks in ${secs(d.chain_ms)}` : null, textAt:0}, z, a, set]});
 }
 async function loadDetail(key){
-  try { const r = await fetch(`/api/proofs/range/${key}`, {cache:"no-store"}), d = await r.json(); if (open.has(key)){ open.set(key, d); paint(); } }
+  try { const d = await (await fetch(`/api/proofs/range/${key}`, {cache:"no-store"})).json(); if (open.has(key)){ open.set(key, d); paint(); } }
   catch (e) { if (open.has(key)){ open.set(key, {missing:true}); paint(); } }
 }
 
 // ---------- a block asked for by number
 async function focusBlock(n){
   const host = $("focus"); host.classList.remove("hidden");
-  const close = h("a", {class:"btn", href:"/proofs"}, "Close");
-  clear(host).append(h("div", {class:"thead"}, h("b", null, `Block ${int(n)}`), h("span", {class:"small"}, "looking it up…"), h("span", {class:"grow"}), close));
+  const note = h("span", {class:"sub"}, "looking it up");
+  clear(host).append(h("div", {class:"sech"}, h("h2", null, `Block ${int(n)}`), note, h("span", {class:"grow"}), h("a", {class:"btn", href:"/proofs"}, "Close")));
   try {
     const d = await (await fetch(`/api/proofs/block/${n}`, {cache:"no-store"})).json();
-    if (d.missing){ host.querySelector(".small").textContent = "is in no range the tracker knows"; return; }
-    host.querySelector(".small").textContent = `is in range ${range(d.first, d.last)}`;
-    const wait = () => { if (!D) return setTimeout(wait, 200); host.append(h("div", {class:"tablewrap"}, tableOf([d], n))); };
+    if (d.missing){ note.textContent = "is in no range the tracker knows"; return; }
+    note.textContent = `is in range ${range(d.first, d.last)}`;
+    const wait = () => { if (!D) return setTimeout(wait, 200); const box = h("div"); host.append(box);
+      UI.ledger(box, [d], Object.assign({}, CFG, {now:D.now, fixed:true, detail:() => detail(d, n)})); };
     wait();
-  } catch (e) { host.querySelector(".small").textContent = "tracker not reachable"; }
+  } catch (e) { note.textContent = "tracker not reachable"; }
 }
 $("find").onsubmit = e => { e.preventDefault(); const v = $("findN").value.replace(/[^0-9]/g, ""); if (v) location.href = `/proofs?block=${v}`; };
 
 // ---------- data
-function chrome(d){ $("network").textContent = d.network || ""; if (d.version){ $("version").textContent = d.version; $("version").title = d.version; } }
 async function tick(){
   const wantSer = !SER || SER.window !== W || Date.now() - serAt > 60000;
   try {
     const r = await fetch(`/api/proofs?limit=40${wantSer ? "&window=" + W : ""}`, {cache:"no-store"});
     if (!r.ok) throw new Error(r.status);
-    const d = await r.json(); chrome(d);
+    const d = await r.json(); UI.chrome(d);
     if (!d.source || !d.source.ok) throw new Error("tracker");
     D = d; lastOk = Date.now(); lastErr = null;
     if (d.series){ SER = d.series; COST = d.cost; serAt = Date.now(); }
@@ -726,9 +530,7 @@ async function tick(){
     tiles(); pill(); incidents(); paint(); UI.updated(lastOk, 5, null);
     if (d.series){ windowTiles(); charts(); costPanel(); }
     for (const [key, v] of open) if (v && v.state !== "settled" && !v.missing) loadDetail(key);
-  } catch (e) {
-    lastErr = String(e.message || e); UI.updated(lastOk, 5, lastErr);
-  }
+  } catch (e) { lastErr = String(e.message || e); UI.updated(lastOk, 5, lastErr); }
 }
 $("older").onclick = async () => {
   if (!nextBefore) return;
@@ -737,12 +539,12 @@ $("older").onclick = async () => {
 };
 function paintWin(){ for (const b of $("win").querySelectorAll("button")) b.setAttribute("aria-pressed", String(b.dataset.w === W)); }
 $("win").onclick = e => { const b = e.target.closest("button"); if (!b) return; W = b.dataset.w; store.set("zdash.pwin2", W); paintWin(); windowTiles(); tick(); };
-
-let lastErr = null;
+UI.onTheme(() => { if (D) charts(); });
 paintWin(); windowTiles(); tick(); sourcesPanel(); setInterval(tick, 5000);
 setInterval(() => UI.updated(lastOk, 5, lastErr), 1000);
 let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(charts, 120); });
-if (/^\d{1,12}$/.test(urlq.get("block") || "")) focusBlock(+urlq.get("block"));
+const q = new URLSearchParams(location.search).get("block");
+if (/^\d{1,12}$/.test(q || "")) focusBlock(+q);
 </script>
 </body>
 </html>

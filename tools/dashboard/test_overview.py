@@ -45,7 +45,7 @@ class Served(unittest.TestCase):
 
     def test_shared_style_and_script_served_same_origin(self):
         op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        for path, ctype, want in (("/ui.css", "text/css", "--plane"), ("/ui.js", "text/javascript", "window.UI")):
+        for path, ctype, want in (("/ui.css", "text/css", "--paper"), ("/ui.js", "text/javascript", "window.UI")):
             with op.open(f"http://127.0.0.1:{self.port}{path}", timeout=5) as r:
                 self.assertTrue(r.headers["Content-Type"].startswith(ctype), path)
                 self.assertIn("style-src 'self'", r.headers["Content-Security-Policy"])
@@ -54,44 +54,55 @@ class Served(unittest.TestCase):
             with open(os.path.join(HERE, name)) as f:
                 self.assertNotRegex(f.read(), r"https?://(?!www\.w3\.org/2000/svg)", name)
 
+    def test_page_links_only_the_shared_layer(self):
+        page = self.get("/")
+        self.assertEqual(re.findall(r'<link [^>]*href="([^"]+)"', page), ["/ui.css"])
+        self.assertEqual(re.findall(r'<script [^>]*src="([^"]+)"', page), ["/ui.js"])
+        self.assertNotIn("/design/", page)
+        self.assertNotRegex(page, r"https?://(?!www\.w3\.org/2000/svg)")
+
     def test_page_uses_shared_layer(self):
         page = self.get("/")
-        self.assertIn('<link rel="stylesheet" href="/ui.css">', page)
-        self.assertIn('<header class="top" id="top" data-page="overview"></header><script src="/ui.js"></script>', page)
-        self.assertNotIn("--plane:", page)
+        self.assertIn('<header id="mast"></header>', page)
+        self.assertIn('UI.shell(location.hash === "#logs" ? "logs" : "overview")', page)
+        self.assertNotIn("--paper:", page)
         self.assertNotIn("function applyTheme", page)
-        self.assertNotIn('<nav aria-label="Sections">', page)
-        self.assertIn('UI.current(view)', page)
-        self.assertIn('location.hash === "#logs"', page)
+        self.assertIn('view = location.hash === "#logs" ? "logs" : "overview"', page)
+        self.assertIn('addEventListener("hashchange", route)', page)
         self.assertIn('(view === "logs" ? "Logs · " : "") + "zilkworm-node"', page)
+        self.assertIn('id="v-overview"', page)
+        self.assertIn('id="v-logs" class="hidden"', page)
 
     def test_overview_starts_with_live_state_no_band_no_failure(self):
         page = self.get("/")
         for gone in ("What this is", "bandWhat", 'id="band"', "Last failure", "/proofs?block=", "Errors in the log", "errcard"):
             self.assertNotIn(gone, page)
         self.assertNotIn("—", page)
-        head = page[page.index('<div class="head">'):page.index('id="kpis"')]
-        for gone in ("hErr", "hInv", "Errors", "Invalid"):
-            self.assertNotIn(gone, head)
-        self.assertIn('id="status" class="pill"', head)
+        self.assertLess(page.index('class="front"'), page.index('class="figs ov"'))
+        figs = page[page.index('class="front"'):page.index('class="ovgrid"')]
+        for gone in ("hErr", "hInv", "Errors", "Invalid", "invalid"):
+            self.assertNotIn(gone, figs)
+        self.assertIn('id="status" role="status"', figs)
+        self.assertNotIn("invalid`", page)
 
     def test_kpi_strip_holds_proving_and_node_figures(self):
         page = self.get("/")
-        strip = page[page.index('id="kpis"'):page.index('class="ovgrid"')]
+        strip = page[page.index('class="front"'):page.index('class="ovgrid"')]
         for want in ("Proved through", "Settled through", "Throughput", "Block time, ms", "Last block processed", "Gas per block, mean", "Txs per block, mean",
-                     'id="kProved"', 'id="kSettled"', 'id="heroV"', 'id="btP99"', 'id="headV"', 'id="miniGas"', 'id="miniTxs"', "node execution, not proving"):
+                     'id="kProved"', 'id="kSettled"', 'id="heroV"', 'id="btP99"', 'id="headV"', 'id="miniGas"', 'id="miniTxs"', "Node execution, not proving"):
             self.assertIn(want, strip)
+        self.assertEqual(strip.count("nearest rank"), 3)
         self.assertIn("behind the head", page)
         self.assertIn("api/proofs?limit=1", page)
 
     def test_side_column_order_and_neutral_counts(self):
         page = self.get("/")
         grid = page[page.index('<div class="ovgrid">'):page.index('id="v-logs"')]
-        order = [grid.index(x) for x in ("<h2>Recent blocks</h2>", "<h2>System</h2>", "<h2>Processing stages</h2>", "<h2>Txfeed</h2>", "Recent errors")]
+        order = [grid.index(x) for x in (">Recent blocks</h2>", ">System</h2>", ">Processing stages</h2>", ">Txfeed</h2>", ">Recent errors</h2>")]
         self.assertEqual(order, sorted(order))
-        counts = grid[grid.index('class="hkv"'):]
+        counts = grid[grid.index('aria-label="Node log counts"'):]
         for label in ("Valid", "Invalid", "Errors", "Uptime"):
-            self.assertRegex(counts, rf'<div [^>]*title="[^"]+"><dt>{label}</dt>')
+            self.assertRegex(counts, rf'<tr [^>]*title="[^"]+"><td class="k">{label}</td>')
         self.assertNotIn('classList.toggle("bad"', page)
         self.assertNotIn("note_post", page)
 
@@ -103,34 +114,45 @@ class Served(unittest.TestCase):
 
     def test_log_levels_quiet_info_no_wash(self):
         page = self.get("/")
-        self.assertIn(".lr .lv{font-weight:600;color:var(--ink3)}", page)
-        self.assertIn(".lr.warn .lv{color:var(--warn)}", page)
-        self.assertIn(".lr.error .lv{color:var(--bad)}", page)
+        self.assertRegex(page, r"\.lr \.lv\{[^}]*color:var\(--ink3\)")
+        self.assertIn(".lr.warn .lv{color:var(--warn)", page)
+        self.assertIn(".lr.error .lv{color:var(--crit)", page)
         self.assertNotRegex(page, r"\.lr\.(warn|error)\{[^}]*background")
-        self.assertIn(".logbar{position:sticky;top:var(--bar-h)", page)
-        self.assertIn("font:12.5px/1.5 var(--mono-f)", page)
+        self.assertIn(".lbar{position:sticky;top:var(--top)", page)
+        self.assertRegex(page, r"\.sheet\{[^}]*overflow-y:auto[^}]*var\(--mono\)")
+
+    def test_logs_keep_tab_key_and_filter_race_fix(self):
+        page = self.get("/")
+        self.assertIn('store.get("zdash.lsrc")', page)
+        self.assertIn('store.set("zdash.lsrc", LS.src)', page)
+        self.assertIn('if (src0 === "loop") src0 = "proving";', page)
+        self.assertIn("if (LS.busy){ if (reset) LS.again = true; return; }", page)
+        self.assertIn("if (LS.again){ LS.again = false; loadLogs(true); }", page)
 
     def test_block_numbers_use_separators(self):
         page = self.get("/")
         self.assertIn('toLocaleString("en-US")', page)
-        for s in ('$("headV").textContent = int(L.block)', "t.textContent = int(data[i].block)", 'h("td", {class:"mono"}, int(r.block))'):
+        for s in ('$("headV").textContent = int(L.block)', "t.textContent = int(data[i].block)", 'h("td", null, int(r.block))'):
             self.assertIn(s, page)
 
     def test_processing_chart_caps_on_bulk(self):
         page = self.get("/")
-        self.assertIn("max: bulkMax(pays, pmax)", page)
-        self.assertIn("endLabels(svg, ends, L+pw+6, T, T+ph)", page)
+        self.assertIn("max:bulkMax(pays, pmax)", page)
+        self.assertIn("UI.endLabels(svg, ends, T, T + ph)", page)
         node = shutil.which("node")
         if not node:
             self.skipTest("node not installed")
-        fns = "".join(re.search(rf"^function {f}\(.*$", page, re.M).group(0) + "\n" for f in ("q", "bulkMax"))
+        with open(os.path.join(HERE, "ui.js")) as f:
+            nearest = re.search(r"^function nearest\(.*$", f.read(), re.M).group(0)
+        fns = nearest + "\nconst UI = {nearest};\n" + "".join(re.search(p, page, re.M).group(0) + "\n" for p in (r"^const q = .*$", r"^function bulkMax\(.*$"))
         calm = [10 + i % 30 for i in range(300)]
         spiky = calm[:297] + [420, 610, 900]
-        js = fns + f"console.log(JSON.stringify([bulkMax({calm}, 39), bulkMax({spiky}, 900)]))"
+        js = fns + f"console.log(JSON.stringify([bulkMax({calm}, 39), bulkMax({spiky}, 900), q([5, 1, 4, 2, 3], 50)]))"
         out = json.loads(subprocess.run([node, "-e", js], capture_output=True, text=True, check=True).stdout)
         self.assertAlmostEqual(out[0], 39 * 1.08)
         self.assertLess(out[1], 120)
         self.assertGreater(out[1], 2 * 37)
+        self.assertEqual(out[2], 3)
 
     def test_no_explainer_beside_the_status_pill(self):
         page = self.get("/")
@@ -139,13 +161,14 @@ class Served(unittest.TestCase):
 
     def test_txfeed_and_errors_form_a_row_under_both_columns(self):
         page = self.get("/")
-        grid = page[page.index('<div class="ovgrid">'):page.index('<div class="pair">')]
-        for s in ('class="card a-blocks"', "a-sys", "a-stages"):
+        grid = page[page.index('<div class="ovgrid">'):page.index('<div class="cols3"')]
+        for s in ('id="rbH"', 'id="sysH"', 'id="stH"'):
             self.assertIn(s, grid)
-        self.assertNotIn("a-txf", grid)
-        pair = page[page.index('<div class="pair">'):page.index('id="v-logs"')]
-        self.assertIn("a-txf", pair)
-        self.assertIn('id="errCard"', pair)
+        self.assertNotIn('id="txH"', grid)
+        pair = page[page.index('<div class="cols3"'):page.index('id="v-logs"')]
+        self.assertIn('id="txH"', pair)
+        self.assertIn('id="errH"', pair)
+        self.assertIn('href="/#logs"', pair)
 
     def test_log_times_are_utc(self):
         self.assertIn("Times are UTC", self.get("/"))

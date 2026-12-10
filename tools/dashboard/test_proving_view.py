@@ -219,17 +219,13 @@ class Pages(unittest.TestCase):
     def test_one_nav_on_every_page(self):
         want = ["Overview", "Logs", "Proofs", "EEZ"]
         ui = self.read("ui.js")
-        nav = ui[ui.index("const NAV = ["):ui.index("const THEMES")]
-        self.assertEqual(re.findall(r'"(/[^"]*)", "([A-Za-z]+)"', nav), list(zip(["/#overview", "/#logs", "/proofs", "/eez"], want)))
-        for name in ("proofs_view.html", "eez_view.html"):
+        nav = re.search(r"const PAGES = (\[.*\]);", ui).group(1)
+        self.assertEqual(re.findall(r'"(/[^"]*)", "([A-Za-z]+)"', nav), list(zip(["/", "/#logs", "/proofs", "/eez"], want)))
+        for name, pg in (("proofs_view.html", "proofs"), ("eez_view.html", "eez")):
             page = self.read(name)
-            if 'id="top" data-page=' in page:  # shared top bar from ui.js
-                self.assertNotIn("<nav", page, name)
-                self.assertRegex(page, r'<header class="top" id="top" data-page="\w+"></header><script src="/ui.js"></script>', name)
-                continue
-            nav = re.search(r"<nav.*?</nav>", page, re.S).group(0)
-            self.assertEqual(re.findall(r"</svg>([A-Za-z]+)</a>", nav), want, name)
-            self.assertEqual(re.findall(r'href="([^"]+)"', nav), ["/#overview", "/#logs", "/proofs", "/eez"], name)
+            self.assertNotIn("<nav", page, name)
+            self.assertIn('<header id="mast"></header>', page, name)
+            self.assertIn(f'UI.shell("{pg}");', page, name)
         self.assertFalse(os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "proving_view.html")))
 
     def test_no_external_assets_and_the_agreed_terms(self):
@@ -244,7 +240,7 @@ class Pages(unittest.TestCase):
     def test_proofs_page_has_no_skipped_state(self):
         page = self.read("proofs_view.html")
         self.assertNotRegex(page, r"(?i)skipped")
-        for want in ("Proved through", "Settled through", "Last settlement", "Gas per settlement", "Last block to settlement", "Range proof time",
+        for want in ("Proved through", "Settled through", "Last settlement", "Gas per settlement", "Last block to settlement", "GPU work per range", "Last block to proof ready",
                      "Blocks settled", "Single-block proof", "block proof", "range proof"):
             self.assertIn(want, page)
 
@@ -267,8 +263,7 @@ class Pages(unittest.TestCase):
     def test_proofs_page_order_header_and_words(self):
         page = self.read("proofs_view.html")
         body = page[page.index("<main"):page.index("</main>")]
-        order = ['id="pill"', 'id="what"', 'id="contract"', 'id="tHead"', 'class="charts"', 'id="ranges"', "About this deployment", 'id="cost"', 'id="cons"',
-                 'id="psys"', 'id="srcs"', 'id="ver"', 'id="gloss"', 'id="inc"']
+        order = ['id="pill"', 'id="what"', 'id="contract"', 'id="tHead"', 'class="charts"', 'id="ranges"', "About this deployment", 'id="notes"']
         self.assertEqual([body.index(x) for x in order], sorted(body.index(x) for x in order))
         self.assertNotIn("c.reason}", page)
         self.assertIn("title:c.reason", page)
@@ -283,11 +278,14 @@ class Pages(unittest.TestCase):
 
     def test_ranges_table_is_like_for_like(self):
         page = self.read("proofs_view.html")
-        heads = re.search(r"HEADS: (\[.*\]),\n", self.read("ui.js")).group(1)
+        ui = self.read("ui.js")
+        heads = re.search(r"const heads = (\[.*?\]);\n", ui, re.S).group(1)
         names = re.findall(r'\["([^"]+)"', heads)
-        self.assertEqual(names, ["Range", "Time (UTC)", "Proofs", "Proofs ready", "Settled", "Settled in", "Transaction"])
-        self.assertIn("r.proved_s", page)
-        cell = page[page.index("function legState"):page.index("function rangeRow")]
+        self.assertEqual(names, ["Proofs", "Proofs ready", "Settled", "Settled in", "Transaction"])
+        self.assertTrue(heads.startswith('[[noun], [[h("span", {class:"lg"}, "Time (UTC)")'))
+        self.assertIn('noun:"Range"', page)
+        self.assertIn("microbar(r.proved_s, scale)", ui)
+        cell = ui[ui.index("function proofsOf"):ui.index("function settleOf")]
         self.assertNotIn("l.ms", cell)
         self.assertIn('"proved"', cell)
 
@@ -295,20 +293,22 @@ class Pages(unittest.TestCase):
         page = self.read("proofs_view.html")
         for v in ("work", "ready"):
             self.assertRegex(page, r'data-v="%s" title="[^"]+"' % v)
-        self.assertIn(">Ready after last block<", page)
-        self.assertIn("tbody>tr>td:first-child:not([colspan]){white-space:nowrap}", self.read("ui.css"))
+        self.assertIn('title="Time from each range\'s last block to its range proof being ready">Ready</button>', page)
+        self.assertRegex(self.read("ui.css"), r"table\.ledger>tbody>tr>td\{[^}]*white-space:nowrap")
         self.assertIn("const whyLine", page)
 
     def test_settled_chart_marks_open_and_empty_buckets(self):
         page = self.read("proofs_view.html")
         self.assertIn('c.ranges === 1 ? " range accepted" : " ranges accepted"', page)
-        cols = page[page.index("function columns"):page.index("const nostage")]
+        ui = self.read("ui.js")
+        cols = ui[ui.index("function columns"):ui.index("function spark")]
         self.assertNotIn("--warning", cols)  # a gap is a plain empty bucket
         self.assertNotIn("none settled", cols)
+        self.assertIn("UI.columns($(\"cCover\")", page)
         node = shutil.which("node")
         if not node:
             self.skipTest("node not installed")
-        js = re.search(r"^const COVER_GRACE_S = .*$", page, re.M).group(0) + "\n" + re.search(r"^function bucketState\(.*$", page, re.M).group(0) + "\n"
+        js = re.search(r"^const COVER_GRACE_S = .*$", ui, re.M).group(0) + "\n" + re.search(r"^function bucketState\(.*$", ui, re.M).group(0) + "\n"
         now = 10_000
         cases = [[9_000, 60, 60], [9_000, 60, 0], [9_000, 0, 0], [9_600, 30, 12], [9_900, 0, 0]]
         js += "console.log(JSON.stringify(%s.map(c => bucketState(c, 300, %d))))" % (json.dumps(cases), now)
@@ -324,9 +324,10 @@ class Pages(unittest.TestCase):
 
     def test_eez_page_explains_before_it_lists(self):
         page = self.read("eez_view.html")
-        self.assertLess(page.index('id="tiles"'), page.index('id="batches"'))
-        self.assertLess(page.index('id="batches"'), page.index("Shapes run on the devnet"))
-        self.assertLess(page.index("Shapes run on the devnet"), page.index("What EEZ is"))
+        self.assertLess(page.index('class="figs"'), page.index('id="batches"'))
+        self.assertLess(page.index('id="batches"'), page.index('id="notes"'))
+        self.assertLess(page.index('id="notes"'), page.index("What EEZ is"))
+        self.assertIn("shapes accepted on the devnet", page)
         self.assertLess(page.index("What EEZ is"), page.index("How this prover plugs in"))
         for want in ("ProveStream", "EEZ1", "guest program", "threshold", "postAndVerifyBatch", "local devnet", "status_rows", "public L1", "GPU 0", "Devnet not running"):
             self.assertIn(want, page)

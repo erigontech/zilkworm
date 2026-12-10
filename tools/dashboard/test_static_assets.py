@@ -50,7 +50,7 @@ class Assets(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertTrue(h["Content-Type"].startswith("text/html"))
         self.assertEqual(h["Cache-Control"], "no-store")
-        self.assertIn(b"Direction A", body)
+        self.assertIn(b"<title>Proofs", body)
 
     def test_design_misses_are_404(self):
         for p in ("/design/d/proofs", "/design/a/../x", "/design/a/nope", "/design/a/proofs.html", "/design/a/x.css", "/design/shared/x.js",
@@ -74,9 +74,33 @@ class Assets(unittest.TestCase):
     def test_design_index_lists_existing(self):
         st, _, body = self.fetch("/design/")
         self.assertEqual(st, 200)
-        self.assertIn(b"/design/a/proofs", body)
-        self.assertNotIn(b"/design/a/overview", body)
+        for d in (b"a", b"c"):
+            for pg in (b"overview", b"proofs", b"eez"):
+                self.assertIn(b'href="/design/' + d + b"/" + pg + b'"', body)
+        self.assertIn(b"B Ledger: live pages", body)
+        for u in (b'"/"', b'"/#logs"', b'"/proofs"', b'"/eez"'):
+            self.assertIn(b"href=" + u, body)
+        self.assertNotIn(b"/design/b/", body)
         self.assertEqual(self.fetch("/design")[0], 200)
+
+    def test_live_pages_use_only_the_shared_assets(self):
+        import re
+        for name in ("index.html", "proofs_view.html", "eez_view.html"):
+            with open(os.path.join(HERE, name)) as f:
+                src = f.read()
+            self.assertEqual(re.findall(r'<link[^>]*href="([^"]+)"', src), ["/ui.css"], name)
+            self.assertEqual(re.findall(r'<script[^>]*src="([^"]+)"', src), ["/ui.js"], name)
+            self.assertNotIn("/design/", src, name)
+        for name in ("ui.css", "ui.js"):
+            with open(os.path.join(HERE, name)) as f:
+                src = f.read()
+            self.assertNotIn("/design/", src, name)
+        with open(os.path.join(HERE, "ui.css")) as f:
+            fonts = re.findall(r"url\((/[^)]+)\)", f.read())
+        self.assertTrue(fonts)
+        for u in fonts:
+            self.assertRegex(u, r"^/fonts/[a-z0-9-]+\.woff2$")
+            self.assertTrue(os.path.isfile(os.path.join(HERE, u.lstrip("/"))), u)
 
 
 if __name__ == "__main__":

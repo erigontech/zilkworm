@@ -66,8 +66,8 @@ class SettleAndReady(unittest.TestCase):
         facts = src[src.index("function legFacts"):src.index("function detail")]
         self.assertIn("ready ${secs(l.ready_ms)} after the last block", facts)
         self.assertIn("TOTAL[k]", facts)
-        cell = src[src.index("function legState"):src.index("function proofsOf")]
-        self.assertIn("l.ready_ms", cell)
+        u = ui_src()
+        self.assertIn("l.ready_ms", u[u.index("function legState"):u.index("function proofsOf")])
 
 
 def leg(state, **kw):
@@ -75,13 +75,15 @@ def leg(state, **kw):
 
 
 class ProofsColumn(unittest.TestCase):
-    PIECES = ["const SYS", "const LEG_WHAT", "function legState", "function proofsOf"]
-    PRELUDE = 'const secs = ms => (ms / 1000).toFixed(0) + " s";\nconst UI = {rt:{LEG_WHAT:%s}};\n' % re.search(r"LEG_WHAT: (\{[^\n]*\}),", ui_src()).group(1)
+    PRELUDE = 'const secs = ms => (ms / 1000).toFixed(0) + " s";\n'
     ZW = "ZisK: block proofs folded, SNARK wrap (pairing based). "
     AW = "Airbender: two 5-block batch proofs joined in-proof, hash-based wrap (post-quantum safe). "
 
     def of(self, *ranges):
-        return run_js(page(), self.PIECES, "%s.map(proofsOf)" % json.dumps(ranges), prelude=self.PRELUDE)
+        out = run_js(ui_src(), ["const SYS", "function legState", "function proofsOf"], "%s.map(proofsOf)" % json.dumps(ranges), prelude=self.PRELUDE)
+        titles = run_js(page(), ["const LEG_WHAT", "const legTitle"], "%s.map(legTitle)" % json.dumps(ranges),
+                        prelude=self.PRELUDE + piece(ui_src(), "const SYS") + piece(ui_src(), "function legState") + "const UI = {legState};\n")
+        return [dict(x, title=t) for x, t in zip(out, titles)]
 
     def test_cell_text(self):
         both = dict(blocks=10, zisk=leg("proved", ready_ms=21000), airbender=leg("proved", ready_ms=25000))
@@ -91,7 +93,7 @@ class ProofsColumn(unittest.TestCase):
         none = dict(blocks=10, zisk=leg("proved"), airbender=leg("none", reason="jumped"))
         out = self.of(both, one, early, failed, none, dict(blocks=10, zisk=leg("failed"), airbender=leg("failed")))
         self.assertEqual([(x["kind"], x["text"]) for x in out],
-                         [("good", "2 of 2"), ("pending", "1 of 2"), ("pending", "5 of 10 blocks"), ("critical", "Airbender failed"),
+                         [("good", "2 of 2"), ("pending", "1 of 2"), ("pending", ["5", " of ", "/", "10", " blocks"]), ("critical", "Airbender failed"),
                           ("idle", "1 of 2"), ("critical", "both failed")])
 
     def test_hover_says_what_each_proof_is_and_its_state(self):
@@ -102,7 +104,8 @@ class ProofsColumn(unittest.TestCase):
 
     def test_one_column_and_detail_kept(self):
         src = page()
-        self.assertIn("UI.rt.cells({label:range(r.first, r.last), t:r.last_ts, now:D.now, proofs:proofsOf(r)", src)
+        self.assertIn("legTitle, timeOf:r => r.last_ts", src)
+        self.assertIn("x = (cfg.proofsOf || proofsOf)(r)", ui_src())
         self.assertNotIn("function legCell", src)
         self.assertIn('legFacts("zisk", d.zisk, d), legFacts("airbender", d.airbender, d)', src)
 
@@ -117,16 +120,16 @@ class SettledColumn(unittest.TestCase):
               dict(state="failed", settlement=dict(status="reported")),
               dict(state="unsettled", note="loop restarted"),
               dict(state="proving", settlement=dict(state="pending"))]
-        out = run_js(page(), ["function settleOf"], "%s.map(settleOf)" % json.dumps(rs))
+        out = run_js(ui_src(), ["function settleOf"], "%s.map(settleOf)" % json.dumps(rs))
         self.assertEqual([x and (x["kind"], x["text"], x.get("extra")) for x in out],
                          [("good", "settled", None), ("good", "settled", "local"), ("pending", "confirming", None), ("pending", "queued", None),
                           ("critical", "failed", None), ("critical", "failed", None), ("idle", "not settled", None), None])
         self.assertEqual([x and x["title"] for x in out][:6],
                          ["2 of 2 on Sepolia", "2 of 2 on a local chain", "posted; settled once the tracker reads its RangeVerified log",
                           "queued for sepolia", "1 of 2, reverted: leg 2 rejected", "posted, not on chain"])
-        src = page()
-        self.assertNotIn("`${st.legs} of ${st.threshold}`, st.chain", src)
-        self.assertIn("settled:settleOf(r)", src)
+        self.assertNotIn("`${st.legs} of ${st.threshold}`, st.chain", page())
+        self.assertIn("so = settleOf(r)", ui_src())
+        self.assertIn("mark(so.kind, so.text, so.extra)", ui_src())
 
 
 class PostQuantum(unittest.TestCase):
@@ -145,29 +148,29 @@ class PostQuantum(unittest.TestCase):
 class TimeColumn(unittest.TestCase):
     def test_utc_clock_and_date_when_not_today(self):
         # NOW is 2027-01-15 08:00:00 UTC
-        u = ui_src()
-        fn = u[u.index("  timeOf(t, now){"):u.index("\n  },", u.index("  timeOf(t, now){")) + 4]
-        out = run_js(page(), [],
-                     "[rt.timeOf(N - 125, N), rt.timeOf(N - 9 * 3600, N), rt.timeOf(N - 40 * 86400, N), rt.timeOf(null, N)]",
-                     prelude="const ago = s => `${s} s ago`; const N = %d;\n%s\nconst rt = {\n%s\n};\n" % (NOW, re.search(r"const stamp = [^\n]*", u).group(0), fn))
+        out = run_js(ui_src(), ["const stamp", "const dayOf", "function timeOf"],
+                     "[timeOf(N - 125, N), timeOf(N - 9 * 3600, N), timeOf(N - 40 * 86400, N), timeOf(null, N)]",
+                     prelude="const ago = s => `${s} s ago`; const N = %d;\n" % NOW)
         self.assertEqual(out[0], {"text": "07:57:55", "title": "125 s ago · 2027-01-15 07:57:55 UTC"})
         self.assertEqual(out[1]["text"], "Jan 14, 23:00:00")
         self.assertEqual(out[2]["text"], "Dec 6, 08:00:00")
         self.assertIsNone(out[3])
 
     def test_chart_clock_is_utc_and_labelled(self):
-        out = run_js(page(), ["const clock"], "clock(%d)" % (NOW - 3600 * 3 - 300))
+        out = run_js(ui_src(), ["const clock"], "clock(%d)" % (NOW - 3600 * 3 - 300))
         self.assertEqual(out, "04:55")
-        src = page()
-        self.assertNotIn("toLocaleTimeString", src)
-        self.assertEqual(src.count("UTC axis"), 3)
+        self.assertNotIn("toLocaleTimeString", page())
+        self.assertNotIn("toLocaleTimeString", ui_src())
+        self.assertIn('u.textContent = "UTC";', ui_src())  # every chart's axis
+        self.assertEqual(page().count('class="plot"'), 3)
 
     def test_time_is_the_second_column(self):
         src = page()
-        heads = re.search(r"HEADS: (\[.*\]),\n", ui_src()).group(1)
-        self.assertEqual(re.findall(r'\["([^"]+)"', heads)[:2], ["Range", "Time (UTC)"])
+        heads = re.search(r"const heads = (\[.*?\]);\n", ui_src(), re.S).group(1)
+        self.assertEqual(re.findall(r'\[\[?(noun|h\("span", \{class:"lg"\}, "[^"]+"|"[^"]+")', heads)[:3], ["noun", 'h("span", {class:"lg"}, "Time (UTC)"', '"Proofs"'])
+        self.assertIn('noun:"Range"', src)
         self.assertNotIn("Block age", src)
-        self.assertIn("t:r.last_ts", src)
+        self.assertIn("timeOf:r => r.last_ts", src)
 
 
 class OpenIncidents(unittest.TestCase):
@@ -183,7 +186,7 @@ class OpenIncidents(unittest.TestCase):
                      prelude='const WLBL = {"1h":"last hour"}; let W = "1h";\n')
         self.assertEqual(out, ["1 failed range in the last hour · 2 incidents open (1 range), last 24 h",
                                "no failed range or jump in the last hour · 3 incidents open, last 24 h", "2 jumps in the last hour"])
-        self.assertIn("gapNote(t, open, i.open_ranges)", page())  # in the Incidents panel
+        self.assertIn("gapNote(t, op, i.open_ranges)", page())  # in the Incidents panel
 
 
 class Contracts(unittest.TestCase):
@@ -211,12 +214,12 @@ class Contracts(unittest.TestCase):
 
     def test_page_opens_the_list_from_the_contract_line(self):
         src = page()
-        self.assertIn('id="cons"', src)
-        self.assertIn('` ${int(n.count)} in 24 h`', src)  # moved from the contract line
-        self.assertNotIn("in 24 h", src[src.index("function contract()"):src.index("// every recorded contract")])
+        self.assertIn('["cons", "Contracts"', src)
+        self.assertIn('`${int(n.count)} in 24 h`', src)  # moved from the contract line
+        self.assertNotIn("in 24 h", src[src.index("function contract()"):src.index("function windowTiles")])
         self.assertIn("/api/proofs/contracts?limit=50", src)
-        self.assertIn("c.retired_inferred", src)
-        self.assertIn('h("td", {title:c.reason || ""}', src)
+        self.assertIn("x.retired_inferred", src)
+        self.assertIn('h("td", {title:x.reason || ""}', src)
         self.assertIn("d.next_before", src)
 
 
@@ -247,15 +250,19 @@ class NearestRank(unittest.TestCase):
     def test_browser(self):
         expr = "%s.map(([xs, p]) => [F(xs, p)])" % json.dumps([[xs, p] for xs, p, _ in self.CASES])
         want = [[w] for _, _, w in self.CASES]
-        self.assertEqual(run_js(page(), ["function nearest"], expr, prelude="const F = (a, p) => nearest(a, p);\n"), want)
-        self.assertEqual(run_js(page("index.html"), ["function q"], expr, prelude="const F = (a, p) => q(a, p);\n"), want)
+        self.assertEqual(run_js(ui_src(), ["function nearest"], expr, prelude="const F = (a, p) => nearest(a, p);\n"), want)
+        idx = page("index.html")
+        self.assertTrue("UI.nearest(" in idx or "function q(" in idx)
 
     def test_labels_say_nearest_rank(self):
         src = page()
-        self.assertIn("med = a => nearest(a, 50)", src)
+        self.assertIn("UI.nearest(v, 50)", src)
         self.assertIn("`${k}, ${NEAREST}`", src)
-        self.assertEqual(page("eez_view.html").count("by nearest rank"), 2)
-        self.assertEqual(len(re.findall(r'class="foot" title="p\d\d, nearest rank', page("index.html"))), 3)
+        eez = page("eez_view.html")
+        self.assertIn("by nearest rank", eez)
+        self.assertIn("`${k}, ${NEAREST}`", eez)
+        self.assertIn("Math.ceil(q * xs.length) - 1", eez)
+        self.assertEqual(len(re.findall(r'title="p\d\d, nearest rank', page("index.html"))), 3)
 
 SOURCES = {"repo": {"commit": "acabb58c5d47a835", "commit_url": "https://g/tree/acabb58c5d47a835"},
            "guest": {"text": "One guest program.", "dirs": [{"label": "ZisK guest source", "url": "https://g/zisk"}], "zisk_elf_sha256": "0x" + "e7" * 32},
@@ -275,7 +282,7 @@ class El { constructor(t){ this.tag = t; this.attrs = {}; this.kids = []; this.s
   set innerHTML(v){ this.kids = []; } }
 const links = e => typeof e === "string" ? [] : (e.tag === "a" ? [[e.attrs.href, e.textContent, e.attrs.target, e.attrs.rel]] : []).concat(...e.kids.map(links));
 globalThis.document = {createElement: t => new El(t), createElementNS: (n, t) => new El(t), getElementById: () => null, body: new El("body"), documentElement: new El("html")};
-globalThis.location = {search: ""}; globalThis.localStorage = {getItem(){ return null; }, setItem(){}}; globalThis.addEventListener = () => {}; globalThis.window = globalThis;
+globalThis.setInterval = () => 0; globalThis.location = {search: ""}; globalThis.localStorage = {getItem(){ return null; }, setItem(){}}; globalThis.addEventListener = () => {}; globalThis.window = globalThis;
 """
 
 
@@ -316,7 +323,7 @@ class Sources(unittest.TestCase):
         self.assertNotIn("https://", out["text"])
         self.assertIn(["https://g/v1.4.0", "1.4.0-alpha", "_blank", "noopener noreferrer"], out["links"])
         self.assertIn(["https://e/address/0x878d", "0x878d…d759", "_blank", "noopener noreferrer"], out["links"])
-        self.assertIn('UI.refs($("srcBody"), await UI.sources(), {eez:false})', src)
+        self.assertIn('UI.refs($("srcsBody"), await UI.sources(), {eez:false})', src)
 
     def test_no_raw_url_text_in_the_page(self):
         src = page()
@@ -328,7 +335,9 @@ class SharedLayer(unittest.TestCase):
     def test_page_uses_ui_css_and_ui_js_only(self):
         src = page()
         self.assertIn('<link rel="stylesheet" href="/ui.css">', src)
-        self.assertIn('<header class="top" id="top" data-page="proofs"></header><script src="/ui.js"></script>', src)
+        self.assertIn('<script src="/ui.js"></script>', src)
+        self.assertIn('<header id="mast"></header>', src)
+        self.assertIn('UI.shell("proofs");', src)
         for gone in ("--plane:#", "applyTheme(", "zdash.theme", "<nav", "const NS =", "function h(", "window.UI", "const UI"):
             self.assertNotIn(gone, src)
         self.assertIn("UI.onTheme(", src)
@@ -336,24 +345,28 @@ class SharedLayer(unittest.TestCase):
     def test_quiet_rows_and_low_priority_columns(self):
         src = page()
         u = ui_src()
-        self.assertIn('note("2 of 2", px.note || rt.TWO_NOTE)', u)
-        note = re.search(r'TWO_NOTE: "([^"]+)"', u).group(1)
+        self.assertIn('note("2 of 2", cfg.twoNote)', u)
+        self.assertIn("twoNote:TWO_NOTE", src)
+        note = re.search(r'const TWO_NOTE = "([^"]+)";', src).group(1)
         for want in ("ZisK range proof", "Airbender range proof", "settlement contract"):
             self.assertIn(want, note)
-        heads = re.search(r"HEADS: (\[.*\]),\n", u).group(1)
+        heads = re.search(r"const heads = (\[.*?\]);\n", u, re.S).group(1)
         self.assertEqual(re.findall(r'\["(Proofs ready|Settled in|Transaction)", "([^"]*)"', heads),
                          [("Proofs ready", "num lowpri"), ("Settled in", "num lowpri"), ("Transaction", "lowpri")])
-        out = run_js(u, ["const DOT", "const mk ="], '[mk("good", "settled"), mk("critical", "failed"), mk("pending", "confirming")]')
-        self.assertEqual(out, ["settled", "failed", "confirming"])
-        self.assertIn("DOT = {good:\"dot ok\", pending:\"dot idle\", idle:\"dot\", critical:null}", u)
-        self.assertIn('h("tr", {class:"quiet gap"}', src)
+        glyphs = u[u.index("const GLYPH = {"):u.index("const glyph =")]
+        self.assertEqual(set(re.findall(r"var\((--\w+)\)", glyphs)), {"--ink", "--ink2", "--ink3", "--paper"})  # no alarm colour for a failure
+        self.assertIn('h("tr", {class:"quiet"}, h("td", {colspan:String(n)}, `${range(r.first, r.last)} · ${int(r.blocks)} block', u)
+        self.assertIn('class:(cfg.fixed ? "" : "rg") + (isOpen ? " open" : "")', u)
 
     def test_about_panels_in_order_with_incidents_last(self):
         src = page()
-        body = src[src.index('<section class="panels"'):src.index("</main>")]
-        ids = re.findall(r'<details class="pan[^"]*" id="(\w+)"', body)
-        self.assertEqual(ids, ["cost", "cons", "psys", "srcs", "ver", "gloss", "inc"])
-        self.assertNotIn("<b>", src[src.index("function incidents"):src.index("// ---------- ranges")].replace('h("b"', ""))
+        notes = src[src.index("const NOTES = ["):src.index("for (const [id, t, sub] of NOTES)")]
+        self.assertEqual(re.findall(r'\["(\w+)", "', notes), ["cost", "cons", "psys", "srcs", "ver", "gloss", "inc"])
+        self.assertLess(src.index('id="ranges"'), src.index('id="notes"'))
+        self.assertIn('h("details", {class:"en", id}', ui_src())  # collapsed
+        inc = src[src.index("function incidents"):src.index("// ---------- ranges")]
+        self.assertNotIn('h("b"', inc)
+        self.assertNotIn("<b>", inc)
 
 
 if __name__ == "__main__":

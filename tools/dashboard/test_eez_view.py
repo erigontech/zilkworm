@@ -24,74 +24,78 @@ class EezPage(unittest.TestCase):
 
     def test_shapes_come_from_the_records_and_say_why_it_is_not_live(self):
         p = page()
-        for a, b in (('id="notlive"', 'id="tiles"'), ('id="tiles"', 'id="batches"'), ('id="batches"', 'id="bLegend"'), ('id="bLegend"', 'id="shapes"'),
-                     ('id="shapes"', 'id="psys"'), ('id="psys"', 'id="srcs"'), ('id="srcs"', 'id="expl"'), ('id="expl"', '<div class="flowwrap">')):
+        for a, b in (('id="notlive"', 'class="figs"'), ('class="figs"', 'id="batches"'), ('id="batches"', 'id="notes"'), ('id="notes"', 'id="essayH"'),
+                     ('id="essayH"', '<div class="flowwrap">')):
             self.assertLess(p.index(a), p.index(b))
-        self.assertLess(p.index('id="early"'), p.index('id="expl"'))
-        self.assertIn("d.status_rows ? d.status_rows.map(", p)
+        notes = p[p.index("const NOTES = ["):p.index("NOTES.forEach")]
+        self.assertEqual(re.findall(r'\["(\w+)", "', notes), ["cost", "psys", "ver", "srcs", "gloss", "inc"])
+        self.assertIn("D.status_rows ? D.status_rows.map(", p)
         self.assertIn(": sh;", p)
         self.assertNotIn("statusNote", p)
-        self.assertIn("Every batch on this page ran on a local devnet (L1 chain 7331) that is started for a run and torn down after it. "
-                      "EEZ on Sepolia has not started.", p)
+        self.assertIn("Every batch on this page ran on a local devnet that is started for a run and torn down after it. "
+                      "EEZ on Sepolia has not settled a batch yet.", p)
         self.assertIn("Slot on the public L1: ${pub} s.", p)
 
     def test_batch_table_has_the_proofs_columns(self):
         p = page()
-        self.assertIn('UI.rt.head("Batch", HEAD_TITLES)', p)
-        with open(os.path.join(HERE, "ui.js")) as f:
-            u = f.read()
-        heads = re.findall(r'\["([^"]+)"', re.search(r"HEADS: (\[.*\]),\n", u).group(1))
-        self.assertEqual(heads, ["Range", "Time (UTC)", "Proofs", "Proofs ready", "Settled", "Settled in", "Transaction"])
         with open(os.path.join(HERE, "proofs_view.html")) as f:
-            self.assertIn("UI.rt.head()", f.read())
-        for gone in ('"ZisK proof"', '"Airbender proof"', '"L1 block"', '"Both proofs in"', '"Accepted on L1"', '"Batch gas"', '"Txs"'):
-            self.assertNotIn("h(\"th\"", p[p.index("function batches()"):p.index("function earlier()")])
-            self.assertNotIn("th\", {class:\"num\"}, " + gone, p)
-        self.assertIn("UI.rt.cells({", p)
+            pr = f.read()
+        self.assertIn('noun:"Batch"', p)
+        self.assertIn('noun:"Range"', pr)
+        self.assertIn("UI.ledger(host, items, Object.assign(CFG", p)
+        self.assertIn("UI.ledger(host, items, Object.assign(CFG", pr)
+        table = p[p.index("// ---------- batches"):p.index("// ---------- about")]
+        self.assertNotIn('h("th"', table)  # EEZ-only facts stay in the expanded row
+        for want in ("L1 block", "batch gas", "calldata", "e.shape", "run ${e.run", '"P "', "legLine(\"ZisK\"", "legLine(\"Airbender\""):
+            self.assertIn(want, table[table.index("function detail("):])
         self.assertNotIn('"When"', p)
         self.assertIn('"All runs"', p)
-        self.assertIn('aria-label="Figures of every recorded batch"', p)
-        tiles = re.findall(r'<div class="lbl"[^>]*>([^<]+)</div>', p[p.index('id="tiles"'):p.index('</section>', p.index('id="tiles"'))])
-        self.assertEqual(tiles, ["Proved through", "Settled through", "Last settlement", "2 of 2", "Proofs ready", "Gas per settlement"])
+        figs = lambda src: re.findall(r'<span class="cap">([^<]+)</span>', src[src.index('class="figs"'):src.index('class="charts"')])  # noqa: E731
+        self.assertEqual(figs(p), ["Head", "Proved through", "Settled through", "Last settlement", "2 of 2", "Blocks settled", "Gas per settlement"])
+        self.assertEqual(figs(p), figs(pr))
 
     def test_every_column_has_a_legend(self):
         p = page()
-        for want in ("the longer of its two Finalize calls, one per proof system", "Hash of the postAndVerifyBatch transaction", "not posted: proofs made, no transaction"):
+        for want in ("the longer of its two Finalize calls", "Hash of the postAndVerifyBatch transaction", "Reverted and not posted are stated as such"):
             self.assertIn(want, p)
-        self.assertIn('<dl class="terms" id="bLegend" aria-label="Column meanings">', p)
-        self.assertIn("LEGEND.flatMap(([k, v]) => [h(\"dt\", null, k), h(\"dd\", null, v)])", p)
-        self.assertLess(p.index('id="batches"'), p.index('id="bLegend"'))
+        self.assertIn('clear($("glossBody")).append(dl(LEGEND));', p)
+        self.assertIn('["gloss", "Terms", "what each column and fact means"]', p)
+        with open(os.path.join(HERE, "ui.js")) as f:
+            self.assertIn('text:"not posted", title:"proofs made, no postAndVerifyBatch', f.read())
 
     def test_legible_at_500_px(self):
         p = page()
         self.assertIn('<div class="flowwrap"><svg class="flow"', p)
-        self.assertRegex(p, r"svg\.flow\{[^}]*min-width:600px")
-        self.assertRegex(p, r"\.flowwrap\{overflow-x:auto")
-        for tid in ("ps", "batches", "status"):
-            self.assertIn(f'class="tablewrap" id="{tid}"', p)
+        self.assertIn('<ol class="flowlist">', p)  # the diagram as a list on a phone
+        with open(os.path.join(HERE, "ui.css")) as f:
+            css = f.read()
+        self.assertRegex(css, r"\.flowlist\{display:none")
+        self.assertRegex(css, r"\.lowpri\{display:none")
+        self.assertGreaterEqual(p.count('h("div", {class:"tablewrap"}'), 2)
 
     def test_empty_verify_gas_column_and_flat_p90(self):
         p = page()
         self.assertIn("gas = ps.some(x => x.verify_gas)", p)
         self.assertIn('gas ? h("th"', p)
-        self.assertIn('"p90 the same"', p)
+        self.assertIn("o.p90 != null && o.p90 !== o.p50", p)
 
     def test_explainer_defines_roles_statement_shapes_and_timing(self):
         p = page()
-        i = p.index('<details class="def">')
+        i = p.index("<summary>Definitions")
         d = p[i:p.index("</details>", i)]
-        for want in ("<h3>Roles</h3>", "<b>Registry.</b>", "<b>Rollup contract.</b>", "<b>Proof system.</b>", "<b>Threshold.</b>", "<b>Composer.</b>",
-                     "<h3>The statement</h3>", "P = keccak256(shared ‖ acc_k)", "<h3>Batch shapes</h3>", "<b>Timeless.</b>", "<b>Live.</b>", "0x45",
-                     "<h3>Timing</h3>", '"Threshold lives on the manager"', '"Per-PS publicInputsHash (two-stage)"', "ThresholdNotMet"):
+        for want in ("<h4>Roles</h4>", "<b>Registry.</b>", "<b>Rollup contract.</b>", "<b>Proof system.</b>", "<b>Threshold.</b>", "<b>Composer.</b>",
+                     "<h4>The statement</h4>", "P = keccak256(shared ‖ acc_k)", "<h4>Batch shapes</h4>", "<b>Timeless.</b>", "<b>Live.</b>", "0x45",
+                     "<h4>Timing</h4>", '"Threshold lives on the manager"', '"Per-PS publicInputsHash (two-stage)"', "ThresholdNotMet"):
             self.assertIn(want, d)
-        self.assertLess(p.index('<details class="def">'), p.index('<div class="flowwrap">'))
+        self.assertLess(i, p.index('<div class="flowwrap">'))
+        self.assertLess(p.index('id="batches"'), i)
 
     def test_wrap_column_says_which_leg_is_post_quantum(self):
         p = page()
-        self.assertIn('ZisK: ["pilfflonk over BN254", "pairing-based SNARK', p)
-        self.assertIn('Airbender: ["GKR + WHIR over Proth120, keccak256 Merkle commitments", "hash-based: no pairing, no trusted setup, so post-quantum safe.', p)
+        self.assertIn('ZisK:["pilfflonk over BN254", "pairing-based SNARK', p)
+        self.assertIn('Airbender:["GKR + WHIR over Proth120, keccak256 Merkle commitments", "hash-based: no pairing, no trusted setup, so post-quantum safe.', p)
         self.assertIn("pessimistic conjecture, not proven", p)
-        self.assertIn("this page makes no such claim for the 2 of 2 as a whole", p)
+        self.assertIn("the Airbender wrap is post-quantum safe, the ZisK wrap is not, so the 2 of 2 as a whole is not", p)
         self.assertNotRegex(p, r'(?i)2 of 2[^."]*is post-quantum')
 
     def test_wording_rules(self):
@@ -105,12 +109,13 @@ class EezPage(unittest.TestCase):
     def test_uses_the_shared_layer(self):
         p = page()
         self.assertIn('<link rel="stylesheet" href="/ui.css">', p)
-        self.assertIn('<header class="top" id="top" data-page="eez"></header><script src="/ui.js"></script>', p)
+        self.assertIn('<header id="mast"></header>', p)
+        self.assertIn('UI.shell("eez");', p)
         self.assertEqual(re.findall(r"<link[^>]*>", p), ['<link rel="stylesheet" href="/ui.css">'])
         self.assertEqual(re.findall(r'src="([^"]+)"', p), ["/ui.js"])
         for gone in ("<nav", ":root{", "--plane:", "const THEMES", "function applyTheme", "zdash.theme", "const UI", "window.UI"):
             self.assertNotIn(gone, p)
-        self.assertIn("const {$, h, clear, int, fmt, ago, short} = UI;", p)
+        self.assertIn("const {$, h, clear, int, fmt, ago, dur, secs, range, tail, stamp, ext, short, dl, SYS} = UI;", p)
 
     def test_no_raw_urls_in_page_copy(self):
         p = page()
@@ -121,23 +126,45 @@ class EezPage(unittest.TestCase):
         p = page()
         for gone in ('"critical"', '"warning"', "--bad", "--warn", "warnwash", "badwash", 'class="notice"'):
             self.assertNotIn(gone, p)
-        self.assertIn('<p class="notice neutral" id="notlive">', p)
-        tiles = p[p.index("function tiles()"):p.index("const WRAP")]
+        self.assertIn('<p class="notlive hidden" id="notlive"></p>', p)
+        with open(os.path.join(HERE, "ui.css")) as f:
+            self.assertRegex(f.read(), r"\.notlive\{[^}]*color:var\(--ink2\)")
+        tiles = p[p.index("function figures()"):p.index("// newest batch")]
         self.assertNotRegex(tiles, r"(?i)revert|not posted|fail")
-        head = p[p.index("function state()"):p.index("const t = d.timing")]
+        head = p[p.index("function state()"):p.index("const onChain")]
         self.assertNotRegex(head, r"(?i)revert|fail")
-        self.assertIn('kind:"plain", text:"failed"', p)
-        self.assertNotIn("quiet", p[p.index("function batchRows("):p.index("function runLine(")])
+        self.assertIn('kind:"idle", text:"signer only"', p)
 
-    def test_all_runs_shows_the_newest_run_and_folds_older_ones(self):
+    def test_runs_are_the_window_control(self):
         p = page()
-        body = p[p.index("function batches()"):p.index("function earlier()")]
-        self.assertIn("const fold = runPick === null && runs.length > 1;", body)
-        self.assertIn("if (run.label !== newest) runLine(body, run, every.filter(r => r.run === run.label));", body)
-        line = p[p.index("function runLine("):p.index("function batches()")]
-        self.assertIn("`${int(run.batches)} batches · ${int(run.two_of_two)} accepted 2 of 2`", line)
-        self.assertIn('"aria-expanded":String(on)', line)
-        self.assertIn('if (e.key === "Enter" || e.key === " ")', p)
+        self.assertIn('choices:(out.runs || []).map(r => r.label).concat(["all"])', p)
+        self.assertIn('RUN || (d.run || {}).label || "all"', p)
+        self.assertIn('h("button", {type:"button", "aria-pressed":String(c === sel), "data-r":c, title:c}, runName(c))', p)
+        with open(os.path.join(HERE, "ui.js")) as f:
+            self.assertIn('if (e.key === "Enter" || e.key === " ")', f.read())
+
+    def test_run_chain_comes_from_the_api_and_the_date_guess_is_a_fallback(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        p = page()
+        fns = "".join(p[p.index("\n" + k) + 1:p.index("\n", p.index("\n" + k) + 1) + 1] for k in ("const runOf", "const hasChain"))
+        fns += p[p.index("\nconst isPub") + 1:p.index("\nfunction fixChains")]
+        fns += p[p.index("\nfunction fixChains") + 1:p.index("\n}\n", p.index("\nfunction fixChains")) + 3]
+        fns += p[p.index("\nconst winPub") + 1:p.index("\n", p.index("\nconst winPub") + 1) + 1]
+        new = {"runs": [{"label": "r2", "chain": "local devnet, L1 chain 7331", "chain_id": 7331, "public": False, "current": False, "title": "r2"},
+                        {"label": "cur", "chain": "Sepolia", "chain_id": 11155111, "public": True, "current": True, "title": "Sepolia, from 2027-01-15"}],
+               "devnet": {"l1_chain_id": 11155111}, "window": {"selected": "r2"}, "window_public": False,
+               "items": [{"state": "settled", "eez": {"run": "cur"}, "settlement": {"chain": "Sepolia", "url": "u", "at": 5}}]}
+        old = {"runs": [{"label": "2026-12-09 run 3"}, {"label": "sep1"}], "devnet": {"l1_chain_id": 11155111},
+               "items": [{"state": "settled", "eez": {"run": "2026-12-09 run 3"}, "settlement": {"chain": "Sepolia", "url": "u", "at": 5}}]}
+        js = ("const PUBLIC_L1 = {1:\"Ethereum\", 11155111:\"Sepolia\"}; const UI = {dayOf: t => \"d\"}; let D;\n" + fns +
+              "const out = [];\nfor (const d of [%s, %s]){ D = d; const v = fixChains(JSON.parse(JSON.stringify(d)));\n"
+              "  out.push({names: d.runs.map(r => runName(r.label)), pub: d.runs.map(r => isPub(r.label)), win: winPub(d.runs[0].label), chain: v.items[0].settlement.chain}); }\n"
+              "console.log(JSON.stringify(out));") % (json.dumps(new), json.dumps(old))
+        a, b = json.loads(subprocess.run([node, "-e", js], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(a, {"names": ["Devnet r2", "Sepolia, from 2027-01-15"], "pub": [False, True], "win": False, "chain": "Sepolia"})
+        self.assertEqual(b, {"names": ["Devnet 2026-12-09 run 3", "Sepolia · sep1"], "pub": [False, True], "win": False, "chain": "a local devnet"})
 
 
 DOM = r"""
@@ -152,8 +179,8 @@ class N { constructor(tag){ this.tagName = tag; this.childNodes = []; this.attrs
   set textContent(v){ this.childNodes = [{text:String(v), childNodes:[]}]; }
   set innerHTML(v){ this.html = v; }
 }
-const els = {sources: new N("div")};
-Object.assign(globalThis, {window:globalThis, location:{search:""}, addEventListener(){}, localStorage:{getItem(){ return null; }, setItem(){}},
+const els = {srcsBody: new N("div")};
+Object.assign(globalThis, {setInterval: () => 0, window:globalThis, location:{search:""}, addEventListener(){}, localStorage:{getItem(){ return null; }, setItem(){}},
   document:{getElementById: id => els[id] || null, createElement: t => new N(t), createElementNS: (ns, t) => new N(t), documentElement: new N("html")}});
 const links = n => (n.tagName === "a" ? [{text:n.textContent, href:n.attrs.href, target:n.attrs.target, rel:n.attrs.rel}] : []).concat(...(n.childNodes || []).map(links));
 """
@@ -170,12 +197,12 @@ def sources_block(fetch_js):
     if not node:
         raise unittest.SkipTest("node not installed")
     p = page()
-    i = p.index("\nasync function sourcesBlock(")
-    fn = p[i:p.index("\n}\n", i) + 3]
+    i = p.index("\nasync function sourcesPanel(")
+    fn = p[i:p.index("\n", i + 1) + 1]
     with open(os.path.join(HERE, "ui.js")) as f:
         ui = f.read()
     js = (DOM + "globalThis.fetch = " + fetch_js + ";\n" + ui + "\nconst {$, h, clear} = UI; let srcLast;\n" + fn +
-          "sourcesBlock().then(() => console.log(JSON.stringify({text: els.sources.textContent, links: links(els.sources), busy: els.sources.attrs['aria-busy'] || null})));")
+          "sourcesPanel().then(() => console.log(JSON.stringify({text: els.srcsBody.textContent, links: links(els.srcsBody)})));")
     return json.loads(subprocess.run([node, "-e", js], capture_output=True, text=True, check=True).stdout)
 
 
@@ -187,7 +214,6 @@ class EezSources(unittest.TestCase):
         self.assertNotIn("https://", out["text"])
         self.assertIn({"text": "eez-rollup0", "href": "https://example.org/eez", "target": "_blank", "rel": "noopener noreferrer"}, out["links"])
         self.assertTrue(all(x["target"] == "_blank" and x["rel"] == "noopener noreferrer" for x in out["links"]))
-        self.assertIsNone(out["busy"])
 
     def test_sources_not_available_reads_plainly(self):
         out = sources_block("async () => { throw new Error('HTTP 404'); }")
