@@ -1428,9 +1428,9 @@ void EngineApi::print_valid_line(const NoteJob& job) {
     const BlockPipeline::SharedNodesIo& sload = job.sload;
     const size_t pool_hits = job.pool_hits, pool_warmed = job.pool_warmed, tx_count = job.tx_count;
     const bool detail = job.detail, fast = job.fast, scanned = job.scanned;
-    // --log-detail: the store device's inflight reads at the engine's sampled lookups (1 in 16), by bucket.
+    // --read-meter (--log-detail): the store device's inflight reads at the engine's sampled lookups (1 in 16), by bucket.
     const auto crit_json = [&out, detail] {
-        if (!detail) return std::string{};
+        if (!detail || !out.us.crit_meter) return std::string{};
         std::string h;
         for (unsigned k = 0; k < ReadMeter::kBuckets; ++k) {
             if (k != 0) h += ',';

@@ -3255,6 +3255,42 @@ TEST_CASE("Respec: --map3-async fills the third round's map as the sweep does", 
     CHECK(on == off);
 }
 
+TEST_CASE("Respec: a cancelled --map3-async fill adds nothing and still says it is ready",
+          "[execution][respec][round3]") {
+    // The map3 test's block: filled to the end, the twice-updated map answers the candidates; a fill cancelled
+    // before it starts adds none of them, and fill_ready still lets the workers go -- nothing waits for a fill
+    // that will not come (the third round then has no prediction to use, never a wrong one).
+    const Scenario sc = round3_scenario();
+    const MemBackend backend{sc.parent};
+    const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
+    REQUIRE(rules != nullptr);
+    Run plain = run_block(backend, make_block(sc, Seal{}), *rules, nullptr);
+    REQUIRE(ran_every_transaction(plain.err));
+    const Block block = make_block(sc, seal_of(plain.receipts));
+    const Captures caps = speculate(backend, sc, block, *rules);
+    const auto drive = [&](bool cancelled) {
+        const auto table = table_of(caps, Mode::kApply);
+        silkworm::RespecRun run{*table, block, /*round3=*/true, /*late=*/false, /*map3_async=*/true};
+        run.plan();
+        const std::atomic<bool> cancel{cancelled};
+        run.map3_fill(&cancel);
+        std::vector<std::pair<uint32_t, bool>> out;
+        for (uint32_t tx = 0; tx < block.transactions.size(); ++tx) {
+            if (table->state2(tx) != silkworm::ReuseTable::kR2Published) continue;
+            const auto p = run.map3().predict_sync(tx, table->slot2(tx), block.transactions[tx], table->per_field);
+            out.push_back({tx, p.conflict});
+        }
+        run.finish();
+        return out;
+    };
+    const auto full = drive(false);
+    const auto none = drive(true);
+    REQUIRE(!full.empty());  // the scenario publishes a second capture: there is a candidate to ask
+    CHECK(std::any_of(full.begin(), full.end(), [](const auto& v) { return v.second; }));   // filled: a stale one
+    CHECK(std::none_of(none.begin(), none.end(), [](const auto& v) { return v.second; }));  // cancelled: nothing
+    CHECK(full != none);
+}
+
 TEST_CASE("Respec: --fed-defer says what the pass did before the third round asks", "[execution][respec][round3]") {
     // The same report of the pass's execution (fed), applied at once or deferred to the twice-updated map's readers
     // (--fed-defer): the third round sees the same state and makes the same figures.

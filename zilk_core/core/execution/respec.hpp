@@ -1091,11 +1091,14 @@ class RespecRun {
     //! --map3-async: the second map, filled here on a thread of the rounds' pool, in the order the sweep met the
     //! transactions -- the order, base and marking it gets when the sweep fills it. The map is a help: whatever a
     //! capture says, the third round's checks judge it. A fill that could not be made leaves the map as it stands and
-    //! still says it is ready (nothing may wait for a fill that will not come).
-    void map3_fill() noexcept {
+    //! still says it is ready (nothing may wait for a fill that will not come). `cancel` (the block is over):
+    //! stop at the next 8-entry mark -- the checks judge what the half-filled map says.
+    void map3_fill(const std::atomic<bool>* cancel = nullptr) noexcept {
         if (!map3_async_) return;
         try {
-            for (const FillEntry& e : fill_) {
+            for (size_t k = 0; k < fill_.size(); ++k) {
+                if (cancel != nullptr && (k & 7u) == 0 && cancel->load(std::memory_order_relaxed)) break;
+                const FillEntry& e = fill_[k];
                 if (late_sweep_) {
                     map3_.add_lk(e.tx, *e.cap, e.conflict);
                 } else {
@@ -1147,10 +1150,8 @@ class RespecRun {
             const auto tx = static_cast<uint32_t>(cursor_);
             VersionMap::Prediction p;
             if (late_sweep_) {
-                // --respec-plan worker: the serial pass and the rounds' threads change the map while this sweeps, so
-                // the order-aware query (the late sweep's) is the one to ask: the state before the transaction, with
-                // what the pass already said of a later one left standing. A forward query would see that later
-                // transaction's versions as conflicts and name writers that were never queued.
+                // The serial pass and the rounds' threads change the map while this sweeps: predict_add takes
+                // the state before the transaction and leaves what the pass already said standing.
                 p = map_.predict_add(tx, *cap, block_.transactions[cursor_], table_.per_field);
             } else {
                 p = map_.predict(tx, *cap, block_.transactions[cursor_], table_.per_field);
@@ -1390,7 +1391,6 @@ class RespecRun {
                r3_late_.load(std::memory_order_relaxed) + r3_left_.load(std::memory_order_relaxed);
     }
     uint64_t map_ns() const noexcept { return map_ns_; }
-    //! --respec-plan worker: the plan's sweep on the worker, beside map_ns()'s set-up on the engine thread (0 in engine mode).
     const std::vector<uint32_t>& jobs() const noexcept { return jobs_; }
 
     //! --log-detail chain meter: the plan's sweep's predicted-conflict graph. Edge w -> i: w in i's Prediction::deps
@@ -1560,8 +1560,7 @@ class RespecRun {
                     // and it will say when it is done. The late sweep's revisits the serial pass has already passed,
                     // and the ones whose capture will never come, can queue nothing a run would be used on: the
                     // workers leave it to them, and the third round is not held by it -- whatever it queued after
-                    // that is for a transaction the pass executes itself. --respec-plan worker also waits for the
-                    // plan's own sweep first: until it is over, no revisit is known and the jobs are still to come.
+                    // that is for a transaction the pass executes itself.
                     if (late_sweep_ && !late_useful()) return kNoJob;
                     std::this_thread::sleep_for(std::chrono::microseconds(100));
                     continue;

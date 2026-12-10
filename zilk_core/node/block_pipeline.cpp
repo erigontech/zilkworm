@@ -519,10 +519,9 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
                   cfg_.cache_owner_cap_pct * (cfg_.flat_cache_bytes * FlatCache::kSlotPercent / 100) /
                       100} {
     flat_cache_.set_keep_pool_fills(cfg_.pool_fill_keep);
-    if (cfg_.log_detail) {
-        // The device inflight meter: its file resolves once here.
-        read_meter_.open_meter(cfg_.test_hooks != nullptr ? cfg_.test_hooks->dev_inflight : std::string{},
-                                db_.path().string());
+    if (cfg_.read_meter && cfg_.log_detail) {
+        // The device inflight meter: its file resolves once here (--read-meter; --log-detail prints it).
+        read_meter_.open_meter(std::string{}, db_.path().string());
     }
     // Batch mode reads its ancestors out of the window (the headers of blocks
     // the database does not hold exist only there); with the cache off, the
@@ -1654,7 +1653,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         //! --log-detail (§1.7.1): the engine class's entry samples and whether to meter at all.
         bool meas;
         uint64_t eng_wall0, eng_cpu0;
-        //! The device inflight meter's samples at execute()'s start (--log-detail).
+        //! The device inflight meter's samples at execute()'s start (--read-meter with --log-detail).
         bool crit_meas;
         ReadMeter::Meters crit0;
         ReadMeter& meter;
@@ -1664,6 +1663,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
             if (crit_meas) {
                 const auto m1 = meter.meters();
+                o.us.crit_meter = true;
                 o.us.crit_samples = static_cast<uint32_t>(std::min<uint64_t>(m1.samples - crit0.samples, UINT32_MAX));
                 for (unsigned k = 0; k < ReadMeter::kBuckets; ++k) {
                     o.us.crit_inflight[k] = static_cast<uint32_t>(std::min<uint64_t>(m1.inflight[k] - crit0.inflight[k],
@@ -1696,8 +1696,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             exit0 = clock::now();
         }
     } total_us{out, t_sync, t_leave, faults, mf_start, mf_thread_start, rb_start, faults_closed, t_exit0, cfg_.log_detail,
-               eng_wall0, eng_cpu0, cfg_.log_detail, cfg_.log_detail ? read_meter_.meters() : ReadMeter::Meters{},
-               read_meter_};
+               eng_wall0, eng_cpu0, cfg_.read_meter && cfg_.log_detail,
+               cfg_.read_meter && cfg_.log_detail ? read_meter_.meters() : ReadMeter::Meters{}, read_meter_};
 
     // Step 1. The Engine API contract, not an optimisation: a payload whose
     // parent we do not have is SYNCING, which is exactly what a consensus

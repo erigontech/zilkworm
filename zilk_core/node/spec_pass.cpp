@@ -136,7 +136,7 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
             if (extra != 0) {
                 respec_pool->parallel_for(respec_pool->size() + extra, [&](unsigned unit) {
                     if (fill && unit == 0) {
-                        run.map3_fill();
+                        run.map3_fill(&respec_cancel);  // --map3-async: the block can be over before it ends
                     } else if (sweep_late && unit == fill_unit) {
                         run.sweep_late(respec_cancel);
                     } else {

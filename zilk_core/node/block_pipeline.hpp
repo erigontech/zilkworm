@@ -126,8 +126,6 @@ class BlockPipeline {
         std::string fa_dir;
         //! --log-detail's fa meter reads this device stat file instead of the store's device.
         std::string fa_dev_stat;
-        //! The read meter reads this device inflight file instead of the store's device.
-        std::string dev_inflight;
     };
 
     struct Config {
@@ -572,6 +570,9 @@ class BlockPipeline {
         //! per-mechanism figures) are what the analysis reads; docs/host-exec/valid-line.md
         //! lists both shapes member by member.
         bool log_detail{true};
+        //! --read-meter on: sample the store device's inflight reads (1 in 16 engine DB reads) and print
+        //! crit_samples/crit_inflight. Off (the default): no pread; --log-detail alone prints nothing of it.
+        bool read_meter{false};
         //! --fa-episode-us: fa.dev.ep is 1 when the store device's mean read await over the block is
         //! at least this, microseconds (plan 5's episode label).
         uint32_t fa_episode_us{1500};
@@ -757,8 +758,6 @@ class BlockPipeline {
     //! an auto run can be driven to any bound without a real /proc.
     void batch_mem_sample_for_test(const MemSample& s) { mem_budget_.set_sample_for_test(s); }
 
-    //! Test only: the device inflight meter, to seed its readings or read them.
-    ReadMeter& read_meter_for_test() noexcept { return read_meter_; }
 
     //! Commit everything a batched catch-up holds, and wait for it. What
     //! sync() and every path that decides on the database's state (a payload
@@ -962,7 +961,7 @@ class BlockPipeline {
   private:
     HostDb& db_;
     Config cfg_;
-    ReadMeter read_meter_;  // the device inflight meter (--log-detail)
+    ReadMeter read_meter_;  // the device inflight meter (--read-meter with --log-detail)
     std::unique_ptr<WarmRecorder> warm_rec_;  //!< --warm-record; early: the reader threads that feed it go first
     std::unique_ptr<WarmRefill> warm_refill_;  //!< --warm-refill; started after the flat dump loaded, stopped first
     std::atomic<bool> overlay_quiet_{true};  //!< no batched catch-up block since the last drained per-block start

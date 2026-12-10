@@ -266,7 +266,7 @@ constexpr RetiredFlag kRetiredFlags[] = {
      "random arm is removed", "9254f114"},
     {"--crit-read-gate", "0", nullptr,
      "the gate measured flat on node A and a loss on node B, and is removed; the device inflight meter it carried "
-     "now runs with --log-detail", "c5290e39"},
+     "is now --read-meter", "c5290e39"},
     {"--slice-mode", "off", nullptr,
      "the P3 slice policy is parked and removed: slices were 1-3% of blocks under load, 0% idle (12-09 probe)",
      "c5290e39"},
@@ -912,6 +912,11 @@ void usage() {
         "                         each lap read from the database, as \"ser_*\" in\n"
         "                         \"us\".\"parts\" on the VALID line. A few clock reads per\n"
         "                         transaction (default on)\n"
+        "  --read-meter <on|off>  sample the store device's inflight reads at one in\n"
+        "                         sixteen of the engine's database reads and print them\n"
+        "                         on the VALID line (crit_samples, crit_inflight), as\n"
+        "                         docs/host-exec/valid-line.md says; off (the default):\n"
+        "                         no pread, nothing extra even with --log-detail on\n"
         "  --log-detail <on|off>  how much of the VALID line to print: on (the\n"
         "                         default), the full line -- the per-mechanism meters\n"
         "                         the analysis reads (us.parts with its ser_*, respec_*\n"
@@ -1215,6 +1220,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool no_reaper = false;
     bool serial_meter = true;
     bool log_detail = true;
+    bool read_meter = false;  // --read-meter: the device inflight samples (off: no pread)
     int log_level = -1;  // --log-level: -1 = unset (Z6M_LOG_LEVEL, else info)
     std::string debug_log;  // --debug-log: where the lines info drops go; empty = drop them
     uint32_t fa_episode_us = 1500;
@@ -1479,6 +1485,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (v == "on") serial_meter = true;
             else if (v == "off") serial_meter = false;
             else { std::fprintf(stderr, "--serial-meter: on or off\n"); return 2; }
+        }
+        else if (a == "--read-meter") {
+            const std::string v = next("--read-meter");
+            if (v == "on") read_meter = true;
+            else if (v == "off") read_meter = false;
+            else { std::fprintf(stderr, "--read-meter: on or off\n"); return 2; }
         }
         else if (a == "--log-detail") {
             const std::string v = next("--log-detail");
@@ -2193,6 +2205,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         std::fprintf(stderr, "--spec-scout auto needs --log-detail on (it reads the cold-read histogram)\n");
         return 2;
     }
+    if (read_meter && !log_detail) {
+        warn("--read-meter has nothing to print without --log-detail: the sampling is off");
+    }
     if (spec_scout == BlockPipeline::Config::Scout::kOff && (scout_miss_budget != 0 || scout_miss_budget_random)) {
         warn("--scout-miss-budget has no effect without --spec-scout");
     }
@@ -2373,6 +2388,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.sender_batch_hash = sender_batch_hash;
     pc.reap_teardown = !no_reaper;
     pc.serial_meter = serial_meter;
+    pc.read_meter = read_meter;
     pc.log_detail = log_detail;
     pc.fa_episode_us = fa_episode_us;
     pc.p4_double_read = p4_double_read;

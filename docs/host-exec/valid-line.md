@@ -342,7 +342,7 @@ the wall time over all of it. In none of the sums.
 | `warm_late_keys` / `warm_late_us` | the previous block's, as rwo_* are: the read-only paths warmed 32 wide on the pool between the reply and the check above (--warm-reads late: all of them; now: those the join's stop left), and that drain's wall |
 | `warm_ro_keys` / `warm_wr_keys` | --warm-reads: the distinct paths of each class in this block's warming, read-only and written; a key a later transaction wrote is in both (a copy per class) and warmed in each |
 | `warm_ro_mf` / `warm_wr_mf` | the warming threads' own major faults over each class's pre-reply drain (warm_ro_mf is 0 with late: the read-only class drains after the reply) |
-| `crit_samples` / `crit_inflight` | with `--log-detail`: the engine lookups that sampled the store device's `inflight` file (one in sixteen), and those readings as a histogram, comma separated, by bucket: 0, 1-2, 3-4, 5-8, 9-16, 17-32, 33-64, 65+ |
+| `crit_samples` / `crit_inflight` | with `--read-meter on` and `--log-detail`: the engine lookups that sampled the store device's `inflight` file (one in sixteen), and those readings as a histogram, comma separated, by bucket: 0, 1-2, 3-4, 5-8, 9-16, 17-32, 33-64, 65+ |
 | `xt_pre_us` / `xt_insert_us` / `xt_respec_us` / `xt_rest_us` | exec split (plan 4 1c): exec start to insert_block; insert_block's wall (minus `ser_block` = header/body checks + processor ctor/dtor); early-fold loop end + respec stop/joins; the rest to exec's end |
 | `fin_defer_us` | the root check's finish_deferred join (receipts root + bloom), inside `root` |
 | `ent_pin_us` / `ent_fault_us` | execute() entry (plan 4 1d): the engine pin's get/setaffinity; the fault samples |

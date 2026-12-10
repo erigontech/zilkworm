@@ -143,8 +143,9 @@ struct Outcome {
         //! --warm-reads: the paths of each class (written in the block / read-only) and the warming threads' own major
         //! faults over each class's pre-reply drain. A key a later transaction writes is in the written class.
         uint32_t warm_ro_keys{0}, warm_wr_keys{0}, warm_ro_mf{0}, warm_wr_mf{0};
-        //! With --log-detail: the store device's inflight reads at one in sixteen of the engine's database
-        //! lookups, by bucket: 0, 1-2, 3-4, 5-8, 9-16, 17-32, 33-64, 65+.
+        //! --read-meter with --log-detail: the store device's inflight reads at one in sixteen of the engine's
+        //! database lookups, by bucket: 0, 1-2, 3-4, 5-8, 9-16, 17-32, 33-64, 65+.
+        bool crit_meter{false};
         uint32_t crit_samples{0};
         std::array<uint32_t, ReadMeter::kBuckets> crit_inflight{};
         //! The re-speculation of the transactions the serial pass would find stale
