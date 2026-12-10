@@ -100,6 +100,7 @@ class ClCatchup {
     HostDb& db_;
     Options o_;
     RateLimiter limiter_;
+    RateLimiter idle_limiter_;       //!< the wait line at info: at most one per 10 s (report_every if larger)
     uint64_t slot_{0};                //!< the slot of the next block; 0 = not known
     std::deque<ClPayload> pending_;   //!< the CL's blocks to execute next, oldest first (a fork walk fetched them)
     uint64_t reported_{0};            //!< the block of the last progress line

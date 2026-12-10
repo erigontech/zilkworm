@@ -34,6 +34,7 @@ extern char** environ;
 
 #include <zilk_core/core/chain/config.hpp>
 #include <zilk_core/core/execution/processor.hpp>
+#include <zilk_core/print.hpp>  // --log-level
 #include <zilk_core/node/arm_draw.hpp>
 #include <zilk_core/node/block_pipeline.hpp>
 #include <zilk_core/node/db_trace.hpp>  // --db-trace
@@ -923,6 +924,13 @@ void usage() {
         "                         by member); off, the short line -- verdict, block,\n"
         "                         arrival/exec, gas, witness bytes, txs, the cache\n"
         "                         hit/miss and reuse totals, the us stretches, majflt\n"
+        "  --log-level <info|debug>  what the log carries: info (the default), the\n"
+        "                         operator's lines -- the banner, one line per block,\n"
+        "                         the 5 s status, catch-up progress, errors; debug,\n"
+        "                         every component's per-block and per-tick diagnostic\n"
+        "                         (flat_cache, diff-saver, stubs, warm caches, the\n"
+        "                         absence scan, ...). Z6M_LOG_LEVEL sets it for the\n"
+        "                         other tools; the flag wins over the env.\n"
         "  --fa-episode-us <n>    the fa meter's dev.ep label: 1 when the store\n"
         "                         device's mean read await over the block is at least\n"
         "                         n microseconds (default 1500)\n"
@@ -1249,6 +1257,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool no_reaper = false;
     bool serial_meter = true;
     bool log_detail = true;
+    int log_level = -1;  // --log-level: -1 = unset (Z6M_LOG_LEVEL, else info)
     uint32_t fa_episode_us = 1500;
     bool p4_double_read = false;
     bool p4_certain = false, p4_certain_random = false;
@@ -1522,6 +1531,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (v == "on") log_detail = true;
             else if (v == "off") log_detail = false;
             else { std::fprintf(stderr, "--log-detail: on or off\n"); return 2; }
+        }
+        else if (a == "--log-level") {
+            const std::string v = next("--log-level");
+            if (v == "info") log_level = 0;
+            else if (v == "debug") log_level = 1;
+            else { std::fprintf(stderr, "--log-level: info or debug\n"); return 2; }
         }
         else if (a == "--fa-episode-us") { if (!num("--fa-episode-us", fa_episode_us, 0, 1000000)) return 2; }
         else if (a == "--p4-double-read") {
@@ -1950,6 +1965,13 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (db_path.empty() || jwt_path.empty()) {
         usage();
         return 2;
+    }
+    {
+        // The node's own default is info: an operator's log. A flag beats the env; the env beats the default.
+        int level = 0;
+        if (const char* e = std::getenv("Z6M_LOG_LEVEL")) level = std::string_view{e} == "debug" ? 1 : 0;
+        if (log_level >= 0) level = log_level;
+        sys_set_log_level(level);
     }
     std::printf("{\"zilkworm\":\"%s\"}\n", Z6M_VERSION_STRING);  // the dashboard reads this for the version under the logo; before any store open
     // The auto shape: a large block cap, with the memory bound doing the real
@@ -3150,11 +3172,13 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                         static_cast<unsigned long long>(nr.hash_fallbacks));
             if (diff_saver) {
                 const auto ds = diff_saver->stats();
-                std::printf("diff-saver written=%llu skipped=%llu failed=%llu\n",
-                            static_cast<unsigned long long>(ds.written), static_cast<unsigned long long>(ds.skipped),
-                            static_cast<unsigned long long>(ds.failed));
+                if (sys_debug_on() || ds.failed != 0) {  // a failure is the operator's, a count is a meter
+                    std::printf("diff-saver written=%llu skipped=%llu failed=%llu\n",
+                                static_cast<unsigned long long>(ds.written), static_cast<unsigned long long>(ds.skipped),
+                                static_cast<unsigned long long>(ds.failed));
+                }
             }
-            print_stub_stats(**db);
+            if (sys_debug_on()) print_stub_stats(**db);
             std::fflush(stdout);
         }
     }

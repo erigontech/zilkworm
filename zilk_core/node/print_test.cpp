@@ -57,3 +57,34 @@ TEST_CASE("sys_println: every line whole under concurrent writers", "[print]") {
     }
     REQUIRE(whole == static_cast<size_t>(kThreads) * kLines);
 }
+
+TEST_CASE("log level: the component's diagnostic JSON is hidden at info and printed at debug", "[print]") {
+    const int before = zilk_print_detail::level();
+    Redirect out;
+    sys_set_log_level(0);
+    sys_println(std::string_view{R"({"flat_cache":{"block":1})"});
+    sys_println(std::string_view{R"({"diff_saver":"written","from":1})"});
+    sys_println(std::string_view{R"({"warmrefill":"tier","tier":1})"});
+    sys_println(std::string_view{R"({"newPayload":"VALID","block":1})"});
+    sys_println(std::string_view{R"({"err":"fold: no node"})"});
+    sys_println(std::string_view{R"({"warmrefill":"start_failed"})"});
+    sys_println(std::string_view{R"({"diff_saver":"failed","from":1})"});
+    sys_println(std::string_view{"head 1  valid=1 invalid=0\n"});
+    REQUIRE_FALSE(sys_debug_on());
+    sys_set_log_level(1);
+    REQUIRE(sys_debug_on());
+    sys_println(std::string_view{R"({"flat_cache":{"block":2})"});
+    sys_set_log_level(before);
+
+    const std::string text = out.text.str();
+    INFO("text: " << text);
+    REQUIRE(text.find(R"("flat_cache":{"block":1})") == std::string::npos);  // a meter: debug only
+    REQUIRE(text.find("\"diff_saver\":\"written\"") == std::string::npos);
+    REQUIRE(text.find("\"warmrefill\":\"tier\"") == std::string::npos);
+    REQUIRE(text.find(R"("flat_cache":{"block":2})") != std::string::npos);  // the same line at debug
+    REQUIRE(text.find("\"newPayload\":\"VALID\"") != std::string::npos);     // one line per block: always
+    REQUIRE(text.find("\"err\":") != std::string::npos);                     // a fault: always
+    REQUIRE(text.find("\"warmrefill\":\"start_failed\"") != std::string::npos);
+    REQUIRE(text.find("\"diff_saver\":\"failed\"") != std::string::npos);
+    REQUIRE(text.find("head 1  valid=1") != std::string::npos);              // the status line: always
+}

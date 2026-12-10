@@ -23,6 +23,7 @@
 #include <zilk_core/core/common/util.hpp>
 #include <zilk_core/node/pipeline_util.hpp>
 #include <zilk_core/node/witness_store.hpp>
+#include <zilk_core/print.hpp>  // sys_debug_on
 
 namespace zilkworm::host {
 
@@ -191,7 +192,7 @@ void CatchupBatch::append(BlockWriteSet&& ws, bool witness_staged) {
         if (pending_.size() >= lim_.max_blocks || (lim_.max_bytes != 0 && bytes_ >= lim_.max_bytes)) {
             flush_due_ = true;
             wake = true;
-            if (batch_trace() && d_.log) {
+            if (batch_trace() && d_.log && sys_debug_on()) {
                 d_.log("cl-catchup-commit trace: trigger at block " + num(ws.number) + " pending " +
                        num(pending_.size()) + " bytes " + num(bytes_));
             }
@@ -632,7 +633,7 @@ void CatchupBatch::arm_flush() {
         std::lock_guard lk{mu_};
         if (pending_.empty()) return;  // nothing to land: do not wake the flush thread for it
         flush_due_ = true;
-        if (batch_trace() && d_.log) {
+        if (batch_trace() && d_.log && sys_debug_on()) {
             d_.log("cl-catchup-commit trace: a parked loop arms the drain, pending " + num(pending_.size()) +
                    " bytes " + num(bytes_));
         }
@@ -664,7 +665,7 @@ void CatchupBatch::flush_run_() {
             }
             flush_due_ = false;
         }
-        if (batch_trace() && d_.log) {
+        if (batch_trace() && d_.log && sys_debug_on()) {
             std::lock_guard lk{mu_};
             d_.log("cl-catchup-commit trace: drain begin, pending " + num(pending_.size()) + " bytes " +
                    num(bytes_));
@@ -846,7 +847,7 @@ bool CatchupBatch::commit_pending_() {
         phases.sync_fails = w->sync_fails();
         phases.majflt = faults_between(mf0, major_faults(false));
         phases.bytes = dirty_bytes;
-        if (batch_trace() && d_.log) {
+        if (batch_trace() && d_.log && sys_debug_on()) {
             // bytes_ moves under mu_ (appends add, the drain subtracts); the
             // trace reads it under the lock like every other reader.
             size_t tr_bytes = 0, tr_pending = 0;
