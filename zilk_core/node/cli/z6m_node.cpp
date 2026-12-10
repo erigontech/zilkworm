@@ -879,11 +879,11 @@ void usage() {
         "                         (default 0 = no cap)\n"
         "  --pool-warm-max-age <n>\n"
         "                         leave out of pre-execution a transaction older than n\n"
-        "                         heads since the pool added it (default 16; 0 = no cap)\n"
+        "                         heads since the pool added it (default 0 = no cap)\n"
         "  --pool-warm-dump <n>   at a head whose pre-execution budget ran out, log what the\n"
         "                         rounds selected (sender, nonce, tip, gas, age) and, at the\n"
         "                         next head, which of it left the pool; once per n heads\n"
-        "                         (default 10; 0 = off)\n"
+        "                         (default 0 = off)\n"
         "  --mem-pressure-adapt <on|off>\n"
         "                         with a numeric memory.max, watch the cgroup once per block\n"
         "                         (memory.events high/max rate, file-cache refaults against\n"
@@ -909,7 +909,7 @@ void usage() {
         "                         every K blocks would not write), and print it as\n"
         "                         \"coalesce\" on the next VALID line. Runs on the commit\n"
         "                         thread: about 1 ms and 10-20 MB, which the next block\n"
-        "                         waits for when blocks come back to back (default on)\n"
+        "                         waits for when blocks come back to back (default off)\n"
         "  --serial-meter <on|off>\n"
         "                         meter the serial pass of a block that has captures\n"
         "                         (--reuse-speculation shadow or on): the time of its\n"
@@ -953,7 +953,7 @@ void usage() {
         "                         with --spec-scout: a scouting chain's first N flat misses\n"
         "                         are read for real (synchronous) and placeholders start at\n"
         "                         miss N+1, so a chain with <= N misses is never discarded\n"
-        "                         (default 16; 0: every miss a placeholder, v1); random per block\n"
+        "                         (default 0: every miss a placeholder, v1); random per block\n"
         "                         0 or 16, VALID line scout_budget 0/16, us.parts\n"
         "                         scout_budget_reads\n"
         "  --code-readahead <on|off|random>\n"
@@ -1234,8 +1234,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool reuse_per_field = node_defaults::kReusePerField;        // --reuse-per-field: compare a field only where the transaction observed it
     int engine_cpu = -1;
     unsigned pool_prewarm_threads = node_defaults::kPoolPrewarmThreads;
-    uint32_t pool_prewarm_budget = 1024, pool_warm_dump = node_defaults::kPoolWarmDump, pool_warm_sender_cap = 0,
-             pool_warm_max_age = node_defaults::kPoolWarmMaxAge;
+    uint32_t pool_prewarm_budget = 1024, pool_warm_dump = 0, pool_warm_sender_cap = 0, pool_warm_max_age = 0;
     bool pool_warm_rank_first = false;
     double pool_warm_gas_mult = 0;
     bool mem_pressure_adapt = false;
@@ -1252,7 +1251,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     // one replied VALID. 0 = no periodic sync (today's behaviour without the flag).
     uint32_t mdbx_sync_every = 64;
     bool sync_commit = false;
-    bool coalesce_meter = node_defaults::kCoalesceMeter;
+    bool coalesce_meter = false;
     bool sender_batch_hash = false;  // --sender-batch-hash: unmeasured at block level, off by default
     bool no_reaper = false;
     bool serial_meter = true;
@@ -1261,8 +1260,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool p4_double_read = false;
     bool p4_certain = node_defaults::kP4Certain, p4_certain_random = false, p4_certain_given = false;
     auto spec_scout = BlockPipeline::Config::Scout::kOff;
-    uint32_t scout_miss_budget = node_defaults::kScoutMissBudget;
-    bool scout_miss_budget_given = false;
+    uint32_t scout_miss_budget = 0;
     bool scout_miss_budget_random = false;
     bool code_readahead = node_defaults::kCodeReadahead, code_readahead_random = false;
     bool extent_prefault_random = false;  // --extent-prefault random; the open-time mode stays in dbo.extent_prefault
@@ -1552,7 +1550,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--scout-miss-budget") {
             const std::string v = next("--scout-miss-budget");
-            scout_miss_budget_given = true;
             if (v == "random") {
                 scout_miss_budget_random = true;
             } else if (v == "0" || v == "8" || v == "16") {
@@ -2304,8 +2301,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         std::fprintf(stderr, "--spec-scout auto needs --log-detail on (it reads the cold-read histogram)\n");
         return 2;
     }
-    if (scout_miss_budget_given && spec_scout == BlockPipeline::Config::Scout::kOff &&
-        (scout_miss_budget != 0 || scout_miss_budget_random)) {
+    if (spec_scout == BlockPipeline::Config::Scout::kOff && (scout_miss_budget != 0 || scout_miss_budget_random)) {
         warn("--scout-miss-budget has no effect without --spec-scout");
     }
     if (p4_certain_given && (p4_certain || p4_certain_random) && !front_overlap) {

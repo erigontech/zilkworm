@@ -73,7 +73,7 @@ flag, `run_account_fold` (dev/parallel_folds.cpp) splits that fold over the 16 c
 (`kParallelAccountFoldMinUpdates`, 96), no workers, root not a branch, a deletion, unsorted updates, a part failed, the parts'
 root is not the block's own.
 
-## 2. `--acct-fold-deletes <on|off>` (default off)
+## 2. `--acct-fold-deletes <on|off>` (default on)
 
 Rig (50 blk): 6 of 50 blocks had `acct_fold_why` 4 (a deletion) and folded serially, acct 5.1 ms vs 0.86 split.
 

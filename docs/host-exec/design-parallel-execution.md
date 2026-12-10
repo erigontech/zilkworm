@@ -127,8 +127,8 @@ property of the design, and the commit that fixes one should delete its line.
   calls and touches many accounts makes the validation quadratic (measured: about 0.5 to
   1.7 s of serial pass for one gas-bounded transaction, against milliseconds to execute
   it).
-- **The shared code cache** (`--shared-code-cache`, off) has two defects of its own; see
-  the iteration 25 row of `speed-loop.md`.
+- **The shared code cache** (`--shared-code-cache`, default on since 2026-12-10): the iteration 25 row of
+  `speed-loop.md` lists two defects, both fixed (entries stored only under a matching keccak; 256 MiB LRU).
 
 ## Outcome
 

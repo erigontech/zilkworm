@@ -50,11 +50,7 @@ inline constexpr bool kChainWarm = true;
 inline constexpr bool kPrefetchSkipWarmed = true;
 inline constexpr bool kPoolFillKeep = true;
 inline constexpr bool kCacheTargetedUnwind = true;
-inline constexpr bool kCoalesceMeter = true;
-inline constexpr uint32_t kExecStartCapUs = 2000;  // with the race only; without it the cap stays unset
-inline constexpr uint32_t kPoolWarmMaxAge = 16;
-inline constexpr uint32_t kPoolWarmDump = 10;
-inline constexpr uint32_t kScoutMissBudget = 16;  // inert while --spec-scout is off (its default)
+inline constexpr uint32_t kExecStartCapUs = 2000;  // the race's cap when no cap is set (demote fills it)
 inline constexpr AbsenceFilter::Mode kAbsentFilter = AbsenceFilter::Mode::kOn;
 inline constexpr bool kPayloadScan = true;      // EngineApi::set_payload_scan, not Config
 inline constexpr bool kSharedCodeCache = true;  // process-wide: silkworm::set_shared_code_cache
@@ -95,12 +91,7 @@ inline void apply(BlockPipeline::Config& pc) noexcept {
     pc.prefetch_skip_warmed = kPrefetchSkipWarmed;
     pc.pool_fill_keep = kPoolFillKeep;
     pc.cache_targeted_unwind = kCacheTargetedUnwind;
-    pc.coalesce_meter = kCoalesceMeter;
-    pc.exec_start_cap_us = kExecStartCapUs;
-    pc.pool_warm_max_age = kPoolWarmMaxAge;
-    pc.pool_warm_dump = kPoolWarmDump;
     pc.absent_filter = kAbsentFilter;
-    pc.spec_scout_miss_budget = kScoutMissBudget;
 }
 
 //! z6m_node's quiet demotions of a default that cannot run, for a Config filled by apply() and then edited (the runner's flags).
@@ -108,7 +99,8 @@ inline void demote(BlockPipeline::Config& pc, unsigned parallel_folds) noexcept 
     if (pc.reuse_mode != 0 && pc.prewarm_threads <= 1) pc.reuse_mode = 0;
     if (pc.spec_race && pc.reuse_mode != 2) pc.spec_race = false;
     if (!pc.spec_race) pc.spec_race_reexec_max_gas = 0;
-    if (!pc.spec_race && pc.exec_start_cap_us == kExecStartCapUs) pc.exec_start_cap_us.reset();
+    if (pc.spec_race && !pc.exec_start_cap_us && pc.exec_start_cap_ms == 0 && pc.exec_start_cap_us_choices.empty())
+        pc.exec_start_cap_us = kExecStartCapUs;
     if (pc.root_writes_only && !pc.witness_defer && pc.emit_witness) pc.root_writes_only = false;
     if (pc.parallel_account_fold && parallel_folds == 0) pc.parallel_account_fold = false;
     const bool rwo_live = pc.witness_defer && pc.emit_witness;

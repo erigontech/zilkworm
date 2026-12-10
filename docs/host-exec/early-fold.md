@@ -27,7 +27,7 @@ Safe because:
 
 Meters (`us.parts`, only with the flag on): `early_fold_mode`, `_started`, `_used`, `_redone` (= started - used), `_late`, `_hook_us` (engine thread in the tap, `_snap_us` of it copying), `_work_us` (fold wall of used folds), `_wait_us` (check waiting for a running fold), `_writers` (accounts with storage writes in the loop), `_unknown` / `_unknown_begin` (txs with no published capture at the loop's end / begin), `_pf_skip` (slot jobs the prefetch left out; with `--fold-warm` on, only whose fold is done).
 
-## --fold-warm <on|off|random> (default off)
+## --fold-warm <on|off|random> (default on)
 
 The 32-wide prefetch of the written keys' paths (`root_writes_only`) leaves an account's slot jobs out when `EarlyFolds::covers` says its early fold was started and not voided -- whether or not the fold has read them. The fold thread that has not reached them then faults the paths one at a time.
 
@@ -38,7 +38,7 @@ With the flag on, `EarlyFolds::fold_done` replaces `covers` at that skip: the wh
 
 Tests: `[early-fold][fold-warm]` in flat_cache_test: a settled fold's slots skipped and a delayed fold's warmed, whole and as parts, off/on identical root/header/witness/BAL.
 
-## --fold-parts <on|off|random> (default off)
+## --fold-parts <on|off|random> (default on)
 
 A fold of >= 64 written slots (`kFoldPartsMinSlots`, pre-root not empty) runs as parts: one per first nibble of keccak(key) with an update.
 
