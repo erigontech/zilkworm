@@ -10,7 +10,7 @@ Demo and test mode, on a testnet. It proves Gnosis execution, not consensus or f
 | Contract in use | Test mode replaces the `GnosisRangeVerifierMulti` on every restart, failed range or gap, often several times a day. The deployment record on the Proofs page and the tracker's `/api/ranges` (fields `contract`, `contracts_24h`) name the contract in use and the earlier ones with the reason for each |
 | ZisK leg | Block proofs of 5 blocks each, folded, then wrapped once (pilfflonk on BN254); guest program `e7b2144b` |
 | Airbender leg | Two 5-block proofs joined inside one aggregation proof, then one L1 wrap; guest program `ea808cc9` |
-| Settled means | The tracker read the contract's `RangeVerified` log for the range; "confirming" until then; a posted transaction with no log after 10 minutes is `settle_dropped` and shows as failed |
+| Settled means | The tracker read the contract's `RangeVerified` log for the range (2 Sepolia blocks below the head, not rechecked later); "confirming" until then; a posted transaction with no log after 10 minutes is `settle_dropped` and shows as failed |
 | Dashboards | Overview (node and proving band), Logs, Proofs (contract in use, contracts of the last 24 h with reasons, incident classes, Proof systems, Verify it yourself, cost and percentiles), EEZ (status table) |
 | EEZ | Timeless blob batches (30) and live outbound batches (5) accepted 2 of 2 with real proofs on a local devnet |
 
@@ -21,7 +21,7 @@ Demo and test mode, on a testnet. It proves Gnosis execution, not consensus or f
 | EEZ on Sepolia | Not started: no key, no funds, owner hold (`../eez/README.md`) |
 | EEZ live inbound and mixed batches | Not reached (0 accepted) |
 | EEZ inside a 12 s slot | Not possible with current proofs (`../eez/latency_budget.md`) |
-| Strict mode | Not run |
+| Strict mode | Not run, and not possible on Sepolia: the loop refuses two legs on a public chain outside test mode. The nearest run is test mode with `--test-resume` and `--test-retry-reorg` (both off today) |
 | Consensus and finality | Not proved; the poster picks the chain; settle depth is 2 blocks (`settlement.md`, "Finality and settle depth") |
 | Tracker verification | The tracker runs no verifier; the on-chain settlement is the check (`../../gnoproofs/README.md`, "PRD T4 features") |
 | Production | See the gap list in `adoption.md` |
@@ -93,4 +93,4 @@ Details and the method for every row: `adoption.md` (cost, headroom), `live_loop
 - [ ] Update `z6m-container.md` (guest sha256, `keys.json`, program VK).
 - [ ] Add the new hand deployment, if any, to `settlement_deployments.md`.
 - [ ] Update the tracker's pinned keys (`settlement_keys` in the tracker config) so the on-chain readback matches.
-- [ ] Check CI `guest-repro` reproduces the new guest program sha256.
+- [ ] Check CI `guest-repro` reproduces the new ZisK guest program sha256 (it does not cover the Airbender `.bin`).

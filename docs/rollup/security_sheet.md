@@ -14,7 +14,7 @@ Every cell comes from a file in this repository. Where the repository does not s
 | Final wrap | pilfflonk over BN254, circuit domain 2^20, one public signal, proof 6,752 bytes (`wrapper.md`) |
 | Setup | Universal SRS from `powersOfTau28_hez_final_24.ptau`; no per-circuit ceremony. Whose ceremony: not stated in the repo beyond the file name. Provenance of the release key: unconfirmed (`wrapper.md`) |
 | Upstream state | Release `v1.4.0-alpha`, commit `64a1f1664184e76053686745d50c6b9aaa51b034`, pinned in `contracts/deps.lock`. Alpha: the release notes say more bugs may be found; GHSA-3j5v-j2rm-9c5f affects 1.3.1-alpha and is fixed in 1.4.0-alpha. No open or closed upstream PR is used |
-| Local patches | The verifier files are fetched at a pinned sha256 and not patched. Our own parts: the fold circuit `rollup/circuits/aggregate_publics.circom` and the program allow-list `gnosis.toml`; both define what the aggregate path accepts. Patches to the ZisK prover itself: not stated in the repo |
+| Local patches | The verifier files are fetched at a pinned sha256 and not patched. Our own parts: the fold circuit `rollup/circuits/aggregate_publics.circom` and the program allow-list `gnosis.toml`; both define what the aggregate path accepts. Patches to the ZisK prover itself: none; `install_zisk_gpu.sh` builds the pinned tag unchanged |
 | Audits | Not stated in the repo |
 | Licence, verifier | `ZiskVerifier.sol`, `IZiskVerifier.sol`: AGPL-3.0; `PilfflonkVerifier.sol`: MIT OR Apache-2.0 (`contracts/deps.lock`) |
 | Licence, prover | Rest of ZisK: MIT OR Apache-2.0 (`wrapper.md`); the container bakes the AGPL-licensed library in compiled form (`z6m-container.md`) |

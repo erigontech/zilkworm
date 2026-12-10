@@ -96,7 +96,7 @@ ZisK runs out first: Gnosis blocks reach 17 Mgas, above its fitted 14.4 Mgas per
 
 | # | Gap | Today |
 |---|---|---|
-| 1 | Strict mode | Not run; test mode allows gaps and jumps (coverage 97.61% in 24 h) |
+| 1 | Strict mode | Not run; the loop refuses two legs on a public chain outside test mode. Test mode allows gaps and jumps (coverage 97.61% in 24 h) |
 | 2 | Finality depth | Settle depth 2, no finality wait; decision open (`settlement.md`) |
 | 3 | Range size and L1 cost | 462,530 gas per block at 10 blocks; larger ranges need a higher guest cap and cycle limit |
 | 4 | One long-lived contract | 10 to 15 deploys a day, each anchored on the operator's word; `--test-resume` and `--test-retry-reorg` (off by default) target the restart and reorg causes |
