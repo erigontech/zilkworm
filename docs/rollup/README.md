@@ -4,7 +4,7 @@ Start with [STATUS.md](STATUS.md): what is live, what is not, measured results, 
 
 | Record | What it pins |
 |---|---|
-| `STATUS.md` | Start page: live state, keys, measured results, known failures, document list, change checklist |
+| `STATUS.md` | Start page: live state, keys, versions and sources, measured results, known failures, document list, change checklist |
 | `adoption.md` | Who it is for, hardware, access, licences, cost, headroom, gaps to production |
 | `security_sheet.md` | Per proof system: field, hash, soundness, setup, upstream state, patches, licences; derive the keys |
 | `public_inputs.md` | The 64-slot public values v1: slot map, byte order at every boundary, schema magic, fold rule, mock proof encoding, test vectors |

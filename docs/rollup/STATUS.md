@@ -40,6 +40,21 @@ Demo and test mode, on a testnet. It proves Gnosis execution, not consensus or f
 
 How each key is derived: `security_sheet.md#derive-the-keys`.
 
+## Versions and sources
+
+The live commit is the tracker's `/api/sources` `repo.commit` (the `DEPLOYED` file of the deploy); the Proofs page links every row below from it.
+
+| Item | Source |
+|---|---|
+| Repository | [erigontech/zilkworm](https://github.com/erigontech/zilkworm) |
+| Guest program, ZisK | [prover/guest_zisk](../../prover/guest_zisk), built as an ELF |
+| Guest program, Airbender | [prover/guest_airbender](../../prover/guest_airbender), built as a `.bin` |
+| Guest program, rollup input | [rollup/guest](../../rollup/guest) |
+| ZisK | [1.4.0-alpha](https://github.com/0xPolygonHermez/zisk/releases/tag/v1.4.0-alpha), commit [64a1f166](https://github.com/0xPolygonHermez/zisk/tree/64a1f1664184e76053686745d50c6b9aaa51b034) |
+| Airbender | [zksync-airbender 1132405b](https://github.com/matter-labs/zksync-airbender/tree/1132405b5db980a30dca0bbbeb79d3c365b1d835), the squash merge of [PR 609](https://github.com/matter-labs/zksync-airbender/pull/609) |
+| Airbender patch | [PR 586](https://github.com/matter-labs/zksync-airbender/pull/586), carried in [prover/prover_airbender/patches](../../prover/prover_airbender/patches) |
+| EEZ composer | [eez-rollup0 4c20a5bb](https://github.com/eez-association/eez-rollup0/tree/4c20a5bbdadea172d6a49f2d283b0848c048c140) with the patches in [rollup/eez_prover/devnet](../../rollup/eez_prover/devnet) |
+
 ## Measured results
 
 Window: 24 h to 2026-12-09 23:13 UTC unless noted; "gen" is since 2026-12-09 17:45 UTC (current guest program). Source: measurement run of that date, all read-only.
