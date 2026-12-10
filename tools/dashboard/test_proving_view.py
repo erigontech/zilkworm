@@ -276,8 +276,8 @@ class Pages(unittest.TestCase):
     def test_eez_page_explains_before_it_lists(self):
         page = self.read("eez_view.html")
         self.assertLess(page.index("What EEZ is"), page.index("How this prover plugs in"))
-        self.assertLess(page.index("How this prover plugs in"), page.index("What is live"))
-        self.assertLess(page.index("What is live"), page.index('id="batches"'))
+        self.assertLess(page.index("How this prover plugs in"), page.index("Shapes run on the devnet"))
+        self.assertLess(page.index("Shapes run on the devnet"), page.index('id="batches"'))
         for want in ("ProveStream", "EEZ1", "guest program", "threshold", "postAndVerifyBatch", "local devnet", "status_rows", "public L1", "GPU 0", "Devnet not running"):
             self.assertIn(want, page)
         self.assertNotIn("card 0", page)

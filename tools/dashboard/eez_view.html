@@ -91,12 +91,15 @@ body.stale .content{opacity:.55}
 .intro ul{margin:0 0 9px;padding-left:18px;font-size:13.5px;line-height:1.5;max-width:68ch}
 .intro code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;background:var(--shade);border-radius:4px;padding:0 4px}
 .live{grid-column:1/-1;border-top:1px solid var(--grid);padding-top:10px;margin-top:4px}
-.live table td.note{white-space:normal;min-width:16ch}
+.live table td.note{white-space:normal;min-width:24ch}
+.live .hint{padding-left:0}
 p.slot{margin:8px 0 0;font-size:13.5px;line-height:1.5;max-width:100ch}
 p.slot:empty{display:none}
 p.hint{margin:0;max-width:100ch;padding:6px 16px 4px;font-size:13px;color:var(--ink2)}
 p.hint:empty{display:none}
-svg.flow{display:block;width:100%;height:auto;max-height:330px;align-self:center}
+/* below 600 px the diagram scrolls rather than shrinks */
+.flowwrap{overflow-x:auto;align-self:center;min-width:0}
+svg.flow{display:block;width:100%;min-width:600px;height:auto;max-height:330px}
 svg.flow text{font:12px system-ui,-apple-system,"Segoe UI",sans-serif;fill:var(--ink)}
 svg.flow text.s{font-size:11px;fill:var(--ink2)}
 svg.flow text.lane{font-size:11px;font-weight:600;fill:var(--ink2);letter-spacing:.04em}
@@ -119,7 +122,8 @@ svg.flow path.a{fill:none;stroke:var(--ink2);stroke-width:1.4}
 .tcard{padding:4px 0 6px;overflow:hidden}
 .thead{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 12px;padding:8px 16px 4px}
 .thead b{font-size:14.5px;font-weight:650}
-.tablewrap{overflow-x:auto}
+.tablewrap{overflow-x:auto;background:linear-gradient(to right,var(--surface) 40%,transparent) left/24px 100% no-repeat local,linear-gradient(to left,var(--surface) 40%,transparent) right/24px 100% no-repeat local,linear-gradient(to right,var(--ring),transparent) left/10px 100% no-repeat scroll,linear-gradient(to left,var(--ring),transparent) right/10px 100% no-repeat scroll}
+@media (max-width:600px){ th,td{padding-left:8px;padding-right:8px} th:first-child,td:first-child{padding-left:12px} th:last-child,td:last-child{padding-right:12px} td.wrap{white-space:normal;min-width:14ch} }
 table{width:100%;border-collapse:collapse;font-size:13.5px}
 th,td{padding:6px 12px;text-align:left;white-space:nowrap;border-bottom:1px solid var(--grid);font-variant-numeric:tabular-nums}
 th{font-weight:500;color:var(--ink2);font-size:12.5px;padding-top:4px;padding-bottom:5px}
@@ -175,7 +179,7 @@ details.more li{margin:2px 0}
         <li>ZisK and Airbender both prove that one run. Each is a registered proof system and the threshold is 2, so a batch needs both.</li>
       </ul>
     </div>
-    <svg class="flow" viewBox="0 0 640 304" role="img" aria-label="The rollup's composer streams blocks to the ProveStream service, the guest program computes P once, ZisK and Airbender each prove it, the composer posts both proofs in one L1 transaction, and the EEZ contract verifies both against a threshold of 2 before it runs the batch's entries">
+    <div class="flowwrap"><svg class="flow" viewBox="0 0 640 304" role="img" aria-label="The rollup's composer streams blocks to the ProveStream service, the guest program computes P once, ZisK and Airbender each prove it, the composer posts both proofs in one L1 transaction, and the EEZ contract verifies both against a threshold of 2 before it runs the batch's entries">
       <defs><marker id="ah" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0l8 4-8 4z" fill="var(--ink2)"/></marker></defs>
       <rect class="lanebg" x="0" y="0" width="190" height="222" rx="10"/><rect class="lanebg" x="202" y="0" width="438" height="222" rx="10"/><rect class="lanebg" x="0" y="234" width="640" height="70" rx="10"/>
       <text class="lane" x="12" y="19">ROLLUP NODE</text><text class="lane" x="214" y="19">ZILKWORM PROVER</text><text class="lane" x="12" y="273">L1</text>
@@ -196,8 +200,9 @@ details.more li{margin:2px 0}
       <rect class="b" x="226" y="244" width="232" height="50" rx="8"/><text x="236" y="264">verify(proof, P) on each proof system</text><text class="s" x="236" y="280"><tspan id="fThr">threshold 2 of 2</tspan>, else the batch reverts</text>
       <rect class="b" x="478" y="244" width="150" height="50" rx="8"/><text x="488" y="264">Entries</text><text class="s" x="488" y="280">run now or queue</text>
       <path class="a" d="M206 269h18" marker-end="url(#ah)"/><path class="a" d="M458 269h18" marker-end="url(#ah)"/>
-    </svg>
-    <div class="live"><h2>What is live</h2><div class="tablewrap" id="status"></div><p class="slot" id="slot"></p><p class="slot" id="slotNote"></p></div>
+    </svg></div>
+    <div class="live"><h2>Shapes run on the devnet</h2><div class="tablewrap" id="status"></div><p class="hint" id="statusNote"></p><p class="slot" id="slot"></p>
+      <p class="hint">Every figure on this page is from a local devnet; no public chain yet. One proof alone, another batch's proof, swapped proofs and a flipped byte were each rejected.</p></div>
   </section>
   <section class="card tiles" aria-label="Figures of the last run">
     <div class="tile"><div class="lbl">Accepted 2 of 2</div><div class="val" id="tAcc">–</div><div class="foot" id="tAccF">&nbsp;</div></div>
@@ -237,6 +242,7 @@ const GLYPH = {
   warning: '<circle cx="8" cy="8" r="7" fill="var(--warning)"/><path d="M8 4.3v4.4" stroke="#0b0b0b" stroke-width="1.8" stroke-linecap="round"/><circle cx="8" cy="11.3" r="1" fill="#0b0b0b"/>',
   critical: '<circle cx="8" cy="8" r="7" fill="var(--critical)"/><path d="M5.5 5.5l5 5M10.5 5.5l-5 5" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/>',
   pending: '<circle cx="8" cy="8" r="5.8" fill="none" stroke="var(--mute)" stroke-width="1.6" stroke-dasharray="2.6 2.2"/>',
+  past: '<circle cx="8" cy="8" r="7" fill="var(--mute)"/><path d="M8 4.2V8l2.6 1.6" stroke="var(--surface)" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
   idle: '<circle cx="8" cy="8" r="6.2" fill="none" stroke="var(--axis)" stroke-width="1.6"/>'
 };
 function glyph(kind){ const e = s("svg", {viewBox:"0 0 16 16", "aria-hidden":"true"}); e.innerHTML = GLYPH[kind] || GLYPH.idle; return e; }
@@ -273,25 +279,29 @@ const open = new Set();
 
 function state(){
   const d = D, dv = d.devnet || {}, sv = d.service || {}, run = d.run || {};
-  const last = run.batches ? `Last run ${day(run.last_at)}: ${int(run.two_of_two)} batch${run.two_of_two === 1 ? "" : "es"} accepted 2 of 2` : "No batch recorded yet";
-  let kind = "idle", label = "No devnet connected";
+  const won = run.batches ? `${int(run.two_of_two)} batch${run.two_of_two === 1 ? "" : "es"} accepted 2 of 2` : "No batch recorded yet";
+  let kind = "idle", label = "Devnet not running", last = run.batches ? `Last run ${day(run.last_at)}: ${won}` : won;
   if (dv.configured && dv.up) [kind, label] = sv.up === false ? ["warning", "Devnet running, ProveStream service down"] : ["good", "Devnet running" + (sv.up ? ", ProveStream service answering" : "")];
-  else if (dv.configured) label = "Devnet not running";
+  else if (!dv.configured) [kind, label, last] = run.last_at ? ["past", `Devnet run, ${day(run.last_at)}`, `Finished: ${won}`] : ["idle", "No devnet run recorded", won];
   if (dv.configured && dv.up && run.last_at && d.now - run.last_at < 600) label += `, last batch ${ago(d.now - run.last_at)}`;
   clear($("pill")).append(glyph(kind), label);
   $("why").textContent = kind === "good" && run.last_at && d.now - run.last_at < 600 ? "" : last + (dv.label ? ` · ${dv.label}` : "");
-  const t = d.timing || {}, rows = d.status_rows || [], pr = t.both_proofs_s || [];
+  const t = d.timing || {}, rows = d.status_rows || [], req = (d.totals || {}).request_ms;
+  const seen = {}; for (const r of rows) if (r.note) seen[r.note] = (seen[r.note] || 0) + 1;
+  // a note shared by rows is printed once below
+  const shared = Object.keys(seen).filter(n => seen[n] > 1), tag = n => n.includes(":") ? n.slice(0, n.indexOf(":")) : "see below";
   clear($("status")).append(rows.length ? h("table", null, h("thead", null, h("tr", null, h("th", null, "Shape"), h("th", {class:"r", title:"batches accepted on the devnet's L1 with every registered proof"}, "Accepted"),
       h("th", null, "Verifiers"), h("th", {class:"r"}, "L1 slot"), h("th", null, "Note"))),
     h("tbody", null, rows.map(r => h("tr", null, h("td", null, h("b", {style:"font-weight:600"}, r.shape)), h("td", {class:"r"}, g(r.accepted ? "good" : "idle", int(r.accepted))),
-      h("td", null, r.verifiers || dash()), h("td", {class:"r"}, r.slot_s != null ? `${r.slot_s} s` : dash()), h("td", {class:"note"}, r.note || ""))))) : h("div", {class:"empty"}, "No status rows configured."));
-  $("slot").textContent = t.slot_s ? `L1 slot on this devnet: ${t.slot_s} s; public L1: ${t.public_slot_s || 12} s; both proofs today: ${pr.length === 2 ? `${pr[0]} to ${pr[1]} s` : "n/a"} from request.` : "";
-  $("slotNote").textContent = t.note || "";
-  $("status").append(h("p", {class:"hint", style:"padding-left:0"}, "Every figure on this page is from a local devnet; no public chain yet. One proof alone, another batch's proof, swapped proofs and a flipped byte were each rejected."));
+      h("td", null, r.verifiers || dash()), h("td", {class:"r"}, r.slot_s != null ? `${r.slot_s} s` : dash()), h("td", {class:"note"}, r.note ? (shared.includes(r.note) ? tag(r.note) : r.note) : ""))))) : h("div", {class:"empty"}, "No status rows configured."));
+  $("statusNote").textContent = shared.join(" ");
+  const pub = t.public_slot_s || 12, med = req && req.p50 != null ? req.p50 / 1000 : null;
+  $("slot").textContent = t.slot_s ? `L1 slot on this devnet: ${t.slot_s} s; public L1: ${pub} s.` + (med != null && run.last_at ? ` Request to both proofs in the run of ${day(run.last_at)}: ${fmt(med, 1)} s median` +
+    (req.p90 != null && req.p90 !== req.p50 ? `, ${fmt(req.p90/1000, 1)} s p90` : "") + (med > pub ? `, so a live batch cannot meet a ${pub} s slot today.` : ".") : "") : "";
 }
 function tiles(){
   const d = D, t = d.totals || {}, run = d.run || {}, q = (o, f) => o && o.p50 != null ? f(o.p50) : "–";
-  const p90 = (o, f) => o && o.p90 != null ? `p90 ${f(o.p90)}` : " ";
+  const p90 = (o, f) => o && o.p90 != null ? (f(o.p90) === f(o.p50) ? "p90 the same" : `p90 ${f(o.p90)}`) : " ";
   if (run.batches){ clear($("tAcc")).append(int(run.two_of_two), h("small", null, `of ${int(run.accepted)} accepted`));
     $("tAccF").textContent = `run of ${day(run.last_at)}` + (run.reverted ? ` · ${int(run.reverted)} reverted` : ""); }
   else { $("tAcc").textContent = "–"; $("tAccF").textContent = "no run recorded"; }
@@ -309,12 +319,12 @@ function systems(){
   const d = D, ps = d.proof_systems || [], dv = d.devnet || {};
   $("psSub").textContent = [d.threshold ? `registered by the rollup at threshold ${d.threshold}` : "registered by the rollup", dv.registry ? `registry ${short(dv.registry)}` : null,
     dv.l1_chain_id ? `L1 chain ${dv.l1_chain_id}` : null, d.service && d.service.rollup_id ? `rollup ${d.service.rollup_id}` : null].filter(Boolean).join(" · ");
-  const KEY = {ZisK:"--s2", Airbender:"--s1"};
+  const KEY = {ZisK:"--s2", Airbender:"--s1"}, gas = ps.some(x => x.verify_gas);
   clear($("ps")).append(ps.length ? h("table", null, h("thead", null, h("tr", null, h("th", null, "Proof system"), h("th", null, "Address"), h("th", null, "Verifier contract"),
-      h("th", {title:"pinned by the proof system contract: the ZisK program VK, the Airbender program key"}, "Program key"), h("th", {class:"r"}, "Proof"), h("th", {class:"r", title:"gas of verify(proof, P), forge, real proofs"}, "Verify gas"))),
+      h("th", {title:"pinned by the proof system contract: the ZisK program VK, the Airbender program key"}, "Program key"), h("th", {class:"r"}, "Proof"), gas ? h("th", {class:"r", title:"gas of verify(proof, P), forge, real proofs"}, "Verify gas") : null)),
     h("tbody", null, ps.map(x => h("tr", null, h("td", null, h("span", {class:"g"}, h("i", {style:`display:inline-block;width:3px;height:13px;border-radius:2px;background:var(${KEY[x.name] || "--ink2"})`}), h("b", {style:"font-weight:600"}, x.name))),
-      h("td", null, hexcell(x.address)), h("td", null, x.verifier || dash()), h("td", null, hexcell(x.program_key)),
-      h("td", {class:"r"}, x.proof_bytes ? kb(x.proof_bytes) : dash()), h("td", {class:"r"}, x.verify_gas ? int(x.verify_gas) : dash())))))
+      h("td", null, hexcell(x.address)), h("td", {class:"wrap"}, x.verifier || dash()), h("td", null, hexcell(x.program_key)),
+      h("td", {class:"r"}, x.proof_bytes ? kb(x.proof_bytes) : dash()), gas ? h("td", {class:"r"}, x.verify_gas ? int(x.verify_gas) : dash()) : null))))
     : h("div", {class:"empty"}, "No proof system recorded: the service has not started with an events file and none is configured."));
 }
 function legCell(l){ return h("td", null, l ? [secs(l.ms), h("span", {class:"small"}, ` · ${kb(l.proof_bytes)}`)] : dash()); }
@@ -354,6 +364,8 @@ function batches(){
 }
 function earlier(){
   const e = D.earlier || {}, sh = e.shadow || {}, sg = e.single || {}, out = [];
+  const tn = (D.timing || {}).note, run = D.run || {};
+  if (tn) out.push(h("li", null, tn.replace(/\s*A live batch cannot meet[^.]*\.\s*$/, "") + (run.last_at ? ` These cover every shape run on the devnet, not only the run of ${day(run.last_at)}.` : " These cover every shape run on the devnet.")));
   for (const n of D.notes || []) out.push(h("li", null, n));
   if (!sg.error && sg.real) out.push(h("li", null, `Before the Airbender proof system: ${int(sg.real)} batches accepted with a ZisK proof beside the reference signer's.`));
   if (!sh.error && sh.total) out.push(h("li", null, `Before any proof: ${int(sh.total)} settled batches re-executed by the guest program in the emulator, ${int(sh.match)} gave the signer's hash, ${int(sh.out_of_scope)} out of scope, ${int(sh.mismatch)} mismatches.`));
