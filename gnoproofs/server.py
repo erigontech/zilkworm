@@ -328,17 +328,37 @@ class Api:
             self._day = c = (time.time(), ranges.series(db, "24h", roles=self.roles())["totals"])
         return c[1]
 
+    def chain_ids(self):
+        return [c["chain_id"] for c in self.cfg.get("settlement_chains", []) if c.get("chain_id") is not None]
+
     def contracts(self, db):
-        """The settlement contract in use and every contract the loop deployed in the last 24 h, with why."""
-        deps = self.ix.deployments(time.time() - 86400)
-        cur = next((d for d in deps if not d.get("retired_at")), None)
-        if cur:
-            cur["ranges"] = db.execute("SELECT count(*) FROM settlement WHERE contract=? AND status='confirmed'",
-                                       (cur["address"],)).fetchone()[0]
+        """The settlement contract in use and every settlement-chain contract the loop deployed in the last 24 h, with why."""
+        deps = indexer.contract_list(db, self.chain_ids(), since=time.time() - 86400)
+        addr = ((self.ix.state.get("deployment") or {}).get("rangeVerifier") or "")
+        addr = addr.lower() if isinstance(addr, str) else ""
+        cur = next((d for d in deps if d["address"] == addr), None) or next((d for d in deps if not d.get("retired_at")), None)
         by = {}
         for d in deps:
             by[d["why"]] = by.get(d["why"], 0) + 1
         return cur, {"count": len(deps), "by_reason": by, "items": deps[:30]}
+
+    def contract_page(self, qs):
+        """Every recorded settlement contract, newest first, paged by deploy time; `local=1` adds local test chains."""
+        lim = max(1, min(500, int(qs.get("limit", 100))))
+        before = float(qs["before"]) if qs.get("before") else None
+        db = self.db()
+        try:
+            ids = None if qs.get("local") == "1" else self.chain_ids()
+            items = indexer.contract_list(db, ids, before=before, limit=lim)
+            total = indexer.contract_list(db, ids)
+            by = {}
+            for d in total:
+                by[d["why"]] = by.get(d["why"], 0) + 1
+            return {"count": len(total), "retired": sum(1 for d in total if d["retired_at"]), "by_reason": by,
+                    "deploy_gas": sum(d["deploy_gas"] or 0 for d in total), "items": items,
+                    "next_before": items[-1]["deployed_at"] if len(items) == lim else None}
+        finally:
+            db.close()
 
     def verify(self):
         """Keys pinned in the tracker config next to what the contract in use holds on chain."""
@@ -522,11 +542,12 @@ class Api:
                 out.append(d)
             dep = self.ix.state.get("deployment") or {}
             cons = []
-            for c in self.ix.settle_contracts():
+            for c in self.ix.settle_contracts(db):
                 st = db.execute("SELECT count(*), max(terminal_number), sum(terminal_check='match'), sum(terminal_check='mismatch'), "
                                 "sum(gas_used) FROM settlement WHERE contract=?", (c["address"],)).fetchone()
                 cons.append({k: c.get(k) for k in ("chain", "chain_id", "address", "from_block", "label", "elf_label", "elf_sha256",
-                                                   "verifier", "anchor", "deployed_tx", "explorer_tx", "explorer_address")} |
+                                                   "verifier", "anchor", "deployed_tx", "explorer_tx", "explorer_address", "retired", "deployed_at",
+                                                   "retired_at")} |
                             {"ranges": st[0], "last_terminal": st[1], "matches": st[2] or 0, "mismatches": st[3] or 0,
                              "chain_head": (self.ix.state.get("chain_heads") or {}).get(c["chain"]),
                              "cursor": json.loads((db.execute("SELECT value FROM cursor WHERE name=?",
@@ -690,6 +711,7 @@ def make_handler(cfg, api):
               (re.compile(r"^/api/provers/([A-Za-z0-9._-]+)$"), lambda m, q: api.prover(m.group(1))),
               (re.compile(r"^/api/aggregates$"), lambda m, q: api.aggregates(q)),
               (re.compile(r"^/api/settlements$"), lambda m, q: api.settlements(q)),
+              (re.compile(r"^/api/contracts$"), lambda m, q: api.contract_page(q)),
               (re.compile(r"^/api/incidents$"), lambda m, q: api.incident_list(q)),
               (re.compile(r"^/api/eez$"), lambda m, q: api.eez(q)),
               (re.compile(r"^/api/method$"), lambda m, q: api.method(q)),

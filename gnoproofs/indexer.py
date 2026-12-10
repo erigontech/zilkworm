@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ranges  # noqa: E402
 
 GRACE_S = 120
+SCAN_MARGIN = 64  # L1 blocks: a retired contract is scanned this far past its retirement; also the settlement recheck depth
 BEHIND_JOIN_S = 300  # a "behind:" warning and the status flag of one lag episode
 # keccak256("RangeVerified(uint64,uint64,bytes32,bytes32,bytes32,bool,bytes32)"), read from a settle receipt
 RANGE_VERIFIED_TOPIC = "0x6820bddede4971a1d7e83db8f6e5e06e47fdfc2b3c414a07b36f42156091e544"
@@ -85,6 +86,10 @@ CREATE TABLE IF NOT EXISTS skipped_span(prover_id TEXT, run TEXT, first_block IN
   PRIMARY KEY(prover_id, first_block));
 CREATE TABLE IF NOT EXISTS replaced_block(number INTEGER, old_hash TEXT, new_hash TEXT, source TEXT, at REAL,
   PRIMARY KEY(number, old_hash));
+CREATE TABLE IF NOT EXISTS contract(chain_id INTEGER, address TEXT, chain TEXT, anchor INTEGER, anchor_hash TEXT, reason TEXT,
+  deploy_tx TEXT, deploy_block INTEGER, deploy_gas INTEGER, deployed_at REAL, retired_at REAL, retired_inferred INTEGER DEFAULT 0,
+  verifier TEXT, threshold INTEGER, legs TEXT, explorer_address TEXT, explorer_tx TEXT, source TEXT, retire_block INTEGER,
+  scan_done INTEGER DEFAULT 0, PRIMARY KEY(chain_id, address));
 CREATE TABLE IF NOT EXISTS span_publics(prover_id TEXT, run TEXT, first_block INTEGER, last_block INTEGER, public_values TEXT,
   PRIMARY KEY(prover_id, run, first_block, last_block));
 """
@@ -92,6 +97,80 @@ CREATE TABLE IF NOT EXISTS span_publics(prover_id TEXT, run TEXT, first_block IN
 
 def ts(s):
     return datetime.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+
+
+DEPLOY_COLS = ("address", "chain_id", "chain", "anchor", "anchor_hash", "reason", "deploy_tx", "deploy_block", "deploy_gas",
+               "deployed_at", "retired_at", "verifier", "threshold", "legs", "explorer_address", "explorer_tx", "source")
+
+
+def deploy_record(d, source):
+    """A deployments.jsonl line or a deployment.json file in one shape; None when it names no contract."""
+    a = d.get("address") or d.get("rangeVerifier")
+    a = a.get("address") if isinstance(a, dict) else a
+    if not isinstance(a, str) or not a.startswith("0x"):
+        return None
+    anc = d.get("anchor")
+    when = lambda k: ts(d[k]) if isinstance(d.get(k), str) else d.get(k)  # noqa: E731
+    return {"address": a.lower(), "chain_id": d.get("chainId", d.get("chain_id")), "chain": d.get("chain") or d.get("settleChain"),
+            "anchor": anc.get("number") if isinstance(anc, dict) else anc, "anchor_hash": anc.get("hash") if isinstance(anc, dict) else None,
+            "reason": d.get("reason"), "deploy_tx": d.get("tx") or d.get("deployTx"), "deploy_block": d.get("deployBlock") or d.get("block"),
+            "deploy_gas": d.get("gas") or d.get("deployGas"), "deployed_at": when("deployedAt"), "retired_at": when("retiredAt"),
+            "verifier": d["verifier"].lower() if isinstance(d.get("verifier"), str) else None, "threshold": d.get("threshold"),
+            "legs": json.dumps(d["legs"]) if isinstance(d.get("legs"), list) else None,
+            "explorer_address": d.get("explorerAddress"), "explorer_tx": d.get("explorerTx"), "source": source}
+
+
+def merge_deployments(recs):
+    """One record per contract: its newest deployment, filled from every line about it, retire lines applied."""
+    by = {}
+    for r in recs:
+        by.setdefault(r["address"], []).append(r)
+    out = []
+    for rs in by.values():
+        deps = [r for r in rs if r["deployed_at"] is not None]
+        top = max((r["deployed_at"] for r in deps), default=None)
+        same = [r for r in deps if r["deployed_at"] >= top - 5] if deps else rs
+        m = {}
+        for r in same + [r for r in rs if r["deployed_at"] is None and (top is None or (r["retired_at"] or 0) >= top - 5)]:
+            for k, v in r.items():
+                if m.get(k) is None and v is not None:
+                    m[k] = v
+        if m.get("source") and len({r["source"] for r in same}) > 1:
+            m["source"] = "deployments.jsonl and files"
+        out.append({k: m.get(k) for k in DEPLOY_COLS})
+    return out
+
+
+def why_of(reason):
+    r = (reason or "").lower()
+    return ("continuity" if "continuity" in r else "reorg" if "reorg" in r else "failed range" if "failed" in r
+            else "lag jump" if "lag" in r else "start or restart" if r in ("", "start", "restart") or "start" in r else "other")
+
+
+def contract_list(db, chain_ids=None, since=None, before=None, limit=None):
+    """Recorded settlement contracts, newest first, each with the ranges the tracker read from it."""
+    q, args = "SELECT * FROM contract WHERE deployed_at IS NOT NULL", []
+    if chain_ids is not None:
+        q += " AND chain_id IN (%s)" % ",".join("?" * len(chain_ids)) if chain_ids else " AND 0"
+        args += list(chain_ids)
+    if since is not None:
+        q, args = q + " AND deployed_at>=?", args + [since]
+    if before is not None:
+        q, args = q + " AND deployed_at<?", args + [before]
+    q += " ORDER BY deployed_at DESC" + (" LIMIT %d" % int(limit) if limit else "")
+    out = []
+    for r in db.execute(q, args).fetchall():
+        st = db.execute("""SELECT count(*), min(anchor_number) + 1, max(terminal_number), sum(gas_used) FROM settlement
+            WHERE contract=? AND chain_id=? AND status='confirmed'""", (r["address"], r["chain_id"])).fetchone()
+        cur = db.execute("SELECT value FROM cursor WHERE name=?", ("chain:%s:%s" % (r["chain_id"], r["address"]),)).fetchone()
+        out.append({"address": r["address"], "chain": r["chain"], "chain_id": r["chain_id"], "deployed_at": r["deployed_at"],
+                    "retired_at": r["retired_at"], "retired_inferred": bool(r["retired_inferred"]), "anchor": r["anchor"],
+                    "reason": r["reason"] or "start", "why": why_of(r["reason"]), "deploy_gas": r["deploy_gas"], "deploy_tx": r["deploy_tx"],
+                    "deploy_block": r["deploy_block"], "url": r["explorer_address"], "tx_url": r["explorer_tx"], "threshold": r["threshold"],
+                    "legs": json.loads(r["legs"]) if r["legs"] else None, "verifier": r["verifier"], "source": r["source"],
+                    "ranges": st[0], "first_block": st[1], "last_block": st[2], "settle_gas": st[3],
+                    "scan": {"done": bool(r["scan_done"]), "cursor": json.loads(cur[0]) if cur else None, "retire_block": r["retire_block"]}})
+    return out
 
 
 def hexint(v):
@@ -825,8 +904,56 @@ class Indexer:
                 "confirmed" if rc and hexint(rc["status"]) == 1 else "failed"))
         self.cur_set(db, name, latest)
 
+    # every contract the loop deployed: deployments.jsonl, else live/old/*.json and deployment.json
+    def read_deployments(self, db, now, every_s=30):
+        live = (self.settle_src or {}).get("live_dir")
+        if not live or now - self.state.get("deploy_read_at", 0) < every_s:
+            return
+        self.state["deploy_read_at"] = now
+        recs = []
+        try:
+            with open(os.path.join(live, "deployments.jsonl")) as f:
+                for line in f:
+                    try:
+                        r = deploy_record(json.loads(line), "deployments.jsonl")
+                    except (ValueError, AttributeError):
+                        continue
+                    if r:
+                        recs.append(r)
+        except OSError:
+            pass
+        paths = [os.path.join(live, "deployment.json")]
+        try:
+            paths += [os.path.join(live, "old", f) for f in os.listdir(os.path.join(live, "old")) if f.endswith(".json")]
+        except OSError:
+            pass
+        for p in paths:
+            try:
+                r = deploy_record(json.load(open(p)), "deployment files")
+            except (OSError, ValueError, AttributeError):
+                continue
+            if r:
+                recs.append(r)
+        cols = [c for c in DEPLOY_COLS]
+        for m in merge_deployments(recs):
+            if m["chain_id"] is None:
+                continue
+            db.execute(f"""INSERT INTO contract({",".join(cols)},retired_inferred) VALUES({",".join("?" * len(cols))},0)
+                ON CONFLICT(chain_id,address) DO UPDATE SET {",".join(f"{c}=coalesce(excluded.{c},{c})" for c in cols if c != "retired_at")},
+                retired_at=excluded.retired_at, retired_inferred=0,
+                scan_done=CASE WHEN excluded.deployed_at IS NOT deployed_at THEN 0 ELSE scan_done END,
+                retire_block=CASE WHEN excluded.deployed_at IS NOT deployed_at THEN NULL ELSE retire_block END""",
+                       [m[c] for c in cols])
+        # a replaced contract without retiredAt retired when the next one on its chain was deployed
+        for (cid,) in db.execute("SELECT DISTINCT chain_id FROM contract").fetchall():
+            rows = db.execute("""SELECT address, retired_at, deploy_block, deployed_at FROM contract WHERE chain_id=? AND deployed_at IS NOT NULL
+                ORDER BY deployed_at""", (cid,)).fetchall()
+            for a, b in zip(rows, rows[1:]):
+                db.execute("""UPDATE contract SET retired_at=coalesce(retired_at, ?), retired_inferred=(retired_at IS NULL),
+                    retire_block=coalesce(retire_block, ?) WHERE chain_id=? AND address=?""", (b["deployed_at"], b["deploy_block"], cid, a["address"]))
+
     # RangeVerified logs on public chains, cursor per contract
-    def settle_contracts(self):
+    def settle_contracts(self, db):
         out = []
         for ch in self.cfg.get("settlement_chains", []):
             for c in ch.get("contracts", []):
@@ -839,71 +966,42 @@ class Indexer:
                                 explorer_address=ch.get("explorer_address"), address=c["address"].lower(),
                                 verifier=(dep.get("ziskVerifier") or {}).get("address") or c.get("verifier"),
                                 elf_sha256=dep.get("guestElfSha256") or c.get("elf_sha256"),
-                                anchor=dep.get("anchor") or c.get("anchor"), deployed_tx=(dep.get("rangeVerifier") or {}).get("txHash")))
-        return out + self.loop_contracts({c["address"] for c in out})
+                                anchor=dep.get("anchor") or c.get("anchor"), deployed_tx=(dep.get("rangeVerifier") or {}).get("txHash"),
+                                retired=False, static=True))
+        return out + self.loop_contracts(db, {c["address"] for c in out})
 
-    def loop_contracts(self, known, keep_s=7200):
-        """Current and recently retired public-chain Multi contracts."""
-        live = (self.settle_src or {}).get("live_dir")
+    def loop_contracts(self, db, known):
+        """Recorded public-chain contracts whose logs are not all read yet."""
         chains = {ch["chain_id"]: ch for ch in self.cfg.get("settlement_chains", [])}
-        if not live or not chains:
+        if not chains or db is None:
             return []
-        paths = [os.path.join(live, "deployment.json")]
-        try:
-            paths += sorted(os.path.join(live, "old", f) for f in os.listdir(os.path.join(live, "old")) if f.endswith(".json"))
-        except OSError:
-            pass
-        out, now = [], time.time()
-        for p in paths:
-            try:
-                d = json.load(open(p))
-            except (OSError, ValueError):
+        out = []
+        for r in db.execute(f"""SELECT * FROM contract WHERE scan_done=0 AND chain_id IN ({",".join("?" * len(chains))})
+                ORDER BY deployed_at DESC""", list(chains)).fetchall():
+            if r["address"] in known:
                 continue
-            ch = chains.get(d.get("chainId"))
-            addr = d.get("rangeVerifier")
-            if not ch or not isinstance(addr, str) or not d.get("deployTx") or addr.lower() in known:
-                continue
-            retired = ts(d["retiredAt"].replace("Z", ".000Z")) if d.get("retiredAt") else None
-            if retired and now - retired > keep_s:
-                continue
-            known.add(addr.lower())
+            ch = chains[r["chain_id"]]
             out.append(dict(chain=ch["name"], chain_id=ch["chain_id"], rpc=ch["rpc"], explorer_tx=ch.get("explorer_tx"),
-                            explorer_address=ch.get("explorer_address"), address=addr.lower(),
-                            from_block=int(d.get("deployBlock") or 0), label="2 of 2 Multi (%s)" % (d.get("reason") or "loop"),
-                            verifier=d.get("verifier"), anchor=d.get("anchor"), deployed_tx=d.get("deployTx"),
-                            retired=retired is not None, deployed_at=d.get("deployedAt")))
+                            explorer_address=ch.get("explorer_address"), address=r["address"], from_block=r["deploy_block"],
+                            label="2 of 2 Multi (%s)" % (r["reason"] or "loop"), verifier=r["verifier"],
+                            anchor={"number": r["anchor"], "hash": r["anchor_hash"]}, deployed_tx=r["deploy_tx"],
+                            retired=r["retired_at"] is not None, deployed_at=r["deployed_at"], retired_at=r["retired_at"],
+                            retire_block=r["retire_block"]))
         return out
 
-    def deployments(self, since):
-        """Settlement contracts the loop deployed since `since`, newest first, each with the reason in one word."""
-        live = (self.settle_src or {}).get("live_dir")
-        if not live:
-            return []
-        paths = [os.path.join(live, "deployment.json")]
-        try:
-            paths += [os.path.join(live, "old", f) for f in os.listdir(os.path.join(live, "old")) if f.endswith(".json")]
-        except OSError:
-            pass
-        out = []
-        for p in paths:
-            try:
-                d = json.load(open(p))
-            except (OSError, ValueError):
-                continue
-            at = ts(d["deployedAt"]) if d.get("deployedAt") else None
-            if not isinstance(d.get("rangeVerifier"), str) or at is None or at < since:
-                continue
-            r = (d.get("reason") or "").lower()
-            why = ("continuity" if "continuity" in r else "reorg" if "reorg" in r else "failed range" if "failed" in r
-                   else "lag jump" if "lag" in r else "start or restart" if r in ("", "start", "restart") or "start" in r else "other")
-            anchor = d.get("anchor") or {}
-            out.append({"address": d["rangeVerifier"].lower(), "chain_id": d.get("chainId"), "deployed_at": at,
-                        "retired_at": ts(d["retiredAt"]) if d.get("retiredAt") else None, "anchor": anchor.get("number"),
-                        "reason": d.get("reason") or "start", "why": why, "deploy_gas": d.get("deployGas"),
-                        "url": d.get("explorerAddress"), "tx_url": d.get("explorerTx"), "threshold": d.get("threshold"),
-                        "legs": d.get("legs")})
-        out.sort(key=lambda d: d["deployed_at"], reverse=True)
-        return out
+    def scan_finished(self, db, c, last, head, now):
+        """A retired contract is scanned until SCAN_MARGIN blocks past its retirement and no posted range waits on a later block."""
+        rb = c.get("retire_block")
+        if rb is None:
+            rb = head
+            db.execute("UPDATE contract SET retire_block=? WHERE chain_id=? AND address=?", (rb, c["chain_id"], c["address"]))
+        if last < rb + self.cfg.get("settle_recheck_depth", SCAN_MARGIN):
+            return
+        waiting = db.execute("""SELECT 1 FROM aggregate a WHERE settle_contract=? AND tx_hash IS NOT NULL AND settle_block>?
+            AND NOT EXISTS (SELECT 1 FROM settlement s WHERE s.tx_hash=lower(a.tx_hash))""", (c["address"], last)).fetchone()
+        if waiting and now - (c.get("retired_at") or now) < self.cfg.get("retired_scan_s", 7200):
+            return
+        db.execute("UPDATE contract SET scan_done=1 WHERE chain_id=? AND address=?", (c["chain_id"], c["address"]))
 
     # what the contract in use holds on chain: legs, threshold, poster
     def read_onchain(self, db):
@@ -944,11 +1042,19 @@ class Indexer:
         if time.time() - self.state.get("settle_polled", 0) < self.cfg.get("settle_poll_s", 60):
             return
         self.state["settle_polled"] = time.time()
-        for c in self.settle_contracts():
+        heads = {}
+        for c in self.settle_contracts(db):
             name, url = "chain:%s:%s" % (c["chain_id"], c["address"]), c["rpc"]
-            latest = hexint(rpc(url, "eth_blockNumber", []))
-            self.state.setdefault("chain_heads", {})[c["chain"]] = latest
-            latest -= 2  # load-balanced RPC nodes lag the head
+            if c["chain_id"] not in heads:
+                heads[c["chain_id"]] = hexint(rpc(url, "eth_blockNumber", []))
+                self.state.setdefault("chain_heads", {})[c["chain"]] = heads[c["chain_id"]]
+            latest = heads[c["chain_id"]] - 2  # load-balanced RPC nodes lag the head
+            if c.get("from_block") is None:
+                rc = rpc(url, "eth_getTransactionReceipt", [c["deployed_tx"]]) if c.get("deployed_tx") else None
+                if not rc:
+                    continue
+                c["from_block"] = hexint(rc["blockNumber"])
+                db.execute("UPDATE contract SET deploy_block=? WHERE chain_id=? AND address=?", (c["from_block"], c["chain_id"], c["address"]))
             last = self.cur_get(db, name, c["from_block"] - 1)
             step = 20000
             while last < latest:
@@ -972,6 +1078,9 @@ class Indexer:
                         c["explorer_tx"].replace("<hash>", tx) if c.get("explorer_tx") else None, lg.get("blockHash"), tx))
                 last = to
                 self.cur_set(db, name, last)
+                db.commit()
+            if c.get("retired"):
+                self.scan_finished(db, c, last, latest, time.time())
                 db.commit()
 
     def retired(self):
@@ -1245,7 +1354,7 @@ class Indexer:
             steps += [("events:" + s["prover"], lambda s=s: self.read_events(db, s)),
                       ("driver:" + s["prover"], lambda s=s: self.read_driver(db, s)),
                       ("store:" + s["prover"], lambda s=s: self.scan_store(db, s))]
-        steps += [("blocks", lambda: self.fetch_blocks(db, t0)), ("anvil", lambda: self.read_anvil(db)),
+        steps += [("deployments", lambda: self.read_deployments(db, t0)), ("blocks", lambda: self.fetch_blocks(db, t0)), ("anvil", lambda: self.read_anvil(db)),
                   ("sepolia", lambda: self.read_settle_chains(db)), ("unconfirmed", lambda: self.unconfirmed(db, t0)),
                   ("relink", lambda: self.relink(db, t0)), ("onchain", lambda: self.read_onchain(db)), ("segments", lambda: self.segments(db)),
                   ("check", lambda: self.check(db, t0)),

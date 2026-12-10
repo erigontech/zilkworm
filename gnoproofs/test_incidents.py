@@ -26,6 +26,15 @@ def mkdb():
     return db
 
 
+def mkdb_chains():
+    db = mkdb()
+    for c in ("chain TEXT", "chain_id INTEGER", "explorer_url TEXT", "block_hash TEXT", "block_number_l1 INTEGER"):
+        db.execute("ALTER TABLE settlement ADD COLUMN " + c)
+    for c in ("settle_block INTEGER", "settle_contract TEXT", "settle_note TEXT"):
+        db.execute("ALTER TABLE aggregate ADD COLUMN " + c)
+    return db
+
+
 def block(db, n, h, parent, fetched=1.0):
     db.execute("INSERT INTO block VALUES(?,?,?,?,?,?,?,?)", (n, h, parent, H("0"), 0, 0, 0, fetched))
 
@@ -263,7 +272,9 @@ class Contracts(unittest.TestCase):
                            reason="proven lag 31 blocks exceeds 30"), open(os.path.join(td, "old", "a.json"), "w"))
             ix = Fake()
             ix.settle_src = {"live_dir": td}
-            got = ix.deployments(0)
+            db = mkdb_chains()
+            ix.read_deployments(db, NOW)
+            got = indexer.contract_list(db)
             self.assertEqual([(d["address"], d["why"], d["anchor"], d["retired_at"] is None) for d in got],
                              [("0xc", "continuity", 20, True), ("0xb", "lag jump", 20, False)])
             ix.state["deployment"] = dep
@@ -277,6 +288,68 @@ class Contracts(unittest.TestCase):
                 ix.read_onchain(None)
             on = ix.state["onchain"]
             self.assertEqual((on["threshold"], on["chain_id"], on["legs"][0]["programVK"], on["match"]), (2, 100, "0x" + "1" * 64, True))
+
+    def test_jsonl_files_merge_and_replaced_contracts_count_as_retired(self):
+        import json
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "old"))
+            a, b, c, l = ("0x" + x * 40 for x in "abcd")
+            json.dump({"rangeVerifier": c, "chainId": 11155111, "deployedAt": "2026-12-09T12:00:00Z", "deployTx": "0x1", "deployBlock": 300},
+                      open(os.path.join(td, "deployment.json"), "w"))
+            json.dump({"rangeVerifier": a, "chainId": 11155111, "deployedAt": "2026-12-09T10:00:00Z", "deployBlock": 100, "reason": "restart"},
+                      open(os.path.join(td, "old", "1.json"), "w"))
+            json.dump({"rangeVerifier": l, "chainId": 31337, "deployedAt": "2026-12-09T11:30:00Z"}, open(os.path.join(td, "old", "2.json"), "w"))
+            with open(os.path.join(td, "deployments.jsonl"), "w") as f:
+                for x in ({"address": b, "chain": "sepolia", "chainId": 11155111, "anchor": 50, "reason": "lag jump", "tx": "0x2", "gas": 6397980,
+                           "deployedAt": "2026-12-09T11:00:00Z"}, {"address": b, "retiredAt": "2026-12-09T12:00:00Z"},
+                          {"address": c, "chainId": 11155111, "reason": "failed range", "gas": 7, "deployedAt": "2026-12-09T12:00:00Z"}):
+                    f.write(json.dumps(x) + "\n")
+                f.write("not json\n")
+            ix, db = Fake(), mkdb_chains()
+            ix.settle_src = {"live_dir": td}
+            ix.read_deployments(db, NOW)
+            rows = {d["address"]: d for d in indexer.contract_list(db, [11155111])}
+            self.assertEqual([d["address"] for d in indexer.contract_list(db, [11155111])], [c, b, a])
+            self.assertEqual((rows[a]["retired_at"], rows[a]["retired_inferred"], rows[a]["scan"]["retire_block"]),
+                             (indexer.ts("2026-12-09T11:00:00Z"), True, None))
+            self.assertEqual((rows[b]["retired_inferred"], rows[b]["scan"]["retire_block"], rows[b]["deploy_gas"], rows[b]["anchor"]), (False, 300, 6397980, 50))
+            self.assertEqual((rows[c]["retired_at"], rows[c]["reason"], rows[c]["deploy_gas"], rows[c]["deploy_block"], rows[c]["source"]),
+                             (None, "failed range", 7, 300, "deployments.jsonl and files"))
+            self.assertEqual(len(indexer.contract_list(db)), 4)
+
+    def test_retired_contract_scanned_past_retirement_then_rebuilt_from_record(self):
+        import json
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            old, cur = "0x" + "aa" * 20, "0x" + "bb" * 20
+            with open(os.path.join(td, "deployments.jsonl"), "w") as f:
+                f.write(json.dumps({"address": old, "chainId": 11155111, "tx": "0x01", "deployedAt": "2026-12-09T10:00:00Z", "deployBlock": 100}) + "\n")
+                f.write(json.dumps({"address": cur, "chainId": 11155111, "tx": "0x02", "deployedAt": "2026-12-09T11:00:00Z", "deployBlock": 200}) + "\n")
+            log = {"topics": [indexer.RANGE_VERIFIED_MULTI_TOPIC, "0x%064x" % 9, "0x%064x" % 19], "blockNumber": hex(150), "logIndex": "0x0",
+                   "blockTimestamp": "0x10", "blockHash": H("e"), "transactionHash": H("1"),
+                   "data": "0x" + "11" * 32 + "22" * 32 + "33" * 32 + "%064x" % 3 + "%064x" % 0}
+            head = {"n": 230}
+
+            def rpc(url, method, params, timeout=10):
+                if method == "eth_getLogs":
+                    q = params[0]
+                    return [log] if q["address"] == old and int(q["fromBlock"], 16) <= 150 <= int(q["toBlock"], 16) else []
+                return {"eth_blockNumber": hex(head["n"]), "eth_getTransactionReceipt": {"gasUsed": "0x1", "status": "0x1", "blockNumber": "0x64"}}[method]
+            for rebuild in (False, True):
+                ix, db = Fake(), mkdb_chains()
+                ix.settle_src = {"live_dir": td}
+                ix.cfg = {"settlement_chains": [{"name": "Sepolia", "chain_id": 11155111, "rpc": "https://x", "contracts": []}]}
+                ix.read_deployments(db, NOW)
+                head["n"] = 230
+                with mock.patch.object(indexer, "rpc", rpc):
+                    ix.read_settle_chains(db)
+                    done = lambda: db.execute("SELECT scan_done FROM contract WHERE address=?", (old,)).fetchone()[0]
+                    self.assertEqual((done(), [c["address"] for c in ix.settle_contracts(db)]), (0, [cur, old]))
+                    head["n"], ix.state["settle_polled"] = 300, 0
+                    ix.read_settle_chains(db)
+                self.assertEqual((done(), [c["address"] for c in ix.settle_contracts(db)]), (1, [cur]))
+                got = indexer.contract_list(db, [11155111])
+                self.assertEqual([(d["address"], d["ranges"], d["first_block"], d["last_block"]) for d in got], [(cur, 0, None, None), (old, 1, 10, 19)])
 
 
 class Resolve(unittest.TestCase):
@@ -509,10 +582,10 @@ class PublicLoopSettlement(unittest.TestCase):
         def rec(a, b, reason, **kw):
             return dict(chainId=11155111, rangeVerifier=a, deployTx="0x" + b * 32, deployBlock=100, reason=reason,
                         anchor={"number": 5}, **kw)
-        json.dump(rec("0x" + "aa" * 20, "a1", "jump"), open(os.path.join(live, "deployment.json"), "w"))
-        json.dump(rec("0x" + "bb" * 20, "b1", "start", retiredAt="2026-12-08T10:00:00Z"),
+        json.dump(rec("0x" + "aa" * 20, "a1", "jump", deployedAt="2026-12-08T10:00:00Z"), open(os.path.join(live, "deployment.json"), "w"))
+        json.dump(rec("0x" + "bb" * 20, "b1", "start", deployedAt="2026-12-08T09:00:00Z", retiredAt="2026-12-08T10:00:00Z"),
                   open(os.path.join(live, "old", "deployment.1.json"), "w"))
-        json.dump(rec("0x" + "cc" * 20, "c1", "start", retiredAt="2020-01-01T00:00:00Z"),
+        json.dump(rec("0x" + "cc" * 20, "c1", "start", deployedAt="2019-12-31T00:00:00Z", retiredAt="2020-01-01T00:00:00Z"),
                   open(os.path.join(live, "old", "deployment.0.json"), "w"))
         json.dump(dict(chainId=31337, rangeVerifier="0x" + "dd" * 20, anchor={"number": 1}),
                   open(os.path.join(live, "old", "deployment.2.json"), "w"))
@@ -521,10 +594,11 @@ class PublicLoopSettlement(unittest.TestCase):
         self.ix.cfg = {"settlement_chains": [{"name": "Sepolia", "chain_id": 11155111, "rpc": "https://x",
                                               "explorer_tx": "https://e/tx/<hash>", "contracts": []}]}
 
-    def test_current_and_recently_retired_contracts_are_scanned(self):
-        import unittest.mock
-        with unittest.mock.patch.object(indexer.time, "time", return_value=indexer.ts("2026-12-08T11:00:00Z")):
-            cs = self.ix.settle_contracts()
+    def test_current_and_unfinished_retired_contracts_are_scanned(self):
+        db = mkdb_chains()
+        self.ix.read_deployments(db, NOW)
+        db.execute("UPDATE contract SET scan_done=1 WHERE address=?", ("0x" + "cc" * 20,))
+        cs = self.ix.settle_contracts(db)
         self.assertEqual([(c["address"][:4], c["label"], c["retired"]) for c in cs],
                          [("0xaa", "2 of 2 Multi (jump)", False), ("0xbb", "2 of 2 Multi (start)", True)])
         self.assertEqual((cs[0]["from_block"], cs[0]["deployed_tx"], cs[0]["chain"]), (100, "0x" + "a1" * 32, "Sepolia"))

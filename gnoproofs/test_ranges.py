@@ -332,19 +332,19 @@ class Api(unittest.TestCase):
                      "publicSettle": {"chain": "sepolia", "state": "idle", "posted": 2, "nonce": 7, "balanceWei": 1}}}
             chain_id, block_source = 100, "beacon"
 
-            def deployments(self, since):
-                return [{"address": "0xc", "deployed_at": NOW - 600, "retired_at": None, "why": "continuity", "anchor": 90},
-                        {"address": "0xb", "deployed_at": NOW - 9000, "retired_at": NOW - 600, "why": "lag jump", "anchor": 50}]
         with tempfile.TemporaryDirectory() as td:
             path = os.path.join(td, "t.sqlite")
             src = today()
+            for a, cid, at, ret, why in (("0xc", SEPOLIA, NOW - 600, None, "continuity: x"), ("0xb", SEPOLIA, NOW - 9000, NOW - 600, "proven lag 31"),
+                                         ("0xd", 31337, NOW - 300, None, None), ("0xa", SEPOLIA, NOW - 1e7, NOW - 9000, "restart")):
+                src.execute("INSERT INTO contract(chain_id,address,anchor,reason,deployed_at,retired_at) VALUES(?,?,90,?,?,?)", (cid, a, why, at, ret))
             src.commit()
             dst = sqlite3.connect(path)
             src.backup(dst)
             dst.close()
             Ix.state["loop_status"]["hardware"] = {"hostname": "h1", "cpuModel": "CPU", "cpuCores": 128, "memGiB": 246.9, "local": {"hostname": "h2"},
                                                    "gpus": [{"model": "GPU", "memMiB": 48935}, {"model": "GPU", "memMiB": 48935}]}
-            api = server.Api({"db": path, "settlement_chains": [{"name": "Sepolia", "explorer_tx": "https://e/tx/<hash>"}], "proof_systems": [{"name": "ZisK", "rows": [["a", "b"]]}],
+            api = server.Api({"db": path, "settlement_chains": [{"name": "Sepolia", "chain_id": SEPOLIA, "explorer_tx": "https://e/tx/<hash>"}], "proof_systems": [{"name": "ZisK", "rows": [["a", "b"]]}],
                               "gas_price_gwei": 2, "eth_usd": 3000}, Ix())
             d = api.ranges({"window": "1h"})
             self.assertEqual((d["proof_systems"], d["hardware"]["gpu_count"], d["hardware"]["cpu_cores"], "h1" in json.dumps(d), (d["cost"]["gas_price_gwei"], d["cost"]["eth_usd"])),
@@ -353,6 +353,11 @@ class Api(unittest.TestCase):
             self.assertEqual((d["contract"]["address"], d["contract"]["ranges"], d["contracts_24h"]["count"], d["contracts_24h"]["by_reason"]),
                              ("0xc", 2, 2, {"continuity": 1, "lag jump": 1}))
             self.assertEqual(set(d["incidents"]) >= {"failed_ranges", "jumps", "skipped_blocks"}, True)
+            cs = api.contract_page({"limit": "2"})
+            self.assertEqual(([c["address"] for c in cs["items"]], cs["count"], cs["retired"], cs["items"][0]["ranges"], cs["next_before"]),
+                             (["0xc", "0xb"], 3, 2, 2, NOW - 9000))
+            self.assertEqual([c["address"] for c in api.contract_page({"before": str(cs["next_before"])})["items"]], ["0xa"])
+            self.assertEqual(api.contract_page({"local": "1"})["count"], 4)
             Ix.state["loop_status"]["settledTerminal"] = 120  # the loop's word never moves settled through
             self.assertEqual(api.ranges({})["settled_through"], 110)
             self.assertEqual((d["loop"]["posting"], d["series"]["window"], d["incidents"]["failures"]), ({"chain": "sepolia", "chainId": None, "contract": None,
