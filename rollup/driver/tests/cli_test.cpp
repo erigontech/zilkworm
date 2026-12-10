@@ -42,16 +42,29 @@ struct Run {
 fs::path samples() {
     const char* env = std::getenv("ROLLUP_SAMPLES_DIR");
     const std::string dir = env != nullptr && *env != '\0' ? env : ROLLUP_SAMPLES_DIR;
-    INFO("set -DZILK_ROLLUP_SAMPLES_DIR=<L4/samples> at configure time, or env ROLLUP_SAMPLES_DIR");
-    REQUIRE_FALSE(dir.empty());
+    if (dir.empty() || !fs::is_directory(dir)) SKIP("Chiado samples absent: set -DZILK_ROLLUP_SAMPLES_DIR=<dir> or env ROLLUP_SAMPLES_DIR (not in the repo)");
     return dir;
 }
 
-fs::path fresh(const std::string& name) {
+fs::path witness_generator() {
+    const char* env = std::getenv("ROLLUP_WITNESS_GENERATOR");
+    const std::string g = env != nullptr && *env != '\0' ? env : ROLLUP_WITNESS_GENERATOR;
+    if (g.empty() || !fs::is_regular_file(g))
+        SKIP("circom witness generator not built: run rollup/circuits/test/run_vectors.sh, then set ROLLUP_WITNESS_GENERATOR");
+    return g;
+}
+
+fs::path fresh_dir(const std::string& name) {
     const fs::path d = fs::path(ROLLUP_DRIVER_TMP) / name;
     fs::remove_all(d);
     fs::create_directories(d);
     return d;
+}
+
+fs::path fresh(const std::string& name) {
+    (void)samples();
+    (void)witness_generator();
+    return fresh_dir(name);
 }
 
 fs::path script(const fs::path& dir, const std::string& name, const std::string& body) {
@@ -65,7 +78,7 @@ std::vector<std::string> base_args(const fs::path& store, uint64_t from, uint64_
                                    bool fake = true) {
     std::vector<std::string> a = {"--chain", "chiado", "--from", std::to_string(from), "--to", std::to_string(to), "--backend",
                                   "mock", "--store", store.string(), "--witness-dir", samples().string(), "--guest-cmd", guest,
-                                  "--test-keys", "--witness-generator", ROLLUP_WITNESS_GENERATOR};
+                                  "--test-keys", "--witness-generator", witness_generator().string()};
     if (fake) a.push_back("--allow-fake-guest");
     return a;
 }
@@ -173,7 +186,7 @@ DriverOptions slice_opts(const fs::path& store, uint64_t from, uint64_t to) {
     o.from = from;
     o.to = to;
     o.store = store;
-    o.keys.witness_generator = ROLLUP_WITNESS_GENERATOR;
+    o.keys.witness_generator = witness_generator();
     o.keys.program_vk = *bytes32_from_hex("0xe750ad0a415e87749048607583b2d8826082e8517d98eacf97e27a499873dfe4");
     o.keys.root_c = *bytes32_from_hex("0xedf3a1f810d95764e99c0db7affc52918f3bbc7444f222891d1675897a63cb2d");
     o.keys.recurser_vk = *bytes32_from_hex("0x83ed6067e3c172f3ab69524144b7f0f5f43192e2b471545120a01182a1864c31");
@@ -1529,7 +1542,7 @@ TEST_CASE("--chain accepts only chiado and gnosis", "[driver][cli][chain]") {
 }
 
 TEST_CASE("stage-report reads the live loop's settle event after the run", "[driver][cli][stage]") {
-    const fs::path store = fresh("stage_report_settle");
+    const fs::path store = fresh_dir("stage_report_settle");
     std::ofstream(store / "events.jsonl")
         << R"({"event":"job","kind":"settle","result":"done","from":5,"to":6,"submitMs":7000,"confirmMs":8000})" "\n"
         << R"({"event":"job","kind":"run","result":"done","from":5,"to":6,"durationMs":1000})" "\n"

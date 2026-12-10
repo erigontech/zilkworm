@@ -34,8 +34,8 @@ fs::path samples_dir() {
     const char* e = std::getenv("ROLLUP_SAMPLES_DIR");
     fs::path p = (e && *e) ? e : ROLLUP_GUEST_SAMPLES;
     if (p.empty() || !fs::is_directory(p))
-        FAIL("Set -DZILK_ROLLUP_SAMPLES_DIR=<dir> or env ROLLUP_SAMPLES_DIR to a directory of Chiado samples "
-             "<n>/{block,witness}.json (see temp/runtime/gnosis/L4/samples)");
+        SKIP("Chiado samples absent: set -DZILK_ROLLUP_SAMPLES_DIR=<dir> or env ROLLUP_SAMPLES_DIR "
+             "(<n>/{block,witness}.json)");
     return p;
 }
 

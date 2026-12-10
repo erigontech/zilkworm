@@ -35,9 +35,16 @@ constexpr uint64_t kN = 24294601;  // samples hold 24294600..24295852
 fs::path samples() {
     const char* env = std::getenv("ROLLUP_SAMPLES_DIR");
     const std::string dir = env != nullptr && *env != '\0' ? env : ROLLUP_SAMPLES_DIR;
-    INFO("set -DZILK_ROLLUP_SAMPLES_DIR=<L4/samples> at configure time, or env ROLLUP_SAMPLES_DIR");
-    REQUIRE_FALSE(dir.empty());
+    if (dir.empty() || !fs::is_directory(dir)) SKIP("Chiado samples absent: set -DZILK_ROLLUP_SAMPLES_DIR=<dir> or env ROLLUP_SAMPLES_DIR (not in the repo)");
     return dir;
+}
+
+fs::path witness_generator() {
+    const char* env = std::getenv("ROLLUP_WITNESS_GENERATOR");
+    const std::string g = env != nullptr && *env != '\0' ? env : ROLLUP_WITNESS_GENERATOR;
+    if (g.empty() || !fs::is_regular_file(g))
+        SKIP("circom witness generator not built: run rollup/circuits/test/run_vectors.sh, then set ROLLUP_WITNESS_GENERATOR");
+    return g;
 }
 
 BlockWitness sample(uint64_t n) {
@@ -294,12 +301,14 @@ Run cli(const std::vector<std::string>& args) {
 
 std::vector<std::string> args(const fs::path& store, const fs::path& guest, uint64_t a, uint64_t b, std::vector<std::string> source) {
     std::vector<std::string> v = {"--chain", "chiado", "--from", std::to_string(a), "--to", std::to_string(b), "--backend", "mock", "--store",
-                                  store.string(), "--guest-cmd", guest.string(), "--test-keys", "--witness-generator", ROLLUP_WITNESS_GENERATOR};
+                                  store.string(), "--guest-cmd", guest.string(), "--test-keys", "--witness-generator", witness_generator().string()};
     v.insert(v.end(), source.begin(), source.end());
     return v;
 }
 
 fs::path fresh(const std::string& name) {
+    (void)samples();
+    (void)witness_generator();
     const fs::path d = fs::path(ROLLUP_DRIVER_TMP) / name;
     fs::remove_all(d);
     fs::create_directories(d);

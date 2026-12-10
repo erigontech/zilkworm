@@ -64,7 +64,13 @@ fs::path samples() {
     return env != nullptr && *env != '\0' ? env : ROLLUP_SAMPLES_DIR;
 }
 
+void require_samples() {
+    if (!fs::is_directory(samples()))
+        SKIP("Chiado samples absent: set -DZILK_ROLLUP_SAMPLES_DIR=<dir> or env ROLLUP_SAMPLES_DIR (not in the repo)");
+}
+
 fs::path fresh(const std::string& name) {
+    require_samples();
     const fs::path d = fs::path(ROLLUP_SERVICE_TMP) / name;
     fs::remove_all(d);
     fs::create_directories(d);
