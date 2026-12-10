@@ -17,7 +17,7 @@ class EezLabels(unittest.TestCase):
         p = read("eez_view.html")
         self.assertIn('<div class="lede">Accepted through, Gnosis block</div>', p)
         self.assertIn('names:{"Settled through":"Accepted through", "Head, proved through":"Proved through",', p)
-        self.assertIn("const nm = x => (o.names && o.names[x]) || x;", read("ui.js"))
+        self.assertIn("nm0 = x => (o.names && o.names[x]) || x", read("ui.js"))
 
     def test_table_quiet_line_and_range_links_say_gnosis_ranges(self):
         p = read("eez_view.html")

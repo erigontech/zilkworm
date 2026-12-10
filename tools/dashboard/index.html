@@ -10,16 +10,16 @@
 .figs.ov{grid-template-columns:repeat(7,minmax(0,1fr))}
 .fig.bt{grid-column:span 2}
 .bt4{display:grid;grid-template-columns:repeat(4,minmax(0,max-content));gap:0 22px;margin-top:8px}
-.bt4 .cap{font-size:11px}
+.bt4 .cap{font-size:12px}
 .bt4 .v{margin-top:2px;font-size:clamp(20px,1.75vw,28px);overflow:visible}
 @media (max-width:1180px){ .figs.ov .fig{border-left:1px solid var(--rule);padding-left:16px;border-top:0} .figs.ov{grid-template-columns:repeat(3,minmax(0,1fr))} .figs.ov .fig:nth-child(3n+1){border-left:0;padding-left:0} .figs.ov .fig.bt{grid-column:span 1} .figs.ov .fig:nth-child(n+4){border-top:1px solid var(--rule)} }
 @media (max-width:759px){ .figs.ov{grid-template-columns:repeat(2,minmax(0,1fr))} .figs.ov .fig{border-left:1px solid var(--rule)!important;padding-left:14px!important;border-top:1px solid var(--rule)!important} .figs.ov .fig:nth-child(odd){border-left:0!important;padding-left:0!important} .figs.ov .fig:nth-child(-n+2){border-top:0!important} .figs.ov .fig.bt{grid-column:1/-1;border-left:0!important;padding-left:0!important} .figs.ov .fig.bt~.fig:nth-child(odd){border-left:1px solid var(--rule)!important;padding-left:14px!important} .figs.ov .fig.bt~.fig:nth-child(even){border-left:0!important;padding-left:0!important} .bt4{gap:0 14px} }
 #perTable{max-height:560px;overflow:auto}
 table.pt{width:100%;border-collapse:collapse;font:13px var(--mono)}
-table.pt th{position:sticky;top:0;background:var(--panel);font:600 11px var(--sans);letter-spacing:.1em;text-transform:uppercase;color:var(--ink2);text-align:right;padding:6px 0 4px 10px;border-bottom:1px solid var(--ink)}
+table.pt th{position:sticky;top:0;background:var(--panel);font:600 12px var(--sans);letter-spacing:.1em;text-transform:uppercase;color:var(--ink2);text-align:right;padding:6px 0 4px 10px;border-bottom:1px solid var(--ink)}
 table.pt td{text-align:right;padding:3px 0 3px 10px;border-bottom:1px solid var(--rule)}
 table.pt th:first-child,table.pt td:first-child{text-align:left;padding-left:0}
-.mkey{display:flex;flex-wrap:wrap;gap:2px 14px;font-size:12.5px;color:var(--ink2)}
+.mkey{display:flex;flex-wrap:wrap;gap:2px 14px;font-size:13px;color:var(--ink2)}
 .mkey span{display:inline-flex;align-items:center;gap:6px}
 .mkey i{width:9px;height:9px;display:inline-block}
 .mkey b{color:var(--ink);font-weight:600}
@@ -43,7 +43,7 @@ body.logsview #v-logs{flex:1 1 auto;min-height:0;display:flex;flex-direction:col
 .lbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px 22px;padding:12px 0 11px}
 .lbar .grow{flex:1}
 .fld{display:flex;align-items:center;gap:9px}
-.fld>span{font:600 11px var(--sans);letter-spacing:.1em;text-transform:uppercase;color:var(--ink2)}
+.fld>span{font:600 12px var(--sans);letter-spacing:.1em;text-transform:uppercase;color:var(--ink2)}
 .selw{position:relative;display:inline-flex}
 .selw select{appearance:none;-webkit-appearance:none;height:32px;border:0;border-bottom:1.5px solid var(--ink);border-radius:0;background:transparent;color:var(--ink);font:500 14px var(--sans);padding:0 24px 0 2px;cursor:pointer}
 .selw select option{background:var(--raised);color:var(--ink)}
@@ -55,9 +55,9 @@ body.logsview #v-logs{flex:1 1 auto;min-height:0;display:flex;flex-direction:col
 .lbar .btn[aria-pressed="true"]{background:var(--ink);color:var(--paper)}
 .lmeta{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;min-height:38px;padding:4px 0;border-top:1px solid var(--rule);border-bottom:2px solid var(--ink);font-size:13px;color:var(--ink2)}
 .lmeta .grow{flex:1}
-.lmeta .btn{height:28px;padding:0 12px;font-size:12.5px;gap:6px}
+.lmeta .btn{height:28px;padding:0 12px;font-size:13px;gap:6px}
 .lhead,.tabs,.lbar,.lmeta{flex:none}
-.sheet{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;font:12.75px/1.55 var(--mono);padding:4px 0 10px;outline:none;overscroll-behavior:contain}
+.sheet{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;font:13px/1.55 var(--mono);padding:4px 0 10px;outline:none;overscroll-behavior:contain}
 .sheet:focus-visible{outline:2px solid var(--ink);outline-offset:-2px}
 .lr{display:grid;grid-template-columns:8ch 46px minmax(0,1fr);column-gap:14px;align-items:baseline;padding:2px 0;border-bottom:1px solid color-mix(in srgb,var(--rule) 55%,transparent)}
 .lr:hover{background:var(--band)}
@@ -83,7 +83,7 @@ body.logsview #v-logs{flex:1 1 auto;min-height:0;display:flex;flex-direction:col
   .fld.q>span{display:none}
   .lhead{gap:2px 16px}
   .lhead h1{font-size:36px}
-  .sheet{font-size:11.5px}
+  .sheet{font-size:12px}
   .lr{grid-template-columns:8ch 36px minmax(0,1fr);column-gap:8px}
   .lr .lv{font-size:12px}
   .lmeta{font-size:12px}
@@ -127,11 +127,11 @@ body.logsview #v-logs{flex:1 1 auto;min-height:0;display:flex;flex-direction:col
 
     <div class="ovgrid">
       <section class="sec box" aria-labelledby="rbH">
-        <div class="sech"><h2 id="rbH">Recent blocks</h2><span class="sub" id="perSub"></span><span class="grow"></span>
+        <div class="sech"><h2 id="rbH">Performance</h2><span class="sub" id="perSub"></span><span class="grow"></span>
           <div class="seg" id="win" role="group" aria-label="Number of blocks to show"><button type="button" data-n="100">100</button><button type="button" data-n="300">300</button><button type="button" data-n="600">600</button></div>
           <button class="btn" id="tableToggle" type="button" aria-pressed="false">Table</button></div>
         <div class="mkey" style="margin:2px 0 4px"><span><i style="background:var(--ink)"></i>live</span><span><i style="background:var(--band);box-shadow:inset 0 0 0 1px var(--rule2)"></i>catching up</span><span id="clipNote"></span></div>
-        <div id="charts" class="mult" tabindex="0" aria-label="Recent block charts; use the arrow keys to move between blocks">
+        <div id="charts" class="mult" tabindex="0" aria-label="Performance charts; use the arrow keys to move between blocks">
           <div class="row"><div class="t">Block processing time<small>ms per block</small></div><svg id="cPay"></svg></div>
           <div class="row"><div class="t">Throughput<small>Mgas/s, 20-block rolling</small></div><svg id="cMgas"></svg></div>
           <div class="row"><div class="t">Page-cache faults<small>major faults per block</small></div><svg id="cFlt"></svg></div>
@@ -343,12 +343,13 @@ function render(){
   if (us && us.node){
     const nd = us.node, svg = s("svg", {class:"cpu", "aria-label":"Node CPU, last minutes"});
     const cp = nd.max_gib || us.host.mem_total_gib, pa = nd.anon_gib / cp * 100, pf = Math.min(100 - pa, nd.file_gib / cp * 100);
-    out.push(h("table", {class:"tt"}, h("thead", null, h("tr", null, h("th", {colspan:"2"}, "CPU"))), h("tbody", null,
+    const cpuWhat = [`node process, ${us.window_s} s average of ${us.sample_s || 2} s samples`, `${us.cores} cores`, us.cpu_model, "100% = one core busy"].filter(Boolean).join(" · ");
+    out.push(h("table", {class:"tt", title:cpuWhat}, h("thead", null, h("tr", null, h("th", {colspan:"2"}, "CPU"))), h("tbody", null,
       h("tr", null, h("td", null, svg), h("td", {class:"v", style:"width:90px"}, h("span", {class:"cpuv"}, fmt(nd.cpu_pct, 0)), h("small", null, "%"))),
-      h("tr", null, h("td", {colspan:"2", class:"k", style:"font-size:12.5px"}, [`now: ${us.window_s} s avg`, `${us.cores} cores`, us.cpu_model, "100% = one core busy"].filter(Boolean).join(" · "))))));
+      h("tr", null, h("td", {colspan:"2", class:"k", style:"white-space:nowrap"}, "100% = one core")))));
     requestAnimationFrame(() => cpuChart(svg, nd.cpu_series || [], us.sample_s || 2));
     out.push(h("table", {class:"tt", title:"cgroup memory.current; the page cache is reclaimable"}, h("thead", null, h("tr", null, h("th", {colspan:"2"}, "Memory"))), h("tbody", null,
-      trow("Node memory, process", fmt(nd.anon_gib, 1), `GiB of ${fmt(cp, 0)} GiB ${nd.max_gib ? "cap" : "host"}`),
+      trow("Process", fmt(nd.anon_gib, 1), `GiB of ${fmt(cp, 0)} GiB`),
       h("tr", null, h("td", {colspan:"2"}, h("div", {class:"meter"}, h("i", {style:`width:${Math.min(100, pa)}%;background:var(--ink)`}), h("i", {style:`width:${pf}%;background:var(--rule2)`})),
         mkey([["--ink", "process", `${fmt(nd.anon_gib, 1)} GiB`], ["--rule2", "page cache", `${fmt(nd.file_gib, 1)} GiB`], ["--rule", "free", `${fmt(Math.max(0, cp - nd.mem_gib), 1)} GiB`]]))))));
   }

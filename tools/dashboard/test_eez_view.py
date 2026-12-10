@@ -35,11 +35,11 @@ def run_page(feed, proofs):
     js = js[:js.index("// ---------- polling")]
     with open(os.path.join(HERE, "ui.js")) as f:
         ui = f.read()
-    prog = (DOM + "for (const id of ['pill','why','hAcc','track','flight','tLast','tLastF','tN','tNF','tLat','tLatF','tGas','tGasF','tFol','tFolF','batches','moreRow','notes','regBody','folBody','glossBody','srcsBody','what','err']) els[id] = new N('div');\n"
+    prog = (DOM + "for (const id of ['pill','why','hAcc','track','flight','tN','tNF','tLat','tLatF','tGas','tGasF','tFol','tFolF','batches','moreRow','notes','regBody','folBody','glossBody','srcsBody','what','err']) els[id] = new N('div');\n"
             "for (const e of Object.values(els)) e.classList = {toggle(){}, add(){}, remove(){}};\n" + ui + "\n" + js +
             "G = %s; PR = %s; state(); hero(); figures(); paint(); regPanel(); folPanel();\n"
             "const t = id => els[id].textContent;\n"
-            "console.log(JSON.stringify({pill: t('pill'), why: t('why'), hero: t('hAcc'), last: t('tLast'), n: t('tN'), lat: t('tLat'), latF: t('tLatF'), gas: t('tGas'), fol: t('tFol'),"
+            "console.log(JSON.stringify({pill: t('pill'), why: t('why'), hero: t('hAcc'), n: t('tN'), lat: t('tLat'), latF: t('tLatF'), gas: t('tGas'), fol: t('tFol'),"
             " table: t('batches'), links: links(els.batches).map(x => x.href), reg: t('regBody')}));")
     prog = prog.replace("G = %s; PR = %s;", "G = %s; PR = %s;" % (json.dumps(feed), json.dumps(proofs)))
     r = subprocess.run([node, "-e", prog], capture_output=True, text=True)
@@ -62,7 +62,7 @@ class EezPage(unittest.TestCase):
     def test_no_proving_story_repeated(self):
         p = page()
         figs = re.findall(r'<span class="cap">([^<]+)</span>', p[p.index('class="figs"'):p.index('class="charts')])
-        self.assertEqual(figs, ["Last acceptance", "Ranges accepted", "Proofs ready to accepted", "Gas per batch", "Follower"])
+        self.assertEqual(figs, ["Ranges accepted", "Proofs ready to accepted", "Gas per batch", "Follower"])  # the live panel holds the last acceptance
         self.assertEqual(p.count('<svg class="plot"'), 2)  # at most two charts
         for gone in ("GPU work", "panels3", "proof_bytes", "Head</span>", "Blocks settled", "ProveStream", "legLine"):
             self.assertNotIn(gone, p)

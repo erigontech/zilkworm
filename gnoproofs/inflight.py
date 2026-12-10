@@ -104,6 +104,7 @@ class Ranges:
                 z["proven"] = int(k) if k.isdigit() else z.get("proven", 0) + 1
                 if e.get("proofFirst") is not None and e.get("proofLast") is not None:
                     z["k"] = int(e["proofLast"]) - int(e["proofFirst"]) + 1
+                    z["pl"] = max(z.get("pl") or 0, int(e["proofLast"]))
             return
         if e.get("from") is None or e.get("to") is None:
             return
@@ -132,6 +133,8 @@ class Ranges:
             if st == "submitted":
                 if e.get("batch"):
                     a["b1_sub"], a["split"] = t, True
+                    lo, _, hi = str(e["batch"]).partition("-")
+                    a["b1"] = (int(lo), int(hi)) if lo.isdigit() and hi.isdigit() else None
                 else:
                     a["sub"] = t
             elif st == "running":
@@ -245,7 +248,11 @@ class Ranges:
                                           "ms": ms_between(last["z"].get("start"), last["z"]["wrap"]["done"])} if last else None}
         if cur:
             r, (nm, start) = cur
-            out.update(state="running", first=r["first"], last=r["last"], stage=nm, start=start)
+            z, f, t = r["z"], r["first"], r["last"]
+            lo, hi = f, t  # one proof of the whole range, or the next proof after the last proven
+            if nm.startswith("block proofs") and z.get("k") and z.get("pl") and z["pl"] < t:
+                lo, hi = z["pl"] + 1, min(t, z["pl"] + z["k"])
+            out.update(state="running", first=lo, last=hi, range=[f, t], stage=nm, start=start)
         else:
             out.update(state="idle")
         return out
@@ -256,21 +263,24 @@ class Ranges:
             a = r["a"]
             if a.get("done") or a.get("failed"):
                 continue
-            if a.get("run"):
-                cur = (r, "batch 2, join, wrap" if a.get("split") else "proving", a["run"], "batch 1 done" if a.get("split") else None)
+            b1 = a.get("b1")
+            if a.get("run"):  # one prove-server job: batch 2, then join and wrap
+                cur = (r, "batch 2", a["run"], "join, wrap next", (b1[1] + 1, r["last"])) if a.get("split") and b1 else \
+                    (r, "batch 2, join, wrap" if a.get("split") else "proving", a["run"], "batch 1 done" if a.get("split") else None, None)
                 break
             if a.get("b1_sub") and cur is None:
-                cur = (r, "batch 1", a["b1_sub"], "submitted")
+                cur = (r, "batch 1", a["b1_sub"], "submitted", b1)
             elif a.get("sub") and not a.get("split") and cur is None:
-                cur = (r, "queued", a["sub"], None)
+                cur = (r, "queued", a["sub"], None, None)
         busy = [r for r in rs if (r["a"].get("b1_sub") or r["a"].get("sub")) and not r["a"].get("done") and not r["a"].get("failed")]
         done = [r for r in rs if r["a"].get("done")]
         last = done[-1] if done else None
         out = {"queued": max(0, len(busy) - (1 if cur else 0)),
                "prev": {"first": last["first"], "last": last["last"], "at": last["a"]["done"], "ms": last["a"].get("ms")} if last else None}
         if cur:
-            r, nm, start, note = cur
-            out.update(state="running", first=r["first"], last=r["last"], stage=nm, start=start, note=note)
+            r, nm, start, note, sp = cur
+            lo, hi = sp or (r["first"], r["last"])
+            out.update(state="running", first=lo, last=hi, range=[r["first"], r["last"]], stage=nm, start=start, note=note)
         else:
             out.update(state="idle")
         return out

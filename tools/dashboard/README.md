@@ -10,7 +10,7 @@ Shows:
 - node CPU (100% = one core busy; 60 s average plus a 5 min graph of 2 s samples, with the host CPU model and core count) and node memory (cgroup `memory.current` vs its limit; process vs page cache)
 - Status strip under the Node header: sync status, error count, valid/invalid totals; red on errors, and a Recent errors card opens under the main card
 - Main card: throughput with block time mean · p50 · p95 (p99) under it; last block processed (number, sync badge, then ms, delay, Mgas, txs) with gas and txs per block
-- Layout (≥1100 px): main card on top; left column Recent blocks charts + Processing stages; right column System (CPU, memory, storage) over Txfeed. One column below 1100 px; the sidebar becomes a top bar below 860 px
+- Layout (≥1100 px): main card on top; left column Performance charts + Processing stages; right column System (CPU, memory, storage) over Txfeed. One column below 1100 px; the sidebar becomes a top bar below 860 px
 - Txfeed: share of block txs the pool held and had pre-executed (`pool_hits`, `pool_warmed` on VALID lines), the current set from the node's `txpool pending=...` status line, and gossip rates from the txfeed log (`logs.txfeed`)
 - Theme: toggle in the sidebar (stored), or `?theme=light|dark` in the URL for one load
 

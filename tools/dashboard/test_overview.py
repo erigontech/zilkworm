@@ -98,7 +98,7 @@ class Served(unittest.TestCase):
     def test_side_column_order_and_neutral_counts(self):
         page = self.get("/")
         grid = page[page.index('<div class="ovgrid">'):page.index('id="v-logs"')]
-        order = [grid.index(x) for x in (">Recent blocks</h2>", ">System</h2>", ">Txfeed</h2>", ">Recent errors</h2>", ">Processing stages</h2>")]
+        order = [grid.index(x) for x in (">Performance</h2>", ">System</h2>", ">Txfeed</h2>", ">Recent errors</h2>", ">Processing stages</h2>")]
         self.assertEqual(order, sorted(order))
         counts = grid[grid.index('aria-label="Node log counts"'):]
         for label in ("Valid", "Invalid", "Errors", "Uptime"):

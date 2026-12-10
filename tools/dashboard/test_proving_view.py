@@ -251,7 +251,8 @@ class Pages(unittest.TestCase):
     def test_proofs_page_has_no_skipped_state(self):
         page = self.read("proofs_view.html")
         self.assertNotRegex(page, r"(?i)skipped")
-        for want in ("Proved through", "Settled through", "Last settlement", "Gas per settlement", "Last block to settlement", "GPU work per range", "Last block to proof ready",
+        self.assertNotIn('<span class="cap">Last settlement</span>', page)  # the chart and the Settled panel say it
+        for want in ("Proved through", "Settled through", "Gas per settlement", "Last block to settlement", "GPU work per range", "Last block to proof ready",
                      "Blocks settled", "Single-block proof", "block proof", "range proof"):
             self.assertIn(want, page)
 
@@ -264,7 +265,7 @@ class Pages(unittest.TestCase):
 
     def test_proofs_page_shows_work_and_the_wait_apart_and_not_the_span_stages(self):
         page = self.read("proofs_view.html")
-        for want in ("Chain time, ", "d.chain_ms", "workParts", "witness read and upload", "block proofs", "batch ${i + 1} proof",
+        for want in ("Chain time, ", "d.chain_ms", "workParts", "witness read and upload", "block proofs", "batch ${i + 1}, ${bsp(mine[i])}",
                      '"join"', "w.joinMs", "w.wrapMs", "w.batchMs"):
             self.assertIn(want, page)
         self.assertNotIn("l.stages", page)

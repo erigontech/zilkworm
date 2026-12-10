@@ -332,7 +332,7 @@ function track(el, o){
   const xb = b => b <= s0 ? H0 - Math.min(H0, (s0 - b) * H0 / Math.max(1, o.history || 40)) : b <= p0 ? xs + (b - s0) / Math.max(1, g1) * w1 : b <= Hd ? xp + (b - p0) / Math.max(1, g2) * w2 : Math.min(100, xh + (b - Hd) * 0.4);
   const kids = [h("div", {class:"tl"}), h("div", {class:"tl s", style:`width:${xs}%`}), h("div", {class:"tl p", style:`left:${xs}%;width:${xp - xs}%`}), h("div", {class:"tl h", style:`left:${xp}%;width:${xh - xp}%`}), h("div", {class:"tl a", style:`left:${xh}%;width:${100 - xh}%`})];
   for (const b of o.ticks || []) if (b > s0 - (o.history || 40) && b <= Hd) kids.push(h("i", {class:"tk", style:`left:${xb(b)}%`, title:`${o.tickName || "range"} ends at ${int(b)}`}));
-  const nm = x => (o.names && o.names[x]) || x;
+  const C = W < 600, nm0 = x => (o.names && o.names[x]) || x, nm = x => C ? nm0(x).replace(/ through$/, "") : nm0(x);
   const mk = (x, cls, name, n, foot) => h("div", {class:"mk " + cls, style:`left:${x}%`}, h("span", {class:"cap"}, nm(name)), h("b", null, int(n)), foot ? h("small", null, foot) : null);
   const gap = (a, b, n, what) => h("div", {class:"gp", style:`left:${a}%;width:${b - a}%`}, h("span", null, `${int(n)} ${n === 1 ? unit.replace(/s$/, "") : unit}`, h("em", null, nm(what))));
   const ms = [], gs = [];
@@ -344,7 +344,7 @@ function track(el, o){
   kids.push(...ms, ...gs);
   if (W < 600 && ms.length === 3) for (const k of ms.slice(1)) k.classList.add("end");
   if (W < 600) for (const k of ms) if (parseFloat(k.style.left) < 20 && !k.classList.contains("end")) k.classList.add("start");
-  const trk = h("div", {class:"trk", role:"img", "aria-label":`${nm("Settled through")} ${int(s0)}, proved through ${int(p0)}, head ${int(Hd)}: ${int(g1)} ${unit} ${nm("proved, not settled")}, ${int(g2)} not proved yet`}, kids);
+  const trk = h("div", {class:"trk" + (C ? " c" : ""), role:"img", "aria-label":`${nm0("Settled through")} ${int(s0)}, proved through ${int(p0)}, head ${int(Hd)}: ${int(g1)} ${unit} ${nm0("proved, not settled")}, ${int(g2)} not proved yet`}, kids);
   el.append(trk); unclash(trk, ms);
 }
 // shift marker labels apart when they would overlap
@@ -390,11 +390,11 @@ function panels3(el, P, o){
     return lane(c + " idle", nm, "idle", l ? `last finished ${sp(l.first, l.last)}` + (l.ms != null ? ` in ${secs(l.ms)}` : "") : (o.noProver || "nothing finished yet"), x && x.queued ? `${x.queued} queued` : null); };
   const s = P.settle || {}, ls = s.prev, WORD = {sending:"sending", confirming:"confirming", queued:"queued", waiting:"waiting"};
   const cur = s.state && s.state !== "idle"
-    ? lane("now", "Posting", sp(s.first, s.last), [s.tx ? (s.url ? ext(s.url, short(s.tx), "mono") : short(s.tx)) : null, s.tx ? " " : null, WORD[s.state] || s.state, " ", clockOf(s.start, sk)],
+    ? lane("now", "Posting", sp(s.first, s.last), [s.tx ? (s.url ? ext(s.url, short(s.tx), "txbig", s.tx) : short(s.tx)) : null, s.tx ? " " : null, WORD[s.state] || s.state, " ", clockOf(s.start, sk)],
         [s.note, s.waiting ? `${s.waiting} more waiting` : null].filter(Boolean).join(" · "))
     : lane("idle", "Posting", "idle", "nothing to post", null);
   const last = ls ? lane("done", "Last settled", sp(ls.first, ls.last), [`${ls.legs} of ${ls.threshold}`, " · ", clockOf(ls.at, sk, " ago")],
-      ls.tx ? [ls.url ? ext(ls.url, short(ls.tx), "mono") : short(ls.tx), ls.ms != null ? ` · ${secs(ls.ms)} from sending to receipt` : ""] : null)
+      ls.tx ? [ls.url ? ext(ls.url, short(ls.tx), "txbig", ls.tx) : short(ls.tx), ls.ms != null ? ` · ${secs(ls.ms)} from sending to receipt` : ""] : null)
     : lane("idle", "Last settled", null, o.noSettled || "none yet", null);
   const box = (cls, title, kids) => h("section", {class:"ip " + cls, "aria-label":title}, h("h3", {class:"cap"}, title), kids);
   clear(el).append(h("div", {class:"iphead"}, h("span", {class:"cap" + (o.live ? " live" : "")}, o.kicker || "In flight"), o.sub ? h("span", {class:"small"}, o.sub) : null,

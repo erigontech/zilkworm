@@ -23,8 +23,7 @@
 
   <section class="sec first" aria-labelledby="figH">
     <div class="sech"><h2 id="figH">The registry step</h2><span class="sub">what the EEZ registry adds to the range proofs of Proofs</span></div>
-    <div class="figs" aria-label="Headline figures">
-      <div class="fig key"><span class="cap">Last acceptance</span><div class="v" id="tLast"><span class="skel"></span></div><div class="f" id="tLastF">&nbsp;</div></div>
+    <div class="figs" style="--n:4" aria-label="Headline figures">
       <div class="fig"><span class="cap">Ranges accepted</span><div class="v" id="tN"><span class="skel"></span></div><div class="f" id="tNF">&nbsp;</div></div>
       <div class="fig"><span class="cap">Proofs ready to accepted</span><div class="v" id="tLat"><span class="skel"></span></div><div class="f" id="tLatF">&nbsp;</div></div>
       <div class="fig"><span class="cap">Gas per batch</span><div class="v" id="tGas"><span class="skel"></span></div><div class="f" id="tGasF">&nbsp;</div></div>
@@ -161,7 +160,7 @@ function flight(){
   const ps = ((((F || {}).ranges || {}).panels || {}).settle || {}).prev, next = acc != null && ps && ps.last > acc ? ps : null;
   const cur = next ? UI.lane("now", "Forwarding", span(next), ["to the registry ", clk(next.at, sk)], "settled on Proofs, not accepted yet")
     : UI.lane("idle", "Forwarding", "idle", feedOk() ? "nothing to forward" : "registry feed not connected yet", null);
-  const done = last ? UI.lane("done", "Last accepted", span(last), ["2 of 2 · ", clk(last.at, 0, " ago")], txLink(last.tx, "mono"))
+  const done = last ? UI.lane("done", "Last accepted", span(last), ["2 of 2 · ", clk(last.at, 0, " ago")], txLink(last.tx, "txbig"))
     : UI.lane("idle", "Last accepted", null, "no range accepted yet", null);
   clear($("flight")).append(h("div", {class:"iphead"}, h("span", {class:"cap" + (last && now() - last.at < 600 ? " live" : "")}, "At the registry"),
       h("span", {class:"small"}, h("a", {href:"/proofs"}, "proving is on Proofs")), F && age > 6 ? h("span", {class:"small stale", role:"status"}, `data ${dur(age)} old`) : null),
@@ -179,7 +178,6 @@ async function pollFlight(){
 function put(id, v, foot){ clear($(id)).append(...[].concat(v)); clear($(id + "F")).append(...[].concat(foot ?? " ")); }
 function figures(){
   const bs = batches(), last = bs[0], t = now(), lat = bs.map(acceptIn), gas = bs.map(r => r.gas_used), f = (feedOk() && G.follower) || {};
-  put("tLast", last ? ago(t - last.at) : "None yet", last ? [`${span(last)} · `, txLink(last.tx)] : null);
   put("tN", feedOk() ? int(bs.length) : "–", feedOk() ? `${int(bs.filter(r => t - r.at < 3600).length)} in the last hour` : null);
   const p50 = pctl(lat, .5);
   put("tLat", p50 != null ? dur(p50) : "–", p50 != null ? `median · p90 ${dur(pctl(lat, .9))}` : null); $("tLatF").title = "p50 and p90 by nearest rank";

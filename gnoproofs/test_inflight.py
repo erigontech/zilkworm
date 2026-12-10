@@ -142,11 +142,11 @@ class PanelReplay:
         self.dir = self.td.name
         open(os.path.join(self.dir, "events.jsonl"), "w").close()
         self.r = inflight.Ranges(self.dir)
-        f0 = min(e["from"] for e in self.ev)
+        f0 = min(e["from"] for e in self.ev if "from" in e)
         self.tip, self.nxt, self.term, self.done = None, f0, f0 - 1, 0
 
     def at(self, rng, stage, status):
-        return next(i for i, e in enumerate(self.ev) if (e["range"].endswith(rng), e["stage"], e["status"]) == (True, stage, status))
+        return next(i for i, e in enumerate(self.ev) if (e.get("range", "").endswith(rng), e["stage"], e["status"]) == (True, stage, status))
 
     def play(self, upto):
         with open(os.path.join(self.dir, "events.jsonl"), "a") as fh:
@@ -154,7 +154,7 @@ class PanelReplay:
                 fh.write(json.dumps(e) + "\n")
                 self.tip = max(self.tip or 0, e.get("tipBlock") or 0) or None
                 if (e["stage"], e["status"]) == ("range", "open"):
-                    self.nxt = max(self.nxt, e["to"] + 1)
+                    self.nxt = max(self.nxt, e["to"] + 1)  # noqa
                 if (e["stage"], e["status"]) == ("settle", "done"):
                     self.term = max(self.term, e["to"])
         self.done = upto + 1
@@ -183,13 +183,14 @@ class Panels(unittest.TestCase):
         p = R.play(R.at("20650", "block", "running"))
         self.assertEqual((p["blocks"]["first"], p["blocks"]["have"]), (A, 9))
         self.assertEqual((lane(p["zisk"]), lane(p["airbender"])), (("running", A, "proving"), ("running", A, "batch 1")))
+        self.assertEqual((p["zisk"]["last"], p["airbender"]["last"], p["airbender"]["range"]), (A + 9, A + 4, [A, A + 9]))  # batch 1 is its own five blocks
         self.assertEqual((p["settle"]["state"], p["settle"]["prev"]), ("idle", None))
         p = R.play(R.at("20650", "airbender", "running"))
-        self.assertEqual((lane(p["airbender"]), p["airbender"]["note"]), (("running", A, "batch 2, join, wrap"), "batch 1 done"))
+        self.assertEqual((lane(p["airbender"]), p["airbender"]["last"], p["airbender"]["note"]), (("running", A + 5, "batch 2"), A + 9, "join, wrap next"))
         p = R.play(R.at("20650", "fold", "running"))  # blocks of the next range arrive while this one folds
         self.assertEqual((p["blocks"]["first"], p["blocks"]["have"], p["blocks"]["tip"]), (B, 5, 49720655))
         self.assertEqual(lane(p["zisk"]), ("running", A, "folding"))
-        self.assertEqual((lane(p["airbender"]), p["airbender"]["prev"]["first"]), (("running", B, "batch 1"), A))
+        self.assertEqual((lane(p["airbender"]), p["airbender"]["last"], p["airbender"]["prev"]["first"]), (("running", B, "batch 1"), B + 4, A))
         p = R.play(R.at("20650", "settle", "running"))
         self.assertEqual((p["settle"]["state"], p["settle"]["first"], p["settle"]["tx"]), ("sending", A, None))
         self.assertEqual((p["zisk"]["state"], p["zisk"]["prev"]["first"]), ("idle", A))
@@ -198,7 +199,7 @@ class Panels(unittest.TestCase):
         self.assertTrue(p["settle"]["prev"]["tx"].startswith("0x"))
         p = R.play(R.at("20670", "block", "running"))  # C proving, B posting, the range after C collecting
         self.assertEqual((p["blocks"]["first"], p["blocks"]["have"], p["blocks"]["tip"]), (C + 10, 0, 49720670))
-        self.assertEqual((lane(p["zisk"]), lane(p["airbender"])), (("running", C, "proving"), ("running", C, "batch 1")))
+        self.assertEqual((lane(p["zisk"]), lane(p["airbender"]), p["airbender"]["last"]), (("running", C, "proving"), ("running", C, "batch 1"), C + 4))
         self.assertEqual((p["settle"]["state"], p["settle"]["first"], p["settle"]["prev"]["first"]), ("sending", B, A))
         with open(os.path.join(R.dir, "settle_journal.json"), "w") as fh:
             json.dump({"txs": [{"hash": "0x" + "cd" * 32}]}, fh)
@@ -211,6 +212,24 @@ class Panels(unittest.TestCase):
         p = R.play(len(R.ev) - 1)
         self.assertEqual((p["zisk"]["state"], p["airbender"]["state"], p["settle"]["prev"]["first"]), ("idle", "idle", C))
         self.assertIsNotNone(p["airbender"]["prev"]["ms"])
+
+    def test_lanes_show_the_blocks_each_proof_covers(self):
+        R = PanelReplay(self, "inflight_5.jsonl")
+        f = min(e["from"] for e in R.ev if "from" in e)
+        seen = set()
+        for i, e in enumerate(R.ev):
+            z = R.play(i)["zisk"]
+            if z["state"] == "running" and z["stage"].startswith("block proofs"):
+                seen.add((z["first"], z["last"]))
+        self.assertIn((f + 5, f + 9), seen)  # the second 5-block proof, after the first is proven
+        R = PanelReplay(self, "inflight_overlap.jsonl")  # an uneven split shows as recorded
+        for e in R.ev:
+            if e["stage"] == "airbender" and e.get("batch") == "49720641-49720645":
+                e["batch"] = "49720641-49720646"
+        p = R.play(R.at("20650", "block", "running"))
+        self.assertEqual((p["airbender"]["first"], p["airbender"]["last"]), (49720641, 49720646))
+        p = R.play(R.at("20650", "airbender", "running"))
+        self.assertEqual((p["airbender"]["first"], p["airbender"]["last"]), (49720647, 49720650))
 
     def test_no_panel_shows_a_stage_before_its_event(self):
         R = PanelReplay(self, "inflight_overlap.jsonl")

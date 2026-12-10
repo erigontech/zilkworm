@@ -23,11 +23,10 @@
   <section class="sec first" aria-labelledby="winH">
     <div class="sech"><h2 id="winH">The last hour</h2><span class="sub" id="winSub">figures and charts for the window</span><span class="grow"></span>
       <div class="seg" id="win" role="group" aria-label="Window for the figures and charts"><button type="button" data-w="1h">1 h</button><button type="button" data-w="6h">6 h</button><button type="button" data-w="24h">24 h</button></div></div>
-    <div class="figs" aria-label="Headline figures">
+    <div class="figs c3" style="--n:6" aria-label="Headline figures">
       <div class="fig"><span class="cap">Head</span><div class="v" id="tHead"><span class="skel"></span></div><div class="f" id="tHeadF">&nbsp;</div></div>
       <div class="fig"><span class="cap">Proved through</span><div class="v" id="tProved"><span class="skel"></span></div><div class="f" id="tProvedF">&nbsp;</div></div>
       <div class="fig key"><span class="cap">Settled through</span><div class="v" id="tSettled"><span class="skel"></span></div><div class="f" id="tSettledF">&nbsp;</div></div>
-      <div class="fig"><span class="cap">Last settlement</span><div class="v" id="tLast"><span class="skel"></span></div><div class="f" id="tLastF">&nbsp;</div><svg class="spark" id="sLast"></svg></div>
       <div class="fig"><span class="cap">2 of 2</span><div class="v" id="tTwo"><span class="skel"></span></div><div class="f" id="tTwoF">&nbsp;</div></div>
       <div class="fig"><span class="cap">Blocks settled</span><div class="v" id="tCov"><span class="skel"></span></div><div class="f" id="tCovF">&nbsp;</div></div>
       <div class="fig"><span class="cap">Gas per settlement</span><div class="v" id="tGas"><span class="skel"></span></div><div class="f" id="tGasF">&nbsp;</div><svg class="spark" id="sGas"></svg></div>
@@ -84,7 +83,7 @@ let PV = store.get("zdash.pview") === "ready" ? "ready" : "work";
 let D = null, SER = null, COST = null, lastOk = 0, lastErr = null, W = WLBL[store.get("zdash.pwin2")] ? store.get("zdash.pwin2") : "1h";
 const older = [], open = new Map();
 let want = (/^#r=(\d+-\d+)$/.exec(location.hash) || [])[1];  // a range linked from EEZ
-if (want) open.set(want, 1);
+if (want) open.set(want, null);
 let nextBefore = null, serAt = 0;
 
 // ---------- hero and figures
@@ -164,8 +163,6 @@ function tiles(){
   const sd = d.settle_depth;
   feet($("tSettledF"), [behind(d.settled_through), sd != null ? h("span", {title:"Gnosis finalizes about 40 blocks (160 to 235 s) behind the head; this demo does not wait for finality."}, `depth ${int(sd)}, not final`) : null]);
   const ls = d.last_settlement;
-  if (ls){ $("tLast").textContent = ago(now - ls.at); clear($("tLastF")).append(`${tail(ls.first, ls.last)} on `, onChain(ls)); }
-  else { $("tLast").textContent = "None yet"; $("tLastF").textContent = " "; }
   hero(); contract(); panels();
 }
 const WHY = {"start or restart":"at a start or restart", "failed range":"after a failed range", "lag jump":"after a lag jump", continuity:"after a continuity break", reorg:"after a reorg"};
@@ -237,7 +234,7 @@ function charts(){
   UI.columns($("cCover"), SER.coverage, SER.bucket_s, {x0:SER.since, x1:D.now, now:D.now, H:176});
   clear($("cCoverKey")).append(h("span", null, h("i", {class:"box", style:"background:var(--ink)"}), "settled"), h("span", null, h("i", {class:"box", style:"background:var(--rule)"}), "not settled"));
  
-  UI.spark($("sLast"), raw.map(p => p.settled)); UI.spark($("sGas"), raw.map(p => p.gas));
+  UI.spark($("sGas"), raw.map(p => p.gas));
   percentiles();
 }
 $("pv").onclick = e => { const b = e.target.closest("button"); if (!b) return; PV = b.dataset.v; store.set("zdash.pview", PV); charts(); };
@@ -419,7 +416,7 @@ function paint(){
   host.setAttribute("aria-busy", "false");
   $("moreRow").classList.toggle("hidden", !nextBefore);
   const row = want && host.querySelector(`tr[data-key="${want}"]`);
-  if (row){ row.scrollIntoView({block:"center"}); want = null; }
+  if (row){ row.scrollIntoView({block:"center"}); if (open.get(want) == null) loadDetail(want); want = null; }
 }
 
 // ---------- one range: blocks and the proofs that cover them
@@ -459,7 +456,8 @@ function workParts(k, l, d){
   if (k === "zisk") parts.push(["witness read and upload", (w.witnessMs || 0) + (w.uploadMs || 0)], ["block proofs" + (mine.length && w.blockMs ? ` (${nb})` : ""), w.blockMs], ["fold", w.foldMs], ["wrap", w.wrapMs]);
   else { parts.push(["upload", w.uploadMs]);
     const bm = w.batchMs && w.batchMs.length ? w.batchMs : mine.map(p => p.ms);
-    bm.forEach((ms, i) => parts.push([bm.length > 1 ? `batch ${i + 1} proof (${(mine[i] || {}).blocks || "?"}-block)` : "block proof", ms]));
+    const bsp = p => p && p.first != null && p.last != null ? range(p.first, p.last) : `${(p || {}).blocks || "?"} blocks`;
+    bm.forEach((ms, i) => parts.push([bm.length > 1 ? `batch ${i + 1}, ${bsp(mine[i])}` : "block proof", ms]));
     parts.push(["join", w.joinMs], [w.wrapMs ? "wrap" : "prove and wrap", w.wrapMs || w.proveMs]); }
   return parts.filter(x => x[1] > 0);
 }

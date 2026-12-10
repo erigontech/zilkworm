@@ -67,14 +67,14 @@ class ChartsAndLayout(unittest.TestCase):
         narrow = css[css.index("@media (max-width:900px){"):css.index("@media (max-width:759px){")]
         self.assertNotIn(".ovgrid", wide)
         self.assertIn(".cols3,.ovgrid{grid-template-columns:minmax(0,1fr)}", narrow)
-        # at 900 px the Recent blocks column is 500 px, 29% under its 707 px at the old 1180 px stack
+        # at 900 px the Performance column is 500 px, 29% under its 707 px at the old 1180 px stack
         content, side = 900 - 2 * 40, 300
         self.assertEqual(content - 20 - side, 500)
         self.assertAlmostEqual(1 - 500 / ((1180 - 80 - 20) * 1.9 / 2.9), .29, delta=.02)
         idx = read("index.html")
         side_col = idx[idx.index('<div class="ovside">'):idx.index('<div class="cols3"')]
         self.assertEqual(re.findall(r'<h2 id="\w+">([^<]+)</h2>', side_col), ["System", "Txfeed"])
-        order = [idx.index(">%s</h2>" % t) for t in ("Recent blocks", "System", "Txfeed", "Recent errors", "Processing stages")]
+        order = [idx.index(">%s</h2>" % t) for t in ("Performance", "System", "Txfeed", "Recent errors", "Processing stages")]
         self.assertEqual(order, sorted(order))
         self.assertEqual(re.findall(r"<h2 id=\"\w+\">([^<]+)</h2>", idx[idx.index('<div class="cols3"'):idx.index('id="v-logs"')])[-1], "Processing stages")
 

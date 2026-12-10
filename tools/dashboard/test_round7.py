@@ -93,6 +93,19 @@ class EezPending(unittest.TestCase):
         self.assertIsNone(inflight.InFlight({"display": {"eez": "off"}, "sources": []}, lambda p: None, lambda *a: None).eez)
 
 
+class NodePage(unittest.TestCase):
+    def test_performance_is_the_name_and_cpu_keeps_one_caption(self):
+        idx = read("index.html")
+        self.assertIn('<h2 id="rbH">Performance</h2>', idx)
+        self.assertNotIn("Recent blocks", idx)
+        self.assertIn('<button class="btn" id="tableToggle" type="button" aria-pressed="false">Table</button>', idx)
+        self.assertIn('data-n="100">100</button>', idx)
+        cpu = idx[idx.index("const cpuWhat"):idx.index("requestAnimationFrame(() => cpuChart")]
+        self.assertIn('h("table", {class:"tt", title:cpuWhat}', cpu)  # cores, model and sampling live in the hover
+        self.assertEqual(cpu.count('class:"k"'), 1)
+        self.assertNotIn("Node memory, process", idx)
+
+
 def replay_panels():
     """Panels after each event of the recorded overlap, from the tracker's own code."""
     sys.path.insert(0, os.path.join(HERE, "..", "..", "gnoproofs"))
@@ -140,7 +153,7 @@ console.log(JSON.stringify(res));
         self.assertIn("0 of 10", o["text"][0])
         self.assertIn("latest 49720670", o["text"][0])
         self.assertRegex(o["text"][1], r"ZisK 49720661-49720670 proving")
-        self.assertRegex(o["text"][1], r"Airbender 49720661-49720670 batch 1")
+        self.assertRegex(o["text"][1], r"Airbender 49720661-49720665 batch 1")  # batch 1's own blocks
         self.assertEqual(o["lanes"][1], ["lane z now", "lane a now"])
         self.assertEqual(o["clocks"], 2)  # each running prover has its own clock
         self.assertIn("Posting 49720651-49720660", o["text"][2])
@@ -157,7 +170,10 @@ console.log(JSON.stringify(res));
         css = read("ui.css")
         self.assertIn(".hero.wide{grid-template-columns:fit-content(46%) minmax(0,1fr);", css)  # wide: track right of the figure
         self.assertIn(".flight.inflight{align-self:stretch;grid-column:1/-1}", css)  # In flight below both
-        self.assertIn("@media (max-width:1100px){.hero.wide{grid-template-columns:minmax(0,1fr);", css)  # narrow: figure, track, In flight
+        self.assertIn("@media (max-width:860px){.hero.wide{grid-template-columns:minmax(0,1fr);", css)  # side by side from 861 px, so at 1280
+        self.assertIn('nm = x => C ? nm0(x).replace(/ through$/, "") : nm0(x)', read("ui.js"))  # compact labels on a short track
+        self.assertIn(".trk.c .mk small,.trk.c .gp em{display:none}", css)
+        self.assertIn('`batch ${i + 1}, ${bsp(mine[i])}`', read("proofs_view.html"))  # batch times carry their blocks
         ui = read("ui.js")
         self.assertIn("el.append(trk); unclash(trk, ms);", ui)  # marker labels never overlap
         self.assertIn("if (b.left < R.left) on(k, \"start\", \"end\"); else if (b.right > R.right) on(k, \"end\", \"start\");", ui)
@@ -172,6 +188,8 @@ console.log(JSON.stringify(res));
         self.assertIn('stale:age > 6 ? `data ${dur(age)} old` : null', p)
         self.assertIn("UI.panels3($(\"flight\"), R.panels,", p)
         css = read("ui.css")
+        self.assertIn(".ip a.txbig{display:inline-flex;align-items:center;min-height:40px;font:500 15px var(--mono);", css)  # a real tap target
+        self.assertEqual(read("ui.js").count('"txbig", '), 2)
         self.assertIn(".ip{min-height:132px;", css)  # fixed heights, no jumping
         self.assertIn("@media (max-width:900px){.ip3,.ip.ip1,.charts.two{grid-template-columns:minmax(0,1fr)}", css)  # stacks in order on a phone
         v = read("proving_view.py")
