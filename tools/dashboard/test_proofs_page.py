@@ -20,7 +20,8 @@ def piece(src, start):
     """One top-level declaration of the page script, from its first line to its closing line."""
     i = src.index("\n" + start) + 1
     line_end = src.index("\n", i)
-    if src[i:line_end].rstrip().endswith(";") and not src[i:line_end].startswith("function"):
+    first = src[i:line_end].rstrip()
+    if first.endswith(";") and not first.startswith("function") or first.startswith("function") and first.endswith("}"):
         return src[i:line_end] + "\n"
     return src[i:src.index("\n}\n", i) + 3]
 
@@ -108,6 +109,22 @@ class Contracts(unittest.TestCase):
         self.assertIn("c.retired_inferred", src)
         self.assertIn('h("td", {title:c.reason || ""}', src)
         self.assertIn("d.next_before", src)
+
+
+class VerifyCode(unittest.TestCase):
+    def test_code_rows_and_link(self):
+        v = dict(expected=dict(legs=["zisk", "airbender"], multi_code="0xAA", zisk=dict(verifier_code="0xb1", inner="zisk()", inner_code="0xc1"),
+                               airbender=dict(verifier_code="0xb2", inner_code="0xc2")),
+                 onchain=dict(multi_code="0xaa", legs=[dict(verifier_code="0xb1", inner_code="0xc1"), dict(verifier_code="0xb2", inner_code="0xc2")],
+                              diffs=["zisk inner_code", "airbender inner"]),
+                 derive="docs/x.md#d", derive_url="https://h/blob/b/docs/x.md#d", derive_code="gnoproofs/README.md#code-hashes")
+        out = run_js(page(), ["function codeLink", "function codeRows"], "[codeRows(V, V.expected.legs), codeLink(V), codeLink({derive_code:'x'})]",
+                     prelude='const SYS = {zisk:["ZisK"], airbender:["Airbender"]}; const V = %s;\n' % json.dumps(v))
+        rows, link, none = out
+        self.assertEqual([(r["what"], r["ok"]) for r in rows], [("Settlement contract", True), ("ZisK verifier", True), ("ZisK inner verifier (zisk())", False),
+                                                               ("Airbender verifier", True), ("Airbender inner verifier", False)])
+        self.assertEqual((link, none), ("https://h/blob/b/gnoproofs/README.md#code-hashes", None))
+        self.assertIn("codeTable(v, names)", page())
 
 
 if __name__ == "__main__":

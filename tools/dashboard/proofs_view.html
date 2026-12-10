@@ -200,6 +200,7 @@ details.pan dt{color:var(--ink2)}
 details.pan dd{margin:0;overflow-wrap:anywhere}
 details.pan p{margin:0;color:var(--ink2);line-height:1.5}
 .hash{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;overflow-wrap:anywhere;word-break:break-all;user-select:all}
+details.pan .body>*{min-width:0}.ctab td:first-child{white-space:normal}
 .ctab{width:auto;font-size:12.5px}.ctab th,.ctab td{padding:2px 14px 2px 0}.ctab th:first-child,.ctab td:first-child{padding-left:0}
 .ok{color:var(--goodtext);font-weight:600}.no{color:var(--badtext);font-weight:600}
 .pct{border-collapse:collapse;font-size:12.5px;margin:4px 0 0;width:100%}
@@ -644,7 +645,32 @@ function verifyIt(){
     dl([["Guest program ELF sha256", ex.guest_elf_sha256 ? h("span", {class:"hash"}, ex.guest_elf_sha256) : "not pinned"],
         ["Airbender guest sha256", ex.airbender_guest_sha256 ? h("span", {class:"hash"}, ex.airbender_guest_sha256) : "not pinned"],
         ["CI rebuild of the guest program", v.ci ? ext(v.ci, "CI run") : "no link configured"]]),
-    h("p", null, "How each key is derived: ", v.derive_url ? ext(v.derive_url, "docs/rollup/security_sheet.md") : "docs/rollup/security_sheet.md"));
+    codeTable(v, names),
+    h("p", null, "How each key is derived: ", v.derive_url ? ext(v.derive_url, "docs/rollup/security_sheet.md") : "docs/rollup/security_sheet.md",
+      v.derive_code ? [" · code hashes: ", codeLink(v) ? ext(codeLink(v), v.derive_code.split("#")[0]) : v.derive_code] : null));
+}
+// derive_code sits beside derive in the same repository
+function codeLink(v){ return v.derive_url && v.derive && v.derive_url.endsWith(v.derive) ? v.derive_url.slice(0, -v.derive.length) + v.derive_code : null; }
+// runtime code hashes on chain against the pinned ones; a diffs entry wins
+function codeRows(v, names){
+  const on = v.onchain || {}, ex = v.expected || {}, diffs = new Set(on.diffs || []), legs = on.legs || [];
+  const same = (a, b) => b == null ? null : a != null && String(a).toLowerCase() === String(b).toLowerCase();
+  const row = (what, a, b, key) => ({what, a, b, ok:diffs.has(key) ? false : a == null ? null : same(a, b)});
+  const out = [row("Settlement contract", on.multi_code, ex.multi_code, "multi_code")];
+  names.forEach((n, i) => { const l = legs[i] || {}, want = ex[n] || {}, nm = (SYS[n] || [n])[0];
+    out.push(row(`${nm} verifier`, l.verifier_code, want.verifier_code, `${n} verifier_code`),
+      row(`${nm} inner verifier` + (want.inner ? ` (${want.inner})` : ""), l.inner_code, want.inner_code, `${n} inner_code`));
+    if (diffs.has(`${n} inner`)) out[out.length - 1].ok = false; });
+  return out;
+}
+function codeTable(v, names){
+  const rows = codeRows(v, names);
+  if (!rows.some(r => r.a != null || r.b != null)) return null;
+  const hc = x => x == null ? h("span", {class:"small"}, "–") : h("span", {class:"mono", title:x}, short(x));
+  return h("div", null, h("h3", null, "Code hashes"), h("div", {class:"tablewrap"}, h("table", {class:"ctab"},
+    h("thead", null, h("tr", null, h("th", null, "Code"), h("th", null, "On chain"), h("th", null, "Pinned"), h("th", null, ""))),
+    h("tbody", null, rows.map(r => h("tr", null, h("td", null, r.what), h("td", null, hc(r.a)), h("td", null, hc(r.b)),
+      h("td", null, r.ok == null ? h("span", {class:"small"}, r.b == null ? "no pinned value" : "not read yet") : h("span", {class:r.ok ? "ok" : "no"}, r.ok ? "matches" : "DIFFERS"))))))));
 }
 function panels(){ costPanel(); proofSystems(); verifyIt(); if (D.contract) $("cons").classList.remove("hidden"); if (!CONS) consList(); }
 clear($("glossBody")).append(...GLOSS.flatMap(g => [h("dt", null, g[0]), h("dd", null, g[1])]));
