@@ -365,6 +365,51 @@ PS_MOCK = "0x" + b"mock".hex() + "00" * 28
 PS_ZISK = "0x" + b"zisk-plonk-v1.3.2-alpha".hex() + "00" * 9
 
 
+class FailureKeepTest(unittest.TestCase):
+    """A failed range leaves its witnesses, index lines and logs under <run>/failures."""
+    setUp, tearDown, line, base = (DumpSourceTest.__dict__[k] for k in ("setUp", "tearDown", "line", "base"))
+
+    def loop(self, *extra):
+        loop = z6m_live.Loop(z6m_live.parse_args(self.base() + ["--dump-dir", str(self.dump), "--witness-source", "dump", *extra]))
+        self.loops.append(loop)
+        return loop
+
+    def failed(self, loop, f, t, attempt=1, err="boom"):
+        for n in range(f, t + 1):
+            (self.dump / ("%d.mfbd" % n)).write_bytes(b"w%d" % n)
+            self.line(n)
+        loop.dump.refresh()
+        job = z6m_live.Job("range", f, t, attempt, loop.store)
+        job.log = loop.logs / ("range.%s.attempt%d.log" % (job.name, attempt))
+        job.log.write_text("driver output\n")
+        (Path(loop.store) / "events.jsonl").write_text('{"stage":"fold"}\n')
+        loop.fail_job(job, 1, err)
+        return loop.R / "failures" / ("%d-%d.%d" % (f, t, attempt))
+
+    def test_failed_range_is_kept_with_witnesses_index_log_and_events(self):
+        loop = self.loop()
+        d = self.failed(loop, 5, 7)
+        self.assertEqual(sorted(x.name for x in (d / "witness").iterdir()), ["5.mfbd", "6.mfbd", "7.mfbd"])
+        self.assertEqual((d / "witness" / "6.mfbd").read_bytes(), b"w6")
+        self.assertEqual([json.loads(x)["block"] for x in (d / "index.jsonl").read_text().splitlines()], [5, 6, 7])
+        self.assertEqual((d / "driver.log").read_text(), "driver output\n")
+        self.assertIn("fold", (d / "job_events.jsonl").read_text())
+        fj = json.loads((d / "failure.json").read_text())
+        self.assertEqual((fj["error"], fj["stage"], fj["range"], fj["hashes"]["5"]), ("boom", "witness", "5-7", "0x%064x" % 5))
+
+    def test_only_the_newest_failure_keep_are_retained_and_zero_disables(self):
+        loop = self.loop("--failure-keep", "2")
+        for f in (10, 20, 30):
+            self.failed(loop, f, f + 1)
+            time.sleep(0.02)
+        self.assertEqual(sorted(x.name for x in (loop.R / "failures").iterdir()), ["20-21.1", "30-31.1"])
+        off = z6m_live.Loop(z6m_live.parse_args(self.base() + ["--dump-dir", str(self.dump), "--witness-source", "dump",
+                                                               "--run-dir", str(self.t / "run2"), "--failure-keep", "0"]))
+        self.loops.append(off)
+        self.failed(off, 40, 41)
+        self.assertFalse((off.R / "failures").exists())
+
+
 class ZiskBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

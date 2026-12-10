@@ -30,6 +30,9 @@ MAX_UNSETTLED = 2000
 ANVIL_DOWN_EXIT_S = 120
 EVENTS_KEEP_BYTES = 20 << 20
 EVENTS_ROTATE_BYTES = 50 << 20
+FAILURE_EVENTS_MAX_BYTES = 8 << 20
+FAILURE_INDEX_TAIL_BYTES = 8 << 20
+INDEX_BLOCK = re.compile(rb'\s*\{\s*"block"\s*:\s*(\d+)')
 LOG_KEEP_FILES = 500
 BROADCAST_KEEP_FILES = 20
 WORK_KEEP_S = 86400
@@ -1989,6 +1992,7 @@ class Loop:
             if job.job_failed_kind is None and stage != "settle":
                 self.emit(stage, "failed", job, durationMs=int((time.time() - job.stage_since) * 1000), error=err)
             self.emit("range", "failed", job, failedStage=stage, error=err)
+            self.guarded(self.keep_failure, job, stage, err)
             self.last_error = "%s %s: %s" % (job.name, stage, err)
             if "null_result" in err or "outside" in err:
                 self.rate_warn("window", "range %s fell out of the witness window (%s); run reset_anchor.sh (runbook)" % (job.name, err))
@@ -1997,6 +2001,73 @@ class Loop:
                 return
             return self.jump("%s %s failed: %s" % (job.kind, job.name, err))
         self.retry_at[key] = time.time() + wait
+
+    def keep_failure(self, job, stage, err):
+        """Copies the failed range's inputs and logs to <run>/failures/<range>.<attempt>; the newest failure_keep stay."""
+        keep = self.a.failure_keep
+        if keep <= 0:
+            return
+        root = self.R / "failures"
+        d = root / ("%s.%d" % (job.name, job.attempt))
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir(parents=True)
+        dump = self.a.dump_dir
+
+        def link(src, dst):
+            try:
+                os.link(src, dst)
+            except OSError:
+                try:
+                    shutil.copyfile(src, dst)
+                except OSError:
+                    pass
+        blocks = range(job.f, job.t + 1)
+        if dump:
+            (d / "witness").mkdir()
+            for n in blocks:
+                src = os.path.join(dump, "%d.mfbd" % n)
+                if os.path.isfile(src):
+                    link(src, d / "witness" / ("%d.mfbd" % n))
+            self.copy_index_lines(os.path.join(dump, "index.jsonl"), blocks, d / "index.jsonl")
+        if job.log and os.path.isfile(job.log):
+            link(job.log, d / "driver.log")
+        evf = Path(self.store) / "events.jsonl"
+        try:
+            with open(evf, "rb") as f, open(d / "job_events.jsonl", "wb") as o:
+                f.seek(min(job.ev_pos, evf.stat().st_size))
+                o.write(f.read(FAILURE_EVENTS_MAX_BYTES))
+        except OSError:
+            pass
+        hashes = {str(n): (self.dump.hashes.get(n) if self.dump else None) or job.hashes.get(n) for n in blocks}
+        atomic_write(str(d / "failure.json"), json.dumps({
+            "range": job.name, "attempt": job.attempt, "stage": stage, "error": err, "at": iso(),
+            "startedAt": iso(job.started), "hashes": hashes, "witnessSource": self.a.witness_source}, indent=1))
+        try:
+            dirs = sorted((x for x in root.iterdir() if x.is_dir()), key=lambda x: x.stat().st_mtime)
+            for x in dirs[:-keep]:
+                shutil.rmtree(x, ignore_errors=True)
+        except OSError:
+            pass
+
+    @staticmethod
+    def copy_index_lines(index, blocks, dest):
+        want = {str(n) for n in blocks}
+        try:
+            with open(index, "rb") as f:
+                size = f.seek(0, 2)
+                start = max(0, size - FAILURE_INDEX_TAIL_BYTES)
+                f.seek(start)
+                lines = f.read().split(b"\n")[1 if start else 0:]
+        except OSError:
+            return
+        keep = []
+        for ln in lines:
+            m = INDEX_BLOCK.match(ln)
+            if m and m.group(1).decode() in want:
+                keep.append(ln)
+        if keep:
+            with open(dest, "wb") as o:
+                o.write(b"\n".join(keep) + b"\n")
 
     def retry_reorg(self, job, err):
         """Test mode: a range read across a reorg runs again on the new chain; the contract stays."""
@@ -2661,6 +2732,7 @@ def parse_args(argv):
     p.add_argument("--range-align", type=int, default=0,
                    help="0 = off; else settled terminals are multiples of it: anchors land on a multiple (must divide --range-size)")
     p.add_argument("--settle-depth", type=int, default=2)
+    p.add_argument("--failure-keep", type=int, default=50, help="failed ranges whose witnesses and logs are kept under <run>/failures; 0 = off")
     p.add_argument("--settle-max-wait-s", type=int, default=60)
     p.add_argument("--parallel", type=int, default=1, help="one driver per store; only 1 is supported")
     p.add_argument("--backend", choices=("mock", "zisk"), default="mock")

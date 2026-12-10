@@ -67,6 +67,7 @@ The default `--witness-source auto` picks `dump` when `<dump-dir>/index.jsonl` e
 | `--settle-depth` | 2 | A block settles only when it is at least this far below the tip |
 | `--range-size` | 10 | Maximum blocks per settlement range: one fold tree, one wrap, one submit |
 | `--settle-max-wait-s` | 60 | Wait before a partial range settles |
+| `--failure-keep` | 50 | Failed ranges kept under `<run>/failures/<range>.<attempt>/` (witness files, dump index lines, driver log, job events, `failure.json`); 0 = off |
 | `--parallel` | 1 | Only 1 is supported (one driver per store) |
 | `--backend` | `mock` | Passed to the driver; `zisk` needs keys and a real verifier (below) |
 | `--keys-json` | none | `keys.json` from `zisk_keys.sh`; with `zisk` it or the three key flags are required, never the vector keys; its `guestElfSha256` must match `--guest-elf` (else `--elf-sha256`) |
