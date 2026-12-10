@@ -307,6 +307,13 @@ class Pages(unittest.TestCase):
         out = json.loads(subprocess.run([node, "-e", js], capture_output=True, text=True, check=True).stdout)
         self.assertEqual(out, ["bar", "zero", "none", "open", "pending"])
 
+    def test_verification_label_and_current_contract(self):
+        page = self.read("proofs_view.html")
+        self.assertIn('"Current contract "', page)
+        self.assertIn('p.verification_label || VERIFIED[p.verified] || "not verified by the tracker"', page)
+        self.assertIn('verified_l1:"verified on L1", verified_via_range:"verified through the range proof"', page)
+        self.assertNotIn("loop_warning", page)
+
     def test_eez_page_explains_before_it_lists(self):
         page = self.read("eez_view.html")
         self.assertLess(page.index("What EEZ is"), page.index("How this prover plugs in"))

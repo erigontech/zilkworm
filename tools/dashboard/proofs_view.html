@@ -171,6 +171,7 @@ tr.sub>td{padding:0;background:var(--plane);white-space:normal}
 .detail tr.hit td.n{box-shadow:inset 3px 0 0 var(--ink)}
 .detail td.pf{vertical-align:top;border-left:1px solid var(--grid);line-height:1.5}
 .detail td.pf.one{vertical-align:middle;white-space:nowrap}
+.detail td.pf .vl{color:var(--ink2);padding-left:21px}
 .detail td.pf .who{display:flex;align-items:center;gap:6px;font-weight:600;white-space:nowrap}
 .detail td.pf .who i{width:3px;height:13px;border-radius:2px;flex:none}
 .detail td.pf div{color:var(--ink2)}
@@ -320,6 +321,9 @@ const ext = (href, text, cls) => h("a", {href, target:"_blank", rel:"noopener no
 const SYS = {zisk:["ZisK", "--s2"], airbender:["Airbender", "--s1"]};
 const UNIT = {zisk:"ZisK steps", airbender:"Airbender cycles"};
 const kblock = n => `${n}-block proof`;
+const VERIFIED = {verified_l1:"verified on L1", verified_via_range:"verified through the range proof"};
+const vlabel = p => p.verification_label || VERIFIED[p.verified] || "not verified by the tracker";
+const vmark = p => h("span", {title:p.verified_detail || p.verification_detail || ""}, vlabel(p));
 const CHECK = {match:["good", "public values match"], unavailable:["idle", "block hash matches"], mismatch:["critical", "public values MISMATCH"], pending:["pending", "checking"], superseded:["idle", "superseded by a reorg"]};
 const WLBL = {"1h":"last hour", "6h":"last 6 h", "24h":"last 24 h"};
 
@@ -370,7 +374,7 @@ function contract(){
   const c = D.contract, n = D.contracts_24h, e = clear($("contract"));
   if (!c){ return; }
   const reasons = n && n.count ? Object.entries(n.by_reason).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${v} ${k}`).join(", ") : "";
-  e.append("Contract ", c.url ? ext(c.url, short(c.address), "mono") : h("span", {class:"mono"}, short(c.address)),
+  e.append("Current contract ", c.url ? ext(c.url, short(c.address), "mono") : h("span", {class:"mono"}, short(c.address)),
     " · deployed ", h("span", {title:c.reason || ""}, `${ago(D.now - c.deployed_at)} ${WHY[c.why] || "for another reason"}`),
     ` · anchored at ${int(c.anchor)} (anchor not proved) · `, h("b", null, int(c.ranges)), c.ranges === 1 ? " range accepted" : " ranges accepted",
     ...(n && n.count ? [" · ", h("span", {title:`Contracts deployed in the last 24 h: ${reasons}`}, `${int(n.count)} contract${n.count === 1 ? "" : "s"} in 24 h`)] : []));
@@ -691,11 +695,11 @@ function proofCell(p, span, first, last){
   const chk = CHECK[p.check] || ["idle", p.check || ""];
   const who = h("div", {class:"who"}, h("i", {style:`background:var(${color})`}), p.blocks === 1 ? secs(p.ms) : `${tail(lo, hi)} · ${secs(p.ms)}`);
   const file = p.size != null ? "proof file " + size(p.size) : null, steps = p.steps ? `${big(p.steps)} ${UNIT[p.system] || "steps"}` : null;
-  if (span === 1) return h("td", {class:"pf one", title:[name, kblock(1), file, p.gpu != null ? "GPU " + p.gpu : null, chk[1], steps].filter(Boolean).join(" · ")}, who);
+  if (span === 1) return h("td", {class:"pf one", title:[name, kblock(1), file, p.gpu != null ? "GPU " + p.gpu : null, chk[1], vlabel(p), steps].filter(Boolean).join(" · ")}, who);
   const facts = [file, p.gpu != null ? "GPU " + p.gpu : null, steps].filter(Boolean).join(" · ");
   const what = p.whole ? `${kblock(p.blocks)}, the whole range` : kblock(p.blocks);
-  return h("td", {class:"pf", rowspan:String(span), title: span < 4 ? [what, facts, chk[1]].join(" · ") : null}, who,
-    span > 2 ? h("div", null, what) : null, h("div", null, facts), span > 3 ? h("div", null, g(chk[0], chk[1])) : null);
+  return h("td", {class:"pf", rowspan:String(span), title: span < 4 ? [what, facts, chk[1], vlabel(p)].join(" · ") : null}, who,
+    span > 2 ? h("div", null, what) : null, h("div", null, facts), span > 3 ? h("div", null, g(chk[0], chk[1])) : null, span > 3 ? h("div", {class:"vl"}, vmark(p)) : null);
 }
 function blockTable(d, hit){
   const rows = d.block_rows || [], pr = d.proofs || [], cols = ["zisk", "airbender"].filter(k => d[k] || rows.some(r => r[k] != null));
@@ -755,7 +759,7 @@ function legFacts(k, l, d){
     h("p", null, l.state === "proved" ? [h("b", null, secs(l.ms)), " " + TOTAL[k]] : l.state === "failed" ? [h("b", null, "failed"), l.reason ? ` · ${l.reason}` : ""] : l.state === "none" ? (l.reason || "not proved") : "proving"),
     l.state === "proved" ? workLine(k, l, d) : null,
     l.state === "proved" ? h("p", null, l1.concat(rest.flatMap(x => [" · ", x]))) : null,
-    l.state === "proved" && chk ? h("p", null, chk) : null);
+    l.state === "proved" && (chk || l.verified || l.verification_label) ? h("p", null, chk, chk && (l.verified || l.verification_label) ? " · " : null, l.verified || l.verification_label ? vmark(l) : null) : null);
 }
 function detail(d, hit){
   if (!d) return h("div", {class:"empty"}, "Loading the blocks…");
