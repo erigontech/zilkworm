@@ -37,7 +37,7 @@ button{font:inherit;color:inherit}
 h1,h2,h3{margin:0;font-weight:inherit}
 p{margin:0}
 .hidden{display:none!important}
-.mono{font-family:var(--mono);font-size:.92em}
+.mono{font-family:var(--mono);font-size:max(.92em,13px)}
 .muted{color:var(--ink3)}
 .small{font-size:13px;color:var(--ink2)}
 .wrap{max-width:var(--w);margin:0 auto;padding:0 var(--pad)}

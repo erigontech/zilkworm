@@ -104,6 +104,13 @@ class NodePage(unittest.TestCase):
         self.assertIn('h("table", {class:"tt", title:cpuWhat}', cpu)  # cores, model and sampling live in the hover
         self.assertEqual(cpu.count('class:"k"'), 1)
         self.assertNotIn("Node memory, process", idx)
+        st = idx[idx.index("// storage: the Zilkworm database"):idx.index("const bx = st.box;")]
+        self.assertIn('h("td", {class:"k"}, "Zilkworm database")', st)  # one item: database and free space
+        self.assertIn('" free"', st)
+        for gone in ("total_gib", "% free", "mkey(", '+ " disk"'):
+            self.assertNotIn(gone, st)
+        self.assertIn('!/^(system|export)/i.test(k)', st)  # no system disk line
+        self.assertIn('"dev", "mount"', read("public_mode.py"))  # device and mount stay off the public copy
 
 
 def replay_panels():

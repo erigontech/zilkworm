@@ -353,21 +353,14 @@ function render(){
       h("tr", null, h("td", {colspan:"2"}, h("div", {class:"meter"}, h("i", {style:`width:${Math.min(100, pa)}%;background:var(--ink)`}), h("i", {style:`width:${pf}%;background:var(--rule2)`})),
         mkey([["--ink", "process", `${fmt(nd.anon_gib, 1)} GiB`], ["--rule2", "page cache", `${fmt(nd.file_gib, 1)} GiB`], ["--rule", "free", `${fmt(Math.max(0, cp - nd.mem_gib), 1)} GiB`]]))))));
   }
-  const fs = new Map();
-  for (const [k, v] of disks){ const key = v.dev ?? k; if (!fs.has(key)) fs.set(key, []); fs.get(key).push([k, v]); }
-  if (fs.size){
-    const body = h("tbody");
-    for (const grp of fs.values()){
-      const v0 = grp[0][1], free = Math.max(0, 100 - v0.pct), mount = grp.find(([, v]) => v.mount);
-      const total = v0.total_gib ?? v0.free_g * 100 / Math.max(1, v0.pct === 100 ? 1 : 100 - v0.pct), used = v0.used_gib ?? total - v0.free_g;
-      const sz = ex => grp.filter(([k, v]) => !v.mount && v.size_gib != null && /^export/i.test(k) === ex).reduce((a, [, v]) => a + v.size_gib, 0);
-      const db = sz(false), exp = sz(true), gib = g => g < 10 ? `${fmt(g, 1)} GiB` : `${int(Math.round(g))} GiB`, pc = g => g / total * 100;
-      const segs = [["--ink", "database", db]].concat(exp ? [["--rule2", "exports", exp]] : [], [["--rule", "free", Math.max(0, total - used)]]);
-      body.append(h("tr", {title:"database = node store + extent dirs; exports = witnesses, diffs, checkpoints; refreshed every 2 min"}, h("td", {class:"k"}, (mount ? mount[0] : grp[0][0]) + " disk"), h("td", {class:"v"}, `${gib(total)} · `, h("b", null, `${free}% free`))),
-        h("tr", null, h("td", {colspan:"2"}, h("div", {class:"meter"}, ...segs.slice(0, -1).filter(x => x[2] > 0).map(([c, , g]) => h("i", {style:`width:${pc(g)}%;background:var(${c})`}))),
-          mkey(segs.map(([c, t, g]) => [c, t, gib(g)])), v0.pct >= 80 ? h("div", {class:"small"}, `disk ${v0.pct}% full`) : null)));
-    }
-    out.push(h("table", {class:"tt"}, h("thead", null, h("tr", null, h("th", {colspan:"2"}, "Storage"))), body));
+  // storage: the Zilkworm database and the free space beside it
+  const dbs = disks.filter(([k, v]) => v.mount !== true && !/^(system|export)/i.test(k) && v.size_gib != null);
+  if (dbs.length){
+    const db = dbs.reduce((a, [, v]) => a + v.size_gib, 0), free = dbs[0][1].free_g, gib = g => g < 10 ? `${fmt(g, 1)} GiB` : `${int(Math.round(g))} GiB`;
+    out.push(h("table", {class:"tt", title:"node store and extent dirs; refreshed every 2 min"}, h("thead", null, h("tr", null, h("th", {colspan:"2"}, "Storage"))), h("tbody", null,
+      h("tr", null, h("td", {class:"k"}, "Zilkworm database"), h("td", {class:"v"}, h("span", {class:"mono"}, gib(db)), " · ", h("span", {class:"mono"}, gib(free)), " free")),
+      free != null ? h("tr", null, h("td", {colspan:"2"}, h("div", {class:"meter", role:"img", "aria-label":`database ${gib(db)}, ${gib(free)} free`},
+        h("i", {style:`width:${db / (db + free) * 100}%;background:var(--ink)`})))) : null)));
   }
   const bx = st.box;
   if (bx){

@@ -43,6 +43,11 @@ class Floor(unittest.TestCase):
                     if v < FLOOR:
                         bad.append((p, i, v))
         self.assertEqual(bad, [])
+        with open(os.path.join(HERE, "ui.css")) as f:
+            css = f.read()
+        self.assertIn(".mono{font-family:var(--mono);font-size:max(.92em,13px)}", css)  # em sizes keep the floor
+        for m in re.finditer(r"font-size:\s*(0?\.\d+)em", css):
+            self.fail("relative size without a floor: " + css[max(0, m.start() - 40):m.end()])
 
     def test_desktop_running_text_is_13_px_or_more(self):
         with open(os.path.join(HERE, "ui.css")) as f:
