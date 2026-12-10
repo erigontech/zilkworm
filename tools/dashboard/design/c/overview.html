@@ -1,0 +1,420 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>zilkworm-node</title>
+<link rel="stylesheet" href="/design/c/style.css">
+</head>
+<body>
+<header class="top" id="top"></header>
+<main class="content">
+  <section class="glass hero" aria-labelledby="pageH">
+    <div class="htop">
+      <span class="pill" id="status" role="status"></span><span class="why" id="statusWhy"></span>
+      <span class="grow"></span>
+      <div class="seg" id="win" role="group" aria-label="Number of blocks to show">
+        <button type="button" data-n="100">100 blocks</button><button type="button" data-n="300">300 blocks</button><button type="button" data-n="600">600 blocks</button>
+      </div>
+    </div>
+    <h1 id="pageH" style="margin-top:16px">Overview</h1>
+    <div class="ovhero">
+      <div title="Gas the node executed per second of block execution; this is the node's speed, not proving speed">
+        <div class="eyebrow">Throughput</div>
+        <div class="big" id="heroV">–</div>
+        <div class="bigfoot"><b>node execution, not proving</b> · <span id="heroS"></span></div>
+        <div class="tick" style="margin-top:20px">
+          <div><div class="eyebrow">Last block processed</div><div class="bn" id="headV" style="margin-top:8px">–</div></div>
+        </div>
+        <div class="bigfoot"><b id="lastV">–</b> <span id="lastS"></span></div>
+        <svg id="heroSpark" class="chart" style="height:64px;margin-top:14px" aria-hidden="true"></svg>
+        <div class="foot2">throughput, 20-block rolling, over the blocks shown</div>
+      </div>
+      <div>
+        <div class="eyebrow">Block time, ms</div>
+        <div class="bt">
+          <div><div class="k">mean</div><div class="v" id="btMean">–</div></div>
+          <div title="p50, nearest rank: value number ceil(p/100 * n) of the n sorted values"><div class="k">p50</div><div class="v" id="btP50">–</div></div>
+          <div title="p95, nearest rank: value number ceil(p/100 * n) of the n sorted values"><div class="k">p95</div><div class="v" id="btP95">–</div></div>
+          <div title="p99, nearest rank: value number ceil(p/100 * n) of the n sorted values"><div class="k">p99</div><div class="v" id="btP99">–</div></div>
+        </div>
+        <div class="heights" style="grid-template-columns:repeat(2,minmax(0,1fr))">
+          <div class="ht" title="Highest block covered by a range proof from both ZisK and Airbender"><div class="eyebrow">Proved through</div><div class="v" id="kProved">–</div><div class="f" id="kProvedF">loading</div></div>
+          <div class="ht" title="Highest block whose range is settled 2 of 2 on the settlement chain"><div class="eyebrow">Settled through</div><div class="v" id="kSettled">–</div><div class="f" id="kSettledF">loading</div></div>
+          <div class="ht"><div class="eyebrow">Gas per block, mean</div><div class="v" id="miniGas">–</div><div class="f">steady blocks</div></div>
+          <div class="ht"><div class="eyebrow">Txs per block, mean</div><div class="v" id="miniTxs">–</div><div class="f">live blocks</div></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div class="ovgrid">
+    <div class="col">
+    <section class="glass panel" aria-labelledby="blocksH">
+      <div class="phead"><h2 id="blocksH">Recent blocks</h2><span class="sub" id="perSub"></span>
+        <span class="legend" style="margin:0 0 0 auto"><span><i class="box" style="background:var(--edge2)"></i>catching up</span></span>
+        <button class="btn" id="tableToggle" type="button" aria-pressed="false">Table</button></div>
+      <div id="charts" class="multi">
+        <div class="mcell" tabindex="0" aria-label="Block processing time; use the arrow keys to move between blocks"><div class="mt"><b><i style="background:var(--accent)"></i>Block processing time</b>ms <span id="clipNote"></span></div><svg class="chart" id="cPay"></svg></div>
+        <div class="mcell" tabindex="0" aria-label="Throughput; use the arrow keys to move between blocks"><div class="mt"><b><i style="background:var(--air)"></i>Throughput</b>Mgas/s, 20-block rolling</div><svg class="chart" id="cMgas"></svg></div>
+        <div class="mcell" tabindex="0" aria-label="Page-cache faults; use the arrow keys to move between blocks"><div class="mt"><b><i style="background:var(--zisk)"></i>Page-cache faults</b>per block, major faults while processing</div><svg class="chart" id="cFlt"></svg></div>
+        <div class="mcell" tabindex="0" aria-label="Disk reads; use the arrow keys to move between blocks"><div class="mt"><b><i style="background:var(--c4)"></i>Disk reads</b>MiB per block <span id="rdNote"></span></div><svg class="chart" id="cRd"></svg></div>
+      </div>
+      <div id="perTable" class="ptbl hidden"></div>
+    </section>
+    <section class="glass panel" aria-labelledby="txH">
+      <div class="phead"><h2 id="txH">Txfeed</h2><span class="sub" id="txfSub"></span></div>
+      <div id="txf"></div>
+    </section>
+    </div>
+    <div class="side">
+      <section class="glass panel" aria-labelledby="sysH">
+        <div class="phead"><h2 id="sysH">System</h2><span class="sub" id="sysSub"></span></div>
+        <div class="rings" id="rings"></div>
+        <div id="svc"></div>
+      </section>
+      <section class="glass panel" aria-labelledby="stH">
+        <div class="phead"><h2 id="stH">Processing stages</h2><span class="sub">average ms per block, steady blocks</span></div>
+        <div class="bars" id="phases"></div>
+      </section>
+    <section class="glass panel" aria-labelledby="errH">
+        <div class="phead"><h2 id="errH">Recent errors</h2><span class="sub">last 30 min</span><span class="grow"></span><a class="btn" href="/#logs">Open logs</a></div>
+        <div id="errList"></div>
+        <dl class="hkv" aria-label="Node log counts">
+          <div title="Blocks the node reported VALID since the dashboard started reading its log (up to its last 32 MiB)"><dt>Valid</dt><dd id="hValid">–</dd></div>
+          <div title="Blocks the node reported INVALID, counted over the same log"><dt>Invalid</dt><dd id="hInv">–</dd></div>
+          <div title="Node log lines from the last 30 min that show an INVALID payload, a root mismatch or a crash"><dt>Errors</dt><dd id="hErr">–</dd></div>
+          <div id="hUpItem" title="Age of the node process"><dt>Uptime</dt><dd id="hUp">–</dd></div>
+        </dl>
+      </section>
+    </div>
+  </div>
+</main>
+<div class="tooltip" id="tip"></div>
+<script src="/design/c/app.js"></script>
+<script>
+"use strict";
+UI.shell("overview");
+const {$, h, s, clear, int, fmt, css, icon, ICONS} = UI;
+const store = UI.store;
+function dur(sec){ if (sec == null) return "–"; const d=Math.floor(sec/86400), hh=Math.floor(sec%86400/3600), m=Math.floor(sec%3600/60);
+  return d ? `${d}d ${hh}h` : hh ? `${hh}h ${m}m` : `${m}m ${Math.floor(sec%60)}s`; }
+function q(xs, p){ if (!xs.length) return null; const a = xs.slice().sort((x,y)=>x-y); return a[Math.min(a.length-1, Math.max(0, Math.ceil(p/100*a.length) - 1))]; }
+function bulkMax(vs, m){ const p95 = q(vs, 95), p50 = q(vs, 50); if (p95 == null || !(p95 > 0)) return m*1.08 || 1; return m > p95*3 ? Math.max(p95*2.5, p50*4) : m*1.08; }
+function niceTicks(max, count=4){
+  if (!(max > 0)) return {max:1, ticks:[0,1]};
+  const raw = max/count, p = Math.pow(10, Math.floor(Math.log10(raw))), m = raw/p;
+  const step = (m <= 1 ? 1 : m <= 2 ? 2 : m <= 2.5 ? 2.5 : m <= 5 ? 5 : 10) * p;
+  const top = Math.ceil(max/step - 1e-9) * step, ticks = [];
+  for (let v = 0; v <= top + step/1e6; v += step) ticks.push(+v.toFixed(6));
+  return {max: top, ticks};
+}
+const tickFmt = v => v >= 10000 ? (v/1000).toLocaleString("en-US") + "K" : v.toLocaleString("en-US");
+
+let S = null, N = +(store.get("zdash.n") || 300), hoverBlock = null, lastOk = 0, lastErr = "", tableView = false;
+if (![100,300,600].includes(N)) N = 300;
+function paintSeg(){ for (const b of $("win").querySelectorAll("button")) b.setAttribute("aria-pressed", String(+b.dataset.n === N)); }
+$("win").onclick = e => { const b = e.target.closest("button"); if (!b) return; N = +b.dataset.n; store.set("zdash.n", String(N)); paintSeg(); tick(); };
+$("tableToggle").onclick = () => { tableView = !tableView; $("tableToggle").setAttribute("aria-pressed", String(tableView));
+  $("tableToggle").textContent = tableView ? "Charts" : "Table"; $("charts").classList.toggle("hidden", tableView); $("perTable").classList.toggle("hidden", !tableView); if (S) render(); };
+
+function rows(){
+  const ROLL = 20, win = []; let g = 0, t = 0;
+  return (S.series || []).slice(-N).map(p => {
+    const r = {block:p[0], pay:p[1], lag:p[2]/1000, gas:p[3], txs:p[4], follow:p[2] < 12000 && !p[5], warm:!!p[5], roll:null, flt:p[6] ?? null, rd:p[7] ?? null};
+    if (r.follow){ win.push(r); g += r.gas; t += r.pay; if (win.length > ROLL){ const o = win.shift(); g -= o.gas; t -= o.pay; } }
+    if (win.length >= 5 && t > 0) r.roll = g / (t/1000);
+    return r;
+  });
+}
+function endLabels(svg, ends, x, top, bottom){
+  const GAP = 13; ends.sort((a, b) => a.y - b.y);
+  for (let i = 1; i < ends.length; i++) ends[i].y = Math.max(ends[i].y, ends[i-1].y + GAP);
+  const over = ends.length ? ends[ends.length-1].y - (bottom + 4) : 0;
+  if (over > 0) for (let i = ends.length-1; i >= 0; i--) ends[i].y = Math.min(ends[i].y, i === ends.length-1 ? ends[i].y - over : ends[i+1].y - GAP);
+  for (const e of ends){ const t = s("text", {x, y:Math.max(top + 4, e.y) + 3.5, ...e.a}, svg); t.textContent = e.text; }
+}
+const PANELS = [];
+function panel(svg, data, opt){
+  clear(svg);
+  const col = css(opt.color), w = svg.clientWidth || 400, H = opt.height, L = 40, R = 62, T = 8, B = 22;
+  svg.setAttribute("viewBox", `0 0 ${w} ${H}`); svg.setAttribute("height", H);
+  const n = data.length, pw = w - L - R, ph = H - T - B;
+  const x = i => L + (n > 1 ? pw * i/(n-1) : pw/2);
+  const {max, ticks} = niceTicks(opt.max, opt.ticks || 3);
+  const y = v => T + ph - ph * Math.min(v, max)/max;
+  const step = pw/Math.max(1, n-1);
+  let run = null;
+  data.forEach((r, i) => {
+    if (!r.follow && run == null) run = i;
+    if ((r.follow || i === n-1) && run != null){ const end = r.follow ? i-1 : i;
+      s("rect", {x: x(run) - step/2, y:T, width: Math.max(2, x(end)-x(run) + step), height:ph, fill:css("--edge"), rx:4}, svg); run = null; }
+  });
+  for (let i = 1; i < n; i++){ const gap = data[i].block - data[i-1].block - 1; if (gap <= 0) continue;
+    s("line", {x1:x(i)-step/2, x2:x(i)-step/2, y1:T, y2:T+ph, stroke:css("--axis"), "stroke-width":1, "stroke-dasharray":"3 3"}, svg);
+    if (opt.gapLabels){ const t = s("text", {x:x(i)-step/2 - 4, y:T+10, "text-anchor":"end"}, svg); t.textContent = `${int(gap)} blocks synced`; } }
+  for (const v of ticks){
+    s("line", {x1:L, x2:L+pw, y1:y(v), y2:y(v), stroke: css(v === 0 ? "--axis" : "--grid"), "stroke-width":1, "stroke-dasharray":v === 0 ? null : "2 4"}, svg);
+    const t = s("text", {x:L-7, y:y(v)+3.5, "text-anchor":"end"}, svg); t.textContent = tickFmt(v);
+  }
+  const ends = [];
+  for (const ref of (opt.refs || [])){
+    if (ref.v == null || ref.v > max) continue;
+    s("line", {x1:L, x2:L+pw, y1:y(ref.v), y2:y(ref.v), stroke:col, "stroke-width":1, "stroke-dasharray":"5 4", "stroke-opacity":.8}, svg);
+    ends.push({y:y(ref.v), text:ref.label, a:{fill:css("--ink2")}});
+  }
+  const val = opt.value; let d = "", area = "", seg = [];
+  const flush = () => { if (seg.length > 1){ area += "M" + x(seg[0]) + " " + y(0) + seg.map(i => "L" + x(i).toFixed(1) + " " + y(val(data[i])).toFixed(1)).join("") + "L" + x(seg[seg.length-1]) + " " + y(0) + "Z"; } seg = []; };
+  data.forEach((r, i) => { const v = val(r); if (v == null){ flush(); return; } d += (seg.length ? "L" : "M") + x(i).toFixed(1) + " " + y(v).toFixed(1); seg.push(i); });
+  flush();
+  if (area) s("path", {d:area, fill:UI.gradient(svg, col, .38, .02)}, svg);
+  s("path", {d, fill:"none", stroke:col, "stroke-width":1.8, "stroke-linejoin":"round", "stroke-linecap":"round"}, svg);
+  if (opt.clipEl) opt.clipEl.textContent = data.some(r => val(r) != null && val(r) > max) ? `· peaks above ${tickFmt(max)} are cut off (hover for the value)` : "";
+  for (let i = n-1; i >= 0; i--){ const v = val(data[i]); if (v == null) continue;
+    s("circle", {cx:x(i), cy:y(v), r:4, fill:col, stroke:css("--page"), "stroke-width":2}, svg);
+    ends.push({y:y(v), text:opt.endFmt(v), a:{fill:css("--ink"), class:"endl"}});
+    break; }
+  endLabels(svg, ends, L+pw+6, T, T+ph);
+  if (n > 1){
+    const k = Math.max(2, Math.min(4, n, Math.floor(pw/110) + 1));
+    for (let j = 0; j < k; j++){ const i = Math.round((n-1) * j/(k-1)); const t = s("text", {x:x(i), y:H-5, "text-anchor": j === 0 ? "start" : j === k-1 ? "end" : "middle"}, svg); t.textContent = int(data[i].block); }
+  }
+  const g = s("g", {visibility:"hidden"}, svg);
+  const line = s("line", {y1:T, y2:T+ph, stroke:css("--ink3"), "stroke-width":1, "stroke-dasharray":"3 3"}, g);
+  const dot = s("circle", {r:4.5, fill:col, stroke:css("--page"), "stroke-width":2}, g);
+  const hit = s("rect", {x:L, y:0, width:pw, height:H, fill:"transparent"}, svg);
+  hit.addEventListener("pointermove", e => { const r = svg.getBoundingClientRect(); const i = Math.round((e.clientX - r.left - L)/pw * (n-1)); setHover(Math.max(0, Math.min(n-1, i)), e); });
+  hit.addEventListener("pointerleave", () => setHover(null));
+  PANELS.push({show(i){ if (i == null){ g.setAttribute("visibility","hidden"); return; } const v = val(data[i]);
+    line.setAttribute("x1", x(i)); line.setAttribute("x2", x(i));
+    if (v == null) dot.setAttribute("visibility","hidden"); else { dot.setAttribute("visibility","visible"); dot.setAttribute("cx", x(i)); dot.setAttribute("cy", y(v)); }
+    g.setAttribute("visibility","visible"); }, x});
+}
+let DATA = [];
+function setHover(i, ev){
+  hoverBlock = i == null ? null : DATA[i].block;
+  for (const p of PANELS) p.show(i);
+  const tip = $("tip");
+  if (i == null){ tip.classList.remove("on"); return; }
+  const r = DATA[i], row = (c, v, l) => h("div", {class:"tr"}, c ? h("i", {class:"lk", style:`background:var(${c})`}) : null, h("b", null, v), h("span", null, l));
+  clear(tip).append(h("div", {class:"th"}, `Block ${int(r.block)}` + (r.follow ? "" : " · syncing")),
+    row("--accent", fmt(r.pay) + " ms", "processing"), row("--air", r.roll == null ? "–" : fmt(r.roll, 0) + " Mgas/s", "throughput"),
+    r.flt != null ? row("--zisk", int(r.flt), "page-cache faults") : null, r.rd != null ? row("--c4", fmt(r.rd, 1) + " MiB", "disk reads") : null,
+    row(null, fmt(r.lag) + " s", "delay"), h("div", {class:"th", style:"margin:4px 0 0"}, `${fmt(r.gas)} Mgas · ${r.txs} txs`));
+  tip.classList.add("on");
+  let px, py;
+  if (ev){ px = ev.clientX; py = ev.clientY; } else { const b = $("cPay").getBoundingClientRect(); px = b.left + PANELS[0].x(i); py = b.top + 20; }
+  tip.style.left = Math.max(8, Math.min(innerWidth - tip.offsetWidth - 8, px + 14)) + "px";
+  tip.style.top = Math.max(8, Math.min(innerHeight - tip.offsetHeight - 8, py + 14)) + "px";
+}
+for (const pnl of document.querySelectorAll(".mcell")){
+  pnl.addEventListener("keydown", e => {
+    if (!DATA.length) return;
+    let i = hoverBlock == null ? DATA.length-1 : DATA.findIndex(r => r.block === hoverBlock);
+    if (e.key === "ArrowLeft") i = Math.max(0, i-1); else if (e.key === "ArrowRight") i = Math.min(DATA.length-1, i+1);
+    else if (e.key === "Home") i = 0; else if (e.key === "End") i = DATA.length-1; else if (e.key === "Escape"){ setHover(null); return; } else return;
+    e.preventDefault(); setHover(i);
+  });
+  pnl.addEventListener("blur", () => setHover(null));
+}
+
+const STAGES = {exec:"Execution", reap:"Memory cleanup (after reply)", prewarm:"State prewarm", root:"State root", prefetch:"Prefetch", bal:"Access list",
+  front:"Pre-processing", parse:"Parse payload", decode:"Decode", sync:"Sync wait", note:"Bookkeeping", senders:"Sender recovery",
+  setup:"Setup", ancestors:"Ancestors", hdr:"Header checks", tail:"Finalize", witness:"Witness", probe:"Probe", teardown:"Teardown",
+  cache_merge:"Cache merge", writeset:"Write set", body_enc:"Body encoding", undo_proj:"Undo log", pool_note:"Tx pool", reap_inline:"Commit (inline)"};
+function setStatus(kind, text, why){
+  const p = clear($("status")); p.className = "pill " + kind; p.append(h("span", {class:"pulse", "aria-hidden":"true"}), text);
+  $("statusWhy").textContent = why || "";
+}
+function cpuChart(svg, vals, step){
+  clear(svg);
+  const n = vals.length, w = svg.clientWidth || 300, H = 60, L = 34, R = 6, T = 4, B = 14, pw = w - L - R, ph = H - T - B;
+  svg.setAttribute("viewBox", `0 0 ${w} ${H}`);
+  if (n < 2) return;
+  const agoT = sec => sec >= 60 ? `${Math.round(sec/60)} min ago` : `${Math.round(sec)} s ago`;
+  const {max, ticks} = niceTicks(Math.max(100, ...vals), 2);
+  const x = i => L + pw * i/(n-1), y = v => T + ph - ph * Math.min(v, max)/max;
+  for (const v of ticks){ s("line", {x1:L, x2:L+pw, y1:y(v), y2:y(v), stroke:css(v === 0 ? "--axis" : "--grid"), "stroke-dasharray":v ? "2 4" : null}, svg);
+    const t = s("text", {x:L-6, y:y(v)+3.5, "text-anchor":"end"}, svg); t.textContent = v + "%"; }
+  const a = s("text", {x:L, y:H-2}, svg); a.textContent = agoT((n-1)*step); const b = s("text", {x:L+pw, y:H-2, "text-anchor":"end"}, svg); b.textContent = "now";
+  const pts = vals.map((v, i) => x(i).toFixed(1) + " " + y(v).toFixed(1)), col = css("--accent");
+  s("path", {d:`M${x(0)} ${y(0)}L` + pts.join("L") + `L${x(n-1)} ${y(0)}Z`, fill:UI.gradient(svg, col, .35, 0)}, svg);
+  s("path", {d:"M" + pts.join("L"), fill:"none", stroke:col, "stroke-width":1.8, "stroke-linejoin":"round"}, svg);
+  s("circle", {cx:x(n-1), cy:y(vals[n-1]), r:3.5, fill:col}, svg);
+}
+function heroSpark(data){
+  const svg = $("heroSpark"); clear(svg); const w = svg.clientWidth || 500, H = 64, n = data.length; svg.setAttribute("viewBox", `0 0 ${w} ${H}`);
+  const vs = data.map(r => r.roll), ok = vs.filter(v => v != null); if (ok.length < 2) return;
+  const p99 = q(ok, 99) || 1, mx = Math.max(...ok) > p99 * 1.6 ? p99 * 1.25 : Math.max(...ok) * 1.05, col = css("--accent");
+  const x = i => w * i / Math.max(1, n - 1), y = v => H - 3 - (H - 8) * Math.min(v, mx) / mx;
+  let d = "", a = "", seg = [];
+  const flush = () => { if (seg.length > 1) a += `M${x(seg[0])} ${H}` + seg.map(i => `L${x(i).toFixed(1)} ${y(vs[i]).toFixed(1)}`).join("") + `L${x(seg[seg.length-1])} ${H}Z`; seg = []; };
+  vs.forEach((v, i) => { if (v == null){ flush(); return; } d += (seg.length ? "L" : "M") + x(i).toFixed(1) + " " + y(v).toFixed(1); seg.push(i); }); flush();
+  s("path", {d:a, fill:UI.gradient(svg, col, .4, 0)}, svg); s("path", {d, fill:"none", stroke:col, "stroke-width":2.2, "stroke-linejoin":"round"}, svg);
+}
+function ring3(frac, color, text, sub, label, foot){
+  const svg = s("svg", {"aria-hidden":"true"});
+  requestAnimationFrame(() => UI.ring(svg, frac, css(color), {size:84, width:9, text, sub, fs:16}));
+  return h("div", {class:"rg3"}, svg, h("div", {class:"k"}, label), h("div", {class:"f"}, foot));
+}
+const kvc = (label, value, unit, title) => h("div", {title: title || ""}, h("div", {class:"k"}, label), h("div", {class:"v"}, value, unit ? h("small", null, unit) : null));
+const mkey = items => h("div", {class:"mkey"}, ...items.map(([c, t, v]) => h("span", null, h("i", {style:`background:var(${c})`}), t, v != null ? h("b", null, v) : null)));
+
+let lastHead = null;
+function renderChrome(){
+  const st = S.status || {}, node = S.node_container ? (st.containers || {})[S.node_container] : null, bad = S.bad || [];
+  const down = S.node_container && (!node || node.status !== "running"), stale = S.log_age_s != null && S.log_age_s > 300;
+  const kind = down ? "critical" : !S.last ? "idle" : stale || !S.following ? "warning" : "good";
+  setStatus(kind, down ? "Node " + (node ? node.status : "not found") : !S.last ? "No blocks yet" : stale ? "Log is quiet" : S.following ? "In sync" : "Syncing",
+    S.network ? `Gnosis execution node, ${S.network}` : "");
+  const stc = S.statuses || {}, inv = stc.INVALID || 0;
+  $("hErr").textContent = int(bad.length); $("hValid").textContent = int(stc.VALID || 0); $("hInv").textContent = int(inv);
+  const upS = node && node.status === "running" ? (node.proc_up_s ?? (S.build ? Math.min(S.build.since_s, node.up_s) : node.up_s)) : null;
+  const upV = upS ?? (S.build ? S.build.since_s : null);
+  $("hUp").textContent = dur(upV); $("hUpItem").classList.toggle("hidden", upV == null);
+  UI.network(S.network);
+  document.title = "zilkworm-node" + (S.network ? " · " + S.network : "");
+}
+function render(){
+  renderChrome();
+  const st = S.status || {}, bad = S.bad || [], wn = S.wn, data = rows(); DATA = data;
+  clear($("heroV")).append(wn && wn.mgas_s != null ? fmt(wn.mgas_s) : "–", h("small", null, "Mgas/s"));
+  const stl = (S.stalls || []).slice(-3).map(x => `${int(x[0])} +${int(x[1])} blocks (${Math.round(x[2] / 60)} min)`).join(", ");
+  $("heroS").textContent = (wn ? `average over the last ${wn.n} steady blocks` : "no steady blocks yet") + (S.warm_left ? ` · warming up: ${S.warm_left} blocks left, not counted` : "") + (stl ? ` · stalled at ${stl}` : "");
+  clear($("miniGas")).append(wn ? fmt(wn.mgas_blk) : "–", h("small", {style:"font:600 12px var(--sans);color:var(--ink2);margin-left:4px"}, "Mgas"));
+  const live = data.filter(r => r.follow);
+  clear($("miniTxs")).append(live.length ? fmt(live.reduce((a, r) => a + r.txs, 0) / live.length, 0) : "–", h("small", {style:"font:600 12px var(--sans);color:var(--ink2);margin-left:4px"}, "txs"));
+  const L = S.last;
+  if (L){
+    if (L.block !== lastHead){ lastHead = L.block; clear($("headV")).append(h("span", {class:"flip"}, int(L.block))); }
+    $("lastV").textContent = `${fmt(L.pay)} ms`;
+    $("lastS").textContent = `· ${fmt(L.lag/1000)} s delay · ${fmt(L.gas/1e6)} Mgas · ${L.txs} txs`;
+  }
+  heroSpark(data);
+  for (const [id, k] of [["btMean","mean"], ["btP50","p50"], ["btP95","p95"], ["btP99","p99"]]) $(id).textContent = wn ? fmt(wn[k]) : "–";
+
+  PANELS.length = 0;
+  $("perSub").textContent = `${data.length} blocks`;
+  if (!tableView){
+    const pays = data.filter(r => r.follow).map(r => r.pay), pmax = Math.max(...data.map(r => r.pay), 1);
+    panel($("cPay"), data, {color:"--accent", height:170, clipEl:$("clipNote"), gapLabels:true, max: bulkMax(pays, pmax), value:r => r.pay, endFmt:v => fmt(v) + " ms",
+      refs: wn ? [{v:wn.p50, label:`p50 ${fmt(wn.p50)}`}, {v:wn.p95, label:`p95 ${fmt(wn.p95)}`}] : []});
+    const rolls = data.map(r => r.roll).filter(v => v != null), r99 = q(rolls, 99) || 1, rmax = Math.max(1, ...rolls);
+    panel($("cMgas"), data, {color:"--air", height:170, max: rmax > r99*1.6 ? r99*1.25 : rmax*1.08, value:r => r.roll, endFmt:v => fmt(v, 0),
+      refs: wn && wn.mgas_s != null ? [{v:wn.mgas_s, label:`avg ${fmt(wn.mgas_s, 0)}`}] : []});
+    const sc = vs => { const p = q(vs, 99) || 1, m = Math.max(1, ...vs); return m > p*1.6 ? p*1.25 : m*1.08; };
+    const flts = data.map(r => r.flt).filter(v => v != null), rds = data.map(r => r.rd).filter(v => v != null);
+    panel($("cFlt"), data, {color:"--zisk", height:170, max:sc(flts), value:r => r.flt, endFmt:v => int(Math.round(v))});
+    $("rdNote").textContent = rds.length ? "" : "· not logged by this build yet";
+    $("cRd").classList.toggle("hidden", !rds.length);
+    if (rds.length) panel($("cRd"), data, {color:"--c4", height:170, max:sc(rds), value:r => r.rd, endFmt:v => fmt(v, 1) + " MiB"});
+    if (hoverBlock != null){ const i = data.findIndex(r => r.block === hoverBlock); if (i >= 0) for (const p of PANELS) p.show(i); }
+  } else {
+    clear($("perTable")).append(h("table", null,
+      h("thead", null, h("tr", null, ["Block","Time ms","Throughput Mgas/s","Mgas","Txs","Delay s"].map(c => h("th", null, c)))),
+      h("tbody", null, data.slice().reverse().map(r => h("tr", null, h("td", null, int(r.block)), h("td", null, fmt(r.pay)), h("td", null, r.roll == null ? "–" : fmt(r.roll, 0)),
+        h("td", null, fmt(r.gas)), h("td", null, String(r.txs)), h("td", null, fmt(r.lag)))))));
+  }
+
+  const ph = S.phases || [], top = ph.length ? ph[0][1] : 1;
+  clear($("phases")).append(...ph.flatMap(([k, v]) => [h("span", {class:"n", title:k}, STAGES[k] || k),
+    h("div", null, h("div", {class:"bar", style:`width:${Math.max(0.5, v/top*100)}%`})), h("span", {class:"v"}, fmt(v, 2), h("small", null, "ms"))]));
+  if (!ph.length) $("phases").append(h("span", {class:"n"}, "no steady blocks yet"));
+
+  // system: three rings, then the CPU trace, memory and every disk
+  const out = [], rings = [], disks = Object.entries(st.disk || {}), us = st.usage;
+  $("sysSub").textContent = us ? `${us.window_s} s average of ${us.sample_s || 2} s samples` : "";
+  let memSeg = null;
+  if (us && us.node){
+    const nd = us.node, svg = s("svg", {class:"cpu", "aria-label":"Node CPU, last minutes"});
+    rings.push(ring3(Math.min(1, nd.cpu_pct / 100), "--accent", fmt(nd.cpu_pct, 0) + "%", "one core", "Node CPU", `${us.window_s} s avg · 100% = one core busy`));
+    out.push(h("div", {class:"sect"}, "Node CPU, last minutes"), svg, h("div", {class:"foot2"}, [`${us.cores} cores`, us.cpu_model].filter(Boolean).join(" · ")));
+    requestAnimationFrame(() => cpuChart(svg, nd.cpu_series || [], us.sample_s || 2));
+    const cp = nd.max_gib || us.host.mem_total_gib, pa = nd.anon_gib / cp * 100, pf = Math.min(100 - pa, nd.file_gib / cp * 100);
+    rings.push(ring3(pa / 100, "--air", fmt(nd.anon_gib, 1), "GiB", "Node memory", `process, of ${fmt(cp, 0)} GiB ${nd.max_gib ? "cap" : "host"}`));
+    memSeg = h("div", {title:"cgroup memory.current; the page cache is reclaimable"}, h("div", {class:"sect"}, "Memory"),
+      h("div", {class:"meter"}, h("div", {style:`width:${Math.min(100, pa)}%;background:var(--air)`}), h("div", {style:`width:${pf}%;background:var(--air-soft)`})),
+      mkey([["--air", "process", `${fmt(nd.anon_gib, 1)} GiB`], ["--air-soft", "page cache", `${fmt(nd.file_gib, 1)} GiB`], ["--edge2", "free", `${fmt(Math.max(0, cp - nd.mem_gib), 1)} GiB`]]));
+    out.push(memSeg);
+  }
+  const fs = new Map();
+  for (const [k, v] of disks){ const key = v.dev ?? k; if (!fs.has(key)) fs.set(key, []); fs.get(key).push([k, v]); }
+  if (fs.size){
+    out.push(h("div", {class:"sect"}, "Storage"));
+    let first = true;
+    for (const grp of fs.values()){
+      const v0 = grp[0][1], free = Math.max(0, 100 - v0.pct), mount = grp.find(([, v]) => v.mount);
+      const total = v0.total_gib ?? v0.free_g * 100 / Math.max(1, v0.pct === 100 ? 1 : 100 - v0.pct), used = v0.used_gib ?? total - v0.free_g;
+      const sz = ex => grp.filter(([k, v]) => !v.mount && v.size_gib != null && /^export/i.test(k) === ex).reduce((a, [, v]) => a + v.size_gib, 0);
+      const db = sz(false), exp = sz(true), gib = g => g < 10 ? `${fmt(g, 1)} GiB` : `${int(Math.round(g))} GiB`, pc = g => g / total * 100;
+      const name = (mount ? mount[0] : grp[0][0]) + " disk";
+      if (first){ rings.push(ring3(v0.pct / 100, "--zisk", v0.pct + "%", "used", name, `${free}% free of ${gib(total)}`)); first = false; }
+      const segs = [["--accent", "database", db]].concat(exp ? [["--accent-soft2", "exports", exp]] : [], [["--edge2", "free", Math.max(0, total - used)]]);
+      out.push(h("div", {title:"database = node store + extent dirs; exports = witnesses, diffs, checkpoints; refreshed every 2 min", style:"margin-bottom:10px"},
+        h("div", {class:"drow"}, h("span", null, name), h("span", null, `${gib(total)} · `, h("b", null, `${free}% free`))),
+        h("div", {class:"meter"}, ...segs.slice(0, -1).filter(x => x[2] > 0).map(([c, , g]) => h("div", {style:`width:${pc(g)}%;background:var(${c})`}))),
+        mkey(segs.map(([c, t, g]) => [c, t, gib(g)])),
+        v0.pct >= 80 ? h("div", {class:"foot2"}, `disk ${v0.pct}% full`) : null));
+    }
+  }
+  const bx = st.box;
+  if (bx){
+    out.push(h("div", {class:"sect"}, "Proving box disk"));
+    for (const [nm, f] of [["Job store volume", bx.jobs], ["Box " + (bx.root_path || "/root"), bx.root]].filter(x => x[1]))
+      out.push(h("div", {title:"from the prove server health", style:"margin-bottom:10px"}, h("div", {class:"drow"}, h("span", null, nm),
+        h("span", null, `${fmt(f.total_gib, 0)} GiB · `, h("b", null, `${fmt(f.free_gib, 0)} GiB free`))),
+        h("div", {class:"meter"}, h("div", {style:`width:${f.pct}%;background:var(--accent)`})),
+        f.pct >= 80 ? h("div", {class:"foot2"}, `box disk ${f.pct}% full`) : null));
+    if (bx.job_store_gib != null) out.push(h("div", {class:"foot2"}, `job store ${fmt(bx.job_store_gib, 1)} GiB`));
+  }
+  if (!out.length) out.push(h("div", {class:"small"}, "no system data"));
+  clear($("rings")).append(...rings); clear($("svc")).append(...out);
+
+  const tf = st.txfeed, pl = S.pool, ic = S.incl, il = S.incl_last, tx = [];
+  if (pl){ tx.push(h("div", {class:"sect first"}, "Held now"), h("div", {class:"kv"}, kvc("Pending txs", int(pl.pending ?? 0), null, "txs the pool holds right now"), kvc("Blob txs", int(pl.blobs ?? 0), null, "blob txs held right now"))); }
+  if (ic){ tx.push(h("div", {class:tx.length ? "sect" : "sect first"}, "Block txs from the pool"),
+    h("div", {class:"kv", title:"share of each block's txs the pool already held"}, kvc("Last block", il ? fmt(il.hits_pct, 1) : "–", "%"), kvc(`Average, last ${ic.n}`, fmt(ic.hits_pct, 1), "%"))); }
+  if (tf){
+    tx.push(h("div", {class:"sect"}, "Gossip"));
+    const gg = [];
+    if (tf.received_s != null){ gg.push(kvc("In", fmt(tf.received_s, 0), "tx/s")); gg.push(kvc("Accepted", fmt(tf.accepted_s, 0), "tx/s")); }
+    gg.push(kvc("Buffered", int(tf.buffered ?? 0), null, "posts held while the node was down"));
+    gg.push(kvc("Outages", int(tf.outages ?? 0), null, "Times the feed lost the node and buffered posts, counted since the feed process started"));
+    tx.push(h("div", {class:"kv k4"}, ...gg), h("div", {class:"foot2"}, "Outages: node outages the feed buffered through, since the feed started."));
+    if (tf.age_s > 120) tx.push(h("div", {class:"foot2"}, `feed log quiet for ${dur(tf.age_s)}`));
+  }
+  if (pl){ tx.push(h("div", {class:"sect"}, "Since the node started"), h("div", {class:"kv k4"}, kvc("Accepted", int(pl.accepted ?? 0)), kvc("Included", int(pl.included ?? 0)),
+    kvc("Expired", int(pl.expired ?? 0)), kvc("Rejected", int(pl.rejected ?? 0)))); }
+  if (!tx.length) tx.push(h("div", {class:"small"}, "no pool data in the logs"));
+  clear($("txf")).append(...tx);
+
+  clear($("errList")).append(...bad.slice().reverse().map(b => h("div", {class:"errline"}, `${b[0] === "seed" ? "" : b[0] + "  "}${b[1]}`)));
+  if (!bad.length) $("errList").append(h("div", {class:"calm"}, icon(ICONS.check), "None in the last 30 min."));
+}
+async function tick(){
+  try {
+    const r = await fetch("/api?n=" + N, {cache:"no-store"});
+    if (!r.ok) throw new Error(r.status);
+    S = await r.json(); lastOk = Date.now(); lastErr = "";
+    render();
+  } catch (e) { lastErr = String(e.message || e); UI.errors.push("tick: " + lastErr); setStatus("warning", "Dashboard not reachable"); }
+}
+async function paintProofs(){
+  try {
+    const r = await fetch("/api/proofs?limit=1", {cache:"no-store"});
+    if (!r.ok) return;
+    const d = await r.json();
+    const lag = t => d.head != null && t != null ? Math.max(0, d.head - t) : null;
+    const behind = t => lag(t) != null ? `${int(lag(t))} block${lag(t) === 1 ? "" : "s"} behind the head` : "";
+    $("kProved").textContent = d.proved_through != null ? int(d.proved_through) : "–"; $("kProvedF").textContent = behind(d.proved_through);
+    $("kSettled").textContent = d.settled_through != null ? int(d.settled_through) : "–"; $("kSettledF").textContent = behind(d.settled_through);
+  } catch (e) { UI.errors.push("proofs: " + (e.message || e)); }
+}
+paintProofs(); setInterval(paintProofs, 10000);
+setInterval(() => UI.updated(lastOk, 2, lastErr), 1000);
+UI.onTheme(() => { if (S) render(); });
+paintSeg(); tick(); setInterval(tick, 2000);
+let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => S && render(), 120); });
+</script>
+</body>
+</html>

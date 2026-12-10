@@ -1,1 +1,430 @@
-<!DOCTYPE html><meta charset=utf-8><title>Direction C</title><h1>Direction C preview</h1>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Proofs · zilkworm-node</title>
+<link rel="stylesheet" href="/design/c/style.css">
+</head>
+<body>
+<header class="top" id="top"></header>
+<main class="content">
+  <section class="glass hero" aria-labelledby="pageH">
+    <div class="htop">
+      <span class="pill" id="pill"></span><span class="why" id="why"></span>
+      <span class="grow"></span>
+      <div class="seg" id="win" role="group" aria-label="Window for the figures and charts"></div>
+    </div>
+    <div class="htitle"><h1 id="pageH">Proofs</h1></div>
+    <p class="context" id="what">Gnosis execution proved in 10-block ranges by ZisK and Airbender, settled 2 of 2 on Sepolia (test network, test mode; consensus and finality not proved). <span id="contract"></span></p>
+    <div class="hgrid">
+      <div>
+        <div class="eyebrow">Settled through</div>
+        <div class="big" id="tSettled"><span class="skel"></span></div>
+        <div class="bigfoot" id="tSettledF">&nbsp;</div>
+        <div class="heights">
+          <div class="ht"><div class="eyebrow">Head</div><div class="v" id="tHead"><span class="skel"></span></div><div class="f" id="tHeadF">&nbsp;</div></div>
+          <div class="ht"><div class="eyebrow">Proved through</div><div class="v" id="tProved"><span class="skel"></span></div><div class="f" id="tProvedF">&nbsp;</div></div>
+        </div>
+        <div class="capsule" aria-hidden="true">
+          <div class="cap"><span class="p" id="capP"></span><span class="s" id="capS"></span></div>
+          <div class="capkey"><span><i style="background:var(--accent)"></i>settled</span><span><i style="background:var(--accent-soft2)"></i>proved</span><span><i style="background:var(--edge2)"></i>not proved yet</span><span class="phone-hide" id="capN"></span></div>
+        </div>
+      </div>
+      <div class="flight" id="flight" aria-live="off"></div>
+    </div>
+  </section>
+
+  <section class="chips" aria-label="Figures">
+    <div class="glass chip"><div class="lbl">Last settlement</div><div class="row"><div class="val" id="tLast"><span class="skel"></span></div><svg class="spark viz" id="sLast" aria-hidden="true"></svg></div><div class="foot" id="tLastF">&nbsp;</div></div>
+    <div class="glass chip"><div class="lbl" id="tTwoL">2 of 2</div><div class="row"><div class="val" id="tTwo"><span class="skel"></span></div><svg class="ring viz" id="rTwo" aria-hidden="true"></svg></div><div class="foot" id="tTwoF">&nbsp;</div></div>
+    <div class="glass chip"><div class="lbl" id="tCovL">Blocks settled</div><div class="row"><div class="val" id="tCov"><span class="skel"></span></div><svg class="spark viz" id="sCov" aria-hidden="true"></svg></div><div class="foot" id="tCovF">&nbsp;</div></div>
+    <div class="glass chip"><div class="lbl">Gas per settlement</div><div class="row"><div class="val" id="tGas"><span class="skel"></span></div><svg class="spark viz" id="sGas" aria-hidden="true"></svg></div><div class="foot" id="tGasF">&nbsp;</div></div>
+  </section>
+
+  <section class="charts" aria-label="Charts">
+    <figure class="glass panel"><figcaption><b>Last block to settlement</b><span class="sub" id="cSettleSub">seconds</span></figcaption>
+      <div class="legend"><span id="kSettled"><i style="background:var(--accent)"></i>settled</span><span><i style="background:var(--ink3)"></i>both proofs</span></div>
+      <svg class="plot" id="cSettle" tabindex="0" role="img" aria-label="Seconds from the last block of each range to both range proofs and to its settlement; the ranges table below holds the same values"></svg>
+      <div class="pct" id="pct"></div></figure>
+    <figure class="glass panel"><figcaption><b id="pvT">Range proof time</b><span class="sub" id="cProveSub">seconds</span></figcaption>
+      <div class="legend"><span><i style="background:var(--zisk)"></i>ZisK</span><span><i style="background:var(--air)"></i>Airbender</span>
+        <span class="seg mini figtools" id="pv" role="group" aria-label="What the chart shows"><button type="button" data-v="work" title="GPU work per range, each leg's stages summed">GPU work</button><button type="button" data-v="ready" title="Time from each range's last block to its range proof being ready">Ready after last block</button></span></div>
+      <svg class="plot" id="cProve" tabindex="0" role="img" aria-label="GPU work per range of ZisK and of Airbender, or the time from the last block to each proof being ready; the ranges table below holds the same values"></svg></figure>
+    <figure class="glass panel"><figcaption><b>Blocks settled</b><span class="sub" id="cCoverSub">share of blocks</span></figcaption>
+      <div class="legend" id="cCoverKey"></div>
+      <svg class="plot" id="cCover" tabindex="0" role="img" aria-label="Share of the chain's blocks covered by a settled range, per interval; unproved blocks appear as lines in the table below"></svg></figure>
+  </section>
+
+  <section class="glass tpanel hidden" id="focus"></section>
+  <section class="glass tpanel" aria-labelledby="rangesH">
+    <div class="phead"><h2 id="rangesH">Ranges</h2><span class="sub" id="rSub">newest first, grouped by 10 minutes; a line opens to its blocks</span>
+      <form class="find" id="find"><label for="findN">Block</label><input id="findN" inputmode="numeric" pattern="[0-9]*" placeholder="number" autocomplete="off"><button class="btn" type="submit">Find</button></form></div>
+    <div id="ranges" aria-busy="true"><div class="empty">Loading the ranges.</div></div>
+    <div class="more hidden" id="moreRow"><button class="btn" id="older" type="button">Older ranges</button></div>
+  </section>
+
+  <div class="abouth"><h2 id="aboutH">About this deployment</h2></div>
+  <section class="panels" aria-labelledby="aboutH">
+    <details class="glass pan hidden" id="cost"><summary></summary><div class="body" id="costBody"></div></details>
+    <details class="glass pan hidden" id="cons"><summary></summary><div class="body" id="consBody"></div></details>
+    <details class="glass pan hidden" id="psys"><summary></summary><div class="body" id="psysBody"></div></details>
+    <details class="glass pan" id="srcs"><summary></summary><div class="body" id="srcBody"></div></details>
+    <details class="glass pan hidden" id="ver"><summary></summary><div class="body" id="verBody"></div></details>
+    <details class="glass pan" id="gloss"><summary></summary><div class="body"><dl id="glossBody"></dl></div></details>
+    <details class="glass pan" id="inc"><summary></summary><div class="body" id="incBody"></div></details>
+  </section>
+</main>
+<div class="tooltip" id="tip" role="tooltip"></div>
+<script src="/design/c/app.js"></script>
+<script>
+"use strict";
+UI.shell("proofs");
+const {$, h, s, clear, int, fmt, ago, ext, icon, ICONS} = UI;
+const {dur, secs, range, tail, size, big, SYS, g, feet, NEAREST} = UI.R;
+const short = x => UI.short(x), stamp = UI.stamp;
+const WLBL = {"1h":"last hour", "6h":"last 6 h", "24h":"last 24 h"};
+const UNIT = {zisk:"ZisK steps", airbender:"Airbender cycles"};
+const kblock = n => `${n}-block proof`;
+const VERIFIED = {verified_l1:"verified on L1", verified_via_range:"verified through the range proof"};
+const vlabel = p => p.verification_label || VERIFIED[p.verified] || "not verified by the tracker";
+const vmark = p => h("span", {title:p.verified_detail || p.verification_detail || ""}, vlabel(p));
+const CHECK = {match:["good", "public values match"], unavailable:["idle", "block hash matches"], mismatch:["critical", "public values MISMATCH"], pending:["pending", "checking"], superseded:["idle", "superseded by a reorg"]};
+const nostage = "no stage data";
+
+// panel summary: icon, title, one line of description
+function summary(id, ic, ...kids){ const sm = $(id).querySelector("summary"); clear(sm).append(h("span", {class:"ic"}, icon(ICONS[ic])), h("span", null, ...kids), icon(ICONS.chevd)); sm.lastChild.setAttribute("class", "chv"); }
+summary("srcs", "link", h("b", null, "Sources and versions"), "guest program, ZisK, Airbender, contracts");
+summary("gloss", "book", h("b", null, "Terms"), "2 of 2, anchor, block proof, range proof, fold, join, wrap, jump, settled");
+summary("inc", "clock", h("b", null, "Incidents"), "failed ranges and jumps, last 24 h");
+summary("psys", "layers", h("b", null, "Proof systems"), "security level and trust base of each leg");
+summary("cost", "coin", h("b", null, "Cost"), "settle gas and GPU time");
+summary("cons", "doc", h("b", null, "Contracts"), "every settlement contract, newest first");
+summary("ver", "key", h("b", null, "Verify it yourself"), "what the contract holds, against the keys pinned in the tracker");
+
+let P = null;
+const WHY = {"start or restart":"at a start or restart", "failed range":"after a failed range", "lag jump":"after a lag jump", continuity:"after a continuity break", reorg:"after a reorg"};
+function contract(D){
+  const c = D.contract, e = clear($("contract"));
+  if (!c) return;
+  e.append("Current contract ", c.url ? ext(c.url, short(c.address), "mono") : h("span", {class:"mono"}, short(c.address)),
+    ` · anchor ${int(c.anchor)} (not proved) · `, h("b", null, int(c.ranges)), c.ranges === 1 ? " range accepted" : " ranges accepted");
+}
+
+// ---------- contracts
+let CONS = null;
+async function loadCons(more){
+  const before = more && CONS && CONS.next_before ? `&before=${CONS.next_before}` : "";
+  try {
+    const d = await (await fetch(`/api/proofs/contracts?limit=50${before}`, {cache:"no-store"})).json();
+    if (!d.source || !d.source.ok) throw new Error("tracker");
+    CONS = more && CONS ? Object.assign(d, {items:CONS.items.concat(d.items || [])}) : d;
+  } catch (e) { if (!CONS) CONS = {items:[], failed:true}; }
+  consList();
+}
+function consList(){
+  const D = P && P.D, d = CONS, body = clear($("consBody")), n = D && D.contracts_24h, c = D && D.contract;
+  const reasons = n && n.count ? Object.entries(n.by_reason).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${v} ${k}`).join(", ") : "";
+  summary("cons", "doc", h("b", null, "Contracts"), n && n.count ? h("span", {title:reasons}, `${int(n.count)} in 24 h`) : null,
+    d && d.count != null ? ` · ${int(d.count)} deployed, ${int(d.retired)} retired` : `${n && n.count ? " · " : ""}every settlement contract, newest first`);
+  if (c) body.append(h("p", null, "Current contract deployed ", h("span", {title:c.reason || ""}, `${ago(D.now - c.deployed_at)} ${WHY[c.why] || "for another reason"}`),
+    reasons ? ` · last 24 h: ${reasons}` : ""));
+  if (!d) return;
+  if (d.failed) return body.append(h("p", null, "Tracker not reachable."));
+  const when = (t, inferred) => t == null ? "in use" : h("span", {title:stamp(t) + (inferred ? "; inferred from the next deploy" : "")}, (inferred ? "about " : "") + ago(D.now - t));
+  const rows = d.items.map(c => h("tr", null,
+    h("td", null, c.url ? ext(c.url, short(c.address), "mono") : h("span", {class:"mono"}, short(c.address))),
+    h("td", null, when(c.deployed_at)), h("td", null, when(c.retired_at, c.retired_inferred)),
+    h("td", {title:c.reason || ""}, WHY[c.why] || c.why || "–"),
+    h("td", {class:"num"}, int(c.anchor)),
+    h("td", {class:"num", title:c.scan && c.scan.done === false ? "the chain scan has not finished; more ranges may be counted" : null}, int(c.ranges), c.scan && c.scan.done === false ? "+" : ""),
+    h("td", null, c.first_block != null ? range(c.first_block, c.last_block) : "–"),
+    h("td", {class:"num"}, c.deploy_gas != null ? int(c.deploy_gas) : "–")));
+  body.append(h("div", {class:"tablewrap"}, h("table", {class:"ctab"}, h("thead", null, h("tr", null,
+    [["Contract"], ["Deployed"], ["Retired"], ["Why"], ["Anchor", "num"], ["Ranges", "num"], ["Blocks settled"], ["Deploy gas", "num"]].map(c => h("th", {class:c[1]}, c[0])))),
+    h("tbody", null, rows))));
+  if (d.next_before){ const b = h("button", {class:"btn", type:"button"}, "Older contracts"); b.onclick = () => loadCons(true); body.append(h("div", null, b)); }
+}
+$("cons").addEventListener("toggle", () => { if ($("cons").open && !CONS) loadCons(false); });
+
+// ---------- panels: cost, proof systems, verification, terms
+const GLOSS = [
+  ["2 of 2", "Both range proofs verified the same public values in one transaction. It covers a soundness bug in either zkVM, its prover or its verifier; not the guest program (one code base) or which fork is canonical."],
+  ["anchor", "The block a contract starts from. Each contract proves execution from its own anchor; the anchor is chosen by the operator and is not proved."],
+  ["block proof", "A proof of one or more consecutive blocks; a proof of K blocks is a K-block proof."],
+  ["range proof", "The proof of a 10-block range submitted to L1. ZisK: block proofs folded, then wrapped to a SNARK. Airbender: two 5-block proofs joined inside one aggregation proof, then wrapped for L1."],
+  ["fold", "Recursive aggregation of ZisK block proofs."],
+  ["join", "The Airbender aggregation program that checks batch 1 ends where batch 2 starts."],
+  ["wrap", "The final proof the L1 verifier checks."],
+  ["jump", "The blocks passed over to return to the head."],
+  ["settled", "The RangeVerified log was read on chain."],
+  ["confirming", "Posted, log not read yet."]];
+const dl = rows => h("dl", null, rows.filter(Boolean).flatMap(r => [h("dt", null, r[0]), h("dd", null, r[1])]));
+const gib = m => m == null ? null : fmt(m/1024, 0) + " GiB";
+function costPanel(D, SER, W){
+  const t = (SER || {}).totals, c = D.cost, hw = D.hardware, host = clear($("costBody"));
+  if (!t || !c){ $("cost").classList.add("hidden"); return; }
+  $("cost").classList.remove("hidden");
+  const per = (g, k) => g && g.n ? `${fmt(g[k], k === "per_mgas" ? 2 : 1)} s` : nostage, gp = t.gpu || {};
+  const money = c.eth_per_range != null;
+  summary("cost", "coin", h("b", null, "Cost"), `${WLBL[W]}: `, c.gas_per_range ? `${fmt(c.gas_per_range/1e6, 2)} M settle gas per range, ${int(Math.round(c.gas_per_block))} per Gnosis block` : "no settled range",
+    gp.zisk && gp.zisk.n ? ` · GPU ${per(gp.zisk, "range_s")} ZisK, ${per(gp.airbender, "range_s")} Airbender per range` : "");
+  const hwl = hw ? [hw.gpu_count ? `${hw.gpu_count} × ${[...new Set(hw.gpus)].join(", ")}` + (hw.gpu_mem_mib ? ` (${gib(hw.gpu_mem_mib)} each)` : "") : "no GPU",
+    hw.cpu_model ? `${hw.cpu_model}, ${hw.cpu_cores} cores` : null, hw.mem_gib ? `${fmt(hw.mem_gib, 0)} GiB RAM` : null].filter(Boolean).join(" · ") : "not reported";
+  const dep = ((D.contracts_24h || {}).items || []).map(x => x.deploy_gas).filter(x => x != null), nd = (D.contracts_24h || {}).count || 0;
+  host.append(dl([["Prover host", hwl], gpuNow(D.gpus),
+    ["GPU seconds per range", `ZisK ${per(gp.zisk, "range_s")} · Airbender ${per(gp.airbender, "range_s")} (median, sum of stages)`],
+    ["GPU seconds per Mgas", `ZisK ${per(gp.zisk, "per_mgas")} · Airbender ${per(gp.airbender, "per_mgas")} (median per range)`],
+    ["Settle gas per range", c.gas_per_range ? `${int(c.gas_per_range)} (median)` : "–"],
+    ["Settle gas per Gnosis block", c.gas_per_block ? `${int(Math.round(c.gas_per_block))} (median gas / ${fmt(t.blocks_per_range, 0)} blocks per range)` : "–"],
+    ["Settle gas per day", c.gas_per_day ? `${fmt(c.gas_per_day/1e6, 0)} M gas at this window's rate of ${fmt(t.ranges_per_day, 0)} ranges per day` : "–"],
+    money ? ["Settle cost per range", `${fmt(c.eth_per_range, 5)} ETH` + (c.usd_per_range != null ? ` · ${fmt(c.usd_per_range, 2)} USD` : "") + ` at ${c.gas_price_gwei} gwei`] : null,
+    money ? ["Settle cost per day", `${fmt(c.eth_per_day, 3)} ETH` + (c.usd_per_day != null ? ` · ${fmt(c.usd_per_day, 0)} USD` : "")] : null,
+    ["Contract deploys, last 24 h", nd ? `${int(nd)} deploy${nd === 1 ? "" : "s"}` + (dep.length ? `, ${int(dep.reduce((a, b) => a + b, 0))} gas` + (dep.length < nd ? ` (${dep.length} recorded)` : "") : ", deploy gas not recorded") : "none"]]),
+    ...(money ? [] : [h("p", null, "No gas price is configured, so no money cost is shown.")]));
+}
+function gpuNow(gs){
+  if (!Array.isArray(gs) || !gs.length) return null;
+  const one = x => [x.memUsedMiB != null && x.memMiB ? `${fmt(x.memUsedMiB/1024, 0)} of ${gib(x.memMiB)}` : null,
+    x.temperatureC != null ? `${fmt(x.temperatureC, 0)} °C` : null, x.powerW != null ? `${fmt(x.powerW, 0)} W` : null].filter(Boolean).join(", ");
+  return ["GPUs now", gs.map(x => `GPU ${x.index}: ${one(x) || "no readings"}`).join(" · ")];
+}
+const PQ_NOTE = "The Airbender wrap is post-quantum safe: it is hash-based (keccak256 Merkle commitments and Proth120 field arithmetic), with no pairing and no trusted setup; its soundness is conjectured, not proven. The ZisK wrap is a pairing-based SNARK (pilfflonk over BN254) and is not. The 2 of 2 as a whole is not post-quantum safe: the ZisK leg is not, and L1 settlement relies on ECDSA signatures.";
+function proofSystems(D){
+  const ps = D.proof_systems, host = clear($("psysBody"));
+  if (!Array.isArray(ps) || !ps.length){ $("psys").classList.add("hidden"); return; }
+  $("psys").classList.remove("hidden");
+  host.append(...ps.map(x => h("div", null, h("h3", null, x.name), dl((x.rows || []).map(r => [r[0], r[1]])))),
+    h("div", null, h("h3", null, "Post-quantum"), h("p", {id:"pq"}, PQ_NOTE)));
+}
+function verifyIt(D){
+  const v = D.verify, host = clear($("verBody"));
+  if (!v){ $("ver").classList.add("hidden"); return; }
+  $("ver").classList.remove("hidden");
+  const on = v.onchain || {}, ex = v.expected || {}, legs = on.legs || [], names = ex.legs || [], c = D.contract;
+  const same = (a, b) => b == null ? null : a != null && String(a).toLowerCase() === String(b).toLowerCase();
+  const mark = r => r == null ? h("span", {class:"small"}, " (no pinned value)") : h("span", {class:r ? "ok" : "no"}, r ? " matches the pinned value" : " DIFFERS from the pinned value");
+  const hv = (a, b) => h("span", null, h("span", {class:"hash"}, a == null ? "not read yet" : a), a == null ? null : mark(same(a, b)));
+  summary("ver", "key", h("b", null, "Verify it yourself"), on.match === true ? "the contract holds the pinned keys" : on.match === false ? `the contract differs from the pinned keys (${(on.diffs || []).join(", ")})` : "what the contract holds, against the keys pinned in the tracker");
+  const legBlock = i => {
+    const n = names[i] || `leg ${i}`, want = ex[n] || {}, l = legs[i] || {};
+    return h("div", null, h("h3", null, `Leg ${i + 1}: ${(SYS[n] || [n])[0]}`), dl([
+      ["verifier contract", h("span", {class:"hash"}, l.verifier || "not read yet")],
+      ["programVK", hv(l.programVK, want.programVK)], ["rootC", hv(l.rootC, want.rootC)], ["recurserVK", hv(l.recurserVK, want.recurserVK)]]));
+  };
+  const n = Math.max(legs.length, names.length);
+  host.append(
+    dl([["Contract", c ? (c.url ? ext(c.url, c.address, "hash") : h("span", {class:"hash"}, c.address)) : on.address ? h("span", {class:"hash"}, on.address) : "–"],
+        ["Read from the chain", on.checked_at ? stamp(on.checked_at) : "not yet"],
+        ["Threshold", on.threshold != null ? h("span", null, `${on.threshold} of ${legs.length}`, ex.threshold != null ? mark(ex.threshold === on.threshold) : null) : "not read yet"],
+        ["Poster", on.poster ? hv(on.poster, ex.poster) : "not read yet"],
+        ["Chain id", on.chain_id != null ? h("span", null, String(on.chain_id), ex.chain_id != null ? mark(ex.chain_id === on.chain_id) : null) : "not read yet"]]),
+    ...Array.from({length:n}, (_, i) => legBlock(i)),
+    dl([["Guest program ELF sha256", ex.guest_elf_sha256 ? h("span", {class:"hash"}, ex.guest_elf_sha256) : "not pinned"],
+        ["Airbender guest sha256", ex.airbender_guest_sha256 ? h("span", {class:"hash"}, ex.airbender_guest_sha256) : "not pinned"],
+        ["CI rebuild of the guest program", v.ci ? ext(v.ci, "CI run") : "no link configured"]]),
+    codeTable(v, names),
+    h("p", null, "How each key is derived: ", v.derive_url ? ext(v.derive_url, "docs/rollup/security_sheet.md") : "docs/rollup/security_sheet.md",
+      v.derive_code ? [" · code hashes: ", codeLink(v) ? ext(codeLink(v), v.derive_code.split("#")[0]) : v.derive_code] : null));
+}
+function codeLink(v){ return v.derive_url && v.derive && v.derive_url.endsWith(v.derive) ? v.derive_url.slice(0, -v.derive.length) + v.derive_code : null; }
+function codeRows(v, names){
+  const on = v.onchain || {}, ex = v.expected || {}, diffs = new Set(on.diffs || []), legs = on.legs || [];
+  const same = (a, b) => b == null ? null : a != null && String(a).toLowerCase() === String(b).toLowerCase();
+  const row = (what, a, b, key) => ({what, a, b, ok:diffs.has(key) ? false : a == null ? null : same(a, b)});
+  const out = [row("Settlement contract", on.multi_code, ex.multi_code, "multi_code")];
+  names.forEach((n, i) => { const l = legs[i] || {}, want = ex[n] || {}, nm = (SYS[n] || [n])[0];
+    out.push(row(`${nm} verifier`, l.verifier_code, want.verifier_code, `${n} verifier_code`),
+      row(`${nm} inner verifier` + (want.inner ? ` (${want.inner})` : ""), l.inner_code, want.inner_code, `${n} inner_code`));
+    if (diffs.has(`${n} inner`)) out[out.length - 1].ok = false; });
+  return out;
+}
+function codeTable(v, names){
+  const rows = codeRows(v, names);
+  if (!rows.some(r => r.a != null || r.b != null)) return null;
+  const hc = x => x == null ? h("span", {class:"small"}, "–") : h("span", {class:"mono", title:x}, short(x));
+  return h("div", null, h("h3", null, "Code hashes"), h("div", {class:"tablewrap"}, h("table", {class:"ctab"},
+    h("thead", null, h("tr", null, h("th", null, "Code"), h("th", null, "On chain"), h("th", null, "Pinned"), h("th", null, ""))),
+    h("tbody", null, rows.map(r => h("tr", null, h("td", null, r.what), h("td", null, hc(r.a)), h("td", null, hc(r.b)),
+      h("td", null, r.ok == null ? h("span", {class:"small"}, r.b == null ? "no pinned value" : "not read yet") : h("span", {class:r.ok ? "ok" : "no"}, r.ok ? "matches" : "DIFFERS"))))))));
+}
+clear($("glossBody")).append(...GLOSS.flatMap(x => [h("dt", null, x[0]), h("dd", null, x[1])]));
+(async () => UI.refs($("srcBody"), await UI.sources(), {eez:false}))();
+
+// ---------- incidents: the last day, collapsed and neutral
+const plural = (n, w) => `${int(n)} ${w}${n === 1 ? "" : "s"}`;
+function gapNote(t, open, ranges, W){
+  const p = [t.failed ? plural(t.failed, "failed range") : null, t.jumps ? plural(t.jumps, "jump") : null].filter(Boolean);
+  return (p.length ? `${p.join(", ")} in the ${WLBL[W]}` : `no failed range or jump in the ${WLBL[W]}`)
+    + (open ? ` · ${plural(open, "incident")} open${ranges != null ? ` (${plural(ranges, "range")})` : ""}, last 24 h` : "");
+}
+const shortWhy = t => t.replace(/^(range \d+-\d+ failed|range failed, attempt \d+): /, "").replace(/\b(0x)?([0-9a-fA-F]{4})[0-9a-fA-F]{24,}([0-9a-fA-F]{4})\b/g, "$1$2…$3");
+const INC = {range_failed:"Range proof failed", block_failed:"Block proof failed", publics_mismatch:"Public values mismatch", settlement_mismatch:"Settlement mismatch",
+  prover_verify_failed:"Prover verify failed", settle_halted:"Settlement halted", settle_dropped:"Settlement not on chain", jump:"Jump to the head"};
+const whyLine = x => { const why = shortWhy(x.detail || "");
+  return [x.class, (SYS[String(x.prover || "").replace(/^zilkworm-/, "").replace(/-block$/, "")] || [""])[0], why.trim().toLowerCase() === String(x.class || "").trim().toLowerCase() ? "" : why].filter(Boolean).join(" · "); };
+function incidents(D, SER, W){
+  const i = D && D.incidents, body = clear($("incBody"));
+  if (!i) return body.append(h("p", null, "No incident data from the tracker."));
+  const fr = i.failed_ranges ?? i.failures, jp = i.jumps, parts = [];
+  if (fr) parts.push(`${int(fr)} failed range${fr === 1 ? "" : "s"}`);
+  if (jp) parts.push(`${int(jp)} jump${jp === 1 ? "" : "s"}` + (i.unproved_blocks ? ` (${int(i.unproved_blocks)} blocks not proved)` : ""));
+  const open = (i.items || []).filter(x => x.kind === "failure" && x.open).length, t = (SER || {}).totals;
+  body.append(h("p", null, "A failed range is a range whose proof or settlement failed. A jump is a span of blocks the range prover passes over to return to the head (test mode: after a failure, a reorg, a restart or a lag over 30 blocks); those blocks are never proved and the next range settles on a new contract. Each line names its class."),
+    dl([["Last 24 h", (parts.length ? parts.join(", ") : "none") + (i.behind ? ` · behind ${int(i.behind)} time${i.behind === 1 ? "" : "s"}, recovered` : "") + (i.older_open ? ` · ${int(i.older_open)} older open, not listed` : "")],
+        t ? [WLBL[W][0].toUpperCase() + WLBL[W].slice(1), gapNote(t, open, i.open_ranges, W)] : null,
+        t && t.ranges > t.two ? ["2 of 2", `${int(t.ranges - t.two)} of ${int(t.ranges)} ranges not 2 of 2` + (t.failed ? `, ${plural(t.failed, "failed range")}` : "")] : null]),
+    h("ul", {class:"inc"}, i.items.length ? i.items.map(x => h("li", null, h("span", {class:"when"}, ago(D.now - x.at)),
+      h("span", {class:"what"}, INC[x.type] || x.type, x.first != null ? [" ", h("a", {href:`/design/c/proofs?block=${x.first}`}, x.last != null && x.last !== x.first ? range(x.first, x.last) : int(x.first))] : null),
+      x.open ? h("span", {class:"open"}, "open") : null,
+      h("span", {class:"why", title:x.detail}, whyLine(x))))
+      : [h("li", null, "No failure and no jump in the last 24 h.")]));
+}
+
+// ---------- one range: a timeline, its blocks and the proofs that cover them
+function proofCell(p, span, first, last){
+  const [name, color] = SYS[p.system] || [p.system, "--ink2"], lo = Math.max(p.first, first), hi = Math.min(p.last, last);
+  const chk = CHECK[p.check] || ["idle", p.check || ""];
+  const who = h("div", {class:"who"}, h("i", {style:`background:var(${color})`}), p.blocks === 1 ? secs(p.ms) : `${tail(lo, hi)} · ${secs(p.ms)}`);
+  const file = p.size != null ? "proof file " + size(p.size) : null, steps = p.steps ? `${big(p.steps)} ${UNIT[p.system] || "steps"}` : null;
+  if (span === 1) return h("td", {class:"pf one", title:[name, kblock(1), file, p.gpu != null ? "GPU " + p.gpu : null, chk[1], vlabel(p), steps].filter(Boolean).join(" · ")}, who);
+  const facts = [file, p.gpu != null ? "GPU " + p.gpu : null, steps].filter(Boolean).join(" · ");
+  const what = p.whole ? `${kblock(p.blocks)}, the whole range` : kblock(p.blocks);
+  return h("td", {class:"pf", rowspan:String(span), title: span < 4 ? [what, facts, chk[1], vlabel(p)].join(" · ") : null}, who,
+    span > 2 ? h("div", null, what) : null, h("div", null, facts), span > 3 ? h("div", null, g(chk[0], chk[1])) : null, span > 3 ? h("div", null, vmark(p)) : null);
+}
+function blockTable(d, hit, D){
+  const rows = d.block_rows || [], pr = d.proofs || [], cols = ["zisk", "airbender"].filter(k => d[k] || rows.some(r => r[k] != null));
+  const single = rows.some(r => r.single != null), now = D.now, body = h("tbody");
+  rows.forEach((r, i) => {
+    const tr = h("tr", {class: r.number === hit ? "hit" : null}, h("td", {class:"n"}, int(r.number)), h("td", {class:"num"}, r.timestamp ? ago(now - r.timestamp) : "–"),
+      h("td", {class:"num"}, r.gas_used != null ? fmt(r.gas_used/1e6, 1) : "–"), h("td", {class:"num"}, r.tx_count != null ? int(r.tx_count) : "–"));
+    if (r.flag){ tr.append(h("td", {class:"pf one", colspan:String(cols.length + (single ? 1 : 0))}, h("span", {class:"muted", title:r.flag}, r.flag.length > 60 ? r.flag.slice(0, 59) + "…" : r.flag))); body.append(tr); return; }
+    for (const k of cols){
+      const id = r[k], prev = i > 0 && !rows[i-1].flag ? rows[i-1][k] : undefined;
+      if (id == null){ if (i === 0 || prev != null || rows[i-1].flag){ let n = 1; while (i + n < rows.length && rows[i+n][k] == null && !rows[i+n].flag) n++;
+          tr.append(h("td", {class:"dash", rowspan:String(n)}, d.state === "proving" ? g("pending", "pending") : "–")); } continue; }
+      if (prev === id) continue;
+      let n = 1; while (i + n < rows.length && rows[i+n][k] === id && !rows[i+n].flag) n++;
+      tr.append(proofCell(pr[id], n, d.first, d.last));
+    }
+    if (single) tr.append(r.single != null ? proofCell(pr[r.single], 1, d.first, d.last) : h("td", {class:"dash"}, "–"));
+    body.append(tr);
+  });
+  return h("table", {class:"blk"}, h("thead", null, h("tr", null, h("th", null, "Block"), h("th", {class:"num"}, "Age"), h("th", {class:"num"}, "Mgas"), h("th", {class:"num"}, "Txs"),
+    cols.map(k => h("th", null, SYS[k][0] + " proof")), single ? h("th", {title:"an optional proof of one block, made when the prover is idle"}, "Single-block proof") : null)), body);
+}
+function workParts(k, l, d){
+  const w = l.work || {}, mine = (d.proofs || []).filter(p => p.system === k), parts = [];
+  const same = mine.length > 0 && mine.every(p => p.blocks === mine[0].blocks), nb = same ? `${mine.length} × ${kblock(mine[0].blocks)}` : `${mine.length} proofs`;
+  if (k === "zisk"){
+    const io = (w.witnessMs || 0) + (w.uploadMs || 0);
+    parts.push(["witness read and upload", io], ["block proofs" + (mine.length && w.blockMs ? ` (${nb})` : ""), w.blockMs], ["fold", w.foldMs], ["wrap", w.wrapMs]);
+  } else {
+    parts.push(["upload", w.uploadMs]);
+    const bm = w.batchMs && w.batchMs.length ? w.batchMs : mine.map(p => p.ms);
+    bm.forEach((ms, i) => parts.push([bm.length > 1 ? `batch ${i + 1} proof (${(mine[i] || {}).blocks || "?"}-block)` : "block proof", ms]));
+    parts.push(["join", w.joinMs], [w.wrapMs ? "wrap" : "prove and wrap", w.wrapMs || w.proveMs]);
+  }
+  return parts.filter(x => x[1] > 0);
+}
+const sec1 = ms => (ms / 1000).toFixed(1) + " s";
+const SETTLE_STEPS = [["waitMs", "queued"], ["preSendMs", "prepare"], ["prepMs", "sign"], ["submitMs", "send"], ["confirmMs", "L1 inclusion"], ["signerMs", "send to receipt"], ["postConfirmMs", "log read"]];
+function settleSteps(b){
+  if (!b) return null;
+  const split = ["prepMs", "submitMs", "confirmMs"].some(k => b[k] != null);
+  const parts = SETTLE_STEPS.filter(([k]) => b[k] != null && !(k === "signerMs" && split)).map(([k, n]) => [n, b[k]]);
+  if (!parts.length) return null;
+  return h("p", {title:"Settlement steps after both range proofs, from the range prover's settle event."},
+    [h("b", null, sec1(parts.reduce((a, x) => a + x[1], 0))), " settle = ", parts.map(x => `${x[0]} ${sec1(x[1])}`).join(" + ")]);
+}
+function workLine(k, l, d){
+  const parts = workParts(k, l, d);
+  if (!parts.length) return h("p", null, nostage);
+  const sum = parts.reduce((a, x) => a + x[1], 0);
+  return h("p", {title:"Real work, summed over the stages."},
+    [h("b", null, sec1(sum)), " work", k === "airbender" && l.ms != null && l.ms < sum ? " (batch 1 ran before the last batch's input)" : "",
+      " = ", parts.map(x => `${x[0]} ${sec1(x[1])}`).join(" + ")]);
+}
+const TOTAL = {zisk:"from the first block proof's start to settlement", airbender:"from the last batch's input to the proof"};
+function legFacts(k, l, d){
+  const [name, color] = SYS[k];
+  if (!l) return null;
+  const chk = l.check === "match" ? "public values match the chain" : l.check === "mismatch" ? "public values MISMATCH" : l.check === "unavailable" ? "public values not recorded; the settled block hash matches" : null;
+  const l1 = l.l1_bytes != null ? [h("b", null, "on L1: " + size(l.l1_bytes))] : ["L1 size not recorded"];
+  const rest = [l.file_bytes != null ? h("span", {title:"intermediate file the L1 calldata is built from; it is not sent to L1"}, "wrap input file " + size(l.file_bytes)) : null,
+    l.gpu != null ? "GPU " + l.gpu : null, l.steps ? `${big(l.steps)} ${UNIT[k]}` : null, l.witness_bytes ? "witness file " + size(l.witness_bytes) : null, l.attempt > 1 ? `attempt ${l.attempt}` : null].filter(Boolean);
+  return h("div", null, h("h3", null, h("i", {style:`background:var(${color})`}), `${name} range proof`),
+    h("p", null, l.state === "proved" ? (l.ready_ms != null ? [h("b", null, `ready ${secs(l.ready_ms)} after the last block`), ` · ${secs(l.ms)} ${TOTAL[k]}`] : [h("b", null, secs(l.ms)), " " + TOTAL[k]]) : l.state === "failed" ? [h("b", null, "failed"), l.reason ? ` · ${l.reason}` : ""] : l.state === "none" ? (l.reason || "not proved") : "proving"),
+    l.state === "proved" ? workLine(k, l, d) : null,
+    l.state === "proved" ? h("p", null, l1.concat(rest.flatMap(x => [" · ", x]))) : null,
+    l.state === "proved" && (chk || l.verified || l.verification_label) ? h("p", null, chk, chk && (l.verified || l.verification_label) ? " · " : null, l.verified || l.verification_label ? vmark(l) : null) : null);
+}
+function timeline(d){
+  const z = d.zisk || {}, a = d.airbender || {};
+  if (z.ready_ms == null && a.ready_ms == null && d.settle_s == null) return null;
+  return UI.R.gantt([
+    {label:"ZisK", to:z.ready_ms != null ? z.ready_ms / 1000 : null, color:"var(--zisk)", text:z.ready_ms != null ? "+" + secs(z.ready_ms) : ""},
+    {label:"Airbender", to:a.ready_ms != null ? a.ready_ms / 1000 : null, color:"var(--air)", text:a.ready_ms != null ? "+" + secs(a.ready_ms) : ""},
+    {label:"Settlement", from:d.proved_s, to:d.settle_s, color:"var(--accent)", text:d.settle_s != null ? "+" + dur(d.settle_s) : ""}],
+    d.settle_s, "seconds after the range's last block: each proof ready, then the settlement");
+}
+function detail(d, hit, D){
+  if (!d) return h("div", {class:"empty"}, "Loading the blocks…");
+  if (d.missing) return h("div", {class:"empty"}, "The tracker has no record of this range.");
+  const ss = d.settlements || [], st = d.settlement;
+  const sett = h("div", null, h("h3", null, "Settlement"),
+    ss.length ? ss.map(x => h("p", null, h("b", null, `${x.legs} of ${x.threshold} on ${x.chain === "local" ? "a local test chain" : x.chain}`), x.status !== "confirmed" ? ` · ${x.status}` : "",
+        x.l1_block ? ` · block ${int(x.l1_block)}` : "", x.gas != null ? ` · ${int(x.gas)} gas` : "", x.check === "match" ? " · state root matches" : x.check === "mismatch" ? " · state root MISMATCH" : "", h("br"),
+        x.url ? ext(x.url, x.tx, "mono tx") : h("span", {class:"mono tx"}, x.tx), h("br"), x.at ? stamp(x.at) + (d.last_ts ? `, ${dur(x.at - d.last_ts)} after the last block` : "") : ""))
+      : h("p", null, st && st.status === "reported" ? [st.state === "failed" ? st.reason + " · " : "posted, not read on chain yet · ", st.url ? ext(st.url, short(st.tx), "mono") : short(st.tx)] : st && st.reason ? st.reason : d.note ? d.note : d.state === "failed" || d.state === "unsettled" ? "not settled" : "not settled yet"),
+    settleSteps(st && st.breakdown));
+  return h("div", {class:"dwrap"}, timeline(d), h("div", {class:"dgrid"}, h("div", {class:"tablewrap"}, (d.block_rows || []).length ? blockTable(d, hit, D) : h("div", {class:"empty"}, "Block records of this range are no longer kept.")),
+    h("div", {class:"facts"}, d.proved_s != null || d.settle_s != null ? h("div", null, h("h3", null, "Range"), h("p", null,
+        d.proved_s != null ? [h("b", null, dur(d.proved_s)), " to both range proofs"] : "range proofs not ready", d.settle_s != null ? [" · ", h("b", null, dur(d.settle_s)), " to settlement, from the last block"] : "")) : null,
+      d.chain_ms ? h("div", null, h("h3", null, `Chain time, ${d.blocks} blocks`), h("p", {title:"The node writes each witness as its block arrives; the first batch is proved while the later blocks are produced."}, [h("b", null, secs(d.chain_ms)), " from the first block of the range to the last, by block timestamp"])) : null,
+      legFacts("zisk", d.zisk, d), legFacts("airbender", d.airbender, d), sett)));
+}
+
+// ---------- the page
+const store = UI.store;
+P = UI.R.rangePage({
+  kind:"proofs", words:{one:"range", many:"ranges"}, every:5,
+  initialWindow: () => WLBL[store.get("zdash.pwin2")] ? store.get("zdash.pwin2") : "1h",
+  saveWindow: w => store.set("zdash.pwin2", w),
+  windows: () => [["1h", "1 h"], ["6h", "6 h"], ["24h", "24 h"]],
+  windowLabel: w => WLBL[w],
+  fetch: async (w, wantSer) => { const r = await fetch(`/api/proofs?limit=40${wantSer ? "&window=" + w : ""}`, {cache:"no-store"}); if (!r.ok) throw new Error(r.status); return r.json(); },
+  older: async nb => (await fetch(`/api/proofs?limit=60&before=${nb}`, {cache:"no-store"})).json(),
+  loadDetail: async key => (await fetch(`/api/proofs/range/${key}`, {cache:"no-store"})).json(),
+  detail,
+  health: D => D.health,
+  headFoot: d => d.head_ts ? [`block ${ago(d.now - d.head_ts)}`, d.node_head != null && d.head != null && d.head - d.node_head > 2 ? `node ${int(d.head - d.node_head)} behind` : null] : [],
+  flightFoot: (r, D, prev) => [h("span", null, `ZisK: block proofs folded, SNARK wrap`), h("span", null, `Airbender: in-proof join, hash-based wrap (post-quantum safe)`),
+    prev ? h("span", null, `previous range settled ${dur(prev.settle_s)} after its last block`) : null],
+  legWhat: {zisk:"block proofs folded, SNARK wrap (pairing based)", airbender:"two 5-block batch proofs joined in-proof, hash-based wrap (post-quantum safe)"},
+  twoNote: "The ZisK range proof and the Airbender range proof, both checked by the settlement contract in one transaction.",
+  timeTitle: "Time of the range's last block",
+  emptyText: "No range yet. The range prover settles one range about every 50 s.",
+  onData: (D, SER, W) => { contract(D); costPanel(D, SER, W); proofSystems(D); verifyIt(D); if (D.contract) $("cons").classList.remove("hidden"); consList(); incidents(D, SER, W); }
+});
+
+// ---------- a block asked for by number
+async function focusBlock(n){
+  const host = $("focus"); host.classList.remove("hidden");
+  const close = h("a", {class:"btn", href:"/design/c/proofs"}, "Close");
+  clear(host).append(h("div", {class:"phead"}, h("h2", null, `Block ${int(n)}`), h("span", {class:"sub"}, "looking it up…"), h("span", {class:"grow"}), close));
+  try {
+    const d = await (await fetch(`/api/proofs/block/${n}`, {cache:"no-store"})).json();
+    if (d.missing){ host.querySelector(".sub").textContent = "is in no range the tracker knows"; return; }
+    host.querySelector(".sub").textContent = `is in range ${range(d.first, d.last)}`;
+    const wait = () => { if (!P.D) return setTimeout(wait, 200); host.append(h("div", {class:"tablewrap"}, P.tableOf([d], n))); };
+    wait();
+  } catch (e) { host.querySelector(".sub").textContent = "tracker not reachable"; }
+}
+$("find").onsubmit = e => { e.preventDefault(); const v = $("findN").value.replace(/[^0-9]/g, ""); if (v) location.href = `/design/c/proofs?block=${v}`; };
+const bq = new URLSearchParams(location.search).get("block");
+if (/^\d{1,12}$/.test(bq || "")) focusBlock(+bq);
+</script>
+</body>
+</html>
