@@ -78,6 +78,7 @@ class WarmRefill {
         std::filesystem::path record_dir;   //!< --warm-record <dir>: keys.wrec
         std::filesystem::path dump_dir;     //!< --flat-cache-persist <dir>: a dump of another head, keys only
         bool dump_loaded{false};            //!< the dump of this head loaded: its keys are held, skip the walk
+        uint64_t record_ahead_max{kWarmRecordAheadMax};  //!< --warm-record-ahead-max: a record this far ahead is used
         unsigned threads{8};                //!< --warm-refill-threads: the design runs 8 on A, 4 on B
         uint64_t headroom_bytes{2ull << 30};  //!< pause while memory.max - memory.current is under it
         uint64_t tier_min_keys{50'000};     //!< a tier needs this many landed keys before a verdict

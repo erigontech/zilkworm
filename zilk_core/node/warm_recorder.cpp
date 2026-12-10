@@ -276,7 +276,8 @@ WarmRecorder::Dump WarmRecorder::dump() noexcept {
     return d;
 }
 
-WarmRecordFile read_warm_record(const std::filesystem::path& file, uint64_t store_head, size_t max_rows) {
+WarmRecordFile read_warm_record(const std::filesystem::path& file, uint64_t store_head, size_t max_rows,
+                                uint64_t max_ahead) {
     constexpr size_t kHead = WarmRecorder::kHeaderBytes;
     constexpr size_t kRow = WarmRecorder::kRecordBytes;
     constexpr size_t kRecordBytes = kRow;  // the header names the row size it must match
@@ -311,7 +312,8 @@ WarmRecordFile read_warm_record(const std::filesystem::path& file, uint64_t stor
             r.why = "bad payload";
             return r;
         }
-        if (r.head > store_head) {  // an unwound store: the record was taken at a head it no longer has
+        r.ahead = r.head > store_head ? r.head - store_head : 0;  // an unwound store
+        if (r.ahead > max_ahead) {
             r.why = "record head " + std::to_string(r.head) + " ahead of store head " + std::to_string(store_head);
             return r;
         }
@@ -372,7 +374,7 @@ WarmRecorder::Load WarmRecorder::load() noexcept {
             return l;
         }
         l.store_head = *head;
-        const WarmRecordFile rec = read_warm_record(file(), l.store_head);
+        const WarmRecordFile rec = read_warm_record(file(), l.store_head, SIZE_MAX, cfg_.record_ahead_max);
         if (!rec.ok) {
             l.why = rec.why;
             return l;
@@ -398,7 +400,7 @@ WarmRecorder::Load WarmRecorder::load() noexcept {
                 Ent& e = map_[w.key];
                 e.score = score;
                 e.size = w.size;
-                e.last = l.head;
+                e.last = std::min(l.head, l.store_head);  // last <= head
                 e.w = cfg_.track_writes && w.w != 0;
             }
             keys_.store(map_.size(), std::memory_order_relaxed);

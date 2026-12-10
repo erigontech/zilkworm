@@ -1040,6 +1040,9 @@ void usage() {
         "  --warm-record-threads <n>  rewarm readers (default 8)\n"
         "  --warm-record-halflife <blocks>  score half-life (default 300)\n"
         "  --warm-record-snapshot-s <s>  snapshot period, idle only (default 600, 0 = at stop)\n"
+        "  --warm-record-ahead-max <blocks>  use a record taken up to this far ahead of the\n"
+        "                         store head (an unwind; rows are keys, values are re-read)\n"
+        "                         (default 1536, 0 = refuse any)\n"
         "  --warm-refill on|off   at start, fill the in-process flat cache with values read\n"
         "                         from the store at its head, ranked by the warm record: codes,\n"
         "                         score >= 16, score >= 2, a stale flat dump's keys (a sample\n"
@@ -1271,6 +1274,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     std::string warm_record;  // --warm-record <dir>; empty = off
     double warm_record_gib = 0, warm_record_halflife = 300;
     uint32_t warm_record_threads = 8, warm_record_snapshot_s = 600;
+    uint64_t warm_record_ahead_max = kWarmRecordAheadMax;
     bool warm_refill = false;  // --warm-refill on|off
     uint32_t warm_refill_threads = 8;  // --warm-refill-threads
     bool warm_refill_slot_window = false;  // --warm-refill-slot-window on|off
@@ -1646,6 +1650,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--warm-record-snapshot-s") {
             if (!num("--warm-record-snapshot-s", warm_record_snapshot_s, 0, kAnyValue)) return 2;
+        }
+        else if (a == "--warm-record-ahead-max") {
+            if (!num("--warm-record-ahead-max", warm_record_ahead_max, 0, kAnyValue)) return 2;
         }
         else if (a == "--fill-warm") {
             const std::string v = next("--fill-warm");
@@ -2547,6 +2554,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.warm_record_threads = warm_record_threads;
     pc.warm_record_halflife = warm_record_halflife;
     pc.warm_record_snapshot_s = warm_record_snapshot_s;
+    pc.warm_record_ahead_max = warm_record_ahead_max;
     pc.warm_refill = warm_refill;
     pc.warm_refill_threads = warm_refill_threads;
     pc.warm_refill_slot_window = warm_refill_slot_window;

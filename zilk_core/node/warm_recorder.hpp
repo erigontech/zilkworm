@@ -91,18 +91,22 @@ struct WarmNote {
 
 //! <dir>/keys.wrec as dump() wrote it: rows in rank order (score desc) with their scores; version 1
 //! rows load with w = 0.
-//! `ok` false with a `why` when the file is missing or malformed, or was taken at a head
-//! ahead of `store_head` (an unwound store). `max_rows` bounds the read (the hottest prefix,
-//! `truncated` says so); the payload checksum is verified only when the whole file is read.
+//! `ok` false with a `why` when the file is missing or malformed, or was taken more than
+//! `max_ahead` blocks ahead of `store_head` (an unwound store; rows are keys + scores, never values).
+//! `max_rows` bounds the read (the hottest prefix, `truncated` says so); the payload checksum is
+//! verified only when the whole file is read.
 struct WarmRecordFile {
     bool ok{false};
     uint64_t head{0};
+    uint64_t ahead{0};  //!< head - store_head when the record is ahead, else 0
     std::vector<std::pair<WarmNote, float>> rows;
     bool truncated{false};
     std::string why;
 };
+//! --warm-record-ahead-max default: the undo-journal depth.
+inline constexpr uint64_t kWarmRecordAheadMax = 1536;
 WarmRecordFile read_warm_record(const std::filesystem::path& file, uint64_t store_head,
-                                   size_t max_rows = SIZE_MAX);
+                                   size_t max_rows = SIZE_MAX, uint64_t max_ahead = 0);
 
 class WarmRecorder {
   public:
@@ -117,6 +121,7 @@ class WarmRecorder {
         int engine_cpu{-1};                  //!< the CPU the threads leave to the engine
         bool page_rewarm{true};              //!< false with --warm-refill: the flat-cache refill replaces it
         bool track_writes{false};            //!< --warm-refill: keep the w bit and dump version 2 (off: version 1)
+        uint64_t record_ahead_max{kWarmRecordAheadMax};  //!< --warm-record-ahead-max; 0 = refuse any
     };
     //! est bytes of one acct/slot key in the page cache (a leaf page; interiors are shared).
     static constexpr uint64_t kKeyBytes = 4096;
