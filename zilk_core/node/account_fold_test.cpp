@@ -251,16 +251,21 @@ struct Split {
     const evmc::bytes32* expected{nullptr};
     //! Wraps each worker's backend (null = as it is).
     std::function<std::unique_ptr<HostBackend>(std::unique_ptr<HostBackend>)> wrap;
+    //! --acct-fold-deletes: deletes split too; both folds note nothing (the writes-only fold's way).
+    bool deletes{false};
+    //! With `deletes`: the notes on all the same (deletes then decline).
+    bool notes_on{false};
 };
 
 //! One block of updates folded over `b`, serially (`split` null) or with run_account_fold, the way RootChecker::check
 //! does it: the trie built on the root, the fold on the workers if it can be, GridMPT's own otherwise.
-Result fold_block(const Built& b, std::span<const TrieNodeFlat> updates, const Split* split) {
+Result fold_block(const Built& b, std::span<const TrieNodeFlat> updates, const Split* split, bool notes = true) {
     Result r;
     Fold f;
     MemBackend be{b.nodes};
     MemRecorder rec;
     f.state.attach_host(be, rec);
+    f.state.note_nodes(notes);
     CollectingNodeSink sink;
     GridMPT<true> trie{f.state, b.root};
     trie.set_node_sink(&sink);
@@ -277,6 +282,8 @@ Result fold_block(const Built& b, std::span<const TrieNodeFlat> updates, const S
         pf.recorder = &rec;
         pf.account_fold = true;
         pf.account_min_updates = split->min_updates;
+        pf.account_fold_deletes = split->deletes;
+        pf.notes = notes;
         r.split = run_account_fold(f.state, &sink, pf, trie, b.root, split->expected, updates, r.fs, af);
     }
     r.root = r.split ? af.root : trie.calc_root_from_updates(updates);
@@ -440,13 +447,27 @@ std::vector<TrieNodeFlat> gen_block(Rng& rng, Leaves& leaves, const BlockShape& 
 
 
 //! What run_account_fold must say about a block over leaves `before`: split it, or decline and why.
-AccountFoldWhy expected_why(const Leaves& before, const std::vector<TrieNodeFlat>& ups, size_t min_updates) {
+AccountFoldWhy expected_why(const Leaves& before, const std::vector<TrieNodeFlat>& ups, size_t min_updates,
+                            bool deletes = false) {
     if (ups.empty() || ups.size() < min_updates) return AccountFoldWhy::kSmall;
     std::set<uint8_t> first;
     for (const auto& [k, v] : before) first.insert(static_cast<uint8_t>(k.bytes[0] >> 4));
     if (first.size() < 2) return AccountFoldWhy::kRoot;  // empty, a leaf, or an extension: not a branch
+    bool del = false;
+    for (const auto& u : ups) del = del || (u.current_len == 1 && u.buf[u.current_off] == 0x80);
+    if (!del) return AccountFoldWhy::kNone;
+    if (!deletes) return AccountFoldWhy::kDeletion;
+    // A subtrie of the root emptied: its part is not clean.
+    std::set<uint8_t> after = first;
+    std::map<uint8_t, int> left;
+    for (const auto& [k, v] : before) ++left[static_cast<uint8_t>(k.bytes[0] >> 4)];
     for (const auto& u : ups) {
-        if (u.current_len == 1 && u.buf[u.current_off] == 0x80) return AccountFoldWhy::kDeletion;
+        const auto nib = static_cast<uint8_t>(u.key.bytes[0] >> 4);
+        if (u.current_len == 1 && u.buf[u.current_off] == 0x80) --left[nib];
+        else if (u.current_len != 0 && before.count(u.key) == 0) ++left[nib];
+    }
+    for (const auto nib : first) {
+        if (left[nib] == 0) return AccountFoldWhy::kPart;
     }
     return AccountFoldWhy::kNone;
 }
@@ -465,13 +486,14 @@ struct Totals {
 //! it. `before` is the leaves as they were when the block began.
 Result run_both(Built& built, const Leaves& before, const std::vector<TrieNodeFlat>& ups, const Split& sp, Totals& tot,
                 bool must_work = true) {
-    const auto ser = fold_block(built, {ups.data(), ups.size()}, nullptr);
+    const bool notes = !sp.deletes || sp.notes_on;
+    const auto ser = fold_block(built, {ups.data(), ups.size()}, nullptr, notes);
     // The block names the root the serial fold found, as a good block's header does.
     Split named = sp;
     if (named.expected == nullptr) named.expected = &ser.root;
-    const auto par = fold_block(built, {ups.data(), ups.size()}, &named);
+    const auto par = fold_block(built, {ups.data(), ups.size()}, &named, notes);
     expect_same(ser, par);
-    const auto want = expected_why(before, ups, sp.min_updates);
+    const auto want = expected_why(before, ups, sp.min_updates, sp.deletes && !sp.notes_on);
     if (must_work) {
         // A decline that the shape does not explain would pass the comparison above: it is the serial fold.
         CHECK(static_cast<int>(par.fs.acct_why) == static_cast<int>(want));
@@ -921,6 +943,155 @@ TEST_CASE("account fold on workers changes nothing: random chains", "[node][acco
     CHECK(total.split > 20);
     CHECK(total.declined > 5);
     show("random chains", total);
+}
+
+TEST_CASE("account fold on workers with deletes (--acct-fold-deletes) changes nothing", "[node][account-fold][acct-fold-deletes]") {
+    const evmc::bytes32 prefix{};
+    std::list<Bytes> store;
+    auto erase_nib = [&](Leaves& leaves, uint8_t nib, std::list<Bytes>& keep) {
+        std::vector<TrieNodeFlat> ups;
+        for (const auto& [key, v] : leaves) {
+            if ((key.bytes[0] >> 4) != nib) continue;
+            keep.push_back(v);
+            TrieNodeFlat n{key};
+            n.ext_initial = ByteView{keep.back().data(), keep.back().size()};
+            n.buf[0] = 0x80;
+            n.current_off = 0;
+            n.current_len = 1;
+            ups.push_back(n);
+        }
+        for (const auto& u : ups) leaves.erase(u.key);
+        return ups;
+    };
+    SECTION("deletes in dense and sparse subtries, every worker count: split, same rows") {
+        Rng rng{91};
+        Totals tot;
+        // 3000 keys: deep subtries; 48 keys: ~3 per subtrie, so a delete collapses the root's child itself
+        for (const size_t n : {size_t{3000}, size_t{48}}) {
+            for (const unsigned threads : {1u, 3u, 8u, 16u}) {
+                auto leaves = random_leaves(rng, n, KeyShape{}, prefix);
+                auto built = build(leaves);
+                Split sp;
+                sp.threads = threads;
+                sp.deletes = true;
+                for (int b = 0; b < 4; ++b) {
+                    const auto before = leaves;
+                    const uint32_t erase = n > 100 ? 1u + rng.below(40) : 1u + rng.below(3);
+                    const auto ups = gen_block(rng, leaves, BlockShape{.modify = 20, .read_only = 10, .insert = 20, .erase = erase},
+                                               KeyShape{}, prefix, store);
+                    run_both(built, before, ups, sp, tot);
+                }
+            }
+        }
+        CHECK(tot.split > tot.blocks / 2);
+        show("deletes", tot);
+    }
+    SECTION("clustered keys: extensions merge after a delete") {
+        Totals tot;
+        for (uint64_t seed = 1; seed <= 12; ++seed) {
+            Rng rng{seed * 104729};
+            KeyShape ks;
+            ks.cluster_bytes = 1 + rng.below(3);
+            ks.cluster_pct = 40 + rng.below(50);
+            const evmc::bytes32 pre = random_key(rng);
+            auto leaves = random_leaves(rng, 60 + rng.below(600), ks, pre);
+            auto built = build(leaves);
+            Split sp;
+            sp.threads = 4;
+            sp.deletes = true;
+            for (int b = 0; b < 4; ++b) {
+                const auto before = leaves;
+                const auto ups = gen_block(rng, leaves, BlockShape{.modify = rng.below(30), .insert = rng.below(30), .erase = 1 + rng.below(8),
+                                                                   .insert_keys = ks},
+                                           ks, pre, store);
+                if (ups.empty()) continue;
+                run_both(built, before, ups, sp, tot);
+            }
+        }
+        CHECK(tot.split > tot.blocks / 2);
+        show("deletes, clustered", tot);
+    }
+    SECTION("a subtrie emptied is not split; notes on decline every delete") {
+        Rng rng{93};
+        Totals tot;
+        KeyShape ks;
+        ks.first = static_cast<uint16_t>((1u << 2) | (1u << 7) | (1u << 11));
+        auto small = random_leaves(rng, 90, ks, prefix);
+        auto b2 = build(small);
+        Split sp;
+        sp.deletes = true;
+        std::list<Bytes> keep;
+        auto before = small;
+        auto ups = erase_nib(small, 2, keep);
+        auto rr = run_both(b2, before, ups, sp, tot);  // root left with two children
+        CHECK_FALSE(rr.split);
+        CHECK(static_cast<int>(rr.fs.acct_why) == static_cast<int>(AccountFoldWhy::kPart));
+        before = small;
+        ups = erase_nib(small, 7, keep);
+        rr = run_both(b2, before, ups, sp, tot);  // one: the root collapses
+        CHECK_FALSE(rr.split);
+        CHECK(static_cast<int>(rr.fs.acct_why) == static_cast<int>(AccountFoldWhy::kPart));
+
+        auto leaves = random_leaves(rng, 1500, KeyShape{}, prefix);
+        auto built = build(leaves);
+        Split on = sp;
+        on.notes_on = true;
+        before = leaves;
+        ups = gen_block(rng, leaves, BlockShape{.modify = 100, .insert = 50, .erase = 3}, KeyShape{}, prefix, store);
+        rr = run_both(built, before, ups, on, tot);
+        CHECK_FALSE(rr.split);
+        CHECK(static_cast<int>(rr.fs.acct_why) == static_cast<int>(AccountFoldWhy::kDeletion));
+        before = leaves;
+        ups = gen_block(rng, leaves, BlockShape{.modify = 100, .insert = 50, .erase = 3}, KeyShape{}, prefix, store);
+        rr = run_both(built, before, ups, sp, tot);
+        CHECK(rr.split);
+        CHECK(rr.fs.acct_dels >= 1);
+    }
+    SECTION("random chains with deletes") {
+        Totals total;
+        for (uint64_t seed = 1; seed <= 40; ++seed) {
+            Rng rng{seed * 6271};
+            const evmc::bytes32 pre = random_key(rng);
+            KeyShape ks;
+            switch (rng.below(4)) {
+                case 0: break;
+                case 1: ks.first = static_cast<uint16_t>(1u + rng.below(0xFFFE)); break;
+                case 2: ks.cluster_bytes = 1 + rng.below(4); ks.cluster_pct = 20 + rng.below(70); break;
+                default: ks.first = static_cast<uint16_t>(0x0F0F); ks.cluster_bytes = 2; ks.cluster_pct = 50; break;
+            }
+            const size_t n = rng.below(4) == 0 ? rng.below(60) : 100 + rng.below(3000);
+            auto leaves = random_leaves(rng, n, ks, pre);
+            auto built = build(leaves);
+            Totals tot;
+            Split sp;
+            const unsigned counts[] = {1, 2, 3, 4, 6, 8, 16};
+            sp.threads = counts[rng.below(7)];
+            sp.deletes = true;
+            for (int b = 0; b < 5; ++b) {
+                BlockShape sh;
+                sh.modify = rng.below(200);
+                sh.read_only = rng.below(150);
+                sh.insert = rng.below(200);
+                sh.erase = rng.pct(70) ? 1 + rng.below(20) : 0;
+                sh.touch = rng.pct(30) ? static_cast<uint16_t>(1u + rng.below(0xFFFE)) : uint16_t{0xFFFF};
+                sh.insert_keys = ks;
+                const auto before = leaves;
+                auto ups = gen_block(rng, leaves, sh, rng.pct(70) ? ks : KeyShape{}, pre, store);
+                if (ups.empty()) continue;
+                run_both(built, before, ups, sp, tot);
+            }
+            INFO("seed " << seed << " keys " << n << " threads " << sp.threads);
+            total.blocks += tot.blocks;
+            total.split += tot.split;
+            total.declined += tot.declined;
+            total.parts += tot.parts;
+            total.puts += tot.puts;
+            total.nodes += tot.nodes;
+            total.updates += tot.updates;
+        }
+        CHECK(total.split > 50);
+        show("random chains, deletes", total);
+    }
 }
 
 // ======================================================================================================================

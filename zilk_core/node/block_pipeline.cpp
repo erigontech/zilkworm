@@ -2906,6 +2906,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             folds_cfg.acct_meter = cfg_.log_detail;
             folds_cfg.stor_meter = cfg_.log_detail;
             folds_cfg.account_min_updates = cfg_.account_fold_min_updates;
+            folds_cfg.account_fold_deletes = cfg_.acct_fold_deletes;
             folds_cfg.account_wrong_root = cfg_.test_hooks != nullptr && cfg_.test_hooks->account_fold_wrong_root;
             // --root-writes-only: the workers copy no nodes and the merge replays none;
             // the witness gets them from the after-reply check.
@@ -3258,6 +3259,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         out.us.folds_parallel = res.folds.parallel;
         out.us.folds_redo = res.folds.redo;
         out.us.acct_fold_why = acct_fold_on && res.folds.acct_parts == 0 ? res.folds.acct_why : 0u;
+        out.us.acct_fold_dels = res.folds.acct_dels;
         out.node_cache_hits = backend.node_cache_hits() + fold_cache_hits.load();
         out.node_cache_misses = backend.node_cache_misses() + fold_cache_misses.load();
         out.node_positions = sink_.distinct_positions();

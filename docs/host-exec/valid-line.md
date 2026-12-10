@@ -302,6 +302,8 @@ the wall time over all of it. In none of the sums.
 | `cache_evict` | the shared node cache's entries evicted for room while the block ran (the clock's second pass over an entry; the flat cache's own count is flat_evictions) |
 | `acct_fold_mode` | the account trie's fold on the helper pool (Config::parallel_account_fold; dev/parallel_folds.hpp): 0 off for this block, 1 on and the fold ran on the workers, 2 on and it ran on the engine thread (a block with too few account updates, an account deleted, a root that is not a branch, no --parallel-folds, or a part that failed and was folded again), 3 on and the workers' root was not the block's own, so the serial fold ran (never to be seen on a valid block: the split was wrong; the block is answered by the serial fold all the same) |
 | `acct_fold_parts` | the subtries of the root folded by workers (up to 16), 0 when the fold ran on the engine thread |
+| `acct_fold_why` | why the account fold ran on the engine thread (AccountFoldWhy: 1 small, 2 no workers, 3 root, 4 deletion, 5 order, 6 part, 7 mismatch), 0 when it ran on workers or was off |
+| `acct_fold_dels` | --acct-fold-deletes: account deletes in a fold split on workers (0 when off, none, or not split) |
 | `root_pre_us` | 1 of 3 stretches that add up to `us.root`: its start to the call of the check (the receipts join, dump-reads, `make_parallel_folds`, the emplace) |
 | `root_check_us` | 2 of 3: the call of the check, entry to return; `us.root - (root_pre_us + root_check_us + root_post_us)` in [0, 2] (truncation) |
 | `root_storage_us` | part of `root_check_us`: the storage walk from the check's entry to the start of the account fold (`RootUs::storage`) |

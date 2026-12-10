@@ -535,6 +535,11 @@ void usage() {
         "                         not a branch is folded on the engine thread as before.\n"
         "                         on (the default); off. The fold's figures ride the\n"
         "                         VALID line (acct_fold_mode, acct_fold_parts)\n"
+        "  --acct-fold-deletes <on|off>\n"
+        "                         with --parallel-account-fold and --root-writes-only:\n"
+        "                         split a block that deletes an account too (each part\n"
+        "                         makes the serial seek; any other shape falls back).\n"
+        "                         off (the default); VALID acct_fold_why, acct_fold_dels\n"
         "  --prefetch-skip-warmed <on|off>\n"
         "                         the trie-path prefetch after the speculative pass skips\n"
         "                         the paths the shared warming already walked into the\n"
@@ -1176,6 +1181,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool db_trace_faults = false;          // --db-trace-faults <on|off>
     unsigned parallel_folds = node_defaults::kParallelFolds;
     bool parallel_account_fold_given = false;
+    bool acct_fold_deletes = false;  // --acct-fold-deletes
     bool parallel_account_fold = node_defaults::kParallelAccountFold;  // --parallel-account-fold: the node's default on (Config's is off)
     bool witness_defer = node_defaults::kWitnessDefer;          // --witness-defer: the witness built after VALID, on the commit thread
     bool witness_defer_given = false;
@@ -1362,6 +1368,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (v == "off") parallel_account_fold = false;
             else if (v == "on") parallel_account_fold = true;
             else { std::fprintf(stderr, "--parallel-account-fold: on or off\n"); return 2; }
+        }
+        else if (a == "--acct-fold-deletes") {
+            const std::string v = next("--acct-fold-deletes");
+            if (v == "off") acct_fold_deletes = false;
+            else if (v == "on") acct_fold_deletes = true;
+            else { std::fprintf(stderr, "--acct-fold-deletes: on or off\n"); return 2; }
         }
         else if (a == "--witness-defer") {
             witness_defer_given = true;
@@ -2544,6 +2556,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.fill_warm_psi = fill_warm_psi;
     pc.fill_warm_max_bytes = static_cast<uint64_t>(fill_warm_max_gib * static_cast<double>(1ull << 30));
     pc.parallel_account_fold = parallel_account_fold;
+    pc.acct_fold_deletes = acct_fold_deletes;
     pc.witness_defer = witness_defer;
     pc.root_writes_only = root_writes_only;
     pc.early_storage_fold = early_storage_fold;

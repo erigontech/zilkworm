@@ -1724,6 +1724,8 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 // The account trie's fold on the helper pool (--parallel-account-fold).
                                 ",\"acct_fold_mode\":" + std::to_string(job.out.us.acct_fold_mode) +
                                 ",\"acct_fold_parts\":" + std::to_string(job.out.us.acct_fold_parts) +
+                                ",\"acct_fold_why\":" + std::to_string(job.out.us.acct_fold_why) +
+                                ",\"acct_fold_dels\":" + std::to_string(job.out.us.acct_fold_dels) +
                                 // Root and note meters (block_outcome.hpp).
                                 ",\"root_pre_us\":" + std::to_string(job.out.us.root_us.pre) +
                                 ",\"root_check_us\":" + std::to_string(job.out.us.root_us.check) +

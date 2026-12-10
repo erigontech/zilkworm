@@ -161,6 +161,8 @@ struct ParallelFolds {
     bool stor_meter{false};
     //! Fewer account updates than this in the block and its account fold stays on the calling thread.
     size_t account_min_updates{kParallelAccountFoldMinUpdates};
+    //! --acct-fold-deletes: a block that deletes an account is split too; only with `notes` off.
+    bool account_fold_deletes{false};
     //! Folds made before the check; used only with `notes` off (they note no nodes).
     EarlyFoldSource* early{nullptr};
     bool account_wrong_root{false};  //!< tests: the account fold, once it is used, names a wrong root
@@ -190,6 +192,7 @@ struct FoldStats {
     uint32_t acct_run_us{0};    //!< the workers' wall time
     uint32_t acct_merge_us{0};  //!< the merge: the sink, the recorder, the root
     uint8_t acct_why{0};        //!< AccountFoldWhy; 0 when the fold ran on workers or was not asked for
+    uint32_t acct_dels{0};      //!< deletes in a split account fold (--acct-fold-deletes)
     //! The used storage folds' StorMeter counts (nanoseconds, reads): what the workers spent folding.
     ::zilkworm::StorMeter::Counts stor_meter{};
 };
@@ -222,7 +225,7 @@ enum class AccountFoldWhy : uint8_t {
     kSmall,      //!< fewer updates than ParallelFolds::account_min_updates
     kNoWorkers,  //!< no threads, no backend, no recorder, a state that is not host-backed, or a sink that cannot fork
     kRoot,       //!< the root is not a branch with two children and no value (a leaf, an extension, empty, a missing node)
-    kDeletion,   //!< an account is deleted in the block: a branch can lose children, and then fold in a different shape
+    kDeletion,   //!< an account is deleted in the block and --acct-fold-deletes is off (or notes are on)
     kOrder,      //!< the updates are not sorted by key, or one is not a 64-nibble key
     kPart,       //!< a part failed or was not clean: its work is thrown away and the whole fold runs here
     kMismatch,   //!< the parts' root is not the one the block names: nothing of them is used, the serial fold decides

@@ -224,6 +224,7 @@ struct Outcome {
         //! AccountFoldWhy (dev/parallel_folds.hpp) when the account fold ran on the
         //! engine thread; 0 when it ran on the workers or was not asked for.
         uint32_t acct_fold_why{0};
+        uint32_t acct_fold_dels{0};  //!< --acct-fold-deletes: deletes in an account fold split on workers
         //! The witness built after VALID, on the commit thread (Config::witness_defer):
         //! wit_defer 1 for this block's; wit_defer_mode/us/bytes the previous block's
         //! deferred assembly (mode 3 = it failed; the block stays VALID without a witness).

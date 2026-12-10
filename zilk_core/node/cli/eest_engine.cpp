@@ -415,7 +415,8 @@ struct EngineOptions {
     bool payload_scan{false};  // --payload-scan: the strict newPayload scan
     std::optional<uint8_t> reuse_mode;
     std::optional<bool> spec_race, front_overlap, root_writes_only, early_storage_fold, parallel_account_fold,
-        witness_defer, reuse_per_field;
+        witness_defer, reuse_per_field, acct_fold_deletes;
+    std::optional<size_t> acct_fold_min_updates;  // 0: every block with a branch root is split
     std::optional<uint64_t> spec_race_reexec_max_gas;
     std::optional<unsigned> parallel_folds;
     std::string stats_file;  // --stats-file: one engagement line appended per run
@@ -439,6 +440,8 @@ void configure(BlockPipeline::Config& pc, const EngineOptions& o) {
     if (o.root_writes_only) pc.root_writes_only = *o.root_writes_only;
     if (o.early_storage_fold) pc.early_storage_fold = *o.early_storage_fold;
     if (o.parallel_account_fold) pc.parallel_account_fold = *o.parallel_account_fold;
+    if (o.acct_fold_deletes) pc.acct_fold_deletes = *o.acct_fold_deletes;
+    if (o.acct_fold_min_updates) pc.account_fold_min_updates = *o.acct_fold_min_updates;
     if (o.witness_defer) pc.witness_defer = *o.witness_defer;
     if (o.reuse_per_field) pc.reuse_per_field = *o.reuse_per_field;
     if (o.legacy) pc.spec_race_reexec_max_gas = pc.spec_race ? pc.spec_race_reexec_max_gas : 0;
@@ -449,7 +452,7 @@ void configure(BlockPipeline::Config& pc, const EngineOptions& o) {
 //! configuration was live.
 struct Engagement {
     uint64_t blocks{0}, reuse_used{0}, early_mode1{0}, early_mode2{0}, early_used{0}, rwo{0}, folds_parallel{0},
-        acct_fold_mode1{0}, scanned{0};
+        acct_fold_mode1{0}, acct_fold_dels{0}, scanned{0};
     void note(const BlockPipeline::Outcome& out) {
         ++blocks;
         reuse_used += out.reuse_used;
@@ -459,12 +462,14 @@ struct Engagement {
         rwo += out.us.rwo == 1;
         folds_parallel += out.us.folds_parallel > 0;
         acct_fold_mode1 += out.us.acct_fold_mode == 1;
+        acct_fold_dels += out.us.acct_fold_dels > 0;
     }
     std::string line() const {
         return "engaged: blocks=" + std::to_string(blocks) + " reuse_used=" + std::to_string(reuse_used) +
                " early_fold_mode1=" + std::to_string(early_mode1) + " early_fold_mode2=" + std::to_string(early_mode2) +
                " early_fold_used=" + std::to_string(early_used) + " rwo=" + std::to_string(rwo) +
                " folds_parallel=" + std::to_string(folds_parallel) + " acct_fold_mode1=" + std::to_string(acct_fold_mode1) +
+               " acct_fold_dels=" + std::to_string(acct_fold_dels) +
                " scanned=" + std::to_string(scanned);
     }
 };
@@ -724,6 +729,8 @@ EngineOptions parse_flags(int argc, char** argv, int& first_file) {
         else if (a == "--root-writes-only") o.root_writes_only = on_off(a, val(a));
         else if (a == "--early-storage-fold") o.early_storage_fold = on_off(a, val(a));
         else if (a == "--parallel-account-fold") o.parallel_account_fold = on_off(a, val(a));
+        else if (a == "--acct-fold-deletes") o.acct_fold_deletes = on_off(a, val(a));
+        else if (a == "--acct-fold-min-updates") o.acct_fold_min_updates = static_cast<size_t>(std::stoull(val(a)));
         else if (a == "--witness-defer") o.witness_defer = on_off(a, val(a));
         else if (a == "--parallel-folds") o.parallel_folds = static_cast<unsigned>(std::stoul(val(a)));
         else if (a == "--stats-file") o.stats_file = val(a);
