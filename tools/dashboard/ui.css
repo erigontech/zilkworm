@@ -123,8 +123,10 @@ ol.steps .tv{font:500 15px var(--mono);color:var(--ink)}
 ol.steps li.todo .tv{color:var(--ink3)}
 ol.steps .nt{font-size:12.5px;color:var(--ink2);line-height:1.35}
 .flight .stale{margin-left:auto}
-.hero.wide{grid-template-columns:minmax(0,1fr);gap:26px}
-.flight.inflight{align-self:stretch}
+.hero.wide{grid-template-columns:fit-content(46%) minmax(0,1fr);gap:22px 56px}
+.hero.wide .htrack{align-self:end;min-width:0}
+.flight.inflight{align-self:stretch;grid-column:1/-1}
+@media (max-width:1100px){.hero.wide{grid-template-columns:minmax(0,1fr);gap:18px}}
 .iphead{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px;margin-bottom:10px}
 .ip3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 28px}
 .ip{min-height:132px;border-top:1px solid var(--rule);padding-top:10px}
@@ -165,6 +167,7 @@ ol.steps .nt{font-size:12.5px;color:var(--ink2);line-height:1.35}
 .trk .mk.start{transform:none;align-items:flex-start}
 .trk .mk.start::before{left:-7.5px}
 .trk .mk.start::after{margin-left:-.75px}
+.trk .mk.low .cap{visibility:hidden}
 .trk .gp{position:absolute;top:82px;border-top:1px solid var(--ink2);height:6px;border-left:1px solid var(--ink2);border-right:1px solid var(--ink2);box-sizing:border-box}
 .trk .gp span{position:absolute;left:50%;top:8px;transform:translateX(-50%);white-space:nowrap;font:500 13px var(--mono);color:var(--ink);text-align:center}
 .trk .gp em{display:block;font:italic 12px var(--sans);color:var(--ink2)}

@@ -16,8 +16,8 @@
       <div class="lede">Settled through, Gnosis block</div>
       <div class="display" id="hSettled"><span class="skel"></span></div>
     </div>
+    <div id="track" class="htrack"></div>
     <div class="flight inflight" id="flight" aria-live="off"></div>
-    <div id="track" style="grid-column:1/-1"></div>
   </section>
 
   <section class="sec first" aria-labelledby="winH">
@@ -123,9 +123,13 @@ function flight(){
 }
 // settled and proved through never trail the in-flight facts
 function heroFlight(d){
-  const its = ((F && F.ranges) || {}).items || [], top = xs => xs.length ? Math.max(...xs.map(i => i.last)) : null;
-  const s = top(its.filter(i => i.state === "settled")), p = top(its.filter(i => i.legs.zisk && i.legs.airbender));
+  const R = (F && F.ranges) || {}, its = R.items || [], P = R.panels || {}, top = xs => xs.length ? Math.max(...xs) : null;
+  const ls = (P.settle || {}).prev, zp = (P.zisk || {}).prev, ap = (P.airbender || {}).prev;
+  const s = top(its.filter(i => i.state === "settled").map(i => i.last).concat(ls ? [ls.last] : []));
+  const p = top(its.filter(i => i.legs.zisk && i.legs.airbender).map(i => i.last).concat(zp && ap ? [Math.min(zp.last, ap.last)] : []));
   let changed = false;
+  if (ls && ls.at > ((d.last_settlement || {}).at || 0)){
+    d.last_settlement = Object.assign({}, d.last_settlement, {first:ls.first, last:ls.last, at:ls.at, tx:ls.tx, url:ls.url, legs:ls.legs, threshold:ls.threshold, chain:(d.last_settlement || {}).chain || "Sepolia"}); changed = true; }
   if (s != null && s > (d.settled_through ?? -1)){ d.settled_through = s; changed = true; }
   if (p != null && p > (d.proved_through ?? -1)){ d.proved_through = p; changed = true; }
   return changed;

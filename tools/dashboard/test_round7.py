@@ -151,6 +151,20 @@ console.log(JSON.stringify(res));
         self.assertIn("idle", out[-1]["text"][1])
         self.assertIn("last finished 49720661-49720670 in", out[-1]["text"][1])
 
+    def test_hero_figure_then_track_then_in_flight_at_every_width(self):
+        for name in ("proofs_view.html", "eez_view.html"):
+            p = read(name)
+            hero = p[p.index('<section class="hero wide"'):p.index("</section>", p.index('<section class="hero wide"'))]
+            self.assertLess(hero.index('id="hSettled"'), hero.index('<div id="track" class="htrack"></div>'), name)
+            self.assertLess(hero.index('id="track"'), hero.index('id="flight"'), name)
+        css = read("ui.css")
+        self.assertIn(".hero.wide{grid-template-columns:fit-content(46%) minmax(0,1fr);", css)  # wide: track right of the figure
+        self.assertIn(".flight.inflight{align-self:stretch;grid-column:1/-1}", css)  # In flight below both
+        self.assertIn("@media (max-width:1100px){.hero.wide{grid-template-columns:minmax(0,1fr);", css)  # narrow: figure, track, In flight
+        ui = read("ui.js")
+        self.assertIn("el.append(trk); unclash(trk, ms);", ui)  # marker labels never overlap
+        self.assertIn("if (b.left < R.left) on(k, \"start\", \"end\"); else if (b.right > R.right) on(k, \"end\", \"start\");", ui)
+
     def test_page_polls_the_endpoint_on_its_own_and_rows_follow_it(self):
         p = read("proofs_view.html")
         self.assertIn('await fetch("/api/inflight", {cache:"no-store"})', p)

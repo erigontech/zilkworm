@@ -343,7 +343,21 @@ function track(el, o){
   kids.push(...ms, ...gs);
   if (W < 600 && ms.length === 3) for (const k of ms.slice(1)) k.classList.add("end");
   if (W < 600) for (const k of ms) if (parseFloat(k.style.left) < 20 && !k.classList.contains("end")) k.classList.add("start");
-  el.append(h("div", {class:"trk", role:"img", "aria-label":`Settled through ${int(s0)}, proved through ${int(p0)}, head ${int(Hd)}: ${int(g1)} ${unit} proved and not settled, ${int(g2)} not proved yet`}, kids));
+  const trk = h("div", {class:"trk", role:"img", "aria-label":`Settled through ${int(s0)}, proved through ${int(p0)}, head ${int(Hd)}: ${int(g1)} ${unit} proved and not settled, ${int(g2)} not proved yet`}, kids);
+  el.append(trk); unclash(trk, ms);
+}
+// shift marker labels apart when they would overlap
+function unclash(trk, ms){
+  if (!trk.getBoundingClientRect) return;
+  const R = trk.getBoundingClientRect(), box = k => k.getBoundingClientRect(), on = (k, c, off) => { k.classList.add(c); k.classList.remove(off); };
+  if (!R.width) return;
+  for (const k of ms){ const b = box(k); if (b.left < R.left) on(k, "start", "end"); else if (b.right > R.right) on(k, "end", "start"); }
+  for (let i = 0; i + 1 < ms.length; i++){
+    if (box(ms[i]).right + 10 <= box(ms[i + 1]).left) continue;
+    if (!ms[i].classList.contains("start")) on(ms[i], "end", "start");
+    if (box(ms[i]).right + 10 > box(ms[i + 1]).left && !ms[i + 1].classList.contains("end")) on(ms[i + 1], "start", "end");
+    if (box(ms[i]).right + 10 > box(ms[i + 1]).left) ms[i + 1].classList.add("low");
+  }
 }
 // newest range in flight: five steps, live seconds on the running one
 function stepper(el, o){
