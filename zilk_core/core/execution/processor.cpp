@@ -595,6 +595,13 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
 #ifdef HOST_EXEC
     size_t tx_index = 0;
     SerialLap lap{ser};  // the laps of the loop, each closed by a mark
+    // --log-detail: the re-exec rows never allocate mid-loop (one row per tx at most).
+    if (reuse_ != nullptr && reuse_->meas && reuse_->stats.rx_tx.capacity() < block_.transactions.size()) {
+        try {
+            reuse_->stats.rx_tx.reserve(block_.transactions.size());
+        } catch (...) {
+        }
+    }
     std::optional<SerTrace> trace;
     if (reuse_ != nullptr && ser_trace_file() != nullptr) {
         trace.emplace(ser_trace_file(), block_);
@@ -629,6 +636,9 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
 #ifdef HOST_EXEC
         lap.mark(SerialStats::kValidate);
         if (trace) trace->begin(tx_index);
+        // --log-detail: the loop's arrival at the tx, origin of the re-exec rows' arr_us (the trace's turn when on).
+        const int64_t turn_ns = trace ? trace->row.turn_ns
+                                        : reuse_ != nullptr && reuse_->meas ? SerTrace::now() : 0;
         const uint64_t trace_gas0 = cumulative_gas_used_;
         access_index_ = static_cast<uint32_t>(tx_index) + 1;
         // --spec-race: a capture a worker is still making is waited for (within bounds), one nobody has
@@ -851,6 +861,23 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                                                   std::chrono::steady_clock::now() - rx_t0).count());
                 f.gas += cumulative_gas_used_ - rx_gas0;
                 f.evm_ns += evm_ns_;
+                if (reuse_->meas) {
+                    // The notqueued class's three answers: a job was never queued, was skipped, or was still
+                    // running when the loop reached the tx.
+                    if (c == S::kRxNotQueued) {
+                        switch (reuse_->state2(tx_index)) {
+                            case ReuseTable::kR2None: ++reuse_->stats.rx_nq_never; break;
+                            case ReuseTable::kR2Skipped: ++reuse_->stats.rx_nq_skipped; break;
+                            default: ++reuse_->stats.rx_nq_late; break;
+                        }
+                    }
+                    const uint64_t arr_us = reuse_->arr_t0_ns != 0 && turn_ns > reuse_->arr_t0_ns
+                                                ? static_cast<uint64_t>(turn_ns - reuse_->arr_t0_ns) / 1000
+                                                : 0;
+                    reuse_->stats.rx_tx.push_back({static_cast<uint32_t>(tx_index), c,
+                                                     cumulative_gas_used_ - rx_gas0,
+                                                     static_cast<uint32_t>(std::min<uint64_t>(arr_us, UINT32_MAX))});
+                }
             }
             lap.mark(spec != nullptr ? SerialStats::kReexec : SerialStats::kNocap);
             if (nc_meter) {

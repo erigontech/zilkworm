@@ -3833,6 +3833,14 @@ TEST_CASE("Plan 4 meters over a pipeline: double read, re-exec classes, static c
             CHECK(c.evm_us <= c.us);
             CHECK((c.n == 0) == (c.gas == 0));  // a transfer burns 21000
         }
+        // The notqueued split tiles its class, and the rows tile every re-execution.
+        CHECK(o.us.ser.reexec_nq_never + o.us.ser.reexec_nq_skipped + o.us.ser.reexec_nq_late == o.us.ser.rx[2].n);
+        CHECK(o.reexec_tx.size() == o.us.ser.reexec_n);
+        for (const auto& r : o.reexec_tx) {
+            CHECK(r.cls < 4);
+            CHECK(r.i < 12);
+            CHECK(r.arr_us <= o.us.exec + 2);  // both count from the barrier release (t_run)
+        }
         reexec_n += o.us.ser.reexec_n;
         st_acc += o.coldmiss_static.acc;
         of_acc += o.coldmiss_static.of_acc;
@@ -4939,7 +4947,8 @@ TEST_CASE("The --log-detail off attribution: the short line carries none of it, 
     const auto j = nlohmann::ordered_json::parse(line.substr(line.find('{')));
     // None of the four members, by name or as a group.
     for (const auto& k : {"tclass", "coldmiss", "cp_cold_us", "flat_miss_absent", "refault", "mem", "race_tx_n",
-                          "race_tx_wall_us", "race_tx_majflt", "poolsplit"}) {
+                          "race_tx_wall_us", "race_tx_majflt", "reexec_tx",
+                          "ser_reexec_notqueued_never_n", "ser_reexec_notqueued_late_n", "poolsplit"}) {
         CAPTURE(k);
         CHECK_FALSE(j.contains(k));
     }
@@ -4967,6 +4976,8 @@ TEST_CASE("The --log-detail off attribution: the short line carries none of it, 
     CHECK(out.attrib.fold_off_us == 0);
     CHECK(out.attrib.engine_off_us == 0);
     CHECK(out.race_tx.n == 0);
+    CHECK(out.reexec_tx.empty());  // the flag off keeps no re-exec rows
+    CHECK(out.us.ser.reexec_nq_never == 0 && out.us.ser.reexec_nq_skipped == 0 && out.us.ser.reexec_nq_late == 0);
     CHECK(out.coldmiss.acc.n == 0);
     CHECK(out.coldmiss.slot.n == 0);
     CHECK(out.coldmiss.code.n == 0);

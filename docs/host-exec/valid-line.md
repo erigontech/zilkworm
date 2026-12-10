@@ -486,6 +486,7 @@ counts the check's reads through the serial backend.
 |---|---|
 | `ser_marks` / `ser_mark_ns` | the meter's own cost: laps marked, and what one mark costs on this machine in nanoseconds (measured once, when the pipeline is made: a clock read, the probe and the charge). Each lap holds about one mark's worth of it, which is all a lap as short as `wait` or `receipt` is |
 | `ser_reexec_<c>_n` / `_us` / `_gas` / `_evm_us`, c = `missed` / `failed2` / `notqueued` / `stolen` | re-execs of a failed capture by round-two class (first match): stolen (the pass took the queued 2nd/3rd run), failed2 (a 2nd capture was checked and failed), missed (not predicted; all when round two is off), notqueued (predicted, nothing to check: never queued, skipped or late); wall, gas, and the time inside `transition()` |
+| `ser_reexec_notqueued_never_n` / `_skipped_n` / `_late_n` | --log-detail: the notqueued class split by its second capture's state when the pass gave up waiting -- never queued (predicted, no job), skipped (queued, then dropped), late (a worker was still running it). The three add up to `ser_reexec_notqueued_n` |
 | `ser_reexec_l` / `ser_reexec_gap1` / `ser_reexec_r` | why each re-execution happened, counts (M2; the plan's R / L / gap-1 classes, counted only with --log-detail on): L a capture the pass had waited for that published late (the `race_tx_*` set), gap1 the failed observation is the sender's own nonce (the same sender's previous transaction wrote it -- the chain gap item 4's redo chains on), R any other failed check. "none" (no capture to check) is `spec_exec_missing`. A check can fail twice (the second capture, then the first): the class is the first capture's failed observation, the one that sent the transaction to execution |
 
 ## majflt (both shapes)
@@ -576,6 +577,7 @@ those waits, and the max of the wall and the database wait.
 | `race_tx_start_us` | how long after execute() began the last awaited transaction's worker began its run (microseconds; the run's start is the meter's entry sample, read against the engine class's). 0 when nothing was awaited -- how late the awaited tx starts is the question M2 asks (a late start with high gas argues for trying unseen high-gas transactions first) |
 | `race_tx_gas` / `race_tx_gas_used` | the last awaited transaction's gas limit, and what its capture's run used (0 when nothing was awaited) -- the gas side of the same M2 question, read against `race_tx_start_us` |
 | `pub_us` | --log-detail: per tx index, its first capture's publish time in us after the workers' launch (`-1`: none published by the pass's end) |
+| `reexec_tx` | --log-detail: one object per serial re-execution, in tx order: `i` the transaction index, `c` its `ser_reexec_<c>` class (0 missed / 1 failed2 / 2 notqueued / 3 stolen), `gu` the gas it used, `a` the loop's arrival at it in us after the barrier release |
 
 The runs' wall and CPU each lose the meter's measured own cost (the wall
 around every read's fault sample, taken out of both alike), so neither

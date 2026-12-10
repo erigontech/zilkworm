@@ -487,6 +487,16 @@ class ReuseTable {
             uint32_t n{0};
             uint64_t ns{0}, gas{0}, evm_ns{0};
         } rx[kRxClasses];
+        //! --log-detail: kRxNotQueued split by its second capture's state at the re-execution -- never queued
+        //! (predicted, no job), skipped (queued, then given up), late (running, not published in time).
+        uint32_t rx_nq_never{0}, rx_nq_skipped{0}, rx_nq_late{0};
+        //! --log-detail: one row per serial re-execution, in tx order.
+        struct RxTx {
+            uint32_t i{0}, cls{0};  //!< tx index, Rx class
+            uint64_t gas{0};        //!< gas it used
+            uint32_t arr_us{0};     //!< the loop's arrival, us after the barrier release
+        };
+        std::vector<RxTx> rx_tx;
         std::string first_mismatch;
         //! Which observation failed, by "A:<addr>:<field>" or "S:<addr>" (diagnostics).
         std::map<std::string, uint32_t> conflict_keys;
@@ -1107,6 +1117,8 @@ class ReuseTable {
     //! --log-detail: on when the block's pipeline runs with the flag; the only gate on
     //! note_race_tx's work.
     bool meas{false};
+    //! --log-detail: the barrier release (steady ns); 0 unset. Origin of RxTx::arr_us.
+    int64_t arr_t0_ns{0};
     //! --rebase-acct: the block's arm; the DirectState the pass runs on carries the same one.
     bool rebase_acct{false};
     //! The pool-stamped marks of this block's transactions (index by transaction), or null:
