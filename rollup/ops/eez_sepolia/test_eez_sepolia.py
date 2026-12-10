@@ -196,6 +196,7 @@ class Composer(unittest.TestCase):
         vals = {"EEZ_HOME": d, "REPO": d, "UPSTREAM_RPC_FILE": d, "EEZ_POSTER_KEY_FILE": key, "EEZ_POSTER_ADDRESS": "0x0",
                 "EEZ_COMPOSER_CMD": fake + " a", "EEZ_L1_CHAIN": "remote", "EEZ_L1_RPC_URL": "http://127.0.0.1:18545",
                 "EEZ_L1_BUILDER_RPC_URL": "http://127.0.0.1:18545", "EEZ_TIMELESS_ONLY": "1", "PROVER_IDENTITY": "/secret/id",
+                "EEZ_L1_MAX_FEE_PER_GAS": "50000000", "EEZ_L1_MAX_HEAD_AGE_SECS": "24", "EEZ_L1_INCLUSION_WINDOW_BLOCKS": "8",
                 "LAG_CMD": "x", "HOODI_KEY": "nope"}
         vals.update(over)
         envf = os.path.join(d, "env")
@@ -209,6 +210,7 @@ class Composer(unittest.TestCase):
         self.assertIn("EEZ_L1_POSTER_KEY=0x" + "cd" * 32, r.stdout)
         for bad in ("PROVER_IDENTITY", "LAG_CMD", "HOODI_KEY", "EEZ_POSTER_KEY_FILE", "EEZ_COMPOSER_CMD", "UPSTREAM_RPC_FILE"):
             self.assertNotIn(bad + "=", r.stdout)
+        self.assertNotIn("EEZ_L1_INCLUSION_WINDOW_BLOCKS=", r.stdout)
         self.assertIn("EEZ_TIMELESS_ONLY=1", r.stdout)
         self.assertIn("ARGV:1", r.stdout)
 
@@ -218,6 +220,14 @@ class Composer(unittest.TestCase):
         self.assertNotEqual(self.run_launcher(EEZ_L1_TRACE_RPC_URL="https://real.example").returncode, 0)
         self.assertEqual(self.run_launcher(EEZ_L1_TRACE_RPC_URL="http://127.0.0.1:18545").returncode, 0)
         self.assertNotEqual(self.run_launcher(EEZ_L1_CHAIN="local").returncode, 0)
+        self.assertNotEqual(self.run_launcher(EEZ_L1_CHAIN="Remote").returncode, 0)
+        self.assertNotEqual(self.run_launcher(EEZ_TIMELESS_ONLY="true").returncode, 0)
+        self.assertNotEqual(self.run_launcher(EEZ_TIMELESS_ONLY="").returncode, 0)
+        self.assertNotEqual(self.run_launcher(EEZ_L1_MAX_FEE_PER_GAS="").returncode, 0)
+        self.assertNotEqual(self.run_launcher(EEZ_L1_MAX_FEE_PER_GAS="0.05gwei").returncode, 0)
+        self.assertNotEqual(self.run_launcher(EEZ_L1_MAX_FEE_PER_GAS="50000001").returncode, 0)
+        self.assertNotEqual(self.run_launcher(EEZ_L1_MAX_HEAD_AGE_SECS="").returncode, 0)
+        self.assertNotEqual(self.run_launcher(EEZ_L1_MAX_HEAD_AGE_SECS="24s").returncode, 0)
 
 
 class Upstream:

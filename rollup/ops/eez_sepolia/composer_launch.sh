@@ -7,8 +7,9 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 [ -n "${EEZ_COMPOSER_CMD:-}" ] && [ "${EEZ_L1_CHAIN:-}" = remote ] && [ "${EEZ_TIMELESS_ONLY:-}" = 1 ] || { echo "EEZ_COMPOSER_CMD, EEZ_L1_CHAIN=remote and EEZ_TIMELESS_ONLY=1 are required" >&2; exit 2; }
 for v in EEZ_L1_MAX_FEE_PER_GAS EEZ_L1_MAX_HEAD_AGE_SECS; do
-  [ -z "${!v:-}" ] || [[ ${!v} =~ ^[0-9]+$ ]] || { echo "composer: $v must be a number" >&2; exit 2; }
+  [[ ${!v:-} =~ ^[0-9]+$ ]] || { echo "composer: $v must be a number" >&2; exit 2; }
 done
+[ "$EEZ_L1_MAX_FEE_PER_GAS" -le "${FEE_CAP_WEI:-50000000}" ] || { echo "composer: EEZ_L1_MAX_FEE_PER_GAS above FEE_CAP_WEI" >&2; exit 2; }
 read -r -a argv <<< "$EEZ_COMPOSER_CMD"
 GUARD_URL=http://${GUARD_IP:-127.0.0.1}:${GUARD_PORT:-18545}
 for v in EEZ_L1_RPC_URL EEZ_L1_BUILDER_RPC_URL; do
