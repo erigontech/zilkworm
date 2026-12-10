@@ -332,8 +332,9 @@ function track(el, o){
   const xb = b => b <= s0 ? H0 - Math.min(H0, (s0 - b) * H0 / Math.max(1, o.history || 40)) : b <= p0 ? xs + (b - s0) / Math.max(1, g1) * w1 : b <= Hd ? xp + (b - p0) / Math.max(1, g2) * w2 : Math.min(100, xh + (b - Hd) * 0.4);
   const kids = [h("div", {class:"tl"}), h("div", {class:"tl s", style:`width:${xs}%`}), h("div", {class:"tl p", style:`left:${xs}%;width:${xp - xs}%`}), h("div", {class:"tl h", style:`left:${xp}%;width:${xh - xp}%`}), h("div", {class:"tl a", style:`left:${xh}%;width:${100 - xh}%`})];
   for (const b of o.ticks || []) if (b > s0 - (o.history || 40) && b <= Hd) kids.push(h("i", {class:"tk", style:`left:${xb(b)}%`, title:`${o.tickName || "range"} ends at ${int(b)}`}));
-  const mk = (x, cls, name, n, foot) => h("div", {class:"mk " + cls, style:`left:${x}%`}, h("span", {class:"cap"}, name), h("b", null, int(n)), foot ? h("small", null, foot) : null);
-  const gap = (a, b, n, what) => h("div", {class:"gp", style:`left:${a}%;width:${b - a}%`}, h("span", null, `${int(n)} ${n === 1 ? unit.replace(/s$/, "") : unit}`, h("em", null, what)));
+  const nm = x => (o.names && o.names[x]) || x;
+  const mk = (x, cls, name, n, foot) => h("div", {class:"mk " + cls, style:`left:${x}%`}, h("span", {class:"cap"}, nm(name)), h("b", null, int(n)), foot ? h("small", null, foot) : null);
+  const gap = (a, b, n, what) => h("div", {class:"gp", style:`left:${a}%;width:${b - a}%`}, h("span", null, `${int(n)} ${n === 1 ? unit.replace(/s$/, "") : unit}`, h("em", null, nm(what))));
   const ms = [], gs = [];
   if (!g1 && !g2) ms.push(mk(xh, "ms", "Head, proved and settled", Hd, o.headFoot));
   else if (!g1) ms.push(mk(xs, "ms", "Proved and settled through", s0, o.settledFoot), mk(xh, "mh", "Head", Hd, o.headFoot));
@@ -343,7 +344,7 @@ function track(el, o){
   kids.push(...ms, ...gs);
   if (W < 600 && ms.length === 3) for (const k of ms.slice(1)) k.classList.add("end");
   if (W < 600) for (const k of ms) if (parseFloat(k.style.left) < 20 && !k.classList.contains("end")) k.classList.add("start");
-  const trk = h("div", {class:"trk", role:"img", "aria-label":`Settled through ${int(s0)}, proved through ${int(p0)}, head ${int(Hd)}: ${int(g1)} ${unit} proved and not settled, ${int(g2)} not proved yet`}, kids);
+  const trk = h("div", {class:"trk", role:"img", "aria-label":`${nm("Settled through")} ${int(s0)}, proved through ${int(p0)}, head ${int(Hd)}: ${int(g1)} ${unit} ${nm("proved, not settled")}, ${int(g2)} not proved yet`}, kids);
   el.append(trk); unclash(trk, ms);
 }
 // shift marker labels apart when they would overlap
@@ -398,7 +399,7 @@ function panels3(el, P, o){
   const box = (cls, title, kids) => h("section", {class:"ip " + cls, "aria-label":title}, h("h3", {class:"cap"}, title), kids);
   clear(el).append(h("div", {class:"iphead"}, h("span", {class:"cap" + (o.live ? " live" : "")}, o.kicker || "In flight"), o.sub ? h("span", {class:"small"}, o.sub) : null,
       o.stale ? h("span", {class:"small stale", role:"status"}, o.stale) : null),
-    h("div", {class:"ip3"}, box("blocks", "Blocks", blocks), box("prove", "Proving", [prover("zisk"), prover("airbender")]), box("settle", "Settled", [cur, last])));
+    h("div", {class:"ip3"}, box("blocks", "Blocks", blocks), box("prove", "Proving", [prover("zisk"), prover("airbender")]), box("settle", "Settled", [cur, last, o.settleMore || null])));
 }
 // lane timeline for one range: seconds from a zero event
 function lanes(host, o){
@@ -543,6 +544,6 @@ if (typeof MutationObserver === "function") new MutationObserver(tighten).observ
 
 window.UI = {errors, FIGS, tighten, NS, $, h, s, clear, css, store, svgIcon, ext, int, fmt, ago, short, dur, secs, range, tail, clock, stamp, dayOf, timeOf, nearest, niceMax,
   glyph, mark, dash, shell, updated, chrome, applyTheme, cycleTheme, get mode(){ return mode; }, onTheme:f => themeHooks.push(f), get theme(){ return theme; },
-  note, tipShow, tipHide, chartTip, copyBtn, hash, refs, sources, endnote, dl, frame, emptyPlot, hover, endLabels, lines, columns, spark, track, stepper, panels3, lanes, niceStep,
+  note, tipShow, tipHide, chartTip, copyBtn, hash, refs, sources, endnote, dl, frame, emptyPlot, hover, endLabels, lines, columns, spark, track, stepper, panels3, lane, lanes, niceStep,
   SYS, legState, proofsOf, settleOf, ledger, foldAt, FOLD:15};
 })();

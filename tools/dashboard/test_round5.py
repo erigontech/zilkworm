@@ -39,9 +39,6 @@ class Track(unittest.TestCase):
 
 class EezDisplay(unittest.TestCase):
     def test_one_run_hides_chips_devnet_shapes_and_earlier_phases(self):
-        p = read("eez_view.html")
-        self.assertIn('$("win").hidden = one; $("ver").hidden = one; $("inc").hidden = one;', p)
-        self.assertIn("incPanel(); oneRun();", p)
         v = read("eez_view.py")
         self.assertLess(v.index('if out.get("display"):'), v.index('out["earlier"] = dict('))
 

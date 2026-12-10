@@ -67,7 +67,7 @@ class EezPending(unittest.TestCase):
                 self.assertNotIn(b'name="eez" content="off"', body, (base, p))
                 self.assertNotRegex(body.decode(), r"(?i)rollup 1\b|6290|L2 block|rollup ID 1", (base, p))
             body = fetch(base, "/eez")[2].decode()
-            for part in ('id="track"', 'id="flight"', 'class="figs"', 'id="cSettle"', 'id="cProve"', 'id="cCover"', 'id="batches"', 'id="aboutH"', 'id="essayH"'):
+            for part in ('id="hAcc"', 'id="track"', 'id="flight"', 'class="figs"', 'id="cLat"', 'id="cGas"', 'id="batches"', 'id="aboutH"', 'id="essayH"'):
                 self.assertIn(part, body, (base, part))
             self.assertEqual(json.loads(fetch(base, "/api/eez")[2])["display"]["pending"], True)
             nav = json.loads(fetch(base, "/api?n=20")[2]).get("nav") or []
@@ -78,15 +78,12 @@ class EezPending(unittest.TestCase):
 
     def test_empty_states_read_as_waiting_for_gnosis(self):
         e = read("eez_view.html")
-        self.assertIn('p.append(h("i"), "Connecting Gnosis")', e)
-        self.assertIn('p.className = "pill idle"', e)  # neutral, not Live
+        self.assertIn('let kind = "idle", label = "Connecting Gnosis"', e)  # neutral, not Live
         self.assertIn('"No Gnosis range accepted through the EEZ registry yet"', e)
-        self.assertIn('none = x => PEND() ? "no data yet" : x', e)
+        self.assertIn('none:"no data yet"', e)
         self.assertIn("Gnosis Chain as an EEZ rollup (GIP-153). Its ranges are being registered with the EEZ registry on Sepolia; "
                       "they will appear here with the same block numbers as Proofs.", e)
-        self.assertIn("post-quantum safe", e)
         self.assertIn("<h3>Gnosis Chain as the rollup</h3>", e)
-        self.assertIn("  UI.ledger(host, items, Object.assign(CFG, {now:D.now}));", e)  # headers even with no rows
 
     def test_switch_is_display_only(self):
         sys.path.insert(0, os.path.join(HERE, "..", "..", "gnoproofs"))
@@ -155,7 +152,7 @@ console.log(JSON.stringify(res));
         for name in ("proofs_view.html", "eez_view.html"):
             p = read(name)
             hero = p[p.index('<section class="hero wide"'):p.index("</section>", p.index('<section class="hero wide"'))]
-            self.assertLess(hero.index('id="hSettled"'), hero.index('<div id="track" class="htrack"></div>'), name)
+            self.assertLess(hero.index('class="display"'), hero.index('<div id="track" class="htrack"></div>'), name)
             self.assertLess(hero.index('id="track"'), hero.index('id="flight"'), name)
         css = read("ui.css")
         self.assertIn(".hero.wide{grid-template-columns:fit-content(46%) minmax(0,1fr);", css)  # wide: track right of the figure
@@ -176,7 +173,7 @@ console.log(JSON.stringify(res));
         self.assertIn("UI.panels3($(\"flight\"), R.panels,", p)
         css = read("ui.css")
         self.assertIn(".ip{min-height:132px;", css)  # fixed heights, no jumping
-        self.assertIn("@media (max-width:900px){.ip3{grid-template-columns:minmax(0,1fr)}", css)  # stacks in order on a phone
+        self.assertIn("@media (max-width:900px){.ip3,.ip.ip1,.charts.two{grid-template-columns:minmax(0,1fr)}", css)  # stacks in order on a phone
         v = read("proving_view.py")
         self.assertIn('self.cfg.get("public_inflight_poll_s", 3) if self.cfg.get("public") else self.cfg.get("inflight_poll_s", 1)', v)
         self.assertIn('FAST = "/api/inflight"', read("node_dashboard.py"))

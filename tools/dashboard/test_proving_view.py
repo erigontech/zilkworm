@@ -338,13 +338,11 @@ class Pages(unittest.TestCase):
         self.assertLess(page.index('class="figs"'), page.index('id="batches"'))
         self.assertLess(page.index('id="batches"'), page.index('id="notes"'))
         self.assertLess(page.index('id="notes"'), page.index("What EEZ is"))
-        self.assertIn("shapes accepted on the devnet", page)
         self.assertLess(page.index("What EEZ is"), page.index("How this prover plugs in"))
-        for want in ("ProveStream", "Gnosis Chain as the rollup", "guest program", "threshold", "postAndVerifyBatch", "local devnet", "status_rows", "public L1", "GPU 0", "Not live"):
+        for want in ("Gnosis Chain as the rollup", "guest program", "threshold", "postAndVerifyBatch", "GPU 0", "Connecting Gnosis"):
             self.assertIn(want, page)
         self.assertNotIn("card 0", page)
         self.assertNotIn("In progress", page)
-
 
 class OverviewPage(unittest.TestCase):
     def test_overview_shows_proving_figures_and_captions_the_node_labels(self):

@@ -83,6 +83,8 @@ const plural = (n, w) => `${int(n)} ${w}${n === 1 ? "" : "s"}`;
 let PV = store.get("zdash.pview") === "ready" ? "ready" : "work";
 let D = null, SER = null, COST = null, lastOk = 0, lastErr = null, W = WLBL[store.get("zdash.pwin2")] ? store.get("zdash.pwin2") : "1h";
 const older = [], open = new Map();
+let want = (/^#r=(\d+-\d+)$/.exec(location.hash) || [])[1];  // a range linked from EEZ
+if (want) open.set(want, 1);
 let nextBefore = null, serAt = 0;
 
 // ---------- hero and figures
@@ -118,7 +120,7 @@ function flight(){
   if (!F) return;
   const R = F.ranges || {}, skew = F.now - fOk / 1000, gone = (Date.now() - fOk) / 1000;
   const age = R.status_at ? F.now - R.status_at + gone : gone;
-  UI.panels3($("flight"), R.panels, {skew, span:range, live:age <= 6, sub:"from the range prover's events; each part on its own clock",
+  UI.panels3($("flight"), R.panels, {skew, span:range, live:age <= 6, settleMore:h("p", {class:"ex more"}, h("a", {href:"/eez"}, "acceptance by the EEZ registry")), sub:"from the range prover's events; each part on its own clock",
     stale:age > 6 ? `data ${dur(age)} old` : null});
 }
 // settled and proved through never trail the in-flight facts
@@ -416,6 +418,8 @@ function paint(){
   else clear(host).append(h("div", {class:"empty"}, "No range yet. The range prover settles one range about every 50 s."));
   host.setAttribute("aria-busy", "false");
   $("moreRow").classList.toggle("hidden", !nextBefore);
+  const row = want && host.querySelector(`tr[data-key="${want}"]`);
+  if (row){ row.scrollIntoView({block:"center"}); want = null; }
 }
 
 // ---------- one range: blocks and the proofs that cover them

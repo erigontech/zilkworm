@@ -261,7 +261,6 @@ class NearestRank(unittest.TestCase):
         self.assertIn("`${k}, ${NEAREST}`", src)
         eez = page("eez_view.html")
         self.assertIn("by nearest rank", eez)
-        self.assertIn("`${k}, ${NEAREST}`", eez)
         self.assertIn("Math.ceil(q * xs.length) - 1", eez)
         self.assertEqual(len(re.findall(r'title="p\d\d, nearest rank', page("index.html"))), 3)
 

@@ -147,7 +147,11 @@ ol.steps .nt{font-size:12.5px;color:var(--ink2);line-height:1.35}
 .ip .cells{display:grid;grid-template-columns:repeat(10,1fr);gap:3px;margin:2px 0 6px}
 .ip .cells i{height:14px;background:var(--band);border:1px solid var(--rule)}
 .ip .cells i.on{background:var(--ink);border-color:var(--ink)}
-@media (max-width:900px){.ip3{grid-template-columns:minmax(0,1fr)}.ip{min-height:0}}
+.ip.ip1{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 28px;min-height:84px}
+.charts.two{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+.charts.two figure:first-child{grid-column:auto}
+.trkempty{margin:0;padding:16px 0}
+@media (max-width:900px){.ip3,.ip.ip1,.charts.two{grid-template-columns:minmax(0,1fr)}.ip{min-height:0}}
 .trk{position:relative;height:132px;margin:8px 0 6px}
 .trk .tl{position:absolute;left:0;right:0;top:66px;height:2px;background:var(--rule2)}
 .trk .tl.s{height:6px;top:64px;background:var(--ink);right:auto}

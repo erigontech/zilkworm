@@ -1,4 +1,4 @@
-"""What the EEZ page says about a finished devnet run, its request times and narrow screens."""
+"""The EEZ page: the registry step of the Proofs ranges, its feed and narrow screens."""
 import json
 import os
 import re
@@ -14,96 +14,131 @@ def page():
         return f.read()
 
 
+FEED = {"label": "Gnosis Chain as an EEZ rollup (GIP-153)", "registry_label": "EEZ registry on Sepolia", "rollup_id": 2, "registry": "0x" + "95" * 20,
+        "manager": "0x" + "4f" * 20, "proof_systems": [{"name": "ZisK", "address": "0x" + "21" * 20}, {"name": "Airbender", "address": "0x" + "67" * 20}],
+        "threshold": 2, "explorer_tx": "https://sepolia.etherscan.io/tx/<hash>", "l1": {"l1_up": True},
+        "follower": {"registry_root_matches_node": True, "last_range_checked": 20, "behind_l1_blocks": 1, "matches": 2, "mismatches": 0},
+        "rows": [{"kind": "batch", "first": 11, "last": 20, "blocks": 10, "tx": "0x" + "b2" * 32, "l1_block": 7, "at": 1000, "gas_used": 400000,
+                  "root_before": "0x" + "01" * 32, "root_after": "0x" + "02" * 32, "proof_systems": [{"name": "ZisK", "address": "0x" + "21" * 20, "verified": True}], "node_match": True},
+                 {"kind": "batch", "first": 1, "last": 10, "blocks": 10, "tx": "0x" + "b1" * 32, "l1_block": 6, "at": 900, "gas_used": 380000, "node_match": None},
+                 {"kind": "anchor", "first": 1, "last": None, "anchor_block": 0, "tx": "0x" + "a0" * 32, "at": 800}], "total": 3, "now": 1100}
+PROOFS = {"proved_through": 30, "items": [{"first": 11, "last": 20, "zisk": {"at": 970}, "airbender": {"at": 980}}, {"first": 1, "last": 10, "zisk": {"at": 860}, "airbender": {"at": 870}}]}
+
+
+def run_page(feed, proofs):
+    """The page's figures, pill and table in a stub DOM: what the visitor reads."""
+    node = shutil.which("node")
+    if not node:
+        raise unittest.SkipTest("node not installed")
+    p = page()
+    js = p[p.index('<script>\n"use strict"') + 8:p.rindex("</script>")]
+    js = js[:js.index("// ---------- polling")]
+    with open(os.path.join(HERE, "ui.js")) as f:
+        ui = f.read()
+    prog = (DOM + "for (const id of ['pill','why','hAcc','track','flight','tLast','tLastF','tN','tNF','tLat','tLatF','tGas','tGasF','tFol','tFolF','batches','moreRow','notes','regBody','folBody','glossBody','srcsBody','what','err']) els[id] = new N('div');\n"
+            "for (const e of Object.values(els)) e.classList = {toggle(){}, add(){}, remove(){}};\n" + ui + "\n" + js +
+            "G = %s; PR = %s; state(); hero(); figures(); paint(); regPanel(); folPanel();\n"
+            "const t = id => els[id].textContent;\n"
+            "console.log(JSON.stringify({pill: t('pill'), why: t('why'), hero: t('hAcc'), last: t('tLast'), n: t('tN'), lat: t('tLat'), latF: t('tLatF'), gas: t('tGas'), fol: t('tFol'),"
+            " table: t('batches'), links: links(els.batches).map(x => x.href), reg: t('regBody')}));")
+    prog = prog.replace("G = %s; PR = %s;", "G = %s; PR = %s;" % (json.dumps(feed), json.dumps(proofs)))
+    r = subprocess.run([node, "-e", prog], capture_output=True, text=True)
+    if r.returncode:
+        raise AssertionError(r.stderr[-1500:])
+    return json.loads(r.stdout)
+
+
 class EezPage(unittest.TestCase):
-    def test_a_finished_run_reads_as_one_and_live_states_stay(self):
-        p = page()
-        self.assertNotIn("No devnet connected", p)
-        for want in ('"Live"', '"Paused"', '"Not posting"', 'label = "Not live"', "Last run ${day(run.last_at)}: ${won}", "Devnet running", "ProveStream service down",
-                     "last batch ${ago(", "Settling 2 of 2 on ${pub}"):
-            self.assertIn(want, p)
-        self.assertNotIn("Proving and settling", p)
+    """EEZ shows only the registry step: acceptance of the Proofs ranges, and the follower."""
 
-    def test_shapes_come_from_the_records_and_say_why_it_is_not_live(self):
+    def test_order_hero_panel_figures_table_reference(self):
         p = page()
-        for a, b in (('id="notlive"', 'class="figs"'), ('class="figs"', 'id="batches"'), ('id="batches"', 'id="notes"'), ('id="notes"', 'id="essayH"'),
-                     ('id="essayH"', '<div class="flowwrap">')):
-            self.assertLess(p.index(a), p.index(b))
+        for a, b in (('id="hAcc"', 'id="track"'), ('id="track"', 'id="flight"'), ('id="flight"', 'class="figs"'), ('class="figs"', 'id="batches"'),
+                     ('id="batches"', 'id="notes"'), ('id="notes"', 'id="essayH"'), ('id="essayH"', '<div class="flowwrap">')):
+            self.assertLess(p.index(a), p.index(b), (a, b))
         notes = p[p.index("const NOTES = ["):p.index("NOTES.forEach")]
-        self.assertEqual(re.findall(r'\["(\w+)", "', notes), ["cost", "psys", "ver", "srcs", "gloss", "inc"])
-        self.assertIn("D.status_rows ? D.status_rows.map(", p)
-        self.assertIn(": sh;", p)
-        self.assertNotIn("statusNote", p)
-        self.assertIn("Every batch on this page ran on a local devnet that is started for a run and torn down after it. "
-                      "EEZ on Sepolia has not settled a batch yet.", p)
-        self.assertIn("Slot on the public L1: ${pub} s.", p)
+        self.assertEqual(re.findall(r'\["(\w+)", "', notes), ["reg", "fol", "srcs", "gloss"])
 
-    def test_batch_table_has_the_proofs_columns(self):
+    def test_no_proving_story_repeated(self):
         p = page()
-        with open(os.path.join(HERE, "proofs_view.html")) as f:
-            pr = f.read()
-        self.assertIn('noun:"Range"', p)
-        self.assertIn('noun:"Range"', pr)
-        self.assertIn("UI.ledger(host, items, Object.assign(CFG", p)
-        self.assertIn("UI.ledger(host, items, Object.assign(CFG", pr)
-        table = p[p.index("// ---------- batches"):p.index("// ---------- about")]
-        self.assertNotIn('h("th"', table)  # EEZ-only facts stay in the expanded row
-        for want in ("l1Block(r)", "`gas ${", "calldata", "e.shape", "run ${e.run", '"P "', "legLine(\"ZisK\"", "legLine(\"Airbender\""):
-            self.assertIn(want, table[table.index("function detail("):])
-        self.assertNotIn('"When"', p)
-        self.assertIn('"All runs"', p)
-        figs = lambda src: re.findall(r'<span class="cap">([^<]+)</span>', src[src.index('class="figs"'):src.index('class="charts"')])  # noqa: E731
-        self.assertEqual(figs(p), ["Head", "Proved through", "Settled through", "Last settlement", "2 of 2", "Blocks settled", "Gas per settlement"])
-        self.assertEqual(figs(p), figs(pr))
+        figs = re.findall(r'<span class="cap">([^<]+)</span>', p[p.index('class="figs"'):p.index('class="charts')])
+        self.assertEqual(figs, ["Last acceptance", "Ranges accepted", "Proofs ready to accepted", "Gas per batch", "Follower"])
+        self.assertEqual(p.count('<svg class="plot"'), 2)  # at most two charts
+        for gone in ("GPU work", "panels3", "proof_bytes", "Head</span>", "Blocks settled", "ProveStream", "legLine"):
+            self.assertNotIn(gone, p)
+        self.assertIn('h("a", {href:"/proofs"}, "proving is on Proofs")', p)
+        self.assertIn("nothing is proved again", p)
+
+    def test_live_feed_reads_true_numbers(self):
+        o = run_page(FEED, PROOFS)
+        self.assertEqual((o["pill"], o["n"]), ("Live", "2"))
+        self.assertIn("rollup 2 on the EEZ registry on Sepolia", o["why"])
+        self.assertTrue(o["hero"].startswith("20"), o["hero"])
+        self.assertEqual((o["lat"], o["fol"]), ("20 s", "Matches"))  # median of 20 s and 30 s by nearest rank
+        self.assertIn("p90 30 s", o["latF"])
+        self.assertIn("380", o["gas"])  # nearest rank
+        for want in ("11–20", "accepted 2 of 2", "anchor not proved", "matches the node", "0xb2b2"):
+            self.assertIn(want, o["table"])
+        self.assertIn("/proofs#r=11-20", o["links"])
+        self.assertIn("post-quantum safe", o["reg"])
+
+    def test_an_old_last_acceptance_reads_not_accepting(self):
+        f = json.loads(json.dumps(FEED))
+        f["now"] = 1000 + 3600
+        o = run_page(f, PROOFS)
+        self.assertEqual(o["pill"], "Not accepting")
+        self.assertIn("last acceptance", o["why"])
+
+    def test_empty_feed_reads_connecting_gnosis(self):
+        o = run_page({"error": "HTTPError", "now": 1100}, None)
+        self.assertEqual(o["pill"], "Connecting Gnosis")
+        self.assertIn("No Gnosis range accepted through the EEZ registry yet", o["table"])
+        for k in ("Range", "Time (UTC)", "Accepted", "Accepted in", "Transaction", "Follower"):
+            self.assertIn(k, o["table"])  # headers even with no rows
+        self.assertEqual(o["n"], "–")
 
     def test_every_column_has_a_legend(self):
         p = page()
-        for want in ("From the request to both proofs returned", "Hash of the postAndVerifyBatch transaction on Sepolia", "both proofs verified and their number met the threshold of 2"):
+        heads = re.findall(r'\["([^"]+)", (?:null|"[^"]*"), "', p[p.index("const HEADS = ["):p.index("function toggle")])
+        legend = re.findall(r'\["([^"]+)", "', p[p.index("const LEGEND = ["):p.index('clear($("glossBody"))')])
+        self.assertEqual(heads, ["Range", "Time (UTC)", "Accepted", "Accepted in", "Transaction", "Follower"])
+        for k in heads:
+            self.assertIn(k, legend)
+
+    def test_follower_reference_explains_the_check(self):
+        p = page()
+        for want in ("Lighthouse hands each block to the node through the Engine API, newPayload", "state root the registry holds after each accepted range",
+                     "would also need the block data"):
             self.assertIn(want, p)
-        self.assertIn('clear($("glossBody")).append(dl(LEGEND));', p)
-        self.assertIn('["gloss", "Terms", "what each column and fact means"]', p)
-        with open(os.path.join(HERE, "ui.js")) as f:
-            self.assertIn('text:"not posted", title:"proofs made, no postAndVerifyBatch', f.read())
 
-    def test_legible_at_500_px(self):
-        p = page()
-        self.assertIn('<div class="flowwrap"><svg class="flow"', p)
-        self.assertIn('<ol class="flowlist">', p)  # the diagram as a list on a phone
-        with open(os.path.join(HERE, "ui.css")) as f:
-            css = f.read()
-        self.assertRegex(css, r"\.flowlist\{display:none")
-        self.assertRegex(css, r"\.lowpri\{display:none")
-        self.assertGreaterEqual(p.count('h("div", {class:"tablewrap"}'), 2)
-
-    def test_empty_verify_gas_column_and_flat_p90(self):
-        p = page()
-        self.assertIn("gas = ps.some(x => x.verify_gas)", p)
-        self.assertIn('gas ? h("th"', p)
-        self.assertIn("o.p90 != null && o.p90 !== o.p50", p)
-
-    def test_explainer_defines_roles_statement_shapes_and_timing(self):
+    def test_explainer_defines_roles_and_the_statement(self):
         p = page()
         i = p.index("<summary>Definitions")
         d = p[i:p.index("</details>", i)]
         for want in ("<h4>Roles</h4>", "<b>Registry.</b>", "<b>Rollup contract.</b>", "<b>Proof system.</b>", "<b>Threshold.</b>", "<b>Range prover.</b>",
-                     "<h4>The statement</h4>", "P = keccak256(shared ‖ acc_k)", "consensus and finality are not part of the statement",
-                     '"Threshold lives on the manager"', '"Per-PS publicInputsHash (two-stage)"', "ThresholdNotMet"):
+                     "<h4>The statement</h4>", "P = keccak256(shared ‖ acc_k)", "consensus and finality are not part of the statement", "ThresholdNotMet"):
             self.assertIn(want, d)
-        self.assertLess(i, p.index('<div class="flowwrap">'))
-        self.assertLess(p.index('id="batches"'), i)
+        self.assertIn("<h3>Gnosis Chain as the rollup</h3>", p)
 
     def test_wrap_column_says_which_leg_is_post_quantum(self):
         p = page()
         self.assertIn('ZisK:["pilfflonk over BN254", "pairing-based SNARK', p)
         self.assertIn('Airbender:["GKR + WHIR over Proth120, keccak256 Merkle commitments", "hash-based: no pairing, no trusted setup, so post-quantum safe.', p)
-        self.assertIn("pessimistic conjecture, not proven", p)
         self.assertIn("the Airbender wrap is post-quantum safe, the ZisK wrap is not, so the 2 of 2 as a whole is not", p)
         self.assertNotRegex(p, r'(?i)2 of 2[^."]*is post-quantum')
 
+    def test_legible_at_500_px(self):
+        p = page()
+        self.assertIn('<ol class="flowlist">', p)
+        with open(os.path.join(HERE, "ui.css")) as f:
+            css = f.read()
+        self.assertRegex(css, r"\.flowlist\{display:none")
+        self.assertIn("@media (max-width:900px){.ip3,.ip.ip1,.charts.two{grid-template-columns:minmax(0,1fr)}", css)
+
     def test_wording_rules(self):
         p = page()
-        self.assertNotRegex(p, r"(?i)\bleaf\b")
+        self.assertNotRegex(p, r"(?i)\bleaf\b|\bloop\b|waiting|L2 block|6290|rollup 1\b")
         self.assertNotIn("—", p)
-        self.assertNotRegex(p, r"(?i)waiting")
         self.assertNotRegex(p, r"/home/|127\.0\.0\.1")
         self.assertNotRegex(p, r"(?i)\b(seamless|powerful|cutting-edge|revolutionary|robust)\b")
 
@@ -112,60 +147,18 @@ class EezPage(unittest.TestCase):
         self.assertIn('<link rel="stylesheet" href="/ui.css">', p)
         self.assertIn('<header id="mast"></header>', p)
         self.assertIn('UI.shell("eez");', p)
-        self.assertEqual(re.findall(r"<link[^>]*>", p), ['<link rel="stylesheet" href="/ui.css">'])
         self.assertEqual(re.findall(r'src="([^"]+)"', p), ["/ui.js"])
-        for gone in ("<nav", ":root{", "--plane:", "const THEMES", "function applyTheme", "zdash.theme", "const UI", "window.UI"):
+        for gone in ("<nav", ":root{", "const THEMES", "window.UI"):
             self.assertNotIn(gone, p)
-        self.assertIn("const {$, h, clear, int, fmt, ago, dur, secs, range, tail, stamp, ext, short, dl, SYS} = UI;", p)
 
     def test_no_raw_urls_in_page_copy(self):
-        p = page()
-        self.assertNotIn("https://", p)
-        self.assertEqual(re.findall(r"https?://", p), [])
+        self.assertEqual(re.findall(r"https?://", page()), [])
 
     def test_no_failure_highlighting(self):
         p = page()
-        for gone in ('"critical"', '"warning"', "--bad", "--warn", "warnwash", "badwash", 'class="notice"'):
+        for gone in ('"critical"', '"warning"', "--bad", "--warn", 'class="notice"'):
             self.assertNotIn(gone, p)
-        self.assertIn('<p class="notlive hidden" id="notlive"></p>', p)
-        with open(os.path.join(HERE, "ui.css")) as f:
-            self.assertRegex(f.read(), r"\.notlive\{[^}]*color:var\(--ink2\)")
-        tiles = p[p.index("function figures()"):p.index("// in flight: the three panels")]
-        self.assertNotRegex(tiles, r"(?i)revert|not posted|fail")
-        head = p[p.index("function state()"):p.index("const onChain")]
-        self.assertNotRegex(head, r"(?i)revert|fail")
-        self.assertIn('kind:"idle", text:"signer only"', p)
-
-    def test_runs_are_the_window_control(self):
-        p = page()
-        self.assertIn('choices:(out.runs || []).map(r => r.label).concat(["all"])', p)
-        self.assertIn('RUN || (d.run || {}).label || "all"', p)
-        self.assertIn('h("button", {type:"button", "aria-pressed":String(c === sel), "data-r":c, title:c}, runName(c))', p)
-        with open(os.path.join(HERE, "ui.js")) as f:
-            self.assertIn('if (e.key === "Enter" || e.key === " ")', f.read())
-
-    def test_run_chain_comes_from_the_api_and_the_date_guess_is_a_fallback(self):
-        node = shutil.which("node")
-        if not node:
-            self.skipTest("node not installed")
-        p = page()
-        fns = "".join(p[p.index("\n" + k) + 1:p.index("\n", p.index("\n" + k) + 1) + 1] for k in ("const runOf", "const hasChain"))
-        fns += p[p.index("\nconst isPub") + 1:p.index("\nfunction fixChains")]
-        fns += p[p.index("\nfunction fixChains") + 1:p.index("\n}\n", p.index("\nfunction fixChains")) + 3]
-        fns += p[p.index("\nconst winPub") + 1:p.index("\n", p.index("\nconst winPub") + 1) + 1]
-        new = {"runs": [{"label": "r2", "chain": "local devnet, L1 chain 7331", "chain_id": 7331, "public": False, "current": False, "title": "r2"},
-                        {"label": "cur", "chain": "Sepolia", "chain_id": 11155111, "public": True, "current": True, "title": "Sepolia, from 2027-01-15"}],
-               "devnet": {"l1_chain_id": 11155111}, "window": {"selected": "r2"}, "window_public": False,
-               "items": [{"state": "settled", "eez": {"run": "cur"}, "settlement": {"chain": "Sepolia", "url": "u", "at": 5}}]}
-        old = {"runs": [{"label": "2026-12-09 run 3"}, {"label": "sep1"}], "devnet": {"l1_chain_id": 11155111},
-               "items": [{"state": "settled", "eez": {"run": "2026-12-09 run 3"}, "settlement": {"chain": "Sepolia", "url": "u", "at": 5}}]}
-        js = ("const PUBLIC_L1 = {1:\"Ethereum\", 11155111:\"Sepolia\"}; const UI = {dayOf: t => \"d\"}; let D;\n" + fns +
-              "const out = [];\nfor (const d of [%s, %s]){ D = d; const v = fixChains(JSON.parse(JSON.stringify(d)));\n"
-              "  out.push({names: d.runs.map(r => runName(r.label)), pub: d.runs.map(r => isPub(r.label)), win: winPub(d.runs[0].label), chain: v.items[0].settlement.chain}); }\n"
-              "console.log(JSON.stringify(out));") % (json.dumps(new), json.dumps(old))
-        a, b = json.loads(subprocess.run([node, "-e", js], capture_output=True, text=True, check=True).stdout)
-        self.assertEqual(a, {"names": ["Devnet r2", "Sepolia, from 2027-01-15"], "pub": [False, True], "win": False, "chain": "Sepolia"})
-        self.assertEqual(b, {"names": ["Devnet 2026-12-09 run 3", "Sepolia · sep1"], "pub": [False, True], "win": False, "chain": "a local devnet"})
+        self.assertIn('"differs from the node"', p)  # stated in words, no colour
 
 
 DOM = r"""

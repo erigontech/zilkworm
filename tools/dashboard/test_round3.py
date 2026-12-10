@@ -144,10 +144,10 @@ class Containers(unittest.TestCase):
         for want in ("background:var(--panel)", "border:1px solid var(--edge)", "border-radius:14px"):
             self.assertIn(want, box)
         self.assertRegex(css, r"\.charts\{display:grid;[^}]*gap:16px")
-        for p in ("proofs_view.html", "eez_view.html"):
+        for p, cls, n in (("proofs_view.html", "charts", 3), ("eez_view.html", "charts two", 2)):
             src = read(p)
-            charts = src[src.index('<div class="charts">'):]
-            self.assertEqual(charts[:charts.index("</div>\n  </section>")].count("<figure>"), 3, p)
+            charts = src[src.index(f'<div class="{cls}">'):]
+            self.assertEqual(charts[:charts.index("</div>\n  </section>")].count("<figure>"), n, p)
         ov = read("index.html")
         for h2 in ("rbH", "sysH", "stH", "txH", "errH"):
             self.assertIn(f'<section class="sec box" aria-labelledby="{h2}">', ov)

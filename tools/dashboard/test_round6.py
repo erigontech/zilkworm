@@ -11,40 +11,36 @@ def read(name):
 
 
 class EezLabels(unittest.TestCase):
-    """Rollup 1 is gone: the EEZ page speaks of Gnosis ranges with the numbers of Proofs."""
+    """Rollup 1 is gone: the EEZ page speaks of the registry accepting the Gnosis ranges of Proofs."""
 
-    def test_hero_and_track_name_gnosis_blocks(self):
+    def test_hero_and_track_name_acceptance(self):
         p = read("eez_view.html")
-        self.assertIn('<div class="lede">Settled through, Gnosis block</div>', p)
-        self.assertIn('clear($("hSettled")).append(int(v.settled_through), h("small", null, rollName()));', p)
-        self.assertIn('const rollName = () => "Gnosis in EEZ";', p)
-        self.assertIn('provedFoot:"Gnosis block", settledFoot:"Gnosis block"', p)
-        self.assertIn('mk(xp, "mp", "Proved through", p0, o.provedFoot)', read("ui.js"))
+        self.assertIn('<div class="lede">Accepted through, Gnosis block</div>', p)
+        self.assertIn('names:{"Settled through":"Accepted through", "Head, proved through":"Proved through",', p)
+        self.assertIn("const nm = x => (o.names && o.names[x]) || x;", read("ui.js"))
 
-    def test_table_header_rows_and_quiet_line_say_gnosis_ranges(self):
+    def test_table_quiet_line_and_range_links_say_gnosis_ranges(self):
         p = read("eez_view.html")
         sec = p[p.index('id="bH"'):p.index('id="batches"')]
-        self.assertIn('The Gnosis ranges of <a href="/proofs">Proofs</a>, with the same block numbers, as the EEZ registry on Sepolia accepts them.', sec)
-        self.assertIn('const RANGE_NOTE = "Gnosis block numbers: the first and last block of the range, as on Proofs";', p)
-        self.assertIn('const CFG = {noun:"Range", headNote:RANGE_NOTE, label:span,', p)
-        self.assertIn("`${int(r.first)}–${int(r.last)}`", p)  # full span, no shared-prefix elision
+        self.assertIn('The Gnosis ranges of <a href="/proofs">Proofs</a>, with the same block numbers and the same ZisK and Airbender proofs', sec)
+        self.assertIn("const onProofs = r => r.first != null && r.last != null ? `/proofs#r=${r.first}-${r.last}` : \"/proofs\";", p)
+        self.assertIn("`${int(r.first)}–${int(r.last)}`", p)  # full span
         self.assertNotRegex(p, r"(?i)L2 block|rollup 1\b|rollup ID 1|6290|batchLabel")
-        ui = read("ui.js")
-        self.assertIn("[cfg.head || noun, null, cfg.headNote]", ui)
-        self.assertIn("cfg.label ? cfg.label(r) : range(r.first, r.last)", ui)
+        pr = read("proofs_view.html")
+        self.assertIn("let want = (/^#r=(\\d+-\\d+)$/.exec(location.hash) || [])[1];", pr)  # Proofs opens the linked range
 
-    def test_expanded_row_names_the_sepolia_block(self):
+    def test_expanded_row_names_the_sepolia_block_and_roots(self):
         p = read("eez_view.html")
-        self.assertIn('const l1Block = r => `${PUBLIC_L1[(r.settlement || {}).chain_id] || "L1"} block`;', p)
-        self.assertNotIn("` · L1 block ${", p)
-        self.assertNotIn("accepted in L1 block", p)
-        self.assertIn('h("h3", null, `On ${PUBLIC_L1[s.chain_id] || "L1"}`)', p)
+        d = p[p.index("function detail(r){"):p.index("// ---------- reference")]
+        for want in ("`Sepolia block ${int(r.l1_block)}`", '"before "', '"after "', "`batch gas ${int(r.gas_used)}`", "Placeholder batch data: no blobs.", "proof times and blocks on Proofs"):
+            self.assertIn(want, d)
+        for gone in ("ms", "proof_bytes", "stages"):
+            self.assertNotRegex(d, r"\b" + gone + r"\b")
 
     def test_terms_define_the_range_and_the_registry(self):
         p = read("eez_view.html")
         self.assertIn('["Range", "10 consecutive Gnosis blocks, numbered as on Gnosis and on Proofs"]', p)
         self.assertIn('["Registry", "The EEZ contract on Sepolia that registers Gnosis with a rollup ID and a state root"]', p)
-        self.assertNotIn("<h4>Batch numbers</h4>", p)
 
 
 class ProofsMirror(unittest.TestCase):

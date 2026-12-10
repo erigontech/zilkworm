@@ -66,6 +66,20 @@ class View:
         self.cache[run] = got
         return got[1], got[2]
 
+    def gnosis(self):
+        """The tracker's feed of Gnosis ranges in the EEZ registry, shared for 3 s."""
+        now, hit = time.time(), self.cache.get("\0gnosis")
+        if hit and now - hit[0] < 3:
+            return hit[1]
+        try:
+            with NO_PROXY.open(self.tracker + "/api/eez_gnosis?limit=200", timeout=10) as r:
+                d = json.load(r)
+        except Exception as e:
+            d = {"error": type(e).__name__}
+        d = dict(d, now=now)
+        self.cache["\0gnosis"] = (now, d)
+        return d
+
     def page_model(self, run=None):
         d, err = self.batches(run)
         m = self.model()
@@ -111,6 +125,8 @@ class View:
         if PAGE.match(path):
             with open(os.path.join(HERE, "eez_view.html"), "rb") as f:
                 return f.read(), "text/html; charset=utf-8"
+        if path == "/api/eez_gnosis":
+            return json.dumps(self.gnosis() if self.tracker else {"error": "not configured"}).encode(), "application/json"
         if path == "/api/eez":
             return json.dumps(self.page_model((qs or {}).get("run"))).encode(), "application/json"
         return None

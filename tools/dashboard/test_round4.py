@@ -49,34 +49,6 @@ const int = v => String(v); const ago = s => `${Math.round(s)} s ago`; let V = {
 """
 
 
-class EezPill(unittest.TestCase):
-    def run_state(self, d):
-        src = read("eez_view.html")
-        js = EEZ_FAKE + "".join(piece(src, s) for s in ("const day", "const PUBLIC_L1", "function state")) + \
-            "const winPub = () => true; let D = %s; const PEND = () => !!(D.display && D.display.pending);\nstate(); console.log(JSON.stringify([E.pill.cls, E.pill.kids[1], E.why.text]));" % json.dumps(d)
-        return node(js)
-
-    def base(self, **sv):
-        return dict(now=NOW, live=True, devnet=dict(configured=True, up=True, l1_chain_id=11155111), service=dict(up=True, **sv),
-                    run=dict(batches=19, two_of_two=18, last_at=NOW - 120), all=dict(batches=19, two_of_two=18, runs=3))
-
-    def test_live_paused_waiting_not_live(self):
-        self.assertEqual(self.run_state(self.base()), ["pill good", "Live", "Settling 2 of 2 on Sepolia · 18 of 19 batches 2 of 2 in this run"])
-        cls, label, why = self.run_state(self.base(paused=True, paced=True))
-        self.assertEqual((cls, label), ("pill idle", "Paused"))
-        self.assertIn("range prover has priority", why)
-        self.assertIn("Settling 2 of 2 on Sepolia", why)
-        d = self.base()
-        d["run"]["last_at"] = NOW - 1800
-        self.assertEqual(self.run_state(d)[:2], ["pill idle", "Not posting"])
-        d = self.base()
-        d["devnet"] = dict(configured=False)
-        d["run"]["last_at"] = NOW - 86400 * 3
-        self.assertEqual(self.run_state(d)[:2], ["pill idle", "Not live"])
-        d = self.base(); d["display"] = {"pending": True}
-        self.assertEqual(self.run_state(d)[:2], ["pill idle", "Connecting Gnosis"])  # neutral until Gnosis is accepted
-
-
 class ChartsAndLayout(unittest.TestCase):
     def test_titles_sit_above_every_plot(self):
         css = read("ui.css")
@@ -146,7 +118,8 @@ console.log(JSON.stringify([foldAt(a, T, 15), foldAt(a.slice(0, 10), T, 15), fol
         self.assertIn("/api/proofs?limit=60&before=${nextBefore}", p)
         self.assertIn("const items = (D.items || []).concat(older.filter(x => x.first < low));", p)
         e = read("eez_view.html")
-        self.assertIn("k = UI.foldAt(rows, CFG.timeOf, shown)", e)
+        self.assertIn("k = Math.min(all.length, shown)", e)
+        self.assertIn("shown = UI.FOLD", e)
         self.assertIn('id="older" type="button">Older ranges</button>', e)
 
 
