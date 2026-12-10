@@ -42,6 +42,17 @@ struct ColdRead {
     uint32_t ns;
 };
 
+//! Z6M_RACE_COVER (rig test hook): every key the serial backend answered from mdbx, by access index
+//! (0 block start, i + 1 transaction i, n + 1 block end). Serial thread only; empty: nothing recorded.
+struct ColdKeyLog {
+    std::vector<std::vector<ColdRead>> keys;
+    uint32_t cur{0};
+    bool on() const noexcept { return !keys.empty(); }
+    void note(uint8_t kind, const evmc::address& a, const evmc::bytes32& k) {
+        if (cur < keys.size()) keys[cur].push_back(ColdRead{kind, a, k, 0});
+    }
+};
+
 //! A set of addresses, kept as a sorted vector: membership in O(log n), and no
 //! hashing of keys that a transaction chooses (std::hash<evmc::address> is a
 //! plain FNV fold, so addresses that all land in one bucket are easy to make).
@@ -1248,6 +1259,8 @@ class ReuseTable {
     bool per_field{false};
 
     Stats stats;  //!< written by the serial pass only
+    //! Z6M_RACE_COVER (rig test hook): the serial backend's mdbx answers by access index. Serial thread only.
+    ColdKeyLog cover;
     //! Meter the serial pass into `ser`. Off, execute_block reads no clock and no counter for it.
     bool serial_meter{true};
     SerialStats ser;  //!< written by the serial pass only, when `serial_meter` is on

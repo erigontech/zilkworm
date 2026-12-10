@@ -186,6 +186,8 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     void set_flat_cache(FlatCache::Reader r) noexcept { flat_ = r; }
     //! --ser-trace: the database reads from now on are appended to `v` (null: stop).
     void set_cold_log(std::vector<::silkworm::ColdRead>* v) noexcept { cold_log_ = v; }
+    //! Z6M_RACE_COVER (rig test hook): every key that reaches mdbx goes to `l` (null: nothing).
+    void set_cold_keys(::silkworm::ColdKeyLog* l) noexcept { cold_keys_ = l; }
 
     bool get_account(const evmc::address& addr, ::zilkworm::Account& out) const noexcept override {
         const auto t0 = std::chrono::steady_clock::now();
@@ -222,6 +224,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
                     if (row && row->code_hash != ::silkworm::kEmptyHash) note_static_code_(row->code_hash);
                 }
                 if (cold_log_ != nullptr) log_cold_(0, addr, {}, t0);
+                if (cold_keys_ != nullptr) cold_keys_->note(0, addr, {});
                 flat_.fill_account(addr, row);
                 ++reads_.accounts;
                 if (!row) ++reads_.absent_accounts;  // flat_miss_absent's engine share
@@ -296,6 +299,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
                 miss_ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - tm0).count());
                 if (mh != nullptr && !v) ++mh->absent;  // flat_miss_absent's total (the meter's gate)
                 if (cold_log_ != nullptr) log_cold_(1, addr, key, t0);
+                if (cold_keys_ != nullptr) cold_keys_->note(1, addr, key);
                 flat_.fill_storage(addr, key, v);
                 ++reads_.slots;
                 if (!v) ++reads_.absent_slots;  // flat_miss_absent's engine share
@@ -350,6 +354,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             if (warm_on()) warm_miss(WarmKey::code(code_hash));
             miss_ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - tm0).count());
             if (cold_log_ != nullptr) log_cold_(2, {}, code_hash, t0);
+            if (cold_keys_ != nullptr) cold_keys_->note(2, {}, code_hash);
             ++reads_.codes;
             from_db = true;
             if (c) {
@@ -612,6 +617,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         }
     }
     std::vector<::silkworm::ColdRead>* cold_log_{nullptr};
+    ::silkworm::ColdKeyLog* cold_keys_{nullptr};  //!< Z6M_RACE_COVER: the serial pass's mdbx keys, by access index
     mutable MissHist miss_acc_, miss_slot_, miss_code_, miss_node_;
     const StaticBloom* static_{nullptr};
     mutable std::vector<evmc::bytes32> static_codes_;  //!< codes of static accounts this backend read cold
