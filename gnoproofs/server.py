@@ -15,6 +15,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import indexer  # noqa: E402
 import eez  # noqa: E402
+import eez_gnosis  # noqa: E402
 import inflight  # noqa: E402
 import membership  # noqa: E402
 import ranges  # noqa: E402
@@ -701,6 +702,14 @@ class Api:
         out["shadow"] = {"error": err, "total": sum(st.values()), "counts": st}
         return out
 
+    def eez_gnosis(self, qs):
+        db = self.db()
+        try:
+            return eez_gnosis.model(db, self.cfg, self.gz.state if getattr(self, "gz", None) else {}, from_block=self.start(),
+                                    limit=int(qs.get("limit", 100)))
+        finally:
+            db.close()
+
     def sources(self, qs):
         db = self.db()
         try:
@@ -737,6 +746,7 @@ def make_handler(cfg, api):
               (re.compile(r"^/api/contracts$"), lambda m, q: api.contract_page(q)),
               (re.compile(r"^/api/incidents$"), lambda m, q: api.incident_list(q)),
               (re.compile(r"^/api/eez$"), lambda m, q: api.eez(q)),
+              (re.compile(r"^/api/eez_gnosis$"), lambda m, q: api.eez_gnosis(q)),
               (re.compile(r"^/api/method$"), lambda m, q: api.method(q)),
               (re.compile(r"^/api/series$"), lambda m, q: api.series(q)),
               (re.compile(r"^/api/sources$"), lambda m, q: api.sources(q)),
@@ -834,6 +844,9 @@ def main():
     rec = eez.Recorder(cfg, connect)
     rec.start()
     api = Api(cfg, ix, rec)
+    if cfg.get("eez_gnosis"):
+        api.gz = eez_gnosis.Feed(cfg, connect)
+        api.gz.start()
     api.flight = inflight.InFlight(cfg, connect, eez.rpc)
     servers = []
     for b in dict.fromkeys(binds):

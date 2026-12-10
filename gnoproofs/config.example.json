@@ -52,5 +52,10 @@
     "history": ["/path/to/run/eez_history.jsonl"],
     "proof_systems": [{"name": "zisk", "address": "0x0000000000000000000000000000000000000000", "verifier": "ZiskVerifierAdapter over ZiskVerifier",
                        "program_key": "0x0000000000000000000000000000000000000000000000000000000000000000", "verify_gas": 321849}]
+  },
+  "eez_gnosis": {
+    "registry": "0x0000000000000000000000000000000000000000", "rollup_id": 2, "manager": "0x0000000000000000000000000000000000000000",
+    "l1_rpc": "https://sepolia.example/rpc", "start_block": 1, "max_blocks_per_step": 2000, "explorer_tx": "https://sepolia.etherscan.io/tx/{tx}",
+    "proof_systems": [{"name": "zisk", "address": "0x0000000000000000000000000000000000000000"}, {"name": "airbender", "address": "0x0000000000000000000000000000000000000000"}]
   }
 }

@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Unit tests for the Gnosis feed of the EEZ registry: python3 -m unittest test_eez_gnosis."""
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import eez_gnosis as g  # noqa: E402
+
+REG, MGR = "0x" + "5f" * 20, "0x" + "cf" * 20
+ZPS, APS = "0x" + "84" * 20, "0x" + "13" * 20
+H = lambda n: "0x%064x" % n
+FROM = "0x" + "ab" * 20
+
+
+def connect(path):
+    db = sqlite3.connect(path)
+    db.row_factory = sqlite3.Row
+    return db
+
+
+def blk(n):
+    return (n, H(1000 + n), H(2000 + n))
+
+
+def root(n):
+    return g.root_of(*blk(n))
+
+
+class Chain:
+    def __init__(self, logs, head=50):
+        self.logs, self.head, self.calls = logs, head, []
+
+    def rpc(self, url, method, params, timeout=4):
+        self.calls.append(method)
+        if method == "eth_blockNumber":
+            return hex(self.head)
+        if method == "eth_getLogs":
+            f = params[0]
+            lo, hi = int(f["fromBlock"], 16), int(f["toBlock"], 16)
+            assert f["topics"][1] == "0x%064x" % 7 and f["address"] == REG
+            return [x for x in self.logs if lo <= int(x["blockNumber"], 16) <= hi]
+        if method == "eth_getBlockByNumber":
+            return {"timestamp": hex(1_800_000_000 + int(params[0], 16))}
+        if method == "eth_getTransactionReceipt":
+            return {"gasUsed": hex(210000), "from": FROM.upper().replace("0X", "0x")}
+        raise AssertionError(method)
+
+
+def log(block, idx, sig, new_root, tx):
+    data = new_root[2:] + ("%064x" % 5 if sig == g.EXEC_SIG else "")
+    return {"blockNumber": hex(block), "logIndex": hex(idx), "transactionHash": tx, "topics": [g.topic(sig), "0x%064x" % 7], "data": "0x" + data}
+
+
+class Feed(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.path = os.path.join(td.name, "t.sqlite")
+        self.cfg = {"db": self.path, "eez_gnosis": {"registry": REG, "rollup_id": 7, "manager": MGR, "l1_rpc": "http://l1", "start_block": 10,
+                                                    "max_blocks_per_step": 20, "explorer_tx": "https://x/tx/{tx}",
+                                                    "proof_systems": [{"name": "zisk", "address": ZPS}, {"name": "airbender", "address": APS}]}}
+        db = connect(self.path)
+        db.executescript("""CREATE TABLE block(number INTEGER PRIMARY KEY, hash TEXT, parent_hash TEXT, state_root TEXT, timestamp INTEGER, gas_used INTEGER, tx_count INTEGER, fetched_at REAL);
+          CREATE TABLE aggregate(prover_id TEXT, range_from INTEGER, range_to INTEGER, is_mock INTEGER, status TEXT);""")
+        for n in (99, 109, 119):
+            db.execute("INSERT INTO block(number, hash, state_root) VALUES(?,?,?)", (n, H(1000 + n), H(2000 + n)))
+        for f, t in ((100, 109), (110, 119)):
+            db.execute("INSERT INTO aggregate VALUES('p', ?, ?, 0, 'done')", (f, t))
+        db.commit()
+        db.close()
+        self.feed = g.Feed(self.cfg, connect)
+        self.real, g.rpc = g.rpc, None
+        self.addCleanup(setattr, g, "rpc", self.real)
+
+    def run_feed(self, chain):
+        g.rpc = chain.rpc
+        self.feed.step()
+        db = connect(self.path)
+        try:
+            return g.model(db, self.cfg, self.feed.state)
+        finally:
+            db.close()
+
+    def test_root_matches_abi_encoding(self):
+        n, h, s = blk(5)
+        want = g.keccak256(b"\x00" * 31 + b"\x05" + bytes.fromhex(h[2:]) + bytes.fromhex(s[2:]))
+        self.assertEqual(g.root_of(n, h, s), "0x" + want.hex())
+
+    def test_batches_map_to_ranges_and_anchor_is_marked(self):
+        chain = Chain([log(12, 0, g.EXEC_SIG, root(109), "0xaa"), log(15, 1, g.EXEC_SIG, root(119), "0xbb")])
+        m = self.run_feed(chain)
+        self.assertEqual((m["rollup_id"], m["threshold"], m["total"], m["label"]), (7, 2, 2, "Gnosis Chain as an EEZ rollup (GIP-153)"))
+        new, old = m["rows"]
+        self.assertEqual((old["first"], old["last"], old["blocks"], old["kind"], old["accepted"], old["root_before"], old["root_after"]),
+                         (100, 109, 10, "batch", True, None, root(109)))
+        self.assertEqual((new["first"], new["last"], new["root_before"], new["tx"], new["l1_block"], new["gas_used"], new["from_address"], new["at"]),
+                         (110, 119, root(109), "0xbb", 15, 210000, FROM, 1_800_000_015))
+        self.assertEqual([s["address"] for s in new["proof_systems"]], [ZPS, APS])
+        self.assertTrue(all(s["verified"] for s in new["proof_systems"]))
+
+    def test_reanchor_row_is_not_proved_and_changes_root_before(self):
+        chain = Chain([log(12, 0, g.EXEC_SIG, root(109), "0xaa"), log(14, 0, g.ROOT_SIG, root(109), "0xcc"), log(16, 0, g.EXEC_SIG, root(119), "0xdd")])
+        rows = self.run_feed(chain)["rows"]
+        self.assertEqual([r["kind"] for r in rows], ["batch", "anchor", "batch"][::-1])
+        a = rows[1]
+        self.assertEqual((a["proved"], a["first"], a["anchor_block"], a["proofs"]), (False, 110, 109, 0))
+
+    def test_cursor_steps_and_resumes_without_duplicates(self):
+        chain = Chain([log(12, 0, g.EXEC_SIG, root(109), "0xaa"), log(35, 0, g.EXEC_SIG, root(119), "0xbb")], head=40)
+        self.assertEqual(self.run_feed(chain)["total"], 1)  # first step covers 10..29
+        self.assertEqual(self.run_feed(chain)["total"], 2)
+        self.assertEqual(self.run_feed(chain)["total"], 2)
+
+    def test_rpc_error_keeps_cursor_and_reports_down(self):
+        def bad(url, method, params, timeout=4):
+            raise OSError("down")
+        g.rpc = bad
+        import contextlib
+        import io
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.feed.step()
+        self.assertEqual(self.feed.state["l1_up"], False)
+        self.assertEqual(self.run_feed(Chain([log(12, 0, g.EXEC_SIG, root(109), "0xaa")]))["total"], 1)
+
+    def test_unknown_root_has_no_span_and_absent_section_is_off(self):
+        m = self.run_feed(Chain([log(12, 0, g.EXEC_SIG, H(99), "0xaa")]))
+        self.assertEqual((m["rows"][0]["first"], m["rows"][0]["last"]), (None, None))
+        db = connect(self.path)
+        self.assertEqual(g.model(db, {}, {}), {"off": True})
+
+    def test_keep_bounds_rows(self):
+        self.cfg["eez_gnosis"]["keep"] = 1
+        m = self.run_feed(Chain([log(12, 0, g.EXEC_SIG, root(109), "0xaa"), log(15, 0, g.EXEC_SIG, root(119), "0xbb")]))
+        self.assertEqual([r["tx"] for r in m["rows"]], ["0xbb"])
+
+
+if __name__ == "__main__":
+    unittest.main()
