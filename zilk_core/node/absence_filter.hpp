@@ -96,6 +96,9 @@ class AbsenceFilter {
 
     Mode mode() const noexcept { return mode_; }
     State state() const noexcept { return state_.load(std::memory_order_acquire); }
+    //! A re-run that must see the database: probes answer "maybe", inserts stay armed.
+    void set_bypass(bool on) noexcept { bypass_.store(on, std::memory_order_relaxed); }
+    bool bypass() const noexcept { return bypass_.load(std::memory_order_relaxed); }
     //! The bits' size, GiB, rounded up (0 before the build sized it).
     size_t gib() const noexcept {
         return words_ ? ((n_words_ * 8) + (1ull << 29)) >> 30 : 0;
@@ -112,21 +115,30 @@ class AbsenceFilter {
     //! false = absent: no bit of the key's block is set, so the key is in no row
     //! of the store -- the caller skips mdbx. true = maybe: read as before.
     bool probe_account(const evmc::address& a) const noexcept {
-        if (state_.load(std::memory_order_acquire) != State::kReady) return true;
+        if (state_.load(std::memory_order_acquire) != State::kReady ||
+            bypass_.load(std::memory_order_relaxed)) {
+            return true;
+        }
         probes_.fetch_add(1, std::memory_order_relaxed);
         if (probe_(key_account(a))) return true;
         absent_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
     bool probe_slot(const evmc::address& a, const evmc::bytes32& slot) const noexcept {
-        if (state_.load(std::memory_order_acquire) != State::kReady) return true;
+        if (state_.load(std::memory_order_acquire) != State::kReady ||
+            bypass_.load(std::memory_order_relaxed)) {
+            return true;
+        }
         probes_.fetch_add(1, std::memory_order_relaxed);
         if (probe_(key_slot(a, slot))) return true;
         absent_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
     bool probe_code(const evmc::bytes32& h) const noexcept {
-        if (state_.load(std::memory_order_acquire) != State::kReady) return true;
+        if (state_.load(std::memory_order_acquire) != State::kReady ||
+            bypass_.load(std::memory_order_relaxed)) {
+            return true;
+        }
         probes_.fetch_add(1, std::memory_order_relaxed);
         if (probe_(key_code(h))) return true;
         absent_.fetch_add(1, std::memory_order_relaxed);
@@ -258,6 +270,7 @@ class AbsenceFilter {
 
     Mode mode_;
     std::atomic<State> state_{State::kOff};
+    std::atomic<bool> bypass_{false};  //!< a re-run from the database (set_bypass)
     std::unique_ptr<std::atomic<uint64_t>[]> words_;
     uint64_t n_blocks_{0};
     size_t n_words_{0};

@@ -1278,6 +1278,42 @@ TEST_CASE("BlockPipeline: a verdict of INVALID never rests on the cache", "[node
     }
 }
 
+// The absence filter is a cache of "not in the store": like the ancestor set and the flat cache, a
+// false "absent" must never survive into the re-run that produces the verdict.
+TEST_CASE("BlockPipeline: a verdict of INVALID never rests on the absence filter",
+          "[node][ancestors][pipeline][absent]") {
+    Twins t{0};
+    for (uint64_t j = 0; j < 3; ++j) {
+        const auto calls = calls_of(j);
+        t.land(t.make(calls), calls);
+    }
+    t.check_kept();
+
+    // kReady over zero bits: every account, slot and code probes "absent", though the store has the rows.
+    auto bad = std::make_shared<AbsenceFilter>(AbsenceFilter::Mode::kOn);
+    REQUIRE(bad->begin_build(*t.on.w.db));
+    bad->finish_build();
+    t.on.w.db->set_absent_filter(bad);
+
+    const auto calls = calls_of(50);
+    const auto b = t.make(calls);
+    const auto good = t.off.run(b);
+    REQUIRE(good.status == Status::kValid);
+    t.off.w.landed(b, calls);
+    // The ancestor set fails the first run's root check: the re-run is where the filter must not answer.
+    auto& cache = t.on.pipe.ancestor_cache_for_test();
+    auto wrong = std::make_shared<AncestorSet>(*cache.get());
+    for (size_t i = 0; i + 1 < wrong->hashes.size(); ++i) wrong->hashes[i].block_hash[0] ^= 0xFF;
+    cache.set_for_test(wrong);
+    const auto o = t.on.run(b);
+    CHECK(o.status == Status::kValid);
+    CHECK(o.reuse_fallback);  // the re-run read the store past the lying filter
+    CHECK(o.state_root == good.state_root);
+    t.on.w.landed(b, calls);
+    t.compare(b.header.number);
+    t.check_kept();
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // The pool's pre-warm
 // ---------------------------------------------------------------------------------------------------------

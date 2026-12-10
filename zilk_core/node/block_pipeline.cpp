@@ -2504,6 +2504,18 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             sys_println(std::string{"{\"reuse_fallback\":{\"block\":"} + std::to_string(block.header.number) +
                         ",\"why\":\"" + why + "\",\"applied\":" +
                         std::to_string(reuse_table ? reuse_table->stats.applied : 0) + "}}");
+            // The re-run's verdict must rest on the database: an "absent" from the filter
+            // is the same kind of cache answer the flat cache gave, so the re-run bypasses
+            // it (the commit's inserts stay armed).
+            struct AbsentBypass {
+                AbsenceFilter* f{nullptr};
+                explicit AbsentBypass(AbsenceFilter* af) noexcept : f{af} {
+                    if (f != nullptr) f->set_bypass(true);
+                }
+                ~AbsentBypass() {
+                    if (f != nullptr) f->set_bypass(false);
+                }
+            } absent_bypass{db_.absent_filter().get()};
             no_reuse_once_ = true;
             Outcome again = execute(std::move(block), nullptr, catchup);  // the re-run batches with its first run
             no_reuse_once_ = false;
