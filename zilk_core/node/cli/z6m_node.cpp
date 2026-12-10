@@ -1985,8 +1985,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         sys_set_log_level(level);
     }
     if (!debug_log.empty() && !sys_open_debug_log(debug_log.c_str())) {
-        std::fprintf(stderr, "--debug-log: cannot open %s\n", debug_log.c_str());
-        return 2;
+        // Diagnostics must not keep the node down: say it once and run without the file.
+        std::fprintf(stderr, "warning: --debug-log: cannot open %s; running without the file\n", debug_log.c_str());
     }
     std::printf("{\"zilkworm\":\"%s\"}\n", Z6M_VERSION_STRING);  // the dashboard reads this for the version under the logo; before any store open
     // The auto shape: a large block cap, with the memory bound doing the real

@@ -36,10 +36,11 @@ inline std::mutex& stdout_mu() {
 }
 
 //! A failure, an off switch or an exception is the operator's line whatever its meter prefix (`fillwarm` can also
-//! fail, `db_trace` can be off).
+//! fail, `db_trace` can be off, `stub_fault` can be hash_bad).
 inline bool has_failure_marker(std::string_view msg) {
     static constexpr std::string_view kBad[]{"failed", "exception", "cannot", "error", "unavailable", "no such",
-                                           "\"off\"", "\"ok\":false"};
+                                           "\"off\"", "\"ok\":false", "bad", "mismatch", "invalid", "corrupt",
+                                           "timeout", "dropped", "lost", "refused"};
     for (const auto m : kBad) {
         if (msg.find(m) != std::string_view::npos) return true;
     }
@@ -55,7 +56,7 @@ inline bool json_tag_is_debug(std::string_view msg) {
         "{\"warmrefill\":\"tier\"", "{\"warmrefill\":\"nodes\"", "{\"warmrefill\":\"start\"", "{\"warmrefill\":\"rebuild\"",
         "{\"warmrefill\":\"deferred\"", "{\"warmrefill\":\"off\"", "{\"absent_filter\":\"scan\"",
         "{\"absent_filter\":\"ready\"", "{\"absent_filter\":\"resumed\"", "{\"absent_filter\":\"loaded\"",
-        "{\"fillwarm\":", "{\"ancestor_cache\":", "{\"reuse_fallback\":", "{\"blockhash_window_miss\":",
+        "{\"fillwarm\":", "{\"ancestor_cache\":", "{\"reuse_fallback\":",
         "{\"fold_stat\":", "{\"db_trace\":", "{\"pool_warm_dump\":", "{\"pool_warm_landed\":"};
     if (has_failure_marker(msg)) return false;
     for (const auto p : kDebug) {
@@ -78,6 +79,7 @@ inline std::FILE*& debug_fp() {
     static std::FILE* f = nullptr;
     return f;
 }
+inline bool debug_log_on() { return debug_fp() != nullptr; }
 inline uint64_t& debug_bytes() {
     static uint64_t n = 0;
     return n;
@@ -152,6 +154,17 @@ inline void sys_print(std::string_view msg) { zilk_print_detail::print(msg); }
 //! The node sets 0 for --log-level info (its default), 1 for debug.
 inline void sys_set_log_level(int level) { zilk_print_detail::set_level(level); }
 inline bool sys_debug_on() { return zilk_print_detail::debug_on(); }
+//! A debug line is wanted somewhere: on stdout at --log-level debug, or in the --debug-log file. Every debug-gated
+//! build site tests this before building its line.
+inline bool sys_debug_wanted() { return zilk_print_detail::debug_on() || zilk_print_detail::debug_log_on(); }
+//! A debug line: stdout at --log-level debug, else the --debug-log file; nowhere when neither is set.
+inline void sys_debugln(std::string_view msg) {
+    if (zilk_print_detail::debug_on()) {
+        sys_println(msg);
+    } else if (zilk_print_detail::debug_log_on()) {
+        zilk_print_detail::debug_log_write(msg);
+    }
+}
 //! --debug-log <path>: the lines info would drop go here instead (append; 256 MiB, one rollover to <path>.1).
 inline bool sys_open_debug_log(const char* path) { return zilk_print_detail::debug_log_open(path, 256ull << 20); }
 

@@ -70,7 +70,9 @@ TEST_CASE("log level: the component's diagnostic JSON is hidden at info and prin
     sys_println(std::string_view{R"({"fillwarm":"thread_start_failed"})"});
     sys_println(std::string_view{R"({"fillwarm":"exception"})"});
     sys_println(std::string_view{R"({"db_trace":"off","why":"cannot create dir /x"})"});
-    sys_println(std::string_view{R"({"warmrec":"load","ok":false,"why":"bad"})"});
+    sys_println(std::string_view{R"({"stub_fault":"hash_bad","owner":"0x00"})"});   // a correctness fault: always
+    sys_println(std::string_view{R"({"stub_fault":"unresolved","owner":"0x01"})"});  // the steady-state noise: debug
+    sys_println(std::string_view{R"({"warmrec":"load","ok":false,"why":"bad"})"});   // a failed load: always
     sys_println(std::string_view{R"({"newPayload":"VALID","block":1})"});
     sys_println(std::string_view{R"({"err":"fold: no node"})"});
     sys_println(std::string_view{R"({"warmrefill":"start_failed"})"});
@@ -96,22 +98,27 @@ TEST_CASE("log level: the component's diagnostic JSON is hidden at info and prin
     REQUIRE(text.find("\"fillwarm\":\"exception\"") != std::string::npos);
     REQUIRE(text.find("\"db_trace\":\"off\"") != std::string::npos);
     REQUIRE(text.find("\"ok\":false") != std::string::npos);
+    REQUIRE(text.find("\"stub_fault\":\"hash_bad\"") != std::string::npos);  // a correctness fault: always
+    REQUIRE(text.find("\"stub_fault\":\"unresolved\"") == std::string::npos);  // the noise: debug only
     REQUIRE(text.find("head 1  valid=1") != std::string::npos);      // the status line: always
 }
 
-TEST_CASE("debug log: info drops the meter into the file, one rollover at the cap", "[print]") {
+TEST_CASE("debug log: the gated meter goes into the file at info, nothing to stdout, one rollover at the cap", "[print]") {
     const int before = zilk_print_detail::level();
     const std::string path = "print-test-debug-log.txt";
     std::remove(path.c_str());
     std::remove((path + ".1").c_str());
     Redirect out;
     sys_set_log_level(0);
+    REQUIRE_FALSE(sys_debug_on());
     REQUIRE(zilk_print_detail::debug_log_open(path, 64));  // three ~26-byte lines: the third rolls over
-    sys_println(std::string_view{R"({"flat_cache":{"block":1})"});
+    REQUIRE(sys_debug_wanted());                            // the gate every debug build site tests
+    sys_debugln(std::string_view{R"({"flat_cache":{"block":1})"});  // the real gated path production uses
     sys_println(std::string_view{R"({"newPayload":"VALID","block":1})"});  // info: stdout, not the file
-    sys_println(std::string_view{R"({"flat_cache":{"block":2})"});
+    sys_debugln(std::string_view{R"({"flat_cache":{"block":2})"});  // a plain sys_println of the same line routes the same way
     sys_println(std::string_view{R"({"flat_cache":{"block":3})"});
     zilk_print_detail::debug_log_close();
+    REQUIRE_FALSE(sys_debug_wanted());
     sys_set_log_level(before);
 
     const std::string text = out.text.str();
@@ -129,4 +136,14 @@ TEST_CASE("debug log: info drops the meter into the file, one rollover at the ca
     REQUIRE(file.find("newPayload") == std::string::npos);
     std::remove(path.c_str());
     std::remove((path + ".1").c_str());
+    // The other direction: at debug the same gated line goes to stdout and not to the file.
+    REQUIRE(zilk_print_detail::debug_log_open(path, 1u << 20));
+    out.text.str("");  // the earlier lines are checked above
+    sys_set_log_level(1);
+    sys_debugln(std::string_view{R"({"flat_cache":{"block":4})"});
+    zilk_print_detail::debug_log_close();
+    sys_set_log_level(before);
+    REQUIRE(out.text.str().find("\"block\":4") != std::string::npos);
+    REQUIRE(slurp(path).find("\"block\":4") == std::string::npos);
+    std::remove(path.c_str());
 }

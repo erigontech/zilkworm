@@ -3470,7 +3470,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 }
                 poolfill_prev_ = fs;
             }
-            if (sys_debug_on()) {  // ~45 to_string per block: build the meter only where it prints
+            if (sys_debug_wanted()) {  // ~45 to_string per block: build the meter only where it lands (stdout or --debug-log)
                 sys_println(std::string{"{\"flat_cache\":{\"block\":"} + std::to_string(number) +
                             ",\"acc\":{\"hit\":" + std::to_string(out.flat_acc_hits) +
                             ",\"miss\":" + std::to_string(out.flat_acc_misses) +
