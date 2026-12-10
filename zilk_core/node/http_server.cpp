@@ -344,12 +344,22 @@ void HttpServer::serve(int fd) {
         buf.reserve(want);
         // --prewake: the first body bytes that name a newPayload, before the body is
         // read. One wake per request; the header recv often carries the method already.
+        // Only the body's head is searched, each byte once (a 16-byte overlap so a
+        // needle split across two recvs is still found); an escaped method name
+        // (not the CL's) is simply not matched, and params before the method do not prewake.
+        constexpr std::string_view kWakeMethod{"engine_newPayloadV"};
         const bool prewake_on = static_cast<bool>(cfg_.on_new_payload_start);
         bool woke = false;
+        size_t wake_scanned = 0;  // the head's bytes searched so far
         if (prewake_on) prewake_stamp = {};
         const auto maybe_wake = [&] {
-            if (!prewake_on || woke) return;
-            if (std::string_view{buf}.find("engine_newPayloadV") != std::string_view::npos) {
+            if (!prewake_on || woke || wake_scanned >= kPrewakeMethodBytes) return;
+            const std::string_view head{buf.data(), std::min(buf.size(), kPrewakeMethodBytes)};
+            if (wake_scanned >= head.size()) return;
+            const size_t from = wake_scanned > kWakeMethod.size() ? wake_scanned - kWakeMethod.size() : 0;
+            const size_t at = head.find(kWakeMethod, from);
+            wake_scanned = head.size();
+            if (at != std::string_view::npos) {
                 woke = true;
                 cfg_.on_new_payload_start();
             }

@@ -221,7 +221,7 @@ TEST_CASE("HttpServer wakes once, before the handler, at a newPayload request's 
     cfg.workers = 1;  // one connection, one worker: the stamp is that thread's
     cfg.on_new_payload_start = [&wakes] {
         ++wakes;
-        prewake_stamp = {1, 1, 7};  // what Prewake::request_start leaves
+        prewake_stamp = {1, 1, 7, std::chrono::steady_clock::now()};  // what Prewake::request_start leaves
     };
     HttpServer s{cfg, [&](std::string_view) {
         if (handler_calls++ == 0) {

@@ -27,6 +27,14 @@ namespace zilkworm::host {
 //! enough to end before the payload's own work (the wake's lead is ~0.1-0.5 ms).
 inline constexpr uint32_t kPrewakeSpinUs = 200;
 
+//! The spin runs in slices and polls its pool's generation between them, so a batch
+//! published mid-spin starts within one slice, never after the whole spin.
+inline constexpr uint32_t kPrewakeSpinSliceUs = 5;
+
+//! The HTTP hook searches only this much of the body's head for the method (the CL
+//! puts it in the first few bytes): params before the method simply do not prewake.
+inline constexpr size_t kPrewakeMethodBytes = 4096;
+
 //! Busy work for `us` microseconds. Never a sleep: a sleeping thread's core parks again.
 inline void prewake_spin_us(uint32_t us) noexcept {
     const auto end = std::chrono::steady_clock::now() + std::chrono::microseconds(us);
@@ -45,8 +53,9 @@ class Prewake {
 
     //! The engine-CPU touch thread is made only on Linux when engine_cpu is one of the
     //! process's CPUs (the engine's own pin is Linux-only); without it the pools are
-    //! still woken.
-    Prewake(Mode mode, int engine_cpu);
+    //! still woken. `busy` (the pipeline's executing flag, may be null): a wake that
+    //! lands while a block is executing skips the touch -- the core is in use.
+    Prewake(Mode mode, int engine_cpu, const std::atomic<bool>* busy = nullptr);
     ~Prewake();
 
     Prewake(const Prewake&) = delete;
@@ -72,6 +81,7 @@ class Prewake {
 
     Mode mode_;
     int engine_cpu_;
+    const std::atomic<bool>* busy_;
     std::atomic<uint64_t> epoch_{0};  //!< one per wake; the waiters' nudged()
     std::atomic<uint64_t> draws_{0};  //!< newPayload requests seen: the random arm's input
     std::atomic<unsigned> targets_{0};
@@ -90,6 +100,7 @@ struct PrewakeStamp {
     uint8_t mode{0};    //!< Prewake::Mode of the node: 0 off, 1 on, 2 random
     uint8_t on{0};      //!< the request drew a wake
     uint16_t woken{0};  //!< threads it nudged
+    std::chrono::steady_clock::time_point at{};  //!< when the wake was sent
 };
 inline thread_local PrewakeStamp prewake_stamp;
 

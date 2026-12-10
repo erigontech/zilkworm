@@ -1462,7 +1462,8 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 (job.prewake_mode != 0
                                      ? ",\"prewake\":" + std::to_string(job.prewake) +
                                            (job.prewake
-                                                ? ",\"prewake_lead_us\":" + std::to_string(job.prewake_lead_us) +
+                                                ? ",\"prewake_wake_us\":" + std::to_string(job.prewake_wake_us) +
+                                                      ",\"prewake_lead_us\":" + std::to_string(job.prewake_lead_us) +
                                                       ",\"prewake_woken\":" + std::to_string(job.prewake_woken)
                                                 : std::string{})
                                      : std::string{}) +
@@ -2525,9 +2526,15 @@ std::string EngineApi::handle(std::string_view body) {
     const auto t_first_byte = stamped ? cl.first_byte : t_recv;
     const uint32_t cl_read_us = stamped ? cl_us_between(cl.first_byte, cl.body_done) : 0;
     const uint32_t cl_jwt_us = stamped ? cl_us_between(cl.body_done, cl.jwt_done) : 0;
-    // --prewake: the wake the server gave this request (prewake.hpp), zero without it.
+    // --prewake: the wake the server gave this request (prewake.hpp), zero without it. The
+    // two legs: first byte -> wake (what the server spent before waking), wake -> this
+    // handler's entry (the lead the wake had before anything of the payload ran).
     const PrewakeStamp pws = prewake_stamp;
-    const uint32_t prewake_lead_us = pws.mode != 0 && stamped ? cl_us_between(cl.first_byte, t_recv) : 0;
+    const bool woken = pws.mode != 0 && pws.on != 0;
+    const uint32_t prewake_wake_us = woken && stamped && pws.at >= cl.first_byte
+                                        ? cl_us_between(cl.first_byte, pws.at) : 0;
+    const uint32_t prewake_lead_us = woken && stamped && t_recv >= pws.at
+                                        ? cl_us_between(pws.at, t_recv) : 0;
     // The fast parse (--payload-sax): one pass over the body, taking only what
     // the newPayload branch reads, so the body is never parsed whole into a DOM
     // (what the branch runs on is rebuilt from the strings the pass took -- a
@@ -3222,6 +3229,7 @@ std::string EngineApi::handle(std::string_view body) {
                 job.prewake_mode = pws.mode;
                 job.prewake = pws.on;
                 job.prewake_woken = pws.woken;
+                job.prewake_wake_us = prewake_wake_us;
                 job.prewake_lead_us = prewake_lead_us;
                 job.head_number = pipe_.head().number;
                 job.block_ts = block_ts;

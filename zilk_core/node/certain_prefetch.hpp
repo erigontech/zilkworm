@@ -303,14 +303,19 @@ class CertainPrefetch {
                 std::unique_lock lk{mu_};
                 cv_.wait(lk, [&] { return stop_all_ || (active_ != nullptr && gen_ != seen) || nudged(); });
                 if (stop_all_) return;
-                if (!(active_ != nullptr && gen_ != seen)) {  // nudged and no block: spin, then wait as before
+                if (!(active_ != nullptr && gen_ != seen)) {  // nudged and no block: spin
                     prewake_seen = prewake_->epoch();
                     lk.unlock();  // never spin under the pool's lock
-                    prewake_spin_us(kPrewakeSpinUs);
+                    // Poll in slices: a block published mid-spin starts at once, never after the spin.
+                    const auto end = std::chrono::steady_clock::now() + std::chrono::microseconds(kPrewakeSpinUs);
+                    while (gen_.load(std::memory_order_relaxed) == seen &&
+                           std::chrono::steady_clock::now() < end) {
+                        prewake_spin_us(kPrewakeSpinSliceUs);
+                    }
                     continue;
                 }
                 b = active_;
-                seen = gen_;
+                seen = gen_.load(std::memory_order_relaxed);
             }
             read_block_(b);
             // A wake that landed while this reader was busy was for nothing: it was runnable all along.
@@ -452,7 +457,7 @@ class CertainPrefetch {
     std::shared_ptr<Block> active_;
     uint64_t finished_{0};  //!< the last block execute() finished: its late publish is dropped
     uint64_t published_{0};  //!< publishes attempted (a test)
-    uint64_t gen_{0};       //!< one per publish and per finish: a reader waits while it has not changed
+    std::atomic<uint64_t> gen_{0};  //!< one per publish and per finish; atomic so a prewake spin can poll it
     bool stop_all_{false};
 };
 

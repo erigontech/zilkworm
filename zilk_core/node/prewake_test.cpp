@@ -6,6 +6,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -97,4 +98,25 @@ TEST_CASE("Prewake: a woken pool runs its next batch", "[node][prewake][pool]") 
     pw.request_start();
     pool.parallel_for(2, [&](unsigned) { ++ran; });
     CHECK(ran == 4);
+}
+
+TEST_CASE("Prewake: a batch published mid-spin starts in < 20 us", "[node][prewake][pool]") {
+    Prewake pw{Prewake::Mode::kOn, /*engine_cpu=*/ -1};
+    ThreadPool pool{1, &pw};
+    pool.parallel_for(1, [](unsigned) {});  // the worker is up and parked
+    long long best_us = 1'000'000;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        pw.request_start();  // the worker wakes into its spin
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+        std::atomic<long long> ran_us{-1};
+        const auto t0 = std::chrono::steady_clock::now();
+        pool.parallel_for(1, [&] {
+            ran_us.store(std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0).count());
+        });
+        REQUIRE(ran_us.load() >= 0);
+        best_us = std::min(best_us, ran_us.load());
+    }
+    // A spin that ignored the publish would hold the batch for the rest of the 200 us.
+    CHECK(best_us < 20);
 }

@@ -671,9 +671,9 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         if (batch_.active()) db_.set_overlay(&batch_);
         overlay_quiet_.store(!batch_.active(), std::memory_order_release);  // a restart begins with a catch-up
     }
-    // The speculative workers.
+    // The speculative workers. The waker is made first; its touch thread skips while executing_.
     if (cfg_.prewake != Prewake::Mode::kOff) {
-        prewake_ = std::make_unique<Prewake>(cfg_.prewake, cfg_.engine_cpu);
+        prewake_ = std::make_unique<Prewake>(cfg_.prewake, cfg_.engine_cpu, &executing_);
     }
     const unsigned n = std::max({cfg_.prewarm_threads, cfg_.prefetch_threads, 2u});
     pool_threads_ = std::make_unique<ThreadPool>(n, prewake_.get());

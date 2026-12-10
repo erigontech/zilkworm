@@ -101,7 +101,7 @@ class ThreadPool {
         {
             std::lock_guard lk{mu_};
             batch_ = &b;
-            ++generation_;
+            generation_.fetch_add(1, std::memory_order_relaxed);
         }
         cv_.notify_all();
         // The caller does not help: it may hold an mdbx read transaction,
@@ -201,15 +201,20 @@ class ThreadPool {
             Batch* b = nullptr;
             {
                 std::unique_lock lk{mu_};
-                cv_.wait(lk, [&] { return stop_ || generation_ != seen || nudged(); });
+                cv_.wait(lk, [&] { return stop_ || generation_.load(std::memory_order_relaxed) != seen || nudged(); });
                 if (stop_) return;
-                if (generation_ == seen) {  // nudged and no batch: spin, then wait as before
+                if (generation_.load(std::memory_order_relaxed) == seen) {  // nudged and no batch: spin
                     prewake_seen = prewake_->epoch();
                     lk.unlock();  // never spin under the pool's lock
-                    prewake_spin_us(kPrewakeSpinUs);
+                    // Poll in slices: a batch published mid-spin starts at once, never after the spin.
+                    const auto end = std::chrono::steady_clock::now() + std::chrono::microseconds(kPrewakeSpinUs);
+                    while (generation_.load(std::memory_order_relaxed) == seen &&
+                           std::chrono::steady_clock::now() < end) {
+                        prewake_spin_us(kPrewakeSpinSliceUs);
+                    }
                     continue;
                 }
-                seen = generation_;
+                seen = generation_.load(std::memory_order_relaxed);
                 b = batch_;
                 if (b != nullptr) b->active.fetch_add(1);  // under the lock: the caller cannot be past unpublishing
             }
@@ -267,7 +272,7 @@ class ThreadPool {
     std::mutex mu_;
     std::condition_variable cv_, done_cv_;
     Batch* batch_{nullptr};
-    uint64_t generation_{0};
+    std::atomic<uint64_t> generation_{0};  //!< atomic so a prewake spin can poll it without the lock
     bool stop_{false};
 
     std::mutex errand_mu_;
