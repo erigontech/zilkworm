@@ -204,7 +204,8 @@ class Ranges:
                 continue
             if r.get("failed") and now - r["failed"][0] > FAIL_S:
                 continue
-            if settled_terminal(st) is not None and r["last"] <= settled_terminal(st) and not s.get("done") and not r.get("failed"):
+            seen_settle = any(s.get(k) for k in ("waiting", "queued", "running", "done"))
+            if settled_terminal(st) is not None and r["last"] <= settled_terminal(st) and not seen_settle and not r.get("failed"):
                 continue  # settled before this tail began
             out.append(self.item(r, tip, now))
         return {"items": out, "tip": tip, "status_at": ts(st.get("updatedAt")), "events_at": mtime(self.tail.path if self.tail else None),
@@ -213,7 +214,7 @@ class Ranges:
     def panels(self, st, tip, now):
         """Three independent views: blocks coming in, what each prover does now, the settlement side."""
         size, term = self.size, settled_terminal(st)
-        rs = [r for r in sorted(self.r.values(), key=lambda x: x["first"]) if term is None or r["last"] > term or r["s"].get("done")]
+        rs = [r for r in sorted(self.r.values(), key=lambda x: x["first"]) if term is None or r["last"] > term or any(r["s"].get(k) for k in ("waiting", "queued", "running", "done"))]
         nxt = st.get("nextFrom")
         blocks = None
         if tip is not None:

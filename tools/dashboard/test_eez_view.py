@@ -101,7 +101,7 @@ class EezPage(unittest.TestCase):
         self.assertEqual((o["lat"], o["fol"]), ("20 s", "Matches"))  # median of 20 s and 30 s by nearest rank
         self.assertIn("p90 30 s", o["latF"])
         self.assertIn("380", o["gas"])  # nearest rank
-        for want in ("11–20", "accepted 2 of 2", "anchor not proved", "matches the node", "0xb2b2"):
+        for want in ("11–20", "accepted 2 of 2", "anchor not proved", "registry root matches the node", "0xb2b2"):
             self.assertIn(want, o["table"])
         self.assertIn("/proofs#r=11-20", o["links"])
         self.assertIn("post-quantum safe", o["reg"])
@@ -131,8 +131,8 @@ class EezPage(unittest.TestCase):
 
     def test_follower_reference_explains_the_check(self):
         p = page()
-        for want in ("Lighthouse hands each block to the node through the Engine API, newPayload", "state root the registry holds after each accepted range",
-                     "would also need the block data"):
+        for want in ("The node follows Gnosis through Lighthouse (Engine API newPayload); for each range the registry accepts, the root it holds equals the root",
+                     "would also need the block data", '"Node head"', '"Registry root"', "f.l1_head"):
             self.assertIn(want, p)
 
     def test_explainer_defines_roles_and_the_statement(self):
@@ -189,7 +189,7 @@ class EezPage(unittest.TestCase):
         p = page()
         for gone in ('"critical"', '"warning"', "--bad", "--warn", 'class="notice"'):
             self.assertNotIn(gone, p)
-        self.assertIn('"differs from the node"', p)  # stated in words, no colour
+        self.assertIn('"mismatch" : "checking"', p)  # stated in words, no colour
 
 
 DOM = r"""

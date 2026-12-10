@@ -223,7 +223,7 @@ function paint(){
       h("td", {class:"tm", title:tm ? tm.title : null}, tm ? [tm.text.slice(0, -3), h("span", {class:"ss"}, tm.text.slice(-3))] : UI.dash()),
       h("td", null, r.kind === "anchor" ? UI.mark("idle", "anchor not proved") : UI.mark("good", "accepted 2 of 2")),
       h("td", {class:"num lowpri"}, ai != null ? dur(ai) : UI.dash()), h("td", {class:"lowpri"}, txLink(r.tx)),
-      h("td", {class:"lowpri small"}, r.node_match === true ? "matches the node" : r.node_match === false ? "differs from the node" : "–"));
+      h("td", {class:"lowpri small"}, r.node_match === true ? "registry root matches the node" : r.node_match === false ? "mismatch" : "checking"));
     tr.onclick = e => { if (!e.target.closest("a, button")) toggle(key); };
     tr.onkeydown = e => { if (e.key === "Enter" || e.key === " "){ e.preventDefault(); toggle(key); } };
     body.append(tr);
@@ -264,10 +264,11 @@ function regPanel(){
 }
 function folPanel(){
   const f = (feedOk() && G.follower) || {};
-  clear($("folBody")).append(h("p", null, "Block source: Lighthouse hands each block to the node through the Engine API, newPayload. The check compares the state root the registry holds after each accepted range with the node's own state root at that range's last block."),
+  clear($("folBody")).append(h("p", null, "The node follows Gnosis through Lighthouse (Engine API newPayload); for each range the registry accepts, the root it holds equals the root of the same block in the node's own chain."),
     h("p", null, "A follower that derives the chain from the registry alone would also need the block data, which stays on Gnosis in this demo (placeholder batch data, no blobs), and Gnosis's consensus to say which blocks count."),
-    dl([["Matches", f.matches != null ? int(f.matches) : "–"], ["Differences", f.mismatches != null ? int(f.mismatches) : "–"], ["Checked through", f.last_range_checked != null ? int(f.last_range_checked) : "–"],
-      ["Sepolia block read", f.l1_block_read != null ? `${int(f.l1_block_read)}` + (f.behind_l1_blocks != null ? `, ${int(f.behind_l1_blocks)} behind` : "") : "–"]]));
+    dl([["Matches", f.matches != null ? int(f.matches) : "–"], ["Differences", f.mismatches != null ? int(f.mismatches) : "–"], ["Checked through", f.last_range_checked != null ? int(f.last_range_checked) : "–"], ["Node head", f.node_head != null ? int(f.node_head) : "–"],
+      ["Registry root", f.registry_root ? h("span", null, hexcell(f.registry_root), f.registry_root_matches_node === true ? " · matches the node" : f.registry_root_matches_node === false ? " · mismatch" : "") : "–"],
+      ["Sepolia block read", f.l1_block_read != null ? `${int(f.l1_block_read)}` + (f.l1_head != null ? ` of ${int(f.l1_head)}` : "") + (f.behind_l1_blocks != null ? `, ${int(f.behind_l1_blocks)} behind` : "") : "–"]]));
 }
 const LEGEND = [["Range", "10 consecutive Gnosis blocks, numbered as on Gnosis and on Proofs"], ["Time (UTC)", "Timestamp of the Sepolia block that accepted the range"],
   ["Accepted", "Accepted by the EEZ registry: the transaction succeeded and both proofs verified at threshold 2"], ["Accepted in", "From both proofs ready, as on Proofs, to acceptance by the registry"],

@@ -171,6 +171,15 @@ def lane(p):
 class Panels(unittest.TestCase):
     """Blocks, the two provers and settlement, each on its own clock."""
 
+    def test_a_range_settling_stays_in_the_lanes_when_the_terminal_moves_first(self):
+        R = PanelReplay(self, "inflight_overlap.jsonl")
+        A = 49720641
+        R.play(R.at("20650", "wrap", "done") - 1)
+        R.term = A + 9  # status.json can pass the range before its settle event
+        p = R.play(R.at("20650", "settle", "queued"))
+        self.assertEqual((p["zisk"]["state"], p["zisk"]["prev"]["first"]), ("idle", A))
+        self.assertNotEqual(p["settle"]["state"], "idle")
+
     def test_three_panels_follow_their_own_events_through_the_overlap(self):
         R = PanelReplay(self, "inflight_overlap.jsonl")
         A, B, C = 49720641, 49720651, 49720661
