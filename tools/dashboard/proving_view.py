@@ -187,29 +187,44 @@ def metric_samples(d, head, now, tracker_age):
     return [x for x in out if x]
 
 
+LEGS = ("zisk", "airbender")
+RUNNING_S = 300
+
+
+def running(d, now):
+    """Provers with a proof in the last RUNNING_S, while the range prover reports a state."""
+    if not (d.get("loop") or {}).get("state"):
+        return []
+    return [k for k in LEGS if any((i.get(k) or {}).get("state") == "proved" and now - ((i.get(k) or {}).get("at") or 0) <= RUNNING_S
+                                   for i in d.get("items") or [])]
+
+
 def health(d, node_head, now):
-    """The state pill: is the chain being proved and settled right now, in one word and one reason."""
+    """The state pill: how many provers run now; the context line says why settlement lags, if it does."""
     loop, last = d.get("loop") or {}, d.get("last_settlement") or {}
     post = loop.get("posting") or {}
     age = now - last["at"] if last.get("at") else None
-    where = (" %d of %d on %s" % (last.get("legs") or 0, last.get("threshold") or 0, last["chain"])) if last.get("chain") else ""
+    n = len(running(d, now))
+    why = ""
     if loop.get("settleHalted"):
-        return dict(kind="critical", label="Settlement halted", why=loop.get("settleHaltReason") or "")
-    if post.get("state") in ("low_balance", "error"):
-        return dict(kind="critical", label="Posting stopped", why=post.get("reason") or post["state"])
-    if not loop.get("state") or age is None:
-        return dict(kind="idle", label="Not proving", why="no settlement yet" if age is None else "no range prover status")
-    if age > 900:
-        return dict(kind="critical", label="Not settling", why="last settlement %d min ago" % (age // 60))
-    if post.get("state") in ("gas_price", "cost_cap"):
-        return dict(kind="warning", label="Posting skipped", why=post.get("reason") or post["state"])
-    if loop.get("behind") or age > 300:
-        return dict(kind="warning", label="Falling behind", why=loop.get("behindReason") or "last settlement %d s ago" % age)
-    return dict(kind="good", label="Proving and settling" + where, why="")
+        why = "Settlement halted: " + (loop.get("settleHaltReason") or "no reason given")
+    elif post.get("state") in ("low_balance", "error"):
+        why = "Posting stopped: " + (post.get("reason") or post["state"])
+    elif not loop.get("state") or age is None:
+        why = "No settlement yet" if age is None else "No range prover status"
+    elif age > 900:
+        why = "Not settling: last settlement %d min ago" % (age // 60)
+    elif post.get("state") in ("gas_price", "cost_cap"):
+        why = "Posting skipped: " + (post.get("reason") or post["state"])
+    elif loop.get("behind") or age > 300:
+        why = "Falling behind: " + (loop.get("behindReason") or "last settlement %d s ago" % age)
+    label = "%d prover%s running" % (n, "" if n == 1 else "s") if n else "Provers stopped"
+    return dict(kind="good" if n else "idle", label=label, why=why, running=n)
 
 
-RULE = ("Now only. Green: settled within 5 min. Amber: falling behind or posting skipped. Red: nothing settled for 15 min, "
-        "posting stopped or settlement halted. Past failures, jumps and incidents do not change it.")
+RULE = ("Counts the provers, ZisK and Airbender, with a proof in the last 5 min. Green while one or more runs. "
+        "The line beside it says when settlement lags: falling behind, posting skipped or stopped, nothing settled for 15 min. "
+        "Past failures, jumps and incidents do not change it.")
 
 
 def intq(v, lo, hi, default):

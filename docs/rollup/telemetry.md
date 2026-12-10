@@ -139,7 +139,7 @@ Validate with `promtool check rules tools/dashboard/telemetry/alerts.yml`.
 | Contract in use and contracts of the last 24 h with reasons | Proofs page |
 | On-chain key readback compared with the pinned keys | Proofs page (Verify it yourself) |
 | `/api/method` written from the running config | Method link |
-| Coverage, latency percentiles, cost per range | Proofs page; Overview band |
+| Coverage, latency percentiles, cost per range | Proofs page; Node page band |
 
 ## Not covered
 

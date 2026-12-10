@@ -180,7 +180,36 @@ class Theme(unittest.TestCase):
         self.assertIn('const THEMES = [["auto", "Auto"], ["light", "Light"], ["dark", "Dark"]], THEME_KEY = "zdash.b.theme";', u)
         self.assertIn(': "auto";', u)
         self.assertIn('sysDark.addEventListener("change", () => { if (mode === "auto") applyTheme("auto"); });', u)
-        self.assertIn("store.set(THEME_KEY, b.dataset.mode)", u)
+        self.assertIn("store.set(THEME_KEY, n); applyTheme(n);", u)
+
+    def test_one_icon_button_cycles_auto_light_dark(self):
+        u = read("ui.js")
+        self.assertIn('h("button", {class:"themes", id:"theme", type:"button"})', u)
+        self.assertIn('$("theme").onclick = cycleTheme;', u)
+        self.assertNotIn('role:"group", "aria-label":"Theme"', u)
+        self.assertIn("b.replaceChildren(svgIcon(ICON[m]));", u)
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        js = """
+const attrs = {}, saved = [], btn = {dataset:{}, attrs:{}, kids:[], setAttribute(k, v){ this.attrs[k] = v; }, replaceChildren(...k){ this.kids = k; }};
+const el = () => ({setAttribute(){}, append(){}, appendChild(){}, classList:{toggle(){}, add(){}}, style:{}, dataset:{}, innerHTML:""});
+Object.assign(globalThis, {window:globalThis, location:{search:""}, addEventListener(){}, setInterval:() => 0,
+  matchMedia:() => ({matches:false, addEventListener(){}}), localStorage:{getItem:() => null, setItem:(k, v) => saved.push(v)},
+  document:{getElementById:k => k === "theme" ? btn : null, createElement:el, createElementNS:el, querySelectorAll:() => [],
+    documentElement:{setAttribute:(k, v) => attrs[k] = v, getAttribute:k => attrs[k] ?? null, dataset:{}}}});
+%s
+UI.applyTheme(UI.mode);
+const out = [[UI.mode, attrs["data-theme"], btn.attrs["aria-label"], btn.title, btn.kids.length]];
+for (let i = 0; i < 3; i++){ UI.cycleTheme(); out.push([UI.mode, attrs["data-theme"], btn.attrs["aria-label"], btn.title, btn.kids.length]); }
+console.log(JSON.stringify({out, saved}));
+""" % read("ui.js")
+        got = json.loads(subprocess.run([node, "-e", js], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual([o[:2] for o in got["out"]], [["auto", "light"], ["light", "light"], ["dark", "dark"], ["auto", "light"]])
+        self.assertEqual(got["saved"], ["light", "dark", "auto"])
+        self.assertEqual([o[2] for o in got["out"]], ["Theme: Auto (follows the system). Switch to Light", "Theme: Light. Switch to Dark",
+                                                       "Theme: Dark. Switch to Auto", "Theme: Auto (follows the system). Switch to Light"])
+        self.assertTrue(all(o[2] == o[3] and o[4] == 1 for o in got["out"]))
 
     def run_ui(self, stored, dark, search=""):
         node = shutil.which("node")

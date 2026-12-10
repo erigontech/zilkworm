@@ -40,7 +40,7 @@ def data():
                          contracts=[dict(address="0xc", label="multi-block guest")]))
 
 
-LINE = dict(first=101, last=110, state="settled", zisk=dict(state="proved", ms=52000), airbender=dict(state="proved", ms=31000))
+LINE = dict(first=101, last=110, state="settled", zisk=dict(state="proved", ms=52000, at=NOW - 60), airbender=dict(state="proved", ms=31000, at=NOW - 60))
 
 
 def ranges(**kw):
@@ -53,27 +53,38 @@ def ranges(**kw):
 
 
 class Health(unittest.TestCase):
-    def test_proving_and_settling(self):
-        self.assertEqual(pv.health(ranges(), 125, NOW), dict(kind="good", label="Proving and settling 2 of 2 on Sepolia", why=""))
+    def test_two_provers_running(self):
+        self.assertEqual(pv.health(ranges(), 125, NOW), dict(kind="good", label="2 provers running", why="", running=2))
 
-    def test_behind_skipped_halted_stopped_idle(self):
+    def test_one_prover_running_then_stopped_stays_neutral(self):
+        one = dict(LINE, airbender=dict(state="failed", at=NOW - 30))
+        self.assertEqual(pv.health(ranges(items=[one]), 125, NOW)["label"], "1 prover running")
+        old = dict(LINE, zisk=dict(state="proved", at=NOW - 400), airbender=dict(state="proved", at=NOW - 400))
+        self.assertEqual(pv.health(ranges(items=[old]), 125, NOW), dict(kind="idle", label="Provers stopped", why="", running=0))
+        self.assertEqual(pv.health(ranges(loop={}), 125, NOW)["label"], "Provers stopped")
+        self.assertEqual(pv.health(ranges(loop={}, last_settlement=None), 125, NOW)["kind"], "idle")
+        self.assertNotIn("Proving and settling", open(pv.__file__).read())
+
+    def test_lag_reasons_go_to_the_context_line(self):
         d = ranges()
         d["loop"]["behind"], d["loop"]["behindReason"] = True, "proven lag growing"
-        self.assertEqual(pv.health(d, 125, NOW), dict(kind="warning", label="Falling behind", why="proven lag growing"))
-        self.assertEqual(pv.health(ranges(), 125, NOW + 400)["label"], "Falling behind")
-        self.assertEqual(pv.health(ranges(), 125, NOW + 3600), dict(kind="critical", label="Not settling", why="last settlement 60 min ago"))
+        self.assertEqual(pv.health(d, 125, NOW), dict(kind="good", label="2 provers running", why="Falling behind: proven lag growing", running=2))
+        self.assertEqual(pv.health(ranges(), 125, NOW + 400)["why"], "Falling behind: last settlement 440 s ago")
+        self.assertEqual(pv.health(ranges(), 125, NOW + 3600), dict(kind="idle", label="Provers stopped", why="Not settling: last settlement 60 min ago", running=0))
+        self.assertEqual(pv.health(ranges(), 125, NOW + 250)["why"], "")
         d = ranges()
         d["loop"]["posting"] = dict(state="gas_price", reason="gas price 0.3 gwei > cap 0.05 gwei")
-        self.assertEqual(pv.health(d, 125, NOW), dict(kind="warning", label="Posting skipped", why="gas price 0.3 gwei > cap 0.05 gwei"))
+        self.assertEqual(pv.health(d, 125, NOW)["why"], "Posting skipped: gas price 0.3 gwei > cap 0.05 gwei")
         d["loop"]["posting"] = dict(state="low_balance", reason="balance below the floor")
-        self.assertEqual(pv.health(d, 125, NOW)["kind"], "critical")
+        self.assertEqual(pv.health(d, 125, NOW)["why"], "Posting stopped: balance below the floor")
         d = ranges()
         d["loop"].update(settleHalted=True, settleHaltReason="anchor replaced")
-        self.assertEqual(pv.health(d, 125, NOW), dict(kind="critical", label="Settlement halted", why="anchor replaced"))
-        self.assertEqual(pv.health(ranges(loop={}, last_settlement=None), 125, NOW)["kind"], "idle")
+        self.assertEqual(pv.health(d, 125, NOW)["why"], "Settlement halted: anchor replaced")
+        for k in ("warning", "critical"):
+            self.assertNotIn('kind="%s"' % k, open(pv.__file__).read())
 
     def test_past_failures_jumps_and_open_incidents_leave_the_pill_on_now(self):
-        good = dict(kind="good", label="Proving and settling 2 of 2 on Sepolia", why="")
+        good = dict(kind="good", label="2 provers running", why="", running=2)
         d = ranges()
         d["incidents"] = {"items": [{"kind": "jump", "at": NOW - 600, "first": 1, "last": 9}], "open_ranges": 1}
         self.assertEqual(pv.health(d, 125, NOW), good)
@@ -81,8 +92,6 @@ class Health(unittest.TestCase):
                                    {"kind": "failure", "at": NOW - 60, "open": True, "first": 11, "last": 20},
                                    {"kind": "jump", "at": NOW - 60, "first": 21, "last": 30}]
         self.assertEqual(pv.health(d, 125, NOW), good)
-        d["loop"]["behind"] = True
-        self.assertEqual(pv.health(d, 125, NOW)["kind"], "warning")
         self.assertNotIn("incident", pv.RULE.split(".")[1] + pv.RULE.split(".")[2])
 
 
@@ -217,7 +226,7 @@ class Pages(unittest.TestCase):
             return f.read()
 
     def test_one_nav_on_every_page(self):
-        want = ["Overview", "Logs", "Proofs", "EEZ"]
+        want = ["Node", "Logs", "Proofs", "EEZ"]
         ui = self.read("ui.js")
         nav = re.search(r"const PAGES = (\[.*\]);", ui).group(1)
         self.assertEqual(re.findall(r'"(/[^"]*)", "([A-Za-z]+)"', nav), list(zip(["/", "/#logs", "/proofs", "/eez"], want)))
@@ -329,7 +338,7 @@ class Pages(unittest.TestCase):
         self.assertLess(page.index('id="notes"'), page.index("What EEZ is"))
         self.assertIn("shapes accepted on the devnet", page)
         self.assertLess(page.index("What EEZ is"), page.index("How this prover plugs in"))
-        for want in ("ProveStream", "EEZ1", "guest program", "threshold", "postAndVerifyBatch", "local devnet", "status_rows", "public L1", "GPU 0", "Devnet not running"):
+        for want in ("ProveStream", "EEZ1", "guest program", "threshold", "postAndVerifyBatch", "local devnet", "status_rows", "public L1", "GPU 0", "Not live"):
             self.assertIn(want, page)
         self.assertNotIn("card 0", page)
         self.assertNotIn("In progress", page)

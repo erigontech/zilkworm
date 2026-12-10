@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for the Overview and Logs pages: python3 -m unittest test_overview."""
+"""Unit tests for the Node and Logs pages: python3 -m unittest test_overview."""
 import json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time, unittest, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -64,13 +64,13 @@ class Served(unittest.TestCase):
     def test_page_uses_shared_layer(self):
         page = self.get("/")
         self.assertIn('<header id="mast"></header>', page)
-        self.assertIn('UI.shell(location.hash === "#logs" ? "logs" : "overview")', page)
+        self.assertIn('UI.shell(location.hash === "#logs" ? "logs" : "node")', page)
         self.assertNotIn("--paper:", page)
         self.assertNotIn("function applyTheme", page)
-        self.assertIn('view = location.hash === "#logs" ? "logs" : "overview"', page)
+        self.assertIn('view = location.hash === "#logs" ? "logs" : "node"', page)
         self.assertIn('addEventListener("hashchange", route)', page)
-        self.assertIn('(view === "logs" ? "Logs · " : "") + "zilkworm-node"', page)
-        self.assertIn('id="v-overview"', page)
+        self.assertIn('(view === "logs" ? "Logs · " : "Node · ") + "zilkworm-node"', page)
+        self.assertIn('id="v-node"', page)
         self.assertIn('id="v-logs" class="hidden"', page)
 
     def test_overview_starts_with_live_state_no_band_no_failure(self):
@@ -98,7 +98,7 @@ class Served(unittest.TestCase):
     def test_side_column_order_and_neutral_counts(self):
         page = self.get("/")
         grid = page[page.index('<div class="ovgrid">'):page.index('id="v-logs"')]
-        order = [grid.index(x) for x in (">Recent blocks</h2>", ">System</h2>", ">Processing stages</h2>", ">Txfeed</h2>", ">Recent errors</h2>")]
+        order = [grid.index(x) for x in (">Recent blocks</h2>", ">System</h2>", ">Txfeed</h2>", ">Recent errors</h2>", ">Processing stages</h2>")]
         self.assertEqual(order, sorted(order))
         counts = grid[grid.index('aria-label="Node log counts"'):]
         for label in ("Valid", "Invalid", "Errors", "Uptime"):
@@ -159,15 +159,15 @@ class Served(unittest.TestCase):
         self.assertNotIn("Executing each Gnosis block", page)
         self.assertNotIn("hWhy", page)
 
-    def test_txfeed_and_errors_form_a_row_under_both_columns(self):
+    def test_txfeed_beside_recent_blocks_errors_and_stages_below(self):
         page = self.get("/")
         grid = page[page.index('<div class="ovgrid">'):page.index('<div class="cols3"')]
-        for s in ('id="rbH"', 'id="sysH"', 'id="stH"'):
+        for s in ('id="rbH"', 'id="sysH"', 'id="txH"'):
             self.assertIn(s, grid)
-        self.assertNotIn('id="txH"', grid)
+        self.assertNotIn('id="stH"', grid)
         pair = page[page.index('<div class="cols3"'):page.index('id="v-logs"')]
-        self.assertIn('id="txH"', pair)
         self.assertIn('id="errH"', pair)
+        self.assertIn('id="stH"', pair)
         self.assertIn('href="/#logs"', pair)
 
     def test_log_times_are_utc(self):

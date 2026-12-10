@@ -11,7 +11,7 @@ Demo and test mode, on a testnet. It proves Gnosis execution, not consensus or f
 | ZisK leg | Block proofs of 5 blocks each, folded, then wrapped once (pilfflonk on BN254); guest program `e7b2144b` |
 | Airbender leg | Two 5-block proofs joined inside one aggregation proof, then one L1 wrap; guest program `ea808cc9` |
 | Settled means | The tracker read the contract's `RangeVerified` log for the range (2 Sepolia blocks below the head; its block is reread until 64 blocks deep, and a replaced block sends the range back to confirming); "confirming" until then; a posted transaction with no log after 10 minutes is `settle_dropped` and shows as failed |
-| Dashboards | Overview (node and proving band), Logs, Proofs (contract in use, contracts of the last 24 h with reasons, incident classes, Proof systems, Verify it yourself, cost and percentiles), EEZ (status table) |
+| Dashboards | Node (node and proving band), Logs, Proofs (contract in use, contracts of the last 24 h with reasons, incident classes, Proof systems, Verify it yourself, cost and percentiles), EEZ (status table) |
 | EEZ | Timeless blob batches (30) and live outbound batches (5) accepted 2 of 2 with real proofs on a local devnet |
 
 ## What is not

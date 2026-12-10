@@ -381,7 +381,8 @@ const CFG = {noun:"Range", twoNote:TWO_NOTE, legTitle, timeOf:r => r.last_ts, ke
   toggle:key => { if (open.has(key)) open.delete(key); else { open.set(key, null); loadDetail(key); } paint(); },
   detail:(r, key) => detail(open.get(key))};
 function paint(){
-  const items = (D.items || []).concat(older), host = $("ranges");
+  const low = Math.min(...(D.items || []).filter(x => !x.kind).map(x => x.first)), host = $("ranges");
+  const items = (D.items || []).concat(older.filter(x => x.first < low));
   if (items.length) UI.ledger(host, items, Object.assign(CFG, {now:D.now, fixed:false}));
   else clear(host).append(h("div", {class:"empty"}, "No range yet. The range prover settles one range about every 50 s."));
   host.setAttribute("aria-busy", "false");
@@ -520,17 +521,24 @@ $("find").onsubmit = e => { e.preventDefault(); const v = $("findN").value.repla
 async function tick(){
   const wantSer = !SER || SER.window !== W || Date.now() - serAt > 60000;
   try {
-    const r = await fetch(`/api/proofs?limit=40${wantSer ? "&window=" + W : ""}`, {cache:"no-store"});
+    const r = await fetch(`/api/proofs?limit=${UI.FOLD + 1}${wantSer ? "&window=" + W : ""}`, {cache:"no-store"});
     if (!r.ok) throw new Error(r.status);
     const d = await r.json(); UI.chrome(d);
     if (!d.source || !d.source.ok) throw new Error("tracker");
-    D = d; lastOk = Date.now(); lastErr = null;
+    fold(d); D = d; lastOk = Date.now(); lastErr = null;
     if (d.series){ SER = d.series; COST = d.cost; serAt = Date.now(); }
     if (!older.length) nextBefore = d.next_before;
     tiles(); pill(); incidents(); paint(); UI.updated(lastOk, 5, null);
     if (d.series){ windowTiles(); charts(); costPanel(); }
     for (const [key, v] of open) if (v && v.state !== "settled" && !v.missing) loadDetail(key);
   } catch (e) { lastErr = String(e.message || e); UI.updated(lastOk, 5, lastErr); }
+}
+// first page: whole 10-min bands, up to UI.FOLD ranges
+function fold(d){
+  const rs = (d.items || []).filter(x => !x.kind), k = UI.foldAt(rs, CFG.timeOf, UI.FOLD);
+  if (k === rs.length) return;
+  const keep = new Set(rs.slice(0, k));
+  d.items = d.items.filter(x => x.kind || keep.has(x)); d.next_before = rs[k-1].first;
 }
 $("older").onclick = async () => {
   if (!nextBefore) return;

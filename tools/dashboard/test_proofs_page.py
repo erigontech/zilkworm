@@ -45,7 +45,8 @@ def health_input(open_ranges=None):
                      {"kind": "failure", "at": NOW - 8000, "open": True, "first": 1, "last": 10}]}
     if open_ranges is not None:
         inc["open_ranges"] = open_ranges
-    return dict(now=NOW, incidents=inc, loop=dict(state="proving", posting={}),
+    legs = dict(state="proved", at=NOW - 40)
+    return dict(now=NOW, incidents=inc, loop=dict(state="proving", posting={}), items=[dict(first=1, last=10, zisk=legs, airbender=legs)],
                 last_settlement=dict(chain="Sepolia", legs=2, threshold=2, at=NOW - 40))
 
 

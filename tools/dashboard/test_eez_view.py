@@ -18,9 +18,10 @@ class EezPage(unittest.TestCase):
     def test_a_finished_run_reads_as_one_and_live_states_stay(self):
         p = page()
         self.assertNotIn("No devnet connected", p)
-        for want in ("`Devnet run, ${day(run.last_at)}`", '"No devnet run recorded"', '"Devnet not running"', '"Devnet running"',
-                     '"Devnet running, ProveStream service down"', ", ProveStream service answering", "last batch ${ago(", "past:"):
+        for want in ('"Live"', '"Paused"', '"Not posting"', 'label = "Not live"', "Last run ${day(run.last_at)}: ${won}", "Devnet running", "ProveStream service down",
+                     "last batch ${ago(", "Settling 2 of 2 on ${pub}"):
             self.assertIn(want, p)
+        self.assertNotIn("Proving and settling", p)
 
     def test_shapes_come_from_the_records_and_say_why_it_is_not_live(self):
         p = page()

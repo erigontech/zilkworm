@@ -422,7 +422,7 @@ class Status:
 
 
 LOG_NAMES = {
-    "node": ("Node", "Events of the Gnosis execution node: blocks received, executed and reported valid or invalid."),
+    "node": ("Node", "The node's own log: blocks received, executed and reported valid or invalid by the Gnosis execution node."),
     "lighthouse": ("Lighthouse", "Events of the Gnosis consensus client that feeds the node new blocks."),
     "txfeed": ("Txfeed", "Events of the feed that passes pending transactions to the node."),
     "proving": ("Proving", "Events of the range prover: ranges cut, proofs requested and returned by ZisK and Airbender, settlement transactions on Sepolia."),
@@ -883,7 +883,7 @@ def design_index():
     for d in ("a", "b", "c"):
         links = [f'<a href="/design/{d}/{pg}">{pg}</a>' for pg in DESIGN_PAGES if os.path.isfile(os.path.join(root, d, pg + ".html"))]
         if d == "b":
-            links = [f'<a href="{u}">{pg}</a>' for pg, u in (("overview", "/"), ("logs", "/#logs"), ("proofs", "/proofs"), ("eez", "/eez"))]
+            links = [f'<a href="{u}">{pg}</a>' for pg, u in (("node", "/"), ("logs", "/#logs"), ("proofs", "/proofs"), ("eez", "/eez"))]
             rows.append("<li>B Ledger: live pages " + " ".join(links) + "</li>")
         elif links:
             rows.append(f"<li>Direction {d.upper()}: " + " ".join(links) + "</li>")

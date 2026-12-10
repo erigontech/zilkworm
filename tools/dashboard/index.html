@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>zilkworm-node</title>
+<title>Node · zilkworm-node</title>
 <link rel="stylesheet" href="/ui.css">
 <script src="/ui.js"></script>
 <style>
@@ -95,7 +95,7 @@ body.logsview #v-logs{flex:1 1 auto;min-height:0;display:flex;flex-direction:col
 <body>
 <header id="mast"></header>
 <main class="wrap">
-  <div id="v-overview">
+  <div id="v-node">
     <section class="front" aria-label="Node now">
       <div>
         <div class="kick" style="display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;margin-bottom:20px"><span class="cap">Node · execution</span><span class="pill idle" id="status" role="status"><i></i>Loading</span><span class="upd"></span></div>
@@ -141,11 +141,10 @@ body.logsview #v-logs{flex:1 1 auto;min-height:0;display:flex;flex-direction:col
       </section>
       <div class="ovside">
         <section class="sec box" aria-labelledby="sysH"><div class="sech"><h2 id="sysH">System</h2><span class="sub" id="sysSub"></span></div><div id="svc"></div></section>
-        <section class="sec box" aria-labelledby="stH"><div class="sech"><h2 id="stH">Processing stages</h2><span class="sub">average ms per block, steady blocks</span></div><table class="tt" id="phases"></table></section>
+        <section class="sec box" aria-labelledby="txH"><div class="sech"><h2 id="txH">Txfeed</h2></div><div id="txf"></div></section>
       </div>
     </div>
     <div class="cols3" style="margin-bottom:72px">
-      <section class="sec box" aria-labelledby="txH"><div class="sech"><h2 id="txH">Txfeed</h2></div><div id="txf"></div></section>
       <section class="sec box" aria-labelledby="errH"><div class="sech"><h2 id="errH">Recent errors</h2><span class="sub">last 30 min</span><span class="grow"></span><a class="btn" href="/#logs">Open logs</a></div>
         <div id="errList"></div>
         <table class="tt" aria-label="Node log counts"><tbody>
@@ -155,6 +154,7 @@ body.logsview #v-logs{flex:1 1 auto;min-height:0;display:flex;flex-direction:col
           <tr id="hUpItem" title="Age of the node process"><td class="k">Uptime</td><td class="v" id="hUp">–</td></tr>
         </tbody></table>
       </section>
+      <section class="sec box" aria-labelledby="stH"><div class="sech"><h2 id="stH">Processing stages</h2><span class="sub">average ms per block, steady blocks</span></div><table class="tt" id="phases"></table></section>
     </div>
   </div>
   <div id="v-logs" class="hidden">
@@ -181,7 +181,7 @@ body.logsview #v-logs{flex:1 1 auto;min-height:0;display:flex;flex-direction:col
 "use strict";
 const {$, h, s, clear, int, fmt, css, store, svgIcon} = UI;
 if (UI.PUB){ if (location.hash === "#logs") history.replaceState(null, "", "/"); addEventListener("hashchange", () => { if (location.hash === "#logs") location.replace("/"); }); }
-UI.shell(location.hash === "#logs" ? "logs" : "overview");
+UI.shell(location.hash === "#logs" ? "logs" : "node");
 function dur(sec){ if (sec == null) return "–"; const d = Math.floor(sec/86400), hh = Math.floor(sec%86400/3600), m = Math.floor(sec%3600/60);
   return d ? `${d}d ${hh}h` : hh ? `${hh}h ${m}m` : `${m}m ${Math.floor(sec%60)}s`; }
 const q = (xs, p) => UI.nearest(xs, p);
@@ -199,7 +199,7 @@ const STAGES = {exec:"Execution", reap:"Memory cleanup (after reply)", prewarm:"
   setup:"Setup", ancestors:"Ancestors", hdr:"Header checks", tail:"Finalize", witness:"Witness", probe:"Probe", teardown:"Teardown",
   cache_merge:"Cache merge", writeset:"Write set", body_enc:"Body encoding", undo_proj:"Undo log", pool_note:"Tx pool", reap_inline:"Commit (inline)"};
 
-let S = null, N = +(store.get("zdash.n") || 300), hoverBlock = null, lastOk = 0, lastErr = "", tableView = false, DATA = [], view = "overview", netShown = null;
+let S = null, N = +(store.get("zdash.n") || 300), hoverBlock = null, lastOk = 0, lastErr = "", tableView = false, DATA = [], view = "node", netShown = null;
 if (![100, 300, 600].includes(N)) N = 300;
 function paintSeg(){ for (const b of $("win").querySelectorAll("button")) b.setAttribute("aria-pressed", String(+b.dataset.n === N)); }
 $("win").onclick = e => { const b = e.target.closest("button"); if (!b) return; N = +b.dataset.n; store.set("zdash.n", String(N)); paintSeg(); tick(); };
@@ -417,7 +417,7 @@ async function tick(){
     const r = await fetch("/api?n=" + N, {cache:"no-store"});
     if (!r.ok) throw new Error(r.status);
     S = await r.json(); lastOk = Date.now(); lastErr = "";
-    if (view === "overview") render(); else renderChrome();
+    if (view === "node") render(); else renderChrome();
   } catch (e) { lastErr = String(e.message || e); setStatus("warning", "Dashboard not reachable"); }
 }
 async function paintProofs(){
@@ -504,12 +504,12 @@ async function loadLogs(reset){
 
 setInterval(() => { if (view === "logs" && !LS.paused) loadLogs(false); }, 3000);
 
-// ---------- hash switch: / is Overview, /#logs is Logs
-function setTitle(){ document.title = (view === "logs" ? "Logs · " : "") + "zilkworm-node" + (netShown ? " · " + netShown : ""); }
+// ---------- hash switch: / is Node, /#logs is Logs
+function setTitle(){ document.title = (view === "logs" ? "Logs · " : "Node · ") + "zilkworm-node" + (netShown ? " · " + netShown : ""); }
 function route(){
-  view = location.hash === "#logs" ? "logs" : "overview";
+  view = location.hash === "#logs" ? "logs" : "node";
   for (const a of document.querySelectorAll("nav.island a")){ if (a.getAttribute("href") === (view === "logs" ? "/#logs" : "/")) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); }
-  $("v-overview").classList.toggle("hidden", view !== "overview");
+  $("v-node").classList.toggle("hidden", view !== "node");
   $("v-logs").classList.toggle("hidden", view !== "logs");
   document.body.classList.toggle("logsview", view === "logs"); if (view === "logs") scrollTo(0, 0);
   setTitle(); setHover(null);
@@ -517,7 +517,7 @@ function route(){
 }
 addEventListener("hashchange", route);
 setInterval(() => view === "logs" ? UI.updated(LS.ok, 3, LS.err) : UI.updated(lastOk, 2, lastErr), 1000);
-UI.onTheme(() => { if (S && view === "overview") render(); });
+UI.onTheme(() => { if (S && view === "node") render(); });
 paintSeg(); paintPause(); route(); tick(); setInterval(tick, 2000);
 let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => view === "logs" ? fitSheet() : S && render(), 120); });
 </script>

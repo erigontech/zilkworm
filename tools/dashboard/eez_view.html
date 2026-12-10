@@ -53,6 +53,7 @@
   <section class="sec" aria-labelledby="bH">
     <div class="sech"><h2 id="bH">Batches</h2><span class="sub" id="bSub">newest first, in 10-minute bands; a line opens to its EEZ facts</span></div>
     <div id="batches" aria-busy="true"><div class="empty">Loading the batches.</div></div>
+    <div class="more hidden" id="moreRow"><button class="btn" id="older" type="button">Older batches</button></div>
     <p class="small" id="bFoot" style="margin-top:12px"></p>
   </section>
 
@@ -187,24 +188,22 @@ function fixChains(v){
 const winPub = sel => D.window_public != null && (D.window || {}).selected === sel ? !!D.window_public : sel === "all" ? (D.runs || []).some(r => isPub(r.label)) : isPub(sel);
 
 // ---------- hero, pill, figures
-const PILLK = {good:"good", past:"idle", idle:"idle"};
 function state(){
   const d = D, dv = d.devnet || {}, sv = d.service || {}, run = d.run || {}, all = d.all || {};
   const won = all.batches ? `${int(all.two_of_two)} batch${all.two_of_two === 1 ? "" : "es"} accepted 2 of 2 in ${int(all.runs)} run${all.runs === 1 ? "" : "s"}` : "No batch recorded yet";
   const pub = PUBLIC_L1[dv.l1_chain_id];
+  const recent = run.last_at && d.now - run.last_at < 600, down = !dv.up || sv.up === false;
+  let kind = "idle", label = "Not live", why;
   if (pub && dv.configured){
-    const recent = run.last_at && d.now - run.last_at < 600, down = !dv.up || sv.up === false;
-    const label = down ? `${pub} run, ${!dv.up ? "L1 not reachable" : "ProveStream service down"}` : recent ? `Proving and settling 2 of 2 on ${pub}` : `${pub} run, last batch ${run.last_at ? ago(d.now - run.last_at) : "not yet"}`;
-    const p = clear($("pill")); p.className = "pill " + (!down && recent ? "good" : "idle"); p.append(h("i"), label);
-    $("why").textContent = `${int(run.two_of_two)} of ${int(run.batches)} batches 2 of 2 in this run`;
-  } else {
-  let kind = "idle", label = "Devnet not running", last = run.batches ? `Last run ${day(run.last_at)}: ${won}` : won;
-  if (dv.configured && dv.up) [kind, label] = sv.up === false ? ["idle", "Devnet running, ProveStream service down"] : ["good", "Devnet running" + (sv.up ? ", ProveStream service answering" : "")];
-  else if (!dv.configured) [kind, label, last] = run.last_at ? ["past", `Devnet run, ${day(run.last_at)}`, `Finished: ${won}`] : ["idle", "No devnet run recorded", won];
-  if (dv.configured && dv.up && run.last_at && d.now - run.last_at < 600) label += `, last batch ${ago(d.now - run.last_at)}`;
-  const p = clear($("pill")); p.className = "pill " + PILLK[kind]; p.append(h("i"), label);
-  $("why").textContent = kind === "good" && run.last_at && d.now - run.last_at < 600 ? "" : last;
-  }
+    const facts = `Settling 2 of 2 on ${pub} · ${int(run.two_of_two)} of ${int(run.batches)} batches 2 of 2 in this run`;
+    if (sv.paused) [label, why] = ["Paused", (sv.paced ? "The Gnosis range prover has priority while it catches up · " : "Paused by the operator · ") + facts];
+    else if (!down && recent) [kind, label, why] = ["good", "Live", facts];
+    else [label, why] = ["Not posting", `${!dv.up ? "L1 not reachable" : sv.up === false ? "ProveStream service down" : `last batch ${run.last_at ? ago(d.now - run.last_at) : "not yet"}`} · ${facts}`];
+  } else if (dv.configured && dv.up && sv.up !== false){
+    [kind, label, why] = ["good", "Live", `Devnet running${recent ? `, last batch ${ago(d.now - run.last_at)}` : ""}`];
+  } else why = run.last_at ? `Last run ${day(run.last_at)}: ${won}` : won;
+  const p = clear($("pill")); p.className = "pill " + kind; p.append(h("i"), label);
+  $("why").textContent = why;
   const sel = (V.window || {}).selected, histRun = !!D.live && !winPub(sel);
   $("notlive").classList.toggle("hidden", !!D.live && !histRun);
   clear($("notlive")).append(...(histRun ? [h("b", null, "History. "), `This run was on a local devnet, started for the run and torn down after it. The current run settles on ${((D.runs || []).find(r => r.current && r.public) || {}).chain || pub || "the public L1"}.`]
@@ -339,8 +338,10 @@ const CFG = {noun:"Batch", proofsOf:eezProofs, twoNote:TWO_NOTE, legTitle, timeO
   timeNote:"Time of the L1 block holding the postAndVerifyBatch transaction", proofsHead:"ZisK and Airbender proofs of P; hover 2 of 2 for what each is",
   readyNote:"from the composer's Finalize request to both proofs returned", settledNote:"accepted on L1 by the EEZ contract", settleInNote:"not recorded for EEZ batches",
   headLine:() => "", toggle:key => { if (open.has(key)) open.delete(key); else open.set(key, 1); paint(); }, detail:r => detail(r)};
+let shown = UI.FOLD;
 function paint(){
-  const items = V.items || [], host = $("batches");
+  const rows = V.items || [], k = UI.foldAt(rows, CFG.timeOf, shown), items = rows.slice(0, k), host = $("batches");
+  $("moreRow").classList.toggle("hidden", k >= rows.length);
   if (items.length) UI.ledger(host, items, Object.assign(CFG, {now:D.now}));
   else clear(host).append(h("div", {class:"empty"}, D.configured ? "No batch recorded yet." : "The tracker has no EEZ source configured."));
   host.setAttribute("aria-busy", "false");
@@ -424,6 +425,7 @@ async function tick(){
 UI.onTheme(() => { if (V) charts(); });
 tick(); setInterval(tick, 10000);
 setInterval(() => UI.updated(lastOk, 10, lastErr), 1000);
+$("older").onclick = () => { shown = UI.foldAt(V.items || [], CFG.timeOf, shown) + 30; paint(); };
 let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => V && charts(), 120); });
 fetch("/api?n=20", {cache:"no-store"}).then(r => r.json()).then(UI.chrome).catch(() => {});
 </script>

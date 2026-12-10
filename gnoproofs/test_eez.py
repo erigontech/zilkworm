@@ -111,6 +111,16 @@ class Service(Base):
                          [("ZisK", ZPS, H(61), "ZiskVerifier", 6752), ("Airbender", APS, H(46), None, 64726)])
         self.assertEqual((m["service"]["producer"], m["service"]["up"], m["devnet"]["l1_chain_id"], m["devnet"]["up"]), ("zisk-airbender", False, 7331, True))
 
+    def test_pause_file_reports_paused_and_paced(self):
+        self.assertEqual((self.model()["service"]["paused"], self.model()["service"]["paced"]), (None, None))
+        pause = os.path.join(self.td.name, "PAUSE")
+        self.cfg["eez"]["pause_file"] = pause
+        self.assertEqual((self.model()["service"]["paused"], self.model()["service"]["paced"]), (False, False))
+        open(pause, "w").close()
+        self.assertEqual((self.model()["service"]["paused"], self.model()["service"]["paced"]), (True, False))
+        open(pause + ".lag", "w").close()
+        self.assertEqual((self.model()["service"]["paused"], self.model()["service"]["paced"]), (True, True))
+
     def test_registered_set_excludes_configured_systems_the_run_did_not_register(self):
         self.cfg["eez"]["proof_systems"].append({"name": "airbender", "address": "0x" + "ef" * 20, "verify_gas": 1})
         self.emit(event="start", listen="127.0.0.1:1", producer="zisk-airbender", rollupId=1, l1ChainId=7331, registry=REG,

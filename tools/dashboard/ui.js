@@ -46,7 +46,7 @@ function niceMax(v){ if (!(v > 0)) return 1; const p = Math.pow(10, Math.floor(M
 
 // ---------- icons
 const ICON = {
-  overview:'<path d="M2 2.5h12M2 13.5h12M2 5.5h5.5v5H2zM9.5 5.5H14M9.5 8H14M9.5 10.5H14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>',
+  node:'<path d="M2 2.5h12M2 13.5h12M2 5.5h5.5v5H2zM9.5 5.5H14M9.5 8H14M9.5 10.5H14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>',
   logs:'<path d="M2 3.5h12M2 6.5h9M2 9.5h12M2 12.5h7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>',
   proofs:'<path d="M8 1.8l5 2v4c0 3-2.2 5.2-5 6.4C5.2 13 3 10.8 3 7.8v-4zM5.8 8l1.6 1.6 3-3.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>',
   eez:'<path d="M2 11l3-4 3 2 3-5 3 3M2 14h12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>',
@@ -66,7 +66,7 @@ const mark = (kind, text, extra, title) => h("span", {class:"st", title}, glyph(
 const dash = () => h("span", {class:"muted"}, "–");
 
 // ---------- theme and masthead
-const PAGES = [["overview", "/", "Overview"], ["logs", "/#logs", "Logs"], ["proofs", "/proofs", "Proofs"], ["eez", "/eez", "EEZ"]];
+const PAGES = [["node", "/", "Node"], ["logs", "/#logs", "Logs"], ["proofs", "/proofs", "Proofs"], ["eez", "/eez", "EEZ"]];
 const urlq = new URLSearchParams(location.search);
 const PUB = !!document.documentElement.hasAttribute?.("data-public");  // set by --public
 // Auto follows the system setting; ?theme= overrides this load only
@@ -80,9 +80,16 @@ const themeHooks = [];
 function applyTheme(m){
   mode = m; const t = resolve(m), changed = t !== document.documentElement.getAttribute("data-theme");
   theme = t; document.documentElement.setAttribute("data-theme", t); document.documentElement.dataset.mode = m;
-  for (const b of document.querySelectorAll("#theme button")) b.setAttribute("aria-pressed", String(b.dataset.mode === m));
+  const b = document.getElementById("theme");
+  if (b){
+    const i = THEMES.findIndex(x => x[0] === m), next = THEMES[(i + 1) % THEMES.length];
+    const say = `Theme: ${THEMES[i][1]}${m === "auto" ? " (follows the system)" : ""}. Switch to ${next[1]}`;
+    b.dataset.mode = m; b.setAttribute("aria-label", say); b.title = say;
+    b.replaceChildren(svgIcon(ICON[m]));
+  }
   if (changed) for (const f of themeHooks) try { f(t); } catch (e) { errors.push(String(e.message || e)); }
 }
+function cycleTheme(){ const n = THEMES[(THEMES.findIndex(x => x[0] === mode) + 1) % THEMES.length][0]; store.set(THEME_KEY, n); applyTheme(n); }
 sysDark.addEventListener("change", () => { if (mode === "auto") applyTheme("auto"); });
 addEventListener("storage", e => { if (e.key === THEME_KEY && isMode(e.newValue) && !isMode(urlq.get("theme"))) applyTheme(e.newValue); });
 document.documentElement.setAttribute("data-theme", theme);
@@ -90,17 +97,16 @@ function shell(page){
   const m = $("mast"); if (!m || m.dataset.done) return; m.dataset.done = "1";
   m.className = "mast";
   m.append(h("div", {class:"wrap"},
-    h("a", {class:"brand", href:"/", "aria-label":"Zilkworm node overview"}, h("img", {class:"logo-l", src:"/zilkworm-logo.svg", alt:"Zilkworm", width:"97", height:"27"}),
+    h("a", {class:"brand", href:"/", "aria-label":"Zilkworm node"}, h("img", {class:"logo-l", src:"/zilkworm-logo.svg", alt:"Zilkworm", width:"97", height:"27"}),
       h("img", {class:"logo-d", src:"/zilkworm-logo-white.svg", alt:"Zilkworm", width:"97", height:"27"}), h("span", {class:"cap", id:"network"}), h("span", {class:"ver", id:"version"})),
     h("span", {class:"grow"}),
     h("div", {class:"mend"}, h("span", {class:"clock", id:"clock", title:"Coordinated Universal Time"}),
-      h("div", {class:"themes", id:"theme", role:"group", "aria-label":"Theme"}, THEMES.map(([m, label]) =>
-        h("button", {type:"button", "data-mode":m, "aria-pressed":"false", "aria-label":label + " theme", title:m === "auto" ? "Follow the system setting" : label + " theme"}, svgIcon(ICON[m]), label))))));
+      h("button", {class:"themes", id:"theme", type:"button"}))));
   document.body.prepend(h("div", {class:"topband", "aria-hidden":"true"}));
   const sc = () => document.body.classList.toggle("scrolled", scrollY > 30); addEventListener("scroll", sc, {passive:true}); sc();
   document.body.prepend(h("nav", {class:"island", "aria-label":"Pages"}, PAGES.filter(p => !(PUB && p[0] === "logs")).map(([id, href, label]) =>
     h("a", {href, "aria-current":id === page ? "page" : null}, svgIcon(ICON[id]), label))));
-  $("theme").onclick = e => { const b = e.target.closest("button"); if (!b) return; store.set(THEME_KEY, b.dataset.mode); applyTheme(b.dataset.mode); };
+  $("theme").onclick = cycleTheme;
   applyTheme(mode);
   const tickClock = () => { $("clock").textContent = new Date().toISOString().slice(11, 19) + " UTC"; };
   tickClock(); setInterval(tickClock, 1000);
@@ -418,6 +424,14 @@ function microbar(v, scale){
   return h("span", {class:"mb"}, dur(v), h("span", {class:"bar", "aria-hidden":"true"}, h("b", {style:`width:${Math.min(100, 100 * v / scale).toFixed(1)}%`})));
 }
 const BAND_S = 600;
+// rows before the fold: whole bands up to n; one band past n cuts at n
+function foldAt(rows, timeOf, n){
+  if (rows.length <= n) return rows.length;
+  const b = r => { const t = timeOf(r); return t == null ? null : Math.floor(t / BAND_S); }, cut = b(rows[n]);
+  let k = n;
+  if (cut != null) while (k > 0 && b(rows[k-1]) === cut) k--;
+  return k || n;
+}
 function ledger(host, items, cfg){
   const noun = cfg.noun, nouns = noun.toLowerCase() + (noun === "Batch" ? "es" : "s"), now = cfg.now;
   const heads = [[noun], [[h("span", {class:"lg"}, "Time (UTC)"), h("span", {class:"sm"}, "UTC")], null, cfg.timeNote], ["Proofs", null, cfg.proofsHead], ["Proofs ready", "num lowpri", cfg.readyNote],
@@ -485,7 +499,7 @@ function tighten(){
 if (typeof MutationObserver === "function") new MutationObserver(tighten).observe(document.documentElement, {subtree:true, childList:true, characterData:true});
 
 window.UI = {errors, FIGS, tighten, NS, $, h, s, clear, css, store, svgIcon, ext, int, fmt, ago, short, dur, secs, range, tail, clock, stamp, dayOf, timeOf, nearest, niceMax,
-  glyph, mark, dash, shell, updated, chrome, applyTheme, PUB, get mode(){ return mode; }, onTheme:f => themeHooks.push(f), get theme(){ return theme; },
+  glyph, mark, dash, shell, updated, chrome, applyTheme, cycleTheme, PUB, get mode(){ return mode; }, onTheme:f => themeHooks.push(f), get theme(){ return theme; },
   note, tipShow, tipHide, chartTip, copyBtn, hash, refs, sources, endnote, dl, frame, emptyPlot, hover, endLabels, lines, columns, spark, track, stepper, lanes, niceStep,
-  SYS, legState, proofsOf, settleOf, ledger};
+  SYS, legState, proofsOf, settleOf, ledger, foldAt, FOLD:15};
 })();
