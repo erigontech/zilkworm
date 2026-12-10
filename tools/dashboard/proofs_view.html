@@ -120,8 +120,10 @@ async function pollFlight(){
 function flight(){
   if (!F) return;
   const R = F.ranges || {}, skew = F.now - fOk / 1000, gone = (Date.now() - fOk) / 1000;
-  const age = R.status_at ? F.now - R.status_at + gone : gone;
-  UI.panels3($("flight"), R.panels, {skew, span:range, live:age <= 6, settleMore:h("p", {class:"ex more"}, h("span", null, viaEez() ? "Settled means accepted by the " : "Settled ranges are then forwarded to the ", h("a", {href:"/eez"}, "EEZ registry"), ".")), sub:"each part shows the range it is working on now",
+  const age = R.status_at ? F.now - R.status_at + gone : gone, b = (R.panels || {}).blocks;
+  // latest and the head tile show the same block
+  const P = b && D && D.head != null && D.head > b.tip ? Object.assign({}, R.panels, {blocks:Object.assign({}, b, {tip:D.head, tip_at:D.head_ts ?? b.tip_at})}) : R.panels;
+  UI.panels3($("flight"), P, {skew, span:range, live:age <= 6, settleMore:h("p", {class:"ex more"}, h("span", null, viaEez() ? "Settled means accepted by the " : "Settled ranges are then forwarded to the ", h("a", {href:"/eez"}, "EEZ registry"), ".")), sub:"each part shows the range it is working on now",
     stale:age > 6 ? `data ${dur(age)} old` : null});
 }
 // settled and proved through never trail the in-flight facts
@@ -131,6 +133,8 @@ function heroFlight(d){
   const s = top(its.filter(i => i.state === "settled").map(i => i.last).concat(ls ? [ls.last] : []));
   const p = top(its.filter(i => i.legs.zisk && i.legs.airbender).map(i => i.last).concat(zp && ap ? [Math.min(zp.last, ap.last)] : []));
   let changed = false;
+  const b = P.blocks;
+  if (b && b.tip != null && b.tip > (d.head ?? -1)){ d.head = b.tip; d.node_head = Math.max(d.node_head ?? b.tip, b.tip); if (b.tip_at) d.head_ts = b.tip_at; changed = true; }
   if (ls && ls.at > ((d.last_settlement || {}).at || 0)){
     d.last_settlement = Object.assign({}, d.last_settlement, {first:ls.first, last:ls.last, at:ls.at, tx:ls.tx, url:ls.url, legs:ls.legs, threshold:ls.threshold, chain:(d.last_settlement || {}).chain || "Sepolia"}); changed = true; }
   if (s != null && s > (d.settled_through ?? -1)){ d.settled_through = s; changed = true; }

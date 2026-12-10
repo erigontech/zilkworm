@@ -191,7 +191,7 @@ console.log(JSON.stringify(res));
         self.assertIn("if (D && heroFlight(D)) tiles();", p)
         self.assertIn("if (D && mergeFlight(D.items)) paint();", p)
         self.assertIn('stale:age > 6 ? `data ${dur(age)} old` : null', p)
-        self.assertIn("UI.panels3($(\"flight\"), R.panels,", p)
+        self.assertIn("UI.panels3($(\"flight\"), P,", p)
         css = read("ui.css")
         self.assertIn(".ip a.txbig{display:inline-flex;align-items:center;min-height:40px;font:500 15px var(--mono);", css)  # a real tap target
         self.assertEqual(read("ui.js").count('"txbig", '), 2)
@@ -346,3 +346,32 @@ class EezTotals(unittest.TestCase):
         e = read("eez_view.html")
         self.assertIn('put("tN", feedOk() ? int(G.batches ?? bs.length) : "–",', e)
         self.assertIn('f.checked < G.batches ? `${int(f.matches)} of the last ${int(f.checked)} ranges`', e)
+
+
+class LagFromNodeHead(unittest.TestCase):
+    def node(self, js):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        return json.loads(subprocess.run([node, "-e", js], capture_output=True, text=True, check=True).stdout)
+
+    def test_node_page_counts_behind_from_the_node_latest_block(self):
+        src = read("index.html")
+        fn = src[src.index("function proofFeet(){"):src.index("async function paintProofs(){")]
+        js = """const els = {}, $ = k => els[k] = els[k] || {textContent:""}, int = n => String(n);
+let S = {last:{block:49723035}}, PF = {head:49723032, proved_through:49723020, settled_through:49723010};
+%s
+proofFeet(); console.log(JSON.stringify([els.kProvedF.textContent, els.kSettledF.textContent]));""" % fn
+        self.assertEqual(self.node(js), ["15 blocks behind the head", "25 blocks behind the head"])
+        self.assertIn("  proofFeet();", src[src.index("function render(){"):])
+
+    def test_proofs_head_follows_the_in_flight_latest_block(self):
+        src = read("proofs_view.html")
+        fn = src[src.index("function heroFlight(d){"):src.index("// table rows take the same in-flight facts")]
+        js = """let F = {ranges:{items:[], panels:{blocks:{tip:49723037, tip_at:1000}}}};
+%s
+const d = {head:49723035, node_head:49723035, head_ts:990};
+const ch = heroFlight(d), d2 = {head:49723040, node_head:49723040};
+console.log(JSON.stringify([ch, d.head, d.node_head, d.head_ts, heroFlight(d2), d2.head]));""" % fn
+        self.assertEqual(self.node(js), [True, 49723037, 49723037, 1000, False, 49723040])
+        self.assertIn("D.head > b.tip ? Object.assign({}, R.panels, {blocks:Object.assign({}, b, {tip:D.head", src)

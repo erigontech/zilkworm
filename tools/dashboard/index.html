@@ -311,6 +311,7 @@ function render(){
   clear($("miniTxs")).append(live.length ? fmt(live.reduce((a, r) => a + r.txs, 0) / live.length, 0) : "–", h("small", null, "txs"));
   const L = S.last;
   if (L){ $("headV").textContent = int(L.block); $("lastS").textContent = `${fmt(L.pay)} ms · ${fmt(L.lag/1000)} s delay · ${fmt(L.gas/1e6)} Mgas · ${L.txs} txs`; }
+  proofFeet();
   for (const [id, k] of [["btMean", "mean"], ["btP50", "p50"], ["btP95", "p95"], ["btP99", "p99"]]) $(id).textContent = wn ? fmt(wn[k]) : "–";
 
   PANELS.length = 0;
@@ -413,13 +414,19 @@ async function tick(){
     if (view === "node") render(); else renderChrome();
   } catch (e) { lastErr = String(e.message || e); setStatus("warning", "Dashboard not reachable"); }
 }
+let PF = null;
+// behind the node's own latest block, not the tracker's head
+function proofFeet(){
+  const d = PF; if (!d) return;
+  const head = S && S.last && S.last.block != null ? Math.max(S.last.block, d.head ?? 0) : d.head, lag = t => head != null && t != null ? Math.max(0, head - t) : null;
+  const behind = t => lag(t) != null ? `${int(lag(t))} block${lag(t) === 1 ? "" : "s"} behind the head` : "";
+  $("kProved").textContent = d.proved_through != null ? int(d.proved_through) : "–"; $("kProvedF").textContent = behind(d.proved_through);
+  $("kSettled").textContent = d.settled_through != null ? int(d.settled_through) : "–"; $("kSettledF").textContent = behind(d.settled_through);
+}
 async function paintProofs(){
   try {
     const r = await fetch("/api/proofs?limit=1", {cache:"no-store"}); if (!r.ok) return;
-    const d = await r.json(), lag = t => d.head != null && t != null ? Math.max(0, d.head - t) : null;
-    const behind = t => lag(t) != null ? `${int(lag(t))} block${lag(t) === 1 ? "" : "s"} behind the head` : "";
-    $("kProved").textContent = d.proved_through != null ? int(d.proved_through) : "–"; $("kProvedF").textContent = behind(d.proved_through);
-    $("kSettled").textContent = d.settled_through != null ? int(d.settled_through) : "–"; $("kSettledF").textContent = behind(d.settled_through);
+    PF = await r.json(); proofFeet();
   } catch (e) {}
 }
 UI.poll(paintProofs, 10000);
