@@ -1,4 +1,4 @@
-"""Public mode for node_dashboard.py (--public): Node, Proofs and EEZ only, read only, nothing about the machine or its network."""
+"""Public mode for node_dashboard.py (--public): read only, log lines redacted, nothing about the machine or its network."""
 import ipaddress
 import json
 import re
@@ -8,12 +8,10 @@ import time
 
 ROBOTS = b"User-agent: *\nDisallow: /\n"
 PAGES = {"/", "/index.html", "/proofs", "/proofs/", "/eez", "/eez/", "/overview", "/node", "/robots.txt"}
-API = {"/api", "/api/", "/api/proofs", "/api/proofs/sources", "/api/proofs/contracts", "/api/eez"}
+API = {"/api", "/api/", "/api/proofs", "/api/proofs/sources", "/api/proofs/contracts", "/api/eez", "/api/logs"}
+LOG_N = 500  # lines per /api/logs answer
 OPEN_RE = re.compile(r"^/(fonts/[a-z0-9-]{1,40}\.woff2|api/proofs/(range/\d{1,12}-\d{1,12}|block/\d{1,12})|proving(/proofs)?/?|blocks/?|settlement/?|proving/block/\d{1,12}/?)$")
-# private-only parts of the pages; each must match, the tests check it
-HTML = [(b'<html lang="en">', b'<html lang="en" data-public>'),
-        (b'<a class="btn" href="/#logs">Open logs</a>', b""),
-        (b'<div id="errList"></div>', b'<div id="errList" hidden></div>')]
+HTML = [(b'<html lang="en">', b'<html lang="en" data-public>')]
 PRIVATE = [
     r"\b(?:10|127)(?:\.\d{1,3}){3}\b", r"\b192\.168(?:\.\d{1,3}){2}\b", r"\b172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}\b",
     r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2}\b", r"\b169\.254(?:\.\d{1,3}){2}\b", r"\b0\.0\.0\.0\b",
@@ -57,12 +55,59 @@ def scrubber(names=None):
 
 DROP = {"pid", "pids", "listen", "dev", "mount", "host_name", "hostname", "node_container", "enode", "enr", "peers", "path", "file"}
 
+RED = "[redacted]"
+LINK_OK = ("sepolia.etherscan.io", "etherscan.io", "gnosisscan.io", "github.com")
+URL_RE = re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s\"'<>)\]]+", re.I)
+LOG_PATS = [
+    r"\[[0-9a-f:.%]*:[0-9a-f:.%]*\](?::\d+)?", r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b",
+    r"(?<![\w:])(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}(?![\w:])", r"(?<![\w:])(?:[0-9a-f]{1,4}:){0,6}:(?::?[0-9a-f]{1,4}){1,7}(?![\w:])",
+    r"/(?:ip4|ip6|dns|dns4|dns6|tcp|udp|quic|quic-v1|p2p)/\S+", r"\b(?:16Uiu2HA|12D3KooW)[0-9A-Za-z]{20,}", r"\bQm[1-9A-HJ-NP-Za-km-z]{44}\b",
+    r"enode://\S+", r"\benr:-?[A-Za-z0-9_-]{8,}", r"~/[^\s\"']*", r"(?<![\w.~-])\.{0,2}(?:/[\w.@%+=,-]+){2,}/?",
+    r"\b[\w.-]+\.(?:ts\.net|trycloudflare\.com|local|lan|internal)\b", r"\blocalhost(?::\d+)?\b",
+    r"\b[a-z0-9][\w.-]*\.[a-z]{2,}:\d{2,5}\b", r"\bpid[=: ]+\d+",
+]
 
-def snapshot(d):
-    """The /api answer without log lines, services or devices."""
+
+class Redactor:
+    """Log lines with addresses, paths, peers and names replaced; a line still private after that is dropped."""
+
+    def __init__(self, names=None, scrub=None):
+        names = local_names() if names is None else names
+        named = [r"(?<![A-Za-z0-9-])" + re.escape(n) + r"(?![A-Za-z0-9-])" for n in sorted(names, key=len, reverse=True)]
+        self.rx = re.compile("|".join("(?:%s)" % p for p in LOG_PATS + named), re.I)
+        self.check = re.compile("|".join("(?:%s)" % p for p in PRIVATE + named + [r"\b(?:\d{1,3}\.){3}\d{1,3}\b", r"/home/|/root/|/mnt/|enr:|::1\b"]), re.I)
+        self.dropped, self.lock = 0, threading.Lock()
+
+    def text(self, s):
+        if not isinstance(s, str):
+            return s
+        out, pos = [], 0
+        for m in URL_RE.finditer(s):
+            u = m.group(0)
+            host = re.split(r"[:/?#@]", u.split("://", 1)[1], 1)[0].lower()
+            ok = any(host == d or host.endswith("." + d) for d in LINK_OK) and not self.check.search(u)
+            out += [self.rx.sub(RED, s[pos:m.start()]), u if ok else RED]
+            pos = m.end()
+        return "".join(out) + self.rx.sub(RED, s[pos:])
+
+    def lines(self, items):
+        """Log items with msg and full redacted; items that still leak are left out and counted."""
+        out = []
+        for i in items:
+            j = {k: self.text(v) if k in ("msg", "full") else v for k, v in i.items()}
+            if any(isinstance(v, str) and self.check.search(v) for v in j.values()):
+                with self.lock:
+                    self.dropped += 1
+                continue
+            out.append(j)
+        return out
+
+
+def snapshot(d, red):
+    """The /api answer with redacted bad lines, without services or devices."""
     d = dict(d)
-    bad = d.pop("bad", None) or []
-    d.update(bad=[], bad_n=len(bad), sources=[], public=True)
+    bad = [x for x in (red.lines([{"t": b[0], "msg": b[1]}]) for b in d.pop("bad", None) or []) if x]
+    d.update(bad=[[x[0]["t"], x[0]["msg"]] for x in bad], bad_n=len(bad), public=True)
     st = dict(d.get("status") or {})
     st.update(containers={}, units={}, box=None)
     st["disk"] = {k: {a: b for a, b in v.items() if a not in ("dev", "mount")} for k, v in (st.get("disk") or {}).items()}
@@ -126,12 +171,12 @@ class Cache:
             self.d[key] = (time.monotonic(), val)
 
 
-def filter_body(path, body, ctype, scrub):
+def filter_body(path, body, ctype, scrub, red):
     """Public form of one 200 answer."""
     if ctype.startswith("application/json"):
         d = json.loads(body)
         if path in ("/api", "/api/") and isinstance(d, dict):
-            d = snapshot(d)
+            d = snapshot(d, red)
         return json.dumps(scrub(d)).encode()
     if ctype.startswith("text/html"):
         for a, b in HTML:

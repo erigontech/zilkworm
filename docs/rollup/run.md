@@ -84,12 +84,13 @@ The earlier runs stay in [eez_two_of_two.md](eez_two_of_two.md) and [settlement_
 
 ## Public instance
 
-A second dashboard with `--public` (config `public: true`) is the one to show outside the machine. Bind it to `127.0.0.1` on port 8600 and reach it only through an outbound tunnel.
+A second dashboard with `--public` (config `public: true`) is the one to show outside the machine. The private instance is unchanged. Bind it to `127.0.0.1` on port 8600 and reach it only through an outbound tunnel.
 
 | Public mode | Effect |
 |---|---|
-| Pages | Node, Proofs and EEZ; no Logs tab, `/api/logs`, `/metrics` or `/design` previews (404) |
-| Node page | Recent errors shows counts only, no log lines; no services, devices or mounts |
+| Pages | Node, Logs, Proofs and EEZ; no `/metrics` or `/design` previews (404) |
+| Logs | Every line, on the Logs tabs and in Recent errors, is redacted first: IP addresses with or without port, host:port pairs, URLs whose host is not sepolia.etherscan.io, etherscan.io, gnosisscan.io or github.com, file paths, libp2p peer ids, multiaddrs, enode and ENR records, process ids, `.ts.net`, tunnel and local names become `[redacted]`. A line still matching a private pattern is dropped and counted in the server's own log. The text filter runs on redacted lines; at most 500 lines per request |
+| Node page | No services, devices or mounts |
 | Answers | Strings are scrubbed of private and tailnet addresses, home and mount paths, enode and ENR records, `localhost` URLs and this machine's names; process ids and listen addresses are dropped. CPU, cores, memory and disk sizes stay |
 | Methods | GET and HEAD; anything else 405 |
 | Load | Per-client limit of 240 requests a minute (bursts of 120; `public_rate`, `public_burst`), keyed on `CF-Connecting-IP` when the peer is loopback; API answers shared for 3 s with `Cache-Control: public, max-age=3`; 4 MiB and 20 s caps; 32 requests at once |

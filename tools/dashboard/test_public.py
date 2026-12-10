@@ -13,6 +13,17 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 OP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 # planted in the fixtures; none may reach a public answer
 LEAK = "failed at /home/alice/run/x.json via 100.101.102.103:18961, 192.168.1.7, 10.1.2.3, enode://ab12@172.20.0.2:30303 and http://localhost:8545"
+# one log line per kind of private string; block and transaction facts must survive
+LOG_LINES = [
+    'Post "http://100.70.1.2:28572": context deadline exceeded',
+    "Dec 10 16:48:25.123 WARN Peer dropped peer_id: 16Uiu2HAmQ9xYz1234567890abcdefghijk, addr: /ip4/203.0.113.5/tcp/9000, service: libp2p",
+    "Dec 10 16:48:26.001 INFO Listening on [::1]:8545 and fe80::1, fd12:3456::9, 2001:db8::7 at node.lan:30303 pid=4242",
+    "Dec 10 16:48:27.000 ERROR open /root/run/secret.json: no such file, see ~/x/y and ./run/z",
+    "Dec 10 16:48:28.000 INFO enr:-IS4QHCYrYZbAKWCBRlAy5zzaDZXJBGkcnh4MHcBFZntXNFrdvJjX04jRzjzCBOonrkTfj499SZuOh8R33Ls8RRcy5wBgmlkgnY0 tunnel https://words-here.trycloudflare.com box at x.tail1234.ts.net",
+    "Dec 10 16:48:29.000 INFO settled 49,719,741-750 block 0xabc123def tx 0x2fffe94caaedfd864847bbd9db2fc07add10737b https://sepolia.etherscan.io/tx/0x1",
+    "Dec 10 16:48:30.000 ERROR x /home/ y",  # still private after redaction: dropped
+]
+TABS = ("node", "lighthouse", "txfeed", "proving")
 
 
 def private_patterns():
@@ -36,7 +47,7 @@ def fetch(base, path, method="GET", headers=None):
 def crawl(base):
     """Every page, asset and API answer the public pages reach: {path: (status, body)}."""
     out, todo = {}, ["/", "/proofs", "/eez", "/robots.txt", "/api", "/api/proofs", "/api/proofs?limit=16&window=24h",
-                     "/api/proofs/sources", "/api/proofs/contracts", "/api/eez"]
+                     "/api/proofs/sources", "/api/proofs/contracts", "/api/eez"] + ["/api/logs?src=%s&n=1000&level=all" % t for t in TABS]
     while todo:
         p = todo.pop(0)
         if p in out:
@@ -112,10 +123,13 @@ class Public(unittest.TestCase):
         cls.trk = t
         cls.log = os.path.join(cls.tmp.name, "node.log")
         open(cls.log, "w").close()
-        txf = os.path.join(cls.tmp.name, "txfeed.log")
-        open(txf, "w").close()
+        logs = {}
+        for tab in TABS[1:]:
+            logs[tab] = os.path.join(cls.tmp.name, tab + ".log")
+            with open(logs[tab], "w") as f:
+                f.write("".join(l + "\n" for l in LOG_LINES))
         cls.port = free_port()
-        cfg = dict(network="gnosis", bind="127.0.0.1", port=cls.port, node_log=cls.log, node_container="node-ct", logs={"txfeed": txf},
+        cfg = dict(network="gnosis", bind="127.0.0.1", port=cls.port, node_log=cls.log, node_container="node-ct", logs=logs,
                    containers=["node-ct"], units=["node.service"], allowed_hosts={"127.0.0.1"}, disks={"Node": cls.tmp.name}, build_tag_file=None,
                    views=[os.path.join(HERE, "proving_view.py"), os.path.join(HERE, "eez_view.py")],
                    view_opts={"tracker": "http://127.0.0.1:%d" % t.server_address[1]}, public=True, public_rate=6000, public_burst=400)
@@ -123,7 +137,7 @@ class Public(unittest.TestCase):
         threading.Thread(target=nd.web, args=(cfg, feed, status, .1), daemon=True).start()
         wait(cls.port)
         with open(cls.log, "a") as f:
-            f.write('{"newPayload":"INVALID"} ' + LEAK + "\n")
+            f.write('{"newPayload":"INVALID"} ' + LEAK + "\n" + "".join(l + "\n" for l in LOG_LINES))
         time.sleep(.5)
         cls.base = "http://127.0.0.1:%d" % cls.port
         cls.pages = crawl(cls.base)
@@ -143,23 +157,28 @@ class Public(unittest.TestCase):
         for p in ("/api/proofs", "/api/proofs/block/101", "/api/eez"):
             self.assertIn("\\u2026", self.pages[p][1].decode(), p)
 
-    def test_no_logs_raw_lines_services_or_devices(self):
+    def test_logs_redacted_and_no_services_or_devices(self):
         d = json.loads(self.pages["/api"][1])
-        self.assertEqual((d["bad"], d["bad_n"], d["sources"], d["public"]), ([], 1, [], True))
+        self.assertEqual((d["bad_n"], [s["id"] for s in d["sources"]], d["public"]), (1, list(TABS), True))
+        self.assertIn("[redacted]", d["bad"][0][1])
         self.assertNotIn("node_container", d)
         self.assertEqual((d["status"]["containers"], d["status"]["units"]), ({}, {}))
         self.assertTrue(all("dev" not in v and "mount" not in v for v in d["status"]["disk"].values()))
         for p in ("/", "/proofs", "/eez"):
-            page = self.pages[p][1].decode()
-            self.assertIn('<html lang="en" data-public>', page, p)
-            self.assertNotIn('href="/#logs"', page, p)
-        self.assertIn('<div id="errList" hidden></div>', self.pages["/"][1].decode())
-        with open(os.path.join(HERE, "index.html"), "rb") as f:
-            src = f.read()
-        for a, _ in pm.HTML:
-            self.assertIn(a, src)
-        self.assertIn('PAGES.filter(p => !(PUB && p[0] === "logs"))', self.pages["/ui.js"][1].decode())
-        for p in ("/api/logs", "/api/logs?src=node", "/metrics", "/design", "/design/a/proofs", "/logs", "/no-such"):
+            self.assertIn('<html lang="en" data-public>', self.pages[p][1].decode(), p)
+        self.assertIn('["logs", "/#logs", "Logs"]', self.pages["/ui.js"][1].decode())
+        for t in TABS[1:]:
+            got = json.loads(self.pages["/api/logs?src=%s&n=1000&level=all" % t][1])
+            text = " ".join(i["msg"] for i in got)
+            self.assertEqual(len(got), len(LOG_LINES) - 1, t)  # the line still private after redaction is dropped
+            for keep in ("49,719,741-750", "0xabc123def", "0x2fffe94caaedfd864847bbd9db2fc07add10737b", "https://sepolia.etherscan.io/tx/0x1",
+                         "context deadline exceeded", "Peer dropped"):
+                self.assertIn(keep, text, t)
+            self.assertTrue(any(i["t"].endswith(":48:25") for i in got), t)  # times stay
+            self.assertGreaterEqual(text.count("[redacted]"), 12, t)
+        self.assertEqual(json.loads(fetch(self.base, "/api/logs?src=txfeed&level=all&q=100.70")[2]), [])  # the filter sees redacted text only
+        self.assertEqual(len(json.loads(fetch(self.base, "/api/logs?src=txfeed&level=all&q=redacted")[2])), 5)
+        for p in ("/metrics", "/design", "/design/a/proofs", "/logs", "/no-such"):
             self.assertEqual(fetch(self.base, p)[0], 404, p)
 
     def test_read_only_and_headers(self):
@@ -213,7 +232,7 @@ class Live(unittest.TestCase):
             print("%s %d %d B %s" % (p, code, len(body), "LEAK " + hit.group(0) if hit else "clean"), file=sys.stderr)
             self.assertEqual(code, 200, p)
             self.assertIsNone(hit, p)
-        for p in ("/api/logs", "/metrics", "/design"):
+        for p in ("/metrics", "/design"):
             self.assertEqual(fetch(base, p)[0], 404, p)
         self.assertEqual(fetch(base, "/api", "POST")[0], 405)
 

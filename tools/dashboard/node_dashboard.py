@@ -950,7 +950,7 @@ def web(cfg, feed, status, every):
 
     pub = bool(cfg.get("public"))
     if pub:
-        scrub, shared = public_mode.scrubber(), public_mode.Cache()
+        scrub, shared, red = public_mode.scrubber(), public_mode.Cache(), public_mode.Redactor()
         limiter = public_mode.Limiter(cfg.get("public_rate") or 240, cfg.get("public_burst") or 120)
         gate = threading.BoundedSemaphore(32)
 
@@ -997,9 +997,17 @@ def web(cfg, feed, status, every):
         got = shared.get(key) if api else None
         if got:
             return got
-        got = answer(u.path, qs)
+        if u.path == "/api/logs":  # filter after redaction, so the filter cannot probe hidden text
+            before = red.dropped
+            items = red.lines(log_tail(cfg, qs.get("src", "node"), intarg(qs.get("n"), 300, 10, public_mode.LOG_N), qs.get("level", "info"), ""))
+            ql = qs.get("q", "")[:200].lower()
+            got = (200, json.dumps([i for i in items if not ql or ql in (i.get("msg") or "").lower()]).encode(), "application/json", "no-store")
+            if red.dropped > before:
+                print("public: %d log lines dropped after redaction, %d in all" % (red.dropped - before, red.dropped), file=sys.stderr, flush=True)
+        else:
+            got = answer(u.path, qs)
         if got[0] == 200:
-            body = public_mode.filter_body(u.path, got[1], got[2], scrub)
+            body = public_mode.filter_body(u.path, got[1], got[2], scrub, red)
             if len(body) > PUBLIC_MAX:
                 return 503, None, None, None
             got = (200, body, got[2], "public, max-age=3" if api else got[3])
