@@ -1230,7 +1230,7 @@ class Indexer:
                 continue
             if notes:
                 detail += "; " + "; ".join(notes)
-            vs, vd = verify_proof("block", p["is_mock"], p["backend"], p["public_values"], p["proof_path"],
+            vs, vd = verify_proof("block", p["is_mock"], self.engine(p), p["public_values"], p["proof_path"],
                                   None if p["prover_verified"] is None else bool(p["prover_verified"]))
             if vs == "prover_verify_failed":
                 self.incident(db, f"prover_verify_failed:{pr}:{n}:{p['claimed_hash']}", "prover_verify_failed", pr, n, n,
@@ -1267,7 +1267,7 @@ class Indexer:
                 detail = fails[0] if fails else f"public values pruned before indexing; the settled terminal hash matches {self.ref}"
             if fails and head - t < 8:
                 continue
-            vs, vd = verify_proof("final", a["is_mock"], a["backend"], a["public_values"], a["proof_path"])
+            vs, vd = verify_proof("final", a["is_mock"], self.engine(a), a["public_values"], a["proof_path"])
             if fails:
                 vs = "failed"
                 self.incident(db, f"final_mismatch:{pr}:{f}-{t}", "publics_mismatch", pr, f, t, detail, now)
@@ -1288,9 +1288,13 @@ class Indexer:
                               s["anchor_number"] + 1, s["terminal_number"],
                               f"settled terminal hash or state root differs from {self.ref}", now)
 
-    @staticmethod
-    def unchecked(p):
-        return verify_proof("block", p["is_mock"], p["backend"], p["public_values"], p["proof_path"],
+    def engine(self, r):
+        """The proof system of a row; the loop logs one backend for both legs."""
+        roles = (getattr(self, "cfg", None) or {}).get("block_roles") or ranges.mb.ROLES
+        return ranges.ids_of(roles, None).get(r["prover_id"], r["backend"])
+
+    def unchecked(self, p):
+        return verify_proof("block", p["is_mock"], self.engine(p), p["public_values"], p["proof_path"],
                             None if p["prover_verified"] is None else bool(p["prover_verified"]))
 
     def verify_onchain(self, db, now, every_s=30):

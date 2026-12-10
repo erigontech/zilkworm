@@ -629,6 +629,22 @@ class VerificationStatus(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT publics_check FROM aggregate").fetchone()[0], "pending")
         self.assertEqual(self.db.execute("SELECT count(*) FROM proof WHERE publics_check='pending'").fetchone()[0], 10)
 
+    def test_each_leg_names_its_own_prover(self):
+        db, ix = mkdb(), Fake()
+        ix.sources = []
+        for n in (10, 20):
+            block(db, n, H("%x" % n), H("0"))
+        for pr in ("zilkworm-zisk", "zilkworm-airbender"):
+            db.execute("""INSERT INTO aggregate(prover_id,range_from,range_to,backend,is_mock,status,publics_check)
+                VALUES(?,11,20,'zisk',0,'done','pending')""", (pr,))
+        ix.check(db, NOW)
+        got = dict(db.execute("SELECT prover_id, verification_detail FROM aggregate").fetchall())
+        self.assertTrue(got["zilkworm-zisk"].startswith("real proof (zisk);"), got)
+        self.assertTrue(got["zilkworm-airbender"].startswith("real proof (airbender);"), got)
+        p = {"prover_id": "zilkworm-airbender-block", "backend": "zisk", "is_mock": 0, "public_values": None, "proof_path": None, "prover_verified": None}
+        self.assertIn("(airbender)", ix.unchecked(p)[1])
+        self.assertIn("(zisk)", ix.unchecked(dict(p, prover_id="unknown"))[1])
+
     def test_default_status_says_why(self):
         st, d = indexer.verify_proof("block", 0, "zisk", None, None)
         self.assertEqual(st, "unverified")
