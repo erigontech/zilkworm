@@ -319,6 +319,17 @@ class Incidents(unittest.TestCase):
         self.assertEqual((i["failures"], i["jumps"], i["behind"], i["older_open"]), (1, 1, 1, 1))
         self.assertEqual([x["class"] for x in i["items"]], ["restart", "prover"])
 
+    def test_open_ranges_counts_each_failed_range_once(self):
+        db = today()
+        ins = "INSERT INTO incident(key,type,prover_id,block_from,block_to,status,opened_at,detail) VALUES(?,?,?,?,?,?,?,?)"
+        for k, typ, pr, f, t, st in (("a", "range_failed", Z, 111, 120, "open"), ("b", "range_failed", AB, 111, 120, "open"),
+                                     ("c", "publics_mismatch", Z, 105, 105, "open"), ("d", "publics_mismatch", Z, 106, None, "open"),
+                                     ("e", "settle_halted", None, None, None, "open"), ("f", "settle_halted", None, None, None, "open"),
+                                     ("g", "range_failed", Z, 91, 100, "resolved"), ("h", "missed_blocks", Z, 1, 1, "open")):
+            db.execute(ins, (k, typ, pr, f, t, st, NOW - 100, "x"))
+        i = ranges.incidents(db, NOW)
+        self.assertEqual((i["open_ranges"], i["failures"]), (5, 7))
+
     def test_failure_classes(self):
         c = ranges.failure_class
         self.assertEqual([c("range_failed", "block failed, attempt 1: server range failed: blocks 1..5 failed: guest executor exit_nonzero"),

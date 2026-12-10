@@ -471,5 +471,8 @@ def incidents(db, now=None, horizon=86400, limit=30):
     behind = db.execute("SELECT count(*) FROM incident WHERE type='loop_behind' AND opened_at>=?", (now - horizon,)).fetchone()[0]
     older = db.execute("SELECT count(*) FROM incident WHERE status='open' AND opened_at<?", (now - horizon,)).fetchone()[0]
     items.sort(key=lambda i: i["at"] or 0, reverse=True)
-    return {"items": items[:limit], "failures": sum(1 for i in items if i["kind"] == "failure"),
+    rows = db.execute(f"""SELECT id, block_from, coalesce(block_to, block_from) FROM incident WHERE type IN ({qm}) AND status='open'
+                      AND opened_at>=?""", (*FAILURES, now - horizon)).fetchall()
+    spans = {(r[1], r[2]) if r[1] is not None else ("id", r[0]) for r in rows}
+    return {"items": items[:limit], "open_ranges": len(spans), "failures": sum(1 for i in items if i["kind"] == "failure"),
             "jumps": sum(1 for i in items if i["kind"] == "jump"), "behind": behind, "older_open": older, "horizon_s": horizon}
