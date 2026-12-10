@@ -1546,6 +1546,81 @@ json.dump({"publicValues": "0x", "isAggregate": True}, open(os.path.join(d, "cal
         self.assertEqual(leg.get(5, 6)["state"], "done")
 
 
+class ResumeTest(ZiskBase):
+    """--test-resume: a restart keeps the recorded contract when it fits and is within the lag."""
+    RV = "0x" + "11" * 20
+    tloop, head = TestModeTest.tloop, TestModeTest.head
+
+    def resume_loop(self, *extra, tip=70, terminal=60):
+        loop = self.tloop("--test-resume", *extra)
+        (loop.live / "deployment.json").write_text(json.dumps({
+            "chainId": 31337, "chain": "gnosis", "sourceChainId": 100, "backend": "mock", "rangeVerifier": self.RV,
+            "verifier": "0x" + "55" * 20, "verifierKind": "mock", "anchor": {"number": 50}}))
+        (loop.live / "status.json").write_text(json.dumps({"mode": "test", "provenHead": 64, "rangeVerifier": self.RV}))
+        loop.restart_skip()
+        loop.onchain = {"poster": "0x" + "00" * 19 + "aa", "terminal": terminal, "hash": "0x%064x" % terminal,
+                        "root": "0x" + "66" * 32, "keys": ("0x" + "01" * 32,) * 3}
+        loop.read_anvil_contract = lambda c: dict(loop.onchain)
+        for n in (terminal, terminal + 1):
+            (self.dir / str(n)).mkdir(exist_ok=True)
+            (self.dir / str(n) / "block.json").write_text(json.dumps({"number": hex(n), "hash": "0x%064x" % n}))
+        self.head(loop, tip)
+        return loop
+
+    def test_resume_keeps_the_contract_within_the_lag(self):
+        loop = self.resume_loop()
+        loop.ensure_deployment()
+        loop.record_skip()
+        self.assertEqual((loop.rv, loop.terminal, loop.terminal_hash, loop.deployed), (self.RV, 60, "0x%064x" % 60, []))
+        ev = [e for e in loop.emitted if e["status"] == "resumed"]
+        self.assertEqual(len(ev), 1)
+        self.assertEqual((ev[0]["contract"], ev[0]["terminal"], ev[0]["blocksLost"], ev[0]["reproved"]), (self.RV, 60, 0, 4))
+        self.assertEqual([e for e in loop.emitted if e["status"] == "skipped"], [])
+        self.assertTrue((loop.live / "deployment.json").exists())
+
+    def refused_resume(self, loop, why):
+        loop.ensure_deployment()
+        self.assertEqual(len(loop.deployed), 1)
+        self.assertNotEqual(loop.rv, self.RV)
+        warn = [e for e in loop.emitted if e["status"] == "warning" and "not resuming" in e.get("message", "")]
+        self.assertEqual(len(warn), 1)
+        self.assertIn(why, warn[0]["message"])
+        self.assertEqual(json.loads((loop.live / "deployment.json").read_text())["rangeVerifier"], loop.rv)
+        self.assertTrue(list((loop.live / "old").glob("deployment.*.json")))
+
+    def test_resume_redeploys_beyond_the_lag(self):
+        self.refused_resume(self.resume_loop(tip=91), "over --test-max-lag 30")
+
+    def test_resume_redeploys_when_keys_differ(self):
+        loop = self.resume_loop()
+        loop.onchain["keys"] = ("0x" + "02" * 32,) * 3
+        self.refused_resume(loop, "legs or keys differ")
+
+    def test_resume_redeploys_on_a_fresh_anvil(self):
+        loop = self.resume_loop()
+        cast = loop.cast
+        loop.cast = lambda *a, **k: "0x" if a[0] == "code" else cast(*a, **k)
+        self.refused_resume(loop, "no code at")
+
+    def test_resume_redeploys_after_a_reorg_of_the_terminal(self):
+        loop = self.resume_loop()
+        loop.onchain["hash"] = "0x" + "ee" * 32
+        self.refused_resume(loop, "the source has")
+
+    def test_resume_waits_for_the_head(self):
+        loop = self.resume_loop()
+        loop.tip = None
+        with self.assertRaises(z6m_live.ResumeWait):
+            loop.ensure_deployment()
+        self.head(loop, 70)
+        loop.ensure_deployment()
+        self.assertEqual(loop.rv, self.RV)
+
+    def test_resume_is_off_by_default_and_in_strict_mode(self):
+        self.assertFalse(self.tloop().resume)
+        self.assertFalse(self.loop(self.argv("--test-resume", backend="mock")).resume)
+
+
 class RetentionTests(unittest.TestCase):
     def test_broadcast_and_remote_work_are_pruned(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1936,3 +2011,52 @@ class PublicTestModeTest(TwoOfTwoTest):
         loop.write_status()
         s = json.loads((loop.live / "status.json").read_text())
         self.assertEqual((s["settleChain"], s["settleChainId"], s["publicSettle"]["maxFeeWei"]), ("local", 31337, 5 * 10 ** 9))
+
+
+class PublicResumeTest(ZiskBase):
+    """--test-resume on a public chain: the recorded Multi is kept, no deploy is queued."""
+    C = "0x" + "77" * 20
+    REUSE, LEGS, pub_argv = PublicTestModeTest.REUSE, TwoOfTwoTest.LEGS, PublicTestModeTest.pub_argv
+
+    def resume_pub(self, pending=0):
+        loop = self.loop(self.pub_argv("--test-resume"))
+        loop.ab.stop()
+        self.addCleanup(loop.ab_events.close)
+        loop.load_keys()
+        loop.pub.emit = loop.emit
+        loop.pub.check = lambda: {"airbenderRootC": "0x" + "ee" * 32}
+        loop.pub.address = lambda: "0x" + "aa" * 20
+        loop.pub.start = lambda: None
+        loop.pub.ab_root, loop.pub.wallet = "0x" + "ee" * 32, "0x" + "aa" * 20
+        loop.check_airbender_server = lambda: None
+        loop.pub.keys.update(programVK=loop.program_vk, rootC=loop.root_c, recurserVK=loop.recurser_vk)
+        (loop.live / "deployment.json").write_text(json.dumps({
+            "chainId": loop.pub.chain_id, "settleChain": loop.pub.name, "rangeVerifier": self.C, "threshold": 2,
+            "legs": ["zisk", "airbender"], "reused": loop.pub.reuse, "poster": loop.pub.wallet, "sourceChainId": 100,
+            "airbender": {"programVK": AB_VK, "rootC": "0x" + "ee" * 32}, "anchor": {"number": 50}, "deployTx": "0x" + "dd" * 32}))
+        loop.read_public_contract = lambda c: {"code": True, "legs": loop.pub.legs(), "threshold": 2, "legCount": 2,
+                                               "poster": loop.pub.wallet, "chainId": 100, "terminal": 60, "hash": "0x%064x" % 60,
+                                               "root": "0x" + "66" * 32, "pendingTxs": pending}
+        loop.dump.hashes.update({60: "0x%064x" % 60, 61: "0x%064x" % 61})
+        (self.dir / "dump" / "61.mfbd").write_bytes(b"MFBD")
+        loop.tip = 70
+        return loop
+
+    def test_public_resume_keeps_the_multi_and_queues_no_deploy(self):
+        loop = self.resume_pub()
+        loop.ensure_deployment()
+        self.assertEqual(list(loop.pub.q), [])
+        self.assertEqual((loop.pub.contract, loop.pub.epoch, loop.terminal, loop.terminal_root), (self.C, loop.epoch, 60, "0x" + "66" * 32))
+        self.assertEqual(loop.pub.snapshot()["contract"], self.C)
+        ev = [e for e in loop.emitted if e["status"] == "resumed"][0]
+        self.assertEqual((ev["contract"], ev["terminal"], ev["blocksLost"]), (self.C, 60, 0))
+
+    def test_public_resume_waits_for_a_pending_tx_then_gives_up(self):
+        loop = self.resume_pub(pending=1)
+        for _ in range(z6m_live.RESUME_TRIES - 1):
+            with self.assertRaisesRegex(RuntimeError, "still pending"):
+                loop.ensure_deployment()
+        loop.tip = 12
+        loop.head_history.append((10, "0x%064x" % 10, "0x" + "bb" * 32))
+        loop.ensure_deployment()
+        self.assertEqual([(x["kind"], x["anchor"]["number"]) for x in loop.pub.q], [("deploy", 10)])

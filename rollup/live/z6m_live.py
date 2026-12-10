@@ -65,6 +65,7 @@ TWO_LEGS = "zisk,airbender"
 MULTI_SIG = "constructor(uint64,(address,bytes32,bytes32,bytes32)[],uint256,address,uint64,bytes32,bytes32)"
 BREAKER_REVERTS, BREAKER_BUMPS = 2, 3
 ADDRESS = re.compile(r"^0x[0-9a-fA-F]{40}$")
+RESUME_TRIES = 5
 REORG = re.compile(r"reorg_detected: block (\d+)(?: was replaced \((\S+) -> (\S+)\)| is now (0x[0-9a-fA-F]{64}))")
 
 
@@ -100,6 +101,14 @@ def atomic_write(path, text):
 
 class Fatal(Exception):
     pass
+
+
+class ResumeRefused(Exception):
+    """The recorded contract does not fit this run: deploy a fresh one."""
+
+
+class ResumeWait(RuntimeError):
+    """Not yet known whether the recorded contract fits: try again."""
 
 
 class Job:
@@ -256,6 +265,9 @@ class Loop:
         self.settle = None
         self.test = a.mode == "test"
         self.jumps = 0
+        self.resume = self.test and a.test_resume
+        self.resume_tries = 0
+        self.resumed = None
         self.need_anchor = False
         self.jump_info = None
         self.anchor_base = None  # the unaligned anchor point, kept while an aligned anchor is awaited
@@ -795,8 +807,185 @@ class Loop:
             s.name, s.chain_id, self.rv, self.poster), chain=s.name, chainId=s.chain_id, contract=self.rv)
 
     def ensure_deployment(self):
-        self.ensure_contracts()
+        if not (self.resume and self.try_resume()):
+            self.ensure_contracts()
         self.load_breaker()
+
+    # ---- test mode: resume the recorded contract after a restart ----
+    def try_resume(self):
+        """True after keeping the recorded contract; False after giving up on it (deploy as usual)."""
+        try:
+            got = self.resume_check()
+        except (Fatal, ResumeWait):
+            raise
+        except ResumeRefused as ex:
+            why = str(ex)
+        except Exception as ex:
+            self.resume_tries += 1
+            if self.resume_tries < RESUME_TRIES:
+                raise RuntimeError("resume: %s" % ex)
+            why = "%s (%d tries)" % (ex, self.resume_tries)
+        else:
+            self.resume = False
+            self.apply_resume(got)
+            return True
+        self.resume = False
+        self.loop_event("warning", message="test mode: not resuming the recorded contract: %s; deploying a fresh one" % why)
+        self.retire_deployment()
+        return False
+
+    def resume_check(self):
+        a, dep = self.a, self.live / "deployment.json"
+        try:
+            d = json.loads(dep.read_text())
+        except OSError:
+            raise ResumeRefused("no deployment.json")
+        except ValueError as ex:
+            raise ResumeRefused("deployment.json unreadable: %s" % ex)
+        if not isinstance(d, dict):
+            raise ResumeRefused("deployment.json is not an object")
+        if self.tip is None:
+            raise ResumeWait("waiting for the head (resume)")
+        c, term, h, root = self.resume_public(d) if self.pub else self.resume_anvil(d)
+        if self.tip - term > a.test_max_lag:
+            raise ResumeRefused("terminal %d is %d blocks behind the tip %d, over --test-max-lag %d" % (
+                term, self.tip - term, self.tip, a.test_max_lag))
+        canon = self.canonical_hash(term)
+        if canon is None:
+            if term > self.tip:
+                raise ResumeWait("waiting for the head to reach the terminal %d" % term)
+            raise ResumeRefused("block %d is not in the witness source" % term)
+        if canon.lower() != h.lower():
+            raise ResumeRefused("contract terminal %d has hash %s, the source has %s" % (term, h, canon))
+        if term < self.tip and not self.witness_kept(term + 1):
+            raise ResumeRefused("the witness of block %d is no longer available" % (term + 1))
+        return {"record": d, "contract": c, "terminal": term, "hash": h.lower(), "root": root}
+
+    def witness_kept(self, n):
+        if self.dump is not None and self.a.witness_source == "dump":
+            return bool(self.dump.hashes.get(n)) and os.path.isfile(os.path.join(self.a.dump_dir, "%d.mfbd" % n))
+        if self.a.witness_source == "dir":
+            return self.dir_block(n) is not None
+        return True
+
+    def resume_public(self, d):
+        a, pub = self.a, self.pub
+        self.public_checked()
+        want = {"chainId": pub.chain_id, "settleChain": pub.name, "threshold": 2, "legs": ["zisk", "airbender"],
+                "reused": pub.reuse, "poster": pub.wallet, "sourceChainId": a.chain_id}
+        bad = [k for k, v in want.items() if d.get(k) != v]
+        ab = d.get("airbender") if isinstance(d.get("airbender"), dict) else {}
+        if str(ab.get("programVK") or "").lower() != a.airbender_program_vk.lower():
+            bad.append("airbender.programVK")
+        if str(ab.get("rootC") or "").lower() != pub.ab_root:
+            bad.append("airbender.rootC")
+        c = str(d.get("rangeVerifier") or "").lower()
+        if not ADDRESS.match(c):
+            bad.append("rangeVerifier")
+        if bad:
+            raise ResumeRefused("deployment.json %s differ from this run" % ", ".join(bad))
+        on = self.read_public_contract(c)
+        if not on["code"]:
+            raise ResumeRefused("no code at %s on %s" % (c, pub.name))
+        if on["legs"] != pub.legs() or (on["threshold"], on["legCount"]) != (2, 2):
+            raise ResumeRefused("contract %s legs, keys or threshold differ from this run's" % c)
+        if on["poster"] != pub.wallet or on["chainId"] != a.chain_id:
+            raise ResumeRefused("contract %s poster or source chain differs from this run's" % c)
+        if on["pendingTxs"] > 0:
+            raise RuntimeError("%d transaction(s) of the poster still pending" % on["pendingTxs"])
+        try:
+            self.check_airbender_server()
+        except Fatal:
+            raise
+        except RuntimeError as ex:
+            raise ResumeWait(str(ex))
+        return c, on["terminal"], on["hash"], on["root"]
+
+    def read_public_contract(self, c):
+        pub = self.pub
+        if pub.rpc("eth_getCode", c, "latest") in ("0x", "", None):
+            return {"code": False}
+        legs = []
+        for i in (0, 1):
+            raw = pub.call(c, "leg(uint256)", i.to_bytes(32, "big"))[2:]
+            if len(raw) < 64 * 4:
+                raise RuntimeError("leg %d of %s unreadable" % (i, c))
+            legs.append(tuple("0x" + raw[64 * j + (24 if j == 0 else 0): 64 * (j + 1)].lower() for j in range(4)))
+        n, h = pub.terminal(c)
+        nonce = lambda tag: int(pub.rpc("eth_getTransactionCount", pub.wallet, tag), 16)  # noqa: E731
+        return {"code": True, "legs": legs, "threshold": int(pub.word(c, "threshold()"), 16),
+                "legCount": int(pub.word(c, "legCount()"), 16), "poster": pub.addr(c, "poster()"),
+                "chainId": int(pub.word(c, "chainId()"), 16), "terminal": n, "hash": h,
+                "root": pub.word(c, "terminalStateRoot()"), "pendingTxs": nonce("pending") - nonce("latest")}
+
+    def resume_anvil(self, d):
+        a = self.a
+        self.anvil_guard()
+        self.poster = json.loads(self.cast("rpc", "--rpc-url", a.anvil_rpc, "eth_accounts"))[0].lower()
+        kind = str(d.get("verifierKind") or "")
+        bad = [k for k, v in (("chainId", LOCAL_CHAIN_ID), ("chain", a.chain), ("sourceChainId", a.chain_id),
+                              ("backend", a.backend)) if d.get(k) != v]
+        if kind.startswith("2of2:") != self.two:
+            bad.append("verifierKind")
+        ab = d.get("airbender") if isinstance(d.get("airbender"), dict) else {}
+        if self.two and str(ab.get("programVK") or "").lower() != a.airbender_program_vk.lower():
+            bad.append("airbender.programVK")
+        c = str(d.get("rangeVerifier") or "").lower()
+        if not ADDRESS.match(c):
+            bad.append("rangeVerifier")
+        if bad:
+            raise ResumeRefused("deployment.json %s differ from this run" % ", ".join(bad))
+        if self.cast("code", c, "--rpc-url", a.anvil_rpc) in ("", "0x"):
+            raise ResumeRefused("no code at %s on the anvil" % c)
+        on = self.read_anvil_contract(c)
+        keys = (self.program_vk.lower(), self.root_c.lower(), self.recurser_vk.lower())
+        if self.two:
+            want = [(str(d.get("verifier") or "").lower(),) + keys,
+                    (str(ab.get("adapter") or "").lower(), a.airbender_program_vk.lower(), str(ab.get("rootC") or "").lower(),
+                     "0x" + "00" * 32)]
+            ok = on.get("legs") == want
+        else:
+            ok = on.get("keys") == keys
+        if not ok:
+            raise ResumeRefused("contract %s legs or keys differ from this run's" % c)
+        if on["poster"] != self.poster:
+            raise ResumeRefused("contract %s poster %s is not %s" % (c, on["poster"], self.poster))
+        return c, on["terminal"], on["hash"], on.get("root")
+
+    def read_anvil_contract(self, c):
+        call = lambda sig, *args: self.cast("call", c, sig, *args, "--rpc-url", self.a.anvil_rpc)  # noqa: E731
+        out = {"poster": call("poster()(address)").lower(), "terminal": int(call("terminalNumber()(uint64)").split()[0]),
+               "hash": call("terminalHash()(bytes32)").lower(), "root": call("terminalStateRoot()(bytes32)").lower()}
+        if self.two:
+            out["legs"] = [tuple(x.strip().lower() for x in call("leg(uint256)((address,bytes32,bytes32,bytes32))", str(i))
+                                 .strip().strip("()").split(",")) for i in (0, 1)]
+        else:
+            out["keys"] = tuple(call(sig).lower() for sig in ("programVK()(bytes32)", "rootC()(bytes32)", "recurserVK()(bytes32)"))
+        return out
+
+    def apply_resume(self, got):
+        d, c, term = got["record"], got["contract"], got["terminal"]
+        prev = (self.jump_info or {}).get("provenHead")
+        self.jump_info = None
+        self.terminal, self.terminal_hash, self.terminal_root = term, got["hash"], got["root"]
+        if self.pub:
+            pub = self.pub
+            self.epoch += 1
+            with pub.cv:
+                pub.epoch, pub.contract, pub.anchor = self.epoch, c, d.get("anchor")
+                pub.deploy_tx, pub.deploy_reason = d.get("deployTx"), "resume"
+                pub.expect[c] = (term, got["hash"])
+            self.rv, self.verifier, self.verifier_kind = None, pub.reuse["ziskAdapter"], "2of2"
+        else:
+            self.rv, self.verifier, self.verifier_kind = c, d.get("verifier"), d.get("verifierKind")
+            ab = d.get("airbender")
+            if self.two and isinstance(ab, dict) and all(ab.get(k) for k in ("setupData", "registry", "wrapVerifier", "adapter")):
+                self.ab_stack = {k: ab.get(k) for k in ("setupData", "registry", "wrapVerifier", "adapter", "rootC", "proofSystem")}
+        self.resumed = c
+        self.loop_event("resumed", message="test mode: resumed contract %s at terminal %d, proving from %d" % (c, term, term + 1),
+                        contract=c, terminal=term, terminalHash=got["hash"], blocksLost=0, lagBlocks=self.tip - term,
+                        reproved=max(0, prev - term) if prev is not None else None, chain=self.a.settle_chain,
+                        chainId=self.settle_chain_id())
 
     def pick_anchor(self):
         want = (self.tip or 0) - self.a.settle_depth
@@ -813,8 +1002,8 @@ class Loop:
             raise RuntimeError("waiting for a block divisible by %d to anchor (past %d)" % (al, self.anchor_base))
         return up[0]
 
-    def ensure_public(self):
-        """Test mode on a public chain: the anchor is local; the worker deploys the Multi over the reused legs."""
+    def public_checked(self):
+        """Reads the reused legs once and starts the posting worker."""
         pub = self.pub
         if not pub.checked:
             pub.keys.update(programVK=self.program_vk, rootC=self.root_c, recurserVK=self.recurser_vk)
@@ -830,6 +1019,11 @@ class Loop:
                 pub.name, pub.chain_id, info["airbenderRootC"]), chain=pub.name, chainId=pub.chain_id)
             if pub.thread is None:
                 pub.start()
+
+    def ensure_public(self):
+        """Test mode on a public chain: the anchor is local; the worker deploys the Multi over the reused legs."""
+        pub = self.pub
+        self.public_checked()
         self.check_airbender_server()
         anchor, ahash, aroot = self.pick_anchor()
         reason = (self.jump_info or {}).get("reason") or "start"
@@ -2207,7 +2401,8 @@ class Loop:
             self.a.witness_source, self.a.backend), elfSha256=self.elf_sha)
         if self.test:
             self.restart_skip()
-            self.retire_deployment()
+            if not self.resume:
+                self.retire_deployment()
         threading.Thread(target=self.head_poller, daemon=True).start()
         threading.Thread(target=self.heartbeat, daemon=True).start()
         deployed, retry_s = False, 3
@@ -2232,7 +2427,8 @@ class Loop:
         self.proven_head = self.terminal
         self.anchored_at = time.time()
         self.loop_event("started", message="%s at terminal %d on %s" % (
-            "test mode (gaps allowed): anchored" if self.test else "resumed", self.terminal, self.rv))
+            "test mode (gaps allowed): %s" % ("resumed" if self.resumed else "anchored") if self.test else "resumed",
+            self.terminal, self.rv or self.resumed))
         if self.test:
             self.record_skip()
         while not self.stop:
@@ -2484,6 +2680,8 @@ def parse_args(argv):
                    help="test: start at the head, skip failures and jump to the head past --test-max-lag; on a --settle-chain "
                         "a GnosisRangeVerifierMulti is deployed per anchor")
     p.add_argument("--test-max-lag", type=int, default=30, help="test mode: proven lag in blocks that triggers a jump")
+    p.add_argument("--test-resume", action="store_true",
+                   help="test mode: on start keep the recorded contract when it fits this run and its terminal is within --test-max-lag")
     p.add_argument("--test-retry-reorg", type=int, default=0,
                    help="test mode, --range-job: rerun a range that failed with reorg_detected up to N times before a jump")
     p.add_argument("--legs", choices=("zisk", TWO_LEGS), default="zisk",
