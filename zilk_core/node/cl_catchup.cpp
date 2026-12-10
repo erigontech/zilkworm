@@ -47,7 +47,13 @@ constexpr std::chrono::milliseconds kParkLand{1000};
 }  // namespace
 
 ClCatchup::ClCatchup(BeaconSource& cl, EngineApi& engine, HostDb& db, Options o)
-    : cl_{cl}, engine_{engine}, db_{db}, o_{std::move(o)}, limiter_{o_.report_every, o_.now} {
+    : cl_{cl},
+      engine_{engine},
+      db_{db},
+      o_{std::move(o)},
+      limiter_{o_.report_every, o_.now},
+      idle_limiter_{o_.report_every > std::chrono::milliseconds{10000} ? o_.report_every : std::chrono::milliseconds{10000},
+                    o_.now} {
     if (!o_.out) {
         o_.out = [](const std::string& line) {
             std::printf("%s\n", line.c_str());
@@ -82,7 +88,9 @@ void ClCatchup::run(const std::function<bool()>& stop) {
 
 void ClCatchup::report(const std::string& key, uint64_t at, const std::string& message) {
     uint64_t dropped = 0;
-    if (!limiter_.allow(key, &dropped)) return;
+    // The idle wait is progress, not a complaint: at least 10 s between lines (report_every if larger).
+    RateLimiter& limiter = key == "idle" ? idle_limiter_ : limiter_;
+    if (!limiter.allow(key, &dropped)) return;
     std::string line = "cl-catchup: at " + num(at) + (key == "idle" ? ", waiting: " : ": ") + message;
     if (dropped != 0) line += " (" + num(dropped) + " like it left out since the last)";
     o_.err(line);

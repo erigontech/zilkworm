@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -34,6 +35,7 @@ extern char** environ;
 
 #include <zilk_core/core/chain/config.hpp>
 #include <zilk_core/core/execution/processor.hpp>
+#include <zilk_core/print.hpp>  // --log-level
 #include <zilk_core/node/arm_draw.hpp>
 #include <zilk_core/node/block_pipeline.hpp>
 #include <zilk_core/node/db_trace.hpp>  // --db-trace
@@ -74,10 +76,12 @@ constexpr uint64_t kWarmRefillPaths = 262'144;  // --warm-refill-paths on: keys 
 // reads synthesized a leaf, and the two faults -- a stub whose flat row is
 // gone and, with --verify-stub-reads, a synthesized leaf whose keccak is not
 // the stored hash.
-void print_stub_stats(const zilkworm::host::HostDb& db) {
+std::string stub_stats_line(const zilkworm::host::HostDb& db) {
     const auto ss = db.stub_stats();
-    std::printf("stubs: written=%llu full=%llu probed=%llu  reads=%llu unresolved=%llu hash_bad=%llu  "
-                "faults by site: other=%llu prefetch=%llu backend=%llu walk=%llu\n",
+    char buf[320];
+    std::snprintf(buf, sizeof buf,
+                "stubs: written=%llu full=%llu probed=%llu  reads=%llu unresolved=%llu hash_bad=%llu  "
+                "faults by site: other=%llu prefetch=%llu backend=%llu walk=%llu",
                 static_cast<unsigned long long>(ss.leaves_stubbed),
                 static_cast<unsigned long long>(ss.leaves_full_no_preimage),
                 static_cast<unsigned long long>(ss.leaves_probed),
@@ -88,7 +92,10 @@ void print_stub_stats(const zilkworm::host::HostDb& db) {
                 static_cast<unsigned long long>(ss.faults_by_site[1]),
                 static_cast<unsigned long long>(ss.faults_by_site[2]),
                 static_cast<unsigned long long>(ss.faults_by_site[3]));
+    return buf;
 }
+
+void print_stub_stats(const zilkworm::host::HostDb& db) { std::printf("%s\n", stub_stats_line(db).c_str()); }
 
 //! Erigon's name for a chain, as its integration tool's --chain wants it.
 const char* erigon_chain_name(uint64_t chain_id) {
@@ -924,6 +931,17 @@ void usage() {
         "                         by member); off, the short line -- verdict, block,\n"
         "                         arrival/exec, gas, witness bytes, txs, the cache\n"
         "                         hit/miss and reuse totals, the us stretches, majflt\n"
+        "  --log-level <info|debug>  what the log carries: info (the default), the\n"
+        "                         operator's lines -- the banner, one line per block,\n"
+        "                         the 5 s status, catch-up progress, errors; debug,\n"
+        "                         every component's per-block and per-tick diagnostic\n"
+        "                         (flat_cache, diff-saver, stubs, warm caches, the\n"
+        "                         absence scan, ...). Z6M_LOG_LEVEL sets it for the\n"
+        "                         other tools; the flag wins over the env.\n"
+        "  --debug-log <path>     write the lines info would drop to this file instead\n"
+        "                         (append; 256 MiB, then one rollover to <path>.1): the\n"
+        "                         live analysis reads flat_cache and the warm cache there\n"
+        "                         without putting them on the operator's stdout.\n"
         "  --fa-episode-us <n>    the fa meter's dev.ep label: 1 when the store\n"
         "                         device's mean read await over the block is at least\n"
         "                         n microseconds (default 1500)\n"
@@ -1252,6 +1270,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool no_reaper = false;
     bool serial_meter = true;
     bool log_detail = true;
+    int log_level = -1;  // --log-level: -1 = unset (Z6M_LOG_LEVEL, else info)
+    std::string debug_log;  // --debug-log: where the lines info drops go; empty = drop them
     uint32_t fa_episode_us = 1500;
     bool p4_double_read = false;
     bool p4_certain = false, p4_certain_random = false;
@@ -1527,6 +1547,13 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             else if (v == "off") log_detail = false;
             else { std::fprintf(stderr, "--log-detail: on or off\n"); return 2; }
         }
+        else if (a == "--log-level") {
+            const std::string v = next("--log-level");
+            if (v == "info") log_level = 0;
+            else if (v == "debug") log_level = 1;
+            else { std::fprintf(stderr, "--log-level: info or debug\n"); return 2; }
+        }
+        else if (a == "--debug-log") { debug_log = next("--debug-log"); }
         else if (a == "--fa-episode-us") { if (!num("--fa-episode-us", fa_episode_us, 0, 1000000)) return 2; }
         else if (a == "--p4-double-read") {
             const std::string v = next("--p4-double-read");
@@ -1960,6 +1987,21 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (db_path.empty() || jwt_path.empty()) {
         usage();
         return 2;
+    }
+    {
+        // The node's own default is info: an operator's log. A flag beats the env; the env beats the default.
+        int level = 0;
+        if (const char* e = std::getenv("Z6M_LOG_LEVEL")) {
+            const std::string_view ev{e};
+            level = ev == "debug" ? 1 : 0;
+            if (ev != "debug" && ev != "info") std::fprintf(stderr, "warning: Z6M_LOG_LEVEL '%s' is not info or debug; info\n", e);
+        }
+        if (log_level >= 0) level = log_level;
+        sys_set_log_level(level);
+    }
+    if (!debug_log.empty() && !sys_open_debug_log(debug_log.c_str())) {
+        // Diagnostics must not keep the node down: say it once and run without the file.
+        std::fprintf(stderr, "warning: --debug-log: cannot open %s; running without the file\n", debug_log.c_str());
     }
     std::printf("{\"zilkworm\":\"%s\"}\n", Z6M_VERSION_STRING);  // the dashboard reads this for the version under the logo; before any store open
     // The auto shape: a large block cap, with the memory bound doing the real
@@ -3161,11 +3203,17 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                         static_cast<unsigned long long>(nr.hash_fallbacks));
             if (diff_saver) {
                 const auto ds = diff_saver->stats();
-                std::printf("diff-saver written=%llu skipped=%llu failed=%llu\n",
-                            static_cast<unsigned long long>(ds.written), static_cast<unsigned long long>(ds.skipped),
-                            static_cast<unsigned long long>(ds.failed));
+                char buf[128];
+                std::snprintf(buf, sizeof buf, "diff-saver written=%llu skipped=%llu failed=%llu",
+                              static_cast<unsigned long long>(ds.written), static_cast<unsigned long long>(ds.skipped),
+                              static_cast<unsigned long long>(ds.failed));
+                if (ds.failed != 0) {
+                    std::printf("%s\n", buf);  // a failure is the operator's
+                } else if (sys_debug_wanted()) {
+                    sys_debugln(buf);  // a count is a meter: stdout at debug, else the --debug-log file
+                }
             }
-            print_stub_stats(**db);
+            if (sys_debug_wanted()) sys_debugln(stub_stats_line(**db));
             std::fflush(stdout);
         }
     }
