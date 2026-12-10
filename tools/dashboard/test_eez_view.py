@@ -41,13 +41,13 @@ class EezPage(unittest.TestCase):
         p = page()
         with open(os.path.join(HERE, "proofs_view.html")) as f:
             pr = f.read()
-        self.assertIn('noun:"Batch"', p)
+        self.assertIn('noun:"Range"', p)
         self.assertIn('noun:"Range"', pr)
         self.assertIn("UI.ledger(host, items, Object.assign(CFG", p)
         self.assertIn("UI.ledger(host, items, Object.assign(CFG", pr)
         table = p[p.index("// ---------- batches"):p.index("// ---------- about")]
         self.assertNotIn('h("th"', table)  # EEZ-only facts stay in the expanded row
-        for want in ("L1 block", "batch gas", "calldata", "e.shape", "run ${e.run", '"P "', "legLine(\"ZisK\"", "legLine(\"Airbender\""):
+        for want in ("l1Block(r)", "`gas ${", "calldata", "e.shape", "run ${e.run", '"P "', "legLine(\"ZisK\"", "legLine(\"Airbender\""):
             self.assertIn(want, table[table.index("function detail("):])
         self.assertNotIn('"When"', p)
         self.assertIn('"All runs"', p)
@@ -57,7 +57,7 @@ class EezPage(unittest.TestCase):
 
     def test_every_column_has_a_legend(self):
         p = page()
-        for want in ("the longer of its two Finalize calls", "Hash of the postAndVerifyBatch transaction", "Reverted and not posted are stated as such"):
+        for want in ("From the request to both proofs returned", "Hash of the postAndVerifyBatch transaction on Sepolia", "both proofs verified and their number met the threshold of 2"):
             self.assertIn(want, p)
         self.assertIn('clear($("glossBody")).append(dl(LEGEND));', p)
         self.assertIn('["gloss", "Terms", "what each column and fact means"]', p)
@@ -84,9 +84,9 @@ class EezPage(unittest.TestCase):
         p = page()
         i = p.index("<summary>Definitions")
         d = p[i:p.index("</details>", i)]
-        for want in ("<h4>Roles</h4>", "<b>Registry.</b>", "<b>Rollup contract.</b>", "<b>Proof system.</b>", "<b>Threshold.</b>", "<b>Composer.</b>",
-                     "<h4>The statement</h4>", "P = keccak256(shared ‖ acc_k)", "<h4>Batch shapes</h4>", "<b>Timeless.</b>", "<b>Live.</b>", "0x45",
-                     "<h4>Timing</h4>", '"Threshold lives on the manager"', '"Per-PS publicInputsHash (two-stage)"', "ThresholdNotMet"):
+        for want in ("<h4>Roles</h4>", "<b>Registry.</b>", "<b>Rollup contract.</b>", "<b>Proof system.</b>", "<b>Threshold.</b>", "<b>Range prover.</b>",
+                     "<h4>The statement</h4>", "P = keccak256(shared ‖ acc_k)", "consensus and finality are not part of the statement",
+                     '"Threshold lives on the manager"', '"Per-PS publicInputsHash (two-stage)"', "ThresholdNotMet"):
             self.assertIn(want, d)
         self.assertLess(i, p.index('<div class="flowwrap">'))
         self.assertLess(p.index('id="batches"'), i)
@@ -130,7 +130,7 @@ class EezPage(unittest.TestCase):
         self.assertIn('<p class="notlive hidden" id="notlive"></p>', p)
         with open(os.path.join(HERE, "ui.css")) as f:
             self.assertRegex(f.read(), r"\.notlive\{[^}]*color:var\(--ink2\)")
-        tiles = p[p.index("function figures()"):p.index("// in flight: every batch")]
+        tiles = p[p.index("function figures()"):p.index("// in flight: the three panels")]
         self.assertNotRegex(tiles, r"(?i)revert|not posted|fail")
         head = p[p.index("function state()"):p.index("const onChain")]
         self.assertNotRegex(head, r"(?i)revert|fail")

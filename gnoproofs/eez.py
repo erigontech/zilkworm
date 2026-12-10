@@ -436,8 +436,9 @@ def model(db, cfg, state, now=None, limit=100, window=None):
     c = cfg.get("eez") or {}
     kv = {r[0]: json.loads(r[1]) for r in db.execute("SELECT name, value FROM eez_kv WHERE name IN ('start','last_finalize','last_error') OR name LIKE 'run:%'")}
     start = kv.get("start") or {}
-    every = number([item(r) for r in db.execute("SELECT * FROM eez_batch ORDER BY at DESC, last_block DESC")])
-    only = (cfg.get("display") or {}).get("eez_run")
+    pending = str((cfg.get("display") or {}).get("eez", "on")).lower() == "off"  # Gnosis not yet in the registry
+    every = [] if pending else number([item(r) for r in db.execute("SELECT * FROM eez_batch ORDER BY at DESC, last_block DESC")])
+    only = None if pending else (cfg.get("display") or {}).get("eez_run")
     if only:
         every, window = shown(every, only), only
     rows = every[:limit]
@@ -459,8 +460,14 @@ def model(db, cfg, state, now=None, limit=100, window=None):
         shapes.append({"shape": sh, "two_of_two": len(xs), "reverted": sum(r["status"] == "reverted" and r["shape"] == sh for r in every),
                        "runs": sorted({r["run"] for r in xs}), "request_ms": dist([r["request_ms"] for r in xs]), "gas": dist([r["gas_used"] for r in xs]),
                        "calldata": dist([r["calldata_bytes"] for r in xs]), "l1_slot_s": sorted({(kv.get("run:%s" % r["run"]) or {}).get("l1_slot_s") for r in xs} - {None})})
+    if pending:  # the Sepolia pair, first per name in config, without the rollup's program keys
+        start = {"proofSystems": [s for i, s in enumerate(c.get("proof_systems") or [])
+                                  if s.get("name") not in [x.get("name") for x in (c.get("proof_systems") or [])[:i]]]}
+        start = {"proofSystems": [{"name": s.get("name"), "address": s.get("address")} for s in start["proofSystems"]]}
+        kv = {}
     systems = []
-    known = {(s.get("address") or "").lower(): s for s in c.get("proof_systems") or []}
+    known = {(s.get("address") or "").lower(): {k: v for k, v in s.items() if not pending or k in ("name", "address", "verifier")}
+             for s in c.get("proof_systems") or []}
     for s in start.get("proofSystems") or []:  # the run's registered set; config only adds the verifier name and gas
         k = known.get((s.get("address") or "").lower(), {})
         systems.append(dict(k, name=s.get("name"), address=(s.get("address") or "").lower() or None, program_key=s.get("programKey") or k.get("program_key")))
@@ -488,8 +495,11 @@ def model(db, cfg, state, now=None, limit=100, window=None):
            "totals": {"request_ms": dist([r["request_ms"] for r in basis]), "zisk_ms": dist(leg(basis, "zisk", "ms")),
                       "airbender_ms": dist(leg(basis, "airbender", "ms")), "gas": dist([r["gas_used"] for r in basis]),
                       "calldata": dist([r["calldata_bytes"] for r in basis])},
-           "batches": rows, "notes": [] if only else c.get("notes") or []}
-    if only:
+           "batches": rows, "notes": [] if only or pending else c.get("notes") or []}
+    if pending:
+        out["display"] = {"run": None, "pending": True}
+        out["service"] = {"configured": False, "rollup_id": None}
+    elif only:
         out["display"] = {"run": only}
     elif c.get("status_rows"):
         out["status_rows"] = c["status_rows"]

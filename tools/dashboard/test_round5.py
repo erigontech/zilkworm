@@ -15,7 +15,7 @@ class Hero(unittest.TestCase):
     def test_hero_is_label_figure_track_and_the_facts_live_once_in_about(self):
         for name in ("proofs_view.html", "eez_view.html"):
             p = read(name)
-            hero = p[p.index('<section class="hero"'):p.index("</section>", p.index('<section class="hero"'))]
+            hero = p[p.index('<section class="hero'):p.index("</section>", p.index('<section class="hero'))]
             self.assertNotIn("<p", hero.replace('<p class="notlive', ""), name)
             self.assertNotIn("hSub", p, name)
             about = p[p.index('id="aboutH"'):p.index('id="notes"')]

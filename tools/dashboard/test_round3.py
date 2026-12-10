@@ -83,7 +83,7 @@ class LiveGreen(unittest.TestCase):
         self.assertRegex(css, r"\.pill\.good i\{background:var\(--live\)")
         self.assertRegex(css, r"\.cap\.live\{[^}]*var\(--live\)")
         self.assertRegex(css, r"\n\.upd::before\{[^}]*var\(--live\)")
-        self.assertIn('h("span", {class:"cap" + (items.length ? " live" : "")}', read("ui.js"))
+        self.assertIn('h("span", {class:"cap" + (o.live ? " live" : "")}', read("ui.js"))
         # no failure highlighting: warning and critical pills stay off green and off alarm fills
         self.assertNotRegex(css, r"\.pill\.(warning|critical)\{[^}]*background")
 

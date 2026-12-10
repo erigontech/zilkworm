@@ -149,6 +149,7 @@ class Ranges:
                 s["posted"], s["tx"] = t, e.get("txHash")
             elif st == "done":
                 s["done"], s["tx"], s["block"] = t, e.get("txHash") or s.get("tx"), e.get("blockNumber")
+                s["legs"], s["threshold"] = len(e.get("legs") or []) or None, e.get("threshold")
                 s["url"] = e.get("explorerUrl")
             elif st == "failed":
                 s["failed"] = t
@@ -203,7 +204,99 @@ class Ranges:
             if settled_terminal(st) is not None and r["last"] <= settled_terminal(st) and not s.get("done") and not r.get("failed"):
                 continue  # settled before this tail began
             out.append(self.item(r, tip, now))
-        return {"items": out, "tip": tip, "status_at": ts(st.get("updatedAt")), "events_at": mtime(self.tail.path if self.tail else None)}
+        return {"items": out, "tip": tip, "status_at": ts(st.get("updatedAt")), "events_at": mtime(self.tail.path if self.tail else None),
+                "panels": self.panels(st, tip, now)}
+
+    def panels(self, st, tip, now):
+        """Three independent views: blocks coming in, what each prover does now, the settlement side."""
+        size, term = self.size, settled_terminal(st)
+        rs = [r for r in sorted(self.r.values(), key=lambda x: x["first"]) if term is None or r["last"] > term or r["s"].get("done")]
+        nxt = st.get("nextFrom")
+        blocks = None
+        if tip is not None:
+            base = nxt if nxt is not None else tip + 1
+            f = base + (tip + 1 - base) // size * size  # the range holding the next block
+            blocks = {"first": f, "last": f + size - 1, "have": max(0, min(size, tip - f + 1)), "size": size, "tip": tip,
+                      "tip_at": st.get("chainTipTimestamp"), "block_s": st.get("chainBlockTimeS")}
+        full = lambda r: bool(r.get("blocks_at")) or (tip is not None and tip >= r["last"])  # noqa: E731
+        return {"blocks": blocks, "zisk": self.zisk_lane(rs, full), "airbender": self.air_lane(rs), "settle": self.settle_lane(rs, now)}
+
+    def zisk_lane(self, rs, full):
+        def stage(r):
+            z = r["z"]
+            if zisk_end(z) and (z.get("wrap") or {}).get("done"):
+                return None
+            for k, nm in (("wrap", "wrapping"), ("fold", "folding")):
+                d = z.get(k) or {}
+                if d.get("start") and not d.get("done"):
+                    return nm, d["start"]
+            if z.get("done"):
+                return ("folding", z["done"]) if not (z.get("wrap") or {}).get("start") else None
+            if z.get("start") or z.get("first_proof"):
+                k = z.get("k")
+                nm = "block proofs %d of %d" % (z.get("proven", 0), r["last"] - r["first"] + 1) if k and k < r["last"] - r["first"] + 1 else "proving"
+                return nm, z.get("start") if z.get("start") and not z.get("first_proof") else min(x for x in (z.get("start"), z.get("first_proof")) if x)
+            return None
+        cur = next(((r, s) for r in rs for s in [stage(r)] if s), None)
+        queued = sum(1 for r in rs if full(r) and not (r["z"].get("start") or r["z"].get("first_proof")) and not r["s"].get("done") and (not cur or r is not cur[0]))
+        done = [r for r in rs if (r["z"].get("wrap") or {}).get("done")]
+        last = done[-1] if done else None
+        out = {"queued": queued, "prev": {"first": last["first"], "last": last["last"], "at": last["z"]["wrap"]["done"],
+                                          "ms": ms_between(last["z"].get("start"), last["z"]["wrap"]["done"])} if last else None}
+        if cur:
+            r, (nm, start) = cur
+            out.update(state="running", first=r["first"], last=r["last"], stage=nm, start=start)
+        else:
+            out.update(state="idle")
+        return out
+
+    def air_lane(self, rs):
+        cur = None
+        for r in rs:
+            a = r["a"]
+            if a.get("done") or a.get("failed"):
+                continue
+            if a.get("run"):
+                cur = (r, "batch 2, join, wrap" if a.get("split") else "proving", a["run"], "batch 1 done" if a.get("split") else None)
+                break
+            if a.get("b1_sub") and cur is None:
+                cur = (r, "batch 1", a["b1_sub"], "submitted")
+            elif a.get("sub") and not a.get("split") and cur is None:
+                cur = (r, "queued", a["sub"], None)
+        busy = [r for r in rs if (r["a"].get("b1_sub") or r["a"].get("sub")) and not r["a"].get("done") and not r["a"].get("failed")]
+        done = [r for r in rs if r["a"].get("done")]
+        last = done[-1] if done else None
+        out = {"queued": max(0, len(busy) - (1 if cur else 0)),
+               "prev": {"first": last["first"], "last": last["last"], "at": last["a"]["done"], "ms": last["a"].get("ms")} if last else None}
+        if cur:
+            r, nm, start, note = cur
+            out.update(state="running", first=r["first"], last=r["last"], stage=nm, start=start, note=note)
+        else:
+            out.update(state="idle")
+        return out
+
+    def settle_lane(self, rs, now):
+        live = [r for r in rs if r["s"].get("running") and not r["s"].get("done") and not r["s"].get("failed")]
+        wait = [r for r in rs if (r["s"].get("queued") or r["s"].get("waiting")) and not r["s"].get("running") and not r["s"].get("done")]
+        done = [r for r in rs if r["s"].get("done")]
+        last = done[-1] if done else None
+        out = {"waiting": len(wait), "prev": None, "state": "idle"}
+        if last:
+            s = last["s"]
+            out["prev"] = {"first": last["first"], "last": last["last"], "at": s["done"], "tx": s.get("tx"), "url": s.get("url") or (self.explorer + s["tx"] if s.get("tx") else None),
+                           "block": s.get("block"), "ms": ms_between(s.get("running"), s["done"]), "legs": s.get("legs") or 2, "threshold": s.get("threshold") or 2}
+        if live:
+            r = live[0]
+            s = r["s"]
+            tx = s.get("tx")
+            out.update(state="confirming" if tx else "sending", first=r["first"], last=r["last"], start=s.get("posted") if tx else s["running"],
+                       tx=tx, url=self.explorer + tx if tx else None, waiting=len(wait))
+        elif wait:
+            r = wait[0]
+            s = r["s"]
+            out.update(state="queued" if s.get("queued") else "waiting", first=r["first"], last=r["last"], start=s.get("queued") or s.get("waiting"),
+                       waiting=len(wait) - 1, note=None if s.get("queued") else "waiting for the Airbender proof")
+        return out
 
     def item(self, r, tip, now):
         f, t, z, a, s = r["first"], r["last"], r["z"], r["a"], r["s"]

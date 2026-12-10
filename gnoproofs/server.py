@@ -677,9 +677,7 @@ class Api:
             db.close()
 
     def eez(self, qs):
-        if inflight.eez_off(self.cfg):
-            return {"off": True}
-        path = self.cfg.get("eez_shadow")
+        path = None if inflight.eez_off(self.cfg) else self.cfg.get("eez_shadow")
         rows, err = [], None
         try:
             with open(path) as f:
@@ -688,6 +686,8 @@ class Api:
                         rows.append(json.loads(ln))
         except (OSError, TypeError, ValueError) as e:
             err = "no B1 shadow file" if path is None else f"cannot read B1 shadow file: {type(e).__name__}"
+        if path is None:
+            err = None
         st = {}
         for r in rows:
             if isinstance(r, dict):

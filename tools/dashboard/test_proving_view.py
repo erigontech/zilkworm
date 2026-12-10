@@ -340,7 +340,7 @@ class Pages(unittest.TestCase):
         self.assertLess(page.index('id="notes"'), page.index("What EEZ is"))
         self.assertIn("shapes accepted on the devnet", page)
         self.assertLess(page.index("What EEZ is"), page.index("How this prover plugs in"))
-        for want in ("ProveStream", "EEZ1", "guest program", "threshold", "postAndVerifyBatch", "local devnet", "status_rows", "public L1", "GPU 0", "Not live"):
+        for want in ("ProveStream", "Gnosis Chain as the rollup", "guest program", "threshold", "postAndVerifyBatch", "local devnet", "status_rows", "public L1", "GPU 0", "Not live"):
             self.assertIn(want, page)
         self.assertNotIn("card 0", page)
         self.assertNotIn("In progress", page)

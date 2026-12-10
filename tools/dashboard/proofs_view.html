@@ -10,13 +10,13 @@
 <body>
 <header id="mast"></header>
 <main class="wrap">
-  <section class="hero" aria-label="Settlement now">
+  <section class="hero wide" aria-label="Settlement now">
     <div>
       <div class="kick"><span class="cap">Proofs</span><span class="pill" id="pill"><i></i>Loading</span><span class="upd"></span><span class="why" id="why"></span></div>
       <div class="lede">Settled through, Gnosis block</div>
       <div class="display" id="hSettled"><span class="skel"></span></div>
     </div>
-    <div class="flight" id="flight" aria-live="off"></div>
+    <div class="flight inflight" id="flight" aria-live="off"></div>
     <div id="track" style="grid-column:1/-1"></div>
   </section>
 
@@ -118,8 +118,7 @@ function flight(){
   if (!F) return;
   const R = F.ranges || {}, skew = F.now - fOk / 1000, gone = (Date.now() - fOk) / 1000;
   const age = R.status_at ? F.now - R.status_at + gone : gone;
-  UI.flights($("flight"), R.items || [], {skew, colors:{ZisK:"z", Airbender:"a"}, title:i => `Range ${range(i.first, i.last)}`,
-    state:i => i.error ? `failed: ${i.error}` : FST[i.state] || i.state, sub:"from the range prover's events",
+  UI.panels3($("flight"), R.panels, {skew, span:range, live:age <= 6, sub:"from the range prover's events; each part on its own clock",
     stale:age > 6 ? `data ${dur(age)} old` : null});
 }
 // settled and proved through never trail the in-flight facts
@@ -131,7 +130,7 @@ function heroFlight(d){
   if (p != null && p > (d.proved_through ?? -1)){ d.proved_through = p; changed = true; }
   return changed;
 }
-// table rows take the same in-flight facts, so a row and its stepper agree
+// table rows take the same in-flight facts
 function mergeFlight(rows){
   const by = new Map(((F && F.ranges) || {}).items ? F.ranges.items.map(i => [`${i.first}-${i.last}`, i]) : []);
   let changed = false;

@@ -41,7 +41,7 @@ class ProversPill(unittest.TestCase):
 
 
 EEZ_FAKE = """
-const el = () => ({cls:"", text:"", kids:[], classList:{toggle(){}}, set className(v){ this.cls = v; }, get className(){ return this.cls; },
+const el = () => ({cls:"", text:"", kids:[], classList:{toggle(){}, add(){}}, set className(v){ this.cls = v; }, get className(){ return this.cls; },
   set textContent(v){ this.text = v; }, append(...k){ this.kids.push(...k); }});
 const E = {}; const $ = id => E[id] || (E[id] = el()); const clear = e => { e.kids = []; return e; };
 const h = (tag, a, ...k) => k.flat().filter(x => x != null).join("");
@@ -53,7 +53,7 @@ class EezPill(unittest.TestCase):
     def run_state(self, d):
         src = read("eez_view.html")
         js = EEZ_FAKE + "".join(piece(src, s) for s in ("const day", "const PUBLIC_L1", "function state")) + \
-            "const winPub = () => true; let D = %s;\nstate(); console.log(JSON.stringify([E.pill.cls, E.pill.kids[1], E.why.text]));" % json.dumps(d)
+            "const winPub = () => true; let D = %s; const PEND = () => !!(D.display && D.display.pending);\nstate(); console.log(JSON.stringify([E.pill.cls, E.pill.kids[1], E.why.text]));" % json.dumps(d)
         return node(js)
 
     def base(self, **sv):
@@ -73,6 +73,8 @@ class EezPill(unittest.TestCase):
         d["devnet"] = dict(configured=False)
         d["run"]["last_at"] = NOW - 86400 * 3
         self.assertEqual(self.run_state(d)[:2], ["pill idle", "Not live"])
+        d = self.base(); d["display"] = {"pending": True}
+        self.assertEqual(self.run_state(d)[:2], ["pill idle", "Connecting Gnosis"])  # neutral until Gnosis is accepted
 
 
 class ChartsAndLayout(unittest.TestCase):
@@ -145,7 +147,7 @@ console.log(JSON.stringify([foldAt(a, T, 15), foldAt(a.slice(0, 10), T, 15), fol
         self.assertIn("const items = (D.items || []).concat(older.filter(x => x.first < low));", p)
         e = read("eez_view.html")
         self.assertIn("k = UI.foldAt(rows, CFG.timeOf, shown)", e)
-        self.assertIn('id="older" type="button">Older batches</button>', e)
+        self.assertIn('id="older" type="button">Older ranges</button>', e)
 
 
 if __name__ == "__main__":

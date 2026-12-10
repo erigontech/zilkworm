@@ -471,7 +471,7 @@ def snapshot(cfg, feed, status, n=300, phase_n=None):
     return dict(now=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), network=cfg["network"],
                 node_container=cfg["node_container"], sources=sources(cfg),
                 last=last and {k: v for k, v in last.items() if k != "ph"},
-                log_age_s=log_age, build=build, version=version, nav=cfg["nav_now"]() if "nav_now" in cfg else cfg.get("nav", []),
+                log_age_s=log_age, build=build, version=version, nav=cfg.get("nav", []),
                 n=n, wn=win(fol[-n:]), w50=win(fol[-50:]), w300=win(fol[-300:]),
                 following=bool(last and last["lag"] < FOLLOW_MS), stalls=stalls, warm_left=warm_left,
                 statuses=stat, bad=bad, phases=phases, series=series, status=status.get(),
@@ -933,14 +933,11 @@ def load_views(cfg, feed, status):
         spec.loader.exec_module(mod)
         out.append(mod.view(cfg, feed, status))
     cfg["nav"] = [n for v in out for n in v.nav]
-    cfg["nav_now"] = lambda: [n for v in out for n in (v.nav_now() if hasattr(v, "nav_now") else v.nav)]
     return out
 
 
 def web(cfg, feed, status, every):
     views = load_views(cfg, feed, status)
-    eezv = next((v for v in views if hasattr(v, "off")), None)
-    eez_off = lambda: bool(eezv and eezv.off())  # noqa: E731
 
     def loop():
         while True:
@@ -992,8 +989,6 @@ def web(cfg, feed, status, every):
             if isinstance(got[0], int):  # (status, location): a moved page
                 return got[0], got[1], None, None
             body, ctype = got
-        if ctype.startswith("text/html") and eez_off():
-            body = body.replace(b"<head>", b'<head>\n<meta name="eez" content="off">', 1)
         return 200, body, ctype, cache
 
     def public_answer(u, qs):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""In-flight panel and the EEZ display switch: python3 -m unittest test_round7."""
+"""In-flight panels and the Gnosis-pending EEZ page: python3 -m unittest test_round7."""
 import json, os, re, shutil, subprocess, sys, tempfile, threading, time, unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -14,9 +14,14 @@ def read(name):
         return f.read()
 
 
-class OffTracker(BaseHTTPRequestHandler):
+PENDING = {"display": {"run": None, "pending": True}, "items": [], "batches": [], "head": None, "settled_through": None, "proved_through": None,
+           "threshold": 2, "proof_systems": [{"name": "ZisK", "address": "0x" + "11" * 20}, {"name": "Airbender", "address": "0x" + "22" * 20}],
+           "devnet": {"registry": "0x" + "33" * 20, "l1_chain_id": 11155111}, "series": {"points": [], "totals": {"ranges": 0}}}
+
+
+class PendingTracker(BaseHTTPRequestHandler):
     def do_GET(self):
-        body = json.dumps({"off": True} if self.path.startswith("/api/eez") else {}).encode()
+        body = json.dumps(PENDING if self.path.startswith("/api/eez") else {}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -27,11 +32,13 @@ class OffTracker(BaseHTTPRequestHandler):
         pass
 
 
-class EezOff(unittest.TestCase):
+class EezPending(unittest.TestCase):
+    """The EEZ tab stays; rollup 1 is gone and the page waits for Gnosis."""
+
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
-        t = ThreadingHTTPServer(("127.0.0.1", 0), OffTracker)
+        t = ThreadingHTTPServer(("127.0.0.1", 0), PendingTracker)
         threading.Thread(target=t.serve_forever, daemon=True).start()
         cls.trk, cls.bases = t, []
         for public in (False, True):
@@ -52,22 +59,34 @@ class EezOff(unittest.TestCase):
         cls.trk.shutdown()
         cls.tmp.cleanup()
 
-    def test_no_eez_tab_page_or_data_private_and_public(self):
+    def test_tab_and_full_page_stay_private_and_public_without_rollup_1(self):
         for base in self.bases:
             for p in ("/", "/proofs", "/eez"):
                 code, _, body = fetch(base, p)
                 self.assertEqual(code, 200, (base, p))
-                self.assertIn(b'<meta name="eez" content="off">', body, (base, p))
-                self.assertNotRegex(body.decode(), r"(?i)rollup 1|6290|L2 block", (base, p))
+                self.assertNotIn(b'name="eez" content="off"', body, (base, p))
+                self.assertNotRegex(body.decode(), r"(?i)rollup 1\b|6290|L2 block|rollup ID 1", (base, p))
             body = fetch(base, "/eez")[2].decode()
-            self.assertIn("EEZ is coming back as Gnosis in EEZ.", body)
-            self.assertNotIn("batches", body)
-            self.assertEqual(json.loads(fetch(base, "/api/eez")[2]), {"off": True})
+            for part in ('id="track"', 'id="flight"', 'class="figs"', 'id="cSettle"', 'id="cProve"', 'id="cCover"', 'id="batches"', 'id="aboutH"', 'id="essayH"'):
+                self.assertIn(part, body, (base, part))
+            self.assertEqual(json.loads(fetch(base, "/api/eez")[2])["display"]["pending"], True)
             nav = json.loads(fetch(base, "/api?n=20")[2]).get("nav") or []
-            self.assertEqual([n["href"] for n in nav if n["href"] == "/eez"], [])
+            self.assertIn("/eez", [n["href"] for n in nav])
         ui = read("ui.js")
-        self.assertIn('PAGES.filter(p => p[0] !== "eez" || !document.querySelector(\'meta[name="eez"][content="off"]\'))', ui)
-        self.assertIn('h("nav", {class:"island", "aria-label":"Pages"}, shown().map(', ui)
+        self.assertIn('h("nav", {class:"island", "aria-label":"Pages"}, PAGES.map(', ui)
+        self.assertIn('["eez", "/eez", "EEZ"]', ui)
+
+    def test_empty_states_read_as_waiting_for_gnosis(self):
+        e = read("eez_view.html")
+        self.assertIn('p.append(h("i"), "Connecting Gnosis")', e)
+        self.assertIn('p.className = "pill idle"', e)  # neutral, not Live
+        self.assertIn('"No Gnosis range accepted through the EEZ registry yet"', e)
+        self.assertIn('none = x => PEND() ? "no data yet" : x', e)
+        self.assertIn("Gnosis Chain as an EEZ rollup (GIP-153). Its ranges are being registered with the EEZ registry on Sepolia; "
+                      "they will appear here with the same block numbers as Proofs.", e)
+        self.assertIn("post-quantum safe", e)
+        self.assertIn("<h3>Gnosis Chain as the rollup</h3>", e)
+        self.assertIn("  UI.ledger(host, items, Object.assign(CFG, {now:D.now}));", e)  # headers even with no rows
 
     def test_switch_is_display_only(self):
         sys.path.insert(0, os.path.join(HERE, "..", "..", "gnoproofs"))
@@ -75,47 +94,62 @@ class EezOff(unittest.TestCase):
         self.assertTrue(inflight.eez_off({"display": {"eez": "off"}}))
         self.assertFalse(inflight.eez_off({"display": {}}))
         self.assertIsNone(inflight.InFlight({"display": {"eez": "off"}, "sources": []}, lambda p: None, lambda *a: None).eez)
-        self.assertTrue(os.path.exists(os.path.join(HERE, "eez_view.html")))  # the page code stays
 
 
-class FlightPanel(unittest.TestCase):
-    def test_two_ranges_in_flight_render_two_steppers(self):
+def replay_panels():
+    """Panels after each event of the recorded overlap, from the tracker's own code."""
+    sys.path.insert(0, os.path.join(HERE, "..", "..", "gnoproofs"))
+    import test_inflight
+    tc = unittest.TestCase()
+    R = test_inflight.PanelReplay(tc, "inflight_overlap.jsonl")
+    out = [R.play(i) for i in range(len(R.ev))]
+    over = R.at("20670", "block", "running")
+    tc.doCleanups()
+    return out, over
+
+
+class FlightPanels(unittest.TestCase):
+    def test_exactly_three_panels_through_every_event_and_the_overlap(self):
         node = shutil.which("node")
         if not node:
             self.skipTest("node not installed")
         ui = read("ui.js")
-        src = ui[ui.index("const tick1 = "):ui.index("\n}", ui.index("function flights(")) + 2]
-        now = time.time()
-        steps = lambda zs: [{"name": "Blocks", "state": "done", "note": "10 of 10"},  # noqa: E731
-                            {"name": "ZisK", "state": zs, "start": now - 12, "subs": [{"name": "10-block proof", "state": zs, "start": now - 12, "ms": 24000 if zs == "done" else None}]},
-                            {"name": "Airbender", "state": "wait", "subs": [{"name": "batch 1", "state": "wait", "start": now - 3}]},
-                            {"name": "Posted", "state": "done", "tx": "0x" + "ab" * 32, "url": "https://sepolia.etherscan.io/tx/0x1"} if zs == "done" else {"name": "Posted", "state": "todo"},
-                            {"name": "Settled 2 of 2", "state": "now" if zs == "done" else "todo", "start": now - 2, "note": "confirming"}]
-        items = [{"key": "1-10", "first": 1, "last": 10, "state": "settling", "steps": steps("done")},
-                 {"key": "11-20", "first": 11, "last": 20, "state": "proving", "steps": steps("now")}]
+        src = ui[ui.index("const tick1 = "):ui.index("\n}", ui.index("function panels3(")) + 2]
+        panels, over = replay_panels()
         js = r"""
-const mk = (tag, a, ...k) => ({tag, a: a || {}, k: k.flat(9).filter(x => x != null && x !== false), append(...x){ this.k.push(...x.flat(9).filter(y => y != null)); }, set textContent(v){ this.k = [String(v)]; }, get dataset(){ return {since: this.a["data-since"], pre: this.a["data-pre"]}; }});
+const mk = (tag, a, ...k) => ({tag, a: a || {}, k: k.flat(9).filter(x => x != null && x !== false), append(...x){ this.k.push(...x.flat(9).filter(y => y != null)); }, set textContent(v){ this.k = [String(v)]; }, get dataset(){ const o = {}; for (const [k, v] of Object.entries(this.a)) if (k.startsWith("data-")) o[k.slice(5)] = v; return o; }});
 const h = mk, clear = e => { e.k = []; return e; }, ext = (u, t) => mk("a", {href: u}, t), short = x => x.slice(0, 6), secs = ms => (ms / 1000).toFixed(1) + " s", dur = s => Math.round(s) + " s";
-const document = {querySelectorAll: () => []}; const setInterval = () => 0;
+const int = n => String(n), fmt = (n, d) => Number(n).toFixed(d), SYS = {zisk: ["ZisK"], airbender: ["Airbender"]};
+const range = (a, b) => a + "-" + b, document = {querySelectorAll: () => []}, setInterval = () => 0;
 """ + src + r"""
-const el = mk("div"), items = JSON.parse(process.argv[1]);
-flights(el, items, {skew: 0, colors: {ZisK: "z", Airbender: "a"}, title: i => "Range " + i.first + "-" + i.last, state: i => i.state});
-const fl = el.k.filter(x => x.a && /\bfl\b/.test(x.a.class || ""));
-const lis = fl.map(f => f.k.find(x => x.tag === "ol").k);
-const text = n => typeof n === "string" ? n : (n.k || []).map(text).join("");
-console.log(JSON.stringify({n: fl.length, steps: lis.map(l => l.length), cls: lis.map(l => l.map(li => li.a.class)),
-  since: lis.map(l => l.map(li => JSON.stringify(li).includes("data-since"))), text: lis.map(l => l.map(text))}));
+const all = JSON.parse(require("fs").readFileSync(0, "utf8"));
+const text = n => typeof n === "string" ? n : (n.k || []).map(text).join(" ");
+const res = all.map(P => { const el = mk("div"); panels3(el, P, {skew: 0, span: range});
+  const grid = el.k.find(x => x.a && x.a.class === "ip3"), secs3 = grid.k.filter(x => x.tag === "section");
+  return {n: secs3.length, names: secs3.map(s => s.a["aria-label"]), text: secs3.map(text),
+    lanes: secs3.map(s => s.k.filter(x => x.a && /\blane\b/.test(x.a.class || "")).map(x => x.a.class)), clocks: JSON.stringify(secs3[1]).split("data-since").length - 1}; });
+console.log(JSON.stringify(res));
 """
-        r = subprocess.run([node, "-e", js, json.dumps(items)], capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stderr[-500:])
+        r = subprocess.run([node, "-e", js], input=json.dumps(panels), capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr[-800:])
         out = json.loads(r.stdout)
-        self.assertEqual((out["n"], out["steps"]), (2, [5, 5]))
-        self.assertEqual(out["cls"][1][:3], ["done", "now z", "wait a"])
-        self.assertEqual(out["since"][1][1], True)  # a running step carries its own clock
-        self.assertIn("24.0 s", out["text"][0][1])   # a finished step shows its duration
-        self.assertIn("queued", out["text"][1][2])
-        self.assertIn("0xabab", out["text"][0][3])   # the transaction as soon as it exists
-        self.assertNotRegex(" ".join(sum(out["text"], [])), r"\+\d")  # no bare +N s
+        self.assertEqual(len(out), len(panels))
+        for i, o in enumerate(out):
+            self.assertEqual((o["n"], o["names"]), (3, ["Blocks", "Proving", "Settled"]), i)
+            self.assertEqual([len(x) for x in o["lanes"]], [1, 2, 2], i)  # both provers at all times
+            self.assertNotRegex(" ".join(o["text"]), r"\+\d|undefined|NaN", i)
+        o = out[over]
+        self.assertIn("49720671-49720680", o["text"][0])
+        self.assertIn("0 of 10", o["text"][0])
+        self.assertIn("latest 49720670", o["text"][0])
+        self.assertRegex(o["text"][1], r"ZisK 49720661-49720670 proving")
+        self.assertRegex(o["text"][1], r"Airbender 49720661-49720670 batch 1")
+        self.assertEqual(o["lanes"][1], ["lane z now", "lane a now"])
+        self.assertEqual(o["clocks"], 2)  # each running prover has its own clock
+        self.assertIn("Posting 49720651-49720660", o["text"][2])
+        self.assertIn("2 of 2", o["text"][2])
+        self.assertIn("idle", out[-1]["text"][1])
+        self.assertIn("last finished 49720661-49720670 in", out[-1]["text"][1])
 
     def test_page_polls_the_endpoint_on_its_own_and_rows_follow_it(self):
         p = read("proofs_view.html")
@@ -125,6 +159,10 @@ console.log(JSON.stringify({n: fl.length, steps: lis.map(l => l.length), cls: li
         self.assertIn("if (D && heroFlight(D)) tiles();", p)
         self.assertIn("if (D && mergeFlight(D.items)) paint();", p)
         self.assertIn('stale:age > 6 ? `data ${dur(age)} old` : null', p)
+        self.assertIn("UI.panels3($(\"flight\"), R.panels,", p)
+        css = read("ui.css")
+        self.assertIn(".ip{min-height:132px;", css)  # fixed heights, no jumping
+        self.assertIn("@media (max-width:900px){.ip3{grid-template-columns:minmax(0,1fr)}", css)  # stacks in order on a phone
         v = read("proving_view.py")
         self.assertIn('self.cfg.get("public_inflight_poll_s", 3) if self.cfg.get("public") else self.cfg.get("inflight_poll_s", 1)', v)
         self.assertIn('FAST = "/api/inflight"', read("node_dashboard.py"))

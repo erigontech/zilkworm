@@ -445,6 +445,15 @@ class RangesShape(Base):
         self.assertEqual(seq(m), {k: v for k, v in want.items() if k != "0xa1"})
         self.assertEqual([i["eez"]["seq"] for i in m["items"]], [None, None, None, 3, 2, 1])
 
+    def test_gnosis_pending_shows_no_rollup_rows_and_only_the_sepolia_facts(self):
+        self.rows()
+        self.cfg["display"] = {"eez": "off", "eez_run": "r2"}
+        m = self.model()
+        self.assertEqual((m["batches"], m["items"], m["head"], m["settled_through"], m["notes"]), ([], [], None, None, []))
+        self.assertEqual((m["display"], m["service"]["rollup_id"]), ({"run": None, "pending": True}, None))
+        self.assertTrue(all(s.get("program_key") is None for s in m["proof_systems"]))
+        self.assertEqual(m["series"]["totals"]["ranges"], 0)
+
     def test_existing_keys_are_unchanged_and_the_json_output_gives_the_same_view(self):
         self.rows()
         m = self.model()

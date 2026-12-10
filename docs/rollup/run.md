@@ -79,9 +79,9 @@ The tracker config key `display` sets where the pages begin; nothing is deleted 
 |---|---|---|
 | `display.from_block` | `49718611` | First Gnosis block shown: the block after the anchor (49,718,610) of the settlement contract in use since the 15:20 UTC restart on 2026-12-10, from which every range settled 2 of 2 on Sepolia with no failure or jump. Ranges, gap lines, settlements, contracts (by anchor), incidents, chart series and every count and percentile start there; windows longer than that history show what exists |
 | `display.eez_run` | `0x25a5cc106eea7138` (the Sepolia run) | EEZ shows that run only: accepted and reverted batches and proved batches no accepted batch replaced; devnet runs, their notes and shape table leave the page |
-| `display.eez` | `"off"` | No EEZ tab, page data or in-flight list on any dashboard; `/eez` says EEZ is coming back as Gnosis in EEZ. Remove the key to show the EEZ page again |
+| `display.eez` | `"off"` | Gnosis not yet in the EEZ registry: the EEZ page keeps its full layout with empty states and the Sepolia registry facts, and no earlier rollup rows. Remove the key once the Gnosis feed is in |
 
-The In flight panel on Proofs polls `/api/inflight` every `inflight_poll_s` (1 s) on the private dashboard and every `public_inflight_poll_s` (3 s) on the public one. Answers carry `Cache-Control: public, max-age=1`, so a forwarder may cache that path for 1 s.
+The In flight section on Proofs has three panels, each on its own clock: Blocks (the range being collected), Proving (ZisK and Airbender, one lane each) and Settled (the range being posted and the last one settled). It polls `/api/inflight` every `inflight_poll_s` (1 s) on the private dashboard and every `public_inflight_poll_s` (3 s) on the public one. Answers carry `Cache-Control: public, max-age=1`, so a forwarder may cache that path for 1 s.
 
 The earlier runs stay in [eez_two_of_two.md](eez_two_of_two.md) and [settlement_deployments.md](settlement_deployments.md).
 

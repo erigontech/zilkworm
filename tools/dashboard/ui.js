@@ -67,7 +67,6 @@ const dash = () => h("span", {class:"muted"}, "–");
 
 // ---------- theme and masthead
 const PAGES = [["node", "/", "Node"], ["logs", "/#logs", "Logs"], ["proofs", "/proofs", "Proofs"], ["eez", "/eez", "EEZ"]];
-const shown = () => PAGES.filter(p => p[0] !== "eez" || !document.querySelector('meta[name="eez"][content="off"]'));
 const urlq = new URLSearchParams(location.search);
 // Auto follows the system setting; ?theme= overrides this load only
 const THEMES = [["auto", "Auto"], ["light", "Light"], ["dark", "Dark"]], THEME_KEY = "zdash.b.theme";
@@ -104,7 +103,7 @@ function shell(page){
       h("button", {class:"themes", id:"theme", type:"button"}))));
   document.body.prepend(h("div", {class:"topband", "aria-hidden":"true"}));
   const sc = () => document.body.classList.toggle("scrolled", scrollY > 30); addEventListener("scroll", sc, {passive:true}); sc();
-  document.body.prepend(h("nav", {class:"island", "aria-label":"Pages"}, shown().map(([id, href, label]) =>
+  document.body.prepend(h("nav", {class:"island", "aria-label":"Pages"}, PAGES.map(([id, href, label]) =>
     h("a", {href, "aria-current":id === page ? "page" : null}, svgIcon(ICON[id]), label))));
   $("theme").onclick = cycleTheme;
   applyTheme(mode);
@@ -356,28 +355,36 @@ function stepper(el, o){
       h("span", {class:"tv", "data-since":st.since != null ? String(st.since) : null, "data-pre":st.pre || null}, st.time || (st.state === "todo" ? "–" : "")),
       st.note ? h("span", {class:"nt"}, st.note) : null))));
 }
-const tick1 = e => { e.textContent = (e.dataset.pre || "") + dur(Math.max(0, Date.now() / 1000 - +e.dataset.since)); };
+const tick1 = e => { e.textContent = (e.dataset.pre || "") + dur(Math.max(0, Date.now() / 1000 - +e.dataset.since)) + (e.dataset.post || ""); };
 setInterval(() => { for (const e of document.querySelectorAll("[data-since]")) tick1(e); }, 1000);
-// in-flight panel: every range or batch in flight, oldest first, each step from its own event
-const FSTATE = {todo:"todo", wait:"wait", now:"now", done:"done", fail:"skip fail"};
-function clockOf(start, skew){ const e = h("span", {"data-since":String(start - skew)}); tick1(e); return e; }
-function flightStep(st, o){
-  const cls = FSTATE[st.state] + (o.colors && o.colors[st.name] ? " " + o.colors[st.name] : "");
-  const tv = st.state === "now" && st.start != null ? clockOf(st.start, o.skew)
-    : st.state === "done" && st.tx ? (st.url ? ext(st.url, short(st.tx), "mono") : short(st.tx))
-    : st.state === "done" ? (st.ms != null ? secs(st.ms) : "done") : st.state === "wait" ? "queued" : st.state === "fail" ? "failed" : st.state === "now" ? "running" : "–";
-  const subs = (st.subs || []).map(x => h("span", {class:"sb " + x.state}, x.name,
-    x.state === "done" ? (x.ms != null ? " " + secs(x.ms) : " done") : x.state === "now" ? [" ", x.start != null ? clockOf(x.start, o.skew) : "running"] : x.state === "wait" ? " queued" : ""));
-  return h("li", {class:cls}, h("span", {class:"bar", "aria-hidden":"true"}), h("span", {class:"nm"}, st.name), h("span", {class:"tv"}, tv),
-    st.note ? h("span", {class:"nt"}, st.note) : null, subs.length ? h("span", {class:"nt subs"}, subs) : null);
+function clockOf(start, skew, post){ const e = h("span", {class:"clk", "data-since":String(start - skew), "data-post":post || null}); tick1(e); return e; }
+// in flight as three independent panels: blocks coming in, the two provers, settlement
+function lane(cls, name, where, what, extra){
+  return h("div", {class:"lane " + cls}, h("span", {class:"bar", "aria-hidden":"true"}), h("span", {class:"nm"}, name), h("span", {class:"rg"}, where || ""),
+    h("span", {class:"st"}, what || ""), h("span", {class:"ex"}, extra || ""));
 }
-function flights(el, items, o){
-  clear(el);
-  el.append(h("div", {class:"fh"}, h("span", {class:"cap" + (items.length ? " live" : "")}, o.kicker || "In flight"), o.sub ? h("span", {class:"small"}, o.sub) : null,
-    o.stale ? h("span", {class:"small stale", role:"status"}, o.stale) : null));
-  if (!items.length){ el.append(h("p", {class:"small"}, o.none || "Nothing in flight.")); return; }
-  for (const it of items) el.append(h("div", {class:"fl " + it.state, "data-key":it.key}, h("div", {class:"flh"}, h("b", null, o.title(it)), h("span", {class:"small"}, o.state(it))),
-    h("ol", {class:"steps n" + it.steps.length}, it.steps.map(st => flightStep(st, o)))));
+function panels3(el, P, o){
+  P = P || {}; const sk = o.skew || 0, sp = o.span, b = P.blocks;
+  const blocks = b ? [lane("in", "Collecting", sp(b.first, b.last), `${b.have} of ${b.size}`, null),
+      h("div", {class:"cells", role:"img", "aria-label":`${b.have} of ${b.size} blocks of this range arrived`}, Array.from({length:b.size}, (_, i) => h("i", {class:i < b.have ? "on" : ""}))),
+      h("div", {class:"ex"}, `latest ${int(b.tip)}`, b.tip_at ? [" · ", clockOf(b.tip_at, sk, " ago")] : null, b.block_s ? ` · a block every ${fmt(b.block_s, 0)} s` : null)]
+    : [lane("idle", "Collecting", null, o.noBlocks || "no block feed yet")];
+  const prover = k => { const x = P[k], nm = SYS[k][0], c = k === "zisk" ? "z" : "a";
+    if (x && x.state === "running") return lane(c + " now", nm, sp(x.first, x.last), [x.stage, " ", clockOf(x.start, sk)], [x.note, x.queued ? `${x.queued} queued` : null].filter(Boolean).join(" · "));
+    const l = x && x.prev;
+    return lane(c + " idle", nm, "idle", l ? `last finished ${sp(l.first, l.last)}` + (l.ms != null ? ` in ${secs(l.ms)}` : "") : (o.noProver || "nothing finished yet"), x && x.queued ? `${x.queued} queued` : null); };
+  const s = P.settle || {}, ls = s.prev, WORD = {sending:"sending", confirming:"confirming", queued:"queued", waiting:"waiting"};
+  const cur = s.state && s.state !== "idle"
+    ? lane("now", "Posting", sp(s.first, s.last), [s.tx ? (s.url ? ext(s.url, short(s.tx), "mono") : short(s.tx)) : null, s.tx ? " " : null, WORD[s.state] || s.state, " ", clockOf(s.start, sk)],
+        [s.note, s.waiting ? `${s.waiting} more waiting` : null].filter(Boolean).join(" · "))
+    : lane("idle", "Posting", "idle", "nothing to post", null);
+  const last = ls ? lane("done", "Last settled", sp(ls.first, ls.last), [`${ls.legs} of ${ls.threshold}`, " · ", clockOf(ls.at, sk, " ago")],
+      ls.tx ? [ls.url ? ext(ls.url, short(ls.tx), "mono") : short(ls.tx), ls.ms != null ? ` · ${secs(ls.ms)} from sending to receipt` : ""] : null)
+    : lane("idle", "Last settled", null, o.noSettled || "none yet", null);
+  const box = (cls, title, kids) => h("section", {class:"ip " + cls, "aria-label":title}, h("h3", {class:"cap"}, title), kids);
+  clear(el).append(h("div", {class:"iphead"}, h("span", {class:"cap" + (o.live ? " live" : "")}, o.kicker || "In flight"), o.sub ? h("span", {class:"small"}, o.sub) : null,
+      o.stale ? h("span", {class:"small stale", role:"status"}, o.stale) : null),
+    h("div", {class:"ip3"}, box("blocks", "Blocks", blocks), box("prove", "Proving", [prover("zisk"), prover("airbender")]), box("settle", "Settled", [cur, last])));
 }
 // lane timeline for one range: seconds from a zero event
 function lanes(host, o){
@@ -522,6 +529,6 @@ if (typeof MutationObserver === "function") new MutationObserver(tighten).observ
 
 window.UI = {errors, FIGS, tighten, NS, $, h, s, clear, css, store, svgIcon, ext, int, fmt, ago, short, dur, secs, range, tail, clock, stamp, dayOf, timeOf, nearest, niceMax,
   glyph, mark, dash, shell, updated, chrome, applyTheme, cycleTheme, get mode(){ return mode; }, onTheme:f => themeHooks.push(f), get theme(){ return theme; },
-  note, tipShow, tipHide, chartTip, copyBtn, hash, refs, sources, endnote, dl, frame, emptyPlot, hover, endLabels, lines, columns, spark, track, stepper, flights, lanes, niceStep,
+  note, tipShow, tipHide, chartTip, copyBtn, hash, refs, sources, endnote, dl, frame, emptyPlot, hover, endLabels, lines, columns, spark, track, stepper, panels3, lanes, niceStep,
   SYS, legState, proofsOf, settleOf, ledger, foldAt, FOLD:15};
 })();

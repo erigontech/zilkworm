@@ -10,21 +10,21 @@
 <body>
 <header id="mast"></header>
 <main class="wrap">
-  <section class="hero" aria-label="Settlement now">
+  <section class="hero wide" aria-label="Settlement now">
     <div>
       <div class="kick"><span class="cap">EEZ</span><span class="pill" id="pill"><i></i>Loading</span><span class="upd"></span><span class="why" id="why"></span></div>
-      <div class="lede">Settled through, L2 block</div>
+      <div class="lede">Settled through, Gnosis block</div>
       <div class="display" id="hSettled"><span class="skel"></span></div>
       <p class="notlive hidden" id="notlive"></p>
       <p class="notlive hidden" id="err" role="status"></p>
     </div>
-    <div class="flight" id="flight"></div>
+    <div class="flight inflight" id="flight" aria-live="off"></div>
     <div id="track" style="grid-column:1/-1"></div>
   </section>
 
   <section class="sec first" aria-labelledby="winH">
     <div class="sech"><h2 id="winH">This run</h2><span class="sub" id="winSub">figures and charts for the run</span><span class="grow"></span>
-      <div class="seg runs" id="win" role="group" aria-label="Run for the figures, charts and batches"></div></div>
+      <div class="seg runs" id="win" role="group" aria-label="Run for the figures, charts and ranges"></div></div>
     <div class="figs" aria-label="Headline figures">
       <div class="fig"><span class="cap">Head</span><div class="v" id="tHead"><span class="skel"></span></div><div class="f" id="tHeadF">&nbsp;</div></div>
       <div class="fig"><span class="cap">Proved through</span><div class="v" id="tProved"><span class="skel"></span></div><div class="f" id="tProvedF">&nbsp;</div></div>
@@ -35,30 +35,30 @@
       <div class="fig"><span class="cap">Gas per settlement</span><div class="v" id="tGas"><span class="skel"></span></div><div class="f" id="tGasF">&nbsp;</div><svg class="spark" id="sGas"></svg></div>
     </div>
     <div class="charts">
-      <figure><figcaption><b>Request to both proofs</b><span class="sub">seconds from the composer's Finalize</span></figcaption>
-        <svg class="plot" id="cSettle" tabindex="0" role="img" aria-label="Seconds from the composer's Finalize request to both proofs, per batch; the batches table below holds the same values"></svg>
+      <figure><figcaption><b>Request to both proofs</b><span class="sub">seconds from the request</span></figcaption>
+        <svg class="plot" id="cSettle" tabindex="0" role="img" aria-label="Seconds from the request to both proofs, per range; the ranges table below holds the same values"></svg>
         <table class="pct" id="pct"></table></figure>
-      <figure><figcaption><b id="pvT">GPU work per batch</b><span class="sub" id="c2Sub">seconds</span>
+      <figure><figcaption><b id="pvT">GPU work per range</b><span class="sub" id="c2Sub">seconds</span>
         <span class="seg" id="pv" role="group" aria-label="What the chart shows"><button type="button" data-v="work" title="GPU stages of each proof, summed">GPU work</button><button type="button" data-v="ready" title="From the prover service's request to each proof returned, queue included">Proof time</button></span></figcaption>
-        <svg class="plot" id="cProve" tabindex="0" role="img" aria-label="GPU work per batch of ZisK and Airbender, or the time from the request to each proof; the batches table below holds the same values"></svg></figure>
-      <figure><figcaption><b>Blocks settled</b><span class="sub">share of L2 blocks, per batch</span></figcaption>
+        <svg class="plot" id="cProve" tabindex="0" role="img" aria-label="GPU work per range of ZisK and Airbender, or the time from the request to each proof; the ranges table below holds the same values"></svg></figure>
+      <figure><figcaption><b>Blocks settled</b><span class="sub">share of blocks, per range</span></figcaption>
         <div class="share"><b id="cShare">–</b><span id="cShareF"></span></div>
-        <svg class="plot" id="cCover" style="height:176px" tabindex="0" role="img" aria-label="Share of each batch's L2 blocks accepted on L1"></svg>
+        <svg class="plot" id="cCover" style="height:176px" tabindex="0" role="img" aria-label="Share of each range's blocks accepted by the EEZ registry"></svg>
         <div class="ckey"><span><i class="box" style="background:var(--ink)"></i>accepted</span><span><i class="box" style="background:var(--rule)"></i>not accepted</span></div></figure>
     </div>
   </section>
 
   <section class="sec" aria-labelledby="bH">
-    <div class="sech"><h2 id="bH">Batches</h2><span class="sub" id="bSub">newest first, in 10-minute bands; a line opens to its EEZ facts</span></div>
-    <p class="ctx under" id="bWhat">L2 blocks of the EEZ rollup, a separate chain from Gnosis. Gnosis ranges are on <a href="/proofs">Proofs</a>.</p>
-    <div id="batches" aria-busy="true"><div class="empty">Loading the batches.</div></div>
-    <div class="more hidden" id="moreRow"><button class="btn" id="older" type="button">Older batches</button></div>
+    <div class="sech"><h2 id="bH">Ranges</h2><span class="sub" id="bSub">newest first, in 10-minute bands; a line opens to its EEZ facts</span></div>
+    <p class="ctx under" id="bWhat">The Gnosis ranges of <a href="/proofs">Proofs</a>, with the same block numbers, as the EEZ registry on Sepolia accepts them.</p>
+    <div id="batches" aria-busy="true"><div class="empty">Loading the ranges.</div></div>
+    <div class="more hidden" id="moreRow"><button class="btn" id="older" type="button">Older ranges</button></div>
     <p class="small" id="bFoot" style="margin-top:12px"></p>
   </section>
 
   <section class="sec" aria-labelledby="aboutH">
     <div class="sech"><h2 id="aboutH">About this deployment</h2><span class="sub">notes, collapsed</span></div>
-    <p class="ctx about1" id="what">EEZ rollup batches proved by ZisK and Airbender from one guest program run, accepted 2 of 2 by the EEZ contract in one postAndVerifyBatch transaction.</p>
+    <p class="ctx about1" id="what">Gnosis Chain as an EEZ rollup (GIP-153). Its ranges are being registered with the EEZ registry on Sepolia; they will appear here with the same block numbers as Proofs.</p>
     <div class="notes" id="notes"></div>
   </section>
 
@@ -68,59 +68,54 @@
       <div class="prose">
         <h3>The protocol</h3>
         <p>EEZ is a protocol for synchronous composability between Ethereum and participating rollups: a call to a contract on another chain returns its result inside the caller's transaction, resolved against execution tables that a composer prepares in advance (EEZ walkthrough, section 1). On L1 the registry contract <code>EEZ</code> takes a rollup's batch in <code>postAndVerifyBatch</code>, verifies it with the proof systems the rollup selects, and then executes or queues the batch's entries.</p>
+        <h3>Gnosis Chain as the rollup</h3>
+        <p>Under GIP-153 Gnosis Chain joins EEZ as a rollup that settles on Ethereum; this demo settles on Sepolia. The registry knows Gnosis by a rollup ID and a state root. A Gnosis range is accepted when both proof systems verify the same public input hash <code>P</code> in one <code>postAndVerifyBatch</code> transaction; the registry then moves the Gnosis root to the range's last block. Block data and consensus stay with Gnosis in this demo: the proofs cover the execution of the blocks, not which fork is canonical or when a block is final.</p>
         <h3>How this prover plugs in</h3>
-        <p>The guest program proves, for a window of 1 to 64 L2 blocks, that each block is valid under the rollup's rules and that <code>P</code> is the public input hash of the one batch those blocks imply. ZisK and Airbender each prove the same run of the guest program. The rollup registers both as proof systems at threshold 2, so a batch is accepted only with both proofs. A batch here is what a range is on the Proofs page: the same columns, the same figures, the same charts.</p>
+        <p>The guest program re-executes a 10-block Gnosis range with Zilkworm and gives the range's public values, which bind the blocks it executed and the state it starts from and ends at. ZisK and Airbender each prove the same run of the guest program. Both are registered as proof systems at threshold 2, so a range is accepted only with both proofs. The ranges here are the ranges on Proofs, with the same block numbers.</p>
       </div>
-      <details><summary>Definitions: roles, the statement, batch shapes, timing</summary>
+      <details><summary>Definitions: roles and the statement</summary>
         <div class="defs">
           <h4>Roles</h4>
-          <p><b>Registry.</b> The L1 contract <code>EEZ</code>. It registers each rollup with an ID and a state root and takes batches in <code>postAndVerifyBatch</code>.</p>
-          <p><b>Rollup contract.</b> The rollup's policy contract on L1. It lists the allowed proof systems, one verification key each, and the threshold; <code>checkProofSystemsAndGetVkeys</code> reverts with <code>ThresholdNotMet</code> when a batch lists fewer proof systems than the threshold (multi-prover specification, "Threshold lives on the manager").</p>
+          <p><b>Registry.</b> The contract <code>EEZ</code> on Sepolia. It registers each rollup with an ID and a state root and takes its batches in <code>postAndVerifyBatch</code>.</p>
+          <p><b>Rollup contract.</b> Gnosis's policy contract on Sepolia. It lists the allowed proof systems, one verification key each, and the threshold; <code>checkProofSystemsAndGetVkeys</code> reverts with <code>ThresholdNotMet</code> when a batch lists fewer proof systems than the threshold (multi-prover specification, "Threshold lives on the manager").</p>
           <p><b>Proof system.</b> A contract with <code>verify(proof, publicInputsHash)</code>. EEZ calls it once per listed proof system; a false result or a revert aborts the whole batch.</p>
-          <p><b>Threshold.</b> The least number of proof systems a batch must list for the rollup. Every listed proof must verify. Here two proof systems are registered and the threshold is 2.</p>
-          <p><b>Composer.</b> The rollup node's component that builds a batch and its execution tables, streams each L2 block with its witness to the <code>ProveStream</code> service, sends one Finalize per proof system and posts the batch with both proofs in one L1 transaction.</p>
+          <p><b>Threshold.</b> The least number of proof systems a batch must list. Every listed proof must verify. Here two proof systems, ZisK and Airbender, and threshold 2.</p>
+          <p><b>Range prover.</b> Reads each 10-block Gnosis range with its witnesses from the Gnosis node, asks the prove server for a ZisK and an Airbender proof, and posts both in one transaction.</p>
           <h4>The statement</h4>
-          <p>For proof system k, EEZ computes <code>P = keccak256(shared ‖ acc_k)</code>. <code>shared</code> binds the hashes of all entries and static entries, the selected blob versioned hashes, <code>keccak256(callData)</code>, the per-rollup custom data hashes and an optional bound sender; <code>acc_k</code> binds the rollup IDs and verification keys assigned to k (multi-prover specification, "Per-PS publicInputsHash (two-stage)").</p>
-          <p>The guest program reads an <code>EEZ1</code> input and asserts: 1 to 64 blocks, each linked by hash and state root to its predecessor from the anchor block; each block valid under the rules record R; and <code>P</code> equal to the hash of the canonical batch from the anchor to the last block, under the verification key <code>keccak256(domain ‖ L1 chain ID ‖ registry ‖ keccak256(R))</code>. Both proof systems are registered with this key, so one <code>P</code> serves both.</p>
-          <h4>Batch shapes</h4>
-          <p><b>Timeless.</b> The rollup's custom data is empty, so <code>P</code> binds no L1 block. In these runs the batch data is one blob whose versioned hash <code>P</code> binds. The single entry moves the rollup's root from the anchor block to the last block.</p>
-          <p><b>Live.</b> The custom data is the including L1 block's timestamp and parent hash, so the proofs hold in that L1 block only. The last L2 block carries execution groups of type 0x45 transactions: an outbound group is a <code>loadExecutionTable</code> 0x45 transaction followed by one user transaction that calls out of the rollup; an inbound delivery is an <code>executeIncomingCrossChainCall</code> 0x45 transaction. A mixed batch carries both. Each group adds one entry to the root update entry.</p>
-          <h4>Batch numbers</h4>
-          <p>The rollup's L2 chain starts at block 1 when the registry registers it (rollup ID 1 on Sepolia). A batch covers L2 blocks a to b, where a is one past the last block of the previous accepted batch; when the batch is accepted, the registry moves the rollup's state root to that of block b. #N counts the run's accepted <code>postAndVerifyBatch</code> transactions in L1 order, from 1, so it stays the same when the page starts later. Reverted posts and proofs that were never posted get no number. Gnosis block numbers on the Proofs page count a different chain.</p>
-          <h4>Timing</h4>
-          <p>A live batch binds the parent of the L1 block that includes it, so its proofs cannot start before that parent is known, and both must be back before the composer's posting deadline in the same slot. The composer refuses a configuration whose proof time plus submission slack reaches the slot. The measured times do not fit the public L1's 12 s slot, so the devnet runs used slots of 48 to 120 s.</p>
+          <p>For proof system k, EEZ computes <code>P = keccak256(shared ‖ acc_k)</code>. <code>shared</code> binds the hashes of the batch's entries and its call data; <code>acc_k</code> binds the rollup IDs and verification keys assigned to k (multi-prover specification, "Per-PS publicInputsHash (two-stage)").</p>
+          <p>For a Gnosis range the guest program reads the 10 blocks with their witnesses, executes each under Gnosis's rules from its parent's state root, and checks that each block's hash and state root link to its predecessor. Its public values are what both proof systems prove; consensus and finality are not part of the statement.</p>
         </div>
       </details>
-      <div class="flowwrap"><svg class="flow" viewBox="0 0 640 304" role="img" aria-label="The rollup's composer streams blocks to the ProveStream service, the guest program computes P once, ZisK and Airbender each prove it, the composer posts both proofs in one L1 transaction, and the EEZ contract verifies both against a threshold of 2 before it runs the batch's entries">
+      <div class="flowwrap"><svg class="flow" viewBox="0 0 640 304" role="img" aria-label="The range prover reads each 10-block Gnosis range from the Gnosis node and asks the prove server for proofs, the guest program runs once, ZisK and Airbender each prove it, the range prover posts both proofs in one Sepolia transaction, and the EEZ registry verifies both against a threshold of 2 before it moves the Gnosis root">
         <defs><marker id="ah" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0l8 4-8 4z" fill="var(--ink2)"/></marker></defs>
         <rect class="lanebg" x="0" y="0" width="190" height="222"/><rect class="lanebg" x="202" y="0" width="438" height="222"/><rect class="lanebg" x="0" y="234" width="640" height="70"/>
-        <text class="lane" x="12" y="19">ROLLUP NODE</text><text class="lane" x="214" y="19">ZILKWORM PROVER</text><text class="lane" x="12" y="273">L1</text>
-        <rect class="b" x="12" y="30" width="166" height="40"/><text x="22" y="47">Sequencer</text><text class="s" x="22" y="62">produces L2 blocks</text>
-        <rect class="b" x="12" y="100" width="166" height="62"/><text x="22" y="118">Composer</text><text class="s" x="22" y="134">builds the batch, asks for</text><text class="s" x="22" y="148">proofs, posts to L1</text>
+        <text class="lane" x="12" y="19">GNOSIS</text><text class="lane" x="214" y="19">ZILKWORM PROVER</text><text class="lane" x="12" y="273">SEPOLIA</text>
+        <rect class="b" x="12" y="30" width="166" height="40"/><text x="22" y="47">Gnosis node</text><text class="s" x="22" y="62">blocks and witnesses</text>
+        <rect class="b" x="12" y="100" width="166" height="62"/><text x="22" y="118">Range prover</text><text class="s" x="22" y="134">takes 10 blocks, asks for</text><text class="s" x="22" y="148">proofs, posts to Sepolia</text>
         <path class="a" d="M95 70v28" marker-end="url(#ah)"/>
-        <rect class="b" x="214" y="30" width="414" height="40"/><text x="224" y="47">ProveStream service</text><text class="s" x="224" y="62">takes each block with its witness, answers Finalize with a proof</text>
-        <rect class="b" x="214" y="88" width="414" height="40"/><text x="224" y="105">Guest program, EEZ1 input</text><text class="s" x="224" y="120">one run re-executes the batch and gives its hash P</text>
-        <rect class="b" x="214" y="146" width="201" height="54"/><rect x="214" y="146" width="4" height="54" fill="var(--zisk)"/><text x="226" y="164">ZisK proof system</text><text class="s" x="226" y="180">proof of P, <tspan id="fZisk">6.8 kB</tspan></text><text class="s" x="226" y="193">GPU 0</text>
-        <rect class="b" x="427" y="146" width="201" height="54"/><rect x="427" y="146" width="4" height="54" fill="var(--air)"/><text x="439" y="164">Airbender proof system</text><text class="s" x="439" y="180">proof of P, <tspan id="fAir">64.7 kB</tspan></text><text class="s" x="439" y="193">GPU 1</text>
+        <rect class="b" x="214" y="30" width="414" height="40"/><text x="224" y="47">Prove server</text><text class="s" x="224" y="62">takes the range with its witnesses, answers with a proof per system</text>
+        <rect class="b" x="214" y="88" width="414" height="40"/><text x="224" y="105">Guest program</text><text class="s" x="224" y="120">one run re-executes the 10 blocks and gives their public values</text>
+        <rect class="b" x="214" y="146" width="201" height="54"/><rect x="214" y="146" width="4" height="54" fill="var(--zisk)"/><text x="226" y="164">ZisK proof system</text><text class="s" x="226" y="180">proof, <tspan id="fZisk">6.8 kB</tspan></text><text class="s" x="226" y="193">GPU 0</text>
+        <rect class="b" x="427" y="146" width="201" height="54"/><rect x="427" y="146" width="4" height="54" fill="var(--air)"/><text x="439" y="164">Airbender proof system</text><text class="s" x="439" y="180">proof, <tspan id="fAir">64.7 kB</tspan></text><text class="s" x="439" y="193">GPU 1</text>
         <path class="a" d="M178 112h12v-62h22" marker-end="url(#ah)"/>
         <path class="a" d="M421 70v16" marker-end="url(#ah)"/>
         <path class="a" d="M314 128v16" marker-end="url(#ah)"/><path class="a" d="M527 128v16" marker-end="url(#ah)"/>
         <path class="a" d="M527 200v11h-213"/><path class="a" d="M314 200v11h-184v-47" marker-end="url(#ah)"/>
         <text class="s" x="138" y="206">2 proofs</text>
         <path class="a" d="M50 162v80" marker-end="url(#ah)"/><text class="s" x="56" y="229">one transaction</text>
-        <rect class="b" x="36" y="244" width="170" height="50"/><text x="46" y="264">EEZ contract</text><text class="s" x="46" y="280">postAndVerifyBatch</text>
-        <rect class="b" x="226" y="244" width="232" height="50"/><text x="236" y="264">verify(proof, P) on each proof system</text><text class="s" x="236" y="280"><tspan id="fThr">threshold 2 of 2</tspan>, else the batch reverts</text>
-        <rect class="b" x="478" y="244" width="150" height="50"/><text x="488" y="264">Entries</text><text class="s" x="488" y="280">run now or queue</text>
+        <rect class="b" x="36" y="244" width="170" height="50"/><text x="46" y="264">EEZ registry</text><text class="s" x="46" y="280">postAndVerifyBatch</text>
+        <rect class="b" x="226" y="244" width="232" height="50"/><text x="236" y="264">verify(proof, P) on each proof system</text><text class="s" x="236" y="280"><tspan id="fThr">threshold 2 of 2</tspan>, else it reverts</text>
+        <rect class="b" x="478" y="244" width="150" height="50"/><text x="488" y="264">Gnosis root</text><text class="s" x="488" y="280">moves to the last block</text>
         <path class="a" d="M206 269h18" marker-end="url(#ah)"/><path class="a" d="M458 269h18" marker-end="url(#ah)"/>
       </svg></div>
       <ol class="flowlist">
-        <li><b>Sequencer</b> produces L2 blocks.</li>
-        <li><b>Composer</b> builds the batch, streams each block with its witness to the ProveStream service and asks for proofs.</li>
-        <li><b>Guest program</b>, EEZ1 input: one run re-executes the batch and gives its hash P.</li>
-        <li><b>ZisK</b> and <b>Airbender</b> proof systems each prove P (GPU 0 and GPU 1).</li>
-        <li>The composer posts both proofs in <b>one L1 transaction</b> to the EEZ contract, postAndVerifyBatch.</li>
-        <li>The contract runs <b>verify(proof, P)</b> on each proof system: threshold 2 of 2, else the batch reverts.</li>
-        <li>The batch's <b>entries</b> run now or queue.</li>
+        <li>The <b>Gnosis node</b> gives the blocks and their witnesses.</li>
+        <li>The <b>range prover</b> takes 10 blocks and asks the prove server for proofs.</li>
+        <li>The <b>guest program</b> re-executes the 10 blocks once and gives their public values.</li>
+        <li><b>ZisK</b> and <b>Airbender</b> each prove that run (GPU 0 and GPU 1).</li>
+        <li>The range prover posts both proofs in <b>one Sepolia transaction</b> to the EEZ registry, postAndVerifyBatch.</li>
+        <li>The registry runs <b>verify(proof, P)</b> on each proof system: threshold 2 of 2, else it reverts.</li>
+        <li>The <b>Gnosis root</b> in the registry moves to the range's last block.</li>
       </ol>
     </div>
   </section>
@@ -190,7 +185,12 @@ function fixChains(v){
 const winPub = sel => D.window_public != null && (D.window || {}).selected === sel ? !!D.window_public : sel === "all" ? (D.runs || []).some(r => isPub(r.label)) : isPub(sel);
 
 // ---------- hero, pill, figures
+const PEND = () => !!(D && D.display && D.display.pending);
 function state(){
+  if (PEND()){
+    const p = clear($("pill")); p.className = "pill idle"; p.append(h("i"), "Connecting Gnosis");
+    $("why").textContent = "ranges appear here once the EEZ registry accepts the first Gnosis range"; $("notlive").classList.add("hidden"); return;
+  }
   const d = D, dv = d.devnet || {}, sv = d.service || {}, run = d.run || {}, all = d.all || {};
   const won = all.batches ? `${int(all.two_of_two)} batch${all.two_of_two === 1 ? "" : "es"} accepted 2 of 2 in ${int(all.runs)} run${all.runs === 1 ? "" : "s"}` : "No batch recorded yet";
   const pub = PUBLIC_L1[dv.l1_chain_id];
@@ -217,28 +217,27 @@ function figures(){
   const v = V, d = D, now = d.now, head = v.head, ls = v.last_settlement, t = (v.series || {}).totals || {};
   clear($("hSettled")).append(int(v.settled_through), h("small", null, rollName()));
   const behind = n => n == null || head == null ? null : Math.max(0, head - n);
-  UI.track($("track"), {settled:v.settled_through, proved:v.proved_through, head, unit:"L2 blocks", tickName:"batch", ticks:(v.items || []).map(i => i.last).filter(x => x != null), history:60,
-    headFoot:"last L2 block in a batch", provedFoot:"L2 block", settledFoot:"L2 block"});
+  UI.track($("track"), {settled:v.settled_through, proved:v.proved_through, head, unit:"blocks", tickName:"range", ticks:(v.items || []).map(i => i.last).filter(x => x != null), history:60,
+    headFoot:"last block in a range", provedFoot:"Gnosis block", settledFoot:"Gnosis block"});
   flight();
-  $("tHead").textContent = int(head); $("tHeadF").textContent = "last L2 block in a batch";
+  $("tHead").textContent = int(head); $("tHeadF").textContent = head != null ? "last Gnosis block in a range" : " ";
   $("tProved").textContent = int(v.proved_through); $("tProvedF").textContent = behind(v.proved_through) != null ? `${int(behind(v.proved_through))} behind the head` : " ";
   $("tSettled").textContent = int(v.settled_through); $("tSettledF").textContent = behind(v.settled_through) != null ? `${int(behind(v.settled_through))} behind the head` : " ";
   if (ls){ $("tLast").textContent = ago(now - ls.at); clear($("tLastF")).append(`${range(ls.first, ls.last)} on `, onChain(ls)); }
   else { $("tLast").textContent = "None yet"; $("tLastF").textContent = " "; }
   clear($("tTwo")).append(int(t.two), h("small", null, `of ${int(t.ranges)}`));
-  feet($("tTwoF"), [t.ranges && t.ranges > t.two ? "batches; the rest in Incidents" : "every batch verified by both"]);
-  if (t.blocks){ clear($("tCov")).append(fmt(100 * t.settled_blocks / t.blocks, t.settled_blocks === t.blocks ? 0 : 1), h("small", null, "%")); $("tCovF").textContent = `${int(t.settled_blocks)} of ${int(t.blocks)} L2 blocks`; }
+  feet($("tTwoF"), [t.ranges && t.ranges > t.two ? "ranges; the rest in Incidents" : t.ranges ? "every range verified by both" : null]);
+  if (t.blocks){ clear($("tCov")).append(fmt(100 * t.settled_blocks / t.blocks, t.settled_blocks === t.blocks ? 0 : 1), h("small", null, "%")); $("tCovF").textContent = `${int(t.settled_blocks)} of ${int(t.blocks)} blocks`; }
   else { $("tCov").textContent = "–"; $("tCovF").textContent = " "; }
-  if (t.gas_p50 != null){ clear($("tGas")).append(fmt(t.gas_p50/1e6, 2), h("small", null, "M gas")); $("tGasF").textContent = "median batch gas"; $("tGasF").title = `p50, ${NEAREST}`; }
+  if (t.gas_p50 != null){ clear($("tGas")).append(fmt(t.gas_p50/1e6, 2), h("small", null, "M gas")); $("tGasF").textContent = "median gas per settlement"; $("tGasF").title = `p50, ${NEAREST}`; }
   else { $("tGas").textContent = "–"; $("tGasF").textContent = " "; }
   const ps = Object.fromEntries((d.proof_systems || []).map(x => [x.name, x]));
   if (ps.ZisK && ps.ZisK.proof_bytes) $("fZisk").textContent = kb(ps.ZisK.proof_bytes);
   if (ps.Airbender && ps.Airbender.proof_bytes) $("fAir").textContent = kb(ps.Airbender.proof_bytes);
   if (d.threshold) $("fThr").textContent = `threshold ${d.threshold} of ${(d.proof_systems || []).length || d.threshold}`;
 }
-// in flight: every batch on its way, from the prover service's events, the L2 head and the L1 record, polled on its own
+// in flight: the three panels from the Gnosis feed in the EEZ registry, polled on its own
 let F = null, fOk = 0;
-const FST = {collecting:"collecting L2 blocks", proving:"proving", settling:"posting", settled:"settled 2 of 2", failed:"reverted"};
 async function pollFlight(){
   let wait = (F && F.poll_s) || 3;
   try {
@@ -252,18 +251,17 @@ async function pollFlight(){
   setTimeout(pollFlight, wait * 1000);
 }
 function flight(){
-  if (!F) return;
-  const E = F.eez || {}, skew = F.now - fOk / 1000, age = (Date.now() - fOk) / 1000;
-  const items = (E.items || []).map(i => Object.assign({}, i, {seq:(V && (V.items || []).find(x => x.first === i.first && x.last === i.last) || {eez:{}}).eez.seq}));
-  UI.flights($("flight"), items, {skew, colors:{ZisK:"z", Airbender:"a"}, title:i => `Batch ${i.seq != null ? `#${i.seq} · ` : ""}${span(i)}`,
-    state:i => FST[i.state] || i.state, sub:E.paused ? "paused" : "L2 blocks of the EEZ rollup", stale:age > 6 ? `no update for ${dur(age)}` : null});
+  const E = (F && F.eez) || {}, skew = F ? F.now - fOk / 1000 : 0, age = F ? (Date.now() - fOk) / 1000 : 0;
+  UI.panels3($("flight"), E.panels, {skew, span:range, live:!!E.panels && age <= 6, sub:E.panels ? "Gnosis ranges on their way to the EEZ registry" : "the Gnosis feed is not connected yet",
+    noBlocks:"no Gnosis feed yet", noProver:"no range for the registry yet", noSettled:"no range accepted yet", stale:E.panels && age > 6 ? `data ${dur(age)} old` : null});
 }
 function winSeg(){
   const ch = (V.window || {}).choices || [], sel = (V.window || {}).selected;
   clear($("win")).append(...ch.map(c => h("button", {type:"button", "aria-pressed":String(c === sel), "data-r":c, title:c}, runName(c))));
+  if (PEND()){ $("winH").textContent = "Gnosis in EEZ"; $("winSub").textContent = "figures and charts fill in once the registry accepts a range"; return; }
   const r = (D.runs || []).find(x => x.label === sel);
   $("winH").textContent = sel === "all" ? "Every run" : isPub(sel) ? `The ${pubName(sel)} run` : `Devnet run ${sel}`;
-  $("winSub").textContent = sel === "all" ? "figures and charts for every recorded run" : [r && r.l1_slot_s ? `L1 slot ${r.l1_slot_s} s` : null, r && r.l2_block_s ? `L2 block ${r.l2_block_s} s` : null, r && r.shapes ? r.shapes.join(", ") : null].filter(Boolean).join(" · ");
+  $("winSub").textContent = sel === "all" ? "figures and charts for every recorded run" : [r && r.l1_slot_s ? `L1 slot ${r.l1_slot_s} s` : null, r && r.shapes ? r.shapes.join(", ") : null].filter(Boolean).join(" · ");
 }
 $("win").onclick = e => { const b = e.target.closest("button"); if (!b) return; RUN = b.dataset.r; store.set("zdash.eezrun", RUN); open.clear(); tick(); };
 
@@ -274,22 +272,22 @@ function charts(){
   const sec = v => v == null ? null : v/1000;
   const pts = S.points.map(p => ({first:p[0], last:p[1], t:p[2] ?? at.get(`${p[0]}-${p[1]}`), proved:p[5], zt:sec(p[3]), at:sec(p[4]), zw:sec(p[10]), aw:sec(p[11]), gas:p[9]})).filter(p => p.t != null);
   const ts = pts.map(p => p.t), x0 = ts.length ? Math.min(...ts) : D.now - 3600, x1 = ts.length ? Math.max(...ts) : D.now, pad = Math.max(60, (x1 - x0) * .03);
-  const base = {x0:x0 - pad, x1:x1 + pad, brk:1800, unit:"s", endFmt:v => dur(v), title:p => `Batch ${range(p.first, p.last)} · ${stamp(p.t)}`};
+  const base = {x0:x0 - pad, x1:x1 + pad, brk:1800, unit:"s", endFmt:v => dur(v), title:p => `Range ${range(p.first, p.last)} · ${stamp(p.t)}`}, none = x => PEND() ? "no data yet" : x;
   const lp = ((S.totals || {}).latency || {}).proved || {};
   UI.lines($("cSettle"), pts, [{key:"proved", color:"--ink", label:"both", area:true}],
-    Object.assign({}, base, {none:"no batch accepted 2 of 2 in this run", refs:lp.p50 != null ? [{v:lp.p50, label:`p50 ${dur(lp.p50)}`}] : [],
+    Object.assign({}, base, {none:none("no range accepted 2 of 2 yet"), refs:lp.p50 != null ? [{v:lp.p50, label:`p50 ${dur(lp.p50)}`}] : [],
       tip:p => [[dur(p.proved), "both proofs in", "--ink"], [dur(p.zt), "ZisK proof", "--zisk"], [dur(p.at), "Airbender proof", "--air"]]}));
   const w = v => v == null ? "no stage data" : dur(v);
   if (PV === "work") UI.lines($("cProve"), pts, [{key:"zw", color:"--zisk", label:"ZisK", area:true}, {key:"aw", color:"--air", label:"Airbender"}],
-    Object.assign({}, base, {none:"no stage data in this run", tip:p => [[w(p.zw), "ZisK GPU work", "--zisk"], [w(p.aw), "Airbender GPU work", "--air"], [dur(p.zt), "ZisK request to proof"], [dur(p.at), "Airbender request to proof"]]}));
+    Object.assign({}, base, {none:none("no stage data"), tip:p => [[w(p.zw), "ZisK GPU work", "--zisk"], [w(p.aw), "Airbender GPU work", "--air"], [dur(p.zt), "ZisK request to proof"], [dur(p.at), "Airbender request to proof"]]}));
   else UI.lines($("cProve"), pts, [{key:"zt", color:"--zisk", label:"ZisK", area:true}, {key:"at", color:"--air", label:"Airbender"}],
-    Object.assign({}, base, {none:"no proof time in this run", tip:p => [[dur(p.zt), "ZisK request to proof", "--zisk"], [dur(p.at), "Airbender request to proof", "--air"], [w(p.zw), "ZisK GPU work"], [w(p.aw), "Airbender GPU work"]]}));
-  $("pvT").textContent = PV === "work" ? "GPU work per batch" : "Request to each proof";
+    Object.assign({}, base, {none:none("no proof time"), tip:p => [[dur(p.zt), "ZisK request to proof", "--zisk"], [dur(p.at), "Airbender request to proof", "--air"], [w(p.zw), "ZisK GPU work"], [w(p.aw), "Airbender GPU work"]]}));
+  $("pvT").textContent = PV === "work" ? "GPU work per range" : "Request to each proof";
   $("c2Sub").textContent = PV === "work" ? "sum of GPU stages, seconds" : "seconds, queue included";
   for (const b of $("pv").querySelectorAll("button")) b.setAttribute("aria-pressed", String(b.dataset.v === PV));
   const t = S.totals || {};
   $("cShare").textContent = t.blocks ? fmt(100 * t.settled_blocks / t.blocks, t.settled_blocks === t.blocks ? 0 : 1) + "%" : "–";
-  $("cShareF").textContent = t.blocks ? `${int(t.settled_blocks)} of ${int(t.blocks)} L2 blocks in an accepted batch` : "";
+  $("cShareF").textContent = t.blocks ? `${int(t.settled_blocks)} of ${int(t.blocks)} blocks in an accepted range` : "";
   UI.columns($("cCover"), (S.coverage || []).filter(c => c[0] != null), null, {x0:base.x0, x1:base.x1, now:D.now, H:176});
   UI.spark($("sTwo"), pts.map(p => p.proved)); UI.spark($("sGas"), pts.map(p => p.gas));
   const tb = clear($("pct"));
@@ -299,14 +297,11 @@ function charts(){
 $("pv").onclick = e => { const b = e.target.closest("button"); if (!b) return; PV = b.dataset.v; charts(); };
 
 // ---------- batches
-const TWO_NOTE = "The ZisK proof of P and the Airbender proof of P, both verified by the EEZ contract in one postAndVerifyBatch transaction at threshold 2.\nZisK wrap: pairing-based SNARK.\nAirbender wrap: hash-based, post-quantum safe.";
-const BATCH_NOTE = "L2 blocks of the EEZ rollup, a separate chain from Gnosis. Gnosis ranges are on Proofs.\n#N is the batch's place in the run's order on L1.";
-const ord = r => (r.eez || {}).seq;
+const TWO_NOTE = "The ZisK proof of P and the Airbender proof of P, both verified by the EEZ registry in one postAndVerifyBatch transaction at threshold 2.\nZisK wrap: pairing-based SNARK.\nAirbender wrap: hash-based, post-quantum safe.";
+const RANGE_NOTE = "Gnosis block numbers: the first and last block of the range, as on Proofs";
 const span = r => r.first == null ? "–" : r.first === r.last ? int(r.first) : `${int(r.first)}–${int(r.last)}`;
-const batchLabel = r => ord(r) != null ? [h("span", {class:"ord"}, `#${ord(r)}`), " · ", span(r)] : span(r);
 const l1Block = r => `${PUBLIC_L1[(r.settlement || {}).chain_id] || "L1"} block`;
-const rollName = () => { const id = (D.service || {}).rollup_id, sel = (V.window || {}).selected;
-  return sel === "all" ? "" : winPub(sel) ? `EEZ rollup${id != null ? " " + id : ""} on ${pubName(sel)}` : "EEZ rollup on a local devnet"; };
+const rollName = () => "Gnosis in EEZ";
 const legTitle = r => { const e = r.eez || {}; return e.signer_only ? "one proof: the reference signer (ECDSAProofSystem), before both proof systems were registered" : ["zisk", "airbender"].map(k => `${SYS[k][0]}: ${UI.legState(r[k])}.`).join("\n"); };
 function legLine(name, color, l){
   if (!l) return null;
@@ -325,8 +320,8 @@ function laneOf(host, r){
     const segs = stg(l).map((g, i) => Object.assign(g, {fill:SYS[k][1], op:i % 2 ? .75 : .4}));
     return {name:nm, color:SYS[k][1], segs:segs.length ? segs : [{a:0, b:l.ms/1000, fill:SYS[k][1], op:.5}], marks:[{t:l.ms/1000}], text:`proof in ${secs(l.ms)}`, textAt:l.ms/1000}; };
   const ends = ["zisk", "airbender"].map(k => e[k] ? e[k].ms/1000 : 0), mx = Math.max(1, ...ends, (e.request_ms || 0)/1000), s = r.settlement || {};
-  UI.lanes(host, {x0:-mx * .08, x1:mx * 1.3, zero:"0 = the composer's Finalize request", label:"Timeline of the batch: blocks, ZisK proof, Airbender proof, settlement",
-    lanes:[{name:"Blocks", text:r.blocks ? `${int(r.blocks)} L2 blocks streamed before the request` : "–", textAt:0}, lane("zisk", "ZisK"), lane("airbender", "Airbender"),
+  UI.lanes(host, {x0:-mx * .08, x1:mx * 1.3, zero:"0 = the proof request", label:"Timeline of the range: blocks, ZisK proof, Airbender proof, settlement",
+    lanes:[{name:"Blocks", text:r.blocks ? `${int(r.blocks)} blocks before the request` : "–", textAt:0}, lane("zisk", "ZisK"), lane("airbender", "Airbender"),
       {name:"Settlement", marks:e.request_ms != null ? [{t:e.request_ms/1000}] : [], text:e.status === "accepted" ? `both proofs in ${secs(e.request_ms)}; accepted in ${l1Block(r)} ${int(e.l1_block)}${s.at ? ", " + stamp(s.at) : ""}` : e.status === "reverted" ? "reverted" : "not posted", textAt:e.request_ms != null ? e.request_ms/1000 : 0}]});
 }
 function detail(r){
@@ -335,11 +330,11 @@ function detail(r){
   const acc = e.status === "accepted" ? (e.threshold != null ? `${e.proofs ?? "?"} of ${e.threshold}, accepted` : `${e.proofs ?? "?"} proofs, accepted`) : e.status === "reverted" ? "reverted" : e.zisk && e.airbender ? "proved, no post" : "one proof, no post";
   return h("div", null, tl, h("div", {class:"dgrid wide", style:"grid-template-columns:minmax(0,1fr)"},
     h("div", {class:"facts"},
-      h("div", null, h("h3", null, e.seq != null ? `Batch #${e.seq}` : "Batch"), h("p", null, h("b", null, cap(e.shape) || "shape not recorded"), ` · run ${e.run || "–"}`, r.blocks ? ` · ${int(r.blocks)} L2 blocks` : "", e.txs != null ? ` · ${int(e.txs)} txs` : "", groups(e) ? ` · ${groups(e)}` : "", e.entries != null ? ` · ${e.entries} entr${e.entries === 1 ? "y" : "ies"}` : ""),
-        h("p", null, [e.input_bytes ? `guest input ${kb(e.input_bytes)}` : null, e.emu_steps ? `${fmt(e.emu_steps/1e6, 2)} M emulator steps` : null, e.request_ms != null ? `both proofs in ${secs(e.request_ms)} from Finalize` : null].filter(Boolean).join(" · ")),
+      h("div", null, h("h3", null, `Range ${span(r)}`), h("p", null, h("b", null, cap(e.shape) || "shape not recorded"), ` · run ${e.run || "–"}`, r.blocks ? ` · ${int(r.blocks)} blocks` : "", e.txs != null ? ` · ${int(e.txs)} txs` : "", groups(e) ? ` · ${groups(e)}` : "", e.entries != null ? ` · ${e.entries} entr${e.entries === 1 ? "y" : "ies"}` : ""),
+        h("p", null, [e.input_bytes ? `guest input ${kb(e.input_bytes)}` : null, e.emu_steps ? `${fmt(e.emu_steps/1e6, 2)} M emulator steps` : null, e.request_ms != null ? `both proofs in ${secs(e.request_ms)} from the request` : null].filter(Boolean).join(" · ")),
         e.p ? h("p", null, "P ", h("span", {class:"txl"}, e.p)) : null),
       h("div", null, h("h3", null, `On ${PUBLIC_L1[s.chain_id] || "L1"}`), h("p", null, h("b", null, acc), e.l1_block != null ? ` · ${l1Block(r)} ${int(e.l1_block)}` : "", s.at ? ` · ${stamp(s.at)}` : ""),
-        h("p", null, [e.gas_used != null ? `batch gas ${int(e.gas_used)}` : null, e.calldata_bytes ? `calldata ${kb(e.calldata_bytes)}` : null].filter(Boolean).join(" · ")),
+        h("p", null, [e.gas_used != null ? `gas ${int(e.gas_used)}` : null, e.calldata_bytes ? `calldata ${kb(e.calldata_bytes)}` : null].filter(Boolean).join(" · ")),
         e.l1_tx ? h("p", null, s.url ? ext(s.url, e.l1_tx, "txl") : h("span", {class:"txl"}, e.l1_tx)) : null,
         e.proof_systems ? h("p", null, "proof systems ", e.proof_systems.map(x => short(x)).join(", ")) : null),
       legLine("ZisK", "--zisk", e.zisk), legLine("Airbender", "--air", e.airbender))));
@@ -350,34 +345,34 @@ function eezProofs(r){
   if (e.status === "accepted" && e.proofs != null && e.proofs < 2) return {kind:"idle", text:`${e.proofs} of 2`, legs:[e.zisk ? "on" : "no", e.airbender ? "on" : "no"]};
   return UI.proofsOf(r);
 }
-const CFG = {noun:"Batch", head:"Batch (L2 blocks)", headNote:BATCH_NOTE, label:batchLabel, proofsOf:eezProofs, twoNote:TWO_NOTE, legTitle, timeOf:r => (r.settlement || {}).at ?? null, keyOf:r => r.eez && r.eez.key || `${r.first}-${r.last}`, open,
-  timeNote:"Time of the L1 block holding the postAndVerifyBatch transaction", proofsHead:"ZisK and Airbender proofs of P; hover 2 of 2 for what each is",
-  readyNote:"from the composer's Finalize request to both proofs returned", settledNote:"accepted on L1 by the EEZ contract", settleInNote:"not recorded for EEZ batches",
+const CFG = {noun:"Range", headNote:RANGE_NOTE, label:span, proofsOf:eezProofs, twoNote:TWO_NOTE, legTitle, timeOf:r => (r.settlement || {}).at ?? null, keyOf:r => r.eez && r.eez.key || `${r.first}-${r.last}`, open,
+  timeNote:"Time of the Sepolia block holding the postAndVerifyBatch transaction", proofsHead:"ZisK and Airbender proofs of P; hover 2 of 2 for what each is",
+  readyNote:"from the request to both proofs returned", settledNote:"accepted by the EEZ registry on Sepolia", settleInNote:"not recorded yet",
   headLine:() => "", toggle:key => { if (open.has(key)) open.delete(key); else open.set(key, 1); paint(); }, detail:r => detail(r)};
 let shown = UI.FOLD;
 function paint(){
   const rows = V.items || [], k = UI.foldAt(rows, CFG.timeOf, shown), items = rows.slice(0, k), host = $("batches");
   $("moreRow").classList.toggle("hidden", k >= rows.length);
-  if (items.length) UI.ledger(host, items, Object.assign(CFG, {now:D.now}));
-  else clear(host).append(h("div", {class:"empty"}, D.configured ? "No batch recorded yet." : "The tracker has no EEZ source configured."));
+  UI.ledger(host, items, Object.assign(CFG, {now:D.now}));
+  if (!items.length) host.append(h("p", {class:"empty"}, "No Gnosis range accepted through the EEZ registry yet"));
   host.setAttribute("aria-busy", "false");
   const all = D.all || {};
-  $("bFoot").textContent = all.batches ? `Recorded: ${int(all.batches)} batches in ${int(all.runs)} runs; ${int(all.accepted)} accepted on L1, ${int(all.two_of_two)} of them 2 of 2` + (all.proved ? `; ${int(all.proved)} proved, not posted` : "") + (all.reverted ? `; ${int(all.reverted)} reverted` : "") + "." : "";
+  $("bFoot").textContent = PEND() ? "" : all.batches ? `Recorded: ${int(all.batches)} batches in ${int(all.runs)} runs; ${int(all.accepted)} accepted on L1, ${int(all.two_of_two)} of them 2 of 2` + (all.proved ? `; ${int(all.proved)} proved, not posted` : "") + (all.reverted ? `; ${int(all.reverted)} reverted` : "") + "." : "";
 }
 
 // ---------- about
-const NOTES = [["cost", "Cost", "batch gas, calldata and proof times of every accepted 2 of 2 batch"], ["psys", "Proof systems", "registered proof systems, wraps and keys"],
+const NOTES = [["cost", "Cost", "gas, calldata and proof times of every range accepted 2 of 2"], ["psys", "Proof systems", "registered proof systems, wraps and keys"],
   ["ver", "Verify it yourself", "shapes accepted on the devnet and the negative checks"], ["srcs", "Sources and versions", "guest program, ZisK, Airbender, EEZ sources"],
-  ["gloss", "Terms", "what each column and fact means"], ["inc", "Incidents", "earlier phases, signer-only and reverted batches"]];
+  ["gloss", "Terms", "what each column and fact means"], ["inc", "Incidents", "reverted posts"]];
 NOTES.forEach(([id, t, sub], i) => $("notes").append(UI.endnote(id, String(i + 1), t, sub)));
 const mid = o => o && o.p50 != null ? `${secs(o.p50)}` + (o.p90 != null && o.p90 !== o.p50 ? ` · p90 ${secs(o.p90)}` : "") : "–";
 function costPanel(){
   const t = D.totals || {}, ps = D.proof_systems || [];
-  clear($("costBody")).append(dl([["Batch gas", t.gas && t.gas.p50 != null ? `${int(t.gas.p50)} median · p90 ${int(t.gas.p90)} (the whole postAndVerifyBatch: both verify calls, the entries, the blob hash check and calldata)` : "–"],
-    ["Calldata per batch", t.calldata && t.calldata.p50 != null ? `${kb(t.calldata.p50)} median · p90 ${kb(t.calldata.p90)}` : "–"],
-    ["Both proofs in", mid(t.request_ms) + " (from the composer's Finalize request)"], ["ZisK proof", mid(t.zisk_ms)], ["Airbender proof", mid(t.airbender_ms)],
+  clear($("costBody")).append(dl([["Gas per settlement", t.gas && t.gas.p50 != null ? `${int(t.gas.p50)} median · p90 ${int(t.gas.p90)} (the whole postAndVerifyBatch: both verify calls, the entries, the blob hash check and calldata)` : "–"],
+    ["Calldata per range", t.calldata && t.calldata.p50 != null ? `${kb(t.calldata.p50)} median · p90 ${kb(t.calldata.p90)}` : "–"],
+    ["Both proofs in", mid(t.request_ms) + " (from the request)"], ["ZisK proof", mid(t.zisk_ms)], ["Airbender proof", mid(t.airbender_ms)],
     ...ps.filter(x => x.verify_gas).map(x => [`${x.name} verify gas`, int(x.verify_gas)])]),
-    h("p", null, "Medians and p90 by nearest rank over every batch accepted 2 of 2."));
+    h("p", null, "Medians and p90 by nearest rank over every range accepted 2 of 2."));
 }
 const WRAP = {ZisK:["pilfflonk over BN254", "pairing-based SNARK on a universal powers-of-tau SRS (trusted setup); not post-quantum safe"],
   Airbender:["GKR + WHIR over Proth120, keccak256 Merkle commitments", "hash-based: no pairing, no trusted setup, so post-quantum safe. Soundness under the pessimistic conjecture, not proven"]};
@@ -402,14 +397,13 @@ function verifyPanel(){
     h("p", null, `Slot on the public L1: ${pub} s.` + (best != null ? ` The fastest live shape takes ${secs(best)} median from Finalize to both proofs, so a live batch cannot meet a ${pub} s slot today; the devnet runs used longer slots.` : "")),
     h("p", null, "Negative checks on the same contracts: one proof alone, another batch's proofs, a flipped proof byte, another blob and, for live batches, another L1 parent were each rejected."));
 }
-const LEGEND = [["Batch (L2 blocks)", "#N, the batch's place in the run's order of accepted batches on L1, then its first and last L2 block"],
-  ["L2 block", "A block of the EEZ rollup's own chain, numbered from 1 when the rollup was registered. Not a Gnosis block"], ["Time (UTC)", "Timestamp of the L1 block holding the postAndVerifyBatch transaction"],
-  ["Proofs", "Proofs in the postAndVerifyBatch transaction; 2 of 2 is one ZisK and one Airbender proof of the same P"], ["Proofs ready", "From the composer's Finalize request to both proofs returned: the longer of its two Finalize calls, input build and emulator run included"],
-  ["Settled", "Accepted on L1: the transaction succeeded, every listed proof verified and their number met the threshold. Reverted and not posted are stated as such"],
-  ["Settled in", "Not recorded for EEZ batches"], ["Transaction", "Hash of the postAndVerifyBatch transaction"],
-  ["Run", "The devnet run the batch belongs to; each run started a new devnet"], ["Shape", "Timeless blob: no L1 context, data in one blob. Live: bound to the L1 parent block; outbound groups, inbound deliveries or both (mixed) of 0x45 transactions in the last L2 block"],
-  ["ZisK, Airbender proof", "From the prover service's request to that proof returned, queue behind the Gnosis range prover included, and its size"],
-  ["Batch gas", "Gas used by the whole postAndVerifyBatch transaction, not the verify call alone"]];
+const LEGEND = [["Range", "10 consecutive Gnosis blocks, numbered as on Gnosis and on Proofs"], ["Time (UTC)", "Timestamp of the Sepolia block holding the postAndVerifyBatch transaction"],
+  ["Proofs", "Proofs in the postAndVerifyBatch transaction; 2 of 2 is one ZisK and one Airbender proof of the same P"], ["Proofs ready", "From the request to both proofs returned"],
+  ["Settled", "Accepted by the EEZ registry: the transaction succeeded, both proofs verified and their number met the threshold of 2"],
+  ["Settled in", "Not recorded yet"], ["Transaction", "Hash of the postAndVerifyBatch transaction on Sepolia"],
+  ["Registry", "The EEZ contract on Sepolia that registers Gnosis with a rollup ID and a state root"],
+  ["ZisK, Airbender proof", "From the request to that proof returned, and its size"],
+  ["Gas per settlement", "Gas used by the whole postAndVerifyBatch transaction, not the verify call alone"]];
 clear($("glossBody")).append(dl(LEGEND));
 function incPanel(){
   const e = D.earlier || {}, sh = e.shadow || {}, sg = e.single || {}, out = [];
