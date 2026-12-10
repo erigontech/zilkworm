@@ -1,0 +1,202 @@
+From 20f20acb8205af1dfaff4d88a1b38bc01c6608fe Mon Sep 17 00:00:00 2001
+From: somnathb1 <snb895@outlook.com>
+Date: Thu, 10 Dec 2026 17:50:07 +0400
+Subject: [PATCH] l1: retry only HTTP 429 and 5xx, return JSON-RPC replies as
+ received
+
+alloy's RetryBackoffLayer turns a reply holding any error payload into an
+error for the whole request, so a batch with one reverted eth_call (the
+attestation settings read asks signer() of signerless proof systems)
+failed as a whole. The L1 client now retries transport failures only and
+hands every JSON-RPC reply, batch or single, through unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Cargo.lock               |   1 +
+ crates/eez-l1/Cargo.toml |   5 +-
+ crates/eez-l1/src/rpc.rs | 109 +++++++++++++++++++++++++++++++++++----
+ 3 files changed, 103 insertions(+), 12 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index fa0b5edf..26247fcf 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3637,6 +3637,7 @@ dependencies = [
+  "serde_json",
+  "thiserror 2.0.20",
+  "tokio",
++ "tower",
+  "tracing",
+  "url",
+ ]
+diff --git a/crates/eez-l1/Cargo.toml b/crates/eez-l1/Cargo.toml
+index 5048e9a0..7e8baf21 100644
+--- a/crates/eez-l1/Cargo.toml
++++ b/crates/eez-l1/Cargo.toml
+@@ -20,6 +20,9 @@ alloy-rpc-types-eth.workspace = true
+ alloy-rpc-types-trace.workspace = true
+ alloy-signer-local.workspace  = true
+ alloy-sol-types.workspace     = true
++alloy-json-rpc  = { version = "2", default-features = false }
++alloy-transport = { version = "2", default-features = false }
++tower           = { version = "0.5", default-features = false }
+ 
+ # bundler (eth_sendBundle) submission path
+ reqwest.workspace    = true
+@@ -33,8 +36,6 @@ tracing.workspace     = true
+ url.workspace         = true
+ 
+ [dev-dependencies]
+-alloy-json-rpc  = { version = "2", default-features = false }
+-alloy-transport = { version = "2", default-features = false }
+ 
+ [lints]
+ workspace = true
+diff --git a/crates/eez-l1/src/rpc.rs b/crates/eez-l1/src/rpc.rs
+index 0c901ddd..bc047a2d 100644
+--- a/crates/eez-l1/src/rpc.rs
++++ b/crates/eez-l1/src/rpc.rs
+@@ -5,9 +5,14 @@
+ //! retries those replies with a short backoff; any other error reaches the
+ //! caller unchanged.
+ 
+-use alloy_provider::transport::layers::{RateLimitRetryPolicy, RetryBackoffLayer, RetryPolicy};
++use std::task::{Context, Poll};
++use std::time::Duration;
++
++use alloy_json_rpc::{RequestPacket, ResponsePacket};
++use alloy_provider::transport::layers::{RateLimitRetryPolicy, RetryPolicy};
+ use alloy_provider::transport::{TransportError, TransportErrorKind};
+ use alloy_rpc_client::{ClientBuilder, RpcClient};
++use alloy_transport::TransportFut;
+ use url::Url;
+ 
+ /// Retries after the first attempt.
+@@ -15,7 +20,6 @@ const MAX_RETRIES: u32 = 10;
+ /// Wait between retries unless the server sends `Retry-After`.
+ const BACKOFF_MS: u64 = 500;
+ /// High enough that the layer's compute-unit budget never adds a wait.
+-const COMPUTE_UNITS_PER_SECOND: u64 = 1_000_000;
+ 
+ /// The rate-limit policy, plus every 5xx reply.
+ #[derive(Debug, Clone, Copy, Default)]
+@@ -41,16 +45,68 @@ fn is_server_error(error: &TransportError) -> bool {
+ }
+ 
+ /// An L1 HTTP client that retries 429 and 5xx replies.
++/// Retries transport failures the policy accepts; a JSON-RPC response,
++/// including a batch holding per-call errors, is returned as received.
++#[derive(Debug, Clone, Copy, Default)]
++pub struct HttpRetryLayer;
++
++impl<S> tower::Layer<S> for HttpRetryLayer {
++    type Service = HttpRetry<S>;
++
++    fn layer(&self, inner: S) -> Self::Service {
++        HttpRetry { inner }
++    }
++}
++
++#[derive(Debug, Clone)]
++pub struct HttpRetry<S> {
++    inner: S,
++}
++
++impl<S> tower::Service<RequestPacket> for HttpRetry<S>
++where
++    S: tower::Service<
++            RequestPacket,
++            Response = ResponsePacket,
++            Error = TransportError,
++            Future = TransportFut<'static>,
++        > + Clone
++        + Send
++        + Sync
++        + 'static,
++{
++    type Response = ResponsePacket;
++    type Error = TransportError;
++    type Future = TransportFut<'static>;
++
++    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
++        self.inner.poll_ready(cx)
++    }
++
++    fn call(&mut self, request: RequestPacket) -> Self::Future {
++        let clone = self.inner.clone();
++        let mut inner = std::mem::replace(&mut self.inner, clone);
++        Box::pin(async move {
++            let mut retries = 0;
++            loop {
++                match inner.call(request.clone()).await {
++                    Err(error) if retries < MAX_RETRIES && RateLimitOrServerError.should_retry(&error) => {
++                        retries += 1;
++                        let wait = RateLimitOrServerError
++                            .backoff_hint(&error)
++                            .unwrap_or(Duration::from_millis(BACKOFF_MS));
++                        tokio::time::sleep(wait).await;
++                    }
++                    other => return other,
++                }
++            }
++        })
++    }
++}
++
+ #[must_use]
+ pub fn l1_http_client(url: Url) -> RpcClient {
+-    ClientBuilder::default()
+-        .layer(RetryBackoffLayer::new_with_policy(
+-            MAX_RETRIES,
+-            BACKOFF_MS,
+-            COMPUTE_UNITS_PER_SECOND,
+-            RateLimitOrServerError,
+-        ))
+-        .http(url)
++    ClientBuilder::default().layer(HttpRetryLayer).http(url)
+ }
+ 
+ /// Whether an HTTP reply with `status` is retried.
+@@ -130,6 +186,39 @@ mod tests {
+         }
+     }
+ 
++    #[tokio::test]
++    async fn a_batch_with_a_reverted_call_keeps_the_other_results() {
++        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
++        tokio::spawn(async move {
++            let (mut socket, _) = listener.accept().await.unwrap();
++            let mut buf = vec![0_u8; 8192];
++            let n = socket.read(&mut buf).await.unwrap();
++            let request = String::from_utf8_lossy(&buf[..n]).to_string();
++            let body_at = request.find("\r\n\r\n").unwrap() + 4;
++            let calls: serde_json::Value = serde_json::from_str(&request[body_at..]).unwrap();
++            let ids: Vec<_> = calls.as_array().unwrap().iter().map(|c| c["id"].clone()).collect();
++            let body = serde_json::json!([
++                {"jsonrpc": "2.0", "id": ids[0], "result": "0x2a"},
++                {"jsonrpc": "2.0", "id": ids[1], "error": {"code": 3, "message": "execution reverted", "data": "0x"}},
++            ])
++            .to_string();
++            let reply = format!(
++                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
++                body.len()
++            );
++            socket.write_all(reply.as_bytes()).await.unwrap();
++        });
++        let client = l1_http_client(url);
++        let mut batch = alloy_rpc_client::BatchRequest::new(&client);
++        let ok = batch.add_call::<_, alloy_primitives::U64>("eth_blockNumber", &()).unwrap();
++        let reverted = batch.add_call::<_, alloy_primitives::U64>("eth_chainId", &()).unwrap();
++        batch.send().await.unwrap();
++        assert_eq!(ok.await.unwrap(), alloy_primitives::U64::from(42));
++        assert!(reverted.await.is_err());
++    }
++
+     #[tokio::test]
+     async fn a_client_error_is_not_retried() {
+         let (url, seen) = flaky(400, 1).await;
+-- 
+2.51.0
+

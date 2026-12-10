@@ -12,6 +12,7 @@ Local Kurtosis devnet that settled the 30 blob and 5 live outbound batches 2 of 
 | `patches/0004` | L1 RPC retries on 429 and 5xx, lagging-head skip (`EEZ_L1_MAX_HEAD_AGE_SECS`), unpinned posts observed while their nonce is pending; after 0003 |
 | `patches/0005` | Remote L1 mode without an embedded node (`EEZ_L1_CHAIN=remote`, `EEZ_L1_CHAIN_PATH`, needs `EEZ_TIMELESS_ONLY=1`); after 0004 |
 | `patches/0006` | Optional postBatch max fee per gas cap (`EEZ_L1_MAX_FEE_PER_GAS`); after 0005 |
+| `patches/0007` | L1 client retries only HTTP 429 and 5xx and returns JSON-RPC replies as received (a batch with one reverted call stays usable); after 0006 |
 | `patches/eez-rollup0-main-star-node-env.patch` | `main.star`: `eez.node_env` entries go into the eez-node environment. Base `4c20a5bb` plus 0001 and 0002 |
 | `patches/eez-rollup0-local-build.patch` | `Dockerfile` job cap and `kurtosis.yml` `replace:` to the local ethereum-package. Base `4c20a5bb` |
 | `patches/ethereum-package-kurtosis-1.15.patch` | Drops `GpuConfig` and `publish_udp` so Kurtosis CLI 1.15.1 accepts the package. Base ethereum-package `199620b2` |
@@ -40,7 +41,7 @@ Local Kurtosis devnet that settled the 30 blob and 5 live outbound batches 2 of 
 | # | Step |
 |---|---|
 | 1 | `cp env.example env`, fill the empty values, `export DEVNET_ENV=$PWD/env` (optional) |
-| 2 | Clone eez-rollup0 to `$EEZ_ROLLUP0` and checkout `4c20a5bb`; `git am patches/000*.patch` (0001 to 0006); `git apply patches/eez-rollup0-main-star-node-env.patch patches/eez-rollup0-local-build.patch`. Clone ethereum-package to `$WORK/ep/ethereum-package`, checkout `199620b2`, `git apply patches/ethereum-package-kurtosis-1.15.patch` (the `replace:` in `kurtosis.yml` resolves `../../../ep/ethereum-package` from `$EEZ_ROLLUP0/testing/kurtosis`) |
+| 2 | Clone eez-rollup0 to `$EEZ_ROLLUP0` and checkout `4c20a5bb`; `git am patches/000*.patch` (0001 to 0007); `git apply patches/eez-rollup0-main-star-node-env.patch patches/eez-rollup0-local-build.patch`. Clone ethereum-package to `$WORK/ep/ethereum-package`, checkout `199620b2`, `git apply patches/ethereum-package-kurtosis-1.15.patch` (the `replace:` in `kurtosis.yml` resolves `../../../ep/ethereum-package` from `$EEZ_ROLLUP0/testing/kurtosis`) |
 | 3 | Build the images once, in `$EEZ_ROLLUP0`: `KURTOSIS_ENCLAVE=$ENC bash testing/kurtosis/start.sh <args>`, then tag the node image `eez-node:zilk` (about 25 min cold; `eez-prover-stateful` is not needed). Later starts skip the builds |
 | 4 | Create the enclave empty (`kurtosis enclave add --name $ENC`), read its bridge gateway (`ip -4 addr` on the `kt-` bridge network), set `GW` in `env`. The gateway is the previous enclave's plus one |
 | 5 | `./build.sh`, set `EEZ_SERVER` |
