@@ -1,0 +1,687 @@
+From 8813dee6de7d9522ea5a675360c7adf1568643f0 Mon Sep 17 00:00:00 2001
+From: somnathb1 <somnathb1@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 17:20:18 +0400
+Subject: [PATCH 3/6] timing, driver, composer: multi-slot proof window for
+ timeless-only rollups
+
+EEZ_TIMELESS_ONLY=1 lifts the single-slot proof budget checks in
+RollupTiming::validate. The Sync block then sits l1_slots_ahead =
+ceil((proof_time + slack) / L1) slots after its anchor head: the
+scheduler arms it at anchor + sync_lead, the trigger opens at
+sync_lead - (future + 1) * L2, and the sequencer targets
+l1_head + l1_slots_ahead instead of l1_head + 1. A timeless-only slot
+is never deferred as late, since its target is not pinned. The composer
+posts a timeless-only Steady slot as a minimal batch aimed at that block
+without a timestamp pin, so no live 0x45 group is ever composed. Without
+the flag l1_slots_ahead is 1 and every value is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/eez-composer/src/composer.rs         |   4 +-
+ crates/eez-composer/src/composer/batcher.rs |  67 +++++++-
+ crates/eez-driver/src/sequencer.rs          |  76 +++++++-
+ crates/eez-timing/src/scheduler.rs          |  34 +++-
+ crates/eez-timing/src/timing.rs             | 181 ++++++++++++++++++--
+ 5 files changed, 332 insertions(+), 30 deletions(-)
+
+diff --git a/crates/eez-composer/src/composer.rs b/crates/eez-composer/src/composer.rs
+index eb4af5b4..3c3d04f2 100644
+--- a/crates/eez-composer/src/composer.rs
++++ b/crates/eez-composer/src/composer.rs
+@@ -469,8 +469,9 @@ where
+         // markers remain next-available so an L1 reorg cannot strand them,
+         // while cap-triggered historical chunks name the known next block
+         // without a timestamp pin. None is reserved for deferred-late paths.
++        let timeless_only = self.inner.emission.timing.timeless_only();
+         let (bundle_target, historical_target) =
+-            bundle_targets_for_slot(target_l1_block, timestamp, mode);
++            bundle_targets_for_slot(target_l1_block, timestamp, mode, timeless_only);
+         event!(
+             name: "eez.composer.sync_slot.invoked",
+             Level::INFO,
+@@ -532,6 +533,7 @@ where
+             cursor,
+             sync_height,
+             max_blocks: self.inner.emission.max_blocks,
++            timeless_only,
+         });
+ 
+         // ── Carry it out ─────────────────────────────────────────────
+diff --git a/crates/eez-composer/src/composer/batcher.rs b/crates/eez-composer/src/composer/batcher.rs
+index 33ce59ba..5128565c 100644
+--- a/crates/eez-composer/src/composer/batcher.rs
++++ b/crates/eez-composer/src/composer/batcher.rs
+@@ -37,12 +37,16 @@ use crate::optimistic::OptimisticallyIncluded;
+ use crate::prover_retry::{actionable_held_tx, charges_attempt, partition_retryable};
+ use crate::rollup::{CommittedRange, RollupState};
+ 
++/// A timeless-only rollup aims its Steady post at the target block without a
++/// timestamp pin: its batch binds no inclusion slot.
+ pub(super) fn bundle_targets_for_slot(
+     target_l1_block: Option<u64>,
+     timestamp: u64,
+     mode: SyncSlotMode,
++    timeless_only: bool,
+ ) -> (BundleTarget, BundleTarget) {
+     let bundle_target = match (target_l1_block, mode) {
++        (Some(block), SyncSlotMode::Steady) if timeless_only => BundleTarget::ExactBlock { block },
+         (Some(block), SyncSlotMode::Steady) => BundleTarget::Exact { block, timestamp },
+         _ => BundleTarget::NextBlock,
+     };
+@@ -68,6 +72,8 @@ pub(super) struct SlotInputs {
+     pub(super) sync_height: u64,
+     /// Cap on a batch's block span.
+     pub(super) max_blocks: u64,
++    /// The rollup settles timeless batches only.
++    pub(super) timeless_only: bool,
+ }
+ 
+ /// What a Sync slot emits, decided before any block is built.
+@@ -105,6 +111,7 @@ pub(super) fn slot_emission(inputs: SlotInputs) -> SlotEmission {
+         cursor,
+         sync_height,
+         max_blocks,
++        timeless_only,
+     } = inputs;
+ 
+     // ── One-in-flight gate ───────────────────────────────────────
+@@ -144,6 +151,8 @@ pub(super) fn slot_emission(inputs: SlotInputs) -> SlotEmission {
+         // Catchup: structural-only — skip the drain, emit a minimal postBatch
+         // (cross-chain stays pooled for the next Steady slot).
+         SyncSlotMode::Catchup => SlotEmission::MinimalBatch,
++        // Timeless-only: no drain, so no live 0x45 group can be composed.
++        SyncSlotMode::Steady if timeless_only => SlotEmission::MinimalBatch,
+         SyncSlotMode::Steady => SlotEmission::Ticket,
+     }
+ }
+@@ -2258,12 +2267,12 @@ mod tests {
+     #[test]
+     fn catchup_marker_is_unpinned_but_historical_target_keeps_the_l1_block() {
+         let (catchup, historical) =
+-            bundle_targets_for_slot(Some(101), 1_700_000_012, SyncSlotMode::Catchup);
++            bundle_targets_for_slot(Some(101), 1_700_000_012, SyncSlotMode::Catchup, false);
+         assert_eq!(catchup, BundleTarget::NextBlock);
+         assert_eq!(historical, BundleTarget::ExactBlock { block: 101 });
+ 
+         let (steady, historical) =
+-            bundle_targets_for_slot(Some(102), 1_700_000_024, SyncSlotMode::Steady);
++            bundle_targets_for_slot(Some(102), 1_700_000_024, SyncSlotMode::Steady, false);
+         assert_eq!(
+             steady,
+             BundleTarget::Exact {
+@@ -2274,6 +2283,59 @@ mod tests {
+         assert_eq!(historical, BundleTarget::ExactBlock { block: 102 });
+     }
+ 
++    #[test]
++    fn timeless_only_steady_target_is_the_block_without_a_pin() {
++        for mode in [SyncSlotMode::Steady, SyncSlotMode::Catchup] {
++            let (_, historical) = bundle_targets_for_slot(Some(104), 1_700_000_048, mode, true);
++            assert_eq!(historical, BundleTarget::ExactBlock { block: 104 });
++        }
++        let (steady, _) =
++            bundle_targets_for_slot(Some(104), 1_700_000_048, SyncSlotMode::Steady, true);
++        assert_eq!(steady, BundleTarget::ExactBlock { block: 104 });
++        let (catchup, _) =
++            bundle_targets_for_slot(Some(104), 1_700_000_048, SyncSlotMode::Catchup, true);
++        assert_eq!(catchup, BundleTarget::NextBlock);
++        let (late, historical) =
++            bundle_targets_for_slot(None, 1_700_000_048, SyncSlotMode::Empty, true);
++        assert_eq!(
++            (late, historical),
++            (BundleTarget::NextBlock, BundleTarget::NextBlock)
++        );
++    }
++
++    #[test]
++    fn timeless_only_steady_slot_posts_a_minimal_batch() {
++        let inputs = |mode, timeless_only| SlotInputs {
++            mode,
++            batch_in_flight: false,
++            blob_fee_error: None,
++            cursor: 1_000,
++            sync_height: 1_060,
++            max_blocks: 60,
++            timeless_only,
++        };
++        assert_eq!(
++            slot_emission(inputs(SyncSlotMode::Steady, false)),
++            SlotEmission::Ticket
++        );
++        assert_eq!(
++            slot_emission(inputs(SyncSlotMode::Steady, true)),
++            SlotEmission::MinimalBatch
++        );
++        assert_eq!(
++            slot_emission(inputs(SyncSlotMode::Catchup, true)),
++            SlotEmission::MinimalBatch
++        );
++        assert_eq!(
++            slot_emission(inputs(SyncSlotMode::Empty, true)),
++            SlotEmission::EmptyBlock(NoPostReason::DeferredLate)
++        );
++        // Past the cap it still settles a historical chunk.
++        let mut over = inputs(SyncSlotMode::Steady, true);
++        over.sync_height = 1_061;
++        assert_eq!(slot_emission(over), SlotEmission::HistoricalChunk);
++    }
++
+     /// Every row of the Sync-slot decision; the first check that holds decides.
+     #[test]
+     fn slot_emission_follows_the_decision_table() {
+@@ -2316,6 +2378,7 @@ mod tests {
+                 cursor: CURSOR,
+                 sync_height,
+                 max_blocks: MAX_BLOCKS,
++                timeless_only: false,
+             };
+             assert_eq!(slot_emission(inputs.clone()), emission, "{inputs:?}");
+         }
+diff --git a/crates/eez-driver/src/sequencer.rs b/crates/eez-driver/src/sequencer.rs
+index 781895f6..ed9b4f95 100644
+--- a/crates/eez-driver/src/sequencer.rs
++++ b/crates/eez-driver/src/sequencer.rs
+@@ -351,14 +351,14 @@ where
+                     header: last_header.clone(),
+                 };
+                 let prebuilt = composer
+-                    // Supply the immediate next L1 block for a cap-triggered
++                    // Supply the target L1 block for a cap-triggered
+                     // historical chunk. The ordinary catch-up marker remains
+                     // unpinned so it can survive an L1 reorg.
+                     .prepare_sync_slot(
+                         rollup_id,
+                         parent,
+                         sync_ts,
+-                        Some(l1_head + 1),
++                        Some(l1_head + self.timing.l1_slots_ahead()),
+                         SyncSlotMode::Catchup,
+                     )
+                     .await;
+@@ -441,7 +441,11 @@ where
+                 // Check against expected_sync_ts — the ts the bundle is pinned
+                 // to below — so an off-grid trigger already past its pin defers
+                 // instead of composing a bundle that can't make its slot.
+-                let prebuilt = if self.sync_block_misses_l1_slot(expected_sync_ts) {
++                // Timeless-only: the target is unpinned, so lateness only
++                // delays the post.
++                let late = !self.timing.timeless_only()
++                    && self.sync_block_misses_l1_slot(expected_sync_ts);
++                let prebuilt = if late {
+                     event!(
+                         name: "eez.sequencer.sync_slot.deferred_late",
+                         Level::WARN,
+@@ -470,13 +474,13 @@ where
+                         header: last_header.clone(),
+                     };
+                     composer
+-                        // Steady: aim the immediate next L1 block, pinned to
+-                        // expected_sync_ts (re-derivable; == the L1 slot ts on-grid).
++                        // Steady: aim the target L1 block (the next one unless
++                        // timeless-only), at expected_sync_ts (== its slot ts on-grid).
+                         .prepare_sync_slot(
+                             rollup_id,
+                             parent,
+                             expected_sync_ts,
+-                            Some(l1_head + 1),
++                            Some(l1_head + self.timing.l1_slots_ahead()),
+                             SyncSlotMode::Steady,
+                         )
+                         .await
+@@ -770,6 +774,15 @@ mod tests {
+ 
+     impl Fixture {
+         fn new(now_ms: u64, max_speculative_depth: u64, l1_head: L1CanonicalHead) -> Self {
++            Self::with_timing(now_ms, max_speculative_depth, l1_head, TIMING)
++        }
++
++        fn with_timing(
++            now_ms: u64,
++            max_speculative_depth: u64,
++            l1_head: L1CanonicalHead,
++            timing: RollupTiming,
++        ) -> Self {
+             let genesis = SealedHeader::seal_slow(Header {
+                 timestamp: GENESIS_TS,
+                 gas_limit: 30_000_000,
+@@ -792,7 +805,7 @@ mod tests {
+                 builder,
+                 committer,
+                 schedule_rx,
+-                TIMING,
++                timing,
+                 Arc::new(TokioClock::starting_at(now_ms)),
+                 1,
+                 composer.clone(),
+@@ -881,6 +894,55 @@ mod tests {
+         assert_eq!(f.sequencer.committer.last_header().timestamp(), SYNC_TS);
+     }
+ 
++    #[tokio::test(start_paused = true)]
++    async fn timeless_multi_slot_triggers_target_the_block_slots_ahead() {
++        // 40 s proof, 1 s slack: Sync blocks sit four L1 slots (48 s) ahead.
++        // The clock is past both deadlines: a timeless slot is never deferred.
++        let timing = RollupTiming::new(12_000, 2_000, 40_000, 1_000).with_timeless_only(true);
++        let mut f = Fixture::with_timing(
++            (GENESIS_TS + 60) * 1_000,
++            DEFAULT_MAX_SPECULATIVE_DEPTH,
++            L1CanonicalHead::default(),
++            timing,
++        );
++        // First anchor: genesis is far below, so one burst reaches height 24.
++        f.sequencer
++            .advance(SlotEvent::SyncSlot {
++                block_height: 24,
++                timestamp: GENESIS_TS + 48,
++                l1_head: L1_HEAD,
++            })
++            .await
++            .unwrap();
++        // Next anchor: five Future blocks and a Steady Sync block at 30.
++        f.sequencer
++            .advance(SlotEvent::SyncSlot {
++                block_height: 30,
++                timestamp: GENESIS_TS + 60,
++                l1_head: L1_HEAD + 1,
++            })
++            .await
++            .unwrap();
++        let calls: Vec<_> = f
++            .compose_calls()
++            .into_iter()
++            .map(|c| (c.parent, c.timestamp, c.target, c.mode))
++            .collect();
++        assert_eq!(
++            calls,
++            vec![
++                (
++                    23,
++                    GENESIS_TS + 48,
++                    Some(L1_HEAD + 4),
++                    SyncSlotMode::Catchup
++                ),
++                (29, GENESIS_TS + 60, Some(L1_HEAD + 5), SyncSlotMode::Steady),
++            ]
++        );
++        assert_eq!(f.head(), 30);
++    }
++
+     #[tokio::test(start_paused = true)]
+     async fn late_trigger_composes_empty_sync_block() {
+         // On time at the deadline; one millisecond later the slot is deferred.
+diff --git a/crates/eez-timing/src/scheduler.rs b/crates/eez-timing/src/scheduler.rs
+index 47480fe6..e3603e01 100644
+--- a/crates/eez-timing/src/scheduler.rs
++++ b/crates/eez-timing/src/scheduler.rs
+@@ -57,10 +57,10 @@ pub enum SlotEvent {
+         /// L2 block height the Sync block will land at.
+         block_height: u64,
+         /// Wall-clock unix timestamp the Sync block will advertise.
+-        /// = `L1.timestamp_of_anchor + L1_block_time`.
++        /// = `L1.timestamp_of_anchor + sync_lead`.
+         timestamp: u64,
+         /// L1 block this slot is anchored to; the postBatch targets
+-        /// `l1_head + 1` in steady state.
++        /// `l1_head + l1_slots_ahead` in steady state.
+         l1_head: u64,
+     },
+     /// L1-anchored wall-clock tick — commit exactly one Live block,
+@@ -109,7 +109,8 @@ impl SyncSlotTrigger {
+ /// Sans-IO core of the L1-anchored scheduler.
+ ///
+ /// Each L1 head arms one Sync-slot trigger at `L1.timestamp +
+-/// proof_window_open`, for the Sync block at `L1.timestamp + L1_block_time`.
++/// proof_window_open`, for the Sync block at `L1.timestamp + sync_lead`
++/// (one L1 slot unless the rollup is timeless-only).
+ /// A newer head supersedes a trigger that has not fired. Live ticks carry
+ /// the latest anchor's Sync height and are withheld until the first head.
+ #[derive(Debug, Clone)]
+@@ -137,13 +138,13 @@ impl SlotScheduler {
+     /// Arm the trigger for the L1 head `number` at unix `timestamp`.
+     /// Returns the armed trigger it supersedes, if one had not fired.
+     ///
+-    /// The Sync height is `(timestamp + L1_block_time − genesis) / L2_block_time`,
++    /// The Sync height is `(timestamp + sync_lead − genesis) / L2_block_time`,
+     /// the same on every node with the same genesis.
+     pub fn on_l1_head(&mut self, number: u64, timestamp: u64) -> Option<SyncSlotTrigger> {
+         let trigger_at_ms = timestamp
+             .saturating_add(self.timing.proof_window_open().as_secs())
+             .saturating_mul(1_000);
+-        let sync_slot_timestamp = timestamp.saturating_add(self.timing.l1_block_time().as_secs());
++        let sync_slot_timestamp = timestamp.saturating_add(self.timing.sync_lead().as_secs());
+         let block_height = sync_slot_timestamp.saturating_sub(self.l2_genesis_timestamp)
+             / self.timing.l2_block_time().as_secs();
+         self.latest_sync_height = Some(block_height);
+@@ -218,6 +219,23 @@ mod tests {
+         assert_eq!(s.wait(armed.trigger_at_ms + 5_000), Some(Duration::ZERO));
+     }
+ 
++    #[test]
++    fn a_timeless_multi_slot_head_arms_the_sync_block_slots_ahead() {
++        // 40 s proof, 1 s slack: the Sync block is four slots out and the
++        // trigger opens 6 s after the head.
++        let timing = RollupTiming::new(12_000, 2_000, 40_000, 1_000).with_timeless_only(true);
++        let mut s = SlotScheduler::new(timing, GENESIS);
++        let head_ts = GENESIS + 120;
++        s.on_l1_head(42, head_ts);
++        let armed = s.pending().unwrap();
++        assert_eq!(armed.trigger_at_ms, (head_ts + 6) * 1_000);
++        assert_eq!(armed.timestamp, head_ts + 48);
++        assert_eq!(armed.block_height, (120 + 48) / 2);
++        // The next head's Sync block is one slot (K blocks) further.
++        s.on_l1_head(43, head_ts + 12);
++        assert_eq!(s.pending().unwrap().block_height, armed.block_height + 6);
++    }
++
+     #[test]
+     fn newer_head_supersedes_pending_trigger() {
+         let mut s = SlotScheduler::new(mainnet(), GENESIS);
+@@ -285,6 +303,7 @@ mod tests {
+             RollupTiming::new(5_000, 1_000, 200, 1_700),
+             RollupTiming::new(4_000, 2_000, 1_500, 100),
+             RollupTiming::new(12_000, 2_000, 200, 1_500),
++            RollupTiming::new(12_000, 2_000, 40_000, 1_000).with_timeless_only(true),
+         ];
+         // xorshift64: a fixed seed keeps the sample reproducible.
+         let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+@@ -295,14 +314,15 @@ mod tests {
+             state % bound
+         };
+         for i in 0..1_000_u64 {
+-            let timing = timings[(i % 4) as usize];
++            let timing = timings[(i % 5) as usize];
+             let genesis = next(2_000_000_000);
+             // Mostly after genesis, sometimes before it (the height saturates at 0).
+             let head_ts = (genesis + next(100_000_000)).saturating_sub(next(50));
+ 
+             // The closed-form expressions.
+             let trigger_at = head_ts + timing.proof_window_open().as_secs();
+-            let sync_slot_timestamp = head_ts + timing.l1_block_time().as_secs();
++            let sync_slot_timestamp =
++                head_ts + timing.l1_slots_ahead() * timing.l1_block_time().as_secs();
+             let block_height =
+                 sync_slot_timestamp.saturating_sub(genesis) / timing.l2_block_time().as_secs();
+ 
+diff --git a/crates/eez-timing/src/timing.rs b/crates/eez-timing/src/timing.rs
+index 8969d5ca..b6bb532a 100644
+--- a/crates/eez-timing/src/timing.rs
++++ b/crates/eez-timing/src/timing.rs
+@@ -21,6 +21,11 @@
+ //! Sequencer refuses to start on misconfig rather than producing surprising
+ //! block patterns.
+ //!
++//! A timeless-only rollup (`EEZ_TIMELESS_ONLY`) settles no batch bound to its
++//! inclusion block, so its proof may span several L1 slots: the two budget
++//! checks are lifted and the Sync block sits
++//! [`RollupTiming::l1_slots_ahead`] slots after its anchor head.
++//!
+ //! Per-rollup placement: stored inside each `RollupState` in the
+ //! `eez-composer` umbrella. Different L2s on the same composer can run
+ //! different timings.
+@@ -56,6 +61,7 @@ const ENV_L1_BLOCK_TIME_MS: &str = "EEZ_L1_BLOCK_TIME_MS";
+ const ENV_L2_BLOCK_TIME_MS: &str = "EEZ_L2_BLOCK_TIME_MS";
+ const ENV_PROOF_TIME_MS: &str = "EEZ_PROOF_TIME_MS";
+ const ENV_SUBMISSION_SLACK_MS: &str = "EEZ_SUBMISSION_SLACK_MS";
++const ENV_TIMELESS_ONLY: &str = "EEZ_TIMELESS_ONLY";
+ 
+ const DEFAULT_SUBMISSION_SLACK_MS: u32 = 100;
+ 
+@@ -65,7 +71,7 @@ const DEFAULT_SUBMISSION_SLACK_MS: u32 = 100;
+ pub struct TimingError(pub String);
+ 
+ /// Per-rollup timing configuration. Cheap `Copy` value type (four
+-/// `u32` fields).
++/// `u32` fields and the timeless-only flag).
+ //
+ // `_ms` postfixes are intentional: each field carries milliseconds at
+ // the raw-arithmetic layer (env parsing + integer validation in
+@@ -80,6 +86,7 @@ pub struct RollupTiming {
+     l2_block_time_ms: u32,
+     proof_time_ms: u32,
+     submission_slack_ms: u32,
++    timeless_only: bool,
+ }
+ 
+ impl RollupTiming {
+@@ -98,13 +105,28 @@ impl RollupTiming {
+             l2_block_time_ms,
+             proof_time_ms,
+             submission_slack_ms,
++            timeless_only: false,
+         }
+     }
+ 
++    /// The same timing for a rollup that settles timeless batches only.
++    #[must_use]
++    pub const fn with_timeless_only(mut self, timeless_only: bool) -> Self {
++        self.timeless_only = timeless_only;
++        self
++    }
++
++    /// Whether the rollup settles timeless batches only, so its proof may
++    /// span several L1 slots.
++    #[must_use]
++    pub const fn timeless_only(self) -> bool {
++        self.timeless_only
++    }
++
+     /// Read fields from `EEZ_L1_BLOCK_TIME_MS`, `EEZ_L2_BLOCK_TIME_MS`,
+     /// `EEZ_PROOF_TIME_MS`, `EEZ_SUBMISSION_SLACK_MS` (the slack
+-    /// defaults to 100 ms if unset). Runs [`Self::validate`] on the
+-    /// result.
++    /// defaults to 100 ms if unset) and `EEZ_TIMELESS_ONLY` (`1`/`true`;
++    /// unset reads as false). Runs [`Self::validate`] on the result.
+     ///
+     /// # Errors
+     ///
+@@ -116,7 +138,8 @@ impl RollupTiming {
+             parse_env(ENV_L2_BLOCK_TIME_MS)?,
+             parse_env(ENV_PROOF_TIME_MS)?,
+             parse_env_or(ENV_SUBMISSION_SLACK_MS, DEFAULT_SUBMISSION_SLACK_MS)?,
+-        );
++        )
++        .with_timeless_only(parse_bool_env(ENV_TIMELESS_ONLY)?);
+         t.validate()?;
+         Ok(t)
+     }
+@@ -139,6 +162,9 @@ impl RollupTiming {
+     /// - `proof_time + submission_slack >= L1_block_time`
+     /// - `proof_time > (K - 1) * L2_block_time` (no room for Future
+     ///   blocks before Sync)
++    ///
++    /// A timeless-only rollup skips the last two: its Future region spans
++    /// as many slots as the proof needs.
+     pub fn validate(&self) -> Result<(), TimingError> {
+         if self.l1_block_time_ms == 0 || self.l2_block_time_ms == 0 || self.proof_time_ms == 0 {
+             return Err(TimingError(
+@@ -165,6 +191,9 @@ impl RollupTiming {
+                 "K must be >= 2 (got {k}); Sync slot must be distinct from surrounding Live blocks"
+             )));
+         }
++        if self.timeless_only {
++            return Ok(());
++        }
+         if self.proof_time_ms.saturating_add(self.submission_slack_ms) >= self.l1_block_time_ms {
+             return Err(TimingError(format!(
+                 "proof_time ({} ms) + submission_slack ({} ms) must be < L1 block time ({} ms)",
+@@ -230,28 +259,54 @@ impl RollupTiming {
+     }
+ 
+     /// Live blocks per slot — the L2 blocks already produced on
+-    /// wall-clock cadence by the time the trigger fires.
++    /// wall-clock cadence by the time the trigger fires. Zero once the
++    /// Future region spans a whole slot (timeless-only).
+     #[must_use]
+     pub const fn live_count(self) -> u32 {
+-        self.k() - self.future_count() - 1
++        self.k()
++            .saturating_sub(self.future_count())
++            .saturating_sub(1)
++    }
++
++    /// L1 slots between the anchor head and the block the postBatch targets:
++    /// `max(1, ceil((proof_time + submission_slack) / l1))`. Always 1 unless
++    /// timeless-only, where [`Self::validate`] lets the budget exceed a slot.
++    #[must_use]
++    pub const fn l1_slots_ahead(self) -> u64 {
++        if self.l1_block_time_ms == 0 {
++            return 1;
++        }
++        let budget_ms = self.proof_time_ms as u64 + self.submission_slack_ms as u64;
++        let slots = budget_ms.div_ceil(self.l1_block_time_ms as u64);
++        if slots == 0 { 1 } else { slots }
++    }
++
++    /// Wall-clock distance from the anchor head to the Sync block it arms:
++    /// [`Self::l1_slots_ahead`] L1 slots. Whole seconds.
++    #[must_use]
++    pub const fn sync_lead(self) -> Duration {
++        Duration::from_millis(self.l1_slots_ahead() * self.l1_block_time_ms as u64)
+     }
+ 
+     /// Wall-clock offset after the anchor L1 block at which the trigger
+-    /// fires — the end of the Live region, `l1 − (future + 1)·l2`. Leaves
+-    /// the prover `proof_time` and the relay `submission_slack` before the
+-    /// next slot. Always whole seconds, so `.as_secs()` is lossless.
++    /// fires — the end of the Live region, `lead − (future + 1)·l2` with
++    /// `lead` = [`Self::sync_lead`]. Leaves the prover `proof_time` and the
++    /// relay `submission_slack` before the target slot. Always whole
++    /// seconds, so `.as_secs()` is lossless.
+     #[must_use]
+     pub const fn proof_window_open(self) -> Duration {
+-        let reserved_ms = (self.future_count() + 1).saturating_mul(self.l2_block_time_ms);
+-        Duration::from_millis(self.l1_block_time_ms.saturating_sub(reserved_ms) as u64)
++        let reserved_ms = (self.future_count() as u64 + 1) * self.l2_block_time_ms as u64;
++        let lead_ms = self.l1_slots_ahead() * self.l1_block_time_ms as u64;
++        Duration::from_millis(lead_ms.saturating_sub(reserved_ms))
+     }
+ 
+     /// Wall-clock offset from "L1 block N landed" by which the
+     /// postBatch bundle must reach the relay
+-    /// (`L1_block_time - submission_slack`).
++    /// (`sync_lead - submission_slack`).
+     #[must_use]
+     pub const fn submission_deadline(self) -> Duration {
+-        Duration::from_millis((self.l1_block_time_ms - self.submission_slack_ms) as u64)
++        let lead_ms = self.l1_slots_ahead() * self.l1_block_time_ms as u64;
++        Duration::from_millis(lead_ms.saturating_sub(self.submission_slack_ms as u64))
+     }
+ 
+     /// Decide what to produce at a sync-slot trigger given the current
+@@ -353,6 +408,22 @@ fn parse_env(name: &str) -> Result<u32, TimingError> {
+         .map_err(|e: ParseIntError| TimingError(format!("{name}: {e}")))
+ }
+ 
++fn parse_bool_env(name: &str) -> Result<bool, TimingError> {
++    match env::var(name) {
++        Ok(v) => match v.trim() {
++            "" | "0" | "false" => Ok(false),
++            "1" | "true" => Ok(true),
++            other => Err(TimingError(format!(
++                "{name} must be 1, true, 0 or false, got {other:?}"
++            ))),
++        },
++        Err(env::VarError::NotPresent) => Ok(false),
++        Err(env::VarError::NotUnicode(_)) => {
++            Err(TimingError(format!("{name} contains non-UTF-8 bytes")))
++        }
++    }
++}
++
+ fn parse_env_or(name: &str, default: u32) -> Result<u32, TimingError> {
+     match env::var(name) {
+         Ok(v) => v
+@@ -476,6 +547,90 @@ mod tests {
+         }
+     }
+ 
++    /// 12 s L1, 2 s L2, a 40 s proof and 1 s slack: four slots of lead.
++    fn sepolia_timeless() -> RollupTiming {
++        RollupTiming::new(12_000, 2_000, 40_000, 1_000).with_timeless_only(true)
++    }
++
++    #[test]
++    fn a_multi_slot_proof_is_refused_unless_timeless_only() {
++        let t = RollupTiming::new(12_000, 2_000, 40_000, 1_000);
++        let err = t
++            .validate()
++            .expect_err("live rollups keep the single-slot rule");
++        assert!(format!("{err}").contains("must be <"));
++        sepolia_timeless()
++            .validate()
++            .expect("timeless-only lifts it");
++        // The structural checks still hold.
++        RollupTiming::new(12_000, 5_000, 40_000, 1_000)
++            .with_timeless_only(true)
++            .validate()
++            .expect_err("non-integer K is still refused");
++    }
++
++    #[test]
++    fn single_slot_timing_keeps_one_slot_of_lead() {
++        for t in [mainnet(), chiado_slow(), chiado_fast()] {
++            assert_eq!(t.l1_slots_ahead(), 1);
++            assert_eq!(t.sync_lead(), t.l1_block_time());
++            assert!(!t.timeless_only());
++        }
++        // A timeless-only flag on a budget under one slot changes nothing.
++        let flagged = mainnet().with_timeless_only(true);
++        assert_eq!(flagged.l1_slots_ahead(), 1);
++        assert_eq!(flagged.proof_window_open(), mainnet().proof_window_open());
++    }
++
++    #[test]
++    fn timeless_multi_slot_derived() {
++        let t = sepolia_timeless();
++        assert_eq!(t.k(), 6);
++        // ceil(41 / 12) = 4 slots; ceil(41 / 2) − 1 = 20 Future blocks.
++        assert_eq!(t.l1_slots_ahead(), 4);
++        assert_eq!(t.sync_lead(), Duration::from_secs(48));
++        assert_eq!(t.future_count(), 20);
++        assert_eq!(t.live_count(), 0);
++        // 48 − 21·2 = 6 s after the anchor head.
++        assert_eq!(t.proof_window_open(), Duration::from_secs(6));
++        assert_eq!(t.submission_deadline(), Duration::from_millis(47_000));
++    }
++
++    #[test]
++    fn timeless_multi_slot_trigger_leaves_the_whole_proof_budget() {
++        // The trigger fires inside the anchor's slot, and a proof started then
++        // is ready by the target slot minus the slack.
++        for (proof, slack) in [(40_000, 1_000), (30_000, 1_500), (55_000, 900), (12_000, 1)] {
++            let t = RollupTiming::new(12_000, 2_000, proof, slack).with_timeless_only(true);
++            t.validate().expect("timeless-only");
++            let open = t.proof_window_open().as_millis() as u64;
++            assert!(open < 12_000, "trigger must precede the next head");
++            let ready = open + u64::from(proof);
++            assert!(ready <= t.sync_lead().as_millis() as u64 - u64::from(slack));
++        }
++    }
++
++    #[test]
++    fn timeless_multi_slot_steady_state_is_k_future_blocks_per_trigger() {
++        // After the first slot the head sits at the previous Sync height, K
++        // below this one: K − 1 Future blocks and the Sync block.
++        let t = sepolia_timeless();
++        let k = u64::from(t.k());
++        let sync = 6_000_u64;
++        assert_eq!(
++            t.per_trigger_composition(sync - k, sync, MAX_BLOCKS_PER_CATCHUP),
++            SlotComposition::Slot {
++                live: 0,
++                future: k - 1
++            }
++        );
++        // Far behind it catches up to the target in one burst.
++        assert_eq!(
++            t.per_trigger_composition(sync - 100, sync, MAX_BLOCKS_PER_CATCHUP),
++            SlotComposition::Catchup { live: 99 }
++        );
++    }
++
+     #[test]
+     fn mainnet_validates() {
+         mainnet().validate().expect("mainnet config is valid");
+-- 
+2.51.0
+
