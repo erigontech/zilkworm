@@ -205,6 +205,7 @@ class ThreadPool {
                 if (stop_) return;
                 if (generation_.load(std::memory_order_relaxed) == seen) {  // nudged and no batch: spin
                     prewake_seen = prewake_->epoch();
+                    prewake_->note_spin();
                     lk.unlock();  // never spin under the pool's lock
                     // Poll in slices: a batch published mid-spin starts at once, never after the spin.
                     const auto end = std::chrono::steady_clock::now() + std::chrono::microseconds(kPrewakeSpinUs);

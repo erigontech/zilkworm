@@ -71,6 +71,11 @@ class Prewake {
     //! Called from the pool's constructor, before its threads start.
     void attach(std::condition_variable& cv, unsigned threads) noexcept;
 
+    //! A waiter that entered its spin says so: the test's proof the spin ran (a wake can
+    //! legitimately be missed, so counting spins is the only observable that is exact).
+    void note_spin() noexcept { spins_.fetch_add(1, std::memory_order_relaxed); }
+    uint64_t spin_count() const noexcept { return spins_.load(std::memory_order_relaxed); }
+
     //! serve(): the first body bytes that name an engine_newPayload request. Draws the
     //! request's arm (random: a hash of a per-request counter) and, when it is on, nudges
     //! the attached pools and the engine CPU. Sets prewake_stamp for the block line.
@@ -86,6 +91,7 @@ class Prewake {
     std::atomic<uint64_t> draws_{0};  //!< newPayload requests seen: the random arm's input
     std::atomic<unsigned> targets_{0};
     std::atomic<unsigned> threads_{0};  //!< the attached pools' waiters, for the line's woken
+    std::atomic<uint64_t> spins_{0};    //!< waiters that entered a spin (note_spin)
     std::array<std::condition_variable*, kMaxTargets> cvs_{};
     std::mutex touch_mu_;
     std::condition_variable touch_cv_;

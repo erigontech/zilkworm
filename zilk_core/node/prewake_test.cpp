@@ -99,14 +99,23 @@ TEST_CASE("Prewake: a woken pool runs its next batch", "[node][prewake][pool]") 
     CHECK(ran == 4);
 }
 
-TEST_CASE("Prewake: a batch published mid-spin starts in < 20 us", "[node][prewake][pool]") {
+// Timing tight enough to fail a spin that does not poll, so no [pool]: TSan's retiming
+// would only measure TSan. The bound still separates the two modes 10x (a spin that ignored
+// the publish would hold the batch most of its 200 us).
+TEST_CASE("Prewake: a batch published mid-spin starts in < 50 us, every time", "[node][prewake]") {
     Prewake pw{Prewake::Mode::kOn, /*engine_cpu=*/ -1};
     ThreadPool pool{1, &pw};
     pool.parallel_for(1, [](unsigned) {});  // the worker is up and parked
-    long long best_us = 1'000'000;
+    long long worst_us = 0;
     for (int attempt = 0; attempt < 5; ++attempt) {
+        const uint64_t spins0 = pw.spin_count();
         pw.request_start();  // the worker wakes into its spin
-        std::this_thread::sleep_for(std::chrono::microseconds(50));
+        // Publish only once the worker is inside the spin: a never-spun worker fails here.
+        const auto wait_end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (pw.spin_count() == spins0 && std::chrono::steady_clock::now() < wait_end) {
+            std::this_thread::sleep_for(std::chrono::microseconds(20));
+        }
+        REQUIRE(pw.spin_count() > spins0);
         std::atomic<long long> ran_us{-1};
         const auto t0 = std::chrono::steady_clock::now();
         pool.parallel_for(1, [&](unsigned) {
@@ -114,8 +123,7 @@ TEST_CASE("Prewake: a batch published mid-spin starts in < 20 us", "[node][prewa
                 std::chrono::steady_clock::now() - t0).count());
         });
         REQUIRE(ran_us.load() >= 0);
-        best_us = std::min(best_us, ran_us.load());
+        worst_us = std::max(worst_us, ran_us.load());
     }
-    // A spin that ignored the publish would hold the batch for the rest of the 200 us.
-    CHECK(best_us < 20);
+    CHECK(worst_us < 50);
 }

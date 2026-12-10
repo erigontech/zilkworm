@@ -305,6 +305,7 @@ class CertainPrefetch {
                 if (stop_all_) return;
                 if (!(active_ != nullptr && gen_ != seen)) {  // nudged and no block: spin
                     prewake_seen = prewake_->epoch();
+                    prewake_->note_spin();
                     lk.unlock();  // never spin under the pool's lock
                     // Poll in slices: a block published mid-spin starts at once, never after the spin.
                     const auto end = std::chrono::steady_clock::now() + std::chrono::microseconds(kPrewakeSpinUs);
