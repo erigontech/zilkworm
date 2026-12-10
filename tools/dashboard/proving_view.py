@@ -198,7 +198,7 @@ def health(d, node_head, now):
     if post.get("state") in ("low_balance", "error"):
         return dict(kind="critical", label="Posting stopped", why=post.get("reason") or post["state"])
     if not loop.get("state") or age is None:
-        return dict(kind="idle", label="Not proving", why="no settlement yet" if age is None else "no loop status")
+        return dict(kind="idle", label="Not proving", why="no settlement yet" if age is None else "no range prover status")
     if age > 900:
         return dict(kind="critical", label="Not settling", why="last settlement %d min ago" % (age // 60))
     if post.get("state") in ("gas_price", "cost_cap"):

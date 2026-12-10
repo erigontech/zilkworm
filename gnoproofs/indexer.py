@@ -388,18 +388,18 @@ class Indexer:
                 pass
         for r in db.execute("SELECT type, detail, opened_at FROM incident WHERE detail LIKE '%was replaced (%'").fetchall():
             for m in REPLACED_RE.finditer(r[1]):
-                self.replaced(db, int(m.group(1)), m.group(2), m.group(3), f"the loop's {r[0]} incident", r[2])
+                self.replaced(db, int(m.group(1)), m.group(2), m.group(3), f"the range prover's {r[0]} incident", r[2])
 
     def note_replaced(self, db, e):
         """Every block a loop event says was replaced: `reorged` block events and reorg_detected errors."""
         t = ts(e["ts"]) if e.get("ts") else None
         what = " ".join(str(e.get(k)) for k in ("stage", "status") if e.get(k))
         if e.get("status") == "reorged" and e.get("block") is not None and e.get("oldHash"):
-            self.replaced(db, e["block"], e["oldHash"], e.get("hash"), f"the loop's {what} event", t)
+            self.replaced(db, e["block"], e["oldHash"], e.get("hash"), f"the range prover's {what} event", t)
         for k in ("error", "reason", "message"):
             if isinstance(e.get(k), str):
                 for m in REPLACED_RE.finditer(e[k]):
-                    self.replaced(db, int(m.group(1)), m.group(2), m.group(3), f"the loop's {what} event", t)
+                    self.replaced(db, int(m.group(1)), m.group(2), m.group(3), f"the range prover's {what} event", t)
 
     def replaced(self, db, n, old, new, source, at):
         c = db.execute("INSERT OR IGNORE INTO replaced_block VALUES(?,?,?,?,?)",
@@ -650,7 +650,7 @@ class Indexer:
 
     def behind_warning(self, db, prover, e, t, run):
         """A "behind:" warning annotates its lag episode's loop_behind incident; it opens one only if none is near."""
-        note = f"; loop warned at {e['ts']}: {e['message']}"
+        note = f"; range prover warned at {e['ts']}: {e['message']}"
         r = db.execute("""SELECT id, detail FROM incident WHERE type='loop_behind' AND prover_id=? AND opened_at<=?
             AND (resolved_at IS NULL OR resolved_at>=?) ORDER BY opened_at DESC LIMIT 1""",
                        (prover, t + BEHIND_JOIN_S, t - BEHIND_JOIN_S)).fetchone()
@@ -983,7 +983,7 @@ class Indexer:
             ch = chains[r["chain_id"]]
             out.append(dict(chain=ch["name"], chain_id=ch["chain_id"], rpc=ch["rpc"], explorer_tx=ch.get("explorer_tx"),
                             explorer_address=ch.get("explorer_address"), address=r["address"], from_block=r["deploy_block"],
-                            label="2 of 2 Multi (%s)" % (r["reason"] or "loop"), verifier=r["verifier"],
+                            label="2 of 2 Multi (%s)" % (r["reason"] or "range prover"), verifier=r["verifier"],
                             anchor={"number": r["anchor"], "hash": r["anchor_hash"]}, deployed_tx=r["deploy_tx"],
                             retired=r["retired_at"] is not None, deployed_at=r["deployed_at"], retired_at=r["retired_at"],
                             retire_block=r["retire_block"]))

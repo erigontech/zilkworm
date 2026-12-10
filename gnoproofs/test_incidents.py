@@ -545,7 +545,7 @@ class LagEpisode(unittest.TestCase):
         self.status(True, NOW)
         self.warn(NOW - 1)
         self.assertEqual(self.rows(), [("loop_behind", "open")])
-        self.assertIn("loop warned at", self.db.execute("SELECT detail FROM incident").fetchone()[0])
+        self.assertIn("range prover warned at", self.db.execute("SELECT detail FROM incident").fetchone()[0])
         self.status(False, NOW + 100)
         self.assertEqual(self.rows(), [("loop_behind", "resolved")])
 
@@ -555,7 +555,7 @@ class LagEpisode(unittest.TestCase):
         self.assertEqual(self.rows(), [("loop_behind", "open")])
         self.warn(NOW + 300)
         self.assertEqual(self.rows(), [("loop_behind", "open")])
-        self.assertEqual(self.db.execute("SELECT detail FROM incident").fetchone()[0].count("loop warned at"), 2)
+        self.assertEqual(self.db.execute("SELECT detail FROM incident").fetchone()[0].count("range prover warned at"), 2)
 
     def test_lone_warning_without_status_opens_loop_behind_closed_by_a_done_range(self):
         self.ix.settle_src = {"prover": "other"}

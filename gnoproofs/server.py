@@ -24,7 +24,7 @@ CSP = ("default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 
        "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 PAGES = re.compile(r"^/(|provers|prover/[A-Za-z0-9._-]+|settlement|eez|incidents|method|block/\d+)$")
 EXEC_BASIS = "emulator execution time: the driver's block job for the block, the guest run in ziskemu; not proving time"
-WALL_BASIS = "block job wall time from the loop event (witness fetch, emulator run, overhead)"
+WALL_BASIS = "block job wall time from the range prover event (witness fetch, emulator run, overhead)"
 PROVING_BASIS = "proving time reported by the prover for real proofs (self-reported)"
 SETTLE_LABEL = "anvil-local, chain 31337: a local test chain on this machine, not Gnosis"
 HIST_EDGES = [0, 500, 1000, 1500, 2000, 2500, 3000, 4000, 5000, 7500, 10000, 15000, 20000]
@@ -605,14 +605,14 @@ class Api:
              f"(ZisK and Airbender) over one guest program. Each range proof commits to 256 bytes of public values: chain id, anchor (the "
              "parent of the first block) and terminal block numbers, hashes and state roots. Consensus, finality and which fork is canonical "
              "are not proved: the poster chooses the chain."],
-            ["Mode", ("Test mode: gaps allowed. On a failed range, a reorg or a proven lag over %s blocks the loop skips to the head and "
+            ["Mode", ("Test mode: gaps allowed. On a failed range, a reorg or a proven lag over %s blocks the range prover skips to the head and "
                       "deploys a new settlement contract anchored %s blocks below the head; the anchor block is the operator's choice and "
                       "is not proved. Each contract proves execution from its own anchor." % (lag or "N", depth if depth is not None else "N"))
              if lp.get("mode") == "test" else "Strict mode: no gaps; a failure halts settlement."],
             ["Settled", f"Ranges settle on {chain}. A range counts as settled only when the tracker has read its RangeVerified log from "
              f"the contract, scanned every {self.cfg.get('settle_poll_s', 60)} s up to 2 blocks below that chain's head. A transaction the "
-             f"loop reports before that is 'confirming'; if no log appears {ranges.CONFIRM_S // 60} min later and the scan has passed its "
-             "block, the range is failed and an incident settle_dropped opens. Settle depth on Gnosis: the loop proves blocks "
+             f"range prover reports before that is 'confirming'; if no log appears {ranges.CONFIRM_S // 60} min later and the scan has passed its "
+             "block, the range is failed and an incident settle_dropped opens. Settle depth on Gnosis: the range prover proves blocks "
              f"{depth if depth is not None else 'N'} below the node head, not finalized blocks."],
             ["2 of 2", "Both proofs verified the same public values in one transaction. This covers a soundness bug in one zkVM, its "
              "prover or its verifier. It does not cover the guest program (one code base: EVM, Gnosis rules, witness checks) or "
@@ -627,14 +627,14 @@ class Api:
              "fresh read of the chain clears closes as reorged. A proof of a block that a reorg replaced shows 'superseded'."],
             ["Verification", "The tracker runs no host verifier: no proof is verified by the tracker itself. The settlement contract "
              "verifies the range proof on chain, and the tracker derives each proof's status from that: 'verified on L1' for a range "
-             "proof whose RangeVerified log it read (same range, the transaction the loop posted, terminal matching the chain), naming "
+             "proof whose RangeVerified log it read (same range, the transaction the range prover posted, terminal matching the chain), naming "
              "chain, contract and transaction; 'verified through the range proof' for a block proof of the same prover inside such a "
              "range, with public values that match the chain; 'not verified by the tracker' otherwise, with the reason. A prover's own "
              "verify result is shown as self-reported; mock proofs are not verified."],
             ["Keys", "The contract in use is read on chain (legs, keys, threshold, poster) and compared with the keys pinned for the "
              "running guest program; the Proofs page shows both."],
             ["Coverage and jumps", "Blocks settled = chain blocks in a settled range over chain blocks in the window, counted once a block "
-             f"is {ranges.GRACE_S} s old. A jump is one span of blocks the loop skipped to return to the head; those blocks are never proved. "
+             f"is {ranges.GRACE_S} s old. A jump is one span of blocks the range prover skipped to return to the head; those blocks are never proved. "
              "A failed range is a range whose proof or settlement failed."],
             ["Times", "Chain time: first to last block of a range by timestamp. Work: GPU and IO time per stage, summed. Wait: time a stage "
              "spent waiting for the range's blocks. Last block to settlement: from the last block's timestamp to the L1 block that holds "

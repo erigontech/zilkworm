@@ -420,8 +420,18 @@ class Status:
         return dict(self.v, usage=self.usage and self.usage.get())
 
 
+LOG_NAMES = {
+    "node": ("Node", "Events of the Gnosis execution node: blocks received, executed and reported valid or invalid."),
+    "lighthouse": ("Lighthouse", "Events of the Gnosis consensus client that feeds the node new blocks."),
+    "txfeed": ("Txfeed", "Events of the feed that passes pending transactions to the node."),
+    "proving": ("Proving and settlement", "Events of the range prover: ranges cut, proofs requested and returned by ZisK and Airbender, settlement transactions on Sepolia."),
+}
+LOG_ALIASES = {"loop": "proving"}  # old log source key
+
+
 def sources(cfg):
-    return [dict(id="node", label="Node")] + [dict(id=k, label=k[:1].upper() + k[1:]) for k, p in cfg["logs"].items() if os.path.exists(p)]
+    ids = ["node"] + [k for k, p in cfg["logs"].items() if os.path.exists(p)]
+    return [dict(id=k, label=LOG_NAMES.get(k, (k[:1].upper() + k[1:], ""))[0], note=LOG_NAMES.get(k, ("", ""))[1]) for k in ids]
 
 
 def snapshot(cfg, feed, status, n=300, phase_n=None):
@@ -655,6 +665,7 @@ def log_sources(cfg):
 
 
 def log_tail(cfg, src, n=300, level="info", text=""):
+    src = LOG_ALIASES.get(src, src)
     path, span = log_sources(cfg).get(src, (None, 0))
     if not path or (src != "node" and not os.path.exists(path)):
         return []
@@ -840,7 +851,7 @@ def load_config(a):
         sys.exit("no node log: pass --node-log PATH or set node_log in the config")
     ex = os.path.expanduser
     cfg["node_log"] = ex(cfg["node_log"])
-    cfg["logs"] = {str(k): ex(str(v)) for k, v in cfg["logs"].items() if k != "node"}
+    cfg["logs"] = {LOG_ALIASES.get(str(k), str(k)): ex(str(v)) for k, v in cfg["logs"].items() if k != "node"}
     cfg["disks"] = {str(k): ex(str(v)) for k, v in cfg["disks"].items()}
     if cfg["loop_status_file"]:
         cfg["loop_status_file"] = ex(cfg["loop_status_file"])
@@ -859,7 +870,7 @@ def parser():
     ap.add_argument("--disk", action="append", default=[], metavar="NAME=PATH", help="path whose disk usage to show")
     ap.add_argument("--allowed-host", action="append", default=[], help="extra Host header value to accept (web)")
     ap.add_argument("--prover-url", help="prove server base URL; GPU series in /metrics and the Proofs page")
-    ap.add_argument("--loop-status-file", help="the loop's status.json; loop counters in /metrics")
+    ap.add_argument("--loop-status-file", help="the range prover status.json; its counters in /metrics")
     ap.add_argument("--network", help="label shown in the header (default mainnet)")
     ap.add_argument("--bind", help="web bind address (default 127.0.0.1)")
     ap.add_argument("--port", type=int, help="web port (default 8590)")

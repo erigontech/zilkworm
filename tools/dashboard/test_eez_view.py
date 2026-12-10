@@ -48,7 +48,7 @@ class EezPage(unittest.TestCase):
         p = page()
         body = p[p.index("function batches()"):p.index("function earlier()")]
         self.assertEqual(body.count("title:DEF."), 11)
-        for want in ("queue behind the Gnosis loop included", "the longer of its two Finalize calls, one per proof system",
+        for want in ("queue behind the Gnosis range prover included", "the longer of its two Finalize calls, one per proof system",
                      "every listed proof verified and their number met the threshold", "not the verify call alone"):
             self.assertIn(want, p)
         self.assertIn('["ZisK, Airbender proof", "From the prover service\'s request to that proof returned', p)

@@ -539,7 +539,7 @@ function incidents(){
   if (fr) parts.push(`${int(fr)} failed range${fr === 1 ? "" : "s"}`);
   if (jp) parts.push(`${int(jp)} jump${jp === 1 ? "" : "s"}` + (i.unproved_blocks ? ` (${int(i.unproved_blocks)} blocks not proved)` : ""));
   const open = (i.items || []).filter(x => x.kind === "failure" && x.open).length, t = (SER || {}).totals;
-  body.append(h("p", null, "A failed range is a range whose proof or settlement failed. A jump is a span of blocks the loop passes over to return to the head (test mode: after a failure, a reorg, a restart or a lag over 30 blocks); those blocks are never proved and the next range settles on a new contract. Each line names its class."),
+  body.append(h("p", null, "A failed range is a range whose proof or settlement failed. A jump is a span of blocks the range prover passes over to return to the head (test mode: after a failure, a reorg, a restart or a lag over 30 blocks); those blocks are never proved and the next range settles on a new contract. Each line names its class."),
     dl([["Last 24 h", (parts.length ? parts.join(", ") : "none") + (i.behind ? ` · behind ${int(i.behind)} time${i.behind === 1 ? "" : "s"}, recovered` : "") + (i.older_open ? ` · ${int(i.older_open)} older open, not listed` : "")],
         t ? [WLBL[W][0].toUpperCase() + WLBL[W].slice(1), gapNote(t, open, i.open_ranges)] : null,
         t && t.ranges > t.two ? ["2 of 2", `${int(t.ranges - t.two)} of ${int(t.ranges)} ranges not 2 of 2` + (t.failed ? `, ${plural(t.failed, "failed range")}` : "")] : null]),
@@ -581,7 +581,7 @@ function settleOf(r){
   if (r.state === "failed") return {kind:"critical", text:"failed", title:[st.status === "reported" ? "posted, not on chain" : st.state === "failed" ? `${st.legs ?? 0} of ${st.threshold ?? 2}, reverted` : "not settled", st.reason].filter(Boolean).join(": ")};
   if (r.state === "settling") return st.status === "reported" ? {kind:"pending", text:"confirming", title:"posted; settled once the tracker reads its RangeVerified log"}
     : {kind:"pending", text:"queued", title:st.reason || "both range proofs ready, not posted yet"};
-  if (r.state === "unsettled") return {kind:"idle", text:"not settled", title:r.note || "a later range settled, or the loop restarted, before this one was posted"};
+  if (r.state === "unsettled") return {kind:"idle", text:"not settled", title:r.note || "a later range settled, or the range prover restarted, before this one was posted"};
   return null;
 }
 function settledCell(r){ const x = settleOf(r); return x ? h("td", {title:x.title}, g(x.kind, x.text, x.extra)) : h("td", {title:"settles after both range proofs"}, dash()); }
@@ -628,7 +628,7 @@ function tableOf(items, hit){
 }
 function paint(){
   const items = (D.items || []).concat(older), host = clear($("ranges"));
-  host.append(items.length ? tableOf(items) : h("div", {class:"empty"}, "No range yet. The loop settles one range about every 50 s."));
+  host.append(items.length ? tableOf(items) : h("div", {class:"empty"}, "No range yet. The range prover settles one range about every 50 s."));
   host.setAttribute("aria-busy", "false");
   $("moreRow").classList.toggle("hidden", !nextBefore);
 }
@@ -689,7 +689,7 @@ function settleSteps(b){
   const split = ["prepMs", "submitMs", "confirmMs"].some(k => b[k] != null);
   const parts = SETTLE_STEPS.filter(([k]) => b[k] != null && !(k === "signerMs" && split)).map(([k, n]) => [n, b[k]]);
   if (!parts.length) return null;
-  return h("p", {title:"Settlement steps after both range proofs, from the loop's settle event."},
+  return h("p", {title:"Settlement steps after both range proofs, from the range prover's settle event."},
     [h("b", null, sec1(parts.reduce((a, x) => a + x[1], 0))), " settle = ", parts.map(x => `${x[0]} ${sec1(x[1])}`).join(" + ")]);
 }
 function workLine(k, l, d){

@@ -186,14 +186,14 @@ const DEF = {
   l1: "Number of the devnet L1 block holding the postAndVerifyBatch transaction",
   l1t: "Timestamp of that L1 block, UTC",
   l2: "First and last L2 block of the batch window, and their count",
-  leg: p => `Time from the EEZ prover service's request to the GPU prove server to the ${p} proof returned, queue behind the Gnosis loop included; then the proof size`,
+  leg: p => `Time from the EEZ prover service's request to the GPU prove server to the ${p} proof returned, queue behind the Gnosis range prover included; then the proof size`,
   both: "From the composer's Finalize request to both proofs returned: the longer of its two Finalize calls, one per proof system, input build and emulator run included",
   acc: "Proofs in the postAndVerifyBatch transaction against the rollup's threshold. Accepted means the transaction succeeded: every listed proof verified and their number met the threshold",
   gas: "Gas used by the whole postAndVerifyBatch transaction: both verify calls, the entries, the blob hash check and calldata, not the verify call alone",
   tx: "Hash of the postAndVerifyBatch transaction"
 };
 const LEGEND = [["Run", DEF.run], ["Shape", DEF.shape], ["L1 block", DEF.l1], ["L1 block time", DEF.l1t], ["L2 blocks", DEF.l2],
-  ["ZisK, Airbender proof", "From the prover service's request to that proof returned, queue behind the Gnosis loop included, and its size"],
+  ["ZisK, Airbender proof", "From the prover service's request to that proof returned, queue behind the Gnosis range prover included, and its size"],
   ["Both proofs in", DEF.both], ["Accepted on L1", "Proofs in postAndVerifyBatch of the rollup's threshold. Proved, no post: proofs made, no postAndVerifyBatch for the batch in the L1 record"],
   ["Batch gas", DEF.gas], ["Transaction", DEF.tx]];
 

@@ -19,7 +19,7 @@ class Served(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         logs = {}
-        for name in ("lighthouse", "txfeed", "loop"):
+        for name in ("lighthouse", "txfeed", "proving"):
             logs[name] = os.path.join(cls.tmp.name, name + ".log")
             open(logs[name], "w").close()
         cls.port = free_port()
@@ -165,10 +165,27 @@ class Served(unittest.TestCase):
                 os.environ["TZ"] = old
             time.tzset()
 
-    def test_log_tabs_capitalised_ids_kept(self):
+    def test_log_tabs_have_proper_names_and_captions(self):
         src = json.loads(self.get("/api?n=20"))["sources"]
         self.assertEqual([(x["id"], x["label"]) for x in src],
-                         [("node", "Node"), ("lighthouse", "Lighthouse"), ("txfeed", "Txfeed"), ("loop", "Loop")])
+                         [("node", "Node"), ("lighthouse", "Lighthouse"), ("txfeed", "Txfeed"), ("proving", "Proving and settlement")])
+        notes = {x["id"]: x["note"] for x in src}
+        self.assertEqual(notes["proving"], "Events of the range prover: ranges cut, proofs requested and returned by ZisK and Airbender, settlement transactions on Sepolia.")
+        self.assertTrue(all(n.endswith(".") and n.count(".") == 1 for n in notes.values()))
+        page = self.get("/")
+        self.assertIn('id="lnote"', page)
+        self.assertIn("title:x.note", page)
+
+    def test_old_loop_log_key_still_reads(self):
+        self.assertEqual(nd.LOG_ALIASES, {"loop": "proving"})
+        self.assertEqual(json.loads(self.get("/api/logs?src=loop")), json.loads(self.get("/api/logs?src=proving")))
+
+    def test_pages_do_not_say_loop(self):
+        for name in ("index.html", "proofs_view.html", "eez_view.html"):
+            with open(os.path.join(HERE, name)) as f:
+                text = f.read()
+            for m in re.finditer(r'"[^"\n]*\b[Ll]oop\b[^"\n]*"|`[^`\n]*\b[Ll]oop\b[^`\n]*`', text):
+                self.assertRegex(m.group(0), r"d\.loop|\.loop|loop:|\"loop\"", f"{name}: {m.group(0)}")
 
 
 if __name__ == "__main__":

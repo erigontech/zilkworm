@@ -209,6 +209,7 @@ svg.cpu{display:block;width:100%;height:64px;overflow:visible}
         <span class="grow"></span>
         <button class="iconbtn" id="lpause" type="button" aria-pressed="false"></button>
       </div>
+      <p class="foot" id="lnote"></p>
       <section class="card logcard">
         <div class="loglist" id="loglist" tabindex="0" aria-label="Log lines"></div>
         <div class="logfoot"><span id="lcount"></span><span class="grow"></span><button class="iconbtn hidden" id="ljump" type="button">Jump to latest ↓</button></div>
@@ -608,14 +609,16 @@ async function tick(){
 
 // ---------- logs
 const LS = {src: store.get("zdash.lsrc") || "node", paused: false, expanded: new Set(), busy: false};
-function paintLogSeg(){ for (const b of $("lsrc").querySelectorAll("button")) b.setAttribute("aria-pressed", String(b.dataset.src === LS.src)); }
+let srcNotes = {};
+function paintLogSeg(){ for (const b of $("lsrc").querySelectorAll("button")) b.setAttribute("aria-pressed", String(b.dataset.src === LS.src)); $("lnote").textContent = srcNotes[LS.src] || ""; }
 let srcKey = "";
 function paintSources(src){
   const key = JSON.stringify(src);
   if (key === srcKey) return;
   srcKey = key;
   if (!src.some(x => x.id === LS.src)) LS.src = "node";
-  clear($("lsrc")).append(...src.map(x => h("button", {type:"button", "data-src":x.id}, x.label)));
+  clear($("lsrc")).append(...src.map(x => h("button", {type:"button", "data-src":x.id, title:x.note || null}, x.label)));
+  srcNotes = Object.fromEntries(src.map(x => [x.id, x.note]));
   paintLogSeg();
 }
 $("lsrc").onclick = e => { const b = e.target.closest("button"); if (!b) return; LS.src = b.dataset.src; store.set("zdash.lsrc", LS.src); LS.expanded.clear(); paintLogSeg(); loadLogs(true); };
