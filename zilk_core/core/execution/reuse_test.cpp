@@ -3257,8 +3257,8 @@ TEST_CASE("Respec: --map3-async fills the third round's map as the sweep does", 
 
 TEST_CASE("Respec: a cancelled --map3-async fill adds nothing and still says it is ready",
           "[execution][respec][round3]") {
-    // The map3 test's block: filled to the end, the twice-updated map answers the candidates; a fill cancelled
-    // before it starts adds none of them, and fill_ready still lets the workers go -- nothing waits for a fill
+    // The map3 test's block: filled to the end, the third round's first asking predicts; a fill cancelled at
+    // its first mark adds none of it, and fill_ready still lets the rounds run -- nothing waits for a fill
     // that will not come (the third round then has no prediction to use, never a wrong one).
     const Scenario sc = round3_scenario();
     const MemBackend backend{sc.parent};
@@ -3273,24 +3273,20 @@ TEST_CASE("Respec: a cancelled --map3-async fill adds nothing and still says it 
         silkworm::RespecRun run{*table, block, /*round3=*/true, /*late=*/false, /*map3_async=*/true};
         run.plan();
         const std::atomic<bool> cancel{cancelled};
-        run.map3_fill(&cancel);  // the fill is in (or cancelled) before the second round: nothing to wait for
+        run.map3_fill(&cancel);  // in, or cancelled before its first entry: nothing waits for it either way
         const std::atomic<bool> work_cancel{false};
         RespecWorker worker{block, silkworm::kMainnetConfig, backend, run.map(), {}};
-        run.work(worker, work_cancel);
-        std::vector<std::pair<uint32_t, bool>> out;
-        for (uint32_t tx = 0; tx < block.transactions.size(); ++tx) {
-            if (table->state2(tx) != silkworm::ReuseTable::kR2Published) continue;
-            const auto p = run.map3().predict_sync(tx, table->slot2(tx), block.transactions[tx], table->per_field);
-            out.push_back({tx, p.conflict});
-        }
+        run.work(worker, work_cancel);  // the second round, to its end
+        RespecWorker worker3{block, silkworm::kMainnetConfig, backend, run.map3(), {}};
+        run.work3(worker3, work_cancel);  // the third round's first asking
+        const std::pair<uint32_t, uint32_t> out{run.r3_predicted(), run.r3_clean()};
         run.finish();
         return out;
     };
     const auto full = drive(false);
     const auto none = drive(true);
-    REQUIRE(!full.empty());  // the scenario publishes a second capture: there is a candidate to ask
-    CHECK(std::any_of(full.begin(), full.end(), [](const auto& v) { return v.second; }));   // filled: a stale one
-    CHECK(std::none_of(none.begin(), none.end(), [](const auto& v) { return v.second; }));  // cancelled: nothing
+    CHECK(full.first > 0);   // filled: a second capture is predicted stale and asked again
+    CHECK(none.first == 0);  // cancelled: no third-round prediction at all
     CHECK(full != none);
 }
 
