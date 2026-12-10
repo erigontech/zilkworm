@@ -25,13 +25,16 @@ LOG_LINES = [
     "Dec 10 16:48:30.000 ERROR x /home/ y",  # still private after redaction: dropped
 ]
 TABS = ("node", "lighthouse", "txfeed", "proving")
+# a range prover event naming the prover's host
+EVENT = ('{"v":1,"ts":"2026-12-10T16:48:31.000Z","stage":"block","status":"done","backend":"zisk","mode":"test","range":"101-110",'
+         '"hardwareId":"host:gpubox-7/gpu:NVIDIA RTX PRO 5000 Blackwellx2/cuda:unknown","prover":"zisk","proveMs":26218}')
 
 
 def private_patterns():
     """What no public answer may contain; host names and search domains read here, never stored."""
     pats = [r"\b(?:10|127)(?:\.\d{1,3}){3}\b", r"\b192\.168(?:\.\d{1,3}){2}\b", r"\b172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}\b",
             r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2}\b", r"\bfe80:[0-9a-f:]*", r"\bf[cd][0-9a-f]{2}:[0-9a-f:]+",
-            r"/home/", r"/root/", r"/mnt/", r"enode://", r"enr:", r"\.ts\.net", r"localhost:"]
+            r"/home/", r"/root/", r"/mnt/", r"enode://", r"enr:", r"\.ts\.net", r"localhost:", r"\bhost:\w", r'"mode"']
     pats += [r"(?<![A-Za-z0-9-])" + re.escape(n) + r"(?![A-Za-z0-9-])" for n in pm.local_names()]
     return re.compile("|".join("(?:%s)" % p for p in pats), re.I)
 
@@ -132,7 +135,7 @@ class Public(unittest.TestCase):
         for tab in TABS[1:]:
             logs[tab] = os.path.join(cls.tmp.name, tab + ".log")
             with open(logs[tab], "w") as f:
-                f.write("".join(l + "\n" for l in LOG_LINES))
+                f.write("".join(l + "\n" for l in LOG_LINES) + (EVENT + "\n" if tab == "proving" else ""))
         cls.port = free_port()
         cfg = dict(network="gnosis", bind="127.0.0.1", port=cls.port, node_log=cls.log, node_container="node-ct", logs=logs,
                    containers=["node-ct"], units=["node.service"], allowed_hosts={"127.0.0.1"}, disks={"Node": cls.tmp.name}, build_tag_file=None,
@@ -175,7 +178,7 @@ class Public(unittest.TestCase):
         for t in TABS[1:]:
             got = json.loads(self.pages["/api/logs?src=%s&n=1000&level=all" % t][1])
             text = " ".join(i["msg"] for i in got)
-            self.assertEqual(len(got), len(LOG_LINES) - 1, t)  # the line still private after redaction is dropped
+            self.assertEqual(len(got), len(LOG_LINES) - 1 + (t == "proving"), t)  # the line still private after redaction is dropped
             for keep in ("49,719,741-750", "0xabc123def", "0x2fffe94caaedfd864847bbd9db2fc07add10737b", "https://sepolia.etherscan.io/tx/0x1",
                          "context deadline exceeded", "Peer dropped", '{"block":49719810,"acc":{"hit":12,"miss":3}}', "lighthouse::sync::manager at 12:48:25 :: done"):
                 self.assertIn(keep, text, t)
@@ -221,6 +224,16 @@ class Public(unittest.TestCase):
         codes = [fetch(base, "/robots.txt", headers={"CF-Connecting-IP": "203.0.113.9"})[0] for _ in range(7)]
         self.assertEqual(codes, [200] * 5 + [429] * 2)
         self.assertEqual(fetch(base, "/robots.txt", headers={"CF-Connecting-IP": "203.0.113.10"})[0], 200)
+
+    def test_prover_host_and_mode_left_out(self):
+        got = json.loads(self.pages["/api/logs?src=proving&n=1000&level=all"][1])
+        ev = [json.loads(i["full"]) for i in got if i.get("full")]
+        self.assertEqual([(e["hardwareId"], "mode" in e, e["proveMs"]) for e in ev], [("gpu:NVIDIA RTX PRO 5000 Blackwellx2/cuda:unknown", False, 26218)])
+        self.assertEqual(pm.scrubber(set())({"hardwareId": "host:gpubox-7/gpu:0", "mode": "test", "loop": {"mode": "test", "state": "proving"}}),
+                         {"hardwareId": "gpu:0", "loop": {"state": "proving"}})
+        self.assertEqual(pm.event('{"a":1,"mode":"test","b":"host:x/gpu:0'), '{"a":1,"b":"host:x/gpu:0')
+        self.assertRegex("host:gpubox-7/gpu:0", "|".join(pm.PRIVATE))
+        self.assertNotRegex('"host": {"cpu_pct": 5}', "|".join(pm.PRIVATE))
 
     def test_scrubber_names_and_paths(self):
         s = pm.scrubber({"box-one", "tail1234.ts.net"})

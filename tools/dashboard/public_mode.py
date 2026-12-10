@@ -17,8 +17,11 @@ PRIVATE = [
     r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2}\b", r"\b169\.254(?:\.\d{1,3}){2}\b", r"\b0\.0\.0\.0\b",
     r"\bfe[89ab][0-9a-f]:[0-9a-f:]*", r"\bf[cd][0-9a-f]{2}:[0-9a-f:]+", r"\[::1?\]", r"(?<![0-9A-Za-z:])::1\b",
     r"(?<![\w.-])/(?:home|root|mnt|Users|tmp)/[^\s\"'<>]*", r"enode://[^\s\"'<>]+", r"\benr:[A-Za-z0-9_-]+",
-    r"[A-Za-z0-9.-]*\.ts\.net\b", r"\blocalhost(?::\d+)?\b",
+    r"[A-Za-z0-9.-]*\.ts\.net\b", r"\blocalhost(?::\d+)?\b", r"\bhost:[A-Za-z0-9_][\w.-]*",
 ]
+# prover hardware ids read host:<name>/gpu:...; the gpu part stays
+HOST_RE = re.compile(r"\bhost:[A-Za-z0-9_][\w.-]*/?", re.I)
+MODE_RE = re.compile(r',?\s*"mode"\s*:\s*"[^"\\]*"')
 
 
 def local_names():
@@ -43,7 +46,7 @@ def scrubber(names=None):
 
     def scrub(v):
         if isinstance(v, str):
-            return rx.sub("…", v)
+            return rx.sub("…", HOST_RE.sub("", v))
         if isinstance(v, list):
             return [scrub(x) for x in v]
         if isinstance(v, dict):
@@ -53,7 +56,7 @@ def scrubber(names=None):
     return scrub
 
 
-DROP = {"pid", "pids", "listen", "dev", "mount", "host_name", "hostname", "node_container", "enode", "enr", "peers", "path", "file"}
+DROP = {"mode", "pid", "pids", "listen", "dev", "mount", "host_name", "hostname", "node_container", "enode", "enr", "peers", "path", "file"}
 
 RED = "[redacted]"
 LINK_OK = ("sepolia.etherscan.io", "etherscan.io", "gnosisscan.io", "github.com")
@@ -81,7 +84,7 @@ class Redactor:
     def text(self, s):
         if not isinstance(s, str):
             return s
-        out, pos = [], 0
+        s, out, pos = HOST_RE.sub("", s), [], 0
         for m in URL_RE.finditer(s):
             u = m.group(0)
             host = re.split(r"[:/?#@]", u.split("://", 1)[1], 1)[0].lower()
@@ -94,13 +97,27 @@ class Redactor:
         """Log items with msg and full redacted; items that still leak are left out and counted."""
         out = []
         for i in items:
-            j = {k: self.text(v) if k in ("msg", "full") else v for k, v in i.items()}
+            j = {k: self.text(event(v) if k == "full" else v) if k in ("msg", "full") else v for k, v in i.items()}
             if any(isinstance(v, str) and self.check.search(v) for v in j.values()):
                 with self.lock:
                     self.dropped += 1
                 continue
             out.append(j)
         return out
+
+
+def event(s):
+    """A proving event's JSON without fields no public page reads."""
+    if not isinstance(s, str) or not s.startswith("{"):
+        return s
+    try:
+        d = json.loads(s)
+    except ValueError:
+        return MODE_RE.sub("", s)
+    if not isinstance(d, dict):
+        return s
+    d.pop("mode", None)
+    return json.dumps(d, separators=(",", ":"), ensure_ascii=False)
 
 
 def snapshot(d, red):
