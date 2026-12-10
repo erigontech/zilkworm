@@ -512,6 +512,7 @@ svg.cpu{display:block;width:100%;height:56px;overflow:visible}
   table.ledger>thead>tr>th:nth-child(5){width:30%}
   table.ledger>tbody>tr>td{overflow:hidden;text-overflow:ellipsis}
   .pf2{display:flex;flex-wrap:wrap;gap:2px 6px;align-items:flex-start}
+  #batches table.ledger>thead>tr>th:nth-child(1){width:52%}#batches table.ledger>thead>tr>th:nth-child(2){width:18%}#batches table.ledger>thead>tr>th:nth-child(3){width:30%}
   .sq{margin-top:4px;flex:none}
   table.ledger tr.rg>td:first-child .chev{width:10px}
   table.ledger tr.rg>td:first-child{font-size:12px}

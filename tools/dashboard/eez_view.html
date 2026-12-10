@@ -190,7 +190,7 @@ function paint(){
     const tr = h("tr", {class:"rg" + (isOpen ? " open" : ""), tabindex:"0", "aria-expanded":String(isOpen), "data-key":key},
       h("td", null, h("span", {class:"chev", "aria-hidden":"true"}, "›"), r.first != null ? h("a", {href:onProofs(r), title:"this range on Proofs"}, span(r)) : "–"),
       h("td", {class:"tm", title:tm ? tm.title : null}, tm ? [tm.text.slice(0, -3), h("span", {class:"ss"}, tm.text.slice(-3))] : UI.dash()),
-      h("td", null, r.kind === "anchor" ? UI.mark("idle", "anchor not proved") : UI.mark("good", "accepted 2 of 2")),
+      h("td", null, r.kind === "anchor" ? UI.mark("idle", [h("span", {class:"lg"}, "anchor "), "not proved"]) : UI.mark("good", [h("span", {class:"lg"}, "accepted "), "2 of 2"])),
       h("td", {class:"num lowpri"}, ai != null ? dur(ai) : UI.dash()), h("td", {class:"lowpri"}, txLink(r.tx)),
       h("td", {class:"lowpri small"}, r.node_match === true ? "registry root matches the node" : r.node_match === false ? "mismatch" : "checking"));
     tr.onclick = e => { if (!e.target.closest("a, button")) toggle(key); };

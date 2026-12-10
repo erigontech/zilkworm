@@ -258,3 +258,5 @@ class PhoneCells(unittest.TestCase):
     def test_proofs_cell_wraps_instead_of_clipping(self):
         phone = read("ui.css")[read("ui.css").index("@media (max-width:759px){"):]
         self.assertIn(".pf2{display:flex;flex-wrap:wrap;gap:2px 6px;align-items:flex-start}", phone)  # "collecting" under the squares
+        self.assertIn('UI.mark("good", [h("span", {class:"lg"}, "accepted "), "2 of 2"])', read("eez_view.html"))  # "2 of 2" on phones
+        self.assertIn("#batches table.ledger>thead>tr>th:nth-child(3){width:30%}", phone)
