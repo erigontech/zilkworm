@@ -486,7 +486,12 @@ class Loop:
             traceback.print_exc()
 
     def rotate_events(self):
-        path = self.live / "events.jsonl"
+        self.rotate("events.jsonl", "events")
+        if self.ab_events is not None:
+            self.rotate("airbender_events.jsonl", "ab_events")
+
+    def rotate(self, name, attr):
+        path = self.live / name
         with self.emit_lock:
             if path.stat().st_size <= EVENTS_ROTATE_BYTES:
                 return
@@ -498,7 +503,8 @@ class Loop:
             with open(tmp, "wb") as f:
                 f.write(tail)
             os.replace(tmp, path)
-            old, self.events = self.events, open(path, "a")
+            old = getattr(self, attr)
+            setattr(self, attr, open(path, "a"))
             old.close()
 
     def clear_error(self, prefix):

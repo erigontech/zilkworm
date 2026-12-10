@@ -1881,6 +1881,22 @@ class TwoOfTwoTest(ZiskBase):
         with self.assertRaisesRegex(RuntimeError, "public values differ"):
             loop.settle_two(job, dict(cd, publicValues="0x" + "78" * 256), "0xbeef", loop.ab.get(5, 6))
 
+    def test_airbender_events_are_rotated_like_the_loop_events(self):
+        loop = self.two_loop()
+        path = loop.live / "airbender_events.jsonl"
+        loop.emit_ab("block", "done", 5, 6)
+        with unittest.mock.patch.object(z6m_live, "EVENTS_ROTATE_BYTES", 1000), \
+                unittest.mock.patch.object(z6m_live, "EVENTS_KEEP_BYTES", 400):
+            for i in range(30):
+                loop.emit_ab("block", "done", 5, 6, note="x" * 40 + str(i))
+            big = path.stat().st_size
+            loop.rotate_events()
+            self.assertLess(path.stat().st_size, big)
+            self.assertLessEqual(path.stat().st_size, 400)
+            loop.emit_ab("wrap", "done", 5, 6)
+        rows = [json.loads(x) for x in path.read_text().splitlines()]
+        self.assertEqual(rows[-1]["stage"], "wrap")
+
     def test_airbender_proof_lands_in_its_own_prover_feed(self):
         loop = self.two_loop()
         loop.dump.hashes.update({5: "0x05", 6: "0x06"})
