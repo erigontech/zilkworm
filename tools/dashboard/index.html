@@ -3,6 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#f6f6f6" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0b0b0b" media="(prefers-color-scheme: dark)">
 <title>zilkworm-node</title>
 <style>
 :root{
@@ -34,9 +36,12 @@
 :root[data-theme="dark"] .logo-l{display:none} :root[data-theme="dark"] .logo-d{display:block}
 *{box-sizing:border-box}
 html,body{margin:0}
+html{scroll-padding-top:64px}
 body{background:var(--plane);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
+a,button{touch-action:manipulation;-webkit-tap-highlight-color:transparent}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 .hidden{display:none!important}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 .num{font-variant-numeric:tabular-nums}
 
 /* type scale: label 12.5/500 ink2 · value sm 16 · md 22 · lg 32 · xl 52, all 600; units 0.5-0.6em ink2 */
@@ -51,6 +56,8 @@ body{background:var(--plane);color:var(--ink);font:15px/1.45 system-ui,-apple-sy
 .foot{font-size:13px;color:var(--ink2);margin-top:3px}
 
 /* shell: top bar + content */
+.skip{position:fixed;left:8px;top:8px;transform:translateY(-160%);z-index:20;padding:7px 12px;border-radius:8px;background:var(--surface);border:1px solid var(--ring);color:var(--ink);font-size:13.5px;font-weight:600;text-decoration:none;box-shadow:var(--shadow)}
+.skip:focus{transform:none}
 .top{position:sticky;top:0;z-index:5;background:var(--side);border-bottom:1px solid var(--ring);display:flex;flex-wrap:wrap;align-items:center;gap:8px 22px;padding:9px 24px}
 .brand{display:flex;flex-direction:column;align-items:flex-start;gap:3px;text-decoration:none;color:inherit;min-width:0}
 .brand img{height:30px;width:auto}
@@ -188,9 +195,10 @@ svg text{font:12px system-ui,-apple-system,"Segoe UI",sans-serif;font-variant-nu
 .mkey span{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
 .mkey b{color:var(--ink);font-weight:600}
 .kv{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 16px}
+.kv>div{min-width:0}
+.kv .val{margin-top:2px;overflow:hidden;text-overflow:ellipsis}
 .card{container-type:inline-size}
 @container (min-width:330px){ .kv.k4{grid-template-columns:repeat(4,minmax(0,1fr))} }
-.kv .val{margin-top:2px}
 .rows{display:grid;gap:10px;font-size:14px}
 .rows .r{display:flex;align-items:center;gap:8px;min-width:0}
 .rows .r svg{width:15px;height:15px;flex:none}
@@ -201,6 +209,7 @@ svg text{font:12px system-ui,-apple-system,"Segoe UI",sans-serif;font-variant-nu
 
 .tablewrap{overflow-x:auto;max-height:520px}
 table{width:100%;border-collapse:collapse;font-size:13.5px}
+.tablewrap tbody tr{content-visibility:auto;contain-intrinsic-size:auto 27px}
 th,td{padding:7px 10px;text-align:right;white-space:nowrap;border-bottom:1px solid var(--grid);font-variant-numeric:tabular-nums}
 th{font-weight:500;color:var(--ink2);position:sticky;top:0;background:var(--surface)}
 th:first-child,td:first-child,.l{text-align:left}
@@ -209,8 +218,8 @@ th:first-child,td:first-child,.l{text-align:left}
 .logbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:12px}
 .logcard{padding:0;overflow:hidden;display:flex;flex-direction:column;height:calc(100vh - 210px);min-height:360px}
 @media (max-width:600px){.logcard{height:calc(100vh - 250px)}}
-.loglist{flex:1;overflow:auto;font:13.5px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;padding:6px 0}
-.lr{display:grid;grid-template-columns:72px 60px minmax(0,1fr);gap:10px;padding:2px 16px;align-items:baseline;border-left:3px solid transparent}
+.loglist{flex:1;overflow:auto;overscroll-behavior:contain;font:13.5px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;padding:6px 0}
+.lr{display:grid;grid-template-columns:72px 60px minmax(0,1fr);gap:10px;padding:2px 16px;align-items:baseline;border-left:3px solid transparent;content-visibility:auto;contain-intrinsic-size:auto 22px}
 .lr:hover{background:var(--hover)}
 .lr .t{color:var(--ink2)}
 /* level tag: colour + text, so level never rides on colour alone */
@@ -225,6 +234,8 @@ th:first-child,td:first-child,.l{text-align:left}
 .lr.error .m{color:var(--badtext)} .lr.warn .m{color:var(--warntext)} .lr.debug .m{color:var(--ink2)}
 .lr .m{white-space:pre-wrap;word-break:break-word}
 .lr .more{border:0;background:none;color:var(--s1);font:inherit;font-size:12.5px;cursor:pointer;padding:0 0 0 6px}
+.lr .more:hover{color:var(--ink);text-decoration:underline}
+.lr .more:focus-visible{outline:2px solid var(--s1);outline-offset:1px;border-radius:3px}
 .notime .lr{grid-template-columns:60px minmax(0,1fr)}.notime .lr .t{display:none}
 @media (max-width:600px){.lr{grid-template-columns:56px 44px minmax(0,1fr);gap:8px;padding:2px 10px}.lr .lv svg{display:none}.notime .lr{grid-template-columns:44px minmax(0,1fr)}}
 .logfoot{display:flex;align-items:center;gap:10px;padding:8px 16px;border-top:1px solid var(--grid);font-size:13px;color:var(--ink2)}
@@ -232,6 +243,7 @@ th:first-child,td:first-child,.l{text-align:left}
 </style>
 </head>
 <body>
+<a class="skip" href="#main">Skip to content</a>
 <header class="top">
   <a class="brand" href="#overview" aria-label="zilkworm-node overview"><img class="logo-l" src="zilkworm-logo.svg" alt="Zilkworm" width="107" height="30"><img class="logo-d" src="zilkworm-logo-white.svg" alt="Zilkworm" width="107" height="30"></a>
   <span id="network" class="net"></span>
@@ -244,7 +256,7 @@ th:first-child,td:first-child,.l{text-align:left}
     <button id="theme" class="iconbtn" type="button"></button>
   </div>
 </header>
-<main class="content">
+<main id="main" class="content" tabindex="-1">
     <section id="v-overview">
       <div class="head">
         <h1>Overview</h1>
@@ -256,13 +268,13 @@ th:first-child,td:first-child,.l{text-align:left}
         </div>
       </div>
       <div class="strip" id="hcard">
-        <span id="status" class="status" role="status"></span>
+        <span id="status" class="status" role="status">Loading…</span>
         <dl class="hkv">
           <div><dt>Errors</dt><dd id="hErr">–</dd></div>
           <div><dt>Valid</dt><dd id="hValid">–</dd></div>
           <div><dt>Invalid</dt><dd id="hInv">–</dd></div>
           <div><dt>Uptime</dt><dd id="hUp">–</dd></div>
-          <div><dt>Build</dt><dd id="hBuild" class="mono">–</dd></div>
+          <div><dt>Build</dt><dd id="hBuild" class="mono" translate="no">–</dd></div>
         </dl>
       </div>
       <section class="card errcard hidden" id="errCard">
@@ -288,7 +300,7 @@ th:first-child,td:first-child,.l{text-align:left}
             </div>
             <div class="half">
               <div class="lrow"><span class="lbl">Last block processed</span><span class="badge" id="syncBadge"></span></div>
-              <div class="val v-lg blk" id="headV">–</div>
+              <div class="val v-lg blk" id="headV" translate="no">–</div>
               <div class="lastline"><span class="val v-sm" id="lastV">–</span><span class="sub2" id="lastS"></span></div>
               <div class="hfoot duo">
                 <div><div class="lbl">Gas per block, mean</div><div class="val v-md" id="miniGas">–</div><div class="foot">steady blocks</div></div>
@@ -340,17 +352,18 @@ th:first-child,td:first-child,.l{text-align:left}
           <option value="info" selected>Info and above</option>
           <option value="warn">Warnings and errors</option>
         </select>
-        <input type="search" id="lq" placeholder="Filter text" aria-label="Filter text">
+        <input type="search" id="lq" name="q" autocomplete="off" spellcheck="false" placeholder="Filter, e.g. root_mismatch…" aria-label="Filter text">
         <span class="grow"></span>
         <button class="iconbtn" id="lpause" type="button" aria-pressed="false"></button>
       </div>
       <section class="card logcard">
-        <div class="loglist" id="loglist"></div>
+        <div class="loglist" id="loglist" translate="no"></div>
         <div class="logfoot"><span id="lcount"></span><span class="grow"></span><button class="iconbtn hidden" id="ljump" type="button">Jump to latest ↓</button></div>
       </section>
     </section>
   </main>
 <div class="tooltip" id="tip"></div>
+<div class="sr" id="announce" role="status" aria-live="polite"></div>
 
 <script>
 "use strict";
