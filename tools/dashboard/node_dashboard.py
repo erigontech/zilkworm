@@ -674,8 +674,9 @@ def log_tail(cfg, src, n=300, level="info", text=""):
 
 
 # ---------------------------------------------------------------- web
-STATIC = {"/zilkworm-logo.svg": "zilkworm-logo.svg", "/zilkworm-logo-white.svg": "zilkworm-logo-white.svg"}  # exact paths only
-CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+STATIC = {"/zilkworm-logo.svg": ("zilkworm-logo.svg", "image/svg+xml"), "/zilkworm-logo-white.svg": ("zilkworm-logo-white.svg", "image/svg+xml"),
+          "/ui.css": ("ui.css", "text/css; charset=utf-8"), "/ui.js": ("ui.js", "text/javascript; charset=utf-8")}  # exact paths only
+CSP = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 
 
 def intarg(v, default, lo, hi):
@@ -737,8 +738,9 @@ def web(cfg, feed, status, every):
                 with open(os.path.join(HERE, "index.html"), "rb") as f:  # read per request: edits show on reload
                     body, ctype = f.read(), "text/html; charset=utf-8"
             elif u.path in STATIC:
-                with open(os.path.join(HERE, STATIC[u.path]), "rb") as f:
-                    body, ctype = f.read(), "image/svg+xml"
+                name, ctype = STATIC[u.path]
+                with open(os.path.join(HERE, name), "rb") as f:
+                    body = f.read()
             else:
                 got = next((r for r in (v.get(u.path, qs) for v in views) if r), None)
                 if not got:
