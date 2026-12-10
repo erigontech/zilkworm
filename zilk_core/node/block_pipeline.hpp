@@ -477,6 +477,7 @@ class BlockPipeline {
         unsigned warm_refill_threads{8};       //!< --warm-refill-threads (the design: 8 on A, 4 on B)
         uint64_t warm_refill_pressure{AbsentPacer::kPressurePerSec};  //!< cgroup reclaim pages/s that pause it
         bool warm_refill_slot_window{false};   //!< --warm-refill-slot-window (node B): reads only in the slot's quiet part
+        uint64_t warm_refill_paths{0};         //!< --warm-refill-paths on: top-tier keys whose paths a cold node cache walks
         //! --fill-warm on: a low-priority thread reads contract code into the page
         //! cache while the container has headroom (fill_warm.hpp). Off: no thread.
         bool fill_warm{false};

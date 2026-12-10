@@ -203,6 +203,14 @@ bool WarmRefill::build_(bool from_memory) {
     for (size_t t = 0; t < kTiers; ++t) tiers_[t].keys = bounds_[t + 1] - bounds_[t];
     size_t written = 0;
     for (const WarmNote& n : queue_) written += n.w != 0 ? 1 : 0;
+    // Cold node cache (no node dump of this head, none of another): the top tiers' paths too.
+    path_end_ = 0;
+    uint64_t path_keys = 0;
+    if (node_on && cfg_.paths_max != 0 && nodes_.empty() && node_why != "this head: loaded") {
+        size_t i = bounds_[1];
+        for (; i < bounds_[3] && path_keys < cfg_.paths_max; ++i) path_keys += queue_[i].key.kind != WarmKey::kCode ? 1u : 0u;
+        path_end_ = i;
+    }
 
     sys_println(std::string{"{\"warmrefill\":\""} + (from_memory ? "rebuild" : "start") +
                 "\",\"keys\":" + std::to_string(queue_.size()) +
@@ -212,6 +220,7 @@ bool WarmRefill::build_(bool from_memory) {
                 ",\"dump\":" + std::to_string(tiers_[3].keys) +
                 ",\"tail\":" + std::to_string(tiers_[4].keys) +
                 ",\"written\":" + std::to_string(node_on ? written : 0) +
+                ",\"path_keys\":" + std::to_string(path_keys) +
                 ",\"nodes\":" + std::to_string(nodes_.size()) +
                 ",\"head\":" + std::to_string(meta.head) +
                 ",\"build_cap\":" + std::to_string(allow) +
@@ -805,7 +814,7 @@ size_t WarmRefill::refill_some(size_t max_keys) {
                     }
                 }
                 const WarmKey& k = queue_[i].key;
-                const bool walk = node_on && queue_[i].w != 0 && k.kind != WarmKey::kCode;
+                const bool walk = node_on && (queue_[i].w != 0 || i < path_end_) && k.kind != WarmKey::kCode;
                 bool is_held = false;
                 switch (k.kind) {
                     case WarmKey::kAccount:
