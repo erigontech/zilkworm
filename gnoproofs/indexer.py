@@ -997,12 +997,13 @@ class Indexer:
             rb = head
             db.execute("UPDATE contract SET retire_block=? WHERE chain_id=? AND address=?", (rb, c["chain_id"], c["address"]))
         if last < rb + self.cfg.get("settle_recheck_depth", SCAN_MARGIN):
-            return
+            return False
         waiting = db.execute("""SELECT 1 FROM aggregate a WHERE settle_contract=? AND tx_hash IS NOT NULL AND settle_block>?
             AND NOT EXISTS (SELECT 1 FROM settlement s WHERE s.tx_hash=lower(a.tx_hash))""", (c["address"], last)).fetchone()
         if waiting and now - (c.get("retired_at") or now) < self.cfg.get("retired_scan_s", 7200):
-            return
+            return False
         db.execute("UPDATE contract SET scan_done=1 WHERE chain_id=? AND address=?", (c["chain_id"], c["address"]))
+        return True
 
     # what the contract in use holds on chain: legs, threshold, poster
     def read_onchain(self, db):
@@ -1054,50 +1055,62 @@ class Indexer:
         if time.time() - self.state.get("settle_polled", 0) < self.cfg.get("settle_poll_s", 60):
             return
         self.state["settle_polled"] = time.time()
-        heads = {}
+        heads, errs = {}, self.state.setdefault("errors", {})
         for c in self.settle_contracts(db):
-            name, url = "chain:%s:%s" % (c["chain_id"], c["address"]), c["rpc"]
-            if c["chain_id"] not in heads:
-                heads[c["chain_id"]] = hexint(rpc(url, "eth_blockNumber", []))
-                self.state.setdefault("chain_heads", {})[c["chain"]] = heads[c["chain_id"]]
-            latest = heads[c["chain_id"]] - 2  # load-balanced RPC nodes lag the head
-            if c.get("from_block") is None:
-                rc = rpc(url, "eth_getTransactionReceipt", [c["deployed_tx"]]) if c.get("deployed_tx") else None
-                if not rc:
-                    continue
-                c["from_block"] = hexint(rc["blockNumber"])
-                db.execute("UPDATE contract SET deploy_block=? WHERE chain_id=? AND address=?", (c["from_block"], c["chain_id"], c["address"]))
-            last = self.cur_get(db, name, c["from_block"] - 1)
-            step = 20000
-            while last < latest:
-                to = min(latest, last + step)
-                logs = rpc(url, "eth_getLogs", [{"fromBlock": hex(last + 1), "toBlock": hex(to), "address": c["address"],
-                                                  "topics": RANGE_TOPICS}], timeout=30)
-                for lg in logs:
-                    bn = hexint(lg["blockNumber"])
-                    tm = hexint(lg["blockTimestamp"]) if lg.get("blockTimestamp") else hexint(
-                        rpc(url, "eth_getBlockByNumber", [hex(bn), False])["timestamp"])
-                    rc = rpc(url, "eth_getTransactionReceipt", [lg["transactionHash"]])
-                    w, agg, ps = range_log_fields(lg)
-                    tx = lg["transactionHash"].lower()
-                    db.execute("""INSERT OR REPLACE INTO settlement(tx_hash,contract,anvil_block,log_index,anvil_time,
-                        anchor_number,terminal_number,anchor_hash,terminal_hash,terminal_state_root,is_aggregate,proof_system,
-                        gas_used,status,chain,chain_id,explorer_url,block_hash,terminal_check) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
-                        coalesce((SELECT terminal_check FROM settlement WHERE tx_hash=?), 'pending'))""", (
-                        tx, c["address"], bn, hexint(lg["logIndex"]), tm, int(lg["topics"][1], 16), int(lg["topics"][2], 16),
-                        "0x" + w[0], "0x" + w[1], "0x" + w[2], agg, ps, hexint(rc["gasUsed"]) if rc else None,
-                        "confirmed" if rc and hexint(rc["status"]) == 1 else "failed", c["chain"], c["chain_id"],
-                        c["explorer_tx"].replace("<hash>", tx) if c.get("explorer_tx") else None, lg.get("blockHash"), tx))
-                last = to
-                self.cur_set(db, name, last)
-                db.commit()
-            if c.get("retired"):
-                self.scan_finished(db, c, last, latest, time.time())
-                db.commit()
+            key = "sepolia:" + c["address"]
+            try:
+                self.scan_contract(db, c, heads)
+                errs.pop(key, None)
+            except Exception as ex:  # one contract the RPC cannot serve does not stop the others
+                db.rollback()
+                errs[key] = f"{type(ex).__name__}: {ex}"
         for c in {c["chain_id"]: c for c in self.settle_contracts(db)}.values():
             if c["chain_id"] in heads:
                 self.recheck_settlements(db, c, heads[c["chain_id"]], time.time())
                 db.commit()
+
+    def scan_contract(self, db, c, heads):
+        """RangeVerified logs of one contract from its cursor to the head; a retired one stops once its logs are all read."""
+        name, url = "chain:%s:%s" % (c["chain_id"], c["address"]), c["rpc"]
+        if c["chain_id"] not in heads:
+            heads[c["chain_id"]] = hexint(rpc(url, "eth_blockNumber", []))
+            self.state.setdefault("chain_heads", {})[c["chain"]] = heads[c["chain_id"]]
+        latest = heads[c["chain_id"]] - 2  # load-balanced RPC nodes lag the head
+        if c.get("from_block") is None:
+            rc = rpc(url, "eth_getTransactionReceipt", [c["deployed_tx"]]) if c.get("deployed_tx") else None
+            if not rc:
+                return
+            c["from_block"] = hexint(rc["blockNumber"])
+            db.execute("UPDATE contract SET deploy_block=? WHERE chain_id=? AND address=?", (c["from_block"], c["chain_id"], c["address"]))
+        last = self.cur_get(db, name, c["from_block"] - 1)
+        if c.get("retired") and self.scan_finished(db, c, last, latest, time.time()):
+            return
+        step = 20000
+        while last < latest:
+            to = min(latest, last + step)
+            logs = rpc(url, "eth_getLogs", [{"fromBlock": hex(last + 1), "toBlock": hex(to), "address": c["address"],
+                                              "topics": RANGE_TOPICS}], timeout=30)
+            for lg in logs:
+                bn = hexint(lg["blockNumber"])
+                tm = hexint(lg["blockTimestamp"]) if lg.get("blockTimestamp") else hexint(
+                    rpc(url, "eth_getBlockByNumber", [hex(bn), False])["timestamp"])
+                rc = rpc(url, "eth_getTransactionReceipt", [lg["transactionHash"]])
+                w, agg, ps = range_log_fields(lg)
+                tx = lg["transactionHash"].lower()
+                db.execute("""INSERT OR REPLACE INTO settlement(tx_hash,contract,anvil_block,log_index,anvil_time,
+                    anchor_number,terminal_number,anchor_hash,terminal_hash,terminal_state_root,is_aggregate,proof_system,
+                    gas_used,status,chain,chain_id,explorer_url,block_hash,terminal_check) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
+                    coalesce((SELECT terminal_check FROM settlement WHERE tx_hash=?), 'pending'))""", (
+                    tx, c["address"], bn, hexint(lg["logIndex"]), tm, int(lg["topics"][1], 16), int(lg["topics"][2], 16),
+                    "0x" + w[0], "0x" + w[1], "0x" + w[2], agg, ps, hexint(rc["gasUsed"]) if rc else None,
+                    "confirmed" if rc and hexint(rc["status"]) == 1 else "failed", c["chain"], c["chain_id"],
+                    c["explorer_tx"].replace("<hash>", tx) if c.get("explorer_tx") else None, lg.get("blockHash"), tx))
+            last = to
+            self.cur_set(db, name, last)
+            db.commit()
+        if c.get("retired"):
+            self.scan_finished(db, c, last, latest, time.time())
+            db.commit()
 
     def recheck_settlements(self, db, ch, head, now):
         """A RangeVerified log within settle_recheck_depth of the L1 head whose block was replaced is dropped and read again."""

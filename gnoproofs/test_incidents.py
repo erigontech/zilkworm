@@ -426,6 +426,21 @@ class SettlementReorg(unittest.TestCase):
         self.ix.unconfirmed(self.db, NOW)
         self.assertEqual(status(self.db, "settle_dropped:10-19"), "open")
 
+    def test_a_contract_the_rpc_refuses_does_not_stop_the_others(self):
+        bad = "0x" + "bb" * 20
+        self.ix.cfg["settlement_chains"][0]["contracts"].insert(0, {"address": bad, "from_block": 1})
+        rpc = self.rpc
+
+        def pruned(url, method, params, timeout=10):
+            if method == "eth_getLogs" and params[0]["address"] == bad:
+                raise RuntimeError("eth_getLogs: pruned history unavailable")
+            return rpc(url, method, params, timeout)
+        from unittest import mock
+        with mock.patch.object(indexer, "rpc", pruned):
+            self.poll()
+        self.assertEqual(self.row(), (150, H("e"), "confirmed"))
+        self.assertIn("pruned", self.ix.state["errors"]["sepolia:" + bad])
+
     def test_lagging_node_and_deep_logs_are_left_alone(self):
         self.poll()
         self.chain["blocks"] = {150: H("f")}
