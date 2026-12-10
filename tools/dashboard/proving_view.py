@@ -185,10 +185,15 @@ def health(d, node_head, now):
     opened = sum(1 for i in items if i.get("kind") == "failure" and i.get("open"))
     if recent or opened:
         part = lambda n, w: "%d %s%s" % (n, w, "" if n == 1 else "s")
+        ranges_open = (d.get("incidents") or {}).get("open_ranges")
+        by_range = " (%s)" % part(ranges_open, "range") if opened and isinstance(ranges_open, int) else ""
         why = " · ".join(x for x in (part(len(recent), "incident") + " in the last hour" if recent else "",
-                                     part(opened, "incident") + " open, last 24 h" if opened else "") if x)
+                                     part(opened, "incident") + " open" + by_range + ", last 24 h" if opened else "") if x)
         # the page rewords the hour part with its window's totals
-        return dict(kind="warning", label="Proving and settling, with gaps", why=why, gaps=True, open=opened)
+        out = dict(kind="warning", label="Proving and settling, with gaps", why=why, gaps=True, open=opened)
+        if by_range:
+            out["open_ranges"] = ranges_open
+        return out
     return dict(kind="good", label="Proving and settling" + where, why="")
 
 

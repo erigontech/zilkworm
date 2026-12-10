@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Proofs page additions, the page's JS run in node where it is installed: python3 -m unittest test_proofs_page."""
+import json, os, re, shutil, subprocess, sys, unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import proving_view as pv  # noqa: E402
+
+NOW = 1_800_000_000.0
+STUB = ('const h = (tag, attrs, ...kids) => kids.flat().filter(x => x != null && x !== false).join("");\n'
+        'const int = v => v == null ? "–" : Number(v).toLocaleString("en-US");\n')
+
+
+def page(name="proofs_view.html"):
+    with open(os.path.join(HERE, name)) as f:
+        return f.read()
+
+
+def piece(src, start):
+    """One top-level declaration of the page script, from its first line to its closing line."""
+    i = src.index("\n" + start) + 1
+    line_end = src.index("\n", i)
+    if src[i:line_end].rstrip().endswith(";") and not src[i:line_end].startswith("function"):
+        return src[i:line_end] + "\n"
+    return src[i:src.index("\n}\n", i) + 3]
+
+
+def run_js(src, starts, expr, prelude=""):
+    node = shutil.which("node")
+    if not node:
+        raise unittest.SkipTest("node not installed")
+    js = STUB + prelude + "".join(piece(src, s) for s in starts) + "console.log(JSON.stringify(%s))" % expr
+    return json.loads(subprocess.run([node, "-e", js], capture_output=True, text=True, check=True).stdout)
+
+
+def health_input(open_ranges=None):
+    inc = {"items": [{"kind": "failure", "at": NOW - 9000, "open": True, "first": 1, "last": 10},
+                     {"kind": "failure", "at": NOW - 8000, "open": True, "first": 1, "last": 10}]}
+    if open_ranges is not None:
+        inc["open_ranges"] = open_ranges
+    return dict(now=NOW, incidents=inc, loop=dict(state="proving", posting={}),
+                last_settlement=dict(chain="Sepolia", legs=2, threshold=2, at=NOW - 40))
+
+
+class SettleAndReady(unittest.TestCase):
+    def test_settle_steps_line(self):
+        src = page()
+        out = run_js(src, ["const sec1", "const SETTLE_STEPS", "function settleSteps"],
+                     "[settleSteps({waitMs:3000, preSendMs:200, prepMs:100, submitMs:400, confirmMs:50000, signerMs:50500, postConfirmMs:2100}),"
+                     " settleSteps({waitMs:1000, signerMs:5000}), settleSteps({}), settleSteps(undefined)]")
+        self.assertEqual(out[0], "55.8 s settle = queued 3.0 s + prepare 0.2 s + sign 0.1 s + send 0.4 s + L1 inclusion 50.0 s + log read 2.1 s")
+        self.assertEqual(out[1], "6.0 s settle = queued 1.0 s + send to receipt 5.0 s")
+        self.assertEqual(out[2:], [None, None])
+        self.assertIn("settleSteps(st && st.breakdown)", src)
+        self.assertNotRegex(src, r"(?i)\"waiting")
+
+    def test_leg_ready_time_kept_beside_the_labelled_total(self):
+        src = page()
+        facts = src[src.index("function legFacts"):src.index("function detail")]
+        self.assertIn("ready ${secs(l.ready_ms)} after the last block", facts)
+        self.assertIn("TOTAL[k]", facts)
+        cell = src[src.index("function legCell"):src.index("function settledCell")]
+        self.assertIn("l.ready_ms", cell)
+
+
+class OpenIncidents(unittest.TestCase):
+    def test_health_counts_ranges_when_the_tracker_sends_them(self):
+        self.assertEqual(pv.health(health_input(), 125, NOW)["why"], "2 incidents open, last 24 h")
+        h = pv.health(health_input(1), 125, NOW)
+        self.assertEqual((h["why"], h["open"], h["open_ranges"]), ("2 incidents open (1 range), last 24 h", 2, 1))
+
+    def test_page_subtitle(self):
+        out = run_js(page(), ["const plural", "function gapNote"], "[gapNote({failed:1}, 2, 1), gapNote({}, 3), gapNote({jumps:2}, 0, 4)]",
+                     prelude='const WLBL = {"1h":"last hour"}; let W = "1h";\n')
+        self.assertEqual(out, ["1 failed range in the last hour · 2 incidents open (1 range), last 24 h",
+                               "no failed range or jump in the last hour · 3 incidents open, last 24 h", "2 jumps in the last hour"])
+        self.assertIn("gapNote(t, hl.open, hl.open_ranges)", page())
+
+
+if __name__ == "__main__":
+    unittest.main()

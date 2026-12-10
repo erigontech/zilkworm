@@ -400,13 +400,14 @@ function pill(){
   clear($("pill")).append(glyph(hl.kind), hl.label);
   $("pill").title = hl.rule || "";
   const t = (SER || {}).totals;
-  $("why").textContent = hl.gaps && t ? gapNote(t, hl.open) : hl.why || "";
+  $("why").textContent = hl.gaps && t ? gapNote(t, hl.open, hl.open_ranges) : hl.why || "";
 }
 const plural = (n, w) => `${int(n)} ${w}${n === 1 ? "" : "s"}`;
 // same words and window as the tiles; open incidents apart
-function gapNote(t, open){
+function gapNote(t, open, ranges){
   const p = [t.failed ? plural(t.failed, "failed range") : null, t.jumps ? plural(t.jumps, "jump") : null].filter(Boolean);
-  return (p.length ? `${p.join(", ")} in the ${WLBL[W]}` : `no failed range or jump in the ${WLBL[W]}`) + (open ? ` · ${plural(open, "incident")} open, last 24 h` : "");
+  return (p.length ? `${p.join(", ")} in the ${WLBL[W]}` : `no failed range or jump in the ${WLBL[W]}`)
+    + (open ? ` · ${plural(open, "incident")} open${ranges != null ? ` (${plural(ranges, "range")})` : ""}, last 24 h` : "");
 }
 
 // ---------- charts
@@ -633,7 +634,7 @@ function incidents(){
 // ---------- ranges
 function legCell(l, prog){
   if (!l) return h("td", null, dash());
-  if (l.state === "proved") return h("td", null, Object.assign(g("good", h("span", {class:"vh"}, "proved")), {className:"g io"}));
+  if (l.state === "proved") return h("td", {title:l.ready_ms != null ? `ready ${secs(l.ready_ms)} after the last block` : null}, Object.assign(g("good", h("span", {class:"vh"}, "proved")), {className:"g io"}));
   if (l.state === "failed") return h("td", {title:l.reason || ""}, g("critical", "failed"));
   if (l.state === "none") return h("td", {title:l.reason || ""}, g("idle", l.reason || "not proved"));
   const t = prog != null ? `${prog[0]} of ${prog[1]} blocks` : "proving";
@@ -738,6 +739,16 @@ function workParts(k, l, d){
   return parts.filter(x => x[1] > 0);
 }
 const sec1 = ms => (ms / 1000).toFixed(1) + " s";
+// settle steps in order; signerMs only when its parts are absent
+const SETTLE_STEPS = [["waitMs", "queued"], ["preSendMs", "prepare"], ["prepMs", "sign"], ["submitMs", "send"], ["confirmMs", "L1 inclusion"], ["signerMs", "send to receipt"], ["postConfirmMs", "log read"]];
+function settleSteps(b){
+  if (!b) return null;
+  const split = ["prepMs", "submitMs", "confirmMs"].some(k => b[k] != null);
+  const parts = SETTLE_STEPS.filter(([k]) => b[k] != null && !(k === "signerMs" && split)).map(([k, n]) => [n, b[k]]);
+  if (!parts.length) return null;
+  return h("p", {title:"Settlement steps after both range proofs, from the loop's settle event."},
+    [h("b", null, sec1(parts.reduce((a, x) => a + x[1], 0))), " settle = ", parts.map(x => `${x[0]} ${sec1(x[1])}`).join(" + ")]);
+}
 function workLine(k, l, d){
   const parts = workParts(k, l, d);
   if (!parts.length) return h("p", {class:"note"}, nostage);
@@ -756,7 +767,7 @@ function legFacts(k, l, d){
   const rest = [l.file_bytes != null ? h("span", {title:"intermediate file the L1 calldata is built from; it is not sent to L1"}, "wrap input file " + size(l.file_bytes)) : null,
     l.gpu != null ? "GPU " + l.gpu : null, l.steps ? `${big(l.steps)} ${UNIT[k]}` : null, l.witness_bytes ? "witness file " + size(l.witness_bytes) : null, l.attempt > 1 ? `attempt ${l.attempt}` : null].filter(Boolean);
   return h("div", null, h("h3", null, h("i", {style:`background:var(${color})`}), `${name} range proof`),
-    h("p", null, l.state === "proved" ? [h("b", null, secs(l.ms)), " " + TOTAL[k]] : l.state === "failed" ? [h("b", null, "failed"), l.reason ? ` · ${l.reason}` : ""] : l.state === "none" ? (l.reason || "not proved") : "proving"),
+    h("p", null, l.state === "proved" ? (l.ready_ms != null ? [h("b", null, `ready ${secs(l.ready_ms)} after the last block`), ` · ${secs(l.ms)} ${TOTAL[k]}`] : [h("b", null, secs(l.ms)), " " + TOTAL[k]]) : l.state === "failed" ? [h("b", null, "failed"), l.reason ? ` · ${l.reason}` : ""] : l.state === "none" ? (l.reason || "not proved") : "proving"),
     l.state === "proved" ? workLine(k, l, d) : null,
     l.state === "proved" ? h("p", null, l1.concat(rest.flatMap(x => [" · ", x]))) : null,
     l.state === "proved" && (chk || l.verified || l.verification_label) ? h("p", null, chk, chk && (l.verified || l.verification_label) ? " · " : null, l.verified || l.verification_label ? vmark(l) : null) : null);
@@ -769,7 +780,8 @@ function detail(d, hit){
     ss.length ? ss.map(x => h("p", null, h("b", null, `${x.legs} of ${x.threshold} on ${x.chain === "local" ? "a local test chain" : x.chain}`), x.status !== "confirmed" ? ` · ${x.status}` : "",
         x.l1_block ? ` · block ${int(x.l1_block)}` : "", x.gas != null ? ` · ${int(x.gas)} gas` : "", x.check === "match" ? " · state root matches" : x.check === "mismatch" ? " · state root MISMATCH" : "", h("br"),
         x.url ? ext(x.url, x.tx, "mono tx") : h("span", {class:"mono tx"}, x.tx), h("br"), x.at ? stamp(x.at) + (d.last_ts ? `, ${dur(x.at - d.last_ts)} after the last block` : "") : ""))
-      : h("p", null, st && st.status === "reported" ? [st.state === "failed" ? st.reason + " · " : "posted, not read on chain yet · ", st.url ? ext(st.url, short(st.tx), "mono") : short(st.tx)] : st && st.reason ? st.reason : d.note ? d.note : d.state === "failed" || d.state === "unsettled" ? "not settled" : "not settled yet"));
+      : h("p", null, st && st.status === "reported" ? [st.state === "failed" ? st.reason + " · " : "posted, not read on chain yet · ", st.url ? ext(st.url, short(st.tx), "mono") : short(st.tx)] : st && st.reason ? st.reason : d.note ? d.note : d.state === "failed" || d.state === "unsettled" ? "not settled" : "not settled yet"),
+    settleSteps(st && st.breakdown));
   return h("div", {class:"detail"}, h("div", {class:"tablewrap"}, (d.block_rows || []).length ? blockTable(d, hit) : h("div", {class:"empty"}, "Block records of this range are no longer kept.")),
     h("div", {class:"facts"}, d.chain_ms ? h("div", null, h("h3", null, `Chain time, ${d.blocks} blocks`), h("p", {title:"The node writes each witness as its block arrives; the first batch is proved while the later blocks are produced."}, [h("b", null, secs(d.chain_ms)), " from the first block of the range to the last, by block timestamp"])) : null,
       legFacts("zisk", d.zisk, d), legFacts("airbender", d.airbender, d), sett));
