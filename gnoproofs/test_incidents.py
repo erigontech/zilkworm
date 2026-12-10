@@ -132,23 +132,99 @@ class StaleBlockRow(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT publics_check FROM proof").fetchone()[0], "superseded")
 
 
-    def test_span_proof_ending_on_a_replaced_block_is_superseded_on_every_block(self):
+    def span_setup(self, anchor_hash=None):
         import struct
-        pv = struct.pack("<IQ", 0x474E5631, 100) + struct.pack("<Q", 9) + bytes.fromhex(H("a")[2:]) + bytes(32) \
+        pv = struct.pack("<IQ", 0x474E5631, 100) + struct.pack("<Q", 9) + bytes.fromhex((anchor_hash or H("a"))[2:]) + bytes(32) \
             + struct.pack("<Q", 11) + bytes.fromhex(H("f")[2:]) + bytes(32)
         pv = "0x" + (pv + bytes(256 - len(pv))).hex()
         self.db.execute("UPDATE block SET hash=? WHERE number=10", (H("b"),))
         block(self.db, 12, H("d"), H("c"))
         self.db.execute("DELETE FROM proof")
+        self.db.execute("DELETE FROM incident")
         self.db.execute("""INSERT INTO proof(prover_id,block_number,claimed_hash,is_mock,publics_check,public_values,proof_first,proof_last)
             VALUES('z',10,?,0,'pending',?,10,11)""", (H("b"), pv))
         self.db.execute("""INSERT INTO proof(prover_id,block_number,claimed_hash,is_mock,publics_check,public_values,proof_first,proof_last)
             VALUES('z',11,?,0,'superseded',?,10,11)""", (H("f"), pv))
         self.ix.sources = []
+        self.k = f"publics_mismatch:z:10:{H('b')}"
+
+    def row10(self):
+        return tuple(self.db.execute("SELECT publics_check, publics_detail FROM proof WHERE block_number=10").fetchone())
+
+    def range_failed(self):
+        self.ix.on_event(self.db, "z", {"ts": "2026-12-10T01:54:28.026Z", "stage": "range", "status": "failed", "from": 10, "to": 19,
+                                        "attempt": 1, "error": f"reorg_detected: block 11 was replaced ({H('f')} -> {H('c')}) while proving"})
+
+    def test_span_proof_ending_on_a_replaced_block_is_superseded_on_every_block(self):
+        self.span_setup()
+        self.range_failed()
         self.ix.check(self.db, NOW)
-        got = self.db.execute("SELECT publics_check, publics_detail FROM proof WHERE block_number=10").fetchone()
+        got = self.row10()
         self.assertEqual(got[0], "superseded")
         self.assertIn("ends at block 11", got[1])
+        self.assertIn("range failed event", got[1])
+
+    def test_terminal_mismatch_without_evidence_stays_a_mismatch(self):
+        self.span_setup()
+        self.ix.check(self.db, NOW)
+        self.assertEqual(self.row10()[0], "mismatch")
+        self.assertEqual(status(self.db, self.k), "open")
+
+    def test_evidence_after_the_mismatch_closes_it_as_reorged(self):
+        self.span_setup()
+        self.ix.check(self.db, NOW)
+        self.range_failed()
+        self.assertEqual(self.row10()[0], "pending")
+        self.ix.check(self.db, NOW + 10)
+        self.assertEqual(self.row10()[0], "superseded")
+        self.assertEqual(status(self.db, self.k), "reorged")
+        self.assertIn("reported the replacement", self.db.execute("SELECT detail FROM incident WHERE key=?", (self.k,)).fetchone()[0])
+
+    def test_reorged_block_event_is_evidence_too(self):
+        self.span_setup()
+        self.ix.on_event(self.db, "z", {"ts": "2026-12-10T01:54:28.026Z", "stage": "block", "status": "reorged", "block": 11,
+                                        "oldHash": H("f"), "hash": H("c")})
+        self.ix.check(self.db, NOW)
+        self.assertEqual(self.row10()[0], "superseded")
+
+    def test_other_differences_keep_it_a_mismatch(self):
+        self.span_setup(anchor_hash=H("9"))
+        self.range_failed()
+        self.ix.check(self.db, NOW)
+        self.assertEqual(self.row10()[0], "mismatch")
+
+    def test_terminal_near_head_waits_instead_of_recording_a_mismatch(self):
+        self.span_setup()
+        self.ix.state["erigon_head"] = 15  # 5 past block 10, 4 past the terminal
+        self.ix.check(self.db, NOW)
+        self.assertEqual(self.row10()[0], "pending")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM incident").fetchone()[0], 0)
+
+    def test_backfill_reads_old_events_and_incidents(self):
+        import json
+        self.span_setup()
+        self.ix.check(self.db, NOW)
+        self.ix.incident(self.db, "range_failed:z:30-39", "range_failed", "z", 30, 39,
+                         f"range failed, attempt 1: reorg_detected: block 35 was replaced ({H('1')} -> {H('2')})", NOW)
+        with tempfile.TemporaryDirectory() as d:
+            ev = os.path.join(d, "events.jsonl")
+            with open(ev, "w") as f:
+                f.write(json.dumps({"ts": "2026-12-10T01:54:28Z", "stage": "range", "status": "failed",
+                                    "error": f"reorg_detected: block 11 was replaced ({H('f')} -> {H('c')})"}) + "\n")
+            self.ix.sources = [{"prover": "z", "events": ev}]
+            self.ix.backfill_replaced(self.db)
+        self.assertEqual([r[0] for r in self.db.execute("SELECT number FROM replaced_block ORDER BY number")], [11, 35])
+        self.assertEqual(self.row10()[0], "pending")
+
+    def test_superseded_member_still_counts_as_missed(self):
+        self.span_setup()
+        self.range_failed()
+        self.ix.check(self.db, NOW)
+        self.db.execute("UPDATE block SET timestamp=0")
+        self.db.execute("INSERT INTO segment VALUES('z','',10,11)")
+        self.ix.provers = ["z"]
+        self.ix.missed(self.db, NOW)
+        self.assertEqual(tuple(self.db.execute("SELECT block_from, block_to FROM incident WHERE type='missed_blocks'").fetchone()), (10, 11))
 
 
 class Dropped(unittest.TestCase):

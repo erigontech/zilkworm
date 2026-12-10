@@ -53,7 +53,8 @@ Page URLs (`/`, `/block/<n>`, `/provers`, `/prover/<id>`, `/settlement`, `/eez`,
 |---|---|
 | `open` | Counted on the dashboards and by `z6m_incidents_open` |
 | `resolved` | Cleared by the tracker, or by an operator with `gnoproofs/resolve.py` (reason kept in `detail`) |
-| `reorged` | `publics_mismatch` or `prover_verify_failed` on a block hash that is not canonical (the next block links to the canonical hash, 8 or more blocks behind the head), or a mismatch that a fresh read of the chain clears (the tracker had stored a block from a replaced fork); kept in history, never counted as open |
+| `reorged` | `publics_mismatch` or `prover_verify_failed` on a block hash that is not canonical (the next block links to the canonical hash, 8 or more blocks behind the head), a mismatch that a fresh read of the chain clears (the tracker had stored a block from a replaced fork), or a span proof whose only differences are its terminal hash and state root when the loop reported that terminal hash replaced (a `reorged` block event or a `reorg_detected: block N was replaced (OLD -> NEW)` error); kept in history, never counted as open |
+| Replaced blocks | Table `replaced_block` keeps every block a loop event reports replaced; filled from old events and incident details on first start. A span proof on such a terminal is superseded on every block it covers, and those blocks still count as missed. Without that evidence a terminal mismatch stays a mismatch |
 
 | Type | Opens when |
 |---|---|

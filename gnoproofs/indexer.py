@@ -46,6 +46,8 @@ def range_log_fields(lg):
         return w, int(int(w[4], 16) != 0) if len(w) > 4 else 0, "%dof2" % legs
     return w, int(w[3], 16), bytes.fromhex(w[4]).rstrip(b"\0").decode("ascii", "replace") if len(w) > 4 else None
 SCHEMA_MAGIC = 0x474E5631
+REPLACED_RE = re.compile(r"block (\d+) was replaced \((0x[0-9a-fA-F]{64}) -> (0x[0-9a-fA-F]{64})\)")
+TERMINAL_KEYS = {"terminalHash (block hash)", "terminalStateRoot (state root)"}
 RANGE_STAGES = ("witness", "block", "fold", "wrap", "calldata", "settle", "range")
 
 SCHEMA = """
@@ -80,6 +82,8 @@ CREATE TABLE IF NOT EXISTS block_skip(prover_id TEXT, block_number INTEGER, at R
   PRIMARY KEY(prover_id, block_number));
 CREATE TABLE IF NOT EXISTS skipped_span(prover_id TEXT, run TEXT, first_block INTEGER, last_block INTEGER, at REAL, reason TEXT,
   PRIMARY KEY(prover_id, first_block));
+CREATE TABLE IF NOT EXISTS replaced_block(number INTEGER, old_hash TEXT, new_hash TEXT, source TEXT, at REAL,
+  PRIMARY KEY(number, old_hash));
 CREATE TABLE IF NOT EXISTS span_publics(prover_id TEXT, run TEXT, first_block INTEGER, last_block INTEGER, public_values TEXT,
   PRIMARY KEY(prover_id, run, first_block, last_block));
 """
@@ -223,9 +227,13 @@ class Indexer:
         if "leaf_ms" in jt and "block_ms" not in jt:
             db.execute("ALTER TABLE job_time RENAME COLUMN leaf_ms TO block_ms")
         fresh_skip = not db.execute("SELECT 1 FROM sqlite_master WHERE name='block_skip'").fetchone()
+        fresh_replaced = not db.execute("SELECT 1 FROM sqlite_master WHERE name='replaced_block'").fetchone()
         db.executescript(SCHEMA)
         if fresh_skip:
             self.backfill_skips(db)
+        have = {r[1] for r in db.execute("PRAGMA table_info(proof)")}
+        if fresh_replaced and "proof_last" in have:
+            self.backfill_replaced(db)
         have = {r[1] for r in db.execute("PRAGMA table_info(proof)")}
         for col, typ in (("tool", "TEXT"), ("hardware_id", "TEXT"), ("engine", "TEXT"), ("prover_verified", "INTEGER"),
                          ("timings", "TEXT"), ("run", "TEXT DEFAULT ''"), ("proof_first", "INTEGER"), ("proof_last", "INTEGER"),
@@ -274,6 +282,41 @@ class Indexer:
                                        (src["prover"], e["block"], ts(e["ts"]), e.get("reason")))
             except OSError:
                 pass
+
+    def backfill_replaced(self, db):
+        """Replaced blocks the loop reported before replaced_block existed: its events, then incident details."""
+        for src in self.sources:
+            try:
+                with open(src.get("events") or "", "rb") as f:
+                    for line in f:
+                        if b"was replaced (" in line or b'"reorged"' in line:
+                            try:
+                                self.note_replaced(db, json.loads(line))
+                            except ValueError:
+                                continue
+            except OSError:
+                pass
+        for r in db.execute("SELECT type, detail, opened_at FROM incident WHERE detail LIKE '%was replaced (%'").fetchall():
+            for m in REPLACED_RE.finditer(r[1]):
+                self.replaced(db, int(m.group(1)), m.group(2), m.group(3), f"the loop's {r[0]} incident", r[2])
+
+    def note_replaced(self, db, e):
+        """Every block a loop event says was replaced: `reorged` block events and reorg_detected errors."""
+        t = ts(e["ts"]) if e.get("ts") else None
+        what = " ".join(str(e.get(k)) for k in ("stage", "status") if e.get(k))
+        if e.get("status") == "reorged" and e.get("block") is not None and e.get("oldHash"):
+            self.replaced(db, e["block"], e["oldHash"], e.get("hash"), f"the loop's {what} event", t)
+        for k in ("error", "reason", "message"):
+            if isinstance(e.get(k), str):
+                for m in REPLACED_RE.finditer(e[k]):
+                    self.replaced(db, int(m.group(1)), m.group(2), m.group(3), f"the loop's {what} event", t)
+
+    def replaced(self, db, n, old, new, source, at):
+        c = db.execute("INSERT OR IGNORE INTO replaced_block VALUES(?,?,?,?,?)",
+                       (n, old.lower(), (new or "").lower() or None, source, at))
+        if c.rowcount:
+            db.execute("""UPDATE proof SET publics_check='pending' WHERE superseded=0 AND publics_check='mismatch'
+                AND coalesce(proof_last, block_number)=?""", (n,))
 
     def cur_get(self, db, name, default=None):
         r = db.execute("SELECT value FROM cursor WHERE name=?", (name,)).fetchone()
@@ -375,6 +418,7 @@ class Indexer:
             if e["status"] == "skipped":  # retired single-block feed: no new skips
                 return
         stage, status, t = e.get("stage"), e.get("status"), ts(e["ts"])
+        self.note_replaced(db, e)
         backend = e.get("backend")
         mock, basis = mock_of(e)
         if stage == "loop" and e.get("elfSha256"):
@@ -938,16 +982,6 @@ class Indexer:
                     pv = decode_publics(p["public_values"])
                 except ValueError as ex:
                     pv, fails = None, [str(ex)]
-                if pv and span and pv["terminalHash"] != lb["hash"]:
-                    nxt = blocks(last + 1)
-                    own = db.execute("SELECT 1 FROM proof WHERE prover_id=? AND block_number=? AND proof_first=? AND proof_last=? AND claimed_hash=?",
-                                     (pr, last, first, last, pv["terminalHash"])).fetchone()  # the proof claimed the replaced block
-                    if own and nxt and nxt["parent_hash"] == lb["hash"] and head - last >= 8:
-                        why = f"the proof's span ends at block {last} hash {pv['terminalHash']}, which {self.ref} replaced with {lb['hash']}"
-                        db.execute("UPDATE proof SET superseded=1, publics_check='superseded', publics_detail=? WHERE id=?", (why, p["id"]))
-                        db.execute("UPDATE incident SET status='reorged', resolved_at=?, detail=detail || ? WHERE key=? AND status='open'",
-                                   (now, f" ({why})", f"publics_mismatch:{pr}:{n}:{p['claimed_hash']}"))
-                        continue
                 if pv:
                     parent, fb = blocks(first - 1), blocks(first)
                     if parent and fb and parent["hash"] != fb["parent_hash"]:
@@ -969,6 +1003,19 @@ class Indexer:
                     else:
                         notes.append("anchor not checked: block %d not indexed" % (first - 1))
                     fails = [f"{k}: proof {a} vs {self.ref} {x}" for k, a, x in exp if a != x]
+                    bad = {k for k, a, x in exp if a != x}
+                    seen = db.execute("SELECT source FROM replaced_block WHERE number=? AND old_hash=?",
+                                      (last, pv["terminalHash"])).fetchone() if span and bad and bad <= TERMINAL_KEYS else None
+                    if seen and "terminalHash (block hash)" in bad:
+                        nxt = blocks(last + 1)
+                        if not (nxt and nxt["parent_hash"] == lb["hash"] and head - last >= 8):
+                            continue
+                        why = (f"the proof's span ends at block {last} hash {pv['terminalHash']}, which {self.ref} replaced with "
+                               f"{lb['hash']}; {seen[0]} reported the replacement")
+                        db.execute("UPDATE proof SET superseded=1, publics_check='superseded', publics_detail=? WHERE id=?", (why, p["id"]))
+                        db.execute("UPDATE incident SET status='reorged', resolved_at=?, detail=detail || ? WHERE key=? AND status='open'",
+                                   (now, f" ({why})", f"publics_mismatch:{pr}:{n}:{p['claimed_hash']}"))
+                        continue
                 status = "mismatch" if fails else "match"
                 detail = "; ".join(fails) or ("chain id, anchor and terminal numbers, hashes and state roots of the span %d to %d" % (first, last)
                                               if span else "chain id, block number, block hash, parent hash, state root") + \
@@ -979,8 +1026,8 @@ class Indexer:
             else:
                 status = "unavailable"
                 detail = f"public values not available (pruned from the prover's store before indexing, or the prover publishes none); the claimed block hash matches {self.ref}"
-            if status == "mismatch" and head - n < 8:
-                db.execute("UPDATE block SET fetched_at=NULL WHERE number=?", (n,))
+            if status == "mismatch" and head - last < 8:
+                db.execute("UPDATE block SET fetched_at=NULL WHERE number IN (?,?)", (n, last))
                 continue
             if notes:
                 detail += "; " + "; ".join(notes)
@@ -1080,7 +1127,7 @@ class Indexer:
                 (SELECT 1 FROM skipped_span s WHERE b.number BETWEEN s.first_block AND s.last_block) AND NOT EXISTS
                 (SELECT 1 FROM block_skip k WHERE k.prover_id=? AND k.block_number=b.number) AND NOT EXISTS
                 (SELECT 1 FROM proof p WHERE p.prover_id=? AND p.block_number=b.number AND p.claimed_hash=b.hash
-                AND p.publics_check<>'mismatch') ORDER BY b.number""", (now - GRACE_S, pr, pr, pr)).fetchall()
+                AND p.publics_check<>'mismatch' AND p.superseded=0) ORDER BY b.number""", (now - GRACE_S, pr, pr, pr)).fetchall()
             runs, cur = [], None
             for (n,) in rows:
                 if cur and n == cur[1] + 1:
