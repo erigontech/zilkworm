@@ -365,6 +365,15 @@ struct Outcome {
     //! --log-detail: one row per serial re-execution (ReuseTable::Stats::RxTx): tx index, class, gas, arrival us
     //! after the barrier release.
     std::vector<silkworm::ReuseTable::Stats::RxTx> reexec_tx;
+    //! --log-detail chain meter: the respec plan's predicted-conflict graph (RespecRun::ChainGraph) joined with
+    //! reexec_tx. *_us by Rx class: a row's gas at its class's us/gas. in_*: rows in a component; uin_*: in a ucomp.
+    struct ChainPlan {
+        uint32_t pred{0}, unpub{0}, comps{0}, members{0}, max{0}, ucomps{0}, umembers{0};
+        uint32_t rx_n{0}, in_n{0}, uin_n{0};
+        uint32_t rx_us[4]{}, in_us[4]{}, uin_us[4]{};
+        std::vector<uint32_t> comp, ucomp;  //!< per tx: 1 + component id, 0 none
+    };
+    std::optional<ChainPlan> chain_plan;
     //! --log-detail (redesign-r2-io.md §1.7.3): the block's cold reads that reached
     //! mdbx, by table (accounts, storage, code, nodes): how many, what they waited,
     //! and the histogram of the major faults one read took (0, 1, 2, 3 or more) --

@@ -1019,6 +1019,17 @@ class RespecRun {
         dep_off_.push_back(0);
         deps_.clear();
         deps_.reserve(n * kMaxDeps);  // a job has at most kMaxDeps, and there are at most n jobs
+        cm_on_ = table_.meas;
+        if (cm_on_) {
+            try {
+                cm_tx_.reserve(n);
+                cm_unc_.reserve(n);
+                cm_off_.reserve(n + 1);
+                cm_off_.push_back(0);
+            } catch (...) {
+                cm_ok_ = false;
+            }
+        }
     }
 
     //! plan_begin and then the sweep to the end, both on the calling thread, before any other thread of the run starts:
@@ -1167,6 +1178,7 @@ class RespecRun {
             const TxCapture* cap = table_.ready(cursor_);
             if (cap == nullptr) {
                 if (late_sweep_) late_revisit_.push_back(static_cast<uint32_t>(cursor_));
+                if (cm_on_) ++cm_unpub_;
                 continue;  // nothing to predict, and nothing it will write that the map knows
             }
             const auto tx = static_cast<uint32_t>(cursor_);
@@ -1195,6 +1207,7 @@ class RespecRun {
                 if (p.uncertain) uncertain_.fetch_add(1, std::memory_order_relaxed);
                 table_.predict(cursor_, queue);
             }
+            if (cm_on_ && (p.conflict || !p.deps.empty())) chain_note(tx, p);
             if (queue) {
                 if (by_used_ && block_.transactions[cursor_].gas_limit > kMaxJobGas) gas_in_.fetch_add(1, std::memory_order_relaxed);
                 queued_[cursor_] = 1;
@@ -1418,6 +1431,32 @@ class RespecRun {
     //! --respec-plan worker: the plan's sweep on the worker, beside map_ns()'s set-up on the engine thread (0 in engine mode).
     uint64_t worker_map_ns() const noexcept { return worker_map_ns_; }
     const std::vector<uint32_t>& jobs() const noexcept { return jobs_; }
+
+    //! --log-detail chain meter: the plan's sweep's predicted-conflict graph. Edge w -> i: w in i's Prediction::deps
+    //! (a predicted conflict that last moved a field i's first capture compared). comp[tx] = 1 + component id, 0 =
+    //! not in a component of >= 2. `ucomp`: the same with the uncertain-only readers' edges too (no conflict, deps named).
+    struct ChainGraph {
+        bool ok{false};
+        uint32_t pred{0}, unpub{0};  //!< predicted conflicts swept; first captures the sweep did not have
+        uint32_t comps{0}, ucomps{0};
+        std::vector<uint32_t> comp, ucomp;
+    };
+    //! After stop_respec (the sweep is joined). Not ok without --log-detail or after an allocation failure.
+    ChainGraph chain_graph() const noexcept {
+        ChainGraph g;
+        if (!cm_on_ || !cm_ok_) return g;
+        try {
+            for (const uint8_t u : cm_unc_) g.pred += u == 0 ? 1u : 0u;
+            g.unpub = cm_unpub_;
+            g.comps = components(false, g.comp);
+            g.ucomps = components(true, g.ucomp);
+            g.ok = true;
+        } catch (...) {
+            g = ChainGraph{};
+        }
+        return g;
+    }
+
     //! Test only: the sweep is complete -- the late sweep's thread said so, or there never was a late one (the
     //! plan's own sets it at its end). With the late sweep held on a capture that is still being made it is unset:
     //! what a worker that leaves on late_useful() proves it left before.
@@ -1426,6 +1465,50 @@ class RespecRun {
   private:
     static constexpr size_t kNoJob = static_cast<size_t>(-1);
     static constexpr uint32_t kNoTx = UINT32_MAX;
+
+    void chain_note(uint32_t tx, const VersionMap::Prediction& p) noexcept {
+        if (!cm_ok_) return;
+        try {
+            cm_tx_.push_back(tx);
+            cm_unc_.push_back(p.conflict ? 0 : 1);
+            cm_deps_.insert(cm_deps_.end(), p.deps.begin(), p.deps.end());
+            cm_off_.push_back(static_cast<uint32_t>(cm_deps_.size()));
+        } catch (...) {
+            cm_ok_ = false;
+        }
+    }
+
+    //! Union-find over the noted edges; labels components of >= 2 in order of their lowest tx. Returns their count.
+    uint32_t components(bool with_unc, std::vector<uint32_t>& label) const {
+        std::vector<uint32_t> par(n_), size(n_, 1);
+        for (uint32_t t = 0; t < n_; ++t) par[t] = t;
+        auto root = [&par](uint32_t x) {
+            while (par[x] != x) x = par[x] = par[par[x]];
+            return x;
+        };
+        for (size_t k = 0; k < cm_tx_.size(); ++k) {
+            if (cm_unc_[k] != 0 && !with_unc) continue;
+            for (uint32_t e = cm_off_[k]; e < cm_off_[k + 1]; ++e) {
+                const uint32_t w = cm_deps_[e];
+                if (w >= n_) continue;
+                uint32_t a = root(cm_tx_[k]), b = root(w);
+                if (a == b) continue;
+                if (size[a] < size[b]) std::swap(a, b);
+                par[b] = a;
+                size[a] += size[b];
+            }
+        }
+        label.assign(n_, 0);
+        std::vector<uint32_t> id(n_, 0);
+        uint32_t next = 0;
+        for (uint32_t t = 0; t < n_; ++t) {
+            const uint32_t r = root(t);
+            if (size[r] < 2) continue;
+            if (id[r] == 0) id[r] = ++next;
+            label[t] = id[r];
+        }
+        return next;
+    }
 
     //! One transaction's share of the second map's fill (--map3-async): what its first capture writes, and whether the
     //! sweep predicted it to conflict (the map's marking).
@@ -1707,6 +1790,11 @@ class RespecRun {
     uint64_t late_ns_{0};    //!< the time the plan's whole sweep took (plan's, so the whole of the map's cost)
     uint64_t late_sweep_ns_{0};      //!< the time the late sweep spent beside the pass (0 without the flag)
     uint64_t worker_map_ns_{0};      //!< --respec-plan worker: the plan's sweep on the worker (map_ns_'s is the set-up)
+    // --log-detail chain meter, written by the plan's sweep only: noted txs, 1 = uncertain-only, their deps (CSR).
+    bool cm_on_{false}, cm_ok_{true};
+    uint32_t cm_unpub_{0};
+    std::vector<uint32_t> cm_tx_, cm_off_, cm_deps_;
+    std::vector<uint8_t> cm_unc_;
 };
 
 }  // namespace silkworm

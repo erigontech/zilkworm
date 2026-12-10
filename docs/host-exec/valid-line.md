@@ -581,6 +581,7 @@ those waits, and the max of the wall and the database wait.
 | `race_tx_gas` / `race_tx_gas_used` | the last awaited transaction's gas limit, and what its capture's run used (0 when nothing was awaited) -- the gas side of the same M2 question, read against `race_tx_start_us` |
 | `pub_us` | --log-detail: per tx index, its first capture's publish time in us after the workers' launch (`-1`: none published by the pass's end) |
 | `reexec_tx` | --log-detail: one object per serial re-execution, in tx order: `i` the transaction index, `c` its `ser_reexec_<c>` class (0 missed / 1 failed2 / 2 notqueued / 3 stolen), `gu` the gas it used, `a` the loop's arrival at it in us after the barrier release |
+| `chain_plan` | --log-detail, respec ran: the plan's predicted-conflict graph (edge w -> i: w in i's prediction deps). `pred` predicted, `unpub` first captures the sweep lacked, `comps`/`members`/`max` components of >= 2, `ucomps`/`umembers` with uncertain-only readers too; `rx_n`/`in_n`/`uin_n` re-exec rows, in a comp, in a ucomp; `rx_us`/`in_us`/`uin_us` by class (row gas x class us/gas); `comp`/`ucomp` member lists |
 
 The runs' wall and CPU each lose the meter's measured own cost (the wall
 around every read's fault sample, taken out of both alike), so neither
