@@ -3470,24 +3470,26 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 }
                 poolfill_prev_ = fs;
             }
-            sys_println(std::string{"{\"flat_cache\":{\"block\":"} + std::to_string(number) +
-                        ",\"acc\":{\"hit\":" + std::to_string(out.flat_acc_hits) +
-                        ",\"miss\":" + std::to_string(out.flat_acc_misses) +
-                        "},\"slot\":{\"hit\":" + std::to_string(out.flat_slot_hits) +
-                        ",\"miss\":" + std::to_string(out.flat_slot_misses) +
-                        "},\"code\":{\"hit\":" + std::to_string(out.flat_code_hits) +
-                        ",\"miss\":" + std::to_string(out.flat_code_misses) +
-                        "},\"serial\":{\"acc\":" + std::to_string(out.flat_main_acc_hits) +
-                        ",\"slot\":" + std::to_string(out.flat_main_slot_hits) +
-                        ",\"code\":" + std::to_string(out.flat_main_code_hits) +
-                        "},\"entries\":" + std::to_string(out.flat_entries) +
-                        ",\"bytes\":" + std::to_string(out.flat_bytes) +
-                        ",\"evict\":" + std::to_string(out.flat_evictions) +
-                        ",\"owner_evict\":" + std::to_string(out.flat_owner_evictions) +
-                        ",\"wt\":" + std::to_string(out.flat_wt) +
-                        ",\"targeted\":" + std::to_string(out.flat_targeted) +
-                        ",\"wipes\":" + std::to_string(out.flat_wipes) +
-                        ",\"clears\":" + std::to_string(out.flat_clears) + "}}");
+            if (sys_debug_on()) {  // ~45 to_string per block: build the meter only where it prints
+                sys_println(std::string{"{\"flat_cache\":{\"block\":"} + std::to_string(number) +
+                            ",\"acc\":{\"hit\":" + std::to_string(out.flat_acc_hits) +
+                            ",\"miss\":" + std::to_string(out.flat_acc_misses) +
+                            "},\"slot\":{\"hit\":" + std::to_string(out.flat_slot_hits) +
+                            ",\"miss\":" + std::to_string(out.flat_slot_misses) +
+                            "},\"code\":{\"hit\":" + std::to_string(out.flat_code_hits) +
+                            ",\"miss\":" + std::to_string(out.flat_code_misses) +
+                            "},\"serial\":{\"acc\":" + std::to_string(out.flat_main_acc_hits) +
+                            ",\"slot\":" + std::to_string(out.flat_main_slot_hits) +
+                            ",\"code\":" + std::to_string(out.flat_main_code_hits) +
+                            "},\"entries\":" + std::to_string(out.flat_entries) +
+                            ",\"bytes\":" + std::to_string(out.flat_bytes) +
+                            ",\"evict\":" + std::to_string(out.flat_evictions) +
+                            ",\"owner_evict\":" + std::to_string(out.flat_owner_evictions) +
+                            ",\"wt\":" + std::to_string(out.flat_wt) +
+                            ",\"targeted\":" + std::to_string(out.flat_targeted) +
+                            ",\"wipes\":" + std::to_string(out.flat_wipes) +
+                            ",\"clears\":" + std::to_string(out.flat_clears) + "}}");
+            }
         }
         head_base_fee_lo_.store(static_cast<uint64_t>(block.header.base_fee_per_gas.value_or(0)));
         head_gas_limit_.store(block.header.gas_limit);

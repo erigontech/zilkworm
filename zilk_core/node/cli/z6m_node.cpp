@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -931,6 +932,10 @@ void usage() {
         "                         (flat_cache, diff-saver, stubs, warm caches, the\n"
         "                         absence scan, ...). Z6M_LOG_LEVEL sets it for the\n"
         "                         other tools; the flag wins over the env.\n"
+        "  --debug-log <path>     write the lines info would drop to this file instead\n"
+        "                         (append; 256 MiB, then one rollover to <path>.1): the\n"
+        "                         live analysis reads flat_cache and the warm cache there\n"
+        "                         without putting them on the operator's stdout.\n"
         "  --fa-episode-us <n>    the fa meter's dev.ep label: 1 when the store\n"
         "                         device's mean read await over the block is at least\n"
         "                         n microseconds (default 1500)\n"
@@ -1258,6 +1263,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool serial_meter = true;
     bool log_detail = true;
     int log_level = -1;  // --log-level: -1 = unset (Z6M_LOG_LEVEL, else info)
+    std::string debug_log;  // --debug-log: where the lines info drops go; empty = drop them
     uint32_t fa_episode_us = 1500;
     bool p4_double_read = false;
     bool p4_certain = false, p4_certain_random = false;
@@ -1538,6 +1544,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             else if (v == "debug") log_level = 1;
             else { std::fprintf(stderr, "--log-level: info or debug\n"); return 2; }
         }
+        else if (a == "--debug-log") { debug_log = next("--debug-log"); }
         else if (a == "--fa-episode-us") { if (!num("--fa-episode-us", fa_episode_us, 0, 1000000)) return 2; }
         else if (a == "--p4-double-read") {
             const std::string v = next("--p4-double-read");
@@ -1969,9 +1976,17 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     {
         // The node's own default is info: an operator's log. A flag beats the env; the env beats the default.
         int level = 0;
-        if (const char* e = std::getenv("Z6M_LOG_LEVEL")) level = std::string_view{e} == "debug" ? 1 : 0;
+        if (const char* e = std::getenv("Z6M_LOG_LEVEL")) {
+            const std::string_view ev{e};
+            level = ev == "debug" ? 1 : 0;
+            if (ev != "debug" && ev != "info") std::fprintf(stderr, "warning: Z6M_LOG_LEVEL '%s' is not info or debug; info\n", e);
+        }
         if (log_level >= 0) level = log_level;
         sys_set_log_level(level);
+    }
+    if (!debug_log.empty() && !sys_open_debug_log(debug_log.c_str())) {
+        std::fprintf(stderr, "--debug-log: cannot open %s\n", debug_log.c_str());
+        return 2;
     }
     std::printf("{\"zilkworm\":\"%s\"}\n", Z6M_VERSION_STRING);  // the dashboard reads this for the version under the logo; before any store open
     // The auto shape: a large block cap, with the memory bound doing the real
