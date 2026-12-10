@@ -158,3 +158,32 @@ TEST_CASE("debug log: the gated meter goes into the file at info, nothing to std
     REQUIRE(slurp(path).find("\"block\":4") == std::string::npos);
     std::remove(path.c_str());
 }
+
+TEST_CASE("debug log: concurrent writers queue whole lines; close drains every one into the file", "[print]") {
+    const int before = zilk_print_detail::level();
+    const std::string path = "print-test-debug-mt.txt";
+    std::remove(path.c_str());
+    sys_set_log_level(0);
+    REQUIRE(zilk_print_detail::debug_log_open(path, 1u << 30));
+    constexpr int kThreads = 4, kLines = 2000;
+    std::vector<std::thread> ts;
+    for (int t = 0; t < kThreads; ++t) {
+        ts.emplace_back([t] {
+            for (int i = 0; i < kLines; ++i) {
+                sys_debugln(R"({"flat_cache":{"t":)" + std::to_string(t) + ",\"i\":" + std::to_string(i) + "}}");
+            }
+        });
+    }
+    for (auto& th : ts) th.join();
+    zilk_print_detail::debug_log_close();
+    sys_set_log_level(before);
+    std::ifstream f{path};
+    std::set<std::string> seen;
+    for (std::string l; std::getline(f, l);) {
+        REQUIRE(l.starts_with(R"({"flat_cache":{"t":)"));
+        REQUIRE(l.ends_with("}}"));
+        seen.insert(l);
+    }
+    REQUIRE(seen.size() == size_t{kThreads} * kLines);
+    std::remove(path.c_str());
+}
