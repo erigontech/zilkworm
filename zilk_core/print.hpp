@@ -175,13 +175,7 @@ inline bool debug_log_open(const std::string& path, uint64_t cap) {
         d.dropped = 0;
         d.stop = false;
     }
-    try {
-        d.writer = std::thread{[&d] { d.run(); }};
-    } catch (...) {
-        std::fclose(f);
-        d.f = nullptr;
-        return false;
-    }
+    d.writer = std::thread{[&d] { d.run(); }};
     static const bool at_exit = [] { return std::atexit([] { debug_log_close(); }) == 0; }();  // exit drains the queue
     (void)at_exit;
     d.on.store(true, std::memory_order_relaxed);
