@@ -3756,7 +3756,12 @@ TEST_CASE("The VALID line of engine_newPayload carries the serial pass's meter a
     // ...and say what the block did.
     const auto& p = j["us"]["parts"];
     for (const auto& k : parts) {
-        if (k != "ser_nocap_top") CHECK(p[k].is_number_unsigned());  // the one array
+        if (k == "ser_nocap_top") continue;  // the one array
+        if (k == "crit_inflight") {  // the device inflight histogram: a comma string
+            CHECK(p[k].is_string());
+            continue;
+        }
+        CHECK(p[k].is_number_unsigned());
     }
     REQUIRE(j.contains("reuse"));
     CHECK(j["reuse"].contains("fallback") == (fallback_every != 0));
