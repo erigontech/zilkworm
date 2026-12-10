@@ -1,0 +1,275 @@
+From 6aa4967d91e5cd5db86d9c4eeabd41c4dffd6177 Mon Sep 17 00:00:00 2001
+From: somnathb1 <somnathb1@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 22:59:50 +0400
+Subject: [PATCH 2/2] composer, node: signerless quorum members and EEZ_PROVERS
+ kind
+
+QuorumMember.signerless skips the signer() check for a SNARK proof system
+without that view (vkey registration is still required). eez-node reads an
+optional `=snark` / `=ecdsa` suffix on each EEZ_PROVERS entry and
+EEZ_PROVER_EXCHANGE_TIMEOUT_MS. ECDSA behaviour is unchanged by default.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ crates/eez-composer/src/attestation_quorum.rs |  6 ++
+ .../src/attestation_quorum/tests.rs           | 37 ++++++++++
+ .../src/composer/batcher_tests.rs             |  1 +
+ .../src/composer/recovery_tests.rs            |  1 +
+ crates/eez-node/src/sequencer.rs              | 72 +++++++++++++++++--
+ 5 files changed, 111 insertions(+), 6 deletions(-)
+
+diff --git a/crates/eez-composer/src/attestation_quorum.rs b/crates/eez-composer/src/attestation_quorum.rs
+index 2c1b0a02..1398d0c0 100644
+--- a/crates/eez-composer/src/attestation_quorum.rs
++++ b/crates/eez-composer/src/attestation_quorum.rs
+@@ -78,6 +78,9 @@ pub struct QuorumMember {
+     /// Returns this attester's proof only after verifying it recovers to
+     /// `attester` over the requested batch, verification key and L1 context.
+     pub prover: Arc<dyn Prover>,
++    /// A SNARK proof system with no `signer()` view: membership comes from
++    /// configuration, so the signer check is skipped.
++    pub signerless: bool,
+ }
+ 
+ /// A proof and the proof system that verifies it.
+@@ -611,6 +614,9 @@ fn usable_vkey(
+         );
+         return None;
+     }
++    if member.signerless {
++        return Some(vkey);
++    }
+     match signer {
+         Ok(signer) if signer == member.attester => Some(vkey),
+         // A proof from the configured key would revert the batch on-chain, so
+diff --git a/crates/eez-composer/src/attestation_quorum/tests.rs b/crates/eez-composer/src/attestation_quorum/tests.rs
+index b73ea294..76963e96 100644
+--- a/crates/eez-composer/src/attestation_quorum/tests.rs
++++ b/crates/eez-composer/src/attestation_quorum/tests.rs
+@@ -167,6 +167,7 @@ fn quorum(
+             proof_system: proof_system(u8::try_from(i + 1).unwrap()),
+             attester: prover.key.address(),
+             prover: Arc::clone(prover) as Arc<dyn Prover>,
++            signerless: false,
+         })
+         .collect();
+     (
+@@ -255,6 +256,7 @@ fn new_sorts_members_and_rejects_ambiguous_sets() {
+         proof_system: ps,
+         attester,
+         prover: Arc::clone(&prover),
++        signerless: false,
+     };
+     let signer = Address::repeat_byte(0xee);
+     assert_eq!(
+@@ -974,3 +976,38 @@ async fn dropping_prevalidation_aborts_every_exchange_in_flight() {
+             .all(|prover| prover.prevalidation_dropped.load(Ordering::SeqCst))
+     );
+ }
++
++#[test]
++fn a_signerless_member_is_usable_without_a_readable_signer() {
++    let prover = ScriptedAttester::new(1, 0, SIGN) as Arc<dyn Prover>;
++    let member = |signerless| QuorumMember {
++        proof_system: proof_system(1),
++        attester: Address::repeat_byte(0xaa),
++        prover: Arc::clone(&prover),
++        signerless,
++    };
++    let vkey = B256::repeat_byte(5);
++    let unreadable = || Err("execution reverted".to_owned());
++    assert_eq!(
++        usable_vkey(&member(true), manager(), Ok(vkey), unreadable()),
++        Some(vkey)
++    );
++    assert_eq!(
++        usable_vkey(
++            &member(true),
++            manager(),
++            Ok(vkey),
++            Ok(Address::repeat_byte(1))
++        ),
++        Some(vkey)
++    );
++    assert_eq!(
++        usable_vkey(&member(false), manager(), Ok(vkey), unreadable()),
++        None
++    );
++    assert_eq!(
++        usable_vkey(&member(true), manager(), Ok(B256::ZERO), unreadable()),
++        None,
++        "an unregistered proof system still sits out"
++    );
++}
+diff --git a/crates/eez-composer/src/composer/batcher_tests.rs b/crates/eez-composer/src/composer/batcher_tests.rs
+index 0d59cc61..d752ce07 100644
+--- a/crates/eez-composer/src/composer/batcher_tests.rs
++++ b/crates/eez-composer/src/composer/batcher_tests.rs
+@@ -186,6 +186,7 @@ impl Fixture {
+                 proof_system: Address::repeat_byte(1),
+                 attester: Address::repeat_byte(2),
+                 prover: Arc::clone(&prover) as Arc<dyn eez_prover::Prover>,
++                signerless: false,
+             }],
+             Duration::ZERO,
+         )
+diff --git a/crates/eez-composer/src/composer/recovery_tests.rs b/crates/eez-composer/src/composer/recovery_tests.rs
+index c428539d..c8e8af08 100644
+--- a/crates/eez-composer/src/composer/recovery_tests.rs
++++ b/crates/eez-composer/src/composer/recovery_tests.rs
+@@ -133,6 +133,7 @@ impl Fixture {
+                 proof_system: Address::repeat_byte(1),
+                 attester: Address::repeat_byte(2),
+                 prover: Arc::new(UnusedProver),
++                signerless: false,
+             }],
+             Duration::ZERO,
+         )
+diff --git a/crates/eez-node/src/sequencer.rs b/crates/eez-node/src/sequencer.rs
+index dc66d264..05228179 100644
+--- a/crates/eez-node/src/sequencer.rs
++++ b/crates/eez-node/src/sequencer.rs
+@@ -61,16 +61,24 @@ impl WitnessCapture {
+ /// The attesters the composer collects proofs from.
+ fn attestation_quorum_from_env() -> eyre::Result<eez_composer::AttestationQuorum> {
+     let config = AttesterConfig::read(|name| env::var(name).ok())?;
++    let exchange_timeout = config.exchange_timeout;
+     let members = config
+         .attesters
+         .into_iter()
+         .map(|spec| eez_composer::QuorumMember {
+             proof_system: spec.proof_system,
+             attester: spec.attester,
+-            prover: Arc::new(eez_prover_client::RemoteProver::new(
+-                spec.url,
+-                spec.attester,
+-            )),
++            prover: Arc::new({
++                let mut prover = eez_prover_client::RemoteProver::new(spec.url, spec.attester);
++                if spec.snark {
++                    prover = prover.with_snark_proof();
++                }
++                if let Some(timeout) = exchange_timeout {
++                    prover = prover.with_exchange_timeout(timeout);
++                }
++                prover
++            }),
++            signerless: spec.snark,
+         })
+         .collect();
+     let quorum = eez_composer::AttestationQuorum::new(members, config.grace)
+@@ -94,11 +102,15 @@ fn attestation_quorum_from_env() -> eyre::Result<eez_composer::AttestationQuorum
+ /// against its own proof system. Unset or blank, the single attester of
+ /// [`SINGLE_ATTESTER_VARS`] is used. `EEZ_ATTESTATION_GRACE_MS` (default 250,
+ /// also when blank) is how long collection continues once the on-chain
+-/// threshold is met.
++/// threshold is met. An entry may end in `=snark` (or `=ecdsa`, the default):
++/// a SNARK prover's opaque proof skips ECDSA recovery and its proof system
++/// needs no `signer()` view. `EEZ_PROVER_EXCHANGE_TIMEOUT_MS` replaces the 5 s
++/// ProveStream exchange deadline of every prover.
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ struct AttesterConfig {
+     attesters: Vec<AttesterSpec>,
+     grace: Duration,
++    exchange_timeout: Option<Duration>,
+ }
+ 
+ /// One configured attester.
+@@ -107,6 +119,7 @@ struct AttesterSpec {
+     url: String,
+     attester: Address,
+     proof_system: Address,
++    snark: bool,
+ }
+ 
+ /// The single attester's settings, which `EEZ_PROVERS` takes precedence over.
+@@ -150,7 +163,17 @@ impl AttesterConfig {
+             ),
+             None => eez_composer::DEFAULT_ATTESTATION_GRACE,
+         };
+-        Ok(Self { attesters, grace })
++        let exchange_timeout = match set("EEZ_PROVER_EXCHANGE_TIMEOUT_MS") {
++            Some(ms) => Some(Duration::from_millis(ms.trim().parse().map_err(|e| {
++                eyre::eyre!("EEZ_PROVER_EXCHANGE_TIMEOUT_MS `{ms}`: {e}")
++            })?)),
++            None => None,
++        };
++        Ok(Self {
++            attesters,
++            grace,
++            exchange_timeout,
++        })
+     }
+ }
+ 
+@@ -158,6 +181,11 @@ impl AttesterSpec {
+     /// One `url=attester=proof_system` entry of `EEZ_PROVERS`, split from the
+     /// right so a URL may itself contain `=`.
+     fn parse(entry: &str) -> eyre::Result<Self> {
++        let (entry, snark) = match entry.rsplit_once('=') {
++            Some((rest, kind)) if kind.eq_ignore_ascii_case("snark") => (rest, true),
++            Some((rest, kind)) if kind.eq_ignore_ascii_case("ecdsa") => (rest, false),
++            _ => (entry, false),
++        };
+         let mut parts = entry.rsplitn(3, '=');
+         let (Some(proof_system), Some(attester), Some(url)) =
+             (parts.next(), parts.next(), parts.next())
+@@ -171,6 +199,7 @@ impl AttesterSpec {
+             url: parse_prover_url(url, &field("url"))?,
+             attester: parse_address(attester, &field("attester"))?,
+             proof_system: parse_address(proof_system, &field("proof system"))?,
++            snark,
+         })
+     }
+ 
+@@ -187,6 +216,7 @@ impl AttesterSpec {
+                 &read("EEZ_ECDSA_PROOF_SYSTEM_ADDRESS")?,
+                 "EEZ_ECDSA_PROOF_SYSTEM_ADDRESS",
+             )?,
++            snark: false,
+         })
+     }
+ }
+@@ -708,9 +738,39 @@ mod tests {
+             url: url.to_owned(),
+             attester: Address::from_str(ATTESTER).unwrap(),
+             proof_system: Address::from_str(PROOF_SYSTEM).unwrap(),
++            snark: false,
+         }
+     }
+ 
++    #[test]
++    fn snark_kind_and_exchange_timeout_are_read() {
++        let list = format!(
++            "http://a:1={ATTESTER}={PROOF_SYSTEM}=snark,http://b:2={ATTESTER}={PROOF_SYSTEM}=ecdsa,http://c:3={ATTESTER}={PROOF_SYSTEM}"
++        );
++        let config = attester_config(&[
++            ("EEZ_PROVERS", &list),
++            ("EEZ_PROVER_EXCHANGE_TIMEOUT_MS", " 90000 "),
++        ])
++        .unwrap();
++        let kinds: Vec<_> = config.attesters.iter().map(|a| a.snark).collect();
++        assert_eq!(kinds, vec![true, false, false]);
++        assert_eq!(config.attesters[0].url, "http://a:1");
++        assert_eq!(config.exchange_timeout, Some(Duration::from_secs(90)));
++        assert_eq!(
++            attester_config(&[("EEZ_PROVERS", &list)])
++                .unwrap()
++                .exchange_timeout,
++            None
++        );
++        assert!(
++            attester_config(&[
++                ("EEZ_PROVERS", &list),
++                ("EEZ_PROVER_EXCHANGE_TIMEOUT_MS", "x")
++            ])
++            .is_err()
++        );
++    }
++
+     #[test]
+     fn provers_list_splits_each_entry_from_the_right() {
+         let list = format!(
+-- 
+2.51.0
+

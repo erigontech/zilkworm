@@ -1,0 +1,14 @@
+diff --git a/testing/kurtosis/main.star b/testing/kurtosis/main.star
+index 1da60a64..35a43bf0 100644
+--- a/testing/kurtosis/main.star
++++ b/testing/kurtosis/main.star
+@@ -234,6 +234,9 @@ def run(plan, args):
+         "EEZ_SYNC_L1_ONLY": "1",  # the genesis composer has no peers to sync from
+     }
+ 
++    for k, v in eez.get("node_env", {}).items():
++        eez_env[k] = str(v)
++
+     node_cmd = " ".join(
+         [
+             "set -eu;",

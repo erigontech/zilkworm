@@ -1,0 +1,270 @@
+diff --git a/src/cl/grandine/grandine_launcher.star b/src/cl/grandine/grandine_launcher.star
+index a96ac66..5611c62 100644
+--- a/src/cl/grandine/grandine_launcher.star
++++ b/src/cl/grandine/grandine_launcher.star
+@@ -369,7 +369,6 @@ def get_beacon_config(
+         "image": participant.cl_image,
+         "ports": used_ports,
+         "public_ports": public_ports,
+-        "publish_udp": port_publisher.cl_enabled,
+         "entrypoint": ["sh", "-c"],
+         "cmd": [cmd_str],
+         "files": files,
+diff --git a/src/cl/lighthouse/lighthouse_launcher.star b/src/cl/lighthouse/lighthouse_launcher.star
+index 45b0fb0..d4f664a 100644
+--- a/src/cl/lighthouse/lighthouse_launcher.star
++++ b/src/cl/lighthouse/lighthouse_launcher.star
+@@ -356,7 +356,6 @@ def get_beacon_config(
+         "image": participant.cl_image,
+         "ports": used_ports,
+         "public_ports": public_ports,
+-        "publish_udp": port_publisher.cl_enabled,
+         "entrypoint": ["sh", "-c"],
+         "cmd": [cmd_str],
+         "files": files,
+diff --git a/src/cl/lodestar/lodestar_launcher.star b/src/cl/lodestar/lodestar_launcher.star
+index 61304a4..dc80cfa 100644
+--- a/src/cl/lodestar/lodestar_launcher.star
++++ b/src/cl/lodestar/lodestar_launcher.star
+@@ -327,7 +327,6 @@ def get_beacon_config(
+         "image": participant.cl_image,
+         "ports": used_ports,
+         "public_ports": public_ports,
+-        "publish_udp": port_publisher.cl_enabled,
+         "entrypoint": ["sh", "-c"],
+         "cmd": [cmd_str],
+         "files": files,
+diff --git a/src/cl/nimbus/nimbus_launcher.star b/src/cl/nimbus/nimbus_launcher.star
+index 658dfe5..09616c9 100644
+--- a/src/cl/nimbus/nimbus_launcher.star
++++ b/src/cl/nimbus/nimbus_launcher.star
+@@ -375,7 +375,6 @@ def get_beacon_config(
+         "image": participant.cl_image,
+         "ports": used_ports,
+         "public_ports": public_ports,
+-        "publish_udp": port_publisher.cl_enabled,
+         "entrypoint": ["sh", "-c"],
+         "cmd": [command_str],
+         "files": files,
+diff --git a/src/cl/prysm/prysm_launcher.star b/src/cl/prysm/prysm_launcher.star
+index e33373a..c4751cd 100644
+--- a/src/cl/prysm/prysm_launcher.star
++++ b/src/cl/prysm/prysm_launcher.star
+@@ -367,7 +367,6 @@ def get_beacon_config(
+         "image": participant.cl_image,
+         "ports": used_ports,
+         "public_ports": public_ports,
+-        "publish_udp": port_publisher.cl_enabled,
+         "entrypoint": ["sh", "-c"],
+         "cmd": [cmd_str],
+         "files": files,
+diff --git a/src/cl/teku/teku_launcher.star b/src/cl/teku/teku_launcher.star
+index b259f5f..f9817d8 100644
+--- a/src/cl/teku/teku_launcher.star
++++ b/src/cl/teku/teku_launcher.star
+@@ -398,7 +398,6 @@ def get_beacon_config(
+         "image": participant.cl_image,
+         "ports": used_ports,
+         "public_ports": public_ports,
+-        "publish_udp": port_publisher.cl_enabled,
+         "entrypoint": ["sh", "-c"],
+         "cmd": [cmd_str],
+         "files": files,
+diff --git a/src/el/besu/besu_launcher.star b/src/el/besu/besu_launcher.star
+index c2b84dc..1d38b05 100644
+--- a/src/el/besu/besu_launcher.star
++++ b/src/el/besu/besu_launcher.star
+@@ -281,7 +281,6 @@ def get_config(
+         "image": participant.el_image,
+         "ports": used_ports,
+         "public_ports": public_ports,
+-        "publish_udp": port_publisher.el_enabled,
+         "cmd": [final_cmd_str],
+         "files": files,
+         "entrypoint": ENTRYPOINT_ARGS,
+diff --git a/src/el/erigon/erigon_launcher.star b/src/el/erigon/erigon_launcher.star
+index 66f0449..4adc7e8 100644
+--- a/src/el/erigon/erigon_launcher.star
++++ b/src/el/erigon/erigon_launcher.star
+@@ -289,7 +289,6 @@ def get_config(
+         "image": participant.el_image,
+         "ports": used_ports,
+         "public_ports": public_ports,
+-        "publish_udp": port_publisher.el_enabled,
+         "cmd": [command_arg_str],
+         "files": files,
+         "entrypoint": ENTRYPOINT_ARGS,
+diff --git a/src/el/ethereumjs/ethereumjs_launcher.star b/src/el/ethereumjs/ethereumjs_launcher.star
+index c4f3f87..0418b5f 100644
+--- a/src/el/ethereumjs/ethereumjs_launcher.star
++++ b/src/el/ethereumjs/ethereumjs_launcher.star
+@@ -256,7 +256,6 @@ def get_config(
+         "image": participant.el_image,
+         "ports": used_ports,
+         "public_ports": public_ports,
+-        "publish_udp": port_publisher.el_enabled,
+         "cmd": cmd,
+         "files": files,
+         "entrypoint": ENTRYPOINT_ARGS,
+diff --git a/src/el/ethrex/ethrex_launcher.star b/src/el/ethrex/ethrex_launcher.star
+index daa67b4..6d0bfa0 100644
+--- a/src/el/ethrex/ethrex_launcher.star
++++ b/src/el/ethrex/ethrex_launcher.star
+@@ -249,7 +249,6 @@ def get_config(
+         "image": participant.el_image,
+         "ports": used_ports,
+         "public_ports": public_ports,
+-        "publish_udp": port_publisher.el_enabled,
+         "cmd": cmd,
+         "files": files,
+         "private_ip_address_placeholder": constants.PRIVATE_IP_ADDRESS_PLACEHOLDER,
+diff --git a/src/el/geth/geth_launcher.star b/src/el/geth/geth_launcher.star
+index ab1fda3..27a13bb 100644
+--- a/src/el/geth/geth_launcher.star
++++ b/src/el/geth/geth_launcher.star
+@@ -318,7 +318,6 @@ def get_config(
+         "image": participant.el_image,
+         "ports": used_ports,
+         "public_ports": public_ports,
+-        "publish_udp": port_publisher.el_enabled,
+         "cmd": [cmd_str],
+         "files": files,
+         "entrypoint": ENTRYPOINT_ARGS,
+diff --git a/src/el/nethermind/nethermind_launcher.star b/src/el/nethermind/nethermind_launcher.star
+index 78d0b57..1f73a9f 100644
+--- a/src/el/nethermind/nethermind_launcher.star
++++ b/src/el/nethermind/nethermind_launcher.star
+@@ -258,7 +258,6 @@ def get_config(
+         "image": participant.el_image,
+         "ports": used_ports,
+         "public_ports": public_ports,
+-        "publish_udp": port_publisher.el_enabled,
+         "cmd": cmd,
+         "files": files,
+         "private_ip_address_placeholder": constants.PRIVATE_IP_ADDRESS_PLACEHOLDER,
+diff --git a/src/el/nimbus-eth1/nimbus_launcher.star b/src/el/nimbus-eth1/nimbus_launcher.star
+index 1de71d4..9c0f70c 100644
+--- a/src/el/nimbus-eth1/nimbus_launcher.star
++++ b/src/el/nimbus-eth1/nimbus_launcher.star
+@@ -238,7 +238,6 @@ def get_config(
+         "image": participant.el_image,
+         "ports": used_ports,
+         "public_ports": public_ports,
+-        "publish_udp": port_publisher.el_enabled,
+         "cmd": cmd,
+         "files": files,
+         "private_ip_address_placeholder": constants.PRIVATE_IP_ADDRESS_PLACEHOLDER,
+diff --git a/src/el/reth/reth_launcher.star b/src/el/reth/reth_launcher.star
+index cb0e9ad..4ff3c9e 100644
+--- a/src/el/reth/reth_launcher.star
++++ b/src/el/reth/reth_launcher.star
+@@ -322,7 +322,6 @@ def get_config(
+         "image": image,
+         "ports": used_ports,
+         "public_ports": public_ports,
+-        "publish_udp": port_publisher.el_enabled,
+         "cmd": cmd,
+         "files": files,
+         "private_ip_address_placeholder": constants.PRIVATE_IP_ADDRESS_PLACEHOLDER,
+diff --git a/src/remote_signer/remote_signer_launcher.star b/src/remote_signer/remote_signer_launcher.star
+index 82c4efd..ed54b74 100644
+--- a/src/remote_signer/remote_signer_launcher.star
++++ b/src/remote_signer/remote_signer_launcher.star
+@@ -157,7 +157,6 @@ def get_config(
+         "image": image,
+         "ports": ports,
+         "public_ports": public_ports,
+-        "publish_udp": port_publisher.remote_signer_enabled,
+         "cmd": cmd,
+         "files": files,
+         "env_vars": participant.remote_signer_extra_env_vars,
+diff --git a/src/vc/lighthouse.star b/src/vc/lighthouse.star
+index 5414b00..d079745 100644
+--- a/src/vc/lighthouse.star
++++ b/src/vc/lighthouse.star
+@@ -147,7 +147,6 @@ def get_config(
+         "image": image,
+         "ports": ports,
+         "public_ports": public_ports,
+-        "publish_udp": port_publisher.vc_enabled,
+         "cmd": cmd,
+         "files": files,
+         "env_vars": env,
+diff --git a/src/vc/lodestar.star b/src/vc/lodestar.star
+index 2a5f9c4..a34a231 100644
+--- a/src/vc/lodestar.star
++++ b/src/vc/lodestar.star
+@@ -150,7 +150,6 @@ def get_config(
+         "image": image,
+         "ports": ports,
+         "public_ports": public_ports,
+-        "publish_udp": port_publisher.vc_enabled,
+         "cmd": cmd,
+         "files": files,
+         "env_vars": env_vars,
+diff --git a/src/vc/nimbus.star b/src/vc/nimbus.star
+index f124d52..7c0bcb2 100644
+--- a/src/vc/nimbus.star
++++ b/src/vc/nimbus.star
+@@ -125,7 +125,6 @@ def get_config(
+         "image": image,
+         "ports": ports,
+         "public_ports": public_ports,
+-        "publish_udp": port_publisher.vc_enabled,
+         "cmd": cmd,
+         "files": files,
+         "env_vars": shared_utils.with_otel_env_vars(
+diff --git a/src/vc/prysm.star b/src/vc/prysm.star
+index f1ab30a..1d241ac 100644
+--- a/src/vc/prysm.star
++++ b/src/vc/prysm.star
+@@ -160,7 +160,6 @@ def get_config(
+         "image": image,
+         "ports": ports,
+         "public_ports": public_ports,
+-        "publish_udp": port_publisher.vc_enabled,
+         "cmd": cmd,
+         "files": files,
+         "env_vars": shared_utils.with_otel_env_vars(
+diff --git a/src/vc/teku.star b/src/vc/teku.star
+index ec2dab6..ad576d8 100644
+--- a/src/vc/teku.star
++++ b/src/vc/teku.star
+@@ -137,7 +137,6 @@ def get_config(
+         "image": image,
+         "ports": ports,
+         "public_ports": public_ports,
+-        "publish_udp": port_publisher.vc_enabled,
+         "cmd": cmd,
+         "files": files,
+         "env_vars": shared_utils.with_otel_env_vars(
+diff --git a/src/vc/vero.star b/src/vc/vero.star
+index 9f12f70..22e1c33 100644
+--- a/src/vc/vero.star
++++ b/src/vc/vero.star
+@@ -83,7 +83,6 @@ def get_config(
+         "image": image,
+         "ports": ports,
+         "public_ports": public_ports,
+-        "publish_udp": port_publisher.vc_enabled,
+         "cmd": cmd,
+         "files": files,
+         "env_vars": shared_utils.with_otel_env_vars(
+diff --git a/src/zkboost/zkboost_launcher.star b/src/zkboost/zkboost_launcher.star
+index 4af3e78..d28bbce 100644
+--- a/src/zkboost/zkboost_launcher.star
++++ b/src/zkboost/zkboost_launcher.star
+@@ -308,13 +308,6 @@ def _launch_ere_server(
+                 "gpu" if has_gpu else "cpu",
+             ],
+             env_vars=env_vars,
+-            gpu=GpuConfig(
+-                count=gpu.get("count", 0),
+-                device_ids=gpu.get("device_ids", []),
+-                shm_size=gpu.get("shm_size", 0),
+-                ulimits=gpu.get("ulimits", {}),
+-                driver=gpu.get("driver", "nvidia"),
+-            ),
+             node_selectors=global_node_selectors,
+             tolerations=tolerations,
+             ready_conditions=ReadyCondition(

@@ -1,0 +1,65 @@
+# Blob settlement devnet profile; rendered by run_start.sh (python string.Template, ${NAME} from env).
+ethereum_package:
+  participants:
+    - el_type: reth
+      el_image: ghcr.io/paradigmxyz/reth:latest
+      cl_type: lighthouse
+      cl_image: sigp/lighthouse:v8.1.2
+      # Full blob retrieval on the Fulu network.
+      supernode: true
+      count: 1
+
+  network_params:
+    network_id: "7331"
+    seconds_per_slot: ${L1_SLOT_S}
+    slot_duration_ms: ${L1_SLOT_MS}
+    genesis_gaslimit: 60000000
+    min_validator_withdrawability_delay: 1
+    shard_committee_period: 1
+    deneb_fork_epoch: 0
+    electra_fork_epoch: 0
+    fulu_fork_epoch: 0
+    # Match Gnosis blob capacity without Ethereum's default BPO increase.
+    max_blobs_per_block_electra: 2
+    target_blobs_per_block_electra: 1
+    base_fee_update_fraction_electra: 1112826
+    bpo_1_epoch: 18446744073709551615
+    prefunded_accounts: '{"0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266": {"balance": "1000000ETH"}, "0x70997970C51812dc3A010C7d01b50e0d17dc79C8": {"balance": "1000000ETH"}, "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC": {"balance": "1000000ETH"}, "0xb9e79D19f651a941757b35830232E7EFC77E1c79": {"balance": "1000000ETH"}}'
+
+  mev_type: flashbots
+  mev_params:
+    mev_builder_image: ethpandaops/reth-rbuilder:develop
+    mev_relay_image: ethpandaops/mev-boost-relay@sha256:3600f04fcaf0bbb231f4737470f094fdf2314db54b4853197fa369aea90f8b19
+    mev_boost_image: ethpandaops/mev-boost:develop
+    mev_builder_cl_image: sigp/lighthouse:v8.1.2
+    mev_builder_subsidy: 1
+
+eez:
+  settlement_profile: blob
+  max_fee_per_blob_gas: 1000000000
+  prover_backend: stateless
+  enable_explorers: false
+
+  eez_node_image: eez-node:zilk
+  proof_signer_image: eez-proof-signer:ci
+  deploy_image: eez-deploy:ci
+  follower_image: sigp/lighthouse:v8.1.2
+
+  # Deterministic private-network keys only; never use these on a public chain.
+  poster_key: "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
+  proof_signer_key: "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"
+  recovery_address: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
+  l1_block_time_ms: ${L1_SLOT_MS}
+  l2_block_time_ms: ${L2_BLOCK_MS}
+  proof_time_ms: ${PROOF_TIME_MS}
+  submission_slack_ms: ${SLACK_MS}
+  max_speculative_depth: 0
+  max_user_txs_per_bundle: 3
+
+  # Bundles go to a local in-order forwarder (bundle_shim.py): the pinned rbuilder builds nothing above 12 s slots.
+  builder_rpc_url: "http://${GW}:${SHIM_PORT}"
+  fee_recipient: "0x0000000000000000000000000000000000000000"
+  node_env:
+    EEZ_PROVERS: "http://eez-proof-signer:50061=0x70997970C51812dc3A010C7d01b50e0d17dc79C8=0xe7f1725e7734ce288f8367e1bb143e90bb3f0512=ecdsa,http://${GW}:${PORT}=0x948B3c65b89DF0B4894ABE91E6D02FE579834F8F=0x948B3c65b89DF0B4894ABE91E6D02FE579834F8F=snark,http://${GW}:${PORT}=0x1275D096B9DBf2347bD2a131Fb6BDaB0B4882487=0x1275D096B9DBf2347bD2a131Fb6BDaB0B4882487=snark"
+    EEZ_PROVER_EXCHANGE_TIMEOUT_MS: "${EXCHANGE_TIMEOUT_MS}"
+    EEZ_MAX_BLOCKS_PER_BATCH: "${MAX_BLOCKS}"

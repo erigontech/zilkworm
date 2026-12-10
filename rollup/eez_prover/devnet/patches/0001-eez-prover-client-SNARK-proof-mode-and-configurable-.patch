@@ -1,0 +1,164 @@
+From 30a81dbab02d1dfe3a62fa5f37d76df642548226 Mon Sep 17 00:00:00 2001
+From: somnathb1 <somnathb1@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 22:59:50 +0400
+Subject: [PATCH 1/2] eez-prover-client: SNARK proof mode and configurable
+ exchange deadline
+
+RemoteProver::with_snark_proof skips ECDSA recovery and accepts an opaque
+proof (non-empty, within the 64 KiB frame limit) whose public_inputs_hash
+still must equal the client's own digest; the proof system checks the proof
+on L1. with_exchange_timeout replaces the hardcoded 5 s deadline. Defaults
+are unchanged.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ crates/eez-prover-client/src/lib.rs | 98 ++++++++++++++++++++++++++++-
+ 1 file changed, 97 insertions(+), 1 deletion(-)
+
+diff --git a/crates/eez-prover-client/src/lib.rs b/crates/eez-prover-client/src/lib.rs
+index 78e72ed3..136b28f3 100644
+--- a/crates/eez-prover-client/src/lib.rs
++++ b/crates/eez-prover-client/src/lib.rs
+@@ -50,6 +50,8 @@ struct Inner {
+     /// recover to this over the returned `publicInputsHash`, or the proof is
+     /// rejected (a wrong/malicious prover cannot forge an attestation).
+     attester: Address,
++    /// Proofs are opaque SNARK bytes checked on L1 by the proof system, not ECDSA signatures.
++    snark: bool,
+     streaming: Mutex<StreamingState>,
+     // Counts queued/active proofs so best-effort prevalidation yields to all of them.
+     proving: watch::Sender<usize>,
+@@ -94,6 +96,7 @@ impl RemoteProver {
+             inner: Arc::new(Inner {
+                 url: url.into(),
+                 attester,
++                snark: false,
+                 streaming: Mutex::new(StreamingState::default()),
+                 proving: watch::channel(0).0,
+                 // Bound a stalled transport even outside Composer's shorter proof budget.
+@@ -102,6 +105,25 @@ impl RemoteProver {
+         }
+     }
+ 
++    /// Accept opaque SNARK proofs: skip ECDSA recovery, check only the bound
++    /// public-inputs hash and the proof size. L1's proof system verifies the proof.
++    #[must_use]
++    pub fn with_snark_proof(mut self) -> Self {
++        if let Some(inner) = Arc::get_mut(&mut self.inner) {
++            inner.snark = true;
++        }
++        self
++    }
++
++    /// Replace the 5 s deadline covering one whole ProveStream exchange.
++    #[must_use]
++    pub fn with_exchange_timeout(mut self, timeout: Duration) -> Self {
++        if let Some(inner) = Arc::get_mut(&mut self.inner) {
++            inner.exchange_timeout = timeout;
++        }
++        self
++    }
++
+     /// The registered attester this prover verifies against.
+     #[must_use]
+     pub fn attester(&self) -> Address {
+@@ -267,7 +289,11 @@ impl RemoteProver {
+         public_inputs_hash: Vec<u8>,
+         signature: Vec<u8>,
+     ) -> ProverResult<Bytes> {
+-        let hash = verify_attestation(&signature, &public_inputs_hash, self.inner.attester)?;
++        let hash = if self.inner.snark {
++            check_snark_proof(&signature, &public_inputs_hash)?
++        } else {
++            verify_attestation(&signature, &public_inputs_hash, self.inner.attester)?
++        };
+         let hashes = eez_blob::versioned_hashes(&ctx.blobs)
+             .map_err(|error| ProverError::Backend(format!("request blobs: {error}")))?;
+         let expected = eez_protocol::public_inputs::public_inputs_hashes_with_blobs_and_context(
+@@ -756,6 +782,27 @@ fn exact_hash(bytes: &[u8]) -> Option<B256> {
+     (bytes.len() == B256::len_bytes()).then(|| B256::from_slice(bytes))
+ }
+ 
++/// Largest SNARK proof that fits the 64 KiB decoded `ServerFrame` limit.
++const MAX_SNARK_PROOF_BYTES: usize = 64 * 1024 - 256;
++
++/// Accept an opaque SNARK proof: non-empty, within the frame limit, with a
++/// 32-byte hash. The proof system checks the proof itself on L1.
++fn check_snark_proof(proof: &[u8], public_inputs_hash: &[u8]) -> ProverResult<B256> {
++    if public_inputs_hash.len() != 32 {
++        return Err(ProverError::Backend(format!(
++            "publicInputsHash is {} bytes, expected 32",
++            public_inputs_hash.len()
++        )));
++    }
++    if proof.is_empty() || proof.len() > MAX_SNARK_PROOF_BYTES {
++        return Err(ProverError::Backend(format!(
++            "SNARK proof is {} bytes, expected 1..={MAX_SNARK_PROOF_BYTES}",
++            proof.len()
++        )));
++    }
++    Ok(B256::from_slice(public_inputs_hash))
++}
++
+ /// Verify a prover attestation: the 65-byte signature must recover to `attester`
+ /// over the 32-byte `public_inputs_hash`. Returns the bound hash on success.
+ ///
+@@ -1402,6 +1449,55 @@ mod tests {
+         }
+     }
+ 
++    #[tokio::test]
++    async fn snark_mode_skips_ecdsa_recovery_but_still_binds_the_batch() {
++        for wrong_batch in [false, true] {
++            let key = test_key();
++            let ctx = test_context();
++            let other = address!("0x00000000000000000000000000000000000000ff");
++            let hash = if wrong_batch {
++                B256::repeat_byte(0x7c)
++            } else {
++                eez_protocol::public_inputs::public_inputs_hashes(&ctx.batch, other.into_word())
++                    .unwrap()[0]
++            };
++            // The stub's 65-byte proof does not recover to `other`; snark mode must not care.
++            let prover = RemoteProver::new(spawn_stub(key, hash).await, other).with_snark_proof();
++            let result = prover.prove(ctx).await;
++            if wrong_batch {
++                assert!(
++                    result
++                        .unwrap_err()
++                        .to_string()
++                        .contains("does not bind the requested batch")
++                );
++            } else {
++                assert_eq!(result.unwrap().len(), 65);
++            }
++        }
++    }
++
++    #[test]
++    fn snark_proof_size_and_hash_checks() {
++        let hash = [7u8; 32];
++        assert_eq!(
++            check_snark_proof(&[1; 300], &hash).unwrap(),
++            B256::from(hash)
++        );
++        assert!(check_snark_proof(&[], &hash).is_err());
++        assert!(check_snark_proof(&vec![1; MAX_SNARK_PROOF_BYTES + 1], &hash).is_err());
++        assert!(check_snark_proof(&vec![1; MAX_SNARK_PROOF_BYTES], &hash).is_ok());
++        assert!(check_snark_proof(&[1; 300], &hash[..31]).is_err());
++    }
++
++    #[test]
++    fn exchange_timeout_is_configurable() {
++        let prover = RemoteProver::new("http://x", Address::ZERO);
++        assert_eq!(prover.inner.exchange_timeout, Duration::from_secs(5));
++        let prover = prover.with_exchange_timeout(Duration::from_secs(90));
++        assert_eq!(prover.inner.exchange_timeout, Duration::from_secs(90));
++    }
++
+     #[tokio::test]
+     async fn registered_opaque_keys_bind_proofs_to_the_requested_batch() {
+         for live in [false, true] {
+-- 
+2.51.0
+
