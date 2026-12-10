@@ -19,6 +19,8 @@
 #include <utility>
 #include <vector>
 
+#include <zilk_core/node/prewake.hpp>
+
 #ifdef __linux__
 #include <sched.h>
 #include <sys/syscall.h>
@@ -60,7 +62,10 @@ inline void restore_startup() noexcept {}
 
 class ThreadPool {
   public:
-    explicit ThreadPool(unsigned threads) : tids_(threads) {
+    //! `prewake`: --prewake's waker (null when off). An idle worker it nudges spins
+    //! kPrewakeSpinUs on its core and waits again; a worker inside a batch ignores it.
+    explicit ThreadPool(unsigned threads, Prewake* prewake = nullptr) : prewake_{prewake}, tids_(threads) {
+        if (prewake_ != nullptr) prewake_->attach(cv_, threads);
         for (unsigned i = 0; i < threads; ++i) workers_.emplace_back([this, i] { run(i); });
     }
     ~ThreadPool() {
@@ -190,13 +195,20 @@ class ThreadPool {
 #ifdef __linux__
         tids_[i].store(static_cast<int>(::syscall(SYS_gettid)), std::memory_order_relaxed);
 #endif
-        uint64_t seen = 0;
+        uint64_t seen = 0, prewake_seen = 0;
+        const auto nudged = [&] { return prewake_ != nullptr && prewake_->nudged(prewake_seen); };
         for (;;) {
             Batch* b = nullptr;
             {
                 std::unique_lock lk{mu_};
-                cv_.wait(lk, [&] { return stop_ || generation_ != seen; });
+                cv_.wait(lk, [&] { return stop_ || generation_ != seen || nudged(); });
                 if (stop_) return;
+                if (generation_ == seen) {  // nudged and no batch: spin, then wait as before
+                    prewake_seen = prewake_->epoch();
+                    lk.unlock();  // never spin under the pool's lock
+                    prewake_spin_us(kPrewakeSpinUs);
+                    continue;
+                }
                 seen = generation_;
                 b = batch_;
                 if (b != nullptr) b->active.fetch_add(1);  // under the lock: the caller cannot be past unpublishing
@@ -207,6 +219,8 @@ class ThreadPool {
                     std::lock_guard lk{mu_};
                     done_cv_.notify_all();
                 }
+                // A wake that landed while this worker was busy was for nothing: it was runnable all along.
+                if (prewake_ != nullptr) prewake_seen = prewake_->epoch();
             }
         }
     }
@@ -247,6 +261,7 @@ class ThreadPool {
         if (t.joinable()) t.join();
     }
 
+    Prewake* prewake_{nullptr};
     std::vector<std::atomic<int>> tids_;
     std::vector<std::thread> workers_;
     std::mutex mu_;

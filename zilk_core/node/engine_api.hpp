@@ -240,6 +240,11 @@ class EngineApi {
         // previous request on this worker wrote.
         uint32_t cl_read_us{0}, cl_jwt_us{0}, cl_reply_us{0};
         uint64_t cl_reply_block{0};
+        // --prewake (prewake.hpp): the node's mode, the request's arm, the threads
+        // it nudged, and the lead the wake had (first byte -> this handler's entry).
+        uint8_t prewake_mode{0}, prewake{0};
+        uint16_t prewake_woken{0};
+        uint32_t prewake_lead_us{0};
         uint64_t head_number{0}, block_ts{0}, gas_used{0};
         long long arrival_lag_ms{0};
         size_t pool_hits{0}, pool_warmed{0}, tx_count{0};

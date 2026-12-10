@@ -43,6 +43,7 @@ inline constexpr uint64_t kExtentPrefaultSalt = 0x7e2a91c4b3d6508full;
 inline constexpr uint64_t kExecStartSalt = 0x1b873593cc9e2d51ull;
 inline constexpr uint64_t kSliceModeSalt = 0x68e31da4b7a1c5f3ull;
 inline constexpr uint64_t kRespecPlanSalt = 0x68e31da4b7c1f0a5ull;
+inline constexpr uint64_t kPrewakeSalt = 0x27d4eb2f165667c5ull;
 
 //! --respec-late-sweep random: the block's arm (1 = sweep kept going).
 inline bool late_sweep_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kLateSweepSalt) & 1) != 0; }
@@ -107,6 +108,10 @@ inline bool respec_plan_arm(uint64_t block_number) noexcept {
 //! --payload-scan random: the arm (1 = scanned) of the request with this counter value.
 inline bool payload_scan_arm(uint64_t request_counter) noexcept {
     return (splitmix64(request_counter ^ kPayloadScanSalt) & 1) != 0;
+}
+//! --prewake random: the arm (1 = woken) of the newPayload request with this counter value.
+inline bool prewake_arm(uint64_t request_counter) noexcept {
+    return (splitmix64(request_counter ^ kPrewakeSalt) & 1) != 0;
 }
 //! --note-after-reply random: the block's arm (1 = the note runs after the reply).
 inline bool note_after_reply_arm(uint64_t block_number) noexcept {

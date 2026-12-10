@@ -18,6 +18,7 @@
 
 #include <zilk_core/core/common/util.hpp>
 #include <zilk_core/node/cl_stamps.hpp>
+#include <zilk_core/node/prewake.hpp>
 #include <zilk_core/node/http_server.hpp>
 #include <zilk_core/node/jwt.hpp>
 
@@ -207,6 +208,40 @@ TEST_CASE("HttpServer requires a valid bearer token when a secret is set", "[nod
     CHECK(s.auth_failures() == 4);
     CHECK(s.requests() == 1);  // only the authorised one reached the handler
     s.stop();
+}
+
+TEST_CASE("HttpServer wakes once, before the handler, at a newPayload request's first bytes",
+          "[node][http][prewake]") {
+    std::atomic<int> wakes{0};
+    PrewakeStamp seen{};
+    int handler_calls = 0;
+    bool woke_before_handler = false;
+    ServerConfig cfg{};
+    cfg.port = 0;
+    cfg.workers = 1;  // one connection, one worker: the stamp is that thread's
+    cfg.on_new_payload_start = [&wakes] {
+        ++wakes;
+        prewake_stamp = {1, 1, 7};  // what Prewake::request_start leaves
+    };
+    HttpServer s{cfg, [&](std::string_view) {
+        if (handler_calls++ == 0) {
+            woke_before_handler = wakes.load() == 1;
+            seen = prewake_stamp;
+        }
+        return std::string{"{}"};
+    }};
+    REQUIRE(s.start().has_value());
+    const std::string body{R"({"jsonrpc":"2.0","id":1,"method":"engine_newPayloadV4","params":[]})"};
+    CHECK(status_of(raw_exchange(s.port(), post(body))) == 200);
+    CHECK(wakes.load() == 1);
+    CHECK(status_of(raw_exchange(
+              s.port(), post(R"({"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]})"))) == 200);
+    CHECK(wakes.load() == 1);  // another method does not wake
+    s.stop();
+    CHECK(woke_before_handler);
+    CHECK(seen.mode == 1);
+    CHECK(seen.on == 1);
+    CHECK(seen.woken == 7);
 }
 
 TEST_CASE("HttpServer survives a handler that throws", "[node][http]") {

@@ -17,6 +17,7 @@
 #include <cstring>
 
 #include <zilk_core/node/cl_stamps.hpp>
+#include <zilk_core/node/prewake.hpp>
 #include <zilk_core/node/jwt.hpp>
 
 namespace zilkworm::host {
@@ -341,11 +342,25 @@ void HttpServer::serve(int fd) {
 
         const size_t want = static_cast<size_t>(*h.content_length);
         buf.reserve(want);
+        // --prewake: the first body bytes that name a newPayload, before the body is
+        // read. One wake per request; the header recv often carries the method already.
+        const bool prewake_on = static_cast<bool>(cfg_.on_new_payload_start);
+        bool woke = false;
+        if (prewake_on) prewake_stamp = {};
+        const auto maybe_wake = [&] {
+            if (!prewake_on || woke) return;
+            if (std::string_view{buf}.find("engine_newPayloadV") != std::string_view::npos) {
+                woke = true;
+                cfg_.on_new_payload_start();
+            }
+        };
+        maybe_wake();
         while (buf.size() < want) {
             char chunk[65536];
             const ssize_t n = ::recv(fd, chunk, sizeof chunk, 0);
             if (n <= 0) return;
             buf.append(chunk, static_cast<size_t>(n));
+            maybe_wake();
         }
         stamps.body_done = ClStamps::clock::now();
         const size_t extra = buf.size() - want;  // a pipelined next request: normally none

@@ -819,6 +819,17 @@ void usage() {
         "                         shape takes the parse it would without it (default on). random: each\n"
         "                         newPayload request draws scan or parse (a hash of a counter); its\n"
         "                         VALID line has scan 0/1\n"
+        "  --prewake <off|on|random>\n"
+        "                         at the first bytes of an engine_newPayload request (before\n"
+        "                         its body is read), wake our idle per-block threads -- the\n"
+        "                         speculative/front/respec pools, the certain readers, the\n"
+        "                         early folds -- so their cores have left a deep C-state\n"
+        "                         before the work arrives; each spins <= 200 us and waits\n"
+        "                         again, and a busy thread is not touched. A thread pinned\n"
+        "                         to --engine-cpu touches that core too. Off: no thread,\n"
+        "                         no wake (default off). random: each newPayload request\n"
+        "                         draws wake or not (a hash of a counter); its VALID line\n"
+        "                         has prewake 0/1, prewake_woken and prewake_lead_us\n"
         "  --payload-sax <on|off>\n"
         "                         parse an engine_newPayload body in one pass,\n"
         "                         taking only what the branch reads, instead of\n"
@@ -1165,6 +1176,7 @@ int main(int argc, char** argv) {
     bool warm_width_given = false;
     unsigned crit_read_gate = 0;  // --crit-read-gate: 0 off, one relaxed load per read unit
     SliceMode slice_mode = SliceMode::kOff;  // --slice-mode
+    Prewake::Mode prewake = Prewake::Mode::kOff;  // --prewake
     uint32_t slice_on_us = 4000;             // --slice-on-us: in a slice at EWMA >= this (node B calm 1.0-1.5 ms, slice 10-17 ms)
     uint32_t slice_off_us = 2500;            // --slice-off-us: out below this
     uint32_t slice_read_budget_ms = 10;      // --slice-read-budget-ms: background queue budget at the measured reads/s
@@ -1893,6 +1905,13 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             else if (v == "off") payload_sax = false;
             else { std::fprintf(stderr, "--payload-sax: on or off\n"); return 2; }
         }
+        else if (a == "--prewake") {
+            const std::string v = next("--prewake");
+            if (v == "off") prewake = Prewake::Mode::kOff;
+            else if (v == "on") prewake = Prewake::Mode::kOn;
+            else if (v == "random") prewake = Prewake::Mode::kRandom;
+            else { std::fprintf(stderr, "--prewake: off, on or random\n"); return 2; }
+        }
         else if (a == "--payload-scan") {
             const std::string v = next("--payload-scan");
             const auto k = parse_knob(v, true);
@@ -2467,6 +2486,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.warm_width = warm_width;
     pc.crit_read_gate = crit_read_gate;
     pc.slice_mode = slice_mode;
+    pc.prewake = prewake;
     pc.slice_on_us = slice_on_us;
     pc.slice_off_us = slice_off_us;
     pc.slice_read_budget_ms = slice_read_budget_ms;
@@ -2638,6 +2658,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("parallel_folds", parallel_folds);
         pr("payload_sax", payload_sax);
         pr("payload_scan", payload_scan + 2 * payload_scan_random);
+        pr("prewake", u(prewake));
         pr("pool_fill_keep", pc.pool_fill_keep);
         pr("pool_prewarm_threads", pc.pool_prewarm_threads);
         pr("pool_warm_dump", pc.pool_warm_dump);
@@ -2896,6 +2917,11 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     sc.port = port;
     sc.workers = workers;
     sc.jwt_secret = *secret;
+    // --prewake: the server wakes the pipeline's threads at a newPayload request's first bytes.
+    if (auto* pw = pipe->prewake()) {
+        sc.on_new_payload_start = [pw] { pw->request_start(); };
+        std::printf("prewake on (engine cpu %d)\n", pipe->config().engine_cpu);
+    }
     HttpServer server{sc, [&engine](std::string_view body) { return engine.handle(body); }};
     if (auto r = server.start(); !r) {
         std::fprintf(stderr, "cannot bind %s:%u\n", addr.c_str(), port);

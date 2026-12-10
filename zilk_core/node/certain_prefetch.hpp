@@ -115,8 +115,12 @@ class CertainPrefetch {
         uint64_t scout_us{0};    //!< the readers' time over them
     };
 
-    CertainPrefetch(HostDb& db, FlatCache& flat, unsigned threads, CritReadGate* crit_gate = nullptr)
-        : db_{db}, flat_{flat}, crit_gate_{crit_gate}, readers_{std::max(1u, threads)} {
+    //! `prewake`: --prewake's waker (null when off); an idle reader it nudges spins
+    //! kPrewakeSpinUs on its core and waits again.
+    CertainPrefetch(HostDb& db, FlatCache& flat, unsigned threads, CritReadGate* crit_gate = nullptr,
+                    Prewake* prewake = nullptr)
+        : db_{db}, flat_{flat}, crit_gate_{crit_gate}, prewake_{prewake}, readers_{std::max(1u, threads)} {
+        if (prewake_ != nullptr) prewake_->attach(cv_, static_cast<unsigned>(readers_.size()));
         for (auto& t : readers_) t = std::thread([this] { run_(); });
     }
     ~CertainPrefetch() {
@@ -291,17 +295,26 @@ class CertainPrefetch {
 
     void run_() noexcept {
         cpus::restore_startup();
-        uint64_t seen = 0;
+        uint64_t seen = 0, prewake_seen = 0;
+        const auto nudged = [&] { return prewake_ != nullptr && prewake_->nudged(prewake_seen); };
         for (;;) {
             std::shared_ptr<Block> b;
             {
                 std::unique_lock lk{mu_};
-                cv_.wait(lk, [&] { return stop_all_ || (active_ != nullptr && gen_ != seen); });
+                cv_.wait(lk, [&] { return stop_all_ || (active_ != nullptr && gen_ != seen) || nudged(); });
                 if (stop_all_) return;
+                if (!(active_ != nullptr && gen_ != seen)) {  // nudged and no block: spin, then wait as before
+                    prewake_seen = prewake_->epoch();
+                    lk.unlock();  // never spin under the pool's lock
+                    prewake_spin_us(kPrewakeSpinUs);
+                    continue;
+                }
                 b = active_;
                 seen = gen_;
             }
             read_block_(b);
+            // A wake that landed while this reader was busy was for nothing: it was runnable all along.
+            if (prewake_ != nullptr) prewake_seen = prewake_->epoch();
         }
     }
 
@@ -432,6 +445,7 @@ class CertainPrefetch {
     HostDb& db_;
     FlatCache& flat_;
     CritReadGate* crit_gate_{nullptr};  // --crit-read-gate: null, or the pipeline's gate
+    Prewake* prewake_{nullptr};         // --prewake: null when off
     std::vector<std::thread> readers_;  //!< last: they start in the constructor
     mutable std::mutex mu_;
     std::condition_variable cv_;
