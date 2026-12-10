@@ -71,6 +71,32 @@ A new guest program also needs the box generation (step 4 of first setup), new p
 
 Keep the current and the previous generation in `DEPLOY_ROOT`; delete older ones. The loop's run directory is shared by both generations, so a rollback across a store format change is not supported.
 
+## Public instance
+
+A second dashboard with `--public` (config `public: true`) is the one to show outside the machine. Bind it to `127.0.0.1` on port 8600 and reach it only through an outbound tunnel.
+
+| Public mode | Effect |
+|---|---|
+| Pages | Node, Proofs and EEZ; no Logs tab, `/api/logs`, `/metrics` or `/design` previews (404) |
+| Node page | Recent errors shows counts only, no log lines; no services, devices or mounts |
+| Answers | Strings are scrubbed of private and tailnet addresses, home and mount paths, enode and ENR records, `localhost` URLs and this machine's names; process ids and listen addresses are dropped. CPU, cores, memory and disk sizes stay |
+| Methods | GET and HEAD; anything else 405 |
+| Load | Per-client limit of 240 requests a minute (bursts of 120; `public_rate`, `public_burst`), keyed on `CF-Connecting-IP` when the peer is loopback; API answers shared for 3 s with `Cache-Control: public, max-age=3`; 4 MiB and 20 s caps; 32 requests at once |
+| Headers | The private instance's CSP and `nosniff`, plus `X-Robots-Tag: noindex`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`; `/robots.txt` disallows all |
+
+`DASH_PUBLIC_URL=http://127.0.0.1:8600 python3 -m unittest tools/dashboard/test_public.py` scans a running public instance for private details.
+
+A Cloudflare quick tunnel gives it a public address without opening a router port:
+
+| Step | Action |
+|---|---|
+| 1 | Download the `cloudflared` binary for the platform from its official GitHub releases into a user directory and make it executable; no root is needed |
+| 2 | `cloudflared tunnel --url http://127.0.0.1:8600` |
+| 3 | Read the random `https://<words>.trycloudflare.com` address it prints and share that |
+| 4 | Stop it with Ctrl-C, or by its PID |
+
+The address changes on every start. A fixed custom domain needs a named tunnel and a domain on a Cloudflare account. The tunnel is an outbound connection: no inbound port is opened and visitors see Cloudflare's addresses, not the machine's.
+
 ## Boot units (proposal, not installed)
 
 Nothing here starts at boot. Installing units needs the owner's decision. Proposed user units, with `loginctl enable-linger`:

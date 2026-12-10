@@ -180,6 +180,7 @@ body.logsview #v-logs{flex:1 1 auto;min-height:0;display:flex;flex-direction:col
 <script>
 "use strict";
 const {$, h, s, clear, int, fmt, css, store, svgIcon} = UI;
+if (UI.PUB){ if (location.hash === "#logs") history.replaceState(null, "", "/"); addEventListener("hashchange", () => { if (location.hash === "#logs") location.replace("/"); }); }
 UI.shell(location.hash === "#logs" ? "logs" : "overview");
 function dur(sec){ if (sec == null) return "–"; const d = Math.floor(sec/86400), hh = Math.floor(sec%86400/3600), m = Math.floor(sec%3600/60);
   return d ? `${d}d ${hh}h` : hh ? `${hh}h ${m}m` : `${m}m ${Math.floor(sec%60)}s`; }
@@ -289,7 +290,7 @@ function renderChrome(){
   const kind = down ? "critical" : !S.last ? "idle" : stale || !S.following ? "warning" : "good";
   setStatus(kind, down ? "Node " + (node ? node.status : "not found") : !S.last ? "No blocks yet" : stale ? "Log is quiet" : S.following ? "In sync" : "Syncing");
   const stc = S.statuses || {};
-  $("hErr").textContent = int(bad.length); $("hValid").textContent = int(stc.VALID || 0); $("hValid2").textContent = int(stc.VALID || 0); $("hInv").textContent = int(stc.INVALID || 0);
+  $("hErr").textContent = int(S.bad_n ?? bad.length); $("hValid").textContent = int(stc.VALID || 0); $("hValid2").textContent = int(stc.VALID || 0); $("hInv").textContent = int(stc.INVALID || 0);
   const upS = node && node.status === "running" ? (node.proc_up_s ?? (S.build ? Math.min(S.build.since_s, node.up_s) : node.up_s)) : null, upV = upS ?? (S.build ? S.build.since_s : null);
   $("hUp").textContent = dur(upV); $("hUpItem").classList.toggle("hidden", upV == null);
   if (S.network !== netShown){ netShown = S.network; setTitle(); }

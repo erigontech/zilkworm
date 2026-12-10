@@ -49,6 +49,7 @@ JSON, see `config.example.json`. Flags override it (`--node-log`, `--log NAME=PA
 | `node_pid_file` | pid file of a node run as a plain process; CPU and memory come from `/proc` when there is no container |
 | `views` | Python files adding pages to the web view (`--view PATH`); each defines `view(cfg, feed, status)` returning an object with `nav` (top bar links: `href`, `label`, `icon` as an SVG path) and `get(path, qs)` giving `(body, content_type)` or `None` |
 | `view_opts` | options for those pages (`--view-opt NAME=VALUE`) |
+| `public` | public mode (`--public`): Node, Proofs and EEZ only, read only, scrubbed of machine and network details; `public_rate`, `public_burst` set the per-client limit ([run.md](../../docs/rollup/run.md#public-instance)) |
 
 ## Proofs view
 

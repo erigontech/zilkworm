@@ -68,6 +68,7 @@ const dash = () => h("span", {class:"muted"}, "–");
 // ---------- theme and masthead
 const PAGES = [["overview", "/", "Overview"], ["logs", "/#logs", "Logs"], ["proofs", "/proofs", "Proofs"], ["eez", "/eez", "EEZ"]];
 const urlq = new URLSearchParams(location.search);
+const PUB = !!document.documentElement.hasAttribute?.("data-public");  // set by --public
 // Auto follows the system setting; ?theme= overrides this load only
 const THEMES = [["auto", "Auto"], ["light", "Light"], ["dark", "Dark"]], THEME_KEY = "zdash.b.theme";
 const isMode = t => THEMES.some(x => x[0] === t);
@@ -97,7 +98,7 @@ function shell(page){
         h("button", {type:"button", "data-mode":m, "aria-pressed":"false", "aria-label":label + " theme", title:m === "auto" ? "Follow the system setting" : label + " theme"}, svgIcon(ICON[m]), label))))));
   document.body.prepend(h("div", {class:"topband", "aria-hidden":"true"}));
   const sc = () => document.body.classList.toggle("scrolled", scrollY > 30); addEventListener("scroll", sc, {passive:true}); sc();
-  document.body.prepend(h("nav", {class:"island", "aria-label":"Pages"}, PAGES.map(([id, href, label]) =>
+  document.body.prepend(h("nav", {class:"island", "aria-label":"Pages"}, PAGES.filter(p => !(PUB && p[0] === "logs")).map(([id, href, label]) =>
     h("a", {href, "aria-current":id === page ? "page" : null}, svgIcon(ICON[id]), label))));
   $("theme").onclick = e => { const b = e.target.closest("button"); if (!b) return; store.set(THEME_KEY, b.dataset.mode); applyTheme(b.dataset.mode); };
   applyTheme(mode);
@@ -484,7 +485,7 @@ function tighten(){
 if (typeof MutationObserver === "function") new MutationObserver(tighten).observe(document.documentElement, {subtree:true, childList:true, characterData:true});
 
 window.UI = {errors, FIGS, tighten, NS, $, h, s, clear, css, store, svgIcon, ext, int, fmt, ago, short, dur, secs, range, tail, clock, stamp, dayOf, timeOf, nearest, niceMax,
-  glyph, mark, dash, shell, updated, chrome, applyTheme, get mode(){ return mode; }, onTheme:f => themeHooks.push(f), get theme(){ return theme; },
+  glyph, mark, dash, shell, updated, chrome, applyTheme, PUB, get mode(){ return mode; }, onTheme:f => themeHooks.push(f), get theme(){ return theme; },
   note, tipShow, tipHide, chartTip, copyBtn, hash, refs, sources, endnote, dl, frame, emptyPlot, hover, endLabels, lines, columns, spark, track, stepper, lanes, niceStep,
   SYS, legState, proofsOf, settleOf, ledger};
 })();

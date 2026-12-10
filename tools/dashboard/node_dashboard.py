@@ -17,6 +17,7 @@ NAME_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@:-]*$")
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import prom_metrics  # noqa: E402
+import public_mode  # noqa: E402
 
 
 def num(v):
@@ -854,6 +855,8 @@ def log_tail(cfg, src, n=300, level="info", text=""):
 # ---------------------------------------------------------------- web
 STATIC = {"/zilkworm-logo.svg": ("zilkworm-logo.svg", "image/svg+xml"), "/zilkworm-logo-white.svg": ("zilkworm-logo-white.svg", "image/svg+xml"),
           "/ui.css": ("ui.css", "text/css; charset=utf-8"), "/ui.js": ("ui.js", "text/javascript; charset=utf-8")}  # exact paths only
+PUBLIC_HEADERS = [("X-Robots-Tag", "noindex, nofollow"), ("Referrer-Policy", "no-referrer"), ("X-Frame-Options", "DENY")]
+PUBLIC_MAX = 4 << 20
 CSP = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 
 
@@ -945,56 +948,120 @@ def web(cfg, feed, status, every):
 
     threading.Thread(target=loop, daemon=True).start()
 
+    pub = bool(cfg.get("public"))
+    if pub:
+        scrub, shared = public_mode.scrubber(), public_mode.Cache()
+        limiter = public_mode.Limiter(cfg.get("public_rate") or 240, cfg.get("public_burst") or 120)
+        gate = threading.BoundedSemaphore(32)
+
+    def answer(path, qs):
+        """(200, body, ctype, cache), (302, location, None, None) or (404, None, None, None)."""
+        cache = "no-store"
+        if path in ("/api", "/api/"):
+            body, ctype = json.dumps(snapshot(cfg, feed, status, intarg(qs.get("n"), 300, 20, KEEP))).encode(), "application/json"
+        elif path == "/metrics":
+            body = prom_metrics.collect(cfg, snapshot(cfg, feed, status), views)
+            ctype = prom_metrics.CONTENT_TYPE
+        elif path == "/api/logs":
+            body = json.dumps(log_tail(cfg, qs.get("src", "node"), intarg(qs.get("n"), 300, 10, 1000),
+                                       qs.get("level", "info"), qs.get("q", "")[:200])).encode()
+            ctype = "application/json"
+        elif path in ("/", "/index.html"):
+            with open(os.path.join(HERE, "index.html"), "rb") as f:  # read per request: edits show on reload
+                body, ctype = f.read(), "text/html; charset=utf-8"
+        elif path in STATIC:
+            name, ctype = STATIC[path]
+            with open(os.path.join(HERE, name), "rb") as f:
+                body = f.read()
+        elif path.startswith(("/fonts/", "/design")):
+            got = static_asset(path)
+            if not got:
+                return 404, None, None, None
+            body, ctype, cache = got
+        elif path.rstrip("/") in ("/overview", "/node"):
+            return 302, "/", None, None
+        else:
+            got = next((r for r in (v.get(path, qs) for v in views) if r), None)
+            if not got:
+                return 404, None, None, None
+            if isinstance(got[0], int):  # (status, location): a moved page
+                return got[0], got[1], None, None
+            body, ctype = got
+        return 200, body, ctype, cache
+
+    def public_answer(u, qs):
+        if u.path == "/robots.txt":
+            return 200, public_mode.ROBOTS, "text/plain; charset=utf-8", "public, max-age=3600"
+        api = u.path.startswith("/api")
+        key = u.path + "?" + u.query
+        got = shared.get(key) if api else None
+        if got:
+            return got
+        got = answer(u.path, qs)
+        if got[0] == 200:
+            body = public_mode.filter_body(u.path, got[1], got[2], scrub)
+            if len(body) > PUBLIC_MAX:
+                return 503, None, None, None
+            got = (200, body, got[2], "public, max-age=3" if api else got[3])
+            if api:
+                shared.put(key, got)
+        return got
+
     class Handler(BaseHTTPRequestHandler):
+        server_version, sys_version = "dashboard", ""
+        timeout = 20 if pub else None
+
         def do_GET(self):
-            if host_of(self.headers.get("Host")) not in cfg["allowed_hosts"]:
-                self.send_error(403)
-                return
+            self.serve(False)
+
+        def do_HEAD(self):
+            self.serve(True)
+
+        def refuse(self):
+            self.plain(405, [("Allow", "GET, HEAD")])
+        do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_TRACE = do_CONNECT = refuse
+
+        def plain(self, code, extra=()):
+            self.send_response(code)
+            for k, v in extra:
+                self.send_header(k, v)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def serve(self, head):
             u = urlparse(self.path)
-            cache = "no-store"
             qs = {k: v[0] for k, v in parse_qs(u.query).items()}
-            if u.path in ("/api", "/api/"):
-                body, ctype = json.dumps(snapshot(cfg, feed, status, intarg(qs.get("n"), 300, 20, KEEP))).encode(), "application/json"
-            elif u.path == "/metrics":
-                body = prom_metrics.collect(cfg, snapshot(cfg, feed, status), views)
-                ctype = prom_metrics.CONTENT_TYPE
-            elif u.path == "/api/logs":
-                body = json.dumps(log_tail(cfg, qs.get("src", "node"), intarg(qs.get("n"), 300, 10, 1000),
-                                           qs.get("level", "info"), qs.get("q", "")[:200])).encode()
-                ctype = "application/json"
-            elif u.path in ("/", "/index.html"):
-                with open(os.path.join(HERE, "index.html"), "rb") as f:  # read per request: edits show on reload
-                    body, ctype = f.read(), "text/html; charset=utf-8"
-            elif u.path in STATIC:
-                name, ctype = STATIC[u.path]
-                with open(os.path.join(HERE, name), "rb") as f:
-                    body = f.read()
-            elif u.path.startswith(("/fonts/", "/design")):
-                got = static_asset(u.path)
-                if not got:
-                    self.send_error(404)
-                    return
-                body, ctype, cache = got
+            if pub:
+                if not limiter.ok(public_mode.client(self.client_address[0], self.headers)):
+                    return self.plain(429, [("Retry-After", "10")])
+                if not public_mode.allowed(u.path, STATIC):
+                    return self.plain(404)
+                if not gate.acquire(blocking=False):
+                    return self.plain(503, [("Retry-After", "5")])
+                try:
+                    code, body, ctype, cache = public_answer(u, qs)
+                finally:
+                    gate.release()
+            elif host_of(self.headers.get("Host")) not in cfg["allowed_hosts"]:
+                return self.send_error(403)
             else:
-                got = next((r for r in (v.get(u.path, qs) for v in views) if r), None)
-                if not got:
-                    self.send_error(404)
-                    return
-                if isinstance(got[0], int):  # (status, location): a moved page
-                    self.send_response(got[0])
-                    self.send_header("Location", got[1])
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
-                body, ctype = got
+                code, body, ctype, cache = answer(u.path, qs)
+            if code in (301, 302):
+                return self.plain(code, [("Location", body)])
+            if code != 200:
+                return self.plain(code) if pub else self.send_error(code)
             self.send_response(200)
             self.send_header("Content-Type", ctype)
             self.send_header("Cache-Control", cache)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Security-Policy", CSP)
+            if pub:
+                for k, v in PUBLIC_HEADERS:
+                    self.send_header(k, v)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            if not head:
+                self.wfile.write(body)
 
         def log_message(self, *a):
             pass
@@ -1047,6 +1114,8 @@ def load_config(a):
         view_opts={**(c.get("view_opts") or {}), **pairs(a.view_opt, "--view-opt")},
         node_pid_file=a.node_pid_file or c.get("node_pid_file"),
         block_times=a.block_times or c.get("block_times"),
+        public=bool(a.public or c.get("public")),
+        public_rate=c.get("public_rate"), public_burst=c.get("public_burst"),
     )
     cfg["allowed_hosts"] = {host_of(h) for h in ["127.0.0.1", "localhost", "[::1]", cfg["bind"]] + list(c.get("allowed_hosts") or []) + a.allowed_host}
     nc = a.node_container or c.get("node_container")
@@ -1085,6 +1154,7 @@ def parser():
     ap.add_argument("--port", type=int, help="web port (default 8590)")
     ap.add_argument("--view", action="append", default=[], metavar="PATH", help="Python file adding pages to the web view")
     ap.add_argument("--view-opt", action="append", default=[], metavar="NAME=VALUE", help="option for the --view pages")
+    ap.add_argument("--public", action="store_true", help="public mode: Node, Proofs and EEZ only, read only, no machine or network details")
     ap.add_argument("--web", action="store_true", help="serve the web page instead of the terminal view")
     ap.add_argument("--once", action="store_true", help="print one JSON snapshot and exit")
     ap.add_argument("--every", type=float, default=2.0, help="refresh interval in seconds")
