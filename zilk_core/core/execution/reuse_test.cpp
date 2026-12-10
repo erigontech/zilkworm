@@ -3273,7 +3273,10 @@ TEST_CASE("Respec: a cancelled --map3-async fill adds nothing and still says it 
         silkworm::RespecRun run{*table, block, /*round3=*/true, /*late=*/false, /*map3_async=*/true};
         run.plan();
         const std::atomic<bool> cancel{cancelled};
-        run.map3_fill(&cancel);
+        run.map3_fill(&cancel);  // the fill is in (or cancelled) before the second round: nothing to wait for
+        const std::atomic<bool> work_cancel{false};
+        RespecWorker worker{block, silkworm::kMainnetConfig, backend, run.map(), {}};
+        run.work(worker, work_cancel);
         std::vector<std::pair<uint32_t, bool>> out;
         for (uint32_t tx = 0; tx < block.transactions.size(); ++tx) {
             if (table->state2(tx) != silkworm::ReuseTable::kR2Published) continue;
