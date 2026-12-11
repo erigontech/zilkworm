@@ -275,5 +275,45 @@ if(ZILK_BN254_MCL_ON)
   target_link_libraries(mcl PUBLIC Threads::Threads)
 endif()
 
+# ---- GMP 6.3.0 (host build, x86-64 Linux; ZILK_MODEXP_GMP) ----------------
+# LGPL-3.0-or-later OR GPL-2.0-or-later. Release tarball, sha256 pinned (signature checked against
+# Niels Möller's key 343C2FF0FBEE5EC2EDBEF399F3599FF828C67298 when pinned). Static, PIC, --enable-fat:
+# x86-64 asm picked at runtime per CPU (mulx/adx where present). evmone's expmod_execute_gmp serves MODEXP.
+if(ZILK_MODEXP_GMP_ON)
+  include(ExternalProject)
+  find_program(ZILK_M4 m4)
+  set(_gmp_deps "")
+  if(NOT ZILK_M4)
+    # GMP's build needs m4 (build tool only, not linked). GPL-3.0+, signed by Eric Blake (71C2CC22B1C4602927D2F3AAA7A16B4A2527436A).
+    ExternalProject_Add(zilk_m4
+      URL https://ftp.gnu.org/gnu/m4/m4-1.4.21.tar.xz
+      URL_HASH SHA256=f25c6ab51548a73a75558742fb031e0625d6485fe5f9155949d6486a2408ab66
+      DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+      PREFIX ${CMAKE_CURRENT_BINARY_DIR}/m4
+      CONFIGURE_COMMAND <SOURCE_DIR>/configure --quiet --prefix=<INSTALL_DIR> CC=${CMAKE_C_COMPILER}
+      BUILD_BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/m4/bin/m4)
+    set(ZILK_M4 ${CMAKE_CURRENT_BINARY_DIR}/m4/bin/m4)
+    set(_gmp_deps zilk_m4)
+  endif()
+  set(_gmp_prefix ${CMAKE_CURRENT_BINARY_DIR}/gmp)
+  ExternalProject_Add(zilk_gmp
+    URL https://gmplib.org/download/gmp/gmp-6.3.0.tar.xz https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz
+    URL_HASH SHA256=a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    PREFIX ${_gmp_prefix}
+    DEPENDS ${_gmp_deps}
+    # gnu17: 6.3.0's configure probes are not valid C23 (GCC 15's default).
+    CONFIGURE_COMMAND <SOURCE_DIR>/configure --quiet --prefix=<INSTALL_DIR> --enable-fat --disable-shared
+      --enable-static --with-pic "CC=${CMAKE_C_COMPILER} -std=gnu17" M4=${ZILK_M4}
+    BUILD_BYPRODUCTS ${_gmp_prefix}/lib/libgmp.a)
+  file(MAKE_DIRECTORY ${_gmp_prefix}/include)
+  add_library(gmp STATIC IMPORTED GLOBAL)
+  set_target_properties(gmp PROPERTIES IMPORTED_LOCATION ${_gmp_prefix}/lib/libgmp.a
+    INTERFACE_INCLUDE_DIRECTORIES ${_gmp_prefix}/include)
+  add_dependencies(gmp zilk_gmp)
+  target_sources(evmone PRIVATE evmone/test/state/precompiles_gmp.cpp)
+  target_link_libraries(evmone PRIVATE gmp)
+endif()
+
 # EEST MFBD fixtures root. Populated by `make eest-mfbd-build` or by CI's cache + bulk-convert step.
 set(EEST_MFBD_DIR "" CACHE PATH "EEST MFBD fixtures root")

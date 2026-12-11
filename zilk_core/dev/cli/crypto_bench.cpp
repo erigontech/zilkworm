@@ -22,6 +22,10 @@
 #include <zilk_core/core/crypto/ecdsa.h>
 #include <zilk_core/core/execution/precompile.hpp>
 #include <evmone/test/state/precompiles.hpp>
+#include <evmone/test/state/precompiles_internal.hpp>
+#ifdef ZILK_BLAKE2F_FAST
+#include <zilk_core/core/crypto/blake2f_simd.hpp>
+#endif
 #include <fstream>
 #include <map>
 #include <string>
@@ -246,6 +250,67 @@ void bench_modexp(size_t base_len, size_t exp_len, size_t mod_len) {
                 ns_per(t0, t1, n) / 1000.0);
 }
 
+// Host backends vs evmone's code, same inputs.
+#ifdef ZILK_BLAKE2F_FAST
+void bench_blake2f_kernel(const char* name, silkworm::blake2f_simd::Compress fn) {
+    uint64_t h[8], m[16], t[2] = {0, 0};
+    std::mt19937_64 rng{1};
+    for (auto& x : h) x = rng();
+    for (auto& x : m) x = rng();
+    uint64_t n = 0;
+    auto t0 = Clock::now();
+    while (n < iters) {
+        fn(12, h, m, t, false);
+        ++n;
+    }
+    auto t1 = Clock::now();
+    std::printf("blake2f r=12 %-12s : %8.1f ns/call (h0 %016llx)\n", name, ns_per(t0, t1, n),
+                static_cast<unsigned long long>(h[0]));
+}
+#endif
+
+void bench_blake2f_precompile() {
+    std::vector<uint8_t> in(213), out(64);
+    std::mt19937_64 rng{3};
+    for (auto& b : in) b = uint8_t(rng());
+    in[0] = in[1] = in[2] = 0;
+    in[3] = 12;
+    in[212] = 1;
+    uint64_t n = 0;
+    auto t0 = Clock::now();
+    while (n < iters) {
+        evmone::state::blake2bf_execute(in.data(), in.size(), out.data(), out.size());
+        in[100] ^= out[0];
+        ++n;
+    }
+    auto t1 = Clock::now();
+    std::printf("blake2f precompile r=12   : %8.1f ns/call\n", ns_per(t0, t1, n));
+}
+
+void bench_modexp_precompile(size_t base_len, size_t exp_len, size_t mod_len) {
+    std::mt19937_64 rng{4};
+    std::vector<uint8_t> in(96 + base_len + exp_len + mod_len);
+    in[31] = uint8_t(base_len), in[30] = uint8_t(base_len >> 8);
+    in[63] = uint8_t(exp_len), in[62] = uint8_t(exp_len >> 8);
+    in[95] = uint8_t(mod_len), in[94] = uint8_t(mod_len >> 8);
+    for (size_t i = 96; i < in.size(); ++i) in[i] = uint8_t(rng());
+    if (exp_len == 3) in[96 + base_len] = 1, in[97 + base_len] = 0, in[98 + base_len] = 1;  // 65537
+    in[96 + base_len + exp_len] |= 0x80;
+    in.back() |= 1;  // odd modulus (RSA, field primes)
+    std::vector<uint8_t> oa(mod_len), ob(mod_len);
+    using Exec = evmone::state::ExecutionResult (*)(const uint8_t*, size_t, uint8_t*, size_t) noexcept;
+    auto time = [&](Exec fn, std::vector<uint8_t>& out) {
+        const uint64_t it = std::max<uint64_t>(iters / (mod_len * exp_len / 64 + 50), 200);
+        auto t0 = Clock::now();
+        for (uint64_t n = 0; n < it; ++n) fn(in.data(), in.size(), out.data(), out.size());
+        return ns_per(t0, Clock::now(), it) / 1000.0;
+    };
+    const double ev = time(evmone::state::expmod_execute_evmone, oa);
+    const double cur = time(evmone::state::expmod_execute, ob);
+    std::printf("modexp %4zu/%4zu/%4zu evmone %9.2f us  host %9.2f us  x%.2f%s\n", base_len, exp_len, mod_len, ev,
+                cur, ev / cur, oa == ob ? "" : "  OUTPUT MISMATCH");
+}
+
 }  // namespace
 
 
@@ -337,6 +402,18 @@ int main(int argc, char* argv[]) {
     bench_blake2f();
     bench_modexp(32, 1, 32);   // common small modexp
     bench_modexp(32, 32, 32);  // heavy (zk-rollup-ish)
+    bench_blake2f_precompile();
+#ifdef ZILK_BLAKE2F_FAST
+    std::printf("blake2f host path: %s\n", silkworm::blake2f_simd::path());
+    bench_blake2f_kernel("evmone", evmone::crypto::blake2b_compress);
+    bench_blake2f_kernel("sse41", silkworm::blake2f_simd::compress_sse41);
+    if (silkworm::blake2f_simd::cpu_has_avx2()) bench_blake2f_kernel("avx2", silkworm::blake2f_simd::compress_avx2);
+#endif
+    // MODEXP precompile: evmone's code vs the routed one (GMP in host builds with ZILK_MODEXP_GMP).
+    for (size_t m : {32u, 64u, 256u, 512u}) {
+        bench_modexp_precompile(m, 3, m);   // RSA-style e=65537
+        bench_modexp_precompile(m, 32, m);  // 256-bit exponent
+    }
     // A differential FAIL is a broken primitive, not a slow one: exit nonzero
     // so a caller (bin/cryptobench.sh, a rig gate) can fail the run.
     return x4_ok ? 0 : 1;
