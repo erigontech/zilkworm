@@ -1139,6 +1139,10 @@ class ReuseTable {
         uint8_t s = kANone;
         return i < rA_.size() && rA_[i].compare_exchange_strong(s, kARunning, std::memory_order_acq_rel);
     }
+    //! Walker side: the pass has taken i (not just an earlier walker that published it).
+    bool ahead_passed(size_t i) const noexcept {
+        return i < rA_.size() && rA_[i].load(std::memory_order_acquire) == kAPassed;
+    }
     TxCapture& slot_ahead(size_t i) noexcept { return capsA_[i]; }
     //! Walker side, after claim_ahead: `made` publishes slot_ahead(i), else gives i back. False: the pass got there first.
     bool publish_ahead(size_t i, bool made) noexcept {

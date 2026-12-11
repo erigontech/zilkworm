@@ -354,10 +354,11 @@ class VersionMap {
     //! that; or, if `real`, what the serial pass itself did when it executed it, which is the state. A second capture's
     //! versions do not replace a real one's (a run that was overtaken and finishes later). Only on a map made `dynamic`;
     //! safe against concurrent readers.
-    void supersede(uint32_t tx, const TxCapture& cap, bool real = false) {
+    //! `unless_real`: not over what the serial pass said (a walker's capture, kept as real). False: nothing changed.
+    bool supersede(uint32_t tx, const TxCapture& cap, bool real = false, bool unless_real = false) {
         std::lock_guard lk{mu_};
-        if (!dynamic_ || tx >= refs_.size()) return;
-        if (!real && source_[tx] == Source::kReal) return;
+        if (!dynamic_ || tx >= refs_.size()) return false;
+        if ((!real || unless_real) && source_[tx] == Source::kReal) return false;
         std::vector<AcctHist*> dirty;
         // What was written before is gone...
         for (const KeyRef& r : refs_[tx]) {
@@ -376,6 +377,7 @@ class VersionMap {
         std::sort(dirty.begin(), dirty.end());
         dirty.erase(std::unique(dirty.begin(), dirty.end()), dirty.end());
         for (AcctHist* h : dirty) refold(*h);
+        return true;
     }
 
     //! The late sweep's step for one transaction (--respec-late-sweep): the first capture that the plan's sweep had
@@ -1444,8 +1446,8 @@ class RespecRun {
 
     //! --pass-ahead, the walker's thread while the serial pass races `from - 1`: from.. in order. A tx whose best
     //! capture holds on the map, or is over the job gas, is left (its capture put in the map if the late sweep has not);
-    //! else it runs on `worker` (over ahead_map()), and what it made takes its place in the map as real (until the pass
-    //! says what it did) and is published. Overtaken by the pass, it skips kAheadLead txs and goes on. Ends at the
+    //! else it runs on `worker` (over ahead_map()) and what it made is published; then, if the pass has not taken it,
+    //! it goes in the map as real, never over what the pass fed. Overtaken by the pass, it skips kAheadLead txs. Ends at the
     //! block's end or `cancel`. Only a help: the pass checks what it takes.
     void walk_ahead(RespecWorker& worker, uint32_t from, const std::atomic<bool>& cancel) noexcept {
         if (!worker.ok()) return;
@@ -1461,36 +1463,29 @@ class RespecRun {
                 continue;
             }
             if (!table_.claim_ahead(tx)) {
-                behind();
+                if (table_.ahead_passed(tx)) behind();  // else an earlier walker published it
                 continue;
             }
             const Transaction& txn = block_.transactions[tx];
             bool made = false;
+            const TxCapture* keep = nullptr;  // a kept capture the map lacks (the late sweep has not put it in)
             try {
                 flush_fed3();
                 const TxCapture* best = table_.best_capture(tx);
-                const auto take = [&](const TxCapture& cap) {
-                    if (round3_) {
-                        supersede3(tx, cap, true);
-                    } else {
-                        map_.supersede(tx, cap, true);
-                    }
-                };
                 const bool heavy = (best != nullptr ? best->gas_used : txn.gas_limit) > kMaxJobGas;
                 if (heavy || (best != nullptr && !ahead_conflict(tx, *best, txn))) {
                     (heavy ? pa.gas : pa.kept).fetch_add(1, std::memory_order_relaxed);
                     table_.note_ahead(tx, heavy ? ReuseTable::kPaGas : ReuseTable::kPaKept);
-                    // a capture the late sweep has not put in yet: its writes are what the txs after it read
-                    if (best != nullptr && !(round3_ ? map3_ : map_).added(tx)) take(*best);
+                    if (best != nullptr && !(round3_ ? map3_ : map_).added(tx)) keep = best;
                 } else {
                     TxCapture& cap = table_.slot_ahead(tx);
                     cap = TxCapture{};  // a run given back by an earlier walker may have left part of one
                     made = worker.run(tx, txn, cap);
-                    if (made) take(cap);
                     table_.note_ahead(tx, made ? ReuseTable::kPaRan : ReuseTable::kPaRefused);
                 }
             } catch (...) {
                 made = false;
+                keep = nullptr;
             }
             if (!table_.publish_ahead(tx, made)) {
                 if (made) {
@@ -1501,6 +1496,17 @@ class RespecRun {
                 continue;
             }
             if (made) pa.ran.fetch_add(1, std::memory_order_relaxed);
+            // into the map only once published (the pass had not taken tx); what the pass fed stays (unless_real)
+            if (const TxCapture* put = made ? &table_.slot_ahead(tx) : keep; put != nullptr) {
+                try {
+                    if (round3_) {
+                        supersede3(tx, *put, true, true);
+                    } else {
+                        map_.supersede(tx, *put, true, true);
+                    }
+                } catch (...) {
+                }
+            }
         }
     }
 
@@ -1704,11 +1710,10 @@ class RespecRun {
 
     //! Puts `cap` in the twice-updated map for `tx` -- its second capture, or what the serial pass did -- and wakes the
     //! candidates behind it that it can have made stale. `real`: what the serial pass did, which no capture replaces.
-    void supersede3(uint32_t tx, const TxCapture& cap, bool real) {
+    void supersede3(uint32_t tx, const TxCapture& cap, bool real, bool unless_real = false) {
         if (fed_defer_) flush_fed3();  // the deferred supersedes stand where they would without the flag
         await_map3_fill();             // --map3-async: a second capture takes its place after the first ones are in
-        map3_.supersede(tx, cap, real);
-        wake_stale(tx, cap);
+        if (map3_.supersede(tx, cap, real, unless_real) || !unless_real) wake_stale(tx, cap);
     }
 
     //! --fed-defer: `cap` (what the serial pass did) takes `tx`'s place in the twice-updated map, and the candidates

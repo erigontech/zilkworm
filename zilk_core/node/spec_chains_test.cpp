@@ -3517,7 +3517,8 @@ TEST_CASE("BlockPipeline: --pass-ahead: while the pass races a tx the walker run
     std::set<uint8_t> set_slots;
     size_t arms_seen[2] = {0, 0};
     uint32_t walks = 0, ran = 0, held = 0;
-    for (uint64_t blk = 0; blk < 10; ++blk) {
+    // 10 blocks, then more (up to 40) until a walker capture was held: how far the walker gets is timing
+    for (uint64_t blk = 0; blk < 40 && (blk < 10 || held == 0); ++blk) {
         // tx 0: a transfer nothing after it reads; then calls that read slots earlier calls of other senders set
         std::vector<silkworm::Transaction> txs{make_tx(senders[5], nonces[5]++, acct(9700 + blk))};
         std::vector<uint64_t> used{21'000};
@@ -3565,4 +3566,103 @@ TEST_CASE("BlockPipeline: --pass-ahead: while the pass races a tx the walker run
     CHECK(held > 0);
     CHECK(arms_seen[0] > 0);
     CHECK(arms_seen[1] > 0);
+}
+
+namespace {
+
+//! A counter: adds 1 to the slot its call data names (PUSH0 CALLDATALOAD DUP1 SLOAD PUSH1 1 ADD SWAP1 SSTORE STOP).
+const Bytes kCounterRuntime{0x5f, 0x35, 0x80, 0x54, 0x60, 0x01, 0x01, 0x90, 0x55, 0x00};
+silkworm::Transaction counter_create_tx(const evmc::address& from, uint64_t nonce) {
+    silkworm::Transaction tx = create_tx(from, nonce);
+    Bytes c{0x60, 0x0a, 0x60, 0x0a, 0x5f, 0x39, 0x60, 0x0a, 0x5f, 0xf3};
+    c += kCounterRuntime;
+    tx.set_data(std::move(c));
+    return tx;
+}
+//! A call: 21,140 + the code (2 + 3 + 3 + 2,100 + 3 + 3 + 3) + the store: 20,000 from 0, else 2,900.
+constexpr uint64_t kIncSetGas = 43'257;
+constexpr uint64_t kIncGas = 26'157;
+
+}  // namespace
+
+TEST_CASE("BlockPipeline: --pass-ahead: a walker capture the raced tx makes wrong fails the pass's check; the pass "
+          "executes the tx, feeds the map, and the block is the control's",
+          "[node][spec][pipeline][race][respec][srace][pa]") {
+    Rigs rigs;
+    rigs.add("plain", {.workers = 4, .reuse = 0, .read_probe = true});
+    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 100'000, .exec_start_cap_ms = 1,
+                  .respec = true, .respec_threads = 1, .respec_rounds = 3, .read_probe = true, .race_serial = true,
+                  .pass_ahead = true};
+    rigs.add("pa_r3", on);
+    on.respec_rounds = 2;
+    rigs.add("pa_r2", on);
+    std::vector<evmc::address> senders;
+    for (uint64_t i = 0; i < 6; ++i) senders.push_back(acct(1400 + i));
+    const evmc::address contract = silkworm::create_address(senders[0], 0);
+    rigs.universe = senders;
+    rigs.universe.push_back(contract);
+    rigs.fund(senders);
+    for (size_t k = 1; k < rigs.rigs.size(); ++k) {
+        rigs.rigs[k]->probe->slow_at.store(0);  // tx 0's worker holds: the pass races it
+        rigs.rigs[k]->probe->slow_us.store(30'000);
+        rigs.rigs[k]->hooks.pass_ahead_hold_us = 15'000;
+        // the respec rounds are slow: the walker, not they, runs the counter's txs on the map
+        rigs.rigs[k]->hooks.respec_probe_for_test = [](uint32_t) {
+            std::this_thread::sleep_for(std::chrono::microseconds(20'000));
+        };
+    }
+    std::vector<uint64_t> nonces(senders.size(), 0);
+    {
+        const auto parent = rigs.rigs[0]->header(rigs.number);
+        const auto creation = [&](const evmc::bytes32& root) {
+            return make_block_using(parent, {counter_create_tx(senders[0], nonces[0])}, {kCreateGas}, root);
+        };
+        const auto probe = rigs.rigs[0]->run(creation(evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        for (auto& r : rigs.rigs) REQUIRE(r->run(creation(probe.state_root)).status == Status::kValid);
+        ++nonces[0];
+        ++rigs.number;
+    }
+    std::map<uint8_t, uint64_t> count;
+    uint32_t failed = 0, held = 0, ran = 0;
+    // 4 blocks, then more (up to 30) until a walker capture failed: whether the walker runs first is timing
+    for (uint64_t blk = 0; blk < 30 && (blk < 4 || failed == 0); ++blk) {
+        std::vector<silkworm::Transaction> txs;
+        std::vector<uint64_t> used;
+        const auto inc = [&](size_t s, uint8_t slot) {
+            txs.push_back(call_tx(senders[s], nonces[s]++, contract, slot));
+            used.push_back(count[slot]++ == 0 ? kIncSetGas : kIncGas);
+        };
+        // tx 0 (raced) and 1..3 count slot 1: the map lacks tx 0, so the walker's runs of 2 and 3 are one short
+        for (size_t s = 0; s < 4; ++s) inc(s, 1);
+        // a fresh slot counted twice: the walker's run of the second is right
+        const auto fresh = static_cast<uint8_t>(10 + blk);
+        inc(4, fresh);
+        inc(5, fresh);
+        const auto parent = rigs.rigs[0]->header(rigs.number);
+        const auto probe = rigs.rigs[0]->run(make_block_using(parent, txs, used, evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        const auto block = make_block_using(parent, txs, used, probe.state_root);
+        std::vector<BlockPipeline::Outcome> outs;
+        for (size_t k = 0; k < rigs.rigs.size(); ++k) {
+            outs.push_back(rigs.rigs[k]->run(block));
+            INFO("rig " << k << ", block " << rigs.number + 1);
+            REQUIRE(outs.back().status == Status::kValid);
+            CHECK(outs[k].state_root == outs[0].state_root);
+            CHECK(rigs.rigs[k]->witness(rigs.number + 1) == rigs.rigs[0]->witness(rigs.number + 1));
+            CHECK(rigs.rigs[k]->state(rigs.universe) == rigs.rigs[0]->state(rigs.universe));
+            CHECK_FALSE(outs[k].reuse_fallback);
+        }
+        for (size_t k : {size_t{1}, size_t{2}}) {
+            REQUIRE(outs[k].pa.has_value());
+            const auto& a = *outs[k].pa;
+            CHECK(a.held + a.failed <= a.ran);
+            failed += a.failed;
+            held += a.held;
+            ran += a.ran;
+        }
+        ++rigs.number;
+    }
+    INFO("ran " << ran << ", held " << held << ", failed " << failed);
+    CHECK(failed > 0);
 }

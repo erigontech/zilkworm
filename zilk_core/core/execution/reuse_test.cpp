@@ -4959,7 +4959,7 @@ TEST_CASE("Reuse: --pass-ahead: an ahead capture made during the race goes first
     f.same_as_plain(r, touched);
 }
 
-TEST_CASE("Reuse: --pass-ahead: an ahead capture that fails its check leaves the usual path",
+TEST_CASE("Reuse: --pass-ahead: an ahead capture that fails its check: the pass executes the tx itself",
           "[execution][reuse][race][srace][pa]") {
     RaceFixture f;
     const auto t = f.table(/*fill0=*/false);
@@ -4982,8 +4982,8 @@ TEST_CASE("Reuse: --pass-ahead: an ahead capture that fails its check leaves the
     const Run r = run_block(f.backend, f.block, *f.rules, t.get(), &touched);
     CHECK(t->ahead.held == 0);
     CHECK(t->ahead.failed == 1);
-    CHECK(t->stats.ready == 1);    // the first capture was asked next
-    CHECK(t->stats.applied == 1);  // ...and applied
+    CHECK(t->stats.ready == 0);    // no capture asked: it would be checked on the same map the walker ran on
+    CHECK(t->stats.applied == 0);
     f.same_as_plain(r, touched);
 }
 
