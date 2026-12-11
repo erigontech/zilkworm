@@ -7,6 +7,7 @@
 // blake2f, modexp.
 //
 //   crypto_bench [iters]
+//   crypto_bench --pcalls <file> [reps]   file lines: <precompile addr dec> <input hex> <output hex>
 //
 // Prints ns/call for each primitive and a per-block estimate from a mainnet
 // count table (~300 txs, ~30 Mgas).
@@ -20,6 +21,10 @@
 #include <zilk_core/core/common/util.hpp>
 #include <zilk_core/core/crypto/ecdsa.h>
 #include <zilk_core/core/execution/precompile.hpp>
+#include <evmone/test/state/precompiles.hpp>
+#include <fstream>
+#include <map>
+#include <string>
 
 #include <algorithm>
 #include <array>
@@ -243,7 +248,69 @@ void bench_modexp(size_t base_len, size_t exp_len, size_t mod_len) {
 
 }  // namespace
 
+
+// Replays recorded precompile calls (one tx's trace) through evmone::state::call_precompile, the
+// node's dispatch; output must equal the recorded one. Prints per-address ms per tx pass.
+int bench_pcalls(const char* path, unsigned reps) {
+    struct Call { uint8_t addr; std::vector<uint8_t> in, out; };
+    const auto unhex = [](const std::string& h) {
+        std::vector<uint8_t> v(h.size() / 2);
+        for (size_t i = 0; i < v.size(); ++i) v[i] = uint8_t(std::stoul(h.substr(2 * i, 2), nullptr, 16));
+        return v;
+    };
+    std::vector<Call> calls;
+    std::ifstream f{path};
+    unsigned a;
+    std::string in, out;
+    while (f >> a >> in) {
+        std::getline(f, out);
+        out.erase(0, out.find_first_not_of(' '));
+        calls.push_back({uint8_t(a), unhex(in), unhex(out)});
+    }
+    std::map<uint8_t, std::vector<double>> ns;  // per address: ns per pass
+    std::map<uint8_t, unsigned> n;
+    unsigned bad = 0;
+    for (unsigned r = 0; r < reps; ++r) {
+        std::map<uint8_t, double> pass;
+        for (const auto& c : calls) {
+            evmc_message m{};
+            m.kind = EVMC_CALL;
+            m.gas = 30'000'000;
+            m.code_address.bytes[19] = c.addr;
+            m.recipient = m.code_address;
+            m.input_data = c.in.data();
+            m.input_size = c.in.size();
+            const auto t0 = Clock::now();
+            const auto res = evmone::state::call_precompile(EVMC_OSAKA, m);
+            const auto t1 = Clock::now();
+            pass[c.addr] += double(duration_cast<nanoseconds>(t1 - t0).count());
+            if (r == 0) {
+                ++n[c.addr];
+                if (res.status_code != EVMC_SUCCESS || res.output_size != c.out.size() ||
+                    !std::equal(c.out.begin(), c.out.end(), res.output_data))
+                    ++bad;
+            }
+        }
+        for (const auto& [k, v] : pass) ns[k].push_back(v);
+    }
+    double tot = 0;
+    for (auto& [k, v] : ns) {
+        const double first = v.front();
+        std::sort(v.begin(), v.end());
+        const double med = v[v.size() / 2];
+        tot += med;
+        std::printf("pcall 0x%02x n=%4u  median %8.3f ms/tx  min %8.3f  first %8.3f  %8.2f us/call\n", k,
+                    n[k], med / 1e6, v.front() / 1e6, first / 1e6,
+                    med / 1e3 / n[k]);
+    }
+    std::printf("pcall total median %.3f ms/tx over %zu calls, %u reps, output mismatches %u\n", tot / 1e6,
+                calls.size(), reps, bad);
+    return bad == 0 && !calls.empty() ? 0 : 1;
+}
+
 int main(int argc, char* argv[]) {
+    if (argc > 2 && std::string(argv[1]) == "--pcalls")
+        return bench_pcalls(argv[2], argc > 3 ? unsigned(std::strtoul(argv[3], nullptr, 10)) : 21u);
     if (argc > 1) iters = std::strtoull(argv[1], nullptr, 10);
 
 #ifdef __x86_64__
