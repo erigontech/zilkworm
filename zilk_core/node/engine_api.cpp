@@ -784,7 +784,8 @@ std::string race_tx_json(const BlockPipeline::Outcome& out) {
         if (k != 0) j += ',';
         const auto& t = out.reexec_tx[k];
         j += "{\"i\":" + std::to_string(t.i) + ",\"c\":" + std::to_string(t.cls) + ",\"gu\":" + std::to_string(t.gas) +
-             ",\"a\":" + std::to_string(t.arr_us) + (t.nq != 0 ? ",\"q\":" + std::to_string(t.nq) : std::string{}) + "}";
+             ",\"a\":" + std::to_string(t.arr_us) + (t.nq != 0 ? ",\"q\":" + std::to_string(t.nq) : std::string{}) +
+             (t.pa != 0 ? ",\"pa\":" + std::to_string(t.pa) : std::string{}) + "}";
     }
     j += ']';
     // --log-detail race / no-capture meter: one object per transaction the serial pass ran with no capture (c 0)

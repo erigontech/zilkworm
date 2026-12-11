@@ -668,6 +668,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         if (TxCapture* ahead = reuse_ != nullptr && reuse_->ahead_on() ? reuse_->take_ahead(tx_index) : nullptr) {
             pa_done = use_capture(*ahead, txn, *receipt_it, tx_index, lap, nullptr, SerialStats::kIds, "pass-ahead");
             ++(pa_done ? reuse_->ahead.held : reuse_->ahead.failed);
+            if (!pa_done) reuse_->note_ahead(tx_index, ReuseTable::kPaFailed);
             if (trace && pa_done) {
                 trace->row.path = "pa";
                 trace->row.held = ahead;
@@ -904,7 +905,8 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                                                 : 0;
                     reuse_->stats.rx_tx.push_back({static_cast<uint32_t>(tx_index), c,
                                                      cumulative_gas_used_ - rx_gas0,
-                                                     static_cast<uint32_t>(std::min<uint64_t>(arr_us, UINT32_MAX)), nq});
+                                                     static_cast<uint32_t>(std::min<uint64_t>(arr_us, UINT32_MAX)), nq,
+                                                     reuse_->ahead_verdict(tx_index)});
                 }
             }
             lap.mark(spec != nullptr ? SerialStats::kReexec : SerialStats::kNocap);

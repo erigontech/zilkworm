@@ -1467,6 +1467,7 @@ class RespecRun {
                 const bool heavy = (best != nullptr ? best->gas_used : txn.gas_limit) > kMaxJobGas;
                 if (heavy || (best != nullptr && !ahead_conflict(tx, *best, txn))) {
                     (heavy ? pa.gas : pa.kept).fetch_add(1, std::memory_order_relaxed);
+                    table_.note_ahead(tx, heavy ? ReuseTable::kPaGas : ReuseTable::kPaKept);
                     // a capture the late sweep has not put in yet: its writes are what the txs after it read
                     if (best != nullptr && !(round3_ ? map3_ : map_).added(tx)) take(*best);
                 } else {
@@ -1474,12 +1475,16 @@ class RespecRun {
                     cap = TxCapture{};  // a run given back by an earlier walker may have left part of one
                     made = worker.run(tx, txn, cap);
                     if (made) take(cap);
+                    table_.note_ahead(tx, made ? ReuseTable::kPaRan : ReuseTable::kPaRefused);
                 }
             } catch (...) {
                 made = false;
             }
             if (!table_.publish_ahead(tx, made)) {
-                if (made) pa.late.fetch_add(1, std::memory_order_relaxed);
+                if (made) {
+                    pa.late.fetch_add(1, std::memory_order_relaxed);
+                    table_.note_ahead(tx, ReuseTable::kPaLate);
+                }
                 return;
             }
             if (made) pa.ran.fetch_add(1, std::memory_order_relaxed);

@@ -511,6 +511,7 @@ class ReuseTable {
             uint64_t gas{0};        //!< gas it used
             uint32_t arr_us{0};     //!< the loop's arrival, us after the barrier release
             uint32_t nq{0};         //!< kRxNotQueued only: 1 never / 2 skipped / 3 late; else 0
+            uint8_t pa{0};          //!< --pass-ahead armed: the walker's verdict (ReuseTable::kPa*), 0 not reached
         };
         std::vector<RxTx> rx_tx;
         //! --log-detail race / no-capture meter (B2), one row per transaction: i index, cls 0 a run with no
@@ -1122,6 +1123,15 @@ class ReuseTable {
     void enable_ahead() {
         capsA_ = std::vector<TxCapture>(caps_.size());
         rA_ = std::vector<std::atomic<uint8_t>>(caps_.size());
+        vA_ = std::vector<std::atomic<uint8_t>>(caps_.size());
+    }
+    //! --log-detail: what the walker did with a tx (the re-exec rows' `pa`).
+    enum : uint8_t { kPaKept = 1, kPaGas = 2, kPaRan = 3, kPaFailed = 4, kPaRefused = 5, kPaLate = 6 };
+    void note_ahead(size_t i, uint8_t v) noexcept {
+        if (i < vA_.size()) vA_[i].store(v, std::memory_order_relaxed);
+    }
+    uint8_t ahead_verdict(size_t i) const noexcept {
+        return i < vA_.size() ? vA_[i].load(std::memory_order_relaxed) : uint8_t{0};
     }
     bool ahead_on() const noexcept { return !rA_.empty(); }
     //! Walker side: takes transaction i. False: the pass is at or past it.
@@ -1317,6 +1327,7 @@ class ReuseTable {
     static constexpr uint8_t kANone = 0, kARunning = 1, kAPublished = 2, kAPassed = 3;
     std::vector<TxCapture> capsA_;           //!< --pass-ahead; empty unless enable_ahead() was called
     std::vector<std::atomic<uint8_t>> rA_;   //!< ... their states
+    std::vector<std::atomic<uint8_t>> vA_;   //!< ... the walker's verdicts (kPa*)
     std::atomic<size_t> serial_at_{0};
     Mode mode_;
 };
