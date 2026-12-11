@@ -107,6 +107,16 @@ else()
   set(ZILK_BN254_MCL_ON OFF)
 endif()
 
+# Host build: secp256k1 recovery (senders, ECRECOVER, EIP-7702) on bitcoin-core/libsecp256k1
+# (third_party/secp256k1); OFF and guest builds use evmone's evmmax. Host builds link libsecp256k1
+# either way (the tests sign with it).
+option(ZILK_SECP256K1_LIBSECP "Host build: secp256k1 recovery on bitcoin-core/libsecp256k1" ON)
+option(ZILK_SECP256K1_ASM "libsecp256k1: x86_64 field assembly (x86-64 only)" ON)
+set(ZILK_SECP256K1_ECMULT_WINDOW 15 CACHE STRING "libsecp256k1 G table window w, 2..24 (2^(w+5) bytes)")
+if(ZILK_HOST_EXEC AND ZILK_SECP256K1_LIBSECP)
+  add_compile_definitions(ZILK_SECP256K1_LIBSECP)
+endif()
+
 get_filename_component(SILKWORM_MAIN_DIR . ABSOLUTE)
 set(SILKWORM_MAIN_SRC_DIR "${SILKWORM_MAIN_DIR}/zilk_core")
 
@@ -368,7 +378,7 @@ if(BUILD_TESTING)
       zilk_core/node/print_test.cpp
       # Not a node test, but ReuseTable and the host backend port exist only in this configuration.
       zilk_core/core/execution/reuse_test.cpp
-      # libsecp256k1 against evmmax: the host build's recovery backend exists only here.
+      # libsecp256k1 against evmmax: both backends exist only in the host build.
       zilk_core/core/crypto/ecdsa_test.cpp
       zilk_core/core/execution/shared_code_cache_test.cpp)
     # warm_tool_test runs the CLI itself; bake its path (cli/ exists only on some arches).
@@ -386,6 +396,10 @@ if(BUILD_TESTING)
   if(ZILK_HOST_EXEC)
     # secp256k1: ecdsa_test signs with it to make its inputs.
     list(APPEND ZILK_TEST_LIBS zilk_node secp256k1)
+    if(TARGET z6m_node)
+      target_compile_definitions(zilkworm.tests PRIVATE Z6M_NODE_BIN="$<TARGET_FILE:z6m_node>")
+      add_dependencies(zilkworm.tests z6m_node)
+    endif()
   endif()
   if(ZILK_BN254_MCL_ON)
     # mcl against evmone: the host build's BN254 backend exists only here.

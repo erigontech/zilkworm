@@ -59,6 +59,9 @@ extern char** environ;
 #ifdef ZILK_BN254_MCL
 #include <zilk_core/core/crypto/bn254_mcl.hpp>
 #endif
+#ifdef ZILK_SECP256K1_LIBSECP
+#include <zilk_core/core/crypto/ecdsa_backends.hpp>
+#endif
 
 #include "version_gen.h"
 
@@ -2623,6 +2626,13 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         return 1;
     }
     std::fprintf(stderr, "z6m_node: BN254 ecMul/ecPairing on herumi/mcl (%s)\n", silkworm::bn254_mcl::fp_path());
+#endif
+#ifdef ZILK_SECP256K1_LIBSECP
+    if (!silkworm::crypto::libsecp256k1_known_answers()) {
+        std::fprintf(stderr, "z6m_node: the secp256k1 backend (libsecp256k1) failed its known answers; refusing to start\n");
+        return 1;
+    }
+    std::fprintf(stderr, "z6m_node: secp256k1 recovery on libsecp256k1\n");
 #endif
     auto db = HostDb::open(db_path, dbo);
     if (!db) {

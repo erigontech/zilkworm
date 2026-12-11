@@ -219,45 +219,42 @@ if(ZILK_HOST_EXEC)
   endif()
 endif()
 
-# ---- libsecp256k1 (host-execution node only) ------------------------------
-# bitcoin-core/secp256k1 with the recovery module. The host build recovers
-# transaction senders and serves ECRECOVER with it (zilk_core/core/crypto/
-# ecdsa.cpp): ~10x faster than evmone's evmmax recovery, which the guest builds
-# keep (they have SP1 syscalls for it and must not acquire this dependency).
-# Built here, before compiler_warnings.cmake, so the C sources keep their own
-# warning set. Only the static library is built; no tests, benchmarks, install
-# or modules the node does not call.
+# ---- bitcoin-core/libsecp256k1 (host build) -----------------------------------
+# MIT, submodule pinned to v0.8.0. Our own static target over its 3 library sources (as upstream's
+# src/CMakeLists.txt builds them): recovery module, x86_64 field asm, -O2 as upstream. The G table
+# for window w is 2^(w+5) bytes; upstream ships it for w <= 15, larger ones are generated here by
+# its precompute_ecmult tool (no network). Signing tables (86 KB) serve only the tests' signer.
 if(ZILK_HOST_EXEC)
-  include(FetchContent)
-  FetchContent_Declare(
-    secp256k1
-    URL https://github.com/bitcoin-core/secp256k1/archive/refs/tags/v0.8.0.tar.gz
-    URL_HASH SHA256=eb52b0e9239dff7dc26be5f9623567141b8720ec47da29eb3c1e0a660d17c8bb
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-    EXCLUDE_FROM_ALL
-    SYSTEM
-  )
-  block()
-    set(BUILD_SHARED_LIBS OFF)
-    set(SECP256K1_INSTALL OFF)
-    set(SECP256K1_ENABLE_MODULE_RECOVERY ON)
-    set(SECP256K1_ENABLE_MODULE_ECDH OFF)
-    set(SECP256K1_ENABLE_MODULE_EXTRAKEYS OFF)
-    set(SECP256K1_ENABLE_MODULE_SCHNORRSIG OFF)
-    set(SECP256K1_ENABLE_MODULE_MUSIG OFF)
-    set(SECP256K1_ENABLE_MODULE_ELLSWIFT OFF)
-    set(SECP256K1_ENABLE_MODULE_SILENTPAYMENTS OFF)
-    set(SECP256K1_BUILD_BENCHMARK OFF)
-    set(SECP256K1_BUILD_TESTS OFF)
-    set(SECP256K1_BUILD_EXHAUSTIVE_TESTS OFF)
-    set(SECP256K1_BUILD_CTIME_TESTS OFF)
-    set(SECP256K1_BUILD_EXAMPLES OFF)
-    # Its configure summary prints at NOTICE level.
-    if(NOT CMAKE_MESSAGE_LOG_LEVEL)
-      set(CMAKE_MESSAGE_LOG_LEVEL WARNING)
-    endif()
-    FetchContent_MakeAvailable(secp256k1)
-  endblock()
+  set(SECP_DIR ${CMAKE_CURRENT_SOURCE_DIR}/secp256k1)
+  set(SECP_W ${ZILK_SECP256K1_ECMULT_WINDOW})
+  if(NOT SECP_W MATCHES "^([2-9]|1[0-9]|2[0-4])$")
+    message(FATAL_ERROR "ZILK_SECP256K1_ECMULT_WINDOW=${SECP_W}: want 2..24")
+  endif()
+  set(SECP_DEFS ECMULT_WINDOW_SIZE=${SECP_W} COMB_BLOCKS=43 COMB_TEETH=6 ENABLE_MODULE_RECOVERY=1
+                SECP256K1_NO_API_VISIBILITY_ATTRIBUTES)
+  if(ZILK_SECP256K1_ASM AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    list(APPEND SECP_DEFS USE_ASM_X86_64=1)
+  endif()
+  set(SECP_TABLE ${SECP_DIR}/src/precomputed_ecmult.c)
+  if(SECP_W GREATER 15)
+    add_executable(secp256k1_precompute_ecmult ${SECP_DIR}/src/precompute_ecmult.c)
+    target_compile_definitions(secp256k1_precompute_ecmult PRIVATE ${SECP_DEFS})
+    target_compile_options(secp256k1_precompute_ecmult PRIVATE -w)
+    set(SECP_GEN ${CMAKE_CURRENT_BINARY_DIR}/secp256k1-w${SECP_W})
+    file(MAKE_DIRECTORY ${SECP_GEN}/src)
+    # The tool writes src/precomputed_ecmult.c under its working directory.
+    add_custom_command(OUTPUT ${SECP_GEN}/src/precomputed_ecmult.c
+                       COMMAND secp256k1_precompute_ecmult
+                       WORKING_DIRECTORY ${SECP_GEN}
+                       DEPENDS secp256k1_precompute_ecmult VERBATIM)
+    set(SECP_TABLE ${SECP_GEN}/src/precomputed_ecmult.c)
+  endif()
+  add_library(secp256k1 STATIC ${SECP_DIR}/src/secp256k1.c ${SECP_TABLE} ${SECP_DIR}/src/precomputed_ecmult_gen.c)
+  target_compile_definitions(secp256k1 PRIVATE ${SECP_DEFS})
+  target_include_directories(secp256k1 PRIVATE ${SECP_DIR}/src)
+  target_include_directories(secp256k1 SYSTEM PUBLIC ${SECP_DIR}/include)
+  target_compile_options(secp256k1 PRIVATE -O2 -w)
+  set_target_properties(secp256k1 PROPERTIES POSITION_INDEPENDENT_CODE ON)
 endif()
 
 # ---- herumi/mcl (host build, x86-64 Linux; ZILK_BN254_MCL) -----------------

@@ -125,9 +125,15 @@ with B5. Reaching 20 also needs the serial pass overlapped with speculation.
 
 ## Crypto on host builds
 
-libsecp256k1 v0.8.0 (FetchContent, pinned by SHA-256, recovery module only,
-host builds only) now serves sender recovery, ECRECOVER and EIP-7702 authority recovery through
-`silkworm_recover_address` (3ef66648; evmone 0109d3d8 via 01cd1c04). Guest builds keep evmmax.
+libsecp256k1 v0.8.0 (submodule `third_party/secp256k1`, MIT; recovery module, G window 15,
+x86_64 scalar asm; host builds only) serves sender recovery, ECRECOVER and EIP-7702 authority recovery
+through `silkworm_recover_address` (3ef66648; evmone 0109d3d8 via 01cd1c04). `ZILK_SECP256K1_LIBSECP=OFF`
+and guest builds use evmmax. z6m_node checks known answers at start and refuses to start on a miss.
+
+| us/recovery, nuc-t P-core, 2048 distinct sigs | libsecp w12 | w15 | w18 | w15 no asm | evmmax |
+|---|---|---|---|---|---|
+| `crypto_bench --ecrecover` (2df3166d) | 23.5 | 22.9 | 22.6 | 23.1 | 118 |
+
 `ecdsa_test.cpp` runs both backends on the same inputs and requires identical
 results:
 - 2,000 valid signatures;
@@ -136,6 +142,8 @@ results:
 - points off the curve and recovered keys at infinity;
 - recovery ids 0–3, 27 and 255;
 - ECRECOVER output byte for byte, for input lengths 0–160.
+- `[secp256k1][fuzz]`: sender path (both backends + dispatch) and ECRECOVER (`ecrec_run` vs evmone's
+  own parse + evmmax), 8 edge classes mixed; 1M each, 0 mismatches (`Z6M_SECP256K1_FUZZ_N=1000000`).
 
 One recovery on one laptop thread: **evmmax 167 us, libsecp256k1 24.6 us (6.8×)**.
 For a 260-tx block that is ~43 ms of CPU down to ~6.4 ms.

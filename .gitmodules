@@ -8,3 +8,6 @@
 [submodule "third_party/mcl"]
 	path = third_party/mcl
 	url = https://github.com/herumi/mcl.git
+[submodule "third_party/secp256k1"]
+	path = third_party/secp256k1
+	url = https://github.com/bitcoin-core/secp256k1.git
