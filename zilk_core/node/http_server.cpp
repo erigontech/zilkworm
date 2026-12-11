@@ -340,13 +340,36 @@ void HttpServer::serve(int fd) {
             return;
         }
 
+        // ---- auth ----
+        // Headers only: the JWT arrives before the body, so an unauthenticated request
+        // never wakes a pool and never gets a body byte read.
+        if (jwt_key_.has_value()) {
+            std::string_view tok{h.authorization};
+            const bool has_bearer = tok.starts_with("Bearer ") || tok.starts_with("bearer ");
+            bool ok = false;
+            if (has_bearer) {
+                tok.remove_prefix(7);
+                while (!tok.empty() && tok.front() == ' ') tok.remove_prefix(1);
+                ok = jwt_verify(tok, *jwt_key_, now_unix()).has_value();
+            }
+            if (!ok) {
+                auth_failures_.fetch_add(1);
+                // No detail in the body: which check failed is information an
+                // attacker can use and an operator can get from the log.
+                write_all(fd, response(401, "Unauthorized", R"({"error":"unauthorized"})"));
+                return;
+            }
+        }
+        stamps.jwt_done = ClStamps::clock::now();
+
         const size_t want = static_cast<size_t>(*h.content_length);
         buf.reserve(want);
         // --prewake: the first body bytes that name a newPayload, before the body is
-        // read. One wake per request; the header recv often carries the method already.
-        // Only the body's head is searched, each byte once (a 16-byte overlap so a
-        // needle split across two recvs is still found); an escaped method name
-        // (not the CL's) is simply not matched, and params before the method do not prewake.
+        // read and only after the request is authenticated. One wake per request; the
+        // header recv often carries the method already. Only the body's head is searched,
+        // each byte once (a 16-byte overlap so a needle split across two recvs is still
+        // found); an escaped method name (not the CL's) is simply not matched, and params
+        // before the method do not prewake.
         constexpr std::string_view kWakeMethod{"engine_newPayloadV"};
         const bool prewake_on = static_cast<bool>(cfg_.on_new_payload_start);
         bool woke = false;
@@ -375,27 +398,6 @@ void HttpServer::serve(int fd) {
         stamps.body_done = ClStamps::clock::now();
         const size_t extra = buf.size() - want;  // a pipelined next request: normally none
         const std::string_view body{buf.data(), want};
-
-        // ---- auth ----
-        stamps.jwt_done = stamps.body_done;
-        if (jwt_key_.has_value()) {
-            std::string_view tok{h.authorization};
-            const bool has_bearer = tok.starts_with("Bearer ") || tok.starts_with("bearer ");
-            bool ok = false;
-            if (has_bearer) {
-                tok.remove_prefix(7);
-                while (!tok.empty() && tok.front() == ' ') tok.remove_prefix(1);
-                ok = jwt_verify(tok, *jwt_key_, now_unix()).has_value();
-            }
-            if (!ok) {
-                auth_failures_.fetch_add(1);
-                // No detail in the body: which check failed is information an
-                // attacker can use and an operator can get from the log.
-                write_all(fd, response(401, "Unauthorized", R"({"error":"unauthorized"})"));
-                return;
-            }
-            stamps.jwt_done = ClStamps::clock::now();
-        }
 
         requests_.fetch_add(1);
         std::string out;

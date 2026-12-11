@@ -227,3 +227,51 @@ TEST_CASE("certain keys: an aborted block publishes again on its retry", "[prefe
     CHECK(s.n == 1);  // the retry's key was read (a finished block would have dropped the publish)
     CHECK(pool.published() == 2);
 }
+
+// finish() moves the pool's generation, so an idle reader after any block must key its prewake spin
+// off the wake, not off the generation at the last publish, or every wake past block 1 only re-parks it.
+TEST_CASE("certain readers: a wake after a finished block spins", "[prefetch][certain]") {
+    TempDb tmp{"certain_prewake"};
+    HostDb::Options o{};
+    o.map_size = 64ull << 20;
+    auto d = HostDb::open(tmp.path, o);
+    REQUIRE(d.has_value());
+    HostDb& db = **d;
+    const auto a1 = addr(61), a2 = addr(62);
+
+    FlatCache flat{4u << 20};
+    {
+        auto rt = db.begin_read();
+        REQUIRE(rt.has_value());
+        const Meta m = db.get_meta(*rt);
+        flat.bind(m.head, m.head_hash);
+        rt->abort();
+    }
+
+    Prewake pw{Prewake::Mode::kOn, /*engine_cpu=*/ -1};  // no engine-core thread
+    CertainPrefetch pool{db, flat, 1, &pw};
+    pool.publish(1, {{WarmKey::account(a1), false}});
+    for (int i = 0; i < 2000 && pool.stats().n < 1; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    REQUIRE(pool.finish(1).n == 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds{2});  // the reader is back in its wait
+
+    const uint64_t slices0 = pool.spin_slices();
+    // A wake that lands while the reader is still leaving block 1 is absorbed by design: retry.
+    for (int attempt = 0; attempt < 5 && pool.spin_slices() == slices0; ++attempt) {
+        pw.request_start();
+        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds{200};
+        while (pool.spin_slices() == slices0 && std::chrono::steady_clock::now() < end) {
+            std::this_thread::sleep_for(std::chrono::microseconds{20});
+        }
+    }
+    REQUIRE(pool.spin_slices() > slices0);
+    CHECK(pool.published() == 1);  // the spin read no block: only the wake was there
+
+    pool.publish(2, {{WarmKey::account(a2), false}});
+    for (int i = 0; i < 2000 && pool.stats().n < 1; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    CHECK(pool.finish(2).n == 1);  // and the next block still goes through
+}

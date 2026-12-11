@@ -244,6 +244,24 @@ TEST_CASE("HttpServer wakes once, before the handler, at a newPayload request's 
     CHECK(seen.woken == 7);
 }
 
+TEST_CASE("HttpServer wakes no pool for an unauthenticated newPayload request", "[node][http][prewake][jwt]") {
+    std::atomic<int> wakes{0};
+    const auto key = make_secret();
+    ServerConfig cfg{};
+    cfg.port = 0;
+    cfg.workers = 1;
+    cfg.jwt_secret = key;
+    cfg.on_new_payload_start = [&wakes] { ++wakes; };
+    HttpServer s{cfg, [](std::string_view) { return std::string{"{}"}; }};
+    REQUIRE(s.start().has_value());
+    const std::string body{R"({"jsonrpc":"2.0","id":1,"method":"engine_newPayloadV4","params":[]})"};
+    CHECK(status_of(raw_exchange(s.port(), post(body))) == 401);
+    CHECK(wakes.load() == 0);  // the headers say who is calling: no body, no wake
+    CHECK(status_of(raw_exchange(s.port(), post(body, bearer(ByteView{key.data(), key.size()})))) == 200);
+    CHECK(wakes.load() == 1);
+    s.stop();
+}
+
 TEST_CASE("HttpServer survives a handler that throws", "[node][http]") {
     ServerConfig cfg{};
     cfg.port = 0;
@@ -309,8 +327,9 @@ TEST_CASE("HttpServer stamps the request's legs and hands the reply leg to the n
         const std::lock_guard lk{mu};
         if (seen.calls++ == 0) {
             seen.stamped = st.first_byte != ClStamps::clock::time_point{};
-            seen.ordered = st.first_byte <= st.body_done && st.body_done <= st.jwt_done;
-            seen.jwt_seen = st.jwt_done > st.body_done;
+            // The JWT is checked from the headers: its stamp precedes the body's read.
+            seen.ordered = st.first_byte <= st.jwt_done && st.jwt_done <= st.body_done;
+            seen.jwt_seen = st.jwt_done > st.first_byte;
             st.block = 7;  // this reply is block 7's
         } else {
             seen.reply_block = st.prev_reply_block;

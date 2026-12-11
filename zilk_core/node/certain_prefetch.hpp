@@ -245,6 +245,9 @@ class CertainPrefetch {
         return published_;
     }
 
+    //! Spin slices actually run (a test: note_spin counts the entries, this the busy ones).
+    uint64_t spin_slices() const noexcept { return spin_slices_.load(std::memory_order_relaxed); }
+
     //! Test only: runs after a chunk's reader is taken and before its read transaction opens -- the
     //! window a head move must not slip through.
     std::function<void()> on_chunk_for_test;
@@ -305,13 +308,19 @@ class CertainPrefetch {
                 if (!(active_ != nullptr && gen_ != seen)) {  // nudged and no block: spin
                     prewake_seen = prewake_->epoch();
                     prewake_->note_spin();
+                    // finish()/abort() bumped gen_ behind the last block: the spin ends on the wake's
+                    // next epoch or the next publish, never on those bumps.
+                    seen = gen_.load(std::memory_order_relaxed);
                     lk.unlock();  // never spin under the pool's lock
                     // Poll in slices: a block published mid-spin starts at once, never after the spin.
+                    uint64_t slices = 0;
                     const auto end = std::chrono::steady_clock::now() + std::chrono::microseconds(kPrewakeSpinUs);
-                    while (gen_.load(std::memory_order_relaxed) == seen &&
+                    while (prewake_->epoch() == prewake_seen && gen_.load(std::memory_order_relaxed) == seen &&
                            std::chrono::steady_clock::now() < end) {
                         prewake_spin_us(kPrewakeSpinSliceUs);
+                        ++slices;
                     }
+                    spin_slices_.fetch_add(slices, std::memory_order_relaxed);
                     continue;
                 }
                 b = active_;
@@ -455,6 +464,7 @@ class CertainPrefetch {
     uint64_t finished_{0};  //!< the last block execute() finished: its late publish is dropped
     uint64_t published_{0};  //!< publishes attempted (a test)
     std::atomic<uint64_t> gen_{0};  //!< one per publish and per finish; atomic so a prewake spin can poll it
+    std::atomic<uint64_t> spin_slices_{0};  //!< busy 5 us slices run (a test)
     bool stop_all_{false};
 };
 

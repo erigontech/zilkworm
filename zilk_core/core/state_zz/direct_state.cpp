@@ -53,6 +53,7 @@ namespace eip7702 = ::silkworm::eip7702;
 
 namespace {
 
+#ifdef HOST_EXEC
     //! --log-detail: one clock pair around a copy the rebase lap pays for; off, no clock is read (ns() is 0).
     struct PartTimer {
         explicit PartTimer(bool on) noexcept
@@ -67,6 +68,7 @@ namespace {
         bool on_;
         std::chrono::steady_clock::time_point t0_;
     };
+#endif  // HOST_EXEC
 
     // Bounds + alignment + magic/version checks against malicious blob input.
     // Run once before any field of the blob is dereferenced.

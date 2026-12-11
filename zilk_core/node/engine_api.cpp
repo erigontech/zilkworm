@@ -1504,6 +1504,9 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                         : std::string{}) +
                                 (job.out.rebase_acct_arm ? ",\"rebase_acct\":" + std::to_string(*job.out.rebase_acct_arm ? 1 : 0)
                                                          : std::string{}) +
+                                (job.out.loop_code_ref_arm ? ",\"loop_code_ref\":" +
+                                                              std::to_string(*job.out.loop_code_ref_arm ? 1 : 0)
+                                                        : std::string{}) +
                                 (job.out.certain_arm ? ",\"certain\":" + std::to_string(*job.out.certain_arm ? 1 : 0)
                                                      : std::string{}) +
                                 (job.out.scout_arm ? ",\"scout\":" + std::to_string(*job.out.scout_arm ? 1 : 0)
@@ -2525,8 +2528,9 @@ std::string EngineApi::handle(std::string_view body) {
     prewake_stamp = {};
     const bool stamped = cl.first_byte != ClStamps::clock::time_point{};
     const auto t_first_byte = stamped ? cl.first_byte : t_recv;
-    const uint32_t cl_read_us = stamped ? cl_us_between(cl.first_byte, cl.body_done) : 0;
-    const uint32_t cl_jwt_us = stamped ? cl_us_between(cl.body_done, cl.jwt_done) : 0;
+    // The JWT is checked from the headers, so its leg ends where the body's read begins.
+    const uint32_t cl_jwt_us = stamped ? cl_us_between(cl.first_byte, cl.jwt_done) : 0;
+    const uint32_t cl_read_us = stamped ? cl_us_between(cl.jwt_done, cl.body_done) : 0;
     // --prewake's two legs: first byte -> wake (what the server spent before waking) and
     // wake -> this handler's entry (the lead the wake had before anything of the payload ran).
     const bool woken = pws.mode != 0 && pws.on != 0;
