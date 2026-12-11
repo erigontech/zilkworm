@@ -114,6 +114,7 @@ TEST_CASE("Prewake: a batch published mid-spin starts in < 50 us, every time", "
         const auto wait_end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (pw.spin_count() == spins0 && std::chrono::steady_clock::now() < wait_end) {
             std::this_thread::sleep_for(std::chrono::microseconds(20));
+            pw.request_start();  // a wake that lands while the worker still ends the last batch is dropped by design (thread_pool.hpp:229): ask again
         }
         REQUIRE(pw.spin_count() > spins0);
         std::atomic<long long> ran_us{-1};
