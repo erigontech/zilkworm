@@ -9,6 +9,7 @@
 #include <string_view>
 #include <vector>
 
+#include <evmone/test/state/precompiles_gmp.hpp>
 #include <evmone/test/state/precompiles_internal.hpp>
 #include <zilk_core/core/crypto/modexp_gmp.hpp>
 
@@ -73,7 +74,9 @@ namespace {
         using namespace evmone::state;
         for (const auto& k : kKats) {
             const Bytes m = unhex(k.m);
-            if (run(expmod_execute, encode(unhex(k.b), unhex(k.e), m), m.size()) != unhex(k.out)) return false;
+            const Bytes in = encode(unhex(k.b), unhex(k.e), m);
+            if (run(expmod_execute_gmp, in, m.size()) != unhex(k.out) || run(expmod_execute, in, m.size()) != unhex(k.out))
+                return false;
         }
         // 2048-bit odd modulus: same bytes as evmone's own code.
         Bytes b(256), e(32), m(256);
@@ -84,7 +87,7 @@ namespace {
         for (size_t i = 0; i < 32; ++i) e[i] = static_cast<uint8_t>(i * 29 + 1);
         m[255] |= 1;
         const Bytes in = encode(b, e, m);
-        return run(expmod_execute, in, 256) == run(expmod_execute_evmone, in, 256);
+        return run(expmod_execute_gmp, in, 256) == run(expmod_execute_evmone, in, 256);
     }
 
     bool init_once() noexcept {

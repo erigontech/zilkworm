@@ -1,8 +1,8 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 
-// Differential test: the host's MODEXP (evmone parsing + GMP mpz_powm) must give evmone's status,
-// output size and output bytes for every input. Default: kShortN cases; "[modexp-fuzz-long]": 1M.
+// Differential test: the host's MODEXP (evmone parsing + GMP mpz_powm; routed: GMP above 32-byte
+// moduli) must give evmone's status, output size and output bytes for every input. Default: kShortN cases; "[modexp-fuzz-long]": 1M.
 // Z6M_MODEXP_FUZZ_N / Z6M_MODEXP_FUZZ_THREADS override the count and the thread count.
 
 #include <algorithm>
@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <evmone/test/state/precompiles_gmp.hpp>
 #include <evmone/test/state/precompiles_internal.hpp>
 #include <zilk_core/core/crypto/modexp_gmp.hpp>
 
@@ -151,10 +152,13 @@ Case gen(Rng& rng) {
 
 void compare(const Case& k, Stats& st) {
     using namespace evmone::state;
-    Bytes oa(k.mod_len, 0xa5), ob(k.mod_len, 0x5a);
-    const auto ra = expmod_execute(k.in.data(), k.in.size(), oa.data(), oa.size());
+    // GMP itself on every input, and the routed precompile (GMP above 32-byte moduli).
+    Bytes oa(k.mod_len, 0xa5), ob(k.mod_len, 0x5a), oc(k.mod_len, 0x3c);
+    const auto ra = expmod_execute_gmp(k.in.data(), k.in.size(), oa.data(), oa.size());
     const auto rb = expmod_execute_evmone(k.in.data(), k.in.size(), ob.data(), ob.size());
-    const bool same = ra.status_code == rb.status_code && ra.output_size == rb.output_size && oa == ob;
+    const auto rc = expmod_execute(k.in.data(), k.in.size(), oc.data(), oc.size());
+    const bool same = ra.status_code == rb.status_code && ra.output_size == rb.output_size && oa == ob &&
+                      rc.status_code == rb.status_code && rc.output_size == rb.output_size && oc == ob;
     st.cases.fetch_add(1, std::memory_order_relaxed);
     for (size_t i = 0; i < kNCls; ++i)
         if (k.cls_bits & (1u << i)) st.cls[i].fetch_add(1, std::memory_order_relaxed);
@@ -200,13 +204,13 @@ TEST_CASE("modexp gmp: known answers and edge inputs", "[crypto][modexp]") {
     Bytes in(96, 0);
     in[95] = 3;
     Bytes out(3, 0xa5);
-    auto r = expmod_execute(in.data(), in.size(), out.data(), out.size());
+    auto r = expmod_execute_gmp(in.data(), in.size(), out.data(), out.size());
     CHECK(r.status_code == EVMC_SUCCESS);
     CHECK(r.output_size == 3);
     CHECK(out == Bytes(3, 0));
     // mod_len 0: empty output.
     Bytes in0(96, 0);
-    r = expmod_execute(in0.data(), in0.size(), nullptr, 0);
+    r = expmod_execute_gmp(in0.data(), in0.size(), nullptr, 0);
     CHECK(r.status_code == EVMC_SUCCESS);
     CHECK(r.output_size == 0);
     // base 0, exp 0, mod 7: 0^0 = 1.
@@ -216,7 +220,7 @@ TEST_CASE("modexp gmp: known answers and edge inputs", "[crypto][modexp]") {
     z[95] = 1;
     z.insert(z.end(), {0, 0, 7});
     Bytes o1(1, 0xa5);
-    expmod_execute(z.data(), z.size(), o1.data(), 1);
+    expmod_execute_gmp(z.data(), z.size(), o1.data(), 1);
     CHECK(o1[0] == 1);
 }
 
