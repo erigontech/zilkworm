@@ -439,8 +439,9 @@ TEST_CASE("HttpServer pins the worker at the request's first body byte and gives
             if (got && CPU_COUNT(&mask) == 1 && CPU_ISSET(static_cast<size_t>(engine_cpu), &mask)) {
                 ++seen.pinned;  // the pin is live inside the handler
             }
-            if (++seen.threw == 1) {
-                throw std::runtime_error{"after the pin"};  // the server answers an internal error
+            if (seen.threw == 0) {
+                ++seen.threw;
+                throw std::runtime_error{"after the pin"};  // the first pinned request: the server answers an internal error
             }
         } else if (cl_stamps.pin_draw == 0) {
             if (got && CPU_COUNT(&mask) == CPU_COUNT(&startup)) {
