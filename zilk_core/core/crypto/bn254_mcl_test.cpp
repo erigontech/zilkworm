@@ -465,6 +465,51 @@ TEST_CASE("bn254 mcl: z6m_node refuses to start when mcl init fails", "[crypto][
     std::filesystem::remove_all(dir);
 }
 
+// Points of the twist's small cofactor orders (h = 2p - r = 10069 * 5864401 * ...): T = [r*h/l]R, then
+// [k]T and Q + [k]T (Q in G2). None is in G2; evmone (incomplete projective add in its subgroup check)
+// and mcl (complete add) must refuse each one identically.
+TEST_CASE("bn254 mcl: G2 cofactor-torsion points, mcl vs evmone", "[crypto][bn254]") {
+    REQUIRE(silkworm::bn254_mcl::init());
+    const mpz_class& p = mcl::Fp::getOp().mp;
+    const mpz_class& r = mcl::Fr::getOp().mp;
+    const mpz_class n = r * (p * 2 - r);  // #E'(Fp2)
+    Rng rng(254);
+    Stats st;
+    size_t pts = 0;
+    for (const uint64_t l : {uint64_t{10069}, uint64_t{5864401}, uint64_t{10069} * 5864401}) {
+        mcl::G2 t;
+        do mcl::G2::mul(t, rand_twist(rng), n / mcl::Unit{l});
+        while (t.isZero());
+        mcl::G2 lt;
+        mcl::G2::mul(lt, t, static_cast<int64_t>(l));
+        REQUIRE(lt.isZero());  // T has order l
+        for (int64_t k = 1; k <= 16; ++k) {
+            mcl::G2 kt;
+            mcl::G2::mul(kt, t, k);
+            for (int variant = 0; variant < 4; ++variant) {
+                mcl::G2 q = kt;
+                if (variant >= 1) q += rand_g2(rng);  // Q + [k]T
+                Bytes d(variant == 3 ? 384 : 192);
+                if (variant != 2) put_g1(d.data(), rand_g1(rng));  // variant 2: G1 at infinity
+                put_g2(d.data() + 64, q);
+                if (variant == 3) {  // a valid pair first
+                    put_g1(d.data() + 192, rand_g1(rng));
+                    put_g2(d.data() + 256, rand_g2(rng));
+                    std::swap_ranges(d.begin(), d.begin() + 192, d.begin() + 192);
+                }
+                compare(evmone::state::ecpairing_execute, evmone::state::ecpairing_execute_evmone, d, st);
+                ++pts;
+            }
+        }
+    }
+    std::cout << "bn254 torsion: cases " << st.cases << " mismatches " << st.mismatches << " evmone refused " << st.fail
+              << "\n";
+    INFO("first mismatch input: " << st.first_bad);
+    REQUIRE(st.cases == pts);
+    REQUIRE(st.mismatches == 0);
+    REQUIRE(st.fail == pts);
+}
+
 TEST_CASE("bn254 mcl: same results as evmone (random + edge inputs)", "[crypto][bn254]") {
     diff_all(env_size("Z6M_BN254_FUZZ_N", kShortN));
 }

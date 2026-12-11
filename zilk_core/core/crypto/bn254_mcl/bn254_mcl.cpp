@@ -10,11 +10,6 @@
 
 #include <mcl/bn.hpp>
 
-namespace mcl {
-// psi (untwist-Frobenius-twist) on G2; defined in mcl's fp.cpp (pairing_impl.hpp), not in its headers.
-void Frobenius(G2& D, const G2& S);
-}  // namespace mcl
-
 namespace silkworm::bn254_mcl {
 
 namespace {
@@ -27,6 +22,7 @@ namespace {
 
     void mul_raw(uint8_t out[64], const uint8_t in[96]) noexcept;
     std::optional<bool> pairing_raw(const uint8_t* in, size_t n) noexcept;
+    void store_fp(uint8_t be[32], const Fp& f) noexcept;
 
     // EIP-196/197 vectors: [2](1,2); e(G1,G2)·e(-G1,G2) == 1 and e(G1,G2) != 1.
     bool known_answers() noexcept {
@@ -63,7 +59,23 @@ namespace {
         pairs[192 + 31] = 1;
         std::memcpy(pairs + 192 + 32, kNegY, 32);
         std::memcpy(pairs + 192 + 64, kG2, 128);
-        return pairing_raw(pairs, 2) == std::optional{true} && pairing_raw(pairs, 1) == std::optional{false};
+        if (pairing_raw(pairs, 2) != std::optional{true} || pairing_raw(pairs, 1) != std::optional{false}) return false;
+
+        // A twist point outside G2 (x = 1, the y mcl's sqrt picks) must be refused.
+        G2 t;
+        t.x = 1;
+        mcl::Fp2 rhs;
+        mcl::Fp2::sqr(rhs, t.x);
+        rhs *= t.x;
+        rhs += G2::b_;
+        if (!mcl::Fp2::squareRoot(t.y, rhs)) return false;
+        t.z = 1;
+        uint8_t q[192]{};
+        store_fp(q + 64, t.x.b);
+        store_fp(q + 96, t.x.a);
+        store_fp(q + 128, t.y.b);
+        store_fp(q + 160, t.y.a);
+        return pairing_raw(q, 1) == std::nullopt;
     }
 
     bool init_once() noexcept {
@@ -149,6 +161,7 @@ namespace {
     }
 
     // [x+1]Q + psi([x]Q) + psi^2([x]Q) == psi^3([2x]Q) (eprint 2022/348 ex. 1, evmone's g2_subgroup_check).
+    // mcl::Frobenius is psi (untwist-Frobenius-twist) on G2.
     bool in_g2(const G2& q) noexcept {
         static constexpr int64_t kX = 4965661367192848881;  // BN254 (BN_SNARK1) parameter
         G2 xq, t, l, r;
