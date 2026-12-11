@@ -1041,10 +1041,10 @@ class ReuseTable {
     //! when the plan turns out not to run (a worker never stopped claiming). Before the serial pass
     //! starts and before any run's thread: nobody reads what this clears.
     void disable_rounds() {
-        r2_ = {};
-        caps2_ = {};
-        r3_ = {};
-        caps3_ = {};
+        r2_.clear();
+        caps2_.clear();
+        r3_.clear();
+        caps3_.clear();
         on_executed = nullptr;
         on_applied3 = nullptr;
     }
