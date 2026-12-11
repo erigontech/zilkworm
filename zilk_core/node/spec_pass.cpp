@@ -543,7 +543,7 @@ void SpecPass::worker(unsigned t) {
                         if (d == n90) spec_t90_ns.store(now_ns, std::memory_order_relaxed);
                     }
                 }
-                if (reuse_table && (meas_tx || frontier.on)) {  // --barrier-frontier: the publish times its meter reads
+                if (meas_tx) {
                     reuse_table->note_pub(i, static_cast<uint64_t>(
                         std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - t_launch0).count()));
                 }
@@ -834,30 +834,7 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
     else if (spec_race) release_cap_us = 4000;
     t_stage0 = t_pre;
     spec_need = spec_total;
-    // --barrier-frontier (step 0): the meter of the rule's early release, polled beside the hold; it never
-    // releases (barrier_holds is as it was). Its release is timed beside us.parts spec_wait, from t_launch1.
-    const auto fr_us = [this] {
-        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - t_launch0)
-                                      .count());
-    };
-    if (frontier.on) {
-        frontier.cap_us = release_cap_us ? *release_cap_us : 0;
-        frontier.base_us = static_cast<uint64_t>(
-            std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::microseconds>(t_launch0 - t_stage0).count()));
-    }
-    while (barrier_holds()) {
-        if (frontier.on && reuse_table) frontier.poll(*reuse_table, fr_us());
-        std::this_thread::sleep_for(std::chrono::microseconds(100));
-    }
-    if (frontier.on && frontier.fired) {
-        const uint64_t wait_us = fr_us();
-        const uint64_t from_launch1 = static_cast<uint64_t>(
-            std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::microseconds>(t_launch1 - t_launch0).count()));
-        out.us.frontier_us = static_cast<uint32_t>(std::min<uint64_t>(
-            frontier.fire_us > from_launch1 ? frontier.fire_us - from_launch1 : 0, UINT32_MAX));
-        out.us.frontier_save_us = static_cast<uint32_t>(std::min<uint64_t>(
-            wait_us > frontier.fire_us ? wait_us - frontier.fire_us : 0, UINT32_MAX));
-    }
+    while (barrier_holds()) std::this_thread::sleep_for(std::chrono::microseconds(100));
     {
         const size_t done_now = spec_tx_done.load(std::memory_order_relaxed);
         out.spec_left = exec_done.load() < spawned && done_now < spec_total ? spec_total - done_now : 0;

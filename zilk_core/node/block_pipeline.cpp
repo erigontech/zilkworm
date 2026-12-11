@@ -2091,13 +2091,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         auto& warm_queue = held->warm_queue;  // engaged when the warming is shared (SpecPass::launch)
         auto& spec_chains = held->spec_chains;
         if (speculate) {
-            // --barrier-frontier: the block's arm and the lap the rule reads (the EWMA of past blocks).
-            const bool fr_arm = cfg_.barrier_frontier == Knob::On ||
-                                 (cfg_.barrier_frontier == Knob::Random &&
-                                  barrier_frontier_arm(block.header.number));
-            if (cfg_.barrier_frontier == Knob::Random) out.frontier_arm = fr_arm;
-            sp.frontier.on = fr_arm;
-            sp.frontier.lap_us = frontier_lap_us_;
             // The pass: the block's sender chains, the workers set on the pool by the launcher thread, and
             // the barrier wait -- released when every worker has run, or at the cap (the race).
             sp.launch(*spec_lim, t_pre);
@@ -2364,12 +2357,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             }
             out.reuse_first_mismatch = rs.first_mismatch;
             out.us.ser = serial_figures(reuse_table->ser);
-            // --barrier-frontier: the lap the next block's rule reads (us per transaction, EWMA 1/8).
-            if (cfg_.barrier_frontier != Knob::Off && !block.transactions.empty()) {
-                const auto lap = static_cast<int64_t>(out.us.ser.loop / block.transactions.size());
-                const auto was = static_cast<int64_t>(frontier_lap_us_);
-                frontier_lap_us_ = static_cast<uint32_t>(std::max<int64_t>(0, was == 0 ? lap : was + (lap - was) / 8));
-            }
             // The rebase lap's split (DirectState's probe meter, ns -> us like serial_figures).
             out.us.ser.slot_note = static_cast<uint32_t>(std::min<uint64_t>(state.probe_slot_note_ns() / 1000, UINT32_MAX));
             out.us.ser.slot_notes = state.probe_slot_notes();
@@ -2844,17 +2831,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             }
         }
         const auto t_pfj = clock::now();  // the speculative workers are done
-        // --barrier-frontier: every capture is in: the ones the pass would have reached at the rule's release
-        // before they published. The rule's release is us after t_launch0, as pub_us is.
-        if (sp.frontier.on && sp.frontier.fired && reuse_table) {
-            const size_t n = reuse_table->size();
-            uint32_t late = 0;
-            for (size_t i = 0; i < n; ++i) {
-                const auto p = reuse_table->pub_us(i);
-                if (p && *p > sp.frontier.fire_us + i * sp.frontier.lap_us) ++late;
-            }
-            out.us.frontier_late = late;
-        }
         auto t_pfw = t_pfj;               // the job list is built
         if (cfg_.prefetch_threads > 1) {
             // The keys themselves, raw: a keccak per account and slot (~0.5 ms

@@ -296,10 +296,6 @@ struct Outcome {
         //! --code-readahead: the advises HostDb::get_code issued (values crossing a page) and the pages
         //! they covered, none of the sums.
         uint32_t code_ra_n{0}, code_ra_pages{0};
-        //! --barrier-frontier (step 0): the rule's release, us after the launcher started (0: it never fired
-        //! early), the barrier wait the release would save, and the captures that then publish after the serial
-        //! pass would have reached them (index * lap after the release). Nothing releases.
-        uint32_t frontier_us{0}, frontier_save_us{0}, frontier_late{0};
         //! --extent-prefault: the region lookups that found an extent and the KiB their advises named.
         uint32_t ext_lookups{0}, ext_willneed_kib{0};
 
@@ -521,8 +517,6 @@ struct Outcome {
     //! The block's --warm-reads arm when the flag is late or random (1 = the read-only paths warm after the reply); unset
     //! otherwise.
     std::optional<bool> warm_reads_arm;
-    //! The block's --barrier-frontier arm when the flag is random (1 = the rule's meter ran); unset otherwise.
-    std::optional<bool> frontier_arm;
     //! --spec-race-serial on this block: races begun, won by the pass / the worker, ties (pass's run used, worker done
     //! before the cancel), worker runs dropped, the pass's run time in races it won or tied / lost (us).
     struct SerialRace {

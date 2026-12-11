@@ -418,21 +418,29 @@ TEST_CASE("HttpServer pins the worker at the request's first body byte and gives
     (void)sched_setaffinity(0, sizeof(saved), &saved);
 
     struct Seen {
-        int pinned{0}, unpinned{0}, bad{0};
+        int calls{0}, pinned{0}, unpinned{0}, bad{0}, coin_bad{0}, threw{0};
     } seen;
     // One worker, one connection: the mask a request leaves is the next request's entry. The handler reads
-    // the mask it was called under and the arm the server drew (cl_stamps).
+    // the mask it was called under and the arm the server drew (cl_stamps), and throws once on a pinned
+    // request: the reply is the internal-error one and the mask must still come back.
     ServerConfig cfg{};
     cfg.port = 0;
     cfg.workers = 1;
     cfg.pin_first_byte = Knob::Random;
     cfg.pin_engine_cpu = engine_cpu;
     HttpServer s{cfg, [&seen, &startup, engine_cpu](std::string_view) {
+        const int call = seen.calls++;
+        if (cl_stamps.pin_draw != (pin_first_byte_arm(static_cast<uint64_t>(call)) ? 1 : 0)) {
+            ++seen.coin_bad;  // the arm the handler sees is this POST's own draw
+        }
         cpu_set_t mask;
         const bool got = sched_getaffinity(0, sizeof(mask), &mask) == 0;
         if (cl_stamps.pin_draw == 1) {
             if (got && CPU_COUNT(&mask) == 1 && CPU_ISSET(static_cast<size_t>(engine_cpu), &mask)) {
                 ++seen.pinned;  // the pin is live inside the handler
+            }
+            if (++seen.threw == 1) {
+                throw std::runtime_error{"after the pin"};  // the server answers an internal error
             }
         } else if (cl_stamps.pin_draw == 0) {
             if (got && CPU_COUNT(&mask) == CPU_COUNT(&startup)) {
@@ -476,11 +484,14 @@ TEST_CASE("HttpServer pins the worker at the request's first body byte and gives
             }
         }
         REQUIRE(status_of(out) == 200);
+        if (call == 2) REQUIRE(out.find("internal error") != std::string::npos);  // the throw after the pin
     }
     ::close(fd);
     CHECK(seen.pinned > 0);    // both arms of the draw appear in eight requests
     CHECK(seen.unpinned > 0);
-    CHECK(seen.bad == 0);
+    CHECK(seen.bad == 0);      // an unpinned request always saw the full mask, a throw included
+    CHECK(seen.coin_bad == 0);  // the logged arm is the request's own POST's draw
+    CHECK(seen.threw == 1);
     s.stop();
 #endif
 }

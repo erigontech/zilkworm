@@ -1030,6 +1030,8 @@ TEST_CASE("--note-after-reply: the reply leg still reaches the next block's line
         ServerConfig sc{};
         sc.port = 0;
         sc.workers = 1;  // one connection, one worker: the stamps are its thread's
+        sc.pin_first_byte = Knob::Random;  // --engine-pin-first-byte: the arm a POST draws is its own, logged
+        sc.pin_engine_cpu = 0;
         HttpServer server{sc, [&rig](std::string_view body) { return rig.engine->handle(body); }};
         REQUIRE(server.start().has_value());
 
@@ -1090,4 +1092,8 @@ TEST_CASE("--note-after-reply: the reply leg still reaches the next block's line
     CHECK(l1["cl_us"]["reply_block"] == 0);
     CHECK(l2["cl_us"]["reply_block"] == blocks[0].header.number);
     CHECK(l2["cl_us"]["reply"] > 0);
+    // --engine-pin-first-byte random: each line logs the arm its own request's POST drew.
+    CHECK(l1["pin_fb"] == (pin_first_byte_arm(0) ? 1 : 0));
+    CHECK(l2["pin_fb"] == (pin_first_byte_arm(1) ? 1 : 0));
+    CHECK(l1["cl_us"].contains("pin"));
 }

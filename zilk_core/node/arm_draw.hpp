@@ -44,7 +44,6 @@ inline constexpr uint64_t kReadMemoSalt = 0x3a8f05c5d1b7e94dull;
 inline constexpr uint64_t kLoopCodeRefSalt = 0x58cb4e2d7f109a61ull;
 inline constexpr uint64_t kPrewakeSalt = 0x27d4eb2f165667c5ull;
 inline constexpr uint64_t kPinFirstByteSalt = 0x68e31da43b9d5f1ull;
-inline constexpr uint64_t kBarrierFrontierSalt = 0x1b56c4e9a7f3d02ull;
 
 //! --respec-late-sweep random: the block's arm (1 = sweep kept going).
 inline bool late_sweep_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kLateSweepSalt) & 1) != 0; }
@@ -105,10 +104,6 @@ inline bool payload_scan_arm(uint64_t request_counter) noexcept {
 //! the request with this counter value.
 inline bool pin_first_byte_arm(uint64_t request_counter) noexcept {
     return (splitmix64(request_counter ^ kPinFirstByteSalt) & 1) != 0;
-}
-//! --barrier-frontier random: the block's arm (1 = the rule's meter runs).
-inline bool barrier_frontier_arm(uint64_t block_number) noexcept {
-    return (splitmix64(block_number ^ kBarrierFrontierSalt) & 1) != 0;
 }
 //! --prewake random: the arm (1 = woken) of the newPayload request with this counter value.
 inline bool prewake_arm(uint64_t request_counter) noexcept {

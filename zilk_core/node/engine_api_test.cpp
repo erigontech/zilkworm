@@ -1335,8 +1335,6 @@ TEST_CASE("Plan 4's VALID-line members: parts clocks, coldmiss_static and the re
         {"scout_discard", &u.scout_discard}, {"scout_budget", &u.scout_budget}, {"scout_budget_reads", &u.scout_budget_reads},
         {"scout_us", &u.scout_us},           {"scout_ewma_us", &u.scout_ewma_us},
         {"code_ra_n", &u.code_ra_n},         {"code_ra_pages", &u.code_ra_pages},
-        {"frontier_us", &u.frontier_us},     {"frontier_save_us", &u.frontier_save_us},
-        {"frontier_late", &u.frontier_late},
         {"ext_lookups", &u.ext_lookups},     {"ext_willneed_kib", &u.ext_willneed_kib},
     };
     uint32_t next = 300;

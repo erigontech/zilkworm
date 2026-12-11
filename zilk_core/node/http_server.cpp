@@ -268,17 +268,22 @@ void HttpServer::serve(int fd) {
     std::string buf;                 // the request: headers, then the body
     std::string wire;                // the reply, headers and body, built once and sent once
     auto& stamps = cl_stamps;
+#ifdef __linux__
+    // --engine-pin-first-byte: the pin a request took, given back once its reply is out. It lives across
+    // the connection's requests: a restore that fails keeps `on`, is retried at the next request and in
+    // the destructor, and `before` (the startup mask) is never overwritten while the thread is pinned.
+    struct FirstBytePin {
+        bool on{false};
+        cpu_set_t before;
+        void give_back() noexcept {
+            if (on && sched_setaffinity(0, sizeof(before), &before) == 0) on = false;
+        }
+        ~FirstBytePin() { give_back(); }
+    } first_byte_pin;
+#endif
     while (!stopping_.load()) {
 #ifdef __linux__
-        // --engine-pin-first-byte: the pin this request took, given back once its reply is out. Declared
-        // here (not around the body alone): every way out of the iteration restores the mask.
-        struct FirstBytePin {
-            bool on{false};
-            cpu_set_t before;
-            ~FirstBytePin() {
-                if (on) (void)sched_setaffinity(0, sizeof(before), &before);
-            }
-        } first_byte_pin;
+        first_byte_pin.give_back();  // a restore that failed after the last reply
 #endif
         // ---- headers ----
         stamps.first_byte = {};
@@ -380,22 +385,28 @@ void HttpServer::serve(int fd) {
         stamps.jwt_done = ClStamps::clock::now();
 
         // --engine-pin-first-byte: the worker pins here, under the body's receive, so the pin's
-        // get/setaffinity is not serialized before the reply; the mask comes back after it.
+        // get/setaffinity is not serialized before the reply; the mask comes back after it. Every
+        // authenticated POST takes a draw (getBlobs/getPayload too -- the method is unknown at the
+        // first byte, and their handlers then run on the engine's CPU as well); a newPayload's
+        // VALID line carries the draw of its own POST, the handler reading this thread's stamps.
 #ifdef __linux__
         if (cfg_.pin_first_byte != Knob::Off) {
             const bool arm = cfg_.pin_first_byte == Knob::On ||
                              pin_first_byte_arm(pin_draws_.fetch_add(1, std::memory_order_relaxed));
             if (cfg_.pin_first_byte == Knob::Random) stamps.pin_draw = arm ? 1 : 0;
-            if (arm && cfg_.pin_engine_cpu >= 0 && sched_getaffinity(0, sizeof(first_byte_pin.before),
-                                                                 &first_byte_pin.before) == 0) {
-                const auto t_pin = ClStamps::clock::now();
-                cpu_set_t set;
-                CPU_ZERO(&set);
-                CPU_SET(static_cast<size_t>(cfg_.pin_engine_cpu), &set);
-                first_byte_pin.on = sched_setaffinity(0, sizeof(set), &set) == 0;
+            if (arm && cfg_.pin_engine_cpu >= 0) {
                 if (first_byte_pin.on) {
-                    stamps.pin_on = 1;
-                    stamps.pin_us = cl_us_between(t_pin, ClStamps::clock::now());
+                    stamps.pin_on = 1;  // a restore that failed left the thread pinned: it is in place
+                } else if (sched_getaffinity(0, sizeof(first_byte_pin.before), &first_byte_pin.before) == 0) {
+                    const auto t_pin = ClStamps::clock::now();
+                    cpu_set_t set;
+                    CPU_ZERO(&set);
+                    CPU_SET(static_cast<size_t>(cfg_.pin_engine_cpu), &set);
+                    first_byte_pin.on = sched_setaffinity(0, sizeof(set), &set) == 0;
+                    if (first_byte_pin.on) {
+                        stamps.pin_on = 1;
+                        stamps.pin_us = cl_us_between(t_pin, ClStamps::clock::now());
+                    }
                 }
             }
         }
@@ -463,11 +474,9 @@ void HttpServer::serve(int fd) {
         if (!write_all(fd, wire)) return;
         stamps.reply_done = ClStamps::clock::now();
 #ifdef __linux__
-        // --engine-pin-first-byte: the reply is out; the mask goes back here, off the reply path.
-        if (first_byte_pin.on) {
-            (void)sched_setaffinity(0, sizeof(first_byte_pin.before), &first_byte_pin.before);
-            first_byte_pin.on = false;
-        }
+        // --engine-pin-first-byte: the reply is out; the mask goes back here, off the reply path. A
+        // failed restore keeps `on` and is retried at the next request and in the destructor.
+        first_byte_pin.give_back();
 #endif
         if (stamps.block != 0) {
             // The line asked for this reply: hand its leg to the next request's line.

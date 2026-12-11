@@ -607,9 +607,6 @@ std::string p4_parts_json(const BlockPipeline::Outcome& out) {
     put("scout_ewma_us", u.scout_ewma_us);
     put("code_ra_n", u.code_ra_n);
     put("code_ra_pages", u.code_ra_pages);
-    put("frontier_us", u.frontier_us);  // --barrier-frontier: the rule's release, step 0 prints it only
-    put("frontier_save_us", u.frontier_save_us);
-    put("frontier_late", u.frontier_late);
     put("ext_lookups", u.ext_lookups);
     put("ext_willneed_kib", u.ext_willneed_kib);
     return j;
@@ -1526,9 +1523,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                        : std::string{}) +
                                 (job.out.warm_reads_arm ? ",\"warm_reads\":" + std::to_string(*job.out.warm_reads_arm ? 1 : 0)
                                                         : std::string{}) +
-                                // --barrier-frontier random: the block's arm (1 = the rule's meter ran).
-                                (job.out.frontier_arm ? ",\"frontier\":" + std::to_string(*job.out.frontier_arm ? 1 : 0)
-                                                      : std::string{}) +
                                 // --note-after-reply: 1 when the note work ran after the reply (the worker's wall is us.note_after_us).
                                 ",\"note_after\":" + std::to_string(job.out.us.note_after) +
                                 (job.out.code_hits + job.out.code_misses > 0

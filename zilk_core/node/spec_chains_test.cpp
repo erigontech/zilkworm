@@ -3459,36 +3459,3 @@ TEST_CASE("BlockPipeline: --chain-warm with --root-writes-only and --prefetch-sk
     CHECK(skipped > 0);  // a cut drain no longer turns the skip off
     CHECK(late > 0);     // the read-only paths the cut left were warmed before the after-reply check
 }
-
-TEST_CASE("--barrier-frontier: the rule releases only when the first capture still to come is beyond the cap",
-          "[spec]") {
-    // Four transactions, the first two published: the first still to come is index 2. 20 us a transaction,
-    // the cap 4000 us from the stage's start, the launch 100 us into it.
-    silkworm::ReuseTable t{4, silkworm::ReuseTable::Mode::kShadow};
-    for (size_t i = 0; i < 4; ++i) t.queue(i);
-    CHECK(t.publish(0));
-    CHECK(t.publish(1));
-    SpecPass::Frontier f;
-    f.on = true;
-    f.cap_us = 4000;
-    f.base_us = 100;
-    f.lap_us = 20;
-    f.poll(t, 0);  // 2 * 20 = 40 < 4000 - 100
-    CHECK_FALSE(f.fired);
-    f.poll(t, 3859);  // 40 < 4000 - 3959 = 41
-    CHECK_FALSE(f.fired);
-    f.poll(t, 3860);  // 40 >= 4000 - 3960 = 40
-    CHECK(f.fired);
-    CHECK(f.fire_us == 3860);
-    // The frontier only moves forward: a later publish cannot un-fire or move the release.
-    CHECK(t.publish(2));
-    f.poll(t, 3900);
-    CHECK(f.fire_us == 3860);
-
-    // No cap or no lap: never.
-    CHECK_FALSE(frontier_release_due(0, 0, 20, 1000));
-    CHECK_FALSE(frontier_release_due(4000, 0, 0, 1000));
-    CHECK(frontier_release_due(4000, 3000, 20, 50));  // 1000 >= 1000
-    CHECK_FALSE(frontier_release_due(4000, 3000, 20, 49));
-    CHECK(frontier_release_due(4000, 5000, 20, 0));  // past the cap: any frontier is due
-}

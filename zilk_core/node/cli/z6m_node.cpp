@@ -1002,13 +1002,6 @@ void usage() {
         "                         pipeline then takes no pin of its own at execute()'s entry.\n"
         "                         Default off; random per request, VALID line pin_fb 0/1,\n"
         "                         cl_us.pin the pin's cost\n"
-        "  --barrier-frontier <on|off|random>\n"
-        "                         step 0, print only: the speculative barrier's early release as if\n"
-        "                         the serial pass started when the first capture still to come is\n"
-        "                         further ahead than the cap (first * lap >= cap - elapsed):\n"
-        "                         prints its release time, the wait it would save and the captures\n"
-        "                         that would come late, us.parts frontier_*; releases nothing.\n"
-        "                         Default off; random per block, VALID line frontier 0/1\n"
         "  --overcap-chains <on|off|random>\n"
         "                         a sender chain whose declared gas sums over the block's\n"
         "                         limit is left out of the speculative pass whole; admit it\n"
@@ -1271,7 +1264,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool scout_miss_budget_random = false;
     bool code_readahead = node_defaults::kCodeReadahead, code_readahead_random = false;
     Knob engine_pin_first_byte = Knob::Off;  // --engine-pin-first-byte
-    Knob barrier_frontier = Knob::Off;       // --barrier-frontier (step 0: the meter runs, nothing releases)
     bool extent_prefault_random = false;  // --extent-prefault random; the open-time mode stays in dbo.extent_prefault
     bool overcap_chains = false, overcap_chains_random = false;
     bool chain_warm = node_defaults::kChainWarm, chain_warm_random = false, chain_warm_given = false;  // --chain-warm
@@ -1596,11 +1588,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             const auto k = parse_knob(next("--engine-pin-first-byte"), /*allow_random=*/true);
             if (!k) { std::fprintf(stderr, "--engine-pin-first-byte: on, off or random\n"); return 2; }
             engine_pin_first_byte = *k;
-        }
-        else if (a == "--barrier-frontier") {
-            const auto k = parse_knob(next("--barrier-frontier"), /*allow_random=*/true);
-            if (!k) { std::fprintf(stderr, "--barrier-frontier: on, off or random\n"); return 2; }
-            barrier_frontier = *k;
         }
         else if (a == "--chain-warm") {
             const auto k = parse_knob(next("--chain-warm"), /*allow_random=*/true);
@@ -2473,7 +2460,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.spec_scout_miss_budget_random = scout_miss_budget_random;
     pc.code_readahead = code_readahead;
     pc.code_readahead_random = code_readahead_random;
-    pc.barrier_frontier = barrier_frontier;
     pc.overcap_chains = overcap_chains;
     pc.overcap_chains_random = overcap_chains_random;
     pc.extent_prefault = dbo.extent_prefault;
@@ -2560,7 +2546,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("payload_scan", payload_scan + 2 * payload_scan_random);
         pr("prewake", u(prewake));
         pr("engine_pin_first_byte", static_cast<unsigned>(engine_pin_first_byte));
-        pr("barrier_frontier", static_cast<unsigned>(barrier_frontier));
         pr("pool_fill_keep", pc.pool_fill_keep);
         pr("pool_prewarm_threads", pc.pool_prewarm_threads);
         pr("pool_warm_dump", pc.pool_warm_dump);
