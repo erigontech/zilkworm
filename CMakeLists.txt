@@ -92,7 +92,7 @@ if(ZILK_HOST_EXEC)
   add_compile_definitions(HOST_EXEC)
 endif()
 
-# Host build only: ecAdd/ecMul/ecPairing arithmetic on herumi/mcl (third_party/mcl); guest and
+# Host build only: ecMul/ecPairing arithmetic on herumi/mcl (third_party/mcl); guest and
 # non-x86-64 builds keep evmone's. Directory-wide so evmone and the tests see the same choice.
 option(ZILK_BN254_MCL "Host build: BN254 precompiles on herumi/mcl (x86-64 Linux)" ON)
 if(ZILK_HOST_EXEC AND ZILK_BN254_MCL AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" AND NOT APPLE)

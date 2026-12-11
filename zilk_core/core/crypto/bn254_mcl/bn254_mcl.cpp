@@ -126,15 +126,6 @@ bool init() noexcept {
     return ok;
 }
 
-void add(uint8_t out[64], const uint8_t in[128]) noexcept {
-    ensure_init();
-    G1 p, q, r;
-    load_g1(p, in);
-    load_g1(q, in + 64);
-    G1::add(r, p, q);
-    store_g1(out, r);
-}
-
 void mul(uint8_t out[64], const uint8_t in[96]) noexcept {
     ensure_init();
     mul_raw(out, in);

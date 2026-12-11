@@ -1,7 +1,7 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 
-// Differential test: the host's ecAdd/ecMul/ecPairing (evmone parsing + herumi/mcl arithmetic) must
+// Differential test: the host's ecMul/ecPairing (evmone parsing + herumi/mcl arithmetic) must
 // give evmone's status, output size and output bytes for every input.
 // Default run: kShortN cases per precompile. Long run: "[bn254-fuzz-long]" (1M per precompile),
 // Z6M_BN254_FUZZ_N / Z6M_BN254_FUZZ_THREADS override the count and the thread count.
@@ -165,27 +165,6 @@ void tweak_length(Rng& rng, Bytes& d, unsigned one_in) {
     if (n > old && rng() % 2) rand_bytes(rng, d.data() + old, n - old);
 }
 
-Bytes ecadd_case(Rng& rng) {
-    Bytes d(128);
-    const mcl::G1 p = rand_g1(rng);
-    mcl::G1 q;
-    switch (rng() % 6) {
-        case 0: q = rand_g1(rng); break;
-        case 1: q = p; break;
-        case 2: mcl::G1::neg(q, p); break;
-        case 3: q.clear(); break;
-        case 4: mcl::G1::mul(q, g1_gen(), static_cast<int64_t>(rng() % 16)); break;
-        default: q = rand_g1(rng); break;
-    }
-    put_g1(d.data(), p);
-    put_g1(d.data() + 64, q);
-    if (rng() % 4 == 0) std::swap_ranges(d.begin(), d.begin() + 64, d.begin() + 64);
-    if (rng() % 8 == 0) std::memset(d.data() + 64 * (rng() % 2), 0, 64);
-    if (rng() % 3 == 0) mutate(rng, d);
-    tweak_length(rng, d, 16);
-    return d;
-}
-
 Bytes ecmul_case(Rng& rng) {
     Bytes d(96);
     switch (rng() % 8) {
@@ -310,15 +289,6 @@ void diff_all(size_t n) {
     using namespace evmone::state;
     {
         Stats st;
-        run("ecadd", ecadd_execute, ecadd_execute_evmone, ecadd_case, n, st);
-        INFO("first mismatch input: " << st.first_bad);
-        REQUIRE(st.cases == n);
-        REQUIRE(st.mismatches == 0);
-        CHECK(st.ok > n / 3);
-        CHECK(st.fail > n / 20);
-    }
-    {
-        Stats st;
         run("ecmul", ecmul_execute, ecmul_execute_evmone, ecmul_case, n, st);
         INFO("first mismatch input: " << st.first_bad);
         REQUIRE(st.cases == n);
@@ -380,16 +350,6 @@ TEST_CASE("bn254 mcl: EIP-196/197 vectors", "[crypto][bn254]") {
     REQUIRE(Bytes(out.begin(), out.end()) ==
             from_hex("030644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd3"
                      "15ed738c0e0a7c92e7845f96b2ae9c0a68a6a449e3538fc7ff3ebf7a5a18a2c4"));
-    // (1,2) + (1,2) == [2](1,2)
-    d = from_hex(
-        "0000000000000000000000000000000000000000000000000000000000000001"
-        "0000000000000000000000000000000000000000000000000000000000000002"
-        "0000000000000000000000000000000000000000000000000000000000000001"
-        "0000000000000000000000000000000000000000000000000000000000000002");
-    std::array<uint8_t, 64> out2{};
-    r = ecadd_execute(d.data(), d.size(), out2.data(), out2.size());
-    REQUIRE(r.status_code == EVMC_SUCCESS);
-    REQUIRE(out2 == out);
     // e(G1, G2) * e(-G1, G2) == 1 (EIP-197 G2 generator)
     d = from_hex(
         "0000000000000000000000000000000000000000000000000000000000000001"
