@@ -5,3 +5,6 @@
 [submodule "third_party/mdbx-go"]
 	path = third_party/mdbx-go
 	url = https://github.com/erigontech/mdbx-go.git
+[submodule "third_party/mcl"]
+	path = third_party/mcl
+	url = https://github.com/herumi/mcl.git
