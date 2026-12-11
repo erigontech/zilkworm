@@ -705,7 +705,7 @@ void usage() {
         "  --read-memo <on|off|random>\n"
         "                         the engine reads the block's speculative workers' backend\n"
         "                         answers (a lock-free table, same snapshot only) before the shared\n"
-        "                         flat cache (default off; random: a draw per block)\n"
+        "                         flat cache (default on; off turns it off; random: a draw per block)\n"
         "  --respec-late-sweep <on|off|random>\n"
         "                         with the race, keep the plan's sweep going after the cap\n"
         "                         (default on): a first capture that publishes late is predicted\n"
@@ -1155,7 +1155,7 @@ int main(int argc, char** argv) {
     bool respec_late_sweep = node_defaults::kRespecLateSweep;  // --respec-late-sweep: the plan's sweep kept going after the cap
     bool respec_late_sweep_given = false;
     bool respec_late_sweep_random = false;  // --respec-late-sweep random
-    bool read_memo = false, read_memo_random = false;  // --read-memo
+    bool read_memo = node_defaults::kReadMemo, read_memo_random = false;  // --read-memo: on by default; an explicit off turns it off
     bool map3_async = node_defaults::kMap3Async;  // --map3-async: the third round's map filled off the engine thread
     bool map3_async_given = false;
     bool map3_async_random = false;  // --map3-async random
