@@ -2612,26 +2612,34 @@ TEST_CASE("exec_cap_us_for: unset is unset, a fixed cap is fixed, choices are dr
     }
 }
 
-TEST_CASE("arm draws: the cap's and the late sweep's are independent, even, and by the number alone",
+TEST_CASE("arm draws: the cap's coin is independent of the late sweep's, read memo's and code ref's; even, by the number alone",
           "[node][spec][cap][arms]") {
     BlockPipeline::Config c{};
     c.exec_start_cap_us_choices = {0, 1000, 2000, 4000};
     c.respec_late_sweep_random = true;
-    constexpr size_t kBlocks = 10'000;
-    size_t cell[4][2] = {};
+    constexpr size_t kBlocks = 100'000;  // 24 cells at +/-5%: 10k blocks leaves a ~5% chance that one cell falls outside
+    size_t cell[4][2] = {}, memo_cell[4][2] = {}, ref_cell[4][2] = {};
     for (uint64_t n = 24'000'000; n < 24'000'000 + kBlocks; ++n) {
         const auto cap = exec_cap_us_for(c, n);
         REQUIRE(cap.has_value());
         const bool late = late_sweep_for(c, n);
         CHECK(late == late_sweep_for(c, n));
-        ++cell[*cap == 0 ? 0 : *cap == 1000 ? 1 : *cap == 2000 ? 2 : 3][late ? 1 : 0];
+        const size_t k = *cap == 0 ? 0 : *cap == 1000 ? 1 : *cap == 2000 ? 2 : 3;
+        ++cell[k][late ? 1 : 0];
+        ++memo_cell[k][read_memo_arm(n) ? 1 : 0];
+        ++ref_cell[k][loop_code_ref_arm(n) ? 1 : 0];
     }
-    for (const auto& row : cell) {
-        for (const size_t k : row) {
-            CHECK(k > kBlocks / 8 * 95 / 100);
-            CHECK(k < kBlocks / 8 * 105 / 100);
+    const auto check_grid = [&](const size_t (&grid)[4][2]) {
+        for (const auto& row : grid) {
+            for (const size_t k : row) {
+                CHECK(k > kBlocks / 8 * 95 / 100);
+                CHECK(k < kBlocks / 8 * 105 / 100);
+            }
         }
-    }
+    };
+    check_grid(cell);
+    check_grid(memo_cell);
+    check_grid(ref_cell);
     // the flag alone, unless random
     c.respec_late_sweep_random = false;
     CHECK_FALSE(late_sweep_for(c, 5));

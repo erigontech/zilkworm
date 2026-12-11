@@ -110,11 +110,11 @@ inline bool respec_enabled(const BlockPipeline::Config& c) noexcept {
     return c.respec && c.respec_threads > 0 && c.reuse_mode != 0 && c.prewarm_threads > 1;
 }
 
-//! The block's release cap in microseconds when one is asked for: a draw from the choices (splitmix64 of the number), else
-//! the fixed one; unset: the ms cap / the race's default.
+//! The block's release cap in microseconds when one is asked for: a draw from the choices (its own salted hash of the number,
+//! independent of the other arms), else the fixed one; unset: the ms cap / the race's default.
 inline std::optional<uint32_t> exec_cap_us_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
     if (c.exec_start_cap_us_choices.empty()) return c.exec_start_cap_us;
-    return c.exec_start_cap_us_choices[splitmix64(number) % c.exec_start_cap_us_choices.size()];
+    return c.exec_start_cap_us_choices[exec_start_cap_arm(number, c.exec_start_cap_us_choices.size())];
 }
 
 //! The block's late-sweep arm: the flag, or under --respec-late-sweep random a draw by the number (independent of the cap's).
