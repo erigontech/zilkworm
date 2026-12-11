@@ -4075,10 +4075,16 @@ TEST_CASE("--engine-pin-first-byte: execute() takes no pin and no unpin when the
     REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
     const silkworm::Block block = make_tx_block(parent, {}, txs, probe.state_root);
 
-    // The HTTP server's pin of the worker, by hand: this thread is the engine's here.
+    // The HTTP server's pin of the worker, by hand, to a CPU that is NOT the engine's: from the
+    // engine CPU a re-pin would leave the same mask the check reads, and could not be seen.
+    int worker_cpu = -1;
+    for (int c = 0; c < CPU_SETSIZE && worker_cpu < 0; ++c) {
+        if (c != engine_cpu && CPU_ISSET(static_cast<size_t>(c), &startup)) worker_cpu = c;
+    }
+    REQUIRE(worker_cpu >= 0);
     cpu_set_t one;
     CPU_ZERO(&one);
-    CPU_SET(static_cast<size_t>(engine_cpu), &one);
+    CPU_SET(static_cast<size_t>(worker_cpu), &one);
     cpu_set_t before;
     REQUIRE(sched_getaffinity(0, sizeof(before), &before) == 0);
     if (sched_setaffinity(0, sizeof(one), &one) != 0) {
@@ -4103,7 +4109,7 @@ TEST_CASE("--engine-pin-first-byte: execute() takes no pin and no unpin when the
     REQUIRE(sched_getaffinity(0, sizeof(after), &after) == 0);
     (void)sched_setaffinity(0, sizeof(before), &before);  // the server's restore, here by hand
     CHECK(CPU_COUNT(&after) == 1);  // execute() neither re-pinned nor gave the server's pin back
-    CHECK(CPU_ISSET(static_cast<size_t>(engine_cpu), &after));
+    CHECK(CPU_ISSET(static_cast<size_t>(worker_cpu), &after));
 
     std::string line;
     std::istringstream lines{log};
