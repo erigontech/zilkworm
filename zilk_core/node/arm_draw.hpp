@@ -43,10 +43,15 @@ inline constexpr uint64_t kExtentPrefaultSalt = 0x7e2a91c4b3d6508full;
 inline constexpr uint64_t kReadMemoSalt = 0x3a8f05c5d1b7e94dull;
 inline constexpr uint64_t kLoopCodeRefSalt = 0x58cb4e2d7f109a61ull;
 inline constexpr uint64_t kPrewakeSalt = 0x27d4eb2f165667c5ull;
+inline constexpr uint64_t kExecStartCapSalt = 0x6a09e667f3bcc909ull;
 
 //! --respec-late-sweep random: the block's arm (1 = sweep kept going).
 inline bool late_sweep_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kLateSweepSalt) & 1) != 0; }
 inline bool read_memo_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kReadMemoSalt) & 1) != 0; }
+//! --exec-start-cap-us-choices: the block's index into the list (its own coin, independent of the other arms).
+inline uint64_t exec_start_cap_arm(uint64_t block_number, uint64_t n) noexcept {
+    return splitmix64(block_number ^ kExecStartCapSalt) % n;
+}
 //! --loop-code-ref random: the block's arm (1 = code bodies kept by reference).
 inline bool loop_code_ref_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kLoopCodeRefSalt) & 1) != 0; }
 //! --map3-async random: the block's arm (1 = the third round's map is filled off the engine thread).
