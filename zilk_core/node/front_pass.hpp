@@ -115,6 +115,13 @@ class FrontPass {
     //! --p4-certain: the block's arm, and its number for the meters. Both fixed at dispatch.
     bool certain() const noexcept { return st_ != nullptr && st_->certain; }
     uint64_t block_number() const noexcept { return st_ != nullptr ? st_->block_number : 0; }
+    //! --pool-senders: the block's arm, the senders the pool gave (hits), and the 1/64
+    //! recomputes that disagreed with it (a wrong one never stands; 0 expected always).
+    bool pool_senders() const noexcept { return st_ != nullptr && st_->pool_senders_arm; }
+    size_t pool_sender_hits() const noexcept { return st_ != nullptr ? st_->pool_sender_hits : 0; }
+    uint32_t pool_sender_bad() const noexcept {
+        return st_ != nullptr ? st_->pool_sender_bad.load(std::memory_order_relaxed) : 0;
+    }
     //! The transactions, after wait(). Leaves the pass empty of them; the
     //! hashes stay readable for the pool's stamp.
     std::vector<silkworm::Transaction> take_txs() noexcept;
@@ -163,6 +170,13 @@ class FrontPass {
         //! steady_clock ns: the driver past its gate, the pass sized, the first item, phase A's end (root in).
         std::atomic<int64_t> drv_ns{0}, sized_ns{0}, first_ns{0}, a_end_ns{0};
         std::atomic<int64_t> helped{0};  // phase A items the engine thread took
+        // --pool-senders: the arm; the pool's sender per hash it held (pool_held[i] = 1), filled by
+        // the driver after phase A; the hits, and the 1/64 recomputes that disagreed.
+        bool pool_senders_arm{false};
+        std::vector<evmc::address> pool_snd;
+        std::vector<uint8_t> pool_held;
+        size_t pool_sender_hits{0};
+        std::atomic<uint32_t> pool_sender_bad{0};
         std::mutex cv_mu;  // guards cv only; the flags are the truth
         std::condition_variable cv;
 

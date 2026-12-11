@@ -409,6 +409,23 @@ size_t TxPool::stamp_hashes(const std::vector<evmc::bytes32>& hashes, uint64_t h
     return n;
 }
 
+size_t TxPool::senders_for(const std::vector<evmc::bytes32>& hashes, std::vector<evmc::address>& senders,
+                         std::vector<uint8_t>& held) const {
+    const dbtrace::RoleScope role{dbtrace::kRoleTxPool};
+    std::lock_guard lk{mu_};
+    senders.assign(hashes.size(), evmc::address{});
+    held.assign(hashes.size(), 0);
+    size_t n = 0;
+    for (size_t i = 0; i < hashes.size(); ++i) {
+        if (const auto it = by_hash_.find(hashes[i]); it != by_hash_.end() && !evmc::is_zero(it->second->sender)) {
+            senders[i] = it->second->sender;
+            held[i] = 1;
+            ++n;
+        }
+    }
+    return n;
+}
+
 void TxPool::forget_included(const std::vector<evmc::bytes32>& hits) {
     std::lock_guard lk{mu_};
     for (const auto& h : hits) {

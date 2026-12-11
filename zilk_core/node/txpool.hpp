@@ -186,6 +186,14 @@ class TxPool {
                         std::vector<evmc::bytes32>* warmed, std::vector<evmc::bytes32>* hits,
                         std::vector<uint8_t>* stamped = nullptr,
                         std::vector<uint8_t>* warmed_marks = nullptr);
+    //! --pool-senders (front pass): the sender the pool recovered when it
+    //! admitted each hash it holds. The hash is keccak of the transaction's
+    //! own bytes, so a held hash is the same signed bytes and the same sender;
+    //! the caller sets it and recovers only the rest. `held->at(i)` = 1 where
+    //! a sender was given, `senders->at(i)` = it.
+    size_t senders_for(const std::vector<evmc::bytes32>& hashes, std::vector<evmc::address>& senders,
+                     std::vector<uint8_t>& held) const;
+
     //! Once the block is VALID: drop its transactions (stamp_block's `hits`).
     //! A hash replaced or evicted in between is simply not found.
     void forget_included(const std::vector<evmc::bytes32>& hits);

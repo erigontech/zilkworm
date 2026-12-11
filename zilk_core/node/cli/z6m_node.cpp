@@ -1024,6 +1024,14 @@ void usage() {
         "                         (default 1000000)\n"
         "  --chain-warm-chain-gas <n>\n"
         "                         ...and its gas limits sum >= n (default 8000000)\n"
+        "  --pool-senders <on|off|random>\n"
+        "                         with --front-overlap, a block transaction the txpool\n"
+        "                         already holds takes the sender the pool recovered when\n"
+        "                         it admitted it instead of recovering the signature again\n"
+        "                         (the hash is keccak of the transaction's own bytes, so a\n"
+        "                         held hash is the same signed bytes and the same sender).\n"
+        "                         Default off; random per block, VALID line pool_senders 0/1,\n"
+        "                         us.pool_sender_hits/pool_sender_bad\n"
         "  --absent-filter <off|on|verify>\n"
         "                         a bloom filter over the store's flat keys: a\n"
         "                         flat-cache miss it answers absent skips the mdbx\n"
@@ -1268,6 +1276,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool overcap_chains = false, overcap_chains_random = false;
     bool chain_warm = node_defaults::kChainWarm, chain_warm_random = false, chain_warm_given = false;  // --chain-warm
     uint64_t chain_warm_min_gas = 1'000'000, chain_warm_chain_gas = 8'000'000;
+    bool pool_senders = false, pool_senders_random = false, pool_senders_given = false;  // --pool-senders
     auto absent_filter = node_defaults::kAbsentFilter;  // --absent-filter off|on|verify
     uint64_t absent_build_pressure = AbsentPacer::kPressurePerSec;  // --absent-build-pressure
     std::string warm_record;  // --warm-record <dir>; empty = off
@@ -1601,6 +1610,13 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--chain-warm-chain-gas") {
             if (!num("--chain-warm-chain-gas", chain_warm_chain_gas, 0, kAnyValue)) return 2;
+        }
+        else if (a == "--pool-senders") {
+            const auto k = parse_knob(next("--pool-senders"), /*allow_random=*/true);
+            if (!k) { std::fprintf(stderr, "--pool-senders: on, off or random\n"); return 2; }
+            pool_senders = *k == Knob::On;
+            pool_senders_random = *k == Knob::Random;
+            pool_senders_given = true;
         }
         else if (a == "--overcap-chains") {
             const auto k = parse_knob(next("--overcap-chains"), /*allow_random=*/true);
@@ -2270,6 +2286,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (p4_certain_given && (p4_certain || p4_certain_random) && !front_overlap) {
         warn("--p4-certain has no effect without --front-overlap");
     }
+    if (pool_senders_given && (pool_senders || pool_senders_random) && !front_overlap) {
+        warn("--pool-senders has no effect without --front-overlap");
+    }
     if (catchup_commit_batch == 0) {
         // The point of the mode is a store nothing touches. A range apply or a
         // per-block catch-up would write it behind the pipeline's back -- the
@@ -2468,6 +2487,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.chain_warm_random = chain_warm_random;
     pc.chain_warm_min_gas = chain_warm_min_gas;
     pc.chain_warm_chain_gas = chain_warm_chain_gas;
+    pc.pool_senders = pool_senders;
+    pc.pool_senders_random = pool_senders_random;
     pc.warm_reads_late = warm_reads_late;
     pc.warm_reads_random = warm_reads_random;
     pc.absent_filter = absent_filter;
@@ -2520,6 +2541,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("catchup_commit_mem_auto", pc.catchup_commit_mem_auto);
         pr("catchup_commit_mem_bytes", pc.catchup_commit_mem_bytes);
         pr("chain_warm", pc.chain_warm + 2 * pc.chain_warm_random);
+        pr("pool_senders", pc.pool_senders + 2 * pc.pool_senders_random);
         pr("coalesce_meter", pc.coalesce_meter);
         pr("code_readahead", pc.code_readahead + 2 * pc.code_readahead_random);
         pr("early_storage_fold", pc.early_storage_fold);

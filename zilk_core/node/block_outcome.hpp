@@ -114,6 +114,8 @@ struct Outcome {
         uint32_t overcap_chains{0}, overcap_txs_run{0};
         //! --chain-warm: warm-only runs started, their reads that reached mdbx (the cache fills), their summed wall (us).
         uint32_t chain_warm_txs{0}, chain_warm_reads{0}, chain_warm_us{0};
+        //! --pool-senders: the senders the pool gave the front pass, and the 1/64 recomputes that disagreed (0 expected).
+        uint32_t pool_sender_hits{0}, pool_sender_bad{0};
         //! The pass's tail: when half and nine tenths of the captures had published (spec_t50_us/spec_t90_us).
         uint32_t spec_t50_us{0}, spec_t90_us{0};
         //! What the pass had to work through, its tail, the misses and the race's waits
@@ -514,6 +516,8 @@ struct Outcome {
     std::optional<bool> overcap_arm;
     //! The block's --chain-warm arm when the flag is on or random and the block was speculated; unset otherwise.
     std::optional<bool> chain_warm_arm;
+    //! The block's --pool-senders arm when the flag is on or random and a front pass ran; unset otherwise.
+    std::optional<bool> pool_senders_arm;
     //! The block's --warm-reads arm when the flag is late or random (1 = the read-only paths warm after the reply); unset
     //! otherwise.
     std::optional<bool> warm_reads_arm;

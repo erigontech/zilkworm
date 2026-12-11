@@ -634,6 +634,12 @@ class BlockPipeline {
         //! Random: per block, VALID line `chain_warm`, meters us.parts chain_warm_{txs,reads,us}.
         bool chain_warm{false}, chain_warm_random{false};
         uint64_t chain_warm_min_gas{1'000'000}, chain_warm_chain_gas{8'000'000};
+        //! --pool-senders: the front pass takes the sender the pool recovered when it admitted a
+        //! transaction instead of recovering it again -- the hash is keccak of the transaction's own
+        //! bytes, so a held hash is the same signed bytes and the same sender (every 64th is
+        //! recomputed and a disagreeing one replaced). Needs --front-overlap.
+        //! Random: per block, VALID line `pool_senders`, meters us.pool_sender_{hits,bad}.
+        bool pool_senders{false}, pool_senders_random{false};
     };
 
     BlockPipeline(HostDb& db, Config cfg);
@@ -1220,6 +1226,8 @@ class BlockPipeline {
     void sdrv_loop_();
     void front_run_(FrontPass::State& st);
     void front_stream_run_(FrontPass::State& st);
+    //! --pool-senders: fill the pass's sender per hash the pool holds (the driver thread, after phase A).
+    void front_pool_senders_(FrontPass::State& st);
     //! --p4-certain: after a front pass's senders, hand its certain keys to the reader pool (the driver thread).
     void certain_front_(FrontPass::State& st);
     //! The threads of the re-speculation (Config::respec_threads; null when it is off), and the thread that drives them
