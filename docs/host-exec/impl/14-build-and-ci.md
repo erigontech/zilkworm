@@ -48,6 +48,13 @@ if(ZILK_HOST_EXEC)
 endif()
 ```
 
+**Host node instruction set.** With `ZILK_HOST_EXEC=ON` on x86-64, the build adds
+`-march=x86-64-v3` (AVX2/BMI2/FMA) to every target, evmone's bn254 precompiles included:
+-16% ecMul, -14% ecPairing, ~5 ms per rollup proof block (`harness/notes/bn254-perf.md`).
+The shipped host binaries therefore **need an x86-64-v3 CPU** (both node machines qualify).
+`-DZ6M_HOST_MARCH=OFF` builds portable binaries; guest/zkVM and non-x86 builds never get
+the flag.
+
 **The link-time backstop.** `zilk_core/core/common/host_exec.hpp`:
 
 ```cpp

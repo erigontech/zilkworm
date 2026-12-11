@@ -73,6 +73,9 @@ endif()
 # propagates to every consumer. See temp/impl/14-build-and-ci.md.
 option(ZILK_HOST_EXEC "Build the host-execution / witness-generator node path" OFF)
 option(ZILK_NODE "Build the z6m_node binary (implies ZILK_HOST_EXEC)" OFF)
+# Host node binaries need an x86-64-v3 CPU (AVX2/BMI2/FMA): -16% ecMul, -14% ecPairing
+# on the proof path (harness/notes/bn254-perf.md). Guest/non-x86 builds keep it off.
+option(Z6M_HOST_MARCH "Compile the host node for x86-64-v3 CPUs" ON)
 
 if(ZILK_NODE AND NOT ZILK_HOST_EXEC)
   message(FATAL_ERROR "ZILK_NODE requires ZILK_HOST_EXEC=ON")
@@ -96,6 +99,18 @@ get_filename_component(SILKWORM_MAIN_DIR . ABSOLUTE)
 set(SILKWORM_MAIN_SRC_DIR "${SILKWORM_MAIN_DIR}/zilk_core")
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/compiler_settings.cmake)
+
+# Build-level, not target-level: the win is in evmone's bn254 precompiles (third_party). Applies
+# only to the ZILK_HOST_EXEC configuration; the guest build never sees it.
+if(ZILK_HOST_EXEC AND Z6M_HOST_MARCH)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" AND NOT CMAKE_CROSSCOMPILING AND NOT AIRBENDER
+     AND "${CMAKE_CXX_COMPILER_ID}" MATCHES "^(GNU|Clang|AppleClang)$")
+    add_compile_options(-march=x86-64-v3)
+    message(STATUS "zilkworm: host node -march=x86-64-v3")
+  else()
+    message(STATUS "zilkworm: host node -march=x86-64-v3 skipped (${CMAKE_SYSTEM_PROCESSOR}, ${CMAKE_CXX_COMPILER_ID})")
+  endif()
+endif()
 
 add_subdirectory(third_party)
 
