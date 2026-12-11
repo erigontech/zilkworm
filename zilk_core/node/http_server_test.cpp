@@ -10,6 +10,9 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 #include <chrono>
 #include <mutex>
@@ -385,4 +388,111 @@ TEST_CASE("HttpServer stamps the request's legs and hands the reply leg to the n
         CHECK(seen.reply_us < 1'000'000);
     }
     s.stop();
+}
+
+TEST_CASE("HttpServer pins the worker at the request's first body byte and gives the mask back after the reply",
+          "[node][http]") {
+#ifndef __linux__
+    SUCCEED("no CPU affinity off Linux");
+#else
+    cpu_set_t startup;
+    REQUIRE(sched_getaffinity(0, sizeof(startup), &startup) == 0);
+    if (CPU_COUNT(&startup) < 2) {
+        SUCCEED("one CPU: nothing to pin away from");
+        return;
+    }
+    int engine_cpu = -1;
+    for (int c = 0; c < CPU_SETSIZE && engine_cpu < 0; ++c) {
+        if (CPU_ISSET(static_cast<size_t>(c), &startup)) engine_cpu = c;
+    }
+    // The cases that need a real pin are skipped where this process cannot take one.
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    CPU_SET(static_cast<size_t>(engine_cpu), &one);
+    cpu_set_t saved;
+    REQUIRE(sched_getaffinity(0, sizeof(saved), &saved) == 0);
+    if (sched_setaffinity(0, sizeof(one), &one) != 0) {
+        SUCCEED("this process cannot be pinned");
+        return;
+    }
+    (void)sched_setaffinity(0, sizeof(saved), &saved);
+
+    struct Seen {
+        int calls{0}, pinned{0}, unpinned{0}, bad{0}, coin_bad{0}, threw{0};
+    } seen;
+    // One worker, one connection: the mask a request leaves is the next request's entry. The handler reads
+    // the mask it was called under and the arm the server drew (cl_stamps), and throws once on a pinned
+    // request: the reply is the internal-error one and the mask must still come back.
+    ServerConfig cfg{};
+    cfg.port = 0;
+    cfg.workers = 1;
+    cfg.pin_first_byte = Knob::Random;
+    cfg.pin_engine_cpu = engine_cpu;
+    HttpServer s{cfg, [&seen, &startup, engine_cpu](std::string_view) {
+        const int call = seen.calls++;
+        if (cl_stamps.pin_draw != (pin_first_byte_arm(static_cast<uint64_t>(call)) ? 1 : 0)) {
+            ++seen.coin_bad;  // the arm the handler sees is this POST's own draw
+        }
+        cpu_set_t mask;
+        const bool got = sched_getaffinity(0, sizeof(mask), &mask) == 0;
+        if (cl_stamps.pin_draw == 1) {
+            if (got && CPU_COUNT(&mask) == 1 && CPU_ISSET(static_cast<size_t>(engine_cpu), &mask)) {
+                ++seen.pinned;  // the pin is live inside the handler
+            }
+            if (seen.threw == 0) {
+                ++seen.threw;
+                throw std::runtime_error{"after the pin"};  // the first pinned request: the server answers an internal error
+            }
+        } else if (cl_stamps.pin_draw == 0) {
+            if (got && CPU_COUNT(&mask) == CPU_COUNT(&startup)) {
+                ++seen.unpinned;  // the previous request's pin was given back after its reply
+            } else {
+                ++seen.bad;
+            }
+        }
+        return std::string{"{}"};
+    }};
+    REQUIRE(s.start().has_value());
+
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    REQUIRE(fd >= 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(s.port());
+    ::inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    timeval tv{};
+    tv.tv_sec = 5;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    REQUIRE(::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0);
+    const auto req = post("{}");
+    for (int call = 0; call < 8; ++call) {
+        size_t sent = 0;
+        while (sent < req.size()) {
+            const ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, MSG_NOSIGNAL);
+            REQUIRE(n > 0);
+            sent += static_cast<size_t>(n);
+        }
+        std::string out;
+        char buf[4096];
+        while (true) {
+            const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
+            if (n <= 0) break;
+            out.append(buf, static_cast<size_t>(n));
+            if (const size_t hdr = out.find("\r\n\r\n"); hdr != std::string::npos) {
+                const size_t cl = out.find("Content-Length: ");
+                if (cl == std::string::npos) break;
+                if (out.size() - (hdr + 4) >= std::stoul(out.substr(cl + 16))) break;
+            }
+        }
+        REQUIRE(status_of(out) == 200);
+        if (call == 2) REQUIRE(out.find("internal error") != std::string::npos);  // the throw after the pin
+    }
+    ::close(fd);
+    CHECK(seen.pinned > 0);    // both arms of the draw appear in eight requests
+    CHECK(seen.unpinned > 0);
+    CHECK(seen.bad == 0);      // an unpinned request always saw the full mask, a throw included
+    CHECK(seen.coin_bad == 0);  // the logged arm is the request's own POST's draw
+    CHECK(seen.threw == 1);
+    s.stop();
+#endif
 }

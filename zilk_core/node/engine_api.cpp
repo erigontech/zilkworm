@@ -1476,6 +1476,8 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                      : std::string{}) +
                                 (job.out.exec_cap_us ? ",\"cap_us\":" + std::to_string(*job.out.exec_cap_us) : std::string{}) +
                                 (job.out.srace_arm ? ",\"srace\":" + std::to_string(*job.out.srace_arm ? 1 : 0) : std::string{}) +
+                                // --engine-pin-first-byte random: the request's arm (1 = pinned at the first body byte).
+                                (job.pin_fb != 2 ? ",\"pin_fb\":" + std::to_string(job.pin_fb) : std::string{}) +
                                 (job.out.srace ? ",\"srace_n\":" + std::to_string(job.out.srace->n) +
                                                  ",\"srace_ser\":" + std::to_string(job.out.srace->ser) +
                                                  ",\"srace_wkr\":" + std::to_string(job.out.srace->wkr) +
@@ -1636,6 +1638,7 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 // server-side round trip.
                                 ",\"cl_us\":{\"read\":" + std::to_string(job.cl_read_us) +
                                 ",\"jwt\":" + std::to_string(job.cl_jwt_us) +
+                                ",\"pin\":" + std::to_string(job.cl_pin_us) +
                                 ",\"parse\":" + std::to_string(parse_us) +
                                 ",\"dispatch\":" + std::to_string(dispatch_us) +
                                 ",\"reply\":" + std::to_string(job.cl_reply_us) +
@@ -2531,6 +2534,9 @@ std::string EngineApi::handle(std::string_view body) {
     // The JWT is checked from the headers, so its leg ends where the body's read begins.
     const uint32_t cl_jwt_us = stamped ? cl_us_between(cl.first_byte, cl.jwt_done) : 0;
     const uint32_t cl_read_us = stamped ? cl_us_between(cl.jwt_done, cl.body_done) : 0;
+    // --engine-pin-first-byte: the arm the server drew (random) and what the pin cost, inside the read leg.
+    const uint8_t pin_fb = cl.pin_draw;
+    const uint32_t cl_pin_us = cl.pin_us;
     // --prewake's two legs: first byte -> wake (what the server spent before waking) and
     // wake -> this handler's entry (the lead the wake had before anything of the payload ran).
     const bool woken = pws.mode != 0 && pws.on != 0;
@@ -3229,6 +3235,8 @@ std::string EngineApi::handle(std::string_view body) {
                 job.cl_jwt_us = cl_jwt_us;
                 job.cl_reply_us = cl_stamps.prev_reply_us;
                 job.cl_reply_block = cl_stamps.prev_reply_block;
+                job.pin_fb = pin_fb;
+                job.cl_pin_us = cl_pin_us;
                 job.prewake_mode = pws.mode;
                 job.prewake = pws.on;
                 job.prewake_woken = pws.woken;

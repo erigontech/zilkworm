@@ -41,6 +41,7 @@
 #include <zilk_core/core/rlp/encode.hpp>
 #include <zilk_core/dev/root_checker.hpp>
 #include <zilk_core/node/arm_draw.hpp>
+#include <zilk_core/node/cl_stamps.hpp>  // --engine-pin-first-byte: the server's request pin
 #include <zilk_core/node/bundle_assembler.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
 #include <zilk_core/node/index_trie.hpp>
@@ -1107,7 +1108,10 @@ FrontPass BlockPipeline::front_begin(std::vector<silkworm::Bytes>* raw_txs, uint
     FrontPass p;
     p.st_ = st;
     try {
-        p.driver_ = std::thread([this, st] { front_run_(*st); });
+        p.driver_ = std::thread([this, st] {
+            cpus::restore_startup();  // made by the engine thread: not its pin (--engine-pin-first-byte too)
+            front_run_(*st);
+        });
     } catch (...) {
         // No thread to be had: run the same work here, before the engine
         // thread moves on -- the pass waits never wait for anything then, and
@@ -1448,6 +1452,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     // mask back after it. The pin used to stay for the thread's life, on the
     // assumption that it does engine work only; the catch-up thread also applies
     // diffs, and the reader threads that starts inherited the single CPU.
+    // --engine-pin-first-byte: the HTTP server pinned this thread at the request's
+    // first body byte and gives the mask back after the reply, so neither the pin nor
+    // its unpin is serialized before the reply here.
+    const bool server_pin = cl_stamps.pin_on != 0;
     struct EnginePin {
         Outcome& o;
         const std::chrono::steady_clock::time_point& from;
@@ -1462,13 +1470,14 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         }
     } engine_pin{out, t_exit1};
     const auto t_pin0 = std::chrono::steady_clock::now();
-    if (cfg_.engine_cpu >= 0 && sched_getaffinity(0, sizeof(engine_pin.before), &engine_pin.before) == 0) {
+    if (!server_pin && cfg_.engine_cpu >= 0 &&
+        sched_getaffinity(0, sizeof(engine_pin.before), &engine_pin.before) == 0) {
         cpu_set_t set;
         CPU_ZERO(&set);
         CPU_SET(static_cast<size_t>(cfg_.engine_cpu), &set);
         engine_pin.active = sched_setaffinity(0, sizeof(set), &set) == 0;
     }
-    out.us.ent_pin_us = static_cast<uint32_t>(
+    out.us.ent_pin_us = server_pin ? 0 : static_cast<uint32_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t_pin0).count());
 #endif
     engine_tid_.store(this_tid(), std::memory_order_relaxed);

@@ -74,6 +74,7 @@
 #include <zilk_core/core/types/transaction.hpp>
 #include <zilk_core/node/block_pipeline.hpp>
 #include <zilk_core/node/cache_persist.hpp>
+#include <zilk_core/node/cl_stamps.hpp>  // --engine-pin-first-byte: the server's pin, by hand
 #include <zilk_core/node/engine_api.hpp>
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
@@ -4041,6 +4042,82 @@ TEST_CASE("The VALID line of engine_newPayload carries the serial pass's meter a
             CHECK(j["refault"][k].get<int64_t>() >= 0);
         }
     }
+}
+
+TEST_CASE("--engine-pin-first-byte: execute() takes no pin and no unpin when the server pinned the worker",
+          "[node][flatcache][pipeline][engine][pin]") {
+#ifndef __linux__
+    SUCCEED("no CPU affinity off Linux");
+#else
+    cpu_set_t startup;
+    REQUIRE(sched_getaffinity(0, sizeof(startup), &startup) == 0);
+    if (CPU_COUNT(&startup) < 2) {
+        SUCCEED("one CPU: nothing to pin away from");
+        return;
+    }
+    int engine_cpu = -1;
+    for (int c = 0; c < CPU_SETSIZE && engine_cpu < 0; ++c) {
+        if (CPU_ISSET(static_cast<size_t>(c), &startup)) engine_cpu = c;
+    }
+    TxPair pair{kAmple, /*with_pool=*/false, /*cached_fallback_every=*/0, /*respec=*/false, /*reuse_mode=*/2,
+                 /*respec_delay_us=*/0, /*acct_fold=*/BlockPipeline::Config{}.parallel_account_fold,
+                 /*respec_rounds=*/2, /*witness_defer=*/0, /*log_detail=*/true,
+                 [engine_cpu](BlockPipeline::Config& pc) { pc.engine_cpu = engine_cpu; }};  // the pipeline would pin
+    std::mt19937_64 rng{99};
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < pair.signers.size(); ++i) {
+        fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
+    }
+    pair.run(fund, {});
+    const auto txs = pair.random_txs(rng, 8);
+    const auto parent = pair.plain.header(pair.number);
+    const auto probe = pair.plain.pipe->execute(make_tx_block(parent, {}, txs, evmc::bytes32{}));  // learns the root
+    REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+    const silkworm::Block block = make_tx_block(parent, {}, txs, probe.state_root);
+
+    // The HTTP server's pin of the worker, by hand: this thread is the engine's here.
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    CPU_SET(static_cast<size_t>(engine_cpu), &one);
+    cpu_set_t before;
+    REQUIRE(sched_getaffinity(0, sizeof(before), &before) == 0);
+    if (sched_setaffinity(0, sizeof(one), &one) != 0) {
+        SUCCEED("this process cannot be pinned");
+        return;
+    }
+
+    EngineApi api{*pair.cached.pipe, *pair.cached.db, pair.cached.chain};
+    cl_stamps.pin_on = 1;
+    cl_stamps.pin_us = 4242;
+    std::string reply;
+    std::string log;
+    {
+        CoutCapture capture;
+        reply = api.handle(new_payload_request(block).dump());
+        log = capture.text();
+    }
+    cl_stamps.pin_on = 0;
+    cl_stamps.pin_us = 0;
+
+    cpu_set_t after;
+    REQUIRE(sched_getaffinity(0, sizeof(after), &after) == 0);
+    (void)sched_setaffinity(0, sizeof(before), &before);  // the server's restore, here by hand
+    CHECK(CPU_COUNT(&after) == 1);  // execute() neither re-pinned nor gave the server's pin back
+    CHECK(CPU_ISSET(static_cast<size_t>(engine_cpu), &after));
+
+    std::string line;
+    std::istringstream lines{log};
+    for (std::string l; std::getline(lines, l);) {
+        if (l.find("\"newPayload\":\"VALID\"") != std::string::npos) line = l;
+    }
+    REQUIRE_FALSE(line.empty());
+    const auto answer = nlohmann::json::parse(reply);
+    CHECK(answer["result"]["status"] == "VALID");
+    const auto j = nlohmann::json::parse(line.substr(line.find('{')));
+    // The server's pin is the request's; the pipeline took none of its own, and gave none back.
+    CHECK(j["us"]["parts"]["ent_pin_us"] == 0);
+    CHECK(j["us"]["parts"]["exit_pin_us"] <= 50);  // the guards only: no unpin
+#endif
 }
 
 TEST_CASE("Plan 4 meters over a pipeline: double read, re-exec classes, static cold misses, exec tail clocks",
