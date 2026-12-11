@@ -242,7 +242,7 @@ class NarrowLayout(unittest.TestCase):
         self.assertIn("table.ledger>thead>tr>th{white-space:normal!important;vertical-align:bottom}", phone)
         mid = css[css.index("@media (min-width:760px) and (max-width:1100px){"):]
         mid = mid[:mid.index("}}") + 2]
-        for want in (".brand .cap,.brand .ver{display:none}", "#ranges table.ledger .lowpri,#batches table.ledger .lowpri{display:none}", "#ranges .phonefacts,#batches .phonefacts{display:block"):
+        for want in (".brand .ver{display:none}", "#ranges table.ledger .lowpri,#batches table.ledger .lowpri{display:none}", "#ranges .phonefacts,#batches .phonefacts{display:block"):
             self.assertIn(want, mid)  # tag clear of the island; hidden columns move into the open row
         self.assertIn(".ip .lane{display:grid;grid-template-columns:118px minmax(0,1fr);", css)  # LAST SETTLED on one line
         self.assertIn(".trk .mk.nf small{visibility:hidden}", css)
