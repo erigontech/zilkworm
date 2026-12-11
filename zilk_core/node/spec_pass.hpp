@@ -215,6 +215,14 @@ inline uint64_t scout_auto_step(uint64_t packed, uint64_t fault_ns, uint64_t fau
     return s.pack();
 }
 
+//! --barrier-frontier's rule: the barrier could release the serial pass now when the first capture still to come
+//! (`first`) is so far ahead that the pass cannot reach it before the cap -- first * lap >= cap - elapsed, the
+//! cap and the elapsed from the stage's start, lap the serial pass's us per transaction. No cap or no lap: never.
+inline bool frontier_release_due(uint64_t cap_us, uint64_t elapsed_us, uint32_t lap_us, size_t first) noexcept {
+    if (cap_us == 0 || lap_us == 0) return false;
+    return first * lap_us >= (cap_us > elapsed_us ? cap_us - elapsed_us : 0);
+}
+
 //! One block's speculative pass, owned by the block (BlockHeld's last member, so its destructor joins the
 //! pass's threads before any other BlockHeld member goes). The members are the locals execute() used to
 //! hold for the pass (step 16b); execute() binds nothing to them, it calls the methods and reads the
@@ -408,6 +416,34 @@ struct SpecPass {
     std::atomic<bool> pass_started{false};
     std::optional<uint64_t> release_cap_us;  //!< the release cap, from t_stage0 (launch)
     clock::time_point t_stage0{};
+    //! --barrier-frontier (step 0: the meter only). The rule: with the cap as the deadline, the barrier
+    //! could release the serial pass once the first capture still to come is far enough that the pass
+    //! cannot reach it before the cap -- first index * lap >= cap - elapsed -- with lap the EWMA of the
+    //! serial pass's us per transaction. The meter prints the release, the wait it would save and the
+    //! captures that would publish after the pass reached them; barrier_holds is unchanged, nothing releases.
+    struct Frontier {
+        bool on{false};
+        uint64_t cap_us{0};  //!< the cap, from the stage's start (0: none, the rule cannot fire)
+        uint64_t base_us{0};  //!< t_launch0 - t_stage0: the rule's clock, from the launch
+        uint32_t lap_us{0};   //!< the EWMA of the serial pass's us per transaction (the pipeline's, past blocks)
+        size_t cursor{0};     //!< the first capture still to come (kPending): only moves forward
+        bool fired{false};
+        uint64_t fire_us{0};  //!< the rule's release, us after t_launch0
+        //! One poll, `elapsed_us` after the launch.
+        void poll(const silkworm::ReuseTable& table, uint64_t elapsed_us) noexcept {
+            if (fired || lap_us == 0) return;
+            const size_t n = table.size();
+            while (cursor < n && table.capture_state(cursor) != silkworm::ReuseTable::CaptureState::kPending) {
+                ++cursor;
+            }
+            if (cursor >= n) return;
+            if (frontier_release_due(cap_us, base_us + elapsed_us, lap_us, cursor)) {
+                fired = true;
+                fire_us = elapsed_us;
+            }
+        }
+    };
+    Frontier frontier;
     //! The barrier's hold: true while it would still keep the serial pass back (no cap reached, workers left).
     bool barrier_holds() const noexcept {
         if (release_cap_us && static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(

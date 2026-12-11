@@ -41,6 +41,7 @@
 #include <zilk_core/core/rlp/encode.hpp>
 #include <zilk_core/dev/root_checker.hpp>
 #include <zilk_core/node/arm_draw.hpp>
+#include <zilk_core/node/cl_stamps.hpp>  // --engine-pin-first-byte: the server's request pin
 #include <zilk_core/node/bundle_assembler.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
 #include <zilk_core/node/index_trie.hpp>
@@ -1107,7 +1108,10 @@ FrontPass BlockPipeline::front_begin(std::vector<silkworm::Bytes>* raw_txs, uint
     FrontPass p;
     p.st_ = st;
     try {
-        p.driver_ = std::thread([this, st] { front_run_(*st); });
+        p.driver_ = std::thread([this, st] {
+            cpus::restore_startup();  // made by the engine thread: not its pin (--engine-pin-first-byte too)
+            front_run_(*st);
+        });
     } catch (...) {
         // No thread to be had: run the same work here, before the engine
         // thread moves on -- the pass waits never wait for anything then, and
@@ -1448,6 +1452,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     // mask back after it. The pin used to stay for the thread's life, on the
     // assumption that it does engine work only; the catch-up thread also applies
     // diffs, and the reader threads that starts inherited the single CPU.
+    // --engine-pin-first-byte: the HTTP server pinned this thread at the request's
+    // first body byte and gives the mask back after the reply, so neither the pin nor
+    // its unpin is serialized before the reply here.
+    const bool server_pin = cl_stamps.pin_on != 0;
     struct EnginePin {
         Outcome& o;
         const std::chrono::steady_clock::time_point& from;
@@ -1462,13 +1470,14 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         }
     } engine_pin{out, t_exit1};
     const auto t_pin0 = std::chrono::steady_clock::now();
-    if (cfg_.engine_cpu >= 0 && sched_getaffinity(0, sizeof(engine_pin.before), &engine_pin.before) == 0) {
+    if (!server_pin && cfg_.engine_cpu >= 0 &&
+        sched_getaffinity(0, sizeof(engine_pin.before), &engine_pin.before) == 0) {
         cpu_set_t set;
         CPU_ZERO(&set);
         CPU_SET(static_cast<size_t>(cfg_.engine_cpu), &set);
         engine_pin.active = sched_setaffinity(0, sizeof(set), &set) == 0;
     }
-    out.us.ent_pin_us = static_cast<uint32_t>(
+    out.us.ent_pin_us = server_pin ? 0 : static_cast<uint32_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t_pin0).count());
 #endif
     engine_tid_.store(this_tid(), std::memory_order_relaxed);
@@ -2082,6 +2091,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         auto& warm_queue = held->warm_queue;  // engaged when the warming is shared (SpecPass::launch)
         auto& spec_chains = held->spec_chains;
         if (speculate) {
+            // --barrier-frontier: the block's arm and the lap the rule reads (the EWMA of past blocks).
+            const bool fr_arm = cfg_.barrier_frontier == Knob::On ||
+                                 (cfg_.barrier_frontier == Knob::Random &&
+                                  barrier_frontier_arm(block.header.number));
+            if (cfg_.barrier_frontier == Knob::Random) out.frontier_arm = fr_arm;
+            sp.frontier.on = fr_arm;
+            sp.frontier.lap_us = frontier_lap_us_;
             // The pass: the block's sender chains, the workers set on the pool by the launcher thread, and
             // the barrier wait -- released when every worker has run, or at the cap (the race).
             sp.launch(*spec_lim, t_pre);
@@ -2348,6 +2364,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             }
             out.reuse_first_mismatch = rs.first_mismatch;
             out.us.ser = serial_figures(reuse_table->ser);
+            // --barrier-frontier: the lap the next block's rule reads (us per transaction, EWMA 1/8).
+            if (cfg_.barrier_frontier != Knob::Off && !block.transactions.empty()) {
+                const auto lap = static_cast<int64_t>(out.us.ser.loop / block.transactions.size());
+                const auto was = static_cast<int64_t>(frontier_lap_us_);
+                frontier_lap_us_ = static_cast<uint32_t>(std::max<int64_t>(0, was == 0 ? lap : was + (lap - was) / 8));
+            }
             // The rebase lap's split (DirectState's probe meter, ns -> us like serial_figures).
             out.us.ser.slot_note = static_cast<uint32_t>(std::min<uint64_t>(state.probe_slot_note_ns() / 1000, UINT32_MAX));
             out.us.ser.slot_notes = state.probe_slot_notes();
@@ -2822,6 +2844,17 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             }
         }
         const auto t_pfj = clock::now();  // the speculative workers are done
+        // --barrier-frontier: every capture is in: the ones the pass would have reached at the rule's release
+        // before they published. The rule's release is us after t_launch0, as pub_us is.
+        if (sp.frontier.on && sp.frontier.fired && reuse_table) {
+            const size_t n = reuse_table->size();
+            uint32_t late = 0;
+            for (size_t i = 0; i < n; ++i) {
+                const auto p = reuse_table->pub_us(i);
+                if (p && *p > sp.frontier.fire_us + i * sp.frontier.lap_us) ++late;
+            }
+            out.us.frontier_late = late;
+        }
         auto t_pfw = t_pfj;               // the job list is built
         if (cfg_.prefetch_threads > 1) {
             // The keys themselves, raw: a keccak per account and slot (~0.5 ms

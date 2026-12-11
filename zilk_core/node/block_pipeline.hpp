@@ -25,6 +25,7 @@
 #include <zilk_core/core/state_zz/direct_state.hpp>
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/dev/parallel_folds.hpp>
+#include <zilk_core/node/arm_draw.hpp>  // Knob (--barrier-frontier)
 #include <zilk_core/node/block_outcome.hpp>
 #include <zilk_core/node/ancestor_cache.hpp>
 #include <zilk_core/node/absence_filter.hpp>
@@ -618,6 +619,11 @@ class BlockPipeline {
         //! a page, so the drive reads them together. Random: per block, VALID line `code_ra`,
         //! meters us.parts code_ra_{n,pages}.
         bool code_readahead{false}, code_readahead_random{false};
+        //! --barrier-frontier: step 0, the meter only -- the speculative barrier's early release as if the serial
+        //! pass started once the first capture still to come is further ahead than the cap (first * lap >= cap -
+        //! elapsed, lap the EWMA of the serial pass's us per transaction); nothing releases. Random: per block,
+        //! VALID line `frontier` 0/1; meters us.parts frontier_{us,save_us,late}.
+        Knob barrier_frontier{Knob::Off};
         //! --extent-prefault: what a region lookup advises before its binary search -- on = the whole extent,
         //! slots = the header page and the slot table, off = nothing. Random: per block, one of the three by
         //! its number. VALID line `extent_prefault` 0/1/2 when not left unset; meters us.parts
@@ -1107,6 +1113,9 @@ class BlockPipeline {
     WriteCoalescingMeter coalesce_;
     //! What one lap mark of the serial pass's meter costs here, measured when the pipeline is made (0: meter off).
     uint32_t serial_mark_ns_{0};
+    //! --barrier-frontier: the EWMA of the serial pass's us per transaction, from the blocks before this one
+    //! (0: unseeded, the rule cannot fire). Updated after each block's serial pass when the flag is on.
+    uint32_t frontier_lap_us_{0};
 
     //! Commit one write set in the calling thread; records timing.
     Result<void> commit_now(const BlockWriteSet& ws, uint64_t number);

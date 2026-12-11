@@ -995,6 +995,20 @@ void usage() {
         "                         one readahead (no copy; a value in one page, no call).\n"
         "                         Default on; random per block, VALID line code_ra 0/1,\n"
         "                         us.parts code_ra_n/code_ra_pages\n"
+        "  --engine-pin-first-byte <on|off|random>\n"
+        "                         with --engine-cpu: the HTTP worker pins itself to that CPU at\n"
+        "                         the request's first body byte (the pin hides under the body's\n"
+        "                         receive) and gets its mask back once the reply is written; the\n"
+        "                         pipeline then takes no pin of its own at execute()'s entry.\n"
+        "                         Default off; random per request, VALID line pin_fb 0/1,\n"
+        "                         cl_us.pin the pin's cost\n"
+        "  --barrier-frontier <on|off|random>\n"
+        "                         step 0, print only: the speculative barrier's early release as if\n"
+        "                         the serial pass started when the first capture still to come is\n"
+        "                         further ahead than the cap (first * lap >= cap - elapsed):\n"
+        "                         prints its release time, the wait it would save and the captures\n"
+        "                         that would come late, us.parts frontier_*; releases nothing.\n"
+        "                         Default off; random per block, VALID line frontier 0/1\n"
         "  --overcap-chains <on|off|random>\n"
         "                         a sender chain whose declared gas sums over the block's\n"
         "                         limit is left out of the speculative pass whole; admit it\n"
@@ -1256,6 +1270,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     uint32_t scout_miss_budget = 0;
     bool scout_miss_budget_random = false;
     bool code_readahead = node_defaults::kCodeReadahead, code_readahead_random = false;
+    Knob engine_pin_first_byte = Knob::Off;  // --engine-pin-first-byte
+    Knob barrier_frontier = Knob::Off;       // --barrier-frontier (step 0: the meter runs, nothing releases)
     bool extent_prefault_random = false;  // --extent-prefault random; the open-time mode stays in dbo.extent_prefault
     bool overcap_chains = false, overcap_chains_random = false;
     bool chain_warm = node_defaults::kChainWarm, chain_warm_random = false, chain_warm_given = false;  // --chain-warm
@@ -1575,6 +1591,16 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (!k) { std::fprintf(stderr, "--code-readahead: on, off or random\n"); return 2; }
             code_readahead = *k == Knob::On;
             code_readahead_random = *k == Knob::Random;
+        }
+        else if (a == "--engine-pin-first-byte") {
+            const auto k = parse_knob(next("--engine-pin-first-byte"), /*allow_random=*/true);
+            if (!k) { std::fprintf(stderr, "--engine-pin-first-byte: on, off or random\n"); return 2; }
+            engine_pin_first_byte = *k;
+        }
+        else if (a == "--barrier-frontier") {
+            const auto k = parse_knob(next("--barrier-frontier"), /*allow_random=*/true);
+            if (!k) { std::fprintf(stderr, "--barrier-frontier: on, off or random\n"); return 2; }
+            barrier_frontier = *k;
         }
         else if (a == "--chain-warm") {
             const auto k = parse_knob(next("--chain-warm"), /*allow_random=*/true);
@@ -2447,6 +2473,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.spec_scout_miss_budget_random = scout_miss_budget_random;
     pc.code_readahead = code_readahead;
     pc.code_readahead_random = code_readahead_random;
+    pc.barrier_frontier = barrier_frontier;
     pc.overcap_chains = overcap_chains;
     pc.overcap_chains_random = overcap_chains_random;
     pc.extent_prefault = dbo.extent_prefault;
@@ -2532,6 +2559,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("payload_sax", payload_sax);
         pr("payload_scan", payload_scan + 2 * payload_scan_random);
         pr("prewake", u(prewake));
+        pr("engine_pin_first_byte", static_cast<unsigned>(engine_pin_first_byte));
+        pr("barrier_frontier", static_cast<unsigned>(barrier_frontier));
         pr("pool_fill_keep", pc.pool_fill_keep);
         pr("pool_prewarm_threads", pc.pool_prewarm_threads);
         pr("pool_warm_dump", pc.pool_warm_dump);
@@ -2791,6 +2820,18 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     sc.port = port;
     sc.workers = workers;
     sc.jwt_secret = *secret;
+    // --engine-pin-first-byte: the server pins each request's worker to the engine's CPU under the body's
+    // receive; nothing to do without --engine-cpu.
+    sc.pin_first_byte = engine_pin_first_byte;
+    sc.pin_engine_cpu = engine_cpu;
+    if (engine_pin_first_byte != Knob::Off) {
+        if (engine_cpu < 0) {
+            std::fprintf(stderr, "--engine-pin-first-byte needs --engine-cpu: nothing to pin to\n");
+        } else {
+            std::printf("engine pin at the first byte (%s, cpu %d)\n",
+                        engine_pin_first_byte == Knob::Random ? "random" : "on", engine_cpu);
+        }
+    }
     // --prewake: the server wakes the pipeline's threads at a newPayload request's first bytes.
     if (auto* pw = pipe->prewake()) {
         sc.on_new_payload_start = [pw] { pw->request_start(); };

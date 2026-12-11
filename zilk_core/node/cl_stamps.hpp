@@ -23,6 +23,11 @@ struct ClStamps {
     uint32_t prev_reply_us{0};
     uint64_t prev_reply_block{0};
     uint64_t block{0};  //!< the line sets its block so the server can attribute the reply
+    //! --engine-pin-first-byte: the request's arm (0/1; 2 = not drawn), 1 when the worker is pinned to the
+    //! engine's CPU for this request (the pipeline then takes no pin of its own), and the pin's cost.
+    uint8_t pin_draw{2};
+    uint8_t pin_on{0};
+    uint32_t pin_us{0};
 };
 
 //! serve() keeps one connection on one worker for its life, so a request's stamps

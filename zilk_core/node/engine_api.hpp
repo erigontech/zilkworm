@@ -240,6 +240,9 @@ class EngineApi {
         // previous request on this worker wrote.
         uint32_t cl_read_us{0}, cl_jwt_us{0}, cl_reply_us{0};
         uint64_t cl_reply_block{0};
+        // --engine-pin-first-byte: the request's arm (0/1; 2 = not drawn) and the server's pin cost.
+        uint8_t pin_fb{2};
+        uint32_t cl_pin_us{0};
         // --prewake (prewake.hpp): the node's mode, the request's arm, the threads it
         // nudged, and its two legs: first byte -> wake, wake -> this handler's entry.
         uint8_t prewake_mode{0}, prewake{0};
