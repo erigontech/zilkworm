@@ -4,7 +4,8 @@
 // Differential test: the host's ecMul/ecPairing (evmone parsing + herumi/mcl arithmetic) must
 // give evmone's status, output size and output bytes for every input.
 // Default run: kShortN cases per precompile. Long run: "[bn254-fuzz-long]" (1M per precompile),
-// Z6M_BN254_FUZZ_N / Z6M_BN254_FUZZ_THREADS override the count and the thread count.
+// Z6M_BN254_FUZZ_N / Z6M_BN254_FUZZ_THREADS override the count and the thread count; MCL_CPU=noadx forces
+// mcl's portable Fp code (default: the BMI2/ADX JIT where the CPU has it).
 
 #include <algorithm>
 #include <array>
@@ -12,11 +13,17 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <random>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <evmone/test/state/precompiles_internal.hpp>
@@ -376,6 +383,30 @@ TEST_CASE("bn254 mcl: EIP-196/197 vectors", "[crypto][bn254]") {
     r = ecpairing_execute(d.data(), d.size(), one.data(), one.size());
     REQUIRE(r.status_code == EVMC_SUCCESS);
     REQUIRE(one[31] == 0);
+}
+
+#ifndef Z6M_NODE_BIN
+#define Z6M_NODE_BIN ""
+#endif
+
+TEST_CASE("bn254 mcl: z6m_node refuses to start when mcl init fails", "[crypto][bn254]") {
+    REQUIRE(std::filesystem::exists(Z6M_NODE_BIN));
+    const auto dir = std::filesystem::temp_directory_path() / ("bn254-mcl-refuse-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    { std::ofstream(dir / "jwt.hex") << std::string(64, 'a'); }
+    const auto db = dir / "store" / "state.mdbx";
+    const auto err = dir / "err.txt";
+    const std::string cmd = "Z6M_BN254_MCL_FAIL_INIT=1 '" Z6M_NODE_BIN "' --db '" + db.string() + "' --jwt-secret '" +
+                            (dir / "jwt.hex").string() + "' >/dev/null 2>'" + err.string() + "'";
+    const int status = std::system(cmd.c_str());
+    std::ifstream in(err);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    INFO("stderr: " << text);
+    REQUIRE(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 1);
+    CHECK(text.find("BN254 backend (herumi/mcl) failed to initialize; refusing to start") != std::string::npos);
+    CHECK_FALSE(std::filesystem::exists(dir / "store"));  // refused before the store is opened
+    std::filesystem::remove_all(dir);
 }
 
 TEST_CASE("bn254 mcl: same results as evmone (random + edge inputs)", "[crypto][bn254]") {

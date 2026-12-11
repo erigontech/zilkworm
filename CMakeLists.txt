@@ -95,7 +95,7 @@ endif()
 # Host build only: ecMul/ecPairing arithmetic on herumi/mcl (third_party/mcl); guest and
 # non-x86-64 builds keep evmone's. Directory-wide so evmone and the tests see the same choice.
 option(ZILK_BN254_MCL "Host build: BN254 precompiles on herumi/mcl (x86-64 Linux)" ON)
-if(ZILK_HOST_EXEC AND ZILK_BN254_MCL AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" AND NOT APPLE)
+if(ZILK_HOST_EXEC AND ZILK_BN254_MCL AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set(ZILK_BN254_MCL_ON ON)
   add_compile_definitions(ZILK_BN254_MCL)
 else()
@@ -357,6 +357,10 @@ if(BUILD_TESTING)
     # mcl against evmone: the host build's BN254 backend exists only here.
     target_sources(zilkworm.tests PRIVATE zilk_core/core/crypto/bn254_mcl_test.cpp)
     list(APPEND ZILK_TEST_LIBS zilk_bn254_mcl mcl)
+    if(TARGET z6m_node)
+      target_compile_definitions(zilkworm.tests PRIVATE Z6M_NODE_BIN="$<TARGET_FILE:z6m_node>")
+      add_dependencies(zilkworm.tests z6m_node)
+    endif()
   endif()
   # kzg_pairing_test builds proofs and its reference pairing with blst.
   target_link_libraries(zilkworm.tests PRIVATE ${ZILK_TEST_LIBS} blst::blst Catch2::Catch2WithMain)
