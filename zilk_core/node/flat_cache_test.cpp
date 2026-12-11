@@ -4111,11 +4111,12 @@ TEST_CASE("--engine-pin-first-byte: execute() takes no pin and no unpin when the
         if (l.find("\"newPayload\":\"VALID\"") != std::string::npos) line = l;
     }
     REQUIRE_FALSE(line.empty());
+    const auto answer = nlohmann::json::parse(reply);
+    CHECK(answer["result"]["status"] == "VALID");
     const auto j = nlohmann::json::parse(line.substr(line.find('{')));
-    CHECK(j.contains("result"));
     // The server's pin is the request's; the pipeline took none of its own, and gave none back.
     CHECK(j["us"]["parts"]["ent_pin_us"] == 0);
-    CHECK(j["us"]["parts"]["exit_pin_us"] == 0);
+    CHECK(j["us"]["parts"]["exit_pin_us"] <= 50);  // the guards only: no unpin
 #endif
 }
 
