@@ -31,6 +31,9 @@ bool recover_address_evmmax(uint8_t out[20], const uint8_t message[32], const ui
 //! bitcoin-core libsecp256k1 with its recovery module: the host build's backend.
 bool recover_address_libsecp256k1(uint8_t out[20], const uint8_t message[32], const uint8_t signature[64],
                                   bool odd_y_parity) noexcept;
+
+//! Known answers (both backends, high s, r = 0, s = n). z6m_node refuses to start on false.
+bool libsecp256k1_known_answers() noexcept;
 #endif
 
 }  // namespace silkworm::crypto

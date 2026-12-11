@@ -8,6 +8,7 @@
 //
 //   crypto_bench [iters]
 //   crypto_bench --pcalls <file> [reps]   file lines: <precompile addr dec> <input hex> <output hex>
+//   crypto_bench --ecrecover [sigs] [reps]  us/recovery: libsecp256k1, evmmax, ECRECOVER (median of reps)
 //
 // Prints ns/call for each primitive and a per-block estimate from a mainnet
 // count table (~300 txs, ~30 Mgas).
@@ -20,6 +21,7 @@
 #include <evmone_precompiles/sha256.hpp>
 #include <zilk_core/core/common/util.hpp>
 #include <zilk_core/core/crypto/ecdsa.h>
+#include <zilk_core/core/crypto/ecdsa_backends.hpp>
 #include <zilk_core/core/execution/precompile.hpp>
 #include <evmone/test/state/precompiles.hpp>
 #include <fstream>
@@ -308,7 +310,76 @@ int bench_pcalls(const char* path, unsigned reps) {
     return bad == 0 && !calls.empty() ? 0 : 1;
 }
 
+#ifdef HOST_EXEC
+// Distinct valid signatures (random r with a curve x, random s): per-call cost without a hot single input.
+int bench_ecrecover_backends(size_t sigs, unsigned reps) {
+    struct Sig { uint8_t hash[32]; uint8_t rs[64]; bool odd; };
+    std::mt19937_64 rng{0xEC5EC};
+    std::vector<Sig> in;
+    uint8_t addr[20];
+    while (in.size() < sigs) {
+        Sig x{};
+        for (auto* b : {x.hash, x.rs, x.rs + 32})
+            for (size_t i = 0; i < 32; ++i) b[i] = uint8_t(rng());
+        x.rs[0] &= 0x7f;  // r, s < n
+        x.rs[32] &= 0x7f;
+        x.odd = rng() & 1;
+        if (crypto::recover_address_evmmax(addr, x.hash, x.rs, x.odd)) in.push_back(x);
+    }
+    std::vector<std::array<uint8_t, 128>> pc(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+        pc[i] = {};
+        std::memcpy(pc[i].data(), in[i].hash, 32);
+        pc[i][63] = in[i].odd ? 28 : 27;
+        std::memcpy(pc[i].data() + 64, in[i].rs, 64);
+    }
+    unsigned bad = 0;
+    for (const auto& x : in) {
+        uint8_t a[20], b[20];
+        bad += !crypto::recover_address_libsecp256k1(a, x.hash, x.rs, x.odd) ||
+               !crypto::recover_address_evmmax(b, x.hash, x.rs, x.odd) || std::memcmp(a, b, 20) != 0;
+    }
+    const auto median_us = [&](auto&& one) {
+        std::vector<double> t;
+        for (unsigned r = 0; r < reps; ++r) {
+            const auto t0 = Clock::now();
+            for (size_t i = 0; i < in.size(); ++i) one(i);
+            t.push_back(ns_per(t0, Clock::now(), in.size()) / 1e3);
+        }
+        std::sort(t.begin(), t.end());
+        return t[t.size() / 2];
+    };
+    volatile uint8_t sink = 0;
+    const double lib = median_us([&](size_t i) {
+        crypto::recover_address_libsecp256k1(addr, in[i].hash, in[i].rs, in[i].odd);
+        sink = sink + addr[0];
+    });
+    const double evm = median_us([&](size_t i) {
+        crypto::recover_address_evmmax(addr, in[i].hash, in[i].rs, in[i].odd);
+        sink = sink + addr[0];
+    });
+    const double pcall = median_us([&](size_t i) {
+        const auto r = precompile::ecrec_run({pc[i].data(), pc[i].size()});
+        sink = sink + (*r)[12];
+    });
+#ifdef ZILK_SECP256K1_LIBSECP
+    const char* dispatch = "libsecp256k1";
+#else
+    const char* dispatch = "evmmax";
+#endif
+    std::printf("ecrecover us/call (%zu sigs, median of %u; G window %d, asm %d, dispatch %s): libsecp256k1 %.2f"
+                " evmmax %.2f ECRECOVER %.2f mismatches %u\n",
+                in.size(), reps, ZILK_SECP_W, ZILK_SECP_ASM, dispatch, lib, evm, pcall, bad);
+    return bad == 0 ? 0 : 1;
+}
+#endif
+
 int main(int argc, char* argv[]) {
+#ifdef HOST_EXEC
+    if (argc > 1 && std::string(argv[1]) == "--ecrecover")
+        return bench_ecrecover_backends(argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 2048,
+                                        argc > 3 ? unsigned(std::strtoul(argv[3], nullptr, 10)) : 15u);
+#endif
     if (argc > 2 && std::string(argv[1]) == "--pcalls")
         return bench_pcalls(argv[2], argc > 3 ? unsigned(std::strtoul(argv[3], nullptr, 10)) : 21u);
     if (argc > 1) iters = std::strtoull(argv[1], nullptr, 10);

@@ -25,6 +25,8 @@ target_link_libraries(json_witness_to_flat_bundle PRIVATE ${ZILK_CLI_TRIE_LIBS})
 # sha256, ripemd160, blake2f, modexp. Standalone; not part of any test run.
 add_executable(crypto_bench "crypto_bench.cpp")
 target_link_libraries(crypto_bench PRIVATE ${ZILK_CLI_TRIE_LIBS})
+target_compile_definitions(crypto_bench PRIVATE ZILK_SECP_W=${ZILK_SECP256K1_ECMULT_WINDOW}
+                                                 ZILK_SECP_ASM=$<BOOL:${ZILK_SECP256K1_ASM}>)
 
 # One-shot converter: legacy unifiedBlockAndStateRlp → flatWitnessBundle.
 add_executable(legacy_to_flat_bundle "legacy_to_flat_bundle.cpp")
