@@ -34,6 +34,8 @@ compared across runs.
 | `sax` | 1 when this payload's request was parsed by the single-pass SAX parse (`--payload-sax` on, and a body shape it read whole; `EngineApi::payloads_sax_fast()` counts them), 0 the DOM parse -- the flag off, or a shape the pass gave up on (a batch, another method, no method, a repeated key, a value where a string should be) |
 | `scan` | present (1) only when this payload's request was read by the newPayload scanner (`--payload-scan` on; `EngineApi::payloads_scan_fast()` counts them); then `sax` is 0. Absent: the scanner was off or gave up (any shape but the CL's, a transaction not `0x` + an even number of hex digits) and the SAX/DOM parse ran |
 | `scan` (0) | under `--payload-scan random` the line has `scan` 0 or 1 on every block: 1 = this request's draw was the scanner and it took the body, 0 = the draw was the parse, or the scanner gave up (a body outside its shape). Absent without `random` when not scanned |
+| `pin_fb` | 0 or 1, under `--engine-pin-first-byte random` only: the request's arm from a counter hash, 1 = the worker pinned itself to `--engine-cpu` at the first body byte. The pin's cost is `cl_us.pin` |
+| `frontier` | 0 or 1, under `--barrier-frontier random` on a speculated block: the block's arm, 1 = the rule's meter ran (it prints, it does not release). Followed by `us.parts` `frontier_us` / `frontier_save_us` / `frontier_late` |
 | `prewake` | present with `--prewake on` (always 1) or `random` (0/1): the request woke the idle per-block threads at its first body bytes, before the body was read. Absent when the flag is off. After a 1: `prewake_woken` (threads nudged), `prewake_wake_us` (first byte -> wake, what the server spent before waking), `prewake_lead_us` (wake -> this handler's entry, the lead the wake had before anything of the payload ran) |
 | `gas` | the block's gas used |
 | `txs` | the block's transaction count |
@@ -115,7 +117,8 @@ stamps the first three, the Engine API the rest. The lab sees the CL's round tri
 
 | member | stretch |
 |---|---|
-| `read` | the bearer check passed to the body complete: the body recvs after auth |
+| `read` | the bearer check passed to the body complete: the body recvs after auth (with `--engine-pin-first-byte` the worker's pin is inside it) |
+| `pin` | `--engine-pin-first-byte`: the worker's get/setaffinity to `--engine-cpu` at the first body byte, inside `read`; the pipeline then takes no pin of its own (`us.parts ent_pin_us`/`exit_pin_us` are 0 for the block) |
 | `jwt` | the request's first byte to the bearer check passed: the header recv and parse plus the JWT check; on a port without a secret, the header time |
 | `parse` | the same as `us.parse`: the handler's entry to the payload's arrival |
 | `dispatch` | the payload's arrival to the pipeline's entry (the decode, the engine lock, the head check, the pool's stamp): inside `payload`, 0 without --log-detail |
@@ -349,7 +352,8 @@ the wall time over all of it. In none of the sums.
 | `crit_samples` / `crit_inflight` | with `--read-meter on` and `--log-detail`: the engine lookups that sampled the store device's `inflight` file (one in sixteen), and those readings as a histogram, comma separated, by bucket: 0, 1-2, 3-4, 5-8, 9-16, 17-32, 33-64, 65+ |
 | `xt_pre_us` / `xt_insert_us` / `xt_respec_us` / `xt_rest_us` | exec split (plan 4 1c): exec start to insert_block; insert_block's wall (minus `ser_block` = header/body checks + processor ctor/dtor); early-fold loop end + respec stop/joins; the rest to exec's end |
 | `fin_defer_us` | the root check's finish_deferred join (receipts root + bloom), inside `root` |
-| `ent_pin_us` / `ent_fault_us` | execute() entry (plan 4 1d): the engine pin's get/setaffinity; the fault samples |
+| `ent_pin_us` / `ent_fault_us` | execute() entry (plan 4 1d): the engine pin's get/setaffinity; the fault samples. With `--engine-pin-first-byte` the server pinned the worker at the request's first body byte: 0 here, the cost in `cl_us.pin` |
+| `frontier_us` / `frontier_save_us` / `frontier_late` | `--barrier-frontier` (step 0: it prints, nothing releases): the speculative barrier's early release as if the serial pass started once the first capture still to come is beyond the cap (`first index * lap >= cap - elapsed`, `lap` the EWMA of the serial pass's `ser_loop` us per transaction over past blocks) -- the release's wait in us after the launcher started (0: the rule never fired before the natural release), the barrier wait (`prewarm`'s `spec_wait`) the release would save, and the captures that publish after the serial pass would then have reached them (`index * lap` after the release) |
 | `exit_stats_us` / `exit_pin_us` | after the pipeline's clock stops: the shared/code cache stats dtors; then the guards and the unpin |
 | `dbl_n` / `dbl_first_us` / `dbl_second_us` | `--p4-double-read on` (TEMP, default off): serial-pass flat-cache hits, the first read's wall and an immediate second lookup of the same key |
 | `certain_n` / `certain_hit` / `certain_us` | `--p4-certain`: the certain-key reads the pool issued (an account's code follow-up counts one), of them the flat cache answered, and the readers' time over the keys, in none of the sums (the readers run beside the engine) |
