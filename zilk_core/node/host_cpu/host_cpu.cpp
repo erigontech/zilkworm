@@ -40,6 +40,7 @@ int compiled_march_level() noexcept {
 
 int cpu_march_level() noexcept {
 #if defined(__GNUC__) && defined(__x86_64__)
+    __builtin_cpu_init();  // required when called from a static initializer (the guard is one)
     const bool v3 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi2") && __builtin_cpu_supports("fma");
     if (v3) {
         const bool v4 = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")
