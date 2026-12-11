@@ -7,10 +7,14 @@
 
 include("${SILKWORM_MAIN_DIR}/cmake/common/targets.cmake")
 
+# Added before the glob so silkworm_library skips it (the check keeps the baseline -march).
+add_subdirectory(host_cpu)
+
 silkworm_library(
   zilk_node
   PUBLIC silkworm_core silkworm_dev mdbx-static
 )
+target_link_libraries(zilk_node PRIVATE zilk_host_cpu)
 
 target_compile_definitions(zilk_node PUBLIC HOST_EXEC)
 # SYSTEM: mdbx.h trips the project's -Werror=sign-conversion. zilk_core/ is added

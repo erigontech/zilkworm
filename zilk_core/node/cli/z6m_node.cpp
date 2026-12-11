@@ -52,6 +52,7 @@ extern char** environ;
 #include <zilk_core/node/jwt.hpp>
 #include <zilk_core/node/node_defaults.hpp>
 #include <zilk_core/node/pool_fold.hpp>
+#include <zilk_core/node/host_cpu/host_cpu.hpp>
 #include <zilk_core/node/cli/uint_flag.hpp>
 
 #include <zilk_core/core/rlp/decode.hpp>
@@ -1123,6 +1124,10 @@ void usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (const char* why = host_march_error(); why != nullptr) {
+        std::fprintf(stderr, "z6m_node: %s\n", why);
+        return 1;
+    }
     std::string db_path, jwt_path, addr{"127.0.0.1"};
     HostDb::Options dbo{};
     uint16_t port = 8551;
