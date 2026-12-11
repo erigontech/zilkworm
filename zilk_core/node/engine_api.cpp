@@ -788,7 +788,7 @@ std::string race_tx_json(const BlockPipeline::Outcome& out) {
         j += "{\"i\":" + std::to_string(t.i) + ",\"c\":" + std::to_string(t.cls) + ",\"gu\":" + std::to_string(t.gas) +
              ",\"a\":" + std::to_string(t.arr_us) + (t.nq != 0 ? ",\"q\":" + std::to_string(t.nq) : std::string{}) +
              (t.pa != 0 ? ",\"pa\":" + std::to_string(t.pa) : std::string{}) +
-             (t.nq == 1 && t.why != 0
+             (out.never_meter && t.nq == 1
                   ? ",\"w\":" + std::to_string(t.why) + ",\"ld\":" + std::to_string(t.lead_us) +
                         ",\"ru\":" + std::to_string(t.run_us)
                   : std::string{}) +

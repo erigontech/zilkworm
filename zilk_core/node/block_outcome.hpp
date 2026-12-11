@@ -367,6 +367,8 @@ struct Outcome {
     //! --log-detail: one row per serial re-execution (ReuseTable::Stats::RxTx): tx index, class, gas, arrival us
     //! after the barrier release.
     std::vector<silkworm::ReuseTable::Stats::RxTx> reexec_tx;
+    //! --never-meter: the never rows above carry w, ld, ru (why 0: the plan had not decided at the arrival).
+    bool never_meter{false};
     //! --log-detail race / no-capture meter: one row per transaction the serial pass ran with no capture or
     //! waited for (ReuseTable::Stats::RaceRow).
     std::vector<silkworm::ReuseTable::Stats::RaceRow> race_rows;

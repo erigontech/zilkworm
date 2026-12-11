@@ -2411,6 +2411,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 out.pub_us.resize(reuse_table->size());
                 for (size_t i = 0; i < out.pub_us.size(); ++i) out.pub_us[i] = reuse_table->pub_us(i);
                 out.reexec_tx = rs.rx_tx;
+                out.never_meter = reuse_table->never_meter;
                 out.race_rows = rs.race_rows;
                 out.raced_rows = rs.raced_rows;
             }
@@ -2611,6 +2612,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             again.reuse_top_conflicts = out.reuse_top_conflicts;
             again.us.ser = out.us.ser;  // the serial pass that had the table, like the figures above
             again.reexec_tx = out.reexec_tx;
+            again.never_meter = out.never_meter;
             again.race_rows = out.race_rows;
             again.raced_rows = out.raced_rows;
             again.chain_plan = out.chain_plan;
