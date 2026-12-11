@@ -102,11 +102,12 @@ TEST_CASE("Prewake: a woken pool runs its next batch", "[node][prewake][pool]") 
 // Timing tight enough to fail a spin that does not poll, so no [pool]: TSan's retiming
 // would only measure TSan. The bound still separates the two modes 10x (a spin that ignored
 // the publish would hold the batch most of its 200 us).
-TEST_CASE("Prewake: a batch published mid-spin starts in < 50 us, every time", "[node][prewake]") {
+TEST_CASE("Prewake: a batch published mid-spin starts in < 50 us, not after the spin", "[node][prewake]") {
     Prewake pw{Prewake::Mode::kOn, /*engine_cpu=*/ -1};
     ThreadPool pool{1, &pw};
     pool.parallel_for(1, [](unsigned) {});  // the worker is up and parked
     long long worst_us = 0;
+    int fast = 0;
     for (int attempt = 0; attempt < 5; ++attempt) {
         const uint64_t spins0 = pw.spin_count();
         pw.request_start();  // the worker wakes into its spin
@@ -114,6 +115,7 @@ TEST_CASE("Prewake: a batch published mid-spin starts in < 50 us, every time", "
         const auto wait_end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (pw.spin_count() == spins0 && std::chrono::steady_clock::now() < wait_end) {
             std::this_thread::sleep_for(std::chrono::microseconds(20));
+            pw.request_start();  // a wake that lands while the worker still ends the last batch is dropped by design (thread_pool.hpp:229): ask again
         }
         REQUIRE(pw.spin_count() > spins0);
         std::atomic<long long> ran_us{-1};
@@ -124,6 +126,10 @@ TEST_CASE("Prewake: a batch published mid-spin starts in < 50 us, every time", "
         });
         REQUIRE(ran_us.load() >= 0);
         worst_us = std::max(worst_us, ran_us.load());
+        if (ran_us.load() < 50) ++fast;
     }
-    CHECK(worst_us < 50);
+    INFO("worst of 5 " << worst_us << " us");
+    // 3 of 5, not 5 of 5: a starved box delays single publications (1177 us seen beside 140 busy cores), while a spin
+    // that ignored the publish holds every attempt most of its 200 us.
+    CHECK(fast >= 3);
 }
