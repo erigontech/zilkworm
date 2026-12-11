@@ -21,7 +21,8 @@ namespace {
     using mcl::G2;
 
     void mul_raw(uint8_t out[64], const uint8_t in[96]) noexcept;
-    bool pairing_raw(const uint8_t* in, size_t n) noexcept;
+    std::optional<bool> pairing_raw(const uint8_t* in, size_t n) noexcept;
+    void store_fp(uint8_t be[32], const Fp& f) noexcept;
 
     // EIP-196/197 vectors: [2](1,2); e(G1,G2)·e(-G1,G2) == 1 and e(G1,G2) != 1.
     bool known_answers() noexcept {
@@ -58,7 +59,23 @@ namespace {
         pairs[192 + 31] = 1;
         std::memcpy(pairs + 192 + 32, kNegY, 32);
         std::memcpy(pairs + 192 + 64, kG2, 128);
-        return pairing_raw(pairs, 2) && !pairing_raw(pairs, 1);
+        if (pairing_raw(pairs, 2) != std::optional{true} || pairing_raw(pairs, 1) != std::optional{false}) return false;
+
+        // A twist point outside G2 (x = 1, the y mcl's sqrt picks) must be refused.
+        G2 t;
+        t.x = 1;
+        mcl::Fp2 rhs;
+        mcl::Fp2::sqr(rhs, t.x);
+        rhs *= t.x;
+        rhs += G2::b_;
+        if (!mcl::Fp2::squareRoot(t.y, rhs)) return false;
+        t.z = 1;
+        uint8_t q[192]{};
+        store_fp(q + 64, t.x.b);
+        store_fp(q + 96, t.x.a);
+        store_fp(q + 128, t.y.b);
+        store_fp(q + 160, t.y.a);
+        return pairing_raw(q, 1) == std::nullopt;
     }
 
     bool init_once() noexcept {
@@ -123,17 +140,62 @@ namespace {
         store_fp(out + 32, p.y);
     }
 
-    // EVM order per Fp2: imaginary, real.
-    void load_g2(G2& q, const uint8_t in[128]) noexcept {
-        if (is_zero(in, 128)) {
-            q.clear();
-            return;
+    // false if the value is >= p.
+    bool decode_fp(Fp& f, const uint8_t be[32]) noexcept {
+        uint8_t le[32];
+        for (size_t i = 0; i < 32; ++i) le[i] = be[31 - i];
+        bool ok = false;
+        f.setArray(&ok, le, sizeof(le));
+        return ok;
+    }
+
+    // evmone's G1 rule: coordinates < p, then (0,0) or on y^2 = x^3 + 3.
+    bool decode_g1(G1& p, const uint8_t in[64]) noexcept {
+        if (!decode_fp(p.x, in) || !decode_fp(p.y, in + 32)) return false;
+        if (p.x.isZero() && p.y.isZero()) {
+            p.clear();
+            return true;
         }
-        load_fp(q.x.b, in);
-        load_fp(q.x.a, in + 32);
-        load_fp(q.y.b, in + 64);
-        load_fp(q.y.a, in + 96);
+        p.z = 1;
+        return p.isValid();  // on the curve; G1's order is not checked (cofactor 1)
+    }
+
+    // [x+1]Q + psi([x]Q) + psi^2([x]Q) == psi^3([2x]Q) (eprint 2022/348 ex. 1, evmone's g2_subgroup_check).
+    // mcl::Frobenius is psi (untwist-Frobenius-twist) on G2.
+    bool in_g2(const G2& q) noexcept {
+        static constexpr int64_t kX = 4965661367192848881;  // BN254 (BN_SNARK1) parameter
+        G2 xq, t, l, r;
+        G2::mul(xq, q, kX);
+        G2::add(l, xq, q);
+        mcl::Frobenius(t, xq);
+        l += t;
+        mcl::Frobenius(t, t);
+        l += t;
+        G2::dbl(r, xq);
+        mcl::Frobenius(r, r);
+        mcl::Frobenius(r, r);
+        mcl::Frobenius(r, r);
+        return l == r;
+    }
+
+    // evmone's G2 rule: coordinates < p (EVM order per Fp2: imaginary, real), then all zero or on the
+    // twist y^2 = x^3 + 3/(9+u) and in G2.
+    bool decode_g2(G2& q, const uint8_t in[128]) noexcept {
+        if (!decode_fp(q.x.b, in) || !decode_fp(q.x.a, in + 32) || !decode_fp(q.y.b, in + 64) ||
+            !decode_fp(q.y.a, in + 96))
+            return false;
+        if (q.x.isZero() && q.y.isZero()) {
+            q.clear();
+            return true;
+        }
+        mcl::Fp2 lhs, rhs;
+        mcl::Fp2::sqr(lhs, q.y);
+        mcl::Fp2::sqr(rhs, q.x);
+        rhs *= q.x;
+        rhs += G2::b_;
+        if (!(lhs == rhs)) return false;
         q.z = 1;
+        return in_g2(q);
     }
 
     void mul_raw(uint8_t out[64], const uint8_t in[96]) noexcept {
@@ -166,20 +228,19 @@ void mul(uint8_t out[64], const uint8_t in[96]) noexcept {
     mul_raw(out, in);
 }
 
-bool pairing_check(const uint8_t* in, size_t n) noexcept {
+std::optional<bool> pairing_check(const uint8_t* in, size_t n) noexcept {
     ensure_init();
     return pairing_raw(in, n);
 }
 
 namespace {
 
-bool pairing_raw(const uint8_t* in, size_t n) noexcept {
+std::optional<bool> pairing_raw(const uint8_t* in, size_t n) noexcept {
     if (n == 0) return true;
     std::vector<G1> ps(n);
     std::vector<G2> qs(n);
     for (size_t i = 0; i < n; ++i) {
-        load_g1(ps[i], in + 192 * i);
-        load_g2(qs[i], in + 192 * i + 64);
+        if (!decode_g1(ps[i], in + 192 * i) || !decode_g2(qs[i], in + 192 * i + 64)) return std::nullopt;
     }
     Fp12 f;
     mcl::millerLoopVec(f, ps.data(), qs.data(), n);  // skips pairs with a zero point
