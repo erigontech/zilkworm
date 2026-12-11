@@ -462,7 +462,7 @@ struct SpecPass {
     std::atomic<int64_t> join_stop_ns{0}, warm_end_ns{0};
     bool settled_{false};  //!< both joins done before a hand-over: the destructor has nothing to do (see settle)
     //! --warm-join-meter: the block's meter, null off. The workers wrap each warm item, the join stops it.
-    WarmJoinMeter* wjm{nullptr};
+    prefetch::WarmJoinMeter* wjm{nullptr};
 
     // The pass's own code (spec_pass.cpp): the workers, the warming, the re-speculation's threads.
   private:

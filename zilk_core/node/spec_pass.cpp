@@ -197,9 +197,9 @@ void SpecPass::launch_ahead(silkworm::RespecRun& run, size_t from) noexcept {
 void SpecPass::worker(unsigned t) {
     const dbtrace::RoleScope role{dbtrace::kRoleSpecWorker};
     // --warm-join-meter: this worker's item slot, null off. The item is begun/ended around each path run.
-    WarmJoinMeter::Slot* const mslot = wjm != nullptr ? wjm->slot(t) : nullptr;
+    prefetch::WarmJoinMeter::Slot* const mslot = wjm != nullptr ? wjm->slot(t) : nullptr;
     // One path warmed, on the calling thread's own snapshot: what every worker and helper does with a path.
-    auto warm_on = [this](const HostDb::Txn& txn, WarmJoinMeter::Kind kind) {
+    auto warm_on = [this](const HostDb::Txn& txn, prefetch::WarmJoinMeter::Kind kind) {
         const BlockPipeline::TestHooks* const th = cfg.test_hooks;
         const HostDb::Txn* const snap = &txn;
         return [this, snap, th, kind, t, mslot](const prefetch::PathJob& j) -> size_t {
@@ -210,7 +210,7 @@ void SpecPass::worker(unsigned t) {
                 ~InFlight() { n.fetch_sub(1, std::memory_order_relaxed); }
             } in_flight{warm_inflight};
             struct MItem {
-                WarmJoinMeter* m;
+                prefetch::WarmJoinMeter* m;
                 unsigned t;
                 ~MItem() { if (m != nullptr) m->end(t); }
             } m_item{wjm, t};
@@ -229,8 +229,8 @@ void SpecPass::worker(unsigned t) {
     // A done worker's warming: the written keys' paths, then (now) the read-only ones; late leaves the read-only queue
     // for after the reply.
     auto drain_warm = [&](const HostDb::Txn& txn) {
-        const auto on_wr = warm_on(txn, WarmJoinMeter::kDrainWr);
-        const auto on_ro = warm_on(txn, WarmJoinMeter::kDrainRo);
+        const auto on_wr = warm_on(txn, prefetch::WarmJoinMeter::kDrainWr);
+        const auto on_ro = warm_on(txn, prefetch::WarmJoinMeter::kDrainRo);
         auto classed = [th](const auto& on, uint8_t klass) {
             return [on, th, klass](const prefetch::PathJob& j) -> size_t {
                 if (th && th->warm_class_probe_for_test) th->warm_class_probe_for_test(j, klass);
@@ -761,7 +761,7 @@ void SpecPass::chain_warm(const HostDb::Txn& txn, unsigned t) {
             unsigned t;
             ~MEnd() { if (p->wjm != nullptr) p->wjm->end(t); }
         } m_end{this, t};
-        if (wjm != nullptr) wjm->begin(t, WarmJoinMeter::kChainWarm, txn_i.gas_limit);
+        if (wjm != nullptr) wjm->begin(t, prefetch::WarmJoinMeter::kChainWarm, txn_i.gas_limit);
         (void)proc.execute_transaction_watched(txn_i, r, &chain_warm_stop, 1);
         if (wjm != nullptr) wjm->end(t);
         const auto& rd = be.read_stats();
