@@ -72,7 +72,7 @@ void fill(Rng& rng, uint8_t* p, size_t n) {
     const auto mode = rng() % 8;
     for (size_t i = 0; i < n; ++i) {
         const auto x = static_cast<uint8_t>(rng());
-        p[i] = mode == 0 ? 0 : mode == 1 ? 0xff : mode == 2 ? (rng() % 4 == 0 ? x : 0) : x;
+        p[i] = static_cast<uint8_t>(mode == 0 ? 0 : mode == 1 ? 0xff : mode == 2 ? (rng() % 4 == 0 ? x : 0) : x);
     }
     if (n && mode == 3) p[0] = 0;  // leading zero byte
 }

@@ -46,7 +46,7 @@ size_t env_size(const char* name, size_t dflt) {
 uint32_t pick_rounds(Rng& rng, uint32_t cap) {
     static constexpr uint32_t kRounds[] = {0, 1, 2, 9, 10, 11, 12, 13, 19, 20, 21, 24, 100, 1000};
     const auto r = rng() % 8;
-    const uint32_t n = r < 3 ? kRounds[rng() % std::size(kRounds)] : r < 7 ? rng() % 41 : rng() % 5000;
+    const auto n = static_cast<uint32_t>(r < 3 ? kRounds[rng() % std::size(kRounds)] : r < 7 ? rng() % 41 : rng() % 5000);
     return std::min(n, cap);
 }
 
@@ -56,15 +56,15 @@ Bytes gen_input(Rng& rng, uint32_t cap) {
     for (auto& x : d) x = static_cast<uint8_t>(rng());
     const uint32_t rounds = pick_rounds(rng, cap);
     for (size_t i = 0; i < 4; ++i) d[i] = static_cast<uint8_t>(rounds >> (24 - 8 * i));
-    if (rng() % 4 == 0) std::fill(d.begin() + 4, d.begin() + 212, rng() % 2 ? 0x00 : 0xff);
+    if (rng() % 4 == 0) std::fill(d.begin() + 4, d.begin() + 212, static_cast<uint8_t>(rng() % 2 ? 0x00 : 0xff));
     const auto f = rng() % 16;
-    d[212] = f < 7 ? 0 : f < 14 ? 1 : static_cast<uint8_t>(2 + rng() % 254);  // bad f byte 1/8
+    d[212] = static_cast<uint8_t>(f < 7 ? 0 : f < 14 ? 1 : 2 + rng() % 254);  // bad f byte 1/8
     return d;
 }
 
 // evmone's precompile with its own compression (the code the host build replaces).
 evmone::state::ExecutionResult ref_execute(const uint8_t* in, uint8_t* out) {
-    const uint32_t rounds = uint32_t{in[0]} << 24 | uint32_t{in[1]} << 16 | uint32_t{in[2]} << 8 | in[3];
+    const uint32_t rounds = uint32_t{in[0]} << 24 | uint32_t{in[1]} << 16 | uint32_t{in[2]} << 8 | uint32_t{in[3]};
     uint64_t h[8], m[16], t[2];
     std::memcpy(h, in + 4, 64);
     std::memcpy(m, in + 68, 128);
@@ -93,7 +93,7 @@ std::string hex(const Bytes& d) {
 }
 
 bool same_kernel(b2::Compress fn, const Bytes& d) {
-    const uint32_t rounds = uint32_t{d[0]} << 24 | uint32_t{d[1]} << 16 | uint32_t{d[2]} << 8 | d[3];
+    const uint32_t rounds = uint32_t{d[0]} << 24 | uint32_t{d[1]} << 16 | uint32_t{d[2]} << 8 | uint32_t{d[3]};
     uint64_t h[8], h2[8], m[16], t[2];
     std::memcpy(h, d.data() + 4, 64);
     std::memcpy(m, d.data() + 68, 128);
@@ -161,7 +161,7 @@ TEST_CASE("blake2f simd: EIP-152 known answers, dispatch, bad length", "[crypto]
     REQUIRE(b2::kernel() != nullptr);
     CHECK(std::string(b2::path()) == (b2::cpu_has_avx2() ? "avx2" : "sse41"));
     // Lengths other than 213 never reach execute: the analysis prices them out.
-    for (const size_t len : {0, 1, 212, 214, 300}) {
+    for (const size_t len : {size_t{0}, size_t{1}, size_t{212}, size_t{214}, size_t{300}}) {
         const Bytes d(len, 0);
         CHECK(evmone::state::blake2bf_analyze({d.data(), d.size()}, EVMC_OSAKA).gas_cost ==
               std::numeric_limits<int64_t>::max());
@@ -171,10 +171,10 @@ TEST_CASE("blake2f simd: EIP-152 known answers, dispatch, bad length", "[crypto]
     Bytes d(213);
     for (auto& x : d) x = static_cast<uint8_t>(rng());
     for (uint32_t r = 0; r <= 25; ++r) {
-        for (const uint8_t f : {0, 1}) {
+        for (const bool f : {false, true}) {
             d[0] = d[1] = d[2] = 0;
             d[3] = static_cast<uint8_t>(r);
-            d[212] = f;
+            d[212] = f ? 1 : 0;
             if (b2::cpu_has_avx2()) CHECK(same_kernel(b2::compress_avx2, d));
             CHECK(same_kernel(b2::compress_sse41, d));
         }
