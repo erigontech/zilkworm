@@ -3706,6 +3706,74 @@ TEST_CASE("BlockPipeline with --respec-job-gas used: transactions that declare 5
     CHECK(on.cached.state(on.universe) == off.cached.state(off.universe));
 }
 
+// --respec-plan-begin-early: the plan's set-up runs in the spec barrier's wait, and the
+// sweep follows the barrier; what is applied is the state the flag-off run leaves, and the
+// line names the arm with the set-up's wall inside the plan's own. The race makes every
+// launched plan start (the plan does not wait for the workers), so mode 1 is certain.
+TEST_CASE("BlockPipeline with --respec-plan-begin-early on applies the state the flag-off run leaves",
+          "[node][respec][pipeline]") {
+    auto tune = [](bool on) {
+        return [on](BlockPipeline::Config& pc) {
+            pc.spec_race = true;
+            pc.respec_plan_begin_early = on;
+        };
+    };
+    TxRig off{"psbe_off", kAmple, /*with_pool=*/false, /*node_cache=*/true, /*serial_meter=*/false, 0, /*respec=*/true, 2, 0,
+               BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, /*log_detail=*/true,
+               tune(false)};
+    TxRig on{"psbe_on", kAmple, /*with_pool=*/false, /*node_cache=*/true, /*serial_meter=*/false, 0, /*respec=*/true, 2, 0,
+              BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, /*log_detail=*/true,
+              tune(true)};
+
+    std::vector<Signer> signers;
+    for (uint64_t i = 1; i <= 5; ++i) signers.emplace_back(i);
+    std::vector<evmc::address> recipients;
+    for (uint64_t i = 0; i < 12; ++i) recipients.push_back(addr(500 + i));
+    std::vector<uint64_t> nonces(signers.size(), 0);
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < signers.size(); ++i) fund.push_back({i, 1000 + i, signers[i].address, 1'000'000'000});
+
+    uint64_t number = 1;
+    auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs) {
+        const auto parent = off.header(number);
+        REQUIRE(parent == on.header(number));
+        const auto probe = off.pipe->execute(make_tx_block(parent, w, txs, evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        auto a = off.pipe->execute(make_tx_block(parent, w, txs, probe.state_root));
+        auto b = on.pipe->execute(make_tx_block(parent, w, txs, probe.state_root));
+        ++number;
+        INFO("block " << number << ": off respec " << a.us.respec.mode << " on respec " << b.us.respec.mode);
+        REQUIRE(a.status == BlockPipeline::Outcome::Status::kValid);
+        REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
+        CHECK(a.state_root == b.state_root);
+        CHECK(off.witness(number) == on.witness(number));
+        CHECK_FALSE(off.witness(number).empty());
+        return b;
+    };
+    std::mt19937_64 rng{17};
+    auto chained = [&](size_t n) {
+        std::vector<silkworm::Transaction> txs;
+        for (size_t i = 0; i < n; ++i) {
+            const size_t s = rng() % signers.size();
+            const evmc::address to = rng() % 4 != 0
+                                         ? signers[(s + 1 + rng() % (signers.size() - 1)) % signers.size()].address
+                                         : recipients[rng() % recipients.size()];
+            txs.push_back(transfer(signers[s], nonces[s]++, to, 1 + rng() % 1000));
+        }
+        return txs;
+    };
+
+    run(fund, {});
+    const auto b1 = run({}, chained(14));
+    const auto b2 = run({}, chained(14));
+    CHECK(b1.plan_begin_early_arm == true);
+    CHECK(b2.plan_begin_early_arm == true);
+    CHECK(b1.us.respec.mode == 1);
+    CHECK(b2.us.respec.mode == 1);
+    CHECK(b1.us.respec.begin_us > 0);
+    CHECK(b1.us.respec.map_us >= b1.us.respec.begin_us);  // the plan's whole wall either way
+}
+
 TEST_CASE("BlockPipeline with the re-speculation: threads that are slow, or never run, change nothing", "[node][respec][pipeline]") {
     // The second captures are an offer: a thread that has not begun a transaction when the serial pass reaches it loses it (the
     // pass executes it, and tells whoever waits for it what it did), one that is still at it after a millisecond is left behind.
