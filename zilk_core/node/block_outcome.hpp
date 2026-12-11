@@ -137,6 +137,7 @@ struct Outcome {
         //! (1 chain_warm tx, 2 written drain key, 3 read-only drain key), gas, us past the stop, cache hits on
         //! their post-stop fills.
         uint32_t wjm_n{0}, wjm_us{0}, wjm_free_us{0}, wjm_free_n{0};
+        uint32_t wjm_wall_us{0}, wjm_wall_free_us{0};
         std::array<uint32_t, 4> wjm_k{}, wjm_u{}, wjm_c{};
         std::array<uint64_t, 4> wjm_g{};
         //! Config::prefetch_skip_warmed: the paths the prefetch left out because the speculative warming had walked them

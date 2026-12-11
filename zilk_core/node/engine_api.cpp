@@ -1925,7 +1925,9 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                     std::string s = ",\"wjm\":{\"n\":" + std::to_string(u.wjm_n) +
                                                     ",\"us\":" + std::to_string(u.wjm_us) +
                                                     ",\"free_us\":" + std::to_string(u.wjm_free_us) +
-                                                    ",\"free_n\":" + std::to_string(u.wjm_free_n);
+                                                    ",\"free_n\":" + std::to_string(u.wjm_free_n) +
+                                                    ",\"wall_us\":" + std::to_string(u.wjm_wall_us) +
+                                                    ",\"wall_free_us\":" + std::to_string(u.wjm_wall_free_us);
                                     for (size_t k = 0; k < u.wjm_k.size(); ++k) {
                                         const auto p = std::to_string(k);
                                         s += ",\"k" + p + "\":" + std::to_string(u.wjm_k[k]) +

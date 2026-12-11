@@ -32,9 +32,11 @@ class WarmJoinMeter {
     };
     struct Snapshot {
         uint32_t n{0};        // items that ran past the stop
-        uint32_t us{0};       // their us, summed
+        uint32_t us{0};       // their us, summed (workers overlap: a sum, not the wall)
         uint32_t free_us{0};  // the part in items no fold/root read used
         uint32_t free_n{0};
+        uint32_t wall_us{0};      // the longest item: the join's warm wall
+        uint32_t wall_free_us{0};  // the longest of the items no read used
         std::array<Item, 4> top{};  // the four longest, by us
     };
 
@@ -109,9 +111,11 @@ class WarmJoinMeter {
             const uint32_t uses = sl.uses.load(std::memory_order_relaxed);
             ++s.n;
             s.us += us;
+            if (us > s.wall_us) s.wall_us = us;
             if (uses == 0) {
                 s.free_us += us;
                 ++s.free_n;
+                if (us > s.wall_free_us) s.wall_free_us = us;
             }
             const Item it{sl.kind.load(std::memory_order_relaxed), sl.gas.load(std::memory_order_relaxed), us, uses};
             for (size_t k = 0; k < s.top.size(); ++k) {
