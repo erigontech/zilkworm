@@ -199,10 +199,27 @@ Bytes ecmul_case(Rng& rng) {
     return d;
 }
 
+// The class of the case this thread made last: kTwist = valid pairs but one G2 on the twist outside G2
+// (must fail), kOne = a clean product-1 input of G2 subgroup points (must give 1).
+enum CaseClass { kOther, kTwist, kOne };
+thread_local CaseClass tl_class = kOther;
+
 Bytes ecpairing_case(Rng& rng) {
+    tl_class = kOther;
     const size_t n = rng() % 8 == 0 ? 0 : 1 + rng() % 4;
     Bytes d(192 * n);
+    if (n && rng() % 8 == 0) {
+        const size_t bad = rng() % n;
+        for (size_t i = 0; i < n; ++i) {
+            put_g1(d.data() + 192 * i, rand_g1(rng));
+            put_g2(d.data() + 192 * i + 64, i == bad ? rand_twist(rng) : rand_g2(rng));
+        }
+        tl_class = kTwist;
+        return d;
+    }
+    bool one = false;
     if (n >= 2 && rng() % 2) {
+        one = true;
         // A product that is 1: e(a_i G, b_i Q) for i < n-1, then e(-(sum a_i b_i) G, Q).
         const mcl::G2 q = rand_g2(rng);
         mcl::Fr sum = 0;
@@ -248,13 +265,17 @@ Bytes ecpairing_case(Rng& rng) {
             }
         }
     }
-    if (n && rng() % 5 == 0) mutate(rng, d);
+    bool mutated = false;
+    if (n && rng() % 5 == 0) mutate(rng, d), mutated = true;
+    const size_t size = d.size();
     tweak_length(rng, d, 32);
+    if (one && !mutated && d.size() == size) tl_class = kOne;
     return d;
 }
 
 struct Stats {
     std::atomic<size_t> cases{0}, mismatches{0}, ok{0}, fail{0}, ones{0};
+    std::atomic<size_t> twist{0}, twist_fail{0}, one{0}, one_ok{0};  // ecpairing classes, by evmone's verdict
     std::string first_bad;  // hex input of the first mismatch
     std::atomic<bool> have_bad{false};
 };
@@ -281,6 +302,14 @@ void compare(Exec ours, Exec ref, const Bytes& d, Stats& st) {
     (rb.status_code == EVMC_SUCCESS ? st.ok : st.fail).fetch_add(1, std::memory_order_relaxed);
     if (rb.status_code == EVMC_SUCCESS && rb.output_size == 32 && ob[31] == 1)
         st.ones.fetch_add(1, std::memory_order_relaxed);
+    const bool ref_one = rb.status_code == EVMC_SUCCESS && rb.output_size == 32 && ob[31] == 1;
+    if (tl_class == kTwist) {
+        st.twist.fetch_add(1, std::memory_order_relaxed);
+        if (rb.status_code != EVMC_SUCCESS) st.twist_fail.fetch_add(1, std::memory_order_relaxed);
+    } else if (tl_class == kOne) {
+        st.one.fetch_add(1, std::memory_order_relaxed);
+        if (ref_one) st.one_ok.fetch_add(1, std::memory_order_relaxed);
+    }
     if (!same) {
         st.mismatches.fetch_add(1, std::memory_order_relaxed);
         if (!st.have_bad.exchange(true)) st.first_bad = hex(d);
@@ -300,13 +329,18 @@ void run(const char* name, Exec ours, Exec ref, Gen gen, size_t n, Stats& st) {
     for (size_t t = 0; t < threads; ++t) {
         pool.emplace_back([&, t] {
             Rng rng(0xb254'0000ULL + 977 * t + std::hash<std::string>{}(name));
-            for (size_t i = t; i < n; i += threads) compare(ours, ref, gen(rng), st);
+            for (size_t i = t; i < n; i += threads) {
+                tl_class = kOther;
+                const Bytes d = gen(rng);
+                compare(ours, ref, d, st);
+            }
         });
     }
     for (auto& th : pool) th.join();
     std::cout << "bn254 diff " << name << ": cases " << st.cases << " mismatches " << st.mismatches
               << " ok " << st.ok << " fail " << st.fail << " ones " << st.ones << " threads " << threads
-              << "\n";
+              << " | twist-not-G2 cases " << st.twist << " rejected " << st.twist_fail << ", G2 product-1 cases " << st.one
+              << " gave 1 " << st.one_ok << "\n";
 }
 
 void diff_all(size_t n) {
@@ -330,6 +364,10 @@ void diff_all(size_t n) {
         REQUIRE(st.cases == n);
         REQUIRE(st.mismatches == 0);
         CHECK(st.ones > n / 5);
+        CHECK(st.twist > n / 20);
+        CHECK(st.twist_fail == st.twist);
+        CHECK(st.one > n / 10);
+        CHECK(st.one_ok == st.one);
         CHECK(st.ok - st.ones > n / 10);
         CHECK(st.fail > n / 20);
     }
