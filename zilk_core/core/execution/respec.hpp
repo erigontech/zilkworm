@@ -422,6 +422,12 @@ class VersionMap {
         return it == codes_.end() ? nullptr : &it->second;
     }
 
+    //! Whether any versions of tx are in the map (swept, superseded or fed). Dynamic maps only.
+    bool added(uint32_t tx) const {
+        const Guard lk{*this};
+        return tx < refs_.size() && !refs_[tx].empty();
+    }
+
     size_t accounts() const noexcept { return accts_.size(); }
     size_t slots() const noexcept { return slots_.size(); }
     size_t versions() const noexcept {
@@ -1437,9 +1443,10 @@ class RespecRun {
     }
 
     //! --pass-ahead, the walker's thread while the serial pass races `from - 1`: from.. in order. A tx whose best
-    //! capture holds on the map, or is over the job gas, is left; else it runs on `worker` (over ahead_map()), and what
-    //! it made takes its place in the map as real (until the pass says what it did) and is published. Stops at the
-    //! pass, at `cancel`, or at a run the pass overtook. Only a help: the pass checks what it takes.
+    //! capture holds on the map, or is over the job gas, is left (its capture put in the map if the late sweep has not);
+    //! else it runs on `worker` (over ahead_map()), and what it made takes its place in the map as real (until the pass
+    //! says what it did) and is published. Stops at the pass, at `cancel`, or at a run the pass overtook. Only a help:
+    //! the pass checks what it takes.
     void walk_ahead(RespecWorker& worker, uint32_t from, const std::atomic<bool>& cancel) noexcept {
         if (!worker.ok()) return;
         auto& pa = table_.ahead;
@@ -1450,21 +1457,23 @@ class RespecRun {
             try {
                 flush_fed3();
                 const TxCapture* best = table_.best_capture(tx);
-                if ((best != nullptr ? best->gas_used : txn.gas_limit) > kMaxJobGas) {
-                    pa.gas.fetch_add(1, std::memory_order_relaxed);
-                } else if (best != nullptr && !ahead_conflict(tx, *best, txn)) {
-                    pa.kept.fetch_add(1, std::memory_order_relaxed);
+                const auto take = [&](const TxCapture& cap) {
+                    if (round3_) {
+                        supersede3(tx, cap, true);
+                    } else {
+                        map_.supersede(tx, cap, true);
+                    }
+                };
+                const bool heavy = (best != nullptr ? best->gas_used : txn.gas_limit) > kMaxJobGas;
+                if (heavy || (best != nullptr && !ahead_conflict(tx, *best, txn))) {
+                    (heavy ? pa.gas : pa.kept).fetch_add(1, std::memory_order_relaxed);
+                    // a capture the late sweep has not put in yet: its writes are what the txs after it read
+                    if (best != nullptr && !(round3_ ? map3_ : map_).added(tx)) take(*best);
                 } else {
                     TxCapture& cap = table_.slot_ahead(tx);
                     cap = TxCapture{};  // a run given back by an earlier walker may have left part of one
                     made = worker.run(tx, txn, cap);
-                    if (made) {
-                        if (round3_) {
-                            supersede3(tx, cap, true);
-                        } else {
-                            map_.supersede(tx, cap, true);
-                        }
-                    }
+                    if (made) take(cap);
                 }
             } catch (...) {
                 made = false;
