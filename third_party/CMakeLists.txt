@@ -272,5 +272,41 @@ if(ZILK_BN254_MCL_ON)
   target_link_libraries(mcl PUBLIC Threads::Threads)
 endif()
 
+# ---- GMP 6.3.0 (host build, x86-64 Linux; ZILK_MODEXP_GMP) ----------------
+# LGPL-3.0-or-later OR GPL-2.0-or-later (see docs/host-exec/sub20-newpayload.md for the static-link duties).
+# Vendored release tarball gmp/gmp-6.3.0.tar.xz + .sig (Niels Möller, key 343C2FF0FBEE5EC2EDBEF399F3599FF828C67298),
+# sha256 pinned; no network at build time. Static, PIC, --enable-fat: x86-64 asm picked at runtime per CPU.
+if(ZILK_MODEXP_GMP_ON)
+  include(ExternalProject)
+  find_program(ZILK_M4 m4)
+  if(NOT ZILK_M4)
+    message(FATAL_ERROR "ZILK_MODEXP_GMP: GMP's build needs m4 (apt install m4, or -DZILK_M4=/path/to/m4), "
+                        "or configure with -DZILK_MODEXP_GMP=OFF")
+  endif()
+  set(ZILK_GMP_TARBALL ${CMAKE_CURRENT_SOURCE_DIR}/gmp/gmp-6.3.0.tar.xz CACHE FILEPATH "GMP 6.3.0 release tarball")
+  set(_gmp_prefix ${CMAKE_CURRENT_BINARY_DIR}/gmp)
+  ExternalProject_Add(zilk_gmp
+    URL ${ZILK_GMP_TARBALL}
+    URL_HASH SHA256=a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    PREFIX ${_gmp_prefix}
+    # 6.3.0's fat dispatch knows Intel models up to Kaby Lake and AMD up to zen3; later ones got
+    # generic x86-64 code (~1.8x slower on Arrow Lake). Patch: unknown Intel by BMI2/ADX, family 0x1a = zen.
+    PATCH_COMMAND patch -p1 -i ${CMAKE_CURRENT_SOURCE_DIR}/patches/gmp-6.3.0-fat-newer-x86.patch
+    # gnu17: 6.3.0's configure probes are not valid C23 (GCC 15's default). Explicit CFLAGS (GMP's own
+    # x86-64 choice): an inherited -march=native would put e.g. AVX-512 into the C code of a fat build.
+    CONFIGURE_COMMAND <SOURCE_DIR>/configure --quiet --prefix=<INSTALL_DIR> --enable-fat --disable-shared
+      --enable-static --with-pic ABI=64 "CC=${CMAKE_C_COMPILER} -std=gnu17"
+      "CFLAGS=-O2 -pedantic -fomit-frame-pointer -m64" CPPFLAGS= LDFLAGS= M4=${ZILK_M4}
+    BUILD_BYPRODUCTS ${_gmp_prefix}/lib/libgmp.a)
+  file(MAKE_DIRECTORY ${_gmp_prefix}/include)
+  add_library(gmp STATIC IMPORTED GLOBAL)
+  set_target_properties(gmp PROPERTIES IMPORTED_LOCATION ${_gmp_prefix}/lib/libgmp.a
+    INTERFACE_INCLUDE_DIRECTORIES ${_gmp_prefix}/include)
+  add_dependencies(gmp zilk_gmp)
+  target_sources(evmone PRIVATE evmone/test/state/precompiles_gmp.cpp)
+  target_link_libraries(evmone PRIVATE gmp)
+endif()
+
 # EEST MFBD fixtures root. Populated by `make eest-mfbd-build` or by CI's cache + bulk-convert step.
 set(EEST_MFBD_DIR "" CACHE PATH "EEST MFBD fixtures root")
