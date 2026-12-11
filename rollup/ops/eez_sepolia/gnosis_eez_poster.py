@@ -24,6 +24,7 @@ LOG_WINDOW = 900  # Sepolia blocks, about 3 hours
 MAX_BEHIND = 6  # ranges; further behind re-anchors on the newest
 FEE_CAP_WEI = 50_000_000  # the guard's 0.05 gwei
 TIP_CAP_WEI = 10_000_000  # forge_launch.sh's priority cap
+TIP_FLOOR_WEI = 200_000  # what most included Sepolia txs pay
 BUMP_PCT = 25
 INCLUDE_S = 60  # forge start plus about 4 Sepolia blocks
 
@@ -32,8 +33,14 @@ class NotIncluded(RuntimeError):
     pass
 
 
+def pick_tip(rewards, floor=TIP_FLOOR_WEI):
+    """Median of the recent blocks' median tips, at least the floor."""
+    r = sorted(rewards)
+    return max(floor, r[len(r) // 2] if r else 0)
+
+
 def choose_fees(base, tip, prev=None, cap=FEE_CAP_WEI, tip_cap=TIP_CAP_WEI, bump_pct=BUMP_PCT):
-    """(max fee, tip) priced like the standalone poster: the node's tip, max fee 2 x base + tip, under the caps.
+    """(max fee, tip): max fee 2 x base + tip, under the caps.
     prev is a pending tx at the same nonce: both rise by bump_pct. None when it cannot be sent or replaced now."""
     tip = max(1, min(tip, tip_cap))
     max_fee = min(2 * base + tip, cap)
@@ -143,9 +150,9 @@ class Poster:
         latest = int(self.rpc.call("eth_getTransactionCount", [self.a.poster, "latest"]), 16)
         base = int(self.rpc.call("eth_getBlockByNumber", ["latest", False])["baseFeePerGas"], 16)
         try:
-            tip = int(self.rpc.call("eth_maxPriorityFeePerGas", [], tries=1), 16)
+            tip = pick_tip([int(r[0], 16) for r in self.rpc.call("eth_feeHistory", [10, "latest", [50]], tries=1)["reward"]])
         except Exception:  # noqa: BLE001
-            tip = 1
+            tip = TIP_FLOOR_WEI
         prev = self.last[1:] if self.last and self.last[0] == latest else None
         if prev is None and int(self.rpc.call("eth_getTransactionCount", [self.a.poster, "pending"]), 16) > latest:
             raise RuntimeError("the EEZ key has a pending tx this poster did not send; waiting")

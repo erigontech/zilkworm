@@ -80,6 +80,18 @@ class GnosisPoster(unittest.TestCase):
 
 
 class PosterFees(unittest.TestCase):
+    def test_tip_follows_recent_blocks_with_a_floor(self):
+        self.assertEqual(gp.pick_tip([2, 2, 7515, 200000, 120000, 1000000]), 200000)
+        self.assertEqual(gp.pick_tip([2, 2, 2, 5000]), gp.TIP_FLOOR_WEI)
+        self.assertEqual(gp.pick_tip([]), gp.TIP_FLOOR_WEI)
+        self.assertEqual(gp.pick_tip([10 ** 9] * 3), 10 ** 9)  # choose_fees caps it
+        self.assertEqual(gp.choose_fees(30000, gp.pick_tip([10 ** 9]))[1], gp.TIP_CAP_WEI)
+
+    def test_bump_of_the_new_tip_stays_under_the_cap(self):
+        self.assertEqual(gp.choose_fees(30000, 200000, prev=(260000, 200000)), (325001, 250001))
+        self.assertEqual(gp.choose_fees(30000, 200000, prev=(20_000_000, 9_000_000)), (25_000_001, gp.TIP_CAP_WEI))
+        self.assertIsNone(gp.choose_fees(30000, 200000, prev=(20_000_000, 9_500_000)))  # tip cap leaves under 10%
+
     def test_priced_like_the_standalone_poster(self):
         self.assertEqual(gp.choose_fees(311068, 2), (622138, 2))
         self.assertEqual(gp.choose_fees(311068, 0), (622137, 1))
@@ -100,8 +112,8 @@ class PosterFees(unittest.TestCase):
                     return hex(nonces[0] if p[1] == "latest" else nonces[1])
                 if m == "eth_getBlockByNumber":
                     return {"baseFeePerGas": hex(311068)}
-                if m == "eth_maxPriorityFeePerGas":
-                    return "0x2"
+                if m == "eth_feeHistory":
+                    return {"reward": [["0x2"], ["0x30d40"], ["0x30d40"]]}
                 raise AssertionError(m)
         po = gp.Poster.__new__(gp.Poster)
         d = tempfile.mkdtemp()
@@ -126,9 +138,9 @@ class PosterFees(unittest.TestCase):
         with mock.patch.dict(os.environ, {"EEZ_POSTER_KEY_FILE": "k"}), mock.patch.object(gp.subprocess, "run", run):
             with self.assertRaises(gp.NotIncluded):
                 po.forge("post(address,address)")
-            self.assertEqual(po.last, (7, 622138, 2))
+            self.assertEqual(po.last, (7, 822136, 200000))
             h, gas, price = po.forge("post(address,address)")
-        self.assertEqual(calls, [("622138", "2", 60, True), ("777673", "3", 60, True)])
+        self.assertEqual(calls, [("822136", "200000", 60, True), ("1027671", "250001", 60, True)])
         self.assertEqual((price, po.last, po.sent["bumped"]), (311070, None, True))
 
     def test_a_pending_tx_it_did_not_send_waits(self):
