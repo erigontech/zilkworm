@@ -654,6 +654,11 @@ void usage() {
         "                         off; needs the shared warming and --prefetch-threads > 1). random:\n"
         "                         per block (a hash of its number). VALID line: warm_yield 0/1,\n"
         "                         us.parts warm_yield_us/_jobs/_bypass\n"
+        "  --warm-join-meter <on|off>\n"
+        "                         on: each VALID block with pf_join >= 0.3 ms carries a wjm object --\n"
+        "                         the warm items in hand at the pre-root join (chain_warm tx: gas; drain\n"
+        "                         key: class), their us past the stop, and the fold/root cache hits on\n"
+        "                         the node-cache fills they made after it (default off; atomics only)\n"
         "  --warm-reads <now|late|random>\n"
         "                         the speculative warming splits its paths by class: a key the\n"
         "                         block writes (by any transaction) warms before the reply, a\n"
@@ -1241,6 +1246,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool fold_parts = node_defaults::kFoldParts, fold_parts_random = false, fold_parts_given = false;  // --fold-parts
     bool fold_warm = node_defaults::kFoldWarm, fold_warm_random = false, fold_warm_given = false;    // --fold-warm
     bool warm_yield = false, warm_yield_random = false;                          // --warm-yield
+    bool warm_join_meter = false;                                                // --warm-join-meter: the pre-root join's warm items
     bool warm_reads_late = false, warm_reads_random = false;                     // --warm-reads
     size_t flat_cache_mb = 8192;
     bool flat_cache_mb_given = false;
@@ -1463,6 +1469,11 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (!k) { std::fprintf(stderr, "--warm-yield: on, off or random\n"); return 2; }
             warm_yield = *k == Knob::On;
             warm_yield_random = *k == Knob::Random;
+        }
+        else if (a == "--warm-join-meter") {
+            const auto k = parse_knob(next("--warm-join-meter"), /*allow_random=*/false);
+            if (!k) { std::fprintf(stderr, "--warm-join-meter: on or off\n"); return 2; }
+            warm_join_meter = *k == Knob::On;
         }
         else if (a == "--warm-reads") {
             const std::string v = next("--warm-reads");
@@ -2575,6 +2586,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.fold_warm_random = fold_warm_random;
     pc.warm_yield = warm_yield;
     pc.warm_yield_random = warm_yield_random;
+    pc.warm_join_meter = warm_join_meter;
     pc.catchup_commit_batch = catchup_commit_batch;
     // The auto shape is the node's own choice: the bare line's default, an
     // 'auto' on the batch flag, or 'auto' on the mem-gb flag alone (which
@@ -2654,6 +2666,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("warm_reads", pc.warm_reads_late + 2 * pc.warm_reads_random);
         pr("warm_width", pc.warm_width);
         pr("warm_yield", pc.warm_yield + 2 * pc.warm_yield_random);
+        pr("warm_join_meter", pc.warm_join_meter);
         pr("witness_defer", pc.witness_defer);
         pr("write_hash_nodes", dbo.write_hash_nodes);
         std::printf("warm_record=%s\n", pc.warm_record.c_str());

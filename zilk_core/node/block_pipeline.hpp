@@ -580,6 +580,10 @@ class BlockPipeline {
         //! Random: per block, VALID line warm_yield, meters us.parts warm_yield_us/_jobs/_bypass. Needs shared warming
         //! (a speculated block) and the prefetch.
         bool warm_yield{false}, warm_yield_random{false};
+        //! --warm-join-meter: the warm items in hand at the pre-root join (blocks with pf_join >= 0.3 ms), each
+        //! kind/gas/us past the stop, and the fold/root hits on the node-cache fills it made after the stop.
+        //! Step 0 of design/replan-1212.md §2.2. Atomics on the path; VALID line "wjm" object. Needs the full line.
+        bool warm_join_meter{false};
         //! --warm-reads: written keys' paths warm before the reply, read-only keys' paths in a second class. now (default):
         //! both before the reply, as one queue did. late: the read-only queue waits and is drained after the reply, before
         //! --root-writes-only's after-reply check. random: per block. VALID line warm_reads 0/1; us.parts warm_ro/wr_keys/mf,

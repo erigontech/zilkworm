@@ -388,6 +388,8 @@ struct BlockHeld final : Reapable {
     std::vector<prefetch::PathJob> spec_jobs;
     std::optional<SpecChains> spec_chains;     // the block's sender chains, claimed by the workers
     prefetch::NodeCache node_cache;
+    // --warm-join-meter: the warm items in hand at the join and the fold/root hits on their post-stop fills.
+    std::optional<prefetch::WarmJoinMeter> wjm;
     std::optional<silkworm::ReuseTable> reuse_table;
     // The re-speculation's plan and version map (respec.hpp): its threads read the table, the block and this map, and are
     // joined before any of it is destroyed (SpecPass's destructor). After the table, which it refers to.
@@ -2071,6 +2073,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // cache (sharded; no merge).
         auto& node_cache = held->node_cache;
         node_cache.reserve(16384);
+        if (cfg_.warm_join_meter) held->wjm.emplace();
+        prefetch::WarmJoinMeter* const wjm = held->wjm ? &*held->wjm : nullptr;
+        node_cache.set_join_meter(wjm);
+        sp.wjm = wjm;
         // The workers run before the payload has been validated, so only a block
         // that can still be valid is speculated. Its header is judged first, by
         // the check the serial pass makes before anything else: the workers build
@@ -3367,6 +3373,22 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         out.us.root_us.check = us_between(t_check_in, t_check_out);
         out.us.root_us.post = us_between(t_check_out, t_root_end);
         out.majflt.fold = faults_between(mf_prefetch_end, faults.sample());
+        // --warm-join-meter: the fold and root check have made every read they will; what of the items
+        // past the join's stop did they hit? Only the blocks the smoke counts.
+        if (wjm != nullptr && out.us.pf_join >= 300) {
+            const auto m = wjm->snapshot();
+            auto& u = out.us;
+            u.wjm_n = m.n;
+            u.wjm_us = m.us;
+            u.wjm_free_us = m.free_us;
+            u.wjm_free_n = m.free_n;
+            for (size_t k = 0; k < m.top.size(); ++k) {
+                u.wjm_k[k] = m.top[k].kind;
+                u.wjm_g[k] = m.top[k].gas;
+                u.wjm_u[k] = m.top[k].us;
+                u.wjm_c[k] = m.top[k].uses;
+            }
+        }
         // The fold's class and the block's cold-read histogram, complete with the check
         // (its tasks all joined inside it, §1.7.1/§1.7.3). Nothing copied with the flag off.
         if (cfg_.log_detail) {
