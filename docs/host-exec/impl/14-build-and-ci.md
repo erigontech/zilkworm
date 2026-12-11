@@ -49,19 +49,21 @@ endif()
 ```
 
 **Host node instruction set.** `Z6M_HOST_MARCH` (CMake cache string, readable by other
-targets) selects `-march` for the whole `ZILK_HOST_EXEC` build, evmone's bn254 precompiles
-included:
+targets) selects `-march` for the whole `ZILK_HOST_EXEC` build:
 
 | value | flag | needs |
 |---|---|---|
-| `v3` (default) | `-march=x86-64-v3` | AVX2/BMI2/FMA; -16% ecMul, -14% ecPairing vs portable (`harness/notes/bn254-perf.md`) |
+| `v3` (default) | `-march=x86-64-v3` | AVX2/BMI2/FMA; with mcl BN254 (port1 default): ecPairing -4%, ecMul flat, ~1-2% per proof tx, keccak flat (`harness/lessons/local-march-v3.md`) |
 | `v4` | `-march=x86-64-v4` | AVX-512F/BW/CD/DQ/VL; a build choice, never the default image |
-| `native` | `-march=native` | whatever the build machine has |
+| `native` | `-march=native` | whatever the build machine has; not checkable at startup |
 | `OFF` | none | portable |
 
-The shipped host binaries therefore **need at least an x86-64-v3 CPU** (both node machines
-qualify; node A has no AVX-512). Guest/zkVM and non-x86 builds never get the flag.
-`-DZ6M_HOST_MARCH=v4` on a non-AVX-512 CPU dies with SIGILL at startup: build v3 for node A.
+`z6m_node` and `z6m_import` check the CPU at startup (`zilk_core/node/host_cpu.cpp`, compiled
+at the baseline): below the built level they print the missing features and the rebuild flag
+and exit 1 instead of SIGILL. `native` has no compiled level and is never refused.
+The shipped host binaries **need at least an x86-64-v3 CPU** (both node machines qualify;
+node A has no AVX-512, so v3 is the default). Guest/zkVM and non-x86 builds never get the flag.
+`-DZ6M_HOST_MARCH=v4` on a non-AVX-512 CPU now exits 1 with that message.
 
 **The link-time backstop.** `zilk_core/core/common/host_exec.hpp`:
 

@@ -112,8 +112,9 @@ set(SILKWORM_MAIN_SRC_DIR "${SILKWORM_MAIN_DIR}/zilk_core")
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/compiler_settings.cmake)
 
-# Build-level, not target-level: the win is in evmone's bn254 precompiles (third_party). Applies
-# only to the ZILK_HOST_EXEC configuration; the guest build never sees it.
+# Build-level, not target-level: it covers the whole host build, mcl's portable Fp and the
+# evmone code around it included. Applies only to the ZILK_HOST_EXEC configuration; the guest
+# build never sees it.
 if(ZILK_HOST_EXEC AND NOT "${Z6M_HOST_MARCH}" STREQUAL "OFF")
   if("${Z6M_HOST_MARCH}" STREQUAL "v3")
     set(SILKWORM_HOST_MARCH_FLAG "-march=x86-64-v3")
