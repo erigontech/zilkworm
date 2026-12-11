@@ -74,6 +74,7 @@
 #include <zilk_core/core/types/transaction.hpp>
 #include <zilk_core/node/block_pipeline.hpp>
 #include <zilk_core/node/cache_persist.hpp>
+#include <zilk_core/node/cl_stamps.hpp>  // --engine-pin-first-byte: the server's pin, by hand
 #include <zilk_core/node/engine_api.hpp>
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
