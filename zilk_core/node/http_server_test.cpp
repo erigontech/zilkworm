@@ -419,6 +419,7 @@ TEST_CASE("HttpServer pins the worker at the request's first body byte and gives
 
     struct Seen {
         int calls{0}, pinned{0}, unpinned{0}, bad{0}, coin_bad{0}, threw{0}, other{0}, other_ok{0};
+        int caps{0}, caps_ok{0}, late{0}, late_ok{0};
     } seen;
     // One worker, one connection: the mask a request leaves is the next request's entry. The handler
     // reads the mask it was called under and the arm the server drew (cl_stamps), and throws once on a
@@ -431,11 +432,25 @@ TEST_CASE("HttpServer pins the worker at the request's first body byte and gives
     HttpServer s{cfg, [&seen, &startup, engine_cpu](std::string_view body) {
         cpu_set_t mask;
         const bool got = sched_getaffinity(0, sizeof(mask), &mask) == 0;
-        if (body.find("engine_newPayloadV") == std::string_view::npos) {
+        const size_t method_at = body.find("engine_newPayloadV");
+        if (body.find("engine_exchangeCapabilities") != std::string_view::npos) {
+            // A capability list that names engine_newPayloadV4 is not a newPayload request: no draw,
+            // no pin -- the head scan matches "method"'s value, not the literal.
+            ++seen.caps;
+            if (cl_stamps.pin_draw == 2 && got && CPU_COUNT(&mask) == CPU_COUNT(&startup)) ++seen.caps_ok;
+            return std::string{"{}"};
+        }
+        if (method_at == std::string_view::npos) {
             // Another method: no draw and the worker's own mask -- a getBlobs pool hit must not
             // hex-encode its megabytes on the engine's CPU.
             ++seen.other;
             if (cl_stamps.pin_draw == 2 && got && CPU_COUNT(&mask) == CPU_COUNT(&startup)) ++seen.other_ok;
+            return std::string{"{}"};
+        }
+        if (method_at > 4096) {
+            // "method" past the head (params first): unpinned, no draw, and pin_late counts it.
+            ++seen.late;
+            if (cl_stamps.pin_draw == 2 && got && CPU_COUNT(&mask) == CPU_COUNT(&startup)) ++seen.late_ok;
             return std::string{"{}"};
         }
         const int call = seen.calls++;
@@ -501,6 +516,13 @@ TEST_CASE("HttpServer pins the worker at the request's first body byte and gives
     }
     constexpr std::string_view kBlobsBody{R"({"jsonrpc":"2.0","id":2,"method":"engine_getBlobsV1","params":[[]]})"};
     REQUIRE(status_of(exchange(kBlobsBody)) == 200);
+    constexpr std::string_view kCapsBody{
+        R"({"jsonrpc":"2.0","id":3,"method":"engine_exchangeCapabilities","params":[["engine_newPayloadV4","engine_getBlobsV1"]]})"};
+    REQUIRE(status_of(exchange(kCapsBody)) == 200);
+    std::string kLateBody{R"({"jsonrpc":"2.0","id":4,"params":[["x)"};
+    kLateBody.append(5000, 'x');  // pushes "method" past the 4 KB head
+    kLateBody.append(R"("]],"method":"engine_newPayloadV4"})");
+    REQUIRE(status_of(exchange(kLateBody)) == 200);
     ::close(fd);
     CHECK(seen.pinned > 0);    // both arms of the draw appear in eight requests
     CHECK(seen.unpinned > 0);
@@ -509,6 +531,11 @@ TEST_CASE("HttpServer pins the worker at the request's first body byte and gives
     CHECK(seen.threw == 1);
     CHECK(seen.other == 1);
     CHECK(seen.other_ok == 1);  // a getBlobs request takes no draw and no pin
+    CHECK(seen.caps == 1);
+    CHECK(seen.caps_ok == 1);   // a capability list naming engine_newPayloadV4 neither draws nor pins
+    CHECK(seen.late == 1);
+    CHECK(seen.late_ok == 1);   // "method" past the head: unpinned, no draw
+    CHECK(s.pin_late() == 1);   // and counted, so a CL switch shows
     s.stop();
 #endif
 }

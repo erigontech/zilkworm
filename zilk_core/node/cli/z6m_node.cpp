@@ -3205,7 +3205,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                 std::printf("\n");
             }
             std::printf("head %llu  valid=%llu invalid=%llu syncing=%llu accepted=%llu reorg=%llu "
-                        "auth_fail=%llu  reads: %llu by position, %llu stale, %llu by hash\n",
+                        "auth_fail=%llu pin_late=%llu  reads: %llu by position, %llu stale, %llu by hash\n",
                         static_cast<unsigned long long>(h.number),
                         static_cast<unsigned long long>(v),
                         static_cast<unsigned long long>(engine.payloads_invalid()),
@@ -3213,6 +3213,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                         static_cast<unsigned long long>(engine.payloads_accepted()),
                         static_cast<unsigned long long>(engine.shallow_reorgs()),
                         static_cast<unsigned long long>(server.auth_failures()),
+                        static_cast<unsigned long long>(server.pin_late()),
                         static_cast<unsigned long long>(nr.path_hits),
                         static_cast<unsigned long long>(nr.path_bad),
                         static_cast<unsigned long long>(nr.hash_fallbacks));

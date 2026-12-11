@@ -84,6 +84,8 @@ class HttpServer {
 
     uint64_t requests() const noexcept { return requests_.load(); }
     uint64_t auth_failures() const noexcept { return auth_failures_.load(); }
+    //! newPayload requests whose "method" lay past the head: unpinned, no pin_fb on their line.
+    uint64_t pin_late() const noexcept { return pin_late_.load(); }
 
   private:
     void accept_loop();
@@ -107,6 +109,7 @@ class HttpServer {
     std::atomic<uint64_t> requests_{0};
     std::atomic<uint64_t> auth_failures_{0};
     std::atomic<uint64_t> pin_draws_{0};  //!< --engine-pin-first-byte random: one draw per newPayload request
+    std::atomic<uint64_t> pin_late_{0};  //!< newPayload requests whose "method" was past the head
 };
 
 }  // namespace zilkworm::host

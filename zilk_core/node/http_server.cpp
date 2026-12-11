@@ -175,9 +175,11 @@ HttpServer::HttpServer(ServerConfig cfg, BodyHandler handler)
 HttpServer::~HttpServer() { stop(); }
 
 Result<void> HttpServer::start() {
+#ifdef __linux__
     // --engine-pin-first-byte's restore target, read here before any of our threads has pinned itself
     // (cpus::startup takes its snapshot at the first caller; a later call may be a pinned thread).
     (void)cpus::startup();
+#endif
     listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd_ < 0) return std::unexpected(Error::kUpstream);
     int one = 1;
@@ -421,7 +423,8 @@ void HttpServer::serve(int fd) {
         // a newPayload, so its setaffinity hides under the body's receive. Only such a request pins:
         // a getBlobs pool hit hex-encodes megabytes in its handler, beside a running newPayload.
         // Past the head the method is known only after the parse, where the pin hides nothing; such
-        // a request runs as without the flag (execute() takes its own pin).
+        // a request runs as without the flag (execute() takes its own pin) and its VALID line has
+        // no pin_fb; pin_late counts them, so a CL that moves "method" behind params shows up.
         const size_t want = static_cast<size_t>(*h.content_length);
         buf.reserve(want);
         // --prewake: the first body bytes that name a newPayload, before the body is
@@ -436,12 +439,35 @@ void HttpServer::serve(int fd) {
         bool method_seen = false;
         size_t wake_scanned = 0;  // the head's bytes searched so far
         if (prewake_on) prewake_stamp = {};
+        //! The literal as the value of "method": a capability list or another member that names it is
+        //! not a newPayload request, and must not wake or pin (or burn the random arm's draw).
+        const auto names_method = [](std::string_view head, size_t at) {
+            constexpr std::string_view kKey{"\"method\""};
+            size_t p = at;
+            if (p == 0 || head[p - 1] != '"') return false;
+            --p;  // the value's opening quote
+            const auto skip_ws = [&](size_t& i) {
+                while (i > 0 && (head[i - 1] == ' ' || head[i - 1] == '\t' || head[i - 1] == '\r' ||
+                                   head[i - 1] == '\n')) {
+                    --i;
+                }
+            };
+            skip_ws(p);
+            if (p == 0 || head[p - 1] != ':') return false;
+            --p;
+            skip_ws(p);
+            return p >= kKey.size() && head.substr(p - kKey.size(), kKey.size()) == kKey;
+        };
         const auto maybe_method = [&] {
             if (!scan_head || method_seen || wake_scanned >= kPrewakeMethodBytes) return;
-            const std::string_view head{buf.data(), std::min(buf.size(), kPrewakeMethodBytes)};
+            // The current request's body only: a pipelined next request's method is not this one's.
+            const std::string_view head{buf.data(), std::min({buf.size(), want, kPrewakeMethodBytes})};
             if (wake_scanned >= head.size()) return;
             const size_t from = wake_scanned > kWakeMethod.size() ? wake_scanned - kWakeMethod.size() : 0;
-            const size_t at = head.find(kWakeMethod, from);
+            size_t at = head.find(kWakeMethod, from);
+            while (at != std::string_view::npos && !names_method(head, at)) {
+                at = head.find(kWakeMethod, at + 1);
+            }
             wake_scanned = head.size();
             if (at == std::string_view::npos) return;
             method_seen = true;
@@ -459,6 +485,17 @@ void HttpServer::serve(int fd) {
         stamps.body_done = ClStamps::clock::now();
         const size_t extra = buf.size() - want;  // a pipelined next request: normally none
         const std::string_view body{buf.data(), want};
+        // --engine-pin-first-byte: a request whose "method" lies past the head (params first, say).
+        // It runs unpinned and its line has no pin_fb; counted by pin_late, so a CL switch shows.
+        if (pin_knob_on && !method_seen) {
+            for (size_t at = body.find(kWakeMethod); at != std::string_view::npos;
+                 at = body.find(kWakeMethod, at + 1)) {
+                if (names_method(body, at)) {
+                    pin_late_.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+            }
+        }
 
         requests_.fetch_add(1);
         std::string out;
