@@ -73,9 +73,11 @@ endif()
 # propagates to every consumer. See temp/impl/14-build-and-ci.md.
 option(ZILK_HOST_EXEC "Build the host-execution / witness-generator node path" OFF)
 option(ZILK_NODE "Build the z6m_node binary (implies ZILK_HOST_EXEC)" OFF)
-# Host node binaries need an x86-64-v3 CPU (AVX2/BMI2/FMA): -16% ecMul, -14% ecPairing
-# on the proof path (harness/notes/bn254-perf.md). Guest/non-x86 builds keep it off.
-option(Z6M_HOST_MARCH "Compile the host node for x86-64-v3 CPUs" ON)
+# Host node instruction set: v3 = AVX2/BMI2/FMA (default; node A has no AVX-512), v4 = AVX-512,
+# native = the build machine, OFF = portable (see docs/host-exec/impl/14-build-and-ci.md).
+# A cache string, so other targets (e.g. a library picking its own SIMD paths) can read it.
+set(Z6M_HOST_MARCH "v3" CACHE STRING "Host node -march level: v3, v4, native or OFF")
+set_property(CACHE Z6M_HOST_MARCH PROPERTY STRINGS v3 v4 native OFF)
 
 if(ZILK_NODE AND NOT ZILK_HOST_EXEC)
   message(FATAL_ERROR "ZILK_NODE requires ZILK_HOST_EXEC=ON")
@@ -102,13 +104,22 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/compiler_settings.cmake)
 
 # Build-level, not target-level: the win is in evmone's bn254 precompiles (third_party). Applies
 # only to the ZILK_HOST_EXEC configuration; the guest build never sees it.
-if(ZILK_HOST_EXEC AND Z6M_HOST_MARCH)
+if(ZILK_HOST_EXEC AND NOT "${Z6M_HOST_MARCH}" STREQUAL "OFF")
+  if("${Z6M_HOST_MARCH}" STREQUAL "v3")
+    set(SILKWORM_HOST_MARCH_FLAG "-march=x86-64-v3")
+  elseif("${Z6M_HOST_MARCH}" STREQUAL "v4")
+    set(SILKWORM_HOST_MARCH_FLAG "-march=x86-64-v4")
+  elseif("${Z6M_HOST_MARCH}" STREQUAL "native")
+    set(SILKWORM_HOST_MARCH_FLAG "-march=native")
+  else()
+    message(FATAL_ERROR "Z6M_HOST_MARCH must be v3, v4, native or OFF (got '${Z6M_HOST_MARCH}')")
+  endif()
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" AND NOT CMAKE_CROSSCOMPILING AND NOT AIRBENDER
      AND "${CMAKE_CXX_COMPILER_ID}" MATCHES "^(GNU|Clang|AppleClang)$")
-    add_compile_options(-march=x86-64-v3)
-    message(STATUS "zilkworm: host node -march=x86-64-v3")
+    add_compile_options(${SILKWORM_HOST_MARCH_FLAG})
+    message(STATUS "zilkworm: host node ${SILKWORM_HOST_MARCH_FLAG}")
   else()
-    message(STATUS "zilkworm: host node -march=x86-64-v3 skipped (${CMAKE_SYSTEM_PROCESSOR}, ${CMAKE_CXX_COMPILER_ID})")
+    message(STATUS "zilkworm: host node ${SILKWORM_HOST_MARCH_FLAG} skipped (${CMAKE_SYSTEM_PROCESSOR}, ${CMAKE_CXX_COMPILER_ID})")
   endif()
 endif()
 

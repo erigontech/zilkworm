@@ -48,12 +48,20 @@ if(ZILK_HOST_EXEC)
 endif()
 ```
 
-**Host node instruction set.** With `ZILK_HOST_EXEC=ON` on x86-64, the build adds
-`-march=x86-64-v3` (AVX2/BMI2/FMA) to every target, evmone's bn254 precompiles included:
--16% ecMul, -14% ecPairing, ~5 ms per rollup proof block (`harness/notes/bn254-perf.md`).
-The shipped host binaries therefore **need an x86-64-v3 CPU** (both node machines qualify).
-`-DZ6M_HOST_MARCH=OFF` builds portable binaries; guest/zkVM and non-x86 builds never get
-the flag.
+**Host node instruction set.** `Z6M_HOST_MARCH` (CMake cache string, readable by other
+targets) selects `-march` for the whole `ZILK_HOST_EXEC` build, evmone's bn254 precompiles
+included:
+
+| value | flag | needs |
+|---|---|---|
+| `v3` (default) | `-march=x86-64-v3` | AVX2/BMI2/FMA; -16% ecMul, -14% ecPairing vs portable (`harness/notes/bn254-perf.md`) |
+| `v4` | `-march=x86-64-v4` | AVX-512F/BW/CD/DQ/VL; a build choice, never the default image |
+| `native` | `-march=native` | whatever the build machine has |
+| `OFF` | none | portable |
+
+The shipped host binaries therefore **need at least an x86-64-v3 CPU** (both node machines
+qualify; node A has no AVX-512). Guest/zkVM and non-x86 builds never get the flag.
+`-DZ6M_HOST_MARCH=v4` on a non-AVX-512 CPU dies with SIGILL at startup: build v3 for node A.
 
 **The link-time backstop.** `zilk_core/core/common/host_exec.hpp`:
 
