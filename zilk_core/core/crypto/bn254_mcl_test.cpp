@@ -225,11 +225,25 @@ Bytes ecpairing_case(Rng& rng) {
     } else {
         for (size_t i = 0; i < n; ++i) {
             uint8_t* pair = d.data() + 192 * i;
-            if (rng() % 10) put_g1(pair, rand_g1(rng));
+            switch (rng() % 20) {
+                case 0: case 1: break;  // zero G1
+                case 2: {               // x = 0: (0, +-sqrt(3)) if 3 is a square, else off the curve
+                    mcl::Fp y;
+                    if (mcl::Fp::squareRoot(y, mcl::Fp(3))) {
+                        if (rng() % 2) mcl::Fp::neg(y, y);
+                        put_fp(pair + 32, y);
+                    } else {
+                        rand_bytes(rng, pair + 32, 32);
+                    }
+                    break;
+                }
+                default: put_g1(pair, rand_g1(rng)); break;
+            }
             switch (rng() % 20) {
                 case 0: case 1: break;  // zero G2
                 case 2: case 3: put_g2(pair + 64, rand_twist(rng)); break;
                 case 4: rand_bytes(rng, pair + 64, 128); break;
+                case 5: put_g2(pair + 64, rand_g2(rng)); std::memset(pair + 64 + 64 * (rng() % 2), 0, 64); break;
                 default: put_g2(pair + 64, rand_g2(rng)); break;
             }
         }
@@ -480,7 +494,9 @@ TEST_CASE("bn254 mcl: 2-pair ecPairing cost split", "[.][bn254-bench]") {
         bn::ExtPoint q;
         for (size_t i = 0; i < 2; ++i) parse(d, i, p, q), sink += bn::g2_subgroup_check(q);
     }) - decode;
-    const double math = time_us([&](const Bytes& d) { sink += silkworm::bn254_mcl::pairing_check(d.data(), 2); });
+    const double mcl_full = time_us([&](const Bytes& d) {
+        sink += silkworm::bn254_mcl::pairing_check(d.data(), 2).value_or(false);
+    });
     const double mcl_order = time_us([&](const Bytes& d) {
         for (size_t i = 0; i < 2; ++i) {
             mcl::G2 q;
@@ -495,6 +511,6 @@ TEST_CASE("bn254 mcl: 2-pair ecPairing cost split", "[.][bn254-bench]") {
         }
     });
     std::cout << "bn254 2-pair us: total " << total << " decode " << decode << " g1_validate " << g1 << " twist " << twist
-              << " g2_subgroup(evmone) " << sub << " mcl_math " << math << " | mcl generic order check x2 " << mcl_order
+              << " g2_subgroup(evmone) " << sub << " mcl_full(decode+checks+math) " << mcl_full << " | mcl generic order check x2 " << mcl_order
               << " (sink " << sink << ")\n";
 }
