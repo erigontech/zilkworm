@@ -1428,7 +1428,7 @@ class RespecRun {
     bool sweep_done() const noexcept { return sweep_done_.load(std::memory_order_acquire); }
 
     //! --pass-ahead: the map the walker runs on (the twice-updated one with the third round), made current. Null while
-    //! --map3-async's fill is not in (the walker never waits for it).
+    //! --map3-async's fill is not in (the caller waits, watching its own cancel).
     const VersionMap* ahead_map() noexcept {
         if (!round3_) return &map_;
         if (map3_async_ && !fill_ready_.load(std::memory_order_acquire)) return nullptr;

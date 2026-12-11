@@ -169,7 +169,10 @@ void SpecPass::launch_ahead(silkworm::RespecRun& run, size_t from) noexcept {
             const dbtrace::RoleScope role{dbtrace::kRoleRespecWorker};
             const auto t0 = clock::now();
             try {
-                const silkworm::VersionMap* map = run.ahead_map();
+                const silkworm::VersionMap* map = nullptr;
+                while ((map = run.ahead_map()) == nullptr && !ahead_cancel.load(std::memory_order_relaxed)) {
+                    std::this_thread::yield();  // --map3-async: its fill is a respec pool job
+                }
                 auto rt = overlay ? db.begin_read_overlay() : db.begin_read();
                 if (map != nullptr && rt) {
                     DbHostBackend be{db, *rt};
