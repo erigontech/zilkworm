@@ -26,11 +26,21 @@ FEE_CAP_WEI = 50_000_000  # the guard's 0.05 gwei
 TIP_CAP_WEI = 10_000_000  # forge_launch.sh's priority cap
 TIP_FLOOR_WEI = 200_000  # what most included Sepolia txs pay
 BUMP_PCT = 25
+KEEP_RUNS = 20  # forge run-<ts>.json files kept per folder
 INCLUDE_S = 60  # forge start plus about 4 Sepolia blocks
 
 
 class NotIncluded(RuntimeError):
     pass
+
+
+def prune_runs(folder, keep=KEEP_RUNS):
+    """Delete all but the newest `keep` run-*.json; the *-latest files stay. Never raises."""
+    try:
+        for f in sorted(Path(folder).glob("run-*.json"), key=lambda f: int(f.stem[4:]) if f.stem[4:].isdigit() else 0)[:-keep]:
+            f.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def pick_tip(rewards, floor=TIP_FLOOR_WEI):
@@ -181,6 +191,8 @@ class Poster:
         name = sig.split("(")[0]
         run = json.loads(Path(self.a.contracts, "broadcast/GnosisEez.s.sol", self.a.chain_id,
                               "%s-latest.json" % name).read_text())
+        for d in ("broadcast", "cache"):
+            prune_runs(Path(self.a.contracts, d, "GnosisEez.s.sol", self.a.chain_id))
         rc = run["receipts"][-1]
         if int(rc["status"], 16) != 1:
             raise RuntimeError("%s tx %s reverted" % (name, rc["transactionHash"]))

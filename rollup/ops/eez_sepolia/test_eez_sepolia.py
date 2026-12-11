@@ -79,6 +79,21 @@ class GnosisPoster(unittest.TestCase):
         self.assertEqual(gp.root(7, h, s), "0x" + want.hex())
 
 
+class PruneRuns(unittest.TestCase):
+    def test_keeps_latest_and_newest_runs(self):
+        with tempfile.TemporaryDirectory() as d:
+            for n in range(1, 31):
+                (Path(d) / ("run-%d.json" % (n * 1000))).write_text("{}")
+            (Path(d) / "post-latest.json").write_text("{}")
+            gp.prune_runs(d)
+            left = sorted(p.name for p in Path(d).iterdir())
+            self.assertEqual(len(left), 21)
+            self.assertIn("post-latest.json", left)
+            self.assertNotIn("run-10000.json", left)
+            self.assertIn("run-11000.json", left)
+            gp.prune_runs(Path(d) / "missing")
+
+
 class PosterFees(unittest.TestCase):
     def test_tip_follows_recent_blocks_with_a_floor(self):
         self.assertEqual(gp.pick_tip([2, 2, 7515, 200000, 120000, 1000000]), 200000)
