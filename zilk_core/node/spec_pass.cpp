@@ -199,7 +199,7 @@ void SpecPass::worker(unsigned t) {
     // --warm-join-meter: this worker's item slot, null off. The item is begun/ended around each path run.
     prefetch::WarmJoinMeter::Slot* const mslot = wjm != nullptr ? wjm->slot(t) : nullptr;
     // One path warmed, on the calling thread's own snapshot: what every worker and helper does with a path.
-    auto warm_on = [this](const HostDb::Txn& txn, prefetch::WarmJoinMeter::Kind kind) {
+    auto warm_on = [this, t, mslot](const HostDb::Txn& txn, prefetch::WarmJoinMeter::Kind kind) {
         const BlockPipeline::TestHooks* const th = cfg.test_hooks;
         const HostDb::Txn* const snap = &txn;
         return [this, snap, th, kind, t, mslot](const prefetch::PathJob& j) -> size_t {
