@@ -263,9 +263,10 @@ class BlockPipeline {
         bool respec_late_sweep_random{false};
         //! --respec-plan-begin-early: the re-speculation plan's set-up (the table's round-two slots, the maps' room,
         //! the callbacks) runs on the engine thread inside the spec barrier's wait, where it is idle, instead of after
-        //! it; the sweep follows the barrier as always, so the plan is the same. Applied where the plan is certain to
-        //! run (--spec-race on, workers launched, --respec on). Random: per block, VALID line respec_plan_early 0/1,
-        //! meter us.parts respec_begin_us.
+        //! it; the sweep follows the barrier, so the plan is the same except that a block the cap releases sweeps
+        //! up to the set-up's wall earlier (more captures left to the late sweep). A plan that then cannot run is
+        //! undone. Needs --respec and a speculative pass. Random: per block, VALID line respec_plan_early 0/1,
+        //! meter us.parts respec_begin_us (respec_map_us stays the plan's whole wall).
         bool respec_plan_begin_early{false}, respec_plan_begin_early_random{false};
         //! --read-memo: the engine reads the block's worker answers (BlockReadMemo) before the flat cache.
         bool read_memo{false};
@@ -643,7 +644,8 @@ class BlockPipeline {
         //! --pool-senders: the front pass takes the sender the pool recovered when it admitted a
         //! transaction instead of recovering it again -- the hash is keccak of the transaction's own
         //! bytes, so a held hash is the same signed bytes and the same sender (every 64th is
-        //! recomputed and a disagreeing one replaced). Needs --front-overlap.
+        //! recomputed; one that disagrees, or whose recovery fails, is dropped and recovered here).
+        //! Needs --front-overlap.
         //! Random: per block, VALID line `pool_senders`, meters us.pool_sender_{hits,bad}.
         bool pool_senders{false}, pool_senders_random{false};
     };

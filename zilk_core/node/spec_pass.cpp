@@ -836,10 +836,12 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
     spec_need = spec_total;
     // --respec-plan-begin-early: the re-speculation's set-up (the table's round-two slots,
     // the maps' room, the callbacks) runs where the barrier keeps the engine idle; the
-    // sweep follows the barrier as always, so the plan is the same. Made only where
-    // respec_plan is certain to take it: with the race the plan does not wait for the workers.
+    // sweep follows the barrier and sees what it saw without the flag, except on a block
+    // the cap releases, whose sweep now starts up to the set-up's wall earlier -- more captures
+    // still unpublished, left to the late sweep. A plan that then cannot run (a worker that
+    // never stopped claiming) is undone before the serial pass starts.
     if (cfg.respec_plan_begin_early || cfg.respec_plan_begin_early_random) {
-        const bool early = plan_begin_early_for(cfg, block.header.number) && spec_race && spawned > 0 &&
+        const bool early = plan_begin_early_for(cfg, block.header.number) && spawned > 0 &&
                            reuse_table.has_value() && respec_pool != nullptr && respec_enabled(cfg);
         out.plan_begin_early_arm = early;
         if (early) {
@@ -923,6 +925,10 @@ silkworm::RespecRun* SpecPass::respec_plan() {
             (void)launch_respec(run);
             return &run;
         } else {
+            if (respec) {  // --respec-plan-begin-early's set-up, for a plan that cannot run: taken back
+                reuse_table->disable_rounds();
+                respec.reset();
+            }
             out.us.respec.mode = 2;
             return nullptr;
         }

@@ -1255,26 +1255,27 @@ namespace {
 
 // --pool-senders: transaction i's sender -- the pool's when it held the hash (same bytes, so the same
 // signed transaction and the same sender), recovered here otherwise. Every 64th pool sender is recomputed
-// from the bytes; a disagreeing one is replaced and counted, so a wrong sender never stands.
+// from the bytes first: one that disagrees, or whose recovery fails, is dropped and the transaction
+// recovers here, so a wrong sender never stands.
 void front_sender_(FrontPass::State& st, size_t i) {
-    if (i < st.pool_held.size() && st.pool_held[i] != 0) {
-        st.txs[i].set_sender(st.pool_snd[i]);
-        if ((i & 63u) == 0 && i < st.raw.size()) {
-            silkworm::Transaction fresh;
-            ByteView v{st.raw[i].data(), st.raw[i].size()};
-            if (silkworm::rlp::decode_transaction(v, fresh, silkworm::rlp::Eip2718Wrapping::kNone)) {
-                const auto s = fresh.sender();
-                if (!s) {
-                    st.pool_sender_bad.fetch_add(1, std::memory_order_relaxed);
-                } else if (*s != st.pool_snd[i]) {
-                    st.pool_sender_bad.fetch_add(1, std::memory_order_relaxed);
-                    st.txs[i].set_sender(*s);
-                }
-            }
+    bool use_pool = i < st.pool_held.size() && st.pool_held[i] != 0;
+    if (use_pool && (i & 63u) == 0 && i < st.raw.size()) {
+        silkworm::Transaction fresh;
+        ByteView v{st.raw[i].data(), st.raw[i].size()};
+        bool same = false;
+        if (silkworm::rlp::decode_transaction(v, fresh, silkworm::rlp::Eip2718Wrapping::kNone)) {
+            if (const auto s = fresh.sender(); s) same = *s == st.pool_snd[i];
         }
-        return;
+        if (!same) {
+            st.pool_sender_bad.fetch_add(1, std::memory_order_relaxed);
+            use_pool = false;  // the pool's answer does not stand; recover here, on the same bytes
+        }
     }
-    (void)st.txs[i].sender();
+    if (use_pool) {
+        st.txs[i].set_sender(st.pool_snd[i]);
+    } else {
+        (void)st.txs[i].sender();
+    }
 }
 
 }  // namespace

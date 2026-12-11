@@ -71,7 +71,7 @@ strict thresholds), printed so the windows stop re-deriving it. 1 = stalled,
 | `prewarm_keys` | trie paths the speculative pass produced |
 | `cap_us` | the serial-pass release cap asked for this block (`--exec-start-cap-us`, or the one `--exec-start-cap-us-choices` drew), counted from the start of the speculation stage, so read `us.spec_setup` beside it. Absent when neither flag is given, and on a block that is not speculated |
 | `late_sweep` | 0 or 1: the block's `--respec-late-sweep random` draw (a hash of its number, independent of the cap's). Present only under `random`, on blocks that are speculated; the sweep runs only with the race and `--respec` |
-| `respec_plan_early` | 0 or 1: the block's `--respec-plan-begin-early` arm (on: 1; random: a hash of its number, own salt). Present with the flag on or random; 1: the plan's set-up ran in the spec barrier's wait, so `respec_map_us` is the sweep alone and its time is `respec_begin_us` |
+| `respec_plan_early` | 0 or 1: the block's `--respec-plan-begin-early` arm (on: 1; random: a hash of its number, own salt). Present with the flag on or random; 1: the plan's set-up ran in the spec barrier's wait, so `respec_begin_us` is off the engine thread's path (a plan that then could not run is undone) |
 
 | `read_memo` | 0 or 1: the block's `--read-memo random` draw. Present only under `random` |
 | `memo_hits`, `memo_puts` | `--read-memo`: the engine backend's reads the block memo answered (counted in its cache hits too); the entries the workers put. Present when either is non-zero |
@@ -408,8 +408,8 @@ first capture not published when the serial pass was to start).
 | `respec_gas_in` | jobs queued only because of `--respec-job-gas used`: declared limit over 3 M, first capture used at most 3 M (0 with the default `limit`) |
 | `respec_heavy` | second captures that used more than 3 M gas (what the `stop_respec` join can wait for) |
 | `respec_stop_us` | the `stop_respec()` join after the serial pass, on the engine thread |
-| `respec_map_us` | the sweep (map and prediction) before the serial pass starts; under `respec_plan_early` 1 the sweep alone |
-| `respec_begin_us` | the plan's set-up (`RespecRun::plan_begin`: the round-two slots, the maps' room, the callbacks), wherever it ran; with `respec_plan_early` 1 it ran in the barrier's wait and none of it is on the engine thread's path |
+| `respec_map_us` | the plan's whole wall (set-up + sweep) before the serial pass starts, the same quantity with `respec_plan_early` on or off; a cap-released block's early sweep starts earlier, so its plan can hold fewer captures |
+| `respec_begin_us` | the plan's set-up (`RespecRun::plan_begin`: the round-two slots, the maps' room, the callbacks) inside `respec_map_us`, wherever it ran; with `respec_plan_early` 1 it ran in the barrier's wait and none of it is on the engine thread's path |
 | `respec_wait_us` | the serial pass waiting for second captures that threads were making (kept with the serial meter off, too) |
 | `respec_check_us` | its checks of the second captures it was given (the serial meter's: 0 with the meter off) |
 

@@ -1044,12 +1044,13 @@ class RespecRun {
     }
 
     //! The sweep alone, after a plan_begin that ran earlier (--respec-plan-begin-early: in
-    //! the spec barrier's wait). What plan does after its plan_begin.
+    //! the spec barrier's wait). What plan does after its plan_begin. map_ns is the
+    //! plan's whole wall either way (the set-up wherever it ran, and the sweep).
     void plan_sweep() {
         const auto t0 = Clock::now();
         sweep_from();
         late_ns_ = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count());
-        map_ns_ = late_ns_;
+        map_ns_ = begin_ns_ + late_ns_;
         if (!late_sweep_) sweep_done_.store(true, std::memory_order_release);
         plan_predicted_ = predicted_.load(std::memory_order_relaxed);
         plan_queued_ = static_cast<uint32_t>(jobs_end_.load(std::memory_order_acquire));

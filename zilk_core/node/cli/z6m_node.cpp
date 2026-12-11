@@ -718,10 +718,10 @@ void usage() {
         "  --respec-plan-begin-early <on|off|random>\n"
         "                         the re-speculation plan's set-up (the table's round-two slots,\n"
         "                         the maps' room, the callbacks) runs while the spec barrier keeps\n"
-        "                         the engine thread idle; the sweep follows the barrier as always,\n"
-        "                         so the plan is the same. Needs --respec and --spec-race on. Default\n"
-        "                         off; random: each block draws on/off (a hash of its number), VALID\n"
-        "                         line respec_plan_early 0/1, us.parts respec_begin_us\n"
+        "                         the engine thread idle; the sweep follows the barrier, and a plan\n"
+        "                         that then cannot run is undone. Needs --respec. Default off; random:\n"
+        "                         each block draws on/off (a hash of its number), VALID line\n"
+        "                         respec_plan_early 0/1, us.parts respec_begin_us\n"
         "  --respec-job-gas <limit|used|random>\n"
         "                         what must be under 3 M gas for a transaction to be run again:\n"
         "                         the gas it declares (default limit) or the gas its first\n"
@@ -2218,10 +2218,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
              "worker, so every capture it can have is published, and a sweep kept going would find nothing "
              "to revisit");
     }
-    if (respec_plan_begin_early_given && (respec_plan_begin_early || respec_plan_begin_early_random) &&
-        (!respec_active || !spec_race)) {
-        warn("--respec-plan-begin-early has no effect without --respec and --spec-race on: the plan is made "
-             "after the barrier only where its set-up cannot be known to be the one the plan will use");
+    if (respec_plan_begin_early_given && (respec_plan_begin_early || respec_plan_begin_early_random) && !respec_active) {
+        warn("--respec-plan-begin-early has no effect without the re-speculation (--respec on)");
     }
     // The helper pool: the speculative workers and the other threads that serve the pass.
     if (parallel_folds > std::max({prewarm_threads, prefetch_threads, 2u})) {

@@ -1037,6 +1037,17 @@ class ReuseTable {
         caps3_ = std::vector<TxCapture>(caps_.size());
         r3_ = std::vector<std::atomic<uint8_t>>(caps_.size());
     }
+    //! --respec-plan-begin-early: the set-up a plan made while the spec barrier waited is taken back
+    //! when the plan turns out not to run (a worker never stopped claiming). Before the serial pass
+    //! starts and before any run's thread: nobody reads what this clears.
+    void disable_rounds() {
+        r2_ = {};
+        caps2_ = {};
+        r3_ = {};
+        caps3_ = {};
+        on_executed = nullptr;
+        on_applied3 = nullptr;
+    }
     bool round_three() const noexcept { return !r3_.empty(); }
     //! Round-two side, after publish2(i): transaction i's second capture is there, so a third one may be made for it.
     void offer3(size_t i) noexcept {
