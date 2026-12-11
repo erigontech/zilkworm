@@ -1505,6 +1505,7 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                   ",\"pa_kept\":" + std::to_string(job.out.pa->kept) +
                                                   ",\"pa_gas\":" + std::to_string(job.out.pa->gas) +
                                                   ",\"pa_late\":" + std::to_string(job.out.pa->late) +
+                                                  ",\"pa_behind\":" + std::to_string(job.out.pa->behind) +
                                                   ",\"pa_held\":" + std::to_string(job.out.pa->held) +
                                                   ",\"pa_failed\":" + std::to_string(job.out.pa->failed) +
                                                   ",\"pa_us\":" + std::to_string(job.out.pa->busy_us)

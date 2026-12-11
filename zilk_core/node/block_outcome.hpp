@@ -529,9 +529,9 @@ struct Outcome {
     //! The block's --pass-ahead random arm; unset otherwise.
     std::optional<bool> pa_arm;
     //! --pass-ahead armed on this block (ReuseTable::PassAhead): walkers, captures made, kept / over gas (not run), runs
-    //! the pass overtook, the pass's checks held / failed, the walkers' wall time (us).
+    //! the pass overtook, times it overtook the walker, the pass's checks held / failed, the walkers' wall time (us).
     struct PassAhead {
-        uint32_t walks{0}, ran{0}, kept{0}, gas{0}, late{0}, held{0}, failed{0};
+        uint32_t walks{0}, ran{0}, kept{0}, gas{0}, late{0}, behind{0}, held{0}, failed{0};
         uint64_t busy_us{0};
     };
     std::optional<PassAhead> pa;

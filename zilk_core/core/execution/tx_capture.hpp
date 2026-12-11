@@ -1163,7 +1163,8 @@ class ReuseTable {
         std::atomic<uint32_t> ran{0};    //!< ahead captures made
         std::atomic<uint32_t> kept{0};   //!< best capture held on the map: not run
         std::atomic<uint32_t> gas{0};    //!< over the job gas: not run
-        std::atomic<uint32_t> late{0};   //!< runs the pass overtook (the walker stops)
+        std::atomic<uint32_t> late{0};   //!< runs the pass overtook
+        std::atomic<uint32_t> behind{0}; //!< times the pass overtook the walker (it skips ahead)
         std::atomic<uint64_t> busy_us{0};
         uint32_t held{0}, failed{0};     //!< serial side: the pass's check of an ahead capture
     };

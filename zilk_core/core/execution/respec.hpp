@@ -1445,13 +1445,25 @@ class RespecRun {
     //! --pass-ahead, the walker's thread while the serial pass races `from - 1`: from.. in order. A tx whose best
     //! capture holds on the map, or is over the job gas, is left (its capture put in the map if the late sweep has not);
     //! else it runs on `worker` (over ahead_map()), and what it made takes its place in the map as real (until the pass
-    //! says what it did) and is published. Stops at the pass, at `cancel`, or at a run the pass overtook. Only a help:
-    //! the pass checks what it takes.
+    //! says what it did) and is published. Overtaken by the pass, it skips kAheadLead txs and goes on. Ends at the
+    //! block's end or `cancel`. Only a help: the pass checks what it takes.
     void walk_ahead(RespecWorker& worker, uint32_t from, const std::atomic<bool>& cancel) noexcept {
         if (!worker.ok()) return;
         auto& pa = table_.ahead;
+        uint32_t skip = 0;
+        const auto behind = [&] {
+            pa.behind.fetch_add(1, std::memory_order_relaxed);
+            skip = kAheadLead;
+        };
         for (uint32_t tx = from; tx < n_ && !cancel.load(std::memory_order_relaxed); ++tx) {
-            if (!table_.claim_ahead(tx)) return;
+            if (skip != 0) {
+                --skip;
+                continue;
+            }
+            if (!table_.claim_ahead(tx)) {
+                behind();
+                continue;
+            }
             const Transaction& txn = block_.transactions[tx];
             bool made = false;
             try {
@@ -1485,7 +1497,8 @@ class RespecRun {
                     pa.late.fetch_add(1, std::memory_order_relaxed);
                     table_.note_ahead(tx, ReuseTable::kPaLate);
                 }
-                return;
+                behind();
+                continue;
             }
             if (made) pa.ran.fetch_add(1, std::memory_order_relaxed);
         }
@@ -1493,6 +1506,9 @@ class RespecRun {
 
   private:
     static constexpr size_t kNoJob = static_cast<size_t>(-1);
+
+    //! --pass-ahead: txs the walker skips when the pass overtakes it, so that it is ahead again.
+    static constexpr uint32_t kAheadLead = 8;
 
     //! --pass-ahead: the map says `cap` fails before tx (a parent value it cannot give counts as no).
     bool ahead_conflict(uint32_t tx, const TxCapture& cap, const Transaction& txn) const {
