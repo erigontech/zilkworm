@@ -495,6 +495,8 @@ install(
 )
 # GCC 13 raises a false -Wstringop-overread inside std::equal in this test file
 # (zilkworm.tests does not build without it); the test only, nothing shipped.
+# code_store_stream_test: the same false-positive family appears with -march=x86-64-v3.
 if(BUILD_TESTING AND ZILK_HOST_EXEC)
   set_source_files_properties(zilk_core/node/extent_store_test.cpp PROPERTIES COMPILE_OPTIONS "-Wno-error=stringop-overread")
+  set_source_files_properties(zilk_core/dev/cli/code_store_stream_test.cpp PROPERTIES COMPILE_OPTIONS "-Wno-error=stringop-overflow")
 endif()
