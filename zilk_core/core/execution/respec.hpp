@@ -1427,8 +1427,64 @@ class RespecRun {
     //! what a worker that leaves on late_useful() proves it left before.
     bool sweep_done() const noexcept { return sweep_done_.load(std::memory_order_acquire); }
 
+    //! --pass-ahead: the map the walker runs on (the twice-updated one with the third round), made current. Null while
+    //! --map3-async's fill is not in (the walker never waits for it).
+    const VersionMap* ahead_map() noexcept {
+        if (!round3_) return &map_;
+        if (map3_async_ && !fill_ready_.load(std::memory_order_acquire)) return nullptr;
+        flush_fed3();
+        return &map3_;
+    }
+
+    //! --pass-ahead, the walker's thread while the serial pass races `from - 1`: from.. in order. A tx whose best
+    //! capture holds on the map, or is over the job gas, is left; else it runs on `worker` (over ahead_map()), and what
+    //! it made takes its place in the map as real (until the pass says what it did) and is published. Stops at the
+    //! pass, at `cancel`, or at a run the pass overtook. Only a help: the pass checks what it takes.
+    void walk_ahead(RespecWorker& worker, uint32_t from, const std::atomic<bool>& cancel) noexcept {
+        if (!worker.ok()) return;
+        auto& pa = table_.ahead;
+        for (uint32_t tx = from; tx < n_ && !cancel.load(std::memory_order_relaxed); ++tx) {
+            if (!table_.claim_ahead(tx)) return;
+            const Transaction& txn = block_.transactions[tx];
+            bool made = false;
+            try {
+                flush_fed3();
+                const TxCapture* best = table_.best_capture(tx);
+                if ((best != nullptr ? best->gas_used : txn.gas_limit) > kMaxJobGas) {
+                    pa.gas.fetch_add(1, std::memory_order_relaxed);
+                } else if (best != nullptr && !ahead_conflict(tx, *best, txn)) {
+                    pa.kept.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    TxCapture& cap = table_.slot_ahead(tx);
+                    cap = TxCapture{};  // a run given back by an earlier walker may have left part of one
+                    made = worker.run(tx, txn, cap);
+                    if (made) {
+                        if (round3_) {
+                            supersede3(tx, cap, true);
+                        } else {
+                            map_.supersede(tx, cap, true);
+                        }
+                    }
+                }
+            } catch (...) {
+                made = false;
+            }
+            if (!table_.publish_ahead(tx, made)) {
+                if (made) pa.late.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            if (made) pa.ran.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
   private:
     static constexpr size_t kNoJob = static_cast<size_t>(-1);
+
+    //! --pass-ahead: the map says `cap` fails before tx (a parent value it cannot give counts as no).
+    bool ahead_conflict(uint32_t tx, const TxCapture& cap, const Transaction& txn) const {
+        const VersionMap::Prediction p = (round3_ ? map3_ : map_).predict_sync(tx, cap, txn, table_.per_field);
+        return p.conflict && !p.unmodelled;
+    }
     static constexpr uint32_t kNoTx = UINT32_MAX;
 
     void chain_note(uint32_t tx, const VersionMap::Prediction& p) noexcept {

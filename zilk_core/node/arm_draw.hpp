@@ -45,6 +45,7 @@ inline constexpr uint64_t kLoopCodeRefSalt = 0x58cb4e2d7f109a61ull;
 inline constexpr uint64_t kPrewakeSalt = 0x27d4eb2f165667c5ull;
 inline constexpr uint64_t kExecStartCapSalt = 0x6a09e667f3bcc909ull;
 inline constexpr uint64_t kPinFirstByteSalt = 0x68e31da43b9d5f1ull;
+inline constexpr uint64_t kPassAheadSalt = 0x1d8e4e27c47d124full;
 
 //! --respec-late-sweep random: the block's arm (1 = sweep kept going).
 inline bool late_sweep_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kLateSweepSalt) & 1) != 0; }
@@ -98,6 +99,8 @@ inline bool chain_warm_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kChainWarmSalt) & 1) != 0;
 }
 //! --spec-race-serial random: the block's arm (1 = the pass races).
+//! --pass-ahead random: the block's arm (1 = the walker runs ahead of a raced tx).
+inline bool pass_ahead_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kPassAheadSalt) & 1) != 0; }
 inline bool serial_race_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kSerialRaceSalt) & 1) != 0;
 }

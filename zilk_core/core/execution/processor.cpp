@@ -663,9 +663,19 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         // safety cap is all that bounds it), and one queued above the gas limit is waited for too: the
         // pass's own execution of either would redo what the worker is about to do.
         // --spec-race-serial: a capture being made is raced instead (race_serial).
+        // --pass-ahead: a capture the walker made during a race goes first; it holds or the usual path follows.
+        bool pa_done = false;
+        if (TxCapture* ahead = reuse_ != nullptr && reuse_->ahead_on() ? reuse_->take_ahead(tx_index) : nullptr) {
+            pa_done = use_capture(*ahead, txn, *receipt_it, tx_index, lap, nullptr, SerialStats::kIds, "pass-ahead");
+            ++(pa_done ? reuse_->ahead.held : reuse_->ahead.failed);
+            if (trace && pa_done) {
+                trace->row.path = "pa";
+                trace->row.held = ahead;
+            }
+        }
         bool race_it = false;
         const bool may_race = reuse_ != nullptr && reuse_->serial_race && txn.authorizations.empty();
-        TxCapture* spec = reuse_ == nullptr ? nullptr
+        TxCapture* spec = reuse_ == nullptr || pa_done ? nullptr
                           : reuse_->race
                               ? reuse_->capture_for_serial(tx_index, std::chrono::microseconds(reuse_->race_limit_us),
                                                            txn.gas_limit, may_race ? &race_it : nullptr)
@@ -680,6 +690,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         bool raced = false;
         if (race_it) {
             const int64_t race_t0 = trace ? SerTrace::now() : 0;
+            if (reuse_->on_race) reuse_->on_race(tx_index);
             raced = race_serial(txn, *receipt_it, tx_index, raced_real, spec);
             lap.mark(raced ? SerialStats::kNocap : SerialStats::kWait);
             if (trace) {
@@ -704,7 +715,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
             trace->row.s2_after = reuse_->state2(tx_index);
             trace->row.has2 = spec2 != nullptr;
         }
-        bool done = raced;
+        bool done = raced || pa_done;
         const TxCapture* failed = nullptr;  // --ser-trace: the latest-made capture that failed
         uint8_t failed_round = 0;
         if (spec != nullptr) {

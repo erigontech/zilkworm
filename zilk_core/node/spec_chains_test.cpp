@@ -962,6 +962,8 @@ struct RigOptions {
     uint32_t max_readers{0}; //!< the database's reader table (0: the default)
     bool race_serial{false};         //!< Config::spec_race_serial
     bool race_serial_random{false};  //!< Config::spec_race_serial_random
+    bool pass_ahead{false};          //!< Config::pass_ahead
+    bool pass_ahead_random{false};   //!< Config::pass_ahead_random
     bool overcap{false};             //!< Config::overcap_chains
     bool overcap_random{false};      //!< Config::overcap_chains_random
     uint64_t base_gas_limit{0};      //!< block 1's gas limit (0: base_header's 30,000,000)
@@ -1026,6 +1028,8 @@ struct Rig {
         pc.respec_claim_grace_us = o.respec_claim_grace_us;
         pc.spec_race_serial = o.race_serial;
         pc.spec_race_serial_random = o.race_serial_random;
+        pc.pass_ahead = o.pass_ahead;
+        pc.pass_ahead_random = o.pass_ahead_random;
         pc.overcap_chains = o.overcap;
         pc.overcap_chains_random = o.overcap_random;
         pc.chain_warm = o.chain_warm;
@@ -3466,4 +3470,99 @@ TEST_CASE("BlockPipeline: --chain-warm with --root-writes-only and --prefetch-sk
     CHECK(left > 0);
     CHECK(skipped > 0);  // a cut drain no longer turns the skip off
     CHECK(late > 0);     // the read-only paths the cut left were warmed before the after-reply check
+}
+
+TEST_CASE("BlockPipeline: --pass-ahead: while the pass races a tx the walker runs the ones after it; the pass checks "
+          "what it made, the block is the control's, and the random arm is the block's draw",
+          "[node][spec][pipeline][race][respec][srace][pa][arms]") {
+    Rigs rigs;
+    rigs.add("plain", {.workers = 4, .reuse = 0, .read_probe = true});
+    const RigOptions base{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 100'000, .exec_start_cap_ms = 1,
+                          .respec = true, .respec_threads = 1, .respec_rounds = 3, .read_probe = true,
+                          .race_serial = true};
+    rigs.add("pa_off", base);
+    RigOptions on = base;
+    on.pass_ahead = true;
+    rigs.add("pa_r3", on);
+    on.respec_rounds = 2;
+    rigs.add("pa_r2", on);
+    RigOptions rnd = base;
+    rnd.pass_ahead_random = true;
+    rigs.add("pa_random", rnd);
+    std::vector<evmc::address> senders;
+    for (uint64_t i = 0; i < 6; ++i) senders.push_back(acct(1300 + i));
+    const evmc::address contract = silkworm::create_address(senders[0], 0);
+    rigs.universe = senders;
+    rigs.universe.push_back(contract);
+    for (uint64_t b = 0; b < 10; ++b) rigs.universe.push_back(acct(9700 + b));
+    rigs.fund(senders);
+    for (size_t k = 1; k < rigs.rigs.size(); ++k) {
+        rigs.rigs[k]->probe->slow_at.store(0);  // tx 0's worker holds: the pass races it
+        rigs.rigs[k]->probe->slow_us.store(30'000);
+        rigs.rigs[k]->hooks.pass_ahead_hold_us = 15'000;
+    }
+    std::vector<uint64_t> nonces(senders.size(), 0);
+    {
+        const auto parent = rigs.rigs[0]->header(rigs.number);
+        const auto creation = [&](const evmc::bytes32& root) {
+            return make_block_using(parent, {create_tx(senders[0], nonces[0])}, {kCreateGas}, root);
+        };
+        const auto probe = rigs.rigs[0]->run(creation(evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        for (auto& r : rigs.rigs) REQUIRE(r->run(creation(probe.state_root)).status == Status::kValid);
+        ++nonces[0];
+        ++rigs.number;
+    }
+    std::mt19937_64 rng{31};
+    std::set<uint8_t> set_slots;
+    size_t arms_seen[2] = {0, 0};
+    uint32_t walks = 0, ran = 0, held = 0;
+    for (uint64_t blk = 0; blk < 10; ++blk) {
+        // tx 0: a transfer nothing after it reads; then calls that read slots earlier calls of other senders set
+        std::vector<silkworm::Transaction> txs{make_tx(senders[5], nonces[5]++, acct(9700 + blk))};
+        std::vector<uint64_t> used{21'000};
+        for (size_t i = 0; i < 20; ++i) {
+            const size_t s = i % 5;
+            const auto slot = static_cast<uint8_t>(1 + rng() % 8);
+            txs.push_back(call_tx(senders[s], nonces[s]++, contract, slot));
+            used.push_back(set_slots.insert(slot).second ? kSetGas : kRepeatGas);
+        }
+        const auto parent = rigs.rigs[0]->header(rigs.number);
+        const auto probe = rigs.rigs[0]->run(make_block_using(parent, txs, used, evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        const auto block = make_block_using(parent, txs, used, probe.state_root);
+        std::vector<BlockPipeline::Outcome> outs;
+        for (size_t k = 0; k < rigs.rigs.size(); ++k) {
+            outs.push_back(rigs.rigs[k]->run(block));
+            INFO("rig " << k << ", block " << rigs.number + 1);
+            REQUIRE(outs.back().status == Status::kValid);
+            CHECK(outs[k].state_root == outs[0].state_root);
+            CHECK(outs[k].witness_bytes == outs[0].witness_bytes);
+            CHECK(rigs.rigs[k]->witness(rigs.number + 1) == rigs.rigs[0]->witness(rigs.number + 1));
+            CHECK(rigs.rigs[k]->state(rigs.universe) == rigs.rigs[0]->state(rigs.universe));
+            CHECK_FALSE(outs[k].reuse_fallback);
+        }
+        CHECK_FALSE(outs[1].pa.has_value());
+        CHECK_FALSE(outs[1].pa_arm.has_value());
+        CHECK_FALSE(outs[2].pa_arm.has_value());
+        for (size_t k : {size_t{2}, size_t{3}}) {
+            REQUIRE(outs[k].pa.has_value());
+            const auto& a = *outs[k].pa;
+            CHECK(a.held <= a.ran);  // the pass takes only what was published
+            walks += a.walks;
+            ran += a.ran;
+            held += a.held;
+        }
+        REQUIRE(outs[4].pa_arm.has_value());
+        CHECK(*outs[4].pa_arm == pass_ahead_arm(rigs.number + 1));
+        CHECK(outs[4].pa.has_value() == *outs[4].pa_arm);
+        ++arms_seen[*outs[4].pa_arm ? 1u : 0u];
+        ++rigs.number;
+    }
+    INFO("walks " << walks << ", ran " << ran << ", held " << held);
+    CHECK(walks > 0);
+    CHECK(ran > 0);
+    CHECK(held > 0);
+    CHECK(arms_seen[0] > 0);
+    CHECK(arms_seen[1] > 0);
 }

@@ -2322,6 +2322,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 out.srace = Outcome::SerialRace{sr.n, sr.ser, sr.wkr, sr.tie, sr.dropped.load(std::memory_order_relaxed),
                                                      sr.ser_us, sr.wkr_us};
             }
+            if (reuse_table->ahead_on()) {
+                const auto& a = reuse_table->ahead;
+                constexpr auto r = std::memory_order_relaxed;
+                out.pa = Outcome::PassAhead{a.walks.load(r), a.ran.load(r), a.kept.load(r), a.gas.load(r), a.late.load(r),
+                                            a.held, a.failed, a.busy_us.load(r)};
+            }
             // --log-detail (§1.7.2): what each waited-for capture's own run cost, over the
             // block's race waits. Nothing read at the waits with the flag off.
             if (cfg_.log_detail) {

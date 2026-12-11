@@ -1498,6 +1498,16 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                  ",\"srace_ser_us\":" + std::to_string(job.out.srace->ser_us) +
                                                  ",\"srace_wkr_us\":" + std::to_string(job.out.srace->wkr_us)
                                            : std::string{}) +
+                                (job.out.pa_arm ? ",\"pa\":" + std::to_string(*job.out.pa_arm ? 1 : 0) : std::string{}) +
+                                (job.out.pa ? ",\"pa_walks\":" + std::to_string(job.out.pa->walks) +
+                                                  ",\"pa_ran\":" + std::to_string(job.out.pa->ran) +
+                                                  ",\"pa_kept\":" + std::to_string(job.out.pa->kept) +
+                                                  ",\"pa_gas\":" + std::to_string(job.out.pa->gas) +
+                                                  ",\"pa_late\":" + std::to_string(job.out.pa->late) +
+                                                  ",\"pa_held\":" + std::to_string(job.out.pa->held) +
+                                                  ",\"pa_failed\":" + std::to_string(job.out.pa->failed) +
+                                                  ",\"pa_us\":" + std::to_string(job.out.pa->busy_us)
+                                            : std::string{}) +
                                 (job.out.late_sweep_arm ? ",\"late_sweep\":" + std::to_string(*job.out.late_sweep_arm ? 1 : 0)
                                                     : std::string{}) +
                                 (job.out.map3_async_arm ? ",\"map3_async\":" + std::to_string(*job.out.map3_async_arm ? 1 : 0)

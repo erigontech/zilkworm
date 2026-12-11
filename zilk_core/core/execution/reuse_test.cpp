@@ -4909,6 +4909,84 @@ TEST_CASE("Reuse: --spec-race-serial: a real worker races the pass; whoever wins
     CHECK(ser + wkr == 12);
 }
 
+TEST_CASE("Reuse: --pass-ahead: the slot states", "[execution][reuse][race][pa]") {
+    ReuseTable t{4, Mode::kApply};
+    CHECK_FALSE(t.ahead_on());
+    CHECK(t.take_ahead(1) == nullptr);  // not enabled: nothing to take
+    t.enable_ahead();
+    CHECK(t.ahead_on());
+    // made and published before the pass comes: taken once
+    REQUIRE(t.claim_ahead(1));
+    CHECK_FALSE(t.claim_ahead(1));
+    CHECK(t.publish_ahead(1, true));
+    CHECK(t.take_ahead(1) == &t.slot_ahead(1));
+    CHECK(t.take_ahead(1) == nullptr);
+    CHECK_FALSE(t.claim_ahead(1));  // the pass is past it
+    // the pass arrives mid-run: the run is dropped
+    REQUIRE(t.claim_ahead(2));
+    CHECK(t.take_ahead(2) == nullptr);
+    CHECK_FALSE(t.publish_ahead(2, true));
+    // given back: claimable again, nothing to take
+    REQUIRE(t.claim_ahead(3));
+    CHECK(t.publish_ahead(3, false));
+    CHECK(t.claim_ahead(3));
+    CHECK(t.publish_ahead(3, false));
+    CHECK(t.take_ahead(3) == nullptr);
+    CHECK(t.take_ahead(4) == nullptr);  // out of range
+    CHECK_FALSE(t.claim_ahead(4));
+}
+
+TEST_CASE("Reuse: --pass-ahead: an ahead capture made during the race goes first and is applied",
+          "[execution][reuse][race][srace][pa]") {
+    RaceFixture f;
+    const auto t = f.table(/*fill0=*/false);
+    t->enable_ahead();
+    size_t raced_at = SIZE_MAX;
+    t->on_race = [&](size_t i) {
+        raced_at = i;
+        CHECK(t->claim_ahead(i + 1));  // CHECK: inside the noexcept loop
+        t->slot_ahead(i + 1) = *f.caps[1];
+        CHECK(t->publish_ahead(i + 1, true));
+    };
+    TouchedObserver touched;
+    const Run r = run_block(f.backend, f.block, *f.rules, t.get(), &touched);
+    CHECK(raced_at == 0);
+    CHECK(t->srace.ser == 1);
+    CHECK(t->ahead.held == 1);
+    CHECK(t->ahead.failed == 0);
+    CHECK(t->stats.applied == 1);  // tx 1, from the ahead slot
+    CHECK(t->stats.ready == 0);    // its first capture was never asked
+    f.same_as_plain(r, touched);
+}
+
+TEST_CASE("Reuse: --pass-ahead: an ahead capture that fails its check leaves the usual path",
+          "[execution][reuse][race][srace][pa]") {
+    RaceFixture f;
+    const auto t = f.table(/*fill0=*/false);
+    t->enable_ahead();
+    TxCapture bad = *f.caps[1];
+    bool moved = false;
+    for (auto& a : bad.accounts) {
+        if (a.addr == addr_of(30) && a.value) {
+            ++a.value->nonce;  // the sender's nonce is compared exactly
+            moved = true;
+        }
+    }
+    REQUIRE(moved);
+    t->on_race = [&](size_t i) {
+        CHECK(t->claim_ahead(i + 1));
+        t->slot_ahead(i + 1) = bad;
+        CHECK(t->publish_ahead(i + 1, true));
+    };
+    TouchedObserver touched;
+    const Run r = run_block(f.backend, f.block, *f.rules, t.get(), &touched);
+    CHECK(t->ahead.held == 0);
+    CHECK(t->ahead.failed == 1);
+    CHECK(t->stats.ready == 1);    // the first capture was asked next
+    CHECK(t->stats.applied == 1);  // ...and applied
+    f.same_as_plain(r, touched);
+}
+
 // ---- [.][rebase-bench]: where the ser_rebase lap goes -----------------------------------------
 //
 // The lap (use_capture, processor.cpp) covers the check's tail, commit_probe_journal() and
