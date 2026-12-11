@@ -11,7 +11,7 @@
 #include <string>
 
 #include <zilk_core/core/common/util.hpp>
-#include <zilk_core/node/host_cpu.hpp>
+#include <zilk_core/node/host_cpu/host_cpu.hpp>
 #include <zilk_core/node/store_unwind.hpp>
 #include <zilk_core/node/checkpoint.hpp>
 #include <zilk_core/node/snapshot_import.hpp>

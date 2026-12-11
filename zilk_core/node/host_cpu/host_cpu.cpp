@@ -1,12 +1,32 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Compiled without -march (top-level CMakeLists): it must run before the rest of the binary
-// does, on any x86-64 CPU.
+// Compiled without -march (own CMake target): it must run before the rest of the binary does.
 
 #include "host_cpu.hpp"
 
+#include <cstdio>
+#include <cstdlib>
+
 namespace zilkworm::host {
+
+namespace {
+
+#if defined(__GNUC__) && defined(__x86_64__)
+// Runs before the default-priority initializers of every other TU (priority 101 < 102+):
+// a too-high -march binary must refuse before another TU's static init can SIGILL.
+[[gnu::constructor(101)]] void refuse_below_compiled_level() {
+    if (const char* why = host_march_error(); why != nullptr) {
+        std::fputs("z6m: ", stderr);
+        std::fputs(why, stderr);
+        std::fputc('\n', stderr);
+        std::_Exit(1);
+    }
+}
+#endif
+
+}  // namespace
+
 
 int compiled_march_level() noexcept {
 #if defined(Z6M_HOST_MARCH_LEVEL) && Z6M_HOST_MARCH_LEVEL == 4

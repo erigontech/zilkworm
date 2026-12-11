@@ -1,7 +1,7 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "host_cpu.hpp"
+#include "host_cpu/host_cpu.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 

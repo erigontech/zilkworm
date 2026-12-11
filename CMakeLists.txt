@@ -538,8 +538,5 @@ if(BUILD_TESTING AND ZILK_HOST_EXEC)
   set_source_files_properties(zilk_core/node/extent_store_test.cpp PROPERTIES COMPILE_OPTIONS "-Wno-error=stringop-overread")
   set_source_files_properties(zilk_core/dev/cli/code_store_stream_test.cpp PROPERTIES COMPILE_OPTIONS "-Wno-error=stringop-overflow")
 endif()
-# The march check must run on any x86-64 CPU before the rest of the binary does: compile it
-# at the baseline even when the build asks for a higher level.
-if(ZILK_HOST_EXEC AND "${CMAKE_CXX_COMPILER_ID}" MATCHES "^(GNU|Clang|AppleClang)$")
-  set_source_files_properties(zilk_core/node/host_cpu.cpp PROPERTIES COMPILE_OPTIONS "-march=x86-64")
-endif()
+# The march check is its own target (zilk_core/node/host_cpu/) so it keeps the baseline -march
+# and runs before any other TU's static initializer.

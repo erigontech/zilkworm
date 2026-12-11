@@ -52,7 +52,7 @@ extern char** environ;
 #include <zilk_core/node/jwt.hpp>
 #include <zilk_core/node/node_defaults.hpp>
 #include <zilk_core/node/pool_fold.hpp>
-#include <zilk_core/node/host_cpu.hpp>
+#include <zilk_core/node/host_cpu/host_cpu.hpp>
 #include <zilk_core/node/cli/uint_flag.hpp>
 
 #include <zilk_core/core/rlp/decode.hpp>
