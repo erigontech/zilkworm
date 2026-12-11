@@ -112,10 +112,10 @@ namespace {
 bool libsecp256k1_known_answers() noexcept {
     // Test seam: z6m_node's refusal path (ecdsa_test).
     if (const char* f = std::getenv("Z6M_SECP256K1_FAIL_INIT"); f && *f == '1') return false;
-    uint8_t high_s[32];
-    sub_be(high_s, kN, kS);
+    uint8_t low_s[32];
+    sub_be(low_s, kN, kS);
     const uint8_t zero[32]{};
-    return expect(kHash, kR, kS, true, true) && expect(kHash, kR, high_s, false, true) &&
+    return expect(kHash, kR, kS, true, true) && expect(kHash, kR, low_s, false, true) &&
            expect(kHash, zero, kS, true, false) && expect(kHash, kR, kN, true, false);
 }
 #endif
