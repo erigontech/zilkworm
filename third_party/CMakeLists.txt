@@ -302,6 +302,9 @@ if(ZILK_MODEXP_GMP_ON)
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     PREFIX ${_gmp_prefix}
     DEPENDS ${_gmp_deps}
+    # 6.3.0's fat dispatch knows Intel models up to Kaby Lake and AMD up to zen3; later ones got
+    # generic x86-64 code (2x slower on Arrow Lake). Patch: unknown Intel by BMI2/ADX, family 0x1a = zen.
+    PATCH_COMMAND patch -p1 -i ${CMAKE_CURRENT_SOURCE_DIR}/patches/gmp-6.3.0-fat-newer-x86.patch
     # gnu17: 6.3.0's configure probes are not valid C23 (GCC 15's default).
     CONFIGURE_COMMAND <SOURCE_DIR>/configure --quiet --prefix=<INSTALL_DIR> --enable-fat --disable-shared
       --enable-static --with-pic "CC=${CMAKE_C_COMPILER} -std=gnu17" M4=${ZILK_M4}
