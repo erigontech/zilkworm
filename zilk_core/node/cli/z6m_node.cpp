@@ -55,6 +55,9 @@ extern char** environ;
 #include <zilk_core/node/cli/uint_flag.hpp>
 
 #include <zilk_core/core/rlp/decode.hpp>
+#ifdef ZILK_BN254_MCL
+#include <zilk_core/core/crypto/bn254_mcl.hpp>
+#endif
 
 #include "version_gen.h"
 
@@ -2609,6 +2612,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     dbo.rp_augment_limit = mdbx_augment_limit;
     dbo.lifo_reclaim = mdbx_lifo;
     dbo.sync_every = mdbx_sync_every;
+#ifdef ZILK_BN254_MCL
+    if (!silkworm::bn254_mcl::init()) {
+        std::fprintf(stderr, "z6m_node: the BN254 backend (herumi/mcl) failed to initialize; refusing to start\n");
+        return 1;
+    }
+#endif
     auto db = HostDb::open(db_path, dbo);
     if (!db) {
         std::fprintf(stderr, "cannot open %s\n", db_path.c_str());
