@@ -985,6 +985,7 @@ class RespecRun {
     //! the end before any thread of the rounds is started. The queue is published as it grows (`jobs_end_` over a reserved `jobs_`, so that a job's place in it is
     //! good for ever), and `pick` waits for the sweep's remainder while it may still queue.
     void plan_begin() {
+        const auto t0 = Clock::now();
         table_.enable_round_two();
         const size_t n = std::min(table_.size(), block_.transactions.size());
         n_ = static_cast<uint32_t>(n);
@@ -1035,6 +1036,8 @@ class RespecRun {
                 cm_ok_ = false;
             }
         }
+        begin_ns_ = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count());
     }
 
     //! plan_begin and then the sweep to the end, both on the calling thread, before any other thread of the run starts:
@@ -1044,9 +1047,18 @@ class RespecRun {
     void plan() {
         const auto t0 = Clock::now();
         plan_begin();
+        plan_sweep();
+        map_ns_ = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count());
+    }
+
+    //! The sweep alone, after a plan_begin that ran earlier (--respec-plan-begin-early: in
+    //! the spec barrier's wait). What plan does after its plan_begin. map_ns is the
+    //! plan's whole wall either way (the set-up wherever it ran, and the sweep).
+    void plan_sweep() {
+        const auto t0 = Clock::now();
         sweep_from();
         late_ns_ = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count());
-        map_ns_ = late_ns_;
+        map_ns_ = begin_ns_ + late_ns_;
         if (!late_sweep_) sweep_done_.store(true, std::memory_order_release);
         plan_predicted_ = predicted_.load(std::memory_order_relaxed);
         plan_queued_ = static_cast<uint32_t>(jobs_end_.load(std::memory_order_acquire));
@@ -1403,6 +1415,8 @@ class RespecRun {
                r3_late_.load(std::memory_order_relaxed) + r3_left_.load(std::memory_order_relaxed);
     }
     uint64_t map_ns() const noexcept { return map_ns_; }
+    //! plan_begin's own wall: the set-up, wherever it ran (--respec-plan-begin-early: the barrier's wait).
+    uint64_t begin_ns() const noexcept { return begin_ns_; }
     const std::vector<uint32_t>& jobs() const noexcept { return jobs_; }
 
     //! --log-detail chain meter: the plan's sweep's predicted-conflict graph. Edge w -> i: w in i's Prediction::deps
@@ -1839,7 +1853,8 @@ class RespecRun {
     uint32_t plan_predicted_{0};     //!< what the plan's sweep had predicted (the late sweep's own is the difference)
     uint32_t plan_queued_{0};        //!< ...and queued
     uint64_t map_ns_{0};
-    uint64_t late_ns_{0};    //!< the time the plan's whole sweep took (plan's, so the whole of the map's cost)
+    uint64_t begin_ns_{0};   //!< plan_begin's own wall (--respec-plan-begin-early runs it in the barrier)
+    uint64_t late_ns_{0};    //!< the time the sweep took (plan's sweep alone in the early mode)
     uint64_t late_sweep_ns_{0};      //!< the time the late sweep spent beside the pass (0 without the flag)
     // --log-detail chain meter, written by the plan's sweep only: noted txs, 1 = uncertain-only, their deps (CSR).
     bool cm_on_{false}, cm_ok_{true};

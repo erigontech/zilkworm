@@ -1101,6 +1101,8 @@ FrontPass BlockPipeline::front_begin(std::vector<silkworm::Bytes>* raw_txs, uint
     // A number is what the meters and the pool's skip set key on: without one (a test, a scan that
     // could not read it) nothing is issued.
     st->certain = block_number != 0 && (cfg_.p4_certain || (cfg_.p4_certain_random && certain_arm(block_number)));
+    st->pool_senders_arm = block_number != 0 && pool_ != nullptr &&
+                            (cfg_.pool_senders || (cfg_.pool_senders_random && pool_senders_arm(block_number)));
     st->born_ns.store(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
             .count(),
@@ -1153,6 +1155,8 @@ FrontPass BlockPipeline::front_stream_begin(size_t n, uint64_t block_number) {
     // A number is what the meters and the pool's skip set key on: without one (a test, a scan that
     // could not read it) nothing is issued.
     st->certain = block_number != 0 && (cfg_.p4_certain || (cfg_.p4_certain_random && certain_arm(block_number)));
+    st->pool_senders_arm = block_number != 0 && pool_ != nullptr &&
+                            (cfg_.pool_senders || (cfg_.pool_senders_random && pool_senders_arm(block_number)));
     st->hex.resize(n);  // the feed's; the rest is sized on the driver (the txs' first touch faults pages in)
     st->born_ns.store(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -1247,6 +1251,45 @@ void FrontPass::help() noexcept {
     stream_work(*st_, true);
 }
 
+namespace {
+
+// --pool-senders: transaction i's sender -- the pool's when it held the hash (same bytes, so the same
+// signed transaction and the same sender), recovered here otherwise. Every 64th pool sender is recomputed
+// from the bytes first: one that disagrees, or whose recovery fails, is dropped and the transaction
+// recovers here, so a wrong sender never stands.
+void front_sender_(FrontPass::State& st, size_t i) {
+    bool use_pool = i < st.pool_held.size() && st.pool_held[i] != 0;
+    if (use_pool && (i & 63u) == 0 && i < st.raw.size()) {
+        silkworm::Transaction fresh;
+        ByteView v{st.raw[i].data(), st.raw[i].size()};
+        bool same = false;
+        if (silkworm::rlp::decode_transaction(v, fresh, silkworm::rlp::Eip2718Wrapping::kNone)) {
+            if (const auto s = fresh.sender(); s) same = *s == st.pool_snd[i];
+        }
+        if (!same) {
+            st.pool_sender_bad.fetch_add(1, std::memory_order_relaxed);
+            use_pool = false;  // the pool's answer does not stand; recover here, on the same bytes
+        }
+    }
+    if (use_pool) {
+        st.txs[i].set_sender(st.pool_snd[i]);
+    } else {
+        (void)st.txs[i].sender();
+    }
+}
+
+}  // namespace
+
+void BlockPipeline::front_pool_senders_(FrontPass::State& st) {
+    if (!st.pool_senders_arm || pool_ == nullptr) return;
+    try {
+        st.pool_sender_hits = pool_->senders_for(st.hashes, st.pool_snd, st.pool_held);
+    } catch (...) {
+        st.pool_held.clear();  // recover them all
+        st.pool_sender_hits = 0;
+    }
+}
+
 void BlockPipeline::front_stream_run_(FrontPass::State& st) {
     std::lock_guard gate{front_gate_mu_};
     st.drv_ns.store(now_ns(), std::memory_order_relaxed);
@@ -1270,6 +1313,7 @@ void BlockPipeline::front_stream_run_(FrontPass::State& st) {
     // Phase B, front_run_'s.
     if (!st.failed.load(std::memory_order_acquire)) {
         if (st.certain) st.tx_jobs.resize(n);
+        front_pool_senders_(st);
         std::atomic<size_t> next{0};
         front_pool_->parallel_for(width, [&](unsigned) {
             for (;;) {
@@ -1277,7 +1321,7 @@ void BlockPipeline::front_stream_run_(FrontPass::State& st) {
                 if (i >= n) break;
                 if (st.cancel.load(std::memory_order_relaxed)) break;
                 try {
-                    (void)st.txs[i].sender();
+                    front_sender_(st, i);
                     if (st.certain) st.tx_jobs[i] = certain_tx_jobs(st.txs[i]);
                 } catch (...) {
                 }
@@ -1334,6 +1378,7 @@ void BlockPipeline::front_run_(FrontPass::State& st) {
     // recovery stops taking more of them the moment it sees the flag.
     if (!st.failed.load(std::memory_order_acquire)) {
         if (st.certain) st.tx_jobs.resize(n);
+        front_pool_senders_(st);
         std::atomic<size_t> next{0};
         front_pool_->parallel_for(width, [&](unsigned) {
             for (;;) {
@@ -1341,7 +1386,7 @@ void BlockPipeline::front_run_(FrontPass::State& st) {
                 if (i >= n) break;
                 if (st.cancel.load(std::memory_order_relaxed)) break;
                 try {
-                    (void)st.txs[i].sender();
+                    front_sender_(st, i);
                     if (st.certain) st.tx_jobs[i] = certain_tx_jobs(st.txs[i]);
                 } catch (...) {
                     // the sender stays lazy: the serial pass recovers it, as above
@@ -1928,6 +1973,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             block.transactions = front->take_txs();
             out.us.front = static_cast<uint32_t>(std::max<int64_t>(0, front->wall_us()));
             if (cfg_.p4_certain || cfg_.p4_certain_random) out.certain_arm = front->certain();
+            if (cfg_.pool_senders || cfg_.pool_senders_random) {
+                out.pool_senders_arm = front->pool_senders();
+                out.us.pool_sender_hits = static_cast<uint32_t>(front->pool_sender_hits());
+                out.us.pool_sender_bad = front->pool_sender_bad();
+            }
         } else if (block.transactions.size() >= 2) {
             const unsigned nthreads = std::min<unsigned>(
                 pool_threads_->size(), std::min<unsigned>(24u, static_cast<unsigned>(block.transactions.size())));
@@ -2413,6 +2463,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 r.heavy = respec->heavy();
                 r.stop_us = us(static_cast<uint64_t>(stop_ns));
                 r.map_us = us(respec->map_ns());
+                r.begin_us = us(respec->begin_ns());  // plan_begin's own: off the path under --respec-plan-begin-early
                 r.wait_us = static_cast<uint32_t>(std::min<uint64_t>(reuse_table->round_two_waited_us, UINT32_MAX));  // kept without the meter
                 r.check_us = us(reuse_table->ser[silkworm::SerialStats::kRespec].ns);                                // the meter's: 0 without it
                 // The grace (--respec-claim-grace-us) and the late sweep (--respec-late-sweep), each beside the figures

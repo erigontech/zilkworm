@@ -639,6 +639,7 @@ std::string respec_parts_json(const BlockPipeline::Outcome& out) {
     put("heavy", r.heavy);
     put("stop_us", r.stop_us);
     put("map_us", r.map_us);
+    put("begin_us", r.begin_us);
     put("wait_us", r.wait_us);
     put("check_us", r.check_us);
     put("grace_n", r.grace_n);
@@ -1512,6 +1513,9 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                             : std::string{}) +
                                 (job.out.late_sweep_arm ? ",\"late_sweep\":" + std::to_string(*job.out.late_sweep_arm ? 1 : 0)
                                                     : std::string{}) +
+                                (job.out.plan_begin_early_arm
+                                     ? ",\"respec_plan_early\":" + std::to_string(*job.out.plan_begin_early_arm ? 1 : 0)
+                                     : std::string{}) +
                                 (job.out.map3_async_arm ? ",\"map3_async\":" + std::to_string(*job.out.map3_async_arm ? 1 : 0)
                                                     : std::string{}) +
                                 (job.out.fed_defer_arm ? ",\"fed_defer\":" + std::to_string(*job.out.fed_defer_arm ? 1 : 0)
@@ -1545,6 +1549,8 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                     : std::string{}) +
                                 (job.out.chain_warm_arm ? ",\"chain_warm\":" + std::to_string(*job.out.chain_warm_arm ? 1 : 0)
                                                        : std::string{}) +
+                                (job.out.pool_senders_arm ? ",\"pool_senders\":" + std::to_string(*job.out.pool_senders_arm ? 1 : 0)
+                                                         : std::string{}) +
                                 (job.out.warm_reads_arm ? ",\"warm_reads\":" + std::to_string(*job.out.warm_reads_arm ? 1 : 0)
                                                         : std::string{}) +
                                 // --note-after-reply: 1 when the note work ran after the reply (the worker's wall is us.note_after_us).
@@ -1739,6 +1745,10 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 ",\"chain_warm_txs\":" + std::to_string(job.out.us.chain_warm_txs) +
                                 ",\"chain_warm_reads\":" + std::to_string(job.out.us.chain_warm_reads) +
                                 ",\"chain_warm_us\":" + std::to_string(job.out.us.chain_warm_us) +
+                                // --pool-senders: the senders the pool gave the front pass, and the
+                                // 1/64 recomputes that disagreed (a wrong sender never stands).
+                                ",\"pool_sender_hits\":" + std::to_string(job.out.us.pool_sender_hits) +
+                                ",\"pool_sender_bad\":" + std::to_string(job.out.us.pool_sender_bad) +
                                 ",\"spec_t50_us\":" + std::to_string(job.out.us.spec_t50_us) +
                                 ",\"spec_t90_us\":" + std::to_string(job.out.us.spec_t90_us) +
                                 // What the pass had to work through, its tail, and the misses.

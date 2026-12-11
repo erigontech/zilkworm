@@ -386,6 +386,65 @@ TEST_CASE("TxPool validates against state, replaces, and sweeps on blocks", "[no
     CHECK(st.stale == 1);
 }
 
+// --pool-senders: the front pass asks the pool for the sender of every hash it
+// holds. The answer is a copy taken under the pool's lock: what the pool no longer
+// holds -- replaced, included or evicted between the ask and the use -- is a miss,
+// never a stale sender.
+TEST_CASE("TxPool gives --pool-senders the sender per hash, and a miss for what it no longer holds",
+          "[node][txpool][pipeline]") {
+    Env env;
+    const Key k{1};
+    env.fund(k.addr);
+    TxPool pool{*env.db, TxPool::Config{.chain_id = 1}};
+    const auto tx = tx_of(k, Spec{.nonce = 0});
+    const Bytes rlp = rlp_of(tx);
+    const evmc::bytes32 h = tx.hash();
+    REQUIRE(pool.add({{rlp, std::nullopt}}) == 1);
+
+    std::vector<evmc::bytes32> ask{h};
+    std::vector<evmc::address> snd;
+    std::vector<uint8_t> held;
+    CHECK(pool.senders_for(ask, snd, held) == 1);
+    CHECK(held.at(0) == 1);
+    CHECK(snd.at(0) == k.addr);
+    CHECK(pool.senders_for({evmc::bytes32{}}, snd, held) == 0);  // not held: a miss
+    CHECK(held.at(0) == 0);
+    CHECK(evmc::is_zero(snd.at(0)));
+    pool.forget_included({h});  // included by a block between the ask and the use
+    CHECK(pool.senders_for(ask, snd, held) == 0);
+    CHECK(held.at(0) == 0);
+
+    // A replacement is a new hash: the old one misses, the new one answers.
+    const auto newer = tx_of(k, Spec{.nonce = 0, .max_fee = 200});
+    const evmc::bytes32 h_new = newer.hash();
+    REQUIRE(pool.add({{rlp_of(newer), std::nullopt}}) == 1);
+    CHECK(h_new != h);
+    const std::vector<evmc::bytes32> both{h, h_new};
+    CHECK(pool.senders_for(both, snd, held) == 1);
+    CHECK(held.at(0) == 0);
+    CHECK(held.at(1) == 1);
+    CHECK(snd.at(1) == k.addr);
+
+    // The feed's threads add, replace and drop while the driver asks: the pool's
+    // lock orders them, and every answer is the sender of the bytes it asked by.
+    std::atomic<bool> stop{false};
+    std::thread feed{[&] {
+        for (uint64_t nonce = 1; !stop.load(std::memory_order_relaxed); ++nonce) {
+            const auto t = tx_of(k, Spec{.nonce = nonce % 32 + 1});
+            (void)pool.add({{rlp_of(t), std::nullopt}});
+            (void)pool.forget_included({t.hash()});
+        }
+    }};
+    for (int i = 0; i < 2000; ++i) {
+        (void)pool.senders_for(both, snd, held);
+        for (size_t j = 0; j < held.size(); ++j) {
+            if (held[j] != 0) CHECK(snd[j] == k.addr);
+        }
+    }
+    stop.store(true, std::memory_order_relaxed);
+    feed.join();
+}
+
 TEST_CASE("the test signer produces the sender the pool recovers", "[node][txpool]") {
     for (uint64_t seed : {1u, 2u, 3u, 77u}) {
         const Key k{seed};

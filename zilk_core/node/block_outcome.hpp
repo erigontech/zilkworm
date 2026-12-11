@@ -114,6 +114,8 @@ struct Outcome {
         uint32_t overcap_chains{0}, overcap_txs_run{0};
         //! --chain-warm: warm-only runs started, their reads that reached mdbx (the cache fills), their summed wall (us).
         uint32_t chain_warm_txs{0}, chain_warm_reads{0}, chain_warm_us{0};
+        //! --pool-senders: the senders the pool gave the front pass, and the 1/64 recomputes that disagreed (0 expected).
+        uint32_t pool_sender_hits{0}, pool_sender_bad{0};
         //! The pass's tail: when half and nine tenths of the captures had published (spec_t50_us/spec_t90_us).
         uint32_t spec_t50_us{0}, spec_t90_us{0};
         //! What the pass had to work through, its tail, the misses and the race's waits
@@ -154,7 +156,7 @@ struct Outcome {
         struct Respec {
             uint32_t mode{0}, predicted{0}, queued{0}, run{0}, held{0}, failed{0}, missed{0}, false_pred{0}, stolen{0},
                      late{0}, fed{0}, dead{0}, unmodelled{0}, gas_out{0}, gas_in{0}, heavy{0}, stop_us{0}, map_us{0},
-                     wait_us{0}, check_us{0};
+                     begin_us{0}, wait_us{0}, check_us{0};
             //! The grace (--respec-claim-grace-us), beside `stolen`: queued second captures the serial pass gave the
             //! threads a moment to claim (grace_n), of which a thread took within it (grace_claimed -- the pass then
             //! waits for the run instead of executing the transaction), and the time those waits took (grace_us,
@@ -516,6 +518,11 @@ struct Outcome {
     std::optional<bool> overcap_arm;
     //! The block's --chain-warm arm when the flag is on or random and the block was speculated; unset otherwise.
     std::optional<bool> chain_warm_arm;
+    //! The block's --pool-senders arm when the flag is on or random and a front pass ran; unset otherwise.
+    std::optional<bool> pool_senders_arm;
+    //! The block's --respec-plan-begin-early arm when the flag is on or random; unset otherwise. 1: the plan's
+    //! set-up ran in the spec barrier's wait.
+    std::optional<bool> plan_begin_early_arm;
     //! The block's --warm-reads arm when the flag is late or random (1 = the read-only paths warm after the reply); unset
     //! otherwise.
     std::optional<bool> warm_reads_arm;

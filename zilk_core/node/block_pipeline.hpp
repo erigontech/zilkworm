@@ -263,6 +263,13 @@ class BlockPipeline {
         //! --respec-late-sweep random: each block draws on/off (a hash of its number) and its VALID line says which
         //! (late_sweep). Wins over respec_late_sweep.
         bool respec_late_sweep_random{false};
+        //! --respec-plan-begin-early: the re-speculation plan's set-up (the table's round-two slots, the maps' room,
+        //! the callbacks) runs on the engine thread inside the spec barrier's wait, where it is idle, instead of after
+        //! it; the sweep follows the barrier, so the plan is the same except that a block the cap releases sweeps
+        //! up to the set-up's wall earlier (more captures left to the late sweep). A plan that then cannot run is
+        //! undone. Needs --respec and a speculative pass. Random: per block, VALID line respec_plan_early 0/1,
+        //! meter us.parts respec_begin_us (respec_map_us stays the plan's whole wall).
+        bool respec_plan_begin_early{false}, respec_plan_begin_early_random{false};
         //! --read-memo: the engine reads the block's worker answers (BlockReadMemo) before the flat cache.
         bool read_memo{false};
         //! --read-memo random: each block draws on/off (a hash of its number); the VALID line says which (read_memo).
@@ -639,6 +646,13 @@ class BlockPipeline {
         //! Random: per block, VALID line `chain_warm`, meters us.parts chain_warm_{txs,reads,us}.
         bool chain_warm{false}, chain_warm_random{false};
         uint64_t chain_warm_min_gas{1'000'000}, chain_warm_chain_gas{8'000'000};
+        //! --pool-senders: the front pass takes the sender the pool recovered when it admitted a
+        //! transaction instead of recovering it again -- the hash is keccak of the transaction's own
+        //! bytes, so a held hash is the same signed bytes and the same sender (every 64th is
+        //! recomputed; one that disagrees, or whose recovery fails, is dropped and recovered here).
+        //! Needs --front-overlap.
+        //! Random: per block, VALID line `pool_senders`, meters us.pool_sender_{hits,bad}.
+        bool pool_senders{false}, pool_senders_random{false};
     };
 
     BlockPipeline(HostDb& db, Config cfg);
@@ -1225,6 +1239,8 @@ class BlockPipeline {
     void sdrv_loop_();
     void front_run_(FrontPass::State& st);
     void front_stream_run_(FrontPass::State& st);
+    //! --pool-senders: fill the pass's sender per hash the pool holds (the driver thread, after phase A).
+    void front_pool_senders_(FrontPass::State& st);
     //! --p4-certain: after a front pass's senders, hand its certain keys to the reader pool (the driver thread).
     void certain_front_(FrontPass::State& st);
     //! The threads of the re-speculation (Config::respec_threads; null when it is off), and the thread that drives them

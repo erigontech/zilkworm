@@ -2105,6 +2105,73 @@ uint64_t certain_n_of(const std::string& line) {
 
 }  // namespace
 
+// --pool-senders: a block transaction the txpool holds takes the sender the pool
+// recovered when it admitted it (the hash is keccak of the transaction's own bytes,
+// so a hit is the same signed bytes). The answers, the roots, the witnesses and the
+// store must be the ones the flag-off run gives; the line names the arm, the hits,
+// and no disagreement.
+TEST_CASE("BlockPipeline with --pool-senders on answers and commits as it does off",
+          "[node][pipeline][front][psend]") {
+    auto tune = [](bool on) {
+        return [on](BlockPipeline::Config& pc) {
+            pc.emit_witness = true;           // the witness is the per-block identity check
+            pc.flat_cache_bytes = 8u << 20;
+            pc.pool_senders = on;
+        };
+    };
+    // Declared before the nodes so the pools outlive them: a pipeline holds the pointer.
+    std::unique_ptr<TxPool> pool_off, pool_on;
+    Node off(true, false, kChain, {}, true, false, /*scan=*/false, tune(false));
+    Node on(true, false, kChain, {}, true, false, /*scan=*/false, tune(true));
+    const silkworm::Block b = off.make_block(24);
+    std::vector<TxPool::Submission> subs;
+    for (const auto& t : b.transactions) {
+        Bytes e;
+        silkworm::rlp::encode(e, t, /*wrap_eip2718_into_string=*/false);
+        subs.push_back({std::move(e), std::nullopt});
+    }
+    pool_off = std::make_unique<TxPool>(*off.db, TxPool::Config{.chain_id = 1});
+    pool_on = std::make_unique<TxPool>(*on.db, TxPool::Config{.chain_id = 1});
+    REQUIRE(pool_off->add(subs) == b.transactions.size());
+    REQUIRE(pool_on->add(subs) == b.transactions.size());
+    off.pipe->set_txpool(pool_off.get());
+    on.pipe->set_txpool(pool_on.get());
+
+    const json p = off.payload_of(b);
+    std::string r_off, r_on, line_off, line_on;
+    {
+        const Cout cap;
+        r_off = off.call(p);
+        line_off = cap.text();
+    }
+    {
+        const Cout cap;
+        r_on = on.call(p);
+        line_on = cap.text();
+    }
+    INFO("block " << b.header.number << ": off " << r_off << " on " << r_on);
+    REQUIRE(json::parse(r_off)["result"]["status"] == "VALID");
+    CHECK(r_on == r_off);
+    auto num_of = [](const std::string& line, std::string_view key) -> uint64_t {
+        const std::string k = "\"" + std::string{key} + "\":";
+        const auto at = line.find(k);
+        if (at == std::string::npos) return UINT64_MAX;
+        return std::strtoull(line.c_str() + at + k.size(), nullptr, 10);
+    };
+    CHECK(line_on.find("\"pool_senders\":1") != std::string::npos);
+    CHECK(line_off.find("\"pool_senders\"") == std::string::npos);
+    CHECK(num_of(line_off, "pool_sender_hits") == 0);           // the flag off recovers every sender
+    CHECK(num_of(line_on, "pool_sender_hits") == b.transactions.size());  // the pool held them all
+    CHECK(num_of(line_on, "pool_sender_bad") == 0);
+    REQUIRE(off.pipe->sync().has_value());
+    REQUIRE(on.pipe->sync().has_value());
+    CHECK(off.pipe->head().number == on.pipe->head().number);
+    CHECK(off.pipe->head().hash == on.pipe->head().hash);
+    CHECK(off.pipe->head().state_root == on.pipe->head().state_root);
+    CHECK(witness_at(off, b.header.number) == witness_at(on, b.header.number));
+    CHECK(store_digest(*off.db) == store_digest(*on.db));
+}
+
 // --p4-certain: the front pass hands the block's certain keys (senders, `to`s and their code, access
 // lists, EIP-7702 targets) to its reader pool at arrival. The pool only reads: the answers, the roots,
 // the witnesses and the store must be the ones the flag-off run gives. The VALID line names the arm and
