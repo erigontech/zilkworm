@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +19,7 @@
 #include <iostream>
 #include <iterator>
 #include <random>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -27,6 +29,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <evmone/test/state/precompiles_internal.hpp>
+#include <evmone_precompiles/bn254.hpp>
+#include <evmone_precompiles/pairing/bn254/utils.hpp>
 #include <mcl/bn.hpp>
 #include <zilk_core/core/crypto/bn254_mcl.hpp>
 
@@ -415,4 +419,82 @@ TEST_CASE("bn254 mcl: same results as evmone (random + edge inputs)", "[crypto][
 
 TEST_CASE("bn254 mcl: same results as evmone, 1M per precompile", "[.][bn254-fuzz-long]") {
     diff_all(env_size("Z6M_BN254_FUZZ_N", kLongN));
+}
+
+// Where a 2-pair ecPairing spends its time: evmone's decode/validation vs mcl's math.
+TEST_CASE("bn254 mcl: 2-pair ecPairing cost split", "[.][bn254-bench]") {
+    namespace bn = evmone::crypto::bn254;
+    REQUIRE(silkworm::bn254_mcl::init());
+    Rng rng(7);
+    constexpr int kInputs = 64, kReps = 20;
+    std::vector<Bytes> ins;
+    while (ins.size() < kInputs) {
+        Bytes d(384);
+        for (size_t i = 0; i < 2; ++i) {
+            put_g1(d.data() + 192 * i, rand_g1(rng));
+            put_g2(d.data() + 192 * i + 64, rand_g2(rng));
+        }
+        ins.push_back(d);
+    }
+    using Clock = std::chrono::steady_clock;
+    auto time_us = [&](auto&& f) {
+        std::vector<double> v;
+        for (int r = 0; r < kReps; ++r) {
+            const auto t0 = Clock::now();
+            for (const auto& d : ins) f(d);
+            v.push_back(std::chrono::duration<double, std::micro>(Clock::now() - t0).count() / kInputs);
+        }
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+    std::atomic<int> sink{0};
+    auto parse = [](const Bytes& d, size_t i, bn::AffinePoint& p, bn::ExtPoint& q) {
+        const uint8_t* b = d.data() + 192 * i;
+        p = *bn::AffinePoint::from_bytes(std::span<const uint8_t, 64>{b, 64});
+        q = bn::ExtPoint{bn::Fq2({*bn::Fq::from_bytes(std::span<const uint8_t, 32>{b + 96, 32}),
+                                  *bn::Fq::from_bytes(std::span<const uint8_t, 32>{b + 64, 32})}),
+                         bn::Fq2({*bn::Fq::from_bytes(std::span<const uint8_t, 32>{b + 160, 32}),
+                                  *bn::Fq::from_bytes(std::span<const uint8_t, 32>{b + 128, 32})})};
+    };
+    const double total = time_us([&](const Bytes& d) {
+        std::array<uint8_t, 32> o{};
+        sink += evmone::state::ecpairing_execute(d.data(), d.size(), o.data(), o.size()).output_size > 0;
+    });
+    const double decode = time_us([&](const Bytes& d) {
+        bn::AffinePoint p;
+        bn::ExtPoint q;
+        for (size_t i = 0; i < 2; ++i) parse(d, i, p, q), sink += p.x == 0;
+    });
+    const double g1 = time_us([&](const Bytes& d) {
+        bn::AffinePoint p;
+        bn::ExtPoint q;
+        for (size_t i = 0; i < 2; ++i) parse(d, i, p, q), sink += bn::validate(p);
+    }) - decode;
+    const double twist = time_us([&](const Bytes& d) {
+        bn::AffinePoint p;
+        bn::ExtPoint q;
+        for (size_t i = 0; i < 2; ++i) parse(d, i, p, q), sink += bn::is_on_twisted_curve(q);
+    }) - decode;
+    const double sub = time_us([&](const Bytes& d) {
+        bn::AffinePoint p;
+        bn::ExtPoint q;
+        for (size_t i = 0; i < 2; ++i) parse(d, i, p, q), sink += bn::g2_subgroup_check(q);
+    }) - decode;
+    const double math = time_us([&](const Bytes& d) { sink += silkworm::bn254_mcl::pairing_check(d.data(), 2); });
+    const double mcl_order = time_us([&](const Bytes& d) {
+        for (size_t i = 0; i < 2; ++i) {
+            mcl::G2 q;
+            const uint8_t* b = d.data() + 192 * i + 64;
+            bool ok = false;
+            q.x.b.setBigEndianMod(&ok, b, 32);
+            q.x.a.setBigEndianMod(&ok, b + 32, 32);
+            q.y.b.setBigEndianMod(&ok, b + 64, 32);
+            q.y.a.setBigEndianMod(&ok, b + 96, 32);
+            q.z = 1;
+            sink += q.isValidOrder();
+        }
+    });
+    std::cout << "bn254 2-pair us: total " << total << " decode " << decode << " g1_validate " << g1 << " twist " << twist
+              << " g2_subgroup(evmone) " << sub << " mcl_math " << math << " | mcl generic order check x2 " << mcl_order
+              << " (sink " << sink << ")\n";
 }
