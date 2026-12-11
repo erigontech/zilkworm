@@ -1193,6 +1193,13 @@ class RespecRun {
                 else if (!job_gas_ok(block_.transactions[cursor_], *cap)) gas_out_.fetch_add(1, std::memory_order_relaxed);
                 if (p.uncertain) uncertain_.fetch_add(1, std::memory_order_relaxed);
                 table_.predict(cursor_, queue);
+                // --never-meter: why the plan left a predicted conflict no job (the same order as gas_out above).
+                if (!queue && table_.never_meter) {
+                    table_.never_note(cursor_, p.unmodelled ? ReuseTable::kWhyUnmodelled
+                                                           : !job_gas_ok(block_.transactions[cursor_], *cap)
+                                                           ? ReuseTable::kWhyGas
+                                                           : ReuseTable::kWhyDep);
+                }
             }
             if (cm_on_ && (p.conflict || !p.deps.empty())) chain_note(tx, p);
             if (queue) {
@@ -1238,6 +1245,11 @@ class RespecRun {
             if (p.unmodelled) unmodelled_.fetch_add(1, std::memory_order_relaxed);
             else if (!job_gas_ok(txn, cap)) gas_out_.fetch_add(1, std::memory_order_relaxed);
             table_.predict(tx, queue);
+            // --never-meter: no job -- unmodelled, over gas, or the pass had passed it (the late sweep's).
+            if (!queue && table_.never_meter) {
+                table_.never_note(tx, p.unmodelled ? ReuseTable::kWhyUnmodelled
+                                           : !job_gas_ok(txn, cap) ? ReuseTable::kWhyGas : ReuseTable::kWhyLatePast);
+            }
         }
         if (round3_) {  // the same base and the same marking, for the third round
             await_map3_fill();  // the plan's fill is in before a late one (the sweep's order without the flag)

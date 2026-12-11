@@ -250,6 +250,11 @@ class BlockPipeline {
         //! is being made. The wait spends `respec_wait_budget_us`. A claim saves the pass its execution of the
         //! transaction; an expired grace costs its time and changes nothing.
         uint32_t respec_claim_grace_us{0};
+        //! --never-meter: step 0 of the predicted-no-job walker. Per never-queued serial re-execution, the VALID
+        //! line's `reexec_tx` row adds the plan's reason it got no job (ReuseTable::NeverWhy), the lead from the
+        //! plan's decision to the loop's arrival, and the run's wall (w, ld, ru). Needs --log-detail; nothing
+        //! reads it, the default path is unchanged.
+        bool never_meter{false};
         //! --respec-late-sweep: with the race the plan's sweep finds only the first captures published by the cap, and
         //! the transactions whose workers are still running get no prediction and no second capture -- the serial pass
         //! executes them (the "missed" of the VALID line). On, the sweep is kept going after the cap, on a thread of the

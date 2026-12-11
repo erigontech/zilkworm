@@ -728,6 +728,11 @@ void usage() {
         "                         grows the plan by is checked like any other: a late or wrong\n"
         "                         prediction wastes work, never the block. random: each block draws\n"
         "                         on/off (a hash of its number); its VALID line has late_sweep 0/1\n"
+        "  --never-meter <on|off>\n"
+        "                         meter only (default off): each never-queued serial re-execution's\n"
+        "                         reexec_tx row adds w (the plan's reason it got no job), ld (the plan's\n"
+        "                         decision to the loop's arrival, us) and ru (the run's wall, us). Needs\n"
+        "                         --log-detail on\n"
         "  --respec-plan-begin-early <on|off|random>\n"
         "                         the re-speculation plan's set-up (the table's round-two slots,\n"
         "                         the maps' room, the callbacks) runs while the spec barrier keeps\n"
@@ -1200,6 +1205,7 @@ int main(int argc, char** argv) {
     bool respec_late_sweep = node_defaults::kRespecLateSweep;  // --respec-late-sweep: the plan's sweep kept going after the cap
     bool respec_late_sweep_given = false;
     bool respec_late_sweep_random = false;  // --respec-late-sweep random
+    bool never_meter = node_defaults::kNeverMeter;  // --never-meter: the never-queued re-execution's plan reason and lead
     bool respec_plan_begin_early = false, respec_plan_begin_early_random = false,  // --respec-plan-begin-early
         respec_plan_begin_early_given = false;
     bool read_memo = node_defaults::kReadMemo, read_memo_random = false;  // --read-memo: on by default; an explicit off turns it off
@@ -1781,6 +1787,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             respec_late_sweep_random = *k == Knob::Random;
             respec_late_sweep_given = true;
         }
+        else if (a == "--never-meter") {
+            const std::string v = next("--never-meter");
+            if (v == "on") never_meter = true;
+            else if (v == "off") never_meter = false;
+            else { std::fprintf(stderr, "--never-meter: on or off\n"); return 2; }
+        }
         else if (a == "--respec-plan-begin-early") {
             const std::string v = next("--respec-plan-begin-early");
             const auto k = parse_knob(v, true);
@@ -2227,12 +2239,16 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         std::fprintf(stderr, "--respec-job-gas used or random needs the re-speculation: it is refused with --respec off\n");
         return 2;
     }
+    if (never_meter && !log_detail) {
+        std::fprintf(stderr, "--never-meter needs --log-detail on: its rows are the detail line's reexec_tx\n");
+        return 2;
+    }
     if (!respec &&
         (respec_threads_given || respec_wait_us != node_defaults::kRespecWaitUs || respec_rounds_given ||
          respec_claim_grace_us_given || respec_late_sweep_given || map3_async_given ||
-         fed_defer_given || respec_job_gas_given)) {
+         fed_defer_given || respec_job_gas_given || never_meter)) {
         warn("--respec-threads, --respec-wait-us, --respec-rounds, --respec-claim-grace-us, "
-             "--respec-late-sweep, --map3-async, --fed-defer and --respec-job-gas have no effect "
+             "--respec-late-sweep, --map3-async, --fed-defer, --respec-job-gas and --never-meter have no effect "
              "without --respec on");
     } else if (respec_rounds_given && respec_rounds >= 3 && !respec_active) {
         warn("--respec-rounds 3 has no effect without the re-speculation (--respec on, --reuse-speculation, "
@@ -2464,6 +2480,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.respec_wait_budget_us = 6 * respec_wait_us;
     pc.respec_claim_grace_us = respec_claim_grace_us;
     pc.respec_late_sweep = respec_late_sweep;
+    pc.never_meter = never_meter;
     pc.respec_late_sweep_random = respec_late_sweep_random;
     pc.respec_plan_begin_early = respec_plan_begin_early;
     pc.respec_plan_begin_early_random = respec_plan_begin_early_random;

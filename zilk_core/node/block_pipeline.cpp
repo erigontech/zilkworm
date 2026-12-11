@@ -2128,6 +2128,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             // --log-detail (§1.7.2): the awaited-capture figures, and which transactions the
             // pool had stamped (the engine API's marks for this block; null elsewhere).
             reuse_table->meas = cfg_.log_detail;
+            reuse_table->never_meter = cfg_.log_detail && cfg_.never_meter;
+            if (reuse_table->never_meter) reuse_table->enable_never_meter();
             reuse_table->pool_stamped = pool_stamped;
             reuse_table->rebase_acct = rebase_acct;  // the state's arm, for the capture commit
             if (cfg_.log_detail) reuse_table->enable_race_meter();

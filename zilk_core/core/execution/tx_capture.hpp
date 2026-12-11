@@ -512,6 +512,12 @@ class ReuseTable {
             uint32_t arr_us{0};     //!< the loop's arrival, us after the barrier release
             uint32_t nq{0};         //!< kRxNotQueued only: 1 never / 2 skipped / 3 late; else 0
             uint8_t pa{0};          //!< --pass-ahead armed: the walker's verdict (ReuseTable::kPa*), 0 not reached
+            //! --never-meter, never rows only: why the plan left it no job (this table's NeverWhy), the
+            //! lead from the plan's decision to the loop's arrival (us, signed: the late sweep may decide
+            //! after the arrival), and the run's wall (us).
+            uint8_t why{0};
+            int64_t lead_us{0};
+            uint32_t run_us{0};
         };
         std::vector<RxTx> rx_tx;
         //! --log-detail race / no-capture meter (B2), one row per transaction: i index, cls 0 a run with no
@@ -895,6 +901,35 @@ class ReuseTable {
     uint8_t state2(size_t i) const noexcept {
         return i < r2_.size() ? static_cast<uint8_t>(r2_[i].load(std::memory_order_acquire) & kR2State) : uint8_t{kR2None};
     }
+    //! --never-meter (step 0 of the predicted-no-job walker): why the plan left a predicted conflict
+    //! without a job, recorded by the sweep that decided it. 0: queued, or not predicted.
+    enum NeverWhy : uint8_t {
+        kWhyNone = 0,
+        kWhyGas = 1,         //!< modelled conflict, the job's gas over kMaxJobGas
+        kWhyUnmodelled = 2,  //!< its writes cannot be modelled
+        kWhyDep = 3,         //!< a writer it waits for has no job, or too many
+        kWhyLatePast = 4,    //!< the late sweep found it after the serial pass had passed it
+    };
+    //! Its room, once, before any thread of the run starts. The late sweep writes it beside the serial
+    //! pass's read: atomics.
+    void enable_never_meter() {
+        never_why_ = decltype(never_why_)(caps_.size());
+        never_ns_ = decltype(never_ns_)(caps_.size());
+        for (auto& w : never_why_) w.store(kWhyNone, std::memory_order_relaxed);
+        for (auto& t : never_ns_) t.store(0, std::memory_order_relaxed);
+    }
+    //! Planner side: predicted conflict i got no job, for `why`, decided now (steady ns).
+    void never_note(size_t i, uint8_t why) noexcept {
+        if (!never_meter || i >= never_why_.size()) return;
+        never_ns_[i].store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+        never_why_[i].store(why, std::memory_order_release);  // after the stamp: a reader of why sees the stamp
+    }
+    uint8_t never_why(size_t i) const noexcept {
+        return i < never_why_.size() ? never_why_[i].load(std::memory_order_acquire) : uint8_t{kWhyNone};
+    }
+    int64_t never_ns(size_t i) const noexcept {
+        return i < never_ns_.size() ? never_ns_[i].load(std::memory_order_relaxed) : int64_t{0};
+    }
     //! Thread side: takes transaction i to run it. False if the serial pass took it (or it was never queued).
     bool claim2(size_t i) noexcept {
         uint8_t q = kR2Predicted | kR2Queued;
@@ -1252,6 +1287,8 @@ class ReuseTable {
     //! --log-detail: on when the block's pipeline runs with the flag; the only gate on
     //! note_race_tx's work.
     bool meas{false};
+    //! --never-meter: the plan's per-transaction no-job decision (enable_never_meter, never_note). Needs meas.
+    bool never_meter{false};
     //! --log-detail: the barrier release (steady ns); 0 unset. Origin of RxTx::arr_us.
     int64_t arr_t0_ns{0};
     //! --rebase-acct: the block's arm; the DirectState the pass runs on carries the same one.
@@ -1344,6 +1381,8 @@ class ReuseTable {
     std::vector<TxCapture> capsA_;           //!< --pass-ahead; empty unless enable_ahead() was called
     std::vector<std::atomic<uint8_t>> rA_;   //!< ... their states
     std::vector<std::atomic<uint8_t>> vA_;   //!< ... the walker's verdicts (kPa*)
+    std::vector<std::atomic<uint8_t>> never_why_;  //!< --never-meter: NeverWhy by transaction
+    std::vector<std::atomic<int64_t>> never_ns_;   //!< ... the decision's steady ns
     std::atomic<size_t> serial_at_{0};
     Mode mode_;
 };

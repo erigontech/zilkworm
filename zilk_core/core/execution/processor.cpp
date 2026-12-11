@@ -889,8 +889,9 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                                                                                          : S::kRxNotQueued;
                 auto& f = reuse_->stats.rx[c];
                 ++f.n;
-                f.ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                  std::chrono::steady_clock::now() - rx_t0).count());
+                const auto run_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                         std::chrono::steady_clock::now() - rx_t0).count());
+                f.ns += run_ns;
                 f.gas += cumulative_gas_used_ - rx_gas0;
                 f.evm_ns += evm_ns_;
                 if (reuse_->meas) {
@@ -907,10 +908,23 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                     const uint64_t arr_us = reuse_->arr_t0_ns != 0 && turn_ns > reuse_->arr_t0_ns
                                                 ? static_cast<uint64_t>(turn_ns - reuse_->arr_t0_ns) / 1000
                                                 : 0;
+                    // --never-meter: a never-queued tx's plan-side answer. why 0: the plan had not decided
+                    // when the loop arrived (the late sweep's decision comes after).
+                    uint8_t why = 0;
+                    int64_t lead_us = 0;
+                    if (nq == 1) {
+                        why = reuse_->never_why(tx_index);
+                        const int64_t plan_ns = reuse_->never_ns(tx_index);
+                        lead_us = plan_ns != 0 && turn_ns != 0 ? (turn_ns - plan_ns) / 1000 : 0;
+                    }
                     reuse_->stats.rx_tx.push_back({static_cast<uint32_t>(tx_index), c,
                                                      cumulative_gas_used_ - rx_gas0,
                                                      static_cast<uint32_t>(std::min<uint64_t>(arr_us, UINT32_MAX)), nq,
                                                      reuse_->ahead_verdict(tx_index)});
+                    auto& row = reuse_->stats.rx_tx.back();
+                    row.why = why;
+                    row.lead_us = lead_us;
+                    row.run_us = static_cast<uint32_t>(std::min<uint64_t>(run_ns / 1000, UINT32_MAX));
                 }
             }
             lap.mark(spec != nullptr ? SerialStats::kReexec : SerialStats::kNocap);
