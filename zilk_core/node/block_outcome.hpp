@@ -156,7 +156,7 @@ struct Outcome {
         struct Respec {
             uint32_t mode{0}, predicted{0}, queued{0}, run{0}, held{0}, failed{0}, missed{0}, false_pred{0}, stolen{0},
                      late{0}, fed{0}, dead{0}, unmodelled{0}, gas_out{0}, gas_in{0}, heavy{0}, stop_us{0}, map_us{0},
-                     wait_us{0}, check_us{0};
+                     begin_us{0}, wait_us{0}, check_us{0};
             //! The grace (--respec-claim-grace-us), beside `stolen`: queued second captures the serial pass gave the
             //! threads a moment to claim (grace_n), of which a thread took within it (grace_claimed -- the pass then
             //! waits for the run instead of executing the transaction), and the time those waits took (grace_us,
@@ -518,6 +518,9 @@ struct Outcome {
     std::optional<bool> chain_warm_arm;
     //! The block's --pool-senders arm when the flag is on or random and a front pass ran; unset otherwise.
     std::optional<bool> pool_senders_arm;
+    //! The block's --respec-plan-begin-early arm when the flag is on or random; unset otherwise. 1: the plan's
+    //! set-up ran in the spec barrier's wait.
+    std::optional<bool> plan_begin_early_arm;
     //! The block's --warm-reads arm when the flag is late or random (1 = the read-only paths warm after the reply); unset
     //! otherwise.
     std::optional<bool> warm_reads_arm;

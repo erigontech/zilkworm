@@ -834,6 +834,28 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
     else if (spec_race) release_cap_us = 4000;
     t_stage0 = t_pre;
     spec_need = spec_total;
+    // --respec-plan-begin-early: the re-speculation's set-up (the table's round-two slots,
+    // the maps' room, the callbacks) runs where the barrier keeps the engine idle; the
+    // sweep follows the barrier as always, so the plan is the same. Made only where
+    // respec_plan is certain to take it: with the race the plan does not wait for the workers.
+    if (cfg.respec_plan_begin_early || cfg.respec_plan_begin_early_random) {
+        const bool early = plan_begin_early_for(cfg, block.header.number) && spec_race && spawned > 0 &&
+                           reuse_table != nullptr && respec_pool != nullptr && respec_enabled(cfg);
+        out.plan_begin_early_arm = early;
+        if (early) {
+            const bool map3_async =
+                cfg.respec_rounds >= 3 && respec_pool->size() > 0 && map3_async_for(cfg, block.header.number);
+            const bool fed_defer =
+                cfg.respec_rounds >= 3 && respec_pool->size() > 0 && fed_defer_for(cfg, block.header.number);
+            respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
+                           late_sweep_for(cfg, block.header.number) && spec_race, map3_async, fed_defer);
+            respec->set_job_gas_by_used(job_gas_used_for(cfg, block.header.number));
+            reuse_table->round_two_limit = cfg.respec_wait_limit_us;
+            reuse_table->round_two_budget = cfg.respec_wait_budget_us;
+            reuse_table->claim_grace_us = cfg.respec_claim_grace_us;
+            respec->plan_begin();
+        }
+    }
     while (barrier_holds()) std::this_thread::sleep_for(std::chrono::microseconds(100));
     {
         const size_t done_now = spec_tx_done.load(std::memory_order_relaxed);
@@ -884,14 +906,19 @@ silkworm::RespecRun* SpecPass::respec_plan() {
             const bool fed_defer =
                 cfg.respec_rounds >= 3 && respec_pool->size() > 0 && fed_defer_for(cfg, block.header.number);
             if (cfg.fed_defer_random) out.fed_defer_arm = fed_defer;
-            auto& run = respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
-                                       late_sweep_for(cfg, block.header.number) && spec_race, map3_async, fed_defer);
             if (cfg.respec_job_gas_random) out.job_gas_arm = job_gas_used_for(cfg, block.header.number);
-            run.set_job_gas_by_used(job_gas_used_for(cfg, block.header.number));
-            reuse_table->round_two_limit = cfg.respec_wait_limit_us;
-            reuse_table->round_two_budget = cfg.respec_wait_budget_us;
-            reuse_table->claim_grace_us = cfg.respec_claim_grace_us;
-            run.plan();
+            if (!respec) {  // not made in the barrier by --respec-plan-begin-early: the whole plan here, as always
+                respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
+                              late_sweep_for(cfg, block.header.number) && spec_race, map3_async, fed_defer);
+                respec->set_job_gas_by_used(job_gas_used_for(cfg, block.header.number));
+                reuse_table->round_two_limit = cfg.respec_wait_limit_us;
+                reuse_table->round_two_budget = cfg.respec_wait_budget_us;
+                reuse_table->claim_grace_us = cfg.respec_claim_grace_us;
+                respec->plan();
+            } else {
+                respec->plan_sweep();
+            }
+            auto& run = *respec;
             out.us.respec.mode = 1;
             (void)launch_respec(run);
             return &run;

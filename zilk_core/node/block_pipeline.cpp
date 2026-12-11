@@ -2455,6 +2455,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 r.heavy = respec->heavy();
                 r.stop_us = us(static_cast<uint64_t>(stop_ns));
                 r.map_us = us(respec->map_ns());
+                r.begin_us = us(respec->begin_ns());  // plan_begin's own: off the path under --respec-plan-begin-early
                 r.wait_us = static_cast<uint32_t>(std::min<uint64_t>(reuse_table->round_two_waited_us, UINT32_MAX));  // kept without the meter
                 r.check_us = us(reuse_table->ser[silkworm::SerialStats::kRespec].ns);                                // the meter's: 0 without it
                 // The grace (--respec-claim-grace-us) and the late sweep (--respec-late-sweep), each beside the figures

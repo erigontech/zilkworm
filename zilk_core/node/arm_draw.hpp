@@ -46,6 +46,7 @@ inline constexpr uint64_t kPrewakeSalt = 0x27d4eb2f165667c5ull;
 inline constexpr uint64_t kExecStartCapSalt = 0x6a09e667f3bcc909ull;
 inline constexpr uint64_t kPinFirstByteSalt = 0x68e31da43b9d5f1ull;
 inline constexpr uint64_t kPoolSendersSalt = 0x6b1f9d2c47e8a305ull;
+inline constexpr uint64_t kPlanBeginEarlySalt = 0x1d8e5a9b3c72f046ull;
 
 //! --respec-late-sweep random: the block's arm (1 = sweep kept going).
 inline bool late_sweep_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kLateSweepSalt) & 1) != 0; }
@@ -101,6 +102,10 @@ inline bool chain_warm_arm(uint64_t block_number) noexcept {
 //! --pool-senders random: the block's arm (1 = the front pass takes the pool's senders).
 inline bool pool_senders_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kPoolSendersSalt) & 1) != 0;
+}
+//! --respec-plan-begin-early random: the block's arm (1 = the plan's set-up runs in the barrier wait).
+inline bool plan_begin_early_arm(uint64_t block_number) noexcept {
+    return (splitmix64(block_number ^ kPlanBeginEarlySalt) & 1) != 0;
 }
 //! --spec-race-serial random: the block's arm (1 = the pass races).
 inline bool serial_race_arm(uint64_t block_number) noexcept {

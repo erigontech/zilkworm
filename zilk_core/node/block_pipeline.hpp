@@ -261,6 +261,12 @@ class BlockPipeline {
         //! --respec-late-sweep random: each block draws on/off (a hash of its number) and its VALID line says which
         //! (late_sweep). Wins over respec_late_sweep.
         bool respec_late_sweep_random{false};
+        //! --respec-plan-begin-early: the re-speculation plan's set-up (the table's round-two slots, the maps' room,
+        //! the callbacks) runs on the engine thread inside the spec barrier's wait, where it is idle, instead of after
+        //! it; the sweep follows the barrier as always, so the plan is the same. Applied where the plan is certain to
+        //! run (--spec-race on, workers launched, --respec on). Random: per block, VALID line respec_plan_early 0/1,
+        //! meter us.parts respec_begin_us.
+        bool respec_plan_begin_early{false}, respec_plan_begin_early_random{false};
         //! --read-memo: the engine reads the block's worker answers (BlockReadMemo) before the flat cache.
         bool read_memo{false};
         //! --read-memo random: each block draws on/off (a hash of its number); the VALID line says which (read_memo).
