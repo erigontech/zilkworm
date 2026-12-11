@@ -536,14 +536,18 @@ bool ExecutionProcessor::race_serial(const Transaction& txn, Receipt& receipt, s
         return static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
     };
+    const uint64_t gas0 = cumulative_gas_used_;
     if (reuse_->round_three()) capture_ = &real.emplace();
     if (execute_transaction_watched(txn, receipt, reuse_->mark(tx_index), ReuseTable::kMarkPublished)) {
-        reuse_->serial_won(tx_index, us());
+        const uint64_t spent = us();
+        const bool cancelled = reuse_->serial_won(tx_index, spent);
+        reuse_->note_raced(tx_index, 0, cancelled ? 0 : 1, cumulative_gas_used_ - gas0, spent);
         return true;
     }
     capture_ = nullptr;
     real.reset();
     spec = reuse_->worker_won(tx_index, us(), txn.gas_limit);
+    reuse_->note_raced(tx_index, 1, 2, spec != nullptr ? spec->gas_used : 0, us());
     return false;
 }
 
@@ -602,6 +606,14 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         } catch (...) {
         }
     }
+    // --spec-race-serial meter: each lap's start, for the raced rows' after-lap (one per tx at most).
+    const bool raced_rows_on = reuse_ != nullptr && reuse_->serial_race && reuse_->meas;
+    if (raced_rows_on && reuse_->stats.lap_start_ns.capacity() < block_.transactions.size()) {
+        try {
+            reuse_->stats.lap_start_ns.reserve(block_.transactions.size());
+        } catch (...) {
+        }
+    }
     std::optional<SerTrace> trace;
     if (reuse_ != nullptr && ser_trace_file() != nullptr) {
         trace.emplace(ser_trace_file(), block_);
@@ -616,6 +628,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
     for (const auto& txn : block_.transactions) {
 #ifdef HOST_EXEC
         if (reuse_ != nullptr && reuse_->cover.on()) reuse_->cover.cur = static_cast<uint32_t>(tx_index) + 1;  // Z6M_RACE_COVER
+        if (raced_rows_on) reuse_->stats.lap_start_ns.push_back(SerTrace::now());
 #endif
         if (rev >= EVMC_AMSTERDAM) {
             // EIP-8037 "Transaction validation" rule 2: per-dimension worst-case
@@ -930,6 +943,17 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
     }
 #ifdef HOST_EXEC
     lap.finish(SerialStats::kLoop);
+    // --spec-race-serial meter: each raced row's after-lap, the loop's time after its lap: from the next lap's
+    // start (the row's own lap is not after it) to the loop's end.
+    if (raced_rows_on) {
+        const int64_t end_ns = SerTrace::now();
+        auto& lap_starts = reuse_->stats.lap_start_ns;
+        for (auto& r : reuse_->stats.raced_rows) {
+            const int64_t t = r.i + 1 < lap_starts.size() ? lap_starts[r.i + 1] : end_ns;
+            r.after = static_cast<uint32_t>(std::min<int64_t>((end_ns - t) / 1000, UINT32_MAX));
+        }
+        lap_starts.clear();
+    }
     trace_ = nullptr;
 #endif
 

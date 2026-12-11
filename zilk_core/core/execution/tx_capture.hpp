@@ -529,8 +529,15 @@ class ReuseTable {
             uint32_t reads_at{0};
             uint8_t pool{0}, waited{0};
             uint32_t us{0};
+            uint8_t to{0};     //!< --spec-race-serial: 0 the pass's run was used, 1 the worker's capture
+            uint8_t sel{0};    //!< 0 cancelled, 1 tie (the pass's run ended first), 2 published
+            uint32_t after{0};  //!< --spec-race-serial: the loop's time after this row's lap, us
         };
         std::vector<RaceRow> race_rows;
+        //! --spec-race-serial: one row per raced transaction (cls 2), in tx order.
+        std::vector<RaceRow> raced_rows;
+        //! --spec-race-serial meter: the steady ns each transaction loop lap began at. Only when meas.
+        std::vector<int64_t> lap_start_ns;
         std::string first_mismatch;
         //! Which observation failed, by "A:<addr>:<field>" or "S:<addr>" (diagnostics).
         std::map<std::string, uint32_t> conflict_keys;
@@ -1213,6 +1220,17 @@ class ReuseTable {
             stats.race_rows.push_back(Stats::RaceRow{static_cast<uint32_t>(i), 1, cap.gas_used, m.db_n, m.db_us,
                                                      run_start_us(i), arrival_reads, static_cast<uint8_t>(stamped ? 1 : 0), 1,
                                                      waited_us});
+        } catch (...) {
+        }
+    }
+
+    //! Serial side, --spec-race-serial: one row for a raced transaction. to 0: the pass's run was used (sel 0 the
+    //! worker was cancelled, 1 a tie); to 1: the worker's capture won (sel 2). gas: what the used run spent.
+    void note_raced(size_t i, uint8_t to, uint8_t sel, uint64_t gas, uint32_t us) noexcept {
+        if (!meas) return;
+        try {
+            stats.raced_rows.push_back(Stats::RaceRow{static_cast<uint32_t>(i), 2, gas, 0, 0, run_start_us(i),
+                                                     reads_done(i), 0, 0, us, to, sel});
         } catch (...) {
         }
     }

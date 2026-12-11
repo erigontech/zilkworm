@@ -801,6 +801,18 @@ std::string race_tx_json(const BlockPipeline::Outcome& out) {
              ",\"us\":" + std::to_string(t.us) + "}";
     }
     j += ']';
+    // --spec-race-serial (--log-detail): the raced transactions, one row each: to 0 the pass's run was used
+    // (sel 0 cancelled, 1 tie), to 1 the worker's capture (sel 2); st, wr, us as race_tx's; af the loop's
+    // time after the row's lap (us).
+    j += ",\"raced_tx\":[";
+    for (size_t k = 0; k < out.raced_rows.size(); ++k) {
+        if (k != 0) j += ',';
+        const auto& t = out.raced_rows[k];
+        j += "{\"i\":" + std::to_string(t.i) + ",\"to\":" + std::to_string(t.to) + ",\"sel\":" + std::to_string(t.sel) +
+             ",\"g\":" + std::to_string(t.gas) + ",\"st\":" + std::to_string(t.start_us) + ",\"wr\":" +
+             std::to_string(t.reads_at) + ",\"us\":" + std::to_string(t.us) + ",\"af\":" + std::to_string(t.after) + "}";
+    }
+    j += ']';
     // --log-detail chain meter (respec ran): the plan's predicted-conflict graph and its re-exec coverage.
     if (out.chain_plan) {
         const auto& c = *out.chain_plan;
