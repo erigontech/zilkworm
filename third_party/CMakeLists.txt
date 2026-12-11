@@ -94,8 +94,6 @@ target_link_libraries(
 # evmone's built-in tracers reference std::clog, pulling the standard library stream and
 # locale machinery into the guest. Nothing in z6m enables a tracer, so compile them out.
 target_compile_definitions(evmone PRIVATE EVMONE_TRACING=0)
-# EXPERIMENT (bn254 meter): BMI2/ADX/AVX2 codegen for the bn254 field code only.
-set_source_files_properties(evmone/lib/evmone_precompiles/bn254.cpp evmone/lib/evmone_precompiles/pairing/bn254/pairing.cpp PROPERTIES COMPILE_OPTIONS "-march=x86-64-v3;-madx")
 
 if(MSVC)
   target_compile_options(evmone PRIVATE /EHsc /w)
