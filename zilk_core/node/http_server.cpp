@@ -8,7 +8,9 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#ifdef __linux__
 #include <sched.h>
+#endif
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -267,6 +269,7 @@ void HttpServer::serve(int fd) {
     std::string wire;                // the reply, headers and body, built once and sent once
     auto& stamps = cl_stamps;
     while (!stopping_.load()) {
+#ifdef __linux__
         // --engine-pin-first-byte: the pin this request took, given back once its reply is out. Declared
         // here (not around the body alone): every way out of the iteration restores the mask.
         struct FirstBytePin {
@@ -276,6 +279,7 @@ void HttpServer::serve(int fd) {
                 if (on) (void)sched_setaffinity(0, sizeof(before), &before);
             }
         } first_byte_pin;
+#endif
         // ---- headers ----
         stamps.first_byte = {};
         stamps.block = 0;                // a reply that never got written leaves no claim
@@ -377,6 +381,7 @@ void HttpServer::serve(int fd) {
 
         // --engine-pin-first-byte: the worker pins here, under the body's receive, so the pin's
         // get/setaffinity is not serialized before the reply; the mask comes back after it.
+#ifdef __linux__
         if (cfg_.pin_first_byte != Knob::Off) {
             const bool arm = cfg_.pin_first_byte == Knob::On ||
                              pin_first_byte_arm(pin_draws_.fetch_add(1, std::memory_order_relaxed));
@@ -394,6 +399,7 @@ void HttpServer::serve(int fd) {
                 }
             }
         }
+#endif
 
         const size_t want = static_cast<size_t>(*h.content_length);
         buf.reserve(want);
@@ -456,11 +462,13 @@ void HttpServer::serve(int fd) {
         wire += out;
         if (!write_all(fd, wire)) return;
         stamps.reply_done = ClStamps::clock::now();
+#ifdef __linux__
         // --engine-pin-first-byte: the reply is out; the mask goes back here, off the reply path.
         if (first_byte_pin.on) {
             (void)sched_setaffinity(0, sizeof(first_byte_pin.before), &first_byte_pin.before);
             first_byte_pin.on = false;
         }
+#endif
         if (stamps.block != 0) {
             // The line asked for this reply: hand its leg to the next request's line.
             stamps.prev_reply_us = cl_us_between(t_result, stamps.reply_done);
