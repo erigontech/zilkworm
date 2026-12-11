@@ -50,6 +50,7 @@ inline constexpr bool kChainWarm = true;
 inline constexpr bool kPrefetchSkipWarmed = true;
 inline constexpr bool kPoolFillKeep = true;
 inline constexpr bool kCacheTargetedUnwind = true;
+inline constexpr bool kReadMemo = true;  // 12-11 judge2: -1.49 ms/blk of the CL-visible total [95% -2.64,-0.30]
 inline constexpr uint32_t kExecStartCapUs = 2000;  // the race's cap when no cap is set (demote fills it)
 inline constexpr AbsenceFilter::Mode kAbsentFilter = AbsenceFilter::Mode::kOn;
 inline constexpr bool kPayloadScan = true;      // EngineApi::set_payload_scan, not Config
@@ -92,6 +93,7 @@ inline void apply(BlockPipeline::Config& pc) noexcept {
     pc.pool_fill_keep = kPoolFillKeep;
     pc.cache_targeted_unwind = kCacheTargetedUnwind;
     pc.absent_filter = kAbsentFilter;
+    pc.read_memo = kReadMemo;
 }
 
 //! z6m_node's quiet demotions of a default that cannot run, for a Config filled by apply() and then edited (the runner's flags).
