@@ -368,6 +368,8 @@ struct Outcome {
     //! --log-detail race / no-capture meter: one row per transaction the serial pass ran with no capture or
     //! waited for (ReuseTable::Stats::RaceRow).
     std::vector<silkworm::ReuseTable::Stats::RaceRow> race_rows;
+    //! --spec-race-serial: one row per raced transaction (cls 2, to and sel set).
+    std::vector<silkworm::ReuseTable::Stats::RaceRow> raced_rows;
     //! --log-detail chain meter: the respec plan's predicted-conflict graph (RespecRun::ChainGraph) joined with
     //! reexec_tx. *_us by Rx class: a row's gas at its class's us/gas. in_*: rows in a component; uin_*: in a ucomp.
     struct ChainPlan {
