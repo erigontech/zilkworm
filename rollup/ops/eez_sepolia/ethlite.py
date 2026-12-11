@@ -1,6 +1,10 @@
 # Copyright 2026 The Zilkworm Authors
 # SPDX-License-Identifier: Apache-2.0
-"""Small Ethereum helpers without dependencies: keccak256, secp256k1 address and ecrecover, RLP decode."""
+"""Small Ethereum helpers without dependencies: keccak256, secp256k1 address and ecrecover, RLP decode, JSON POST pool."""
+import http.client
+import threading
+import urllib.error
+import urllib.parse
 
 _P = 2 ** 256 - 2 ** 32 - 977
 _N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
@@ -171,3 +175,55 @@ def _len(m, i, b, base):
     if i + 1 + ln > len(m):
         raise ValueError("rlp truncated")
     return int.from_bytes(m[i + 1:i + 1 + ln], "big"), i + 1 + ln
+
+
+class HttpPool:
+    """POSTs over reused keep-alive connections: a TLS handshake per RPC call costs more than the call."""
+
+    def __init__(self, timeout=20, keep=8):
+        self.timeout, self.keep, self.idle, self.lock = timeout, keep, {}, threading.Lock()
+
+    def _take(self, key):
+        with self.lock:
+            return self.idle.get(key, []).pop() if self.idle.get(key) else None
+
+    def _give(self, key, conn):
+        with self.lock:
+            free = self.idle.setdefault(key, [])
+            if len(free) < self.keep:
+                free.append(conn)
+                return
+        conn.close()
+
+    def post(self, url, body, headers=None):
+        u = urllib.parse.urlsplit(url)
+        key, path = (u.scheme, u.netloc), (u.path or "/") + ("?" + u.query if u.query else "")
+        hdrs = {"Content-Type": "application/json", **(headers or {})}
+        while True:
+            conn = self._take(key)
+            reused = conn is not None
+            if not reused:
+                cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+                conn = cls(u.netloc, timeout=self.timeout)
+            try:
+                conn.request("POST", path, body, hdrs)
+                r = conn.getresponse()
+                data = r.read()
+            except ConnectionError:
+                conn.close()
+                if reused:
+                    continue  # the server closed an idle connection
+                raise
+            except http.client.HTTPException as ex:
+                conn.close()
+                raise OSError("http: %r" % ex) from ex
+            except BaseException:
+                conn.close()
+                raise
+            if r.will_close:
+                conn.close()
+            else:
+                self._give(key, conn)
+            if r.status >= 400:
+                raise urllib.error.HTTPError(url, r.status, r.reason, r.headers, None)
+            return data

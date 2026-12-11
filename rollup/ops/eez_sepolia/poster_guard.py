@@ -16,7 +16,6 @@ import tempfile
 import threading
 import time
 import urllib.error
-import urllib.request
 from urllib.parse import parse_qs, urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -97,6 +96,7 @@ class Guard:
         self.allow_to = {a.lower() for a in allow_to}
         self.stopped = bool(stop_file and os.path.exists(stop_file))
         self.send_lock = threading.RLock()
+        self.http = ethlite.HttpPool(timeout=20)
         self.log = logging.getLogger("guard-events-%d" % id(self))
         self.log.setLevel(logging.INFO)
         self.log.propagate = False
@@ -116,9 +116,7 @@ class Guard:
         for wait in (0,) + tuple(self.backoff):
             time.sleep(wait)
             try:
-                req = urllib.request.Request(self.upstream(), body, {"Content-Type": "application/json"})
-                with urllib.request.urlopen(req, timeout=20) as r:
-                    return json.load(r)
+                return json.loads(self.http.post(self.upstream(), body))
             except urllib.error.HTTPError as ex:
                 last = "HTTP %d" % ex.code
                 if ex.code < 500 and ex.code != 429:

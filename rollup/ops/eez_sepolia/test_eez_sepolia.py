@@ -138,6 +138,18 @@ class PosterFees(unittest.TestCase):
                 po.forge("post(address,address)")
         self.assertEqual(calls, [])
 
+    def test_waits_until_the_rpc_shows_its_receipt(self):
+        po, _, _ = self.poster([], [7, 7])
+        po.nonce, roots, seen = 6, ["0xold", "0xold", "0xnew"], []
+        po.eez_root = lambda: seen.append(1) or roots.pop(0)
+        with mock.patch.object(gp.time, "sleep") as sl:
+            po.wait_seen("0xnew")
+        self.assertEqual((len(seen), sl.call_count), (3, 2))
+        po.eez_root = lambda: "0xold"
+        with mock.patch.object(gp.time, "sleep") as sl:
+            po.wait_seen("0xnew", tries=4)  # gives up, the next tick decides
+        self.assertEqual(sl.call_count, 4)
+
 
 class Keygen(unittest.TestCase):
     def test_creates_600_and_never_overwrites(self):
@@ -509,6 +521,66 @@ class GuardTests(unittest.TestCase):
             g.check_chain()
         with self.assertRaises(ValueError):
             pg.Guard(lambda: "", ADDR, 1, self.events, 1, 1, 1)
+
+
+class Pool(unittest.TestCase):
+    def serve(self, close_after=0):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        conns, seen = set(), []
+
+        class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                conns.add(self.client_address)
+                seen.append(self.rfile.read(int(self.headers["Content-Length"])))
+                code = 429 if self.path == "/busy" else 200
+                b = b'{"ok": 1}'
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+                if close_after and len(seen) % close_after == 0:
+                    self.close_connection = True
+                    self.connection.shutdown(2)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return "http://127.0.0.1:%d" % srv.server_address[1], conns, seen
+
+    def test_reuses_one_connection(self):
+        url, conns, seen = self.serve()
+        pool = ethlite.HttpPool(timeout=5)
+        for i in range(5):
+            self.assertEqual(json.loads(pool.post(url + "/?k=1", b"%d" % i)), {"ok": 1})
+        self.assertEqual((len(conns), seen), (1, [b"0", b"1", b"2", b"3", b"4"]))
+
+    def test_reconnects_after_the_server_closes(self):
+        url, conns, seen = self.serve(close_after=1)
+        pool = ethlite.HttpPool(timeout=5)
+        for i in range(3):
+            pool.post(url, b"x")
+        self.assertEqual(len(seen), 3)
+
+    def test_http_errors_keep_their_code(self):
+        import urllib.error
+        url, _, _ = self.serve()
+        with self.assertRaises(urllib.error.HTTPError) as ex:
+            ethlite.HttpPool(timeout=5).post(url + "/busy", b"x")
+        self.assertEqual(ex.exception.code, 429)
+
+    def test_guard_relays_through_the_pool(self):
+        url, conns, seen = self.serve()
+        g = pg.Guard(lambda: url, ADDR, 11155111, os.path.join(tempfile.mkdtemp(), "ev"), GWEI // 20, ETH // 20,
+                     5 * ETH // 1000, backoff=())
+        for _ in range(3):
+            self.assertEqual(g.rpc("eth_blockNumber", []), {"ok": 1})
+        self.assertEqual(len(conns), 1)
 
 
 class Beacon(unittest.TestCase):

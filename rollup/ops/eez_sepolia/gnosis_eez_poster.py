@@ -9,7 +9,6 @@ import os
 import subprocess
 import sys
 import time
-import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -77,15 +76,13 @@ def decode_submit(data):
 
 class Rpc:
     def __init__(self, url):
-        self.url = url
+        self.url, self.http = url, ethlite.HttpPool(timeout=30)
 
     def call(self, method, params, tries=4):
         for i in range(tries):
             try:
-                req = urllib.request.Request(self.url, json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
-                                                                   "params": params}).encode(),
-                                             {"Content-Type": "application/json"})
-                r = json.load(urllib.request.urlopen(req, timeout=30))
+                r = json.loads(self.http.post(self.url, json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
+                                                                     "params": params}).encode()))
                 if "error" in r:
                     raise RuntimeError("%s: %s" % (method, r["error"]))
                 return r["result"]
@@ -170,7 +167,7 @@ class Poster:
             self.last = (nonce, max_fee, tip)
             raise NotIncluded("%s not included in %d s at max fee %d wei, tip %d wei%s" % (
                 sig.split("(")[0], self.a.include_s, max_fee, tip, " (bump)" if bump else ""))
-        self.last = None
+        self.last, self.nonce = None, nonce
         self.sent = {"maxFee": max_fee, "tip": tip, "bumped": bump, "forgeS": round(time.time() - t0, 1)}
         if r.returncode != 0:
             raise RuntimeError("forge %s failed: %s" % (sig, (r.stdout + r.stderr)[-1500:]))
@@ -181,6 +178,14 @@ class Poster:
         if int(rc["status"], 16) != 1:
             raise RuntimeError("%s tx %s reverted" % (name, rc["transactionHash"]))
         return rc["transactionHash"], int(rc["gasUsed"], 16), int(rc["effectiveGasPrice"], 16)
+
+    def wait_seen(self, want, tries=15):
+        """Until the RPC shows the root and nonce of our receipt: a lagging read reposts the same range."""
+        for _ in range(tries):
+            if self.eez_root() == want and int(self.rpc.call(
+                    "eth_getTransactionCount", [self.a.poster, "latest"]), 16) > self.nonce:
+                return
+            time.sleep(1)
 
     def calldata(self, rng):
         tx = self.rpc.call("eth_getTransactionByHash", [rng["tx"]])
@@ -204,10 +209,12 @@ class Poster:
             h, gas, price = self.forge("anchor(address,bytes32)", self.a.manager, anchor)
             self.event("anchor", tx=h, gas=gas, gasPrice=price, rootBefore=before, rootAfter=anchor, **self.sent,
                        anchorNumber=fr["anchorNumber"], proved=False)
+            self.wait_seen(anchor)
         h, gas, price = self.forge("post(address,address)", self.a.zisk_ps, self.a.airbender_ps)
         self.event("batch", tx=h, gas=gas, gasPrice=price, rollupId=self.rid, rangeFrom=fr["anchorNumber"] + 1,
                    rangeTo=fr["terminalNumber"], rootBefore=anchor, rootAfter=rng["terminalRoot"],
                    rangeTx=rng["tx"], aggregateMask=mask, **self.sent)
+        self.wait_seen(rng["terminalRoot"])
 
     def balance(self):
         return int(self.rpc.call("eth_getBalance", [self.a.poster, "latest"]), 16)
