@@ -840,7 +840,7 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
     // respec_plan is certain to take it: with the race the plan does not wait for the workers.
     if (cfg.respec_plan_begin_early || cfg.respec_plan_begin_early_random) {
         const bool early = plan_begin_early_for(cfg, block.header.number) && spec_race && spawned > 0 &&
-                           reuse_table != nullptr && respec_pool != nullptr && respec_enabled(cfg);
+                           reuse_table.has_value() && respec_pool != nullptr && respec_enabled(cfg);
         out.plan_begin_early_arm = early;
         if (early) {
             const bool map3_async =
