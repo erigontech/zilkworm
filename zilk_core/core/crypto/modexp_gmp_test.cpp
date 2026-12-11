@@ -36,9 +36,9 @@ constexpr size_t kShortN = 20'000;
 constexpr size_t kLongN = 1'000'000;
 
 // Classes the generator must reach (floors below).
-enum Cls : size_t { kModZero, kModOne, kEven, kOdd, kPadded, kExpEmpty, kExpZero, kBaseGeMod, kBig, kShort, kNCls };
+enum Cls : size_t { kModZero, kModOne, kEven, kOdd, kPadded, kExpEmpty, kExpZero, kBaseGeMod, kBig, kLongExp, kShort, kNCls };
 constexpr const char* kClsName[kNCls] = {"mod0", "mod1", "even", "odd", "padded", "exp-empty",
-                                         "exp0", "base>=mod", "big", "short"};
+                                         "exp0", "base>=mod", "big", "long-exp", "short"};
 
 struct Stats {
     std::atomic<size_t> cases{0}, mismatches{0};
@@ -94,9 +94,10 @@ bool ge(const uint8_t* a, size_t an, const uint8_t* b, size_t bn) {  // big-endi
 Case gen(Rng& rng) {
     // Big operands rarely: evmone's own code is the slow side of the comparison.
     const bool big = rng() % 64 == 0;
-    const size_t mod_len = big ? pick_len(rng, 1024) : pick_len(rng, 96);
+    const bool long_exp = !big && rng() % 16 == 0;  // 65..1024-byte exponent, modulus <= 64 bytes
+    const size_t mod_len = big ? pick_len(rng, 1024) : pick_len(rng, long_exp ? 64 : 96);
     const size_t base_len = big ? pick_len(rng, 1024) : pick_len(rng, 96);
-    size_t exp_len = pick_len(rng, 64);
+    size_t exp_len = long_exp ? 65 + rng() % 960 : pick_len(rng, 64);
     uint64_t exp_len_hdr = exp_len;
     if (rng() % 200 == 0) exp_len_hdr = 0xffffffffULL - (rng() % 3);  // huge exponent, truncated input
 
@@ -145,6 +146,7 @@ Case gen(Rng& rng) {
         else if (std::all_of(e.begin(), e.end(), [](uint8_t x) { return x == 0; })) c |= 1u << kExpZero;
         if (ge(b.data(), b.size(), me.data(), me.size())) c |= 1u << kBaseGeMod;
         if (mod_len >= 256) c |= 1u << kBig;
+        if (exp_len_hdr > 64 && exp_len_hdr <= 1024) c |= 1u << kLongExp;
     }
     if (short_in) c |= 1u << kShort;
     return {std::move(in), mod_len, c};

@@ -159,13 +159,20 @@ Survey of the other primitives (single thread, laptop):
 | | MODEXP `ZILK_MODEXP_GMP` | BLAKE2F `ZILK_BLAKE2F_FAST` |
 |---|---|---|
 | code | GMP 6.3.0 `mpz_powm` via evmone's `expmod_execute_gmp`; moduli ≤ 32 B stay on evmone | sneves/blake2-avx2 (AVX2), BLAKE2/BLAKE2 `sse/` (SSE4.1); any round count; cpuid picks AVX2 > SSE4.1 > evmone |
-| license | **LGPL-3.0-or-later or GPL-2.0-or-later** (static link: LGPL §4 relink duty, or ship under GPL-2) | CC0-1.0 (BLAKE2 `sse/` also OpenSSL / Apache-2.0) |
-| source | gmplib.org tarball, sha256 `a3c2b802…8898`, sig key `343C2FF0…28C67298`; build needs m4 (built if absent) | vendored headers in `zilk_core/core/crypto/blake2f_simd/` |
+| license | **LGPL-3.0-or-later or GPL-2.0-or-later**; duties below | CC0-1.0 (BLAKE2 `sse/` also OpenSSL / Apache-2.0) |
+| source | vendored `third_party/gmp/gmp-6.3.0.tar.xz` (+ `.sig`), sha256 `a3c2b802…8898`, sig key `343C2FF0…28C67298`; no network at build; host m4 required | vendored headers in `zilk_core/core/crypto/blake2f_simd/` |
 | build | static, PIC, `--enable-fat`, patch `third_party/patches/gmp-6.3.0-fat-newer-x86.patch` (6.3.0 sent Arrow Lake / Zen 5 to generic code) | `target("avx2")` / `target("sse4.1")` functions |
 | startup | known answers or `z6m_node` refuses to start | EIP-152 vectors 3/4/5/7 or refuse |
 | tests | `[modexp]`, `[modexp-fuzz-long]` (1M vs evmone) | `[blake2f]`, `[blake2f-fuzz-long]` (1M + rounds 2^32−1) |
 
-Owner sign-off on the GMP license is required before this ships outside the lab.
+GMP license, for any binary that ships with `ZILK_MODEXP_GMP=ON` (owner sign-off required before it leaves the lab):
+- LGPL-3 route (static link) — ship with the binary:
+  - a notice that it uses GMP, under the LGPL-3;
+  - the LGPL-3 and GPL-3 texts;
+  - GMP's source: the tarball plus `third_party/patches/gmp-6.3.0-fat-newer-x86.patch` (dated 2026-12-11);
+  - either the object files and link script needed to relink against a modified GMP, or the full zilkworm source with its build scripts.
+- GPL route: the whole binary goes out under GPL-3. GPL-2-only is not an option, because Apache-2.0 code is linked in.
+- `-DZILK_MODEXP_GMP=OFF` builds without GMP.
 
 ## Experiments (flags or operations only)
 
