@@ -127,6 +127,12 @@ if(ZILK_HOST_EXEC AND NOT "${Z6M_HOST_MARCH}" STREQUAL "OFF")
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" AND NOT CMAKE_CROSSCOMPILING AND NOT AIRBENDER
      AND "${CMAKE_CXX_COMPILER_ID}" MATCHES "^(GNU|Clang|AppleClang)$")
     add_compile_options(${SILKWORM_HOST_MARCH_FLAG})
+    # The startup CPU check reads this; native is not checkable (no macro).
+    if("${Z6M_HOST_MARCH}" STREQUAL "v3")
+      add_compile_definitions(Z6M_HOST_MARCH_LEVEL=3)
+    elseif("${Z6M_HOST_MARCH}" STREQUAL "v4")
+      add_compile_definitions(Z6M_HOST_MARCH_LEVEL=4)
+    endif()
     message(STATUS "zilkworm: host node ${SILKWORM_HOST_MARCH_FLAG}")
   else()
     message(STATUS "zilkworm: host node ${SILKWORM_HOST_MARCH_FLAG} skipped (${CMAKE_SYSTEM_PROCESSOR}, ${CMAKE_CXX_COMPILER_ID})")
@@ -300,6 +306,7 @@ if(BUILD_TESTING)
   if(ZILK_HOST_EXEC)
     target_sources(zilkworm.tests PRIVATE
       zilk_core/node/absence_filter_test.cpp
+      zilk_core/node/host_cpu_test.cpp
       zilk_core/node/keccak_memo_batch_test.cpp
       zilk_core/node/db_trace_test.cpp
       zilk_core/node/host_db_test.cpp
@@ -529,4 +536,9 @@ install(
 if(BUILD_TESTING AND ZILK_HOST_EXEC)
   set_source_files_properties(zilk_core/node/extent_store_test.cpp PROPERTIES COMPILE_OPTIONS "-Wno-error=stringop-overread")
   set_source_files_properties(zilk_core/dev/cli/code_store_stream_test.cpp PROPERTIES COMPILE_OPTIONS "-Wno-error=stringop-overflow")
+endif()
+# The march check must run on any x86-64 CPU before the rest of the binary does: compile it
+# at the baseline even when the build asks for a higher level.
+if(ZILK_HOST_EXEC AND "${CMAKE_CXX_COMPILER_ID}" MATCHES "^(GNU|Clang|AppleClang)$")
+  set_source_files_properties(zilk_core/node/host_cpu.cpp PROPERTIES COMPILE_OPTIONS "-march=x86-64")
 endif()

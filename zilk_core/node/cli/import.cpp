@@ -11,6 +11,7 @@
 #include <string>
 
 #include <zilk_core/core/common/util.hpp>
+#include <zilk_core/node/host_cpu.hpp>
 #include <zilk_core/node/store_unwind.hpp>
 #include <zilk_core/node/checkpoint.hpp>
 #include <zilk_core/node/snapshot_import.hpp>
@@ -74,6 +75,10 @@ std::string hex32(const evmc::bytes32& h) { return silkworm::to_hex(silkworm::By
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (const char* why = host_march_error(); why != nullptr) {
+        std::fprintf(stderr, "z6m_import: %s\n", why);
+        return 1;
+    }
     std::string prefix, db_path, tmp, checkpoint_file, checkpoint_dir, extent_dir;
     uint64_t unwind_to = 0;
     size_t buf_mb = 1024;
