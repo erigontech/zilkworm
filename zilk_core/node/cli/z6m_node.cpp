@@ -2617,6 +2617,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         std::fprintf(stderr, "z6m_node: the BN254 backend (herumi/mcl) failed to initialize; refusing to start\n");
         return 1;
     }
+    std::fprintf(stderr, "z6m_node: BN254 ecMul/ecPairing on herumi/mcl (%s)\n", silkworm::bn254_mcl::fp_path());
 #endif
     auto db = HostDb::open(db_path, dbo);
     if (!db) {

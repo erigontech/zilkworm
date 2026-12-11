@@ -15,6 +15,9 @@ namespace silkworm::bn254_mcl {
 // Once per process, thread-safe; false if mcl rejects the curve or fails its known answer.
 bool init() noexcept;
 
+// The Fp code mcl picked at runtime: "jit-bmi2-adx" (Xbyak, mulx/adcx/adox) or "portable".
+const char* fp_path() noexcept;
+
 // in: a G1 point (on the curve or (0,0)) and a 32-byte scalar.
 void mul(uint8_t out[64], const uint8_t in[96]) noexcept;
 

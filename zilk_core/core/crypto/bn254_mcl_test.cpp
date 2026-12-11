@@ -286,6 +286,8 @@ void run(const char* name, Exec ours, Exec ref, Gen gen, size_t n, Stats& st) {
 
 void diff_all(size_t n) {
     REQUIRE(silkworm::bn254_mcl::init());
+    std::cout << "bn254 mcl fp path " << silkworm::bn254_mcl::fp_path() << " cpu type " << mcl::bint::getCpuType()
+              << " MCL_CPU=" << (std::getenv("MCL_CPU") ? std::getenv("MCL_CPU") : "") << "\n";
     using namespace evmone::state;
     {
         Stats st;

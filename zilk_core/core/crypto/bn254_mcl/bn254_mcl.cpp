@@ -126,6 +126,12 @@ bool init() noexcept {
     return ok;
 }
 
+const char* fp_path() noexcept {
+    ensure_init();
+    const bool fast = (mcl::bint::getCpuType() & mcl::bint::tAVX_BMI2_ADX) && mcl::fp::isEnableJIT();
+    return fast ? "jit-bmi2-adx" : "portable";
+}
+
 void mul(uint8_t out[64], const uint8_t in[96]) noexcept {
     ensure_init();
     mul_raw(out, in);
