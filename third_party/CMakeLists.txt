@@ -260,5 +260,20 @@ if(ZILK_HOST_EXEC)
   endblock()
 endif()
 
+# ---- herumi/mcl (host build, x86-64 Linux; ZILK_BN254_MCL) -----------------
+# BSD-3-Clause, submodule pinned to v4.46. The static library of mcl's own CMakeLists (mcl_st) for
+# x86-64 Linux: fp.cpp + the generated asm, Xbyak JIT at init; no GMP, no shared library, no
+# AVX-512 MSM kernel (MCL_MSM=0: unused by the precompiles). 256-bit Fp/Fr fit BN254.
+if(ZILK_BN254_MCL_ON)
+  enable_language(ASM)
+  add_library(mcl STATIC mcl/src/fp.cpp mcl/src/asm/bint-x64-amd64.S mcl/src/asm/x86-64.S)
+  target_include_directories(mcl SYSTEM PUBLIC mcl/include)
+  target_compile_definitions(mcl PUBLIC MCL_FP_BIT=256 MCL_FR_BIT=256 MCL_USE_GRUMPKIN=0 MCL_MSM=0 MCL_USE_LLVM=1)
+  target_compile_options(mcl PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-O3 -DNDEBUG -w>)
+  set_target_properties(mcl PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  find_package(Threads REQUIRED)
+  target_link_libraries(mcl PUBLIC Threads::Threads)
+endif()
+
 # EEST MFBD fixtures root. Populated by `make eest-mfbd-build` or by CI's cache + bulk-convert step.
 set(EEST_MFBD_DIR "" CACHE PATH "EEST MFBD fixtures root")

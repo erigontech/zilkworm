@@ -24,6 +24,8 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(nlohmann_json)
 
 add_subdirectory(types_zz)
+# Host-only BN254 backend (herumi/mcl); returns early unless ZILK_BN254_MCL_ON.
+add_subdirectory(crypto/bn254_mcl)
 
 set(SILKWORM_CORE_PUBLIC_LIBS
     evmc
