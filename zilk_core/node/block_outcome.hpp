@@ -368,6 +368,8 @@ struct Outcome {
     //! --log-detail race / no-capture meter: one row per transaction the serial pass ran with no capture or
     //! waited for (ReuseTable::Stats::RaceRow).
     std::vector<silkworm::ReuseTable::Stats::RaceRow> race_rows;
+    //! --spec-race-serial: one row per raced transaction (cls 2, to and sel set).
+    std::vector<silkworm::ReuseTable::Stats::RaceRow> raced_rows;
     //! --log-detail chain meter: the respec plan's predicted-conflict graph (RespecRun::ChainGraph) joined with
     //! reexec_tx. *_us by Rx class: a row's gas at its class's us/gas. in_*: rows in a component; uin_*: in a ucomp.
     struct ChainPlan {
@@ -524,6 +526,15 @@ struct Outcome {
         uint64_t ser_us{0}, wkr_us{0};
     };
     std::optional<SerialRace> srace;
+    //! The block's --pass-ahead random arm; unset otherwise.
+    std::optional<bool> pa_arm;
+    //! --pass-ahead armed on this block (ReuseTable::PassAhead): walkers, captures made, kept / over gas (not run), runs
+    //! the pass overtook, times it overtook the walker, the pass's checks held / failed, the walkers' wall time (us).
+    struct PassAhead {
+        uint32_t walks{0}, ran{0}, kept{0}, gas{0}, late{0}, behind{0}, held{0}, failed{0};
+        uint64_t busy_us{0};
+    };
+    std::optional<PassAhead> pa;
     //! Reuse of the speculative pass (ReuseTable::Stats); used = a table existed
     //! -- or, after a fallback, did: the re-run has none of its own, so it
     //! carries the first run's figures and both flags.

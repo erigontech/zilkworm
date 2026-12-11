@@ -127,6 +127,11 @@ inline bool serial_race_for(const BlockPipeline::Config& c, uint64_t number) noe
     return c.spec_race_serial_random ? serial_race_arm(number) : c.spec_race_serial;
 }
 
+//! The block's pass-ahead arm: the flag, or under --pass-ahead random a draw by the number.
+inline bool pass_ahead_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
+    return c.pass_ahead_random ? pass_ahead_arm(number) : c.pass_ahead;
+}
+
 //! The block's map3-async arm: the flag, or under --map3-async random a draw by the number.
 inline bool map3_async_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
     return c.map3_async_random ? map3_async_arm(number) : c.map3_async;
@@ -265,6 +270,7 @@ struct SpecPass {
     //! which is setting these very pipeline thread members. A join there would touch another block's
     //! thread; the settled flag leaves the members alone.
     ~SpecPass() {
+        stop_ahead();  // its own thread: joined on every way out
         if (settled_) return;
         if (respec_launcher->joinable()) {
             respec_cancel.store(true);
@@ -291,6 +297,8 @@ struct SpecPass {
     //! Stops and joins the re-speculation's threads, as execute() did wherever the block moved on without
     //! them (and as the dtor does on every way out).
     void stop_respec() {
+        stop_ahead();  // the walker reads the run's maps
+        if (reuse_table) reuse_table->on_race = nullptr;
         respec_cancel.store(true);
         if (respec_launcher->joinable()) respec_launcher->join();
     }
@@ -327,6 +335,16 @@ struct SpecPass {
     //! about to start, with every first capture in. Returns the run, or null when there is none (the mode it
     //! stood the plan down with is on the line).
     silkworm::RespecRun* respec_plan();
+
+    //! --pass-ahead: the walker over the txs after a raced one (respec.hpp walk_ahead), one at a time.
+    void launch_ahead(silkworm::RespecRun& run, size_t from) noexcept;
+    void stop_ahead() noexcept {
+        ahead_cancel.store(true, std::memory_order_relaxed);
+        if (ahead_thread.joinable()) ahead_thread.join();
+    }
+    std::thread ahead_thread;
+    std::atomic<bool> ahead_cancel{false};
+    std::atomic<bool> ahead_busy{false};
 
     // The pipeline's pieces the pass runs on. They are the pipeline's own members, bound for one block: the
     // pipeline outlives it, and the two launcher threads are the pipeline's (joined here, and by the

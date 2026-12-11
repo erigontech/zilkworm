@@ -806,6 +806,12 @@ void usage() {
         "                         the transaction itself at once; the first to finish\n"
         "                         wins and the other's run is dropped (default on).\n"
         "                         random: each block draws on/off; VALID has srace 0/1\n"
+        "  --pass-ahead <on|off|random>\n"
+        "                         with --spec-race-serial and the re-speculation: while\n"
+        "                         the pass races a transaction, one thread runs the ones\n"
+        "                         after it on the version map; the pass checks what it\n"
+        "                         made first (default off). random: per block, VALID pa\n"
+        "                         0/1; pa_* counters when armed\n"
         "  --note-after-reply <on|off|random>\n"
         "                         run a VALID block's post-execute bookkeeping -- the\n"
         "                         cgroup probe, the note counters, the pool's settled\n"
@@ -1188,6 +1194,7 @@ int main(int argc, char** argv) {
     bool fed_defer_random = false;  // --fed-defer random
     std::optional<Knob> fixed_off_path;  // --fixed-off-path
     std::optional<Knob> spec_race_serial;  // --spec-race-serial
+    std::optional<Knob> pass_ahead;        // --pass-ahead
     std::optional<Knob> note_after_reply;  // --note-after-reply: the note work runs after the reply
     bool respec_job_gas_used = false;    // --respec-job-gas used
     bool respec_job_gas_given = false;
@@ -1769,6 +1776,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             fixed_off_path = parse_knob(next("--fixed-off-path"), true);
             if (!fixed_off_path) { std::fprintf(stderr, "--fixed-off-path: on, off or random\n"); return 2; }
         }
+        else if (a == "--pass-ahead") {
+            pass_ahead = parse_knob(next("--pass-ahead"), true);
+            if (!pass_ahead) { std::fprintf(stderr, "--pass-ahead: on, off or random\n"); return 2; }
+        }
         else if (a == "--spec-race-serial") {
             spec_race_serial = parse_knob(next("--spec-race-serial"), true);
             if (!spec_race_serial) { std::fprintf(stderr, "--spec-race-serial: on, off or random\n"); return 2; }
@@ -2085,6 +2096,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     if (spec_race_serial && *spec_race_serial != Knob::Off && (!spec_race || spec_race_reexec_max_gas == 0)) {
         warn("--spec-race-serial has no effect without --spec-race on and --spec-race-reexec-max-gas > 0");
+    }
+    if (pass_ahead && *pass_ahead != Knob::Off && spec_race_serial && *spec_race_serial == Knob::Off) {
+        warn("--pass-ahead has no effect without --spec-race-serial");
     }
     if ((exec_start_cap_ms != 0) + exec_start_cap_us_given + !exec_start_cap_us_choices.empty() > 1) {
         std::fprintf(stderr, "--exec-start-cap-ms, --exec-start-cap-us and --exec-start-cap-us-choices all set the cap: "
@@ -2429,6 +2443,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.fixed_off_path_random = fixed_off_path == Knob::Random;
     pc.spec_race_serial = knob_or(spec_race_serial, node_defaults::kSpecRaceSerial) == Knob::On;
     pc.spec_race_serial_random = spec_race_serial == Knob::Random;
+    pc.pass_ahead = pass_ahead == Knob::On;  // default off
+    pc.pass_ahead_random = pass_ahead == Knob::Random;
     pc.respec_job_gas_used = respec_job_gas_used;
     pc.respec_job_gas_random = respec_job_gas_random;
     pc.shared_node_cache_bytes = node_cache_mb << 20;
@@ -2587,6 +2603,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("spec_race", pc.spec_race);
         pr("spec_race_reexec_max_gas", pc.spec_race_reexec_max_gas);
         pr("spec_race_serial", pc.spec_race_serial + 2 * pc.spec_race_serial_random);
+        pr("pass_ahead", pc.pass_ahead + 2 * pc.pass_ahead_random);
         pr("spec_scout", u(pc.spec_scout));
         pr("spec_scout_miss_budget", pc.spec_scout_miss_budget);
         pr("warm_reads", pc.warm_reads_late + 2 * pc.warm_reads_random);

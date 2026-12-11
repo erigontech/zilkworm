@@ -157,6 +157,43 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
     }
 }
 
+//! --pass-ahead: from the engine thread, before it races tx from - 1. One walker at a time: a live one is ahead
+//! already. The walker reads this block's snapshot, as a respec worker does.
+void SpecPass::launch_ahead(silkworm::RespecRun& run, size_t from) noexcept {
+    if (ahead_busy.load(std::memory_order_acquire)) return;
+    try {
+        if (ahead_thread.joinable()) ahead_thread.join();  // stopped already
+        ahead_busy.store(true, std::memory_order_release);
+        ahead_thread = std::thread([this, &run, from] {
+            leave_engine_cpu(cfg.engine_cpu);
+            const dbtrace::RoleScope role{dbtrace::kRoleRespecWorker};
+            const auto t0 = clock::now();
+            try {
+                const silkworm::VersionMap* map = nullptr;
+                while ((map = run.ahead_map()) == nullptr && !ahead_cancel.load(std::memory_order_relaxed)) {
+                    std::this_thread::yield();  // --map3-async: its fill is a respec pool job
+                }
+                auto rt = overlay ? db.begin_read_overlay() : db.begin_read();
+                if (map != nullptr && rt) {
+                    DbHostBackend be{db, *rt};
+                    be.set_flat_cache(flat_reader);
+                    be.set_memo_putter(read_memo);
+                    silkworm::RespecWorker worker{block, *cfg.chain, be, *map, anc_set->hashes};
+                    reuse_table->ahead.walks.fetch_add(1, std::memory_order_relaxed);
+                    run.walk_ahead(worker, static_cast<uint32_t>(from), ahead_cancel);
+                }
+            } catch (...) {
+            }
+            reuse_table->ahead.busy_us.fetch_add(
+                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - t0).count()),
+                std::memory_order_relaxed);
+            ahead_busy.store(false, std::memory_order_release);
+        });
+    } catch (...) {
+        ahead_busy.store(false, std::memory_order_release);
+    }
+}
+
 void SpecPass::worker(unsigned t) {
     const dbtrace::RoleScope role{dbtrace::kRoleSpecWorker};
     // One path warmed, on the calling thread's own snapshot: what every worker and helper does with a path.
@@ -784,6 +821,7 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
         reuse_table->race_run_cap_us = cfg.spec_race_run_cap_us;
         reuse_table->serial_race = spec_race && cfg.spec_race_reexec_max_gas != 0 && serial_race_for(cfg, block.header.number);
         if (cfg.spec_race_serial_random) out.srace_arm = reuse_table->serial_race;
+        if (cfg.pass_ahead_random) out.pa_arm = pass_ahead_for(cfg, block.header.number);
         reuse_table->per_field = cfg.reuse_per_field;
     }
     // Shared warming has a worker wait for the others to finish publishing, so every worker must be able to
@@ -894,6 +932,14 @@ silkworm::RespecRun* SpecPass::respec_plan() {
             run.plan();
             out.us.respec.mode = 1;
             (void)launch_respec(run);
+            if (reuse_table->serial_race && pass_ahead_for(cfg, block.header.number)) {
+                reuse_table->enable_ahead();
+                const uint32_t hold_us = cfg.test_hooks != nullptr ? cfg.test_hooks->pass_ahead_hold_us : 0;
+                reuse_table->on_race = [this, &run, hold_us](size_t i) {
+                    launch_ahead(run, i + 1);
+                    if (hold_us != 0) std::this_thread::sleep_for(std::chrono::microseconds{hold_us});
+                };
+            }
             return &run;
         } else {
             out.us.respec.mode = 2;

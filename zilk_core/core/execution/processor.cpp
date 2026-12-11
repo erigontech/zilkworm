@@ -536,14 +536,18 @@ bool ExecutionProcessor::race_serial(const Transaction& txn, Receipt& receipt, s
         return static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
     };
+    const uint64_t gas0 = cumulative_gas_used_;
     if (reuse_->round_three()) capture_ = &real.emplace();
     if (execute_transaction_watched(txn, receipt, reuse_->mark(tx_index), ReuseTable::kMarkPublished)) {
-        reuse_->serial_won(tx_index, us());
+        const uint64_t spent = us();
+        const bool cancelled = reuse_->serial_won(tx_index, spent);
+        reuse_->note_raced(tx_index, 0, cancelled ? 0 : 1, cumulative_gas_used_ - gas0, spent);
         return true;
     }
     capture_ = nullptr;
     real.reset();
     spec = reuse_->worker_won(tx_index, us(), txn.gas_limit);
+    reuse_->note_raced(tx_index, 1, 2, spec != nullptr ? spec->gas_used : 0, us());
     return false;
 }
 
@@ -602,6 +606,14 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         } catch (...) {
         }
     }
+    // --spec-race-serial meter: each lap's start, for the raced rows' after-lap (one per tx at most).
+    const bool raced_rows_on = reuse_ != nullptr && reuse_->serial_race && reuse_->meas;
+    if (raced_rows_on && reuse_->stats.lap_start_ns.capacity() < block_.transactions.size()) {
+        try {
+            reuse_->stats.lap_start_ns.reserve(block_.transactions.size());
+        } catch (...) {
+        }
+    }
     std::optional<SerTrace> trace;
     if (reuse_ != nullptr && ser_trace_file() != nullptr) {
         trace.emplace(ser_trace_file(), block_);
@@ -616,6 +628,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
     for (const auto& txn : block_.transactions) {
 #ifdef HOST_EXEC
         if (reuse_ != nullptr && reuse_->cover.on()) reuse_->cover.cur = static_cast<uint32_t>(tx_index) + 1;  // Z6M_RACE_COVER
+        if (raced_rows_on) reuse_->stats.lap_start_ns.push_back(SerTrace::now());
 #endif
         if (rev >= EVMC_AMSTERDAM) {
             // EIP-8037 "Transaction validation" rule 2: per-dimension worst-case
@@ -650,9 +663,22 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         // safety cap is all that bounds it), and one queued above the gas limit is waited for too: the
         // pass's own execution of either would redo what the worker is about to do.
         // --spec-race-serial: a capture being made is raced instead (race_serial).
+        // --pass-ahead: a capture the walker made during a race goes first; it holds or the usual path follows.
+        bool pa_done = false, pa_failed = false;
+        if (TxCapture* ahead = reuse_ != nullptr && reuse_->ahead_on() ? reuse_->take_ahead(tx_index) : nullptr) {
+            pa_done = use_capture(*ahead, txn, *receipt_it, tx_index, lap, nullptr, SerialStats::kIds, "pass-ahead");
+            pa_failed = !pa_done;
+            ++(pa_done ? reuse_->ahead.held : reuse_->ahead.failed);
+            if (pa_failed) reuse_->note_ahead(tx_index, ReuseTable::kPaFailed);
+            if (trace && pa_done) {
+                trace->row.path = "pa";
+                trace->row.held = ahead;
+            }
+        }
         bool race_it = false;
         const bool may_race = reuse_ != nullptr && reuse_->serial_race && txn.authorizations.empty();
-        TxCapture* spec = reuse_ == nullptr ? nullptr
+        // a failed ahead capture: the pass executes the tx itself and feeds the map what it did (below)
+        TxCapture* spec = reuse_ == nullptr || pa_done || pa_failed ? nullptr
                           : reuse_->race
                               ? reuse_->capture_for_serial(tx_index, std::chrono::microseconds(reuse_->race_limit_us),
                                                            txn.gas_limit, may_race ? &race_it : nullptr)
@@ -667,6 +693,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         bool raced = false;
         if (race_it) {
             const int64_t race_t0 = trace ? SerTrace::now() : 0;
+            if (reuse_->on_race) reuse_->on_race(tx_index);
             raced = race_serial(txn, *receipt_it, tx_index, raced_real, spec);
             lap.mark(raced ? SerialStats::kNocap : SerialStats::kWait);
             if (trace) {
@@ -691,7 +718,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
             trace->row.s2_after = reuse_->state2(tx_index);
             trace->row.has2 = spec2 != nullptr;
         }
-        bool done = raced;
+        bool done = raced || pa_done;
         const TxCapture* failed = nullptr;  // --ser-trace: the latest-made capture that failed
         uint8_t failed_round = 0;
         if (spec != nullptr) {
@@ -832,7 +859,9 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
             }
             time_evm_ = rx || nc_evm;
             evm_ns_ = 0;
-            if (reuse_ != nullptr && (reuse_->round_three() || (spec != nullptr && reuse_->wants_fed(tx_index)))) {
+            // --pass-ahead: the walker may have put a capture of this tx in the map that the pass did not hold to
+            if (reuse_ != nullptr && (reuse_->round_three() || reuse_->ahead_on() ||
+                                      (spec != nullptr && reuse_->wants_fed(tx_index)))) {
                 // The transactions that read from this one are waiting for what it does (they run on its result, not on what its
                 // first capture said it would do): record it, and tell the version map. With the third round on, every
                 // transaction the pass executes itself is told to the twice-updated map as well -- the third captures are
@@ -880,7 +909,8 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                                                 : 0;
                     reuse_->stats.rx_tx.push_back({static_cast<uint32_t>(tx_index), c,
                                                      cumulative_gas_used_ - rx_gas0,
-                                                     static_cast<uint32_t>(std::min<uint64_t>(arr_us, UINT32_MAX)), nq});
+                                                     static_cast<uint32_t>(std::min<uint64_t>(arr_us, UINT32_MAX)), nq,
+                                                     reuse_->ahead_verdict(tx_index)});
                 }
             }
             lap.mark(spec != nullptr ? SerialStats::kReexec : SerialStats::kNocap);
@@ -930,6 +960,17 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
     }
 #ifdef HOST_EXEC
     lap.finish(SerialStats::kLoop);
+    // --spec-race-serial meter: each raced row's after-lap, the loop's time after its lap: from the next lap's
+    // start (the row's own lap is not after it) to the loop's end.
+    if (raced_rows_on) {
+        const int64_t end_ns = SerTrace::now();
+        auto& lap_starts = reuse_->stats.lap_start_ns;
+        for (auto& r : reuse_->stats.raced_rows) {
+            const int64_t t = r.i + 1 < lap_starts.size() ? lap_starts[r.i + 1] : end_ns;
+            r.after = static_cast<uint32_t>(std::min<int64_t>((end_ns - t) / 1000, UINT32_MAX));
+        }
+        lap_starts.clear();
+    }
     trace_ = nullptr;
 #endif
 

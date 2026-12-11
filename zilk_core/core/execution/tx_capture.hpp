@@ -511,6 +511,7 @@ class ReuseTable {
             uint64_t gas{0};        //!< gas it used
             uint32_t arr_us{0};     //!< the loop's arrival, us after the barrier release
             uint32_t nq{0};         //!< kRxNotQueued only: 1 never / 2 skipped / 3 late; else 0
+            uint8_t pa{0};          //!< --pass-ahead armed: the walker's verdict (ReuseTable::kPa*), 0 not reached
         };
         std::vector<RxTx> rx_tx;
         //! --log-detail race / no-capture meter (B2), one row per transaction: i index, cls 0 a run with no
@@ -529,8 +530,15 @@ class ReuseTable {
             uint32_t reads_at{0};
             uint8_t pool{0}, waited{0};
             uint32_t us{0};
+            uint8_t to{0};     //!< --spec-race-serial: 0 the pass's run was used, 1 the worker's capture
+            uint8_t sel{0};    //!< 0 cancelled, 1 tie (the pass's run ended first), 2 published
+            uint32_t after{0};  //!< --spec-race-serial: the loop's time after this row's lap, us
         };
         std::vector<RaceRow> race_rows;
+        //! --spec-race-serial: one row per raced transaction (cls 2), in tx order.
+        std::vector<RaceRow> raced_rows;
+        //! --spec-race-serial meter: the steady ns each transaction loop lap began at. Only when meas.
+        std::vector<int64_t> lap_start_ns;
         std::string first_mismatch;
         //! Which observation failed, by "A:<addr>:<field>" or "S:<addr>" (diagnostics).
         std::map<std::string, uint32_t> conflict_keys;
@@ -1110,6 +1118,62 @@ class ReuseTable {
         ++stats.r3_late;  // still being made: the serial pass goes on without it
         return nullptr;
     }
+    // ---- --pass-ahead: while the pass races tx i, one walker runs i+1.. in order on the version map -----------------
+    //! Allocates the ahead captures. Before the walker starts; once per block.
+    void enable_ahead() {
+        capsA_ = std::vector<TxCapture>(caps_.size());
+        rA_ = std::vector<std::atomic<uint8_t>>(caps_.size());
+        vA_ = std::vector<std::atomic<uint8_t>>(caps_.size());
+    }
+    //! --log-detail: what the walker did with a tx (the re-exec rows' `pa`).
+    enum : uint8_t { kPaKept = 1, kPaGas = 2, kPaRan = 3, kPaFailed = 4, kPaRefused = 5, kPaLate = 6 };
+    void note_ahead(size_t i, uint8_t v) noexcept {
+        if (i < vA_.size()) vA_[i].store(v, std::memory_order_relaxed);
+    }
+    uint8_t ahead_verdict(size_t i) const noexcept {
+        return i < vA_.size() ? vA_[i].load(std::memory_order_relaxed) : uint8_t{0};
+    }
+    bool ahead_on() const noexcept { return !rA_.empty(); }
+    //! Walker side: takes transaction i. False: the pass is at or past it.
+    bool claim_ahead(size_t i) noexcept {
+        uint8_t s = kANone;
+        return i < rA_.size() && rA_[i].compare_exchange_strong(s, kARunning, std::memory_order_acq_rel);
+    }
+    //! Walker side: the pass has taken i (not just an earlier walker that published it).
+    bool ahead_passed(size_t i) const noexcept {
+        return i < rA_.size() && rA_[i].load(std::memory_order_acquire) == kAPassed;
+    }
+    TxCapture& slot_ahead(size_t i) noexcept { return capsA_[i]; }
+    //! Walker side, after claim_ahead: `made` publishes slot_ahead(i), else gives i back. False: the pass got there first.
+    bool publish_ahead(size_t i, bool made) noexcept {
+        uint8_t s = kARunning;
+        return rA_[i].compare_exchange_strong(s, made ? kAPublished : kANone, std::memory_order_acq_rel);
+    }
+    //! Serial side, every lap: the pass is at i (the walker leaves it); i's ahead capture if one was published.
+    TxCapture* take_ahead(size_t i) noexcept {
+        if (i >= rA_.size()) return nullptr;
+        return rA_[i].exchange(kAPassed, std::memory_order_acq_rel) == kAPublished ? &capsA_[i] : nullptr;
+    }
+    //! The best capture of i another thread may read: third, second, first (published ones only).
+    const TxCapture* best_capture(size_t i) const noexcept {
+        if (state3(i) == kR3Published) return &caps3_[i];
+        if (state2(i) == kR2Published) return &caps2_[i];
+        return i < caps_.size() && ready_[i].load(std::memory_order_acquire) == kPublished ? &caps_[i] : nullptr;
+    }
+    //! Serial side, before racing tx i: starts the walker at i + 1 (set by the pipeline when the block's arm is on).
+    std::function<void(size_t)> on_race;
+    struct PassAhead {
+        std::atomic<uint32_t> walks{0};  //!< walkers started
+        std::atomic<uint32_t> ran{0};    //!< ahead captures made
+        std::atomic<uint32_t> kept{0};   //!< best capture held on the map: not run
+        std::atomic<uint32_t> gas{0};    //!< over the job gas: not run
+        std::atomic<uint32_t> late{0};   //!< runs the pass overtook
+        std::atomic<uint32_t> behind{0}; //!< times the pass overtook the walker (it skips ahead)
+        std::atomic<uint64_t> busy_us{0};
+        uint32_t held{0}, failed{0};     //!< serial side: the pass's check of an ahead capture
+    };
+    PassAhead ahead;
+
     //! Set by the re-speculation of a third round: the serial pass applied the third capture of transaction i, so the
     //! twice-updated map takes it for what the transaction leaves (its second capture's versions, which the map held,
     //! say what a run that failed its check would have left).
@@ -1217,6 +1281,17 @@ class ReuseTable {
         }
     }
 
+    //! Serial side, --spec-race-serial: one row for a raced transaction. to 0: the pass's run was used (sel 0 the
+    //! worker was cancelled, 1 a tie); to 1: the worker's capture won (sel 2). gas: what the used run spent.
+    void note_raced(size_t i, uint8_t to, uint8_t sel, uint64_t gas, uint32_t us) noexcept {
+        if (!meas) return;
+        try {
+            stats.raced_rows.push_back(Stats::RaceRow{static_cast<uint32_t>(i), 2, gas, 0, 0, run_start_us(i),
+                                                     reads_done(i), 0, 0, us, to, sel});
+        } catch (...) {
+        }
+    }
+
     //! Serial side: the pass waited for transaction i's capture and got it (a late publish,
     //! worker_won's included). The re-exec class L.
     bool awaited(size_t i) const noexcept { return i < awaited_.size() && awaited_[i] != 0; }
@@ -1254,6 +1329,10 @@ class ReuseTable {
     std::vector<std::atomic<uint8_t>> r2_;   //!< ... their states
     std::vector<TxCapture> caps3_;           //!< round three; empty unless enable_round_three() was called
     std::vector<std::atomic<uint8_t>> r3_;   //!< ... their states
+    static constexpr uint8_t kANone = 0, kARunning = 1, kAPublished = 2, kAPassed = 3;
+    std::vector<TxCapture> capsA_;           //!< --pass-ahead; empty unless enable_ahead() was called
+    std::vector<std::atomic<uint8_t>> rA_;   //!< ... their states
+    std::vector<std::atomic<uint8_t>> vA_;   //!< ... the walker's verdicts (kPa*)
     std::atomic<size_t> serial_at_{0};
     Mode mode_;
 };
