@@ -31,9 +31,10 @@ struct ServerConfig {
     size_t workers{4};
     size_t max_body{64ull << 20};  //!< a witness response is large
     uint32_t io_timeout_s{30};
-    //! --engine-pin-first-byte: pin the worker to this CPU at the request's first body byte, so the
-    //! pin's get/setaffinity hides under the body's receive, and give the mask back once the reply is
-    //! written. The mode is the flag's (random: the line carries the arm). pin_engine_cpu < 0: no pin.
+    //! --engine-pin-first-byte: pin the worker to this CPU at the body's head bytes that name an
+    //! engine_newPayload request, so the pin's setaffinity hides under the body's receive, and give
+    //! the mask back once the reply is written. The mode is the flag's (random: the line carries the
+    //! arm). pin_engine_cpu < 0: no pin.
     Knob pin_first_byte{Knob::Off};
     int pin_engine_cpu{-1};
     //! Present => every request must carry a valid bearer token. Absent => open,
@@ -105,7 +106,7 @@ class HttpServer {
 
     std::atomic<uint64_t> requests_{0};
     std::atomic<uint64_t> auth_failures_{0};
-    std::atomic<uint64_t> pin_draws_{0};  //!< --engine-pin-first-byte random: one draw per authenticated POST
+    std::atomic<uint64_t> pin_draws_{0};  //!< --engine-pin-first-byte random: one draw per newPayload request
 };
 
 }  // namespace zilkworm::host

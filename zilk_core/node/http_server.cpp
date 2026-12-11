@@ -21,6 +21,7 @@
 
 #include <zilk_core/node/cl_stamps.hpp>
 #include <zilk_core/node/prewake.hpp>
+#include <zilk_core/node/thread_pool.hpp>  // cpus::startup
 #include <zilk_core/node/jwt.hpp>
 
 namespace zilkworm::host {
@@ -174,6 +175,9 @@ HttpServer::HttpServer(ServerConfig cfg, BodyHandler handler)
 HttpServer::~HttpServer() { stop(); }
 
 Result<void> HttpServer::start() {
+    // --engine-pin-first-byte's restore target, read here before any of our threads has pinned itself
+    // (cpus::startup takes its snapshot at the first caller; a later call may be a pinned thread).
+    (void)cpus::startup();
     listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd_ < 0) return std::unexpected(Error::kUpstream);
     int one = 1;
@@ -271,18 +275,47 @@ void HttpServer::serve(int fd) {
 #ifdef __linux__
     // --engine-pin-first-byte: the pin a request took, given back once its reply is out. It lives across
     // the connection's requests: a restore that fails keeps `on`, is retried at the next request and in
-    // the destructor, and `before` (the startup mask) is never overwritten while the thread is pinned.
+    // the destructor. The target is the process's startup mask, never one read at pin time: a restore
+    // that failed at the last teardown would make that read mask the pinned one, for good.
     struct FirstBytePin {
         bool on{false};
-        cpu_set_t before;
         void give_back() noexcept {
-            if (on && sched_setaffinity(0, sizeof(before), &before) == 0) on = false;
+            if (!on) return;
+            const cpu_set_t& startup = cpus::startup();
+            if (CPU_COUNT(&startup) > 0 && sched_setaffinity(0, sizeof(startup), &startup) == 0) on = false;
         }
         ~FirstBytePin() { give_back(); }
     } first_byte_pin;
+    const bool pin_knob_on = cfg_.pin_first_byte != Knob::Off;
+    bool pin_decided{false};  // the request's arm and pin: once, at the head bytes that name a newPayload
+    const auto pin_request = [&] {
+        if (!pin_knob_on || pin_decided) return;
+        pin_decided = true;
+        const bool arm = cfg_.pin_first_byte == Knob::On ||
+                         pin_first_byte_arm(pin_draws_.fetch_add(1, std::memory_order_relaxed));
+        if (cfg_.pin_first_byte == Knob::Random) stamps.pin_draw = arm ? 1 : 0;
+        if (!arm || cfg_.pin_engine_cpu < 0) return;
+        if (first_byte_pin.on) {
+            stamps.pin_on = 1;  // a restore that failed left the thread pinned: it is in place
+            return;
+        }
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(static_cast<size_t>(cfg_.pin_engine_cpu), &set);
+        const auto t_pin = ClStamps::clock::now();
+        first_byte_pin.on = sched_setaffinity(0, sizeof(set), &set) == 0;
+        if (first_byte_pin.on) {
+            stamps.pin_on = 1;
+            stamps.pin_us = cl_us_between(t_pin, ClStamps::clock::now());
+        }
+    };
+#else
+    constexpr bool pin_knob_on = false;
+    const auto pin_request = [] {};
 #endif
     while (!stopping_.load()) {
 #ifdef __linux__
+        pin_decided = false;
         first_byte_pin.give_back();  // a restore that failed after the last reply
 #endif
         // ---- headers ----
@@ -384,34 +417,11 @@ void HttpServer::serve(int fd) {
         }
         stamps.jwt_done = ClStamps::clock::now();
 
-        // --engine-pin-first-byte: the worker pins here, under the body's receive, so the pin's
-        // get/setaffinity is not serialized before the reply; the mask comes back after it. Every
-        // authenticated POST takes a draw (getBlobs/getPayload too -- the method is unknown at the
-        // first byte, and their handlers then run on the engine's CPU as well); a newPayload's
-        // VALID line carries the draw of its own POST, the handler reading this thread's stamps.
-#ifdef __linux__
-        if (cfg_.pin_first_byte != Knob::Off) {
-            const bool arm = cfg_.pin_first_byte == Knob::On ||
-                             pin_first_byte_arm(pin_draws_.fetch_add(1, std::memory_order_relaxed));
-            if (cfg_.pin_first_byte == Knob::Random) stamps.pin_draw = arm ? 1 : 0;
-            if (arm && cfg_.pin_engine_cpu >= 0) {
-                if (first_byte_pin.on) {
-                    stamps.pin_on = 1;  // a restore that failed left the thread pinned: it is in place
-                } else if (sched_getaffinity(0, sizeof(first_byte_pin.before), &first_byte_pin.before) == 0) {
-                    const auto t_pin = ClStamps::clock::now();
-                    cpu_set_t set;
-                    CPU_ZERO(&set);
-                    CPU_SET(static_cast<size_t>(cfg_.pin_engine_cpu), &set);
-                    first_byte_pin.on = sched_setaffinity(0, sizeof(set), &set) == 0;
-                    if (first_byte_pin.on) {
-                        stamps.pin_on = 1;
-                        stamps.pin_us = cl_us_between(t_pin, ClStamps::clock::now());
-                    }
-                }
-            }
-        }
-#endif
-
+        // --engine-pin-first-byte: the pin is taken in maybe_method, at the body's head bytes that name
+        // a newPayload, so its setaffinity hides under the body's receive. Only such a request pins:
+        // a getBlobs pool hit hex-encodes megabytes in its handler, beside a running newPayload.
+        // Past the head the method is known only after the parse, where the pin hides nothing; such
+        // a request runs as without the flag (execute() takes its own pin).
         const size_t want = static_cast<size_t>(*h.content_length);
         buf.reserve(want);
         // --prewake: the first body bytes that name a newPayload, before the body is
@@ -422,28 +432,29 @@ void HttpServer::serve(int fd) {
         // before the method do not prewake.
         constexpr std::string_view kWakeMethod{"engine_newPayloadV"};
         const bool prewake_on = static_cast<bool>(cfg_.on_new_payload_start);
-        bool woke = false;
+        const bool scan_head = prewake_on || pin_knob_on;
+        bool method_seen = false;
         size_t wake_scanned = 0;  // the head's bytes searched so far
         if (prewake_on) prewake_stamp = {};
-        const auto maybe_wake = [&] {
-            if (!prewake_on || woke || wake_scanned >= kPrewakeMethodBytes) return;
+        const auto maybe_method = [&] {
+            if (!scan_head || method_seen || wake_scanned >= kPrewakeMethodBytes) return;
             const std::string_view head{buf.data(), std::min(buf.size(), kPrewakeMethodBytes)};
             if (wake_scanned >= head.size()) return;
             const size_t from = wake_scanned > kWakeMethod.size() ? wake_scanned - kWakeMethod.size() : 0;
             const size_t at = head.find(kWakeMethod, from);
             wake_scanned = head.size();
-            if (at != std::string_view::npos) {
-                woke = true;
-                cfg_.on_new_payload_start();
-            }
+            if (at == std::string_view::npos) return;
+            method_seen = true;
+            if (prewake_on) cfg_.on_new_payload_start();
+            pin_request();  // after the wake: the pin's syscall must not delay it
         };
-        maybe_wake();
+        maybe_method();
         while (buf.size() < want) {
             char chunk[65536];
             const ssize_t n = ::recv(fd, chunk, sizeof chunk, 0);
             if (n <= 0) return;
             buf.append(chunk, static_cast<size_t>(n));
-            maybe_wake();
+            maybe_method();
         }
         stamps.body_done = ClStamps::clock::now();
         const size_t extra = buf.size() - want;  // a pipelined next request: normally none
