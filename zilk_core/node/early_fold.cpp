@@ -171,7 +171,7 @@ void EarlyFoldSet::close(bool abandon) noexcept {
         abandoned_ = abandoned_ || abandon;
     }
     cv_.notify_all();
-    hold_cv_.notify_all();  // a held fold goes on: the block is over
+    if (abandon) hold_cv_.notify_all();  // a held fold goes on only when the set is abandoned (end() drains it)
 }
 
 //! Tests: the hold ends; every begun fold runs on (one call covers the block's folds).
@@ -184,6 +184,7 @@ void EarlyFoldSet::release_hold() noexcept {
 }
 
 void EarlyFoldSet::drain() noexcept {
+    release_hold();  // a held fold runs on: the block is over
     std::unique_lock lk{mu_};
     done_cv_.wait(lk, [&] { return running_ == 0 && sessions_ == 0; });
 }
@@ -214,7 +215,7 @@ void EarlyFoldSet::work() noexcept {
         bool ok = false;
         if (hold_for_test_) {
             std::unique_lock lk{mu_};
-            hold_cv_.wait(lk, [&] { return released_ || closed_ || abandoned_; });  // the check takes it first
+            hold_cv_.wait(lk, [&] { return released_ || abandoned_; });  // the check takes it first
         }
         try {
             if (t->split && split(*t)) {
