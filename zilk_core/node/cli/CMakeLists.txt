@@ -29,6 +29,9 @@ target_link_libraries(
   z6m_node PRIVATE ${ZILK_REPLAY_LIBS} nlohmann_json::nlohmann_json
 )
 add_dependencies(z6m_node z6m_version)  # version_gen.h
+if(ZILK_MODEXP_X86_ON)
+  target_link_libraries(z6m_node PRIVATE zilk_modexp_native)
+endif()
 if(ZILK_MODEXP_GMP_ON)
   target_link_libraries(z6m_node PRIVATE zilk_modexp_gmp)
 endif()

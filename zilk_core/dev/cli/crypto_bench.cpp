@@ -390,30 +390,25 @@ struct ExpmodBackend { const char* name; ExpmodFn fn; };
 
 namespace x86k = evmone::crypto::x86;
 
-// evmone's MODEXP with one kernel for every modulus size.
+// evmone's MODEXP with one kernel for every modulus size and core type.
 template <x86k::Kernel K>
 evmone::state::ExecutionResult expmod_kernel(const uint8_t* in, size_t n, uint8_t* out, size_t on) noexcept {
-    x86k::set_kernel(K);
-    x86k::set_policy({1, 1});
-    return evmone::state::expmod_execute_evmone(in, n, out, on);
-}
-
-// The node's MODEXP as built (default kernel policy, GMP routing if built in).
-evmone::state::ExecutionResult expmod_node(const uint8_t* in, size_t n, uint8_t* out, size_t on) noexcept {
-    x86k::set_kernel(x86k::Kernel::ifma);
-    x86k::set_policy({});
-    return evmone::state::expmod_execute(in, n, out, on);
+    static constexpr x86k::Override o{K, {1, 1, false}};
+    x86k::set_thread_override(&o);
+    const auto r = evmone::state::expmod_execute_evmone(in, n, out, on);
+    x86k::set_thread_override(nullptr);
+    return r;
 }
 
 std::vector<ExpmodBackend> expmod_backends() {
     std::vector<ExpmodBackend> b{{"intx", expmod_kernel<x86k::Kernel::portable>}};
-    const auto best = x86k::set_kernel(x86k::Kernel::ifma);
+    const auto best = x86k::kernel();
     if (best >= x86k::Kernel::adx) b.push_back({"adx", expmod_kernel<x86k::Kernel::adx>});
     if (best >= x86k::Kernel::ifma) b.push_back({"ifma", expmod_kernel<x86k::Kernel::ifma>});
 #ifdef EVMONE_PRECOMPILES_GMP
     b.push_back({"gmp", evmone::state::expmod_execute_gmp});
 #endif
-    b.push_back({"node", expmod_node});
+    b.push_back({"node", evmone::state::expmod_execute});  // As built: default policy, GMP routing if on.
     return b;
 }
 
