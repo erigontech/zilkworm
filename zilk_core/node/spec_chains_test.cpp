@@ -4087,7 +4087,7 @@ TEST_CASE("BlockPipeline: --nocap-ahead: a transaction the pass runs with no cap
         CHECK(*outs[2].nocap_ahead_arm);
         CHECK(outs[2].us.nocap_ahead_txs == 1);
         CHECK(outs[2].us.nocap_ahead_early == 1);  // a worker held it at the pass's start
-        CHECK(outs[2].us.nocap_ahead_jobs == 1 + FanRig::kRounds);  // the root and each CALL; no STATICCALL
+        CHECK(outs[2].us.nocap_ahead_jobs == 1u + FanRig::kRounds);  // the root and each CALL; no STATICCALL
         CHECK(outs[2].us.nocap_ahead_drop == 0);
         CHECK(outs[2].us.nocap_ahead_reads > 0);
         CHECK(outs[2].reuse_applied == outs[1].reuse_applied);
@@ -4123,7 +4123,7 @@ TEST_CASE("BlockPipeline: --nocap-ahead random: the arm is the block number's dr
         CHECK(*outs[1].nocap_ahead_arm == nocap_ahead_arm(f.rigs.number));
         ++(*outs[1].nocap_ahead_arm ? on : off);
         if (!*outs[1].nocap_ahead_arm) CHECK(outs[1].us.nocap_ahead_txs == 0);
-        CHECK(outs[1].us.nocap_ahead_jobs <= 1 + FanRig::kRounds);
+        CHECK(outs[1].us.nocap_ahead_jobs <= 1u + FanRig::kRounds);
     }
     CHECK(on > 0);
     CHECK(off > 0);
