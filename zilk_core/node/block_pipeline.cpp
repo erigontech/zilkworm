@@ -2255,7 +2255,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                     state, *reuse_table, block.transactions.size(), &sink_,
                     eth != nullptr && eth->early_fold_first_write, eth != nullptr ? eth->early_fold_delay_us : 0u,
                     cfg_.engine_cpu, eth != nullptr && eth->early_fold_wrong_root, parts, &backend,
-                    eth != nullptr && eth->early_fold_unclean_for_test});
+                    eth != nullptr && eth->early_fold_unclean_for_test, eth != nullptr && eth->early_fold_hold_for_test});
                 early->begin();
                 chain.set_applied_observer(&*early);
                 out.us.early_fold_mode = 1;

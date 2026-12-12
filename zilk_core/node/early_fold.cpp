@@ -110,6 +110,7 @@ EarlyFoldSet::Task* EarlyFoldSet::submit(FoldSlots&& slots, bool split) {
 }
 
 bool EarlyFoldSet::steal(Task& t) noexcept {
+    if (hold_for_test_) return false;  // tests: the check waits for the fold instead of taking it back
     uint8_t q = kQueued;
     return t.state.compare_exchange_strong(q, kStolen, std::memory_order_acq_rel);
 }
@@ -159,7 +160,8 @@ void EarlyFoldSet::wait_done(Task& t) noexcept {
 
 unsigned EarlyFoldSet::busy() noexcept {
     std::lock_guard lk{mu_};
-    return running_;
+    // Tests: a queued task no one can take back is as good as running at the wait that follows.
+    return running_ + (hold_for_test_ ? static_cast<unsigned>(queue_.size()) : 0u);
 }
 
 void EarlyFoldSet::close(bool abandon) noexcept {
@@ -169,6 +171,16 @@ void EarlyFoldSet::close(bool abandon) noexcept {
         abandoned_ = abandoned_ || abandon;
     }
     cv_.notify_all();
+    hold_cv_.notify_all();  // a held fold goes on: the block is over
+}
+
+//! Tests: the hold ends; every begun fold runs on (one call covers the block's folds).
+void EarlyFoldSet::release_hold() noexcept {
+    {
+        std::lock_guard lk{mu_};
+        released_ = true;
+    }
+    hold_cv_.notify_all();
 }
 
 void EarlyFoldSet::drain() noexcept {
@@ -200,6 +212,10 @@ void EarlyFoldSet::work() noexcept {
             continue;
         }
         bool ok = false;
+        if (hold_for_test_) {
+            std::unique_lock lk{mu_};
+            hold_cv_.wait(lk, [&] { return released_ || closed_ || abandoned_; });  // the check takes it first
+        }
         try {
             if (t->split && split(*t)) {
                 ok = true;
@@ -255,7 +271,7 @@ EarlyFolds::EarlyFolds(Env env) : env_{std::move(env)} {}
 void EarlyFolds::begin() {
     const auto t0 = clock::now();
     set_ = std::make_shared<EarlyFoldSet>(env_.open_backend, env_.sink, env_.delay_us, env_.engine_cpu,
-                                          env_.unclean_for_test);
+                                          env_.unclean_for_test, env_.hold_for_test);
     accts_.reserve(1024);
     unscanned_.reserve(env_.txs);
     for (uint32_t i = 0; i < env_.txs; ++i) unscanned_.push_back(i);
@@ -306,6 +322,7 @@ void EarlyFolds::end() noexcept {
 }
 
 void EarlyFolds::settle() noexcept {
+    set_->release_hold();  // tests: a held fold runs now, so the wait below ends
     for (auto& [addr, a] : accts_) {
         if (a.task == nullptr || a.task->state.load(std::memory_order_acquire) == EarlyFoldSet::kStolen) continue;
         set_->wait_done(*a.task);
@@ -505,11 +522,13 @@ std::unique_ptr<EarlyResult> EarlyFolds::take(const evmc::address& addr) noexcep
     Acct& a = it->second;
     auto& task = *a.task;
     if (task.split) {
+        set_->release_hold();  // no-op unless the set is held for a test
         set_->wait_done(task);  // the split: one keccak a slot
         if (!task.parts.empty()) return take_parts(task, a);
     }
     const bool waited = task.state.load(std::memory_order_acquire) != EarlyFoldSet::kDone;
     if (waited) note_await(a, static_cast<uint32_t>(task.slots.rows.size()));
+    set_->release_hold();  // after note_await: a held fold runs only once the wait has been counted
     set_->wait_done(task);
     if (!task.clean) {
         if (env_.parts) ++meters_.parts_unclean;  // unclean in a parts block: the check folds it again
