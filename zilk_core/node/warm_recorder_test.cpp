@@ -230,14 +230,14 @@ TEST_CASE("warmrec wsn names the last snapshot's mode on the 10 blocks after it"
 TEST_CASE("warmrec a failed direct write retries that snapshot buffered", "[node][warmrec]") {
     TempDb tmp{"wr_snapiofail"};
     auto db = open_db(tmp);
-    fill(*db, 2, 0);
+    fill(*db, 100, 0);  // > 4096 B of records, so the aligned body writes and the forced failure lands on one
     TempDir dir;
     auto c = cfg_at(dir.path);
     c.snap_io = SnapIo::kDirect;
     c.snap_direct_fail_at = 0;  // the first chunk's write fails (ENOSPC)
     WarmRecorder r{*db, c};
     r.start(false);
-    read_keys(*db, 2, 0, 1);
+    read_keys(*db, 100, 0, 1);
     r.set_height(200);
     const auto d = r.dump();
     REQUIRE(d.ok);  // the snapshot still lands, buffered
@@ -247,10 +247,10 @@ TEST_CASE("warmrec a failed direct write retries that snapshot buffered", "[node
     CHECK(j.find("\"wsn\":\"buffered\"") != std::string::npos);
     CHECK(j.find("\"wsfb\":1") != std::string::npos);
     c.snap_direct_fail_at = -1;
-    WarmRecorder r2{*db, c};  // a whole record: both keys load back
+    WarmRecorder r2{*db, c};  // a whole record: every key loads back
     const auto l = r2.start(false);
     CHECK(l.ok);
-    CHECK(l.keys == 2);
+    CHECK(l.keys == 100);
     (void)r2.stop();
 }
 
