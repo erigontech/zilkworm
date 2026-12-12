@@ -3943,7 +3943,8 @@ namespace {
 //! PUSH0 CALLDATALOAD SLOAD POP STOP: reads the slot its calldata names.
 const Bytes kLeafRuntime{0x5f, 0x35, 0x54, 0x50, 0x00};
 
-//! `n` rounds of { CALL leaf(i); STATICCALL leaf(i) }, then INVALID: the transaction uses its whole gas limit.
+//! `n` rounds of { CALL leaf(i); STATICCALL leaf(i); CALL 0x1000 + i with 1 wei }, then INVALID (or out of gas
+//! before it): the transaction uses its whole gas limit and changes nothing.
 Bytes fan_runtime(const evmc::address& leaf, uint8_t n) {
     Bytes c{0x60, n, 0x5b, 0x80, 0x5f, 0x52};
     c += Bytes{0x5f, 0x5f, 0x60, 0x20, 0x5f, 0x5f, 0x73};
@@ -3952,6 +3953,7 @@ Bytes fan_runtime(const evmc::address& leaf, uint8_t n) {
     c += Bytes{0x5f, 0x5f, 0x60, 0x20, 0x5f, 0x73};
     c.append(leaf.bytes, 20);
     c += Bytes{0x5a, 0xfa, 0x50};
+    c += Bytes{0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0x01, 0x85, 0x61, 0x10, 0x00, 0x01, 0x5a, 0xf1, 0x50};
     c += Bytes{0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x02, 0x57, 0xfe};
     return c;
 }
@@ -3976,7 +3978,8 @@ struct FanRig {
     std::vector<uint64_t> nonces;
     evmc::address leaf, fan;
     static constexpr uint8_t kRounds = 48;
-    static constexpr uint64_t kFanGas = 400'000;
+    static constexpr uint64_t kFanGas = 1'000'000;
+    static constexpr uint32_t kJobs = 1 + 2 * kRounds;  //!< the root, each CALL to the leaf, each value CALL
 
     //! A block of `txs` (their gas used and success given) made valid on rig 0 and run on every rig.
     std::vector<BlockPipeline::Outcome> run(const std::vector<silkworm::Transaction>& txs, const std::vector<uint64_t>& used,
@@ -4043,7 +4046,7 @@ struct FanRig {
         std::vector<silkworm::Transaction> txs;
         std::vector<uint64_t> used;
         std::vector<bool> ok;
-        silkworm::Transaction call = make_tx(senders[2], nonces[2]++, fan, 0, kFanGas);
+        silkworm::Transaction call = make_tx(senders[2], nonces[2]++, fan, 100, kFanGas);
         call.set_data(Bytes{0x01});
         txs.push_back(std::move(call));
         used.push_back(kFanGas);
@@ -4060,7 +4063,7 @@ struct FanRig {
 }  // namespace
 
 TEST_CASE("BlockPipeline: --nocap-ahead: a transaction the pass runs with no capture is walked ahead, one job per call "
-          "frame, static calls in place; nothing is published and the block is the control's",
+          "frame (value calls too), static calls in place; nothing is published and the block is the control's",
           "[node][spec][pipeline][race][nocap-ahead]") {
     FanRig f;
     const RigOptions base{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000,
@@ -4087,7 +4090,7 @@ TEST_CASE("BlockPipeline: --nocap-ahead: a transaction the pass runs with no cap
         CHECK(*outs[2].nocap_ahead_arm);
         CHECK(outs[2].us.nocap_ahead_txs == 1);
         CHECK(outs[2].us.nocap_ahead_early == 1);  // a worker held it at the pass's start
-        CHECK(outs[2].us.nocap_ahead_jobs == 1u + FanRig::kRounds);  // the root and each CALL; no STATICCALL
+        CHECK(outs[2].us.nocap_ahead_jobs == FanRig::kJobs);  // no STATICCALL
         CHECK(outs[2].us.nocap_ahead_drop == 0);
         CHECK(outs[2].us.nocap_ahead_reads > 0);
         CHECK(outs[2].reuse_applied == outs[1].reuse_applied);
@@ -4112,7 +4115,7 @@ TEST_CASE("BlockPipeline: --nocap-ahead random: the arm is the block number's dr
     unsigned on = 0, off = 0;
     for (size_t blk = 0; blk < 12; ++blk) {
         if (blk == 5) {  // wrong root: answered INVALID after the pass, nothing kept
-            silkworm::Transaction call = make_tx(f.senders[2], f.nonces[2], f.fan, 0, FanRig::kFanGas);
+            silkworm::Transaction call = make_tx(f.senders[2], f.nonces[2], f.fan, 100, FanRig::kFanGas);
             call.set_data(Bytes{0x01});
             std::vector<silkworm::Transaction> bad{call};
             for (size_t s = 3; s < 6; ++s) bad.push_back(make_tx(f.senders[s], f.nonces[s], acct(9800 + s)));
@@ -4123,7 +4126,7 @@ TEST_CASE("BlockPipeline: --nocap-ahead random: the arm is the block number's dr
         CHECK(*outs[1].nocap_ahead_arm == nocap_ahead_arm(f.rigs.number));
         ++(*outs[1].nocap_ahead_arm ? on : off);
         if (!*outs[1].nocap_ahead_arm) CHECK(outs[1].us.nocap_ahead_txs == 0);
-        CHECK(outs[1].us.nocap_ahead_jobs <= 1u + FanRig::kRounds);
+        CHECK(outs[1].us.nocap_ahead_jobs <= FanRig::kJobs);
     }
     CHECK(on > 0);
     CHECK(off > 0);
