@@ -6556,6 +6556,8 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the check's wait names the f
     }
     const auto b = run({}, txs, std::vector<uint64_t>(4, 43'256));
     INFO("validation_error: " << b.validation_error);
+    INFO("early fold: mode " << b.us.early_fold_mode << " started " << b.us.early_fold_started << " used " << b.us.early_fold_used
+         << " redone " << b.us.early_fold_redone << " late " << b.us.early_fold_late << " awaited " << b.us.early_fold_awaited);
     REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
     CHECK(b.us.early_fold_awaited >= 1);
     CHECK(b.us.early_fold_await_slots > 0);
