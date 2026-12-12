@@ -382,6 +382,111 @@ int bench_pcalls(const char* path, unsigned reps) {
     return bad == 0 && !calls.empty() ? 0 : 1;
 }
 
+using ExpmodFn = evmone::state::ExecutionResult (*)(const uint8_t*, size_t, uint8_t*, size_t) noexcept;
+struct ExpmodBackend { const char* name; ExpmodFn fn; };
+
+std::vector<ExpmodBackend> expmod_backends() {
+    std::vector<ExpmodBackend> b{{"evmone", evmone::state::expmod_execute_evmone}};
+#ifdef EVMONE_PRECOMPILES_GMP
+    b.push_back({"gmp", evmone::state::expmod_execute_gmp});
+#endif
+    b.push_back({"dispatch", evmone::state::expmod_execute});
+    return b;
+}
+
+size_t be_len(const std::vector<uint8_t>& in, size_t k) {
+    size_t n = 0;
+    for (size_t i = 24; i < 32; ++i) n = n << 8 | (32 * k + i < in.size() ? in[32 * k + i] : 0);
+    return n;
+}
+
+// Median us of reps calls (after one warm call); out gets the result.
+double expmod_us(ExpmodFn fn, const std::vector<uint8_t>& in, std::vector<uint8_t>& out, unsigned reps) {
+    std::vector<double> t(reps);
+    fn(in.data(), in.size(), out.data(), out.size());
+    for (auto& x : t) {
+        const auto t0 = Clock::now();
+        fn(in.data(), in.size(), out.data(), out.size());
+        x = double(duration_cast<nanoseconds>(Clock::now() - t0).count()) / 1e3;
+    }
+    std::nth_element(t.begin(), t.begin() + reps / 2, t.end());
+    return t[reps / 2];
+}
+
+// --modexp-corpus <file> [reps]: lines "<block> <input hex> <output hex>" (mainnet MODEXP calls).
+// Per backend: total us, per-mod-size split; every output must equal the recorded one.
+int bench_modexp_corpus(const char* path, unsigned reps) {
+    const auto unhex = [](const std::string& h) {
+        std::vector<uint8_t> v(h.size() / 2);
+        for (size_t i = 0; i < v.size(); ++i) v[i] = uint8_t(std::stoul(h.substr(2 * i, 2), nullptr, 16));
+        return v;
+    };
+    struct Call { std::vector<uint8_t> in, out; };
+    std::vector<Call> calls;
+    std::ifstream f{path};
+    std::string blk, in, out;
+    std::map<std::string, int> blocks;
+    while (f >> blk >> in >> out) calls.push_back({unhex(in), unhex(out)}), ++blocks[blk];
+    const auto be = expmod_backends();
+    std::map<size_t, std::vector<double>> by_mod;  // mod_len -> us per backend
+    std::map<size_t, unsigned> n_mod;
+    std::vector<double> tot(be.size());
+    unsigned bad = 0;
+    for (const auto& c : calls) {
+        const size_t m = be_len(c.in, 2);
+        auto& row = by_mod[m];
+        row.resize(be.size());
+        ++n_mod[m];
+        for (size_t k = 0; k < be.size(); ++k) {
+            std::vector<uint8_t> o(m);
+            const double us = expmod_us(be[k].fn, c.in, o, reps);
+            row[k] += us, tot[k] += us;
+            bad += o != c.out;
+        }
+    }
+    std::printf("modexp corpus: %zu calls, %zu blocks with calls, reps %u, mismatches %u\n", calls.size(),
+                blocks.size(), reps, bad);
+    for (const auto& [m, row] : by_mod) {
+        std::printf("  mod %4zu B n=%5u", m, n_mod[m]);
+        for (size_t k = 0; k < be.size(); ++k) std::printf("  %s %10.1f us", be[k].name, row[k]);
+        std::printf("\n");
+    }
+    std::printf("  total          ");
+    for (size_t k = 0; k < be.size(); ++k) std::printf("  %s %10.1f us", be[k].name, tot[k]);
+    std::printf("\n");
+    return bad == 0 && !calls.empty() ? 0 : 1;
+}
+
+// --modexp-sizes [reps]: us/call per backend, random odd moduli, exp 3 B (65537) / 32 B / mod-sized.
+int bench_modexp_sizes(unsigned reps) {
+    const auto be = expmod_backends();
+    std::mt19937_64 rng{4};
+    unsigned bad = 0;
+    for (size_t m : {32u, 48u, 64u, 96u, 128u, 192u, 256u, 384u, 512u, 768u, 1024u}) {
+        for (size_t e : {size_t{3}, size_t{32}, m}) {
+            std::vector<uint8_t> in(96 + m + e + m);
+            for (size_t k = 0; k < 3; ++k) {
+                const size_t len = k == 1 ? e : m;
+                in[32 * k + 31] = uint8_t(len), in[32 * k + 30] = uint8_t(len >> 8);
+            }
+            for (size_t i = 96; i < in.size(); ++i) in[i] = uint8_t(rng());
+            if (e == 3) in[96 + m] = 1, in[97 + m] = 0, in[98 + m] = 1;
+            in[96 + m + e] |= 0x80;
+            in.back() |= 1;
+            std::printf("modexp %4zu/%4zu/%4zu", m, e, m);
+            std::vector<uint8_t> ref(m), o(m);
+            const unsigned r = std::clamp(unsigned(reps * 1024 / std::max<size_t>(1024, m * e)), 3u, reps);
+            for (size_t k = 0; k < be.size(); ++k) {
+                std::printf("  %s %9.2f", be[k].name, expmod_us(be[k].fn, in, k ? o : ref, r));
+                bad += k && o != ref;
+            }
+            std::printf(" us\n");
+        }
+    }
+    std::printf("modexp sizes mismatches %u\n", bad);
+    return bad == 0 ? 0 : 1;
+}
+
 #ifdef HOST_EXEC
 // Distinct valid signatures (random r with a curve x, random s): per-call cost without a hot single input.
 int bench_ecrecover_backends(size_t sigs, unsigned reps) {
@@ -454,6 +559,10 @@ int main(int argc, char* argv[]) {
 #endif
     if (argc > 2 && std::string(argv[1]) == "--pcalls")
         return bench_pcalls(argv[2], argc > 3 ? unsigned(std::strtoul(argv[3], nullptr, 10)) : 21u);
+    if (argc > 2 && std::string(argv[1]) == "--modexp-corpus")
+        return bench_modexp_corpus(argv[2], argc > 3 ? unsigned(std::strtoul(argv[3], nullptr, 10)) : 11u);
+    if (argc > 1 && std::string(argv[1]) == "--modexp-sizes")
+        return bench_modexp_sizes(argc > 2 ? unsigned(std::strtoul(argv[2], nullptr, 10)) : 101u);
     if (argc > 1) iters = std::strtoull(argv[1], nullptr, 10);
 
 #ifdef __x86_64__
