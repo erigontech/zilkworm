@@ -3775,12 +3775,12 @@ TEST_CASE("BlockPipeline with --respec-plan-begin-early on applies the state the
 }
 
 // --sweep-in-wait: the barrier's wait prepares the captures that published, and the plan's sweep applies them; the
-// block, its plan (predicted and queued) and its state are the flag-off run's. The race holds the barrier at the cap,
-// so the wait is long enough for the preparing to run on the block's captures.
+// block, its plan (predicted and queued) and its state are the flag-off run's. Without the race every capture is
+// published when the barrier releases, so the plan is the same whatever the wait prepared (with the race the
+// sweep's set follows the publications, and any wait-side work moves them -- --respec-plan-begin-early's caveat).
 TEST_CASE("BlockPipeline with --sweep-in-wait on plans and applies what the flag-off run does", "[node][respec][pipeline]") {
     auto tune = [](bool on) {
         return [on](BlockPipeline::Config& pc) {
-            pc.spec_race = true;
             pc.sweep_in_wait = on;
             pc.sweep_meter = on;  // --sweep-meter: the wait's own count, to see the preparing ran
         };
@@ -3824,8 +3824,8 @@ TEST_CASE("BlockPipeline with --sweep-in-wait on plans and applies what the flag
         if (!txs.empty()) {  // a launch with nothing to speculate returns before the arm
             REQUIRE(b.sweep_in_wait_arm.has_value());
             CHECK(*b.sweep_in_wait_arm == true);
-            // The wait's preparing is timing: a block whose workers finish before the engine reaches the barrier
-            // releases it with nothing prepared, and the sweep does the whole plan at the release.
+            // The wait's preparing is timing (a block whose workers are all done before the engine reaches the barrier
+            // has none); the plan and the state above are what must not move.
             CHECK(b.us.respec.sw_wait_txs <= txs.size());
         }
         return b;
