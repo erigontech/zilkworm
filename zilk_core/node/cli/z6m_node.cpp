@@ -62,8 +62,9 @@ extern char** environ;
 #ifdef ZILK_SECP256K1_LIBSECP
 #include <zilk_core/core/crypto/ecdsa_backends.hpp>
 #endif
-#ifdef ZILK_MODEXP_GMP
-#include <zilk_core/core/crypto/modexp_gmp.hpp>
+#ifdef ZILK_MODEXP_X86
+#include <evmone_precompiles/modexp_x86.hpp>
+#include <zilk_core/core/crypto/modexp_native.hpp>
 #endif
 #ifdef ZILK_BLAKE2F_FAST
 #include <zilk_core/core/crypto/blake2f_simd.hpp>
@@ -597,6 +598,9 @@ void usage() {
         "                         the paths the shared warming already walked into the\n"
         "                         node cache (only when it walked every path it was\n"
         "                         given). on (the default); pf_skip on the VALID line\n"
+        "  --modexp-kernel <auto|portable|adx|ifma>\n"
+        "                         MODEXP's x86 kernel cap (default auto: the best the CPU\n"
+        "                         has; portable = evmone's intx code); for A/B runs\n"
         "  --witness-defer <on|off>\n"
         "                         reply VALID once the root and receipts are checked and\n"
         "                         build the witness after it, on the commit thread; it is\n"
@@ -745,6 +749,12 @@ void usage() {
         "                         reexec_tx row adds w (the plan's reason it got no job), ld (the plan's\n"
         "                         decision to the loop's arrival, us) and ru (the run's wall, us). Needs\n"
         "                         --log-detail on\n"
+        "  --sweep-meter <on|off>\n"
+        "                         meter only (default off): the plan's sweep split into its read\n"
+        "                         checks, the version map's inserts, the queued transactions'\n"
+        "                         dependency scan and queueing it -- us.parts respec_sw_* inside\n"
+        "                         respec_map_us. Costs the sweep ~4 clock reads per transaction\n"
+        "                         (~0.03 ms a block); needs --log-detail on for the parts\n"
         "  --respec-plan-begin-early <on|off|random>\n"
         "                         the re-speculation plan's set-up (the table's round-two slots,\n"
         "                         the maps' room, the callbacks) runs while the spec barrier keeps\n"
@@ -1124,6 +1134,12 @@ void usage() {
         "  --warm-record-threads <n>  rewarm readers (default 8)\n"
         "  --warm-record-halflife <blocks>  score half-life (default 300)\n"
         "  --warm-record-snapshot-s <s>  snapshot period, idle only (default 600, 0 = at stop)\n"
+        "  --warm-snap-io buffered|direct|random  the snapshot's write path: buffered\n"
+        "                         (the page cache holds it, default), direct (O_DIRECT chunks,\n"
+        "                         the cache never holds it), random (a per-snapshot draw).\n"
+        "                         direct|random log io/seq per snapshot and a VALID wsn on\n"
+        "                         the 10 blocks after it; a direct write error retries the\n"
+        "                         snapshot buffered (wsfb counts them)\n"
         "  --warm-record-ahead-max <blocks>  use a record taken up to this far ahead of the\n"
         "                         store head (an unwind; rows are keys, values are re-read)\n"
         "                         (default 1536, 0 = refuse any)\n"
@@ -1242,6 +1258,7 @@ int main(int argc, char** argv) {
     bool respec_late_sweep_given = false;
     bool respec_late_sweep_random = false;  // --respec-late-sweep random
     bool never_meter = node_defaults::kNeverMeter;  // --never-meter: the never-queued re-execution's plan reason and lead
+    bool sweep_meter = false;  // --sweep-meter: the plan sweep's split (us.parts respec_sw_*), a meter
     bool respec_plan_begin_early = false, respec_plan_begin_early_random = false,  // --respec-plan-begin-early
         respec_plan_begin_early_given = false;
     bool read_memo = node_defaults::kReadMemo, read_memo_random = false;  // --read-memo: on by default; an explicit off turns it off
@@ -1274,6 +1291,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool parallel_account_fold_given = false;
     bool acct_fold_deletes = node_defaults::kAcctFoldDeletes;  // --acct-fold-deletes
     bool parallel_account_fold = node_defaults::kParallelAccountFold;  // --parallel-account-fold: the node's default on (Config's is off)
+    std::string modexp_kernel = "auto";  // --modexp-kernel: caps MODEXP's x86 kernel (A/B)
     bool witness_defer = node_defaults::kWitnessDefer;          // --witness-defer: the witness built after VALID, on the commit thread
     bool witness_defer_given = false;
     bool root_writes_only = node_defaults::kRootWritesOnly;       // --root-writes-only: the pre-reply fold on the written keys' paths only
@@ -1363,6 +1381,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     double warm_record_gib = 0, warm_record_halflife = 300;
     uint32_t warm_record_threads = 8, warm_record_snapshot_s = 600;
     uint64_t warm_record_ahead_max = kWarmRecordAheadMax;
+    SnapIo warm_snap_io = SnapIo::kBuffered;  // --warm-snap-io
     bool warm_refill = false;  // --warm-refill on|off
     uint32_t warm_refill_threads = 8;  // --warm-refill-threads
     bool warm_refill_slot_window = false;  // --warm-refill-slot-window on|off
@@ -1469,6 +1488,14 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (v == "off") acct_fold_deletes = false;
             else if (v == "on") acct_fold_deletes = true;
             else { std::fprintf(stderr, "--acct-fold-deletes: on or off\n"); return 2; }
+        }
+        else if (a == "--modexp-kernel") {
+            modexp_kernel = next("--modexp-kernel");
+            if (modexp_kernel != "auto" && modexp_kernel != "portable" && modexp_kernel != "adx" &&
+                modexp_kernel != "ifma") {
+                std::fprintf(stderr, "--modexp-kernel: auto, portable, adx or ifma\n");
+                return 2;
+            }
         }
         else if (a == "--witness-defer") {
             witness_defer_given = true;
@@ -1771,6 +1798,14 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--warm-record-snapshot-s") {
             if (!num("--warm-record-snapshot-s", warm_record_snapshot_s, 0, kAnyValue)) return 2;
         }
+        else if (a == "--warm-snap-io") {
+            const auto v = snap_io_from_name(next("--warm-snap-io"));
+            if (!v) {
+                std::fprintf(stderr, "--warm-snap-io: buffered, direct or random\n");
+                return 2;
+            }
+            warm_snap_io = *v;
+        }
         else if (a == "--warm-record-ahead-max") {
             if (!num("--warm-record-ahead-max", warm_record_ahead_max, 0, kAnyValue)) return 2;
         }
@@ -1853,6 +1888,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (v == "on") never_meter = true;
             else if (v == "off") never_meter = false;
             else { std::fprintf(stderr, "--never-meter: on or off\n"); return 2; }
+        }
+        else if (a == "--sweep-meter") {
+            const std::string v = next("--sweep-meter");
+            if (v == "on") sweep_meter = true;
+            else if (v == "off") sweep_meter = false;
+            else { std::fprintf(stderr, "--sweep-meter: on or off\n"); return 2; }
         }
         else if (a == "--respec-plan-begin-early") {
             const std::string v = next("--respec-plan-begin-early");
@@ -2327,10 +2368,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (!respec &&
         (respec_threads_given || respec_wait_us != node_defaults::kRespecWaitUs || respec_rounds_given ||
          respec_claim_grace_us_given || respec_late_sweep_given || map3_async_given ||
-         fed_defer_given || respec_job_gas_given || never_meter)) {
+         fed_defer_given || respec_job_gas_given || never_meter || sweep_meter)) {
         warn("--respec-threads, --respec-wait-us, --respec-rounds, --respec-claim-grace-us, "
-             "--respec-late-sweep, --map3-async, --fed-defer, --respec-job-gas and --never-meter have no effect "
-             "without --respec on");
+             "--respec-late-sweep, --map3-async, --fed-defer, --respec-job-gas, --never-meter and --sweep-meter "
+             "have no effect without --respec on");
     } else if (respec_rounds_given && respec_rounds >= 3 && !respec_active) {
         warn("--respec-rounds 3 has no effect without the re-speculation (--respec on, --reuse-speculation, "
              "--prewarm-threads above 1, --respec-threads above 0)");
@@ -2562,6 +2603,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.respec_claim_grace_us = respec_claim_grace_us;
     pc.respec_late_sweep = respec_late_sweep;
     pc.never_meter = never_meter;
+    pc.sweep_meter = sweep_meter;
     pc.respec_late_sweep_random = respec_late_sweep_random;
     pc.respec_plan_begin_early = respec_plan_begin_early;
     pc.respec_plan_begin_early_random = respec_plan_begin_early_random;
@@ -2660,6 +2702,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.warm_record_halflife = warm_record_halflife;
     pc.warm_record_snapshot_s = warm_record_snapshot_s;
     pc.warm_record_ahead_max = warm_record_ahead_max;
+    pc.warm_snap_io = warm_snap_io;
     pc.warm_refill = warm_refill;
     pc.warm_refill_threads = warm_refill_threads;
     pc.warm_refill_slot_window = warm_refill_slot_window;
@@ -2746,6 +2789,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("respec_job_gas_used", pc.respec_job_gas_used + 2 * pc.respec_job_gas_random);
         pr("respec_late_sweep", pc.respec_late_sweep + 2 * pc.respec_late_sweep_random);
         pr("respec_plan_begin_early", pc.respec_plan_begin_early + 2 * pc.respec_plan_begin_early_random);
+        pr("sweep_meter", pc.sweep_meter);
         pr("respec_rounds", pc.respec_rounds);
         pr("respec_threads", pc.respec_threads);
         pr("respec_wait_limit_us", pc.respec_wait_limit_us);
@@ -2813,12 +2857,21 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     std::fprintf(stderr, "z6m_node: secp256k1 recovery on libsecp256k1\n");
 #endif
-#ifdef ZILK_MODEXP_GMP
-    if (!silkworm::modexp_gmp::init()) {
-        std::fprintf(stderr, "z6m_node: the MODEXP backend (GMP) failed to initialize; refusing to start\n");
-        return 1;
+#ifdef ZILK_MODEXP_X86
+    {
+        namespace x86 = evmone::crypto::x86;
+        if (modexp_kernel != "auto")
+            x86::set_kernel(modexp_kernel == "portable" ? x86::Kernel::portable
+                            : modexp_kernel == "adx"    ? x86::Kernel::adx
+                                                        : x86::Kernel::ifma);
+        const char* k = silkworm::modexp_native::init();
+        if (k == nullptr) {
+            std::fprintf(stderr, "z6m_node: MODEXP failed its known answers; refusing to start\n");
+            return 1;
+        }
+        std::fprintf(stderr, "z6m_node: MODEXP x86 kernel %s (cpu best %s)\n", k,
+                     x86::name(x86::detected()));
     }
-    std::fprintf(stderr, "z6m_node: MODEXP on GMP %s (fat)\n", silkworm::modexp_gmp::version());
 #endif
 #ifdef ZILK_BLAKE2F_FAST
     if (!silkworm::blake2f_simd::init()) {
