@@ -1076,9 +1076,14 @@ void usage() {
         "                         heaviest still unpublished, else when the pass reaches\n"
         "                         one. Cache fills only. Default off; random per block,\n"
         "                         VALID line nocap_ahead 0/1, us.parts nocap_ahead_txs/early/\n"
-        "                         jobs/drop/reads/us/cpu_us/stop_us\n"
+        "                         wide/cut/jobs/drop/reads/us/cpu_us/stop_us\n"
         "  --nocap-ahead-threads <n>\n"
         "                         its threads (default 16; nice 19, off --engine-cpu)\n"
+        "  --nocap-ahead-wide-at <n>\n"
+        "                         one shared thread runs a walk until it has queued n call\n"
+        "                         frames (a loop of calls), then all do; a walk still narrow\n"
+        "                         after 16 frames is dropped. 0: wide from the start\n"
+        "                         (default 32)\n"
         "  --nocap-ahead-min-gas <n>\n"
         "                         only a transaction that declares >= n gas (default 1000000)\n"
         "  --chain-warm-min-gas <n>\n"
@@ -1349,7 +1354,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool overcap_chains = false, overcap_chains_random = false;
     bool chain_warm = node_defaults::kChainWarm, chain_warm_random = false, chain_warm_given = false;  // --chain-warm
     bool nocap_ahead = false, nocap_ahead_random = false;  // --nocap-ahead
-    uint64_t nocap_ahead_threads = 16, nocap_ahead_min_gas = 1'000'000;
+    uint64_t nocap_ahead_threads = 16, nocap_ahead_min_gas = 1'000'000, nocap_ahead_wide_at = 32;
     uint64_t chain_warm_min_gas = 1'000'000, chain_warm_chain_gas = 8'000'000;
     bool pool_senders = false, pool_senders_random = false, pool_senders_given = false;  // --pool-senders
     auto absent_filter = node_defaults::kAbsentFilter;  // --absent-filter off|on|verify
@@ -1693,6 +1698,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--nocap-ahead-threads") {
             if (!num("--nocap-ahead-threads", nocap_ahead_threads, 1, 256)) return 2;
+        }
+        else if (a == "--nocap-ahead-wide-at") {
+            if (!num("--nocap-ahead-wide-at", nocap_ahead_wide_at, 0, 1'000'000)) return 2;
         }
         else if (a == "--nocap-ahead-min-gas") {
             if (!num("--nocap-ahead-min-gas", nocap_ahead_min_gas, 0, kAnyValue)) return 2;
@@ -2637,6 +2645,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.nocap_ahead_random = nocap_ahead_random;
     pc.nocap_ahead_threads = static_cast<unsigned>(nocap_ahead_threads);
     pc.nocap_ahead_min_gas = nocap_ahead_min_gas;
+    pc.nocap_ahead_wide_at = static_cast<uint32_t>(nocap_ahead_wide_at);
     pc.chain_warm_min_gas = chain_warm_min_gas;
     pc.chain_warm_chain_gas = chain_warm_chain_gas;
     pc.pool_senders = pool_senders;

@@ -112,7 +112,9 @@ void NocapAhead::start(size_t i) noexcept {
     try {
         const std::lock_guard lk{mu_};
         if (!armed_) return;
-        q_.push_back(std::move(job));
+        run.ran = 0;
+        run.wide = ctx_.wide_at == 0;
+        run.q.push_back(std::move(job));
         ++n_runs_;
     } catch (...) {
         dropped_.fetch_add(1, std::memory_order_relaxed);
@@ -133,16 +135,21 @@ NocapAhead::Stats NocapAhead::disarm() noexcept {
     {
         std::unique_lock lk{mu_};
         armed_ = false;
-        for (auto& r : runs_) r.stop.store(1, std::memory_order_relaxed);
-        q_.clear();
+        for (auto& r : runs_) {
+            r.stop.store(1, std::memory_order_relaxed);
+            r.q.clear();
+        }
         q_bytes_ = 0;
         idle_cv_.wait(lk, [&] { return busy_ == 0; });
+        narrow_busy_ = false;
         ctx_ = {};
         n_runs_ = 0;
     }
     Stats s;
     s.txs = txs_.exchange(0, std::memory_order_relaxed);
     s.early = early_.exchange(0, std::memory_order_relaxed);
+    s.wide = wide_.exchange(0, std::memory_order_relaxed);
+    s.cut = cut_.exchange(0, std::memory_order_relaxed);
     s.jobs = jobs_.exchange(0, std::memory_order_relaxed);
     s.dropped = dropped_.exchange(0, std::memory_order_relaxed);
     s.reads = reads_.exchange(0, std::memory_order_relaxed);
@@ -180,6 +187,7 @@ bool NocapAhead::spawn(Run& run, const evmc_message& msg) noexcept {
             std::memcpy(job.input.get(), msg.input_data, msg.input_size);
         }
         job.msg.input_data = job.input.get();
+        bool wide = false, widened = false;
         {
             const std::lock_guard lk{mu_};
             if (!armed_) return true;
@@ -188,14 +196,68 @@ bool NocapAhead::spawn(Run& run, const evmc_message& msg) noexcept {
                 return true;
             }
             q_bytes_ += msg.input_size;
-            q_.push_back(std::move(job));
+            run.q.push_back(std::move(job));
+            const uint32_t n = run.spawned.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (!run.wide && n >= ctx_.wide_at) {
+                run.wide = true;
+                widened = true;
+                wide_.fetch_add(1, std::memory_order_relaxed);
+            }
+            wide = run.wide;
         }
-        run.spawned.fetch_add(1, std::memory_order_relaxed);
-        work_cv_.notify_one();
+        // A narrow walk's frame is taken by the worker that is on the narrow lane now (this one), when it is done.
+        if (widened) {
+            work_cv_.notify_all();
+        } else if (wide) {
+            work_cv_.notify_one();
+        }
     } catch (...) {
         dropped_.fetch_add(1, std::memory_order_relaxed);
     }
     return true;
+}
+
+void NocapAhead::release_(Run& run) noexcept {
+    for (const Job& j : run.q) {
+        if (j.input) q_bytes_ -= j.msg.input_size;
+    }
+    run.q.clear();
+}
+
+bool NocapAhead::eligible_() const noexcept {
+    for (unsigned r = 0; r < n_runs_; ++r) {
+        const Run& run = runs_[r];
+        if (!run.q.empty() && run.stop.load(std::memory_order_relaxed) == 0 && (run.wide || !narrow_busy_)) return true;
+    }
+    return false;
+}
+
+bool NocapAhead::take_(Job& job, bool& narrow) noexcept {
+    for (unsigned r = 0; r < n_runs_; ++r) {  // in start order: the heaviest first
+        Run& run = runs_[r];
+        if (run.q.empty()) continue;
+        if (run.stop.load(std::memory_order_relaxed) != 0) {
+            release_(run);
+            continue;
+        }
+        if (!run.wide) {
+            if (narrow_busy_) continue;
+            if (run.ran >= kNarrowJobs) {  // no loop of calls in sight: not worth a reader
+                run.stop.store(1, std::memory_order_relaxed);
+                release_(run);
+                cut_.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            narrow_busy_ = true;
+            narrow = true;
+        }
+        job = std::move(run.q.front());
+        run.q.pop_front();
+        if (job.input) q_bytes_ -= job.msg.input_size;
+        ++run.ran;
+        return true;
+    }
+    return false;
 }
 
 void NocapAhead::loop() noexcept {
@@ -206,7 +268,7 @@ void NocapAhead::loop() noexcept {
 #endif
     std::unique_lock lk{mu_};
     for (;;) {
-        work_cv_.wait(lk, [&] { return quit_ || (armed_ && !q_.empty()); });
+        work_cv_.wait(lk, [&] { return quit_ || (armed_ && eligible_()); });
         if (quit_) return;
         ++busy_;
         lk.unlock();
@@ -220,6 +282,17 @@ void NocapAhead::serve() noexcept {
     using clock = std::chrono::steady_clock;
     bool ready = false;
     const uint64_t cpu0 = thread_cpu_ns();
+    struct Lane {  // the narrow lane, given back on every way out
+        NocapAhead& a;
+        bool held{false};
+        void give_back() noexcept {
+            if (!held) return;
+            const std::lock_guard lk{a.mu_};
+            a.narrow_busy_ = false;
+            held = false;
+        }
+        ~Lane() { give_back(); }
+    } lane{*this};
     try {
         const Ctx& c = ctx_;
         auto rt = c.overlay ? c.db->begin_read_overlay() : c.db->begin_read();
@@ -239,12 +312,10 @@ void NocapAhead::serve() noexcept {
                 ready = true;
                 for (;;) {
                     Job job;
+                    lane.give_back();
                     {
                         const std::lock_guard lk{mu_};
-                        if (!armed_ || q_.empty()) break;
-                        job = std::move(q_.front());
-                        q_.pop_front();
-                        if (job.input) q_bytes_ -= job.msg.input_size;
+                        if (!armed_ || !take_(job, lane.held)) break;
                     }
                     if (moot(*job.run)) continue;
                     hook.run = job.run;
@@ -261,11 +332,13 @@ void NocapAhead::serve() noexcept {
     } catch (...) {
     }
     cpu_ns_.fetch_add(thread_cpu_ns() - cpu0, std::memory_order_relaxed);
+    lane.give_back();
     if (!ready) {  // no set-up, no walk: an unserved queue would spin the workers
         const std::lock_guard lk{mu_};
-        dropped_.fetch_add(static_cast<uint32_t>(q_.size()), std::memory_order_relaxed);
-        q_.clear();
-        q_bytes_ = 0;
+        for (unsigned r = 0; r < n_runs_; ++r) {
+            dropped_.fetch_add(static_cast<uint32_t>(runs_[r].q.size()), std::memory_order_relaxed);
+            release_(runs_[r]);
+        }
     }
 }
 

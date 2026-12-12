@@ -974,6 +974,7 @@ struct RigOptions {
     bool chain_warm_random{false};   //!< Config::chain_warm_random
     bool nocap_ahead{false};         //!< Config::nocap_ahead (min gas 100,000)
     bool nocap_ahead_random{false};  //!< Config::nocap_ahead_random
+    uint32_t nocap_ahead_wide_at{32};  //!< Config::nocap_ahead_wide_at
     uint64_t chain_warm_min_gas{50'000}, chain_warm_chain_gas{200'000};  //!< test-sized thresholds
     size_t flat_cache_bytes{0};      //!< Config::flat_cache_bytes (0: off)
     bool read_memo{false};           //!< Config::read_memo
@@ -1040,6 +1041,7 @@ struct Rig {
         pc.nocap_ahead_random = o.nocap_ahead_random;
         pc.nocap_ahead_threads = 4;
         pc.nocap_ahead_min_gas = 100'000;
+        pc.nocap_ahead_wide_at = o.nocap_ahead_wide_at;
         pc.walker_never = o.walker_never;
         pc.walker_never_random = o.walker_never_random;
         pc.overcap_chains = o.overcap;
@@ -3995,7 +3997,8 @@ struct FanRig {
     Rigs rigs;
     std::vector<evmc::address> senders;
     std::vector<uint64_t> nonces;
-    evmc::address leaf, fan, kv, spin;
+    evmc::address leaf, fan, kv, spin, fan8;
+    static constexpr uint8_t kSmallRounds = 8;  //!< fan8: 24 calls, under the default wide-at
     static constexpr uint8_t kRounds = 48;
     static constexpr uint64_t kFanGas = 1'000'000;
     static constexpr uint64_t kSpinGas = 16'000'000;  // under the transaction gas cap (2^24)
@@ -4055,7 +4058,7 @@ struct FanRig {
         return outs;
     }
 
-    //! Funds the senders and deploys the leaf (sender 0), the fan (1), the kv (3) and the spin (4).
+    //! Funds the senders and deploys the leaf (sender 0), the fan (1), the kv (3), the spin (4) and the fan8 (5).
     void deploy() {
         for (uint64_t i = 0; i < 6; ++i) senders.push_back(acct(1200 + i));
         nonces.assign(senders.size(), 0);
@@ -4063,8 +4066,9 @@ struct FanRig {
         fan = silkworm::create_address(senders[1], 0);
         kv = silkworm::create_address(senders[3], 0);
         spin = silkworm::create_address(senders[4], 0);
+        fan8 = silkworm::create_address(senders[5], 0);
         rigs.universe = senders;
-        for (const auto& a : {leaf, fan, kv, spin}) rigs.universe.push_back(a);
+        for (const auto& a : {leaf, fan, kv, spin, fan8}) rigs.universe.push_back(a);
         rigs.fund(senders);
         const auto [leaf_init, leaf_gas] = deploy_of(kLeafRuntime);
         const auto [fan_init, fan_gas] = deploy_of(fan_runtime(leaf, kRounds));
@@ -4076,8 +4080,10 @@ struct FanRig {
         };
         const auto [kv_init, kv_gas] = deploy_of(kKvRuntime);
         const auto [spin_init, spin_gas] = deploy_of(spin_runtime(leaf));
-        (void)run({create(0, leaf_init), create(1, fan_init), create(3, kv_init), create(4, spin_init)},
-                  {leaf_gas, fan_gas, kv_gas, spin_gas}, {true, true, true, true});
+        const auto [fan8_init, fan8_gas] = deploy_of(fan_runtime(leaf, kSmallRounds));
+        (void)run({create(0, leaf_init), create(1, fan_init), create(3, kv_init), create(4, spin_init),
+                   create(5, fan8_init)},
+                  {leaf_gas, fan_gas, kv_gas, spin_gas, fan8_gas}, {true, true, true, true, true});
     }
 
     struct Txs {
@@ -4149,6 +4155,8 @@ TEST_CASE("BlockPipeline: --nocap-ahead: a transaction the pass runs with no cap
         CHECK(outs[2].us.nocap_ahead_txs == 1);
         CHECK(outs[2].us.nocap_ahead_early == 1);  // a worker held it at the pass's start
         CHECK(outs[2].us.nocap_ahead_jobs == FanRig::kJobs);  // no STATICCALL
+        CHECK(outs[2].us.nocap_ahead_wide == 1);  // a loop of calls: every worker
+        CHECK(outs[2].us.nocap_ahead_cut == 0);
         CHECK(outs[2].us.nocap_ahead_drop == 0);
         CHECK(outs[2].us.nocap_ahead_reads > 0);
         CHECK(outs[2].reuse_applied == outs[1].reuse_applied);
@@ -4291,4 +4299,36 @@ TEST_CASE("BlockPipeline: --nocap-ahead: the pass's end waits out a frame with n
     f.same_as_control();
     const auto next = f.fan_block();
     CHECK(next[1].us.nocap_ahead_jobs == FanRig::kJobs);
+}
+
+TEST_CASE("BlockPipeline: --nocap-ahead: a walk with no loop of calls stays on the one narrow worker and is dropped after "
+          "its share of frames; --nocap-ahead-wide-at 0 walks it whole",
+          "[node][spec][pipeline][race][nocap-ahead]") {
+    FanRig f;
+    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000, .exec_start_cap_ms = 1,
+                  .race_serial = true};
+    on.nocap_ahead = true;
+    RigOptions wide0 = on;
+    wide0.nocap_ahead_wide_at = 0;
+    f.rigs.add("control", {.workers = 4, .reuse = 2});
+    f.rigs.add("ahead", on);
+    f.rigs.add("ahead_wide0", wide0);
+    f.deploy();
+    for (auto& r : f.rigs.rigs) {
+        r->probe->slow_at.store(0);
+        r->probe->slow_us.store(60'000);
+        r->hooks.nocap_ahead_hold_us = 30'000;
+    }
+    constexpr uint32_t kAll = 1 + 3 * FanRig::kSmallRounds;  // 25 frames: under the default wide-at of 32
+    for (size_t blk = 0; blk < 2; ++blk) {
+        const FanRig::Txs b = f.whole_gas_block(f.fan8, 100, FanRig::kFanGas);
+        const auto outs = f.run(b.txs, b.used, b.ok);
+        CHECK(outs[1].us.nocap_ahead_txs == 1);
+        CHECK(outs[1].us.nocap_ahead_wide == 0);
+        CHECK(outs[1].us.nocap_ahead_cut == 1);
+        CHECK(outs[1].us.nocap_ahead_jobs == NocapAhead::kNarrowJobs);
+        CHECK(outs[2].us.nocap_ahead_txs == 1);
+        CHECK(outs[2].us.nocap_ahead_cut == 0);
+        CHECK(outs[2].us.nocap_ahead_jobs == kAll);
+    }
 }

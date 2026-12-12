@@ -11,6 +11,11 @@
 // A loop of calls is serial only for the thread that walks it: the frames' reads are issued here `threads` wide.
 // Cache-only: no capture, no table entry, nothing the pass or the root reads but what the database holds.
 //
+// Width: a walk starts narrow -- all narrow walks share one worker, a frame at a time, and one that has run
+// kNarrowJobs frames without going wide is dropped. A walk that has queued `wide_at` frames (a loop of calls) goes
+// wide: every worker takes its frames. A transaction that calls a few contracts adds one read in flight, not 16:
+// on a drive whose latency grows with its queue the pass's own reads paid for the difference.
+//
 // When: at the pass's start for the heaviest transactions still without a capture (their worker's reads are warmed
 // too, so the capture may come in time), and at the pass's arrival for any other it runs itself. A walk ends when
 // the pass has run its transaction or a worker has published it.
@@ -50,6 +55,7 @@ class NocapAhead {
     static constexpr size_t kMaxInput = 64 * 1024;    //!< bytes of calldata a job may carry
     static constexpr size_t kMaxQueued = size_t{32} << 20;  //!< bytes of calldata queued at once
     static constexpr unsigned kMaxEarly = 4;          //!< of kMaxRuns, started before the pass (start_pending)
+    static constexpr uint32_t kNarrowJobs = 16;       //!< frames a walk may run before it has gone wide
 
     //! What a block's jobs read. Everything outlives disarm().
     struct Ctx {
@@ -62,12 +68,15 @@ class NocapAhead {
         bool overlay{false};
         uint64_t min_gas{0};  //!< a transaction's gas limit below this is not walked
         const silkworm::ReuseTable* table{nullptr};  //!< the pass's place and the published captures (moot walks)
+        uint32_t wide_at{0};  //!< frames queued by a walk before every worker takes them (0: wide from the start)
     };
 
     //! One block's figures.
     struct Stats {
         uint32_t txs{0};      //!< transactions walked
         uint32_t early{0};    //!< of those, started before the pass reached them
+        uint32_t wide{0};     //!< walks that went wide
+        uint32_t cut{0};      //!< walks dropped narrow, at kNarrowJobs frames
         uint32_t jobs{0};     //!< frames run
         uint32_t dropped{0};  //!< calls and transactions over a cap, or lost to a failed set-up
         uint32_t reads{0};    //!< reads of the jobs that reached the database
@@ -98,15 +107,19 @@ class NocapAhead {
     Stats disarm() noexcept;
 
   private:
-    struct Run {
-        std::atomic<uint8_t> stop{0};  //!< 1: moot (the jobs' abort mark)
-        size_t tx{0};
-        std::atomic<uint32_t> spawned{0};
-    };
+    struct Run;
     struct Job {
         Run* run{nullptr};
         evmc_message msg{};
         std::unique_ptr<uint8_t[]> input;  //!< msg.input_data, when the job owns it
+    };
+    struct Run {
+        std::atomic<uint8_t> stop{0};  //!< 1: moot (the jobs' abort mark)
+        size_t tx{0};
+        std::atomic<uint32_t> spawned{0};
+        std::deque<Job> q;   // mu_
+        uint32_t ran{0};     // mu_: frames taken
+        bool wide{false};    // mu_
     };
     struct Hook;
 
@@ -114,18 +127,21 @@ class NocapAhead {
     void serve() noexcept;
     bool spawn(Run& run, const evmc_message& msg) noexcept;
     bool moot(Run& run) noexcept;
+    bool eligible_() const noexcept;                 // mu_ held: a frame some worker may take now
+    bool take_(Job& job, bool& narrow) noexcept;     // mu_ held
+    void release_(Run& run) noexcept;                // mu_ held: drops its queued frames
 
     std::mutex mu_;
     std::condition_variable work_cv_, idle_cv_;
-    std::deque<Job> q_;      // mu_
     size_t q_bytes_{0};      // mu_: the queued jobs' calldata
+    bool narrow_busy_{false};  // mu_: a worker is on a narrow walk's frame
     bool armed_{false};      // mu_
     bool quit_{false};       // mu_
     unsigned busy_{0};       // mu_: workers inside serve()
     Ctx ctx_;                // written by arm/disarm with no worker busy
     std::array<Run, kMaxRuns> runs_;
-    unsigned n_runs_{0};     // engine thread
-    std::atomic<uint32_t> txs_{0}, early_{0}, jobs_{0}, dropped_{0}, reads_{0};
+    unsigned n_runs_{0};     // written by the engine thread under mu_; the workers read it under mu_
+    std::atomic<uint32_t> txs_{0}, early_{0}, wide_{0}, cut_{0}, jobs_{0}, dropped_{0}, reads_{0};
     std::atomic<uint64_t> ns_{0}, cpu_ns_{0}, jobs_total_{0};
     int engine_cpu_{-1};
     std::vector<std::thread> threads_;

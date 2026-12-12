@@ -678,6 +678,9 @@ class BlockPipeline {
         bool nocap_ahead{false}, nocap_ahead_random{false};
         unsigned nocap_ahead_threads{16};
         uint64_t nocap_ahead_min_gas{1'000'000};
+        //! A walk is run by one shared worker until it has queued this many call frames (a loop of calls), then by
+        //! all of them; a walk still narrow after NocapAhead::kNarrowJobs frames is dropped. 0: wide from the start.
+        uint32_t nocap_ahead_wide_at{32};
         uint64_t chain_warm_min_gas{1'000'000}, chain_warm_chain_gas{8'000'000};
         //! --pool-senders: the front pass takes the sender the pool recovered when it admitted a
         //! transaction instead of recovering it again -- the hash is keccak of the transaction's own
