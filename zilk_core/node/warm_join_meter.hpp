@@ -57,7 +57,8 @@ class WarmJoinMeter {
     };
     struct Slot {
         std::array<Rec, kItemsPerSlot> recs;
-        std::atomic<uint32_t> next{0};  // the last handle's record number
+        std::atomic<uint32_t> next{0};  // the next record to write
+        std::atomic<uint32_t> last{0};  // the record written last: the item in hand
     };
 
     //! The workers this block starts; the engine thread calls it in launch(), before any worker.
@@ -68,6 +69,7 @@ class WarmJoinMeter {
         Slot& s = slots_[t];
         const uint32_t seq = s.next.fetch_add(1, std::memory_order_relaxed);
         const unsigned ri = seq % kItemsPerSlot;
+        s.last.store(ri, std::memory_order_relaxed);
         Rec& r = s.recs[ri];
         r.end_ns.store(0, std::memory_order_relaxed);
         r.gas.store(gas, std::memory_order_relaxed);
@@ -103,7 +105,7 @@ class WarmJoinMeter {
         const unsigned slots = std::min(n_slots_, kMaxSlots);
         for (unsigned i = 0; i < slots; ++i) {
             Slot& s = slots_[i];
-            const unsigned ri = s.next.load(std::memory_order_relaxed) % kItemsPerSlot;
+            const unsigned ri = s.last.load(std::memory_order_relaxed);
             Rec& r = s.recs[ri];
             if (r.in_hand.load(std::memory_order_relaxed) == 0) continue;
             mark_post(r, handle_of(i, ri));
