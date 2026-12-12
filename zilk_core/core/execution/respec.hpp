@@ -1587,12 +1587,12 @@ class RespecRun {
         if (!worker.ok()) return;
         auto& wn = table_.never_walk;
         std::vector<uint8_t> seen;
-        std::vector<uint32_t> mine;  // published by this walker and not given back since, ascending
-        std::vector<uint32_t> gone;  // ... given back by a redo, this refresh
+        std::vector<uint32_t> mine;   // published by this walker and not given back since (a retried tx comes late)
+        std::vector<uint8_t> owned;  // ... by tx
         try {
             seen.assign(n_, 0);
+            owned.assign(n_, 0);
             mine.reserve(n_);
-            gone.reserve(n_);
         } catch (...) {
             return;
         }
@@ -1611,10 +1611,10 @@ class RespecRun {
                     if (!table_.ahead_passed(tx)) seen[tx] = 0, again = true;
                     continue;
                 }
-                if (never_one(worker, tx, false)) mine.push_back(tx);
+                if (never_one(worker, tx, false)) owned[tx] = 1, mine.push_back(tx);
             }
             // the map moved (the pass's feed, a late first capture, a second one): a published capture may be stale
-            bool pending = false;
+            bool pending = false, gone = false;
             flush_fed3();  // --fed-defer: the pass's feed is in the map before it is asked
             if (const uint64_t g = (round3_ ? map3_ : map_).generation(); g != gen_seen) {
                 gen_seen = g;
@@ -1628,15 +1628,11 @@ class RespecRun {
                         continue;
                     }
                     wn.redo.fetch_add(1, std::memory_order_relaxed);
-                    if (!never_one(worker, tx, true)) gone.push_back(tx);  // the slot is not the walker's any more
+                    if (!never_one(worker, tx, true)) owned[tx] = 0, gone = true;  // the slot is not the walker's any more
                 }
-                if (!gone.empty()) {
-                    mine.erase(std::remove_if(mine.begin(), mine.end(),
-                                              [&](uint32_t t) {
-                                                  return std::binary_search(gone.begin(), gone.end(), t);
-                                              }),
+                if (gone) {
+                    mine.erase(std::remove_if(mine.begin(), mine.end(), [&](uint32_t t) { return owned[t] == 0; }),
                                mine.end());
-                    gone.clear();
                 }
             } else {
                 pending = std::any_of(mine.begin(), mine.end(), [&](uint32_t tx) { return !table_.ahead_passed(tx); });

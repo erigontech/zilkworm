@@ -4987,36 +4987,54 @@ TEST_CASE("Reuse: --pass-ahead: an ahead capture that fails its check: the pass 
     f.same_as_plain(r, touched);
 }
 
+namespace {
+
+//! tx 0 bumps slot 0; tx 1 (4 M gas: never queued, over the job gas) reads it; tx 2 (light) reads tx 1's write: never
+//! queued too (its writer has no job). Each on its own worker: every first capture saw the parent's 0.
+struct NeverFixture {
+    Scenario sc;
+    std::optional<MemBackend> backend;
+    silkworm::protocol::RuleSetPtr rules;
+    std::optional<Block> block;
+    Captures caps;
+
+    NeverFixture() {
+        sc.name = "two never-queued readers of a bumped slot";
+        sc.parent[sc.coinbase] = eoa(1'000'000);
+        Asm bump;  // slot 0 += calldata[0]
+        bump.push(0).op(CALLDATALOAD).push(0).op(SLOAD).op(ADD).push(0).op(SSTORE).op(STOP);
+        const address counter = addr_of(60);
+        sc.parent[counter] = contract(bump.build());
+        for (const address a : {addr_of(61), addr_of(62), addr_of(63)}) sc.parent[a] = eoa(rich());
+        const auto input = [](uint64_t v) {
+            const bytes32 w = word(v);
+            return Bytes{w.bytes, sizeof w.bytes};
+        };
+        sc.add({.from = addr_of(61), .to = counter, .data = input(5), .gas_limit = 200'000, .worker = 0});
+        sc.add({.from = addr_of(62), .to = counter, .data = input(7), .gas_limit = 4'000'000, .worker = 1});
+        sc.add({.from = addr_of(63), .to = counter, .data = input(9), .gas_limit = 200'000, .worker = 2});
+        backend.emplace(sc.parent);
+        rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
+        REQUIRE(rules != nullptr);
+        Run plain = run_block(*backend, make_block(sc, Seal{}), *rules, nullptr);
+        REQUIRE(ran_every_transaction(plain.err));
+        block.emplace(make_block(sc, seal_of(plain.receipts)));
+        caps = speculate(*backend, sc, *block, *rules);
+    }
+    RespecWorker worker(const silkworm::VersionMap& map) const {
+        return RespecWorker{*block, silkworm::kMainnetConfig, *backend, map, {}};
+    }
+};
+
+}  // namespace
+
 TEST_CASE("Reuse: --walker-never: a redo given back leaves the walker's set; the pass-ahead walker's capture of it "
           "is never taken back",
           "[execution][reuse][respec][pa][wn]") {
-    // tx 0 bumps slot 0; tx 1 (4 M gas: never queued, over the job gas) reads it; tx 2 (light) reads tx 1's write:
-    // never queued too (its writer has no job). Each on its own worker: every first capture saw the parent's 0.
-    Scenario sc;
-    sc.name = "two never-queued readers of a bumped slot";
-    sc.parent[sc.coinbase] = eoa(1'000'000);
-    Asm bump;  // slot 0 += calldata[0]
-    bump.push(0).op(CALLDATALOAD).push(0).op(SLOAD).op(ADD).push(0).op(SSTORE).op(STOP);
-    const address counter = addr_of(60);
-    sc.parent[counter] = contract(bump.build());
-    for (const address a : {addr_of(61), addr_of(62), addr_of(63)}) sc.parent[a] = eoa(rich());
-    const auto input = [](uint64_t v) {
-        const bytes32 w = word(v);
-        return Bytes{w.bytes, sizeof w.bytes};
-    };
-    sc.add({.from = addr_of(61), .to = counter, .data = input(5), .gas_limit = 200'000, .worker = 0});
-    sc.add({.from = addr_of(62), .to = counter, .data = input(7), .gas_limit = 4'000'000, .worker = 1});
-    sc.add({.from = addr_of(63), .to = counter, .data = input(9), .gas_limit = 200'000, .worker = 2});
-    const MemBackend backend{sc.parent};
-    const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
-    REQUIRE(rules != nullptr);
-    Run plain = run_block(backend, make_block(sc, Seal{}), *rules, nullptr);
-    REQUIRE(ran_every_transaction(plain.err));
-    const Block block = make_block(sc, seal_of(plain.receipts));
-    const Captures caps = speculate(backend, sc, block, *rules);
-    const auto t = table_of(caps, Mode::kApply);
+    const NeverFixture f;
+    const auto t = table_of(f.caps, Mode::kApply);
     t->enable_ahead();
-    silkworm::RespecRun run{*t, block, /*round3=*/true};
+    silkworm::RespecRun run{*t, *f.block, /*round3=*/true};
     run.plan();
     REQUIRE(t->never_queued(1));
     REQUIRE(t->never_queued(2));
@@ -5035,7 +5053,7 @@ TEST_CASE("Reuse: --walker-never: a redo given back leaves the walker's set; the
     run.never_loop_probe_for_test = [&](unsigned it) {
         if (it == 1) {
             std::thread pa{[&] {
-                RespecWorker w{block, silkworm::kMainnetConfig, backend, *map, {}};
+                RespecWorker w = f.worker(*map);
                 run.walk_ahead(w, 2, pa_cancel);
             }};
             pa.join();
@@ -5043,11 +5061,11 @@ TEST_CASE("Reuse: --walker-never: a redo given back leaves the walker's set; the
         if (it == 3) cancel.store(true);
     };
     {
-        RespecWorker w{block, silkworm::kMainnetConfig, backend, *map, {}};
+        RespecWorker w = f.worker(*map);
         run.walk_never(w, cancel);
     }
     CHECK(t->never_walk.ran.load() == 2);
-    CHECK(refused == 1);              // one redo of tx 2: the walker's own
+    CHECK(refused == 1);  // one redo of tx 2: the walker's own
     CHECK(t->never_walk.redo.load() == 1);
     CHECK(t->ahead.ran.load() == 1);  // tx 2, by the pass-ahead walker
     CHECK(t->ahead_verdict(2) == ReuseTable::kPaRan);
@@ -5055,6 +5073,92 @@ TEST_CASE("Reuse: --walker-never: a redo given back leaves the walker's set; the
     CHECK(t->ahead_verdict(1) == ReuseTable::kPaNever);
     CHECK(t->take_ahead(1) != nullptr);
     run.finish();
+}
+
+TEST_CASE("Reuse: --walker-never: a retried tx comes late in the walker's set; given back, it still leaves it",
+          "[execution][reuse][respec][pa][wn]") {
+    const NeverFixture f;
+    const auto t = table_of(f.caps, Mode::kApply);
+    t->enable_ahead();
+    silkworm::RespecRun run{*t, *f.block, /*round3=*/true};
+    run.plan();
+    REQUIRE(t->never_queued(1));
+    REQUIRE(t->never_queued(2));
+    const silkworm::VersionMap* map = run.ahead_map();
+    REQUIRE(map != nullptr);
+    REQUIRE(t->claim_ahead(1));  // another walker holds tx 1 at the first scan: retried, so the set is {2, 1}
+    std::atomic<bool> cancel{false};
+    bool stale = false;
+    unsigned refused = 0;
+    run.never_stale_for_test = [&](uint32_t) { return stale; };
+    run.never_fail_for_test = [&](uint32_t, bool redo) {
+        refused += redo;
+        return redo;  // every redo refused: both slots go back
+    };
+    run.never_loop_probe_for_test = [&](unsigned it) {
+        if (it == 1) {
+            CHECK(t->publish_ahead(1, false));  // the other walker gives tx 1 back
+            stale = true;
+        }
+        if (it == 2) {
+            // the other walker takes tx 1 again and publishes; the pass feeds tx 0: the map moves
+            CHECK(t->claim_ahead(1));
+            t->slot_ahead(1) = *f.caps[1];
+            t->note_ahead(1, ReuseTable::kPaRan);
+            CHECK(t->publish_ahead(1, true));
+            TxCapture real = *f.caps[0];
+            t->on_executed(0, real);
+        }
+        if (it == 4) cancel.store(true);
+    };
+    {
+        RespecWorker w = f.worker(*map);
+        run.walk_never(w, cancel);
+    }
+    CHECK(t->never_walk.ran.load() == 2);
+    CHECK(refused == 2);  // tx 2 and tx 1 once each
+    CHECK(t->ahead_verdict(1) == ReuseTable::kPaRan);
+    CHECK(t->take_ahead(1) != nullptr);  // the other walker's capture: never reclaimed
+    run.finish();
+}
+
+TEST_CASE("Reuse: --walker-never: stress, both walkers and the pass live on the same slots",
+          "[execution][reuse][respec][pa][wn]") {
+    const NeverFixture f;
+    for (unsigned round = 0; round < 200; ++round) {
+        const auto t = table_of(f.caps, Mode::kApply);
+        t->enable_ahead();
+        silkworm::RespecRun run{*t, *f.block, /*round3=*/true};
+        run.plan();
+        const silkworm::VersionMap* map = run.ahead_map();
+        REQUIRE(map != nullptr);
+        std::atomic<bool> cancel{false}, pa_cancel{false};
+        std::atomic<unsigned> n{0};
+        run.never_stale_for_test = [&](uint32_t) { return (n.fetch_add(1) + round) % 2 == 0; };
+        run.never_fail_for_test = [&](uint32_t, bool redo) { return redo && (n.fetch_add(1) + round) % 3 == 0; };
+        std::thread wn{[&] {
+            RespecWorker w = f.worker(*map);
+            run.walk_never(w, cancel);
+        }};
+        std::thread pa{[&] {
+            RespecWorker w = f.worker(*map);
+            while (!pa_cancel.load()) run.walk_ahead(w, 1, pa_cancel);
+        }};
+        // the pass: each tx taken in order, what it did fed (the map moves under both walkers)
+        for (size_t i = 0; i < f.caps.size(); ++i) {
+            std::this_thread::sleep_for(std::chrono::microseconds(50 * ((round + i) % 5)));
+            (void)t->take_ahead(i);
+            TxCapture real = *f.caps[i];
+            t->on_executed(i, real);
+        }
+        pa_cancel.store(true);
+        pa.join();
+        cancel.store(true);
+        t->pass_all_ahead();
+        wn.join();
+        run.finish();
+        CHECK(t->never_walk.ran.load() <= 2);
+    }
 }
 
 // ---- [.][rebase-bench]: where the ser_rebase lap goes -----------------------------------------
