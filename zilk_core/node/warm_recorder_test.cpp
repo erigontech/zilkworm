@@ -208,8 +208,50 @@ TEST_CASE("warmrec wsn names the last snapshot's mode on the 10 blocks after it"
         }
         r.set_height(100 + kWarmSnapIoSpan + 1);
         CHECK(r.json().find("\"wsn\"") == std::string::npos);
+        // each later snapshot publishes its own mode and window together (random: direct at seq 2)
+        for (const uint64_t at : {uint64_t{300}, uint64_t{400}}) {
+            r.set_height(at);
+            const auto dn = r.dump();
+            REQUIRE(dn.ok);
+            for (uint64_t h = at + 1; h <= at + kWarmSnapIoSpan; ++h) {
+                r.set_height(h);
+                const std::string j = r.json();
+                const bool want = io != SnapIo::kBuffered;
+                CHECK((j.find("\"wsn\"") != std::string::npos) == want);
+                if (want) CHECK(j.find(std::string{"\"wsn\":\""} + snap_io_name(dn.io) + "\"") != std::string::npos);
+            }
+            r.set_height(at + kWarmSnapIoSpan + 1);
+            CHECK(r.json().find("\"wsn\"") == std::string::npos);
+        }
         (void)r.stop();
     }
+}
+
+TEST_CASE("warmrec a failed direct write retries that snapshot buffered", "[node][warmrec]") {
+    TempDb tmp{"wr_snapiofail"};
+    auto db = open_db(tmp);
+    fill(*db, 2, 0);
+    TempDir dir;
+    auto c = cfg_at(dir.path);
+    c.snap_io = SnapIo::kDirect;
+    c.snap_direct_fail_at = 0;  // the first chunk's write fails (ENOSPC)
+    WarmRecorder r{*db, c};
+    r.start(false);
+    read_keys(*db, 2, 0, 1);
+    r.set_height(200);
+    const auto d = r.dump();
+    REQUIRE(d.ok);  // the snapshot still lands, buffered
+    CHECK(d.io == SnapIo::kBuffered);  // the mode actually used
+    r.set_height(201);
+    const std::string j = r.json();
+    CHECK(j.find("\"wsn\":\"buffered\"") != std::string::npos);
+    CHECK(j.find("\"wsfb\":1") != std::string::npos);
+    c.snap_direct_fail_at = -1;
+    WarmRecorder r2{*db, c};  // a whole record: both keys load back
+    const auto l = r2.start(false);
+    CHECK(l.ok);
+    CHECK(l.keys == 2);
+    (void)r2.stop();
 }
 
 TEST_CASE("warmrec records backend reads, cache hits too, and ranks by decayed score", "[node][warmrec]") {
