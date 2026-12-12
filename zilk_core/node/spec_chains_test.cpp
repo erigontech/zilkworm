@@ -3998,7 +3998,7 @@ struct FanRig {
     evmc::address leaf, fan, kv, spin;
     static constexpr uint8_t kRounds = 48;
     static constexpr uint64_t kFanGas = 1'000'000;
-    static constexpr uint64_t kSpinGas = 29'000'000;
+    static constexpr uint64_t kSpinGas = 16'000'000;  // under the transaction gas cap (2^24)
     //! The root, and per round the CALL to the leaf, the DELEGATECALL and the value CALL.
     static constexpr uint32_t kJobs = 1 + 3 * kRounds;
 
