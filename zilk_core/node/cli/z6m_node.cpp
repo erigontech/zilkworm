@@ -693,7 +693,14 @@ void usage() {
         "                         (default 32; 0 = all of them). Each has a read on the\n"
         "                         drive: the NVMe answers at its usual latency to some\n"
         "                         16-32 reads in flight and slowly past that\n"
-        "                         (docs/host-exec/speed-loop.md)\n"
+        "                         (docs/host-exec/speed-loop.md). --io-width-choices\n"
+        "                         can lower it per block\n"
+        "  --io-width-choices <a,b,..> each block draws one of these widths (the most\n"
+        "                         prefetch readers and warm threads that take work; the\n"
+        "                         others idle for the block) and its VALID line has io_w.\n"
+        "                         Its own salted hash of the block number, independent of\n"
+        "                         the other random arms; caps --prefetch-threads and\n"
+        "                         --warm-width. For A/B in one run; every entry >= 1\n"
         "  --respec <on|off>\n"
         "                         run the transactions whose speculative capture the serial\n"
         "                         pass is predicted to find stale (a hot token balance, a pool,\n"
@@ -1275,6 +1282,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     uint32_t exec_start_cap_us = 0;      // --exec-start-cap-us (0 is a value: no wait)
     bool exec_start_cap_us_given = false;
     std::vector<uint32_t> exec_start_cap_us_choices;  // --exec-start-cap-us-choices a,b,c
+    std::vector<unsigned> io_width_choices;  // --io-width-choices a,b,c
     uint8_t reuse_mode = node_defaults::kReuseMode;
     bool reuse_given = false;           // --reuse-speculation was given
     bool spec_race = node_defaults::kSpecRace;              // --spec-race: the serial pass released at the cap, running beside the workers
@@ -1885,6 +1893,19 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                 uint32_t one = 0;
                 if (!uint_flag("--exec-start-cap-us-choices", v.substr(at, comma - at), 0, kAnyValue, one)) return 2;
                 exec_start_cap_us_choices.push_back(one);
+                if (comma == std::string::npos) break;
+                at = comma + 1;
+            }
+        }
+        else if (a == "--io-width-choices") {
+            const std::string v = next("--io-width-choices");
+            io_width_choices.clear();
+            size_t at = 0;
+            while (true) {
+                const size_t comma = v.find(',', at);
+                uint32_t one = 0;
+                if (!uint_flag("--io-width-choices", v.substr(at, comma - at), 1, kMaxThreads, one)) return 2;
+                io_width_choices.push_back(one);
                 if (comma == std::string::npos) break;
                 at = comma + 1;
             }
@@ -2546,6 +2567,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     else if (spec_race && exec_start_cap_ms == 0 && exec_start_cap_us_choices.empty())
         pc.exec_start_cap_us = node_defaults::kExecStartCapUs;  // the race's cap; an explicit ms/choices cap wins
     pc.exec_start_cap_us_choices = exec_start_cap_us_choices;
+    pc.io_width_choices = io_width_choices;
     pc.reuse_mode = reuse_mode;
     pc.spec_race = spec_race;
     pc.spec_race_wait_us = spec_race_wait_us;
@@ -2649,6 +2671,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("exec_start_cap_ms", pc.exec_start_cap_ms);
         pr("exec_start_cap_us", pc.exec_start_cap_us ? 1 + uint64_t{*pc.exec_start_cap_us} : 0);  // 0 = unset
         pr("exec_start_cap_us_choices", pc.exec_start_cap_us_choices.size());
+        pr("io_width_choices", pc.io_width_choices.size());
         pr("extent_prefault", u(pc.extent_prefault) + 8 * u(pc.extent_prefault_random));
         pr("fed_defer", pc.fed_defer + 2 * pc.fed_defer_random);
         pr("fixed_off_path", pc.fixed_off_path + 2 * pc.fixed_off_path_random);

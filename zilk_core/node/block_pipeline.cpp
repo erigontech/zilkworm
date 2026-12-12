@@ -1477,6 +1477,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             }
         }
     } certain_stop{certain_.get(), block.header.number, &certain_finished, &out};
+    // --io-width-choices: the block's cap on the prefetch readers and warm threads that take work; the rest idle.
+    const unsigned io_w = io_width_for(cfg_, block.header.number);
+    if (io_w != 0) out.io_w = io_w;
     // --log-detail's fa meter: cgroup and store-device start/end readings and the worker pools' schedstat.
     FaWindow fa_window{fa_meter_, out.fa, cfg_.log_detail,
                        cfg_.test_hooks != nullptr ? cfg_.test_hooks->fa_dir : std::string{},
@@ -2151,7 +2154,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         if (speculate) {
             // The pass: the block's sender chains, the workers set on the pool by the launcher thread, and
             // the barrier wait -- released when every worker has run, or at the cap (the race).
-            sp.launch(*spec_lim, t_pre);
+            sp.launch(*spec_lim, t_pre, io_w);
         }
         // The speculative read set's trie paths are prefetched while the real
         // execution runs; the fold's own prefetch below then only has the
@@ -2828,7 +2831,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             u.warm_mean = sm.mean_us;
             u.warm_span = sm.span_us;
             u.warm_tail = sm.tail_us;
-            u.warm_width = sp.shared_warm ? cfg_.warm_width : 0u;
+            u.warm_width = sp.shared_warm ? sp.warm_width : 0u;
             u.warm_peak = sp.warm_peak.load();
             if (sp.shared_warm && warm_queue) {
                 u.warm_yield_us = warm_queue->yield_us();
@@ -2984,7 +2987,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             if (!raw.empty()) {
                 std::atomic<size_t> next{0}, positions{0};
                 std::atomic<uint32_t> skipped{0};
-                const unsigned nt = std::min<unsigned>(pool_threads_->size(), cfg_.prefetch_threads);
+                unsigned nt = std::min<unsigned>(pool_threads_->size(), cfg_.prefetch_threads);
+                if (io_w != 0) nt = std::min(nt, io_w);  // --io-width-choices: the rest idle for this block
+                if (cfg_.test_hooks && cfg_.test_hooks->prefetch_width_probe_for_test)
+                    cfg_.test_hooks->prefetch_width_probe_for_test(nt);
                 pool_threads_->parallel_for(nt, [&](unsigned) {
                     const dbtrace::RoleScope prefetch_role{dbtrace::kRolePrefetch};
                     // The prefetch reads this block's state: on the overlay when
@@ -3753,7 +3759,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // --root-writes-only's after-reply work, on whichever thread commits the block, before the deferred witness: the
         // full fold (for the witness's node notes; a root disagreement is logged and counted on the next line), then the
         // write set, undo journal and body RLP. `h` is the block's state, node cache and sink; the caller keeps it alive.
-        auto late_work = [this, plan](BlockHeld& h, Block& blk, evmc_revision rev2, Bytes bal_row) -> BlockWriteSet {
+        auto late_work = [this, plan, io_w](BlockHeld& h, Block& blk, evmc_revision rev2, Bytes bal_row) -> BlockWriteSet {
             const dbtrace::RoleScope late_role{dbtrace::kRoleLateWork};
             // --warm-reads late: the read-only keys' paths, 32 wide on the pool, before the check below reads them; now: the
             // ones the join's stop left (the prefetch warms written keys only). No other thread uses the pool here: the
@@ -3766,7 +3772,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 if (h.spec_pass && (h.spec_pass->late_class || late_left) && h.warm_late_queue) {
                     const auto t_late0 = std::chrono::steady_clock::now();
                     std::atomic<uint32_t> warmed{0};
-                    const unsigned nt = std::min<unsigned>(pool_threads_->size(), kWarmLateWidth);
+                    // --io-width-choices: the block's cap, as for the warming before the reply.
+                    unsigned nt = std::min<unsigned>(pool_threads_->size(), kWarmLateWidth);
+                    if (io_w != 0) nt = std::min(nt, io_w);
                     pool_threads_->parallel_for(nt, [this, plan, &h, &warmed](unsigned) {
                         const dbtrace::RoleScope warm_role{dbtrace::kRoleWarmQueue};
                         auto rt = plan.on_overlay() ? db_.begin_read_overlay() : db_.begin_read();

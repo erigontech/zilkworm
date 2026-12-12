@@ -70,6 +70,7 @@ strict thresholds), printed so the windows stop re-deriving it. 1 = stalled,
 | `prefetched` | trie positions the prefetch touched |
 | `prewarm_keys` | trie paths the speculative pass produced |
 | `cap_us` | the serial-pass release cap asked for this block (`--exec-start-cap-us`, or the one `--exec-start-cap-us-choices` drew), counted from the start of the speculation stage, so read `us.spec_setup` beside it. Absent when neither flag is given, and on a block that is not speculated |
+| `io_w` | the width `--io-width-choices` drew for this block (a hash of its number, own salt): the most prefetch readers and warm threads that took work; the rest idled. Absent without the flag. Read `us.parts` `warm_width` for the warming's and `warm_peak` for the paths warmed at once |
 | `late_sweep` | 0 or 1: the block's `--respec-late-sweep random` draw (a hash of its number, independent of the cap's). Present only under `random`, on blocks that are speculated; the sweep runs only with the race and `--respec` |
 | `respec_plan_early` | 0 or 1: the block's `--respec-plan-begin-early` arm (on: 1; random: a hash of its number, own salt). Present with the flag on or random; 1: the plan's set-up ran in the spec barrier's wait, so `respec_begin_us` is off the engine thread's path (a plan that then could not run is undone) |
 
@@ -381,7 +382,7 @@ The speculative workers' trie-path warming over the whole pass, after
 | `warm_max` / `warm_mean` | the busiest thread's time inside warm calls and the mean over the threads that warmed |
 | `warm_span` | from the pass's start to the end of the last warm anywhere (the critical path of the warming) |
 | `warm_tail` | from the last worker's last transaction to the end of the last warm, 0 if that came first (what the join before the fold can have to wait for) |
-| `warm_width` | Config::warm_width when a queue ran (0: none) |
+| `warm_width` | the width the warming's queue ran with this block: Config::warm_width, lowered by `--io-width-choices` (`io_w`) when that is smaller (0: no queue ran) |
 | `warm_peak` | the most paths being warmed at the same moment (each one has a read on the drive at most: the queue depth the warming added) |
 | `warm_yield_us` | `--warm-yield`: us summed over the drains the switch ended, each its time in the way (from the switch, or the drain's own start, to its leave): what the join waited for instead of the whole tail |
 | `warm_yield_jobs` | `--warm-yield`: paths left unwarmed when the switch was cleared (the queue's rest then; the rest of a chunk a drain stopped in is put back), which no drain walked: the prefetch walks what the reply needs |

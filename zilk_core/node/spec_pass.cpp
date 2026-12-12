@@ -804,7 +804,7 @@ void SpecPass::chain_warm(const HostDb::Txn& txn, unsigned t) {
     }
 }
 
-void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
+void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre, unsigned io_width) {
     spec_race = reuse_table && cfg.spec_race;
     const unsigned W = static_cast<unsigned>(
         std::min<size_t>(cfg.prewarm_threads, block.transactions.size()));
@@ -886,12 +886,18 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
     spec_slots.resize(W);
     if (wjm != nullptr) wjm->size(W);  // before any worker reads its slot
     if (shared_warm) {
-        warm_queue.emplace(spawned, W, &spec_cancel, cfg.warm_width);  // the written keys' paths: before the reply
+        // --io-width-choices: the block's cap lowers each queue's own width (a width of 0 is no limit, so the cap
+        // itself is the width then).
+        const unsigned warm_w = io_width == 0 ? cfg.warm_width
+                               : (cfg.warm_width == 0 ? io_width : std::min(cfg.warm_width, io_width));
+        warm_width = warm_w;
+        warm_queue.emplace(spawned, W, &spec_cancel, warm_w);  // the written keys' paths: before the reply
         // --warm-reads: the read-only keys' paths, on their own queue. A width at or above the drainers binds nothing,
         // so late mode is 32-wide when the pool is larger; now-mode keeps warm_queue's geometry.
         late_class = warm_reads_late_for(cfg, block.header.number);
-        if (late_class) warm_late.emplace(spawned, pool_threads.size(), &spec_cancel, kWarmLateWidth);
-        else warm_late.emplace(spawned, W, &spec_cancel, cfg.warm_width);  // now-mode: the one queue's width
+        if (late_class) warm_late.emplace(spawned, pool_threads.size(), &spec_cancel,
+                                          io_width == 0 ? kWarmLateWidth : std::min(kWarmLateWidth, io_width));
+        else warm_late.emplace(spawned, W, &spec_cancel, warm_w);  // now-mode: the one queue's width
         // The arm is --warm-reads' own: armcheck pairs the flag's draws.
         if (cfg.warm_reads_late || cfg.warm_reads_random) out.warm_reads_arm = warm_reads_late_for(cfg, block.header.number);
     }

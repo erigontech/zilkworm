@@ -49,6 +49,7 @@ inline constexpr uint64_t kPassAheadSalt = 0x1d8e4e27c47d124full;
 inline constexpr uint64_t kWalkerNeverSalt = 0x5be0cd19137e2179ull;
 inline constexpr uint64_t kPoolSendersSalt = 0x6b1f9d2c47e8a305ull;
 inline constexpr uint64_t kPlanBeginEarlySalt = 0x1d8e5a9b3c72f046ull;
+inline constexpr uint64_t kIoWidthSalt = 0x7b1e5f3a9c2d4806ull;
 
 //! --respec-late-sweep random: the block's arm (1 = sweep kept going).
 inline bool late_sweep_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kLateSweepSalt) & 1) != 0; }
@@ -56,6 +57,10 @@ inline bool read_memo_arm(uint64_t block_number) noexcept { return (splitmix64(b
 //! --exec-start-cap-us-choices: the block's index into the list (its own coin, independent of the other arms).
 inline uint64_t exec_start_cap_arm(uint64_t block_number, uint64_t n) noexcept {
     return splitmix64(block_number ^ kExecStartCapSalt) % n;
+}
+//! --io-width-choices: the block's index into the list (its own coin, independent of the other arms).
+inline uint64_t io_width_arm(uint64_t block_number, uint64_t n) noexcept {
+    return splitmix64(block_number ^ kIoWidthSalt) % n;
 }
 //! --loop-code-ref random: the block's arm (1 = code bodies kept by reference).
 inline bool loop_code_ref_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kLoopCodeRefSalt) & 1) != 0; }
