@@ -1587,16 +1587,19 @@ class RespecRun {
         if (!worker.ok()) return;
         auto& wn = table_.never_walk;
         std::vector<uint8_t> seen;
-        std::vector<uint32_t> mine;  // published by this walker, ascending
+        std::vector<uint32_t> mine;  // published by this walker and not given back since, ascending
+        std::vector<uint32_t> gone;  // ... given back by a redo, this refresh
         try {
             seen.assign(n_, 0);
             mine.reserve(n_);
+            gone.reserve(n_);
         } catch (...) {
             return;
         }
         const auto stop = [&] { return cancel.load(std::memory_order_relaxed) || spent_wn_ >= kNeverGasBudget; };
         uint64_t gen_seen = UINT64_MAX;
-        while (!stop()) {
+        for (unsigned it = 0; !stop(); ++it) {
+            if (never_loop_probe_for_test) never_loop_probe_for_test(it);
             const bool last = sweep_done();  // a scan that starts after the sweep's end sees every decision
             bool again = false;              // a tx another walker held: once more
             const size_t cur = table_.serial_cursor();
@@ -1620,12 +1623,20 @@ class RespecRun {
                     if (table_.ahead_passed(tx)) continue;
                     pending = true;
                     if (!table_.reclaim_ahead(tx)) continue;  // the slot is the walker's while it looks
-                    if (!never_stale(tx)) {
+                    if (!(never_stale_for_test ? never_stale_for_test(tx) : never_stale(tx))) {
                         if (!table_.publish_ahead(tx, true)) wn.late.fetch_add(1, std::memory_order_relaxed);
                         continue;
                     }
                     wn.redo.fetch_add(1, std::memory_order_relaxed);
-                    (void)never_one(worker, tx, true);
+                    if (!never_one(worker, tx, true)) gone.push_back(tx);  // the slot is not the walker's any more
+                }
+                if (!gone.empty()) {
+                    mine.erase(std::remove_if(mine.begin(), mine.end(),
+                                              [&](uint32_t t) {
+                                                  return std::binary_search(gone.begin(), gone.end(), t);
+                                              }),
+                               mine.end());
+                    gone.clear();
                 }
             } else {
                 pending = std::any_of(mine.begin(), mine.end(), [&](uint32_t tx) { return !table_.ahead_passed(tx); });
@@ -1634,6 +1645,11 @@ class RespecRun {
             std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
     }
+
+    //! Tests only: the walker's loop start (its count); a refresh's staleness answer; a run refused (tx, redo).
+    std::function<void(unsigned)> never_loop_probe_for_test;
+    std::function<bool(uint32_t)> never_stale_for_test;
+    std::function<bool(uint32_t, bool)> never_fail_for_test;
 
     //! --walker-never: the gas its published runs may use per block.
     static constexpr uint64_t kNeverGasBudget = 30'000'000;
@@ -1666,12 +1682,16 @@ class RespecRun {
                     cap = TxCapture{};
                     tried = true;
                     table_.note_ahead(tx, ReuseTable::kPaNever);  // before the publish the pass may take
-                    made = worker.run(tx, txn, cap, mark, ReuseTable::kAheadPassed);
+                    made = never_fail_for_test && never_fail_for_test(tx, redo)
+                               ? false
+                               : worker.run(tx, txn, cap, mark, ReuseTable::kAheadPassed);
                 }
             }
         } catch (...) {
             made = false;
         }
+        // given back: no kPaNever left behind for another walker's capture of tx (set before the slot is free)
+        if (!made && (tried || redo)) table_.note_ahead(tx, ReuseTable::kPaRefused);
         if (!table_.publish_ahead(tx, made)) {
             if (tried) {
                 wn.late.fetch_add(1, std::memory_order_relaxed);
@@ -1679,10 +1699,7 @@ class RespecRun {
             }
             return false;
         }
-        if (!made) {
-            if (tried) table_.note_ahead(tx, ReuseTable::kPaRefused);
-            return false;
-        }
+        if (!made) return false;
         const TxCapture& cap = table_.slot_ahead(tx);
         spent_wn_ += cap.gas_used;
         if (!redo) wn.ran.fetch_add(1, std::memory_order_relaxed);
