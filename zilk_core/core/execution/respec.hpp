@@ -520,6 +520,15 @@ class VersionMap {
         }
         return out;
     }
+    //! The versions of an account, (tx, kind), ascending (for tests).
+    std::vector<std::pair<uint32_t, uint8_t>> versions_of(const evmc::address& a) const {
+        const Guard lk{*this};
+        std::vector<std::pair<uint32_t, uint8_t>> out;
+        if (const AcctHist* h = find(a)) {
+            for (const auto& v : h->v) out.emplace_back(v.tx, static_cast<uint8_t>(v.kind));
+        }
+        return out;
+    }
 
   private:
     struct AcctHist {

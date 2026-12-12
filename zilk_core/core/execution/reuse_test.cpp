@@ -4086,12 +4086,10 @@ std::string plans_differ(const Scenario& sc, const Block& block, const Captures&
             const bool fx = off.map().account_before(a, i, x);
             const bool fy = on.map().account_before(a, i, y);
             if (fx != fy) {
-                const auto wa = off.map().writers_of(a);
-                const auto wb = on.map().writers_of(a);
-                std::string ws = " writers off";
-                for (const uint32_t w : wa) ws += " " + std::to_string(w);
+                std::string ws = " versions off";
+                for (const auto& [t, kk] : off.map().versions_of(a)) ws += " " + std::to_string(t) + ":" + std::to_string(kk);
                 ws += " on";
-                for (const uint32_t w : wb) ws += " " + std::to_string(w);
+                for (const auto& [t, kk] : on.map().versions_of(a)) ws += " " + std::to_string(t) + ":" + std::to_string(kk);
                 out.add("before tx " + std::to_string(i) + ", account " + hex(a) + (fx ? " off-only" : " on-only") + ws);
                 break;
             }
