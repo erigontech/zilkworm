@@ -4086,7 +4086,13 @@ std::string plans_differ(const Scenario& sc, const Block& block, const Captures&
             const bool fx = off.map().account_before(a, i, x);
             const bool fy = on.map().account_before(a, i, y);
             if (fx != fy) {
-                out.add("before tx " + std::to_string(i) + ", account " + hex(a) + (fx ? " off-only" : " on-only"));
+                const auto wa = off.map().writers_of(a);
+                const auto wb = on.map().writers_of(a);
+                std::string ws = " writers off";
+                for (const uint32_t w : wa) ws += " " + std::to_string(w);
+                ws += " on";
+                for (const uint32_t w : wb) ws += " " + std::to_string(w);
+                out.add("before tx " + std::to_string(i) + ", account " + hex(a) + (fx ? " off-only" : " on-only") + ws);
                 break;
             }
             if (fx && (x.exists != y.exists || x.nonce != y.nonce || x.balance != y.balance ||
