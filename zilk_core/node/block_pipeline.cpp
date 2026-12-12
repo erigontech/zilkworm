@@ -2492,6 +2492,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 r.late_txs = respec->late_txs();
                 r.late_queued = respec->late_queued();
                 r.late_us = us(respec->late_sweep_ns());
+                if (respec->sweep_meter()) {  // --sweep-meter: the plan sweep's split, 1 marks it metered
+                    r.sw = 1;
+                    r.sw_pred_us = us(respec->sw_pred_ns());
+                    r.sw_add_us = us(respec->sw_add_ns());
+                    r.sw_deps_us = us(respec->sw_deps_ns());
+                    r.sw_jobs_us = us(respec->sw_jobs_ns());
+                }
                 if (respec->round3()) {
                     // The third round's own figures, beside the second's (the fields say what each counts).
                     r.r3 = 1;

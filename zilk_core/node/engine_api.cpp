@@ -648,6 +648,13 @@ std::string respec_parts_json(const BlockPipeline::Outcome& out) {
     put("late_txs", r.late_txs);
     put("late_queued", r.late_queued);
     put("late_us", r.late_us);
+    if (r.sw != 0) {  // --sweep-meter: the plan sweep's split, before the third round's figures
+        put("sw", r.sw);
+        put("sw_pred_us", r.sw_pred_us);
+        put("sw_add_us", r.sw_add_us);
+        put("sw_deps_us", r.sw_deps_us);
+        put("sw_jobs_us", r.sw_jobs_us);
+    }
     if (r.r3 != 0) {  // the third round ran for this block (--respec-rounds 3): its figures beside the second's
         put("r3", r.r3);
         put("r3_predicted", r.r3_predicted);
