@@ -719,7 +719,8 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
                                       .snapshot_s = cfg_.warm_record_snapshot_s, .engine_cpu = cfg_.engine_cpu,
                                       .page_rewarm = !cfg_.warm_refill,  // the refill replaces the page rewarm
                                       .track_writes = cfg_.warm_refill,
-                                      .record_ahead_max = cfg_.warm_record_ahead_max},
+                                      .record_ahead_max = cfg_.warm_record_ahead_max,
+                                      .snap_io = cfg_.warm_snap_io},
             &busy_, &pool_round_);
         const auto l = warm_rec_->start();
         sys_println(std::string{"{\"warmrec\":\"load\",\"ok\":"} + (l.ok ? "true" : "false") +
@@ -818,9 +819,13 @@ BlockPipeline::~BlockPipeline() {
     reaper_.reset();  // frees whatever blocks still wait there, before anything they refer to goes
     if (warm_rec_) {  // the commit has landed: the dump's head is the store's
         const auto d = warm_rec_->stop();
+        const std::string io = cfg_.warm_snap_io == SnapIo::kBuffered  // buffered keeps the line as it was
+                               ? std::string{}
+                               : ",\"io\":\"" + std::string{snap_io_name(d.io)} +
+                                     "\",\"seq\":" + std::to_string(d.seq) + ",\"bytes\":" + std::to_string(d.bytes);
         sys_println(std::string{"{\"warmrec\":\"dump\",\"ok\":"} + (d.ok ? "true" : "false") +
                     ",\"head\":" + std::to_string(d.head) + ",\"keys\":" + std::to_string(d.keys) +
-                    ",\"mib\":" + std::to_string(d.bytes >> 20) + ",\"ms\":" + std::to_string(d.ms) +
+                    ",\"mib\":" + std::to_string(d.bytes >> 20) + ",\"ms\":" + std::to_string(d.ms) + io +
                     ",\"why\":\"" + dbtrace::json_escape(d.why) + "\"}");
     }
     // Every thread that probes or inserts (commit, batch flush, pool, rewarm) is joined:
