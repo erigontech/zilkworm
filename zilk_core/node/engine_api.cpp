@@ -1802,6 +1802,8 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                            ",\"nocap_ahead_early\":" + std::to_string(job.out.us.nocap_ahead_early) +
                                            ",\"nocap_ahead_wide\":" + std::to_string(job.out.us.nocap_ahead_wide) +
                                            ",\"nocap_ahead_cut\":" + std::to_string(job.out.us.nocap_ahead_cut) +
+                                           ",\"nocap_ahead_skip\":" + std::to_string(job.out.us.nocap_ahead_skip) +
+                                           ",\"nocap_ahead_lat_us\":" + std::to_string(job.out.us.nocap_ahead_lat_us) +
                                            ",\"nocap_ahead_jobs\":" + std::to_string(job.out.us.nocap_ahead_jobs) +
                                            ",\"nocap_ahead_drop\":" + std::to_string(job.out.us.nocap_ahead_drop) +
                                            ",\"nocap_ahead_reads\":" + std::to_string(job.out.us.nocap_ahead_reads) +

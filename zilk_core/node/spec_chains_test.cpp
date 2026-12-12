@@ -975,6 +975,7 @@ struct RigOptions {
     bool nocap_ahead{false};         //!< Config::nocap_ahead (min gas 100,000)
     bool nocap_ahead_random{false};  //!< Config::nocap_ahead_random
     uint32_t nocap_ahead_wide_at{32};  //!< Config::nocap_ahead_wide_at
+    bool nocap_ahead_adapt{false};     //!< Config::nocap_ahead_adapt (the node's default is on)
     uint64_t chain_warm_min_gas{50'000}, chain_warm_chain_gas{200'000};  //!< test-sized thresholds
     size_t flat_cache_bytes{0};      //!< Config::flat_cache_bytes (0: off)
     bool read_memo{false};           //!< Config::read_memo
@@ -1042,6 +1043,7 @@ struct Rig {
         pc.nocap_ahead_threads = 4;
         pc.nocap_ahead_min_gas = 100'000;
         pc.nocap_ahead_wide_at = o.nocap_ahead_wide_at;
+        pc.nocap_ahead_adapt = o.nocap_ahead_adapt;
         pc.walker_never = o.walker_never;
         pc.walker_never_random = o.walker_never_random;
         pc.overcap_chains = o.overcap;
@@ -4331,4 +4333,49 @@ TEST_CASE("BlockPipeline: --nocap-ahead: a walk with no loop of calls stays on t
         CHECK(outs[2].us.nocap_ahead_cut == 0);
         CHECK(outs[2].us.nocap_ahead_jobs == kAll);
     }
+}
+
+TEST_CASE("BlockPipeline: --nocap-ahead-adapt: a kind that stalled the pass and whose walk found cold reads is walked from "
+          "the pass's start the next time; one whose walk found next to nothing is not walked again",
+          "[node][spec][pipeline][race][nocap-ahead]") {
+    FanRig f;
+    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000, .exec_start_cap_ms = 1,
+                  .race_serial = true};
+    on.nocap_ahead = true;
+    on.nocap_ahead_adapt = true;
+    f.rigs.add("control", {.workers = 4, .reuse = 2});
+    f.rigs.add("adapt", on);
+    f.deploy();
+    for (auto& r : f.rigs.rigs) {
+        r->probe->slow_us.store(60'000);
+        r->hooks.nocap_ahead_hold_us = 30'000;  // the pass's run of the tx: a stall by any measure
+    }
+    // The fan: not seen -> walked when the pass reaches it (gas over the floor); it stalled and its walk read plenty
+    // -> from the pass's start in the next blocks.
+    for (auto& r : f.rigs.rigs) r->probe->slow_at.store(0);
+    for (size_t blk = 0; blk < 3; ++blk) {
+        const auto outs = f.fan_block();
+        CHECK(outs[1].us.nocap_ahead_txs == 1);
+        CHECK(outs[1].us.nocap_ahead_early == (blk == 0 ? 0u : 1u));
+        CHECK(outs[1].us.nocap_ahead_jobs == FanRig::kJobs);
+        CHECK(outs[1].us.nocap_ahead_skip == 0);
+        CHECK(outs[1].us.nocap_ahead_lat_us >= 50);
+    }
+    // The kv copy: walked once (not seen), its walk reads three keys -> known, not worth it: the pass runs it alone.
+    for (auto& r : f.rigs.rigs) r->probe->slow_at.store(1);
+    FanRig::Txs b1;
+    b1.push(f.call(5, f.kv, 0, 60'000, /*data=*/false), kKvSetGas, true);
+    b1.push(f.call(2, f.kv, 0, 150'000), kKvCopyGas, true);
+    f.transfers(b1, {0, 1});
+    const auto o1 = f.run(b1.txs, b1.used, b1.ok);
+    CHECK(o1[1].us.nocap_ahead_txs == 1);
+    CHECK(o1[1].us.nocap_ahead_skip == 0);
+    for (auto& r : f.rigs.rigs) r->probe->slow_at.store(0);
+    FanRig::Txs b2;
+    b2.push(f.call(2, f.kv, 0, 150'000), kKvCopyAgainGas, true);
+    f.transfers(b2, {0, 1, 5});
+    const auto o2 = f.run(b2.txs, b2.used, b2.ok);
+    CHECK(o2[1].us.nocap_ahead_txs == 0);
+    CHECK(o2[1].us.nocap_ahead_skip == 1);
+    CHECK(o2[1].us.nocap_ahead_jobs == 0);
 }

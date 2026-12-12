@@ -16,6 +16,14 @@
 // wide: every worker takes its frames. A transaction that calls a few contracts adds one read in flight, not 16:
 // on a drive whose latency grows with its queue the pass's own reads paid for the difference.
 //
+// Which (adapt): learned in this run, per kind of transaction (recipient + selector), nothing known in advance.
+//   stall = what the pass paid when it ran the kind itself, plus what its walk read beside it (EWMA, us)
+//   yield = cold reads its walks found (EWMA)
+//   worth walking = stall >= kWorthReads read latencies (the walkers' own, measured) AND yield >= kWorthReads
+// A kind the workers always capture in time never stalls the pass and is never walked; one whose walks find the
+// state warm stops being walked; one that stalls the pass is walked from the pass's start the next time. A kind not
+// seen yet is walked when the pass reaches it, if its gas limit is over the floor.
+//
 // When: at the pass's start for the heaviest transactions still without a capture (their worker's reads are warmed
 // too, so the capture may come in time), and at the pass's arrival for any other it runs itself. A walk ends when
 // the pass has run its transaction or a worker has published it.
@@ -56,6 +64,8 @@ class NocapAhead {
     static constexpr size_t kMaxQueued = size_t{32} << 20;  //!< bytes of calldata queued at once
     static constexpr unsigned kMaxEarly = 4;          //!< of kMaxRuns, started before the pass (start_pending)
     static constexpr uint32_t kNarrowJobs = 16;       //!< frames a walk may run before it has gone wide
+    static constexpr uint32_t kWorthReads = 16;       //!< adapt: a kind is walked for a stall or a yield of this many reads
+    static constexpr size_t kKinds = 1024;            //!< adapt: kinds remembered (direct-mapped)
 
     //! What a block's jobs read. Everything outlives disarm().
     struct Ctx {
@@ -69,6 +79,7 @@ class NocapAhead {
         uint64_t min_gas{0};  //!< a transaction's gas limit below this is not walked
         const silkworm::ReuseTable* table{nullptr};  //!< the pass's place and the published captures (moot walks)
         uint32_t wide_at{0};  //!< frames queued by a walk before every worker takes them (0: wide from the start)
+        bool adapt{false};    //!< which transactions are walked is learned (see above); false: gas limit >= min_gas
     };
 
     //! One block's figures.
@@ -77,6 +88,8 @@ class NocapAhead {
         uint32_t early{0};    //!< of those, started before the pass reached them
         uint32_t wide{0};     //!< walks that went wide
         uint32_t cut{0};      //!< walks dropped narrow, at kNarrowJobs frames
+        uint32_t skipped{0};  //!< adapt: transactions the pass ran itself whose kind was known not to be worth a walk
+        uint32_t lat_us{0};   //!< adapt: the walkers' read latency (EWMA, us); a kind's stall is weighed against it
         uint32_t jobs{0};     //!< frames run
         uint32_t dropped{0};  //!< calls and transactions over a cap, or lost to a failed set-up
         uint32_t reads{0};    //!< reads of the jobs that reached the database
@@ -97,7 +110,8 @@ class NocapAhead {
 
     //! Before the serial pass.
     void arm(Ctx ctx) noexcept;
-    //! Right after arm(): the heaviest transactions (by gas limit) whose capture a worker has not published yet.
+    //! Right after arm(): of the transactions whose capture a worker has not published yet, the kMaxEarly with the
+    //! largest learned stall that are worth a walk (adapt), or the heaviest by gas limit.
     void start_pending() noexcept;
     //! The pass is about to run transaction i with no capture (a walk start_pending began goes on).
     void start(size_t i) noexcept;
@@ -120,6 +134,15 @@ class NocapAhead {
         std::deque<Job> q;   // mu_
         uint32_t ran{0};     // mu_: frames taken
         bool wide{false};    // mu_
+        std::atomic<uint64_t> walk_ns{0};  //!< its frames' time off the CPU (reads), summed over the workers
+        std::atomic<uint32_t> reads{0};    //!< its frames' reads that reached the database
+        uint64_t pass_ns{0};               //!< engine thread: what the pass's own run of the transaction took (0: none)
+    };
+    //! adapt: one kind of transaction, as this run has seen it. key 0: empty.
+    struct Kind {
+        uint64_t key{0};
+        uint32_t stall_us{0};
+        uint32_t yield{0};
     };
     struct Hook;
 
@@ -127,6 +150,12 @@ class NocapAhead {
     void serve() noexcept;
     bool spawn(Run& run, const evmc_message& msg) noexcept;
     bool moot(Run& run) noexcept;
+    bool launch(size_t i) noexcept;                  // engine thread: a walk of transaction i; false: none started
+    static uint64_t kind_key(const silkworm::Transaction& txn) noexcept;
+    uint32_t worth_us() const noexcept { return kWorthReads * lat_us_; }
+    //! engine thread: 1 worth a walk, 0 known and not worth one, -1 not seen yet.
+    int worth(const silkworm::Transaction& txn) const noexcept;
+    void learn(uint64_t key, uint64_t pass_ns, uint64_t walk_ns, uint32_t reads, bool walked) noexcept;
     bool eligible_() const noexcept;                 // mu_ held: a frame some worker may take now
     bool take_(Job& job, bool& narrow) noexcept;     // mu_ held
     void release_(Run& run) noexcept;                // mu_ held: drops its queued frames
@@ -142,6 +171,13 @@ class NocapAhead {
     std::array<Run, kMaxRuns> runs_;
     unsigned n_runs_{0};     // written by the engine thread under mu_; the workers read it under mu_
     std::atomic<uint32_t> txs_{0}, early_{0}, wide_{0}, cut_{0}, jobs_{0}, dropped_{0}, reads_{0};
+    std::atomic<uint64_t> off_cpu_ns_{0};  // the block's frames' time off the CPU
+    // adapt, engine thread only; kept across blocks
+    std::array<Kind, kKinds> kinds_{};
+    uint32_t lat_us_{100};   // the walkers' read latency, EWMA; clamped to [50, 2000]
+    uint32_t skipped_{0};
+    size_t pass_tx_{0};      // the transaction the pass is running itself, and since when
+    int64_t pass_t0_ns_{0};
     std::atomic<uint64_t> ns_{0}, cpu_ns_{0}, jobs_total_{0};
     int engine_cpu_{-1};
     std::vector<std::thread> threads_;

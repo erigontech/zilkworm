@@ -61,44 +61,103 @@ void NocapAhead::arm(Ctx ctx) noexcept {
     armed_ = ctx_.db != nullptr && ctx_.block != nullptr && ctx_.chain != nullptr;
 }
 
+uint64_t NocapAhead::kind_key(const silkworm::Transaction& txn) noexcept {
+    uint64_t a = 0, d = 0;
+    if (txn.to) std::memcpy(&a, txn.to->bytes + 12, 8);
+    if (!txn.data.empty()) std::memcpy(&d, txn.data.data(), std::min<size_t>(txn.data.size(), 4));
+    uint64_t z = (a ^ (d << 32) ^ (d >> 7)) + 0x9e3779b97f4a7c15ull;  // splitmix64
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    z ^= z >> 31;
+    return z != 0 ? z : 1;
+}
+
+int NocapAhead::worth(const silkworm::Transaction& txn) const noexcept {
+    const uint64_t key = kind_key(txn);
+    const Kind& k = kinds_[key % kKinds];
+    if (k.key != key) return -1;
+    return k.stall_us >= worth_us() && k.yield >= kWorthReads ? 1 : 0;
+}
+
+void NocapAhead::learn(uint64_t key, uint64_t pass_ns, uint64_t walk_ns, uint32_t reads, bool walked) noexcept {
+    const auto us = [](uint64_t ns) { return static_cast<uint32_t>(std::min<uint64_t>(ns / 1000, UINT32_MAX / 8)); };
+    // what the pass would have paid alone: its own run, and the reads its walk made beside it
+    const uint32_t stall = us(pass_ns) + us(walk_ns);
+    Kind& k = kinds_[key % kKinds];
+    if (k.key != key) {
+        if (pass_ns == 0 || stall < worth_us()) return;  // nothing to remember
+        k = {key, stall, walked ? reads : kWorthReads};  // unwalked: its first walk is on trust
+        return;
+    }
+    if (pass_ns != 0) k.stall_us = (3 * k.stall_us + stall) / 4;
+    if (walked) k.yield = (3 * k.yield + std::min<uint32_t>(reads, UINT32_MAX / 8)) / 4;
+}
+
 void NocapAhead::start_pending() noexcept {
     if (ctx_.block == nullptr || ctx_.table == nullptr) return;
     using State = silkworm::ReuseTable::CaptureState;
-    std::array<size_t, kMaxEarly> top{};  // by gas limit, heaviest first
+    std::array<size_t, kMaxEarly> top{};  // by weight, heaviest first
+    std::array<uint64_t, kMaxEarly> wt{};
     unsigned n = 0;
     const auto& txs = ctx_.block->transactions;
     for (size_t i = 0; i < txs.size(); ++i) {
-        if (txs[i].gas_limit < ctx_.min_gas || ctx_.table->capture_state(i) != State::kPending) continue;
+        if (ctx_.table->capture_state(i) != State::kPending || !txs[i].to) continue;
+        uint64_t w = txs[i].gas_limit;
+        if (ctx_.adapt) {
+            if (worth(txs[i]) != 1) continue;
+            w = kinds_[kind_key(txs[i]) % kKinds].stall_us;
+        } else if (w < ctx_.min_gas) {
+            continue;
+        }
         unsigned at = n;
-        while (at > 0 && txs[top[at - 1]].gas_limit < txs[i].gas_limit) --at;
+        while (at > 0 && wt[at - 1] < w) --at;
         if (at == kMaxEarly) continue;
-        for (unsigned k = std::min(n, kMaxEarly - 1); k > at; --k) top[k] = top[k - 1];
+        for (unsigned k = std::min(n, kMaxEarly - 1); k > at; --k) {
+            top[k] = top[k - 1];
+            wt[k] = wt[k - 1];
+        }
         top[at] = i;
+        wt[at] = w;
         n = std::min(n + 1, kMaxEarly);
     }
     for (unsigned k = 0; k < n; ++k) {
-        const unsigned before = n_runs_;
-        start(top[k]);
-        if (n_runs_ != before) early_.fetch_add(1, std::memory_order_relaxed);
+        if (launch(top[k])) early_.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
 void NocapAhead::start(size_t i) noexcept {
     if (ctx_.block == nullptr || i >= ctx_.block->transactions.size()) return;
+    pass_tx_ = i;
+    pass_t0_ns_ = std::chrono::steady_clock::now().time_since_epoch().count();
     const auto& txn = ctx_.block->transactions[i];
-    const auto sender = txn.sender();
-    if (!txn.to || !sender || txn.gas_limit < ctx_.min_gas) return;
     for (unsigned r = 0; r < n_runs_; ++r) {
         if (runs_[r].tx == i) return;  // walked already (start_pending)
     }
+    if (ctx_.adapt) {
+        const int w = worth(txn);
+        if (w == 0) ++skipped_;
+        if (w == 0 || (w < 0 && txn.gas_limit < ctx_.min_gas)) return;
+    } else if (txn.gas_limit < ctx_.min_gas) {
+        return;
+    }
+    (void)launch(i);
+}
+
+bool NocapAhead::launch(size_t i) noexcept {
+    const auto& txn = ctx_.block->transactions[i];
+    const auto sender = txn.sender();
+    if (!txn.to || !sender) return false;
     if (n_runs_ == kMaxRuns) {
         dropped_.fetch_add(1, std::memory_order_relaxed);
-        return;
+        return false;
     }
     Run& run = runs_[n_runs_];
     run.tx = i;
     run.stop.store(0, std::memory_order_relaxed);
     run.spawned.store(1, std::memory_order_relaxed);
+    run.walk_ns.store(0, std::memory_order_relaxed);
+    run.reads.store(0, std::memory_order_relaxed);
+    run.pass_ns = 0;
     Job job;
     job.run = &run;
     job.msg.kind = EVMC_CALL;
@@ -111,22 +170,36 @@ void NocapAhead::start(size_t i) noexcept {
     job.msg.value = intx::be::store<evmc::uint256be>(txn.value);
     try {
         const std::lock_guard lk{mu_};
-        if (!armed_) return;
+        if (!armed_) return false;
         run.ran = 0;
         run.wide = ctx_.wide_at == 0;
         run.q.push_back(std::move(job));
         ++n_runs_;
     } catch (...) {
         dropped_.fetch_add(1, std::memory_order_relaxed);
-        return;
+        return false;
     }
     txs_.fetch_add(1, std::memory_order_relaxed);
     work_cv_.notify_one();
+    return true;
 }
 
 void NocapAhead::done(size_t i) noexcept {
+    const uint64_t pass_ns =
+        pass_tx_ == i && pass_t0_ns_ != 0
+            ? static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count() - pass_t0_ns_)
+            : 0;
+    pass_t0_ns_ = 0;
+    bool walked = false;
     for (unsigned r = 0; r < n_runs_; ++r) {
-        if (runs_[r].tx == i) runs_[r].stop.store(1, std::memory_order_relaxed);
+        if (runs_[r].tx != i) continue;
+        runs_[r].stop.store(1, std::memory_order_relaxed);
+        runs_[r].pass_ns = std::max<uint64_t>(pass_ns, 1);
+        walked = true;
+    }
+    // adapt: an unwalked kind that stalled the pass is remembered here; a walked one when its walk has ended (disarm)
+    if (!walked && ctx_.adapt && ctx_.block != nullptr && i < ctx_.block->transactions.size() && pass_ns != 0) {
+        learn(kind_key(ctx_.block->transactions[i]), pass_ns, 0, 0, false);
     }
 }
 
@@ -142,17 +215,34 @@ NocapAhead::Stats NocapAhead::disarm() noexcept {
         q_bytes_ = 0;
         idle_cv_.wait(lk, [&] { return busy_ == 0; });
         narrow_busy_ = false;
+    }
+    Stats s;
+    s.reads = reads_.exchange(0, std::memory_order_relaxed);
+    const uint64_t off_cpu = off_cpu_ns_.exchange(0, std::memory_order_relaxed);
+    if (ctx_.adapt && ctx_.block != nullptr) {  // the workers are idle: the walks' figures are final
+        if (s.reads >= kWorthReads) {
+            const uint64_t lat = std::clamp<uint64_t>(off_cpu / 1000 / s.reads, 50, 2000);
+            lat_us_ = static_cast<uint32_t>((7 * lat_us_ + lat) / 8);
+        }
+        for (unsigned r = 0; r < n_runs_; ++r) {
+            const Run& run = runs_[r];
+            learn(kind_key(ctx_.block->transactions[run.tx]), run.pass_ns, run.walk_ns.load(std::memory_order_relaxed),
+                  run.reads.load(std::memory_order_relaxed), true);
+        }
+        s.skipped = std::exchange(skipped_, 0u);
+        s.lat_us = lat_us_;
+    }
+    {
+        const std::lock_guard lk{mu_};
         ctx_ = {};
         n_runs_ = 0;
     }
-    Stats s;
     s.txs = txs_.exchange(0, std::memory_order_relaxed);
     s.early = early_.exchange(0, std::memory_order_relaxed);
     s.wide = wide_.exchange(0, std::memory_order_relaxed);
     s.cut = cut_.exchange(0, std::memory_order_relaxed);
     s.jobs = jobs_.exchange(0, std::memory_order_relaxed);
     s.dropped = dropped_.exchange(0, std::memory_order_relaxed);
-    s.reads = reads_.exchange(0, std::memory_order_relaxed);
     s.ns = ns_.exchange(0, std::memory_order_relaxed);
     s.cpu_ns = cpu_ns_.exchange(0, std::memory_order_relaxed);
     s.stop_ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count());
@@ -319,14 +409,23 @@ void NocapAhead::serve() noexcept {
                     }
                     if (moot(*job.run)) continue;
                     hook.run = job.run;
+                    const auto& rd = be.read_stats();
+                    const size_t reads0 = rd.accounts + rd.slots + rd.codes;
+                    const uint64_t job_cpu0 = thread_cpu_ns();
                     const auto t0 = clock::now();
                     proc.run_message_ahead(c.block->transactions[job.run->tx], job.msg, hook, &job.run->stop);
-                    ns_.fetch_add(static_cast<uint64_t>((clock::now() - t0).count()), std::memory_order_relaxed);
+                    const auto wall = static_cast<uint64_t>((clock::now() - t0).count());
+                    const uint64_t cpu = thread_cpu_ns() - job_cpu0;
+                    const uint64_t off = wall > cpu ? wall - cpu : 0;
+                    const auto reads = static_cast<uint32_t>(rd.accounts + rd.slots + rd.codes - reads0);
+                    ns_.fetch_add(wall, std::memory_order_relaxed);
+                    off_cpu_ns_.fetch_add(off, std::memory_order_relaxed);
+                    reads_.fetch_add(reads, std::memory_order_relaxed);
+                    job.run->walk_ns.fetch_add(off, std::memory_order_relaxed);
+                    job.run->reads.fetch_add(reads, std::memory_order_relaxed);
                     jobs_.fetch_add(1, std::memory_order_relaxed);
                     jobs_total_.fetch_add(1, std::memory_order_relaxed);
                 }
-                const auto& rd = be.read_stats();
-                reads_.fetch_add(static_cast<uint32_t>(rd.accounts + rd.slots + rd.codes), std::memory_order_relaxed);
             }
         }
     } catch (...) {

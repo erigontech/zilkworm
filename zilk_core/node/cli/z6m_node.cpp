@@ -1086,9 +1086,18 @@ void usage() {
         "                         heaviest still unpublished, else when the pass reaches\n"
         "                         one. Cache fills only. Default off; random per block,\n"
         "                         VALID line nocap_ahead 0/1, us.parts nocap_ahead_txs/early/\n"
-        "                         wide/cut/jobs/drop/reads/us/cpu_us/stop_us\n"
+        "                         wide/cut/skip/lat_us/jobs/drop/reads/us/cpu_us/stop_us\n"
         "  --nocap-ahead-threads <n>\n"
         "                         its threads (default 16; nice 19, off --engine-cpu)\n"
+        "  --nocap-ahead-adapt <on|off>\n"
+        "                         which transactions are walked is learned in the run, per\n"
+        "                         recipient + selector: one that stalled the serial pass for\n"
+        "                         16 read latencies (the walkers' own, measured) and whose\n"
+        "                         walks find 16 cold reads is walked, from the pass's start;\n"
+        "                         one the workers capture in time, or whose walks find the\n"
+        "                         state warm, is not. Off: any with gas limit >= min gas, the\n"
+        "                         4 heaviest from the pass's start. us.parts nocap_ahead_skip/\n"
+        "                         lat_us (default on)\n"
         "  --nocap-ahead-wide-at <n>\n"
         "                         one shared thread runs a walk until it has queued n call\n"
         "                         frames (a loop of calls), then all do; a walk still narrow\n"
@@ -1372,6 +1381,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool overcap_chains = false, overcap_chains_random = false;
     bool chain_warm = node_defaults::kChainWarm, chain_warm_random = false, chain_warm_given = false;  // --chain-warm
     bool nocap_ahead = false, nocap_ahead_random = false;  // --nocap-ahead
+    bool nocap_ahead_adapt = true;  // --nocap-ahead-adapt
     uint64_t nocap_ahead_threads = 16, nocap_ahead_min_gas = 1'000'000, nocap_ahead_wide_at = 32;
     uint64_t chain_warm_min_gas = 1'000'000, chain_warm_chain_gas = 8'000'000;
     bool pool_senders = false, pool_senders_random = false, pool_senders_given = false;  // --pool-senders
@@ -1725,6 +1735,11 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--nocap-ahead-threads") {
             if (!num("--nocap-ahead-threads", nocap_ahead_threads, 1, 256)) return 2;
+        }
+        else if (a == "--nocap-ahead-adapt") {
+            const auto k = parse_knob(next("--nocap-ahead-adapt"), /*allow_random=*/false);
+            if (!k) { std::fprintf(stderr, "--nocap-ahead-adapt: on or off\n"); return 2; }
+            nocap_ahead_adapt = *k == Knob::On;
         }
         else if (a == "--nocap-ahead-wide-at") {
             if (!num("--nocap-ahead-wide-at", nocap_ahead_wide_at, 0, 1'000'000)) return 2;
@@ -2688,6 +2703,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.nocap_ahead_threads = static_cast<unsigned>(nocap_ahead_threads);
     pc.nocap_ahead_min_gas = nocap_ahead_min_gas;
     pc.nocap_ahead_wide_at = static_cast<uint32_t>(nocap_ahead_wide_at);
+    pc.nocap_ahead_adapt = nocap_ahead_adapt;
     pc.chain_warm_min_gas = chain_warm_min_gas;
     pc.chain_warm_chain_gas = chain_warm_chain_gas;
     pc.pool_senders = pool_senders;

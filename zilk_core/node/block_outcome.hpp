@@ -122,6 +122,8 @@ struct Outcome {
         uint32_t nocap_ahead_cpu_us{0}, nocap_ahead_stop_us{0};
         //! --nocap-ahead: walks that went wide (a call loop), and walks dropped narrow.
         uint32_t nocap_ahead_wide{0}, nocap_ahead_cut{0};
+        //! --nocap-ahead-adapt: uncaptured txs of a kind known not to be worth a walk; the walkers' read latency (EWMA, us).
+        uint32_t nocap_ahead_skip{0}, nocap_ahead_lat_us{0};
         //! --pool-senders: the senders the pool gave the front pass, and the 1/64 recomputes that disagreed (0 expected).
         uint32_t pool_sender_hits{0}, pool_sender_bad{0};
         //! The pass's tail: when half and nine tenths of the captures had published (spec_t50_us/spec_t90_us).
