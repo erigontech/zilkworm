@@ -417,7 +417,7 @@ struct EngineOptions {
     bool payload_scan{false};  // --payload-scan: the strict newPayload scan (node default unless --legacy-config)
     std::optional<uint8_t> reuse_mode;
     std::optional<bool> spec_race, front_overlap, root_writes_only, early_storage_fold, parallel_account_fold,
-        witness_defer, reuse_per_field, acct_fold_deletes, read_memo;
+        witness_defer, reuse_per_field, acct_fold_deletes, read_memo, pass_ahead, walker_never;
     std::optional<size_t> acct_fold_min_updates;  // 0: every block with a branch root is split
     std::optional<uint64_t> spec_race_reexec_max_gas;
     std::optional<unsigned> parallel_folds;
@@ -447,6 +447,8 @@ void configure(BlockPipeline::Config& pc, const EngineOptions& o) {
     if (o.witness_defer) pc.witness_defer = *o.witness_defer;
     if (o.reuse_per_field) pc.reuse_per_field = *o.reuse_per_field;
     if (o.read_memo) pc.read_memo = *o.read_memo;
+    if (o.pass_ahead) pc.pass_ahead = *o.pass_ahead;
+    if (o.walker_never) pc.walker_never = *o.walker_never;
     if (o.legacy) pc.spec_race_reexec_max_gas = pc.spec_race ? pc.spec_race_reexec_max_gas : 0;
     else nd::demote(pc, parallel_folds_of(o));
 }
@@ -740,6 +742,8 @@ EngineOptions parse_flags(int argc, char** argv, int& first_file) {
         else if (a == "--acct-fold-min-updates") o.acct_fold_min_updates = static_cast<size_t>(std::stoull(val(a)));
         else if (a == "--witness-defer") o.witness_defer = on_off(a, val(a));
         else if (a == "--read-memo") o.read_memo = on_off(a, val(a));
+        else if (a == "--pass-ahead") o.pass_ahead = on_off(a, val(a));
+        else if (a == "--walker-never") o.walker_never = on_off(a, val(a));
         else if (a == "--parallel-folds") o.parallel_folds = static_cast<unsigned>(std::stoul(val(a)));
         else if (a == "--stats-file") o.stats_file = val(a);
         else if (a == "--reuse-per-field" || a == "--front-overlap" || a == "--payload-sax" || a == "--payload-scan") {
