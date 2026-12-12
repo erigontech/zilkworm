@@ -3785,12 +3785,14 @@ TEST_CASE("BlockPipeline with --sweep-in-wait on plans and applies what the flag
             pc.sweep_meter = on;  // --sweep-meter: the wait's own count, to see the preparing ran
         };
     };
-    TxRig off{"sww_off", kAmple, /*with_pool=*/false, /*node_cache=*/true, /*serial_meter=*/false, 0, /*respec=*/true, 2, 0,
-              BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, /*log_detail=*/true,
-              tune(false)};
-    TxRig on{"sww_on", kAmple, /*with_pool=*/false, /*node_cache=*/true, /*serial_meter=*/false, 0, /*respec=*/true, 2, 0,
-             BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, /*log_detail=*/true,
-             tune(true)};
+    // A worker that is slow to begin each transaction (100 us): the barrier holds while captures publish, so the
+    // wait's preparing runs on the block's captures whatever the machine's speed.
+    TxRig off{"sww_off", kAmple, /*with_pool=*/false, /*node_cache=*/true, /*serial_meter=*/false, 0, /*respec=*/true, 2,
+              /*respec_delay_us=*/100, BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false,
+              /*log_detail=*/true, tune(false)};
+    TxRig on{"sww_on", kAmple, /*with_pool=*/false, /*node_cache=*/true, /*serial_meter=*/false, 0, /*respec=*/true, 2,
+             /*respec_delay_us=*/100, BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false,
+             /*log_detail=*/true, tune(true)};
 
     std::vector<Signer> signers;
     for (uint64_t i = 1; i <= 5; ++i) signers.emplace_back(i);
@@ -3824,8 +3826,8 @@ TEST_CASE("BlockPipeline with --sweep-in-wait on plans and applies what the flag
         if (!txs.empty()) {  // a launch with nothing to speculate returns before the arm
             REQUIRE(b.sweep_in_wait_arm.has_value());
             CHECK(*b.sweep_in_wait_arm == true);
-            // The wait's preparing is timing (a block whose workers are all done before the engine reaches the barrier
-            // has none); the plan and the state above are what must not move.
+            // The workers are held 100 us a transaction, so the wait prepares before the barrier releases.
+            CHECK(b.us.respec.sw_wait_txs > 0);
             CHECK(b.us.respec.sw_wait_txs <= txs.size());
         }
         return b;
