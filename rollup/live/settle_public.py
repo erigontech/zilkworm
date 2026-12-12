@@ -130,6 +130,18 @@ class PublicSettle:
         self.stopping = False
         self.thread = None
         self.checked = False
+        self.shown = None
+        self.load_shown()
+
+    def load_shown(self):
+        """Shows the last Multi until a post deploys the next."""
+        try:
+            d = json.loads((self.live / "deployment.json").read_text())
+        except (OSError, ValueError):
+            return
+        if isinstance(d, dict) and d.get("chainId") == self.chain_id and d.get("poster") == self.wallet:
+            self.shown = str(d.get("rangeVerifier") or "").lower() or None
+            self.anchor, self.deploy_tx, self.deploy_reason = d.get("anchor"), d.get("deployTx"), d.get("reason")
 
     # ---- reads ----
     def call(self, to, sig, arg=b""):
@@ -222,13 +234,12 @@ class PublicSettle:
         self.thread = threading.Thread(target=self.run, daemon=True, name="settle-public")
         self.thread.start()
 
-    def reanchor(self, epoch, anchor, reason):
-        """A new anchor: drops the older epoch's posts, abandons its in-flight tx, queues a Multi deploy."""
+    def reanchor(self, epoch):
+        """A new anchor: drops the older epoch's posts, abandons its in-flight tx."""
         with self.cv:
-            dropped = [it for it in self.q if it["kind"] == "post"]
+            dropped = list(self.q)
             self.q.clear()
             self.epoch = epoch
-            self.q.append({"kind": "deploy", "epoch": epoch, "anchor": anchor, "reason": reason})
             if self.proc is not None and self.proc_epoch is not None and self.proc_epoch < epoch and self.proc.poll() is None \
                     and not self.proc_create:
                 try:
@@ -257,8 +268,9 @@ class PublicSettle:
 
     def snapshot(self):
         with self.cv:
-            return {"chain": self.name, "chainId": self.chain_id, "contract": self.contract,
-                    "contractUrl": self.explorer("address", self.contract), "deployTx": self.deploy_tx,
+            c = self.contract or self.shown
+            return {"chain": self.name, "chainId": self.chain_id, "contract": c,
+                    "contractUrl": self.explorer("address", c), "deployTx": self.deploy_tx,
                     "deployTxUrl": self.explorer("tx", self.deploy_tx), "deployReason": self.deploy_reason,
                     "anchor": self.anchor, "state": self.state,
                     "reason": self.reason, "queued": len(self.q), "nonce": self.nonce, "gasPriceWei": self.price,
@@ -275,13 +287,10 @@ class PublicSettle:
                     return
                 it = self.q.popleft()
             try:
-                self.deploy_item(it) if it["kind"] == "deploy" else self.post_item(it)
+                self.post_item(it)
             except Exception as ex:  # keep the worker alive
                 self.set_state("error", "%s: %s" % (type(ex).__name__, ex))
-                if it["kind"] == "post":
-                    self.fail(it, "%s: %s" % (type(ex).__name__, ex))
-                else:
-                    self.emit("loop", "warning", message="Multi deploy failed: %s" % ex, **self.fields())
+                self.fail(it, "%s: %s" % (type(ex).__name__, ex))
             if not self.q and self.state not in ("low_balance", "gas_price", "cost_cap", "error"):
                 self.set_state("idle")
 
@@ -295,19 +304,6 @@ class PublicSettle:
     def current(self, it):
         with self.cv:
             return it["epoch"] == self.epoch and not self.stopping
-
-    def deploy_item(self, it):
-        if not self.current(it):
-            return
-        g = self.gate()
-        if g:
-            self.set_state(*g)
-            self.emit("loop", "warning", message="Multi deploy at anchor %d skipped: %s; the next range redeploys" % (
-                it["anchor"]["number"], g[1]), settleSkip=g[0], gasPriceWei=self.price, balanceWei=self.balance, **self.fields())
-            with self.cv:
-                self.contract = None
-            return
-        self.deploy(it["anchor"], it["reason"], it["epoch"])
 
     def deploy(self, anchor, reason, epoch):
         """Only GnosisRangeVerifierMulti: sends the create, reads it back, records it; returns the address or None."""
@@ -351,7 +347,8 @@ class PublicSettle:
         self.record(rec)
         self.retry_reads(lambda: self.verify_multi(c, anchor))
         with self.cv:
-            self.contract, self.deploy_tx, self.anchor, self.deploy_reason = c, out["txHash"], anchor, reason
+            self.contract = self.shown = c
+            self.deploy_tx, self.anchor, self.deploy_reason = out["txHash"], anchor, reason
             self.counts["deploys"] += 1
         self.set_state("idle")
         self.emit("loop", "deployed", message="GnosisRangeVerifierMulti %s on %s anchored at %d (%s), gas %s" % (

@@ -243,17 +243,17 @@ Only a `GnosisRangeVerifierMulti` is deployed per anchor; the six verifier contr
 
 | Event | Loop does |
 |---|---|
-| Start | Reads the six reused contracts (code, ZisK `rootC` and adapter link, Airbender adapter link, setup data code hash against `contracts/airbender/setup.json`); the Airbender leg's `rootC` is the wrap verifier's code hash. Anchors at the head minus the settle depth and queues a Multi deploy |
-| Jump | Queues a Multi deploy at the new anchor; queued ranges of the old anchor are skipped as `abandoned`; a signer still waiting for an old-anchor tx is stopped |
+| Start | Reads the six reused contracts (code, ZisK `rootC` and adapter link, Airbender adapter link, setup data code hash against `contracts/airbender/setup.json`); the Airbender leg's `rootC` is the wrap verifier's code hash. Anchors at the head minus the settle depth; nothing is deployed until a range is ready to post |
+| Jump | Deploys nothing; queued ranges of the old anchor are skipped as `abandoned`; a signer still waiting for an old-anchor tx is stopped |
 | Range proved by both legs | `settle queued`; the local terminal moves to the range end and proving goes on. A worker thread posts ranges in order and writes `settle done` (`txHash`, `explorerUrl`, `verifiedLegs`, `contract`) |
-| Range anchor is not the contract terminal (after a skip or a failed post) | The worker deploys a Multi at the range's anchor (from its public values), reason `continuity`, then posts |
+| Range anchor is not the contract terminal (after a start, a jump, a skip or a failed post) | The worker deploys a Multi at the range's anchor (from its public values), reason `continuity`, then posts. This is the only deploy, so failing ranges deploy nothing |
 | Gas price over the cap | `settle skipped`, reason `skipped: gas price X > cap Y`; no transaction; the next range redeploys for continuity |
 | Balance under the floor | `settle skipped`, reason `skipped: low balance ...`; posting resumes after a refill; proving goes on |
 | Tx not mined in a round | The same signed tx is sent again; a replacement at the same nonce only if the bumped fee stays under both caps |
 | Pending tx for other calldata, or an RPC error | Nonce re-read from the chain (`nonce re-synced` warning), then up to three retries |
 | Deploy | `loop deployed` with `contract`, `txHash`, `explorerAddress`, `reason`; `deployment.json` is the current Multi, the replaced one moves to `live/old/` with `retiredAt` |
 
-`status.json` adds `publicSettle`: `contract`, `contractUrl`, `deployReason`, `state` (`idle`, `deploying`, `posting`, `gas_price`, `cost_cap`, `low_balance`, `error`), `reason`, `queued`, `deploys`, `posted`, `skipped`, `gasPriceWei`, `maxFeeWei`, `balanceWei`, `minBalanceWei`, `nonce`. The tracker scans the `RangeVerified` logs of the current Multi and of those retired in the last two hours (`deployment.json`, `live/old/`); the proving page shows the strip "Settles 2 of 2 on Sepolia" and a settlement note per range.
+`status.json` adds `publicSettle`: `contract` (also `rangeVerifier`: the last Multi deployed, from `deployment.json` after a restart, until a post deploys the next), `contractUrl`, `deployReason`, `state` (`idle`, `deploying`, `posting`, `gas_price`, `cost_cap`, `low_balance`, `error`), `reason`, `queued`, `deploys`, `posted`, `skipped`, `gasPriceWei`, `maxFeeWei`, `balanceWei`, `minBalanceWei`, `nonce`. The tracker scans the `RangeVerified` logs of the current Multi and of those retired in the last two hours (`deployment.json`, `live/old/`); the proving page shows the strip "Settles 2 of 2 on Sepolia" and a settlement note per range.
 
 | Measured on anvil (Osaka) | Gas |
 |---|---:|

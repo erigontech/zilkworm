@@ -689,11 +689,55 @@ class PublicSettleTest(unittest.TestCase):
 
     def test_reanchor_abandons_queued_posts_of_the_old_epoch(self):
         self.ps.post(1, {"name": "1-10", "from": 1, "to": 10})
-        self.ps.reanchor(2, {"number": 50, "hash": "0x" + "50" * 32, "stateRoot": "0x" + "51" * 32}, "jump")
-        self.assertEqual([x["kind"] for x in self.ps.q], ["deploy"])
+        self.ps.reanchor(2)
+        self.assertEqual((list(self.ps.q), self.deploys), ([], []))
         self.assertEqual(self.events[-1]["skip"], "abandoned")
         e = self.post(epoch=1)
         self.assertEqual((e["skip"], self.sent), ("abandoned", []))
+
+    def pv(self, anchor, terminal):
+        b = bytearray(256)
+        b[12:20], b[20:52] = anchor.to_bytes(8, "little"), anchor.to_bytes(32, "big")
+        b[84:92], b[92:124] = terminal.to_bytes(8, "little"), terminal.to_bytes(32, "big")
+        return "0x" + b.hex()
+
+    def post_range(self, epoch, f, t):
+        self.ps.post_item(dict(kind="post", epoch=epoch, name="%d-%d" % (f, t), **{"from": f, "to": t},
+                               pv=self.pv(f - 1, t), data=b"\x01", queuedAt=time.time()))
+        return [e for e in self.events if e["stage"] == "settle"][-1]
+
+    def test_failed_ranges_deploy_nothing(self):
+        for epoch in range(1, 6):
+            self.ps.reanchor(epoch)
+        self.assertEqual((self.deploys, self.sent), ([], []))
+
+    def test_failed_range_then_proved_range_deploys_once_at_post_time(self):
+        self.ps.contract = "0x" + "cc" * 20
+        self.term = (10, "0x%064x" % 10)
+        self.ps.reanchor(1)
+        self.ps.reanchor(2)
+        self.assertEqual(self.deploys, [])
+        self.assertEqual(self.post_range(2, 31, 40)["status"], "done")
+        self.assertEqual([d[0] for d in self.deploys], [30])
+        self.assertEqual(self.sent[-1][0], "0x" + "dd" * 20)
+        self.assertEqual(self.ps.snapshot()["contract"], "0x" + "dd" * 20)
+
+    def test_continuous_ranges_deploy_nothing(self):
+        c = "0x" + "cc" * 20
+        self.ps.contract, self.term = c, (10, "0x%064x" % 10)
+        for f in (11, 21, 31):
+            self.assertEqual(self.post_range(0, f, f + 9)["status"], "done")
+        self.assertEqual((self.deploys, [x[0] for x in self.sent]), ([], [c] * 3))
+
+    def test_status_keeps_the_recorded_multi_until_a_post_deploys(self):
+        old = "0x" + "77" * 20
+        (Path(self.tmp.name) / "deployment.json").write_text(json.dumps({
+            "chainId": self.ps.chain_id, "poster": self.ps.wallet, "rangeVerifier": old, "anchor": {"number": 5}}))
+        self.ps.load_shown()
+        self.ps.reanchor(1)
+        self.assertEqual((self.ps.contract, self.ps.snapshot()["contract"], self.deploys), (None, old, []))
+        self.post_range(1, 31, 40)
+        self.assertEqual((len(self.deploys), self.ps.snapshot()["contract"]), (1, "0x" + "dd" * 20))
 
     def test_post_trusts_its_own_receipt_over_a_lagging_terminal_read(self):
         c = "0x" + "dd" * 20

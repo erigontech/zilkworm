@@ -2025,20 +2025,18 @@ class PublicTestModeTest(TwoOfTwoTest):
         loop.jump_info = {"reason": reason} if reason else None
         loop.ensure_deployment()
 
-    def test_start_and_jump_queue_a_multi_deploy_and_drop_old_posts(self):
+    def test_start_and_jump_deploy_nothing_and_drop_old_posts(self):
         loop = self.pub_loop()
+        loop.pub.deploy = lambda *a: self.fail("deployed before a range was ready")
         self.anchor(loop, 12)
-        q = list(loop.pub.q)
-        self.assertEqual([(x["kind"], x["epoch"], x["anchor"]["number"], x["reason"]) for x in q], [("deploy", 1, 10, "start")])
+        self.assertEqual((list(loop.pub.q), loop.pub.epoch), ([], 1))
         self.assertEqual((loop.terminal, loop.read_terminal(), loop.terminal_hash), (10, 10, "0x%064x" % 10))
-        loop.pub.q.clear()
         loop.pub.post(loop.epoch, {"name": "11-20", "from": 11, "to": 20, "pv": "0x", "data": b""})
         loop.jump("proven lag 31 blocks exceeds 30")
         self.assertFalse((loop.live / "old").exists())
         self.anchor(loop, 52, loop.jump_info["reason"])
-        q = list(loop.pub.q)
-        self.assertEqual([(x["kind"], x["epoch"], x["anchor"]["number"]) for x in q], [("deploy", 2, 50)])
-        self.assertIn("proven lag", q[0]["reason"])
+        self.assertEqual((list(loop.pub.q), loop.pub.epoch, loop.terminal), ([], 2, 50))
+        self.assertIn("proven lag", [e for e in loop.emitted if e["status"] == "anchored"][-1]["message"])
         skipped = [e for e in loop.emitted if e["stage"] == "settle" and e["status"] == "skipped"]
         self.assertEqual((skipped[0]["range"], skipped[0]["skip"]), ("11-20", "abandoned"))
 
@@ -2064,7 +2062,7 @@ class PublicTestModeTest(TwoOfTwoTest):
             feed(n)
         loop.ensure_deployment()
         loop.record_skip()
-        self.assertEqual([(x["kind"], x["anchor"]["number"], x["reason"]) for x in loop.pub.q], [("deploy", 60, "start")])
+        self.assertEqual((list(loop.pub.q), loop.terminal), ([], 60))
         sk = [e for e in loop.emitted if e["status"] == "skipped"]
         self.assertEqual((sk[0]["from"], sk[0]["to"]), (54, 60))
         loop.proven_head = 62
@@ -2073,9 +2071,36 @@ class PublicTestModeTest(TwoOfTwoTest):
             feed(n)
         loop.ensure_deployment()
         loop.record_skip()
-        self.assertEqual([x["anchor"]["number"] for x in loop.pub.q][-1], 70)
+        self.assertEqual(loop.terminal, 70)
         sk = [e for e in loop.emitted if e["status"] == "skipped"][-1]
         self.assertEqual((sk["from"], sk["to"]), (63, 70))
+
+    def test_restart_deploys_only_when_a_range_posts(self):
+        old = "0x" + "77" * 20
+        loop = self.pub_loop()
+        (loop.live / "deployment.json").write_text(json.dumps({"chainId": loop.pub.chain_id, "poster": loop.pub.wallet,
+                                                              "rangeVerifier": old, "anchor": {"number": 3}}))
+        loop.pub.load_shown()
+        deploys = []
+
+        def deploy(anchor, reason, epoch):
+            deploys.append(anchor["number"])
+            loop.pub.contract = "0x" + "dd" * 20
+            return loop.pub.contract
+        loop.pub.deploy = deploy
+        loop.pub.gate = lambda: None
+        loop.pub.terminal = lambda c: (3, "0x" + "00" * 32)
+        loop.pub.send = lambda epoch, data, to=None, create=None, what="": {"ok": True, "txHash": "0x" + "ab" * 32}
+        loop.pub.verified_log = lambda tx: {"data": "0x" + "00" * 128}
+        self.anchor(loop, 12)
+        loop.write_status()
+        self.assertEqual((deploys, json.loads((loop.live / "status.json").read_text())["rangeVerifier"]), ([], old))
+        pv = bytearray(256)
+        pv[12:20], pv[84:92] = (10).to_bytes(8, "little"), (20).to_bytes(8, "little")
+        loop.pub.post_item({"kind": "post", "epoch": loop.epoch, "name": "11-20", "from": 11, "to": 20, "pv": bytes(pv),
+                            "data": b"", "queuedAt": time.time(), "ab": {}, "store": str(self.dir)})
+        loop.write_status()
+        self.assertEqual((deploys, json.loads((loop.live / "status.json").read_text())["rangeVerifier"]), ([10], "0x" + "dd" * 20))
 
     def test_range_is_queued_and_the_local_terminal_moves_on(self):
         import ethtx
@@ -2163,4 +2188,4 @@ class PublicResumeTest(ZiskBase):
         loop.tip = 12
         loop.head_history.append((10, "0x%064x" % 10, "0x" + "bb" * 32))
         loop.ensure_deployment()
-        self.assertEqual([(x["kind"], x["anchor"]["number"]) for x in loop.pub.q], [("deploy", 10)])
+        self.assertEqual((list(loop.pub.q), loop.terminal), ([], 10))

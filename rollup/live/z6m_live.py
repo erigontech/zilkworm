@@ -1054,17 +1054,17 @@ class Loop:
                 pub.start()
 
     def ensure_public(self):
-        """Test mode on a public chain: the anchor is local; the worker deploys the Multi over the reused legs."""
+        """Test mode on a public chain: the anchor is local; the first post deploys the Multi over the reused legs."""
         pub = self.pub
         self.public_checked()
         self.check_airbender_server()
         anchor, ahash, aroot = self.pick_anchor()
         reason = (self.jump_info or {}).get("reason") or "start"
         self.epoch += 1
-        pub.reanchor(self.epoch, {"number": anchor, "hash": ahash, "stateRoot": aroot}, reason)
+        pub.reanchor(self.epoch)
         self.terminal, self.terminal_hash, self.terminal_root = anchor, ahash.lower(), aroot
         self.rv, self.verifier, self.verifier_kind = None, pub.reuse["ziskAdapter"], "2of2"
-        self.loop_event("anchored", message="anchor %d; GnosisRangeVerifierMulti deploy queued on %s (%s)" % (
+        self.loop_event("anchored", message="anchor %d; GnosisRangeVerifierMulti deployed on %s when its first range posts (%s)" % (
             anchor, pub.name, reason), anchor=anchor, chain=pub.name, chainId=pub.chain_id)
 
     def ensure_contracts(self):
