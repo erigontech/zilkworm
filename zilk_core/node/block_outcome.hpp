@@ -547,9 +547,10 @@ struct Outcome {
     //! The block's --walker-never random arm; unset otherwise.
     std::optional<bool> wn_arm;
     //! --walker-never armed (ReuseTable::WalkerNever): captures published, the pass's checks held / failed, runs the
-    //! pass took first, the walker's wall (us), the gas its published captures used.
+    //! pass took first, captures taken back and run again (the map moved), the walker's wall (us), the gas its
+    //! published captures used.
     struct WalkerNever {
-        uint32_t run{0}, held{0}, failed{0}, late{0};
+        uint32_t run{0}, held{0}, failed{0}, late{0}, redo{0};
         uint64_t us{0}, gas{0};
     };
     std::optional<WalkerNever> wn;

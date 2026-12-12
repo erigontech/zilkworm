@@ -1522,6 +1522,7 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                   ",\"wn_held\":" + std::to_string(job.out.wn->held) +
                                                   ",\"wn_failed\":" + std::to_string(job.out.wn->failed) +
                                                   ",\"wn_late\":" + std::to_string(job.out.wn->late) +
+                                                  ",\"wn_redo\":" + std::to_string(job.out.wn->redo) +
                                                   ",\"wn_us\":" + std::to_string(job.out.wn->us) +
                                                   ",\"wn_gas\":" + std::to_string(job.out.wn->gas)
                                             : std::string{}) +

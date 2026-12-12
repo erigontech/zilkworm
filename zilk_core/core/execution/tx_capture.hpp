@@ -1195,6 +1195,12 @@ class ReuseTable {
         return i < rA_.size() && rA_[i].load(std::memory_order_acquire) == kAPassed;
     }
     TxCapture& slot_ahead(size_t i) noexcept { return capsA_[i]; }
+    const TxCapture& slot_ahead_c(size_t i) const noexcept { return capsA_[i]; }
+    //! --walker-never: takes back its published i to run it again. False: the pass took it.
+    bool reclaim_ahead(size_t i) noexcept {
+        uint8_t s = kAPublished;
+        return rA_[i].compare_exchange_strong(s, kARunning, std::memory_order_acq_rel);
+    }
     //! Walker side, after claim_ahead: `made` publishes slot_ahead(i), else gives i back. False: the pass got there first.
     bool publish_ahead(size_t i, bool made) noexcept {
         uint8_t s = kARunning;
@@ -1244,6 +1250,7 @@ class ReuseTable {
     struct WalkerNever {
         std::atomic<uint32_t> ran{0};   //!< captures made and published
         std::atomic<uint32_t> late{0};  //!< runs the pass took first (aborted or finished after it)
+        std::atomic<uint32_t> redo{0};  //!< published captures taken back and run again (the map moved)
         std::atomic<uint64_t> gas{0};   //!< gas the published captures used
         std::atomic<uint64_t> busy_us{0};
         uint32_t held{0}, failed{0};    //!< serial side: the pass's check of a walker-never capture
