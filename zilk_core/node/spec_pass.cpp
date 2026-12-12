@@ -421,8 +421,8 @@ void SpecPass::worker(unsigned t) {
             // --warm-reads: a key in this worker's change journal is written in the block; it goes to the pre-reply
             // queue, the others to the read-only one.
             std::vector<prefetch::PathJob> fresh_wr, fresh_ro;
-            auto publish_new = [&] {
-                if (dirty) return;  // a placeholder run's keys are never warmed
+            auto publish_new = [&]() -> size_t {
+                if (dirty) return 0;  // a placeholder run's keys are never warmed
                 fresh_wr.clear();
                 fresh_ro.clear();
                 const auto& waddrs = st->changed_addresses_journal();
@@ -441,15 +441,82 @@ void SpecPass::worker(unsigned t) {
                             .emplace_back(pub.owner, hash_slot(slot));
                     }
                 }
-                if (fresh_wr.empty() && fresh_ro.empty()) return;
+                if (fresh_wr.empty() && fresh_ro.empty()) return 0;
                 {
                     std::lock_guard lk{jobs_mu};
                     spec_jobs.insert(spec_jobs.end(), fresh_wr.begin(), fresh_wr.end());
                     spec_jobs.insert(spec_jobs.end(), fresh_ro.begin(), fresh_ro.end());
                 }
-                if (!fresh_wr.empty()) warm_queue->publish(fresh_wr);
-                if (!fresh_ro.empty()) warm_late->publish(fresh_ro);
+                return warm_queue->publish(fresh_wr) + warm_late->publish(fresh_ro);
             };
+            // --warm-stream: a real run's keys as the backend reads them; every kStreamEvery of them go out at once, on
+            // this thread, classed by the journal as publish_new does. publish_new skips them after (pub.slots).
+            std::vector<StreamRing::Key> pending;
+            auto publish_stream = [&]() -> size_t {
+                fresh_wr.clear();
+                fresh_ro.clear();
+                const auto& waddrs = st->changed_addresses_journal();
+                const auto& wslots = st->changed_storage_journal();
+                for (const auto& k : pending) {
+                    const auto [it, first] = published.try_emplace(k.a);
+                    Published& pub = it->second;
+                    if (first) {
+                        pub.owner = hash_address(k.a);
+                        (waddrs.contains(k.a) ? fresh_wr : fresh_ro).emplace_back(evmc::bytes32{}, pub.owner);
+                    }
+                    if (!k.slot) continue;
+                    const auto wt = wslots.find(k.a);
+                    (wt != wslots.end() && wt->second.contains(k.s) ? fresh_wr : fresh_ro)
+                        .emplace_back(pub.owner, hash_slot(k.s));
+                }
+                // The recorder's count, not ours: the key in hand is not noted yet (publish_new sends it again, deduped).
+                const auto& accs = rec->accounts();
+                for (const auto& k : pending) {
+                    if (const auto a = accs.find(k.a); a != accs.end()) published[k.a].slots = a->second.slots.size();
+                }
+                pending.clear();
+                if (fresh_wr.empty() && fresh_ro.empty()) return 0;
+                {
+                    std::lock_guard lk{jobs_mu};
+                    spec_jobs.insert(spec_jobs.end(), fresh_wr.begin(), fresh_wr.end());
+                    spec_jobs.insert(spec_jobs.end(), fresh_ro.begin(), fresh_ro.end());
+                }
+                return warm_queue->publish(fresh_wr) + warm_late->publish(fresh_ro);
+            };
+            struct Stream final : KeyTap {
+                std::vector<StreamRing::Key>& pending;
+                std::function<size_t()> flush;
+                SpecPass& sp;
+                bool live{false};
+                size_t sent{0};
+                Stream(std::vector<StreamRing::Key>& p, std::function<size_t()> f, SpecPass& s)
+                    : pending{p}, flush{std::move(f)}, sp{s} {}
+                void count(size_t q) noexcept {
+                    if (q == 0) return;
+                    sp.ws_pub.fetch_add(static_cast<uint32_t>(std::min<size_t>(q, UINT32_MAX)), std::memory_order_relaxed);
+                    sp.ws_fl.fetch_add(1, std::memory_order_relaxed);
+                }
+                // Between two reads of the run, on its own thread: nothing of the state or the recorder is mid-change.
+                void on_key(const evmc::address& a, const evmc::bytes32* slot) noexcept override {
+                    if (!live) return;
+                    try {
+                        pending.push_back({a, slot != nullptr ? *slot : evmc::bytes32{}, slot != nullptr});
+                        if (pending.size() < kStreamEvery) return;
+                        const size_t q = flush();
+                        count(q);
+                        sent += q;
+                        if (sent >= kStreamMax) {
+                            live = false;  // the rest of the run goes out after it, as without the flag
+                            sp.ws_cap.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    } catch (...) {
+                        live = false;
+                        pending.clear();
+                    }
+                }
+            };
+            Stream stream_tap{pending, publish_stream, *this};
+            if (stream) be.set_key_tap(&stream_tap);
             // The paths of everything this worker wrote, published at its end: a key that was read-only when it was
             // published and a later transaction wrote it is promoted here, before the drain can end.
             std::vector<prefetch::PathJob> journal_jobs;
@@ -551,10 +618,14 @@ void SpecPass::worker(unsigned t) {
                 }
                 // --spec-race-serial: the run stops if the pass finishes i first (kMarkCancelled).
                 const uint64_t gas0 = proc->cumulative_gas_used();
+                stream_tap.live = stream && how == Run::kReal;
+                stream_tap.sent = 0;
                 const bool ran = !scouting && reuse_table && reuse_table->serial_race && txn.authorizations.empty()
                                      ? proc->execute_transaction_watched(txn, r, reuse_table->mark(i),
                                                                          silkworm::ReuseTable::kMarkCancelled)
                                      : (proc->execute_transaction(txn, r), true);
+                stream_tap.live = false;
+                pending.clear();  // noted by now: publish_new takes them
                 be.set_cold_log(nullptr);
                 // --overcap-chains: the chain's gas used (a discarded scout run's does not count).
                 if (!scouting && ran) used += r.cumulative_gas_used - gas0;
@@ -610,6 +681,10 @@ void SpecPass::worker(unsigned t) {
                         reuse_table->unqueue(*it);
                     }
                     unpublished = shared_warm;
+                    if (stream) {  // --warm-stream: a cancelled run's keys go out now, not at the next run
+                        stream_tap.count(publish_new());
+                        unpublished = false;
+                    }
                     return Ran::kDropped;
                 }
                 {
@@ -804,6 +879,38 @@ void SpecPass::chain_warm(const HostDb::Txn& txn, unsigned t) {
     }
 }
 
+// --warm-stream: the pass's own-run keys, off the ring onto the read-only queue (a path the written queue has is left).
+// One of warm_late's producers: its place goes on every way out, after the stop or the cancel.
+void SpecPass::stream_pass() noexcept {
+    struct Done {
+        prefetch::WarmQueue& q;
+        ~Done() { q.producer_done(); }
+    } done{*warm_late};
+    const dbtrace::RoleScope role{dbtrace::kRoleWarmQueue};
+    try {
+        std::vector<prefetch::PathJob> batch;
+        StreamRing::Key k;
+        for (;;) {
+            if (spec_cancel.load(std::memory_order_relaxed)) return;
+            const bool last = stream_stop.load(std::memory_order_acquire);  // before the pops: they see every push
+            batch.clear();
+            while (batch.size() < prefetch::WarmQueue::kMaxChunk && stream_ring->pop(k)) {
+                ws_ring.fetch_add(1, std::memory_order_relaxed);
+                const prefetch::PathJob j = k.slot ? prefetch::PathJob{hash_address(k.a), hash_slot(k.s)}
+                                                   : prefetch::PathJob{evmc::bytes32{}, hash_address(k.a)};
+                if (!warm_queue->published(j)) batch.push_back(j);
+            }
+            if (!batch.empty()) {
+                warm_late->publish(batch);
+                continue;
+            }
+            if (last) return;
+            std::this_thread::sleep_for(std::chrono::microseconds{50});
+        }
+    } catch (...) {
+    }
+}
+
 void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre, unsigned io_width) {
     spec_race = reuse_table && cfg.spec_race;
     const unsigned W = static_cast<unsigned>(
@@ -882,6 +989,7 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre, unsigned i
     // here (W <= pool_threads.size()) was dead. With no worker to publish there is nothing to share, and
     // the tasks past the claimers take their guarded way out (worker() above).
     shared_warm = spawned > 0;
+    stream = shared_warm && (cfg.warm_stream || (cfg.warm_stream_random && warm_stream_arm(block.header.number)));
     warm_slots.resize(W);
     spec_slots.resize(W);
     if (wjm != nullptr) wjm->size(W);  // before any worker reads its slot
@@ -895,9 +1003,11 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre, unsigned i
         // --warm-reads: the read-only keys' paths, on their own queue. A width at or above the drainers binds nothing,
         // so late mode is 32-wide when the pool is larger; now-mode keeps warm_queue's geometry.
         late_class = warm_reads_late_for(cfg, block.header.number);
+        // --warm-stream: the ring's thread is one more producer of the read-only queue (now mode: drained before the reply).
+        if (stream && !late_class && reuse_table) stream_ring.emplace(&reuse_table->own_run);
         if (late_class) warm_late.emplace(spawned, pool_threads.size(), &spec_cancel,
                                           io_width == 0 ? kWarmLateWidth : std::min(kWarmLateWidth, io_width));
-        else warm_late.emplace(spawned, W, &spec_cancel, warm_w);  // now-mode: the one queue's width
+        else warm_late.emplace(spawned + (stream_ring ? 1u : 0u), W, &spec_cancel, warm_w);  // now-mode: the one queue's width
         // The arm is --warm-reads' own: armcheck pairs the flag's draws.
         if (cfg.warm_reads_late || cfg.warm_reads_random) out.warm_reads_arm = warm_reads_late_for(cfg, block.header.number);
     }
@@ -913,7 +1023,16 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre, unsigned i
     t_launch0 = clock::now();
     *prewarm_launcher = std::thread([this, W] {
         leave_engine_cpu(cfg.engine_cpu);  // not the engine's pin
+        std::thread streamer;
+        if (stream_ring) {
+            try {
+                streamer = std::thread([this] { stream_pass(); });
+            } catch (...) {
+                warm_late->producer_done();  // its place, given up: the drains wait for no one
+            }
+        }
         pool_threads.parallel_for(W, [this](unsigned t) { worker(t); });
+        if (streamer.joinable()) streamer.join();
     });
     t_launch1 = clock::now();
     // Released when every worker has run (the old barrier), or at the cap: the

@@ -538,7 +538,10 @@ bool ExecutionProcessor::race_serial(const Transaction& txn, Receipt& receipt, s
     };
     const uint64_t gas0 = cumulative_gas_used_;
     if (reuse_->round_three()) capture_ = &real.emplace();
-    if (execute_transaction_watched(txn, receipt, reuse_->mark(tx_index), ReuseTable::kMarkPublished)) {
+    reuse_->own_run = true;
+    const bool won = execute_transaction_watched(txn, receipt, reuse_->mark(tx_index), ReuseTable::kMarkPublished);
+    reuse_->own_run = false;
+    if (won) {
         const uint64_t spent = us();
         const bool cancelled = reuse_->serial_won(tx_index, spent);
         reuse_->note_raced(tx_index, 0, cancelled ? 0 : 1, cumulative_gas_used_ - gas0, spent);
@@ -878,6 +881,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
             }
             time_evm_ = rx || nc_evm;
             evm_ns_ = 0;
+            if (reuse_ != nullptr) reuse_->own_run = true;
             // --pass-ahead: the walker may have put a capture of this tx in the map that the pass did not hold to
             if (reuse_ != nullptr && (reuse_->round_three() || reuse_->ahead_on() ||
                                       (spec != nullptr && reuse_->wants_fed(tx_index)))) {
@@ -893,6 +897,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
             } else {
                 execute_transaction(txn, *receipt_it);
             }
+            if (reuse_ != nullptr) reuse_->own_run = false;
             time_evm_ = false;
             if (nc_meter) {
                 auto& r = *nc;

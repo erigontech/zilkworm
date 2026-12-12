@@ -659,6 +659,12 @@ void usage() {
         "                         the warm items in hand at the pre-root join (chain_warm tx: gas; drain\n"
         "                         key: class), their us past the stop, and the fold/root cache hits on\n"
         "                         the node-cache fills they made after it (default off; atomics only)\n"
+        "  --warm-stream <on|off|random>\n"
+        "                         a worker publishes its run's new keys' paths every 32 keys inside\n"
+        "                         the run (<= 4096 a run) and when a race cancels it; with --warm-reads\n"
+        "                         now the pass's own runs feed a ring a stream thread publishes to\n"
+        "                         the read-only queue. Cache-only. Default off; random per block.\n"
+        "                         VALID line ws {arm, pub, fl, cap, ring, drop}\n"
         "  --warm-reads <now|late|random>\n"
         "                         the speculative warming splits its paths by class: a key the\n"
         "                         block writes (by any transaction) warms before the reply, a\n"
@@ -1266,6 +1272,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool fold_parts = node_defaults::kFoldParts, fold_parts_random = false, fold_parts_given = false;  // --fold-parts
     bool fold_warm = node_defaults::kFoldWarm, fold_warm_random = false, fold_warm_given = false;    // --fold-warm
     bool warm_yield = false, warm_yield_random = false;                          // --warm-yield
+    bool warm_stream = false, warm_stream_random = false;                         // --warm-stream
     bool warm_join_meter = false;                                                // --warm-join-meter: the pre-root join's warm items
     bool warm_reads_late = false, warm_reads_random = false;                     // --warm-reads
     size_t flat_cache_mb = 8192;
@@ -1490,6 +1497,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (!k) { std::fprintf(stderr, "--warm-yield: on, off or random\n"); return 2; }
             warm_yield = *k == Knob::On;
             warm_yield_random = *k == Knob::Random;
+        }
+        else if (a == "--warm-stream") {
+            const auto k = parse_knob(next("--warm-stream"), /*allow_random=*/true);
+            if (!k) { std::fprintf(stderr, "--warm-stream: on, off or random\n"); return 2; }
+            warm_stream = *k == Knob::On;
+            warm_stream_random = *k == Knob::Random;
         }
         else if (a == "--warm-join-meter") {
             const auto k = parse_knob(next("--warm-join-meter"), /*allow_random=*/false);
@@ -2209,6 +2222,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if ((warm_yield || warm_yield_random) && prefetch_threads <= 1) {
         warn("--warm-yield has no effect with the prefetch off (--prefetch-threads <= 1)");
     }
+    if ((warm_stream || warm_stream_random) && prewarm_threads <= 1) {
+        warn("--warm-stream has no effect without a speculative pass (--prewarm-threads above 1)");
+    }
     if (warm_join_meter && !log_detail) {
         warn("--warm-join-meter prints its wjm object on the detail line only (--log-detail off: nothing to read)");
     }
@@ -2642,6 +2658,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.warm_yield = warm_yield;
     pc.warm_yield_random = warm_yield_random;
     pc.warm_join_meter = warm_join_meter;
+    pc.warm_stream = warm_stream;
+    pc.warm_stream_random = warm_stream_random;
     pc.catchup_commit_batch = catchup_commit_batch;
     // The auto shape is the node's own choice: the bare line's default, an
     // 'auto' on the batch flag, or 'auto' on the mem-gb flag alone (which
@@ -2721,6 +2739,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("spec_scout", u(pc.spec_scout));
         pr("spec_scout_miss_budget", pc.spec_scout_miss_budget);
         pr("warm_reads", pc.warm_reads_late + 2 * pc.warm_reads_random);
+        pr("warm_stream", pc.warm_stream + 2 * pc.warm_stream_random);
         pr("warm_width", pc.warm_width);
         pr("warm_yield", pc.warm_yield + 2 * pc.warm_yield_random);
         pr("warm_join_meter", pc.warm_join_meter);

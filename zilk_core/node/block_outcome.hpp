@@ -494,6 +494,16 @@ struct Outcome {
     //! The width --io-width-choices drew for this block (the cap on its prefetch readers and warm threads); unset
     //! without the flag.
     std::optional<unsigned> io_w;
+    //! --warm-stream (flag on or random, speculated block): the arm and its counters; unset otherwise.
+    struct WarmStream {
+        bool arm{false};
+        uint32_t pub{0};   //!< paths a worker queued inside a run (the cancel flush included)
+        uint32_t fl{0};    //!< in-run flushes that queued a path
+        uint32_t cap{0};   //!< runs that reached the per-run cap
+        uint32_t ring{0};  //!< the pass's keys the stream thread took off the ring
+        uint32_t drop{0};  //!< the pass's keys dropped at a full ring
+    };
+    std::optional<WarmStream> ws;
     //! The block's late-sweep arm under --respec-late-sweep random; unset otherwise.
     std::optional<bool> late_sweep_arm;
     //! The block's --read-memo random arm; unset otherwise.

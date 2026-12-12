@@ -50,6 +50,7 @@ inline constexpr uint64_t kWalkerNeverSalt = 0x5be0cd19137e2179ull;
 inline constexpr uint64_t kPoolSendersSalt = 0x6b1f9d2c47e8a305ull;
 inline constexpr uint64_t kPlanBeginEarlySalt = 0x1d8e5a9b3c72f046ull;
 inline constexpr uint64_t kIoWidthSalt = 0x7b1e5f3a9c2d4806ull;
+inline constexpr uint64_t kWarmStreamSalt = 0x3e9a6b2d58c1f749ull;
 
 //! --respec-late-sweep random: the block's arm (1 = sweep kept going).
 inline bool late_sweep_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kLateSweepSalt) & 1) != 0; }
@@ -119,6 +120,10 @@ inline bool pass_ahead_arm(uint64_t block_number) noexcept { return (splitmix64(
 //! --walker-never random: the block's arm (1 = the never-queued txs run on the walker).
 inline bool walker_never_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kWalkerNeverSalt) & 1) != 0;
+}
+//! --warm-stream random: the block's arm (1 = paths published inside a run).
+inline bool warm_stream_arm(uint64_t block_number) noexcept {
+    return (splitmix64(block_number ^ kWarmStreamSalt) & 1) != 0;
 }
 //! --spec-race-serial random: the block's arm (1 = the pass races).
 inline bool serial_race_arm(uint64_t block_number) noexcept {

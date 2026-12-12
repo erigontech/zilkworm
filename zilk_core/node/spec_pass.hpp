@@ -289,6 +289,7 @@ struct SpecPass {
     //! thread; the settled flag leaves the members alone.
     ~SpecPass() {
         stop_ahead();  // its own thread: joined on every way out
+        stop_stream();  // no-op after a join_launcher
         if (settled_) return;
         if (respec_launcher->joinable()) {
             respec_cancel.store(true);
@@ -333,6 +334,7 @@ struct SpecPass {
     //! the dtor does it on every other way out, after telling the workers to stop.
     //! `rwo`: the block is --root-writes-only, so the fold reads no read-only path: a now-mode read-only drain is cut too.
     void join_launcher(bool rwo = false) {
+        stop_stream();  // its thread is a producer the drains below wait for
         if (wjm != nullptr) wjm->stop();  // the items in hand are post-stop from here (--warm-join-meter)
         if (cfg.log_detail && chain_warm_stop.load(std::memory_order_relaxed) == 0) {
             join_stop_ns.store(clock::now().time_since_epoch().count(), std::memory_order_relaxed);
@@ -484,12 +486,28 @@ struct SpecPass {
     bool settled_{false};  //!< both joins done before a hand-over: the destructor has nothing to do (see settle)
     //! --warm-join-meter: the block's meter, null off. The workers wrap each warm item, the join stops it.
     prefetch::WarmJoinMeter* wjm{nullptr};
+    //! --warm-stream: the block's arm (launch); a worker publishes every kStreamEvery keys inside a run, <= kStreamMax.
+    static constexpr uint32_t kStreamEvery = 32;
+    static constexpr size_t kStreamMax = 4096;
+    bool stream{false};
+    //! The pass's own-run keys (arm on, now mode, a reuse table): engaged in launch, read by the stream thread.
+    std::optional<StreamRing> stream_ring;
+    DbHostBackend* stream_tapped{nullptr};  //!< the serial backend the ring taps (block_pipeline sets it)
+    std::atomic<bool> stream_stop{false};
+    std::atomic<uint32_t> ws_pub{0}, ws_fl{0}, ws_cap{0}, ws_ring{0};
+    //! Ends the ring's feed and its thread (which then gives up its producer place on warm_late). Engine thread.
+    void stop_stream() noexcept {
+        if (stream_tapped != nullptr) stream_tapped->set_key_tap(nullptr);
+        stream_tapped = nullptr;
+        stream_stop.store(true, std::memory_order_release);
+    }
 
     // The pass's own code (spec_pass.cpp): the workers, the warming, the re-speculation's threads.
   private:
     bool launch_respec(silkworm::RespecRun& run);
     void worker(unsigned t);
     void chain_warm(const HostDb::Txn& txn, unsigned t);
+    void stream_pass() noexcept;
 };
 
 }  // namespace zilkworm::host
