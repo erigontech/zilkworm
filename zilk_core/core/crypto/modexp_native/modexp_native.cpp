@@ -41,7 +41,7 @@ namespace {
 
     // MODEXP on kernel k for every modulus size.
     Bytes run(x86::Kernel k, const Bytes& in, size_t mod_len) {
-        const x86::Override o{k, {1, 1, false}};
+        const x86::Override o{k, {1, 1}};
         x86::set_thread_override(&o);
         Bytes out(mod_len, 0xa5);
         const auto r = evmone::state::expmod_execute_evmone(in.data(), in.size(), out.data(), out.size());

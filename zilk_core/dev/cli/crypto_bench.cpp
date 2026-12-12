@@ -391,9 +391,9 @@ struct ExpmodBackend { const char* name; ExpmodFn fn; };
 namespace x86k = evmone::crypto::x86;
 
 // evmone's MODEXP with one kernel for every modulus size and core type.
-template <x86k::Kernel K>
+template <x86k::Kernel K, size_t LargeMin = x86k::Policy{}.large_min_words>
 evmone::state::ExecutionResult expmod_kernel(const uint8_t* in, size_t n, uint8_t* out, size_t on) noexcept {
-    static constexpr x86k::Override o{K, {1, 1, false}};
+    static constexpr x86k::Override o{K, {1, 1, LargeMin}};
     x86k::set_thread_override(&o);
     const auto r = evmone::state::expmod_execute_evmone(in, n, out, on);
     x86k::set_thread_override(nullptr);
@@ -403,6 +403,7 @@ evmone::state::ExecutionResult expmod_kernel(const uint8_t* in, size_t n, uint8_
 std::vector<ExpmodBackend> expmod_backends() {
     std::vector<ExpmodBackend> b{{"intx", expmod_kernel<x86k::Kernel::portable>}};
     const auto best = x86k::kernel();
+    if (best >= x86k::Kernel::adx) b.push_back({"adxs", expmod_kernel<x86k::Kernel::adx, SIZE_MAX>});  // schoolbook
     if (best >= x86k::Kernel::adx) b.push_back({"adx", expmod_kernel<x86k::Kernel::adx>});
     if (best >= x86k::Kernel::ifma) b.push_back({"ifma", expmod_kernel<x86k::Kernel::ifma>});
 #ifdef EVMONE_PRECOMPILES_GMP
