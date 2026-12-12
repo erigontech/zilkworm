@@ -512,6 +512,12 @@ class ReuseTable {
             uint32_t arr_us{0};     //!< the loop's arrival, us after the barrier release
             uint32_t nq{0};         //!< kRxNotQueued only: 1 never / 2 skipped / 3 late; else 0
             uint8_t pa{0};          //!< --pass-ahead armed: the walker's verdict (ReuseTable::kPa*), 0 not reached
+            //! --never-meter, never rows only: why the plan left it no job (this table's NeverWhy), the
+            //! lead from the plan's decision to the loop's arrival (us, signed: the late sweep may decide
+            //! after the arrival), and the run's wall (us).
+            uint8_t why{0};
+            int64_t lead_us{0};
+            uint32_t run_us{0};
         };
         std::vector<RxTx> rx_tx;
         //! --log-detail race / no-capture meter (B2), one row per transaction: i index, cls 0 a run with no
@@ -895,6 +901,35 @@ class ReuseTable {
     uint8_t state2(size_t i) const noexcept {
         return i < r2_.size() ? static_cast<uint8_t>(r2_[i].load(std::memory_order_acquire) & kR2State) : uint8_t{kR2None};
     }
+    //! --never-meter (step 0 of the predicted-no-job walker): why the plan left a predicted conflict
+    //! without a job, recorded by the sweep that decided it. 0: queued, or not predicted.
+    enum NeverWhy : uint8_t {
+        kWhyNone = 0,
+        kWhyGas = 1,         //!< modelled conflict, the job's gas over kMaxJobGas
+        kWhyUnmodelled = 2,  //!< its writes cannot be modelled
+        kWhyDep = 3,         //!< a writer it waits for has no job, or too many
+        kWhyLatePast = 4,    //!< the late sweep found it after the serial pass had passed it
+    };
+    //! Its room, once, before any thread of the run starts. The late sweep writes it beside the serial
+    //! pass's read: atomics.
+    void enable_never_meter() {
+        never_why_ = decltype(never_why_)(caps_.size());
+        never_ns_ = decltype(never_ns_)(caps_.size());
+        for (auto& w : never_why_) w.store(kWhyNone, std::memory_order_relaxed);
+        for (auto& t : never_ns_) t.store(0, std::memory_order_relaxed);
+    }
+    //! Planner side: predicted conflict i got no job, for `why`, decided now (steady ns).
+    void never_note(size_t i, uint8_t why) noexcept {
+        if (!never_meter || i >= never_why_.size()) return;
+        never_ns_[i].store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+        never_why_[i].store(why, std::memory_order_release);  // after the stamp: a reader of why sees the stamp
+    }
+    uint8_t never_why(size_t i) const noexcept {
+        return i < never_why_.size() ? never_why_[i].load(std::memory_order_acquire) : uint8_t{kWhyNone};
+    }
+    int64_t never_ns(size_t i) const noexcept {
+        return i < never_ns_.size() ? never_ns_[i].load(std::memory_order_relaxed) : int64_t{0};
+    }
     //! Thread side: takes transaction i to run it. False if the serial pass took it (or it was never queued).
     bool claim2(size_t i) noexcept {
         uint8_t q = kR2Predicted | kR2Queued;
@@ -1137,7 +1172,11 @@ class ReuseTable {
         vA_ = std::vector<std::atomic<uint8_t>>(caps_.size());
     }
     //! --log-detail: what the walker did with a tx (the re-exec rows' `pa`).
-    enum : uint8_t { kPaKept = 1, kPaGas = 2, kPaRan = 3, kPaFailed = 4, kPaRefused = 5, kPaLate = 6 };
+    //! kPaNever*: --walker-never made it (held or not checked yet / the pass's check failed / the pass took it first).
+    enum : uint8_t {
+        kPaKept = 1, kPaGas = 2, kPaRan = 3, kPaFailed = 4, kPaRefused = 5, kPaLate = 6, kPaNever = 7, kPaNeverFailed = 8,
+        kPaNeverLate = 9
+    };
     void note_ahead(size_t i, uint8_t v) noexcept {
         if (i < vA_.size()) vA_[i].store(v, std::memory_order_relaxed);
     }
@@ -1145,6 +1184,7 @@ class ReuseTable {
         return i < vA_.size() ? vA_[i].load(std::memory_order_relaxed) : uint8_t{0};
     }
     bool ahead_on() const noexcept { return !rA_.empty(); }
+    bool pa_armed{false}, wn_armed{false};  //!< the block's --pass-ahead / --walker-never (each set with enable_ahead)
     //! Walker side: takes transaction i. False: the pass is at or past it.
     bool claim_ahead(size_t i) noexcept {
         uint8_t s = kANone;
@@ -1155,6 +1195,12 @@ class ReuseTable {
         return i < rA_.size() && rA_[i].load(std::memory_order_acquire) == kAPassed;
     }
     TxCapture& slot_ahead(size_t i) noexcept { return capsA_[i]; }
+    const TxCapture& slot_ahead_c(size_t i) const noexcept { return capsA_[i]; }
+    //! --walker-never: takes back its published i to run it again. False: the pass took it.
+    bool reclaim_ahead(size_t i) noexcept {
+        uint8_t s = kAPublished;
+        return rA_[i].compare_exchange_strong(s, kARunning, std::memory_order_acq_rel);
+    }
     //! Walker side, after claim_ahead: `made` publishes slot_ahead(i), else gives i back. False: the pass got there first.
     bool publish_ahead(size_t i, bool made) noexcept {
         uint8_t s = kARunning;
@@ -1164,6 +1210,22 @@ class ReuseTable {
     TxCapture* take_ahead(size_t i) noexcept {
         if (i >= rA_.size()) return nullptr;
         return rA_[i].exchange(kAPassed, std::memory_order_acq_rel) == kAPublished ? &capsA_[i] : nullptr;
+    }
+    //! --walker-never: what its run of i watches (aborts at kAheadPassed: the pass took i, or pass_all_ahead).
+    const std::atomic<uint8_t>* ahead_mark(size_t i) const noexcept { return &rA_[i]; }
+    static constexpr uint8_t kAheadPassed = 3;
+    //! Stop: every slot passed, so no walker claims again and a watched run aborts.
+    void pass_all_ahead() noexcept {
+        for (auto& r : rA_) r.store(kAPassed, std::memory_order_release);
+    }
+    //! --walker-never's own: predicted to fail, and no job (the plan's or the late sweep's decision).
+    bool never_queued(size_t i) const noexcept {
+        return i < r2_.size() && r2_[i].load(std::memory_order_acquire) == kR2Predicted;
+    }
+    //! A round-two job not yet published (queued or running): what reads from it is stale meanwhile.
+    bool r2_pending(size_t i) const noexcept {
+        const uint8_t s = state2(i);
+        return s == kR2Queued || s == kR2Running;
     }
     //! The best capture of i another thread may read: third, second, first (published ones only).
     const TxCapture* best_capture(size_t i) const noexcept {
@@ -1184,6 +1246,16 @@ class ReuseTable {
         uint32_t held{0}, failed{0};     //!< serial side: the pass's check of an ahead capture
     };
     PassAhead ahead;
+    //! --walker-never (respec.hpp walk_never): the never-queued txs run in order from the plan on, no gas cap.
+    struct WalkerNever {
+        std::atomic<uint32_t> ran{0};   //!< captures made and published
+        std::atomic<uint32_t> late{0};  //!< runs the pass took first (aborted or finished after it)
+        std::atomic<uint32_t> redo{0};  //!< published captures taken back and run again (the map moved)
+        std::atomic<uint64_t> gas{0};   //!< gas the published captures used
+        std::atomic<uint64_t> busy_us{0};
+        uint32_t held{0}, failed{0};    //!< serial side: the pass's check of a walker-never capture
+    };
+    WalkerNever never_walk;
 
     //! Set by the re-speculation of a third round: the serial pass applied the third capture of transaction i, so the
     //! twice-updated map takes it for what the transaction leaves (its second capture's versions, which the map held,
@@ -1252,6 +1324,8 @@ class ReuseTable {
     //! --log-detail: on when the block's pipeline runs with the flag; the only gate on
     //! note_race_tx's work.
     bool meas{false};
+    //! --never-meter: the plan's per-transaction no-job decision (enable_never_meter, never_note). Needs meas.
+    bool never_meter{false};
     //! --log-detail: the barrier release (steady ns); 0 unset. Origin of RxTx::arr_us.
     int64_t arr_t0_ns{0};
     //! --rebase-acct: the block's arm; the DirectState the pass runs on carries the same one.
@@ -1340,10 +1414,12 @@ class ReuseTable {
     std::vector<std::atomic<uint8_t>> r2_;   //!< ... their states
     std::vector<TxCapture> caps3_;           //!< round three; empty unless enable_round_three() was called
     std::vector<std::atomic<uint8_t>> r3_;   //!< ... their states
-    static constexpr uint8_t kANone = 0, kARunning = 1, kAPublished = 2, kAPassed = 3;
+    static constexpr uint8_t kANone = 0, kARunning = 1, kAPublished = 2, kAPassed = kAheadPassed;
     std::vector<TxCapture> capsA_;           //!< --pass-ahead; empty unless enable_ahead() was called
     std::vector<std::atomic<uint8_t>> rA_;   //!< ... their states
     std::vector<std::atomic<uint8_t>> vA_;   //!< ... the walker's verdicts (kPa*)
+    std::vector<std::atomic<uint8_t>> never_why_;  //!< --never-meter: NeverWhy by transaction
+    std::vector<std::atomic<int64_t>> never_ns_;   //!< ... the decision's steady ns
     std::atomic<size_t> serial_at_{0};
     Mode mode_;
 };

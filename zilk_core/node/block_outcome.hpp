@@ -376,6 +376,8 @@ struct Outcome {
     //! --log-detail: one row per serial re-execution (ReuseTable::Stats::RxTx): tx index, class, gas, arrival us
     //! after the barrier release.
     std::vector<silkworm::ReuseTable::Stats::RxTx> reexec_tx;
+    //! --never-meter: the never rows above carry w, ld, ru (why 0: the plan had not decided at the arrival).
+    bool never_meter{false};
     //! --log-detail race / no-capture meter: one row per transaction the serial pass ran with no capture or
     //! waited for (ReuseTable::Stats::RaceRow).
     std::vector<silkworm::ReuseTable::Stats::RaceRow> race_rows;
@@ -551,6 +553,16 @@ struct Outcome {
         uint64_t busy_us{0};
     };
     std::optional<PassAhead> pa;
+    //! The block's --walker-never random arm; unset otherwise.
+    std::optional<bool> wn_arm;
+    //! --walker-never armed (ReuseTable::WalkerNever): captures published, the pass's checks held / failed, runs the
+    //! pass took first, captures taken back and run again (the map moved), the walker's wall (us), the gas its
+    //! published captures used.
+    struct WalkerNever {
+        uint32_t run{0}, held{0}, failed{0}, late{0}, redo{0};
+        uint64_t us{0}, gas{0};
+    };
+    std::optional<WalkerNever> wn;
     //! Reuse of the speculative pass (ReuseTable::Stats); used = a table existed
     //! -- or, after a fallback, did: the re-run has none of its own, so it
     //! carries the first run's figures and both flags.

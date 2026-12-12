@@ -964,6 +964,8 @@ struct RigOptions {
     bool race_serial_random{false};  //!< Config::spec_race_serial_random
     bool pass_ahead{false};          //!< Config::pass_ahead
     bool pass_ahead_random{false};   //!< Config::pass_ahead_random
+    bool walker_never{false};        //!< Config::walker_never
+    bool walker_never_random{false}; //!< Config::walker_never_random
     bool overcap{false};             //!< Config::overcap_chains
     bool overcap_random{false};      //!< Config::overcap_chains_random
     uint64_t base_gas_limit{0};      //!< block 1's gas limit (0: base_header's 30,000,000)
@@ -1030,6 +1032,8 @@ struct Rig {
         pc.spec_race_serial_random = o.race_serial_random;
         pc.pass_ahead = o.pass_ahead;
         pc.pass_ahead_random = o.pass_ahead_random;
+        pc.walker_never = o.walker_never;
+        pc.walker_never_random = o.walker_never_random;
         pc.overcap_chains = o.overcap;
         pc.overcap_chains_random = o.overcap_random;
         pc.chain_warm = o.chain_warm;
@@ -3665,4 +3669,197 @@ TEST_CASE("BlockPipeline: --pass-ahead: a walker capture the raced tx makes wron
     }
     INFO("ran " << ran << ", held " << held << ", failed " << failed);
     CHECK(failed > 0);
+}
+
+namespace {
+
+//! An increment of the counter's `slot` declaring 4 M gas: over the re-speculation's job gas, so a predicted one is
+//! never queued (the planner's gas rule).
+silkworm::Transaction heavy_inc_tx(const evmc::address& from, uint64_t nonce, const evmc::address& contract,
+                                   uint8_t slot) {
+    silkworm::Transaction tx = call_tx(from, nonce, contract, slot);
+    tx.gas_limit = 4'000'000;
+    return tx;
+}
+
+}  // namespace
+
+TEST_CASE("BlockPipeline: --walker-never: the never-queued txs run on the walker from the plan on, any gas; the pass "
+          "applies what holds, the block is the control's, and the random arm is the block's draw",
+          "[node][spec][pipeline][race][respec][wn][arms]") {
+    Rigs rigs;
+    rigs.add("plain", {.workers = 4, .reuse = 0, .read_probe = true});
+    const RigOptions base{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 100'000, .exec_start_cap_ms = 1,
+                          .respec = true, .respec_threads = 1, .respec_rounds = 3, .read_probe = true};
+    rigs.add("wn_off", base);
+    RigOptions on = base;
+    on.walker_never = true;
+    rigs.add("wn_r3", on);
+    on.respec_rounds = 2;
+    rigs.add("wn_r2", on);
+    RigOptions both = base;  // beside the pass-ahead walker, on the same slots
+    both.walker_never = true;
+    both.race_serial = true;
+    both.pass_ahead = true;
+    rigs.add("wn_pa", both);
+    RigOptions rnd = base;
+    rnd.walker_never_random = true;
+    rigs.add("wn_random", rnd);
+    std::vector<evmc::address> senders;
+    for (uint64_t i = 0; i < 6; ++i) senders.push_back(acct(1500 + i));
+    const evmc::address contract = silkworm::create_address(senders[0], 0);
+    rigs.universe = senders;
+    rigs.universe.push_back(contract);
+    rigs.fund(senders);
+    for (size_t k = 1; k < rigs.rigs.size(); ++k) rigs.rigs[k]->hooks.walker_never_hold_us = 15'000;
+    std::vector<uint64_t> nonces(senders.size(), 0);
+    {
+        const auto parent = rigs.rigs[0]->header(rigs.number);
+        const auto creation = [&](const evmc::bytes32& root) {
+            return make_block_using(parent, {counter_create_tx(senders[0], nonces[0])}, {kCreateGas}, root);
+        };
+        const auto probe = rigs.rigs[0]->run(creation(evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        for (auto& r : rigs.rigs) REQUIRE(r->run(creation(probe.state_root)).status == Status::kValid);
+        ++nonces[0];
+        ++rigs.number;
+    }
+    std::map<uint8_t, uint64_t> count;
+    size_t arms_seen[2] = {0, 0};
+    uint32_t ran = 0, held = 0;
+    for (uint64_t blk = 0; blk < 30 && (blk < 10 || held == 0); ++blk) {
+        std::vector<silkworm::Transaction> txs;
+        std::vector<uint64_t> used;
+        const auto inc = [&](size_t s, uint8_t slot, bool heavy) {
+            txs.push_back(heavy ? heavy_inc_tx(senders[s], nonces[s]++, contract, slot)
+                                : call_tx(senders[s], nonces[s]++, contract, slot));
+            used.push_back(count[slot]++ == 0 ? kIncSetGas : kIncGas);
+        };
+        // each pair: a light writer, then a heavy reader of its slot (predicted, never queued: over the job gas)
+        for (size_t s = 0; s < 3; ++s) {
+            const auto slot = static_cast<uint8_t>(1 + s);
+            inc(2 * s, slot, false);
+            inc(2 * s + 1, slot, true);
+        }
+        const auto parent = rigs.rigs[0]->header(rigs.number);
+        const auto probe = rigs.rigs[0]->run(make_block_using(parent, txs, used, evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        const auto block = make_block_using(parent, txs, used, probe.state_root);
+        std::vector<BlockPipeline::Outcome> outs;
+        for (size_t k = 0; k < rigs.rigs.size(); ++k) {
+            outs.push_back(rigs.rigs[k]->run(block));
+            INFO("rig " << k << ", block " << rigs.number + 1);
+            REQUIRE(outs.back().status == Status::kValid);
+            CHECK(outs[k].state_root == outs[0].state_root);
+            CHECK(outs[k].witness_bytes == outs[0].witness_bytes);
+            CHECK(rigs.rigs[k]->witness(rigs.number + 1) == rigs.rigs[0]->witness(rigs.number + 1));
+            CHECK(rigs.rigs[k]->state(rigs.universe) == rigs.rigs[0]->state(rigs.universe));
+            CHECK_FALSE(outs[k].reuse_fallback);
+        }
+        CHECK_FALSE(outs[1].wn.has_value());
+        CHECK_FALSE(outs[1].wn_arm.has_value());
+        CHECK_FALSE(outs[2].wn_arm.has_value());
+        for (size_t k : {size_t{2}, size_t{3}, size_t{4}}) {
+            REQUIRE(outs[k].wn.has_value());
+            const auto& w = *outs[k].wn;
+            CHECK(w.held + w.failed <= w.run);  // the pass takes only what was published
+            CHECK(w.gas <= silkworm::RespecRun::kNeverGasBudget + 4'000'000);
+            ran += w.run;
+            held += w.held;
+        }
+        REQUIRE(outs[5].wn_arm.has_value());
+        CHECK(*outs[5].wn_arm == walker_never_arm(rigs.number + 1));
+        CHECK(outs[5].wn.has_value() == *outs[5].wn_arm);
+        ++arms_seen[*outs[5].wn_arm ? 1u : 0u];
+        ++rigs.number;
+    }
+    INFO("ran " << ran << ", held " << held);
+    CHECK(ran > 0);
+    CHECK(held > 0);
+    CHECK(arms_seen[0] > 0);
+    CHECK(arms_seen[1] > 0);
+}
+
+TEST_CASE("BlockPipeline: --walker-never: a walker capture an earlier tx makes wrong fails the pass's check; the "
+          "first capture's path follows, the pass executes the tx, and the block is the control's",
+          "[node][spec][pipeline][race][respec][wn]") {
+    Rigs rigs;
+    rigs.add("plain", {.workers = 4, .reuse = 0, .read_probe = true});
+    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 100'000, .exec_start_cap_ms = 1,
+                  .respec = true, .respec_threads = 1, .respec_rounds = 3, .read_probe = true, .walker_never = true};
+    rigs.add("wn_r3", on);
+    on.respec_rounds = 2;
+    rigs.add("wn_r2", on);
+    on.respec_rounds = 3;
+    on.respec_late_sweep = true;  // tx 0's late capture moves the map under the walker
+    rigs.add("wn_late", on);
+    std::vector<evmc::address> senders;
+    for (uint64_t i = 0; i < 6; ++i) senders.push_back(acct(1600 + i));
+    const evmc::address contract = silkworm::create_address(senders[0], 0);
+    rigs.universe = senders;
+    rigs.universe.push_back(contract);
+    rigs.fund(senders);
+    for (size_t k = 1; k < rigs.rigs.size(); ++k) {
+        rigs.rigs[k]->probe->slow_at.store(0);  // tx 0's capture is not in when the plan sweeps
+        rigs.rigs[k]->probe->slow_us.store(30'000);
+        rigs.rigs[k]->hooks.walker_never_hold_us = 15'000;
+    }
+    std::vector<uint64_t> nonces(senders.size(), 0);
+    {
+        const auto parent = rigs.rigs[0]->header(rigs.number);
+        const auto creation = [&](const evmc::bytes32& root) {
+            return make_block_using(parent, {counter_create_tx(senders[0], nonces[0])}, {kCreateGas}, root);
+        };
+        const auto probe = rigs.rigs[0]->run(creation(evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        for (auto& r : rigs.rigs) REQUIRE(r->run(creation(probe.state_root)).status == Status::kValid);
+        ++nonces[0];
+        ++rigs.number;
+    }
+    std::map<uint8_t, uint64_t> count;
+    uint32_t failed = 0, held = 0, ran = 0, redo = 0;
+    for (uint64_t blk = 0; blk < 30 && (blk < 4 || failed == 0); ++blk) {
+        std::vector<silkworm::Transaction> txs;
+        std::vector<uint64_t> used;
+        const auto inc = [&](size_t s, uint8_t slot, bool heavy) {
+            txs.push_back(heavy ? heavy_inc_tx(senders[s], nonces[s]++, contract, slot)
+                                : call_tx(senders[s], nonces[s]++, contract, slot));
+            used.push_back(count[slot]++ == 0 ? kIncSetGas : kIncGas);
+        };
+        // tx 0 counts slot 1 but the map lacks it: the walker's runs of the heavy 2 and 3 are one short
+        inc(0, 1, false);
+        inc(1, 1, false);
+        inc(2, 1, true);
+        inc(3, 1, true);
+        // a fresh slot: the walker's run of the heavy second is right
+        const auto fresh = static_cast<uint8_t>(10 + blk);
+        inc(4, fresh, false);
+        inc(5, fresh, true);
+        const auto parent = rigs.rigs[0]->header(rigs.number);
+        const auto probe = rigs.rigs[0]->run(make_block_using(parent, txs, used, evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        const auto block = make_block_using(parent, txs, used, probe.state_root);
+        std::vector<BlockPipeline::Outcome> outs;
+        for (size_t k = 0; k < rigs.rigs.size(); ++k) {
+            outs.push_back(rigs.rigs[k]->run(block));
+            INFO("rig " << k << ", block " << rigs.number + 1);
+            REQUIRE(outs.back().status == Status::kValid);
+            CHECK(outs[k].state_root == outs[0].state_root);
+            CHECK(rigs.rigs[k]->witness(rigs.number + 1) == rigs.rigs[0]->witness(rigs.number + 1));
+            CHECK(rigs.rigs[k]->state(rigs.universe) == rigs.rigs[0]->state(rigs.universe));
+            CHECK_FALSE(outs[k].reuse_fallback);
+        }
+        for (size_t k : {size_t{1}, size_t{2}, size_t{3}}) {
+            REQUIRE(outs[k].wn.has_value());
+            const auto& w = *outs[k].wn;
+            CHECK(w.held + w.failed <= w.run);
+            failed += w.failed;
+            held += w.held;
+            ran += w.run;
+            redo += w.redo;
+        }
+        ++rigs.number;
+    }
+    INFO("ran " << ran << ", held " << held << ", failed " << failed << ", redo " << redo);
+    CHECK(failed > 0);  // redo is timing (the pass goes from a fed writer to its reader at once): only reported
 }

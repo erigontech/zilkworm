@@ -733,6 +733,11 @@ void usage() {
         "                         grows the plan by is checked like any other: a late or wrong\n"
         "                         prediction wastes work, never the block. random: each block draws\n"
         "                         on/off (a hash of its number); its VALID line has late_sweep 0/1\n"
+        "  --never-meter <on|off>\n"
+        "                         meter only (default off): each never-queued serial re-execution's\n"
+        "                         reexec_tx row adds w (the plan's reason it got no job), ld (the plan's\n"
+        "                         decision to the loop's arrival, us) and ru (the run's wall, us). Needs\n"
+        "                         --log-detail on\n"
         "  --respec-plan-begin-early <on|off|random>\n"
         "                         the re-speculation plan's set-up (the table's round-two slots,\n"
         "                         the maps' room, the callbacks) runs while the spec barrier keeps\n"
@@ -824,6 +829,12 @@ void usage() {
         "                         after it on the version map; the pass checks what it\n"
         "                         made first (default off). random: per block, VALID pa\n"
         "                         0/1; pa_* counters when armed\n"
+        "  --walker-never <on|off|random>\n"
+        "                         with the re-speculation: from the plan on, one thread\n"
+        "                         runs the never-queued transactions in order on the\n"
+        "                         version map, any gas; the pass checks what it made\n"
+        "                         first (default off). random: per block, VALID wn 0/1;\n"
+        "                         wn_* counters when armed\n"
         "  --note-after-reply <on|off|random>\n"
         "                         run a VALID block's post-execute bookkeeping -- the\n"
         "                         cgroup probe, the note counters, the pool's settled\n"
@@ -1205,6 +1216,7 @@ int main(int argc, char** argv) {
     bool respec_late_sweep = node_defaults::kRespecLateSweep;  // --respec-late-sweep: the plan's sweep kept going after the cap
     bool respec_late_sweep_given = false;
     bool respec_late_sweep_random = false;  // --respec-late-sweep random
+    bool never_meter = node_defaults::kNeverMeter;  // --never-meter: the never-queued re-execution's plan reason and lead
     bool respec_plan_begin_early = false, respec_plan_begin_early_random = false,  // --respec-plan-begin-early
         respec_plan_begin_early_given = false;
     bool read_memo = node_defaults::kReadMemo, read_memo_random = false;  // --read-memo: on by default; an explicit off turns it off
@@ -1217,6 +1229,7 @@ int main(int argc, char** argv) {
     std::optional<Knob> fixed_off_path;  // --fixed-off-path
     std::optional<Knob> spec_race_serial;  // --spec-race-serial
     std::optional<Knob> pass_ahead;        // --pass-ahead
+    std::optional<Knob> walker_never;      // --walker-never
     std::optional<Knob> note_after_reply;  // --note-after-reply: the note work runs after the reply
     bool respec_job_gas_used = false;    // --respec-job-gas used
     bool respec_job_gas_given = false;
@@ -1792,6 +1805,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             respec_late_sweep_random = *k == Knob::Random;
             respec_late_sweep_given = true;
         }
+        else if (a == "--never-meter") {
+            const std::string v = next("--never-meter");
+            if (v == "on") never_meter = true;
+            else if (v == "off") never_meter = false;
+            else { std::fprintf(stderr, "--never-meter: on or off\n"); return 2; }
+        }
         else if (a == "--respec-plan-begin-early") {
             const std::string v = next("--respec-plan-begin-early");
             const auto k = parse_knob(v, true);
@@ -1819,6 +1838,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--fixed-off-path") {
             fixed_off_path = parse_knob(next("--fixed-off-path"), true);
             if (!fixed_off_path) { std::fprintf(stderr, "--fixed-off-path: on, off or random\n"); return 2; }
+        }
+        else if (a == "--walker-never") {
+            walker_never = parse_knob(next("--walker-never"), true);
+            if (!walker_never) { std::fprintf(stderr, "--walker-never: on, off or random\n"); return 2; }
         }
         else if (a == "--pass-ahead") {
             pass_ahead = parse_knob(next("--pass-ahead"), true);
@@ -2241,12 +2264,16 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         std::fprintf(stderr, "--respec-job-gas used or random needs the re-speculation: it is refused with --respec off\n");
         return 2;
     }
+    if (never_meter && !log_detail) {
+        std::fprintf(stderr, "--never-meter needs --log-detail on: its rows are the detail line's reexec_tx\n");
+        return 2;
+    }
     if (!respec &&
         (respec_threads_given || respec_wait_us != node_defaults::kRespecWaitUs || respec_rounds_given ||
          respec_claim_grace_us_given || respec_late_sweep_given || map3_async_given ||
-         fed_defer_given || respec_job_gas_given)) {
+         fed_defer_given || respec_job_gas_given || never_meter)) {
         warn("--respec-threads, --respec-wait-us, --respec-rounds, --respec-claim-grace-us, "
-             "--respec-late-sweep, --map3-async, --fed-defer and --respec-job-gas have no effect "
+             "--respec-late-sweep, --map3-async, --fed-defer, --respec-job-gas and --never-meter have no effect "
              "without --respec on");
     } else if (respec_rounds_given && respec_rounds >= 3 && !respec_active) {
         warn("--respec-rounds 3 has no effect without the re-speculation (--respec on, --reuse-speculation, "
@@ -2478,6 +2505,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.respec_wait_budget_us = 6 * respec_wait_us;
     pc.respec_claim_grace_us = respec_claim_grace_us;
     pc.respec_late_sweep = respec_late_sweep;
+    pc.never_meter = never_meter;
     pc.respec_late_sweep_random = respec_late_sweep_random;
     pc.respec_plan_begin_early = respec_plan_begin_early;
     pc.respec_plan_begin_early_random = respec_plan_begin_early_random;
@@ -2500,6 +2528,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.spec_race_serial_random = spec_race_serial == Knob::Random;
     pc.pass_ahead = pass_ahead == Knob::On;  // default off
     pc.pass_ahead_random = pass_ahead == Knob::Random;
+    pc.walker_never = walker_never == Knob::On;  // default off
+    pc.walker_never_random = walker_never == Knob::Random;
     pc.respec_job_gas_used = respec_job_gas_used;
     pc.respec_job_gas_random = respec_job_gas_random;
     pc.shared_node_cache_bytes = node_cache_mb << 20;
@@ -2664,6 +2694,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("spec_race_reexec_max_gas", pc.spec_race_reexec_max_gas);
         pr("spec_race_serial", pc.spec_race_serial + 2 * pc.spec_race_serial_random);
         pr("pass_ahead", pc.pass_ahead + 2 * pc.pass_ahead_random);
+        pr("walker_never", pc.walker_never + 2 * pc.walker_never_random);
         pr("spec_scout", u(pc.spec_scout));
         pr("spec_scout_miss_budget", pc.spec_scout_miss_budget);
         pr("warm_reads", pc.warm_reads_late + 2 * pc.warm_reads_random);

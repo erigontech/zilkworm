@@ -779,14 +779,20 @@ std::string race_tx_json(const BlockPipeline::Outcome& out) {
     j += ']';
     // --log-detail: one object per serial re-execution, in tx order: i the tx index, c its class
     // (ReuseTable::Stats::Rx: 0 missed / 1 failed2 / 2 notqueued / 3 stolen), gu the gas it used, a
-    // the loop's arrival, us after the barrier release.
+    // the loop's arrival, us after the barrier release. --never-meter's never rows add w (why no job:
+    // ReuseTable::NeverWhy), ld (the plan's decision -> arrival, us) and ru (the run's wall, us).
     j += ",\"reexec_tx\":[";
     for (size_t k = 0; k < out.reexec_tx.size(); ++k) {
         if (k != 0) j += ',';
         const auto& t = out.reexec_tx[k];
         j += "{\"i\":" + std::to_string(t.i) + ",\"c\":" + std::to_string(t.cls) + ",\"gu\":" + std::to_string(t.gas) +
              ",\"a\":" + std::to_string(t.arr_us) + (t.nq != 0 ? ",\"q\":" + std::to_string(t.nq) : std::string{}) +
-             (t.pa != 0 ? ",\"pa\":" + std::to_string(t.pa) : std::string{}) + "}";
+             (t.pa != 0 ? ",\"pa\":" + std::to_string(t.pa) : std::string{}) +
+             (out.never_meter && t.nq == 1
+                  ? ",\"w\":" + std::to_string(t.why) + ",\"ld\":" + std::to_string(t.lead_us) +
+                        ",\"ru\":" + std::to_string(t.run_us)
+                  : std::string{}) +
+             "}";
     }
     j += ']';
     // --log-detail race / no-capture meter: one object per transaction the serial pass ran with no capture (c 0)
@@ -1510,6 +1516,15 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                   ",\"pa_held\":" + std::to_string(job.out.pa->held) +
                                                   ",\"pa_failed\":" + std::to_string(job.out.pa->failed) +
                                                   ",\"pa_us\":" + std::to_string(job.out.pa->busy_us)
+                                            : std::string{}) +
+                                (job.out.wn_arm ? ",\"wn\":" + std::to_string(*job.out.wn_arm ? 1 : 0) : std::string{}) +
+                                (job.out.wn ? ",\"wn_run\":" + std::to_string(job.out.wn->run) +
+                                                  ",\"wn_held\":" + std::to_string(job.out.wn->held) +
+                                                  ",\"wn_failed\":" + std::to_string(job.out.wn->failed) +
+                                                  ",\"wn_late\":" + std::to_string(job.out.wn->late) +
+                                                  ",\"wn_redo\":" + std::to_string(job.out.wn->redo) +
+                                                  ",\"wn_us\":" + std::to_string(job.out.wn->us) +
+                                                  ",\"wn_gas\":" + std::to_string(job.out.wn->gas)
                                             : std::string{}) +
                                 (job.out.late_sweep_arm ? ",\"late_sweep\":" + std::to_string(*job.out.late_sweep_arm ? 1 : 0)
                                                     : std::string{}) +

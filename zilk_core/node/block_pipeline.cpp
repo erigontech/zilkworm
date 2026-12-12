@@ -2134,6 +2134,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             // --log-detail (§1.7.2): the awaited-capture figures, and which transactions the
             // pool had stamped (the engine API's marks for this block; null elsewhere).
             reuse_table->meas = cfg_.log_detail;
+            reuse_table->never_meter = cfg_.log_detail && cfg_.never_meter;
+            if (reuse_table->never_meter) reuse_table->enable_never_meter();
             reuse_table->pool_stamped = pool_stamped;
             reuse_table->rebase_acct = rebase_acct;  // the state's arm, for the capture commit
             if (cfg_.log_detail) reuse_table->enable_race_meter();
@@ -2378,11 +2380,17 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 out.srace = Outcome::SerialRace{sr.n, sr.ser, sr.wkr, sr.tie, sr.dropped.load(std::memory_order_relaxed),
                                                      sr.ser_us, sr.wkr_us};
             }
-            if (reuse_table->ahead_on()) {
+            if (reuse_table->pa_armed) {
                 const auto& a = reuse_table->ahead;
                 constexpr auto r = std::memory_order_relaxed;
                 out.pa = Outcome::PassAhead{a.walks.load(r), a.ran.load(r), a.kept.load(r), a.gas.load(r), a.late.load(r),
                                             a.behind.load(r), a.held, a.failed, a.busy_us.load(r)};
+            }
+            if (reuse_table->wn_armed) {
+                const auto& nw = reuse_table->never_walk;
+                constexpr auto r = std::memory_order_relaxed;
+                out.wn = Outcome::WalkerNever{nw.ran.load(r), nw.held, nw.failed, nw.late.load(r), nw.redo.load(r),
+                                              nw.busy_us.load(r), nw.gas.load(r)};
             }
             // --log-detail (§1.7.2): what each waited-for capture's own run cost, over the
             // block's race waits. Nothing read at the waits with the flag off.
@@ -2415,6 +2423,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 out.pub_us.resize(reuse_table->size());
                 for (size_t i = 0; i < out.pub_us.size(); ++i) out.pub_us[i] = reuse_table->pub_us(i);
                 out.reexec_tx = rs.rx_tx;
+                out.never_meter = reuse_table->never_meter;
                 out.race_rows = rs.race_rows;
                 out.raced_rows = rs.raced_rows;
             }
@@ -2615,6 +2624,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             again.reuse_top_conflicts = out.reuse_top_conflicts;
             again.us.ser = out.us.ser;  // the serial pass that had the table, like the figures above
             again.reexec_tx = out.reexec_tx;
+            again.never_meter = out.never_meter;
             again.race_rows = out.race_rows;
             again.raced_rows = out.raced_rows;
             again.chain_plan = out.chain_plan;
