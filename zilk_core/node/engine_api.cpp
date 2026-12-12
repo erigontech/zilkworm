@@ -1674,6 +1674,26 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 ",\"reply\":" + std::to_string(job.cl_reply_us) +
                                 ",\"reply_block\":" + std::to_string(job.cl_reply_block) +
                                 ",\"total\":" + std::to_string(cl_total_us) + "}" +
+                                // --warm-join-meter: the warm items in hand at the pre-root join, their us past
+                                // the stop, and the fold/root cache hits on their post-stop fills ("i": the four
+                                // longest, kind/gas/us/uses). Before "us", which ends the line.
+                                [&](const BlockPipeline::Outcome::Micros& u) {
+                                    if (!detail) return std::string{};
+                                    std::string s = ",\"wjm\":{\"n\":" + std::to_string(u.wjm_n) +
+                                                    ",\"us\":" + std::to_string(u.wjm_us) +
+                                                    ",\"free_us\":" + std::to_string(u.wjm_free_us) +
+                                                    ",\"free_n\":" + std::to_string(u.wjm_free_n) +
+                                                    ",\"wall_us\":" + std::to_string(u.wjm_wall_us) +
+                                                    ",\"wall_free_us\":" + std::to_string(u.wjm_wall_free_us);
+                                    for (size_t k = 0; k < u.wjm_k.size(); ++k) {
+                                        const auto p = std::to_string(k);
+                                        s += ",\"k" + p + "\":" + std::to_string(u.wjm_k[k]) +
+                                             ",\"g" + p + "\":" + std::to_string(u.wjm_g[k]) +
+                                             ",\"u" + p + "\":" + std::to_string(u.wjm_u[k]) +
+                                             ",\"c" + p + "\":" + std::to_string(u.wjm_c[k]);
+                                    }
+                                    return s + "}";
+                                }(job.out.us) +
                                 ",\"us\":{\"sync\":" + std::to_string(job.out.us.sync) +
                                 ",\"setup\":" + std::to_string(job.out.us.setup) +
                                 ",\"ancestors\":" + std::to_string(job.out.us.ancestors) +
@@ -1917,26 +1937,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 serial_parts_json(job.out) + "}"
                                      : std::string{}) +
                                 "}" +
-                                // --warm-join-meter: the warm items in hand at the pre-root join, their us past
-                                // the stop, and the fold/root cache hits on their post-stop fills ("i": the four
-                                // longest, kind/gas/us/uses).
-                                [&](const BlockPipeline::Outcome::Micros& u) {
-                                    if (!detail) return std::string{};
-                                    std::string s = ",\"wjm\":{\"n\":" + std::to_string(u.wjm_n) +
-                                                    ",\"us\":" + std::to_string(u.wjm_us) +
-                                                    ",\"free_us\":" + std::to_string(u.wjm_free_us) +
-                                                    ",\"free_n\":" + std::to_string(u.wjm_free_n) +
-                                                    ",\"wall_us\":" + std::to_string(u.wjm_wall_us) +
-                                                    ",\"wall_free_us\":" + std::to_string(u.wjm_wall_free_us);
-                                    for (size_t k = 0; k < u.wjm_k.size(); ++k) {
-                                        const auto p = std::to_string(k);
-                                        s += ",\"k" + p + "\":" + std::to_string(u.wjm_k[k]) +
-                                             ",\"g" + p + "\":" + std::to_string(u.wjm_g[k]) +
-                                             ",\"u" + p + "\":" + std::to_string(u.wjm_u[k]) +
-                                             ",\"c" + p + "\":" + std::to_string(u.wjm_c[k]);
-                                    }
-                                    return s + "}";
-                                }(job.out.us) +
                                 // "majflt": the process's major page faults per stretch (the cold
                                 // reads of the mmap'd database).
                                 ",\"majflt\":{\"total\":" + std::to_string(job.out.majflt.total) +
