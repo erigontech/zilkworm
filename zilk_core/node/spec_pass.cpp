@@ -977,6 +977,23 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre, unsigned i
 // captures that had not published yet are left aside -- and the sweep is completed beside the pass on a thread of
 // the rounds' own pool (sweep_late, respec.hpp), which revisits them as they publish: the transactions whose first
 // capture publishes late are still predicted and queued.
+void SpecPass::arm_nocap() {
+    if (nocap == nullptr || !reuse_table) return;
+    const bool on = cfg.nocap_ahead || (cfg.nocap_ahead_random && nocap_ahead_arm(block.header.number));
+    out.nocap_ahead_arm = on;
+    if (!on) return;
+    nocap->arm({&db, &block, cfg.chain, flat_reader, read_memo, anc_set, overlay != nullptr, cfg.nocap_ahead_min_gas,
+                &*reuse_table});
+    const uint32_t hold_us = cfg.test_hooks != nullptr ? cfg.test_hooks->nocap_ahead_hold_us : 0;
+    reuse_table->on_nocap = [n = nocap, hold_us](size_t i, bool begin) {
+        if (!begin) return n->done(i);
+        n->start(i);
+        if (hold_us != 0) std::this_thread::sleep_for(std::chrono::microseconds{hold_us});
+    };
+    nocap_armed_ = true;
+    nocap->start_pending();
+}
+
 silkworm::RespecRun* SpecPass::respec_plan() {
     if (reuse_table && respec_enabled(cfg)) {
         // The race plans on what has published, so it does not wait for

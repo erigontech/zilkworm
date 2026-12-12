@@ -1572,6 +1572,8 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                     : std::string{}) +
                                 (job.out.chain_warm_arm ? ",\"chain_warm\":" + std::to_string(*job.out.chain_warm_arm ? 1 : 0)
                                                        : std::string{}) +
+                                (job.out.nocap_ahead_arm ? ",\"nocap_ahead\":" + std::to_string(*job.out.nocap_ahead_arm ? 1 : 0)
+                                                        : std::string{}) +
                                 (job.out.pool_senders_arm ? ",\"pool_senders\":" + std::to_string(*job.out.pool_senders_arm ? 1 : 0)
                                                          : std::string{}) +
                                 (job.out.warm_reads_arm ? ",\"warm_reads\":" + std::to_string(*job.out.warm_reads_arm ? 1 : 0)
@@ -1794,6 +1796,17 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 ",\"chain_warm_txs\":" + std::to_string(job.out.us.chain_warm_txs) +
                                 ",\"chain_warm_reads\":" + std::to_string(job.out.us.chain_warm_reads) +
                                 ",\"chain_warm_us\":" + std::to_string(job.out.us.chain_warm_us) +
+                                // --nocap-ahead on or random only: the flag-off line is unchanged
+                                (job.out.nocap_ahead_arm
+                                     ? ",\"nocap_ahead_txs\":" + std::to_string(job.out.us.nocap_ahead_txs) +
+                                           ",\"nocap_ahead_early\":" + std::to_string(job.out.us.nocap_ahead_early) +
+                                           ",\"nocap_ahead_jobs\":" + std::to_string(job.out.us.nocap_ahead_jobs) +
+                                           ",\"nocap_ahead_drop\":" + std::to_string(job.out.us.nocap_ahead_drop) +
+                                           ",\"nocap_ahead_reads\":" + std::to_string(job.out.us.nocap_ahead_reads) +
+                                           ",\"nocap_ahead_us\":" + std::to_string(job.out.us.nocap_ahead_us) +
+                                           ",\"nocap_ahead_cpu_us\":" + std::to_string(job.out.us.nocap_ahead_cpu_us) +
+                                           ",\"nocap_ahead_stop_us\":" + std::to_string(job.out.us.nocap_ahead_stop_us)
+                                     : std::string{}) +
                                 // --pool-senders: the senders the pool gave the front pass, and the
                                 // 1/64 recomputes that disagreed (a wrong sender never stands).
                                 ",\"pool_sender_hits\":" + std::to_string(job.out.us.pool_sender_hits) +

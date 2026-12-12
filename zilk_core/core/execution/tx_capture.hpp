@@ -1235,6 +1235,25 @@ class ReuseTable {
     }
     //! Serial side, before racing tx i: starts the walker at i + 1 (set by the pipeline when the block's arm is on).
     std::function<void(size_t)> on_race;
+    //! --nocap-ahead. Serial side: the pass runs tx i itself with no capture -- about to (true), has (false).
+    std::function<void(size_t, bool)> on_nocap;
+    //! --nocap-ahead (on_nocap set): the transaction the pass is at; a walk of an earlier one is moot.
+    void pass_at(size_t i) noexcept { pass_at_.store(i, std::memory_order_relaxed); }
+    size_t pass_cursor() const noexcept { return pass_at_.load(std::memory_order_relaxed); }
+    struct NocapScope {
+        NocapScope(ReuseTable* t, size_t i) noexcept : t_{t != nullptr && t->on_nocap ? t : nullptr}, i_{i} {
+            if (t_ != nullptr) t_->on_nocap(i_, true);
+        }
+        ~NocapScope() {
+            if (t_ != nullptr) t_->on_nocap(i_, false);
+        }
+        NocapScope(const NocapScope&) = delete;
+        NocapScope& operator=(const NocapScope&) = delete;
+
+      private:
+        ReuseTable* t_;
+        size_t i_;
+    };
     struct PassAhead {
         std::atomic<uint32_t> walks{0};  //!< walkers started
         std::atomic<uint32_t> ran{0};    //!< ahead captures made
@@ -1421,6 +1440,7 @@ class ReuseTable {
     std::vector<std::atomic<uint8_t>> never_why_;  //!< --never-meter: NeverWhy by transaction
     std::vector<std::atomic<int64_t>> never_ns_;   //!< ... the decision's steady ns
     std::atomic<size_t> serial_at_{0};
+    std::atomic<size_t> pass_at_{0};
     Mode mode_;
 };
 

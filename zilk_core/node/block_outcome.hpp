@@ -114,6 +114,12 @@ struct Outcome {
         uint32_t overcap_chains{0}, overcap_txs_run{0};
         //! --chain-warm: warm-only runs started, their reads that reached mdbx (the cache fills), their summed wall (us).
         uint32_t chain_warm_txs{0}, chain_warm_reads{0}, chain_warm_us{0};
+        //! --nocap-ahead: transactions walked (of them before the pass arrived), frames run, calls over a cap, reads
+        //! that reached mdbx, summed wall (us).
+        uint32_t nocap_ahead_txs{0}, nocap_ahead_early{0}, nocap_ahead_jobs{0}, nocap_ahead_drop{0};
+        uint32_t nocap_ahead_reads{0}, nocap_ahead_us{0};
+        //! --nocap-ahead: the workers' CPU inside walks (us), and what the pass's end waited for them (us).
+        uint32_t nocap_ahead_cpu_us{0}, nocap_ahead_stop_us{0};
         //! --pool-senders: the senders the pool gave the front pass, and the 1/64 recomputes that disagreed (0 expected).
         uint32_t pool_sender_hits{0}, pool_sender_bad{0};
         //! The pass's tail: when half and nine tenths of the captures had published (spec_t50_us/spec_t90_us).
@@ -536,6 +542,8 @@ struct Outcome {
     std::optional<bool> overcap_arm;
     //! The block's --chain-warm arm when the flag is on or random and the block was speculated; unset otherwise.
     std::optional<bool> chain_warm_arm;
+    //! The block's --nocap-ahead arm when the flag is on or random and the block has a reuse table; unset otherwise.
+    std::optional<bool> nocap_ahead_arm;
     //! The block's --pool-senders arm when the flag is on or random and a front pass ran; unset otherwise.
     std::optional<bool> pool_senders_arm;
     //! The block's --respec-plan-begin-early arm when the flag is on or random; unset otherwise. 1: the plan's

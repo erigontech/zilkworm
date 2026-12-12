@@ -972,6 +972,8 @@ struct RigOptions {
     uint64_t base_gas_limit{0};      //!< block 1's gas limit (0: base_header's 30,000,000)
     bool chain_warm{false};          //!< Config::chain_warm
     bool chain_warm_random{false};   //!< Config::chain_warm_random
+    bool nocap_ahead{false};         //!< Config::nocap_ahead (min gas 100,000)
+    bool nocap_ahead_random{false};  //!< Config::nocap_ahead_random
     uint64_t chain_warm_min_gas{50'000}, chain_warm_chain_gas{200'000};  //!< test-sized thresholds
     size_t flat_cache_bytes{0};      //!< Config::flat_cache_bytes (0: off)
     bool read_memo{false};           //!< Config::read_memo
@@ -1034,6 +1036,10 @@ struct Rig {
         pc.spec_race_serial_random = o.race_serial_random;
         pc.pass_ahead = o.pass_ahead;
         pc.pass_ahead_random = o.pass_ahead_random;
+        pc.nocap_ahead = o.nocap_ahead;
+        pc.nocap_ahead_random = o.nocap_ahead_random;
+        pc.nocap_ahead_threads = 4;
+        pc.nocap_ahead_min_gas = 100'000;
         pc.walker_never = o.walker_never;
         pc.walker_never_random = o.walker_never_random;
         pc.overcap_chains = o.overcap;
@@ -3930,4 +3936,359 @@ TEST_CASE("BlockPipeline: --walker-never: a walker capture an earlier tx makes w
     }
     INFO("ran " << ran << ", held " << held << ", failed " << failed << ", redo " << redo);
     CHECK(failed > 0);  // redo is timing (the pass goes from a fed writer to its reader at once): only reported
+}
+
+namespace {
+
+//! PUSH0 CALLDATALOAD SLOAD POP STOP: reads the slot its calldata names.
+const Bytes kLeafRuntime{0x5f, 0x35, 0x54, 0x50, 0x00};
+
+//! `n` rounds of { CALL leaf(i); STATICCALL leaf(i); DELEGATECALL leaf(i); CALL 0x1000 + i with 1 wei }, then INVALID
+//! (or out of gas before it): the transaction uses its whole gas limit and changes nothing.
+Bytes fan_runtime(const evmc::address& leaf, uint8_t n) {
+    Bytes c{0x60, n, 0x5b, 0x80, 0x5f, 0x52};
+    c += Bytes{0x5f, 0x5f, 0x60, 0x20, 0x5f, 0x5f, 0x73};
+    c.append(leaf.bytes, 20);
+    c += Bytes{0x5a, 0xf1, 0x50};
+    c += Bytes{0x5f, 0x5f, 0x60, 0x20, 0x5f, 0x73};
+    c.append(leaf.bytes, 20);
+    c += Bytes{0x5a, 0xfa, 0x50};
+    c += Bytes{0x5f, 0x5f, 0x60, 0x20, 0x5f, 0x73};
+    c.append(leaf.bytes, 20);
+    c += Bytes{0x5a, 0xf4, 0x50};
+    c += Bytes{0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0x01, 0x85, 0x61, 0x10, 0x00, 0x01, 0x5a, 0xf1, 0x50};
+    c += Bytes{0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x02, 0x57, 0xfe};
+    return c;
+}
+
+//! No calldata: slot 0 = 7 (43,123 gas the first time). With calldata: slot 1 = slot 0 (45,240 gas when slot 0 is 7
+//! and slot 1 was 0; 25,340 when slot 1 is 7 already; other figures when slot 0 reads 0).
+//! PUSH0 CALLDATALOAD PUSH1 10 JUMPI | PUSH1 7 PUSH0 SSTORE STOP | JUMPDEST PUSH0 SLOAD PUSH1 1 SSTORE STOP
+const Bytes kKvRuntime{0x5f, 0x35, 0x60, 0x0a, 0x57, 0x60, 0x07, 0x5f, 0x55, 0x00, 0x5b, 0x5f, 0x54, 0x60, 0x01, 0x55, 0x00};
+constexpr uint64_t kKvSetGas = 43'123, kKvCopyGas = 45'240, kKvCopyAgainGas = 25'340;
+
+//! CALL leaf() with a 32-byte answer; a non-zero answer (only a skipped call's placeholder: the leaf returns nothing)
+//! loops with no storage, call, keccak or log instruction until the gas is gone; else INVALID. Either way the whole
+//! gas limit is used.
+Bytes spin_runtime(const evmc::address& leaf) {
+    Bytes c{0x60, 0x20, 0x5f, 0x5f, 0x5f, 0x5f, 0x73};
+    c.append(leaf.bytes, 20);
+    c += Bytes{0x5a, 0xf1, 0x50, 0x5f, 0x51, 0x60, 0x24, 0x57, 0xfe, 0x5b, 0x60, 0x24, 0x56};
+    return c;
+}
+
+//! PUSH1 len PUSH1 10 PUSH0 CODECOPY PUSH1 len PUSH0 RETURN, then the runtime; and the gas its CREATE uses.
+std::pair<Bytes, uint64_t> deploy_of(const Bytes& runtime) {
+    const auto len = static_cast<uint8_t>(runtime.size());
+    Bytes init{0x60, len, 0x60, 0x0a, 0x5f, 0x39, 0x60, len, 0x5f, 0xf3};
+    init += runtime;
+    uint64_t gas = 53'000;
+    for (const uint8_t b : init) gas += b == 0 ? 4 : 16;
+    const uint64_t words = (runtime.size() + 31) / 32;
+    gas += 2 * ((init.size() + 31) / 32);        // EIP-3860
+    gas += 3 + 3 + 2 + (3 + 6 * words) + 3 + 2;  // CODECOPY: 3 a word copied + 3 a word of new memory
+    gas += 200 * runtime.size();
+    return {init, gas};
+}
+
+struct FanRig {
+    Rigs rigs;
+    std::vector<evmc::address> senders;
+    std::vector<uint64_t> nonces;
+    evmc::address leaf, fan, kv, spin;
+    static constexpr uint8_t kRounds = 48;
+    static constexpr uint64_t kFanGas = 1'000'000;
+    static constexpr uint64_t kSpinGas = 16'000'000;  // under the transaction gas cap (2^24)
+    //! The root, and per round the CALL to the leaf, the DELEGATECALL and the value CALL.
+    static constexpr uint32_t kJobs = 1 + 3 * kRounds;
+
+    //! A block of `txs` (their gas used and success given) with the root rig 0 computes for it.
+    silkworm::Block build(const std::vector<silkworm::Transaction>& txs, const std::vector<uint64_t>& used,
+                          const std::vector<bool>& ok) {
+        auto make = [&](const silkworm::BlockHeader& parent, const evmc::bytes32& root) {
+            silkworm::Block b = make_block_using(parent, txs, used, root);
+            std::vector<silkworm::Receipt> receipts;
+            uint64_t cumulative = 0;
+            for (size_t i = 0; i < txs.size(); ++i) {
+                cumulative += used[i];
+                silkworm::Receipt r;
+                r.type = b.transactions[i].type;
+                r.success = ok[i];
+                r.cumulative_gas_used = cumulative;
+                receipts.push_back(r);
+            }
+            static constexpr auto kEncoder = [](Bytes& to, const silkworm::Receipt& r) { silkworm::rlp::encode(to, r); };
+            b.header.receipts_root = silkworm::trie::root_hash(receipts, kEncoder);
+            return b;
+        };
+        const auto parent = rigs.rigs[0]->header(rigs.number);
+        const auto probe = rigs.rigs[0]->run(make(parent, evmc::bytes32{}));
+        INFO("probe: " << probe.validation_error);
+        REQUIRE(probe.validation_error == "state root mismatch");
+        return make(parent, probe.state_root);
+    }
+
+    //! Every rig after `block` (rigs.number counted already) against rig 0.
+    void same_as_control() {
+        for (size_t k = 1; k < rigs.rigs.size(); ++k) {
+            INFO("rig " << k << ", block " << rigs.number);
+            CHECK(rigs.rigs[k]->witness(rigs.number) == rigs.rigs[0]->witness(rigs.number));
+            CHECK(rigs.rigs[k]->state(rigs.universe) == rigs.rigs[0]->state(rigs.universe));
+            CHECK(rigs.rigs[k]->header(rigs.number) == rigs.rigs[0]->header(rigs.number));
+        }
+    }
+
+    //! build()'s block run on every rig: VALID everywhere, and the control's.
+    std::vector<BlockPipeline::Outcome> run(const std::vector<silkworm::Transaction>& txs, const std::vector<uint64_t>& used,
+                                            const std::vector<bool>& ok) {
+        const auto block = build(txs, used, ok);
+        std::vector<BlockPipeline::Outcome> outs;
+        for (auto& r : rigs.rigs) outs.push_back(r->run(block));
+        ++rigs.number;
+        for (size_t k = 0; k < outs.size(); ++k) {
+            INFO("rig " << k << ", block " << rigs.number << ": " << outs[k].validation_error);
+            REQUIRE(outs[k].status == Status::kValid);
+            CHECK_FALSE(outs[k].reuse_fallback);
+            CHECK(outs[k].state_root == outs[0].state_root);
+        }
+        same_as_control();
+        return outs;
+    }
+
+    //! Funds the senders and deploys the leaf (sender 0), the fan (1), the kv (3) and the spin (4).
+    void deploy() {
+        for (uint64_t i = 0; i < 6; ++i) senders.push_back(acct(1200 + i));
+        nonces.assign(senders.size(), 0);
+        leaf = silkworm::create_address(senders[0], 0);
+        fan = silkworm::create_address(senders[1], 0);
+        kv = silkworm::create_address(senders[3], 0);
+        spin = silkworm::create_address(senders[4], 0);
+        rigs.universe = senders;
+        for (const auto& a : {leaf, fan, kv, spin}) rigs.universe.push_back(a);
+        rigs.fund(senders);
+        const auto [leaf_init, leaf_gas] = deploy_of(kLeafRuntime);
+        const auto [fan_init, fan_gas] = deploy_of(fan_runtime(leaf, kRounds));
+        auto create = [&](size_t s, const Bytes& init) {
+            silkworm::Transaction tx = make_tx(senders[s], nonces[s]++, evmc::address{}, 0, 200'000);
+            tx.to.reset();
+            tx.set_data(init);
+            return tx;
+        };
+        const auto [kv_init, kv_gas] = deploy_of(kKvRuntime);
+        const auto [spin_init, spin_gas] = deploy_of(spin_runtime(leaf));
+        (void)run({create(0, leaf_init), create(1, fan_init), create(3, kv_init), create(4, spin_init)},
+                  {leaf_gas, fan_gas, kv_gas, spin_gas}, {true, true, true, true});
+    }
+
+    struct Txs {
+        std::vector<silkworm::Transaction> txs;
+        std::vector<uint64_t> used;
+        std::vector<bool> ok;
+        void push(silkworm::Transaction tx, uint64_t gas, bool success) {
+            txs.push_back(std::move(tx));
+            used.push_back(gas);
+            ok.push_back(success);
+        }
+    };
+
+    //! Sender `s` calls `to` with one byte of calldata (or none) and `gas_limit`.
+    silkworm::Transaction call(size_t s, const evmc::address& to, uint64_t value, uint64_t gas_limit, bool data = true) {
+        silkworm::Transaction tx = make_tx(senders[s], nonces[s]++, to, value, gas_limit);
+        if (data) tx.set_data(Bytes{0x01});
+        return tx;
+    }
+
+    //! A transfer of 1 wei by each of `from`.
+    void transfers(Txs& b, std::initializer_list<size_t> from) {
+        for (const size_t s : from) b.push(make_tx(senders[s], nonces[s]++, acct(9700 + s)), 21'000, true);
+    }
+
+    //! `first` (sender 2's call of a contract that uses its whole gas limit) and three transfers.
+    Txs whole_gas_block(const evmc::address& to, uint64_t value, uint64_t gas_limit) {
+        Txs b;
+        b.push(call(2, to, value, gas_limit), gas_limit, false);
+        transfers(b, {3, 4, 5});
+        return b;
+    }
+
+    //! The fan call first (the worker that takes it is held, so the pass races it), then three transfers.
+    std::vector<BlockPipeline::Outcome> fan_block() {
+        const Txs b = whole_gas_block(fan, 100, kFanGas);
+        return run(b.txs, b.used, b.ok);
+    }
+};
+
+}  // namespace
+
+TEST_CASE("BlockPipeline: --nocap-ahead: a transaction the pass runs with no capture is walked ahead, one job per call "
+          "frame (value calls too), static calls in place; nothing is published and the block is the control's",
+          "[node][spec][pipeline][race][nocap-ahead]") {
+    FanRig f;
+    const RigOptions base{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000,
+                          .exec_start_cap_ms = 1, .race_serial = true};
+    RigOptions on = base;
+    on.nocap_ahead = true;
+    f.rigs.add("control", {.workers = 4, .reuse = 2});
+    f.rigs.add("srace", base);
+    f.rigs.add("ahead", on);
+    f.deploy();
+    for (auto& r : f.rigs.rigs) {
+        r->probe->slow_at.store(0);
+        r->probe->slow_us.store(60'000);
+        r->hooks.nocap_ahead_hold_us = 30'000;
+    }
+    for (size_t blk = 0; blk < 3; ++blk) {
+        const auto outs = f.fan_block();
+        REQUIRE(outs[2].srace.has_value());
+        CHECK(outs[2].srace->ser == 1);
+        CHECK_FALSE(outs[0].nocap_ahead_arm.has_value());
+        CHECK_FALSE(outs[1].nocap_ahead_arm.has_value());
+        CHECK(outs[1].us.nocap_ahead_jobs == 0);
+        REQUIRE(outs[2].nocap_ahead_arm.has_value());
+        CHECK(*outs[2].nocap_ahead_arm);
+        CHECK(outs[2].us.nocap_ahead_txs == 1);
+        CHECK(outs[2].us.nocap_ahead_early == 1);  // a worker held it at the pass's start
+        CHECK(outs[2].us.nocap_ahead_jobs == FanRig::kJobs);  // no STATICCALL
+        CHECK(outs[2].us.nocap_ahead_drop == 0);
+        CHECK(outs[2].us.nocap_ahead_reads > 0);
+        CHECK(outs[2].reuse_applied == outs[1].reuse_applied);
+        CHECK(outs[2].us.spec_exec_missing == outs[1].us.spec_exec_missing);
+    }
+}
+
+TEST_CASE("BlockPipeline: --nocap-ahead random: the arm is the block number's draw; a block answered INVALID with a walk "
+          "in flight leaves no job running, and the next block is the control's",
+          "[node][spec][pipeline][race][nocap-ahead]") {
+    FanRig f;
+    RigOptions rnd{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000, .exec_start_cap_ms = 1,
+                   .race_serial = true};
+    RigOptions always = rnd;
+    always.nocap_ahead = true;
+    rnd.nocap_ahead_random = true;
+    f.rigs.add("control", {.workers = 4, .reuse = 2});
+    f.rigs.add("random", rnd);
+    f.rigs.add("on", always);
+    f.deploy();
+    for (auto& r : f.rigs.rigs) {
+        r->probe->slow_at.store(0);
+        r->probe->slow_us.store(20'000);
+    }
+    f.rigs.rigs[2]->hooks.nocap_ahead_hold_us = 20'000;  // its walks finish
+    unsigned on = 0, off = 0;
+    for (size_t blk = 0; blk < 12; ++blk) {
+        if (blk == 5) {  // wrong root: answered INVALID after the pass, nothing kept
+            silkworm::Transaction call = make_tx(f.senders[2], f.nonces[2], f.fan, 100, FanRig::kFanGas);
+            call.set_data(Bytes{0x01});
+            std::vector<silkworm::Transaction> bad{call};
+            for (size_t s = 3; s < 6; ++s) bad.push_back(make_tx(f.senders[s], f.nonces[s], acct(9800 + s)));
+            const uint64_t jobs0 = f.rigs.rigs[2]->pipe->nocap_ahead_jobs_for_test();
+            for (const auto& o : f.rigs.run_wrong(bad)) CHECK(o.status == Status::kInvalid);
+            CHECK(f.rigs.rigs[2]->pipe->nocap_ahead_jobs_for_test() - jobs0 == FanRig::kJobs);  // the walk ran, once
+            CHECK(f.rigs.rigs[0]->pipe->nocap_ahead_jobs_for_test() == 0);
+        }
+        const auto outs = f.fan_block();
+        REQUIRE(outs[1].nocap_ahead_arm.has_value());
+        CHECK(*outs[1].nocap_ahead_arm == nocap_ahead_arm(f.rigs.number));
+        ++(*outs[1].nocap_ahead_arm ? on : off);
+        if (!*outs[1].nocap_ahead_arm) CHECK(outs[1].us.nocap_ahead_txs == 0);
+        CHECK(outs[1].us.nocap_ahead_jobs <= FanRig::kJobs);
+        CHECK(outs[2].us.nocap_ahead_jobs == FanRig::kJobs);
+    }
+    CHECK(on > 0);
+    CHECK(off > 0);
+}
+
+TEST_CASE("BlockPipeline: --nocap-ahead: a walk reads the pre-block state, the pass what an earlier transaction of the "
+          "block wrote; a walker's fill is not served after the block either",
+          "[node][spec][pipeline][race][nocap-ahead]") {
+    FanRig f;
+    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000, .exec_start_cap_ms = 1,
+                  .race_serial = true};
+    on.nocap_ahead = true;
+    RigOptions cached = on;
+    cached.flat_cache_bytes = size_t{64} << 20;
+    cached.read_memo = true;
+    f.rigs.add("control", {.workers = 4, .reuse = 2});
+    f.rigs.add("ahead", on);
+    f.rigs.add("ahead_cached", cached);
+    f.deploy();
+    for (auto& r : f.rigs.rigs) {
+        r->probe->slow_us.store(60'000);
+        r->hooks.nocap_ahead_hold_us = 30'000;
+    }
+    // Block 1: tx 0 sets slot 0; tx 1 (held on its worker, walked from the pass's start on slot 0 = 0) copies it.
+    // The header's gas is what a copy of 7 costs: a pass that read the walk's 0 makes another block.
+    for (auto& r : f.rigs.rigs) r->probe->slow_at.store(1);
+    FanRig::Txs b1;
+    b1.push(f.call(5, f.kv, 0, 60'000, /*data=*/false), kKvSetGas, true);
+    b1.push(f.call(2, f.kv, 0, 150'000), kKvCopyGas, true);
+    f.transfers(b1, {0, 1});
+    const auto o1 = f.run(b1.txs, b1.used, b1.ok);
+    // Block 2: the copy again, first and walked: slot 0 is the committed 7 for the walk and the pass alike.
+    for (auto& r : f.rigs.rigs) r->probe->slow_at.store(0);
+    FanRig::Txs b2;
+    b2.push(f.call(2, f.kv, 0, 150'000), kKvCopyAgainGas, true);
+    f.transfers(b2, {0, 1, 5});
+    const auto o2 = f.run(b2.txs, b2.used, b2.ok);
+    for (const auto* outs : {&o1, &o2}) {
+        for (size_t k = 1; k < 3; ++k) {
+            INFO("rig " << k);
+            REQUIRE((*outs)[k].srace.has_value());
+            CHECK((*outs)[k].srace->ser == 1);
+            CHECK((*outs)[k].us.nocap_ahead_txs == 1);
+            CHECK((*outs)[k].us.nocap_ahead_early == 1);
+            CHECK((*outs)[k].us.nocap_ahead_jobs == 1);  // the copy calls nothing
+        }
+        CHECK((*outs)[1].us.nocap_ahead_reads > 0);
+    }
+}
+
+TEST_CASE("BlockPipeline: --nocap-ahead: the pass's end waits out a frame with no abort point; a throw after the walks "
+          "are armed stops them in the pass's destructor, and the block runs again",
+          "[node][spec][pipeline][race][nocap-ahead][cancel]") {
+    FanRig f;
+    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 30'000'000, .exec_start_cap_ms = 1,
+                  .race_serial = true};
+    on.nocap_ahead = true;
+    f.rigs.add("control", {.workers = 4, .reuse = 2});
+    f.rigs.add("ahead", on);
+    f.deploy();
+    auto& r = *f.rigs.rigs[1];
+    for (auto& rig : f.rigs.rigs) {
+        rig->probe->slow_at.store(0);
+        rig->probe->slow_us.store(20'000);
+    }
+    // The walk's root spins on the placeholder answer; the pass's own run ends at once. A walker not yet in the
+    // frame when the pass ends is dropped instead (no wait), so a few blocks get the chance.
+    r.hooks.nocap_ahead_hold_us = 500;
+    unsigned waited = 0;
+    for (size_t blk = 0; blk < 8 && waited == 0; ++blk) {
+        const FanRig::Txs b = f.whole_gas_block(f.spin, 0, FanRig::kSpinGas);
+        const auto outs = f.run(b.txs, b.used, b.ok);
+        CHECK(outs[1].us.nocap_ahead_txs == 1);
+        CHECK(outs[1].us.nocap_ahead_jobs <= 2);  // the root, and the leaf call it queued
+        if (outs[1].us.nocap_ahead_jobs >= 1 && outs[1].us.nocap_ahead_stop_us >= 200) ++waited;
+    }
+    CHECK(waited == 1);
+
+    // The throw: internal error, the walk had run (the hold), nothing is left running; the same block is then VALID.
+    r.hooks.nocap_ahead_hold_us = 20'000;
+    const FanRig::Txs b = f.whole_gas_block(f.fan, 100, FanRig::kFanGas);
+    const auto block = f.build(b.txs, b.used, b.ok);
+    const auto control = f.rigs.rigs[0]->run(block);
+    REQUIRE(control.status == Status::kValid);
+    const uint64_t jobs0 = r.pipe->nocap_ahead_jobs_for_test();
+    r.pipe->nocap_ahead_fault_for_test.store(true);
+    const auto thrown = r.run(block);
+    CHECK(thrown.status == Status::kInternalError);
+    CHECK_FALSE(r.pipe->nocap_ahead_fault_for_test.load());
+    CHECK(r.pipe->nocap_ahead_jobs_for_test() - jobs0 == FanRig::kJobs);
+    const auto again = r.run(block);
+    REQUIRE(again.status == Status::kValid);
+    CHECK(again.state_root == control.state_root);
+    CHECK(again.us.nocap_ahead_jobs == FanRig::kJobs);
+    ++f.rigs.number;
+    f.same_as_control();
+    const auto next = f.fan_block();
+    CHECK(next[1].us.nocap_ahead_jobs == FanRig::kJobs);
 }

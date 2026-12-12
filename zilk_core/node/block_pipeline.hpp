@@ -26,6 +26,7 @@
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/dev/parallel_folds.hpp>
 #include <zilk_core/node/block_outcome.hpp>
+#include <zilk_core/node/nocap_ahead.hpp>
 #include <zilk_core/node/ancestor_cache.hpp>
 #include <zilk_core/node/absence_filter.hpp>
 #include <zilk_core/node/bal_recorder.hpp>
@@ -114,6 +115,8 @@ class BlockPipeline {
         uint32_t pass_ahead_hold_us{0};
         //! --walker-never: the engine thread holds this long after starting the walker (before the pass).
         uint32_t walker_never_hold_us{0};
+        //! --nocap-ahead: the serial pass sleeps this long after it starts a walk (so the walk is seen to finish).
+        uint32_t nocap_ahead_hold_us{0};
         //! Treat every Nth block whose execution applied captures (or used the node cache)
         //! as failed after the fold, so the re-run path is exercised on real blocks. 0 = never.
         uint32_t reuse_fallback_every{0};
@@ -673,6 +676,12 @@ class BlockPipeline {
         //! to the tx's, balance raised to the tx's max cost if short; no capture, only cache fills read from the db.
         //! Random: per block, VALID line `chain_warm`, meters us.parts chain_warm_{txs,reads,us}.
         bool chain_warm{false}, chain_warm_random{false};
+        //! --nocap-ahead: a transaction the serial pass runs with no capture (gas limit >= nocap_ahead_min_gas) is
+        //! walked ahead on nocap_ahead_threads, one call frame per job (nocap_ahead.hpp). Cache fills only.
+        //! Random: per block, VALID line `nocap_ahead`, meters us.parts nocap_ahead_{txs,jobs,drop,reads,us}.
+        bool nocap_ahead{false}, nocap_ahead_random{false};
+        unsigned nocap_ahead_threads{16};
+        uint64_t nocap_ahead_min_gas{1'000'000};
         uint64_t chain_warm_min_gas{1'000'000}, chain_warm_chain_gas{8'000'000};
         //! --pool-senders: the front pass takes the sender the pool recovered when it admitted a
         //! transaction instead of recovering it again -- the hash is keccak of the transaction's own
@@ -1023,6 +1032,11 @@ class BlockPipeline {
     std::atomic<bool> witness_code_fault_for_test{false};
     //! Test only: the next commit or overlay append fails (kDbIo): commit_or_append, or the batch arm's append. Consumed once.
     std::atomic<bool> commit_fault_for_test{false};
+    //! Test only: the next execute() throws right after it has armed --nocap-ahead (after TestHooks::nocap_ahead_hold_us):
+    //! the pass's destructor stops the walks. Consumed once.
+    std::atomic<bool> nocap_ahead_fault_for_test{false};
+    //! Test only: frames the --nocap-ahead workers have run since construction (0: flag off).
+    uint64_t nocap_ahead_jobs_for_test() const noexcept { return nocap_ahead_ ? nocap_ahead_->jobs_total() : 0; }
 
   private:
     HostDb& db_;
@@ -1275,6 +1289,7 @@ class BlockPipeline {
     //! for a block, which the engine thread starts and joins, as it does the speculative workers' launcher: the
     //! pool runs one batch at a time and the engine thread must not be the one to wait for it.
     std::unique_ptr<ThreadPool> respec_pool_;
+    std::unique_ptr<NocapAhead> nocap_ahead_;  //!< --nocap-ahead on or random
     std::thread respec_launcher_;
     //! The early-fold threads (null when --early-storage-fold is off).
     std::unique_ptr<EarlyFoldPool> early_pool_;

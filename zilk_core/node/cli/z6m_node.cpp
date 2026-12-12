@@ -1078,6 +1078,19 @@ void usage() {
         "                         fills read from the database. Default on; random per\n"
         "                         block, VALID line chain_warm 0/1, us.parts chain_warm_txs/\n"
         "                         chain_warm_reads/chain_warm_us\n"
+        "  --nocap-ahead <on|off|random>\n"
+        "                         a transaction with no capture is walked ahead of the serial\n"
+        "                         pass: each call frame a job on its own thread, on the\n"
+        "                         pre-block state, a nested state-changing call answered\n"
+        "                         success and queued. Started at the pass's start for the 4\n"
+        "                         heaviest still unpublished, else when the pass reaches\n"
+        "                         one. Cache fills only. Default off; random per block,\n"
+        "                         VALID line nocap_ahead 0/1, us.parts nocap_ahead_txs/early/\n"
+        "                         jobs/drop/reads/us/cpu_us/stop_us\n"
+        "  --nocap-ahead-threads <n>\n"
+        "                         its threads (default 16; nice 19, off --engine-cpu)\n"
+        "  --nocap-ahead-min-gas <n>\n"
+        "                         only a transaction that declares >= n gas (default 1000000)\n"
         "  --chain-warm-min-gas <n>\n"
         "                         a chain qualifies when each later tx declares >= n gas\n"
         "                         (default 1000000)\n"
@@ -1353,6 +1366,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool extent_prefault_random = false;  // --extent-prefault random; the open-time mode stays in dbo.extent_prefault
     bool overcap_chains = false, overcap_chains_random = false;
     bool chain_warm = node_defaults::kChainWarm, chain_warm_random = false, chain_warm_given = false;  // --chain-warm
+    bool nocap_ahead = false, nocap_ahead_random = false;  // --nocap-ahead
+    uint64_t nocap_ahead_threads = 16, nocap_ahead_min_gas = 1'000'000;
     uint64_t chain_warm_min_gas = 1'000'000, chain_warm_chain_gas = 8'000'000;
     bool pool_senders = false, pool_senders_random = false, pool_senders_given = false;  // --pool-senders
     auto absent_filter = node_defaults::kAbsentFilter;  // --absent-filter off|on|verify
@@ -1696,6 +1711,18 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             chain_warm = *k == Knob::On;
             chain_warm_random = *k == Knob::Random;
             chain_warm_given = true;
+        }
+        else if (a == "--nocap-ahead") {
+            const auto k = parse_knob(next("--nocap-ahead"), /*allow_random=*/true);
+            if (!k) { std::fprintf(stderr, "--nocap-ahead: on, off or random\n"); return 2; }
+            nocap_ahead = *k == Knob::On;
+            nocap_ahead_random = *k == Knob::Random;
+        }
+        else if (a == "--nocap-ahead-threads") {
+            if (!num("--nocap-ahead-threads", nocap_ahead_threads, 1, 256)) return 2;
+        }
+        else if (a == "--nocap-ahead-min-gas") {
+            if (!num("--nocap-ahead-min-gas", nocap_ahead_min_gas, 0, kAnyValue)) return 2;
         }
         else if (a == "--chain-warm-min-gas") {
             if (!num("--chain-warm-min-gas", chain_warm_min_gas, 0, kAnyValue)) return 2;
@@ -2648,6 +2675,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.extent_prefault_random = extent_prefault_random;
     pc.chain_warm = chain_warm;
     pc.chain_warm_random = chain_warm_random;
+    pc.nocap_ahead = nocap_ahead;
+    pc.nocap_ahead_random = nocap_ahead_random;
+    pc.nocap_ahead_threads = static_cast<unsigned>(nocap_ahead_threads);
+    pc.nocap_ahead_min_gas = nocap_ahead_min_gas;
     pc.chain_warm_min_gas = chain_warm_min_gas;
     pc.chain_warm_chain_gas = chain_warm_chain_gas;
     pc.pool_senders = pool_senders;
@@ -2706,6 +2737,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("catchup_commit_mem_auto", pc.catchup_commit_mem_auto);
         pr("catchup_commit_mem_bytes", pc.catchup_commit_mem_bytes);
         pr("chain_warm", pc.chain_warm + 2 * pc.chain_warm_random);
+        pr("nocap_ahead", pc.nocap_ahead + 2 * pc.nocap_ahead_random);
         pr("pool_senders", pc.pool_senders + 2 * pc.pool_senders_random);
         pr("coalesce_meter", pc.coalesce_meter);
         pr("code_readahead", pc.code_readahead + 2 * pc.code_readahead_random);

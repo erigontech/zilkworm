@@ -26,6 +26,7 @@
 //   --spec-race on|off  release the serial pass at the cap (--spec-race)
 //   --spec-race-reexec-max-gas N   (--spec-race-reexec-max-gas)
 //   --read-memo on|off  the engine reads the workers' backend answers first (--read-memo)
+//   --nocap-ahead on|off  walk ahead every transaction the pass runs itself (--nocap-ahead, min gas 0)
 
 #include <algorithm>
 #include <atomic>
@@ -417,7 +418,7 @@ struct EngineOptions {
     bool payload_scan{false};  // --payload-scan: the strict newPayload scan (node default unless --legacy-config)
     std::optional<uint8_t> reuse_mode;
     std::optional<bool> spec_race, front_overlap, root_writes_only, early_storage_fold, parallel_account_fold,
-        witness_defer, reuse_per_field, acct_fold_deletes, read_memo, pass_ahead, walker_never;
+        witness_defer, reuse_per_field, acct_fold_deletes, read_memo, pass_ahead, walker_never, nocap_ahead;
     std::optional<size_t> acct_fold_min_updates;  // 0: every block with a branch root is split
     std::optional<uint64_t> spec_race_reexec_max_gas;
     std::optional<unsigned> parallel_folds;
@@ -449,6 +450,10 @@ void configure(BlockPipeline::Config& pc, const EngineOptions& o) {
     if (o.read_memo) pc.read_memo = *o.read_memo;
     if (o.pass_ahead) pc.pass_ahead = *o.pass_ahead;
     if (o.walker_never) pc.walker_never = *o.walker_never;
+    if (o.nocap_ahead) {
+        pc.nocap_ahead = *o.nocap_ahead;
+        pc.nocap_ahead_min_gas = 0;  // every transaction the pass runs itself
+    }
     if (o.legacy) pc.spec_race_reexec_max_gas = pc.spec_race ? pc.spec_race_reexec_max_gas : 0;
     else nd::demote(pc, parallel_folds_of(o));
 }
@@ -750,6 +755,7 @@ EngineOptions parse_flags(int argc, char** argv, int& first_file) {
         else if (a == "--read-memo") o.read_memo = on_off(a, val(a));
         else if (a == "--pass-ahead") o.pass_ahead = on_off(a, val(a));
         else if (a == "--walker-never") o.walker_never = on_off(a, val(a));
+        else if (a == "--nocap-ahead") o.nocap_ahead = on_off(a, val(a));
         else if (a == "--parallel-folds") o.parallel_folds = static_cast<unsigned>(std::stoul(val(a)));
         else if (a == "--stats-file") o.stats_file = val(a);
         else if (a == "--reuse-per-field" || a == "--front-overlap" || a == "--payload-sax" || a == "--payload-scan") {
