@@ -62,8 +62,9 @@ extern char** environ;
 #ifdef ZILK_SECP256K1_LIBSECP
 #include <zilk_core/core/crypto/ecdsa_backends.hpp>
 #endif
-#ifdef ZILK_MODEXP_GMP
-#include <zilk_core/core/crypto/modexp_gmp.hpp>
+#ifdef ZILK_MODEXP_X86
+#include <evmone_precompiles/modexp_x86.hpp>
+#include <zilk_core/core/crypto/modexp_native.hpp>
 #endif
 #ifdef ZILK_BLAKE2F_FAST
 #include <zilk_core/core/crypto/blake2f_simd.hpp>
@@ -597,6 +598,9 @@ void usage() {
         "                         the paths the shared warming already walked into the\n"
         "                         node cache (only when it walked every path it was\n"
         "                         given). on (the default); pf_skip on the VALID line\n"
+        "  --modexp-kernel <auto|portable|adx|ifma>\n"
+        "                         MODEXP's x86 kernel cap (default auto: the best the CPU\n"
+        "                         has; portable = evmone's intx code); for A/B runs\n"
         "  --witness-defer <on|off>\n"
         "                         reply VALID once the root and receipts are checked and\n"
         "                         build the witness after it, on the commit thread; it is\n"
@@ -1256,6 +1260,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool parallel_account_fold_given = false;
     bool acct_fold_deletes = node_defaults::kAcctFoldDeletes;  // --acct-fold-deletes
     bool parallel_account_fold = node_defaults::kParallelAccountFold;  // --parallel-account-fold: the node's default on (Config's is off)
+    std::string modexp_kernel = "auto";  // --modexp-kernel: caps MODEXP's x86 kernel (A/B)
     bool witness_defer = node_defaults::kWitnessDefer;          // --witness-defer: the witness built after VALID, on the commit thread
     bool witness_defer_given = false;
     bool root_writes_only = node_defaults::kRootWritesOnly;       // --root-writes-only: the pre-reply fold on the written keys' paths only
@@ -1449,6 +1454,14 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (v == "off") acct_fold_deletes = false;
             else if (v == "on") acct_fold_deletes = true;
             else { std::fprintf(stderr, "--acct-fold-deletes: on or off\n"); return 2; }
+        }
+        else if (a == "--modexp-kernel") {
+            modexp_kernel = next("--modexp-kernel");
+            if (modexp_kernel != "auto" && modexp_kernel != "portable" && modexp_kernel != "adx" &&
+                modexp_kernel != "ifma") {
+                std::fprintf(stderr, "--modexp-kernel: auto, portable, adx or ifma\n");
+                return 2;
+            }
         }
         else if (a == "--witness-defer") {
             witness_defer_given = true;
@@ -2772,12 +2785,21 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     std::fprintf(stderr, "z6m_node: secp256k1 recovery on libsecp256k1\n");
 #endif
-#ifdef ZILK_MODEXP_GMP
-    if (!silkworm::modexp_gmp::init()) {
-        std::fprintf(stderr, "z6m_node: the MODEXP backend (GMP) failed to initialize; refusing to start\n");
-        return 1;
+#ifdef ZILK_MODEXP_X86
+    {
+        namespace x86 = evmone::crypto::x86;
+        if (modexp_kernel != "auto")
+            x86::set_kernel(modexp_kernel == "portable" ? x86::Kernel::portable
+                            : modexp_kernel == "adx"    ? x86::Kernel::adx
+                                                        : x86::Kernel::ifma);
+        const char* k = silkworm::modexp_native::init();
+        if (k == nullptr) {
+            std::fprintf(stderr, "z6m_node: MODEXP failed its known answers; refusing to start\n");
+            return 1;
+        }
+        std::fprintf(stderr, "z6m_node: MODEXP x86 kernel %s (cpu best %s)\n", k,
+                     x86::name(x86::detected()));
     }
-    std::fprintf(stderr, "z6m_node: MODEXP on GMP %s (fat)\n", silkworm::modexp_gmp::version());
 #endif
 #ifdef ZILK_BLAKE2F_FAST
     if (!silkworm::blake2f_simd::init()) {

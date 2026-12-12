@@ -9,6 +9,8 @@
 //   crypto_bench [iters]
 //   crypto_bench --pcalls <file> [reps]   file lines: <precompile addr dec> <input hex> <output hex>
 //   crypto_bench --ecrecover [sigs] [reps]  us/recovery: libsecp256k1, evmmax, ECRECOVER (median of reps)
+//   crypto_bench --modexp-corpus <file> [reps]  file lines: <block> <input hex> <output hex>
+//   crypto_bench --modexp-sizes [reps]      us/call per MODEXP backend by modulus size
 //
 // Prints ns/call for each primitive and a per-block estimate from a mainnet
 // count table (~300 txs, ~30 Mgas).
@@ -17,6 +19,7 @@
 #include <evmone_precompiles/keccak.hpp>
 #include <evmone_precompiles/keccak4.hpp>
 #include <evmone_precompiles/modexp.hpp>
+#include <evmone_precompiles/modexp_x86.hpp>
 #include <evmone_precompiles/ripemd160.hpp>
 #include <evmone_precompiles/sha256.hpp>
 #include <zilk_core/core/common/util.hpp>
@@ -25,9 +28,6 @@
 #include <zilk_core/core/execution/precompile.hpp>
 #include <evmone/test/state/precompiles.hpp>
 #include <evmone/test/state/precompiles_internal.hpp>
-#ifdef EVMONE_PRECOMPILES_GMP
-#include <evmone/test/state/precompiles_gmp.hpp>
-#endif
 #ifdef ZILK_BLAKE2F_FAST
 #include <zilk_core/core/crypto/blake2f_simd.hpp>
 #endif
@@ -311,12 +311,8 @@ void bench_modexp_precompile(size_t base_len, size_t exp_len, size_t mod_len) {
         return ns_per(t0, Clock::now(), it) / 1000.0;
     };
     const double ev = time(evmone::state::expmod_execute_evmone, oa);
-#ifdef EVMONE_PRECOMPILES_GMP
-    const double cur = time(evmone::state::expmod_execute_gmp, ob);
-#else
     const double cur = time(evmone::state::expmod_execute, ob);
-#endif
-    std::printf("modexp %4zu/%4zu/%4zu evmone %9.2f us  gmp %9.2f us  x%.2f%s\n", base_len, exp_len, mod_len, ev,
+    std::printf("modexp %4zu/%4zu/%4zu evmone %9.2f us  node %9.2f us  x%.2f%s\n", base_len, exp_len, mod_len, ev,
                 cur, ev / cur, oa == ob ? "" : "  OUTPUT MISMATCH");
 }
 
@@ -380,6 +376,124 @@ int bench_pcalls(const char* path, unsigned reps) {
     std::printf("pcall total median %.3f ms/tx over %zu calls, %u reps, output mismatches %u\n", tot / 1e6,
                 calls.size(), reps, bad);
     return bad == 0 && !calls.empty() ? 0 : 1;
+}
+
+using ExpmodFn = evmone::state::ExecutionResult (*)(const uint8_t*, size_t, uint8_t*, size_t) noexcept;
+struct ExpmodBackend { const char* name; ExpmodFn fn; };
+
+namespace x86k = evmone::crypto::x86;
+
+// evmone's MODEXP with one kernel for every modulus size and core type.
+template <x86k::Kernel K, size_t LargeMin = x86k::Policy{}.large_min_words>
+evmone::state::ExecutionResult expmod_kernel(const uint8_t* in, size_t n, uint8_t* out, size_t on) noexcept {
+    static constexpr x86k::Override o{K, {1, 1, LargeMin}};
+    x86k::set_thread_override(&o);
+    const auto r = evmone::state::expmod_execute_evmone(in, n, out, on);
+    x86k::set_thread_override(nullptr);
+    return r;
+}
+
+std::vector<ExpmodBackend> expmod_backends() {
+    std::vector<ExpmodBackend> b{{"intx", expmod_kernel<x86k::Kernel::portable>}};
+    const auto best = x86k::kernel();
+    if (best >= x86k::Kernel::adx) b.push_back({"adxs", expmod_kernel<x86k::Kernel::adx, SIZE_MAX>});  // schoolbook
+    if (best >= x86k::Kernel::adx) b.push_back({"adx", expmod_kernel<x86k::Kernel::adx>});
+    if (best >= x86k::Kernel::ifma) b.push_back({"ifma", expmod_kernel<x86k::Kernel::ifma>});
+    b.push_back({"node", evmone::state::expmod_execute});  // As built: default policy.
+    return b;
+}
+
+size_t be_len(const std::vector<uint8_t>& in, size_t k) {
+    size_t n = 0;
+    for (size_t i = 24; i < 32; ++i) n = n << 8 | (32 * k + i < in.size() ? in[32 * k + i] : 0);
+    return n;
+}
+
+// Median us of reps calls (after one warm call); out gets the result.
+double expmod_us(ExpmodFn fn, const std::vector<uint8_t>& in, std::vector<uint8_t>& out, unsigned reps) {
+    std::vector<double> t(reps);
+    fn(in.data(), in.size(), out.data(), out.size());
+    for (auto& x : t) {
+        const auto t0 = Clock::now();
+        fn(in.data(), in.size(), out.data(), out.size());
+        x = double(duration_cast<nanoseconds>(Clock::now() - t0).count()) / 1e3;
+    }
+    std::nth_element(t.begin(), t.begin() + reps / 2, t.end());
+    return t[reps / 2];
+}
+
+// --modexp-corpus <file> [reps]: lines "<block> <input hex> <output hex>" (mainnet MODEXP calls).
+// Per backend: total us, per-mod-size split; every output must equal the recorded one.
+int bench_modexp_corpus(const char* path, unsigned reps) {
+    const auto unhex = [](const std::string& h) {
+        std::vector<uint8_t> v(h.size() / 2);
+        for (size_t i = 0; i < v.size(); ++i) v[i] = uint8_t(std::stoul(h.substr(2 * i, 2), nullptr, 16));
+        return v;
+    };
+    struct Call { std::vector<uint8_t> in, out; };
+    std::vector<Call> calls;
+    std::ifstream f{path};
+    std::string blk, in, out;
+    std::map<std::string, int> blocks;
+    while (f >> blk >> in >> out) calls.push_back({unhex(in), unhex(out)}), ++blocks[blk];
+    const auto be = expmod_backends();
+    std::map<size_t, std::vector<double>> by_mod;  // mod_len -> us per backend
+    std::map<size_t, unsigned> n_mod;
+    std::vector<double> tot(be.size());
+    unsigned bad = 0;
+    for (const auto& c : calls) {
+        const size_t m = be_len(c.in, 2);
+        auto& row = by_mod[m];
+        row.resize(be.size());
+        ++n_mod[m];
+        for (size_t k = 0; k < be.size(); ++k) {
+            std::vector<uint8_t> o(m);
+            const double us = expmod_us(be[k].fn, c.in, o, reps);
+            row[k] += us, tot[k] += us;
+            bad += o != c.out;
+        }
+    }
+    std::printf("modexp corpus: %zu calls, %zu blocks with calls, reps %u, mismatches %u\n", calls.size(),
+                blocks.size(), reps, bad);
+    for (const auto& [m, row] : by_mod) {
+        std::printf("  mod %4zu B n=%5u", m, n_mod[m]);
+        for (size_t k = 0; k < be.size(); ++k) std::printf("  %s %10.1f us", be[k].name, row[k]);
+        std::printf("\n");
+    }
+    std::printf("  total          ");
+    for (size_t k = 0; k < be.size(); ++k) std::printf("  %s %10.1f us", be[k].name, tot[k]);
+    std::printf("\n");
+    return bad == 0 && !calls.empty() ? 0 : 1;
+}
+
+// --modexp-sizes [reps]: us/call per backend, random odd moduli, exp 3 B (65537) / 32 B / mod-sized.
+int bench_modexp_sizes(unsigned reps) {
+    const auto be = expmod_backends();
+    std::mt19937_64 rng{4};
+    unsigned bad = 0;
+    for (size_t m : {8u, 16u, 24u, 32u, 48u, 64u, 96u, 128u, 192u, 256u, 384u, 512u, 768u, 1024u}) {
+        for (size_t e : {size_t{3}, size_t{32}, m}) {
+            std::vector<uint8_t> in(96 + m + e + m);
+            for (size_t k = 0; k < 3; ++k) {
+                const size_t len = k == 1 ? e : m;
+                in[32 * k + 31] = uint8_t(len), in[32 * k + 30] = uint8_t(len >> 8);
+            }
+            for (size_t i = 96; i < in.size(); ++i) in[i] = uint8_t(rng());
+            if (e == 3) in[96 + m] = 1, in[97 + m] = 0, in[98 + m] = 1;
+            in[96 + m + e] |= 0x80;
+            in.back() |= 1;
+            std::printf("modexp %4zu/%4zu/%4zu", m, e, m);
+            std::vector<uint8_t> ref(m), o(m);
+            const unsigned r = std::clamp(unsigned(reps * 1024 / std::max<size_t>(1024, m * e)), 3u, reps);
+            for (size_t k = 0; k < be.size(); ++k) {
+                std::printf("  %s %9.2f", be[k].name, expmod_us(be[k].fn, in, k ? o : ref, r));
+                bad += k && o != ref;
+            }
+            std::printf(" us\n");
+        }
+    }
+    std::printf("modexp sizes mismatches %u\n", bad);
+    return bad == 0 ? 0 : 1;
 }
 
 #ifdef HOST_EXEC
@@ -454,6 +568,10 @@ int main(int argc, char* argv[]) {
 #endif
     if (argc > 2 && std::string(argv[1]) == "--pcalls")
         return bench_pcalls(argv[2], argc > 3 ? unsigned(std::strtoul(argv[3], nullptr, 10)) : 21u);
+    if (argc > 2 && std::string(argv[1]) == "--modexp-corpus")
+        return bench_modexp_corpus(argv[2], argc > 3 ? unsigned(std::strtoul(argv[3], nullptr, 10)) : 11u);
+    if (argc > 1 && std::string(argv[1]) == "--modexp-sizes")
+        return bench_modexp_sizes(argc > 2 ? unsigned(std::strtoul(argv[2], nullptr, 10)) : 101u);
     if (argc > 1) iters = std::strtoull(argv[1], nullptr, 10);
 
 #ifdef __x86_64__
@@ -487,7 +605,7 @@ int main(int argc, char* argv[]) {
     bench_blake2f_kernel("sse41", silkworm::blake2f_simd::compress_sse41);
     if (silkworm::blake2f_simd::cpu_has_avx2()) bench_blake2f_kernel("avx2", silkworm::blake2f_simd::compress_avx2);
 #endif
-    // MODEXP precompile: evmone's code vs GMP's (host builds with ZILK_MODEXP_GMP).
+    // MODEXP precompile: evmone's portable code vs the node's (x86 kernels).
     for (size_t m : {32u, 64u, 96u, 128u, 192u, 256u, 512u}) {
         bench_modexp_precompile(m, 3, m);   // RSA-style e=65537
         bench_modexp_precompile(m, 32, m);  // 256-bit exponent
