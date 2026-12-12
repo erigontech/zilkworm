@@ -1680,7 +1680,9 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 // gas, us past the stop, hits, used 0/1. "tail_us": the join wall after the last used
                                 // item's end, the part a detach would save. Before "us", which ends the line.
                                 [&](const BlockPipeline::Outcome::Micros& u) {
-                                    if (!detail || !pipe_.config().warm_join_meter) return std::string{};
+                                    if (!detail || !pipe_.config().warm_join_meter || u.pf_join < 300) {
+                                        return std::string{};  // the flag off or under the 0.3 ms gate: no member
+                                    }
                                     std::string s = ",\"wjm\":{\"n\":" + std::to_string(u.wjm_n) +
                                                     ",\"us\":" + std::to_string(u.wjm_us) +
                                                     ",\"free_us\":" + std::to_string(u.wjm_free_us) +
