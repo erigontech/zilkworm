@@ -64,7 +64,7 @@ class WarmJoinMeter {
     void size(unsigned n) noexcept { n_slots_ = std::min(n, kMaxSlots); }
 
     Handle begin(unsigned t, Kind k, uint64_t gas = 0) noexcept {
-        if (t >= n_slots_) return 0;
+        if (t >= n_slots_ || t >= kMaxSlots) return 0;
         Slot& s = slots_[t];
         const uint32_t seq = s.next.fetch_add(1, std::memory_order_relaxed);
         const unsigned ri = seq % kItemsPerSlot;
@@ -91,7 +91,7 @@ class WarmJoinMeter {
         if (h == 0) return nullptr;
         const uint32_t i = h - 1;
         const unsigned t = i / kItemsPerSlot;
-        if (t >= n_slots_) return nullptr;
+        if (t >= n_slots_ || t >= kMaxSlots) return nullptr;
         return &slots_[t].recs[i % kItemsPerSlot];
     }
 
@@ -100,7 +100,8 @@ class WarmJoinMeter {
         const int64_t now = now_ns();
         int64_t expected = 0;
         if (!stop_ns_.compare_exchange_strong(expected, now, std::memory_order_relaxed)) return;  // a re-run's second join
-        for (unsigned i = 0; i < n_slots_; ++i) {
+        const unsigned slots = std::min(n_slots_, kMaxSlots);
+        for (unsigned i = 0; i < slots; ++i) {
             Slot& s = slots_[i];
             const unsigned ri = s.next.load(std::memory_order_relaxed) % kItemsPerSlot;
             Rec& r = s.recs[ri];
@@ -116,7 +117,7 @@ class WarmJoinMeter {
         if (probe == 0) return;
         const uint32_t i = probe - 1;
         const unsigned t = i / kItemsPerSlot;
-        if (t >= n_slots_) return;
+        if (t >= n_slots_ || t >= kMaxSlots) return;
         slots_[t].recs[i % kItemsPerSlot].uses.fetch_add(1, std::memory_order_relaxed);
     }
 
@@ -127,7 +128,8 @@ class WarmJoinMeter {
         const int64_t now = now_ns();
         int64_t join_end = stop;
         int64_t last_used_end = stop;
-        for (unsigned i = 0; i < n_slots_; ++i) {
+        const unsigned slots = std::min(n_slots_, kMaxSlots);
+        for (unsigned i = 0; i < slots; ++i) {
             for (const Rec& sl : slots_[i].recs) {
                 if (sl.post.load(std::memory_order_relaxed) == 0) continue;
                 const int64_t start = sl.start_ns.load(std::memory_order_relaxed);
