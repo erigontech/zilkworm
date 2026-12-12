@@ -2423,7 +2423,8 @@ TEST_CASE("BlockPipeline: --warm-join-meter's wjm object on a slow join, only wi
     }
     const std::string printed = send({}, txs);
     std::string line;
-    for (std::string l; std::getline(std::istringstream{printed}, l);) {
+    std::istringstream in{printed};
+    for (std::string l; std::getline(in, l);) {
         if (l.find("\"newPayload\":\"VALID\"") != std::string::npos) line = l.substr(l.find('{'));
     }
     REQUIRE_FALSE(line.empty());
