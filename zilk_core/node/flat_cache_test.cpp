@@ -3785,14 +3785,17 @@ TEST_CASE("BlockPipeline with --sweep-in-wait on plans and applies what the flag
             pc.sweep_meter = on;  // --sweep-meter: the wait's own count, to see the preparing ran
         };
     };
-    // A worker that is slow to begin each transaction (100 us): the barrier holds while captures publish, so the
-    // wait's preparing runs on the block's captures whatever the machine's speed.
-    TxRig off{"sww_off", kAmple, /*with_pool=*/false, /*node_cache=*/true, /*serial_meter=*/false, 0, /*respec=*/true, 2,
-              /*respec_delay_us=*/100, BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false,
-              /*log_detail=*/true, tune(false)};
-    TxRig on{"sww_on", kAmple, /*with_pool=*/false, /*node_cache=*/true, /*serial_meter=*/false, 0, /*respec=*/true, 2,
-             /*respec_delay_us=*/100, BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false,
-             /*log_detail=*/true, tune(true)};
+    // A speculative worker that is slow to begin each transaction (100 us): the barrier holds while captures publish,
+    // so the wait's preparing runs on the block's captures whatever the machine's speed.
+    const auto slow = [](uint32_t) { std::this_thread::sleep_for(std::chrono::microseconds(100)); };
+    TxRig off{"sww_off", kAmple, /*with_pool=*/false, /*node_cache=*/true, /*serial_meter=*/false, 0, /*respec=*/true, 2, 0,
+              BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, /*log_detail=*/true,
+              tune(false)};
+    TxRig on{"sww_on", kAmple, /*with_pool=*/false, /*node_cache=*/true, /*serial_meter=*/false, 0, /*respec=*/true, 2, 0,
+             BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, /*log_detail=*/true,
+             tune(true)};
+    off.spec_run_probe = slow;
+    on.spec_run_probe = slow;
 
     std::vector<Signer> signers;
     for (uint64_t i = 1; i <= 5; ++i) signers.emplace_back(i);
