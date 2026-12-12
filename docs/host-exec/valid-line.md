@@ -431,6 +431,21 @@ already passed (their versions go into the maps, no job is queued),
 `respec_late_queued` of which were queued to be run again, `respec_late_us`
 the time the sweeping took beside the pass.
 
+The plan sweep's split (--sweep-meter), beside `respec_map_us`, the plan's
+own sweep only (not the late one's): `respec_sw` 1 when the block's sweep
+was metered; `respec_sw_pred_us` its time in the read checks
+(`VersionMap::predict_body`: the map's lookups and the account and slot
+comparisons); `respec_sw_add_us` its time putting the transactions' writes
+in the version map (`add_versions`: inside `predict_add` with
+--respec-late-sweep, else `map_.add`); `respec_sw_deps_us` the predicted
+conflicts' dependency scan (the queue's rule); `respec_sw_jobs_us`
+queueing the jobs (`jobs_`, `deps_`, `dep_off_`). All four are spans of
+`respec_map_us` after `respec_begin_us`, in none of the sums, and their
+sum is at most that wall: the rest of it (the table's marks and counters,
+the map3 fill, the loop) they do not cut. Off: 0 and the members are not
+printed. The reading costs the sweep about four clock reads a
+transaction (~0.03 ms a block), which is why the meter has a flag.
+
 With the third round (--respec-rounds 3), beside the second's figures (the
 serial pass checks a third capture only where the second one failed its
 check): `respec_r3` 1 when the block ran one; `respec_r3_predicted` second

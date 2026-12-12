@@ -1091,6 +1091,26 @@ TEST_CASE("The re-speculation's figures are written as members of the VALID line
         }
         CHECK(tail.ends_with("\"respec_r3_check_us\":" + std::to_string(r.r3_check_us)));
     }
+    SECTION("the sweep meter's split, when the plan's sweep was metered (--sweep-meter)") {
+        // --sweep-meter: the split follows the late sweep's figures and is there only when the block was metered.
+        r.sw = 1;
+        const std::vector<std::pair<std::string, uint32_t*>> sw_fields = {
+            {"sw", &r.sw}, {"sw_pred_us", &r.sw_pred_us}, {"sw_add_us", &r.sw_add_us},
+            {"sw_deps_us", &r.sw_deps_us}, {"sw_jobs_us", &r.sw_jobs_us},
+        };
+        uint32_t next = 3000;
+        for (const auto& [name, field] : sw_fields) *field = next++;
+        const std::string tail = respec_parts_json(out);
+        const json parts = json::parse("{" + tail.substr(1) + "}");
+        CHECK(parts.size() == fields.size() + sw_fields.size());
+        for (const auto& [name, field] : sw_fields) {
+            INFO("respec_" + name);
+            REQUIRE(parts.contains("respec_" + name));
+            CHECK(parts["respec_" + name] == *field);
+        }
+        // After the late sweep's figures, before the third round's.
+        CHECK(tail.ends_with("\"respec_sw_jobs_us\":" + std::to_string(r.sw_jobs_us)));
+    }
 }
 
 TEST_CASE("The commit thread's phases are written as members of the VALID line's parts, each under its own name",

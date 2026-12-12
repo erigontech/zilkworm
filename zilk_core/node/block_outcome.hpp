@@ -177,6 +177,10 @@ struct Outcome {
             //! be run again (late_queued), and the time the sweeping took beside the pass (late_us, in none of
             //! the sums).
             uint32_t late_txs{0}, late_queued{0}, late_us{0};
+            //! --sweep-meter, beside map_us: 1 when the plan's sweep was metered for this block, and its split -- the
+            //! read checks (predict_body), the map's inserts (add_versions in predict_add), the queue's dependency
+            //! scan, and queueing (jobs_, deps_): all inside map_us minus begin_us, and their sum at most that.
+            uint32_t sw{0}, sw_pred_us{0}, sw_add_us{0}, sw_deps_us{0}, sw_jobs_us{0};
             //! The third round (--respec-rounds 3), beside the second's figures: the serial
             //! pass checks a third capture only where the second one failed its check.
             //! Glossary: docs/host-exec/valid-line.md.

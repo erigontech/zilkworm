@@ -5811,8 +5811,50 @@ TEST_CASE("The VALID line of engine_newPayload carries the re-speculation's figu
     // A queued transaction is run by a thread or taken from the queue by the serial pass, not both.
     CHECK(p["respec_stolen"].get<uint64_t>() + p["respec_run"].get<uint64_t>() <= p["respec_queued"].get<uint64_t>());
     CHECK(p["respec_map_us"].get<uint64_t>() > 0);
+    CHECK_FALSE(p.contains("respec_sw"));  // --sweep-meter off (the default): the split is not on the line
     CHECK(p["ser_reexec_n"] == j["reuse"]["conflict"]);  // a second capture that held is no re-execution
     CHECK(p["ser_nocap_n"].get<uint64_t>() + j["reuse"]["ready"].get<uint64_t>() == txs.size());
+}
+
+TEST_CASE("--sweep-meter: the plan sweep's split is on the VALID line and inside the plan's wall",
+          "[node][respec][pipeline][engine][meter]") {
+    TxPair pair{kAmple, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/true, /*reuse_mode=*/2,
+                 /*respec_delay_us=*/0, BlockPipeline::Config{}.parallel_account_fold, /*respec_rounds=*/2,
+                 /*witness_defer=*/0, /*log_detail=*/true,
+                 [](BlockPipeline::Config& c) { c.sweep_meter = true; }};
+    std::mt19937_64 rng{17};
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
+    pair.run(fund, {});
+    pair.run({}, pair.chained_txs(rng, 9));  // warms the pipelines
+    const auto txs = pair.chained_txs(rng, 10);
+    const auto parent = pair.plain.header(pair.number);
+    const auto probe = pair.plain.pipe->execute(make_tx_block(parent, {}, txs, evmc::bytes32{}));
+    REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+    const silkworm::Block block = make_tx_block(parent, {}, txs, probe.state_root);
+    EngineApi api{*pair.cached.pipe, *pair.cached.db, pair.cached.chain};
+    std::string reply, log;
+    {
+        CoutCapture capture;
+        reply = api.handle(new_payload_request(block).dump());
+        log = capture.text();
+    }
+    INFO("reply " << reply << "\nlog " << log);
+    REQUIRE(nlohmann::json::parse(reply)["result"]["status"] == "VALID");
+    std::string line;
+    std::istringstream lines{log};
+    for (std::string l; std::getline(lines, l);) {
+        if (l.find("\"newPayload\":\"VALID\"") != std::string::npos) line = l;
+    }
+    REQUIRE_FALSE(line.empty());
+    const auto j = nlohmann::ordered_json::parse(line.substr(line.find('{')));
+    const auto& p = j["us"]["parts"];
+    CHECK(p["respec_sw"] == 1);
+    const uint64_t split = p["respec_sw_pred_us"].get<uint64_t>() + p["respec_sw_add_us"].get<uint64_t>() +
+                           p["respec_sw_deps_us"].get<uint64_t>() + p["respec_sw_jobs_us"].get<uint64_t>();
+    // The four are spans of the sweep's wall, each floored to us and the wall once: at most +4.
+    CHECK(split <= p["respec_map_us"].get<uint64_t>() + 4);
+    CHECK(p["respec_sw_pred_us"].get<uint64_t>() + p["respec_sw_add_us"].get<uint64_t>() > 0);  // the block's ten txs
 }
 
 // ---- the account fold on workers and the witness's first half beside the fold -----------------------------------------

@@ -319,6 +319,9 @@ class BlockPipeline {
         //! --respec-job-gas random: each block draws limit/used (a hash of its number); its VALID line says which (job_gas).
         //! Wins over respec_job_gas_used.
         bool respec_job_gas_random{false};
+        //! --sweep-meter: the plan's sweep metered (us.parts respec_sw_*, four spans of respec_map_us). Default off:
+        //! the reading costs the sweep ~4 clock reads per transaction (~0.03 ms a block).
+        bool sweep_meter{false};
         //! How many rounds the re-speculation runs (respec.hpp). 2 (the default): the predicted conflicts are run once
         //! more, against the state the first captures are predicted to leave, and the serial pass tries those second
         //! captures first -- what it has always done. 3: the second captures that the serial pass will find stale are

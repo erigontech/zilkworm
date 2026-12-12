@@ -181,6 +181,24 @@ struct SlotHash {
     }
 };
 
+//! --sweep-meter: a clock read when the meter is on; the default mark (meter_since gives 0) reads none.
+inline std::chrono::steady_clock::time_point meter_mark(bool on) noexcept {
+    return on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+}
+
+//! --sweep-meter: ns from a meter_mark to now; 0 for an off mark, without a clock read.
+inline uint64_t meter_since(std::chrono::steady_clock::time_point mark) noexcept {
+    if (mark == std::chrono::steady_clock::time_point{}) return 0;
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - mark).count());
+}
+
+//! --sweep-meter: ns between two marks taken with meter_mark(true).
+inline uint64_t meter_between(std::chrono::steady_clock::time_point from,
+                                std::chrono::steady_clock::time_point to) noexcept {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count());
+}
+
 }  // namespace respec_detail
 
 //! What the state is expected to hold, transaction by transaction: the versions of every account and slot that the first
@@ -248,20 +266,33 @@ class VersionMap {
         return predict_body(tx, cap, txn, per_field);
     }
 
+    //! --sweep-meter: the split of one predict_add's time (ns): the read checks, and the map's insert.
+    struct Spans {
+        uint64_t pred_ns{0}, add_ns{0};
+    };
+
     //! The sweep's step for one transaction, under the lock, as one thing: what `predict` says, and then what `add` would
     //! put in the map for it with that prediction's conflict flag -- unless the serial pass has already said what the
     //! transaction did (fed, Source::kReal), which stays: the late sweep can reach a transaction the pass has executed,
     //! and what it did is better than what its first capture said it would. For a map that is filled while it is read
     //! (--respec-late-sweep's sweep, whose maps the rounds' threads read): the rounds' threads read
     //! it through the same lock, so their answers are ones the sweep had finished making room for or not at all -- never
-    //! half a transaction's.
-    Prediction predict_add(uint32_t tx, const TxCapture& cap, const Transaction& txn, bool per_field = false) {
+    //! half a transaction's. `spans` (--sweep-meter): its time added up there, three clock reads.
+    Prediction predict_add(uint32_t tx, const TxCapture& cap, const Transaction& txn, bool per_field = false,
+                             Spans* spans = nullptr) {
         const std::lock_guard lk{mu_};
         gen_.fetch_add(1, std::memory_order_relaxed);
+        const auto t_pred = respec_detail::meter_mark(spans != nullptr);
         Prediction p = predict_body(tx, cap, txn, per_field);
+        const auto t_add = respec_detail::meter_mark(spans != nullptr);
         if (tx >= source_.size() || !said(tx)) {  // a map that is not dynamic tracks no sources
             if (p.conflict) in_c_[tx] = 1;
             add_versions(tx, cap, p.conflict, nullptr);
+        }
+        if (spans != nullptr) {
+            const auto t_end = std::chrono::steady_clock::now();
+            spans->pred_ns += respec_detail::meter_between(t_pred, t_add);
+            spans->add_ns += respec_detail::meter_between(t_add, t_end);
         }
         return p;
     }
@@ -1190,6 +1221,15 @@ class RespecRun {
     //! --respec-job-gas used. Call before plan(); read-only afterwards.
     void set_job_gas_by_used(bool v) noexcept { by_used_ = v; }
 
+    //! --sweep-meter: the plan sweep's split (us.parts respec_sw_*), ns, the plan's own sweep only (not the late one).
+    //! Call before plan(). Off: the sweep reads no clock. On: ~4 clock reads per transaction (~0.03 ms a block).
+    void set_sweep_meter(bool v) noexcept { sw_meter_ = v; }
+    bool sweep_meter() const noexcept { return sw_meter_; }
+    uint64_t sw_pred_ns() const noexcept { return sw_pred_ns_; }    //!< the read checks (predict_body)
+    uint64_t sw_add_ns() const noexcept { return sw_add_ns_; }      //!< the map's inserts (add_versions, predict_add's or add's)
+    uint64_t sw_deps_ns() const noexcept { return sw_deps_ns_; }    //!< the queued transactions' dependency scan
+    uint64_t sw_jobs_ns() const noexcept { return sw_jobs_ns_; }    //!< queueing them (jobs_, deps_, dep_off_)
+
   private:
     //! One gas rule for the plan, the late sweep and round three, so they cannot disagree.
     bool job_gas_ok(const Transaction& txn, const TxCapture& cap) const noexcept {
@@ -1216,16 +1256,24 @@ class RespecRun {
             if (late_sweep_) {
                 // The serial pass and the rounds' threads change the map while this sweeps: predict_add takes
                 // the state before the transaction and leaves what the pass already said standing.
-                p = map_.predict_add(tx, *cap, block_.transactions[cursor_], table_.per_field);
+                VersionMap::Spans spans;
+                p = map_.predict_add(tx, *cap, block_.transactions[cursor_], table_.per_field,
+                                     sw_meter_ ? &spans : nullptr);  // --sweep-meter: checks and inserts apart
+                sw_pred_ns_ += spans.pred_ns;
+                sw_add_ns_ += spans.add_ns;
             } else {
+                const auto t_pred = respec_detail::meter_mark(sw_meter_);
                 p = map_.predict(tx, *cap, block_.transactions[cursor_], table_.per_field);
+                sw_pred_ns_ += respec_detail::meter_since(t_pred);
             }
             bool queue = false;
             if (p.conflict && !p.unmodelled && job_gas_ok(block_.transactions[cursor_], *cap)) {
                 // It runs after every writer it read from that is itself predicted to conflict, and only if each of them
                 // will be run (else what it reads from them is the stale value).
+                const auto t_deps = respec_detail::meter_mark(sw_meter_);
                 queue = p.deps.size() <= kMaxDeps &&
                         std::all_of(p.deps.begin(), p.deps.end(), [&](uint32_t d) { return queued_[d] != 0; });
+                sw_deps_ns_ += respec_detail::meter_since(t_deps);
             }
             if (p.conflict) {
                 predicted_.fetch_add(1, std::memory_order_relaxed);
@@ -1244,12 +1292,18 @@ class RespecRun {
             if (cm_on_ && (p.conflict || !p.deps.empty())) chain_note(tx, p);
             if (queue) {
                 if (by_used_ && block_.transactions[cursor_].gas_limit > kMaxJobGas) gas_in_.fetch_add(1, std::memory_order_relaxed);
+                const auto t_jobs = respec_detail::meter_mark(sw_meter_);
                 queued_[cursor_] = 1;
                 jobs_.push_back(tx);
                 deps_.insert(deps_.end(), p.deps.begin(), p.deps.end());
                 dep_off_.push_back(static_cast<uint32_t>(deps_.size()));
+                sw_jobs_ns_ += respec_detail::meter_since(t_jobs);
             }
-            if (!late_sweep_) map_.add(tx, *cap, p.conflict);  // predict_add did this one already
+            if (!late_sweep_) {
+                const auto t_add = respec_detail::meter_mark(sw_meter_);
+                map_.add(tx, *cap, p.conflict);  // predict_add did this one already
+                sw_add_ns_ += respec_detail::meter_since(t_add);
+            }
             if (round3_) {
                 if (map3_async_) {
                     fill_.push_back(FillEntry{tx, cap, p.conflict});  // map3_fill, in this order
@@ -2054,6 +2108,9 @@ class RespecRun {
     uint64_t begin_ns_{0};   //!< plan_begin's own wall (--respec-plan-begin-early runs it in the barrier)
     uint64_t late_ns_{0};    //!< the time the sweep took (plan's sweep alone in the early mode)
     uint64_t late_sweep_ns_{0};      //!< the time the late sweep spent beside the pass (0 without the flag)
+    // --sweep-meter: the plan sweep's split (written by sweep_from alone, one thread).
+    bool sw_meter_{false};
+    uint64_t sw_pred_ns_{0}, sw_add_ns_{0}, sw_deps_ns_{0}, sw_jobs_ns_{0};
     // --log-detail chain meter, written by the plan's sweep only: noted txs, 1 = uncertain-only, their deps (CSR).
     bool cm_on_{false}, cm_ok_{true};
     uint32_t cm_unpub_{0};
