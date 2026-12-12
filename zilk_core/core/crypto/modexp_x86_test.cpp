@@ -133,7 +133,7 @@ TEST_CASE("modexp x86: a kernel failing its known answers is capped off", "[cryp
     const std::string cmd = std::string("Z6M_MODEXP_KAT_FAIL=") + x86::name(x86::detected()) + " '" Z6M_NODE_BIN
                             "' --db '" + (dir / "jwt.hex" / "state.mdbx").string() + "' --jwt-secret '" +
                             (dir / "jwt.hex").string() + "' >/dev/null 2>'" + err.string() + "'";
-    std::system(cmd.c_str());
+    [[maybe_unused]] const int status = std::system(cmd.c_str());  // Exit 1: the store does not open.
     std::ifstream in(err);
     const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     INFO("stderr: " << text);
