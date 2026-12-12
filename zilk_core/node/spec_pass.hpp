@@ -350,7 +350,8 @@ struct SpecPass {
     //! ones in late_work). No prefetch: they finish. Not every block: cutting the written class is --warm-yield, which
     //! lost on both nodes (they are the fold's paths).
     bool drains_stop_at_join() const noexcept {
-        return shared_warm && !chain_warm_jobs.empty() && cfg.prefetch_threads > 1;
+        // --warm-stream: in-run keys of any class sit in the written queue; the prefetch warms what the cut leaves.
+        return shared_warm && (!chain_warm_jobs.empty() || stream) && cfg.prefetch_threads > 1;
     }
 
     //! The re-speculation's plan and its threads (respec.hpp): execute() calls this where the serial pass is
@@ -494,12 +495,16 @@ struct SpecPass {
     std::optional<StreamRing> stream_ring;
     DbHostBackend* stream_tapped{nullptr};  //!< the serial backend the ring taps (block_pipeline sets it)
     std::atomic<bool> stream_stop{false};
+    static constexpr std::chrono::microseconds kStreamBackstop{500};  //!< the parked stream thread looks again after this
+    std::once_flag stream_once;
+    std::thread streamer;  //!< started by start_stream, joined by the launcher thread after the workers
     std::atomic<uint32_t> ws_pub{0}, ws_fl{0}, ws_cap{0}, ws_ring{0};
     //! Ends the ring's feed and its thread (which then gives up its producer place on warm_late). Engine thread.
     void stop_stream() noexcept {
         if (stream_tapped != nullptr) stream_tapped->set_key_tap(nullptr);
         stream_tapped = nullptr;
         stream_stop.store(true, std::memory_order_release);
+        if (stream_ring) stream_ring->wake();
     }
 
     // The pass's own code (spec_pass.cpp): the workers, the warming, the re-speculation's threads.
@@ -508,6 +513,7 @@ struct SpecPass {
     void worker(unsigned t);
     void chain_warm(const HostDb::Txn& txn, unsigned t);
     void stream_pass() noexcept;
+    void start_stream() noexcept;
 };
 
 }  // namespace zilkworm::host

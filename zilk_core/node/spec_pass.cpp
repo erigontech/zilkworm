@@ -299,6 +299,7 @@ void SpecPass::worker(unsigned t) {
             auto rt = overlay ? db.begin_read_overlay() : db.begin_read();
             if (!rt) return;
             chain_warm(*rt, t);                    // the join stops it
+            start_stream();
             if (shared_warm) drain_warm(*rt);  // the join stops it too (drains_stop_at_join)
             note_warm_end();
         } catch (...) {
@@ -802,6 +803,7 @@ void SpecPass::worker(unsigned t) {
             publish_written();
             publishing.fire();
             chain_warm(*rt, t);  // while the serial pass runs: the join stops it
+            start_stream();
             drain_warm(*rt);  // the join stops it too (drains_stop_at_join)
             note_warm_end();
         } catch (...) {
@@ -873,6 +875,19 @@ void SpecPass::chain_warm(const HostDb::Txn& txn, unsigned t) {
     }
 }
 
+// --warm-stream: the stream thread, once, from the first worker at its drain (the ring's keys warm in the read-only
+// class, which no drain takes before that) or from the launcher after the workers. A failed spawn gives its place up.
+void SpecPass::start_stream() noexcept {
+    if (!stream_ring) return;
+    std::call_once(stream_once, [this] {
+        try {
+            streamer = std::thread([this] { stream_pass(); });
+        } catch (...) {
+            warm_late->producer_done();
+        }
+    });
+}
+
 // --warm-stream: the pass's own-run keys, off the ring onto the read-only queue (a path the written queue has is left).
 // One of warm_late's producers: its place goes on every way out, after the stop or the cancel.
 void SpecPass::stream_pass() noexcept {
@@ -899,7 +914,7 @@ void SpecPass::stream_pass() noexcept {
                 continue;
             }
             if (last) return;
-            std::this_thread::sleep_for(std::chrono::microseconds{50});
+            stream_ring->park(kStreamBackstop);
         }
     } catch (...) {
     }
@@ -983,7 +998,6 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre, unsigned i
     // here (W <= pool_threads.size()) was dead. With no worker to publish there is nothing to share, and
     // the tasks past the claimers take their guarded way out (worker() above).
     shared_warm = spawned > 0;
-    stream = shared_warm && (cfg.warm_stream || (cfg.warm_stream_random && warm_stream_arm(block.header.number)));
     warm_slots.resize(W);
     spec_slots.resize(W);
     if (wjm != nullptr) wjm->size(W);  // before any worker reads its slot
@@ -997,8 +1011,10 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre, unsigned i
         // --warm-reads: the read-only keys' paths, on their own queue. A width at or above the drainers binds nothing,
         // so late mode is 32-wide when the pool is larger; now-mode keeps warm_queue's geometry.
         late_class = warm_reads_late_for(cfg, block.header.number);
-        // --warm-stream: the ring's thread is one more producer of the read-only queue (now mode: drained before the reply).
-        if (stream && !late_class && reuse_table) stream_ring.emplace(&reuse_table->own_run);
+        // --warm-stream, now mode only (late: read-only paths must not run before the reply). The ring's thread is one more
+        // producer of the read-only queue.
+        stream = !late_class && (cfg.warm_stream || (cfg.warm_stream_random && warm_stream_arm(block.header.number)));
+        if (stream && reuse_table) stream_ring.emplace(&reuse_table->own_run);
         if (late_class) warm_late.emplace(spawned, pool_threads.size(), &spec_cancel,
                                           io_width == 0 ? kWarmLateWidth : std::min(kWarmLateWidth, io_width));
         else warm_late.emplace(spawned + (stream_ring ? 1u : 0u), W, &spec_cancel, warm_w);  // now-mode: the one queue's width
@@ -1017,16 +1033,11 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre, unsigned i
     t_launch0 = clock::now();
     *prewarm_launcher = std::thread([this, W] {
         leave_engine_cpu(cfg.engine_cpu);  // not the engine's pin
-        std::thread streamer;
-        if (stream_ring) {
-            try {
-                streamer = std::thread([this] { stream_pass(); });
-            } catch (...) {
-                warm_late->producer_done();  // its place, given up: the drains wait for no one
-            }
-        }
         pool_threads.parallel_for(W, [this](unsigned t) { worker(t); });
-        if (streamer.joinable()) streamer.join();
+        if (stream_ring) {
+            start_stream();  // no worker got to its drain (a cancel): its producer place still goes
+            if (streamer.joinable()) streamer.join();
+        }
     });
     t_launch1 = clock::now();
     // Released when every worker has run (the old barrier), or at the cap: the

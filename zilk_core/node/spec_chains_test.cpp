@@ -56,6 +56,7 @@
 #include <zilk_core/core/types/transaction.hpp>
 #include <zilk_core/node/block_pipeline.hpp>
 #include <zilk_core/node/spec_pass.hpp>
+#include <zilk_core/node/warm_stream.hpp>  // StreamRing
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/spec_chains.hpp>
 
@@ -976,6 +977,7 @@ struct RigOptions {
     bool chain_warm_random{false};   //!< Config::chain_warm_random
     bool warm_stream{false};         //!< Config::warm_stream
     bool warm_stream_random{false};  //!< Config::warm_stream_random
+    bool warm_reads_late{false};     //!< Config::warm_reads_late
     uint64_t chain_warm_min_gas{50'000}, chain_warm_chain_gas{200'000};  //!< test-sized thresholds
     size_t flat_cache_bytes{0};      //!< Config::flat_cache_bytes (0: off)
     bool read_memo{false};           //!< Config::read_memo
@@ -1046,6 +1048,7 @@ struct Rig {
         pc.chain_warm_random = o.chain_warm_random;
         pc.warm_stream = o.warm_stream;
         pc.warm_stream_random = o.warm_stream_random;
+        pc.warm_reads_late = o.warm_reads_late;
         pc.chain_warm_min_gas = o.chain_warm_min_gas;
         pc.chain_warm_chain_gas = o.chain_warm_chain_gas;
         pc.flat_cache_bytes = o.flat_cache_bytes;
@@ -4153,4 +4156,122 @@ TEST_CASE("BlockPipeline: --warm-stream under --spec-race-serial: a raced run ca
     CHECK(ring > 0);
     CHECK(arms_seen[0] > 0);
     CHECK(arms_seen[1] > 0);
+}
+
+TEST_CASE("BlockPipeline: --warm-stream: a raced run cancelled before its first in-run flush publishes its keys at the "
+          "cancel; the late arm streams nothing; root-writes-only cuts the stream at the join; the blocks agree",
+          "[node][spec][pipeline][race][srace][warmstream]") {
+    Rigs rigs;
+    const RigOptions base{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_ms = 1,
+                          .read_probe = true, .race_serial = true};
+    rigs.add("srace", base);
+    auto on = base;
+    on.warm_stream = true;
+    rigs.add("srace_ws", on);
+    auto late = on;
+    late.warm_reads_late = true;
+    rigs.add("srace_ws_late", late);
+    auto rwo = on;
+    rwo.rwo = true;
+    rigs.add("srace_ws_rwo", rwo);
+    std::vector<evmc::address> senders;
+    for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(910 + i));
+    rigs.universe = senders;
+    rigs.fund(senders);
+    const evmc::address contract = deploy_loop(rigs, senders);
+    rigs.universe.push_back(contract);
+    std::vector<uint64_t> nonces(senders.size(), 0);
+    nonces[0] = 1;
+    // 20 slots + 3 accounts < 32 keys: no in-run flush; a slow worker read makes the pass win the race.
+    for (auto& r : rigs.rigs) r->probe->read_delay_us.store(1'000);
+    uint64_t cancel_pub = 0, cancels = 0, rwo_pub = 0;
+    for (int blk = 0; blk < 6; ++blk) {
+        const auto outs = run_loop_block(rigs, senders, nonces, contract, 20, 1000u * static_cast<uint32_t>(blk));
+        INFO("block " << rigs.number);
+        REQUIRE(outs[1].ws.has_value());
+        if (outs[1].srace) cancels += outs[1].srace->ser;
+        cancel_pub += outs[1].ws->pub;
+        CHECK(outs[1].ws->cap == 0);
+        // late: drawn on, streams nothing (no worker stream, no ring)
+        REQUIRE(outs[2].ws.has_value());
+        CHECK(outs[2].ws->arm);
+        CHECK(outs[2].ws->pub + outs[2].ws->fl + outs[2].ws->ring == 0);
+        REQUIRE(outs[3].ws.has_value());
+        rwo_pub += outs[3].ws->pub;
+    }
+    INFO("cancels " << cancels << ", cancel-flush paths " << cancel_pub << ", rwo paths " << rwo_pub);
+    CHECK(cancels > 0);
+    CHECK(cancel_pub > 0);  // only the cancel publishes inside a run here
+    CHECK(rwo_pub > 0);
+}
+
+TEST_CASE("StreamRing: a full ring drops and counts, wraps in order, and a parked consumer is woken",
+          "[node][spec][warmstream]") {
+    bool open = false;
+    StreamRing ring{&open};
+    const evmc::address a = acct(4242);
+    StreamRing::Key k;
+    ring.on_key(a, nullptr);
+    CHECK_FALSE(ring.pop(k));  // closed: nothing pushed
+    open = true;
+    for (uint32_t i = 0; i < StreamRing::kCap + 5; ++i) {
+        const evmc::bytes32 s = slot_key(i);
+        ring.on_key(a, &s);
+    }
+    CHECK(ring.dropped() == 5);
+    for (uint32_t i = 0; i < 100; ++i) {
+        REQUIRE(ring.pop(k));
+        CHECK(k.slot);
+        CHECK(k.s == slot_key(i));
+    }
+    for (uint32_t i = 0; i < 100; ++i) {  // wraps past the end of the buffer
+        const evmc::bytes32 s = slot_key(100'000 + i);
+        ring.on_key(a, &s);
+    }
+    CHECK(ring.dropped() == 5);
+    for (uint32_t i = 100; i < StreamRing::kCap; ++i) {
+        REQUIRE(ring.pop(k));
+        CHECK(k.s == slot_key(i));
+    }
+    for (uint32_t i = 0; i < 100; ++i) {
+        REQUIRE(ring.pop(k));
+        CHECK(k.s == slot_key(100'000 + i));
+    }
+    CHECK_FALSE(ring.pop(k));
+    // Two threads: every key arrives once, in order; the consumer parks with a long backstop, so the wake-ups do the work.
+    constexpr uint32_t kN = 50'000;
+    std::atomic<bool> done{false};
+    uint64_t got = 0, out_of_order = 0;
+    std::thread consumer{[&] {
+        uint32_t next = 0;
+        StreamRing::Key c;
+        for (;;) {
+            const bool last = done.load(std::memory_order_acquire);
+            bool any = false;
+            while (ring.pop(c)) {
+                any = true;
+                if (c.s != slot_key(next)) ++out_of_order;
+                ++next;
+                ++got;
+            }
+            if (!any && last) return;
+            if (!any) ring.park(std::chrono::microseconds{200'000});
+        }
+    }};
+    for (uint32_t i = 0; i < kN; ++i) {
+        const evmc::bytes32 s = slot_key(i);
+        while (true) {
+            const uint64_t d0 = ring.dropped();
+            ring.on_key(a, &s);
+            if (ring.dropped() == d0) break;
+            std::this_thread::yield();  // full: the test retries (the node drops)
+        }
+    }
+    const uint64_t dropped_at_end = ring.dropped();
+    done.store(true, std::memory_order_release);
+    ring.wake();
+    consumer.join();
+    CHECK(got == kN);
+    CHECK(out_of_order == 0);
+    CHECK(dropped_at_end >= 5);
 }

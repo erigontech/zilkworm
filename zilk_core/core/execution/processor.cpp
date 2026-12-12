@@ -278,6 +278,7 @@ bool ExecutionProcessor::capture_holds(const TxCapture& cap, const Transaction& 
     // questions, and a probe that noted what it loaded would leave those
     // accounts in the witness and the BAL (see ProbeJournal).
     direct_.clear_probe_journal();
+    assert(reuse_ == nullptr || !reuse_->own_run);  // --warm-stream: the ring never sees a peek (no own run checks)
     // reuse_ may be null (the check is public, and the guest-side callers of old ran it without one):
     // no table, no per-field reads to gate the comparison on.
     const AccountCheck check{cap, txn, reuse_ != nullptr && reuse_->per_field};
