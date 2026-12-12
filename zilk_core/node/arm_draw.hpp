@@ -50,6 +50,7 @@ inline constexpr uint64_t kWalkerNeverSalt = 0x5be0cd19137e2179ull;
 inline constexpr uint64_t kPoolSendersSalt = 0x6b1f9d2c47e8a305ull;
 inline constexpr uint64_t kPlanBeginEarlySalt = 0x1d8e5a9b3c72f046ull;
 inline constexpr uint64_t kIoWidthSalt = 0x7b1e5f3a9c2d4806ull;
+inline constexpr uint64_t kWarmSnapIoSalt = 0x3c9a1f7be2d86401ull;
 
 //! --respec-late-sweep random: the block's arm (1 = sweep kept going).
 inline bool late_sweep_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kLateSweepSalt) & 1) != 0; }
@@ -140,6 +141,10 @@ inline bool prewake_arm(uint64_t request_counter) noexcept {
 //! --note-after-reply random: the block's arm (1 = the note runs after the reply).
 inline bool note_after_reply_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kNoteAfterSalt) & 1) != 0;
+}
+//! --warm-snap-io random: the snapshot's arm (1 = the direct write), drawn by its ordinal.
+inline bool warm_snap_io_arm(uint64_t seq) noexcept {
+    return (splitmix64(seq ^ kWarmSnapIoSalt) & 1) != 0;
 }
 //! --extent-prefault random: the block's advice arm, 0 = off, 1 = on, 2 = slots (ExtentPrefault).
 inline uint8_t extent_prefault_arm(uint64_t block_number) noexcept {

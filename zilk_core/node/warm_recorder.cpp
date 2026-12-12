@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 
 #include <fcntl.h>
 #include <pthread.h>
@@ -19,6 +20,7 @@
 #include <unistd.h>
 
 #include <zilk_core/print.hpp>
+#include <zilk_core/node/arm_draw.hpp>
 #include <zilk_core/node/cache_persist.hpp>  // crc32, le put/get, Fd
 #include <zilk_core/node/memory_budget.hpp>
 #include <zilk_core/node/pipeline_util.hpp>  // major_faults, leave_engine_cpu
@@ -209,9 +211,48 @@ void WarmRecorder::prune_(uint64_t h) {
     }
 }
 
+//! O_DIRECT: the write's size and offset and the buffer's address are 4096-aligned; the tail (< 4096 B)
+//! goes through a plain descriptor at its offset, so the file is byte-identical to the buffered write.
+bool WarmRecorder::write_direct_(int fd, const char* path, const uint8_t* buf, size_t n, std::string& why) {
+    constexpr size_t kBlock = 4096;
+    constexpr size_t kChunkIo = 1u << 20;
+    const size_t body = n - n % kBlock;
+    const size_t chunk = body == 0 ? kBlock : std::min(kChunkIo, body);
+    void* raw = nullptr;
+    if (::posix_memalign(&raw, kBlock, chunk) != 0) {
+        why = "aligned buffer failed";
+        return false;
+    }
+    auto* p = static_cast<uint8_t*>(raw);
+    bool ok = true;
+    for (size_t off = 0; ok && off < body;) {
+        const size_t len = std::min(chunk, body - off);
+        std::memcpy(p, buf + off, len);
+        ok = ::write(fd, p, len) == static_cast<ssize_t>(len);
+        off += len;
+    }
+    std::free(raw);
+    if (!ok) {
+        why = "write failed";
+        return false;
+    }
+    if (body == n) return true;
+    const cpd::Fd tail{::open(path, O_WRONLY | O_CLOEXEC)};
+    if (tail.fd < 0) {
+        why = "open failed";
+        return false;
+    }
+    if (::pwrite(tail.fd, buf + body, n - body, static_cast<off_t>(body)) != static_cast<ssize_t>(n - body)) {
+        why = "write failed";
+        return false;
+    }
+    return true;
+}
+
 WarmRecorder::Dump WarmRecorder::dump() noexcept {
     Dump d;
     const auto t0 = std::chrono::steady_clock::now();
+    const uint64_t at = height_.load(std::memory_order_relaxed);  // the block the snapshot's pressure follows
     try {
         drain();
         const auto head = store_head_();  // the committed head: never ahead of the store
@@ -220,6 +261,10 @@ WarmRecorder::Dump WarmRecorder::dump() noexcept {
             return d;
         }
         d.head = *head;
+        d.seq = snap_seq_++;
+        d.io = cfg_.snap_io == SnapIo::kRandom
+                   ? (warm_snap_io_arm(d.seq) ? SnapIo::kDirect : SnapIo::kBuffered)
+                   : cfg_.snap_io;
         const auto rows = ranked_(std::max(height_.load(std::memory_order_relaxed), d.head), SIZE_MAX);
         std::vector<uint8_t> buf(kHeaderBytes + rows.size() * kRecordBytes, 0);
         uint8_t* p = buf.data() + kHeaderBytes;
@@ -244,21 +289,41 @@ WarmRecorder::Dump WarmRecorder::dump() noexcept {
         std::error_code ec;
         std::filesystem::create_directories(cfg_.dir, ec);
         const auto tmp = file().string() + ".tmp";
-        cpd::Fd fd{::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)};
-        if (fd.fd < 0) {
-            d.why = "open " + tmp + " failed";
-            return d;
+        bool wrote = false;
+        if (d.io == SnapIo::kDirect) {
+            cpd::Fd dfd{::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_DIRECT | O_CLOEXEC, 0644)};
+            if (dfd.fd < 0) {
+                d.io = SnapIo::kBuffered;  // no O_DIRECT here: the buffered write is the same bytes
+            } else {
+                wrote = write_direct_(dfd.fd, tmp.c_str(), buf.data(), buf.size(), d.why);
+                if (wrote && ::fsync(dfd.fd) != 0) d.why = "sync/rename failed";
+                if (wrote && d.why.empty() && dfd.close_now() != 0) d.why = "sync/rename failed";
+                wrote = wrote && d.why.empty();
+            }
         }
-        size_t off = 0;
-        while (off < buf.size()) {
-            const ssize_t w = ::write(fd.fd, buf.data() + off, buf.size() - off);
-            if (w <= 0) {
-                d.why = "write failed";
+        if (!wrote && d.io == SnapIo::kBuffered) {
+            cpd::Fd fd{::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)};
+            if (fd.fd < 0) {
+                d.why = "open " + tmp + " failed";
                 return d;
             }
-            off += static_cast<size_t>(w);
+            size_t off = 0;
+            while (off < buf.size()) {
+                const ssize_t w = ::write(fd.fd, buf.data() + off, buf.size() - off);
+                if (w <= 0) {
+                    d.why = "write failed";
+                    return d;
+                }
+                off += static_cast<size_t>(w);
+            }
+            if (::fsync(fd.fd) != 0 || fd.close_now() != 0) {
+                d.why = "sync/rename failed";
+                return d;
+            }
+            wrote = true;
         }
-        if (::fsync(fd.fd) != 0 || fd.close_now() != 0 || ::rename(tmp.c_str(), file().c_str()) != 0) {
+        if (!wrote) return d;
+        if (::rename(tmp.c_str(), file().c_str()) != 0) {
             d.why = "sync/rename failed";
             return d;
         }
@@ -269,6 +334,8 @@ WarmRecorder::Dump WarmRecorder::dump() noexcept {
         d.ok = true;
         d.keys = rows.size();
         d.bytes = buf.size();
+        snap_at_.store(at, std::memory_order_relaxed);
+        snap_io_.store(static_cast<uint8_t>(d.io), std::memory_order_relaxed);
     } catch (...) {
         d.why = "exception";
     }
@@ -575,7 +642,9 @@ void WarmRecorder::rec_loop_() noexcept {
                 const Dump d = dump();
                 sys_println(std::string{"{\"warmrec\":\"snapshot\",\"ok\":"} + (d.ok ? "true" : "false") +
                             ",\"head\":" + std::to_string(d.head) + ",\"keys\":" + std::to_string(d.keys) +
-                            ",\"mib\":" + std::to_string(d.bytes >> 20) + ",\"ms\":" + std::to_string(d.ms) + "}");
+                            ",\"mib\":" + std::to_string(d.bytes >> 20) + ",\"ms\":" + std::to_string(d.ms) +
+                            ",\"io\":\"" + snap_io_name(d.io) + "\",\"seq\":" + std::to_string(d.seq) +
+                            ",\"bytes\":" + std::to_string(d.bytes) + "}");
             }
         } catch (...) {
         }
@@ -673,11 +742,19 @@ std::string WarmRecorder::json() {
     const uint64_t warm = m_warm_.exchange(0, std::memory_order_relaxed);
     char pct[16];
     std::snprintf(pct, sizeof pct, "%.1f", s.planned == 0 ? 0.0 : 100.0 * static_cast<double>(s.done) / static_cast<double>(s.planned));
+    // --warm-snap-io direct|random: `wsn` names the last snapshot's write path on the blocks that follow it.
+    std::string wsn;
+    if (cfg_.snap_io != SnapIo::kBuffered) {
+        const uint64_t at = snap_at_.load(std::memory_order_relaxed);
+        const uint64_t h = height_.load(std::memory_order_relaxed);
+        if (at != UINT64_MAX && h > at && h - at <= kWarmSnapIoSpan)
+            wsn = std::string{",\"wsn\":\""} + snap_io_name(static_cast<SnapIo>(snap_io_.load(std::memory_order_relaxed))) + "\"";
+    }
     return std::string{",\"warmrec\":{\"pct\":"} + pct + ",\"done\":" + std::to_string(s.done) +
            ",\"of\":" + std::to_string(s.planned) + ",\"mib\":" + std::to_string(s.done_bytes >> 20) +
            ",\"mf\":" + std::to_string(s.majflt) + ",\"ms\":" + std::to_string(s.rewarm_ms) +
            ",\"rd\":" + std::to_string(rd) + ",\"rec\":" + std::to_string(rec) + ",\"warm\":" + std::to_string(warm) +
-           ",\"keys\":" + std::to_string(s.keys) + ",\"drop\":" + std::to_string(s.dropped) + "}";
+           ",\"keys\":" + std::to_string(s.keys) + ",\"drop\":" + std::to_string(s.dropped) + "}" + wsn;
 }
 
 }  // namespace zilkworm::host
