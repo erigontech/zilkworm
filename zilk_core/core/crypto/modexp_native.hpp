@@ -5,8 +5,8 @@
 
 namespace silkworm::modexp_native {
 
-// Once per process: every kernel the CPU offers must give the known answers and match the portable
-// code; a failing kernel is capped off. Returns the kernel name, or nullptr if the portable code fails.
+// Runs evmone's MODEXP self-check now (x86::self_check: a failing kernel is capped off). Returns the
+// kernel name, or nullptr if the portable code fails its known answers.
 const char* init() noexcept;
 
 }  // namespace silkworm::modexp_native

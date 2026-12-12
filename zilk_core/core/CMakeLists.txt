@@ -26,7 +26,7 @@ FetchContent_MakeAvailable(nlohmann_json)
 add_subdirectory(types_zz)
 # Host-only BN254 backend (herumi/mcl); returns early unless ZILK_BN254_MCL_ON.
 add_subdirectory(crypto/bn254_mcl)
-# Host-only BLAKE2F SIMD kernels; returns early unless on.
+# Host-only (x86-64 Linux) startup hooks: the MODEXP self-check, BLAKE2F SIMD kernels; each returns early unless on.
 add_subdirectory(crypto/modexp_native)
 add_subdirectory(crypto/blake2f_simd)
 
