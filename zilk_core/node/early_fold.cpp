@@ -176,6 +176,7 @@ void EarlyFoldSet::close(bool abandon) noexcept {
 
 //! Tests: the hold ends; every begun fold runs on (one call covers the block's folds).
 void EarlyFoldSet::release_hold() noexcept {
+    if (!hold_for_test_) return;  // the production path takes no lock
     {
         std::lock_guard lk{mu_};
         released_ = true;
