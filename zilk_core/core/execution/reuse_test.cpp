@@ -4121,20 +4121,23 @@ uint32_t published_count(const Captures& caps, const std::vector<uint8_t>& unpub
 
 TEST_CASE("Respec: --sweep-in-wait prepares the published captures and leaves the plan, and the map, the flag-off sweep's",
           "[execution][respec][directed][sweepwait]") {
-    const bool every_other = GENERATE(false, true);
-    CAPTURE(every_other);
     const Scenario sc = token_block(6, {addr_of(200), addr_of(201)});
     const auto captured = captured_block(sc);
     REQUIRE(captured.has_value());
     const auto& [block, caps] = *captured;
-    const std::vector<uint8_t> unpub = unpublished_mask(caps, every_other);
-    uint32_t prepared = 0;
-    const std::string diff = plans_differ(sc, block, caps, unpub, prepared);
-    INFO(diff);
-    REQUIRE(diff.empty());
-    // The wait prepared every capture that had published, and only those: the machinery ran.
-    CHECK(prepared == published_count(caps, unpub));
-    CHECK(prepared > 0);
+    // All captures published when the plan is made, and every second one not yet: the sweep at the release leaves
+    // those aside, as without the flag.
+    for (const bool every_other : {false, true}) {
+        INFO("every other capture unpublished: " << every_other);
+        const std::vector<uint8_t> unpub = unpublished_mask(caps, every_other);
+        uint32_t prepared = 0;
+        const std::string diff = plans_differ(sc, block, caps, unpub, prepared);
+        INFO(diff);
+        CHECK(diff.empty());
+        // The wait prepared every capture that had published, and only those: the machinery ran.
+        CHECK(prepared == published_count(caps, unpub));
+        CHECK(prepared > 0);
+    }
 }
 
 TEST_CASE("Respec: --sweep-in-wait leaves the plan and the map the flag-off plan leaves, over random blocks",
