@@ -4171,9 +4171,6 @@ TEST_CASE("BlockPipeline: --warm-stream: a raced run cancelled before its first 
     auto late = on;
     late.warm_reads_late = true;
     rigs.add("srace_ws_late", late);
-    auto rwo = on;
-    rwo.rwo = true;
-    rigs.add("srace_ws_rwo", rwo);
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(910 + i));
     rigs.universe = senders;
@@ -4184,7 +4181,7 @@ TEST_CASE("BlockPipeline: --warm-stream: a raced run cancelled before its first 
     nonces[0] = 1;
     // 20 slots + 3 accounts < 32 keys: no in-run flush; a slow worker read makes the pass win the race.
     for (auto& r : rigs.rigs) r->probe->read_delay_us.store(1'000);
-    uint64_t cancel_pub = 0, cancels = 0, rwo_pub = 0;
+    uint64_t cancel_pub = 0, cancels = 0;
     for (int blk = 0; blk < 6; ++blk) {
         const auto outs = run_loop_block(rigs, senders, nonces, contract, 20, 1000u * static_cast<uint32_t>(blk));
         INFO("block " << rigs.number);
@@ -4196,12 +4193,29 @@ TEST_CASE("BlockPipeline: --warm-stream: a raced run cancelled before its first 
         REQUIRE(outs[2].ws.has_value());
         CHECK(outs[2].ws->arm);
         CHECK(outs[2].ws->pub + outs[2].ws->fl + outs[2].ws->ring == 0);
-        REQUIRE(outs[3].ws.has_value());
-        rwo_pub += outs[3].ws->pub;
     }
-    INFO("cancels " << cancels << ", cancel-flush paths " << cancel_pub << ", rwo paths " << rwo_pub);
+    INFO("cancels " << cancels << ", cancel-flush paths " << cancel_pub);
     CHECK(cancels > 0);
     CHECK(cancel_pub > 0);  // only the cancel publishes inside a run here
+    // --root-writes-only (witness deferred: its own pair of rigs): the stream runs, the join cuts it, the blocks agree.
+    Rigs r2;
+    auto rwo = base;
+    rwo.rwo = true;
+    r2.add("srace_rwo", rwo);
+    rwo.warm_stream = true;
+    r2.add("srace_rwo_ws", rwo);
+    r2.universe = senders;
+    r2.fund(senders);
+    const evmc::address c2 = deploy_loop(r2, senders);
+    r2.universe.push_back(c2);
+    std::vector<uint64_t> n2(senders.size(), 0);
+    n2[0] = 1;
+    uint64_t rwo_pub = 0;
+    for (int blk = 0; blk < 3; ++blk) {
+        const auto outs = run_loop_block(r2, senders, n2, c2, 300, 1000u * static_cast<uint32_t>(blk));
+        REQUIRE(outs[1].ws.has_value());
+        rwo_pub += outs[1].ws->pub;
+    }
     CHECK(rwo_pub > 0);
 }
 
