@@ -196,31 +196,32 @@ void SpecPass::launch_ahead(silkworm::RespecRun& run, size_t from) noexcept {
 
 void SpecPass::worker(unsigned t) {
     const dbtrace::RoleScope role{dbtrace::kRoleSpecWorker};
-    // --warm-join-meter: this worker's item slot, null off. The item is begun/ended around each path run.
-    prefetch::WarmJoinMeter::Slot* const mslot = wjm != nullptr ? wjm->slot(t) : nullptr;
     // One path warmed, on the calling thread's own snapshot: what every worker and helper does with a path.
-    auto warm_on = [this, t, mslot](const HostDb::Txn& txn, prefetch::WarmJoinMeter::Kind kind) {
+    // --warm-join-meter: the item is begun/ended around each path run; its handle's probe tags the fills.
+    auto warm_on = [this, t](const HostDb::Txn& txn, prefetch::WarmJoinMeter::Kind kind) {
         const BlockPipeline::TestHooks* const th = cfg.test_hooks;
         const HostDb::Txn* const snap = &txn;
-        return [this, snap, th, kind, t, mslot](const prefetch::PathJob& j) -> size_t {
+        return [this, snap, th, kind, t](const prefetch::PathJob& j) -> size_t {
             const dbtrace::RoleScope warm_role{dbtrace::kRoleWarmQueue};
+            const prefetch::WarmJoinMeter::Handle mh =
+                wjm != nullptr ? wjm->begin(t, kind) : prefetch::WarmJoinMeter::Handle{0};
+            struct MEnd {
+                prefetch::WarmJoinMeter* m;
+                prefetch::WarmJoinMeter::Handle h;
+                ~MEnd() { if (m != nullptr) m->end(h); }
+            } m_end{wjm, mh};
+            prefetch::WarmJoinMeter::Rec* const mrec = wjm != nullptr ? wjm->rec(mh) : nullptr;
             const unsigned level = warm_inflight.fetch_add(1, std::memory_order_relaxed) + 1;
             struct InFlight {
                 std::atomic<unsigned>& n;
                 ~InFlight() { n.fetch_sub(1, std::memory_order_relaxed); }
             } in_flight{warm_inflight};
-            struct MItem {
-                prefetch::WarmJoinMeter* m;
-                unsigned t;
-                ~MItem() { if (m != nullptr) m->end(t); }
-            } m_item{wjm, t};
-            if (wjm != nullptr) wjm->begin(t, kind);
             for (unsigned peak = warm_peak.load(std::memory_order_relaxed);
                  peak < level && !warm_peak.compare_exchange_weak(peak, level, std::memory_order_relaxed);) {
             }
             if (th && th->warm_probe_for_test) th->warm_probe_for_test(j);
             return prefetch::warm_path(db, *snap, j.first, j.second, nullptr, &node_cache, shared, nullptr,
-                                        mslot != nullptr ? &mslot->probe : nullptr);
+                                        mrec != nullptr ? &mrec->probe : nullptr);
         };
     };
     const BlockPipeline::TestHooks* const th = cfg.test_hooks;  // read once: the probes below are per transaction and per read
@@ -756,14 +757,16 @@ void SpecPass::chain_warm(const HostDb::Txn& txn, unsigned t) {
         if (st.get_balance(sender) < need) st.set_balance(sender, need);
         st.set_nonce(sender, txn_i.nonce);
         silkworm::Receipt r;
+        const prefetch::WarmJoinMeter::Handle mh = wjm != nullptr
+            ? wjm->begin(t, prefetch::WarmJoinMeter::kChainWarm, txn_i.gas_limit)
+            : prefetch::WarmJoinMeter::Handle{0};
         struct MEnd {  // --warm-join-meter: the transaction in hand, ended on every way out
             SpecPass* p;
-            unsigned t;
-            ~MEnd() { if (p->wjm != nullptr) p->wjm->end(t); }
-        } m_end{this, t};
-        if (wjm != nullptr) wjm->begin(t, prefetch::WarmJoinMeter::kChainWarm, txn_i.gas_limit);
+            prefetch::WarmJoinMeter::Handle h;
+            ~MEnd() { if (p->wjm != nullptr) p->wjm->end(h); }
+        } m_end{this, mh};
         (void)proc.execute_transaction_watched(txn_i, r, &chain_warm_stop, 1);
-        if (wjm != nullptr) wjm->end(t);
+        if (wjm != nullptr) wjm->end(mh);
         const auto& rd = be.read_stats();
         chain_warm_reads.fetch_add(rd.accounts + rd.slots + rd.codes, std::memory_order_relaxed);
         chain_warm_ns.fetch_add(static_cast<uint64_t>((clock::now() - t0).count()), std::memory_order_relaxed);

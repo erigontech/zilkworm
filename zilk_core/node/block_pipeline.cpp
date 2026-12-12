@@ -3384,11 +3384,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             u.wjm_free_n = m.free_n;
             u.wjm_wall_us = m.wall_us;
             u.wjm_wall_free_us = m.wall_free_us;
+            u.wjm_tail_us = m.tail_us;
             for (size_t k = 0; k < m.top.size(); ++k) {
                 u.wjm_k[k] = m.top[k].kind;
                 u.wjm_g[k] = m.top[k].gas;
                 u.wjm_u[k] = m.top[k].us;
                 u.wjm_c[k] = m.top[k].uses;
+                u.wjm_s[k] = m.top[k].used;
             }
         }
         // The fold's class and the block's cold-read histogram, complete with the check

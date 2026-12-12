@@ -133,12 +133,13 @@ struct Outcome {
         //! --log-detail: us from the join's stop to the last worker's chain_warm + drain end (pf_join's warming share).
         uint32_t pf_join_warm{0};
         //! --warm-join-meter (blocks with pf_join >= 0.3 ms): the warm items in hand at the pre-root join -- count,
-        //! us summed past the stop, and the part in items no fold/root read used -- and the four longest: kind
-        //! (1 chain_warm tx, 2 written drain key, 3 read-only drain key), gas, us past the stop, cache hits on
-        //! their post-stop fills.
+        //! us summed past the stop, and the part in items no fold/root read used, the join's warm wall, its no-use
+        //! part, and tail_us (the wall after the last used item's end: what a detach saves) -- and the four longest:
+        //! kind (1 chain_warm tx, 2 written drain key, 3 read-only drain key), gas, us past the stop, cache hits on
+        //! their post-stop fills, used 0/1.
         uint32_t wjm_n{0}, wjm_us{0}, wjm_free_us{0}, wjm_free_n{0};
-        uint32_t wjm_wall_us{0}, wjm_wall_free_us{0};
-        std::array<uint32_t, 4> wjm_k{}, wjm_u{}, wjm_c{};
+        uint32_t wjm_wall_us{0}, wjm_wall_free_us{0}, wjm_tail_us{0};
+        std::array<uint32_t, 4> wjm_k{}, wjm_u{}, wjm_c{}, wjm_s{};
         std::array<uint64_t, 4> wjm_g{};
         //! Config::prefetch_skip_warmed: the paths the prefetch left out because the speculative warming had walked them
         //! into the node cache already (0 when off; paths the join's stop left are warmed; 0 when a throw lost paths).

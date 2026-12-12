@@ -60,13 +60,13 @@ class NodeCache {
     void insert(std::string key, const evmc::bytes32& hash, const Bytes& rlp, uint32_t probe = 0) {
         auto& sh = shards_[shard_of(key)];
         std::lock_guard lk{sh.mu};
-        sh.map.try_emplace(std::move(key), Entry{hash, rlp, probe});
+        sh.map.try_emplace(std::move(key), hash, rlp, probe);  // Entry built only when the key is new
     }
     void absorb(std::vector<CachedNode>& v) {
         for (auto& n : v) {
             auto& sh = shards_[shard_of(n.key)];
             std::lock_guard lk{sh.mu};
-            sh.map.try_emplace(std::move(n.key), Entry{std::move(n.hash), std::move(n.rlp), 0});
+            sh.map.try_emplace(std::move(n.key), std::move(n.hash), std::move(n.rlp), 0);
         }
         v.clear();
     }
@@ -101,11 +101,14 @@ class NodeCache {
     void set_join_meter(const WarmJoinMeter* m) noexcept { wjm_ = m; }
 
   private:
-    //! `probe`: the warm item that filled it (--warm-join-meter), 0 otherwise.
+    //! `probe`: the warm item that filled it (--warm-join-meter), 0 otherwise. The constructor lets
+    //! try_emplace build it in place on a new key only: a duplicate fill copies nothing.
     struct Entry {
         evmc::bytes32 hash{};
         Bytes rlp;
         uint32_t probe{0};
+
+        Entry(const evmc::bytes32& h, Bytes r, uint32_t p) : hash(h), rlp(std::move(r)), probe(p) {}
     };
 
     struct SvHash {

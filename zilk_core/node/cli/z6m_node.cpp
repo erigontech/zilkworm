@@ -2165,6 +2165,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if ((warm_yield || warm_yield_random) && prefetch_threads <= 1) {
         warn("--warm-yield has no effect with the prefetch off (--prefetch-threads <= 1)");
     }
+    if (warm_join_meter && !log_detail) {
+        warn("--warm-join-meter prints its wjm object on the detail line only (--log-detail off: nothing to read)");
+    }
     if ((warm_reads_late || warm_reads_random) && prewarm_threads <= 1) {
         warn("--warm-reads has no effect without a speculative pass (--prewarm-threads above 1)");
     }
