@@ -78,14 +78,16 @@ class EarlyFoldSet {
     };
 
     EarlyFoldSet(OpenBackend open, ::zilkworm::NodeSink* sink, uint32_t delay_us, int engine_cpu,
-                 bool unclean_for_test = false)
+                 bool unclean_for_test = false, bool hold_for_test = false)
         : open_{std::move(open)}, sink_{sink}, delay_us_{delay_us}, engine_cpu_{engine_cpu},
-          unclean_for_test_{unclean_for_test} {}
+          unclean_for_test_{unclean_for_test}, hold_for_test_{hold_for_test} {}
 
     //! Engine thread; the task lives as long as the set.
     Task* submit(::silkworm::cmd::state_transition::FoldSlots&& slots, bool split = false);
     //! Engine thread: takes a queued task back; false if a thread has begun it.
     bool steal(Task& t) noexcept;
+    //! Tests: a held task's thread goes on (take, settle, or the block's end; idempotent).
+    void release_hold() noexcept;
     //! Engine thread: takes back the queued parts of a task already split.
     void steal_parts(Task& t) noexcept;
     //! Engine thread: waits until a running task is done.
@@ -106,12 +108,13 @@ class EarlyFoldSet {
     const uint32_t delay_us_;
     const int engine_cpu_;
     const bool unclean_for_test_;            //!< tests: the first fold a thread runs comes back unclean, once
+    const bool hold_for_test_;               //!< tests: a begun fold waits until the check takes it (no steal)
     std::atomic<bool> unclean_used_{false};
     std::mutex mu_;
-    std::condition_variable cv_, done_cv_;
+    std::condition_variable cv_, done_cv_, hold_cv_;
     std::deque<Task*> queue_;
     std::vector<std::unique_ptr<Task>> tasks_;
-    bool closed_{false}, abandoned_{false};
+    bool closed_{false}, abandoned_{false}, released_{false};  //!< released_: under mu_, the test's hold is over
     unsigned running_{0};               //!< tasks popped and not done; under mu_
     unsigned sessions_{0};              //!< threads holding a read snapshot; under mu_
 };
@@ -144,6 +147,7 @@ class EarlyFolds final : public ::silkworm::AppliedObserver, public ::silkworm::
         bool parts{false};        //!< --fold-parts: folds of >= kFoldPartsMinSlots slots run as parts
         const ::zilkworm::HostBackend* engine_backend{nullptr};  //!< the engine's, for the parts it runs; null: it runs none
         bool unclean_for_test{false};  //!< tests: the first fold a thread runs comes back unclean, once
+        bool hold_for_test{false};     //!< tests: a begun fold waits until the check takes it, and is never taken back
     };
     explicit EarlyFolds(Env env);
     ~EarlyFolds() override { end(); }

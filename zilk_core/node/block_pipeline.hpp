@@ -118,6 +118,8 @@ class BlockPipeline {
         bool early_fold_first_write{false};
         //! A fold thread waits this long before each early fold.
         uint32_t early_fold_delay_us{0};
+        //! A begun early fold waits until the check takes it (and is never taken back): awaiting is certain.
+        bool early_fold_hold_for_test{false};
         //! The first early fold (a part, with --fold-parts) comes back unclean, so the check folds it again.
         bool early_fold_unclean_for_test{false};
         //! The serial pass waits for every early fold started, so the check finds them done.

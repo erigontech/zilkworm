@@ -6497,8 +6497,8 @@ TEST_CASE("BlockPipeline with --early-storage-fold: a good block takes no re-run
 
 TEST_CASE("BlockPipeline with --early-storage-fold: the check's wait names the folds it waited for",
           "[node][flatcache][pipeline][early-fold]") {
-    // A fold thread that sleeps before each fold: the check's claim meets a fold running
-    // and take() waits for it -- the wait the VALID line's early_fold_awaited* meters name.
+    // A fold thread holds its begun fold until the check takes it: the check's take waits for it --
+    // the wait the VALID line's early_fold_awaited* meters name.
     const FoldThreads fold_threads{4};
     const Bytes kRuntime{0x5f, 0x35, 0x80, 0x54, 0x50, 0x60, 0x01, 0x90, 0x55, 0x00};
     Bytes kInit{0x60, 0x0a, 0x60, 0x0a, 0x5f, 0x39, 0x60, 0x0a, 0x5f, 0xf3};
@@ -6510,7 +6510,7 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the check's wait names the f
     TxRig off{"early_wait_off", 0, false, true, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true, true, tune_off};
     TxRig on{"early_wait_on", 0, false, true, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true, true,
              [&](BlockPipeline::Config& pc) { tune_off(pc); pc.early_storage_fold = true; }};
-    on.hooks.early_fold_delay_us = 40'000;  // no settle: the check waits, and the meters say so
+    on.hooks.early_fold_hold_for_test = true;  // no settle: the check waits, and the meters say so
     auto tx_base = [](uint64_t nonce, uint64_t gas) {
         silkworm::Transaction tx;
         tx.type = silkworm::TransactionType::kDynamicFee;
@@ -6556,6 +6556,8 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the check's wait names the f
     }
     const auto b = run({}, txs, std::vector<uint64_t>(4, 43'256));
     INFO("validation_error: " << b.validation_error);
+    INFO("early fold: mode " << b.us.early_fold_mode << " started " << b.us.early_fold_started << " used " << b.us.early_fold_used
+         << " redone " << b.us.early_fold_redone << " late " << b.us.early_fold_late << " awaited " << b.us.early_fold_awaited);
     REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
     CHECK(b.us.early_fold_awaited >= 1);
     CHECK(b.us.early_fold_await_slots > 0);
@@ -6731,7 +6733,7 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the awaited fold's slots by 
     TxRig off{"kinds_off", 0, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true, tune_off};
     TxRig on{"kinds_on", 0, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
              [&](BlockPipeline::Config& pc) { tune_off(pc); pc.early_storage_fold = true; }};
-    on.hooks.early_fold_delay_us = 40'000;  // no settle: the check waits on the fold
+    on.hooks.early_fold_hold_for_test = true;  // no settle: the check waits on the fold
     uint64_t number = 1;
     auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs,
                    const std::vector<uint64_t>& used) {
@@ -6846,7 +6848,7 @@ TEST_CASE("BlockPipeline with --fold-warm: a started fold's slots are warmed, a 
     if (parts) CHECK(settled_on.us.fold_parts_n == 0);  // an empty storage root does not split
     // A fold still queued or running when the prefetch builds: its slots are warmed 32 wide like any other's.
     on.hooks.early_fold_settle = false;
-    on.hooks.early_fold_delay_us = 100'000;
+    on.hooks.early_fold_hold_for_test = true;
     const auto [started_off, started_on] = run({}, sets(81, 90), std::vector<uint64_t>(90, kSetGas));
     CHECK(started_on.us.early_fold_started >= 1);
     CHECK(started_on.us.fold_warm_slots == 90);
