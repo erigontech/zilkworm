@@ -13,6 +13,7 @@
 #include <thread>
 #include <vector>
 
+#include <zilk_core/node/arm_draw.hpp>
 #include <zilk_core/node/cache_persist.hpp>
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/fork_test_util.hpp>

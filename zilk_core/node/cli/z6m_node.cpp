@@ -1348,7 +1348,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     double warm_record_gib = 0, warm_record_halflife = 300;
     uint32_t warm_record_threads = 8, warm_record_snapshot_s = 600;
     uint64_t warm_record_ahead_max = kWarmRecordAheadMax;
-    WarmRecorder::SnapIo warm_snap_io = WarmRecorder::SnapIo::kBuffered;  // --warm-snap-io
+    SnapIo warm_snap_io = SnapIo::kBuffered;  // --warm-snap-io
     bool warm_refill = false;  // --warm-refill on|off
     uint32_t warm_refill_threads = 8;  // --warm-refill-threads
     bool warm_refill_slot_window = false;  // --warm-refill-slot-window on|off
