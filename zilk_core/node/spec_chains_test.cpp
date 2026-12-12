@@ -2722,6 +2722,33 @@ TEST_CASE("parse_knob: on and off as before, random only where allowed", "[node]
     CHECK_FALSE(parse_knob("1", true).has_value());
 }
 
+TEST_CASE("sweep_in_wait_arm: its own coin -- about half the blocks, independent of the other arms", "[node][arms]") {
+    constexpr uint64_t kBlocks = 20'000;
+    uint64_t ones = 0;
+    for (uint64_t b = 1; b <= kBlocks; ++b) ones += sweep_in_wait_arm(b);
+    CHECK(ones * 100 > kBlocks * 45);
+    CHECK(ones * 100 < kBlocks * 55);
+    struct Other {
+        const char* name;
+        bool (*arm)(uint64_t);
+    };
+    const Other others[] = {
+        {"late_sweep", late_sweep_arm},
+        {"plan_begin_early", plan_begin_early_arm},
+        {"map3_async", map3_async_arm},
+        {"fed_defer", fed_defer_arm},
+        {"nocap_ahead", nocap_ahead_arm},
+        {"walker_never", walker_never_arm},
+    };
+    for (const auto& o : others) {
+        uint64_t agree = 0;
+        for (uint64_t b = 1; b <= kBlocks; ++b) agree += sweep_in_wait_arm(b) == o.arm(b);
+        INFO(o.name << ": agrees on " << agree << " of " << kBlocks);
+        CHECK(agree * 100 > kBlocks * 45);
+        CHECK(agree * 100 < kBlocks * 55);
+    }
+}
+
 TEST_CASE("BlockPipeline: --respec-late-sweep random: each block's arm is drawn, shown on the line's outcome, and the "
           "block is the control's either way",
           "[node][spec][pipeline][race][respec][arms]") {

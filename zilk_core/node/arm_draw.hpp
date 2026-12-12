@@ -52,6 +52,7 @@ inline constexpr uint64_t kPlanBeginEarlySalt = 0x1d8e5a9b3c72f046ull;
 inline constexpr uint64_t kIoWidthSalt = 0x7b1e5f3a9c2d4806ull;
 inline constexpr uint64_t kWarmSnapIoSalt = 0x3c9a1f7be2d86401ull;
 inline constexpr uint64_t kNocapAheadSalt = 0x6a09e667f3bcc908ull;
+inline constexpr uint64_t kSweepInWaitSalt = 0x3f2c9a71d4e6058bull;
 
 //! --respec-late-sweep random: the block's arm (1 = sweep kept going).
 inline bool late_sweep_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kLateSweepSalt) & 1) != 0; }
@@ -119,6 +120,10 @@ inline bool plan_begin_early_arm(uint64_t block_number) noexcept {
 //! --pass-ahead random: the block's arm (1 = the walker runs ahead of a raced tx).
 inline bool nocap_ahead_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kNocapAheadSalt) & 1) != 0; }
 inline bool pass_ahead_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kPassAheadSalt) & 1) != 0; }
+//! --sweep-in-wait random: the block's arm (1 = the plan's sweep prepares the published captures in the barrier's wait).
+inline bool sweep_in_wait_arm(uint64_t block_number) noexcept {
+    return (splitmix64(block_number ^ kSweepInWaitSalt) & 1) != 0;
+}
 //! --walker-never random: the block's arm (1 = the never-queued txs run on the walker).
 inline bool walker_never_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kWalkerNeverSalt) & 1) != 0;

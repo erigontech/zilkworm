@@ -3774,6 +3774,75 @@ TEST_CASE("BlockPipeline with --respec-plan-begin-early on applies the state the
     CHECK(b1.us.respec.map_us >= b1.us.respec.begin_us);  // the plan's whole wall either way
 }
 
+// --sweep-in-wait: the barrier's wait prepares the captures that published, and the plan's sweep applies them; the
+// block, its plan (predicted and queued) and its state are the flag-off run's. The race holds the barrier at the cap,
+// so the wait is long enough for the preparing to run on the block's captures.
+TEST_CASE("BlockPipeline with --sweep-in-wait on plans and applies what the flag-off run does", "[node][respec][pipeline]") {
+    auto tune = [](bool on) {
+        return [on](BlockPipeline::Config& pc) {
+            pc.spec_race = true;
+            pc.sweep_in_wait = on;
+            pc.sweep_meter = on;  // --sweep-meter: the wait's own count, to see the preparing ran
+        };
+    };
+    TxRig off{"sww_off", kAmple, /*with_pool=*/false, /*node_cache=*/true, /*serial_meter=*/false, 0, /*respec=*/true, 2, 0,
+              BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, /*log_detail=*/true,
+              tune(false)};
+    TxRig on{"sww_on", kAmple, /*with_pool=*/false, /*node_cache=*/true, /*serial_meter=*/false, 0, /*respec=*/true, 2, 0,
+             BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, /*log_detail=*/true,
+             tune(true)};
+
+    std::vector<Signer> signers;
+    for (uint64_t i = 1; i <= 5; ++i) signers.emplace_back(i);
+    std::vector<evmc::address> recipients;
+    for (uint64_t i = 0; i < 12; ++i) recipients.push_back(addr(500 + i));
+    std::vector<uint64_t> nonces(signers.size(), 0);
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < signers.size(); ++i) fund.push_back({i, 1000 + i, signers[i].address, 1'000'000'000});
+
+    uint64_t number = 1;
+    auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs) {
+        const auto parent = off.header(number);
+        REQUIRE(parent == on.header(number));
+        const auto probe = off.pipe->execute(make_tx_block(parent, w, txs, evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        auto a = off.pipe->execute(make_tx_block(parent, w, txs, probe.state_root));
+        auto b = on.pipe->execute(make_tx_block(parent, w, txs, probe.state_root));
+        ++number;
+        INFO("block " << number << ": off respec " << a.us.respec.mode << " on " << b.us.respec.mode << ", predicted "
+                     << a.us.respec.predicted << " vs " << b.us.respec.predicted << ", queued " << a.us.respec.queued
+                     << " vs " << b.us.respec.queued << ", prepared in the wait " << b.us.respec.sw_wait_txs);
+        REQUIRE(a.status == BlockPipeline::Outcome::Status::kValid);
+        REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
+        CHECK(a.state_root == b.state_root);
+        CHECK(a.us.respec.mode == b.us.respec.mode);
+        CHECK(a.us.respec.predicted == b.us.respec.predicted);  // the plan is the flag-off one
+        CHECK(a.us.respec.queued == b.us.respec.queued);
+        CHECK(off.witness(number) == on.witness(number));
+        CHECK_FALSE(off.witness(number).empty());
+        REQUIRE(b.sweep_in_wait_arm.has_value());
+        CHECK(b.sweep_in_wait_arm == true);
+        CHECK_FALSE(a.sweep_in_wait_arm.has_value());  // the flag-off line has no arm
+        CHECK(b.us.respec.sw_wait_txs > 0);           // the wait prepared the captures that had published
+        return b;
+    };
+    std::mt19937_64 rng{17};
+    auto chained = [&](size_t n) {
+        std::vector<silkworm::Transaction> txs;
+        for (size_t i = 0; i < n; ++i) {
+            const size_t s = rng() % signers.size();
+            const evmc::address to = rng() % 4 != 0
+                                         ? signers[(s + 1 + rng() % (signers.size() - 1)) % signers.size()].address
+                                         : recipients[rng() % recipients.size()];
+            txs.push_back(transfer(signers[s], nonces[s]++, to, 1 + rng() % 1000));
+        }
+        return txs;
+    };
+
+    run(fund, {});
+    for (int blk = 0; blk < 6; ++blk) run({}, chained(8 + rng() % 12));
+}
+
 TEST_CASE("BlockPipeline with the re-speculation: threads that are slow, or never run, change nothing", "[node][respec][pipeline]") {
     // The second captures are an offer: a thread that has not begun a transaction when the serial pass reaches it loses it (the
     // pass executes it, and tells whoever waits for it what it did), one that is still at it after a millisecond is left behind.

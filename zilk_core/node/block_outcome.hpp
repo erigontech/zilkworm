@@ -187,6 +187,9 @@ struct Outcome {
             //! read checks (predict_body), the map's inserts (add_versions in predict_add), the queue's dependency
             //! scan, and queueing (jobs_, deps_): all inside map_us minus begin_us, and their sum at most that.
             uint32_t sw{0}, sw_pred_us{0}, sw_add_us{0}, sw_deps_us{0}, sw_jobs_us{0};
+            //! --sweep-in-wait, beside them: the first captures whose writes were prepared in the barrier's wait, and
+            //! the preparing's wall there (its own span, not inside respec_map_us; the sweep's steps then apply them).
+            uint32_t sw_wait_txs{0}, sw_wait_us{0};
             //! The third round (--respec-rounds 3), beside the second's figures: the serial
             //! pass checks a third capture only where the second one failed its check.
             //! Glossary: docs/host-exec/valid-line.md.
@@ -544,6 +547,7 @@ struct Outcome {
     std::optional<bool> chain_warm_arm;
     //! The block's --nocap-ahead arm when the flag is on or random and the block has a reuse table; unset otherwise.
     std::optional<bool> nocap_ahead_arm;
+    std::optional<bool> sweep_in_wait_arm;  //!< --sweep-in-wait off|on|random: 1 = the block's captures were prepared in the wait
     //! The block's --pool-senders arm when the flag is on or random and a front pass ran; unset otherwise.
     std::optional<bool> pool_senders_arm;
     //! The block's --respec-plan-begin-early arm when the flag is on or random; unset otherwise. 1: the plan's
