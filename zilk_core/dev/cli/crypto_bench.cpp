@@ -28,9 +28,6 @@
 #include <zilk_core/core/execution/precompile.hpp>
 #include <evmone/test/state/precompiles.hpp>
 #include <evmone/test/state/precompiles_internal.hpp>
-#ifdef EVMONE_PRECOMPILES_GMP
-#include <evmone/test/state/precompiles_gmp.hpp>
-#endif
 #ifdef ZILK_BLAKE2F_FAST
 #include <zilk_core/core/crypto/blake2f_simd.hpp>
 #endif
@@ -314,12 +311,8 @@ void bench_modexp_precompile(size_t base_len, size_t exp_len, size_t mod_len) {
         return ns_per(t0, Clock::now(), it) / 1000.0;
     };
     const double ev = time(evmone::state::expmod_execute_evmone, oa);
-#ifdef EVMONE_PRECOMPILES_GMP
-    const double cur = time(evmone::state::expmod_execute_gmp, ob);
-#else
     const double cur = time(evmone::state::expmod_execute, ob);
-#endif
-    std::printf("modexp %4zu/%4zu/%4zu evmone %9.2f us  gmp %9.2f us  x%.2f%s\n", base_len, exp_len, mod_len, ev,
+    std::printf("modexp %4zu/%4zu/%4zu evmone %9.2f us  node %9.2f us  x%.2f%s\n", base_len, exp_len, mod_len, ev,
                 cur, ev / cur, oa == ob ? "" : "  OUTPUT MISMATCH");
 }
 
@@ -406,10 +399,7 @@ std::vector<ExpmodBackend> expmod_backends() {
     if (best >= x86k::Kernel::adx) b.push_back({"adxs", expmod_kernel<x86k::Kernel::adx, SIZE_MAX>});  // schoolbook
     if (best >= x86k::Kernel::adx) b.push_back({"adx", expmod_kernel<x86k::Kernel::adx>});
     if (best >= x86k::Kernel::ifma) b.push_back({"ifma", expmod_kernel<x86k::Kernel::ifma>});
-#ifdef EVMONE_PRECOMPILES_GMP
-    b.push_back({"gmp", evmone::state::expmod_execute_gmp});
-#endif
-    b.push_back({"node", evmone::state::expmod_execute});  // As built: default policy, GMP routing if on.
+    b.push_back({"node", evmone::state::expmod_execute});  // As built: default policy.
     return b;
 }
 
@@ -615,7 +605,7 @@ int main(int argc, char* argv[]) {
     bench_blake2f_kernel("sse41", silkworm::blake2f_simd::compress_sse41);
     if (silkworm::blake2f_simd::cpu_has_avx2()) bench_blake2f_kernel("avx2", silkworm::blake2f_simd::compress_avx2);
 #endif
-    // MODEXP precompile: evmone's code vs GMP's (host builds with ZILK_MODEXP_GMP).
+    // MODEXP precompile: evmone's portable code vs the node's (x86 kernels).
     for (size_t m : {32u, 64u, 96u, 128u, 192u, 256u, 512u}) {
         bench_modexp_precompile(m, 3, m);   // RSA-style e=65537
         bench_modexp_precompile(m, 32, m);  // 256-bit exponent

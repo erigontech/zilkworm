@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Differential test: evmone's MODEXP on each x86 kernel the CPU has (portable intx, MULX/ADX,
-// AVX-512 IFMA; each forced for every modulus size and core type), the node's routing, and GMP when
-// built, must give the same status, output size and bytes. Reference: the portable kernel.
+// AVX-512 IFMA; each forced for every modulus size) and the node's routing must give the same
+// status, output size and bytes. Reference: the portable kernel.
 
 #include <atomic>
 #include <cstdint>
@@ -24,9 +24,6 @@
 #include <evmone_precompiles/modexp_x86.hpp>
 #include <zilk_core/core/crypto/modexp_fuzz.hpp>
 #include <zilk_core/core/crypto/modexp_native.hpp>
-#ifdef EVMONE_PRECOMPILES_GMP
-#include <evmone/test/state/precompiles_gmp.hpp>
-#endif
 
 namespace {
 
@@ -62,9 +59,6 @@ bool same(const Bytes& in, size_t mod_len) {
                 std::cout << "modexp x86 mismatch: kernel " << x86::name(o.cap) << " large_min "
                           << o.policy.large_min_words << " mod_len " << mod_len << "\n";
         }
-#ifdef EVMONE_PRECOMPILES_GMP
-    ok = ok && exec(nullptr, expmod_execute_gmp, in, mod_len) == ref;
-#endif
     return ok;
 }
 

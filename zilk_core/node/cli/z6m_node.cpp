@@ -62,9 +62,6 @@ extern char** environ;
 #ifdef ZILK_SECP256K1_LIBSECP
 #include <zilk_core/core/crypto/ecdsa_backends.hpp>
 #endif
-#ifdef ZILK_MODEXP_GMP
-#include <zilk_core/core/crypto/modexp_gmp.hpp>
-#endif
 #ifdef ZILK_MODEXP_X86
 #include <evmone_precompiles/modexp_x86.hpp>
 #include <zilk_core/core/crypto/modexp_native.hpp>
@@ -2803,13 +2800,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         std::fprintf(stderr, "z6m_node: MODEXP x86 kernel %s (cpu best %s)\n", k,
                      x86::name(x86::detected()));
     }
-#endif
-#ifdef ZILK_MODEXP_GMP
-    if (!silkworm::modexp_gmp::init()) {
-        std::fprintf(stderr, "z6m_node: the MODEXP backend (GMP) failed to initialize; refusing to start\n");
-        return 1;
-    }
-    std::fprintf(stderr, "z6m_node: MODEXP on GMP %s (fat)\n", silkworm::modexp_gmp::version());
 #endif
 #ifdef ZILK_BLAKE2F_FAST
     if (!silkworm::blake2f_simd::init()) {
