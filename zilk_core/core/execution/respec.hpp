@@ -193,6 +193,12 @@ inline uint64_t meter_since(std::chrono::steady_clock::time_point mark) noexcept
         std::chrono::steady_clock::now() - mark).count());
 }
 
+//! --sweep-meter: ns between two marks taken with meter_mark(true).
+inline uint64_t meter_between(std::chrono::steady_clock::time_point from,
+                                std::chrono::steady_clock::time_point to) noexcept {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count());
+}
+
 }  // namespace respec_detail
 
 //! What the state is expected to hold, transaction by transaction: the versions of every account and slot that the first
@@ -284,8 +290,9 @@ class VersionMap {
             add_versions(tx, cap, p.conflict, nullptr);
         }
         if (spans != nullptr) {
-            spans->pred_ns += respec_detail::meter_since(t_pred);
-            spans->add_ns += respec_detail::meter_since(t_add);
+            const auto t_end = std::chrono::steady_clock::now();
+            spans->pred_ns += respec_detail::meter_between(t_pred, t_add);
+            spans->add_ns += respec_detail::meter_between(t_add, t_end);
         }
         return p;
     }
