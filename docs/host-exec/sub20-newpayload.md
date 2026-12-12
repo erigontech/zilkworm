@@ -166,7 +166,7 @@ Survey of the other primitives (single thread, laptop):
 
 | | MODEXP `ZILK_MODEXP_X86` | BLAKE2F `ZILK_BLAKE2F_FAST` |
 |---|---|---|
-| code | evmone `modexp_x86.{hpp,cpp}`: MULX/ADX Montgomery (fixed n <= 8, schoolbook, Karatsuba + mul-based REDC from 40 words), AVX-512 IFMA radix 2^52; one CPUID choice per process, intx fallback | sneves/blake2-avx2 (AVX2), BLAKE2/BLAKE2 `sse/` (SSE4.1); any round count; cpuid picks AVX2 > SSE4.1 > evmone |
+| code | evmone `modexp_x86.{hpp,cpp}`: MULX/ADX Montgomery (fixed n <= 8, schoolbook, Karatsuba + mul-based REDC from 40 words), AVX-512 IFMA radix 2^52 (opt-in: `ZILK_MODEXP_IFMA=1`, until re-fuzzed on AVX-512); one CPUID choice per process, intx fallback | sneves/blake2-avx2 (AVX2), BLAKE2/BLAKE2 `sse/` (SSE4.1); any round count; cpuid picks AVX2 > SSE4.1 > evmone |
 | license | own code, Apache-2.0 (evmone) | CC0-1.0 (BLAKE2 `sse/` also OpenSSL / Apache-2.0) |
 | startup | evmone self-check at first use, every binary: known answers + portable match per kernel (ADX too on IFMA hosts); a failing kernel is capped off (`--modexp-kernel` caps by hand) | EIP-152 vectors 3/4/5/7 or refuse |
 | tests | `[modexp]`, `[modexp-fuzz-long]` (1M vs intx, every length 1..1024 B) | `[blake2f]`, `[blake2f-fuzz-long]` (1M + rounds 2^32−1) |
