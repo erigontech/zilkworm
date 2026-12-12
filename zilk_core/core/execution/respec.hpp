@@ -621,7 +621,8 @@ class VersionMap {
         }
         for (size_t k = 0; k < diff.deleted_accounts.size(); ++k) {
             Prepared::Acct a{&accts_[diff.deleted_accounts[k]], AcctVersion{}, first_deleted[k], Bytes{}};
-            a.v.kind = AcctVersion::kDelete;  // the transaction's number is not set: add_versions' own version for a delete
+            a.v.tx = tx;
+            a.v.kind = AcctVersion::kDelete;
             p.accts.push_back(std::move(a));
             if (record) p.refs.push_back(KeyRef{false, diff.deleted_accounts[k], {}});
         }
