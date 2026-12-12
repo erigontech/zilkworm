@@ -116,8 +116,8 @@ set(ZILK_SECP256K1_ECMULT_WINDOW 15 CACHE STRING "libsecp256k1 G table window w,
 if(ZILK_HOST_EXEC AND ZILK_SECP256K1_LIBSECP)
   add_compile_definitions(ZILK_SECP256K1_LIBSECP)
 endif()
-# Host build only (x86-64 Linux): MODEXP on GMP, BLAKE2F on AVX2/SSE4.1 kernels; others keep evmone's.
-option(ZILK_MODEXP_GMP "Host build: MODEXP on GMP 6.3.0 (LGPL-3.0+ or GPL-2.0+; static, fat)" ON)
+# Host build only (x86-64 Linux): BLAKE2F on AVX2/SSE4.1 kernels; MODEXP on the native x86 kernels (GMP off by default).
+option(ZILK_MODEXP_GMP "Host build: MODEXP on GMP 6.3.0 (LGPL-3.0+ or GPL-2.0+; static, fat)" OFF)
 option(ZILK_BLAKE2F_FAST "Host build: BLAKE2F on AVX2/SSE4.1 kernels (runtime dispatch)" ON)
 option(ZILK_MODEXP_X86 "Host build: MODEXP on evmone's MULX/ADX and AVX-512 IFMA kernels (runtime dispatch)" ON)
 set(ZILK_MODEXP_GMP_ON OFF)
