@@ -604,8 +604,8 @@ class BlockPipeline {
         //! kind/gas/us past the stop, and the fold/root hits on the node-cache fills it made after the stop.
         //! Step 0 of design/replan-1212.md §2.2. Atomics on the path; VALID line "wjm" object. Needs the full line.
         bool warm_join_meter{false};
-        //! --warm-stream: a worker publishes its run's new keys' paths every 32 keys inside the run (<= 4096 a run) and
-        //! at a race cancel; the pass's own runs feed an SPSC ring that a stream thread offers to the read-only queue
+        //! --warm-stream: a worker publishes its run's new keys' paths every 32 keys inside the run (<= 4096 a run), to the
+        //! written class (the journal fills at the tx's end), and at a race cancel; the pass's own runs feed an SPSC ring that a stream thread offers to the read-only queue
         //! (--warm-reads now only). Cache-only. Random: per block. VALID line `ws`.
         bool warm_stream{false}, warm_stream_random{false};
         //! --warm-reads: written keys' paths warm before the reply, read-only keys' paths in a second class. now (default):

@@ -3962,7 +3962,7 @@ uint64_t loop_create_gas() {
 }
 Bytes loop_data(uint32_t n, uint32_t start) {
     Bytes d(64, 0);
-    for (int b = 0; b < 4; ++b) {
+    for (size_t b = 0; b < 4; ++b) {
         d[31 - b] = static_cast<uint8_t>(n >> (8 * b));
         d[63 - b] = static_cast<uint8_t>(start >> (8 * b));
     }
@@ -4003,7 +4003,8 @@ evmc::address deploy_loop(Rigs& rigs, const std::vector<evmc::address>& senders)
 //! The heavy call from senders[0] first, a transfer from each other sender after it; run on every rig, which must agree.
 std::vector<BlockPipeline::Outcome> run_loop_block(Rigs& rigs, const std::vector<evmc::address>& senders,
                                                    std::vector<uint64_t>& nonces, const evmc::address& contract,
-                                                   uint32_t n, uint32_t start) {
+                                                   uint32_t n, uint32_t start,
+                                                   const std::function<void()>& before = {}) {
     std::vector<silkworm::Transaction> txs{loop_tx(senders[0], nonces[0]++, contract, n, start)};
     std::vector<uint64_t> used{loop_gas(n, start)};
     for (size_t s = 1; s < senders.size(); ++s) {
@@ -4014,6 +4015,7 @@ std::vector<BlockPipeline::Outcome> run_loop_block(Rigs& rigs, const std::vector
     const auto probe = rigs.rigs[0]->run(make_block_using(parent, txs, used, evmc::bytes32{}));
     REQUIRE(probe.validation_error == "state root mismatch");
     const auto block = make_block_using(parent, txs, used, probe.state_root);
+    if (before) before();  // after the probe run (rig 0 ran the block once already)
     std::vector<BlockPipeline::Outcome> outs;
     for (size_t k = 0; k < rigs.rigs.size(); ++k) {
         outs.push_back(rigs.rigs[k]->run(block));
@@ -4070,12 +4072,13 @@ TEST_CASE("BlockPipeline: --warm-stream publishes a long run's paths while it ru
         r->probe->read_delay_us.store(100);
     }
     for (int blk = 0; blk < 2; ++blk) {
-        for (auto& s : seen) {
-            std::lock_guard lk{s->mu};
-            s->first_warm.reset();
-            s->last_read.reset();
-        }
-        const auto outs = run_loop_block(rigs, senders, nonces, contract, kSlots, 1000 * blk);
+        const auto outs = run_loop_block(rigs, senders, nonces, contract, kSlots, 1000u * static_cast<uint32_t>(blk), [&] {
+            for (auto& s : seen) {
+                std::lock_guard lk{s->mu};
+                s->first_warm.reset();
+                s->last_read.reset();
+            }
+        });
         INFO("block " << rigs.number);
         CHECK_FALSE(outs[0].ws.has_value());
         REQUIRE(outs[1].ws.has_value());
@@ -4128,7 +4131,7 @@ TEST_CASE("BlockPipeline: --warm-stream under --spec-race-serial: a raced run ca
     uint64_t pub = 0, fl = 0, ring = 0, ser = 0;
     size_t arms_seen[2] = {0, 0};
     for (int blk = 0; blk < 10; ++blk) {
-        const auto outs = run_loop_block(rigs, senders, nonces, contract, 300, 1000 * blk);
+        const auto outs = run_loop_block(rigs, senders, nonces, contract, 300, 1000u * static_cast<uint32_t>(blk));
         INFO("block " << rigs.number);
         CHECK_FALSE(outs[0].ws.has_value());
         REQUIRE(outs[1].ws.has_value());

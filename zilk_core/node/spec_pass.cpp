@@ -450,24 +450,19 @@ void SpecPass::worker(unsigned t) {
                 return warm_queue->publish(fresh_wr) + warm_late->publish(fresh_ro);
             };
             // --warm-stream: a real run's keys as the backend reads them; every kStreamEvery of them go out at once, on
-            // this thread, classed by the journal as publish_new does. publish_new skips them after (pub.slots).
+            // this thread, to the written class: the journal is filled at the tx's end (apply_state_diff), so inside a run
+            // any key may still be written. publish_new skips them after (pub.slots).
             std::vector<StreamRing::Key> pending;
             auto publish_stream = [&]() -> size_t {
                 fresh_wr.clear();
-                fresh_ro.clear();
-                const auto& waddrs = st->changed_addresses_journal();
-                const auto& wslots = st->changed_storage_journal();
                 for (const auto& k : pending) {
                     const auto [it, first] = published.try_emplace(k.a);
                     Published& pub = it->second;
                     if (first) {
                         pub.owner = hash_address(k.a);
-                        (waddrs.contains(k.a) ? fresh_wr : fresh_ro).emplace_back(evmc::bytes32{}, pub.owner);
+                        fresh_wr.emplace_back(evmc::bytes32{}, pub.owner);
                     }
-                    if (!k.slot) continue;
-                    const auto wt = wslots.find(k.a);
-                    (wt != wslots.end() && wt->second.contains(k.s) ? fresh_wr : fresh_ro)
-                        .emplace_back(pub.owner, hash_slot(k.s));
+                    if (k.slot) fresh_wr.emplace_back(pub.owner, hash_slot(k.s));
                 }
                 // The recorder's count, not ours: the key in hand is not noted yet (publish_new sends it again, deduped).
                 const auto& accs = rec->accounts();
@@ -475,13 +470,12 @@ void SpecPass::worker(unsigned t) {
                     if (const auto a = accs.find(k.a); a != accs.end()) published[k.a].slots = a->second.slots.size();
                 }
                 pending.clear();
-                if (fresh_wr.empty() && fresh_ro.empty()) return 0;
+                if (fresh_wr.empty()) return 0;
                 {
                     std::lock_guard lk{jobs_mu};
                     spec_jobs.insert(spec_jobs.end(), fresh_wr.begin(), fresh_wr.end());
-                    spec_jobs.insert(spec_jobs.end(), fresh_ro.begin(), fresh_ro.end());
                 }
-                return warm_queue->publish(fresh_wr) + warm_late->publish(fresh_ro);
+                return warm_queue->publish(fresh_wr);
             };
             struct Stream final : KeyTap {
                 std::vector<StreamRing::Key>& pending;
