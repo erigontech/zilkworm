@@ -587,7 +587,7 @@ class VersionMap {
         p.refs.reserve(cap.accounts.size());
         for (size_t k = 0; k < diff.modified_accounts.size(); ++k) {
             const auto& m = diff.modified_accounts[k];
-            Acct a{&accts_[m.addr], AcctVersion{}, first[k], Bytes{}};
+            Prepared::Acct a{&accts_[m.addr], AcctVersion{}, first[k], Bytes{}};
             a.v.tx = tx;
             a.v.nonce = m.nonce;
             a.v.balance = m.balance;
@@ -606,12 +606,12 @@ class VersionMap {
             p.accts.push_back(std::move(a));
             if (record) p.refs.push_back(KeyRef{false, m.addr, {}});
             for (const auto& [key, value] : m.modified_storage) {
-                p.slots.push_back(Slot{&slots_[respec_detail::SlotKey{m.addr, key}], SlotVersion{tx, value}});
+                p.slots.push_back(Prepared::Slot{&slots_[respec_detail::SlotKey{m.addr, key}], SlotVersion{tx, value}});
                 if (record) p.refs.push_back(KeyRef{true, m.addr, key});
             }
         }
         for (size_t k = 0; k < diff.deleted_accounts.size(); ++k) {
-            Acct a{&accts_[diff.deleted_accounts[k]], AcctVersion{}, first_deleted[k], Bytes{}};
+            Prepared::Acct a{&accts_[diff.deleted_accounts[k]], AcctVersion{}, first_deleted[k], Bytes{}};
             a.v.kind = AcctVersion::kDelete;  // the transaction's number is not set: add_versions' own version for a delete
             p.accts.push_back(std::move(a));
             if (record) p.refs.push_back(KeyRef{false, diff.deleted_accounts[k], {}});
@@ -624,7 +624,7 @@ class VersionMap {
     void apply_prepared(uint32_t tx, Prepared& p, bool in_c) {
         if (in_c) in_c_[tx] = 1;
         const bool record = dynamic_;
-        for (Acct& a : p.accts) {
+        for (Prepared::Acct& a : p.accts) {
             if (a.h->v.empty() && !a.h->base_known) set_base(*a.h, a.seen);
             if (a.v.code_set) {
                 a.v.wipes = !a.v.delegated && !a.h->delegation_target;
@@ -632,7 +632,7 @@ class VersionMap {
             }
             push(*a.h, a.v, in_c, nullptr);
         }
-        for (Slot& s : p.slots) insert_tx(s.h->v, s.v);
+        for (Prepared::Slot& s : p.slots) insert_tx(s.h->v, s.v);
         if (record) refs_[tx] = std::move(p.refs);
     }
 

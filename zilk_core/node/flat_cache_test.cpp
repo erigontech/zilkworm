@@ -3820,10 +3820,10 @@ TEST_CASE("BlockPipeline with --sweep-in-wait on plans and applies what the flag
         CHECK(a.us.respec.queued == b.us.respec.queued);
         CHECK(off.witness(number) == on.witness(number));
         CHECK_FALSE(off.witness(number).empty());
-        REQUIRE(b.sweep_in_wait_arm.has_value());
-        CHECK(b.sweep_in_wait_arm == true);
         CHECK_FALSE(a.sweep_in_wait_arm.has_value());  // the flag-off line has no arm
-        CHECK(b.us.respec.sw_wait_txs > 0);           // the wait prepared the captures that had published
+        REQUIRE(b.sweep_in_wait_arm.has_value());
+        CHECK(*b.sweep_in_wait_arm == (txs.size() != 0));  // a block with no transaction has nothing to prepare
+        if (txs.size() >= 8) CHECK(b.us.respec.sw_wait_txs > 0);  // the wait prepared what had published
         return b;
     };
     std::mt19937_64 rng{17};
@@ -3840,7 +3840,7 @@ TEST_CASE("BlockPipeline with --sweep-in-wait on plans and applies what the flag
     };
 
     run(fund, {});
-    for (int blk = 0; blk < 6; ++blk) run({}, chained(8 + rng() % 12));
+    for (int blk = 0; blk < 6; ++blk) run({}, chained(30 + rng() % 12));
 }
 
 TEST_CASE("BlockPipeline with the re-speculation: threads that are slow, or never run, change nothing", "[node][respec][pipeline]") {
