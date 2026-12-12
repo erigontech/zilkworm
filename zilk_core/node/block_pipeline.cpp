@@ -490,10 +490,16 @@ void fit_reader_budget(const HostDb& db, BlockPipeline::Config& cfg) {
     const unsigned asked_respec = respec_enabled(cfg) ? cfg.respec_threads : 0u;
     // The early-fold threads are kept for life.
     const unsigned early = cfg.early_storage_fold ? cfg.early_fold_threads : 0u;
-    // --nocap-ahead: its threads hold a reader only inside a walk; what does not fit is not started.
-    if (cfg.nocap_ahead || cfg.nocap_ahead_random) {
+    // --nocap-ahead: a thread that has walked keeps its reader slot for life (the txn ends, the slot stays its own).
+    // Its threads take what the others leave; with none left the flag does nothing, and says so once.
+    if ((cfg.nocap_ahead || cfg.nocap_ahead_random) && cfg.nocap_ahead_threads > 0) {
         const unsigned used = pool + cfg.pool_prewarm_threads + asked_respec + early;
-        cfg.nocap_ahead_threads = std::min(cfg.nocap_ahead_threads, room > used ? room - used : 0u);
+        const unsigned asked = cfg.nocap_ahead_threads;
+        cfg.nocap_ahead_threads = std::min(asked, room > used ? room - used : 0u);
+        if (cfg.nocap_ahead_threads == 0) {
+            sys_println("{\"nocap_ahead\":{\"threads\":0,\"asked\":" + std::to_string(asked) + ",\"slots\":" +
+                        std::to_string(slots) + ",\"why\":\"reader budget\"}}");
+        }
     }
     if (pool + cfg.pool_prewarm_threads + asked_respec + early <= room) return;
     const unsigned asked_pool = pool, asked_rounds = cfg.pool_prewarm_threads;
@@ -693,7 +699,7 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         respec_pool_ = std::make_unique<ThreadPool>(t, prewake_.get());
     }
     if ((cfg_.nocap_ahead || cfg_.nocap_ahead_random) && cfg_.nocap_ahead_threads > 0) {
-        nocap_ahead_ = std::make_unique<NocapAhead>(cfg_.nocap_ahead_threads);
+        nocap_ahead_ = std::make_unique<NocapAhead>(cfg_.nocap_ahead_threads, cfg_.engine_cpu);
     }
     // Made here: threads made by the engine thread inherit its one-CPU pin.
     if (cfg_.early_storage_fold && cfg_.early_fold_threads > 0) early_pool_ = std::make_unique<EarlyFoldPool>(cfg_.early_fold_threads, prewake_.get());
@@ -2247,6 +2253,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // the captures that publish after it as they come).
         silkworm::RespecRun* respec = sp.respec_plan();
         sp.arm_nocap();
+        if (nocap_ahead_fault_for_test.load(std::memory_order_relaxed) && nocap_ahead_fault_for_test.exchange(false)) {
+            if (cfg_.test_hooks != nullptr && cfg_.test_hooks->nocap_ahead_hold_us != 0) {
+                std::this_thread::sleep_for(std::chrono::microseconds{cfg_.test_hooks->nocap_ahead_hold_us});
+            }
+            throw std::bad_alloc{};
+        }
         // Declared after `held`: gone before the state it watches.
         std::optional<EarlyFolds> early;
         const bool early_rwo = plan.root_writes_only && !recorder_.over_budget();
@@ -2894,6 +2906,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             u.nocap_ahead_drop = sp.nocap_stats.dropped;
             u.nocap_ahead_reads = sp.nocap_stats.reads;
             u.nocap_ahead_us = saturate(sp.nocap_stats.ns / 1000);
+            u.nocap_ahead_cpu_us = saturate(sp.nocap_stats.cpu_ns / 1000);
+            u.nocap_ahead_stop_us = saturate(sp.nocap_stats.stop_ns / 1000);
             u.spec_max_tx_gas = saturate(max_tx_gas);
             u.spec_straggler_ms = ms(straggler);
             u.spec_last_index = saturate(sp.spec_last_index.load(std::memory_order_relaxed));

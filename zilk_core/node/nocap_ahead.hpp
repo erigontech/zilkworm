@@ -15,8 +15,9 @@
 // too, so the capture may come in time), and at the pass's arrival for any other it runs itself. A walk ends when
 // the pass has run its transaction or a worker has published it.
 //
-// Threads: arm/start/done/disarm on the engine thread; the workers take jobs under `mu_`. disarm() returns with
-// every worker idle, so nothing of the block is read after it.
+// Threads: arm/start/done/disarm on the engine thread; the workers (nice 19, off the engine's CPU) take jobs under
+// `mu_`. disarm() returns with every worker idle, so nothing of the block is read after it. A frame is aborted at
+// evmone's abort points only (storage, call, keccak, log): disarm() waits out a pure-compute one (stop_ns).
 
 #pragma once
 
@@ -71,14 +72,19 @@ class NocapAhead {
         uint32_t dropped{0};  //!< calls and transactions over a cap, or lost to a failed set-up
         uint32_t reads{0};    //!< reads of the jobs that reached the database
         uint64_t ns{0};       //!< the jobs' wall time, summed over the threads
+        uint64_t cpu_ns{0};   //!< the workers' CPU time inside walks (set-up included)
+        uint64_t stop_ns{0};  //!< what disarm() waited for the workers
     };
 
-    explicit NocapAhead(unsigned threads);
+    //! `engine_cpu`: the CPU the engine thread is pinned to (-1: none); the workers stay off it, at nice 19.
+    explicit NocapAhead(unsigned threads, int engine_cpu = -1);
     ~NocapAhead();
     NocapAhead(const NocapAhead&) = delete;
     NocapAhead& operator=(const NocapAhead&) = delete;
 
     unsigned threads() const noexcept { return static_cast<unsigned>(threads_.size()); }
+    //! Frames run since construction (tests: a walk ran on a block that reports no figures).
+    uint64_t jobs_total() const noexcept { return jobs_total_.load(std::memory_order_relaxed); }
 
     //! Before the serial pass.
     void arm(Ctx ctx) noexcept;
@@ -120,7 +126,8 @@ class NocapAhead {
     std::array<Run, kMaxRuns> runs_;
     unsigned n_runs_{0};     // engine thread
     std::atomic<uint32_t> txs_{0}, early_{0}, jobs_{0}, dropped_{0}, reads_{0};
-    std::atomic<uint64_t> ns_{0};
+    std::atomic<uint64_t> ns_{0}, cpu_ns_{0}, jobs_total_{0};
+    int engine_cpu_{-1};
     std::vector<std::thread> threads_;
 };
 

@@ -1028,6 +1028,11 @@ class BlockPipeline {
     std::atomic<bool> witness_code_fault_for_test{false};
     //! Test only: the next commit or overlay append fails (kDbIo): commit_or_append, or the batch arm's append. Consumed once.
     std::atomic<bool> commit_fault_for_test{false};
+    //! Test only: the next execute() throws right after it has armed --nocap-ahead (after TestHooks::nocap_ahead_hold_us):
+    //! the pass's destructor stops the walks. Consumed once.
+    std::atomic<bool> nocap_ahead_fault_for_test{false};
+    //! Test only: frames the --nocap-ahead workers have run since construction (0: flag off).
+    uint64_t nocap_ahead_jobs_for_test() const noexcept { return nocap_ahead_ ? nocap_ahead_->jobs_total() : 0; }
 
   private:
     HostDb& db_;

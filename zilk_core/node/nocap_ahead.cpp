@@ -5,9 +5,16 @@
 
 #include <algorithm>
 #include <chrono>
+#include <ctime>
 #include <cstring>
 #include <span>
 #include <utility>
+
+#ifdef __linux__
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #include <evmone/call_ahead.hpp>
 #include <intx/intx.hpp>
@@ -16,6 +23,7 @@
 #include <zilk_core/core/protocol/rule_set.hpp>
 #include <zilk_core/core/state_zz/direct_state.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
+#include <zilk_core/node/pipeline_util.hpp>  // leave_engine_cpu
 #include <zilk_core/node/thread_pool.hpp>  // cpus::restore_startup
 #include <zilk_core/node/witness_recorder.hpp>
 
@@ -28,7 +36,19 @@ struct NocapAhead::Hook final : evmone::CallAhead {
     Run* run{nullptr};
 };
 
-NocapAhead::NocapAhead(unsigned threads) {
+namespace {
+    uint64_t thread_cpu_ns() noexcept {
+#ifdef __linux__
+        timespec ts{};
+        if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) {
+            return static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ull + static_cast<uint64_t>(ts.tv_nsec);
+        }
+#endif
+        return 0;
+    }
+}  // namespace
+
+NocapAhead::NocapAhead(unsigned threads, int engine_cpu) : engine_cpu_{engine_cpu} {
     threads_.reserve(threads);
     try {
         for (unsigned t = 0; t < threads; ++t) threads_.emplace_back([this] { loop(); });
@@ -122,6 +142,7 @@ void NocapAhead::done(size_t i) noexcept {
 }
 
 NocapAhead::Stats NocapAhead::disarm() noexcept {
+    const auto t0 = std::chrono::steady_clock::now();
     {
         std::unique_lock lk{mu_};
         armed_ = false;
@@ -139,6 +160,8 @@ NocapAhead::Stats NocapAhead::disarm() noexcept {
     s.dropped = dropped_.exchange(0, std::memory_order_relaxed);
     s.reads = reads_.exchange(0, std::memory_order_relaxed);
     s.ns = ns_.exchange(0, std::memory_order_relaxed);
+    s.cpu_ns = cpu_ns_.exchange(0, std::memory_order_relaxed);
+    s.stop_ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count());
     return s;
 }
 
@@ -190,6 +213,10 @@ bool NocapAhead::spawn(Run& run, const evmc_message& msg) noexcept {
 
 void NocapAhead::loop() noexcept {
     cpus::restore_startup();
+    leave_engine_cpu(engine_cpu_);
+#ifdef __linux__
+    (void)setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 19);  // behind the workers and the pass
+#endif
     std::unique_lock lk{mu_};
     for (;;) {
         work_cv_.wait(lk, [&] { return quit_ || (armed_ && !q_.empty()); });
@@ -205,6 +232,7 @@ void NocapAhead::loop() noexcept {
 void NocapAhead::serve() noexcept {
     using clock = std::chrono::steady_clock;
     bool ready = false;
+    const uint64_t cpu0 = thread_cpu_ns();
     try {
         const Ctx& c = ctx_;
         auto rt = c.overlay ? c.db->begin_read_overlay() : c.db->begin_read();
@@ -237,6 +265,7 @@ void NocapAhead::serve() noexcept {
                     proc.run_message_ahead(c.block->transactions[job.run->tx], job.msg, hook, &job.run->stop);
                     ns_.fetch_add(static_cast<uint64_t>((clock::now() - t0).count()), std::memory_order_relaxed);
                     jobs_.fetch_add(1, std::memory_order_relaxed);
+                    jobs_total_.fetch_add(1, std::memory_order_relaxed);
                 }
                 const auto& rd = be.read_stats();
                 reads_.fetch_add(static_cast<uint32_t>(rd.accounts + rd.slots + rd.codes), std::memory_order_relaxed);
@@ -244,6 +273,7 @@ void NocapAhead::serve() noexcept {
         }
     } catch (...) {
     }
+    cpu_ns_.fetch_add(thread_cpu_ns() - cpu0, std::memory_order_relaxed);
     if (!ready) {  // no set-up, no walk: an unserved queue would spin the workers
         const std::lock_guard lk{mu_};
         dropped_.fetch_add(static_cast<uint32_t>(q_.size()), std::memory_order_relaxed);

@@ -1796,7 +1796,9 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                            ",\"nocap_ahead_jobs\":" + std::to_string(job.out.us.nocap_ahead_jobs) +
                                            ",\"nocap_ahead_drop\":" + std::to_string(job.out.us.nocap_ahead_drop) +
                                            ",\"nocap_ahead_reads\":" + std::to_string(job.out.us.nocap_ahead_reads) +
-                                           ",\"nocap_ahead_us\":" + std::to_string(job.out.us.nocap_ahead_us)
+                                           ",\"nocap_ahead_us\":" + std::to_string(job.out.us.nocap_ahead_us) +
+                                           ",\"nocap_ahead_cpu_us\":" + std::to_string(job.out.us.nocap_ahead_cpu_us) +
+                                           ",\"nocap_ahead_stop_us\":" + std::to_string(job.out.us.nocap_ahead_stop_us)
                                      : std::string{}) +
                                 // --pool-senders: the senders the pool gave the front pass, and the
                                 // 1/64 recomputes that disagreed (a wrong sender never stands).
