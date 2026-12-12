@@ -640,11 +640,14 @@ void WarmRecorder::rec_loop_() noexcept {
                 std::chrono::steady_clock::now() - last >= std::chrono::seconds(cfg_.snapshot_s)) {
                 last = std::chrono::steady_clock::now();
                 const Dump d = dump();
+                // buffered (the default) keeps the line as it was; the arms name their mode, bytes and ordinal.
+                const std::string io = cfg_.snap_io == SnapIo::kBuffered
+                                           ? std::string{}
+                                           : ",\"io\":\"" + std::string{snap_io_name(d.io)} +
+                                                 "\",\"seq\":" + std::to_string(d.seq) + ",\"bytes\":" + std::to_string(d.bytes);
                 sys_println(std::string{"{\"warmrec\":\"snapshot\",\"ok\":"} + (d.ok ? "true" : "false") +
                             ",\"head\":" + std::to_string(d.head) + ",\"keys\":" + std::to_string(d.keys) +
-                            ",\"mib\":" + std::to_string(d.bytes >> 20) + ",\"ms\":" + std::to_string(d.ms) +
-                            ",\"io\":\"" + snap_io_name(d.io) + "\",\"seq\":" + std::to_string(d.seq) +
-                            ",\"bytes\":" + std::to_string(d.bytes) + "}");
+                            ",\"mib\":" + std::to_string(d.bytes >> 20) + ",\"ms\":" + std::to_string(d.ms) + io + "}");
             }
         } catch (...) {
         }
