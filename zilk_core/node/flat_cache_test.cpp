@@ -3821,9 +3821,11 @@ TEST_CASE("BlockPipeline with --sweep-in-wait on plans and applies what the flag
         CHECK(off.witness(number) == on.witness(number));
         CHECK_FALSE(off.witness(number).empty());
         CHECK_FALSE(a.sweep_in_wait_arm.has_value());  // the flag-off line has no arm
-        REQUIRE(b.sweep_in_wait_arm.has_value());
-        CHECK(*b.sweep_in_wait_arm == (txs.size() != 0));  // a block with no transaction has nothing to prepare
-        if (txs.size() >= 8) CHECK(b.us.respec.sw_wait_txs > 0);  // the wait prepared what had published
+        if (!txs.empty()) {  // a launch with nothing to speculate returns before the arm
+            REQUIRE(b.sweep_in_wait_arm.has_value());
+            CHECK(*b.sweep_in_wait_arm == true);
+            CHECK(b.us.respec.sw_wait_txs > 0);  // the wait prepared what had published
+        }
         return b;
     };
     std::mt19937_64 rng{17};
