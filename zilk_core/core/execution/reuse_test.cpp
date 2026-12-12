@@ -4085,9 +4085,16 @@ std::string plans_differ(const Scenario& sc, const Block& block, const Captures&
             VersionMap::AcctState x{}, y{};
             const bool fx = off.map().account_before(a, i, x);
             const bool fy = on.map().account_before(a, i, y);
-            if (fx != fy || (fx && (x.exists != y.exists || x.nonce != y.nonce || x.balance != y.balance ||
-                                     std::memcmp(x.code_hash.bytes, y.code_hash.bytes, 32) != 0))) {
-                out.add("before tx " + std::to_string(i) + ", account " + hex(a));
+            if (fx != fy) {
+                out.add("before tx " + std::to_string(i) + ", account " + hex(a) + (fx ? " off-only" : " on-only"));
+                break;
+            }
+            if (fx && (x.exists != y.exists || x.nonce != y.nonce || x.balance != y.balance ||
+                        std::memcmp(x.code_hash.bytes, y.code_hash.bytes, 32) != 0)) {
+                out.add("before tx " + std::to_string(i) + ", account " + hex(a) + " exists " +
+                         std::to_string(x.exists) + "/" + std::to_string(y.exists) + " nonce " + std::to_string(x.nonce) +
+                         "/" + std::to_string(y.nonce) + " balance " + intx::to_string(x.balance) + "/" +
+                         intx::to_string(y.balance) + " code " + hex(x.code_hash) + "/" + hex(y.code_hash));
                 break;
             }
         }
@@ -4096,7 +4103,11 @@ std::string plans_differ(const Scenario& sc, const Block& block, const Captures&
             bytes32 x{}, y{};
             const bool fx = off.map().slot_before(a, k, i, x);
             const bool fy = on.map().slot_before(a, k, i, y);
-            if (fx != fy || x != y) out.add("before tx " + std::to_string(i) + ", slot " + hex(a) + ":" + hex(k));
+            if (fx != fy) {
+                out.add("before tx " + std::to_string(i) + ", slot " + hex(a) + ":" + hex(k) + (fx ? " off-only" : " on-only"));
+            } else if (x != y) {
+                out.add("before tx " + std::to_string(i) + ", slot " + hex(a) + ":" + hex(k) + " " + hex(x) + " vs " + hex(y));
+            }
         }
     }
     off.finish();
