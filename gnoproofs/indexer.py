@@ -1014,7 +1014,8 @@ class Indexer:
         if not isinstance(addr, str) or not ch:
             return
         cur = self.state.get("onchain") or {}
-        if cur.get("address") == addr.lower() and time.time() - cur.get("checked_at", 0) < self.cfg.get("onchain_poll_s", 600):
+        poll = self.cfg.get("onchain_poll_s", 600)
+        if cur.get("address") == addr.lower() and not cur.get("pending") and time.time() - cur.get("checked_at", 0) < poll:
             return
         call = lambda data: rpc(ch["rpc"], "eth_call", [{"to": addr, "data": data}, "latest"])
         word = lambda h, i: h[2 + 64 * i:2 + 64 * (i + 1)]
@@ -1025,7 +1026,13 @@ class Indexer:
             legs.append({"verifier": "0x" + word(h, 0)[24:], "programVK": "0x" + word(h, 1), "rootC": "0x" + word(h, 2),
                          "recurserVK": "0x" + word(h, 3)})
         exp = self.cfg.get("settlement_keys") or {}
-        code = lambda a: "0x" + keccak256(bytes.fromhex(rpc(ch["rpc"], "eth_getCode", [a, "latest"])[2:])).hex()  # noqa: E731
+        empty = []
+
+        def code(a):
+            c = rpc(ch["rpc"], "eth_getCode", [a, "latest"]) or "0x"
+            if c == "0x":
+                empty.append(a)
+            return "0x" + keccak256(bytes.fromhex(c[2:])).hex()
         names = exp.get("legs") or []
         for i, leg in enumerate(legs):
             leg["verifier_code"] = code(leg["verifier"])
@@ -1049,6 +1056,12 @@ class Indexer:
         if exp.get("poster") and exp["poster"].lower() != got["poster"].lower():
             diffs.append("poster")
         got["match"], got["diffs"] = (not diffs) if exp else None, diffs
+        # a lagging RPC node may not have a fresh deployment's code yet
+        since = self.state.setdefault("onchain_empty_since", {})
+        if not empty:
+            since.pop(addr.lower(), None)
+        elif got["checked_at"] - since.setdefault(addr.lower(), got["checked_at"]) < poll:
+            got.update(match=None, diffs=[], pending=True)
         with self.lock:
             self.state["onchain"] = got
 

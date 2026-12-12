@@ -302,6 +302,35 @@ class Contracts(unittest.TestCase):
             self.assertEqual((on["legs"][0]["inner"], on["legs"][0]["inner_code"], on["match"], on["diffs"]),
                              ("0x" + "%040x" % 0xef, h(b"\x02"), False, ["zisk inner_code"]))
 
+    def test_fresh_multi_without_code_yet_is_pending_not_a_mismatch(self):
+        from unittest import mock
+        ix, word = Fake(), lambda v: "%064x" % v
+        ix.lock = __import__("threading").Lock()
+        h = lambda b: "0x" + indexer.keccak256(b).hex()  # noqa: E731
+        ix.state["deployment"] = {"rangeVerifier": "0xC", "chainId": 11155111}
+        ix.cfg = {"settlement_chains": [{"chain_id": 11155111, "rpc": "x"}], "onchain_poll_s": 600,
+                  "settlement_keys": {"legs": ["zisk"], "zisk": {"verifier_code": h(b"\x01")}, "multi_code": h(b"\x60\x80")}}
+        answers = {"0x39462f5f": "0x" + word(1), "0x42cde4e8": "0x" + word(2), "0x80959721": "0x" + word(0xab),
+                   "0x9a8a0592": "0x" + word(100), "0x2677d2f7" + word(0): "0x" + word(0xfe) + "1" * 64 + "2" * 64 + "0" * 64}
+        codes = {"0xC": "0x", "0x" + "%040x" % 0xfe: "0x01"}
+        fake = lambda url, m, p, timeout=10: codes[p[0]] if m == "eth_getCode" else answers[p[0]["data"]]  # noqa: E731
+        t = [NOW]
+        with mock.patch.object(indexer, "rpc", fake), mock.patch.object(indexer.time, "time", lambda: t[0]):
+            ix.read_onchain(None)
+            on = ix.state["onchain"]
+            self.assertEqual((on["match"], on["diffs"], on.get("pending")), (None, [], True))
+            codes["0xC"], t[0] = "0x6080", NOW + 5
+            ix.read_onchain(None)
+            on = ix.state["onchain"]
+            self.assertEqual((on["match"], on["multi_code"], on.get("pending")), (True, h(b"\x60\x80"), None))
+            codes["0xC"], t[0] = "0x6081", NOW + 700
+            ix.read_onchain(None)
+            self.assertEqual((ix.state["onchain"]["match"], ix.state["onchain"]["diffs"]), (False, ["multi_code"]))
+            codes["0xC"] = "0x"
+            for t[0] in (NOW + 1400, NOW + 2100):
+                ix.read_onchain(None)
+            self.assertEqual((ix.state["onchain"]["match"], ix.state["onchain"]["diffs"]), (False, ["multi_code"]))
+
     def test_jsonl_files_merge_and_replaced_contracts_count_as_retired(self):
         import json
         with tempfile.TemporaryDirectory() as td:
