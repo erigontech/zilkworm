@@ -257,6 +257,7 @@ class VersionMap {
     //! half a transaction's.
     Prediction predict_add(uint32_t tx, const TxCapture& cap, const Transaction& txn, bool per_field = false) {
         const std::lock_guard lk{mu_};
+        gen_.fetch_add(1, std::memory_order_relaxed);
         Prediction p = predict_body(tx, cap, txn, per_field);
         if (tx >= source_.size() || !said(tx)) {  // a map that is not dynamic tracks no sources
             if (p.conflict) in_c_[tx] = 1;
@@ -269,6 +270,7 @@ class VersionMap {
     //! leaf locks, and nothing here may be taken under another map's.
     void add_lk(uint32_t tx, const TxCapture& cap, bool in_c) {
         const std::lock_guard lk{mu_};
+        gen_.fetch_add(1, std::memory_order_relaxed);
         if (tx < source_.size() && said(tx)) return;  // the serial pass (or the walker) has said what it did: that stays
         if (in_c) in_c_[tx] = 1;
         add_versions(tx, cap, in_c, nullptr);
@@ -359,6 +361,7 @@ class VersionMap {
         std::lock_guard lk{mu_};
         if (!dynamic_ || tx >= refs_.size()) return false;
         if ((!real || unless_real) && source_[tx] == Source::kReal) return false;
+        gen_.fetch_add(1, std::memory_order_relaxed);
         std::vector<AcctHist*> dirty;
         // What was written before is gone...
         for (const KeyRef& r : refs_[tx]) {
@@ -384,6 +387,7 @@ class VersionMap {
     bool supersede_ahead(uint32_t tx, const TxCapture& cap) {
         std::lock_guard lk{mu_};
         if (!dynamic_ || tx >= refs_.size() || source_[tx] == Source::kReal) return false;
+        gen_.fetch_add(1, std::memory_order_relaxed);
         std::vector<AcctHist*> dirty;
         for (const KeyRef& r : refs_[tx]) {
             if (r.is_slot) {
@@ -414,6 +418,7 @@ class VersionMap {
     Prediction predict_insert(uint32_t tx, const TxCapture& cap, const Transaction& txn, bool per_field = false) {
         const std::lock_guard lk{mu_};
         if (!dynamic_ || tx >= source_.size() || source_[tx] != Source::kFirst) return Prediction{};
+        gen_.fetch_add(1, std::memory_order_relaxed);
         const Prediction p = predict_at(tx, cap, txn, per_field);
         if (p.conflict) in_c_[tx] = 1;
         std::vector<AcctHist*> dirty;
@@ -445,6 +450,9 @@ class VersionMap {
         const auto it = codes_.find(hash);
         return it == codes_.end() ? nullptr : &it->second;
     }
+
+    //! Bumped by every change made while the map is read (not the plan's own sweep without the late flag).
+    uint64_t generation() const noexcept { return gen_.load(std::memory_order_relaxed); }
 
     //! Whether any versions of tx are in the map (swept, superseded or fed). Dynamic maps only.
     bool added(uint32_t tx) const {
@@ -783,6 +791,7 @@ class VersionMap {
     std::vector<uint8_t> in_c_;  //!< by transaction: predicted to conflict
     bool dynamic_{false};
     mutable std::mutex mu_;
+    std::atomic<uint64_t> gen_{0};  //!< changes made while it is read (a reader's cue to ask again)
     std::vector<std::vector<KeyRef>> refs_;  //!< dynamic: by transaction, the keys it wrote
     std::vector<Source> source_;             //!< dynamic: by transaction, whose versions are in the map
 };
@@ -1570,8 +1579,8 @@ class RespecRun {
     //! --walker-never, its own thread from the plan on: the never-queued txs (ReuseTable::never_queued) in order, any
     //! gas, on `worker` over ahead_map(). One the map now says holds is left; one with a round-two writer still to
     //! publish waits for it. A run aborts when the pass takes its tx (watched slot); a published capture goes in the
-    //! map as kAhead, never over what the pass fed. Each time the pass moves on, a published capture the map now
-    //! says fails is taken back and run again. Rescans while the late sweep may still decide. Ends at `cancel`
+    //! map as kAhead, never over what the pass fed. Each time the map moves, a published capture it now says
+    //! fails is taken back and run again. Rescans while the late sweep may still decide. Ends at `cancel`
     //! (pass_all_ahead first), when nothing is left to the pass, or kNeverGasBudget spent. Only a help: the pass checks
     //! what it takes.
     void walk_never(RespecWorker& worker, const std::atomic<bool>& cancel) noexcept {
@@ -1586,7 +1595,7 @@ class RespecRun {
             return;
         }
         const auto stop = [&] { return cancel.load(std::memory_order_relaxed) || spent_wn_ >= kNeverGasBudget; };
-        size_t cursor_seen = SIZE_MAX;
+        uint64_t gen_seen = UINT64_MAX;
         while (!stop()) {
             const bool last = sweep_done();  // a scan that starts after the sweep's end sees every decision
             bool again = false;              // a tx another walker held: once more
@@ -1601,10 +1610,11 @@ class RespecRun {
                 }
                 if (never_one(worker, tx, false)) mine.push_back(tx);
             }
-            // the pass moved: what it fed may make a published capture stale
+            // the map moved (the pass's feed, a late first capture, a second one): a published capture may be stale
             bool pending = false;
-            if (cur != cursor_seen) {
-                cursor_seen = cur;
+            flush_fed3();  // --fed-defer: the pass's feed is in the map before it is asked
+            if (const uint64_t g = (round3_ ? map3_ : map_).generation(); g != gen_seen) {
+                gen_seen = g;
                 for (const uint32_t tx : mine) {
                     if (stop()) break;
                     if (table_.ahead_passed(tx)) continue;

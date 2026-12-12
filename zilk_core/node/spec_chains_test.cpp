@@ -3790,6 +3790,9 @@ TEST_CASE("BlockPipeline: --walker-never: a walker capture an earlier tx makes w
     rigs.add("wn_r3", on);
     on.respec_rounds = 2;
     rigs.add("wn_r2", on);
+    on.respec_rounds = 3;
+    on.respec_late_sweep = true;  // tx 0's late capture moves the map under the walker's: a redo
+    rigs.add("wn_late", on);
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 6; ++i) senders.push_back(acct(1600 + i));
     const evmc::address contract = silkworm::create_address(senders[0], 0);
@@ -3814,8 +3817,8 @@ TEST_CASE("BlockPipeline: --walker-never: a walker capture an earlier tx makes w
         ++rigs.number;
     }
     std::map<uint8_t, uint64_t> count;
-    uint32_t failed = 0, held = 0, ran = 0;
-    for (uint64_t blk = 0; blk < 30 && (blk < 4 || failed == 0); ++blk) {
+    uint32_t failed = 0, held = 0, ran = 0, redo = 0;
+    for (uint64_t blk = 0; blk < 30 && (blk < 4 || failed == 0 || redo == 0); ++blk) {
         std::vector<silkworm::Transaction> txs;
         std::vector<uint64_t> used;
         const auto inc = [&](size_t s, uint8_t slot, bool heavy) {
@@ -3846,16 +3849,18 @@ TEST_CASE("BlockPipeline: --walker-never: a walker capture an earlier tx makes w
             CHECK(rigs.rigs[k]->state(rigs.universe) == rigs.rigs[0]->state(rigs.universe));
             CHECK_FALSE(outs[k].reuse_fallback);
         }
-        for (size_t k : {size_t{1}, size_t{2}}) {
+        for (size_t k : {size_t{1}, size_t{2}, size_t{3}}) {
             REQUIRE(outs[k].wn.has_value());
             const auto& w = *outs[k].wn;
             CHECK(w.held + w.failed <= w.run);
             failed += w.failed;
             held += w.held;
             ran += w.run;
+            redo += w.redo;
         }
         ++rigs.number;
     }
-    INFO("ran " << ran << ", held " << held << ", failed " << failed);
+    INFO("ran " << ran << ", held " << held << ", failed " << failed << ", redo " << redo);
     CHECK(failed > 0);
+    CHECK(redo > 0);
 }
