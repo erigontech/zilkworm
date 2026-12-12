@@ -1495,6 +1495,7 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                            ",\"spec_left\":" + std::to_string(job.out.spec_left)
                                      : std::string{}) +
                                 (job.out.exec_cap_us ? ",\"cap_us\":" + std::to_string(*job.out.exec_cap_us) : std::string{}) +
+                                (job.out.io_w ? ",\"io_w\":" + std::to_string(*job.out.io_w) : std::string{}) +
                                 (job.out.srace_arm ? ",\"srace\":" + std::to_string(*job.out.srace_arm ? 1 : 0) : std::string{}) +
                                 // --engine-pin-first-byte random: the request's arm (1 = pinned at the first body byte).
                                 (job.pin_fb != 2 ? ",\"pin_fb\":" + std::to_string(job.pin_fb) : std::string{}) +

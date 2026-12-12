@@ -118,6 +118,13 @@ inline std::optional<uint32_t> exec_cap_us_for(const BlockPipeline::Config& c, u
     return c.exec_start_cap_us_choices[exec_start_cap_arm(number, c.exec_start_cap_us_choices.size())];
 }
 
+//! --io-width-choices: the block's cap on the prefetch readers and warm threads that take work (its own salted hash of
+//! the number); 0: no cap, every thread, as without the flag.
+inline unsigned io_width_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
+    if (c.io_width_choices.empty()) return 0;
+    return c.io_width_choices[io_width_arm(number, c.io_width_choices.size())];
+}
+
 //! The block's late-sweep arm: the flag, or under --respec-late-sweep random a draw by the number (independent of the cap's).
 inline bool late_sweep_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
     return c.respec_late_sweep_random ? late_sweep_arm(number) : c.respec_late_sweep;
@@ -302,8 +309,9 @@ struct SpecPass {
     //! The pass: the block's sender chains and what the workers are given (spec_chains.hpp), the launcher
     //! thread that sets the pool on them, and the barrier wait -- released when every worker has run, or at
     //! the cap (the race: --exec-start-cap-ms, --spec-race). The caller judged the block worth speculating
-    //! (`lim`).
-    void launch(const SpecLimits& lim, clock::time_point t_pre);
+    //! (`lim`). `io_width` is the block's --io-width-choices cap (0: none): the warming's queue widths are
+    //! lowered to it.
+    void launch(const SpecLimits& lim, clock::time_point t_pre, unsigned io_width = 0);
 
     //! Stops and joins the re-speculation's threads, as execute() did wherever the block moved on without
     //! them (and as the dtor does on every way out).
@@ -418,6 +426,7 @@ struct SpecPass {
     bool spec_race{false};                       //!< the barrier releases at the cap and the serial pass runs beside the workers
     bool shared_warm{false};                     //!< the shared queue runs, and every worker can warm from it at once
     bool late_class{false};                      //!< --warm-reads late for this block: the read-only paths warm after the reply
+    unsigned warm_width{0};                      //!< the width warm_queue ran with this block (--io-width-choices can lower Config's)
     std::vector<prefetch::WarmSlot> warm_slots;  //!< each worker's own times, read after the join
     std::vector<SpecSlot> spec_slots;            //!< each worker's own figures, read after the join
     unsigned claimers = 0;

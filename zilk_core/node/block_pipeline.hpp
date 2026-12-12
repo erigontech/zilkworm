@@ -105,6 +105,9 @@ class BlockPipeline {
         std::function<void(unsigned, const evmc::address&, const evmc::bytes32&)> spec_read_probe_for_test;
         //! --spec-scout: called on the reading thread for every placeholder a scout run is answered. Must not throw.
         std::function<void()> scout_placeholder_for_test;
+        //! --io-width-choices: called on the engine thread with the number of prefetch readers a block runs (once per
+        //! block whose prefetch had jobs).
+        std::function<void(unsigned)> prefetch_width_probe_for_test;
         //! --spec-scout: every scout-mode code read is a placeholder, even a cached one (accounts stay real).
         bool scout_code_miss_for_test{false};
         //! --pass-ahead: the engine thread holds this long after starting the walker (a long raced tx).
@@ -201,6 +204,11 @@ class BlockPipeline {
         //! could not hold a slot each in the database's reader table (the
         //! pool's threads keep one for life): see fit_reader_budget.
         unsigned prefetch_threads{16};
+        //! --io-width-choices: each block draws one of these as the most prefetch readers and warming threads that take
+        //! work (its own salted hash of its number, uniform, independent of the other arms); the rest idle for the block,
+        //! no thread churn. Caps prefetch_threads and warm_width (and the after-reply drain's kWarmLateWidth). VALID
+        //! line io_w. Empty = off: every thread, as without the flag. Entries >= 1.
+        std::vector<unsigned> io_width_choices;
         //! Speculatively execute the block's transactions on this many threads
         //! against the parent state before the real, serial execution, purely
         //! to pull their read set (flat rows and code) into the page cache and

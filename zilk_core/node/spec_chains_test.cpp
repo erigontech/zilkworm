@@ -956,6 +956,7 @@ struct RigOptions {
     bool witness{true};
     bool ancestor_cache{true};
     unsigned prefetch_threads{4};    //!< Config::prefetch_threads
+    std::vector<unsigned> io_width_choices;  //!< Config::io_width_choices (empty: off)
     bool rwo{false};                 //!< Config::root_writes_only (with witness_defer)
     bool skip_warmed{false};         //!< Config::prefetch_skip_warmed
     bool read_probe{false};  //!< TestHooks::spec_read_probe_for_test is set (to Probe::read)
@@ -1019,6 +1020,7 @@ struct Rig {
         pc.exec_start_cap_ms = o.exec_start_cap_ms;
         pc.exec_start_cap_us = o.exec_start_cap_us;
         pc.exec_start_cap_us_choices = o.exec_start_cap_us_choices;
+        pc.io_width_choices = o.io_width_choices;
         pc.respec = o.respec;
         if (o.respec_threads != 0) pc.respec_threads = o.respec_threads;
         if (o.respec_wait_budget_us != 0) pc.respec_wait_budget_us = o.respec_wait_budget_us;
@@ -2682,6 +2684,26 @@ TEST_CASE("arm draws: the cap's coin is independent of the late sweep's, read me
     CHECK(scanned < kBlocks / 2 * 105 / 100);
 }
 
+TEST_CASE("io_width_for: unset is no cap, choices are drawn evenly and by the number alone", "[node][spec][io]") {
+    BlockPipeline::Config c{};
+    CHECK(io_width_for(c, 7) == 0u);
+    c.io_width_choices = {32, 64};
+    size_t cell[2][2] = {};  // the width x read-memo's coin: the two draws must be independent
+    constexpr size_t kBlocks = 100'000;
+    for (uint64_t n = 24'000'000; n < 24'000'000 + kBlocks; ++n) {
+        const unsigned w = io_width_for(c, n);
+        CHECK((w == 32 || w == 64));
+        CHECK(w == io_width_for(c, n));
+        ++cell[w == 32 ? 0 : 1][read_memo_arm(n) ? 1 : 0];
+    }
+    for (const auto& row : cell) {
+        for (const size_t k : row) {
+            CHECK(k > kBlocks / 4 * 95 / 100);
+            CHECK(k < kBlocks / 4 * 105 / 100);
+        }
+    }
+}
+
 TEST_CASE("parse_knob: on and off as before, random only where allowed", "[node][arms]") {
     CHECK(parse_knob("on", false) == Knob::On);
     CHECK(parse_knob("off", false) == Knob::Off);
@@ -2818,6 +2840,52 @@ TEST_CASE("BlockPipeline: --exec-start-cap-us 0 releases the serial pass at once
         txs2.push_back(make_tx(senders[k], 2, acct(9700 + k)));
     }
     (void)rigs.run_valid({}, txs2);
+}
+
+TEST_CASE("BlockPipeline: --io-width-choices caps the prefetch readers and the warming width per block; off is "
+          "unchanged",
+          "[node][spec][pipeline][io]") {
+    // Four blocks, numbers 2..5: the draws from {2, 4} are 4, 4, 4, 2, so the width flips between blocks.
+    Rigs rigs;
+    RigOptions opts{.workers = 4, .reuse = 2, .prefetch_threads = 4};
+    rigs.add("iow_off", opts);
+    opts.io_width_choices = {2, 4};
+    rigs.add("iow_on", opts);
+    std::vector<unsigned> nt_seen;
+    rigs.rigs[1]->hooks.prefetch_width_probe_for_test = [&nt_seen](unsigned n) { nt_seen.push_back(n); };
+    std::vector<evmc::address> senders;
+    for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(700 + i));  // four transactions: the speculative pass runs
+    rigs.universe = senders;
+    std::vector<BlockPipeline::Outcome> off_outs, on_outs;
+    const auto take = [&](const std::vector<BlockPipeline::Outcome>& outs) {
+        off_outs.push_back(outs[0]);
+        on_outs.push_back(outs[1]);
+    };
+    std::vector<silkworm::Withdrawal> w;
+    for (size_t i = 0; i < senders.size(); ++i) w.push_back({i, 1000 + i, senders[i], 100'000'000'000ull});
+    (void)rigs.run_valid(w, {});  // block 2: the fund, no transactions: nothing warms, so not scored here
+    nt_seen.clear();
+    for (uint64_t k = 0; k < 3; ++k) {
+        std::vector<silkworm::Transaction> txs;
+        for (size_t s = 0; s < senders.size(); ++s) txs.push_back(make_tx(senders[s], k, acct(7600 + 10 * k + s)));
+        take(rigs.run_valid({}, txs));  // blocks 3, 4, 5
+    }
+    BlockPipeline::Config exp{};
+    exp.io_width_choices = {2, 4};
+    CHECK(nt_seen.size() == on_outs.size());
+    size_t drew[2] = {};  // how many blocks drew each width
+    for (size_t i = 0; i < on_outs.size(); ++i) {
+        const unsigned drew_w = io_width_for(exp, 3 + i);
+        CHECK_FALSE(off_outs[i].io_w.has_value());
+        REQUIRE(on_outs[i].io_w.has_value());
+        CHECK(*on_outs[i].io_w == drew_w);
+        CHECK(nt_seen[i] == std::min(4u, drew_w));   // the prefetch ran that many readers
+        CHECK(on_outs[i].us.warm_width == drew_w);   // the warming's queue ran that width
+        CHECK(off_outs[i].us.warm_width == 24);      // Config's default: every block, as before the flag
+        ++drew[drew_w == 2 ? 0 : 1];
+    }
+    CHECK(drew[0] > 0);
+    CHECK(drew[1] > 0);
 }
 
 TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: a worker that throws while the pass waits leaves it nothing "
