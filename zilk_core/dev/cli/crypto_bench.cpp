@@ -480,7 +480,7 @@ int bench_modexp_sizes(unsigned reps) {
     const auto be = expmod_backends();
     std::mt19937_64 rng{4};
     unsigned bad = 0;
-    for (size_t m : {32u, 48u, 64u, 96u, 128u, 192u, 256u, 384u, 512u, 768u, 1024u}) {
+    for (size_t m : {8u, 16u, 24u, 32u, 48u, 64u, 96u, 128u, 192u, 256u, 384u, 512u, 768u, 1024u}) {
         for (size_t e : {size_t{3}, size_t{32}, m}) {
             std::vector<uint8_t> in(96 + m + e + m);
             for (size_t k = 0; k < 3; ++k) {
