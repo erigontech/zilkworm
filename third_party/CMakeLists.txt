@@ -64,6 +64,7 @@ add_library(
   evmone/lib/evmone_precompiles/ripemd160.cpp
   evmone/lib/evmone_precompiles/sha256.cpp
   evmone/lib/evmone_precompiles/modexp.cpp
+  evmone/lib/evmone_precompiles/modexp_x86.cpp
   evmone/lib/evmone_precompiles/mulmod.cpp
   evmone/lib/evmone_precompiles/kzg.cpp
   evmone/lib/evmone_precompiles/kzg_precomputed_lines.cpp

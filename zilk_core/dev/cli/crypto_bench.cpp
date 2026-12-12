@@ -9,6 +9,8 @@
 //   crypto_bench [iters]
 //   crypto_bench --pcalls <file> [reps]   file lines: <precompile addr dec> <input hex> <output hex>
 //   crypto_bench --ecrecover [sigs] [reps]  us/recovery: libsecp256k1, evmmax, ECRECOVER (median of reps)
+//   crypto_bench --modexp-corpus <file> [reps]  file lines: <block> <input hex> <output hex>
+//   crypto_bench --modexp-sizes [reps]      us/call per MODEXP backend by modulus size
 //
 // Prints ns/call for each primitive and a per-block estimate from a mainnet
 // count table (~300 txs, ~30 Mgas).
@@ -17,6 +19,7 @@
 #include <evmone_precompiles/keccak.hpp>
 #include <evmone_precompiles/keccak4.hpp>
 #include <evmone_precompiles/modexp.hpp>
+#include <evmone_precompiles/modexp_x86.hpp>
 #include <evmone_precompiles/ripemd160.hpp>
 #include <evmone_precompiles/sha256.hpp>
 #include <zilk_core/core/common/util.hpp>
@@ -385,12 +388,32 @@ int bench_pcalls(const char* path, unsigned reps) {
 using ExpmodFn = evmone::state::ExecutionResult (*)(const uint8_t*, size_t, uint8_t*, size_t) noexcept;
 struct ExpmodBackend { const char* name; ExpmodFn fn; };
 
+namespace x86k = evmone::crypto::x86;
+
+// evmone's MODEXP with one kernel for every modulus size.
+template <x86k::Kernel K>
+evmone::state::ExecutionResult expmod_kernel(const uint8_t* in, size_t n, uint8_t* out, size_t on) noexcept {
+    x86k::set_kernel(K);
+    x86k::set_policy({1, 1});
+    return evmone::state::expmod_execute_evmone(in, n, out, on);
+}
+
+// The node's MODEXP as built (default kernel policy, GMP routing if built in).
+evmone::state::ExecutionResult expmod_node(const uint8_t* in, size_t n, uint8_t* out, size_t on) noexcept {
+    x86k::set_kernel(x86k::Kernel::ifma);
+    x86k::set_policy({});
+    return evmone::state::expmod_execute(in, n, out, on);
+}
+
 std::vector<ExpmodBackend> expmod_backends() {
-    std::vector<ExpmodBackend> b{{"evmone", evmone::state::expmod_execute_evmone}};
+    std::vector<ExpmodBackend> b{{"intx", expmod_kernel<x86k::Kernel::portable>}};
+    const auto best = x86k::set_kernel(x86k::Kernel::ifma);
+    if (best >= x86k::Kernel::adx) b.push_back({"adx", expmod_kernel<x86k::Kernel::adx>});
+    if (best >= x86k::Kernel::ifma) b.push_back({"ifma", expmod_kernel<x86k::Kernel::ifma>});
 #ifdef EVMONE_PRECOMPILES_GMP
     b.push_back({"gmp", evmone::state::expmod_execute_gmp});
 #endif
-    b.push_back({"dispatch", evmone::state::expmod_execute});
+    b.push_back({"node", expmod_node});
     return b;
 }
 
