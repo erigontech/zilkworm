@@ -1,0 +1,127 @@
+// Copyright 2026 The Zilkworm Authors
+// SPDX-License-Identifier: Apache-2.0
+
+// --nocap-ahead: a transaction the serial pass runs itself (no capture) is walked ahead of it, one call frame per job.
+//
+//   root job  = the transaction's top call, run on the block's pre-state
+//   in a job  : STATICCALL, CREATE, precompile -> run in place (real answers)
+//               CALL / DELEGATECALL / CALLCODE -> not run: a new job, the caller gets success + words of 1
+//   job state : thrown away; the reads go through the worker's backend (flat cache, read memo, page cache)
+//
+// A loop of calls is serial only for the thread that walks it: the frames' reads are issued here `threads` wide.
+// Cache-only: no capture, no table entry, nothing the pass or the root reads but what the database holds.
+//
+// When: at the pass's start for the heaviest transactions still without a capture (their worker's reads are warmed
+// too, so the capture may come in time), and at the pass's arrival for any other it runs itself. A walk ends when
+// the pass has run its transaction or a worker has published it.
+//
+// Threads: arm/start/done/disarm on the engine thread; the workers take jobs under `mu_`. disarm() returns with
+// every worker idle, so nothing of the block is read after it.
+
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include <evmc/evmc.hpp>
+
+#include <zilk_core/core/chain/config.hpp>
+#include <zilk_core/core/execution/tx_capture.hpp>
+#include <zilk_core/core/types/block.hpp>
+#include <zilk_core/node/ancestor_cache.hpp>
+#include <zilk_core/node/block_read_memo.hpp>
+#include <zilk_core/node/flat_cache.hpp>
+#include <zilk_core/node/host_db.hpp>
+
+namespace zilkworm::host {
+
+class NocapAhead {
+  public:
+    static constexpr unsigned kMaxRuns = 8;           //!< transactions walked per block
+    static constexpr uint32_t kMaxJobs = 8192;        //!< jobs per transaction
+    static constexpr size_t kMaxInput = 64 * 1024;    //!< bytes of calldata a job may carry
+    static constexpr size_t kMaxQueued = size_t{32} << 20;  //!< bytes of calldata queued at once
+    static constexpr unsigned kMaxEarly = 4;          //!< of kMaxRuns, started before the pass (start_pending)
+
+    //! What a block's jobs read. Everything outlives disarm().
+    struct Ctx {
+        HostDb* db{nullptr};
+        const silkworm::Block* block{nullptr};
+        const silkworm::ChainConfig* chain{nullptr};
+        FlatCache::Reader flat;
+        BlockReadMemo* memo{nullptr};
+        std::shared_ptr<const AncestorSet> anc;
+        bool overlay{false};
+        uint64_t min_gas{0};  //!< a transaction's gas limit below this is not walked
+        const silkworm::ReuseTable* table{nullptr};  //!< the pass's place and the published captures (moot walks)
+    };
+
+    //! One block's figures.
+    struct Stats {
+        uint32_t txs{0};      //!< transactions walked
+        uint32_t early{0};    //!< of those, started before the pass reached them
+        uint32_t jobs{0};     //!< frames run
+        uint32_t dropped{0};  //!< calls and transactions over a cap, or lost to a failed set-up
+        uint32_t reads{0};    //!< reads of the jobs that reached the database
+        uint64_t ns{0};       //!< the jobs' wall time, summed over the threads
+    };
+
+    explicit NocapAhead(unsigned threads);
+    ~NocapAhead();
+    NocapAhead(const NocapAhead&) = delete;
+    NocapAhead& operator=(const NocapAhead&) = delete;
+
+    unsigned threads() const noexcept { return static_cast<unsigned>(threads_.size()); }
+
+    //! Before the serial pass.
+    void arm(Ctx ctx) noexcept;
+    //! Right after arm(): the heaviest transactions (by gas limit) whose capture a worker has not published yet.
+    void start_pending() noexcept;
+    //! The pass is about to run transaction i with no capture (a walk start_pending began goes on).
+    void start(size_t i) noexcept;
+    //! It has run it: what is left of its walk is moot.
+    void done(size_t i) noexcept;
+    //! After the serial pass: stops the walks and waits for the workers.
+    Stats disarm() noexcept;
+
+  private:
+    struct Run {
+        std::atomic<uint8_t> stop{0};  //!< 1: moot (the jobs' abort mark)
+        size_t tx{0};
+        std::atomic<uint32_t> spawned{0};
+    };
+    struct Job {
+        Run* run{nullptr};
+        evmc_message msg{};
+        std::unique_ptr<uint8_t[]> input;  //!< msg.input_data, when the job owns it
+    };
+    struct Hook;
+
+    void loop() noexcept;
+    void serve() noexcept;
+    bool spawn(Run& run, const evmc_message& msg) noexcept;
+    bool moot(Run& run) noexcept;
+
+    std::mutex mu_;
+    std::condition_variable work_cv_, idle_cv_;
+    std::deque<Job> q_;      // mu_
+    size_t q_bytes_{0};      // mu_: the queued jobs' calldata
+    bool armed_{false};      // mu_
+    bool quit_{false};       // mu_
+    unsigned busy_{0};       // mu_: workers inside serve()
+    Ctx ctx_;                // written by arm/disarm with no worker busy
+    std::array<Run, kMaxRuns> runs_;
+    unsigned n_runs_{0};     // engine thread
+    std::atomic<uint32_t> txs_{0}, early_{0}, jobs_{0}, dropped_{0}, reads_{0};
+    std::atomic<uint64_t> ns_{0};
+    std::vector<std::thread> threads_;
+};
+
+}  // namespace zilkworm::host

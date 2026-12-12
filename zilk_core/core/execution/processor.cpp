@@ -259,6 +259,27 @@ bool ExecutionProcessor::execute_transaction_watched(const Transaction& txn, Rec
 }
 
 #ifdef HOST_EXEC
+void ExecutionProcessor::run_message_ahead(const Transaction& txn, const evmc_message& msg, evmone::CallAhead& hook,
+                                           const std::atomic<uint8_t>* stop) noexcept {
+    const ActiveStateView view{direct_};
+    const BlockHashes hashes{*this};
+    // The context the opcodes read (origin, gas price); no access list, blob hash or authorization.
+    const evmone::state::Transaction tx{
+        .type = static_cast<evmone::state::Transaction::Type>(txn.type),
+        .data = txn.data,
+        .gas_limit = static_cast<int64_t>(txn.gas_limit),
+        .max_gas_price = txn.max_fee_per_gas,
+        .max_priority_gas_price = txn.max_priority_fee_per_gas,
+        .max_blob_gas_price = txn.max_fee_per_blob_gas,
+        .sender = *txn.sender(),
+        .to = txn.to,
+        .value = txn.value,
+        .chain_id = config_.chain_id,
+        .nonce = txn.nonce};
+    const evmone::AbortWatchScope watch{stop, 1};
+    evmone::state::run_message_ahead(view, evm1_block_, hashes, tx, revision(), vm_, msg, hook);
+}
+
 bool ExecutionProcessor::capture_holds(const TxCapture& cap, const Transaction& txn, std::string* why,
                                        SerialLap* lap, SerialStats::Id charge_as) noexcept {
     auto fail = [&](char kind, const evmc::address& a, const char* field) noexcept {
@@ -628,6 +649,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
     for (const auto& txn : block_.transactions) {
 #ifdef HOST_EXEC
         if (reuse_ != nullptr && reuse_->cover.on()) reuse_->cover.cur = static_cast<uint32_t>(tx_index) + 1;  // Z6M_RACE_COVER
+        if (reuse_ != nullptr && reuse_->on_nocap) reuse_->pass_at(tx_index);
         if (raced_rows_on) reuse_->stats.lap_start_ns.push_back(SerTrace::now());
 #endif
         if (rev >= EVMC_AMSTERDAM) {
@@ -701,7 +723,10 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         if (race_it) {
             const int64_t race_t0 = trace ? SerTrace::now() : 0;
             if (reuse_->on_race) reuse_->on_race(tx_index);
-            raced = race_serial(txn, *receipt_it, tx_index, raced_real, spec);
+            {
+                const ReuseTable::NocapScope nocap_scope{reuse_, tx_index};
+                raced = race_serial(txn, *receipt_it, tx_index, raced_real, spec);
+            }
             lap.mark(raced ? SerialStats::kNocap : SerialStats::kWait);
             if (trace) {
                 trace->row.race = raced ? 1 : 2;
@@ -878,6 +903,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
             }
             time_evm_ = rx || nc_evm;
             evm_ns_ = 0;
+            const ReuseTable::NocapScope nocap_scope{rx ? nullptr : reuse_, tx_index};
             // --pass-ahead: the walker may have put a capture of this tx in the map that the pass did not hold to
             if (reuse_ != nullptr && (reuse_->round_three() || reuse_->ahead_on() ||
                                       (spec != nullptr && reuse_->wants_fed(tx_index)))) {
