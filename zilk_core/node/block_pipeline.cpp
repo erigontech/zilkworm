@@ -2381,10 +2381,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                             a.behind.load(r), a.held, a.failed, a.busy_us.load(r)};
             }
             if (reuse_table->wn_armed) {
-                const auto& w = reuse_table->never_walk;
+                const auto& nw = reuse_table->never_walk;
                 constexpr auto r = std::memory_order_relaxed;
-                out.wn = Outcome::WalkerNever{w.ran.load(r), w.held, w.failed, w.late.load(r), w.busy_us.load(r),
-                                              w.gas.load(r)};
+                out.wn = Outcome::WalkerNever{nw.ran.load(r), nw.held, nw.failed, nw.late.load(r), nw.busy_us.load(r),
+                                              nw.gas.load(r)};
             }
             // --log-detail (§1.7.2): what each waited-for capture's own run cost, over the
             // block's race waits. Nothing read at the waits with the flag off.
