@@ -1674,6 +1674,32 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 ",\"reply\":" + std::to_string(job.cl_reply_us) +
                                 ",\"reply_block\":" + std::to_string(job.cl_reply_block) +
                                 ",\"total\":" + std::to_string(cl_total_us) + "}" +
+                                // --warm-join-meter (detail line, flag on only): the warm items in hand at the pre-root
+                                // join, their us past the stop, and the fold/root cache hits on their post-stop fills. Keys
+                                // k/g/u/c/s + n = the four longest: kind (1 chain_warm, 2 written drain key, 3 read-only),
+                                // gas, us past the stop, hits, used 0/1. "tail_us": the join wall after the last used
+                                // item's end, the part a detach would save. Before "us", which ends the line.
+                                [&](const BlockPipeline::Outcome::Micros& u) {
+                                    if (!detail || !pipe_.config().warm_join_meter || u.pf_join < 300) {
+                                        return std::string{};  // the flag off or under the 0.3 ms gate: no member
+                                    }
+                                    std::string s = ",\"wjm\":{\"n\":" + std::to_string(u.wjm_n) +
+                                                    ",\"us\":" + std::to_string(u.wjm_us) +
+                                                    ",\"free_us\":" + std::to_string(u.wjm_free_us) +
+                                                    ",\"free_n\":" + std::to_string(u.wjm_free_n) +
+                                                    ",\"wall_us\":" + std::to_string(u.wjm_wall_us) +
+                                                    ",\"wall_free_us\":" + std::to_string(u.wjm_wall_free_us) +
+                                                    ",\"tail_us\":" + std::to_string(u.wjm_tail_us);
+                                    for (size_t k = 0; k < u.wjm_k.size(); ++k) {
+                                        const auto p = std::to_string(k);
+                                        s += ",\"k" + p + "\":" + std::to_string(u.wjm_k[k]) +
+                                             ",\"g" + p + "\":" + std::to_string(u.wjm_g[k]) +
+                                             ",\"u" + p + "\":" + std::to_string(u.wjm_u[k]) +
+                                             ",\"c" + p + "\":" + std::to_string(u.wjm_c[k]) +
+                                             ",\"s" + p + "\":" + std::to_string(u.wjm_s[k]);
+                                    }
+                                    return s + "}";
+                                }(job.out.us) +
                                 ",\"us\":{\"sync\":" + std::to_string(job.out.us.sync) +
                                 ",\"setup\":" + std::to_string(job.out.us.setup) +
                                 ",\"ancestors\":" + std::to_string(job.out.us.ancestors) +

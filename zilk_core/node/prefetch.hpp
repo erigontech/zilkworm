@@ -34,6 +34,7 @@
 #include <zilk_core/node/host_types.hpp>
 #include <zilk_core/node/node_key.hpp>
 #include <zilk_core/node/thread_pool.hpp>
+#include <zilk_core/node/warm_join_meter.hpp>
 
 namespace zilkworm::host::prefetch {
 
@@ -55,16 +56,17 @@ class NodeCache {
     //! per-thread vectors and no serial merge, which cost ~3 ms per block).
     static constexpr size_t kShards = 64;
 
-    void insert(std::string key, const evmc::bytes32& hash, const Bytes& rlp) {
+    //! `probe`: --warm-join-meter's tagging of the item that filled the node (0: none).
+    void insert(std::string key, const evmc::bytes32& hash, const Bytes& rlp, uint32_t probe = 0) {
         auto& sh = shards_[shard_of(key)];
         std::lock_guard lk{sh.mu};
-        sh.map.try_emplace(std::move(key), hash, rlp);
+        sh.map.try_emplace(std::move(key), hash, rlp, probe);  // Entry built only when the key is new
     }
     void absorb(std::vector<CachedNode>& v) {
         for (auto& n : v) {
             auto& sh = shards_[shard_of(n.key)];
             std::lock_guard lk{sh.mu};
-            sh.map.try_emplace(std::move(n.key), std::move(n.hash), std::move(n.rlp));
+            sh.map.try_emplace(std::move(n.key), std::move(n.hash), std::move(n.rlp), 0);
         }
         v.clear();
     }
@@ -77,7 +79,7 @@ class NodeCache {
         const size_t klen = encode_mem_key(owner, path, kb);
         const std::string_view key{reinterpret_cast<const char*>(kb), klen};
         // Read side runs after all inserts (the fold joins the warming threads): no lock.
-        return find(shards_[shard_of(key)], key);
+        return find(shards_[shard_of(key)], key, wjm_);
     }
     //! get() for a reader that runs beside the inserts (nodes are never erased or replaced: the view stays valid).
     std::optional<std::pair<evmc::bytes32, ByteView>> get_locked(const evmc::bytes32& owner,
@@ -87,7 +89,7 @@ class NodeCache {
         const std::string_view key{reinterpret_cast<const char*>(kb), klen};
         const auto& sh = shards_[shard_of(key)];
         std::lock_guard lk{sh.mu};
-        return find(sh, key);
+        return find(sh, key, wjm_);
     }
     size_t size() const noexcept {
         size_t n = 0;
@@ -95,7 +97,20 @@ class NodeCache {
         return n;
     }
 
+    //! --warm-join-meter: a hit on an entry its post-stop item filled counts as that item's use.
+    void set_join_meter(const WarmJoinMeter* m) noexcept { wjm_ = m; }
+
   private:
+    //! `probe`: the warm item that filled it (--warm-join-meter), 0 otherwise. The constructor lets
+    //! try_emplace build it in place on a new key only: a duplicate fill copies nothing.
+    struct Entry {
+        evmc::bytes32 hash{};
+        Bytes rlp;
+        uint32_t probe{0};
+
+        Entry(const evmc::bytes32& h, Bytes r, uint32_t p) : hash(h), rlp(std::move(r)), probe(p) {}
+    };
+
     struct SvHash {
         using is_transparent = void;
         size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
@@ -110,15 +125,18 @@ class NodeCache {
     }
     struct Shard {
         mutable std::mutex mu;
-        std::unordered_map<std::string, std::pair<evmc::bytes32, Bytes>, SvHash, SvEq> map;
+        std::unordered_map<std::string, Entry, SvHash, SvEq> map;
     };
     std::array<Shard, kShards> shards_;
+    const WarmJoinMeter* wjm_{nullptr};
 
     //! The pair under `sh`, absent as nullopt; the caller decides whether the shard's lock is held.
-    static std::optional<std::pair<evmc::bytes32, ByteView>> find(const Shard& sh, const std::string_view key) noexcept {
+    static std::optional<std::pair<evmc::bytes32, ByteView>> find(const Shard& sh, const std::string_view key,
+                                                             const WarmJoinMeter* wjm) noexcept {
         const auto it = sh.map.find(key);
         if (it == sh.map.end()) return std::nullopt;
-        return std::make_pair(it->second.first, ByteView{it->second.second});
+        if (wjm != nullptr && it->second.probe != 0) wjm->note_use(it->second.probe);
+        return std::make_pair(it->second.hash, ByteView{it->second.rlp});
     }
 };
 
@@ -923,11 +941,13 @@ class SharedNodeCache {
 
 //! Walks the stored trie `owner` along `key`, reading every node position on the way (root-relative nibble paths; ends where a fold
 //! would stop). Returns the positions read. With `shared`, a held position is taken from it and one read from mdbx is offered to it; the
-//! walk and the per-block cache are the same either way. `fill_head` (the refill): rt's head, offered through fill_at.
+//! walk and the per-block cache are the same either way. `fill_head` (the refill): rt's head, offered through fill_at. `probe`:
+//! --warm-join-meter's live tag of the warm item in hand, offered with each per-block cache fill (null: none).
 inline size_t warm_path(const HostDb& db, const HostDb::Txn& rt, const evmc::bytes32& owner,
                         const evmc::bytes32& key, std::vector<CachedNode>* capture = nullptr,
                         NodeCache* cache = nullptr, SharedNodeCache* shared = nullptr,
-                        const SharedNodeCache::Head* fill_head = nullptr) {
+                        const SharedNodeCache::Head* fill_head = nullptr,
+                        const std::atomic<uint32_t>* probe = nullptr) {
     uint8_t nib[64];
     for (size_t i = 0; i < 32; ++i) {
         nib[2 * i] = key.bytes[i] >> 4;
@@ -971,7 +991,8 @@ inline size_t warm_path(const HostDb& db, const HostDb::Txn& rt, const evmc::byt
             const size_t klen = encode_mem_key(owner, std::span<const uint8_t>{path, plen}, kb);
             if (cache != nullptr) {
                 cache->insert(std::string{reinterpret_cast<const char*>(kb), klen}, node->first,
-                              Bytes{node->second.begin(), node->second.end()});
+                              Bytes{node->second.begin(), node->second.end()},
+                              probe != nullptr ? probe->load(std::memory_order_relaxed) : 0);
             } else {
                 capture->push_back(CachedNode{std::string{reinterpret_cast<const char*>(kb), klen}, node->first,
                                               Bytes{node->second.begin(), node->second.end()}});

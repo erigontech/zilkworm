@@ -339,6 +339,7 @@ if(BUILD_TESTING)
       zilk_core/node/prewake_test.cpp
       zilk_core/node/steady_sync_test.cpp
       zilk_core/node/warm_queue_test.cpp
+      zilk_core/node/warm_join_meter_test.cpp
       zilk_core/node/warm_tool_test.cpp
       zilk_core/node/spec_chains_test.cpp
       zilk_core/node/host_differential_test.cpp

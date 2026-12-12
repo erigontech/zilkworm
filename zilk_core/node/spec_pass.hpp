@@ -44,6 +44,7 @@
 #include <zilk_core/node/host_backend_db.hpp>  // DbHostBackend
 #include <zilk_core/node/spec_chains.hpp>  // SpecChains
 #include <zilk_core/node/warm_queue.hpp>  // WarmQueue, WarmSlot, summarize
+#include <zilk_core/node/warm_join_meter.hpp>  // WarmJoinMeter (--warm-join-meter)
 
 namespace zilkworm::host {
 
@@ -319,6 +320,7 @@ struct SpecPass {
     //! the dtor does it on every other way out, after telling the workers to stop.
     //! `rwo`: the block is --root-writes-only, so the fold reads no read-only path: a now-mode read-only drain is cut too.
     void join_launcher(bool rwo = false) {
+        if (wjm != nullptr) wjm->stop();  // the items in hand are post-stop from here (--warm-join-meter)
         if (cfg.log_detail && chain_warm_stop.load(std::memory_order_relaxed) == 0) {
             join_stop_ns.store(clock::now().time_since_epoch().count(), std::memory_order_relaxed);
         }
@@ -459,12 +461,14 @@ struct SpecPass {
     //! --log-detail: the join's stop, and the last end of a worker's chain_warm + drain (clock ns); pf_join_warm.
     std::atomic<int64_t> join_stop_ns{0}, warm_end_ns{0};
     bool settled_{false};  //!< both joins done before a hand-over: the destructor has nothing to do (see settle)
+    //! --warm-join-meter: the block's meter, null off. The workers wrap each warm item, the join stops it.
+    prefetch::WarmJoinMeter* wjm{nullptr};
 
     // The pass's own code (spec_pass.cpp): the workers, the warming, the re-speculation's threads.
   private:
     bool launch_respec(silkworm::RespecRun& run);
     void worker(unsigned t);
-    void chain_warm(const HostDb::Txn& txn);
+    void chain_warm(const HostDb::Txn& txn, unsigned t);
 };
 
 }  // namespace zilkworm::host
