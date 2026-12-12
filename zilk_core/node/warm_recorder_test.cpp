@@ -131,7 +131,8 @@ TEST_CASE("warmrec --warm-snap-io: buffered and direct write the same bytes; ran
             REQUIRE(d.ok);
             CHECK(d.seq == i);
             CHECK(d.io == (warm_snap_io_arm(i) ? SnapIo::kDirect : SnapIo::kBuffered));
-            (d.io == SnapIo::kDirect ? seen_direct : seen_buffered) = true;
+            if (d.io == SnapIo::kDirect) seen_direct = true;
+            else seen_buffered = true;
         }
         CHECK(seen_buffered);
         CHECK(seen_direct);
