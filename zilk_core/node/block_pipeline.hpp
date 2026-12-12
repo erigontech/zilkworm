@@ -109,6 +109,8 @@ class BlockPipeline {
         bool scout_code_miss_for_test{false};
         //! --pass-ahead: the engine thread holds this long after starting the walker (a long raced tx).
         uint32_t pass_ahead_hold_us{0};
+        //! --walker-never: the engine thread holds this long after starting the walker (before the pass).
+        uint32_t walker_never_hold_us{0};
         //! Treat every Nth block whose execution applied captures (or used the node cache)
         //! as failed after the fold, so the re-run path is exercised on real blocks. 0 = never.
         uint32_t reuse_fallback_every{0};
@@ -401,6 +403,9 @@ class BlockPipeline {
         //! --pass-ahead (needs the serial race and the re-speculation): while the pass races a tx, one walker runs the
         //! txs after it on the version map; the pass tries what it made first (respec.hpp walk_ahead). Random: VALID `pa`.
         bool pass_ahead{false}, pass_ahead_random{false};
+        //! --walker-never (needs the re-speculation): from the plan on, one thread runs the never-queued txs in order on the
+        //! version map, no gas cap; the pass checks what it made first (respec.hpp walk_never). Random: VALID `wn`.
+        bool walker_never{false}, walker_never_random{false};
         //! With reuse on: a field is compared only where the transaction
         //! observed it. EIP-7702 authorizations no longer make every field of every
         //! account exact (the authorities' nonces still are), and the sender's

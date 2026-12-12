@@ -824,6 +824,12 @@ void usage() {
         "                         after it on the version map; the pass checks what it\n"
         "                         made first (default off). random: per block, VALID pa\n"
         "                         0/1; pa_* counters when armed\n"
+        "  --walker-never <on|off|random>\n"
+        "                         with the re-speculation: from the plan on, one thread\n"
+        "                         runs the never-queued transactions in order on the\n"
+        "                         version map, any gas; the pass checks what it made\n"
+        "                         first (default off). random: per block, VALID wn 0/1;\n"
+        "                         wn_* counters when armed\n"
         "  --note-after-reply <on|off|random>\n"
         "                         run a VALID block's post-execute bookkeeping -- the\n"
         "                         cgroup probe, the note counters, the pool's settled\n"
@@ -1218,6 +1224,7 @@ int main(int argc, char** argv) {
     std::optional<Knob> fixed_off_path;  // --fixed-off-path
     std::optional<Knob> spec_race_serial;  // --spec-race-serial
     std::optional<Knob> pass_ahead;        // --pass-ahead
+    std::optional<Knob> walker_never;      // --walker-never
     std::optional<Knob> note_after_reply;  // --note-after-reply: the note work runs after the reply
     bool respec_job_gas_used = false;    // --respec-job-gas used
     bool respec_job_gas_given = false;
@@ -1820,6 +1827,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--fixed-off-path") {
             fixed_off_path = parse_knob(next("--fixed-off-path"), true);
             if (!fixed_off_path) { std::fprintf(stderr, "--fixed-off-path: on, off or random\n"); return 2; }
+        }
+        else if (a == "--walker-never") {
+            walker_never = parse_knob(next("--walker-never"), true);
+            if (!walker_never) { std::fprintf(stderr, "--walker-never: on, off or random\n"); return 2; }
         }
         else if (a == "--pass-ahead") {
             pass_ahead = parse_knob(next("--pass-ahead"), true);
@@ -2503,6 +2514,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.spec_race_serial_random = spec_race_serial == Knob::Random;
     pc.pass_ahead = pass_ahead == Knob::On;  // default off
     pc.pass_ahead_random = pass_ahead == Knob::Random;
+    pc.walker_never = walker_never == Knob::On;  // default off
+    pc.walker_never_random = walker_never == Knob::Random;
     pc.respec_job_gas_used = respec_job_gas_used;
     pc.respec_job_gas_random = respec_job_gas_random;
     pc.shared_node_cache_bytes = node_cache_mb << 20;
@@ -2666,6 +2679,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("spec_race_reexec_max_gas", pc.spec_race_reexec_max_gas);
         pr("spec_race_serial", pc.spec_race_serial + 2 * pc.spec_race_serial_random);
         pr("pass_ahead", pc.pass_ahead + 2 * pc.pass_ahead_random);
+        pr("walker_never", pc.walker_never + 2 * pc.walker_never_random);
         pr("spec_scout", u(pc.spec_scout));
         pr("spec_scout_miss_budget", pc.spec_scout_miss_budget);
         pr("warm_reads", pc.warm_reads_late + 2 * pc.warm_reads_random);

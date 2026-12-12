@@ -137,6 +137,11 @@ inline bool pass_ahead_for(const BlockPipeline::Config& c, uint64_t number) noex
     return c.pass_ahead_random ? pass_ahead_arm(number) : c.pass_ahead;
 }
 
+//! The block's walker-never arm: the flag, or under --walker-never random a draw by the number.
+inline bool walker_never_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
+    return c.walker_never_random ? walker_never_arm(number) : c.walker_never;
+}
+
 //! The block's map3-async arm: the flag, or under --map3-async random a draw by the number.
 inline bool map3_async_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
     return c.map3_async_random ? map3_async_arm(number) : c.map3_async;
@@ -343,11 +348,18 @@ struct SpecPass {
 
     //! --pass-ahead: the walker over the txs after a raced one (respec.hpp walk_ahead), one at a time.
     void launch_ahead(silkworm::RespecRun& run, size_t from) noexcept;
+    //! --walker-never: its thread from the plan on (respec.hpp walk_never).
+    void launch_never(silkworm::RespecRun& run) noexcept;
     void stop_ahead() noexcept {
         ahead_cancel.store(true, std::memory_order_relaxed);
+        if (never_thread.joinable()) {
+            reuse_table->pass_all_ahead();  // its run in progress aborts (watched slot)
+            never_thread.join();
+        }
         if (ahead_thread.joinable()) ahead_thread.join();
     }
     std::thread ahead_thread;
+    std::thread never_thread;
     std::atomic<bool> ahead_cancel{false};
     std::atomic<bool> ahead_busy{false};
 

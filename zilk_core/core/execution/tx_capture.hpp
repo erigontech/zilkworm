@@ -1172,7 +1172,11 @@ class ReuseTable {
         vA_ = std::vector<std::atomic<uint8_t>>(caps_.size());
     }
     //! --log-detail: what the walker did with a tx (the re-exec rows' `pa`).
-    enum : uint8_t { kPaKept = 1, kPaGas = 2, kPaRan = 3, kPaFailed = 4, kPaRefused = 5, kPaLate = 6 };
+    //! kPaNever*: --walker-never made it (held or not checked yet / the pass's check failed / the pass took it first).
+    enum : uint8_t {
+        kPaKept = 1, kPaGas = 2, kPaRan = 3, kPaFailed = 4, kPaRefused = 5, kPaLate = 6, kPaNever = 7, kPaNeverFailed = 8,
+        kPaNeverLate = 9
+    };
     void note_ahead(size_t i, uint8_t v) noexcept {
         if (i < vA_.size()) vA_[i].store(v, std::memory_order_relaxed);
     }
@@ -1180,6 +1184,7 @@ class ReuseTable {
         return i < vA_.size() ? vA_[i].load(std::memory_order_relaxed) : uint8_t{0};
     }
     bool ahead_on() const noexcept { return !rA_.empty(); }
+    bool pa_armed{false}, wn_armed{false};  //!< the block's --pass-ahead / --walker-never (each set with enable_ahead)
     //! Walker side: takes transaction i. False: the pass is at or past it.
     bool claim_ahead(size_t i) noexcept {
         uint8_t s = kANone;
@@ -1200,6 +1205,22 @@ class ReuseTable {
         if (i >= rA_.size()) return nullptr;
         return rA_[i].exchange(kAPassed, std::memory_order_acq_rel) == kAPublished ? &capsA_[i] : nullptr;
     }
+    //! --walker-never: what its run of i watches (aborts at kAheadPassed: the pass took i, or pass_all_ahead).
+    const std::atomic<uint8_t>* ahead_mark(size_t i) const noexcept { return &rA_[i]; }
+    static constexpr uint8_t kAheadPassed = 3;
+    //! Stop: every slot passed, so no walker claims again and a watched run aborts.
+    void pass_all_ahead() noexcept {
+        for (auto& r : rA_) r.store(kAPassed, std::memory_order_release);
+    }
+    //! --walker-never's own: predicted to fail, and no job (the plan's or the late sweep's decision).
+    bool never_queued(size_t i) const noexcept {
+        return i < r2_.size() && r2_[i].load(std::memory_order_acquire) == kR2Predicted;
+    }
+    //! A round-two job not yet published (queued or running): what reads from it is stale meanwhile.
+    bool r2_pending(size_t i) const noexcept {
+        const uint8_t s = state2(i);
+        return s == kR2Queued || s == kR2Running;
+    }
     //! The best capture of i another thread may read: third, second, first (published ones only).
     const TxCapture* best_capture(size_t i) const noexcept {
         if (state3(i) == kR3Published) return &caps3_[i];
@@ -1219,6 +1240,15 @@ class ReuseTable {
         uint32_t held{0}, failed{0};     //!< serial side: the pass's check of an ahead capture
     };
     PassAhead ahead;
+    //! --walker-never (respec.hpp walk_never): the never-queued txs run in order from the plan on, no gas cap.
+    struct WalkerNever {
+        std::atomic<uint32_t> ran{0};   //!< captures made and published
+        std::atomic<uint32_t> late{0};  //!< runs the pass took first (aborted or finished after it)
+        std::atomic<uint64_t> gas{0};   //!< gas the published captures used
+        std::atomic<uint64_t> busy_us{0};
+        uint32_t held{0}, failed{0};    //!< serial side: the pass's check of a walker-never capture
+    };
+    WalkerNever never_walk;
 
     //! Set by the re-speculation of a third round: the serial pass applied the third capture of transaction i, so the
     //! twice-updated map takes it for what the transaction leaves (its second capture's versions, which the map held,
@@ -1377,7 +1407,7 @@ class ReuseTable {
     std::vector<std::atomic<uint8_t>> r2_;   //!< ... their states
     std::vector<TxCapture> caps3_;           //!< round three; empty unless enable_round_three() was called
     std::vector<std::atomic<uint8_t>> r3_;   //!< ... their states
-    static constexpr uint8_t kANone = 0, kARunning = 1, kAPublished = 2, kAPassed = 3;
+    static constexpr uint8_t kANone = 0, kARunning = 1, kAPublished = 2, kAPassed = kAheadPassed;
     std::vector<TxCapture> capsA_;           //!< --pass-ahead; empty unless enable_ahead() was called
     std::vector<std::atomic<uint8_t>> rA_;   //!< ... their states
     std::vector<std::atomic<uint8_t>> vA_;   //!< ... the walker's verdicts (kPa*)

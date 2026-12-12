@@ -1517,6 +1517,14 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                   ",\"pa_failed\":" + std::to_string(job.out.pa->failed) +
                                                   ",\"pa_us\":" + std::to_string(job.out.pa->busy_us)
                                             : std::string{}) +
+                                (job.out.wn_arm ? ",\"wn\":" + std::to_string(*job.out.wn_arm ? 1 : 0) : std::string{}) +
+                                (job.out.wn ? ",\"wn_run\":" + std::to_string(job.out.wn->run) +
+                                                  ",\"wn_held\":" + std::to_string(job.out.wn->held) +
+                                                  ",\"wn_failed\":" + std::to_string(job.out.wn->failed) +
+                                                  ",\"wn_late\":" + std::to_string(job.out.wn->late) +
+                                                  ",\"wn_us\":" + std::to_string(job.out.wn->us) +
+                                                  ",\"wn_gas\":" + std::to_string(job.out.wn->gas)
+                                            : std::string{}) +
                                 (job.out.late_sweep_arm ? ",\"late_sweep\":" + std::to_string(*job.out.late_sweep_arm ? 1 : 0)
                                                     : std::string{}) +
                                 (job.out.plan_begin_early_arm

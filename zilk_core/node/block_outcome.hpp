@@ -544,6 +544,15 @@ struct Outcome {
         uint64_t busy_us{0};
     };
     std::optional<PassAhead> pa;
+    //! The block's --walker-never random arm; unset otherwise.
+    std::optional<bool> wn_arm;
+    //! --walker-never armed (ReuseTable::WalkerNever): captures published, the pass's checks held / failed, runs the
+    //! pass took first, the walker's wall (us), the gas its published captures used.
+    struct WalkerNever {
+        uint32_t run{0}, held{0}, failed{0}, late{0};
+        uint64_t us{0}, gas{0};
+    };
+    std::optional<WalkerNever> wn;
     //! Reuse of the speculative pass (ReuseTable::Stats); used = a table existed
     //! -- or, after a fallback, did: the re-run has none of its own, so it
     //! carries the first run's figures and both flags.

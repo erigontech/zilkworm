@@ -893,7 +893,9 @@ class RespecWorker {
     //! which the serial pass applies to every transaction before executing it) -- then nothing was run -- or if the overlay
     //! could not give the code of an account that the run showed or asked for (RespecOverlay): then `cap` is not to be used,
     //! and the EVM, which keeps an analysis for every code it has run, by its hash, is made anew.
-    bool run(uint32_t index, const Transaction& txn, TxCapture& cap) {
+    //! `mark`: the run aborts (false) once `*mark == on` (no EIP-7702 authorizations then).
+    bool run(uint32_t index, const Transaction& txn, TxCapture& cap, const std::atomic<uint8_t>* mark = nullptr,
+             uint8_t on = 0) {
         if (!proc_) return false;  // an EVM that could not be made anew (below) leaves the worker with nothing to run on
         overlay_.at(index);
         state_.reset_for_block();
@@ -903,7 +905,11 @@ class RespecWorker {
         const zilkworm::host::TaskMeter tm{klass_};
         proc_->set_capture(&cap);
         Receipt receipt;
-        proc_->execute_transaction(txn, receipt);
+        if (mark != nullptr) {
+            if (!proc_->execute_transaction_watched(txn, receipt, mark, on)) return false;
+        } else {
+            proc_->execute_transaction(txn, receipt);
+        }
         if (overlay_.unserved()) {
             proc_.reset();
             proc_.emplace(block_, *rules_, state_, chain_);
@@ -1535,6 +1541,94 @@ class RespecRun {
             }
         }
     }
+
+    //! --walker-never, its own thread from the plan on: the never-queued txs (ReuseTable::never_queued) in order, any
+    //! gas, on `worker` over ahead_map(). One the map now says holds is left; one with a round-two writer still to
+    //! publish waits for it. A run aborts when the pass takes its tx (watched slot); a published capture goes in the
+    //! map as real, never over what the pass fed. Rescans while the late sweep may still decide. Ends at `cancel`
+    //! (pass_all_ahead first), the block's end, or `gas_budget` spent. Only a help: the pass checks what it takes.
+    void walk_never(RespecWorker& worker, const std::atomic<bool>& cancel,
+                    uint64_t gas_budget = kNeverGasBudget) noexcept {
+        if (!worker.ok()) return;
+        auto& wn = table_.never_walk;
+        std::vector<uint8_t> seen;
+        try {
+            seen.assign(n_, 0);
+        } catch (...) {
+            return;
+        }
+        const auto stop = [&] { return cancel.load(std::memory_order_relaxed); };
+        uint64_t spent = 0;
+        while (!stop() && spent < gas_budget) {
+            const bool last = sweep_done();  // a scan that starts after the sweep's end sees every decision
+            bool again = false;              // a tx another walker held: once more
+            for (auto tx = static_cast<uint32_t>(std::min<size_t>(table_.serial_cursor(), n_));
+                 tx < n_ && !stop() && spent < gas_budget; ++tx) {
+                if (seen[tx] != 0 || !table_.never_queued(tx)) continue;
+                seen[tx] = 1;
+                const Transaction& txn = block_.transactions[tx];
+                if (!txn.authorizations.empty()) continue;  // a watched run's precondition
+                if (!table_.claim_ahead(tx)) {
+                    if (!table_.ahead_passed(tx)) seen[tx] = 0, again = true;
+                    continue;
+                }
+                const std::atomic<uint8_t>* mark = table_.ahead_mark(tx);
+                const auto passed = [&] { return mark->load(std::memory_order_acquire) == ReuseTable::kAheadPassed; };
+                bool tried = false, made = false;
+                try {
+                    flush_fed3();
+                    const TxCapture* best = table_.best_capture(tx);
+                    VersionMap::Prediction p;
+                    if (best != nullptr) p = (round3_ ? map3_ : map_).predict_sync(tx, *best, txn, table_.per_field);
+                    if (best == nullptr || p.conflict) {  // else the map says its capture holds now: left
+                        // a round-two writer it reads still to publish: wait, else the run is stale
+                        while (!passed() && !stop() &&
+                               std::any_of(p.deps.begin(), p.deps.end(), [&](uint32_t d) { return table_.r2_pending(d); })) {
+                            std::this_thread::sleep_for(std::chrono::microseconds(20));
+                        }
+                        if (!passed() && !stop()) {
+                            flush_fed3();
+                            TxCapture& cap = table_.slot_ahead(tx);
+                            cap = TxCapture{};
+                            tried = true;
+                            table_.note_ahead(tx, ReuseTable::kPaNever);  // before the publish the pass may take
+                            made = worker.run(tx, txn, cap, mark, ReuseTable::kAheadPassed);
+                        }
+                    }
+                } catch (...) {
+                    made = false;
+                }
+                if (!table_.publish_ahead(tx, made)) {
+                    if (tried) {
+                        wn.late.fetch_add(1, std::memory_order_relaxed);
+                        table_.note_ahead(tx, ReuseTable::kPaNeverLate);
+                    }
+                    continue;
+                }
+                if (!made) {
+                    if (tried) table_.note_ahead(tx, ReuseTable::kPaRefused);
+                    continue;
+                }
+                const TxCapture& cap = table_.slot_ahead(tx);
+                spent += cap.gas_used;
+                wn.ran.fetch_add(1, std::memory_order_relaxed);
+                wn.gas.fetch_add(cap.gas_used, std::memory_order_relaxed);
+                try {  // into the map only once published (the pass had not taken tx); what the pass fed stays
+                    if (round3_) {
+                        supersede3(tx, cap, true, true);
+                    } else {
+                        map_.supersede(tx, cap, true, true);
+                    }
+                } catch (...) {
+                }
+            }
+            if (last && !again) break;
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+    }
+
+    //! --walker-never: the gas its published runs may use per block.
+    static constexpr uint64_t kNeverGasBudget = 30'000'000;
 
   private:
     static constexpr size_t kNoJob = static_cast<size_t>(-1);
