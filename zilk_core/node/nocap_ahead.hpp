@@ -11,20 +11,22 @@
 // A loop of calls is serial only for the thread that walks it: the frames' reads are issued here `threads` wide.
 // Cache-only: no capture, no table entry, nothing the pass or the root reads but what the database holds.
 //
-// Width: a walk starts narrow -- all narrow walks share one worker, a frame at a time, and one that has run
+// Width: a walk starts narrow -- all narrow walks share one worker, a frame at a time (the walk of the transaction
+// the pass is running first), and one that has run
 // kNarrowJobs frames without going wide is dropped. A walk that has queued `wide_at` frames (a loop of calls) goes
 // wide: every worker takes its frames. A transaction that calls a few contracts adds one read in flight, not 16:
 // on a drive whose latency grows with its queue the pass's own reads paid for the difference.
 //
 // Which (adapt): learned in this run, per kind of transaction (recipient + selector), nothing known in advance.
-//   stall = what the pass paid when it ran the kind itself, plus what its walk read beside it (EWMA, us)
-//   worth walking = stall >= kWorthReads read latencies (the walkers' own, measured)
+//   stall = what the pass paid when it ran the kind itself, plus the time its walk's reads took (EWMA, us); a
+//           walked occurrence a worker captured in time counts with the walk's reads alone, so the stall decays
+//   worth walking = stall >= kWorthReads read latencies (the walkers' reads' own time in the database, measured)
 //   back-off = a walk that ended with no loop of calls and under kWorthReads cold reads was of no use: the kind's
 //              next 2, 4, .. 32 occurrences are not walked; a walk that goes wide or finds reads clears it
 // A kind the workers always capture in time never stalls the pass and is never walked; one that stalls the pass is
 // walked from the pass's start the next time; one a walk cannot help is tried again ever more rarely. A kind not
 // seen yet is walked when the pass reaches it, if its gas limit is over the floor. A walk cut short (the pass or a
-// worker got there first) says nothing about the kind.
+// worker got there first: a frame stopped, skipped or left queued) gives no verdict on the kind.
 //
 // When: at the pass's start for the heaviest transactions still without a capture (their worker's reads are warmed
 // too, so the capture may come in time), and at the pass's arrival for any other it runs itself. A walk ends when
@@ -80,7 +82,7 @@ class NocapAhead {
         bool overlay{false};
         uint64_t min_gas{0};  //!< a transaction's gas limit below this is not walked
         const silkworm::ReuseTable* table{nullptr};  //!< the pass's place and the published captures (moot walks)
-        uint32_t wide_at{0};  //!< frames queued by a walk before every worker takes them (0: wide from the start)
+        uint32_t wide_at{0};  //!< calls queued by a walk before every worker takes them (0: wide from the start)
         bool adapt{false};    //!< which transactions are walked is learned (see above); false: gas limit >= min_gas
     };
 
@@ -91,7 +93,7 @@ class NocapAhead {
         uint32_t wide{0};     //!< walks that went wide
         uint32_t cut{0};      //!< walks dropped narrow, at kNarrowJobs frames
         uint32_t skipped{0};  //!< adapt: transactions the pass ran itself whose kind was known not to be worth a walk
-        uint32_t lat_us{0};   //!< adapt: the walkers' read latency (EWMA, us); a kind's stall is weighed against it
+        uint32_t lat_us{0};   //!< adapt: the walkers' database read latency (EWMA, us); a kind's stall is weighed against it
         uint32_t jobs{0};     //!< frames run
         uint32_t dropped{0};  //!< calls and transactions over a cap, or lost to a failed set-up
         uint32_t reads{0};    //!< reads of the jobs that reached the database
@@ -136,8 +138,10 @@ class NocapAhead {
         std::deque<Job> q;   // mu_
         uint32_t ran{0};     // mu_: frames taken
         bool wide{false};    // mu_
-        std::atomic<uint64_t> walk_ns{0};  //!< its frames' time off the CPU (reads), summed over the workers
-        std::atomic<uint32_t> reads{0};    //!< its frames' reads that reached the database
+        std::atomic<uint64_t> walk_ns{0};  //!< its frames' time in reads that reached the database
+        std::atomic<uint32_t> reads{0};    //!< those reads
+        std::atomic<bool> cut_short{false};  //!< a frame of it was stopped, skipped or left queued: no verdict
+        std::atomic<bool> arrived{false};    //!< the pass is running (or has run) its transaction
         uint64_t pass_ns{0};               //!< engine thread: what the pass's own run of the transaction took (0: none)
         bool cut{false};                   // mu_: dropped narrow
     };
@@ -155,7 +159,7 @@ class NocapAhead {
     void serve() noexcept;
     bool spawn(Run& run, const evmc_message& msg) noexcept;
     bool moot(Run& run) noexcept;
-    bool launch(size_t i) noexcept;                  // engine thread: a walk of transaction i; false: none started
+    bool launch(size_t i, bool arrived) noexcept;    // engine thread: a walk of transaction i; false: none started
     static uint64_t kind_key(const silkworm::Transaction& txn) noexcept;
     uint32_t worth_us() const noexcept { return kWorthReads * lat_us_; }
     //! engine thread: 1 worth a walk, 0 known and not worth one (now), -1 not seen yet.
@@ -177,7 +181,7 @@ class NocapAhead {
     std::array<Run, kMaxRuns> runs_;
     unsigned n_runs_{0};     // written by the engine thread under mu_; the workers read it under mu_
     std::atomic<uint32_t> txs_{0}, early_{0}, wide_{0}, cut_{0}, jobs_{0}, dropped_{0}, reads_{0};
-    std::atomic<uint64_t> off_cpu_ns_{0};  // the block's frames' time off the CPU
+    std::atomic<uint64_t> db_ns_{0};  // the block's frames' time in reads that reached the database
     // adapt, engine thread only; kept across blocks
     std::array<Kind, kKinds> kinds_{};
     uint32_t lat_us_{100};   // the walkers' read latency, EWMA; clamped to [50, 2000]

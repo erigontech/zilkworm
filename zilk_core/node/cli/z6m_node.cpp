@@ -1092,15 +1092,15 @@ void usage() {
         "  --nocap-ahead-adapt <on|off>\n"
         "                         which transactions are walked is learned in the run, per\n"
         "                         recipient + selector: one that stalled the serial pass for\n"
-        "                         16 read latencies (the walkers' own, measured) and whose\n"
-        "                         walks find 16 cold reads is walked, from the pass's start;\n"
-        "                         one the workers capture in time, or whose walks find the\n"
-        "                         state warm, is not. Off: any with gas limit >= min gas, the\n"
+        "                         16 read latencies (the walkers' database reads, measured)\n"
+        "                         is walked, from the pass's start; one the workers capture\n"
+        "                         in time is not; one whose walk ended of no use is skipped\n"
+        "                         2, 4, .. 32 times. Off: any with gas limit >= min gas, the\n"
         "                         4 heaviest from the pass's start. us.parts nocap_ahead_skip/\n"
-        "                         lat_us (default on)\n"
+        "                         lat_us (default off)\n"
         "  --nocap-ahead-wide-at <n>\n"
-        "                         one shared thread runs a walk until it has queued n call\n"
-        "                         frames (a loop of calls), then all do; a walk still narrow\n"
+        "                         one shared thread runs a walk until it has queued n calls\n"
+        "                         (a loop of calls), then all do; a walk still narrow\n"
         "                         after 16 frames is dropped. 0: wide from the start\n"
         "                         (default 32)\n"
         "  --nocap-ahead-min-gas <n>\n"
@@ -1381,7 +1381,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool overcap_chains = false, overcap_chains_random = false;
     bool chain_warm = node_defaults::kChainWarm, chain_warm_random = false, chain_warm_given = false;  // --chain-warm
     bool nocap_ahead = false, nocap_ahead_random = false;  // --nocap-ahead
-    bool nocap_ahead_adapt = true;  // --nocap-ahead-adapt
+    bool nocap_ahead_adapt = false;  // --nocap-ahead-adapt
     uint64_t nocap_ahead_threads = 16, nocap_ahead_min_gas = 1'000'000, nocap_ahead_wide_at = 32;
     uint64_t chain_warm_min_gas = 1'000'000, chain_warm_chain_gas = 8'000'000;
     bool pool_senders = false, pool_senders_random = false, pool_senders_given = false;  // --pool-senders
@@ -2763,6 +2763,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("catchup_commit_mem_bytes", pc.catchup_commit_mem_bytes);
         pr("chain_warm", pc.chain_warm + 2 * pc.chain_warm_random);
         pr("nocap_ahead", pc.nocap_ahead + 2 * pc.nocap_ahead_random);
+        pr("nocap_ahead_adapt", pc.nocap_ahead_adapt);
+        pr("nocap_ahead_wide_at", pc.nocap_ahead_wide_at);
         pr("pool_senders", pc.pool_senders + 2 * pc.pool_senders_random);
         pr("coalesce_meter", pc.coalesce_meter);
         pr("code_readahead", pc.code_readahead + 2 * pc.code_readahead_random);

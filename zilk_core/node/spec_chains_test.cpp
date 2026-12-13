@@ -3971,6 +3971,14 @@ Bytes fan_runtime(const evmc::address& leaf, uint8_t n) {
 const Bytes kKvRuntime{0x5f, 0x35, 0x60, 0x0a, 0x57, 0x60, 0x07, 0x5f, 0x55, 0x00, 0x5b, 0x5f, 0x54, 0x60, 0x01, 0x55, 0x00};
 constexpr uint64_t kKvSetGas = 43'123, kKvCopyGas = 45'240, kKvCopyAgainGas = 25'340;
 
+//! No calldata: slot 0 = 7 (kKvSetGas). With calldata: slot 0 non-zero -> STOP (23,151 gas); zero -> SLOAD in a loop
+//! until the gas is gone (only a walk sees that: it reads the pre-block 0 while the pass reads an earlier tx's 7).
+//! PUSH0 CALLDATALOAD PUSH1 10 JUMPI | PUSH1 7 PUSH0 SSTORE STOP | JUMPDEST PUSH0 SLOAD PUSH1 23 JUMPI |
+//! JUMPDEST PUSH0 SLOAD POP PUSH1 16 JUMP | JUMPDEST STOP
+const Bytes kGateRuntime{0x5f, 0x35, 0x60, 0x0a, 0x57, 0x60, 0x07, 0x5f, 0x55, 0x00, 0x5b, 0x5f, 0x54,
+                         0x60, 0x17, 0x57, 0x5b, 0x5f, 0x54, 0x50, 0x60, 0x10, 0x56, 0x5b, 0x00};
+constexpr uint64_t kGateReadGas = 23'151;
+
 //! CALL leaf() with a 32-byte answer; a non-zero answer (only a skipped call's placeholder: the leaf returns nothing)
 //! loops with no storage, call, keccak or log instruction until the gas is gone; else INVALID. Either way the whole
 //! gas limit is used.
@@ -3999,7 +4007,7 @@ struct FanRig {
     Rigs rigs;
     std::vector<evmc::address> senders;
     std::vector<uint64_t> nonces;
-    evmc::address leaf, fan, kv, spin, fan8;
+    evmc::address leaf, fan, kv, spin, fan8, gate;
     static constexpr uint8_t kSmallRounds = 8;  //!< fan8: 24 calls, under the default wide-at
     static constexpr uint8_t kRounds = 48;
     static constexpr uint64_t kFanGas = 1'000'000;
@@ -4060,7 +4068,7 @@ struct FanRig {
         return outs;
     }
 
-    //! Funds the senders and deploys the leaf (sender 0), the fan (1), the kv (3), the spin (4) and the fan8 (5).
+    //! Funds the senders and deploys the leaf (sender 0), the fan (1), the kv (3), the spin (4), the fan8 (5), the gate (2).
     void deploy() {
         for (uint64_t i = 0; i < 6; ++i) senders.push_back(acct(1200 + i));
         nonces.assign(senders.size(), 0);
@@ -4069,8 +4077,9 @@ struct FanRig {
         kv = silkworm::create_address(senders[3], 0);
         spin = silkworm::create_address(senders[4], 0);
         fan8 = silkworm::create_address(senders[5], 0);
+        gate = silkworm::create_address(senders[2], 0);
         rigs.universe = senders;
-        for (const auto& a : {leaf, fan, kv, spin, fan8}) rigs.universe.push_back(a);
+        for (const auto& a : {leaf, fan, kv, spin, fan8, gate}) rigs.universe.push_back(a);
         rigs.fund(senders);
         const auto [leaf_init, leaf_gas] = deploy_of(kLeafRuntime);
         const auto [fan_init, fan_gas] = deploy_of(fan_runtime(leaf, kRounds));
@@ -4083,9 +4092,10 @@ struct FanRig {
         const auto [kv_init, kv_gas] = deploy_of(kKvRuntime);
         const auto [spin_init, spin_gas] = deploy_of(spin_runtime(leaf));
         const auto [fan8_init, fan8_gas] = deploy_of(fan_runtime(leaf, kSmallRounds));
+        const auto [gate_init, gate_gas] = deploy_of(kGateRuntime);
         (void)run({create(0, leaf_init), create(1, fan_init), create(3, kv_init), create(4, spin_init),
-                   create(5, fan8_init)},
-                  {leaf_gas, fan_gas, kv_gas, spin_gas, fan8_gas}, {true, true, true, true, true});
+                   create(5, fan8_init), create(2, gate_init)},
+                  {leaf_gas, fan_gas, kv_gas, spin_gas, fan8_gas, gate_gas}, {true, true, true, true, true, true});
     }
 
     struct Txs {
@@ -4387,4 +4397,42 @@ TEST_CASE("BlockPipeline: --nocap-ahead-adapt: a kind that stalled the pass and 
         CHECK(o[1].us.nocap_ahead_txs == walked);
         CHECK(o[1].us.nocap_ahead_skip == 1 - walked);
     }
+}
+
+TEST_CASE("BlockPipeline: --nocap-ahead-adapt: a walk the pass cuts short gives no verdict on its kind: it is walked again, "
+          "from the pass's start",
+          "[node][spec][pipeline][race][nocap-ahead]") {
+    FanRig f;
+    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 30'000'000, .exec_start_cap_ms = 1,
+                  .race_serial = true};
+    on.nocap_ahead = true;
+    on.nocap_ahead_adapt = true;
+    f.rigs.add("control", {.workers = 4, .reuse = 2});
+    f.rigs.add("adapt", on);
+    f.deploy();
+    for (auto& r : f.rigs.rigs) {
+        r->probe->slow_us.store(60'000);
+        r->hooks.nocap_ahead_hold_us = 3'000;  // a stall for the pass; far shorter than the walk's loop
+    }
+    // Block 1: tx 0 sets slot 0. Tx 1 (held on its worker): the pass reads 7 and stops; its walk, one frame, reads the
+    // pre-block 0 and loops over SLOAD until the pass has run the tx and stops it. Every frame the walk queued was
+    // taken, it found no loop of calls and next to no reads -- and it says nothing: it did not end by itself.
+    for (auto& r : f.rigs.rigs) r->probe->slow_at.store(1);
+    FanRig::Txs b1;
+    b1.push(f.call(5, f.gate, 0, 60'000, /*data=*/false), kKvSetGas, true);
+    b1.push(f.call(2, f.gate, 0, FanRig::kSpinGas), kGateReadGas, true);
+    f.transfers(b1, {0, 1});
+    const auto o1 = f.run(b1.txs, b1.used, b1.ok);
+    CHECK(o1[1].us.nocap_ahead_txs == 1);
+    CHECK(o1[1].us.nocap_ahead_early == 0);  // a kind not seen yet
+    CHECK(o1[1].us.nocap_ahead_jobs == 1);
+    // Block 2: the kind stalled the pass and nothing counts against it.
+    for (auto& r : f.rigs.rigs) r->probe->slow_at.store(0);
+    FanRig::Txs b2;
+    b2.push(f.call(2, f.gate, 0, FanRig::kSpinGas), kGateReadGas, true);
+    f.transfers(b2, {0, 1, 5});
+    const auto o2 = f.run(b2.txs, b2.used, b2.ok);
+    CHECK(o2[1].us.nocap_ahead_skip == 0);
+    CHECK(o2[1].us.nocap_ahead_txs == 1);
+    CHECK(o2[1].us.nocap_ahead_early == 1);
 }
