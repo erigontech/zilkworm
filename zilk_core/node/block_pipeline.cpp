@@ -1833,10 +1833,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         const bool rebase_acct = cfg_.rebase_acct_random ? rebase_acct_arm(block.header.number) : cfg_.rebase_acct;
         if (cfg_.rebase_acct || cfg_.rebase_acct_random) out.rebase_acct_arm = rebase_acct;
         state.set_rebase_acct(rebase_acct);
-        // --loop-code-ref: the block's arm, before its first code read; random draws by the number.
-        const bool loop_code_ref = cfg_.loop_code_ref_random ? loop_code_ref_arm(block.header.number) : cfg_.loop_code_ref;
-        if (cfg_.loop_code_ref || cfg_.loop_code_ref_random) out.loop_code_ref_arm = loop_code_ref;
-        state.set_code_ref(loop_code_ref);
 
         // Ancestors, for BLOCKHASH and for check_root's prev-root lookup. The cache has them from the
         // previous block when its head is this block's parent (ancestor_cache.hpp); otherwise they

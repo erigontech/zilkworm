@@ -45,7 +45,6 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
     X(kWarmReadsSalt, 0x4f1bbcd6c0e7a2d3ull) \
     X(kExtentPrefaultSalt, 0x7e2a91c4b3d6508full) \
     X(kReadMemoSalt, 0x3a8f05c5d1b7e94dull) \
-    X(kLoopCodeRefSalt, 0x58cb4e2d7f109a61ull) \
     X(kExecStartCapSalt, 0x6a09e667f3bcc909ull) \
     X(kCapAdaptSalt, 0xbb92f421d766b8f7ull) \
     X(kCapAdaptAbSalt, 0x3189275bf169f598ull) \
@@ -89,8 +88,6 @@ inline uint64_t cap_adapt_coin(uint64_t block_number) noexcept { return splitmix
 inline bool cap_adapt_ab_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kCapAdaptAbSalt) & 1) != 0;
 }
-//! --loop-code-ref random: the block's arm (1 = code bodies kept by reference).
-inline bool loop_code_ref_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kLoopCodeRefSalt) & 1) != 0; }
 //! --map3-async random: the block's arm (1 = the third round's map is filled off the engine thread).
 inline bool map3_async_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kMap3AsyncSalt) & 1) != 0; }
 //! --fed-defer random: the block's arm (1 = the fed hook's third-round supersede waits for map3_'s readers).
