@@ -385,6 +385,9 @@ class BlockPipeline {
         //! levels per block), adapt (a level learned per gas bucket), adapt-ab (per block either adapt's level or the
         //! fixed cap): CapMode and the choice in cap_adapt.hpp. All but fixed leave cap_arm/cap_level/cap_bucket.
         CapMode exec_start_cap{CapMode::kFixed};
+        //! --exec-start-cap adapt/adapt-ab: where the learner's table persists across restarts (the --cache-persist
+        //! dir's cap-adapt.bin, which the CLI derives). Empty = no persistence.
+        std::string exec_cap_table;
         //! Release the serial execution once the speculative pass has run this long, instead of waiting for the
         //! slowest worker; the rest keep running alongside it. With the race (--spec-race) the release is at this
         //! cap (4 ms when it is unset). 0 = no cap.
@@ -965,6 +968,12 @@ class BlockPipeline {
     //! the entries go in while no other thread can read the cache, and a load
     //! that fails part-way leaves it as a cold start left it (empty, tagged).
     SharedNodesIo load_shared_nodes(const std::filesystem::path& dir);
+
+    //! --exec-start-cap adapt/adapt-ab: the learner's table across a restart (CapAdapt::load: a corrupt file
+    //! leaves a fresh table and says why). Load startup only, before the engine serves a payload; save at stop
+    //! and every 100 blocks (the engine's own thread), after it has stopped serving.
+    bool load_cap_adapt(const std::filesystem::path& file, std::string& why);
+    bool save_cap_adapt(const std::filesystem::path& file, std::string& why);
 
     //! Streams the shared node cache into <dir>, tagged with the head it is at,
     //! and deletes the dumps of other heads. Shutdown only, after the engine has

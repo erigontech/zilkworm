@@ -89,7 +89,8 @@ inline bool read_memo_arm(uint64_t block_number) noexcept { return (splitmix64(b
 inline uint64_t exec_start_cap_arm(uint64_t block_number, uint64_t n) noexcept {
     return splitmix64(block_number ^ kExecStartCapSalt) % n;
 }
-//! --exec-start-cap adapt: the block's explore coin (one in ten explores; bit 32 picks the direction).
+//! --exec-start-cap adapt: the block's explore coin (25% until the best's neighbours are sampled, then 10%; bit 32
+//! picks the direction).
 inline uint64_t cap_adapt_coin(uint64_t block_number) noexcept { return splitmix64(block_number ^ kCapAdaptSalt); }
 //! --exec-start-cap adapt-ab: the block's arm (1 = adapt's level, 0 = the fixed cap).
 inline bool cap_adapt_ab_arm(uint64_t block_number) noexcept {
