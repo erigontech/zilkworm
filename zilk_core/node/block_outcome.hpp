@@ -104,8 +104,6 @@ struct Outcome {
         uint32_t spec_chains{0}, spec_busy_ms{0}, spec_last_ms{0}, spec_left_out{0};
         //! spec_left_out split (plan 6 idea 0): chains over a worker's cap, and claimable ones no worker took.
         uint32_t spec_left_out_over_cap{0}, spec_left_out_unclaimed{0};
-        //! --overcap-chains: the chains admitted with their declared gas over the cap, and the transactions of them the pass ran.
-        uint32_t overcap_chains{0}, overcap_txs_run{0};
         //! --chain-warm: warm-only runs started, their reads that reached mdbx (the cache fills), their summed wall (us).
         uint32_t chain_warm_txs{0}, chain_warm_reads{0}, chain_warm_us{0};
         //! --nocap-ahead: transactions walked (of them before the pass arrived), frames run, calls over a cap, reads
@@ -120,8 +118,6 @@ struct Outcome {
         uint32_t nocap_ahead_wide{0}, nocap_ahead_cut{0};
         //! --nocap-ahead-adapt: uncaptured txs of a kind known not to be worth a walk; the walkers' read latency (EWMA, us).
         uint32_t nocap_ahead_skip{0}, nocap_ahead_lat_us{0};
-        //! --pool-senders: the senders the pool gave the front pass, and the 1/64 recomputes that disagreed (0 expected).
-        uint32_t pool_sender_hits{0}, pool_sender_bad{0};
         //! The pass's tail: when half and nine tenths of the captures had published (spec_t50_us/spec_t90_us).
         uint32_t spec_t50_us{0}, spec_t90_us{0};
         //! What the pass had to work through, its tail, the misses and the race's waits
@@ -158,11 +154,6 @@ struct Outcome {
             uint32_t mode{0}, predicted{0}, queued{0}, run{0}, held{0}, failed{0}, missed{0}, false_pred{0}, stolen{0},
                      late{0}, fed{0}, dead{0}, unmodelled{0}, gas_out{0}, gas_in{0}, heavy{0}, stop_us{0}, map_us{0},
                      begin_us{0}, wait_us{0}, check_us{0};
-            //! The grace (--respec-claim-grace-us), beside `stolen`: queued second captures the serial pass gave the
-            //! threads a moment to claim (grace_n), of which a thread took within it (grace_claimed -- the pass then
-            //! waits for the run instead of executing the transaction), and the time those waits took (grace_us,
-            //! inside wait_us as well: the waits spend one budget).
-            uint32_t grace_n{0}, grace_claimed{0}, grace_us{0};
             //! The late sweep (--respec-late-sweep), beside `predicted`/`queued`: first captures that published after
             //! the cap and were predicted by the sweep kept going (late_txs -- ones the serial pass had already
             //! passed among them: their versions go into the maps, no job is queued), of which those queued to
@@ -492,9 +483,6 @@ struct Outcome {
     //! --exec-start-cap random|adapt: the arm (1 random, 2 adapt), the level's index (0..3) and the block's gas
     //! bucket (0..7); unset under the fixed mode.
     std::optional<uint8_t> cap_arm, cap_level, cap_bucket;
-    //! The width --io-width-choices drew for this block (the cap on its prefetch readers and warm threads); unset
-    //! without the flag.
-    std::optional<unsigned> io_w;
     //! --warm-stream (flag on or random, speculated block): the arm and its counters; unset otherwise.
     struct WarmStream {
         bool arm{false};
@@ -539,8 +527,6 @@ struct Outcome {
     std::optional<bool> code_ra_arm;
     //! The block's --extent-prefault arm when the flag is off, slots or random (0 = off, 1 = on, 2 = slots).
     std::optional<uint8_t> extent_pf_arm;
-    //! The block's --overcap-chains arm when the flag is on or random and the block was speculated; unset otherwise.
-    std::optional<bool> overcap_arm;
     //! The block's --chain-warm arm when the flag is on or random and the block was speculated; unset otherwise.
     std::optional<bool> chain_warm_arm;
     //! The block's --nocap-ahead arm when the flag is on or random and the block has a reuse table; unset otherwise.
@@ -550,11 +536,6 @@ struct Outcome {
     //! The block's --precompile-cache arm when the flag is on or random; unset otherwise.
     std::optional<bool> pcache_arm;
     std::optional<bool> sweep_in_wait_arm;  //!< --sweep-in-wait off|on|random: 1 = the block's captures were prepared in the wait
-    //! The block's --pool-senders arm when the flag is on or random and a front pass ran; unset otherwise.
-    std::optional<bool> pool_senders_arm;
-    //! The block's --respec-plan-begin-early arm when the flag is on or random; unset otherwise. 1: the plan's
-    //! set-up ran in the spec barrier's wait.
-    std::optional<bool> plan_begin_early_arm;
     //! The block's --warm-reads arm when the flag is late or random (1 = the read-only paths warm after the reply); unset
     //! otherwise.
     std::optional<bool> warm_reads_arm;
@@ -574,16 +555,6 @@ struct Outcome {
         uint64_t busy_us{0};
     };
     std::optional<PassAhead> pa;
-    //! The block's --walker-never random arm; unset otherwise.
-    std::optional<bool> wn_arm;
-    //! --walker-never armed (ReuseTable::WalkerNever): captures published, the pass's checks held / failed, runs the
-    //! pass took first, captures taken back and run again (the map moved), the walker's wall (us), the gas its
-    //! published captures used.
-    struct WalkerNever {
-        uint32_t run{0}, held{0}, failed{0}, late{0}, redo{0};
-        uint64_t us{0}, gas{0};
-    };
-    std::optional<WalkerNever> wn;
     //! Reuse of the speculative pass (ReuseTable::Stats); used = a table existed
     //! -- or, after a fallback, did: the re-run has none of its own, so it
     //! carries the first run's figures and both flags.

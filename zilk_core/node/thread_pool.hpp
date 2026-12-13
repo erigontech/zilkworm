@@ -19,8 +19,6 @@
 #include <utility>
 #include <vector>
 
-#include <zilk_core/node/prewake.hpp>
-
 #ifdef __linux__
 #include <sched.h>
 #include <sys/syscall.h>
@@ -62,10 +60,7 @@ inline void restore_startup() noexcept {}
 
 class ThreadPool {
   public:
-    //! `prewake`: --prewake's waker (null when off). An idle worker it nudges spins
-    //! kPrewakeSpinUs on its core and waits again; a worker inside a batch ignores it.
-    explicit ThreadPool(unsigned threads, Prewake* prewake = nullptr) : prewake_{prewake}, tids_(threads) {
-        if (prewake_ != nullptr) prewake_->attach(cv_, threads);
+    explicit ThreadPool(unsigned threads) : tids_(threads) {
         for (unsigned i = 0; i < threads; ++i) workers_.emplace_back([this, i] { run(i); });
     }
     ~ThreadPool() {
@@ -195,26 +190,13 @@ class ThreadPool {
 #ifdef __linux__
         tids_[i].store(static_cast<int>(::syscall(SYS_gettid)), std::memory_order_relaxed);
 #endif
-        uint64_t seen = 0, prewake_seen = 0;
-        const auto nudged = [&] { return prewake_ != nullptr && prewake_->nudged(prewake_seen); };
+        uint64_t seen = 0;
         for (;;) {
             Batch* b = nullptr;
             {
                 std::unique_lock lk{mu_};
-                cv_.wait(lk, [&] { return stop_ || generation_.load(std::memory_order_relaxed) != seen || nudged(); });
+                cv_.wait(lk, [&] { return stop_ || generation_.load(std::memory_order_relaxed) != seen; });
                 if (stop_) return;
-                if (generation_.load(std::memory_order_relaxed) == seen) {  // nudged and no batch: spin
-                    prewake_seen = prewake_->epoch();
-                    prewake_->note_spin();
-                    lk.unlock();  // never spin under the pool's lock
-                    // Poll in slices: a batch published mid-spin starts at once, never after the spin.
-                    const auto end = std::chrono::steady_clock::now() + std::chrono::microseconds(kPrewakeSpinUs);
-                    while (generation_.load(std::memory_order_relaxed) == seen &&
-                           std::chrono::steady_clock::now() < end) {
-                        prewake_spin_us(kPrewakeSpinSliceUs);
-                    }
-                    continue;
-                }
                 seen = generation_.load(std::memory_order_relaxed);
                 b = batch_;
                 if (b != nullptr) b->active.fetch_add(1);  // under the lock: the caller cannot be past unpublishing
@@ -225,8 +207,6 @@ class ThreadPool {
                     std::lock_guard lk{mu_};
                     done_cv_.notify_all();
                 }
-                // A wake that landed while this worker was busy was for nothing: it was runnable all along.
-                if (prewake_ != nullptr) prewake_seen = prewake_->epoch();
             }
         }
     }
@@ -267,13 +247,12 @@ class ThreadPool {
         if (t.joinable()) t.join();
     }
 
-    Prewake* prewake_{nullptr};
     std::vector<std::atomic<int>> tids_;
     std::vector<std::thread> workers_;
     std::mutex mu_;
     std::condition_variable cv_, done_cv_;
     Batch* batch_{nullptr};
-    std::atomic<uint64_t> generation_{0};  //!< atomic so a prewake spin can poll it without the lock
+    std::atomic<uint64_t> generation_{0};
     bool stop_{false};
 
     std::mutex errand_mu_;

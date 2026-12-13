@@ -5,8 +5,7 @@
 //
 // The first half drives SpecChains alone: the chains of a block (one per sender, its transactions in index order), their
 // claim order (heaviest first by the sum of their gas limits, ties by the first index), the bound of e1a1a585 held at the
-// claim (a worker never takes more than the cap of gas limits; a chain whose own sum is over it is left out as a whole -- or,
-// admitted, charged the cap, so that only a fresh worker takes it and its gas used is what stops it; one
+// claim (a worker never takes more than the cap of gas limits; a chain whose own sum is over it is left out as a whole; one
 // that does not fit what is left of a worker's cap is left for another, and only one that no worker could take is left out
 // and counted), and the claim under threads: across thousands of random blocks, with workers that stop at random, every
 // transaction of a chain that was claimed is run once, in order, on one thread, or is given back (unqueued) -- none is lost,
@@ -116,9 +115,8 @@ Expected expect(const std::vector<Tx>& txs, uint64_t cap) {
 }
 
 //! A plan over `txs`, offered in `order`.
-std::unique_ptr<SpecChains> plan_of(const std::vector<Tx>& txs, uint64_t cap, std::mt19937_64* shuffle = nullptr,
-                                     bool admit_over_cap = false) {
-    auto p = std::make_unique<SpecChains>(cap, admit_over_cap);
+std::unique_ptr<SpecChains> plan_of(const std::vector<Tx>& txs, uint64_t cap, std::mt19937_64* shuffle = nullptr) {
+    auto p = std::make_unique<SpecChains>(cap);
     std::vector<Tx> offered = txs;
     if (shuffle != nullptr) std::shuffle(offered.begin(), offered.end(), *shuffle);
     for (const Tx& t : offered) p->add(t.index, who(t.sender), t.gas);
@@ -221,46 +219,6 @@ TEST_CASE("SpecChains: the plan is what the plain way of grouping says, for rand
     }
 }
 
-TEST_CASE("SpecChains: admitting the chains over the cap keeps every chain claimable, charged the cap and marked",
-          "[node][spec][chains][cap]") {
-    std::mt19937_64 rng{silkworm::test::soak_seed(1001)};
-    size_t rounds_with_over = 0;
-    for (int round = 0; round < 300; ++round) {
-        const size_t n = rng() % 150;
-        const size_t senders = 1 + rng() % 40;
-        const uint64_t cap = 1 + rng() % 1'000'000;
-        const auto txs = random_block(rng, n, senders, 500'000);
-        const auto want = expect(txs, cap);
-        const auto p = plan_of(txs, cap, &rng, /*admit_over_cap=*/true);
-        INFO("round " << round << ", " << n << " transactions, " << senders << " senders, cap " << cap);
-        CHECK(p->chains() == want.built);
-        CHECK(p->over_cap_chains() == 0);
-        CHECK(p->claimable_chains() == want.built);
-        CHECK(p->claimable_txs() == n);
-        CHECK(p->admitted_over_cap_chains() == want.over.size());
-        // Every chain is in the order once, charged the lesser of its declared gas and the cap, marked exactly when it
-        // was over it, its transactions in index order; the order is by the charged gas.
-        std::map<size_t, const Expected::Chain*> by_first;
-        for (const auto& c : want.claimable) by_first[c.first] = &c;
-        for (const auto& c : want.over) by_first[c.first] = &c;
-        const auto order = p->in_claim_order();
-        REQUIRE(order.size() == by_first.size());
-        for (size_t k = 0; k < order.size(); ++k) {
-            const auto& c = order[k];
-            const auto* w = by_first.at(c.first);
-            CHECK(c.gas == std::min<uint64_t>(w->gas, cap));
-            CHECK(c.over_cap == (w->gas > cap));
-            CHECK(to_vec(p->indices(c)) == w->indices);
-            if (k > 0) {
-                const auto& a = order[k - 1];
-                CHECK((a.gas > c.gas || (a.gas == c.gas && a.first < c.first)));
-            }
-        }
-        if (!want.over.empty()) ++rounds_with_over;
-    }
-    CHECK(rounds_with_over > 100);
-}
-
 TEST_CASE("SpecChains: no transactions, one transaction, and gas limits that overflow a sum", "[node][spec][chains]") {
     SECTION("nothing offered") {
         const auto p = plan_of({}, 100);
@@ -316,46 +274,6 @@ TEST_CASE("SpecChains: a chain over the cap is left out as a whole, and counted"
     CHECK(p->claim(other) == nullptr);
     CHECK(p->unclaimed_chains() == 0);
     CHECK(p->left_out_chains() == 1);
-}
-
-TEST_CASE("SpecChains: a chain over the cap is admitted charged the whole cap, so only a fresh worker takes it",
-          "[node][spec][chains][cap]") {
-    // X: 60 + 70 = 130 over a cap of 100, though each transaction is within it. Y: 40, Z: 60. Admitting X gives it to the
-    // first worker with nothing taken, and its gas is the cap: that worker can take nothing else.
-    const auto p = plan_of({{0, 1, 60}, {1, 2, 40}, {2, 1, 70}, {3, 3, 60}}, 100, nullptr, /*admit_over_cap=*/true);
-    CHECK(p->chains() == 3);
-    CHECK(p->over_cap_chains() == 0);
-    CHECK(p->over_cap_txs() == 0);
-    CHECK(p->admitted_over_cap_chains() == 1);
-    CHECK(p->claimable_chains() == 3);
-    CHECK(p->claimable_txs() == 4);
-    // First in claim order (the cap), marked, its transactions in index order; charged the cap.
-    const auto& x = p->in_claim_order()[0];
-    CHECK(x.over_cap);
-    CHECK(x.gas == 100);
-    CHECK(x.first == 0);
-    CHECK(to_vec(p->indices(x)) == std::vector<size_t>{0, 2});
-    SpecChains::Claimer fresh;
-    const auto* got = p->claim(fresh);
-    REQUIRE(got != nullptr);
-    CHECK(got->first == x.first);
-    CHECK(fresh.gas == 100);
-    CHECK(p->claim(fresh) == nullptr);  // no room left at all
-    // A worker that has taken something never takes X: the second claims what it fits, the third gets the rest.
-    SpecChains::Claimer second, third;
-    const auto* y = p->claim(second);
-    REQUIRE(y != nullptr);
-    CHECK(y->first == 3);  // Z 60, then Y 40 makes exactly the cap
-    const auto* y2 = p->claim(second);
-    REQUIRE(y2 != nullptr);
-    CHECK(y2->first == 1);
-    CHECK(p->claim(second) == nullptr);
-    CHECK(p->claim(third) == nullptr);
-    CHECK(p->unclaimed_chains() == 0);
-    CHECK(p->left_out_chains() == 0);
-    // The stop's rule: used gas past the cap, exactly the cap not.
-    CHECK_FALSE(SpecChains::used_past_cap(100, 100));
-    CHECK(SpecChains::used_past_cap(101, 100));
 }
 
 TEST_CASE("SpecChains: a chain that does not fit what is left of a worker's cap is left for another worker",
@@ -491,13 +409,11 @@ TEST_CASE("SpecChains: across thousands of random blocks, with workers that stop
           "[node][spec][chains][race]") {
     constexpr int kRounds = 2500;
     std::mt19937_64 rng{silkworm::test::soak_seed(12345)};
-    size_t with_cancel = 0, with_left_out = 0, with_unclaimed = 0, with_over_cap = 0, admitted_rounds = 0,
-        rounds_all_ran = 0;
+    size_t with_cancel = 0, with_left_out = 0, with_unclaimed = 0, with_over_cap = 0, rounds_all_ran = 0;
     for (int round = 0; round < kRounds; ++round) {
         const size_t n = 1 + rng() % 120;
         const size_t senders = 1 + rng() % 30;
         const unsigned workers = 1 + static_cast<unsigned>(rng() % 12);
-        const bool admit = round % 3 == 1;  // --overcap-chains: a third of the blocks admit the chains over the cap
         // A cap that holds everything, one that holds a few chains, and one that holds less than a chain.
         const uint64_t cap = round % 4 == 0   ? UINT64_MAX
                              : round % 4 == 1 ? 100'000 + rng() % 400'000
@@ -505,7 +421,7 @@ TEST_CASE("SpecChains: across thousands of random blocks, with workers that stop
                                               : 21'000 + rng() % 90'000;
         const auto txs = random_block(rng, n, senders, cap == UINT64_MAX ? 500'000 : cap);
         const auto want = expect(txs, cap);
-        const auto plan = plan_of(txs, cap, &rng, admit);
+        const auto plan = plan_of(txs, cap, &rng);
         // 0: no stop; 1: a stop before any worker starts; 2: a stop after some transaction, by whichever runs it
         const int cancel_mode = round % 5 == 3 ? 2 : round % 17 == 0 ? 1 : 0;
         const size_t cancel_after = 1 + rng() % (n + 1);
@@ -583,8 +499,6 @@ TEST_CASE("SpecChains: across thousands of random blocks, with workers that stop
         // A chain is run by one thread, in order, from its first transaction on: what ran is a prefix of it.
         for (const auto& c : plan->in_claim_order()) {
             const auto idx = plan->indices(c);
-            CHECK_FALSE((c.over_cap && !admit));  // only an admitting plan has them
-            if (c.over_cap) CHECK(c.gas == cap);  // charged the cap: one fresh worker's whole share
             bool gap = false;
             int thread = -1, seq = -1;
             for (const size_t i : idx) {
@@ -615,9 +529,7 @@ TEST_CASE("SpecChains: across thousands of random blocks, with workers that stop
         }
         CHECK(taken + plan->unclaimed_chains() == plan->claimable_chains());
         CHECK(plan->left_out_chains() == plan->over_cap_chains() + plan->unclaimed_chains());
-        CHECK(plan->admitted_over_cap_chains() == (admit ? want.over.size() : 0u));
         if (!want.over.empty()) ++with_over_cap;
-        if (admit && !want.over.empty()) ++admitted_rounds;
         if (plan->unclaimed_chains() != 0) ++with_unclaimed;
         if (plan->left_out_chains() != 0) ++with_left_out;
         if (cancel_mode != 0) ++with_cancel;
@@ -637,12 +549,10 @@ TEST_CASE("SpecChains: across thousands of random blocks, with workers that stop
         if (cancel_mode == 1) CHECK(ran == 0);
     }
     // The generator exercised what it was meant to.
-    INFO(with_cancel << " with a stop, " << with_over_cap << " with a chain over the cap, " << admitted_rounds
-                     << " of them admitted, " << with_unclaimed << " with a chain nobody could take, " << rounds_all_ran
-                     << " in which everything ran");
+    INFO(with_cancel << " with a stop, " << with_over_cap << " with a chain over the cap, " << with_unclaimed
+                     << " with a chain nobody could take, " << rounds_all_ran << " in which everything ran");
     CHECK(with_cancel > 300);
     CHECK(with_over_cap > 100);
-    CHECK(admitted_rounds > 30);
     CHECK(with_unclaimed > 50);
     CHECK(rounds_all_ran > 500);
 }
@@ -944,9 +854,7 @@ struct RigOptions {
     uint32_t race_wait_us{0};         //!< Config::spec_race_wait_us (0: the default 2000)
     uint32_t race_budget_us{0};       //!< Config::spec_race_budget_us (0: the default 6000)
     uint32_t race_run_cap_us{0};      //!< Config::spec_race_run_cap_us (0: the default 200'000)
-    uint32_t exec_start_cap_ms{0};    //!< Config::exec_start_cap_ms (0: the race's default 4 ms release)
-    std::optional<uint32_t> exec_start_cap_us;  //!< Config::exec_start_cap_us (unset: the ms cap)
-    std::vector<uint32_t> exec_start_cap_us_choices;  //!< Config::exec_start_cap_us_choices (empty: off)
+    std::optional<uint32_t> exec_start_cap_us;  //!< Config::exec_start_cap_us (unset: the race's default)
     bool respec{false};  //!< Config::respec; its threads default to Config's
     unsigned respec_threads{0};        //!< Config::respec_threads (0: the default 8)
     uint32_t respec_wait_budget_us{0};  //!< Config::respec_wait_budget_us (0: the default 6000)
@@ -955,11 +863,9 @@ struct RigOptions {
     uint8_t respec_rounds{0};           //!< Config::respec_rounds (0: the default 2)
     bool map3_async{false};             //!< Config::map3_async (needs 3 rounds)
     bool fed_defer{false};              //!< Config::fed_defer (needs 3 rounds)
-    uint32_t respec_claim_grace_us{0};  //!< Config::respec_claim_grace_us (0: the pass takes a queued job at once)
     bool witness{true};
     bool ancestor_cache{true};
     unsigned prefetch_threads{4};    //!< Config::prefetch_threads
-    std::vector<unsigned> io_width_choices;  //!< Config::io_width_choices (empty: off)
     bool rwo{false};                 //!< Config::root_writes_only (with witness_defer)
     bool skip_warmed{false};         //!< Config::prefetch_skip_warmed
     bool read_probe{false};  //!< TestHooks::spec_read_probe_for_test is set (to Probe::read)
@@ -968,10 +874,6 @@ struct RigOptions {
     bool race_serial_random{false};  //!< Config::spec_race_serial_random
     bool pass_ahead{false};          //!< Config::pass_ahead
     bool pass_ahead_random{false};   //!< Config::pass_ahead_random
-    bool walker_never{false};        //!< Config::walker_never
-    bool walker_never_random{false}; //!< Config::walker_never_random
-    bool overcap{false};             //!< Config::overcap_chains
-    bool overcap_random{false};      //!< Config::overcap_chains_random
     uint64_t base_gas_limit{0};      //!< block 1's gas limit (0: base_header's 30,000,000)
     bool chain_warm{false};          //!< Config::chain_warm
     bool chain_warm_random{false};   //!< Config::chain_warm_random
@@ -1027,10 +929,7 @@ struct Rig {
         if (o.race_wait_us != 0) pc.spec_race_wait_us = o.race_wait_us;
         if (o.race_budget_us != 0) pc.spec_race_budget_us = o.race_budget_us;
         if (o.race_run_cap_us != 0) pc.spec_race_run_cap_us = o.race_run_cap_us;
-        pc.exec_start_cap_ms = o.exec_start_cap_ms;
         pc.exec_start_cap_us = o.exec_start_cap_us;
-        pc.exec_start_cap_us_choices = o.exec_start_cap_us_choices;
-        pc.io_width_choices = o.io_width_choices;
         pc.respec = o.respec;
         if (o.respec_threads != 0) pc.respec_threads = o.respec_threads;
         if (o.respec_wait_budget_us != 0) pc.respec_wait_budget_us = o.respec_wait_budget_us;
@@ -1039,7 +938,6 @@ struct Rig {
         if (o.respec_rounds != 0) pc.respec_rounds = o.respec_rounds;
         pc.map3_async = o.map3_async;
         pc.fed_defer = o.fed_defer;
-        pc.respec_claim_grace_us = o.respec_claim_grace_us;
         pc.spec_race_serial = o.race_serial;
         pc.spec_race_serial_random = o.race_serial_random;
         pc.pass_ahead = o.pass_ahead;
@@ -1051,10 +949,6 @@ struct Rig {
         pc.nocap_ahead_wide_at = o.nocap_ahead_wide_at;
         pc.nocap_ahead_adapt = o.nocap_ahead_adapt;
         pc.nocap_ahead_adapt_random = o.nocap_ahead_adapt_random;
-        pc.walker_never = o.walker_never;
-        pc.walker_never_random = o.walker_never_random;
-        pc.overcap_chains = o.overcap;
-        pc.overcap_chains_random = o.overcap_random;
         pc.chain_warm = o.chain_warm;
         pc.chain_warm_random = o.chain_warm_random;
         pc.warm_stream = o.warm_stream;
@@ -1853,95 +1747,6 @@ TEST_CASE("BlockPipeline with --scout-miss-budget: a chain inside its budget nev
     CHECK(budgeted.us.scout_keys < v1.us.scout_keys);  // the budget's misses were read, not queued
 }
 
-TEST_CASE("BlockPipeline: --overcap-chains admits a chain whose declared gas is over the limit, clamped, and the block is "
-          "the one without it",
-          "[node][spec][pipeline][cap]") {
-    // Three workers. X's two transfers declare 20,000,000 each (40,000,000 together, over the block's 30,000,000) but use
-    // 21,000: a valid block. Off, X is left out whole and has no capture; on, one fresh worker takes it charged the whole
-    // limit, runs both and captures both. Random draws the arm by the block's number.
-    Rigs rigs;
-    rigs.add("overcap_off", {.workers = 3});
-    rigs.add("overcap_on", {.workers = 3, .overcap = true});
-    rigs.add("overcap_random", {.workers = 3, .overcap_random = true});
-    std::vector<evmc::address> who_;
-    for (uint64_t i = 0; i < 6; ++i) who_.push_back(acct(700 + i));
-    const evmc::address &X = who_[0], &A = who_[1], &B = who_[2], &L = who_[3], &M = who_[4], &N = who_[5];
-    rigs.universe = who_;
-    rigs.fund(who_);
-    constexpr uint64_t kBig = 20'000'000;
-    size_t random_on = 0, random_off = 0;
-    for (int round = 0; round < 6; ++round) {
-        const uint64_t fresh = 9500 + static_cast<uint64_t>(round) * 100;
-        const std::vector<silkworm::Transaction> txs{
-            make_tx(X, static_cast<uint64_t>(round) * 2, acct(fresh + 0), 1, kBig),      // 0: X, 40,000,000 declared
-            make_tx(A, static_cast<uint64_t>(round), acct(fresh + 1), 1, kBig),          // 1
-            make_tx(X, static_cast<uint64_t>(round) * 2 + 1, acct(fresh + 2), 1, kBig),  // 2
-            make_tx(B, static_cast<uint64_t>(round), acct(fresh + 3), 1, kBig),          // 3
-            make_tx(L, static_cast<uint64_t>(round), acct(fresh + 4)),                   // 4
-            make_tx(M, static_cast<uint64_t>(round), acct(fresh + 5)),                   // 5
-            make_tx(N, static_cast<uint64_t>(round), acct(fresh + 6)),                   // 6
-        };
-        const uint64_t number = rigs.number + 1;
-        const auto outs = rigs.run_valid({}, txs);  // every rig: the same root, witness and state
-        INFO("round " << round << ", block " << number);
-        CHECK(outs[0].us.spec_chains == 6);
-        CHECK(outs[0].us.spec_left_out == 1);
-        CHECK(outs[0].us.overcap_chains == 0);
-        CHECK(outs[0].us.overcap_txs_run == 0);
-        CHECK(outs[0].reuse_ready == txs.size() - 2);
-        CHECK(rigs.rigs[0]->probe->times[0].load() == 0);
-        CHECK(rigs.rigs[0]->probe->times[2].load() == 0);
-        CHECK(outs[1].overcap_arm == std::optional<bool>{true});
-        CHECK(outs[1].us.spec_left_out == 0);
-        CHECK(outs[1].us.overcap_chains == 1);
-        CHECK(outs[1].us.overcap_txs_run == 2);
-        CHECK(outs[1].reuse_ready == txs.size());
-        CHECK(rigs.rigs[1]->probe->times[0].load() == 1);
-        CHECK(rigs.rigs[1]->probe->times[2].load() == 1);
-        const bool arm = overcap_chains_arm(number);
-        CHECK(outs[2].overcap_arm == std::optional<bool>{arm});
-        CHECK(outs[2].us.overcap_chains == (arm ? 1u : 0u));
-        CHECK(outs[2].us.overcap_txs_run == (arm ? 2u : 0u));
-        CHECK(outs[2].reuse_ready == txs.size() - (arm ? 0u : 2u));
-        ++(arm ? random_on : random_off);
-    }
-    CHECK(random_on > 0);   // the random rig drew both arms over the six blocks
-    CHECK(random_off > 0);
-}
-
-TEST_CASE("BlockPipeline: --overcap-chains stops a chain once its gas used passes the cap", "[node][spec][pipeline][cap]") {
-    // Block 1 holds 50,000 gas. The block below claims 1,000 used -- a header that lies -- but its one sender's six transfers
-    // use 21,000 each: an invalid block whose chain burns past the cap. On, the worker runs three (63,000 > 50,000) and stops;
-    // off, the chain is left out and nothing runs. The serial pass's own error (the gas inclusion rule) comes after the
-    // barrier, which waits for the worker, so the stop is the only thing that can end the chain at three. The spec figures
-    // are not read here: an insert_block error returns before the pass's meters are written (spec_pass.cpp's figures
-    // share that exit on every block the serial pass rejects early).
-    Rigs rigs;
-    const RigOptions stop{.workers = 2, .reuse = 1, .witness = false, .ancestor_cache = false, .base_gas_limit = 50'000};
-    rigs.add("overcap_stop_off", stop);
-    RigOptions stop_on = stop;
-    stop_on.overcap = true;
-    rigs.add("overcap_stop_on", stop_on);
-    const evmc::address X = acct(800);
-    rigs.universe = {X};
-    rigs.fund({X});
-    const auto parent = rigs.rigs[0]->header(rigs.number);
-    std::vector<silkworm::Transaction> txs;
-    for (uint64_t k = 0; k < 6; ++k) txs.push_back(make_tx(X, k, acct(9800 + k)));
-    auto block = make_block(parent, {}, txs, evmc::bytes32{});
-    block.header.gas_used = 1'000;
-    const auto off = rigs.rigs[0]->run(block);
-    REQUIRE(off.status == BlockPipeline::Outcome::Status::kInvalid);
-    const auto on = rigs.rigs[1]->run(block);
-    REQUIRE(on.status == BlockPipeline::Outcome::Status::kInvalid);
-    for (size_t i = 0; i < txs.size(); ++i) {
-        INFO("transaction " << i);
-        CHECK(rigs.rigs[0]->probe->times[i].load() == 0);       // left out whole: no capture, no run
-        CHECK(rigs.rigs[1]->probe->times[i].load() == (i < 3 ? 1 : 0));  // admitted: the first three, then the stop
-    }
-    CHECK(rigs.rigs[1]->probe->late.load() == 0);  // nothing ran after execute() returned
-}
-
 TEST_CASE("BlockPipeline: with one heavy sender, many light ones and every cold read slow, the pass's tail is the "
           "heaviest chain, and the figures say so",
           "[node][spec][pipeline][critical-path]") {
@@ -2254,10 +2059,10 @@ TEST_CASE("BlockPipeline: --spec-race with the re-speculation plans on what has 
     CHECK(held > 0);
 }
 
-TEST_CASE("BlockPipeline: --respec-late-sweep and --respec-claim-grace-us beside the race: the block is the one the "
-          "flags off make, and their counters move",
+TEST_CASE("BlockPipeline: --respec-late-sweep beside the race: the block is the one the flags off make, and its "
+          "counters move",
           "[node][spec][pipeline][race][respec]") {
-    // Both flags ride on the race (--respec-late-sweep stands down without it): the pass is released at the cap
+    // The flag rides on the race (--respec-late-sweep stands down without it): the pass is released at the cap
     // while workers are still making their captures, the plan sweeps on what has published, and the sweep kept
     // going revisits the rest as they publish -- a transaction the pass has not passed is predicted and queued for
     // the second round, one it has passed puts its versions in the maps and queues nothing. The block is built so
@@ -2267,20 +2072,13 @@ TEST_CASE("BlockPipeline: --respec-late-sweep and --respec-claim-grace-us beside
     // looks (a slot stays at 1 once set, so the slots must be fresh every block for the stale reads to be there).
     // Each speculated call takes 1.2 ms (the held worker, the run probe), so the plan at the 4 ms release sees the
     // first two calls of every chain and the rest publish beside the pass -- while its cursor is still behind
-    // them. Whatever the sweeps and the grace do, the block is the control's: root, witness, BAL and post-state
+    // them. Whatever the sweep does, the block is the control's: root, witness, BAL and post-state
     // alike.
     Rigs rigs;
     rigs.add("plain", {.workers = 4, .reuse = 0, .read_probe = true});
     rigs.add("respec_race", {.workers = 4, .reuse = 2, .race = true, .respec = true, .read_probe = true});
     rigs.add("respec_race_late", {.workers = 4, .reuse = 2, .race = true, .respec = true, .respec_late_sweep = true,
                                   .read_probe = true});
-    rigs.add("respec_race_grace", {.workers = 4, .reuse = 2, .race = true, .respec = true, .respec_threads = 1,
-                                   .respec_wait_budget_us = 100'000, .respec_claim_grace_us = 30'000,
-                                   .read_probe = true});
-    rigs.add("respec_race_late_grace",
-             {.workers = 4, .reuse = 2, .race = true, .respec = true, .respec_threads = 1,
-              .respec_wait_budget_us = 100'000, .respec_late_sweep = true, .respec_claim_grace_us = 30'000,
-              .read_probe = true});
     rigs.add("respec_late_norace", {.workers = 4, .reuse = 2, .respec = true, .respec_late_sweep = true,
                                     .read_probe = true});
     std::vector<evmc::address> senders;
@@ -2293,18 +2091,6 @@ TEST_CASE("BlockPipeline: --respec-late-sweep and --respec-claim-grace-us beside
     for (auto& r : rigs.rigs) {
         r->probe->read_delay_us.store(300);
         r->probe->run_delay_us.store(1'200);  // the held worker: every speculated call takes this long
-    }
-    // The grace rigs' rounds have ONE thread, and each of its runs takes 10 ms (the probe): the plan and the
-    // late sweep queue far more jobs than it can hold -- a claim only when a run ends -- so the pass, which
-    // steps faster than the thread runs wherever it walks, meets queued jobs nobody has claimed and gives them
-    // the grace. The grace (30 ms, on a 100 ms block budget) is longer than a run: the thread's next claim --
-    // its lowest ready queued job, the one the pass is at -- lands inside it, and the pass waits for the run
-    // instead of executing the transaction. More or faster threads would claim every job before the pass
-    // arrives, and the grace would never be given at all.
-    for (const size_t k : {size_t{3}, size_t{4}}) {
-        rigs.rigs[k]->hooks.respec_probe_for_test = [](uint32_t) {
-            std::this_thread::sleep_for(std::chrono::microseconds(10'000));
-        };
     }
     std::vector<uint64_t> nonces(senders.size(), 0);
     {
@@ -2328,7 +2114,7 @@ TEST_CASE("BlockPipeline: --respec-late-sweep and --respec-claim-grace-us beside
         return b ? *b : Bytes{};
     };
     std::set<uint8_t> set_slots;
-    uint64_t late_txs = 0, late_queued = 0, late_us = 0, grace_n = 0, grace_claimed = 0;
+    uint64_t late_txs = 0, late_queued = 0, late_us = 0;
 
     for (int blk = 0; blk < 8; ++blk) {
         std::vector<silkworm::Transaction> txs;
@@ -2376,35 +2162,19 @@ TEST_CASE("BlockPipeline: --respec-late-sweep and --respec-claim-grace-us beside
         // plan waits for every worker, so it has nothing to revisit, and the flag is told off for the block).
         CHECK(outs[1].us.respec.late_txs == 0);
         CHECK(outs[1].us.respec.late_queued == 0);
-        CHECK(outs[1].us.respec.grace_n == 0);
-        CHECK(outs[5].us.respec.late_txs == 0);
-        CHECK(outs[5].us.respec.late_queued == 0);
-        CHECK(outs[5].us.respec.late_us == 0);
-        // The late sweep (rigs 2 and 4) and the grace (rigs 3 and 4) move, every one of them.
-        for (const size_t k : {size_t{2}, size_t{3}, size_t{4}}) {
-            late_txs += outs[k].us.respec.late_txs;
-            late_queued += outs[k].us.respec.late_queued;
-            late_us += outs[k].us.respec.late_us;
-            grace_n += outs[k].us.respec.grace_n;
-            grace_claimed += outs[k].us.respec.grace_claimed;
-        }
+        CHECK(outs[3].us.respec.late_txs == 0);
+        CHECK(outs[3].us.respec.late_queued == 0);
+        CHECK(outs[3].us.respec.late_us == 0);
+        // The late sweep (rig 2) moves, every block.
+        late_txs += outs[2].us.respec.late_txs;
+        late_queued += outs[2].us.respec.late_queued;
+        late_us += outs[2].us.respec.late_us;
         ++rigs.number;
     }
-    INFO("late: predicted " << late_txs << ", queued " << late_queued << ", " << late_us << " us; grace " << grace_n
-                            << " given, " << grace_claimed << " claimed");
+    INFO("late: predicted " << late_txs << ", queued " << late_queued << ", " << late_us << " us");
     CHECK(late_txs > 0);  // the sweep kept going predicted captures the plan had left where they stood
     CHECK(late_queued > 0);  // ...and queued the ones the pass had not passed for the second round
     CHECK(late_us > 0);
-    // The grace's own mechanic is the directed grace test's, and its wiring at the node is what the runs
-    // without the sanitizer prove below. Under ThreadSanitizer the figures stay at zero, and that is the
-    // scheduler's verdict, not the code's: there the pass is many transactions behind when a capture
-    // publishes -- its own steps are as instrumented as the workers' runs -- so a thread's claim, which only
-    // waits for the run it is on, always precedes the pass's arrival, and no queued job is ever one the grace
-    // is given to. The late sweep's figures, which wait on no such race, move all the same.
-#if !(defined(__SANITIZE_THREAD__) || (defined(__has_feature) && __has_feature(thread_sanitizer)))
-    CHECK(grace_n > 0);      // the pass found queued jobs and gave their threads a moment
-    CHECK(grace_claimed > 0);  // ...and a thread took one within it
-#endif
 }
 
 TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: the pass waits for a monster a worker is running, and the block "
@@ -2420,11 +2190,11 @@ TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: the pass waits for a monst
     Rigs rigs;
     rigs.add("reexec_off", {.workers = 4, .reuse = 2});
     rigs.add("reexec_bounded", {.workers = 4, .reuse = 2, .race = true,
-                                .exec_start_cap_ms = 1});
+                                .exec_start_cap_us = 1000});
     rigs.add("reexec_max", {.workers = 4, .reuse = 2, .race = true,
-                            .race_reexec_max_gas = 100'000, .exec_start_cap_ms = 1});
+                            .race_reexec_max_gas = 100'000, .exec_start_cap_us = 1000});
     rigs.add("reexec_capped", {.workers = 4, .reuse = 2, .race = true,
-                               .race_reexec_max_gas = 100'000, .race_run_cap_us = 10'000, .exec_start_cap_ms = 1});
+                               .race_reexec_max_gas = 100'000, .race_run_cap_us = 10'000, .exec_start_cap_us = 1000});
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(900 + i));
     senders.push_back(acct(7));
@@ -2468,54 +2238,20 @@ TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: the pass waits for a monst
     CHECK(outs[3].us.spec_exec_missing == 1);
 }
 
-TEST_CASE("exec_cap_us_for: unset is unset, a fixed cap is fixed, choices are drawn evenly and by the number alone",
-          "[node][spec][cap]") {
+TEST_CASE("arm draws: every arm's coin is even and by the number alone", "[node][spec][cap][arms]") {
     BlockPipeline::Config c{};
-    CHECK_FALSE(exec_cap_us_for(c, 7).has_value());
-    c.exec_start_cap_us = 250;
-    CHECK(exec_cap_us_for(c, 7) == 250u);
-    c.exec_start_cap_us_choices = {0, 1000, 2000, 4000};
-    size_t seen[4] = {0, 0, 0, 0};
-    for (uint64_t n = 24'000'000; n < 24'002'000; ++n) {
-        const auto v = exec_cap_us_for(c, n);
-        REQUIRE(v.has_value());
-        CHECK(v == exec_cap_us_for(c, n));
-        ++seen[*v == 0 ? 0 : *v == 1000 ? 1 : *v == 2000 ? 2 : 3];
-    }
-    for (const size_t k : seen) {
-        CHECK(k > 400);
-        CHECK(k < 600);
-    }
-}
-
-TEST_CASE("arm draws: the cap's coin is independent of the late sweep's, read memo's and code ref's; even, by the number alone",
-          "[node][spec][cap][arms]") {
-    BlockPipeline::Config c{};
-    c.exec_start_cap_us_choices = {0, 1000, 2000, 4000};
     c.respec_late_sweep_random = true;
-    constexpr size_t kBlocks = 100'000;  // 24 cells at +/-5%: 10k blocks leaves a ~5% chance that one cell falls outside
-    size_t cell[4][2] = {}, memo_cell[4][2] = {}, ref_cell[4][2] = {};
+    constexpr size_t kBlocks = 100'000;
+    size_t late_cell[2] = {};
     for (uint64_t n = 24'000'000; n < 24'000'000 + kBlocks; ++n) {
-        const auto cap = exec_cap_us_for(c, n);
-        REQUIRE(cap.has_value());
         const bool late = late_sweep_for(c, n);
         CHECK(late == late_sweep_for(c, n));
-        const size_t k = *cap == 0 ? 0 : *cap == 1000 ? 1 : *cap == 2000 ? 2 : 3;
-        ++cell[k][late ? 1 : 0];
-        ++memo_cell[k][read_memo_arm(n) ? 1 : 0];
-        ++ref_cell[k][loop_code_ref_arm(n) ? 1 : 0];
+        ++late_cell[late ? 1 : 0];
     }
-    const auto check_grid = [&](const size_t (&grid)[4][2]) {
-        for (const auto& row : grid) {
-            for (const size_t k : row) {
-                CHECK(k > kBlocks / 8 * 95 / 100);
-                CHECK(k < kBlocks / 8 * 105 / 100);
-            }
-        }
-    };
-    check_grid(cell);
-    check_grid(memo_cell);
-    check_grid(ref_cell);
+    for (const size_t k : late_cell) {
+        CHECK(k > kBlocks / 2 * 95 / 100);
+        CHECK(k < kBlocks / 2 * 105 / 100);
+    }
     // the flag alone, unless random
     c.respec_late_sweep_random = false;
     CHECK_FALSE(late_sweep_for(c, 5));
@@ -2550,26 +2286,6 @@ TEST_CASE("arm draws: the cap's coin is independent of the late sweep's, read me
     CHECK(scanned < kBlocks / 2 * 105 / 100);
 }
 
-TEST_CASE("io_width_for: unset is no cap, choices are drawn evenly and by the number alone", "[node][spec][io]") {
-    BlockPipeline::Config c{};
-    CHECK(io_width_for(c, 7) == 0u);
-    c.io_width_choices = {32, 64};
-    size_t cell[2][2] = {};  // the width x read-memo's coin: the two draws must be independent
-    constexpr size_t kBlocks = 100'000;
-    for (uint64_t n = 24'000'000; n < 24'000'000 + kBlocks; ++n) {
-        const unsigned w = io_width_for(c, n);
-        CHECK((w == 32 || w == 64));
-        CHECK(w == io_width_for(c, n));
-        ++cell[w == 32 ? 0 : 1][read_memo_arm(n) ? 1 : 0];
-    }
-    for (const auto& row : cell) {
-        for (const size_t k : row) {
-            CHECK(k > kBlocks / 4 * 95 / 100);
-            CHECK(k < kBlocks / 4 * 105 / 100);
-        }
-    }
-}
-
 TEST_CASE("parse_knob: on and off as before, random only where allowed", "[node][arms]") {
     CHECK(parse_knob("on", false) == Knob::On);
     CHECK(parse_knob("off", false) == Knob::Off);
@@ -2594,11 +2310,9 @@ TEST_CASE("sweep_in_wait_arm: its own coin -- about half the blocks, independent
     };
     const Other others[] = {
         {"late_sweep", late_sweep_arm},
-        {"plan_begin_early", plan_begin_early_arm},
         {"map3_async", map3_async_arm},
         {"fed_defer", fed_defer_arm},
         {"nocap_ahead", nocap_ahead_arm},
-        {"walker_never", walker_never_arm},
     };
     for (const auto& o : others) {
         uint64_t agree = 0;
@@ -2694,8 +2408,6 @@ TEST_CASE("BlockPipeline: --exec-start-cap-us 0 releases the serial pass at once
     rigs.add("cap_us0_late", {.workers = 4, .reuse = 2, .race = true, .exec_start_cap_us = 0, .respec = true,
                               .respec_late_sweep = true});
     rigs.add("cap_off", {.workers = 4, .reuse = 2});
-    rigs.add("cap_choices", {.workers = 4, .reuse = 2, .race = true,
-                             .exec_start_cap_us_choices = {0, 500, 4000}});
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(900 + i));
     senders.push_back(acct(7));
@@ -2717,15 +2429,11 @@ TEST_CASE("BlockPipeline: --exec-start-cap-us 0 releases the serial pass at once
     CHECK(outs[3].us.prewarm >= 4'000);
     // Released before the monster ran: the pass found it unfinished.
     CHECK(outs[1].spec_left > 0);
-    // cap_us on the VALID line: only where a cap was asked for; a choice from the list, the one the block's number draws.
+    // cap_us on the VALID line: only where a cap was asked for.
     CHECK_FALSE(outs[0].exec_cap_us.has_value());
     CHECK_FALSE(outs[6].exec_cap_us.has_value());
     CHECK(outs[1].exec_cap_us == 0u);
     CHECK(outs[2].exec_cap_us == 500u);
-    const auto drawn = exec_cap_us_for(rigs.rigs[7]->pipe->config(), 3);
-    REQUIRE(drawn.has_value());
-    CHECK((*drawn == 0 || *drawn == 500 || *drawn == 4000));
-    CHECK(outs[7].exec_cap_us == drawn);
     // A second block with a nonce chain per sender, run on the same rigs.
     std::vector<silkworm::Transaction> txs2;
     for (size_t k = 0; k < 4; ++k) {
@@ -2733,52 +2441,6 @@ TEST_CASE("BlockPipeline: --exec-start-cap-us 0 releases the serial pass at once
         txs2.push_back(make_tx(senders[k], 2, acct(9700 + k)));
     }
     (void)rigs.run_valid({}, txs2);
-}
-
-TEST_CASE("BlockPipeline: --io-width-choices caps the prefetch readers and the warming width per block; off is "
-          "unchanged",
-          "[node][spec][pipeline][io]") {
-    // Four blocks, numbers 2..5: the draws from {2, 4} are 4, 4, 4, 2, so the width flips between blocks.
-    Rigs rigs;
-    RigOptions opts{.workers = 4, .reuse = 2, .prefetch_threads = 4};
-    rigs.add("iow_off", opts);
-    opts.io_width_choices = {2, 4};
-    rigs.add("iow_on", opts);
-    std::vector<unsigned> nt_seen;
-    rigs.rigs[1]->hooks.prefetch_width_probe_for_test = [&nt_seen](unsigned n) { nt_seen.push_back(n); };
-    std::vector<evmc::address> senders;
-    for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(700 + i));  // four transactions: the speculative pass runs
-    rigs.universe = senders;
-    std::vector<BlockPipeline::Outcome> off_outs, on_outs;
-    const auto take = [&](const std::vector<BlockPipeline::Outcome>& outs) {
-        off_outs.push_back(outs[0]);
-        on_outs.push_back(outs[1]);
-    };
-    std::vector<silkworm::Withdrawal> w;
-    for (size_t i = 0; i < senders.size(); ++i) w.push_back({i, 1000 + i, senders[i], 100'000'000'000ull});
-    (void)rigs.run_valid(w, {});  // block 2: the fund, no transactions: nothing warms, so not scored here
-    nt_seen.clear();
-    for (uint64_t k = 0; k < 3; ++k) {
-        std::vector<silkworm::Transaction> txs;
-        for (size_t s = 0; s < senders.size(); ++s) txs.push_back(make_tx(senders[s], k, acct(7600 + 10 * k + s)));
-        take(rigs.run_valid({}, txs));  // blocks 3, 4, 5
-    }
-    BlockPipeline::Config exp{};
-    exp.io_width_choices = {2, 4};
-    CHECK(nt_seen.size() == on_outs.size());
-    size_t drew[2] = {};  // how many blocks drew each width
-    for (size_t i = 0; i < on_outs.size(); ++i) {
-        const unsigned drew_w = io_width_for(exp, 3 + i);
-        CHECK_FALSE(off_outs[i].io_w.has_value());
-        REQUIRE(on_outs[i].io_w.has_value());
-        CHECK(*on_outs[i].io_w == drew_w);
-        CHECK(nt_seen[i] == std::min(4u, drew_w));   // the prefetch ran that many readers
-        CHECK(on_outs[i].us.warm_width == drew_w);   // the warming's queue ran that width
-        CHECK(off_outs[i].us.warm_width == 24);      // Config's default: every block, as before the flag
-        ++drew[drew_w == 2 ? 0 : 1];
-    }
-    CHECK(drew[0] > 0);
-    CHECK(drew[1] > 0);
 }
 
 TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: a worker that throws while the pass waits leaves it nothing "
@@ -2790,7 +2452,7 @@ TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: a worker that throws while
     // the pass for the cap, 200 ms, on a transaction it could do at once.
     Rigs rigs;
     Rig& rig = rigs.add("reexec_throw", {.workers = 4, .reuse = 2, .race = true,
-                                         .race_reexec_max_gas = 100'000, .exec_start_cap_ms = 1});
+                                         .race_reexec_max_gas = 100'000, .exec_start_cap_us = 1000});
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(960 + i));
     auto funded = senders;
@@ -2860,10 +2522,10 @@ TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: a heavy transaction nobody
     Rigs rigs;
     rigs.add("queued_off", {.workers = 4, .reuse = 2});
     rigs.add("queued_bounded", {.workers = 4, .reuse = 2, .race = true,
-                                .exec_start_cap_ms = 1});
+                                .exec_start_cap_us = 1000});
     rigs.add("queued_max", {.workers = 4, .reuse = 2, .race = true,
                             .race_reexec_max_gas = 100'000, .race_wait_us = 20'000, .race_budget_us = 20'000,
-                            .exec_start_cap_ms = 1});
+                            .exec_start_cap_us = 1000});
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 5; ++i) senders.push_back(acct(920 + i));
     senders.push_back(acct(7));
@@ -2901,13 +2563,13 @@ TEST_CASE("BlockPipeline: --spec-race-serial: the pass runs what a worker is mak
           "[node][spec][pipeline][race][respec][srace][arms]") {
     Rigs rigs;
     rigs.add("plain", {.workers = 4, .reuse = 0, .read_probe = true});
-    rigs.add("wait", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_ms = 1,
+    rigs.add("wait", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_us = 1000,
                       .read_probe = true});
-    rigs.add("srace", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_ms = 1,
+    rigs.add("srace", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_us = 1000,
                        .read_probe = true, .race_serial = true});
-    rigs.add("srace_respec", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_ms = 1,
+    rigs.add("srace_respec", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_us = 1000,
                               .respec = true, .respec_late_sweep = true, .read_probe = true, .race_serial = true});
-    rigs.add("srace_random", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_ms = 1,
+    rigs.add("srace_random", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_us = 1000,
                               .respec = true, .read_probe = true, .race_serial_random = true});
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(600 + i));
@@ -2991,8 +2653,8 @@ TEST_CASE("BlockPipeline: --spec-race-serial: a monster a worker holds is run by
     Rigs rigs;
     rigs.add("reexec_off", {.workers = 4, .reuse = 2});
     rigs.add("reexec_max", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 100'000,
-                            .exec_start_cap_ms = 1});
-    rigs.add("srace", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 100'000, .exec_start_cap_ms = 1,
+                            .exec_start_cap_us = 1000});
+    rigs.add("srace", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 100'000, .exec_start_cap_us = 1000,
                        .race_serial = true});
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(950 + i));
@@ -3024,7 +2686,7 @@ TEST_CASE("BlockPipeline: --spec-race-serial: a worker that throws mid-chain whi
     Rigs rigs;
     rigs.add("control", {.workers = 4, .reuse = 2});
     rigs.add("srace_throw", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 100'000,
-                             .exec_start_cap_ms = 1, .race_serial = true});
+                             .exec_start_cap_us = 1000, .race_serial = true});
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(970 + i));
     auto funded = senders;
@@ -3065,26 +2727,23 @@ TEST_CASE("chain_warm_plan: later txs of heavy chains only, claimable and left o
     add(5, 20'000'000), add(5, 20'000'000);                     // 10-11 V: over the cap
     add(6, 2'000'000), add(6, 2'000'000), add(6, 2'000'000);    // 12-14 U: pos 1 has an authorization
     txs[13].authorizations.emplace_back();
-    auto plan_of = [&](bool admit) {
-        auto p = std::make_unique<SpecChains>(30'000'000, admit);
+    auto plan_of = [&] {
+        auto p = std::make_unique<SpecChains>(30'000'000);
         for (size_t i = 0; i < txs.size(); ++i) p->add(i, *txs[i].sender(), txs[i].gas_limit);
         p->seal();
         return p;
     };
-    const auto left = plan_of(false);
+    const auto left = plan_of();
     // claim order Z U Y X W, then left-out V
     CHECK(chain_warm_plan(*left, txs, 1'000'000, 4'000'000) == std::vector<size_t>{14, 1, 2, 11});
     CHECK(chain_warm_plan(*left, txs, 0, 0) == std::vector<size_t>{14, 4, 5, 1, 2, 8, 9, 11});
     CHECK(chain_warm_plan(*left, txs, 2'000'001, 0) == std::vector<size_t>{11});  // only V's 20M later tx
-    // admitted over the cap: V is charged the cap, first in claim order
-    const auto admitted = plan_of(true);
-    CHECK(chain_warm_plan(*admitted, txs, 1'000'000, 4'000'000) == std::vector<size_t>{11, 14, 1, 2});
-    // the arm: even, by the number alone, independent of --overcap-chains'
+    // the arm: even, by the number alone, independent of the late sweep's
     constexpr size_t kBlocks = 10'000;
     size_t cell[2][2] = {};
     for (uint64_t n = 24'000'000; n < 24'000'000 + kBlocks; ++n) {
         CHECK(chain_warm_arm(n) == chain_warm_arm(n));
-        ++cell[overcap_chains_arm(n) ? 1 : 0][chain_warm_arm(n) ? 1 : 0];
+        ++cell[late_sweep_arm(n) ? 1 : 0][chain_warm_arm(n) ? 1 : 0];
     }
     for (const auto& row : cell) {
         for (const size_t k : row) {
@@ -3442,7 +3101,7 @@ TEST_CASE("BlockPipeline: --pass-ahead: while the pass races a tx the walker run
           "[node][spec][pipeline][race][respec][srace][pa][arms]") {
     Rigs rigs;
     rigs.add("plain", {.workers = 4, .reuse = 0, .read_probe = true});
-    const RigOptions base{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 100'000, .exec_start_cap_ms = 1,
+    const RigOptions base{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 100'000, .exec_start_cap_us = 1000,
                           .respec = true, .respec_threads = 1, .respec_rounds = 3, .read_probe = true,
                           .race_serial = true};
     rigs.add("pa_off", base);
@@ -3555,7 +3214,7 @@ TEST_CASE("BlockPipeline: --pass-ahead: a walker capture the raced tx makes wron
           "[node][spec][pipeline][race][respec][srace][pa]") {
     Rigs rigs;
     rigs.add("plain", {.workers = 4, .reuse = 0, .read_probe = true});
-    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 100'000, .exec_start_cap_ms = 1,
+    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 100'000, .exec_start_cap_us = 1000,
                   .respec = true, .respec_threads = 1, .respec_rounds = 3, .read_probe = true, .race_serial = true,
                   .pass_ahead = true};
     rigs.add("pa_r3", on);
@@ -3630,199 +3289,6 @@ TEST_CASE("BlockPipeline: --pass-ahead: a walker capture the raced tx makes wron
     }
     INFO("ran " << ran << ", held " << held << ", failed " << failed);
     CHECK(failed > 0);
-}
-
-namespace {
-
-//! An increment of the counter's `slot` declaring 4 M gas: over the re-speculation's job gas, so a predicted one is
-//! never queued (the planner's gas rule).
-silkworm::Transaction heavy_inc_tx(const evmc::address& from, uint64_t nonce, const evmc::address& contract,
-                                   uint8_t slot) {
-    silkworm::Transaction tx = call_tx(from, nonce, contract, slot);
-    tx.gas_limit = 4'000'000;
-    return tx;
-}
-
-}  // namespace
-
-TEST_CASE("BlockPipeline: --walker-never: the never-queued txs run on the walker from the plan on, any gas; the pass "
-          "applies what holds, the block is the control's, and the random arm is the block's draw",
-          "[node][spec][pipeline][race][respec][wn][arms]") {
-    Rigs rigs;
-    rigs.add("plain", {.workers = 4, .reuse = 0, .read_probe = true});
-    const RigOptions base{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 100'000, .exec_start_cap_ms = 1,
-                          .respec = true, .respec_threads = 1, .respec_rounds = 3, .read_probe = true};
-    rigs.add("wn_off", base);
-    RigOptions on = base;
-    on.walker_never = true;
-    rigs.add("wn_r3", on);
-    on.respec_rounds = 2;
-    rigs.add("wn_r2", on);
-    RigOptions both = base;  // beside the pass-ahead walker, on the same slots
-    both.walker_never = true;
-    both.race_serial = true;
-    both.pass_ahead = true;
-    rigs.add("wn_pa", both);
-    RigOptions rnd = base;
-    rnd.walker_never_random = true;
-    rigs.add("wn_random", rnd);
-    std::vector<evmc::address> senders;
-    for (uint64_t i = 0; i < 6; ++i) senders.push_back(acct(1500 + i));
-    const evmc::address contract = silkworm::create_address(senders[0], 0);
-    rigs.universe = senders;
-    rigs.universe.push_back(contract);
-    rigs.fund(senders);
-    for (size_t k = 1; k < rigs.rigs.size(); ++k) rigs.rigs[k]->hooks.walker_never_hold_us = 15'000;
-    std::vector<uint64_t> nonces(senders.size(), 0);
-    {
-        const auto parent = rigs.rigs[0]->header(rigs.number);
-        const auto creation = [&](const evmc::bytes32& root) {
-            return make_block_using(parent, {counter_create_tx(senders[0], nonces[0])}, {kCreateGas}, root);
-        };
-        const auto probe = rigs.rigs[0]->run(creation(evmc::bytes32{}));
-        REQUIRE(probe.validation_error == "state root mismatch");
-        for (auto& r : rigs.rigs) REQUIRE(r->run(creation(probe.state_root)).status == Status::kValid);
-        ++nonces[0];
-        ++rigs.number;
-    }
-    std::map<uint8_t, uint64_t> count;
-    size_t arms_seen[2] = {0, 0};
-    uint32_t ran = 0, held = 0;
-    for (uint64_t blk = 0; blk < 30 && (blk < 10 || held == 0); ++blk) {
-        std::vector<silkworm::Transaction> txs;
-        std::vector<uint64_t> used;
-        const auto inc = [&](size_t s, uint8_t slot, bool heavy) {
-            txs.push_back(heavy ? heavy_inc_tx(senders[s], nonces[s]++, contract, slot)
-                                : call_tx(senders[s], nonces[s]++, contract, slot));
-            used.push_back(count[slot]++ == 0 ? kIncSetGas : kIncGas);
-        };
-        // each pair: a light writer, then a heavy reader of its slot (predicted, never queued: over the job gas)
-        for (size_t s = 0; s < 3; ++s) {
-            const auto slot = static_cast<uint8_t>(1 + s);
-            inc(2 * s, slot, false);
-            inc(2 * s + 1, slot, true);
-        }
-        const auto parent = rigs.rigs[0]->header(rigs.number);
-        const auto probe = rigs.rigs[0]->run(make_block_using(parent, txs, used, evmc::bytes32{}));
-        REQUIRE(probe.validation_error == "state root mismatch");
-        const auto block = make_block_using(parent, txs, used, probe.state_root);
-        std::vector<BlockPipeline::Outcome> outs;
-        for (size_t k = 0; k < rigs.rigs.size(); ++k) {
-            outs.push_back(rigs.rigs[k]->run(block));
-            INFO("rig " << k << ", block " << rigs.number + 1);
-            REQUIRE(outs.back().status == Status::kValid);
-            CHECK(outs[k].state_root == outs[0].state_root);
-            CHECK(outs[k].witness_bytes == outs[0].witness_bytes);
-            CHECK(rigs.rigs[k]->witness(rigs.number + 1) == rigs.rigs[0]->witness(rigs.number + 1));
-            CHECK(rigs.rigs[k]->state(rigs.universe) == rigs.rigs[0]->state(rigs.universe));
-            CHECK_FALSE(outs[k].reuse_fallback);
-        }
-        CHECK_FALSE(outs[1].wn.has_value());
-        CHECK_FALSE(outs[1].wn_arm.has_value());
-        CHECK_FALSE(outs[2].wn_arm.has_value());
-        for (size_t k : {size_t{2}, size_t{3}, size_t{4}}) {
-            REQUIRE(outs[k].wn.has_value());
-            const auto& w = *outs[k].wn;
-            CHECK(w.held + w.failed <= w.run);  // the pass takes only what was published
-            CHECK(w.gas <= silkworm::RespecRun::kNeverGasBudget + 4'000'000);
-            ran += w.run;
-            held += w.held;
-        }
-        REQUIRE(outs[5].wn_arm.has_value());
-        CHECK(*outs[5].wn_arm == walker_never_arm(rigs.number + 1));
-        CHECK(outs[5].wn.has_value() == *outs[5].wn_arm);
-        ++arms_seen[*outs[5].wn_arm ? 1u : 0u];
-        ++rigs.number;
-    }
-    INFO("ran " << ran << ", held " << held);
-    CHECK(ran > 0);
-    CHECK(held > 0);
-    CHECK(arms_seen[0] > 0);
-    CHECK(arms_seen[1] > 0);
-}
-
-TEST_CASE("BlockPipeline: --walker-never: a walker capture an earlier tx makes wrong fails the pass's check; the "
-          "first capture's path follows, the pass executes the tx, and the block is the control's",
-          "[node][spec][pipeline][race][respec][wn]") {
-    Rigs rigs;
-    rigs.add("plain", {.workers = 4, .reuse = 0, .read_probe = true});
-    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 100'000, .exec_start_cap_ms = 1,
-                  .respec = true, .respec_threads = 1, .respec_rounds = 3, .read_probe = true, .walker_never = true};
-    rigs.add("wn_r3", on);
-    on.respec_rounds = 2;
-    rigs.add("wn_r2", on);
-    on.respec_rounds = 3;
-    on.respec_late_sweep = true;  // tx 0's late capture moves the map under the walker
-    rigs.add("wn_late", on);
-    std::vector<evmc::address> senders;
-    for (uint64_t i = 0; i < 6; ++i) senders.push_back(acct(1600 + i));
-    const evmc::address contract = silkworm::create_address(senders[0], 0);
-    rigs.universe = senders;
-    rigs.universe.push_back(contract);
-    rigs.fund(senders);
-    for (size_t k = 1; k < rigs.rigs.size(); ++k) {
-        rigs.rigs[k]->probe->slow_at.store(0);  // tx 0's capture is not in when the plan sweeps
-        rigs.rigs[k]->probe->slow_us.store(30'000);
-        rigs.rigs[k]->hooks.walker_never_hold_us = 15'000;
-    }
-    std::vector<uint64_t> nonces(senders.size(), 0);
-    {
-        const auto parent = rigs.rigs[0]->header(rigs.number);
-        const auto creation = [&](const evmc::bytes32& root) {
-            return make_block_using(parent, {counter_create_tx(senders[0], nonces[0])}, {kCreateGas}, root);
-        };
-        const auto probe = rigs.rigs[0]->run(creation(evmc::bytes32{}));
-        REQUIRE(probe.validation_error == "state root mismatch");
-        for (auto& r : rigs.rigs) REQUIRE(r->run(creation(probe.state_root)).status == Status::kValid);
-        ++nonces[0];
-        ++rigs.number;
-    }
-    std::map<uint8_t, uint64_t> count;
-    uint32_t failed = 0, held = 0, ran = 0, redo = 0;
-    for (uint64_t blk = 0; blk < 30 && (blk < 4 || failed == 0); ++blk) {
-        std::vector<silkworm::Transaction> txs;
-        std::vector<uint64_t> used;
-        const auto inc = [&](size_t s, uint8_t slot, bool heavy) {
-            txs.push_back(heavy ? heavy_inc_tx(senders[s], nonces[s]++, contract, slot)
-                                : call_tx(senders[s], nonces[s]++, contract, slot));
-            used.push_back(count[slot]++ == 0 ? kIncSetGas : kIncGas);
-        };
-        // tx 0 counts slot 1 but the map lacks it: the walker's runs of the heavy 2 and 3 are one short
-        inc(0, 1, false);
-        inc(1, 1, false);
-        inc(2, 1, true);
-        inc(3, 1, true);
-        // a fresh slot: the walker's run of the heavy second is right
-        const auto fresh = static_cast<uint8_t>(10 + blk);
-        inc(4, fresh, false);
-        inc(5, fresh, true);
-        const auto parent = rigs.rigs[0]->header(rigs.number);
-        const auto probe = rigs.rigs[0]->run(make_block_using(parent, txs, used, evmc::bytes32{}));
-        REQUIRE(probe.validation_error == "state root mismatch");
-        const auto block = make_block_using(parent, txs, used, probe.state_root);
-        std::vector<BlockPipeline::Outcome> outs;
-        for (size_t k = 0; k < rigs.rigs.size(); ++k) {
-            outs.push_back(rigs.rigs[k]->run(block));
-            INFO("rig " << k << ", block " << rigs.number + 1);
-            REQUIRE(outs.back().status == Status::kValid);
-            CHECK(outs[k].state_root == outs[0].state_root);
-            CHECK(rigs.rigs[k]->witness(rigs.number + 1) == rigs.rigs[0]->witness(rigs.number + 1));
-            CHECK(rigs.rigs[k]->state(rigs.universe) == rigs.rigs[0]->state(rigs.universe));
-            CHECK_FALSE(outs[k].reuse_fallback);
-        }
-        for (size_t k : {size_t{1}, size_t{2}, size_t{3}}) {
-            REQUIRE(outs[k].wn.has_value());
-            const auto& w = *outs[k].wn;
-            CHECK(w.held + w.failed <= w.run);
-            failed += w.failed;
-            held += w.held;
-            ran += w.run;
-            redo += w.redo;
-        }
-        ++rigs.number;
-    }
-    INFO("ran " << ran << ", held " << held << ", failed " << failed << ", redo " << redo);
-    CHECK(failed > 0);  // redo is timing (the pass goes from a fed writer to its reader at once): only reported
 }
 
 namespace {
@@ -3997,7 +3463,7 @@ TEST_CASE("BlockPipeline: --warm-stream under --spec-race-serial: a raced run ca
           "the ring; the blocks are the control's and the random arm is the block's draw",
           "[node][spec][pipeline][race][srace][warmstream][arms]") {
     Rigs rigs;
-    const RigOptions base{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_ms = 1,
+    const RigOptions base{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_us = 1000,
                           .read_probe = true, .race_serial = true};
     rigs.add("srace", base);
     auto on = base;
@@ -4046,7 +3512,7 @@ TEST_CASE("BlockPipeline: --warm-stream: a raced run cancelled before its first 
           "cancel; the late arm streams nothing; root-writes-only cuts the stream at the join; the blocks agree",
           "[node][spec][pipeline][race][srace][warmstream]") {
     Rigs rigs;
-    const RigOptions base{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_ms = 1,
+    const RigOptions base{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_us = 1000,
                           .read_probe = true, .race_serial = true};
     rigs.add("srace", base);
     auto on = base;
@@ -4376,7 +3842,7 @@ TEST_CASE("BlockPipeline: --nocap-ahead: a transaction the pass runs with no cap
           "[node][spec][pipeline][race][nocap-ahead]") {
     FanRig f;
     const RigOptions base{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000,
-                          .exec_start_cap_ms = 1, .race_serial = true};
+                          .exec_start_cap_us = 1000, .race_serial = true};
     RigOptions on = base;
     on.nocap_ahead = true;
     f.rigs.add("control", {.workers = 4, .reuse = 2});
@@ -4413,7 +3879,7 @@ TEST_CASE("BlockPipeline: --nocap-ahead random: the arm is the block number's dr
           "in flight leaves no job running, and the next block is the control's",
           "[node][spec][pipeline][race][nocap-ahead]") {
     FanRig f;
-    RigOptions rnd{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000, .exec_start_cap_ms = 1,
+    RigOptions rnd{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000, .exec_start_cap_us = 1000,
                    .race_serial = true};
     RigOptions always = rnd;
     always.nocap_ahead = true;
@@ -4455,7 +3921,7 @@ TEST_CASE("BlockPipeline: --nocap-ahead: a walk reads the pre-block state, the p
           "block wrote; a walker's fill is not served after the block either",
           "[node][spec][pipeline][race][nocap-ahead]") {
     FanRig f;
-    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000, .exec_start_cap_ms = 1,
+    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000, .exec_start_cap_us = 1000,
                   .race_serial = true};
     on.nocap_ahead = true;
     RigOptions cached = on;
@@ -4500,7 +3966,7 @@ TEST_CASE("BlockPipeline: --nocap-ahead: the pass's end waits out a frame with n
           "are armed stops them in the pass's destructor, and the block runs again",
           "[node][spec][pipeline][race][nocap-ahead][cancel]") {
     FanRig f;
-    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 30'000'000, .exec_start_cap_ms = 1,
+    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 30'000'000, .exec_start_cap_us = 1000,
                   .race_serial = true};
     on.nocap_ahead = true;
     f.rigs.add("control", {.workers = 4, .reuse = 2});
@@ -4550,7 +4016,7 @@ TEST_CASE("BlockPipeline: --nocap-ahead: a walk with no loop of calls stays on t
           "its share of frames; --nocap-ahead-wide-at 0 walks it whole",
           "[node][spec][pipeline][race][nocap-ahead]") {
     FanRig f;
-    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000, .exec_start_cap_ms = 1,
+    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000, .exec_start_cap_us = 1000,
                   .race_serial = true};
     on.nocap_ahead = true;
     RigOptions wide0 = on;
@@ -4582,7 +4048,7 @@ TEST_CASE("BlockPipeline: --nocap-ahead-adapt: a kind that stalled the pass and 
           "pass's start the next time; one whose walk ended of no use is skipped 2 times, tried, skipped 4",
           "[node][spec][pipeline][race][nocap-ahead]") {
     FanRig f;
-    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000, .exec_start_cap_ms = 1,
+    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000, .exec_start_cap_us = 1000,
                   .race_serial = true};
     on.nocap_ahead = true;
     on.nocap_ahead_adapt = true;
@@ -4636,7 +4102,7 @@ TEST_CASE("BlockPipeline: --nocap-ahead-adapt: a walk the pass cuts short gives 
           "from the pass's start",
           "[node][spec][pipeline][race][nocap-ahead]") {
     FanRig f;
-    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 30'000'000, .exec_start_cap_ms = 1,
+    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 30'000'000, .exec_start_cap_us = 1000,
                   .race_serial = true};
     on.nocap_ahead = true;
     on.nocap_ahead_adapt = true;
@@ -4674,7 +4140,7 @@ TEST_CASE("BlockPipeline: --nocap-ahead-adapt random: drawn by the block number 
           "on; the kinds are learned on both arms, and the off arm walks by the gas rule",
           "[node][spec][pipeline][race][nocap-ahead]") {
     FanRig f;
-    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000, .exec_start_cap_ms = 1,
+    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000, .exec_start_cap_us = 1000,
                   .race_serial = true};
     on.nocap_ahead = true;
     RigOptions rnd = on;

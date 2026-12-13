@@ -1023,7 +1023,6 @@ TEST_CASE("The re-speculation's figures are written as members of the VALID line
         {"gas_out", &r.gas_out}, {"gas_in", &r.gas_in},     {"heavy", &r.heavy},        {"stop_us", &r.stop_us},
         {"map_us", &r.map_us}, {"begin_us", &r.begin_us}, {"wait_us", &r.wait_us},
         {"check_us", &r.check_us},
-        {"grace_n", &r.grace_n}, {"grace_claimed", &r.grace_claimed}, {"grace_us", &r.grace_us},
         {"late_txs", &r.late_txs}, {"late_queued", &r.late_queued}, {"late_us", &r.late_us},
     };
     SECTION("an empty outcome: every member there, all zero") {
@@ -1361,15 +1360,6 @@ TEST_CASE("node_defaults::demote fills the race's cap only where no cap is set",
         pc.exec_start_cap_us = 750;
         node_defaults::demote(pc, 8);
         CHECK(pc.exec_start_cap_us == 750u);
-    }
-    SECTION("an ms cap or choices: no us cap") {
-        pc.exec_start_cap_ms = 3;
-        node_defaults::demote(pc, 8);
-        CHECK_FALSE(pc.exec_start_cap_us.has_value());
-        pc.exec_start_cap_ms = 0;
-        pc.exec_start_cap_us_choices = {250, 500};
-        node_defaults::demote(pc, 8);
-        CHECK_FALSE(pc.exec_start_cap_us.has_value());
     }
 }
 
