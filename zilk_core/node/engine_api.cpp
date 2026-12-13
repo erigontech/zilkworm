@@ -1630,8 +1630,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                      ? ",\"shared_entries\":" + std::to_string(job.out.shared_node_entries) +
                                            ",\"shared_bytes\":" + std::to_string(job.out.shared_node_bytes) +
                                            ",\"shared_evict\":" + std::to_string(job.out.shared_node_evict) +
-                                           ",\"shared_owner_evict\":" + std::to_string(job.out.shared_owner_evict) +
-                                           ",\"shared_wt\":" + std::to_string(job.out.shared_wt) +
                                            ",\"shared_targeted\":" + std::to_string(job.out.shared_targeted)
                                      : std::string{}) +
                                 (detail && sload.attempted

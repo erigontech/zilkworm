@@ -308,18 +308,30 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--warm-refill-paths", "off", nullptr, "the warm refill is removed (--warm-refill)"},
     {"--warm-refill-slot-window", "off", nullptr, "the warm refill is removed (--warm-refill)"},
     {"--fill-warm", "off", nullptr, "the code fill is removed (not for node B, nothing on node A)"},
-    {"--fill-warm-free-gib", "3", "3.0", nullptr, "the code fill is removed (--fill-warm)"},
-    {"--fill-warm-mibps", "8", "8.0", nullptr, "the code fill is removed (--fill-warm)"},
-    {"--fill-warm-psi", "5", "5.0", nullptr, "the code fill is removed (--fill-warm)"},
-    {"--fill-warm-max-gib", "2", "2.0", nullptr, "the code fill is removed (--fill-warm)"},
+    {"--fill-warm-free-gib", "3", "3.0", "the code fill is removed (--fill-warm)"},
+    {"--fill-warm-mibps", "8", "8.0", "the code fill is removed (--fill-warm)"},
+    {"--fill-warm-psi", "5", "5.0", "the code fill is removed (--fill-warm)"},
+    {"--fill-warm-max-gib", "2", "2.0", "the code fill is removed (--fill-warm)"},
     {"--pool-warm-rank", "max", nullptr, "a sender is ranked by the best tip in its cold chain: the first-tip option is removed"},
     {"--pool-warm-sender-cap", "0", nullptr, "the pool pre-executes a sender's whole cold chain: the cap option is removed"},
-    {"--pool-warm-gas-mult", "0", "0.0", nullptr, "the pool's gas cap is removed (never on)"},
+    {"--pool-warm-gas-mult", "0", "0.0", "the pool's gas cap is removed (never on)"},
     {"--mem-pressure-adapt", "off", nullptr, "the VALID line's pressure object is removed (never on)"},
     {"--p4-double-read", "off", nullptr, "the double-read meter was a step-0 probe and is removed"},
     {"--no-extent-prefault", nullptr, nullptr,
      "--extent-prefault off is the only spelling: the alias is removed", nullptr, true},
     {"--extent-map-random", "off", nullptr, "MADV_RANDOM over the extent mapping is removed (off on both nodes)"},
+    {"--cache-write-through", "off", nullptr, "the cache write-through at VALID had a stale-entry hole and is removed"},
+    {"--cache-policy", "clock", nullptr, "the clock is the only eviction: S3-FIFO was measured worse and is removed"},
+    {"--cache-owner-cap", "0", nullptr, "the per-owner cache cap is removed (never on)"},
+    {"--state-cache-gb", nullptr, nullptr,
+     "--node-cache-mb and --flat-cache-mb set the caches: the both-at-once spelling is removed", nullptr, true},
+    {"--sender-batch-hash", "off", nullptr, "the batched sender hash was never measured at block level and is removed"},
+    {"--mdbx-fifo", nullptr, nullptr, "LIFO reclaim is the only mode (--mdbx-lifo)", nullptr, true},
+    {"--mdbx-writemap", nullptr, nullptr, "the MDBX_WRITEMAP experiment is removed", nullptr, true},
+    {"--mdbx-nordahead", nullptr, nullptr, "the MDBX_NORDAHEAD experiment is removed", nullptr, true},
+    {"--sync-commit", nullptr, nullptr, "the commit is always on the background thread (Config::async_commit's test hook stays)",
+     nullptr, true},
+    {"--no-reaper", nullptr, nullptr, "the reaper is always on (Config::reap_teardown's test hook stays)", nullptr, true},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -407,9 +419,6 @@ void usage() {
         "                         commit path. Default 128 (~1-2 GB); 0 = in-db.\n"
         "  --stub-storage-leaves  write storage leaves as stubs too (schema 3 stores\n"
         "                         converted with --storage-stubs run with this on)\n"
-        "  --mdbx-writemap        open mdbx with MDBX_WRITEMAP (dirty pages in the\n"
-        "                         mapping, not malloc'd copies): write-path experiment\n"
-        "  --mdbx-nordahead       open mdbx with MDBX_NORDAHEAD (no kernel readahead)\n"
         "  --extent-prefault <m>  a region lookup's read advice: on = one WILLNEED for\n"
         "                         the whole extent, slots = the header page and the slot\n"
         "                         table, off = none, random = per block (on/slots/off);\n"
@@ -535,33 +544,6 @@ void usage() {
         "                         before (default off). Measured 2026-11-27 with\n"
         "                         the other hot-state flags on (below): +3.4 ms per\n"
         "                         payload median; off stays the default\n"
-        "  --state-cache-gb <n>   set both caches at once: <n> GiB split as the\n"
-        "                         design does (55 percent trie nodes, 36 percent\n"
-        "                         flat state and its code; 22 gives 12.1 + 7.9,\n"
-        "                         together less than the 2 + 2 defaults). Pass\n"
-        "                         it without --node-cache-mb/--flat-cache-mb:\n"
-        "                         those refuse it (exit 2), they do not override\n"
-        "                         it. Measured 2026-11-27 at 22 GiB with\n"
-        "                         s3fifo + owner-cap 20 + write-through: +3.4 ms\n"
-        "                         per payload median; off by default\n"
-        "  --cache-policy <p>     how the caches evict for room: clock (the\n"
-        "                         default, second chance per shard) or s3fifo\n"
-        "                         (a probation queue of a tenth, a main queue,\n"
-        "                         two-bit counters; a key seen once leaves through\n"
-        "                         probation without displacing anything).\n"
-        "                         Measured 2026-11-27: s3fifo with owner-cap 20\n"
-        "                         and write-through ran +3.4 ms per payload\n"
-        "                         median; clock stays the default\n"
-        "  --cache-owner-cap <pct>\n"
-        "                         the share of the slot table and of the trie-node\n"
-        "                         cache one storage contract may hold; beyond it\n"
-        "                         that owner's own oldest entries go first, so one\n"
-        "                         hot contract cannot evict everything. Percent of\n"
-        "                         the slot table's and the node cache's own budget\n"
-        "                         (20 is the design's fifth); 0 = no cap (the\n"
-        "                         default). The account trie is exempt. Measured\n"
-        "                         2026-11-27: +3.4 ms per payload median at 20 with\n"
-        "                         s3fifo and write-through; 0 stays the default\n"
         "  --pool-fill-keep <on|off>\n"
         "                         a txpool pre-execution round's flat-cache fills\n"
         "                         are kept when a commit moved the cache's epoch\n"
@@ -569,17 +551,6 @@ void usage() {
         "                         (it was dropped whole); needs --flat-cache-mb.\n"
         "                         on (the default); poolfill on the VALID line\n"
         "                         (--log-detail) counts the fills either way\n"
-        "  --cache-write-through <on|off>\n"
-        "                         put the block's written rows and nodes into the\n"
-        "                         caches at VALID, when the block is answered,\n"
-        "                         instead of only when its commit lands, so the\n"
-        "                         next block reads them hot. off (the default);\n"
-        "                         shared_wt on the VALID line and wt on the\n"
-        "                         flat_cache line count them. Measured\n"
-        "                         2026-11-27: +3.4 ms per payload median with\n"
-        "                         s3fifo and owner-cap 20; off stays the\n"
-        "                         default. On turns the default --root-writes-only\n"
-        "                         off (it collects the write set after the reply)\n"
         "  --cache-targeted-unwind <on|off>\n"
         "                         an unwind or a reorg brings the keys the rolled-\n"
         "                         back blocks' undo records name back to what the\n"
@@ -987,17 +958,6 @@ void usage() {
         "                         rounds selected (sender, nonce, tip, gas, age) and, at the\n"
         "                         next head, which of it left the pool; once per n heads\n"
         "                         (default 10)\n"
-        "  --sender-batch-hash <on|off>\n"
-        "                         the pool's sender pass hashes each transaction's\n"
-        "                         signing RLP in a 4-way batch of equal-length lanes\n"
-        "                         (the AVX2 keccak; unequal lanes and a chunk whose\n"
-        "                         senders the pool stamped already hash or skip scalar)\n"
-        "                         instead of one scalar sender() call per claimed\n"
-        "                         transaction. Not measured at block level (default\n"
-        "                         off; off is the per-transaction claiming). With\n"
-        "                         --front-overlap on (the default) a newPayload's\n"
-        "                         senders come from the front pass, so on turns the\n"
-        "                         default --front-overlap off\n"
         "  --coalesce-meter <on|off>\n"
         "                         meter, for every block that lands, how many of its\n"
         "                         trie-node, account and slot row writes the 8 and the 32\n"
@@ -1179,12 +1139,6 @@ void usage() {
         "  --warm-record-ahead-max <blocks>  use a record taken up to this far ahead of the\n"
         "                         store head (an unwind; rows are keys, values are re-read)\n"
         "                         (default 1536, 0 = refuse any)\n"
-        "  --sync-commit          commit each block before answering VALID, instead\n"
-        "                         of on a background thread (the default); the txpool's\n"
-        "                         sweep after each commit then runs before VALID too\n"
-        "  --no-reaper            free what a block held (its state, node cache and\n"
-        "                         reuse table) before answering VALID, instead of on\n"
-        "                         a background thread after it (the default)\n"
         "  --verify-account-trie  cross-check every account read against the trie\n"
         "                         (diagnostic, ~7 extra random reads per account)\n"
         "  --diff-port <n>        serve state diffs to other nodes on this port\n"
@@ -1228,7 +1182,6 @@ int main(int argc, char** argv) {
     bool retention_given = false;
     std::string save_diff_dir;  // empty = off
     uint64_t save_diff_every = 1000, save_diff_lag = 96;
-    bool mdbx_writemap = false, mdbx_nordahead = false;
     std::string catchup, catchup_cl, diff_addr{"127.0.0.1"}, diff_cache, blobs_el;
     // The host:port flags, split once at the command line: the catch-up threads used
     // to parse theirs with std::stoi, where a throw is std::terminate.
@@ -1284,7 +1237,6 @@ int main(int argc, char** argv) {
     unsigned respec_rounds = node_defaults::kRespecRounds;  // production runs 3; 2-vs-3 is a later measured step (plan step 15)
     bool respec_rounds_given = false;
     size_t node_cache_mb = node_defaults::kNodeCacheMb;
-    bool node_cache_mb_given = false;
 std::string cache_persist;       // --cache-persist <dir>; empty = off
     std::string flat_cache_persist;  // --flat-cache-persist <dir>; empty = off
     std::string db_trace_dir;              // --db-trace <dir>; empty = off
@@ -1308,15 +1260,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool warm_join_meter = false;                                                // --warm-join-meter: the pre-root join's warm items
     bool warm_reads_late = false, warm_reads_random = false;                     // --warm-reads
     size_t flat_cache_mb = node_defaults::kFlatCacheMb;
-    bool flat_cache_mb_given = false;
-    bool cache_write_through = false;        // --cache-write-through: rows and nodes in at VALID, not at the commit
     bool cache_targeted_unwind = node_defaults::kCacheTargetedUnwind;  // --cache-targeted-unwind: an unwind restores the keys it names
     bool cache_targeted_unwind_given = false;
     bool pool_fill_keep = node_defaults::kPoolFillKeep;  // --pool-fill-keep: a pool round's flat-cache fills survive commits that did not write them
-    std::string cache_policy = "clock";      // --cache-policy clock|s3fifo
-    size_t cache_owner_cap_pct = 0;          // --cache-owner-cap <pct>; 0 = no cap (today)
-    size_t state_cache_gb = 0;               // --state-cache-gb <n> (>= 1); unset = the per-cache flags stand
-    bool state_cache_gb_given = false;
     uint32_t exec_start_cap_ms = 0;
     uint32_t exec_start_cap_us = 0;      // --exec-start-cap-us (0 is a value: no wait)
     bool exec_start_cap_us_given = false;
@@ -1331,7 +1277,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     uint64_t spec_race_reexec_max_gas = node_defaults::kSpecRaceReexecMaxGas;  // --spec-race-reexec-max-gas: queued from this gas limit up are waited for
     bool spec_race_reexec_max_gas_given = false;
     bool front_overlap = node_defaults::kFrontOverlap;          // --front-overlap: the payload's decode, hash and senders beside the engine thread
-    bool front_overlap_given = false;
     bool payload_sax = false;           // --payload-sax: the newPayload body parsed in one pass (default off)
     bool payload_scan_random = false;   // --payload-scan random: each newPayload request draws scan or parse
     bool payload_scan = node_defaults::kPayloadScan;  // --payload-scan: strict newPayload scan streaming txs to the front pass
@@ -1353,10 +1298,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     // recipe §6.2): a power loss costs at most this many blocks behind the last
     // one replied VALID. 0 = no periodic sync (today's behaviour without the flag).
     uint32_t mdbx_sync_every = node_defaults::kMdbxSyncEvery;
-    bool sync_commit = false;
     bool coalesce_meter = node_defaults::kCoalesceMeter;
-    bool sender_batch_hash = false;  // --sender-batch-hash: unmeasured at block level, off by default
-    bool no_reaper = false;
     bool serial_meter = true;
     bool log_detail = true;
     bool read_meter = false;  // --read-meter: the device inflight samples (off: no pread)
@@ -1439,8 +1381,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                 return 2;
             }
         }
-        else if (a == "--mdbx-writemap") mdbx_writemap = true;
-        else if (a == "--mdbx-nordahead") mdbx_nordahead = true;
         else if (a == "--diff-port") { if (!num("--diff-port", diff_port, 0, 65535)) return 2; }
         else if (a == "--diff-addr") diff_addr = next("--diff-addr");
         else if (a == "--diff-cache") diff_cache = next("--diff-cache");
@@ -1544,7 +1484,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--node-cache-mb") {
             // In MiB, and shifted into bytes below: past this the shift wraps.
             if (!num("--node-cache-mb", node_cache_mb, 0, std::numeric_limits<size_t>::max() >> 20)) return 2;
-            node_cache_mb_given = true;
         }
         else if (a == "--cache-persist") cache_persist = next("--cache-persist");
         else if (a == "--flat-cache-persist") flat_cache_persist = next("--flat-cache-persist");
@@ -1568,25 +1507,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--flat-cache-mb") {
             // In MiB, and shifted into bytes below: past this the shift wraps.
             if (!num("--flat-cache-mb", flat_cache_mb, 0, std::numeric_limits<size_t>::max() >> 20)) return 2;
-            flat_cache_mb_given = true;
-        }
-        else if (a == "--state-cache-gb") {
-            // The whole budget for both cross-block caches, split as the design
-            // does (55 trie nodes / 36 flat state incl. its code, the rest left
-            // for overlays that do not exist yet). The per-cache flags are
-            // refused with it, not overrides: a size that says "both" and an
-            // override that says "one" cannot both be the run's intent.
-            if (!num("--state-cache-gb", state_cache_gb, 1, size_t{1} << 20)) return 2;
-            state_cache_gb_given = true;
-            const size_t mb = state_cache_gb << 10;
-            node_cache_mb = mb * 55 / 100;
-            flat_cache_mb = mb * 36 / 100;
-        }
-        else if (a == "--cache-write-through") {
-            const std::string v = next("--cache-write-through");
-            if (v == "on") cache_write_through = true;
-            else if (v == "off") cache_write_through = false;
-            else { std::fprintf(stderr, "--cache-write-through: on or off\n"); return 2; }
         }
         else if (a == "--pool-fill-keep") {
             const std::string v = next("--pool-fill-keep");
@@ -1601,27 +1521,11 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             else { std::fprintf(stderr, "--cache-targeted-unwind: on or off\n"); return 2; }
             cache_targeted_unwind_given = true;
         }
-        else if (a == "--cache-policy") {
-            cache_policy = next("--cache-policy");
-            if (cache_policy != "clock" && cache_policy != "s3fifo") {
-                std::fprintf(stderr, "--cache-policy: clock or s3fifo\n");
-                return 2;
-            }
-        }
-        else if (a == "--cache-owner-cap") {
-            if (!num("--cache-owner-cap", cache_owner_cap_pct, 0, 80)) return 2;
-        }
         else if (a == "--coalesce-meter") {
             const std::string v = next("--coalesce-meter");
             if (v == "on") coalesce_meter = true;
             else if (v == "off") coalesce_meter = false;
             else { std::fprintf(stderr, "--coalesce-meter: on or off\n"); return 2; }
-        }
-        else if (a == "--sender-batch-hash") {
-            const std::string v = next("--sender-batch-hash");
-            if (v == "on") sender_batch_hash = true;
-            else if (v == "off") sender_batch_hash = false;
-            else { std::fprintf(stderr, "--sender-batch-hash: on or off\n"); return 2; }
         }
         else if (a == "--serial-meter") {
             const std::string v = next("--serial-meter");
@@ -1790,14 +1694,11 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             ::silkworm::ser_trace_file() = std::fopen(v.c_str(), "w");
             if (::silkworm::ser_trace_file() == nullptr) { std::fprintf(stderr, "--ser-trace: cannot open %s\n", v.c_str()); return 2; }
         }
-        else if (a == "--sync-commit") sync_commit = true;
-        else if (a == "--no-reaper") no_reaper = true;
         else if (a == "--no-txpool") txpool_on = false;
         else if (a == "--bal") record_bal = BlockPipeline::Config::Bal::kOn;
         else if (a == "--no-bal") record_bal = BlockPipeline::Config::Bal::kOff;
         else if (a == "--txpool-max") { if (!num("--txpool-max", txpool_max, 0, kAnyValue)) return 2; }
         else if (a == "--mdbx-augment-limit") { if (!num("--mdbx-augment-limit", mdbx_augment_limit, 0, kAnyValue)) return 2; }
-        else if (a == "--mdbx-fifo") mdbx_lifo = false;
         else if (a == "--mdbx-lifo") mdbx_lifo = true;
         else if (a == "--mdbx-sync-every") { if (!num("--mdbx-sync-every", mdbx_sync_every, 0, kAnyValue)) return 2; }
         else if (a == "--prewarm-threads") { if (!num("--prewarm-threads", prewarm_threads, 0, kMaxThreads)) return 2; }
@@ -1973,7 +1874,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--spec-race-wait-us") { if (!num("--spec-race-wait-us", spec_race_wait_us, 0, 1000000)) return 2; }
         else if (a == "--front-overlap") {
-            front_overlap_given = true;
             const std::string v = next("--front-overlap");
             if (v == "on") front_overlap = true;
             else if (v == "off") front_overlap = false;
@@ -2269,42 +2169,14 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (!cache_persist.empty() && node_cache_mb == 0) {
         warn("--cache-persist has no effect without --node-cache-mb, the cache it persists");
     }
-    if (state_cache_gb_given && (node_cache_mb_given || flat_cache_mb_given)) {
-        std::fprintf(stderr, "--state-cache-gb sets both caches at once; pass it without "
-                             "--node-cache-mb/--flat-cache-mb, which it refuses\n");
-        return 2;
-    }
-    if (state_cache_gb_given) {
-        warn("--state-cache-gb replaces the --node-cache-mb/--flat-cache-mb defaults with its "
-             "55/36 split of the size given");
-    }
     if (!flat_cache_persist.empty() && flat_cache_mb == 0) {
         warn("--flat-cache-persist has no effect without --flat-cache-mb, the cache it persists");
     }
-    if (cache_write_through && flat_cache_mb == 0 && node_cache_mb == 0) {
-        warn("--cache-write-through has no effect without --node-cache-mb or --flat-cache-mb, "
-             "the caches it writes into");
-    }
     // Where --root-writes-only can act at all: a deferred, emitted witness.
     const bool rwo_live = witness_defer && emit_witness;
-    if (cache_write_through && root_writes_only && rwo_live && !root_writes_only_given) {
-        warn("--cache-write-through needs the write set before the reply, which the default --root-writes-only on "
-             "collects after it: --root-writes-only off for this run");
-        root_writes_only = false;
-    }
-    if (cache_write_through && root_writes_only && rwo_live) {
-        std::fprintf(stderr, "--cache-write-through has nothing to write with --root-writes-only on: "
-                             "the block's write set is collected on the commit thread, after the reply "
-                             "the write-through rides\n");
-        return 2;
-    }
     if (cache_targeted_unwind_given && cache_targeted_unwind && flat_cache_mb == 0 && node_cache_mb == 0) {
         warn("--cache-targeted-unwind has no effect without --node-cache-mb or --flat-cache-mb, "
              "the caches it spares");
-    }
-    if (cache_owner_cap_pct != 0 && flat_cache_mb == 0 && node_cache_mb == 0) {
-        warn("--cache-owner-cap has no effect without --node-cache-mb or --flat-cache-mb, "
-             "the caches it bounds");
     }
     // The re-speculation needs the captures of every worker before the serial pass starts (it predicts with
     // the same comparisons the serial pass makes).
@@ -2381,28 +2253,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     if (witness_defer && witness_defer_given && !emit_witness)
         warn("--witness-defer has no effect with --no-witness");
-    if (root_writes_only && rwo_live && sync_commit) {
-        // No commit thread: the work meant for after the reply (the full fold again) runs before it.
-        if (!root_writes_only_given) {
-            warn("--root-writes-only on pays only with the background commit, which --sync-commit turns off: "
-                 "off for this run");
-            root_writes_only = false;
-        } else {
-            warn("--root-writes-only with --sync-commit folds twice before the reply (the writes-only fold, then "
-                 "the full one): slower than off");
-        }
-    }
-    if (sender_batch_hash && front_overlap) {
-        // The front pass recovers a newPayload's senders; the batch hash applies only where it does not.
-        if (!front_overlap_given) {
-            warn("--sender-batch-hash on applies to the pool's sender pass, which the default --front-overlap on "
-                 "replaces for newPayload blocks: --front-overlap off for this run");
-            front_overlap = false;
-        } else {
-            warn("--sender-batch-hash on with --front-overlap on applies only to catch-up blocks and re-runs: "
-                 "a newPayload's senders come from the front pass");
-        }
-    }
     if (root_writes_only && !witness_defer && emit_witness) {
         if (!root_writes_only_given) {  // the default rides the deferred witness; this run builds it before the reply
             warn("--root-writes-only on rides the deferred witness, which --witness-defer off turns off: off for this run");
@@ -2465,7 +2315,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         if (!save_diff_dir.empty()) warn("--save-diff with --catchup-commit-batch 0 (no-commit mode): no block ever "
                                          "lands, so no boundary ever fires and nothing is written");
-        if (sync_commit) warn("--sync-commit has no effect with --catchup-commit-batch 0 (no-commit mode)");
     }
     if (cc.demoted) {
         // The cross-check needs the per-block commits it was built against: the
@@ -2505,10 +2354,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     parallel_folds_setting().store(parallel_folds);
     silkworm::set_shared_code_cache(shared_code_cache);
-    if (sync_commit && txpool_on) {
-        warn("--sync-commit also runs the txpool's sweep (its nonce re-checks read the database) "
-             "on the engine thread before VALID; --no-txpool measures the commit alone");
-    }
 #ifdef __linux__
     if (engine_cpu >= 0 && !can_pin_to_any({static_cast<unsigned>(engine_cpu)})) {
         std::fprintf(stderr, "--engine-cpu %d: this process cannot be pinned to that CPU (not present, offline "
@@ -2606,12 +2451,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.shared_node_cache_bytes = node_cache_mb << 20;
     pc.record_bal = record_bal;
     pc.flat_cache_bytes = flat_cache_mb << 20;
-    pc.cache_write_through = cache_write_through;
     pc.pool_fill_keep = pool_fill_keep;
     pc.cache_targeted_unwind = cache_targeted_unwind;
-    pc.cache_policy = cache_policy == "s3fifo" ? zilkworm::host::CachePolicy::kS3Fifo
-                                          : zilkworm::host::CachePolicy::kClock;
-    pc.cache_owner_cap_pct = cache_owner_cap_pct;
     pc.exec_start_cap_ms = exec_start_cap_ms;
     if (exec_start_cap) pc.exec_start_cap = *exec_start_cap;
     if (pc.exec_start_cap == CapMode::kAdapt || pc.exec_start_cap == CapMode::kAdaptAb) {
@@ -2643,10 +2484,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.pool_prewarm_budget = pool_prewarm_budget;
     pc.pool_warm_dump = pool_warm_dump;
     pc.pool_warm_max_age = pool_warm_max_age;
-    pc.async_commit = !sync_commit;
+    pc.async_commit = true;
     pc.coalesce_meter = coalesce_meter;
-    pc.sender_batch_hash = sender_batch_hash;
-    pc.reap_teardown = !no_reaper;
+    pc.reap_teardown = true;
     pc.serial_meter = serial_meter;
     pc.read_meter = read_meter;
     pc.log_detail = log_detail;
@@ -2795,7 +2635,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("warm_stream", pc.warm_stream + 2 * pc.warm_stream_random);
         pr("warm_width", pc.warm_width);
         pr("warm_snap_io", static_cast<unsigned>(pc.warm_snap_io));
-        pr("cache_policy", static_cast<unsigned>(pc.cache_policy));
         pr("warm_join_meter", pc.warm_join_meter);
         pr("witness_defer", pc.witness_defer);
         pr("write_hash_nodes", dbo.write_hash_nodes);
@@ -2814,8 +2653,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         std::fprintf(stderr, "%s: not supported by a schema %u store\n", bad, static_cast<unsigned>(dbo.schema));
         return 2;
     }
-    dbo.mdbx_writemap = mdbx_writemap;
-    dbo.mdbx_nordahead = mdbx_nordahead;
     // No-commit mode opens the store's side channels read-only as well: the
     // extent region's close checkpoint (a write) is skipped with it, and
     // HostDb::begin_write refuses under it. The mode is a store nothing

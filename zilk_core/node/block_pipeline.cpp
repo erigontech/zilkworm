@@ -526,14 +526,8 @@ void fit_reader_budget(const HostDb& db, BlockPipeline::Config& cfg) {
 BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
     : db_{db},
       cfg_{std::move(cfg)},
-      shared_nodes_{cfg_.shared_node_cache_bytes, cfg_.cache_policy,
-                    cfg_.cache_owner_cap_pct * cfg_.shared_node_cache_bytes / 100},
-      // The cap is a share of the slot table -- the only flat table it bounds
-      // -- not of the whole flat budget, which the slots hold half of: 20
-      // would have been a fortieth of the table, twice the help's fifth.
-      flat_cache_{cfg_.flat_cache_bytes, cfg_.cache_policy,
-                  cfg_.cache_owner_cap_pct * (cfg_.flat_cache_bytes * FlatCache::kSlotPercent / 100) /
-                      100} {
+      shared_nodes_{cfg_.shared_node_cache_bytes},
+      flat_cache_{cfg_.flat_cache_bytes} {
     flat_cache_.set_keep_pool_fills(cfg_.pool_fill_keep);
     if (cfg_.read_meter && cfg_.log_detail) {
         // The device inflight meter: its file resolves once here (--read-meter; --log-detail prints it).
@@ -1656,8 +1650,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             o.shared_node_entries = c.entries();
             o.shared_node_bytes = c.bytes();
             o.shared_node_evict = static_cast<size_t>(s1.evictions - s0.evictions);
-            o.shared_owner_evict = static_cast<size_t>(s1.owner_evictions - s0.owner_evictions);
-            o.shared_wt = s1.write_throughs;
             o.shared_targeted = s1.targeted;
         }
     } shared_stats{out, shared_nodes_, shared_nodes_.stats()};
@@ -1954,34 +1946,14 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             const unsigned nthreads = std::min<unsigned>(
                 pool_threads_->size(), std::min<unsigned>(24u, static_cast<unsigned>(block.transactions.size())));
             std::atomic<size_t> next{0};
-            if (cfg_.sender_batch_hash) {
-                pool_threads_->parallel_for(nthreads, [&](unsigned) {
-                    // --sender-batch-hash: the signing RLPs are hashed in
-                    // 4-way batches of equal-length lanes (the AVX2 keccak;
-                    // recover_senders hashes unequal lanes scalar), the
-                    // recoveries stay the scalar libsecp256k1 calls; each
-                    // thread claims a chunk of four at a time, and a chunk
-                    // whose senders the pool already stamped contributes less.
-                    for (;;) {
-                        const size_t i = next.fetch_add(4);
-                        if (i >= block.transactions.size()) break;
-                        const size_t n = std::min<size_t>(4, block.transactions.size() - i);
-                        silkworm::Transaction* txs[4];
-                        for (size_t k = 0; k < n; ++k) txs[k] = &block.transactions[i + k];
-                        silkworm::Transaction::recover_senders(txs, n);
-                    }
-                });
-            } else {
-                pool_threads_->parallel_for(nthreads, [&](unsigned) {
-                    // The default: one transaction per claim, one sender()
-                    // call each.
-                    for (;;) {
-                        const size_t i = next.fetch_add(1);
-                        if (i >= block.transactions.size()) break;
-                        (void)block.transactions[i].sender();
-                    }
-                });
-            }
+            pool_threads_->parallel_for(nthreads, [&](unsigned) {
+                // One transaction per claim, one sender() call each.
+                for (;;) {
+                    const size_t i = next.fetch_add(1);
+                    if (i >= block.transactions.size()) break;
+                    (void)block.transactions[i].sender();
+                }
+            });
         }
         const auto t_note = clock::now();
         out.us.senders = us_between(t_snd, t_note);
@@ -3664,11 +3636,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.flat_entries = flat_cache_.entries();
             out.flat_bytes = flat_cache_.bytes();
             out.flat_evictions = static_cast<size_t>(fs.evictions - flat0.evictions);
-            out.flat_owner_evictions = static_cast<size_t>(fs.owner_evictions - flat0.owner_evictions);
             out.flat_wipes = fs.wipes;
             out.flat_clears = fs.clears;
             out.flat_targeted = fs.targeted;
-            out.flat_wt = fs.write_throughs;
             if (cfg_.log_detail) {
                 // Pool rounds run between blocks: the interval since the previous line is theirs and the next block's.
                 using FC = FlatCache;
@@ -3702,8 +3672,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                             "},\"entries\":" + std::to_string(out.flat_entries) +
                             ",\"bytes\":" + std::to_string(out.flat_bytes) +
                             ",\"evict\":" + std::to_string(out.flat_evictions) +
-                            ",\"owner_evict\":" + std::to_string(out.flat_owner_evictions) +
-                            ",\"wt\":" + std::to_string(out.flat_wt) +
                             ",\"targeted\":" + std::to_string(out.flat_targeted) +
                             ",\"wipes\":" + std::to_string(out.flat_wipes) +
                             ",\"clears\":" + std::to_string(out.flat_clears) + "}}");
@@ -3715,7 +3683,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // into the caches now, while the answer is already decided and the
         // commit has not begun, so the next block reads them hot. The tags
         // move to this block's head; the commit-time apply() finds them there.
-        caches_write_through(ws);
 
         // Servable from VALID on, not from the commit: the RPC wants the witness
         // as soon as the block is valid. The commit path takes it back out if

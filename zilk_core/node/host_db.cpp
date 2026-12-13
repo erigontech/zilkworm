@@ -579,9 +579,7 @@ Result<std::unique_ptr<HostDb>> HostDb::open(const std::filesystem::path& path,
         // canonical head and the undo journal make recoverable.
         flags |= MDBX_SAFE_NOSYNC;
         if (opts.lifo_reclaim) flags |= MDBX_LIFORECLAIM;
-        if (opts.mdbx_writemap) flags |= MDBX_WRITEMAP;
     }
-    if (opts.mdbx_nordahead) flags |= MDBX_NORDAHEAD;
     if (opts.exclusive) flags |= MDBX_EXCLUSIVE;
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);

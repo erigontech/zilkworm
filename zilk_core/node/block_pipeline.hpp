@@ -354,14 +354,6 @@ class BlockPipeline {
         //! commit updates it from the block's write set. 0 (the default) turns it off
         //! and leaves every read as it was.
         size_t flat_cache_bytes{0};
-        //! H1: the block's written rows and nodes go into the cross-block caches
-        //! at VALID -- when the block is answered -- instead of only when its
-        //! commit lands (80-130 ms later on the live node), so the next block
-        //! reads them hot. The caches' tags move at VALID; a commit that fails
-        //! leaves the tag wrong and the next refresh_head() drops the caches,
-        //! as it always did on a failed commit. Off by default: apply() at the
-        //! commit is today's behaviour.
-        bool cache_write_through{false};
         //! --pool-fill-keep: a pool round's flat-cache fills survive commits that did not write their key. Off: dropped.
         bool pool_fill_keep{false};
         //! H1: an unwind or a reorg leaves the cross-block caches alone except
@@ -369,15 +361,6 @@ class BlockPipeline {
         //! brought back to what the database is restored to. Off by default:
         //! both caches are dropped whole (today's behaviour).
         bool cache_targeted_unwind{false};
-        //! The eviction policy of both caches: kClock (the default, second
-        //! chance per shard) or kS3Fifo (a probation queue of a tenth, a main
-        //! queue, two-bit counters; a key seen once leaves through probation).
-        CachePolicy cache_policy{CachePolicy::kClock};
-        //! The share of the slot table and of the trie-node cache that one
-        //! storage contract may hold; beyond it, that owner's own oldest
-        //! entries go first. Percent of the cache's own budget; 0 (the
-        //! default) = no cap, today's behaviour. The account trie is exempt.
-        size_t cache_owner_cap_pct{0};
         //! --exec-start-cap: fixed (the ms/us/choices cap, today's behaviour), random (a uniform draw from CapAdapt's
         //! levels per block), adapt (a level learned per gas bucket), adapt-ab (per block either adapt's level or the
         //! fixed cap): CapMode and the choice in cap_adapt.hpp. All but fixed leave cap_arm/cap_level/cap_bucket.
@@ -535,13 +518,6 @@ class BlockPipeline {
         //! figures ride the next VALID line. The next block's execute() joins that thread, so with blocks back to back
         //! (a catch-up) the ms is on the way, which is why it is off unless asked for.
         bool coalesce_meter{false};
-        //! The pool's sender pass (the parallel_for before the speculative
-        //! pre-execution) hashes each transaction's signing RLP in a 4-way
-        //! batch of equal-length lanes (Transaction::recover_senders) instead
-        //! of the per-transaction scalar sender() call (--sender-batch-hash).
-        //! Not measured at block level, so it is off by default; off is the
-        //! per-transaction claiming the pass always ran.
-        bool sender_batch_hash{false};
         //! Free what a block held (its state, its node cache, its reuse table, ...) on a background
         //! thread once the block has been answered VALID, instead of before execute() returns
         //! (reaper.hpp; ~4 ms of every block on mainnet). A block that is not answered VALID, one that
@@ -901,15 +877,6 @@ class BlockPipeline {
     //! happens and the next refresh_head() drops the caches, as today.
     void caches_unwound(const std::vector<UndoRecord>& records, uint64_t old_number,
                         const evmc::bytes32& old_hash);
-
-    //! The write-through at VALID (Config::cache_write_through): the block's
-    //! written rows and nodes go into the caches as the block is answered,
-    //! before the commit, and the tags move to its head.
-    void caches_write_through(const BlockWriteSet& ws) {
-        if (!cfg_.cache_write_through) return;
-        flat_cache_.write_through(ws);
-        shared_nodes_.write_through_nodes(ws);
-    }
 
     //! The shared node cache across a restart (--cache-persist; cache_persist.hpp).
     //! A dump is one file per head, tagged with the head the cache was built at;

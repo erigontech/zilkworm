@@ -946,17 +946,17 @@ TEST_CASE("FlatCache --pool-fill-keep: the ring holds 8 moves; past it, and in t
     }
 }
 
-TEST_CASE("FlatCache --pool-fill-keep: write-through moves are recorded too, and the block that held a pool entry clears its mark",
+TEST_CASE("FlatCache --pool-fill-keep: a commit's move is recorded, and the block that held a pool entry clears its mark",
           "[node][flatcache][pool]") {
     const auto P = FlatCache::Src::kPool;
     FlatCache c{kAmple};
     c.set_keep_pool_fills(true);
     c.bind(1, h32(1));
     const auto pool = c.reader(P);
+    c.reader().fill_account(addr(1), row(1));  // held: the commit updates it in place
     auto ws = make_ws(2, h32(2), h32(1));
     ws.accounts.emplace_back(addr(1), row(2));
-    c.write_through(ws);
-    c.apply(ws);  // finds the tag there: no second move
+    c.apply(ws);
     pool.fill_account(addr(1), row(1));  // written by block 2: refused
     pool.fill_account(addr(3), row(3));
     pool.fill_storage(addr(3), word(1), word(1));
@@ -7277,29 +7277,23 @@ TEST_CASE("BlockPipeline with the witness built after VALID: the same witness, s
 
 // ------------------------------------------------- the hot-state flags, on and off
 
-//! Every hot-state behaviour at once: the eviction by S3-FIFO, a per-owner cap,
-//! the write-through at VALID and the targeted unwind. Whatever the caches hold
-//! may only change how fast the block is answered, never what it answers.
+//! The targeted unwind and the node cache at once. Whatever the caches hold may
+//! only change how fast the block is answered, never what it answers.
 TEST_CASE("BlockPipeline with the hot-state flags on runs a chain as it runs without them, across a reorg the "
           "targeted unwind spares",
           "[node][flatcache][pipeline]") {
     Universe u;
     for (uint64_t i = 0; i < 12; ++i) u.accounts.push_back(addr(200 + i));
     constexpr uint64_t kBlocks = 14;
-    const int variant = GENERATE(0, 1, 2, 3);
-    CAPTURE(variant);  // 0 wt; 1 +targeted; 2 +s3fifo and the cap; 3 + the node cache
+    const int variant = GENERATE(0, 1, 2);
+    CAPTURE(variant);  // 0 nothing; 1 +the targeted unwind; 2 + the node cache
     const auto tune = [variant](BlockPipeline::Config& pc) {
-        pc.cache_write_through = true;
         pc.cache_targeted_unwind = variant >= 1;
-        pc.cache_policy = variant >= 2 ? CachePolicy::kS3Fifo : CachePolicy::kClock;
-        pc.cache_owner_cap_pct = variant >= 2 ? 20 : 0;
-        pc.shared_node_cache_bytes = variant >= 3 ? size_t{32} << 20 : 0;
+        pc.shared_node_cache_bytes = variant >= 2 ? size_t{32} << 20 : 0;
     };
     Rig plain{"hot_plain", 0};
     Rig cached{"hot_cached", kTight, 0, tune};
     REQUIRE(cached.pipe->flat_cache().enabled());
-    REQUIRE(cached.pipe->flat_cache().policy() == (variant >= 2 ? CachePolicy::kS3Fifo : CachePolicy::kClock));
-    REQUIRE(cached.pipe->flat_cache().tracks_owners() == (variant >= 2));
 
     std::mt19937_64 rng{99};
     uint64_t next_index = 0;
@@ -7322,7 +7316,6 @@ TEST_CASE("BlockPipeline with the hot-state flags on runs a chain as it runs wit
         if (warm) CHECK(b_out.flat_acc_hits > 0);
     };
     for (uint64_t n = 2; n <= kBlocks; ++n) step(n, withdrawals(rng, u, next_index), /*warm=*/n >= 4);
-    CHECK(cached.pipe->flat_cache().stats().write_throughs == kBlocks - 1);  // every block wrote through
     CHECK(cached.pipe->flat_cache().entries() > 0);
     const auto before = cached.pipe->flat_cache().stats();
 
@@ -7491,15 +7484,12 @@ TEST_CASE("BlockPipeline: a forkchoice to a sibling ends the same with the targe
           "caches, and the targeted unwind keeps the caches",
           "[node][flatcache][pipeline][unwind][cache][absent]") {
     using nlohmann::json;
-    const bool wt = GENERATE(false, true);
-    CAPTURE(wt);
     constexpr size_t kFlat = size_t{128} << 20;
     constexpr uint64_t kFiller = FlatCache::kUnwindScanMaxSlots + 4096;
-    const auto tune = [wt](bool caches, bool targeted) {
+    const auto tune = [](bool caches, bool targeted) {
         return [=](BlockPipeline::Config& pc) {
             pc.absent_filter = AbsenceFilter::Mode::kOn;
             if (!caches) return;
-            pc.cache_write_through = wt;
             pc.cache_targeted_unwind = targeted;
             pc.shared_node_cache_bytes = size_t{32} << 20;
         };
@@ -7675,18 +7665,14 @@ TEST_CASE("BlockPipeline: a forkchoice to a sibling ends the same with the targe
     CHECK(any_bal);
 }
 
-TEST_CASE("BlockPipeline with the hot-state flags on answers transactions as it answers them without them",
+TEST_CASE("BlockPipeline with the shared node cache on answers transactions as it answers them without it",
           "[node][flatcache][pipeline]") {
     const auto tune = [](BlockPipeline::Config& pc) {
-        pc.cache_policy = CachePolicy::kS3Fifo;
-        pc.cache_owner_cap_pct = 20;
-        pc.cache_write_through = true;
         pc.shared_node_cache_bytes = size_t{32} << 20;  // the trie nodes ride along
     };
     TxPair pair{kTight, /*with_pool=*/true, /*cached_fallback_every=*/0, /*respec=*/false, /*reuse_mode=*/2,
                 /*respec_delay_us=*/0, /*acct_fold=*/false, /*respec_rounds=*/2, /*witness_defer=*/0,
                 /*log_detail=*/true, tune};
-    REQUIRE(pair.cached.pipe->flat_cache().policy() == CachePolicy::kS3Fifo);
     // refresh_head() at construction binds (and drops) the empty cache: the
     // clears the checks below discount.
     const uint64_t clears0 = pair.cached.pipe->flat_cache().stats().clears;
@@ -7702,7 +7688,6 @@ TEST_CASE("BlockPipeline with the hot-state flags on answers transactions as it 
         // what another block's speculative workers wrote
         pair.run({}, pair.chained_txs(rng, 5 + rng() % 8));
     }
-    CHECK(pair.cached.pipe->flat_cache().stats().write_throughs == pair.number - 1);
     CHECK(pair.cached.pipe->flat_cache().entries() > 0);
     CHECK(pair.cached.pipe->flat_cache().stats().clears == clears0);
 }

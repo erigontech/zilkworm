@@ -36,5 +36,5 @@ writes each once. The meter counts both parts per landed block. Off unless `--co
 - `observe()` runs on the commit thread after the block landed, only for blocks the database holds; nothing is added to tip
   latency. The next block's VALID line carries the report (`"block"` names it).
 - Back to back (catch-up), the next `execute()` waits for the commit thread and the meter's ms is in that wait
-  (`us.parts.commit_wait`, not `prev_commit`). With `--sync-commit` its ~1 ms comes before VALID and the line has the block's own report.
+  (`us.parts.commit_wait`, not `prev_commit`). With the commit on the background thread its ~1 ms is off the reply; a per-block commit makes it part of the block.
 - A block that does not follow the last (reorg, replay) restarts the window; a gap leaves `hist` 0. Nothing throws into the caller.
