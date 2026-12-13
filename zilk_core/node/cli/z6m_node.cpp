@@ -1220,6 +1220,8 @@ int main(int argc, char** argv) {
     unsigned respec_threads = node_defaults::kRespecThreads;
     bool respec_threads_given = false;
     unsigned respec_wait_us = node_defaults::kRespecWaitUs;
+    uint32_t respec_claim_grace_us = 0;  // --respec-claim-grace-us: the grace a queued second capture gets (0: never)
+    bool respec_claim_grace_us_given = false;
     bool respec_late_sweep = node_defaults::kRespecLateSweep;  // --respec-late-sweep: the plan's sweep kept going after the cap
     bool respec_late_sweep_given = false;
     bool respec_late_sweep_random = false;  // --respec-late-sweep random
@@ -1772,6 +1774,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             respec_threads_given = true;
         }
         else if (a == "--respec-wait-us") { if (!num("--respec-wait-us", respec_wait_us, 0, 1000000)) return 2; }
+        else if (a == "--respec-claim-grace-us") {
+            if (!num("--respec-claim-grace-us", respec_claim_grace_us, 0, 1000000)) return 2;
+            respec_claim_grace_us_given = true;
+        }
         else if (a == "--read-memo") {
             const auto k = parse_knob(next("--read-memo"), true);
             if (!k) { std::fprintf(stderr, "--read-memo: on, off or random\n"); return 2; }
@@ -2453,6 +2459,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.respec_rounds = static_cast<uint8_t>(respec_rounds);
     pc.respec_wait_limit_us = respec_wait_us;
     pc.respec_wait_budget_us = 6 * respec_wait_us;
+    pc.respec_claim_grace_us = respec_claim_grace_us;
     pc.respec_late_sweep = respec_late_sweep;
     pc.respec_late_sweep_random = respec_late_sweep_random;
     pc.sweep_in_wait = sweep_in_wait;
@@ -2606,7 +2613,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("precompile_cache_min_gas", pc.precompile_cache_min_gas);
         pr("nocap_ahead_adapt", pc.nocap_ahead_adapt + 2 * pc.nocap_ahead_adapt_random);
         pr("nocap_ahead_wide_at", pc.nocap_ahead_wide_at);
-        pr("pool_senders", pc.pool_senders + 2 * pc.pool_senders_random);
         pr("p4_double_read", pc.p4_double_read);
         pr("code_readahead", pc.code_readahead + 2 * pc.code_readahead_random);
         pr("early_storage_fold", pc.early_storage_fold);
