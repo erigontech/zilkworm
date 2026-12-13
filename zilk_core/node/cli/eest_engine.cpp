@@ -418,7 +418,7 @@ struct EngineOptions {
     bool payload_scan{false};  // --payload-scan: the strict newPayload scan (node default unless --legacy-config)
     std::optional<uint8_t> reuse_mode;
     std::optional<bool> spec_race, front_overlap, root_writes_only, early_storage_fold, parallel_account_fold,
-        witness_defer, reuse_per_field, acct_fold_deletes, read_memo, pass_ahead, walker_never, nocap_ahead;
+        witness_defer, reuse_per_field, acct_fold_deletes, read_memo, pass_ahead, nocap_ahead;
     std::optional<size_t> acct_fold_min_updates;  // 0: every block with a branch root is split
     std::optional<uint64_t> spec_race_reexec_max_gas;
     std::optional<unsigned> parallel_folds;
@@ -449,7 +449,6 @@ void configure(BlockPipeline::Config& pc, const EngineOptions& o) {
     if (o.reuse_per_field) pc.reuse_per_field = *o.reuse_per_field;
     if (o.read_memo) pc.read_memo = *o.read_memo;
     if (o.pass_ahead) pc.pass_ahead = *o.pass_ahead;
-    if (o.walker_never) pc.walker_never = *o.walker_never;
     if (o.nocap_ahead) {
         pc.nocap_ahead = *o.nocap_ahead;
         pc.nocap_ahead_min_gas = 0;  // every transaction the pass runs itself
@@ -462,7 +461,7 @@ void configure(BlockPipeline::Config& pc, const EngineOptions& o) {
 //! configuration was live.
 struct Engagement {
     uint64_t blocks{0}, reuse_used{0}, early_mode1{0}, early_mode2{0}, early_used{0}, rwo{0}, folds_parallel{0},
-        acct_fold_mode1{0}, acct_fold_dels{0}, scanned{0}, memo_blocks{0}, memo_hits{0}, wn_run{0}, wn_held{0}, wn_failed{0};
+        acct_fold_mode1{0}, acct_fold_dels{0}, scanned{0}, memo_blocks{0}, memo_hits{0};
     void note(const BlockPipeline::Outcome& out) {
         ++blocks;
         reuse_used += out.reuse_used;
@@ -475,11 +474,6 @@ struct Engagement {
         acct_fold_dels += out.us.acct_fold_dels > 0;
         memo_blocks += out.memo_hits > 0;
         memo_hits += out.memo_hits;
-        if (out.wn) {
-            wn_run += out.wn->run;
-            wn_held += out.wn->held;
-            wn_failed += out.wn->failed;
-        }
     }
     std::string line() const {
         return "engaged: blocks=" + std::to_string(blocks) + " reuse_used=" + std::to_string(reuse_used) +
@@ -488,8 +482,7 @@ struct Engagement {
                " folds_parallel=" + std::to_string(folds_parallel) + " acct_fold_mode1=" + std::to_string(acct_fold_mode1) +
                " acct_fold_dels=" + std::to_string(acct_fold_dels) +
                " scanned=" + std::to_string(scanned) + " memo_blocks=" + std::to_string(memo_blocks) +
-               " memo_hits=" + std::to_string(memo_hits) + " wn_run=" + std::to_string(wn_run) +
-               " wn_held=" + std::to_string(wn_held) + " wn_failed=" + std::to_string(wn_failed);
+               " memo_hits=" + std::to_string(memo_hits);
     }
 };
 Engagement g_engaged;
@@ -754,7 +747,6 @@ EngineOptions parse_flags(int argc, char** argv, int& first_file) {
         else if (a == "--witness-defer") o.witness_defer = on_off(a, val(a));
         else if (a == "--read-memo") o.read_memo = on_off(a, val(a));
         else if (a == "--pass-ahead") o.pass_ahead = on_off(a, val(a));
-        else if (a == "--walker-never") o.walker_never = on_off(a, val(a));
         else if (a == "--nocap-ahead") o.nocap_ahead = on_off(a, val(a));
         else if (a == "--parallel-folds") o.parallel_folds = static_cast<unsigned>(std::stoul(val(a)));
         else if (a == "--stats-file") o.stats_file = val(a);

@@ -19,7 +19,6 @@
 #include <thread>
 #include <vector>
 
-#include <zilk_core/node/arm_draw.hpp>
 #include <zilk_core/node/host_types.hpp>
 #include <zilk_core/node/jwt.hpp>
 

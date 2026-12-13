@@ -51,7 +51,6 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
     X(kCapAdaptSalt, 0xbb92f421d766b8f7ull) \
     X(kCapAdaptAbSalt, 0x3189275bf169f598ull) \
     X(kPassAheadSalt, 0x1d8e4e27c47d124full) \
-    X(kWalkerNeverSalt, 0x5be0cd19137e2179ull) \
     X(kPoolSendersSalt, 0x6b1f9d2c47e8a305ull) \
     X(kPlanBeginEarlySalt, 0x1d8e5a9b3c72f046ull) \
     X(kIoWidthSalt, 0x7b1e5f3a9c2d4806ull) \
@@ -161,10 +160,6 @@ inline bool pass_ahead_arm(uint64_t block_number) noexcept { return (splitmix64(
 //! --sweep-in-wait random: the block's arm (1 = the plan's sweep prepares the published captures in the barrier's wait).
 inline bool sweep_in_wait_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kSweepInWaitSalt) & 1) != 0;
-}
-//! --walker-never random: the block's arm (1 = the never-queued txs run on the walker).
-inline bool walker_never_arm(uint64_t block_number) noexcept {
-    return (splitmix64(block_number ^ kWalkerNeverSalt) & 1) != 0;
 }
 //! --warm-stream random: the block's arm (1 = paths published inside a run).
 inline bool warm_stream_arm(uint64_t block_number) noexcept {
