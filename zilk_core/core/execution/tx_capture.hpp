@@ -715,7 +715,7 @@ class ReuseTable {
         if (race_reexec_max_gas != 0 && s == kRunning) {
             if (race_it != nullptr) return raced();
             uint32_t arrival = 0;
-            if (meas) {
+            {
                 note_wait(i);
                 arrival = reads_done(i);
             }
@@ -740,7 +740,7 @@ class ReuseTable {
             const auto bound = std::min(limit, left);
             if (bound.count() == 0) return nullptr;  // no budget left: done at once, as a light one
             uint32_t arrival = 0;
-            if (meas) {
+            {
                 note_wait(i);
                 arrival = reads_done(i);
             }
@@ -775,7 +775,7 @@ class ReuseTable {
         const auto left = std::chrono::microseconds{race_budget_us > race_waited_us ? race_budget_us - race_waited_us : 0};
         const auto bound = std::min(limit, left);
         if (bound.count() > 0) {
-            if (meas) {
+            {
                 note_wait(i);
                 arrival = reads_done(i);
             }
@@ -1290,9 +1290,6 @@ class ReuseTable {
         uint64_t last_gas_used{0};  //!< ... and what its capture's run used
     };
     RaceTx race_tx;
-    //! --log-detail: on when the block's pipeline runs with the flag; the only gate on
-    //! note_race_tx's work.
-    bool meas{false};
     //! --log-detail: the barrier release (steady ns); 0 unset. Origin of RxTx::arr_us.
     int64_t arr_t0_ns{0};
     //! --rebase-acct: the block's arm; the DirectState the pass runs on carries the same one.
@@ -1307,7 +1304,6 @@ class ReuseTable {
     //! when the pass arrived there. Nothing with --log-detail off.
     void note_race_tx(size_t i, const TxCapture& cap, uint64_t gas_limit, uint32_t waited_us,
                       uint32_t arrival_reads) noexcept {
-        if (!meas) return;
         ++race_tx.n;
         if (i < awaited_.size()) awaited_[i] = 1;
         const bool stamped = pool_stamped != nullptr && i < pool_stamped->size() && (*pool_stamped)[i] != 0;
@@ -1336,7 +1332,6 @@ class ReuseTable {
     //! Serial side, --spec-race-serial: one row for a raced transaction. to 0: the pass's run was used (sel 0 the
     //! worker was cancelled, 1 a tie); to 1: the worker's capture won (sel 2). gas: what the used run spent.
     void note_raced(size_t i, uint8_t to, uint8_t sel, uint64_t gas, uint32_t us) noexcept {
-        if (!meas) return;
         try {
             stats.raced_rows.push_back(Stats::RaceRow{static_cast<uint32_t>(i), 2, gas, 0, 0, run_start_us(i),
                                                      reads_done(i), 0, 0, us, to, sel});

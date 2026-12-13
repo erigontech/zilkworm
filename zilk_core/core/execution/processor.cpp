@@ -587,14 +587,14 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
     size_t tx_index = 0;
     SerialLap lap{ser};  // the laps of the loop, each closed by a mark
     // --log-detail: the re-exec rows never allocate mid-loop (one row per tx at most).
-    if (reuse_ != nullptr && reuse_->meas && reuse_->stats.rx_tx.capacity() < block_.transactions.size()) {
+    if (reuse_ != nullptr && reuse_->stats.rx_tx.capacity() < block_.transactions.size()) {
         try {
             reuse_->stats.rx_tx.reserve(block_.transactions.size());
         } catch (...) {
         }
     }
     // --spec-race-serial meter: each lap's start, for the raced rows' after-lap (one per tx at most).
-    const bool raced_rows_on = reuse_ != nullptr && reuse_->serial_race && reuse_->meas;
+    const bool raced_rows_on = reuse_ != nullptr && reuse_->serial_race;
     if (raced_rows_on && reuse_->stats.lap_start_ns.capacity() < block_.transactions.size()) {
         try {
             reuse_->stats.lap_start_ns.reserve(block_.transactions.size());
@@ -633,7 +633,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
 #ifdef HOST_EXEC
         lap.mark(SerialStats::kValidate);
         // --log-detail: the loop's arrival at the tx, origin of the re-exec rows' arr_us.
-        const int64_t turn_ns = reuse_ != nullptr && reuse_->meas ? steady_now_ns() : 0;
+        const int64_t turn_ns = reuse_ != nullptr ? steady_now_ns() : 0;
         access_index_ = static_cast<uint32_t>(tx_index) + 1;
         // --spec-race: a capture a worker is still making is waited for (within bounds), one nobody has
         // begun is taken as absent: the pass executes the transaction itself. With
@@ -757,7 +757,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                     // the pass had waited for that published late (L), a failed check whose
                     // observation is the sender's nonce (gap1, the chain gap), any other
                     // failed check (R).
-                    if (reuse_->meas) {
+                    {
                         if (reuse_->awaited(tx_index)) ++reuse_->stats.reexec_l;
                         else if (capture_nonce_gap(why, txn)) ++reuse_->stats.reexec_gap1;
                         else ++reuse_->stats.reexec_r;
@@ -782,7 +782,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
             // far a worker was on it when the pass arrived. SerialStats keeps the block's three costliest. Not
             // behind --log-detail (the serial meter's figures alone rank them); `evm` is, it needs the run's clock.
             const bool nc_meter = ser != nullptr && reuse_ != nullptr && !rx;
-            const bool nc_evm = nc_meter && reuse_->meas;
+            const bool nc_evm = nc_meter;
             std::optional<SerialStats::Phase> nc0;
             std::optional<silkworm::NocapTx> nc;
             if (nc_meter) {
@@ -839,7 +839,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                 f.ns += run_ns;
                 f.gas += cumulative_gas_used_ - rx_gas0;
                 f.evm_ns += evm_ns_;
-                if (reuse_->meas) {
+                {
                     // The notqueued class's three answers: a job was never queued, was skipped, or was still
                     // running when the loop reached the tx.
                     uint32_t nq = 0;
@@ -868,7 +868,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                 r.mdbx = p.db_total() - nc0->db_total();
                 r.db_us = static_cast<uint32_t>(std::min<uint64_t>((p.wait_ns - nc0->wait_ns) / 1000, UINT32_MAX));
                 ser->note_nocap(r);
-                if (reuse_->meas) {
+                {
                     // --log-detail race meter: the transaction's own row: its run's reads and time,
                     // the worker's start and what it had read when the pass arrived, and the pool's stamp.
                     const bool pool = reuse_->pool_stamped != nullptr && tx_index < reuse_->pool_stamped->size() &&
