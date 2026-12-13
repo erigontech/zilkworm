@@ -6540,9 +6540,9 @@ TEST_CASE("BlockPipeline with --early-fold-threads 6: the same blocks as with 3,
     auto tune = [](BlockPipeline::Config& pc) { pc.ancestor_cache = false; };
     TxRig off{"threads_off", kAmple, false, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true,
              tune};
-    TxRig three{"threads_3", kAmple, false, true, 0, false, 2, 0, true, 2, 2, true, true,
+    TxRig three{"threads_3", kAmple, false, true, 0, false, 2, 0, true, 2, 2, true,
                 [&](BlockPipeline::Config& pc) { tune(pc); pc.early_storage_fold = true; pc.early_fold_threads = 3; }};
-    TxRig six{"threads_6", kAmple, false, true, 0, false, 2, 0, true, 2, 2, true, true,
+    TxRig six{"threads_6", kAmple, false, true, 0, false, 2, 0, true, 2, 2, true,
               [&](BlockPipeline::Config& pc) { tune(pc); pc.early_storage_fold = true; pc.early_fold_threads = 6; }};
     uint64_t number = 1;
     auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs,
@@ -7600,7 +7600,7 @@ TEST_CASE("BlockPipeline with --spec-scout on: transfers and contract calls end 
     std::atomic<bool> on_engine{false};
     const auto engine_thread = std::this_thread::get_id();
     TxRig off{"scout_off", flat, false, true, 0, respec};
-    TxRig on{"scout_on", flat, false, true, true, 0, respec, 2, 0, BlockPipeline::Config{}.parallel_account_fold, 2, 0,
+    TxRig on{"scout_on", flat, false, true, 0, respec, 2, 0, BlockPipeline::Config{}.parallel_account_fold, 2, 0,
              /*root_writes_only=*/false, [](BlockPipeline::Config& pc) { pc.spec_scout = BlockPipeline::Config::Scout::kOn; }};
     on.hooks.scout_placeholder_for_test = [&] {
         placeholders.fetch_add(1, std::memory_order_relaxed);
