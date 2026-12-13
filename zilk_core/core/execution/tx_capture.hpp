@@ -520,7 +520,7 @@ class ReuseTable {
         std::vector<RaceRow> race_rows;
         //! --spec-race-serial: one row per raced transaction (cls 2), in tx order.
         std::vector<RaceRow> raced_rows;
-        //! --spec-race-serial meter: the steady ns each transaction loop lap began at. Only when meas.
+        //! --spec-race-serial meter: the steady ns each transaction loop lap began at.
         std::vector<int64_t> lap_start_ns;
         std::string first_mismatch;
         //! Which observation failed, by "A:<addr>:<field>" or "S:<addr>" (diagnostics).
@@ -648,7 +648,7 @@ class ReuseTable {
         ++srace.wkr;
         srace.wkr_us += us;
         TxCapture* c = ready(i);
-        if (c != nullptr) note_race_tx(i, *c, gas_limit, 0, meas ? reads_done(i) : 0);
+        if (c != nullptr) note_race_tx(i, *c, gas_limit, 0, reads_done(i));
         return c;
     }
     //! On for the block (the arm): a capture being made is raced, not waited for (capture_for_serial's `race`).
@@ -723,11 +723,10 @@ class ReuseTable {
             s = wait_running_counted(i);
             if (s == kPublished) {
                 note_race_tx(i, caps_[i], gas_limit,
-                             meas ? static_cast<uint32_t>(std::min<int64_t>(
+                             static_cast<uint32_t>(std::min<int64_t>(
                                         std::chrono::duration_cast<std::chrono::microseconds>(
                                             std::chrono::steady_clock::now() - t0).count(),
-                                        INT64_MAX))
-                                  : 0,
+                                        INT64_MAX)),
                              arrival);
                 return &caps_[i];
             }
@@ -758,11 +757,10 @@ class ReuseTable {
             if (s == kRunning) s = wait_running_counted(i);  // a worker took it under the wait: it is being made now
             if (s == kPublished) {
                 note_race_tx(i, caps_[i], gas_limit,
-                             meas ? static_cast<uint32_t>(std::min<int64_t>(
+                             static_cast<uint32_t>(std::min<int64_t>(
                                         std::chrono::duration_cast<std::chrono::microseconds>(
                                             std::chrono::steady_clock::now() - t0).count(),
-                                        INT64_MAX))
-                                  : 0,
+                                        INT64_MAX)),
                              arrival);
                 return &caps_[i];
             }
@@ -791,11 +789,10 @@ class ReuseTable {
         }
         if (s == kPublished) {
             note_race_tx(i, caps_[i], gas_limit,
-                         meas ? static_cast<uint32_t>(std::min<int64_t>(
+                         static_cast<uint32_t>(std::min<int64_t>(
                                     std::chrono::duration_cast<std::chrono::microseconds>(
                                         std::chrono::steady_clock::now() - t0).count(),
-                                    INT64_MAX))
-                              : 0,
+                                        INT64_MAX)),
                          arrival);
         }
         return s == kPublished ? &caps_[i] : nullptr;
