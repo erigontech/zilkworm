@@ -42,11 +42,9 @@ void BlockPipeline::pool_loop_() {
     bool budget_set = false;
     uint64_t budget_head = 0;
     size_t budget_left = 0;
-    uint64_t gas_left = 0;  // --pool-warm-gas-mult: this head's declared-gas allowance left; 0 with the cap off
-    bool gas_capped = false;
     bool again = false;  // the last round filled its batch: run the next one without waiting
     pool_dump::Sel head_sel, dumped;  // --pool-warm-dump: this head's selection so far, the last dumped one
-    uint64_t dump_head = 0, last_dump_head = 0, probed_head = 0;
+    uint64_t dump_head = 0, last_dump_head = 0;
     bool landed_due = false;
     const auto dump_out = [this](const std::string& s) {
         if (cfg_.pool_warm_dump_sink) cfg_.pool_warm_dump_sink(s); else sys_println(s);
@@ -67,10 +65,6 @@ void BlockPipeline::pool_loop_() {
         if (executing_.load() || pool_ == nullptr || cfg_.chain == nullptr) continue;
         if (!window_open()) continue;
         const HeadInfo head = this->head();
-        if (cfg_.mem_pressure_adapt && !cfg_.log_detail && head.number != probed_head) {
-            probed_head = head.number;
-            (void)take_refault();  // feeds the pressure detector, a block late and off the engine thread
-        }
         // the engine drops a block's transactions from the pool just after the head moves: wait for it (one head at most)
         if (landed_due && head.number > dump_head &&
             (pool_settled_.load(std::memory_order_acquire) >= head.number || head.number > dump_head + 1)) {
@@ -85,8 +79,6 @@ void BlockPipeline::pool_loop_() {
             budget_set = true;
             budget_head = head.number;
             budget_left = cfg_.pool_prewarm_budget;  // entries per head: bounds the reads it adds
-            gas_capped = cfg_.pool_warm_gas_mult > 0 && head_gas_limit_.load() != 0;
-            gas_left = gas_capped ? static_cast<uint64_t>(cfg_.pool_warm_gas_mult * static_cast<double>(head_gas_limit_.load())) : 0;
         }
         if (budget_left == 0) continue;
         // Small rounds: one must end before the next payload arrives, or its
@@ -98,22 +90,12 @@ void BlockPipeline::pool_loop_() {
         // rows), mdbx's alone otherwise. Captured once here and handed to the
         // round's workers below, so one round reads one state.
         const bool round_overlay = batch_active();
-        bool gas_skipped = false;
-        const TxPool::WarmPolicy pol{.rank_first_tip = cfg_.pool_warm_rank_first,
-                                     .sender_cap = cfg_.pool_warm_sender_cap,
-                                     .gas_cap = gas_capped ? gas_left : 0,
-                                     .gas_skipped = &gas_skipped,
-                                     .max_age = cfg_.pool_warm_max_age};
+        const TxPool::WarmPolicy pol{.max_age = cfg_.pool_warm_max_age};
         auto entries = pool_->to_warm(head.number, round_cap, intx::uint256{head_base_fee_lo_.load()}, pol);
-        if (entries.empty()) {
-            if (gas_skipped) budget_left = 0;  // what is cold does not fit the gas left: no rescans for the rest of the head
-            continue;
-        }
-        uint64_t cold_gas = 0;  // declared gas of what this round runs for the first time (the warmed prefix of a chain is not new)
+        if (entries.empty()) continue;
         pool_dump::Sel cold;    // --pool-warm-dump: those entries
         for (const auto& e : entries) {
             if (e->warmed_at == head.number) continue;
-            cold_gas += e->tx.gas_limit;
             if (cfg_.pool_warm_dump > 0) cold.push_back(e);
         }
         const auto t0 = clock::now();
@@ -272,10 +254,6 @@ void BlockPipeline::pool_loop_() {
             }
             pool_->mark_warmed(entries, head.number);
             budget_left -= std::min(budget_left, entries.size());
-            if (gas_capped) {
-                gas_left -= std::min(gas_left, cold_gas);
-                if (gas_left < 21000) budget_left = 0;  // not even a transfer fits: the head is done
-            }
             if (cfg_.pool_warm_dump > 0) {
                 head_sel.insert(head_sel.end(), cold.begin(), cold.end());
                 if (budget_left == 0 && !landed_due &&

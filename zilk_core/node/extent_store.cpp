@@ -379,7 +379,7 @@ Result<void> ExtentRegion::remap_(uint64_t need) {
         if (m == MAP_FAILED) return std::unexpected(Error::kDbIo);
         map_ = static_cast<uint8_t*>(m);
         map_len_ = len;
-        // A lookup reads a few pages spread through an extent, so the kernel's 128 KiB read-around only doubles the IO; a VMA flag, restart-level: --extent-map-random, off by default.
+        // A lookup reads a few pages spread through an extent, so the kernel's 128 KiB read-around only doubles the IO; a VMA flag, restart-level: z6m_extent's --map-random, off by default.
         if (opts_.map_random) ::madvise(map_, map_len_, MADV_RANDOM);
     }
     if (need > map_len_) return std::unexpected(Error::kMapFull);

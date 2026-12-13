@@ -37,9 +37,6 @@ namespace zilkworm::host {
 namespace flat_cache_detail {
 
 constexpr size_t kShards = 64;
-//! Warm-refill tiers (flat_cache.hpp Reader's set_refill_tier): codes, score 16, score 2, a stale
-//! dump, then the record's single-read tail.
-constexpr size_t kRefillTiers = 5;
 
 //! std::hash<std::string_view>, which mixes every byte into every bit: the
 //! shard is the hash modulo 64, and a slot key whose only varying byte is its
@@ -93,7 +90,6 @@ struct AccountEntry {
     uint8_t q{0};
     bool dead{false};
     bool pool{false};  //!< filled by a pool round (counted when a block reads it); cleared when a commit rewrites it
-    uint8_t refill{0};  //!< the warm-refill tier that filled it (0: no refill); cleared when a block reads it
 };
 struct SlotEntry {
     evmc::bytes32 value{};
@@ -103,7 +99,6 @@ struct SlotEntry {
     uint8_t q{0};
     bool dead{false};
     bool pool{false};  //!< filled by a pool round (counted when a block reads it); cleared when a commit rewrites it
-    uint8_t refill{0};
 };
 struct CodeEntry {
     std::shared_ptr<const Bytes> bytes;  //!< shared with whoever was handed it: eviction cannot free it under them
@@ -112,7 +107,6 @@ struct CodeEntry {
     uint8_t q{0};
     bool dead{false};
     bool pool{false};  //!< filled by a pool round (counted when a block reads it); cleared when a commit rewrites it
-    uint8_t refill{0};
 };
 
 //! The owner a slot row belongs to: the first eight bytes of its address. The
@@ -158,8 +152,6 @@ class ClockMap {
         uint64_t hits{0}, misses{0}, fills{0}, overwrites{0}, evictions{0}, owner_evictions{0};
         uint64_t block_misses{0};   //!< of `misses`, the block reader's: its cold-read load
         uint64_t pool_hits{0};      //!< block-reader hits on an entry a pool round filled
-        uint64_t refill_hits[6]{};  //!< block-reader hits on an entry a refill filled, by tier
-        uint64_t refill_landed[6]{};  //!< refill fills that went in, by tier
         uint64_t fill_out[3][5]{};  //!< [source][FillOut], under `mu`
     };
 
@@ -644,11 +636,8 @@ class FlatCache {
 
     enum class Kind : uint8_t { kAccount, kSlot, kCode };
     enum class Hit : uint8_t { kMiss, kAbsent, kPresent };
-    //! Who a Reader reads for: the block's execution, the txpool's pre-execution rounds, or the warm
-    //! refill (--warm-refill). A refill Reader also names its tier (1..kRefillTiers), so a block read
-    //! of what it filled is counted for that tier.
-    enum class Src : uint8_t { kBlock, kPool, kRefill };
-    static constexpr size_t kTiers = flat_cache_detail::kRefillTiers;
+    //! Who a Reader reads for: the block's execution or the txpool's pre-execution rounds.
+    enum class Src : uint8_t { kBlock, kPool };
     //! What became of a fill: in; dropped (epoch moved or none); in although the epoch moved (keep on, key not
     //! written since); refused although the epoch moved (keep on, key written or no record); key already held.
     enum class FillOut : uint8_t { kLanded, kDropped, kKept, kRejected, kHeld };
@@ -664,13 +653,10 @@ class FlatCache {
         uint64_t clears{0};  //!< times everything was dropped
         uint64_t targeted{0};         //!< targeted unwinds applied (nothing dropped)
         uint64_t write_throughs{0};   //!< blocks written into the cache at VALID
-        uint64_t block_misses{0};     //!< the block reader's misses: the cold-read load a refill tier absorbs
-        //! Fills by [source][kind][FillOut]; block-reader hits on entries a pool round filled, by kind;
-        //! the refill's fills and the block reads that found them, by tier.
-        uint64_t fill_out[3][3][5]{};
+        uint64_t block_misses{0};     //!< the block reader's misses: the cold-read load
+        //! Fills by [source][kind][FillOut]; block-reader hits on entries a pool round filled, by kind.
+        uint64_t fill_out[2][3][5]{};
         uint64_t pool_hits[3]{};
-        uint64_t refill_hits[6]{};
-        uint64_t refill_landed[6]{};
         uint64_t fill(Src s, Kind k, FillOut o) const noexcept {
             return fill_out[static_cast<size_t>(s)][static_cast<size_t>(k)][static_cast<size_t>(o)];
         }
@@ -851,12 +837,8 @@ class FlatCache {
             for (auto& sh : table.shards()) {
                 std::lock_guard lk{sh.mu};
                 s.pool_hits[kind] += sh.pool_hits;
-                for (size_t src = 0; src < 3; ++src) {
+                for (size_t src = 0; src < 2; ++src) {
                     for (size_t o = 0; o < 5; ++o) s.fill_out[src][kind][o] += sh.fill_out[src][o];
-                }
-                for (size_t t = 1; t <= kTiers; ++t) {
-                    s.refill_hits[t] += sh.refill_hits[t];
-                    s.refill_landed[t] += sh.refill_landed[t];
                 }
                 k.hits += sh.hits;
                 k.misses += sh.misses;
@@ -873,11 +855,7 @@ class FlatCache {
         return s;
     }
 
-    //! Block reads that found a live entry the refill's `tier` (1..kRefers) filled, and the refill's fills
-    //! that went in for it. Cheap enough to poll between refill chunks: one lock per shard, one counter.
-    uint64_t refill_hits(unsigned tier) const { return refill_sum_(tier, true); }
-    uint64_t refill_landed(unsigned tier) const { return refill_sum_(tier, false); }
-    //! The block reader's misses so far: the cold-read load a refill tier's hits are a share of.
+    //! The block reader's misses so far: the cold-read load.
     uint64_t block_misses() const {
         uint64_t n = 0;
         const auto fold = [&](const auto& table) {
@@ -891,7 +869,7 @@ class FlatCache {
         fold(codes_);
         return n;
     }
-    //! A live entry for the key, present or an absence; counts nothing. What the refill skips.
+    //! A live entry for the key, present or an absence; counts nothing. What a fill skips.
     bool holds_account(const evmc::address& a) const noexcept {
         const auto& sh = accounts_.shard_of(a);
         std::lock_guard lk{sh.mu};
@@ -936,7 +914,7 @@ class FlatCache {
 
     //! The epoch now, 0 while nothing is served. For tests and for Reader.
     uint64_t epoch() const noexcept { return epoch_.load(); }
-    //! Times everything was dropped (a wipe: --warm-refill rebuilds its queue).
+    //! Times everything was dropped (a wipe).
     uint64_t clears() const noexcept { return clears_.load(std::memory_order_relaxed); }
 
     //! What a reader asks and offers. Each call is for the reader's own epoch: it
@@ -954,16 +932,14 @@ class FlatCache {
             return active() ? cache_->lookup_account(epoch_, src_, a, out) : Hit::kMiss;
         }
         void fill_account(const evmc::address& a, const std::optional<AccountRow>& row) const noexcept {
-            if (cache_ != nullptr) cache_->fill_account(epoch_, src_, tier_, a, row);
+            if (cache_ != nullptr) cache_->fill_account(epoch_, src_, a, row);
         }
-        //! A refill Reader's tier (1..FlatCache::kRefers): counted for a block read that finds what it filled.
-        void set_refill_tier(uint8_t t) noexcept { tier_ = t; }
         Hit storage(const evmc::address& a, const evmc::bytes32& slot, evmc::bytes32& out) const noexcept {
             return active() ? cache_->lookup_slot(epoch_, src_, a, slot, out) : Hit::kMiss;
         }
         void fill_storage(const evmc::address& a, const evmc::bytes32& slot,
                           const std::optional<evmc::bytes32>& value) const noexcept {
-            if (cache_ != nullptr) cache_->fill_slot(epoch_, src_, tier_, a, slot, value);
+            if (cache_ != nullptr) cache_->fill_slot(epoch_, src_, a, slot, value);
         }
         //! The body held for `code_hash`, shared: it stays valid for as long as the
         //! caller keeps it, whatever is evicted meanwhile. Null: ask mdbx, then fill.
@@ -973,7 +949,7 @@ class FlatCache {
         //! Copies `body` in and returns the body the cache keeps (null: not kept). An empty body is not kept
         //! (DirectState reads it as a database that lost the code).
         std::shared_ptr<const Bytes> fill_code(const evmc::bytes32& code_hash, ByteView body) const noexcept {
-            return cache_ != nullptr && !body.empty() ? cache_->fill_code(epoch_, src_, tier_, code_hash, body)
+            return cache_ != nullptr && !body.empty() ? cache_->fill_code(epoch_, src_, code_hash, body)
                                                       : nullptr;
         }
 
@@ -983,7 +959,6 @@ class FlatCache {
         FlatCache* cache_{nullptr};
         uint64_t epoch_{0};
         Src src_{Src::kBlock};
-        uint8_t tier_{0};
     };
 
     //! Walks every held entry with the visitor's three calls -- accounts
@@ -1102,21 +1077,6 @@ class FlatCache {
     //! Fewer entries than this are freed on the spot; a thread costs more.
     static constexpr size_t kFreeInlineBelow = 4096;
 
-    uint64_t refill_sum_(unsigned tier, bool hits) const {
-        if (tier == 0 || tier > kTiers) return 0;
-        uint64_t n = 0;
-        const auto fold = [&](const auto& table) {
-            for (auto& sh : table.shards()) {
-                std::lock_guard lk{sh.mu};
-                n += hits ? sh.refill_hits[tier] : sh.refill_landed[tier];
-            }
-        };
-        fold(accounts_);
-        fold(slots_);
-        fold(codes_);
-        return n;
-    }
-
     // ---- reads: the shard lock covers the epoch check and the access ------------
 
     Hit lookup_account(uint64_t ep, Src src, const evmc::address& a, AccountRow& out) noexcept {
@@ -1178,18 +1138,13 @@ class FlatCache {
     // ---- fills: what mdbx answered, taken only if the key is not held ------------
     // None of them throws: a cache that cannot grow is a cache that does not.
 
-    //! Shard lock held. A block-reader hit clears the pool and refill bits: one count per filled entry
-    //! whose read it saved (the refill's per its tier).
+    //! Shard lock held. A block-reader hit clears the pool bit: one count per filled entry whose read it saved.
     template <typename Shard, typename Entry>
     static void note_pool_hit_locked(Shard& sh, Src src, Entry& e) noexcept {
         if (src != Src::kBlock) return;
         if (e.pool) {
             e.pool = false;
             ++sh.pool_hits;
-        }
-        if (e.refill != 0) {
-            ++sh.refill_hits[e.refill];
-            e.refill = 0;
         }
     }
 
@@ -1216,8 +1171,7 @@ class FlatCache {
 
     //! Shard lock held. Not inserted: held if a live entry sits there, else too big for the shard (not counted).
     template <typename Shard, typename Key>
-    static void note_fill_locked(Shard& sh, Src src, const Key& k, bool inserted, bool stale,
-                                uint8_t tier = 0) noexcept {
+    static void note_fill_locked(Shard& sh, Src src, const Key& k, bool inserted, bool stale) noexcept {
         FillOut o = stale ? FillOut::kKept : FillOut::kLanded;
         if (!inserted) {
             const auto it = sh.map.find(k);
@@ -1225,9 +1179,6 @@ class FlatCache {
             o = FillOut::kHeld;
         }
         ++sh.fill_out[static_cast<size_t>(src)][static_cast<size_t>(o)];
-        if (src == Src::kRefill && o != FillOut::kHeld && tier != 0 && tier <= flat_cache_detail::kRefillTiers) {
-            ++sh.refill_landed[tier];
-        }
     }
 
     //! Under a shard lock (log_mu_ is taken last, and its holders take no shard lock). Every move after the reader's epoch
@@ -1246,7 +1197,7 @@ class FlatCache {
         return need == cur + 1;
     }
 
-    void fill_account(uint64_t ep, Src src, uint8_t tier, const evmc::address& a, const std::optional<AccountRow>& row) noexcept {
+    void fill_account(uint64_t ep, Src src, const evmc::address& a, const std::optional<AccountRow>& row) noexcept {
         try {
             const bool hashed = src == Src::kPool && keep_pool_fills_.load(std::memory_order_relaxed);
             const uint64_t h = hashed ? KeyHash{}(a) : 0;
@@ -1256,13 +1207,12 @@ class FlatCache {
             if (!admit_locked(sh, ep, src, &h, nullptr, stale)) return;
             AccountEntry e{row ? *row : AccountRow{}, row.has_value(), true};
             e.pool = src == Src::kPool;
-            e.refill = src == Src::kRefill ? tier : 0;
-            note_fill_locked(sh, src, a, accounts_.insert_locked(sh, a, std::move(e)), stale, tier);
+            note_fill_locked(sh, src, a, accounts_.insert_locked(sh, a, std::move(e)), stale);
         } catch (...) {
         }
     }
 
-    void fill_slot(uint64_t ep, Src src, uint8_t tier, const evmc::address& a, const evmc::bytes32& slot,
+    void fill_slot(uint64_t ep, Src src, const evmc::address& a, const evmc::bytes32& slot,
                    const std::optional<evmc::bytes32>& value) noexcept {
         try {
             const SlotKey key{a, slot};
@@ -1274,15 +1224,14 @@ class FlatCache {
             if (!admit_locked(sh, ep, src, &h, &ah, stale)) return;
             SlotEntry e{value ? *value : evmc::bytes32{}, value.has_value(), true};
             e.pool = src == Src::kPool;
-            e.refill = src == Src::kRefill ? tier : 0;
-            note_fill_locked(sh, src, key, slots_.insert_locked(sh, key, std::move(e)), stale, tier);
+            note_fill_locked(sh, src, key, slots_.insert_locked(sh, key, std::move(e)), stale);
         } catch (...) {
         }
     }
 
     //! Copies `body` in and returns the body the cache keeps for the hash: what it held, or the copy it just made. Null:
     //! nothing was kept (an inert reader, a refused admit, no memory).
-    std::shared_ptr<const Bytes> fill_code(uint64_t ep, Src src, uint8_t tier, const evmc::bytes32& h,
+    std::shared_ptr<const Bytes> fill_code(uint64_t ep, Src src, const evmc::bytes32& h,
                                             ByteView body) noexcept {
         try {
             auto& sh = codes_.shard_of(h);
@@ -1299,14 +1248,13 @@ class FlatCache {
             if (it != sh.map.end() && !it->second.dead) {
                 // Held: an epoch move makes the reader miss its own entries, and the
                 // body is already cached -- a second ~6 KiB copy would be discarded.
-                note_fill_locked(sh, src, h, false, stale, tier);
+                note_fill_locked(sh, src, h, false, stale);
                 return it->second.bytes;
             }
             auto bytes = std::make_shared<const Bytes>(body.data(), body.size());
             CodeEntry e{bytes, true};
             e.pool = src == Src::kPool;
-            e.refill = src == Src::kRefill ? tier : 0;
-            note_fill_locked(sh, src, h, codes_.insert_locked(sh, h, std::move(e)), stale, tier);
+            note_fill_locked(sh, src, h, codes_.insert_locked(sh, h, std::move(e)), stale);
             return bytes;
         } catch (...) {
         }
@@ -1387,7 +1335,6 @@ class FlatCache {
                     it->second.present = row.has_value();
                     it->second.used = true;
                     it->second.pool = false;
-                    it->second.refill = 0;
                     ++sh.overwrites;
                 } else {
                     accounts_.insert_locked(sh, addr, AccountEntry{row ? *row : AccountRow{}, row.has_value(), true});
@@ -1417,7 +1364,6 @@ class FlatCache {
                 it->second.value = value;
                 it->second.used = true;
                 it->second.pool = false;
-                it->second.refill = 0;
                 ++sh.overwrites;
             } else {
                 slots_.insert_locked(sh, key, SlotEntry{value, now, true});
@@ -1537,7 +1483,6 @@ class FlatCache {
                     it->second.present = row.has_value();
                     it->second.used = true;
                     it->second.pool = false;
-                    it->second.refill = 0;
                     ++sh.overwrites;
                 }
             }
@@ -1564,7 +1509,6 @@ class FlatCache {
                 it->second.value = value;
                 it->second.used = true;
                 it->second.pool = false;
-                it->second.refill = 0;
                 ++sh.overwrites;
             }
         }
@@ -1595,7 +1539,6 @@ class FlatCache {
                     entry.present = false;
                     entry.value = evmc::bytes32{};
                     entry.pool = false;
-                    entry.refill = 0;
                     ++sh.overwrites;
                 }
             }

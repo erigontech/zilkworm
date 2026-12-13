@@ -142,8 +142,6 @@ class WarmRecorder {
         uint64_t snapshot_s{600};            //!< periodic snapshot, idle only; 0 = only at stop
         std::string mem_root{"/"};           //!< read_mem_sample root (tests: a fake /sys + /proc)
         int engine_cpu{-1};                  //!< the CPU the threads leave to the engine
-        bool page_rewarm{true};              //!< false with --warm-refill: the flat-cache refill replaces it
-        bool track_writes{false};            //!< --warm-refill: keep the w bit and dump version 2 (off: version 1)
         uint64_t record_ahead_max{kWarmRecordAheadMax};  //!< --warm-record-ahead-max; 0 = refuse any
         SnapIo snap_io{SnapIo::kBuffered};   //!< --warm-snap-io: buffered | direct | random
         int64_t snap_direct_fail_at{-1};     //!< test only: the direct write at this byte offset fails (ENOSPC)
@@ -199,8 +197,6 @@ class WarmRecorder {
     // The hook's side (warm_note / warm_miss below).
     void take(std::vector<WarmNote>&& v);
     void miss(const WarmKey& k) noexcept;
-    //! The block's written accounts and slots: their entries get the w bit (track_writes only).
-    void note_written(const BlockWriteSet& ws);
     //! The map ranked as dump() writes it (score desc), at most max_rows: the refill's source after a wipe.
     std::vector<std::pair<WarmNote, float>> ranked(size_t max_rows = SIZE_MAX);
     uint64_t gen() const noexcept { return gen_; }
@@ -221,7 +217,6 @@ class WarmRecorder {
     };
     Stats stats() const;
     double score_of(const WarmKey& k);  //!< test: decayed to the current height, 0 = absent
-    bool written_for_test(const WarmKey& k);
     size_t size() const;
     //! test: reads this thread's buffered notes into the recorder now.
     static void flush_this_thread();
@@ -231,7 +226,6 @@ class WarmRecorder {
         float score{0};
         uint32_t size{0};
         uint64_t last{0};
-        bool w{false};
     };
     void rec_loop_() noexcept;
     void warm_loop_() noexcept;

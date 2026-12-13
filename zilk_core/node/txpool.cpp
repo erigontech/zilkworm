@@ -549,27 +549,19 @@ std::vector<std::shared_ptr<const TxPool::Entry>> TxPool::to_warm(uint64_t head,
             // warmed as a whole (below). Freshness and tip are those of the cold
             // transactions, so a new transaction from a long-lived sender is not
             // ranked by that sender's oldest one.
-            bool cold = false, fresh = false, tip_set = false;
+            bool cold = false, fresh = false;
             intx::uint256 tip{0};
-            size_t seen = 0;
             for (const auto& [nonce, hash] : nonces) {
-                if (pol.sender_cap != 0 && seen++ >= pol.sender_cap) break;
                 const auto& e = by_hash_.at(hash);
                 if (e->warmed_at == head) continue;
                 cold = true;
                 if (e->added_at + kFreshBlocks >= head) fresh = true;
                 if (e->tx.max_fee_per_gas < base_fee) {
                     ++warm_skip_fee_;  // cannot pay: not ranked (warmed with its chain all the same)
-                    tip_set = true;    // rank_first_tip: the first cold one cannot pay, so the sender ranks at 0
                     continue;
                 }
                 const intx::uint256 t = std::min(e->tx.max_priority_fee_per_gas, e->tx.max_fee_per_gas - base_fee);
-                if (pol.rank_first_tip) {
-                    if (!tip_set) tip = t;
-                    tip_set = true;
-                } else if (t > tip) {
-                    tip = t;
-                }
+                if (t > tip) tip = t;
             }
             if (!cold) continue;
             order.push_back({fresh, tip, first->added_at, sender});
@@ -582,7 +574,6 @@ std::vector<std::shared_ptr<const TxPool::Entry>> TxPool::to_warm(uint64_t head,
         return a.added > b.added;
     });
     std::vector<std::shared_ptr<const Entry>> out;
-    uint64_t gas = 0;  // declared gas of the result so far (pol.gas_cap)
     std::lock_guard lk{mu_};
     for (const auto& k : order) {
         // Read as they are now: a sender a block has emptied since is gone.
@@ -593,7 +584,6 @@ std::vector<std::shared_ptr<const TxPool::Entry>> TxPool::to_warm(uint64_t head,
         std::vector<std::shared_ptr<const Entry>> chain;
         chain.reserve(sit->second.size());
         for (const auto& [nonce, hash] : sit->second) {
-            if (pol.sender_cap != 0 && chain.size() >= pol.sender_cap) break;
             chain.push_back(by_hash_.at(hash));
         }
         size_t last = 0;
@@ -610,7 +600,6 @@ std::vector<std::shared_ptr<const TxPool::Entry>> TxPool::to_warm(uint64_t head,
             if (age_cap && chain[i]->warmed_at != head && too_old(*chain[i])) { gap = i; break; }
         }
         size_t take = 0;  // what this chain adds to the result (last + 1 with the cap off)
-        uint64_t chain_gas = 0;
         for (size_t i = 0; i <= last; ++i) {
             if (chain[i]->warmed_at == head) { ++take; continue; }  // warmed ones are not run again
             if (i >= gap) {
@@ -618,14 +607,6 @@ std::vector<std::shared_ptr<const TxPool::Entry>> TxPool::to_warm(uint64_t head,
                 continue;
             }
             ++take;
-            chain_gas += chain[i]->tx.gas_limit;
-        }
-        if (pol.gas_cap != 0) {
-            if (gas + chain_gas > pol.gas_cap) {  // the head's gas allowance: a smaller chain may still fit
-                ++warm_skip_fit_;
-                if (pol.gas_skipped != nullptr) *pol.gas_skipped = true;
-                continue;
-            }
         }
         if (take > max) {                             // would never fit in a round this size
             ++warm_skip_fit_;                         // (Stats::warm_skip_fit)
@@ -639,7 +620,6 @@ std::vector<std::shared_ptr<const TxPool::Entry>> TxPool::to_warm(uint64_t head,
             if (chain[i]->warmed_at != head && i >= gap) continue;
             out.push_back(chain[i]);
         }
-        gas += chain_gas;
         if (out.size() >= max) return out;
     }
     return out;

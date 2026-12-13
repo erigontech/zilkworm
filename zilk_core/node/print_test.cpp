@@ -68,9 +68,9 @@ TEST_CASE("log level: the component's diagnostic JSON is hidden at info and prin
     sys_set_log_level(0);
     sys_println(std::string_view{R"({"flat_cache":{"block":1})"});
     sys_println(std::string_view{R"({"diff_saver":"written","from":1})"});
-    sys_println(std::string_view{R"({"warmrefill":"tier","tier":1})"});
-    sys_println(std::string_view{R"({"fillwarm":"thread_start_failed"})"});
-    sys_println(std::string_view{R"({"fillwarm":"exception"})"});
+    sys_println(std::string_view{R"({"warmrec":"snapshot","keys":1})"});
+    sys_println(std::string_view{R"({"flat_cache":"thread_start_failed"})"});
+    sys_println(std::string_view{R"({"flat_cache":"exception"})"});
     sys_println(std::string_view{R"({"db_trace":"off","why":"cannot create dir /x"})"});
     sys_println(std::string_view{R"({"stub_fault":"hash_bad","owner":"0x00"})"});   // a correctness fault: always
     sys_println(std::string_view{R"({"stub_fault":"unresolved","owner":"0xbadd00d"})"});  // hex "bad" is not a fault
@@ -78,7 +78,7 @@ TEST_CASE("log level: the component's diagnostic JSON is hidden at info and prin
     sys_println(std::string_view{R"({"warmrec":"load","ok":false,"why":"bad"})"});   // a failed load: always
     sys_println(std::string_view{R"({"newPayload":"VALID","block":1})"});
     sys_println(std::string_view{R"({"err":"fold: no node"})"});
-    sys_println(std::string_view{R"({"warmrefill":"start_failed"})"});
+    sys_println(std::string_view{R"({"warmrec":"load","ok":false})"});
     sys_println(std::string_view{R"({"diff_saver":"failed","from":1})"});
     sys_println(std::string_view{"head 1  valid=1 invalid=0\n"});
     REQUIRE_FALSE(sys_debug_on());
@@ -91,14 +91,14 @@ TEST_CASE("log level: the component's diagnostic JSON is hidden at info and prin
     INFO("text: " << text);
     REQUIRE(text.find(R"("flat_cache":{"block":1})") == std::string::npos);  // a meter: debug only
     REQUIRE(text.find("\"diff_saver\":\"written\"") == std::string::npos);
-    REQUIRE(text.find("\"warmrefill\":\"tier\"") == std::string::npos);
+    REQUIRE(text.find("\"warmrec\":\"snapshot\"") == std::string::npos);
     REQUIRE(text.find(R"("flat_cache":{"block":2})") != std::string::npos);  // the same line at debug
     REQUIRE(text.find("\"newPayload\":\"VALID\"") != std::string::npos);     // one line per block: always
     REQUIRE(text.find("\"err\":") != std::string::npos);             // a fault: always
-    REQUIRE(text.find("\"warmrefill\":\"start_failed\"") != std::string::npos);
+    REQUIRE(text.find("\"warmrec\":\"load\",\"ok\":false") != std::string::npos);
     REQUIRE(text.find("\"diff_saver\":\"failed\"") != std::string::npos);
-    REQUIRE(text.find("\"fillwarm\":\"thread_start_failed\"") != std::string::npos);  // a meter tag's failure
-    REQUIRE(text.find("\"fillwarm\":\"exception\"") != std::string::npos);
+    REQUIRE(text.find("\"flat_cache\":\"thread_start_failed\"") != std::string::npos);  // a meter tag's failure
+    REQUIRE(text.find("\"flat_cache\":\"exception\"") != std::string::npos);
     REQUIRE(text.find("\"db_trace\":\"off\"") != std::string::npos);
     REQUIRE(text.find("\"ok\":false") != std::string::npos);
     REQUIRE(text.find("\"stub_fault\":\"hash_bad\"") != std::string::npos);  // a correctness fault: always

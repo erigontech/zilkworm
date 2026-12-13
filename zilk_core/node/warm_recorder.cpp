@@ -184,10 +184,6 @@ void WarmRecorder::drain() {
     std::lock_guard lk{map_mu_};
     for (const auto& batch : got) {
         for (const WarmNote& n : batch) {
-            if (n.w != 0) {  // a write mark: the entry a read made, not a read
-                if (const auto it = map_.find(n.key); it != map_.end()) it->second.w = true;
-                continue;
-            }
             auto [it, fresh] = map_.try_emplace(n.key);
             Ent& e = it->second;
             e.score = fresh ? 1.0f : static_cast<float>(decayed_(e, h) + 1.0);
@@ -285,7 +281,6 @@ WarmRecorder::Dump WarmRecorder::dump() noexcept {
         uint8_t* p = buf.data() + kHeaderBytes;
         for (const auto& [n, score] : rows) {
             std::memcpy(p, &n.key, sizeof(WarmKey));
-            if (cfg_.track_writes && n.w != 0) p[offsetof(WarmKey, pad)] = 1;
             put_u32(p + 56, n.size);
             const float f = static_cast<float>(score);
             uint32_t fb;
@@ -295,7 +290,7 @@ WarmRecorder::Dump WarmRecorder::dump() noexcept {
         }
         std::memcpy(buf.data(), kMagic, 8);
         // --warm-refill off: v1, which builds before v2 still load (they refuse v2 as "bad header").
-        put_u32(buf.data() + 8, cfg_.track_writes ? kVersionW : kVersion);
+        put_u32(buf.data() + 8, kVersion);
         put_u32(buf.data() + 12, static_cast<uint32_t>(kRecordBytes));
         put_u64(buf.data() + 16, rows.size());
         put_u64(buf.data() + 24, d.head);
@@ -496,7 +491,6 @@ WarmRecorder::Load WarmRecorder::load() noexcept {
                 e.score = score;
                 e.size = w.size;
                 e.last = std::min(l.head, l.store_head);  // last <= head
-                e.w = cfg_.track_writes && w.w != 0;
             }
             keys_.store(map_.size(), std::memory_order_relaxed);
         }
@@ -626,7 +620,7 @@ WarmRecorder::Load WarmRecorder::start(bool threads) {
     }
     if (!threads) return l;
     try {
-        if (!plan_.empty() && cfg_.page_rewarm) {
+        if (!plan_.empty()) {
             const unsigned t = std::max(1u, cfg_.threads);
             for (unsigned i = 0; i < t; ++i) warmers_.emplace_back([this] { warm_loop_(); });
         }
@@ -725,7 +719,7 @@ std::vector<std::pair<WarmNote, float>> WarmRecorder::ranked_(uint64_t h, size_t
     {
         std::lock_guard lk{map_mu_};
         rows.reserve(map_.size());
-        for (const auto& [k, e] : map_) rows.push_back({decayed_(e, h), WarmNote{k, e.size, e.w ? uint8_t{1} : uint8_t{0}}});
+        for (const auto& [k, e] : map_) rows.push_back({decayed_(e, h), WarmNote{k, e.size, 0}});
     }
     const auto before = [](const auto& a, const auto& b) {
         if (a.first != b.first) return a.first > b.first;
@@ -742,21 +736,6 @@ std::vector<std::pair<WarmNote, float>> WarmRecorder::ranked_(uint64_t h, size_t
 std::vector<std::pair<WarmNote, float>> WarmRecorder::ranked(size_t max_rows) {
     drain();
     return ranked_(height_.load(std::memory_order_relaxed), max_rows);
-}
-
-void WarmRecorder::note_written(const BlockWriteSet& ws) {
-    if (!cfg_.track_writes) return;
-    std::vector<WarmNote> v;
-    v.reserve(ws.accounts.size() + ws.storage.size());
-    for (const auto& [a, row] : ws.accounts) v.push_back(WarmNote{WarmKey::account(a), 0, 1});
-    for (const auto& [a, slot, value] : ws.storage) v.push_back(WarmNote{WarmKey::slot(a, slot), 0, 1});
-    if (!v.empty()) take(std::move(v));
-}
-
-bool WarmRecorder::written_for_test(const WarmKey& k) {
-    std::lock_guard lk{map_mu_};
-    const auto it = map_.find(k);
-    return it != map_.end() && it->second.w;
 }
 
 double WarmRecorder::score_of(const WarmKey& k) {

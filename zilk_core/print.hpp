@@ -40,7 +40,7 @@ inline std::mutex& stdout_mu() {
     return mu;
 }
 
-//! A failure, an off switch or an exception is the operator's line whatever its meter prefix (`fillwarm` can also
+//! A failure, an off switch or an exception is the operator's line whatever its meter prefix (`flat_cache` can also
 //! fail, `db_trace` can be off, `stub_fault` can be hash_bad).
 inline bool has_failure_marker(std::string_view msg) {
     //! Not a bare "bad": the hex of an owner or payload contains it by chance (11 stub_fault lines of one rig run did).
@@ -54,15 +54,14 @@ inline bool has_failure_marker(std::string_view msg) {
 }
 
 //! The node's internal component status, per block or per tick: hidden at info.
-//! The value is part of the prefix where the same tag also carries a keep line (`warmrefill":"start_failed"`).
+//! The value is part of the prefix where the same tag also carries a keep line (`warmrec":"load"` with `"ok":false`).
 inline bool json_tag_is_debug(std::string_view msg) {
     static constexpr std::string_view kDebug[]{
         "{\"flat_cache\":", "{\"diff_saver\":\"written\"", "{\"diff_saver\":\"skipped\"", "{\"stub_fault\":",
         "{\"warmrec\":\"hook", "{\"warmrec\":\"snapshot\"", "{\"warmrec\":\"load\"", "{\"warmrec\":\"dump\"",
-        "{\"warmrefill\":\"tier\"", "{\"warmrefill\":\"nodes\"", "{\"warmrefill\":\"start\"", "{\"warmrefill\":\"rebuild\"",
-        "{\"warmrefill\":\"deferred\"", "{\"warmrefill\":\"off\"", "{\"absent_filter\":\"scan\"",
+        "{\"absent_filter\":\"scan\"",
         "{\"absent_filter\":\"ready\"", "{\"absent_filter\":\"resumed\"", "{\"absent_filter\":\"loaded\"",
-        "{\"fillwarm\":", "{\"ancestor_cache\":", "{\"reuse_fallback\":",
+        "{\"ancestor_cache\":", "{\"reuse_fallback\":",
         "{\"fold_stat\":", "{\"db_trace\":", "{\"pool_warm_dump\":", "{\"pool_warm_landed\":"};
     for (const auto p : kDebug) {
         if (msg.starts_with(p)) return !has_failure_marker(msg);  // prefix first: the VALID line scans no markers

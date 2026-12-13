@@ -591,9 +591,6 @@ std::string p4_parts_json(const BlockPipeline::Outcome& out) {
     put("ent_fault_us", u.ent_fault_us);
     put("exit_stats_us", u.exit_stats_us);
     put("exit_pin_us", u.exit_pin_us);
-    put("dbl_n", u.dbl_n);
-    put("dbl_first_us", u.dbl_first_us);
-    put("dbl_second_us", u.dbl_second_us);
     put("certain_n", u.certain_n);
     put("certain_hit", u.certain_hit);
     put("certain_us", u.certain_us);
@@ -1570,8 +1567,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                         : std::string{}) +
                                 (job.out.fold_warm_arm ? ",\"fold_warm\":" + std::to_string(*job.out.fold_warm_arm ? 1 : 0)
                                                         : std::string{}) +
-                                (job.out.warm_yield_arm ? ",\"warm_yield\":" + std::to_string(*job.out.warm_yield_arm ? 1 : 0)
-                                                        : std::string{}) +
                                 (job.out.rebase_acct_arm ? ",\"rebase_acct\":" + std::to_string(*job.out.rebase_acct_arm ? 1 : 0)
                                                          : std::string{}) +
                                 (job.out.loop_code_ref_arm ? ",\"loop_code_ref\":" +
@@ -1697,9 +1692,8 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 (detail && job.out.refault.valid ? refault_json(job.out) : std::string{}) +
                                 (detail && job.out.mem.valid ? mem_json(job.out) : std::string{}) +
                                 (detail ? fa_json(job.out) : std::string{}) +
-                                // the warm record's tally, "" with its flag off; the fill's only under --log-detail
+                                // the warm record's tally, "" with its flag off
                                 pipe_.warmrec_json() +
-                                (detail ? pipe_.fill_json() : std::string{}) + pipe_.pressure_json() +
                                 // --absent-filter: the block's cumulative probes, "absent" answers,
                                 // verify false negatives, state and GiB; "" with the flag off
                                 (detail ? pipe_.absent_json() : std::string{}) +
@@ -1980,7 +1974,7 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 // --warm-reads late: the previous block's read-only paths warmed before that check.
                                 ",\"warm_late_keys\":" + std::to_string(job.out.us.warm_late_keys) +
                                 ",\"warm_late_us\":" + std::to_string(job.out.us.warm_late_us) +
-                                // Plan 4 clocks: exec tail, finish_deferred, execute() entry/exit, --p4-double-read.
+                                // Plan 4 clocks: exec tail, finish_deferred, execute() entry/exit.
                                 p4_parts_json(job.out) +
                                 ",\"commit\":" + std::to_string(job.out.us.commit) +
                                 // The speculative workers' trie-path warming (warm_queue.hpp), which ends before
@@ -1995,11 +1989,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 ",\"warm_tail\":" + std::to_string(job.out.us.warm_tail) +
                                 ",\"warm_width\":" + std::to_string(job.out.us.warm_width) +
                                 ",\"warm_peak\":" + std::to_string(job.out.us.warm_peak) +
-                                // --warm-yield: the drains' time in the switch's way, the paths it left, the reads in
-                                // flight when it went on.
-                                ",\"warm_yield_us\":" + std::to_string(job.out.us.warm_yield_us) +
-                                ",\"warm_yield_jobs\":" + std::to_string(job.out.us.warm_yield_jobs) +
-                                ",\"warm_yield_bypass\":" + std::to_string(job.out.us.warm_yield_bypass) +
                                 // --warm-reads: the paths of each class and the warming threads' own faults over each
                                 // class's pre-reply drain.
                                 ",\"warm_ro_keys\":" + std::to_string(job.out.us.warm_ro_keys) +

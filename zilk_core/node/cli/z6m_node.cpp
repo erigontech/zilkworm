@@ -84,7 +84,6 @@ void on_signal(int) { g_stop = 1; }
 
 // The clean-stop batch drain's bound: well under test1's 180 s swap wait and the 200 s container stop.
 constexpr std::chrono::seconds kStopDrainBound{60};
-constexpr uint64_t kWarmRefillPaths = 262'144;  // --warm-refill-paths on: keys walked (~8 nodes each)
 
 // Leaf-stub counters (unit 18): how many leaf writes became stubs, how many
 // reads synthesized a leaf, and the two faults -- a stub whose flat row is
@@ -246,6 +245,7 @@ struct RetiredFlag {
     const char* also;      // another spelling of `accepted` an old script may pass, or nullptr
     const char* why;       // one line: what the node does now
     const char* removed_in;  // the commit that removed it (12-10 rows); nullptr for the older rows
+    bool refuse{false};    // the behaviour is gone whatever the value: any use exits 2
 };
 constexpr RetiredFlag kRetiredFlags[] = {
     {"--spec-pcore-lane", "0", nullptr, "the P-core lane was measured neutral and removed"},
@@ -300,6 +300,26 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--hot-warm-prune-s", "0", nullptr, "the hot-contract warmer is removed (--hot-warm)", "c5290e39"},
     {"--hot-warm-prune-mode", "cold", nullptr, "the hot-contract warmer is removed (--hot-warm)", "c5290e39"},
     {"--hot-warm-persist", "", nullptr, "the hot-contract warmer is removed (--hot-warm)", "c5290e39"},
+    // fold phase P3 (12-13): dead warm / cache / db. `refuse` rows: the behaviour is gone whatever the value.
+    {"--warm-yield", "off", nullptr,
+     "the warming no longer yields the drive to the payload's prefetch: measured a loser on both nodes and removed"},
+    {"--warm-refill", "off", nullptr, "the record-driven flat-cache refill is removed (its gate was not met on node A)"},
+    {"--warm-refill-threads", "8", nullptr, "the warm refill is removed (--warm-refill)"},
+    {"--warm-refill-paths", "off", nullptr, "the warm refill is removed (--warm-refill)"},
+    {"--warm-refill-slot-window", "off", nullptr, "the warm refill is removed (--warm-refill)"},
+    {"--fill-warm", "off", nullptr, "the code fill is removed (not for node B, nothing on node A)"},
+    {"--fill-warm-free-gib", "3", "3.0", nullptr, "the code fill is removed (--fill-warm)"},
+    {"--fill-warm-mibps", "8", "8.0", nullptr, "the code fill is removed (--fill-warm)"},
+    {"--fill-warm-psi", "5", "5.0", nullptr, "the code fill is removed (--fill-warm)"},
+    {"--fill-warm-max-gib", "2", "2.0", nullptr, "the code fill is removed (--fill-warm)"},
+    {"--pool-warm-rank", "max", nullptr, "a sender is ranked by the best tip in its cold chain: the first-tip option is removed"},
+    {"--pool-warm-sender-cap", "0", nullptr, "the pool pre-executes a sender's whole cold chain: the cap option is removed"},
+    {"--pool-warm-gas-mult", "0", "0.0", nullptr, "the pool's gas cap is removed (never on)"},
+    {"--mem-pressure-adapt", "off", nullptr, "the VALID line's pressure object is removed (never on)"},
+    {"--p4-double-read", "off", nullptr, "the double-read meter was a step-0 probe and is removed"},
+    {"--no-extent-prefault", nullptr, nullptr,
+     "--extent-prefault off is the only spelling: the alias is removed", nullptr, true},
+    {"--extent-map-random", "off", nullptr, "MADV_RANDOM over the extent mapping is removed (off on both nodes)"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -395,10 +415,6 @@ void usage() {
         "                         table, off = none, random = per block (on/slots/off);\n"
         "                         VALID line extent_prefault 0/1/2, us.parts ext_lookups/\n"
         "                         ext_willneed_kib\n"
-        "  --no-extent-prefault   the same as --extent-prefault off\n"
-        "  --extent-map-random <m>  MADV_RANDOM over the region's mapping at open, so\n"
-        "                         a fault reads one page, not 128 KiB around it\n"
-        "                         (restart-level; off by default)\n"
         "  --verify-stub-reads    recompute keccak of every leaf synthesized from a\n"
         "                         stub row and refuse one that does not match the\n"
         "                         stored hash (unit 18; counted as stub_hash_bad; default on)\n"
@@ -650,14 +666,6 @@ void usage() {
         "                         needs --early-storage-fold and --prefetch-threads > 1). random:\n"
         "                         per block (a hash of its number). VALID line: fold_warm 0/1,\n"
         "                         us.parts fold_warm_slots\n"
-        "  --warm-yield <on|off|random>\n"
-        "                         from the prefetch stage's start to its join (the launcher's) the\n"
-        "                         speculative warming takes no new path: each warm thread\n"
-        "                         finishes the path in hand and returns, so the payload's prefetch\n"
-        "                         reads are not issued behind warm reads on a slow drive (default\n"
-        "                         off; needs the shared warming and --prefetch-threads > 1). random:\n"
-        "                         per block (a hash of its number). VALID line: warm_yield 0/1,\n"
-        "                         us.parts warm_yield_us/_jobs/_bypass\n"
         "  --warm-join-meter <on|off>\n"
         "                         on: each VALID block with pf_join >= 0.3 ms carries a wjm object --\n"
         "                         the warm items in hand at the pre-root join (chain_warm tx: gas; drain\n"
@@ -972,16 +980,6 @@ void usage() {
         "                         (default 16)\n"
         "  --pool-prewarm-budget <n>\n"
         "                         entries the pool pre-executes per head (default 1024)\n"
-        "  --pool-warm-rank <max|first>\n"
-        "                         rank a sender for pre-execution by the best tip in its\n"
-        "                         pending chain (max, default) or its first one (first)\n"
-        "  --pool-warm-sender-cap <n>\n"
-        "                         pre-execute at most n transactions of one sender per\n"
-        "                         head (default 0 = its whole chain)\n"
-        "  --pool-warm-gas-mult <x>\n"
-        "                         stop a head's pre-execution once the selected\n"
-        "                         transactions declare x times the head's gas limit\n"
-        "                         (default 0 = no cap)\n"
         "  --pool-warm-max-age <n>\n"
         "                         leave out of pre-execution a transaction older than n\n"
         "                         heads since the pool added it (default 16)\n"
@@ -989,11 +987,6 @@ void usage() {
         "                         rounds selected (sender, nonce, tip, gas, age) and, at the\n"
         "                         next head, which of it left the pool; once per n heads\n"
         "                         (default 10)\n"
-        "  --mem-pressure-adapt <on|off>\n"
-        "                         with a numeric memory.max, watch the cgroup once per block\n"
-        "                         (memory.events high/max rate, file-cache refaults against\n"
-        "                         the container's own baseline); \"pressure\" on the VALID\n"
-        "                         line (default off)\n"
         "  --sender-batch-hash <on|off>\n"
         "                         the pool's sender pass hashes each transaction's\n"
         "                         signing RLP in a 4-way batch of equal-length lanes\n"
@@ -1048,9 +1041,6 @@ void usage() {
         "  --fa-episode-us <n>    the fa meter's dev.ep label: 1 when the store\n"
         "                         device's mean read await over the block is at least\n"
         "                         n microseconds (default 1500)\n"
-        "  --p4-double-read <on|off>\n"
-        "                         TEMP meter: time a second flat-cache lookup of each\n"
-        "                         serial-pass hit (us.parts dbl_*; default off)\n"
         "  --p4-certain <on|off|random>\n"
         "                         read a block's certain keys at arrival: the senders,\n"
         "                         `to`s and their code, access lists and EIP-7702 targets\n"
@@ -1189,41 +1179,6 @@ void usage() {
         "  --warm-record-ahead-max <blocks>  use a record taken up to this far ahead of the\n"
         "                         store head (an unwind; rows are keys, values are re-read)\n"
         "                         (default 1536, 0 = refuse any)\n"
-        "  --warm-refill on|off   at start, fill the in-process flat cache with values read\n"
-        "                         from the store at its head, ranked by the warm record: codes,\n"
-        "                         score >= 16, score >= 2, a stale flat dump's keys (a sample\n"
-        "                         order), then the record's single-read tail (values never come\n"
-        "                         from the record or the dump); skips keys the cache holds, runs\n"
-        "                         between payloads, pauses at the cache's reorg and under\n"
-        "                         reclaim pressure (cgroup pages, or within 2 GiB of memory.max)\n"
-        "                         and stops a tier that absorbs under 2% of the cold reads in 2\n"
-        "                         windows; replaces\n"
-        "                         --warm-record's page-cache rewarm (default off; needs --warm-record).\n"
-        "                         Also: written keys' trie paths and a stale --cache-persist dump's\n"
-        "                         positions into the trie-node cache, and a rebuild from the record\n"
-        "                         after a cache wipe\n"
-        "  --warm-refill-threads <n>  refill readers (default 8; the design runs 4 on node B)\n"
-        "  --warm-refill-paths on|off  with no node dump: also walk the trie paths of the top\n"
-        "                         262,144 score16/score2 keys into the node cache (default off)\n"
-        "  --warm-refill-slot-window on|off  refill only in the slot's quiet part: from the reply\n"
-        "                         + 50 ms to the next slot start + 400 ms (node B; default off)\n"
-        "  --fill-warm on|off     a low-priority thread reads contract code into the\n"
-        "                         page cache while the container has headroom: the\n"
-        "                         warm record's code keys, then the codes executed\n"
-        "                         since start by count, then the rest of the table in\n"
-        "                         key order; pauses for a payload, resumes after (default\n"
-        "                         off). The cursor is <warm-record dir>/fill.cursor\n"
-        "  --fill-warm-free-gib <g>  memory.max - memory.current the fill keeps free\n"
-        "                         (default 3; without a numeric limit the host's\n"
-        "                         MemAvailable decides, no source readable = open)\n"
-        "  --fill-warm-mibps <n>  code bytes a second the fill reads (default 8, 0 off);\n"
-        "                         the surplus of a batch is slept before the next\n"
-        "  --fill-warm-psi <pct>  back off while the cgroup's io.pressure some avg10\n"
-        "                         is above this percent, and when neither it nor\n"
-        "                         /proc/pressure/io is readable (default 5, 0 off)\n"
-        "  --fill-warm-max-gib <g>  code bytes the fill may read per process start, ranked\n"
-        "                         codes first, table tail only while it remains; fill.cursor\n"
-        "                         keeps the walk position, not the budget (default 2, 0 unbounded)\n"
         "  --sync-commit          commit each block before answering VALID, instead\n"
         "                         of on a background thread (the default); the txpool's\n"
         "                         sweep after each commit then runs before VALID too\n"
@@ -1349,7 +1304,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     unsigned early_fold_threads = 3;  // --early-fold-threads: the threads the early storage folds run on
     bool fold_parts = node_defaults::kFoldParts, fold_parts_random = false, fold_parts_given = false;  // --fold-parts
     bool fold_warm = node_defaults::kFoldWarm, fold_warm_random = false, fold_warm_given = false;    // --fold-warm
-    bool warm_yield = false, warm_yield_random = false;                          // --warm-yield
     bool warm_stream = false, warm_stream_random = false;                         // --warm-stream
     bool warm_join_meter = false;                                                // --warm-join-meter: the pre-root join's warm items
     bool warm_reads_late = false, warm_reads_random = false;                     // --warm-reads
@@ -1385,11 +1339,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool reuse_per_field = node_defaults::kReusePerField;        // --reuse-per-field: compare a field only where the transaction observed it
     int engine_cpu = -1;
     unsigned pool_prewarm_threads = node_defaults::kPoolPrewarmThreads;
-    uint32_t pool_prewarm_budget = 1024, pool_warm_dump = node_defaults::kPoolWarmDump, pool_warm_sender_cap = 0,
+    uint32_t pool_prewarm_budget = 1024, pool_warm_dump = node_defaults::kPoolWarmDump,
         pool_warm_max_age = node_defaults::kPoolWarmMaxAge;
-    bool pool_warm_rank_first = false;
-    double pool_warm_gas_mult = 0;
-    bool mem_pressure_adapt = false;
     // mdbx defaults. --mdbx-lifo and a small --mdbx-augment-limit were the
     // workaround for a damaged GC record (2026-10-14/15); on a healthy file
     // they stop free pages from being reused and the file grew 16 GB/h.
@@ -1412,7 +1363,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     int log_level = -1;  // --log-level: -1 = unset (Z6M_LOG_LEVEL, else info)
     std::string debug_log;  // --debug-log: where the lines info drops go; empty = drop them
     uint32_t fa_episode_us = 1500;
-    bool p4_double_read = false;
     bool p4_certain = node_defaults::kP4Certain, p4_certain_random = false, p4_certain_given = false;
     auto spec_scout = BlockPipeline::Config::Scout::kOff;
     uint32_t scout_miss_budget = 0;
@@ -1436,13 +1386,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     uint32_t warm_record_threads = 8, warm_record_snapshot_s = 600;
     uint64_t warm_record_ahead_max = kWarmRecordAheadMax;
     SnapIo warm_snap_io = SnapIo::kBuffered;  // --warm-snap-io
-    bool warm_refill = false;  // --warm-refill on|off
-    uint32_t warm_refill_threads = 8;  // --warm-refill-threads
-    bool warm_refill_slot_window = false;  // --warm-refill-slot-window on|off
-    bool warm_refill_paths = false;  // --warm-refill-paths on|off
-    bool fill_warm = false;  // --fill-warm on|off
-    double fill_warm_free_gib = 3;  // --fill-warm-free-gib
-    double fill_warm_mibps = 8, fill_warm_psi = 5, fill_warm_max_gib = 2;  // --fill-warm-mibps / -psi / -max-gib
     bool txpool_on = true;
     BlockPipeline::Config::Bal record_bal = BlockPipeline::Config::Bal::kAuto;
     size_t txpool_max = 50000;
@@ -1483,15 +1426,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--extent-dir") dbo.extent_dir = next("--extent-dir");
         else if (a == "--verify-stub-reads") dbo.verify_stub_reads = true;
         else if (a == "--stub-storage-leaves") dbo.stub_storage_leaves = true;
-        else if (a == "--no-extent-prefault") {
-            dbo.extent_prefault = ExtentPrefault::kOff;
-            extent_prefault_random = false;
-        }
-        else if (a == "--extent-map-random") {
-            const auto k = parse_knob(next("--extent-map-random"), /*allow_random=*/false);
-            if (!k) { std::fprintf(stderr, "--extent-map-random: on or off\n"); return 2; }
-            dbo.extent_map_random = *k == Knob::On;
-        }
         else if (a == "--extent-prefault") {
             const std::string v = next("--extent-prefault");
             extent_prefault_random = v == "random";  // last one given wins
@@ -1585,12 +1519,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             fold_warm = *k == Knob::On;
             fold_warm_random = *k == Knob::Random;
             fold_warm_given = true;
-        }
-        else if (a == "--warm-yield") {
-            const auto k = parse_knob(next("--warm-yield"), /*allow_random=*/true);
-            if (!k) { std::fprintf(stderr, "--warm-yield: on, off or random\n"); return 2; }
-            warm_yield = *k == Knob::On;
-            warm_yield_random = *k == Knob::Random;
         }
         else if (a == "--warm-stream") {
             const auto k = parse_knob(next("--warm-stream"), /*allow_random=*/true);
@@ -1721,12 +1649,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--debug-log") { debug_log = next("--debug-log"); }
         else if (a == "--fa-episode-us") { if (!num("--fa-episode-us", fa_episode_us, 0, 1000000)) return 2; }
-        else if (a == "--p4-double-read") {
-            const std::string v = next("--p4-double-read");
-            if (v == "on") p4_double_read = true;
-            else if (v == "off") p4_double_read = false;
-            else { std::fprintf(stderr, "--p4-double-read: on or off\n"); return 2; }
-        }
         else if (a == "--p4-certain") {
             const auto k = parse_knob(next("--p4-certain"), /*allow_random=*/true);
             if (!k) { std::fprintf(stderr, "--p4-certain: on, off or random\n"); return 2; }
@@ -1840,27 +1762,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                 return 2;
         }
         else if (a == "--warm-record") warm_record = next("--warm-record");
-        else if (a == "--warm-refill") {
-            const std::string v = next("--warm-refill");
-            if (v == "on") warm_refill = true;
-            else if (v == "off") warm_refill = false;
-            else { std::fprintf(stderr, "--warm-refill: on or off\n"); return 2; }
-        }
-        else if (a == "--warm-refill-threads") {
-            if (!num("--warm-refill-threads", warm_refill_threads, 1, 256)) return 2;
-        }
-        else if (a == "--warm-refill-paths") {
-            const std::string v = next("--warm-refill-paths");
-            if (v == "on") warm_refill_paths = true;
-            else if (v == "off") warm_refill_paths = false;
-            else { std::fprintf(stderr, "--warm-refill-paths: on or off\n"); return 2; }
-        }
-        else if (a == "--warm-refill-slot-window") {
-            const std::string v = next("--warm-refill-slot-window");
-            if (v == "on") warm_refill_slot_window = true;
-            else if (v == "off") warm_refill_slot_window = false;
-            else { std::fprintf(stderr, "--warm-refill-slot-window: on or off\n"); return 2; }
-        }
         else if (a == "--warm-record-gib") {
             if (!dbl_flag("--warm-record-gib", next("--warm-record-gib"), 0.0, 1024.0, warm_record_gib)) return 2;
         }
@@ -1883,24 +1784,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--warm-record-ahead-max") {
             if (!num("--warm-record-ahead-max", warm_record_ahead_max, 0, kAnyValue)) return 2;
-        }
-        else if (a == "--fill-warm") {
-            const std::string v = next("--fill-warm");
-            if (v == "on") fill_warm = true;
-            else if (v == "off") fill_warm = false;
-            else { std::fprintf(stderr, "--fill-warm: on or off\n"); return 2; }
-        }
-        else if (a == "--fill-warm-free-gib") {
-            if (!dbl_flag("--fill-warm-free-gib", next("--fill-warm-free-gib"), 0.0, 1024.0, fill_warm_free_gib)) return 2;
-        }
-        else if (a == "--fill-warm-mibps") {
-            if (!dbl_flag("--fill-warm-mibps", next("--fill-warm-mibps"), 0.0, 1e6, fill_warm_mibps)) return 2;
-        }
-        else if (a == "--fill-warm-psi") {
-            if (!dbl_flag("--fill-warm-psi", next("--fill-warm-psi"), 0.0, 100.0, fill_warm_psi)) return 2;
-        }
-        else if (a == "--fill-warm-max-gib") {
-            if (!dbl_flag("--fill-warm-max-gib", next("--fill-warm-max-gib"), 0.0, 1024.0, fill_warm_max_gib)) return 2;
         }
         else if (a == "--ser-trace") {  // diagnostics only (ser_trace.hpp): file I/O on the serial thread, never in test1 configs; not in --help
             const std::string v = next("--ser-trace");
@@ -2149,25 +2032,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             else if (v == "on") reuse_mode = 2;
             else { std::fprintf(stderr, "--reuse-speculation: off, shadow or on\n"); return 2; }
         }
-        else if (a == "--pool-warm-rank") {
-            const std::string v = next("--pool-warm-rank");
-            if (v == "max") pool_warm_rank_first = false;
-            else if (v == "first") pool_warm_rank_first = true;
-            else { std::fprintf(stderr, "--pool-warm-rank: max or first\n"); return 2; }
-        }
-        else if (a == "--pool-warm-sender-cap") { if (!num("--pool-warm-sender-cap", pool_warm_sender_cap, 0, kAnyValue)) return 2; }
-        else if (a == "--pool-warm-gas-mult") {
-            if (!dbl_flag("--pool-warm-gas-mult", next("--pool-warm-gas-mult"), 0.0, 100.0, pool_warm_gas_mult)) return 2;
-        }
         else if (a == "--pool-warm-max-age") { if (!num("--pool-warm-max-age", pool_warm_max_age, 0, kAnyValue)) return 2; }
         else if (a == "--pool-warm-dump") { if (!num("--pool-warm-dump", pool_warm_dump, 0, kAnyValue)) return 2; }
         else if (a == "--pool-prewarm-budget") { if (!num("--pool-prewarm-budget", pool_prewarm_budget, 1, kAnyValue)) return 2; }
-        else if (a == "--mem-pressure-adapt") {
-            const std::string v = next("--mem-pressure-adapt");
-            if (v == "on") mem_pressure_adapt = true;
-            else if (v == "off") mem_pressure_adapt = false;
-            else { std::fprintf(stderr, "--mem-pressure-adapt: on or off\n"); return 2; }
-        }
         else if (a == "--pool-prewarm-threads") { if (!num("--pool-prewarm-threads", pool_prewarm_threads, 0, kMaxThreads)) return 2; }
         else if (a == "--catchup-log-every") { if (!num("--catchup-log-every", catchup_log_every, 0, kAnyValue)) return 2; }
         else if (a == "--catchup-commit-batch") {
@@ -2197,6 +2064,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--version") { std::printf("%s\n", Z6M_VERSION_STRING); return 0; }
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else if (const RetiredFlag* r = retired_flag(a)) {
+            if (r->refuse) {
+                std::fprintf(stderr, "%s was removed (%s)\n", r->name, r->why);
+                return 2;
+            }
             if (r->accepted != nullptr) {
                 const std::string v = next(r->name);
                 if (v != r->accepted && (r->also == nullptr || v != r->also)) {
@@ -2382,12 +2253,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (chain_warm_given && (chain_warm || chain_warm_random) && prewarm_threads <= 1) {
         warn("--chain-warm has no effect without a speculative pass (--prewarm-threads above 1)");
     }
-    if ((warm_yield || warm_yield_random) && prewarm_threads <= 1) {
-        warn("--warm-yield has no effect without a speculative pass (--prewarm-threads above 1)");
-    }
-    if ((warm_yield || warm_yield_random) && prefetch_threads <= 1) {
-        warn("--warm-yield has no effect with the prefetch off (--prefetch-threads <= 1)");
-    }
     if ((warm_stream || warm_stream_random) && prewarm_threads <= 1) {
         warn("--warm-stream has no effect without a speculative pass (--prewarm-threads above 1)");
     }
@@ -2396,10 +2261,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     if ((warm_reads_late || warm_reads_random) && prewarm_threads <= 1) {
         warn("--warm-reads has no effect without a speculative pass (--prewarm-threads above 1)");
-    }
-    if (warm_refill && warm_record.empty()) {
-        std::fprintf(stderr, "--warm-refill needs --warm-record <dir>, the keys it refills\n");
-        return 2;
     }
     if (!warm_record.empty()) {  // the value caches ride along unless their own flags say where
         if (cache_persist.empty()) cache_persist = warm_record + "/nodes";
@@ -2557,9 +2418,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     if (dbo.extent_dir.empty() && (dbo.extent_prefault != ExtentPrefault::kOn || extent_prefault_random)) {
         warn("--extent-prefault has no effect without --extent-dir");
-    }
-    if (dbo.extent_dir.empty() && dbo.extent_map_random) {
-        warn("--extent-map-random has no effect without --extent-dir");
     }
     if (early_storage_fold && (parallel_folds == 0 || reuse_mode == 0 || !root_writes_only || !rwo_live)) {
         if (!early_fold_given) early_storage_fold = false;  // default on: off quietly where it cannot run
@@ -2784,11 +2642,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.pool_prewarm_threads = pool_prewarm_threads;
     pc.pool_prewarm_budget = pool_prewarm_budget;
     pc.pool_warm_dump = pool_warm_dump;
-    pc.pool_warm_rank_first = pool_warm_rank_first;
-    pc.pool_warm_sender_cap = pool_warm_sender_cap;
-    pc.pool_warm_gas_mult = pool_warm_gas_mult;
     pc.pool_warm_max_age = pool_warm_max_age;
-    pc.mem_pressure_adapt = mem_pressure_adapt;
     pc.async_commit = !sync_commit;
     pc.coalesce_meter = coalesce_meter;
     pc.sender_batch_hash = sender_batch_hash;
@@ -2797,7 +2651,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.read_meter = read_meter;
     pc.log_detail = log_detail;
     pc.fa_episode_us = fa_episode_us;
-    pc.p4_double_read = p4_double_read;
     pc.p4_certain = p4_certain;
     pc.p4_certain_random = p4_certain_random;
     pc.spec_scout = spec_scout;
@@ -2836,15 +2689,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.warm_record_snapshot_s = warm_record_snapshot_s;
     pc.warm_record_ahead_max = warm_record_ahead_max;
     pc.warm_snap_io = warm_snap_io;
-    pc.warm_refill = warm_refill;
-    pc.warm_refill_threads = warm_refill_threads;
-    pc.warm_refill_slot_window = warm_refill_slot_window;
-    pc.warm_refill_paths = warm_refill_paths ? kWarmRefillPaths : 0;
-    pc.fill_warm = fill_warm;
-    pc.fill_warm_free_bytes = static_cast<uint64_t>(fill_warm_free_gib * static_cast<double>(1ull << 30));
-    pc.fill_warm_mibps = fill_warm_mibps;
-    pc.fill_warm_psi = fill_warm_psi;
-    pc.fill_warm_max_bytes = static_cast<uint64_t>(fill_warm_max_gib * static_cast<double>(1ull << 30));
     pc.parallel_account_fold = parallel_account_fold;
     pc.acct_fold_deletes = acct_fold_deletes;
     pc.witness_defer = witness_defer;
@@ -2855,8 +2699,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.fold_parts_random = fold_parts_random;
     pc.fold_warm = fold_warm;
     pc.fold_warm_random = fold_warm_random;
-    pc.warm_yield = warm_yield;
-    pc.warm_yield_random = warm_yield_random;
     pc.warm_join_meter = warm_join_meter;
     pc.warm_stream = warm_stream;
     pc.warm_stream_random = warm_stream_random;
@@ -2871,7 +2713,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.catchup_commit_mem_auto = catchup_commit_mem_auto;
     if (print_effective_config) {  // the resolved feature settings, for diffing two command lines; exits before any open
         const auto pr = [](const char* k, auto v) { std::printf("%s=%llu\n", k, static_cast<unsigned long long>(v)); };
-        const auto prg = [](const char* k, double v) { std::printf("%s=%.6g\n", k, v); };
         const auto u = [](auto e) { return static_cast<uint64_t>(e); };
         pr("absent_filter", u(pc.absent_filter));
         pr("acct_fold_deletes", pc.acct_fold_deletes);
@@ -2892,7 +2733,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("never_meter", pc.never_meter);
         pr("serial_meter", pc.serial_meter);
         pr("read_meter", pc.read_meter);
-        pr("p4_double_read", pc.p4_double_read);
         pr("code_readahead", pc.code_readahead + 2 * pc.code_readahead_random);
         pr("early_storage_fold", pc.early_storage_fold);
         pr("emit_witness", pc.emit_witness);
@@ -2955,17 +2795,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("warm_stream", pc.warm_stream + 2 * pc.warm_stream_random);
         pr("warm_width", pc.warm_width);
         pr("warm_snap_io", static_cast<unsigned>(pc.warm_snap_io));
-        pr("warm_refill", pc.warm_refill);
-        pr("warm_refill_threads", pc.warm_refill_threads);
-        pr("warm_refill_slot_window", pc.warm_refill_slot_window);
-        pr("warm_refill_paths", pc.warm_refill_paths);
-        pr("fill_warm", pc.fill_warm);
-        pr("fill_warm_free_bytes", pc.fill_warm_free_bytes);
-        pr("fill_warm_max_bytes", pc.fill_warm_max_bytes);
-        prg("fill_warm_mibps", pc.fill_warm_mibps);
-        prg("fill_warm_psi", pc.fill_warm_psi);
         pr("cache_policy", static_cast<unsigned>(pc.cache_policy));
-        pr("warm_yield", pc.warm_yield + 2 * pc.warm_yield_random);
         pr("warm_join_meter", pc.warm_join_meter);
         pr("witness_defer", pc.witness_defer);
         pr("write_hash_nodes", dbo.write_hash_nodes);
@@ -3180,10 +3010,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     // they are for exactly this head. Before the engine exists, so no payload
     // can be served from a cache that is being filled -- and a load that fails
     // part-way leaves it empty, the state a cold start has.
-    bool node_dump_loaded = false;
     if (!cache_persist.empty()) {
         const auto r = pipe->load_shared_nodes(cache_persist);
-        node_dump_loaded = r.ok;
         if (r.ok) {
             std::printf("shared-node-cache: loaded %llu of %llu entries (%.1f MB) in %u ms from %s"
                         " (its dump took %u ms)\n",
@@ -3197,10 +3025,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         std::fflush(stdout);
     }
     // The flat rows ride the same rule: one file per head, loaded only at it.
-    bool flat_dump_loaded = false;
     if (!flat_cache_persist.empty()) {
         const auto r = pipe->load_flat_cache(flat_cache_persist);
-        flat_dump_loaded = r.ok;
         if (r.ok) {
             std::printf("flat-cache: loaded %llu of %llu entries (%.1f MB) in %u ms from %s"
                         " (its dump took %u ms)\n",
@@ -3213,9 +3039,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         std::fflush(stdout);
     }
-    // The refill reads what the dump did not bring: after the load, so skip-if-held sees it.
-    if (warm_refill) pipe->start_warm_refill(flat_cache_persist, flat_dump_loaded, cache_persist, node_dump_loaded);
-
     EngineApi engine{*pipe, **db, **cfg};
     if (txpool) {
         engine.set_txpool(&*txpool);

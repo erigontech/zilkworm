@@ -1383,7 +1383,6 @@ TEST_CASE("Plan 4's VALID-line members: parts clocks, coldmiss_static and the re
         {"xt_pre_us", &u.xt_pre_us},         {"xt_insert_us", &u.xt_insert_us}, {"xt_respec_us", &u.xt_respec_us},
         {"xt_rest_us", &u.xt_rest_us},       {"fin_defer_us", &u.fin_defer_us}, {"ent_pin_us", &u.ent_pin_us},
         {"ent_fault_us", &u.ent_fault_us},   {"exit_stats_us", &u.exit_stats_us}, {"exit_pin_us", &u.exit_pin_us},
-        {"dbl_n", &u.dbl_n},                 {"dbl_first_us", &u.dbl_first_us}, {"dbl_second_us", &u.dbl_second_us},
         {"certain_n", &u.certain_n},         {"certain_hit", &u.certain_hit},   {"certain_us", &u.certain_us},
         {"scout_runs", &u.scout_runs},       {"scout_keys", &u.scout_keys},     {"scout_hit", &u.scout_hit},
         {"scout_discard", &u.scout_discard}, {"scout_budget", &u.scout_budget}, {"scout_budget_reads", &u.scout_budget_reads},

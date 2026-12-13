@@ -65,7 +65,7 @@ class ExtentRegion {
         //! and costs IO on a drive bound by bytes. The live mode is per block
         //! (set_prefault_mode); this is the value before any arm sets it.
         ExtentPrefault prefault{ExtentPrefault::kOn};
-        //! MADV_RANDOM over the whole mapping at open (--extent-map-random): a page fault reads only the page,
+        //! MADV_RANDOM over the whole mapping at open (z6m_extent's --map-random): a page fault reads only the page,
         //! not a kernel 128 KiB around. Restart-level, since it is a VMA flag; off = today's behaviour.
         bool map_random{false};
         //! Virtual address space reserved for the region at open: the file is

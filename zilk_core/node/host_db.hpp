@@ -140,9 +140,6 @@ class HostDb {
         //! many committed batches.
         uint32_t extent_checkpoint_every{64};
         ExtentPrefault extent_prefault{ExtentPrefault::kOn};
-        //! --extent-map-random: MADV_RANDOM over the region's mapping at open (restart-level; the per-block
-        //! arm is extent_prefault).
-        bool extent_map_random{false};
         //! mdbx environment flags for the write-path experiment (unit 18
         //! §18.6): MDBX_WRITEMAP dirties pages in the mapping instead of in
         //! malloc'd copies; MDBX_NORDAHEAD turns the kernel's readahead off

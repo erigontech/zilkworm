@@ -14,7 +14,6 @@
 #include <zilk_core/node/read_meter.hpp>
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/prefetch.hpp>
-#include <zilk_core/node/fill_warm.hpp>
 #include <zilk_core/node/warm_recorder.hpp>
 #include <zilk_core/node/warm_stream.hpp>
 
@@ -110,11 +109,6 @@ struct StaticBloom {
         const auto [i, j] = idx(a);
         return ((w[i / 64] >> (i % 64)) & 1) != 0 && ((w[j / 64] >> (j % 64)) & 1) != 0;
     }
-};
-
-//! --p4-double-read (TEMP): flat-cache hits, the first read's wall and an immediate second lookup's (ns).
-struct DoubleRead {
-    uint64_t n{0}, first_ns{0}, second_ns{0};
 };
 
 //! Binds a HostDb and one read transaction for the duration of a block.
@@ -258,12 +252,6 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         // meter's own cost inside it (miss_own_ns() leaves it at the db_* subtraction).
         const auto ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count());
         if (from_db) reads_.account_ns += miss_ns; else reads_.account_hit_ns += ns;
-        if (dbl_ != nullptr && !from_db) {
-            const auto t2 = std::chrono::steady_clock::now();
-            AccountRow again;
-            (void)flat_.account(addr, again);
-            dbl_note_(ns, t2);
-        }
         if (!row) return false;
         out = row->to_pod(addr);  // stamps the pre-block leaf RLP (seam A)
         return true;
@@ -334,12 +322,6 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         if (memo_put_ != nullptr) memo_puts_ += memo_put_->put_storage(memo_ticket_, addr, key, v);
         const auto ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count());
         if (from_db) reads_.slot_ns += miss_ns; else reads_.slot_hit_ns += ns;
-        if (dbl_ != nullptr && !from_db) {
-            const auto t2 = std::chrono::steady_clock::now();
-            evmc::bytes32 again{};
-            (void)flat_.storage(addr, key, again);
-            dbl_note_(ns, t2);
-        }
         if (!v) {
             out = evmc::bytes32{};
             return false;
@@ -393,13 +375,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         }
         const auto ns = static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count());
         if (from_db) reads_.code_ns += miss_ns; else reads_.code_hit_ns += ns;
-        if (dbl_ != nullptr && !from_db) {
-            const auto t2 = std::chrono::steady_clock::now();
-            (void)flat_.code(code_hash);
-            dbl_note_(ns, t2);
-        }
         warm_note_code(code_hash, out.size());
-        fill_note_code(code_hash);  // --fill-warm's executed-by-count rank
         return out;
     }
 
@@ -444,8 +420,6 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     bool detail() const noexcept { return detail_; }
     //! coldmiss_static's classifier (read-only for the block; null: none).
     void set_static(const StaticBloom* b) noexcept { static_ = b; }
-    //! --p4-double-read: hits are read twice into `d` (null: off).
-    void set_double_read(DoubleRead* d) noexcept { dbl_ = d; }
     //! The block's totals take this backend's four histograms, each into its table
     //! (relaxed adds). The owner calls it once, when its threads are done with the backend.
     void join_miss_hist(MissHistTotals& t) const noexcept {
@@ -669,13 +643,6 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             if (c == h) return true;
         }
         return false;
-    }
-    DoubleRead* dbl_{nullptr};
-    //! first = the first read's wall (ns); second = the lookup timed from t2.
-    void dbl_note_(uint64_t first_ns, std::chrono::steady_clock::time_point t2) const noexcept {
-        dbl_->second_ns += static_cast<uint64_t>((std::chrono::steady_clock::now() - t2).count());
-        dbl_->first_ns += first_ns;
-        ++dbl_->n;
     }
 };
 
