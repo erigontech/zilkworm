@@ -681,7 +681,6 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
             }
         }
         bool done = raced || pa_done;
-        const TxCapture* held_cap = nullptr;  // the capture applied below, if one is
         if (spec != nullptr) {
             ++reuse_->stats.ready;
             if (spec2 != nullptr) {
@@ -691,7 +690,6 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                 if (use_capture(*spec2, txn, *receipt_it, tx_index, lap, &why2, SerialStats::kRespec, "round two")) {
                     ++reuse_->stats.r2_held;
                     done = true;
-                    held_cap = spec2;
                 } else {
                     ++reuse_->stats.r2_failed;
                     if (!why2.empty()) ++reuse_->stats.conflict_keys["2:" + why2];
