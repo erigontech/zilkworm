@@ -306,6 +306,8 @@ constexpr RetiredFlag kRetiredFlags[] = {
      "pinning the HTTP worker to the engine's CPU at the request's first body byte ended its arm 12-11 with no verdict and is removed"},
     {"--walker-never", "off", nullptr,
      "the walker over the never-queued transactions measured no win on node A or B (12-12) and is removed"},
+    {"--overcap-chains", "off", nullptr,
+     "admitting a sender chain whose declared gas is over the cap lost +3.4% on node A and +12.8% on node B and is removed"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -1070,15 +1072,6 @@ void usage() {
         "                         one readahead (no copy; a value in one page, no call).\n"
         "                         Default on; random per block, VALID line code_ra 0/1,\n"
         "                         us.parts code_ra_n/code_ra_pages\n"
-        "  --overcap-chains <on|off|random>\n"
-        "                         a sender chain whose declared gas sums over the block's\n"
-        "                         limit is left out of the speculative pass whole; admit it\n"
-        "                         with its gas clamped to the limit on one fresh worker, which\n"
-        "                         stops the chain once its gas used passes the limit (a\n"
-        "                         valid block never trips it; captures only for the\n"
-        "                         transactions it ran). Default off; random per block,\n"
-        "                         VALID line overcap 0/1, us.parts overcap_chains/\n"
-        "                         overcap_txs_run\n"
         "  --chain-warm <on|off|random>\n"
         "                         each later transaction of a heavy sender chain also runs\n"
         "                         warm-only on an idle speculative worker: pre-block state,\n"
@@ -1399,7 +1392,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool scout_miss_budget_random = false;
     bool code_readahead = node_defaults::kCodeReadahead, code_readahead_random = false;
     bool extent_prefault_random = false;  // --extent-prefault random; the open-time mode stays in dbo.extent_prefault
-    bool overcap_chains = false, overcap_chains_random = false;
     bool chain_warm = node_defaults::kChainWarm, chain_warm_random = false, chain_warm_given = false;  // --chain-warm
     bool nocap_ahead = node_defaults::kNocapAhead, nocap_ahead_random = false;  // --nocap-ahead
     bool nocap_ahead_adapt = false, nocap_ahead_adapt_random = false;  // --nocap-ahead-adapt
@@ -1793,12 +1785,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             pool_senders = *k == Knob::On;
             pool_senders_random = *k == Knob::Random;
             pool_senders_given = true;
-        }
-        else if (a == "--overcap-chains") {
-            const auto k = parse_knob(next("--overcap-chains"), /*allow_random=*/true);
-            if (!k) { std::fprintf(stderr, "--overcap-chains: on, off or random\n"); return 2; }
-            overcap_chains = *k == Knob::On;
-            overcap_chains_random = *k == Knob::Random;
         }
         else if (a == "--absent-filter") {
             const std::string v = next("--absent-filter");
@@ -2765,8 +2751,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.spec_scout_miss_budget_random = scout_miss_budget_random;
     pc.code_readahead = code_readahead;
     pc.code_readahead_random = code_readahead_random;
-    pc.overcap_chains = overcap_chains;
-    pc.overcap_chains_random = overcap_chains_random;
     pc.extent_prefault = dbo.extent_prefault;
     pc.extent_prefault_random = extent_prefault_random;
     pc.chain_warm = chain_warm;
@@ -2872,7 +2856,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("mdbx_lifo", mdbx_lifo);
         pr("mdbx_sync_every", mdbx_sync_every);
         pr("note_after_reply", pc.note_after_reply + 2 * pc.note_after_reply_random);
-        pr("overcap_chains", pc.overcap_chains + 2 * pc.overcap_chains_random);
         pr("p4_certain", pc.p4_certain + 2 * pc.p4_certain_random);
         pr("parallel_account_fold", pc.parallel_account_fold);
         pr("parallel_folds", parallel_folds);

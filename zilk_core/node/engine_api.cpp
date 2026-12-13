@@ -1563,8 +1563,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                     : std::string{}) +
                                 (job.out.extent_pf_arm ? ",\"extent_prefault\":" + std::to_string(*job.out.extent_pf_arm)
                                                        : std::string{}) +
-                                (job.out.overcap_arm ? ",\"overcap\":" + std::to_string(*job.out.overcap_arm ? 1 : 0)
-                                                    : std::string{}) +
                                 (job.out.chain_warm_arm ? ",\"chain_warm\":" + std::to_string(*job.out.chain_warm_arm ? 1 : 0)
                                                        : std::string{}) +
                                 (job.out.nocap_ahead_arm ? ",\"nocap_ahead\":" + std::to_string(*job.out.nocap_ahead_arm ? 1 : 0)
@@ -1790,9 +1788,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 // ones no worker took.
                                 ",\"spec_left_out_over_cap\":" + std::to_string(job.out.us.spec_left_out_over_cap) +
                                 ",\"spec_left_out_unclaimed\":" + std::to_string(job.out.us.spec_left_out_unclaimed) +
-                                // --overcap-chains: the chains admitted clamped to the cap, the txs of them the pass ran.
-                                ",\"overcap_chains\":" + std::to_string(job.out.us.overcap_chains) +
-                                ",\"overcap_txs_run\":" + std::to_string(job.out.us.overcap_txs_run) +
                                 // --chain-warm: warm-only runs started, their mdbx reads, their wall.
                                 ",\"chain_warm_txs\":" + std::to_string(job.out.us.chain_warm_txs) +
                                 ",\"chain_warm_reads\":" + std::to_string(job.out.us.chain_warm_reads) +

@@ -523,7 +523,6 @@ void SpecPass::worker(unsigned t) {
             };
             bool unpublished = false;  // the paths of the last transaction run are not on the queue yet
             bool stopped = false;
-            bool over_chain = false;   // the chain in hand was admitted over the cap (--overcap-chains)
             uint64_t used = 0;         // the gas the chain in hand's transactions have used
             // The chain used more gas than the cap: it stops here (a valid block's never does), and nothing after it
             // is awaited.
@@ -592,7 +591,6 @@ void SpecPass::worker(unsigned t) {
                 stream_tap.live = false;
                 pending.clear();  // noted by now: publish_new takes them
                 be.set_cold_log(nullptr);
-                // --overcap-chains: the chain's gas used (a discarded scout run's does not count).
                 if (!scouting && ran) used += r.cumulative_gas_used - gas0;
                 if (scouting) {
                     // --log-detail (plan 6 idea 0): the keys this transaction's scout run queued.
@@ -666,7 +664,6 @@ void SpecPass::worker(unsigned t) {
                         std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - t_launch0).count()));
                 }
                 ++sslot.txs;
-                if (over_chain) ++sslot.overcap_txs;
                 if (block.transactions[i].gas_limit > sslot.max_tx_gas) sslot.max_tx_gas = block.transactions[i].gas_limit;
                 // The last transaction any worker published: an atomic max, the workers racing (the idiom
                 // of warm_peak below is the same).
@@ -678,7 +675,6 @@ void SpecPass::worker(unsigned t) {
             };
             for (std::span<const size_t> run = next_run(); !run.empty() && !stopped; run = next_run()) {
                 unqueue.mine = run;
-                over_chain = claimed->over_cap;
                 used = 0;
                 const auto t_run = clock::now();
                 if (dirty && !build()) return;
@@ -727,7 +723,7 @@ void SpecPass::worker(unsigned t) {
                                 const uint64_t gas0 = proc->cumulative_gas_used();
                                 silkworm::Receipt r;
                                 proc->execute_transaction(block.transactions[run[s]], r);
-                                used += r.cumulative_gas_used - gas0;  // --overcap-chains: the replayed prefix's gas
+                                used += r.cumulative_gas_used - gas0;
                                 if (SpecChains::used_past_cap(used, cap)) {
                                     stop_chain(run, s);
                                     break;
@@ -753,7 +749,7 @@ void SpecPass::worker(unsigned t) {
                         unpublished = false;
                     }
                     if (run_tx(run[k], run, Run::kReal) == Ran::kDropped) break;
-                    if (SpecChains::used_past_cap(used, cap)) {  // --overcap-chains: a valid block never gets here
+                    if (SpecChains::used_past_cap(used, cap)) {  // a valid block's declared gas never lies: stop it
                         stop_chain(run, k);
                         break;
                     }
@@ -903,11 +899,8 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre, unsigned i
             scout_pool_warm[i] = std::binary_search(skip.begin(), skip.end(), block.transactions[i].hash()) ? 1 : 0;
         }
     }
-    // The block's sender chains: what the workers claim (spec_chains.hpp). --overcap-chains admits a chain whose declared gas
-    // sums over the cap, clamped to it, on one fresh worker.
-    const bool admit_over_cap = overcap_chains_for(cfg, block.header.number);
-    if (cfg.overcap_chains || cfg.overcap_chains_random) out.overcap_arm = admit_over_cap;
-    auto& plan = spec_chains.emplace(lim.gas_cap, admit_over_cap);
+    // The block's sender chains: what the workers claim (spec_chains.hpp).
+    auto& plan = spec_chains.emplace(lim.gas_cap);
     for (size_t i = 0; i < block.transactions.size(); ++i) {
         if (!reuse_table && !skip.empty() &&
             std::binary_search(skip.begin(), skip.end(), block.transactions[i].hash())) {

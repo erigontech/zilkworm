@@ -675,10 +675,6 @@ class BlockPipeline {
         //! ext_lookups/ext_willneed_kib.
         ExtentPrefault extent_prefault{ExtentPrefault::kOn};
         bool extent_prefault_random{false};
-        //! --overcap-chains: a sender chain whose declared gas sums over the cap is admitted with its gas clamped to it
-        //! on one fresh worker, which stops the chain once its gas used passes the cap (a valid block never trips it).
-        //! Random: per block, VALID line `overcap`, meters us.parts overcap_{chains,txs_run}.
-        bool overcap_chains{false}, overcap_chains_random{false};
         //! --chain-warm: each later tx (pos >= 1) of a chain whose later txs each declare >= chain_warm_min_gas and whose
         //! gas limits sum >= chain_warm_chain_gas also runs warm-only on an idle worker: pre-block state, sender nonce set
         //! to the tx's, balance raised to the tx's max cost if short; no capture, only cache fills read from the db.

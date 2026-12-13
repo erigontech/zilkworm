@@ -110,8 +110,6 @@ struct Outcome {
         uint32_t spec_chains{0}, spec_busy_ms{0}, spec_last_ms{0}, spec_left_out{0};
         //! spec_left_out split (plan 6 idea 0): chains over a worker's cap, and claimable ones no worker took.
         uint32_t spec_left_out_over_cap{0}, spec_left_out_unclaimed{0};
-        //! --overcap-chains: the chains admitted with their declared gas over the cap, and the transactions of them the pass ran.
-        uint32_t overcap_chains{0}, overcap_txs_run{0};
         //! --chain-warm: warm-only runs started, their reads that reached mdbx (the cache fills), their summed wall (us).
         uint32_t chain_warm_txs{0}, chain_warm_reads{0}, chain_warm_us{0};
         //! --nocap-ahead: transactions walked (of them before the pass arrived), frames run, calls over a cap, reads
@@ -561,8 +559,6 @@ struct Outcome {
     std::optional<bool> code_ra_arm;
     //! The block's --extent-prefault arm when the flag is off, slots or random (0 = off, 1 = on, 2 = slots).
     std::optional<uint8_t> extent_pf_arm;
-    //! The block's --overcap-chains arm when the flag is on or random and the block was speculated; unset otherwise.
-    std::optional<bool> overcap_arm;
     //! The block's --chain-warm arm when the flag is on or random and the block was speculated; unset otherwise.
     std::optional<bool> chain_warm_arm;
     //! The block's --nocap-ahead arm when the flag is on or random and the block has a reuse table; unset otherwise.
