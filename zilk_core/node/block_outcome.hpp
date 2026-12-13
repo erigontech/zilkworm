@@ -566,9 +566,6 @@ struct Outcome {
     //! The block's --precompile-cache arm when the flag is on or random; unset otherwise.
     std::optional<bool> pcache_arm;
     std::optional<bool> sweep_in_wait_arm;  //!< --sweep-in-wait off|on|random: 1 = the block's captures were prepared in the wait
-    //! The block's --respec-plan-begin-early arm when the flag is on or random; unset otherwise. 1: the plan's
-    //! set-up ran in the spec barrier's wait.
-    std::optional<bool> plan_begin_early_arm;
     //! The block's --warm-reads arm when the flag is late or random (1 = the read-only paths warm after the reply); unset
     //! otherwise.
     std::optional<bool> warm_reads_arm;

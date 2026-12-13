@@ -2562,7 +2562,6 @@ TEST_CASE("sweep_in_wait_arm: its own coin -- about half the blocks, independent
     };
     const Other others[] = {
         {"late_sweep", late_sweep_arm},
-        {"plan_begin_early", plan_begin_early_arm},
         {"map3_async", map3_async_arm},
         {"fed_defer", fed_defer_arm},
         {"nocap_ahead", nocap_ahead_arm},

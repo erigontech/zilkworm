@@ -1531,9 +1531,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                             : std::string{}) +
                                 (job.out.late_sweep_arm ? ",\"late_sweep\":" + std::to_string(*job.out.late_sweep_arm ? 1 : 0)
                                                     : std::string{}) +
-                                (job.out.plan_begin_early_arm
-                                     ? ",\"respec_plan_early\":" + std::to_string(*job.out.plan_begin_early_arm ? 1 : 0)
-                                     : std::string{}) +
                                 (job.out.map3_async_arm ? ",\"map3_async\":" + std::to_string(*job.out.map3_async_arm ? 1 : 0)
                                                     : std::string{}) +
                                 (job.out.fed_defer_arm ? ",\"fed_defer\":" + std::to_string(*job.out.fed_defer_arm ? 1 : 0)

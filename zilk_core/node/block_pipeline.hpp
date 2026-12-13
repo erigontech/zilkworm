@@ -281,18 +281,11 @@ class BlockPipeline {
         //! --respec-late-sweep random: each block draws on/off (a hash of its number) and its VALID line says which
         //! (late_sweep). Wins over respec_late_sweep.
         bool respec_late_sweep_random{false};
-        //! --respec-plan-begin-early: the re-speculation plan's set-up (the table's round-two slots, the maps' room,
-        //! the callbacks) runs on the engine thread inside the spec barrier's wait, where it is idle, instead of after
-        //! it; the sweep follows the barrier, so the plan is the same except that a block the cap releases sweeps
-        //! up to the set-up's wall earlier (more captures left to the late sweep). A plan that then cannot run is
-        //! undone. Needs --respec and a speculative pass. Random: per block, VALID line respec_plan_early 0/1,
-        //! meter us.parts respec_begin_us (respec_map_us stays the plan's whole wall).
-        bool respec_plan_begin_early{false}, respec_plan_begin_early_random{false};
         //! --sweep-in-wait: in the spec barrier's wait, on the engine thread, each first capture that has published has
         //! its writes prepared for the version map (VersionMap::prepare: the diff's index, the code's hash, the map's
         //! places); the plan's sweep at the release applies them in transaction order instead of inserting, and predicts
         //! as always, so its predicted and queued sets are the ones without the flag. The plan's set-up runs in the wait
-        //! too (as --respec-plan-begin-early's). Needs --respec and a speculative pass. Random: per block, VALID line
+        //! too. Needs --respec and a speculative pass. Random: per block, VALID line
         //! sweep_in_wait 0/1, us.parts respec_sw_wait_txs/respec_sw_wait_us (--sweep-meter).
         bool sweep_in_wait{false}, sweep_in_wait_random{false};
         //! --read-memo: the engine reads the block's worker answers (BlockReadMemo) before the flat cache.

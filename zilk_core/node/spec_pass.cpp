@@ -1022,21 +1022,12 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre, unsigned i
     else if (spec_race) release_cap_us = 4000;
     t_stage0 = t_pre;
     spec_need = spec_total;
-    // --respec-plan-begin-early: the re-speculation's set-up (the table's round-two slots,
-    // the maps' room, the callbacks) runs where the barrier keeps the engine idle; the
-    // sweep follows the barrier and sees what it saw without the flag, except on a block
-    // the cap releases, whose sweep now starts up to the set-up's wall earlier -- more captures
-    // still unpublished, left to the late sweep. A plan that then cannot run (a worker that
-    // never stopped claiming) is undone before the serial pass starts.
     // --sweep-in-wait: the set-up and the published captures' preparing (RespecRun::sweep_wait)
-    // run in the same wait; the sweep's steps at the release apply what was prepared, in the same
+    // run in the barrier's wait; the sweep's steps at the release apply what was prepared, in the same
     // order and with the same predictions, so the plan is the flag-off one.
-    const bool pbe = plan_begin_early_for(cfg, block.header.number);  // each arm its own draw (valid-line.md: own salt)
     const bool sw = sweep_in_wait_for(cfg, block.header.number);
-    const bool early =
-        respec_enabled(cfg) && spawned > 0 && reuse_table.has_value() && respec_pool != nullptr && (pbe || sw);
+    const bool early = respec_enabled(cfg) && spawned > 0 && reuse_table.has_value() && respec_pool != nullptr && sw;
     const bool sw_wait = early && sw;
-    if (cfg.respec_plan_begin_early || cfg.respec_plan_begin_early_random) out.plan_begin_early_arm = early && pbe;
     if (cfg.sweep_in_wait || cfg.sweep_in_wait_random) out.sweep_in_wait_arm = sw_wait;
     if (early) {
         const bool map3_async =
@@ -1156,7 +1147,7 @@ silkworm::RespecRun* SpecPass::respec_plan() {
             }
             return &run;
         } else {
-            if (respec) {  // --respec-plan-begin-early's set-up, for a plan that cannot run: taken back
+            if (respec) {  // --sweep-in-wait's set-up, for a plan that cannot run: taken back
                 reuse_table->disable_rounds();
                 respec.reset();
             }

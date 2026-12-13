@@ -72,7 +72,6 @@ strict thresholds), printed so the windows stop re-deriving it. 1 = stalled,
 | `io_w` | the width `--io-width-choices` drew for this block (a hash of its number, own salt): the most prefetch readers and warm threads that took work; the rest idled. Absent without the flag. Read `us.parts` `warm_width` for the warming's and `warm_peak` for the paths warmed at once |
 | `ws` | `--warm-stream` (on or random, speculated block): `arm` 0/1 (own salt); `pub` paths a worker queued inside its runs (every 32 keys, <= 4096 a run, and at a race cancel), `fl` those flushes, `cap` runs that reached 4096, `ring` the pass's own-run keys the stream thread took off the ring (to the read-only queue; `--warm-reads now` only), `drop` keys dropped at a full ring (2048). Absent without the flag |
 | `late_sweep` | 0 or 1: the block's `--respec-late-sweep random` draw (a hash of its number, independent of the cap's). Present only under `random`, on blocks that are speculated; the sweep runs only with the race and `--respec` |
-| `respec_plan_early` | 0 or 1: the block's `--respec-plan-begin-early` arm (on: 1; random: a hash of its number, own salt). Present with the flag on or random; 1: the plan's set-up ran in the spec barrier's wait, so `respec_begin_us` is off the engine thread's path (a plan that then could not run is undone) |
 | `sweep_in_wait` | 0 or 1: the block's `--sweep-in-wait` arm (on: 1; random: a hash of its number, own salt). Present with the flag on or random, on blocks with the re-speculation; 1: the plan's set-up and the published first captures' preparing (`VersionMap::prepare`) ran in the spec barrier's wait, so the plan's sweep only applies them (its predicted and queued sets are the ones without the flag) |
 
 | `read_memo` | 0 or 1: the block's `--read-memo random` draw. Present only under `random` |
@@ -413,8 +412,8 @@ first capture not published when the serial pass was to start).
 | `respec_gas_in` | jobs queued only because of `--respec-job-gas used`: declared limit over 3 M, first capture used at most 3 M (0 with the default `limit`) |
 | `respec_heavy` | second captures that used more than 3 M gas (what the `stop_respec` join can wait for) |
 | `respec_stop_us` | the `stop_respec()` join after the serial pass, on the engine thread |
-| `respec_map_us` | the plan's whole wall (set-up + sweep) before the serial pass starts, the same quantity with `respec_plan_early` on or off; a cap-released block's early sweep starts earlier, so its plan can hold fewer captures |
-| `respec_begin_us` | the plan's set-up (`RespecRun::plan_begin`: the round-two slots, the maps' room, the callbacks) inside `respec_map_us`, wherever it ran; with `respec_plan_early` 1 it ran in the barrier's wait and none of it is on the engine thread's path |
+| `respec_map_us` | the plan's whole wall (set-up + sweep) before the serial pass starts; with `sweep_in_wait` 1 its set-up ran in the barrier's wait, so a cap-released block's sweep starts earlier and its plan can hold fewer captures |
+| `respec_begin_us` | the plan's set-up (`RespecRun::plan_begin`: the round-two slots, the maps' room, the callbacks) inside `respec_map_us`, wherever it ran; with `sweep_in_wait` 1 it ran in the barrier's wait and none of it is on the engine thread's path |
 | `respec_wait_us` | the serial pass waiting for second captures that threads were making (kept with the serial meter off, too) |
 | `respec_check_us` | its checks of the second captures it was given (the serial meter's: 0 with the meter off) |
 
