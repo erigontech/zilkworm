@@ -104,18 +104,27 @@ TEST_CASE("precompile cache: FIFO bound", "[precompile_cache]") {
     pcache::clear();
     std::array<uint8_t, 8> in{};
     const uint8_t out[4] = {1, 2, 3, 4};
-    for (uint32_t i = 0; i <= pcache::kMaxEntries; ++i) {
-        std::memcpy(in.data(), &i, 4);
-        pcache::store(9, 0, 64, in.data(), in.size(), out, 4, 0);
-    }
+    // 4x the capacity, so every shard overflows whatever shard a key lands in.
+    const uint32_t last = 4 * static_cast<uint32_t>(pcache::kMaxEntries);
+    size_t found = 0;
     uint8_t got[64];
     size_t n = 0;
     int status = -1;
-    const uint32_t first = 0, last = static_cast<uint32_t>(pcache::kMaxEntries);
+    for (uint32_t i = 0; i <= last; ++i) {
+        std::memcpy(in.data(), &i, 4);
+        pcache::store(9, 0, 64, in.data(), in.size(), out, 4, 0);
+    }
+    for (uint32_t i = 0; i <= last; ++i) {
+        std::memcpy(in.data(), &i, 4);
+        found += pcache::lookup(9, 0, 64, in.data(), in.size(), 1, got, &n, &status);
+    }
+    CHECK(found <= pcache::kMaxEntries);                 // a hard total bound, split over the shards
+    CHECK(found > pcache::kMaxEntries / 2);              // and still close to full
+    const uint32_t first = 0;
     std::memcpy(in.data(), &first, 4);
-    CHECK_FALSE(pcache::lookup(9, 0, 64, in.data(), in.size(), 1, got, &n, &status));  // evicted
+    CHECK_FALSE(pcache::lookup(9, 0, 64, in.data(), in.size(), 1, got, &n, &status));  // the first key: evicted
     std::memcpy(in.data(), &last, 4);
-    REQUIRE(pcache::lookup(9, 0, 64, in.data(), in.size(), 1, got, &n, &status));
+    REQUIRE(pcache::lookup(9, 0, 64, in.data(), in.size(), 1, got, &n, &status));  // the newest stays
     CHECK(n == 4);
     CHECK(std::memcmp(got, out, 4) == 0);
     CHECK(status == 0);
@@ -150,5 +159,27 @@ TEST_CASE("precompile cache: concurrent callers agree", "[precompile_cache]") {
     CHECK(bad.load() == 0);
     CHECK(pcache::stats().hits > 0);
     pcache::set_min_gas(0);
+    pcache::clear();
+}
+
+TEST_CASE("precompile cache: concurrent stores of one key keep one entry", "[precompile_cache]") {
+    pcache::clear();
+    std::array<uint8_t, 8> in{};
+    const uint8_t out[4] = {1, 2, 3, 4};
+    const auto s0 = pcache::stats().stores;
+    std::vector<std::thread> ts;
+    for (unsigned t = 0; t < 8; ++t) {
+        ts.emplace_back([&] {
+            for (unsigned i = 0; i < 200; ++i) pcache::store(9, 0, 64, in.data(), in.size(), out, 4, 0);
+        });
+    }
+    for (auto& th : ts) th.join();
+    CHECK(pcache::stats().stores == s0 + 1);
+    uint8_t got[64];
+    size_t n = 0;
+    int status = -1;
+    CHECK(pcache::lookup(9, 0, 64, in.data(), in.size(), 1, got, &n, &status));
+    CHECK(n == 4);
+    CHECK(status == 0);
     pcache::clear();
 }
