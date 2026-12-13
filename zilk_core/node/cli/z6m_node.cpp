@@ -300,6 +300,10 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--hot-warm-prune-s", "0", nullptr, "the hot-contract warmer is removed (--hot-warm)", "c5290e39"},
     {"--hot-warm-prune-mode", "cold", nullptr, "the hot-contract warmer is removed (--hot-warm)", "c5290e39"},
     {"--hot-warm-persist", "", nullptr, "the hot-contract warmer is removed (--hot-warm)", "c5290e39"},
+    {"--prewake", "off", nullptr,
+     "waking the idle per-block threads at a newPayload request's first bytes lost +2.73 ms on the read leg (12-11) and is removed"},
+    {"--engine-pin-first-byte", "off", nullptr,
+     "pinning the HTTP worker to the engine's CPU at the request's first body byte ended its arm 12-11 with no verdict and is removed"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -906,17 +910,6 @@ void usage() {
         "                         shape takes the parse it would without it (default on). random: each\n"
         "                         newPayload request draws scan or parse (a hash of a counter); its\n"
         "                         VALID line has scan 0/1\n"
-        "  --prewake <off|on|random>\n"
-        "                         at the first bytes of an engine_newPayload request (before\n"
-        "                         its body is read), wake our idle per-block threads -- the\n"
-        "                         speculative/front/respec pools, the certain readers, the\n"
-        "                         early folds -- so their cores have left a deep C-state\n"
-        "                         before the work arrives; each spins <= 200 us and waits\n"
-        "                         again, and a busy thread is not touched. A thread pinned\n"
-        "                         to --engine-cpu touches that core too. Off: no thread,\n"
-        "                         no wake (default off). random: each newPayload request\n"
-        "                         draws wake or not (a hash of a counter); its VALID line\n"
-        "                         has prewake 0/1, prewake_woken and prewake_lead_us\n"
         "  --payload-sax <on|off>\n"
         "                         parse an engine_newPayload body in one pass,\n"
         "                         taking only what the branch reads, instead of\n"
@@ -1081,13 +1074,6 @@ void usage() {
         "                         one readahead (no copy; a value in one page, no call).\n"
         "                         Default on; random per block, VALID line code_ra 0/1,\n"
         "                         us.parts code_ra_n/code_ra_pages\n"
-        "  --engine-pin-first-byte <on|off|random>\n"
-        "                         with --engine-cpu: the HTTP worker pins itself to that CPU at\n"
-        "                         the request's first body byte (the pin hides under the body's\n"
-        "                         receive) and gets its mask back once the reply is written; the\n"
-        "                         pipeline then takes no pin of its own at execute()'s entry.\n"
-        "                         Default off; random per request, VALID line pin_fb 0/1,\n"
-        "                         cl_us.pin the pin's cost\n"
         "  --overcap-chains <on|off|random>\n"
         "                         a sender chain whose declared gas sums over the block's\n"
         "                         limit is left out of the speculative pass whole; admit it\n"
@@ -1293,7 +1279,6 @@ int main(int argc, char** argv) {
     unsigned prewarm_threads = node_defaults::kPrewarmThreads;
     unsigned warm_width = node_defaults::kWarmWidth;  // BlockPipeline::Config::warm_width stays 24
     bool warm_width_given = false;
-    Prewake::Mode prewake = Prewake::Mode::kOff;  // --prewake
     bool respec = node_defaults::kRespec;  // --respec: the node's default on (Config's is off)
     bool respec_given = false;  // the warnings below are for an explicit --respec only: it is on by default
     unsigned respec_threads = node_defaults::kRespecThreads;
@@ -1418,7 +1403,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     uint32_t scout_miss_budget = 0;
     bool scout_miss_budget_random = false;
     bool code_readahead = node_defaults::kCodeReadahead, code_readahead_random = false;
-    Knob engine_pin_first_byte = Knob::Off;  // --engine-pin-first-byte
     bool extent_prefault_random = false;  // --extent-prefault random; the open-time mode stays in dbo.extent_prefault
     bool overcap_chains = false, overcap_chains_random = false;
     bool chain_warm = node_defaults::kChainWarm, chain_warm_random = false, chain_warm_given = false;  // --chain-warm
@@ -1765,11 +1749,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             code_readahead = *k == Knob::On;
             code_readahead_random = *k == Knob::Random;
         }
-        else if (a == "--engine-pin-first-byte") {
-            const auto k = parse_knob(next("--engine-pin-first-byte"), /*allow_random=*/true);
-            if (!k) { std::fprintf(stderr, "--engine-pin-first-byte: on, off or random\n"); return 2; }
-            engine_pin_first_byte = *k;
-        }
         else if (a == "--chain-warm") {
             const auto k = parse_knob(next("--chain-warm"), /*allow_random=*/true);
             if (!k) { std::fprintf(stderr, "--chain-warm: on, off or random\n"); return 2; }
@@ -2101,13 +2080,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (v == "on") payload_sax = true;
             else if (v == "off") payload_sax = false;
             else { std::fprintf(stderr, "--payload-sax: on or off\n"); return 2; }
-        }
-        else if (a == "--prewake") {
-            const std::string v = next("--prewake");
-            if (v == "off") prewake = Prewake::Mode::kOff;
-            else if (v == "on") prewake = Prewake::Mode::kOn;
-            else if (v == "random") prewake = Prewake::Mode::kRandom;
-            else { std::fprintf(stderr, "--prewake: off, on or random\n"); return 2; }
         }
         else if (a == "--payload-scan") {
             const std::string v = next("--payload-scan");
@@ -2707,7 +2679,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.prewarm_threads = prewarm_threads;
     pc.prefetch_skip_warmed = prefetch_skip_warmed;
     pc.warm_width = warm_width;
-    pc.prewake = prewake;
     pc.respec = respec;
     pc.respec_threads = respec_threads;
     pc.respec_rounds = static_cast<uint8_t>(respec_rounds);
@@ -2918,8 +2889,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("parallel_folds", parallel_folds);
         pr("payload_sax", payload_sax);
         pr("payload_scan", payload_scan + 2 * payload_scan_random);
-        pr("prewake", u(prewake));
-        pr("engine_pin_first_byte", static_cast<unsigned>(engine_pin_first_byte));
         pr("pool_fill_keep", pc.pool_fill_keep);
         pr("pool_prewarm_threads", pc.pool_prewarm_threads);
         pr("pool_warm_dump", pc.pool_warm_dump);
@@ -3244,23 +3213,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     sc.port = port;
     sc.workers = workers;
     sc.jwt_secret = *secret;
-    // --engine-pin-first-byte: the server pins each request's worker to the engine's CPU under the body's
-    // receive; nothing to do without --engine-cpu.
-    sc.pin_first_byte = engine_pin_first_byte;
-    sc.pin_engine_cpu = engine_cpu;
-    if (engine_pin_first_byte != Knob::Off) {
-        if (engine_cpu < 0) {
-            std::fprintf(stderr, "--engine-pin-first-byte needs --engine-cpu: nothing to pin to\n");
-        } else {
-            std::printf("engine pin at the first byte (%s, cpu %d)\n",
-                        engine_pin_first_byte == Knob::Random ? "random" : "on", engine_cpu);
-        }
-    }
-    // --prewake: the server wakes the pipeline's threads at a newPayload request's first bytes.
-    if (auto* pw = pipe->prewake()) {
-        sc.on_new_payload_start = [pw] { pw->request_start(); };
-        std::printf("prewake on (engine cpu %d)\n", pipe->config().engine_cpu);
-    }
     HttpServer server{sc, [&engine](std::string_view body) { return engine.handle(body); }};
     if (auto r = server.start(); !r) {
         std::fprintf(stderr, "cannot bind %s:%u\n", addr.c_str(), port);
@@ -3644,7 +3596,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                 std::printf("\n");
             }
             std::printf("head %llu  valid=%llu invalid=%llu syncing=%llu accepted=%llu reorg=%llu "
-                        "auth_fail=%llu pin_late=%llu  reads: %llu by position, %llu stale, %llu by hash\n",
+                        "auth_fail=%llu  reads: %llu by position, %llu stale, %llu by hash\n",
                         static_cast<unsigned long long>(h.number),
                         static_cast<unsigned long long>(v),
                         static_cast<unsigned long long>(engine.payloads_invalid()),
@@ -3652,7 +3604,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                         static_cast<unsigned long long>(engine.payloads_accepted()),
                         static_cast<unsigned long long>(engine.shallow_reorgs()),
                         static_cast<unsigned long long>(server.auth_failures()),
-                        static_cast<unsigned long long>(server.pin_late()),
                         static_cast<unsigned long long>(nr.path_hits),
                         static_cast<unsigned long long>(nr.path_bad),
                         static_cast<unsigned long long>(nr.hash_fallbacks));

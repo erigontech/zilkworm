@@ -44,7 +44,6 @@
 #include <zilk_core/node/thread_pool.hpp>
 #include <zilk_core/node/txpool.hpp>
 #include <zilk_core/node/read_meter.hpp>  // the device inflight meter
-#include <zilk_core/node/prewake.hpp>     // --prewake
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/pipeline_util.hpp>  // CgroupSample (--log-detail §1.7.4)
 #include <zilk_core/node/fault_attrib.hpp>   // the fa meter (plan 4 item 7)
@@ -443,11 +442,6 @@ class BlockPipeline {
         //! balance is its validation threshold, not a read. Off: the exact sender
         //! balance and the strict EIP-7702 check, as before.
         bool reuse_per_field{false};
-        //! --prewake: wake the idle per-block threads (the speculative/front/respec
-        //! pools, the certain readers, the early folds) at a newPayload request's first
-        //! bytes, so their cores have left the deep C-states of an idle wait before the
-        //! work arrives, and touch engine_cpu from a pinned thread. Off: nothing.
-        Prewake::Mode prewake{Prewake::Mode::kOff};
         //! Pin the thread that executes blocks to this CPU (-1 = no pinning)
         //! while it executes one: the serial pass gets a core of its own while
         //! the speculative workers run beside it. The threads it starts leave
@@ -782,10 +776,6 @@ class BlockPipeline {
     //! The config this pipeline was made with (read-only: EngineApi reads
     //! log_detail to shape the VALID line).
     const Config& config() const noexcept { return cfg_; }
-
-    //! --prewake's waker (null when off): the HTTP server calls request_start() at
-    //! the first bytes of an engine_newPayload request.
-    Prewake* prewake() noexcept { return prewake_.get(); }
 
     //! Hashes of transactions in the next block that the pool has already
     //! pre-executed on the current head; execute() leaves them out of its own
@@ -1295,8 +1285,6 @@ class BlockPipeline {
     uint64_t certain_skip_block_{0};
     bool certain_skip_set_{false};
     std::atomic<uint64_t> executing_block_{0};
-    //! --prewake's waker, before the pools: they attach to it (null when off).
-    std::unique_ptr<Prewake> prewake_;
     //! Workers for the per-block parallel passes (senders, speculation,
     //! prefetch), kept across blocks.
     std::unique_ptr<ThreadPool> pool_threads_;

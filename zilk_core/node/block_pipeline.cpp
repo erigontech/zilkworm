@@ -673,37 +673,34 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         if (batch_.active()) db_.set_overlay(&batch_);
         overlay_quiet_.store(!batch_.active(), std::memory_order_release);  // a restart begins with a catch-up
     }
-    // The speculative workers. The waker is made first; its touch thread skips while executing_.
-    if (cfg_.prewake != Prewake::Mode::kOff) {
-        prewake_ = std::make_unique<Prewake>(cfg_.prewake, cfg_.engine_cpu, &executing_);
-    }
+    // The speculative workers.
     const unsigned n = std::max({cfg_.prewarm_threads, cfg_.prefetch_threads, 2u});
-    pool_threads_ = std::make_unique<ThreadPool>(n, prewake_.get());
+    pool_threads_ = std::make_unique<ThreadPool>(n);
     if (cfg_.front_overlap) {
         // The front pass's own workers (front_begin): decode, raw-byte hash and
         // senders of one payload while the engine thread goes on. Its size
         // follows the pool's, whose sender pass it takes over -- the same work
         // wants the same width.
-        front_pool_ = std::make_unique<ThreadPool>(n, prewake_.get());
+        front_pool_ = std::make_unique<ThreadPool>(n);
     }
     if (cfg_.read_memo || cfg_.read_memo_random) read_memo_ = std::make_unique<BlockReadMemo>();
     if (const unsigned readers = certain_readers(cfg_); readers != 0) {
         // The readers of a block's certain keys (--p4-certain) and of its scout misses (--spec-scout): their own
         // threads, so the reads run beside execution and never on the engine thread. Four for the certain keys:
         // the speculative workers' reads are the other half of the drive's queue depth (see Config::warm_width).
-        certain_ = std::make_unique<CertainPrefetch>(db_, flat_cache_, readers, prewake_.get());
+        certain_ = std::make_unique<CertainPrefetch>(db_, flat_cache_, readers);
     }
     if (respec_enabled(cfg_)) {
         // The re-speculation's own threads (respec.hpp): the speculative pool runs one batch at a time and its threads are
         // warming trie paths when the serial pass starts.
         const unsigned t = cfg_.respec_threads;
-        respec_pool_ = std::make_unique<ThreadPool>(t, prewake_.get());
+        respec_pool_ = std::make_unique<ThreadPool>(t);
     }
     if ((cfg_.nocap_ahead || cfg_.nocap_ahead_random) && cfg_.nocap_ahead_threads > 0) {
         nocap_ahead_ = std::make_unique<NocapAhead>(cfg_.nocap_ahead_threads, cfg_.engine_cpu);
     }
     // Made here: threads made by the engine thread inherit its one-CPU pin.
-    if (cfg_.early_storage_fold && cfg_.early_fold_threads > 0) early_pool_ = std::make_unique<EarlyFoldPool>(cfg_.early_fold_threads, prewake_.get());
+    if (cfg_.early_storage_fold && cfg_.early_fold_threads > 0) early_pool_ = std::make_unique<EarlyFoldPool>(cfg_.early_fold_threads);
     if (cfg_.absent_filter != AbsenceFilter::Mode::kOff) {
         absent_ = std::make_shared<AbsenceFilter>(cfg_.absent_filter);
         db_.set_absent_filter(absent_);  // reads probe, commit_block/unwind_to insert
@@ -1530,10 +1527,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     // mask back after it. The pin used to stay for the thread's life, on the
     // assumption that it does engine work only; the catch-up thread also applies
     // diffs, and the reader threads that starts inherited the single CPU.
-    // --engine-pin-first-byte: the HTTP server pinned this thread at the request's
-    // first body byte and gives the mask back after the reply, so neither the pin nor
-    // its unpin is serialized before the reply here.
-    const bool server_pin = cl_stamps.pin_on != 0;
     struct EnginePin {
         Outcome& o;
         const std::chrono::steady_clock::time_point& from;
@@ -1548,14 +1541,14 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         }
     } engine_pin{out, t_exit1};
     const auto t_pin0 = std::chrono::steady_clock::now();
-    if (!server_pin && cfg_.engine_cpu >= 0 &&
+    if (cfg_.engine_cpu >= 0 &&
         sched_getaffinity(0, sizeof(engine_pin.before), &engine_pin.before) == 0) {
         cpu_set_t set;
         CPU_ZERO(&set);
         CPU_SET(static_cast<size_t>(cfg_.engine_cpu), &set);
         engine_pin.active = sched_setaffinity(0, sizeof(set), &set) == 0;
     }
-    out.us.ent_pin_us = server_pin ? 0 : static_cast<uint32_t>(
+    out.us.ent_pin_us = static_cast<uint32_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t_pin0).count());
 #endif
     engine_tid_.store(this_tid(), std::memory_order_relaxed);

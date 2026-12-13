@@ -47,11 +47,9 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
     X(kExtentPrefaultSalt, 0x7e2a91c4b3d6508full) \
     X(kReadMemoSalt, 0x3a8f05c5d1b7e94dull) \
     X(kLoopCodeRefSalt, 0x58cb4e2d7f109a61ull) \
-    X(kPrewakeSalt, 0x27d4eb2f165667c5ull) \
     X(kExecStartCapSalt, 0x6a09e667f3bcc909ull) \
     X(kCapAdaptSalt, 0xbb92f421d766b8f7ull) \
     X(kCapAdaptAbSalt, 0x3189275bf169f598ull) \
-    X(kPinFirstByteSalt, 0x68e31da43b9d5f1ull) \
     X(kPassAheadSalt, 0x1d8e4e27c47d124full) \
     X(kWalkerNeverSalt, 0x5be0cd19137e2179ull) \
     X(kPoolSendersSalt, 0x6b1f9d2c47e8a305ull) \
@@ -179,15 +177,6 @@ inline bool serial_race_arm(uint64_t block_number) noexcept {
 //! --payload-scan random: the arm (1 = scanned) of the request with this counter value.
 inline bool payload_scan_arm(uint64_t request_counter) noexcept {
     return (splitmix64(request_counter ^ kPayloadScanSalt) & 1) != 0;
-}
-//! --engine-pin-first-byte random: the arm (1 = the worker pins at the request's first body byte) of
-//! the request with this counter value.
-inline bool pin_first_byte_arm(uint64_t request_counter) noexcept {
-    return (splitmix64(request_counter ^ kPinFirstByteSalt) & 1) != 0;
-}
-//! --prewake random: the arm (1 = woken) of the newPayload request with this counter value.
-inline bool prewake_arm(uint64_t request_counter) noexcept {
-    return (splitmix64(request_counter ^ kPrewakeSalt) & 1) != 0;
 }
 //! --note-after-reply random: the block's arm (1 = the note runs after the reply).
 inline bool note_after_reply_arm(uint64_t block_number) noexcept {
