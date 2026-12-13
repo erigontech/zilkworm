@@ -3774,6 +3774,160 @@ TEST_CASE("BlockPipeline with --respec-plan-begin-early on applies the state the
     CHECK(b1.us.respec.map_us >= b1.us.respec.begin_us);  // the plan's whole wall either way
 }
 
+// --sweep-in-wait: the barrier's wait prepares the captures that published, and the plan's sweep applies them; the
+// block, its plan (predicted and queued) and its state are the flag-off run's. Without the race every capture is
+// published when the barrier releases, so the plan is the same whatever the wait prepared (with the race the
+// sweep's set follows the publications, and any wait-side work moves them -- --respec-plan-begin-early's caveat).
+TEST_CASE("BlockPipeline with --sweep-in-wait on plans and applies what the flag-off run does", "[node][respec][pipeline]") {
+    auto tune = [](bool on) {
+        return [on](BlockPipeline::Config& pc) {
+            pc.sweep_in_wait = on;
+            pc.sweep_meter = on;  // --sweep-meter: the wait's own count, to see the preparing ran
+        };
+    };
+    // A speculative worker that is slow to begin each transaction (100 us): the barrier holds while captures publish,
+    // so the wait's preparing runs on the block's captures whatever the machine's speed.
+    const auto slow = [](uint32_t) { std::this_thread::sleep_for(std::chrono::microseconds(100)); };
+    TxRig off{"sww_off", kAmple, /*with_pool=*/false, /*node_cache=*/true, /*serial_meter=*/false, 0, /*respec=*/true, 2, 0,
+              BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, /*log_detail=*/true,
+              tune(false)};
+    TxRig on{"sww_on", kAmple, /*with_pool=*/false, /*node_cache=*/true, /*serial_meter=*/false, 0, /*respec=*/true, 2, 0,
+             BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, /*log_detail=*/true,
+             tune(true)};
+    off.spec_run_probe = slow;
+    on.spec_run_probe = slow;
+
+    std::vector<Signer> signers;
+    for (uint64_t i = 1; i <= 5; ++i) signers.emplace_back(i);
+    std::vector<evmc::address> recipients;
+    for (uint64_t i = 0; i < 12; ++i) recipients.push_back(addr(500 + i));
+    std::vector<uint64_t> nonces(signers.size(), 0);
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < signers.size(); ++i) fund.push_back({i, 1000 + i, signers[i].address, 1'000'000'000});
+
+    uint64_t number = 1;
+    auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs) {
+        const auto parent = off.header(number);
+        REQUIRE(parent == on.header(number));
+        const auto probe = off.pipe->execute(make_tx_block(parent, w, txs, evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        auto a = off.pipe->execute(make_tx_block(parent, w, txs, probe.state_root));
+        auto b = on.pipe->execute(make_tx_block(parent, w, txs, probe.state_root));
+        ++number;
+        INFO("block " << number << ": off respec " << a.us.respec.mode << " on " << b.us.respec.mode << ", predicted "
+                     << a.us.respec.predicted << " vs " << b.us.respec.predicted << ", queued " << a.us.respec.queued
+                     << " vs " << b.us.respec.queued << ", prepared in the wait " << b.us.respec.sw_wait_txs);
+        REQUIRE(a.status == BlockPipeline::Outcome::Status::kValid);
+        REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
+        CHECK(a.state_root == b.state_root);
+        CHECK(a.us.respec.mode == b.us.respec.mode);
+        CHECK(a.us.respec.predicted == b.us.respec.predicted);  // the plan is the flag-off one
+        CHECK(a.us.respec.queued == b.us.respec.queued);
+        CHECK(off.witness(number) == on.witness(number));
+        CHECK_FALSE(off.witness(number).empty());
+        CHECK_FALSE(a.sweep_in_wait_arm.has_value());  // the flag-off line has no arm
+        if (!txs.empty()) {  // a launch with nothing to speculate returns before the arm
+            REQUIRE(b.sweep_in_wait_arm.has_value());
+            CHECK(*b.sweep_in_wait_arm == true);
+            // The workers are held 100 us a transaction, so the wait prepares before the barrier releases.
+            CHECK(b.us.respec.sw_wait_txs > 0);
+            CHECK(b.us.respec.sw_wait_txs <= txs.size());
+        }
+        return b;
+    };
+    std::mt19937_64 rng{17};
+    auto chained = [&](size_t n) {
+        std::vector<silkworm::Transaction> txs;
+        for (size_t i = 0; i < n; ++i) {
+            const size_t s = rng() % signers.size();
+            const evmc::address to = rng() % 4 != 0
+                                         ? signers[(s + 1 + rng() % (signers.size() - 1)) % signers.size()].address
+                                         : recipients[rng() % recipients.size()];
+            txs.push_back(transfer(signers[s], nonces[s]++, to, 1 + rng() % 1000));
+        }
+        return txs;
+    };
+
+    run(fund, {});
+    for (int blk = 0; blk < 6; ++blk) run({}, chained(30 + rng() % 12));
+}
+
+// --sweep-in-wait with node A's live flags (--spec-race + --respec-late-sweep): the plan's steps apply the captures
+// the barrier's wait prepared through predict_add, under the map's lock, beside the workers and the late sweep. The
+// race lets the plan's set follow the publications, so predicted/queued may differ; the state is the flag-off run's,
+// and the wait's preparing ran.
+TEST_CASE("BlockPipeline with --sweep-in-wait on, the race and the late sweep applies the state the flag-off run leaves",
+          "[node][respec][pipeline]") {
+    auto tune = [](bool on) {
+        return [on](BlockPipeline::Config& pc) {
+            pc.spec_race = true;          // the plan starts with captures still to come (node A)
+            pc.respec_late_sweep = true;  // and fills a map the rounds' threads read: predict_add, under the lock
+            pc.sweep_in_wait = on;
+            pc.sweep_meter = on;
+        };
+    };
+    const auto slow = [](uint32_t) { std::this_thread::sleep_for(std::chrono::microseconds(100)); };
+    TxRig off{"swl_off", kAmple, /*with_pool=*/false, /*node_cache=*/true, /*serial_meter=*/false, 0, /*respec=*/true, 2, 0,
+              BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, /*log_detail=*/true,
+              tune(false)};
+    TxRig on{"swl_on", kAmple, /*with_pool=*/false, /*node_cache=*/true, /*serial_meter=*/false, 0, /*respec=*/true, 2, 0,
+             BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, /*log_detail=*/true,
+             tune(true)};
+    off.spec_run_probe = slow;
+    on.spec_run_probe = slow;
+
+    std::vector<Signer> signers;
+    for (uint64_t i = 1; i <= 5; ++i) signers.emplace_back(i);
+    std::vector<evmc::address> recipients;
+    for (uint64_t i = 0; i < 12; ++i) recipients.push_back(addr(500 + i));
+    std::vector<uint64_t> nonces(signers.size(), 0);
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < signers.size(); ++i) fund.push_back({i, 1000 + i, signers[i].address, 1'000'000'000});
+
+    uint64_t number = 1, prepared = 0;
+    auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs) {
+        const auto parent = off.header(number);
+        REQUIRE(parent == on.header(number));
+        const auto probe = off.pipe->execute(make_tx_block(parent, w, txs, evmc::bytes32{}));
+        REQUIRE(probe.validation_error == "state root mismatch");
+        auto a = off.pipe->execute(make_tx_block(parent, w, txs, probe.state_root));
+        auto b = on.pipe->execute(make_tx_block(parent, w, txs, probe.state_root));
+        ++number;
+        INFO("block " << number << ": off respec " << a.us.respec.mode << " on " << b.us.respec.mode << ", predicted "
+                     << a.us.respec.predicted << " vs " << b.us.respec.predicted << ", prepared in the wait " << b.us.respec.sw_wait_txs);
+        REQUIRE(a.status == BlockPipeline::Outcome::Status::kValid);
+        REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
+        CHECK(a.state_root == b.state_root);
+        CHECK(off.witness(number) == on.witness(number));
+        CHECK_FALSE(off.witness(number).empty());
+        CHECK_FALSE(a.sweep_in_wait_arm.has_value());
+        if (!txs.empty()) {  // a launch with nothing to speculate returns before the plan
+            CHECK(a.us.respec.mode == 1);  // the race launches every plan
+            CHECK(b.us.respec.mode == 1);
+            REQUIRE(b.sweep_in_wait_arm.has_value());
+            CHECK(*b.sweep_in_wait_arm == true);
+            prepared += b.us.respec.sw_wait_txs;
+        }
+        return b;
+    };
+    std::mt19937_64 rng{19};
+    auto chained = [&](size_t n) {
+        std::vector<silkworm::Transaction> txs;
+        for (size_t i = 0; i < n; ++i) {
+            const size_t s = rng() % signers.size();
+            const evmc::address to = rng() % 4 != 0
+                                         ? signers[(s + 1 + rng() % (signers.size() - 1)) % signers.size()].address
+                                         : recipients[rng() % recipients.size()];
+            txs.push_back(transfer(signers[s], nonces[s]++, to, 1 + rng() % 1000));
+        }
+        return txs;
+    };
+
+    run(fund, {});
+    for (int blk = 0; blk < 6; ++blk) run({}, chained(30 + rng() % 12));
+    CHECK(prepared > 0);  // the wait prepared under the live flags (the barrier's own length decides how many)
+}
+
 TEST_CASE("BlockPipeline with the re-speculation: threads that are slow, or never run, change nothing", "[node][respec][pipeline]") {
     // The second captures are an offer: a thread that has not begun a transaction when the serial pass reaches it loses it (the
     // pass executes it, and tells whoever waits for it what it did), one that is still at it after a millisecond is left behind.
@@ -5811,8 +5965,50 @@ TEST_CASE("The VALID line of engine_newPayload carries the re-speculation's figu
     // A queued transaction is run by a thread or taken from the queue by the serial pass, not both.
     CHECK(p["respec_stolen"].get<uint64_t>() + p["respec_run"].get<uint64_t>() <= p["respec_queued"].get<uint64_t>());
     CHECK(p["respec_map_us"].get<uint64_t>() > 0);
+    CHECK_FALSE(p.contains("respec_sw"));  // --sweep-meter off (the default): the split is not on the line
     CHECK(p["ser_reexec_n"] == j["reuse"]["conflict"]);  // a second capture that held is no re-execution
     CHECK(p["ser_nocap_n"].get<uint64_t>() + j["reuse"]["ready"].get<uint64_t>() == txs.size());
+}
+
+TEST_CASE("--sweep-meter: the plan sweep's split is on the VALID line and inside the plan's wall",
+          "[node][respec][pipeline][engine][meter]") {
+    TxPair pair{kAmple, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/true, /*reuse_mode=*/2,
+                 /*respec_delay_us=*/0, BlockPipeline::Config{}.parallel_account_fold, /*respec_rounds=*/2,
+                 /*witness_defer=*/0, /*log_detail=*/true,
+                 [](BlockPipeline::Config& c) { c.sweep_meter = true; }};
+    std::mt19937_64 rng{17};
+    std::vector<silkworm::Withdrawal> fund;
+    for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
+    pair.run(fund, {});
+    pair.run({}, pair.chained_txs(rng, 9));  // warms the pipelines
+    const auto txs = pair.chained_txs(rng, 10);
+    const auto parent = pair.plain.header(pair.number);
+    const auto probe = pair.plain.pipe->execute(make_tx_block(parent, {}, txs, evmc::bytes32{}));
+    REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
+    const silkworm::Block block = make_tx_block(parent, {}, txs, probe.state_root);
+    EngineApi api{*pair.cached.pipe, *pair.cached.db, pair.cached.chain};
+    std::string reply, log;
+    {
+        CoutCapture capture;
+        reply = api.handle(new_payload_request(block).dump());
+        log = capture.text();
+    }
+    INFO("reply " << reply << "\nlog " << log);
+    REQUIRE(nlohmann::json::parse(reply)["result"]["status"] == "VALID");
+    std::string line;
+    std::istringstream lines{log};
+    for (std::string l; std::getline(lines, l);) {
+        if (l.find("\"newPayload\":\"VALID\"") != std::string::npos) line = l;
+    }
+    REQUIRE_FALSE(line.empty());
+    const auto j = nlohmann::ordered_json::parse(line.substr(line.find('{')));
+    const auto& p = j["us"]["parts"];
+    CHECK(p["respec_sw"] == 1);
+    const uint64_t split = p["respec_sw_pred_us"].get<uint64_t>() + p["respec_sw_add_us"].get<uint64_t>() +
+                           p["respec_sw_deps_us"].get<uint64_t>() + p["respec_sw_jobs_us"].get<uint64_t>();
+    // The four are spans of the sweep's wall, each floored to us and the wall once: at most +4.
+    CHECK(split <= p["respec_map_us"].get<uint64_t>() + 4);
+    CHECK(p["respec_sw_pred_us"].get<uint64_t>() + p["respec_sw_add_us"].get<uint64_t>() > 0);  // the block's ten txs
 }
 
 // ---- the account fold on workers and the witness's first half beside the fold -----------------------------------------

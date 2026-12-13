@@ -38,6 +38,7 @@
 #include <zilk_core/core/protocol/validation.hpp>  // pre_validate_transaction
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/core/types/transaction.hpp>
+#include <zilk_core/node/nocap_ahead.hpp>
 #include <zilk_core/node/arm_draw.hpp>
 #include <zilk_core/node/block_pipeline.hpp>  // BlockPipeline (Config, TestHooks, Outcome), AncestorSet
 #include <zilk_core/node/certain_prefetch.hpp>  // CertainPrefetch (--spec-scout's readers)
@@ -133,6 +134,11 @@ inline bool late_sweep_for(const BlockPipeline::Config& c, uint64_t number) noex
 //! The block's plan-begin-early arm: the flag, or under --respec-plan-begin-early random a draw by the number.
 inline bool plan_begin_early_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
     return c.respec_plan_begin_early_random ? plan_begin_early_arm(number) : c.respec_plan_begin_early;
+}
+
+//! The block's sweep-in-wait arm: the flag, or under --sweep-in-wait random a draw by the number.
+inline bool sweep_in_wait_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
+    return c.sweep_in_wait_random ? sweep_in_wait_arm(number) : c.sweep_in_wait;
 }
 
 //! The block's serial-race arm: the flag, or under --spec-race-serial random a draw by the number.
@@ -291,6 +297,7 @@ struct SpecPass {
         stop_ahead();  // its own thread: joined on every way out
         stop_stream();  // no-op after a join_launcher
         if (settled_) return;
+        stop_nocap();
         if (respec_launcher->joinable()) {
             respec_cancel.store(true);
             respec_launcher->join();
@@ -317,6 +324,7 @@ struct SpecPass {
     //! Stops and joins the re-speculation's threads, as execute() did wherever the block moved on without
     //! them (and as the dtor does on every way out).
     void stop_respec() {
+        stop_nocap();
         stop_ahead();  // the walker reads the run's maps
         if (reuse_table) reuse_table->on_race = nullptr;
         respec_cancel.store(true);
@@ -358,6 +366,19 @@ struct SpecPass {
     //! about to start, with every first capture in. Returns the run, or null when there is none (the mode it
     //! stood the plan down with is on the line).
     silkworm::RespecRun* respec_plan();
+
+    //! --nocap-ahead: arms the block's walks (nocap_ahead.hpp) when its arm is on. Before the serial pass.
+    void arm_nocap();
+    //! Stops them and takes the block's figures. Engine thread; stop_respec() calls it at the serial pass's end.
+    void stop_nocap() noexcept {
+        if (!nocap_armed_) return;
+        nocap_armed_ = false;
+        if (reuse_table) reuse_table->on_nocap = nullptr;
+        nocap_stats = nocap->disarm();
+    }
+    NocapAhead* nocap{nullptr};  //!< the pipeline's (null: flag off)
+    NocapAhead::Stats nocap_stats;
+    bool nocap_armed_{false};
 
     //! --pass-ahead: the walker over the txs after a raced one (respec.hpp walk_ahead), one at a time.
     void launch_ahead(silkworm::RespecRun& run, size_t from) noexcept;

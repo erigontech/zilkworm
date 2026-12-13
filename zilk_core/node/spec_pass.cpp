@@ -1060,25 +1060,35 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre, unsigned i
     // the cap releases, whose sweep now starts up to the set-up's wall earlier -- more captures
     // still unpublished, left to the late sweep. A plan that then cannot run (a worker that
     // never stopped claiming) is undone before the serial pass starts.
-    if (cfg.respec_plan_begin_early || cfg.respec_plan_begin_early_random) {
-        const bool early = plan_begin_early_for(cfg, block.header.number) && spawned > 0 &&
-                           reuse_table.has_value() && respec_pool != nullptr && respec_enabled(cfg);
-        out.plan_begin_early_arm = early;
-        if (early) {
-            const bool map3_async =
-                cfg.respec_rounds >= 3 && respec_pool->size() > 0 && map3_async_for(cfg, block.header.number);
-            const bool fed_defer =
-                cfg.respec_rounds >= 3 && respec_pool->size() > 0 && fed_defer_for(cfg, block.header.number);
-            respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
-                           late_sweep_for(cfg, block.header.number) && spec_race, map3_async, fed_defer);
-            respec->set_job_gas_by_used(job_gas_used_for(cfg, block.header.number));
-            reuse_table->round_two_limit = cfg.respec_wait_limit_us;
-            reuse_table->round_two_budget = cfg.respec_wait_budget_us;
-            reuse_table->claim_grace_us = cfg.respec_claim_grace_us;
-            respec->plan_begin();
-        }
+    // --sweep-in-wait: the set-up and the published captures' preparing (RespecRun::sweep_wait)
+    // run in the same wait; the sweep's steps at the release apply what was prepared, in the same
+    // order and with the same predictions, so the plan is the flag-off one.
+    const bool pbe = plan_begin_early_for(cfg, block.header.number);  // each arm its own draw (valid-line.md: own salt)
+    const bool sw = sweep_in_wait_for(cfg, block.header.number);
+    const bool early =
+        respec_enabled(cfg) && spawned > 0 && reuse_table.has_value() && respec_pool != nullptr && (pbe || sw);
+    const bool sw_wait = early && sw;
+    if (cfg.respec_plan_begin_early || cfg.respec_plan_begin_early_random) out.plan_begin_early_arm = early && pbe;
+    if (cfg.sweep_in_wait || cfg.sweep_in_wait_random) out.sweep_in_wait_arm = sw_wait;
+    if (early) {
+        const bool map3_async =
+            cfg.respec_rounds >= 3 && respec_pool->size() > 0 && map3_async_for(cfg, block.header.number);
+        const bool fed_defer =
+            cfg.respec_rounds >= 3 && respec_pool->size() > 0 && fed_defer_for(cfg, block.header.number);
+        respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
+                       late_sweep_for(cfg, block.header.number) && spec_race, map3_async, fed_defer);
+        respec->set_job_gas_by_used(job_gas_used_for(cfg, block.header.number));
+        respec->set_sweep_meter(cfg.sweep_meter);
+        respec->set_sweep_in_wait(sw_wait);
+        reuse_table->round_two_limit = cfg.respec_wait_limit_us;
+        reuse_table->round_two_budget = cfg.respec_wait_budget_us;
+        reuse_table->claim_grace_us = cfg.respec_claim_grace_us;
+        respec->plan_begin();
     }
-    while (barrier_holds()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    while (barrier_holds()) {
+        if (sw_wait && respec->sweep_wait()) continue;  // a capture prepared: look for the next at once
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
     {
         const size_t done_now = spec_tx_done.load(std::memory_order_relaxed);
         out.spec_left = exec_done.load() < spawned && done_now < spec_total ? spec_total - done_now : 0;
@@ -1100,6 +1110,26 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre, unsigned i
 // captures that had not published yet are left aside -- and the sweep is completed beside the pass on a thread of
 // the rounds' own pool (sweep_late, respec.hpp), which revisits them as they publish: the transactions whose first
 // capture publishes late are still predicted and queued.
+void SpecPass::arm_nocap() {
+    if (nocap == nullptr || !reuse_table) return;
+    const bool on = cfg.nocap_ahead || (cfg.nocap_ahead_random && nocap_ahead_arm(block.header.number));
+    out.nocap_ahead_arm = on;
+    if (!on) return;
+    const bool learn = cfg.nocap_ahead_adapt || cfg.nocap_ahead_adapt_random;
+    const bool adapt = cfg.nocap_ahead_adapt || (cfg.nocap_ahead_adapt_random && nocap_adapt_arm(block.header.number));
+    if (learn) out.nocap_adapt_arm = adapt;
+    nocap->arm({&db, &block, cfg.chain, flat_reader, read_memo, anc_set, overlay != nullptr, cfg.nocap_ahead_min_gas,
+                &*reuse_table, cfg.nocap_ahead_wide_at, adapt, learn});
+    const uint32_t hold_us = cfg.test_hooks != nullptr ? cfg.test_hooks->nocap_ahead_hold_us : 0;
+    reuse_table->on_nocap = [n = nocap, hold_us](size_t i, bool begin) {
+        if (!begin) return n->done(i);
+        n->start(i);
+        if (hold_us != 0) std::this_thread::sleep_for(std::chrono::microseconds{hold_us});
+    };
+    nocap_armed_ = true;
+    nocap->start_pending();
+}
+
 silkworm::RespecRun* SpecPass::respec_plan() {
     if (reuse_table && respec_enabled(cfg)) {
         // The race plans on what has published, so it does not wait for
@@ -1133,6 +1163,7 @@ silkworm::RespecRun* SpecPass::respec_plan() {
                 respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
                               late_sweep_for(cfg, block.header.number) && spec_race, map3_async, fed_defer);
                 respec->set_job_gas_by_used(job_gas_used_for(cfg, block.header.number));
+                respec->set_sweep_meter(cfg.sweep_meter);
                 reuse_table->round_two_limit = cfg.respec_wait_limit_us;
                 reuse_table->round_two_budget = cfg.respec_wait_budget_us;
                 reuse_table->claim_grace_us = cfg.respec_claim_grace_us;

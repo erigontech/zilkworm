@@ -62,8 +62,9 @@ extern char** environ;
 #ifdef ZILK_SECP256K1_LIBSECP
 #include <zilk_core/core/crypto/ecdsa_backends.hpp>
 #endif
-#ifdef ZILK_MODEXP_GMP
-#include <zilk_core/core/crypto/modexp_gmp.hpp>
+#ifdef ZILK_MODEXP_X86
+#include <evmone_precompiles/modexp_x86.hpp>
+#include <zilk_core/core/crypto/modexp_native.hpp>
 #endif
 #ifdef ZILK_BLAKE2F_FAST
 #include <zilk_core/core/crypto/blake2f_simd.hpp>
@@ -597,6 +598,9 @@ void usage() {
         "                         the paths the shared warming already walked into the\n"
         "                         node cache (only when it walked every path it was\n"
         "                         given). on (the default); pf_skip on the VALID line\n"
+        "  --modexp-kernel <auto|portable|adx|ifma>\n"
+        "                         MODEXP's x86 kernel cap (default auto: the best the CPU\n"
+        "                         has; portable = evmone's intx code); for A/B runs\n"
         "  --witness-defer <on|off>\n"
         "                         reply VALID once the root and receipts are checked and\n"
         "                         build the witness after it, on the commit thread; it is\n"
@@ -751,6 +755,12 @@ void usage() {
         "                         reexec_tx row adds w (the plan's reason it got no job), ld (the plan's\n"
         "                         decision to the loop's arrival, us) and ru (the run's wall, us). Needs\n"
         "                         --log-detail on\n"
+        "  --sweep-meter <on|off>\n"
+        "                         meter only (default off): the plan's sweep split into its read\n"
+        "                         checks, the version map's inserts, the queued transactions'\n"
+        "                         dependency scan and queueing it -- us.parts respec_sw_* inside\n"
+        "                         respec_map_us. Costs the sweep ~4 clock reads per transaction\n"
+        "                         (~0.03 ms a block); needs --log-detail on for the parts\n"
         "  --respec-plan-begin-early <on|off|random>\n"
         "                         the re-speculation plan's set-up (the table's round-two slots,\n"
         "                         the maps' room, the callbacks) runs while the spec barrier keeps\n"
@@ -758,6 +768,13 @@ void usage() {
         "                         that then cannot run is undone. Needs --respec. Default off; random:\n"
         "                         each block draws on/off (a hash of its number), VALID line\n"
         "                         respec_plan_early 0/1, us.parts respec_begin_us\n"
+        "  --sweep-in-wait <on|off|random>\n"
+        "                         the plan's set-up and, in the same barrier wait, the writes of every\n"
+        "                         first capture that has published are prepared for the version map;\n"
+        "                         the sweep at the release applies them in transaction order and\n"
+        "                         predicts as it always does, so the plan is the flag-off one.\n"
+        "                         Needs --respec. Default off; random: per block, VALID line\n"
+        "                         sweep_in_wait 0/1, us.parts respec_sw_wait_txs/sw_wait_us (--sweep-meter)\n"
         "  --respec-job-gas <limit|used|random>\n"
         "                         what must be under 3 M gas for a transaction to be run again:\n"
         "                         the gas it declares (default limit) or the gas its first\n"
@@ -1074,6 +1091,43 @@ void usage() {
         "                         fills read from the database. Default on; random per\n"
         "                         block, VALID line chain_warm 0/1, us.parts chain_warm_txs/\n"
         "                         chain_warm_reads/chain_warm_us\n"
+        "  --nocap-ahead <on|off|random>\n"
+        "                         a transaction with no capture is walked ahead of the serial\n"
+        "                         pass: each call frame a job on its own thread, on the\n"
+        "                         pre-block state, a nested state-changing call answered\n"
+        "                         success and queued. Started at the pass's start for the 4\n"
+        "                         heaviest still unpublished, else when the pass reaches\n"
+        "                         one. Cache fills only. Default off; random per block,\n"
+        "                         VALID line nocap_ahead 0/1, us.parts nocap_ahead_txs/early/\n"
+        "                         wide/cut/skip/lat_us/jobs/drop/reads/us/cpu_us/stop_us\n"
+        "  --nocap-ahead-threads <n>\n"
+        "                         its threads (default 16; nice 19, off --engine-cpu)\n"
+        "  --nocap-ahead-adapt <on|off|random>\n"
+        "                         which transactions are walked is learned in the run, per\n"
+        "                         recipient + selector: one that stalled the serial pass for\n"
+        "                         16 read latencies (the walkers' database reads, measured)\n"
+        "                         is walked, from the pass's start; one the workers capture\n"
+        "                         in time is not; one whose walk ended of no use is skipped\n"
+        "                         2, 4, .. 32 times. Off: any with gas limit >= min gas, the\n"
+        "                         4 heaviest from the pass's start. us.parts nocap_ahead_skip/\n"
+        "                         lat_us (default off). random: per block where\n"
+        "                         --nocap-ahead is on (own salt), VALID line nocap_adapt 0/1;\n"
+        "                         the kinds are learned on both arms' blocks\n"
+        "  --nocap-ahead-wide-at <n>\n"
+        "                         one shared thread runs a walk until it has queued n calls\n"
+        "                         (a loop of calls), then all do; a walk still narrow\n"
+        "                         after 16 frames is dropped. 0: wide from the start\n"
+        "                         (default 32)\n"
+        "  --nocap-ahead-min-gas <n>\n"
+        "                         only a transaction that declares >= n gas (default 1000000)\n"
+        "  --precompile-cache <on|off|random>\n"
+        "                         a precompile call priced >= --precompile-cache-min-gas is\n"
+        "                         answered from a process-wide cache keyed by its exact input\n"
+        "                         (4096 entries, FIFO); off on a block's re-run. Default off;\n"
+        "                         random per block, VALID line pcache 0/1, us.parts\n"
+        "                         pcache_hits/hit_gas/stores\n"
+        "  --precompile-cache-min-gas <n>\n"
+        "                         its price floor, n >= 1 (default 50000)\n"
         "  --chain-warm-min-gas <n>\n"
         "                         a chain qualifies when each later tx declares >= n gas\n"
         "                         (default 1000000)\n"
@@ -1112,6 +1166,12 @@ void usage() {
         "  --warm-record-threads <n>  rewarm readers (default 8)\n"
         "  --warm-record-halflife <blocks>  score half-life (default 300)\n"
         "  --warm-record-snapshot-s <s>  snapshot period, idle only (default 600, 0 = at stop)\n"
+        "  --warm-snap-io buffered|direct|random  the snapshot's write path: buffered\n"
+        "                         (the page cache holds it, default), direct (O_DIRECT chunks,\n"
+        "                         the cache never holds it), random (a per-snapshot draw).\n"
+        "                         direct|random log io/seq per snapshot and a VALID wsn on\n"
+        "                         the 10 blocks after it; a direct write error retries the\n"
+        "                         snapshot buffered (wsfb counts them)\n"
         "  --warm-record-ahead-max <blocks>  use a record taken up to this far ahead of the\n"
         "                         store head (an unwind; rows are keys, values are re-read)\n"
         "                         (default 1536, 0 = refuse any)\n"
@@ -1230,8 +1290,10 @@ int main(int argc, char** argv) {
     bool respec_late_sweep_given = false;
     bool respec_late_sweep_random = false;  // --respec-late-sweep random
     bool never_meter = node_defaults::kNeverMeter;  // --never-meter: the never-queued re-execution's plan reason and lead
+    bool sweep_meter = false;  // --sweep-meter: the plan sweep's split (us.parts respec_sw_*), a meter
     bool respec_plan_begin_early = false, respec_plan_begin_early_random = false,  // --respec-plan-begin-early
         respec_plan_begin_early_given = false;
+    bool sweep_in_wait = false, sweep_in_wait_random = false, sweep_in_wait_given = false;  // --sweep-in-wait
     bool read_memo = node_defaults::kReadMemo, read_memo_random = false;  // --read-memo: on by default; an explicit off turns it off
     bool map3_async = node_defaults::kMap3Async;  // --map3-async: the third round's map filled off the engine thread
     bool map3_async_given = false;
@@ -1262,6 +1324,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool parallel_account_fold_given = false;
     bool acct_fold_deletes = node_defaults::kAcctFoldDeletes;  // --acct-fold-deletes
     bool parallel_account_fold = node_defaults::kParallelAccountFold;  // --parallel-account-fold: the node's default on (Config's is off)
+    std::string modexp_kernel = "auto";  // --modexp-kernel: caps MODEXP's x86 kernel (A/B)
     bool witness_defer = node_defaults::kWitnessDefer;          // --witness-defer: the witness built after VALID, on the commit thread
     bool witness_defer_given = false;
     bool root_writes_only = node_defaults::kRootWritesOnly;       // --root-writes-only: the pre-reply fold on the written keys' paths only
@@ -1342,6 +1405,11 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool extent_prefault_random = false;  // --extent-prefault random; the open-time mode stays in dbo.extent_prefault
     bool overcap_chains = false, overcap_chains_random = false;
     bool chain_warm = node_defaults::kChainWarm, chain_warm_random = false, chain_warm_given = false;  // --chain-warm
+    bool nocap_ahead = false, nocap_ahead_random = false;  // --nocap-ahead
+    bool nocap_ahead_adapt = false, nocap_ahead_adapt_random = false;  // --nocap-ahead-adapt
+    uint64_t nocap_ahead_threads = 16, nocap_ahead_min_gas = 1'000'000, nocap_ahead_wide_at = 32;
+    bool precompile_cache = false, precompile_cache_random = false;  // --precompile-cache
+    uint64_t precompile_cache_min_gas = 50'000;
     uint64_t chain_warm_min_gas = 1'000'000, chain_warm_chain_gas = 8'000'000;
     bool pool_senders = false, pool_senders_random = false, pool_senders_given = false;  // --pool-senders
     auto absent_filter = node_defaults::kAbsentFilter;  // --absent-filter off|on|verify
@@ -1350,6 +1418,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     double warm_record_gib = 0, warm_record_halflife = 300;
     uint32_t warm_record_threads = 8, warm_record_snapshot_s = 600;
     uint64_t warm_record_ahead_max = kWarmRecordAheadMax;
+    SnapIo warm_snap_io = SnapIo::kBuffered;  // --warm-snap-io
     bool warm_refill = false;  // --warm-refill on|off
     uint32_t warm_refill_threads = 8;  // --warm-refill-threads
     bool warm_refill_slot_window = false;  // --warm-refill-slot-window on|off
@@ -1456,6 +1525,14 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (v == "off") acct_fold_deletes = false;
             else if (v == "on") acct_fold_deletes = true;
             else { std::fprintf(stderr, "--acct-fold-deletes: on or off\n"); return 2; }
+        }
+        else if (a == "--modexp-kernel") {
+            modexp_kernel = next("--modexp-kernel");
+            if (modexp_kernel != "auto" && modexp_kernel != "portable" && modexp_kernel != "adx" &&
+                modexp_kernel != "ifma") {
+                std::fprintf(stderr, "--modexp-kernel: auto, portable, adx or ifma\n");
+                return 2;
+            }
         }
         else if (a == "--witness-defer") {
             witness_defer_given = true;
@@ -1683,6 +1760,36 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             chain_warm_random = *k == Knob::Random;
             chain_warm_given = true;
         }
+        else if (a == "--nocap-ahead") {
+            const auto k = parse_knob(next("--nocap-ahead"), /*allow_random=*/true);
+            if (!k) { std::fprintf(stderr, "--nocap-ahead: on, off or random\n"); return 2; }
+            nocap_ahead = *k == Knob::On;
+            nocap_ahead_random = *k == Knob::Random;
+        }
+        else if (a == "--nocap-ahead-threads") {
+            if (!num("--nocap-ahead-threads", nocap_ahead_threads, 1, 256)) return 2;
+        }
+        else if (a == "--nocap-ahead-adapt") {
+            const auto k = parse_knob(next("--nocap-ahead-adapt"), /*allow_random=*/true);
+            if (!k) { std::fprintf(stderr, "--nocap-ahead-adapt: on, off or random\n"); return 2; }
+            nocap_ahead_adapt = *k == Knob::On;
+            nocap_ahead_adapt_random = *k == Knob::Random;
+        }
+        else if (a == "--nocap-ahead-wide-at") {
+            if (!num("--nocap-ahead-wide-at", nocap_ahead_wide_at, 0, 1'000'000)) return 2;
+        }
+        else if (a == "--nocap-ahead-min-gas") {
+            if (!num("--nocap-ahead-min-gas", nocap_ahead_min_gas, 0, kAnyValue)) return 2;
+        }
+        else if (a == "--precompile-cache") {
+            const auto k = parse_knob(next("--precompile-cache"), /*allow_random=*/true);
+            if (!k) { std::fprintf(stderr, "--precompile-cache: on, off or random\n"); return 2; }
+            precompile_cache = *k == Knob::On;
+            precompile_cache_random = *k == Knob::Random;
+        }
+        else if (a == "--precompile-cache-min-gas") {
+            if (!num("--precompile-cache-min-gas", precompile_cache_min_gas, 1, kAnyValue)) return 2;
+        }
         else if (a == "--chain-warm-min-gas") {
             if (!num("--chain-warm-min-gas", chain_warm_min_gas, 0, kAnyValue)) return 2;
         }
@@ -1748,6 +1855,14 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--warm-record-snapshot-s") {
             if (!num("--warm-record-snapshot-s", warm_record_snapshot_s, 0, kAnyValue)) return 2;
+        }
+        else if (a == "--warm-snap-io") {
+            const auto v = snap_io_from_name(next("--warm-snap-io"));
+            if (!v) {
+                std::fprintf(stderr, "--warm-snap-io: buffered, direct or random\n");
+                return 2;
+            }
+            warm_snap_io = *v;
         }
         else if (a == "--warm-record-ahead-max") {
             if (!num("--warm-record-ahead-max", warm_record_ahead_max, 0, kAnyValue)) return 2;
@@ -1832,6 +1947,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             else if (v == "off") never_meter = false;
             else { std::fprintf(stderr, "--never-meter: on or off\n"); return 2; }
         }
+        else if (a == "--sweep-meter") {
+            const std::string v = next("--sweep-meter");
+            if (v == "on") sweep_meter = true;
+            else if (v == "off") sweep_meter = false;
+            else { std::fprintf(stderr, "--sweep-meter: on or off\n"); return 2; }
+        }
         else if (a == "--respec-plan-begin-early") {
             const std::string v = next("--respec-plan-begin-early");
             const auto k = parse_knob(v, true);
@@ -1839,6 +1960,14 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             respec_plan_begin_early = *k == Knob::On;
             respec_plan_begin_early_random = *k == Knob::Random;
             respec_plan_begin_early_given = true;
+        }
+        else if (a == "--sweep-in-wait") {
+            const std::string v = next("--sweep-in-wait");
+            const auto k = parse_knob(v, true);
+            if (!k) { std::fprintf(stderr, "--sweep-in-wait: on, off or random\n"); return 2; }
+            sweep_in_wait = *k == Knob::On;
+            sweep_in_wait_random = *k == Knob::Random;
+            sweep_in_wait_given = true;
         }
         else if (a == "--map3-async") {
             const std::string v = next("--map3-async");
@@ -2308,10 +2437,11 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (!respec &&
         (respec_threads_given || respec_wait_us != node_defaults::kRespecWaitUs || respec_rounds_given ||
          respec_claim_grace_us_given || respec_late_sweep_given || map3_async_given ||
-         fed_defer_given || respec_job_gas_given || never_meter)) {
+         fed_defer_given || respec_job_gas_given || never_meter || sweep_meter || sweep_in_wait_given)) {
         warn("--respec-threads, --respec-wait-us, --respec-rounds, --respec-claim-grace-us, "
-             "--respec-late-sweep, --map3-async, --fed-defer, --respec-job-gas and --never-meter have no effect "
-             "without --respec on");
+             "--respec-late-sweep, --map3-async, --fed-defer, --respec-job-gas, --never-meter, --sweep-meter "
+             "and --sweep-in-wait "
+             "have no effect without --respec on");
     } else if (respec_rounds_given && respec_rounds >= 3 && !respec_active) {
         warn("--respec-rounds 3 has no effect without the re-speculation (--respec on, --reuse-speculation, "
              "--prewarm-threads above 1, --respec-threads above 0)");
@@ -2329,6 +2459,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     if (respec_plan_begin_early_given && (respec_plan_begin_early || respec_plan_begin_early_random) && !respec_active) {
         warn("--respec-plan-begin-early has no effect without the re-speculation (--respec on)");
+    }
+    if (sweep_in_wait_given && (sweep_in_wait || sweep_in_wait_random) && !respec_active) {
+        warn("--sweep-in-wait has no effect without the re-speculation (--respec on)");
     }
     // The helper pool: the speculative workers and the other threads that serve the pass.
     if (parallel_folds > std::max({prewarm_threads, prefetch_threads, 2u})) {
@@ -2543,9 +2676,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.respec_claim_grace_us = respec_claim_grace_us;
     pc.respec_late_sweep = respec_late_sweep;
     pc.never_meter = never_meter;
+    pc.sweep_meter = sweep_meter;
     pc.respec_late_sweep_random = respec_late_sweep_random;
     pc.respec_plan_begin_early = respec_plan_begin_early;
     pc.respec_plan_begin_early_random = respec_plan_begin_early_random;
+    pc.sweep_in_wait = sweep_in_wait;
+    pc.sweep_in_wait_random = sweep_in_wait_random;
     pc.read_memo = read_memo;
     pc.read_memo_random = read_memo_random;
     const auto knob_or = [](std::optional<Knob> k, bool dflt) { return k.value_or(dflt ? Knob::On : Knob::Off); };
@@ -2622,6 +2758,16 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.extent_prefault_random = extent_prefault_random;
     pc.chain_warm = chain_warm;
     pc.chain_warm_random = chain_warm_random;
+    pc.nocap_ahead = nocap_ahead;
+    pc.nocap_ahead_random = nocap_ahead_random;
+    pc.nocap_ahead_threads = static_cast<unsigned>(nocap_ahead_threads);
+    pc.nocap_ahead_min_gas = nocap_ahead_min_gas;
+    pc.precompile_cache = precompile_cache;
+    pc.precompile_cache_random = precompile_cache_random;
+    pc.precompile_cache_min_gas = precompile_cache_min_gas;
+    pc.nocap_ahead_wide_at = static_cast<uint32_t>(nocap_ahead_wide_at);
+    pc.nocap_ahead_adapt = nocap_ahead_adapt;
+    pc.nocap_ahead_adapt_random = nocap_ahead_adapt_random;
     pc.chain_warm_min_gas = chain_warm_min_gas;
     pc.chain_warm_chain_gas = chain_warm_chain_gas;
     pc.pool_senders = pool_senders;
@@ -2636,6 +2782,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.warm_record_halflife = warm_record_halflife;
     pc.warm_record_snapshot_s = warm_record_snapshot_s;
     pc.warm_record_ahead_max = warm_record_ahead_max;
+    pc.warm_snap_io = warm_snap_io;
     pc.warm_refill = warm_refill;
     pc.warm_refill_threads = warm_refill_threads;
     pc.warm_refill_slot_window = warm_refill_slot_window;
@@ -2681,6 +2828,11 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("catchup_commit_mem_auto", pc.catchup_commit_mem_auto);
         pr("catchup_commit_mem_bytes", pc.catchup_commit_mem_bytes);
         pr("chain_warm", pc.chain_warm + 2 * pc.chain_warm_random);
+        pr("nocap_ahead", pc.nocap_ahead + 2 * pc.nocap_ahead_random);
+        pr("precompile_cache", pc.precompile_cache + 2 * pc.precompile_cache_random);
+        pr("precompile_cache_min_gas", pc.precompile_cache_min_gas);
+        pr("nocap_ahead_adapt", pc.nocap_ahead_adapt + 2 * pc.nocap_ahead_adapt_random);
+        pr("nocap_ahead_wide_at", pc.nocap_ahead_wide_at);
         pr("pool_senders", pc.pool_senders + 2 * pc.pool_senders_random);
         pr("coalesce_meter", pc.coalesce_meter);
         pr("code_readahead", pc.code_readahead + 2 * pc.code_readahead_random);
@@ -2723,6 +2875,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("respec_job_gas_used", pc.respec_job_gas_used + 2 * pc.respec_job_gas_random);
         pr("respec_late_sweep", pc.respec_late_sweep + 2 * pc.respec_late_sweep_random);
         pr("respec_plan_begin_early", pc.respec_plan_begin_early + 2 * pc.respec_plan_begin_early_random);
+        pr("sweep_in_wait", pc.sweep_in_wait + 2 * pc.sweep_in_wait_random);
+        pr("sweep_meter", pc.sweep_meter);
         pr("respec_rounds", pc.respec_rounds);
         pr("respec_threads", pc.respec_threads);
         pr("respec_wait_limit_us", pc.respec_wait_limit_us);
@@ -2791,12 +2945,21 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     std::fprintf(stderr, "z6m_node: secp256k1 recovery on libsecp256k1\n");
 #endif
-#ifdef ZILK_MODEXP_GMP
-    if (!silkworm::modexp_gmp::init()) {
-        std::fprintf(stderr, "z6m_node: the MODEXP backend (GMP) failed to initialize; refusing to start\n");
-        return 1;
+#ifdef ZILK_MODEXP_X86
+    {
+        namespace x86 = evmone::crypto::x86;
+        if (modexp_kernel != "auto")
+            x86::set_kernel(modexp_kernel == "portable" ? x86::Kernel::portable
+                            : modexp_kernel == "adx"    ? x86::Kernel::adx
+                                                        : x86::Kernel::ifma);
+        const char* k = silkworm::modexp_native::init();
+        if (k == nullptr) {
+            std::fprintf(stderr, "z6m_node: MODEXP failed its known answers; refusing to start\n");
+            return 1;
+        }
+        std::fprintf(stderr, "z6m_node: MODEXP x86 kernel %s (cpu best %s)\n", k,
+                     x86::name(x86::detected()));
     }
-    std::fprintf(stderr, "z6m_node: MODEXP on GMP %s (fat)\n", silkworm::modexp_gmp::version());
 #endif
 #ifdef ZILK_BLAKE2F_FAST
     if (!silkworm::blake2f_simd::init()) {

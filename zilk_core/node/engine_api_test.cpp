@@ -1091,6 +1091,49 @@ TEST_CASE("The re-speculation's figures are written as members of the VALID line
         }
         CHECK(tail.ends_with("\"respec_r3_check_us\":" + std::to_string(r.r3_check_us)));
     }
+    SECTION("the sweep meter's split, when the plan's sweep was metered (--sweep-meter)") {
+        // --sweep-meter: the split follows the late sweep's figures and is there only when the block was metered.
+        r.sw = 1;
+        const std::vector<std::pair<std::string, uint32_t*>> sw_fields = {
+            {"sw", &r.sw}, {"sw_pred_us", &r.sw_pred_us}, {"sw_add_us", &r.sw_add_us},
+            {"sw_deps_us", &r.sw_deps_us}, {"sw_jobs_us", &r.sw_jobs_us},
+        };
+        uint32_t next = 3000;
+        for (const auto& [name, field] : sw_fields) *field = next++;
+        const std::string tail = respec_parts_json(out);
+        const json parts = json::parse("{" + tail.substr(1) + "}");
+        CHECK(parts.size() == fields.size() + sw_fields.size());
+        for (const auto& [name, field] : sw_fields) {
+            INFO("respec_" + name);
+            REQUIRE(parts.contains("respec_" + name));
+            CHECK(parts["respec_" + name] == *field);
+        }
+        // After the late sweep's figures, before the third round's.
+        CHECK(tail.ends_with("\"respec_sw_jobs_us\":" + std::to_string(r.sw_jobs_us)));
+    }
+    SECTION("the sweep's wait figures, with --sweep-in-wait on a metered sweep") {
+        // --sweep-in-wait: what the barrier's wait prepared and its wall there, after the sweep's split.
+        r.sw = 1;
+        out.sweep_in_wait_arm = true;
+        r.sw_wait_txs = 9;
+        r.sw_wait_us = 4242;
+        const std::string tail = respec_parts_json(out);
+        const json parts = json::parse("{" + tail.substr(1) + "}");
+        CHECK(parts.size() == fields.size() + 7);
+        CHECK(parts["respec_sw_wait_txs"] == r.sw_wait_txs);
+        CHECK(parts["respec_sw_wait_us"] == r.sw_wait_us);
+        CHECK(tail.ends_with("\"respec_sw_wait_us\":" + std::to_string(r.sw_wait_us)));
+    }
+    SECTION("no wait figures without the arm, a metered sweep or not") {
+        r.sw = 0;
+        out.sweep_in_wait_arm = true;
+        const std::string tail = respec_parts_json(out);
+        CHECK(tail.find("respec_sw_wait") == std::string::npos);
+        r.sw = 1;
+        out.sweep_in_wait_arm.reset();
+        const std::string tail2 = respec_parts_json(out);
+        CHECK(tail2.find("respec_sw_wait") == std::string::npos);
+    }
 }
 
 TEST_CASE("The commit thread's phases are written as members of the VALID line's parts, each under its own name",

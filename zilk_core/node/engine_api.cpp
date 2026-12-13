@@ -648,6 +648,17 @@ std::string respec_parts_json(const BlockPipeline::Outcome& out) {
     put("late_txs", r.late_txs);
     put("late_queued", r.late_queued);
     put("late_us", r.late_us);
+    if (r.sw != 0) {  // --sweep-meter: the plan sweep's split, before the third round's figures
+        put("sw", r.sw);
+        put("sw_pred_us", r.sw_pred_us);
+        put("sw_add_us", r.sw_add_us);
+        put("sw_deps_us", r.sw_deps_us);
+        put("sw_jobs_us", r.sw_jobs_us);
+        if (out.sweep_in_wait_arm) {  // --sweep-in-wait: what the barrier's wait prepared, and its wall there
+            put("sw_wait_txs", r.sw_wait_txs);
+            put("sw_wait_us", r.sw_wait_us);
+        }
+    }
     if (r.r3 != 0) {  // the third round ran for this block (--respec-rounds 3): its figures beside the second's
         put("r3", r.r3);
         put("r3_predicted", r.r3_predicted);
@@ -1573,6 +1584,15 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                     : std::string{}) +
                                 (job.out.chain_warm_arm ? ",\"chain_warm\":" + std::to_string(*job.out.chain_warm_arm ? 1 : 0)
                                                        : std::string{}) +
+                                (job.out.nocap_ahead_arm ? ",\"nocap_ahead\":" + std::to_string(*job.out.nocap_ahead_arm ? 1 : 0)
+                                                        : std::string{}) +
+                                (job.out.nocap_adapt_arm ? ",\"nocap_adapt\":" + std::to_string(*job.out.nocap_adapt_arm ? 1 : 0)
+                                                        : std::string{}) +
+                                (job.out.pcache_arm ? ",\"pcache\":" + std::to_string(*job.out.pcache_arm ? 1 : 0)
+                                                    : std::string{}) +
+                                (job.out.sweep_in_wait_arm ? ",\"sweep_in_wait\":" +
+                                                             std::to_string(*job.out.sweep_in_wait_arm ? 1 : 0)
+                                                       : std::string{}) +
                                 (job.out.pool_senders_arm ? ",\"pool_senders\":" + std::to_string(*job.out.pool_senders_arm ? 1 : 0)
                                                          : std::string{}) +
                                 (job.out.warm_reads_arm ? ",\"warm_reads\":" + std::to_string(*job.out.warm_reads_arm ? 1 : 0)
@@ -1795,6 +1815,27 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 ",\"chain_warm_txs\":" + std::to_string(job.out.us.chain_warm_txs) +
                                 ",\"chain_warm_reads\":" + std::to_string(job.out.us.chain_warm_reads) +
                                 ",\"chain_warm_us\":" + std::to_string(job.out.us.chain_warm_us) +
+                                // --nocap-ahead on or random only: the flag-off line is unchanged
+                                (job.out.nocap_ahead_arm
+                                     ? ",\"nocap_ahead_txs\":" + std::to_string(job.out.us.nocap_ahead_txs) +
+                                           ",\"nocap_ahead_early\":" + std::to_string(job.out.us.nocap_ahead_early) +
+                                           ",\"nocap_ahead_wide\":" + std::to_string(job.out.us.nocap_ahead_wide) +
+                                           ",\"nocap_ahead_cut\":" + std::to_string(job.out.us.nocap_ahead_cut) +
+                                           ",\"nocap_ahead_skip\":" + std::to_string(job.out.us.nocap_ahead_skip) +
+                                           ",\"nocap_ahead_lat_us\":" + std::to_string(job.out.us.nocap_ahead_lat_us) +
+                                           ",\"nocap_ahead_jobs\":" + std::to_string(job.out.us.nocap_ahead_jobs) +
+                                           ",\"nocap_ahead_drop\":" + std::to_string(job.out.us.nocap_ahead_drop) +
+                                           ",\"nocap_ahead_reads\":" + std::to_string(job.out.us.nocap_ahead_reads) +
+                                           ",\"nocap_ahead_us\":" + std::to_string(job.out.us.nocap_ahead_us) +
+                                           ",\"nocap_ahead_cpu_us\":" + std::to_string(job.out.us.nocap_ahead_cpu_us) +
+                                           ",\"nocap_ahead_stop_us\":" + std::to_string(job.out.us.nocap_ahead_stop_us)
+                                     : std::string{}) +
+                                // --precompile-cache on or random only: calls answered from it, their gas, stores.
+                                (job.out.pcache_arm
+                                     ? ",\"pcache_hits\":" + std::to_string(job.out.us.pcache_hits) +
+                                           ",\"pcache_hit_gas\":" + std::to_string(job.out.us.pcache_hit_gas) +
+                                           ",\"pcache_stores\":" + std::to_string(job.out.us.pcache_stores)
+                                     : std::string{}) +
                                 // --pool-senders: the senders the pool gave the front pass, and the
                                 // 1/64 recomputes that disagreed (a wrong sender never stands).
                                 ",\"pool_sender_hits\":" + std::to_string(job.out.us.pool_sender_hits) +

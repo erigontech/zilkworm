@@ -8,6 +8,7 @@
 #include <vector>
 
 #include <evmc/evmc.hpp>
+#include <evmone/call_ahead.hpp>
 #include <evmone/test/state/bal.hpp>
 #include <evmone/test/state/block.hpp>
 #include <evmone/test/state/state_diff.hpp>
@@ -85,6 +86,10 @@ class ExecutionProcessor {
     void execute_transaction(const Transaction& txn, Receipt& receipt) noexcept;
 
 #ifdef HOST_EXEC
+    //! --nocap-ahead: runs `msg` (a call of `txn`) alone on the state as it stands and drops what it did; `hook`
+    //! takes its nested calls, `*stop == 1` aborts it. Reads only: nothing is applied.
+    void run_message_ahead(const Transaction& txn, const evmc_message& msg, evmone::CallAhead& hook,
+                           const std::atomic<uint8_t>* stop) noexcept;
     //! execute_transaction that aborts when `*mark == on` (evmone::AbortWatch). False: aborted, and nothing of the
     //! run is kept (state, receipt, gas sums, BAL, capture). Precondition: no EIP-7702 authorizations.
     bool execute_transaction_watched(const Transaction& txn, Receipt& receipt, const std::atomic<uint8_t>* mark,

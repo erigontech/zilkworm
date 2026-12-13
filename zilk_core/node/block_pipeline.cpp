@@ -28,6 +28,7 @@
 #endif
 
 #include <zilk_core/core/common/util.hpp>
+#include <zilk_core/core/crypto/precompile_cache.hpp>
 
 #include <zilk_core/core/execution/defer.hpp>
 #include <zilk_core/core/execution/processor.hpp>
@@ -490,6 +491,17 @@ void fit_reader_budget(const HostDb& db, BlockPipeline::Config& cfg) {
     const unsigned asked_respec = respec_enabled(cfg) ? cfg.respec_threads : 0u;
     // The early-fold threads are kept for life.
     const unsigned early = cfg.early_storage_fold ? cfg.early_fold_threads : 0u;
+    // --nocap-ahead: a thread that has walked keeps its reader slot for life (the txn ends, the slot stays its own).
+    // Its threads take what the others leave; with none left the flag does nothing, and says so once.
+    if ((cfg.nocap_ahead || cfg.nocap_ahead_random) && cfg.nocap_ahead_threads > 0) {
+        const unsigned used = pool + cfg.pool_prewarm_threads + asked_respec + early;
+        const unsigned asked = cfg.nocap_ahead_threads;
+        cfg.nocap_ahead_threads = std::min(asked, room > used ? room - used : 0u);
+        if (cfg.nocap_ahead_threads == 0) {
+            sys_println("{\"nocap_ahead\":{\"threads\":0,\"asked\":" + std::to_string(asked) + ",\"slots\":" +
+                        std::to_string(slots) + ",\"why\":\"reader budget\"}}");
+        }
+    }
     if (pool + cfg.pool_prewarm_threads + asked_respec + early <= room) return;
     const unsigned asked_pool = pool, asked_rounds = cfg.pool_prewarm_threads;
     cfg.pool_prewarm_threads = std::min(cfg.pool_prewarm_threads, room / 4);
@@ -687,6 +699,9 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         const unsigned t = cfg_.respec_threads;
         respec_pool_ = std::make_unique<ThreadPool>(t, prewake_.get());
     }
+    if ((cfg_.nocap_ahead || cfg_.nocap_ahead_random) && cfg_.nocap_ahead_threads > 0) {
+        nocap_ahead_ = std::make_unique<NocapAhead>(cfg_.nocap_ahead_threads, cfg_.engine_cpu);
+    }
     // Made here: threads made by the engine thread inherit its one-CPU pin.
     if (cfg_.early_storage_fold && cfg_.early_fold_threads > 0) early_pool_ = std::make_unique<EarlyFoldPool>(cfg_.early_fold_threads, prewake_.get());
     if (cfg_.absent_filter != AbsenceFilter::Mode::kOff) {
@@ -719,7 +734,8 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
                                       .snapshot_s = cfg_.warm_record_snapshot_s, .engine_cpu = cfg_.engine_cpu,
                                       .page_rewarm = !cfg_.warm_refill,  // the refill replaces the page rewarm
                                       .track_writes = cfg_.warm_refill,
-                                      .record_ahead_max = cfg_.warm_record_ahead_max},
+                                      .record_ahead_max = cfg_.warm_record_ahead_max,
+                                      .snap_io = cfg_.warm_snap_io},
             &busy_, &pool_round_);
         const auto l = warm_rec_->start();
         sys_println(std::string{"{\"warmrec\":\"load\",\"ok\":"} + (l.ok ? "true" : "false") +
@@ -818,9 +834,13 @@ BlockPipeline::~BlockPipeline() {
     reaper_.reset();  // frees whatever blocks still wait there, before anything they refer to goes
     if (warm_rec_) {  // the commit has landed: the dump's head is the store's
         const auto d = warm_rec_->stop();
+        const std::string io = cfg_.warm_snap_io == SnapIo::kBuffered  // buffered keeps the line as it was
+                               ? std::string{}
+                               : ",\"io\":\"" + std::string{snap_io_name(d.io)} +
+                                     "\",\"seq\":" + std::to_string(d.seq) + ",\"bytes\":" + std::to_string(d.bytes);
         sys_println(std::string{"{\"warmrec\":\"dump\",\"ok\":"} + (d.ok ? "true" : "false") +
                     ",\"head\":" + std::to_string(d.head) + ",\"keys\":" + std::to_string(d.keys) +
-                    ",\"mib\":" + std::to_string(d.bytes >> 20) + ",\"ms\":" + std::to_string(d.ms) +
+                    ",\"mib\":" + std::to_string(d.bytes >> 20) + ",\"ms\":" + std::to_string(d.ms) + io +
                     ",\"why\":\"" + dbtrace::json_escape(d.why) + "\"}");
     }
     // Every thread that probes or inserts (commit, batch flush, pool, rewarm) is joined:
@@ -1709,6 +1729,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     // kind of wrong answer, so a block that got one gets a re-run from the database.
     AbsenceFilter* const absent_filter = db_.absent_filter().get();
     const uint64_t absent0 = absent_filter != nullptr ? absent_filter->counters().absent : 0;
+    // --precompile-cache: the block's arm, never on a re-run; the block's share of the counters is the difference.
+    if (cfg_.precompile_cache || cfg_.precompile_cache_random) {
+        const bool on = (cfg_.precompile_cache || precompile_cache_arm(block.header.number)) && !no_reuse_once_;
+        out.pcache_arm = on;
+        silkworm::precompile_cache::set_min_gas(on ? cfg_.precompile_cache_min_gas : 0);
+    }
+    const auto pcache0 = silkworm::precompile_cache::stats();
     struct TotalUs {
         Outcome& o;
         clock::time_point t0;
@@ -2080,6 +2107,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         prefetch::WarmJoinMeter* const wjm = held->wjm ? &*held->wjm : nullptr;
         node_cache.set_join_meter(wjm);
         sp.wjm = wjm;
+        sp.nocap = nocap_ahead_.get();
         // The workers run before the payload has been validated, so only a block
         // that can still be valid is speculated. Its header is judged first, by
         // the check the serial pass makes before anything else: the workers build
@@ -2241,6 +2269,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // lifts the first half: the plan sweeps to the end here, and the sweep kept going beside the pass predicts
         // the captures that publish after it as they come).
         silkworm::RespecRun* respec = sp.respec_plan();
+        sp.arm_nocap();
+        if (nocap_ahead_fault_for_test.load(std::memory_order_relaxed) && nocap_ahead_fault_for_test.exchange(false)) {
+            if (cfg_.test_hooks != nullptr && cfg_.test_hooks->nocap_ahead_hold_us != 0) {
+                std::this_thread::sleep_for(std::chrono::microseconds{cfg_.test_hooks->nocap_ahead_hold_us});
+            }
+            throw std::bad_alloc{};
+        }
         // Declared after `held`: gone before the state it watches.
         std::optional<EarlyFolds> early;
         const bool early_rwo = plan.root_writes_only && !recorder_.over_budget();
@@ -2496,6 +2531,15 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 r.late_txs = respec->late_txs();
                 r.late_queued = respec->late_queued();
                 r.late_us = us(respec->late_sweep_ns());
+                if (respec->sweep_meter()) {  // --sweep-meter: the plan sweep's split, 1 marks it metered
+                    r.sw = 1;
+                    r.sw_pred_us = us(respec->sw_pred_ns());
+                    r.sw_add_us = us(respec->sw_add_ns());
+                    r.sw_deps_us = us(respec->sw_deps_ns());
+                    r.sw_jobs_us = us(respec->sw_jobs_ns());
+                    r.sw_wait_txs = respec->sw_wait_txs();
+                    r.sw_wait_us = us(respec->sw_wait_ns());
+                }
                 if (respec->round3()) {
                     // The third round's own figures, beside the second's (the fields say what each counts).
                     r.r3 = 1;
@@ -2649,7 +2693,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // taken for the cache's until a run from the database says otherwise.
         auto flat_served = [&] {
             return (flat_cache_.enabled() && !no_reuse_once_ && flat_cache_.stats().hits() > flat0.hits()) ||
-                   backend.read_stats().memo_hits > 0;
+                   backend.read_stats().memo_hits > 0 ||
+                   (out.pcache_arm.value_or(false) && silkworm::precompile_cache::stats().hits > pcache0.hits);
         };
         // The filter answered "absent" for this block: the re-run must read the store past it.
         auto absent_served = [&] {
@@ -2892,6 +2937,18 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             u.chain_warm_txs = saturate(sp.chain_warm_runs.load(std::memory_order_relaxed));
             u.chain_warm_reads = saturate(sp.chain_warm_reads.load(std::memory_order_relaxed));
             u.chain_warm_us = saturate(sp.chain_warm_ns.load(std::memory_order_relaxed) / 1000);
+            u.nocap_ahead_txs = sp.nocap_stats.txs;
+            u.nocap_ahead_early = sp.nocap_stats.early;
+            u.nocap_ahead_wide = sp.nocap_stats.wide;
+            u.nocap_ahead_cut = sp.nocap_stats.cut;
+            u.nocap_ahead_skip = sp.nocap_stats.skipped;
+            u.nocap_ahead_lat_us = sp.nocap_stats.lat_us;
+            u.nocap_ahead_jobs = sp.nocap_stats.jobs;
+            u.nocap_ahead_drop = sp.nocap_stats.dropped;
+            u.nocap_ahead_reads = sp.nocap_stats.reads;
+            u.nocap_ahead_us = saturate(sp.nocap_stats.ns / 1000);
+            u.nocap_ahead_cpu_us = saturate(sp.nocap_stats.cpu_ns / 1000);
+            u.nocap_ahead_stop_us = saturate(sp.nocap_stats.stop_ns / 1000);
             u.spec_max_tx_gas = saturate(max_tx_gas);
             u.spec_straggler_ms = ms(straggler);
             u.spec_last_index = saturate(sp.spec_last_index.load(std::memory_order_relaxed));
@@ -3667,6 +3724,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         const auto t_released = clock::now();
 
         const uint64_t number = block.header.number;
+        if (out.pcache_arm) {
+            const auto pc = silkworm::precompile_cache::stats();
+            out.us.pcache_hits = static_cast<uint32_t>(std::min<uint64_t>(pc.hits - pcache0.hits, UINT32_MAX));
+            out.us.pcache_hit_gas = static_cast<uint32_t>(std::min<uint64_t>(pc.hit_gas - pcache0.hit_gas, UINT32_MAX));
+            out.us.pcache_stores = static_cast<uint32_t>(std::min<uint64_t>(pc.stores - pcache0.stores, UINT32_MAX));
+        }
         if (flat_cache_.enabled()) {
             // One line per block beside the VALID line (same block number), so the cache's
             // answers can be read against the reads the block still made (the "db" figures

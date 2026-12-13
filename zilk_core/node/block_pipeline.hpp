@@ -26,6 +26,7 @@
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/dev/parallel_folds.hpp>
 #include <zilk_core/node/block_outcome.hpp>
+#include <zilk_core/node/nocap_ahead.hpp>
 #include <zilk_core/node/ancestor_cache.hpp>
 #include <zilk_core/node/absence_filter.hpp>
 #include <zilk_core/node/bal_recorder.hpp>
@@ -114,6 +115,8 @@ class BlockPipeline {
         uint32_t pass_ahead_hold_us{0};
         //! --walker-never: the engine thread holds this long after starting the walker (before the pass).
         uint32_t walker_never_hold_us{0};
+        //! --nocap-ahead: the serial pass sleeps this long after it starts a walk (so the walk is seen to finish).
+        uint32_t nocap_ahead_hold_us{0};
         //! Treat every Nth block whose execution applied captures (or used the node cache)
         //! as failed after the fold, so the re-run path is exercised on real blocks. 0 = never.
         uint32_t reuse_fallback_every{0};
@@ -287,6 +290,13 @@ class BlockPipeline {
         //! undone. Needs --respec and a speculative pass. Random: per block, VALID line respec_plan_early 0/1,
         //! meter us.parts respec_begin_us (respec_map_us stays the plan's whole wall).
         bool respec_plan_begin_early{false}, respec_plan_begin_early_random{false};
+        //! --sweep-in-wait: in the spec barrier's wait, on the engine thread, each first capture that has published has
+        //! its writes prepared for the version map (VersionMap::prepare: the diff's index, the code's hash, the map's
+        //! places); the plan's sweep at the release applies them in transaction order instead of inserting, and predicts
+        //! as always, so its predicted and queued sets are the ones without the flag. The plan's set-up runs in the wait
+        //! too (as --respec-plan-begin-early's). Needs --respec and a speculative pass. Random: per block, VALID line
+        //! sweep_in_wait 0/1, us.parts respec_sw_wait_txs/respec_sw_wait_us (--sweep-meter).
+        bool sweep_in_wait{false}, sweep_in_wait_random{false};
         //! --read-memo: the engine reads the block's worker answers (BlockReadMemo) before the flat cache.
         bool read_memo{false};
         //! --read-memo random: each block draws on/off (a hash of its number); the VALID line says which (read_memo).
@@ -319,6 +329,9 @@ class BlockPipeline {
         //! --respec-job-gas random: each block draws limit/used (a hash of its number); its VALID line says which (job_gas).
         //! Wins over respec_job_gas_used.
         bool respec_job_gas_random{false};
+        //! --sweep-meter: the plan's sweep metered (us.parts respec_sw_*, four spans of respec_map_us). Default off:
+        //! the reading costs the sweep ~4 clock reads per transaction (~0.03 ms a block).
+        bool sweep_meter{false};
         //! How many rounds the re-speculation runs (respec.hpp). 2 (the default): the predicted conflicts are run once
         //! more, against the state the first captures are predicted to leave, and the serial pass tries those second
         //! captures first -- what it has always done. 3: the second captures that the serial pass will find stale are
@@ -479,6 +492,7 @@ class BlockPipeline {
         double warm_record_halflife{300};      //!< --warm-record-halflife, blocks
         uint64_t warm_record_snapshot_s{600};   //!< --warm-record-snapshot-s, 0 = at stop only
         uint64_t warm_record_ahead_max{kWarmRecordAheadMax};  //!< --warm-record-ahead-max, blocks
+        SnapIo warm_snap_io{SnapIo::kBuffered};  //!< --warm-snap-io buffered|direct|random
         //! --warm-refill on: at start, fill the in-process flat cache from the warm record's
         //! ranked keys (warm_refill.hpp); replaces the warm record's page-cache rewarm.
         bool warm_refill{false};
@@ -673,6 +687,24 @@ class BlockPipeline {
         //! to the tx's, balance raised to the tx's max cost if short; no capture, only cache fills read from the db.
         //! Random: per block, VALID line `chain_warm`, meters us.parts chain_warm_{txs,reads,us}.
         bool chain_warm{false}, chain_warm_random{false};
+        //! --nocap-ahead: a transaction the serial pass runs with no capture (gas limit >= nocap_ahead_min_gas) is
+        //! walked ahead on nocap_ahead_threads, one call frame per job (nocap_ahead.hpp). Cache fills only.
+        //! Random: per block, VALID line `nocap_ahead`, meters us.parts nocap_ahead_{txs,jobs,drop,reads,us}.
+        bool nocap_ahead{false}, nocap_ahead_random{false};
+        unsigned nocap_ahead_threads{16};
+        uint64_t nocap_ahead_min_gas{1'000'000};
+        //! --precompile-cache: precompile calls priced >= precompile_cache_min_gas answered by input across blocks
+        //! (core/crypto/precompile_cache.hpp). Off on a re-run. Random: per block, VALID line `pcache`.
+        bool precompile_cache{false}, precompile_cache_random{false};
+        uint64_t precompile_cache_min_gas{50'000};
+        //! A walk is run by one shared worker until it has queued this many call frames (a loop of calls), then by
+        //! all of them; a walk still narrow after NocapAhead::kNarrowJobs frames is dropped. 0: wide from the start.
+        uint32_t nocap_ahead_wide_at{32};
+        //! Which transactions are walked is learned in the run, per kind (recipient + selector): what the pass paid
+        //! when it ran the kind itself and what its walks did (nocap_ahead.hpp). Off (default): gas limit >= min gas.
+        //! Random: drawn per block where --nocap-ahead is on (own salt), VALID line `nocap_adapt`; the kinds are
+        //! learned on every such block, the arm only decides which transactions are walked.
+        bool nocap_ahead_adapt{false}, nocap_ahead_adapt_random{false};
         uint64_t chain_warm_min_gas{1'000'000}, chain_warm_chain_gas{8'000'000};
         //! --pool-senders: the front pass takes the sender the pool recovered when it admitted a
         //! transaction instead of recovering it again -- the hash is keccak of the transaction's own
@@ -1023,6 +1055,11 @@ class BlockPipeline {
     std::atomic<bool> witness_code_fault_for_test{false};
     //! Test only: the next commit or overlay append fails (kDbIo): commit_or_append, or the batch arm's append. Consumed once.
     std::atomic<bool> commit_fault_for_test{false};
+    //! Test only: the next execute() throws right after it has armed --nocap-ahead (after TestHooks::nocap_ahead_hold_us):
+    //! the pass's destructor stops the walks. Consumed once.
+    std::atomic<bool> nocap_ahead_fault_for_test{false};
+    //! Test only: frames the --nocap-ahead workers have run since construction (0: flag off).
+    uint64_t nocap_ahead_jobs_for_test() const noexcept { return nocap_ahead_ ? nocap_ahead_->jobs_total() : 0; }
 
   private:
     HostDb& db_;
@@ -1275,6 +1312,7 @@ class BlockPipeline {
     //! for a block, which the engine thread starts and joins, as it does the speculative workers' launcher: the
     //! pool runs one batch at a time and the engine thread must not be the one to wait for it.
     std::unique_ptr<ThreadPool> respec_pool_;
+    std::unique_ptr<NocapAhead> nocap_ahead_;  //!< --nocap-ahead on or random
     std::thread respec_launcher_;
     //! The early-fold threads (null when --early-storage-fold is off).
     std::unique_ptr<EarlyFoldPool> early_pool_;
