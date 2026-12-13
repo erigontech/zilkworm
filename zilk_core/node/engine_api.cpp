@@ -1440,8 +1440,7 @@ void EngineApi::print_valid_line(const NoteJob& job) {
         job.t_arrive - job.t_recv).count();
     // The CL-side legs (cl_stamps.hpp). "total" ends where this line ends: the reply
     // write is not yet done, so its leg is the previous request's "reply".
-    // t_pipe_in is the pipeline's entry only under --log-detail; without it the
-    // engine kept no stamp, so the leg is 0, not the decode.
+    // t_pipe_in is the pipeline's entry; a job without it kept no stamp, so the leg is 0, not the decode.
     const auto dispatch_us = job.detail
                                   ? std::chrono::duration_cast<std::chrono::microseconds>(
                                         job.t_pipe_in - job.t_arrive).count()
@@ -2297,9 +2296,9 @@ BlockPipeline::Outcome EngineApi::execute_side_nolock(Block&& blk) {
         // run on another head than this block's parent: not for this block.
         std::vector<evmc::bytes32> warmed;
         pool_->stamp_block(blk, pipe_.head().number, &warmed, &included,
-                           pipe_.config().log_detail ? &stamped : nullptr);
+                           &stamped);
     }
-    auto out = pipe_.execute(std::move(blk), nullptr, false, pipe_.config().log_detail ? &stamped : nullptr);
+    auto out = pipe_.execute(std::move(blk), nullptr, false, &stamped);
     note_reads(out);
     if (out.status == BlockPipeline::Outcome::Status::kValid && pool_ != nullptr) pool_->forget_included(included);
     pipe_.note_pool_settled(pipe_.head().number);
@@ -3257,7 +3256,7 @@ std::string EngineApi::handle(std::string_view body) {
             std::vector<uint8_t> pool_warm_marks;  // --log-detail (§1.7.5): of them, the ones the pool pre-executed
             if (pool_ != nullptr) {
                 std::vector<evmc::bytes32> warmed;
-                const bool detail = pipe_.config().log_detail;
+                constexpr bool detail = true;
                 if (front.active()) {
                     // The pass hashed every transaction; the stamp is a lookup
                     // by hash. It does not set senders: the pass recovered
@@ -3275,18 +3274,18 @@ std::string EngineApi::handle(std::string_view body) {
                 pool_warmed = warmed.size();
                 pipe_.skip_prewarm(std::move(warmed), blk->header.number);
             }
-            const auto t_pipe_in = pipe_.config().log_detail ? std::chrono::steady_clock::now() : t_note;
+            const auto t_pipe_in = std::chrono::steady_clock::now();
             const auto t_exec_ret = std::chrono::steady_clock::now();
             auto out = pipe_.execute(std::move(*blk), front.active() ? &front : nullptr, false,
-                                     pipe_.config().log_detail ? &pool_stamped : nullptr,
-                                     pool_ != nullptr && pipe_.config().log_detail ? &pool_warm_marks : nullptr);
+                                     &pool_stamped,
+                                     pool_ != nullptr ? &pool_warm_marks : nullptr);
             // --note-after-reply: the post-execute bookkeeping (the probe, the notes, the pool's
             // marks, the VALID line) runs on the note worker once the reply is out; the draw is
             // per block (arm_draw.hpp), the line says which (note_after). Off: here, as always.
             const bool note_arm = pipe_.config().note_after_reply_random
                                       ? note_after_reply_arm(note_block_number)
                                       : pipe_.config().note_after_reply;
-            if (pipe_.config().log_detail) {
+            {
                 if (!note_arm) {
                     const auto t_probe = std::chrono::steady_clock::now();
                     out.refault = pipe_.take_refault(&out.mem);
@@ -3334,7 +3333,7 @@ std::string EngineApi::handle(std::string_view body) {
                 job.tx_count = tx_count;
                 job.pool_included = std::move(pool_included);
                 job.sload = pipe_.shared_nodes_load();
-                job.detail = pipe_.config().log_detail;
+                job.detail = true;
                 job.sax = payload_sax_;
                 job.scanned = scanned;
                 job.fast = fast;

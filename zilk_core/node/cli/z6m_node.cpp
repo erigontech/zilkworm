@@ -319,6 +319,8 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--sweep-meter", "on", nullptr,
      "the plan sweep's split is always metered: 0.013 ms a block on the rig, and sweep-in-wait's map part reads it"},
     {"--pool-warm-dump", "10", nullptr, "the pool's warm selection is dumped every 10 heads (the record's value)"},
+    {"--log-detail", "on", nullptr,
+     "the VALID line is always the full one: every analysis tool (judge2, blockdb, the dashboard) reads its members"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -566,7 +568,7 @@ void usage() {
         "                         mid-round, for the keys that commit did not write\n"
         "                         (it was dropped whole); needs --flat-cache-mb.\n"
         "                         on (the default); poolfill on the VALID line\n"
-        "                         (--log-detail) counts the fills either way\n"
+        "                         counts the fills either way\n"
         "  --cache-write-through <on|off>\n"
         "                         put the block's written rows and nodes into the\n"
         "                         caches at VALID, when the block is answered,\n"
@@ -999,14 +1001,6 @@ void usage() {
         "                         --front-overlap on (the default) a newPayload's\n"
         "                         senders come from the front pass, so on turns the\n"
         "                         default --front-overlap off\n"
-        "  --log-detail <on|off>  how much of the VALID line to print: on (the\n"
-        "                         default), the full line -- the per-mechanism meters\n"
-        "                         the analysis reads (us.parts with its ser_*, respec_*\n"
-        "                         and commit_*, shared_load, db, and the\n"
-        "                         rest; docs/host-exec/valid-line.md lists them member\n"
-        "                         by member); off, the short line -- verdict, block,\n"
-        "                         arrival/exec, gas, witness bytes, txs, the cache\n"
-        "                         hit/miss and reuse totals, the us stretches, majflt\n"
         "  --log-level <info|debug>  what the log carries: info (the default), the\n"
         "                         operator's lines -- the banner, one line per block,\n"
         "                         the 5 s status, catch-up progress, errors; debug,\n"
@@ -1035,8 +1029,7 @@ void usage() {
         "                         answers a placeholder; a run that saw one is discarded\n"
         "                         and run again (default off; random per block, VALID line\n"
         "                         scout 0/1; auto: EWMA of the faulting cold reads' us per\n"
-        "                         fault, on >= 1000, off < 500, 32-block dwell; needs\n"
-        "                         --log-detail on;\n"
+        "                         fault, on >= 1000, off < 500, 32-block dwell;\n"
         "                         us.parts scout_*)\n"
         "  --scout-miss-budget <0|8|16|random>\n"
         "                         with --spec-scout: a scouting chain's first N flat misses\n"
@@ -1370,7 +1363,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool sync_commit = false;
     bool sender_batch_hash = false;  // --sender-batch-hash: unmeasured at block level, off by default
     bool no_reaper = false;
-    bool log_detail = true;
     int log_level = -1;  // --log-level: -1 = unset (Z6M_LOG_LEVEL, else info)
     std::string debug_log;  // --debug-log: where the lines info drops go; empty = drop them
     bool p4_double_read = false;
@@ -1628,12 +1620,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (v == "on") sender_batch_hash = true;
             else if (v == "off") sender_batch_hash = false;
             else { std::fprintf(stderr, "--sender-batch-hash: on or off\n"); return 2; }
-        }
-        else if (a == "--log-detail") {
-            const std::string v = next("--log-detail");
-            if (v == "on") log_detail = true;
-            else if (v == "off") log_detail = false;
-            else { std::fprintf(stderr, "--log-detail: on or off\n"); return 2; }
         }
         else if (a == "--log-level") {
             const std::string v = next("--log-level");
@@ -2471,10 +2457,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (fold_warm_given && (fold_warm || fold_warm_random) && prefetch_threads <= 1) {
         warn("--fold-warm has no effect with the prefetch off (--prefetch-threads <= 1)");
     }
-    if (spec_scout == BlockPipeline::Config::Scout::kAuto && !log_detail) {
-        std::fprintf(stderr, "--spec-scout auto needs --log-detail on (it reads the cold-read histogram)\n");
-        return 2;
-    }
     if (spec_scout == BlockPipeline::Config::Scout::kOff && (scout_miss_budget != 0 || scout_miss_budget_random)) {
         warn("--scout-miss-budget has no effect without --spec-scout");
     }
@@ -2682,7 +2664,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.async_commit = !sync_commit;
     pc.sender_batch_hash = sender_batch_hash;
     pc.reap_teardown = !no_reaper;
-    pc.log_detail = log_detail;
     pc.p4_double_read = p4_double_read;
     pc.p4_certain = p4_certain;
     pc.p4_certain_random = p4_certain_random;

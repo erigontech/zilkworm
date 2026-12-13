@@ -1505,11 +1505,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     const unsigned io_w = io_width_for(cfg_, block.header.number);
     if (io_w != 0) out.io_w = io_w;
     // --log-detail's fa meter: cgroup and store-device start/end readings and the worker pools' schedstat.
-    FaWindow fa_window{fa_meter_, out.fa, cfg_.log_detail,
+    FaWindow fa_window{fa_meter_, out.fa, true,
                        cfg_.test_hooks != nullptr ? cfg_.test_hooks->fa_dir : std::string{},
                        cfg_.test_hooks != nullptr ? cfg_.test_hooks->fa_dev_stat : std::string{},
-                       cfg_.log_detail ? db_.path().string() : std::string{},
-                       cfg_.log_detail ? fa_tids() : std::vector<int>{}};
+                       db_.path().string(),
+                       fa_tids()};
     // execute()'s exit after TotalUs: t_exit0 = TotalUs done, t_exit1 = the stats dtors done (EnginePin reads it).
     std::chrono::steady_clock::time_point t_exit0{}, t_exit1{};
     if (reaper_) out.us.reap = reaper_->last_us();
@@ -1599,12 +1599,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     // set_role_now moves between stages; the scope restores the caller's role on every exit.
     const dbtrace::RoleScope engine_role{dbtrace::kRoleEngineOther};
     const uint64_t db_t0 = dbtrace::enabled() ? dbtrace::now_ns() : 0;  // the frame's t0 is this entry
-    // --log-detail (§1.7.1): the engine thread's own CPU and the wall, here at execute()'s
-    // start; TotalUs's destructor closes the engine class's off-CPU time from them. The
-    // only consumer is meas-gated, so off the flag these are two clock reads nobody reads:
-    // gated like everything else of the attribution.
-    const uint64_t eng_wall0 = cfg_.log_detail ? steady_wall_ns() : 0;
-    const uint64_t eng_cpu0 = cfg_.log_detail ? thread_cpu_ns() : 0;
+    // The engine thread's own CPU and the wall, here at execute()'s start: TotalUs's destructor
+    // closes the engine class's off-CPU time from them.
+    const uint64_t eng_wall0 = steady_wall_ns();
+    const uint64_t eng_cpu0 = thread_cpu_ns();
     // Set just before the success return: what runs after it is the destructors of
     // everything this block held, and TotalUs times them (Micros::teardown).
     clock::time_point t_leave{};
@@ -1750,8 +1748,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         std::optional<uint64_t> rbytes0;
         const bool& faults_closed;  //!< the success path has written the fault totals already
         clock::time_point& exit0;   //!< stamped as the destructor ends
-        //! --log-detail (§1.7.1): the engine class's entry samples and whether to meter at all.
-        bool meas;
         uint64_t eng_wall0, eng_cpu0;
         ~TotalUs() {
             const auto t1 = clock::now();
@@ -1772,7 +1768,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             // The engine class's off-CPU time: this thread's own wall minus its own CPU
             // over all of execute() (its faults are majflt.engine, closed above -- the
             // totals here cover a re-run too, as those do). Off-CPU is clipped.
-            if (meas) {
+            {
                 const uint64_t wall1 = steady_wall_ns(), cpu1 = thread_cpu_ns();
                 const uint64_t wall = wall1 >= eng_wall0 ? wall1 - eng_wall0 : 0;
                 const uint64_t cpu = cpu1 >= eng_cpu0 ? cpu1 - eng_cpu0 : 0;
@@ -1782,7 +1778,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             o.us.probe = faults.spent_us();
             exit0 = clock::now();
         }
-    } total_us{out, t_sync, t_leave, faults, mf_start, mf_thread_start, rb_start, faults_closed, t_exit0, cfg_.log_detail,
+    } total_us{out, t_sync, t_leave, faults, mf_start, mf_thread_start, rb_start, faults_closed, t_exit0,
                eng_wall0, eng_cpu0};
 
     // Step 1. The Engine API contract, not an optimisation: a payload whose
@@ -1867,7 +1863,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         }
         // --log-detail (§1.7.3): the serial backend's cold reads join the block's histogram
         // when the exec stretch closes (below, at the read counts).
-        backend.set_detail(cfg_.log_detail);
+        backend.set_detail(true);
 
         auto& empty_blob = held->empty_blob;
         empty_blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
@@ -1878,7 +1874,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             return out;
         }
         state.attach_host(backend, recorder_);
-        state.set_probe_meter(cfg_.log_detail);  // the rebase lap's split rides the detail line
+        state.set_probe_meter(true);  // the rebase lap's split rides the detail line
         // --rebase-acct: the block's arm, before its first read; random draws by the number.
         const bool rebase_acct = cfg_.rebase_acct_random ? rebase_acct_arm(block.header.number) : cfg_.rebase_acct;
         if (cfg_.rebase_acct || cfg_.rebase_acct_random) out.rebase_acct_arm = rebase_acct;
@@ -2064,7 +2060,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                            held->warm_queue, held->warm_late_queue, held->respec, cap_adapt_,
                                            held->anc_set, plan.on_overlay() ? db_.overlay() : nullptr);
         if (read_memo_ && read_memo_->open()) sp.read_memo = read_memo_.get();
-        if (cfg_.log_detail) {
+        {
             for (const auto& tx : block.transactions) {
                 if (tx.to) sp.stat_bloom.add(*tx.to);
                 if (const auto s = tx.sender()) sp.stat_bloom.add(*s);
@@ -2150,11 +2146,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                                                                 : silkworm::ReuseTable::Mode::kShadow);
             // --log-detail (§1.7.2): the awaited-capture figures, and which transactions the
             // pool had stamped (the engine API's marks for this block; null elsewhere).
-            reuse_table->meas = cfg_.log_detail;
             reuse_table->pool_stamped = pool_stamped;
             reuse_table->rebase_acct = rebase_acct;  // the state's arm, for the capture commit
-            if (cfg_.log_detail) reuse_table->enable_race_meter();
-            if (race_cover_on() && cfg_.log_detail) {
+            reuse_table->enable_race_meter();
+            if (race_cover_on()) {
                 // Z6M_RACE_COVER: the serial backend's mdbx answers, by transaction. Behind --log-detail too
                 // (a measurement mode), never an inherited env on a timed live node.
                 reuse_table->cover.keys.resize(block.transactions.size() + 2);
@@ -2178,7 +2173,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         const uint64_t mf_run = faults.sample();
         const auto t_run = clock::now();
         // --log-detail: the serial pass starts here; the re-exec rows' arrival times count from it.
-        if (cfg_.log_detail && reuse_table) reuse_table->arr_t0_ns = t_run.time_since_epoch().count();
+        if (reuse_table) reuse_table->arr_t0_ns = t_run.time_since_epoch().count();
         dbtrace::mark(dbtrace::kMarkSerial);
         dbtrace::set_role_now(dbtrace::kRoleEngineSerial);
         {
@@ -2309,7 +2304,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         out.us.dbl_n = static_cast<uint32_t>(std::min<uint64_t>(dbl.n, UINT32_MAX));
         out.us.dbl_first_us = static_cast<uint32_t>(std::min<uint64_t>(dbl.first_ns / 1000, UINT32_MAX));
         out.us.dbl_second_us = static_cast<uint32_t>(std::min<uint64_t>(dbl.second_ns / 1000, UINT32_MAX));
-        if (race_cover_on() && cfg_.log_detail && reuse_table && !reuse_table->cover.keys.empty()) {
+        if (race_cover_on() && reuse_table && !reuse_table->cover.keys.empty()) {
             // Z6M_RACE_COVER, off the clock and after the pass: each transaction whose real run read at least
             // 100 cold keys runs again as a placeholder scout on the block's pre-state, and the keys it touches
             // are compared with the keys the real run read. The rows are (tx, real, found, touched).
@@ -2372,7 +2367,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.reuse_used = true;
             // The re-speculation's class is complete here: its threads were joined above
             // (§1.7.1). Nothing copied with --log-detail off.
-            if (cfg_.log_detail) {
+            {
                 out.attrib.respec_mf =
                     static_cast<uint32_t>(std::min<uint64_t>(sp.k_respec.mf.load(std::memory_order_relaxed), UINT32_MAX));
                 out.attrib.respec_off_us = static_cast<uint32_t>(
@@ -2419,7 +2414,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             }
             // --log-detail (§1.7.2): what each waited-for capture's own run cost, over the
             // block's race waits. Nothing read at the waits with the flag off.
-            if (cfg_.log_detail) {
+            {
                 out.race_tx.n = reuse_table->race_tx.n;
                 out.race_tx.stamped = reuse_table->race_tx.stamped;
                 out.race_tx.wall_us =
@@ -2481,7 +2476,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 if (i) out.reuse_top_conflicts += ' ';
                 out.reuse_top_conflicts += top[i].second + "x" + std::to_string(top[i].first);
             }
-            if (respec != nullptr && cfg_.log_detail) out.chain_plan = chain_plan_of(*respec, rs);
+            if (respec != nullptr) out.chain_plan = chain_plan_of(*respec, rs);
             if (respec != nullptr) {
                 auto& r = out.us.respec;
                 auto us = [](uint64_t ns) { return static_cast<uint32_t>(std::min<uint64_t>(ns / 1000, UINT32_MAX)); };
@@ -2551,7 +2546,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             // on the pool's data, and misclassifying every transaction would say more
             // than it knows. Without a ReuseTable there are no run figures at all, so the
             // object is left unset rather than published with zeros nothing measured.
-            if (pool_warmed == nullptr || pool_warmed->size() != tx_count || !cfg_.log_detail || !reuse_table) return;
+            if (pool_warmed == nullptr || pool_warmed->size() != tx_count || !reuse_table) return;
             auto& ps = out.poolsplit;
             ps = Outcome::PoolSplit{};
             ps.valid = true;
@@ -2846,7 +2841,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         }
         // The workers' classes are complete here: the launcher has joined them (§1.7.1).
         // Relaxed loads of sums of relaxed adds; nothing copied with --log-detail off.
-        if (cfg_.log_detail) {
+        {
             auto us32 = [](uint64_t ns) { return static_cast<uint32_t>(std::min<uint64_t>(ns / 1000, UINT32_MAX)); };
             out.attrib.spec_mf = static_cast<uint32_t>(std::min<uint64_t>(sp.k_spec.mf.load(std::memory_order_relaxed), UINT32_MAX));
             out.attrib.spec_off_us = us32(sp.k_spec.off_ns.load(std::memory_order_relaxed));
@@ -3167,11 +3162,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         if (fold_threads > 0) {
             folds_cfg = make_parallel_folds(*pool_threads_, db_, node_cache, recorder_, fold_threads,
                                             fold_cache_hits, fold_cache_misses, plan.on_overlay(),
-                                            cfg_.log_detail ? &k_fold : nullptr,
-                                            cfg_.log_detail ? &sp.hist : nullptr);
+                                            &k_fold,
+                                            &sp.hist);
             folds_cfg.account_fold = acct_fold_on;
-            folds_cfg.acct_meter = cfg_.log_detail;
-            folds_cfg.stor_meter = cfg_.log_detail;
+            folds_cfg.acct_meter = true;
+            folds_cfg.stor_meter = true;
             folds_cfg.account_min_updates = cfg_.account_fold_min_updates;
             folds_cfg.account_fold_deletes = cfg_.acct_fold_deletes;
             folds_cfg.account_wrong_root = cfg_.test_hooks != nullptr && cfg_.test_hooks->account_fold_wrong_root;
@@ -3223,8 +3218,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
 
         auto& rc = held->rc.emplace(state);
         rc.set_node_sink(&sink_);
-        rc.set_acct_meter(cfg_.log_detail);
-        rc.set_stor_meter(cfg_.log_detail);
+        rc.set_acct_meter(true);
+        rc.set_stor_meter(true);
         if (fold_threads > 0) rc.set_parallel_folds(&folds_cfg);
         // collect_write_set reads the change journal and must run after the
         // check, which is what computes the storage roots (§8.3).
@@ -3462,7 +3457,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         out.majflt.fold = faults_between(mf_prefetch_end, faults.sample());
         // The fold's class and the block's cold-read histogram, complete with the check
         // (its tasks all joined inside it, §1.7.1/§1.7.3). Nothing copied with the flag off.
-        if (cfg_.log_detail) {
+        {
             out.attrib.fold_mf =
                 static_cast<uint32_t>(std::min<uint64_t>(k_fold.mf.load(std::memory_order_relaxed), UINT32_MAX));
             out.attrib.fold_off_us = static_cast<uint32_t>(
@@ -3729,7 +3724,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.flat_clears = fs.clears;
             out.flat_targeted = fs.targeted;
             out.flat_wt = fs.write_throughs;
-            if (cfg_.log_detail) {
+            {
                 // Pool rounds run between blocks: the interval since the previous line is theirs and the next block's.
                 using FC = FlatCache;
                 out.poolfill.valid = true;

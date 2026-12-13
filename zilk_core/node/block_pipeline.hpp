@@ -614,14 +614,6 @@ class BlockPipeline {
         //! --root-writes-only's after-reply check. random: per block. VALID line warm_reads 0/1; us.parts warm_ro/wr_keys/mf,
         //! warm_late_keys/us.
         bool warm_reads_late{false}, warm_reads_random{false};
-        //! How much of the VALID line to print (--log-detail): true, the full line (the
-        //! default, and the tests' line); false, the short one -- verdict, block,
-        //! arrival/exec, gas, witness bytes, txs, the cache hit/miss and reuse totals,
-        //! the us stretches, majflt. The detail members (us.parts with its ser_*,
-        //! respec_* and commit_* meters, coalesce, shared_load, db, and the other
-        //! per-mechanism figures) are what the analysis reads; docs/host-exec/valid-line.md
-        //! lists both shapes member by member.
-        bool log_detail{true};
         //! --p4-double-read (TEMP meter): the serial pass's flat-cache hits are looked up twice (us.parts dbl_*).
         bool p4_double_read{false};
         //! --rebase-acct: the account path's DB-answered probes sit in the flat stores (probe_slots.hpp) instead
@@ -639,7 +631,7 @@ class BlockPipeline {
         //! --spec-scout: a chain with a non-pool transaction runs first on a backend that never blocks -- a flat
         //! miss queues the key to the certain readers and answers a placeholder -- and a run that saw one is
         //! discarded and run again (spec_pass.cpp). Random: per block (VALID `scout`); auto: on while the EWMA of
-        //! the faulting cold reads' us per major fault, with hysteresis (scout_auto_step; needs log_detail).
+        //! the faulting cold reads' us per major fault, with hysteresis (scout_auto_step).
         enum class Scout : uint8_t { kOff, kOn, kRandom, kAuto };
         Scout spec_scout{Scout::kOff};
         unsigned spec_scout_readers{8};  //!< the certain pool's readers with the scout on (4 otherwise); in the reader budget
@@ -752,8 +744,7 @@ class BlockPipeline {
         BlockPipeline& p_;
     };
 
-    //! The config this pipeline was made with (read-only: EngineApi reads
-    //! log_detail to shape the VALID line).
+    //! The config this pipeline was made with (read-only).
     const Config& config() const noexcept { return cfg_; }
 
     //! --prewake's waker (null when off): the HTTP server calls request_start() at

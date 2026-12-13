@@ -91,8 +91,8 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
                     auto rt = overlay ? db.begin_read_overlay() : db.begin_read();  // this block's snapshot: on the overlay when the block is a batch block
                     if (!rt) return;
                     DbHostBackend be{db, *rt};
-                    be.set_detail(cfg.log_detail);
-                    be.set_static(cfg.log_detail ? &stat_bloom : nullptr);
+                    be.set_detail(true);
+                    be.set_static(&stat_bloom);
                     // --log-detail (§1.7.3): the task's cold-read histogram joins the block's
                     // on every way out (the backend is one task's own).
                     struct HistJoin {
@@ -105,7 +105,7 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
                     be.set_flat_cache(flat_reader);
                     be.set_memo_putter(read_memo);  // --read-memo
                     silkworm::RespecWorker worker{block, *cfg.chain, be, run.map(), anc_set->hashes,
-                                         cfg.log_detail ? &k_respec : nullptr};
+                                         &k_respec};
                     run.work(worker, respec_cancel,
                              cfg.test_hooks && cfg.test_hooks->respec_probe_for_test
                                  ? &cfg.test_hooks->respec_probe_for_test
@@ -116,7 +116,7 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
                     // where it would have executed the transaction.
                     if (run.round3()) {
                         silkworm::RespecWorker worker3{block, *cfg.chain, be, run.map3(), anc_set->hashes,
-                                          cfg.log_detail ? &k_respec : nullptr};
+                                          &k_respec};
                         run.work3(worker3, respec_cancel);
                     }
                 } catch (...) {
@@ -261,19 +261,18 @@ void SpecPass::worker(unsigned t) {
         {
             const uint64_t mf0 = thread_major_faults();
             const uint32_t jobs0 = wslot.warm.jobs;
-            spec_warmed.fetch_add(warm_queue->drain(classed(on_wr, 1), &wslot.warm, cfg.log_detail ? &k_warm : nullptr));
+            spec_warmed.fetch_add(warm_queue->drain(classed(on_wr, 1), &wslot.warm, &k_warm));
             warm_wr_done.fetch_add(wslot.warm.jobs - jobs0);
             warm_wr_mf.fetch_add(static_cast<uint32_t>(thread_major_faults() - mf0));
         }
         if (late_class) return;
         const uint64_t mf0 = thread_major_faults();
         const uint32_t jobs0 = wslot.warm.jobs;
-        spec_warmed.fetch_add(warm_late->drain(classed(on_ro, 0), &wslot.warm, cfg.log_detail ? &k_warm : nullptr));
+        spec_warmed.fetch_add(warm_late->drain(classed(on_ro, 0), &wslot.warm, &k_warm));
         warm_ro_done.fetch_add(wslot.warm.jobs - jobs0);
         warm_ro_mf.fetch_add(static_cast<uint32_t>(thread_major_faults() - mf0));
     };
     auto note_warm_end = [this] {
-        if (!cfg.log_detail) return;
         const int64_t now = clock::now().time_since_epoch().count();
         for (int64_t e = warm_end_ns.load(std::memory_order_relaxed);
              e < now && !warm_end_ns.compare_exchange_weak(e, now, std::memory_order_relaxed);) {
@@ -349,8 +348,8 @@ void SpecPass::worker(unsigned t) {
             auto rt = overlay ? db.begin_read_overlay() : db.begin_read();
             if (!rt) return;
             DbHostBackend be{db, *rt};
-            be.set_detail(cfg.log_detail);
-            be.set_static(cfg.log_detail ? &stat_bloom : nullptr);
+            be.set_detail(true);
+            be.set_static(&stat_bloom);
             // --log-detail (§1.7.3): the worker's cold-read histogram joins the block's on
             // every way out of the try block, the early returns included. Nothing is
             // summed without the flag (the backend never counted).
@@ -570,15 +569,13 @@ void SpecPass::worker(unsigned t) {
                 // when it begins after the serial pass has been released, which is what
                 // makes it a race execution. The test probe above stands in for the
                 // transaction's cost, so it is inside the meter.
-                const TaskMeter tm{cfg.log_detail
-                                       ? (pass_started.load(std::memory_order_relaxed) ? &k_race : &k_spec)
-                                       : nullptr};
+                const TaskMeter tm{pass_started.load(std::memory_order_relaxed) ? &k_race : &k_spec};
                 // --log-detail (§1.7.2): the same run's figures for the awaited capture --
                 // the entry samples are the meter's, and the run's cold reads are taken
                 // from the meter's own brackets, which carry no meter (the ReadStats
                 // windows cover the meter too). Written into the slot before publish(i);
                 // the pass reads them at a race wait.
-                const bool meas_tx = cfg.log_detail && reuse_table.has_value();
+                const bool meas_tx = reuse_table.has_value();
                 const DbHostBackend::MissRun ms0{meas_tx ? be.miss_run() : DbHostBackend::MissRun{}};
                 if (reuse_table) reuse_table->start(i);
                 if (th && th->spec_run_probe_for_test) th->spec_run_probe_for_test(i);
@@ -944,7 +941,7 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre, unsigned i
         }
         // --log-detail (plan 6 idea 0): each transaction's place in its chain, the left-out ones' as well. The serial
         // pass reads it into the no-capture rows, which print on the detail line only (serial_parts_json).
-        if (cfg.log_detail) {
+        {
             auto note_places = [&](std::span<const SpecChains::Chain> chains, bool over_cap) {
                 for (const auto& c : chains) {
                     const auto idx = plan.indices(c);
@@ -1007,7 +1004,7 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre, unsigned i
     // that was given none -- warms from the queues until they are empty and every worker has finished publishing, at
     // most Config::warm_width of them at a time (the others wait for a place). With --warm-reads late the read-only
     // queue is left for the after-reply drain.
-    race_cover = race_cover_on() && cfg.log_detail;  // Z6M_RACE_COVER: once per block, not per run
+    race_cover = race_cover_on();  // Z6M_RACE_COVER: once per block, not per run
     t_launch0 = clock::now();
     *prewarm_launcher = std::thread([this, W] {
         leave_engine_cpu(cfg.engine_cpu);  // not the engine's pin
@@ -1079,7 +1076,7 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre, unsigned i
     // The serial pass starts here: a worker transaction begun after this is a race
     // execution, and its meter goes to the race's class (§1.7.1). A task's own
     // classification tolerates the load racing its read, so relaxed.
-    if (cfg.log_detail) pass_started.store(true, std::memory_order_relaxed);
+    pass_started.store(true, std::memory_order_relaxed);
 }
 
 // Re-speculation (respec.hpp): the transactions whose first capture the serial pass would find stale are run again,

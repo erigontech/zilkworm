@@ -3068,7 +3068,6 @@ struct TxRig {
           uint32_t respec_delay_us = 0,
           bool acct_fold = BlockPipeline::Config{}.parallel_account_fold,
           uint8_t respec_rounds = 2, uint8_t witness_defer = 0, bool root_writes_only = false,
-          bool log_detail = true,
           const std::function<void(BlockPipeline::Config&)>& tune = {})
         : tmp{tag}, async{witness_defer == 2} {
         db = tmp.open();
@@ -3113,7 +3112,6 @@ struct TxRig {
         pc.root_writes_only = root_writes_only;
         hooks.reuse_fallback_every = fallback_every;
         pc.flat_cache_bytes = flat_bytes;
-        pc.log_detail = log_detail;
         // The node runs with both caches: they share the unwind and diff hooks and the re-run branches.
         pc.shared_node_cache_bytes = node_cache ? size_t{64} << 20 : 0;
         if (tune) tune(pc);
@@ -3174,14 +3172,13 @@ struct TxPair {
            uint8_t reuse_mode = 2, uint32_t respec_delay_us = 0,
            bool acct_fold = BlockPipeline::Config{}.parallel_account_fold,
            uint8_t respec_rounds = 2, uint8_t witness_defer = 0,
-           bool log_detail = true,
            const std::function<void(BlockPipeline::Config&)>& tune_cached = {})
         : plain{"tx_plain", 0, with_pool, /*node_cache=*/false, 0, /*respec=*/false, 2, 0,
                  BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false,
-                 log_detail},
+                 }),
           cached{"tx_cached", flat_bytes, with_pool, /*node_cache=*/true, cached_fallback_every,
                  respec, reuse_mode, respec_delay_us, acct_fold, respec_rounds, witness_defer,
-                 /*root_writes_only=*/false, log_detail, tune_cached} {
+                 /*root_writes_only=*/false, tune_cached} {
         for (uint64_t i = 1; i <= 5; ++i) signers.emplace_back(i);
         for (const auto& s : signers) universe.push_back(s.address);
         for (uint64_t i = 0; i < 12; ++i) {
@@ -3563,7 +3560,7 @@ TEST_CASE("BlockPipeline in no-commit mode defers the witness and runs root-writ
           "[node][flatcache][pipeline][root-writes-only][nocommit]") {
     const uint8_t defer_mode = GENERATE(uint8_t{1}, uint8_t{2});
     CAPTURE(defer_mode);
-    TxRig ref{"nc_ref", kAmple, false, true, true, 0, true, 2, 0, true, 2, defer_mode, true};
+    TxRig ref{"nc_ref", kAmple, false, true, 0, true, 2, 0, true, 2, defer_mode, true};
     // With the pool: its prewarm rounds read the overlay while the commit thread appends to it.
     TxRig nc{"nc_nc", kAmple, true, true, 0, true, 2, 0, true, 2, defer_mode, true, true,
              [](BlockPipeline::Config& c) {
@@ -3718,11 +3715,9 @@ TEST_CASE("BlockPipeline with --respec-plan-begin-early on applies the state the
         };
     };
     TxRig off{"psbe_off", kAmple, /*with_pool=*/false, /*node_cache=*/true, 0, /*respec=*/true, 2, 0,
-               BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, /*log_detail=*/true,
-               tune(false)};
+               BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, tune(false)};
     TxRig on{"psbe_on", kAmple, /*with_pool=*/false, /*node_cache=*/true, 0, /*respec=*/true, 2, 0,
-              BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, /*log_detail=*/true,
-              tune(true)};
+              BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, tune(true)};
 
     std::vector<Signer> signers;
     for (uint64_t i = 1; i <= 5; ++i) signers.emplace_back(i);
@@ -3787,11 +3782,9 @@ TEST_CASE("BlockPipeline with --sweep-in-wait on applies the state the flag-off 
     // so the wait's preparing runs on the block's captures whatever the machine's speed.
     const auto slow = [](uint32_t) { std::this_thread::sleep_for(std::chrono::microseconds(100)); };
     TxRig off{"sww_off", kAmple, /*with_pool=*/false, /*node_cache=*/true, 0, /*respec=*/true, 2, 0,
-              BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, /*log_detail=*/true,
-              tune(false)};
+              BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, tune(false)};
     TxRig on{"sww_on", kAmple, /*with_pool=*/false, /*node_cache=*/true, 0, /*respec=*/true, 2, 0,
-             BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, /*log_detail=*/true,
-             tune(true)};
+             BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, tune(true)};
     off.spec_run_probe = slow;
     on.spec_run_probe = slow;
 
@@ -3861,11 +3854,9 @@ TEST_CASE("BlockPipeline with --sweep-in-wait on, the race and the late sweep ap
     };
     const auto slow = [](uint32_t) { std::this_thread::sleep_for(std::chrono::microseconds(100)); };
     TxRig off{"swl_off", kAmple, /*with_pool=*/false, /*node_cache=*/true, 0, /*respec=*/true, 2, 0,
-              BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, /*log_detail=*/true,
-              tune(false)};
+              BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, tune(false)};
     TxRig on{"swl_on", kAmple, /*with_pool=*/false, /*node_cache=*/true, 0, /*respec=*/true, 2, 0,
-             BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, /*log_detail=*/true,
-             tune(true)};
+             BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, tune(true)};
     off.spec_run_probe = slow;
     on.spec_run_probe = slow;
 
@@ -4271,8 +4262,7 @@ TEST_CASE("--engine-pin-first-byte: execute() takes no pin and no unpin when the
     }
     TxPair pair{kAmple, /*with_pool=*/false, /*cached_fallback_every=*/0, /*respec=*/false, /*reuse_mode=*/2,
                  /*respec_delay_us=*/0, /*acct_fold=*/BlockPipeline::Config{}.parallel_account_fold,
-                 /*respec_rounds=*/2, /*witness_defer=*/0, /*log_detail=*/true,
-                 [engine_cpu](BlockPipeline::Config& pc) { pc.engine_cpu = engine_cpu; }};  // the pipeline would pin
+                 /*respec_rounds=*/2, /*witness_defer=*/0, [engine_cpu](BlockPipeline::Config& pc) { pc.engine_cpu = engine_cpu; }};  // the pipeline would pin
     std::mt19937_64 rng{99};
     std::vector<silkworm::Withdrawal> fund;
     for (size_t i = 0; i < pair.signers.size(); ++i) {
@@ -4339,7 +4329,7 @@ TEST_CASE("--engine-pin-first-byte: execute() takes no pin and no unpin when the
 TEST_CASE("Plan 4 meters over a pipeline: double read, re-exec classes, static cold misses, exec tail clocks",
           "[node][flatcache][pipeline][meter][p4]") {
     TxPair pair{kAmple, /*with_pool=*/false, 0, /*respec=*/true, 2, 0, BlockPipeline::Config{}.parallel_account_fold, 2, 0,
-                /*log_detail=*/true, [](BlockPipeline::Config& c) { c.p4_double_read = true; }};
+                [](BlockPipeline::Config& c) { c.p4_double_read = true; }};
     std::mt19937_64 rng{4242};
     std::vector<silkworm::Withdrawal> fund;
     for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
@@ -4416,97 +4406,6 @@ TEST_CASE("Plan 4 meters over a pipeline: double read, re-exec classes, static c
     CHECK(dbl_n > 0);  // the cached pipeline's flat cache hits in later blocks
     CHECK(dbl_first > 0);
     CHECK(st_acc <= of_acc);
-}
-
-TEST_CASE("The VALID line's short shape (--log-detail off) keeps the headline figures and drops the meters",
-          "[node][pipeline][engine][meter]") {
-    // --log-detail off: the short line is the full line minus the detail members -- us.parts
-    // (with its ser_*, respec_* and commit_* meters), coalesce, shared_load, db, pool_hits,
-    // pool_warmed and the other per-mechanism figures. What stays: the verdict's headline
-    // figures, the cache hit/miss and reuse totals, the us stretches and majflt. On (the
-    // default) the line is byte for byte the full one, which the tests above parse.
-    TxPair pair{kAmple, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/true, 2, 0,
-                /*acct_fold=*/false, /*respec_rounds=*/2, /*witness_defer=*/0,
-                /*log_detail=*/false};
-    std::mt19937_64 rng{23};
-    std::vector<silkworm::Withdrawal> fund;
-    for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
-    pair.run(fund, {});
-    pair.run({}, pair.chained_txs(rng, 9));  // warms the pipelines
-
-    const auto txs = pair.chained_txs(rng, 10);
-    const auto parent = pair.plain.header(pair.number);
-    const auto probe = pair.plain.pipe->execute(make_tx_block(parent, {}, txs, evmc::bytes32{}));  // learns the root
-    REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
-    const silkworm::Block block = make_tx_block(parent, {}, txs, probe.state_root);
-    EngineApi api{*pair.cached.pipe, *pair.cached.db, pair.cached.chain};
-    std::string reply, log;
-    {
-        CoutCapture capture;
-        reply = api.handle(new_payload_request(block).dump());
-        log = capture.text();
-    }
-    REQUIRE(nlohmann::json::parse(reply)["result"]["status"] == "VALID");
-
-    std::string line;
-    std::istringstream lines{log};
-    for (std::string l; std::getline(lines, l);) {
-        if (l.find("\"newPayload\":\"VALID\"") != std::string::npos) line = l;
-    }
-    REQUIRE_FALSE(line.empty());
-    const auto j = nlohmann::ordered_json::parse(line.substr(line.find('{')));
-    auto keys_of = [](const nlohmann::ordered_json& o) {
-        std::vector<std::string> keys;
-        for (auto it = o.begin(); it != o.end(); ++it) keys.push_back(it.key());
-        return keys;
-    };
-    // The skeleton, in the full line's order: verdict, block, arrival/exec, gas, witness bytes,
-    // the node cache's and the shared cache's hit/miss totals, txs, us, majflt last.
-    const auto top = keys_of(j);
-    REQUIRE(top.size() >= 11);
-    CHECK(top.front() == "newPayload");
-    CHECK(top[1] == "block");
-    CHECK(top[2] == "arrival_lag_ms");
-    CHECK(top[3] == "exec_ms");
-    CHECK(top[4] == "gas");
-    CHECK(top[5] == "witness_bytes");
-    CHECK(top[top.size() - 3] == "us");
-    CHECK(top[top.size() - 2] == "majflt");
-    CHECK(top.back() == "io");
-    for (const auto& k : {"cache_hits", "cache_misses", "shared_hits", "shared_misses", "txs"}) {
-        CAPTURE(k);
-        CHECK(std::count(top.begin(), top.end(), k) == 1);
-    }
-    // ...and nothing of the detail: the per-mechanism figures, the state figures and the
-    // meters are all gone, and "us" ends at its stretches.
-    for (const auto& k : {"io_stall", "io_stall_prefetch", "io_stall_prewarm", "io_stall_commit", "prefetched",
-                          "prewarm_keys", "spec_left", "witness_code_fallback", "node_cache", "shared_entries",
-                          "shared_bytes", "shared_load", "pool_hits", "pool_warmed", "db", "coalesce",
-                          "cp_cold_us", "flat_miss_absent",
-                          "poolsplit", "poolfill"}) {
-        CAPTURE(k);
-        CHECK(std::count(top.begin(), top.end(), k) == 0);
-    }
-    REQUIRE(j["us"].is_object());
-    const auto us = keys_of(j["us"]);
-    CHECK(us.back() == "reap_inline");
-    for (const auto& k : us) {
-        CAPTURE(k);
-        CHECK_FALSE(k == "parts");
-    }
-    // The account fold's split rides us.parts: none of its members is on the short line.
-    for (const auto& k : {"root_acct_hash_us", "root_acct_walk_us", "root_acct_nodes", "root_acct_db_reads",
-                          "root_acct_paths", "root_acct_early",
-                          "root_stor_fold_hash_us", "root_stor_fold_walk_us", "root_stor_fold_nodes",
-                          "root_stor_fold_db_reads", "root_stor_fold_accounts", "root_stor_fold_early"}) {
-        CAPTURE(k);
-        CHECK(line.find(k) == std::string::npos);
-    }
-    // The reuse totals stay (this block had captures to apply); the code cache's do when it saw traffic.
-    CHECK(j.contains("reuse"));
-    CHECK(j["reuse"].contains("ready"));
-    // The stretches that are there are numbers, as on the full line.
-    for (const auto& k : us) CHECK(j["us"][k].is_number_unsigned());
 }
 
 TEST_CASE("The --log-detail attribution: tclass, the awaited capture, the cold reads, the cgroup",
@@ -5404,7 +5303,6 @@ TEST_CASE("The awaited capture's db wait stays read-sized under a slow meter",
     // cost subtracted, so they stay the runs' too.
     TxPair pair{kAmple, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/false, 2, 0,
                 /*acct_fold=*/false, /*respec_rounds=*/2, /*witness_defer=*/0,
-                /*log_detail=*/true,
                 [](BlockPipeline::Config& pc) {
                     pc.spec_race = true;
                     pc.spec_race_reexec_max_gas = 1;  // any transaction's capture may be waited for
@@ -5484,203 +5382,6 @@ TEST_CASE("The awaited capture's db wait stays read-sized under a slow meter",
     const auto gas = j["race_tx_gas"].get<uint64_t>();
     CHECK(gas > 0);
     CHECK(j["race_tx_gas_used"].get<uint64_t>() <= gas);
-}
-
-TEST_CASE("The --log-detail off attribution: the short line carries none of it, the outcome none of it either",
-          "[node][pipeline][engine][meter]") {
-    TxPair pair{kAmple, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/true, 2, 0,
-                /*acct_fold=*/false, /*respec_rounds=*/2, /*witness_defer=*/0,
-                /*log_detail=*/false};
-    std::mt19937_64 rng{31};
-    std::vector<silkworm::Withdrawal> fund;
-    for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
-    pair.run(fund, {});
-    pair.run({}, pair.chained_txs(rng, 9));  // warms the pipelines
-
-    const auto nonces0 = pair.nonces;  // both blocks stand on the same parent state
-    const auto txs = pair.chained_txs(rng, 10);
-    const auto parent = pair.plain.header(pair.number);
-    const auto probe = pair.plain.pipe->execute(make_tx_block(parent, {}, txs, evmc::bytes32{}));
-    REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
-    const silkworm::Block block = make_tx_block(parent, {}, txs, probe.state_root);
-    EngineApi api{*pair.cached.pipe, *pair.cached.db, pair.cached.chain};
-    std::string reply, log;
-    {
-        CoutCapture capture;
-        reply = api.handle(new_payload_request(block).dump());
-        log = capture.text();
-    }
-    INFO("reply " << reply << "\nlog " << log);
-    REQUIRE(nlohmann::json::parse(reply)["result"]["status"] == "VALID");
-    std::string line;
-    std::istringstream lines{log};
-    for (std::string l; std::getline(lines, l);) {
-        if (l.find("\"newPayload\":\"VALID\"") != std::string::npos) line = l;
-    }
-    REQUIRE_FALSE(line.empty());
-    const auto j = nlohmann::ordered_json::parse(line.substr(line.find('{')));
-    // None of the four members, by name or as a group.
-    for (const auto& k : {"tclass", "coldmiss", "cp_cold_us", "flat_miss_absent", "refault", "mem", "race_tx_n",
-                          "race_tx_wall_us", "race_tx_majflt", "reexec_tx", "race_tx", "chain_plan",
-                          "ser_reexec_notqueued_never_n", "ser_reexec_notqueued_late_n", "poolsplit"}) {
-        CAPTURE(k);
-        CHECK_FALSE(j.contains(k));
-    }
-
-    // And the outcome the flag-off run built holds none of it: nothing was sampled.
-    // The plain pipeline never took the block the API answered (its head stands at the
-    // warm runs'), so the same parent carries the block whose outcome is read here --
-    // at the same nonces, which is why txs2 is generated after restoring them.
-    pair.nonces = nonces0;
-    const auto txs2 = pair.chained_txs(rng, 10);
-    const auto probe2 = pair.plain.pipe->execute(make_tx_block(parent, {}, txs2, evmc::bytes32{}));
-    REQUIRE(probe2.status == BlockPipeline::Outcome::Status::kInvalid);
-    const auto out = pair.plain.pipe->execute(make_tx_block(parent, {}, txs2, probe2.state_root));
-    INFO("out: " << out.validation_error);
-    REQUIRE(out.status == BlockPipeline::Outcome::Status::kValid);
-    CHECK(out.attrib.spec_mf == 0);
-    CHECK(out.attrib.spec_off_us == 0);
-    CHECK(out.attrib.respec_mf == 0);
-    CHECK(out.attrib.respec_off_us == 0);
-    CHECK(out.attrib.race_mf == 0);
-    CHECK(out.attrib.race_off_us == 0);
-    CHECK(out.attrib.warm_mf == 0);
-    CHECK(out.attrib.warm_off_us == 0);
-    CHECK(out.attrib.fold_mf == 0);
-    CHECK(out.attrib.fold_off_us == 0);
-    CHECK(out.attrib.engine_off_us == 0);
-    CHECK(out.race_tx.n == 0);
-    CHECK(out.reexec_tx.empty());  // the flag off keeps no re-exec rows
-    CHECK(out.race_rows.empty());  // nor race meter rows
-    CHECK_FALSE(out.chain_plan.has_value());
-    CHECK(out.us.ser.reexec_nq_never == 0);
-    CHECK(out.us.ser.reexec_nq_skipped == 0);
-    CHECK(out.us.ser.reexec_nq_late == 0);
-    CHECK(out.coldmiss.acc.n == 0);
-    CHECK(out.coldmiss.slot.n == 0);
-    CHECK(out.coldmiss.code.n == 0);
-    CHECK(out.coldmiss.node.n == 0);
-    CHECK_FALSE(out.poolsplit.valid);  // no marks with the flag off (and no pool here)
-    CHECK_FALSE(out.refault.valid);
-    CHECK_FALSE(out.mem.valid);
-    CHECK_FALSE(out.fa.valid);  // the fa meter read nothing either
-}
-
-TEST_CASE("--log-detail on: the fa meter is on the VALID line and the block ends as the flag-off run does",
-          "[node][pipeline][engine][meter][fa]") {
-    namespace fs = std::filesystem;
-    const fs::path dir = fs::temp_directory_path() / ("z6m_fa_pipe_" + std::to_string(::getpid()));
-    fs::remove_all(dir);
-    fs::create_directories(dir);
-    const auto put = [&](const char* name, const std::string& body) { std::ofstream{dir / name} << body; };
-    put("memory.stat", "pgsteal 1\npgscan 2\n");
-    put("memory.pressure", "some avg10=0.00 avg60=0.00 avg300=0.00 total=3\n"
-                           "full avg10=0.00 avg60=0.00 avg300=0.00 total=4\n");
-    put("io.stat", "259:0 rbytes=5 wbytes=0 rios=6 wios=0\n");
-    put("dev_stat", "10 0 5000 400 2 0 2048 0 0 0 0 0 0 0 0 1 2\n");
-
-    struct RigPair {
-        TxRig off, on;
-        uint64_t number{1};
-        std::vector<uint64_t> nonces;
-        std::vector<Signer> signers;
-        std::vector<evmc::address> recipients, universe;
-
-        explicit RigPair(const std::string& fa_dir)
-            : off{"fa_off", kAmple, /*with_pool=*/false, /*node_cache=*/true, 0,
-                  /*respec=*/true, 2, 0, /*acct_fold=*/true, /*respec_rounds=*/2, /*witness_defer=*/0,
-                  /*root_writes_only=*/false, /*log_detail=*/false},
-              on{"fa_on", kAmple, /*with_pool=*/false, /*node_cache=*/true, 0,
-                 /*respec=*/true, 2, 0, /*acct_fold=*/true, /*respec_rounds=*/2, /*witness_defer=*/0,
-                 /*root_writes_only=*/false, /*log_detail=*/true} {
-            on.hooks.fa_dir = fa_dir;  // the pipeline holds the pointer: read at each execute()
-            on.hooks.fa_dev_stat = (fs::path(fa_dir) / "dev_stat").string();
-            for (uint64_t i = 1; i <= 5; ++i) signers.emplace_back(i);
-            for (const auto& sg : signers) universe.push_back(sg.address);
-            for (uint64_t i = 0; i < 12; ++i) {
-                recipients.push_back(addr(500 + i));
-                universe.push_back(recipients.back());
-            }
-            universe.push_back(addr(7));
-            nonces.assign(signers.size(), 0);
-        }
-
-        std::vector<silkworm::Transaction> random_txs(std::mt19937_64& rng, size_t n) {
-            std::vector<silkworm::Transaction> txs;
-            for (size_t i = 0; i < n; ++i) {
-                const size_t sg = rng() % signers.size();
-                txs.push_back(transfer(signers[sg], nonces[sg]++, recipients[rng() % recipients.size()],
-                                       1 + rng() % 1000));
-            }
-            return txs;
-        }
-
-        //! The same block on both: the root, the witness and the post-state must be the off run's.
-        void run(const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs) {
-            const auto parent = off.header(number);
-            REQUIRE(parent == on.header(number));
-            const auto probe = off.pipe->execute(make_tx_block(parent, w, txs, evmc::bytes32{}));
-            REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
-            const auto a = off.pipe->execute(make_tx_block(parent, w, txs, probe.state_root));
-            INFO("off: " << a.validation_error);
-            REQUIRE(a.status == BlockPipeline::Outcome::Status::kValid);
-            const auto b = on.pipe->execute(make_tx_block(parent, w, txs, probe.state_root));
-            INFO("on: " << b.validation_error);
-            REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
-            ++number;
-            CHECK(b.state_root == a.state_root);
-            CHECK(on.witness(number) == off.witness(number));
-            CHECK_FALSE(on.witness(number).empty());
-            CHECK(on.state(universe) == off.state(universe));
-            CHECK_FALSE(a.fa.valid);  // the flag off samples nothing
-            CHECK(b.fa.valid);       // the window ran (the fake cgroup dir opened)
-        }
-    };
-
-    RigPair pair{dir.string()};
-    std::mt19937_64 rng{89};
-    std::vector<silkworm::Withdrawal> fund;
-    for (size_t i = 0; i < pair.signers.size(); ++i)
-        fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
-    pair.run(fund, {});
-    pair.run({}, pair.random_txs(rng, 9));
-    pair.run({}, pair.random_txs(rng, 10));
-
-    // The on pipeline's line carries the eight members, each once.
-    const auto txs = pair.random_txs(rng, 10);
-    const auto parent = pair.on.header(pair.number);
-    const auto probe = pair.on.pipe->execute(make_tx_block(parent, {}, txs, evmc::bytes32{}));
-    REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
-    const silkworm::Block block = make_tx_block(parent, {}, txs, probe.state_root);
-    EngineApi api{*pair.on.pipe, *pair.on.db, pair.on.chain};
-    std::string reply, log;
-    {
-        CoutCapture capture;
-        reply = api.handle(new_payload_request(block).dump());
-        log = capture.text();
-    }
-    INFO("reply " << reply << "\nlog " << log);
-    REQUIRE(nlohmann::json::parse(reply)["result"]["status"] == "VALID");
-    std::string line;
-    std::istringstream lines{log};
-    for (std::string l; std::getline(lines, l);) {
-        if (l.find("\"newPayload\":\"VALID\"") != std::string::npos) line = l;
-    }
-    REQUIRE_FALSE(line.empty());
-    const auto j = nlohmann::ordered_json::parse(line.substr(line.find('{')));
-    REQUIRE(j.contains("fa"));
-    for (const auto& k : {"rq_us", "rios", "rmib", "off_us_per_fault", "kib_per_fault", "steal", "scan", "psi_some_us",
-                           "dev"}) {
-        CAPTURE(k);
-        CHECK(j["fa"].contains(k));
-    }
-    CHECK(j["fa"].size() == 9);
-    for (const auto& k : {"r", "r_us", "w_mib", "flush", "ep"}) {
-        CAPTURE(k);
-        CHECK(j["fa"]["dev"].contains(k));
-    }
-    CHECK(j["fa"]["dev"].size() == 5);
-    fs::remove_all(dir);
 }
 
 TEST_CASE("fa meter: a fallback block's window is the whole outer execute, its re-run included",
@@ -5962,8 +5663,7 @@ TEST_CASE("--sweep-meter: the plan sweep's split is on the VALID line and inside
           "[node][respec][pipeline][engine][meter]") {
     TxPair pair{kAmple, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/true, /*reuse_mode=*/2,
                  /*respec_delay_us=*/0, BlockPipeline::Config{}.parallel_account_fold, /*respec_rounds=*/2,
-                 /*witness_defer=*/0, /*log_detail=*/true,
-                 [](BlockPipeline::Config& c) { (void)c; }};
+                 /*witness_defer=*/0, [](BlockPipeline::Config& c) { (void)c; }};
     std::mt19937_64 rng{17};
     std::vector<silkworm::Withdrawal> fund;
     for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
@@ -6030,8 +5730,7 @@ TEST_CASE("the coldmiss histogram counts the serial side once", "[node][pipeline
     // block's only account reader. A second join at the exec stretch's end would double it.
     const FoldThreads fold_threads{0};
     TxRig rig{"coldmiss-once", kAmple, /*with_pool=*/false, /*node_cache=*/false, 0, /*respec=*/false, /*reuse_mode=*/0, 0, /*acct_fold=*/false, 2, 0,
-              /*root_writes_only=*/false, /*log_detail=*/true,
-              [](BlockPipeline::Config& pc) { pc.prewarm_threads = 1; }};
+              /*root_writes_only=*/false, [](BlockPipeline::Config& pc) { pc.prewarm_threads = 1; }};
     std::vector<Signer> signers;
     for (uint64_t i = 1; i <= 2; ++i) signers.emplace_back(i);
     std::vector<silkworm::Withdrawal> fund;
@@ -6062,8 +5761,7 @@ TEST_CASE("flat_miss_absent counts the serial misses that found no row", "[node]
     // and the engine share is the absent reads of db_accounts, not all of them.
     const FoldThreads fold_threads{0};
     TxRig rig{"flatmiss-absent", kAmple, /*with_pool=*/false, /*node_cache=*/false, 0, /*respec=*/false, /*reuse_mode=*/0, 0, /*acct_fold=*/false, 2, 0,
-              /*root_writes_only=*/false, /*log_detail=*/true,
-              [](BlockPipeline::Config& pc) { pc.prewarm_threads = 1; }};
+              /*root_writes_only=*/false, [](BlockPipeline::Config& pc) { pc.prewarm_threads = 1; }};
     std::vector<Signer> signers;
     for (uint64_t i = 1; i <= 2; ++i) signers.emplace_back(i);
     std::vector<silkworm::Withdrawal> fund;
@@ -6611,7 +6309,7 @@ TEST_CASE("BlockPipeline with --early-storage-fold: a good block takes no re-run
     const Signer callers[]{Signer{31}, Signer{32}, Signer{33}, Signer{34}};
     const evmc::address contract = silkworm::create_address(creator.address, 0);
     auto tune_off = [](BlockPipeline::Config& pc) { pc.ancestor_cache = false; };
-    TxRig off{"early_ctl_off", 0, false, true, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true, true, tune_off};
+    TxRig off{"early_ctl_off", 0, false, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true, true, tune_off};
     TxRig on{"early_ctl_on", 0, false, true, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true, true,
              [&](BlockPipeline::Config& pc) { tune_off(pc); pc.early_storage_fold = true; }};
     auto tx_base = [](uint64_t nonce, uint64_t gas) {
@@ -6689,7 +6387,7 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the check's wait names the f
     const Signer callers[]{Signer{31}, Signer{32}, Signer{33}, Signer{34}};
     const evmc::address contract = silkworm::create_address(creator.address, 0);
     auto tune_off = [](BlockPipeline::Config& pc) { pc.ancestor_cache = false; };
-    TxRig off{"early_wait_off", 0, false, true, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true, true, tune_off};
+    TxRig off{"early_wait_off", 0, false, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true, true, tune_off};
     TxRig on{"early_wait_on", 0, false, true, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true, true,
              [&](BlockPipeline::Config& pc) { tune_off(pc); pc.early_storage_fold = true; }};
     on.hooks.early_fold_hold_for_test = true;  // no settle: the check waits, and the meters say so
@@ -6759,7 +6457,7 @@ TEST_CASE("BlockPipeline with --fold-parts: large early folds run as parts and e
     const Signer callers[]{Signer{31}, Signer{32}, Signer{33}, Signer{34}, Signer{35}, Signer{36}};
     const evmc::address contract = silkworm::create_address(creator.address, 0);
     auto tune_off = [](BlockPipeline::Config& pc) { pc.ancestor_cache = false; pc.early_storage_fold = true; };
-    TxRig off{"parts_off", kAmple, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true, tune_off};
+    TxRig off{"parts_off", kAmple, false, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true, tune_off};
     TxRig on{"parts_on", kAmple, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
              [&](BlockPipeline::Config& pc) { tune_off(pc); pc.fold_parts = true; }};
     if (delay == 0) {
@@ -6842,7 +6540,7 @@ TEST_CASE("BlockPipeline with --early-fold-threads 6: the same blocks as with 3,
     const evmc::address contract_a = silkworm::create_address(creator_a.address, 0);
     const evmc::address contract_b = silkworm::create_address(creator_b.address, 0);
     auto tune = [](BlockPipeline::Config& pc) { pc.ancestor_cache = false; };
-    TxRig off{"threads_off", kAmple, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
+    TxRig off{"threads_off", kAmple, false, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
              tune};
     TxRig three{"threads_3", kAmple, false, true, true, 0, false, 2, 0, true, 2, 2, true, true,
                 [&](BlockPipeline::Config& pc) { tune(pc); pc.early_storage_fold = true; pc.early_fold_threads = 3; }};
@@ -6912,7 +6610,7 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the awaited fold's slots by 
     const Signer callers[]{Signer{71}, Signer{72}, Signer{73}, Signer{74}};
     const evmc::address contract = silkworm::create_address(creator.address, 0);
     auto tune_off = [](BlockPipeline::Config& pc) { pc.ancestor_cache = false; };
-    TxRig off{"kinds_off", 0, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true, tune_off};
+    TxRig off{"kinds_off", 0, false, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true, tune_off};
     TxRig on{"kinds_on", 0, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
              [&](BlockPipeline::Config& pc) { tune_off(pc); pc.early_storage_fold = true; }};
     on.hooks.early_fold_hold_for_test = true;  // no settle: the check waits on the fold
@@ -6973,7 +6671,7 @@ TEST_CASE("BlockPipeline with --fold-warm: a started fold's slots are warmed, a 
     const Signer callers[]{Signer{31}, Signer{32}, Signer{33}, Signer{34}, Signer{35}, Signer{36}};
     const evmc::address contract = silkworm::create_address(creator.address, 0);
     auto tune_off = [](BlockPipeline::Config& pc) { pc.ancestor_cache = false; pc.early_storage_fold = true; };
-    TxRig off{"warm_off", kAmple, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
+    TxRig off{"warm_off", kAmple, false, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
              tune_off};
     TxRig on{"warm_on", kAmple, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
              [&](BlockPipeline::Config& pc) {
@@ -7048,7 +6746,7 @@ TEST_CASE("BlockPipeline with --fold-warm: the same blocks end as they do with t
     const Signer callers[]{Signer{31}, Signer{32}, Signer{33}, Signer{34}, Signer{35}, Signer{36}};
     const evmc::address contract = silkworm::create_address(creator.address, 0);
     auto tune = [](BlockPipeline::Config& pc) { pc.ancestor_cache = false; pc.early_storage_fold = true; };
-    TxRig off{"warm_id_off", kAmple, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
+    TxRig off{"warm_id_off", kAmple, false, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
              tune};
     TxRig on{"warm_id_on", kAmple, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
              [&](BlockPipeline::Config& pc) {
@@ -7122,7 +6820,7 @@ TEST_CASE("BlockPipeline with --warm-yield: the same blocks end as they do with 
         pc.ancestor_cache = false;
         pc.warm_width = 1;  // the warming walks one path at a time: the slow tail crosses the prefetch's start
     };
-    TxRig off{"wy_id_off", kAmple, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
+    TxRig off{"wy_id_off", kAmple, false, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
               tune};
     TxRig on{"wy_id_on", kAmple, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
              [&](BlockPipeline::Config& pc) {
@@ -7864,7 +7562,7 @@ TEST_CASE("BlockPipeline with the hot-state flags on answers transactions as it 
     };
     TxPair pair{kTight, /*with_pool=*/true, /*cached_fallback_every=*/0, /*respec=*/false, /*reuse_mode=*/2,
                 /*respec_delay_us=*/0, /*acct_fold=*/false, /*respec_rounds=*/2, /*witness_defer=*/0,
-                /*log_detail=*/true, tune};
+                tune};
     REQUIRE(pair.cached.pipe->flat_cache().policy() == CachePolicy::kS3Fifo);
     // refresh_head() at construction binds (and drops) the empty cache: the
     // clears the checks below discount.
@@ -7903,10 +7601,9 @@ TEST_CASE("BlockPipeline with --spec-scout on: transfers and contract calls end 
     std::atomic<uint64_t> placeholders{0};
     std::atomic<bool> on_engine{false};
     const auto engine_thread = std::this_thread::get_id();
-    TxRig off{"scout_off", flat, false, true, true, 0, respec};
+    TxRig off{"scout_off", flat, false, true, 0, respec};
     TxRig on{"scout_on", flat, false, true, true, 0, respec, 2, 0, BlockPipeline::Config{}.parallel_account_fold, 2, 0,
-             /*root_writes_only=*/false, /*log_detail=*/true,
-             [](BlockPipeline::Config& pc) { pc.spec_scout = BlockPipeline::Config::Scout::kOn; }};
+             /*root_writes_only=*/false, [](BlockPipeline::Config& pc) { pc.spec_scout = BlockPipeline::Config::Scout::kOn; }};
     on.hooks.scout_placeholder_for_test = [&] {
         placeholders.fetch_add(1, std::memory_order_relaxed);
         if (std::this_thread::get_id() == engine_thread) on_engine.store(true);

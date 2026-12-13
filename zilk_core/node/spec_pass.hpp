@@ -345,7 +345,7 @@ struct SpecPass {
     //! `rwo`: the block is --root-writes-only, so the fold reads no read-only path: a now-mode read-only drain is cut too.
     void join_launcher(bool rwo = false) {
         stop_stream();  // its thread is a producer the drains below wait for
-        if (cfg.log_detail && chain_warm_stop.load(std::memory_order_relaxed) == 0) {
+        if (chain_warm_stop.load(std::memory_order_relaxed) == 0) {
             join_stop_ns.store(clock::now().time_since_epoch().count(), std::memory_order_relaxed);
         }
         chain_warm_stop.store(1, std::memory_order_relaxed);  // a warm-only run is moot past the serial pass

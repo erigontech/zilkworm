@@ -988,7 +988,6 @@ struct RigOptions {
     bool read_memo{false};           //!< Config::read_memo
     BlockPipeline::Config::Scout scout{BlockPipeline::Config::Scout::kOff};  //!< Config::spec_scout
     uint32_t scout_miss_budget{0};   //!< Config::spec_scout_miss_budget
-    bool log_detail{true};           //!< Config::log_detail
 };
 
 //! A pipeline as the node runs it (speculative workers with reuse and deltas), over a database that holds block 1.
@@ -1068,7 +1067,6 @@ struct Rig {
         pc.ancestor_cache = o.ancestor_cache;
         pc.spec_scout = o.scout;
         pc.spec_scout_miss_budget = o.scout_miss_budget;
-        pc.log_detail = o.log_detail;
         pc.test_hooks = &hooks;
         hooks.spec_run_probe_for_test = [p = probe](size_t i) { p->ran(i); };
         hooks.chain_warm_probe_for_test = [p = probe](size_t i, bool done) { p->warmed(i, done); };
@@ -1824,37 +1822,6 @@ TEST_CASE("BlockPipeline: a chain beyond a worker's share is left out whole, one
             CHECK(t.over_cap == (in_x ? 1u : 0u));
         }
         CHECK(top == std::set<uint32_t>{2, 3, 5});
-    }
-}
-
-TEST_CASE("BlockPipeline: the top-nocap rows are kept without --log-detail", "[node][spec][pipeline][nocap]") {
-    // One sender's two transactions declare 20,000,000 each: over either worker's share, so the pass leaves the chain
-    // out whole and runs both itself. The rows are the serial meter's, not --log-detail's: they must name them with
-    // the reads they made, and no transition time (that clock is --log-detail's alone).
-    Rigs rigs;
-    rigs.add("nocap_nodetail", {.workers = 2, .log_detail = false});
-    std::vector<evmc::address> who_;
-    for (uint64_t i = 0; i < 3; ++i) who_.push_back(acct(700 + i));
-    rigs.universe = who_;
-    rigs.fund(who_);
-    const std::vector<silkworm::Transaction> txs{
-        make_tx(who_[0], 0, acct(9100), 1, 20'000'000),
-        make_tx(who_[0], 1, acct(9101), 1, 20'000'000),
-        make_tx(who_[1], 0, acct(9102), 1, 5'000'000),
-        make_tx(who_[2], 0, acct(9103)),  // the pipeline speculates a block of four or more transactions
-    };
-    const auto outs = rigs.run_valid({}, txs);
-    const auto& o = outs[0];
-    CHECK(o.us.ser.nocap_n == 2);
-    CHECK(o.us.ser.nocap_top_n == 2);
-    for (uint32_t k = 0; k < o.us.ser.nocap_top_n; ++k) {
-        const auto& t = o.us.ser.nocap_top[k];
-        INFO("top " << k << ": tx " << t.index << ", db " << t.db_us << " us, first " << t.first);
-        CHECK(t.index == k);       // the over-cap chain's two, in index order
-        CHECK(t.first > 0);        // its reads reached the backend: nothing was captured for it
-        CHECK(t.mdbx > 0);         // and the database answered them (db_us rounds to 0 on a warm store)
-        CHECK(t.evm_us == 0);      // no --log-detail, so no transition clock
-        if (k > 0) CHECK(o.us.ser.nocap_top[k - 1].cost() >= t.cost());  // costliest first
     }
 }
 

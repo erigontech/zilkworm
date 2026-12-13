@@ -67,7 +67,7 @@ void BlockPipeline::pool_loop_() {
         if (executing_.load() || pool_ == nullptr || cfg_.chain == nullptr) continue;
         if (!window_open()) continue;
         const HeadInfo head = this->head();
-        if (cfg_.mem_pressure_adapt && !cfg_.log_detail && head.number != probed_head) {
+        if (cfg_.mem_pressure_adapt && head.number != probed_head) {
             probed_head = head.number;
             (void)take_refault();  // feeds the pressure detector, a block late and off the engine thread
         }
