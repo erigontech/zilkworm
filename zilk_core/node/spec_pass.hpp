@@ -38,6 +38,7 @@
 #include <zilk_core/core/protocol/validation.hpp>  // pre_validate_transaction
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/core/types/transaction.hpp>
+#include <zilk_core/node/cap_adapt.hpp>
 #include <zilk_core/node/nocap_ahead.hpp>
 #include <zilk_core/node/arm_draw.hpp>
 #include <zilk_core/node/block_pipeline.hpp>  // BlockPipeline (Config, TestHooks, Outcome), AncestorSet
@@ -117,6 +118,29 @@ inline bool respec_enabled(const BlockPipeline::Config& c) noexcept {
 inline std::optional<uint32_t> exec_cap_us_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
     if (c.exec_start_cap_us_choices.empty()) return c.exec_start_cap_us;
     return c.exec_start_cap_us_choices[exec_start_cap_arm(number, c.exec_start_cap_us_choices.size())];
+}
+
+//! --exec-start-cap random|adapt: the block's cap from CapAdapt's levels; unset under the fixed mode (the
+//! fixed/choices/ms path decides). level/bucket are the VALID line's cap fields.
+struct ExecCapChoice {
+    std::optional<uint32_t> us;
+    uint8_t arm{0}, level{0}, bucket{0};
+};
+
+inline ExecCapChoice exec_cap_choice(const BlockPipeline::Config& c, const CapAdapt& adapt, uint64_t number,
+                                       uint64_t gas) noexcept {
+    ExecCapChoice ch;
+    if (c.exec_start_cap == BlockPipeline::Config::CapMode::kFixed) return ch;
+    ch.bucket = static_cast<uint8_t>(CapAdapt::bucket(gas));
+    if (c.exec_start_cap == BlockPipeline::Config::CapMode::kRandom) {
+        ch.arm = 1;
+        ch.level = static_cast<uint8_t>(exec_start_cap_arm(number, CapAdapt::kLevels));
+    } else {
+        ch.arm = 2;
+        ch.level = static_cast<uint8_t>(adapt.pick(cap_adapt_coin(number), ch.bucket));
+    }
+    ch.us = CapAdapt::level_us(ch.level);
+    return ch;
 }
 
 //! --io-width-choices: the block's cap on the prefetch readers and warm threads that take work (its own salted hash of
@@ -259,7 +283,7 @@ struct SpecPass {
              std::vector<evmc::bytes32>& skip_source, std::vector<prefetch::PathJob>& jobs,
              std::optional<SpecChains>& chains, prefetch::NodeCache& cache, std::optional<silkworm::ReuseTable>& table,
              std::optional<prefetch::WarmQueue>& queue, std::optional<prefetch::WarmQueue>& queue_late,
-             std::optional<silkworm::RespecRun>& rerun,
+             std::optional<silkworm::RespecRun>& rerun, CapAdapt& cap_adapt_ref,
              const std::shared_ptr<const AncestorSet>& ancestors, const HostDb::Overlay* overlay_p)
         : prewarm_launcher{launcher},
           respec_launcher{respec_thread},
@@ -279,6 +303,7 @@ struct SpecPass {
           warm_queue{queue},
           warm_late{queue_late},
           respec{rerun},
+          cap_adapt{cap_adapt_ref},
           anc_set{ancestors},
           overlay{overlay_p} {}
 
@@ -409,6 +434,7 @@ struct SpecPass {
     Block& block;
     const FlatCache::Reader& flat_reader;
     BlockPipeline::Outcome& out;
+    CapAdapt& cap_adapt;  //!< --exec-start-cap adapt: the pipeline's learning state, carried across blocks
     prefetch::SharedNodeCache* shared{nullptr};  //!< the cross-block cache, or null (the warming reads it, so does the prefetch)
     std::vector<evmc::bytes32>& skip_prewarm;  //!< the pipeline's queue of heads already warmed (the launch consumes it)
     std::vector<prefetch::PathJob>& spec_jobs;  //!< the workers' read set (prefetch consumes it after the join)

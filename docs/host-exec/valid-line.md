@@ -69,7 +69,8 @@ strict thresholds), printed so the windows stop re-deriving it. 1 = stalled,
 |---|---|
 | `prefetched` | trie positions the prefetch touched |
 | `prewarm_keys` | trie paths the speculative pass produced |
-| `cap_us` | the serial-pass release cap asked for this block (`--exec-start-cap-us`, or the one `--exec-start-cap-us-choices` drew), counted from the start of the speculation stage, so read `us.spec_setup` beside it. Absent when neither flag is given, and on a block that is not speculated |
+| `cap_us` | the serial-pass release cap asked for this block (`--exec-start-cap-us`, or the one `--exec-start-cap-us-choices` drew), counted from the start of the speculation stage, so read `us.spec_setup` beside it. Absent when neither flag is given, and on a block that is not speculated. Under `--exec-start-cap random\|adapt`: the level drawn or learned |
+| `cap_arm`, `cap_level`, `cap_bucket` | `--exec-start-cap random\|adapt` only, on speculated blocks: the arm (1 random, 2 adapt), the level's index (0..3, i.e. 750/1000/1500/2000 us) and the block's header-gasUsed bucket (0..7, log-spaced over 8..64 Mi gas) |
 | `io_w` | the width `--io-width-choices` drew for this block (a hash of its number, own salt): the most prefetch readers and warm threads that took work; the rest idled. Absent without the flag. Read `us.parts` `warm_width` for the warming's and `warm_peak` for the paths warmed at once |
 | `late_sweep` | 0 or 1: the block's `--respec-late-sweep random` draw (a hash of its number, independent of the cap's). Present only under `random`, on blocks that are speculated; the sweep runs only with the race and `--respec` |
 | `respec_plan_early` | 0 or 1: the block's `--respec-plan-begin-early` arm (on: 1; random: a hash of its number, own salt). Present with the flag on or random; 1: the plan's set-up ran in the spec barrier's wait, so `respec_begin_us` is off the engine thread's path (a plan that then could not run is undone) |

@@ -509,7 +509,11 @@ struct Outcome {
     //! released (0 = it waited for all of them).
     size_t spec_left{0};
     //! The release cap asked for by --exec-start-cap-us(-choices) for this block; unset when neither is given.
+    //! Under --exec-start-cap random|adapt: the level drawn or learned instead.
     std::optional<uint32_t> exec_cap_us;
+    //! --exec-start-cap random|adapt: the arm (1 random, 2 adapt), the level's index (0..3) and the block's gas
+    //! bucket (0..7); unset under the fixed mode.
+    std::optional<uint8_t> cap_arm, cap_level, cap_bucket;
     //! The width --io-width-choices drew for this block (the cap on its prefetch readers and warm threads); unset
     //! without the flag.
     std::optional<unsigned> io_w;

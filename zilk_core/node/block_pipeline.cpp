@@ -2071,8 +2071,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                            respec_pool_.get(), block, flat_reader, out,
                                            shared_nodes_.enabled() ? &shared_nodes_ : nullptr, skip_prewarm_,
                                            held->spec_jobs, held->spec_chains, held->node_cache, held->reuse_table,
-                                           held->warm_queue, held->warm_late_queue, held->respec, held->anc_set,
-                                           plan.on_overlay() ? db_.overlay() : nullptr);
+                                           held->warm_queue, held->warm_late_queue, held->respec, cap_adapt_,
+                                           held->anc_set, plan.on_overlay() ? db_.overlay() : nullptr);
         if (read_memo_ && read_memo_->open()) sp.read_memo = read_memo_.get();
         if (cfg_.log_detail) {
             for (const auto& tx : block.transactions) {
@@ -2743,6 +2743,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
 
         out.us.exec = us_since(t_run);
         out.us.xt_rest_us = us_since(t_stop1);
+        // --exec-start-cap adapt: the score of the level this block ran (us.prewarm includes the cap's wait).
+        if (out.cap_level) {
+            cap_adapt_.observe(*out.cap_bucket, *out.cap_level, uint64_t{out.us.prewarm} + out.us.exec,
+                               block.header.number);
+        }
         {
             const auto& rs = backend.read_stats();
             out.db_accounts = rs.accounts;
