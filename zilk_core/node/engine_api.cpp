@@ -1574,6 +1574,8 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                        : std::string{}) +
                                 (job.out.nocap_ahead_arm ? ",\"nocap_ahead\":" + std::to_string(*job.out.nocap_ahead_arm ? 1 : 0)
                                                         : std::string{}) +
+                                (job.out.pcache_arm ? ",\"pcache\":" + std::to_string(*job.out.pcache_arm ? 1 : 0)
+                                                    : std::string{}) +
                                 (job.out.pool_senders_arm ? ",\"pool_senders\":" + std::to_string(*job.out.pool_senders_arm ? 1 : 0)
                                                          : std::string{}) +
                                 (job.out.warm_reads_arm ? ",\"warm_reads\":" + std::to_string(*job.out.warm_reads_arm ? 1 : 0)
@@ -1806,6 +1808,12 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                            ",\"nocap_ahead_us\":" + std::to_string(job.out.us.nocap_ahead_us) +
                                            ",\"nocap_ahead_cpu_us\":" + std::to_string(job.out.us.nocap_ahead_cpu_us) +
                                            ",\"nocap_ahead_stop_us\":" + std::to_string(job.out.us.nocap_ahead_stop_us)
+                                     : std::string{}) +
+                                // --precompile-cache on or random only: calls answered from it, their gas, stores.
+                                (job.out.pcache_arm
+                                     ? ",\"pcache_hits\":" + std::to_string(job.out.us.pcache_hits) +
+                                           ",\"pcache_hit_gas\":" + std::to_string(job.out.us.pcache_hit_gas) +
+                                           ",\"pcache_stores\":" + std::to_string(job.out.us.pcache_stores)
                                      : std::string{}) +
                                 // --pool-senders: the senders the pool gave the front pass, and the
                                 // 1/64 recomputes that disagreed (a wrong sender never stands).

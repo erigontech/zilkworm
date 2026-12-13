@@ -682,6 +682,10 @@ class BlockPipeline {
         bool nocap_ahead{false}, nocap_ahead_random{false};
         unsigned nocap_ahead_threads{16};
         uint64_t nocap_ahead_min_gas{1'000'000};
+        //! --precompile-cache: precompile calls priced >= precompile_cache_min_gas answered by input across blocks
+        //! (core/crypto/precompile_cache.hpp). Off on a re-run. Random: per block, VALID line `pcache`.
+        bool precompile_cache{false}, precompile_cache_random{false};
+        uint64_t precompile_cache_min_gas{50'000};
         uint64_t chain_warm_min_gas{1'000'000}, chain_warm_chain_gas{8'000'000};
         //! --pool-senders: the front pass takes the sender the pool recovered when it admitted a
         //! transaction instead of recovering it again -- the hash is keccak of the transaction's own
