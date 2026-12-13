@@ -3999,6 +3999,224 @@ TEST_CASE("Respec: the version map says what the serial application of the captu
     }
 }
 
+// ---- --sweep-in-wait: the same captures planned twice -----------------------------------------
+
+//! The accounts and slots a plan's map is compared on: every one the parent, the coinbase and the captures name, and a
+//! few slots of the token accounts.
+std::set<address> plan_addrs(const Scenario& sc, const Captures& caps) {
+    std::set<address> addrs{sc.coinbase};
+    for (const auto& [a, acct] : sc.parent) addrs.insert(a);
+    for (const auto& c : caps) {
+        if (!c) continue;
+        for (const auto& r : c->accounts) addrs.insert(r.addr);
+        for (const auto& r : c->slots) addrs.insert(r.addr);
+        for (const auto& m : c->diff.modified_accounts) addrs.insert(m.addr);
+        for (const auto& a : c->diff.deleted_accounts) addrs.insert(a);
+    }
+    return addrs;
+}
+
+std::set<std::pair<address, bytes32>> plan_keys(const Scenario& sc, const Captures& caps) {
+    std::set<std::pair<address, bytes32>> keys;
+    for (const auto& [a, acct] : sc.parent) {
+        for (const auto& [k, v] : acct.storage) keys.emplace(a, k);
+    }
+    for (const auto& c : caps) {
+        if (!c) continue;
+        for (const auto& r : c->slots) keys.emplace(r.addr, r.key);
+        for (const auto& m : c->diff.modified_accounts) {
+            for (const auto& [k, v] : m.modified_storage) keys.emplace(m.addr, k);
+        }
+    }
+    for (const address& a : {kToken, addr_of(10), addr_of(11), addr_of(12), addr_of(13)}) {
+        for (uint64_t k = 0; k <= 8; ++k) keys.emplace(a, word(k));
+    }
+    return keys;
+}
+
+//! The block as the plain run seals it and what the workers record of it; none when a transaction did not run.
+std::optional<std::pair<Block, Captures>> captured_block(const Scenario& sc) {
+    const MemBackend backend{sc.parent};
+    const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
+    Run plain = run_block(backend, make_block(sc, Seal{}), *rules, nullptr);
+    if (!ran_every_transaction(plain.err)) return std::nullopt;
+    const Block block = make_block(sc, seal_of(plain.receipts));
+    Captures caps = speculate(backend, sc, block, *rules);
+    return std::make_pair(block, std::move(caps));
+}
+
+//! What differs between the plan the sweep makes as it always does and the plan with each published capture prepared in
+//! the barrier's wait (--sweep-in-wait) and applied by the sweep's steps, both over the same published captures; "" for
+//! nothing. `prepared` gets the number the wait prepared.
+std::string plans_differ(const Scenario& sc, const Block& block, const Captures& caps, const std::vector<uint8_t>& unpub,
+                          uint32_t& prepared, bool late = false) {
+    const auto table_with = [&] {
+        auto t = std::make_unique<ReuseTable>(caps.size(), Mode::kApply);
+        t->serial_meter = true;
+        for (size_t i = 0; i < caps.size(); ++i) {
+            if (!caps[i] || unpub[i]) continue;
+            t->slot(i) = *caps[i];
+            t->publish(i);
+        }
+        return t;
+    };
+    const auto plain = table_with();
+    silkworm::RespecRun off{*plain, block, /*round3*/ false, late};  // late: --respec-late-sweep, the live path (predict_add)
+    off.plan();
+    const auto waited = table_with();
+    silkworm::RespecRun on{*waited, block, /*round3*/ false, late};
+    on.set_sweep_in_wait(true);
+    on.plan_begin();
+    while (on.sweep_wait()) {
+    }
+    on.plan_sweep();
+    prepared = on.sw_wait_txs();
+    Problems out;
+    if (late) {  // the locked path: what the transactions wrote is in a map the late sweep would read
+        for (uint32_t i = 0; i < sc.txs.size(); ++i) {
+            if (off.map().added(i) != on.map().added(i)) {
+                out.add("added tx " + std::to_string(i) + " " + std::to_string(off.map().added(i)) + "/" +
+                         std::to_string(on.map().added(i)));
+                break;
+            }
+        }
+    }
+    if (off.predicted() != on.predicted()) {
+        out.add("predicted " + std::to_string(off.predicted()) + " vs " + std::to_string(on.predicted()));
+    }
+    if (off.queued() != on.queued()) out.add("queued " + std::to_string(off.queued()) + " vs " + std::to_string(on.queued()));
+    if (off.jobs() != on.jobs()) out.add("jobs");
+    if (off.map().versions() != on.map().versions()) out.add("versions " + std::to_string(off.map().versions()) + " vs " + std::to_string(on.map().versions()));
+    const std::set<address> addrs = plan_addrs(sc, caps);
+    const std::set<std::pair<address, bytes32>> keys = plan_keys(sc, caps);
+    for (uint32_t i = 0; i <= sc.txs.size() && out.empty(); ++i) {
+        for (const address& a : addrs) {
+            VersionMap::AcctState x{}, y{};
+            const bool fx = off.map().account_before(a, i, x);
+            const bool fy = on.map().account_before(a, i, y);
+            if (fx != fy) {
+                std::string ws = " versions off";
+                for (const auto& [t, kk] : off.map().versions_of(a)) ws += " " + std::to_string(t) + ":" + std::to_string(kk);
+                ws += " on";
+                for (const auto& [t, kk] : on.map().versions_of(a)) ws += " " + std::to_string(t) + ":" + std::to_string(kk);
+                out.add("before tx " + std::to_string(i) + ", account " + hex(a) + (fx ? " off-only" : " on-only") + ws);
+                break;
+            }
+            if (fx && (x.exists != y.exists || x.nonce != y.nonce || x.balance != y.balance ||
+                        std::memcmp(x.code_hash.bytes, y.code_hash.bytes, 32) != 0)) {
+                out.add("before tx " + std::to_string(i) + ", account " + hex(a) + " exists " +
+                         std::to_string(x.exists) + "/" + std::to_string(y.exists) + " nonce " + std::to_string(x.nonce) +
+                         "/" + std::to_string(y.nonce) + " balance " + intx::to_string(x.balance) + "/" +
+                         intx::to_string(y.balance) + " code " + hex(x.code_hash) + "/" + hex(y.code_hash));
+                break;
+            }
+        }
+        for (const auto& [a, k] : keys) {
+            if (!out.empty()) break;
+            bytes32 x{}, y{};
+            const bool fx = off.map().slot_before(a, k, i, x);
+            const bool fy = on.map().slot_before(a, k, i, y);
+            if (fx != fy) {
+                out.add("before tx " + std::to_string(i) + ", slot " + hex(a) + ":" + hex(k) + (fx ? " off-only" : " on-only"));
+            } else if (x != y) {
+                out.add("before tx " + std::to_string(i) + ", slot " + hex(a) + ":" + hex(k) + " " + hex(x) + " vs " + hex(y));
+            }
+        }
+    }
+    off.finish();
+    on.finish();
+    return out.str();
+}
+
+//! The captures of the block, every second one not yet published when the plan is made (the sweep at the release
+//! leaves those aside, as without the flag), else all of them.
+std::vector<uint8_t> unpublished_mask(const Captures& caps, bool every_other) {
+    std::vector<uint8_t> unpub(caps.size(), 0);
+    if (!every_other) return unpub;
+    for (size_t i = 0; i < caps.size(); ++i) unpub[i] = caps[i] ? static_cast<uint8_t>(i & 1) : 1;
+    return unpub;
+}
+
+uint32_t published_count(const Captures& caps, const std::vector<uint8_t>& unpub) {
+    uint32_t n = 0;
+    for (size_t i = 0; i < caps.size(); ++i) n += caps[i] && !unpub[i];
+    return n;
+}
+
+TEST_CASE("Respec: --sweep-in-wait prepares the published captures and leaves the plan, and the map, the flag-off sweep's",
+          "[execution][respec][directed][sweepwait]") {
+    const Scenario sc = token_block(6, {addr_of(200), addr_of(201)});
+    const auto captured = captured_block(sc);
+    REQUIRE(captured.has_value());
+    const auto& [block, caps] = *captured;
+    // All captures published when the plan is made, and every second one not yet: the sweep at the release leaves
+    // those aside, as without the flag. late: --respec-late-sweep's locked steps (predict_add), node A's live path.
+    for (const bool late : {false, true}) {
+        for (const bool every_other : {false, true}) {
+            INFO("late sweep: " << late << ", every other capture unpublished: " << every_other);
+            const std::vector<uint8_t> unpub = unpublished_mask(caps, every_other);
+            uint32_t prepared = 0;
+            const std::string diff = plans_differ(sc, block, caps, unpub, prepared, late);
+            INFO(diff);
+            CHECK(diff.empty());
+            // The wait prepared every capture that had published, and only those: the machinery ran.
+            CHECK(prepared == published_count(caps, unpub));
+            CHECK(prepared > 0);
+        }
+    }
+}
+
+TEST_CASE("Respec: --sweep-in-wait leaves the plan and the map the flag-off plan leaves, over random blocks",
+          "[execution][respec][map][sweepwait]") {
+    struct Run1 {
+        const char* name;
+        uint64_t seed, count;
+        GenOptions options;
+    };
+    const Run1 runs[] = {
+        {"structured contracts", 21, 150, {}},
+        {"byte-soup contracts", 22, 100, {.soup = true}},
+        {"before Prague", 23, 100, {.timestamp = kCancun}},
+        {"no system contracts", 24, 100, {.system_contracts = false}},
+    };
+    for (auto r : runs) {
+        uint64_t first = 0;
+        if (!silkworm::test::soak_entry(r.seed, first, r.count)) continue;
+        DYNAMIC_SECTION(r.name << " (seed " << r.seed << ")") {
+            uint64_t blocks = 0, skipped = 0, bad = 0, prepared_blocks = 0;
+            std::vector<std::string> failures;
+            for (uint64_t it = first; it < first + r.count; ++it) {
+                const Scenario sc = random_block(r.seed, it, r.options);
+                const auto captured = captured_block(sc);
+                ++blocks;
+                if (!captured) {
+                    ++skipped;
+                    continue;
+                }
+                const auto& [block, caps] = *captured;
+                const bool late = ((it - first) & 1) != 0;  // every second block through the late sweep's locked steps
+                uint32_t prepared = 0;
+                const std::string diff = plans_differ(sc, block, caps, unpublished_mask(caps, false), prepared, late);
+                if (prepared == published_count(caps, unpublished_mask(caps, false))) ++prepared_blocks;
+                if (!diff.empty()) {
+                    ++bad;
+                    if (failures.size() < 3) failures.push_back(diff);
+                }
+            }
+            INFO(blocks << " blocks, " << skipped << " rejected by the plain run, " << prepared_blocks << " with every capture prepared");
+            std::string failure_text;
+            for (const auto& f : failures) failure_text += "\n" + f;
+            INFO(failure_text);
+            CHECK(bad == 0);
+            if (!silkworm::test::soak().replay) {
+                CHECK(skipped * 10 <= blocks);
+                // The wait's preparing is what was compared: the blocks must have run it.
+                CHECK(prepared_blocks * 10 > blocks * 9);
+            }
+        }
+    }
+}
+
 TEST_CASE("Respec: the prediction is the serial pass's own check made on the state the map expects", "[execution][respec][prediction]") {
     // Until the first capture that fails, the state the serial pass holds is exactly what the map holds (every capture that held
     // was applied as the map applies it), so the prediction is the serial pass's own decision: the first transaction that is

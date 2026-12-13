@@ -207,6 +207,10 @@ class VersionMap {
   public:
     static constexpr uint32_t kNone = UINT32_MAX;
 
+    //! --sweep-in-wait: one capture's writes as `add_versions` will put them in, made ahead of the sweep's visit of the
+    //! transaction (defined below the map's own types).
+    struct Prepared;
+
     //! An account as the map follows it.
     struct AcctState {
         bool exists{false};
@@ -279,7 +283,7 @@ class VersionMap {
     //! it through the same lock, so their answers are ones the sweep had finished making room for or not at all -- never
     //! half a transaction's. `spans` (--sweep-meter): its time added up there, three clock reads.
     Prediction predict_add(uint32_t tx, const TxCapture& cap, const Transaction& txn, bool per_field = false,
-                             Spans* spans = nullptr) {
+                             Spans* spans = nullptr, Prepared* prep = nullptr) {
         const std::lock_guard lk{mu_};
         gen_.fetch_add(1, std::memory_order_relaxed);
         const auto t_pred = respec_detail::meter_mark(spans != nullptr);
@@ -287,7 +291,11 @@ class VersionMap {
         const auto t_add = respec_detail::meter_mark(spans != nullptr);
         if (tx >= source_.size() || !said(tx)) {  // a map that is not dynamic tracks no sources
             if (p.conflict) in_c_[tx] = 1;
-            add_versions(tx, cap, p.conflict, nullptr);
+            if (prep != nullptr) {
+                apply_prepared(tx, *prep, p.conflict);
+            } else {
+                add_versions(tx, cap, p.conflict, nullptr);
+            }
         }
         if (spans != nullptr) {
             const auto t_end = std::chrono::steady_clock::now();
@@ -357,10 +365,14 @@ class VersionMap {
   public:
     //! Adds what transaction `tx` does if its capture is applied (rebased, as the serial pass applies one that holds).
     //! `in_c`: it was predicted to conflict, so what it writes is not to be relied on. In order, one transaction after the
-    //! other, and before any thread reads the map.
-    void add(uint32_t tx, const TxCapture& cap, bool in_c) {
+    //! other, and before any thread reads the map. `prep` (--sweep-in-wait): what `prepare` made of the capture.
+    void add(uint32_t tx, const TxCapture& cap, bool in_c, Prepared* prep = nullptr) {
         if (in_c) in_c_[tx] = 1;
-        add_versions(tx, cap, in_c, nullptr);
+        if (prep != nullptr) {
+            apply_prepared(tx, *prep, in_c);
+        } else {
+            add_versions(tx, cap, in_c, nullptr);
+        }
     }
 
     //! The prediction of the third round: whether `cap` -- the transaction's SECOND capture -- holds on the state the map
@@ -508,6 +520,15 @@ class VersionMap {
         }
         return out;
     }
+    //! The versions of an account, (tx, kind), ascending (for tests).
+    std::vector<std::pair<uint32_t, uint8_t>> versions_of(const evmc::address& a) const {
+        const Guard lk{*this};
+        std::vector<std::pair<uint32_t, uint8_t>> out;
+        if (const AcctHist* h = find(a)) {
+            for (const auto& v : h->v) out.emplace_back(v.tx, static_cast<uint8_t>(v.kind));
+        }
+        return out;
+    }
 
   private:
     struct AcctHist {
@@ -529,6 +550,105 @@ class VersionMap {
         evmc::address addr;
         evmc::bytes32 key;
     };
+
+  public:
+    //! --sweep-in-wait: what `add_versions` would put in the map for one capture -- the diff's index, the first read of
+    //! each account it writes, the rebase deltas, the code's hash and its bytes, the accounts' and slots' places -- made
+    //! before the sweep reaches the transaction (`prepare`), and put in by its step (`apply_prepared`). The map itself is
+    //! unchanged by `prepare`: only empty histories are made for the places, which every reader sees as absent. So the
+    //! sweep's predictions and the map it builds are the ones without the flag, whatever order the captures published in.
+    struct Prepared {
+        struct Acct {
+            AcctHist* h;                          //!< the account's place (an empty history, unless an earlier version is in)
+            AcctVersion v;                        //!< what the transaction writes; `wipes` is settled at the apply
+            const TxCapture::AccountRead* seen;   //!< its first read of the account, or null: the parent is not known
+            Bytes code;                           //!< the code it sets, when it sets a non-empty one
+        };
+        struct Slot {
+            SlotHist* h;
+            SlotVersion v;
+        };
+        std::vector<Acct> accts;                 //!< in the capture's order, modified then deleted, as add_versions adds them
+        std::vector<Slot> slots;
+        std::vector<KeyRef> refs;                //!< what the transaction wrote, for supersede (a dynamic map)
+    };
+
+    //! One capture's `Prepared` (--sweep-in-wait). Touches the map only by making empty places: call it before any thread
+    //! reads the map (the plan's set-up is made, no worker has the map). The lock pins that discipline against every
+    //! Guard-taking reader; the plan's own unlocked predict is the engine thread's, before the sweep.
+    Prepared prepare(uint32_t tx, const TxCapture& cap) {
+        const std::lock_guard<std::mutex> lk{mu_};
+        Prepared p;
+        const auto& diff = cap.diff;
+        // What the capture saw first of each account it modifies or deletes: the same scan add_versions makes.
+        const DiffIndex modified{diff.modified_accounts};
+        std::vector<const TxCapture::AccountRead*> first(diff.modified_accounts.size(), nullptr);
+        std::vector<const TxCapture::AccountRead*> first_deleted(diff.deleted_accounts.size(), nullptr);
+        for (const auto& r : cap.accounts) {
+            if (const auto* m = modified.find(r.addr)) {
+                const TxCapture::AccountRead*& f = first[modified.position(m)];
+                if (f == nullptr) f = &r;
+            }
+            for (size_t k = 0; k < first_deleted.size(); ++k) {  // deleted accounts are few: a pass each
+                if (first_deleted[k] == nullptr && diff.deleted_accounts[k] == r.addr) first_deleted[k] = &r;
+            }
+        }
+        const bool record = dynamic_;
+        p.accts.reserve(diff.modified_accounts.size() + diff.deleted_accounts.size());
+        p.refs.reserve(cap.accounts.size());
+        for (size_t k = 0; k < diff.modified_accounts.size(); ++k) {
+            const auto& m = diff.modified_accounts[k];
+            Prepared::Acct a{&accts_[m.addr], AcctVersion{}, first[k], Bytes{}};
+            a.v.tx = tx;
+            a.v.nonce = m.nonce;
+            a.v.balance = m.balance;
+            if (a.seen != nullptr && a.seen->value) {
+                a.v.rebase = true;
+                a.v.d_nonce = m.nonce - a.seen->value->nonce;
+                a.v.d_balance = m.balance - a.seen->value->balance;
+            }
+            if (m.code) {
+                a.v.code_set = true;
+                const ByteView view{(*m.code).data(), (*m.code).size()};
+                a.v.code_hash = code_hash(view);
+                a.v.delegated = eip7702::is_code_delegated(view);
+                if (!view.empty()) a.code = Bytes{view};
+            }
+            p.accts.push_back(std::move(a));
+            if (record) p.refs.push_back(KeyRef{false, m.addr, {}});
+            for (const auto& [key, value] : m.modified_storage) {
+                p.slots.push_back(Prepared::Slot{&slots_[respec_detail::SlotKey{m.addr, key}], SlotVersion{tx, value}});
+                if (record) p.refs.push_back(KeyRef{true, m.addr, key});
+            }
+        }
+        for (size_t k = 0; k < diff.deleted_accounts.size(); ++k) {
+            Prepared::Acct a{&accts_[diff.deleted_accounts[k]], AcctVersion{}, first_deleted[k], Bytes{}};
+            a.v.tx = tx;
+            a.v.kind = AcctVersion::kDelete;
+            p.accts.push_back(std::move(a));
+            if (record) p.refs.push_back(KeyRef{false, diff.deleted_accounts[k], {}});
+        }
+        return p;
+    }
+
+    //! `p` into the map, for transaction `tx`, as `add_versions(tx, cap, in_c, nullptr)` would: the sweep's step calls it
+    //! in the transactions' order, as it always adds them.
+    void apply_prepared(uint32_t tx, Prepared& p, bool in_c) {
+        if (in_c) in_c_[tx] = 1;
+        const bool record = dynamic_;
+        for (Prepared::Acct& a : p.accts) {
+            if (a.h->v.empty() && !a.h->base_known) set_base(*a.h, a.seen);
+            if (a.v.code_set) {
+                a.v.wipes = !a.v.delegated && !a.h->delegation_target;
+                if (!a.code.empty()) codes_.try_emplace(a.v.code_hash, std::move(a.code));
+            }
+            push(*a.h, a.v, in_c, nullptr);
+        }
+        for (Prepared::Slot& s : p.slots) insert_tx(s.h->v, s.v);
+        if (record) refs_[tx] = std::move(p.refs);
+    }
+
+  private:
     //! Whose versions a transaction's are: its first capture's, its second's, what the serial pass did, or a
     //! --walker-never capture (stays like kReal against first captures; the pass's real and a newer one replace it).
     enum class Source : uint8_t { kFirst, kSecond, kReal, kAhead };
@@ -808,10 +928,15 @@ class VersionMap {
         }
     }
 
+    static evmc::bytes32 code_hash(const ByteView& code) noexcept {
+        return code.empty() ? evmone::state::Account::EMPTY_CODE_HASH
+                             : std::bit_cast<evmc::bytes32>(silkworm::keccak256(code));
+    }
+
     evmc::bytes32 intern(const evmc::bytes& code) {
         if (code.empty()) return evmone::state::Account::EMPTY_CODE_HASH;
         const ByteView view{code.data(), code.size()};
-        const auto hash = std::bit_cast<evmc::bytes32>(silkworm::keccak256(view));
+        const auto hash = code_hash(view);
         codes_.try_emplace(hash, Bytes{view});
         return hash;
     }
@@ -1091,6 +1216,12 @@ class RespecRun {
         jobs_.clear();
         jobs_.reserve(n);  // a job's place is stable for ever: pick reads the queue as the sweep appends to it
         jobs_end_.store(0, std::memory_order_release);
+        if (sweep_in_wait_) {
+            prep_.resize(n);
+            prepared_.assign(n, 0);
+            prep_pos_ = 0;
+            prepared_n_ = 0;
+        }
         dep_off_.clear();
         dep_off_.reserve(n + 1);
         dep_off_.push_back(0);
@@ -1133,6 +1264,37 @@ class RespecRun {
         if (!late_sweep_) sweep_done_.store(true, std::memory_order_release);
         plan_predicted_ = predicted_.load(std::memory_order_relaxed);
         plan_queued_ = static_cast<uint32_t>(jobs_end_.load(std::memory_order_acquire));
+        prep_.clear();  // --sweep-in-wait: what was prepared is in the map now (outside the sweep's own wall)
+        prepared_.clear();
+    }
+
+    //! --sweep-in-wait: prepares one published first capture the sweep has not prepared yet (VersionMap::prepare);
+    //! its step at the release applies it instead of inserting. Called on the engine thread in the spec barrier's wait,
+    //! after plan_begin and before any thread reads the map or the captures. One capture at most, so the barrier's
+    //! release is seen at the next look; the scan resumes where the last call left it, and wraps. False: nothing to
+    //! prepare now -- every capture prepared, or the ones left not published.
+    bool sweep_wait() noexcept {
+        // The tables are plan_begin's: a set_sweep_in_wait after it leaves them empty, and the sweep adds every capture itself.
+        if (!sweep_in_wait_ || n_ == 0 || prep_.size() != n_ || prepared_.size() != n_ || prepared_n_ >= n_) return false;
+        for (uint32_t k = 0; k < n_; ++k) {
+            const uint32_t i = prep_pos_;
+            prep_pos_ = prep_pos_ + 1 == n_ ? 0 : prep_pos_ + 1;
+            if (prepared_[i] != 0) continue;
+            const TxCapture* cap = table_.ready(i);
+            if (cap == nullptr) continue;
+            const auto t0 = respec_detail::meter_mark(sw_meter_);
+            try {
+                prep_[i] = map_.prepare(i, *cap);
+                prepared_[i] = 1;
+                ++sw_wait_txs_;
+            } catch (...) {
+                prepared_[i] = 2;  // the sweep's own step makes it, as without the flag
+            }
+            ++prepared_n_;
+            sw_wait_ns_ += respec_detail::meter_since(t0);
+            return true;
+        }
+        return false;
     }
 
     //! The late sweep (--respec-late-sweep, spec_pass.cpp): on a thread of the rounds' pool, beside its workers and the
@@ -1221,6 +1383,13 @@ class RespecRun {
     //! --respec-job-gas used. Call before plan(); read-only afterwards.
     void set_job_gas_by_used(bool v) noexcept { by_used_ = v; }
 
+    //! --sweep-in-wait: the sweep's captures are prepared in the spec barrier's wait (sweep_wait) and applied by the
+    //! sweep's steps. Call before plan().
+    void set_sweep_in_wait(bool v) noexcept { sweep_in_wait_ = v; }
+    bool sweep_in_wait() const noexcept { return sweep_in_wait_; }
+    uint32_t sw_wait_txs() const noexcept { return sw_wait_txs_; }  //!< first captures prepared in the wait
+    uint64_t sw_wait_ns() const noexcept { return sw_wait_ns_; }    //!< the preparing's wall there (--sweep-meter)
+
     //! --sweep-meter: the plan sweep's split (us.parts respec_sw_*), ns, the plan's own sweep only (not the late one).
     //! Call before plan(). Off: the sweep reads no clock. On: ~4 clock reads per transaction (~0.03 ms a block).
     void set_sweep_meter(bool v) noexcept { sw_meter_ = v; }
@@ -1252,13 +1421,17 @@ class RespecRun {
                 continue;  // nothing to predict, and nothing it will write that the map knows
             }
             const auto tx = static_cast<uint32_t>(cursor_);
+            VersionMap::Prepared* prep =
+                sweep_in_wait_ && prep_.size() > cursor_ && prepared_[cursor_] == 1
+                    ? &prep_[cursor_]
+                    : nullptr;  // --sweep-in-wait
             VersionMap::Prediction p;
             if (late_sweep_) {
                 // The serial pass and the rounds' threads change the map while this sweeps: predict_add takes
                 // the state before the transaction and leaves what the pass already said standing.
                 VersionMap::Spans spans;
                 p = map_.predict_add(tx, *cap, block_.transactions[cursor_], table_.per_field,
-                                     sw_meter_ ? &spans : nullptr);  // --sweep-meter: checks and inserts apart
+                                     sw_meter_ ? &spans : nullptr, prep);  // --sweep-meter: checks and inserts apart
                 sw_pred_ns_ += spans.pred_ns;
                 sw_add_ns_ += spans.add_ns;
             } else {
@@ -1301,7 +1474,7 @@ class RespecRun {
             }
             if (!late_sweep_) {
                 const auto t_add = respec_detail::meter_mark(sw_meter_);
-                map_.add(tx, *cap, p.conflict);  // predict_add did this one already
+                map_.add(tx, *cap, p.conflict, prep);  // predict_add did this one already
                 sw_add_ns_ += respec_detail::meter_since(t_add);
             }
             if (round3_) {
@@ -2086,6 +2259,13 @@ class RespecRun {
     std::vector<uint32_t> dep_off_;
     std::vector<uint8_t> queued_;    //!< by transaction, queued (the sweep's own bookkeeping)
     uint32_t cursor_{0};             //!< the sweep's place over the transactions
+    // --sweep-in-wait: the captures prepared in the barrier's wait (by transaction: 1 prepared, 2 could not be),
+    // the sweep's place over them, and its figures for the meter.
+    bool sweep_in_wait_{false};
+    std::vector<VersionMap::Prepared> prep_;
+    std::vector<uint8_t> prepared_;
+    uint32_t prep_pos_{0}, prepared_n_{0}, sw_wait_txs_{0};
+    uint64_t sw_wait_ns_{0};
     std::vector<uint32_t> late_revisit_;  //!< the first captures the plan's sweep found unpublished
                                           //!< (--respec-late-sweep): sweep_late revisits them, ascending, as
                                           //!  they publish; made once, by plan(), before any thread of the run

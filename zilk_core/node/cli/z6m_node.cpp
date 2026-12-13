@@ -762,6 +762,13 @@ void usage() {
         "                         that then cannot run is undone. Needs --respec. Default off; random:\n"
         "                         each block draws on/off (a hash of its number), VALID line\n"
         "                         respec_plan_early 0/1, us.parts respec_begin_us\n"
+        "  --sweep-in-wait <on|off|random>\n"
+        "                         the plan's set-up and, in the same barrier wait, the writes of every\n"
+        "                         first capture that has published are prepared for the version map;\n"
+        "                         the sweep at the release applies them in transaction order and\n"
+        "                         predicts as it always does, so the plan is the flag-off one.\n"
+        "                         Needs --respec. Default off; random: per block, VALID line\n"
+        "                         sweep_in_wait 0/1, us.parts respec_sw_wait_txs/sw_wait_us (--sweep-meter)\n"
         "  --respec-job-gas <limit|used|random>\n"
         "                         what must be under 3 M gas for a transaction to be run again:\n"
         "                         the gas it declares (default limit) or the gas its first\n"
@@ -1278,6 +1285,7 @@ int main(int argc, char** argv) {
     bool sweep_meter = false;  // --sweep-meter: the plan sweep's split (us.parts respec_sw_*), a meter
     bool respec_plan_begin_early = false, respec_plan_begin_early_random = false,  // --respec-plan-begin-early
         respec_plan_begin_early_given = false;
+    bool sweep_in_wait = false, sweep_in_wait_random = false, sweep_in_wait_given = false;  // --sweep-in-wait
     bool read_memo = node_defaults::kReadMemo, read_memo_random = false;  // --read-memo: on by default; an explicit off turns it off
     bool map3_async = node_defaults::kMap3Async;  // --map3-async: the third round's map filled off the engine thread
     bool map3_async_given = false;
@@ -1937,6 +1945,14 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             respec_plan_begin_early_random = *k == Knob::Random;
             respec_plan_begin_early_given = true;
         }
+        else if (a == "--sweep-in-wait") {
+            const std::string v = next("--sweep-in-wait");
+            const auto k = parse_knob(v, true);
+            if (!k) { std::fprintf(stderr, "--sweep-in-wait: on, off or random\n"); return 2; }
+            sweep_in_wait = *k == Knob::On;
+            sweep_in_wait_random = *k == Knob::Random;
+            sweep_in_wait_given = true;
+        }
         else if (a == "--map3-async") {
             const std::string v = next("--map3-async");
             const auto k = parse_knob(v, true);
@@ -2402,9 +2418,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (!respec &&
         (respec_threads_given || respec_wait_us != node_defaults::kRespecWaitUs || respec_rounds_given ||
          respec_claim_grace_us_given || respec_late_sweep_given || map3_async_given ||
-         fed_defer_given || respec_job_gas_given || never_meter || sweep_meter)) {
+         fed_defer_given || respec_job_gas_given || never_meter || sweep_meter || sweep_in_wait_given)) {
         warn("--respec-threads, --respec-wait-us, --respec-rounds, --respec-claim-grace-us, "
-             "--respec-late-sweep, --map3-async, --fed-defer, --respec-job-gas, --never-meter and --sweep-meter "
+             "--respec-late-sweep, --map3-async, --fed-defer, --respec-job-gas, --never-meter, --sweep-meter "
+             "and --sweep-in-wait "
              "have no effect without --respec on");
     } else if (respec_rounds_given && respec_rounds >= 3 && !respec_active) {
         warn("--respec-rounds 3 has no effect without the re-speculation (--respec on, --reuse-speculation, "
@@ -2423,6 +2440,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     if (respec_plan_begin_early_given && (respec_plan_begin_early || respec_plan_begin_early_random) && !respec_active) {
         warn("--respec-plan-begin-early has no effect without the re-speculation (--respec on)");
+    }
+    if (sweep_in_wait_given && (sweep_in_wait || sweep_in_wait_random) && !respec_active) {
+        warn("--sweep-in-wait has no effect without the re-speculation (--respec on)");
     }
     // The helper pool: the speculative workers and the other threads that serve the pass.
     if (parallel_folds > std::max({prewarm_threads, prefetch_threads, 2u})) {
@@ -2641,6 +2661,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.respec_late_sweep_random = respec_late_sweep_random;
     pc.respec_plan_begin_early = respec_plan_begin_early;
     pc.respec_plan_begin_early_random = respec_plan_begin_early_random;
+    pc.sweep_in_wait = sweep_in_wait;
+    pc.sweep_in_wait_random = sweep_in_wait_random;
     pc.read_memo = read_memo;
     pc.read_memo_random = read_memo_random;
     const auto knob_or = [](std::optional<Knob> k, bool dflt) { return k.value_or(dflt ? Knob::On : Knob::Off); };
@@ -2831,6 +2853,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("respec_job_gas_used", pc.respec_job_gas_used + 2 * pc.respec_job_gas_random);
         pr("respec_late_sweep", pc.respec_late_sweep + 2 * pc.respec_late_sweep_random);
         pr("respec_plan_begin_early", pc.respec_plan_begin_early + 2 * pc.respec_plan_begin_early_random);
+        pr("sweep_in_wait", pc.sweep_in_wait + 2 * pc.sweep_in_wait_random);
         pr("sweep_meter", pc.sweep_meter);
         pr("respec_rounds", pc.respec_rounds);
         pr("respec_threads", pc.respec_threads);

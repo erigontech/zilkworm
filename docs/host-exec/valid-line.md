@@ -73,6 +73,7 @@ strict thresholds), printed so the windows stop re-deriving it. 1 = stalled,
 | `io_w` | the width `--io-width-choices` drew for this block (a hash of its number, own salt): the most prefetch readers and warm threads that took work; the rest idled. Absent without the flag. Read `us.parts` `warm_width` for the warming's and `warm_peak` for the paths warmed at once |
 | `late_sweep` | 0 or 1: the block's `--respec-late-sweep random` draw (a hash of its number, independent of the cap's). Present only under `random`, on blocks that are speculated; the sweep runs only with the race and `--respec` |
 | `respec_plan_early` | 0 or 1: the block's `--respec-plan-begin-early` arm (on: 1; random: a hash of its number, own salt). Present with the flag on or random; 1: the plan's set-up ran in the spec barrier's wait, so `respec_begin_us` is off the engine thread's path (a plan that then could not run is undone) |
+| `sweep_in_wait` | 0 or 1: the block's `--sweep-in-wait` arm (on: 1; random: a hash of its number, own salt). Present with the flag on or random, on blocks with the re-speculation; 1: the plan's set-up and the published first captures' preparing (`VersionMap::prepare`) ran in the spec barrier's wait, so the plan's sweep only applies them (its predicted and queued sets are the ones without the flag) |
 
 | `read_memo` | 0 or 1: the block's `--read-memo random` draw. Present only under `random` |
 | `memo_hits`, `memo_puts` | `--read-memo`: the engine backend's reads the block memo answered (counted in its cache hits too); the entries the workers put. Present when either is non-zero |
@@ -450,6 +451,12 @@ sum is at most that wall: the rest of it (the table's marks and counters,
 the map3 fill, the loop) they do not cut. Off: 0 and the members are not
 printed. The reading costs the sweep about four clock reads a
 transaction (~0.03 ms a block), which is why the meter has a flag.
+
+With `sweep_in_wait` 1, beside them: `respec_sw_wait_txs` first captures
+whose writes were prepared in the spec barrier's wait (`VersionMap::prepare`),
+and `respec_sw_wait_us` the preparing's wall there -- its own span, in
+neither the sums nor `respec_map_us`, which then holds the sweep's
+applying steps alone.
 
 With the third round (--respec-rounds 3), beside the second's figures (the
 serial pass checks a third capture only where the second one failed its

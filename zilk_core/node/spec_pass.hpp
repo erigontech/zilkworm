@@ -136,6 +136,11 @@ inline bool plan_begin_early_for(const BlockPipeline::Config& c, uint64_t number
     return c.respec_plan_begin_early_random ? plan_begin_early_arm(number) : c.respec_plan_begin_early;
 }
 
+//! The block's sweep-in-wait arm: the flag, or under --sweep-in-wait random a draw by the number.
+inline bool sweep_in_wait_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
+    return c.sweep_in_wait_random ? sweep_in_wait_arm(number) : c.sweep_in_wait;
+}
+
 //! The block's serial-race arm: the flag, or under --spec-race-serial random a draw by the number.
 inline bool serial_race_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
     return c.spec_race_serial_random ? serial_race_arm(number) : c.spec_race_serial;

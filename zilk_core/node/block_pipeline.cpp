@@ -2533,6 +2533,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                     r.sw_add_us = us(respec->sw_add_ns());
                     r.sw_deps_us = us(respec->sw_deps_ns());
                     r.sw_jobs_us = us(respec->sw_jobs_ns());
+                    r.sw_wait_txs = respec->sw_wait_txs();
+                    r.sw_wait_us = us(respec->sw_wait_ns());
                 }
                 if (respec->round3()) {
                     // The third round's own figures, beside the second's (the fields say what each counts).
