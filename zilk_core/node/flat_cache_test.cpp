@@ -5982,7 +5982,7 @@ TEST_CASE("BlockPipeline with --code-readahead on answers and commits as it does
         Pair()
             : off{"code_ra_off", 0, false, false},
               on{"code_ra_on", 0, false, false, 0, false, 2, 0,
-                 BlockPipeline::Config{}.parallel_account_fold, 2, 0, false, true,
+                 BlockPipeline::Config{}.parallel_account_fold, 2, 0, false,
                  [](BlockPipeline::Config& pc) { pc.code_readahead = true; }} {}
     } rig;
     const Signer creator{61}, caller{62};
@@ -6112,10 +6112,9 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the same blocks end as they 
     struct Pair {
         TxRig off, on;
         explicit Pair(uint8_t defer_mode, bool first_write)
-            : off{"early_off", kAmple, false, true, 0, false, 2, 0, true, 2, defer_mode, /*root_writes_only=*/true,
-                  true},
+            : off{"early_off", kAmple, false, true, 0, false, 2, 0, true, 2, defer_mode, /*root_writes_only=*/true},
               on{"early_on", kAmple, false, true, 0, false, 2, 0, true, 2, defer_mode, /*root_writes_only=*/true,
-                 true, [](BlockPipeline::Config& pc) { pc.early_storage_fold = true; }} {
+                 [](BlockPipeline::Config& pc) { pc.early_storage_fold = true; }} {
             on.hooks.early_fold_first_write = first_write;
             on.hooks.early_fold_settle = true;  // the check finds every fold done
         }
@@ -6241,8 +6240,8 @@ TEST_CASE("BlockPipeline with --early-storage-fold: a wrong early fold re-runs t
     const evmc::address contract = silkworm::create_address(creator.address, 0);
     auto tune_off = [](BlockPipeline::Config& pc) { pc.ancestor_cache = false; };
     // flat cache off, shadow captures (none applied), no ancestor cache: no net but the early one.
-    TxRig off{"early_wr_off", 0, false, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true, true, tune_off};
-    TxRig on{"early_wr_on", 0, false, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true, true,
+    TxRig off{"early_wr_off", 0, false, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true, tune_off};
+    TxRig on{"early_wr_on", 0, false, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true,
              [&](BlockPipeline::Config& pc) { tune_off(pc); pc.early_storage_fold = true; }};
     auto tx_base = [](uint64_t nonce, uint64_t gas) {
         silkworm::Transaction tx;
