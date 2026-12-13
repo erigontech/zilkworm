@@ -109,25 +109,6 @@ struct WarmRecordFile {
 //! --warm-record-ahead-max default: the undo-journal depth.
 inline constexpr uint64_t kWarmRecordAheadMax = 1536;
 
-//! --warm-snap-io: how a snapshot's bytes reach the disk. buffered = one ::write stream (the page cache holds
-//! the file's pages, as before); direct = O_DIRECT chunks from an aligned buffer, so the file cache never holds
-//! them; random = a per-snapshot draw between the two (arm_draw.hpp, kWarmSnapIoSalt).
-enum class SnapIo : uint8_t { kBuffered = 0, kDirect = 1, kRandom = 2 };
-inline const char* snap_io_name(SnapIo m) noexcept {
-    switch (m) {
-        case SnapIo::kDirect: return "direct";
-        case SnapIo::kRandom: return "random";
-        default: return "buffered";
-    }
-}
-inline std::optional<SnapIo> snap_io_from_name(std::string_view s) noexcept {
-    if (s == "buffered") return SnapIo::kBuffered;
-    if (s == "direct") return SnapIo::kDirect;
-    if (s == "random") return SnapIo::kRandom;
-    return std::nullopt;
-}
-//! --warm-snap-io direct|random: the VALID field `wsn` covers this many blocks after a snapshot.
-inline constexpr uint64_t kWarmSnapIoSpan = 10;
 WarmRecordFile read_warm_record(const std::filesystem::path& file, uint64_t store_head,
                                    size_t max_rows = SIZE_MAX, uint64_t max_ahead = 0);
 
@@ -145,8 +126,6 @@ class WarmRecorder {
         bool page_rewarm{true};              //!< false with --warm-refill: the flat-cache refill replaces it
         bool track_writes{false};            //!< --warm-refill: keep the w bit and dump version 2 (off: version 1)
         uint64_t record_ahead_max{kWarmRecordAheadMax};  //!< --warm-record-ahead-max; 0 = refuse any
-        SnapIo snap_io{SnapIo::kBuffered};   //!< --warm-snap-io: buffered | direct | random
-        int64_t snap_direct_fail_at{-1};     //!< test only: the direct write at this byte offset fails (ENOSPC)
     };
     //! est bytes of one acct/slot key in the page cache (a leaf page; interiors are shared).
     static constexpr uint64_t kKeyBytes = 4096;
@@ -172,8 +151,6 @@ class WarmRecorder {
         uint64_t keys{0};
         uint64_t bytes{0};
         uint32_t ms{0};
-        SnapIo io{SnapIo::kBuffered};  //!< the write path this snapshot used
-        uint64_t seq{0};               //!< the snapshot's ordinal (the random draw's input)
         std::string why;
     };
 
@@ -245,9 +222,6 @@ class WarmRecorder {
     bool warm_one_(const HostDb::Txn& t, const WarmKey& k) const noexcept;
     int64_t rank_of_(uint64_t fp) const noexcept;
     std::optional<uint64_t> store_head_() const;
-    //! O_DIRECT pwrites of `buf` through an aligned chunk buffer; short writes' and the tail's unaligned
-    //! remainders go through a plain descriptor at their offsets.
-    bool write_direct_(int fd, const char* path, const uint8_t* buf, size_t n, std::string& why);
 
     HostDb& db_;
     const Config cfg_;
@@ -256,12 +230,6 @@ class WarmRecorder {
     const uint64_t gen_;
 
     std::atomic<uint64_t> height_{0};
-    // The last good snapshot, for `wsn`: (height it started at << 2) | its actual write mode; kSnapIoNone = none yet.
-    // One word, so a mode and its window are never read apart.
-    static constexpr uint64_t kSnapIoNone = UINT64_MAX;
-    std::atomic<uint64_t> snap_state_{kSnapIoNone};
-    std::atomic<uint64_t> snap_io_fallbacks_{0};  //!< direct snapshots that had to be retried buffered
-    uint64_t snap_seq_{0};  //!< dump only: the rec thread and stop()'s join serialize it
     std::mutex pend_mu_;
     std::vector<std::vector<WarmNote>> pending_;
     size_t pending_notes_{0};

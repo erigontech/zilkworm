@@ -452,7 +452,6 @@ class BlockPipeline {
         double warm_record_halflife{300};      //!< --warm-record-halflife, blocks
         uint64_t warm_record_snapshot_s{600};   //!< --warm-record-snapshot-s, 0 = at stop only
         uint64_t warm_record_ahead_max{kWarmRecordAheadMax};  //!< --warm-record-ahead-max, blocks
-        SnapIo warm_snap_io{SnapIo::kBuffered};  //!< --warm-snap-io buffered|direct|random
         //! --warm-refill on: at start, fill the in-process flat cache from the warm record's
         //! ranked keys (warm_refill.hpp); replaces the warm record's page-cache rewarm.
         bool warm_refill{false};

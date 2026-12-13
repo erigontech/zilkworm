@@ -346,6 +346,8 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--loop-code-ref", "on,off,random", nullptr,
      "a first-touched code body is kept by reference in the state and the recorder, and the recorder's slot note "
      "resolves the account once per run (judge2, 12-13: total -0.51 [-0.75,-0.27], us.exec -0.53 [-0.71,-0.33])"},
+    {"--warm-snap-io", "buffered,direct,random", nullptr,
+     "a snapshot's bytes always go through one ::write stream: the page cache holds the file's pages"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -1112,12 +1114,6 @@ void usage() {
         "  --warm-record-threads <n>  rewarm readers (default 8)\n"
         "  --warm-record-halflife <blocks>  score half-life (default 300)\n"
         "  --warm-record-snapshot-s <s>  snapshot period, idle only (default 600, 0 = at stop)\n"
-        "  --warm-snap-io buffered|direct|random  the snapshot's write path: buffered\n"
-        "                         (the page cache holds it, default), direct (O_DIRECT chunks,\n"
-        "                         the cache never holds it), random (a per-snapshot draw).\n"
-        "                         direct|random log io/seq per snapshot and a VALID wsn on\n"
-        "                         the 10 blocks after it; a direct write error retries the\n"
-        "                         snapshot buffered (wsfb counts them)\n"
         "  --warm-record-ahead-max <blocks>  use a record taken up to this far ahead of the\n"
         "                         store head (an unwind; rows are keys, values are re-read)\n"
         "                         (default 1536, 0 = refuse any)\n"
@@ -1343,7 +1339,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     double warm_record_gib = 0, warm_record_halflife = 300;
     uint32_t warm_record_threads = 8, warm_record_snapshot_s = 600;
     uint64_t warm_record_ahead_max = kWarmRecordAheadMax;
-    SnapIo warm_snap_io = SnapIo::kBuffered;  // --warm-snap-io
     bool warm_refill = false;  // --warm-refill on|off
     uint32_t warm_refill_threads = 8;  // --warm-refill-threads
     bool warm_refill_slot_window = false;  // --warm-refill-slot-window on|off
@@ -1716,14 +1711,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--warm-record-snapshot-s") {
             if (!num("--warm-record-snapshot-s", warm_record_snapshot_s, 0, kAnyValue)) return 2;
-        }
-        else if (a == "--warm-snap-io") {
-            const auto v = snap_io_from_name(next("--warm-snap-io"));
-            if (!v) {
-                std::fprintf(stderr, "--warm-snap-io: buffered, direct or random\n");
-                return 2;
-            }
-            warm_snap_io = *v;
         }
         else if (a == "--warm-record-ahead-max") {
             if (!num("--warm-record-ahead-max", warm_record_ahead_max, 0, kAnyValue)) return 2;
@@ -2548,7 +2535,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.warm_record_halflife = warm_record_halflife;
     pc.warm_record_snapshot_s = warm_record_snapshot_s;
     pc.warm_record_ahead_max = warm_record_ahead_max;
-    pc.warm_snap_io = warm_snap_io;
     pc.warm_refill = warm_refill;
     pc.warm_refill_threads = warm_refill_threads;
     pc.warm_refill_slot_window = warm_refill_slot_window;
@@ -2649,7 +2635,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("warm_reads", pc.warm_reads_late + 2 * pc.warm_reads_random);
         pr("warm_stream", pc.warm_stream + 2 * pc.warm_stream_random);
         pr("warm_width", pc.warm_width);
-        pr("warm_snap_io", static_cast<unsigned>(pc.warm_snap_io));
         pr("warm_refill", pc.warm_refill);
         pr("warm_refill_threads", pc.warm_refill_threads);
         pr("warm_refill_slot_window", pc.warm_refill_slot_window);
