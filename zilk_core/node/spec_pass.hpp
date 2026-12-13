@@ -294,6 +294,7 @@ struct SpecPass {
           block{blk},
           flat_reader{flat},
           out{outcome},
+          cap_adapt{cap_adapt_ref},
           shared{cross_cache},
           skip_prewarm{skip_source},
           spec_jobs{jobs},
@@ -303,7 +304,6 @@ struct SpecPass {
           warm_queue{queue},
           warm_late{queue_late},
           respec{rerun},
-          cap_adapt{cap_adapt_ref},
           anc_set{ancestors},
           overlay{overlay_p} {}
 
