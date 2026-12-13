@@ -348,6 +348,9 @@ constexpr RetiredFlag kRetiredFlags[] = {
      "resolves the account once per run (judge2, 12-13: total -0.51 [-0.75,-0.27], us.exec -0.53 [-0.71,-0.33])"},
     {"--warm-snap-io", "buffered,direct,random", nullptr,
      "a snapshot's bytes always go through one ::write stream: the page cache holds the file's pages"},
+    {"--nocap-ahead-adapt", "on,off,random", nullptr,
+     "which transactions are walked is not learned: any whose gas limit is over the floor, the 4 heaviest "
+     "from the pass's start (12-13: OFF, total +0.02 [-0.32,+0.35])"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -1055,20 +1058,9 @@ void usage() {
         "                         heaviest still unpublished, else when the pass reaches\n"
         "                         one. Cache fills only. Default on; random per block,\n"
         "                         VALID line nocap_ahead 0/1, us.parts nocap_ahead_txs/early/\n"
-        "                         wide/cut/skip/lat_us/jobs/drop/reads/us/cpu_us/stop_us\n"
+        "                         wide/cut/jobs/drop/reads/us/cpu_us/stop_us\n"
         "  --nocap-ahead-threads <n>\n"
         "                         its threads (default 16; nice 19, off --engine-cpu)\n"
-        "  --nocap-ahead-adapt <on|off|random>\n"
-        "                         which transactions are walked is learned in the run, per\n"
-        "                         recipient + selector: one that stalled the serial pass for\n"
-        "                         16 read latencies (the walkers' database reads, measured)\n"
-        "                         is walked, from the pass's start; one the workers capture\n"
-        "                         in time is not; one whose walk ended of no use is skipped\n"
-        "                         2, 4, .. 32 times. Off: any with gas limit >= min gas, the\n"
-        "                         4 heaviest from the pass's start. us.parts nocap_ahead_skip/\n"
-        "                         lat_us (default off). random: per block where\n"
-        "                         --nocap-ahead is on (own salt), VALID line nocap_adapt 0/1;\n"
-        "                         the kinds are learned on both arms' blocks\n"
         "  --nocap-ahead-wide-at <n>\n"
         "                         one shared thread runs a walk until it has queued n calls\n"
         "                         (a loop of calls), then all do; a walk still narrow\n"
@@ -1328,7 +1320,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool extent_prefault_random = false;  // --extent-prefault random; the open-time mode stays in dbo.extent_prefault
     bool chain_warm = node_defaults::kChainWarm, chain_warm_random = false, chain_warm_given = false;  // --chain-warm
     bool nocap_ahead = node_defaults::kNocapAhead, nocap_ahead_random = false;  // --nocap-ahead
-    bool nocap_ahead_adapt = false, nocap_ahead_adapt_random = false;  // --nocap-ahead-adapt
     uint64_t nocap_ahead_threads = 16, nocap_ahead_min_gas = 1'000'000, nocap_ahead_wide_at = 32;
     bool precompile_cache = node_defaults::kPrecompileCache, precompile_cache_random = false;  // --precompile-cache
     uint64_t precompile_cache_min_gas = 50'000;
@@ -1637,12 +1628,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--nocap-ahead-threads") {
             if (!num("--nocap-ahead-threads", nocap_ahead_threads, 1, 256)) return 2;
-        }
-        else if (a == "--nocap-ahead-adapt") {
-            const auto k = parse_knob(next("--nocap-ahead-adapt"), /*allow_random=*/true);
-            if (!k) { std::fprintf(stderr, "--nocap-ahead-adapt: on, off or random\n"); return 2; }
-            nocap_ahead_adapt = *k == Knob::On;
-            nocap_ahead_adapt_random = *k == Knob::Random;
         }
         else if (a == "--nocap-ahead-wide-at") {
             if (!num("--nocap-ahead-wide-at", nocap_ahead_wide_at, 0, 1'000'000)) return 2;
@@ -2521,8 +2506,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.precompile_cache_random = precompile_cache_random;
     pc.precompile_cache_min_gas = precompile_cache_min_gas;
     pc.nocap_ahead_wide_at = static_cast<uint32_t>(nocap_ahead_wide_at);
-    pc.nocap_ahead_adapt = nocap_ahead_adapt;
-    pc.nocap_ahead_adapt_random = nocap_ahead_adapt_random;
     pc.chain_warm_min_gas = chain_warm_min_gas;
     pc.chain_warm_chain_gas = chain_warm_chain_gas;
     pc.warm_reads_late = warm_reads_late;
@@ -2583,7 +2566,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("nocap_ahead", pc.nocap_ahead + 2 * pc.nocap_ahead_random);
         pr("precompile_cache", pc.precompile_cache + 2 * pc.precompile_cache_random);
         pr("precompile_cache_min_gas", pc.precompile_cache_min_gas);
-        pr("nocap_ahead_adapt", pc.nocap_ahead_adapt + 2 * pc.nocap_ahead_adapt_random);
         pr("nocap_ahead_wide_at", pc.nocap_ahead_wide_at);
         pr("p4_double_read", pc.p4_double_read);
         pr("code_readahead", pc.code_readahead + 2 * pc.code_readahead_random);

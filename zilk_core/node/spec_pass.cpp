@@ -1043,11 +1043,8 @@ void SpecPass::arm_nocap() {
     const bool on = cfg.nocap_ahead || (cfg.nocap_ahead_random && nocap_ahead_arm(block.header.number));
     out.nocap_ahead_arm = on;
     if (!on) return;
-    const bool learn = cfg.nocap_ahead_adapt || cfg.nocap_ahead_adapt_random;
-    const bool adapt = cfg.nocap_ahead_adapt || (cfg.nocap_ahead_adapt_random && nocap_adapt_arm(block.header.number));
-    if (learn) out.nocap_adapt_arm = adapt;
     nocap->arm({&db, &block, cfg.chain, flat_reader, read_memo, anc_set, overlay != nullptr, cfg.nocap_ahead_min_gas,
-                &*reuse_table, cfg.nocap_ahead_wide_at, adapt, learn});
+                &*reuse_table, cfg.nocap_ahead_wide_at});
     const uint32_t hold_us = cfg.test_hooks != nullptr ? cfg.test_hooks->nocap_ahead_hold_us : 0;
     reuse_table->on_nocap = [n = nocap, hold_us](size_t i, bool begin) {
         if (!begin) return n->done(i);

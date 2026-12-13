@@ -50,7 +50,6 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
     X(kCapAdaptAbSalt, 0x3189275bf169f598ull) \
     X(kPassAheadSalt, 0x1d8e4e27c47d124full) \
     X(kNocapAheadSalt, 0x6a09e667f3bcc908ull) \
-    X(kNocapAdaptSalt, 0x23628798d5272083ull) \
     X(kPrecompileCacheSalt, 0x0b5f3e8d2c71a649ull) \
     X(kSweepInWaitSalt, 0x3f2c9a71d4e6058bull) \
     X(kWarmStreamSalt, 0x3e9a6b2d58c1f749ull)
@@ -125,9 +124,8 @@ inline bool warm_reads_late_arm(uint64_t block_number) noexcept {
 inline bool chain_warm_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kChainWarmSalt) & 1) != 0;
 }
-//! --pass-ahead random: the block's arm (1 = the walker runs ahead of a raced tx).
+//! --nocap-ahead random: the block's arm (1 = the transactions over the floor are walked).
 inline bool nocap_ahead_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kNocapAheadSalt) & 1) != 0; }
-inline bool nocap_adapt_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kNocapAdaptSalt) & 1) != 0; }
 //! --precompile-cache random: the block's arm (1 = cache used).
 inline bool precompile_cache_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kPrecompileCacheSalt) & 1) != 0;

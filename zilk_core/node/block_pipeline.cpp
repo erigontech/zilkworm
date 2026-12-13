@@ -2861,8 +2861,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             u.nocap_ahead_early = sp.nocap_stats.early;
             u.nocap_ahead_wide = sp.nocap_stats.wide;
             u.nocap_ahead_cut = sp.nocap_stats.cut;
-            u.nocap_ahead_skip = sp.nocap_stats.skipped;
-            u.nocap_ahead_lat_us = sp.nocap_stats.lat_us;
             u.nocap_ahead_jobs = sp.nocap_stats.jobs;
             u.nocap_ahead_drop = sp.nocap_stats.dropped;
             u.nocap_ahead_reads = sp.nocap_stats.reads;
