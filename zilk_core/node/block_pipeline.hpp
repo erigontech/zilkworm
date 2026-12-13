@@ -686,6 +686,12 @@ class BlockPipeline {
         //! (core/crypto/precompile_cache.hpp). Off on a re-run. Random: per block, VALID line `pcache`.
         bool precompile_cache{false}, precompile_cache_random{false};
         uint64_t precompile_cache_min_gas{50'000};
+        //! A walk is run by one shared worker until it has queued this many call frames (a loop of calls), then by
+        //! all of them; a walk still narrow after NocapAhead::kNarrowJobs frames is dropped. 0: wide from the start.
+        uint32_t nocap_ahead_wide_at{32};
+        //! Which transactions are walked is learned in the run, per kind (recipient + selector): what the pass paid
+        //! when it ran the kind itself and what its walks did (nocap_ahead.hpp). Off (default): gas limit >= min gas.
+        bool nocap_ahead_adapt{false};
         uint64_t chain_warm_min_gas{1'000'000}, chain_warm_chain_gas{8'000'000};
         //! --pool-senders: the front pass takes the sender the pool recovered when it admitted a
         //! transaction instead of recovering it again -- the hash is keccak of the transaction's own

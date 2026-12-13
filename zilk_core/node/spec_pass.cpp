@@ -983,7 +983,7 @@ void SpecPass::arm_nocap() {
     out.nocap_ahead_arm = on;
     if (!on) return;
     nocap->arm({&db, &block, cfg.chain, flat_reader, read_memo, anc_set, overlay != nullptr, cfg.nocap_ahead_min_gas,
-                &*reuse_table});
+                &*reuse_table, cfg.nocap_ahead_wide_at, cfg.nocap_ahead_adapt});
     const uint32_t hold_us = cfg.test_hooks != nullptr ? cfg.test_hooks->nocap_ahead_hold_us : 0;
     reuse_table->on_nocap = [n = nocap, hold_us](size_t i, bool begin) {
         if (!begin) return n->done(i);
