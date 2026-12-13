@@ -43,7 +43,6 @@
 #include <zilk_core/node/memory_budget.hpp>
 #include <zilk_core/node/thread_pool.hpp>
 #include <zilk_core/node/txpool.hpp>
-#include <zilk_core/node/prewake.hpp>     // --prewake
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/pipeline_util.hpp>  // CgroupSample (--log-detail §1.7.4)
 #include <zilk_core/node/fault_attrib.hpp>   // the fa meter (plan 4 item 7)
