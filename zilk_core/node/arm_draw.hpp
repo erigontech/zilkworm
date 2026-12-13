@@ -54,6 +54,7 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
     X(kNocapAheadSalt, 0x6a09e667f3bcc908ull) \
     X(kNocapAdaptSalt, 0x23628798d5272083ull) \
     X(kPrecompileCacheSalt, 0x0b5f3e8d2c71a649ull) \
+    X(kPlanBeginEarlySalt, 0x1d8e5a9b3c72f046ull) \
     X(kSweepInWaitSalt, 0x3f2c9a71d4e6058bull) \
     X(kWarmStreamSalt, 0x3e9a6b2d58c1f749ull)
 #define Z6M_ARM_SALT_DEF(name, value) inline constexpr uint64_t name = value;
@@ -128,6 +129,10 @@ inline bool warm_reads_late_arm(uint64_t block_number) noexcept {
 //! --chain-warm random: the block's arm (1 = later txs of heavy chains run warm-only).
 inline bool chain_warm_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kChainWarmSalt) & 1) != 0;
+}
+//! --respec-plan-begin-early random: the block's arm (1 = the plan's set-up runs in the barrier wait).
+inline bool plan_begin_early_arm(uint64_t block_number) noexcept {
+    return (splitmix64(block_number ^ kPlanBeginEarlySalt) & 1) != 0;
 }
 //! --pass-ahead random: the block's arm (1 = the walker runs ahead of a raced tx).
 inline bool nocap_ahead_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kNocapAheadSalt) & 1) != 0; }
