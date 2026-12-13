@@ -2059,10 +2059,10 @@ TEST_CASE("BlockPipeline: --spec-race with the re-speculation plans on what has 
     CHECK(held > 0);
 }
 
-TEST_CASE("BlockPipeline: --respec-late-sweep beside the race: the block is the one the flags off make, and its "
-          "counters move",
+TEST_CASE("BlockPipeline: --respec-late-sweep and --respec-claim-grace-us beside the race: the block is the one the "
+          "flags off make, and their counters move",
           "[node][spec][pipeline][race][respec]") {
-    // The flag rides on the race (--respec-late-sweep stands down without it): the pass is released at the cap
+    // Both flags ride on the race (--respec-late-sweep stands down without it): the pass is released at the cap
     // while workers are still making their captures, the plan sweeps on what has published, and the sweep kept
     // going revisits the rest as they publish -- a transaction the pass has not passed is predicted and queued for
     // the second round, one it has passed puts its versions in the maps and queues nothing. The block is built so
@@ -2072,13 +2072,20 @@ TEST_CASE("BlockPipeline: --respec-late-sweep beside the race: the block is the 
     // looks (a slot stays at 1 once set, so the slots must be fresh every block for the stale reads to be there).
     // Each speculated call takes 1.2 ms (the held worker, the run probe), so the plan at the 4 ms release sees the
     // first two calls of every chain and the rest publish beside the pass -- while its cursor is still behind
-    // them. Whatever the sweep does, the block is the control's: root, witness, BAL and post-state
+    // them. Whatever the sweeps and the grace do, the block is the control's: root, witness, BAL and post-state
     // alike.
     Rigs rigs;
     rigs.add("plain", {.workers = 4, .reuse = 0, .read_probe = true});
     rigs.add("respec_race", {.workers = 4, .reuse = 2, .race = true, .respec = true, .read_probe = true});
     rigs.add("respec_race_late", {.workers = 4, .reuse = 2, .race = true, .respec = true, .respec_late_sweep = true,
                                   .read_probe = true});
+    rigs.add("respec_race_grace", {.workers = 4, .reuse = 2, .race = true, .respec = true, .respec_threads = 1,
+                                   .respec_wait_budget_us = 100'000, .respec_claim_grace_us = 30'000,
+                                   .read_probe = true});
+    rigs.add("respec_race_late_grace",
+             {.workers = 4, .reuse = 2, .race = true, .respec = true, .respec_threads = 1,
+              .respec_wait_budget_us = 100'000, .respec_late_sweep = true, .respec_claim_grace_us = 30'000,
+              .read_probe = true});
     rigs.add("respec_late_norace", {.workers = 4, .reuse = 2, .respec = true, .respec_late_sweep = true,
                                     .read_probe = true});
     std::vector<evmc::address> senders;
@@ -2091,6 +2098,18 @@ TEST_CASE("BlockPipeline: --respec-late-sweep beside the race: the block is the 
     for (auto& r : rigs.rigs) {
         r->probe->read_delay_us.store(300);
         r->probe->run_delay_us.store(1'200);  // the held worker: every speculated call takes this long
+    }
+    // The grace rigs' rounds have ONE thread, and each of its runs takes 10 ms (the probe): the plan and the
+    // late sweep queue far more jobs than it can hold -- a claim only when a run ends -- so the pass, which
+    // steps faster than the thread runs wherever it walks, meets queued jobs nobody has claimed and gives them
+    // the grace. The grace (30 ms, on a 100 ms block budget) is longer than a run: the thread's next claim --
+    // its lowest ready queued job, the one the pass is at -- lands inside it, and the pass waits for the run
+    // instead of executing the transaction. More or faster threads would claim every job before the pass
+    // arrives, and the grace would never be given at all.
+    for (const size_t k : {size_t{3}, size_t{4}}) {
+        rigs.rigs[k]->hooks.respec_probe_for_test = [](uint32_t) {
+            std::this_thread::sleep_for(std::chrono::microseconds(10'000));
+        };
     }
     std::vector<uint64_t> nonces(senders.size(), 0);
     {
@@ -2114,7 +2133,7 @@ TEST_CASE("BlockPipeline: --respec-late-sweep beside the race: the block is the 
         return b ? *b : Bytes{};
     };
     std::set<uint8_t> set_slots;
-    uint64_t late_txs = 0, late_queued = 0, late_us = 0;
+    uint64_t late_txs = 0, late_queued = 0, late_us = 0, grace_n = 0, grace_claimed = 0;
 
     for (int blk = 0; blk < 8; ++blk) {
         std::vector<silkworm::Transaction> txs;
@@ -2162,19 +2181,35 @@ TEST_CASE("BlockPipeline: --respec-late-sweep beside the race: the block is the 
         // plan waits for every worker, so it has nothing to revisit, and the flag is told off for the block).
         CHECK(outs[1].us.respec.late_txs == 0);
         CHECK(outs[1].us.respec.late_queued == 0);
-        CHECK(outs[3].us.respec.late_txs == 0);
-        CHECK(outs[3].us.respec.late_queued == 0);
-        CHECK(outs[3].us.respec.late_us == 0);
-        // The late sweep (rig 2) moves, every block.
-        late_txs += outs[2].us.respec.late_txs;
-        late_queued += outs[2].us.respec.late_queued;
-        late_us += outs[2].us.respec.late_us;
+        CHECK(outs[1].us.respec.grace_n == 0);
+        CHECK(outs[5].us.respec.late_txs == 0);
+        CHECK(outs[5].us.respec.late_queued == 0);
+        CHECK(outs[5].us.respec.late_us == 0);
+        // The late sweep (rigs 2 and 4) and the grace (rigs 3 and 4) move, every one of them.
+        for (const size_t k : {size_t{2}, size_t{3}, size_t{4}}) {
+            late_txs += outs[k].us.respec.late_txs;
+            late_queued += outs[k].us.respec.late_queued;
+            late_us += outs[k].us.respec.late_us;
+            grace_n += outs[k].us.respec.grace_n;
+            grace_claimed += outs[k].us.respec.grace_claimed;
+        }
         ++rigs.number;
     }
-    INFO("late: predicted " << late_txs << ", queued " << late_queued << ", " << late_us << " us");
+    INFO("late: predicted " << late_txs << ", queued " << late_queued << ", " << late_us << " us; grace " << grace_n
+                            << " given, " << grace_claimed << " claimed");
     CHECK(late_txs > 0);  // the sweep kept going predicted captures the plan had left where they stood
     CHECK(late_queued > 0);  // ...and queued the ones the pass had not passed for the second round
     CHECK(late_us > 0);
+    // The grace's own mechanic is the directed grace test's, and its wiring at the node is what the runs
+    // without the sanitizer prove below. Under ThreadSanitizer the figures stay at zero, and that is the
+    // scheduler's verdict, not the code's: there the pass is many transactions behind when a capture
+    // publishes -- its own steps are as instrumented as the workers' runs -- so a thread's claim, which only
+    // waits for the run it is on, always precedes the pass's arrival, and no queued job is ever one the grace
+    // is given to. The late sweep's figures, which wait on no such race, move all the same.
+#if !(defined(__SANITIZE_THREAD__) || (defined(__has_feature) && __has_feature(thread_sanitizer)))
+    CHECK(grace_n > 0);      // the pass found queued jobs and gave their threads a moment
+    CHECK(grace_claimed > 0);  // ...and a thread took one within it
+#endif
 }
 
 TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: the pass waits for a monster a worker is running, and the block "
@@ -2238,20 +2273,34 @@ TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: the pass waits for a monst
     CHECK(outs[3].us.spec_exec_missing == 1);
 }
 
-TEST_CASE("arm draws: every arm's coin is even and by the number alone", "[node][spec][cap][arms]") {
+TEST_CASE("arm draws: the cap's coin is independent of the late sweep's, read memo's and code ref's; even, by the number alone",
+          "[node][spec][cap][arms]") {
     BlockPipeline::Config c{};
+    c.exec_start_cap_us_choices = {0, 1000, 2000, 4000};
     c.respec_late_sweep_random = true;
-    constexpr size_t kBlocks = 100'000;
-    size_t late_cell[2] = {};
+    constexpr size_t kBlocks = 100'000;  // 24 cells at +/-5%: 10k blocks leaves a ~5% chance that one cell falls outside
+    size_t cell[4][2] = {}, memo_cell[4][2] = {}, ref_cell[4][2] = {};
     for (uint64_t n = 24'000'000; n < 24'000'000 + kBlocks; ++n) {
+        const auto cap = exec_cap_us_for(c, n);
+        REQUIRE(cap.has_value());
         const bool late = late_sweep_for(c, n);
         CHECK(late == late_sweep_for(c, n));
-        ++late_cell[late ? 1 : 0];
+        const size_t k = *cap == 0 ? 0 : *cap == 1000 ? 1 : *cap == 2000 ? 2 : 3;
+        ++cell[k][late ? 1 : 0];
+        ++memo_cell[k][read_memo_arm(n) ? 1 : 0];
+        ++ref_cell[k][loop_code_ref_arm(n) ? 1 : 0];
     }
-    for (const size_t k : late_cell) {
-        CHECK(k > kBlocks / 2 * 95 / 100);
-        CHECK(k < kBlocks / 2 * 105 / 100);
-    }
+    const auto check_grid = [&](const size_t (&grid)[4][2]) {
+        for (const auto& row : grid) {
+            for (const size_t k : row) {
+                CHECK(k > kBlocks / 8 * 95 / 100);
+                CHECK(k < kBlocks / 8 * 105 / 100);
+            }
+        }
+    };
+    check_grid(cell);
+    check_grid(memo_cell);
+    check_grid(ref_cell);
     // the flag alone, unless random
     c.respec_late_sweep_random = false;
     CHECK_FALSE(late_sweep_for(c, 5));
@@ -2310,6 +2359,7 @@ TEST_CASE("sweep_in_wait_arm: its own coin -- about half the blocks, independent
     };
     const Other others[] = {
         {"late_sweep", late_sweep_arm},
+        {"plan_begin_early", plan_begin_early_arm},
         {"map3_async", map3_async_arm},
         {"fed_defer", fed_defer_arm},
         {"nocap_ahead", nocap_ahead_arm},

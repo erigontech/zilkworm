@@ -3534,6 +3534,96 @@ TEST_CASE("Respec chain meter: the plan's predicted-conflict graph joins each li
     run.finish();
 }
 
+TEST_CASE("Respec: a queued second capture the threads claim within the grace is not stolen",
+          "[execution][respec][directed]") {
+    // --respec-claim-grace-us: the serial pass finds transaction 1's round-two job queued and no thread on it, and
+    // gives them a moment to claim it: a thread does (as a pool thread does when the pass outruns it), the pass waits
+    // for the run within its bounds, applies the second capture, and the transaction is not executed. Without the
+    // grace the pass takes the job at once and executes the transaction, as it always did.
+    const address hot = addr_of(200);
+    const Scenario sc = token_block(2, {hot});
+    const MemBackend backend{sc.parent};
+    const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
+    Run plain = run_block(backend, make_block(sc, Seal{}), *rules, nullptr);
+    REQUIRE(ran_every_transaction(plain.err));
+    const Block block = make_block(sc, seal_of(plain.receipts));
+    const Captures captured = speculate(backend, sc, block, *rules);
+    REQUIRE(captured[0].has_value());
+    REQUIRE(captured[1].has_value());
+
+    // The grace: a thread that waits for the pass to be at the transaction, then claims the job and runs it.
+    const auto grace = [&] {
+        const auto table = table_of(captured, Mode::kApply, true);
+        silkworm::RespecRun run{*table, block, /*round3=*/false};
+        run.plan();
+        REQUIRE(run.predicted() == 1);  // transaction 1, which pays what transaction 0 paid
+        REQUIRE(run.queued() == 1);
+        // Seconds, not milliseconds: the waits end on the claim and the run -- the states they wait for -- never on
+        // the clock, so a machine that is late to the claim cannot flake the pass into taking the job.
+        table->claim_grace_us = 2'000'000;
+        table->round_two_limit = 5'000'000;
+        table->round_two_budget = 10'000'000;
+        std::thread claimer{[&] {
+            // The pass is at transaction 1 (serial_reached) while its job is queued: the grace is running.
+            while (table->serial_cursor() < 1) std::this_thread::sleep_for(std::chrono::microseconds(50));
+            std::this_thread::sleep_for(std::chrono::microseconds(200));  // ...and deep in it
+            if (!table->claim2(1)) return;                               // the pass got there first: nothing to do
+            silkworm::RespecWorker worker{block, silkworm::kMainnetConfig, backend, run.map(), {}};
+            if (worker.run(1, block.transactions[1], table->slot2(1))) {
+                table->publish2(1);
+            } else {
+                table->drop2(1);
+            }
+        }};
+        Run run_pass = run_block(backend, block, *rules, table.get());
+        claimer.join();
+        run.finish();
+        INFO(against_plain(sc, plain, run_pass));
+        REQUIRE(against_plain(sc, plain, run_pass).empty());
+        const auto& st = table->stats;
+        CHECK(st.r2_grace_n == 1);        // the pass gave the queue one grace
+        CHECK(st.r2_grace_claimed == 1);  // and the thread took the job within it
+        CHECK(table->r2_grace_waited_us >= 50);
+        CHECK(st.r2_stolen == 0);
+        CHECK(st.r2_tried == 1);
+        CHECK(st.r2_held == 1);  // the second capture, applied instead of the execution
+        CHECK(st.r2_failed == 0);
+        CHECK(st.valid == 2);
+        CHECK(st.conflict == 0);
+        CHECK(st.applied == 2);
+        CHECK(run.predicted() == 1);
+        CHECK(run.queued() == 1);
+        CHECK(table->state2(1) == silkworm::ReuseTable::kR2Published);  // the claimer's run is there
+    };
+    grace();
+
+    // Without the grace, as it always ran: the pass takes the queued job and executes the transaction.
+    const auto stolen = [&] {
+        const auto table = table_of(captured, Mode::kApply, true);
+        silkworm::RespecRun run{*table, block, /*round3=*/false};
+        run.plan();
+        REQUIRE(run.queued() == 1);
+        Run run_pass = run_block(backend, block, *rules, table.get());
+        run.finish();
+        INFO(against_plain(sc, plain, run_pass));
+        REQUIRE(against_plain(sc, plain, run_pass).empty());
+        const auto& st = table->stats;
+        CHECK(st.r2_grace_n == 0);
+        CHECK(st.r2_stolen == 1);
+        CHECK(st.r2_held == 0);
+        CHECK(st.conflict == 1);  // the first capture failed, and the pass executed the transaction
+        CHECK(st.valid == 1);
+        CHECK(st.applied == 1);
+        // The job's state says what the pass did with it: it took the job and, having executed the
+        // transaction, said so (Fed). (On idea-r2fix the pass took it as Skipped -- there the plan set
+        // on_executed only with a chain or a third round; the simplified base sets it always, so the
+        // steal is told to the map and the state moves Stolen -> Fed.)
+        CHECK(table->state2(1) == silkworm::ReuseTable::kR2Fed);
+        CHECK(st.r2_fed == 1);
+    };
+    stolen();
+}
+
 TEST_CASE("Respec: a first capture that publishes after the plan still gets a round-two job",
           "[execution][respec][directed]") {
     // --respec-late-sweep: with the race, transaction 1's first capture is still being made when the plan's sweep
