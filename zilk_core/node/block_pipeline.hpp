@@ -694,7 +694,7 @@ class BlockPipeline {
         unsigned nocap_ahead_threads{16};
         uint64_t nocap_ahead_min_gas{1'000'000};
         //! --precompile-cache: precompile calls priced >= precompile_cache_min_gas answered by input across blocks
-        //! (core/crypto/precompile_cache.hpp). Off on a re-run. Random: per block, VALID line `pcache`.
+        //! (core/crypto/precompile_cache.hpp). Off on a re-run; a re-run that follows a hit clears it. Random: per block, VALID line `pcache`.
         bool precompile_cache{false}, precompile_cache_random{false};
         uint64_t precompile_cache_min_gas{50'000};
         //! A walk is run by one shared worker until it has queued this many call frames (a loop of calls), then by

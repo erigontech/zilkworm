@@ -120,7 +120,7 @@ struct Outcome {
         uint32_t nocap_ahead_reads{0}, nocap_ahead_us{0};
         //! --nocap-ahead: the workers' CPU inside walks (us), and what the pass's end waited for them (us).
         uint32_t nocap_ahead_cpu_us{0}, nocap_ahead_stop_us{0};
-        //! --precompile-cache: calls answered from the cache, their gas, results stored.
+        //! --precompile-cache: the block's share of calls answered from the cache, their gas, results stored.
         uint32_t pcache_hits{0}, pcache_hit_gas{0}, pcache_stores{0};
         //! --nocap-ahead: walks that went wide (a call loop), and walks dropped narrow.
         uint32_t nocap_ahead_wide{0}, nocap_ahead_cut{0};
