@@ -181,7 +181,8 @@ TEST_CASE("CapAdapt: the table survives a save and a load, a corrupt file starts
     CapAdapt b;
     CHECK(b.load(file, why));
     CHECK(why.empty());
-    for (uint64_t gas : {0ull, 50 * Mi, 500 * Mi, 2000 * Mi}) CHECK(b.bucket(gas) == a.bucket(gas));
+    const uint64_t gases[] = {0, 50 * Mi, 500 * Mi, 2000 * Mi};
+    for (const uint64_t gas : gases) CHECK(b.bucket(gas) == a.bucket(gas));
     for (unsigned bucket = 0; bucket < CapAdapt::kBuckets; ++bucket) {
         for (unsigned level = 0; level < CapAdapt::kLevels; ++level) {
             CHECK(b.samples(bucket, level) == a.samples(bucket, level));
