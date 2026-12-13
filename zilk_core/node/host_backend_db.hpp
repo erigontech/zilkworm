@@ -404,7 +404,6 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             return db_.get_node(txn_, h);
         }
         MissMeter m{miss_meter_(miss_node_), &mf_last_};
-        meter_sample_();
         return db_.get_node(txn_, h);
     }
 
