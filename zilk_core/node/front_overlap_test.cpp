@@ -687,8 +687,8 @@ TEST_CASE("front-overlap answers the same bytes for the payloads a CL sends", "[
 TEST_CASE("note-after-reply answers the same bytes for the payloads a CL sends", "[node][engine][note]") {
     // --note-after-reply moves the post-execute bookkeeping (the probe, the notes, the
     // pool's marks, the VALID line) behind the reply; the reply itself must not move.
-    Node off(false, false, kChain, {}, true, /*note_after=*/false);
-    Node on(false, false, kChain, {}, true, /*note_after=*/true);
+    Node off(false, kChain, {}, true, /*note_after=*/false);
+    Node on(false, kChain, {}, true, /*note_after=*/true);
 
     const silkworm::Block b1 = off.make_block(2);
     const json p1 = off.payload_of(b1);
@@ -1786,8 +1786,8 @@ TEST_CASE("the node with --no-bal still checks EIP-7928's commitment", "[node][e
         return p;
     };
 
-    Node recorder_on{false, false, kChainAmsterdam, kSystemContractStubs};
-    Node no_bal{false, false, kChainAmsterdam, kSystemContractStubs, false};
+    Node recorder_on{false, kChainAmsterdam, kSystemContractStubs};
+    Node no_bal{false, kChainAmsterdam, kSystemContractStubs, false};
     REQUIRE(recorder_on.pipe->config().record_bal == BlockPipeline::Config::Bal::kOn);
     REQUIRE(no_bal.pipe->config().record_bal == BlockPipeline::Config::Bal::kOff);
 
@@ -1841,7 +1841,7 @@ TEST_CASE("a V4 payload on a Prague chain skips the V5 fields, by the fast parse
     // Prague's block end calls the two request contracts (EIP-7002, 7251), so
     // the chain needs them seeded to execute a block: the same STOP stubs the
     // Amsterdam chain seeds, whose builder contracts Prague never calls.
-    Node n(false, kChainPrague, kSystemContractStubs);
+    Node node(false, kChainPrague, kSystemContractStubs);
 
     // A request-less Prague block extending the head: its header commits to
     // the empty requests' hash, no slot number and no BAL -- exactly what the
@@ -1856,8 +1856,8 @@ TEST_CASE("a V4 payload on a Prague chain skips the V5 fields, by the fast parse
         return p;
     };
 
-    const json p = prague_payload_at_head(n);
-    const std::string r = n.call_v4(p);
+    const json p = prague_payload_at_head(node);
+    const std::string r = node.call_v4(p);
     INFO("prague v4 said: " << r);
     REQUIRE(json::parse(r)["result"]["status"] == "VALID");
 }
@@ -1955,8 +1955,8 @@ TEST_CASE("BlockPipeline with --p4-certain on answers and commits as it does off
     };
     // Both nodes stream the body (--payload-scan), the production path --p4-certain runs on: the identity
     // comparison isolates the flag, and the on run must have issued its keys from the streamed front pass.
-    Node off(true, false, kChain, {}, true, false, /*scan=*/true, tune(false));
-    Node on(true, false, kChain, {}, true, false, /*scan=*/true, tune(true));
+    Node off(true, kChain, {}, true, false, /*scan=*/true, tune(false));
+    Node on(true, kChain, {}, true, false, /*scan=*/true, tune(true));
     for (int i = 0; i < 3; ++i) {
         const silkworm::Block b = off.make_block(24);
         const json p = off.payload_of(b);
@@ -1999,7 +1999,7 @@ TEST_CASE("BlockPipeline with --p4-certain on stops the readers of an INVALID bl
         pc.flat_cache_bytes = 8u << 20;
         pc.p4_certain = true;
     };
-    Node node(true, false, kChainAmsterdam, kSystemContractStubs, true, false, /*scan=*/false, tune);
+    Node node(true, kChainAmsterdam, kSystemContractStubs, true, false, /*scan=*/false, tune);
     const silkworm::Block b0 = node.make_block(0);
     silkworm::Block b = b0;
     node.stamp_amsterdam_fields(b.header, 7);
@@ -2033,7 +2033,7 @@ TEST_CASE("BlockPipeline with --p4-certain on keeps the arm on a block retried a
         pc.flat_cache_bytes = 8u << 20;
         pc.p4_certain = true;
     };
-    Node node(true, false, kChain, {}, true, false, /*scan=*/true, tune);
+    Node node(true, kChain, {}, true, false, /*scan=*/true, tune);
     const silkworm::Block b16 = node.make_block(24);  // the head's next
     {
         // Block 17 whose parent is not 16: the number says 17, the hash names the head (15).
