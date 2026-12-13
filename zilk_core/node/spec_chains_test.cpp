@@ -975,7 +975,8 @@ struct RigOptions {
     bool nocap_ahead{false};         //!< Config::nocap_ahead (min gas 100,000)
     bool nocap_ahead_random{false};  //!< Config::nocap_ahead_random
     uint32_t nocap_ahead_wide_at{32};  //!< Config::nocap_ahead_wide_at
-    bool nocap_ahead_adapt{false};     //!< Config::nocap_ahead_adapt (the node's default is on)
+    bool nocap_ahead_adapt{false};     //!< Config::nocap_ahead_adapt
+    bool nocap_ahead_adapt_random{false};  //!< Config::nocap_ahead_adapt_random
     uint64_t chain_warm_min_gas{50'000}, chain_warm_chain_gas{200'000};  //!< test-sized thresholds
     size_t flat_cache_bytes{0};      //!< Config::flat_cache_bytes (0: off)
     bool read_memo{false};           //!< Config::read_memo
@@ -1044,6 +1045,7 @@ struct Rig {
         pc.nocap_ahead_min_gas = 100'000;
         pc.nocap_ahead_wide_at = o.nocap_ahead_wide_at;
         pc.nocap_ahead_adapt = o.nocap_ahead_adapt;
+        pc.nocap_ahead_adapt_random = o.nocap_ahead_adapt_random;
         pc.walker_never = o.walker_never;
         pc.walker_never_random = o.walker_never_random;
         pc.overcap_chains = o.overcap;
@@ -4463,4 +4465,52 @@ TEST_CASE("BlockPipeline: --nocap-ahead-adapt: a walk the pass cuts short gives 
     CHECK(o2[1].us.nocap_ahead_skip == 0);
     CHECK(o2[1].us.nocap_ahead_txs == 1);
     CHECK(o2[1].us.nocap_ahead_early == 1);
+}
+
+TEST_CASE("BlockPipeline: --nocap-ahead-adapt random: drawn by the block number on its own salt, only where --nocap-ahead is "
+          "on; the kinds are learned on both arms, and the off arm walks by the gas rule",
+          "[node][spec][pipeline][race][nocap-ahead]") {
+    FanRig f;
+    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000, .exec_start_cap_ms = 1,
+                  .race_serial = true};
+    on.nocap_ahead = true;
+    RigOptions rnd = on;
+    rnd.nocap_ahead_adapt_random = true;
+    RigOptions both = rnd;
+    both.nocap_ahead = false;
+    both.nocap_ahead_random = true;
+    f.rigs.add("control", {.workers = 4, .reuse = 2});
+    f.rigs.add("adapt_off", on);
+    f.rigs.add("adapt_random", rnd);
+    f.rigs.add("both_random", both);
+    f.deploy();
+    for (auto& r : f.rigs.rigs) {
+        r->probe->slow_at.store(0);
+        r->probe->slow_us.store(60'000);
+        r->hooks.nocap_ahead_hold_us = 30'000;
+    }
+    unsigned arm_on = 0, arm_off = 0, differ = 0, off_early = 0;
+    for (size_t blk = 0; blk < 16; ++blk) {
+        const auto outs = f.fan_block();
+        const uint64_t n = f.rigs.number;
+        CHECK_FALSE(outs[1].nocap_adapt_arm.has_value());
+        REQUIRE(outs[2].nocap_adapt_arm.has_value());
+        CHECK(*outs[2].nocap_adapt_arm == nocap_adapt_arm(n));
+        ++(*outs[2].nocap_adapt_arm ? arm_on : arm_off);
+        differ += nocap_adapt_arm(n) != nocap_ahead_arm(n);
+        CHECK(outs[2].us.nocap_ahead_txs == 1);
+        CHECK(outs[2].us.nocap_ahead_jobs == FanRig::kJobs);
+        // off arm: the gas rule, from the pass's start always; on arm: from the start once the kind is known --
+        // which it is after one block of either arm.
+        CHECK(outs[2].us.nocap_ahead_early == (blk == 0 && *outs[2].nocap_adapt_arm ? 0u : 1u));
+        off_early += !*outs[2].nocap_adapt_arm;
+        // the adapt arm is drawn only where the block walks at all
+        REQUIRE(outs[3].nocap_ahead_arm.has_value());
+        CHECK(outs[3].nocap_adapt_arm.has_value() == *outs[3].nocap_ahead_arm);
+        if (outs[3].nocap_adapt_arm) CHECK(*outs[3].nocap_adapt_arm == nocap_adapt_arm(n));
+    }
+    CHECK(arm_on > 0);
+    CHECK(arm_off > 0);
+    CHECK(off_early > 0);
+    CHECK(differ > 0);  // its own coin
 }

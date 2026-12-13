@@ -134,7 +134,7 @@ void NocapAhead::start_pending() noexcept {
 void NocapAhead::start(size_t i) noexcept {
     if (ctx_.block == nullptr || i >= ctx_.block->transactions.size()) return;
     pass_tx_ = i;
-    pass_t0_ns_ = ctx_.adapt ? std::chrono::steady_clock::now().time_since_epoch().count() : 0;
+    pass_t0_ns_ = ctx_.learn ? std::chrono::steady_clock::now().time_since_epoch().count() : 0;
     const auto& txn = ctx_.block->transactions[i];
     for (unsigned r = 0; r < n_runs_; ++r) {
         if (runs_[r].tx != i) continue;  // walked already (start_pending): its frames go first from here
@@ -200,7 +200,7 @@ bool NocapAhead::launch(size_t i, bool arrived) noexcept {
 }
 
 void NocapAhead::done(size_t i) noexcept {
-    const uint64_t pass_ns =  // adapt only (pass_t0_ns_ is 0 without it)
+    const uint64_t pass_ns =  // learning only (pass_t0_ns_ is 0 without it)
         pass_tx_ == i && pass_t0_ns_ != 0
             ? static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count() - pass_t0_ns_)
             : 0;
@@ -213,7 +213,7 @@ void NocapAhead::done(size_t i) noexcept {
         walked = true;
     }
     // adapt: an unwalked kind that stalled the pass is remembered here; a walked one when its walk has ended (disarm)
-    if (!walked && ctx_.adapt && ctx_.block != nullptr && i < ctx_.block->transactions.size() && pass_ns != 0) {
+    if (!walked && ctx_.learn && ctx_.block != nullptr && i < ctx_.block->transactions.size() && pass_ns != 0) {
         learn(kind_key(ctx_.block->transactions[i]), pass_ns, 0, 0);
     }
 }
@@ -235,7 +235,7 @@ NocapAhead::Stats NocapAhead::disarm() noexcept {
     Stats s;
     s.reads = reads_.exchange(0, std::memory_order_relaxed);
     const uint64_t db_ns = db_ns_.exchange(0, std::memory_order_relaxed);
-    if (ctx_.adapt && ctx_.block != nullptr) {  // the workers are idle: the walks' figures are final
+    if (ctx_.learn && ctx_.block != nullptr) {  // the workers are idle: the walks' figures are final
         if (s.reads >= kWorthReads) {
             const uint64_t lat = std::clamp<uint64_t>(db_ns / 1000 / s.reads, 50, 2000);
             lat_us_ = static_cast<uint32_t>((7 * lat_us_ + lat) / 8);

@@ -1096,7 +1096,7 @@ void usage() {
         "                         wide/cut/skip/lat_us/jobs/drop/reads/us/cpu_us/stop_us\n"
         "  --nocap-ahead-threads <n>\n"
         "                         its threads (default 16; nice 19, off --engine-cpu)\n"
-        "  --nocap-ahead-adapt <on|off>\n"
+        "  --nocap-ahead-adapt <on|off|random>\n"
         "                         which transactions are walked is learned in the run, per\n"
         "                         recipient + selector: one that stalled the serial pass for\n"
         "                         16 read latencies (the walkers' database reads, measured)\n"
@@ -1104,7 +1104,9 @@ void usage() {
         "                         in time is not; one whose walk ended of no use is skipped\n"
         "                         2, 4, .. 32 times. Off: any with gas limit >= min gas, the\n"
         "                         4 heaviest from the pass's start. us.parts nocap_ahead_skip/\n"
-        "                         lat_us (default off)\n"
+        "                         lat_us (default off). random: per block where\n"
+        "                         --nocap-ahead is on (own salt), VALID line nocap_adapt 0/1;\n"
+        "                         the kinds are learned on both arms' blocks\n"
         "  --nocap-ahead-wide-at <n>\n"
         "                         one shared thread runs a walk until it has queued n calls\n"
         "                         (a loop of calls), then all do; a walk still narrow\n"
@@ -1397,7 +1399,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool overcap_chains = false, overcap_chains_random = false;
     bool chain_warm = node_defaults::kChainWarm, chain_warm_random = false, chain_warm_given = false;  // --chain-warm
     bool nocap_ahead = false, nocap_ahead_random = false;  // --nocap-ahead
-    bool nocap_ahead_adapt = false;  // --nocap-ahead-adapt
+    bool nocap_ahead_adapt = false, nocap_ahead_adapt_random = false;  // --nocap-ahead-adapt
     uint64_t nocap_ahead_threads = 16, nocap_ahead_min_gas = 1'000'000, nocap_ahead_wide_at = 32;
     bool precompile_cache = false, precompile_cache_random = false;  // --precompile-cache
     uint64_t precompile_cache_min_gas = 50'000;
@@ -1755,9 +1757,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (!num("--nocap-ahead-threads", nocap_ahead_threads, 1, 256)) return 2;
         }
         else if (a == "--nocap-ahead-adapt") {
-            const auto k = parse_knob(next("--nocap-ahead-adapt"), /*allow_random=*/false);
-            if (!k) { std::fprintf(stderr, "--nocap-ahead-adapt: on or off\n"); return 2; }
+            const auto k = parse_knob(next("--nocap-ahead-adapt"), /*allow_random=*/true);
+            if (!k) { std::fprintf(stderr, "--nocap-ahead-adapt: on, off or random\n"); return 2; }
             nocap_ahead_adapt = *k == Knob::On;
+            nocap_ahead_adapt_random = *k == Knob::Random;
         }
         else if (a == "--nocap-ahead-wide-at") {
             if (!num("--nocap-ahead-wide-at", nocap_ahead_wide_at, 0, 1'000'000)) return 2;
@@ -2748,6 +2751,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.precompile_cache_min_gas = precompile_cache_min_gas;
     pc.nocap_ahead_wide_at = static_cast<uint32_t>(nocap_ahead_wide_at);
     pc.nocap_ahead_adapt = nocap_ahead_adapt;
+    pc.nocap_ahead_adapt_random = nocap_ahead_adapt_random;
     pc.chain_warm_min_gas = chain_warm_min_gas;
     pc.chain_warm_chain_gas = chain_warm_chain_gas;
     pc.pool_senders = pool_senders;
@@ -2809,7 +2813,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("nocap_ahead", pc.nocap_ahead + 2 * pc.nocap_ahead_random);
         pr("precompile_cache", pc.precompile_cache + 2 * pc.precompile_cache_random);
         pr("precompile_cache_min_gas", pc.precompile_cache_min_gas);
-        pr("nocap_ahead_adapt", pc.nocap_ahead_adapt);
+        pr("nocap_ahead_adapt", pc.nocap_ahead_adapt + 2 * pc.nocap_ahead_adapt_random);
         pr("nocap_ahead_wide_at", pc.nocap_ahead_wide_at);
         pr("pool_senders", pc.pool_senders + 2 * pc.pool_senders_random);
         pr("coalesce_meter", pc.coalesce_meter);

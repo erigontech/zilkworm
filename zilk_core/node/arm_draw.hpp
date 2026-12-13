@@ -52,6 +52,7 @@ inline constexpr uint64_t kPlanBeginEarlySalt = 0x1d8e5a9b3c72f046ull;
 inline constexpr uint64_t kIoWidthSalt = 0x7b1e5f3a9c2d4806ull;
 inline constexpr uint64_t kWarmSnapIoSalt = 0x3c9a1f7be2d86401ull;
 inline constexpr uint64_t kNocapAheadSalt = 0x6a09e667f3bcc908ull;
+inline constexpr uint64_t kNocapAdaptSalt = 0x3c6ef372fe94f82bull;
 inline constexpr uint64_t kPrecompileCacheSalt = 0x0b5f3e8d2c71a649ull;
 inline constexpr uint64_t kSweepInWaitSalt = 0x3f2c9a71d4e6058bull;
 
@@ -120,6 +121,7 @@ inline bool plan_begin_early_arm(uint64_t block_number) noexcept {
 }
 //! --pass-ahead random: the block's arm (1 = the walker runs ahead of a raced tx).
 inline bool nocap_ahead_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kNocapAheadSalt) & 1) != 0; }
+inline bool nocap_adapt_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kNocapAdaptSalt) & 1) != 0; }
 //! --precompile-cache random: the block's arm (1 = cache used).
 inline bool precompile_cache_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kPrecompileCacheSalt) & 1) != 0;

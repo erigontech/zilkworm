@@ -1578,6 +1578,8 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                        : std::string{}) +
                                 (job.out.nocap_ahead_arm ? ",\"nocap_ahead\":" + std::to_string(*job.out.nocap_ahead_arm ? 1 : 0)
                                                         : std::string{}) +
+                                (job.out.nocap_adapt_arm ? ",\"nocap_adapt\":" + std::to_string(*job.out.nocap_adapt_arm ? 1 : 0)
+                                                        : std::string{}) +
                                 (job.out.pcache_arm ? ",\"pcache\":" + std::to_string(*job.out.pcache_arm ? 1 : 0)
                                                     : std::string{}) +
                                 (job.out.sweep_in_wait_arm ? ",\"sweep_in_wait\":" +

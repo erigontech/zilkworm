@@ -84,6 +84,7 @@ class NocapAhead {
         const silkworm::ReuseTable* table{nullptr};  //!< the pass's place and the published captures (moot walks)
         uint32_t wide_at{0};  //!< calls queued by a walk before every worker takes them (0: wide from the start)
         bool adapt{false};    //!< which transactions are walked is learned (see above); false: gas limit >= min_gas
+        bool learn{false};    //!< the kinds are learned on this block (adapt, or its random arm's off blocks)
     };
 
     //! One block's figures.
