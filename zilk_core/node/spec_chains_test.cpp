@@ -3448,9 +3448,6 @@ TEST_CASE("BlockPipeline: --pass-ahead: a walker capture the raced tx makes wron
 
 namespace {
 
-
-namespace {
-
 //! --warm-stream's heavy transaction: it sets slots s..s+n-1 to 1 (n = the call data's first word, s its second): n new
 //! keys in one run, each written after it is read.
 //! PUSH1 32 CALLDATALOAD DUP1 PUSH0 CALLDATALOAD ADD SWAP1 | 8: JUMPDEST DUP2 DUP2 LT ISZERO PUSH1 26 JUMPI PUSH1 1 DUP2
