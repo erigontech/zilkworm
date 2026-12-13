@@ -945,7 +945,7 @@ std::string fa_json(const BlockPipeline::Outcome& out) {
     // hold time. The cgroup members (rios/rmib, kib_per_fault, steal/scan, psi_some_us) print only
     // when a cgroup file opened; dev (the store device's stat deltas) only when its stat file
     // opened: r/r_us reads and mean read await us, w_mib sectors written, flush mean ms per
-    // flush, ep 1 when r_us is at or over --fa-episode-us. Glossary: docs/host-exec/valid-line.md.
+    // flush, ep 1 when r_us is at or over 1500 us. Glossary: docs/host-exec/valid-line.md.
     const auto& f = out.fa;
     if (!f.valid) return {};
     const uint64_t off_us = uint64_t{out.attrib.spec_off_us} + out.attrib.respec_off_us + out.attrib.race_off_us +

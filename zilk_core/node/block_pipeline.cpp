@@ -96,6 +96,9 @@ class FaultProbe {
     std::chrono::steady_clock::duration spent_{};
 };
 
+//! fa.dev.ep's threshold (us): the store device's mean read await over the block.
+inline constexpr uint32_t kFaEpisodeUs = 1500;
+
 //! --log-detail's fa window (plan 4 item 7, plan 5 idea 0): the cgroup and store-device readings
 //! at execute()'s entry and exit, the worker pools' schedstat at its exit. Nothing with the flag off;
 //! a fallback re-run's nested window is not metered, so the block's figures are the outermost
@@ -106,10 +109,9 @@ struct FaWindow {
     std::vector<int> tids;
     const bool on;
     bool metered{false};
-    uint32_t episode_us{0};
     FaWindow(FaMeter& m_, Outcome::FaultAttrib& fa_, bool on_, const std::string& dir, const std::string& dev_stat,
-             const std::string& store_path, uint32_t episode_us_, std::vector<int> t)
-        : m(m_), fa(fa_), tids(std::move(t)), on(on_), episode_us(episode_us_) {
+             const std::string& store_path, std::vector<int> t)
+        : m(m_), fa(fa_), tids(std::move(t)), on(on_) {
         if (!on) return;
         metered = m.enter();
         if (!metered) return;
@@ -135,7 +137,7 @@ struct FaWindow {
             fa.dev_r_us = d.dev_r_us;
             fa.dev_w_mib = d.dev_w_mib;
             fa.dev_flush = d.dev_flush;
-            fa.dev_ep = d.dev_r_us >= episode_us;
+            fa.dev_ep = d.dev_r_us >= kFaEpisodeUs;
         }
         m.leave();
     }
@@ -560,7 +562,7 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
             // No reaper: every block frees what it held on the spot.
         }
     }
-    if (cfg_.serial_meter) serial_mark_ns_ = measure_mark_ns();
+    serial_mark_ns_ = measure_mark_ns();
     const bool no_commit = cfg_.catchup_commit_batch == 0;  // per block, plan_block decides
     if (no_commit) db_.set_never_commit(true);  // before anything can run: the database refuses writes from here on
     if (cfg_.keep_witness > 0 && cfg_.emit_witness) {
@@ -1507,7 +1509,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                        cfg_.test_hooks != nullptr ? cfg_.test_hooks->fa_dir : std::string{},
                        cfg_.test_hooks != nullptr ? cfg_.test_hooks->fa_dev_stat : std::string{},
                        cfg_.log_detail ? db_.path().string() : std::string{},
-                       cfg_.fa_episode_us,
                        cfg_.log_detail ? fa_tids() : std::vector<int>{}};
     // execute()'s exit after TotalUs: t_exit0 = TotalUs done, t_exit1 = the stats dtors done (EnginePin reads it).
     std::chrono::steady_clock::time_point t_exit0{}, t_exit1{};
@@ -2204,7 +2205,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         }
         if (reuse_table) {
             chain.set_reuse(&*reuse_table);
-            reuse_table->serial_meter = cfg_.serial_meter;
             reuse_table->ser.probe = &serial_backend_reads;
             reuse_table->ser.probe_ctx = &backend;
         }

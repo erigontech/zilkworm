@@ -153,7 +153,6 @@ struct Buffer {
     bool flt_have{false};    // flt_prev is set this block
     // Faults added by the owner without the mutex, taken by the drain: atomic, each fault counted once.
     std::atomic<uint64_t> flt_delta{0};
-    std::unordered_set<std::string> seen;  // level `light`: each (thread, key) once per drain; under m
     uint64_t n_events{0};                  // recorded here since start; under m
     bool retired{false};                   // the owner thread ended; the next drain frees this; under m
 };
@@ -185,8 +184,6 @@ std::atomic<uint64_t> g_file_bytes{0};
 uint64_t g_frames{0};
 uint64_t g_dict_overflow{0};
 uint64_t g_write_errors{0};
-bool g_full{true};
-bool g_faults{false};
 uint64_t g_chain_id{0};
 uint8_t g_schema{0}, g_extent_k{0};
 
@@ -331,18 +328,6 @@ void append(uint64_t at_ns, uint8_t cls, const void* k0, size_t n0, const void* 
     put_bytes(b.arena, k1, n1);
     e.koff = static_cast<uint32_t>(koff);
     e.klen = static_cast<uint16_t>(b.arena.size() - koff);
-    if (!g_full) {
-        // level `light`: one event per (thread, key) per block.
-        std::string dk;
-        dk.reserve(e.klen + 8);
-        dk.push_back(static_cast<char>(cls));
-        dk.push_back(static_cast<char>(e.role));
-        dk.append(reinterpret_cast<const char*>(b.arena.data() + e.koff), e.klen);  // NOLINT
-        if (!b.seen.insert(std::move(dk)).second) {
-            b.arena.resize(koff);
-            return;
-        }
-    }
     b.ev.push_back(e);
     ++b.n_events;
 }
@@ -434,8 +419,8 @@ void encode_event(const Event& e, const uint8_t* arena, std::vector<uint8_t>& ou
     put_u8(out, e.plen);
     put_u16(out, static_cast<uint16_t>(std::min<uint32_t>(e.bytes, 0xFFFFu)));
     const uint64_t du = e.at_ns > t0 ? e.at_ns - t0 : 0;
-    put_u32(out, g_full ? static_cast<uint32_t>(std::min<uint64_t>(du / 1000, 0xFFFFFFFFull)) : 0u);
-    put_u32(out, g_full ? e.dt_ns : 0u);
+    put_u32(out, static_cast<uint32_t>(std::min<uint64_t>(du / 1000, 0xFFFFFFFFull)));
+    put_u32(out, e.dt_ns);
     const uint8_t* k = arena + e.koff;
     // The key field is fixed-size per class: a short key is zero-padded, never shrunk (it would desync the frame).
     const auto key_at = [&](size_t off, size_t cap) {
@@ -514,7 +499,7 @@ void write_header_locked(uint64_t first_block) {
     std::vector<uint8_t> h;
     put_bytes(h, "Z6T1", 4);
     put_u16(h, kFormatVersion);       // version
-    put_u16(h, g_full ? 1 : 0);       // level: 1 = full, 0 = light
+    put_u16(h, 1);                    // level: 1 = full (the only one)
     put_u64(h, g_chain_id);
     put_u64(h, first_block);
     put_u8(h, g_schema);
@@ -557,7 +542,6 @@ void flush_locked() {
             dr.majflt = b->flt_delta.exchange(0, std::memory_order_relaxed);
             dr.ev.swap(b->ev);
             dr.arena.swap(b->arena);
-            b->seen.clear();
         }
         if (!dr.ev.empty()) drained.push_back(std::move(dr));
     }
@@ -626,7 +610,6 @@ void discard_locked() {
         std::lock_guard<std::mutex> bl{b->m};
         b->ev.clear();
         b->arena.clear();
-        b->seen.clear();
         b->flt_delta.store(0, std::memory_order_relaxed);
     }
     reap_retired_locked();
@@ -659,7 +642,7 @@ bool zstd_decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>& o
 }
 
 
-bool start(const std::string& dir, const std::string& json, bool full, bool faults, uint64_t chain_id,
+bool start(const std::string& dir, const std::string& json, uint64_t chain_id,
            uint8_t schema, uint8_t extent_k) {
     if (g_on.load(std::memory_order_acquire)) return true;
     if (!zstd_api().ok()) {
@@ -697,8 +680,6 @@ bool start(const std::string& dir, const std::string& json, bool full, bool faul
         g_events_framed.store(0, std::memory_order_relaxed);
         g_dict_overflow = 0;
         g_write_errors = 0;
-        g_full = full;
-        g_faults = faults;
         g_chain_id = chain_id;
         g_schema = schema;
         g_extent_k = extent_k;
@@ -710,15 +691,13 @@ bool start(const std::string& dir, const std::string& json, bool full, bool faul
             std::lock_guard<std::mutex> bl{b->m};
             b->ev.clear();
             b->arena.clear();
-            b->seen.clear();
             b->flt_delta.store(0, std::memory_order_relaxed);
             b->n_events = 0;
         }
         reap_retired_locked();
     }
     g_on.store(true, std::memory_order_release);
-    sys_println(std::string{"{\"db_trace\":\"on\",\"path\":\""} + g_path + "\",\"level\":\"" + (full ? "full" : "light") +
-                            "\",\"faults\":" + (faults ? "1" : "0") + "}");
+    sys_println(std::string{"{\"db_trace\":\"on\",\"path\":\""} + g_path + "\",\"level\":\"full\",\"faults\":1}");
     return true;
 }
 
@@ -901,14 +880,14 @@ void record_node(uint8_t cls, const evmc::bytes32& owner, const uint8_t* path, s
 void Probe::arm_(uint8_t cls) noexcept {
     cls_ = cls;
     t0_ns_ = mono_ns();
-    if (g_faults) flt0_ = thread_majflt();
+    flt0_ = thread_majflt();
 }
 
 void Probe::record_(const void* k0, size_t n0, const void* k1, size_t n1, uint8_t flags, size_t bytes) noexcept {
     const uint64_t now = mono_ns();
     const uint64_t dt = now > t0_ns_ ? now - t0_ns_ : 0;
     uint8_t f = flags;
-    if (g_faults) note_faults(flt0_, f);
+    note_faults(flt0_, f);
     append(t0_ns_, cls_, k0, n0, k1, n1, f, dt, bytes, nullptr, 0, 0);
     cls_ = 0;
 }
@@ -918,7 +897,7 @@ void Probe::record_node_(const evmc::bytes32& owner, const uint8_t* path, size_t
     const uint64_t now = mono_ns();
     const uint64_t dt = now > t0_ns_ ? now - t0_ns_ : 0;
     uint8_t f = flags | kind_bits(row, row_len);
-    if (g_faults) note_faults(flt0_, f);
+    note_faults(flt0_, f);
     const size_t pl = plen > 64 ? 64 : plen;
     uint8_t packed[32];
     const size_t pn = pack_path(path, pl, packed);

@@ -1362,8 +1362,7 @@ class ReuseTable {
     //! Z6M_RACE_COVER (rig test hook): the serial backend's mdbx answers by access index. Serial thread only.
     ColdKeyLog cover;
     //! Meter the serial pass into `ser`. Off, execute_block reads no clock and no counter for it.
-    bool serial_meter{true};
-    SerialStats ser;  //!< written by the serial pass only, when `serial_meter` is on
+    SerialStats ser;  //!< written by the serial pass only
 
   private:
     static constexpr uint8_t kNone = 0, kQueued = 1, kPublished = 2, kRunning = 3, kCancelled = 4;

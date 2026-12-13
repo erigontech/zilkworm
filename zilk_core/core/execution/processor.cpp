@@ -549,7 +549,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
     if (rev >= EVMC_AMSTERDAM) reuse_ = nullptr;
     // The serial pass's meter (SerialStats): clock reads and counters, nothing the pass decides on. Without a table, or
     // with the meter off, `ser` is null and every call below is a test of it.
-    SerialStats* const ser = reuse_ != nullptr && reuse_->serial_meter ? &reuse_->ser : nullptr;
+    SerialStats* const ser = reuse_ != nullptr ? &reuse_->ser : nullptr;
     const SerialFrame block_frame{ser, SerialStats::kBlock};
 #endif
     rule_set_.initialize(block_, direct_);

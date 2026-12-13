@@ -451,7 +451,7 @@ struct Outcome {
     //! reclaim and memory.pressure "some" stall time, and the store device's disk statistics.
     //! valid with the flag on once the outermost execute()'s window ran; cgroup/dev mark whether
     //! those files opened at all (the line prints their members only then). dev_ep is dev_r_us
-    //! at or over Config::fa_episode_us. Glossary: docs/host-exec/valid-line.md.
+    //! at or over 1500 us. Glossary: docs/host-exec/valid-line.md.
     struct FaultAttrib {
         bool valid{false};
         bool cgroup{false};

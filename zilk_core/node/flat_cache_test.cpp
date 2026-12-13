@@ -2999,10 +2999,10 @@ silkworm::Block make_gas_block(const silkworm::BlockHeader& parent, std::vector<
 //! each other (the laps cannot add up to more than the loop, which is inside the block, which is inside "exec") and with
 //! the database reads of the serial state (the laps' reads are some of them, and their time some of theirs). For a block that
 //! did not fall back: after a fallback the figures are the first run's and the rest of the outcome is the re-run's.
-void check_serial_meter(const BlockPipeline::Outcome& o, bool metered, size_t txs) {
+void check_serial_meter(const BlockPipeline::Outcome& o, size_t txs) {
     const auto& s = o.us.ser;
-    INFO("serial meter " << (metered ? "on" : "off") << ", " << txs << " transactions, " << o.reuse_ready << " captures");
-    if (!metered || !o.reuse_used) {
+    INFO("serial meter, " << txs << " transactions, " << o.reuse_ready << " captures");
+    if (!o.reuse_used) {
         CHECK(s.block == 0);
         CHECK(s.loop == 0);
         CHECK(s.marks == 0);
@@ -3063,7 +3063,7 @@ struct TxRig {
     //! `respec`: Config::respec; `reuse_mode`: 2 apply, 1 shadow.
     //! `acct_fold`: Config::parallel_account_fold; the account
     //! fold is split whatever the block's size, and needs parallel_folds_setting() above 0 to run at all.
-    TxRig(const char* tag, size_t flat_bytes, bool with_pool, bool node_cache, bool serial_meter = true,
+    TxRig(const char* tag, size_t flat_bytes, bool with_pool, bool node_cache,
           uint32_t fallback_every = 0, bool respec = false, uint8_t reuse_mode = 2,
           uint32_t respec_delay_us = 0,
           bool acct_fold = BlockPipeline::Config{}.parallel_account_fold,
@@ -3105,7 +3105,6 @@ struct TxRig {
             pc.respec_wait_limit_us = 1'000;
             pc.respec_wait_budget_us = 3'000;
         }
-        pc.serial_meter = serial_meter;
         pc.parallel_account_fold = acct_fold;
         pc.account_fold_min_updates = 0;
         // --witness-defer: 1 with the commit on the engine thread, 2 with the node's own background commit.
@@ -3177,10 +3176,10 @@ struct TxPair {
            uint8_t respec_rounds = 2, uint8_t witness_defer = 0,
            bool log_detail = true,
            const std::function<void(BlockPipeline::Config&)>& tune_cached = {})
-        : plain{"tx_plain", 0, with_pool, /*node_cache=*/false, /*serial_meter=*/false, 0, /*respec=*/false, 2, 0,
+        : plain{"tx_plain", 0, with_pool, /*node_cache=*/false, 0, /*respec=*/false, 2, 0,
                  BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false,
                  log_detail},
-          cached{"tx_cached", flat_bytes, with_pool, /*node_cache=*/true, /*serial_meter=*/true, cached_fallback_every,
+          cached{"tx_cached", flat_bytes, with_pool, /*node_cache=*/true, cached_fallback_every,
                  respec, reuse_mode, respec_delay_us, acct_fold, respec_rounds, witness_defer,
                  /*root_writes_only=*/false, log_detail, tune_cached} {
         for (uint64_t i = 1; i <= 5; ++i) signers.emplace_back(i);
@@ -3256,8 +3255,8 @@ struct TxPair {
         // A stale row would be caught by the re-run before a verdict, and would look like a VALID block.
         CHECK_FALSE(a.reuse_fallback);
         CHECK_FALSE(b.reuse_fallback);
-        check_serial_meter(a, /*metered=*/false, txs.size());
-        check_serial_meter(b, /*metered=*/true, txs.size());
+        check_serial_meter(a, txs.size());
+        check_serial_meter(b, txs.size());
         acc_hits += b.flat_acc_hits;
         serial_acc_hits += b.flat_main_acc_hits;
         applied += b.reuse_applied;
@@ -3463,10 +3462,10 @@ TEST_CASE("BlockPipeline with --root-writes-only: the same blocks end as they do
 
         RigPair(uint8_t defer_mode)
             : on{"rwo_on", kAmple, /*with_pool=*/false, /*node_cache=*/true,
-                 /*serial_meter=*/true, 0, /*respec=*/true, 2, 0,
+                 0, /*respec=*/true, 2, 0,
                  /*acct_fold=*/true, /*respec_rounds=*/2, defer_mode, /*root_writes_only=*/true},
               off{"rwo_off", kAmple, /*with_pool=*/false, /*node_cache=*/true,
-                  /*serial_meter=*/true, 0, /*respec=*/true, 2, 0,
+                  0, /*respec=*/true, 2, 0,
                   /*acct_fold=*/true, /*respec_rounds=*/2, defer_mode, /*root_writes_only=*/false} {
             for (uint64_t i = 1; i <= 5; ++i) signers.emplace_back(i);
             for (const auto& sg : signers) universe.push_back(sg.address);
@@ -3718,10 +3717,10 @@ TEST_CASE("BlockPipeline with --respec-plan-begin-early on applies the state the
             pc.respec_plan_begin_early = on;
         };
     };
-    TxRig off{"psbe_off", kAmple, /*with_pool=*/false, /*node_cache=*/true, /*serial_meter=*/false, 0, /*respec=*/true, 2, 0,
+    TxRig off{"psbe_off", kAmple, /*with_pool=*/false, /*node_cache=*/true, 0, /*respec=*/true, 2, 0,
                BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, /*log_detail=*/true,
                tune(false)};
-    TxRig on{"psbe_on", kAmple, /*with_pool=*/false, /*node_cache=*/true, /*serial_meter=*/false, 0, /*respec=*/true, 2, 0,
+    TxRig on{"psbe_on", kAmple, /*with_pool=*/false, /*node_cache=*/true, 0, /*respec=*/true, 2, 0,
               BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, /*log_detail=*/true,
               tune(true)};
 
@@ -3788,10 +3787,10 @@ TEST_CASE("BlockPipeline with --sweep-in-wait on applies the state the flag-off 
     // A speculative worker that is slow to begin each transaction (100 us): the barrier holds while captures publish,
     // so the wait's preparing runs on the block's captures whatever the machine's speed.
     const auto slow = [](uint32_t) { std::this_thread::sleep_for(std::chrono::microseconds(100)); };
-    TxRig off{"sww_off", kAmple, /*with_pool=*/false, /*node_cache=*/true, /*serial_meter=*/false, 0, /*respec=*/true, 2, 0,
+    TxRig off{"sww_off", kAmple, /*with_pool=*/false, /*node_cache=*/true, 0, /*respec=*/true, 2, 0,
               BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, /*log_detail=*/true,
               tune(false)};
-    TxRig on{"sww_on", kAmple, /*with_pool=*/false, /*node_cache=*/true, /*serial_meter=*/false, 0, /*respec=*/true, 2, 0,
+    TxRig on{"sww_on", kAmple, /*with_pool=*/false, /*node_cache=*/true, 0, /*respec=*/true, 2, 0,
              BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, /*log_detail=*/true,
              tune(true)};
     off.spec_run_probe = slow;
@@ -3863,10 +3862,10 @@ TEST_CASE("BlockPipeline with --sweep-in-wait on, the race and the late sweep ap
         };
     };
     const auto slow = [](uint32_t) { std::this_thread::sleep_for(std::chrono::microseconds(100)); };
-    TxRig off{"swl_off", kAmple, /*with_pool=*/false, /*node_cache=*/true, /*serial_meter=*/false, 0, /*respec=*/true, 2, 0,
+    TxRig off{"swl_off", kAmple, /*with_pool=*/false, /*node_cache=*/true, 0, /*respec=*/true, 2, 0,
               BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, /*log_detail=*/true,
               tune(false)};
-    TxRig on{"swl_on", kAmple, /*with_pool=*/false, /*node_cache=*/true, /*serial_meter=*/false, 0, /*respec=*/true, 2, 0,
+    TxRig on{"swl_on", kAmple, /*with_pool=*/false, /*node_cache=*/true, 0, /*respec=*/true, 2, 0,
              BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, /*log_detail=*/true,
              tune(true)};
     off.spec_run_probe = slow;
@@ -5590,10 +5589,10 @@ TEST_CASE("--log-detail on: the fa meter is on the VALID line and the block ends
         std::vector<evmc::address> recipients, universe;
 
         explicit RigPair(const std::string& fa_dir)
-            : off{"fa_off", kAmple, /*with_pool=*/false, /*node_cache=*/true, /*serial_meter=*/true, 0,
+            : off{"fa_off", kAmple, /*with_pool=*/false, /*node_cache=*/true, 0,
                   /*respec=*/true, 2, 0, /*acct_fold=*/true, /*respec_rounds=*/2, /*witness_defer=*/0,
                   /*root_writes_only=*/false, /*log_detail=*/false},
-              on{"fa_on", kAmple, /*with_pool=*/false, /*node_cache=*/true, /*serial_meter=*/true, 0,
+              on{"fa_on", kAmple, /*with_pool=*/false, /*node_cache=*/true, 0,
                  /*respec=*/true, 2, 0, /*acct_fold=*/true, /*respec_rounds=*/2, /*witness_defer=*/0,
                  /*root_writes_only=*/false, /*log_detail=*/true} {
             on.hooks.fa_dir = fa_dir;  // the pipeline holds the pointer: read at each execute()
@@ -6032,8 +6031,7 @@ TEST_CASE("the coldmiss histogram counts the serial side once", "[node][pipeline
     // transaction is under the speculative pass's floor, so the serial backend is the
     // block's only account reader. A second join at the exec stretch's end would double it.
     const FoldThreads fold_threads{0};
-    TxRig rig{"coldmiss-once", kAmple, /*with_pool=*/false, /*node_cache=*/false, /*serial_meter=*/false,
-              0, /*respec=*/false, /*reuse_mode=*/0, 0, /*acct_fold=*/false, 2, 0,
+    TxRig rig{"coldmiss-once", kAmple, /*with_pool=*/false, /*node_cache=*/false, 0, /*respec=*/false, /*reuse_mode=*/0, 0, /*acct_fold=*/false, 2, 0,
               /*root_writes_only=*/false, /*log_detail=*/true,
               [](BlockPipeline::Config& pc) { pc.prewarm_threads = 1; }};
     std::vector<Signer> signers;
@@ -6065,8 +6063,7 @@ TEST_CASE("flat_miss_absent counts the serial misses that found no row", "[node]
     // nothing), so the engine share is the total and the awaited and other shares are 0 --
     // and the engine share is the absent reads of db_accounts, not all of them.
     const FoldThreads fold_threads{0};
-    TxRig rig{"flatmiss-absent", kAmple, /*with_pool=*/false, /*node_cache=*/false, /*serial_meter=*/false,
-              0, /*respec=*/false, /*reuse_mode=*/0, 0, /*acct_fold=*/false, 2, 0,
+    TxRig rig{"flatmiss-absent", kAmple, /*with_pool=*/false, /*node_cache=*/false, 0, /*respec=*/false, /*reuse_mode=*/0, 0, /*acct_fold=*/false, 2, 0,
               /*root_writes_only=*/false, /*log_detail=*/true,
               [](BlockPipeline::Config& pc) { pc.prewarm_threads = 1; }};
     std::vector<Signer> signers;
@@ -7378,7 +7375,7 @@ TEST_CASE("BlockPipeline answers INVALID for a block that names another root wit
     // check, and is answered by the run that executed it -- not by a second one, which only a storage fold on workers (none
     // here) or a cache would bring.
     const FoldThreads fold_threads{4};
-    TxRig rig{"acct_invalid", 0, false, /*node_cache=*/false, /*serial_meter=*/false, 0, /*respec=*/false, /*reuse_mode=*/0, 0,
+    TxRig rig{"acct_invalid", 0, false, /*node_cache=*/false, 0, /*respec=*/false, /*reuse_mode=*/0, 0,
               /*acct_fold=*/true};
     std::vector<Signer> signers;
     for (uint64_t i = 1; i <= 5; ++i) signers.emplace_back(i);

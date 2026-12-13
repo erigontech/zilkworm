@@ -311,6 +311,11 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--coalesce-meter", "off", nullptr,
      "the write-coalescing meter cost 0.15 ms and 10-20 MB a block on the commit thread for a question the "
      "batch-commit work answered, and is removed"},
+    {"--db-trace-level", "full", nullptr, "a trace is full detail: the light level is removed"},
+    {"--db-trace-faults", "on", nullptr, "a trace carries the major-fault flags: the switch is removed"},
+    {"--serial-meter", "on", nullptr,
+     "the serial pass's lap meter is always on: 0.02 ms a block, and the analysis ranks the re-executions by it"},
+    {"--fa-episode-us", "1500", nullptr, "the episode label's threshold is 1500 us (the record's value)"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -516,11 +521,6 @@ void usage() {
         "                         <dir>/z6t-<pid>.z6t (docs/host-exec/db-trace.md); needs\n"
         "                         per-block commit\n"
         "                         (default off)\n"
-        "  --db-trace-level <full|light>\n"
-        "                         full: every read with times; light: no times,\n"
-        "                         each (thread,key) once a block (default full)\n"
-        "  --db-trace-faults <on|off>\n"
-        "                         getrusage around each read (default off)\n"
         "  --flat-cache-persist <dir>\n"
         "                         write the flat state cache (--flat-cache-mb) to\n"
         "                         <dir> at a clean shutdown and read it back at\n"
@@ -1006,14 +1006,6 @@ void usage() {
         "                         --front-overlap on (the default) a newPayload's\n"
         "                         senders come from the front pass, so on turns the\n"
         "                         default --front-overlap off\n"
-        "  --serial-meter <on|off>\n"
-        "                         meter the serial pass of a block that has captures\n"
-        "                         (--reuse-speculation shadow or on): the time of its\n"
-        "                         transaction loop lap by lap (validate, the capture's\n"
-        "                         read-set check, rebase, apply, re-execution) and what\n"
-        "                         each lap read from the database, as \"ser_*\" in\n"
-        "                         \"us\".\"parts\" on the VALID line. A few clock reads per\n"
-        "                         transaction (default on)\n"
         "  --log-detail <on|off>  how much of the VALID line to print: on (the\n"
         "                         default), the full line -- the per-mechanism meters\n"
         "                         the analysis reads (us.parts with its ser_*, respec_*\n"
@@ -1033,9 +1025,6 @@ void usage() {
         "                         (append; 256 MiB, then one rollover to <path>.1): the\n"
         "                         live analysis reads flat_cache and the warm cache there\n"
         "                         without putting them on the operator's stdout.\n"
-        "  --fa-episode-us <n>    the fa meter's dev.ep label: 1 when the store\n"
-        "                         device's mean read await over the block is at least\n"
-        "                         n microseconds (default 1500)\n"
         "  --p4-double-read <on|off>\n"
         "                         TEMP meter: time a second flat-cache lookup of each\n"
         "                         serial-pass hit (us.parts dbl_*; default off)\n"
@@ -1320,8 +1309,6 @@ int main(int argc, char** argv) {
 std::string cache_persist;       // --cache-persist <dir>; empty = off
     std::string flat_cache_persist;  // --flat-cache-persist <dir>; empty = off
     std::string db_trace_dir;              // --db-trace <dir>; empty = off
-    std::string db_trace_level = "full";   // --db-trace-level <full|light>
-    bool db_trace_faults = false;          // --db-trace-faults <on|off>
     unsigned parallel_folds = node_defaults::kParallelFolds;
     bool parallel_account_fold_given = false;
     bool acct_fold_deletes = node_defaults::kAcctFoldDeletes;  // --acct-fold-deletes
@@ -1391,11 +1378,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool sync_commit = false;
     bool sender_batch_hash = false;  // --sender-batch-hash: unmeasured at block level, off by default
     bool no_reaper = false;
-    bool serial_meter = true;
     bool log_detail = true;
     int log_level = -1;  // --log-level: -1 = unset (Z6M_LOG_LEVEL, else info)
     std::string debug_log;  // --debug-log: where the lines info drops go; empty = drop them
-    uint32_t fa_episode_us = 1500;
     bool p4_double_read = false;
     bool p4_certain = node_defaults::kP4Certain, p4_certain_random = false, p4_certain_given = false;
     auto spec_scout = BlockPipeline::Config::Scout::kOff;
@@ -1600,22 +1585,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--cache-persist") cache_persist = next("--cache-persist");
         else if (a == "--flat-cache-persist") flat_cache_persist = next("--flat-cache-persist");
         else if (a == "--db-trace") db_trace_dir = next("--db-trace");
-        else if (a == "--db-trace-level") {
-            db_trace_level = next("--db-trace-level");
-            if (db_trace_level != "full" && db_trace_level != "light") {
-                std::fprintf(stderr, "--db-trace-level: full or light\n");
-                return 2;
-            }
-        }
-        else if (a == "--db-trace-faults") {
-            const std::string v = next("--db-trace-faults");
-            if (v == "on") db_trace_faults = true;
-            else if (v == "off") db_trace_faults = false;
-            else {
-                std::fprintf(stderr, "--db-trace-faults: on or off\n");
-                return 2;
-            }
-        }
         else if (a == "--flat-cache-mb") {
             // In MiB, and shifted into bytes below: past this the shift wraps.
             if (!num("--flat-cache-mb", flat_cache_mb, 0, std::numeric_limits<size_t>::max() >> 20)) return 2;
@@ -1668,12 +1637,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             else if (v == "off") sender_batch_hash = false;
             else { std::fprintf(stderr, "--sender-batch-hash: on or off\n"); return 2; }
         }
-        else if (a == "--serial-meter") {
-            const std::string v = next("--serial-meter");
-            if (v == "on") serial_meter = true;
-            else if (v == "off") serial_meter = false;
-            else { std::fprintf(stderr, "--serial-meter: on or off\n"); return 2; }
-        }
         else if (a == "--log-detail") {
             const std::string v = next("--log-detail");
             if (v == "on") log_detail = true;
@@ -1687,7 +1650,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             else { std::fprintf(stderr, "--log-level: info or debug\n"); return 2; }
         }
         else if (a == "--debug-log") { debug_log = next("--debug-log"); }
-        else if (a == "--fa-episode-us") { if (!num("--fa-episode-us", fa_episode_us, 0, 1000000)) return 2; }
         else if (a == "--p4-double-read") {
             const std::string v = next("--p4-double-read");
             if (v == "on") p4_double_read = true;
@@ -2737,9 +2699,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.async_commit = !sync_commit;
     pc.sender_batch_hash = sender_batch_hash;
     pc.reap_teardown = !no_reaper;
-    pc.serial_meter = serial_meter;
     pc.log_detail = log_detail;
-    pc.fa_episode_us = fa_episode_us;
     pc.p4_double_read = p4_double_read;
     pc.p4_certain = p4_certain;
     pc.p4_certain_random = p4_certain_random;
@@ -2830,7 +2790,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("nocap_ahead_adapt", pc.nocap_ahead_adapt + 2 * pc.nocap_ahead_adapt_random);
         pr("nocap_ahead_wide_at", pc.nocap_ahead_wide_at);
         pr("pool_senders", pc.pool_senders + 2 * pc.pool_senders_random);
-        pr("serial_meter", pc.serial_meter);
         pr("p4_double_read", pc.p4_double_read);
         pr("code_readahead", pc.code_readahead + 2 * pc.code_readahead_random);
         pr("early_storage_fold", pc.early_storage_fold);
@@ -3027,12 +2986,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             }
         }
         std::string info = "{\"argv\":\"" + dbtrace::json_escape(argv_j) + "\",\"store\":\"" +
-                           dbtrace::json_escape(db_path) + "\",\"level\":\"" + db_trace_level + "\",\"faults\":" +
-                           (db_trace_faults ? "1" : "0");
+                           dbtrace::json_escape(db_path) + "\",\"level\":\"full\",\"faults\":1";
         info += "," + dbtrace::host_context_json({db_path, dbo.extent_dir.string()}, db_page_bytes);
         info += ",\"not_traced\":[\"NodeCursor scans\",\"for_each_* scans\",\"hash-keyed nodes\",\"raw mdbx outside host_db.cpp\"]}";
-        if (!dbtrace::start(db_trace_dir, info, db_trace_level == "full", db_trace_faults, chain_id, db_schema,
-                            db_extent_k)) {
+        if (!dbtrace::start(db_trace_dir, info, chain_id, db_schema, db_extent_k)) {
             std::fprintf(stderr, "--db-trace: cannot start the trace in %s\n", db_trace_dir.c_str());
             return 2;
         }

@@ -94,8 +94,8 @@ extern std::atomic<bool> g_on;
 inline bool enabled() noexcept { return g_on.load(std::memory_order_acquire); }
 
 //! Opens `<dir>/z6t-<pid>.z6t`; `json` goes into the header verbatim. False (tracing stays off) if the file or zstd is unavailable.
-bool start(const std::string& dir, const std::string& json, bool full, bool faults, uint64_t chain_id,
-           uint8_t schema, uint8_t extent_k);
+//! Full detail with the major-fault flags: the only level a trace has.
+bool start(const std::string& dir, const std::string& json, uint64_t chain_id, uint8_t schema, uint8_t extent_k);
 
 //! Header json members (no braces): build id, page sizes, role names, resident pages of each file in `store_dirs`, cgroup limit.
 std::string host_context_json(const std::vector<std::string>& store_dirs, uint32_t store_page_bytes);

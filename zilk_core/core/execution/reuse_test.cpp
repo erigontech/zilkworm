@@ -566,10 +566,8 @@ Captures speculate(const MemBackend& backend, const Scenario& sc, const Block& b
     return out;
 }
 
-std::unique_ptr<ReuseTable> table_of(const Captures& caps, Mode mode, bool meter = true,
-                                     bool publish = true) {
+std::unique_ptr<ReuseTable> table_of(const Captures& caps, Mode mode, bool publish = true) {
     auto table = std::make_unique<ReuseTable>(caps.size(), mode);
-    table->serial_meter = meter;
     for (size_t i = 0; i < caps.size(); ++i) {
         if (!caps[i]) continue;
         table->slot(i) = *caps[i];
@@ -702,7 +700,6 @@ struct Pass {
     Mode mode{Mode::kApply};
     bool per_field{false};      // --reuse-per-field
     std::function<void(Captures&)> tamper;  // the self-tests break a capture here
-    bool meter{true};           // ReuseTable::serial_meter
     bool meas{true};            // ReuseTable::meas (--log-detail): the meter figures' own gate
     bool keep_captures{false};  // the verdict holds the captures (after `tamper`), to compute what a case expects
     bool rebase_acct{false};    // --rebase-acct: the state's probe stores are the flat ones
@@ -746,16 +743,6 @@ void check_meter(const Pass& pass, const Block& block, const Captures& caps, con
     auto at_most = [&](const std::string& what, uint64_t got, uint64_t limit) {
         if (got > limit) out.add("meter: " + what + " is " + std::to_string(got) + ", more than " + std::to_string(limit));
     };
-    if (!pass.meter) {
-        for (unsigned i = 0; i < SerialStats::kIds; ++i) {
-            const auto& p = s.phase[i];
-            if (p.ns != 0 || p.wait_ns != 0 || p.n != 0 || p.first_total() != 0 || p.db_total() != 0) {
-                out.add("meter is off, yet phase " + std::to_string(i) + " has figures");
-            }
-        }
-        for (const uint32_t k : s.keys) expect("keys with the meter off", k, 0);
-        return;
-    }
     if (run.err != ValidationResult::kOk) return;  // reported already, and the loop may not have run to its end
     const uint64_t txs = block.transactions.size();
     const bool applying = pass.mode == Mode::kApply;
@@ -925,7 +912,7 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
         // The passes find every capture published, as the table has always been built -- unless a late_hold
         // pass withholds a scattered subset, for a thread to publish beside the pass.
         const bool hold_late = passes[p].late_hold;
-        const auto table = table_of(caps, passes[p].mode, passes[p].meter, !hold_late);
+        const auto table = table_of(caps, passes[p].mode, !hold_late);
         std::vector<size_t> late_held;  // the first captures a thread publishes during the pass (Pass::late_hold)
         if (hold_late) {
             for (size_t i = 0; i < caps.size(); ++i) {
@@ -1595,8 +1582,6 @@ Report run_campaign(const Campaign& c) {
     passes.push_back(Pass{.mode = Mode::kShadow, .per_field = c.per_field});
     // The same pass with the meter off: the same results (check_all holds it to the plain run like the others), and the same
     // statistics as the first.
-    const size_t unmetered = passes.size();
-    passes.push_back(Pass{.mode = Mode::kApply, .per_field = c.per_field, .meter = false});
     Report rep;
     for (uint64_t it = c.first; it < c.first + c.count; ++it) {
         const Scenario sc = random_block(c.seed, it, c.options);
@@ -1611,21 +1596,11 @@ Report run_campaign(const Campaign& c) {
         rep.conflicts += verdicts.front().stats.conflict;
         rep.shadow_valid += verdicts[1].stats.valid;
         bool bad = false;
-        {
-            const auto& on = verdicts.front().stats;
-            const auto& off = verdicts[unmetered].stats;
-            if (on.ready != off.ready || on.valid != off.valid || on.conflict != off.conflict || on.applied != off.applied) {
-                verdicts[unmetered].problems += "\n  - the meter changed the table's statistics: ready " + std::to_string(on.ready) + "/" +
-                                                std::to_string(off.ready) + ", valid " + std::to_string(on.valid) + "/" + std::to_string(off.valid) +
-                                                ", conflict " + std::to_string(on.conflict) + "/" + std::to_string(off.conflict) + ", applied " +
-                                                std::to_string(on.applied) + "/" + std::to_string(off.applied);
-            }
-        }
         for (size_t p = 0; p < verdicts.size(); ++p) {
             if (verdicts[p].problems.empty()) continue;
             bad = true;
             if (rep.failures.size() < 3) {
-                const char* how = passes[p].mode == Mode::kShadow ? " in shadow mode" : !passes[p].meter ? " with the meter off" : "";
+                const char* how = passes[p].mode == Mode::kShadow ? " in shadow mode" : "";
                 rep.failures.push_back(sc.name + how + verdicts[p].problems);
             }
         }
@@ -2355,15 +2330,6 @@ TEST_CASE("Reuse: the serial pass's meter counts what each lap did", "[execution
         CHECK(s[SerialStats::kAcc].n == 0);
         CHECK(s.keys[BackendReads::kAccount] == 0);
         CHECK(s[SerialStats::kNocap].first_total() > 0);  // the executions read everything for the first time
-    }
-    SECTION("the meter off changes nothing and records nothing") {
-        const auto v = check_all(sc, {Pass{.tamper = drop_tx2}, Pass{.tamper = drop_tx2, .meter = false}});
-        require_sound(sc, v[0], Expect{2, 1, 1});
-        require_sound(sc, v[1], Expect{2, 1, 1});  // the same results as the plain run, with the same statistics
-        CHECK(v[0].ser[SerialStats::kBlock].n == 1);
-        CHECK(v[1].ser.laps_ns() == 0);
-        CHECK(v[1].ser[SerialStats::kBlock].n == 0);
-        CHECK(v[1].ser.keys[BackendReads::kAccount] == 0);
     }
 }
 
@@ -4052,7 +4018,6 @@ std::string plans_differ(const Scenario& sc, const Block& block, const Captures&
                           uint32_t& prepared, bool late = false) {
     const auto table_with = [&] {
         auto t = std::make_unique<ReuseTable>(caps.size(), Mode::kApply);
-        t->serial_meter = true;
         for (size_t i = 0; i < caps.size(); ++i) {
             if (!caps[i] || unpub[i]) continue;
             t->slot(i) = *caps[i];

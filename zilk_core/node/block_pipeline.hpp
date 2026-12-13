@@ -565,7 +565,6 @@ class BlockPipeline {
         //! Meter the serial pass (ReuseTable::ser): per block, nanosecond totals of its laps and counts of the keys it
         //! reads, which ride the VALID line as "ser_*" in "us"."parts". A handful of clock reads per transaction (the
         //! line says what a mark costs: ser_mark_ns), on by default; off, the serial pass reads no clock for it.
-        bool serial_meter{true};
         //! The account trie's fold on the helper pool, split over the root's children (--parallel-account-fold; the argument
         //! is in dev/parallel_folds.hpp). It rides the workers of --parallel-folds (parallel_folds_setting): without them it
         //! does nothing (acct_fold_mode 2 on the VALID line). The root, the rows and their order, the unlinks, the nodes the
@@ -626,9 +625,6 @@ class BlockPipeline {
         //! per-mechanism figures) are what the analysis reads; docs/host-exec/valid-line.md
         //! lists both shapes member by member.
         bool log_detail{true};
-        //! --fa-episode-us: fa.dev.ep is 1 when the store device's mean read await over the block is
-        //! at least this, microseconds (plan 5's episode label).
-        uint32_t fa_episode_us{1500};
         //! --p4-double-read (TEMP meter): the serial pass's flat-cache hits are looked up twice (us.parts dbl_*).
         bool p4_double_read{false};
         //! --rebase-acct: the account path's DB-answered probes sit in the flat stores (probe_slots.hpp) instead
