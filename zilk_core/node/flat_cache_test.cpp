@@ -6307,8 +6307,8 @@ TEST_CASE("BlockPipeline with --early-storage-fold: a good block takes no re-run
     const Signer callers[]{Signer{31}, Signer{32}, Signer{33}, Signer{34}};
     const evmc::address contract = silkworm::create_address(creator.address, 0);
     auto tune_off = [](BlockPipeline::Config& pc) { pc.ancestor_cache = false; };
-    TxRig off{"early_ctl_off", 0, false, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true, true, tune_off};
-    TxRig on{"early_ctl_on", 0, false, true, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true, true,
+    TxRig off{"early_ctl_off", 0, false, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true, tune_off};
+    TxRig on{"early_ctl_on", 0, false, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true,
              [&](BlockPipeline::Config& pc) { tune_off(pc); pc.early_storage_fold = true; }};
     auto tx_base = [](uint64_t nonce, uint64_t gas) {
         silkworm::Transaction tx;
@@ -6385,8 +6385,8 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the check's wait names the f
     const Signer callers[]{Signer{31}, Signer{32}, Signer{33}, Signer{34}};
     const evmc::address contract = silkworm::create_address(creator.address, 0);
     auto tune_off = [](BlockPipeline::Config& pc) { pc.ancestor_cache = false; };
-    TxRig off{"early_wait_off", 0, false, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true, true, tune_off};
-    TxRig on{"early_wait_on", 0, false, true, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true, true,
+    TxRig off{"early_wait_off", 0, false, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true, tune_off};
+    TxRig on{"early_wait_on", 0, false, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true,
              [&](BlockPipeline::Config& pc) { tune_off(pc); pc.early_storage_fold = true; }};
     on.hooks.early_fold_hold_for_test = true;  // no settle: the check waits, and the meters say so
     auto tx_base = [](uint64_t nonce, uint64_t gas) {
@@ -6455,8 +6455,8 @@ TEST_CASE("BlockPipeline with --fold-parts: large early folds run as parts and e
     const Signer callers[]{Signer{31}, Signer{32}, Signer{33}, Signer{34}, Signer{35}, Signer{36}};
     const evmc::address contract = silkworm::create_address(creator.address, 0);
     auto tune_off = [](BlockPipeline::Config& pc) { pc.ancestor_cache = false; pc.early_storage_fold = true; };
-    TxRig off{"parts_off", kAmple, false, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true, tune_off};
-    TxRig on{"parts_on", kAmple, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
+    TxRig off{"parts_off", kAmple, false, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, tune_off};
+    TxRig on{"parts_on", kAmple, false, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true,
              [&](BlockPipeline::Config& pc) { tune_off(pc); pc.fold_parts = true; }};
     if (delay == 0) {
         on.hooks.early_fold_settle = true;
@@ -6538,11 +6538,11 @@ TEST_CASE("BlockPipeline with --early-fold-threads 6: the same blocks as with 3,
     const evmc::address contract_a = silkworm::create_address(creator_a.address, 0);
     const evmc::address contract_b = silkworm::create_address(creator_b.address, 0);
     auto tune = [](BlockPipeline::Config& pc) { pc.ancestor_cache = false; };
-    TxRig off{"threads_off", kAmple, false, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
+    TxRig off{"threads_off", kAmple, false, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true,
              tune};
-    TxRig three{"threads_3", kAmple, false, true, true, 0, false, 2, 0, true, 2, 2, true, true,
+    TxRig three{"threads_3", kAmple, false, true, 0, false, 2, 0, true, 2, 2, true, true,
                 [&](BlockPipeline::Config& pc) { tune(pc); pc.early_storage_fold = true; pc.early_fold_threads = 3; }};
-    TxRig six{"threads_6", kAmple, false, true, true, 0, false, 2, 0, true, 2, 2, true, true,
+    TxRig six{"threads_6", kAmple, false, true, 0, false, 2, 0, true, 2, 2, true, true,
               [&](BlockPipeline::Config& pc) { tune(pc); pc.early_storage_fold = true; pc.early_fold_threads = 6; }};
     uint64_t number = 1;
     auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs,
@@ -6608,8 +6608,8 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the awaited fold's slots by 
     const Signer callers[]{Signer{71}, Signer{72}, Signer{73}, Signer{74}};
     const evmc::address contract = silkworm::create_address(creator.address, 0);
     auto tune_off = [](BlockPipeline::Config& pc) { pc.ancestor_cache = false; };
-    TxRig off{"kinds_off", 0, false, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true, tune_off};
-    TxRig on{"kinds_on", 0, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
+    TxRig off{"kinds_off", 0, false, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, tune_off};
+    TxRig on{"kinds_on", 0, false, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true,
              [&](BlockPipeline::Config& pc) { tune_off(pc); pc.early_storage_fold = true; }};
     on.hooks.early_fold_hold_for_test = true;  // no settle: the check waits on the fold
     uint64_t number = 1;
@@ -6669,9 +6669,9 @@ TEST_CASE("BlockPipeline with --fold-warm: a started fold's slots are warmed, a 
     const Signer callers[]{Signer{31}, Signer{32}, Signer{33}, Signer{34}, Signer{35}, Signer{36}};
     const evmc::address contract = silkworm::create_address(creator.address, 0);
     auto tune_off = [](BlockPipeline::Config& pc) { pc.ancestor_cache = false; pc.early_storage_fold = true; };
-    TxRig off{"warm_off", kAmple, false, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
+    TxRig off{"warm_off", kAmple, false, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true,
              tune_off};
-    TxRig on{"warm_on", kAmple, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
+    TxRig on{"warm_on", kAmple, false, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true,
              [&](BlockPipeline::Config& pc) {
                  tune_off(pc);
                  pc.fold_warm = true;
@@ -6744,9 +6744,9 @@ TEST_CASE("BlockPipeline with --fold-warm: the same blocks end as they do with t
     const Signer callers[]{Signer{31}, Signer{32}, Signer{33}, Signer{34}, Signer{35}, Signer{36}};
     const evmc::address contract = silkworm::create_address(creator.address, 0);
     auto tune = [](BlockPipeline::Config& pc) { pc.ancestor_cache = false; pc.early_storage_fold = true; };
-    TxRig off{"warm_id_off", kAmple, false, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
+    TxRig off{"warm_id_off", kAmple, false, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true,
              tune};
-    TxRig on{"warm_id_on", kAmple, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
+    TxRig on{"warm_id_on", kAmple, false, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true,
              [&](BlockPipeline::Config& pc) {
                  tune(pc);
                  pc.fold_warm = true;
@@ -6818,9 +6818,9 @@ TEST_CASE("BlockPipeline with --warm-yield: the same blocks end as they do with 
         pc.ancestor_cache = false;
         pc.warm_width = 1;  // the warming walks one path at a time: the slow tail crosses the prefetch's start
     };
-    TxRig off{"wy_id_off", kAmple, false, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
+    TxRig off{"wy_id_off", kAmple, false, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true,
               tune};
-    TxRig on{"wy_id_on", kAmple, false, true, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true, true,
+    TxRig on{"wy_id_on", kAmple, false, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true,
              [&](BlockPipeline::Config& pc) {
                  tune(pc);
                  pc.warm_yield = true;
