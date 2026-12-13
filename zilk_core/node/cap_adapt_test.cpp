@@ -82,7 +82,7 @@ TEST_CASE("CapAdapt: one coin in ten explores a neighbour of the best", "[node][
             continue;
         }
         explore = true;
-        CHECK(level == 1 || level == 3);
+        CHECK((level == 1 || level == 3));
         if (level == 3) {
             CHECK(((coin >> 32) & 1) != 0);
             up = true;
