@@ -1059,7 +1059,7 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre, unsigned i
         respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
                        late_sweep_for(cfg, block.header.number) && spec_race, map3_async, fed_defer);
         respec->set_job_gas_by_used(job_gas_used_for(cfg, block.header.number));
-                respec->set_sweep_in_wait(sw_wait);
+        respec->set_sweep_in_wait(sw_wait);
         reuse_table->round_two_limit = cfg.respec_wait_limit_us;
         reuse_table->round_two_budget = cfg.respec_wait_budget_us;
         reuse_table->claim_grace_us = cfg.respec_claim_grace_us;
@@ -1143,7 +1143,7 @@ silkworm::RespecRun* SpecPass::respec_plan() {
                 respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
                               late_sweep_for(cfg, block.header.number) && spec_race, map3_async, fed_defer);
                 respec->set_job_gas_by_used(job_gas_used_for(cfg, block.header.number));
-                                reuse_table->round_two_limit = cfg.respec_wait_limit_us;
+                reuse_table->round_two_limit = cfg.respec_wait_limit_us;
                 reuse_table->round_two_budget = cfg.respec_wait_budget_us;
                 reuse_table->claim_grace_us = cfg.respec_claim_grace_us;
                 respec->plan();

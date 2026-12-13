@@ -300,26 +300,26 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--hot-warm-prune-s", "0", nullptr, "the hot-contract warmer is removed (--hot-warm)", "c5290e39"},
     {"--hot-warm-prune-mode", "cold", nullptr, "the hot-contract warmer is removed (--hot-warm)", "c5290e39"},
     {"--hot-warm-persist", "", nullptr, "the hot-contract warmer is removed (--hot-warm)", "c5290e39"},
-    {"--ser-trace", "", nullptr,
+    {"--ser-trace", "*", nullptr,
      "the serial-pass trace was a diagnostic only (never in a node's command) and is removed"},
-    {"--warm-join-meter", "off", nullptr,
+    {"--warm-join-meter", "on,off", nullptr,
      "the pre-root join's warm-item meter was a step-0 study and is removed (its stop was a measured neutral)"},
-    {"--never-meter", "off", nullptr,
+    {"--never-meter", "on,off", nullptr,
      "the never-queued row's plan reason and lead were a step-0 study and are removed"},
-    {"--read-meter", "off", nullptr,
+    {"--read-meter", "on,off", nullptr,
      "the device inflight sample was a step-0 study and is removed"},
-    {"--coalesce-meter", "off", nullptr,
+    {"--coalesce-meter", "on,off", nullptr,
      "the write-coalescing meter cost 0.15 ms and 10-20 MB a block on the commit thread for a question the "
      "batch-commit work answered, and is removed"},
-    {"--db-trace-level", "full", nullptr, "a trace is full detail: the light level is removed"},
-    {"--db-trace-faults", "on", nullptr, "a trace carries the major-fault flags: the switch is removed"},
-    {"--serial-meter", "on", nullptr,
+    {"--db-trace-level", "full,light", nullptr, "a trace is full detail: the light level is removed"},
+    {"--db-trace-faults", "on,off", nullptr, "a trace carries the major-fault flags: the switch is removed"},
+    {"--serial-meter", "on,off", nullptr,
      "the serial pass's lap meter is always on: 0.02 ms a block, and the analysis ranks the re-executions by it"},
-    {"--fa-episode-us", "1500", nullptr, "the episode label's threshold is 1500 us (the record's value)"},
-    {"--sweep-meter", "on", nullptr,
+    {"--fa-episode-us", "#", nullptr, "the episode label's threshold is 1500 us (the record's value)"},
+    {"--sweep-meter", "on,off", nullptr,
      "the plan sweep's split is always metered: 0.013 ms a block on the rig, and sweep-in-wait's map part reads it"},
-    {"--pool-warm-dump", "10", nullptr, "the pool's warm selection is dumped every 10 heads (the record's value)"},
-    {"--log-detail", "on", nullptr,
+    {"--pool-warm-dump", "#", nullptr, "the pool's warm selection is dumped every 10 heads (the record's value)"},
+    {"--log-detail", "on,off", nullptr,
      "the VALID line is always the full one: every analysis tool (judge2, blockdb, the dashboard) reads its members"},
 };
 
@@ -327,6 +327,39 @@ const RetiredFlag* retired_flag(const std::string& a) {
     for (const auto& r : kRetiredFlags)
         if (a == r.name) return &r;
     return nullptr;
+}
+
+//! A measurement-only flag's row may name several former values, comma-separated: any of them starts the node.
+//! "*" accepts any value (a diagnostic that wrote a file), "#" any unsigned number (a spacing knob).
+bool retired_accepts(const RetiredFlag& r, const std::string& v) {
+    const std::string a = r.accepted;
+    if (a == "*") return true;
+    if (a == "#") {
+        return !v.empty() && v.size() <= 9 && v.find_first_not_of("0123456789") == std::string::npos;
+    }
+    size_t p = 0;
+    while (p <= a.size()) {
+        const size_t q = a.find(',', p);
+        if (v == a.substr(p, q == std::string::npos ? std::string::npos : q - p)) return true;
+        if (q == std::string::npos) break;
+        p = q + 1;
+    }
+    return r.also != nullptr && v == r.also;
+}
+//! The accepted values with ' or ' between them, for the exit-2 line.
+std::string retired_accepted_text(const RetiredFlag& r) {
+    const std::string a = r.accepted;
+    if (a == "*") return "any value the flag took";
+    if (a == "#") return "a number";
+    std::string out;
+    size_t p = 0;
+    while (p <= a.size()) {
+        const size_t q = a.find(',', p);
+        out += (out.empty() ? "" : "' or '") + a.substr(p, q == std::string::npos ? std::string::npos : q - p);
+        if (q == std::string::npos) break;
+        p = q + 1;
+    }
+    return out;
 }
 
 // bad_flag and uint_flag moved to cli/uint_flag.hpp, shared with z6m_import.
@@ -2088,10 +2121,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (const RetiredFlag* r = retired_flag(a)) {
             if (r->accepted != nullptr) {
                 const std::string v = next(r->name);
-                if (v != r->accepted && (r->also == nullptr || v != r->also)) {
+                if (!retired_accepts(*r, v)) {
                     const std::string in = r->removed_in == nullptr ? std::string{} : std::string{" in "} + r->removed_in;
                     std::fprintf(stderr, "%s was removed%s (%s); only '%s'%s is still accepted, got '%s'\n", r->name,
-                                 in.c_str(), r->why, r->accepted,
+                                 in.c_str(), r->why, retired_accepted_text(*r).c_str(),
                                  r->also == nullptr ? "" : (std::string{"' or '"} + r->also).c_str(), v.c_str());
                     return 2;
                 }
