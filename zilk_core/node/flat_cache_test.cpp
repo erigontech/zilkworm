@@ -5660,7 +5660,7 @@ TEST_CASE("The VALID line of engine_newPayload carries the re-speculation's figu
     CHECK(p["ser_nocap_n"].get<uint64_t>() + j["reuse"]["ready"].get<uint64_t>() == txs.size());
 }
 
-TEST_CASE("--sweep-meter: the plan sweep's split is on the VALID line and inside the plan's wall",
+TEST_CASE("The plan sweep's split is on the VALID line and inside the plan's wall",
           "[node][respec][pipeline][engine][meter]") {
     TxPair pair{kAmple, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/true, /*reuse_mode=*/2,
                  /*respec_delay_us=*/0, BlockPipeline::Config{}.parallel_account_fold, /*respec_rounds=*/2,
