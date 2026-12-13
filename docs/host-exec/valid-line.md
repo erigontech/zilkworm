@@ -31,8 +31,7 @@ compared across runs.
 | `block` | the block's number |
 | `arrival_lag_ms` | the payload's arrival against the block's own timestamp: what the CL and the network took to get it here (wall clock; execution is timed separately) |
 | `exec_ms` | from the payload's arrival to the VALID reply, cut to whole milliseconds -- the payload latency; `us.payload` is the same in microseconds |
-| `sax` | 1 when this payload's request was parsed by the single-pass SAX parse (`--payload-sax` on, and a body shape it read whole; `EngineApi::payloads_sax_fast()` counts them), 0 the DOM parse -- the flag off, or a shape the pass gave up on (a batch, another method, no method, a repeated key, a value where a string should be) |
-| `scan` | present (1) only when this payload's request was read by the newPayload scanner (`--payload-scan` on; `EngineApi::payloads_scan_fast()` counts them); then `sax` is 0. Absent: the scanner was off or gave up (any shape but the CL's, a transaction not `0x` + an even number of hex digits) and the SAX/DOM parse ran |
+| `scan` | present (1) only when this payload's request was read by the newPayload scanner (`--payload-scan` on; `EngineApi::payloads_scan_fast()` counts them). Absent: the scanner was off or gave up (any shape but the CL's, a transaction not `0x` + an even number of hex digits) and the DOM parse ran |
 | `scan` (0) | under `--payload-scan random` the line has `scan` 0 or 1 on every block: 1 = this request's draw was the scanner and it took the body, 0 = the draw was the parse, or the scanner gave up (a body outside its shape). Absent without `random` when not scanned |
 | `gas` | the block's gas used |
 | `txs` | the block's transaction count |

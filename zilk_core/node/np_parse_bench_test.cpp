@@ -98,7 +98,6 @@ struct Node {
         pipe = std::make_unique<BlockPipeline>(*db, pc);
         pipe->refresh_head();
         api = std::make_unique<EngineApi>(*pipe, *db, silkworm::kMainnetConfig);
-        api->set_payload_sax(parse_mode == 1);
         api->set_payload_scan(parse_mode == 2);
     }
 };
@@ -142,8 +141,8 @@ TEST_CASE("newPayload parse breakdown over captured bodies", "[.][np-bench]") {
         if (per.find(k) == per.end()) order.push_back(k);
         per[k].push_back(us);
     };
-    Node dom_off(false, 0), sax_off(false, 1), scan_off(false, 2);
-    Node dom_on(true, 0), sax_on(true, 1), scan_on(true, 2);
+    Node dom_off(false, 0), scan_off(false, 2);
+    Node dom_on(true, 0), scan_on(true, 2);
     size_t bytes = 0, ntx = 0;
     for (const auto& [name, body] : bodies) {
         bytes += body.size();
@@ -238,12 +237,10 @@ TEST_CASE("newPayload parse breakdown over captured bodies", "[.][np-bench]") {
             INFO(name);
             REQUIRE(ok);
         }
-        for (auto* nd : {&dom_off, &sax_off, &scan_off, &dom_on, &sax_on, &scan_on}) {
+        for (auto* nd : {&dom_off, &scan_off, &dom_on, &scan_on}) {
             const char* k = nd == &dom_off   ? "handle dom, front off"
-                            : nd == &sax_off ? "handle sax, front off"
                             : nd == &scan_off ? "handle scan, front off"
                             : nd == &dom_on  ? "handle dom, front on"
-                            : nd == &sax_on  ? "handle sax, front on"
                                              : "handle scan, front on";
             rec(k, time_us([&] { (void)nd->api->handle(body); }, n));
         }
@@ -345,7 +342,6 @@ TEST_CASE("newPayload parse breakdown over captured bodies", "[.][np-bench]") {
             }
         }
     }
-    CHECK(sax_off.api->payloads_sax_fast() > 0);
     CHECK(scan_off.api->payloads_scan_fast() > 0);
     std::printf("np-bench: %zu bodies, %zu B mean, %zu tx mean, %d reps\n", bodies.size(), bytes / bodies.size(),
                 ntx / bodies.size(), n);

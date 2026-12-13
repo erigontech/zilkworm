@@ -314,6 +314,8 @@ constexpr RetiredFlag kRetiredFlags[] = {
      "making the re-speculation's plan set-up in the barrier wait measured no gain at 900 blocks per arm and is removed"},
     {"--respec-claim-grace-us", "0", nullptr,
      "no run ever set a claim grace: the serial pass takes a queued second capture at once, as it always did"},
+    {"--payload-sax", "off", nullptr,
+     "the single-pass payload parse saved nothing (the lexer is the cost) and is removed"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -897,16 +899,6 @@ void usage() {
         "                         shape takes the parse it would without it (default on). random: each\n"
         "                         newPayload request draws scan or parse (a hash of a counter); its\n"
         "                         VALID line has scan 0/1\n"
-        "  --payload-sax <on|off>\n"
-        "                         parse an engine_newPayload body in one pass,\n"
-        "                         taking only what the branch reads, instead of\n"
-        "                         parsing it whole into a DOM; any shape the pass\n"
-        "                         does not read (a batch, another method, no\n"
-        "                         method, a repeated key, a value where a string\n"
-        "                         should be) falls back to the DOM parse, which\n"
-        "                         answers as it always did. The VALID line's\n"
-        "                         \"sax\" says per payload whether it was taken\n"
-        "                         (default off)\n"
         "  --engine-cpu <n>       pin the block-executing thread to CPU <n>. That thread\n"
         "                         is a request worker, which stays pinned, and the\n"
         "                         txpool's pre-execution is not kept off the CPU: it is\n"
@@ -1328,7 +1320,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool spec_race_reexec_max_gas_given = false;
     bool front_overlap = node_defaults::kFrontOverlap;          // --front-overlap: the payload's decode, hash and senders beside the engine thread
     bool front_overlap_given = false;
-    bool payload_sax = false;           // --payload-sax: the newPayload body parsed in one pass (default off)
     bool payload_scan_random = false;   // --payload-scan random: each newPayload request draws scan or parse
     bool payload_scan = node_defaults::kPayloadScan;  // --payload-scan: strict newPayload scan streaming txs to the front pass
     bool shared_code_cache = node_defaults::kSharedCodeCache;  // --shared-code-cache
@@ -2008,12 +1999,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (v == "on") front_overlap = true;
             else if (v == "off") front_overlap = false;
             else { std::fprintf(stderr, "--front-overlap: on or off\n"); return 2; }
-        }
-        else if (a == "--payload-sax") {
-            const std::string v = next("--payload-sax");
-            if (v == "on") payload_sax = true;
-            else if (v == "off") payload_sax = false;
-            else { std::fprintf(stderr, "--payload-sax: on or off\n"); return 2; }
         }
         else if (a == "--payload-scan") {
             const std::string v = next("--payload-scan");
@@ -2804,7 +2789,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("p4_certain", pc.p4_certain + 2 * pc.p4_certain_random);
         pr("parallel_account_fold", pc.parallel_account_fold);
         pr("parallel_folds", parallel_folds);
-        pr("payload_sax", payload_sax);
         pr("payload_scan", payload_scan + 2 * payload_scan_random);
         pr("pool_fill_keep", pc.pool_fill_keep);
         pr("pool_prewarm_threads", pc.pool_prewarm_threads);
@@ -3119,7 +3103,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     // statelessInputBytes reads the pipeline's witness store (as the diff port does; memory only in no-commit).
     // Null when witnesses are off or kept in the database (--keep-witness 0).
     engine.set_witness_store(pipe->witness_store());
-    engine.set_payload_sax(payload_sax);  // --payload-sax (default off)
     engine.set_payload_scan_random(payload_scan_random);
     engine.set_payload_scan(payload_scan);  // --payload-scan
 

@@ -209,16 +209,6 @@ class EngineApi {
     uint64_t payloads_accepted() const noexcept { return accepted_.load(std::memory_order_relaxed); }
     //! Reorgs a forkchoiceUpdated made (the head moved to another branch, or on along cached blocks).
     uint64_t shallow_reorgs() const noexcept { return shallow_reorgs_; }
-    //! Requests the single-pass parse took (set_payload_sax on, and a body whose
-    //! shape it read whole). A shape it gave up on stays uncounted: the DOM
-    //! parsed that one.
-    uint64_t payloads_sax_fast() const noexcept { return sax_fast_.load(std::memory_order_relaxed); }
-
-    //! --payload-sax: parse an engine_newPayload body in one pass, taking only
-    //! what the branch reads, and rebuild the request from that; any other
-    //! shape falls back to the DOM parse, which answers as it always did.
-    //! Default off: a parse the CL never sees the cost of.
-    void set_payload_sax(bool on) noexcept { payload_sax_ = on; }
     //! --payload-scan: a strict one-pass scan of engine_newPayloadV3-V5 (np_scan.hpp) that streams the
     //! transactions to the front pass; any other body takes the parse it would without it.
     void set_payload_scan(bool on) noexcept { payload_scan_ = on; }
@@ -245,7 +235,7 @@ class EngineApi {
         size_t pool_hits{0}, pool_warmed{0}, tx_count{0};
         std::vector<evmc::bytes32> pool_included;
         BlockPipeline::SharedNodesIo sload{};
-        bool detail{false}, sax{false}, scanned{false}, fast{false}, scan_random{false};
+        bool detail{false}, scanned{false}, scan_random{false};
         bool valid{false};    //!< kValid: the tail (the pool's marks, the VALID line) runs too
         bool posted{false};   //!< handed to the note worker (its stretches are its own)
         std::function<void(const BlockPipeline::Outcome&)> observer;
@@ -321,10 +311,7 @@ class EngineApi {
     std::mutex mu_;
     uint64_t valid_{0}, invalid_{0}, syncing_{0}, shallow_reorgs_{0};
     std::atomic<uint64_t> accepted_{0};
-    //! --payload-sax (set_payload_sax), and the requests its fast parse took.
-    bool payload_sax_{false};
     std::function<void(const BlockPipeline::Outcome&)> outcome_observer_;
-    std::atomic<uint64_t> sax_fast_{0};
     bool payload_scan_{false};
     bool payload_scan_random_{false};
     std::atomic<uint64_t> scan_draws_{0};
