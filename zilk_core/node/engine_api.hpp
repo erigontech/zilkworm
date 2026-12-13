@@ -209,16 +209,6 @@ class EngineApi {
     uint64_t payloads_accepted() const noexcept { return accepted_.load(std::memory_order_relaxed); }
     //! Reorgs a forkchoiceUpdated made (the head moved to another branch, or on along cached blocks).
     uint64_t shallow_reorgs() const noexcept { return shallow_reorgs_; }
-    //! Requests the single-pass parse took (set_payload_sax on, and a body whose
-    //! shape it read whole). A shape it gave up on stays uncounted: the DOM
-    //! parsed that one.
-    uint64_t payloads_sax_fast() const noexcept { return sax_fast_.load(std::memory_order_relaxed); }
-
-    //! --payload-sax: parse an engine_newPayload body in one pass, taking only
-    //! what the branch reads, and rebuild the request from that; any other
-    //! shape falls back to the DOM parse, which answers as it always did.
-    //! Default off: a parse the CL never sees the cost of.
-    void set_payload_sax(bool on) noexcept { payload_sax_ = on; }
     //! --payload-scan: a strict one-pass scan of engine_newPayloadV3-V5 (np_scan.hpp) that streams the
     //! transactions to the front pass; any other body takes the parse it would without it.
     void set_payload_scan(bool on) noexcept { payload_scan_ = on; }
@@ -240,20 +230,12 @@ class EngineApi {
         // previous request on this worker wrote.
         uint32_t cl_read_us{0}, cl_jwt_us{0}, cl_reply_us{0};
         uint64_t cl_reply_block{0};
-        // --engine-pin-first-byte: the request's arm (0/1; 2 = not drawn) and the server's pin cost.
-        uint8_t pin_fb{2};
-        uint32_t cl_pin_us{0};
-        // --prewake (prewake.hpp): the node's mode, the request's arm, the threads it
-        // nudged, and its two legs: first byte -> wake, wake -> this handler's entry.
-        uint8_t prewake_mode{0}, prewake{0};
-        uint16_t prewake_woken{0};
-        uint32_t prewake_wake_us{0}, prewake_lead_us{0};
         uint64_t head_number{0}, block_ts{0}, gas_used{0};
         long long arrival_lag_ms{0};
         size_t pool_hits{0}, pool_warmed{0}, tx_count{0};
         std::vector<evmc::bytes32> pool_included;
         BlockPipeline::SharedNodesIo sload{};
-        bool detail{false}, sax{false}, scanned{false}, fast{false}, scan_random{false};
+        bool detail{false}, scanned{false}, scan_random{false};
         bool valid{false};    //!< kValid: the tail (the pool's marks, the VALID line) runs too
         bool posted{false};   //!< handed to the note worker (its stretches are its own)
         std::function<void(const BlockPipeline::Outcome&)> observer;
@@ -329,10 +311,7 @@ class EngineApi {
     std::mutex mu_;
     uint64_t valid_{0}, invalid_{0}, syncing_{0}, shallow_reorgs_{0};
     std::atomic<uint64_t> accepted_{0};
-    //! --payload-sax (set_payload_sax), and the requests its fast parse took.
-    bool payload_sax_{false};
     std::function<void(const BlockPipeline::Outcome&)> outcome_observer_;
-    std::atomic<uint64_t> sax_fast_{0};
     bool payload_scan_{false};
     bool payload_scan_random_{false};
     std::atomic<uint64_t> scan_draws_{0};

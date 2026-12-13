@@ -62,7 +62,6 @@ inline constexpr bool kRebaseAcct = true;
 inline constexpr bool kP4Certain = true;
 inline constexpr bool kCodeReadahead = true;
 inline constexpr bool kChainWarm = true;
-inline constexpr bool kPoolSenders = false;  // --pool-senders default off: judged live by judge2
 inline constexpr bool kNeverMeter = false;   // --never-meter: meter only, default off
 inline constexpr bool kPrefetchSkipWarmed = true;
 inline constexpr bool kPoolFillKeep = true;
@@ -106,7 +105,6 @@ inline void apply(BlockPipeline::Config& pc) noexcept {
     pc.p4_certain = kP4Certain;
     pc.code_readahead = kCodeReadahead;
     pc.chain_warm = kChainWarm;
-    pc.pool_senders = kPoolSenders;
     pc.never_meter = kNeverMeter;
     pc.prefetch_skip_warmed = kPrefetchSkipWarmed;
     pc.pool_fill_keep = kPoolFillKeep;
@@ -130,7 +128,7 @@ inline void demote(BlockPipeline::Config& pc, unsigned parallel_folds) noexcept 
     if (!pc.spec_race) pc.spec_race_reexec_max_gas = 0;
     // random and adapt draw their own cap; adapt-ab's fixed arm keeps the race's default.
     if (pc.exec_start_cap != CapMode::kRandom && pc.exec_start_cap != CapMode::kAdapt && pc.spec_race &&
-        !pc.exec_start_cap_us && pc.exec_start_cap_ms == 0 && pc.exec_start_cap_us_choices.empty())
+        !pc.exec_start_cap_us)
         pc.exec_start_cap_us = kExecStartCapUs;
     if (pc.root_writes_only && !pc.witness_defer && pc.emit_witness) pc.root_writes_only = false;
     if (pc.parallel_account_fold && parallel_folds == 0) pc.parallel_account_fold = false;

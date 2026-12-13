@@ -115,11 +115,8 @@ class CertainPrefetch {
         uint64_t scout_us{0};    //!< the readers' time over them
     };
 
-    //! `prewake`: --prewake's waker (null when off); an idle reader it nudges spins
-    //! kPrewakeSpinUs on its core and waits again.
-    CertainPrefetch(HostDb& db, FlatCache& flat, unsigned threads, Prewake* prewake = nullptr)
-        : db_{db}, flat_{flat}, prewake_{prewake}, readers_{std::max(1u, threads)} {
-        if (prewake_ != nullptr) prewake_->attach(cv_, static_cast<unsigned>(readers_.size()));
+    CertainPrefetch(HostDb& db, FlatCache& flat, unsigned threads)
+        : db_{db}, flat_{flat}, readers_{std::max(1u, threads)} {
         for (auto& t : readers_) t = std::thread([this] { run_(); });
     }
     ~CertainPrefetch() {
@@ -245,9 +242,6 @@ class CertainPrefetch {
         return published_;
     }
 
-    //! Spin slices actually run (a test: note_spin counts the entries, this the busy ones).
-    uint64_t spin_slices() const noexcept { return spin_slices_.load(std::memory_order_relaxed); }
-
     //! Test only: runs after a chunk's reader is taken and before its read transaction opens -- the
     //! window a head move must not slip through.
     std::function<void()> on_chunk_for_test;
@@ -297,38 +291,17 @@ class CertainPrefetch {
 
     void run_() noexcept {
         cpus::restore_startup();
-        uint64_t seen = 0, prewake_seen = 0;
-        const auto nudged = [&] { return prewake_ != nullptr && prewake_->nudged(prewake_seen); };
+        uint64_t seen = 0;
         for (;;) {
             std::shared_ptr<Block> b;
             {
                 std::unique_lock lk{mu_};
-                cv_.wait(lk, [&] { return stop_all_ || (active_ != nullptr && gen_ != seen) || nudged(); });
+                cv_.wait(lk, [&] { return stop_all_ || (active_ != nullptr && gen_ != seen); });
                 if (stop_all_) return;
-                if (!(active_ != nullptr && gen_ != seen)) {  // nudged and no block: spin
-                    prewake_seen = prewake_->epoch();
-                    prewake_->note_spin();
-                    // finish()/abort() bumped gen_ behind the last block: the spin ends on the wake's
-                    // next epoch or the next publish, never on those bumps.
-                    seen = gen_.load(std::memory_order_relaxed);
-                    lk.unlock();  // never spin under the pool's lock
-                    // Poll in slices: a block published mid-spin starts at once, never after the spin.
-                    uint64_t slices = 0;
-                    const auto end = std::chrono::steady_clock::now() + std::chrono::microseconds(kPrewakeSpinUs);
-                    while (prewake_->epoch() == prewake_seen && gen_.load(std::memory_order_relaxed) == seen &&
-                           std::chrono::steady_clock::now() < end) {
-                        prewake_spin_us(kPrewakeSpinSliceUs);
-                        ++slices;
-                    }
-                    spin_slices_.fetch_add(slices, std::memory_order_relaxed);
-                    continue;
-                }
                 b = active_;
                 seen = gen_.load(std::memory_order_relaxed);
             }
             read_block_(b);
-            // A wake that landed while this reader was busy was for nothing: it was runnable all along.
-            if (prewake_ != nullptr) prewake_seen = prewake_->epoch();
         }
     }
 
@@ -456,15 +429,13 @@ class CertainPrefetch {
 
     HostDb& db_;
     FlatCache& flat_;
-    Prewake* prewake_{nullptr};         // --prewake: null when off
     std::vector<std::thread> readers_;  //!< last: they start in the constructor
     mutable std::mutex mu_;
     std::condition_variable cv_;
     std::shared_ptr<Block> active_;
     uint64_t finished_{0};  //!< the last block execute() finished: its late publish is dropped
     uint64_t published_{0};  //!< publishes attempted (a test)
-    std::atomic<uint64_t> gen_{0};  //!< one per publish and per finish; atomic so a prewake spin can poll it
-    std::atomic<uint64_t> spin_slices_{0};  //!< busy 5 us slices run (a test)
+    std::atomic<uint64_t> gen_{0};  //!< one per publish and per finish
     bool stop_all_{false};
 };
 

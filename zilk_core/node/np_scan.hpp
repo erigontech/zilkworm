@@ -50,7 +50,7 @@ class NpScan {
     Sv method;
     int version{0};
     size_t n_params{0};
-    //! The payload's string fields, NewPayloadSax's order (engine_api.cpp).
+    //! The payload's string fields, ScannedRequest's order (engine_api.cpp).
     std::array<std::optional<Sv>, 17> f{};
     std::vector<Sv> txs;
     bool have_txs{false};

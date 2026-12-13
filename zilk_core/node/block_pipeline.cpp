@@ -42,7 +42,7 @@
 #include <zilk_core/core/rlp/encode.hpp>
 #include <zilk_core/dev/root_checker.hpp>
 #include <zilk_core/node/arm_draw.hpp>
-#include <zilk_core/node/cl_stamps.hpp>  // --engine-pin-first-byte: the server's request pin
+#include <zilk_core/node/cl_stamps.hpp>  // the server's per-request clocks
 #include <zilk_core/node/bundle_assembler.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
 #include <zilk_core/node/index_trie.hpp>
@@ -673,37 +673,34 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         if (batch_.active()) db_.set_overlay(&batch_);
         overlay_quiet_.store(!batch_.active(), std::memory_order_release);  // a restart begins with a catch-up
     }
-    // The speculative workers. The waker is made first; its touch thread skips while executing_.
-    if (cfg_.prewake != Prewake::Mode::kOff) {
-        prewake_ = std::make_unique<Prewake>(cfg_.prewake, cfg_.engine_cpu, &executing_);
-    }
+    // The speculative workers.
     const unsigned n = std::max({cfg_.prewarm_threads, cfg_.prefetch_threads, 2u});
-    pool_threads_ = std::make_unique<ThreadPool>(n, prewake_.get());
+    pool_threads_ = std::make_unique<ThreadPool>(n);
     if (cfg_.front_overlap) {
         // The front pass's own workers (front_begin): decode, raw-byte hash and
         // senders of one payload while the engine thread goes on. Its size
         // follows the pool's, whose sender pass it takes over -- the same work
         // wants the same width.
-        front_pool_ = std::make_unique<ThreadPool>(n, prewake_.get());
+        front_pool_ = std::make_unique<ThreadPool>(n);
     }
     if (cfg_.read_memo || cfg_.read_memo_random) read_memo_ = std::make_unique<BlockReadMemo>();
     if (const unsigned readers = certain_readers(cfg_); readers != 0) {
         // The readers of a block's certain keys (--p4-certain) and of its scout misses (--spec-scout): their own
         // threads, so the reads run beside execution and never on the engine thread. Four for the certain keys:
         // the speculative workers' reads are the other half of the drive's queue depth (see Config::warm_width).
-        certain_ = std::make_unique<CertainPrefetch>(db_, flat_cache_, readers, prewake_.get());
+        certain_ = std::make_unique<CertainPrefetch>(db_, flat_cache_, readers);
     }
     if (respec_enabled(cfg_)) {
         // The re-speculation's own threads (respec.hpp): the speculative pool runs one batch at a time and its threads are
         // warming trie paths when the serial pass starts.
         const unsigned t = cfg_.respec_threads;
-        respec_pool_ = std::make_unique<ThreadPool>(t, prewake_.get());
+        respec_pool_ = std::make_unique<ThreadPool>(t);
     }
     if ((cfg_.nocap_ahead || cfg_.nocap_ahead_random) && cfg_.nocap_ahead_threads > 0) {
         nocap_ahead_ = std::make_unique<NocapAhead>(cfg_.nocap_ahead_threads, cfg_.engine_cpu);
     }
     // Made here: threads made by the engine thread inherit its one-CPU pin.
-    if (cfg_.early_storage_fold && cfg_.early_fold_threads > 0) early_pool_ = std::make_unique<EarlyFoldPool>(cfg_.early_fold_threads, prewake_.get());
+    if (cfg_.early_storage_fold && cfg_.early_fold_threads > 0) early_pool_ = std::make_unique<EarlyFoldPool>(cfg_.early_fold_threads);
     if (cfg_.absent_filter != AbsenceFilter::Mode::kOff) {
         absent_ = std::make_shared<AbsenceFilter>(cfg_.absent_filter);
         db_.set_absent_filter(absent_);  // reads probe, commit_block/unwind_to insert
@@ -1131,8 +1128,6 @@ FrontPass BlockPipeline::front_begin(std::vector<silkworm::Bytes>* raw_txs, uint
     // A number is what the meters and the pool's skip set key on: without one (a test, a scan that
     // could not read it) nothing is issued.
     st->certain = block_number != 0 && (cfg_.p4_certain || (cfg_.p4_certain_random && certain_arm(block_number)));
-    st->pool_senders_arm = block_number != 0 && pool_ != nullptr &&
-                            (cfg_.pool_senders || (cfg_.pool_senders_random && pool_senders_arm(block_number)));
     st->born_ns.store(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
             .count(),
@@ -1141,7 +1136,7 @@ FrontPass BlockPipeline::front_begin(std::vector<silkworm::Bytes>* raw_txs, uint
     p.st_ = st;
     try {
         p.driver_ = std::thread([this, st] {
-            cpus::restore_startup();  // made by the engine thread: not its pin (--engine-pin-first-byte too)
+            cpus::restore_startup();  // made by the engine thread: not its pin
             front_run_(*st);
         });
     } catch (...) {
@@ -1185,8 +1180,6 @@ FrontPass BlockPipeline::front_stream_begin(size_t n, uint64_t block_number) {
     // A number is what the meters and the pool's skip set key on: without one (a test, a scan that
     // could not read it) nothing is issued.
     st->certain = block_number != 0 && (cfg_.p4_certain || (cfg_.p4_certain_random && certain_arm(block_number)));
-    st->pool_senders_arm = block_number != 0 && pool_ != nullptr &&
-                            (cfg_.pool_senders || (cfg_.pool_senders_random && pool_senders_arm(block_number)));
     st->hex.resize(n);  // the feed's; the rest is sized on the driver (the txs' first touch faults pages in)
     st->born_ns.store(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -1283,42 +1276,12 @@ void FrontPass::help() noexcept {
 
 namespace {
 
-// --pool-senders: transaction i's sender -- the pool's when it held the hash (same bytes, so the same
-// signed transaction and the same sender), recovered here otherwise. Every 64th pool sender is recomputed
-// from the bytes first: one that disagrees, or whose recovery fails, is dropped and the transaction
-// recovers here, so a wrong sender never stands.
+// transaction i's sender, recovered here on the driver's threads.
 void front_sender_(FrontPass::State& st, size_t i) {
-    bool use_pool = i < st.pool_held.size() && st.pool_held[i] != 0;
-    if (use_pool && (i & 63u) == 0 && i < st.raw.size()) {
-        silkworm::Transaction fresh;
-        ByteView v{st.raw[i].data(), st.raw[i].size()};
-        bool same = false;
-        if (silkworm::rlp::decode_transaction(v, fresh, silkworm::rlp::Eip2718Wrapping::kNone)) {
-            if (const auto s = fresh.sender(); s) same = *s == st.pool_snd[i];
-        }
-        if (!same) {
-            st.pool_sender_bad.fetch_add(1, std::memory_order_relaxed);
-            use_pool = false;  // the pool's answer does not stand; recover here, on the same bytes
-        }
-    }
-    if (use_pool) {
-        st.txs[i].set_sender(st.pool_snd[i]);
-    } else {
-        (void)st.txs[i].sender();
-    }
+    (void)st.txs[i].sender();
 }
 
 }  // namespace
-
-void BlockPipeline::front_pool_senders_(FrontPass::State& st) {
-    if (!st.pool_senders_arm || pool_ == nullptr) return;
-    try {
-        st.pool_sender_hits = pool_->senders_for(st.hashes, st.pool_snd, st.pool_held);
-    } catch (...) {
-        st.pool_held.clear();  // recover them all
-        st.pool_sender_hits = 0;
-    }
-}
 
 void BlockPipeline::front_stream_run_(FrontPass::State& st) {
     std::lock_guard gate{front_gate_mu_};
@@ -1343,7 +1306,6 @@ void BlockPipeline::front_stream_run_(FrontPass::State& st) {
     // Phase B, front_run_'s.
     if (!st.failed.load(std::memory_order_acquire)) {
         if (st.certain) st.tx_jobs.resize(n);
-        front_pool_senders_(st);
         std::atomic<size_t> next{0};
         front_pool_->parallel_for(width, [&](unsigned) {
             for (;;) {
@@ -1408,7 +1370,6 @@ void BlockPipeline::front_run_(FrontPass::State& st) {
     // recovery stops taking more of them the moment it sees the flag.
     if (!st.failed.load(std::memory_order_acquire)) {
         if (st.certain) st.tx_jobs.resize(n);
-        front_pool_senders_(st);
         std::atomic<size_t> next{0};
         front_pool_->parallel_for(width, [&](unsigned) {
             for (;;) {
@@ -1505,9 +1466,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             }
         }
     } certain_stop{certain_.get(), block.header.number, &certain_finished, &out};
-    // --io-width-choices: the block's cap on the prefetch readers and warm threads that take work; the rest idle.
-    const unsigned io_w = io_width_for(cfg_, block.header.number);
-    if (io_w != 0) out.io_w = io_w;
     // --log-detail's fa meter: cgroup and store-device start/end readings and the worker pools' schedstat.
     FaWindow fa_window{fa_meter_, out.fa, cfg_.log_detail,
                        cfg_.test_hooks != nullptr ? cfg_.test_hooks->fa_dir : std::string{},
@@ -1530,10 +1488,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     // mask back after it. The pin used to stay for the thread's life, on the
     // assumption that it does engine work only; the catch-up thread also applies
     // diffs, and the reader threads that starts inherited the single CPU.
-    // --engine-pin-first-byte: the HTTP server pinned this thread at the request's
-    // first body byte and gives the mask back after the reply, so neither the pin nor
-    // its unpin is serialized before the reply here.
-    const bool server_pin = cl_stamps.pin_on != 0;
     struct EnginePin {
         Outcome& o;
         const std::chrono::steady_clock::time_point& from;
@@ -1548,14 +1502,14 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         }
     } engine_pin{out, t_exit1};
     const auto t_pin0 = std::chrono::steady_clock::now();
-    if (!server_pin && cfg_.engine_cpu >= 0 &&
+    if (cfg_.engine_cpu >= 0 &&
         sched_getaffinity(0, sizeof(engine_pin.before), &engine_pin.before) == 0) {
         cpu_set_t set;
         CPU_ZERO(&set);
         CPU_SET(static_cast<size_t>(cfg_.engine_cpu), &set);
         engine_pin.active = sched_setaffinity(0, sizeof(set), &set) == 0;
     }
-    out.us.ent_pin_us = server_pin ? 0 : static_cast<uint32_t>(
+    out.us.ent_pin_us = static_cast<uint32_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t_pin0).count());
 #endif
     engine_tid_.store(this_tid(), std::memory_order_relaxed);
@@ -2015,11 +1969,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             block.transactions = front->take_txs();
             out.us.front = static_cast<uint32_t>(std::max<int64_t>(0, front->wall_us()));
             if (cfg_.p4_certain || cfg_.p4_certain_random) out.certain_arm = front->certain();
-            if (cfg_.pool_senders || cfg_.pool_senders_random) {
-                out.pool_senders_arm = front->pool_senders();
-                out.us.pool_sender_hits = static_cast<uint32_t>(front->pool_sender_hits());
-                out.us.pool_sender_bad = front->pool_sender_bad();
-            }
         } else if (block.transactions.size() >= 2) {
             const unsigned nthreads = std::min<unsigned>(
                 pool_threads_->size(), std::min<unsigned>(24u, static_cast<unsigned>(block.transactions.size())));
@@ -2192,7 +2141,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         if (speculate) {
             // The pass: the block's sender chains, the workers set on the pool by the launcher thread, and
             // the barrier wait -- released when every worker has run, or at the cap (the race).
-            sp.launch(*spec_lim, t_pre, io_w);
+            sp.launch(*spec_lim, t_pre);
             if (sp.stream_ring) {  // --warm-stream: the pass's own runs feed the ring
                 backend.set_key_tap(&*sp.stream_ring);
                 sp.stream_tapped = &backend;
@@ -2438,12 +2387,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 out.pa = Outcome::PassAhead{a.walks.load(r), a.ran.load(r), a.kept.load(r), a.gas.load(r), a.late.load(r),
                                             a.behind.load(r), a.held, a.failed, a.busy_us.load(r)};
             }
-            if (reuse_table->wn_armed) {
-                const auto& nw = reuse_table->never_walk;
-                constexpr auto r = std::memory_order_relaxed;
-                out.wn = Outcome::WalkerNever{nw.ran.load(r), nw.held, nw.failed, nw.late.load(r), nw.redo.load(r),
-                                              nw.busy_us.load(r), nw.gas.load(r)};
-            }
             // --log-detail (§1.7.2): what each waited-for capture's own run cost, over the
             // block's race waits. Nothing read at the waits with the flag off.
             if (cfg_.log_detail) {
@@ -2530,14 +2473,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 r.heavy = respec->heavy();
                 r.stop_us = us(static_cast<uint64_t>(stop_ns));
                 r.map_us = us(respec->map_ns());
-                r.begin_us = us(respec->begin_ns());  // plan_begin's own: off the path under --respec-plan-begin-early
+                r.begin_us = us(respec->begin_ns());  // plan_begin's own: off the path under --sweep-in-wait
                 r.wait_us = static_cast<uint32_t>(std::min<uint64_t>(reuse_table->round_two_waited_us, UINT32_MAX));  // kept without the meter
                 r.check_us = us(reuse_table->ser[silkworm::SerialStats::kRespec].ns);                                // the meter's: 0 without it
-                // The grace (--respec-claim-grace-us) and the late sweep (--respec-late-sweep), each beside the figures
-                // they change: the grace waits against `stolen`, the late sweep's predictions against `predicted`.
-                r.grace_n = rs.r2_grace_n;
-                r.grace_claimed = rs.r2_grace_claimed;
-                r.grace_us = static_cast<uint32_t>(std::min<uint64_t>(reuse_table->r2_grace_waited_us, UINT32_MAX));
+                // The late sweep (--respec-late-sweep), beside the figures it changes: its predictions against `predicted`.
                 r.late_txs = respec->late_txs();
                 r.late_queued = respec->late_queued();
                 r.late_us = us(respec->late_sweep_ns());
@@ -2938,14 +2877,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             std::chrono::nanoseconds busy{};
             std::chrono::nanoseconds straggler{};
             uint64_t max_tx_gas = 0;
-            uint64_t overcap_txs = 0;
             clock::time_point last{};
             for (const SpecSlot& sl : sp.spec_slots) {
                 busy += sl.busy;
                 if (sl.busy > straggler) straggler = sl.busy;
                 if (sl.txs > 0 && sl.end > last) last = sl.end;
                 if (sl.max_tx_gas > max_tx_gas) max_tx_gas = sl.max_tx_gas;
-                overcap_txs += sl.overcap_txs;
             }
             auto saturate = [](uint64_t v) { return static_cast<uint32_t>(std::min<uint64_t>(v, UINT32_MAX)); };
             auto ms = [&](std::chrono::nanoseconds d) {  // rounded to the nearest millisecond
@@ -2961,8 +2898,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             u.spec_left_out_unclaimed = saturate(spec_chains->unclaimed_chains());
             u.spec_max_chain_txs = saturate(spec_chains->max_chain_txs());
             u.spec_max_chain_gas = saturate(spec_chains->max_chain_gas());
-            u.overcap_chains = saturate(spec_chains->admitted_over_cap_chains());
-            u.overcap_txs_run = saturate(overcap_txs);
             u.chain_warm_txs = saturate(sp.chain_warm_runs.load(std::memory_order_relaxed));
             u.chain_warm_reads = saturate(sp.chain_warm_reads.load(std::memory_order_relaxed));
             u.chain_warm_us = saturate(sp.chain_warm_ns.load(std::memory_order_relaxed) / 1000);
@@ -3087,10 +3022,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             if (!raw.empty()) {
                 std::atomic<size_t> next{0}, positions{0};
                 std::atomic<uint32_t> skipped{0};
-                unsigned nt = std::min<unsigned>(pool_threads_->size(), cfg_.prefetch_threads);
-                if (io_w != 0) nt = std::min(nt, io_w);  // --io-width-choices: the rest idle for this block
-                if (cfg_.test_hooks && cfg_.test_hooks->prefetch_width_probe_for_test)
-                    cfg_.test_hooks->prefetch_width_probe_for_test(nt);
+                const unsigned nt = std::min<unsigned>(pool_threads_->size(), cfg_.prefetch_threads);
                 pool_threads_->parallel_for(nt, [&](unsigned) {
                     const dbtrace::RoleScope prefetch_role{dbtrace::kRolePrefetch};
                     // The prefetch reads this block's state: on the overlay when
@@ -3865,7 +3797,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // --root-writes-only's after-reply work, on whichever thread commits the block, before the deferred witness: the
         // full fold (for the witness's node notes; a root disagreement is logged and counted on the next line), then the
         // write set, undo journal and body RLP. `h` is the block's state, node cache and sink; the caller keeps it alive.
-        auto late_work = [this, plan, io_w](BlockHeld& h, Block& blk, evmc_revision rev2, Bytes bal_row) -> BlockWriteSet {
+        auto late_work = [this, plan](BlockHeld& h, Block& blk, evmc_revision rev2, Bytes bal_row) -> BlockWriteSet {
             const dbtrace::RoleScope late_role{dbtrace::kRoleLateWork};
             // --warm-reads late: the read-only keys' paths, 32 wide on the pool, before the check below reads them; now: the
             // ones the join's stop left (the prefetch warms written keys only). No other thread uses the pool here: the
@@ -3878,9 +3810,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 if (h.spec_pass && (h.spec_pass->late_class || late_left) && h.warm_late_queue) {
                     const auto t_late0 = std::chrono::steady_clock::now();
                     std::atomic<uint32_t> warmed{0};
-                    // --io-width-choices: the block's cap, as for the warming before the reply.
-                    unsigned nt = std::min<unsigned>(pool_threads_->size(), kWarmLateWidth);
-                    if (io_w != 0) nt = std::min(nt, io_w);
+                    const unsigned nt = std::min<unsigned>(pool_threads_->size(), kWarmLateWidth);
                     pool_threads_->parallel_for(nt, [this, plan, &h, &warmed](unsigned) {
                         const dbtrace::RoleScope warm_role{dbtrace::kRoleWarmQueue};
                         auto rt = plan.on_overlay() ? db_.begin_read_overlay() : db_.begin_read();

@@ -25,7 +25,7 @@ namespace {
 
     bool is_ws(char c) noexcept { return c == ' ' || c == '\n' || c == '\r' || c == '\t'; }
 
-    // Payload keys: the 17 string fields by NewPayloadSax index, then the two lists.
+    // Payload keys: the 17 string fields by ScannedRequest index, then the two lists.
     constexpr std::array<std::string_view, 19> kPayloadKeys{
         "parentHash", "stateRoot", "receiptsRoot", "prevRandao", "blockNumber", "gasLimit", "gasUsed",
         "timestamp", "feeRecipient", "logsBloom", "extraData", "baseFeePerGas", "blobGasUsed",

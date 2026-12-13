@@ -74,7 +74,6 @@
 #include <zilk_core/core/types/transaction.hpp>
 #include <zilk_core/node/block_pipeline.hpp>
 #include <zilk_core/node/cache_persist.hpp>
-#include <zilk_core/node/cl_stamps.hpp>  // --engine-pin-first-byte: the server's pin, by hand
 #include <zilk_core/node/engine_api.hpp>
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
@@ -3706,74 +3705,6 @@ TEST_CASE("BlockPipeline with --respec-job-gas used: transactions that declare 5
     CHECK(on.cached.state(on.universe) == off.cached.state(off.universe));
 }
 
-// --respec-plan-begin-early: the plan's set-up runs in the spec barrier's wait, and the
-// sweep follows the barrier; what is applied is the state the flag-off run leaves, and the
-// line names the arm with the set-up's wall inside the plan's own. The race makes every
-// launched plan start (the plan does not wait for the workers), so mode 1 is certain.
-TEST_CASE("BlockPipeline with --respec-plan-begin-early on applies the state the flag-off run leaves",
-          "[node][respec][pipeline]") {
-    auto tune = [](bool on) {
-        return [on](BlockPipeline::Config& pc) {
-            pc.spec_race = true;
-            pc.respec_plan_begin_early = on;
-        };
-    };
-    TxRig off{"psbe_off", kAmple, /*with_pool=*/false, /*node_cache=*/true, /*serial_meter=*/false, 0, /*respec=*/true, 2, 0,
-               BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, /*log_detail=*/true,
-               tune(false)};
-    TxRig on{"psbe_on", kAmple, /*with_pool=*/false, /*node_cache=*/true, /*serial_meter=*/false, 0, /*respec=*/true, 2, 0,
-              BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false, /*log_detail=*/true,
-              tune(true)};
-
-    std::vector<Signer> signers;
-    for (uint64_t i = 1; i <= 5; ++i) signers.emplace_back(i);
-    std::vector<evmc::address> recipients;
-    for (uint64_t i = 0; i < 12; ++i) recipients.push_back(addr(500 + i));
-    std::vector<uint64_t> nonces(signers.size(), 0);
-    std::vector<silkworm::Withdrawal> fund;
-    for (size_t i = 0; i < signers.size(); ++i) fund.push_back({i, 1000 + i, signers[i].address, 1'000'000'000});
-
-    uint64_t number = 1;
-    auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs) {
-        const auto parent = off.header(number);
-        REQUIRE(parent == on.header(number));
-        const auto probe = off.pipe->execute(make_tx_block(parent, w, txs, evmc::bytes32{}));
-        REQUIRE(probe.validation_error == "state root mismatch");
-        auto a = off.pipe->execute(make_tx_block(parent, w, txs, probe.state_root));
-        auto b = on.pipe->execute(make_tx_block(parent, w, txs, probe.state_root));
-        ++number;
-        INFO("block " << number << ": off respec " << a.us.respec.mode << " on respec " << b.us.respec.mode);
-        REQUIRE(a.status == BlockPipeline::Outcome::Status::kValid);
-        REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
-        CHECK(a.state_root == b.state_root);
-        CHECK(off.witness(number) == on.witness(number));
-        CHECK_FALSE(off.witness(number).empty());
-        return b;
-    };
-    std::mt19937_64 rng{17};
-    auto chained = [&](size_t n) {
-        std::vector<silkworm::Transaction> txs;
-        for (size_t i = 0; i < n; ++i) {
-            const size_t s = rng() % signers.size();
-            const evmc::address to = rng() % 4 != 0
-                                         ? signers[(s + 1 + rng() % (signers.size() - 1)) % signers.size()].address
-                                         : recipients[rng() % recipients.size()];
-            txs.push_back(transfer(signers[s], nonces[s]++, to, 1 + rng() % 1000));
-        }
-        return txs;
-    };
-
-    run(fund, {});
-    const auto b1 = run({}, chained(14));
-    const auto b2 = run({}, chained(14));
-    CHECK(b1.plan_begin_early_arm == true);
-    CHECK(b2.plan_begin_early_arm == true);
-    CHECK(b1.us.respec.mode == 1);
-    CHECK(b2.us.respec.mode == 1);
-    CHECK(b1.us.respec.begin_us > 0);
-    CHECK(b1.us.respec.map_us >= b1.us.respec.begin_us);  // the plan's whole wall either way
-}
-
 // --sweep-in-wait: the barrier's wait prepares the captures that published, and the plan's sweep applies them; the
 // block and its state are the flag-off run's. The two runs are not compared by their plan: under load they can
 // speculate different capture sets (a worker gives a chain up), which moves predicted/queued on either side.
@@ -4259,88 +4190,6 @@ TEST_CASE("The VALID line of engine_newPayload carries the serial pass's meter a
             CHECK(j["refault"][k].get<int64_t>() >= 0);
         }
     }
-}
-
-TEST_CASE("--engine-pin-first-byte: execute() takes no pin and no unpin when the server pinned the worker",
-          "[node][flatcache][pipeline][engine][pin]") {
-#ifndef __linux__
-    SUCCEED("no CPU affinity off Linux");
-#else
-    cpu_set_t startup;
-    REQUIRE(sched_getaffinity(0, sizeof(startup), &startup) == 0);
-    if (CPU_COUNT(&startup) < 2) {
-        SUCCEED("one CPU: nothing to pin away from");
-        return;
-    }
-    int engine_cpu = -1;
-    for (int c = 0; c < CPU_SETSIZE && engine_cpu < 0; ++c) {
-        if (CPU_ISSET(static_cast<size_t>(c), &startup)) engine_cpu = c;
-    }
-    TxPair pair{kAmple, /*with_pool=*/false, /*cached_fallback_every=*/0, /*respec=*/false, /*reuse_mode=*/2,
-                 /*respec_delay_us=*/0, /*acct_fold=*/BlockPipeline::Config{}.parallel_account_fold,
-                 /*respec_rounds=*/2, /*witness_defer=*/0, /*log_detail=*/true,
-                 [engine_cpu](BlockPipeline::Config& pc) { pc.engine_cpu = engine_cpu; }};  // the pipeline would pin
-    std::mt19937_64 rng{99};
-    std::vector<silkworm::Withdrawal> fund;
-    for (size_t i = 0; i < pair.signers.size(); ++i) {
-        fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
-    }
-    pair.run(fund, {});
-    const auto txs = pair.random_txs(rng, 8);
-    const auto parent = pair.plain.header(pair.number);
-    const auto probe = pair.plain.pipe->execute(make_tx_block(parent, {}, txs, evmc::bytes32{}));  // learns the root
-    REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
-    const silkworm::Block block = make_tx_block(parent, {}, txs, probe.state_root);
-
-    // The HTTP server's pin of the worker, by hand, to a CPU that is NOT the engine's: from the
-    // engine CPU a re-pin would leave the same mask the check reads, and could not be seen.
-    int worker_cpu = -1;
-    for (int c = 0; c < CPU_SETSIZE && worker_cpu < 0; ++c) {
-        if (c != engine_cpu && CPU_ISSET(static_cast<size_t>(c), &startup)) worker_cpu = c;
-    }
-    REQUIRE(worker_cpu >= 0);
-    cpu_set_t one;
-    CPU_ZERO(&one);
-    CPU_SET(static_cast<size_t>(worker_cpu), &one);
-    cpu_set_t before;
-    REQUIRE(sched_getaffinity(0, sizeof(before), &before) == 0);
-    if (sched_setaffinity(0, sizeof(one), &one) != 0) {
-        SUCCEED("this process cannot be pinned");
-        return;
-    }
-
-    EngineApi api{*pair.cached.pipe, *pair.cached.db, pair.cached.chain};
-    cl_stamps.pin_on = 1;
-    cl_stamps.pin_us = 4242;
-    std::string reply;
-    std::string log;
-    {
-        CoutCapture capture;
-        reply = api.handle(new_payload_request(block).dump());
-        log = capture.text();
-    }
-    cl_stamps.pin_on = 0;
-    cl_stamps.pin_us = 0;
-
-    cpu_set_t after;
-    REQUIRE(sched_getaffinity(0, sizeof(after), &after) == 0);
-    (void)sched_setaffinity(0, sizeof(before), &before);  // the server's restore, here by hand
-    CHECK(CPU_COUNT(&after) == 1);  // execute() neither re-pinned nor gave the server's pin back
-    CHECK(CPU_ISSET(static_cast<size_t>(worker_cpu), &after));
-
-    std::string line;
-    std::istringstream lines{log};
-    for (std::string l; std::getline(lines, l);) {
-        if (l.find("\"newPayload\":\"VALID\"") != std::string::npos) line = l;
-    }
-    REQUIRE_FALSE(line.empty());
-    const auto answer = nlohmann::json::parse(reply);
-    CHECK(answer["result"]["status"] == "VALID");
-    const auto j = nlohmann::json::parse(line.substr(line.find('{')));
-    // The server's pin is the request's; the pipeline took none of its own, and gave none back.
-    CHECK(j["us"]["parts"]["ent_pin_us"] == 0);
-    CHECK(j["us"]["parts"]["exit_pin_us"] <= 50);  // the guards only: no unpin
-#endif
 }
 
 TEST_CASE("Plan 4 meters over a pipeline: double read, re-exec classes, static cold misses, exec tail clocks",
@@ -5936,8 +5785,7 @@ TEST_CASE("The VALID line of engine_newPayload carries the re-speculation's figu
                                           "respec_unmodelled", "respec_gas_out", "respec_gas_in", "respec_heavy",
                                           "respec_stop_us",
                                           "respec_map_us",   "respec_begin_us",  "respec_wait_us",   "respec_check_us",
-                                          "respec_grace_n",
-                                          "respec_grace_claimed", "respec_grace_us", "respec_late_txs",
+                                          "respec_late_txs",
                                           "respec_late_queued", "respec_late_us"};
     const auto peak = std::find(parts.begin(), parts.end(), "warm_wr_mf");  // the last of the warming's (--warm-reads)
     REQUIRE(peak != parts.end());

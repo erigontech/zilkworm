@@ -690,18 +690,12 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         // pass's own execution of either would redo what the worker is about to do.
         // --spec-race-serial: a capture being made is raced instead (race_serial).
         // --pass-ahead: a capture the walker made during a race goes first; it holds or the usual path follows.
-        bool pa_done = false, pa_failed = false, wn = false;
+        bool pa_done = false, pa_failed = false;
         if (TxCapture* ahead = reuse_ != nullptr && reuse_->ahead_on() ? reuse_->take_ahead(tx_index) : nullptr) {
-            wn = reuse_->ahead_verdict(tx_index) == ReuseTable::kPaNever;  // --walker-never's
-            pa_done = use_capture(*ahead, txn, *receipt_it, tx_index, lap, nullptr, SerialStats::kIds,
-                                  wn ? "walker-never" : "pass-ahead");
+            pa_done = use_capture(*ahead, txn, *receipt_it, tx_index, lap, nullptr, SerialStats::kIds, "pass-ahead");
             pa_failed = !pa_done;
-            if (wn) {
-                ++(pa_done ? reuse_->never_walk.held : reuse_->never_walk.failed);
-            } else {
-                ++(pa_done ? reuse_->ahead.held : reuse_->ahead.failed);
-            }
-            if (pa_failed) reuse_->note_ahead(tx_index, wn ? ReuseTable::kPaNeverFailed : ReuseTable::kPaFailed);
+            ++(pa_done ? reuse_->ahead.held : reuse_->ahead.failed);
+            if (pa_failed) reuse_->note_ahead(tx_index, ReuseTable::kPaFailed);
             if (trace && pa_done) {
                 trace->row.path = "pa";
                 trace->row.held = ahead;
@@ -709,9 +703,8 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         }
         bool race_it = false;
         const bool may_race = reuse_ != nullptr && reuse_->serial_race && txn.authorizations.empty();
-        // a failed ahead capture: the pass executes the tx itself and feeds the map what it did (below);
-        // a failed walker-never one: the first capture's path as without it (its re-exec stays notqueued)
-        TxCapture* spec = reuse_ == nullptr || pa_done || (pa_failed && !wn) ? nullptr
+        // a failed ahead capture: the pass executes the tx itself and feeds the map what it did (below)
+        TxCapture* spec = reuse_ == nullptr || pa_done || pa_failed ? nullptr
                           : reuse_->race
                               ? reuse_->capture_for_serial(tx_index, std::chrono::microseconds(reuse_->race_limit_us),
                                                            txn.gas_limit, may_race ? &race_it : nullptr)
@@ -755,7 +748,6 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
             trace->row.has2 = spec2 != nullptr;
         }
         bool done = raced || pa_done;
-        const TxCapture* held_cap = nullptr;  // the capture applied below, if one is
         const TxCapture* failed = nullptr;  // --ser-trace: the latest-made capture that failed
         uint8_t failed_round = 0;
         if (spec != nullptr) {
@@ -767,7 +759,6 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                 if (use_capture(*spec2, txn, *receipt_it, tx_index, lap, &why2, SerialStats::kRespec, "round two")) {
                     ++reuse_->stats.r2_held;
                     done = true;
-                    held_cap = spec2;
                     if (trace) {
                         trace->row.path = "c2";
                         trace->row.held = spec2;
@@ -802,7 +793,6 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                         std::string why3;
                         if (use_capture(*spec3, txn, *receipt_it, tx_index, lap, &why3, SerialStats::kRespec3, "round three")) {
                             ++reuse_->stats.r3_held;
-                            held_cap = spec3;
                             if (reuse_->mode() == ReuseTable::Mode::kApply) {
                                 ++reuse_->stats.r3_applied;
                                 // The map of the third round takes what was applied for what the transaction leaves: its
@@ -835,7 +825,6 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                 std::string why;
                 if (use_capture(*spec, txn, *receipt_it, tx_index, lap, &why, SerialStats::kIds, nullptr)) {
                     done = true;
-                    held_cap = spec;
                     if (reuse_->predicted(tx_index)) ++reuse_->stats.r2_false;
                     if (trace) trace->row.held = spec;
                 } else {
@@ -859,14 +848,6 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                         else ++reuse_->stats.reexec_r;
                     }
                 }
-            }
-        }
-        // a failed walker-never capture left its versions in the map: what was applied takes their place
-        if (wn && pa_failed && held_cap != nullptr && reuse_->on_executed) {
-            try {
-                TxCapture applied = *held_cap;
-                reuse_->on_executed(tx_index, applied);
-            } catch (...) {
             }
         }
         if (!done) {
