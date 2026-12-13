@@ -2059,10 +2059,10 @@ TEST_CASE("BlockPipeline: --spec-race with the re-speculation plans on what has 
     CHECK(held > 0);
 }
 
-TEST_CASE("BlockPipeline: --respec-late-sweep and --respec-claim-grace-us beside the race: the block is the one the "
-          "flags off make, and their counters move",
+TEST_CASE("BlockPipeline: --respec-late-sweep beside the race: the block is the one the flags off make, and its "
+          "counters move",
           "[node][spec][pipeline][race][respec]") {
-    // Both flags ride on the race (--respec-late-sweep stands down without it): the pass is released at the cap
+    // The flag rides on the race (--respec-late-sweep stands down without it): the pass is released at the cap
     // while workers are still making their captures, the plan sweeps on what has published, and the sweep kept
     // going revisits the rest as they publish -- a transaction the pass has not passed is predicted and queued for
     // the second round, one it has passed puts its versions in the maps and queues nothing. The block is built so
@@ -2072,7 +2072,7 @@ TEST_CASE("BlockPipeline: --respec-late-sweep and --respec-claim-grace-us beside
     // looks (a slot stays at 1 once set, so the slots must be fresh every block for the stale reads to be there).
     // Each speculated call takes 1.2 ms (the held worker, the run probe), so the plan at the 4 ms release sees the
     // first two calls of every chain and the rest publish beside the pass -- while its cursor is still behind
-    // them. Whatever the sweeps and the grace do, the block is the control's: root, witness, BAL and post-state
+    // them. Whatever the sweep does, the block is the control's: root, witness, BAL and post-state
     // alike.
     Rigs rigs;
     rigs.add("plain", {.workers = 4, .reuse = 0, .read_probe = true});
@@ -2091,18 +2091,6 @@ TEST_CASE("BlockPipeline: --respec-late-sweep and --respec-claim-grace-us beside
     for (auto& r : rigs.rigs) {
         r->probe->read_delay_us.store(300);
         r->probe->run_delay_us.store(1'200);  // the held worker: every speculated call takes this long
-    }
-    // The grace rigs' rounds have ONE thread, and each of its runs takes 10 ms (the probe): the plan and the
-    // late sweep queue far more jobs than it can hold -- a claim only when a run ends -- so the pass, which
-    // steps faster than the thread runs wherever it walks, meets queued jobs nobody has claimed and gives them
-    // the grace. The grace (30 ms, on a 100 ms block budget) is longer than a run: the thread's next claim --
-    // its lowest ready queued job, the one the pass is at -- lands inside it, and the pass waits for the run
-    // instead of executing the transaction. More or faster threads would claim every job before the pass
-    // arrives, and the grace would never be given at all.
-    for (const size_t k : {size_t{3}, size_t{4}}) {
-        rigs.rigs[k]->hooks.respec_probe_for_test = [](uint32_t) {
-            std::this_thread::sleep_for(std::chrono::microseconds(10'000));
-        };
     }
     std::vector<uint64_t> nonces(senders.size(), 0);
     {
@@ -2126,7 +2114,7 @@ TEST_CASE("BlockPipeline: --respec-late-sweep and --respec-claim-grace-us beside
         return b ? *b : Bytes{};
     };
     std::set<uint8_t> set_slots;
-    uint64_t late_txs = 0, late_queued = 0, late_us = 0, grace_n = 0, grace_claimed = 0;
+    uint64_t late_txs = 0, late_queued = 0, late_us = 0;
 
     for (int blk = 0; blk < 8; ++blk) {
         std::vector<silkworm::Transaction> txs;
@@ -2174,35 +2162,19 @@ TEST_CASE("BlockPipeline: --respec-late-sweep and --respec-claim-grace-us beside
         // plan waits for every worker, so it has nothing to revisit, and the flag is told off for the block).
         CHECK(outs[1].us.respec.late_txs == 0);
         CHECK(outs[1].us.respec.late_queued == 0);
-        CHECK(outs[1].us.respec.grace_n == 0);
-        CHECK(outs[5].us.respec.late_txs == 0);
-        CHECK(outs[5].us.respec.late_queued == 0);
-        CHECK(outs[5].us.respec.late_us == 0);
-        // The late sweep (rigs 2 and 4) and the grace (rigs 3 and 4) move, every one of them.
-        for (const size_t k : {size_t{2}, size_t{3}, size_t{4}}) {
-            late_txs += outs[k].us.respec.late_txs;
-            late_queued += outs[k].us.respec.late_queued;
-            late_us += outs[k].us.respec.late_us;
-            grace_n += outs[k].us.respec.grace_n;
-            grace_claimed += outs[k].us.respec.grace_claimed;
-        }
+        CHECK(outs[3].us.respec.late_txs == 0);
+        CHECK(outs[3].us.respec.late_queued == 0);
+        CHECK(outs[3].us.respec.late_us == 0);
+        // The late sweep (rig 2) moves, every block.
+        late_txs += outs[2].us.respec.late_txs;
+        late_queued += outs[2].us.respec.late_queued;
+        late_us += outs[2].us.respec.late_us;
         ++rigs.number;
     }
-    INFO("late: predicted " << late_txs << ", queued " << late_queued << ", " << late_us << " us; grace " << grace_n
-                            << " given, " << grace_claimed << " claimed");
+    INFO("late: predicted " << late_txs << ", queued " << late_queued << ", " << late_us << " us");
     CHECK(late_txs > 0);  // the sweep kept going predicted captures the plan had left where they stood
     CHECK(late_queued > 0);  // ...and queued the ones the pass had not passed for the second round
     CHECK(late_us > 0);
-    // The grace's own mechanic is the directed grace test's, and its wiring at the node is what the runs
-    // without the sanitizer prove below. Under ThreadSanitizer the figures stay at zero, and that is the
-    // scheduler's verdict, not the code's: there the pass is many transactions behind when a capture
-    // publishes -- its own steps are as instrumented as the workers' runs -- so a thread's claim, which only
-    // waits for the run it is on, always precedes the pass's arrival, and no queued job is ever one the grace
-    // is given to. The late sweep's figures, which wait on no such race, move all the same.
-#if !(defined(__SANITIZE_THREAD__) || (defined(__has_feature) && __has_feature(thread_sanitizer)))
-    CHECK(grace_n > 0);      // the pass found queued jobs and gave their threads a moment
-    CHECK(grace_claimed > 0);  // ...and a thread took one within it
-#endif
 }
 
 TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: the pass waits for a monster a worker is running, and the block "

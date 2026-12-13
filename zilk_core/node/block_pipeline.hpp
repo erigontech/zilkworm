@@ -247,11 +247,6 @@ class BlockPipeline {
         //! it saves; the budget is for a thread that is not getting the CPU.
         uint32_t respec_wait_limit_us{1000};
         uint32_t respec_wait_budget_us{6000};
-        //! --respec-claim-grace-us: when the serial pass finds a queued second capture -- under the race it can reach a
-        //! transaction before a thread has claimed the job -- it gives the threads this long (microseconds; 0: never, the
-        //! pass takes the job at once as it always did) to claim it, and then waits for the run as it waits for one that
-        //! is being made. The wait spends `respec_wait_budget_us`. A claim saves the pass its execution of the
-        //! transaction; an expired grace costs its time and changes nothing.
         //! --respec-late-sweep: with the race the plan's sweep finds only the first captures published by the cap, and
         //! the transactions whose workers are still running get no prediction and no second capture -- the serial pass
         //! executes them (the "missed" of the VALID line). On, the sweep is kept going after the cap, on a thread of the

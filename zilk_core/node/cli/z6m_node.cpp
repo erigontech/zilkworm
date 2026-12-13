@@ -799,13 +799,6 @@ void usage() {
         "                         grows the plan by is checked like any other: a late or wrong\n"
         "                         prediction wastes work, never the block. random: each block draws\n"
         "                         on/off (a hash of its number); its VALID line has late_sweep 0/1\n"
-        "  --respec-plan-begin-early <on|off|random>\n"
-        "                         the re-speculation plan's set-up (the table's round-two slots,\n"
-        "                         the maps' room, the callbacks) runs while the spec barrier keeps\n"
-        "                         the engine thread idle; the sweep follows the barrier, and a plan\n"
-        "                         that then cannot run is undone. Needs --respec. Default off; random:\n"
-        "                         each block draws on/off (a hash of its number), VALID line\n"
-        "                         respec_plan_early 0/1, us.parts respec_begin_us\n"
         "  --sweep-in-wait <on|off|random>\n"
         "                         the plan's set-up and, in the same barrier wait, the writes of every\n"
         "                         first capture that has published are prepared for the version map;\n"
@@ -2244,7 +2237,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         (respec_threads_given || respec_wait_us != node_defaults::kRespecWaitUs || respec_rounds_given ||
          respec_late_sweep_given || map3_async_given ||
          fed_defer_given || respec_job_gas_given || sweep_in_wait_given)) {
-        warn("--respec-threads, --respec-wait-us, --respec-rounds, --respec-claim-grace-us, "
+        warn("--respec-threads, --respec-wait-us, --respec-rounds, "
              "--respec-late-sweep, --map3-async, --fed-defer, --respec-job-gas "
              "and --sweep-in-wait "
              "have no effect without --respec on");

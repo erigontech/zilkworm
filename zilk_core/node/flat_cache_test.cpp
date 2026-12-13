@@ -3700,10 +3700,6 @@ TEST_CASE("BlockPipeline with --respec-job-gas used: transactions that declare 5
     CHECK(on.cached.state(on.universe) == off.cached.state(off.universe));
 }
 
-// --respec-plan-begin-early: the plan's set-up runs in the spec barrier's wait, and the
-// sweep follows the barrier; what is applied is the state the flag-off run leaves, and the
-// line names the arm with the set-up's wall inside the plan's own. The race makes every
-// launched plan start (the plan does not wait for the workers), so mode 1 is certain.
 TEST_CASE("BlockPipeline with --sweep-in-wait on applies the state the flag-off run leaves", "[node][respec][pipeline]") {
     auto tune = [](bool on) {
         return [on](BlockPipeline::Config& pc) {
