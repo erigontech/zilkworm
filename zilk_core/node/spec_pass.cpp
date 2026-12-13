@@ -1045,14 +1045,14 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre, unsigned i
     // pass, which goes on behind the stragglers. With the race the
     // cap alone bounds the wait: past it the serial pass takes what has published as it
     // goes and executes what no worker has begun.
-    // Cap in us from t_pre (the stage's start, setup included): --exec-start-cap random/adapt, else choices, --exec-start-cap-us, else --exec-start-cap-ms, else the race's 4 ms; none: no cap.
-    const auto cap_choice = exec_cap_choice(cfg, cap_adapt, block.header.number, block.header.gas_used);
+    // Cap in us from t_pre (the stage's start, setup included): --exec-start-cap random/adapt/adapt-ab, else choices, --exec-start-cap-us, else --exec-start-cap-ms, else the race's 4 ms; none: no cap.
+    const auto cap_choice = exec_cap_choice(cfg.exec_start_cap, cap_adapt, block.header.number, block.header.gas_used);
     const auto asked_us = cap_choice.us ? cap_choice.us : exec_cap_us_for(cfg, block.header.number);
     out.exec_cap_us = asked_us;
-    if (cap_choice.us) {
+    if (cap_choice.drew) {
         out.cap_arm = cap_choice.arm;
-        out.cap_level = cap_choice.level;
         out.cap_bucket = cap_choice.bucket;
+        if (cap_choice.us) out.cap_level = cap_choice.level;
     }
     if (cfg.respec_late_sweep_random) out.late_sweep_arm = late_sweep_for(cfg, block.header.number);
     if (asked_us) release_cap_us = *asked_us;

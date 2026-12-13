@@ -2755,8 +2755,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
 
         out.us.exec = us_since(t_run);
         out.us.xt_rest_us = us_since(t_stop1);
-        // --exec-start-cap adapt: the score of the level this block ran (us.prewarm includes the cap's wait).
-        if (out.cap_level) {
+        // --exec-start-cap adapt|adapt-ab: the score of the level this block ran (us.prewarm includes the cap's wait).
+        // Adapt-arm blocks only: random draws a level for comparison but must not feed the table, and adapt-ab's fixed
+        // arm ran the ms/us/choices cap, which is no grid level's score.
+        if (out.cap_level && *out.cap_arm == 2) {
             cap_adapt_.observe(*out.cap_bucket, *out.cap_level, uint64_t{out.us.prewarm} + out.us.exec,
                                block.header.number);
         }

@@ -120,28 +120,6 @@ inline std::optional<uint32_t> exec_cap_us_for(const BlockPipeline::Config& c, u
     return c.exec_start_cap_us_choices[exec_start_cap_arm(number, c.exec_start_cap_us_choices.size())];
 }
 
-//! --exec-start-cap random|adapt: the block's cap from CapAdapt's levels; unset under the fixed mode (the
-//! fixed/choices/ms path decides). level/bucket are the VALID line's cap fields.
-struct ExecCapChoice {
-    std::optional<uint32_t> us;
-    uint8_t arm{0}, level{0}, bucket{0};
-};
-
-inline ExecCapChoice exec_cap_choice(const BlockPipeline::Config& c, const CapAdapt& adapt, uint64_t number,
-                                       uint64_t gas) noexcept {
-    ExecCapChoice ch;
-    if (c.exec_start_cap == BlockPipeline::Config::CapMode::kFixed) return ch;
-    ch.bucket = static_cast<uint8_t>(CapAdapt::bucket(gas));
-    if (c.exec_start_cap == BlockPipeline::Config::CapMode::kRandom) {
-        ch.arm = 1;
-        ch.level = static_cast<uint8_t>(exec_start_cap_arm(number, CapAdapt::kLevels));
-    } else {
-        ch.arm = 2;
-        ch.level = static_cast<uint8_t>(adapt.pick(cap_adapt_coin(number), ch.bucket));
-    }
-    ch.us = CapAdapt::level_us(ch.level);
-    return ch;
-}
 
 //! --io-width-choices: the block's cap on the prefetch readers and warm threads that take work (its own salted hash of
 //! the number); 0: no cap, every thread, as without the flag.

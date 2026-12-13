@@ -1,9 +1,10 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-//! --exec-start-cap adapt|random: the serial pass's release cap from a grid of levels, keyed by the block's header
-//! gasUsed. Adapt learns one score per (gas bucket, level) from us.prewarm + us.exec; random draws a level per
-//! block. Both are timing only: every level leaves the block's result the same.
+//! --exec-start-cap adapt|random|adapt-ab: the serial pass's release cap from a grid of levels, keyed by the block's
+//! header gasUsed. Adapt learns one score per (gas bucket, level) from us.prewarm + us.exec; random draws a level per
+//! block; adapt-ab draws per block between adapt's level and the fixed cap. All timing only: every cap leaves the
+//! block's result the same.
 
 #pragma once
 
@@ -12,12 +13,18 @@
 #include <cstdint>
 #include <optional>
 
+#include <zilk_core/node/arm_draw.hpp>
+
 namespace zilkworm::host {
 
-//! --exec-start-cap adapt: 4 cap levels; 8 log-spaced gas buckets over [8 Mi, 64 Mi) gas (cell edges at ~17.4,
-//! 22.6, 29.3 and 38 Mi, near the design's 23/29/35 bands); per bucket and level an EWMA of us.prewarm + us.exec
-//! with a 200-block half-life. Bounded (8 x 4 cells), per process, never persisted; an unseen bucket starts at
-//! 2000 us.
+//! --exec-start-cap: fixed (the ms/us/choices cap, today's behaviour), random (a uniform draw from the levels),
+//! adapt (a level learned per gas bucket), adapt-ab (per block a draw between adapt's level and the fixed cap).
+enum class CapMode : uint8_t { kFixed = 0, kRandom = 1, kAdapt = 2, kAdaptAb = 3 };
+
+//! --exec-start-cap adapt: 4 cap levels; 8 log-spaced gas buckets over [8 Mi, 64 Mi) gas, interior cell edges at
+//! 10.4/13.5/17.4/22.6/29.3/38.1/49.3 Mi (the design's 23/29/35 bands fall in cells 4/4/5); per bucket and level an
+//! EWMA of us.prewarm + us.exec with a 200-block half-life. Bounded (8 x 4 cells), per process, never persisted;
+//! an unseen bucket starts at 2000 us. It must see one block at a time (BlockPipeline's execute contract).
 struct CapAdapt {
     static constexpr unsigned kBuckets = 8;
     static constexpr unsigned kLevels = 4;
@@ -56,9 +63,8 @@ struct CapAdapt {
         }
         if (!any || coin % 10 != 0) return best;
         const bool up = ((coin >> 32) & 1) != 0;
-        if (up && best + 1 < kLevels) return best + 1;
-        if (!up && best > 0) return best - 1;
-        return best;
+        if (up) return best + 1 < kLevels ? best + 1 : best;
+        return best > 0 ? best - 1 : best;
     }
 
     //! One block's observation of its level: an EWMA whose old score decays by half every kHalfLife blocks.
@@ -79,5 +85,43 @@ struct CapAdapt {
     };
     std::array<std::array<Cell, kLevels>, kBuckets> cells{};
 };
+
+//! The cap fields a random/adapt/adapt-ab run leaves on the VALID line. us set: the block ran a grid level
+//! (level is its index); us unset: adapt-ab's fixed arm (the ms/us/choices path caps the block).
+struct ExecCapChoice {
+    bool drew{false};
+    std::optional<uint32_t> us;
+    uint8_t arm{0};  // 1 random, 2 adapt (adapt-ab's adapt arm), 0 adapt-ab's fixed arm
+    uint8_t level{0}, bucket{0};
+};
+
+//! The block's cap under --exec-start-cap random|adapt|adapt-ab; drew false under fixed (the ms/us/choices path decides).
+//! adapt-ab's fixed arm is drawn only when it runs: the learning table sees adapt-arm blocks alone, so its scores are
+//! always for a grid level (a fixed-arm cap is any ms/us value, not a level's score).
+inline ExecCapChoice exec_cap_choice(CapMode mode, const CapAdapt& adapt, uint64_t number, uint64_t gas) noexcept {
+    ExecCapChoice ch;
+    if (mode == CapMode::kFixed) return ch;
+    ch.drew = true;
+    ch.bucket = static_cast<uint8_t>(CapAdapt::bucket(gas));
+    switch (mode) {
+        case CapMode::kRandom:
+            ch.arm = 1;
+            ch.level = static_cast<uint8_t>(exec_start_cap_arm(number, CapAdapt::kLevels));
+            break;
+        case CapMode::kAdapt:
+            ch.arm = 2;
+            ch.level = static_cast<uint8_t>(adapt.pick(cap_adapt_coin(number), ch.bucket));
+            break;
+        case CapMode::kAdaptAb:
+            if (!cap_adapt_ab_arm(number)) return ch;  // arm 0: the fixed cap decides
+            ch.arm = 2;
+            ch.level = static_cast<uint8_t>(adapt.pick(cap_adapt_coin(number), ch.bucket));
+            break;
+        default:
+            return ch;
+    }
+    ch.us = CapAdapt::level_us(ch.level);
+    return ch;
+}
 
 }  // namespace zilkworm::host

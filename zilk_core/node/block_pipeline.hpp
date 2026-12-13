@@ -382,9 +382,8 @@ class BlockPipeline {
         //! default) = no cap, today's behaviour. The account trie is exempt.
         size_t cache_owner_cap_pct{0};
         //! --exec-start-cap: fixed (the ms/us/choices cap, today's behaviour), random (a uniform draw from CapAdapt's
-        //! levels per block), adapt (a level learned per gas bucket from us.prewarm + us.exec: cap_adapt.hpp). Random
-        //! and adapt leave the VALID line's cap_arm/cap_level/cap_bucket.
-        enum class CapMode : uint8_t { kFixed = 0, kRandom = 1, kAdapt = 2 };
+        //! levels per block), adapt (a level learned per gas bucket), adapt-ab (per block either adapt's level or the
+        //! fixed cap): CapMode and the choice in cap_adapt.hpp. All but fixed leave cap_arm/cap_level/cap_bucket.
         CapMode exec_start_cap{CapMode::kFixed};
         //! Release the serial execution once the speculative pass has run this long, instead of waiting for the
         //! slowest worker; the rest keep running alongside it. With the race (--spec-race) the release is at this

@@ -1,8 +1,9 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// --exec-start-cap adapt|random (cap_adapt.hpp): the gas grid's cells, the 2000 us start, the level with the
-// lowest us.prewarm + us.exec, the half-life-200 EWMA and the one-in-ten explore to a neighbour.
+// --exec-start-cap adapt|random|adapt-ab (cap_adapt.hpp): the gas grid's cells, the 2000 us start, the level with the
+// lowest us.prewarm + us.exec, the half-life-200 EWMA, the one-in-ten explore to a neighbour, and the dispatch of
+// exec_cap_choice (fixed, random, adapt and adapt-ab's per-block fixed-vs-adapt draw).
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -124,14 +125,57 @@ TEST_CASE("CapAdapt: the pick is a pure function of the state and the coin", "[n
     }
 }
 
-TEST_CASE("CapAdapt: the explore coin is its own salt", "[node][spec][cap]") {
-    // Two arms on one salt would draw together for every block; the adapt coin must not pair with the cap draw.
-    size_t same = 0;
-    for (uint64_t n = 0; n < 10'000; ++n) {
-        if ((cap_adapt_coin(n) & 1) == (exec_start_cap_arm(n, 2) & 1)) ++same;
+TEST_CASE("CapAdapt: exec_cap_choice dispatches fixed|random|adapt|adapt-ab", "[node][spec][cap]") {
+    CapAdapt a;
+    const uint64_t gas = 30 * Mi;
+    const unsigned bucket = CapAdapt::bucket(gas);
+    const uint64_t n = 12345;
+    // fixed: nothing drawn, the ms/us/choices path decides.
+    const auto fixed = exec_cap_choice(CapMode::kFixed, a, n, gas);
+    CHECK_FALSE(fixed.drew);
+    CHECK_FALSE(fixed.us.has_value());
+    // random: arm 1, the level is the cap-choices coin's draw, its us the level's.
+    const auto rnd = exec_cap_choice(CapMode::kRandom, a, n, gas);
+    CHECK(rnd.drew);
+    CHECK(rnd.arm == 1);
+    CHECK(rnd.bucket == bucket);
+    CHECK(rnd.level == exec_start_cap_arm(n, CapAdapt::kLevels));
+    CHECK(rnd.us == CapAdapt::level_us(rnd.level));
+    // adapt: arm 2, the table's pick; 2000 us until the bucket has a score.
+    const auto ad = exec_cap_choice(CapMode::kAdapt, a, n, gas);
+    CHECK(ad.drew);
+    CHECK(ad.arm == 2);
+    CHECK(ad.bucket == bucket);
+    CHECK(ad.level == 3);
+    CHECK(ad.us == 2000u);
+    // A bucket that prefers 1500 gets 1500 from adapt on every non-explore coin.
+    a.observe(bucket, 2, 5000, n);
+    a.observe(bucket, 3, 9000, n + 1);
+    for (uint64_t m = 0; m < 100; ++m) {
+        if (cap_adapt_coin(m) % 10 == 0) continue;
+        const auto ad2 = exec_cap_choice(CapMode::kAdapt, a, m, gas);
+        CHECK(ad2.level == 2);
+        CHECK(ad2.us == 1500u);
     }
-    CHECK(same > 4000);
-    CHECK(same < 6000);
+    // adapt-ab: a per-block draw between the fixed cap (arm 0, no level) and adapt (arm 2, its level).
+    size_t arm0 = 0, arm2 = 0;
+    for (uint64_t m = 0; m < 1000; ++m) {
+        const auto ab = exec_cap_choice(CapMode::kAdaptAb, a, m, gas);
+        CHECK(ab.drew);
+        CHECK(ab.bucket == bucket);
+        if (ab.arm == 0) {
+            CHECK_FALSE(ab.us.has_value());  // the fixed arm leaves cap_us to the ms/us/choices path
+            ++arm0;
+        } else {
+            CHECK(ab.arm == 2);
+            CHECK(ab.level == a.pick(cap_adapt_coin(m), bucket));
+            CHECK(ab.us == CapAdapt::level_us(ab.level));
+            ++arm2;
+        }
+    }
+    CHECK(arm0 + arm2 == 1000);
+    CHECK(arm0 > 400);
+    CHECK(arm2 > 400);
 }
 
 }  // namespace zilkworm::host

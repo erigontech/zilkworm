@@ -50,6 +50,7 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
     X(kPrewakeSalt, 0x27d4eb2f165667c5ull) \
     X(kExecStartCapSalt, 0x6a09e667f3bcc909ull) \
     X(kCapAdaptSalt, 0xbb92f421d766b8f7ull) \
+    X(kCapAdaptAbSalt, 0x3189275bf169f598ull) \
     X(kPinFirstByteSalt, 0x68e31da43b9d5f1ull) \
     X(kPassAheadSalt, 0x1d8e4e27c47d124full) \
     X(kWalkerNeverSalt, 0x5be0cd19137e2179ull) \
@@ -90,6 +91,10 @@ inline uint64_t exec_start_cap_arm(uint64_t block_number, uint64_t n) noexcept {
 }
 //! --exec-start-cap adapt: the block's explore coin (one in ten explores; bit 32 picks the direction).
 inline uint64_t cap_adapt_coin(uint64_t block_number) noexcept { return splitmix64(block_number ^ kCapAdaptSalt); }
+//! --exec-start-cap adapt-ab: the block's arm (1 = adapt's level, 0 = the fixed cap).
+inline bool cap_adapt_ab_arm(uint64_t block_number) noexcept {
+    return (splitmix64(block_number ^ kCapAdaptAbSalt) & 1) != 0;
+}
 //! --io-width-choices: the block's index into the list (its own coin, independent of the other arms).
 inline uint64_t io_width_arm(uint64_t block_number, uint64_t n) noexcept {
     return splitmix64(block_number ^ kIoWidthSalt) % n;
