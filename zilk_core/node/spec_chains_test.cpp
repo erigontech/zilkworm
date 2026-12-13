@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -45,6 +46,7 @@
 #include <vector>
 
 #include <zilk_core/core/chain/config.hpp>
+#include <zilk_core/core/common/util.hpp>  // keccak256
 #include <zilk_core/core/execution/soak_seed.hpp>
 #include <zilk_core/core/execution/tx_capture.hpp>
 #include <zilk_core/core/protocol/validation.hpp>
@@ -54,6 +56,7 @@
 #include <zilk_core/core/types/transaction.hpp>
 #include <zilk_core/node/block_pipeline.hpp>
 #include <zilk_core/node/spec_pass.hpp>
+#include <zilk_core/node/warm_stream.hpp>  // StreamRing
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/spec_chains.hpp>
 
@@ -972,6 +975,9 @@ struct RigOptions {
     uint64_t base_gas_limit{0};      //!< block 1's gas limit (0: base_header's 30,000,000)
     bool chain_warm{false};          //!< Config::chain_warm
     bool chain_warm_random{false};   //!< Config::chain_warm_random
+    bool warm_stream{false};         //!< Config::warm_stream
+    bool warm_stream_random{false};  //!< Config::warm_stream_random
+    bool warm_reads_late{false};     //!< Config::warm_reads_late
     bool nocap_ahead{false};         //!< Config::nocap_ahead (min gas 100,000)
     bool nocap_ahead_random{false};  //!< Config::nocap_ahead_random
     uint32_t nocap_ahead_wide_at{32};  //!< Config::nocap_ahead_wide_at
@@ -1052,6 +1058,9 @@ struct Rig {
         pc.overcap_chains_random = o.overcap_random;
         pc.chain_warm = o.chain_warm;
         pc.chain_warm_random = o.chain_warm_random;
+        pc.warm_stream = o.warm_stream;
+        pc.warm_stream_random = o.warm_stream_random;
+        pc.warm_reads_late = o.warm_reads_late;
         pc.chain_warm_min_gas = o.chain_warm_min_gas;
         pc.chain_warm_chain_gas = o.chain_warm_chain_gas;
         pc.flat_cache_bytes = o.flat_cache_bytes;
@@ -3969,6 +3978,355 @@ TEST_CASE("BlockPipeline: --walker-never: a walker capture an earlier tx makes w
     }
     INFO("ran " << ran << ", held " << held << ", failed " << failed << ", redo " << redo);
     CHECK(failed > 0);  // redo is timing (the pass goes from a fed writer to its reader at once): only reported
+}
+
+namespace {
+
+//! --warm-stream's heavy transaction: it sets slots s..s+n-1 to 1 (n = the call data's first word, s its second): n new
+//! keys in one run, each written after it is read.
+//! PUSH1 32 CALLDATALOAD DUP1 PUSH0 CALLDATALOAD ADD SWAP1 | 8: JUMPDEST DUP2 DUP2 LT ISZERO PUSH1 26 JUMPI PUSH1 1 DUP2
+//! SSTORE PUSH1 1 ADD PUSH1 8 JUMP | 26: JUMPDEST STOP
+const Bytes kLoopRuntime{0x60, 0x20, 0x35, 0x80, 0x5f, 0x35, 0x01, 0x90, 0x5b, 0x81, 0x81, 0x10, 0x15, 0x60,
+                         0x1a, 0x57, 0x60, 0x01, 0x81, 0x55, 0x60, 0x01, 0x01, 0x60, 0x08, 0x56, 0x5b, 0x00};
+silkworm::Transaction create_loop_tx(const evmc::address& from, uint64_t nonce) {
+    silkworm::Transaction tx = make_tx(from, nonce, evmc::address{}, 0, 100'000);
+    tx.to.reset();
+    Bytes c{0x60, 0x1c, 0x60, 0x0a, 0x5f, 0x39, 0x60, 0x1c, 0x5f, 0xf3};
+    c += kLoopRuntime;
+    tx.set_data(std::move(c));
+    return tx;
+}
+//! Shanghai: 21,000 + 32,000 + 16 or 4 a data byte + 2 an initcode word + 22 (constructor) + 200 a code byte.
+uint64_t loop_create_gas() {
+    uint64_t data = 0;
+    for (const uint8_t b : create_loop_tx(evmc::address{}, 0).data) data += b != 0 ? 16 : 4;
+    return 53'000 + data + 2 * 2 + 22 + 200 * kLoopRuntime.size();
+}
+Bytes loop_data(uint32_t n, uint32_t start) {
+    Bytes d(64, 0);
+    for (size_t b = 0; b < 4; ++b) {
+        d[31 - b] = static_cast<uint8_t>(n >> (8 * b));
+        d[63 - b] = static_cast<uint8_t>(start >> (8 * b));
+    }
+    return d;
+}
+silkworm::Transaction loop_tx(const evmc::address& from, uint64_t nonce, const evmc::address& contract, uint32_t n,
+                              uint32_t start) {
+    silkworm::Transaction tx = make_tx(from, nonce, contract, 0, 30'000 + 22'200ull * n);
+    tx.set_data(loop_data(n, start));
+    return tx;
+}
+//! 21,000 + data + 20 (prefix) + 22,149 a slot (cold SSTORE 0 -> 1: 22,100, + 49) + 27 (the last test, JUMPDEST, STOP).
+uint64_t loop_gas(uint32_t n, uint32_t start) {
+    uint64_t data = 0;
+    for (const uint8_t b : loop_data(n, start)) data += b != 0 ? 16 : 4;
+    return 21'000 + data + 20 + 22'149ull * n + 27;
+}
+evmc::bytes32 slot_key(uint32_t i) {
+    evmc::bytes32 k{};
+    for (int b = 0; b < 4; ++b) k.bytes[31 - b] = static_cast<uint8_t>(i >> (8 * b));
+    return k;
+}
+
+//! Deploys the loop contract from senders[0] (nonce 0) on every rig; returns its address.
+evmc::address deploy_loop(Rigs& rigs, const std::vector<evmc::address>& senders) {
+    const evmc::address contract = silkworm::create_address(senders[0], 0);
+    const auto parent = rigs.rigs[0]->header(rigs.number);
+    const auto creation = [&](const evmc::bytes32& root) {
+        return make_block_using(parent, {create_loop_tx(senders[0], 0)}, {loop_create_gas()}, root);
+    };
+    const auto probe = rigs.rigs[0]->run(creation(evmc::bytes32{}));
+    REQUIRE(probe.validation_error == "state root mismatch");
+    for (auto& r : rigs.rigs) REQUIRE(r->run(creation(probe.state_root)).status == Status::kValid);
+    ++rigs.number;
+    return contract;
+}
+
+//! The heavy call from senders[0] first, a transfer from each other sender after it; run on every rig, which must agree.
+std::vector<BlockPipeline::Outcome> run_loop_block(Rigs& rigs, const std::vector<evmc::address>& senders,
+                                                   std::vector<uint64_t>& nonces, const evmc::address& contract,
+                                                   uint32_t n, uint32_t start,
+                                                   const std::function<void()>& before = {}) {
+    std::vector<silkworm::Transaction> txs{loop_tx(senders[0], nonces[0]++, contract, n, start)};
+    std::vector<uint64_t> used{loop_gas(n, start)};
+    for (size_t s = 1; s < senders.size(); ++s) {
+        txs.push_back(make_tx(senders[s], nonces[s]++, acct(8800 + 16 * rigs.number + s)));
+        used.push_back(21'000);
+    }
+    const auto parent = rigs.rigs[0]->header(rigs.number);
+    const auto probe = rigs.rigs[0]->run(make_block_using(parent, txs, used, evmc::bytes32{}));
+    REQUIRE(probe.validation_error == "state root mismatch");
+    const auto block = make_block_using(parent, txs, used, probe.state_root);
+    if (before) before();  // after the probe run (rig 0 ran the block once already)
+    std::vector<BlockPipeline::Outcome> outs;
+    for (size_t k = 0; k < rigs.rigs.size(); ++k) {
+        outs.push_back(rigs.rigs[k]->run(block));
+        INFO("rig " << k << ", block " << rigs.number + 1 << ": " << outs.back().validation_error);
+        REQUIRE(outs.back().status == Status::kValid);
+        CHECK_FALSE(outs.back().reuse_fallback);
+        CHECK(outs[k].state_root == outs[0].state_root);
+        CHECK(outs[k].witness_bytes == outs[0].witness_bytes);
+        CHECK(rigs.rigs[k]->witness(rigs.number + 1) == rigs.rigs[0]->witness(rigs.number + 1));
+        CHECK(rigs.rigs[k]->state(rigs.universe) == rigs.rigs[0]->state(rigs.universe));
+    }
+    ++rigs.number;
+    return outs;
+}
+
+}  // namespace
+
+TEST_CASE("BlockPipeline: --warm-stream publishes a long run's paths while it runs (off: after it), up to the cap; "
+          "the blocks are the same",
+          "[node][spec][pipeline][warmstream]") {
+    Rigs rigs;
+    rigs.add("ws_off", {.workers = 4, .reuse = 2, .read_probe = true, .base_gas_limit = 200'000'000});
+    rigs.add("ws_on", {.workers = 4, .reuse = 2, .read_probe = true, .base_gas_limit = 200'000'000, .warm_stream = true});
+    std::vector<evmc::address> senders;
+    for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(870 + i));
+    rigs.universe = senders;
+    rigs.fund(senders);
+    const evmc::address contract = deploy_loop(rigs, senders);
+    rigs.universe.push_back(contract);
+    std::vector<uint64_t> nonces(senders.size(), 0);
+    nonces[0] = 1;
+    constexpr uint32_t kSlots = 200;
+    // Per rig: when the first path of the contract's storage was warmed, and when the run read its last slot.
+    struct Seen {
+        std::mutex mu;
+        std::optional<std::chrono::steady_clock::time_point> first_warm, last_read;
+    };
+    std::vector<std::shared_ptr<Seen>> seen;
+    const evmc::bytes32 owner = std::bit_cast<evmc::bytes32>(silkworm::keccak256(ByteView{contract.bytes, 20}));
+    for (auto& r : rigs.rigs) {
+        auto s = seen.emplace_back(std::make_shared<Seen>());
+        r->hooks.warm_probe_for_test = [s, owner](const auto& j) {
+            if (j.first != owner) return;
+            std::lock_guard lk{s->mu};
+            if (!s->first_warm) s->first_warm = std::chrono::steady_clock::now();
+        };
+        r->hooks.spec_read_probe_for_test = [s, p = r->probe, contract](unsigned kind, const evmc::address& a,
+                                                                         const evmc::bytes32& k) {
+            p->read(kind, a, k);
+            if (a != contract || (k != slot_key(kSlots - 1) && k != slot_key(1000 + kSlots - 1))) return;
+            std::lock_guard lk{s->mu};
+            s->last_read = std::chrono::steady_clock::now();
+        };
+        r->probe->read_delay_us.store(100);
+    }
+    for (int blk = 0; blk < 2; ++blk) {
+        const auto outs = run_loop_block(rigs, senders, nonces, contract, kSlots, 1000u * static_cast<uint32_t>(blk), [&] {
+            for (auto& s : seen) {
+                std::lock_guard lk{s->mu};
+                s->first_warm.reset();
+                s->last_read.reset();
+            }
+        });
+        INFO("block " << rigs.number);
+        CHECK_FALSE(outs[0].ws.has_value());
+        REQUIRE(outs[1].ws.has_value());
+        const auto& ws = *outs[1].ws;
+        INFO("pub " << ws.pub << " fl " << ws.fl << " cap " << ws.cap << " ring " << ws.ring);
+        CHECK(ws.arm);
+        CHECK(ws.fl >= 5);  // ~203 keys / 32
+        CHECK(ws.pub >= 150);
+        CHECK(ws.cap == 0);
+        CHECK(ws.drop == 0);
+        for (size_t k = 0; k < 2; ++k) {
+            std::lock_guard lk{seen[k]->mu};
+            REQUIRE(seen[k]->first_warm.has_value());
+            REQUIRE(seen[k]->last_read.has_value());
+            if (k == 0) CHECK(*seen[k]->first_warm > *seen[k]->last_read);  // published at the run's end
+            else CHECK(*seen[k]->first_warm < *seen[k]->last_read);         // published inside it
+        }
+    }
+    // Past 4096 paths a run streams no more (the rest at its end); no read delay, the run is long anyway.
+    for (auto& r : rigs.rigs) r->probe->read_delay_us.store(0);
+    const auto outs = run_loop_block(rigs, senders, nonces, contract, 4'200, 10'000);
+    REQUIRE(outs[1].ws.has_value());
+    CHECK(outs[1].ws->cap == 1);
+    CHECK(outs[1].ws->pub >= 4'096);
+    CHECK(outs[1].ws->pub < 4'096 + 64);
+}
+
+TEST_CASE("BlockPipeline: --warm-stream under --spec-race-serial: a raced run cancelled mid-publish, the pass's keys on "
+          "the ring; the blocks are the control's and the random arm is the block's draw",
+          "[node][spec][pipeline][race][srace][warmstream][arms]") {
+    Rigs rigs;
+    const RigOptions base{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_ms = 1,
+                          .read_probe = true, .race_serial = true};
+    rigs.add("srace", base);
+    auto on = base;
+    on.warm_stream = true;
+    rigs.add("srace_ws", on);
+    auto rnd = base;
+    rnd.warm_stream_random = true;
+    rigs.add("srace_ws_random", rnd);
+    std::vector<evmc::address> senders;
+    for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(890 + i));
+    rigs.universe = senders;
+    rigs.fund(senders);
+    const evmc::address contract = deploy_loop(rigs, senders);
+    rigs.universe.push_back(contract);
+    std::vector<uint64_t> nonces(senders.size(), 0);
+    nonces[0] = 1;
+    for (auto& r : rigs.rigs) r->probe->read_delay_us.store(10);
+    uint64_t pub = 0, fl = 0, ring = 0, ser = 0;
+    size_t arms_seen[2] = {0, 0};
+    for (int blk = 0; blk < 10; ++blk) {
+        const auto outs = run_loop_block(rigs, senders, nonces, contract, 300, 1000u * static_cast<uint32_t>(blk));
+        INFO("block " << rigs.number);
+        CHECK_FALSE(outs[0].ws.has_value());
+        REQUIRE(outs[1].ws.has_value());
+        CHECK(outs[1].ws->arm);
+        CHECK(outs[1].ws->drop == 0);
+        pub += outs[1].ws->pub;
+        fl += outs[1].ws->fl;
+        ring += outs[1].ws->ring;
+        if (outs[1].srace) ser += outs[1].srace->ser;
+        REQUIRE(outs[2].ws.has_value());
+        CHECK(outs[2].ws->arm == warm_stream_arm(rigs.number));
+        if (!outs[2].ws->arm) CHECK(outs[2].ws->pub + outs[2].ws->fl + outs[2].ws->ring == 0);
+        ++arms_seen[outs[2].ws->arm ? 1u : 0u];
+    }
+    INFO("pub " << pub << ", flushes " << fl << ", ring " << ring << ", races the pass won " << ser);
+    CHECK(ser > 0);
+    CHECK(fl > 0);
+    CHECK(pub > 0);
+    CHECK(ring > 0);
+    CHECK(arms_seen[0] > 0);
+    CHECK(arms_seen[1] > 0);
+}
+
+TEST_CASE("BlockPipeline: --warm-stream: a raced run cancelled before its first in-run flush publishes its keys at the "
+          "cancel; the late arm streams nothing; root-writes-only cuts the stream at the join; the blocks agree",
+          "[node][spec][pipeline][race][srace][warmstream]") {
+    Rigs rigs;
+    const RigOptions base{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_ms = 1,
+                          .read_probe = true, .race_serial = true};
+    rigs.add("srace", base);
+    auto on = base;
+    on.warm_stream = true;
+    rigs.add("srace_ws", on);
+    auto late = on;
+    late.warm_reads_late = true;
+    rigs.add("srace_ws_late", late);
+    std::vector<evmc::address> senders;
+    for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(910 + i));
+    rigs.universe = senders;
+    rigs.fund(senders);
+    const evmc::address contract = deploy_loop(rigs, senders);
+    rigs.universe.push_back(contract);
+    std::vector<uint64_t> nonces(senders.size(), 0);
+    nonces[0] = 1;
+    // 20 slots + 3 accounts < 32 keys: no in-run flush; a slow worker read makes the pass win the race.
+    for (auto& r : rigs.rigs) r->probe->read_delay_us.store(1'000);
+    uint64_t cancel_pub = 0, cancels = 0;
+    for (int blk = 0; blk < 6; ++blk) {
+        const auto outs = run_loop_block(rigs, senders, nonces, contract, 20, 1000u * static_cast<uint32_t>(blk));
+        INFO("block " << rigs.number);
+        REQUIRE(outs[1].ws.has_value());
+        if (outs[1].srace) cancels += outs[1].srace->ser;
+        cancel_pub += outs[1].ws->pub;
+        CHECK(outs[1].ws->cap == 0);
+        // late: drawn on, streams nothing (no worker stream, no ring)
+        REQUIRE(outs[2].ws.has_value());
+        CHECK(outs[2].ws->arm);
+        CHECK(outs[2].ws->pub + outs[2].ws->fl + outs[2].ws->ring == 0);
+    }
+    INFO("cancels " << cancels << ", cancel-flush paths " << cancel_pub);
+    CHECK(cancels > 0);
+    CHECK(cancel_pub > 0);  // only the cancel publishes inside a run here
+    // --root-writes-only (witness deferred: its own pair of rigs): the stream runs, the join cuts it, the blocks agree.
+    Rigs r2;
+    auto rwo = base;
+    rwo.rwo = true;
+    r2.add("srace_rwo", rwo);
+    rwo.warm_stream = true;
+    r2.add("srace_rwo_ws", rwo);
+    r2.universe = senders;
+    r2.fund(senders);
+    const evmc::address c2 = deploy_loop(r2, senders);
+    r2.universe.push_back(c2);
+    std::vector<uint64_t> n2(senders.size(), 0);
+    n2[0] = 1;
+    uint64_t rwo_pub = 0;
+    for (int blk = 0; blk < 3; ++blk) {
+        const auto outs = run_loop_block(r2, senders, n2, c2, 300, 1000u * static_cast<uint32_t>(blk));
+        REQUIRE(outs[1].ws.has_value());
+        rwo_pub += outs[1].ws->pub;
+    }
+    CHECK(rwo_pub > 0);
+}
+
+TEST_CASE("StreamRing: a full ring drops and counts, wraps in order, and a parked consumer is woken",
+          "[node][spec][warmstream]") {
+    bool open = false;
+    StreamRing ring{&open};
+    const evmc::address a = acct(4242);
+    StreamRing::Key k;
+    ring.on_key(a, nullptr);
+    CHECK_FALSE(ring.pop(k));  // closed: nothing pushed
+    open = true;
+    for (uint32_t i = 0; i < StreamRing::kCap + 5; ++i) {
+        const evmc::bytes32 s = slot_key(i);
+        ring.on_key(a, &s);
+    }
+    CHECK(ring.dropped() == 5);
+    for (uint32_t i = 0; i < 100; ++i) {
+        REQUIRE(ring.pop(k));
+        CHECK(k.slot);
+        CHECK(k.s == slot_key(i));
+    }
+    for (uint32_t i = 0; i < 100; ++i) {  // wraps past the end of the buffer
+        const evmc::bytes32 s = slot_key(100'000 + i);
+        ring.on_key(a, &s);
+    }
+    CHECK(ring.dropped() == 5);
+    for (uint32_t i = 100; i < StreamRing::kCap; ++i) {
+        REQUIRE(ring.pop(k));
+        CHECK(k.s == slot_key(i));
+    }
+    for (uint32_t i = 0; i < 100; ++i) {
+        REQUIRE(ring.pop(k));
+        CHECK(k.s == slot_key(100'000 + i));
+    }
+    CHECK_FALSE(ring.pop(k));
+    // Two threads: every key arrives once, in order; the consumer parks with a long backstop, so the wake-ups do the work.
+    constexpr uint32_t kN = 50'000;
+    std::atomic<bool> done{false};
+    uint64_t got = 0, out_of_order = 0;
+    std::thread consumer{[&] {
+        uint32_t next = 0;
+        StreamRing::Key c;
+        for (;;) {
+            const bool last = done.load(std::memory_order_acquire);
+            bool any = false;
+            while (ring.pop(c)) {
+                any = true;
+                if (c.s != slot_key(next)) ++out_of_order;
+                ++next;
+                ++got;
+            }
+            if (!any && last) return;
+            if (!any) ring.park(std::chrono::microseconds{200'000});
+        }
+    }};
+    for (uint32_t i = 0; i < kN; ++i) {
+        const evmc::bytes32 s = slot_key(i);
+        while (true) {
+            const uint64_t d0 = ring.dropped();
+            ring.on_key(a, &s);
+            if (ring.dropped() == d0) break;
+            std::this_thread::yield();  // full: the test retries (the node drops)
+        }
+    }
+    const uint64_t dropped_at_end = ring.dropped();
+    done.store(true, std::memory_order_release);
+    ring.wake();
+    consumer.join();
+    CHECK(got == kN);
+    CHECK(out_of_order == 0);
+    CHECK(dropped_at_end >= 5);
 }
 
 namespace {

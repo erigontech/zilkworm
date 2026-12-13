@@ -1235,6 +1235,8 @@ class ReuseTable {
     }
     //! Serial side, before racing tx i: starts the walker at i + 1 (set by the pipeline when the block's arm is on).
     std::function<void(size_t)> on_race;
+    //! Serial side: true while the pass executes a transaction itself (a race or no capture); --warm-stream's ring reads it.
+    bool own_run{false};
     //! --nocap-ahead. Serial side: the pass runs tx i itself with no capture -- about to (true), has (false).
     std::function<void(size_t, bool)> on_nocap;
     //! --nocap-ahead (on_nocap set): the transaction the pass is at; a walk of an earlier one is moot.

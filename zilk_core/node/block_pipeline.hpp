@@ -624,6 +624,10 @@ class BlockPipeline {
         //! kind/gas/us past the stop, and the fold/root hits on the node-cache fills it made after the stop.
         //! Step 0 of design/replan-1212.md §2.2. Atomics on the path; VALID line "wjm" object. Needs the full line.
         bool warm_join_meter{false};
+        //! --warm-stream: a worker publishes its run's new keys' paths every 32 keys inside the run (<= 4096 a run), to the
+        //! written class (the journal fills at the tx's end), and at a race cancel; the pass's own runs feed an SPSC ring that a stream thread offers to the read-only queue
+        //! (--warm-reads now only). Cache-only. Random: per block. VALID line `ws`.
+        bool warm_stream{false}, warm_stream_random{false};
         //! --warm-reads: written keys' paths warm before the reply, read-only keys' paths in a second class. now (default):
         //! both before the reply, as one queue did. late: the read-only queue waits and is drained after the reply, before
         //! --root-writes-only's after-reply check. random: per block. VALID line warm_reads 0/1; us.parts warm_ro/wr_keys/mf,
@@ -696,7 +700,7 @@ class BlockPipeline {
         unsigned nocap_ahead_threads{16};
         uint64_t nocap_ahead_min_gas{1'000'000};
         //! --precompile-cache: precompile calls priced >= precompile_cache_min_gas answered by input across blocks
-        //! (core/crypto/precompile_cache.hpp). Off on a re-run. Random: per block, VALID line `pcache`.
+        //! (core/crypto/precompile_cache.hpp). Off on a re-run; a re-run that follows a hit clears it. Random: per block, VALID line `pcache`.
         bool precompile_cache{false}, precompile_cache_random{false};
         uint64_t precompile_cache_min_gas{50'000};
         //! A walk is run by one shared worker until it has queued this many call frames (a loop of calls), then by
