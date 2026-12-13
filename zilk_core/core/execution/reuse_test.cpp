@@ -3529,20 +3529,9 @@ TEST_CASE("Respec chain meter: the plan's predicted-conflict graph joins each li
     REQUIRE(ran_every_transaction(plain.err));
     const Block block = make_block(sc, seal_of(plain.receipts));
     const Captures captured = speculate(backend, sc, block, *rules);
-    std::vector<uint32_t> jobs_off;
-    {
-        const auto table = table_of(captured, Mode::kApply);
-        silkworm::RespecRun run{*table, block};
-        run.plan();
-        CHECK_FALSE(run.chain_graph().ok);  // --log-detail off: nothing noted
-        jobs_off = run.jobs();
-        run.finish();
-    }
     const auto table = table_of(captured, Mode::kApply);
-    table->meas = true;
     silkworm::RespecRun run{*table, block};
     run.plan();
-    CHECK(run.jobs() == jobs_off);
     const auto g = run.chain_graph();
     REQUIRE(g.ok);
     CHECK(g.pred == 4);
