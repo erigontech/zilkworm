@@ -18,9 +18,7 @@
 
 #include <zilk_core/core/execution/tx_capture.hpp>  // NocapTx
 #include <zilk_core/dev/parallel_folds.hpp>  // RootUs
-#include <zilk_core/node/read_meter.hpp>  // the device inflight meter's buckets
 #include <zilk_core/node/host_types.hpp>  // Error
-#include <zilk_core/node/write_coalescing.hpp>  // CoalesceReport
 
 namespace zilkworm::host {
 
@@ -55,10 +53,6 @@ struct Outcome {
     size_t acc_trie_unresolved{0};
     //! Rows a path-keyed store writes (one per position) vs distinct hashes.
     size_t node_positions{0};
-    //! The write-coalescing meter's latest reading (write_coalescing.hpp). It is of the last block whose commit has
-    //! landed -- the previous one, unless the commit is synchronous -- and says which. valid = false when the meter
-    //! is off, or nothing has landed since the start.
-    CoalesceReport coalesce;
     //! Where the block's wall time went, in microseconds: Outcome::Micros,
     //! the stretches execute() is cut into, printed as the VALID line's "us".
     struct Micros {
@@ -140,15 +134,6 @@ struct Outcome {
         uint32_t pf_join{0}, pf_jobs{0}, pf_warm{0};
         //! --log-detail: us from the join's stop to the last worker's chain_warm + drain end (pf_join's warming share).
         uint32_t pf_join_warm{0};
-        //! --warm-join-meter (blocks with pf_join >= 0.3 ms): the warm items in hand at the pre-root join -- count,
-        //! us summed past the stop, and the part in items no fold/root read used, the join's warm wall, its no-use
-        //! part, and tail_us (the wall after the last used item's end: what a detach saves) -- and the four longest:
-        //! kind (1 chain_warm tx, 2 written drain key, 3 read-only drain key), gas, us past the stop, cache hits on
-        //! their post-stop fills, used 0/1.
-        uint32_t wjm_n{0}, wjm_us{0}, wjm_free_us{0}, wjm_free_n{0};
-        uint32_t wjm_wall_us{0}, wjm_wall_free_us{0}, wjm_tail_us{0};
-        std::array<uint32_t, 4> wjm_k{}, wjm_u{}, wjm_c{}, wjm_s{};
-        std::array<uint64_t, 4> wjm_g{};
         //! Config::prefetch_skip_warmed: the paths the prefetch left out because the speculative warming had walked them
         //! into the node cache already (0 when off; paths the join's stop left are warmed; 0 when a throw lost paths).
         uint32_t pf_skip{0};
@@ -162,11 +147,6 @@ struct Outcome {
         //! --warm-reads: the paths of each class (written in the block / read-only) and the warming threads' own major
         //! faults over each class's pre-reply drain. A key a later transaction writes is in the written class.
         uint32_t warm_ro_keys{0}, warm_wr_keys{0}, warm_ro_mf{0}, warm_wr_mf{0};
-        //! --read-meter with --log-detail: the store device's inflight reads at one in sixteen of the engine's
-        //! database lookups, by bucket: 0, 1-2, 3-4, 5-8, 9-16, 17-32, 33-64, 65+.
-        bool crit_meter{false};
-        uint32_t crit_samples{0};
-        std::array<uint32_t, ReadMeter::kBuckets> crit_inflight{};
         //! The re-speculation of the transactions the serial pass would find stale
         //! (Config::respec, respec.hpp), in none of the sums.
         //! Glossary: docs/host-exec/valid-line.md.
@@ -386,8 +366,6 @@ struct Outcome {
     //! --log-detail: one row per serial re-execution (ReuseTable::Stats::RxTx): tx index, class, gas, arrival us
     //! after the barrier release.
     std::vector<silkworm::ReuseTable::Stats::RxTx> reexec_tx;
-    //! --never-meter: the never rows above carry w, ld, ru (why 0: the plan had not decided at the arrival).
-    bool never_meter{false};
     //! --log-detail race / no-capture meter: one row per transaction the serial pass ran with no capture or
     //! waited for (ReuseTable::Stats::RaceRow).
     std::vector<silkworm::ReuseTable::Stats::RaceRow> race_rows;
@@ -464,7 +442,7 @@ struct Outcome {
     //! reclaim and memory.pressure "some" stall time, and the store device's disk statistics.
     //! valid with the flag on once the outermost execute()'s window ran; cgroup/dev mark whether
     //! those files opened at all (the line prints their members only then). dev_ep is dev_r_us
-    //! at or over Config::fa_episode_us. Glossary: docs/host-exec/valid-line.md.
+    //! at or over 1500 us. Glossary: docs/host-exec/valid-line.md.
     struct FaultAttrib {
         bool valid{false};
         bool cgroup{false};

@@ -11,7 +11,6 @@
 
 #include <zilk_core/core/execution/tx_capture.hpp>
 #include <zilk_core/node/block_read_memo.hpp>
-#include <zilk_core/node/read_meter.hpp>
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/prefetch.hpp>
 #include <zilk_core/node/fill_warm.hpp>
@@ -136,9 +135,6 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         if (memo_put_ != nullptr) memo_put_->add_puts(memo_ticket_, memo_puts_);
     }
 
-    //! The read meter samples this backend's lookups (the serial pass's only).
-    void set_read_meter(ReadMeter* m) noexcept { meter_ = m; }
-
     //! What execution asked the database for, and how long it waited. With a
     //! flat cache, `accounts`, `slots` and `codes` count the reads that reached
     //! mdbx (the cache's misses) and the `*_hits` the ones it answered; without
@@ -195,7 +191,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         memo_put_ = memo_ticket_ != 0 ? m : nullptr;
         return memo_put_ != nullptr;
     }
-    //! --ser-trace: the database reads from now on are appended to `v` (null: stop).
+    //! Z6M_RACE_COVER: the database reads from now on are appended to `v` (null: stop).
     void set_cold_log(std::vector<::silkworm::ColdRead>* v) noexcept { cold_log_ = v; }
     //! Z6M_RACE_COVER (rig test hook): every key that reaches mdbx goes to `l` (null: nothing).
     void set_cold_keys(::silkworm::ColdKeyLog* l) noexcept { cold_keys_ = l; }
@@ -231,7 +227,6 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
                 MissMeter m{mh, &mf_last_};
                 const auto tm0 = std::chrono::steady_clock::now();  // the window opens past the cache's probe
                 {
-                    meter_sample_();
                     row = db_.get_account(txn_, addr);
                 }
                 m.end();
@@ -315,7 +310,6 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
                 MissMeter m{mh, &mf_last_};
                 const auto tm0 = std::chrono::steady_clock::now();  // the window opens past the cache's probe
                 {
-                    meter_sample_();
                     v = db_.get_storage(txn_, addr, key);  // touches the slot itself
                 }
                 m.end();
@@ -373,7 +367,6 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             MissMeter m{mh, &mf_last_};
             const auto tm0 = std::chrono::steady_clock::now();  // the window opens past the cache's probe
             const auto c = [&] {
-                meter_sample_();
                 return db_.get_code(txn_, code_hash);
             }();
             m.end();
@@ -408,11 +401,9 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         // and what it answers is not a cold read. One extra lookup per node read on a batch
         // block, none otherwise (the transaction holds no overlay).
         if (const auto* o = txn_.overlay(); o != nullptr && o->node(h) != nullptr) {
-            meter_sample_();
             return db_.get_node(txn_, h);
         }
         MissMeter m{miss_meter_(miss_node_), &mf_last_};
-        meter_sample_();
         return db_.get_node(txn_, h);
     }
 
@@ -501,13 +492,11 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         AcctMeter::db_read();  // a node read that reached the store: a cache miss, or no cache
         StorMeter::db_read();
         if (const auto* o = txn_.overlay(); o != nullptr && o->node_at(owner, path).rlp != nullptr) {
-            meter_sample_();
             return read();
         }
         HostDb::set_read_site(HostDb::kSiteBackend);
         MissMeter m{miss_meter_(miss_node_), &mf_last_};
         R r = [&] {
-            meter_sample_();
             return read();
         }();
         m.end();
@@ -620,14 +609,9 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
             (db_.get_node(txn_, r.missing_ref) ? "true" : "false") + "}}");
     }
 
-    void meter_sample_() const noexcept {
-        if (meter_ != nullptr) meter_->sample();
-    }
-
     const HostDb& db_;
     const HostDb::Txn& txn_;
     bool verify_trie_{false};
-    ReadMeter* meter_{nullptr};
     const prefetch::NodeCache* node_cache_{nullptr};
     bool cache_locked_{false};
     mutable size_t cache_hits_{0}, cache_misses_{0};

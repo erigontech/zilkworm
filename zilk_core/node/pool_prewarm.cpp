@@ -23,7 +23,7 @@
 #include <zilk_core/core/protocol/rule_set.hpp>  // rule_set_factory
 #include <zilk_core/core/rlp/decode.hpp>
 #include <zilk_core/node/db_trace.hpp>            // --db-trace roles
-#include <zilk_core/node/pool_warm_dump.hpp>  // --pool-warm-dump
+#include <zilk_core/node/pool_warm_dump.hpp>  // Config::pool_warm_dump
 #include <zilk_core/print.hpp>                  // sys_println
 #include <zilk_core/node/host_backend_db.hpp>  // DbHostBackend
 #include <zilk_core/node/spec_buckets.hpp>  // SpecBuckets, the round's split
@@ -45,8 +45,8 @@ void BlockPipeline::pool_loop_() {
     uint64_t gas_left = 0;  // --pool-warm-gas-mult: this head's declared-gas allowance left; 0 with the cap off
     bool gas_capped = false;
     bool again = false;  // the last round filled its batch: run the next one without waiting
-    pool_dump::Sel head_sel, dumped;  // --pool-warm-dump: this head's selection so far, the last dumped one
-    uint64_t dump_head = 0, last_dump_head = 0, probed_head = 0;
+    pool_dump::Sel head_sel, dumped;  // Config::pool_warm_dump: this head's selection so far, the last dumped one
+    uint64_t dump_head = 0, last_dump_head = 0;
     bool landed_due = false;
     const auto dump_out = [this](const std::string& s) {
         if (cfg_.pool_warm_dump_sink) cfg_.pool_warm_dump_sink(s); else sys_println(s);
@@ -67,10 +67,6 @@ void BlockPipeline::pool_loop_() {
         if (executing_.load() || pool_ == nullptr || cfg_.chain == nullptr) continue;
         if (!window_open()) continue;
         const HeadInfo head = this->head();
-        if (cfg_.mem_pressure_adapt && !cfg_.log_detail && head.number != probed_head) {
-            probed_head = head.number;
-            (void)take_refault();  // feeds the pressure detector, a block late and off the engine thread
-        }
         // the engine drops a block's transactions from the pool just after the head moves: wait for it (one head at most)
         if (landed_due && head.number > dump_head &&
             (pool_settled_.load(std::memory_order_acquire) >= head.number || head.number > dump_head + 1)) {
@@ -110,11 +106,11 @@ void BlockPipeline::pool_loop_() {
             continue;
         }
         uint64_t cold_gas = 0;  // declared gas of what this round runs for the first time (the warmed prefix of a chain is not new)
-        pool_dump::Sel cold;    // --pool-warm-dump: those entries
+        pool_dump::Sel cold;    // Config::pool_warm_dump: those entries
         for (const auto& e : entries) {
             if (e->warmed_at == head.number) continue;
             cold_gas += e->tx.gas_limit;
-            if (cfg_.pool_warm_dump > 0) cold.push_back(e);
+            cold.push_back(e);
         }
         const auto t0 = clock::now();
         pool_round_.store(true, std::memory_order_relaxed);
@@ -276,7 +272,7 @@ void BlockPipeline::pool_loop_() {
                 gas_left -= std::min(gas_left, cold_gas);
                 if (gas_left < 21000) budget_left = 0;  // not even a transfer fits: the head is done
             }
-            if (cfg_.pool_warm_dump > 0) {
+            {
                 head_sel.insert(head_sel.end(), cold.begin(), cold.end());
                 if (budget_left == 0 && !landed_due &&
                     (last_dump_head == 0 || head.number >= last_dump_head + cfg_.pool_warm_dump)) {

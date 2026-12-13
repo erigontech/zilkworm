@@ -27,7 +27,6 @@
 #ifdef HOST_EXEC
 #include <zilk_core/core/common/util.hpp>
 #include <zilk_core/core/execution/capture_check.hpp>
-#include <zilk_core/core/execution/ser_trace.hpp>
 #endif
 #include <zilk_core/core/protocol/intrinsic_gas.hpp>
 #include <zilk_core/core/protocol/param.hpp>
@@ -448,7 +447,6 @@ uint64_t ExecutionProcessor::available_gas() const noexcept {
 void ExecutionProcessor::apply_state_diff(const evmone::state::StateDiff& diff) {
 #ifdef HOST_EXEC
     if (observer_ != nullptr) observer_->on_state_diff(access_index_, diff);  // before: the state is as of just before
-    if (trace_ != nullptr) trace_wrote(diff);
 #endif
     direct_.apply_state_diff(diff);
 #ifdef HOST_EXEC
@@ -457,42 +455,6 @@ void ExecutionProcessor::apply_state_diff(const evmone::state::StateDiff& diff) 
 }
 
 #ifdef HOST_EXEC
-void ExecutionProcessor::trace_wrote(const evmone::state::StateDiff& diff) noexcept {
-    const size_t j = access_index_ - 1;
-    for (const auto& m : diff.modified_accounts) {
-        const ActiveState& st = direct_;  // resident records only: never loads or records
-        const auto* pa = st.find_pre_account_unchecked(m.addr);
-        if (pa == nullptr) pa = st.find_created_account(m.addr);
-        bool changed = pa == nullptr || pa->deleted || m.code.has_value();
-        if (!changed) {
-            intx::uint256 b;
-            std::memcpy(&b, pa->balance, 32);
-            changed = b != m.balance || pa->nonce != m.nonce;
-        }
-        if (changed) trace_->wrote_account(j, m.addr);
-        for (const auto& kv : m.modified_storage) trace_->wrote_slot(j, m.addr, kv.first);
-    }
-    for (const auto& a : diff.deleted_accounts) trace_->wrote_account(j, a);
-}
-
-void ExecutionProcessor::trace_mismatches(const TxCapture& cap, const Transaction& txn) noexcept {
-    try {
-        direct_.clear_probe_journal();
-        const AccountCheck check{cap, txn, reuse_->per_field};
-        for (const auto& r : cap.accounts) {
-            const auto& probe = direct_.peek_account(r.addr);
-            const std::optional<evmone::state::StateView::Account> now =
-                probe.exists ? std::optional{probe.view} : std::nullopt;
-            if (check.mismatch(r, now) != nullptr) trace_->mismatch_account(r.addr);
-        }
-        for (const auto& sl : cap.slots) {
-            if (direct_.peek_storage(sl.addr, sl.key) != sl.value) trace_->mismatch_slot(sl.addr, sl.key);
-        }
-    } catch (...) {
-    }
-    direct_.clear_probe_journal();
-}
-
 bool ExecutionProcessor::use_capture(TxCapture& cap, const Transaction& txn, Receipt& receipt, size_t tx_index,
                                      SerialLap& lap, std::string* why, SerialStats::Id charge_as, const char* what) {
     if (!capture_holds(cap, txn, why, &lap, charge_as)) {
@@ -587,7 +549,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
     if (rev >= EVMC_AMSTERDAM) reuse_ = nullptr;
     // The serial pass's meter (SerialStats): clock reads and counters, nothing the pass decides on. Without a table, or
     // with the meter off, `ser` is null and every call below is a test of it.
-    SerialStats* const ser = reuse_ != nullptr && reuse_->serial_meter ? &reuse_->ser : nullptr;
+    SerialStats* const ser = reuse_ != nullptr ? &reuse_->ser : nullptr;
     const SerialFrame block_frame{ser, SerialStats::kBlock};
 #endif
     rule_set_.initialize(block_, direct_);
@@ -625,36 +587,29 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
     size_t tx_index = 0;
     SerialLap lap{ser};  // the laps of the loop, each closed by a mark
     // --log-detail: the re-exec rows never allocate mid-loop (one row per tx at most).
-    if (reuse_ != nullptr && reuse_->meas && reuse_->stats.rx_tx.capacity() < block_.transactions.size()) {
+    if (reuse_ != nullptr && reuse_->stats.rx_tx.capacity() < block_.transactions.size()) {
         try {
             reuse_->stats.rx_tx.reserve(block_.transactions.size());
         } catch (...) {
         }
     }
     // --spec-race-serial meter: each lap's start, for the raced rows' after-lap (one per tx at most).
-    const bool raced_rows_on = reuse_ != nullptr && reuse_->serial_race && reuse_->meas;
+    const bool raced_rows_on = reuse_ != nullptr && reuse_->serial_race;
     if (raced_rows_on && reuse_->stats.lap_start_ns.capacity() < block_.transactions.size()) {
         try {
             reuse_->stats.lap_start_ns.reserve(block_.transactions.size());
         } catch (...) {
         }
     }
-    std::optional<SerTrace> trace;
-    if (reuse_ != nullptr && ser_trace_file() != nullptr) {
-        trace.emplace(ser_trace_file(), block_);
-        if (!trace->on()) trace.reset();
-    }
-    trace_ = trace ? &*trace : nullptr;
-    struct TraceOff {
-        SerTrace*& t;
-        ~TraceOff() { t = nullptr; }
-    } trace_off{trace_};
+    auto steady_now_ns = []() noexcept {
+        return std::chrono::steady_clock::now().time_since_epoch().count();
+    };
 #endif
     for (const auto& txn : block_.transactions) {
 #ifdef HOST_EXEC
         if (reuse_ != nullptr && reuse_->cover.on()) reuse_->cover.cur = static_cast<uint32_t>(tx_index) + 1;  // Z6M_RACE_COVER
         if (reuse_ != nullptr && reuse_->on_nocap) reuse_->pass_at(tx_index);
-        if (raced_rows_on) reuse_->stats.lap_start_ns.push_back(SerTrace::now());
+        if (raced_rows_on) reuse_->stats.lap_start_ns.push_back(steady_now_ns());
 #endif
         if (rev >= EVMC_AMSTERDAM) {
             // EIP-8037 "Transaction validation" rule 2: per-dimension worst-case
@@ -677,11 +632,8 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         }
 #ifdef HOST_EXEC
         lap.mark(SerialStats::kValidate);
-        if (trace) trace->begin(tx_index);
-        // --log-detail: the loop's arrival at the tx, origin of the re-exec rows' arr_us (the trace's turn when on).
-        const int64_t turn_ns = trace ? trace->row.turn_ns
-                                        : reuse_ != nullptr && reuse_->meas ? SerTrace::now() : 0;
-        const uint64_t trace_gas0 = cumulative_gas_used_;
+        // --log-detail: the loop's arrival at the tx, origin of the re-exec rows' arr_us.
+        const int64_t turn_ns = reuse_ != nullptr ? steady_now_ns() : 0;
         access_index_ = static_cast<uint32_t>(tx_index) + 1;
         // --spec-race: a capture a worker is still making is waited for (within bounds), one nobody has
         // begun is taken as absent: the pass executes the transaction itself. With
@@ -696,10 +648,6 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
             pa_failed = !pa_done;
             ++(pa_done ? reuse_->ahead.held : reuse_->ahead.failed);
             if (pa_failed) reuse_->note_ahead(tx_index, ReuseTable::kPaFailed);
-            if (trace && pa_done) {
-                trace->row.path = "pa";
-                trace->row.held = ahead;
-            }
         }
         bool race_it = false;
         const bool may_race = reuse_ != nullptr && reuse_->serial_race && txn.authorizations.empty();
@@ -710,27 +658,16 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                                                            txn.gas_limit, may_race ? &race_it : nullptr)
                               : reuse_->ready(tx_index);
         lap.mark(SerialStats::kWait);
-        if (trace) {
-            trace->row.wait_ns = static_cast<uint64_t>(SerTrace::now() - trace->row.turn_ns);
-            trace->row.predicted = reuse_->predicted(tx_index);
-            trace->row.s2_before = reuse_->state2(tx_index);
-        }
         std::optional<TxCapture> raced_real;  // the pass's run won: what it did, for round three's map
         bool raced = false;
         if (race_it) {
-            const int64_t race_t0 = trace ? SerTrace::now() : 0;
             if (reuse_->on_race) reuse_->on_race(tx_index);
             {
                 const ReuseTable::NocapScope nocap_scope{reuse_, tx_index};
                 raced = race_serial(txn, *receipt_it, tx_index, raced_real, spec);
             }
             lap.mark(raced ? SerialStats::kNocap : SerialStats::kWait);
-            if (trace) {
-                trace->row.race = raced ? 1 : 2;
-                trace->row.race_ns = static_cast<uint64_t>(SerTrace::now() - race_t0);
-            }
         }
-        if (trace) trace->row.first = spec;
         // Round two: the transaction's second capture, which the prediction made against the state its predecessors were
         // expected to leave (ReuseTable::enable_round_two). It is looked for when the transaction has a first one; a
         // transaction that was predicted to fail and has a second one waits for it, within bounds that never stall the block.
@@ -743,13 +680,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                 lap.mark(SerialStats::kRespecWait);
             }
         }
-        if (trace) {
-            trace->row.s2_after = reuse_->state2(tx_index);
-            trace->row.has2 = spec2 != nullptr;
-        }
         bool done = raced || pa_done;
-        const TxCapture* failed = nullptr;  // --ser-trace: the latest-made capture that failed
-        uint8_t failed_round = 0;
         if (spec != nullptr) {
             ++reuse_->stats.ready;
             if (spec2 != nullptr) {
@@ -759,16 +690,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                 if (use_capture(*spec2, txn, *receipt_it, tx_index, lap, &why2, SerialStats::kRespec, "round two")) {
                     ++reuse_->stats.r2_held;
                     done = true;
-                    if (trace) {
-                        trace->row.path = "c2";
-                        trace->row.held = spec2;
-                    }
                 } else {
-                    if (trace) {
-                        trace->why(1, why2);
-                        failed = spec2;
-                        failed_round = 2;
-                    }
                     ++reuse_->stats.r2_failed;
                     if (!why2.empty()) ++reuse_->stats.conflict_keys["2:" + why2];
                     // Round three (--respec-rounds 3): the transaction's third capture, which the twice-updated map
@@ -787,7 +709,6 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                             ++reuse_->stats.r3_missed;  // the map said the second capture would hold, and it did not
                         }
                     }
-                    if (trace) trace->row.has3 = spec3 != nullptr;
                     if (spec3 != nullptr) {
                         ++reuse_->stats.r3_tried;
                         std::string why3;
@@ -805,16 +726,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                                 }
                             }
                             done = true;
-                            if (trace) {
-                                trace->row.path = "c3";
-                                trace->row.held = spec3;
-                            }
                         } else {
-                            if (trace) {
-                                trace->why(2, why3);
-                                failed = spec3;
-                                failed_round = 3;
-                            }
                             ++reuse_->stats.r3_failed;
                             if (!why3.empty()) ++reuse_->stats.conflict_keys["3:" + why3];
                         }
@@ -826,15 +738,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                 if (use_capture(*spec, txn, *receipt_it, tx_index, lap, &why, SerialStats::kIds, nullptr)) {
                     done = true;
                     if (reuse_->predicted(tx_index)) ++reuse_->stats.r2_false;
-                    if (trace) trace->row.held = spec;
                 } else {
-                    if (trace) {
-                        trace->why(0, why);
-                        if (failed == nullptr) {
-                            failed = spec;
-                            failed_round = 1;
-                        }
-                    }
                     if (reuse_->stats.conflict++ == 0) reuse_->stats.first_conflict = static_cast<uint32_t>(tx_index);
                     if (!why.empty()) ++reuse_->stats.conflict_keys[why];
                     if (reuse_->round_two() && !reuse_->predicted(tx_index)) ++reuse_->stats.r2_missed;
@@ -842,7 +746,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                     // the pass had waited for that published late (L), a failed check whose
                     // observation is the sender's nonce (gap1, the chain gap), any other
                     // failed check (R).
-                    if (reuse_->meas) {
+                    {
                         if (reuse_->awaited(tx_index)) ++reuse_->stats.reexec_l;
                         else if (capture_nonce_gap(why, txn)) ++reuse_->stats.reexec_gap1;
                         else ++reuse_->stats.reexec_r;
@@ -851,16 +755,6 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
             }
         }
         if (!done) {
-            int64_t trace_r0 = 0;
-            if (trace) {
-                trace->row.path = spec != nullptr ? "re" : "no";
-                if (failed != nullptr) {
-                    trace->row.failed = failed;
-                    trace->row.failed_round = failed_round;
-                    trace_mismatches(*failed, txn);
-                }
-                trace_r0 = SerTrace::now();
-            }
             if (reuse_ != nullptr && spec == nullptr) ++reuse_->stats.missing;  // no capture to try: the pass runs the transaction itself
             const bool rx = spec != nullptr;
             const auto rx_t0 = rx ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -869,7 +763,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
             // far a worker was on it when the pass arrived. SerialStats keeps the block's three costliest. Not
             // behind --log-detail (the serial meter's figures alone rank them); `evm` is, it needs the run's clock.
             const bool nc_meter = ser != nullptr && reuse_ != nullptr && !rx;
-            const bool nc_evm = nc_meter && reuse_->meas;
+            const bool nc_evm = nc_meter;
             std::optional<SerialStats::Phase> nc0;
             std::optional<silkworm::NocapTx> nc;
             if (nc_meter) {
@@ -926,7 +820,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                 f.ns += run_ns;
                 f.gas += cumulative_gas_used_ - rx_gas0;
                 f.evm_ns += evm_ns_;
-                if (reuse_->meas) {
+                {
                     // The notqueued class's three answers: a job was never queued, was skipped, or was still
                     // running when the loop reached the tx.
                     uint32_t nq = 0;
@@ -940,23 +834,10 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                     const uint64_t arr_us = reuse_->arr_t0_ns != 0 && turn_ns > reuse_->arr_t0_ns
                                                 ? static_cast<uint64_t>(turn_ns - reuse_->arr_t0_ns) / 1000
                                                 : 0;
-                    // --never-meter: a never-queued tx's plan-side answer. why 0: the plan had not decided
-                    // when the loop arrived (the late sweep's decision comes after).
-                    uint8_t why = 0;
-                    int64_t lead_us = 0;
-                    if (nq == 1) {
-                        why = reuse_->never_why(tx_index);
-                        const int64_t plan_ns = reuse_->never_ns(tx_index);
-                        lead_us = plan_ns != 0 && turn_ns != 0 ? (turn_ns - plan_ns) / 1000 : 0;
-                    }
                     reuse_->stats.rx_tx.push_back({static_cast<uint32_t>(tx_index), c,
                                                      cumulative_gas_used_ - rx_gas0,
                                                      static_cast<uint32_t>(std::min<uint64_t>(arr_us, UINT32_MAX)), nq,
                                                      reuse_->ahead_verdict(tx_index)});
-                    auto& row = reuse_->stats.rx_tx.back();
-                    row.why = why;
-                    row.lead_us = lead_us;
-                    row.run_us = static_cast<uint32_t>(std::min<uint64_t>(run_ns / 1000, UINT32_MAX));
                 }
             }
             lap.mark(spec != nullptr ? SerialStats::kReexec : SerialStats::kNocap);
@@ -968,7 +849,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                 r.mdbx = p.db_total() - nc0->db_total();
                 r.db_us = static_cast<uint32_t>(std::min<uint64_t>((p.wait_ns - nc0->wait_ns) / 1000, UINT32_MAX));
                 ser->note_nocap(r);
-                if (reuse_->meas) {
+                {
                     // --log-detail race meter: the transaction's own row: its run's reads and time,
                     // the worker's start and what it had read when the pass arrived, and the pool's stamp.
                     const bool pool = reuse_->pool_stamped != nullptr && tx_index < reuse_->pool_stamped->size() &&
@@ -983,20 +864,11 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                     }
                 }
             }
-            if (trace) trace->row.reexec_ns = static_cast<uint64_t>(SerTrace::now() - trace_r0);
         } else if (raced) {
             ++reuse_->stats.missing;
             if (raced_real) reuse_->fed(tx_index, &*raced_real);
-            if (trace) {
-                trace->row.path = "rs";
-                trace->row.reexec_ns = trace->row.race_ns;
-            }
         } else if (reuse_ != nullptr && reuse_->round_two()) {
             reuse_->fed(tx_index, nullptr);  // a capture did it: if the second one was taken from the queue, say it is done
-        }
-        if (trace) {
-            trace->row.gas_used = cumulative_gas_used_ - trace_gas0;
-            trace->tx(*reuse_);
         }
         ++tx_index;
 #else
@@ -1009,7 +881,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
     // --spec-race-serial meter: each raced row's after-lap, the loop's time after its lap: from the next lap's
     // start (the row's own lap is not after it) to the loop's end.
     if (raced_rows_on) {
-        const int64_t end_ns = SerTrace::now();
+        const int64_t end_ns = steady_now_ns();
         auto& lap_starts = reuse_->stats.lap_start_ns;
         for (auto& r : reuse_->stats.raced_rows) {
             const int64_t t = r.i + 1 < lap_starts.size() ? lap_starts[r.i + 1] : end_ns;
@@ -1017,7 +889,6 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         }
         lap_starts.clear();
     }
-    trace_ = nullptr;
 #endif
 
     direct_.clear_touched();

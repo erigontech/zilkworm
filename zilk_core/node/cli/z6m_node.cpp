@@ -322,12 +322,66 @@ constexpr RetiredFlag kRetiredFlags[] = {
      "a drawn cap lost +2.60 ms at 1000 and was flat at 1500-2000; the cap learner replaces it (--exec-start-cap adapt)"},
     {"--io-width-choices", "", nullptr,
      "the drawn io width had no verdict on node A and was worse on node B, and is removed"},
+    {"--ser-trace", "*", nullptr,
+     "the serial-pass trace was a diagnostic only (never in a node's command) and is removed"},
+    {"--warm-join-meter", "on,off", nullptr,
+     "the pre-root join's warm-item meter was a step-0 study and is removed (its stop was a measured neutral)"},
+    {"--never-meter", "on,off", nullptr,
+     "the never-queued row's plan reason and lead were a step-0 study and are removed"},
+    {"--read-meter", "on,off", nullptr,
+     "the device inflight sample was a step-0 study and is removed"},
+    {"--coalesce-meter", "on,off", nullptr,
+     "the write-coalescing meter cost 0.15 ms and 10-20 MB a block on the commit thread for a question the "
+     "batch-commit work answered, and is removed"},
+    {"--db-trace-level", "full,light", nullptr, "a trace is full detail: the light level is removed"},
+    {"--db-trace-faults", "on,off", nullptr, "a trace carries the major-fault flags: the switch is removed"},
+    {"--serial-meter", "on,off", nullptr,
+     "the serial pass's lap meter is always on: 0.02 ms a block, and the analysis ranks the re-executions by it"},
+    {"--fa-episode-us", "#", nullptr, "the episode label's threshold is 1500 us (the record's value)"},
+    {"--sweep-meter", "on,off", nullptr,
+     "the plan sweep's split is always metered: 0.013 ms a block on the rig, and sweep-in-wait's map part reads it"},
+    {"--pool-warm-dump", "#", nullptr, "the pool's warm selection is dumped every 10 heads (the record's value)"},
+    {"--log-detail", "on,off", nullptr,
+     "the VALID line is always the full one: every analysis tool (judge2, blockdb, the dashboard) reads its members"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
     for (const auto& r : kRetiredFlags)
         if (a == r.name) return &r;
     return nullptr;
+}
+
+//! A measurement-only flag's row may name several former values, comma-separated: any of them starts the node.
+//! "*" accepts any value (a diagnostic that wrote a file), "#" any unsigned number (a spacing knob).
+bool retired_accepts(const RetiredFlag& r, const std::string& v) {
+    const std::string a = r.accepted;
+    if (a == "*") return true;
+    if (a == "#") {
+        return !v.empty() && v.size() <= 9 && v.find_first_not_of("0123456789") == std::string::npos;
+    }
+    size_t p = 0;
+    while (p <= a.size()) {
+        const size_t q = a.find(',', p);
+        if (v == a.substr(p, q == std::string::npos ? std::string::npos : q - p)) return true;
+        if (q == std::string::npos) break;
+        p = q + 1;
+    }
+    return r.also != nullptr && v == r.also;
+}
+//! The accepted values with ' or ' between them, for the exit-2 line.
+std::string retired_accepted_text(const RetiredFlag& r) {
+    const std::string a = r.accepted;
+    if (a == "*") return "any value the flag took";
+    if (a == "#") return "a number";
+    std::string out;
+    size_t p = 0;
+    while (p <= a.size()) {
+        const size_t q = a.find(',', p);
+        out += (out.empty() ? "" : "' or '") + a.substr(p, q == std::string::npos ? std::string::npos : q - p);
+        if (q == std::string::npos) break;
+        p = q + 1;
+    }
+    return out;
 }
 
 // bad_flag and uint_flag moved to cli/uint_flag.hpp, shared with z6m_import.
@@ -527,11 +581,6 @@ void usage() {
         "                         <dir>/z6t-<pid>.z6t (docs/host-exec/db-trace.md); needs\n"
         "                         per-block commit\n"
         "                         (default off)\n"
-        "  --db-trace-level <full|light>\n"
-        "                         full: every read with times; light: no times,\n"
-        "                         each (thread,key) once a block (default full)\n"
-        "  --db-trace-faults <on|off>\n"
-        "                         getrusage around each read (default off)\n"
         "  --flat-cache-persist <dir>\n"
         "                         write the flat state cache (--flat-cache-mb) to\n"
         "                         <dir> at a clean shutdown and read it back at\n"
@@ -574,7 +623,7 @@ void usage() {
         "                         mid-round, for the keys that commit did not write\n"
         "                         (it was dropped whole); needs --flat-cache-mb.\n"
         "                         on (the default); poolfill on the VALID line\n"
-        "                         (--log-detail) counts the fills either way\n"
+        "                         counts the fills either way\n"
         "  --cache-write-through <on|off>\n"
         "                         put the block's written rows and nodes into the\n"
         "                         caches at VALID, when the block is answered,\n"
@@ -680,11 +729,6 @@ void usage() {
         "                         off; needs the shared warming and --prefetch-threads > 1). random:\n"
         "                         per block (a hash of its number). VALID line: warm_yield 0/1,\n"
         "                         us.parts warm_yield_us/_jobs/_bypass\n"
-        "  --warm-join-meter <on|off>\n"
-        "                         on: each VALID block with pf_join >= 0.3 ms carries a wjm object --\n"
-        "                         the warm items in hand at the pre-root join (chain_warm tx: gas; drain\n"
-        "                         key: class), their us past the stop, and the fold/root cache hits on\n"
-        "                         the node-cache fills they made after it (default off; atomics only)\n"
         "  --warm-stream <on|off|random>\n"
         "                         a worker publishes its run's new keys' paths every 32 keys inside\n"
         "                         the run (<= 4096 a run) and when a race cancels it; with --warm-reads\n"
@@ -755,24 +799,13 @@ void usage() {
         "                         grows the plan by is checked like any other: a late or wrong\n"
         "                         prediction wastes work, never the block. random: each block draws\n"
         "                         on/off (a hash of its number); its VALID line has late_sweep 0/1\n"
-        "  --never-meter <on|off>\n"
-        "                         meter only (default off): each never-queued serial re-execution's\n"
-        "                         reexec_tx row adds w (the plan's reason it got no job), ld (the plan's\n"
-        "                         decision to the loop's arrival, us) and ru (the run's wall, us). Needs\n"
-        "                         --log-detail on\n"
-        "  --sweep-meter <on|off>\n"
-        "                         meter only (default off): the plan's sweep split into its read\n"
-        "                         checks, the version map's inserts, the queued transactions'\n"
-        "                         dependency scan and queueing it -- us.parts respec_sw_* inside\n"
-        "                         respec_map_us. Costs the sweep ~4 clock reads per transaction\n"
-        "                         (~0.03 ms a block); needs --log-detail on for the parts (default on)\n"
         "  --sweep-in-wait <on|off|random>\n"
         "                         the plan's set-up and, in the same barrier wait, the writes of every\n"
         "                         first capture that has published are prepared for the version map;\n"
         "                         the sweep at the release applies them in transaction order and\n"
         "                         predicts as it always does, so the plan is the flag-off one.\n"
         "                         Needs --respec. Default on; random: per block, VALID line\n"
-        "                         sweep_in_wait 0/1, us.parts respec_sw_wait_txs/sw_wait_us (--sweep-meter)\n"
+        "                         sweep_in_wait 0/1, us.parts respec_sw_wait_txs/sw_wait_us\n"
         "  --respec-job-gas <limit|used|random>\n"
         "                         what must be under 3 M gas for a transaction to be run again:\n"
         "                         the gas it declares (default limit) or the gas its first\n"
@@ -950,10 +983,6 @@ void usage() {
         "  --pool-warm-max-age <n>\n"
         "                         leave out of pre-execution a transaction older than n\n"
         "                         heads since the pool added it (default 16)\n"
-        "  --pool-warm-dump <n>   at a head whose pre-execution budget ran out, log what the\n"
-        "                         rounds selected (sender, nonce, tip, gas, age) and, at the\n"
-        "                         next head, which of it left the pool; once per n heads\n"
-        "                         (default 10)\n"
         "  --mem-pressure-adapt <on|off>\n"
         "                         with a numeric memory.max, watch the cgroup once per block\n"
         "                         (memory.events high/max rate, file-cache refaults against\n"
@@ -970,35 +999,6 @@ void usage() {
         "                         --front-overlap on (the default) a newPayload's\n"
         "                         senders come from the front pass, so on turns the\n"
         "                         default --front-overlap off\n"
-        "  --coalesce-meter <on|off>\n"
-        "                         meter, for every block that lands, how many of its\n"
-        "                         trie-node, account and slot row writes the 8 and the 32\n"
-        "                         blocks before it also made (what a node that commits\n"
-        "                         every K blocks would not write), and print it as\n"
-        "                         \"coalesce\" on the next VALID line. Runs on the commit\n"
-        "                         thread: about 1 ms and 10-20 MB, which the next block\n"
-        "                         waits for when blocks come back to back (default on)\n"
-        "  --serial-meter <on|off>\n"
-        "                         meter the serial pass of a block that has captures\n"
-        "                         (--reuse-speculation shadow or on): the time of its\n"
-        "                         transaction loop lap by lap (validate, the capture's\n"
-        "                         read-set check, rebase, apply, re-execution) and what\n"
-        "                         each lap read from the database, as \"ser_*\" in\n"
-        "                         \"us\".\"parts\" on the VALID line. A few clock reads per\n"
-        "                         transaction (default on)\n"
-        "  --read-meter <on|off>  sample the store device's inflight reads at one in\n"
-        "                         sixteen of the engine's database reads and print them\n"
-        "                         on the VALID line (crit_samples, crit_inflight), as\n"
-        "                         docs/host-exec/valid-line.md says; off (the default):\n"
-        "                         no pread, nothing extra even with --log-detail on\n"
-        "  --log-detail <on|off>  how much of the VALID line to print: on (the\n"
-        "                         default), the full line -- the per-mechanism meters\n"
-        "                         the analysis reads (us.parts with its ser_*, respec_*\n"
-        "                         and commit_*, coalesce, shared_load, db, and the\n"
-        "                         rest; docs/host-exec/valid-line.md lists them member\n"
-        "                         by member); off, the short line -- verdict, block,\n"
-        "                         arrival/exec, gas, witness bytes, txs, the cache\n"
-        "                         hit/miss and reuse totals, the us stretches, majflt\n"
         "  --log-level <info|debug>  what the log carries: info (the default), the\n"
         "                         operator's lines -- the banner, one line per block,\n"
         "                         the 5 s status, catch-up progress, errors; debug,\n"
@@ -1010,9 +1010,6 @@ void usage() {
         "                         (append; 256 MiB, then one rollover to <path>.1): the\n"
         "                         live analysis reads flat_cache and the warm cache there\n"
         "                         without putting them on the operator's stdout.\n"
-        "  --fa-episode-us <n>    the fa meter's dev.ep label: 1 when the store\n"
-        "                         device's mean read await over the block is at least\n"
-        "                         n microseconds (default 1500)\n"
         "  --p4-double-read <on|off>\n"
         "                         TEMP meter: time a second flat-cache lookup of each\n"
         "                         serial-pass hit (us.parts dbl_*; default off)\n"
@@ -1030,8 +1027,7 @@ void usage() {
         "                         answers a placeholder; a run that saw one is discarded\n"
         "                         and run again (default off; random per block, VALID line\n"
         "                         scout 0/1; auto: EWMA of the faulting cold reads' us per\n"
-        "                         fault, on >= 1000, off < 500, 32-block dwell; needs\n"
-        "                         --log-detail on;\n"
+        "                         fault, on >= 1000, off < 500, 32-block dwell;\n"
         "                         us.parts scout_*)\n"
         "  --scout-miss-budget <0|8|16|random>\n"
         "                         with --spec-scout: a scouting chain's first N flat misses\n"
@@ -1186,7 +1182,7 @@ void usage() {
         "\n"
         "Flags not listed with a default keep their old one: --engine-cpu\n"
         "(machine-specific), --cache-persist (a path), --shared-code-cache,\n"
-        "--coalesce-meter (owner decision pending), --prefetch-skip-warmed (pending\n"
+        "--prefetch-skip-warmed (pending\n"
         "measurement) and the store-layout flags\n"
         "(--retention, --extent-dir, --stub-storage-leaves, --no-hash-nodes,\n"
         "--verify-stub-reads).\n"
@@ -1242,8 +1238,6 @@ int main(int argc, char** argv) {
     bool respec_late_sweep = node_defaults::kRespecLateSweep;  // --respec-late-sweep: the plan's sweep kept going after the cap
     bool respec_late_sweep_given = false;
     bool respec_late_sweep_random = false;  // --respec-late-sweep random
-    bool never_meter = node_defaults::kNeverMeter;  // --never-meter: the never-queued re-execution's plan reason and lead
-    bool sweep_meter = node_defaults::kSweepMeter;  // --sweep-meter: the plan sweep's split (us.parts respec_sw_*), a meter
     bool sweep_in_wait = node_defaults::kSweepInWait, sweep_in_wait_random = false, sweep_in_wait_given = false;  // --sweep-in-wait
     bool read_memo = node_defaults::kReadMemo, read_memo_random = false;  // --read-memo: on by default; an explicit off turns it off
     bool map3_async = node_defaults::kMap3Async;  // --map3-async: the third round's map filled off the engine thread
@@ -1268,8 +1262,6 @@ int main(int argc, char** argv) {
 std::string cache_persist;       // --cache-persist <dir>; empty = off
     std::string flat_cache_persist;  // --flat-cache-persist <dir>; empty = off
     std::string db_trace_dir;              // --db-trace <dir>; empty = off
-    std::string db_trace_level = "full";   // --db-trace-level <full|light>
-    bool db_trace_faults = false;          // --db-trace-faults <on|off>
     unsigned parallel_folds = node_defaults::kParallelFolds;
     bool parallel_account_fold_given = false;
     bool acct_fold_deletes = node_defaults::kAcctFoldDeletes;  // --acct-fold-deletes
@@ -1286,7 +1278,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool fold_warm = node_defaults::kFoldWarm, fold_warm_random = false, fold_warm_given = false;    // --fold-warm
     bool warm_yield = false, warm_yield_random = false;                          // --warm-yield
     bool warm_stream = false, warm_stream_random = false;                         // --warm-stream
-    bool warm_join_meter = false;                                                // --warm-join-meter: the pre-root join's warm items
     bool warm_reads_late = false, warm_reads_random = false;                     // --warm-reads
     size_t flat_cache_mb = node_defaults::kFlatCacheMb;
     bool flat_cache_mb_given = false;
@@ -1316,7 +1307,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool reuse_per_field = node_defaults::kReusePerField;        // --reuse-per-field: compare a field only where the transaction observed it
     int engine_cpu = -1;
     unsigned pool_prewarm_threads = node_defaults::kPoolPrewarmThreads;
-    uint32_t pool_prewarm_budget = 1024, pool_warm_dump = node_defaults::kPoolWarmDump, pool_warm_sender_cap = 0,
+    uint32_t pool_prewarm_budget = 1024, pool_warm_sender_cap = 0,
         pool_warm_max_age = node_defaults::kPoolWarmMaxAge;
     bool pool_warm_rank_first = false;
     double pool_warm_gas_mult = 0;
@@ -1334,15 +1325,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     // one replied VALID. 0 = no periodic sync (today's behaviour without the flag).
     uint32_t mdbx_sync_every = node_defaults::kMdbxSyncEvery;
     bool sync_commit = false;
-    bool coalesce_meter = node_defaults::kCoalesceMeter;
     bool sender_batch_hash = false;  // --sender-batch-hash: unmeasured at block level, off by default
     bool no_reaper = false;
-    bool serial_meter = true;
-    bool log_detail = true;
-    bool read_meter = false;  // --read-meter: the device inflight samples (off: no pread)
     int log_level = -1;  // --log-level: -1 = unset (Z6M_LOG_LEVEL, else info)
     std::string debug_log;  // --debug-log: where the lines info drops go; empty = drop them
-    uint32_t fa_episode_us = 1500;
     bool p4_double_read = false;
     bool p4_certain = node_defaults::kP4Certain, p4_certain_random = false, p4_certain_given = false;
     auto spec_scout = BlockPipeline::Config::Scout::kOff;
@@ -1526,11 +1512,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             warm_stream = *k == Knob::On;
             warm_stream_random = *k == Knob::Random;
         }
-        else if (a == "--warm-join-meter") {
-            const auto k = parse_knob(next("--warm-join-meter"), /*allow_random=*/false);
-            if (!k) { std::fprintf(stderr, "--warm-join-meter: on or off\n"); return 2; }
-            warm_join_meter = *k == Knob::On;
-        }
         else if (a == "--warm-reads") {
             const std::string v = next("--warm-reads");
             if (v == "now") { warm_reads_late = false; warm_reads_random = false; }
@@ -1549,22 +1530,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--cache-persist") cache_persist = next("--cache-persist");
         else if (a == "--flat-cache-persist") flat_cache_persist = next("--flat-cache-persist");
         else if (a == "--db-trace") db_trace_dir = next("--db-trace");
-        else if (a == "--db-trace-level") {
-            db_trace_level = next("--db-trace-level");
-            if (db_trace_level != "full" && db_trace_level != "light") {
-                std::fprintf(stderr, "--db-trace-level: full or light\n");
-                return 2;
-            }
-        }
-        else if (a == "--db-trace-faults") {
-            const std::string v = next("--db-trace-faults");
-            if (v == "on") db_trace_faults = true;
-            else if (v == "off") db_trace_faults = false;
-            else {
-                std::fprintf(stderr, "--db-trace-faults: on or off\n");
-                return 2;
-            }
-        }
         else if (a == "--flat-cache-mb") {
             // In MiB, and shifted into bytes below: past this the shift wraps.
             if (!num("--flat-cache-mb", flat_cache_mb, 0, std::numeric_limits<size_t>::max() >> 20)) return 2;
@@ -1611,35 +1576,11 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--cache-owner-cap") {
             if (!num("--cache-owner-cap", cache_owner_cap_pct, 0, 80)) return 2;
         }
-        else if (a == "--coalesce-meter") {
-            const std::string v = next("--coalesce-meter");
-            if (v == "on") coalesce_meter = true;
-            else if (v == "off") coalesce_meter = false;
-            else { std::fprintf(stderr, "--coalesce-meter: on or off\n"); return 2; }
-        }
         else if (a == "--sender-batch-hash") {
             const std::string v = next("--sender-batch-hash");
             if (v == "on") sender_batch_hash = true;
             else if (v == "off") sender_batch_hash = false;
             else { std::fprintf(stderr, "--sender-batch-hash: on or off\n"); return 2; }
-        }
-        else if (a == "--serial-meter") {
-            const std::string v = next("--serial-meter");
-            if (v == "on") serial_meter = true;
-            else if (v == "off") serial_meter = false;
-            else { std::fprintf(stderr, "--serial-meter: on or off\n"); return 2; }
-        }
-        else if (a == "--read-meter") {
-            const std::string v = next("--read-meter");
-            if (v == "on") read_meter = true;
-            else if (v == "off") read_meter = false;
-            else { std::fprintf(stderr, "--read-meter: on or off\n"); return 2; }
-        }
-        else if (a == "--log-detail") {
-            const std::string v = next("--log-detail");
-            if (v == "on") log_detail = true;
-            else if (v == "off") log_detail = false;
-            else { std::fprintf(stderr, "--log-detail: on or off\n"); return 2; }
         }
         else if (a == "--log-level") {
             const std::string v = next("--log-level");
@@ -1648,7 +1589,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             else { std::fprintf(stderr, "--log-level: info or debug\n"); return 2; }
         }
         else if (a == "--debug-log") { debug_log = next("--debug-log"); }
-        else if (a == "--fa-episode-us") { if (!num("--fa-episode-us", fa_episode_us, 0, 1000000)) return 2; }
         else if (a == "--p4-double-read") {
             const std::string v = next("--p4-double-read");
             if (v == "on") p4_double_read = true;
@@ -1812,11 +1752,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--fill-warm-max-gib") {
             if (!dbl_flag("--fill-warm-max-gib", next("--fill-warm-max-gib"), 0.0, 1024.0, fill_warm_max_gib)) return 2;
         }
-        else if (a == "--ser-trace") {  // diagnostics only (ser_trace.hpp): file I/O on the serial thread, never in test1 configs; not in --help
-            const std::string v = next("--ser-trace");
-            ::silkworm::ser_trace_file() = std::fopen(v.c_str(), "w");
-            if (::silkworm::ser_trace_file() == nullptr) { std::fprintf(stderr, "--ser-trace: cannot open %s\n", v.c_str()); return 2; }
-        }
         else if (a == "--sync-commit") sync_commit = true;
         else if (a == "--no-reaper") no_reaper = true;
         else if (a == "--no-txpool") txpool_on = false;
@@ -1863,18 +1798,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             respec_late_sweep = *k == Knob::On;
             respec_late_sweep_random = *k == Knob::Random;
             respec_late_sweep_given = true;
-        }
-        else if (a == "--never-meter") {
-            const std::string v = next("--never-meter");
-            if (v == "on") never_meter = true;
-            else if (v == "off") never_meter = false;
-            else { std::fprintf(stderr, "--never-meter: on or off\n"); return 2; }
-        }
-        else if (a == "--sweep-meter") {
-            const std::string v = next("--sweep-meter");
-            if (v == "on") sweep_meter = true;
-            else if (v == "off") sweep_meter = false;
-            else { std::fprintf(stderr, "--sweep-meter: on or off\n"); return 2; }
         }
         else if (a == "--sweep-in-wait") {
             const std::string v = next("--sweep-in-wait");
@@ -2014,7 +1937,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (!dbl_flag("--pool-warm-gas-mult", next("--pool-warm-gas-mult"), 0.0, 100.0, pool_warm_gas_mult)) return 2;
         }
         else if (a == "--pool-warm-max-age") { if (!num("--pool-warm-max-age", pool_warm_max_age, 0, kAnyValue)) return 2; }
-        else if (a == "--pool-warm-dump") { if (!num("--pool-warm-dump", pool_warm_dump, 0, kAnyValue)) return 2; }
         else if (a == "--pool-prewarm-budget") { if (!num("--pool-prewarm-budget", pool_prewarm_budget, 1, kAnyValue)) return 2; }
         else if (a == "--mem-pressure-adapt") {
             const std::string v = next("--mem-pressure-adapt");
@@ -2053,10 +1975,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (const RetiredFlag* r = retired_flag(a)) {
             if (r->accepted != nullptr) {
                 const std::string v = next(r->name);
-                if (v != r->accepted && (r->also == nullptr || v != r->also)) {
+                if (!retired_accepts(*r, v)) {
                     const std::string in = r->removed_in == nullptr ? std::string{} : std::string{" in "} + r->removed_in;
                     std::fprintf(stderr, "%s was removed%s (%s); only '%s'%s is still accepted, got '%s'\n", r->name,
-                                 in.c_str(), r->why, r->accepted,
+                                 in.c_str(), r->why, retired_accepted_text(*r).c_str(),
                                  r->also == nullptr ? "" : (std::string{"' or '"} + r->also).c_str(), v.c_str());
                     return 2;
                 }
@@ -2238,9 +2160,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if ((warm_stream || warm_stream_random) && prewarm_threads <= 1) {
         warn("--warm-stream has no effect without a speculative pass (--prewarm-threads above 1)");
     }
-    if (warm_join_meter && !log_detail) {
-        warn("--warm-join-meter prints its wjm object on the detail line only (--log-detail off: nothing to read)");
-    }
     if ((warm_reads_late || warm_reads_random) && prewarm_threads <= 1) {
         warn("--warm-reads has no effect without a speculative pass (--prewarm-threads above 1)");
     }
@@ -2314,16 +2233,12 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         std::fprintf(stderr, "--respec-job-gas used or random needs the re-speculation: it is refused with --respec off\n");
         return 2;
     }
-    if (never_meter && !log_detail) {
-        std::fprintf(stderr, "--never-meter needs --log-detail on: its rows are the detail line's reexec_tx\n");
-        return 2;
-    }
     if (!respec &&
         (respec_threads_given || respec_wait_us != node_defaults::kRespecWaitUs || respec_rounds_given ||
          respec_late_sweep_given || map3_async_given ||
-         fed_defer_given || respec_job_gas_given || never_meter || sweep_meter || sweep_in_wait_given)) {
+         fed_defer_given || respec_job_gas_given || sweep_in_wait_given)) {
         warn("--respec-threads, --respec-wait-us, --respec-rounds, "
-             "--respec-late-sweep, --map3-async, --fed-defer, --respec-job-gas, --never-meter, --sweep-meter "
+             "--respec-late-sweep, --map3-async, --fed-defer, --respec-job-gas "
              "and --sweep-in-wait "
              "have no effect without --respec on");
     } else if (respec_rounds_given && respec_rounds >= 3 && !respec_active) {
@@ -2415,13 +2330,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     if (fold_warm_given && (fold_warm || fold_warm_random) && prefetch_threads <= 1) {
         warn("--fold-warm has no effect with the prefetch off (--prefetch-threads <= 1)");
-    }
-    if (spec_scout == BlockPipeline::Config::Scout::kAuto && !log_detail) {
-        std::fprintf(stderr, "--spec-scout auto needs --log-detail on (it reads the cold-read histogram)\n");
-        return 2;
-    }
-    if (read_meter && !log_detail) {
-        warn("--read-meter has nothing to print without --log-detail: the sampling is off");
     }
     if (spec_scout == BlockPipeline::Config::Scout::kOff && (scout_miss_budget != 0 || scout_miss_budget_random)) {
         warn("--scout-miss-budget has no effect without --spec-scout");
@@ -2551,8 +2459,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.respec_wait_limit_us = respec_wait_us;
     pc.respec_wait_budget_us = 6 * respec_wait_us;
     pc.respec_late_sweep = respec_late_sweep;
-    pc.never_meter = never_meter;
-    pc.sweep_meter = sweep_meter;
     pc.respec_late_sweep_random = respec_late_sweep_random;
     pc.sweep_in_wait = sweep_in_wait;
     pc.sweep_in_wait_random = sweep_in_wait_random;
@@ -2612,20 +2518,14 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.engine_cpu = engine_cpu;
     pc.pool_prewarm_threads = pool_prewarm_threads;
     pc.pool_prewarm_budget = pool_prewarm_budget;
-    pc.pool_warm_dump = pool_warm_dump;
     pc.pool_warm_rank_first = pool_warm_rank_first;
     pc.pool_warm_sender_cap = pool_warm_sender_cap;
     pc.pool_warm_gas_mult = pool_warm_gas_mult;
     pc.pool_warm_max_age = pool_warm_max_age;
     pc.mem_pressure_adapt = mem_pressure_adapt;
     pc.async_commit = !sync_commit;
-    pc.coalesce_meter = coalesce_meter;
     pc.sender_batch_hash = sender_batch_hash;
     pc.reap_teardown = !no_reaper;
-    pc.serial_meter = serial_meter;
-    pc.read_meter = read_meter;
-    pc.log_detail = log_detail;
-    pc.fa_episode_us = fa_episode_us;
     pc.p4_double_read = p4_double_read;
     pc.p4_certain = p4_certain;
     pc.p4_certain_random = p4_certain_random;
@@ -2682,7 +2582,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.fold_warm_random = fold_warm_random;
     pc.warm_yield = warm_yield;
     pc.warm_yield_random = warm_yield_random;
-    pc.warm_join_meter = warm_join_meter;
     pc.warm_stream = warm_stream;
     pc.warm_stream_random = warm_stream_random;
     pc.catchup_commit_batch = catchup_commit_batch;
@@ -2712,10 +2611,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("precompile_cache_min_gas", pc.precompile_cache_min_gas);
         pr("nocap_ahead_adapt", pc.nocap_ahead_adapt + 2 * pc.nocap_ahead_adapt_random);
         pr("nocap_ahead_wide_at", pc.nocap_ahead_wide_at);
-        pr("coalesce_meter", pc.coalesce_meter);
-        pr("never_meter", pc.never_meter);
-        pr("serial_meter", pc.serial_meter);
-        pr("read_meter", pc.read_meter);
         pr("p4_double_read", pc.p4_double_read);
         pr("code_readahead", pc.code_readahead + 2 * pc.code_readahead_random);
         pr("early_storage_fold", pc.early_storage_fold);
@@ -2739,7 +2634,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("payload_scan", payload_scan + 2 * payload_scan_random);
         pr("pool_fill_keep", pc.pool_fill_keep);
         pr("pool_prewarm_threads", pc.pool_prewarm_threads);
-        pr("pool_warm_dump", pc.pool_warm_dump);
         pr("pool_warm_max_age", pc.pool_warm_max_age);
         pr("prefetch_skip_warmed", pc.prefetch_skip_warmed);
         pr("prefetch_threads", pc.prefetch_threads);
@@ -2751,7 +2645,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("respec_job_gas_used", pc.respec_job_gas_used + 2 * pc.respec_job_gas_random);
         pr("respec_late_sweep", pc.respec_late_sweep + 2 * pc.respec_late_sweep_random);
         pr("sweep_in_wait", pc.sweep_in_wait + 2 * pc.sweep_in_wait_random);
-        pr("sweep_meter", pc.sweep_meter);
         pr("respec_rounds", pc.respec_rounds);
         pr("respec_threads", pc.respec_threads);
         pr("respec_wait_limit_us", pc.respec_wait_limit_us);
@@ -2781,7 +2674,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         prg("fill_warm_psi", pc.fill_warm_psi);
         pr("cache_policy", static_cast<unsigned>(pc.cache_policy));
         pr("warm_yield", pc.warm_yield + 2 * pc.warm_yield_random);
-        pr("warm_join_meter", pc.warm_join_meter);
         pr("witness_defer", pc.witness_defer);
         pr("write_hash_nodes", dbo.write_hash_nodes);
         pr("verify_stub_reads", dbo.verify_stub_reads);
@@ -2904,12 +2796,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             }
         }
         std::string info = "{\"argv\":\"" + dbtrace::json_escape(argv_j) + "\",\"store\":\"" +
-                           dbtrace::json_escape(db_path) + "\",\"level\":\"" + db_trace_level + "\",\"faults\":" +
-                           (db_trace_faults ? "1" : "0");
+                           dbtrace::json_escape(db_path) + "\",\"level\":\"full\",\"faults\":1";
         info += "," + dbtrace::host_context_json({db_path, dbo.extent_dir.string()}, db_page_bytes);
         info += ",\"not_traced\":[\"NodeCursor scans\",\"for_each_* scans\",\"hash-keyed nodes\",\"raw mdbx outside host_db.cpp\"]}";
-        if (!dbtrace::start(db_trace_dir, info, db_trace_level == "full", db_trace_faults, chain_id, db_schema,
-                            db_extent_k)) {
+        if (!dbtrace::start(db_trace_dir, info, chain_id, db_schema, db_extent_k)) {
             std::fprintf(stderr, "--db-trace: cannot start the trace in %s\n", db_trace_dir.c_str());
             return 2;
         }

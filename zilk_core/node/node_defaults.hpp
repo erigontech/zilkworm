@@ -39,9 +39,6 @@ inline constexpr bool kPrecompileCache = true;
 inline constexpr bool kSweepInWait = true;
 inline constexpr bool kPassAhead = true;
 inline constexpr uint32_t kPoolWarmMaxAge = 16;
-inline constexpr bool kCoalesceMeter = true;
-inline constexpr bool kSweepMeter = true;
-inline constexpr uint32_t kPoolWarmDump = 10;
 // Node options outside Config (the store and the caches).
 inline constexpr bool kMdbxLifo = true;
 inline constexpr uint32_t kMdbxSyncEvery = 8;
@@ -62,7 +59,6 @@ inline constexpr bool kRebaseAcct = true;
 inline constexpr bool kP4Certain = true;
 inline constexpr bool kCodeReadahead = true;
 inline constexpr bool kChainWarm = true;
-inline constexpr bool kNeverMeter = false;   // --never-meter: meter only, default off
 inline constexpr bool kPrefetchSkipWarmed = true;
 inline constexpr bool kPoolFillKeep = true;
 inline constexpr bool kCacheTargetedUnwind = true;
@@ -105,7 +101,6 @@ inline void apply(BlockPipeline::Config& pc) noexcept {
     pc.p4_certain = kP4Certain;
     pc.code_readahead = kCodeReadahead;
     pc.chain_warm = kChainWarm;
-    pc.never_meter = kNeverMeter;
     pc.prefetch_skip_warmed = kPrefetchSkipWarmed;
     pc.pool_fill_keep = kPoolFillKeep;
     pc.cache_targeted_unwind = kCacheTargetedUnwind;
@@ -116,9 +111,6 @@ inline void apply(BlockPipeline::Config& pc) noexcept {
     pc.sweep_in_wait = kSweepInWait;
     pc.pass_ahead = kPassAhead;
     pc.pool_warm_max_age = kPoolWarmMaxAge;
-    pc.pool_warm_dump = kPoolWarmDump;
-    pc.coalesce_meter = kCoalesceMeter;
-    pc.sweep_meter = kSweepMeter;
 }
 
 //! z6m_node's quiet demotions of a default that cannot run, for a Config filled by apply() and then edited (the runner's flags).

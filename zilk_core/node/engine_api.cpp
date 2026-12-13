@@ -478,8 +478,7 @@ std::string race_tx_json(const BlockPipeline::Outcome& out) {
     j += ']';
     // --log-detail: one object per serial re-execution, in tx order: i the tx index, c its class
     // (ReuseTable::Stats::Rx: 0 missed / 1 failed2 / 2 notqueued / 3 stolen), gu the gas it used, a
-    // the loop's arrival, us after the barrier release. --never-meter's never rows add w (why no job:
-    // ReuseTable::NeverWhy), ld (the plan's decision -> arrival, us) and ru (the run's wall, us).
+    // the loop's arrival, us after the barrier release.
     j += ",\"reexec_tx\":[";
     for (size_t k = 0; k < out.reexec_tx.size(); ++k) {
         if (k != 0) j += ',';
@@ -487,10 +486,6 @@ std::string race_tx_json(const BlockPipeline::Outcome& out) {
         j += "{\"i\":" + std::to_string(t.i) + ",\"c\":" + std::to_string(t.cls) + ",\"gu\":" + std::to_string(t.gas) +
              ",\"a\":" + std::to_string(t.arr_us) + (t.nq != 0 ? ",\"q\":" + std::to_string(t.nq) : std::string{}) +
              (t.pa != 0 ? ",\"pa\":" + std::to_string(t.pa) : std::string{}) +
-             (out.never_meter && t.nq == 1
-                  ? ",\"w\":" + std::to_string(t.why) + ",\"ld\":" + std::to_string(t.lead_us) +
-                        ",\"ru\":" + std::to_string(t.run_us)
-                  : std::string{}) +
              "}";
     }
     j += ']';
@@ -638,7 +633,7 @@ std::string fa_json(const BlockPipeline::Outcome& out) {
     // hold time. The cgroup members (rios/rmib, kib_per_fault, steal/scan, psi_some_us) print only
     // when a cgroup file opened; dev (the store device's stat deltas) only when its stat file
     // opened: r/r_us reads and mean read await us, w_mib sectors written, flush mean ms per
-    // flush, ep 1 when r_us is at or over --fa-episode-us. Glossary: docs/host-exec/valid-line.md.
+    // flush, ep 1 when r_us is at or over 1500 us. Glossary: docs/host-exec/valid-line.md.
     const auto& f = out.fa;
     if (!f.valid) return {};
     const uint64_t off_us = uint64_t{out.attrib.spec_off_us} + out.attrib.respec_off_us + out.attrib.race_off_us +
@@ -1133,8 +1128,7 @@ void EngineApi::print_valid_line(const NoteJob& job) {
         job.t_arrive - job.t_recv).count();
     // The CL-side legs (cl_stamps.hpp). "total" ends where this line ends: the reply
     // write is not yet done, so its leg is the previous request's "reply".
-    // t_pipe_in is the pipeline's entry only under --log-detail; without it the
-    // engine kept no stamp, so the leg is 0, not the decode.
+    // t_pipe_in is the pipeline's entry; a job without it kept no stamp, so the leg is 0, not the decode.
     const auto dispatch_us = job.detail
                                   ? std::chrono::duration_cast<std::chrono::microseconds>(
                                         job.t_pipe_in - job.t_arrive).count()
@@ -1153,17 +1147,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
     const BlockPipeline::SharedNodesIo& sload = job.sload;
     const size_t pool_hits = job.pool_hits, pool_warmed = job.pool_warmed, tx_count = job.tx_count;
     const bool detail = job.detail, scanned = job.scanned;
-    // --read-meter (--log-detail): the store device's inflight reads at the engine's sampled lookups (1 in 16), by bucket.
-    const auto crit_json = [&out, detail] {
-        if (!detail || !out.us.crit_meter) return std::string{};
-        std::string h;
-        for (unsigned k = 0; k < ReadMeter::kBuckets; ++k) {
-            if (k != 0) h += ',';
-            h += std::to_string(out.us.crit_inflight[k]);
-        }
-        return ",\"crit_samples\":" + std::to_string(out.us.crit_samples) +
-               ",\"crit_inflight\":\"" + h + "\"";
-    }();
     sys_println("{\"newPayload\":\"VALID\",\"block\":" +
                                 std::to_string(job.head_number) +
                                 ",\"arrival_lag_ms\":" + std::to_string(lag) +
@@ -1310,9 +1293,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                            ",\"slots\":" + std::to_string(job.out.db_slots) +
                                            ",\"codes\":" + std::to_string(job.out.db_codes) + "}"
                                      : std::string{}) +
-                                // coalesce: the write-coalescing meter's latest reading (glossary: docs/host-exec/valid-line.md).
-                                (detail && job.out.coalesce.valid ? ",\"coalesce\":" + job.out.coalesce.json()
-                                                              : std::string{}) +
                                 // --log-detail's attribution, before "us" so that "us" and "majflt"
                                 // stay the line's last two members: "tclass" the thread classes' own
                                 // faults and off-CPU time, "race_tx_*" what each awaited capture's
@@ -1377,32 +1357,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 ",\"reply\":" + std::to_string(job.cl_reply_us) +
                                 ",\"reply_block\":" + std::to_string(job.cl_reply_block) +
                                 ",\"total\":" + std::to_string(cl_total_us) + "}" +
-                                // --warm-join-meter (detail line, flag on only): the warm items in hand at the pre-root
-                                // join, their us past the stop, and the fold/root cache hits on their post-stop fills. Keys
-                                // k/g/u/c/s + n = the four longest: kind (1 chain_warm, 2 written drain key, 3 read-only),
-                                // gas, us past the stop, hits, used 0/1. "tail_us": the join wall after the last used
-                                // item's end, the part a detach would save. Before "us", which ends the line.
-                                [&](const BlockPipeline::Outcome::Micros& u) {
-                                    if (!detail || !pipe_.config().warm_join_meter || u.pf_join < 300) {
-                                        return std::string{};  // the flag off or under the 0.3 ms gate: no member
-                                    }
-                                    std::string s = ",\"wjm\":{\"n\":" + std::to_string(u.wjm_n) +
-                                                    ",\"us\":" + std::to_string(u.wjm_us) +
-                                                    ",\"free_us\":" + std::to_string(u.wjm_free_us) +
-                                                    ",\"free_n\":" + std::to_string(u.wjm_free_n) +
-                                                    ",\"wall_us\":" + std::to_string(u.wjm_wall_us) +
-                                                    ",\"wall_free_us\":" + std::to_string(u.wjm_wall_free_us) +
-                                                    ",\"tail_us\":" + std::to_string(u.wjm_tail_us);
-                                    for (size_t k = 0; k < u.wjm_k.size(); ++k) {
-                                        const auto p = std::to_string(k);
-                                        s += ",\"k" + p + "\":" + std::to_string(u.wjm_k[k]) +
-                                             ",\"g" + p + "\":" + std::to_string(u.wjm_g[k]) +
-                                             ",\"u" + p + "\":" + std::to_string(u.wjm_u[k]) +
-                                             ",\"c" + p + "\":" + std::to_string(u.wjm_c[k]) +
-                                             ",\"s" + p + "\":" + std::to_string(u.wjm_s[k]);
-                                    }
-                                    return s + "}";
-                                }(job.out.us) +
                                 ",\"us\":{\"sync\":" + std::to_string(job.out.us.sync) +
                                 ",\"setup\":" + std::to_string(job.out.us.setup) +
                                 ",\"ancestors\":" + std::to_string(job.out.us.ancestors) +
@@ -1622,8 +1576,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 ",\"rwo_body_us\":" + std::to_string(job.out.us.rwo_body_us) +
                                 ",\"rwo_ws_put\":" + std::to_string(job.out.us.rwo_ws_put) +
                                 ",\"rwo_ws_unlink\":" + std::to_string(job.out.us.rwo_ws_unlink) +
-                                // The device inflight meter's samples (--detail).
-                                crit_json +
                                 // --warm-reads late: the previous block's read-only paths warmed before that check.
                                 ",\"warm_late_keys\":" + std::to_string(job.out.us.warm_late_keys) +
                                 ",\"warm_late_us\":" + std::to_string(job.out.us.warm_late_us) +
@@ -1991,9 +1943,9 @@ BlockPipeline::Outcome EngineApi::execute_side_nolock(Block&& blk) {
         // run on another head than this block's parent: not for this block.
         std::vector<evmc::bytes32> warmed;
         pool_->stamp_block(blk, pipe_.head().number, &warmed, &included,
-                           pipe_.config().log_detail ? &stamped : nullptr);
+                           &stamped);
     }
-    auto out = pipe_.execute(std::move(blk), nullptr, false, pipe_.config().log_detail ? &stamped : nullptr);
+    auto out = pipe_.execute(std::move(blk), nullptr, false, &stamped);
     note_reads(out);
     if (out.status == BlockPipeline::Outcome::Status::kValid && pool_ != nullptr) pool_->forget_included(included);
     pipe_.note_pool_settled(pipe_.head().number);
@@ -2918,7 +2870,7 @@ std::string EngineApi::handle(std::string_view body) {
             std::vector<uint8_t> pool_warm_marks;  // --log-detail (§1.7.5): of them, the ones the pool pre-executed
             if (pool_ != nullptr) {
                 std::vector<evmc::bytes32> warmed;
-                const bool detail = pipe_.config().log_detail;
+                constexpr bool detail = true;
                 if (front.active()) {
                     // The pass hashed every transaction; the stamp is a lookup
                     // by hash. It does not set senders: the pass recovered
@@ -2936,18 +2888,18 @@ std::string EngineApi::handle(std::string_view body) {
                 pool_warmed = warmed.size();
                 pipe_.skip_prewarm(std::move(warmed), blk->header.number);
             }
-            const auto t_pipe_in = pipe_.config().log_detail ? std::chrono::steady_clock::now() : t_note;
+            const auto t_pipe_in = std::chrono::steady_clock::now();
             const auto t_exec_ret = std::chrono::steady_clock::now();
             auto out = pipe_.execute(std::move(*blk), front.active() ? &front : nullptr, false,
-                                     pipe_.config().log_detail ? &pool_stamped : nullptr,
-                                     pool_ != nullptr && pipe_.config().log_detail ? &pool_warm_marks : nullptr);
+                                     &pool_stamped,
+                                     pool_ != nullptr ? &pool_warm_marks : nullptr);
             // --note-after-reply: the post-execute bookkeeping (the probe, the notes, the pool's
             // marks, the VALID line) runs on the note worker once the reply is out; the draw is
             // per block (arm_draw.hpp), the line says which (note_after). Off: here, as always.
             const bool note_arm = pipe_.config().note_after_reply_random
                                       ? note_after_reply_arm(note_block_number)
                                       : pipe_.config().note_after_reply;
-            if (pipe_.config().log_detail) {
+            {
                 if (!note_arm) {
                     const auto t_probe = std::chrono::steady_clock::now();
                     out.refault = pipe_.take_refault(&out.mem);
@@ -2988,7 +2940,7 @@ std::string EngineApi::handle(std::string_view body) {
                 job.tx_count = tx_count;
                 job.pool_included = std::move(pool_included);
                 job.sload = pipe_.shared_nodes_load();
-                job.detail = pipe_.config().log_detail;
+                job.detail = true;
                 job.scanned = scanned;
                 job.scan_random = payload_scan_random_;
                 job.observer = outcome_observer_;

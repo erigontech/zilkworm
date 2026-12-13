@@ -36,15 +36,12 @@ Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, uint64_t number)
     const auto t_begin_write = clock::now();
     if (auto r = db_.commit_block(*w, ws); !r) return r;
     const auto t_block = clock::now();
-    // What the block dirtied, for the write-coalescing meter and the line's commit_bytes. mdbx counts the pages as
-    // they are touched, so this is two loads, not a walk; taken before the commit, which is what hands the pages to
-    // the disk. The line's figure wants it always; the meter only reads it when it is on.
-    uint64_t dirty_bytes = 0, retired_bytes = 0;
+    // What the block dirtied, for the line's commit_bytes: two loads, not a walk.
+    uint64_t dirty_bytes = 0;
     {
         MDBX_txn_info info{};
         if (mdbx_txn_info(w->raw(), &info, /*scan_rlt=*/false) == MDBX_SUCCESS) {
             dirty_bytes = info.txn_space_dirty;
-            retired_bytes = info.txn_space_retired;
         }
     }
     if (auto r = w->commit(); !r) return std::unexpected(r.error());
@@ -84,9 +81,6 @@ Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, uint64_t number)
     last_commit_phases_.after.store(phase_us(t_flat, t_after), std::memory_order_relaxed);
     last_commit_phases_.majflt.store(faults_between(mf0, major_faults(false)), std::memory_order_relaxed);
     last_commit_phases_.bytes.store(dirty_bytes, std::memory_order_relaxed);
-    // After the commit's own figure is taken: the meter's time is not the commit's. Only blocks that landed are
-    // metered.
-    if (cfg_.coalesce_meter) coalesce_.observe(ws, dirty_bytes, retired_bytes);
     dbtrace::flush_block();  // off: one branch; on: the drain and the frame write
     return {};
 }

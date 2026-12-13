@@ -90,7 +90,7 @@ TEST_CASE("db_trace: every .z6t record type round-trips through the writer", "[d
     // Order-independent: compare against the role this test started with.
     const uint8_t role_at_start = role();
 
-    REQUIRE(start(s.dir.string(), "{\"test\":\"db_trace\"}", /*full=*/true, /*faults=*/true, 1337, 3, 4));
+    REQUIRE(start(s.dir.string(), "{\"test\":\"db_trace\"}", 1337, 3, 4));
     const StopGuard stop_guard{};
 
     // gas is gas USED; txs is noted after the frame opens.
@@ -338,47 +338,12 @@ TEST_CASE("db_trace: every .z6t record type round-trips through the writer", "[d
     CHECK(r.frame_count() == 1);
 }
 
-TEST_CASE("db_trace: level light keeps one event per (thread, key) and drops the times", "[dbtrace]") {
-    Scratch s;
-    const evmc::address a1 = addr_of(0xAA);
-    REQUIRE(start(s.dir.string(), "{\"level\":\"light\"}", /*full=*/false, /*faults=*/false, 1, 3, 0));
-    const StopGuard stop_guard{};
-    begin_block(9, hash_of(0x11), 84'000);  // gas used; what follows checks the events
-    // Five reads of the same key: level light keeps one per (thread, key).
-    for (int i = 0; i < 5; ++i)
-        record(kClsAccount, a1.bytes, 20, nullptr, 0, kFlagFound, static_cast<uint64_t>(100 + i), 20);
-    const evmc::bytes32 owner = hash_of(0x22);
-    const uint8_t p[1]{0};
-    const std::vector<uint8_t> branch = row_of({0xC1, 0x80});
-    record_node(kClsNodeTable, owner, p, 1, kFlagFound, branch.data(), branch.size(), 5);
-    record_node(kClsNodeTable, owner, p, 1, kFlagFound, branch.data(), branch.size(), 6);
-    record_writeset(BlockWriteSet{});
-    flush_block();
-    stop();
-
-    Reader r;
-    std::string why;
-    REQUIRE(r.open(s.trace(), why));
-    CHECK(r.header().level == 0);  // light
-    ReadBlock b;
-    REQUIRE(r.next(b, why));
-    REQUIRE(b.streams.size() == 1);
-    REQUIRE(b.streams[0].events.size() == 2);  // one address, one node
-    for (const auto& e : b.streams[0].events) {
-        CHECK(e.t_us == 0);   // level light: no times
-        CHECK(e.dt_ns == 0);
-    }
-    CHECK(b.streams[0].majflt_delta == 0);  // needs --db-trace-faults
-    CHECK(b.ws.accounts.empty());
-    CHECK(b.ws.undo_bytes == 0);
-}
-
 //! The close line's counters equal the file: a tail recorded after the last frame belongs to no block and is named dropped.
 TEST_CASE("db_trace: the events it counts are the events the frames hold", "[dbtrace]") {
     Scratch s;
     const evmc::address a1 = addr_of(0x11), a2 = addr_of(0x22);
     const evmc::bytes32 slot = hash_of(0x33);
-    REQUIRE(start(s.dir.string(), "{\"test\":\"framed events\"}", /*full=*/true, /*faults=*/false, 1, 3, 0));
+    REQUIRE(start(s.dir.string(), "{\"test\":\"framed events\"}", 1, 3, 0));
     const StopGuard stop_guard{};
 
     begin_block(7, hash_of(0x77), 21'000);
@@ -410,7 +375,7 @@ TEST_CASE("db_trace: the events it counts are the events the frames hold", "[dbt
 
     // A re-armed capture does not inherit the previous tail.
     Scratch s2;
-    REQUIRE(start(s2.dir.string(), "{\"test\":\"re-armed capture\"}", /*full=*/true, /*faults=*/false, 1, 3, 0));
+    REQUIRE(start(s2.dir.string(), "{\"test\":\"re-armed capture\"}", 1, 3, 0));
     const StopGuard stop_guard2{};
     begin_block(8, hash_of(0x88), 21'000);
     record(kClsAccount, a1.bytes, 20, nullptr, 0, kFlagFound, 100, 44);
@@ -452,7 +417,7 @@ TEST_CASE("db_trace: a traced block's frame carries the VALID line's gas and txs
     node.settle();
 
     Scratch s;
-    REQUIRE(start(s.dir.string(), "{\"test\":\"frame fields\"}", /*full=*/true, /*faults=*/false, 1337, 3, 0));
+    REQUIRE(start(s.dir.string(), "{\"test\":\"frame fields\"}", 1337, 3, 0));
     const StopGuard stop_guard{};
     const uint8_t role_before = role();
     CHECK(node.np(with_txs[0])["status"] == "VALID");
@@ -484,7 +449,7 @@ TEST_CASE("db_trace: a traced block's frame carries the VALID line's gas and txs
 TEST_CASE("db_trace: a block begun twice has one frame, a block whose commit never ran keeps its own", "[dbtrace]") {
     Scratch s;
     const evmc::address a1 = addr_of(0x11);
-    REQUIRE(start(s.dir.string(), "{\"test\":\"same-height reorg\"}", /*full=*/true, /*faults=*/false, 1, 3, 0));
+    REQUIRE(start(s.dir.string(), "{\"test\":\"same-height reorg\"}", 1, 3, 0));
     const StopGuard stop_guard{};
     begin_block(10, hash_of(0xA0), 21'000);  // attempt A at height 10: never reaches its commit
     record(kClsAccount, a1.bytes, 20, nullptr, 0, kFlagFound, 100, 44);
@@ -518,7 +483,7 @@ TEST_CASE("db_trace: a block begun twice has one frame, a block whose commit nev
 TEST_CASE("db_trace: the reader refuses a file of another format version", "[dbtrace]") {
     Scratch s;
     const evmc::address a1 = addr_of(0x11);
-    REQUIRE(start(s.dir.string(), "{\"test\":\"version\"}", /*full=*/true, /*faults=*/false, 1, 3, 0));
+    REQUIRE(start(s.dir.string(), "{\"test\":\"version\"}", 1, 3, 0));
     const StopGuard stop_guard{};
     begin_block(5, hash_of(0x05), 1);
     record(kClsAccount, a1.bytes, 20, nullptr, 0, kFlagFound, 100, 44);
@@ -576,7 +541,7 @@ TEST_CASE("db_trace: an extent row answered from the transaction's own pending s
         REQUIRE(w->commit().has_value());
     }
 
-    REQUIRE(start(s.dir.string(), "{\"test\":\"extent pending\"}", /*full=*/true, /*faults=*/false, 1, 3, 1));
+    REQUIRE(start(s.dir.string(), "{\"test\":\"extent pending\"}", 1, 3, 1));
     const StopGuard stop_guard{};
     begin_block(2, hash_of(0x02), 1);
     {
@@ -614,7 +579,7 @@ TEST_CASE("db_trace: an extent row answered from the transaction's own pending s
 TEST_CASE("db_trace: recording threads and the drain share no unsynchronized state", "[dbtrace]") {
     Scratch s;
     const evmc::address a1 = addr_of(0x11);
-    REQUIRE(start(s.dir.string(), "{\"test\":\"drain race\"}", /*full=*/true, /*faults=*/true, 1, 3, 0));
+    REQUIRE(start(s.dir.string(), "{\"test\":\"drain race\"}", 1, 3, 0));
     const StopGuard stop_guard{};
     std::atomic<bool> go{true};
     std::vector<std::thread> recorders;
@@ -697,7 +662,7 @@ TEST_CASE("db_trace: async commits give each block its own frame, number and wri
 
     Rig node{"z6t-async", 8, /*async_commit=*/true};
     Scratch s;
-    REQUIRE(start(s.dir.string(), "{\"test\":\"async frames\"}", /*full=*/true, /*faults=*/false, 1, 3, 0));
+    REQUIRE(start(s.dir.string(), "{\"test\":\"async frames\"}", 1, 3, 0));
     const StopGuard stop_guard{};
     // Hold the write lock so block 0's commit waits while block 1 arrives; release once block 1's frame opens or after 2 s.
     auto hold = node.db->begin_write();
@@ -745,7 +710,7 @@ TEST_CASE("db_trace: async commits give each block its own frame, number and wri
 TEST_CASE("db_trace: buffers of ended threads are freed at the drain", "[dbtrace]") {
     Scratch s;
     const evmc::address a1 = addr_of(0x11);
-    REQUIRE(start(s.dir.string(), "{\"test\":\"buffer retire\"}", /*full=*/false, /*faults=*/false, 1, 3, 0));
+    REQUIRE(start(s.dir.string(), "{\"test\":\"buffer retire\"}", 1, 3, 0));
     const StopGuard stop_guard{};
     begin_block(1, hash_of(1), 1);
     for (int i = 0; i < 40; ++i) {
@@ -773,6 +738,6 @@ TEST_CASE("db_trace: buffers of ended threads are freed at the drain", "[dbtrace
 }
 
 TEST_CASE("db_trace: start() reports a directory it cannot create", "[dbtrace]") {
-    CHECK_FALSE(start("/proc/z6t-no-such-dir/x", "{}", /*full=*/true, /*faults=*/false, 1, 3, 0));
+    CHECK_FALSE(start("/proc/z6t-no-such-dir/x", "{}", 1, 3, 0));
     CHECK_FALSE(enabled());
 }

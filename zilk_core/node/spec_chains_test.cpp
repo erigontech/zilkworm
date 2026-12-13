@@ -890,7 +890,6 @@ struct RigOptions {
     bool read_memo{false};           //!< Config::read_memo
     BlockPipeline::Config::Scout scout{BlockPipeline::Config::Scout::kOff};  //!< Config::spec_scout
     uint32_t scout_miss_budget{0};   //!< Config::spec_scout_miss_budget
-    bool log_detail{true};           //!< Config::log_detail
 };
 
 //! A pipeline as the node runs it (speculative workers with reuse and deltas), over a database that holds block 1.
@@ -962,7 +961,6 @@ struct Rig {
         pc.ancestor_cache = o.ancestor_cache;
         pc.spec_scout = o.scout;
         pc.spec_scout_miss_budget = o.scout_miss_budget;
-        pc.log_detail = o.log_detail;
         pc.test_hooks = &hooks;
         hooks.spec_run_probe_for_test = [p = probe](size_t i) { p->ran(i); };
         hooks.chain_warm_probe_for_test = [p = probe](size_t i, bool done) { p->warmed(i, done); };
@@ -1415,128 +1413,6 @@ TEST_CASE("BlockPipeline --read-memo: reads after writes, reverted and self-dest
     CHECK(conflicts > 0);
 }
 
-TEST_CASE("--ser-trace: a traced block is the untraced one, and its re-executed rows name their writers",
-          "[node][spec][pipeline][ser-trace]") {
-    const int mode = GENERATE(0, 1, 2);  // 1: race + respec + late sweep; 2: also --spec-race-serial
-    const bool race = mode > 0;
-    CAPTURE(mode);
-    Rigs rigs;
-    const RigOptions o{.workers = 3, .reuse = 2, .race = race, .respec = race, .respec_late_sweep = race,
-                       .race_serial = mode == 2};
-    rigs.add("sertrace_on", o);
-    rigs.add("sertrace_off", o);
-    std::vector<evmc::address> senders;
-    for (uint64_t i = 0; i < 8; ++i) senders.push_back(acct(300 + i));
-    const evmc::address contract = silkworm::create_address(senders[0], 0);
-    rigs.universe = senders;
-    rigs.universe.push_back(contract);
-    rigs.fund(senders);
-    std::vector<uint64_t> nonces(senders.size(), 0);
-    {
-        const auto parent = rigs.rigs[0]->header(rigs.number);
-        const auto creation = [&](const evmc::bytes32& root) {
-            return make_block_using(parent, {create_tx(senders[0], nonces[0])}, {kCreateGas}, root);
-        };
-        const auto probe = rigs.rigs[1]->run(creation(evmc::bytes32{}));
-        REQUIRE(probe.validation_error == "state root mismatch");
-        for (auto& r : rigs.rigs) REQUIRE(r->run(creation(probe.state_root)).status == Status::kValid);
-        ++nonces[0];
-        ++rigs.number;
-    }
-    const auto path = std::filesystem::temp_directory_path() /
-                      ("z6m_ser_trace_" + std::to_string(::getpid()) + "_" + std::to_string(mode) + ".jsonl");
-    std::FILE* const f = std::fopen(path.c_str(), "w");
-    REQUIRE(f != nullptr);
-    std::mt19937_64 rng{7u + 4u * static_cast<unsigned>(mode)};
-    std::set<uint8_t> set_slots;
-    size_t conflicts = 0;
-    for (int blk = 0; blk < 8; ++blk) {
-        std::vector<silkworm::Transaction> txs;
-        std::vector<uint64_t> used;
-        const size_t n = 12 + rng() % 20;
-        for (size_t i = 0; i < n; ++i) {
-            const size_t s = rng() % senders.size();
-            const auto slot = static_cast<uint8_t>(1 + rng() % 6);
-            txs.push_back(call_tx(senders[s], nonces[s]++, contract, slot));
-            used.push_back(set_slots.insert(slot).second ? kSetGas : kRepeatGas);
-        }
-        const auto parent = rigs.rigs[0]->header(rigs.number);
-        const auto probe = rigs.rigs[1]->run(make_block_using(parent, txs, used, evmc::bytes32{}));
-        REQUIRE(probe.validation_error == "state root mismatch");
-        const auto block = make_block_using(parent, txs, used, probe.state_root);
-        silkworm::ser_trace_file() = f;
-        const auto on = rigs.rigs[0]->run(block);
-        silkworm::ser_trace_file() = nullptr;
-        const auto off = rigs.rigs[1]->run(block);
-        ++rigs.number;
-        INFO("block " << rigs.number << ": " << n << " calls");
-        REQUIRE(on.status == Status::kValid);
-        REQUIRE(off.status == Status::kValid);
-        CHECK(on.state_root == off.state_root);
-        CHECK(on.witness_bytes == off.witness_bytes);
-        CHECK(rigs.rigs[0]->witness(rigs.number) == rigs.rigs[1]->witness(rigs.number));
-        CHECK(rigs.rigs[0]->header(rigs.number) == rigs.rigs[1]->header(rigs.number));  // receipts root, bloom, gas
-        CHECK(rigs.rigs[0]->state(rigs.universe) == rigs.rigs[1]->state(rigs.universe));
-        conflicts += on.reuse_conflict;
-    }
-    REQUIRE(std::fclose(f) == 0);
-    CHECK(conflicts > 0);
-    // every block header is followed by its ntx rows, i = 0..ntx-1; a re-executed row names a writer before it
-    std::ifstream in{path};
-    std::string line;
-    size_t headers = 0, rows = 0, re = 0, named = 0, expect = 0, next_i = 0;
-    std::string unnamed;
-    std::vector<std::string> paths;  // the block's rows so far
-    size_t raced = 0;
-    while (std::getline(in, line)) {
-        const auto j = nlohmann::json::parse(line);
-        if (j.contains("blk")) {
-            CHECK(next_i == expect);
-            ++headers;
-            expect = j["ntx"].get<size_t>();
-            next_i = 0;
-            paths.clear();
-            continue;
-        }
-        ++rows;
-        CHECK(j["i"].get<size_t>() == next_i);
-        ++next_i;
-        const std::string p = j["p"].get<std::string>();
-        paths.push_back(p);
-        if (j.contains("rc")) {
-            CHECK((j["rc"] == 1) == (p == "rs"));
-            CHECK(mode == 2);
-        }
-        if (p == "rs") ++raced;
-        if (p != "re") continue;
-        ++re;
-        REQUIRE(j.contains("cl"));
-        const long wl = j["wl"].get<long>();
-        CHECK(wl < static_cast<long>(j["i"].get<size_t>()));
-        CHECK(j["wf"].get<long>() <= wl);
-        CHECK(j["nk"].get<unsigned>() >= 1);
-        const std::string cl = j["cl"].get<std::string>();
-        CHECK(std::string("RLEN").find(cl) != std::string::npos);
-        if (wl >= 0) {
-            ++named;
-            CHECK(j["tt"].get<long long>() >= j["wa"].get<long long>());
-            const std::string& wp = paths[static_cast<size_t>(wl)];
-            CHECK((cl == "R") == (wp == "re" || wp == "no" || wp == "rs"));  // a raced writer is a re-executed one
-        } else {
-            CHECK(j["nw"].get<unsigned>() == j["nk"].get<unsigned>());  // no key with an in-block writer
-            CHECK(cl == "N");
-            unnamed += line + "\n";
-        }
-    }
-    CHECK(next_i == expect);
-    std::filesystem::remove(path);
-    INFO(headers << " blocks, " << rows << " rows, " << re << " re-executed, " << named << " with a writer, " << raced
-                 << " raced\n" << unnamed);
-    CHECK(headers > 0);
-    CHECK(re > 0);
-    CHECK(named * 2 > re);  // most conflicts are slots another call of this block set; the rest a prior block's (stale worker state)
-}
-
 TEST_CASE("BlockPipeline: senders that pay each other, and accounts funded in the block that spend in it, make the same block "
           "whichever order a worker's state saw them in",
           "[node][spec][pipeline]") {
@@ -1840,37 +1716,6 @@ TEST_CASE("BlockPipeline: a chain beyond a worker's share is left out whole, one
             CHECK(t.over_cap == (in_x ? 1u : 0u));
         }
         CHECK(top == std::set<uint32_t>{2, 3, 5});
-    }
-}
-
-TEST_CASE("BlockPipeline: the top-nocap rows are kept without --log-detail", "[node][spec][pipeline][nocap]") {
-    // One sender's two transactions declare 20,000,000 each: over either worker's share, so the pass leaves the chain
-    // out whole and runs both itself. The rows are the serial meter's, not --log-detail's: they must name them with
-    // the reads they made, and no transition time (that clock is --log-detail's alone).
-    Rigs rigs;
-    rigs.add("nocap_nodetail", {.workers = 2, .log_detail = false});
-    std::vector<evmc::address> who_;
-    for (uint64_t i = 0; i < 3; ++i) who_.push_back(acct(700 + i));
-    rigs.universe = who_;
-    rigs.fund(who_);
-    const std::vector<silkworm::Transaction> txs{
-        make_tx(who_[0], 0, acct(9100), 1, 20'000'000),
-        make_tx(who_[0], 1, acct(9101), 1, 20'000'000),
-        make_tx(who_[1], 0, acct(9102), 1, 5'000'000),
-        make_tx(who_[2], 0, acct(9103)),  // the pipeline speculates a block of four or more transactions
-    };
-    const auto outs = rigs.run_valid({}, txs);
-    const auto& o = outs[0];
-    CHECK(o.us.ser.nocap_n == 2);
-    CHECK(o.us.ser.nocap_top_n == 2);
-    for (uint32_t k = 0; k < o.us.ser.nocap_top_n; ++k) {
-        const auto& t = o.us.ser.nocap_top[k];
-        INFO("top " << k << ": tx " << t.index << ", db " << t.db_us << " us, first " << t.first);
-        CHECK(t.index == k);       // the over-cap chain's two, in index order
-        CHECK(t.first > 0);        // its reads reached the backend: nothing was captured for it
-        CHECK(t.mdbx > 0);         // and the database answered them (db_us rounds to 0 on a warm store)
-        CHECK(t.evm_us == 0);      // no --log-detail, so no transition clock
-        if (k > 0) CHECK(o.us.ser.nocap_top[k - 1].cost() >= t.cost());  // costliest first
     }
 }
 
@@ -2413,7 +2258,8 @@ TEST_CASE("arm draws: every arm's coin is even and by the number alone", "[node]
     c.respec_late_sweep = true;
     CHECK(late_sweep_for(c, 5));
     CHECK(late_sweep_for(c, 6));
-    // the job gas's draw, by the number alone: even, and independent of the late sweep's
+
+    // the job gas's draw    // the job gas's draw, by the number alone: even, and independent of the late sweep's
     c = BlockPipeline::Config{};
     c.respec_late_sweep_random = true;
     c.respec_job_gas_random = true;

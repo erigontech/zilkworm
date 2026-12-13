@@ -1203,7 +1203,7 @@ class RespecRun {
         dep_off_.push_back(0);
         deps_.clear();
         deps_.reserve(n * kMaxDeps);  // a job has at most kMaxDeps, and there are at most n jobs
-        cm_on_ = table_.meas;
+        cm_on_ = true;
         if (cm_on_) {
             try {
                 cm_tx_.reserve(n);
@@ -1258,7 +1258,7 @@ class RespecRun {
             if (prepared_[i] != 0) continue;
             const TxCapture* cap = table_.ready(i);
             if (cap == nullptr) continue;
-            const auto t0 = respec_detail::meter_mark(sw_meter_);
+            const auto t0 = respec_detail::meter_mark(true);
             try {
                 prep_[i] = map_.prepare(i, *cap);
                 prepared_[i] = 1;
@@ -1368,8 +1368,6 @@ class RespecRun {
 
     //! --sweep-meter: the plan sweep's split (us.parts respec_sw_*), ns, the plan's own sweep only (not the late one).
     //! Call before plan(). Off: the sweep reads no clock. On: ~4 clock reads per transaction (~0.03 ms a block).
-    void set_sweep_meter(bool v) noexcept { sw_meter_ = v; }
-    bool sweep_meter() const noexcept { return sw_meter_; }
     uint64_t sw_pred_ns() const noexcept { return sw_pred_ns_; }    //!< the read checks (predict_body)
     uint64_t sw_add_ns() const noexcept { return sw_add_ns_; }      //!< the map's inserts (add_versions, predict_add's or add's)
     uint64_t sw_deps_ns() const noexcept { return sw_deps_ns_; }    //!< the queued transactions' dependency scan
@@ -1407,11 +1405,11 @@ class RespecRun {
                 // the state before the transaction and leaves what the pass already said standing.
                 VersionMap::Spans spans;
                 p = map_.predict_add(tx, *cap, block_.transactions[cursor_], table_.per_field,
-                                     sw_meter_ ? &spans : nullptr, prep);  // --sweep-meter: checks and inserts apart
+                                     &spans, prep);  // the sweep's own split (us.parts respec_sw_*)
                 sw_pred_ns_ += spans.pred_ns;
                 sw_add_ns_ += spans.add_ns;
             } else {
-                const auto t_pred = respec_detail::meter_mark(sw_meter_);
+                const auto t_pred = respec_detail::meter_mark(true);
                 p = map_.predict(tx, *cap, block_.transactions[cursor_], table_.per_field);
                 sw_pred_ns_ += respec_detail::meter_since(t_pred);
             }
@@ -1419,7 +1417,7 @@ class RespecRun {
             if (p.conflict && !p.unmodelled && job_gas_ok(block_.transactions[cursor_], *cap)) {
                 // It runs after every writer it read from that is itself predicted to conflict, and only if each of them
                 // will be run (else what it reads from them is the stale value).
-                const auto t_deps = respec_detail::meter_mark(sw_meter_);
+                const auto t_deps = respec_detail::meter_mark(true);
                 queue = p.deps.size() <= kMaxDeps &&
                         std::all_of(p.deps.begin(), p.deps.end(), [&](uint32_t d) { return queued_[d] != 0; });
                 sw_deps_ns_ += respec_detail::meter_since(t_deps);
@@ -1430,18 +1428,11 @@ class RespecRun {
                 else if (!job_gas_ok(block_.transactions[cursor_], *cap)) gas_out_.fetch_add(1, std::memory_order_relaxed);
                 if (p.uncertain) uncertain_.fetch_add(1, std::memory_order_relaxed);
                 table_.predict(cursor_, queue);
-                // --never-meter: why the plan left a predicted conflict no job (the same order as gas_out above).
-                if (!queue && table_.never_meter) {
-                    table_.never_note(cursor_, p.unmodelled ? ReuseTable::kWhyUnmodelled
-                                                           : !job_gas_ok(block_.transactions[cursor_], *cap)
-                                                           ? ReuseTable::kWhyGas
-                                                           : ReuseTable::kWhyDep);
-                }
             }
             if (cm_on_ && (p.conflict || !p.deps.empty())) chain_note(tx, p);
             if (queue) {
                 if (by_used_ && block_.transactions[cursor_].gas_limit > kMaxJobGas) gas_in_.fetch_add(1, std::memory_order_relaxed);
-                const auto t_jobs = respec_detail::meter_mark(sw_meter_);
+                const auto t_jobs = respec_detail::meter_mark(true);
                 queued_[cursor_] = 1;
                 jobs_.push_back(tx);
                 deps_.insert(deps_.end(), p.deps.begin(), p.deps.end());
@@ -1449,7 +1440,7 @@ class RespecRun {
                 sw_jobs_ns_ += respec_detail::meter_since(t_jobs);
             }
             if (!late_sweep_) {
-                const auto t_add = respec_detail::meter_mark(sw_meter_);
+                const auto t_add = respec_detail::meter_mark(true);
                 map_.add(tx, *cap, p.conflict, prep);  // predict_add did this one already
                 sw_add_ns_ += respec_detail::meter_since(t_add);
             }
@@ -1488,11 +1479,6 @@ class RespecRun {
             if (p.unmodelled) unmodelled_.fetch_add(1, std::memory_order_relaxed);
             else if (!job_gas_ok(txn, cap)) gas_out_.fetch_add(1, std::memory_order_relaxed);
             table_.predict(tx, queue);
-            // --never-meter: no job -- unmodelled, over gas, or the pass had passed it (the late sweep's).
-            if (!queue && table_.never_meter) {
-                table_.never_note(tx, p.unmodelled ? ReuseTable::kWhyUnmodelled
-                                           : !job_gas_ok(txn, cap) ? ReuseTable::kWhyGas : ReuseTable::kWhyLatePast);
-            }
         }
         if (round3_) {  // the same base and the same marking, for the third round
             await_map3_fill();  // the plan's fill is in before a late one (the sweep's order without the flag)
@@ -1530,9 +1516,7 @@ class RespecRun {
             bool made = false;
             try {
                 if (probe != nullptr && *probe) (*probe)(tx);
-                const int64_t trace_t0 = ser_trace_now();
                 made = worker.run(tx, block_.transactions[tx], table_.slot2(tx));
-                if (made) table_.slot2(tx).stamp(trace_t0);
                 // What this run leaves is what the transactions that read from it must be run on: before it is published.
                 // While the late sweep is still going, which fills the maps beside these very threads, this supersede is
                 // what can make the predictions made after it differ from a plan that had the map to itself: they read
@@ -1603,9 +1587,7 @@ class RespecRun {
             bool made = false;
             try {
                 if (probe != nullptr && *probe) (*probe)(tx);
-                const int64_t trace_t0 = ser_trace_now();
                 made = worker.run(tx, block_.transactions[tx], table_.slot3(tx));
-                if (made) table_.slot3(tx).stamp(trace_t0);
             } catch (...) {
                 made = false;
             }
@@ -2118,7 +2100,6 @@ class RespecRun {
     uint64_t late_ns_{0};    //!< the time the sweep took (plan's sweep alone in the early mode)
     uint64_t late_sweep_ns_{0};      //!< the time the late sweep spent beside the pass (0 without the flag)
     // --sweep-meter: the plan sweep's split (written by sweep_from alone, one thread).
-    bool sw_meter_{false};
     uint64_t sw_pred_ns_{0}, sw_add_ns_{0}, sw_deps_ns_{0}, sw_jobs_ns_{0};
     // --log-detail chain meter, written by the plan's sweep only: noted txs, 1 = uncertain-only, their deps (CSR).
     bool cm_on_{false}, cm_ok_{true};

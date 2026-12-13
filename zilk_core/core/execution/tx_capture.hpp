@@ -24,17 +24,7 @@
 
 namespace silkworm {
 
-//! --ser-trace: where the serial pass writes one JSON line per transaction (null: off). Set once, before any block.
-inline std::FILE*& ser_trace_file() noexcept {
-    static std::FILE* f = nullptr;
-    return f;
-}
-//! --ser-trace on: steady-clock ns; off: 0.
-inline int64_t ser_trace_now() noexcept {
-    return ser_trace_file() == nullptr ? 0 : std::chrono::steady_clock::now().time_since_epoch().count();
-}
-
-//! --ser-trace: a read that reached the database during a speculative run (kind 0 account, 1 slot, 2 code: key = hash).
+//! Z6M_RACE_COVER: a read that reached the database during a speculative run (kind 0 account, 1 slot, 2 code: key = hash).
 struct ColdRead {
     uint8_t kind;
     evmc::address addr;
@@ -143,14 +133,7 @@ struct TxCapture {
     //! --log-detail (plan 6 idea 0): where the run's live read count goes, or null. One per capture slot
     //! (ReuseTable::reads), so the serial pass can say how far a worker was when it arrived.
     std::atomic<uint32_t>* reads_ptr{nullptr};
-    std::vector<ColdRead> cold;  //!< --ser-trace only
-    int64_t t0_ns{0}, t1_ns{0};  //!< --ser-trace: run start, publish (steady clock ns)
-    //! --ser-trace: the run began at t0 (non-zero) and is about to be published.
-    void stamp(int64_t t0) noexcept {
-        if (t0 == 0) return;
-        t0_ns = t0;
-        t1_ns = ser_trace_now();
-    }
+    std::vector<ColdRead> cold;  //!< Z6M_RACE_COVER only
 
     void clear() {
         accounts.clear();
@@ -506,12 +489,6 @@ class ReuseTable {
             uint32_t arr_us{0};     //!< the loop's arrival, us after the barrier release
             uint32_t nq{0};         //!< kRxNotQueued only: 1 never / 2 skipped / 3 late; else 0
             uint8_t pa{0};          //!< --pass-ahead armed: the walker's verdict (ReuseTable::kPa*), 0 not reached
-            //! --never-meter, never rows only: why the plan left it no job (this table's NeverWhy), the
-            //! lead from the plan's decision to the loop's arrival (us, signed: the late sweep may decide
-            //! after the arrival), and the run's wall (us).
-            uint8_t why{0};
-            int64_t lead_us{0};
-            uint32_t run_us{0};
         };
         std::vector<RxTx> rx_tx;
         //! --log-detail race / no-capture meter (B2), one row per transaction: i index, cls 0 a run with no
@@ -537,7 +514,7 @@ class ReuseTable {
         std::vector<RaceRow> race_rows;
         //! --spec-race-serial: one row per raced transaction (cls 2), in tx order.
         std::vector<RaceRow> raced_rows;
-        //! --spec-race-serial meter: the steady ns each transaction loop lap began at. Only when meas.
+        //! --spec-race-serial meter: the steady ns each transaction loop lap began at.
         std::vector<int64_t> lap_start_ns;
         std::string first_mismatch;
         //! Which observation failed, by "A:<addr>:<field>" or "S:<addr>" (diagnostics).
@@ -665,7 +642,7 @@ class ReuseTable {
         ++srace.wkr;
         srace.wkr_us += us;
         TxCapture* c = ready(i);
-        if (c != nullptr) note_race_tx(i, *c, gas_limit, 0, meas ? reads_done(i) : 0);
+        if (c != nullptr) note_race_tx(i, *c, gas_limit, 0, reads_done(i));
         return c;
     }
     //! On for the block (the arm): a capture being made is raced, not waited for (capture_for_serial's `race`).
@@ -732,7 +709,7 @@ class ReuseTable {
         if (race_reexec_max_gas != 0 && s == kRunning) {
             if (race_it != nullptr) return raced();
             uint32_t arrival = 0;
-            if (meas) {
+            {
                 note_wait(i);
                 arrival = reads_done(i);
             }
@@ -740,11 +717,10 @@ class ReuseTable {
             s = wait_running_counted(i);
             if (s == kPublished) {
                 note_race_tx(i, caps_[i], gas_limit,
-                             meas ? static_cast<uint32_t>(std::min<int64_t>(
+                             static_cast<uint32_t>(std::min<int64_t>(
                                         std::chrono::duration_cast<std::chrono::microseconds>(
                                             std::chrono::steady_clock::now() - t0).count(),
-                                        INT64_MAX))
-                                  : 0,
+                                        INT64_MAX)),
                              arrival);
                 return &caps_[i];
             }
@@ -757,7 +733,7 @@ class ReuseTable {
             const auto bound = std::min(limit, left);
             if (bound.count() == 0) return nullptr;  // no budget left: done at once, as a light one
             uint32_t arrival = 0;
-            if (meas) {
+            {
                 note_wait(i);
                 arrival = reads_done(i);
             }
@@ -775,11 +751,10 @@ class ReuseTable {
             if (s == kRunning) s = wait_running_counted(i);  // a worker took it under the wait: it is being made now
             if (s == kPublished) {
                 note_race_tx(i, caps_[i], gas_limit,
-                             meas ? static_cast<uint32_t>(std::min<int64_t>(
+                             static_cast<uint32_t>(std::min<int64_t>(
                                         std::chrono::duration_cast<std::chrono::microseconds>(
                                             std::chrono::steady_clock::now() - t0).count(),
-                                        INT64_MAX))
-                                  : 0,
+                                        INT64_MAX)),
                              arrival);
                 return &caps_[i];
             }
@@ -792,7 +767,7 @@ class ReuseTable {
         const auto left = std::chrono::microseconds{race_budget_us > race_waited_us ? race_budget_us - race_waited_us : 0};
         const auto bound = std::min(limit, left);
         if (bound.count() > 0) {
-            if (meas) {
+            {
                 note_wait(i);
                 arrival = reads_done(i);
             }
@@ -808,11 +783,10 @@ class ReuseTable {
         }
         if (s == kPublished) {
             note_race_tx(i, caps_[i], gas_limit,
-                         meas ? static_cast<uint32_t>(std::min<int64_t>(
+                         static_cast<uint32_t>(std::min<int64_t>(
                                     std::chrono::duration_cast<std::chrono::microseconds>(
                                         std::chrono::steady_clock::now() - t0).count(),
-                                    INT64_MAX))
-                              : 0,
+                                        INT64_MAX)),
                          arrival);
         }
         return s == kPublished ? &caps_[i] : nullptr;
@@ -894,35 +868,6 @@ class ReuseTable {
     }
     uint8_t state2(size_t i) const noexcept {
         return i < r2_.size() ? static_cast<uint8_t>(r2_[i].load(std::memory_order_acquire) & kR2State) : uint8_t{kR2None};
-    }
-    //! --never-meter (step 0 of the predicted-no-job walker): why the plan left a predicted conflict
-    //! without a job, recorded by the sweep that decided it. 0: queued, or not predicted.
-    enum NeverWhy : uint8_t {
-        kWhyNone = 0,
-        kWhyGas = 1,         //!< modelled conflict, the job's gas over kMaxJobGas
-        kWhyUnmodelled = 2,  //!< its writes cannot be modelled
-        kWhyDep = 3,         //!< a writer it waits for has no job, or too many
-        kWhyLatePast = 4,    //!< the late sweep found it after the serial pass had passed it
-    };
-    //! Its room, once, before any thread of the run starts. The late sweep writes it beside the serial
-    //! pass's read: atomics.
-    void enable_never_meter() {
-        never_why_ = decltype(never_why_)(caps_.size());
-        never_ns_ = decltype(never_ns_)(caps_.size());
-        for (auto& w : never_why_) w.store(kWhyNone, std::memory_order_relaxed);
-        for (auto& t : never_ns_) t.store(0, std::memory_order_relaxed);
-    }
-    //! Planner side: predicted conflict i got no job, for `why`, decided now (steady ns).
-    void never_note(size_t i, uint8_t why) noexcept {
-        if (!never_meter || i >= never_why_.size()) return;
-        never_ns_[i].store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
-        never_why_[i].store(why, std::memory_order_release);  // after the stamp: a reader of why sees the stamp
-    }
-    uint8_t never_why(size_t i) const noexcept {
-        return i < never_why_.size() ? never_why_[i].load(std::memory_order_acquire) : uint8_t{kWhyNone};
-    }
-    int64_t never_ns(size_t i) const noexcept {
-        return i < never_ns_.size() ? never_ns_[i].load(std::memory_order_relaxed) : int64_t{0};
     }
     //! Thread side: takes transaction i to run it. False if the serial pass took it (or it was never queued).
     bool claim2(size_t i) noexcept {
@@ -1269,11 +1214,6 @@ class ReuseTable {
         uint64_t last_gas_used{0};  //!< ... and what its capture's run used
     };
     RaceTx race_tx;
-    //! --log-detail: on when the block's pipeline runs with the flag; the only gate on
-    //! note_race_tx's work.
-    bool meas{false};
-    //! --never-meter: the plan's per-transaction no-job decision (enable_never_meter, never_note). Needs meas.
-    bool never_meter{false};
     //! --log-detail: the barrier release (steady ns); 0 unset. Origin of RxTx::arr_us.
     int64_t arr_t0_ns{0};
     //! --rebase-acct: the block's arm; the DirectState the pass runs on carries the same one.
@@ -1288,7 +1228,6 @@ class ReuseTable {
     //! when the pass arrived there. Nothing with --log-detail off.
     void note_race_tx(size_t i, const TxCapture& cap, uint64_t gas_limit, uint32_t waited_us,
                       uint32_t arrival_reads) noexcept {
-        if (!meas) return;
         ++race_tx.n;
         if (i < awaited_.size()) awaited_[i] = 1;
         const bool stamped = pool_stamped != nullptr && i < pool_stamped->size() && (*pool_stamped)[i] != 0;
@@ -1317,7 +1256,6 @@ class ReuseTable {
     //! Serial side, --spec-race-serial: one row for a raced transaction. to 0: the pass's run was used (sel 0 the
     //! worker was cancelled, 1 a tie); to 1: the worker's capture won (sel 2). gas: what the used run spent.
     void note_raced(size_t i, uint8_t to, uint8_t sel, uint64_t gas, uint32_t us) noexcept {
-        if (!meas) return;
         try {
             stats.raced_rows.push_back(Stats::RaceRow{static_cast<uint32_t>(i), 2, gas, 0, 0, run_start_us(i),
                                                      reads_done(i), 0, 0, us, to, sel});
@@ -1343,8 +1281,7 @@ class ReuseTable {
     //! Z6M_RACE_COVER (rig test hook): the serial backend's mdbx answers by access index. Serial thread only.
     ColdKeyLog cover;
     //! Meter the serial pass into `ser`. Off, execute_block reads no clock and no counter for it.
-    bool serial_meter{true};
-    SerialStats ser;  //!< written by the serial pass only, when `serial_meter` is on
+    SerialStats ser;  //!< written by the serial pass only
 
   private:
     static constexpr uint8_t kNone = 0, kQueued = 1, kPublished = 2, kRunning = 3, kCancelled = 4;
@@ -1366,8 +1303,6 @@ class ReuseTable {
     std::vector<TxCapture> capsA_;           //!< --pass-ahead; empty unless enable_ahead() was called
     std::vector<std::atomic<uint8_t>> rA_;   //!< ... their states
     std::vector<std::atomic<uint8_t>> vA_;   //!< ... the walker's verdicts (kPa*)
-    std::vector<std::atomic<uint8_t>> never_why_;  //!< --never-meter: NeverWhy by transaction
-    std::vector<std::atomic<int64_t>> never_ns_;   //!< ... the decision's steady ns
     std::atomic<size_t> serial_at_{0};
     std::atomic<size_t> pass_at_{0};
     Mode mode_;
