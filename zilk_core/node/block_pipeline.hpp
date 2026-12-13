@@ -698,7 +698,9 @@ class BlockPipeline {
         uint32_t nocap_ahead_wide_at{32};
         //! Which transactions are walked is learned in the run, per kind (recipient + selector): what the pass paid
         //! when it ran the kind itself and what its walks did (nocap_ahead.hpp). Off (default): gas limit >= min gas.
-        bool nocap_ahead_adapt{false};
+        //! Random: drawn per block where --nocap-ahead is on (own salt), VALID line `nocap_adapt`; the kinds are
+        //! learned on every such block, the arm only decides which transactions are walked.
+        bool nocap_ahead_adapt{false}, nocap_ahead_adapt_random{false};
         uint64_t chain_warm_min_gas{1'000'000}, chain_warm_chain_gas{8'000'000};
         //! --pool-senders: the front pass takes the sender the pool recovered when it admitted a
         //! transaction instead of recovering it again -- the hash is keccak of the transaction's own

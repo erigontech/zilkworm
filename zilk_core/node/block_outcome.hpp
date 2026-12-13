@@ -553,6 +553,8 @@ struct Outcome {
     std::optional<bool> chain_warm_arm;
     //! The block's --nocap-ahead arm when the flag is on or random and the block has a reuse table; unset otherwise.
     std::optional<bool> nocap_ahead_arm;
+    //! The block's --nocap-ahead-adapt arm when that flag is on or random and the block's --nocap-ahead arm is on.
+    std::optional<bool> nocap_adapt_arm;
     //! The block's --precompile-cache arm when the flag is on or random; unset otherwise.
     std::optional<bool> pcache_arm;
     std::optional<bool> sweep_in_wait_arm;  //!< --sweep-in-wait off|on|random: 1 = the block's captures were prepared in the wait
