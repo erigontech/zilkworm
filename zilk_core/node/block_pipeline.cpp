@@ -798,6 +798,14 @@ void BlockPipeline::start_warm_refill(const std::filesystem::path& dump_dir, boo
     }
 }
 
+bool BlockPipeline::load_cap_adapt(const std::filesystem::path& file, std::string& why) {
+    return cap_adapt_.load(file, why);
+}
+
+bool BlockPipeline::save_cap_adapt(const std::filesystem::path& file, std::string& why) {
+    return cap_adapt_.save(file, why);
+}
+
 BlockPipeline::~BlockPipeline() {
     warm_refill_.reset();  // joins its readers before the cache and the store they read go
     fill_warm_.reset();  // joins its thread and persists the cursor before anything it reads goes
@@ -2757,10 +2765,16 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         out.us.xt_rest_us = us_since(t_stop1);
         // --exec-start-cap adapt|adapt-ab: the score of the level this block ran (us.prewarm includes the cap's wait).
         // Adapt-arm blocks only: random draws a level for comparison but must not feed the table, and adapt-ab's fixed
-        // arm ran the ms/us/choices cap, which is no grid level's score.
+        // arm is the 2000 us control, not a sample of the level the table would have picked.
         if (out.cap_level && *out.cap_arm == 2) {
             cap_adapt_.observe(*out.cap_bucket, *out.cap_level, uint64_t{out.us.prewarm} + out.us.exec,
                                block.header.number);
+        }
+        if (!cfg_.exec_cap_table.empty() && block.header.number % 100 == 0) {
+            std::string why;
+            if (!save_cap_adapt(cfg_.exec_cap_table, why)) {
+                sys_println(std::string{"{\"cap_adapt_save_missed\":\""} + why + "\"}");
+            }
         }
         {
             const auto& rs = backend.read_stats();

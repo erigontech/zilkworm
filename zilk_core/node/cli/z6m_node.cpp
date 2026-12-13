@@ -823,13 +823,18 @@ void usage() {
         "                         line has cap_us (none on a block that is not speculated). For A/B in one run\n"
         "  --exec-start-cap <fixed|random|adapt|adapt-ab>\n"
         "                         fixed (default): the -ms/-us/-us-choices cap. random: each block draws\n"
-        "                         one of 750/1000/1500/2000 us (its own coin; none of the three flags\n"
-        "                         above). adapt: the cap is learned per header gasUsed (8 log-spaced\n"
-        "                         buckets) from us.prewarm + us.exec, half-life 200 blocks, best level\n"
-        "                         with one explore in ten; both leave cap_arm/cap_level/cap_bucket\n"
-        "                         on the VALID line beside cap_us. adapt-ab: each block draws (its own\n"
-        "                         coin) between adapt's level and the fixed cap; cap_arm says which\n"
-        "                         (2 adapt, 0 fixed), and only adapt blocks feed the table.\n"
+        "                         one of 500/750/1000/1500/2000 us (its own coin; none of the three flags\n"
+        "                         above). adapt: the cap is learned per header gasUsed (4 buckets, edges\n"
+        "                         the running quartiles of the last 1000 blocks; a cell's score is the\n"
+        "                         mean of its last 40 blocks' us.prewarm + us.exec minus the bucket's\n"
+        "                         mean; 25% of blocks explore a neighbour of the best until both\n"
+        "                         neighbours hold 15 samples, then 10%); both leave\n"
+        "                         cap_arm/cap_level/cap_bucket on the VALID line beside cap_us. adapt-ab:\n"
+        "                         each block draws (its own coin) between adapt's level and the fixed\n"
+        "                         2000 us control; cap_arm says which (2 adapt, 0 fixed), and only\n"
+        "                         adapt blocks feed the table. The table persists in\n"
+        "                         <--cache-persist dir>/cap-adapt.bin, saved every 100 blocks and at\n"
+        "                         stop, loaded at start (a corrupt file starts fresh).\n"
         "  --spec-race <on|off>   with --reuse-speculation on: release the serial pass\n"
         "                         at the cap (--exec-start-cap-ms/-us/-us-choices, default 2000 us)\n"
         "                         and let it run beside the workers still going: it\n"
@@ -2358,6 +2363,11 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         std::fprintf(stderr, "--exec-start-cap random/adapt draws the cap itself: drop --exec-start-cap-ms/-us/-us-choices\n");
         return 2;
     }
+    if (exec_start_cap && *exec_start_cap == CapMode::kAdaptAb &&
+        (exec_start_cap_ms != 0 || exec_start_cap_us_given || !exec_start_cap_us_choices.empty())) {
+        std::fprintf(stderr, "--exec-start-cap adapt-ab keeps the fixed 2000 us control: drop --exec-start-cap-ms/-us/-us-choices\n");
+        return 2;
+    }
     if ((exec_start_cap_ms != 0 || exec_start_cap_us_given || !exec_start_cap_us_choices.empty() ||
          (exec_start_cap && *exec_start_cap != CapMode::kFixed)) &&
         prewarm_threads <= 1) {
@@ -2743,6 +2753,14 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.cache_owner_cap_pct = cache_owner_cap_pct;
     pc.exec_start_cap_ms = exec_start_cap_ms;
     if (exec_start_cap) pc.exec_start_cap = *exec_start_cap;
+    if (pc.exec_start_cap == CapMode::kAdapt || pc.exec_start_cap == CapMode::kAdaptAb) {
+        // The learner's table sits beside the --cache-persist files; without that dir it lives in the process only.
+        if (!cache_persist.empty()) {
+            pc.exec_cap_table = (std::filesystem::path{cache_persist} / "cap-adapt.bin").string();
+        } else {
+            warn("--exec-start-cap adapt/adapt-ab: no --cache-persist dir, the learner's table is not saved");
+        }
+    }
     if (pc.exec_start_cap == CapMode::kRandom || pc.exec_start_cap == CapMode::kAdapt) {
         // random/adapt draw the cap themselves; no fixed cap (the race's default included)
     } else if (exec_start_cap_us_given) {
@@ -3091,6 +3109,15 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     pc.verify_account_trie = verify_account_trie;
     std::optional<BlockPipeline> pipe{std::in_place, **db, pc};
+    if (!pc.exec_cap_table.empty()) {
+        std::string why;
+        if (pipe->load_cap_adapt(pc.exec_cap_table, why)) {
+            std::printf("cap-adapt: table loaded from %s\n", pc.exec_cap_table.c_str());
+        } else if (!why.empty()) {
+            std::printf("cap-adapt: starting fresh (%s)\n", why.c_str());
+        }
+        std::fflush(stdout);
+    }
     pipe->refresh_head();
     const auto head = pipe->head();
     if (head.number == 0) {
@@ -3705,6 +3732,16 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                         flat_cache_persist.c_str());
         } else {
             std::printf("flat-cache: nothing dumped (%s)\n", r.why.c_str());
+        }
+        std::fflush(stdout);
+    }
+    // The cap learner's table, after the engine stopped serving: the next start picks up where this one stopped.
+    if (!pc.exec_cap_table.empty()) {
+        std::string why;
+        if (pipe->save_cap_adapt(pc.exec_cap_table, why)) {
+            std::printf("cap-adapt: table saved to %s\n", pc.exec_cap_table.c_str());
+        } else {
+            std::printf("cap-adapt: table not saved (%s)\n", why.c_str());
         }
         std::fflush(stdout);
     }
