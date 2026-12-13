@@ -3373,7 +3373,7 @@ TEST_CASE("BlockPipeline with a pool: --pool-warm-dump prints the selection when
           "[node][pool][dump]") {
     auto lines = std::make_shared<std::vector<std::string>>();
     auto mu = std::make_shared<std::mutex>();
-    TxPair pair{kAmple, /*with_pool=*/true, 0, false, 2, 0, BlockPipeline::Config{}.parallel_account_fold, 2, 0, true,
+    TxPair pair{kAmple, /*with_pool=*/true, 0, false, 2, 0, BlockPipeline::Config{}.parallel_account_fold, 2, 0,
                 [=](BlockPipeline::Config& pc) {
                     pc.pool_prewarm_budget = 4;
                     pc.pool_warm_dump = 1;
@@ -3561,7 +3561,7 @@ TEST_CASE("BlockPipeline in no-commit mode defers the witness and runs root-writ
     CAPTURE(defer_mode);
     TxRig ref{"nc_ref", kAmple, false, true, 0, true, 2, 0, true, 2, defer_mode, true};
     // With the pool: its prewarm rounds read the overlay while the commit thread appends to it.
-    TxRig nc{"nc_nc", kAmple, true, true, 0, true, 2, 0, true, 2, defer_mode, true, true,
+    TxRig nc{"nc_nc", kAmple, true, true, 0, true, 2, 0, true, 2, defer_mode, true,
              [](BlockPipeline::Config& c) {
                  c.catchup_commit_batch = 0;
                  c.keep_witness = 32;
@@ -3672,7 +3672,7 @@ TEST_CASE("BlockPipeline with --respec-job-gas used: transactions that declare 5
     const std::function<void(BlockPipeline::Config&)> by_used = [](BlockPipeline::Config& c) { c.respec_job_gas_used = true; };
     TxPair off{kAmple, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/true};
     TxPair on{kAmple, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/true, 2, 0, BlockPipeline::Config{}.parallel_account_fold,
-              2, 0, true, by_used};
+              2, 0, by_used};
     std::mt19937_64 rng_off{5}, rng_on{5};
     std::vector<silkworm::Withdrawal> fund;
     for (size_t i = 0; i < off.signers.size(); ++i) fund.push_back({i, 1000 + i, off.signers[i].address, 1'000'000'000});
@@ -5882,7 +5882,7 @@ size_t count_reruns(const std::string& log) {
 TEST_CASE("BlockPipeline: a wrong account fold on the workers re-runs the block once, never an error",
           "[node][flatcache][pipeline][account-fold]") {
     const FoldThreads fold_threads{4};
-    TxPair pair{0, false, 0, 0, /*reuse_mode=*/1, 0, /*acct_fold=*/true, 2, 0, true,
+    TxPair pair{0, false, 0, 0, /*reuse_mode=*/1, 0, /*acct_fold=*/true, 2, 0,
                 [](BlockPipeline::Config& pc) { pc.ancestor_cache = false; }};
     std::mt19937_64 rng{12};
     pair.run(fund_all(pair), {});
@@ -5907,7 +5907,7 @@ TEST_CASE("BlockPipeline root-writes-only: the verdict's refold finding a fault 
     const FoldThreads fold_threads{0};
     const int seam = GENERATE(0, 1, 2);
     CAPTURE(seam);
-    TxRig rig{"refold_seam", 0, false, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true, true,
+    TxRig rig{"refold_seam", 0, false, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true,
               [](BlockPipeline::Config& pc) { pc.ancestor_cache = false; }};
     const Signer from{41};
     uint64_t number = 1;
