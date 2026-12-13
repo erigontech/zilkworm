@@ -748,7 +748,6 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
             trace->row.has2 = spec2 != nullptr;
         }
         bool done = raced || pa_done;
-        const TxCapture* held_cap = nullptr;  // the capture applied below, if one is
         const TxCapture* failed = nullptr;  // --ser-trace: the latest-made capture that failed
         uint8_t failed_round = 0;
         if (spec != nullptr) {
@@ -760,7 +759,6 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                 if (use_capture(*spec2, txn, *receipt_it, tx_index, lap, &why2, SerialStats::kRespec, "round two")) {
                     ++reuse_->stats.r2_held;
                     done = true;
-                    held_cap = spec2;
                     if (trace) {
                         trace->row.path = "c2";
                         trace->row.held = spec2;
@@ -795,7 +793,6 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                         std::string why3;
                         if (use_capture(*spec3, txn, *receipt_it, tx_index, lap, &why3, SerialStats::kRespec3, "round three")) {
                             ++reuse_->stats.r3_held;
-                            held_cap = spec3;
                             if (reuse_->mode() == ReuseTable::Mode::kApply) {
                                 ++reuse_->stats.r3_applied;
                                 // The map of the third round takes what was applied for what the transaction leaves: its
@@ -828,7 +825,6 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                 std::string why;
                 if (use_capture(*spec, txn, *receipt_it, tx_index, lap, &why, SerialStats::kIds, nullptr)) {
                     done = true;
-                    held_cap = spec;
                     if (reuse_->predicted(tx_index)) ++reuse_->stats.r2_false;
                     if (trace) trace->row.held = spec;
                 } else {
