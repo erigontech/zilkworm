@@ -223,3 +223,21 @@ TEST_CASE("modexp x86: a kernel failing its known answers is capped off", "[cryp
     CHECK(text.find(std::string("MODEXP x86 kernel ") + below) != std::string::npos);
     std::filesystem::remove_all(dir);
 }
+
+TEST_CASE("modexp x86: ZILK_MODEXP_IFMA=0 caps the default to ADX", "[crypto][modexp]") {
+    if (x86::detected() != x86::Kernel::ifma) SKIP("no IFMA CPU");
+    REQUIRE(std::filesystem::exists(Z6M_NODE_BIN));
+    const auto dir = std::filesystem::temp_directory_path() / ("modexp-x86-off-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    { std::ofstream(dir / "jwt.hex") << std::string(64, 'a'); }
+    const auto err = dir / "err.txt";
+    // The store path lies under a file: the node stops at the open, after the startup checks.
+    const std::string cmd = "ZILK_MODEXP_IFMA=0 '" Z6M_NODE_BIN "' --db '" + (dir / "jwt.hex" / "state.mdbx").string() +
+                            "' --jwt-secret '" + (dir / "jwt.hex").string() + "' >/dev/null 2>'" + err.string() + "'";
+    [[maybe_unused]] const int status = std::system(cmd.c_str());  // Exit 1: the store does not open.
+    std::ifstream in(err);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    INFO("stderr: " << text);
+    CHECK(text.find("MODEXP x86 kernel adx (cpu best adx)") != std::string::npos);
+    std::filesystem::remove_all(dir);
+}
