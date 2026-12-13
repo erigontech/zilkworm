@@ -401,7 +401,7 @@ void usage() {
         "                         (restart-level; off by default)\n"
         "  --verify-stub-reads    recompute keccak of every leaf synthesized from a\n"
         "                         stub row and refuse one that does not match the\n"
-        "                         stored hash (unit 18; counted as stub_hash_bad)\n"
+        "                         stored hash (unit 18; counted as stub_hash_bad; default on)\n"
         "  --extent-dir <dir>     the extent region of a split store (unit 18 §18.5):\n"
         "                         required for, and only for, a store converted with\n"
         "                         z6m_dbcopy --extent-dir\n"
@@ -486,9 +486,9 @@ void usage() {
         "                         (0 no-commit, 1 per-block, N batches of N).\n"
         "  --prefetch-threads <n> readers that pull a block's touched trie paths\n"
         "                         into the page cache before the fold (default\n"
-        "                         32; 0 = off)\n"
+        "                         64; 0 = off)\n"
         "  --node-cache-mb <n>    keep trie nodes across blocks, up to <n> MiB\n"
-        "                         (default 16384; 0 = off)\n"
+        "                         (default 2048; 0 = off)\n"
         "  --cache-persist <dir>  write the cross-block trie nodes (--node-cache-mb)\n"
         "                         to <dir> at a clean shutdown and read them back\n"
         "                         at startup, so a restart that lands on the head\n"
@@ -499,7 +499,7 @@ void usage() {
         "  --flat-cache-mb <n>    keep flat state (accounts, storage slots, code)\n"
         "                         across blocks, up to <n> MiB: reads ask it before\n"
         "                         mdbx, each commit updates it, an unwind or a diff\n"
-        "                         drops it (default 8192; 0 = off)\n"
+        "                         drops it (default 2048; 0 = off)\n"
         "  --db-trace <dir>\n"
         "                         record state-store reads and write sets to\n"
         "                         <dir>/z6t-<pid>.z6t (docs/host-exec/db-trace.md); needs\n"
@@ -522,7 +522,7 @@ void usage() {
         "  --state-cache-gb <n>   set both caches at once: <n> GiB split as the\n"
         "                         design does (55 percent trie nodes, 36 percent\n"
         "                         flat state and its code; 22 gives 12.1 + 7.9,\n"
-        "                         together less than the 16 + 8 defaults). Pass\n"
+        "                         together less than the 2 + 2 defaults). Pass\n"
         "                         it without --node-cache-mb/--flat-cache-mb:\n"
         "                         those refuse it (exit 2), they do not override\n"
         "                         it. Measured 2026-11-27 at 22 GiB with\n"
@@ -700,7 +700,7 @@ void usage() {
         "                         memory (default 64; 0 = off)\n"
         "  --warm-width <n>       at most <n> threads warm the speculative workers' paths\n"
         "                         at the same moment, the others that are done wait\n"
-        "                         (default 32; 0 = all of them). Each has a read on the\n"
+        "                         (default 64; 0 = all of them). Each has a read on the\n"
         "                         drive: the NVMe answers at its usual latency to some\n"
         "                         16-32 reads in flight and slowly past that\n"
         "                         (docs/host-exec/speed-loop.md). --io-width-choices\n"
@@ -760,7 +760,7 @@ void usage() {
         "                         checks, the version map's inserts, the queued transactions'\n"
         "                         dependency scan and queueing it -- us.parts respec_sw_* inside\n"
         "                         respec_map_us. Costs the sweep ~4 clock reads per transaction\n"
-        "                         (~0.03 ms a block); needs --log-detail on for the parts\n"
+        "                         (~0.03 ms a block); needs --log-detail on for the parts (default on)\n"
         "  --respec-plan-begin-early <on|off|random>\n"
         "                         the re-speculation plan's set-up (the table's round-two slots,\n"
         "                         the maps' room, the callbacks) runs while the spec barrier keeps\n"
@@ -773,7 +773,7 @@ void usage() {
         "                         first capture that has published are prepared for the version map;\n"
         "                         the sweep at the release applies them in transaction order and\n"
         "                         predicts as it always does, so the plan is the flag-off one.\n"
-        "                         Needs --respec. Default off; random: per block, VALID line\n"
+        "                         Needs --respec. Default on; random: per block, VALID line\n"
         "                         sweep_in_wait 0/1, us.parts respec_sw_wait_txs/sw_wait_us (--sweep-meter)\n"
         "  --respec-job-gas <limit|used|random>\n"
         "                         what must be under 3 M gas for a transaction to be run again:\n"
@@ -871,7 +871,7 @@ void usage() {
         "                         with --spec-race-serial and the re-speculation: while\n"
         "                         the pass races a transaction, one thread runs the ones\n"
         "                         after it on the version map; the pass checks what it\n"
-        "                         made first (default off). random: per block, VALID pa\n"
+        "                         made first (default on). random: per block, VALID pa\n"
         "                         0/1; pa_* counters when armed\n"
         "  --walker-never <on|off|random>\n"
         "                         with the re-speculation: from the plan on, one thread\n"
@@ -953,12 +953,12 @@ void usage() {
         "                         how far mdbx scans its free list for a contiguous\n"
         "                         run before growing the file (default 1048576;\n"
         "                         0 = mdbx's own, 1/3 of the database)\n"
-        "  --mdbx-lifo            reclaim newest-freed pages first (MDBX_LIFORECLAIM);\n"
-        "                         with a small augment limit this skirts a damaged\n"
+        "  --mdbx-lifo            reclaim newest-freed pages first (MDBX_LIFORECLAIM), the\n"
+        "                         default; with a small augment limit this skirts a damaged\n"
         "                         GC record, but leaks space on a healthy file\n"
         "  --mdbx-sync-every <n>  a steady point (mdbx_env_sync) every n committed\n"
         "                         blocks, so a power loss costs at most n blocks\n"
-        "                         behind the last one replied VALID (default 64;\n"
+        "                         behind the last one replied VALID (default 8;\n"
         "                         0 = no periodic sync)\n"
         "  --bal                  record the block access list on every block, also below\n"
         "                         Amsterdam (the default records Amsterdam+ blocks only)\n"
@@ -984,11 +984,11 @@ void usage() {
         "                         (default 0 = no cap)\n"
         "  --pool-warm-max-age <n>\n"
         "                         leave out of pre-execution a transaction older than n\n"
-        "                         heads since the pool added it (default 0 = no cap)\n"
+        "                         heads since the pool added it (default 16)\n"
         "  --pool-warm-dump <n>   at a head whose pre-execution budget ran out, log what the\n"
         "                         rounds selected (sender, nonce, tip, gas, age) and, at the\n"
         "                         next head, which of it left the pool; once per n heads\n"
-        "                         (default 0 = off)\n"
+        "                         (default 10)\n"
         "  --mem-pressure-adapt <on|off>\n"
         "                         with a numeric memory.max, watch the cgroup once per block\n"
         "                         (memory.events high/max rate, file-cache refaults against\n"
@@ -1012,7 +1012,7 @@ void usage() {
         "                         every K blocks would not write), and print it as\n"
         "                         \"coalesce\" on the next VALID line. Runs on the commit\n"
         "                         thread: about 1 ms and 10-20 MB, which the next block\n"
-        "                         waits for when blocks come back to back (default off)\n"
+        "                         waits for when blocks come back to back (default on)\n"
         "  --serial-meter <on|off>\n"
         "                         meter the serial pass of a block that has captures\n"
         "                         (--reuse-speculation shadow or on): the time of its\n"
@@ -1111,7 +1111,7 @@ void usage() {
         "                         pre-block state, a nested state-changing call answered\n"
         "                         success and queued. Started at the pass's start for the 4\n"
         "                         heaviest still unpublished, else when the pass reaches\n"
-        "                         one. Cache fills only. Default off; random per block,\n"
+        "                         one. Cache fills only. Default on; random per block,\n"
         "                         VALID line nocap_ahead 0/1, us.parts nocap_ahead_txs/early/\n"
         "                         wide/cut/skip/lat_us/jobs/drop/reads/us/cpu_us/stop_us\n"
         "  --nocap-ahead-threads <n>\n"
@@ -1137,7 +1137,7 @@ void usage() {
         "  --precompile-cache <on|off|random>\n"
         "                         a precompile call priced >= --precompile-cache-min-gas is\n"
         "                         answered from a process-wide cache keyed by its exact input\n"
-        "                         (16 shards, 4096 entries, FIFO); off on a block's re-run. Default off;\n"
+        "                         (16 shards, 4096 entries, FIFO); off on a block's re-run. Default on;\n"
         "                         random per block, VALID line pcache 0/1, us.parts\n"
         "                         pcache_hits/hit_gas/stores (the block's share)\n"
         "  --precompile-cache-min-gas <n>\n"
@@ -1263,6 +1263,7 @@ int main(int argc, char** argv) {
     }
     std::string db_path, jwt_path, addr{"127.0.0.1"};
     HostDb::Options dbo{};
+    dbo.verify_stub_reads = node_defaults::kVerifyStubReads;
     uint16_t port = 8551;
     size_t workers = 4;
     bool emit_witness = true;
@@ -1304,10 +1305,10 @@ int main(int argc, char** argv) {
     bool respec_late_sweep_given = false;
     bool respec_late_sweep_random = false;  // --respec-late-sweep random
     bool never_meter = node_defaults::kNeverMeter;  // --never-meter: the never-queued re-execution's plan reason and lead
-    bool sweep_meter = false;  // --sweep-meter: the plan sweep's split (us.parts respec_sw_*), a meter
+    bool sweep_meter = node_defaults::kSweepMeter;  // --sweep-meter: the plan sweep's split (us.parts respec_sw_*), a meter
     bool respec_plan_begin_early = false, respec_plan_begin_early_random = false,  // --respec-plan-begin-early
         respec_plan_begin_early_given = false;
-    bool sweep_in_wait = false, sweep_in_wait_random = false, sweep_in_wait_given = false;  // --sweep-in-wait
+    bool sweep_in_wait = node_defaults::kSweepInWait, sweep_in_wait_random = false, sweep_in_wait_given = false;  // --sweep-in-wait
     bool read_memo = node_defaults::kReadMemo, read_memo_random = false;  // --read-memo: on by default; an explicit off turns it off
     bool map3_async = node_defaults::kMap3Async;  // --map3-async: the third round's map filled off the engine thread
     bool map3_async_given = false;
@@ -1327,7 +1328,7 @@ int main(int argc, char** argv) {
     std::optional<Knob> loop_code_ref;  // --loop-code-ref: first-touched code bodies and slot notes by reference
     unsigned respec_rounds = node_defaults::kRespecRounds;  // production runs 3; 2-vs-3 is a later measured step (plan step 15)
     bool respec_rounds_given = false;
-    size_t node_cache_mb = 16384;
+    size_t node_cache_mb = node_defaults::kNodeCacheMb;
     bool node_cache_mb_given = false;
 std::string cache_persist;       // --cache-persist <dir>; empty = off
     std::string flat_cache_persist;  // --flat-cache-persist <dir>; empty = off
@@ -1352,7 +1353,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool warm_stream = false, warm_stream_random = false;                         // --warm-stream
     bool warm_join_meter = false;                                                // --warm-join-meter: the pre-root join's warm items
     bool warm_reads_late = false, warm_reads_random = false;                     // --warm-reads
-    size_t flat_cache_mb = 8192;
+    size_t flat_cache_mb = node_defaults::kFlatCacheMb;
     bool flat_cache_mb_given = false;
     bool cache_write_through = false;        // --cache-write-through: rows and nodes in at VALID, not at the commit
     bool cache_targeted_unwind = node_defaults::kCacheTargetedUnwind;  // --cache-targeted-unwind: an unwind restores the keys it names
@@ -1384,7 +1385,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool reuse_per_field = node_defaults::kReusePerField;        // --reuse-per-field: compare a field only where the transaction observed it
     int engine_cpu = -1;
     unsigned pool_prewarm_threads = node_defaults::kPoolPrewarmThreads;
-    uint32_t pool_prewarm_budget = 1024, pool_warm_dump = 0, pool_warm_sender_cap = 0, pool_warm_max_age = 0;
+    uint32_t pool_prewarm_budget = 1024, pool_warm_dump = node_defaults::kPoolWarmDump, pool_warm_sender_cap = 0,
+        pool_warm_max_age = node_defaults::kPoolWarmMaxAge;
     bool pool_warm_rank_first = false;
     double pool_warm_gas_mult = 0;
     bool mem_pressure_adapt = false;
@@ -1395,13 +1397,13 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     // rebuilt file 2026-10-15 -- commits 1.1 s -> 0.2 s against mdbx's own
     // limit (1/3 of the database), file growth 0.13 GB over 30 blocks.
     size_t mdbx_augment_limit = 1u << 20;
-    bool mdbx_lifo = false;
+    bool mdbx_lifo = node_defaults::kMdbxLifo;
     // A steady point every this many committed blocks (HostDb::Options::sync_every,
     // recipe §6.2): a power loss costs at most this many blocks behind the last
     // one replied VALID. 0 = no periodic sync (today's behaviour without the flag).
-    uint32_t mdbx_sync_every = 64;
+    uint32_t mdbx_sync_every = node_defaults::kMdbxSyncEvery;
     bool sync_commit = false;
-    bool coalesce_meter = false;
+    bool coalesce_meter = node_defaults::kCoalesceMeter;
     bool sender_batch_hash = false;  // --sender-batch-hash: unmeasured at block level, off by default
     bool no_reaper = false;
     bool serial_meter = true;
@@ -1420,10 +1422,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool extent_prefault_random = false;  // --extent-prefault random; the open-time mode stays in dbo.extent_prefault
     bool overcap_chains = false, overcap_chains_random = false;
     bool chain_warm = node_defaults::kChainWarm, chain_warm_random = false, chain_warm_given = false;  // --chain-warm
-    bool nocap_ahead = false, nocap_ahead_random = false;  // --nocap-ahead
+    bool nocap_ahead = node_defaults::kNocapAhead, nocap_ahead_random = false;  // --nocap-ahead
     bool nocap_ahead_adapt = false, nocap_ahead_adapt_random = false;  // --nocap-ahead-adapt
     uint64_t nocap_ahead_threads = 16, nocap_ahead_min_gas = 1'000'000, nocap_ahead_wide_at = 32;
-    bool precompile_cache = false, precompile_cache_random = false;  // --precompile-cache
+    bool precompile_cache = node_defaults::kPrecompileCache, precompile_cache_random = false;  // --precompile-cache
     uint64_t precompile_cache_min_gas = 50'000;
     uint64_t chain_warm_min_gas = 1'000'000, chain_warm_chain_gas = 8'000'000;
     bool pool_senders = false, pool_senders_random = false, pool_senders_given = false;  // --pool-senders
@@ -2350,7 +2352,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (spec_race_serial && *spec_race_serial != Knob::Off && (!spec_race || spec_race_reexec_max_gas == 0)) {
         warn("--spec-race-serial has no effect without --spec-race on and --spec-race-reexec-max-gas > 0");
     }
-    if (pass_ahead && *pass_ahead != Knob::Off && spec_race_serial && *spec_race_serial == Knob::Off) {
+    const Knob pass_ahead_k = pass_ahead.value_or(node_defaults::kPassAhead ? Knob::On : Knob::Off);
+    if (pass_ahead_k != Knob::Off && spec_race_serial && *spec_race_serial == Knob::Off) {
         warn("--pass-ahead has no effect without --spec-race-serial");
     }
     if ((exec_start_cap_ms != 0) + exec_start_cap_us_given + !exec_start_cap_us_choices.empty() > 1) {
@@ -2736,7 +2739,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.fixed_off_path_random = fixed_off_path == Knob::Random;
     pc.spec_race_serial = knob_or(spec_race_serial, node_defaults::kSpecRaceSerial) == Knob::On;
     pc.spec_race_serial_random = spec_race_serial == Knob::Random;
-    pc.pass_ahead = pass_ahead == Knob::On;  // default off
+    pc.pass_ahead = knob_or(pass_ahead, node_defaults::kPassAhead) == Knob::On;
     pc.pass_ahead_random = pass_ahead == Knob::Random;
     pc.walker_never = walker_never == Knob::On;  // default off
     pc.walker_never_random = walker_never == Knob::Random;
@@ -2868,6 +2871,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.catchup_commit_mem_auto = catchup_commit_mem_auto;
     if (print_effective_config) {  // the resolved feature settings, for diffing two command lines; exits before any open
         const auto pr = [](const char* k, auto v) { std::printf("%s=%llu\n", k, static_cast<unsigned long long>(v)); };
+        const auto prg = [](const char* k, double v) { std::printf("%s=%.6g\n", k, v); };
         const auto u = [](auto e) { return static_cast<uint64_t>(e); };
         pr("absent_filter", u(pc.absent_filter));
         pr("acct_fold_deletes", pc.acct_fold_deletes);
@@ -2885,6 +2889,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("nocap_ahead_wide_at", pc.nocap_ahead_wide_at);
         pr("pool_senders", pc.pool_senders + 2 * pc.pool_senders_random);
         pr("coalesce_meter", pc.coalesce_meter);
+        pr("never_meter", pc.never_meter);
+        pr("serial_meter", pc.serial_meter);
+        pr("read_meter", pc.read_meter);
+        pr("p4_double_read", pc.p4_double_read);
         pr("code_readahead", pc.code_readahead + 2 * pc.code_readahead_random);
         pr("early_storage_fold", pc.early_storage_fold);
         pr("emit_witness", pc.emit_witness);
@@ -2946,10 +2954,22 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("warm_reads", pc.warm_reads_late + 2 * pc.warm_reads_random);
         pr("warm_stream", pc.warm_stream + 2 * pc.warm_stream_random);
         pr("warm_width", pc.warm_width);
+        pr("warm_snap_io", static_cast<unsigned>(pc.warm_snap_io));
+        pr("warm_refill", pc.warm_refill);
+        pr("warm_refill_threads", pc.warm_refill_threads);
+        pr("warm_refill_slot_window", pc.warm_refill_slot_window);
+        pr("warm_refill_paths", pc.warm_refill_paths);
+        pr("fill_warm", pc.fill_warm);
+        pr("fill_warm_free_bytes", pc.fill_warm_free_bytes);
+        pr("fill_warm_max_bytes", pc.fill_warm_max_bytes);
+        prg("fill_warm_mibps", pc.fill_warm_mibps);
+        prg("fill_warm_psi", pc.fill_warm_psi);
+        pr("cache_policy", static_cast<unsigned>(pc.cache_policy));
         pr("warm_yield", pc.warm_yield + 2 * pc.warm_yield_random);
         pr("warm_join_meter", pc.warm_join_meter);
         pr("witness_defer", pc.witness_defer);
         pr("write_hash_nodes", dbo.write_hash_nodes);
+        pr("verify_stub_reads", dbo.verify_stub_reads);
         std::printf("warm_record=%s\n", pc.warm_record.c_str());
         return 0;
     }

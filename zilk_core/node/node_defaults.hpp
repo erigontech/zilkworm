@@ -29,10 +29,25 @@ inline constexpr bool kRespec = true;
 inline constexpr unsigned kRespecThreads = 8;
 inline constexpr unsigned kRespecWaitUs = 1000;
 inline constexpr unsigned kRespecRounds = 3;
-inline constexpr unsigned kPrefetchThreads = 32;
+inline constexpr unsigned kPrefetchThreads = 64;
 inline constexpr unsigned kPrewarmThreads = 64;
-inline constexpr unsigned kWarmWidth = 32;
+inline constexpr unsigned kWarmWidth = 64;
 inline constexpr unsigned kPoolPrewarmThreads = 16;
+// Flags folded into the defaults at the record's value (fold phase P1, 2026-12-13).
+inline constexpr bool kNocapAhead = true;
+inline constexpr bool kPrecompileCache = true;
+inline constexpr bool kSweepInWait = true;
+inline constexpr bool kPassAhead = true;
+inline constexpr uint32_t kPoolWarmMaxAge = 16;
+inline constexpr bool kCoalesceMeter = true;
+inline constexpr bool kSweepMeter = true;
+inline constexpr uint32_t kPoolWarmDump = 10;
+// Node options outside Config (the store and the caches).
+inline constexpr bool kMdbxLifo = true;
+inline constexpr uint32_t kMdbxSyncEvery = 8;
+inline constexpr uint32_t kNodeCacheMb = 2048;
+inline constexpr uint32_t kFlatCacheMb = 2048;
+inline constexpr bool kVerifyStubReads = true;
 // Node A's feature switches (test1 2G config + fable1210c), result-identical by their reviews.
 inline constexpr bool kAcctFoldDeletes = true;
 inline constexpr bool kFoldParts = true;
@@ -98,6 +113,14 @@ inline void apply(BlockPipeline::Config& pc) noexcept {
     pc.cache_targeted_unwind = kCacheTargetedUnwind;
     pc.absent_filter = kAbsentFilter;
     pc.read_memo = kReadMemo;
+    pc.nocap_ahead = kNocapAhead;
+    pc.precompile_cache = kPrecompileCache;
+    pc.sweep_in_wait = kSweepInWait;
+    pc.pass_ahead = kPassAhead;
+    pc.pool_warm_max_age = kPoolWarmMaxAge;
+    pc.pool_warm_dump = kPoolWarmDump;
+    pc.coalesce_meter = kCoalesceMeter;
+    pc.sweep_meter = kSweepMeter;
 }
 
 //! z6m_node's quiet demotions of a default that cannot run, for a Config filled by apply() and then edited (the runner's flags).
