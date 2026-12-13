@@ -26,6 +26,7 @@
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/dev/parallel_folds.hpp>
 #include <zilk_core/node/block_outcome.hpp>
+#include <zilk_core/node/cap_adapt.hpp>
 #include <zilk_core/node/nocap_ahead.hpp>
 #include <zilk_core/node/ancestor_cache.hpp>
 #include <zilk_core/node/absence_filter.hpp>
@@ -380,6 +381,10 @@ class BlockPipeline {
         //! entries go first. Percent of the cache's own budget; 0 (the
         //! default) = no cap, today's behaviour. The account trie is exempt.
         size_t cache_owner_cap_pct{0};
+        //! --exec-start-cap: fixed (the ms/us/choices cap, today's behaviour), random (a uniform draw from CapAdapt's
+        //! levels per block), adapt (a level learned per gas bucket), adapt-ab (per block either adapt's level or the
+        //! fixed cap): CapMode and the choice in cap_adapt.hpp. All but fixed leave cap_arm/cap_level/cap_bucket.
+        CapMode exec_start_cap{CapMode::kFixed};
         //! Release the serial execution once the speculative pass has run this long, instead of waiting for the
         //! slowest worker; the rest keep running alongside it. With the race (--spec-race) the release is at this
         //! cap (4 ms when it is unset). 0 = no cap.
@@ -1272,6 +1277,7 @@ class BlockPipeline {
     //! take the readers from it.
     std::unique_ptr<CertainPrefetch> certain_;
     std::unique_ptr<BlockReadMemo> read_memo_;  //!< --read-memo (null off)
+    CapAdapt cap_adapt_;  //!< --exec-start-cap adapt: the per-(gas bucket, level) scores, carried across blocks
     //! --spec-scout auto: ScoutAuto::pack of the state scout_auto_step keeps over the blocks so far.
     std::atomic<uint64_t> scout_auto_{0};
     std::mutex certain_skip_mu_;

@@ -105,7 +105,9 @@ inline void demote(BlockPipeline::Config& pc, unsigned parallel_folds) noexcept 
     if (pc.reuse_mode != 0 && pc.prewarm_threads <= 1) pc.reuse_mode = 0;
     if (pc.spec_race && pc.reuse_mode != 2) pc.spec_race = false;
     if (!pc.spec_race) pc.spec_race_reexec_max_gas = 0;
-    if (pc.spec_race && !pc.exec_start_cap_us && pc.exec_start_cap_ms == 0 && pc.exec_start_cap_us_choices.empty())
+    // random and adapt draw their own cap; adapt-ab's fixed arm keeps the race's default.
+    if (pc.exec_start_cap != CapMode::kRandom && pc.exec_start_cap != CapMode::kAdapt && pc.spec_race &&
+        !pc.exec_start_cap_us && pc.exec_start_cap_ms == 0 && pc.exec_start_cap_us_choices.empty())
         pc.exec_start_cap_us = kExecStartCapUs;
     if (pc.root_writes_only && !pc.witness_defer && pc.emit_witness) pc.root_writes_only = false;
     if (pc.parallel_account_fold && parallel_folds == 0) pc.parallel_account_fold = false;

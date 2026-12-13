@@ -38,6 +38,7 @@
 #include <zilk_core/core/protocol/validation.hpp>  // pre_validate_transaction
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/core/types/transaction.hpp>
+#include <zilk_core/node/cap_adapt.hpp>
 #include <zilk_core/node/nocap_ahead.hpp>
 #include <zilk_core/node/arm_draw.hpp>
 #include <zilk_core/node/block_pipeline.hpp>  // BlockPipeline (Config, TestHooks, Outcome), AncestorSet
@@ -118,6 +119,7 @@ inline std::optional<uint32_t> exec_cap_us_for(const BlockPipeline::Config& c, u
     if (c.exec_start_cap_us_choices.empty()) return c.exec_start_cap_us;
     return c.exec_start_cap_us_choices[exec_start_cap_arm(number, c.exec_start_cap_us_choices.size())];
 }
+
 
 //! --io-width-choices: the block's cap on the prefetch readers and warm threads that take work (its own salted hash of
 //! the number); 0: no cap, every thread, as without the flag.
@@ -259,7 +261,7 @@ struct SpecPass {
              std::vector<evmc::bytes32>& skip_source, std::vector<prefetch::PathJob>& jobs,
              std::optional<SpecChains>& chains, prefetch::NodeCache& cache, std::optional<silkworm::ReuseTable>& table,
              std::optional<prefetch::WarmQueue>& queue, std::optional<prefetch::WarmQueue>& queue_late,
-             std::optional<silkworm::RespecRun>& rerun,
+             std::optional<silkworm::RespecRun>& rerun, CapAdapt& cap_adapt_ref,
              const std::shared_ptr<const AncestorSet>& ancestors, const HostDb::Overlay* overlay_p)
         : prewarm_launcher{launcher},
           respec_launcher{respec_thread},
@@ -270,6 +272,7 @@ struct SpecPass {
           block{blk},
           flat_reader{flat},
           out{outcome},
+          cap_adapt{cap_adapt_ref},
           shared{cross_cache},
           skip_prewarm{skip_source},
           spec_jobs{jobs},
@@ -412,6 +415,7 @@ struct SpecPass {
     Block& block;
     const FlatCache::Reader& flat_reader;
     BlockPipeline::Outcome& out;
+    CapAdapt& cap_adapt;  //!< --exec-start-cap adapt: the pipeline's learning state, carried across blocks
     prefetch::SharedNodeCache* shared{nullptr};  //!< the cross-block cache, or null (the warming reads it, so does the prefetch)
     std::vector<evmc::bytes32>& skip_prewarm;  //!< the pipeline's queue of heads already warmed (the launch consumes it)
     std::vector<prefetch::PathJob>& spec_jobs;  //!< the workers' read set (prefetch consumes it after the join)
