@@ -1146,7 +1146,7 @@ void EngineApi::print_valid_line(const NoteJob& job) {
     const uint64_t gas_used = job.gas_used;
     const BlockPipeline::SharedNodesIo& sload = job.sload;
     const size_t pool_hits = job.pool_hits, pool_warmed = job.pool_warmed, tx_count = job.tx_count;
-    const bool detail = job.detail, fast = job.fast, scanned = job.scanned;
+    const bool detail = job.detail, scanned = job.scanned;
     sys_println("{\"newPayload\":\"VALID\",\"block\":" +
                                 std::to_string(job.head_number) +
                                 ",\"arrival_lag_ms\":" + std::to_string(lag) +
@@ -2941,7 +2941,6 @@ std::string EngineApi::handle(std::string_view body) {
                 job.pool_included = std::move(pool_included);
                 job.sload = pipe_.shared_nodes_load();
                 job.detail = true;
-                job.sax = payload_sax_;
                 job.scanned = scanned;
                 job.scan_random = payload_scan_random_;
                 job.observer = outcome_observer_;
