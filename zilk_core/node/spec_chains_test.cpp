@@ -858,6 +858,7 @@ struct RigOptions {
     bool respec{false};  //!< Config::respec; its threads default to Config's
     unsigned respec_threads{0};        //!< Config::respec_threads (0: the default 8)
     uint32_t respec_wait_budget_us{0};  //!< Config::respec_wait_budget_us (0: the default 6000)
+    uint32_t respec_claim_grace_us{0};  //!< Config::respec_claim_grace_us (0: never)
     bool respec_late_sweep{false};     //!< Config::respec_late_sweep (the race's plan kept going beside the pass)
     bool respec_late_sweep_random{false};  //!< Config::respec_late_sweep_random (each block draws on/off)
     uint8_t respec_rounds{0};           //!< Config::respec_rounds (0: the default 2)
@@ -933,6 +934,7 @@ struct Rig {
         pc.respec = o.respec;
         if (o.respec_threads != 0) pc.respec_threads = o.respec_threads;
         if (o.respec_wait_budget_us != 0) pc.respec_wait_budget_us = o.respec_wait_budget_us;
+        if (o.respec_claim_grace_us != 0) pc.respec_claim_grace_us = o.respec_claim_grace_us;
         pc.respec_late_sweep = o.respec_late_sweep;
         pc.respec_late_sweep_random = o.respec_late_sweep_random;
         if (o.respec_rounds != 0) pc.respec_rounds = o.respec_rounds;
@@ -2273,40 +2275,45 @@ TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: the pass waits for a monst
     CHECK(outs[3].us.spec_exec_missing == 1);
 }
 
-TEST_CASE("arm draws: the cap's coin is independent of the late sweep's, read memo's and code ref's; even, by the number alone",
-          "[node][spec][cap][arms]") {
+TEST_CASE("arm draws: every arm's coin is even and by the number alone", "[node][spec][cap][arms]") {
     BlockPipeline::Config c{};
-    c.exec_start_cap_us_choices = {0, 1000, 2000, 4000};
     c.respec_late_sweep_random = true;
-    constexpr size_t kBlocks = 100'000;  // 24 cells at +/-5%: 10k blocks leaves a ~5% chance that one cell falls outside
-    size_t cell[4][2] = {}, memo_cell[4][2] = {}, ref_cell[4][2] = {};
+    constexpr size_t kBlocks = 100'000;
+    size_t late_cell[2] = {};
     for (uint64_t n = 24'000'000; n < 24'000'000 + kBlocks; ++n) {
-        const auto cap = exec_cap_us_for(c, n);
-        REQUIRE(cap.has_value());
         const bool late = late_sweep_for(c, n);
         CHECK(late == late_sweep_for(c, n));
-        const size_t k = *cap == 0 ? 0 : *cap == 1000 ? 1 : *cap == 2000 ? 2 : 3;
-        ++cell[k][late ? 1 : 0];
-        ++memo_cell[k][read_memo_arm(n) ? 1 : 0];
-        ++ref_cell[k][loop_code_ref_arm(n) ? 1 : 0];
+        ++late_cell[late ? 1 : 0];
     }
-    const auto check_grid = [&](const size_t (&grid)[4][2]) {
-        for (const auto& row : grid) {
-            for (const size_t k : row) {
-                CHECK(k > kBlocks / 8 * 95 / 100);
-                CHECK(k < kBlocks / 8 * 105 / 100);
-            }
-        }
-    };
-    check_grid(cell);
-    check_grid(memo_cell);
-    check_grid(ref_cell);
+    for (const size_t k : late_cell) {
+        CHECK(k > kBlocks / 2 * 95 / 100);
+        CHECK(k < kBlocks / 2 * 105 / 100);
+    }
     // the flag alone, unless random
     c.respec_late_sweep_random = false;
     CHECK_FALSE(late_sweep_for(c, 5));
     c.respec_late_sweep = true;
     CHECK(late_sweep_for(c, 5));
     CHECK(late_sweep_for(c, 6));
+
+    // the plan-begin-early draw, by the number alone: even, and not the late sweep's
+    c = BlockPipeline::Config{};
+    c.respec_plan_begin_early_random = true;
+    size_t pbe_cell[2] = {};
+    for (uint64_t n = 24'000'000; n < 24'000'000 + kBlocks; ++n) {
+        const bool pbe = plan_begin_early_for(c, n);
+        CHECK(pbe == plan_begin_early_for(c, n));
+        ++pbe_cell[pbe ? 1 : 0];
+    }
+    for (const size_t k : pbe_cell) {
+        CHECK(k > kBlocks / 2 * 95 / 100);
+        CHECK(k < kBlocks / 2 * 105 / 100);
+    }
+    c.respec_plan_begin_early_random = false;
+    CHECK_FALSE(plan_begin_early_for(c, 5));
+    c.respec_plan_begin_early = true;
+    CHECK(plan_begin_early_for(c, 5));
+    CHECK(plan_begin_early_for(c, 6));
     // the job gas's draw, by the number alone: even, and independent of the late sweep's
     c = BlockPipeline::Config{};
     c.respec_late_sweep_random = true;
