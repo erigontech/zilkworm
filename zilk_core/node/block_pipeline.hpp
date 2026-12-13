@@ -323,9 +323,6 @@ class BlockPipeline {
         //! --respec-job-gas random: each block draws limit/used (a hash of its number); its VALID line says which (job_gas).
         //! Wins over respec_job_gas_used.
         bool respec_job_gas_random{false};
-        //! --sweep-meter: the plan's sweep metered (us.parts respec_sw_*, four spans of respec_map_us). Default off:
-        //! the reading costs the sweep ~4 clock reads per transaction (~0.03 ms a block).
-        bool sweep_meter{false};
         //! How many rounds the re-speculation runs (respec.hpp). 2 (the default): the predicted conflicts are run once
         //! more, against the state the first captures are predicted to leave, and the serial pass tries those second
         //! captures first -- what it has always done. 3: the second captures that the serial pass will find stale are
@@ -477,8 +474,8 @@ class BlockPipeline {
         //! the pressure figures on the VALID line (mem_pressure.hpp).
         bool mem_pressure_adapt{false};
         //! --pool-warm-dump n: at a head whose prewarm budget ran out, print what the rounds selected
-        //! (pool_warm_dump.hpp), at most once per n heads, and at the next head which of it left the pool. 0 off.
-        uint32_t pool_warm_dump{0};
+        //! (pool_warm_dump.hpp), at most once per n heads, and at the next head which of it left the pool.
+        uint32_t pool_warm_dump{10};
         std::function<void(const std::string&)> pool_warm_dump_sink;  //!< test only: default is the log
         //! --absent-filter off|on|verify: the absence filter over the store's flat
         //! keys (absence_filter.hpp). on: a flat-cache miss it answers "absent"

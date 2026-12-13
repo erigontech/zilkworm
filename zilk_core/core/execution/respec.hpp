@@ -1282,7 +1282,7 @@ class RespecRun {
             if (prepared_[i] != 0) continue;
             const TxCapture* cap = table_.ready(i);
             if (cap == nullptr) continue;
-            const auto t0 = respec_detail::meter_mark(sw_meter_);
+            const auto t0 = respec_detail::meter_mark(true);
             try {
                 prep_[i] = map_.prepare(i, *cap);
                 prepared_[i] = 1;
@@ -1392,8 +1392,6 @@ class RespecRun {
 
     //! --sweep-meter: the plan sweep's split (us.parts respec_sw_*), ns, the plan's own sweep only (not the late one).
     //! Call before plan(). Off: the sweep reads no clock. On: ~4 clock reads per transaction (~0.03 ms a block).
-    void set_sweep_meter(bool v) noexcept { sw_meter_ = v; }
-    bool sweep_meter() const noexcept { return sw_meter_; }
     uint64_t sw_pred_ns() const noexcept { return sw_pred_ns_; }    //!< the read checks (predict_body)
     uint64_t sw_add_ns() const noexcept { return sw_add_ns_; }      //!< the map's inserts (add_versions, predict_add's or add's)
     uint64_t sw_deps_ns() const noexcept { return sw_deps_ns_; }    //!< the queued transactions' dependency scan
@@ -1431,11 +1429,11 @@ class RespecRun {
                 // the state before the transaction and leaves what the pass already said standing.
                 VersionMap::Spans spans;
                 p = map_.predict_add(tx, *cap, block_.transactions[cursor_], table_.per_field,
-                                     sw_meter_ ? &spans : nullptr, prep);  // --sweep-meter: checks and inserts apart
+                                     &spans, prep);  // the sweep's own split (us.parts respec_sw_*)
                 sw_pred_ns_ += spans.pred_ns;
                 sw_add_ns_ += spans.add_ns;
             } else {
-                const auto t_pred = respec_detail::meter_mark(sw_meter_);
+                const auto t_pred = respec_detail::meter_mark(true);
                 p = map_.predict(tx, *cap, block_.transactions[cursor_], table_.per_field);
                 sw_pred_ns_ += respec_detail::meter_since(t_pred);
             }
@@ -1443,7 +1441,7 @@ class RespecRun {
             if (p.conflict && !p.unmodelled && job_gas_ok(block_.transactions[cursor_], *cap)) {
                 // It runs after every writer it read from that is itself predicted to conflict, and only if each of them
                 // will be run (else what it reads from them is the stale value).
-                const auto t_deps = respec_detail::meter_mark(sw_meter_);
+                const auto t_deps = respec_detail::meter_mark(true);
                 queue = p.deps.size() <= kMaxDeps &&
                         std::all_of(p.deps.begin(), p.deps.end(), [&](uint32_t d) { return queued_[d] != 0; });
                 sw_deps_ns_ += respec_detail::meter_since(t_deps);
@@ -1458,7 +1456,7 @@ class RespecRun {
             if (cm_on_ && (p.conflict || !p.deps.empty())) chain_note(tx, p);
             if (queue) {
                 if (by_used_ && block_.transactions[cursor_].gas_limit > kMaxJobGas) gas_in_.fetch_add(1, std::memory_order_relaxed);
-                const auto t_jobs = respec_detail::meter_mark(sw_meter_);
+                const auto t_jobs = respec_detail::meter_mark(true);
                 queued_[cursor_] = 1;
                 jobs_.push_back(tx);
                 deps_.insert(deps_.end(), p.deps.begin(), p.deps.end());
@@ -1466,7 +1464,7 @@ class RespecRun {
                 sw_jobs_ns_ += respec_detail::meter_since(t_jobs);
             }
             if (!late_sweep_) {
-                const auto t_add = respec_detail::meter_mark(sw_meter_);
+                const auto t_add = respec_detail::meter_mark(true);
                 map_.add(tx, *cap, p.conflict, prep);  // predict_add did this one already
                 sw_add_ns_ += respec_detail::meter_since(t_add);
             }
@@ -2273,7 +2271,6 @@ class RespecRun {
     uint64_t late_ns_{0};    //!< the time the sweep took (plan's sweep alone in the early mode)
     uint64_t late_sweep_ns_{0};      //!< the time the late sweep spent beside the pass (0 without the flag)
     // --sweep-meter: the plan sweep's split (written by sweep_from alone, one thread).
-    bool sw_meter_{false};
     uint64_t sw_pred_ns_{0}, sw_add_ns_{0}, sw_deps_ns_{0}, sw_jobs_ns_{0};
     // --log-detail chain meter, written by the plan's sweep only: noted txs, 1 = uncertain-only, their deps (CSR).
     bool cm_on_{false}, cm_ok_{true};

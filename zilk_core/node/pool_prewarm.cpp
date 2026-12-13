@@ -23,7 +23,7 @@
 #include <zilk_core/core/protocol/rule_set.hpp>  // rule_set_factory
 #include <zilk_core/core/rlp/decode.hpp>
 #include <zilk_core/node/db_trace.hpp>            // --db-trace roles
-#include <zilk_core/node/pool_warm_dump.hpp>  // --pool-warm-dump
+#include <zilk_core/node/pool_warm_dump.hpp>  // Config::pool_warm_dump
 #include <zilk_core/print.hpp>                  // sys_println
 #include <zilk_core/node/host_backend_db.hpp>  // DbHostBackend
 #include <zilk_core/node/spec_buckets.hpp>  // SpecBuckets, the round's split
@@ -114,7 +114,7 @@ void BlockPipeline::pool_loop_() {
         for (const auto& e : entries) {
             if (e->warmed_at == head.number) continue;
             cold_gas += e->tx.gas_limit;
-            if (cfg_.pool_warm_dump > 0) cold.push_back(e);
+            cold.push_back(e);
         }
         const auto t0 = clock::now();
         pool_round_.store(true, std::memory_order_relaxed);
@@ -276,7 +276,7 @@ void BlockPipeline::pool_loop_() {
                 gas_left -= std::min(gas_left, cold_gas);
                 if (gas_left < 21000) budget_left = 0;  // not even a transfer fits: the head is done
             }
-            if (cfg_.pool_warm_dump > 0) {
+            {
                 head_sel.insert(head_sel.end(), cold.begin(), cold.end());
                 if (budget_left == 0 && !landed_due &&
                     (last_dump_head == 0 || head.number >= last_dump_head + cfg_.pool_warm_dump)) {

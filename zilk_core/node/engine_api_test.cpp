@@ -1285,7 +1285,6 @@ TEST_CASE("node_defaults::apply sets the node's speed features on a bare Config"
     CHECK(pc.precompile_cache);
     CHECK(pc.sweep_in_wait);
     CHECK(pc.pass_ahead);
-    CHECK(pc.sweep_meter);
     CHECK(node_defaults::kMdbxLifo);
     CHECK(node_defaults::kMdbxSyncEvery == 8);
     CHECK(node_defaults::kNodeCacheMb == 2048);

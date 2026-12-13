@@ -39,8 +39,6 @@ inline constexpr bool kPrecompileCache = true;
 inline constexpr bool kSweepInWait = true;
 inline constexpr bool kPassAhead = true;
 inline constexpr uint32_t kPoolWarmMaxAge = 16;
-inline constexpr bool kSweepMeter = true;
-inline constexpr uint32_t kPoolWarmDump = 10;
 // Node options outside Config (the store and the caches).
 inline constexpr bool kMdbxLifo = true;
 inline constexpr uint32_t kMdbxSyncEvery = 8;
@@ -115,8 +113,6 @@ inline void apply(BlockPipeline::Config& pc) noexcept {
     pc.sweep_in_wait = kSweepInWait;
     pc.pass_ahead = kPassAhead;
     pc.pool_warm_max_age = kPoolWarmMaxAge;
-    pc.pool_warm_dump = kPoolWarmDump;
-    pc.sweep_meter = kSweepMeter;
 }
 
 //! z6m_node's quiet demotions of a default that cannot run, for a Config filled by apply() and then edited (the runner's flags).

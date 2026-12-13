@@ -3565,7 +3565,7 @@ TEST_CASE("BlockPipeline in no-commit mode defers the witness and runs root-writ
     CAPTURE(defer_mode);
     TxRig ref{"nc_ref", kAmple, false, true, true, 0, true, 2, 0, true, 2, defer_mode, true};
     // With the pool: its prewarm rounds read the overlay while the commit thread appends to it.
-    TxRig nc{"nc_nc", kAmple, true, true, true, 0, true, 2, 0, true, 2, defer_mode, true, true,
+    TxRig nc{"nc_nc", kAmple, true, true, 0, true, 2, 0, true, 2, defer_mode, true, true,
              [](BlockPipeline::Config& c) {
                  c.catchup_commit_batch = 0;
                  c.keep_witness = 32;
@@ -3781,7 +3781,6 @@ TEST_CASE("BlockPipeline with --sweep-in-wait on applies the state the flag-off 
     auto tune = [](bool on) {
         return [on](BlockPipeline::Config& pc) {
             pc.sweep_in_wait = on;
-            pc.sweep_meter = on;  // --sweep-meter: the wait's own count, to see the preparing ran
         };
     };
     // A speculative worker that is slow to begin each transaction (100 us): the barrier holds while captures publish,
@@ -3858,7 +3857,6 @@ TEST_CASE("BlockPipeline with --sweep-in-wait on, the race and the late sweep ap
             pc.spec_race = true;          // the plan starts with captures still to come (node A)
             pc.respec_late_sweep = true;  // and fills a map the rounds' threads read: predict_add, under the lock
             pc.sweep_in_wait = on;
-            pc.sweep_meter = on;
         };
     };
     const auto slow = [](uint32_t) { std::this_thread::sleep_for(std::chrono::microseconds(100)); };
@@ -5965,7 +5963,7 @@ TEST_CASE("--sweep-meter: the plan sweep's split is on the VALID line and inside
     TxPair pair{kAmple, /*with_pool=*/false, /*fallback_every=*/0, /*respec=*/true, /*reuse_mode=*/2,
                  /*respec_delay_us=*/0, BlockPipeline::Config{}.parallel_account_fold, /*respec_rounds=*/2,
                  /*witness_defer=*/0, /*log_detail=*/true,
-                 [](BlockPipeline::Config& c) { c.sweep_meter = true; }};
+                 [](BlockPipeline::Config& c) { (void)c; }};
     std::mt19937_64 rng{17};
     std::vector<silkworm::Withdrawal> fund;
     for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
@@ -6212,7 +6210,7 @@ TEST_CASE("BlockPipeline root-writes-only: the verdict's refold finding a fault 
     const FoldThreads fold_threads{0};
     const int seam = GENERATE(0, 1, 2);
     CAPTURE(seam);
-    TxRig rig{"refold_seam", 0, false, true, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true, true,
+    TxRig rig{"refold_seam", 0, false, true, 0, false, 1, 0, true, 2, 2, /*root_writes_only=*/true, true,
               [](BlockPipeline::Config& pc) { pc.ancestor_cache = false; }};
     const Signer from{41};
     uint64_t number = 1;
@@ -6286,7 +6284,7 @@ TEST_CASE("BlockPipeline with --code-readahead on answers and commits as it does
         TxRig off, on;
         Pair()
             : off{"code_ra_off", 0, false, false},
-              on{"code_ra_on", 0, false, false, true, 0, false, 2, 0,
+              on{"code_ra_on", 0, false, false, 0, false, 2, 0,
                  BlockPipeline::Config{}.parallel_account_fold, 2, 0, false, true,
                  [](BlockPipeline::Config& pc) { pc.code_readahead = true; }} {}
     } rig;

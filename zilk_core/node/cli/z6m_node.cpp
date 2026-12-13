@@ -316,6 +316,9 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--serial-meter", "on", nullptr,
      "the serial pass's lap meter is always on: 0.02 ms a block, and the analysis ranks the re-executions by it"},
     {"--fa-episode-us", "1500", nullptr, "the episode label's threshold is 1500 us (the record's value)"},
+    {"--sweep-meter", "on", nullptr,
+     "the plan sweep's split is always metered: 0.013 ms a block on the rig, and sweep-in-wait's map part reads it"},
+    {"--pool-warm-dump", "10", nullptr, "the pool's warm selection is dumped every 10 heads (the record's value)"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -756,12 +759,6 @@ void usage() {
         "                         grows the plan by is checked like any other: a late or wrong\n"
         "                         prediction wastes work, never the block. random: each block draws\n"
         "                         on/off (a hash of its number); its VALID line has late_sweep 0/1\n"
-        "  --sweep-meter <on|off>\n"
-        "                         meter only (default off): the plan's sweep split into its read\n"
-        "                         checks, the version map's inserts, the queued transactions'\n"
-        "                         dependency scan and queueing it -- us.parts respec_sw_* inside\n"
-        "                         respec_map_us. Costs the sweep ~4 clock reads per transaction\n"
-        "                         (~0.03 ms a block); needs --log-detail on for the parts (default on)\n"
         "  --respec-plan-begin-early <on|off|random>\n"
         "                         the re-speculation plan's set-up (the table's round-two slots,\n"
         "                         the maps' room, the callbacks) runs while the spec barrier keeps\n"
@@ -775,7 +772,7 @@ void usage() {
         "                         the sweep at the release applies them in transaction order and\n"
         "                         predicts as it always does, so the plan is the flag-off one.\n"
         "                         Needs --respec. Default on; random: per block, VALID line\n"
-        "                         sweep_in_wait 0/1, us.parts respec_sw_wait_txs/sw_wait_us (--sweep-meter)\n"
+        "                         sweep_in_wait 0/1, us.parts respec_sw_wait_txs/sw_wait_us\n"
         "  --respec-job-gas <limit|used|random>\n"
         "                         what must be under 3 M gas for a transaction to be run again:\n"
         "                         the gas it declares (default limit) or the gas its first\n"
@@ -986,10 +983,6 @@ void usage() {
         "  --pool-warm-max-age <n>\n"
         "                         leave out of pre-execution a transaction older than n\n"
         "                         heads since the pool added it (default 16)\n"
-        "  --pool-warm-dump <n>   at a head whose pre-execution budget ran out, log what the\n"
-        "                         rounds selected (sender, nonce, tip, gas, age) and, at the\n"
-        "                         next head, which of it left the pool; once per n heads\n"
-        "                         (default 10)\n"
         "  --mem-pressure-adapt <on|off>\n"
         "                         with a numeric memory.max, watch the cgroup once per block\n"
         "                         (memory.events high/max rate, file-cache refaults against\n"
@@ -1281,7 +1274,6 @@ int main(int argc, char** argv) {
     bool respec_late_sweep = node_defaults::kRespecLateSweep;  // --respec-late-sweep: the plan's sweep kept going after the cap
     bool respec_late_sweep_given = false;
     bool respec_late_sweep_random = false;  // --respec-late-sweep random
-    bool sweep_meter = node_defaults::kSweepMeter;  // --sweep-meter: the plan sweep's split (us.parts respec_sw_*), a meter
     bool respec_plan_begin_early = false, respec_plan_begin_early_random = false,  // --respec-plan-begin-early
         respec_plan_begin_early_given = false;
     bool sweep_in_wait = node_defaults::kSweepInWait, sweep_in_wait_random = false, sweep_in_wait_given = false;  // --sweep-in-wait
@@ -1358,7 +1350,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool reuse_per_field = node_defaults::kReusePerField;        // --reuse-per-field: compare a field only where the transaction observed it
     int engine_cpu = -1;
     unsigned pool_prewarm_threads = node_defaults::kPoolPrewarmThreads;
-    uint32_t pool_prewarm_budget = 1024, pool_warm_dump = node_defaults::kPoolWarmDump, pool_warm_sender_cap = 0,
+    uint32_t pool_prewarm_budget = 1024, pool_warm_sender_cap = 0,
         pool_warm_max_age = node_defaults::kPoolWarmMaxAge;
     bool pool_warm_rank_first = false;
     double pool_warm_gas_mult = 0;
@@ -1882,12 +1874,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             respec_late_sweep_random = *k == Knob::Random;
             respec_late_sweep_given = true;
         }
-        else if (a == "--sweep-meter") {
-            const std::string v = next("--sweep-meter");
-            if (v == "on") sweep_meter = true;
-            else if (v == "off") sweep_meter = false;
-            else { std::fprintf(stderr, "--sweep-meter: on or off\n"); return 2; }
-        }
         else if (a == "--respec-plan-begin-early") {
             const std::string v = next("--respec-plan-begin-early");
             const auto k = parse_knob(v, true);
@@ -2078,7 +2064,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (!dbl_flag("--pool-warm-gas-mult", next("--pool-warm-gas-mult"), 0.0, 100.0, pool_warm_gas_mult)) return 2;
         }
         else if (a == "--pool-warm-max-age") { if (!num("--pool-warm-max-age", pool_warm_max_age, 0, kAnyValue)) return 2; }
-        else if (a == "--pool-warm-dump") { if (!num("--pool-warm-dump", pool_warm_dump, 0, kAnyValue)) return 2; }
         else if (a == "--pool-prewarm-budget") { if (!num("--pool-prewarm-budget", pool_prewarm_budget, 1, kAnyValue)) return 2; }
         else if (a == "--mem-pressure-adapt") {
             const std::string v = next("--mem-pressure-adapt");
@@ -2388,9 +2373,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (!respec &&
         (respec_threads_given || respec_wait_us != node_defaults::kRespecWaitUs || respec_rounds_given ||
          respec_claim_grace_us_given || respec_late_sweep_given || map3_async_given ||
-         fed_defer_given || respec_job_gas_given || sweep_meter || sweep_in_wait_given)) {
+         fed_defer_given || respec_job_gas_given || sweep_in_wait_given)) {
         warn("--respec-threads, --respec-wait-us, --respec-rounds, --respec-claim-grace-us, "
-             "--respec-late-sweep, --map3-async, --fed-defer, --respec-job-gas, --sweep-meter "
+             "--respec-late-sweep, --map3-async, --fed-defer, --respec-job-gas "
              "and --sweep-in-wait "
              "have no effect without --respec on");
     } else if (respec_rounds_given && respec_rounds >= 3 && !respec_active) {
@@ -2623,7 +2608,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.respec_wait_budget_us = 6 * respec_wait_us;
     pc.respec_claim_grace_us = respec_claim_grace_us;
     pc.respec_late_sweep = respec_late_sweep;
-    pc.sweep_meter = sweep_meter;
     pc.respec_late_sweep_random = respec_late_sweep_random;
     pc.respec_plan_begin_early = respec_plan_begin_early;
     pc.respec_plan_begin_early_random = respec_plan_begin_early_random;
@@ -2690,7 +2674,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.engine_cpu = engine_cpu;
     pc.pool_prewarm_threads = pool_prewarm_threads;
     pc.pool_prewarm_budget = pool_prewarm_budget;
-    pc.pool_warm_dump = pool_warm_dump;
     pc.pool_warm_rank_first = pool_warm_rank_first;
     pc.pool_warm_sender_cap = pool_warm_sender_cap;
     pc.pool_warm_gas_mult = pool_warm_gas_mult;
@@ -2820,7 +2803,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("engine_pin_first_byte", static_cast<unsigned>(engine_pin_first_byte));
         pr("pool_fill_keep", pc.pool_fill_keep);
         pr("pool_prewarm_threads", pc.pool_prewarm_threads);
-        pr("pool_warm_dump", pc.pool_warm_dump);
         pr("pool_warm_max_age", pc.pool_warm_max_age);
         pr("prefetch_skip_warmed", pc.prefetch_skip_warmed);
         pr("prefetch_threads", pc.prefetch_threads);
@@ -2833,7 +2815,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("respec_late_sweep", pc.respec_late_sweep + 2 * pc.respec_late_sweep_random);
         pr("respec_plan_begin_early", pc.respec_plan_begin_early + 2 * pc.respec_plan_begin_early_random);
         pr("sweep_in_wait", pc.sweep_in_wait + 2 * pc.sweep_in_wait_random);
-        pr("sweep_meter", pc.sweep_meter);
         pr("respec_rounds", pc.respec_rounds);
         pr("respec_threads", pc.respec_threads);
         pr("respec_wait_limit_us", pc.respec_wait_limit_us);
